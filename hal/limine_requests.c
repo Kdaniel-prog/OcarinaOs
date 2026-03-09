@@ -1,0 +1,16 @@
+#include <stddef.h>
+#include "limine_requests.h"
+
+__attribute__((used, section(".limine_requests")))
+struct limine_memmap_request limine_memmap_request = {
+    .id = LIMINE_MEMMAP_REQUEST,
+    .revision = 0,
+    .response = NULL
+};
+
+__attribute__((used, section(".limine_requests")))
+struct limine_hhdm_request limine_hhdm_request = {
+    .id = LIMINE_HHDM_REQUEST,
+    .revision = 0,
+    .response = NULL
+};
