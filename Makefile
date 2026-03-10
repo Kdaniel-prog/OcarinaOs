@@ -23,8 +23,8 @@ C_SRCS  := kernel/core/main.c \
             kernel/mm/vmm.c \
             kernel/sched/sched.c
 
-ASM_SRCS := hal/isr_stubs.asm \
-             kernel/sched/context_switch.asm
+ASM_SRCS := kernel/sched/context_switch.asm \
+            hal/irq.asm
 
 C_OBJS   := $(C_SRCS:.c=.o)
 ASM_OBJS := $(ASM_SRCS:.asm=.o)

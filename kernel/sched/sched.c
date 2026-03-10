@@ -70,17 +70,23 @@ static void do_switch(thread_t *next) {
 }
 
 void sched_tick(void) {
-    if (!run_queue) return;
-
     dequeue_current();
 
-    // Round-robin: advance to next ready thread
+    // No ready threads → switch to idle
+    if (!run_queue) {
+        do_switch(&idle_thread);
+        return;
+    }
+
+    // Round-robin: find next ready thread
     thread_t *next = run_queue;
+    thread_t *start = run_queue;
     while (next->state != THREAD_READY && next->state != THREAD_RUNNING) {
         next = next->next;
-        if (next == run_queue) { next = &idle_thread; break; }
+        if (next == start) { next = &idle_thread; break; }
     }
-    run_queue = next->next != next ? next->next : run_queue;
+    if (next != &idle_thread)
+        run_queue = next->next != next ? next->next : run_queue;
 
     do_switch(next);
 }
