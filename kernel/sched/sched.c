@@ -15,7 +15,6 @@ static thread_t *current   = NULL;   // currently running thread
 static thread_t  idle_thread;        // fallback idle thread
 static uint8_t   idle_stack[KERNEL_STACK_SIZE] __attribute__((aligned(16)));
 static process_t idle_process;
-static thread_ctx_t idle_ctx;        // used only for first switch-away
 
 static void idle_fn(void) {
     for (;;) __asm__ volatile ("hlt");

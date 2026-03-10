@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(wsl -- x86_64-linux-gnu-gcc -ffreestanding -print-file-name=include)",
+      "Read(//mnt/b/codes/**)",
+      "Bash(make clean:*)",
+      "Bash(wsl -d Ubuntu -- bash -c \"cd /mnt/b/codes/OcarinaOs && make clean 2>&1 | tail -3\")",
+      "Bash(wsl -d Ubuntu -- bash -c \"readelf -h /mnt/b/codes/OcarinaOs/userspace/hello | grep -E ''Entry|Type''\")"
+    ]
+  }
+}

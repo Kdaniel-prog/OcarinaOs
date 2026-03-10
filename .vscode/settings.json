@@ -1,0 +1,10 @@
+{
+    "C_Cpp.default.compileCommands": "",
+    "C_Cpp.errorSquiggles": "enabled",
+    "C_Cpp.default.intelliSenseMode": "linux-gcc-x64",
+    "files.associations": {
+        "*.h": "c",
+        "*.c": "c",
+        "*.asm": "nasm"
+    }
+}

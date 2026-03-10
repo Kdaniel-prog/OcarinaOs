@@ -111,19 +111,20 @@ int elf_load(const void *elf_data, size_t elf_size,
             uint64_t       dst_virt = load_base + ph->p_vaddr;
             size_t         copy_len = (size_t)ph->p_filesz;
 
-            // Write page by page through HHDM (the user pagemap is not active here)
+            // Write page by page through HHDM (the user pagemap is not active here).
+            // PTE_ADDR_MASK strips ALL flag bits (0-11 and 52-63, including NXE bit 63).
+            #define PTE_ADDR_MASK 0x000FFFFFFFFFF000ULL
             for (size_t off = 0; off < copy_len; ) {
                 uint64_t page_virt = page_align_down(dst_virt + off);
-                // Walk the user pml4 to find the physical address of this page
                 uint64_t *pml4v = phys_to_virt((uint64_t)pml4);
                 uint64_t idx4 = (page_virt >> 39) & 0x1FF;
                 uint64_t idx3 = (page_virt >> 30) & 0x1FF;
                 uint64_t idx2 = (page_virt >> 21) & 0x1FF;
                 uint64_t idx1 = (page_virt >> 12) & 0x1FF;
-                uint64_t *pdpt = phys_to_virt(pml4v[idx4] & ~0xFFFULL);
-                uint64_t *pd   = phys_to_virt(pdpt[idx3]  & ~0xFFFULL);
-                uint64_t *pt   = phys_to_virt(pd[idx2]    & ~0xFFFULL);
-                uint8_t  *page_kv = phys_to_virt(pt[idx1] & ~0xFFFULL);
+                uint64_t *pdpt    = phys_to_virt(pml4v[idx4] & PTE_ADDR_MASK);
+                uint64_t *pd      = phys_to_virt(pdpt[idx3]  & PTE_ADDR_MASK);
+                uint64_t *pt      = phys_to_virt(pd[idx2]    & PTE_ADDR_MASK);
+                uint8_t  *page_kv = phys_to_virt(pt[idx1]    & PTE_ADDR_MASK);
 
                 uint64_t page_off  = (dst_virt + off) & (PAGE_SIZE - 1);
                 size_t   chunk     = PAGE_SIZE - (size_t)page_off;

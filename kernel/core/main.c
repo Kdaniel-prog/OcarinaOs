@@ -18,6 +18,15 @@ volatile uint64_t tick_count = 0;
 extern void irq0_handler(void);
 extern void linux_enter_userspace(uint64_t rip, uint64_t rsp, uint64_t rflags);
 
+// Print a 64-bit value as 16 hex digits to the serial port.
+static void serial_hex64(uint64_t val) {
+    static const char h[] = "0123456789ABCDEF";
+    char buf[17];
+    buf[16] = '\0';
+    for (int i = 15; i >= 0; i--) { buf[i] = h[val & 0xF]; val >>= 4; }
+    serial_puts(buf);
+}
+
 // ── User stack ────────────────────────────────────────────────────────────────
 // 8 pages (32 KB) mapped just below the canonical user address-space ceiling.
 #define USER_STACK_PAGES 8ULL
@@ -26,7 +35,7 @@ extern void linux_enter_userspace(uint64_t rip, uint64_t rsp, uint64_t rflags);
 
 // ── Kernel trampoline ─────────────────────────────────────────────────────────
 // Entered the first time the scheduler picks a Linux user thread.
-// Switches pagemap, then jumps to ring 3 via sysretq (does not return).
+// Switches pagemap, then jumps to ring 3 via iretq (does not return).
 static void linux_userspace_trampoline(void) {
     thread_t  *t    = sched_current();
     process_t *proc = t->process;
@@ -37,6 +46,12 @@ static void linux_userspace_trampoline(void) {
     uint64_t rsp = t->user_rsp;
     t->user_rip  = 0;
     t->user_rsp  = 0;
+
+    serial_puts("[EXEC] Entering userspace: rip=0x");
+    serial_hex64(rip);
+    serial_puts(" rsp=0x");
+    serial_hex64(rsp);
+    serial_puts("\n");
 
     linux_enter_userspace(rip, rsp, 0x202);   // IF=1, reserved=1
 }
@@ -51,6 +66,11 @@ static void linux_exec(const void *elf_data, size_t elf_size) {
         serial_puts("[EXEC] ELF load failed.\n");
         return;
     }
+    serial_puts("[EXEC] ELF loaded: entry=0x");
+    serial_hex64(res.entry);
+    serial_puts(" brk=0x");
+    serial_hex64(res.brk_start);
+    serial_puts("\n");
 
     // Map user stack (zeroed via HHDM)
     for (uint64_t i = 0; i < USER_STACK_PAGES; i++) {
@@ -129,5 +149,6 @@ void kmain(void) {
     }
 
     __asm__ volatile ("sti");
+    sched_yield();              // hand off to the first queued Linux thread
     for (;;) __asm__ volatile ("hlt");
 }

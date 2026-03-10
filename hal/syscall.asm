@@ -28,7 +28,7 @@ syscall_entry:
     mov [gs:0], rsp                 ; per_cpu_data.user_rsp = user RSP
     mov rsp, [gs:8]                 ; RSP = per_cpu_data.kernel_rsp (top of kernel stack)
 
-    ; Preserve registers that sysretq needs
+    ; Preserve registers that o64 sysret needs
     push rcx                        ; user RIP
     push r11                        ; user RFLAGS
 
@@ -48,24 +48,34 @@ syscall_entry:
                                      ; return value in rax
 
     add rsp, 8                      ; remove a6 from stack
-    pop r11                         ; restore user RFLAGS for sysretq
-    pop rcx                         ; restore user RIP  for sysretq
+    pop r11                         ; restore user RFLAGS for o64 sysret
+    pop rcx                         ; restore user RIP  for o64 sysret
 
     mov rsp, [gs:0]                 ; restore user RSP (before swapgs)
     swapgs                          ; GS.base ← user GS
-    sysretq
+    o64 sysret
 
 ; ── linux_enter_userspace(rip, rsp, rflags) ───────────────────────────────────
 ;
 ; Called once from the kernel to enter a Linux process for the first time.
-; After this, the process runs in ring 3 and re-enters the kernel via SYSCALL.
+; Uses IRETQ instead of SYSRETQ to avoid non-canonical RIP checks and other
+; SYSRETQ restrictions that vary between CPU vendors and emulators.
 ;
 ; rdi = user entry RIP
 ; rsi = user RSP
 ; rdx = user RFLAGS  (use 0x202: IF=1, reserved bit 1 set)
+;
+; IRETQ frame layout (pushed onto the current kernel stack, top to bottom):
+;   SS     = GDT_USER_SS | RPL=3 = 0x1B
+;   RSP    = user stack pointer
+;   RFLAGS = user RFLAGS
+;   CS     = GDT_USER_CS | RPL=3 = 0x23
+;   RIP    = user entry point
 linux_enter_userspace:
-    mov rcx, rdi                    ; user RIP  → rcx (sysretq reads RIP from rcx)
-    mov r11, rdx                    ; user RFLAGS → r11 (sysretq reads RFLAGS from r11)
-    mov rsp, rsi                    ; switch to user stack
-    swapgs                          ; switch to user GS (initially 0)
-    sysretq
+    push qword 0x1B                 ; SS  = user SS  (0x18 | RPL=3)
+    push rsi                        ; RSP = user RSP
+    push rdx                        ; RFLAGS
+    push qword 0x23                 ; CS  = user CS  (0x20 | RPL=3)
+    push rdi                        ; RIP = user entry point
+    swapgs                          ; switch to user GS (KERNEL_GS_BASE → per_cpu_data)
+    iretq                           ; enter ring 3

@@ -1,0 +1,30 @@
+{
+    "configurations": [
+        {
+            "name": "OcarinaOs (freestanding x86-64)",
+            "includePath": [
+                "${workspaceFolder}/**",
+                "\\\\wsl.localhost\\Ubuntu\\usr\\lib\\gcc\\x86_64-linux-gnu\\13\\include",
+                "\\\\wsl.localhost\\Ubuntu\\usr\\include"
+            ],
+            "defines": [
+                "__x86_64__",
+                "__GNUC__",
+                "__STDC_HOSTED__=0"
+            ],
+            "compilerPath": "\\\\wsl.localhost\\Ubuntu\\usr\\bin\\x86_64-linux-gnu-gcc",
+            "cStandard": "c11",
+            "intelliSenseMode": "linux-gcc-x64",
+            "compilerArgs": [
+                "-ffreestanding",
+                "-mno-sse",
+                "-mno-sse2",
+                "-mno-red-zone",
+                "-mcmodel=kernel",
+                "-fno-pic",
+                "-fno-pie"
+            ]
+        }
+    ],
+    "version": 4
+}

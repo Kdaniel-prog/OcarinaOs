@@ -62,9 +62,9 @@ int64_t syscall_dispatch(uint64_t nr,
 extern void syscall_entry(void);   // defined in hal/syscall.asm
 
 void linux_syscall_init(void) {
-    // Enable SYSCALL/SYSRET in EFER
+    // Enable SYSCALL/SYSRET (SCE) and No-Execute page protection (NXE) in EFER
     uint64_t efer = rdmsr(MSR_EFER);
-    wrmsr(MSR_EFER, efer | EFER_SCE);
+    wrmsr(MSR_EFER, efer | EFER_SCE | (1ULL << 11) /* NXE */);
 
     // STAR[47:32] = kernel CS selector (used on SYSCALL entry)
     // STAR[63:48] = base for SYSRETQ selectors:
@@ -80,11 +80,17 @@ void linux_syscall_init(void) {
     // FMASK: clear IF (interrupts), DF, and TF on SYSCALL entry
     wrmsr(MSR_FMASK, (1 << 9) | (1 << 10) | (1 << 8));
 
-    // Install per_cpu_data address as KERNEL_GS_BASE.
-    // On every SYSCALL entry, swapgs swaps GS.base ↔ KERNEL_GS_BASE:
-    //   user mode:   GS.base = user TLS,  KERNEL_GS_BASE = &per_cpu_data
-    //   kernel mode: GS.base = &per_cpu_data (after swapgs)
-    wrmsr(MSR_KERNEL_GS_BASE, (uint64_t)&per_cpu_data);
+    // GS base setup for swapgs protocol:
+    //   Kernel mode (now):  GS.base        = &per_cpu_data  (direct access via gs:0/gs:8)
+    //                       KERNEL_GS_BASE = 0              (user's initial GS = 0)
+    //   On linux_enter_userspace → swapgs:
+    //                       GS.base        = 0              (user sees no kernel data)
+    //                       KERNEL_GS_BASE = &per_cpu_data  (ready for next SYSCALL entry)
+    //   On SYSCALL entry → swapgs:
+    //                       GS.base        = &per_cpu_data  ✓
+    //                       KERNEL_GS_BASE = 0 (or user TLS after arch_prctl)
+    wrmsr(MSR_GS_BASE,        (uint64_t)&per_cpu_data);
+    wrmsr(MSR_KERNEL_GS_BASE, 0);
 
     // Register all Linux syscall implementations
     linux_register_syscalls(syscall_table, SYSCALL_MAX);
