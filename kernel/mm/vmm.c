@@ -7,7 +7,7 @@
 static uint64_t hhdm_off = 0;
 pagemap_t *kernel_pagemap = NULL;
 
-// ── Segédfüggvények ──────────────────────────────────────────────────────────
+// ── Helpers ───────────────────────────────────────────────────────────────────
 
 void *phys_to_virt(uint64_t phys) {
     return (void *)(phys + hhdm_off);
@@ -17,7 +17,7 @@ uint64_t virt_to_phys(void *virt) {
     return (uint64_t)virt - hhdm_off;
 }
 
-// Nullázott fizikai oldal foglalása, virtuális pointerrel visszaadva
+// Allocate a zeroed physical page, return its HHDM virtual pointer
 static uint64_t *alloc_table(void) {
     uint64_t phys = (uint64_t)pmm_alloc();
     if (!phys) {
@@ -29,14 +29,14 @@ static uint64_t *alloc_table(void) {
     return tbl;
 }
 
-// ── Index kinyerése a virtuális címből ──────────────────────────────────────
+// ── Page table index extraction ───────────────────────────────────────────────
 
 static inline uint64_t pml4_idx(uint64_t virt) { return (virt >> 39) & 0x1FF; }
 static inline uint64_t pdpt_idx(uint64_t virt)  { return (virt >> 30) & 0x1FF; }
 static inline uint64_t pd_idx(uint64_t virt)    { return (virt >> 21) & 0x1FF; }
 static inline uint64_t pt_idx(uint64_t virt)    { return (virt >> 12) & 0x1FF; }
 
-// ── Következő szintű tábla lekérése vagy létrehozása ────────────────────────
+// ── Get or create next-level page table ───────────────────────────────────────
 
 static uint64_t *get_or_create(uint64_t *table, uint64_t idx, uint64_t flags) {
     if (table[idx] & VMM_PRESENT) {
@@ -47,7 +47,7 @@ static uint64_t *get_or_create(uint64_t *table, uint64_t idx, uint64_t flags) {
     return child;
 }
 
-// ── Publikus API ─────────────────────────────────────────────────────────────
+// ── Public API ────────────────────────────────────────────────────────────────
 
 void vmm_map_page(pagemap_t *pml4_phys, uint64_t virt, uint64_t phys, uint64_t flags) {
     uint64_t *pml4 = phys_to_virt((uint64_t)pml4_phys);
@@ -66,14 +66,14 @@ void vmm_unmap_page(pagemap_t *pml4_phys, uint64_t virt) {
     if (!(pd[pd_idx(virt)] & VMM_PRESENT)) return;
     uint64_t *pt   = phys_to_virt(pd[pd_idx(virt)] & ~0xFFFULL);
     pt[pt_idx(virt)] = 0;
-    // TLB invalidálás
+    // Invalidate TLB entry
     __asm__ volatile ("invlpg (%0)" :: "r"(virt) : "memory");
 }
 
 pagemap_t *vmm_new_pagemap(void) {
     uint64_t *pml4 = alloc_table();
 
-    // Kernel higher-half bejegyzések másolása a kernel pagemap-ből
+    // Copy kernel higher-half entries from kernel pagemap
     if (kernel_pagemap) {
         uint64_t *kpml4 = phys_to_virt((uint64_t)kernel_pagemap);
         for (int i = 256; i < 512; i++) {

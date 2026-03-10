@@ -4,7 +4,7 @@
 #include "../../kernel/mm/vmm.h"
 #include <stddef.h>
 
-#define KERNEL_STACK_SIZE 8192
+#define KERNEL_STACK_SIZE 4096  // one physical page
 
 // ── Run queue (simple circular linked list) ───────────────────────────────────
 

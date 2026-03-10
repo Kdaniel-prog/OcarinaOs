@@ -9,19 +9,21 @@
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/sched/process.h"
 
-// Demo: two kernel threads to prove the scheduler works
+// Demo threads – run 3 times then exit
 static void thread_a(void) {
-    for (;;) {
+    for (int i = 0; i < 3; i++) {
         serial_puts("[Thread A] Linux personality placeholder\n");
         sched_yield();
     }
+    thread_exit();
 }
 
 static void thread_b(void) {
-    for (;;) {
+    for (int i = 0; i < 3; i++) {
         serial_puts("[Thread B] Windows personality placeholder\n");
         sched_yield();
     }
+    thread_exit();
 }
 
 static volatile uint64_t tick_count = 0;
@@ -70,9 +72,15 @@ void kmain(void) {
     thread_t  *tb     = thread_create(proc_b, thread_b);
     sched_add_thread(tb);
 
-    serial_puts("[OcarinaOs] Scheduler running. Enabling interrupts.\n");
-    __asm__ volatile ("sti");
+    // TEST 1: cooperative scheduling WITHOUT interrupts
+    serial_puts("[OcarinaOs] Testing cooperative scheduler (no interrupts).\n");
+    for (int i = 0; i < 6; i++) {
+        sched_yield();
+    }
+    serial_puts("[OcarinaOs] Cooperative test done.\n");
 
-    // Idle loop – timer IRQ will preempt this
+    // TEST 2: enable interrupts – if this crashes, IDT is broken
+    serial_puts("[OcarinaOs] Enabling interrupts.\n");
+    __asm__ volatile ("sti");
     for (;;) __asm__ volatile ("hlt");
 }
