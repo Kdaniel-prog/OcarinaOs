@@ -11,32 +11,58 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra \
 LD      := x86_64-linux-gnu-ld
 LDFLAGS := -T kernel/linker.ld -nostdlib -static
 
-NASM    := nasm
+NASM      := nasm
 NASMFLAGS := -f elf64
+
+# ── Kernel sources ────────────────────────────────────────────────────────────
 
 C_SRCS  := kernel/core/main.c \
             hal/serial.c \
             hal/limine_requests.c \
             hal/idt.c \
             hal/pit.c \
+            hal/gdt.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
-            kernel/sched/sched.c
+            kernel/sched/sched.c \
+            kernel/linux/elf_loader.c \
+            kernel/linux/fd.c \
+            kernel/linux/syscall.c \
+            kernel/linux/syscalls.c
 
 ASM_SRCS := kernel/sched/context_switch.asm \
-            hal/irq.asm
+            hal/irq.asm \
+            hal/syscall.asm
 
 C_OBJS   := $(C_SRCS:.c=.o)
 ASM_OBJS := $(ASM_SRCS:.asm=.o)
 OBJS     := $(C_OBJS) $(ASM_OBJS)
 
-KERNEL  := iso/kernel/ocarina.elf
-ISO     := ocarina.iso
+KERNEL     := iso/kernel/ocarina.elf
+ISO        := ocarina.iso
 LIMINE_DIR := tools/limine
 
-.PHONY: all clean run iso
+# ── Userspace ─────────────────────────────────────────────────────────────────
 
-all: $(KERNEL)
+USER_HELLO_ASM := userspace/hello.asm
+USER_HELLO_OBJ := userspace/hello.o
+USER_HELLO_ELF := userspace/hello
+
+.PHONY: all clean iso run userspace
+
+all: $(KERNEL) userspace
+
+userspace: $(USER_HELLO_ELF)
+
+$(USER_HELLO_ELF): $(USER_HELLO_OBJ)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
+	@echo "[LD] $@"
+
+$(USER_HELLO_OBJ): $(USER_HELLO_ASM)
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+# ── Kernel ────────────────────────────────────────────────────────────────────
 
 $(KERNEL): $(OBJS) kernel/linker.ld
 	@mkdir -p iso/kernel
@@ -51,9 +77,12 @@ $(KERNEL): $(OBJS) kernel/linker.ld
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
 
-iso: $(KERNEL)
-	@mkdir -p iso/boot/limine
+# ── ISO ───────────────────────────────────────────────────────────────────────
+
+iso: $(KERNEL) userspace
+	@mkdir -p iso/boot/limine iso/userspace
 	cp boot/limine.conf iso/boot/limine/
+	cp $(USER_HELLO_ELF) iso/userspace/hello
 	cp $(LIMINE_DIR)/limine-bios.sys    iso/boot/limine/
 	cp $(LIMINE_DIR)/limine-bios-cd.bin iso/boot/limine/
 	cp $(LIMINE_DIR)/limine-uefi-cd.bin iso/boot/limine/
@@ -75,4 +104,5 @@ run: iso
 		-no-shutdown
 
 clean:
-	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO)
+	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO) \
+	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF)

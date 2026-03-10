@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include "../../kernel/mm/vmm.h"
 
-// ── Personality ──────────────────────────────────────────────────────────────
+// ── Personality ───────────────────────────────────────────────────────────────
 
 typedef enum {
     PERSONALITY_KERNEL  = 0, // kernel threads
@@ -11,14 +11,14 @@ typedef enum {
     PERSONALITY_WINDOWS = 2, // PE  / NT   ABI
 } personality_t;
 
-// ── Thread context (callee-saved + RSP) ─────────────────────────────────────
+// ── Thread context (callee-saved + RSP) ──────────────────────────────────────
 
 typedef struct {
     uint64_t rbx, rbp, r12, r13, r14, r15;
     uint64_t rsp;   // stack pointer at last context switch
 } thread_ctx_t;
 
-// ── Thread state ─────────────────────────────────────────────────────────────
+// ── Thread state ──────────────────────────────────────────────────────────────
 
 typedef enum {
     THREAD_READY   = 0,
@@ -36,29 +36,40 @@ typedef struct thread {
     uint64_t        tid;
     thread_state_t  state;
     thread_ctx_t    ctx;
-    uint8_t        *kernel_stack;     // top of kernel stack (8KB)
+    uint8_t        *kernel_stack;    // points to TOP of the kernel stack page
     struct process *process;
-    struct thread  *next;             // scheduler run-queue link
+    struct thread  *next;            // scheduler run-queue link
+
+    // Initial user-space entry point – used once on first dispatch, then zeroed.
+    // Zero means this is a kernel thread (no user-space entry).
+    uint64_t        user_rip;
+    uint64_t        user_rsp;
 } thread_t;
 
 // ── Process Control Block ─────────────────────────────────────────────────────
 
 typedef struct process {
-    uint64_t      pid;
-    personality_t personality;
-    pagemap_t    *pagemap;
-    thread_t     *threads;            // thread list
+    uint64_t        pid;
+    personality_t   personality;
+    pagemap_t      *pagemap;
+    thread_t       *threads;         // thread list
     struct process *next;
 
-    // Personality-specific data (filled by phase 3/4)
     union {
         struct {
             uint32_t uid, gid;
             uint64_t signal_mask;
+            // Heap management
+            uint64_t brk_start;      // base of heap (set by ELF loader)
+            uint64_t brk_current;    // current program break
+            // Anonymous mmap allocator – grows downward from this address
+            uint64_t mmap_next;
+            // File descriptor table (fd_table_t *)
+            void    *fdt;
         } linux;
         struct {
-            void *handle_table;       // NT HANDLE table (stub)
-            void *token;              // security token (stub)
+            void *handle_table;      // NT HANDLE table (Phase 4)
+            void *token;             // security token  (Phase 4)
         } windows;
     } pdata;
 } process_t;

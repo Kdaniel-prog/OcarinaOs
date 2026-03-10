@@ -1,5 +1,7 @@
 #include "sched.h"
 #include "../../hal/serial.h"
+#include "../../hal/per_cpu.h"
+#include "../../hal/gdt.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include <stddef.h>
@@ -64,8 +66,13 @@ static void do_switch(thread_t *next) {
     current = next;
     current->state = THREAD_RUNNING;
 
-    uint64_t cr3 = (uint64_t)next->process->pagemap;
+    // Keep per_cpu and TSS in sync so that syscall entry and hardware
+    // interrupts from ring 3 always land on the correct kernel stack.
+    uint64_t kstack_top = (uint64_t)next->kernel_stack;
+    per_cpu_data.kernel_rsp = kstack_top;
+    gdt_set_tss_rsp0(kstack_top);
 
+    uint64_t cr3 = (uint64_t)next->process->pagemap;
     context_switch(&prev->ctx, &next->ctx, cr3);
 }
 
