@@ -37,8 +37,12 @@ HAL – Hardware Abstraction Layer
 | 2 | VMM, IDT, PIT, Scheduler, GDT/TSS | ✅ Done |
 | 3 | Linux Personality: ELF loader, ~35 Linux syscalls, SYSCALL/SYSRET | ✅ Done |
 | 4 | Windows Personality: PE loader, NT syscall routing, basic NT syscalls | ✅ Done |
-| 5 | IPC Bridge, VFS, drivers | ⏳ Pending |
+| 5 | VFS layer, IPC Bridge, ramfs, devfs, procfs, driver model | ⏳ Next |
 | 6 | macOS Personality: Mach-O loader, Mach/BSD syscalls | ⏳ Pending |
+| 7 | Audio subsystem, GPU/display driver, Wayland compositor | ⏳ Pending |
+| 8 | App permission system (macOS-style user prompts), signed driver model | ⏳ Pending |
+| 9 | Anti-cheat compatibility (Secure Boot attestation, signed kernel modules) | ⏳ Pending |
+| 10 | Modern desktop GUI, app store, dev tools (compiler, editor, terminal) | ⏳ Pending |
 
 ---
 
@@ -119,14 +123,14 @@ sudo apt install nasm x86_64-linux-gnu-gcc binutils xorriso
 **Build:**
 ```bash
 # In WSL2
-cd /mnt/b/codes/OcarinaOs
+cd /mnt/c/Projects/OcarinaOs
 make clean && make && make iso
 ```
 
 **Run (PowerShell on Windows):**
 ```powershell
 & "C:\Program Files\qemu\qemu-system-x86_64.exe" `
-    -cdrom "b:\codes\OcarinaOs\ocarina.iso" `
+    -cdrom "C:\Projects\OcarinaOs\ocarina.iso" `
     -m 256M -serial stdio -no-reboot -no-shutdown
 ```
 
@@ -142,6 +146,39 @@ make clean && make && make iso
 | Userspace runtimes | C / Assembly |
 | Build system | GNU Make |
 | Bootloader | Limine (UEFI + BIOS) |
+
+---
+
+## Final Vision
+
+OcarinaOs aims to be a full modern OS that:
+
+- **Runs Linux, Windows, and macOS apps natively** — no VM, no compatibility layer overhead
+- **Linux/macOS-style terminal** — bash/zsh compatible, POSIX commands work out of the box
+- **Server mode** — headless, run from command line like Linux (SSH, containers, services)
+- **Desktop mode** — modern GUI, Wayland-based compositor, app launcher
+- **Gaming** — LoL, CS2, Steam games run natively; anti-cheat works via signed driver model + Secure Boot attestation
+- **App permission system** — macOS-style popup ("App X wants to access your camera") for every resource
+- **Security** — signed kernel modules, Secure Boot, capability-based permissions, sandboxed apps
+- **Audio/Video** — PipeWire-compatible audio stack, hardware-accelerated GPU
+- **Dev tools** — C/C++/Python/Rust compiler support, code editor, terminal emulator
+- **Music** — Spotify-compatible audio playback, DAW support
+
+The AI-assisted development model (coding with Claude) is the core strategy to reduce the thousands of lines of human-error-prone kernel code by continuously reviewing, testing, and refactoring incrementally.
+
+---
+
+## Developer Commands (Claude Skillset)
+
+Project-local Claude commands are in `.claude/commands/`:
+
+| Command | Description |
+|---------|-------------|
+| `/build` | Build kernel + ISO via WSL2 |
+| `/run` | Run ISO in QEMU |
+| `/test` | Build + run smoke test |
+| `/status` | Show current phase and what's implemented |
+| `/phase5` | Guide for implementing Phase 5 (VFS, IPC, drivers) |
 
 ---
 
