@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "../../hal/serial.h"
+#include "../../hal/fb.h"
 #include "../../hal/limine_requests.h"
 #include "../../hal/idt.h"
 #include "../../hal/pit.h"
@@ -241,6 +242,24 @@ static void linux_exec(const void *elf_data, size_t elf_size) {
 
 void kmain(void) {
     serial_init();
+
+    /* ── Framebuffer: init ASAP so all subsequent output appears on screen ── */
+    if (limine_fb_request.response &&
+        limine_fb_request.response->framebuffer_count > 0) {
+        struct limine_framebuffer *fb =
+            limine_fb_request.response->framebuffers[0];
+        fb_init(fb->address, fb->width, fb->height, fb->pitch, fb->bpp);
+
+        /* Boot banner */
+        fb_set_color(FB_COL_CYAN, FB_COL_BG);
+        fb_puts(" OcarinaOs v0.7  --  Triple-Personality Hybrid Kernel\n");
+        fb_set_color(0x8888AA, FB_COL_BG);
+        fb_puts(" Linux  *  Windows  *  macOS\n");
+        fb_set_color(FB_COL_GREY, FB_COL_BG);
+        fb_puts(" -------------------------------------------------------\n");
+        fb_set_color(FB_COL_FG, FB_COL_BG);
+    }
+
     serial_puts("[OcarinaOs] Kernel booted.\n");
 
     if (limine_memmap_request.response == NULL) {

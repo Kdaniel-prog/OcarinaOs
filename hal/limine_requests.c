@@ -21,3 +21,10 @@ struct limine_module_request limine_module_request = {
     .revision = 0,
     .response = NULL
 };
+
+__attribute__((used, section(".limine_requests")))
+struct limine_framebuffer_request limine_fb_request = {
+    .id = LIMINE_FRAMEBUFFER_REQUEST,
+    .revision = 0,
+    .response = NULL
+};

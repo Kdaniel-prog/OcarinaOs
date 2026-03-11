@@ -18,6 +18,7 @@ NASMFLAGS := -f elf64
 
 C_SRCS  := kernel/core/main.c \
             hal/serial.c \
+            hal/fb.c \
             hal/limine_requests.c \
             hal/idt.c \
             hal/pit.c \

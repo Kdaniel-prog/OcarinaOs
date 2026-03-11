@@ -39,7 +39,8 @@ HAL – Hardware Abstraction Layer
 | 4 | Windows Personality: PE loader, NT syscall routing, basic NT syscalls | ✅ Done |
 | 5 | VFS layer, IPC Bridge, ramfs, devfs, procfs, NtCreateFile/NtReadFile | ✅ Done |
 | 6 | macOS Personality: Mach-O loader, Mach/BSD syscalls | ✅ Done |
-| 7 | Audio subsystem, GPU/display driver, Wayland compositor | ⏳ Pending |
+| 7 | Framebuffer display, 8x8 text console, boot banner, color output | ✅ Done |
+| 7b | Audio subsystem, GPU/display driver, Wayland compositor | ⏳ Pending |
 | 8 | App permission system (macOS-style user prompts), signed driver model | ⏳ Pending |
 | 9 | Anti-cheat compatibility (Secure Boot attestation, signed kernel modules) | ⏳ Pending |
 | 10 | Modern desktop GUI, app store, dev tools (compiler, editor, terminal) | ⏳ Pending |
@@ -75,6 +76,9 @@ HAL – Hardware Abstraction Layer
 - **IPC bridge** — `ipc_fd_to_handle` / `ipc_handle_to_fd`, shared vnode-backed file objects
 - **NtCreateFile / NtReadFile** — Windows syscalls wired to VFS layer
 - **sys_open / sys_openat** — Linux syscalls wired to VFS (open returns real fd backed by vnode)
+- **Framebuffer console** — Limine-provided 32bpp linear framebuffer; 8×8 bitmap font, color support, scroll, cursor
+- **Boot banner** — cyan header "OcarinaOs v0.7" drawn before kernel messages; all `serial_puts` output mirrored to screen
+- **Color scheme** — dark navy bg (0x0E0E1A), light grey fg, cyan/green/yellow/red highlights
 
 ---
 
@@ -84,7 +88,8 @@ HAL – Hardware Abstraction Layer
 OcarinaOs/
 ├── boot/                   – Limine config
 ├── hal/                    – Hardware Abstraction Layer
-│   ├── serial.c/h          – COM1 debug output
+│   ├── serial.c/h          – COM1 debug output (mirrors to framebuffer via fb_putc)
+│   ├── fb.c/h              – 32bpp framebuffer text console, 8×8 font, color, scroll
 │   ├── idt.c/h             – IDT + PIC remap
 │   ├── irq.asm             – Raw NASM IRQ handlers (timer)
 │   ├── pit.c/h             – PIT 100 Hz timer
