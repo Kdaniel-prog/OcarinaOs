@@ -37,8 +37,8 @@ HAL – Hardware Abstraction Layer
 | 2 | VMM, IDT, PIT, Scheduler, GDT/TSS | ✅ Done |
 | 3 | Linux Personality: ELF loader, ~35 Linux syscalls, SYSCALL/SYSRET | ✅ Done |
 | 4 | Windows Personality: PE loader, NT syscall routing, basic NT syscalls | ✅ Done |
-| 5 | VFS layer, IPC Bridge, ramfs, devfs, procfs, driver model | ⏳ Next |
-| 6 | macOS Personality: Mach-O loader, Mach/BSD syscalls | ⏳ Pending |
+| 5 | VFS layer, IPC Bridge, ramfs, devfs, procfs, NtCreateFile/NtReadFile | ✅ Done |
+| 6 | macOS Personality: Mach-O loader, Mach/BSD syscalls | ✅ Done |
 | 7 | Audio subsystem, GPU/display driver, Wayland compositor | ⏳ Pending |
 | 8 | App permission system (macOS-style user prompts), signed driver model | ⏳ Pending |
 | 9 | Anti-cheat compatibility (Secure Boot attestation, signed kernel modules) | ⏳ Pending |
@@ -64,7 +64,17 @@ HAL – Hardware Abstraction Layer
 - **NT syscall routing** — `syscall_dispatch` routes to `nt_dispatch` when personality == PERSONALITY_WINDOWS
 - **NT syscalls** — `NtWriteFile` (0x08), `NtTerminateProcess` (0x2C), `NtClose` (0x0F) implemented
 - **Windows userspace** — static PE64 (`userspace/wintest.exe`) prints via NtWriteFile and exits via NtTerminateProcess
-- **Dual-personality scheduler** — Linux and Windows processes run concurrently in the same scheduler
+- **Triple-personality scheduler** — Linux, Windows, and macOS processes run concurrently in the same scheduler
+- **Mach-O loader** — validates magic/CPU type, maps LC_SEGMENT_64 with correct RX/RW/NX permissions
+- **Mach/BSD syscall dispatch** — BSD table (512 entries) + Mach trap table (32 entries, negative nr); implements write(4), exit(1), read(3), getpid(20), open(5), close(6), mach_task_self(-28), mach_thread_self(-27), mach_msg(-31)
+- **macOS userspace** — static Mach-O flat binary (`userspace/mactest`) prints via BSD write(1,...) and exits
+- **VFS layer** — abstract vnode/ops interface, mount table, path resolution
+- **ramfs** — in-memory filesystem at `/`, hosts `/dev` and `/proc` directories
+- **devfs** — `/dev/null`, `/dev/zero`, `/dev/serial` character devices
+- **procfs** — `/proc/version`, `/proc/self/status` virtual files
+- **IPC bridge** — `ipc_fd_to_handle` / `ipc_handle_to_fd`, shared vnode-backed file objects
+- **NtCreateFile / NtReadFile** — Windows syscalls wired to VFS layer
+- **sys_open / sys_openat** — Linux syscalls wired to VFS (open returns real fd backed by vnode)
 
 ---
 
@@ -97,15 +107,28 @@ OcarinaOs/
 │   │   ├── fd.c/h          – File descriptor table
 │   │   ├── syscall.c/h     – MSR setup + syscall dispatch (routes by personality)
 │   │   └── syscalls.c      – ~35 Linux syscall implementations
-│   └── windows/
-│       ├── pe.h            – PE32+ type definitions (DOS/COFF/Optional/Section headers)
-│       ├── pe_loader.c/h   – PE64 section loader
-│       ├── handle.c/h      – NT HANDLE table
-│       ├── nt_syscall.c/h  – NT syscall table + nt_dispatch
-│       └── nt_syscalls.c   – NT syscall implementations (NtWriteFile, NtTerminateProcess, …)
+│   ├── windows/
+│   │   ├── pe.h            – PE32+ type definitions (DOS/COFF/Optional/Section headers)
+│   │   ├── pe_loader.c/h   – PE64 section loader
+│   │   ├── handle.c/h      – NT HANDLE table
+│   │   ├── nt_syscall.c/h  – NT syscall table + nt_dispatch
+│   │   └── nt_syscalls.c   – NtWriteFile, NtTerminateProcess, NtCreateFile, NtReadFile, NtClose
+│   ├── vfs/
+│   │   ├── vfs.c/h         – VFS core: vnode, mount table, path resolution
+│   │   ├── ramfs.c/h       – In-memory filesystem (root /, hosts /dev and /proc)
+│   │   ├── devfs.c/h       – /dev/null, /dev/zero, /dev/serial
+│   │   └── procfs.c/h      – /proc/version, /proc/self/status
+│   ├── ipc/
+│   │   └── ipc_bridge.c/h  – fd ↔ HANDLE translation, shared vnode file objects
+│   └── macos/
+│       ├── macho.h         – Mach-O 64-bit type definitions
+│       ├── macho_loader.c/h – Mach-O binary loader (LC_SEGMENT_64, LC_UNIXTHREAD, LC_MAIN)
+│       ├── mach_syscall.c/h – BSD + Mach trap dispatch tables and implementations
+│       └── (mach_msg.c)    – Mach IPC stub (planned)
 ├── userspace/
 │   ├── hello.asm           – Static test ELF (Linux: write + exit)
-│   └── wintest.asm         – Static test PE64 (Windows: NtWriteFile + NtTerminateProcess)
+│   ├── wintest.asm         – Static test PE64 (Windows: NtWriteFile + NtTerminateProcess)
+│   └── mactest.asm         – Static test Mach-O flat binary (macOS: BSD write + exit)
 ├── tools/limine/            – Limine binaries
 ├── kernel/linker.ld         – Higher-half kernel linker script
 └── Makefile
@@ -179,6 +202,7 @@ Project-local Claude commands are in `.claude/commands/`:
 | `/test` | Build + run smoke test |
 | `/status` | Show current phase and what's implemented |
 | `/phase5` | Guide for implementing Phase 5 (VFS, IPC, drivers) |
+| `/phase6` | Guide for implementing Phase 6 (macOS personality) |
 
 ---
 

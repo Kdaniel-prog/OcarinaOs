@@ -5,7 +5,13 @@
       "Read(//mnt/b/codes/**)",
       "Bash(make clean:*)",
       "Bash(wsl -d Ubuntu -- bash -c \"cd /mnt/b/codes/OcarinaOs && make clean 2>&1 | tail -3\")",
-      "Bash(wsl -d Ubuntu -- bash -c \"readelf -h /mnt/b/codes/OcarinaOs/userspace/hello | grep -E ''Entry|Type''\")"
+      "Bash(wsl -d Ubuntu -- bash -c \"readelf -h /mnt/b/codes/OcarinaOs/userspace/hello | grep -E ''Entry|Type''\")",
+      "Bash(wsl.exe -e bash -c \"cd /mnt/b/codes/OcarinaOs && make clean && make 2>&1\")",
+      "Bash(timeout /t 20 /nobreak)",
+      "Bash(\"C:\\\\Program Files\\\\qemu\\\\qemu-system-x86_64.exe\" -cdrom ocarina.iso -m 256M -serial stdio -no-reboot -no-shutdown -display none)",
+      "Bash(\"C:\\\\Program Files\\\\qemu\\\\qemu-system-x86_64.exe\" -cdrom ocarina.iso -m 256M -serial stdio -no-reboot -no-shutdown)",
+      "Bash(wsl.exe -e bash -c \"cd /mnt/b/codes/OcarinaOs && make iso 2>&1\")",
+      "Bash(wsl.exe -e bash -c \"xxd /mnt/b/codes/OcarinaOs/userspace/mactest | head -20\")"
     ]
   }
 }

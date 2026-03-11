@@ -7,13 +7,17 @@ typedef enum {
     FD_NONE   = 0,
     FD_SERIAL = 1,    // serial console (stdout / stderr)
     FD_STDIN  = 2,    // stdin placeholder (reads return -EAGAIN)
-    // FD_FILE, FD_PIPE, FD_SOCKET – Phase 5+
+    FD_VFS    = 3,    // VFS-backed file or device
 } fd_type_t;
 
+/* Forward declaration — avoids pulling all of vfs.h into fd.h */
+struct vnode;
+
 typedef struct {
-    fd_type_t type;
-    uint32_t  flags;    // O_RDONLY / O_WRONLY / O_RDWR etc.
-    int64_t   offset;   // current file offset (for seekable fds)
+    fd_type_t      type;
+    uint32_t       flags;       // O_RDONLY / O_WRONLY / O_RDWR etc.
+    int64_t        offset;      // current file offset (for seekable fds)
+    struct vnode  *vnode;       // non-NULL for FD_VFS entries
 } fd_entry_t;
 
 typedef struct {

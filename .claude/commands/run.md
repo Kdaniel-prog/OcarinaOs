@@ -1,8 +1,8 @@
-Run OcarinaOs in QEMU (assumes ISO already built at C:\Projects\OcarinaOs\ocarina.iso).
+Run OcarinaOs in QEMU (assumes ISO already built at b:\codes\OcarinaOs\ocarina.iso).
 
 Run via Bash tool:
 ```
-& "C:\Program Files\qemu\qemu-system-x86_64.exe" -cdrom "C:\Projects\OcarinaOs\ocarina.iso" -m 256M -serial stdio -no-reboot -no-shutdown -display none
+cd "b:\codes\OcarinaOs" && "C:\Program Files\qemu\qemu-system-x86_64.exe" -cdrom ocarina.iso -m 256M -serial stdio -no-reboot -no-shutdown 2>&1 | head -60
 ```
 
 Use `-display none` for headless (serial only). Remove it if you want the QEMU window.

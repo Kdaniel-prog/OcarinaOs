@@ -1,0 +1,37 @@
+[OcarinaOs] Kernel booted.
+[PMM] Total pages: 0x10000000  Free pages: 0xde33
+[PMM] Physical memory manager initialized.
+[VMM] HHDM offset: 0xffff800000000000
+[VMM] Paging active, kernel pagemap loaded.
+[GDT] Initialized with user-space segments and TSS.
+[IDT] Initialized, PIC remapped.
+[PIT] Timer initialized at ~100 Hz.
+[SCHED] Scheduler initialized.
+[SYSCALL] Linux syscall interface initialized.
+[NT] NT syscall table initialized.
+[VFS] Virtual filesystem initialized.
+[VFS] Mounted /
+[VFS] devfs: /dev/null /dev/zero /dev/serial registered.
+[VFS] procfs: /proc/version /proc/self/status registered.
+[IPC] Bridge initialized.
+[Mach] Mach/BSD syscall table initialized.
+[OcarinaOs] All subsystems initialized.
+[OcarinaOs] Phase 6: Linux + Windows + macOS personalities active.
+[OcarinaOs] Linux module: /userspace/hello
+[EXEC] ELF loaded: entry=0x0000000000401000 brk=0x0000000000403000
+[EXEC] Linux process queued.
+[OcarinaOs] Windows module: /userspace/wintest.exe
+[PE] Loaded: entry=0x0000000000400200 base=0x0000000000400000
+[PE] Windows process queued.
+[OcarinaOs] macOS module: /userspace/mactest
+[MACHO] Loaded: entry=0x0000000100001000 base=0x0000000100000000
+[Mach] macOS process queued.
+[EXEC] Entering userspace: rip=0x0000000000401000 rsp=0x00007FFFFFFFEFF0
+Hello from Linux userspace!
+[PE] Entering Windows userspace: rip=0x0000000000400200 rsp=0x00007FFFFFFFEFF0
+Hello from Windows userspace!
+[NT] NtTerminateProcess: process exiting.
+[Mach] Entering macOS userspace: rip=0x0000000100001000 rsp=0x00007FFFFFFFEFF0
+
+[EXCEPTION] #PF Page Fault  vec=0x0E  err=0x0000000000000015  rip=0x0000000100001000  cs=0x23
+[EXCEPTION] System halted.

@@ -32,7 +32,14 @@ C_SRCS  := kernel/core/main.c \
             kernel/windows/pe_loader.c \
             kernel/windows/handle.c \
             kernel/windows/nt_syscall.c \
-            kernel/windows/nt_syscalls.c
+            kernel/windows/nt_syscalls.c \
+            kernel/vfs/vfs.c \
+            kernel/vfs/ramfs.c \
+            kernel/vfs/devfs.c \
+            kernel/vfs/procfs.c \
+            kernel/ipc/ipc_bridge.c \
+            kernel/macos/macho_loader.c \
+            kernel/macos/mach_syscall.c
 
 ASM_SRCS := kernel/sched/context_switch.asm \
             hal/irq.asm \
@@ -55,11 +62,14 @@ USER_HELLO_ELF  := userspace/hello
 USER_WINTEST_ASM := userspace/wintest.asm
 USER_WINTEST_PE  := userspace/wintest.exe
 
+USER_MACTEST_ASM := userspace/mactest.asm
+USER_MACTEST_BIN := userspace/mactest
+
 .PHONY: all clean iso run userspace
 
 all: $(KERNEL) userspace
 
-userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE)
+userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN)
 
 $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
@@ -70,6 +80,10 @@ $(USER_HELLO_OBJ): $(USER_HELLO_ASM)
 	@echo "[ASM] $<"
 
 $(USER_WINTEST_PE): $(USER_WINTEST_ASM)
+	$(NASM) -f bin $< -o $@
+	@echo "[BIN] $@"
+
+$(USER_MACTEST_BIN): $(USER_MACTEST_ASM)
 	$(NASM) -f bin $< -o $@
 	@echo "[BIN] $@"
 
@@ -93,8 +107,9 @@ $(KERNEL): $(OBJS) kernel/linker.ld
 iso: $(KERNEL) userspace
 	@mkdir -p iso/boot/limine iso/userspace
 	cp boot/limine.conf iso/boot/limine/
-	cp $(USER_HELLO_ELF)  iso/userspace/hello
-	cp $(USER_WINTEST_PE) iso/userspace/wintest.exe
+	cp $(USER_HELLO_ELF)   iso/userspace/hello
+	cp $(USER_WINTEST_PE)  iso/userspace/wintest.exe
+	cp $(USER_MACTEST_BIN) iso/userspace/mactest
 	cp $(LIMINE_DIR)/limine-bios.sys    iso/boot/limine/
 	cp $(LIMINE_DIR)/limine-bios-cd.bin iso/boot/limine/
 	cp $(LIMINE_DIR)/limine-uefi-cd.bin iso/boot/limine/
@@ -117,4 +132,4 @@ run: iso
 
 clean:
 	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO) \
-	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE)
+	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN)

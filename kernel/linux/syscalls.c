@@ -6,6 +6,7 @@
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/sched/process.h"
+#include "../../kernel/vfs/vfs.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -61,6 +62,11 @@ static int64_t sys_read(uint64_t fd_n, uint64_t buf, uint64_t count,
     fd_entry_t *fe = fd_get(current_fdt(), (int)fd_n);
     if (!fe) return -EBADF;
     if (fe->type == FD_STDIN) return -EAGAIN;
+    if (fe->type == FD_VFS && fe->vnode) {
+        int64_t n = vfs_read(fe->vnode, (void *)buf, (uint64_t)fe->offset, count);
+        if (n > 0) fe->offset += n;
+        return n;
+    }
     (void)buf; (void)count;
     return -EBADF;
 }
@@ -72,23 +78,43 @@ static int64_t sys_write(uint64_t fd_n, uint64_t buf, uint64_t count,
                          uint64_t a6 __attribute__((unused))) {
     fd_entry_t *fe = fd_get(current_fdt(), (int)fd_n);
     if (!fe) return -EBADF;
-    if (fe->type != FD_SERIAL) return -EBADF;
 
-    // buf is a user-space pointer; user pagemap is active so it's directly accessible
-    const char *p   = (const char *)buf;
-    uint64_t    len = count;
-    for (uint64_t i = 0; i < len; i++) serial_putc(p[i]);
-    return (int64_t)len;
+    if (fe->type == FD_SERIAL) {
+        const char *p = (const char *)buf;
+        for (uint64_t i = 0; i < count; i++) serial_putc(p[i]);
+        return (int64_t)count;
+    }
+    if (fe->type == FD_VFS && fe->vnode) {
+        int64_t n = vfs_write(fe->vnode, (const void *)buf,
+                              (uint64_t)fe->offset, count);
+        if (n > 0) fe->offset += n;
+        return n;
+    }
+    return -EBADF;
 }
 
-// ── 2: open (stub) ────────────────────────────────────────────────────────────
-static int64_t sys_open(uint64_t path __attribute__((unused)),
-                        uint64_t flags __attribute__((unused)),
-                        uint64_t mode  __attribute__((unused)),
-                        uint64_t a4 __attribute__((unused)),
-                        uint64_t a5 __attribute__((unused)),
-                        uint64_t a6 __attribute__((unused))) {
-    return -ENOENT;
+// ── 2: open ───────────────────────────────────────────────────────────────────
+static int64_t sys_open(uint64_t path_va, uint64_t flags,
+                        uint64_t mode __attribute__((unused)),
+                        uint64_t a4   __attribute__((unused)),
+                        uint64_t a5   __attribute__((unused)),
+                        uint64_t a6   __attribute__((unused))) {
+    fd_table_t *fdt = current_fdt();
+    if (!fdt) return -EBADF;
+
+    const char *path = (const char *)path_va;
+    int vfs_flags = (int)(flags & 3);   /* O_RDONLY=0, O_WRONLY=1, O_RDWR=2 */
+    vnode_t *vn = NULL;
+    int r = vfs_open(path, vfs_flags, &vn);
+    if (r < 0) return -ENOENT;
+
+    int fd = fd_alloc(fdt, FD_VFS, (uint32_t)flags);
+    if (fd < 0) { vfs_close(vn); return -ENOMEM; }
+
+    fd_entry_t *fe = fd_get(fdt, fd);
+    fe->vnode  = vn;
+    fe->offset = 0;
+    return (int64_t)fd;
 }
 
 // ── 3: close ─────────────────────────────────────────────────────────────────
@@ -102,6 +128,7 @@ static int64_t sys_close(uint64_t fd_n,
     if (!fdt) return -EBADF;
     fd_entry_t *fe = fd_get(fdt, (int)fd_n);
     if (!fe) return -EBADF;
+    if (fe->type == FD_VFS && fe->vnode) vfs_close(fe->vnode);
     fd_free(fdt, (int)fd_n);
     return 0;
 }
@@ -501,14 +528,15 @@ static int64_t sys_clock_gettime(uint64_t clkid __attribute__((unused)),
     return 0;
 }
 
-// ── 257: openat (stub) ────────────────────────────────────────────────────────
-static int64_t sys_openat(uint64_t a1 __attribute__((unused)),
-                          uint64_t a2 __attribute__((unused)),
-                          uint64_t a3 __attribute__((unused)),
-                          uint64_t a4 __attribute__((unused)),
-                          uint64_t a5 __attribute__((unused)),
-                          uint64_t a6 __attribute__((unused))) {
-    return -ENOENT;
+// ── 257: openat ───────────────────────────────────────────────────────────────
+// openat(dirfd, path, flags, mode)
+// dirfd is ignored (we have no cwd yet; all paths are absolute from VFS root)
+static int64_t sys_openat(uint64_t dirfd __attribute__((unused)),
+                           uint64_t path_va, uint64_t flags,
+                           uint64_t mode,
+                           uint64_t a5 __attribute__((unused)),
+                           uint64_t a6 __attribute__((unused))) {
+    return sys_open(path_va, flags, mode, 0, 0, 0);
 }
 
 // ── Registration ──────────────────────────────────────────────────────────────

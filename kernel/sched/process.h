@@ -9,6 +9,7 @@ typedef enum {
     PERSONALITY_KERNEL  = 0, // kernel threads
     PERSONALITY_LINUX   = 1, // ELF / Linux ABI
     PERSONALITY_WINDOWS = 2, // PE  / NT   ABI
+    PERSONALITY_MACOS   = 3, // Mach-O / Mach+BSD ABI
 } personality_t;
 
 // ── Thread context (callee-saved + RSP) ──────────────────────────────────────
@@ -73,6 +74,10 @@ typedef struct process {
             uint64_t image_base;     // loaded PE ImageBase
             uint32_t exit_status;    // process exit code
         } windows;
+        struct {
+            uint64_t mmap_next;      // anonymous mmap allocator (downward)
+            void    *fdt;            // fd_table_t* (reuse Linux fd table)
+        } macos;
     } pdata;
 } process_t;
 
