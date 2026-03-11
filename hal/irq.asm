@@ -14,6 +14,34 @@ irq0_handler:
     pop rax
     iretq
 
+; ── IRQ1: PS/2 Keyboard (vector 33) ───────────────────────────────────────────
+global irq1_handler
+extern kbd_irq_c
+
+irq1_handler:
+    push rax
+    push rcx
+    push rdx
+    push rdi
+    push rsi
+    push r8
+    push r9
+    push r10
+    push r11
+    call kbd_irq_c
+    mov al, 0x20
+    out 0x20, al        ; EOI to master PIC
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rsi
+    pop rdi
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+
 ; ── CPU exception stubs (vectors 0-31) ────────────────────────────────────────
 ; Each stub pushes (error_code=0 or real) and the vector number,
 ; then jumps to isr_common which calls exception_handler(vector, error_code).

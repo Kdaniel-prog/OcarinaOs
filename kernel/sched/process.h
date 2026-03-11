@@ -55,6 +55,7 @@ typedef struct process {
     pagemap_t      *pagemap;
     thread_t       *threads;         // thread list
     struct process *next;
+    uint64_t        capabilities;    // granted capability bitmask (cap_t)
 
     union {
         struct {

@@ -23,6 +23,9 @@
 #include "../../kernel/ipc/ipc_bridge.h"
 #include "../../kernel/macos/macho_loader.h"
 #include "../../kernel/macos/mach_syscall.h"
+#include "../../hal/kbd.h"
+#include "../../kernel/security/caps.h"
+#include "../../kernel/security/perm.h"
 
 volatile uint64_t tick_count = 0;
 
@@ -252,7 +255,7 @@ void kmain(void) {
 
         /* Boot banner */
         fb_set_color(FB_COL_CYAN, FB_COL_BG);
-        fb_puts(" OcarinaOs v0.7  --  Triple-Personality Hybrid Kernel\n");
+        fb_puts(" OcarinaOs v0.8  --  Triple-Personality Hybrid Kernel\n");
         fb_set_color(0x8888AA, FB_COL_BG);
         fb_puts(" Linux  *  Windows  *  macOS\n");
         fb_set_color(FB_COL_GREY, FB_COL_BG);
@@ -281,6 +284,7 @@ void kmain(void) {
     idt_init();
     idt_set_gate(32, irq0_handler, 0x8E);
     pit_init(100);
+    kbd_init();
     sched_init();
 
     linux_syscall_init();
