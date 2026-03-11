@@ -68,8 +68,10 @@ typedef struct process {
             void    *fdt;
         } linux;
         struct {
-            void *handle_table;      // NT HANDLE table (Phase 4)
-            void *token;             // security token  (Phase 4)
+            void    *handle_table;   // handle_table_t* – NT HANDLE table
+            void    *token;          // security token (Phase 5)
+            uint64_t image_base;     // loaded PE ImageBase
+            uint32_t exit_status;    // process exit code
         } windows;
     } pdata;
 } process_t;

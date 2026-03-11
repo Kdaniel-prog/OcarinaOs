@@ -35,8 +35,8 @@ HAL – Hardware Abstraction Layer
 |---|-------|--------|
 | 1 | UEFI bootloader (Limine), serial output, PMM | ✅ Done |
 | 2 | VMM, IDT, PIT, Scheduler, GDT/TSS | ✅ Done |
-| 3 | Linux Personality: ELF loader, ~35 Linux syscalls, SYSCALL/SYSRET | 🔧 In Progress |
-| 4 | Windows Personality: PE loader, ntdll, NT syscalls, Registry | ⏳ Pending |
+| 3 | Linux Personality: ELF loader, ~35 Linux syscalls, SYSCALL/SYSRET | ✅ Done |
+| 4 | Windows Personality: PE loader, NT syscall routing, basic NT syscalls | ✅ Done |
 | 5 | IPC Bridge, VFS, drivers | ⏳ Pending |
 | 6 | macOS Personality: Mach-O loader, Mach/BSD syscalls | ⏳ Pending |
 
@@ -55,7 +55,12 @@ HAL – Hardware Abstraction Layer
 - **SYSCALL/SYSRET** — MSR setup, `swapgs`-based kernel stack switch, dispatch table
 - **ELF64 loader** — parses PT_LOAD segments, maps into user pagemap
 - **Linux syscalls** — `write`, `read`, `mmap`, `brk`, `exit`, `arch_prctl`, `uname`, and ~30 more
-- **Userspace** — static ELF (`userspace/hello`) prints via `write(1,...)` syscall and exits
+- **Linux userspace** — static ELF (`userspace/hello`) prints via `write(1,...)` syscall and exits
+- **PE64 loader** — parses IMAGE_DOS_HEADER / IMAGE_NT_HEADERS64, maps sections with correct permissions
+- **NT syscall routing** — `syscall_dispatch` routes to `nt_dispatch` when personality == PERSONALITY_WINDOWS
+- **NT syscalls** — `NtWriteFile` (0x08), `NtTerminateProcess` (0x2C), `NtClose` (0x0F) implemented
+- **Windows userspace** — static PE64 (`userspace/wintest.exe`) prints via NtWriteFile and exits via NtTerminateProcess
+- **Dual-personality scheduler** — Linux and Windows processes run concurrently in the same scheduler
 
 ---
 
@@ -82,14 +87,21 @@ OcarinaOs/
 │   │   ├── process.h       – PCB + TCB + personality_t
 │   │   ├── sched.c/h       – Round-robin scheduler
 │   │   └── context_switch.asm – Callee-saved context switch
-│   └── linux/
-│       ├── elf.h           – ELF64 type definitions
-│       ├── elf_loader.c/h  – ELF64 parser + loader
-│       ├── fd.c/h          – File descriptor table
-│       ├── syscall.c/h     – MSR setup + syscall dispatch
-│       └── syscalls.c      – ~35 Linux syscall implementations
+│   ├── linux/
+│   │   ├── elf.h           – ELF64 type definitions
+│   │   ├── elf_loader.c/h  – ELF64 parser + loader
+│   │   ├── fd.c/h          – File descriptor table
+│   │   ├── syscall.c/h     – MSR setup + syscall dispatch (routes by personality)
+│   │   └── syscalls.c      – ~35 Linux syscall implementations
+│   └── windows/
+│       ├── pe.h            – PE32+ type definitions (DOS/COFF/Optional/Section headers)
+│       ├── pe_loader.c/h   – PE64 section loader
+│       ├── handle.c/h      – NT HANDLE table
+│       ├── nt_syscall.c/h  – NT syscall table + nt_dispatch
+│       └── nt_syscalls.c   – NT syscall implementations (NtWriteFile, NtTerminateProcess, …)
 ├── userspace/
-│   └── hello.asm           – Static test ELF (write + exit)
+│   ├── hello.asm           – Static test ELF (Linux: write + exit)
+│   └── wintest.asm         – Static test PE64 (Windows: NtWriteFile + NtTerminateProcess)
 ├── tools/limine/            – Limine binaries
 ├── kernel/linker.ld         – Higher-half kernel linker script
 └── Makefile

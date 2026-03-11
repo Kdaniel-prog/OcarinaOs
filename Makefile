@@ -28,7 +28,11 @@ C_SRCS  := kernel/core/main.c \
             kernel/linux/elf_loader.c \
             kernel/linux/fd.c \
             kernel/linux/syscall.c \
-            kernel/linux/syscalls.c
+            kernel/linux/syscalls.c \
+            kernel/windows/pe_loader.c \
+            kernel/windows/handle.c \
+            kernel/windows/nt_syscall.c \
+            kernel/windows/nt_syscalls.c
 
 ASM_SRCS := kernel/sched/context_switch.asm \
             hal/irq.asm \
@@ -44,15 +48,18 @@ LIMINE_DIR := tools/limine
 
 # ── Userspace ─────────────────────────────────────────────────────────────────
 
-USER_HELLO_ASM := userspace/hello.asm
-USER_HELLO_OBJ := userspace/hello.o
-USER_HELLO_ELF := userspace/hello
+USER_HELLO_ASM  := userspace/hello.asm
+USER_HELLO_OBJ  := userspace/hello.o
+USER_HELLO_ELF  := userspace/hello
+
+USER_WINTEST_ASM := userspace/wintest.asm
+USER_WINTEST_PE  := userspace/wintest.exe
 
 .PHONY: all clean iso run userspace
 
 all: $(KERNEL) userspace
 
-userspace: $(USER_HELLO_ELF)
+userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE)
 
 $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
@@ -61,6 +68,10 @@ $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 $(USER_HELLO_OBJ): $(USER_HELLO_ASM)
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
+
+$(USER_WINTEST_PE): $(USER_WINTEST_ASM)
+	$(NASM) -f bin $< -o $@
+	@echo "[BIN] $@"
 
 # ── Kernel ────────────────────────────────────────────────────────────────────
 
@@ -82,7 +93,8 @@ $(KERNEL): $(OBJS) kernel/linker.ld
 iso: $(KERNEL) userspace
 	@mkdir -p iso/boot/limine iso/userspace
 	cp boot/limine.conf iso/boot/limine/
-	cp $(USER_HELLO_ELF) iso/userspace/hello
+	cp $(USER_HELLO_ELF)  iso/userspace/hello
+	cp $(USER_WINTEST_PE) iso/userspace/wintest.exe
 	cp $(LIMINE_DIR)/limine-bios.sys    iso/boot/limine/
 	cp $(LIMINE_DIR)/limine-bios-cd.bin iso/boot/limine/
 	cp $(LIMINE_DIR)/limine-uefi-cd.bin iso/boot/limine/
@@ -105,4 +117,4 @@ run: iso
 
 clean:
 	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO) \
-	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF)
+	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE)

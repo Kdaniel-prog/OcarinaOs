@@ -2,6 +2,9 @@
 #include "../../hal/serial.h"
 #include "../../hal/gdt.h"
 #include "../../hal/per_cpu.h"
+#include "../../kernel/sched/sched.h"
+#include "../../kernel/sched/process.h"
+#include "../../kernel/windows/nt_syscall.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -50,9 +53,15 @@ extern void linux_register_syscalls(syscall_fn_t *table, int max);
 int64_t syscall_dispatch(uint64_t nr,
                          uint64_t a1, uint64_t a2, uint64_t a3,
                          uint64_t a4, uint64_t a5, uint64_t a6) {
+    // Route to the correct personality's syscall handler.
+    thread_t *t = sched_current();
+    if (t && t->process && t->process->personality == PERSONALITY_WINDOWS) {
+        return nt_dispatch(nr, a1, a2, a3, a4, a5, a6);
+    }
+
+    // Default: Linux personality
     if (nr >= SYSCALL_MAX || !syscall_table[nr]) {
-        // Unknown syscall – return -ENOSYS (38)
-        return -38;
+        return -38;  // -ENOSYS
     }
     return syscall_table[nr](a1, a2, a3, a4, a5, a6);
 }

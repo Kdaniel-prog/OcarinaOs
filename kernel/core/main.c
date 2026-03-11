@@ -12,6 +12,9 @@
 #include "../../kernel/linux/syscall.h"
 #include "../../kernel/linux/elf_loader.h"
 #include "../../kernel/linux/fd.h"
+#include "../../kernel/windows/pe_loader.h"
+#include "../../kernel/windows/handle.h"
+#include "../../kernel/windows/nt_syscall.h"
 
 volatile uint64_t tick_count = 0;
 
@@ -54,6 +57,73 @@ static void linux_userspace_trampoline(void) {
     serial_puts("\n");
 
     linux_enter_userspace(rip, rsp, 0x202);   // IF=1, reserved=1
+}
+
+// ── Windows userspace trampoline ──────────────────────────────────────────────
+// Mirrors linux_userspace_trampoline – switches pagemap, then enters ring 3.
+// The same linux_enter_userspace (IRETQ) works for any personality.
+static void windows_userspace_trampoline(void) {
+    thread_t  *t    = sched_current();
+    process_t *proc = t->process;
+
+    vmm_switch_pagemap(proc->pagemap);
+
+    uint64_t rip = t->user_rip;
+    uint64_t rsp = t->user_rsp;
+    t->user_rip  = 0;
+    t->user_rsp  = 0;
+
+    serial_puts("[PE] Entering Windows userspace: rip=0x");
+    serial_hex64(rip);
+    serial_puts(" rsp=0x");
+    serial_hex64(rsp);
+    serial_puts("\n");
+
+    linux_enter_userspace(rip, rsp, 0x202);   // IF=1, reserved=1
+}
+
+// ── Launch a Windows PE binary loaded by Limine ──────────────────────────────
+static void windows_exec(const void *pe_data, size_t pe_size) {
+    process_t *proc = process_create(PERSONALITY_WINDOWS);
+    if (!proc) { serial_puts("[PE] process_create failed.\n"); return; }
+
+    pe_load_result_t res;
+    if (pe_load(pe_data, pe_size, proc->pagemap, &res) != 0) {
+        serial_puts("[PE] PE load failed.\n");
+        return;
+    }
+    serial_puts("[PE] Loaded: entry=0x");
+    serial_hex64(res.entry);
+    serial_puts(" base=0x");
+    serial_hex64(res.image_base);
+    serial_puts("\n");
+
+    // Map user stack (same VA as Linux – each process has its own pagemap)
+    for (uint64_t i = 0; i < USER_STACK_PAGES; i++) {
+        void *phys = pmm_alloc();
+        if (!phys) { serial_puts("[PE] OOM for user stack.\n"); return; }
+        uint64_t virt = USER_STACK_BASE + i * 4096ULL;
+        vmm_map_page(proc->pagemap, virt, (uint64_t)phys,
+                     VMM_USER | VMM_WRITABLE | VMM_NX);
+        uint64_t *kv = phys_to_virt((uint64_t)phys);
+        for (int j = 0; j < 512; j++) kv[j] = 0;
+    }
+
+    // Initialize Windows personality data
+    proc->pdata.windows.handle_table = handle_table_create();
+    proc->pdata.windows.token        = NULL;
+    proc->pdata.windows.image_base   = res.image_base;
+    proc->pdata.windows.exit_status  = 0;
+
+    // Create the main thread
+    thread_t *t = thread_create(proc, windows_userspace_trampoline);
+    if (!t) { serial_puts("[PE] thread_create failed.\n"); return; }
+
+    t->user_rip = res.entry;
+    t->user_rsp = USER_STACK_TOP - 16ULL;   // 16-byte aligned
+
+    sched_add_thread(t);
+    serial_puts("[PE] Windows process queued.\n");
 }
 
 // ── Launch a Linux ELF binary loaded by Limine ───────────────────────────────
@@ -132,23 +202,36 @@ void kmain(void) {
     sched_init();
 
     linux_syscall_init();
+    nt_syscall_init();
 
     serial_puts("[OcarinaOs] All subsystems initialized.\n");
-    serial_puts("[OcarinaOs] Phase 3: Linux personality active.\n");
+    serial_puts("[OcarinaOs] Phase 4: Linux + Windows personalities active.\n");
 
-    // Load the first Limine module as a Linux ELF
+    // Module 0: Linux ELF (hello)
+    // Module 1: Windows PE (wintest.exe)
     if (limine_module_request.response != NULL &&
         limine_module_request.response->module_count > 0) {
-        struct limine_file *mod = limine_module_request.response->modules[0];
-        serial_puts("[OcarinaOs] Module: ");
-        serial_puts(mod->path);
+        struct limine_file *mod0 = limine_module_request.response->modules[0];
+        serial_puts("[OcarinaOs] Linux module: ");
+        serial_puts(mod0->path);
         serial_puts("\n");
-        linux_exec(mod->address, (size_t)mod->size);
+        linux_exec(mod0->address, (size_t)mod0->size);
     } else {
-        serial_puts("[OcarinaOs] No module – running idle.\n");
+        serial_puts("[OcarinaOs] No Linux module – running idle.\n");
+    }
+
+    if (limine_module_request.response != NULL &&
+        limine_module_request.response->module_count > 1) {
+        struct limine_file *mod1 = limine_module_request.response->modules[1];
+        serial_puts("[OcarinaOs] Windows module: ");
+        serial_puts(mod1->path);
+        serial_puts("\n");
+        windows_exec(mod1->address, (size_t)mod1->size);
+    } else {
+        serial_puts("[OcarinaOs] No Windows module.\n");
     }
 
     __asm__ volatile ("sti");
-    sched_yield();              // hand off to the first queued Linux thread
+    sched_yield();
     for (;;) __asm__ volatile ("hlt");
 }
