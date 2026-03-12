@@ -1,0 +1,271 @@
+#include "kshell.h"
+#include "../../hal/kbd.h"
+#include "../../hal/fb.h"
+#include "../../hal/gfx.h"
+#include "../../hal/mouse.h"
+#include "../../hal/serial.h"
+#include "../../kernel/sched/sched.h"
+#include "../../kernel/sched/process.h"
+#include <stdint.h>
+
+extern volatile uint64_t tick_count;
+
+/* ── tiny helpers (no libc) ────────────────────────────────────────────── */
+
+static void ksh_putdec(uint64_t v) {
+    if (v == 0) { fb_putc('0'); return; }
+    char buf[20]; int i = 0;
+    while (v) { buf[i++] = '0' + (int)(v % 10); v /= 10; }
+    for (int j = i - 1; j >= 0; j--) fb_putc(buf[j]);
+}
+
+static int ksh_strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+static int ksh_strncmp(const char *a, const char *b, int n) {
+    while (n-- > 0 && *a && *a == *b) { a++; b++; }
+    return (n < 0) ? 0 : (unsigned char)*a - (unsigned char)*b;
+}
+
+/* ── line input ─────────────────────────────────────────────────────────── */
+
+#define LINE_MAX 256
+
+static void read_line(char *buf, int max) {
+    int pos = 0;
+    while (1) {
+        int c = kbd_getc();
+        if (c == '\n' || c == '\r') {
+            fb_putc('\n');
+            buf[pos] = '\0';
+            return;
+        }
+        if (c == '\b') {
+            if (pos > 0) { pos--; fb_putc('\b'); }
+            continue;
+        }
+        if (c >= 0x20 && c < 0x7F && pos < max - 1) {
+            buf[pos++] = (char)c;
+            fb_putc((char)c);
+        }
+    }
+}
+
+/* ── commands ───────────────────────────────────────────────────────────── */
+
+static void cmd_help(void) {
+    fb_set_color(FB_COL_CYAN, FB_COL_BG);
+    fb_puts(" OcarinaOs Kernel Shell\n");
+    fb_set_color(FB_COL_FG, FB_COL_BG);
+    fb_puts("  help     show this message\n");
+    fb_puts("  clear    clear the screen\n");
+    fb_puts("  version  OS version info\n");
+    fb_puts("  ps       list running threads\n");
+    fb_puts("  uptime   ticks since boot\n");
+    fb_puts("  echo     print text\n");
+    fb_puts("  mouse    show mouse position\n");
+    fb_puts("  gfxdemo  draw graphics demo\n");
+    fb_puts("  reboot   reboot system\n");
+}
+
+static void draw_banner(void) {
+    fb_set_color(FB_COL_CYAN, FB_COL_BG);
+    fb_puts(" OcarinaOs v0.8  --  Triple-Personality Hybrid Kernel\n");
+    fb_set_color(0x8888AA, FB_COL_BG);
+    fb_puts(" Linux  *  Windows  *  macOS\n");
+    fb_set_color(FB_COL_GREY, FB_COL_BG);
+    fb_puts(" -------------------------------------------------------\n");
+    fb_set_color(FB_COL_FG, FB_COL_BG);
+}
+
+static void cmd_clear(void) {
+    fb_clear();
+    draw_banner();
+}
+
+static void cmd_version(void) {
+    fb_set_color(FB_COL_CYAN, FB_COL_BG);
+    fb_puts(" OcarinaOs");
+    fb_set_color(FB_COL_FG, FB_COL_BG);
+    fb_puts(" v0.8  (Phase 7b - Interactive Shell)\n");
+    fb_puts("  Personalities : Linux (ELF), Windows (PE), macOS (Mach-O)\n");
+    fb_puts("  Architecture  : x86_64\n");
+    fb_puts("  Bootloader    : Limine\n");
+    fb_puts("  Build date    : " __DATE__ "\n");
+}
+
+static const char *personality_name(personality_t p) {
+    switch (p) {
+        case PERSONALITY_KERNEL:  return "kernel ";
+        case PERSONALITY_LINUX:   return "linux  ";
+        case PERSONALITY_WINDOWS: return "windows";
+        case PERSONALITY_MACOS:   return "macos  ";
+        default:                  return "?      ";
+    }
+}
+
+static const char *state_name(thread_state_t s) {
+    switch (s) {
+        case THREAD_READY:   return "ready";
+        case THREAD_RUNNING: return "run  ";
+        case THREAD_BLOCKED: return "blk  ";
+        case THREAD_DEAD:    return "dead ";
+        default:             return "?    ";
+    }
+}
+
+static void cmd_ps(void) {
+    thread_t *head = sched_run_queue_head();
+    fb_set_color(FB_COL_CYAN, FB_COL_BG);
+    fb_puts("  TID  PID  PERSONALITY  STATE\n");
+    fb_puts("  ---  ---  -----------  -----\n");
+    fb_set_color(FB_COL_FG, FB_COL_BG);
+    if (!head) { fb_puts("  (empty)\n"); return; }
+    thread_t *t = head;
+    do {
+        fb_puts("  ");
+        ksh_putdec(t->tid);
+        fb_puts("    ");
+        ksh_putdec(t->process ? t->process->pid : 0);
+        fb_puts("    ");
+        fb_puts(personality_name(t->process ? t->process->personality
+                                             : PERSONALITY_KERNEL));
+        fb_puts("  ");
+        fb_puts(state_name(t->state));
+        fb_putc('\n');
+        t = t->next;
+    } while (t && t != head);
+}
+
+static void cmd_uptime(void) {
+    uint64_t ticks = tick_count;
+    uint64_t secs  = ticks / 100;
+    fb_puts("  Uptime: ");
+    ksh_putdec(secs);
+    fb_puts("s  (");
+    ksh_putdec(ticks);
+    fb_puts(" ticks @ 100 Hz)\n");
+}
+
+static void cmd_echo(const char *args) {
+    fb_puts("  ");
+    fb_puts(args);
+    fb_putc('\n');
+}
+
+static void cmd_mouse(void) {
+    fb_puts("  Mouse: x=");
+    ksh_putdec((uint64_t)mouse_get_x());
+    fb_puts("  y=");
+    ksh_putdec((uint64_t)mouse_get_y());
+    fb_puts("  buttons=0x");
+    fb_putc("0123456789abcdef"[mouse_get_buttons() & 0xF]);
+    fb_putc('\n');
+}
+
+static void cmd_gfxdemo(void) {
+    gfx_cursor_hide();
+
+    uint64_t w = fb_get_width();
+    uint64_t h = fb_get_height();
+
+    /* Coloured panel strip across the top */
+    static const uint32_t cols[] = {
+        0xFF4444, 0xFF8800, 0xFFCC00, 0x33CC55,
+        0x00D4FF, 0x4488FF, 0x9944FF, 0xFF44AA
+    };
+    int stripe_w = (int)w / 8;
+    for (int i = 0; i < 8; i++)
+        gfx_fill_rect(i * stripe_w, 0, stripe_w, 24, cols[i]);
+
+    /* Three coloured windows */
+    struct { int x,y,w,h; uint32_t border, fill; } wins[] = {
+        { 40,  50,  200, 110, 0x00D4FF, 0x182030 },
+        { 270, 70,  220, 120, 0x33CC55, 0x101A10 },
+        { 130, 190, 240, 100, 0xFF8800, 0x201810 },
+    };
+    for (int i = 0; i < 3; i++) {
+        gfx_fill_rect(wins[i].x + 1, wins[i].y + 1,
+                      wins[i].w - 2, wins[i].h - 2, wins[i].fill);
+        gfx_draw_rect(wins[i].x, wins[i].y,
+                      wins[i].w, wins[i].h, wins[i].border);
+        /* Title bar */
+        gfx_fill_rect(wins[i].x + 1, wins[i].y + 1,
+                      wins[i].w - 2, 14, wins[i].border);
+    }
+
+    /* Diagonal gradient dots */
+    for (int i = 0; i < 80; i++) {
+        int gx = (int)w - 120 + (i % 10) * 10;
+        int gy = 40 + (i / 10) * 10;
+        uint32_t c = 0x002020 + (uint32_t)(i * 3) * 0x010101;
+        gfx_fill_rect(gx, gy, 8, 8, c);
+    }
+
+    /* Border around entire screen */
+    gfx_draw_rect(0, 0, (int)w, (int)h, 0x444466);
+
+    /* Restore cursor at centre */
+    gfx_cursor_init((int)w / 2, (int)h / 2);
+
+    fb_set_color(FB_COL_GREEN, FB_COL_BG);
+    fb_puts("  gfxdemo drawn.\n");
+    fb_set_color(FB_COL_FG, FB_COL_BG);
+}
+
+static void cmd_reboot(void) {
+    fb_set_color(FB_COL_YELLOW, FB_COL_BG);
+    fb_puts(" Rebooting...\n");
+    __asm__ volatile ("mov $0xFE, %%al; out %%al, $0x64" ::: "rax");
+    for (;;) __asm__ volatile ("hlt");
+}
+
+/* ── dispatch ───────────────────────────────────────────────────────────── */
+
+static void dispatch(char *line) {
+    while (*line == ' ') line++;
+    if (!*line) return;
+
+    if (ksh_strcmp(line, "help")    == 0) { cmd_help();    return; }
+    if (ksh_strcmp(line, "clear")   == 0) { cmd_clear();   return; }
+    if (ksh_strcmp(line, "version") == 0) { cmd_version(); return; }
+    if (ksh_strcmp(line, "ps")      == 0) { cmd_ps();      return; }
+    if (ksh_strcmp(line, "uptime")  == 0) { cmd_uptime();  return; }
+    if (ksh_strcmp(line, "reboot")  == 0) { cmd_reboot();  return; }
+    if (ksh_strcmp(line, "mouse")   == 0) { cmd_mouse();   return; }
+    if (ksh_strcmp(line, "gfxdemo") == 0) { cmd_gfxdemo(); return; }
+    if (ksh_strncmp(line, "echo ", 5) == 0) { cmd_echo(line + 5); return; }
+    if (ksh_strcmp(line, "echo")    == 0) { fb_putc('\n'); return; }
+
+    fb_set_color(FB_COL_RED, FB_COL_BG);
+    fb_puts("  unknown: ");
+    fb_puts(line);
+    fb_set_color(FB_COL_FG, FB_COL_BG);
+    fb_putc('\n');
+}
+
+/* ── main shell loop ────────────────────────────────────────────────────── */
+
+void kshell_run(void) {
+    /* Wait ~0.5s for userspace processes to print their output */
+    uint64_t start = tick_count;
+    while (tick_count - start < 50)
+        __asm__ volatile ("hlt");
+
+    serial_puts("[kshell] Interactive kernel shell started.\n");
+
+    fb_set_color(FB_COL_GREEN, FB_COL_BG);
+    fb_puts("\n [kshell] ready. Type 'help' for commands.\n");
+    fb_set_color(FB_COL_FG, FB_COL_BG);
+
+    char line[LINE_MAX];
+    while (1) {
+        fb_set_color(FB_COL_GREEN, FB_COL_BG);
+        fb_puts(" ocarina> ");
+        fb_set_color(FB_COL_FG, FB_COL_BG);
+        read_line(line, LINE_MAX);
+        dispatch(line);
+    }
+}

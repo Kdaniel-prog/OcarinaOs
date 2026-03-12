@@ -22,6 +22,12 @@ void fb_set_color(uint32_t fg, uint32_t bg);
 /* Fill screen with current background colour and reset cursor. */
 void fb_clear(void);
 
+/* Raw framebuffer info – for the gfx layer. */
+uint8_t  *fb_get_base(void);
+uint64_t  fb_get_width(void);
+uint64_t  fb_get_height(void);
+uint64_t  fb_get_pitch(void);
+
 /* Colours used by the boot banner (also available to main.c). */
 #define FB_COL_BG      0x0E0E1A   /* dark navy                 */
 #define FB_COL_FG      0xD0D0D0   /* light grey (default text) */

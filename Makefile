@@ -19,6 +19,9 @@ NASMFLAGS := -f elf64
 C_SRCS  := kernel/core/main.c \
             hal/serial.c \
             hal/fb.c \
+            hal/gfx.c \
+            hal/kbd.c \
+            hal/mouse.c \
             hal/limine_requests.c \
             hal/idt.c \
             hal/pit.c \
@@ -40,7 +43,8 @@ C_SRCS  := kernel/core/main.c \
             kernel/vfs/procfs.c \
             kernel/ipc/ipc_bridge.c \
             kernel/macos/macho_loader.c \
-            kernel/macos/mach_syscall.c
+            kernel/macos/mach_syscall.c \
+            kernel/shell/kshell.c
 
 ASM_SRCS := kernel/sched/context_switch.asm \
             hal/irq.asm \

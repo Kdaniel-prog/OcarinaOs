@@ -101,6 +101,10 @@ void sched_yield(void) {
     sched_tick();
 }
 
+thread_t *sched_run_queue_head(void) {
+    return run_queue;
+}
+
 // ── Init ──────────────────────────────────────────────────────────────────────
 
 void sched_init(void) {

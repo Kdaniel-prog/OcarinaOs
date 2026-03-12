@@ -111,6 +111,9 @@ static const uint8_t font8x8[128][8] = {
 /* ── Framebuffer state ────────────────────────────────────────────── */
 #define FONT_W  8
 #define FONT_H  8
+#define CHAR_W  9   /* glyph + 1px right gap  */
+#define CHAR_H  9   /* glyph + 1px bottom gap (equal to CHAR_W → no stretch) */
+#define TOP_MARGIN 8 /* blank pixel rows at screen top */
 
 static uint8_t  *fb_base  = NULL;
 static uint64_t  fb_w     = 0;
@@ -135,23 +138,23 @@ static void draw_glyph(uint64_t px, uint64_t py, unsigned char c) {
         uint8_t bits = g[row];
         for (int col = 0; col < FONT_W; col++)
             put_pixel(px + col, py + row,
-                      (bits & (0x80u >> col)) ? fg_col : bg_col);
+                      (bits & (1u << col)) ? fg_col : bg_col);
     }
 }
 
 static void scroll_up(void) {
-    /* Move all rows up by FONT_H pixels using 8-byte chunks. */
+    /* Move all rows up by CHAR_H pixels using 8-byte chunks. */
     uint8_t  *dst   = fb_base;
-    uint8_t  *src   = fb_base + (uint64_t)FONT_H * fb_pitch;
-    uint64_t  nbytes = (fb_h - FONT_H) * fb_pitch;
+    uint8_t  *src   = fb_base + (uint64_t)CHAR_H * fb_pitch;
+    uint64_t  nbytes = (fb_h - CHAR_H) * fb_pitch;
     uint64_t *d64 = (uint64_t *)dst;
     uint64_t *s64 = (uint64_t *)src;
     uint64_t  n64 = nbytes / 8;
     for (uint64_t i = 0; i < n64; i++) d64[i] = s64[i];
 
-    /* Clear the last FONT_H rows. */
-    uint64_t *last = (uint64_t *)(fb_base + (fb_h - FONT_H) * fb_pitch);
-    uint64_t  clear64 = (uint64_t)FONT_H * fb_pitch / 8;
+    /* Clear the last CHAR_H rows. */
+    uint64_t *last = (uint64_t *)(fb_base + (fb_h - CHAR_H) * fb_pitch);
+    uint64_t  clear64 = (uint64_t)CHAR_H * fb_pitch / 8;
     uint64_t  bg64  = ((uint64_t)bg_col << 32) | bg_col;
     for (uint64_t i = 0; i < clear64; i++) last[i] = bg64;
 }
@@ -172,20 +175,29 @@ void fb_init(void *addr, uint64_t width, uint64_t height,
 void fb_putc(char c) {
     if (!fb_ready) return;
     if (c == '\r') { cur_x = 0; return; }
+    if (c == '\b') {
+        if (cur_x >= CHAR_W) {
+            cur_x -= CHAR_W;
+            for (int row = 0; row < CHAR_H; row++)
+                for (int col = 0; col < CHAR_W; col++)
+                    put_pixel(cur_x + col, cur_y + row, bg_col);
+        }
+        return;
+    }
     if (c == '\n') {
         cur_x  = 0;
-        cur_y += FONT_H;
-        if (cur_y + FONT_H > fb_h) { scroll_up(); cur_y = fb_h - FONT_H; }
+        cur_y += CHAR_H;
+        if (cur_y + CHAR_H > fb_h) { scroll_up(); cur_y = fb_h - CHAR_H; }
         return;
     }
     unsigned char uc = (unsigned char)c;
     if (uc < 0x20 || uc > 0x7E) uc = ' ';
     draw_glyph(cur_x, cur_y, uc);
-    cur_x += FONT_W;
-    if (cur_x + FONT_W > fb_w) {
+    cur_x += CHAR_W;
+    if (cur_x + CHAR_W > fb_w) {
         cur_x  = 0;
-        cur_y += FONT_H;
-        if (cur_y + FONT_H > fb_h) { scroll_up(); cur_y = fb_h - FONT_H; }
+        cur_y += CHAR_H;
+        if (cur_y + CHAR_H > fb_h) { scroll_up(); cur_y = fb_h - CHAR_H; }
     }
 }
 
@@ -205,5 +217,10 @@ void fb_clear(void) {
     uint64_t *p      = (uint64_t *)fb_base;
     for (uint64_t i = 0; i < total64; i++) p[i] = bg64;
     cur_x = 0;
-    cur_y = 0;
+    cur_y = TOP_MARGIN;
 }
+
+uint8_t  *fb_get_base(void)   { return fb_base; }
+uint64_t  fb_get_width(void)  { return fb_w; }
+uint64_t  fb_get_height(void) { return fb_h; }
+uint64_t  fb_get_pitch(void)  { return fb_pitch; }

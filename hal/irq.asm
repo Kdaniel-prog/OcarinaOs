@@ -42,6 +42,36 @@ irq1_handler:
     pop rax
     iretq
 
+; ── IRQ12: PS/2 Mouse (vector 44) ─────────────────────────────────────────────
+global irq12_handler
+extern mouse_irq_c
+
+irq12_handler:
+    push rax
+    push rcx
+    push rdx
+    push rdi
+    push rsi
+    push r8
+    push r9
+    push r10
+    push r11
+    call mouse_irq_c
+    mov al, 0x20
+    out 0xA0, al        ; EOI to slave PIC
+    mov al, 0x20
+    out 0x20, al        ; EOI to master PIC
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rsi
+    pop rdi
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+
 ; ── CPU exception stubs (vectors 0-31) ────────────────────────────────────────
 ; Each stub pushes (error_code=0 or real) and the vector number,
 ; then jumps to isr_common which calls exception_handler(vector, error_code).

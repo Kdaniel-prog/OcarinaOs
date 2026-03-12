@@ -1,0 +1,11 @@
+#pragma once
+#include <stdint.h>
+
+/* PS/2 mouse driver (IRQ12, scancode set 1, 3-byte packets). */
+
+void    mouse_init(void);
+void    mouse_irq_c(void);     /* called from irq12_handler (irq.asm)  */
+
+int32_t mouse_get_x(void);
+int32_t mouse_get_y(void);
+uint8_t mouse_get_buttons(void); /* bit0=left  bit1=right  bit2=middle */

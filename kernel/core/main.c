@@ -24,8 +24,11 @@
 #include "../../kernel/macos/macho_loader.h"
 #include "../../kernel/macos/mach_syscall.h"
 #include "../../hal/kbd.h"
+#include "../../hal/gfx.h"
+#include "../../hal/mouse.h"
 #include "../../kernel/security/caps.h"
 #include "../../kernel/security/perm.h"
+#include "../../kernel/shell/kshell.h"
 
 volatile uint64_t tick_count = 0;
 
@@ -285,6 +288,7 @@ void kmain(void) {
     idt_set_gate(32, irq0_handler, 0x8E);
     pit_init(100);
     kbd_init();
+    mouse_init();
     sched_init();
 
     linux_syscall_init();
@@ -307,7 +311,7 @@ void kmain(void) {
     mach_syscall_init();
 
     serial_puts("[OcarinaOs] All subsystems initialized.\n");
-    serial_puts("[OcarinaOs] Phase 6: Linux + Windows + macOS personalities active.\n");
+    serial_puts("[OcarinaOs] Phase 7b: Linux + Windows + macOS + interactive kshell active.\n");
 
     // Module 0: Linux ELF (hello)
     // Module 1: Windows PE (wintest.exe)
@@ -342,6 +346,13 @@ void kmain(void) {
         macos_exec(mod2->address, (size_t)mod2->size);
     } else {
         serial_puts("[OcarinaOs] No macOS module.\n");
+    }
+
+    /* ── Kernel shell thread ─────────────────────────────────────────── */
+    process_t *ksh_proc = process_create(PERSONALITY_KERNEL);
+    if (ksh_proc) {
+        thread_t *ksh_t = thread_create(ksh_proc, kshell_run);
+        if (ksh_t) sched_add_thread(ksh_t);
     }
 
     __asm__ volatile ("sti");
