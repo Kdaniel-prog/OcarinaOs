@@ -293,6 +293,7 @@ void kmain(void) {
     kbd_init();
     mouse_init();
     mouse_set_button_handler(wm_handle_click);
+    mouse_set_move_handler(wm_handle_move);
     wm_init();
     sched_init();
 

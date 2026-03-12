@@ -34,7 +34,8 @@ static int32_t  abs_y    = 0;
 static uint8_t  buttons  = 0;
 static uint8_t  prev_btn = 0;
 
-static void (*btn_handler)(int x, int y, uint8_t pressed) = (void*)0;
+static void (*btn_handler) (int x, int y, uint8_t pressed) = (void*)0;
+static void (*move_handler)(int x, int y, uint8_t buttons) = (void*)0;
 
 void mouse_irq_c(void) {
     uint8_t data = inb(0x60);
@@ -72,6 +73,10 @@ void mouse_irq_c(void) {
     if (pressed && btn_handler)
         btn_handler((int)abs_x, (int)abs_y, pressed);
     prev_btn = buttons;
+
+    /* Fire move callback on every packet (drag, hover, etc.). */
+    if (move_handler)
+        move_handler((int)abs_x, (int)abs_y, buttons);
 }
 
 int32_t mouse_get_x(void)       { return abs_x; }
@@ -80,6 +85,10 @@ uint8_t mouse_get_buttons(void) { return buttons; }
 
 void mouse_set_button_handler(void (*fn)(int x, int y, uint8_t pressed)) {
     btn_handler = fn;
+}
+
+void mouse_set_move_handler(void (*fn)(int x, int y, uint8_t buttons)) {
+    move_handler = fn;
 }
 
 /* ── Initialisation ──────────────────────────────────────────────────────── */

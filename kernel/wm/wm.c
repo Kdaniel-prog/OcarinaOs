@@ -19,6 +19,11 @@ static window_t *wins[WM_MAX_WINDOWS];
 static int       win_count = 0;
 static int       next_id   = 1;
 
+/* Drag state (-1 = not dragging) */
+static int drag_id = -1;
+static int drag_ox = 0;   /* cursor X offset from window origin at drag start */
+static int drag_oy = 0;   /* cursor Y offset from window origin at drag start */
+
 /* ── Helpers ─────────────────────────────────────────────────────────────── */
 
 static int find_slot(void) {
@@ -140,6 +145,7 @@ void wm_handle_click(int mx, int my, uint8_t btn) {
         int bx = w->x + w->w - 16;
         int by = w->y + 2;
         if (mx >= bx && mx < bx + 14 && my >= by && my < by + 14) {
+            drag_id = -1;
             wm_close(w->id);
             return;
         }
@@ -148,9 +154,49 @@ void wm_handle_click(int mx, int my, uint8_t btn) {
         for (int j = 0; j < WM_MAX_WINDOWS; j++)
             if (wins[j]) wins[j]->focused = 0;
         w->focused = 1;
+
+        /* Start drag if click is on the title bar */
+        if (my < w->y + WM_TITLE_H) {
+            drag_id = w->id;
+            drag_ox  = mx - w->x;
+            drag_oy  = my - w->y;
+        }
+
         wm_redraw_all();
         return;
     }
+}
+
+void wm_handle_move(int mx, int my, uint8_t buttons) {
+    /* Cancel drag if left button was released */
+    if (drag_id >= 0 && !(buttons & 0x01)) {
+        drag_id = -1;
+        return;
+    }
+    if (drag_id < 0 || !(buttons & 0x01)) return;
+
+    int i = find_id(drag_id);
+    if (i < 0) { drag_id = -1; return; }
+    window_t *w = wins[i];
+
+    int new_x = mx - drag_ox;
+    int new_y = my - drag_oy;
+
+    /* Clamp: title bar must stay fully on screen vertically;
+     * allow partial off-screen horizontally but keep >=20px visible. */
+    if (new_y < 0) new_y = 0;
+    int sw = (int)fb_get_width();
+    int sh = (int)fb_get_height();
+    if (new_x + w->w < 20)          new_x = 20 - w->w;
+    if (new_x > sw - 20)            new_x = sw - 20;
+    if (new_y > sh - WM_TITLE_H)    new_y = sh - WM_TITLE_H;
+
+    if (new_x == w->x && new_y == w->y) return;   /* no change */
+
+    erase_window(w);
+    w->x = new_x;
+    w->y = new_y;
+    wm_redraw_all();
 }
 
 window_t *wm_get(int id) {

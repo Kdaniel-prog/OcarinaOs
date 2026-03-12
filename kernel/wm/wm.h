@@ -18,6 +18,7 @@ void      wm_close(int id);
 void      wm_redraw(int id);
 void      wm_redraw_all(void);
 void      wm_handle_click(int x, int y, uint8_t btn);
+void      wm_handle_move (int x, int y, uint8_t buttons); /* drag support */
 window_t *wm_get(int id);
 int       wm_count(void);
 window_t *wm_get_by_index(int i);

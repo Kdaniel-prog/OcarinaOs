@@ -13,3 +13,7 @@ uint8_t mouse_get_buttons(void); /* bit0=left  bit1=right  bit2=middle */
 /* Register a callback fired on button press (edge, not held).
  * fn(x, y, pressed_bits) – called from IRQ context, keep it short. */
 void mouse_set_button_handler(void (*fn)(int x, int y, uint8_t pressed));
+
+/* Register a callback fired on every mouse event (move or button change).
+ * fn(x, y, buttons) – buttons = currently held bitmask (bit0=left). */
+void mouse_set_move_handler(void (*fn)(int x, int y, uint8_t buttons));
