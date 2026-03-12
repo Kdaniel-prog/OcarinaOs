@@ -12,6 +12,10 @@ void gfx_vline      (int x, int y, int len, uint32_t color);
 void gfx_fill_rect  (int x, int y, int w, int h, uint32_t color);
 void gfx_draw_rect  (int x, int y, int w, int h, uint32_t color);
 
+void gfx_fill_ellipse         (int cx, int cy, int rx, int ry, uint32_t col);
+void gfx_draw_ellipse         (int cx, int cy, int rx, int ry, uint32_t col);
+void gfx_fill_ellipse_partial (int cx, int cy, int rx, int ry, int y_from, int y_to, uint32_t col);
+
 /* ── Software mouse cursor ────────────────────────────────────────────────
  * gfx_cursor_init  – draw cursor at (x,y) for the first time
  * gfx_cursor_move  – erase old position, save bg, redraw at new position

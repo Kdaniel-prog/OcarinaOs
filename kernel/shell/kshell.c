@@ -1,6 +1,5 @@
 #include "kshell.h"
 #include "version.h"
-#include "version.h"
 #include "../../hal/kbd.h"
 #include "../../hal/fb.h"
 #include "../../hal/gfx.h"
@@ -11,6 +10,8 @@
 #include "../../kernel/sched/process.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/wm/wm.h"
+#include "../../kernel/vfs/vfs.h"
+#include "../../kernel/vfs/ramfs.h"
 #include <stdint.h>
 
 extern volatile uint64_t tick_count;
@@ -34,6 +35,14 @@ static int ksh_strncmp(const char *a, const char *b, int n) {
     return (n < 0) ? 0 : (unsigned char)*a - (unsigned char)*b;
 }
 
+/* Return pointer to first non-space char after command name */
+static const char *arg_start(const char *line, const char *cmd) {
+    int n = 0; while (cmd[n]) n++;
+    const char *p = line + n;
+    while (*p == ' ') p++;
+    return p;
+}
+
 /* ── line input ─────────────────────────────────────────────────────────── */
 
 #define LINE_MAX 256
@@ -42,19 +51,12 @@ static void read_line(char *buf, int max) {
     int pos = 0;
     while (1) {
         int c = kbd_getc();
-        if (c == '\n' || c == '\r') {
-            fb_putc('\n');
-            buf[pos] = '\0';
-            return;
-        }
-        if (c == '\b') {
-            if (pos > 0) { pos--; fb_putc('\b'); }
-            continue;
-        }
-        if (c >= 0x20 && c < 0x7F && pos < max - 1) {
-            buf[pos++] = (char)c;
-            fb_putc((char)c);
-        }
+        if (c == '\n' || c == '\r') { fb_putc('\n'); buf[pos] = '\0'; return; }
+        if (c == 0x03) { /* Ctrl+C */ fb_puts(" ^C\n"); buf[0] = '\0'; return; }
+        if (c == 0x0C) { /* Ctrl+L */ fb_clear(); buf[0] = '\0'; return; }
+        if (c == '\b') { if (pos > 0) { pos--; fb_putc('\b'); } continue; }
+        if ((unsigned char)c < 0x20) continue;  /* ignore other control chars */
+        if (pos < max - 1) { fb_putc((char)c); buf[pos++] = (char)c; }
     }
 }
 
@@ -79,6 +81,16 @@ static void cmd_help(void) {
     fb_puts("  reboot   reboot system\n");
     fb_puts("  bios     reboot into firmware setup\n");
     fb_puts("  shutdown power off the machine\n");
+    fb_puts("  ls [path]         list directory\n");
+    fb_puts("  cat <path>        print file\n");
+    fb_puts("  pwd               print working directory\n");
+    fb_puts("  whoami            print current user\n");
+    fb_puts("  uname             print OS info\n");
+    fb_puts("  mkdir <name>      create directory\n");
+    fb_puts("  touch <name>      create empty file\n");
+    fb_puts("  rm <name>         remove file/dir\n");
+    fb_puts("  neofetch          system info\n");
+    fb_puts("  write <name> <content>  write file\n");
 }
 
 static void draw_banner(void) {
@@ -100,8 +112,7 @@ static void cmd_version(void) {
     fb_set_color(FB_COL_CYAN, FB_COL_BG);
     fb_puts(" " OS_NAME);
     fb_set_color(FB_COL_FG, FB_COL_BG);
-    fb_puts(" " OS_VERSION_STR "  (Phase 11 - Desktop Environment)
-");
+    fb_puts(" " OS_VERSION_STR "  (Phase 11 - Desktop Environment)\n");
     fb_puts("  Personalities : Linux (ELF), Windows (PE), macOS (Mach-O)\n");
     fb_puts("  Architecture  : x86_64\n");
     fb_puts("  Bootloader    : Limine\n");
@@ -303,6 +314,152 @@ static void cmd_shutdown(void) {
     firmware_shutdown();
 }
 
+/* ── helper: print integer ── */
+__attribute__((unused))
+static void ksh_putint(int v) {
+    if (v < 0) { fb_putc('-'); v = -v; }
+    ksh_putdec((uint64_t)v);
+}
+
+/* ── ls [path] ── */
+static void cmd_ls(const char *arg) {
+    const char *path = (arg && arg[0]) ? arg : "/";
+    vnode_t *dir = (void*)0;
+    if (vfs_lookup(path, &dir) != 0 || !dir) {
+        fb_set_color(FB_COL_RED, FB_COL_BG);
+        fb_puts(" ls: no such directory: "); fb_puts(path); fb_putc('\n');
+        fb_set_color(FB_COL_FG, FB_COL_BG);
+        return;
+    }
+    if (dir->type != VFS_TYPE_DIR) {
+        fb_set_color(FB_COL_RED, FB_COL_BG);
+        fb_puts(" ls: not a directory\n");
+        fb_set_color(FB_COL_FG, FB_COL_BG);
+        return;
+    }
+    char name[64]; uint16_t type;
+    for (int i = 0; ramfs_readdir(dir, i, name, &type) == 0; i++) {
+        if (type == VFS_TYPE_DIR) {
+            fb_set_color(0x4488FF, FB_COL_BG);
+            fb_puts(" "); fb_puts(name); fb_puts("/\n");
+        } else {
+            fb_set_color(FB_COL_FG, FB_COL_BG);
+            fb_puts(" "); fb_puts(name); fb_putc('\n');
+        }
+    }
+    fb_set_color(FB_COL_FG, FB_COL_BG);
+}
+
+/* ── cat <path> ── */
+static void cmd_cat(const char *arg) {
+    if (!arg || !arg[0]) { fb_puts(" Usage: cat <path>\n"); return; }
+    vnode_t *vn = (void*)0;
+    if (vfs_open(arg, VFS_O_RDONLY, &vn) != 0 || !vn) {
+        fb_set_color(FB_COL_RED, FB_COL_BG);
+        fb_puts(" cat: cannot open: "); fb_puts(arg); fb_putc('\n');
+        fb_set_color(FB_COL_FG, FB_COL_BG);
+        return;
+    }
+    char buf[256]; int64_t n; uint64_t off = 0;
+    while ((n = vfs_read(vn, buf, off, sizeof(buf) - 1)) > 0) {
+        buf[n] = '\0';
+        fb_puts(buf);
+        off += (uint64_t)n;
+    }
+    vfs_close(vn);
+}
+
+/* ── pwd ── */
+static void cmd_pwd(void) { fb_puts(" /\n"); }
+
+/* ── whoami ── */
+static void cmd_whoami(void) { fb_puts(" root\n"); }
+
+/* ── uname ── */
+static void cmd_uname(const char *arg) {
+    (void)arg;
+    fb_set_color(FB_COL_CYAN, FB_COL_BG);
+    fb_puts(" " OS_NAME " " OS_VERSION_STR " x86_64\n");
+    fb_set_color(FB_COL_FG, FB_COL_BG);
+}
+
+/* ── mkdir <name> ── */
+static void cmd_mkdir(const char *arg) {
+    if (!arg || !arg[0]) { fb_puts(" Usage: mkdir <name>\n"); return; }
+    vnode_t *v = ramfs_mkdir(ramfs_root(), arg);
+    if (v) { fb_puts(" mkdir: created /"); fb_puts(arg); fb_putc('\n'); }
+    else   { fb_set_color(FB_COL_RED, FB_COL_BG); fb_puts(" mkdir: failed\n"); fb_set_color(FB_COL_FG, FB_COL_BG); }
+}
+
+/* ── touch <name> ── */
+static void cmd_touch(const char *arg) {
+    if (!arg || !arg[0]) { fb_puts(" Usage: touch <name>\n"); return; }
+    vnode_t *v = ramfs_create_file(ramfs_root(), arg, "", 0);
+    if (v) { fb_puts(" touch: created /"); fb_puts(arg); fb_putc('\n'); }
+    else   { fb_set_color(FB_COL_RED, FB_COL_BG); fb_puts(" touch: failed\n"); fb_set_color(FB_COL_FG, FB_COL_BG); }
+}
+
+/* ── rm <name> ── */
+static void cmd_rm(const char *arg) {
+    if (!arg || !arg[0]) { fb_puts(" Usage: rm <name>\n"); return; }
+    if (ramfs_remove(ramfs_root(), arg) == 0) {
+        fb_puts(" rm: removed /"); fb_puts(arg); fb_putc('\n');
+    } else {
+        fb_set_color(FB_COL_RED, FB_COL_BG);
+        fb_puts(" rm: not found: /"); fb_puts(arg); fb_putc('\n');
+        fb_set_color(FB_COL_FG, FB_COL_BG);
+    }
+}
+
+/* ── neofetch ── */
+static void cmd_neofetch(void) {
+    fb_set_color(0x00D4FF, FB_COL_BG);
+    fb_puts("      _____\n");
+    fb_puts("    /       \\___      ");
+    fb_set_color(0x00D4FF, FB_COL_BG); fb_puts(OS_NAME " " OS_VERSION_STR "\n");
+    fb_set_color(0x00D4FF, FB_COL_BG);
+    fb_puts("   | o  o  o \\     ");
+    fb_set_color(FB_COL_FG, FB_COL_BG); fb_puts("-------------------\n");
+    fb_set_color(0x00D4FF, FB_COL_BG);
+    fb_puts("   |    [=] /      ");
+    fb_set_color(0x888899, FB_COL_BG); fb_puts("OS:   ");
+    fb_set_color(FB_COL_FG, FB_COL_BG); fb_puts(OS_NAME " " OS_VERSION_STR "\n");
+    fb_set_color(0x00D4FF, FB_COL_BG);
+    fb_puts("    \\ o  o /       ");
+    fb_set_color(0x888899, FB_COL_BG); fb_puts("Kernel: ");
+    fb_set_color(FB_COL_FG, FB_COL_BG); fb_puts("x86_64 ring-0\n");
+    fb_set_color(0x00D4FF, FB_COL_BG);
+    fb_puts("     \\____/        ");
+    fb_set_color(0x888899, FB_COL_BG); fb_puts("Shell:  ");
+    fb_set_color(FB_COL_FG, FB_COL_BG); fb_puts("kshell\n");
+    fb_puts("                   ");
+    fb_set_color(0x888899, FB_COL_BG); fb_puts("Pers:   ");
+    fb_set_color(FB_COL_FG, FB_COL_BG); fb_puts("Linux / Windows / macOS\n");
+    fb_puts("                   ");
+    fb_set_color(0x888899, FB_COL_BG); fb_puts("Boot:   ");
+    fb_set_color(FB_COL_FG, FB_COL_BG); fb_puts("Limine UEFI/BIOS\n");
+    fb_puts("                   ");
+    fb_set_color(0x888899, FB_COL_BG); fb_puts("Uptime: ");
+    fb_set_color(FB_COL_FG, FB_COL_BG); ksh_putdec(tick_count / 100); fb_puts("s\n");
+}
+
+/* ── write <path> <content> ── */
+static void cmd_write(const char *arg) {
+    if (!arg || !arg[0]) { fb_puts(" Usage: write <name> <content>\n"); return; }
+    /* Find space between name and content */
+    const char *p = arg;
+    while (*p && *p != ' ') p++;
+    if (!*p) { fb_puts(" Usage: write <name> <content>\n"); return; }
+    char name[64]; int ni = 0;
+    while (arg + ni < p && ni < 63) { name[ni] = arg[ni]; ni++; }
+    name[ni] = '\0';
+    const char *content = p + 1;
+    int clen = 0; while (content[clen]) clen++;
+    vnode_t *v = ramfs_create_file(ramfs_root(), name, content, (uint32_t)clen);
+    if (v) { fb_puts(" write: created /"); fb_puts(name); fb_putc('\n'); }
+    else   { fb_set_color(FB_COL_RED, FB_COL_BG); fb_puts(" write: failed\n"); fb_set_color(FB_COL_FG, FB_COL_BG); }
+}
+
 /* ── dispatch ───────────────────────────────────────────────────────────── */
 
 static void dispatch(char *line) {
@@ -324,6 +481,23 @@ static void dispatch(char *line) {
     if (ksh_strcmp(line, "win")     == 0) { cmd_win("");   return; }
     if (ksh_strncmp(line, "echo ", 5) == 0) { cmd_echo(line + 5); return; }
     if (ksh_strcmp(line, "echo")    == 0) { fb_putc('\n'); return; }
+    if (ksh_strncmp(line, "ls",      2) == 0 && (line[2] == ' ' || line[2] == '\0'))
+        { cmd_ls(arg_start(line, "ls")); return; }
+    if (ksh_strncmp(line, "cat",     3) == 0 && (line[3] == ' ' || line[3] == '\0'))
+        { cmd_cat(arg_start(line, "cat")); return; }
+    if (ksh_strcmp(line, "pwd")      == 0) { cmd_pwd();    return; }
+    if (ksh_strcmp(line, "whoami")   == 0) { cmd_whoami(); return; }
+    if (ksh_strncmp(line, "uname",   5) == 0 && (line[5] == ' ' || line[5] == '\0'))
+        { cmd_uname(arg_start(line, "uname")); return; }
+    if (ksh_strncmp(line, "mkdir",   5) == 0 && (line[5] == ' ' || line[5] == '\0'))
+        { cmd_mkdir(arg_start(line, "mkdir")); return; }
+    if (ksh_strncmp(line, "touch",   5) == 0 && (line[5] == ' ' || line[5] == '\0'))
+        { cmd_touch(arg_start(line, "touch")); return; }
+    if (ksh_strncmp(line, "rm",      2) == 0 && (line[2] == ' ' || line[2] == '\0'))
+        { cmd_rm(arg_start(line, "rm")); return; }
+    if (ksh_strcmp(line, "neofetch") == 0) { cmd_neofetch(); return; }
+    if (ksh_strncmp(line, "write",   5) == 0 && (line[5] == ' ' || line[5] == '\0'))
+        { cmd_write(arg_start(line, "write")); return; }
 
     fb_set_color(FB_COL_RED, FB_COL_BG);
     fb_puts("  unknown: ");

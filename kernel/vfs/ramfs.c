@@ -148,3 +148,33 @@ vnode_t *ramfs_create_node(vnode_t *parent_dir, const char *name,
     dir_add(parent_dir, name, vn);
     return vn;
 }
+
+int ramfs_readdir(vnode_t *dir, int idx, char name_out[64], uint16_t *type_out) {
+    if (!dir || dir->type != VFS_TYPE_DIR) return -1;
+    ramfs_dir_t *d = (ramfs_dir_t *)dir->private;
+    if (idx < 0 || idx >= d->count) return -1;
+    const char *src = d->entries[idx].name;
+    int i = 0;
+    while (src[i] && i < 63) { name_out[i] = src[i]; i++; }
+    name_out[i] = '\0';
+    if (type_out) *type_out = d->entries[idx].vnode->type;
+    return 0;
+}
+
+int ramfs_remove(vnode_t *dir, const char *name) {
+    if (!dir || dir->type != VFS_TYPE_DIR) return -1;
+    ramfs_dir_t *d = (ramfs_dir_t *)dir->private;
+    for (int i = 0; i < d->count; i++) {
+        const char *en = d->entries[i].name;
+        int j = 0;
+        while (en[j] && name[j] && en[j] == name[j]) j++;
+        if (!en[j] && !name[j]) {
+            /* Shift remaining entries left */
+            for (int k = i; k < d->count - 1; k++)
+                d->entries[k] = d->entries[k + 1];
+            d->count--;
+            return 0;
+        }
+    }
+    return -1;  /* ENOENT */
+}

@@ -19,3 +19,10 @@ vnode_t  *ramfs_create_file(vnode_t *parent_dir, const char *name,
 /* Create a device-backed file (ops provided by caller, e.g. devfs/procfs) */
 vnode_t  *ramfs_create_node(vnode_t *parent_dir, const char *name,
                               uint16_t type, vnode_ops_t *ops, void *priv);
+
+/* Enumerate directory (0-based index). Returns 0 and fills name/type on success,
+ * -1 if idx >= entry count. type_out receives VFS_TYPE_REG, VFS_TYPE_DIR, etc. */
+int ramfs_readdir(vnode_t *dir, int idx, char name_out[64], uint16_t *type_out);
+
+/* Remove a named entry from a ramfs directory (does not free vnode storage). */
+int ramfs_remove(vnode_t *dir, const char *name);
