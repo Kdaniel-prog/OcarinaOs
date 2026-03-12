@@ -1,4 +1,6 @@
 #include "boot_flow.h"
+#include "version.h"
+#include "version.h"
 #include "fb.h"               /* -Ihal */
 #include "gfx.h"
 #include "serial.h"
@@ -39,16 +41,16 @@ static void draw_splash(void) {
     for (int i = 0; i < 8; i++)
         gfx_fill_rect(px + i * bw, py, bw, 5, bars[i]);
 
-    /* "OcarinaOs" – double-drawn for a bold look */
+    /* OS_NAME – double-drawn for a bold look */
     int tx = px + (pw - 9 * 9) / 2;   /* 9 chars × 9px = 81px */
     int ty = py + 18;
-    fb_draw_str_at(tx,   ty,   "OcarinaOs", 0x00D4FF, 0x08101C);
-    fb_draw_str_at(tx+1, ty,   "OcarinaOs", 0x00D4FF, 0x08101C);
-    fb_draw_str_at(tx,   ty+1, "OcarinaOs", 0x004880, 0x08101C); /* shadow */
+    fb_draw_str_at(tx,   ty,   OS_NAME, 0x00D4FF, 0x08101C);
+    fb_draw_str_at(tx+1, ty,   OS_NAME, 0x00D4FF, 0x08101C);
+    fb_draw_str_at(tx,   ty+1, OS_NAME, 0x004880, 0x08101C); /* shadow */
 
     /* Tagline */
     fb_draw_str_at(px + 22, ty + 18,
-        "v0.8  --  Triple-Personality Hybrid Kernel", 0x888899, 0x08101C);
+        OS_FULL_BANNER, 0x888899, 0x08101C);
 
     /* Personality labels */
     fb_draw_str_at(px + 90,       ty + 36, "Linux",   0xFF9900, 0x08101C);

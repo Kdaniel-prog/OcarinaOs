@@ -1,4 +1,6 @@
 #include "kshell.h"
+#include "version.h"
+#include "version.h"
 #include "../../hal/kbd.h"
 #include "../../hal/fb.h"
 #include "../../hal/gfx.h"
@@ -81,7 +83,7 @@ static void cmd_help(void) {
 
 static void draw_banner(void) {
     fb_set_color(FB_COL_CYAN, FB_COL_BG);
-    fb_puts(" OcarinaOs v0.8  --  Triple-Personality Hybrid Kernel\n");
+    fb_puts(" " OS_NAME_VER "  --  " OS_TAGLINE "\n");
     fb_set_color(0x8888AA, FB_COL_BG);
     fb_puts(" Linux  *  Windows  *  macOS\n");
     fb_set_color(FB_COL_GREY, FB_COL_BG);
@@ -96,9 +98,10 @@ static void cmd_clear(void) {
 
 static void cmd_version(void) {
     fb_set_color(FB_COL_CYAN, FB_COL_BG);
-    fb_puts(" OcarinaOs");
+    fb_puts(" " OS_NAME);
     fb_set_color(FB_COL_FG, FB_COL_BG);
-    fb_puts(" v0.8  (Phase 7b - Interactive Shell)\n");
+    fb_puts(" " OS_VERSION_STR "  (Phase 11 - Desktop Environment)
+");
     fb_puts("  Personalities : Linux (ELF), Windows (PE), macOS (Mach-O)\n");
     fb_puts("  Architecture  : x86_64\n");
     fb_puts("  Bootloader    : Limine\n");

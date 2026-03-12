@@ -11,7 +11,8 @@
       "Bash(\"C:\\\\Program Files\\\\qemu\\\\qemu-system-x86_64.exe\" -cdrom ocarina.iso -m 256M -serial stdio -no-reboot -no-shutdown -display none)",
       "Bash(\"C:\\\\Program Files\\\\qemu\\\\qemu-system-x86_64.exe\" -cdrom ocarina.iso -m 256M -serial stdio -no-reboot -no-shutdown)",
       "Bash(wsl.exe -e bash -c \"cd /mnt/b/codes/OcarinaOs && make iso 2>&1\")",
-      "Bash(wsl.exe -e bash -c \"xxd /mnt/b/codes/OcarinaOs/userspace/mactest | head -20\")"
+      "Bash(wsl.exe -e bash -c \"xxd /mnt/b/codes/OcarinaOs/userspace/mactest | head -20\")",
+      "Bash(wsl.exe -e:*)"
     ]
   }
 }

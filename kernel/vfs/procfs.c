@@ -1,4 +1,6 @@
 #include "procfs.h"
+#include "version.h"
+#include "version.h"
 #include "ramfs.h"
 #include "serial.h"
 

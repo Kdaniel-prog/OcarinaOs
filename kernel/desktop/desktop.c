@@ -5,6 +5,8 @@
 #include "serial.h"
 #include "wm/wm.h"         /* -Ikernel */
 #include "shell/kshell.h"
+#include "version.h"
+#include "version.h"
 #include <stdint.h>
 
 /* ── Palette ─────────────────────────────────────────────────────────── */
@@ -31,7 +33,7 @@ static void draw_background(int sw, int sh) {
 
     /* Watermark: bottom-right of desktop area */
     fb_draw_str_at(sw - 82, sh - TASK_H - 16,
-                   "OcarinaOs", 0x152030, DESK_BG);
+                   OS_NAME, 0x152030, DESK_BG);
 }
 
 /* ── Taskbar ─────────────────────────────────────────────────────────── */
@@ -47,7 +49,7 @@ static void draw_taskbar(int sw, int sh) {
     /* Logo / start button */
     gfx_fill_rect(0, ty, LOGO_W, TASK_H, TASK_LOGO_BG);
     gfx_draw_rect(0, ty, LOGO_W, TASK_H, TASK_BORDER);
-    fb_draw_str_at(8, ty + (TASK_H - 8) / 2, "OcarinaOs v0.8", 0x00D4FF, TASK_LOGO_BG);
+    fb_draw_str_at(8, ty + (TASK_H - 8) / 2, OS_NAME_VER, 0x00D4FF, TASK_LOGO_BG);
 
     /* Right-side label */
     fb_draw_str_at(sw - 84, ty + (TASK_H - 8) / 2,
