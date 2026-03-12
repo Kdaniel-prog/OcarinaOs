@@ -28,10 +28,13 @@ static uint8_t mouse_read(void) {
 /* ── 3-byte packet state ─────────────────────────────────────────────────── */
 
 static uint8_t  pkt[3];
-static int      pkt_idx = 0;
-static int32_t  abs_x   = 0;
-static int32_t  abs_y   = 0;
-static uint8_t  buttons = 0;
+static int      pkt_idx  = 0;
+static int32_t  abs_x    = 0;
+static int32_t  abs_y    = 0;
+static uint8_t  buttons  = 0;
+static uint8_t  prev_btn = 0;
+
+static void (*btn_handler)(int x, int y, uint8_t pressed) = (void*)0;
 
 void mouse_irq_c(void) {
     uint8_t data = inb(0x60);
@@ -63,11 +66,21 @@ void mouse_irq_c(void) {
     if (abs_y >= h)    abs_y = h - 1;
 
     gfx_cursor_move((int)abs_x, (int)abs_y);
+
+    /* Fire button callback on press edges (new bit set that wasn't before). */
+    uint8_t pressed = (uint8_t)(buttons & ~prev_btn);
+    if (pressed && btn_handler)
+        btn_handler((int)abs_x, (int)abs_y, pressed);
+    prev_btn = buttons;
 }
 
 int32_t mouse_get_x(void)       { return abs_x; }
 int32_t mouse_get_y(void)       { return abs_y; }
 uint8_t mouse_get_buttons(void) { return buttons; }
+
+void mouse_set_button_handler(void (*fn)(int x, int y, uint8_t pressed)) {
+    btn_handler = fn;
+}
 
 /* ── Initialisation ──────────────────────────────────────────────────────── */
 

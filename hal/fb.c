@@ -131,15 +131,19 @@ static inline void put_pixel(uint64_t x, uint64_t y, uint32_t color) {
     ((uint32_t *)(fb_base + y * fb_pitch))[x] = color;
 }
 
-static void draw_glyph(uint64_t px, uint64_t py, unsigned char c) {
+static void draw_glyph_col(uint64_t px, uint64_t py, unsigned char c,
+                           uint32_t fg, uint32_t bg) {
     if (c >= 128) c = '?';
     const uint8_t *g = font8x8[c];
     for (int row = 0; row < FONT_H; row++) {
         uint8_t bits = g[row];
         for (int col = 0; col < FONT_W; col++)
-            put_pixel(px + col, py + row,
-                      (bits & (1u << col)) ? fg_col : bg_col);
+            put_pixel(px + col, py + row, (bits & (1u << col)) ? fg : bg);
     }
+}
+
+static void draw_glyph(uint64_t px, uint64_t py, unsigned char c) {
+    draw_glyph_col(px, py, c, fg_col, bg_col);
 }
 
 static void scroll_up(void) {
@@ -224,3 +228,18 @@ uint8_t  *fb_get_base(void)   { return fb_base; }
 uint64_t  fb_get_width(void)  { return fb_w; }
 uint64_t  fb_get_height(void) { return fb_h; }
 uint64_t  fb_get_pitch(void)  { return fb_pitch; }
+
+void fb_draw_char_at(int x, int y, char c, uint32_t fg, uint32_t bg) {
+    if (!fb_ready) return;
+    unsigned char uc = (unsigned char)c;
+    if (uc < 0x20 || uc > 0x7E) uc = ' ';
+    draw_glyph_col((uint64_t)x, (uint64_t)y, uc, fg, bg);
+}
+
+void fb_draw_str_at(int x, int y, const char *s, uint32_t fg, uint32_t bg) {
+    while (*s) {
+        fb_draw_char_at(x, y, *s, fg, bg);
+        x += CHAR_W;
+        s++;
+    }
+}

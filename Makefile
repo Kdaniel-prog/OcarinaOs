@@ -22,6 +22,7 @@ C_SRCS  := kernel/core/main.c \
             hal/gfx.c \
             hal/kbd.c \
             hal/mouse.c \
+            hal/firmware.c \
             hal/limine_requests.c \
             hal/idt.c \
             hal/pit.c \
@@ -44,6 +45,8 @@ C_SRCS  := kernel/core/main.c \
             kernel/ipc/ipc_bridge.c \
             kernel/macos/macho_loader.c \
             kernel/macos/mach_syscall.c \
+            kernel/mm/heap.c \
+            kernel/wm/wm.c \
             kernel/shell/kshell.c
 
 ASM_SRCS := kernel/sched/context_switch.asm \

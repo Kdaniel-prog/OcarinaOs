@@ -22,6 +22,10 @@ void fb_set_color(uint32_t fg, uint32_t bg);
 /* Fill screen with current background colour and reset cursor. */
 void fb_clear(void);
 
+/* Draw a character/string at an arbitrary pixel position (no cursor move). */
+void fb_draw_char_at(int x, int y, char c, uint32_t fg, uint32_t bg);
+void fb_draw_str_at (int x, int y, const char *s, uint32_t fg, uint32_t bg);
+
 /* Raw framebuffer info – for the gfx layer. */
 uint8_t  *fb_get_base(void);
 uint64_t  fb_get_width(void);

@@ -26,6 +26,8 @@
 #include "../../hal/kbd.h"
 #include "../../hal/gfx.h"
 #include "../../hal/mouse.h"
+#include "../../kernel/mm/heap.h"
+#include "../../kernel/wm/wm.h"
 #include "../../kernel/security/caps.h"
 #include "../../kernel/security/perm.h"
 #include "../../kernel/shell/kshell.h"
@@ -287,8 +289,11 @@ void kmain(void) {
     idt_init();
     idt_set_gate(32, irq0_handler, 0x8E);
     pit_init(100);
+    heap_init();
     kbd_init();
     mouse_init();
+    mouse_set_button_handler(wm_handle_click);
+    wm_init();
     sched_init();
 
     linux_syscall_init();

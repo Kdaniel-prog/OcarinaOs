@@ -28,3 +28,10 @@ struct limine_framebuffer_request limine_fb_request = {
     .revision = 0,
     .response = NULL
 };
+
+__attribute__((used, section(".limine_requests")))
+struct limine_efi_system_table_request limine_efi_st_request = {
+    .id = LIMINE_EFI_SYSTEM_TABLE_REQUEST,
+    .revision = 0,
+    .response = NULL
+};

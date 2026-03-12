@@ -4,8 +4,11 @@
 #include "../../hal/gfx.h"
 #include "../../hal/mouse.h"
 #include "../../hal/serial.h"
+#include "../../hal/firmware.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/sched/process.h"
+#include "../../kernel/mm/heap.h"
+#include "../../kernel/wm/wm.h"
 #include <stdint.h>
 
 extern volatile uint64_t tick_count;
@@ -67,7 +70,13 @@ static void cmd_help(void) {
     fb_puts("  echo     print text\n");
     fb_puts("  mouse    show mouse position\n");
     fb_puts("  gfxdemo  draw graphics demo\n");
+    fb_puts("  mem      show heap stats\n");
+    fb_puts("  win open <title>  open a window\n");
+    fb_puts("  win list          list windows\n");
+    fb_puts("  win close <id>    close a window\n");
     fb_puts("  reboot   reboot system\n");
+    fb_puts("  bios     reboot into firmware setup\n");
+    fb_puts("  shutdown power off the machine\n");
 }
 
 static void draw_banner(void) {
@@ -215,11 +224,80 @@ static void cmd_gfxdemo(void) {
     fb_set_color(FB_COL_FG, FB_COL_BG);
 }
 
+static void cmd_mem(void) {
+    uint64_t used, free_b, total;
+    heap_stats(&used, &free_b, &total);
+    fb_puts("  Heap: used=");  ksh_putdec(used / 1024);
+    fb_puts(" KB  free=");     ksh_putdec(free_b / 1024);
+    fb_puts(" KB  total=");    ksh_putdec(total / 1024);
+    fb_puts(" KB\n");
+}
+
+static void cmd_win(const char *args) {
+    while (*args == ' ') args++;
+
+    if (ksh_strncmp(args, "open ", 5) == 0) {
+        const char *title = args + 5;
+        while (*title == ' ') title++;
+        /* Default position: cascade based on win count */
+        int n = wm_count();
+        int x = 60  + n * 24;
+        int y = 80  + n * 24;
+        int id = wm_open(title, x, y, 280, 160);
+        if (id < 0) { fb_puts("  error: too many windows\n"); return; }
+        fb_puts("  opened window id=");
+        ksh_putdec((uint64_t)id);
+        fb_putc('\n');
+        return;
+    }
+
+    if (ksh_strcmp(args, "list") == 0) {
+        int found = 0;
+        for (int i = 0; i < WM_MAX_WINDOWS; i++) {
+            window_t *w = wm_get_by_index(i);
+            if (!w) continue;
+            found = 1;
+            fb_puts("  id="); ksh_putdec((uint64_t)w->id);
+            fb_puts("  \"");  fb_puts(w->title); fb_puts("\"");
+            fb_puts(w->focused ? "  [focused]" : "");
+            fb_putc('\n');
+        }
+        if (!found) fb_puts("  (no windows)\n");
+        return;
+    }
+
+    if (ksh_strncmp(args, "close ", 6) == 0) {
+        uint64_t id = 0;
+        const char *p = args + 6;
+        while (*p >= '0' && *p <= '9') { id = id * 10 + (uint64_t)(*p - '0'); p++; }
+        wm_close((int)id);
+        fb_puts("  closed\n");
+        return;
+    }
+
+    fb_puts("  usage: win open <title> | win list | win close <id>\n");
+}
+
 static void cmd_reboot(void) {
     fb_set_color(FB_COL_YELLOW, FB_COL_BG);
     fb_puts(" Rebooting...\n");
+    fb_set_color(FB_COL_FG, FB_COL_BG);
     __asm__ volatile ("mov $0xFE, %%al; out %%al, $0x64" ::: "rax");
     for (;;) __asm__ volatile ("hlt");
+}
+
+static void cmd_bios(void) {
+    fb_set_color(FB_COL_YELLOW, FB_COL_BG);
+    fb_puts(" Rebooting into firmware setup...\n");
+    fb_set_color(FB_COL_FG, FB_COL_BG);
+    firmware_enter_setup();
+}
+
+static void cmd_shutdown(void) {
+    fb_set_color(FB_COL_YELLOW, FB_COL_BG);
+    fb_puts(" Shutting down...\n");
+    fb_set_color(FB_COL_FG, FB_COL_BG);
+    firmware_shutdown();
 }
 
 /* ── dispatch ───────────────────────────────────────────────────────────── */
@@ -233,9 +311,14 @@ static void dispatch(char *line) {
     if (ksh_strcmp(line, "version") == 0) { cmd_version(); return; }
     if (ksh_strcmp(line, "ps")      == 0) { cmd_ps();      return; }
     if (ksh_strcmp(line, "uptime")  == 0) { cmd_uptime();  return; }
-    if (ksh_strcmp(line, "reboot")  == 0) { cmd_reboot();  return; }
+    if (ksh_strcmp(line, "reboot")   == 0) { cmd_reboot();   return; }
+    if (ksh_strcmp(line, "bios")     == 0) { cmd_bios();     return; }
+    if (ksh_strcmp(line, "shutdown") == 0) { cmd_shutdown(); return; }
     if (ksh_strcmp(line, "mouse")   == 0) { cmd_mouse();   return; }
     if (ksh_strcmp(line, "gfxdemo") == 0) { cmd_gfxdemo(); return; }
+    if (ksh_strcmp(line, "mem")     == 0) { cmd_mem();     return; }
+    if (ksh_strncmp(line, "win ", 4)  == 0) { cmd_win(line + 4); return; }
+    if (ksh_strcmp(line, "win")     == 0) { cmd_win("");   return; }
     if (ksh_strncmp(line, "echo ", 5) == 0) { cmd_echo(line + 5); return; }
     if (ksh_strcmp(line, "echo")    == 0) { fb_putc('\n'); return; }
 
