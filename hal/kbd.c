@@ -1,57 +1,44 @@
+/*
+ * kbd.c — OcarinaOs PS/2 keyboard driver
+ *
+ * Changes vs original:
+ *  - kbd_layout integration: kbd_translate() used for char mapping
+ *  - AltGr (Right Alt / extended 0xE0 0x38) tracking
+ *  - Extended key prefix (0xE0) handling
+ *  - F2 global callback: kbd_f2_callback — fires from IRQ, works everywhere
+ *  - F-keys 1–12 still produce 0xE1–0xEC codes in the buffer
+ */
+
 #include "kbd.h"
+#include "kbd_layout.h"
 #include "idt.h"
 #include "serial.h"
+#include "firmware.h"
 #include <stdint.h>
 
 #define KBD_DATA  0x60
 #define PIC_MASK  0x21
 
-/* Scancode set 1 → ASCII (unshifted, US layout) */
-static const char sc_map[128] = {
-/*00*/  0,    0x1B, '1',  '2',  '3',  '4',  '5',  '6',
-/*08*/  '7',  '8',  '9',  '0',  '-',  '=',  '\b', '\t',
-/*10*/  'q',  'w',  'e',  'r',  't',  'y',  'u',  'i',
-/*18*/  'o',  'p',  '[',  ']',  '\n', 0,    'a',  's',
-/*20*/  'd',  'f',  'g',  'h',  'j',  'k',  'l',  ';',
-/*28*/  '\'', '`',  0,    '\\', 'z',  'x',  'c',  'v',
-/*30*/  'b',  'n',  'm',  ',',  '.',  '/',  0,    '*',
-/*38*/  0,    ' ',  0,    0xE1, 0xE2, 0xE3, 0xE4, 0xE5,
-/*40*/  0xE6, 0xE7, 0xE8, 0xE9, 0,    0,    0,    '7',
-/*48*/  '8',  '9',  '-',  '4',  '5',  '6',  '+',  '1',
-/*50*/  '2',  '3',  '0',  '.',  0,    0,    0,    0,
-/*58*/  0,    0,    0,    0,    0,    0,    0,    0,
-/*60*/  0,    0,    0,    0,    0,    0,    0,    0,
-/*68*/  0,    0,    0,    0,    0,    0,    0,    0,
-/*70*/  0,    0,    0,    0,    0,    0,    0,    0,
-/*78*/  0,    0,    0,    0,    0,    0,    0,    0,
-};
+/* ── F2 global callback ──────────────────────────────────────────────────── */
+void (*kbd_f2_callback)(void) = (void*)0;
 
-/* Shifted symbols for number row and punctuation */
-static const char sc_shift[128] = {
-/*00*/  0,    0,    '!',  '@',  '#',  '$',  '%',  '^',
-/*08*/  '&',  '*',  '(',  ')',  '_',  '+',  0,    0,
-/*10*/  'Q',  'W',  'E',  'R',  'T',  'Y',  'U',  'I',
-/*18*/  'O',  'P',  '{',  '}',  '\n', 0,    'A',  'S',
-/*20*/  'D',  'F',  'G',  'H',  'J',  'K',  'L',  ':',
-/*28*/  '"',  '~',  0,    '|',  'Z',  'X',  'C',  'V',
-/*30*/  'B',  'N',  'M',  '<',  '>',  '?',  0,    0,
-/*38*/  0,    ' ',  0,    0,    0,    0,    0,    0,
-};
+/* ── Key state ───────────────────────────────────────────────────────────── */
+static volatile int kbd_shift    = 0;
+static volatile int kbd_ctrl     = 0;
+static volatile int kbd_altgr    = 0;   /* Right Alt / AltGr               */
+static volatile int kbd_extended = 0;   /* 0xE0 prefix received            */
 
+/* ── Ring buffer ─────────────────────────────────────────────────────────── */
 #define KBD_BUF 64
 static volatile uint8_t kbd_buf[KBD_BUF];
 static volatile uint8_t kbd_head = 0;
 static volatile uint8_t kbd_tail = 0;
-
-static volatile int ctrl_held  = 0;
-static volatile int shift_held = 0;
 
 static inline uint8_t inb(uint16_t port) {
     uint8_t v;
     __asm__ volatile ("inb %1, %0" : "=a"(v) : "Nd"(port));
     return v;
 }
-
 static inline void outb(uint16_t port, uint8_t v) {
     __asm__ volatile ("outb %0, %1" :: "a"(v), "Nd"(port));
 }
@@ -64,41 +51,80 @@ static void kbd_push(uint8_t c) {
     }
 }
 
-/* Called from irq1_handler in hal/irq.asm */
+/* ── IRQ1 handler (called from hal/irq.asm) ─────────────────────────────── */
 void kbd_irq_c(void) {
     uint8_t sc = inb(KBD_DATA);
 
-    /* Key releases */
-    if (sc & 0x80) {
-        uint8_t rel = sc & 0x7F;
-        if (rel == 0x1D)                       ctrl_held  = 0;
-        if (rel == 0x2A || rel == 0x36)        shift_held = 0;
+    /* ── Extended key prefix ── */
+    if (sc == 0xE0) {
+        kbd_extended = 1;
         return;
     }
 
-    /* Modifier presses (don't push to buffer) */
-    if (sc == 0x1D) { ctrl_held  = 1; return; }
-    if (sc == 0x2A || sc == 0x36) { shift_held = 1; return; }
+    int released = (sc & 0x80) != 0;
+    uint8_t key  = sc & 0x7F;
 
-    if (sc >= 128) return;
+    if (kbd_extended) {
+        kbd_extended = 0;
 
-    /* Ctrl+letter → control character */
-    if (ctrl_held) {
-        char base = sc_map[sc];
+        /* Right Alt (AltGr) */
+        if (key == 0x38) { kbd_altgr = !released; return; }
+
+        /* Right Ctrl — treat same as Left Ctrl */
+        if (key == 0x1D) { kbd_ctrl = !released; return; }
+
+        /* Extended cursor/nav keys — ignore for now */
+        return;
+    }
+
+    /* ── Key releases ── */
+    if (released) {
+        if (key == 0x2A || key == 0x36) kbd_shift = 0;
+        if (key == 0x1D)                kbd_ctrl  = 0;
+        return;
+    }
+
+    /* ── Modifier press ── */
+    if (key == 0x2A || key == 0x36) { kbd_shift = 1; return; }
+    if (key == 0x1D)                { kbd_ctrl  = 1; return; }
+    if (key == 0x38)                { /* Left Alt — ignore */ return; }
+
+    /* ── F-keys ── */
+    if (key >= 0x3B && key <= 0x44) {
+        /* F1–F10: 0x3B–0x44 → codes 0xE1–0xEA */
+        uint8_t fcode = (uint8_t)(0xE0 + (key - 0x3A));
+
+        /* F2 → BIOS callback */
+        if (key == 0x3C && kbd_f2_callback) {
+            kbd_f2_callback();
+            return;
+        }
+
+        kbd_push(fcode);
+        return;
+    }
+    if (key == 0x57) { kbd_push(0xEB); return; }   /* F11 */
+    if (key == 0x58) { kbd_push(0xEC); return; }   /* F12 */
+
+    /* ── Ctrl+letter → control character ── */
+    if (kbd_ctrl) {
+        /* Use US layout for control chars regardless of active layout */
+        char base = kbd_layout_us.normal[key];
         if (base >= 'a' && base <= 'z') { kbd_push((uint8_t)(base - 'a' + 1)); return; }
         if (base >= 'A' && base <= 'Z') { kbd_push((uint8_t)(base - 'A' + 1)); return; }
-        /* Ctrl+[ = ESC, Ctrl+\ = FS, etc. – ignore for now */
         return;
     }
 
-    /* Shifted character */
-    char c = shift_held ? sc_shift[sc] : sc_map[sc];
-    if (!c) return;
-    kbd_push((uint8_t)c);
+    /* ── Normal character via active layout ── */
+    char c = kbd_translate(key, kbd_shift, kbd_altgr);
+    if (c) kbd_push((uint8_t)c);
 }
 
-int kbd_ctrl_held (void) { return ctrl_held;  }
-int kbd_shift_held(void) { return shift_held; }
+/* ── Public API ──────────────────────────────────────────────────────────── */
+
+int kbd_ctrl_held (void) { return kbd_ctrl;  }
+int kbd_shift_held(void) { return kbd_shift; }
+int kbd_altgr_held(void) { return kbd_altgr; }
 
 int kbd_poll(void) {
     if (kbd_head == kbd_tail) return -1;
@@ -119,5 +145,7 @@ void kbd_init(void) {
     idt_set_gate(33, irq1_handler, 0x8E);
     uint8_t mask = inb(PIC_MASK);
     outb(PIC_MASK, mask & ~0x02);
-    serial_puts("[KBD] PS/2 keyboard initialized (with Ctrl/Shift).\n");
+    serial_puts("[KBD] PS/2 keyboard initialized (layout: ");
+    serial_puts(kbd_active_layout->name);
+    serial_puts(").\n");
 }

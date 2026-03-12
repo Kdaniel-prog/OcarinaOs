@@ -1,5 +1,4 @@
 # OcarinaOs Build System
-# Requirements: x86_64-linux-gnu-gcc, nasm, xorriso, qemu-system-x86_64, limine
 
 CC      := x86_64-linux-gnu-gcc
 CFLAGS  := -std=c11 -O2 -Wall -Wextra \
@@ -21,6 +20,7 @@ C_SRCS  := kernel/core/main.c \
             hal/fb.c \
             hal/gfx.c \
             hal/kbd.c \
+            hal/kbd_layout.c \
             hal/mouse.c \
             hal/firmware.c \
             hal/limine_requests.c \
@@ -50,7 +50,8 @@ C_SRCS  := kernel/core/main.c \
             kernel/shell/kshell.c \
             kernel/boot/boot_flow.c \
             kernel/desktop/terminal.c \
-            kernel/desktop/desktop.c
+            kernel/desktop/desktop.c \
+            kernel/desktop/apps.c
 
 ASM_SRCS := kernel/sched/context_switch.asm \
             hal/irq.asm \

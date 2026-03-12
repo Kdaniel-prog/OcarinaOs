@@ -26,13 +26,15 @@ Common Kernel Core
 HAL – Hardware Abstraction Layer
   ├── x86_64, UEFI/Limine, GDT, IDT, PIC, PIT (100 Hz), PS/2 kbd + mouse
   ├── 32 bpp linear framebuffer, 8×8 bitmap font, scroll, colour
+  ├── Keyboard layout system (US/HU/DE/FR, AltGr, runtime switching)
   └── EFI Runtime Services (firmware setup entry, ACPI shutdown)
 
 Desktop Environment
-  ├── Boot splash      – graphical panel, rainbow bar, animated progress, F2 → BIOS
-  ├── Desktop          – dark background, dot grid, bottom taskbar
+  ├── Boot splash      – graphical panel, dot grid, animated progress bar, F2 → BIOS
+  ├── Desktop          – dark background, dot grid, bottom taskbar with app buttons
   ├── Window Manager   – up to 16 windows, title bar, close button, drag by title bar
-  └── Terminal window  – 70×32 char grid, per-char colour, scroll, kshell inside
+  ├── Terminal window  – 70×32 char grid, per-char colour, scroll, kshell inside
+  └── Built-in apps    – Terminal info, File Manager, Text Editor, System Info
 ```
 
 ---
@@ -53,9 +55,9 @@ Desktop Environment
 | 9 | **Heap + Window Manager** | 2 MB first-fit heap (kmalloc/kfree), WM with 16 windows, title bar, close button | ✅ Done |
 | 10 | **Window dragging** | Mouse move handler, drag by title bar, boundary clamping, WM `on_draw` callback | ✅ Done |
 | 11 | **Desktop environment** | Silent boot, graphical splash (F2→BIOS), dark desktop, taskbar, terminal window | ✅ Done |
-| 12 | Compositor / Z-ordering | Proper window stack, minimize/maximize, window resize | ⏳ Next |
-| 13 | App launcher / taskbar icons | Click to open apps, dynamic taskbar, clock | ⏳ Planned |
-| 14 | File manager window | ramfs browser, open/copy/delete via VFS | ⏳ Planned |
+| 12 | **App launcher / taskbar** | 4 built-in apps (Terminal, File Manager, Text Editor, SysInfo), clickable taskbar buttons | ✅ Done |
+| 13 | **Keyboard layout system** | US/HU/DE/FR layouts, AltGr support, runtime `setlang`, global F2→BIOS via IRQ callback | ✅ Done |
+| 14 | Compositor / Z-ordering | Proper window stack, minimize/maximize, window resize | ⏳ Next |
 | 15 | Network stack | virtio-net or e1000 driver, TCP/IP, HTTP | ⏳ Planned |
 | 16 | Full glibc / POSIX layer | Dynamic linking, more syscalls, shared libraries | ⏳ Planned |
 
@@ -71,7 +73,9 @@ Desktop Environment
 - **GDT** — ring-0 + ring-3 segments, 64-bit TSS, `swapgs` kernel stack switch
 - **IDT** — 256 entries, PIC remapped (IRQ0→32, IRQ1→33, IRQ12→44), raw NASM iretq handlers
 - **PIT** — 100 Hz timer via IRQ0
-- **PS/2 keyboard** — IRQ1, scancode set 1 → ASCII, ring buffer, F1–F9 special codes
+- **PS/2 keyboard** — IRQ1, scancode set 1, ring buffer, AltGr tracking, extended key prefix (0xE0), F1–F12 codes
+- **Keyboard layouts** — US QWERTY, HU 101, DE QWERTZ, FR AZERTY; switchable at runtime via `setlang`
+- **F2 → BIOS** — global IRQ-driven callback (`kbd_f2_callback = firmware_enter_setup`); works from splash, desktop, and shell at any time
 - **PS/2 mouse** — IRQ12, 3-byte packets, signed 9-bit deltas, Y-inversion, absolute pos tracking
 - **Framebuffer** — Limine 32 bpp linear, 8×8 bitmap font (9×9 cell), color, scroll, silent/hook mode
 - **EFI firmware entry** — `OsIndications` variable via EFI RuntimeServices → warm reset to BIOS UI
@@ -96,10 +100,17 @@ Desktop Environment
 - **Software cursor** — 12×19 px arrow bitmap, saves/restores background, follows mouse in real time
 - **Window Manager** — up to 16 `kmalloc`'d windows, title bar, close button (×), focus, `on_draw` callback
 - **Window dragging** — click+hold title bar → drag; position clamped to screen bounds
-- **Boot splash** — graphical panel on black bg, rainbow stripe, bold "OcarinaOs", personality labels, animated progress bar, **F2 → firmware setup**
-- **Desktop** — dark navy bg with dot grid, watermark, 28 px taskbar with OcarinaOs logo button
+- **Boot splash** — graphical panel on black bg, dot grid, bold "OcarinaOs", PCI device list, animated progress bar, **F2 → firmware setup**
+- **Desktop** — dark navy bg with dot grid, watermark, 28 px taskbar with 5 clickable buttons
+- **Taskbar** — OcarinaOs logo button + Terminal / Files / Editor / SysInfo app launchers
 - **Terminal window** — 70×32 char grid inside a WM window; per-char colour, backspace, scroll, `\f` clear; repaints after drag via `on_draw` callback
-- **kshell** — all output routed to terminal via `fb_char_hook`; commands: `help clear version ps uptime echo mouse gfxdemo mem win reboot bios shutdown`
+- **kshell** — all output routed to terminal via `fb_char_hook`; full command set including VFS, layout switching, neofetch
+
+### Built-in Applications
+- **Terminal info** — uptime, heap usage, thread list with personality labels
+- **File Manager** — lists `/` ramfs contents, directory/file indicators, selection highlight
+- **Text Editor** — loads files from ramfs (default `/boot.log`), line-numbered view
+- **System Info** — neofetch-style panel: OS, kernel, personalities, uptime, heap, PCI count, colour palette
 
 ---
 
@@ -112,7 +123,8 @@ OcarinaOs/
 │   ├── serial.c/h               – COM1 debug (mirrors to terminal in desktop mode)
 │   ├── fb.c/h                   – 32bpp framebuffer console + silent/hook APIs
 │   ├── gfx.c/h                  – 2D drawing primitives + software cursor
-│   ├── kbd.c/h                  – PS/2 keyboard (IRQ1), F-key codes
+│   ├── kbd.c/h                  – PS/2 keyboard (IRQ1), AltGr, F2 callback, F1–F12
+│   ├── kbd_layout.c/h           – Keyboard layout tables (US/HU/DE/FR) + runtime switching
 │   ├── mouse.c/h                – PS/2 mouse (IRQ12), button + move callbacks
 │   ├── firmware.c/h             – EFI firmware setup entry + ACPI shutdown
 │   ├── idt.c/h                  – IDT + PIC remap
@@ -137,14 +149,15 @@ OcarinaOs/
 │   ├── vfs/                     – VFS core + ramfs + devfs + procfs
 │   ├── ipc/                     – fd ↔ HANDLE IPC bridge
 │   ├── wm/
-│   │   ├── wm.c/h               – Window manager (open/close/focus/drag/on_draw)
+│   │   └── wm.c/h               – Window manager (open/close/focus/drag/on_draw)
 │   ├── shell/
 │   │   └── kshell.c/h           – Interactive kernel shell (ring-0)
 │   ├── boot/
-│   │   └── boot_flow.c/h        – Splash screen + F2 BIOS entry + desktop launch
+│   │   └── boot_flow.c/h        – Splash screen + PCI scan + F2 BIOS + desktop launch
 │   └── desktop/
-│       ├── desktop.c/h          – Desktop background + taskbar + terminal init
-│       └── terminal.c/h         – Terminal widget (70×32, per-char colour, WM window)
+│       ├── desktop.c/h          – Desktop bg + taskbar + mouse click handler
+│       ├── terminal.c/h         – Terminal widget (70×32, per-char colour, WM window)
+│       └── apps.c/h             – Built-in apps: Terminal, File Manager, Text Editor, SysInfo
 ├── userspace/
 │   ├── hello.asm                – Linux ELF64 test (write + exit)
 │   ├── wintest.asm              – Windows PE64 test (NtWriteFile + NtTerminateProcess)
@@ -165,7 +178,6 @@ sudo apt install nasm gcc-x86_64-linux-gnu binutils xorriso
 
 **Build:**
 ```bash
-# In WSL2
 cd /mnt/b/codes/OcarinaOs
 make clean && make && make iso
 ```
@@ -195,14 +207,16 @@ Power on
         └── kmain()
               ├── fb_set_silent(1)        ← screen stays black during init
               ├── fb_init / gfx / kbd / mouse / heap / wm / sched / VFS …
+              ├── kbd_f2_callback = firmware_enter_setup  ← F2 active from here on
               ├── Linux + Windows + macOS userspace threads queued
               └── boot_flow thread starts
-                    ├── Draw splash screen
-                    ├── Animate progress bar (2 s)  ← F2 exits to firmware setup
+                    ├── Draw splash screen + PCI scan
+                    ├── Animate progress bar  ← F2 enters firmware setup at any time
                     └── desktop_start()
                           ├── Draw desktop background + taskbar
                           ├── wm_open("Terminal")   ← 70×32 terminal window
                           ├── fb_set_char_hook(term_putc)
+                          ├── mouse_set_click_cb → taskbar button handler
                           └── kshell_run()          ← prompt inside terminal window
 ```
 
@@ -214,19 +228,46 @@ Power on
 |---------|-------------|
 | `help` | List all commands |
 | `clear` | Clear terminal |
-| `version` | OS version info |
+| `version` | OS version + active keyboard layout |
 | `ps` | List running threads (TID / PID / personality / state) |
 | `uptime` | Ticks since boot |
 | `echo <text>` | Print text |
 | `mouse` | Current mouse X/Y/buttons |
-| `gfxdemo` | Draw graphics demo (colored stripes, mock windows, gradient) |
+| `gfxdemo` | Draw graphics demo (colored stripes, mock windows) |
 | `mem` | Heap usage in KB |
 | `win open <title>` | Open a new window |
 | `win list` | List open windows |
 | `win close <id>` | Close a window |
+| `ls [path]` | List directory contents |
+| `cat <path>` | Print file contents |
+| `pwd` | Print working directory |
+| `whoami` | Print current user |
+| `uname` | Print OS info |
+| `mkdir <name>` | Create directory in ramfs |
+| `touch <name>` | Create empty file in ramfs |
+| `rm <name>` | Remove file/directory from ramfs |
+| `write <name> <content>` | Write file to ramfs |
+| `neofetch` | Neofetch-style system info panel |
+| `setlang <id>` | Switch keyboard layout: `us` `hu` `de` `fr` |
+| `layouts` | List available keyboard layouts |
 | `bios` | Reboot into firmware setup (UEFI) |
 | `shutdown` | Power off (EFI / ACPI) |
 | `reboot` | Warm reboot via KBC reset line |
+
+---
+
+## Keyboard Layouts
+
+| ID | Name | Notable keys |
+|----|------|-------------|
+| `us` | US QWERTY | Standard US 101/104 |
+| `hu` | HU 101 | QWERTZ, ő ű á é í ó ö ü, AltGr: `~ { [ ] } \ @ \|` |
+| `de` | DE QWERTZ | QWERTZ, ä ö ü ß, AltGr: `@ { [ ] } \ €` |
+| `fr` | FR AZERTY | AZERTY, accented number row, AltGr: `~ # { [ | \ @ ] }` |
+
+Switch at runtime with `setlang hu` (takes effect immediately, no reboot needed).
+
+**F2** is handled via a global IRQ callback (`kbd_f2_callback`) registered at boot — pressing F2 enters firmware setup from anywhere: splash screen, desktop, or shell.
 
 ---
 
@@ -266,4 +307,5 @@ OcarinaOs aims to be a full modern OS that:
 - [Linux kernel](https://github.com/torvalds/linux) — syscall ABI reference
 - [ReactOS](https://github.com/reactos/reactos) — NT implementation reference
 - [WSL1 architecture](https://learn.microsoft.com/en-us/archive/blogs/wsl/) — dual-personality precedent
+- [xkeyboard-config](https://gitlab.freedesktop.org/xkeyboard-config/xkeyboard-config) — keyboard layout reference
 - Mach microkernel design papers

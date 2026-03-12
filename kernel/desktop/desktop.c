@@ -1,109 +1,125 @@
+/*
+ * desktop.c — OcarinaOs  (Phase 13)
+ */
+
 #include "desktop.h"
 #include "terminal.h"
-#include "../wm/wm.h"
-#include "../../hal/fb.h"
-#include "../../hal/gfx.h"
-#include "../../hal/serial.h"
-#include "../../hal/mouse.h"
-#include "../../kernel/shell/kshell.h"
-#include "version.h"
+#include "apps.h"
+#include "fb.h"
+#include "gfx.h"
+#include "serial.h"
+#include "mouse.h"
+#include "wm/wm.h"
+#include "shell/kshell.h"
 #include <stdint.h>
 
-/* ── Palette ─────────────────────────────────────────────────────────────── */
-#define DESK_BG_TOP  0x080F1C
-#define DESK_BG_BOT  0x0D1A30
-#define DESK_DOT     0x0D1E36
-#define TASK_BG      0x080F1C
-#define TASK_BORDER  0x1A2D50
-#define TASK_H       32
-#define LOGO_BG      0x0E1E38
-#define LOGO_W       80
-#define LOGO_ACCENT  0x0078D4
+#define COL_DESKTOP_BG   0x0D1117
+#define COL_DOT          0x111922
+#define COL_TASKBAR_BG   0x090D12
+#define COL_TASKBAR_LINE 0x1A2A3A
+#define COL_BTN_BG       0x0F1923
+#define COL_BTN_FG       0x7AADCC
+#define COL_LOGO_FG      0x00D4FF
+#define COL_WATERMARK    0x111922
 
-/* ── Helpers ─────────────────────────────────────────────────────────────── */
-static int str_len(const char *s) { int n = 0; while (s[n]) n++; return n; }
+#define TASKBAR_H  28
+#define BTN_W      88
+#define BTN_H      20
+#define BTN_PAD_Y   4
 
-/* ── Desktop background ──────────────────────────────────────────────────── */
-static void draw_background(int sw, int sh) {
-    uint8_t  *base   = fb_get_base();
-    uint64_t  pitch  = fb_get_pitch();
-    int       desk_h = sh - TASK_H;
+static int g_sw = 0;
+static int g_sh = 0;
 
-    int r0 = (DESK_BG_TOP >> 16) & 0xFF, g0 = (DESK_BG_TOP >> 8) & 0xFF, b0 = DESK_BG_TOP & 0xFF;
-    int r1 = (DESK_BG_BOT >> 16) & 0xFF, g1 = (DESK_BG_BOT >> 8) & 0xFF, b1 = DESK_BG_BOT & 0xFF;
+typedef struct { const char *label; int x; } btn_t;
+#define BTN_COUNT 5
+static btn_t g_btns[BTN_COUNT] = {
+    { "OcarinaOs", 0 },
+    { "Terminal",  0 },
+    { "Files",     0 },
+    { "Editor",    0 },
+    { "SysInfo",   0 },
+};
 
-    for (int y = 0; y < desk_h; y++) {
-        uint32_t col = (uint32_t)(
-            ((r0 + (r1 - r0) * y / desk_h) << 16) |
-            ((g0 + (g1 - g0) * y / desk_h) <<  8) |
-             (b0 + (b1 - b0) * y / desk_h));
-        uint32_t *row = (uint32_t *)(base + (uint64_t)y * pitch);
-        for (int x = 0; x < sw; x++) row[x] = col;
+static int dt_slen(const char *s) { int n=0; while(s[n]) n++; return n; }
+
+static void draw_dotgrid(void) {
+    for (int y = 0; y < g_sh - TASKBAR_H; y += 24)
+        for (int x = 0; x < g_sw; x += 24)
+            gfx_fill_rect(x, y, 1, 1, COL_DOT);
+}
+
+static void draw_watermark(void) {
+    const char *wm = "OcarinaOs";
+    int wx = g_sw - dt_slen(wm) * 9 - 10;
+    int wy = g_sh - TASKBAR_H - 14;
+    fb_draw_str_at(wx, wy, wm, COL_WATERMARK, COL_DESKTOP_BG);
+}
+
+static void draw_taskbar(void) {
+    int ty = g_sh - TASKBAR_H;
+    gfx_fill_rect(0, ty, g_sw, TASKBAR_H, COL_TASKBAR_BG);
+    gfx_fill_rect(0, ty, g_sw, 1,         COL_TASKBAR_LINE);
+
+    int bx = 4;
+    for (int i = 0; i < BTN_COUNT; i++) {
+        g_btns[i].x  = bx;
+        uint32_t bg  = (i == 0) ? 0x001830 : COL_BTN_BG;
+        uint32_t fg  = (i == 0) ? COL_LOGO_FG : COL_BTN_FG;
+
+        gfx_fill_rect(bx, ty + BTN_PAD_Y, BTN_W, BTN_H, bg);
+        gfx_draw_rect(bx, ty + BTN_PAD_Y, BTN_W, BTN_H, COL_TASKBAR_LINE);
+
+        int lw = dt_slen(g_btns[i].label) * 9;
+        int lx = bx + (BTN_W - lw) / 2;
+        int ly = ty + BTN_PAD_Y + (BTN_H - 8) / 2;
+        fb_draw_str_at(lx, ly, g_btns[i].label, fg, bg);
+
+        bx += BTN_W + 4;
     }
-
-    for (int y = 20; y < desk_h; y += 28)
-        for (int x = 20; x < sw; x += 28)
-            ((uint32_t *)(base + (uint64_t)y * pitch))[x] = DESK_DOT;
 }
 
-/* ── Taskbar ─────────────────────────────────────────────────────────────── */
-static void draw_taskbar(int sw, int sh) {
-    int ty = sh - TASK_H;
+static void desktop_on_click(int mx, int my, uint8_t btn) {
+    if (!(btn & 1)) return;
+    int ty = g_sh - TASKBAR_H;
+    if (my < ty || my >= ty + TASKBAR_H) return;
 
-    gfx_fill_rect(0, ty, sw, TASK_H, TASK_BG);
-    gfx_hline(0, ty,     sw, TASK_BORDER);
-    gfx_hline(0, ty + 1, sw, 0x0F1E3A);
-
-    /* Logo button */
-    gfx_fill_rect(0, ty, LOGO_W, TASK_H, LOGO_BG);
-    gfx_fill_rect(0, ty + 1, 2, TASK_H - 1, LOGO_ACCENT);
-    const char *name  = OS_NAME;
-    int name_w = str_len(name) * 9;
-    int name_x = LOGO_W / 2 - name_w / 2 + 2;
-    fb_draw_str_at(name_x, ty + (TASK_H - 8) / 2, name, 0x00D4FF, LOGO_BG);
-    gfx_fill_rect(LOGO_W, ty + 4, 1, TASK_H - 8, 0x1A2D50);
-
-    /* Right info — only draw if they fit */
-    const char *arch = "x86_64";
-    const char *ver  = OS_VERSION_STR;
-    int arch_w = str_len(arch) * 9;
-    int ver_w  = str_len(ver)  * 9;
-    int arch_x = sw - arch_w - 12;
-    int ver_x  = arch_x - ver_w - 16;
-
-    if (arch_x > LOGO_W + 8)
-        fb_draw_str_at(arch_x, ty + (TASK_H - 8) / 2, arch, 0x1E3A5A, TASK_BG);
-    if (ver_x > LOGO_W + 8)
-        fb_draw_str_at(ver_x,  ty + (TASK_H - 8) / 2, ver,  0x162840, TASK_BG);
+    for (int i = 0; i < BTN_COUNT; i++) {
+        if (mx >= g_btns[i].x && mx < g_btns[i].x + BTN_W) {
+            switch (i) {
+                case 0: break;
+                case 1: app_open_terminal();    break;
+                case 2: app_open_filemanager(); break;
+                case 3: app_open_texteditor();  break;
+                case 4: app_open_sysinfo();     break;
+            }
+            return;
+        }
+    }
 }
 
-/* ── Entry point ─────────────────────────────────────────────────────────── */
+static void desktop_fb_hook(char c) {
+    term_putc(c);
+}
+
 void desktop_start(void) {
-    int sw = (int)fb_get_width();
-    int sh = (int)fb_get_height();
+    g_sw = (int)fb_get_width();
+    g_sh = (int)fb_get_height();
 
-    wm_init();
-    draw_background(sw, sh);
-    draw_taskbar(sw, sh);
+    serial_puts("[Desktop] Starting desktop.\n");
 
-    /* Centre terminal horizontally, clamp to screen bounds */
-    int tx = (sw - TERM_WIN_W) / 2;
-    if (tx < 8) tx = 8;
-    if (tx + TERM_WIN_W > sw - 8) tx = sw - TERM_WIN_W - 8;
-    if (tx < 8) tx = 8;
+    gfx_fill_rect(0, 0, g_sw, g_sh, COL_DESKTOP_BG);
+    draw_dotgrid();
+    draw_watermark();
+    draw_taskbar();
 
-    /* Vertically: near top, but leave gap for title bar */
-    int ty_win = 24;
-    /* Clamp bottom: must fit above taskbar */
-    int max_ty = sh - TASK_H - TERM_WIN_H - 4;
-    if (ty_win > max_ty) ty_win = max_ty;
-    if (ty_win < 4)      ty_win = 4;
+    term_init(20, 20);
 
-    term_init(tx, ty_win);
+    fb_set_char_hook(desktop_fb_hook);
+    fb_set_silent(0);
 
-    fb_set_char_hook (term_putc);
-    fb_set_color_hook(term_color);
+    mouse_set_click_cb(desktop_on_click);
 
-    serial_puts("[Desktop] Desktop ready. Launching kshell in terminal.\n");
+    serial_puts("[Desktop] Launching kshell.\n");
+
     kshell_run();
 }
