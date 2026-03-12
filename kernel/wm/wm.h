@@ -10,6 +10,10 @@ typedef struct {
     char     title[48];
     int      visible;
     int      focused;
+    /* Optional: called after every draw_window() — used by terminal to repaint
+     * its content and to update cached position after a drag. */
+    void   (*on_draw)(void *ud);
+    void    *userdata;
 } window_t;
 
 void      wm_init(void);

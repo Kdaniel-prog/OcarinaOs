@@ -32,6 +32,22 @@ uint64_t  fb_get_width(void);
 uint64_t  fb_get_height(void);
 uint64_t  fb_get_pitch(void);
 
+/* Character cell dimensions (exported for terminal sizing). */
+#define FB_CHAR_W  9
+#define FB_CHAR_H  9
+
+/* ── Desktop mode hooks ──────────────────────────────────────────────
+ * When a char hook is set, fb_putc routes all output to that function
+ * instead of the text console.  fb_set_color similarly routes to the
+ * color hook so callers retain color semantics without knowing about
+ * the underlying terminal implementation.
+ * fb_clear() sends '\f' through the char hook so the terminal can
+ * clear itself when the user runs the 'clear' shell command.
+ * ──────────────────────────────────────────────────────────────────── */
+void fb_set_silent    (int silent);                         /* 1 = suppress text console */
+void fb_set_char_hook (void (*fn)(char c));                 /* redirect putc            */
+void fb_set_color_hook(void (*fn)(uint32_t fg, uint32_t bg)); /* redirect set_color     */
+
 /* Colours used by the boot banner (also available to main.c). */
 #define FB_COL_BG      0x0E0E1A   /* dark navy                 */
 #define FB_COL_FG      0xD0D0D0   /* light grey (default text) */

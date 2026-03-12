@@ -31,6 +31,7 @@
 #include "../../kernel/security/caps.h"
 #include "../../kernel/security/perm.h"
 #include "../../kernel/shell/kshell.h"
+#include "../../kernel/boot/boot_flow.h"
 
 volatile uint64_t tick_count = 0;
 
@@ -251,21 +252,16 @@ static void linux_exec(const void *elf_data, size_t elf_size) {
 void kmain(void) {
     serial_init();
 
-    /* ── Framebuffer: init ASAP so all subsequent output appears on screen ── */
+    /* Suppress fb text console during boot – all kernel messages go to serial
+     * only.  The boot_flow thread draws its own graphical splash screen. */
+    fb_set_silent(1);
+
+    /* ── Framebuffer: init so gfx calls work; text console remains silent ── */
     if (limine_fb_request.response &&
         limine_fb_request.response->framebuffer_count > 0) {
         struct limine_framebuffer *fb =
             limine_fb_request.response->framebuffers[0];
         fb_init(fb->address, fb->width, fb->height, fb->pitch, fb->bpp);
-
-        /* Boot banner */
-        fb_set_color(FB_COL_CYAN, FB_COL_BG);
-        fb_puts(" OcarinaOs v0.8  --  Triple-Personality Hybrid Kernel\n");
-        fb_set_color(0x8888AA, FB_COL_BG);
-        fb_puts(" Linux  *  Windows  *  macOS\n");
-        fb_set_color(FB_COL_GREY, FB_COL_BG);
-        fb_puts(" -------------------------------------------------------\n");
-        fb_set_color(FB_COL_FG, FB_COL_BG);
     }
 
     serial_puts("[OcarinaOs] Kernel booted.\n");
@@ -354,11 +350,11 @@ void kmain(void) {
         serial_puts("[OcarinaOs] No macOS module.\n");
     }
 
-    /* ── Kernel shell thread ─────────────────────────────────────────── */
-    process_t *ksh_proc = process_create(PERSONALITY_KERNEL);
-    if (ksh_proc) {
-        thread_t *ksh_t = thread_create(ksh_proc, kshell_run);
-        if (ksh_t) sched_add_thread(ksh_t);
+    /* ── Boot flow thread: splash → desktop → terminal → kshell ─────── */
+    process_t *boot_proc = process_create(PERSONALITY_KERNEL);
+    if (boot_proc) {
+        thread_t *boot_t = thread_create(boot_proc, boot_flow_run);
+        if (boot_t) sched_add_thread(boot_t);
     }
 
     __asm__ volatile ("sti");

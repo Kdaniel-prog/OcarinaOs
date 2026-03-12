@@ -47,7 +47,10 @@ C_SRCS  := kernel/core/main.c \
             kernel/macos/mach_syscall.c \
             kernel/mm/heap.c \
             kernel/wm/wm.c \
-            kernel/shell/kshell.c
+            kernel/shell/kshell.c \
+            kernel/boot/boot_flow.c \
+            kernel/desktop/terminal.c \
+            kernel/desktop/desktop.c
 
 ASM_SRCS := kernel/sched/context_switch.asm \
             hal/irq.asm \

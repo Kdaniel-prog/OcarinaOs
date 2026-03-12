@@ -71,6 +71,9 @@ static void draw_window(window_t *w) {
 
     /* Border */
     gfx_draw_rect(w->x, w->y, w->w, w->h, border);
+
+    /* Custom content callback (e.g. terminal repaints itself here) */
+    if (w->on_draw) w->on_draw(w->userdata);
 }
 
 static void erase_window(window_t *w) {
@@ -92,11 +95,13 @@ int wm_open(const char *title, int x, int y, int w, int h) {
     window_t *win = (window_t *)kmalloc(sizeof(window_t));
     if (!win) return -1;
 
-    win->id      = next_id++;
-    win->x       = x;  win->y = y;
-    win->w       = w;  win->h = h;
-    win->visible = 1;
-    win->focused = 1;
+    win->id       = next_id++;
+    win->x        = x;  win->y = y;
+    win->w        = w;  win->h = h;
+    win->visible  = 1;
+    win->focused  = 1;
+    win->on_draw  = (void*)0;
+    win->userdata = (void*)0;
 
     /* Unfocus all others */
     for (int i = 0; i < WM_MAX_WINDOWS; i++)

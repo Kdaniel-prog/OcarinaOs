@@ -125,6 +125,11 @@ static uint32_t  fg_col   = FB_COL_FG;
 static uint32_t  bg_col   = FB_COL_BG;
 static int       fb_ready = 0;
 
+/* ── Desktop hooks ───────────────────────────────────────────────── */
+static int   fb_silent      = 0;
+static void (*fb_char_hook) (char c)                  = (void*)0;
+static void (*fb_color_hook)(uint32_t fg, uint32_t bg)= (void*)0;
+
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
 static inline void put_pixel(uint64_t x, uint64_t y, uint32_t color) {
@@ -177,7 +182,8 @@ void fb_init(void *addr, uint64_t width, uint64_t height,
 }
 
 void fb_putc(char c) {
-    if (!fb_ready) return;
+    if (fb_char_hook) { fb_char_hook(c); return; }
+    if (fb_silent || !fb_ready) return;
     if (c == '\r') { cur_x = 0; return; }
     if (c == '\b') {
         if (cur_x >= CHAR_W) {
@@ -212,9 +218,11 @@ void fb_puts(const char *s) {
 void fb_set_color(uint32_t fg, uint32_t bg) {
     fg_col = fg;
     bg_col = bg;
+    if (fb_color_hook) fb_color_hook(fg, bg);
 }
 
 void fb_clear(void) {
+    if (fb_char_hook) { fb_char_hook('\f'); return; }  /* desktop: clear terminal */
     if (!fb_ready) return;
     uint64_t total64 = fb_pitch * fb_h / 8;
     uint64_t bg64    = ((uint64_t)bg_col << 32) | bg_col;
@@ -223,6 +231,10 @@ void fb_clear(void) {
     cur_x = 0;
     cur_y = TOP_MARGIN;
 }
+
+void fb_set_silent    (int s)                           { fb_silent     = s; }
+void fb_set_char_hook (void (*fn)(char c))              { fb_char_hook  = fn; }
+void fb_set_color_hook(void (*fn)(uint32_t fg, uint32_t bg)) { fb_color_hook = fn; }
 
 uint8_t  *fb_get_base(void)   { return fb_base; }
 uint64_t  fb_get_width(void)  { return fb_w; }
