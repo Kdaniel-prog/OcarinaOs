@@ -10,223 +10,241 @@
 
 extern volatile uint64_t tick_count;
 
-/* ── Screen layout constants ─────────────────────────────────────────────── */
-static int g_sw, g_sh;          /* screen dimensions, cached after first call */
+/* ── Palette ──────────────────────────────────────────────────────────────── */
+#define COL_BG          0x000000   /* pure black                               */
+#define COL_TITLE       0x00D4FF   /* cyan – main OS name                      */
+#define COL_TITLE_DIM   0x005577   /* darker cyan – shadow / second pass       */
+#define COL_TAGLINE     0x2A3A4A   /* dark slate – tagline                     */
+#define COL_BAR_BG      0x0A0F18   /* almost-black – progress track            */
+#define COL_BAR_EDGE    0x112233   /* subtle border                            */
+#define COL_BAR_LO      0x0055AA   /* bar gradient – left (deep blue)          */
+#define COL_BAR_HI      0x00D4FF   /* bar gradient – right (cyan)              */
+#define COL_BAR_SHINE   0x88EEFF   /* top-edge highlight on bar                */
+#define COL_PCT         0x1A3A55   /* percentage text                          */
+#define COL_F2          0x141E28   /* F2 hint – barely visible                 */
+#define COL_DOT         0x0A1520   /* background dot grid                      */
 
-/* ── Integer helpers ─────────────────────────────────────────────────────── */
-static int lerp_col(uint32_t a, uint32_t b, int t, int max) {
-    /* Linearly interpolate two RGB colours, t in [0, max] */
+/* ── Helpers ──────────────────────────────────────────────────────────────── */
+
+static inline uint32_t lerp_col(uint32_t a, uint32_t b, int t, int max) {
+    if (max <= 0) return b;
     int ra = (a >> 16) & 0xFF, ga = (a >> 8) & 0xFF, ba = a & 0xFF;
     int rb = (b >> 16) & 0xFF, gb = (b >> 8) & 0xFF, bb = b & 0xFF;
-    int r = ra + (rb - ra) * t / max;
-    int g = ga + (gb - ga) * t / max;
-    int bl = ba + (bb - ba) * t / max;
-    return (r << 16) | (g << 8) | bl;
+    return (uint32_t)(((ra + (rb - ra) * t / max) << 16) |
+                      ((ga + (gb - ga) * t / max) <<  8) |
+                       (ba + (bb - ba) * t / max));
 }
 
-/* ── Ocarina icon ─────────────────────────────────────────────────────────── *
- *  cx, cy = centre of icon body                                               *
- *  sz     = body half-height (body width = sz * 5/2)                          *
- *  pct    = fill percentage 0-100 (0 = outline only, 100 = full)              *
+
+/* ── Proper scaled text renderer ──────────────────────────────────────────── *
+ * We can't access the font table directly from here, so we use a trick:       *
+ * render the char at 1× into a tiny off-screen scratch area of the            *
+ * framebuffer (bottom-right corner, guaranteed off-screen for any sane res),  *
+ * then read the pixels back and up-scale.                                      *
  * ─────────────────────────────────────────────────────────────────────────── */
-static void draw_ocarina_icon(int cx, int cy, int sz, int pct) {
-    int rx = sz * 5 / 2;   /* body half-width  */
-    int ry = sz;            /* body half-height */
-    uint32_t panel_bg = 0x060D18;
+static void draw_char_scaled(int x, int y, char c,
+                              uint32_t fg, uint32_t bg, int scale) {
+    uint64_t sw = fb_get_width();
+    uint64_t sh = fb_get_height();
+    uint64_t pitch = fb_get_pitch();
+    uint8_t *base  = fb_get_base();
 
-    /* 1. Clear area (body bounding box + margins) */
-    gfx_fill_rect(cx - rx - 10, cy - ry - 10,
-                  rx * 2 + 30 + sz / 2, ry * 2 + 20, panel_bg);
+    /* Scratch area: top-left corner of framebuffer, hidden under BG later */
+    int sx0 = 0, sy0 = 0;
+    fb_draw_char_at(sx0, sy0, c, fg, bg);
 
-    /* 2. Outer glow ring (concentric outlines, dark to bright) */
-    for (int i = 4; i >= 1; i--) {
-        uint32_t gc = (uint32_t)(0x001A2E + i * 0x001020);
-        gfx_draw_ellipse(cx, cy, rx + i * 2, ry + i * 2, gc);
-    }
-
-    /* 3. Body — filled up to fill_y, then outline only */
-    int fill_y = cy + ry - (ry * 2 * pct / 100);  /* Y where fill starts from bottom */
-
-    /* Outline (always visible) */
-    gfx_draw_ellipse(cx, cy, rx, ry, 0x00D4FF);
-
-    /* Fill region: bottom portion (from fill_y to cy+ry) */
-    if (pct > 0) {
-        /* Gradient: bottom (dark blue) to top (bright cyan) */
-        for (int y = cy + ry; y >= fill_y && y >= cy - ry; y--) {
-            int t = (cy + ry) - y;           /* 0 at bottom, increases upward */
-            int range = cy + ry - fill_y + 1;
-            uint32_t col = (range > 0)
-                ? (uint32_t)lerp_col(0x0044AA, 0x00D4FF, t, range)
-                : 0x00D4FF;
-            /* Recompute xspan for this y */
-            int dy = y - cy;
-            int64_t rx2 = (int64_t)rx * rx;
-            int64_t ry2 = (int64_t)ry * ry;
-            int64_t val = rx2 * (ry2 - (int64_t)dy * dy);
-            if (val < 0) continue;
-            /* integer sqrt */
-            int64_t xs = val / ry2;
-            int64_t xsr = 0, tmp = xs;
-            if (tmp > 0) {
-                xsr = tmp;
-                int64_t yy = (xsr + 1)/2;
-                while (yy < xsr) { xsr = yy; yy = (xsr + tmp/xsr)/2; }
-            }
-            gfx_hline(cx - (int)xsr, y, (int)xsr * 2 + 1, col);
+    /* Read each pixel of the 8×8 glyph and splat scale×scale blocks */
+    for (int row = 0; row < 8 && (uint64_t)(y + row * scale) < sh; row++) {
+        for (int col = 0; col < 8 && (uint64_t)(x + col * scale) < sw; col++) {
+            uint32_t px = ((uint32_t *)(base + (uint64_t)(sy0 + row) * pitch))[sx0 + col];
+            for (int dy = 0; dy < scale; dy++)
+                for (int dx = 0; dx < scale; dx++) {
+                    int fx = x + col * scale + dx;
+                    int fy = y + row * scale + dy;
+                    if ((uint64_t)fx < sw && (uint64_t)fy < sh)
+                        ((uint32_t *)(base + (uint64_t)fy * pitch))[fx] = px;
+                }
         }
-        /* Redraw outline on top of fill */
-        gfx_draw_ellipse(cx, cy, rx, ry, 0x00D4FF);
     }
 
-    /* 4. Highlight (top-left gloss spot) — only visible when filled past that area */
-    if (pct > 60) {
-        gfx_fill_ellipse(cx - rx / 3, cy - ry / 2, rx / 6, ry / 5,
-                         (uint32_t)lerp_col(0x00D4FF, 0xC0F4FF, pct - 60, 40));
-    }
+    /* Erase scratch area */
+    for (int row = 0; row < 8; row++)
+        for (int col = 0; col < 8; col++)
+            ((uint32_t *)(base + (uint64_t)(sy0 + row) * pitch))[sx0 + col] = COL_BG;
+}
 
-    /* 5. Mouthpiece (right protrusion) */
-    {
-        int mx = cx + rx;
-        int mw = sz / 2 + 4;
-        int mh = sz / 3;
-        gfx_fill_rect(mx, cy - mh / 2, mw, mh, 0x0088AA);
-        gfx_fill_rect(mx + mw, cy - mh / 3, mw / 2, mh * 2 / 3, 0x005577);
-        gfx_draw_rect(mx, cy - mh / 2, mw, mh, 0x00D4FF);
-    }
-
-    /* 6. Finger holes (dark circles, always on top) */
-    {
-        int hr = sz / 7 + 1;  /* hole radius */
-        /* Top row: 3 holes */
-        gfx_fill_ellipse(cx - rx / 2, cy - ry / 3, hr, hr, 0x000A14);
-        gfx_fill_ellipse(cx,           cy - ry / 2, hr, hr, 0x000A14);
-        gfx_fill_ellipse(cx + rx / 2,  cy - ry / 3, hr, hr, 0x000A14);
-        /* Bottom row: 2 holes */
-        gfx_fill_ellipse(cx - rx / 4,  cy + ry / 3, hr - 1, hr - 1, 0x000A14);
-        gfx_fill_ellipse(cx + rx / 4,  cy + ry / 3, hr - 1, hr - 1, 0x000A14);
-        /* Hole rings (subtle cyan border) */
-        gfx_draw_ellipse(cx - rx / 2, cy - ry / 3, hr, hr, 0x003355);
-        gfx_draw_ellipse(cx,           cy - ry / 2, hr, hr, 0x003355);
-        gfx_draw_ellipse(cx + rx / 2,  cy - ry / 3, hr, hr, 0x003355);
-        gfx_draw_ellipse(cx - rx / 4,  cy + ry / 3, hr - 1, hr - 1, 0x003355);
-        gfx_draw_ellipse(cx + rx / 4,  cy + ry / 3, hr - 1, hr - 1, 0x003355);
-    }
-
-    /* 7. Percentage text (centered below icon) */
-    {
-        char pct_str[8];
-        int  pp = pct;
-        int  pi = 0;
-        if (pp == 0) { pct_str[pi++] = '0'; }
-        else {
-            if (pp >= 100) { pct_str[pi++] = '1'; pct_str[pi++] = '0'; pct_str[pi++] = '0'; }
-            else if (pp >= 10) { pct_str[pi++] = '0' + pp / 10; pct_str[pi++] = '0' + pp % 10; }
-            else { pct_str[pi++] = '0' + pp; }
-        }
-        pct_str[pi++] = '%'; pct_str[pi] = '\0';
-        /* Center the string (each char is 9px wide) */
-        int tx = cx - (pi * 9) / 2;
-        fb_draw_str_at(tx, cy + ry + 14, pct_str, 0x446677, panel_bg);
+static void draw_str_scaled_v2(int x, int y, const char *s,
+                                uint32_t fg, uint32_t bg, int scale) {
+    for (; *s; s++) {
+        draw_char_scaled(x, y, *s, fg, bg, scale);
+        x += 8 * scale + scale; /* glyph width + 1 gap, both scaled */
     }
 }
 
-/* ── Splash draw (called once) ────────────────────────────────────────────── */
-static void draw_splash(void) {
+/* ── Utility: string length ───────────────────────────────────────────────── */
+static int slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
+
+/* ── Utility: integer to decimal string, returns length ──────────────────── */
+static int itodec(int v, char *buf) {
+    if (v == 0) { buf[0] = '0'; buf[1] = '\0'; return 1; }
+    int i = 0; char tmp[12];
+    while (v > 0) { tmp[i++] = '0' + v % 10; v /= 10; }
+    int len = i;
+    for (int j = 0; j < len; j++) buf[j] = tmp[len - 1 - j];
+    buf[len] = '\0';
+    return len;
+}
+
+/* ── Dot-grid background ──────────────────────────────────────────────────── */
+static void draw_dotgrid(int sw, int sh) {
+    for (int y = 0; y < sh; y += 28)
+        for (int x = 0; x < sw; x += 28)
+            gfx_fill_rect(x, y, 1, 1, COL_DOT);
+}
+
+/* ── Progress bar ─────────────────────────────────────────────────────────── *
+ *  Draws a horizontal pill-shaped progress bar, filled to `pct` (0-100).     *
+ *  bx, by = top-left of outer track; bw, bh = track dimensions.              *
+ * ─────────────────────────────────────────────────────────────────────────── */
+static void draw_progress_bar(int bx, int by, int bw, int bh, int pct) {
+    /* Track background */
+    gfx_fill_rect(bx, by, bw, bh, COL_BAR_BG);
+    /* Track border */
+    gfx_draw_rect(bx, by, bw, bh, COL_BAR_EDGE);
+
+    if (pct <= 0) return;
+
+    /* Inner fill region (1px inset from border) */
+    int inner_x = bx + 1;
+    int inner_y = by + 1;
+    int inner_h = bh - 2;
+    int inner_w = (bw - 2) * pct / 100;
+    if (inner_w < 1) inner_w = 1;
+
+    /* Horizontal gradient: draw column by column */
+    for (int i = 0; i < inner_w; i++) {
+        uint32_t col = lerp_col(COL_BAR_LO, COL_BAR_HI, i, inner_w - 1);
+        gfx_fill_rect(inner_x + i, inner_y, 1, inner_h, col);
+    }
+
+    /* Top-edge shine: 1px bright line on the upper half of the fill */
+    for (int i = 0; i < inner_w; i++) {
+        uint32_t shine = lerp_col(COL_BAR_LO, COL_BAR_SHINE, i, inner_w - 1);
+        ((uint32_t *)(fb_get_base() +
+            (uint64_t)(inner_y) * fb_get_pitch()))[inner_x + i] = shine;
+    }
+
+    /* Bright right-edge cap */
+    if (inner_w > 0)
+        gfx_fill_rect(inner_x + inner_w - 1, inner_y, 1, inner_h, COL_BAR_HI);
+}
+
+/* ── Percentage text next to bar ──────────────────────────────────────────── */
+static void draw_pct_text(int bar_x, int bar_y, int bar_w, int bar_h, int pct) {
+    /* Erase previous text area */
+    int tx = bar_x + bar_w + 10;
+    int ty = bar_y + (bar_h - 8) / 2;
+    gfx_fill_rect(tx, ty - 1, 36, 10, COL_BG);
+
+    char buf[8];
+    int  len = itodec(pct, buf);
+    buf[len] = '%'; buf[len + 1] = '\0';
+    fb_draw_str_at(tx, ty, buf, COL_PCT, COL_BG);
+}
+
+/* ── Static splash elements (drawn once) ─────────────────────────────────── */
+static int g_sw, g_sh;
+
+/* Layout constants – computed in draw_splash_static, used in update */
+static int g_bar_x, g_bar_y, g_bar_w, g_bar_h;
+
+static void draw_splash_static(void) {
     g_sw = (int)fb_get_width();
     g_sh = (int)fb_get_height();
 
-    /* Full black background */
-    gfx_fill_rect(0, 0, g_sw, g_sh, 0x000000);
+    /* Full black fill */
+    gfx_fill_rect(0, 0, g_sw, g_sh, COL_BG);
 
-    /* Dark panel */
-    int pw = 480, ph = g_sh > 400 ? 320 : 280;
-    int px = (g_sw - pw) / 2;
-    int py = (g_sh - ph) / 2;
-    gfx_fill_rect(px, py, pw, ph, 0x060D18);
-    gfx_draw_rect(px, py, pw, ph, 0x00D4FF);
-    gfx_draw_rect(px + 2, py + 2, pw - 4, ph - 4, 0x0A1830);
+    /* Subtle dot grid */
+    draw_dotgrid(g_sw, g_sh);
 
-    /* Rainbow stripe across top */
-    static const uint32_t bars[] = {
-        0xFF4444, 0xFF8800, 0xFFCC00, 0x33CC55,
-        0x00D4FF, 0x4488FF, 0x9944FF, 0xFF44AA
-    };
-    int bw = pw / 8;
-    for (int i = 0; i < 8; i++)
-        gfx_fill_rect(px + i * bw, py, bw, 4, bars[i]);
+    /* ── Title: "OcarinaOs" scaled 3× ── */
+    const char *title = OS_NAME;
+    int scale  = 3;
+    int cw     = 8 * scale + scale;          /* 25px per char at scale 3 */
+    int title_w = slen(title) * cw - scale;  /* total pixel width        */
+    int title_h = 8 * scale;                 /* 24px tall                */
+    int title_x = (g_sw - title_w) / 2;
+    int title_y = g_sh / 2 - title_h - 32;  /* slightly above centre    */
 
-    /* OS name */
-    int ty = py + 14;
-    int tx = px + (pw - 9 * 9) / 2;
-    fb_draw_str_at(tx,   ty,   OS_NAME, 0x00D4FF, 0x060D18);
-    fb_draw_str_at(tx+1, ty,   OS_NAME, 0x00D4FF, 0x060D18);
-    fb_draw_str_at(tx,   ty+1, OS_NAME, 0x004880, 0x060D18);
+    /* Shadow pass (offset 2px down-right, dimmer cyan) */
+    draw_str_scaled_v2(title_x + 2, title_y + 2, title, COL_TITLE_DIM, COL_BG, scale);
+    /* Main pass */
+    draw_str_scaled_v2(title_x, title_y, title, COL_TITLE, COL_BG, scale);
 
-    /* Tagline */
-    fb_draw_str_at(px + 14, ty + 16, OS_FULL_BANNER, 0x445566, 0x060D18);
+    /* ── Tagline ── */
+    const char *tagline = OS_TAGLINE;
+    int tag_w = slen(tagline) * 9;   /* FB_CHAR_W = 9 */
+    int tag_x = (g_sw - tag_w) / 2;
+    int tag_y = title_y + title_h + 10;
+    fb_draw_str_at(tag_x, tag_y, tagline, COL_TAGLINE, COL_BG);
 
-    /* Personality labels */
-    fb_draw_str_at(px + 70,       ty + 32, "Linux",   0xFF9900, 0x060D18);
-    fb_draw_str_at(px + 70 + 54,  ty + 32, "*",       0x334455, 0x060D18);
-    fb_draw_str_at(px + 70 + 72,  ty + 32, "Windows", 0x00B0F0, 0x060D18);
-    fb_draw_str_at(px + 70 + 144, ty + 32, "*",       0x334455, 0x060D18);
-    fb_draw_str_at(px + 70 + 162, ty + 32, "macOS",   0xAAAAAA, 0x060D18);
+    /* ── Progress bar geometry ── */
+    g_bar_w = 320;
+    g_bar_h = 6;
+    g_bar_x = (g_sw - g_bar_w) / 2;
+    g_bar_y = tag_y + 28;
 
-    /* Separator line */
-    gfx_hline(px + 10, ty + 50, pw - 20, 0x0A1830);
+    /* Draw empty track */
+    draw_progress_bar(g_bar_x, g_bar_y, g_bar_w, g_bar_h, 0);
 
-    /* F2 hint */
-    fb_draw_str_at(px + 14, py + ph - 18,
-        "Press F2 to enter firmware setup", 0x1A3855, 0x060D18);
+    /* ── F2 hint ── */
+    const char *hint = "Press F2 for firmware setup";
+    int hint_w = slen(hint) * 9;
+    fb_draw_str_at((g_sw - hint_w) / 2, g_sh - 24, hint, COL_F2, COL_BG);
+}
 
-    /* Initial (empty) icon -- centred in the lower area of the panel */
-    int icon_cx = px + pw / 2;
-    int icon_cy = py + 80 + (ph - 80) / 2 - 20;
-    draw_ocarina_icon(icon_cx, icon_cy, 28, 0);
+/* ── Incremental update (called each % tick) ──────────────────────────────── */
+static void update_splash(int pct) {
+    draw_progress_bar(g_bar_x, g_bar_y, g_bar_w, g_bar_h, pct);
+    draw_pct_text(g_bar_x, g_bar_y, g_bar_w, g_bar_h, pct);
 }
 
 /* ── Boot entry point ─────────────────────────────────────────────────────── */
 void boot_flow_run(void) {
-    /* Wait for first PIT tick -- with spin fallback if PIT not firing */
+    /* Wait for first PIT tick with spin fallback */
     uint64_t wspin = 0;
     while (tick_count == 0 && wspin < 5000000ULL) {
         wspin++;
         __asm__ volatile("pause");
     }
 
-    draw_splash();
+    draw_splash_static();
+    update_splash(0);
 
-    /* Cached icon centre for updates */
-    int sw = (int)fb_get_width();
-    int sh = (int)fb_get_height();
-    int pw = 480, ph = sh > 400 ? 320 : 280;
-    int px = (sw - pw) / 2;
-    int py = (sh - ph) / 2;
-    int icon_cx = px + pw / 2;
-    int icon_cy = py + 80 + (ph - 80) / 2 - 20;
-
-    uint64_t start       = tick_count;
-    uint64_t dur         = 200;   /* 2 s at 100 Hz */
-    uint64_t last_pct    = 101;
-    uint64_t spin_count  = 0;
-    uint64_t spin_dur    = 80000000ULL;  /* ~2 s spin fallback */
+    /* Cache screen dimensions for the loop */
+    uint64_t start      = tick_count;
+    uint64_t dur        = 200;           /* 2 s at 100 Hz */
+    uint64_t last_pct   = 101;
+    uint64_t spin_count = 0;
+    uint64_t spin_dur   = 80000000ULL;   /* ~2 s spin fallback */
 
     while (1) {
-        /* Compute progress -- tick-based or spin-based, whichever is larger */
-        uint64_t tp = (tick_count - start >= dur) ? 100 : (tick_count - start) * 100 / dur;
-        uint64_t sp = (spin_count >= spin_dur) ? 100 : spin_count * 100 / spin_dur;
+        uint64_t tp = (tick_count - start >= dur) ? 100
+                    : (tick_count - start) * 100 / dur;
+        uint64_t sp = (spin_count >= spin_dur) ? 100
+                    : spin_count * 100 / spin_dur;
         uint64_t pct = (tp > sp) ? tp : sp;
 
-        /* F2 firmware entry */
+        /* F2 → firmware setup */
         int k = kbd_poll();
         if (k == KBD_KEY_F2) {
-            serial_puts("[Boot] F2 - entering firmware setup.\n");
+            serial_puts("[Boot] F2 – entering firmware setup.\n");
             firmware_enter_setup();
         }
 
         if (pct != last_pct) {
-            draw_ocarina_icon(icon_cx, icon_cy, 28, (int)pct);
+            update_splash((int)pct);
             last_pct = pct;
         }
 
@@ -236,7 +254,7 @@ void boot_flow_run(void) {
         __asm__ volatile("pause");
     }
 
-    draw_ocarina_icon(icon_cx, icon_cy, 28, 100);
+    update_splash(100);
     serial_puts("[Boot] Splash done. Starting desktop.\n");
     desktop_start();
 }
