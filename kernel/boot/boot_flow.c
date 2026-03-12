@@ -2,6 +2,8 @@
 #include "fb.h"               /* -Ihal */
 #include "gfx.h"
 #include "serial.h"
+#include "kbd.h"
+#include "firmware.h"
 #include "desktop/desktop.h"  /* -Ikernel → kernel/desktop/desktop.h */
 #include <stdint.h>
 
@@ -67,9 +69,9 @@ static void draw_splash(void) {
     sb_w = pw - 44;
     gfx_draw_rect(sb_x, sb_y, sb_w, 16, 0x1A3050);
 
-    /* Hint at the bottom */
+    /* F2 hint at bottom of panel */
     fb_draw_str_at(px + 22, py + ph - 22,
-        "Type 'bios' in terminal to enter firmware setup", 0x2A3A55, 0x08101C);
+        "Press F2 to enter firmware setup", 0x2255AA, 0x08101C);
 }
 
 static void update_progress(int pct) {
@@ -90,12 +92,20 @@ void boot_flow_run(void) {
 
     draw_splash();
 
-    /* Animate progress bar for ~2 seconds (200 ticks @ 100 Hz) */
-    uint64_t start   = tick_count;
-    uint64_t dur     = 200;
+    /* Animate progress bar for ~2 seconds (200 ticks @ 100 Hz).
+     * Poll keyboard each tick: F2 → jump to firmware setup. */
+    uint64_t start    = tick_count;
+    uint64_t dur      = 200;
     uint64_t last_pct = 0;
 
     while (tick_count - start < dur) {
+        /* Non-blocking key check */
+        int k = kbd_poll();
+        if (k == KBD_KEY_F2) {
+            serial_puts("[Boot] F2 pressed – entering firmware setup.\n");
+            firmware_enter_setup();   /* does not return */
+        }
+
         uint64_t pct = (tick_count - start) * 100 / dur;
         if (pct != last_pct) {
             update_progress((int)pct);

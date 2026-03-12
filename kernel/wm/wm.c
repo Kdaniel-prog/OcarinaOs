@@ -61,7 +61,7 @@ static void draw_window(window_t *w) {
     fb_draw_str_at(w->x + 6, w->y + (WM_TITLE_H - 8) / 2,
                    w->title, COL_TITLE_TXT, title_bg);
 
-    /* Close button (red square, top-right) */
+    /* Close button (red square, top-right)s */
     int bx = w->x + w->w - 16;
     int by = w->y + 2;
     gfx_fill_rect(bx, by, 14, 14, COL_CLOSE_BTN);

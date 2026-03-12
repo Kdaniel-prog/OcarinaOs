@@ -1,6 +1,6 @@
 # OcarinaOs
 
-A hybrid kernel OS that natively runs **Linux (ELF)** and **Windows (PE)** binaries from a single kernel — no emulation, no virtual machines.
+A hybrid kernel OS that natively runs **Linux (ELF)**, **Windows (PE)**, and **macOS (Mach-O)** binaries from a single kernel — no emulation, no virtual machines — with a graphical desktop environment.
 
 ---
 
@@ -8,77 +8,98 @@ A hybrid kernel OS that natively runs **Linux (ELF)** and **Windows (PE)** binar
 
 ```
 User Space
-  ├── Linux Programs  (ELF)  →  libc / glibc
-  ├── Windows Programs (PE)  →  ntdll.dll / kernel32
-  └── macOS Programs (Mach-O) → libSystem (Phase 6)
+  ├── Linux Programs  (ELF)    →  libc / glibc
+  ├── Windows Programs (PE)    →  ntdll / kernel32 stubs
+  └── macOS Programs (Mach-O)  →  libSystem stubs
 
 Subsystem Interface Layer
-  ├── Linux Personality   – ELF loader, ~350 Linux syscalls, signals, /proc, /dev
-  ├── Windows Personality – PE loader, ~450 NT syscalls, Win32, Registry
-  └── macOS Personality   – Mach-O loader, Mach/BSD syscalls (Phase 6)
+  ├── Linux Personality   – ELF loader, ~35 syscalls, SYSCALL/SYSRET, /proc, /dev
+  ├── Windows Personality – PE64 loader, NT syscall routing, NtWriteFile/NtCreateFile/…
+  └── macOS Personality   – Mach-O loader, BSD table (512) + Mach trap table (32)
 
 Common Kernel Core
-  ├── Unified Scheduler   (round-robin → CFS + NT Priority Classes)
-  ├── Memory Manager      (PMM bitmap + VMM 4-level paging + dual heap)
-  ├── VFS Layer           (ext4, NTFS, FAT32, procfs, Registry as VFS node)
-  └── IPC Bridge          (POSIX fd ↔ HANDLE, signal ↔ APC, mmap ↔ MapView)
+  ├── Unified Scheduler   (round-robin, PERSONALITY_KERNEL/LINUX/WINDOWS/MACOS)
+  ├── Memory Manager      (PMM bitmap + VMM 4-level paging + 2 MB kernel heap)
+  ├── VFS Layer           (vnode abstraction, ramfs root, devfs, procfs)
+  └── IPC Bridge          (POSIX fd ↔ NT HANDLE, shared vnode file objects)
 
 HAL – Hardware Abstraction Layer
-  └── x86_64 | UEFI/Limine | IDT | PIC | PIT | SMP (planned)
+  ├── x86_64, UEFI/Limine, GDT, IDT, PIC, PIT (100 Hz), PS/2 kbd + mouse
+  ├── 32 bpp linear framebuffer, 8×8 bitmap font, scroll, colour
+  └── EFI Runtime Services (firmware setup entry, ACPI shutdown)
+
+Desktop Environment
+  ├── Boot splash      – graphical panel, rainbow bar, animated progress, F2 → BIOS
+  ├── Desktop          – dark background, dot grid, bottom taskbar
+  ├── Window Manager   – up to 16 windows, title bar, close button, drag by title bar
+  └── Terminal window  – 70×32 char grid, per-char colour, scroll, kshell inside
 ```
 
 ---
 
 ## Phase Status
 
-| # | Phase | Status |
-|---|-------|--------|
-| 1 | UEFI bootloader (Limine), serial output, PMM | ✅ Done |
-| 2 | VMM, IDT, PIT, Scheduler, GDT/TSS | ✅ Done |
-| 3 | Linux Personality: ELF loader, ~35 Linux syscalls, SYSCALL/SYSRET | ✅ Done |
-| 4 | Windows Personality: PE loader, NT syscall routing, basic NT syscalls | ✅ Done |
-| 5 | VFS layer, IPC Bridge, ramfs, devfs, procfs, NtCreateFile/NtReadFile | ✅ Done |
-| 6 | macOS Personality: Mach-O loader, Mach/BSD syscalls | ✅ Done |
-| 7 | Framebuffer display, 8x8 text console, boot banner, color output | ✅ Done |
-| 7b | Audio subsystem, GPU/display driver, Wayland compositor | ⏳ Pending |
-| 8 | App permission system (macOS-style user prompts), signed driver model | ⏳ Pending |
-| 9 | Anti-cheat compatibility (Secure Boot attestation, signed kernel modules) | ⏳ Pending |
-| 10 | Modern desktop GUI, app store, dev tools (compiler, editor, terminal) | ⏳ Pending |
+| # | Phase | Description | Status |
+|---|-------|-------------|--------|
+| 1 | **Bootloader + PMM** | Limine UEFI/BIOS boot, COM1 serial, bitmap PMM | ✅ Done |
+| 2 | **VMM + IDT + Scheduler** | 4-level paging, GDT/TSS, PIT 100 Hz, round-robin scheduler, NASM context switch | ✅ Done |
+| 3 | **Linux Personality** | ELF64 loader, ~35 Linux syscalls, SYSCALL/SYSRET via LSTAR MSR, ring-3 via IRETQ | ✅ Done |
+| 4 | **Windows Personality** | PE64 loader, NT syscall routing, NtWriteFile, NtTerminateProcess, NtClose | ✅ Done |
+| 5 | **VFS + IPC Bridge** | vnode abstraction, ramfs/devfs/procfs, NtCreateFile/NtReadFile, sys_open→VFS | ✅ Done |
+| 6 | **macOS Personality** | Mach-O loader (LC_SEGMENT_64/LC_UNIXTHREAD/LC_MAIN), BSD + Mach trap dispatch | ✅ Done |
+| 7 | **Framebuffer console** | 32 bpp text console, 8×8 font, color/scroll, boot banner | ✅ Done |
+| 7b | **Interactive kernel shell** | Ring-0 kshell: help/ps/mem/uptime/echo/mouse/gfxdemo/win/reboot/bios/shutdown | ✅ Done |
+| 8 | **PS/2 mouse + 2D graphics** | IRQ12 driver, 3-byte packets, software arrow cursor, gfx_fill_rect/draw_rect/hline | ✅ Done |
+| 9 | **Heap + Window Manager** | 2 MB first-fit heap (kmalloc/kfree), WM with 16 windows, title bar, close button | ✅ Done |
+| 10 | **Window dragging** | Mouse move handler, drag by title bar, boundary clamping, WM `on_draw` callback | ✅ Done |
+| 11 | **Desktop environment** | Silent boot, graphical splash (F2→BIOS), dark desktop, taskbar, terminal window | ✅ Done |
+| 12 | Compositor / Z-ordering | Proper window stack, minimize/maximize, window resize | ⏳ Next |
+| 13 | App launcher / taskbar icons | Click to open apps, dynamic taskbar, clock | ⏳ Planned |
+| 14 | File manager window | ramfs browser, open/copy/delete via VFS | ⏳ Planned |
+| 15 | Network stack | virtio-net or e1000 driver, TCP/IP, HTTP | ⏳ Planned |
+| 16 | Full glibc / POSIX layer | Dynamic linking, more syscalls, shared libraries | ⏳ Planned |
 
 ---
 
 ## What Is Working (confirmed in QEMU)
 
-- **Limine bootloader** — UEFI + BIOS, loads kernel ELF
-- **Serial output** — COM1, used as debug console
-- **PMM** — bitmap allocator, detects free pages from Limine memory map
-- **VMM** — 4-level x86_64 paging, kernel pagemap, HHDM
-- **GDT** — ring-0 + ring-3 segments, 64-bit TSS
-- **IDT** — 256 entries, PIC remapped (IRQ0 → vector 32)
-- **PIT** — ~100 Hz timer, fires IRQ0 via raw NASM handler
-- **Scheduler** — round-robin, dual-personality process structs, NASM context switch
-- **SYSCALL/SYSRET** — MSR setup, `swapgs`-based kernel stack switch, dispatch table
-- **ELF64 loader** — parses PT_LOAD segments, maps into user pagemap
-- **Linux syscalls** — `write`, `read`, `mmap`, `brk`, `exit`, `arch_prctl`, `uname`, and ~30 more
-- **Linux userspace** — static ELF (`userspace/hello`) prints via `write(1,...)` syscall and exits
-- **PE64 loader** — parses IMAGE_DOS_HEADER / IMAGE_NT_HEADERS64, maps sections with correct permissions
-- **NT syscall routing** — `syscall_dispatch` routes to `nt_dispatch` when personality == PERSONALITY_WINDOWS
-- **NT syscalls** — `NtWriteFile` (0x08), `NtTerminateProcess` (0x2C), `NtClose` (0x0F) implemented
-- **Windows userspace** — static PE64 (`userspace/wintest.exe`) prints via NtWriteFile and exits via NtTerminateProcess
-- **Triple-personality scheduler** — Linux, Windows, and macOS processes run concurrently in the same scheduler
-- **Mach-O loader** — validates magic/CPU type, maps LC_SEGMENT_64 with correct RX/RW/NX permissions
-- **Mach/BSD syscall dispatch** — BSD table (512 entries) + Mach trap table (32 entries, negative nr); implements write(4), exit(1), read(3), getpid(20), open(5), close(6), mach_task_self(-28), mach_thread_self(-27), mach_msg(-31)
-- **macOS userspace** — static Mach-O flat binary (`userspace/mactest`) prints via BSD write(1,...) and exits
-- **VFS layer** — abstract vnode/ops interface, mount table, path resolution
-- **ramfs** — in-memory filesystem at `/`, hosts `/dev` and `/proc` directories
-- **devfs** — `/dev/null`, `/dev/zero`, `/dev/serial` character devices
-- **procfs** — `/proc/version`, `/proc/self/status` virtual files
-- **IPC bridge** — `ipc_fd_to_handle` / `ipc_handle_to_fd`, shared vnode-backed file objects
-- **NtCreateFile / NtReadFile** — Windows syscalls wired to VFS layer
-- **sys_open / sys_openat** — Linux syscalls wired to VFS (open returns real fd backed by vnode)
-- **Framebuffer console** — Limine-provided 32bpp linear framebuffer; 8×8 bitmap font, color support, scroll, cursor
-- **Boot banner** — cyan header "OcarinaOs v0.7" drawn before kernel messages; all `serial_puts` output mirrored to screen
-- **Color scheme** — dark navy bg (0x0E0E1A), light grey fg, cyan/green/yellow/red highlights
+### Boot & HAL
+- **Limine bootloader** — UEFI + BIOS dual boot, loads kernel ELF + userspace modules
+- **Serial (COM1)** — all kernel messages; mirrored to terminal window in desktop mode
+- **PMM** — bitmap allocator over Limine memory map
+- **VMM** — 4-level x86_64 paging, kernel higher-half, HHDM, per-process pagemaps
+- **GDT** — ring-0 + ring-3 segments, 64-bit TSS, `swapgs` kernel stack switch
+- **IDT** — 256 entries, PIC remapped (IRQ0→32, IRQ1→33, IRQ12→44), raw NASM iretq handlers
+- **PIT** — 100 Hz timer via IRQ0
+- **PS/2 keyboard** — IRQ1, scancode set 1 → ASCII, ring buffer, F1–F9 special codes
+- **PS/2 mouse** — IRQ12, 3-byte packets, signed 9-bit deltas, Y-inversion, absolute pos tracking
+- **Framebuffer** — Limine 32 bpp linear, 8×8 bitmap font (9×9 cell), color, scroll, silent/hook mode
+- **EFI firmware entry** — `OsIndications` variable via EFI RuntimeServices → warm reset to BIOS UI
+- **ACPI shutdown** — port 0x604 fallback for QEMU
+
+### Kernel Core
+- **Heap** — 2 MB BSS array, first-fit free-list, `kmalloc`/`kfree` with coalescing
+- **Scheduler** — round-robin, per-process pagemap switch, `PERSONALITY_KERNEL/LINUX/WINDOWS/MACOS`
+- **VFS** — vnode/ops abstraction, mount table, path resolution
+- **ramfs** — in-memory root `/`, hosts `/dev` and `/proc`
+- **devfs** — `/dev/null`, `/dev/zero`, `/dev/serial`
+- **procfs** — `/proc/version`, `/proc/self/status`
+- **IPC bridge** — `ipc_fd_to_handle` / `ipc_handle_to_fd`, vnode-backed shared file objects
+
+### Personalities (all run concurrently in the same scheduler)
+- **Linux** — ELF64 loader, ~35 syscalls (write/read/mmap/brk/exit/open/arch_prctl/uname/…), `hello` binary prints via `write(1,...)`
+- **Windows** — PE64 loader, NT syscalls (NtWriteFile/NtTerminateProcess/NtClose/NtCreateFile/NtReadFile), `wintest.exe` works
+- **macOS** — Mach-O loader, BSD table (write/exit/read/getpid/open/close) + Mach traps (task_self/thread_self/mach_msg), `mactest` works
+
+### Graphics & Desktop
+- **gfx layer** — `gfx_fill_rect`, `gfx_draw_rect`, `gfx_hline`, `gfx_vline`, `gfx_put_pixel`
+- **Software cursor** — 12×19 px arrow bitmap, saves/restores background, follows mouse in real time
+- **Window Manager** — up to 16 `kmalloc`'d windows, title bar, close button (×), focus, `on_draw` callback
+- **Window dragging** — click+hold title bar → drag; position clamped to screen bounds
+- **Boot splash** — graphical panel on black bg, rainbow stripe, bold "OcarinaOs", personality labels, animated progress bar, **F2 → firmware setup**
+- **Desktop** — dark navy bg with dot grid, watermark, 28 px taskbar with OcarinaOs logo button
+- **Terminal window** — 70×32 char grid inside a WM window; per-char colour, backspace, scroll, `\f` clear; repaints after drag via `on_draw` callback
+- **kshell** — all output routed to terminal via `fb_char_hook`; commands: `help clear version ps uptime echo mouse gfxdemo mem win reboot bios shutdown`
 
 ---
 
@@ -86,56 +107,50 @@ HAL – Hardware Abstraction Layer
 
 ```
 OcarinaOs/
-├── boot/                   – Limine config
-├── hal/                    – Hardware Abstraction Layer
-│   ├── serial.c/h          – COM1 debug output (mirrors to framebuffer via fb_putc)
-│   ├── fb.c/h              – 32bpp framebuffer text console, 8×8 font, color, scroll
-│   ├── idt.c/h             – IDT + PIC remap
-│   ├── irq.asm             – Raw NASM IRQ handlers (timer)
-│   ├── pit.c/h             – PIT 100 Hz timer
-│   ├── gdt.c/h             – GDT with ring-3 segments + TSS
-│   ├── syscall.asm         – SYSCALL entry stub + linux_enter_userspace
-│   ├── per_cpu.h           – Per-CPU data (user/kernel RSP for syscall)
-│   └── limine_requests.c/h – Limine protocol requests
+├── boot/                        – Limine config
+├── hal/                         – Hardware Abstraction Layer
+│   ├── serial.c/h               – COM1 debug (mirrors to terminal in desktop mode)
+│   ├── fb.c/h                   – 32bpp framebuffer console + silent/hook APIs
+│   ├── gfx.c/h                  – 2D drawing primitives + software cursor
+│   ├── kbd.c/h                  – PS/2 keyboard (IRQ1), F-key codes
+│   ├── mouse.c/h                – PS/2 mouse (IRQ12), button + move callbacks
+│   ├── firmware.c/h             – EFI firmware setup entry + ACPI shutdown
+│   ├── idt.c/h                  – IDT + PIC remap
+│   ├── irq.asm                  – Raw NASM IRQ handlers (irq0=PIT, irq1=KBD, irq12=mouse)
+│   ├── pit.c/h                  – PIT 100 Hz timer
+│   ├── gdt.c/h                  – GDT with ring-3 + TSS
+│   ├── syscall.asm              – SYSCALL entry stub + linux_enter_userspace (IRETQ)
+│   └── limine_requests.c/h      – Limine protocol requests (memmap/HHDM/fb/modules/EFI ST)
 ├── kernel/
-│   ├── core/main.c         – kmain: init sequence, linux_exec
+│   ├── core/main.c              – kmain: all subsystem init, silent fb, boot_flow thread
 │   ├── mm/
-│   │   ├── pmm.c/h         – Physical page bitmap allocator
-│   │   └── vmm.c/h         – Virtual memory, 4-level paging
+│   │   ├── pmm.c/h              – Physical page bitmap allocator
+│   │   ├── vmm.c/h              – Virtual memory, 4-level paging
+│   │   └── heap.c/h             – 2 MB first-fit kernel heap (kmalloc/kfree)
 │   ├── sched/
-│   │   ├── process.h       – PCB + TCB + personality_t
-│   │   ├── sched.c/h       – Round-robin scheduler
-│   │   └── context_switch.asm – Callee-saved context switch
-│   ├── linux/
-│   │   ├── elf.h           – ELF64 type definitions
-│   │   ├── elf_loader.c/h  – ELF64 parser + loader
-│   │   ├── fd.c/h          – File descriptor table
-│   │   ├── syscall.c/h     – MSR setup + syscall dispatch (routes by personality)
-│   │   └── syscalls.c      – ~35 Linux syscall implementations
-│   ├── windows/
-│   │   ├── pe.h            – PE32+ type definitions (DOS/COFF/Optional/Section headers)
-│   │   ├── pe_loader.c/h   – PE64 section loader
-│   │   ├── handle.c/h      – NT HANDLE table
-│   │   ├── nt_syscall.c/h  – NT syscall table + nt_dispatch
-│   │   └── nt_syscalls.c   – NtWriteFile, NtTerminateProcess, NtCreateFile, NtReadFile, NtClose
-│   ├── vfs/
-│   │   ├── vfs.c/h         – VFS core: vnode, mount table, path resolution
-│   │   ├── ramfs.c/h       – In-memory filesystem (root /, hosts /dev and /proc)
-│   │   ├── devfs.c/h       – /dev/null, /dev/zero, /dev/serial
-│   │   └── procfs.c/h      – /proc/version, /proc/self/status
-│   ├── ipc/
-│   │   └── ipc_bridge.c/h  – fd ↔ HANDLE translation, shared vnode file objects
-│   └── macos/
-│       ├── macho.h         – Mach-O 64-bit type definitions
-│       ├── macho_loader.c/h – Mach-O binary loader (LC_SEGMENT_64, LC_UNIXTHREAD, LC_MAIN)
-│       ├── mach_syscall.c/h – BSD + Mach trap dispatch tables and implementations
-│       └── (mach_msg.c)    – Mach IPC stub (planned)
+│   │   ├── process.h            – PCB + TCB + personality_t
+│   │   ├── sched.c/h            – Round-robin scheduler
+│   │   └── context_switch.asm   – Callee-saved context switch
+│   ├── linux/                   – Linux personality (ELF + ~35 syscalls)
+│   ├── windows/                 – Windows personality (PE64 + NT syscalls)
+│   ├── macos/                   – macOS personality (Mach-O + BSD/Mach syscalls)
+│   ├── vfs/                     – VFS core + ramfs + devfs + procfs
+│   ├── ipc/                     – fd ↔ HANDLE IPC bridge
+│   ├── wm/
+│   │   ├── wm.c/h               – Window manager (open/close/focus/drag/on_draw)
+│   ├── shell/
+│   │   └── kshell.c/h           – Interactive kernel shell (ring-0)
+│   ├── boot/
+│   │   └── boot_flow.c/h        – Splash screen + F2 BIOS entry + desktop launch
+│   └── desktop/
+│       ├── desktop.c/h          – Desktop background + taskbar + terminal init
+│       └── terminal.c/h         – Terminal widget (70×32, per-char colour, WM window)
 ├── userspace/
-│   ├── hello.asm           – Static test ELF (Linux: write + exit)
-│   ├── wintest.asm         – Static test PE64 (Windows: NtWriteFile + NtTerminateProcess)
-│   └── mactest.asm         – Static test Mach-O flat binary (macOS: BSD write + exit)
-├── tools/limine/            – Limine binaries
-├── kernel/linker.ld         – Higher-half kernel linker script
+│   ├── hello.asm                – Linux ELF64 test (write + exit)
+│   ├── wintest.asm              – Windows PE64 test (NtWriteFile + NtTerminateProcess)
+│   └── mactest.asm              – macOS Mach-O test (BSD write + exit)
+├── tools/limine/                – Limine bootloader binaries
+├── kernel/linker.ld             – Higher-half kernel linker script (-2 GB)
 └── Makefile
 ```
 
@@ -143,24 +158,75 @@ OcarinaOs/
 
 ## Build & Run
 
-**Requirements (WSL2 / Linux):**
-```
-sudo apt install nasm x86_64-linux-gnu-gcc binutils xorriso
+**Requirements (WSL2 / Ubuntu):**
+```bash
+sudo apt install nasm gcc-x86_64-linux-gnu binutils xorriso
 ```
 
 **Build:**
 ```bash
 # In WSL2
-cd /mnt/c/Projects/OcarinaOs
+cd /mnt/b/codes/OcarinaOs
 make clean && make && make iso
 ```
 
-**Run (PowerShell on Windows):**
+**Run in QEMU (PowerShell):**
 ```powershell
 & "C:\Program Files\qemu\qemu-system-x86_64.exe" `
-    -cdrom "C:\Projects\OcarinaOs\ocarina.iso" `
+    -cdrom "b:\codes\OcarinaOs\ocarina.iso" `
     -m 256M -serial stdio -no-reboot -no-shutdown
 ```
+
+**Run headless + capture serial (PowerShell):**
+```powershell
+cd "b:\codes\OcarinaOs"
+& "C:\Program Files\qemu\qemu-system-x86_64.exe" -cdrom ocarina.iso -m 256M `
+    -serial file:serial.log -no-reboot -no-shutdown -display none &
+Start-Sleep 8; Get-Content serial.log
+```
+
+---
+
+## Boot Flow
+
+```
+Power on
+  └── Limine BIOS/UEFI bootloader
+        └── kmain()
+              ├── fb_set_silent(1)        ← screen stays black during init
+              ├── fb_init / gfx / kbd / mouse / heap / wm / sched / VFS …
+              ├── Linux + Windows + macOS userspace threads queued
+              └── boot_flow thread starts
+                    ├── Draw splash screen
+                    ├── Animate progress bar (2 s)  ← F2 exits to firmware setup
+                    └── desktop_start()
+                          ├── Draw desktop background + taskbar
+                          ├── wm_open("Terminal")   ← 70×32 terminal window
+                          ├── fb_set_char_hook(term_putc)
+                          └── kshell_run()          ← prompt inside terminal window
+```
+
+---
+
+## Shell Commands
+
+| Command | Description |
+|---------|-------------|
+| `help` | List all commands |
+| `clear` | Clear terminal |
+| `version` | OS version info |
+| `ps` | List running threads (TID / PID / personality / state) |
+| `uptime` | Ticks since boot |
+| `echo <text>` | Print text |
+| `mouse` | Current mouse X/Y/buttons |
+| `gfxdemo` | Draw graphics demo (colored stripes, mock windows, gradient) |
+| `mem` | Heap usage in KB |
+| `win open <title>` | Open a new window |
+| `win list` | List open windows |
+| `win close <id>` | Close a window |
+| `bios` | Reboot into firmware setup (UEFI) |
+| `shutdown` | Power off (EFI / ACPI) |
+| `reboot` | Warm reboot via KBC reset line |
 
 ---
 
@@ -168,12 +234,13 @@ make clean && make && make iso
 
 | Component | Language / Tool |
 |-----------|----------------|
-| Boot stub, HAL assembly | NASM (elf64) |
-| Kernel core | C11 (x86_64-linux-gnu-gcc) |
-| Personality layers | C (Rust planned) |
-| Userspace runtimes | C / Assembly |
+| HAL assembly | NASM (elf64) |
+| Kernel core | C11 — `x86_64-linux-gnu-gcc` |
+| Personality layers | C (Rust planned for phase 16+) |
+| Userspace test binaries | NASM flat-bin |
 | Build system | GNU Make |
-| Bootloader | Limine (UEFI + BIOS) |
+| Bootloader | Limine v8 (UEFI + BIOS) |
+| Emulator | QEMU x86_64 |
 
 ---
 
@@ -181,33 +248,14 @@ make clean && make && make iso
 
 OcarinaOs aims to be a full modern OS that:
 
-- **Runs Linux, Windows, and macOS apps natively** — no VM, no compatibility layer overhead
-- **Linux/macOS-style terminal** — bash/zsh compatible, POSIX commands work out of the box
-- **Server mode** — headless, run from command line like Linux (SSH, containers, services)
-- **Desktop mode** — modern GUI, Wayland-based compositor, app launcher
-- **Gaming** — LoL, CS2, Steam games run natively; anti-cheat works via signed driver model + Secure Boot attestation
-- **App permission system** — macOS-style popup ("App X wants to access your camera") for every resource
-- **Security** — signed kernel modules, Secure Boot, capability-based permissions, sandboxed apps
-- **Audio/Video** — PipeWire-compatible audio stack, hardware-accelerated GPU
-- **Dev tools** — C/C++/Python/Rust compiler support, code editor, terminal emulator
-- **Music** — Spotify-compatible audio playback, DAW support
-
-The AI-assisted development model (coding with Claude) is the core strategy to reduce the thousands of lines of human-error-prone kernel code by continuously reviewing, testing, and refactoring incrementally.
-
----
-
-## Developer Commands (Claude Skillset)
-
-Project-local Claude commands are in `.claude/commands/`:
-
-| Command | Description |
-|---------|-------------|
-| `/build` | Build kernel + ISO via WSL2 |
-| `/run` | Run ISO in QEMU |
-| `/test` | Build + run smoke test |
-| `/status` | Show current phase and what's implemented |
-| `/phase5` | Guide for implementing Phase 5 (VFS, IPC, drivers) |
-| `/phase6` | Guide for implementing Phase 6 (macOS personality) |
+- **Runs Linux, Windows, and macOS apps natively** — no VM, no emulation overhead
+- **Full POSIX + Win32 + Darwin ABI** — apps just work without recompilation
+- **Modern GUI desktop** — compositor, app launcher, file manager, settings
+- **Gaming** — anti-cheat compatible via signed driver model + Secure Boot attestation
+- **Server mode** — headless, SSH, containers, POSIX shell
+- **App permission system** — macOS-style prompts for every resource access
+- **Security** — signed kernel modules, capability-based permissions, sandboxed apps
+- **Dev tools** — C/C++/Python/Rust compiler, terminal emulator, code editor
 
 ---
 
@@ -215,7 +263,7 @@ Project-local Claude commands are in `.claude/commands/`:
 
 - [Limine Boot Protocol](https://github.com/limine-bootloader/limine)
 - [OSDev Wiki](https://wiki.osdev.org)
-- [Linux kernel source](https://github.com/torvalds/linux) – syscall ABI reference
-- [ReactOS](https://github.com/reactos/reactos) – NT implementation reference
-- [WSL1 architecture](https://learn.microsoft.com/en-us/archive/blogs/wsl/) – dual-personality precedent
+- [Linux kernel](https://github.com/torvalds/linux) — syscall ABI reference
+- [ReactOS](https://github.com/reactos/reactos) — NT implementation reference
+- [WSL1 architecture](https://learn.microsoft.com/en-us/archive/blogs/wsl/) — dual-personality precedent
 - Mach microkernel design papers
