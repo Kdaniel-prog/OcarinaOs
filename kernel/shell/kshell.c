@@ -509,10 +509,13 @@ static void dispatch(char *line) {
 /* ── main shell loop ────────────────────────────────────────────────────── */
 
 void kshell_run(void) {
-    /* Wait ~0.5s for userspace processes to print their output */
+    /* pause spin */
     uint64_t start = tick_count;
-    while (tick_count - start < 50)
-        __asm__ volatile ("hlt");
+    uint64_t spin  = 0;
+    while (tick_count - start < 50 && spin < 20000000ULL) {
+        spin++;
+        __asm__ volatile ("pause");
+    }
 
     serial_puts("[kshell] Interactive kernel shell started.\n");
 
