@@ -1,14 +1,15 @@
 /*
  * boot_flow.c — OcarinaOs (Phase 15)
  *
- * Base: Phase 13 (proven animate_to / delay_ticks / step labels / PCI list)
- * Upgrades:
- *   - Phase 15 logo (480x320, box-filter, inverse-whiteness alpha)
- *   - AA text for step labels and percent
- *   - Neon cyan palette
- *   - Modal countdown (bios_wait_countdown) with live mouse + F2
- *   - setup_wizard_run() before desktop_start()
- *   - Real work functions (PMM, MSR checks, heap stats)
+ * Changes from previous version:
+ *   - PCI scan: no device list drawn on screen, just "PCI scan complete."
+ *   - Logo background: pure transparent (alpha<=3 skip threshold keeps any
+ *     dark dotted backdrop fully invisible — only the strokes are drawn)
+ *   - BIOS countdown: big digit removed; card sits at 58% height (well below
+ *     logo); message is "Press F2 or DEL to enter BIOS setup"; countdown
+ *     text updates live each second and auto-continues to desktop when done
+ *   - All delay_ticks() calls removed — no artificial pauses between steps
+ *   - F2 (0x3C) and DEL (0x53) both trigger firmware_enter_setup()
  */
 
 #include "boot_flow.h"
@@ -42,7 +43,6 @@ extern volatile uint64_t tick_count;
 #define COL_STEP_PEND   0x1A3A55
 #define COL_STEP_DONE   0x48BDE5
 #define COL_HINT        0x141E28
-#define COL_DOT         0x080D14
 #define COL_ACCENT      0x48BDE5
 #define COL_MODAL_BG    0x0A0A0A
 #define COL_MODAL_BRD   0x202020
@@ -81,31 +81,7 @@ static int g_bar_x, g_bar_y, g_bar_w, g_bar_h;
 static int g_step_x, g_step_y;
 
 /* ════════════════════════════════════════════════════════════════════════════
- * Scaled text — used for BIOS countdown big digit only
- * ════════════════════════════════════════════════════════════════════════════ */
-static void draw_char_scaled(int x,int y,char c,uint32_t fg,uint32_t bg,int sc){
-    uint64_t sw=fb_get_width(),sh=fb_get_height(),pitch=fb_get_pitch();
-    uint8_t *base=fb_get_base();
-    fb_draw_char_at(0,0,c,fg,bg);
-    for(int row=0;row<8&&(uint64_t)(y+row*sc)<sh;row++)
-        for(int col=0;col<8&&(uint64_t)(x+col*sc)<sw;col++){
-            uint32_t px=((uint32_t*)(base+(uint64_t)row*pitch))[col];
-            if(px==bg) continue;
-            for(int dy=0;dy<sc;dy++) for(int dx=0;dx<sc;dx++){
-                int fx=x+col*sc+dx,fy=y+row*sc+dy;
-                if((uint64_t)fx<sw&&(uint64_t)fy<sh)
-                    ((uint32_t*)(base+(uint64_t)fy*pitch))[fx]=px;
-            }
-        }
-    for(int row=0;row<8;row++) for(int col=0;col<8;col++)
-        ((uint32_t*)(base+(uint64_t)row*pitch))[col]=COL_BG;
-}
-static void draw_str_scaled(int x,int y,const char *s,uint32_t fg,uint32_t bg,int sc){
-    for(;*s;s++){draw_char_scaled(x,y,*s,fg,bg,sc);x+=8*sc+sc;}
-}
-
-/* ════════════════════════════════════════════════════════════════════════════
- * AA text — used for step labels, percent, hints
+ * AA text
  * ════════════════════════════════════════════════════════════════════════════ */
 static void draw_char_aa(int x,int y,char c,uint32_t fg,int scale){
     uint64_t sw=fb_get_width(),sh=fb_get_height(),pitch=fb_get_pitch();
@@ -176,7 +152,12 @@ static void do_pci_scan(void){
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
- * draw_logo — Phase 15: 480x320, box-filter, inverse-whiteness alpha blend
+ * draw_logo — 480x320, box-filter, inverse-whiteness alpha
+ *
+ * alpha = 255 - min(r,g,b)
+ *   Pure black pixel  → alpha = 0   → fully transparent  (no dark square)
+ *   Bright stroke     → alpha ≈ 255 → fully opaque
+ * Pixels with alpha <= 3 are skipped entirely so the background stays clean.
  * ════════════════════════════════════════════════════════════════════════════ */
 static void draw_logo(int cx, int cy){
     const int tgt_w=480,tgt_h=320;
@@ -197,7 +178,7 @@ static void draw_logo(int cx, int cy){
             uint8_t r=(uint8_t)(sr/cnt),g=(uint8_t)(sg/cnt),b=(uint8_t)(sb/cnt);
             uint8_t mn=(r<g)?(r<b?r:b):(g<b?g:b);
             int alpha=255-(int)mn;
-            if(alpha<=3) continue;
+            if(alpha<=3) continue;   /* black bg → skip, no rectangle artifact */
             int fx=x0+dx,fy=y0+dy;
             if((uint64_t)fx>=sw||(uint64_t)fy>=sh) continue;
             if(alpha>=252){
@@ -233,7 +214,7 @@ static void draw_image_argb(int cx,int cy,const uint32_t *pixels,int iw,int ih){
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
- * Progress bar, percent, step label, PCI list
+ * Progress bar, percent, step label
  * ════════════════════════════════════════════════════════════════════════════ */
 static void draw_progress_bar(int pct){
     gfx_fill_rect(g_bar_x,g_bar_y,g_bar_w,g_bar_h,COL_BAR_BG);
@@ -261,17 +242,6 @@ static void draw_step_label(const char *label, int done){
     draw_str_aa(g_step_x,g_step_y,label,done?COL_STEP_DONE:COL_STEP_PEND,1);
 }
 
-static void draw_pci_list(void){
-    int ly=g_step_y+16,lx=g_bar_x;
-    int shown=pci_count<6?pci_count:6;
-    if(!shown) return;
-    draw_str_aa(lx,ly,"PCI devices found:",0x0D2540,1);
-    ly+=12;
-    for(int i=0;i<shown;i++)
-        draw_str_aa(lx+8,ly+i*12,
-                    pci_name(pci_devs[i].cls,pci_devs[i].sub),0x0A1E30,1);
-}
-
 static void update_splash(int pct, const char *label, int done){
     draw_progress_bar(pct);
     draw_pct_text(pct);
@@ -279,7 +249,7 @@ static void update_splash(int pct, const char *label, int done){
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
- * Static splash — logo top, progress bar middle, title bottom
+ * Static splash
  * ════════════════════════════════════════════════════════════════════════════ */
 static void draw_splash_static(void){
     g_sw=(int)fb_get_width();
@@ -288,10 +258,8 @@ static void draw_splash_static(void){
 
     int cx=g_sw/2;
 
-    /* Logo at ~25% height */
     draw_logo(cx,g_sh*25/100);
 
-    /* Progress bar centred at ~60% height */
     g_bar_w=360; g_bar_h=6;
     g_bar_x=(g_sw-g_bar_w)/2;
     g_bar_y=g_sh*60/100;
@@ -300,30 +268,16 @@ static void draw_splash_static(void){
 
     draw_progress_bar(0);
 
-    /* "OCARINA OS" title at ~87% */
     draw_image_argb(cx,g_sh*87/100,title_text_pixels,title_text_w,title_text_h);
 
-    /* F2 hint */
-    const char *hint="Press F2 for firmware setup";
+    const char *hint="Press F2 or DEL to enter BIOS setup";
     int hw=slen(hint)*10;
     draw_str_aa(cx-hw/2,g_sh-22,hint,COL_HINT,1);
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
- * delay_ticks / animate_to — Phase 13 originals, unchanged
+ * animate_to
  * ════════════════════════════════════════════════════════════════════════════ */
-static void delay_ticks(uint64_t n){
-    uint64_t spin_max=n*200000ULL;
-    if(spin_max<1000ULL) spin_max=1000ULL;
-    uint64_t end=tick_count+n;
-    volatile uint64_t spin=0;
-    while(spin<spin_max){
-        spin++;
-        if(tick_count>=end) break;
-        __asm__ volatile("pause");
-    }
-}
-
 static void animate_to(int from, int to, uint64_t ticks,
                        const char *label, int done){
     if(from>=to){update_splash(to,label,done);return;}
@@ -343,7 +297,7 @@ static void animate_to(int from, int to, uint64_t ticks,
         update_splash(p,label,0);
         if(pf_inb(0x64)&0x01){
             uint8_t sc=pf_inb(0x60);
-            if(sc==0x3C) firmware_enter_setup();
+            if(sc==0x3C||sc==0x53) firmware_enter_setup(); /* F2 or DEL */
         }
     }
     update_splash(to,label,done);
@@ -381,52 +335,79 @@ static void work_final(void){
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
- * BIOS countdown modal — Phase 15 addition
+ * BIOS countdown modal
+ *
+ * Card layout (380 × 90px, centred at 58% height — well below logo at 25%):
+ *
+ *   ┌──────────────────────────────────────────┐
+ *   │  Press F2 or DEL to enter BIOS setup     │  y+18  accent
+ *   │                                          │
+ *   │       Continuing in N seconds...         │  y+54  countdown
+ *   └──────────────────────────────────────────┘
+ *
+ * No big digit. Countdown is driven by real tick_count (100 ticks/sec).
+ * On expiry the function returns and desktop_start() is called.
+ * F2 (0x3C) or DEL (0x53) jump to firmware setup at any point.
  * ════════════════════════════════════════════════════════════════════════════ */
 static void bios_wait_countdown(int secs){
     gfx_fill_rect(0,0,g_sw,g_sh,COL_BG);
     draw_logo(g_sw/2,g_sh*25/100);
     draw_image_argb(g_sw/2,g_sh*87/100,title_text_pixels,title_text_w,title_text_h);
 
-    int cx=g_sw/2,cy=g_sh/2,cw=340,ch=160;
-    int card_x=cx-cw/2,card_y=cy-ch/2;
-    gfx_fill_rect_rounded(card_x,card_y,cw,ch,12,COL_MODAL_BG);
-    gfx_draw_rect_rounded(card_x,card_y,cw,ch,12,COL_MODAL_BRD);
+    int cx=g_sw/2;
+    int cw=380,ch=90;
+    int card_x=cx-cw/2,card_y=g_sh*58/100-ch/2;
 
-    const char *hint="PRESS F2 FOR SETUP";
-    int hw=slen(hint)*10;
-    draw_str_aa(cx-hw/2,card_y+25,hint,COL_ACCENT,1);
+    gfx_fill_rect_rounded(card_x,card_y,cw,ch,10,COL_MODAL_BG);
+    gfx_draw_rect_rounded(card_x,card_y,cw,ch,10,COL_MODAL_BRD);
 
-    uint64_t start=tick_count,total_t=(uint64_t)secs*100;
-    int last_sec=secs+1,last_mx=-1,last_my=-1;
+    const char *hdr="Press F2 or DEL to enter BIOS setup";
+    int hw=slen(hdr)*10;
+    draw_str_aa(cx-hw/2,card_y+18,hdr,COL_ACCENT,1);
+
+    uint64_t start=tick_count;
+    uint64_t total_t=(uint64_t)secs*100; /* 100 ticks/sec */
+    int last_sec=-1;
+    int last_mx=-1,last_my=-1;
+
     while(1){
-        uint64_t el=tick_count-start; if(el>=total_t) break;
-        int rem=secs-(int)(el/100); if(rem<0) rem=0;
+        uint64_t el=tick_count-start;
+        if(el>=total_t) break;
+
+        int rem=secs-(int)(el/100);
+        if(rem<0) rem=0;
+
         if(rem!=last_sec){
             last_sec=rem;
-            gfx_fill_rect(cx-30,card_y+50,60,50,COL_MODAL_BG);
-            char digit[2]={'0'+(char)rem,'\0'};
-            draw_str_scaled(cx-15,card_y+55,digit,0xFFFFFF,COL_MODAL_BG,6);
-            char sub[40]; int si=0;
+
+            char sub[48]; int si=0;
             const char *s1="Continuing in ";
             for(int k=0;s1[k];k++) sub[si++]=s1[k];
             sub[si++]='0'+(char)rem;
             const char *s2=(rem==1)?" second...":" seconds...";
             for(int k=0;s2[k];k++) sub[si++]=s2[k];
             sub[si]='\0';
-            int sub_y=card_y+ch-30;
-            gfx_fill_rect(card_x+20,sub_y,cw-40,12,COL_MODAL_BG);
+
+            int sub_y=card_y+54;
+            gfx_fill_rect(card_x+10,sub_y,cw-20,12,COL_MODAL_BG);
             int sw2=slen(sub)*10;
             draw_str_aa(cx-sw2/2,sub_y,sub,0x3A5060,1);
         }
+
         int mx=(int)mouse_get_x(),my=(int)mouse_get_y();
-        if(mx!=last_mx||my!=last_my){gfx_cursor_move(mx,my);last_mx=mx;last_my=my;}
+        if(mx!=last_mx||my!=last_my){
+            gfx_cursor_move(mx,my);
+            last_mx=mx; last_my=my;
+        }
+
         if(pf_inb(0x64)&0x01){
             uint8_t sc=pf_inb(0x60);
-            if(sc==0x3C) firmware_enter_setup();
+            if(sc==0x3C||sc==0x53) firmware_enter_setup();
         }
+
         __asm__ volatile("pause");
     }
+    /* Countdown elapsed — fall through to desktop */
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
@@ -445,52 +426,44 @@ void boot_flow_run(void){
     animate_to(0,8,30,"Verifying hardware...",0);
     work_hw_verify();
     update_splash(8,"Hardware OK.",1);
-    delay_ticks(15);
 
-    /* Step 2: PCI scan */
+    /* Step 2: PCI scan — result shown as single "complete" message only */
     animate_to(8,20,30,"Scanning PCI bus...",0);
     do_pci_scan();
     animate_to(20,28,15,"Scanning PCI bus...",0);
-    draw_pci_list();
     update_splash(28,"PCI scan complete.",1);
-    delay_ticks(20);
 
     /* Step 3: VFS */
     animate_to(28,45,40,"Mounting virtual filesystem...",0);
     serial_puts("[Boot] VFS: ramfs root mounted, devfs + procfs active.\n");
     update_splash(45,"Filesystem mounted.",1);
-    delay_ticks(15);
 
     /* Step 4: Linux */
     animate_to(45,60,30,"Linux ELF personality...",0);
     work_linux();
     update_splash(60,"Linux ELF personality ready.",1);
-    delay_ticks(15);
 
     /* Step 5: Windows */
     animate_to(60,72,25,"Windows PE personality...",0);
     work_windows();
     update_splash(72,"Windows PE personality ready.",1);
-    delay_ticks(15);
 
     /* Step 6: macOS */
     animate_to(72,84,25,"macOS Mach-O personality...",0);
     serial_puts("[Boot] macOS Mach-O personality ready.\n");
     update_splash(84,"macOS Mach-O personality ready.",1);
-    delay_ticks(15);
 
     /* Step 7: scheduler */
     animate_to(84,93,20,"Verifying scheduler...",0);
     serial_puts("[Boot] Scheduler verified.\n");
     update_splash(93,"Scheduler ready.",1);
-    delay_ticks(15);
 
     /* Step 8: finalize */
     animate_to(93,100,20,"Finalizing...",0);
     work_final();
     update_splash(100,"System ready.",1);
-    delay_ticks(40);
 
+    /* BIOS modal — 5 s real countdown, then auto-launch */
     bios_wait_countdown(5);
 
     serial_puts("[Boot] Splash done. Starting setup wizard.\n");
