@@ -1,10 +1,14 @@
 /*
- * kshell.c — OcarinaOs interactive kernel shell  (Phase 13)
+ * kshell.c — OcarinaOs interactive kernel shell  (Phase 14)
  *
- * Added vs previous version:
- *  - setlang <id>   switch keyboard layout (us / hu / de / fr)
- *  - layouts        list available layouts
- *  - help updated
+ * Core change: the shell is now a CHARACTER-AT-A-TIME STATE MACHINE.
+ *
+ *   kshell_init()  — prints banner, emits prompt.
+ *   kshell_feed(c) — accepts one char, echoes it, runs cmd on '\n'.
+ *   kshell_run()   — legacy blocking wrapper (kshell_init + getc loop).
+ *
+ * No busy-wait, no hlt.  The desktop event loop calls kshell_feed()
+ * with whatever kbd_poll() returns each frame.
  */
 
 #include "kshell.h"
@@ -26,25 +30,26 @@
 
 extern volatile uint64_t tick_count;
 
-/* ── tiny helpers ───────────────────────────────────────────────────────── */
+/* ── Line buffer ─────────────────────────────────────────────────────────── */
+#define LINE_MAX 256
+static char  s_line[LINE_MAX];
+static int   s_pos = 0;
 
+/* ── tiny helpers ────────────────────────────────────────────────────────── */
 static void ksh_putdec(uint64_t v) {
     if (v == 0) { fb_putc('0'); return; }
     char buf[20]; int i = 0;
     while (v) { buf[i++] = '0' + (int)(v % 10); v /= 10; }
     for (int j = i - 1; j >= 0; j--) fb_putc(buf[j]);
 }
-
 static int ksh_strcmp(const char *a, const char *b) {
     while (*a && *a == *b) { a++; b++; }
     return (unsigned char)*a - (unsigned char)*b;
 }
-
 static int ksh_strncmp(const char *a, const char *b, int n) {
     while (n-- > 0 && *a && *a == *b) { a++; b++; }
     return (n < 0) ? 0 : (unsigned char)*a - (unsigned char)*b;
 }
-
 static const char *arg_start(const char *line, const char *cmd) {
     int n = 0; while (cmd[n]) n++;
     const char *p = line + n;
@@ -52,26 +57,7 @@ static const char *arg_start(const char *line, const char *cmd) {
     return p;
 }
 
-/* ── line input ─────────────────────────────────────────────────────────── */
-
-#define LINE_MAX 256
-
-static void read_line(char *buf, int max) {
-    int pos = 0;
-    while (1) {
-        int c = kbd_getc();
-        if (c == '\n' || c == '\r') { fb_putc('\n'); buf[pos] = '\0'; return; }
-        if (c == 0x03) { fb_puts(" ^C\n"); buf[0] = '\0'; return; }
-        if (c == 0x0C) { fb_clear(); buf[0] = '\0'; return; }
-        if (c == '\b') { if (pos > 0) { pos--; fb_putc('\b'); } continue; }
-        /* Ignore F-key codes and other non-printable */
-        if ((unsigned char)c >= 0xE1) continue;
-        if ((unsigned char)c < 0x20) continue;
-        if (pos < max - 1) { fb_putc((char)c); buf[pos++] = (char)c; }
-    }
-}
-
-/* ── commands ───────────────────────────────────────────────────────────── */
+/* ── Commands (unchanged from Phase 13) ─────────────────────────────────── */
 
 static void cmd_help(void) {
     fb_set_color(FB_COL_CYAN, FB_COL_BG);
@@ -119,7 +105,7 @@ static void cmd_version(void) {
     fb_set_color(FB_COL_CYAN, FB_COL_BG);
     fb_puts(" " OS_NAME);
     fb_set_color(FB_COL_FG, FB_COL_BG);
-    fb_puts(" " OS_VERSION_STR "  (Phase 13)\n");
+    fb_puts(" " OS_VERSION_STR "  (Phase 14)\n");
     fb_puts("  Personalities : Linux (ELF), Windows (PE), macOS (Mach-O)\n");
     fb_puts("  Architecture  : x86_64\n");
     fb_puts("  Bootloader    : Limine\n");
@@ -138,7 +124,6 @@ static const char *personality_name(personality_t p) {
         default:                  return "?      ";
     }
 }
-
 static const char *state_name(thread_state_t s) {
     switch (s) {
         case THREAD_READY:   return "ready";
@@ -158,14 +143,10 @@ static void cmd_ps(void) {
     if (!head) { fb_puts("  (empty)\n"); return; }
     thread_t *t = head;
     do {
-        fb_puts("  ");
-        ksh_putdec(t->tid);
-        fb_puts("    ");
-        ksh_putdec(t->process ? t->process->pid : 0);
-        fb_puts("    ");
-        fb_puts(personality_name(t->process ? t->process->personality : PERSONALITY_KERNEL));
-        fb_puts("  ");
-        fb_puts(state_name(t->state));
+        fb_puts("  "); ksh_putdec(t->tid);
+        fb_puts("    "); ksh_putdec(t->process ? t->process->pid : 0);
+        fb_puts("    "); fb_puts(personality_name(t->process ? t->process->personality : PERSONALITY_KERNEL));
+        fb_puts("  "); fb_puts(state_name(t->state));
         fb_putc('\n');
         t = t->next;
     } while (t && t != head);
@@ -261,21 +242,18 @@ static void cmd_reboot(void) {
     __asm__ volatile ("mov $0xFE, %%al; out %%al, $0x64" ::: "rax");
     for (;;) __asm__ volatile ("hlt");
 }
-
 static void cmd_bios(void) {
     fb_set_color(FB_COL_YELLOW, FB_COL_BG);
     fb_puts(" Rebooting into firmware setup...\n");
     fb_set_color(FB_COL_FG, FB_COL_BG);
     firmware_enter_setup();
 }
-
 static void cmd_shutdown(void) {
     fb_set_color(FB_COL_YELLOW, FB_COL_BG); fb_puts(" Shutting down...\n");
     fb_set_color(FB_COL_FG, FB_COL_BG);
     firmware_shutdown();
 }
 
-/* ── setlang ─────────────────────────────────────────────────────────────── */
 static void cmd_setlang(const char *arg) {
     if (!arg || !arg[0]) {
         fb_puts("  Usage: setlang <id>   (us / hu / de / fr)\n");
@@ -284,9 +262,7 @@ static void cmd_setlang(const char *arg) {
     }
     if (kbd_set_layout(arg) == 0) {
         fb_set_color(FB_COL_GREEN, FB_COL_BG);
-        fb_puts("  Layout set: ");
-        fb_puts(kbd_active_layout->name);
-        fb_putc('\n');
+        fb_puts("  Layout set: "); fb_puts(kbd_active_layout->name); fb_putc('\n');
         fb_set_color(FB_COL_FG, FB_COL_BG);
     } else {
         fb_set_color(FB_COL_RED, FB_COL_BG);
@@ -296,7 +272,6 @@ static void cmd_setlang(const char *arg) {
     }
 }
 
-/* ── VFS commands ────────────────────────────────────────────────────────── */
 static void cmd_ls(const char *arg) {
     const char *path = (arg && arg[0]) ? arg : "/";
     vnode_t *dir = (void*)0;
@@ -333,38 +308,42 @@ static void cmd_cat(const char *arg) {
     vfs_close(vn);
 }
 
-static void cmd_pwd(void)    { fb_puts(" /\n"); }
+static void cmd_pwd   (void) { fb_puts(" /\n"); }
 static void cmd_whoami(void) { fb_puts(" root\n"); }
-
-static void cmd_uname(void) {
+static void cmd_uname (void) {
     fb_set_color(FB_COL_CYAN, FB_COL_BG);
     fb_puts(" " OS_NAME " " OS_VERSION_STR " x86_64\n");
     fb_set_color(FB_COL_FG, FB_COL_BG);
 }
 
 static void cmd_mkdir(const char *arg) {
-    if (!arg || !arg[0]) { fb_puts(" Usage: mkdir <name>\n"); return; }
-    vnode_t *v = ramfs_mkdir(ramfs_root(), arg);
-    if (v) { fb_puts(" mkdir: created /"); fb_puts(arg); fb_putc('\n'); }
-    else   { fb_set_color(FB_COL_RED,FB_COL_BG); fb_puts(" mkdir: failed\n"); fb_set_color(FB_COL_FG,FB_COL_BG); }
+    if (!arg||!arg[0]){fb_puts(" Usage: mkdir <name>\n");return;}
+    vnode_t *v=ramfs_mkdir(ramfs_root(),arg);
+    if(v){fb_puts(" mkdir: created /");fb_puts(arg);fb_putc('\n');}
+    else{fb_set_color(FB_COL_RED,FB_COL_BG);fb_puts(" mkdir: failed\n");fb_set_color(FB_COL_FG,FB_COL_BG);}
 }
-
 static void cmd_touch(const char *arg) {
-    if (!arg || !arg[0]) { fb_puts(" Usage: touch <name>\n"); return; }
-    vnode_t *v = ramfs_create_file(ramfs_root(), arg, "", 0);
-    if (v) { fb_puts(" touch: created /"); fb_puts(arg); fb_putc('\n'); }
-    else   { fb_set_color(FB_COL_RED,FB_COL_BG); fb_puts(" touch: failed\n"); fb_set_color(FB_COL_FG,FB_COL_BG); }
+    if (!arg||!arg[0]){fb_puts(" Usage: touch <name>\n");return;}
+    vnode_t *v=ramfs_create_file(ramfs_root(),arg,"",0);
+    if(v){fb_puts(" touch: created /");fb_puts(arg);fb_putc('\n');}
+    else{fb_set_color(FB_COL_RED,FB_COL_BG);fb_puts(" touch: failed\n");fb_set_color(FB_COL_FG,FB_COL_BG);}
 }
-
 static void cmd_rm(const char *arg) {
-    if (!arg || !arg[0]) { fb_puts(" Usage: rm <name>\n"); return; }
-    if (ramfs_remove(ramfs_root(), arg) == 0) {
-        fb_puts(" rm: removed /"); fb_puts(arg); fb_putc('\n');
-    } else {
-        fb_set_color(FB_COL_RED,FB_COL_BG);
-        fb_puts(" rm: not found: /"); fb_puts(arg); fb_putc('\n');
-        fb_set_color(FB_COL_FG,FB_COL_BG);
-    }
+    if (!arg||!arg[0]){fb_puts(" Usage: rm <name>\n");return;}
+    if(ramfs_remove(ramfs_root(),arg)==0){fb_puts(" rm: removed /");fb_puts(arg);fb_putc('\n');}
+    else{fb_set_color(FB_COL_RED,FB_COL_BG);fb_puts(" rm: not found: /");fb_puts(arg);fb_putc('\n');fb_set_color(FB_COL_FG,FB_COL_BG);}
+}
+static void cmd_write(const char *arg) {
+    if (!arg||!arg[0]){fb_puts(" Usage: write <name> <content>\n");return;}
+    const char *p=arg; while(*p&&*p!=' ')p++;
+    if(!*p){fb_puts(" Usage: write <name> <content>\n");return;}
+    char name[64]; int ni=0;
+    while(arg+ni<p&&ni<63){name[ni]=arg[ni];ni++;} name[ni]='\0';
+    const char *content=p+1;
+    int clen=0; while(content[clen])clen++;
+    vnode_t *v=ramfs_create_file(ramfs_root(),name,content,(uint32_t)clen);
+    if(v){fb_puts(" write: created /");fb_puts(name);fb_putc('\n');}
+    else{fb_set_color(FB_COL_RED,FB_COL_BG);fb_puts(" write: failed\n");fb_set_color(FB_COL_FG,FB_COL_BG);}
 }
 
 static void cmd_neofetch(void) {
@@ -398,62 +377,39 @@ static void cmd_neofetch(void) {
     fb_set_color(FB_COL_FG, FB_COL_BG); ksh_putdec(tick_count/100); fb_puts("s\n");
 }
 
-static void cmd_write(const char *arg) {
-    if (!arg || !arg[0]) { fb_puts(" Usage: write <name> <content>\n"); return; }
-    const char *p = arg;
-    while (*p && *p != ' ') p++;
-    if (!*p) { fb_puts(" Usage: write <name> <content>\n"); return; }
-    char name[64]; int ni = 0;
-    while (arg+ni < p && ni < 63) { name[ni] = arg[ni]; ni++; }
-    name[ni] = '\0';
-    const char *content = p+1;
-    int clen = 0; while (content[clen]) clen++;
-    vnode_t *v = ramfs_create_file(ramfs_root(), name, content, (uint32_t)clen);
-    if (v) { fb_puts(" write: created /"); fb_puts(name); fb_putc('\n'); }
-    else   { fb_set_color(FB_COL_RED,FB_COL_BG); fb_puts(" write: failed\n"); fb_set_color(FB_COL_FG,FB_COL_BG); }
-}
-
-/* ── dispatch ───────────────────────────────────────────────────────────── */
+/* ── Command dispatch ────────────────────────────────────────────────────── */
 static void dispatch(char *line) {
     while (*line == ' ') line++;
     if (!*line) return;
 
-    if (ksh_strcmp(line, "help")     == 0) { cmd_help();    return; }
-    if (ksh_strcmp(line, "clear")    == 0) { cmd_clear();   return; }
-    if (ksh_strcmp(line, "version")  == 0) { cmd_version(); return; }
-    if (ksh_strcmp(line, "ps")       == 0) { cmd_ps();      return; }
-    if (ksh_strcmp(line, "uptime")   == 0) { cmd_uptime();  return; }
-    if (ksh_strcmp(line, "reboot")   == 0) { cmd_reboot();  return; }
-    if (ksh_strcmp(line, "bios")     == 0) { cmd_bios();    return; }
-    if (ksh_strcmp(line, "shutdown") == 0) { cmd_shutdown();return; }
-    if (ksh_strcmp(line, "mouse")    == 0) { cmd_mouse();   return; }
-    if (ksh_strcmp(line, "gfxdemo")  == 0) { cmd_gfxdemo(); return; }
-    if (ksh_strcmp(line, "mem")      == 0) { cmd_mem();     return; }
-    if (ksh_strcmp(line, "pwd")      == 0) { cmd_pwd();     return; }
-    if (ksh_strcmp(line, "whoami")   == 0) { cmd_whoami();  return; }
-    if (ksh_strcmp(line, "neofetch") == 0) { cmd_neofetch();return; }
-    if (ksh_strcmp(line, "layouts")  == 0) { kbd_list_layouts(); return; }
+    if (ksh_strcmp(line,"help")     ==0){cmd_help();    return;}
+    if (ksh_strcmp(line,"clear")    ==0){cmd_clear();   return;}
+    if (ksh_strcmp(line,"version")  ==0){cmd_version(); return;}
+    if (ksh_strcmp(line,"ps")       ==0){cmd_ps();      return;}
+    if (ksh_strcmp(line,"uptime")   ==0){cmd_uptime();  return;}
+    if (ksh_strcmp(line,"reboot")   ==0){cmd_reboot();  return;}
+    if (ksh_strcmp(line,"bios")     ==0){cmd_bios();    return;}
+    if (ksh_strcmp(line,"shutdown") ==0){cmd_shutdown();return;}
+    if (ksh_strcmp(line,"mouse")    ==0){cmd_mouse();   return;}
+    if (ksh_strcmp(line,"gfxdemo")  ==0){cmd_gfxdemo(); return;}
+    if (ksh_strcmp(line,"mem")      ==0){cmd_mem();     return;}
+    if (ksh_strcmp(line,"pwd")      ==0){cmd_pwd();     return;}
+    if (ksh_strcmp(line,"whoami")   ==0){cmd_whoami();  return;}
+    if (ksh_strcmp(line,"neofetch") ==0){cmd_neofetch();return;}
+    if (ksh_strcmp(line,"layouts")  ==0){kbd_list_layouts();return;}
 
-    if (ksh_strncmp(line, "win ",     4) == 0) { cmd_win(line+4);    return; }
-    if (ksh_strcmp (line, "win")         == 0) { cmd_win("");         return; }
-    if (ksh_strncmp(line, "echo ",    5) == 0) { cmd_echo(line+5);   return; }
-    if (ksh_strcmp (line, "echo")        == 0) { fb_putc('\n');       return; }
-    if (ksh_strncmp(line, "uname",    5) == 0 && (line[5]==' '||line[5]==0))
-        { cmd_uname();  return; }
-    if (ksh_strncmp(line, "ls",       2) == 0 && (line[2]==' '||line[2]==0))
-        { cmd_ls(arg_start(line,"ls"));     return; }
-    if (ksh_strncmp(line, "cat",      3) == 0 && (line[3]==' '||line[3]==0))
-        { cmd_cat(arg_start(line,"cat"));   return; }
-    if (ksh_strncmp(line, "mkdir",    5) == 0 && (line[5]==' '||line[5]==0))
-        { cmd_mkdir(arg_start(line,"mkdir"));  return; }
-    if (ksh_strncmp(line, "touch",    5) == 0 && (line[5]==' '||line[5]==0))
-        { cmd_touch(arg_start(line,"touch")); return; }
-    if (ksh_strncmp(line, "rm",       2) == 0 && (line[2]==' '||line[2]==0))
-        { cmd_rm(arg_start(line,"rm"));     return; }
-    if (ksh_strncmp(line, "write",    5) == 0 && (line[5]==' '||line[5]==0))
-        { cmd_write(arg_start(line,"write")); return; }
-    if (ksh_strncmp(line, "setlang",  7) == 0 && (line[7]==' '||line[7]==0))
-        { cmd_setlang(arg_start(line,"setlang")); return; }
+    if (ksh_strncmp(line,"win ",4)==0){cmd_win(line+4);return;}
+    if (ksh_strcmp (line,"win"   )==0){cmd_win("");    return;}
+    if (ksh_strncmp(line,"echo ",5)==0){cmd_echo(line+5);return;}
+    if (ksh_strcmp (line,"echo"  )==0){fb_putc('\n'); return;}
+    if (ksh_strncmp(line,"uname",5)==0&&(line[5]==' '||line[5]==0)){cmd_uname();return;}
+    if (ksh_strncmp(line,"ls",2)==0   &&(line[2]==' '||line[2]==0)){cmd_ls(arg_start(line,"ls"));return;}
+    if (ksh_strncmp(line,"cat",3)==0  &&(line[3]==' '||line[3]==0)){cmd_cat(arg_start(line,"cat"));return;}
+    if (ksh_strncmp(line,"mkdir",5)==0&&(line[5]==' '||line[5]==0)){cmd_mkdir(arg_start(line,"mkdir"));return;}
+    if (ksh_strncmp(line,"touch",5)==0&&(line[5]==' '||line[5]==0)){cmd_touch(arg_start(line,"touch"));return;}
+    if (ksh_strncmp(line,"rm",2)==0   &&(line[2]==' '||line[2]==0)){cmd_rm(arg_start(line,"rm"));return;}
+    if (ksh_strncmp(line,"write",5)==0&&(line[5]==' '||line[5]==0)){cmd_write(arg_start(line,"write"));return;}
+    if (ksh_strncmp(line,"setlang",7)==0&&(line[7]==' '||line[7]==0)){cmd_setlang(arg_start(line,"setlang"));return;}
 
     fb_set_color(FB_COL_RED, FB_COL_BG);
     fb_puts("  unknown: "); fb_puts(line);
@@ -461,24 +417,100 @@ static void dispatch(char *line) {
     fb_putc('\n');
 }
 
-/* ── main shell loop ────────────────────────────────────────────────────── */
-void kshell_run(void) {
-    uint64_t start = tick_count, spin = 0;
-    while (tick_count - start < 50 && spin < 20000000ULL) {
-        spin++; __asm__ volatile ("pause");
-    }
+/* ── Prompt helper ───────────────────────────────────────────────────────── */
+static void emit_prompt(void) {
+    fb_set_color(FB_COL_GREEN, FB_COL_BG);
+    fb_puts(" ocarina> ");
+    fb_set_color(FB_COL_FG, FB_COL_BG);
+}
+
+/* ════════════════════════════════════════════════════════════════════════════
+ * PUBLIC API
+ * ════════════════════════════════════════════════════════════════════════════ */
+
+void kshell_init(void) {
+    s_pos = 0;
+    s_line[0] = '\0';
+
+    /* Small delay so the terminal window is fully painted before banner */
+    extern volatile uint64_t tick_count;
+    uint64_t t0 = tick_count;
+    while (tick_count - t0 < 5) __asm__ volatile ("pause");
 
     serial_puts("[kshell] Interactive kernel shell started.\n");
+
     fb_set_color(FB_COL_GREEN, FB_COL_BG);
     fb_puts("\n [kshell] ready. Type 'help' for commands.\n");
     fb_set_color(FB_COL_FG, FB_COL_BG);
 
-    char line[LINE_MAX];
-    while (1) {
-        fb_set_color(FB_COL_GREEN, FB_COL_BG);
-        fb_puts(" ocarina> ");
-        fb_set_color(FB_COL_FG, FB_COL_BG);
-        read_line(line, LINE_MAX);
-        dispatch(line);
+    emit_prompt();
+}
+
+/*
+ * kshell_feed — feed ONE character to the shell state machine.
+ *
+ * The desktop event loop calls this once per frame with whatever
+ * kbd_poll() returns.  No blocking.
+ */
+void kshell_feed(char c) {
+    if (c == 0) return;
+
+    /* Ctrl+C — abort current line */
+    if (c == 0x03) {
+        fb_puts(" ^C\n");
+        s_pos = 0; s_line[0] = '\0';
+        emit_prompt();
+        return;
+    }
+
+    /* Ctrl+L — clear screen */
+    if (c == 0x0C) {
+        fb_clear();
+        draw_banner();
+        s_pos = 0; s_line[0] = '\0';
+        emit_prompt();
+        return;
+    }
+
+    /* Enter — execute */
+    if (c == '\n' || c == '\r') {
+        fb_putc('\n');
+        s_line[s_pos] = '\0';
+        dispatch(s_line);
+        s_pos = 0; s_line[0] = '\0';
+        emit_prompt();
+        return;
+    }
+
+    /* Backspace */
+    if (c == '\b') {
+        if (s_pos > 0) {
+            s_pos--;
+            fb_putc('\b');
+        }
+        return;
+    }
+
+    /* Ignore F-key codes and other non-printable */
+    if ((unsigned char)c >= 0xE1) return;
+    if ((unsigned char)c < 0x20)  return;
+
+    /* Normal character */
+    if (s_pos < LINE_MAX - 1) {
+        fb_putc(c);
+        s_line[s_pos++] = c;
+    }
+}
+
+/*
+ * kshell_run — legacy blocking entry point.
+ * Kept so any code that still calls kshell_run() keeps compiling.
+ * In practice, desktop_start() calls kshell_init() + kshell_feed() instead.
+ */
+void kshell_run(void) {
+    kshell_init();
+    for (;;) {
+        int c = kbd_getc();
+        if (c != -1) kshell_feed((char)c);
     }
 }

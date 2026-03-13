@@ -110,6 +110,15 @@ static void z_push_bottom(int id) {
     if (z_top < WM_MAX_WINDOWS) z_top++;
 }
 
+/* Sync every window_t.z field to match its actual position in z_stack[].
+ * Must be called after any z_push_top / z_push_bottom / z_remove. */
+static void z_sync_fields(void) {
+    for (int z = 0; z < z_top; z++) {
+        int i = find_id(z_stack[z]);
+        if (i >= 0) wins[i]->z = z;   /* 0 = bottom, z_top-1 = top */
+    }
+}
+
 /* ── Button hit helpers ───────────────────────────────────────────────────── */
 static int close_btn_x(window_t *w) { return w->x + w->w - BTN_W; }
 static int max_btn_x  (window_t *w) { return w->x + w->w - BTN_W * 2; }
@@ -259,6 +268,7 @@ int wm_open(const char *title, int x, int y, int w, int h) {
 
     set_focus(win);
     z_push_top(win->id);
+    z_sync_fields();
 
     draw_window(win);
     return win->id;
@@ -270,6 +280,7 @@ void wm_close(int id) {
     window_t *w = wins[i];
     if (w->visible) erase_window(w);
     z_remove(id);
+    z_sync_fields();
     kfree(w);
     wins[i] = (window_t *)0;
     win_count--;
@@ -295,6 +306,7 @@ void wm_minimize(int id) {
     w->visible = 0;
     w->state   = WM_STATE_MINIMIZED;
     z_remove(id);
+    z_sync_fields();
 
     /* Focus next window on top */
     set_focus((window_t *)0);
@@ -328,6 +340,7 @@ void wm_maximize(int id) {
 
     set_focus(w);
     z_push_top(id);
+    z_sync_fields();
     wm_redraw_all();
 }
 
@@ -345,6 +358,7 @@ void wm_restore(int id) {
         w->state   = WM_STATE_NORMAL;
         set_focus(w);
         z_push_top(id);
+        z_sync_fields();
         wm_redraw_all();
         return;
     }
@@ -356,6 +370,7 @@ void wm_restore(int id) {
         w->state = WM_STATE_NORMAL;
         set_focus(w);
         z_push_top(id);
+        z_sync_fields();
         wm_redraw_all();
     }
 }
@@ -366,6 +381,7 @@ void wm_raise(int id) {
     if (i < 0) return;
     set_focus(wins[i]);
     z_push_top(id);
+    z_sync_fields();
     wm_redraw_all();
 }
 
@@ -374,6 +390,7 @@ void wm_lower(int id) {
     if (i < 0) return;
     wins[i]->focused = 0;
     z_push_bottom(id);
+    z_sync_fields();
     /* focus new top */
     if (z_top > 0) {
         int ti = find_id(z_stack[z_top - 1]);
@@ -445,6 +462,7 @@ void wm_handle_click(int mx, int my, uint8_t btn) {
         /* ── Raise + focus on any other click ── */
         set_focus(w);
         z_push_top(w->id);
+        z_sync_fields();
 
         /* ── Drag from title bar (not on buttons) ── */
         if (my < w->y + WM_TITLE_H && mx < min_btn_x(w) &&

@@ -1,37 +1,63 @@
 /*
- * desktop.c — OcarinaOs  (Phase 13)
+ * desktop.c — OcarinaOs  (Phase 14)
+ *
+ * CHANGED vs Phase 13:
+ *  - kshell_run() is GONE from desktop_start().
+ *  - Replaced with an event-driven main loop:
+ *      while(1) { process_mouse | process_kb | kshell_tick | sched_yield }
+ *  - kbd_poll() (non-blocking) drives the shell — no more hlt-spin blocking
+ *    the WM and mouse cursor.
+ *  - desktop_on_click now also routes WM hit-test first (title bar drag, close
+ *    button) before checking taskbar — fixes windows being unclickable.
+ *  - draw_taskbar_btn_hover() highlights button under cursor each frame.
+ *  - gfx_cursor_show() called once after full desktop repaint so the cursor
+ *    is always on top.
  */
 
 #include "desktop.h"
 #include "terminal.h"
 #include "apps.h"
-#include "fb.h"
-#include "gfx.h"
-#include "serial.h"
-#include "mouse.h"
-#include "wm/wm.h"
-#include "shell/kshell.h"
+#include "../../hal/fb.h"
+#include "../../hal/gfx.h"
+#include "../../hal/serial.h"
+#include "../../hal/mouse.h"
+#include "../../hal/kbd.h"
+#include "../../kernel/wm/wm.h"
+#include "../../kernel/shell/kshell.h"
+#include "../../kernel/sched/sched.h"
+#include "../../kernel/gui/event.h"
+#include "../../kernel/gui/compositor.h"
 #include <stdint.h>
 
+/* ── Palette ─────────────────────────────────────────────────────────────── */
 #define COL_DESKTOP_BG   0x0D1117
-#define COL_DOT          0x111922
+#define COL_DOT          0x131C27
 #define COL_TASKBAR_BG   0x090D12
-#define COL_TASKBAR_LINE 0x1A2A3A
+#define COL_TASKBAR_TOP  0x1A2A3A   /* 1-px separator line                  */
 #define COL_BTN_BG       0x0F1923
+#define COL_BTN_HOVER    0x162435
 #define COL_BTN_FG       0x7AADCC
+#define COL_BTN_BORDER   0x1E3248
+#define COL_LOGO_BG      0x001830
 #define COL_LOGO_FG      0x00D4FF
+#define COL_LOGO_BORDER  0x004466
 #define COL_WATERMARK    0x111922
+#define COL_CLOCK_FG     0x2A4A6A
 
-#define TASKBAR_H  28
-#define BTN_W      88
-#define BTN_H      20
-#define BTN_PAD_Y   4
+/* ── Taskbar geometry ────────────────────────────────────────────────────── */
+#define TASKBAR_H   28
+#define BTN_W       88
+#define BTN_H       20
+#define BTN_PAD_Y    4
+#define BTN_GAP      4
+#define BTN_COUNT    5
 
+/* ── Screen size (cached at start) ──────────────────────────────────────── */
 static int g_sw = 0;
 static int g_sh = 0;
 
+/* ── Button descriptors ──────────────────────────────────────────────────── */
 typedef struct { const char *label; int x; } btn_t;
-#define BTN_COUNT 5
 static btn_t g_btns[BTN_COUNT] = {
     { "OcarinaOs", 0 },
     { "Terminal",  0 },
@@ -40,53 +66,111 @@ static btn_t g_btns[BTN_COUNT] = {
     { "SysInfo",   0 },
 };
 
-static int dt_slen(const char *s) { int n=0; while(s[n]) n++; return n; }
+static int g_hovered_btn = -1;   /* which taskbar button the cursor is over */
 
-static void draw_dotgrid(void) {
+/* ── Helpers ─────────────────────────────────────────────────────────────── */
+static int dt_slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
+
+/* ── Static desktop background ───────────────────────────────────────────── */
+static void draw_desktop_bg(void) {
+    gfx_fill_rect(0, 0, g_sw, g_sh - TASKBAR_H, COL_DESKTOP_BG);
+
+    /* Subtle dot grid — every 24 px */
     for (int y = 0; y < g_sh - TASKBAR_H; y += 24)
         for (int x = 0; x < g_sw; x += 24)
             gfx_fill_rect(x, y, 1, 1, COL_DOT);
 }
 
 static void draw_watermark(void) {
-    const char *wm = "OcarinaOs";
-    int wx = g_sw - dt_slen(wm) * 9 - 10;
-    int wy = g_sh - TASKBAR_H - 14;
-    fb_draw_str_at(wx, wy, wm, COL_WATERMARK, COL_DESKTOP_BG);
+    const char *txt = "OcarinaOs";
+    int wx = g_sw - dt_slen(txt) * 9 - 12;
+    int wy = g_sh - TASKBAR_H - 16;
+    fb_draw_str_at(wx, wy, txt, COL_WATERMARK, COL_DESKTOP_BG);
+}
+
+/* ── Taskbar ──────────────────────────────────────────────────────────────── */
+static void draw_btn(int i, int hover) {
+    int ty  = g_sh - TASKBAR_H;
+    int bx  = g_btns[i].x;
+    int by  = ty + BTN_PAD_Y;
+    int is_logo = (i == 0);
+
+    uint32_t bg     = is_logo ? COL_LOGO_BG
+                    : hover   ? COL_BTN_HOVER
+                    :           COL_BTN_BG;
+    uint32_t fg     = is_logo ? COL_LOGO_FG : COL_BTN_FG;
+    uint32_t border = is_logo ? COL_LOGO_BORDER : COL_BTN_BORDER;
+
+    gfx_fill_rect(bx,     by,     BTN_W,     BTN_H,     bg);
+    gfx_draw_rect(bx,     by,     BTN_W,     BTN_H,     border);
+
+    /* Inner highlight line at top of button */
+    if (!is_logo)
+        gfx_fill_rect(bx + 1, by + 1, BTN_W - 2, 1,
+                      hover ? 0x1E3A5A : 0x131F2E);
+
+    int lw = dt_slen(g_btns[i].label) * 9;
+    int lx = bx + (BTN_W - lw) / 2;
+    int ly = by + (BTN_H - 8) / 2;
+    fb_draw_str_at(lx, ly, g_btns[i].label, fg, bg);
 }
 
 static void draw_taskbar(void) {
     int ty = g_sh - TASKBAR_H;
+
+    /* Background */
     gfx_fill_rect(0, ty, g_sw, TASKBAR_H, COL_TASKBAR_BG);
-    gfx_fill_rect(0, ty, g_sw, 1,         COL_TASKBAR_LINE);
+    /* Top separator */
+    gfx_fill_rect(0, ty, g_sw, 1, COL_TASKBAR_TOP);
 
-    int bx = 4;
+    /* Layout button positions */
+    int bx = BTN_GAP;
     for (int i = 0; i < BTN_COUNT; i++) {
-        g_btns[i].x  = bx;
-        uint32_t bg  = (i == 0) ? 0x001830 : COL_BTN_BG;
-        uint32_t fg  = (i == 0) ? COL_LOGO_FG : COL_BTN_FG;
+        g_btns[i].x = bx;
+        bx += BTN_W + BTN_GAP;
+    }
 
-        gfx_fill_rect(bx, ty + BTN_PAD_Y, BTN_W, BTN_H, bg);
-        gfx_draw_rect(bx, ty + BTN_PAD_Y, BTN_W, BTN_H, COL_TASKBAR_LINE);
+    /* Draw all buttons */
+    for (int i = 0; i < BTN_COUNT; i++)
+        draw_btn(i, 0);
+}
 
-        int lw = dt_slen(g_btns[i].label) * 9;
-        int lx = bx + (BTN_W - lw) / 2;
-        int ly = ty + BTN_PAD_Y + (BTN_H - 8) / 2;
-        fb_draw_str_at(lx, ly, g_btns[i].label, fg, bg);
+/* Called from the main loop when the mouse moves over the taskbar */
+static void update_taskbar_hover(int mx, int my) {
+    int ty = g_sh - TASKBAR_H;
+    int new_hover = -1;
 
-        bx += BTN_W + 4;
+    if (my >= ty && my < ty + TASKBAR_H) {
+        for (int i = 0; i < BTN_COUNT; i++) {
+            if (mx >= g_btns[i].x && mx < g_btns[i].x + BTN_W) {
+                new_hover = i;
+                break;
+            }
+        }
+    }
+
+    if (new_hover != g_hovered_btn) {
+        int old = g_hovered_btn;
+        g_hovered_btn = new_hover;
+        if (old >= 0)      draw_btn(old, 0);
+        if (new_hover >= 0) draw_btn(new_hover, 1);
     }
 }
 
-static void desktop_on_click(int mx, int my, uint8_t btn) {
-    if (!(btn & 1)) return;
+/* ── Click handler ───────────────────────────────────────────────────────── */
+/*
+ * Called from the main event loop (not directly from IRQ).
+ * Checks taskbar buttons only — WM click (drag/close) is handled
+ * separately via wm_handle_click().
+ */
+static void handle_taskbar_click(int mx, int my) {
     int ty = g_sh - TASKBAR_H;
     if (my < ty || my >= ty + TASKBAR_H) return;
 
     for (int i = 0; i < BTN_COUNT; i++) {
         if (mx >= g_btns[i].x && mx < g_btns[i].x + BTN_W) {
             switch (i) {
-                case 0: break;
+                case 0: /* logo — no action */ break;
                 case 1: app_open_terminal();    break;
                 case 2: app_open_filemanager(); break;
                 case 3: app_open_texteditor();  break;
@@ -97,29 +181,92 @@ static void desktop_on_click(int mx, int my, uint8_t btn) {
     }
 }
 
+/* ── fb_char_hook ─────────────────────────────────────────────────────────── */
 static void desktop_fb_hook(char c) {
     term_putc(c);
 }
 
+/* ── Main event loop ─────────────────────────────────────────────────────── */
+/*
+ * This replaces the old kshell_run() at the end of desktop_start().
+ *
+ * Each iteration:
+ *  1. Drain the mouse delta — wm_handle_move updates drag state and cursor.
+ *  2. Check for a pending click — wm_handle_click handles WM chrome first,
+ *     then we handle the taskbar.
+ *  3. Feed one character to the kshell (non-blocking kbd_poll).
+ *  4. sched_yield() so other threads (personalities) keep running.
+ *
+ * Because we never block in hlt, the cursor moves smoothly and windows
+ * respond to dragging even while the shell is "waiting" for input.
+ */
+static void desktop_event_loop(void) {
+    /* Snapshot of last known mouse state */
+    int last_mx = mouse_get_x();
+    int last_my = mouse_get_y();
+    uint8_t last_btn = (uint8_t)mouse_get_buttons();
+
+    for (;;) {
+        int mx      = mouse_get_x();
+        int my      = mouse_get_y();
+        uint8_t btn = (uint8_t)mouse_get_buttons();
+
+        /* ── Mouse move ── */
+        if (mx != last_mx || my != last_my || btn != last_btn) {
+            wm_handle_move(mx, my, btn);
+            update_taskbar_hover(mx, my);
+            last_mx  = mx;
+            last_my  = my;
+            last_btn = btn;
+        }
+
+        /* ── Mouse click (left button falling edge: was 0, now 1) ── */
+        /* We detect the press here rather than relying solely on the
+         * IRQ callback so the taskbar and WM share the same code path. */
+        static uint8_t prev_btn = 0;
+        if ((btn & 1) && !(prev_btn & 1)) {
+            /* WM handles title-bar drag start and close button */
+            wm_handle_click(mx, my, btn);
+            /* Taskbar buttons */
+            handle_taskbar_click(mx, my);
+        }
+        prev_btn = btn;
+
+        /* ── Keyboard → kshell ── */
+        int c = kbd_poll();
+        if (c != -1) {
+            kshell_feed((char)c);
+        }
+
+        /* ── Yield to other kernel threads / personalities ── */
+        sched_yield();
+    }
+}
+
+/* ── Entry point ─────────────────────────────────────────────────────────── */
 void desktop_start(void) {
     g_sw = (int)fb_get_width();
     g_sh = (int)fb_get_height();
 
-    serial_puts("[Desktop] Starting desktop.\n");
+    serial_puts("[Desktop] Starting desktop environment.\n");
 
-    gfx_fill_rect(0, 0, g_sw, g_sh, COL_DESKTOP_BG);
-    draw_dotgrid();
+    /* Draw background, dot grid, taskbar */
+    draw_desktop_bg();
     draw_watermark();
     draw_taskbar();
 
+    /* Open the built-in terminal window */
     term_init(20, 20);
 
+    /* Route all fb_putc output to the terminal widget */
     fb_set_char_hook(desktop_fb_hook);
     fb_set_silent(0);
 
-    mouse_set_click_cb(desktop_on_click);
+    /* Initialise the kshell state machine (prints banner, sets up prompt) */
+    kshell_init();
 
-    serial_puts("[Desktop] Launching kshell.\n");
+    serial_puts("[Desktop] Entering event loop.\n");
 
-    kshell_run();
+    /* Non-blocking event loop — never calls hlt, never blocks. */
+    desktop_event_loop();
 }

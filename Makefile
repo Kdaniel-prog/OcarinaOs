@@ -51,7 +51,15 @@ C_SRCS  := kernel/core/main.c \
             kernel/boot/boot_flow.c \
             kernel/desktop/terminal.c \
             kernel/desktop/desktop.c \
-            kernel/desktop/apps.c
+            kernel/desktop/apps.c \
+            kernel/gui/event.c \
+            kernel/gui/canvas.c \
+            kernel/gui/compositor.c \
+            kernel/gui/widget.c \
+            kernel/gui/button.c \
+            kernel/gui/label.c \
+            kernel/gui/textbox.c \
+            kernel/setup/setup_wizard.c
 
 ASM_SRCS := kernel/sched/context_switch.asm \
             hal/irq.asm \

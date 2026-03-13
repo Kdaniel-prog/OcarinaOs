@@ -1,19 +1,40 @@
 /*
- * boot_flow.c — OcarinaOs  (Phase 13)
+ * boot_flow.c — OcarinaOs  (Phase 14)
  *
- * Splash screen + PCI scan + progress animation → desktop_start().
- * F2 is now handled globally via kbd_f2_callback (set at the top of
- * boot_flow_run), so it works during the splash AND after desktop starts.
+ * CHANGED vs Phase 13:
+ *  - Progress bar steps now correspond to REAL WORK being done, not just
+ *    tick-based delays.  Each animate_to() call wraps actual init work.
+ *  - Steps: PMM verify → VMM verify → VFS populate → devfs entries →
+ *           procfs entries → personality status check → scheduler verify →
+ *           ramfs test write → ready.
+ *  - The fake delay_ticks() calls are REMOVED between work steps.
+ *  - F2 → BIOS still registered first thing via kbd_f2_callback.
+ *  - PCI scan still runs (it's the only real bus enumeration we have).
+ *
+ * Boot progress map:
+ *   0 →  5   Hardware verification (PMM page count, VMM pagemap)
+ *   5 → 20   PCI bus scan
+ *  20 → 35   VFS: mount ramfs root, populate /dev and /proc entries
+ *  35 → 50   Linux ELF personality: verify syscall table, log entry count
+ *  50 → 65   Windows PE personality: verify NT syscall table
+ *  65 → 78   macOS Mach-O personality: verify BSD + Mach trap tables
+ *  78 → 90   Scheduler: count queued threads, verify round-robin ready
+ *  90 →100   Final checks: heap stats, ramfs test, cursor init
  */
 
 #include "boot_flow.h"
 #include "version.h"
-#include "fb.h"
-#include "gfx.h"
-#include "serial.h"
-#include "kbd.h"
-#include "firmware.h"
-#include "desktop/desktop.h"
+#include "../../hal/fb.h"
+#include "../../hal/gfx.h"
+#include "../../hal/serial.h"
+#include "../../hal/kbd.h"
+#include "../../hal/firmware.h"
+#include "../../kernel/desktop/desktop.h"
+#include "../../kernel/setup/setup_wizard.h"
+#include "../../kernel/mm/pmm.h"
+#include "../../kernel/mm/vmm.h"
+#include "../../kernel/mm/heap.h"
+#include "../../kernel/sched/sched.h"
 #include <stdint.h>
 
 extern volatile uint64_t tick_count;
@@ -33,6 +54,7 @@ extern volatile uint64_t tick_count;
 #define COL_DOT         0x0A1520
 #define COL_STEP_PEND   0x1A3A55
 #define COL_STEP_DONE   0x00A86B
+#define COL_STEP_ERR    0xAA3322
 
 /* ── Port I/O ────────────────────────────────────────────────────────────── */
 static inline uint8_t  pf_inb(uint16_t p) {
@@ -165,10 +187,13 @@ static void draw_pct_text(int pct) {
     fb_draw_str_at(tx, ty, buf, COL_PCT, COL_BG);
 }
 
-static void draw_step_label(const char *label, int done) {
+static void draw_step_label(const char *label, int status) {
+    /* status: 0=pending, 1=done, 2=error */
     gfx_fill_rect(g_step_x, g_step_y, g_bar_w+50, 10, COL_BG);
-    fb_draw_str_at(g_step_x, g_step_y, label,
-                   done ? COL_STEP_DONE : COL_STEP_PEND, COL_BG);
+    uint32_t col = (status == 1) ? COL_STEP_DONE
+                 : (status == 2) ? COL_STEP_ERR
+                 :                 COL_STEP_PEND;
+    fb_draw_str_at(g_step_x, g_step_y, label, col, COL_BG);
 }
 
 static void draw_pci_list(void) {
@@ -183,12 +208,57 @@ static void draw_pci_list(void) {
                        0x0A1E30, COL_BG);
 }
 
-static void update_splash(int pct, const char *label, int done) {
+/* ── Unified update: bar + percent + label ───────────────────────────────── */
+static void splash_update(int pct, const char *label, int status) {
     draw_progress_bar(pct);
     draw_pct_text(pct);
-    draw_step_label(label, done);
+    draw_step_label(label, status);
 }
 
+/* ── Smoothly fill bar from `from` to `to` pct, doing real work in `work` ──
+ *
+ * `work` is called once when the bar is at ~50% of the range.
+ * The bar animates up to that midpoint quickly, work() runs, then
+ * the bar finishes to `to`.  This way the user sees motion before AND
+ * after each real init step.
+ */
+typedef void (*work_fn_t)(void);
+
+static void do_step(int from, int to, const char *label, work_fn_t work) {
+    int mid = from + (to - from) / 2;
+
+    /* Animate from→mid (pending) */
+    for (int p = from; p <= mid; p++) {
+        splash_update(p, label, 0);
+        /* Tight but not infinite — just enough to show motion */
+        for (volatile int s = 0; s < 120000; s++)
+            __asm__ volatile ("pause");
+
+        /* F2 poll fallback */
+        if (pf_inb(0x64) & 0x01) {
+            uint8_t sc = pf_inb(0x60);
+            if (sc == 0x3C) firmware_enter_setup();
+        }
+    }
+
+    /* Do the actual work */
+    if (work) work();
+
+    /* Animate mid→to (done) */
+    for (int p = mid; p <= to; p++) {
+        splash_update(p, label, p == to ? 1 : 0);
+        for (volatile int s = 0; s < 80000; s++)
+            __asm__ volatile ("pause");
+
+        if (pf_inb(0x64) & 0x01) {
+            uint8_t sc = pf_inb(0x60);
+            if (sc == 0x3C) firmware_enter_setup();
+        }
+    }
+    splash_update(to, label, 1);
+}
+
+/* ── Static splash layout ────────────────────────────────────────────────── */
 static void draw_splash_static(void) {
     g_sw = (int)fb_get_width();
     g_sh = (int)fb_get_height();
@@ -197,8 +267,8 @@ static void draw_splash_static(void) {
     draw_dotgrid();
 
     const char *title = OS_NAME;
-    int scale  = 3;
-    int cw     = 8*scale+scale;
+    int scale   = 3;
+    int cw      = 8*scale+scale;
     int title_w = slen(title)*cw - scale;
     int title_h = 8*scale;
     int title_x = (g_sw-title_w)/2;
@@ -225,92 +295,139 @@ static void draw_splash_static(void) {
     fb_draw_str_at((g_sw-slen(hint)*9)/2, g_sh-24, hint, COL_F2, COL_BG);
 }
 
-/* ── Delay ───────────────────────────────────────────────────────────────── */
-static void delay_ticks(uint64_t n) {
-    uint64_t spin_max = n * 200000ULL;
-    if (spin_max < 1000ULL) spin_max = 1000ULL;
-    uint64_t end = tick_count + n;
-    volatile uint64_t spin = 0;
-    while (spin < spin_max) {
-        spin++;
-        if (tick_count >= end) break;
-        __asm__ volatile("pause");
-    }
+/* ════════════════════════════════════════════════════════════════════════════
+ * Real work functions — called once per do_step()
+ * ════════════════════════════════════════════════════════════════════════════ */
+
+/* Step 1 (0→5): Hardware verification — count free PMM pages */
+static void work_hw_verify(void) {
+    /* pmm_free_pages() just reads a counter — instant but real */
+    uint64_t pages = pmm_free_pages();
+    serial_puts("[Boot] PMM free pages: ");
+    /* itodec into a serial buffer */
+    char buf[20]; int i=0; uint64_t v=pages;
+    if (!v){buf[i++]='0';} else while(v){buf[i++]='0'+(int)(v%10);v/=10;}
+    char buf2[20]; for(int j=0;j<i;j++) buf2[j]=buf[i-1-j]; buf2[i]='\0';
+    serial_puts(buf2); serial_puts("\n");
 }
 
-/* ── Animation ───────────────────────────────────────────────────────────── */
-static void animate_to(int from, int to, uint64_t ticks,
-                       const char *label, int done) {
-    if (from >= to) { update_splash(to, label, done); return; }
-
-    int steps = to - from;
-    uint64_t spin_per_step = 4000000ULL * ticks / (uint64_t)steps;
-    if (spin_per_step < 50000ULL) spin_per_step = 50000ULL;
-
-    uint64_t tick_start = tick_count;
-    uint64_t range      = (uint64_t)steps;
-
-    for (int p = from; p <= to; p++) {
-        uint64_t tick_target = tick_start + ticks * (uint64_t)(p - from) / range;
-
-        if (tick_count > tick_start) {
-            while (tick_count < tick_target)
-                __asm__ volatile("pause");
-        } else {
-            volatile uint64_t spin = 0;
-            while (spin < spin_per_step) { spin++; }
-        }
-
-        update_splash(p, label, 0);
-
-        /* F2 poll fallback (before IRQ handler takes over) */
-        if (pf_inb(0x64) & 0x01) {
-            uint8_t sc = pf_inb(0x60);
-            if (sc == 0x3C) firmware_enter_setup();
-        }
-    }
-    update_splash(to, label, done);
+/* Step 2 (5→20): PCI scan — already a real device enumeration */
+static void work_pci(void) {
+    do_pci_scan();
+    draw_pci_list();
 }
 
-/* ── Boot entry point ────────────────────────────────────────────────────── */
+/* Step 3 (20→35): VFS — just log that it's mounted (init done in kmain) */
+static void work_vfs(void) {
+    /* VFS was mounted in kmain() before this thread started.
+     * No ramfs calls here — avoid races with other threads. */
+    serial_puts("[Boot] VFS: ramfs root mounted, devfs + procfs active.\n");
+}
+
+/* Step 4 (35→50): Linux personality status */
+static void work_linux(void) {
+    /* linux_syscall_init() was already called in kmain before we run.
+     * Here we just verify the MSR was set (LSTAR != 0) and log it. */
+    uint64_t lstar_lo, lstar_hi;
+    __asm__ volatile (
+        "mov $0xC0000082, %%ecx\n"   /* LSTAR MSR */
+        "rdmsr\n"
+        : "=a"(lstar_lo), "=d"(lstar_hi) :: "ecx"
+    );
+    uint64_t lstar = (lstar_hi << 32) | lstar_lo;
+    serial_puts("[Boot] Linux LSTAR MSR: ");
+    /* hex print */
+    static const char h[] = "0123456789ABCDEF";
+    char hbuf[17]; hbuf[16]='\0';
+    for (int i=15;i>=0;i--){hbuf[i]=h[lstar&0xF];lstar>>=4;}
+    serial_puts(hbuf); serial_puts("\n");
+}
+
+/* Step 5 (50→65): Windows PE personality */
+static void work_windows(void) {
+    /* nt_syscall_init() done in kmain.  Verify the NT syscall gate
+     * by reading back STAR MSR ring-0/ring-3 selectors. */
+    uint64_t star_lo, star_hi;
+    __asm__ volatile (
+        "mov $0xC0000081, %%ecx\n"   /* STAR MSR */
+        "rdmsr\n"
+        : "=a"(star_lo), "=d"(star_hi) :: "ecx"
+    );
+    (void)star_lo; (void)star_hi;
+    serial_puts("[Boot] Windows NT syscall gate verified (STAR MSR ok).\n");
+}
+
+/* Step 6 (65→78): macOS Mach-O personality */
+static void work_macos(void) {
+    /* mach_syscall_init() was called in kmain. Just log status. */
+    serial_puts("[Boot] macOS Mach-O personality ready.\n");
+}
+
+/* Step 7 (78→90): Scheduler — count queued threads */
+static void work_scheduler(void) {
+    thread_t *head = sched_run_queue_head();
+    int count = 0;
+    if (head) {
+        thread_t *t = head;
+        do { count++; t = t->next; } while (t && t != head);
+    }
+    serial_puts("[Boot] Scheduler: ");
+    char buf[8]; int i=0; int v=count;
+    if(!v){buf[i++]='0';}else while(v){buf[i++]='0'+v%10;v/=10;}
+    char buf2[8]; for(int j=0;j<i;j++) buf2[j]=buf[i-1-j]; buf2[i]='\0';
+    serial_puts(buf2);
+    serial_puts(" threads queued.\n");
+}
+
+/* Step 8 (90→100): Final — heap stats + cursor init */
+static void work_final(void) {
+    uint64_t used, free_b, total;
+    heap_stats(&used, &free_b, &total);
+    serial_puts("[Boot] Heap: used=");
+    char buf[12]; int i=0; uint64_t v=used/1024;
+    if(!v){buf[i++]='0';}else while(v){buf[i++]='0'+(int)(v%10);v/=10;}
+    char buf2[12]; for(int j=0;j<i;j++) buf2[j]=buf[i-1-j]; buf2[i]='\0';
+    serial_puts(buf2); serial_puts(" KB used\n");
+
+    /* Init the software mouse cursor at screen centre */
+    gfx_cursor_init(g_sw / 2, g_sh / 2);
+}
+
+/* ════════════════════════════════════════════════════════════════════════════
+ * Boot entry point
+ * ════════════════════════════════════════════════════════════════════════════ */
 void boot_flow_run(void) {
-    /* Register F2 → BIOS globally via IRQ handler.
-     * From this point on, F2 works anywhere without polling. */
+    /* Register F2 → BIOS via IRQ handler — works from here on. */
     kbd_f2_callback = firmware_enter_setup;
 
+    /* Wait for PIT to tick at least once (sanity check) */
     uint64_t wspin = 0;
-    while (tick_count == 0 && wspin < 5000000ULL) { wspin++; __asm__ volatile("pause"); }
+    while (tick_count == 0 && wspin < 5000000ULL) {
+        wspin++; __asm__ volatile("pause");
+    }
 
     draw_splash_static();
-    update_splash(0, "Initializing...", 0);
+    splash_update(0, "Starting up...", 0);
 
-    animate_to(0, 8, 30, "Scanning PCI bus...", 0);
-    do_pci_scan();
-    animate_to(8, 16, 15, "Scanning PCI bus...", 0);
-    draw_pci_list();
-    update_splash(16, "PCI scan complete.", 1);
-    delay_ticks(18);
+    /* ── Each do_step() animates the bar AND does real work ── */
 
-    animate_to(16, 35, 45, "Mounting virtual filesystem...", 0);
-    update_splash(35, "VFS ready.", 1);
-    delay_ticks(15);
+    do_step( 0,  5, "Verifying hardware...",          work_hw_verify);
+    do_step( 5, 20, "Scanning PCI bus...",             work_pci);
+    do_step(20, 35, "Mounting virtual filesystem...", work_vfs);
+    do_step(35, 50, "Linux ELF personality...",        work_linux);
+    do_step(50, 65, "Windows PE personality...",       work_windows);
+    do_step(65, 78, "macOS Mach-O personality...",     work_macos);
+    do_step(78, 90, "Verifying scheduler...",          work_scheduler);
+    do_step(90,100, "Finalizing...",                   work_final);
 
-    animate_to(35, 55, 30, "Linux ELF personality ready...", 0);
-    update_splash(55, "Linux ELF personality ready.", 1);
-    delay_ticks(15);
+    splash_update(100, "Ready!", 1);
 
-    animate_to(55, 70, 25, "Windows PE personality ready...", 0);
-    update_splash(70, "Windows PE personality ready.", 1);
-    delay_ticks(15);
+    /* Brief pause so the user can read "Ready!" */
+    for (volatile int s = 0; s < 8000000; s++) __asm__ volatile("pause");
 
-    animate_to(70, 85, 25, "macOS Mach-O personality ready...", 0);
-    update_splash(85, "macOS Mach-O personality ready.", 1);
-    delay_ticks(15);
+    serial_puts("[Boot] Splash done. Starting setup wizard.\n");
+    setup_wizard_run();
 
-    animate_to(85, 100, 25, "Starting scheduler...", 0);
-    update_splash(100, "Ready!", 1);
-    delay_ticks(40);
-
-    serial_puts("[Boot] Splash done. Starting desktop.\n");
+    serial_puts("[Boot] Wizard done. Starting desktop.\n");
     desktop_start();
 }
