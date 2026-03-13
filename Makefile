@@ -5,7 +5,7 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra \
            -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel \
-           -Ikernel -Ihal
+           -Ikernel -Ihal -Iinclude
 
 LD      := x86_64-linux-gnu-ld
 LDFLAGS := -T kernel/linker.ld -nostdlib -static

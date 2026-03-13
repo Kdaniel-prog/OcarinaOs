@@ -512,3 +512,8 @@ int wm_count(void) { return win_count; }
 window_t *wm_get_by_index(int i) {
     return (i >= 0 && i < WM_MAX_WINDOWS) ? wins[i] : (window_t *)0;
 }
+int wm_focused_id(void) {
+    for (int i = 0; i < WM_MAX_WINDOWS; i++)
+        if (wins[i] && wins[i]->focused) return wins[i]->id;
+    return -1;
+}

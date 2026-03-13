@@ -1,5 +1,5 @@
 /*
- * gfx.h — OcarinaOs 2D graphics primitives  (Phase 14)
+ * gfx.h — OcarinaOs 2D graphics primitives  (Phase 16)
  */
 #pragma once
 #include <stdint.h>
@@ -10,6 +10,18 @@ void gfx_hline      (int x, int y, int len,  uint32_t color);
 void gfx_vline      (int x, int y, int len,  uint32_t color);
 void gfx_fill_rect  (int x, int y, int w, int h, uint32_t color);
 void gfx_draw_rect  (int x, int y, int w, int h, uint32_t color);
+
+/* ── Rounded rectangles ────────────────────────────────────────────────────
+ * r = corner radius in pixels (clamped to min(w,h)/2).
+ * gfx_fill_rect_rounded  – solid fill
+ * gfx_draw_rect_rounded  – 1-px outline only
+ * ───────────────────────────────────────────────────────────────────────── */
+void gfx_fill_rect_rounded(int x, int y, int w, int h, int r, uint32_t col);
+void gfx_draw_rect_rounded(int x, int y, int w, int h, int r, uint32_t col);
+
+/* ── Vertical gradient fill ─────────────────────────────────────────────── */
+void gfx_fill_gradient_v(int x, int y, int w, int h,
+                          uint32_t top_col, uint32_t bot_col);
 
 void gfx_fill_ellipse        (int cx, int cy, int rx, int ry, uint32_t col);
 void gfx_draw_ellipse        (int cx, int cy, int rx, int ry, uint32_t col);

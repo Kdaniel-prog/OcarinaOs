@@ -42,7 +42,7 @@
 #define COL_LOGO_FG      0x00D4FF
 #define COL_LOGO_BORDER  0x004466
 #define COL_WATERMARK    0x111922
-#define COL_CLOCK_FG     0x2A4A6A
+#define COL_CLOCK_FG     0x3A8ABB
 
 /* ── Taskbar geometry ────────────────────────────────────────────────────── */
 #define TASKBAR_H   28
@@ -71,12 +71,39 @@ static int g_hovered_btn = -1;   /* which taskbar button the cursor is over */
 /* ── Helpers ─────────────────────────────────────────────────────────────── */
 static int dt_slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
 
-/* ── Static desktop background ───────────────────────────────────────────── */
-static void draw_desktop_bg(void) {
-    gfx_fill_rect(0, 0, g_sw, g_sh - TASKBAR_H, COL_DESKTOP_BG);
+extern volatile uint64_t tick_count;
 
+static void int_to_str2(int v, char *out) {
+    out[0] = '0' + (v / 10) % 10;
+    out[1] = '0' + v % 10;
+    out[2] = '\0';
+}
+
+static void draw_clock(void) {
+    uint64_t secs = tick_count / 100;
+    int hh = (int)((secs / 3600) % 24);
+    int mm = (int)((secs / 60) % 60);
+    int ss = (int)(secs % 60);
+    char buf[9]; /* HH:MM:SS */
+    char tmp[3];
+    int_to_str2(hh, tmp); buf[0]=tmp[0]; buf[1]=tmp[1]; buf[2]=':';
+    int_to_str2(mm, tmp); buf[3]=tmp[0]; buf[4]=tmp[1]; buf[5]=':';
+    int_to_str2(ss, tmp); buf[6]=tmp[0]; buf[7]=tmp[1]; buf[8]='\0';
+    int ty = g_sh - TASKBAR_H;
+    int cx = g_sw - (int)dt_slen(buf) * 9 - 8;
+    int cy = ty + (TASKBAR_H - 8) / 2;
+    gfx_fill_rect(cx - 2, ty + 1, (int)dt_slen(buf) * 9 + 4, TASKBAR_H - 2, COL_TASKBAR_BG);
+    fb_draw_str_at(cx, cy, buf, COL_CLOCK_FG, COL_TASKBAR_BG);
+}
+
+/* ── Desktop background (purple-dark gradient, Ubuntu-inspired) ───────────── */
+#define DESK_BG_TOP  0x1A0830   /* deep purple top    */
+#define DESK_BG_BOT  0x080F1C   /* near-black bottom  */
+static void draw_desktop_bg(void) {
+    int dh = g_sh - TASKBAR_H;
+    gfx_fill_gradient_v(0, 0, g_sw, dh, DESK_BG_TOP, DESK_BG_BOT);
     /* Subtle dot grid — every 24 px */
-    for (int y = 0; y < g_sh - TASKBAR_H; y += 24)
+    for (int y = 0; y < dh; y += 24)
         for (int x = 0; x < g_sw; x += 24)
             gfx_fill_rect(x, y, 1, 1, COL_DOT);
 }
@@ -133,6 +160,9 @@ static void draw_taskbar(void) {
     /* Draw all buttons */
     for (int i = 0; i < BTN_COUNT; i++)
         draw_btn(i, 0);
+
+    /* Clock on the right */
+    draw_clock();
 }
 
 /* Called from the main loop when the mouse moves over the taskbar */
@@ -232,10 +262,27 @@ static void desktop_event_loop(void) {
         }
         prev_btn = btn;
 
-        /* ── Keyboard → kshell ── */
+        /* ── Keyboard routing ── */
         int c = kbd_poll();
         if (c != -1) {
-            kshell_feed((char)c);
+            int fid = wm_focused_id();
+            if (fid >= 0) {
+                window_t *fw = wm_get(fid);
+                if (fw && fw->on_key)
+                    fw->on_key(fw->userdata, (char)c);
+                else
+                    kshell_feed((char)c);
+            } else {
+                kshell_feed((char)c);
+            }
+        }
+
+        /* ── Clock: redraw once per second ── */
+        static uint64_t last_tick_sec = 0;
+        uint64_t cur_sec = tick_count / 100;
+        if (cur_sec != last_tick_sec) {
+            last_tick_sec = cur_sec;
+            draw_clock();
         }
 
         /* ── Yield to other kernel threads / personalities ── */

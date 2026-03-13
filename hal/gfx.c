@@ -82,6 +82,24 @@ void gfx_draw_rect(int x, int y, int w, int h, uint32_t color) {
     gfx_vline(x + w - 1, y,         h, color);
 }
 
+/* ── Vertical gradient ───────────────────────────────────────────────────── */
+
+void gfx_fill_gradient_v(int x, int y, int w, int h,
+                          uint32_t top_col, uint32_t bot_col) {
+    if (h <= 0 || w <= 0) return;
+    int tr = (int)((top_col >> 16) & 0xFF), tg = (int)((top_col >> 8) & 0xFF),
+        tb = (int)(top_col & 0xFF);
+    int br = (int)((bot_col >> 16) & 0xFF), bg = (int)((bot_col >> 8) & 0xFF),
+        bb = (int)(bot_col & 0xFF);
+    for (int i = 0; i < h; i++) {
+        int rv = tr + (br - tr) * i / h;
+        int gv = tg + (bg - tg) * i / h;
+        int bv = tb + (bb - tb) * i / h;
+        uint32_t c = ((uint32_t)rv << 16) | ((uint32_t)gv << 8) | (uint32_t)bv;
+        gfx_hline(x, y + i, w, c);
+    }
+}
+
 /* ── Ellipse primitives ──────────────────────────────────────────────────── */
 
 static int64_t isqrt64(int64_t n) {
@@ -134,6 +152,59 @@ void gfx_draw_ellipse(int cx, int cy, int rx, int ry, uint32_t col) {
         int ys = (int)isqrt64(val / rx2);
         gfx_put_pixel(x, cy - ys, col);
         gfx_put_pixel(x, cy + ys, col);
+    }
+}
+
+/* ── Rounded rectangles (uses isqrt64 / ellipse_xspan above) ────────────── */
+
+void gfx_fill_rect_rounded(int x, int y, int w, int h, int r, uint32_t col) {
+    if (w <= 0 || h <= 0) return;
+    if (r <= 0) { gfx_fill_rect(x, y, w, h, col); return; }
+    int max_r = (w < h ? w : h) / 2;
+    if (r > max_r) r = max_r;
+
+    /* Centre vertical strip (full width) */
+    gfx_fill_rect(x, y + r, w, h - 2 * r, col);
+    /* Top / bottom horizontal strips (inner width, no corners) */
+    gfx_fill_rect(x + r, y,         w - 2 * r, r, col);
+    gfx_fill_rect(x + r, y + h - r, w - 2 * r, r, col);
+
+    /* Four corner quarter-discs (row by row, left half then right half) */
+    for (int row = y; row < y + r; row++) {
+        int dy = row - (y + r);         /* negative: above centre */
+        int xs = ellipse_xspan(r, r, dy);
+        gfx_hline(x + r - xs, row, xs, col);          /* TL */
+        gfx_hline(x + w - r,  row, xs, col);          /* TR */
+    }
+    for (int row = y + h - r; row < y + h; row++) {
+        int dy = row - (y + h - r);    /* positive: below centre */
+        int xs = ellipse_xspan(r, r, dy);
+        gfx_hline(x + r - xs, row, xs, col);          /* BL */
+        gfx_hline(x + w - r,  row, xs, col);          /* BR */
+    }
+}
+
+void gfx_draw_rect_rounded(int x, int y, int w, int h, int r, uint32_t col) {
+    if (w <= 0 || h <= 0) return;
+    if (r <= 0) { gfx_draw_rect(x, y, w, h, col); return; }
+    int max_r = (w < h ? w : h) / 2;
+    if (r > max_r) r = max_r;
+
+    /* Straight edges (gap at corners) */
+    gfx_hline(x + r, y,         w - 2 * r, col);
+    gfx_hline(x + r, y + h - 1, w - 2 * r, col);
+    gfx_vline(x,         y + r, h - 2 * r, col);
+    gfx_vline(x + w - 1, y + r, h - 2 * r, col);
+
+    /* Corner arc pixels (outline only) */
+    for (int dy = 0; dy <= r; dy++) {
+        int64_t r2 = (int64_t)r * r, dy2 = (int64_t)dy * dy;
+        if (dy2 > r2) break;
+        int dx = (int)isqrt64(r2 - dy2);
+        gfx_put_pixel(x + r - dx,         y + r - dy,         col); /* TL */
+        gfx_put_pixel(x + w - r - 1 + dx, y + r - dy,         col); /* TR */
+        gfx_put_pixel(x + r - dx,         y + h - r - 1 + dy, col); /* BL */
+        gfx_put_pixel(x + w - r - 1 + dx, y + h - r - 1 + dy, col); /* BR */
     }
 }
 

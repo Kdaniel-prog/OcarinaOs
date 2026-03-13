@@ -30,6 +30,10 @@ typedef struct window {
 
     /* content callback – called after chrome is drawn */
     void   (*on_draw)(void *userdata);
+
+    /* keyboard callback – called when this window has focus */
+    void   (*on_key)(void *userdata, char c);
+
     void    *userdata;
 } window_t;
 
@@ -61,3 +65,4 @@ void      wm_handle_move (int mx, int my, uint8_t buttons);
 window_t *wm_get          (int id);
 window_t *wm_get_by_index (int slot);  /* slot 0..WM_MAX_WINDOWS-1 */
 int       wm_count        (void);
+int       wm_focused_id   (void);      /* id of focused window, or -1 */

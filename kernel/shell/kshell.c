@@ -218,7 +218,8 @@ static void cmd_win(const char *args) {
         int found = 0;
         for (int i = 0; i < WM_MAX_WINDOWS; i++) {
             window_t *w = wm_get_by_index(i);
-            if (!w) continue; found = 1;
+            if (!w) continue;
+            found = 1;
             fb_puts("  id="); ksh_putdec((uint64_t)w->id);
             fb_puts("  \""); fb_puts(w->title); fb_puts("\"");
             if (w->focused) fb_puts("  [focused]");

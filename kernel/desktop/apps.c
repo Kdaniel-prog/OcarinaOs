@@ -20,6 +20,7 @@
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/sched/process.h"
+#include "../../kernel/shell/kshell.h"
 #include "version.h"
 #include <stdint.h>
 
@@ -73,88 +74,109 @@ static void wline_kv(int wx, int wy, int line,
 }
 
 /* ══════════════════════════════════════════════════════════════════════════ *
- * 1. TERMINAL APP                                                           *
- * Opens a new terminal window with its own kshell input loop running        *
- * in a kernel thread.  For Phase 13 we open a simple read-only info        *
- * window (a full second interactive terminal needs a second scheduler       *
- * thread with separate input — deferred to Phase 14+).                     *
+ * 1. TERMINAL APP  (interactive — Phase 16)                                 *
+ * Has its own input buffer.  Typed chars echo in the window; Enter submits  *
+ * the line to kshell_feed().  Output from commands appears in the main      *
+ * terminal (main terminal owns the fb_putc hook).                           *
  * ══════════════════════════════════════════════════════════════════════════ */
 
-#define TERM2_W 500
-#define TERM2_H 260
+#define TERM2_W    500
+#define TERM2_H    280
+#define TERM2_COLS  54
+#define TERM2_ROWS  16
 
-typedef struct { int win_id; } term2_state_t;
+typedef struct {
+    int  win_id;
+    char lines[TERM2_ROWS][TERM2_COLS + 1];
+    int  nlines;
+    char input[TERM2_COLS + 1];
+    int  input_len;
+} term2_state_t;
+
 static term2_state_t g_term2;
+
+static void term2_scroll(term2_state_t *s) {
+    for (int i = 0; i < TERM2_ROWS - 1; i++) {
+        int k = 0;
+        while ((s->lines[i][k] = s->lines[i+1][k]) != '\0') k++;
+    }
+    s->lines[TERM2_ROWS-1][0] = '\0';
+    if (s->nlines > 0) s->nlines--;
+}
+
+static void term2_append(term2_state_t *s, const char *str) {
+    if (s->nlines >= TERM2_ROWS) term2_scroll(s);
+    int row = (s->nlines < TERM2_ROWS) ? s->nlines : TERM2_ROWS - 1;
+    int col = 0;
+    for (int i = 0; str[i] && col < TERM2_COLS; i++) s->lines[row][col++] = str[i];
+    s->lines[row][col] = '\0';
+    if (s->nlines < TERM2_ROWS) s->nlines++;
+}
+
+static void term2_draw(void *ud);   /* forward */
+
+static void term2_key(void *ud, char c) {
+    term2_state_t *s = (term2_state_t *)ud;
+    if (c == '\r' || c == '\n') {
+        /* echo the command line into display buffer */
+        char echo[TERM2_COLS + 4]; int ei = 0;
+        echo[ei++] = '$'; echo[ei++] = ' ';
+        for (int k = 0; s->input[k] && ei < TERM2_COLS + 1; k++) echo[ei++] = s->input[k];
+        echo[ei] = '\0';
+        term2_append(s, echo);
+        /* submit to shared kshell */
+        for (int k = 0; k < s->input_len; k++) kshell_feed(s->input[k]);
+        kshell_feed('\n');
+        s->input_len = 0; s->input[0] = '\0';
+    } else if (c == '\b' || c == 127) {
+        if (s->input_len > 0) { s->input_len--; s->input[s->input_len] = '\0'; }
+    } else if (c >= 32 && s->input_len < TERM2_COLS) {
+        s->input[s->input_len++] = c;
+        s->input[s->input_len]   = '\0';
+    }
+    /* redraw immediately so user sees typed char */
+    window_t *w = wm_get(s->win_id);
+    if (w) term2_draw(ud);
+}
 
 static void term2_draw(void *ud) {
     term2_state_t *s = (term2_state_t *)ud;
     window_t *w = wm_get(s->win_id);
     if (!w) return;
     int wx = w->x, wy = w->y;
+    int body_y = wy + 29;
+    int body_h = w->h - 31;
 
-    /* Fill body */
-    gfx_fill_rect(wx+2, wy+29, w->w-4, w->h-31, APP_BG);
+    gfx_fill_rect(wx+2, body_y, w->w-4, body_h, APP_BG);
 
-    wline(wx, wy, 0, "OcarinaOs Terminal  (read-only info)", APP_CYAN);
-    wline(wx, wy, 1, "-------------------------------------", APP_DIM);
+    /* History lines */
+    for (int i = 0; i < s->nlines && i < TERM2_ROWS - 1; i++)
+        fb_draw_str_at(wx+8, body_y + 4 + i*12, s->lines[i], APP_FG, APP_BG);
 
-    /* Uptime */
-    char ubuf[32]; int ui = 0;
-    ubuf[ui++]='U'; ubuf[ui++]='p'; ubuf[ui++]='t'; ubuf[ui++]='i';
-    ubuf[ui++]='m'; ubuf[ui++]='e'; ubuf[ui++]=':'; ubuf[ui++]=' ';
-    app_putdec(ubuf, &ui, tick_count / 100);
-    ubuf[ui++]='s'; ubuf[ui]='\0';
-    wline(wx, wy, 2, ubuf, APP_FG);
-
-    /* Heap */
-    uint64_t used, free_b, total;
-    heap_stats(&used, &free_b, &total);
-    char hbuf[64]; int hi = 0;
-    const char *hp = "Heap:  used=";
-    for (int k=0;hp[k];k++) hbuf[hi++]=hp[k];
-    app_putdec(hbuf, &hi, used/1024);
-    hbuf[hi++]='K'; hbuf[hi++]='B';
-    hbuf[hi++]=' '; hbuf[hi++]='f'; hbuf[hi++]='r'; hbuf[hi++]='e';
-    hbuf[hi++]='e'; hbuf[hi++]='=';
-    app_putdec(hbuf, &hi, free_b/1024);
-    hbuf[hi++]='K'; hbuf[hi++]='B'; hbuf[hi]='\0';
-    wline(wx, wy, 3, hbuf, APP_FG);
-
-    /* Thread list */
-    wline(wx, wy, 4, "Threads:", APP_YELLOW);
-    thread_t *head = sched_run_queue_head();
-    int row = 5;
-    if (head) {
-        thread_t *t = head;
-        do {
-            char tbuf[32]; int ti = 0;
-            tbuf[ti++]=' '; tbuf[ti++]='T';
-            app_putdec(tbuf, &ti, t->tid);
-            tbuf[ti++]=' '; tbuf[ti++]=' ';
-            const char *pn = "kernel";
-            if (t->process) {
-                switch(t->process->personality) {
-                    case 1: pn="linux  "; break;
-                    case 2: pn="windows"; break;
-                    case 3: pn="macos  "; break;
-                    default: pn="kernel "; break;
-                }
-            }
-            for (int k=0;pn[k]&&ti<30;k++) tbuf[ti++]=pn[k];
-            tbuf[ti]='\0';
-            wline(wx, wy, row++, tbuf, APP_DIM);
-            t = t->next;
-        } while (t && t != head && row < 14);
-    }
+    /* Input prompt bar at bottom */
+    int input_y = body_y + body_h - 16;
+    gfx_fill_rect(wx+2, input_y - 1, w->w-4, 15, 0x0D1A2E);
+    char prompt[TERM2_COLS + 4]; int pi = 0;
+    prompt[pi++] = '$'; prompt[pi++] = ' ';
+    for (int k = 0; s->input[k] && pi < TERM2_COLS + 2; k++) prompt[pi++] = s->input[k];
+    prompt[pi++] = '_';  /* cursor block */
+    prompt[pi]   = '\0';
+    fb_draw_str_at(wx+8, input_y+2, prompt, APP_CYAN, 0x0D1A2E);
 }
 
 int app_open_terminal(void) {
     int n = wm_count();
     int id = wm_open("Terminal", 80 + n*20, 60 + n*20, TERM2_W, TERM2_H);
     if (id < 0) return -1;
-    g_term2.win_id = id;
+    g_term2.win_id    = id;
+    g_term2.nlines    = 0;
+    g_term2.input_len = 0;
+    g_term2.input[0]  = '\0';
+    term2_append(&g_term2, "OcarinaOs Terminal  [Phase 16]");
+    term2_append(&g_term2, "Click here to focus, then type.");
+    term2_append(&g_term2, "Enter submits.  Output -> main term.");
     window_t *w = wm_get(id);
-    if (w) { w->on_draw = term2_draw; w->userdata = &g_term2; }
+    if (w) { w->on_draw = term2_draw; w->on_key = term2_key; w->userdata = &g_term2; }
     serial_puts("[App] Terminal window opened.\n");
     return id;
 }
