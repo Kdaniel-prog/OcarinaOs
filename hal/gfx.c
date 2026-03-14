@@ -291,6 +291,7 @@ void gfx_cursor_move(int x, int y) {
  * Does NOT save background (assumes compositor already blitted clean pixels).
  */
 void gfx_cursor_show(void) {
+    if (cur_visible) return;   /* already on screen — don't corrupt saved bg */
     cursor_save_bg(cur_cx, cur_cy);
     cursor_draw_shape(cur_cx, cur_cy);
     cur_visible = 1;

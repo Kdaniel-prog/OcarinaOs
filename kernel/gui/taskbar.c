@@ -39,7 +39,7 @@
 #define TB_SEP          0x1A2638   /* vertical separator                       */
 
 /* Icon states */
-#define IC_FG           0x4B5C72   /* default icon fill                        */
+#define IC_FG           0x64748B   /* default icon fill — slate-500 for visibility */
 #define IC_FG_HOV       0x94A3B8   /* hovered                                  */
 #define IC_FG_ACT       0x38BDF8   /* open-popup / connected                   */
 #define IC_BG_HOV       0x1A2638   /* hover background                         */
@@ -49,7 +49,7 @@
 
 /* Clock */
 #define CK_TIME         0x94A3B8
-#define CK_DATE         0x334155
+#define CK_DATE         0x475569
 
 /* Popup panel */
 #define POP_SHADOW      0x08111C

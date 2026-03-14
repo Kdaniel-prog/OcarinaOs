@@ -1,3 +1,4 @@
+/* kernel/sched/sched.c — round-robin scheduler (process lifecycle in process.c) */
 #include "sched.h"
 #include "../../hal/serial.h"
 #include "../../hal/per_cpu.h"

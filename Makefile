@@ -159,12 +159,14 @@ iso: $(KERNEL) userspace
 # Standard BIOS boot — BGA driver sets 1280×720, no VirtIO-GPU.
 run: iso
 	qemu-system-x86_64 \
+		-machine pc \
 		-cdrom $(ISO) \
 		-m 256M \
 		-vga std \
 		-serial stdio \
 		-no-reboot \
-		-no-shutdown
+		-no-shutdown \
+		-display sdl,grab-on-hover=on
 
 # UEFI boot with VirtIO-GPU — GPU-backed compositing.
 # Requires: OVMF firmware installed (apt install ovmf / brew install qemu).

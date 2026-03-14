@@ -14,15 +14,37 @@ static inline void outb(uint16_t port, uint8_t v) {
     __asm__ volatile ("outb %0, %1" :: "a"(v), "Nd"(port));
 }
 
-static void ps2_wait_wr(void) { while ( inb(0x64) & 0x02); }
-static void ps2_wait_rd(void) { while (!(inb(0x64) & 0x01)); }
+/* ── PS/2 controller I/O with timeouts ──────────────────────────────────── */
+#define PS2_TIMEOUT 100000
+
+static int ps2_wait_wr(void) {
+    for (int i = 0; i < PS2_TIMEOUT; i++)
+        if (!(inb(0x64) & 0x02)) return 1;
+    serial_puts("[Mouse] ps2_wait_wr timeout\n");
+    return 0;
+}
+static int ps2_wait_rd(void) {
+    for (int i = 0; i < PS2_TIMEOUT; i++)
+        if (inb(0x64) & 0x01) return 1;
+    serial_puts("[Mouse] ps2_wait_rd timeout\n");
+    return 0;
+}
+
+/* Flush any stale bytes from the output buffer */
+static void ps2_flush(void) {
+    for (int i = 0; i < 32; i++) {
+        if (!(inb(0x64) & 0x01)) break;
+        inb(0x60);
+    }
+}
 
 static void mouse_write(uint8_t d) {
     ps2_wait_wr(); outb(0x64, 0xD4);
     ps2_wait_wr(); outb(0x60, d);
 }
 static uint8_t mouse_read(void) {
-    ps2_wait_rd(); return inb(0x60);
+    if (!ps2_wait_rd()) return 0;
+    return inb(0x60);
 }
 
 /* ── 3-byte packet state ─────────────────────────────────────────────────── */
@@ -32,6 +54,7 @@ static int32_t  abs_x    = 0;
 static int32_t  abs_y    = 0;
 static uint8_t  buttons  = 0;
 static uint8_t  prev_btn = 0;
+static int      irq_count = 0;   /* debug: count IRQ12 firings */
 
 /* Original handlers */
 static void (*btn_handler) (int x, int y, uint8_t pressed) = (void*)0;
@@ -44,7 +67,14 @@ static void (*move_cb )(int x, int y, uint8_t buttons) = (void*)0;
 void mouse_irq_c(void) {
     uint8_t data = inb(0x60);
 
-    if (pkt_idx == 0 && !(data & 0x08)) return;
+    irq_count++;
+    if (irq_count == 1)
+        serial_puts("[Mouse] IRQ12 first byte received\n");
+
+    if (pkt_idx == 0 && !(data & 0x08)) {
+        /* Bit 3 always set in valid first byte — resync */
+        return;
+    }
 
     pkt[pkt_idx++] = data;
     if (pkt_idx < 3) return;
@@ -106,23 +136,41 @@ void mouse_set_move_cb(void (*fn)(int x, int y, uint8_t buttons)) {
 void mouse_init(void) {
     extern void irq12_handler(void);
 
+    /* Flush any leftover bytes from the PS/2 output buffer */
+    ps2_flush();
+
+    /* Enable auxiliary (mouse) port */
     ps2_wait_wr(); outb(0x64, 0xA8);
 
+    /* Flush again — enabling the port may produce a byte */
+    ps2_flush();
+
+    /* Read PS/2 controller config byte */
     ps2_wait_wr(); outb(0x64, 0x20);
-    ps2_wait_rd();
-    uint8_t status = inb(0x60);
-    status |=  0x02;
-    status &= ~0x20;
-    ps2_wait_wr(); outb(0x64, 0x60);
-    ps2_wait_wr(); outb(0x60, status);
+    if (ps2_wait_rd()) {
+        uint8_t status = inb(0x60);
+        status |=  0x02;   /* enable IRQ12 */
+        status &= ~0x20;   /* enable mouse clock */
+        ps2_wait_wr(); outb(0x64, 0x60);
+        ps2_wait_wr(); outb(0x60, status);
+    }
 
-    mouse_write(0xF6); mouse_read();
-    mouse_write(0xF4); mouse_read();
+    /* Set mouse defaults then enable data reporting */
+    ps2_flush();
+    mouse_write(0xF6);
+    uint8_t ack = mouse_read();
+    if (ack != 0xFA) serial_puts("[Mouse] Set Defaults: bad ACK\n");
 
+    mouse_write(0xF4);
+    ack = mouse_read();
+    if (ack != 0xFA) serial_puts("[Mouse] Enable: bad ACK\n");
+
+    /* Install IDT gate for vector 44 (IRQ12) */
     idt_set_gate(44, irq12_handler, 0x8E);
 
-    uint8_t mask = inb(0xA1);
-    outb(0xA1, mask & ~0x10);
+    /* IRQ12 is on the slave PIC — must unmask both IRQ2 (cascade) and IRQ12 */
+    outb(0x21, inb(0x21) & ~0x04);   /* unmask IRQ2 on master */
+    outb(0xA1, inb(0xA1) & ~0x10);   /* unmask IRQ12 on slave */
 
     abs_x = (int32_t)fb_get_width()  / 2;
     abs_y = (int32_t)fb_get_height() / 2;
