@@ -1,22 +1,23 @@
 /*
- * kernel/desktop/taskbar.c — OcarinaOs System Taskbar  (v2)
+ * kernel/desktop/taskbar.c — OcarinaOs System Taskbar  (v3)
  *
- * Changes from v1
+ * Changes from v2
  * ───────────────
- *   + taskbar_apply_user_config() — seeds clock + kbd badge from wizard config
- *   + taskbar_set_time()          — lightweight clock-only redraw for RTC tick
- *   + All text via psf_puts / psf_puts_c (crisp PSF2 font, no bitmap hacks)
- *   + Colour palette matches the HTML design reference exactly
- *   + Popup animations: draw immediately from the correct position (no flicker)
- *   + Volume drag handled in on_move callback
- *   + Complete keyboard input routing inside popups
+ *   + Font switched from PSF2 bitmap → font_atlas (anti-aliased TTF)
+ *     matching the wizard's font_atlas_draw_str() calls exactly
+ *   + TB_FONT_SM (12 px) for brand label, tray KBD badge, popup body
+ *   + TB_FONT_LG (14 px) for popup titles, row text
+ *   + TB_FONT_CK (16 px) for clock time display
+ *   + TB_FONT_DATE (11 px) for clock date line
+ *   + All transparent text drawn with bg=0xFF000000 so it alpha-blends
+ *     correctly over the dark taskbar background
  *
  * Tray layout (right side, left-to-right):
  *   [bell]  |  [mic] [KBD]  |  [lan] [wifi] [bt]  |  [vol]  |  [HH:MM / date]
  */
 
 #include "taskbar.h"
-#include "../../hal/psf.h"
+#include "../../hal/font_atlas.h"
 #include "../../hal/fb.h"
 #include "../../hal/gfx.h"
 #include "../../hal/serial.h"
@@ -27,76 +28,81 @@
 #include "../../hal/bluetooth.h"
 #include "../../hal/lan.h"
 #include "../../hal/sound.h"
+#include "assets/tray_icons.h"   /* pre-rasterized Material Design icon masks — include/assets/tray_icons.h */
 #include <stdint.h>
 
 /* ═══════════════════════════════════════════════════════════════════════════
- * Colour palette — deep-navy dark design
+ * Colour palette — modern frosted-glass dark design  (v3)
+ *
+ * Taskbar:  deep-space strip, pill hover/active, gradient dot
+ * Popups:   dark frosted panels, light text, sky-400 accent
  * ═══════════════════════════════════════════════════════════════════════════ */
-/* Taskbar strip */
-#define TB_BG           0x0D1117   /* near-black navy                         */
-#define TB_TOP_LINE     0x1A2335   /* 1 px top border                         */
-#define TB_BRAND        0x1E2D45   /* "OcarinaOs" label (very dim)             */
-#define TB_SEP          0x1A2638   /* vertical separator                       */
 
-/* Icon states */
-#define IC_FG           0x64748B   /* default icon fill — slate-500 for visibility */
-#define IC_FG_HOV       0x94A3B8   /* hovered                                  */
-#define IC_FG_ACT       0x38BDF8   /* open-popup / connected                   */
-#define IC_BG_HOV       0x1A2638   /* hover background                         */
-#define IC_BG_OPEN      0x0C2030   /* background when popup is open            */
-#define IC_DOT_ON       0x10B981   /* green connected dot                      */
-#define IC_DOT_OFF      0x1E2D45   /* dim disconnected dot                     */
+/* ── Taskbar strip ───────────────────────────────────────────────────────── */
+#define TB_BG           0x0A0F1A   /* deep-space black                        */
+#define TB_TOP_LINE     0x1E2D45   /* subtle 1 px top border                  */
+#define TB_BRAND        0x3D5068   /* "OcarinaOs" label — muted steel          */
+#define TB_SEP          0x182438   /* hairline separator                       */
 
-/* Clock */
-#define CK_TIME         0x94A3B8
-#define CK_DATE         0x475569
+/* ── Tray icon states ────────────────────────────────────────────────────── */
+#define IC_FG           0x5A7290   /* default icon — steel-blue               */
+#define IC_FG_HOV       0xB0C4D8   /* hovered — bright slate                  */
+#define IC_FG_ACT       0x38BDF8   /* active/connected — sky-400              */
+#define IC_BG_HOV       0x1A2840   /* hover pill — navy                       */
+#define IC_BG_OPEN      0x0C2236   /* open popup — deeper navy                */
+#define IC_DOT_ON       0x34D399   /* emerald-400 — connected                 */
+#define IC_DOT_OFF      0x1A2638   /* dim — not connected                     */
+#define IC_DOT_RING     0x0A0F1A   /* ring colour matches taskbar bg           */
 
-/* Popup panel */
-#define POP_SHADOW      0x08111C
-#define POP_BG          0xF8FAFC
-#define POP_BDR         0xE2E8F0
-#define POP_HDR_BG      0xF1F5F9
-#define POP_HDR_TXT     0x0F172A
-#define POP_HDR_ACCENT  0x0EA5E9   /* left accent bar                         */
+/* ── Clock ──────────────────────────────────────────────────────────────── */
+#define CK_TIME         0xCDD6E0   /* HH:MM — cool white                      */
+#define CK_DATE         0x4A6278   /* date — muted steel                      */
+
+/* ── Popup panel (light, matches HTML reference) ─────────────────────────── */
+#define POP_SHADOW      0x00000026 /* not renderable — use offset rect         */
+#define POP_BG          0xF8FAFC   /* --panel / white                          */
+#define POP_BG2         0xF1F5F9   /* --input-bg / header band                 */
+#define POP_BDR         0xE2E8F0   /* --bdr                                    */
+#define POP_HDR_TXT     0x0F172A   /* --t1                                     */
 #define POP_SEP         0xE2E8F0
-#define POP_TXT         0x1E293B
-#define POP_TXT_DIM     0x64748B
-#define POP_TXT_HINT    0x94A3B8
+#define POP_TXT         0x0F172A   /* --t1                                     */
+#define POP_TXT_DIM     0x475569   /* --t2                                     */
+#define POP_TXT_HINT    0x94A3B8   /* --t3                                     */
 
-/* Popup rows */
-#define POP_ROW_HOV     0xEFF6FF
-#define POP_ROW_SEL     0xE0F2FE
-#define POP_ROW_SEL_L   0x0EA5E9   /* left accent on selected row             */
+/* ── Popup rows ─────────────────────────────────────────────────────────── */
+#define POP_ROW_HOV     0xF8FAFC
+#define POP_ROW_SEL     0xEFF8FF   /* subtle sky tint for selected row         */
+#define POP_ROW_SEL_L   0x0EA5E9   /* left accent / selected text colour       */
 
-/* Popup buttons */
-#define POP_BTN_P       0x0EA5E9
-#define POP_BTN_P_H     0x0284C7
+/* ── Popup buttons ───────────────────────────────────────────────────────── */
+#define POP_BTN_P       0x0EA5E9   /* sky-500 primary                          */
+#define POP_BTN_P_H     0x0284C7   /* sky-600 hovered                          */
 #define POP_BTN_P_FG    0xFFFFFF
-#define POP_BTN_S_BG    0xF1F5F9
+#define POP_BTN_S_BG    0xF8FAFC
 #define POP_BTN_S_BDR   0xE2E8F0
 #define POP_BTN_S_FG    0x475569
 
-/* Popup input */
+/* ── Popup inputs ────────────────────────────────────────────────────────── */
 #define POP_INP_BG      0xFFFFFF
 #define POP_INP_BDR     0xCBD5E1
 #define POP_INP_FOC     0x0EA5E9
 #define POP_INP_GLOW    0xBAE6FD
 
-/* Status colours */
-#define COL_OK          0x10B981
-#define COL_OK_BG       0xD1FAE5
-#define COL_OK_DK       0x065F46
-#define COL_ERR         0xF43F5E
-#define COL_BLUE        0x2563EB
-#define COL_BLUE_BG     0xEFF6FF
+/* ── Status colours ─────────────────────────────────────────────────────── */
+#define COL_OK          0x10B981   /* emerald-500                              */
+#define COL_OK_BG       0xD1FAE5   /* emerald-100                              */
+#define COL_OK_DK       0x065F46   /* emerald-900                              */
+#define COL_ERR         0xF43F5E   /* rose-500                                 */
+#define COL_BLUE        0x6366F1   /* indigo-500 (BT paired icon)              */
+#define COL_BLUE_BG     0xEEF2FF   /* indigo-50                                */
 
-/* Wi-Fi signal bars */
+/* ── Wi-Fi signal bars ───────────────────────────────────────────────────── */
 #define SIG_ON          0x0EA5E9
-#define SIG_OFF         0xDDE0E8
+#define SIG_OFF         0xCBD5E1
 
-/* Volume bar */
+/* ── Volume bar ─────────────────────────────────────────────────────────── */
 #define VOL_FILL        0x0EA5E9
-#define VOL_EMPTY       0xDDE0E8
+#define VOL_EMPTY       0xE2E8F0
 #define VOL_MUTE_FG     0xF43F5E
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -107,7 +113,7 @@
 #define IC_R         8    /* hover rect corner radius */
 #define DOT_R        3    /* status dot radius */
 #define SEP_H       22    /* separator height */
-#define CLOCK_W     80    /* clock block width */
+#define CLOCK_W     96    /* clock block width — fits 16px HH:MM + 11px date */
 
 #define POP_R       14    /* popup panel corner radius */
 #define POP_W      320    /* standard popup width */
@@ -141,110 +147,119 @@ static void tb_itoa(int v,char *b){
 }
 static void tb_itoa2(int v,char *b){b[0]='0'+(v/10)%10;b[1]='0'+v%10;b[2]=0;}
 
-/* PSF wrappers */
-static void ts (int x,int y,const char *s,uint32_t fg,uint32_t bg){ psf_puts(x,y,s,fg,bg,1); }
-/* Centre-align: compute x manually — avoids psf_puts_c RTL rendering bug */
-static void tsc(int cx,int y,const char *s,uint32_t fg,uint32_t bg){
-    int x = cx - psf_str_w(s,1)/2;
-    psf_puts(x,y,s,fg,bg,1);
+/* ── Font sizes used by the taskbar ────────────────────────────────────── */
+#define TB_FONT_SM    12   /* brand label, kbd badge, popup body text        */
+#define TB_FONT_MD    13   /* popup titles, row names, button labels         */
+#define TB_FONT_LG    14   /* popup header title, section labels             */
+#define TB_FONT_CK    16   /* clock HH:MM                                    */
+#define TB_FONT_DATE  11   /* clock date line                                */
+
+/* ── font_atlas wrappers ────────────────────────────────────────────────── */
+/* ts/tsc/tsw/tgh use TB_FONT_MD as the default "body" size throughout
+ * popup content — same role as psf_puts(scale=1) had before.              */
+
+/* Draw string at (x,y), opaque bg */
+static void ts(int x,int y,const char *s,uint32_t fg,uint32_t bg){
+    font_atlas_draw_str(x,y,s,fg,bg,TB_FONT_MD);
 }
-static int  tsw(const char *s){ return psf_str_w(s,1); }
-static int  tgh(void){ return psf_glyph_h(1); }
+/* Draw string with transparent bg — blends over whatever is there */
+static void ts_t(int x,int y,const char *s,uint32_t fg)
+    __attribute__((unused));
+static void ts_t(int x,int y,const char *s,uint32_t fg){
+    font_atlas_draw_str(x,y,s,fg,0xFF000000u,TB_FONT_MD);
+}
+/* Centre-align: x is the centre pixel */
+static void tsc(int cx,int y,const char *s,uint32_t fg,uint32_t bg){
+    int x = cx - font_atlas_str_w(s,TB_FONT_MD)/2;
+    font_atlas_draw_str(x,y,s,fg,bg,TB_FONT_MD);
+}
+/* String pixel width at body size */
+static int tsw(const char *s){ return font_atlas_str_w(s,TB_FONT_MD); }
+/* Glyph height at body size */
+static int tgh(void){ return font_atlas_glyph_h(TB_FONT_MD); }
 
 /* ═══════════════════════════════════════════════════════════════════════════
- * Pixel-art tray icons  (18×18 bounding box centred at cx,cy)
+ * Tray icon atlas — pre-rasterized Material Design SVG paths
+ *
+ * Each icon is a TRAY_ICON_SIZE×TRAY_ICON_SIZE uint8_t alpha mask baked
+ * from the exact SVG paths used in the HTML reference.
+ * tray_icon_draw() blits a mask onto the framebuffer with per-pixel alpha
+ * blend identical to font_atlas_draw_str().
  * ═══════════════════════════════════════════════════════════════════════════ */
-static void ip(int x,int y,int w,int h,uint32_t c){ gfx_fill_rect(x,y,w,h,c); }
-static void ie(int x,int y,int rx,int ry,uint32_t c){ gfx_fill_ellipse(x,y,rx,ry,c); }
 
-/* Bell */
-static void icon_bell(int cx,int cy,uint32_t c){
-    int x=cx-9,y=cy-9;
-    ip(x+5,y+1,8,1,c);ip(x+3,y+2,12,1,c);ip(x+2,y+3,14,1,c);ip(x+1,y+4,16,1,c);
-    ip(x+1,y+5,2,6,c);ip(x+15,y+5,2,6,c);
-    ip(x+1,y+11,16,2,c);
-    ip(x+7,y+13,4,1,c);
-    ie(cx,cy+6,3,3,c);
-}
+/*
+ * tray_icon_draw — blit a TRAY_ICON_SIZE×TRAY_ICON_SIZE alpha mask at (x,y).
+ * fg  = icon colour  (0xRRGGBB)
+ * bg  = background   (0xRRGGBB, or 0xFF000000 for transparent/blend-over-fb)
+ */
+static void tray_icon_draw(int x, int y,
+                            const uint8_t *mask,
+                            uint32_t fg, uint32_t bg)
+{
+    int sw = (int)fb_get_width();
+    int sh = (int)fb_get_height();
+    if(!mask || sw==0 || sh==0) return;
 
-/* Microphone */
-static void icon_mic(int cx,int cy,uint32_t c){
-    int x=cx-9,y=cy-9;
-    gfx_fill_rect_rounded(x+4,y,10,12,4,c);
-    ip(x+7,y+12,4,3,c);
-    ip(x+1,y+12,16,2,c);ip(x+2,y+14,14,1,c);ip(x+3,y+15,12,1,c);
-    ip(x+5,y+16,8,2,c);
-}
+    uint32_t *fb = (uint32_t *)fb_get_base();
+    int pitch    = sw;
+    int transp   = (bg == 0xFF000000u);
 
-/* LAN / antenna arcs */
-static void icon_lan(int cx,int cy,uint32_t c){
-    int bx=cx,by=cy+4;
-    for(int dx=-7;dx<=7;dx++){int dy2=49-dx*dx,dy=0;while((dy+1)*(dy+1)<=dy2)dy++;if(dy>0)ip(bx+dx,by-dy,1,2,c);}
-    for(int dx=-4;dx<=4;dx++){int dy2=16-dx*dx,dy=0;while((dy+1)*(dy+1)<=dy2)dy++;if(dy>0)ip(bx+dx,by-dy,1,2,c);}
-    for(int dx=-2;dx<=2;dx++){int dy2=4 -dx*dx,dy=0;while((dy+1)*(dy+1)<=dy2)dy++;if(dy>0)ip(bx+dx,by-dy,1,2,c);}
-    ie(bx,by,3,3,c);
-}
+    int fg_r=(int)((fg>>16)&0xFF), fg_g=(int)((fg>>8)&0xFF), fg_b=(int)(fg&0xFF);
+    int bg_r=(int)((bg>>16)&0xFF), bg_g=(int)((bg>>8)&0xFF), bg_b=(int)(bg&0xFF);
 
-/* Wi-Fi (strength 0-4) */
-static void icon_wifi(int cx,int cy,int strength,uint32_t con,uint32_t coff){
-    int bx=cx,by=cy+5;
-    static const int r[4]={3,6,9,12};
-    for(int i=0;i<4;i++){
-        uint32_t col=(i<strength)?con:coff;
-        int ri=r[i];
-        for(int dx=-ri;dx<=ri;dx++){
-            int dy2=ri*ri-dx*dx,dy=0;
-            while((dy+1)*(dy+1)<=dy2)dy++;
-            if(dy>0&&by-dy>=cy-9) ip(bx+dx,by-dy,1,2,col);
+    for(int row=0; row<TRAY_ICON_SIZE; row++){
+        int py = y + row;
+        if((unsigned)py >= (unsigned)sh) continue;
+        for(int col=0; col<TRAY_ICON_SIZE; col++){
+            int px = x + col;
+            if((unsigned)px >= (unsigned)sw) continue;
+            uint32_t a = mask[row*TRAY_ICON_SIZE + col];
+            if(a == 0){
+                if(!transp) fb[py*pitch+px] = bg;
+                continue;
+            }
+            if(a >= 254){ fb[py*pitch+px] = fg; continue; }
+            int dr,dg2,db2;
+            if(transp){
+                uint32_t dst=fb[py*pitch+px];
+                dr=(int)((dst>>16)&0xFF); dg2=(int)((dst>>8)&0xFF); db2=(int)(dst&0xFF);
+            } else { dr=bg_r; dg2=bg_g; db2=bg_b; }
+            fb[py*pitch+px]=(uint32_t)(
+                ((fg_r*(int)a + dr *(255-(int)a))>>8)<<16 |
+                ((fg_g*(int)a + dg2*(255-(int)a))>>8)<<8  |
+                ((fg_b*(int)a + db2*(255-(int)a))>>8));
         }
     }
-    ie(bx,by,3,3,con);
 }
 
-/* Bluetooth rune */
-static void icon_bt(int cx,int cy,uint32_t c){
-    int x=cx-4,y=cy-8;
-    ip(x+4,y,2,16,c);
-    ip(x+4,y,8,1,c);ip(x+5,y+1,7,1,c);ip(x+6,y+2,6,1,c);ip(x+7,y+3,5,1,c);
-    ip(x+4,y+7,8,1,c);ip(x+4,y+8,8,1,c);
-    ip(x+5,y+9,7,1,c);ip(x+6,y+10,6,1,c);ip(x+7,y+11,5,1,c);
-    ip(x+4,y+15,8,1,c);ip(x+5,y+14,7,1,c);
-    ip(x+4,y+4,6,1,c);ip(x+3,y+3,1,1,c);
-    ip(x+4,y+12,6,1,c);ip(x+3,y+13,1,1,c);
+/* Convenience: draw icon centred at (cx,cy) with transparent bg */
+static void icon_at(int cx, int cy, const uint8_t *mask, uint32_t fg){
+    tray_icon_draw(cx - TRAY_ICON_SIZE/2,
+                   cy - TRAY_ICON_SIZE/2,
+                   mask, fg, 0xFF000000u);
 }
 
-/* Volume speaker */
-static void icon_vol(int cx,int cy,int level,uint32_t c){
-    int x=cx-9,y=cy-8;
-    ip(x+1,y+5,4,6,c);
-    for(int i=0;i<5;i++){ip(x+4+i,y+4-i,1,1,c);ip(x+4+i,y+11+i,1,1,c);}
-    ip(x+5,y+5,2,6,c);
-    if(level==0){
-        ip(x+11,y+4,2,2,c);ip(x+14,y+4,2,2,c);
-        ip(x+12,y+6,2,2,c);ip(x+13,y+8,2,2,c);
-        ip(x+11,y+10,2,2,c);ip(x+14,y+10,2,2,c);
-    }
-    if(level>=1){ip(x+10,y+5,1,6,c);ip(x+11,y+4,1,8,c);}
-    if(level>=2){ip(x+13,y+3,1,10,c);ip(x+14,y+2,1,12,c);}
-    if(level>=3){ip(x+16,y+1,1,14,c);ip(x+17,y,1,16,c);}
-}
+/* ie/ip: primitive helpers used in popup draw functions */
+static void ie(int x,int y,int rx,int ry,uint32_t c){ gfx_fill_ellipse(x,y,rx,ry,c); }
+static void ip(int x,int y,int w, int h, uint32_t c){ gfx_fill_rect(x,y,w,h,c); }
 
-/* Lock icon (used in Wi-Fi popup) */
+/* Lock icon (Wi-Fi popup) */
 static void draw_lock(int x,int y,uint32_t c){
-    ip(x+2,y,6,1,c);ip(x+1,y+1,8,1,c);
-    ip(x,y+2,2,4,c);ip(x+8,y+2,2,4,c);
-    ip(x,y+6,10,7,c);
-    ie(x+5,y+9,2,2,0xFFFFFF);ip(x+4,y+10,3,3,0xFFFFFF);
+    gfx_fill_rect(x+2,y,  6,1,c); gfx_fill_rect(x+1,y+1,8,1,c);
+    gfx_fill_rect(x,  y+2,2,4,c); gfx_fill_rect(x+8,y+2,2,4,c);
+    gfx_fill_rect(x,  y+6,10,7,c);
+    gfx_fill_ellipse(x+5,y+9,2,2,0x0E1825); gfx_fill_rect(x+4,y+10,3,3,0x0E1825);
 }
 
-/* Signal strength bars (Wi-Fi popup) */
+/* Signal strength bars (Wi-Fi popup rows) */
 static void draw_sig_bars(int ox,int oy,int strength){
     static const int bh[4]={4,7,11,15};
     for(int i=0;i<4;i++){
         uint32_t c=(i<strength)?SIG_ON:SIG_OFF;
-        ip(ox+i*5,oy+(15-bh[i]),3,bh[i],c);
+        gfx_fill_rect(ox+i*5,oy+(15-bh[i]),3,bh[i],c);
     }
 }
+
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * Tray icon state
@@ -302,6 +317,18 @@ static int g_vdrag=0;
 static int g_ch=12, g_cm=0, g_cd=14, g_cmo=3, g_cy=2026;
 
 /* ═══════════════════════════════════════════════════════════════════════════
+ * Repaint callback — registered by the wizard/desktop so the taskbar can
+ * restore the area underneath a popup when it closes or resizes.
+ *
+ * Signature: void cb(int x, int y, int w, int h)
+ * Called with the bounding rect (with a small margin) that was covered by
+ * the popup.  The callback should redraw whatever lives in that region
+ * (wizard page, desktop wallpaper, etc.).
+ * ═══════════════════════════════════════════════════════════════════════════ */
+typedef void (*tb_repaint_fn)(int x, int y, int w, int h);
+static tb_repaint_fn g_repaint_cb = 0;
+
+/* ═══════════════════════════════════════════════════════════════════════════
  * Layout icon positions
  * ═══════════════════════════════════════════════════════════════════════════ */
 static void layout_icons(void){
@@ -356,85 +383,106 @@ static void draw_tray_icon(int id){
     int cy = r->y + r->h/2 - 1;
 
     switch(id){
-    case TRAY_NOTIF: icon_bell(cx,cy,fg); break;
-    case TRAY_MIC:   icon_mic(cx,cy,fg);  break;
+    case TRAY_NOTIF: icon_at(cx,cy,icon_bell,fg); break;
+    case TRAY_MIC:   icon_at(cx,cy,icon_mic, fg); break;
     case TRAY_KBD: {
         const char *lid = kbd_active_layout ? kbd_active_layout->id : "us";
         char buf[4];
         buf[0] = lid[0] & ~0x20;
         buf[1] = lid[1] ? (lid[1] & ~0x20) : 0;
         buf[2] = 0;
-        int tw = tsw(buf);
-        ts(cx-tw/2, cy-tgh()/2, buf, fg, bg);
-        return; /* no dot for kbd */
+        int tw = font_atlas_str_w(buf, TB_FONT_SM);
+        int th = font_atlas_glyph_h(TB_FONT_SM);
+        font_atlas_draw_str(cx-tw/2, cy-th/2, buf, fg, 0xFF000000u, TB_FONT_SM);
+        return; /* no status dot for kbd */
     }
-    case TRAY_LAN:  icon_lan(cx,cy,fg); break;
+    case TRAY_LAN:  icon_at(cx,cy,icon_lan,fg); break;
     case TRAY_WIFI: {
-        int s = (wifi_status()==WIFI_CONNECTED)?4:0;
-        icon_wifi(cx,cy,s,fg,IC_DOT_OFF);
+        /* Use full icon when connected, dim (draw with IC_DOT_OFF colour) when not */
+        int connected = (wifi_status()==WIFI_CONNECTED);
+        icon_at(cx,cy,icon_wifi, connected ? fg : IC_DOT_OFF);
         break;
     }
-    case TRAY_BT:   icon_bt(cx,cy,fg); break;
+    case TRAY_BT:   icon_at(cx,cy,icon_bt, fg); break;
     case TRAY_VOL: {
         int lv = g_muted?0 : g_vol>60?3 : g_vol>20?2 : g_vol>0?1 : 0;
-        icon_vol(cx,cy,lv,fg);
+        const uint8_t *vmask = (lv==0) ? icon_vol_mute :
+                               (lv<=1) ? icon_vol_low  : icon_vol_high;
+        icon_at(cx,cy,vmask,fg);
         break;
     }
     default: break;
     }
 
-    /* Status dot */
-    int dx = r->x + r->w - 9;
-    int dy = r->y + r->h - 9;
+    /* Status dot — emerald with contrasting ring punched through bg */
+    int ddx = r->x + r->w - 8;
+    int ddy = r->y + r->h - 8;
     uint32_t dot = g_icons[id].connected ? IC_DOT_ON : IC_DOT_OFF;
-    ie(dx,dy,DOT_R,DOT_R,dot);
-    gfx_draw_ellipse(dx,dy,DOT_R+1,DOT_R+1,TB_BG);
+    ie(ddx, ddy, DOT_R+2, DOT_R+2, IC_DOT_RING);   /* ring = taskbar bg */
+    ie(ddx, ddy, DOT_R,   DOT_R,   dot);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * Taskbar base strip + clock
  * ═══════════════════════════════════════════════════════════════════════════ */
 static void draw_taskbar_base(void){
+    /* Base fill */
     gfx_fill_rect(0, TB_Y, g_sw, TASKBAR_H, TB_BG);
-    gfx_fill_rect(0, TB_Y, g_sw, 1, TB_TOP_LINE);
-    ts(14, TB_Y+(TASKBAR_H-tgh())/2, "OcarinaOs", TB_BRAND, TB_BG);
 
-    int shy = TB_Y + (TASKBAR_H-SEP_H)/2;
-    /* before bell */
+    /* Top border: 2 px — first pixel slightly lighter for depth illusion */
+    gfx_fill_rect(0, TB_Y,   g_sw, 1, 0x243348);
+    gfx_fill_rect(0, TB_Y+1, g_sw, 1, TB_TOP_LINE);
+
+    /* Brand: small sky-400 accent square + label in 12px */
+    int bfh = font_atlas_glyph_h(TB_FONT_SM);
+    int bly = TB_Y + (TASKBAR_H - bfh) / 2;
+    gfx_fill_rect_rounded(12, bly - 1, 6, bfh + 2, 2, 0x0284C7);
+    font_atlas_draw_str(22, bly, "OcarinaOs", TB_BRAND, TB_BG, TB_FONT_SM);
+
+    /* Hairline separators — 1 px, very dim */
+    int shy = TB_Y + (TASKBAR_H - SEP_H) / 2;
     gfx_fill_rect(g_icons[TRAY_NOTIF].rect.x - 7, shy, 1, SEP_H, TB_SEP);
-    /* between kbd and lan */
-    int smid = (g_icons[TRAY_KBD].rect.x + IC_W + g_icons[TRAY_LAN].rect.x)/2;
+    int smid = (g_icons[TRAY_KBD].rect.x + IC_W + g_icons[TRAY_LAN].rect.x) / 2;
     gfx_fill_rect(smid, shy, 1, SEP_H, TB_SEP);
-    /* between bt and vol */
     gfx_fill_rect(g_icons[TRAY_VOL].rect.x - 5, shy, 1, SEP_H, TB_SEP);
-    /* before clock */
     gfx_fill_rect(g_sw - CLOCK_W - 5, shy, 1, SEP_H, TB_SEP);
 }
 
 static void draw_clock(void){
     int cx = g_sw - CLOCK_W/2;
 
-    /* Erase */
+    /* Erase clock region */
     gfx_fill_rect(g_sw - CLOCK_W, TB_Y, CLOCK_W, TASKBAR_H, TB_BG);
 
-    /* Time  HH:MM  (scale 2) — manual centre to avoid psf_puts_c RTL bug */
+    /* ── HH:MM in TB_FONT_CK (16px) — large, bright ─────────────────── */
     char tbuf[6];
     tb_itoa2(g_ch,tbuf); tbuf[2]=':'; tb_itoa2(g_cm,tbuf+3); tbuf[5]=0;
     {
-        int tx = cx - psf_str_w(tbuf,2)/2;
-        psf_puts(tx, TB_Y + 4, tbuf, CK_TIME, TB_BG, 2);
+        int tw = font_atlas_str_w(tbuf, TB_FONT_CK);
+        int th = font_atlas_glyph_h(TB_FONT_CK);
+        int tx = cx - tw/2;
+        int ty = TB_Y + (TASKBAR_H/2 - th)/2;   /* upper half of bar */
+        font_atlas_draw_str(tx, ty, tbuf, CK_TIME, TB_BG, TB_FONT_CK);
     }
 
-    /* Date  DD.MM.YYYY  (scale 1) */
+    /* ── DD.MM.YYYY in TB_FONT_DATE (11px) — dim, below time ────────── */
     char dbuf[12];
-    char dy[4], dm[4], dY[8];
-    tb_itoa2(g_cd,dy); tb_itoa2(g_cmo,dm); tb_itoa(g_cy,dY);
+    char dy2[4], dm2[4], dY2[8];
+    tb_itoa2(g_cd,dy2); tb_itoa2(g_cmo,dm2); tb_itoa(g_cy,dY2);
     int i=0;
-    for(int k=0;dy[k];k++){ dbuf[i++]=dy[k]; } dbuf[i++]='.';
-    for(int k=0;dm[k];k++){ dbuf[i++]=dm[k]; } dbuf[i++]='.';
-    for(int k=0;dY[k];k++){ dbuf[i++]=dY[k]; } dbuf[i]=0;
-    int dw = tsw(dbuf);
-    ts(cx-dw/2, TB_Y+TASKBAR_H-tgh()-5, dbuf, CK_DATE, TB_BG);
+    for(int k=0;dy2[k];k++) dbuf[i++]=dy2[k];
+    dbuf[i++]='.';
+    for(int k=0;dm2[k];k++) dbuf[i++]=dm2[k];
+    dbuf[i++]='.';
+    for(int k=0;dY2[k];k++) dbuf[i++]=dY2[k];
+    dbuf[i]=0;
+    {
+        int dw = font_atlas_str_w(dbuf, TB_FONT_DATE);
+        int dh = font_atlas_glyph_h(TB_FONT_DATE);
+        int dx = cx - dw/2;
+        int dy = TB_Y + TASKBAR_H/2 + (TASKBAR_H/2 - dh)/2;  /* lower half */
+        font_atlas_draw_str(dx, dy, dbuf, CK_DATE, TB_BG, TB_FONT_DATE);
+    }
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -451,24 +499,44 @@ static void popup_open_rect(int icon_id, int pw, int ph){
 
 static void popup_shell(const char *title){
     int x=g_prect.x,y=g_prect.y,w=g_prect.w,h=g_prect.h;
-    /* Shadow */
-    gfx_fill_rect_rounded(x+3,y+3,w,h,POP_R,POP_SHADOW);
-    /* Panel */
+    /* Soft shadow — two offset rects */
+    gfx_fill_rect_rounded(x+3,y+5,w,h,POP_R,0xD0D8E4);
+    gfx_fill_rect_rounded(x+1,y+2,w,h,POP_R,0xE2E8F0);
+    /* Panel body */
     gfx_fill_rect_rounded(x,y,w,h,POP_R,POP_BG);
     gfx_draw_rect_rounded(x,y,w,h,POP_R,POP_BDR);
     /* Header band */
-    gfx_fill_rect(x+1,y+1,w-2,POP_HDR_H-1,POP_HDR_BG);
-    /* Accent left bar */
-    gfx_fill_rect(x,y,3,POP_HDR_H,POP_HDR_ACCENT);
-    /* Title */
-    ts(x+14, y+(POP_HDR_H-tgh())/2, title, POP_HDR_TXT, POP_HDR_BG);
-    /* Header bottom divider */
+    gfx_fill_rect(x+1,y+1,w-2,POP_HDR_H-1,POP_BG2);
+    /* Accent left bar — sky-400, matches HTML .pop-hd-icon bg */
+    gfx_fill_rect_rounded(x,y,3,POP_HDR_H,2,0x0EA5E9);
+    /* Header icon area — small rounded square like HTML .pop-hd-icon */
+    int ico_x=x+10, ico_y=y+(POP_HDR_H-22)/2;
+    gfx_fill_rect_rounded(ico_x,ico_y,22,22,6,0xE0F2FE);  /* sky-100 */
+    gfx_draw_rect_rounded(ico_x,ico_y,22,22,6,0xBAE6FD);  /* sky-200 */
+    /* Header bottom separator */
     gfx_fill_rect(x,y+POP_HDR_H,w,1,POP_SEP);
-    /* Close button */
+    /* Title */
+    {
+        int th=font_atlas_glyph_h(TB_FONT_LG);
+        font_atlas_draw_str(x+38, y+(POP_HDR_H-th)/2,
+                            title, POP_HDR_TXT, POP_BG2, TB_FONT_LG);
+    }
+    /* Close button — matches HTML .pop-close */
     int cbx=x+w-POP_CLOSE-8, cby=y+(POP_HDR_H-POP_CLOSE)/2;
-    gfx_fill_rect_rounded(cbx,cby,POP_CLOSE,POP_CLOSE,6,POP_BTN_S_BG);
-    gfx_draw_rect_rounded(cbx,cby,POP_CLOSE,POP_CLOSE,6,POP_BDR);
-    tsc(cbx+POP_CLOSE/2, cby+(POP_CLOSE-tgh())/2, "x", POP_TXT_DIM, POP_BTN_S_BG);
+    gfx_fill_rect_rounded(cbx,cby,POP_CLOSE,POP_CLOSE,POP_CLOSE/2,POP_BDR);
+    {
+        int th=font_atlas_glyph_h(TB_FONT_SM);
+        int tw=font_atlas_str_w("x",TB_FONT_SM);
+        font_atlas_draw_str(cbx+(POP_CLOSE-tw)/2,cby+(POP_CLOSE-th)/2,
+                            "x",POP_TXT_DIM,POP_BDR,TB_FONT_SM);
+    }
+}
+
+/* Draw the popup header icon using an atlas mask — call after popup_shell */
+static void popup_header_icon(const uint8_t *mask){
+    int ico_x=g_prect.x+10, ico_y=g_prect.y+(POP_HDR_H-22)/2;
+    /* Centre the 20×20 icon inside the 22×22 square */
+    icon_at(ico_x+11, ico_y+11, mask, 0x0EA5E9);
 }
 
 static void psep(int y){ gfx_fill_rect(g_prect.x,y,g_prect.w,1,POP_SEP); }
@@ -506,12 +574,15 @@ static void pop_input_feed(char *buf,int *len,int max,int c){
     else if(c>=0x20&&c<0x7F&&*len<max-1){buf[(*len)++]=(char)c;buf[*len]=0;}
 }
 
-static void pbadge(int x,int y,const char *txt,uint32_t bg,uint32_t fg){
-    int bw=tsw(txt)+10, bh=tgh()+6;
-    gfx_fill_rect_rounded(x,y,bw,bh,4,bg);
-    ts(x+5,y+3,txt,fg,bg);
+static void pgradbtn(int x, int y, int w, int h, const char *txt); /* forward decl */
+
+static void pbadge(int x, int y, const char *txt, uint32_t bg, uint32_t fg) {
+    int bw = tsw(txt) + 10, bh = tgh() + 6;
+    gfx_fill_rect_rounded(x, y, bw, bh, 4, bg);
+    ts(x + 5, y + 3, txt, fg, bg);
 }
 
+static void prow_bg(int y,int h,int sel) __attribute__((unused));
 static void prow_bg(int y,int h,int sel){
     int x=g_prect.x+1, w=g_prect.w-2;
     gfx_fill_rect(x,y,w,h, sel?POP_ROW_SEL:POP_BG);
@@ -522,11 +593,18 @@ static void prow_bg(int y,int h,int sel){
  * POPUP: Notifications
  * ═══════════════════════════════════════════════════════════════════════════ */
 static void draw_popup_notif(void){
-    popup_open_rect(TRAY_NOTIF, POP_W, POP_HDR_H+80);
+    popup_open_rect(TRAY_NOTIF, POP_W, POP_HDR_H+90);
     popup_shell("Notifications");
-    int cy=g_prect.y+POP_HDR_H+22;
+    popup_header_icon(icon_bell);
+    int cy=g_prect.y+POP_HDR_H+32;
+    /* Empty state */
     tsc(g_prect.x+POP_W/2, cy, "No new notifications.", POP_TXT_HINT, POP_BG);
-    ts(g_prect.x+POP_PAD, cy+tgh()+8, "OcarinaOs started successfully.", POP_TXT_DIM, POP_BG);
+    {
+        int tw=font_atlas_str_w("OcarinaOs started successfully.",TB_FONT_SM);
+        font_atlas_draw_str(g_prect.x+(POP_W-tw)/2, cy+tgh()+10,
+                            "OcarinaOs started successfully.",
+                            POP_TXT_HINT, POP_BG, TB_FONT_SM);
+    }
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -546,80 +624,140 @@ static int wpop_h(void){
 static void draw_popup_wifi(void){
     popup_open_rect(TRAY_WIFI, POP_W, wpop_h());
     popup_shell("Wi-Fi Networks");
+    popup_header_icon(icon_wifi);
     int px=g_prect.x, ry=g_prect.y+POP_HDR_H+8;
 
     if(g_wcnt==0){
-        ts(px+POP_PAD,ry+10,"No networks found.",POP_TXT_HINT,POP_BG);
+        int th=font_atlas_glyph_h(TB_FONT_MD);
+        font_atlas_draw_str(px+POP_PAD, ry+14,
+                            "No networks found.", POP_TXT_HINT, POP_BG, TB_FONT_MD);
         goto draw_buttons;
     }
 
     for(int i=0;i<g_wcnt;i++){
         int sel=(i==g_wsel);
-        prow_bg(ry,WR_H,sel);
+        /* Row background — rounded pill on selected, plain on rest */
+        if(sel){
+            gfx_fill_rect_rounded(px+4,ry+2,POP_W-8,WR_H-4,8,POP_ROW_SEL);
+        } else {
+            gfx_fill_rect(px+1,ry,POP_W-2,WR_H,POP_BG);
+        }
+        /* Signal bars */
         draw_sig_bars(px+POP_PAD, ry+(WR_H-15)/2, g_wnets[i].signal);
+        /* SSID */
         int nx=px+POP_PAD+26;
-        ts(nx, ry+(WR_H-tgh())/2, g_wnets[i].ssid, sel?POP_ROW_SEL_L:POP_TXT, sel?POP_ROW_SEL:POP_BG);
+        uint32_t nc=sel?POP_ROW_SEL_L:POP_TXT;
+        uint32_t nb=sel?POP_ROW_SEL:POP_BG;
+        ts(nx, ry+(WR_H-tgh())/2, g_wnets[i].ssid, nc, nb);
+        /* Connected badge */
         if(g_wconn_ok&&sel&&wifi_status()==WIFI_CONNECTED)
-            pbadge(px+POP_W-70, ry+(WR_H-tgh()-6)/2,"connected",COL_OK_BG,COL_OK_DK);
+            pbadge(px+POP_W-76, ry+(WR_H-tgh()-6)/2, "connected", COL_OK_BG, COL_OK_DK);
+        /* Lock / open badge */
         if(g_wnets[i].secured)
-            draw_lock(px+POP_W-22, ry+(WR_H-13)/2, sel?POP_ROW_SEL_L:POP_TXT_HINT);
+            draw_lock(px+POP_W-20, ry+(WR_H-13)/2, POP_TXT_HINT);
         else
-            pbadge(px+POP_W-48, ry+(WR_H-tgh()-6)/2,"open",POP_HDR_BG,POP_TXT_DIM);
-        gfx_fill_rect(px+2,ry+WR_H-1,POP_W-4,1,POP_SEP);
+            pbadge(px+POP_W-50, ry+(WR_H-tgh()-6)/2, "open", POP_BG2, POP_TXT_HINT);
+        /* Row divider */
+        if(i<g_wcnt-1)
+            gfx_fill_rect(px+POP_PAD,ry+WR_H-1,POP_W-POP_PAD*2,1,POP_SEP);
         ry+=WR_H;
     }
 
+    /* Password field */
     if(g_wsel>=0&&g_wnets[g_wsel].secured){
         ry+=8;
+        /* Password area card — matches HTML .pw-area */
+        int pw_h=tgh()+4+WPW_H+20;
+        gfx_fill_rect_rounded(px+POP_PAD,ry,POP_W-POP_PAD*2,pw_h,8,POP_BG2);
+        gfx_draw_rect_rounded(px+POP_PAD,ry,POP_W-POP_PAD*2,pw_h,8,POP_BDR);
         char lbl[80]; tb_scopy(lbl,"Password — ",11);
         int ll=tb_slen(lbl); tb_scopy(lbl+ll,g_wnets[g_wsel].ssid,64);
-        ts(px+POP_PAD,ry,lbl,POP_TXT_DIM,POP_BG); ry+=tgh()+4;
-        pinput(px+POP_PAD,ry,POP_W-POP_PAD*2,WPW_H,g_wpw,"Wi-Fi password",g_wpw_foc,1);
+        font_atlas_draw_str(px+POP_PAD+10, ry+8, lbl,
+                            POP_TXT_DIM, POP_BG2, TB_FONT_SM);
+        ry+=tgh()+14;
+        pinput(px+POP_PAD+10,ry,POP_W-POP_PAD*2-20,WPW_H,
+               g_wpw,"Wi-Fi password",g_wpw_foc,1);
         ry+=WPW_H+10;
     } else ry+=10;
 
-    if(g_wconn_fail) ts(px+POP_PAD,ry-4,"Connection failed.",COL_ERR,POP_BG);
-    else if(g_wconn_ok) ts(px+POP_PAD,ry-4,"Connected!",COL_OK,POP_BG);
+    /* Status text */
+    if(g_wconn_fail)
+        ts(px+POP_PAD,ry-4,"Connection failed.",COL_ERR,POP_BG);
+    else if(g_wconn_ok)
+        ts(px+POP_PAD,ry-4,"Connected!",COL_OK,POP_BG);
 
 draw_buttons:;
-    int skip_w=tsw("Skip")+20, conn_w=tsw("Connect")+24;
-    int bx=px+POP_W-POP_PAD-conn_w;
+    /* Full-width gradient Connect button */
+    int bx=px+POP_PAD, bw=POP_W-POP_PAD*2;
     int br=g_prect.y+wpop_h()-WBT_H-10;
-    pbtn(bx,br,conn_w,WBT_H,g_wconn_ok?"Continue":"Connect",1,0);
-    pbtn(bx-skip_w-8,br,skip_w,WBT_H,"Skip",0,0);
+    pgradbtn(bx, br, bw, WBT_H, g_wconn_ok?"Continue":"Connect");
+}
+
+/* Full-width gradient action button — matches HTML .pop-action */
+static void pgradbtn(int x,int y,int w,int h,const char *txt){
+    for(int i=0;i<w;i++){
+        int r2=(int)((0x0E*(w-i)+0x63*i)/w);
+        int g2=(int)((0xA5*(w-i)+0x66*i)/w);
+        int b2=(int)((0xE9*(w-i)+0xF1*i)/w);
+        gfx_fill_rect(x+i,y,1,h,(uint32_t)(r2<<16|g2<<8|b2));
+    }
+    gfx_fill_rect_rounded(x,y,w,h,8,0);
+    for(int i=0;i<w;i++){
+        int r2=(int)((0x0E*(w-i)+0x63*i)/w);
+        int g2=(int)((0xA5*(w-i)+0x66*i)/w);
+        int b2=(int)((0xE9*(w-i)+0xF1*i)/w);
+        gfx_fill_rect(x+i,y,1,h,(uint32_t)(r2<<16|g2<<8|b2));
+    }
+    int th=font_atlas_glyph_h(TB_FONT_MD);
+    int tw=font_atlas_str_w(txt,TB_FONT_MD);
+    font_atlas_draw_str(x+(w-tw)/2, y+(h-th)/2, txt, 0xFFFFFF, 0xFF000000u, TB_FONT_MD);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * POPUP: Bluetooth
  * ═══════════════════════════════════════════════════════════════════════════ */
-#define BR_H  46
+#define BR_H  52
 #define BP_W  72
 #define BP_H  28
 
 static void draw_popup_bt(void){
-    int ph=POP_HDR_H+8+g_bcnt*BR_H+12; if(ph<POP_HDR_H+80)ph=POP_HDR_H+80;
+    int ph=POP_HDR_H+8+g_bcnt*BR_H+12; if(ph<POP_HDR_H+90)ph=POP_HDR_H+90;
     popup_open_rect(TRAY_BT, POP_W, ph);
-    popup_shell("Bluetooth Devices");
+    popup_shell("Bluetooth");
+    popup_header_icon(icon_bt);
     int px=g_prect.x, ry=g_prect.y+POP_HDR_H+8;
 
     if(g_bcnt==0){
-        ts(px+POP_PAD,ry+10,"No devices found.",POP_TXT_HINT,POP_BG); return;
+        font_atlas_draw_str(px+POP_PAD, ry+14,
+                            "No devices found.", POP_TXT_HINT, POP_BG, TB_FONT_MD);
+        return;
     }
 
     for(int i=0;i<g_bcnt;i++){
         int paired=g_bdevs[i].paired;
-        icon_bt(px+POP_PAD+10, ry+BR_H/2, paired?COL_BLUE:POP_TXT_HINT);
-        ts(px+POP_PAD+24, ry+(BR_H-tgh()*2-4)/2, g_bdevs[i].name, POP_TXT, POP_BG);
-        ts(px+POP_PAD+24, ry+(BR_H-tgh()*2-4)/2+tgh()+3, g_bdevs[i].type, POP_TXT_DIM, POP_BG);
+        /* BT icon — indigo when paired, dim when not */
+        icon_at(px+POP_PAD+10, ry+BR_H/2,
+                icon_bt, paired?COL_BLUE:POP_TXT_HINT);
+        /* Name + type stacked */
+        int ty2=ry+(BR_H-tgh()*2-4)/2;
+        ts(px+POP_PAD+30, ty2,               g_bdevs[i].name, POP_TXT,     POP_BG);
+        font_atlas_draw_str(px+POP_PAD+30, ty2+tgh()+3,
+                            g_bdevs[i].type, POP_TXT_HINT, POP_BG, TB_FONT_SM);
+        /* Pair / Paired button */
         int bx2=px+POP_W-BP_W-POP_PAD, by=ry+(BR_H-BP_H)/2;
         if(paired){
+            /* Green "Paired" badge — HTML .bt-pbtn.p */
             gfx_fill_rect_rounded(bx2,by,BP_W,BP_H,7,COL_OK_BG);
             gfx_draw_rect_rounded(bx2,by,BP_W,BP_H,7,COL_OK);
-            tsc(bx2+BP_W/2,by+(BP_H-tgh())/2,"Paired",COL_OK_DK,COL_OK_BG);
+            tsc(bx2+BP_W/2, by+(BP_H-tgh())/2, "Paired", COL_OK_DK, COL_OK_BG);
         } else {
-            pbtn(bx2,by,BP_W,BP_H,"Pair",0,0);
+            /* Secondary "Pair" button — HTML .bt-pbtn */
+            gfx_fill_rect_rounded(bx2,by,BP_W,BP_H,7,POP_BTN_S_BG);
+            gfx_draw_rect_rounded(bx2,by,BP_W,BP_H,7,POP_BTN_S_BDR);
+            tsc(bx2+BP_W/2, by+(BP_H-tgh())/2, "Pair", POP_BTN_S_FG, POP_BTN_S_BG);
         }
-        gfx_fill_rect(px+2,ry+BR_H-1,POP_W-4,1,POP_SEP);
+        if(i<g_bcnt-1)
+            gfx_fill_rect(px+POP_PAD,ry+BR_H-1,POP_W-POP_PAD*2,1,POP_SEP);
         ry+=BR_H;
     }
 }
@@ -627,142 +765,201 @@ static void draw_popup_bt(void){
 /* ═══════════════════════════════════════════════════════════════════════════
  * POPUP: LAN
  * ═══════════════════════════════════════════════════════════════════════════ */
-#define LC_H  52
+#define LC_H  56
 #define LT_H  34
-#define LF_H  30
+#define LF_H  32
 
-static const char *lan_flbl[5]={"IP","Mask","Gateway","DNS 1","DNS 2"};
+static const char *lan_flbl[5]={"IP Address","Subnet Mask","Gateway","DNS 1","DNS 2"};
 static const char *lan_fph [5]={"192.168.1.100","255.255.255.0","192.168.1.1","8.8.8.8","8.8.4.4"};
 
 static int lan_ph(void){
-    int h=POP_HDR_H+8+LC_H+8+LT_H+8;
-    h+=(g_lmode==LAN_IP_STATIC)?(5*(LF_H+18)+8):32;
-    h+=LT_H+12; return h;
+    int h=POP_HDR_H+8+LC_H+10+LT_H+10;
+    h+=(g_lmode==LAN_IP_STATIC)?(5*(LF_H+20)+8):36;
+    h+=LT_H+14; return h;
 }
 
 static void draw_popup_lan(void){
     popup_open_rect(TRAY_LAN,POP_W,lan_ph());
     popup_shell("Wired LAN");
+    popup_header_icon(icon_lan);
     int px=g_prect.x, ry=g_prect.y+POP_HDR_H+8;
 
-    /* Adapter card */
-    gfx_fill_rect_rounded(px+POP_PAD,ry,POP_W-POP_PAD*2,LC_H,8,POP_HDR_BG);
+    /* Adapter status card — HTML .lan-st */
+    gfx_fill_rect_rounded(px+POP_PAD,ry,POP_W-POP_PAD*2,LC_H,8,POP_BG2);
     gfx_draw_rect_rounded(px+POP_PAD,ry,POP_W-POP_PAD*2,LC_H,8,POP_BDR);
     if(g_lhas){
+        /* Status dot — HTML .lan-dot with box-shadow glow */
         uint32_t dc=g_ladapter.link_up?COL_OK:POP_TXT_HINT;
-        ie(px+POP_PAD+14,ry+LC_H/2,6,6,dc);
-        ts(px+POP_PAD+26,ry+10,g_ladapter.iface,POP_TXT,POP_HDR_BG);
-        ts(px+POP_PAD+26,ry+24,g_ladapter.mac,POP_TXT_DIM,POP_HDR_BG);
+        ie(px+POP_PAD+16, ry+LC_H/2, 5, 5, dc);
+        gfx_draw_ellipse(px+POP_PAD+16, ry+LC_H/2, 7, 7, dc);  /* glow ring */
+        /* Interface name + MAC */
+        ts(px+POP_PAD+28, ry+12, g_ladapter.iface, POP_TXT,     POP_BG2);
+        font_atlas_draw_str(px+POP_PAD+28, ry+28,
+                            g_ladapter.mac, POP_TXT_HINT, POP_BG2, TB_FONT_SM);
         if(g_ladapter.link_up){
             char spd[16]; tb_itoa(g_ladapter.speed_mbps,spd);
             char sl[20]; tb_scopy(sl,spd,16);
             int n=tb_slen(sl); sl[n]='M';sl[n+1]='b';sl[n+2]='p';sl[n+3]='s';sl[n+4]=0;
-            pbadge(px+POP_W-POP_PAD-tsw(sl)-12,ry+(LC_H-tgh()-6)/2,sl,COL_OK_BG,COL_OK_DK);
+            /* Active badge */
+            int bw2=tsw(sl)+16;
+            gfx_fill_rect_rounded(px+POP_W-POP_PAD-bw2,ry+(LC_H-tgh()-8)/2,
+                                  bw2,tgh()+8,10,COL_OK_BG);
+            gfx_draw_rect_rounded(px+POP_W-POP_PAD-bw2,ry+(LC_H-tgh()-8)/2,
+                                  bw2,tgh()+8,10,COL_OK);
+            tsc(px+POP_W-POP_PAD-bw2/2, ry+(LC_H-tgh())/2, sl, COL_OK_DK, COL_OK_BG);
         }
     } else {
-        ts(px+POP_PAD+12,ry+(LC_H-tgh())/2,"No adapter found.",POP_TXT_HINT,POP_HDR_BG);
+        ts(px+POP_PAD+12,ry+(LC_H-tgh())/2,"No adapter found.",POP_TXT_HINT,POP_BG2);
     }
-    ry+=LC_H+8;
+    ry+=LC_H+10;
 
-    /* Mode toggle */
+    /* DHCP / Static IP toggle — HTML .tgl-row */
     int hw=(POP_W-POP_PAD*2-8)/2;
     const char *modes[2]={"DHCP (auto)","Static IP"};
     for(int i=0;i<2;i++){
         int sel=((int)g_lmode==i);
         int bx2=px+POP_PAD+i*(hw+8);
-        uint32_t bg=sel?POP_ROW_SEL:POP_HDR_BG;
-        uint32_t bdr=sel?POP_ROW_SEL_L:POP_BDR;
-        uint32_t fg2=sel?POP_ROW_SEL_L:POP_TXT_DIM;
+        /* HTML .tgl and .tgl.a */
+        uint32_t bg=sel?0xEFF8FE:POP_BG2;
+        uint32_t bdr=sel?0x0EA5E9:POP_BDR;
+        uint32_t fg2=sel?0x0EA5E9:POP_TXT_DIM;
         gfx_fill_rect_rounded(bx2,ry,hw,LT_H,7,bg);
         gfx_draw_rect_rounded(bx2,ry,hw,LT_H,7,bdr);
-        if(sel) ip(bx2,ry+(LT_H-18)/2,3,18,POP_ROW_SEL_L);
+        if(sel) gfx_fill_rect(bx2,ry+(LT_H-18)/2,3,18,0x0EA5E9);
         tsc(bx2+hw/2,ry+(LT_H-tgh())/2,modes[i],fg2,bg);
     }
-    ry+=LT_H+8;
+    ry+=LT_H+10;
 
     if(g_lmode==LAN_IP_DHCP){
-        gfx_fill_rect_rounded(px+POP_PAD,ry,POP_W-POP_PAD*2,28,6,COL_OK_BG);
-        ts(px+POP_PAD+8,ry+(28-tgh())/2,"DHCP — IP assigned automatically.",COL_OK_DK,COL_OK_BG);
-        ry+=36;
+        /* DHCP info card — HTML .info-card style */
+        gfx_fill_rect_rounded(px+POP_PAD,ry,POP_W-POP_PAD*2,32,6,0xEFF8FE);
+        gfx_draw_rect_rounded(px+POP_PAD,ry,POP_W-POP_PAD*2,32,6,0xBAE6FD);
+        ts(px+POP_PAD+10,ry+(32-tgh())/2,"DHCP — IP assigned automatically.",
+           0x0284C7, 0xEFF8FE);
+        ry+=40;
     } else {
         for(int i=0;i<5;i++){
             int foc=(g_lffoc==i);
-            ts(px+POP_PAD,ry,lan_flbl[i],POP_TXT_DIM,POP_BG); ry+=tgh()+2;
+            font_atlas_draw_str(px+POP_PAD, ry, lan_flbl[i],
+                                POP_TXT_DIM, POP_BG, TB_FONT_SM);
+            ry+=tgh()+4;
             pinput(px+POP_PAD,ry,POP_W-POP_PAD*2,LF_H,g_lf[i],lan_fph[i],foc,0);
-            ry+=LF_H+10;
+            ry+=LF_H+12;
         }
     }
 
-    /* Apply button */
+    /* Apply / Continue button */
     if(g_lcfg){
         char ip_str[16]=""; lan_get_ip(ip_str,16);
         char msg[40]; tb_scopy(msg,"Applied: ",9);
         int ml=tb_slen(msg); tb_scopy(msg+ml,ip_str,16);
         ts(px+POP_PAD,ry,msg,COL_OK,POP_BG);
+        ry+=tgh()+6;
     }
-    int bw=tsw(g_lcfg?"Continue":"Apply")+24;
-    pbtn(px+POP_W-POP_PAD-bw,ry+4,bw,LT_H,g_lcfg?"Continue":"Apply",1,0);
+    pgradbtn(px+POP_PAD, ry+4, POP_W-POP_PAD*2, LT_H,
+             g_lcfg?"Continue":"Apply");
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * POPUP: Sound
  * ═══════════════════════════════════════════════════════════════════════════ */
-#define SR_H  38
-#define SV_H  20
+#define SR_H  42
+#define SV_H  22
 
 static void draw_vol_bar(int x,int y,int w,int vol,int muted){
     uint32_t fill=muted?VOL_MUTE_FG:VOL_FILL;
-    int bh=6,by=y+(SV_H-bh)/2;
-    gfx_fill_rect_rounded(x,by,w,bh,3,VOL_EMPTY);
-    int fw=vol*w/100; if(fw>0) gfx_fill_rect_rounded(x,by,fw,bh,3,fill);
-    int tx=x+fw; if(tx<x)tx=x; if(tx>x+w-2)tx=x+w-2;
-    ie(tx,y+SV_H/2,8,8,muted?VOL_MUTE_FG:POP_ROW_SEL_L);
-    gfx_draw_ellipse(tx,y+SV_H/2,9,9,POP_INP_GLOW);
-    ie(tx,y+SV_H/2,3,3,POP_BG);
+    int bh=6, by2=y+(SV_H-bh)/2;
+    gfx_fill_rect_rounded(x,by2,w,bh,3,VOL_EMPTY);
+    int fw=vol*w/100; if(fw>0) gfx_fill_rect_rounded(x,by2,fw,bh,3,fill);
+    /* Slider thumb */
+    int tx=x+fw; if(tx<x+4)tx=x+4; if(tx>x+w-4)tx=x+w-4;
+    gfx_fill_ellipse(tx,y+SV_H/2,8,8,0xFFFFFF);
+    gfx_draw_ellipse(tx,y+SV_H/2,8,8,fill);
+    gfx_fill_ellipse(tx,y+SV_H/2,4,4,fill);
+    /* Percentage label */
     char vb[8]; tb_itoa(vol,vb);
-    ts(tx+12,y+(SV_H-tgh())/2,vb,POP_TXT,POP_BG);
+    font_atlas_draw_str(tx+12,y+(SV_H-font_atlas_glyph_h(TB_FONT_SM))/2,
+                        vb, POP_TXT_DIM, POP_BG, TB_FONT_SM);
 }
 
 static int snd_ph(void){
-    return POP_HDR_H+8+tgh()+6+g_ocnt*SR_H+12+SV_H+14+1+10+SV_H+14;
+    int h=POP_HDR_H+8;
+    h+=font_atlas_glyph_h(TB_FONT_SM)+8;  /* "Output" label */
+    h+=g_ocnt*SR_H+14;                    /* device rows + sep */
+    h+=font_atlas_glyph_h(TB_FONT_SM)+8;  /* "Volume" label */
+    h+=SV_H+14;                           /* vol slider + sep */
+    h+=font_atlas_glyph_h(TB_FONT_SM)+8;  /* "Microphone" label */
+    h+=SV_H+12;
+    return h;
 }
 
 static void draw_popup_sound(void){
     popup_open_rect(TRAY_VOL,SND_POP_W,snd_ph());
-    popup_shell("Sound");
+    popup_shell("Sound & Microphone");
+    popup_header_icon(icon_vol_high);
     int px=g_prect.x, pw=g_prect.w, ry=g_prect.y+POP_HDR_H+8;
 
-    ts(px+POP_PAD,ry,"Output",POP_TXT_HINT,POP_BG); ry+=tgh()+6;
+    /* Output section */
+    font_atlas_draw_str(px+POP_PAD, ry, "Output",
+                        POP_TXT_HINT, POP_BG, TB_FONT_SM);
+    ry+=font_atlas_glyph_h(TB_FONT_SM)+8;
 
     for(int i=0;i<g_ocnt;i++){
         int sel=(i==g_osel);
-        prow_bg(ry,SR_H,sel);
+        /* Device row — matches HTML .snd-dev */
+        uint32_t rbg=sel?0xFFFFFF:POP_BG2;
+        uint32_t rbdr=sel?0x0EA5E9:0x00000000;
+        gfx_fill_rect_rounded(px+POP_PAD,ry+2,pw-POP_PAD*2,SR_H-4,7,rbg);
+        if(sel){
+            gfx_draw_rect_rounded(px+POP_PAD,ry+2,pw-POP_PAD*2,SR_H-4,7,rbdr);
+            /* Focus glow — 3px outer ring */
+            gfx_draw_rect_rounded(px+POP_PAD-2,ry,pw-POP_PAD*2+4,SR_H,9,0xBAE6FD);
+        }
+        /* Volume icon */
         int lv=g_muted?0:g_vol>60?3:g_vol>20?2:1;
-        icon_vol(px+POP_PAD+10,ry+SR_H/2,sel?lv:1,sel?POP_ROW_SEL_L:POP_TXT_HINT);
-        ts(px+POP_PAD+24,ry+(SR_H-tgh())/2,
-           g_outs[i].name, sel?POP_ROW_SEL_L:POP_TXT, sel?POP_ROW_SEL:POP_BG);
-        if(sel) pbadge(px+pw-POP_PAD-tsw("Active")-10,
-                       ry+(SR_H-tgh()-6)/2,"Active",POP_ROW_SEL_L,POP_BTN_P_FG);
-        gfx_fill_rect(px+2,ry+SR_H-1,pw-4,1,POP_SEP);
+        const uint8_t *vm=(lv==0)?icon_vol_mute:(lv<=1)?icon_vol_low:icon_vol_high;
+        icon_at(px+POP_PAD+18, ry+SR_H/2, vm, sel?0x0EA5E9:POP_TXT_HINT);
+        /* Device name */
+        ts(px+POP_PAD+34, ry+(SR_H-tgh())/2,
+           g_outs[i].name, sel?0x0EA5E9:POP_TXT, rbg);
+        /* "Active" badge when selected */
+        if(sel){
+            int bw2=tsw("Active")+14;
+            gfx_fill_rect_rounded(px+pw-POP_PAD-bw2,ry+(SR_H-tgh()-6)/2,
+                                  bw2,tgh()+6,10,0x0EA5E9);
+            tsc(px+pw-POP_PAD-bw2/2,ry+(SR_H-tgh())/2,"Active",0xFFFFFF,0x0EA5E9);
+        }
         ry+=SR_H;
     }
 
     psep(ry); ry+=12;
 
-    ts(px+POP_PAD,ry,"Volume",POP_TXT_HINT,POP_BG); ry+=tgh()+4;
-    int mb_w=tsw(g_muted?"Muted":"On")+18;
-    uint32_t mbg=g_muted?VOL_MUTE_FG:POP_BTN_S_BG;
-    uint32_t mfg=g_muted?POP_BTN_P_FG:POP_BTN_S_FG;
-    gfx_fill_rect_rounded(px+POP_PAD,ry,mb_w,SV_H,5,mbg);
-    tsc(px+POP_PAD+mb_w/2,ry+(SV_H-tgh())/2,g_muted?"Muted":"On",mfg,mbg);
-    int slx=px+POP_PAD+mb_w+8, slw=pw-POP_PAD*2-mb_w-8-36;
+    /* Volume slider */
+    font_atlas_draw_str(px+POP_PAD, ry, "Volume",
+                        POP_TXT_HINT, POP_BG, TB_FONT_SM);
+    ry+=font_atlas_glyph_h(TB_FONT_SM)+6;
+    /* Mute toggle pill */
+    int mb_w=tsw(g_muted?"Muted":"On")+20;
+    uint32_t mbg=g_muted?0xFFF1F2:POP_BG2;
+    uint32_t mbdr=g_muted?0xF43F5E:POP_BDR;
+    uint32_t mfc=g_muted?0xF43F5E:POP_BTN_S_FG;
+    gfx_fill_rect_rounded(px+POP_PAD,ry,mb_w,SV_H,SV_H/2,mbg);
+    gfx_draw_rect_rounded(px+POP_PAD,ry,mb_w,SV_H,SV_H/2,mbdr);
+    tsc(px+POP_PAD+mb_w/2,ry+(SV_H-tgh())/2,g_muted?"Muted":"On",mfc,mbg);
+    int slx=px+POP_PAD+mb_w+10;
+    int slw=pw-POP_PAD*2-mb_w-10-40;
     draw_vol_bar(slx,ry,slw,g_vol,g_muted);
     ry+=SV_H+14;
 
     psep(ry); ry+=10;
 
-    ts(px+POP_PAD,ry,"Microphone",POP_TXT_HINT,POP_BG); ry+=tgh()+4;
-    draw_vol_bar(px+POP_PAD,ry,pw-POP_PAD*2-36,g_micvol,0);
+    /* Microphone slider */
+    font_atlas_draw_str(px+POP_PAD, ry, "Microphone",
+                        POP_TXT_HINT, POP_BG, TB_FONT_SM);
+    ry+=font_atlas_glyph_h(TB_FONT_SM)+6;
+    /* Mic icon inline */
+    icon_at(px+POP_PAD+10, ry+SV_H/2, icon_mic, POP_TXT_HINT);
+    draw_vol_bar(px+POP_PAD+24,ry,pw-POP_PAD*2-24-40,g_micvol,0);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -773,26 +970,44 @@ static const struct{ const char *id, *name; } kl[4]={
 };
 
 static void draw_popup_kbd(void){
-    int ph=POP_HDR_H+4*(POP_ROW_H-4)+12;
+    int rh=POP_ROW_H;
+    int ph=POP_HDR_H+4*rh+8;
     popup_open_rect(TRAY_KBD,KBD_POP_W,ph);
-    popup_shell("Keyboard Layout");
+    popup_shell("Keyboard");
+    popup_header_icon(icon_kbd);
     int px=g_prect.x, ry=g_prect.y+POP_HDR_H+4;
 
     for(int i=0;i<4;i++){
         int sel=kbd_active_layout&&tb_streq(kbd_active_layout->id,kl[i].id);
-        int rh=POP_ROW_H-4;
-        prow_bg(ry,rh,sel);
+        /* Row bg — HTML .kbd-row / .kbd-row.sel */
+        uint32_t rbg=sel?0xEFF8FE:POP_BG;
+        gfx_fill_rect(px+1,ry,KBD_POP_W-2,rh,rbg);
+        if(sel) gfx_fill_rect(px+1,ry+(rh-20)/2,3,20,0x0EA5E9);
+
+        /* Language code badge */
         char code[4]; code[0]=kl[i].id[0]&~0x20;
         code[1]=kl[i].id[1]?(kl[i].id[1]&~0x20):0; code[2]=0;
-        int bw=tsw(code)+10, bh=tgh()+6;
-        uint32_t bbg=sel?POP_ROW_SEL_L:POP_HDR_BG, bfg=sel?POP_BTN_P_FG:POP_TXT_DIM;
+        int bw=tsw(code)+12, bh=tgh()+6;
+        uint32_t bbg=sel?0x0EA5E9:POP_BG2;
+        uint32_t bfg=sel?0xFFFFFF:POP_TXT_HINT;
         gfx_fill_rect_rounded(px+POP_PAD,ry+(rh-bh)/2,bw,bh,4,bbg);
-        tsc(px+POP_PAD+bw/2,ry+(rh-tgh())/2,code,bfg,bbg);
-        ts(px+POP_PAD+bw+8,ry+(rh-tgh())/2,kl[i].name,
-           sel?POP_ROW_SEL_L:POP_TXT, sel?POP_ROW_SEL:POP_BG);
-        if(sel) ts(px+KBD_POP_W-20,ry+(rh-tgh())/2,"v",POP_ROW_SEL_L,POP_ROW_SEL);
-        gfx_fill_rect(px+2,ry+rh,KBD_POP_W-4,1,POP_SEP);
-        ry+=rh+1;
+        tsc(px+POP_PAD+bw/2, ry+(rh-tgh())/2, code, bfg, bbg);
+
+        /* Layout name — HTML .kbd-name */
+        ts(px+POP_PAD+bw+8, ry+(rh-tgh())/2, kl[i].name,
+           sel?0x0EA5E9:POP_TXT, rbg);
+
+        /* Checkmark on selected — HTML ✓ */
+        if(sel){
+            int tw=font_atlas_str_w("✓",TB_FONT_MD);
+            font_atlas_draw_str(px+KBD_POP_W-POP_PAD-tw,
+                                ry+(rh-tgh())/2,
+                                "✓", 0x0EA5E9, rbg, TB_FONT_MD);
+        }
+
+        /* Row divider */
+        if(i<3) gfx_fill_rect(px+POP_PAD,ry+rh-1,KBD_POP_W-POP_PAD*2,1,POP_SEP);
+        ry+=rh;
     }
 }
 
@@ -841,8 +1056,18 @@ static void fetch_sound(void){
 }
 
 static void internal_open(pop_id_t p){
-    if(g_popup!=POP_NONE)
-        gfx_fill_rect(g_prect.x-4,g_prect.y-4,g_prect.w+8,g_prect.h+12,0);
+    if(g_popup!=POP_NONE){
+        /* Erase the currently-open popup before drawing the new one */
+        int ex = g_prect.x - 4;
+        int ey = g_prect.y - 4;
+        int ew = g_prect.w + 8;
+        int eh = g_prect.h + 12;
+        if(g_repaint_cb){
+            g_repaint_cb(ex, ey, ew, eh);
+        } else {
+            gfx_fill_rect(ex, ey, ew, eh, 0xF0F4F8);
+        }
+    }
     g_popup=p;
     if(p==POP_WIFI)  fetch_wifi();
     if(p==POP_BT)    fetch_bt();
@@ -853,10 +1078,21 @@ static void internal_open(pop_id_t p){
 
 static void internal_close(void){
     if(g_popup==POP_NONE) return;
-    /* Erase popup region by redrawing the desktop underneath it.
-     * Caller must follow up with taskbar_draw() if needed.       */
-    gfx_fill_rect(g_prect.x-4,g_prect.y-4,g_prect.w+8,g_prect.h+12,0);
-    g_popup=POP_NONE;
+    /* Restore the area the popup covered.
+     * If the caller registered a repaint callback use it so the wizard/desktop
+     * redraws the correct content.  Fall back to a neutral fill only when no
+     * callback is available (should not happen in normal boot flow).          */
+    int ex = g_prect.x - 4;
+    int ey = g_prect.y - 4;
+    int ew = g_prect.w + 8;
+    int eh = g_prect.h + 12;
+    g_popup = POP_NONE;
+    if(g_repaint_cb){
+        g_repaint_cb(ex, ey, ew, eh);
+    } else {
+        /* Fallback: fill with desktop background colour instead of black */
+        gfx_fill_rect(ex, ey, ew, eh, 0xF0F4F8);
+    }
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -1064,8 +1300,12 @@ int taskbar_init(void){
     g_sw = (int)fb_get_width();
     g_sh = (int)fb_get_height();
 
-    if(psf_init() != 0)
-        serial_puts("[Taskbar] WARNING: PSF font init failed\n");
+    /* Init all font sizes used by the taskbar */
+    font_atlas_init(TB_FONT_DATE);  /* 11px — clock date         */
+    font_atlas_init(TB_FONT_SM);    /* 12px — brand, kbd badge   */
+    font_atlas_init(TB_FONT_MD);    /* 13px — popup body default */
+    font_atlas_init(TB_FONT_LG);    /* 14px — popup titles/rows  */
+    font_atlas_init(TB_FONT_CK);    /* 16px — clock HH:MM        */
 
     wifi_init(); bt_init(); lan_init(); sound_init();
 
@@ -1083,7 +1323,7 @@ int taskbar_init(void){
     mouse_set_click_cb(on_click);
     mouse_set_move_cb(on_move);
 
-    serial_puts("[Taskbar] Initialized (v2, PSF2 font)\n");
+    serial_puts("[Taskbar] Initialized (v3, font_atlas anti-aliased TTF)\n");
     return 0;
 }
 
@@ -1188,3 +1428,17 @@ void taskbar_open_popup (tray_id_t id){ internal_open(tray_to_pop(id)); }
 void taskbar_close_popup(void)        { internal_close(); }
 int  taskbar_popup_open (void)        { return g_popup!=POP_NONE; }
 void taskbar_refresh_icon(tray_id_t id){ draw_tray_icon((int)id); }
+
+/*
+ * taskbar_set_repaint_cb
+ * ──────────────────────
+ * Register a callback that the taskbar invokes to restore the screen area
+ * previously covered by a popup.  The wizard calls this once after
+ * taskbar_init() so that popup close/switch repaints the wizard page
+ * rather than leaving a black rectangle.
+ *
+ * Pass NULL to clear the callback (use fallback fill instead).
+ */
+void taskbar_set_repaint_cb(void (*cb)(int x, int y, int w, int h)){
+    g_repaint_cb = (tb_repaint_fn)cb;
+}

@@ -31,10 +31,8 @@
 #include "../../hal/mouse.h"
 #include "../../hal/sound.h"
 #include "../gui/compositor.h"
-/* Forward-declare user_config_t so taskbar.h can reference it.
- * The full definition lives in kernel/config_types.h (or setup_wizard.h).
- * This resolves the "unknown type name 'user_config_t'" error that occurs
- * because taskbar.h uses the type before any header defines it. */
+#include "assets/tray_icons.h"   /* pre-rasterized Material Design icon masks */
+/* Forward-declare user_config_t so taskbar.h can reference it. */
 struct user_config;
 typedef struct user_config user_config_t;
 #include "../gui/taskbar.h"
@@ -118,10 +116,13 @@ typedef struct user_config user_config_t;
 #define BTN_NEXT_W  160
 #define BTN_BACK_W  100
 #define NUM_PAGES     6
-#define SB_STEP_H    36          /* height of each sidebar step row */
-#define SB_STEP_FIRST_Y  80     /* y of first step row (rel to screen top) */
+#define SB_STEP_H    40          /* height of each sidebar step row */
+#define SB_STEP_FIRST_Y  82     /* y of first step row (rel to screen top) */
 
 static int g_sw, g_sh;          /* screen size */
+
+/* ─── Current active wizard page (tracked so repaint callback knows what to redraw) ─── */
+static int g_current_page = 0;
 
 /* Derived geometry — recomputed in setup_wizard_run() */
 static int g_cont_x;            /* content area left edge */
@@ -173,6 +174,42 @@ static void wz_textr(int rx,int y,const char *s,uint32_t fg,uint32_t bg,int sz) 
 static void wz_textr(int rx,int y,const char *s,uint32_t fg,uint32_t bg,int sz){int w=font_atlas_str_w(s,sz);font_atlas_draw_str(rx-w,y,s,fg,bg,sz);}
 static int  wz_strw (const char *s,int sz){return font_atlas_str_w(s,sz);}
 static int  wz_glyphh(int sz){return font_atlas_glyph_h(sz);}
+
+/* ── Icon draw helper ───────────────────────────────────────────────────── */
+/*
+ * wz_icon_draw — blit a TRAY_ICON_SIZE×TRAY_ICON_SIZE alpha mask at (x,y).
+ * fg = tint colour.  bg = background (or 0xFF000000 to alpha-blend).
+ */
+static void wz_icon_draw(int x, int y, const uint8_t *mask,
+                          uint32_t fg, uint32_t bg)
+{
+    int sw=(int)fb_get_width(), sh=(int)fb_get_height();
+    if(!mask||sw==0||sh==0) return;
+    uint32_t *fb=(uint32_t*)fb_get_base();
+    int transp=(bg==0xFF000000u);
+    int fg_r=(fg>>16)&0xFF, fg_g=(fg>>8)&0xFF, fg_b=fg&0xFF;
+    int bg_r=(bg>>16)&0xFF, bg_g=(bg>>8)&0xFF, bg_b=bg&0xFF;
+    for(int row=0;row<TRAY_ICON_SIZE;row++){
+        int py=y+row; if((unsigned)py>=(unsigned)sh) continue;
+        for(int col=0;col<TRAY_ICON_SIZE;col++){
+            int px=x+col; if((unsigned)px>=(unsigned)sw) continue;
+            uint32_t a=mask[row*TRAY_ICON_SIZE+col];
+            if(a==0){if(!transp)fb[py*sw+px]=bg;continue;}
+            if(a>=254){fb[py*sw+px]=fg;continue;}
+            int dr,dg2,db2;
+            if(transp){uint32_t d=fb[py*sw+px];dr=(d>>16)&0xFF;dg2=(d>>8)&0xFF;db2=d&0xFF;}
+            else{dr=bg_r;dg2=bg_g;db2=bg_b;}
+            fb[py*sw+px]=(uint32_t)(
+                ((fg_r*(int)a+dr *(255-(int)a))>>8)<<16|
+                ((fg_g*(int)a+dg2*(255-(int)a))>>8)<<8 |
+                ((fg_b*(int)a+db2*(255-(int)a))>>8));
+        }
+    }
+}
+/* Centred icon helper */
+static void wz_icon_at(int cx,int cy,const uint8_t *mask,uint32_t fg,uint32_t bg){
+    wz_icon_draw(cx-TRAY_ICON_SIZE/2, cy-TRAY_ICON_SIZE/2, mask, fg, bg);
+}
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * Hit-test
@@ -334,12 +371,12 @@ static void draw_sidebar(int page){
                 gfx_put_pixel(ico_x+col,ico_y+row,cc);
         }
     }
-    /* white "O" centred in icon, transparent bg so gradient shows through */
-    wz_textc(ico_x+ico_s/2,ico_y+(ico_s-wz_glyphh(12))/2,
-             "O",0xFFFFFF,0xFF000000,12);
+    /* white "O" centred in icon — use C_ACCENT as bg so it doesn't render black */
+    wz_textc(ico_x+ico_s/2,ico_y+(ico_s-wz_glyphh(13))/2,
+             "O",0xFFFFFF,C_ACCENT,13);
     /* brand text to the right of icon */
-    wz_text(ico_x+ico_s+8,ico_y+3,"OcarinaOs",C_SB_BRAND,0x080E1A,13);
-    wz_text(ico_x+ico_s+8,ico_y+20,"Setup Wizard",0x475569,0x080E1A,10);
+    wz_text(ico_x+ico_s+9,ico_y+4,"OcarinaOs",C_SB_BRAND,0x080E1A,13);
+    wz_text(ico_x+ico_s+9,ico_y+21,"Setup Wizard",0x334155,0x080E1A,10);
 
     /* divider */
     gfx_fill_rect(0,lh,SIDEBAR_W,1,C_SB_DIVIDER);
@@ -352,37 +389,39 @@ static void draw_sidebar(int page){
 
         /* active row highlight + left accent bar */
         if(act){
-            gfx_fill_rect(0,sy-2,SIDEBAR_W,SB_STEP_H,C_SB_ACTIVE_BG);
-            /* gradient accent bar */
-            for(int row=0;row<SB_STEP_H-4;row++){
-                int t=row*255/(SB_STEP_H-5);
-                uint32_t c=(uint32_t)(((C_ACCENT>>16&0xFF)*(255-t)/255+(C_ACCENT2>>16&0xFF)*t/255)<<16|
-                                      ((C_ACCENT>>8 &0xFF)*(255-t)/255+(C_ACCENT2>>8 &0xFF)*t/255)<<8 |
-                                      ((C_ACCENT    &0xFF)*(255-t)/255+(C_ACCENT2    &0xFF)*t/255));
-                gfx_fill_rect(0,sy-2+row,3,1,c);
+            gfx_fill_rect(0,sy,SIDEBAR_W,SB_STEP_H,C_SB_ACTIVE_BG);
+            /* gradient accent bar 3px */
+            for(int row=0;row<SB_STEP_H;row++){
+                int t=row*255/(SB_STEP_H-1);
+                uint32_t c=(uint32_t)(
+                    ((C_ACCENT>>16&0xFF)*(255-t)/255+(C_ACCENT2>>16&0xFF)*t/255)<<16|
+                    ((C_ACCENT>>8 &0xFF)*(255-t)/255+(C_ACCENT2>>8 &0xFF)*t/255)<<8 |
+                    ((C_ACCENT    &0xFF)*(255-t)/255+(C_ACCENT2    &0xFF)*t/255));
+                gfx_fill_rect(0,sy+row,3,1,c);
             }
         }
 
-        /* number circle */
-        int cx2=22,cy2=sy+SB_STEP_H/2-2;
-        uint32_t nbg = act  ? C_ACCENT   :
-                       done ? 0x052E16   : C_SB_NUM_PEND;
+        /* number circle — 12px radius */
+        int cx2=22, cy2=sy+SB_STEP_H/2;
+        uint32_t nbg = act  ? C_ACCENT
+                     : done ? 0x052E16
+                            : C_SB_NUM_PEND;
         uint32_t nfg = (act||done) ? C_BTN_FG : C_SB_LBL_PEND;
-        gfx_fill_ellipse(cx2,cy2,11,11,nbg);
+        gfx_fill_ellipse(cx2,cy2,12,12,nbg);
 
         if(done){
-            /* checkmark tick */
-            for(int k=0;k<4;k++) gfx_fill_rect(cx2-4+k,cy2+k-1,1,2,nfg);
-            for(int k=0;k<6;k++) gfx_fill_rect(cx2-1+k,cy2+1-k,1,2,nfg);
+            /* checkmark */
+            for(int k=0;k<4;k++) gfx_fill_rect(cx2-5+k,cy2+k-2,1,2,nfg);
+            for(int k=0;k<6;k++) gfx_fill_rect(cx2-2+k,cy2  -k,1,2,nfg);
         } else {
             char nb[3]; nb[0]='0'+i+1; nb[1]=0;
-            wz_textc(cx2,cy2-wz_glyphh(10)/2,nb,nfg,nbg,10);
+            wz_textc(cx2,cy2-wz_glyphh(11)/2,nb,nfg,nbg,11);
         }
 
         /* label */
-        uint32_t lc  = act?C_SB_LBL_ACT:done?C_SB_LBL_DONE:C_SB_LBL_PEND;
-        uint32_t lbg = act?C_SB_ACTIVE_BG:C_SB_BG;
-        wz_text(42,sy+(SB_STEP_H/2)-wz_glyphh(12)/2,g_step_labels[i],lc,lbg,12);
+        uint32_t lc  = act?C_SB_LBL_ACT : done?C_SB_LBL_DONE : C_SB_LBL_PEND;
+        uint32_t lbg = act?C_SB_ACTIVE_BG : C_SB_BG;
+        wz_text(42, sy+(SB_STEP_H-wz_glyphh(13))/2, g_step_labels[i], lc, lbg, 13);
 
         sy+=SB_STEP_H;
     }
@@ -455,17 +494,17 @@ static void draw_taskbar(void){
  * Page header (title + accent bar + subtitle)
  * ═══════════════════════════════════════════════════════════════════════════ */
 static void draw_page_header(const char *title,const char *sub){
-    int ty=g_cont_y+28;
+    int ty=g_cont_y+32;
     wz_text(g_cont_x+PAD,ty,title,C_T1,C_PANEL,22);
-    /* accent bar: 32px wide, 3px tall, gradient #0EA5E9 -> #6366F1 (matches HTML .pbar) */
-    int bx=g_cont_x+PAD, by=ty+wz_glyphh(22)+8;
-    for(int i=0;i<32;i++){
-        int r=(int)((0x0E*(32-i)+0x63*i)/32);
-        int g2=(int)((0xA5*(32-i)+0x66*i)/32);
-        int b=(int)((0xE9*(32-i)+0xF1*i)/32);
-        gfx_fill_rect(bx+i,by,1,3,(uint32_t)(r<<16|g2<<8|b));
+    /* accent bar: 36px wide, 4px tall, gradient sky→indigo */
+    int bx=g_cont_x+PAD, by=ty+wz_glyphh(22)+10;
+    for(int i=0;i<36;i++){
+        int r2=(int)((0x0E*(36-i)+0x63*i)/36);
+        int g2=(int)((0xA5*(36-i)+0x66*i)/36);
+        int b2=(int)((0xE9*(36-i)+0xF1*i)/36);
+        gfx_fill_rect(bx+i,by,1,4,(uint32_t)(r2<<16|g2<<8|b2));
     }
-    if(sub) wz_text(g_cont_x+PAD,by+3+6,sub,C_T2,C_PANEL,13);
+    if(sub) wz_text(g_cont_x+PAD,by+4+8,sub,C_T2,C_PANEL,13);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -497,8 +536,12 @@ static int page_welcome(void){
     btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
     int hn=0,prev_btn=0;
 
-    /* content */
-    int lx=g_cont_x+PAD, ly=g_cont_y+80;
+    /* Drain any stale keypresses from previous page */
+    while(kbd_poll()!=-1){}
+
+    /* content — ly calculated from actual rendered heights */
+    int lx=g_cont_x+PAD;
+    int ly=g_cont_y+32+wz_glyphh(22)+10+4+8+wz_glyphh(13)+20;
     gfx_fill_rect(g_cont_x,g_cont_y,g_cont_w,g_cont_h,C_PANEL);
     draw_page_header("Welcome to OcarinaOs",
                      "Let's set up your system in a few simple steps.");
@@ -511,29 +554,31 @@ static int page_welcome(void){
         "Configure audio",
     };
     for(int i=0;i<4;i++){
-        /* bullet dot: gradient circle matching HTML .wdot */
-        gfx_fill_ellipse(lx+6,ly+gh14/2+1,4,4,C_ACCENT);
-        gfx_fill_ellipse(lx+6,ly+gh14/2+1,2,2,C_ACCENT2);
-        wz_text(lx+18,ly,items[i],C_T2,C_PANEL,14);
-        ly+=gh14+10;
+        /* gradient bullet dot */
+        int by2=ly+gh14/2;
+        gfx_fill_ellipse(lx+5,by2,5,5,C_ACCENT);
+        gfx_fill_ellipse(lx+5,by2,2,2,C_ACCENT2);
+        wz_text(lx+16,ly,items[i],C_T2,C_PANEL,14);
+        ly+=gh14+12;
     }
 
-    /* info card: HTML .info-card style */
-    ly+=12;
-    int cw=USE_W,ch=72;
-    /* gradient background: rgba(14,165,233,.06) to rgba(99,102,241,.06) approx */
+    /* info card */
+    ly+=16;
+    int cw=USE_W;
+    int line_h=wz_glyphh(12);
+    int ch=line_h*3+32;
     gfx_fill_rect_rounded(lx,ly,cw,ch,R_CARD_SM,0xEFF8FE);
-    /* border: rgba(14,165,233,.2) */
     gfx_draw_rect_rounded(lx,ly,cw,ch,R_CARD_SM,0xB3DFF7);
-    /* title line: accent color, bold feel via 13px */
+    gfx_fill_rect_rounded(lx,ly,3,ch,R_CARD_SM,C_ACCENT);  /* left accent stripe */
     int ity=ly+12;
-    wz_text(lx+14,ity,"Wi-Fi  *  Bluetooth  *  LAN  - taskbar tray",
+    /* wifi atlas icon */
+    wz_icon_at(lx+22, ity+line_h/2, icon_wifi, C_ACCENT, 0xFF000000u);
+    wz_text(lx+38,ity,"Wi-Fi  \xb7  Bluetooth  \xb7  LAN  available in the tray",
             C_ACCENT,0xEFF8FE,12);
-    /* body text */
-    wz_text(lx+14,ity+wz_glyphh(12)+6,
+    wz_text(lx+14,ity+line_h+5,
             "Click the tray icons at the bottom of the screen to change",
             C_T2,0xEFF8FE,12);
-    wz_text(lx+14,ity+wz_glyphh(12)*2+10,
+    wz_text(lx+14,ity+line_h*2+8,
             "network and audio settings at any time.",
             C_T2,0xEFF8FE,12);
 
@@ -541,14 +586,11 @@ static int page_welcome(void){
 
     for(;;){
         int mx=mouse_get_x(),my=mouse_get_y();
-
         int cur_btn=(int)(mouse_get_buttons()&1);
         int clicked=cur_btn&&!prev_btn; prev_btn=cur_btn;
         mx=mouse_get_x(); my=mouse_get_y();
-
         int nhn=btn_hov(&bnext,mx,my);
         if(nhn!=hn){hn=nhn;btn_draw(&bnext,hn);}
-
         if(clicked&&btn_hov(&bnext,mx,my)) return 1;
         int c=kbd_poll(); if(c=='\r'||c=='\n') return 1;
         taskbar_tick();
@@ -563,6 +605,9 @@ static int page_account(void){
     btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
     btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     int hn=0,hb=0,prev_btn=0;
+
+    /* Drain stale keypresses */
+    while(kbd_poll()!=-1){}
 
     int field_x=g_cont_x+PAD, field_w=USE_W, field_h=44;
     int uy=g_cont_y+100, py2=uy+field_h+36;
@@ -644,6 +689,9 @@ static int page_keyboard(void){
     btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     int hn=0,hb=0,prev_btn=0;
 
+    /* Drain stale keypresses */
+    while(kbd_poll()!=-1){}
+
     int sel=0;
     for(int i=0;i<4;i++) if(wz_streq(g_wz_config.kbd_layout,g_kbd_layouts[i].id)){sel=i;break;}
 
@@ -665,7 +713,10 @@ static int page_keyboard(void){
             for(int k=0;k<3;k++) gfx_fill_rect(cx2+cw2-20+k,cy2+16+k-1,1,2,C_BTN_FG);
             for(int k=0;k<5;k++) gfx_fill_rect(cx2+cw2-17+k,cy2+16+1-k,1,2,C_BTN_FG);
         }
-        int nx=cx2+(s?14:12),ny=cy2+12;
+        /* keyboard atlas icon top-left of card */
+        uint32_t ic=s?C_ACCENT:C_T3;
+        wz_icon_at(cx2+16, cy2+18, icon_kbd, ic, 0xFF000000u);
+        int nx=cx2+34, ny=cy2+8;
         wz_text(nx,ny,g_kbd_layouts[i].name,s?C_T1:C_T1,bg,13);
         wz_text(nx,ny+wz_glyphh(13)+5,g_kbd_layouts[i].sample,s?C_ACCENT:C_T2,bg,12);
         wz_text(nx,ny+wz_glyphh(13)+5+wz_glyphh(12)+4,g_kbd_layouts[i].region,C_T3,bg,11);
@@ -715,6 +766,8 @@ static int page_datetime(void){
     btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
     btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     int hn=0,hb=0,prev_btn=0;
+    /* Drain stale keypresses */
+    while(kbd_poll()!=-1){}
     int focus=0;
     int vals[5]={g_wz_config.year,g_wz_config.month,g_wz_config.day,
                  g_wz_config.hour,g_wz_config.minute};
@@ -823,6 +876,9 @@ static int page_sound(void){
     btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     int hn=0,hb=0,prev_btn=0;
 
+    /* Drain stale keypresses */
+    while(kbd_poll()!=-1){}
+
     sound_dev_t outs[SND_MAX]; int nout=sound_enum_outputs(outs,SND_MAX);
     if(nout<0)nout=0;
     int out_sel=0;
@@ -846,7 +902,10 @@ static int page_sound(void){
         gfx_fill_rect_rounded(lx,ry+2,USE_W,SND_ROW_H-4,R_CARD_SM,bg);
         gfx_draw_rect_rounded(lx,ry+2,USE_W,SND_ROW_H-4,R_CARD_SM,bdr);
         if(s) grad_h(lx,ry+2+(SND_ROW_H-4-22)/2,4,22,C_ACCENT,C_ACCENT2);
-        wz_text(lx+16,ry+(SND_ROW_H-wz_glyphh(13))/2,outs[i].name,
+        /* volume icon from atlas */
+        uint32_t ic=s?C_ACCENT:C_T3;
+        wz_icon_at(lx+20, ry+SND_ROW_H/2, icon_vol_high, ic, 0xFF000000u);
+        wz_text(lx+38,ry+(SND_ROW_H-wz_glyphh(13))/2,outs[i].name,
                 s?C_T1:C_T2,bg,13);
         if(s){
             int bw=wz_strw("Active",12)+14;
@@ -868,9 +927,10 @@ static int page_sound(void){
         gfx_fill_rect_rounded(lx+USE_W-mw,vol_y-8,mw,24,R_BADGE,mc);
         wz_textc(lx+USE_W-mw/2,vol_y-8+(24-wz_glyphh(12))/2,
                  muted?"Muted":"On",muted?C_BTN_FG:C_BTN_SEC_FG,mc,12);
-        /* mic */
+        /* mic section with atlas icon */
         gfx_fill_rect(lx,mic_y-20,USE_W,36,C_PANEL);
-        wz_text(lx,mic_y-18,"Microphone",C_T2,C_PANEL,12);
+        wz_icon_at(lx+10, mic_y-10, icon_mic, C_T2, 0xFF000000u);
+        wz_text(lx+24,mic_y-18,"Microphone",C_T2,C_PANEL,12);
         draw_vol_bar(lx,mic_y,vbar_w,mic_vol,0);
         char mb[8]; wz_itoa(mic_vol,mb); wz_strcat(mb,"%");
         wz_text(lx+vbar_w+10,mic_y-4,mb,C_T1,C_PANEL,13);
@@ -954,6 +1014,10 @@ static int page_done(void){
     btn_t bback ={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     int hs=0,hb=0,prev_btn=0;
 
+    /* Drain stale keypresses — critical: prevents Enter from previous page
+     * immediately triggering "Start OcarinaOs" and skipping this page.    */
+    while(kbd_poll()!=-1){}
+
     gfx_fill_rect(g_cont_x,g_cont_y,g_cont_w,g_cont_h,C_PANEL);
 
     /* success ring */
@@ -1024,6 +1088,28 @@ static int page_done(void){
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
+ * Repaint callback — called by taskbar.c when it needs to erase a popup.
+ * Redraws the sidebar + content panel so the area the popup covered is
+ * restored correctly instead of going black.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static void wz_repaint_region(int x, int y, int w, int h){
+    (void)x;(void)y;(void)w;(void)h;  /* ignored — full above-bar repaint */
+
+    draw_sidebar(g_current_page);
+    gfx_fill_rect(g_cont_x, g_cont_y, g_cont_w, g_cont_h, C_PANEL);
+
+    btn_t bback = {{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
+    btn_t bnext  = {{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
+    if(g_current_page == NUM_PAGES-1){
+        int sw2=wz_strw("Start OcarinaOs",13)+40;
+        bnext=(btn_t){{BTN_NEXT_X-(sw2-BTN_NEXT_W),BTN_NEXT_Y,sw2,BTN_H},
+                      "Start OcarinaOs",1};
+    }
+    draw_footer(g_current_page, &bback, &bnext, 0, 0);
+    taskbar_draw();
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
  * Entry point
  * ═══════════════════════════════════════════════════════════════════════════ */
 void setup_wizard_run(void){
@@ -1036,7 +1122,7 @@ void setup_wizard_run(void){
     g_cont_w = g_sw - SIDEBAR_W;
     g_tb_y   = g_sh - TB_H;
     g_foot_y = g_tb_y - FOOTER_H;
-    g_cont_h = g_foot_y;            /* content = screen - taskbar - footer */
+    g_cont_h = g_foot_y;
 
     /* Font sizes */
     font_atlas_init(10);
@@ -1051,14 +1137,16 @@ void setup_wizard_run(void){
     /* Taskbar must be up first */
     taskbar_init();
 
+    /* Register repaint callback so popup close/switch redraws the wizard
+     * page underneath instead of leaving a black rectangle.               */
+    taskbar_set_repaint_cb(wz_repaint_region);
+
     serial_puts("[Wizard] Starting full-screen wizard.\n");
 
-    /* Background: solid light grey for content side, dark for sidebar */
     gfx_fill_rect(0,0,g_sw,g_sh,C_BG);
 
     int page=0;
     while(page<NUM_PAGES){
-        /* Build buttons for this page */
         btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
         btn_t bnext;
         if(page==NUM_PAGES-1){
@@ -1071,6 +1159,7 @@ void setup_wizard_run(void){
 
         draw_chrome(page,&bback,&bnext,0,0);
 
+        g_current_page = page;   /* keep repaint callback in sync */
         int dir=0;
         switch(page){
             case 0: dir=page_welcome();  break;

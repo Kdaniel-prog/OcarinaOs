@@ -92,3 +92,15 @@ int  taskbar_popup_open (void);           /* returns 1 if any popup is visible *
 
 /* ── Convenience ─────────────────────────────────────────────────────────── */
 void taskbar_refresh_icon(tray_id_t id);  /* force-redraw one icon cell        */
+
+/*
+ * taskbar_set_repaint_cb()
+ *   Register a callback invoked whenever the taskbar needs to erase a popup.
+ *   The callback receives the bounding rect (x,y,w,h) that was covered and
+ *   should repaint that region with whatever content lives beneath it
+ *   (wizard page, desktop wallpaper, etc.).
+ *
+ *   Call once after taskbar_init() from setup_wizard_run() or boot_flow.c.
+ *   Pass NULL to reset to the built-in fallback fill.
+ */
+void taskbar_set_repaint_cb(void (*cb)(int x, int y, int w, int h));
