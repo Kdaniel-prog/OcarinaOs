@@ -12,8 +12,11 @@
  */
 #include "../../hal/limine_requests.h"
 
-/* Initialise the bitmap PMM from the Limine memory map */
-void   pmm_init(struct limine_memmap_response *memmap);
+/* Initialise the bitmap PMM from the Limine memory map.
+ * hhdm_offset: the HHDM base virtual address (phys + hhdm_offset = virt).
+ * Storing the bitmap at its HHDM address keeps it accessible from any
+ * pagemap — including kernel-thread pagemaps that lack identity mapping. */
+void   pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset);
 
 /* Allocate one 4 KB physical page — returns physical address, or NULL on OOM */
 void  *pmm_alloc(void);

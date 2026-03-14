@@ -7,11 +7,13 @@
 // Each bit = 1 physical page (4KB)
 // 0 = free, 1 = used
 
-static uint8_t  *bitmap      = NULL;
+static uint8_t  *bitmap      = NULL;  /* HHDM virtual pointer to bitmap */
+static uint64_t  bitmap_phys = 0;     /* physical base of bitmap region */
 static uint64_t  bitmap_size = 0; // in bytes
 static uint64_t  total_pages = 0;
 static uint64_t  free_pages  = 0;
 static uint64_t  base_addr   = 0; // lowest managed physical address
+static uint64_t  g_hhdm_off  = 0; // HHDM offset (set in pmm_init)
 
 static void bitmap_set(uint64_t page_idx) {
     bitmap[page_idx / 8] |= (1 << (page_idx % 8));
@@ -41,7 +43,8 @@ static void serial_hex(uint64_t val) {
     serial_puts(p);
 }
 
-void pmm_init(struct limine_memmap_response *memmap) {
+void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
+    g_hhdm_off = hhdm_offset;
     // Pass 1: find the highest physical address
     uint64_t highest = 0;
     for (uint64_t i = 0; i < memmap->entry_count; i++) {
@@ -57,8 +60,9 @@ void pmm_init(struct limine_memmap_response *memmap) {
     for (uint64_t i = 0; i < memmap->entry_count; i++) {
         struct limine_memmap_entry *e = memmap->entries[i];
         if (e->type == LIMINE_MEMMAP_USABLE && e->length >= bitmap_size) {
-            bitmap    = (uint8_t *)(uintptr_t)e->base;
-            base_addr = 0;
+            bitmap_phys = e->base;
+            bitmap      = (uint8_t *)(g_hhdm_off + e->base); /* HHDM virt addr */
+            base_addr   = 0;
             break;
         }
     }
@@ -85,7 +89,7 @@ void pmm_init(struct limine_memmap_response *memmap) {
     }
 
     // Mark bitmap pages as used
-    uint64_t bm_start = (uint64_t)(uintptr_t)bitmap / PAGE_SIZE;
+    uint64_t bm_start = bitmap_phys / PAGE_SIZE;
     uint64_t bm_pages = (bitmap_size + PAGE_SIZE - 1) / PAGE_SIZE;
     for (uint64_t p = bm_start; p < bm_start + bm_pages; p++) {
         if (!bitmap_test(p)) {

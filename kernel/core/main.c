@@ -284,13 +284,15 @@ void kmain(void) {
         serial_puts("[PMM] FATAL: No memory map from bootloader!\n");
         for (;;) __asm__ volatile ("hlt");
     }
-    pmm_init(limine_memmap_request.response);
-    serial_puts("[PMM] Physical memory manager initialized.\n");
-
     if (limine_hhdm_request.response == NULL) {
         serial_puts("[VMM] FATAL: No HHDM from bootloader!\n");
         for (;;) __asm__ volatile ("hlt");
     }
+    /* Pass HHDM offset to PMM so the bitmap lives at a HHDM virtual address,
+     * accessible from any pagemap (kernel-thread pagemaps lack identity map). */
+    pmm_init(limine_memmap_request.response, limine_hhdm_request.response->offset);
+    serial_puts("[PMM] Physical memory manager initialized.\n");
+
     vmm_init(limine_hhdm_request.response->offset);
 
     // GDT must come before syscall init (SYSRET needs user-space segments)
