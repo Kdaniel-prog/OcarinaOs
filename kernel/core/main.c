@@ -26,10 +26,10 @@
 #include "../../hal/kbd.h"
 #include "../../hal/gfx.h"
 #include "../../hal/mouse.h"
+#include "../../hal/bga.h"
+#include "../../hal/virtio_gpu.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/wm/wm.h"
-#include "../../kernel/security/caps.h"
-#include "../../kernel/security/perm.h"
 #include "../../kernel/shell/kshell.h"
 #include "../../kernel/boot/boot_flow.h"
 
@@ -256,12 +256,25 @@ void kmain(void) {
      * only.  The boot_flow thread draws its own graphical splash screen. */
     fb_set_silent(1);
 
-    /* ── Framebuffer: init so gfx calls work; text console remains silent ── */
+    /* ── Framebuffer + GPU init ─────────────────────────────────────────── */
     if (limine_fb_request.response &&
         limine_fb_request.response->framebuffer_count > 0) {
         struct limine_framebuffer *fb =
             limine_fb_request.response->framebuffers[0];
-        fb_init(fb->address, fb->width, fb->height, fb->pitch, fb->bpp);
+
+        /* Phase 17: BGA — upgrade to 1280×720 if Bochs VBE adapter is present.
+         * Works with QEMU -vga std (default) and VirtualBox.
+         * The framebuffer physical address (BAR0) stays the same; only the
+         * width, height, and pitch change. */
+        int fb_w = (int)fb->width, fb_h = (int)fb->height;
+        if (bga_try_set_mode(1280, 720)) {
+            fb_w = 1280; fb_h = 720;
+            serial_puts("[BGA] 1280x720x32 mode set.\n");
+        } else {
+            serial_puts("[BGA] Not found — keeping Limine resolution.\n");
+        }
+        fb_init(fb->address, (uint64_t)fb_w, (uint64_t)fb_h,
+                (uint64_t)fb_w * 4, fb->bpp);
     }
 
     serial_puts("[OcarinaOs] Kernel booted.\n");
@@ -286,6 +299,12 @@ void kmain(void) {
     idt_set_gate(32, irq0_handler, 0x8E);
     pit_init(100);
     heap_init();
+
+    /* Phase 19: VirtIO-GPU — GPU-backed display in QEMU.
+     * Requires: -machine q35 -vga none -device virtio-gpu-pci (UEFI boot).
+     * Falls back gracefully if the device is not present. */
+    virtio_gpu_init();
+
     kbd_init();
     mouse_init();
     mouse_set_button_handler(wm_handle_click);

@@ -152,15 +152,15 @@ static void do_pci_scan(void){
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
- * draw_logo — 480x320, box-filter, inverse-whiteness alpha
+ * boot_logo_draw_small — box-filter logo renderer, any target size
  *
  * alpha = 255 - min(r,g,b)
- *   Pure black pixel  → alpha = 0   → fully transparent  (no dark square)
+ *   Pure black pixel  → alpha = 0   → fully transparent
  *   Bright stroke     → alpha ≈ 255 → fully opaque
- * Pixels with alpha <= 3 are skipped entirely so the background stays clean.
+ * Pixels with alpha <= 3 are skipped so the background stays clean.
+ * Exported so the setup wizard sidebar can render the logo at small sizes.
  * ════════════════════════════════════════════════════════════════════════════ */
-static void draw_logo(int cx, int cy){
-    const int tgt_w=480,tgt_h=320;
+void boot_logo_draw_small(int cx, int cy, int tgt_w, int tgt_h){
     int x0=cx-tgt_w/2,y0=cy-tgt_h/2;
     uint64_t sw=fb_get_width(),sh=fb_get_height(),pitch=fb_get_pitch();
     uint8_t *base=fb_get_base();
@@ -178,7 +178,7 @@ static void draw_logo(int cx, int cy){
             uint8_t r=(uint8_t)(sr/cnt),g=(uint8_t)(sg/cnt),b=(uint8_t)(sb/cnt);
             uint8_t mn=(r<g)?(r<b?r:b):(g<b?g:b);
             int alpha=255-(int)mn;
-            if(alpha<=3) continue;   /* black bg → skip, no rectangle artifact */
+            if(alpha<=3) continue;
             int fx=x0+dx,fy=y0+dy;
             if((uint64_t)fx>=sw||(uint64_t)fy>=sh) continue;
             if(alpha>=252){
@@ -193,6 +193,10 @@ static void draw_logo(int cx, int cy){
             }
         }
     }
+}
+
+static void draw_logo(int cx, int cy){
+    boot_logo_draw_small(cx, cy, 480, 320);
 }
 
 static void draw_image_argb(int cx,int cy,const uint32_t *pixels,int iw,int ih){
@@ -282,18 +286,11 @@ static void animate_to(int from, int to, uint64_t ticks,
                        const char *label, int done){
     if(from>=to){update_splash(to,label,done);return;}
     int steps=to-from;
-    uint64_t spin_per_step=4000000ULL*ticks/(uint64_t)steps;
-    if(spin_per_step<50000ULL) spin_per_step=50000ULL;
     uint64_t tick_start=tick_count;
     uint64_t range=(uint64_t)steps;
     for(int p=from;p<=to;p++){
         uint64_t tick_target=tick_start+ticks*(uint64_t)(p-from)/range;
-        if(tick_count>tick_start){
-            while(tick_count<tick_target) __asm__ volatile("pause");
-        } else {
-            volatile uint64_t spin=0;
-            while(spin<spin_per_step){spin++;}
-        }
+        while(tick_count<tick_target) __asm__ volatile("sti; hlt");
         update_splash(p,label,0);
         if(pf_inb(0x64)&0x01){
             uint8_t sc=pf_inb(0x60);
@@ -350,6 +347,8 @@ static void work_final(void){
  * F2 (0x3C) or DEL (0x53) jump to firmware setup at any point.
  * ════════════════════════════════════════════════════════════════════════════ */
 static void bios_wait_countdown(int secs){
+    gfx_cursor_hide();
+
     gfx_fill_rect(0,0,g_sw,g_sh,COL_BG);
     draw_logo(g_sw/2,g_sh*25/100);
     draw_image_argb(g_sw/2,g_sh*87/100,title_text_pixels,title_text_w,title_text_h);
@@ -365,10 +364,12 @@ static void bios_wait_countdown(int secs){
     int hw=slen(hdr)*10;
     draw_str_aa(cx-hw/2,card_y+18,hdr,COL_ACCENT,1);
 
+    /* Ensure interrupts are enabled — hlt below requires IF=1 */
+    __asm__ volatile("sti");
+
     uint64_t start=tick_count;
     uint64_t total_t=(uint64_t)secs*100; /* 100 ticks/sec */
     int last_sec=-1;
-    int last_mx=-1,last_my=-1;
 
     while(1){
         uint64_t el=tick_count-start;
@@ -391,13 +392,7 @@ static void bios_wait_countdown(int secs){
             int sub_y=card_y+54;
             gfx_fill_rect(card_x+10,sub_y,cw-20,12,COL_MODAL_BG);
             int sw2=slen(sub)*10;
-            draw_str_aa(cx-sw2/2,sub_y,sub,0x3A5060,1);
-        }
-
-        int mx=(int)mouse_get_x(),my=(int)mouse_get_y();
-        if(mx!=last_mx||my!=last_my){
-            gfx_cursor_move(mx,my);
-            last_mx=mx; last_my=my;
+            draw_str_aa(cx-sw2/2,sub_y,sub,0xC0D0E0,1);
         }
 
         if(pf_inb(0x64)&0x01){
@@ -405,9 +400,13 @@ static void bios_wait_countdown(int secs){
             if(sc==0x3C||sc==0x53) firmware_enter_setup();
         }
 
-        __asm__ volatile("pause");
+        /* hlt: CPU sleeps until IRQ0 fires (every 10ms at 100Hz).
+         * This guarantees tick_count advances — unlike pause which
+         * may spin millions of iterations before QEMU delivers a tick. */
+        __asm__ volatile("sti; hlt");
     }
-    /* Countdown elapsed — fall through to desktop */
+    /* Countdown elapsed — show cursor, fall through to desktop */
+    gfx_cursor_show();
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
@@ -416,8 +415,9 @@ static void bios_wait_countdown(int secs){
 void boot_flow_run(void){
     kbd_f2_callback=firmware_enter_setup;
 
-    uint64_t ws=0;
-    while(tick_count==0&&ws<5000000ULL){ws++;__asm__ volatile("pause");}
+    /* Wait for PIT to start ticking — use hlt so IRQ0 can fire */
+    __asm__ volatile("sti");
+    while(tick_count==0) __asm__ volatile("sti; hlt");
 
     draw_splash_static();
     update_splash(0,"Initializing...",0);

@@ -260,21 +260,18 @@ static void desktop_event_loop(void) {
             /* Taskbar buttons */
             handle_taskbar_click(mx, my);
         }
+        if ((btn & 2) && !(prev_btn & 2)) {
+            wm_handle_click(mx, my, 2);
+        }
         prev_btn = btn;
 
         /* ── Keyboard routing ── */
         int c = kbd_poll();
         if (c != -1) {
-            int fid = wm_focused_id();
-            if (fid >= 0) {
-                window_t *fw = wm_get(fid);
-                if (fw && fw->on_key)
-                    fw->on_key(fw->userdata, (char)c);
-                else
-                    kshell_feed((char)c);
-            } else {
-                kshell_feed((char)c);
-            }
+            /* wm.h has no focus/on_key system — feed all keyboard input
+             * directly to the kshell. To add per-window keyboard routing,
+             * add on_key + focused tracking to wm_window_t first. */
+            kshell_feed((char)c);
         }
 
         /* ── Clock: redraw once per second ── */
@@ -301,6 +298,9 @@ void desktop_start(void) {
     draw_desktop_bg();
     draw_watermark();
     draw_taskbar();
+
+    /* Cursor is now on top of the fully-painted desktop */
+    gfx_cursor_show();
 
     /* Open the built-in terminal window */
     term_init(20, 20);

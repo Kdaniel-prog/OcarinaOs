@@ -73,7 +73,20 @@ void kbd_irq_c(void) {
         /* Right Ctrl — treat same as Left Ctrl */
         if (key == 0x1D) { kbd_ctrl = !released; return; }
 
-        /* Extended cursor/nav keys — ignore for now */
+        /* DEL (E0 53) — BIOS setup entry */
+        if (key == 0x53 && !released && kbd_f2_callback) {
+            kbd_f2_callback();
+            return;
+        }
+
+        /* Arrow keys — forward to ring buffer as raw scan codes */
+        if (!released) {
+            if (key == 0x48) { kbd_push(0x48); return; } /* Up    */
+            if (key == 0x50) { kbd_push(0x50); return; } /* Down  */
+            if (key == 0x4B) { kbd_push(0x4B); return; } /* Left  */
+            if (key == 0x4D) { kbd_push(0x4D); return; } /* Right */
+            /* Home / End / PgUp / PgDn / Insert — ignore */
+        }
         return;
     }
 

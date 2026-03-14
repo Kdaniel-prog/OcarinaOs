@@ -1,11 +1,15 @@
 [OcarinaOs] Kernel booted.
-[PMM] Total pages: 0x10000000  Free pages: 0xde33
+[PMM] Total pages: 0x10000000  Free pages: 0xcfbc
 [PMM] Physical memory manager initialized.
 [VMM] HHDM offset: 0xffff800000000000
 [VMM] Paging active, kernel pagemap loaded.
 [GDT] Initialized with user-space segments and TSS.
 [IDT] Initialized, PIC remapped.
 [PIT] Timer initialized at ~100 Hz.
+[Heap] Kernel heap initialized (2 MB).
+[KBD] PS/2 keyboard initialized (layout: US QWERTY).
+[Mouse] PS/2 mouse initialized.
+[WM] Window manager initialized (Phase 12 compositor).
 [SCHED] Scheduler initialized.
 [SYSCALL] Linux syscall interface initialized.
 [NT] NT syscall table initialized.
@@ -16,7 +20,7 @@
 [IPC] Bridge initialized.
 [Mach] Mach/BSD syscall table initialized.
 [OcarinaOs] All subsystems initialized.
-[OcarinaOs] Phase 6: Linux + Windows + macOS personalities active.
+[OcarinaOs] Phase 7b: Linux + Windows + macOS + interactive kshell active.
 [OcarinaOs] Linux module: /userspace/hello
 [EXEC] ELF loaded: entry=0x0000000000401000 brk=0x0000000000403000
 [EXEC] Linux process queued.
@@ -32,6 +36,18 @@ Hello from Linux userspace!
 Hello from Windows userspace!
 [NT] NtTerminateProcess: process exiting.
 [Mach] Entering macOS userspace: rip=0x0000000100001000 rsp=0x00007FFFFFFFEFF0
-
-[EXCEPTION] #PF Page Fault  vec=0x0E  err=0x0000000000000015  rip=0x0000000100001000  cs=0x23
-[EXCEPTION] System halted.
+Hello from macOS userspace!
+[Mach] BSD exit: process exiting.
+[Boot] PMM free pages: 53104
+[PCI] Host Bridge
+[PCI] ISA Bridge
+[PCI] VGA Display
+[PCI] Ethernet
+[Boot] VFS: ramfs root mounted, devfs + procfs active.
+[Boot] Linux LSTAR MSR verified.
+[Boot] Windows NT syscall gate verified.
+[Boot] macOS Mach-O personality ready.
+[Boot] Scheduler verified.
+[Boot] Finalizing OS startup.
+[COUNT] start tick=ÿ
+[COUNT] rem=5

@@ -1,45 +1,91 @@
 /*
- * compositor.h — OcarinaOs Canvas Compositor  (Phase 14)
+ * kernel/gui/compositor.h — OcarinaOs RGBA compositor  (P3-P6)
  *
- * The compositor owns the framebuffer write path.
- * Every frame it blits dirty window canvases in Z order onto the framebuffer.
+ * Each window / widget owns a compositor_surface_t that holds a BGRA
+ * pixel buffer.  compositor_flush() iterates all visible surfaces in
+ * z-order, alpha-blends them into the framebuffer, then (if VirtIO-GPU
+ * is active) issues a TRANSFER_TO_HOST_2D + RESOURCE_FLUSH so the host
+ * display updates without any separate memcpy.
  *
- * Flow:
- *   1. Desktop event loop calls compositor_tick() once per iteration.
- *   2. compositor_tick() walks the WM z-stack bottom→top.
- *   3. For each window with a dirty canvas it blits the canvas pixels.
- *   4. Finally redraws the software cursor on top.
- *
- * Nothing else should write directly to the framebuffer during normal
- * operation — fb_putc / fb_draw_* are still used by the terminal widget
- * but routed through term_putc which writes to the terminal's canvas.
+ * Phase map:
+ *   P3 — this file + compositor.c (surface create/blit/flush, CPU path)
+ *   P4 — widgets gain a surface pointer; mark_dirty / selective redraw
+ *   P5 — wm_window_t gains a surface; drag/resize touch only the surface
+ *   P6 — compositor_flush() calls virtio_gpu_flush() when driver active
  */
-#pragma once
-#include "canvas.h"
+
+#ifndef COMPOSITOR_H
+#define COMPOSITOR_H
+
 #include <stdint.h>
 
-/* ── Compositor init ─────────────────────────────────────────────────────── */
+/* ── Surface ──────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    uint32_t *pixels;   /* BGRA 32-bit, width × height, row-major           */
+    int x, y;           /* position in screen coordinates                    */
+    int w, h;           /* dimensions in pixels                              */
+    int z;              /* paint order — higher z drawn on top               */
+    int visible;        /* 0 = skip during flush                             */
+    int dirty;          /* set by widget/wm code; cleared after blit        */
+} compositor_surface_t;
+
+/* ── Lifecycle ────────────────────────────────────────────────────────────── */
+
+/*
+ * compositor_init — must be called once before any other compositor call.
+ * Registers the framebuffer dimensions; resets the surface table.
+ */
 void compositor_init(void);
 
-/* ── Per-frame composite pass ────────────────────────────────────────────── */
 /*
- * Call once per event-loop iteration.
- * Blits all dirty canvases to the framebuffer in z-order.
- * Clears dirty flags after blitting.
- * Forces a desktop background repaint if any window moved or closed.
+ * compositor_create_surface — allocate a pixel buffer and register the
+ * surface for compositing.  Returns NULL on OOM or if the surface table
+ * is full (COMPOSITOR_MAX_SURFACES).
+ *
+ * The pixel buffer is zero-initialised (fully transparent black).
  */
-void compositor_tick(void);
+compositor_surface_t *compositor_create_surface(int x, int y, int w, int h, int z);
 
-/* ── Force full redraw next tick ─────────────────────────────────────────── */
-void compositor_invalidate(void);
-
-/* ── Per-window canvas registry ──────────────────────────────────────────── */
 /*
- * Associate a canvas with a WM window id.
- * The compositor will blit this canvas at (window->x, window->y) each frame.
+ * compositor_destroy_surface — free pixel buffer and remove from table.
  */
-int  compositor_register_canvas  (int win_id, canvas_t *canvas);
-void compositor_unregister_canvas(int win_id);
+void compositor_destroy_surface(compositor_surface_t *s);
 
-/* Get the canvas for a window (NULL if not registered). */
-canvas_t *compositor_get_canvas(int win_id);
+/* ── Drawing helpers ──────────────────────────────────────────────────────── */
+
+/*
+ * compositor_fill — fill a rectangle inside a surface with a solid BGRA colour.
+ * Coordinates are relative to the surface origin.  Clipped to surface bounds.
+ */
+void compositor_fill(compositor_surface_t *s,
+                     int rx, int ry, int rw, int rh,
+                     uint32_t bgra);
+
+/*
+ * compositor_mark_dirty — set s->dirty = 1.
+ * Widgets and wm code call this whenever they update pixels.
+ */
+static inline void compositor_mark_dirty(compositor_surface_t *s)
+{ if (s) s->dirty = 1; }
+
+/* ── Flush ────────────────────────────────────────────────────────────────── */
+
+/*
+ * compositor_flush — composite all visible surfaces onto the framebuffer
+ * in ascending z-order, then push to display.
+ *
+ * CPU path  : Porter-Duff "over" alpha blend → write to linear framebuffer.
+ * VirtIO path : same blit, then virtio_gpu_flush(0, 0, width, height).
+ *
+ * Only surfaces with dirty=1 are re-blended; the rest are skipped.
+ * After blending a dirty surface, dirty is cleared.
+ *
+ * Call this once per event-loop iteration, after all widget/wm redraws.
+ */
+void compositor_flush(void);
+
+/* ── Tunable ──────────────────────────────────────────────────────────────── */
+#define COMPOSITOR_MAX_SURFACES  128
+
+#endif /* COMPOSITOR_H */

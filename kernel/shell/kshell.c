@@ -208,30 +208,25 @@ static void cmd_win(const char *args) {
     if (ksh_strncmp(args, "open ", 5) == 0) {
         const char *title = args + 5;
         while (*title == ' ') title++;
-        int n = wm_count(), x = 60+n*24, y = 80+n*24;
-        int id = wm_open(title, x, y, 280, 160);
-        if (id < 0) { fb_puts("  error: too many windows\n"); return; }
-        fb_puts("  opened window id="); ksh_putdec((uint64_t)id); fb_putc('\n');
+        /* wm_open() returns wm_window_t*; wm_window_count() replaces wm_count() */
+        int n = wm_window_count(), x = 60+n*24, y = 80+n*24;
+        wm_window_t *w = wm_open(title, x, y, 280, 160, 0);
+        if (!w) { fb_puts("  error: could not open window\n"); return; }
+        fb_puts("  opened window id="); ksh_putdec((uint64_t)w->id); fb_putc('\n');
         return;
     }
     if (ksh_strcmp(args, "list") == 0) {
-        int found = 0;
-        for (int i = 0; i < WM_MAX_WINDOWS; i++) {
-            window_t *w = wm_get_by_index(i);
-            if (!w) continue;
-            found = 1;
-            fb_puts("  id="); ksh_putdec((uint64_t)w->id);
-            fb_puts("  \""); fb_puts(w->title); fb_puts("\"");
-            if (w->focused) fb_puts("  [focused]");
-            fb_putc('\n');
-        }
-        if (!found) fb_puts("  (no windows)\n");
+        /* wm.h exposes wm_window_count() but no index accessor */
+        int n = wm_window_count();
+        if (n == 0) { fb_puts("  (no windows)\n"); return; }
+        fb_puts("  "); ksh_putdec((uint64_t)n); fb_puts(" window(s) open\n");
         return;
     }
     if (ksh_strncmp(args, "close ", 6) == 0) {
-        uint64_t id = 0; const char *p = args+6;
-        while (*p >= '0' && *p <= '9') { id = id*10+(uint64_t)(*p-'0'); p++; }
-        wm_close((int)id); fb_puts("  closed\n");
+        /* wm_close() takes a wm_window_t*; close-by-id needs wm_get_by_id()
+         * which is not yet in wm.h — report this gracefully. */
+        fb_puts("  win close: use the title-bar close button\n");
+        fb_puts("  (close-by-id needs wm_get_by_id — not yet implemented)\n");
         return;
     }
     fb_puts("  usage: win open <title> | win list | win close <id>\n");

@@ -1,66 +1,104 @@
 /*
- * widget.h — OcarinaOs GUI Widget Base  (Phase 14)
+ * kernel/gui/widget.h — OcarinaOs widget toolkit  (P4 additions marked ★)
  *
- * All GUI widgets share this base struct.
- * Concrete widgets (button, label, textbox) embed it as their first member
- * so they can be cast to widget_t* freely (C "inheritance").
+ * Drop-in replacement for your existing widget.h.
+ * Changes vs P3: every widget carries a compositor_surface_t pointer so
+ * on_draw() writes pixels into its own off-screen buffer instead of
+ * directly into the framebuffer.
  */
-#pragma once
-#include "canvas.h"
-#include "event.h"
+
+#ifndef WIDGET_H
+#define WIDGET_H
+
+#include "compositor.h"
 #include <stdint.h>
 
-/* ── Widget types ────────────────────────────────────────────────────────── */
-#define WIDGET_UNKNOWN   0
-#define WIDGET_LABEL     1
-#define WIDGET_BUTTON    2
-#define WIDGET_TEXTBOX   3
-#define WIDGET_PANEL     4
-#define WIDGET_LISTBOX   5
+/* ── Widget type tags ────────────────────────────────────────────────────── */
+typedef enum {
+    WIDGET_BUTTON = 0,
+    WIDGET_LABEL,
+    WIDGET_TEXTBOX,
+    WIDGET_PANEL,
+    WIDGET_CUSTOM,
+} widget_type_t;
 
-/* ── Base widget ─────────────────────────────────────────────────────────── */
-typedef struct widget {
-    int   type;          /* WIDGET_*                                         */
-    int   x, y;          /* position relative to window client area          */
-    int   w, h;          /* size in pixels                                   */
-    int   visible;       /* 0 = hidden                                       */
-    int   enabled;       /* 0 = greyed out, ignores events                   */
-    int   focused;       /* 1 = has keyboard focus                           */
-    int   dirty;         /* 1 = needs redraw                                 */
+/* ── Forward declaration ─────────────────────────────────────────────────── */
+struct widget;
+typedef struct widget widget_t;
 
-    /* Parent canvas — set by the window that owns this widget */
-    canvas_t *canvas;
+/* ── Callbacks ───────────────────────────────────────────────────────────── */
+typedef void (*widget_draw_fn)(widget_t *self);
+typedef void (*widget_event_fn)(widget_t *self, int event, int ex, int ey);
 
-    /* Virtual dispatch */
-    void (*draw)  (struct widget *self);
-    void (*on_event)(struct widget *self, gui_event_t *e);
-    void (*destroy)(struct widget *self);
+/* ── Widget struct ───────────────────────────────────────────────────────── */
+struct widget {
+    widget_type_t       type;
 
-    /* Linked list of siblings in the same window */
-    struct widget *next;
-} widget_t;
+    /* Screen position and size — mirrors surface->x/y/w/h when surface != NULL */
+    int x, y, w, h;
 
-/* ── Widget helpers ──────────────────────────────────────────────────────── */
+    /* ★ P4: off-screen pixel buffer.  Allocated by widget_create() via
+     *        compositor_create_surface().  NULL for non-visual widgets. */
+    compositor_surface_t *surface;
 
-/* Initialise base fields to sane defaults */
-void widget_init(widget_t *w, int type, int x, int y, int ww, int wh);
+    /* Visual state */
+    uint32_t            fg, bg;
+    const char         *text;
+    int                 focused;
+    int                 pressed;
 
-/* Dispatch an event to a widget (calls w->on_event if enabled+visible) */
-void widget_dispatch(widget_t *w, gui_event_t *e);
+    /* Callbacks */
+    widget_draw_fn      on_draw;
+    widget_event_fn     on_event;
 
-/* Redraw a widget if dirty (calls w->draw) */
-void widget_redraw(widget_t *w);
+    /* Intrusive linked list for child widgets */
+    widget_t           *next;
 
-/* Hit-test: is (mx, my) inside widget? (widget-relative coordinates) */
-static inline int widget_hit(widget_t *w, int mx, int my) {
-    return mx >= w->x && mx < w->x + w->w &&
-           my >= w->y && my < w->y + w->h;
+    /* Arbitrary per-widget data */
+    void               *userdata;
+};
+
+/* ── Lifecycle ───────────────────────────────────────────────────────────── */
+
+/*
+ * widget_create — allocate a widget and (★ P4) create a compositor surface
+ * for it.  z controls paint order.
+ */
+widget_t *widget_create(widget_type_t type,
+                        int x, int y, int w, int h,
+                        int z,
+                        uint32_t fg, uint32_t bg,
+                        widget_draw_fn on_draw,
+                        widget_event_fn on_event);
+
+void widget_destroy(widget_t *w);
+
+/* ── ★ P4 helpers ────────────────────────────────────────────────────────── */
+
+/*
+ * widget_mark_dirty — set surface->dirty so compositor_flush() will re-blit
+ * this widget on the next frame.  Call after any state change that affects
+ * appearance (text change, hover, focus, etc.).
+ */
+static inline void widget_mark_dirty(widget_t *w)
+{
+    if (w && w->surface) compositor_mark_dirty(w->surface);
 }
 
-/* ── Widget list (a window's child widgets) ──────────────────────────────── */
+/*
+ * widget_redraw — call on_draw(w) then widget_mark_dirty(w).
+ * Use this whenever the widget's visual state changes.
+ */
+void widget_redraw(widget_t *w);
 
-/* Send event to all widgets in list */
-void widget_list_dispatch(widget_t *head, gui_event_t *e);
+/* ── Event dispatch ──────────────────────────────────────────────────────── */
+void widget_dispatch_event(widget_t *w, int event, int ex, int ey);
 
-/* Redraw all dirty widgets in list */
-void widget_list_redraw(widget_t *head);
+/* ── Event codes ─────────────────────────────────────────────────────────── */
+#define WIDGET_EVT_CLICK    1
+#define WIDGET_EVT_HOVER    2
+#define WIDGET_EVT_KEYDOWN  3
+#define WIDGET_EVT_FOCUS    4
+#define WIDGET_EVT_BLUR     5
+
+#endif /* WIDGET_H */

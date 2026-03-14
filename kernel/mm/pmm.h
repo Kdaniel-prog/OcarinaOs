@@ -23,3 +23,12 @@ void   pmm_free(void *page);
 
 /* Return the number of currently free physical pages */
 size_t pmm_free_pages(void);
+
+/*
+ * pmm_alloc_contiguous — allocate n physically-contiguous 4 KB pages.
+ *
+ * Returns the base physical address of the first page, or NULL if no
+ * contiguous run of n free pages exists.  Used by drivers that need a
+ * single scatter-gather entry (e.g. VirtIO-GPU backbuffer, virtqueues).
+ */
+void  *pmm_alloc_contiguous(uint64_t n);

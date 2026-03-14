@@ -86,7 +86,7 @@ static void wline_kv(int wx, int wy, int line,
 #define TERM2_ROWS  16
 
 typedef struct {
-    int  win_id;
+    wm_window_t *win;
     char lines[TERM2_ROWS][TERM2_COLS + 1];
     int  nlines;
     char input[TERM2_COLS + 1];
@@ -135,13 +135,12 @@ static void term2_key(void *ud, char c) {
         s->input[s->input_len]   = '\0';
     }
     /* redraw immediately so user sees typed char */
-    window_t *w = wm_get(s->win_id);
-    if (w) term2_draw(ud);
+    if (s->win) term2_draw(ud);
 }
 
 static void term2_draw(void *ud) {
     term2_state_t *s = (term2_state_t *)ud;
-    window_t *w = wm_get(s->win_id);
+    wm_window_t *w = s->win;
     if (!w) return;
     int wx = w->x, wy = w->y;
     int body_y = wy + 29;
@@ -165,20 +164,20 @@ static void term2_draw(void *ud) {
 }
 
 int app_open_terminal(void) {
-    int n = wm_count();
-    int id = wm_open("Terminal", 80 + n*20, 60 + n*20, TERM2_W, TERM2_H);
-    if (id < 0) return -1;
-    g_term2.win_id    = id;
+    int n = wm_window_count();
+    wm_window_t *win = wm_open("Terminal", 80 + n*20, 60 + n*20, TERM2_W, TERM2_H, 0);
+    if (!win) return -1;
+    g_term2.win       = win;
     g_term2.nlines    = 0;
     g_term2.input_len = 0;
     g_term2.input[0]  = '\0';
     term2_append(&g_term2, "OcarinaOs Terminal  [Phase 16]");
     term2_append(&g_term2, "Click here to focus, then type.");
     term2_append(&g_term2, "Enter submits.  Output -> main term.");
-    window_t *w = wm_get(id);
-    if (w) { w->on_draw = term2_draw; w->on_key = term2_key; w->userdata = &g_term2; }
+    win->userdata = &g_term2;
+    term2_draw(&g_term2);
     serial_puts("[App] Terminal window opened.\n");
-    return id;
+    return win->id;
 }
 
 /* ══════════════════════════════════════════════════════════════════════════ *
@@ -190,7 +189,7 @@ int app_open_terminal(void) {
 #define FM_MAX_ENTRIES 16
 
 typedef struct {
-    int     win_id;
+    wm_window_t *win;
     char    names[FM_MAX_ENTRIES][64];
     uint16_t types[FM_MAX_ENTRIES];
     int     count;
@@ -211,7 +210,7 @@ static void fm_refresh(fm_state_t *s) {
 
 static void fm_draw(void *ud) {
     fm_state_t *s = (fm_state_t *)ud;
-    window_t *w = wm_get(s->win_id);
+    wm_window_t *w = s->win;
     if (!w) return;
     int wx = w->x, wy = w->y;
 
@@ -251,16 +250,16 @@ static void fm_draw(void *ud) {
 }
 
 int app_open_filemanager(void) {
-    int n = wm_count();
-    int id = wm_open("File Manager", 120 + n*20, 80 + n*20, FM_W, FM_H);
-    if (id < 0) return -1;
-    g_fm.win_id  = id;
+    int n = wm_window_count();
+    wm_window_t *win = wm_open("File Manager", 120 + n*20, 80 + n*20, FM_W, FM_H, 0);
+    if (!win) return -1;
+    g_fm.win      = win;
     g_fm.selected = 0;
     fm_refresh(&g_fm);
-    window_t *w = wm_get(id);
-    if (w) { w->on_draw = fm_draw; w->userdata = &g_fm; }
+    win->userdata = &g_fm;
+    fm_draw(&g_fm);
     serial_puts("[App] File Manager opened.\n");
-    return id;
+    return win->id;
 }
 
 /* ══════════════════════════════════════════════════════════════════════════ *
@@ -276,7 +275,7 @@ int app_open_filemanager(void) {
 #define TE_LINE_LEN  56
 
 typedef struct {
-    int  win_id;
+    wm_window_t *win;
     char filename[64];
     char lines[TE_MAX_LINES][TE_LINE_LEN+1];
     int  line_count;
@@ -316,7 +315,7 @@ static void te_load(te_state_t *s, const char *path) {
 
 static void te_draw(void *ud) {
     te_state_t *s = (te_state_t *)ud;
-    window_t *w = wm_get(s->win_id);
+    wm_window_t *w = s->win;
     if (!w) return;
     int wx = w->x, wy = w->y;
 
@@ -349,21 +348,21 @@ static void te_draw(void *ud) {
 }
 
 int app_open_texteditor(void) {
-    int n = wm_count();
-    int id = wm_open("Text Editor", 100 + n*20, 70 + n*20, TE_W, TE_H);
-    if (id < 0) return -1;
-    g_te.win_id = id;
-    g_te.dirty  = 0;
+    int n = wm_window_count();
+    wm_window_t *win = wm_open("Text Editor", 100 + n*20, 70 + n*20, TE_W, TE_H, 0);
+    if (!win) return -1;
+    g_te.win   = win;
+    g_te.dirty = 0;
 
     /* Try to open boot.log as default file */
     const char *def = "boot.log";
     int k=0; while(def[k]) { g_te.filename[k]=def[k]; k++; } g_te.filename[k]='\0';
     te_load(&g_te, "/boot.log");
 
-    window_t *w = wm_get(id);
-    if (w) { w->on_draw = te_draw; w->userdata = &g_te; }
+    win->userdata = &g_te;
+    te_draw(&g_te);
     serial_puts("[App] Text Editor opened.\n");
-    return id;
+    return win->id;
 }
 
 /* ══════════════════════════════════════════════════════════════════════════ *
@@ -373,7 +372,7 @@ int app_open_texteditor(void) {
 #define SI_W  400
 #define SI_H  300
 
-typedef struct { int win_id; } si_state_t;
+typedef struct { wm_window_t *win; } si_state_t;
 static si_state_t g_si;
 
 /* PCI count stored from boot_flow scan — we re-scan here for freshness */
@@ -423,7 +422,7 @@ static void si_scan_pci(void) {
 
 static void si_draw(void *ud) {
     si_state_t *s = (si_state_t *)ud;
-    window_t *w = wm_get(s->win_id);
+    wm_window_t *w = s->win;
     if (!w) return;
     int wx = w->x, wy = w->y;
 
@@ -467,13 +466,13 @@ static void si_draw(void *ud) {
 }
 
 int app_open_sysinfo(void) {
-    int n = wm_count();
-    int id = wm_open("System Info", 140 + n*20, 90 + n*20, SI_W, SI_H);
-    if (id < 0) return -1;
-    g_si.win_id = id;
+    int n = wm_window_count();
+    wm_window_t *win = wm_open("System Info", 140 + n*20, 90 + n*20, SI_W, SI_H, 0);
+    if (!win) return -1;
+    g_si.win = win;
     si_scan_pci();
-    window_t *w = wm_get(id);
-    if (w) { w->on_draw = si_draw; w->userdata = &g_si; }
+    win->userdata = &g_si;
+    si_draw(&g_si);
     serial_puts("[App] System Info opened.\n");
-    return id;
+    return win->id;
 }

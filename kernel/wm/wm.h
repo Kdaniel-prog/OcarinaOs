@@ -1,68 +1,121 @@
-#pragma once
+/*
+ * kernel/wm/wm.h — OcarinaOs window manager  (P5 additions marked ★)
+ *
+ * Each window now owns a compositor_surface_t.  The WM composites surfaces
+ * in z-order via compositor_flush(); drag, resize, and minimize operate on
+ * the surface position/visibility rather than writing to the framebuffer.
+ */
+
+#ifndef WM_H
+#define WM_H
+
+#include "../gui/compositor.h"
 #include <stdint.h>
 
-/* ── Geometry ────────────────────────────────────────────────────────────── */
-#define WM_MAX_WINDOWS  16
-#define WM_TITLE_H      28          /* title bar height in pixels            */
-
-/* ── Window state flags ──────────────────────────────────────────────────── */
-#define WM_STATE_NORMAL    0
-#define WM_STATE_MINIMIZED 1
-#define WM_STATE_MAXIMIZED 2
+/* ── Window flags ────────────────────────────────────────────────────────── */
+#define WM_FLAG_RESIZABLE    (1 << 0)
+#define WM_FLAG_BORDERLESS   (1 << 1)
+#define WM_FLAG_TOPMOST      (1 << 2)
+#define WM_FLAG_NO_TITLEBAR  (1 << 3)
 
 /* ── Window struct ───────────────────────────────────────────────────────── */
-typedef struct window {
-    int      id;
-    char     title[64];
+typedef struct wm_window {
+    int id;
+    int x, y, w, h;
+    int z;                         /* paint order                            */
+    int visible;
+    int minimized;
+    int maximized;
 
-    /* current on-screen geometry */
-    int      x, y, w, h;
+    /* ★ P5: off-screen pixel buffer for this window's client area.
+     *        Allocated by wm_open(), freed by wm_close(). */
+    compositor_surface_t *surface;
 
-    /* saved geometry for restore-from-maximize */
-    int      saved_x, saved_y, saved_w, saved_h;
+    /* Title bar */
+    char  title[64];
+    uint32_t title_fg, title_bg;
 
-    int      visible;   /* 0 = hidden / minimized */
-    int      focused;
-    int      state;     /* WM_STATE_* */
+    /* Drag state */
+    int   drag_active;
+    int   drag_ox, drag_oy;        /* cursor offset into title bar           */
 
-    /* Z-order: index in the global z_stack[] array (0 = bottom) */
-    int      z;
+    /* Saved geometry for restore-from-maximise */
+    int   saved_x, saved_y, saved_w, saved_h;
 
-    /* content callback – called after chrome is drawn */
-    void   (*on_draw)(void *userdata);
+    uint32_t flags;
 
-    /* keyboard callback – called when this window has focus */
-    void   (*on_key)(void *userdata, char c);
+    /* Intrusive linked list */
+    struct wm_window *next;
 
-    void    *userdata;
-} window_t;
+    void *userdata;
+} wm_window_t;
 
-/* ── Public API ──────────────────────────────────────────────────────────── */
+/* ── Init ────────────────────────────────────────────────────────────────── */
+void wm_init(void);
 
-/* Lifecycle */
-void      wm_init      (void);
-int       wm_open      (const char *title, int x, int y, int w, int h);
-void      wm_close     (int id);
+/* ── Lifecycle ───────────────────────────────────────────────────────────── */
 
-/* Redraw */
-void      wm_redraw    (int id);
-void      wm_redraw_all(void);
+/*
+ * wm_open — create a window, allocate its compositor surface, push onto
+ * z-stack.  Returns the new window or NULL on error.
+ */
+wm_window_t *wm_open(const char *title,
+                      int x, int y, int w, int h,
+                      uint32_t flags);
 
-/* State changes */
-void      wm_minimize  (int id);
-void      wm_maximize  (int id);
-void      wm_restore   (int id);
+/*
+ * wm_close — hide, free surface, remove from stack.
+ */
+void wm_close(wm_window_t *win);
 
-/* Z-order */
-void      wm_raise     (int id);   /* bring to top of stack   */
-void      wm_lower     (int id);   /* send to bottom of stack */
+/* ── Compositing ─────────────────────────────────────────────────────────── */
 
-/* Input routing */
-void      wm_handle_click(int mx, int my, uint8_t btn);
-void      wm_handle_move (int mx, int my, uint8_t buttons);
+/*
+ * wm_redraw — signal that all visible windows need repainting.
+ * Sets dirty=1 on every window surface; compositor_flush() will re-blit.
+ *
+ * For incremental updates (single window repaint) just set
+ *   win->surface->dirty = 1
+ * and call compositor_flush() at end of event loop.
+ */
+void wm_redraw(void);
 
-/* Queries */
-window_t *wm_get          (int id);
-window_t *wm_get_by_index (int slot);  /* slot 0..WM_MAX_WINDOWS-1 */
-int       wm_count        (void);
-int       wm_focused_id   (void);      /* id of focused window, or -1 */
+/* ── Window operations ───────────────────────────────────────────────────── */
+
+/* ★ P5: these manipulate surface->x/y/visible; no direct fb writes */
+void wm_move   (wm_window_t *win, int new_x, int new_y);
+void wm_resize (wm_window_t *win, int new_w, int new_h);
+void wm_minimize(wm_window_t *win);
+void wm_restore (wm_window_t *win);
+void wm_maximize(wm_window_t *win);
+void wm_raise   (wm_window_t *win);
+
+/* ── Event / hit test ────────────────────────────────────────────────────── */
+
+/*
+ * wm_hit — return topmost visible window containing (x, y), or NULL.
+ */
+wm_window_t *wm_hit(int x, int y);
+
+/*
+ * wm_handle_mouse — process a mouse event (called from mouse IRQ callback
+ * or main event loop).  Drives drag, resize, raise-on-click.
+ */
+void wm_handle_mouse(int x, int y, int buttons);
+
+/*
+ * wm_handle_click — alias registered with mouse_set_button_handler().
+ * Fires only on button PRESS edge; 'pressed' is the newly-pressed bitmask.
+ */
+void wm_handle_click(int x, int y, uint8_t pressed);
+
+/*
+ * wm_handle_move — alias registered with mouse_set_move_handler().
+ * Fires on every mouse packet; 'buttons' is the currently-held bitmask.
+ */
+void wm_handle_move(int x, int y, uint8_t buttons);
+
+/* ── Accessors ───────────────────────────────────────────────────────────── */
+int wm_window_count(void);
+
+#endif /* WM_H */

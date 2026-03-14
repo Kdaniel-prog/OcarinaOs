@@ -1,39 +1,62 @@
 /*
- * widget.c — OcarinaOs GUI Widget Base  (Phase 14)
+ * kernel/gui/widget.c — OcarinaOs widget toolkit  (P4)
+ *
+ * Provides the shared widget lifecycle.  Individual widget types (button,
+ * label, textbox) implement their own on_draw() callbacks that write pixels
+ * into widget->surface->pixels instead of the framebuffer.
  */
+
 #include "widget.h"
+#include "compositor.h"
+#include "../../kernel/mm/heap.h"
+#include "../../hal/serial.h"
+#include <stddef.h>
 
-void widget_init(widget_t *w, int type, int x, int y, int ww, int wh) {
-    w->type    = type;
-    w->x       = x;    w->y       = y;
-    w->w       = ww;   w->h       = wh;
-    w->visible = 1;
-    w->enabled = 1;
-    w->focused = 0;
-    w->dirty   = 1;
-    w->canvas  = (canvas_t *)0;
-    w->draw    = (void *)0;
-    w->on_event= (void *)0;
-    w->destroy = (void *)0;
-    w->next    = (widget_t *)0;
+widget_t *widget_create(widget_type_t type,
+                        int x, int y, int w, int h,
+                        int z,
+                        uint32_t fg, uint32_t bg,
+                        widget_draw_fn on_draw,
+                        widget_event_fn on_event)
+{
+    widget_t *wg = (widget_t *)kmalloc(sizeof(widget_t));
+    if (!wg) { serial_puts("[Widget] OOM\n"); return NULL; }
+
+    wg->type     = type;
+    wg->x = x; wg->y = y; wg->w = w; wg->h = h;
+    wg->fg = fg; wg->bg = bg;
+    wg->text     = NULL;
+    wg->focused  = 0;
+    wg->pressed  = 0;
+    wg->on_draw  = on_draw;
+    wg->on_event = on_event;
+    wg->next     = NULL;
+    wg->userdata = NULL;
+
+    /* ★ P4: create compositor surface */
+    wg->surface = compositor_create_surface(x, y, w, h, z);
+    if (!wg->surface)
+        serial_puts("[Widget] Warning: surface allocation failed.\n");
+
+    return wg;
 }
 
-void widget_dispatch(widget_t *w, gui_event_t *e) {
-    if (!w->visible || !w->enabled) return;
-    if (w->on_event) w->on_event(w, e);
+void widget_destroy(widget_t *wg)
+{
+    if (!wg) return;
+    if (wg->surface) compositor_destroy_surface(wg->surface);
+    kfree(wg);
 }
 
-void widget_redraw(widget_t *w) {
-    if (!w->visible || !w->dirty) return;
-    if (w->draw) { w->draw(w); w->dirty = 0; }
+void widget_redraw(widget_t *wg)
+{
+    if (!wg) return;
+    if (wg->on_draw) wg->on_draw(wg);
+    widget_mark_dirty(wg);
 }
 
-void widget_list_dispatch(widget_t *head, gui_event_t *e) {
-    for (widget_t *cur = head; cur; cur = cur->next)
-        widget_dispatch(cur, e);
-}
-
-void widget_list_redraw(widget_t *head) {
-    for (widget_t *cur = head; cur; cur = cur->next)
-        widget_redraw(cur);
+void widget_dispatch_event(widget_t *wg, int event, int ex, int ey)
+{
+    if (!wg || !wg->on_event) return;
+    wg->on_event(wg, event, ex, ey);
 }

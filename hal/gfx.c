@@ -277,9 +277,10 @@ void gfx_cursor_hide(void) {
 void gfx_cursor_move(int x, int y) {
     if (cur_visible) cursor_restore_bg(cur_cx, cur_cy);
     cur_cx = x; cur_cy = y;
-    cursor_save_bg(x, y);
-    cursor_draw_shape(x, y);
-    cur_visible = 1;
+    if (cur_visible) {
+        cursor_save_bg(x, y);
+        cursor_draw_shape(x, y);
+    }
 }
 
 /*

@@ -1,23 +1,38 @@
 /*
- * setup_wizard.h — OcarinaOs First-Run Setup Wizard  (Phase 15)
+ * kernel/setup/setup_wizard.h — OcarinaOs First-Run Setup Wizard
  *
- * Shown once on first boot before the desktop starts.
- * Collects: username, keyboard layout, date & time.
+ * Call setup_wizard_run() once from boot_flow.c after the splash screen.
+ * Returns when the user clicks "Start OcarinaOs" on the final page.
+ *
+ * The wizard only covers the 6 steps that are safe before input devices
+ * are confirmed working:
+ *
+ *   0  Welcome      — overview + reminder that Wi-Fi/BT/LAN are in the tray
+ *   1  Account      — username (required) + optional password
+ *   2  Keyboard     — 4-layout card grid (US/HU/DE/FR)
+ *   3  Date & Time  — 5 spinners
+ *   4  Sound        — output device list + volume/mic sliders
+ *   5  Done         — summary card + "Start OcarinaOs" button
+ *
+ * Wi-Fi, Bluetooth, and LAN are handled by the taskbar tray (taskbar.c)
+ * which is active throughout the wizard — this ensures the user can pair
+ * a Bluetooth keyboard/mouse before the wizard asks for text input.
  */
-#pragma once
-#include <stdint.h>
 
-/* ── User configuration collected by the wizard ───────────────────────────── */
+#pragma once
+
+/* Persistent configuration written by the wizard */
 typedef struct {
-    char username[64];   /* chosen username                                   */
-    char kbd_layout[8];  /* "us" / "hu" / "de" / "fr"                        */
+    char username[64];
+    char kbd_layout[8];     /* "us" | "hu" | "de" | "fr"       */
     int  year, month, day;
     int  hour, minute;
-    int  completed;      /* 1 = wizard finished successfully                  */
-} user_config_t;
+    int  sound_vol;         /* 0-100                            */
+    int  sound_mute;
+    int  sound_skip;
+    int  completed;         /* 1 after wizard finishes          */
+} wz_config_t;
 
-/* Global config — readable by desktop, shell, etc. after wizard completes   */
-extern user_config_t g_user_config;
+extern wz_config_t g_wz_config;
 
-/* Run the full setup wizard (blocks until the user clicks "Start OcarinaOs") */
 void setup_wizard_run(void);

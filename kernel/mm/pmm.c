@@ -123,3 +123,31 @@ void pmm_free(void *page) {
 size_t pmm_free_pages(void) {
     return (size_t)free_pages;
 }
+
+void *pmm_alloc_contiguous(uint64_t n)
+{
+    if (n == 0 || n > total_pages) return NULL;
+
+    for (uint64_t i = 0; i + n <= total_pages; i++) {
+        /* Quick check: page i must be free before scanning the run */
+        if (bitmap_test(i)) continue;
+
+        /* Verify all n pages in the run are free */
+        uint64_t j;
+        for (j = 1; j < n; j++) {
+            if (bitmap_test(i + j)) break;
+        }
+        if (j < n) {
+            i += j;   /* skip past the used page */
+            continue;
+        }
+
+        /* Found a free run of n pages — mark them all used */
+        for (uint64_t k = 0; k < n; k++) {
+            bitmap_set(i + k);
+            free_pages--;
+        }
+        return (void *)(uintptr_t)((i) * 4096ULL);
+    }
+    return NULL;   /* no contiguous run available */
+}

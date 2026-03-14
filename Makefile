@@ -19,6 +19,10 @@ C_SRCS  := kernel/core/main.c \
             hal/serial.c \
             hal/fb.c \
             hal/gfx.c \
+            hal/bga.c \
+            hal/virtio_gpu.c \
+            hal/psf.c \
+            hal/font_atlas.c \
             hal/kbd.c \
             hal/kbd_layout.c \
             hal/mouse.c \
@@ -27,9 +31,14 @@ C_SRCS  := kernel/core/main.c \
             hal/idt.c \
             hal/pit.c \
             hal/gdt.c \
+            hal/wifi.c \
+            hal/bluetooth.c \
+            hal/lan.c \
+            hal/sound.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
             kernel/sched/sched.c \
+            kernel/sched/process.c \
             kernel/linux/elf_loader.c \
             kernel/linux/fd.c \
             kernel/linux/syscall.c \
@@ -43,6 +52,8 @@ C_SRCS  := kernel/core/main.c \
             kernel/vfs/devfs.c \
             kernel/vfs/procfs.c \
             kernel/ipc/ipc_bridge.c \
+            kernel/security/caps.c \
+            kernel/security/perm.c \
             kernel/macos/macho_loader.c \
             kernel/macos/mach_syscall.c \
             kernel/mm/heap.c \
@@ -59,7 +70,8 @@ C_SRCS  := kernel/core/main.c \
             kernel/gui/button.c \
             kernel/gui/label.c \
             kernel/gui/textbox.c \
-            kernel/setup/setup_wizard.c
+            kernel/setup/setup_wizard.c \
+            kernel/gui/taskbar.c
 
 ASM_SRCS := kernel/sched/context_switch.asm \
             hal/irq.asm \
@@ -142,10 +154,30 @@ iso: $(KERNEL) userspace
 	$(LIMINE_DIR)/limine bios-install $(ISO)
 	@echo "[ISO] $(ISO) ready."
 
+# ── Run targets ───────────────────────────────────────────────────────────────
+
+# Standard BIOS boot — BGA driver sets 1280×720, no VirtIO-GPU.
 run: iso
 	qemu-system-x86_64 \
 		-cdrom $(ISO) \
 		-m 256M \
+		-vga std \
+		-serial stdio \
+		-no-reboot \
+		-no-shutdown
+
+# UEFI boot with VirtIO-GPU — GPU-backed compositing.
+# Requires: OVMF firmware installed (apt install ovmf / brew install qemu).
+# Limine discovers the virtio-gpu display through the UEFI GOP protocol.
+# The VirtIO-GPU driver in virtio_gpu.c handles TRANSFER + FLUSH each frame.
+run-uefi: iso
+	qemu-system-x86_64 \
+		-machine q35 \
+		-bios /usr/share/ovmf/OVMF.fd \
+		-cdrom $(ISO) \
+		-m 256M \
+		-vga none \
+		-device virtio-gpu-pci \
 		-serial stdio \
 		-no-reboot \
 		-no-shutdown

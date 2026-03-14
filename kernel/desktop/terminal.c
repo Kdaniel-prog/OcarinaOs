@@ -14,7 +14,7 @@
 
 /* ── State ──────────────────────────────────────────────────────────── */
 static struct {
-    int      win_id;
+    wm_window_t *win;
     int      wx, wy;                      /* cached window origin       */
     char     buf  [TERM_ROWS][TERM_COLS]; /* character buffer           */
     uint32_t fgbuf[TERM_ROWS][TERM_COLS]; /* per-char foreground colour */
@@ -65,10 +65,8 @@ static void scroll_up(void) {
 
 /* on_draw callback – called by WM after drawing the window chrome.
  * Updates cached position (important after dragging), repaints content. */
-static void term_on_draw(void *ud) {
-    (void)ud;
-    window_t *w = wm_get(T.win_id);
-    if (w) { T.wx = w->x; T.wy = w->y; }
+static void term_on_draw(void) {
+    if (T.win) { T.wx = T.win->x; T.wy = T.win->y; }
     fill_client();
     draw_all();
 }
@@ -85,13 +83,10 @@ void term_init(int x, int y) {
     T.row    = 0;
     T.cur_fg = TERM_FG;
 
-    T.win_id = wm_open("Terminal", x, y, TERM_WIN_W, TERM_WIN_H);
-    window_t *w = wm_get(T.win_id);
-    if (w) {
-        w->on_draw  = term_on_draw;
-        w->userdata = (void*)0;
-        T.wx = w->x;
-        T.wy = w->y;
+    T.win = wm_open("Terminal", x, y, TERM_WIN_W, TERM_WIN_H, 0);
+    if (T.win) {
+        T.wx = T.win->x;
+        T.wy = T.win->y;
     }
     fill_client();
 }

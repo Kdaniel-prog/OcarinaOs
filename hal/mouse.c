@@ -15,7 +15,7 @@ static inline void outb(uint16_t port, uint8_t v) {
 }
 
 static void ps2_wait_wr(void) { while ( inb(0x64) & 0x02); }
-static void ps2_wait_rd(void) { while (!inb(0x64) & 0x01); }
+static void ps2_wait_rd(void) { while (!(inb(0x64) & 0x01)); }
 
 static void mouse_write(uint8_t d) {
     ps2_wait_wr(); outb(0x64, 0xD4);
