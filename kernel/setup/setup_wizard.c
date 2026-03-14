@@ -289,7 +289,7 @@ static void draw_vol_bar(int x,int y,int w,int vol,int muted){
  * Sidebar step names
  * ═══════════════════════════════════════════════════════════════════════════ */
 static const char *g_step_labels[NUM_PAGES]={
-    "Udvozlet","Fiok","Billentyuzet","Datum & Ido","Hang","Kesz"
+    "Welcome","Account","Keyboard","Date & Time","Sound","Done"
 };
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -441,21 +441,21 @@ static void wz_pause(void){
  * PAGE 0 — Welcome
  * ═══════════════════════════════════════════════════════════════════════════ */
 static int page_welcome(void){
-    btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Folytat\xc3\xa1s \xe2\x86\x92",1};
+    btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
     int hn=0,prev_btn=0,lmx=mouse_get_x(),lmy=mouse_get_y();
 
     /* content */
     int lx=g_cont_x+PAD, ly=g_cont_y+80;
     gfx_fill_rect(g_cont_x,g_cont_y,g_cont_w,g_cont_h,C_PANEL);
-    draw_page_header("\xc3\x9cdv\xc3\xb6z\xc3\xb6lj\xc3\xbck az OcarinaOs-ban",
-                     "N\xc3\xa9h\xc3\xa1ny egyszer\xc5\xb1 l\xc3\xa9p\xc3\xa9sben be\xc3\xa1ll\xc3\xadtjuk a rendszert.");
+    draw_page_header("Welcome to OcarinaOs",
+                     "Let's set up your system in a few simple steps.");
     int gh14=wz_glyphh(14);
 
     static const char *items[]={
-        "Felhaszn\xc3\xa1l\xc3\xb3i fi\xc3\xb3k l\xc3\xa9trehoz\xc3\xa1sa",
-        "Billenty\xc5\xb1zet-kioszt\xc3\xa1s kiv\xc3\xa1laszt\xc3\xa1sa",
-        "D\xc3\xa1tum \xc3\xa9s id\xc5\x91 be\xc3\xa1ll\xc3\xadt\xc3\xa1sa",
-        "Hangrendszer konfigur\xc3\xa1l\xc3\xa1sa",
+        "Create a user account",
+        "Select keyboard layout",
+        "Set date and time",
+        "Configure audio",
     };
     for(int i=0;i<4;i++){
         /* bullet dot */
@@ -471,11 +471,11 @@ static int page_welcome(void){
     gfx_draw_rect_rounded(lx,ly,cw,ch,R_CARD_SM,C_ACCENT);
     /* left accent bar */
     grad_h(lx,ly+8,4,ch-16,C_ACCENT,C_ACCENT2);
-    wz_text(lx+14,ly+12,"Wi-Fi \xc2\xb7 Bluetooth \xc2\xb7 LAN el\xc3\xa9rhet\xc5\x91 a t\xc3\xa1lc\xc3\xa1b\xc3\xb3l",
+    wz_text(lx+14,ly+12,"Wi-Fi, Bluetooth and LAN are available from the taskbar tray.",
             C_ACCENT,C_ACCENT_GLOW,13);
-    wz_text(lx+14,ly+30,"A k\xc3\xa9perny\xc5\x91 alj\xc3\xa1n l\xc3\xa9v\xc5\x91 t\xc3\xa1lca ikonjaira kattintva b\xc3\xa1rmikor m\xc3\xb3dos\xc3\xadthatod.",
+    wz_text(lx+14,ly+30,"Click the tray icons at the bottom of the screen to change",
             C_T2,C_ACCENT_GLOW,12);
-    wz_text(lx+14,ly+48,"a h\xc3\xa1l\xc3\xb3zati \xc3\xa9s hangbe\xc3\xa1ll\xc3\xadt\xc3\xa1sokat.",
+    wz_text(lx+14,ly+48,"network and audio settings at any time.",
             C_T2,C_ACCENT_GLOW,12);
 
     btn_draw(&bnext,0);
@@ -503,15 +503,15 @@ static int page_welcome(void){
  * PAGE 1 — Account
  * ═══════════════════════════════════════════════════════════════════════════ */
 static int page_account(void){
-    btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Folytat\xc3\xa1s \xe2\x86\x92",1};
-    btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"\xe2\x86\x90 Vissza",0};
+    btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
+    btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     int hn=0,hb=0,prev_btn=0,lmx=mouse_get_x(),lmy=mouse_get_y();
 
     int field_x=g_cont_x+PAD, field_w=USE_W, field_h=44;
     int uy=g_cont_y+100, py2=uy+field_h+36;
 
     inp_t uname={{field_x,uy,field_w,field_h},"",0,1,0,"pl. alice"};
-    inp_t passw={{field_x,py2,field_w,field_h},"",0,0,1,"Hagyhatod \xc3\xbcresen"};
+    inp_t passw={{field_x,py2,field_w,field_h},"",0,0,1,"Leave empty to skip"};
     wz_scopy(uname.buf,g_wz_config.username,64);
     uname.len=wz_slen(uname.buf);
 
@@ -519,11 +519,11 @@ static int page_account(void){
 
     #define REDRAW_ACCOUNT() do{ \
         gfx_fill_rect(g_cont_x,g_cont_y,g_cont_w,g_cont_h,C_PANEL); \
-        draw_page_header("Felhaszn\xc3\xa1l\xc3\xb3i fi\xc3\xb3k","V\xc3\xa1lassz egy felhaszn\xc3\xa1l\xc3\xb3nevet a rendszerhez."); \
-        wz_text(field_x,uy-18,"Felhaszn\xc3\xa1l\xc3\xb3n\xc3\xa9v",C_T2,C_PANEL,12); \
+        draw_page_header("User Account","Choose a username for this system."); \
+        wz_text(field_x,uy-18,"Username",C_T2,C_PANEL,12); \
         inp_draw(&uname); \
         if(errmsg[0]) wz_text(field_x,uy+field_h+6,errmsg,C_ERR,C_PANEL,12); \
-        wz_text(field_x,py2-18,"Jelsz\xc3\xb3 \xe2\x80\x94 opcion\xc3\xa1lis",C_T2,C_PANEL,12); \
+        wz_text(field_x,py2-18,"Password -- optional",C_T2,C_PANEL,12); \
         inp_draw(&passw); \
         btn_draw(&bnext,hn); btn_draw(&bback,hb); \
     }while(0)
@@ -546,7 +546,7 @@ static int page_account(void){
             if(hit(&uname.r,mx,my)){uname.focused=1;passw.focused=0;inp_draw(&uname);inp_draw(&passw);}
             if(hit(&passw.r,mx,my)){passw.focused=1;uname.focused=0;inp_draw(&uname);inp_draw(&passw);}
             if(btn_hov(&bnext,mx,my)){
-                if(uname.len==0){wz_scopy(errmsg,"A felhaszn\xc3\xa1l\xc3\xb3n\xc3\xa9v nem lehet \xc3\xbcres.",64);REDRAW_ACCOUNT();}
+                if(uname.len==0){wz_scopy(errmsg,"Username cannot be empty.",64);REDRAW_ACCOUNT();}
                 else{wz_scopy(g_wz_config.username,uname.buf,64);return 1;}
             }
             if(btn_hov(&bback,mx,my)) return 0;
@@ -555,7 +555,7 @@ static int page_account(void){
         if(c!=-1){
             if(c=='\r'||c=='\n'){
                 if(uname.focused){
-                    if(uname.len==0){wz_scopy(errmsg,"A felhaszn\xc3\xa1l\xc3\xb3n\xc3\xa9v nem lehet \xc3\xbcres.",64);REDRAW_ACCOUNT();}
+                    if(uname.len==0){wz_scopy(errmsg,"Username cannot be empty.",64);REDRAW_ACCOUNT();}
                     else{passw.focused=1;uname.focused=0;inp_draw(&uname);inp_draw(&passw);}
                 } else {
                     if(uname.len>0){wz_scopy(g_wz_config.username,uname.buf,64);return 1;}
@@ -579,14 +579,14 @@ static int page_account(void){
  * ═══════════════════════════════════════════════════════════════════════════ */
 static const struct{const char *id,*name,*sample,*region;}g_kbd_layouts[4]={
     {"us","US QWERTY","@#$%","English (US)"},
-    {"hu","HU QWERTZ","\xc3\xb6\xc3\xbc\xc3\xb3\xc5\x91","Magyar (HU)"},
-    {"de","DE QWERTZ","\xc3\xa4\xc3\xb6\xc3\xbc\xc3\x9f","Deutsch (DE)"},
-    {"fr","FR AZERTY","\xc3\xa9\xc3\xa0\xc3\xa8\xc3\xaa","Fran\xc3\xa7ais (FR)"},
+    {"hu","HU QWERTZ","ouoo","Hungarian (HU)"},
+    {"de","DE QWERTZ","aouz","Deutsch (DE)"},
+    {"fr","FR AZERTY","eaee","French (FR)"},
 };
 
 static int page_keyboard(void){
-    btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Folytat\xc3\xa1s \xe2\x86\x92",1};
-    btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"\xe2\x86\x90 Vissza",0};
+    btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
+    btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     int hn=0,hb=0,prev_btn=0,lmx=mouse_get_x(),lmy=mouse_get_y();
 
     int sel=0;
@@ -617,7 +617,7 @@ static int page_keyboard(void){
     }
 
     gfx_fill_rect(g_cont_x,g_cont_y,g_cont_w,g_cont_h,C_PANEL);
-    draw_page_header("Billenty\xc5\xb1zet-kioszt\xc3\xa1s","V\xc3\xa1laszd ki a kioszt\xc3\xa1st.");
+    draw_page_header("Keyboard Layout","Choose your keyboard layout.");
     for(int i=0;i<4;i++) draw_kbd_card(i,i==sel);
     btn_draw(&bnext,hn); btn_draw(&bback,hb);
 
@@ -659,14 +659,14 @@ static int page_keyboard(void){
  * PAGE 3 — Date & Time  (five spinners)
  * ═══════════════════════════════════════════════════════════════════════════ */
 static int page_datetime(void){
-    btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Folytat\xc3\xa1s \xe2\x86\x92",1};
-    btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"\xe2\x86\x90 Vissza",0};
+    btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
+    btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     int hn=0,hb=0,prev_btn=0,lmx=mouse_get_x(),lmy=mouse_get_y();
     int focus=0;
     int vals[5]={g_wz_config.year,g_wz_config.month,g_wz_config.day,
                  g_wz_config.hour,g_wz_config.minute};
     static const int vmin[5]={2020,1,1,0,0},vmax[5]={2099,12,31,23,59};
-    static const char *vlbl[5]={"Év","Hónap","Nap","Óra","Perc"};
+    static const char *vlbl[5]={"Year","Month","Day","Hour","Minute"};
 
     /* layout: centre the 5 spinners */
     int fw=66,fh=52,fgap=14;
@@ -702,7 +702,7 @@ static int page_datetime(void){
     }
 
     gfx_fill_rect(g_cont_x,g_cont_y,g_cont_w,g_cont_h,C_PANEL);
-    draw_page_header("D\xc3\xa1tum \xc3\xa9s Id\xc5\x91","Kattints a nyilakra az \xc3\xa9rt\xc3\xa9kek m\xc3\xb3dos\xc3\xadt\xc3\xa1s\xc3\xa1hoz.");
+    draw_page_header("Date & Time","Click the arrows to adjust the values.");
     /* colon separator between hour and minute */
     wz_textc(fx0+3*(fw+fgap)-fgap/2,fy0+(fh-wz_glyphh(20))/2,":",C_T2,C_PANEL,20);
     for(int i=0;i<5;i++) draw_spinner(i,i==focus);
@@ -768,8 +768,8 @@ static int page_datetime(void){
 #define SND_MAX     4
 
 static int page_sound(void){
-    btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Folytat\xc3\xa1s \xe2\x86\x92",1};
-    btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"\xe2\x86\x90 Vissza",0};
+    btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
+    btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     int hn=0,hb=0,prev_btn=0,lmx=mouse_get_x(),lmy=mouse_get_y();
 
     sound_dev_t outs[SND_MAX]; int nout=sound_enum_outputs(outs,SND_MAX);
@@ -798,36 +798,36 @@ static int page_sound(void){
         wz_text(lx+16,ry+(SND_ROW_H-wz_glyphh(13))/2,outs[i].name,
                 s?C_T1:C_T2,bg,13);
         if(s){
-            int bw=wz_strw("Akt\xc3\xadv",12)+14;
+            int bw=wz_strw("Active",12)+14;
             gfx_fill_rect_rounded(lx+USE_W-bw-8,ry+(SND_ROW_H-18)/2,bw,18,R_BADGE,C_ACCENT);
             wz_textc(lx+USE_W-bw/2-8,ry+(SND_ROW_H-wz_glyphh(12))/2,
-                     "Akt\xc3\xadv",C_BTN_FG,C_ACCENT,12);
+                     "Active",C_BTN_FG,C_ACCENT,12);
         }
     }
 
     void draw_vol_sec(void){
         gfx_fill_rect(lx,vol_y-20,USE_W,100,C_PANEL);
-        wz_text(lx,vol_y-18,"F\xc5\x91hangerő",C_T2,C_PANEL,12);
+        wz_text(lx,vol_y-18,"Master Volume",C_T2,C_PANEL,12);
         draw_vol_bar(lx,vol_y,vbar_w,vol,muted);
         char vb[8]; wz_itoa(vol,vb); wz_strcat(vb,"%");
         wz_text(lx+vbar_w+10,vol_y-4,vb,C_T1,C_PANEL,13);
         /* mute toggle */
-        int mw=wz_strw(muted?"N\xc3\xa9ma":"Be",12)+20;
+        int mw=wz_strw(muted?"Mute":"On",12)+20;
         uint32_t mc=muted?C_VOL_MUTE:C_BTN_SEC_BG;
         gfx_fill_rect_rounded(lx+USE_W-mw,vol_y-8,mw,24,R_BADGE,mc);
         wz_textc(lx+USE_W-mw/2,vol_y-8+(24-wz_glyphh(12))/2,
-                 muted?"N\xc3\xa9ma":"Be",muted?C_BTN_FG:C_BTN_SEC_FG,mc,12);
+                 muted?"Mute":"On",muted?C_BTN_FG:C_BTN_SEC_FG,mc,12);
         /* mic */
         gfx_fill_rect(lx,mic_y-20,USE_W,36,C_PANEL);
-        wz_text(lx,mic_y-18,"Mikrofon",C_T2,C_PANEL,12);
+        wz_text(lx,mic_y-18,"Microphone",C_T2,C_PANEL,12);
         draw_vol_bar(lx,mic_y,vbar_w,mic_vol,0);
         char mb[8]; wz_itoa(mic_vol,mb); wz_strcat(mb,"%");
         wz_text(lx+vbar_w+10,mic_y-4,mb,C_T1,C_PANEL,13);
     }
 
     gfx_fill_rect(g_cont_x,g_cont_y,g_cont_w,g_cont_h,C_PANEL);
-    draw_page_header("Hangrendszer","V\xc3\xa1lassz hangkimenetet \xc3\xa9s \xc3\xa1ll\xc3\xadtsd be a hangerőt.");
-    wz_text(lx,out_y-18,"Hangkimenet",C_T2,C_PANEL,12);
+    draw_page_header("Sound","Select an audio output and set the volume.");
+    wz_text(lx,out_y-18,"Audio Output",C_T2,C_PANEL,12);
     for(int i=0;i<nout;i++) draw_snd_row(i,i==out_sel);
     draw_vol_sec();
     btn_draw(&bnext,hn); btn_draw(&bback,hb);
@@ -871,7 +871,7 @@ static int page_sound(void){
                 vol=nv;vol_drag=1;sound_set_volume(vol);draw_vol_sec();
             }
             /* mute toggle */
-            int mw=wz_strw(muted?"N\xc3\xa9ma":"Be",12)+20;
+            int mw=wz_strw(muted?"Mute":"On",12)+20;
             if(mx>=lx+USE_W-mw&&mx<lx+USE_W&&my>=vol_y-8&&my<vol_y+16){
                 muted=!muted;sound_set_mute(muted);draw_vol_sec();
             }
@@ -899,10 +899,10 @@ static int page_sound(void){
  * PAGE 5 — Done  (summary card)
  * ═══════════════════════════════════════════════════════════════════════════ */
 static int page_done(void){
-    int sbw=wz_strw("OcarinaOs ind\xc3\xadt\xc3\xa1sa",13)+40;
+    int sbw=wz_strw("Start OcarinaOs",13)+40;
     btn_t bstart={{BTN_NEXT_X-(sbw-BTN_NEXT_W),BTN_NEXT_Y,sbw,BTN_H},
-                   "OcarinaOs ind\xc3\xadt\xc3\xa1sa",1};
-    btn_t bback ={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"\xe2\x86\x90 Vissza",0};
+                   "Start OcarinaOs",1};
+    btn_t bback ={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     int hs=0,hb=0,prev_btn=0,lmx=mouse_get_x(),lmy=mouse_get_y();
 
     gfx_fill_rect(g_cont_x,g_cont_y,g_cont_w,g_cont_h,C_PANEL);
@@ -916,8 +916,8 @@ static int page_done(void){
         for(int k=0;k<8;k++) gfx_fill_rect(cx-10+k+t,iy+30+5-k,1,2,C_OK);
         for(int k=0;k<14;k++) gfx_fill_rect(cx-3 +k+t,iy+30+5-k,1,2,C_OK);
     }
-    wz_textc(cx,iy+70,"Minden be\xc3\xa1ll\xc3\xadtva!",C_T1,C_PANEL,20);
-    wz_textc(cx,iy+96,"Az OcarinaOs k\xc3\xa9szen \xc3\xa1ll az ind\xc3\xadt\xc3\xa1sra.",C_T2,C_PANEL,13);
+    wz_textc(cx,iy+70,"All set!",C_T1,C_PANEL,20);
+    wz_textc(cx,iy+96,"OcarinaOs is ready to start.",C_T2,C_PANEL,13);
 
     /* summary card */
     int scx=g_cont_x+PAD, scy=iy+116, scw=USE_W, row_h=32;
@@ -937,10 +937,10 @@ static int page_done(void){
     wz_strcat(timebuf,hb2); wz_strcat(timebuf,":"); wz_strcat(timebuf,minb);
 
     char volbuf[12]="";
-    if(g_wz_config.sound_mute) wz_scopy(volbuf,"N\xc3\xa9ma",12);
+    if(g_wz_config.sound_mute) wz_scopy(volbuf,"Mute",12);
     else{ wz_itoa(g_wz_config.sound_vol,volbuf); wz_strcat(volbuf,"%"); }
 
-    const char *keys[5]={"Felhaszn\xc3\xa1l\xc3\xb3","Billenty\xc5\xb1zet","D\xc3\xa1tum","Id\xc5\x91","Hangerő"};
+    const char *keys[5]={"User","Keyboard","Date","Time","Volume"};
     const char *vals[5]={g_wz_config.username,g_wz_config.kbd_layout,datebuf,timebuf,volbuf};
 
     for(int i=0;i<nrows;i++){
@@ -1012,14 +1012,14 @@ void setup_wizard_run(void){
     int page=0;
     while(page<NUM_PAGES){
         /* Build buttons for this page */
-        btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"\xe2\x86\x90 Vissza",0};
+        btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
         btn_t bnext;
         if(page==NUM_PAGES-1){
-            int sw2=wz_strw("OcarinaOs ind\xc3\xadt\xc3\xa1sa",13)+40;
+            int sw2=wz_strw("Start OcarinaOs",13)+40;
             bnext=(btn_t){{BTN_NEXT_X-(sw2-BTN_NEXT_W),BTN_NEXT_Y,sw2,BTN_H},
-                           "OcarinaOs ind\xc3\xadt\xc3\xa1sa",1};
+                           "Start OcarinaOs",1};
         } else {
-            bnext=(btn_t){{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Folytat\xc3\xa1s \xe2\x86\x92",1};
+            bnext=(btn_t){{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
         }
 
         draw_chrome(page,&bback,&bnext,0,0);

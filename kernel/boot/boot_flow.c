@@ -15,6 +15,7 @@
 #include "boot_flow.h"
 #include "version.h"
 #include "../../hal/fb.h"
+#include "../../hal/font_atlas.h"
 #include "../../hal/gfx.h"
 #include "../../hal/serial.h"
 #include "../../hal/kbd.h"
@@ -83,37 +84,12 @@ static int g_step_x, g_step_y;
 /* ════════════════════════════════════════════════════════════════════════════
  * AA text
  * ════════════════════════════════════════════════════════════════════════════ */
-static void draw_char_aa(int x,int y,char c,uint32_t fg,int scale){
-    uint64_t sw=fb_get_width(),sh=fb_get_height(),pitch=fb_get_pitch();
-    uint8_t *base=fb_get_base();
-    fb_draw_char_at(0,0,c,0xFFFFFF,0x000000);
-    int cov[8][8];
-    for(int fy=0;fy<8;fy++) for(int fx=0;fx<8;fx++)
-        cov[fy][fx]=(((uint32_t*)(base+(uint64_t)fy*pitch))[fx]!=0)?256:0;
-    for(int fy=0;fy<8;fy++) for(int fx=0;fx<8;fx++)
-        ((uint32_t*)(base+(uint64_t)fy*pitch))[fx]=COL_BG;
-    uint8_t fg_r=(uint8_t)(fg>>16),fg_g=(uint8_t)(fg>>8),fg_b=(uint8_t)fg;
-    for(int oy=0;oy<8*scale;oy++){
-        int sv=oy*256/scale,fy0=sv>>8; if(fy0>7)fy0=7;
-        int fy1=(fy0<7)?fy0+1:7,ty=sv&0xFF;
-        for(int ox=0;ox<8*scale;ox++){
-            int su=ox*256/scale,fx0=su>>8; if(fx0>7)fx0=7;
-            int fx1=(fx0<7)?fx0+1:7,tx=su&0xFF;
-            int a=((256-tx)*(256-ty)*cov[fy0][fx0]+tx*(256-ty)*cov[fy0][fx1]+
-                   (256-tx)*ty*cov[fy1][fx0]+tx*ty*cov[fy1][fx1])>>16;
-            if(!a) continue;
-            int px=x+ox,py=y+oy;
-            if((uint64_t)px>=sw||(uint64_t)py>=sh) continue;
-            uint32_t cur=((uint32_t*)(base+(uint64_t)py*pitch))[px];
-            ((uint32_t*)(base+(uint64_t)py*pitch))[px]=
-                (((uint32_t)(uint8_t)((fg_r*a+((cur>>16)&0xFF)*(256-a))>>8))<<16)|
-                (((uint32_t)(uint8_t)((fg_g*a+((cur>> 8)&0xFF)*(256-a))>>8))<< 8)|
-                 ((uint32_t)(uint8_t)((fg_b*a+( cur      &0xFF)*(256-a))>>8));
-        }
-    }
-}
-static void draw_str_aa(int x,int y,const char *s,uint32_t fg,int scale){
-    for(;*s;s++){draw_char_aa(x,y,*s,fg,scale);x+=8*scale+2;}
+/* draw_str_aa — thin wrapper around font_atlas so boot_flow uses the same
+ * direct-framebuffer path as the setup wizard (no CPU stamp-and-sample). */
+static void draw_str_aa(int x, int y, const char *s, uint32_t fg, int scale){
+    /* scale 1 → size 16px,  scale 2 → size 32px */
+    int size_px = 16 * scale;
+    font_atlas_draw_str(x, y, s, fg, 0xFF000000u /* transparent bg */, size_px);
 }
 
 /* ── PCI ─────────────────────────────────────────────────────────────────── */
@@ -414,6 +390,10 @@ static void bios_wait_countdown(int secs){
  * ════════════════════════════════════════════════════════════════════════════ */
 void boot_flow_run(void){
     kbd_f2_callback=firmware_enter_setup;
+
+    /* Initialise font atlas before any text is drawn */
+    font_atlas_init(16);
+    font_atlas_init(32);
 
     /* Wait for PIT to start ticking — use hlt so IRQ0 can fire */
     __asm__ volatile("sti");

@@ -176,7 +176,7 @@ int font_atlas_draw_str(int x, int y, const char *s,
 
             for (int col = 0; col < g_native_w; col++) {
                 /* MSB of each byte is the leftmost pixel */
-                int bit = (rowdata[col >> 3] >> (7 - (col & 7))) & 1;
+                int bit = (rowdata[col >> 3] >> (col & 7)) & 1;
 
                 if (!bit && transparent) continue;
 
