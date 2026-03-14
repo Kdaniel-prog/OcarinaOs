@@ -2,7 +2,7 @@
  * kernel/gui/widget.h — OcarinaOs widget toolkit  (P4 additions marked ★)
  *
  * Drop-in replacement for your existing widget.h.
- * Changes vs P3: every widget carries a compositor_surface_t pointer so
+ * Changes vs P3: every widget carries a surface_t pointer so
  * on_draw() writes pixels into its own off-screen buffer instead of
  * directly into the framebuffer.
  */
@@ -10,6 +10,7 @@
 #ifndef WIDGET_H
 #define WIDGET_H
 
+#include "surface.h"
 #include "compositor.h"
 #include <stdint.h>
 
@@ -38,8 +39,8 @@ struct widget {
     int x, y, w, h;
 
     /* ★ P4: off-screen pixel buffer.  Allocated by widget_create() via
-     *        compositor_create_surface().  NULL for non-visual widgets. */
-    compositor_surface_t *surface;
+     *        surface_create().  NULL for non-visual widgets. */
+    surface_t *surface;
 
     /* Visual state */
     uint32_t            fg, bg;
@@ -82,7 +83,7 @@ void widget_destroy(widget_t *w);
  */
 static inline void widget_mark_dirty(widget_t *w)
 {
-    if (w && w->surface) compositor_mark_dirty(w->surface);
+    if (w && w->surface) surface_mark_dirty(w->surface);
 }
 
 /*

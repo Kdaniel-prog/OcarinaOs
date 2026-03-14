@@ -32,3 +32,10 @@ size_t pmm_free_pages(void);
  * single scatter-gather entry (e.g. VirtIO-GPU backbuffer, virtqueues).
  */
 void  *pmm_alloc_contiguous(uint64_t n);
+
+/*
+ * pmm_free_contiguous — free n physically-contiguous pages previously
+ * returned by pmm_alloc_contiguous().  base must be the original base
+ * physical address; pages are freed one-by-one via pmm_free().
+ */
+void   pmm_free_contiguous(void *base, uint64_t n);

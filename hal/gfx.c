@@ -11,11 +11,56 @@
 
 #include "gfx.h"
 #include "fb.h"
+#include "virtio_gpu.h"
 #include <stdint.h>
+#include <stddef.h>
 
-/* ── Internal pixel writer ──────────────────────────────────────────────── */
+/* ── Render target stack ─────────────────────────────────────────────────── */
 
+#define RT_MAX 4
+typedef struct { uint32_t *p; int x, y, w, h; } rt_entry_t;
+static rt_entry_t g_rt_stack[RT_MAX];
+static int        g_rt_top = -1;   /* -1 = stack empty → use framebuffer */
+
+/* Active render target shortcuts (updated on every push/pop) */
+static uint32_t *g_rt   = NULL;
+static int       g_rt_x = 0, g_rt_y = 0, g_rt_w = 0, g_rt_h = 0;
+
+static void rt_sync(void) {
+    if (g_rt_top >= 0) {
+        rt_entry_t *e = &g_rt_stack[g_rt_top];
+        g_rt = e->p; g_rt_x = e->x; g_rt_y = e->y;
+        g_rt_w = e->w; g_rt_h = e->h;
+    } else {
+        g_rt = NULL;
+    }
+}
+
+void gfx_push_target(uint32_t *pixels, int x, int y, int w, int h)
+{
+    if (g_rt_top < RT_MAX - 1) {
+        g_rt_top++;
+        g_rt_stack[g_rt_top] = (rt_entry_t){ pixels, x, y, w, h };
+    }
+    rt_sync();
+}
+
+void gfx_pop_target(void)
+{
+    if (g_rt_top >= 0) g_rt_top--;
+    rt_sync();
+}
+
+/* ── Internal pixel writers ──────────────────────────────────────────────── */
+
+/* px — write to active render target (surface or framebuffer) */
 static inline void px(int x, int y, uint32_t color) {
+    if (g_rt) {
+        int lx = x - g_rt_x, ly = y - g_rt_y;
+        if (lx < 0 || ly < 0 || lx >= g_rt_w || ly >= g_rt_h) return;
+        g_rt[ly * g_rt_w + lx] = color;
+        return;
+    }
     uint8_t  *base  = fb_get_base();
     uint64_t  pitch = fb_get_pitch();
     if (!base) return;
@@ -23,6 +68,16 @@ static inline void px(int x, int y, uint32_t color) {
     ((uint32_t *)(base + (uint64_t)y * pitch))[x] = color;
 }
 
+/* px_fb — always write to framebuffer (used by cursor code) */
+static inline void px_fb(int x, int y, uint32_t color) {
+    uint8_t  *base  = fb_get_base();
+    uint64_t  pitch = fb_get_pitch();
+    if (!base) return;
+    if ((uint64_t)x >= fb_get_width() || (uint64_t)y >= fb_get_height()) return;
+    ((uint32_t *)(base + (uint64_t)y * pitch))[x] = color;
+}
+
+/* px_get — always read from framebuffer (cursor background save) */
 static inline uint32_t px_get(int x, int y) {
     uint8_t  *base  = fb_get_base();
     uint64_t  pitch = fb_get_pitch();
@@ -38,6 +93,17 @@ void gfx_put_pixel(int x, int y, uint32_t color) {
 }
 
 void gfx_hline(int x, int y, int len, uint32_t color) {
+    if (g_rt) {
+        int ly = y - g_rt_y;
+        if (ly < 0 || ly >= g_rt_h) return;
+        int lx = x - g_rt_x;
+        if (lx < 0) { len += lx; lx = 0; }
+        if (lx + len > g_rt_w) len = g_rt_w - lx;
+        if (len <= 0) return;
+        uint32_t *row = g_rt + ly * g_rt_w + lx;
+        for (int i = 0; i < len; i++) row[i] = color;
+        return;
+    }
     uint8_t  *base  = fb_get_base();
     uint64_t  pitch = fb_get_pitch();
     int        fw    = (int)fb_get_width();
@@ -55,20 +121,29 @@ void gfx_vline(int x, int y, int len, uint32_t color) {
 }
 
 void gfx_fill_rect(int x, int y, int w, int h, uint32_t color) {
+    if (g_rt) {
+        int lx = x - g_rt_x, ly = y - g_rt_y;
+        if (lx < 0) { w += lx; lx = 0; }
+        if (ly < 0) { h += ly; ly = 0; }
+        if (lx + w > g_rt_w) w = g_rt_w - lx;
+        if (ly + h > g_rt_h) h = g_rt_h - ly;
+        if (w <= 0 || h <= 0) return;
+        for (int r = 0; r < h; r++) {
+            uint32_t *row = g_rt + (ly + r) * g_rt_w + lx;
+            for (int c = 0; c < w; c++) row[c] = color;
+        }
+        return;
+    }
     uint8_t  *base  = fb_get_base();
     uint64_t  pitch = fb_get_pitch();
     int        fw    = (int)fb_get_width();
     int        fh    = (int)fb_get_height();
     if (!base) return;
-
-    /* Clip */
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
     if (x + w > fw) w = fw - x;
     if (y + h > fh) h = fh - y;
     if (w <= 0 || h <= 0) return;
-
-    /* Row-pointer loop — avoids pitch multiply per pixel */
     for (int r = 0; r < h; r++) {
         uint32_t *row = (uint32_t *)(base + (uint64_t)(y + r) * pitch);
         for (int c = 0; c < w; c++) row[x + c] = color;
@@ -238,6 +313,9 @@ static const uint8_t cursor_bmp[CUR_H][CUR_W] = {
 static int      cur_visible = 0;
 static int      cur_cx = 0, cur_cy = 0;
 static uint32_t cur_save[CUR_H][CUR_W];
+static int      g_hw_cursor_init = 0;   /* 1 = hardware cursor active via VirtIO-GPU */
+
+void gfx_set_hw_cursor(int active) { g_hw_cursor_init = active; }
 
 static void cursor_save_bg(int x, int y) {
     for (int r = 0; r < CUR_H; r++)
@@ -249,14 +327,14 @@ static void cursor_restore_bg(int x, int y) {
     for (int r = 0; r < CUR_H; r++)
         for (int c = 0; c < CUR_W; c++)
             if (cursor_bmp[r][c])
-                px(x + c, y + r, cur_save[r][c]);
+                px_fb(x + c, y + r, cur_save[r][c]);
 }
 
 static void cursor_draw_shape(int x, int y) {
     for (int r = 0; r < CUR_H; r++)
         for (int c = 0; c < CUR_W; c++) {
-            if (cursor_bmp[r][c] == 1) px(x + c, y + r, 0xFFFFFF);
-            if (cursor_bmp[r][c] == 2) px(x + c, y + r, 0x222222);
+            if (cursor_bmp[r][c] == 1) px_fb(x + c, y + r, 0xFFFFFF);
+            if (cursor_bmp[r][c] == 2) px_fb(x + c, y + r, 0x222222);
         }
 }
 
@@ -275,11 +353,92 @@ void gfx_cursor_hide(void) {
 }
 
 void gfx_cursor_move(int x, int y) {
+    /* If VirtIO-GPU hardware cursor is active, use it — no software erase/draw */
+    if (virtio_gpu_active() && g_hw_cursor_init) {
+        cur_cx = x; cur_cy = y;
+        virtio_gpu_cursor_move(x, y);
+        return;
+    }
+    /* Software cursor fallback */
     if (cur_visible) cursor_restore_bg(cur_cx, cur_cy);
     cur_cx = x; cur_cy = y;
     if (cur_visible) {
         cursor_save_bg(x, y);
         cursor_draw_shape(x, y);
+    }
+}
+
+/* ── Drop shadow ──────────────────────────────────────────────────────────── */
+
+/*
+ * gfx_drop_shadow — draw a soft drop shadow behind a rectangle.
+ *
+ * Shadow rect spans (x+ox-r .. x+ox+w+r, y+oy-r .. y+oy+h+r).
+ * Pixels inside the core rect get full `alpha`; pixels in the
+ * outer margin of width `r` are attenuated linearly.
+ * The shadow colour is 0x000000 (black).  Alpha-blended onto the
+ * current render target (or framebuffer).
+ */
+void gfx_drop_shadow(int x, int y, int w, int h,
+                     int ox, int oy, int r, uint32_t alpha)
+{
+    if (r < 1) r = 1;
+    if (r > 4) r = 4;
+    if (alpha == 0 || w <= 0 || h <= 0) return;
+
+    /* Shadow rectangle corners */
+    int sx0 = x + ox - r;
+    int sy0 = y + oy - r;
+    int sx1 = x + ox + w + r;
+    int sy1 = y + oy + h + r;
+
+    /* Core rectangle (full alpha) */
+    int cx0 = x + ox;
+    int cy0 = y + oy;
+    int cx1 = x + ox + w;
+    int cy1 = y + oy + h;
+
+    for (int py = sy0; py < sy1; py++) {
+        for (int px2 = sx0; px2 < sx1; px2++) {
+            /* Distance from the core rect edge (0 inside, >0 in margin) */
+            int dist = 0;
+            int dl = cx0 - px2;   if (dl > 0 && dl > dist) dist = dl;
+            int dr = px2 - cx1 + 1; if (dr > 0 && dr > dist) dist = dr;
+            int dt = cy0 - py;    if (dt > 0 && dt > dist) dist = dt;
+            int db = py - cy1 + 1;  if (db > 0 && db > dist) dist = db;
+
+            uint32_t a;
+            if (dist <= 0) {
+                a = alpha;          /* inside core — full alpha */
+            } else if (dist < r) {
+                a = alpha * (uint32_t)(r - dist) / (uint32_t)r;
+            } else {
+                continue;           /* outside blur margin — transparent */
+            }
+            if (a == 0) continue;
+
+            /* Read destination pixel, blend 0x000000 shadow over it */
+            uint32_t dst;
+            if (g_rt) {
+                int lx = px2 - g_rt_x, ly2 = py - g_rt_y;
+                if (lx < 0 || ly2 < 0 || lx >= g_rt_w || ly2 >= g_rt_h) continue;
+                dst = g_rt[ly2 * g_rt_w + lx];
+            } else {
+                uint8_t  *base  = fb_get_base();
+                uint64_t  pitch = fb_get_pitch();
+                if (!base) return;
+                if ((uint64_t)px2 >= fb_get_width() || (uint64_t)py >= fb_get_height()) continue;
+                dst = ((uint32_t *)(base + (uint64_t)py * pitch))[px2];
+            }
+
+            uint32_t inv = 255u - a;
+            uint8_t rb = (uint8_t)(((dst        & 0xFF) * inv) / 255u);
+            uint8_t gb = (uint8_t)((((dst >>  8) & 0xFF) * inv) / 255u);
+            uint8_t bb2= (uint8_t)((((dst >> 16) & 0xFF) * inv) / 255u);
+            uint32_t blended = 0xFF000000u | ((uint32_t)bb2 << 16) |
+                               ((uint32_t)gb << 8) | rb;
+            px(px2, py, blended);
+        }
     }
 }
 

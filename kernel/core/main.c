@@ -32,6 +32,7 @@
 #include "../../kernel/wm/wm.h"
 #include "../../kernel/shell/kshell.h"
 #include "../../kernel/boot/boot_flow.h"
+#include "../../kernel/gui/compositor.h"
 
 volatile uint64_t tick_count = 0;
 
@@ -304,6 +305,15 @@ void kmain(void) {
      * Requires: -machine q35 -vga none -device virtio-gpu-pci (UEFI boot).
      * Falls back gracefully if the device is not present. */
     virtio_gpu_init();
+
+    /* Hardware cursor via VirtIO-GPU cursorq — falls back to software cursor */
+    if (virtio_gpu_active()) {
+        if (virtio_gpu_cursor_init())
+            gfx_set_hw_cursor(1);
+    }
+
+    /* 60 Hz frame cap for the compositor */
+    compositor_set_fps_cap(60);
 
     kbd_init();
     mouse_init();

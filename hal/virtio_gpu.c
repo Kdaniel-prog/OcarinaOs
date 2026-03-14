@@ -68,12 +68,16 @@ typedef struct __attribute__((packed)) {
 } virtq_used_t;
 
 /* ── VirtIO-GPU command types ────────────────────────────────────────────── */
+#define VGPU_CMD_GET_DISPLAY_INFO        0x0100
 #define VGPU_CMD_RESOURCE_CREATE_2D      0x0101
 #define VGPU_CMD_SET_SCANOUT             0x0103
 #define VGPU_CMD_RESOURCE_FLUSH          0x0104
 #define VGPU_CMD_TRANSFER_TO_HOST_2D     0x0105
 #define VGPU_CMD_RESOURCE_ATTACH_BACKING 0x0106
+#define VGPU_CMD_UPDATE_CURSOR           0x0300
+#define VGPU_CMD_MOVE_CURSOR             0x0301
 #define VGPU_RESP_OK_NODATA              0x1100
+#define VGPU_RESP_OK_DISPLAY_INFO        0x1101
 
 /* VirtIO-GPU display format */
 #define VGPU_FMT_B8G8R8X8_UNORM  2
@@ -134,6 +138,31 @@ typedef struct __attribute__((packed)) {
     uint32_t    padding;
 } vgpu_flush_t;
 
+/* ── Display info structures ─────────────────────────────────────────────── */
+
+#define VGPU_MAX_SCANOUTS_INTERNAL 16
+
+typedef struct __attribute__((packed)) {
+    vgpu_rect_t r;
+    uint32_t    enabled;
+    uint32_t    flags;
+} vgpu_display_one_t;
+
+typedef struct __attribute__((packed)) {
+    vgpu_hdr_t        hdr;
+    vgpu_display_one_t pmodes[VGPU_MAX_SCANOUTS_INTERNAL];
+} vgpu_resp_display_info_t;
+
+/* ── Cursor command structure ────────────────────────────────────────────── */
+
+typedef struct __attribute__((packed)) {
+    vgpu_hdr_t hdr;
+    struct { uint32_t scanout_id; int32_t x, y; } pos;
+    uint32_t resource_id;
+    uint32_t hot_x, hot_y;
+    uint32_t padding;
+} vgpu_cursor_cmd_t;
+
 /* ── Driver state ─────────────────────────────────────────────────────────── */
 static int       g_active    = 0;
 static uint16_t  g_iobase    = 0;
@@ -153,6 +182,24 @@ static uint8_t  *g_cmd_virt  = NULL;
 static uint8_t  *g_resp_virt = NULL;
 static uint64_t  g_cmd_phys  = 0;
 static uint64_t  g_resp_phys = 0;
+
+/* ── Cursorq (queue 1) state ─────────────────────────────────────────────── */
+static int            g_cursor_active  = 0;
+static virtq_desc_t  *g_cq_desc  = NULL;
+static virtq_avail_t *g_cq_avail = NULL;
+static virtq_used_t  *g_cq_used  = NULL;
+static uint16_t       g_cq_avail_idx = 0;
+static uint16_t       g_cq_used_idx  = 0;
+
+/* Cursor resource pixel buffer (1 page = 4096 bytes, 64×64×4 = 16384 bytes → 4 pages) */
+static uint8_t  *g_cur_pix_virt = NULL;
+static uint64_t  g_cur_pix_phys = 0;
+
+/* Cursor command / response buffers (1 page each) */
+static uint8_t  *g_cur_cmd_virt  = NULL;
+static uint8_t  *g_cur_resp_virt = NULL;
+static uint64_t  g_cur_cmd_phys  = 0;
+static uint64_t  g_cur_resp_phys = 0;
 
 /* ── Port I/O helpers ─────────────────────────────────────────────────────── */
 static inline void     _outb(uint16_t p, uint8_t  v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
@@ -406,6 +453,293 @@ int virtio_gpu_init(void)
 }
 
 int virtio_gpu_active(void) { return g_active; }
+
+/* ── Cursorq (queue 1) helpers ───────────────────────────────────────────── */
+
+static int setup_cursorq(void)
+{
+    _outw(g_iobase + VPCI_QUEUE_SEL, 1);           /* select queue 1 */
+    uint16_t qsz = _inw(g_iobase + VPCI_QUEUE_SIZE);
+    if (qsz == 0) { serial_puts("[VGPU] Cursorq unavailable.\n"); return 0; }
+    if (qsz > QUEUE_SIZE) qsz = QUEUE_SIZE;
+
+    void *q_phys = pmm_alloc_contiguous(2);
+    if (!q_phys) { serial_puts("[VGPU] OOM for cursorq.\n"); return 0; }
+
+    uint8_t *q = (uint8_t *)phys_to_virt((uint64_t)q_phys);
+    for (int i = 0; i < 2 * 4096; i++) q[i] = 0;
+
+    g_cq_desc  = (virtq_desc_t  *)(q);
+    g_cq_avail = (virtq_avail_t *)(q + (uint64_t)qsz * 16);
+    g_cq_used  = (virtq_used_t  *)(q + 4096);
+
+    _outl(g_iobase + VPCI_QUEUE_PFN, (uint32_t)((uint64_t)q_phys / 4096));
+    return 1;
+}
+
+/* Submit one command via cursorq (polling) */
+static int cursorq_submit(uint64_t cmd_phys, uint32_t cmd_len,
+                           uint64_t resp_phys, uint32_t resp_len)
+{
+    g_cq_desc[0].addr  = cmd_phys;
+    g_cq_desc[0].len   = cmd_len;
+    g_cq_desc[0].flags = VRING_DESC_F_NEXT;
+    g_cq_desc[0].next  = 1;
+
+    g_cq_desc[1].addr  = resp_phys;
+    g_cq_desc[1].len   = resp_len;
+    g_cq_desc[1].flags = VRING_DESC_F_WRITE;
+    g_cq_desc[1].next  = 0;
+
+    uint16_t slot = g_cq_avail_idx % QUEUE_SIZE;
+    g_cq_avail->ring[slot] = 0;
+    MFB;
+    g_cq_avail->idx = ++g_cq_avail_idx;
+    MFB;
+
+    _outw(g_iobase + VPCI_QUEUE_NOTI, 1);   /* kick queue 1 */
+
+    uint32_t timeout = 20000000;
+    while (g_cq_used->idx == g_cq_used_idx && --timeout) __asm__ volatile("pause");
+    if (!timeout) { serial_puts("[VGPU] Cursor command timed out.\n"); return 0; }
+
+    g_cq_used_idx = g_cq_used->idx;
+    return 1;
+}
+
+static int cursor_send(const void *cmd, uint32_t cmd_len)
+{
+    const uint8_t *s = (const uint8_t *)cmd;
+    for (uint32_t i = 0; i < cmd_len; i++) g_cur_cmd_virt[i] = s[i];
+    return cursorq_submit(g_cur_cmd_phys, cmd_len,
+                          g_cur_resp_phys, (uint32_t)sizeof(vgpu_hdr_t));
+}
+
+/* ── Default cursor image: 12×19 arrow on transparent background ─────────── */
+
+#define CUR_IMG_W 64
+#define CUR_IMG_H 64
+
+/* cursor_bmp is the software cursor shape defined in gfx.c — we replicate
+ * the same 12×19 arrow here for the GPU cursor default image. */
+static const uint8_t s_arrow_bmp[19][12] = {
+    {1,0,0,0,0,0,0,0,0,0,0,0},
+    {1,1,0,0,0,0,0,0,0,0,0,0},
+    {1,2,1,0,0,0,0,0,0,0,0,0},
+    {1,2,2,1,0,0,0,0,0,0,0,0},
+    {1,2,2,2,1,0,0,0,0,0,0,0},
+    {1,2,2,2,2,1,0,0,0,0,0,0},
+    {1,2,2,2,2,2,1,0,0,0,0,0},
+    {1,2,2,2,2,2,2,1,0,0,0,0},
+    {1,2,2,2,2,2,2,2,1,0,0,0},
+    {1,2,2,2,2,2,1,1,1,0,0,0},
+    {1,2,2,1,2,2,1,0,0,0,0,0},
+    {1,2,1,0,1,2,2,1,0,0,0,0},
+    {1,1,0,0,1,2,2,1,0,0,0,0},
+    {0,0,0,0,0,1,2,2,1,0,0,0},
+    {0,0,0,0,0,1,2,2,1,0,0,0},
+    {0,0,0,0,0,0,1,2,2,1,0,0},
+    {0,0,0,0,0,0,1,2,2,1,0,0},
+    {0,0,0,0,0,0,0,1,1,0,0,0},
+    {0,0,0,0,0,0,0,0,0,0,0,0},
+};
+
+static void fill_default_cursor_image(uint32_t *pixels)
+{
+    /* Zero all pixels (fully transparent) */
+    for (int i = 0; i < CUR_IMG_W * CUR_IMG_H; i++) pixels[i] = 0x00000000u;
+
+    /* Draw the arrow (1=white outline, 2=dark fill) */
+    for (int r = 0; r < 19; r++) {
+        for (int c = 0; c < 12; c++) {
+            if (s_arrow_bmp[r][c] == 1)
+                pixels[r * CUR_IMG_W + c] = 0xFFFFFFFFu;  /* BGRA white, full alpha */
+            else if (s_arrow_bmp[r][c] == 2)
+                pixels[r * CUR_IMG_W + c] = 0xFF222222u;  /* BGRA dark, full alpha */
+        }
+    }
+}
+
+/* ── Public: cursor init ─────────────────────────────────────────────────── */
+
+int virtio_gpu_cursor_init(void)
+{
+    if (!g_active) return 0;
+
+    /* 1. Set up cursorq (queue 1) */
+    if (!setup_cursorq()) return 0;
+
+    /* 2. Allocate cursor pixel buffer (64×64×4 = 16384 bytes → 4 pages) */
+    void *pix_phys = pmm_alloc_contiguous(4);
+    if (!pix_phys) { serial_puts("[VGPU] OOM for cursor pixels.\n"); return 0; }
+    g_cur_pix_phys = (uint64_t)pix_phys;
+    g_cur_pix_virt = (uint8_t *)phys_to_virt(g_cur_pix_phys);
+    for (int i = 0; i < 4 * 4096; i++) g_cur_pix_virt[i] = 0;
+
+    /* 3. Allocate cursor cmd/resp buffers (1 page each) */
+    void *cbuf_phys = pmm_alloc_contiguous(2);
+    if (!cbuf_phys) { serial_puts("[VGPU] OOM for cursor bufs.\n"); return 0; }
+    g_cur_cmd_phys  = (uint64_t)cbuf_phys;
+    g_cur_resp_phys = g_cur_cmd_phys + 4096;
+    g_cur_cmd_virt  = (uint8_t *)phys_to_virt(g_cur_cmd_phys);
+    g_cur_resp_virt = (uint8_t *)phys_to_virt(g_cur_resp_phys);
+    for (int i = 0; i < 2 * 4096; i++) g_cur_cmd_virt[i] = 0;
+
+    /* 4. RESOURCE_CREATE_2D for cursor (resource_id=2, 64×64) */
+    {
+        vgpu_create2d_t cmd = {0};
+        cmd.hdr.type    = VGPU_CMD_RESOURCE_CREATE_2D;
+        cmd.resource_id = 2;
+        cmd.format      = VGPU_FMT_B8G8R8X8_UNORM;
+        cmd.width       = CUR_IMG_W;
+        cmd.height      = CUR_IMG_H;
+        vgpu_hdr_t resp = {0};
+        if (!vgpu_send(&cmd, sizeof(cmd), &resp, sizeof(resp))) return 0;
+        if (resp.type != VGPU_RESP_OK_NODATA) {
+            serial_puts("[VGPU] Cursor RESOURCE_CREATE_2D rejected.\n"); return 0;
+        }
+    }
+
+    /* 5. RESOURCE_ATTACH_BACKING for cursor resource */
+    {
+        vgpu_attach_hdr_t *ah = (vgpu_attach_hdr_t *)g_cmd_virt;
+        ah->hdr.type    = VGPU_CMD_RESOURCE_ATTACH_BACKING;
+        ah->hdr.flags   = 0; ah->hdr.fence_id = 0;
+        ah->hdr.ctx_id  = 0; ah->hdr.padding  = 0;
+        ah->resource_id = 2;
+        ah->nr_entries  = 1;
+
+        vgpu_mem_entry_t *me = (vgpu_mem_entry_t *)(g_cmd_virt + sizeof(vgpu_attach_hdr_t));
+        me->addr    = g_cur_pix_phys;
+        me->length  = CUR_IMG_W * CUR_IMG_H * 4;
+        me->padding = 0;
+
+        uint32_t total = (uint32_t)(sizeof(vgpu_attach_hdr_t) + sizeof(vgpu_mem_entry_t));
+        if (!vgpu_submit(g_cmd_phys, total, g_resp_phys, (uint32_t)sizeof(vgpu_hdr_t)))
+            return 0;
+
+        vgpu_hdr_t *r = (vgpu_hdr_t *)g_resp_virt;
+        if (r->type != VGPU_RESP_OK_NODATA) {
+            serial_puts("[VGPU] Cursor ATTACH_BACKING rejected.\n"); return 0;
+        }
+    }
+
+    /* 6. Fill default cursor image and upload it */
+    fill_default_cursor_image((uint32_t *)g_cur_pix_virt);
+    virtio_gpu_cursor_set_image((const uint32_t *)g_cur_pix_virt);
+
+    g_cursor_active = 1;
+    serial_puts("[VGPU] Hardware cursor initialized.\n");
+    return 1;
+}
+
+/* ── Public: cursor move ─────────────────────────────────────────────────── */
+
+void virtio_gpu_cursor_move(int x, int y)
+{
+    if (!g_cursor_active || !g_active) return;
+
+    vgpu_cursor_cmd_t cmd = {0};
+    cmd.hdr.type        = VGPU_CMD_MOVE_CURSOR;
+    cmd.pos.scanout_id  = 0;
+    cmd.pos.x           = x;
+    cmd.pos.y           = y;
+    cmd.resource_id     = 2;
+    cmd.hot_x           = 0;
+    cmd.hot_y           = 0;
+    cursor_send(&cmd, sizeof(cmd));
+}
+
+/* ── Public: cursor set image ────────────────────────────────────────────── */
+
+void virtio_gpu_cursor_set_image(const uint32_t *pixels)
+{
+    if (!g_active) return;
+    if (!g_cur_pix_virt || !pixels) return;
+
+    /* Copy pixel data to cursor backing store */
+    const uint8_t *src = (const uint8_t *)pixels;
+    uint32_t nbytes = CUR_IMG_W * CUR_IMG_H * 4;
+    for (uint32_t i = 0; i < nbytes; i++) g_cur_pix_virt[i] = src[i];
+
+    /* TRANSFER_TO_HOST_2D for cursor resource (resource_id=2) via controlq */
+    {
+        vgpu_transfer_t cmd = {0};
+        cmd.hdr.type    = VGPU_CMD_TRANSFER_TO_HOST_2D;
+        cmd.r.x = 0; cmd.r.y = 0;
+        cmd.r.width  = CUR_IMG_W;
+        cmd.r.height = CUR_IMG_H;
+        cmd.offset      = 0;
+        cmd.resource_id = 2;
+        vgpu_hdr_t resp = {0};
+        vgpu_send(&cmd, sizeof(cmd), &resp, sizeof(resp));
+    }
+
+    /* UPDATE_CURSOR via cursorq */
+    if (g_cursor_active) {
+        vgpu_cursor_cmd_t cmd = {0};
+        cmd.hdr.type        = VGPU_CMD_UPDATE_CURSOR;
+        cmd.pos.scanout_id  = 0;
+        cmd.pos.x           = 0;
+        cmd.pos.y           = 0;
+        cmd.resource_id     = 2;
+        cmd.hot_x           = 0;
+        cmd.hot_y           = 0;
+        cursor_send(&cmd, sizeof(cmd));
+    }
+}
+
+/* ── Public: display info ────────────────────────────────────────────────── */
+
+int virtio_gpu_get_displays(vgpu_display_t *out, int max_count)
+{
+    if (!g_active || !out || max_count <= 0) return 0;
+
+    /* Send GET_DISPLAY_INFO — command is just a header */
+    vgpu_hdr_t cmd = {0};
+    cmd.type = VGPU_CMD_GET_DISPLAY_INFO;
+
+    /* Response: header + up to 16 display modes */
+    vgpu_resp_display_info_t resp;
+    for (int i = 0; i < (int)sizeof(resp); i++) ((uint8_t *)&resp)[i] = 0;
+
+    if (!vgpu_send(&cmd, sizeof(cmd), &resp, sizeof(resp))) return 0;
+
+    if (resp.hdr.type != VGPU_RESP_OK_DISPLAY_INFO &&
+        resp.hdr.type != VGPU_RESP_OK_NODATA) return 0;
+
+    int count = 0;
+    int limit = max_count < VGPU_MAX_SCANOUTS_INTERNAL ? max_count : VGPU_MAX_SCANOUTS_INTERNAL;
+    for (int i = 0; i < limit; i++) {
+        if (!resp.pmodes[i].enabled) continue;
+        out[count].enabled = 1;
+        out[count].x       = (int)resp.pmodes[i].r.x;
+        out[count].y       = (int)resp.pmodes[i].r.y;
+        out[count].w       = (int)resp.pmodes[i].r.width;
+        out[count].h       = (int)resp.pmodes[i].r.height;
+        count++;
+    }
+    return count;
+}
+
+int virtio_gpu_set_scanout_ex(int scanout_id, int resource_id,
+                               int x, int y, int w, int h)
+{
+    if (!g_active) return 0;
+
+    vgpu_set_scanout_t cmd = {0};
+    cmd.hdr.type    = VGPU_CMD_SET_SCANOUT;
+    cmd.r.x         = (uint32_t)x;
+    cmd.r.y         = (uint32_t)y;
+    cmd.r.width     = (uint32_t)w;
+    cmd.r.height    = (uint32_t)h;
+    cmd.scanout_id  = (uint32_t)scanout_id;
+    cmd.resource_id = (uint32_t)resource_id;
+
+    vgpu_hdr_t resp = {0};
+    if (!vgpu_send(&cmd, sizeof(cmd), &resp, sizeof(resp))) return 0;
+    return (resp.type == VGPU_RESP_OK_NODATA) ? 1 : 0;
+}
 
 /* ── Public: flush ───────────────────────────────────────────────────────── */
 void virtio_gpu_flush(int x, int y, int w, int h)

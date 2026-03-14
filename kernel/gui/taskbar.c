@@ -17,6 +17,7 @@
  */
 
 #include "taskbar.h"
+#include "surface.h"
 #include "../../hal/font_atlas.h"
 #include "../../hal/fb.h"
 #include "../../hal/gfx.h"
@@ -30,6 +31,7 @@
 #include "../../hal/sound.h"
 #include "assets/tray_icons.h"   /* pre-rasterized Material Design icon masks */
 #include <stdint.h>
+#include <stddef.h>
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * Colour palette — modern frosted-glass dark design  (v3)
@@ -122,7 +124,22 @@
 #define SND_POP_W  320
 
 static int g_sw, g_sh;
-#define TB_Y  (g_sh - TASKBAR_H)
+#define TB_Y          (g_sh - TASKBAR_H)
+#define TB_SURF_EXTRA  420          /* pixels above taskbar reserved for popups */
+
+/* Off-screen surface — taskbar + popup area */
+static surface_t *g_tb_surface = NULL;
+
+/* Render target helpers — push/pop so nesting with wizard target works */
+static inline void tb_push(void) {
+    if (g_tb_surface)
+        gfx_push_target(g_tb_surface->pixels,
+                        g_tb_surface->x, g_tb_surface->y,
+                        g_tb_surface->w, g_tb_surface->h);
+}
+static inline void tb_pop(void) {
+    if (g_tb_surface) { gfx_pop_target(); surface_mark_dirty(g_tb_surface); }
+}
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * String helpers (no libc)
@@ -1212,6 +1229,14 @@ int taskbar_init(void){
     mouse_set_click_cb(on_click);
     mouse_set_move_cb(on_move);
 
+    /* Allocate off-screen surface: covers taskbar strip + popup area above it */
+    int surf_y = g_sh - TASKBAR_H - TB_SURF_EXTRA;
+    if (surf_y < 0) surf_y = 0;
+    int surf_h = g_sh - surf_y;
+    g_tb_surface = surface_create(0, surf_y, g_sw, surf_h, 100, BLEND_ALPHA);
+    if (!g_tb_surface)
+        serial_puts("[Taskbar] Warning: surface alloc failed, drawing direct to FB.\n");
+
     serial_puts("[Taskbar] Initialized (v3, font_atlas anti-aliased TTF)\n");
     return 0;
 }
@@ -1233,9 +1258,11 @@ void taskbar_apply_user_config(const wz_config_t *cfg){
     /* Refresh LAN connected state after wizard may have configured it */
     g_icons[TRAY_LAN].connected = (lan_status() == LAN_CONNECTED);
 
+    tb_push();
     draw_clock();
     draw_tray_icon(TRAY_KBD);
     draw_tray_icon(TRAY_LAN);
+    tb_pop();
 
     serial_puts("[Taskbar] Config applied from wizard.\n");
 }
@@ -1251,22 +1278,28 @@ void taskbar_set_time(int hour, int minute, int day, int month, int year){
 }
 
 void taskbar_draw(void){
+    tb_push();
     draw_taskbar_base();
     draw_clock();
     for(int i=0;i<(int)TRAY_CLOCK;i++) draw_tray_icon(i);
     if(g_popup!=POP_NONE) draw_active_popup();
+    tb_pop();
 }
 
 void taskbar_tick(void){
     int lc=(lan_status()==LAN_CONNECTED);
     int wc=(wifi_status()==WIFI_CONNECTED);
+    int dirty=0;
     if(lc != g_icons[TRAY_LAN].connected){
-        g_icons[TRAY_LAN].connected=lc; draw_tray_icon(TRAY_LAN);
+        g_icons[TRAY_LAN].connected=lc; dirty=1;
     }
     if(wc != g_icons[TRAY_WIFI].connected){
-        g_icons[TRAY_WIFI].connected=wc; draw_tray_icon(TRAY_WIFI);
+        g_icons[TRAY_WIFI].connected=wc; dirty=1;
     }
+    tb_push();
+    if(dirty){ draw_tray_icon(TRAY_LAN); draw_tray_icon(TRAY_WIFI); }
     draw_clock();
+    tb_pop();
 }
 
 void taskbar_handle_mouse(int x,int y,uint8_t buttons){ on_click(x,y,buttons); }
@@ -1308,7 +1341,7 @@ void taskbar_handle_key(int c){
 void taskbar_open_popup (tray_id_t id){ internal_open(tray_to_pop(id)); }
 void taskbar_close_popup(void)        { internal_close(); }
 int  taskbar_popup_open (void)        { return g_popup!=POP_NONE; }
-void taskbar_refresh_icon(tray_id_t id){ draw_tray_icon((int)id); }
+void taskbar_refresh_icon(tray_id_t id){ tb_push(); draw_tray_icon((int)id); tb_pop(); }
 
 /*
  * taskbar_set_repaint_cb

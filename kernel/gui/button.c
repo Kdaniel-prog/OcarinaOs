@@ -80,7 +80,7 @@ static void button_on_event(widget_t *self, int event, int ex, int ey) {
 
     switch (event) {
         case WIDGET_EVT_HOVER: {
-            int new_state = inside ? BTN_STATE_HOVER : BTN_STATE_NORMAL;
+            btn_state_t new_state = inside ? BTN_STATE_HOVER : BTN_STATE_NORMAL;
             if (b->state == BTN_STATE_PRESSED) new_state = BTN_STATE_PRESSED;
             if (new_state != b->state) { b->state = new_state; changed = 1; }
             break;

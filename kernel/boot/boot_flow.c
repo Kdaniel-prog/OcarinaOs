@@ -212,13 +212,13 @@ static void draw_progress_bar(int pct){
 
 static void draw_pct_text(int pct){
     int tx=g_bar_x+g_bar_w+10,ty=g_bar_y+(g_bar_h-8)/2;
-    gfx_fill_rect(tx,ty-1,38,10,COL_BG);
+    gfx_fill_rect(tx,ty-2,48,20,COL_BG);   /* 20px tall, 48px wide — covers full 16px glyph */
     char buf[8]; int len=itodec(pct,buf); buf[len]='%'; buf[len+1]='\0';
     draw_str_aa(tx,ty,buf,COL_PCT,1);
 }
 
 static void draw_step_label(const char *label, int done){
-    gfx_fill_rect(g_step_x,g_step_y,g_bar_w+60,12,COL_BG);
+    gfx_fill_rect(g_step_x,g_step_y-2,g_bar_w+60,20,COL_BG);  /* 20px tall — covers full 16px glyph + 2px padding */
     draw_str_aa(g_step_x,g_step_y,label,done?COL_STEP_DONE:COL_STEP_PEND,1);
 }
 

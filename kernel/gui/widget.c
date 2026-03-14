@@ -34,7 +34,7 @@ widget_t *widget_create(widget_type_t type,
     wg->userdata = NULL;
 
     /* ★ P4: create compositor surface */
-    wg->surface = compositor_create_surface(x, y, w, h, z);
+    wg->surface = surface_create(x, y, w, h, z, BLEND_ALPHA);
     if (!wg->surface)
         serial_puts("[Widget] Warning: surface allocation failed.\n");
 
@@ -44,7 +44,7 @@ widget_t *widget_create(widget_type_t type,
 void widget_destroy(widget_t *wg)
 {
     if (!wg) return;
-    if (wg->surface) compositor_destroy_surface(wg->surface);
+    if (wg->surface) surface_destroy(wg->surface);
     kfree(wg);
 }
 

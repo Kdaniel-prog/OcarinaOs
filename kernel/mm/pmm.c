@@ -151,3 +151,10 @@ void *pmm_alloc_contiguous(uint64_t n)
     }
     return NULL;   /* no contiguous run available */
 }
+
+void pmm_free_contiguous(void *base, uint64_t n)
+{
+    uint8_t *p = (uint8_t *)base;
+    for (uint64_t i = 0; i < n; i++)
+        pmm_free(p + i * 4096ULL);
+}

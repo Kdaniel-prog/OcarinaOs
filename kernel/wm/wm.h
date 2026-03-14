@@ -1,14 +1,15 @@
 /*
  * kernel/wm/wm.h — OcarinaOs window manager  (P5 additions marked ★)
  *
- * Each window now owns a compositor_surface_t.  The WM composites surfaces
- * in z-order via compositor_flush(); drag, resize, and minimize operate on
- * the surface position/visibility rather than writing to the framebuffer.
+ * Each window owns a surface_t.  The WM composites surfaces in z-order via
+ * compositor_flush(); drag, resize, and minimize operate on surface
+ * position/visibility rather than writing to the framebuffer directly.
  */
 
 #ifndef WM_H
 #define WM_H
 
+#include "../gui/surface.h"
 #include "../gui/compositor.h"
 #include <stdint.h>
 
@@ -29,7 +30,7 @@ typedef struct wm_window {
 
     /* ★ P5: off-screen pixel buffer for this window's client area.
      *        Allocated by wm_open(), freed by wm_close(). */
-    compositor_surface_t *surface;
+    surface_t *surface;
 
     /* Title bar */
     char  title[64];

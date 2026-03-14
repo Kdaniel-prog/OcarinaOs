@@ -31,12 +31,14 @@
 #include "../../hal/mouse.h"
 #include "../../hal/sound.h"
 #include "../gui/compositor.h"
+#include "../gui/surface.h"
 #include "assets/tray_icons.h"   /* pre-rasterized Material Design icon masks */
 /* Forward-declare user_config_t so taskbar.h can reference it. */
 struct user_config;
 typedef struct user_config user_config_t;
 #include "../gui/taskbar.h"
 #include <stdint.h>
+#include <stddef.h>
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * Palette  — HTML CSS variables
@@ -120,6 +122,19 @@ typedef struct user_config user_config_t;
 #define SB_STEP_FIRST_Y  82     /* y of first step row (rel to screen top) */
 
 static int g_sw, g_sh;          /* screen size */
+
+/* Full-screen off-screen surface — compositor blends it at z=50 */
+static surface_t *g_wz_surface = NULL;
+
+static inline void wz_push(void) {
+    if (g_wz_surface)
+        gfx_push_target(g_wz_surface->pixels,
+                        g_wz_surface->x, g_wz_surface->y,
+                        g_wz_surface->w, g_wz_surface->h);
+}
+static inline void wz_pop(void) {
+    if (g_wz_surface) { gfx_pop_target(); surface_mark_dirty(g_wz_surface); }
+}
 
 /* ─── Current active wizard page (tracked so repaint callback knows what to redraw) ─── */
 static int g_current_page = 0;
@@ -1141,6 +1156,15 @@ void setup_wizard_run(void){
      * page underneath instead of leaving a black rectangle.               */
     taskbar_set_repaint_cb(wz_repaint_region);
 
+    /* Allocate full-screen OPAQUE surface (z=50, below taskbar at z=100) */
+    g_wz_surface = surface_create(0, 0, g_sw, g_sh, 50, BLEND_OPAQUE);
+    if (!g_wz_surface)
+        serial_puts("[Wizard] Warning: surface alloc failed, drawing direct to FB.\n");
+
+    /* Push wizard surface as render target for the entire wizard session.
+     * Taskbar push/pop correctly nests on top of this via the RT stack. */
+    wz_push();
+
     serial_puts("[Wizard] Starting full-screen wizard.\n");
 
     gfx_fill_rect(0,0,g_sw,g_sh,C_BG);
@@ -1174,6 +1198,11 @@ void setup_wizard_run(void){
         if(dir>0) page++;
         else if(page>0) page--;
     }
+
+    /* Pop wizard render target and free its surface */
+    wz_pop();
+    surface_destroy(g_wz_surface);
+    g_wz_surface = NULL;
 
     serial_puts("[Wizard] Done. User=");
     serial_puts(g_wz_config.username);

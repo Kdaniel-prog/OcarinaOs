@@ -7,6 +7,7 @@
  */
 
 #include "wm.h"
+#include "../gui/surface.h"
 #include "../gui/compositor.h"
 #include "../../hal/fb.h"
 #include "../../hal/serial.h"
@@ -75,7 +76,7 @@ wm_window_t *wm_open(const char *title,
     wm_strncpy(win->title, title ? title : "Window", 64);
 
     /* ★ P5: allocate compositor surface for this window's client area */
-    win->surface = compositor_create_surface(x, y, w, h, win->z);
+    win->surface = surface_create(x, y, w, h, win->z, BLEND_ALPHA);
     if (!win->surface) {
         serial_puts("[WM] Surface alloc failed for window.\n");
         kfree(win);
@@ -94,7 +95,7 @@ void wm_close(wm_window_t *win)
     if (!win) return;
     for (int i = 0; i < g_win_count; i++) {
         if (g_windows[i] == win) {
-            if (win->surface) compositor_destroy_surface(win->surface);
+            if (win->surface) surface_destroy(win->surface);
             kfree(win);
             for (int j = i; j < g_win_count - 1; j++)
                 g_windows[j] = g_windows[j + 1];
@@ -111,7 +112,7 @@ void wm_redraw(void)
     /* Mark every window surface dirty — compositor_flush() will re-blit all */
     for (int i = 0; i < g_win_count; i++) {
         wm_window_t *win = g_windows[i];
-        if (win && win->surface) compositor_mark_dirty(win->surface);
+        if (win && win->surface) surface_mark_dirty(win->surface);
     }
 }
 
@@ -124,7 +125,7 @@ void wm_move(wm_window_t *win, int new_x, int new_y)
     if (win->surface) {
         win->surface->x = new_x;
         win->surface->y = new_y;
-        compositor_mark_dirty(win->surface);
+        surface_mark_dirty(win->surface);
     }
 }
 
@@ -133,9 +134,9 @@ void wm_resize(wm_window_t *win, int new_w, int new_h)
     if (!win || new_w <= 0 || new_h <= 0) return;
 
     /* Destroy old surface, allocate new one at new dimensions */
-    if (win->surface) compositor_destroy_surface(win->surface);
+    if (win->surface) surface_destroy(win->surface);
     win->w = new_w; win->h = new_h;
-    win->surface = compositor_create_surface(win->x, win->y, new_w, new_h, win->z);
+    win->surface = surface_create(win->x, win->y, new_w, new_h, win->z, BLEND_ALPHA);
     /* Caller must redraw window contents into the new surface */
 }
 
@@ -146,7 +147,7 @@ void wm_minimize(wm_window_t *win)
     win->visible   = 0;
     if (win->surface) {
         win->surface->visible = 0;
-        compositor_mark_dirty(win->surface);
+        surface_mark_dirty(win->surface);
     }
 }
 
@@ -163,7 +164,7 @@ void wm_restore(wm_window_t *win)
     win->visible   = 1;
     if (win->surface) {
         win->surface->visible = 1;
-        compositor_mark_dirty(win->surface);
+        surface_mark_dirty(win->surface);
     }
 }
 

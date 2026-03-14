@@ -51,6 +51,7 @@ C_SRCS  := kernel/core/main.c \
             kernel/vfs/ramfs.c \
             kernel/vfs/devfs.c \
             kernel/vfs/procfs.c \
+            kernel/clipboard/clipboard.c \
             kernel/ipc/ipc_bridge.c \
             kernel/security/caps.c \
             kernel/security/perm.c \
@@ -65,6 +66,7 @@ C_SRCS  := kernel/core/main.c \
             kernel/desktop/apps.c \
             kernel/gui/event.c \
             kernel/gui/canvas.c \
+            kernel/gui/surface.c \
             kernel/gui/compositor.c \
             kernel/gui/widget.c \
             kernel/gui/button.c \

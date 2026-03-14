@@ -1,6 +1,7 @@
 #include "devfs.h"
 #include "ramfs.h"
 #include "serial.h"
+#include "../clipboard/clipboard.h"
 
 /* ── /dev/null ───────────────────────────────────────────────────── */
 
@@ -54,11 +55,33 @@ static vnode_ops_t serial_ops = {
     .write = serial_vfs_write,
 };
 
+/* ── /dev/clipboard ──────────────────────────────────────────────── */
+
+static int64_t clipboard_vfs_read(vnode_t *vn, void *buf,
+                                   uint64_t off, uint64_t len) {
+    (void)vn; (void)off;
+    /* Simple non-seekable device: always read from the start */
+    return (int64_t)clipboard_read(buf, (int)len);
+}
+
+static int64_t clipboard_vfs_write(vnode_t *vn, const void *buf,
+                                    uint64_t off, uint64_t len) {
+    (void)vn; (void)off;
+    return (int64_t)clipboard_write(buf, (int)len);
+}
+
+static vnode_ops_t clipboard_ops = {
+    .read  = clipboard_vfs_read,
+    .write = clipboard_vfs_write,
+};
+
 /* ── Public init ─────────────────────────────────────────────────── */
 
 void devfs_init(vnode_t *dev_dir) {
-    ramfs_create_node(dev_dir, "null",   VFS_TYPE_CHR, &null_ops,   NULL);
-    ramfs_create_node(dev_dir, "zero",   VFS_TYPE_CHR, &zero_ops,   NULL);
-    ramfs_create_node(dev_dir, "serial", VFS_TYPE_CHR, &serial_ops, NULL);
-    serial_puts("[VFS] devfs: /dev/null /dev/zero /dev/serial registered.\n");
+    clipboard_init();
+    ramfs_create_node(dev_dir, "null",      VFS_TYPE_CHR, &null_ops,      NULL);
+    ramfs_create_node(dev_dir, "zero",      VFS_TYPE_CHR, &zero_ops,      NULL);
+    ramfs_create_node(dev_dir, "serial",    VFS_TYPE_CHR, &serial_ops,    NULL);
+    ramfs_create_node(dev_dir, "clipboard", VFS_TYPE_CHR, &clipboard_ops, NULL);
+    serial_puts("[VFS] devfs: /dev/null /dev/zero /dev/serial /dev/clipboard registered.\n");
 }
