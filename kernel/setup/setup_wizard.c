@@ -198,23 +198,31 @@ static int  wz_glyphh(int sz){return font_atlas_glyph_h(sz);}
 static void wz_icon_draw(int x, int y, const uint8_t *mask,
                           uint32_t fg, uint32_t bg)
 {
-    int sw=(int)fb_get_width(), sh=(int)fb_get_height();
-    if(!mask||sw==0||sh==0) return;
-    uint32_t *fb=(uint32_t*)fb_get_base();
+    if(!mask) return;
+    /* Write to active render target — respects the surface system so icon
+     * pixels land in the wizard surface buffer (not the raw framebuffer). */
+    uint32_t *buf    = gfx_rt_pixels();
+    int        stride = gfx_rt_stride();
+    int        ox     = gfx_rt_ox();
+    int        oy     = gfx_rt_oy();
+    int        bw     = gfx_rt_w();
+    int        bh     = gfx_rt_h();
     int transp=(bg==0xFF000000u);
-    int fg_r=(fg>>16)&0xFF, fg_g=(fg>>8)&0xFF, fg_b=fg&0xFF;
-    int bg_r=(bg>>16)&0xFF, bg_g=(bg>>8)&0xFF, bg_b=bg&0xFF;
+    int fg_r=(int)((fg>>16)&0xFF), fg_g=(int)((fg>>8)&0xFF), fg_b=(int)(fg&0xFF);
+    int bg_r=(int)((bg>>16)&0xFF), bg_g=(int)((bg>>8)&0xFF), bg_b=(int)(bg&0xFF);
     for(int row=0;row<TRAY_ICON_SIZE;row++){
-        int py=y+row; if((unsigned)py>=(unsigned)sh) continue;
+        int py=y+row; int ly=py-oy;
+        if(ly<0||ly>=bh) continue;
         for(int col=0;col<TRAY_ICON_SIZE;col++){
-            int px=x+col; if((unsigned)px>=(unsigned)sw) continue;
+            int px=x+col; int lx=px-ox;
+            if(lx<0||lx>=bw) continue;
             uint32_t a=mask[row*TRAY_ICON_SIZE+col];
-            if(a==0){if(!transp)fb[py*sw+px]=bg;continue;}
-            if(a>=254){fb[py*sw+px]=fg;continue;}
+            if(a==0){if(!transp)buf[ly*stride+lx]=0xFF000000u|bg;continue;}
+            if(a>=254){buf[ly*stride+lx]=0xFF000000u|fg;continue;}
             int dr,dg2,db2;
-            if(transp){uint32_t d=fb[py*sw+px];dr=(d>>16)&0xFF;dg2=(d>>8)&0xFF;db2=d&0xFF;}
+            if(transp){uint32_t d=buf[ly*stride+lx];dr=(d>>16)&0xFF;dg2=(d>>8)&0xFF;db2=d&0xFF;}
             else{dr=bg_r;dg2=bg_g;db2=bg_b;}
-            fb[py*sw+px]=(uint32_t)(
+            buf[ly*stride+lx]=0xFF000000u|(uint32_t)(
                 ((fg_r*(int)a+dr *(255-(int)a))>>8)<<16|
                 ((fg_g*(int)a+dg2*(255-(int)a))>>8)<<8 |
                 ((fg_b*(int)a+db2*(255-(int)a))>>8));
@@ -540,6 +548,12 @@ static void draw_chrome(int page,const btn_t *back,const btn_t *next,int hb,int 
  * Spin-wait (lets IRQs fire so mouse/kbd stay live)
  * ═══════════════════════════════════════════════════════════════════════════ */
 static void wz_pause(void){
+    /* Only mark the wizard surface dirty if something was actually drawn to
+     * it since the last flush.  gfx_rt_take_dirty() checks the current RT
+     * stack level (wizard = level 0) without being confused by taskbar draws
+     * which happen at level 1 (tb_push/tb_pop on top of the wizard RT). */
+    if (g_wz_surface && gfx_rt_take_dirty())
+        surface_mark_dirty(g_wz_surface);
     compositor_flush();             /* push frame to GPU if VirtIO active */
     __asm__ volatile("sti; hlt");   /* sleep until next IRQ (PIT/PS2) */
 }

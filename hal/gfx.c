@@ -22,6 +22,12 @@ typedef struct { uint32_t *p; int x, y, w, h; } rt_entry_t;
 static rt_entry_t g_rt_stack[RT_MAX];
 static int        g_rt_top = -1;   /* -1 = stack empty → use framebuffer */
 
+/* Per-level dirty flags: set when any pixel is written to that RT level.
+ * gfx_rt_take_dirty() reads and clears the flag for the CURRENT level,
+ * letting callers (e.g. wz_pause) detect whether their surface changed
+ * without being confused by draws to a child RT (e.g. taskbar on top). */
+static int g_rt_dirty[RT_MAX];   /* one flag per stack slot */
+
 /* Active render target shortcuts (updated on every push/pop) */
 static uint32_t *g_rt   = NULL;
 static int       g_rt_x = 0, g_rt_y = 0, g_rt_w = 0, g_rt_h = 0;
@@ -51,14 +57,45 @@ void gfx_pop_target(void)
     rt_sync();
 }
 
+/* ── Render target accessors ────────────────────────────────────────────── */
+
+uint32_t *gfx_rt_pixels(void) {
+    if (g_rt) return g_rt;
+    return (uint32_t *)fb_get_base();
+}
+int gfx_rt_stride(void) {
+    if (g_rt) return g_rt_w;
+    return (int)fb_get_width();
+}
+int gfx_rt_ox(void) { return g_rt ? g_rt_x : 0; }
+int gfx_rt_oy(void) { return g_rt ? g_rt_y : 0; }
+int gfx_rt_w(void)  { return g_rt ? g_rt_w : (int)fb_get_width();  }
+int gfx_rt_h(void)  { return g_rt ? g_rt_h : (int)fb_get_height(); }
+
+/* gfx_rt_take_dirty — returns 1 if the CURRENT RT stack level was written to
+ * since the last call, then clears the flag.  Call from wz_pause() to check
+ * whether the wizard surface changed without being confused by child-level
+ * draws (e.g. taskbar at g_rt_top+1 does NOT pollute level g_rt_top). */
+int gfx_rt_take_dirty(void)
+{
+    if (g_rt_top < 0) return 0;
+    int d = g_rt_dirty[g_rt_top];
+    g_rt_dirty[g_rt_top] = 0;
+    return d;
+}
+
 /* ── Internal pixel writers ──────────────────────────────────────────────── */
 
-/* px — write to active render target (surface or framebuffer) */
+/* px — write to active render target (surface or framebuffer).
+ * When writing to a surface (render target), force alpha=0xFF so that solid
+ * draw operations are opaque regardless of whether callers include an alpha
+ * byte in the color constant.  The framebuffer path is unchanged. */
 static inline void px(int x, int y, uint32_t color) {
     if (g_rt) {
         int lx = x - g_rt_x, ly = y - g_rt_y;
         if (lx < 0 || ly < 0 || lx >= g_rt_w || ly >= g_rt_h) return;
-        g_rt[ly * g_rt_w + lx] = color;
+        g_rt[ly * g_rt_w + lx] = color | 0xFF000000u;
+        if (g_rt_top >= 0) g_rt_dirty[g_rt_top] = 1;
         return;
     }
     uint8_t  *base  = fb_get_base();
@@ -101,7 +138,9 @@ void gfx_hline(int x, int y, int len, uint32_t color) {
         if (lx + len > g_rt_w) len = g_rt_w - lx;
         if (len <= 0) return;
         uint32_t *row = g_rt + ly * g_rt_w + lx;
-        for (int i = 0; i < len; i++) row[i] = color;
+        uint32_t c = color | 0xFF000000u;
+        for (int i = 0; i < len; i++) row[i] = c;
+        if (g_rt_top >= 0) g_rt_dirty[g_rt_top] = 1;
         return;
     }
     uint8_t  *base  = fb_get_base();
@@ -128,10 +167,12 @@ void gfx_fill_rect(int x, int y, int w, int h, uint32_t color) {
         if (lx + w > g_rt_w) w = g_rt_w - lx;
         if (ly + h > g_rt_h) h = g_rt_h - ly;
         if (w <= 0 || h <= 0) return;
+        uint32_t c = color | 0xFF000000u;
         for (int r = 0; r < h; r++) {
             uint32_t *row = g_rt + (ly + r) * g_rt_w + lx;
-            for (int c = 0; c < w; c++) row[c] = color;
+            for (int col = 0; col < w; col++) row[col] = c;
         }
+        if (g_rt_top >= 0) g_rt_dirty[g_rt_top] = 1;
         return;
     }
     uint8_t  *base  = fb_get_base();
@@ -312,22 +353,41 @@ static const uint8_t cursor_bmp[CUR_H][CUR_W] = {
 
 static int      cur_visible = 0;
 static int      cur_cx = 0, cur_cy = 0;
-static uint32_t cur_save[CUR_H][CUR_W];
-static int      g_hw_cursor_init = 0;   /* 1 = hardware cursor active via VirtIO-GPU */
+static int      g_hw_cursor_init = 0;
+
+/* ── Backbuffer registration ────────────────────────────────────────────── */
+/* The compositor registers its full-screen composite buffer here.
+ * cursor_restore_bg() reads from this instead of saving/restoring FB pixels,
+ * eliminating ghost trails: the backbuf always has clean cursor-free content. */
+static uint32_t *g_backbuf_ptr = NULL;
+static int       g_backbuf_sw  = 0;
+
+void gfx_set_backbuf(uint32_t *buf, int sw) {
+    g_backbuf_ptr = buf;
+    g_backbuf_sw  = sw;
+}
 
 void gfx_set_hw_cursor(int active) { g_hw_cursor_init = active; }
 
-static void cursor_save_bg(int x, int y) {
-    for (int r = 0; r < CUR_H; r++)
-        for (int c = 0; c < CUR_W; c++)
-            cur_save[r][c] = px_get(x + c, y + r);
-}
-
+/* Restore the cursor rectangle by blitting from the backbuffer to the FB.
+ * The backbuffer always holds clean composited pixels (cursor never drawn
+ * into it), so this perfectly erases the cursor without needing a saved copy. */
 static void cursor_restore_bg(int x, int y) {
-    for (int r = 0; r < CUR_H; r++)
-        for (int c = 0; c < CUR_W; c++)
-            if (cursor_bmp[r][c])
-                px_fb(x + c, y + r, cur_save[r][c]);
+    if (!g_backbuf_ptr) return;
+    uint8_t  *fb_base = fb_get_base();
+    uint64_t  pitch   = fb_get_pitch();
+    int       fw = (int)fb_get_width(), fh = (int)fb_get_height();
+    for (int r = 0; r < CUR_H; r++) {
+        int fy = y + r;
+        if (fy < 0 || fy >= fh) continue;
+        uint32_t *dst = (uint32_t *)(fb_base + (uint64_t)fy * pitch);
+        uint32_t *src = g_backbuf_ptr + (uint64_t)fy * g_backbuf_sw;
+        for (int c = 0; c < CUR_W; c++) {
+            int fx = x + c;
+            if (fx < 0 || fx >= fw) continue;
+            dst[fx] = src[fx];
+        }
+    }
 }
 
 static void cursor_draw_shape(int x, int y) {
@@ -340,32 +400,27 @@ static void cursor_draw_shape(int x, int y) {
 
 void gfx_cursor_init(int x, int y) {
     cur_cx = x; cur_cy = y;
-    cursor_save_bg(x, y);
     cursor_draw_shape(x, y);
     cur_visible = 1;
 }
 
 void gfx_cursor_hide(void) {
-    if (cur_visible) {
-        cursor_restore_bg(cur_cx, cur_cy);
-        cur_visible = 0;
-    }
+    if (!cur_visible) return;
+    cursor_restore_bg(cur_cx, cur_cy);
+    cur_visible = 0;
 }
 
 void gfx_cursor_move(int x, int y) {
-    /* If VirtIO-GPU hardware cursor is active, use it — no software erase/draw */
     if (virtio_gpu_active() && g_hw_cursor_init) {
         cur_cx = x; cur_cy = y;
         virtio_gpu_cursor_move(x, y);
         return;
     }
-    /* Software cursor fallback */
-    if (cur_visible) cursor_restore_bg(cur_cx, cur_cy);
-    cur_cx = x; cur_cy = y;
-    if (cur_visible) {
-        cursor_save_bg(x, y);
-        cursor_draw_shape(x, y);
-    }
+    /* IRQ-safe: only update position.  All FB writes happen exclusively in
+     * gfx_cursor_show(), called by the compositor after each backbuf blit.
+     * x86 aligned 32-bit stores are atomic w.r.t. IRQ re-entry — no lock needed. */
+    cur_cx = x;
+    cur_cy = y;
 }
 
 /* ── Drop shadow ──────────────────────────────────────────────────────────── */
@@ -449,9 +504,23 @@ void gfx_drop_shadow(int x, int y, int w, int h,
  * all window canvases, so the cursor always appears on top.
  * Does NOT save background (assumes compositor already blitted clean pixels).
  */
+/*
+ * gfx_cursor_show — draw the cursor on the framebuffer.
+ *
+ * Called by the compositor after blitting the dirty backbuf region to the FB.
+ * The blit may have overwritten the cursor area with clean backbuf pixels,
+ * so we always redraw unconditionally.  No background save is needed because
+ * the backbuf (registered via gfx_set_backbuf) serves as the clean source.
+ */
 void gfx_cursor_show(void) {
-    if (cur_visible) return;   /* already on screen — don't corrupt saved bg */
-    cursor_save_bg(cur_cx, cur_cy);
     cursor_draw_shape(cur_cx, cur_cy);
     cur_visible = 1;
 }
+
+/* gfx_cursor_refresh — no-op with the backbuffer pipeline.
+ * Previously needed to re-save FB pixels after compositor blit; the backbuffer
+ * eliminates that requirement since it always holds cursor-free content. */
+void gfx_cursor_refresh(void) { }
+
+int gfx_cursor_get_x(void) { return cur_cx; }
+int gfx_cursor_get_y(void) { return cur_cy; }

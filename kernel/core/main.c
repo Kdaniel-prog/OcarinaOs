@@ -314,7 +314,8 @@ void kmain(void) {
             gfx_set_hw_cursor(1);
     }
 
-    /* 60 Hz frame cap for the compositor */
+    /* Compositor: initialise screen geometry, then set 60 Hz cap */
+    compositor_init();
     compositor_set_fps_cap(60);
 
     kbd_init();

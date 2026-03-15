@@ -141,6 +141,24 @@ static inline void tb_pop(void) {
     if (g_tb_surface) { gfx_pop_target(); surface_mark_dirty(g_tb_surface); }
 }
 
+/* Zero a screen-space rect in the taskbar surface (makes it transparent so
+ * the compositor shows whatever is below — wizard or background). */
+static void tb_clear_rect(int x, int y, int w, int h){
+    if(!g_tb_surface) return;
+    int ox = g_tb_surface->x, oy = g_tb_surface->y;
+    int sw = g_tb_surface->w, sh = g_tb_surface->h;
+    int x0 = x - ox, y0 = y - oy;
+    int x1 = x0 + w, y1 = y0 + h;
+    if(x0 < 0) x0 = 0;
+    if(y0 < 0) y0 = 0;
+    if(x1 > sw) x1 = sw;
+    if(y1 > sh) y1 = sh;
+    for(int r = y0; r < y1; r++)
+        for(int c = x0; c < x1; c++)
+            g_tb_surface->pixels[r * sw + c] = 0;
+    surface_mark_dirty(g_tb_surface);
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * String helpers (no libc)
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -190,35 +208,42 @@ static void tray_icon_draw(int x, int y,
                             const uint8_t *mask,
                             uint32_t fg, uint32_t bg)
 {
-    int sw = (int)fb_get_width();
-    int sh = (int)fb_get_height();
-    if(!mask || sw==0 || sh==0) return;
-
-    uint32_t *fb = (uint32_t *)fb_get_base();
-    int pitch    = sw;
-    int transp   = (bg == 0xFF000000u);
+    if(!mask) return;
+    /* Write to the active render target (surface buffer or framebuffer).
+     * Using gfx_rt_* respects the surface system: when called inside
+     * tb_push/tb_pop the icon pixels land in the taskbar surface, not
+     * directly on the framebuffer where the compositor would overwrite them. */
+    uint32_t *buf    = gfx_rt_pixels();
+    int        stride = gfx_rt_stride();
+    int        ox     = gfx_rt_ox();
+    int        oy     = gfx_rt_oy();
+    int        bw     = gfx_rt_w();
+    int        bh     = gfx_rt_h();
+    int        transp = (bg == 0xFF000000u);
 
     int fg_r=(int)((fg>>16)&0xFF), fg_g=(int)((fg>>8)&0xFF), fg_b=(int)(fg&0xFF);
     int bg_r=(int)((bg>>16)&0xFF), bg_g=(int)((bg>>8)&0xFF), bg_b=(int)(bg&0xFF);
 
     for(int row=0; row<TRAY_ICON_SIZE; row++){
         int py = y + row;
-        if((unsigned)py >= (unsigned)sh) continue;
+        int ly = py - oy;
+        if(ly < 0 || ly >= bh) continue;
         for(int col=0; col<TRAY_ICON_SIZE; col++){
             int px = x + col;
-            if((unsigned)px >= (unsigned)sw) continue;
+            int lx = px - ox;
+            if(lx < 0 || lx >= bw) continue;
             uint32_t a = mask[row*TRAY_ICON_SIZE + col];
             if(a == 0){
-                if(!transp) fb[py*pitch+px] = bg;
+                if(!transp) buf[ly*stride+lx] = 0xFF000000u | bg;
                 continue;
             }
-            if(a >= 254){ fb[py*pitch+px] = fg; continue; }
+            if(a >= 254){ buf[ly*stride+lx] = 0xFF000000u | fg; continue; }
             int dr,dg2,db2;
             if(transp){
-                uint32_t dst=fb[py*pitch+px];
+                uint32_t dst = buf[ly*stride+lx];
                 dr=(int)((dst>>16)&0xFF); dg2=(int)((dst>>8)&0xFF); db2=(int)(dst&0xFF);
             } else { dr=bg_r; dg2=bg_g; db2=bg_b; }
-            fb[py*pitch+px]=(uint32_t)(
+            buf[ly*stride+lx] = 0xFF000000u | (uint32_t)(
                 ((fg_r*(int)a + dr *(255-(int)a))>>8)<<16 |
                 ((fg_g*(int)a + dg2*(255-(int)a))>>8)<<8  |
                 ((fg_b*(int)a + db2*(255-(int)a))>>8));
@@ -983,15 +1008,15 @@ static void internal_open(pop_id_t p){
         int ey = g_prect.y - 4;
         int ew = g_prect.w + 8;
         int eh = g_prect.h + 12;
+        tb_clear_rect(ex, ey, ew, eh);
         if(g_repaint_cb) g_repaint_cb(ex, ey, ew, eh);
-        else             gfx_fill_rect(ex, ey, ew, eh, 0xF0F4F8);
     }
     g_popup=p;
     if(p==POP_WIFI)  fetch_wifi();
     if(p==POP_BT)    fetch_bt();
     if(p==POP_LAN)   fetch_lan();
     if(p==POP_SOUND) fetch_sound();
-    draw_active_popup();
+    tb_push(); draw_active_popup(); tb_pop();
 }
 
 static void internal_close(void){
@@ -1001,8 +1026,9 @@ static void internal_close(void){
     int ew = g_prect.w + 8;
     int eh = g_prect.h + 12;
     g_popup = POP_NONE;
+    /* Zero popup area in surface so compositor shows background through it */
+    tb_clear_rect(ex, ey, ew, eh);
     if(g_repaint_cb) g_repaint_cb(ex, ey, ew, eh);
-    else             gfx_fill_rect(ex, ey, ew, eh, 0xF0F4F8);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -1027,14 +1053,14 @@ static void handle_popup_click(int mx,int my){
                     g_wconn_ok=0;g_wconn_fail=0;
                     g_wpw_foc=g_wnets[i].secured;
                 }
-                draw_active_popup(); return;
+                tb_push(); draw_active_popup(); tb_pop(); return;
             }
             ry+=WR_H;
         }
         if(g_wsel>=0&&g_wnets[g_wsel].secured){
             ry+=tgh()+4+4;
             if(mx>=px+POP_PAD&&mx<px+pw-POP_PAD&&my>=ry&&my<ry+WPW_H){
-                g_wpw_foc=1; draw_active_popup(); return;
+                g_wpw_foc=1; tb_push(); draw_active_popup(); tb_pop(); return;
             }
             ry+=WPW_H+10;
         } else ry+=10;
@@ -1047,7 +1073,7 @@ static void handle_popup_click(int mx,int my){
             int r=wifi_connect(g_wnets[g_wsel].ssid,g_wnets[g_wsel].secured?g_wpw:"");
             if(r==0){g_wconn_ok=1;g_icons[TRAY_WIFI].connected=1;}
             else     g_wconn_fail=1;
-            draw_active_popup(); draw_tray_icon(TRAY_WIFI); return;
+            tb_push(); draw_active_popup(); draw_tray_icon(TRAY_WIFI); tb_pop(); return;
         }
         if(mx>=bx-skip_w-8&&mx<bx-8&&my>=br&&my<br+WBT_H){
             internal_close(); taskbar_draw();
@@ -1063,7 +1089,7 @@ static void handle_popup_click(int mx,int my){
                 if(!g_bdevs[i].paired){
                     int r=bt_pair(g_bdevs[i].addr);
                     if(r==0){g_bdevs[i].paired=1;g_icons[TRAY_BT].connected=1;}
-                    draw_active_popup(); draw_tray_icon(TRAY_BT);
+                    tb_push(); draw_active_popup(); draw_tray_icon(TRAY_BT); tb_pop();
                 }
                 return;
             }
@@ -1079,7 +1105,7 @@ static void handle_popup_click(int mx,int my){
             int bx2=px+POP_PAD+i*(hw+8);
             if(mx>=bx2&&mx<bx2+hw&&my>=ry&&my<ry+LT_H){
                 g_lmode=(lan_ip_mode_t)i; g_lcfg=0;
-                draw_active_popup(); return;
+                tb_push(); draw_active_popup(); tb_pop(); return;
             }
         }
         ry+=LT_H+8;
@@ -1087,7 +1113,7 @@ static void handle_popup_click(int mx,int my){
             for(int i=0;i<5;i++){
                 int ffy=ry+tgh()+2;
                 if(mx>=px+POP_PAD&&mx<px+pw-POP_PAD&&my>=ffy&&my<ffy+LF_H){
-                    g_lffoc=i; draw_active_popup(); return;
+                    g_lffoc=i; tb_push(); draw_active_popup(); tb_pop(); return;
                 }
                 ry+=tgh()+2+LF_H+10;
             }
@@ -1100,7 +1126,7 @@ static void handle_popup_click(int mx,int my){
             int r=(g_lmode==LAN_IP_DHCP)?lan_configure(LAN_IP_DHCP,0)
                                         :lan_configure(LAN_IP_STATIC,&sc);
             if(r==0){g_lcfg=1;g_icons[TRAY_LAN].connected=1;}
-            draw_active_popup(); draw_tray_icon(TRAY_LAN);
+            tb_push(); draw_active_popup(); draw_tray_icon(TRAY_LAN); tb_pop();
         }
         break;
     }
@@ -1109,7 +1135,7 @@ static void handle_popup_click(int mx,int my){
         int ry=py+POP_HDR_H+8+tgh()+6;
         for(int i=0;i<g_ocnt;i++){
             if(mx>=px&&mx<px+pw&&my>=ry&&my<ry+SR_H){
-                if(i!=g_osel){g_osel=i;sound_set_output(g_outs[i].id);draw_active_popup();}
+                if(i!=g_osel){g_osel=i;sound_set_output(g_outs[i].id);tb_push();draw_active_popup();tb_pop();}
                 return;
             }
             ry+=SR_H;
@@ -1118,13 +1144,13 @@ static void handle_popup_click(int mx,int my){
         int mb_w=tsw(g_muted?"Muted":"On")+18;
         if(mx>=px+POP_PAD&&mx<px+POP_PAD+mb_w&&my>=ry&&my<ry+SV_H){
             g_muted=!g_muted;sound_set_mute(g_muted);
-            draw_active_popup();draw_tray_icon(TRAY_VOL);return;
+            tb_push();draw_active_popup();draw_tray_icon(TRAY_VOL);tb_pop();return;
         }
         int slx=px+POP_PAD+mb_w+8, slw=g_prect.w-POP_PAD*2-mb_w-8-36;
         if(mx>=slx&&mx<slx+slw&&my>=ry-4&&my<ry+SV_H+4){
             g_vol=(mx-slx)*100/slw; if(g_vol<0)g_vol=0;if(g_vol>100)g_vol=100;
             sound_set_volume(g_vol);g_vdrag=1;
-            draw_active_popup();draw_tray_icon(TRAY_VOL);
+            tb_push();draw_active_popup();draw_tray_icon(TRAY_VOL);tb_pop();
         }
         break;
     }
@@ -1135,7 +1161,7 @@ static void handle_popup_click(int mx,int my){
             int rh=POP_ROW_H-4;
             if(mx>=px&&mx<px+KBD_POP_W&&my>=ry&&my<ry+rh){
                 kbd_set_layout(kl[i].id);
-                draw_active_popup();draw_tray_icon(TRAY_KBD);return;
+                tb_push();draw_active_popup();draw_tray_icon(TRAY_KBD);tb_pop();return;
             }
             ry+=rh+1;
         }
@@ -1170,7 +1196,7 @@ static void on_click(int mx,int my,uint8_t btns){
     for(int i=0;i<(int)TRAY_CLOCK;i++){
         if(rect_hit(&g_icons[i].rect,mx,my)){
             pop_id_t p=tray_to_pop((tray_id_t)i);
-            if(p!=POP_NONE){ internal_open(p); draw_tray_icon(i); }
+            if(p!=POP_NONE){ internal_open(p); tb_push(); draw_tray_icon(i); tb_pop(); }
             return;
         }
     }
@@ -1182,14 +1208,14 @@ static void on_move(int mx,int my,uint8_t btns){
         int slx=g_prect.x+POP_PAD+mb_w+8;
         int slw=g_prect.w-POP_PAD*2-mb_w-8-36;
         int nv=(mx-slx)*100/slw; if(nv<0)nv=0;if(nv>100)nv=100;
-        if(nv!=g_vol){g_vol=nv;sound_set_volume(g_vol);draw_active_popup();draw_tray_icon(TRAY_VOL);}
+        if(nv!=g_vol){g_vol=nv;sound_set_volume(g_vol);tb_push();draw_active_popup();draw_tray_icon(TRAY_VOL);tb_pop();}
         return;
     }
     if(!(btns&1)) g_vdrag=0;
 
     for(int i=0;i<(int)TRAY_CLOCK;i++){
         int h=rect_hit(&g_icons[i].rect,mx,my);
-        if(h!=g_icons[i].hovered){g_icons[i].hovered=h;draw_tray_icon(i);}
+        if(h!=g_icons[i].hovered){g_icons[i].hovered=h;tb_push();draw_tray_icon(i);tb_pop();}
     }
     (void)my;
 }
@@ -1274,7 +1300,7 @@ void taskbar_apply_user_config(const wz_config_t *cfg){
  */
 void taskbar_set_time(int hour, int minute, int day, int month, int year){
     g_ch=hour; g_cm=minute; g_cd=day; g_cmo=month; g_cy=year;
-    draw_clock();
+    tb_push(); draw_clock(); tb_pop();
 }
 
 void taskbar_draw(void){

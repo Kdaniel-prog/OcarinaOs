@@ -17,6 +17,7 @@
 
 #include "font_atlas.h"
 #include "fb.h"
+#include "gfx.h"
 #include <stdint.h>
 
 /* ── Baked atlases ──────────────────────────────────────────────────────── */
@@ -102,12 +103,20 @@ int font_atlas_draw_str(int x, int y, const char *str,
 {
     if (!str || !g_ready) return x;
 
-    int sw = (int)fb_get_width();
-    int sh = (int)fb_get_height();
-    if (sw == 0 || sh == 0) return x;
+    /* Use the active render target so text lands on the same surface as
+     * gfx_fill_rect() etc.  When no target is pushed this returns the
+     * raw framebuffer — identical to the old behaviour.               */
+    uint32_t *fb    = gfx_rt_pixels();
+    int       pitch = gfx_rt_stride();
+    int       ox    = gfx_rt_ox();
+    int       oy    = gfx_rt_oy();
+    int       sw    = gfx_rt_w();
+    int       sh    = gfx_rt_h();
+    if (!fb || sw == 0 || sh == 0) return x;
 
-    uint32_t *fb    = (uint32_t *)fb_get_base();
-    int       pitch = sw;
+    /* Convert screen-space starting coordinates to render-target-local */
+    x -= ox;
+    y -= oy;
 
     int transparent = (bg == 0xFF000000u);
 
@@ -180,5 +189,5 @@ int font_atlas_draw_str(int x, int y, const char *str,
 
 #undef DRAW_LOOP
 
-    return cx;
+    return cx + ox;   /* convert back to screen-space X */
 }
