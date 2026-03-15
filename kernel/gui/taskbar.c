@@ -1322,8 +1322,19 @@ void taskbar_tick(void){
     if(wc != g_icons[TRAY_WIFI].connected){
         g_icons[TRAY_WIFI].connected=wc; dirty=1;
     }
+    /* Only redraw clock when hour or minute actually changed.
+     * Previously draw_clock() was called every tick, causing tb_pop() to
+     * mark g_tb_surface dirty every frame and forcing the compositor to
+     * blit+cursor_show on every iteration — the root cause of cursor flicker
+     * in the setup wizard (which calls taskbar_tick() in its main loop).   */
+    static int s_ch = -1, s_cm = -1;
+    if (g_ch != s_ch || g_cm != s_cm) { s_ch = g_ch; s_cm = g_cm; dirty = 1; }
+
+    if (!dirty) return;   /* nothing changed — skip draw and surface mark */
+
     tb_push();
-    if(dirty){ draw_tray_icon(TRAY_LAN); draw_tray_icon(TRAY_WIFI); }
+    draw_tray_icon(TRAY_LAN);
+    draw_tray_icon(TRAY_WIFI);
     draw_clock();
     tb_pop();
 }
