@@ -308,18 +308,20 @@ void kmain(void) {
      * Falls back gracefully if the device is not present. */
     virtio_gpu_init();
 
-    /* Hardware cursor via VirtIO-GPU cursorq — falls back to software cursor */
-    if (virtio_gpu_active()) {
-        if (virtio_gpu_cursor_init())
-            gfx_set_hw_cursor(1);
-    }
-
-    /* Compositor: initialise screen geometry, then set 60 Hz cap */
+    /* Compositor: initialise screen geometry + backbuffer BEFORE mouse_init()
+     * so gfx_set_backbuf() is registered before the first cursor draw. */
     compositor_init();
     compositor_set_fps_cap(60);
 
     kbd_init();
+
+    /* mouse_init() draws the SW cursor at screen centre via gfx_cursor_init().
+     * Initialise HW cursor AFTER so we can sync it to that position immediately. */
     mouse_init();
+
+    /* Unmask IRQ12 now that SW cursor is ready — no HW cursor delay needed. */
+    mouse_irq_enable();
+
     mouse_set_button_handler(wm_handle_click);
     mouse_set_move_handler(wm_handle_move);
     wm_init();

@@ -355,39 +355,46 @@ static int      cur_visible = 0;
 static int      cur_cx = 0, cur_cy = 0;
 static int      g_hw_cursor_init = 0;
 
-/* ── Backbuffer registration ────────────────────────────────────────────── */
-/* The compositor registers its full-screen composite buffer here.
- * cursor_restore_bg() reads from this instead of saving/restoring FB pixels,
- * eliminating ghost trails: the backbuf always has clean cursor-free content. */
+/* ── Backbuffer registration (API kept for compositor_init) ──────────────── */
+/* Cursor erase now uses direct FB save/restore (cursor_bg array) so it
+ * works in every phase, including splash and setup wizard where the backbuf
+ * does not yet have valid content.                                           */
 static uint32_t *g_backbuf_ptr = NULL;
 static int       g_backbuf_sw  = 0;
 
-void gfx_set_backbuf(uint32_t *buf, int sw) {
-    g_backbuf_ptr = buf;
-    g_backbuf_sw  = sw;
+void gfx_set_backbuf(uint32_t *buf, int sw) { g_backbuf_ptr = buf; g_backbuf_sw = sw; }
+void gfx_set_hw_cursor(int active)           { g_hw_cursor_init = active; }
+
+/* ── Cursor background: saved FB pixels beneath the cursor sprite ────────── */
+/* Saved directly from the framebuffer, not from the backbuf.  This means
+ * cursor erase is correct during any boot phase (splash, wizard, desktop)
+ * regardless of whether the backbuf has been populated by the compositor.   */
+static uint32_t cursor_bg[CUR_H * CUR_W];
+
+static void cursor_save_bg(int x, int y) {
+    uint8_t  *base  = fb_get_base();
+    uint64_t  pitch = fb_get_pitch();
+    int fw = (int)fb_get_width(), fh = (int)fb_get_height();
+    if (!base) return;
+    for (int r = 0; r < CUR_H; r++)
+        for (int c = 0; c < CUR_W; c++) {
+            int fx = x + c, fy = y + r;
+            cursor_bg[r * CUR_W + c] = (fx >= 0 && fx < fw && fy >= 0 && fy < fh)
+                ? ((uint32_t *)(base + (uint64_t)fy * pitch))[fx] : 0;
+        }
 }
 
-void gfx_set_hw_cursor(int active) { g_hw_cursor_init = active; }
-
-/* Restore the cursor rectangle by blitting from the backbuffer to the FB.
- * The backbuffer always holds clean composited pixels (cursor never drawn
- * into it), so this perfectly erases the cursor without needing a saved copy. */
 static void cursor_restore_bg(int x, int y) {
-    if (!g_backbuf_ptr) return;
-    uint8_t  *fb_base = fb_get_base();
-    uint64_t  pitch   = fb_get_pitch();
-    int       fw = (int)fb_get_width(), fh = (int)fb_get_height();
-    for (int r = 0; r < CUR_H; r++) {
-        int fy = y + r;
-        if (fy < 0 || fy >= fh) continue;
-        uint32_t *dst = (uint32_t *)(fb_base + (uint64_t)fy * pitch);
-        uint32_t *src = g_backbuf_ptr + (uint64_t)fy * g_backbuf_sw;
+    uint8_t  *base  = fb_get_base();
+    uint64_t  pitch = fb_get_pitch();
+    int fw = (int)fb_get_width(), fh = (int)fb_get_height();
+    if (!base) return;
+    for (int r = 0; r < CUR_H; r++)
         for (int c = 0; c < CUR_W; c++) {
-            int fx = x + c;
-            if (fx < 0 || fx >= fw) continue;
-            dst[fx] = src[fx];
+            int fx = x + c, fy = y + r;
+            if (fx >= 0 && fx < fw && fy >= 0 && fy < fh)
+                ((uint32_t *)(base + (uint64_t)fy * pitch))[fx] = cursor_bg[r * CUR_W + c];
         }
-    }
 }
 
 static void cursor_draw_shape(int x, int y) {
@@ -400,11 +407,13 @@ static void cursor_draw_shape(int x, int y) {
 
 void gfx_cursor_init(int x, int y) {
     cur_cx = x; cur_cy = y;
+    cursor_save_bg(x, y);    /* save before first draw so cursor_bg is valid */
     cursor_draw_shape(x, y);
     cur_visible = 1;
 }
 
 void gfx_cursor_hide(void) {
+    if (g_hw_cursor_init) return;   /* HW overlay — nothing to erase from FB */
     if (!cur_visible) return;
     cursor_restore_bg(cur_cx, cur_cy);
     cur_visible = 0;
@@ -416,11 +425,15 @@ void gfx_cursor_move(int x, int y) {
         virtio_gpu_cursor_move(x, y);
         return;
     }
-    /* IRQ-safe: only update position.  All FB writes happen exclusively in
-     * gfx_cursor_show(), called by the compositor after each backbuf blit.
-     * x86 aligned 32-bit stores are atomic w.r.t. IRQ re-entry — no lock needed. */
-    cur_cx = x;
-    cur_cy = y;
+    /* SW cursor: restore saved FB pixels at the old position, save FB pixels
+     * at the new position, then draw.  Reads/writes the framebuffer directly
+     * (not the backbuf) so cursor erase is correct during splash, wizard, and
+     * desktop phases regardless of backbuf state.  Called from IRQ12 context. */
+    cursor_restore_bg(cur_cx, cur_cy);
+    cur_cx = x; cur_cy = y;
+    cursor_save_bg(x, y);
+    cursor_draw_shape(x, y);
+    cur_visible = 1;
 }
 
 /* ── Drop shadow ──────────────────────────────────────────────────────────── */
@@ -508,11 +521,38 @@ void gfx_drop_shadow(int x, int y, int w, int h,
  * gfx_cursor_show — draw the cursor on the framebuffer.
  *
  * Called by the compositor after blitting the dirty backbuf region to the FB.
- * The blit may have overwritten the cursor area with clean backbuf pixels,
- * so we always redraw unconditionally.  No background save is needed because
- * the backbuf (registered via gfx_set_backbuf) serves as the clean source.
+ * The blit may have overwritten the cursor area with clean backbuf pixels.
+ *
+ * We MUST refresh cursor_bg from the backbuf before drawing.  If we skip
+ * this step, cursor_bg stays stale: the next gfx_cursor_move() will call
+ * cursor_restore_bg() and write the stale (pre-blit) pixels back, leaving a
+ * one-frame ghost at the old cursor position — visible as flicker.
+ *
+ * Reading from g_backbuf_ptr (always cursor-free by design) is correct even
+ * when the cursor area was NOT included in the blit: the backbuf still holds
+ * the correct background pixels, whereas the FB would hold cursor pixels.
  */
+static void cursor_save_bg_from_backbuf(int x, int y) {
+    if (!g_backbuf_ptr) {
+        cursor_save_bg(x, y);   /* fallback: read from FB if no backbuf */
+        return;
+    }
+    int fw = (int)fb_get_width(), fh = (int)fb_get_height();
+    for (int r = 0; r < CUR_H; r++)
+        for (int c = 0; c < CUR_W; c++) {
+            int fx = x + c, fy = y + r;
+            cursor_bg[r * CUR_W + c] = (fx >= 0 && fx < fw && fy >= 0 && fy < fh)
+                ? g_backbuf_ptr[(uint64_t)fy * (uint64_t)g_backbuf_sw + fx] : 0;
+        }
+}
+
 void gfx_cursor_show(void) {
+    /* Hardware cursor (VirtIO-GPU overlay plane): the GPU composites the
+     * cursor on top of the framebuffer itself — never draw it in software. */
+    if (g_hw_cursor_init) return;
+    /* Refresh cursor_bg from the cursor-free backbuf so that the next
+     * cursor_restore_bg() call writes correct pixels, not stale ones.     */
+    cursor_save_bg_from_backbuf(cur_cx, cur_cy);
     cursor_draw_shape(cur_cx, cur_cy);
     cur_visible = 1;
 }

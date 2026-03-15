@@ -56,6 +56,12 @@ static uint32_t *g_backbuf = NULL;
 static uint64_t g_last_flush_tick  = 0;
 static uint64_t g_ticks_per_frame  = 2;   /* 0 = uncapped */
 
+/* ── Cursor dirty tracking ───────────────────────────────────────────────── */
+/* Track the last flushed cursor position so moves force a GPU flush even    */
+/* when no window surface has changed.  Initialised to -1 (not yet flushed). */
+static int g_cursor_last_x = -1;
+static int g_cursor_last_y = -1;
+
 void compositor_set_fps_cap(int fps)
 {
     if (fps <= 0) {
@@ -306,77 +312,106 @@ static void blit_backbuf_to_fb(int x, int y, int w, int h)
  */
 void compositor_flush(void)
 {
-    /* FPS cap: skip flush if not enough PIT ticks have elapsed */
+    /* ── FPS cap ─────────────────────────────────────────────────────────── */
+    int do_surfaces = 1;
     if (g_ticks_per_frame > 0) {
         uint64_t now = tick_count;
-        if (now - g_last_flush_tick < g_ticks_per_frame) return;
-        g_last_flush_tick = now;
+        if (now - g_last_flush_tick < g_ticks_per_frame) do_surfaces = 0;
+        else g_last_flush_tick = now;
     }
 
-    int count = surface_get_count();
-    if (count == 0) return;
+    /* ── Cursor movement (not subject to FPS cap) ────────────────────────── */
+    int cx = gfx_cursor_get_x(), cy = gfx_cursor_get_y();
+    int cursor_moved = (cx != g_cursor_last_x || cy != g_cursor_last_y);
+    int cursor_old_x = g_cursor_last_x, cursor_old_y = g_cursor_last_y;
+    if (cursor_moved) { g_cursor_last_x = cx; g_cursor_last_y = cy; }
 
-    surface_t **table = surface_get_table();
+    if (!do_surfaces && !cursor_moved) return;
 
+    /* ── Surface compositing ─────────────────────────────────────────────── */
+    /*
+     * surf_dirty is built ONLY from surface dirty flags — cursor rects are
+     * kept separate.  We never blit the backbuf over cursor rects because the
+     * backbuf may be stale (black) during splash / setup wizard, which would
+     * paste black rectangles over the cursor and cause the reported flicker.
+     * gfx_cursor_move() (called from IRQ12) already drew the cursor correctly
+     * using direct FB save/restore, so the FB is always in the right state.
+     */
+    bbox_t surf_dirty = {0};
     static surface_t *sorted[SURFACE_MAX];
     int n = 0;
-    for (int i = 0; i < SURFACE_MAX && n < count; i++)
-        if (table[i]) sorted[n++] = table[i];
 
-    sort_by_z(sorted, n);
+    if (do_surfaces) {
+        int count = surface_get_count();
+        if (count > 0) {
+            surface_t **table = surface_get_table();
+            for (int i = 0; i < SURFACE_MAX && n < count; i++)
+                if (table[i]) sorted[n++] = table[i];
+            sort_by_z(sorted, n);
 
-    /* Pass 1: compute dirty bounding box from dirty surfaces only.
-     * Uses the surface's declared dirty sub-rect (or full surface if dirty_full). */
-    bbox_t dirty = {0};
-    for (int i = 0; i < n; i++) {
-        surface_t *s = sorted[i];
-        if (!s->visible || !s->dirty) continue;
-        int dx = s->dirty_full ? s->x : (s->x + s->dx);
-        int dy = s->dirty_full ? s->y : (s->y + s->dy);
-        int dw = s->dirty_full ? s->w : s->dw;
-        int dh = s->dirty_full ? s->h : s->dh;
-        bbox_union(&dirty, dx, dy, dw, dh);
+            /* Pass 1: dirty bbox from surfaces */
+            for (int i = 0; i < n; i++) {
+                surface_t *s = sorted[i];
+                if (!s->visible || !s->dirty) continue;
+                int dx = s->dirty_full ? s->x : (s->x + s->dx);
+                int dy = s->dirty_full ? s->y : (s->y + s->dy);
+                int dw = s->dirty_full ? s->w : s->dw;
+                int dh = s->dirty_full ? s->h : s->dh;
+                bbox_union(&surf_dirty, dx, dy, dw, dh);
+            }
+
+            if (surf_dirty.valid) {
+                bbox_clamp(&surf_dirty);
+
+                /* Pass 2: re-composite visible surfaces into backbuf */
+                for (int i = 0; i < n; i++) {
+                    if (!sorted[i]->visible) continue;
+                    composite_surface_in_rect(sorted[i], &surf_dirty);
+                }
+                /* Clear dirty flags */
+                for (int i = 0; i < n; i++) {
+                    surface_t *s = sorted[i];
+                    if (!s->dirty) continue;
+                    s->dirty = 0; s->dirty_full = 0;
+                    s->dx = s->dy = s->dw = s->dh = 0;
+                }
+
+                /* Blit ONLY surface dirty region (never cursor rects).
+                 * gfx_cursor_show() redraws the cursor in case the blit
+                 * covered it; drawing cursor-on-cursor is harmless.      */
+                __asm__ volatile("cli" ::: "memory");
+                blit_backbuf_to_fb(surf_dirty.x, surf_dirty.y,
+                                   surf_dirty.w, surf_dirty.h);
+                gfx_cursor_show();
+                __asm__ volatile("sti" ::: "memory");
+            }
+        }
     }
 
-    /* Always union the cursor footprint into the dirty region.
-     * When the mouse moves but no surface is dirty, dirty.valid is still 0
-     * here — the union sets it, ensuring blit+show always runs on mouse move.
-     * When surfaces ARE dirty, this simply extends the bbox to cover the cursor
-     * so the old cursor pixels get overwritten by the backbuf blit. */
-    {
-        int cx = gfx_cursor_get_x(), cy = gfx_cursor_get_y();
-        bbox_union(&dirty, cx, cy, GFX_CUR_W, GFX_CUR_H);
+    /* ── GPU flush ───────────────────────────────────────────────────────── */
+    /*
+     * Flush surf_dirty ∪ cursor rects in one call.
+     * On cursor-only ticks (surf_dirty.valid == 0) ONLY cursor rects are
+     * flushed — no backbuf blit is performed, so splash/wizard FB content
+     * is never clobbered.  IRQ12 has already painted the correct pixels.
+     */
+    if (virtio_gpu_active()) {
+        bbox_t flush_box = surf_dirty;   /* may be {valid=0} on cursor-only tick */
+        if (cursor_moved) {
+            if (cursor_old_x >= 0)
+                bbox_union(&flush_box, cursor_old_x, cursor_old_y,
+                           GFX_CUR_W, GFX_CUR_H);
+            bbox_union(&flush_box, cx, cy, GFX_CUR_W, GFX_CUR_H);
+        }
+        if (flush_box.valid) {
+            bbox_clamp(&flush_box);
+            if (flush_box.w > 0 && flush_box.h > 0) {
+                __asm__ volatile("mfence" ::: "memory");
+                virtio_gpu_flush(flush_box.x, flush_box.y,
+                                 flush_box.w, flush_box.h);
+            }
+        }
     }
-
-    if (!dirty.valid) return;   /* truly nothing to do (no surfaces, no cursor) */
-
-    bbox_clamp(&dirty);
-    if (dirty.w <= 0 || dirty.h <= 0) return;
-
-    /* Pass 2: re-composite ALL visible surfaces over the dirty region into the
-     * backbuffer (cursor-free).  Lower-z surfaces first so higher-z transparent
-     * surfaces composite correctly on top of fresh background. */
-    for (int i = 0; i < n; i++) {
-        if (!sorted[i]->visible) continue;
-        composite_surface_in_rect(sorted[i], &dirty);
-    }
-
-    /* Clear dirty flags on all surfaces that were dirty */
-    for (int i = 0; i < n; i++) {
-        surface_t *s = sorted[i];
-        if (!s->dirty) continue;
-        s->dirty = 0; s->dirty_full = 0;
-        s->dx = s->dy = s->dw = s->dh = 0;
-    }
-
-    /* Blit dirty region from backbuf → framebuffer (still cursor-free at this point) */
-    blit_backbuf_to_fb(dirty.x, dirty.y, dirty.w, dirty.h);
-
-    /* Draw cursor on top of the framebuffer — never into the backbuf */
-    gfx_cursor_show();
-
-    if (virtio_gpu_active())
-        virtio_gpu_flush(dirty.x, dirty.y, dirty.w, dirty.h);
 }
 
 void compositor_flush_full(void)
@@ -400,10 +435,19 @@ void compositor_flush_full(void)
         sorted[i]->dx = sorted[i]->dy = sorted[i]->dw = sorted[i]->dh = 0;
     }
 
-    /* Blit full backbuf → framebuffer, then overlay cursor */
+    /* Blit full backbuf → framebuffer, then overlay cursor.
+     * cli/sti prevents IRQ12 from racing with the show. */
+    __asm__ volatile("cli" ::: "memory");
     blit_backbuf_to_fb(0, 0, g_sw, g_sh);
     gfx_cursor_show();
+    __asm__ volatile("sti" ::: "memory");
 
+    /* Sync cursor tracking so the next compositor_flush() knows where the
+     * cursor was last flushed (avoids a redundant re-flush on next tick). */
+    g_cursor_last_x = gfx_cursor_get_x();
+    g_cursor_last_y = gfx_cursor_get_y();
+
+    __asm__ volatile("mfence" ::: "memory");
     if (virtio_gpu_active())
         virtio_gpu_flush(0, 0, g_sw, g_sh);
 }

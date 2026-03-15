@@ -87,6 +87,78 @@ void vmm_switch_pagemap(pagemap_t *pml4_phys) {
     __asm__ volatile ("mov %0, %%cr3" :: "r"((uint64_t)pml4_phys) : "memory");
 }
 
+// ── MMIO mapping ─────────────────────────────────────────────────────────────
+//
+// Device MMIO BARs live at arbitrary high physical addresses that are NOT
+// covered by the Higher Half Direct Map (HHDM).  We maintain a simple bump
+// allocator inside the 1 GB window [MMIO_VIRT_BASE, MMIO_VIRT_END) that sits
+// just below the kernel at -2 GB.
+//
+// Every mapping is installed in kernel_pagemap so it is automatically
+// inherited by all user processes (higher-half PML4 entries are shared by
+// vmm_new_pagemap).  No TLB shootdown is needed here because MMIO regions
+// are only mapped once during early init, before any other CPU is online.
+
+static uint64_t mmio_virt_bump = MMIO_VIRT_BASE;
+
+uint64_t vmm_map_mmio(uint64_t phys, uint64_t size) {
+    // Align base down and size up to 4 KB boundaries.
+    uint64_t phys_base  = phys & ~0xFFFULL;
+    uint64_t page_offset = phys - phys_base;          // offset within first page
+    uint64_t map_size   = (page_offset + size + 0xFFF) & ~0xFFFULL;
+
+    if (mmio_virt_bump + map_size > MMIO_VIRT_END) {
+        serial_puts("[VMM] FATAL: MMIO virtual window exhausted!\n");
+        for (;;) __asm__ volatile ("hlt");
+    }
+
+    uint64_t virt_base = mmio_virt_bump;
+    mmio_virt_bump += map_size;
+
+    // Map each page: Present + Writable, no NX (MMIO registers need
+    // execution disabled by convention but the CPU won't fetch from here).
+    // We deliberately do NOT set VMM_USER — MMIO is kernel-only.
+    for (uint64_t off = 0; off < map_size; off += 0x1000) {
+        vmm_map_page(kernel_pagemap,
+                     virt_base  + off,
+                     phys_base  + off,
+                     VMM_PRESENT | VMM_WRITABLE);
+    }
+
+    serial_puts("[VMM] MMIO mapped phys=0x");
+    // Inline hex print (no libc available)
+    {
+        char buf[17]; buf[16] = '\0';
+        uint64_t v = phys_base;
+        for (int i = 15; i >= 0; i--) {
+            int n = (int)(v & 0xF);
+            buf[i] = n < 10 ? '0' + n : 'a' + n - 10;
+            v >>= 4;
+        }
+        char *p = buf;
+        while (*p == '0' && *(p+1) != '\0') p++;
+        serial_puts(p);
+    }
+    serial_puts(" -> virt=0x");
+    {
+        char buf[17]; buf[16] = '\0';
+        uint64_t v = virt_base;
+        for (int i = 15; i >= 0; i--) {
+            int n = (int)(v & 0xF);
+            buf[i] = n < 10 ? '0' + n : 'a' + n - 10;
+            v >>= 4;
+        }
+        char *p = buf;
+        while (*p == '0' && *(p+1) != '\0') p++;
+        serial_puts(p);
+    }
+    serial_puts("\n");
+
+    // Return the virtual address of the *exact* byte the caller requested
+    // (preserving the sub-page offset so BAR registers line up correctly).
+    return virt_base + page_offset;
+}
+
 // ── Init ─────────────────────────────────────────────────────────────────────
 
 static void serial_hex(uint64_t val) {

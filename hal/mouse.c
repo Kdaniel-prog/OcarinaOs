@@ -54,13 +54,13 @@ static int32_t  abs_x    = 0;
 static int32_t  abs_y    = 0;
 static uint8_t  buttons  = 0;
 static uint8_t  prev_btn = 0;
-static int      irq_count = 0;   /* debug: count IRQ12 firings */
+static int      irq_count = 0;
 
 /* Original handlers */
 static void (*btn_handler) (int x, int y, uint8_t pressed) = (void*)0;
 static void (*move_handler)(int x, int y, uint8_t buttons) = (void*)0;
 
-/* Phase 12 aliases — same signature (int, int, uint8_t) */
+/* Phase 12 aliases */
 static void (*click_cb)(int x, int y, uint8_t buttons) = (void*)0;
 static void (*move_cb )(int x, int y, uint8_t buttons) = (void*)0;
 
@@ -136,16 +136,13 @@ void mouse_set_move_cb(void (*fn)(int x, int y, uint8_t buttons)) {
 void mouse_init(void) {
     extern void irq12_handler(void);
 
-    /* Flush any leftover bytes from the PS/2 output buffer */
     ps2_flush();
 
     /* Enable auxiliary (mouse) port */
     ps2_wait_wr(); outb(0x64, 0xA8);
-
-    /* Flush again — enabling the port may produce a byte */
     ps2_flush();
 
-    /* Read PS/2 controller config byte */
+    /* Read PS/2 controller config byte, enable IRQ12, enable mouse clock */
     ps2_wait_wr(); outb(0x64, 0x20);
     if (ps2_wait_rd()) {
         uint8_t status = inb(0x60);
@@ -168,13 +165,29 @@ void mouse_init(void) {
     /* Install IDT gate for vector 44 (IRQ12) */
     idt_set_gate(44, irq12_handler, 0x8E);
 
-    /* IRQ12 is on the slave PIC — must unmask both IRQ2 (cascade) and IRQ12 */
-    outb(0x21, inb(0x21) & ~0x04);   /* unmask IRQ2 on master */
-    outb(0xA1, inb(0xA1) & ~0x10);   /* unmask IRQ12 on slave */
+    /*
+     * Do NOT unmask IRQ12 here.  Leave it masked on both PICs until
+     * mouse_irq_enable() is called — after virtio_gpu_cursor_init() and
+     * gfx_set_hw_cursor(1) — so the very first IRQ12 packet already uses
+     * the HW cursor path in gfx_cursor_move() and never flickers SW cursor.
+     */
 
     abs_x = (int32_t)fb_get_width()  / 2;
     abs_y = (int32_t)fb_get_height() / 2;
     gfx_cursor_init((int)abs_x, (int)abs_y);
 
     serial_puts("[Mouse] PS/2 mouse initialized.\n");
+}
+
+/*
+ * mouse_irq_enable — unmask IRQ12 on master + slave PIC.
+ *
+ * Call this AFTER virtio_gpu_cursor_init() and gfx_set_hw_cursor(1) in
+ * main.c so that gfx_cursor_move() is already in HW mode when the first
+ * mouse packet arrives.
+ */
+void mouse_irq_enable(void) {
+    outb(0x21, inb(0x21) & ~0x04);   /* unmask IRQ2  on master PIC */
+    outb(0xA1, inb(0xA1) & ~0x10);   /* unmask IRQ12 on slave  PIC */
+    serial_puts("[Mouse] IRQ12 unmasked.\n");
 }
