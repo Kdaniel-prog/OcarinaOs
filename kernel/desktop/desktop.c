@@ -232,6 +232,7 @@ static int      g_nrunning = 0;
 #define SRCH_BAR_W  ui_dp(210)
 static char g_sq[64];   /* search query */
 static int  g_sqlen = 0;
+static int  g_srch_cur = 0;   /* cursor position (0..g_sqlen) */
 static int  g_srch_focused = 0;
 static int  g_srch_res[APP_COUNT];
 static int  g_srch_nres = 0;
@@ -335,12 +336,18 @@ static void draw_taskbar_area(void){
     gfx_fill_rect(SRCH_X+16,TY+TASKBAR_H/2+3,4,2,0x30506A);
     /* Query text or placeholder */
     int ty2=TY+(TASKBAR_H-fh)/2;
+    int tx0=SRCH_X+24;
     if(g_sqlen>0){
-        font_atlas_draw_str(SRCH_X+24,ty2,g_sq,0xA8C0D8,0x0C1420,11);
-        int cw=font_atlas_str_w(g_sq,11);
-        gfx_fill_rect(SRCH_X+24+cw,ty2,2,fh,0x4080C0);
+        font_atlas_draw_str(tx0,ty2,g_sq,0xA8C0D8,0x0C1420,11);
     } else {
-        font_atlas_draw_str(SRCH_X+24,ty2,"Search apps...",0x2A3E55,0x0C1420,11);
+        font_atlas_draw_str(tx0,ty2,"Search apps...",0x2A3E55,0x0C1420,11);
+    }
+    /* Blinking cursor — on for 40 ticks, off for 20 of every 60-tick cycle */
+    if(g_srch_focused && (tick_count%60)<40){
+        char pre[64]; int pi=0;
+        while(pi<g_srch_cur){pre[pi]=g_sq[pi];pi++;} pre[pi]=0;
+        int cx=tx0+font_atlas_str_w(pre,11);
+        gfx_fill_rect(cx,ty2,2,fh,0x58A6FF);
     }
 }
 
@@ -507,9 +514,16 @@ static void desktop_event_loop(void){
                 goto after_click;
             }
 
-            /* Search bar click → focus */
+            /* Search bar click → focus + position cursor from click x */
             if(in_search_bar(mx,my)){
                 g_srch_focused=1; g_srch_popup=1;
+                int rel=mx-(SRCH_X+24);
+                g_srch_cur=0;
+                for(int i=1;i<=g_sqlen;i++){
+                    char tmp[64]; for(int j=0;j<i;j++) tmp[j]=g_sq[j]; tmp[i]=0;
+                    if(font_atlas_str_w(tmp,11)>rel) break;
+                    g_srch_cur=i;
+                }
                 srch_filter(); draw_taskbar_area(); draw_search_popup();
                 goto after_click;
             }
@@ -578,11 +592,17 @@ static void desktop_event_loop(void){
                 else if(c=='\r'||c=='\n'){ search_launch_sel(); }
                 else if(c==0x48){ if(g_srch_sel>0){g_srch_sel--;draw_search_popup();} }
                 else if(c==0x50){ if(g_srch_sel<g_srch_nres-1){g_srch_sel++;draw_search_popup();} }
-                else if((c==8||c==127)&&g_sqlen>0){
-                    g_sq[--g_sqlen]=0; srch_filter();
-                    draw_taskbar_area(); draw_search_popup();
+                else if((uint8_t)c==0x4B){ /* left arrow */
+                    if(g_srch_cur>0){g_srch_cur--;draw_taskbar_area();}
+                } else if((uint8_t)c==0x4D){ /* right arrow */
+                    if(g_srch_cur<g_sqlen){g_srch_cur++;draw_taskbar_area();}
+                } else if((c==8||c==127)&&g_srch_cur>0){
+                    for(int i=g_srch_cur-1;i<g_sqlen-1;i++) g_sq[i]=g_sq[i+1];
+                    g_sqlen--; g_srch_cur--; g_sq[g_sqlen]=0;
+                    srch_filter(); draw_taskbar_area(); draw_search_popup();
                 } else if(c>=32&&c<127&&g_sqlen<62){
-                    g_sq[g_sqlen++]=(char)c; g_sq[g_sqlen]=0;
+                    for(int i=g_sqlen;i>g_srch_cur;i--) g_sq[i]=g_sq[i-1];
+                    g_sq[g_srch_cur++]=(char)c; g_sqlen++; g_sq[g_sqlen]=0;
                     srch_filter(); draw_taskbar_area(); draw_search_popup();
                 }
             } else if(c==0x1B&&g_ctx.visible){
@@ -592,6 +612,22 @@ static void desktop_event_loop(void){
                 if(top&&top->on_key) top->on_key(top->userdata,(char)c);
                 else kshell_feed((char)c);
             }
+        }
+
+        /* ── Backspace acceleration (software repeat) ── */
+        {
+            static uint64_t bsp_since=0, bsp_last=0;
+            if(g_srch_popup && g_srch_cur>0 && kbd_key_held(KBD_SC_BACKSPACE)){
+                if(bsp_since==0){bsp_since=tick_count;bsp_last=tick_count;}
+                uint64_t held=tick_count-bsp_since;
+                uint64_t rate=(held>80)?1:(held>40)?3:9999;
+                if(tick_count!=bsp_last && tick_count-bsp_last>=rate){
+                    for(int i=g_srch_cur-1;i<g_sqlen-1;i++) g_sq[i]=g_sq[i+1];
+                    g_sqlen--; g_srch_cur--; g_sq[g_sqlen]=0;
+                    bsp_last=tick_count;
+                    srch_filter(); draw_taskbar_area(); draw_search_popup();
+                }
+            } else { bsp_since=0; bsp_last=0; }
         }
 
         taskbar_tick();

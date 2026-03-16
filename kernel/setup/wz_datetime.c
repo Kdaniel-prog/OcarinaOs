@@ -419,6 +419,7 @@ int page_datetime(void)
             g_wz_config.year=s.year; g_wz_config.month=s.month;
             g_wz_config.day=s.day;  g_wz_config.hour=s.hour;
             g_wz_config.minute=s.minute;
+            taskbar_set_time(s.hour, s.minute, s.day, s.month, s.year);
             return 1;
         }
         if (clicked && btn_hov(&bback, mx, my)) { taskbar_close_popup(); return 0; }
@@ -465,13 +466,18 @@ int page_datetime(void)
 
             { int tz_ry = s.map_y + s.map_h + 10;
               if (mx>=s.lp_x&&mx<s.lp_x+s.lp_w&&my>=tz_ry&&my<tz_ry+38) {
-                  s.tz_idx=(s.tz_idx+1)%DT_TZ_COUNT; dt_draw_all(&s,focus); goto dt_next;
+                  int old_utc=g_tzp[s.tz_idx].utc_h;
+                  s.tz_idx=(s.tz_idx+1)%DT_TZ_COUNT;
+                  s.hour=((s.hour+(g_tzp[s.tz_idx].utc_h-old_utc))+24)%24;
+                  dt_draw_all(&s,focus); goto dt_next;
               } }
 
             if (mx>=s.lp_x&&mx<s.lp_x+s.lp_w&&my>=s.map_y&&my<s.map_y+s.map_h) {
                 int rel=mx-s.lp_x, ch=rel*26/s.lp_w-12;
                 int best=s.tz_idx, bd=99;
                 for(int i=0;i<DT_TZ_COUNT;i++){int d=g_tzp[i].utc_h-ch;if(d<0)d=-d;if(d<bd){bd=d;best=i;}}
+                int old_utc=g_tzp[s.tz_idx].utc_h;
+                s.hour=((s.hour+(g_tzp[best].utc_h-old_utc))+24)%24;
                 s.tz_idx=best; dt_draw_all(&s,focus); goto dt_next;
             }
 
@@ -520,12 +526,16 @@ int page_datetime(void)
                     else if((c==8||c==127)&&s.tz_search_cur>0){
                         for(int i=s.tz_search_cur-1;i<s.tz_search_len-1;i++) s.tz_search[i]=s.tz_search[i+1];
                         s.tz_search_len--; s.tz_search[s.tz_search_len]=0; s.tz_search_cur--;
-                        dt_tz_find(&s); dt_draw_all(&s,focus);
+                        { int old_utc=g_tzp[s.tz_idx].utc_h; dt_tz_find(&s);
+                          s.hour=((s.hour+(g_tzp[s.tz_idx].utc_h-old_utc))+24)%24; }
+                        dt_draw_all(&s,focus);
                     } else if(c>=32&&c<127&&s.tz_search_len<31){
                         for(int i=s.tz_search_len;i>s.tz_search_cur;i--) s.tz_search[i]=s.tz_search[i-1];
                         s.tz_search[s.tz_search_cur++]=(char)c;
                         s.tz_search_len++; s.tz_search[s.tz_search_len]=0;
-                        dt_tz_find(&s); dt_draw_all(&s,focus);
+                        { int old_utc=g_tzp[s.tz_idx].utc_h; dt_tz_find(&s);
+                          s.hour=((s.hour+(g_tzp[s.tz_idx].utc_h-old_utc))+24)%24; }
+                        dt_draw_all(&s,focus);
                     }
                     goto dt_next;
                 }
@@ -534,7 +544,9 @@ int page_datetime(void)
                     taskbar_close_popup();
                     g_wz_config.year=s.year; g_wz_config.month=s.month;
                     g_wz_config.day=s.day;  g_wz_config.hour=s.hour;
-                    g_wz_config.minute=s.minute; return 1;
+                    g_wz_config.minute=s.minute;
+                    taskbar_set_time(s.hour, s.minute, s.day, s.month, s.year);
+                    return 1;
                 } else if(c>='0'&&c<='9'){
                     int digit=c-'0', maxd=(focus==4)?4:2;
                     if(s.dt_type_cnt==0) s.dt_type_buf=0;

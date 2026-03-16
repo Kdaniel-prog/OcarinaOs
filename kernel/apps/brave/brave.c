@@ -14,6 +14,7 @@
 #include "../../kernel/net/tcpip.h"
 #include <stdint.h>
 #include <stddef.h>
+#include "input/kbd.h"
 
 /* ── Palette ─────────────────────────────────────────────────────────────── */
 #define BR_BODY_BG   0x0D0F14
@@ -31,11 +32,13 @@
 
 /* ── State ───────────────────────────────────────────────────────────────── */
 typedef struct {
-    char url[256]; int url_len; int url_focused;
+    char url[256]; int url_len; int url_cur; int url_focused;
     char status[80];
     char lines[BR_LINES][BR_LINE_W+1]; int nlines; int scroll;
     char body[BR_BUF_SZ];
 } brave_st_t;
+
+extern volatile uint64_t tick_count;
 
 static brave_st_t   g_bs;
 static wm_window_t *g_win = NULL;
@@ -99,12 +102,16 @@ static void brave_redraw(void){
     uint32_t ub_bdr = g_bs.url_focused ? 0x3A80D0 : 0x2A3548;
     gfx_fill_rect_rounded(url_x, bar_y+7, url_w, 20, 5, ub_col);
     gfx_draw_rect_rounded(url_x, bar_y+7, url_w, 20, 5, ub_bdr);
-    char disp[BR_LINE_W+2]; int di=0;
-    for(int k=0;g_bs.url[k]&&di<BR_LINE_W;k++) disp[di++]=g_bs.url[k];
-    if(g_bs.url_focused) disp[di++]='_';
-    disp[di]='\0';
     int fy=bar_y+7+(20-fh)/2;
-    font_atlas_draw_str(url_x+6, fy, disp, BR_BAR_FG, ub_col, BR_FONT_SZ);
+    int tx0=url_x+6;
+    font_atlas_draw_str(tx0, fy, g_bs.url, BR_BAR_FG, ub_col, BR_FONT_SZ);
+    /* Blinking cursor */
+    if(g_bs.url_focused && (tick_count%60)<40){
+        char pre[256]; int pi=0;
+        while(pi<g_bs.url_cur){pre[pi]=g_bs.url[pi];pi++;} pre[pi]=0;
+        int cx=tx0+font_atlas_str_w(pre, BR_FONT_SZ);
+        gfx_fill_rect(cx, fy, 2, fh, 0x58A6FF);
+    }
 
     /* Go button */
     int gbx=wx+ww-56, gby=bar_y+7, gbw=50, gbh=20;
@@ -170,10 +177,18 @@ static void brave_click(void *ud, int x, int y, int btn){
     int gbx=wx+ww-56,gby=bar_y+7,gbw=50,gbh=20;
     if(x>=gbx&&x<gbx+gbw&&y>=gby&&y<gby+gbh){brave_fetch();return;}
 
-    /* URL bar focus */
+    /* URL bar click → focus + position cursor */
     int url_x=wx+30,url_w=ww-30-60;
     if(x>=url_x&&x<url_x+url_w&&y>=bar_y+7&&y<bar_y+27){
-        g_bs.url_focused=1; brave_redraw(); return;
+        g_bs.url_focused=1;
+        int rel=x-(url_x+6);
+        g_bs.url_cur=0;
+        for(int i=1;i<=g_bs.url_len;i++){
+            char tmp[256]; for(int j=0;j<i;j++) tmp[j]=g_bs.url[j]; tmp[i]=0;
+            if(font_atlas_str_w(tmp,BR_FONT_SZ)>rel) break;
+            g_bs.url_cur=i;
+        }
+        brave_redraw(); return;
     }
 
     /* Scroll body */
@@ -186,6 +201,7 @@ static void brave_click(void *ud, int x, int y, int btn){
 
 static void brave_key(void *ud, char c){
     (void)ud;
+    /* Scroll body with up/down arrows */
     if((uint8_t)c==0x48){if(g_bs.scroll>0){g_bs.scroll--;brave_redraw();}return;}
     if((uint8_t)c==0x50){
         wm_window_t *w=g_win;
@@ -193,10 +209,38 @@ static void brave_key(void *ud, char c){
               int vis=(body_h-22)/fh;if(g_bs.scroll+vis<g_bs.nlines){g_bs.scroll++;brave_redraw();}}
         return;
     }
+    /* Left/right arrows move cursor in URL bar */
+    if((uint8_t)c==0x4B){if(g_bs.url_cur>0){g_bs.url_cur--;brave_redraw();}return;}
+    if((uint8_t)c==0x4D){if(g_bs.url_cur<g_bs.url_len){g_bs.url_cur++;brave_redraw();}return;}
+
     g_bs.url_focused=1;
     if(c=='\r'||c=='\n'){brave_fetch();}
-    else if(c=='\b'||c==127){if(g_bs.url_len>0){g_bs.url_len--;g_bs.url[g_bs.url_len]='\0';brave_redraw();}}
-    else if(c>=32&&g_bs.url_len<255){g_bs.url[g_bs.url_len++]=c;g_bs.url[g_bs.url_len]='\0';brave_redraw();}
+    else if(c=='\b'||c==127){
+        if(g_bs.url_cur>0){
+            for(int i=g_bs.url_cur-1;i<g_bs.url_len-1;i++) g_bs.url[i]=g_bs.url[i+1];
+            g_bs.url_len--; g_bs.url_cur--; g_bs.url[g_bs.url_len]='\0';
+            brave_redraw();
+        }
+        /* Software backspace acceleration */
+        {
+            static uint64_t bsp_since=0, bsp_last=0;
+            if(kbd_key_held(KBD_SC_BACKSPACE) && g_bs.url_cur>0){
+                if(bsp_since==0){bsp_since=tick_count;bsp_last=tick_count;}
+                uint64_t held=tick_count-bsp_since;
+                uint64_t rate=(held>80)?1:(held>40)?3:9999;
+                if(tick_count!=bsp_last && tick_count-bsp_last>=rate){
+                    for(int i=g_bs.url_cur-1;i<g_bs.url_len-1;i++) g_bs.url[i]=g_bs.url[i+1];
+                    g_bs.url_len--; g_bs.url_cur--; g_bs.url[g_bs.url_len]='\0';
+                    bsp_last=tick_count; brave_redraw();
+                }
+            } else { bsp_since=0; bsp_last=0; }
+        }
+    }
+    else if(c>=32&&g_bs.url_len<255){
+        for(int i=g_bs.url_len;i>g_bs.url_cur;i--) g_bs.url[i]=g_bs.url[i-1];
+        g_bs.url[g_bs.url_cur++]=c; g_bs.url_len++; g_bs.url[g_bs.url_len]='\0';
+        brave_redraw();
+    }
 }
 
 static void brave_on_close(void *ud){ (void)ud; g_win=NULL; }
@@ -213,9 +257,9 @@ wm_window_t *app_brave_launch(int sw, int sh, int tbh){
     if(!w) return NULL;
 
     g_win=w;
-    g_bs.url_len=0; g_bs.nlines=0; g_bs.scroll=0; g_bs.url_focused=1;
+    g_bs.url_len=0; g_bs.url_cur=0; g_bs.nlines=0; g_bs.scroll=0; g_bs.url_focused=1;
     const char *def="http://example.com/";
-    int k=0; while(def[k]){g_bs.url[k]=def[k];k++;} g_bs.url[k]='\0'; g_bs.url_len=k;
+    int k=0; while(def[k]){g_bs.url[k]=def[k];k++;} g_bs.url[k]='\0'; g_bs.url_len=k; g_bs.url_cur=k;
     br_scopy(g_bs.status,"Type a URL and press Enter or click Go.",80);
     g_bs.body[0]='\0';
 

@@ -28,6 +28,9 @@ static volatile int kbd_ctrl     = 0;
 static volatile int kbd_altgr    = 0;   /* Right Alt / AltGr               */
 static volatile int kbd_extended = 0;   /* 0xE0 prefix received            */
 
+/* Scancode held-state table (index = scancode 0–127) */
+static volatile uint8_t g_key_state[128] = {0};
+
 /* ── Ring buffer ─────────────────────────────────────────────────────────── */
 #define KBD_BUF 64
 static volatile uint8_t kbd_buf[KBD_BUF];
@@ -63,6 +66,7 @@ void kbd_irq_c(void) {
 
     int released = (sc & 0x80) != 0;
     uint8_t key  = sc & 0x7F;
+    if (key < 128) g_key_state[key] = released ? 0 : 1;
 
     if (kbd_extended) {
         kbd_extended = 0;
@@ -104,6 +108,9 @@ void kbd_irq_c(void) {
     if (key == 0x1D)                { kbd_ctrl  = 1; return; }
     if (key == 0x38)                { /* Left Alt — ignore */ return; }
 
+    /* ── Backspace → always send 0x08 ── */
+    if (key == 0x0E) { kbd_push(0x08); return; }
+
     /* ── F-keys ── */
     if (key >= 0x3B && key <= 0x44) {
         /* F1–F10: 0x3B–0x44 → codes 0xE1–0xEA */
@@ -140,6 +147,7 @@ void kbd_irq_c(void) {
 int kbd_ctrl_held (void) { return kbd_ctrl;  }
 int kbd_shift_held(void) { return kbd_shift; }
 int kbd_altgr_held(void) { return kbd_altgr; }
+int kbd_key_held(uint8_t sc){ return (sc < 128) ? (int)g_key_state[sc] : 0; }
 
 int kbd_poll(void) {
     if (kbd_head == kbd_tail) return -1;

@@ -12,6 +12,12 @@ int  kbd_getc(void);    /* blocks (hlt) until a key is available             */
 int kbd_ctrl_held (void);
 int kbd_shift_held(void);
 int kbd_altgr_held(void);   /* Right Alt / AltGr */
+int kbd_key_held(uint8_t sc); /* 1 if scancode sc is currently pressed */
+
+/* Common scancodes for kbd_key_held() */
+#define KBD_SC_BACKSPACE  0x0E
+#define KBD_SC_LEFT       0x4B   /* extended — not tracked */
+#define KBD_SC_RIGHT      0x4D   /* extended — not tracked */
 
 /* F2 → firmware setup callback.
  * Set this to firmware_enter_setup (or any function) and it fires

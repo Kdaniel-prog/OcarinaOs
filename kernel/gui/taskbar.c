@@ -2079,6 +2079,10 @@ int taskbar_init(void){
     if (!g_tb_surface)
         serial_puts("[Taskbar] Warning: surface alloc failed, drawing direct to FB.\n");
 
+    /* Seed clock baseline so taskbar_tick() starts advancing from default time. */
+    g_time_tick_base = tick_count;
+    g_time_min_base  = g_ch * 60 + g_cm;   /* default 12:00 → 720 */
+
     serial_puts("[Taskbar] Initialized (v3, font_atlas anti-aliased TTF)\n");
     return 0;
 }
