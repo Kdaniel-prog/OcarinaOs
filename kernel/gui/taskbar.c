@@ -53,6 +53,7 @@ extern volatile uint64_t tick_count;   /* 100 Hz PIT counter from main.c */
 #define IC_FG_ACT       0x38BDF8
 #define IC_BG_HOV       0x1A2840
 #define IC_BG_OPEN      0x0C2236
+#define IC_FG_NA        0x3A4A5E   /* hardware not available — dim gray         */
 #define IC_DOT_ON       0x34D399
 #define IC_DOT_OFF      0x243548
 #define IC_DOT_RING     0x0A0F1A
@@ -432,7 +433,7 @@ static void draw_tray_icon(int id){
 
     switch(id){
     case TRAY_NOTIF: icon_at(cx,cy,icon_bell,fg); break;
-    case TRAY_MIC:   icon_at(cx,cy,icon_mic, fg); break;
+    case TRAY_MIC:   icon_at(cx,cy,icon_mic, g_icnt>0 ? fg : IC_FG_NA); break;
     case TRAY_KBD: {
         const char *lid = kbd_active_layout ? kbd_active_layout->id : "us";
         char buf[4];
@@ -447,15 +448,19 @@ static void draw_tray_icon(int id){
     case TRAY_LAN:  icon_at(cx,cy,icon_lan,fg); break;
     case TRAY_WIFI: {
         int connected = (wifi_status()==WIFI_CONNECTED);
-        icon_at(cx,cy,icon_wifi, connected ? fg : IC_DOT_OFF);
+        icon_at(cx,cy,icon_wifi, connected ? fg : IC_FG);
         break;
     }
     case TRAY_BT:   icon_at(cx,cy,icon_bt, fg); break;
     case TRAY_VOL: {
-        int lv = g_muted?0 : g_vol>60?3 : g_vol>20?2 : g_vol>0?1 : 0;
-        const uint8_t *vmask = (lv==0) ? icon_vol_mute :
-                               (lv<=1) ? icon_vol_low  : icon_vol_high;
-        icon_at(cx,cy,vmask,fg);
+        if(g_ocnt>0){
+            int lv = g_muted?0 : g_vol>60?3 : g_vol>20?2 : g_vol>0?1 : 0;
+            const uint8_t *vmask = (lv==0) ? icon_vol_mute :
+                                   (lv<=1) ? icon_vol_low  : icon_vol_high;
+            icon_at(cx,cy,vmask,fg);
+        } else {
+            icon_at(cx,cy,icon_vol_mute,IC_FG_NA);
+        }
         break;
     }
     default: break;
@@ -1677,6 +1682,10 @@ static void handle_popup_click(int mx,int my){
                             if(kbd_active_layout && tb_streq(kbd_active_layout->id, kl[ki].id))
                                 kbd_set_layout(kl[g_kb_active[g_kb_default]].id);
                             g_khov=-1;
+                            /* Erase old popup before size change */
+                            { int ex=g_prect.x-4,ey=g_prect.y-4,ew=g_prect.w+8,eh=TB_Y-ey;
+                              if(eh>0){ tb_clear_rect(ex,ey,ew,eh);
+                                        if(g_repaint_cb) g_repaint_cb(ex,ey,ew,eh); } }
                             tb_push(); popup_and_bar(); tb_pop(); return;
                         }
                     }
@@ -1803,6 +1812,8 @@ static void on_click(int mx,int my,uint8_t btns){
     for(int i=0;i<(int)TRAY_COUNT;i++){
         if(rect_hit(&g_icons[i].rect,mx,my)){
             pop_id_t p=tray_to_pop((tray_id_t)i);
+            if(p==POP_VOL&&g_ocnt==0) return;
+            if(p==POP_MIC&&g_icnt==0) return;
             if(p!=POP_NONE){ internal_open(p); tb_push(); draw_tray_icon(i); tb_pop(); }
             return;
         }
@@ -2009,6 +2020,7 @@ int taskbar_init(void){
     font_atlas_init(TB_FONT_CK);
 
     wifi_init(); bt_init(); lan_init(); sound_init(); ata_init();
+    fetch_sound();   /* populate g_ocnt / g_icnt before connected flags */
 
     /*
      * LAN connected by default — reflects the expected boot state where
@@ -2018,8 +2030,8 @@ int taskbar_init(void){
     g_icons[TRAY_LAN].connected  = 1;                              /* LAN: always-on at boot */
     g_icons[TRAY_WIFI].connected = (wifi_status() == WIFI_CONNECTED);
     g_icons[TRAY_BT].connected   = 0;
-    g_icons[TRAY_VOL].connected  = 1;
-    g_icons[TRAY_MIC].connected  = 1;
+    g_icons[TRAY_VOL].connected  = (g_ocnt > 0);
+    g_icons[TRAY_MIC].connected  = (g_icnt > 0);
 
     g_vol    = sound_get_volume();
     g_muted  = sound_get_mute();

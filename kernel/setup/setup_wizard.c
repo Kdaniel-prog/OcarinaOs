@@ -569,7 +569,7 @@ static void wz_pause(void){
  * ═══════════════════════════════════════════════════════════════════════════ */
 static int page_welcome(void){
     btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
-    int hn=0,prev_btn=0;
+    int hn=0,prev_btn=(int)(mouse_get_buttons()&1);
 
     /* Drain any stale keypresses from previous page */
     while(kbd_poll()!=-1){}
@@ -608,7 +608,7 @@ static int page_welcome(void){
     int ity=ly+12;
     /* wifi atlas icon */
     wz_icon_at(lx+22, ity+line_h/2, icon_wifi, C_ACCENT, 0xFF000000u);
-    wz_text(lx+38,ity,"Wi-Fi  \xb7  Bluetooth  \xb7  LAN  available in the tray",
+    wz_text(lx+38,ity,"Wi-Fi  |  Bluetooth  |  LAN  available in the tray",
             C_ACCENT,0xEFF8FE,12);
     wz_text(lx+14,ity+line_h+5,
             "Click the tray icons at the bottom of the screen to change",
@@ -661,7 +661,7 @@ static const struct{const char *code,*native,*english,*kbd;}g_langs[15]={
 static int page_language(void){
     btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
     btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
-    int hn=0,hb=0,prev_btn=0;
+    int hn=0,hb=0,prev_btn=(int)(mouse_get_buttons()&1);
     while(kbd_poll()!=-1){}
 
     int sel=0;
@@ -758,7 +758,7 @@ static int page_account(void){
     btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
     btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     bnext.label=loc(S_CONTINUE); bback.label=loc(S_BACK);
-    int hn=0,hb=0,prev_btn=0;
+    int hn=0,hb=0,prev_btn=(int)(mouse_get_buttons()&1);
 
     /* Drain stale keypresses */
     while(kbd_poll()!=-1){}
@@ -845,7 +845,7 @@ static int page_keyboard(void){
     btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
     btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     bnext.label=loc(S_CONTINUE); bback.label=loc(S_BACK);
-    int hn=0,hb=0,prev_btn=0;
+    int hn=0,hb=0,prev_btn=(int)(mouse_get_buttons()&1);
 
     /* Drain stale keypresses */
     while(kbd_poll()!=-1){}
@@ -946,7 +946,7 @@ static int page_datetime(void){
     btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
     btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     bnext.label=loc(S_CONTINUE); bback.label=loc(S_BACK);
-    int hn=0,hb=0,prev_btn=0;
+    int hn=0,hb=0,prev_btn=(int)(mouse_get_buttons()&1);
     while(kbd_poll()!=-1){}
 
     /* ── State ── */
@@ -1290,7 +1290,7 @@ static int page_sound(void){
     btn_t bnext={{BTN_NEXT_X,BTN_NEXT_Y,BTN_NEXT_W,BTN_H},"Continue >",1};
     btn_t bback={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     bnext.label=loc(S_CONTINUE); bback.label=loc(S_BACK);
-    int hn=0,hb=0,prev_btn=0;
+    int hn=0,hb=0,prev_btn=(int)(mouse_get_buttons()&1);
 
     /* Drain stale keypresses */
     while(kbd_poll()!=-1){}
@@ -2042,7 +2042,7 @@ static int page_done(void){
     bstart.label=loc(S_START);
     btn_t bback ={{BTN_BACK_X,BTN_BACK_Y,BTN_BACK_W,BTN_H},"< Back",0};
     bback.label=loc(S_BACK);
-    int hs=0,hb=0,prev_btn=0;
+    int hs=0,hb=0,prev_btn=(int)(mouse_get_buttons()&1);
 
     /* Drain stale keypresses — critical: prevents Enter from previous page
      * immediately triggering "Start OcarinaOs" and skipping this page.    */
