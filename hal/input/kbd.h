@@ -33,6 +33,9 @@ extern void (*kbd_f2_callback)(void);
 #define KBD_KEY_F11  0xEB
 #define KBD_KEY_F12  0xEC
 
+/* Windows / Super key */
+#define KBD_KEY_WIN  0xED
+
 /* Control codes */
 #define KBD_CTRL_C   0x03
 #define KBD_CTRL_D   0x04

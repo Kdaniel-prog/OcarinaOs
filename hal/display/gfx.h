@@ -96,6 +96,13 @@ int gfx_cursor_get_y(void);
  */
 void gfx_set_hw_cursor(int active);
 
+/* gfx_cursor_set_shape — switch cursor shape immediately.
+ * 0 = default arrow,  1 = text I-beam.
+ * Safe to call every frame; no-op if shape is unchanged. */
+#define GFX_CURSOR_ARROW 0
+#define GFX_CURSOR_TEXT  1
+void gfx_cursor_set_shape(int shape);
+
 /*
  * gfx_set_backbuf — register the compositor's full-screen composite buffer.
  * When set, cursor erase reads from this buffer instead of saving/restoring

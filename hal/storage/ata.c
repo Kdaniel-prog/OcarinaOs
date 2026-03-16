@@ -82,7 +82,8 @@ static uint8_t ata_wait_drq(void){
 
 /* ── Internal state ──────────────────────────────────────────────────── */
 static ata_disk_t g_disks[2];
-static int        g_ndisks = 0;
+static int        g_ndisks     = 0;
+static int        g_ata_inited = 0;  /* guard — IDENTIFY only runs once */
 
 /* ── IDENTIFY ─────────────────────────────────────────────────────────── */
 static int identify_drive(int slave, ata_disk_t *out)
@@ -158,6 +159,8 @@ static int identify_drive(int slave, ata_disk_t *out)
 
 int ata_init(void)
 {
+    if(g_ata_inited) return g_ndisks;  /* already done — return cached count */
+    g_ata_inited = 1;
     g_ndisks = 0;
     for(int s = 0; s < 2; s++){
         g_disks[s].present = 0;

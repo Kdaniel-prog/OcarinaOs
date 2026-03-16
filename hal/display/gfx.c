@@ -351,8 +351,39 @@ static const uint8_t cursor_bmp[CUR_H][CUR_W] = {
     {0,0,0,0,0,0,0,0,0,0,0,0},
 };
 
+/* I-beam (text) cursor — centered design, hotspot at (5,9).
+ * stem = cols 4(white),5(dark),6(white)
+ * serifs = cols 1–9 at rows 0–1 and rows 17–18. */
+static const uint8_t cursor_bmp_text[CUR_H][CUR_W] = {
+    {0,1,2,2,2,2,2,2,2,1,0,0},  /*  0 top serif      */
+    {0,1,1,1,2,2,2,1,1,1,0,0},  /*  1 serif fill      */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /*  2 stem            */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /*  3                 */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /*  4                 */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /*  5                 */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /*  6                 */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /*  7                 */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /*  8                 */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /*  9 ← hotspot row   */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /* 10                 */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /* 11                 */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /* 12                 */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /* 13                 */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /* 14                 */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /* 15                 */
+    {0,0,0,0,1,2,1,0,0,0,0,0},  /* 16                 */
+    {0,1,1,1,2,2,2,1,1,1,0,0},  /* 17 serif fill      */
+    {0,1,2,2,2,2,2,2,2,1,0,0},  /* 18 bottom serif    */
+};
+/* Hotspot for each shape: (off_x, off_y) = point within the bitmap that
+ * corresponds to the actual mouse click position.
+ * Arrow: (0,0) — top-left.
+ * I-beam: (5,9) — center of stem. */
+static int      g_cursor_shape  = 0;  /* 0=arrow 1=text(I-beam) */
+static int      g_cur_off_x     = 0;  /* bitmap = mouse - offset */
+static int      g_cur_off_y     = 0;
 static int      cur_visible = 0;
-static int      cur_cx = 0, cur_cy = 0;
+static int      cur_cx = 0, cur_cy = 0;  /* always the MOUSE position */
 static int      g_hw_cursor_init = 0;
 
 /* ── Backbuffer registration (API kept for compositor_init) ──────────────── */
@@ -398,24 +429,42 @@ static void cursor_restore_bg(int x, int y) {
 }
 
 static void cursor_draw_shape(int x, int y) {
+    const uint8_t (*bmp)[CUR_W] = (g_cursor_shape == 1) ? cursor_bmp_text : cursor_bmp;
     for (int r = 0; r < CUR_H; r++)
         for (int c = 0; c < CUR_W; c++) {
-            if (cursor_bmp[r][c] == 1) px_fb(x + c, y + r, 0xFFFFFF);
-            if (cursor_bmp[r][c] == 2) px_fb(x + c, y + r, 0x222222);
+            if (bmp[r][c] == 1) px_fb(x + c, y + r, 0xFFFFFF);
+            if (bmp[r][c] == 2) px_fb(x + c, y + r, 0x222222);
         }
+}
+
+/* Helper: bitmap top-left given current mouse pos + active offset */
+static inline int cur_bx(void) { return cur_cx - g_cur_off_x; }
+static inline int cur_by(void) { return cur_cy - g_cur_off_y; }
+
+void gfx_cursor_set_shape(int shape) {
+    if (shape == g_cursor_shape) return;
+    /* Restore bg at old bitmap position */
+    if (cur_visible) cursor_restore_bg(cur_bx(), cur_by());
+    g_cursor_shape = shape;
+    g_cur_off_x    = (shape == GFX_CURSOR_TEXT) ? 5 : 0;
+    g_cur_off_y    = (shape == GFX_CURSOR_TEXT) ? 9 : 0;
+    if (!cur_visible) return;
+    /* Save + draw at new bitmap position */
+    cursor_save_bg(cur_bx(), cur_by());
+    cursor_draw_shape(cur_bx(), cur_by());
 }
 
 void gfx_cursor_init(int x, int y) {
     cur_cx = x; cur_cy = y;
-    cursor_save_bg(x, y);    /* save before first draw so cursor_bg is valid */
-    cursor_draw_shape(x, y);
+    cursor_save_bg(cur_bx(), cur_by());
+    cursor_draw_shape(cur_bx(), cur_by());
     cur_visible = 1;
 }
 
 void gfx_cursor_hide(void) {
-    if (g_hw_cursor_init) return;   /* HW overlay — nothing to erase from FB */
+    if (g_hw_cursor_init) return;
     if (!cur_visible) return;
-    cursor_restore_bg(cur_cx, cur_cy);
+    cursor_restore_bg(cur_bx(), cur_by());
     cur_visible = 0;
 }
 
@@ -425,14 +474,10 @@ void gfx_cursor_move(int x, int y) {
         virtio_gpu_cursor_move(x, y);
         return;
     }
-    /* SW cursor: restore saved FB pixels at the old position, save FB pixels
-     * at the new position, then draw.  Reads/writes the framebuffer directly
-     * (not the backbuf) so cursor erase is correct during splash, wizard, and
-     * desktop phases regardless of backbuf state.  Called from IRQ12 context. */
-    cursor_restore_bg(cur_cx, cur_cy);
+    cursor_restore_bg(cur_bx(), cur_by());
     cur_cx = x; cur_cy = y;
-    cursor_save_bg(x, y);
-    cursor_draw_shape(x, y);
+    cursor_save_bg(cur_bx(), cur_by());
+    cursor_draw_shape(cur_bx(), cur_by());
     cur_visible = 1;
 }
 
@@ -552,8 +597,8 @@ void gfx_cursor_show(void) {
     if (g_hw_cursor_init) return;
     /* Refresh cursor_bg from the cursor-free backbuf so that the next
      * cursor_restore_bg() call writes correct pixels, not stale ones.     */
-    cursor_save_bg_from_backbuf(cur_cx, cur_cy);
-    cursor_draw_shape(cur_cx, cur_cy);
+    cursor_save_bg_from_backbuf(cur_bx(), cur_by());
+    cursor_draw_shape(cur_bx(), cur_by());
     cur_visible = 1;
 }
 

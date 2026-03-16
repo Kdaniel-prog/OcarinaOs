@@ -11,6 +11,7 @@
 
 #include "../gui/surface.h"
 #include "../gui/compositor.h"
+#include "ui_scale.h"
 #include <stdint.h>
 
 /* ── Window flags ────────────────────────────────────────────────────────── */
@@ -18,6 +19,9 @@
 #define WM_FLAG_BORDERLESS   (1 << 1)
 #define WM_FLAG_TOPMOST      (1 << 2)
 #define WM_FLAG_NO_TITLEBAR  (1 << 3)
+
+/* Title bar height — 32px at 720p baseline, scales with screen height */
+#define WM_TITLEBAR_H  ui_dp(32)
 
 /* ── Window struct ───────────────────────────────────────────────────────── */
 typedef struct wm_window {
@@ -53,6 +57,9 @@ typedef struct wm_window {
     /* Optional per-window event callbacks (NULL = unused) */
     void (*on_click)(void *userdata, int x, int y, int btn);
     void (*on_hover)(void *userdata, int x, int y);
+    void (*on_key)  (void *userdata, char c);
+    void (*on_close)(void *userdata);          /* app cleanup before close  */
+    void (*on_close_notify)(int window_id);    /* called by WM before free  */
 } wm_window_t;
 
 /* ── Init ────────────────────────────────────────────────────────────────── */
@@ -120,7 +127,15 @@ void wm_handle_click(int x, int y, uint8_t pressed);
  */
 void wm_handle_move(int x, int y, uint8_t buttons);
 
+/*
+ * wm_draw_titlebar — draw the title bar into the window's own surface.
+ * Called automatically by wm_open(); call again after title changes.
+ */
+void wm_draw_titlebar(wm_window_t *win);
+
 /* ── Accessors ───────────────────────────────────────────────────────────── */
-int wm_window_count(void);
+int          wm_window_count(void);
+wm_window_t *wm_get_top(void);   /* topmost visible window (keyboard focus) */
+wm_window_t **wm_get_all(int *count_out); /* all windows, count in *count_out */
 
 #endif /* WM_H */

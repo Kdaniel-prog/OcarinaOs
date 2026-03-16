@@ -455,6 +455,10 @@ void boot_flow_run(void){
     /* F2/DEL only valid during the loading screen — disable from here on */
     kbd_f2_callback = (void*)0;
 
+    /* Detect ATA disks now so the config loader below can find them.
+     * ata_init() is idempotent — subsequent calls by taskbar_init() are no-ops. */
+    ata_init();
+
     /* ── Try to restore saved config from any ATA partition ────────────── */
     {
         static uint8_t sec[512];
@@ -515,6 +519,33 @@ void boot_flow_run(void){
                     int i=0; while(i<15&&s[i]){d2[i]=s[i];i++;} d2[i]=0;
                 }
 
+                found = 1;
+            }
+        }
+
+        /* Fallback: check disk 0 LBA 1 (raw config written without partition) */
+        if(!found && ata_disk_count() > 0){
+            if(ata_read(0, 1, 1, sec) == 0 && ocarina_cfg_valid(cfg)){
+                serial_puts("[Boot] Raw config found at disk 0 LBA 1 — restoring.\n");
+
+                locale_set_code(cfg->language);
+                kbd_set_layout(cfg->kbd_layout);
+
+                int ka[4]; int kn; int kd;
+                for(int i=0;i<4;i++) ka[i]=(int)cfg->kb_active[i];
+                kn=(int)cfg->kb_nactive; kd=(int)cfg->kb_default;
+                taskbar_set_kbd_layouts(ka, kn, kd);
+
+                g_wz_config.completed  = 1;
+                g_wz_config.disk_idx   = (int)cfg->disk_idx;
+                g_wz_config.part_idx   = (int)cfg->part_idx;
+                g_wz_config.part_lba   = cfg->part_lba;
+                g_wz_config.sound_vol  = (int)cfg->sound_vol;
+                g_wz_config.sound_mute = (int)cfg->sound_mute;
+                {const char *s=cfg->username; char *d2=g_wz_config.username;
+                 int i=0;while(i<63&&s[i]){d2[i]=s[i];i++;}d2[i]=0;}
+                {const char *s=cfg->language; char *d2=g_wz_config.language;
+                 int i=0;while(i<15&&s[i]){d2[i]=s[i];i++;}d2[i]=0;}
                 found = 1;
             }
         }

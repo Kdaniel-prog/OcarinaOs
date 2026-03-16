@@ -369,6 +369,7 @@ static int g_shov_in  = -1; /* Sound:  hovered input row         */
 static int g_smute_hov=  0; /* Sound:  Mute/On button hovered    */
 static int g_lhov     = -1; /* LAN:    -1=none 0=DHCP 1=Static  */
 static int g_lbtn_hov =  0; /* LAN:    Apply/Continue hovered    */
+static int g_lref_hov =  0; /* LAN:    Refresh button hovered    */
 
 /* Popup open animation: counts down from POP_ANIM_FRAMES to 0 */
 #define POP_ANIM_FRAMES  6
@@ -956,7 +957,7 @@ static void draw_popup_bt(void){
 /* ═══════════════════════════════════════════════════════════════════════════
  * POPUP: LAN
  * ═══════════════════════════════════════════════════════════════════════════ */
-#define LC_H  56
+#define LC_H  74   /* adapter card height — extra row for Refresh button */
 #define LT_H  34
 #define LF_H  32
 
@@ -1003,6 +1004,16 @@ static void draw_popup_lan(void){
                                   bw2,tgh()+8,10,COL_OK);
             tsc(px+POP_W-POP_PAD-bw2/2, ry+(LC_H-tgh())/2, sl, COL_OK_DK, COL_OK_BG);
         }
+        /* Refresh button — bottom row of adapter card */
+        { int rby=ry+LC_H-20;
+          int rbw=tsw("Refresh")+20;
+          uint32_t rbg  = g_lref_hov ? 0xEFF8FE : POP_BG2;
+          uint32_t rbdr = g_lref_hov ? 0x0EA5E9 : POP_BDR;
+          uint32_t rfg  = g_lref_hov ? 0x0EA5E9 : POP_TXT_DIM;
+          gfx_fill_rect_rounded(px+POP_PAD+8, rby, rbw, 16, 4, rbg);
+          gfx_draw_rect_rounded(px+POP_PAD+8, rby, rbw, 16, 4, rbdr);
+          font_atlas_draw_str(px+POP_PAD+8+10, rby+(16-font_atlas_glyph_h(TB_FONT_SM))/2,
+                              "Refresh", rfg, rbg, TB_FONT_SM); }
     } else {
         ts(px+POP_PAD+12,ry+(LC_H-tgh())/2,"No adapter found.",POP_TXT_HINT,POP_BG2);
     }
@@ -1484,7 +1495,7 @@ static void internal_close(void){
     g_bhov=-1; g_bscn_hov=0; g_btscan_ticks=0;
     g_khov=-1; g_kb_add_mode=0; g_kb_add_hov=-1;
     g_shov=-1; g_shov_in=-1; g_smute_hov=0;
-    g_lhov=-1; g_lbtn_hov=0;
+    g_lhov=-1; g_lbtn_hov=0; g_lref_hov=0;
     if(eh > 0) tb_clear_rect(ex, ey, ew, eh);
     if(g_repaint_cb) g_repaint_cb(ex, ey, ew, eh);
 }
@@ -1574,6 +1585,16 @@ static void handle_popup_click(int mx,int my){
     }
 
     case POP_LAN: {
+        /* Refresh button inside the adapter card */
+        if(g_lhas){
+            int card_y=py+POP_HDR_H+8;
+            int rby=card_y+LC_H-20;
+            int rbw=tsw("Refresh")+20;
+            if(mx>=px+POP_PAD+8&&mx<px+POP_PAD+8+rbw&&my>=rby&&my<rby+16){
+                fetch_lan();
+                tb_push(); popup_and_bar(); tb_pop(); return;
+            }
+        }
         int ry=py+POP_HDR_H+8+LC_H+8;
         int hw=(pw-POP_PAD*2-8)/2;
         for(int i=0;i<2;i++){
@@ -1984,8 +2005,17 @@ static void on_move(int mx,int my,uint8_t btns){
         int btn_y=g_prect.y+lan_ph()-LT_H-14;
         if(my>=btn_y+4&&my<btn_y+4+LT_H&&mx>=g_prect.x+POP_PAD&&mx<g_prect.x+POP_W-POP_PAD)
             new_lb=1;
-        if(new_lh!=g_lhov||new_lb!=g_lbtn_hov){
-            g_lhov=new_lh; g_lbtn_hov=new_lb;
+        /* Refresh button hover */
+        int new_lr=0;
+        if(g_lhas){
+            int card_y2=g_prect.y+POP_HDR_H+8;
+            int rby2=card_y2+LC_H-20;
+            int rbw2=tsw("Refresh")+20;
+            if(my>=rby2&&my<rby2+16&&mx>=g_prect.x+POP_PAD+8&&mx<g_prect.x+POP_PAD+8+rbw2)
+                new_lr=1;
+        }
+        if(new_lh!=g_lhov||new_lb!=g_lbtn_hov||new_lr!=g_lref_hov){
+            g_lhov=new_lh; g_lbtn_hov=new_lb; g_lref_hov=new_lr;
             tb_push(); popup_and_bar(); tb_pop();
         }
         goto tray_hover;
@@ -2021,13 +2051,9 @@ int taskbar_init(void){
 
     wifi_init(); bt_init(); lan_init(); sound_init(); ata_init();
     fetch_sound();   /* populate g_ocnt / g_icnt before connected flags */
+    fetch_lan();     /* populate g_lhas / g_ladapter before connected flag */
 
-    /*
-     * LAN connected by default — reflects the expected boot state where
-     * the machine has a wired connection.  wifi / bt start disconnected
-     * until the user configures them via the setup wizard or tray popup.
-     */
-    g_icons[TRAY_LAN].connected  = 1;                              /* LAN: always-on at boot */
+    g_icons[TRAY_LAN].connected  = (g_lhas && g_ladapter.link_up);
     g_icons[TRAY_WIFI].connected = (wifi_status() == WIFI_CONNECTED);
     g_icons[TRAY_BT].connected   = 0;
     g_icons[TRAY_VOL].connected  = (g_ocnt > 0);
@@ -2144,7 +2170,9 @@ void taskbar_tick(void){
     }
 
     /* ── Status polling + clock update ────────────────────────────────────── */
-    int lc=(lan_status()==LAN_CONNECTED);
+    /* Re-read live link state from hardware */
+    { lan_adapter_t _la; if(lan_get_adapter(&_la)==0) g_ladapter=_la; }
+    int lc=(g_lhas && g_ladapter.link_up);
     int wc=(wifi_status()==WIFI_CONNECTED);
     int dirty=0;
     if(lc != g_icons[TRAY_LAN].connected){

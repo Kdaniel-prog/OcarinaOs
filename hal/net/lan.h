@@ -79,3 +79,9 @@ int lan_get_ip(char *buf, int max);
  *   Non-blocking state query.
  */
 lan_state_t lan_status(void);
+
+/* ── Packet ring (requires lan_init to have found an e1000) ─────────────── */
+int  lan_ring_init(void);                           /* setup DMA rings        */
+int  lan_send_raw(const void *frame, uint16_t len); /* send raw Ethernet frame */
+int  lan_recv_raw(void *buf,  uint16_t max_len);    /* 0 = no frame yet       */
+void lan_get_mac (uint8_t mac[6]);                  /* our MAC address        */

@@ -33,6 +33,7 @@
 #include "../../kernel/shell/kshell.h"
 #include "../../kernel/boot/boot_flow.h"
 #include "../../kernel/gui/compositor.h"
+#include "ui_scale.h"
 
 volatile uint64_t tick_count = 0;
 
@@ -263,19 +264,20 @@ void kmain(void) {
         struct limine_framebuffer *fb =
             limine_fb_request.response->framebuffers[0];
 
-        /* Phase 17: BGA — upgrade to 1280×720 if Bochs VBE adapter is present.
+        /* Phase 17: BGA — set resolution via SCREEN_W×SCREEN_H (Makefile vars).
+         * Defaults to 1280×720.  Pass e.g. make run SCREEN_W=1920 SCREEN_H=1080
          * Works with QEMU -vga std (default) and VirtualBox.
-         * The framebuffer physical address (BAR0) stays the same; only the
-         * width, height, and pitch change. */
+         * The framebuffer physical address (BAR0) stays the same. */
         int fb_w = (int)fb->width, fb_h = (int)fb->height;
-        if (bga_try_set_mode(1280, 720)) {
-            fb_w = 1280; fb_h = 720;
-            serial_puts("[BGA] 1280x720x32 mode set.\n");
+        if (bga_try_set_mode(SCREEN_W, SCREEN_H)) {
+            fb_w = SCREEN_W; fb_h = SCREEN_H;
+            serial_puts("[BGA] Resolution set via Makefile SCREEN_W/SCREEN_H.\n");
         } else {
             serial_puts("[BGA] Not found — keeping Limine resolution.\n");
         }
         fb_init(fb->address, (uint64_t)fb_w, (uint64_t)fb_h,
                 (uint64_t)fb_w * 4, fb->bpp);
+        ui_scale_init(fb_w, fb_h);
     }
 
     serial_puts("[OcarinaOs] Kernel booted.\n");

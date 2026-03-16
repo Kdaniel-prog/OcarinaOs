@@ -10,6 +10,8 @@
 #include "../gui/surface.h"
 #include "../gui/compositor.h"
 #include "display/fb.h"
+#include "display/gfx.h"
+#include "display/font_atlas.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
 #include <stdint.h>
@@ -17,6 +19,12 @@
 
 /* ── Global window list (z-stack) ────────────────────────────────────────── */
 #define WM_MAX_WINDOWS  64
+
+/* Button geometry (relative to window right edge) */
+#define BTN_R    9      /* circle radius in pixels */
+#define BTN_CLOSE_OX  18   /* close btn center offset from right edge */
+#define BTN_MIN_OX    34   /* minimize btn center offset from right edge */
+#define BTN_CY_OFS    16   /* center y offset from window top */
 
 static wm_window_t *g_windows[WM_MAX_WINDOWS];
 static int          g_win_count = 0;
@@ -33,6 +41,48 @@ void wm_init(void)
     g_win_count = 0;
     for (int i = 0; i < WM_MAX_WINDOWS; i++) g_windows[i] = NULL;
     serial_puts("[WM] Init.\n");
+}
+
+/* ── Title bar drawing ───────────────────────────────────────────────────── */
+
+void wm_draw_titlebar(wm_window_t *win)
+{
+    if (!win || !win->surface || (win->flags & WM_FLAG_NO_TITLEBAR)) return;
+
+    gfx_push_target(win->surface->pixels, win->x, win->y, win->w, win->h);
+
+    int x = win->x, y = win->y, w = win->w;
+    int th = WM_TITLEBAR_H;
+
+    /* Background */
+    gfx_fill_gradient_v(x, y, w, th, 0x1E2340, 0x161B2E);
+    /* Bottom separator */
+    gfx_fill_rect(x, y + th - 1, w, 1, 0x2A3055);
+
+    /* Title text */
+    int fh = font_atlas_glyph_h(12);
+    if (fh <= 0) fh = 14;
+    font_atlas_draw_str(x + 12, y + (th - fh) / 2,
+                        win->title, 0xCDD6F4, 0x00000000, 12);
+
+    /* Button centres */
+    int cy     = y + BTN_CY_OFS;
+    int close_cx = x + w - BTN_CLOSE_OX;
+    int min_cx   = x + w - BTN_MIN_OX;
+
+    /* Close button — red */
+    gfx_fill_ellipse(close_cx, cy, BTN_R, BTN_R, 0xED4E53);
+    /* Simple × lines */
+    gfx_fill_rect(close_cx - 3, cy - 1, 6, 2, 0x1C1C2E);
+    gfx_fill_rect(close_cx - 1, cy - 3, 2, 6, 0x1C1C2E);
+
+    /* Minimize button — yellow */
+    gfx_fill_ellipse(min_cx, cy, BTN_R, BTN_R, 0xF9B12A);
+    /* _ bar */
+    gfx_fill_rect(min_cx - 4, cy + 1, 8, 2, 0x1C1C2E);
+
+    gfx_pop_target();
+    surface_mark_dirty(win->surface);
 }
 
 /* ── String helper ───────────────────────────────────────────────────────── */
@@ -70,8 +120,11 @@ wm_window_t *wm_open(const char *title,
     win->flags     = flags;
     win->next      = NULL;
     win->userdata  = NULL;
-    win->on_click  = NULL;
-    win->on_hover  = NULL;
+    win->on_click         = NULL;
+    win->on_hover         = NULL;
+    win->on_key           = NULL;
+    win->on_close         = NULL;
+    win->on_close_notify  = NULL;
     win->title_fg  = 0xFFFFFFFF;
     win->title_bg  = 0xFF1A1A2E;
 
@@ -86,6 +139,10 @@ wm_window_t *wm_open(const char *title,
     }
 
     g_windows[g_win_count++] = win;
+
+    /* Draw title bar into the surface immediately */
+    wm_draw_titlebar(win);
+
     serial_puts("[WM] Window opened: ");
     serial_puts(win->title);
     serial_puts("\n");
@@ -95,6 +152,9 @@ wm_window_t *wm_open(const char *title,
 void wm_close(wm_window_t *win)
 {
     if (!win) return;
+    /* Fire close callbacks before freeing */
+    if (win->on_close_notify) win->on_close_notify(win->id);
+    if (win->on_close)        win->on_close(win->userdata);
     for (int i = 0; i < g_win_count; i++) {
         if (g_windows[i] == win) {
             if (win->surface) surface_destroy(win->surface);
@@ -214,7 +274,7 @@ wm_window_t *wm_hit(int x, int y)
 static wm_window_t *g_drag_win  = NULL;
 static int          g_last_btn  = 0;
 
-#define TITLEBAR_H  24   /* pixels reserved for title bar at top of window */
+#define TITLEBAR_H  WM_TITLEBAR_H   /* pixels reserved for title bar at top of window */
 
 void wm_handle_mouse(int x, int y, int buttons)
 {
@@ -230,6 +290,22 @@ void wm_handle_mouse(int x, int y, int buttons)
             int in_titlebar = !(hit->flags & WM_FLAG_NO_TITLEBAR) &&
                               (y >= hit->y && y < hit->y + TITLEBAR_H);
             if (in_titlebar) {
+                /* Check close button (X) */
+                int close_cx = hit->x + hit->w - BTN_CLOSE_OX;
+                int cy_btn   = hit->y + BTN_CY_OFS;
+                int dx = x - close_cx, dy = y - cy_btn;
+                if (dx*dx + dy*dy <= BTN_R * BTN_R) {
+                    wm_close(hit);
+                    return;
+                }
+                /* Check minimize button (_) */
+                int min_cx = hit->x + hit->w - BTN_MIN_OX;
+                dx = x - min_cx;
+                if (dx*dx + dy*dy <= BTN_R * BTN_R) {
+                    wm_minimize(hit);
+                    return;
+                }
+                /* Otherwise start drag */
                 g_drag_win    = hit;
                 hit->drag_active = 1;
                 hit->drag_ox  = x - hit->x;
@@ -281,3 +357,18 @@ void wm_handle_move(int x, int y, uint8_t buttons)
 
 /* ── Accessors ───────────────────────────────────────────────────────────── */
 int wm_window_count(void) { return g_win_count; }
+
+wm_window_t *wm_get_top(void) {
+    /* g_windows is ordered lowest-z first; topmost = highest index */
+    for (int i = g_win_count - 1; i >= 0; i--) {
+        if (g_windows[i] && g_windows[i]->visible && !g_windows[i]->minimized)
+            return g_windows[i];
+    }
+    return (void*)0;
+}
+
+wm_window_t **wm_get_all(int *count_out)
+{
+    if (count_out) *count_out = g_win_count;
+    return g_windows;
+}

@@ -24,9 +24,11 @@
 #pragma once
 #include <stdint.h>
 #include "../setup/setup_wizard.h"   /* wz_config_t */
+#include "ui_scale.h"
 
 /* ── Geometry ─────────────────────────────────────────────────────────────── */
-#define TASKBAR_H   48      /* height in pixels                               */
+/* 48px at 720p baseline — scales with screen height via ui_dp() */
+#define TASKBAR_H   ui_dp(48)
 
 /* ── Tray icon identifiers ───────────────────────────────────────────────── */
 typedef enum {

@@ -79,12 +79,14 @@ void kbd_irq_c(void) {
             return;
         }
 
-        /* Arrow keys — forward to ring buffer as raw scan codes */
+        /* Arrow keys + Windows key — forward to ring buffer as raw scan codes */
         if (!released) {
             if (key == 0x48) { kbd_push(0x48); return; } /* Up    */
             if (key == 0x50) { kbd_push(0x50); return; } /* Down  */
             if (key == 0x4B) { kbd_push(0x4B); return; } /* Left  */
             if (key == 0x4D) { kbd_push(0x4D); return; } /* Right */
+            if (key == 0x5B || key == 0x5C)              /* Win L/R */
+                { kbd_push(0xED); return; }
             /* Home / End / PgUp / PgDn / Insert — ignore */
         }
         return;
