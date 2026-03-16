@@ -8,7 +8,7 @@
  */
 
 #include "surface.h"
-#include "../../hal/serial.h"
+#include "platform/serial.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include <stdint.h>

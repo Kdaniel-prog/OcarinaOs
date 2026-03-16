@@ -28,10 +28,10 @@
 
 #include "compositor.h"
 #include "surface.h"
-#include "../../hal/fb.h"
-#include "../../hal/gfx.h"
-#include "../../hal/serial.h"
-#include "../../hal/virtio_gpu.h"
+#include "display/fb.h"
+#include "display/gfx.h"
+#include "platform/serial.h"
+#include "display/virtio_gpu.h"
 #include "../mm/pmm.h"
 #include "../mm/vmm.h"
 #include <stdint.h>

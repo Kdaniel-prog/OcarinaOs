@@ -17,16 +17,18 @@
 #include "desktop.h"
 #include "terminal.h"
 #include "apps.h"
-#include "../../hal/fb.h"
-#include "../../hal/gfx.h"
-#include "../../hal/serial.h"
-#include "../../hal/mouse.h"
-#include "../../hal/kbd.h"
+#include "partmgr.h"
+#include "display/fb.h"
+#include "display/gfx.h"
+#include "platform/serial.h"
+#include "input/mouse.h"
+#include "input/kbd.h"
 #include "../../kernel/wm/wm.h"
 #include "../../kernel/shell/kshell.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/gui/event.h"
 #include "../../kernel/gui/compositor.h"
+#include "../../kernel/gui/taskbar.h"
 #include <stdint.h>
 
 /* ── Palette ─────────────────────────────────────────────────────────────── */
@@ -45,12 +47,12 @@
 #define COL_CLOCK_FG     0x3A8ABB
 
 /* ── Taskbar geometry ────────────────────────────────────────────────────── */
-#define TASKBAR_H   28
+/* TASKBAR_H is defined in taskbar.h (48) — do not redefine here */
 #define BTN_W       88
 #define BTN_H       20
 #define BTN_PAD_Y    4
 #define BTN_GAP      4
-#define BTN_COUNT    5
+#define BTN_COUNT    6
 
 /* ── Screen size (cached at start) ──────────────────────────────────────── */
 static int g_sw = 0;
@@ -64,6 +66,7 @@ static btn_t g_btns[BTN_COUNT] = {
     { "Files",     0 },
     { "Editor",    0 },
     { "SysInfo",   0 },
+    { "Disk",      0 },
 };
 
 static int g_hovered_btn = -1;   /* which taskbar button the cursor is over */
@@ -205,6 +208,7 @@ static void handle_taskbar_click(int mx, int my) {
                 case 2: app_open_filemanager(); break;
                 case 3: app_open_texteditor();  break;
                 case 4: app_open_sysinfo();     break;
+                case 5: app_open_partmgr();     break;
             }
             return;
         }
@@ -274,13 +278,12 @@ static void desktop_event_loop(void) {
             kshell_feed((char)c);
         }
 
-        /* ── Clock: redraw once per second ── */
-        static uint64_t last_tick_sec = 0;
-        uint64_t cur_sec = tick_count / 100;
-        if (cur_sec != last_tick_sec) {
-            last_tick_sec = cur_sec;
-            draw_clock();
-        }
+        /* ── New taskbar tick: drives clock auto-advance + popup animations ── */
+        taskbar_tick();
+        taskbar_handle_mouse(mx, my, btn);
+
+        /* ── Compositor: blend dirty surfaces → framebuffer ── */
+        compositor_flush();
 
         /* ── Yield to other kernel threads / personalities ── */
         sched_yield();

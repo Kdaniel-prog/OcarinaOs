@@ -29,7 +29,7 @@
 #include "../mm/vmm.h"
 #include "../mm/pmm.h"
 #include "../mm/heap.h"
-#include "../../hal/serial.h"
+#include "platform/serial.h"
 #include <stdint.h>
 #include <stddef.h>
 

@@ -5,7 +5,8 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra \
            -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel \
-           -Ikernel -Ihal -Iinclude
+           -Ikernel -Ihal -Ihal/cpu -Ihal/display -Ihal/input -Ihal/audio -Ihal/net -Ihal/storage -Ihal/platform \
+           -Iinclude
 
 LD      := x86_64-linux-gnu-ld
 LDFLAGS := -T kernel/linker.ld -nostdlib -static
@@ -16,25 +17,26 @@ NASMFLAGS := -f elf64
 # ── Kernel sources ────────────────────────────────────────────────────────────
 
 C_SRCS  := kernel/core/main.c \
-            hal/serial.c \
-            hal/fb.c \
-            hal/gfx.c \
-            hal/bga.c \
-            hal/virtio_gpu.c \
-            hal/psf.c \
-            hal/font_atlas.c \
-            hal/kbd.c \
-            hal/kbd_layout.c \
-            hal/mouse.c \
-            hal/firmware.c \
-            hal/limine_requests.c \
-            hal/idt.c \
-            hal/pit.c \
-            hal/gdt.c \
-            hal/wifi.c \
-            hal/bluetooth.c \
-            hal/lan.c \
-            hal/sound.c \
+            hal/platform/serial.c \
+            hal/display/fb.c \
+            hal/display/gfx.c \
+            hal/display/bga.c \
+            hal/display/virtio_gpu.c \
+            hal/display/psf.c \
+            hal/display/font_atlas.c \
+            hal/input/kbd.c \
+            hal/input/kbd_layout.c \
+            hal/input/mouse.c \
+            hal/platform/firmware.c \
+            hal/platform/limine_requests.c \
+            hal/cpu/idt.c \
+            hal/platform/pit.c \
+            hal/cpu/gdt.c \
+            hal/net/wifi.c \
+            hal/net/bluetooth.c \
+            hal/net/lan.c \
+            hal/audio/sound.c \
+            hal/storage/ata.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
             kernel/sched/sched.c \
@@ -64,6 +66,7 @@ C_SRCS  := kernel/core/main.c \
             kernel/desktop/terminal.c \
             kernel/desktop/desktop.c \
             kernel/desktop/apps.c \
+            kernel/desktop/partmgr.c \
             kernel/gui/event.c \
             kernel/gui/canvas.c \
             kernel/gui/surface.c \
@@ -73,11 +76,12 @@ C_SRCS  := kernel/core/main.c \
             kernel/gui/label.c \
             kernel/gui/textbox.c \
             kernel/setup/setup_wizard.c \
-            kernel/gui/taskbar.c
+            kernel/gui/taskbar.c \
+            kernel/i18n/locale.c
 
 ASM_SRCS := kernel/sched/context_switch.asm \
-            hal/irq.asm \
-            hal/syscall.asm
+            hal/cpu/irq.asm \
+            hal/cpu/syscall.asm
 
 C_OBJS   := $(C_SRCS:.c=.o)
 ASM_OBJS := $(ASM_SRCS:.asm=.o)

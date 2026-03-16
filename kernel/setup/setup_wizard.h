@@ -24,13 +24,18 @@
 /* Persistent configuration written by the wizard */
 typedef struct {
     char username[64];
+    char language[16];      /* "en" | "hu" | "de" | "fr"       */
     char kbd_layout[8];     /* "us" | "hu" | "de" | "fr"       */
     int  year, month, day;
     int  hour, minute;
     int  sound_vol;         /* 0-100                            */
     int  sound_mute;
     int  sound_skip;
-    int  completed;         /* 1 after wizard finishes          */
+    int      disk_idx;          /* disk selected for install (-1 = none)      */
+    int      part_idx;          /* partition selected for install (-1 = none) */
+    unsigned part_lba;          /* first LBA of chosen partition (0 = none)   */
+    int      format_disk;       /* 1 = format disk on install                 */
+    int      completed;         /* 1 after wizard finishes          */
 } wz_config_t;
 
 extern wz_config_t g_wz_config;

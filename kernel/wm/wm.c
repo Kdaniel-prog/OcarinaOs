@@ -9,8 +9,8 @@
 #include "wm.h"
 #include "../gui/surface.h"
 #include "../gui/compositor.h"
-#include "../../hal/fb.h"
-#include "../../hal/serial.h"
+#include "display/fb.h"
+#include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -70,6 +70,8 @@ wm_window_t *wm_open(const char *title,
     win->flags     = flags;
     win->next      = NULL;
     win->userdata  = NULL;
+    win->on_click  = NULL;
+    win->on_hover  = NULL;
     win->title_fg  = 0xFFFFFFFF;
     win->title_bg  = 0xFF1A1A2E;
 
@@ -232,6 +234,9 @@ void wm_handle_mouse(int x, int y, int buttons)
                 hit->drag_active = 1;
                 hit->drag_ox  = x - hit->x;
                 hit->drag_oy  = y - hit->y;
+            } else if (hit->on_click) {
+                /* Route body click to the window's callback */
+                hit->on_click(hit->userdata, x, y, 1);
             }
         }
     }
@@ -249,6 +254,12 @@ void wm_handle_mouse(int x, int y, int buttons)
         int new_x = x - g_drag_win->drag_ox;
         int new_y = y - g_drag_win->drag_oy;
         wm_move(g_drag_win, new_x, new_y);
+    }
+
+    /* Hover — notify top window under cursor */
+    if (!pressed) {
+        wm_window_t *top = wm_hit(x, y);
+        if (top && top->on_hover) top->on_hover(top->userdata, x, y);
     }
 }
 

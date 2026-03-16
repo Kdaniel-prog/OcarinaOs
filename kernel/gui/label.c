@@ -7,8 +7,8 @@
  *  - base.on_draw replaces base.draw
  */
 #include "label.h"
-#include "../../hal/fb.h"
-#include "../../hal/gfx.h"
+#include "display/fb.h"
+#include "display/gfx.h"
 
 static int lbl_slen(const char *s) { int n=0; while(s[n]) n++; return n; }
 static void lbl_strcpy(char *d, const char *s, int max) {

@@ -1,8 +1,8 @@
 /* kernel/sched/sched.c — round-robin scheduler (process lifecycle in process.c) */
 #include "sched.h"
-#include "../../hal/serial.h"
-#include "../../hal/per_cpu.h"
-#include "../../hal/gdt.h"
+#include "platform/serial.h"
+#include "cpu/per_cpu.h"
+#include "cpu/gdt.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include <stddef.h>

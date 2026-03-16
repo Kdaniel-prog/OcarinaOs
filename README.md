@@ -22,18 +22,25 @@ Common Kernel Core
   └── IPC Bridge          (POSIX fd ↔ NT HANDLE, shared vnode file objects)
 
 HAL – Hardware Abstraction Layer
-  ├── x86_64, UEFI/Limine, GDT, IDT, PIC, PIT (100 Hz), PS/2 kbd + mouse
-  ├── 32 bpp linear framebuffer, 8×8 bitmap font, scroll, colour
-  ├── Keyboard layout system (US/HU/DE/FR, AltGr, runtime switching)
-  └── EFI Runtime Services (firmware setup entry, ACPI shutdown)
+  ├── cpu/      – x86_64 GDT/TSS, IDT, PIC, IRQ stubs, SYSCALL entry
+  ├── display/  – 32 bpp framebuffer, 2D primitives, BGA 1280×720, VirtIO-GPU, PSF2 font, font atlas
+  ├── input/    – PS/2 keyboard (US/HU/DE/FR layouts, AltGr), PS/2 mouse
+  ├── platform/ – serial COM1, PIT 100 Hz, Limine requests, EFI firmware entry
+  ├── net/      – Wi-Fi, Bluetooth, LAN stubs
+  ├── audio/    – Sound device stub
+  └── storage/  – ATA PIO read/write driver
 
 Desktop Environment
-  ├── Boot splash      – graphical panel, dot grid, animated progress bar, F2 → BIOS
-  ├── OOBE Wizard      – first-run setup: username, keyboard layout, date/time (5 pages)
-  ├── Desktop          – dark background, dot grid, bottom taskbar with app buttons
-  ├── Window Manager   – 16 windows, z-stack w/ sync, minimize/maximize/drag/close
-  ├── GUI widgets      – canvas, compositor, button, label, textbox (kernel/gui/)
-  └── Built-in apps    – Terminal (info), File Manager, Text Editor, System Info
+  ├── Boot splash     – graphical panel, animated progress bar, F2/DEL → BIOS (loading screen only)
+  ├── OOBE Wizard     – 8-page first-run setup: language, account, keyboard, date/time, sound, disk
+  ├── i18n System     – 15 OS display languages (EN/HU/DE/FR/ES/IT/PT/PL/NL/SV/CS/RO/TR/FI/NO)
+  ├── Settings save   – wizard config persisted to chosen partition (ATA write); restored on next boot
+  ├── Desktop         – dark background, dot grid, bottom taskbar with app buttons
+  ├── System Tray     – Wi-Fi, Bluetooth, LAN, volume, mic, keyboard layout manager, clock
+  ├── Kbd layout mgr  – add / remove / set-default layouts from tray popup (up to 4 active)
+  ├── Window Manager  – 16 windows, z-stack, minimize/maximize/drag/close
+  ├── GUI widgets     – canvas, compositor, button, label, textbox (kernel/gui/)
+  └── Built-in apps   – Terminal, File Manager, Text Editor, System Info
 ```
 
 ---
@@ -52,51 +59,21 @@ Desktop Environment
 | 8 | **PS/2 mouse + 2D gfx** | IRQ12 driver, software arrow cursor, gfx primitives (rect/line/ellipse) | ✅ Done |
 | 9 | **Heap + Window Manager** | 2 MB first-fit heap, WM with 16 windows, title bar, `on_draw` callback | ✅ Done |
 | 10 | **Window dragging** | Mouse move handler, drag by title bar, boundary clamping | ✅ Done |
-| 11 | **Desktop environment** | Boot splash (F2→BIOS), dark desktop, taskbar, terminal window | ✅ Done |
+| 11 | **Desktop environment** | Boot splash (F2→BIOS loading-screen only), dark desktop, taskbar, terminal window | ✅ Done |
 | 12 | **App launcher / taskbar** | 4 built-in apps, clickable taskbar, `on_draw` app callbacks | ✅ Done |
 | 13 | **Keyboard layout system** | US/HU/DE/FR layouts, AltGr, runtime `setlang`, global F2 IRQ callback | ✅ Done |
 | 14 | **Compositor / Z-ordering** | z_stack[], minimize/maximize/restore, z_sync_fields(), wm_raise/lower | ✅ Done |
-| 15 | **OOBE Setup Wizard** | 5-page first-run wizard: username, kbd layout, date/time; modern panel UI | ✅ Done |
-| 16 | **Interactive windows** | Keyboard routing to focused window, interactive Terminal app, taskbar clock | ⏳ Next |
-| 17 | **File Explorer + Context menu** | Directory navigation, search bar, right-click context menu | 🔲 Planned |
-| 18 | **Settings + Wallpaper** | Settings app (display/user/layout), solid/gradient wallpaper selector | 🔲 Planned |
-| 19 | **Working Text Editor** | Keyboard input in editor window, cursor, line editing, save to ramfs | 🔲 Planned |
-| 20 | **RTC + Window resize** | x86 CMOS RTC driver, drag-to-resize windows, scrollbar widget | 🔲 Planned |
-| 21 | **App Launcher + Notifications** | Spotlight-style run dialog, toast notification overlay | 🔲 Planned |
-| 22 | **Storage driver** | ATA/AHCI PIO driver, FAT32 read, persistent files survive reboot | 🔲 Planned |
-| 23 | **Network stack** | virtio-net or e1000, TCP/IP, HTTP | 🔲 Planned |
-| 24 | **Full POSIX / glibc** | Dynamic linking, more syscalls, shared libraries | 🔲 Planned |
-
----
-
-## Desktop Roadmap — What Is Missing
-
-The kernel and personality layers are complete. The current focus is the **desktop experience**.
-
-### Critical (blocks interactivity)
-| Feature | Blocker | Files to touch |
-|---------|---------|----------------|
-| Keyboard → focused window routing | All kbd goes to kshell; app windows receive nothing | `desktop.c`, `wm.h/c` |
-| Interactive Terminal window | Needs kbd routing + per-window kshell state | `apps.c`, new `terminal_app.c` |
-| Taskbar clock | `tick_count` available, just needs draw call | `desktop.c` |
-
-### High Priority (modern desktop feel)
-| Feature | Notes |
-|---------|-------|
-| File Explorer navigation | Enter directories, Up button, path breadcrumb |
-| File search | Recursive ramfs search by name |
-| Right-click context menu | Overlay panel, dismiss on click outside |
-| Wallpaper system | Solid colour picker or gradient engine |
-| Settings app | User info, keyboard layout, display brightness |
-
-### Infrastructure
-| Feature | Notes |
-|---------|-------|
-| RTC driver | CMOS I/O ports 0x70/0x71, read hour/min/sec/date |
-| Window resize | Drag bottom-right corner, clamp minimum size |
-| Scrollbar widget | Needed for File Explorer and Text Editor |
-| Working Text Editor | Keyboard input in window, line buffer, save |
-| Notification toasts | Small overlay in bottom-right, auto-dismiss |
+| 15 | **OOBE Setup Wizard** | 8-page first-run wizard: language, username, kbd layout, date/time, sound, disk setup | ✅ Done |
+| 16 | **i18n + Settings persistence** | 15 OS display languages; ATA write; config saved to partition; wizard skipped on next boot | ✅ Done |
+| 17 | **Taskbar keyboard manager** | Tray popup: add/remove/set-default layouts (up to 4); state persisted across reboots | ✅ Done |
+| 18 | **Interactive windows** | Keyboard routing to focused window, interactive Terminal app, taskbar clock | ⏳ Next |
+| 19 | **File Explorer + Context menu** | Directory navigation, search bar, right-click context menu | 🔲 Planned |
+| 20 | **Settings app + Wallpaper** | Settings window (display/user/layout), solid/gradient wallpaper selector | 🔲 Planned |
+| 21 | **Working Text Editor** | Keyboard input in editor window, cursor, line editing, save to ramfs | 🔲 Planned |
+| 22 | **RTC + Window resize** | x86 CMOS RTC driver, drag-to-resize windows, scrollbar widget | 🔲 Planned |
+| 23 | **App Launcher + Notifications** | Spotlight-style run dialog, toast notification overlay | 🔲 Planned |
+| 24 | **Network stack** | virtio-net or e1000, TCP/IP, HTTP | 🔲 Planned |
+| 25 | **Full POSIX / glibc** | Dynamic linking, more syscalls, shared libraries | 🔲 Planned |
 
 ---
 
@@ -105,16 +82,18 @@ The kernel and personality layers are complete. The current focus is the **deskt
 ### Boot & HAL
 - **Limine bootloader** — UEFI + BIOS dual boot, loads kernel ELF + userspace modules
 - **Serial (COM1)** — all kernel messages; mirrored to terminal window in desktop mode
-- **PMM** — bitmap allocator over Limine memory map
+- **PMM** — bitmap allocator over Limine memory map + `pmm_alloc_contiguous(n)` for DMA
 - **VMM** — 4-level x86_64 paging, kernel higher-half, HHDM, per-process pagemaps
 - **GDT** — ring-0 + ring-3 segments, 64-bit TSS, `swapgs` kernel stack switch
 - **IDT** — 256 entries, PIC remapped (IRQ0→32, IRQ1→33, IRQ12→44), raw NASM iretq handlers
 - **PIT** — 100 Hz timer via IRQ0
 - **PS/2 keyboard** — IRQ1, scancode set 1, ring buffer, AltGr tracking, F1–F12 codes
 - **Keyboard layouts** — US QWERTY, HU 101, DE QWERTZ, FR AZERTY; runtime switching
-- **F2 → BIOS** — global IRQ callback; works from splash, wizard, desktop, shell
+- **F2/DEL → BIOS** — triggers only during the boot loading screen (disabled in wizard + desktop)
 - **PS/2 mouse** — IRQ12, 3-byte packets, Y-inversion, absolute position
-- **Framebuffer** — Limine 32 bpp, 8×8 bitmap font, color, scroll, silent/hook mode
+- **ATA PIO driver** — read + write, used for config persistence
+- **BGA driver** — 1280×720×32bpp via Bochs VBE I/O (QEMU `-vga std`)
+- **VirtIO-GPU driver** — RESOURCE_CREATE_2D, ATTACH_BACKING, TRANSFER, FLUSH (UEFI mode)
 - **EFI firmware entry** — `OsIndications` variable → warm reset to BIOS UI
 - **ACPI shutdown** — port 0x604 fallback
 
@@ -126,6 +105,7 @@ The kernel and personality layers are complete. The current focus is the **deskt
 - **devfs** — `/dev/null`, `/dev/zero`, `/dev/serial`
 - **procfs** — `/proc/version`, `/proc/self/status`
 - **IPC bridge** — `ipc_fd_to_handle` / `ipc_handle_to_fd`, vnode-backed file objects
+- **i18n locale** — `loc(str_id)` returns current-language string; 15 languages, fallback to EN
 
 ### Personalities
 - **Linux** — ELF64 loader, ~35 syscalls, `hello` binary runs
@@ -133,17 +113,24 @@ The kernel and personality layers are complete. The current focus is the **deskt
 - **macOS** — Mach-O loader, BSD+Mach syscalls, `mactest` runs
 
 ### Graphics & Desktop
-- **gfx layer** — rect, line, ellipse, pixel primitives; all clipped
+- **gfx layer** — rect, line, ellipse, rounded-rect, gradient, pixel primitives; all clipped
+- **PSF2 font** — Terminus 8×16 rendered via `hal/display/psf.c` at scales 1/2/3
+- **Font atlas** — pre-baked glyph atlas (`hal/display/font_atlas.c`) for UI text
 - **Software cursor** — 12×19 px arrow, saves/restores background
 - **Window Manager** — 16 windows, z_stack[], z_sync_fields(), minimize/maximize/drag/close
-- **Boot splash** — animated progress bar, PCI scan, F2 → BIOS at any time
-- **OOBE Wizard** — 5-page setup (welcome → username → kbd layout → date/time → done)
-- **Desktop** — dark bg, dot grid, watermark, 28 px taskbar, 5 app buttons
-- **Terminal window** — 70×32 char grid, per-char colour, scroll, `on_draw` repaint
+- **Boot splash** — animated progress bar, F2/DEL → BIOS during loading screen only
+- **OOBE Wizard** — 8-page setup: Welcome → Language → Account → Keyboard → Date/Time → Sound → Disk Setup → Done
+- **Language page** — 15 OS display languages in a 3-column grid; updates all subsequent pages instantly
+- **Disk Setup page** — lists ATA drives + partitions; user picks install target
+- **Settings save** — `ocarina_cfg_t` (512-byte packed struct) written to `part_lba+1` via ATA write
+- **Boot restore** — scans MBR partition tables on boot; if valid config found, restores settings and skips wizard
+- **Desktop** — dark bg, dot grid, watermark, 48 px taskbar, app buttons
+- **System tray** — Wi-Fi, Bluetooth, LAN, volume, mic, notification bell, keyboard layout badge, clock
+- **Keyboard tray popup** — shows active layouts; star = set default, × = remove, "+ Add Language" → sub-panel
 - **kshell** — state-machine shell, routed via `fb_char_hook` to terminal widget
 - **GUI widgets** — canvas, compositor, button (hover/press), label, textbox (placeholder, cursor)
 
-### Built-in Applications (static display only — no keyboard input yet)
+### Built-in Applications (static display — keyboard input coming in next phase)
 - **Terminal info** — uptime, heap, thread list with personality labels
 - **File Manager** — lists `/` ramfs, directory/file indicators, selection highlight
 - **Text Editor** — loads ramfs files, line-numbered read-only view
@@ -155,42 +142,46 @@ The kernel and personality layers are complete. The current focus is the **deskt
 
 ```
 OcarinaOs/
-├── boot/                        – Limine config
-├── hal/                         – Hardware Abstraction Layer
-│   ├── serial.c/h               – COM1 debug
-│   ├── fb.c/h                   – 32bpp framebuffer + silent/hook APIs
-│   ├── gfx.c/h                  – 2D primitives + software cursor
-│   ├── kbd.c/h                  – PS/2 keyboard, AltGr, F2 callback
-│   ├── kbd_layout.c/h           – Layout tables (US/HU/DE/FR)
-│   ├── mouse.c/h                – PS/2 mouse, callbacks
-│   ├── firmware.c/h             – EFI setup entry + ACPI shutdown
-│   ├── idt.c/h                  – IDT + PIC remap
-│   ├── irq.asm                  – Raw NASM IRQ handlers
-│   ├── pit.c/h                  – PIT 100 Hz
-│   ├── gdt.c/h                  – GDT ring-3 + TSS
-│   ├── syscall.asm              – SYSCALL stub + IRETQ ring-3 entry
-│   └── limine_requests.c/h      – Limine protocol (memmap/HHDM/fb/EFI)
+├── boot/                          – Limine config
+├── hal/
+│   ├── cpu/                       – GDT, IDT, per_cpu, irq.asm, syscall.asm
+│   ├── display/                   – fb, gfx, bga, virtio_gpu, psf, font_atlas, font_data
+│   ├── input/                     – kbd, kbd_layout, mouse
+│   ├── audio/                     – sound
+│   ├── net/                       – wifi, bluetooth, lan
+│   ├── storage/                   – ata (PIO read/write)
+│   └── platform/                  – serial, pit, firmware, limine_requests, limine.h
+├── include/
+│   ├── assets/
+│   │   ├── fonts/                 – font14.h, font22.h (baked glyph data)
+│   │   ├── icons/                 – tray_icons.h (20×20 icon masks)
+│   │   └── images/                – logo_data.h, title_text.h, loading_text.h
+│   └── ocarina_cfg.h              – On-disk config struct (512 bytes, magic + checksum)
 ├── kernel/
-│   ├── core/main.c              – kmain: init sequence
-│   ├── mm/                      – PMM, VMM, heap
-│   ├── sched/                   – Scheduler, process/thread, context switch
-│   ├── linux/                   – Linux personality (ELF + syscalls)
-│   ├── windows/                 – Windows personality (PE64 + NT syscalls)
-│   ├── macos/                   – macOS personality (Mach-O + BSD/Mach)
-│   ├── vfs/                     – VFS core + ramfs + devfs + procfs
-│   ├── ipc/                     – fd ↔ HANDLE IPC bridge
-│   ├── wm/wm.c/h                – Window manager (z-stack, minimize/maximize/drag)
-│   ├── gui/                     – Widget toolkit: canvas, compositor, button, label, textbox
-│   ├── shell/kshell.c/h         – Interactive ring-0 kernel shell
-│   ├── boot/boot_flow.c/h       – Splash + PCI scan + wizard launch + desktop launch
-│   ├── setup/setup_wizard.c/h   – First-run OOBE wizard (5 pages, mouse+kbd)
+│   ├── core/main.c                – kmain: full init sequence
+│   ├── mm/                        – PMM, VMM, heap
+│   ├── sched/                     – Scheduler, process/thread, context_switch.asm
+│   ├── linux/                     – Linux personality (ELF loader + syscalls)
+│   ├── windows/                   – Windows personality (PE64 loader + NT syscalls)
+│   ├── macos/                     – macOS personality (Mach-O loader + BSD/Mach)
+│   ├── vfs/                       – VFS core + ramfs + devfs + procfs
+│   ├── ipc/                       – fd ↔ HANDLE IPC bridge
+│   ├── security/                  – capability + permission stubs
+│   ├── clipboard/                 – kernel clipboard
+│   ├── i18n/                      – locale system: 15 languages, loc(str_id) API
+│   ├── wm/wm.c/h                  – Window manager (z-stack, drag, min/max)
+│   ├── gui/                       – surface, compositor, canvas, widget, button, label, textbox, taskbar
+│   ├── shell/kshell.c/h           – Interactive ring-0 kernel shell
+│   ├── boot/boot_flow.c/h         – Splash → wizard (or config restore) → desktop
+│   ├── setup/setup_wizard.c/h     – 8-page OOBE wizard + ATA config save
 │   └── desktop/
-│       ├── desktop.c/h          – Desktop bg + taskbar + event loop
-│       ├── terminal.c/h         – Terminal widget (70×32, scroll, on_draw)
-│       └── apps.c/h             – Built-in apps: Terminal, FM, Editor, SysInfo
-├── userspace/                   – Test binaries (ELF / PE64 / Mach-O)
-├── tools/limine/                – Limine bootloader binaries
-├── kernel/linker.ld             – Higher-half linker script (-2 GB)
+│       ├── desktop.c/h            – Desktop bg + taskbar event loop
+│       ├── terminal.c/h           – Terminal widget (70×32, scroll)
+│       ├── apps.c/h               – Built-in apps: Terminal, FM, Editor, SysInfo
+│       └── partmgr.c/h            – Partition manager (Disk Setup wizard page)
+├── userspace/                     – Test binaries (ELF / PE64 / Mach-O flat-bin)
+├── tools/limine/                  – Limine bootloader binaries
+├── kernel/linker.ld               – Higher-half linker script (-2 GB)
 └── Makefile
 ```
 
@@ -209,11 +200,22 @@ cd /mnt/b/codes/OcarinaOs
 make clean && make && make iso
 ```
 
-**Run in QEMU (PowerShell):**
+**Run — BIOS mode (BGA 1280×720):**
+```bash
+make run
+```
+
+**Run — UEFI mode with VirtIO-GPU:**
+```bash
+sudo apt install ovmf
+make run-uefi
+```
+
+**Run from PowerShell:**
 ```powershell
 & "C:\Program Files\qemu\qemu-system-x86_64.exe" `
     -cdrom "b:\codes\OcarinaOs\ocarina.iso" `
-    -m 256M -serial stdio -no-reboot -no-shutdown
+    -m 256M -vga std -serial stdio -no-reboot -no-shutdown
 ```
 
 ---
@@ -224,17 +226,55 @@ make clean && make && make iso
 Power on
   └── Limine BIOS/UEFI
         └── kmain()
-              ├── fb silent, kbd/mouse/heap/wm/sched/VFS init
-              ├── kbd_f2_callback = firmware_enter_setup  (F2 active globally)
-              ├── Linux + Windows + macOS threads queued
-              └── boot_flow thread
-                    ├── Draw splash + PCI scan + progress bar
-                    ├── setup_wizard_run()    ← first-run OOBE (5 pages)
+              ├── HAL init: fb, gfx, kbd, mouse, serial, idt, gdt, pit, ata
+              ├── Heap, VMM, scheduler, VFS, WM, taskbar init
+              ├── Linux + Windows + macOS personality threads queued
+              └── boot_flow_run()
+                    ├── Draw splash + PCI scan + animated progress bar
+                    ├── 5-second BIOS countdown modal (F2/DEL active HERE only)
+                    ├── kbd_f2_callback = NULL  ← F2/DEL disabled from this point
+                    ├── Scan ATA drives for saved ocarina_cfg_t
+                    │     ├── Found  → restore settings, skip wizard → desktop_start()
+                    │     └── Not found → setup_wizard_run()
+                    │                       └── 8 pages (Language→Account→Kbd→
+                    │                           DateTime→Sound→DiskSetup→Done)
+                    │                           On Done: ATA write config to partition
                     └── desktop_start()
-                          ├── Desktop bg + taskbar
+                          ├── Desktop bg + taskbar + system tray
                           ├── wm_open("Terminal") + kshell_init()
                           └── Event loop: mouse → WM → taskbar → kbd → kshell
 ```
+
+---
+
+## OS Languages (i18n)
+
+The OS display language is independent of the keyboard hardware layout.
+Terminal commands and shell output are always in English.
+
+| Code | Language | Code | Language |
+|------|----------|------|----------|
+| `en` | English  | `nl` | Dutch    |
+| `hu` | Hungarian | `sv` | Swedish  |
+| `de` | German   | `cs` | Czech    |
+| `fr` | French   | `ro` | Romanian |
+| `es` | Spanish  | `tr` | Turkish  |
+| `it` | Italian  | `fi` | Finnish  |
+| `pt` | Portuguese | `no` | Norwegian |
+| `pl` | Polish   |      |          |
+
+---
+
+## Keyboard Layouts
+
+| ID | Name | Notes |
+|----|------|-------|
+| `us` | US QWERTY | Default |
+| `hu` | HU 101 | QWERTZ, ő ű á é í ó ö ü, AltGr symbols |
+| `de` | DE QWERTZ | QWERTZ, ä ö ü ß, AltGr: @ € { } |
+| `fr` | FR AZERTY | AZERTY, accented row, AltGr symbols |
+
+Up to 4 layouts can be active simultaneously. Switch via the taskbar tray icon or `setlang <id>` in the shell. F2/DEL only enters firmware setup during the loading screen.
 
 ---
 
@@ -257,19 +297,6 @@ Power on
 | `bios` | Reboot to firmware setup |
 | `shutdown` | Power off |
 | `reboot` | Warm reboot |
-
----
-
-## Keyboard Layouts
-
-| ID | Name | Notes |
-|----|------|-------|
-| `us` | US QWERTY | Default |
-| `hu` | HU 101 | QWERTZ, ő ű á é í ó ö ü, AltGr symbols |
-| `de` | DE QWERTZ | QWERTZ, ä ö ü ß, AltGr: @ € { } |
-| `fr` | FR AZERTY | AZERTY, accented row, AltGr symbols |
-
-Switch with `setlang hu`. F2 always enters firmware setup.
 
 ---
 

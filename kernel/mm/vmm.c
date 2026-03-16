@@ -1,6 +1,6 @@
 #include "vmm.h"
 #include "pmm.h"
-#include "../../hal/serial.h"
+#include "platform/serial.h"
 #include <stddef.h>
 #include <stdint.h>
 

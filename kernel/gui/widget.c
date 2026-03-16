@@ -9,7 +9,7 @@
 #include "widget.h"
 #include "compositor.h"
 #include "../../kernel/mm/heap.h"
-#include "../../hal/serial.h"
+#include "platform/serial.h"
 #include <stddef.h>
 
 widget_t *widget_create(widget_type_t type,

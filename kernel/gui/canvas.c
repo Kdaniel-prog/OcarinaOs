@@ -5,7 +5,7 @@
  * The compositor blits it to the framebuffer.
  */
 #include "canvas.h"
-#include "../../hal/fb.h"        /* fb_draw_char_at, fb_get_font_bitmap     */
+#include "display/fb.h"        /* fb_draw_char_at, fb_get_font_bitmap     */
 #include "../../kernel/mm/heap.h"
 
 /* ── Lifetime ────────────────────────────────────────────────────────────── */

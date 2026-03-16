@@ -49,6 +49,10 @@ typedef struct wm_window {
     struct wm_window *next;
 
     void *userdata;
+
+    /* Optional per-window event callbacks (NULL = unused) */
+    void (*on_click)(void *userdata, int x, int y, int btn);
+    void (*on_hover)(void *userdata, int x, int y);
 } wm_window_t;
 
 /* ── Init ────────────────────────────────────────────────────────────────── */

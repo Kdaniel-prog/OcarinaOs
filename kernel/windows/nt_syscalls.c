@@ -1,6 +1,6 @@
 #include "nt_syscall.h"
 #include "handle.h"
-#include "../../hal/serial.h"
+#include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/sched/process.h"
 #include "../../kernel/vfs/vfs.h"

@@ -1,5 +1,5 @@
 #include "mach_syscall.h"
-#include "serial.h"
+#include "platform/serial.h"
 #include "sched/sched.h"
 #include "sched/process.h"
 #include <stdint.h>

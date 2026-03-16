@@ -12,8 +12,8 @@
  * from widget.h.  Mouse click focus uses WIDGET_EVT_CLICK with ex/ey.
  */
 #include "textbox.h"
-#include "../../hal/fb.h"
-#include "../../hal/gfx.h"
+#include "display/fb.h"
+#include "display/gfx.h"
 #include <stdint.h>
 
 static int tb_slen(const char *s) { int n=0; while(s[n]) n++; return n; }

@@ -1,5 +1,5 @@
 #include "heap.h"
-#include "../../hal/serial.h"
+#include "platform/serial.h"
 
 /* ── Simple first-fit free-list heap ──────────────────────────────────────
  * 2 MB static array in BSS; no page mapping needed.

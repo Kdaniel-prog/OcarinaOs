@@ -1,8 +1,8 @@
 #include "perm.h"
 #include "caps.h"
-#include "../../hal/fb.h"
-#include "../../hal/serial.h"
-#include "../../hal/kbd.h"
+#include "display/fb.h"
+#include "platform/serial.h"
+#include "input/kbd.h"
 #include "../sched/process.h"
 
 void perm_init(void) {

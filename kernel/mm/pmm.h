@@ -10,7 +10,7 @@
  * and struct limine_memmap_entry.
  * Path is relative to kernel/mm/ where this header lives.
  */
-#include "../../hal/limine_requests.h"
+#include "platform/limine_requests.h"
 
 /* Initialise the bitmap PMM from the Limine memory map.
  * hhdm_offset: the HHDM base virtual address (phys + hhdm_offset = virt).

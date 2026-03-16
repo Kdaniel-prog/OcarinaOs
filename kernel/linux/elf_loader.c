@@ -2,7 +2,7 @@
 #include "elf.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
-#include "../../hal/serial.h"
+#include "platform/serial.h"
 #include <stdint.h>
 #include <stddef.h>
 

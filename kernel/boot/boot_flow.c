@@ -14,21 +14,26 @@
 
 #include "boot_flow.h"
 #include "version.h"
-#include "../../hal/fb.h"
-#include "../../hal/font_atlas.h"
-#include "../../hal/gfx.h"
-#include "../../hal/serial.h"
-#include "../../hal/kbd.h"
-#include "../../hal/mouse.h"
-#include "../../hal/firmware.h"
+#include "display/fb.h"
+#include "display/font_atlas.h"
+#include "display/gfx.h"
+#include "platform/serial.h"
+#include "input/kbd.h"
+#include "input/mouse.h"
+#include "platform/firmware.h"
+#include "storage/ata.h"
+#include "input/kbd_layout.h"
 #include "../../kernel/desktop/desktop.h"
 #include "../../kernel/setup/setup_wizard.h"
+#include "../../kernel/gui/taskbar.h"
+#include "../../kernel/i18n/locale.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/sched/sched.h"
-#include "assets/logo_data.h"
-#include "assets/title_text.h"
+#include "../../include/ocarina_cfg.h"
+#include "assets/images/logo_data.h"
+#include "assets/images/title_text.h"
 #include <stdint.h>
 
 extern volatile uint64_t tick_count;
@@ -204,9 +209,10 @@ static void draw_progress_bar(int pct){
     int ix=g_bar_x+1,iy=g_bar_y+1,ih=g_bar_h-2;
     for(int i=0;i<iw;i++)
         gfx_fill_rect(ix+i,iy,1,ih,lerp_col(COL_BAR_LO,COL_BAR_HI,i,iw-1));
-    for(int i=0;i<iw;i++)
-        ((uint32_t*)(fb_get_base()+(uint64_t)iy*fb_get_pitch()))[ix+i]=
-            lerp_col(COL_BAR_LO,COL_BAR_SHINE,i,iw-1);
+    if(fb_get_base())
+        for(int i=0;i<iw;i++)
+            ((uint32_t*)(fb_get_base()+(uint64_t)iy*fb_get_pitch()))[ix+i]=
+                lerp_col(COL_BAR_LO,COL_BAR_SHINE,i,iw-1);
     if(iw>0) gfx_fill_rect(ix+iw-1,iy,1,ih,COL_BAR_HI);
 }
 
@@ -446,7 +452,81 @@ void boot_flow_run(void){
     /* BIOS modal — 5 s real countdown, then auto-launch */
     bios_wait_countdown(5);
 
-    serial_puts("[Boot] Splash done. Starting setup wizard.\n");
+    /* F2/DEL only valid during the loading screen — disable from here on */
+    kbd_f2_callback = (void*)0;
+
+    /* ── Try to restore saved config from any ATA partition ────────────── */
+    {
+        static uint8_t sec[512];
+        static ocarina_cfg_t *cfg = (ocarina_cfg_t *)sec;
+        int found = 0;
+
+        /* Scan both drives, parse MBR partition tables */
+        for(int d = 0; d < ata_disk_count() && !found; d++){
+            /* Read MBR */
+            if(ata_read(d, 0, 1, sec) != 0) continue;
+            /* Check MBR signature */
+            if(sec[510] != 0x55 || sec[511] != 0xAA) continue;
+
+            /* Parse up to 4 MBR primary partitions */
+            for(int p = 0; p < 4 && !found; p++){
+                uint8_t *pe = sec + 446 + p * 16;
+                if(pe[4] == 0) continue;  /* empty slot */
+                uint32_t lba_start = (uint32_t)pe[8]
+                                   | ((uint32_t)pe[9]  << 8)
+                                   | ((uint32_t)pe[10] << 16)
+                                   | ((uint32_t)pe[11] << 24);
+                if(lba_start == 0) continue;
+
+                /* Try reading config sector from this partition */
+                uint32_t cfg_lba = lba_start + OCARINA_CFG_LBA_OFFSET;
+                if(ata_read(d, cfg_lba, 1, sec) != 0) continue;
+                if(!ocarina_cfg_valid(cfg)) continue;
+
+                /* Valid config found — restore settings */
+                serial_puts("[Boot] Saved config found — restoring settings.\n");
+
+                /* Locale */
+                locale_set_code(cfg->language);
+                kbd_set_layout(cfg->kbd_layout);
+
+                /* Taskbar keyboard layouts */
+                int ka[4]; int kn; int kd;
+                for(int i=0;i<4;i++) ka[i]=(int)cfg->kb_active[i];
+                kn=(int)cfg->kb_nactive; kd=(int)cfg->kb_default;
+                taskbar_set_kbd_layouts(ka, kn, kd);
+
+                /* Populate wz_config so desktop can use username, etc. */
+                g_wz_config.completed = 1;
+                g_wz_config.disk_idx  = (int)cfg->disk_idx;
+                g_wz_config.part_idx  = (int)cfg->part_idx;
+                g_wz_config.part_lba  = cfg->part_lba;
+                g_wz_config.sound_vol  = (int)cfg->sound_vol;
+                g_wz_config.sound_mute = (int)cfg->sound_mute;
+                /* Copy strings manually (no libc) */
+                {
+                    const char *s = cfg->username;
+                    char *d2 = g_wz_config.username;
+                    int i=0; while(i<63&&s[i]){d2[i]=s[i];i++;} d2[i]=0;
+                }
+                {
+                    const char *s = cfg->language;
+                    char *d2 = g_wz_config.language;
+                    int i=0; while(i<15&&s[i]){d2[i]=s[i];i++;} d2[i]=0;
+                }
+
+                found = 1;
+            }
+        }
+
+        if(found){
+            serial_puts("[Boot] Wizard skipped (config loaded).\n");
+            desktop_start();
+            return;
+        }
+    }
+
+    serial_puts("[Boot] No saved config. Starting setup wizard.\n");
     setup_wizard_run();
 
     serial_puts("[Boot] Wizard done. Starting desktop.\n");

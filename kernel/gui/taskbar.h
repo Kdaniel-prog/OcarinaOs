@@ -104,3 +104,16 @@ void taskbar_refresh_icon(tray_id_t id);  /* force-redraw one icon cell        *
  *   Pass NULL to reset to the built-in fallback fill.
  */
 void taskbar_set_repaint_cb(void (*cb)(int x, int y, int w, int h));
+
+/*
+ * taskbar_get_kbd_layouts(active, nactive, dflt)
+ *   Copy the current keyboard layout manager state (which layouts are active
+ *   and which is the default) into caller-provided arrays/ints.
+ *   active[4] receives the kl[] indices (-1 = unused slot).
+ *   *nactive receives the count of active layouts (1–4).
+ *   *dflt receives the active[] index of the default layout.
+ */
+void taskbar_get_kbd_layouts(int active[4], int *nactive, int *dflt);
+
+/* Restore keyboard layout state (called from boot config loader) */
+void taskbar_set_kbd_layouts(const int active[4], int nactive, int dflt);

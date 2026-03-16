@@ -10,8 +10,8 @@
  */
 #include "button.h"
 #include "compositor.h"
-#include "../../hal/fb.h"
-#include "../../hal/gfx.h"
+#include "display/fb.h"
+#include "display/gfx.h"
 #include <stdint.h>
 #include <stddef.h>
 

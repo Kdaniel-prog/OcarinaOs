@@ -2,7 +2,7 @@
 #include "macho.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
-#include "serial.h"
+#include "platform/serial.h"
 #include <stddef.h>
 
 /* Walk the HHDM PML4 to copy file bytes into a user pagemap page.

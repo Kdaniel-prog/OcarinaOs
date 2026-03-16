@@ -1,5 +1,5 @@
 #include "ipc_bridge.h"
-#include "serial.h"
+#include "platform/serial.h"
 
 static ipc_file_t bridge_table[IPC_BRIDGE_MAX];
 

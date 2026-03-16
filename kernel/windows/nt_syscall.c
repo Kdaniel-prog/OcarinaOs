@@ -1,5 +1,5 @@
 #include "nt_syscall.h"
-#include "../../hal/serial.h"
+#include "platform/serial.h"
 #include <stdint.h>
 #include <stddef.h>
 

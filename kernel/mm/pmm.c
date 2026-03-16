@@ -1,5 +1,5 @@
 #include "pmm.h"
-#include "../../hal/serial.h"
+#include "platform/serial.h"
 
 #define PAGE_SIZE 4096
 
