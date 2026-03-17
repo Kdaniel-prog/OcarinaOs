@@ -34,7 +34,7 @@
 #include <stddef.h>
 
 /* ── Global counters ─────────────────────────────────────────────────────── */
-static uint64_t g_next_pid = 1;
+uint64_t g_next_pid = 1;   /* exported so syscalls.c can read child PID */
 static uint64_t g_next_tid = 1;
 
 /* ── Kernel stack size ───────────────────────────────────────────────────── */
@@ -142,22 +142,44 @@ thread_t *thread_create(process_t *proc, void (*entry)(void))
     return t;
 }
 
+/* ── process_fork ─────────────────────────────────────────────────────────── */
+extern void *fd_table_copy(void *src);   /* defined in kernel/linux/fd.c */
+
+process_t *process_fork(process_t *parent)
+{
+    if (!parent) return (void*)0;
+
+    process_t *child = (process_t *)kmalloc(sizeof(process_t));
+    if (!child) { serial_puts("[PROC] OOM fork PCB\n"); return (void*)0; }
+
+    uint8_t *pb = (uint8_t *)child;
+    for (int i = 0; i < (int)sizeof(process_t); i++) pb[i] = 0;
+
+    child->pid            = g_next_pid++;
+    child->parent_pid     = parent->pid;
+    child->personality    = parent->personality;
+    child->shared_pagemap = 1;
+    child->pagemap        = parent->pagemap;   /* vfork: share page tables */
+    child->capabilities   = parent->capabilities;
+
+    child->pdata.linux    = parent->pdata.linux;
+    child->pdata.linux.fdt = fd_table_copy(parent->pdata.linux.fdt);
+
+    return child;
+}
+
 /* ── thread_exit ─────────────────────────────────────────────────────────── */
 void thread_exit(void)
 {
-    /* Import sched_current() and sched_yield() without pulling in sched.h
-     * here (which would create a circular dependency with process.h).
-     * These symbols are defined in kernel/sched/sched.c and linked in. */
     extern thread_t *sched_current(void);
     extern void      sched_yield(void);
 
     thread_t *t = sched_current();
-    if (t) t->state = THREAD_DEAD;
+    if (t) {
+        t->state = THREAD_DEAD;
+        if (t->process) t->process->zombie = 1;   /* unblocks waitpid() */
+    }
 
-    /* Yield back to the scheduler — it will skip THREAD_DEAD threads and
-     * never dispatch this thread again. */
     sched_yield();
-
-    /* Should never be reached, but guard against a bare-metal runaway */
     for (;;) __asm__ volatile ("hlt");
 }

@@ -72,6 +72,14 @@ static void do_switch(thread_t *next) {
     per_cpu_data.kernel_rsp = kstack_top;
     gdt_set_tss_rsp0(kstack_top);
 
+    // per_cpu_data.user_rsp is written by syscall_entry for the currently
+    // running thread.  If we yield from inside a syscall handler, the next
+    // thread may also do a syscall and overwrite that slot.  When control
+    // returns to the original thread its SYSRET will restore the wrong RSP.
+    // Fix: treat user_rsp as per-thread state, not per-CPU state.
+    prev->saved_user_rsp    = per_cpu_data.user_rsp;
+    per_cpu_data.user_rsp   = next->saved_user_rsp;
+
     uint64_t cr3 = (uint64_t)next->process->pagemap;
     context_switch(&prev->ctx, &next->ctx, cr3);
 }

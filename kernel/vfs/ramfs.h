@@ -26,3 +26,11 @@ int ramfs_readdir(vnode_t *dir, int idx, char name_out[64], uint16_t *type_out);
 
 /* Remove a named entry from a ramfs directory (does not free vnode storage). */
 int ramfs_remove(vnode_t *dir, const char *name);
+
+/*
+ * Create a large file backed by an external kernel-virtual memory buffer.
+ * The buffer is NOT copied — caller must keep it alive (e.g. Limine modules).
+ * Used to expose ld.so / glibc / other shared libs loaded by Limine.
+ */
+vnode_t *ramfs_create_bigfile(vnode_t *parent_dir, const char *name,
+                               const void *data, uint64_t size);

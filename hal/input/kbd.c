@@ -14,6 +14,7 @@
 #include "cpu/idt.h"
 #include "platform/serial.h"
 #include "platform/firmware.h"
+#include "vfs/devfs.h"
 #include <stdint.h>
 
 #define KBD_DATA  0x60
@@ -67,6 +68,9 @@ void kbd_irq_c(void) {
     int released = (sc & 0x80) != 0;
     uint8_t key  = sc & 0x7F;
     if (key < 128) g_key_state[key] = released ? 0 : 1;
+
+    /* Feed raw EV_KEY event into /dev/input/event0 */
+    devfs_kbd_push(1 /*EV_KEY*/, (uint16_t)key, released ? 0 : 1);
 
     if (kbd_extended) {
         kbd_extended = 0;

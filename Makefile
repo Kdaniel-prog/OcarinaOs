@@ -12,7 +12,7 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel \
            -Ikernel -Ihal -Ihal/cpu -Ihal/display -Ihal/input -Ihal/audio -Ihal/net -Ihal/storage -Ihal/platform \
-           -Iinclude -Ikernel/apps -Ikernel/gui
+           -Iinclude -Ihal/image -Ikernel/net -Ikernel/net/core -Ikernel/net/tcp -Ikernel/net/socket -Ikernel/wayland
 
 LD      := x86_64-linux-gnu-ld
 LDFLAGS := -T kernel/linker.ld -nostdlib -static
@@ -49,8 +49,10 @@ C_SRCS  := kernel/core/main.c \
             kernel/sched/process.c \
             kernel/linux/elf_loader.c \
             kernel/linux/fd.c \
+            kernel/linux/pipe.c \
             kernel/linux/syscall.c \
             kernel/linux/syscalls.c \
+            kernel/linux/unix_socket.c \
             kernel/windows/pe_loader.c \
             kernel/windows/handle.c \
             kernel/windows/nt_syscall.c \
@@ -66,33 +68,22 @@ C_SRCS  := kernel/core/main.c \
             kernel/macos/macho_loader.c \
             kernel/macos/mach_syscall.c \
             kernel/mm/heap.c \
-            kernel/wm/wm.c \
-            kernel/shell/kshell.c \
             kernel/boot/boot_flow.c \
-            kernel/desktop/desktop.c \
-            kernel/desktop/partmgr.c \
-            kernel/apps/apps.c \
-            kernel/apps/terminal/terminal.c \
-            kernel/apps/brave/brave.c \
-            kernel/apps/disk/disk.c \
-            kernel/gui/event.c \
-            kernel/gui/canvas.c \
-            kernel/gui/surface.c \
-            kernel/gui/compositor.c \
-            kernel/gui/widget.c \
-            kernel/gui/button.c \
-            kernel/gui/label.c \
-            kernel/gui/textbox.c \
-            kernel/setup/setup_wizard.c \
-            kernel/setup/wz_welcome.c \
-            kernel/setup/wz_account.c \
-            kernel/setup/wz_datetime.c \
-            kernel/setup/wz_partition.c \
-            kernel/setup/wz_done.c \
-            kernel/gui/ui_scale.c \
-            kernel/gui/taskbar.c \
-            kernel/i18n/locale.c \
-            kernel/net/tcpip.c
+            kernel/net/core/net.c \
+            kernel/net/tcp/tcp.c \
+            kernel/net/socket/socket.c \
+            hal/net/e1000.c \
+            kernel/wayland/wayland.c \
+            hal/image/image.c \
+            hal/image/img_bmp.c \
+            hal/image/img_tga.c \
+            hal/image/img_qoi.c \
+            hal/image/img_ppm.c \
+            hal/image/img_ico.c \
+            hal/image/img_png.c \
+            hal/image/img_gif.c \
+            hal/image/img_jpg.c \
+            hal/image/img_svg.c
 
 ASM_SRCS := kernel/sched/context_switch.asm \
             hal/cpu/irq.asm \
@@ -118,11 +109,43 @@ USER_WINTEST_PE  := userspace/wintest.exe
 USER_MACTEST_ASM := userspace/mactest.asm
 USER_MACTEST_BIN := userspace/mactest
 
+# ── Compositor (Phase M3) ───────────────────────────────────────────────────
+# Separate CFLAGS: no kernel-mode restrictions, standard x86-64 user-space model.
+UCFLAGS := -std=c11 -O2 -Wall -Wextra \
+           -ffreestanding -nostdlib -fno-stack-protector \
+           -fno-pic -fno-pie \
+           -Iuserspace/libc -Iuserspace/compositor
+
+COMP_ASM  := userspace/compositor/start.asm
+COMP_C    := userspace/compositor/compositor.c
+COMP_OBJS := userspace/compositor/start.o \
+             userspace/compositor/compositor.o
+COMP_ELF  := userspace/compositor/compositor
+
+SETUP_ASM  := userspace/setup/start.asm
+SETUP_ELF  := userspace/setup/setup
+SETUP_OBJS := userspace/setup/start.o \
+              userspace/setup/setup_wizard_main.o \
+              userspace/setup/setup_wizard_draw.o \
+              userspace/setup/setup_wizard_icons.o \
+              userspace/setup/pages/setup_wizard_welcome.o \
+              userspace/setup/pages/setup_wizard_account.o \
+              userspace/setup/pages/setup_wizard_keyboard.o \
+              userspace/setup/pages/setup_wizard_datetime.o \
+              userspace/setup/pages/setup_wizard_sound.o \
+              userspace/setup/pages/setup_wizard_done.o
+
+TERM_ASM  := userspace/terminal/start.asm
+TERM_C    := userspace/terminal/terminal.c
+TERM_OBJS := userspace/terminal/start.o \
+             userspace/terminal/terminal.o
+TERM_ELF  := userspace/terminal/terminal
+
 .PHONY: all clean iso run run-uefi userspace disk
 
 all: $(KERNEL) userspace
 
-userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN)
+userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF)
 
 $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
@@ -139,6 +162,50 @@ $(USER_WINTEST_PE): $(USER_WINTEST_ASM)
 $(USER_MACTEST_BIN): $(USER_MACTEST_ASM)
 	$(NASM) -f bin $< -o $@
 	@echo "[BIN] $@"
+
+$(COMP_ELF): $(COMP_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(COMP_OBJS) -o $@
+	@echo "[LD] $@"
+
+userspace/compositor/start.o: $(COMP_ASM)
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+userspace/compositor/compositor.o: $(COMP_C)
+	$(CC) $(UCFLAGS) -c $< -o $@
+	@echo "[CC] $<"
+
+$(SETUP_ELF): $(SETUP_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(SETUP_OBJS) -o $@
+	@echo "[LD] $@"
+
+userspace/setup/start.o: $(SETUP_ASM)
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+# All setup wizard C files share the same UCFLAGS + include paths
+SETUP_UCFLAGS := $(UCFLAGS) -Iuserspace/setup
+
+userspace/setup/%.o: userspace/setup/%.c
+	$(CC) $(SETUP_UCFLAGS) -c $< -o $@
+	@echo "[CC] $<"
+
+userspace/setup/pages/%.o: userspace/setup/pages/%.c
+	@mkdir -p userspace/setup/pages
+	$(CC) $(SETUP_UCFLAGS) -c $< -o $@
+	@echo "[CC] $<"
+
+$(TERM_ELF): $(TERM_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(TERM_OBJS) -o $@
+	@echo "[LD] $@"
+
+userspace/terminal/start.o: $(TERM_ASM)
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+userspace/terminal/terminal.o: $(TERM_C)
+	$(CC) $(UCFLAGS) -Iuserspace/terminal -c $< -o $@
+	@echo "[CC] $<"
 
 # ── Kernel ────────────────────────────────────────────────────────────────────
 
@@ -157,12 +224,28 @@ $(KERNEL): $(OBJS) kernel/linker.ld
 
 # ── ISO ───────────────────────────────────────────────────────────────────────
 
+# glibc libraries to bundle (copied from WSL2 host at ISO build time)
+GLIBC_SRC := /lib/x86_64-linux-gnu
+GLIBC_LIBS := ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 libz.so.1
+
 iso: $(KERNEL) userspace
-	@mkdir -p iso/boot/limine iso/userspace
+	@mkdir -p iso/boot/limine iso/userspace iso/lib/x86_64-linux-gnu
 	cp boot/limine.conf iso/boot/limine/
 	cp $(USER_HELLO_ELF)   iso/userspace/hello
 	cp $(USER_WINTEST_PE)  iso/userspace/wintest.exe
 	cp $(USER_MACTEST_BIN) iso/userspace/mactest
+	cp $(COMP_ELF)         iso/userspace/compositor
+	cp $(SETUP_ELF)        iso/userspace/setup
+	cp $(TERM_ELF)         iso/userspace/terminal
+	@echo "[LIBS] Copying glibc libraries..."
+	@for lib in $(GLIBC_LIBS); do \
+		if [ -f "$(GLIBC_SRC)/$$lib" ]; then \
+			cp -L "$(GLIBC_SRC)/$$lib" "iso/lib/x86_64-linux-gnu/$$lib"; \
+			echo "  [LIBS] $$lib"; \
+		else \
+			echo "  [WARN] missing: $(GLIBC_SRC)/$$lib (skip)"; \
+		fi; \
+	done
 	cp $(LIMINE_DIR)/limine-bios.sys    iso/boot/limine/
 	cp $(LIMINE_DIR)/limine-bios-cd.bin iso/boot/limine/
 	cp $(LIMINE_DIR)/limine-uefi-cd.bin iso/boot/limine/
@@ -222,4 +305,7 @@ run-uefi: iso $(DISK_IMG)
 
 clean:
 	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO) \
-	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN)
+	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
+	      $(COMP_OBJS) $(COMP_ELF) \
+	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
+	      $(TERM_OBJS) $(TERM_ELF)

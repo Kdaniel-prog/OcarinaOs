@@ -53,6 +53,10 @@ void exception_handler(uint64_t vec, uint64_t err, uint64_t rip, uint64_t cs) {
     static const char hex[] = "0123456789ABCDEF";
     char buf[19];
 
+    /* For page faults, read CR2 (faulting virtual address) immediately */
+    uint64_t cr2 = 0;
+    if (vec == 14) __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+
     serial_puts("\n[EXCEPTION] ");
     if (vec < 32) serial_puts(exc_names[vec]);
 
@@ -80,6 +84,13 @@ void exception_handler(uint64_t vec, uint64_t err, uint64_t rip, uint64_t cs) {
     buf[1] = hex[cs & 0xF];
     buf[2] = '\0';
     serial_puts(buf);
+
+    if (vec == 14) {
+        serial_puts("  cr2=0x");
+        v = cr2;
+        for (int i = 15; i >= 0; i--) { buf[i] = hex[v & 0xF]; v >>= 4; }
+        serial_puts(buf);
+    }
 
     serial_puts("\n[EXCEPTION] System halted.\n");
 

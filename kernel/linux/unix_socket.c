@@ -1,0 +1,45 @@
+/*
+ * kernel/linux/unix_socket.c — AF_UNIX socket pool and namespace
+ */
+#include "unix_socket.h"
+#include "platform/serial.h"
+#include <stddef.h>
+
+/* ── Static socket pool ──────────────────────────────────────────────────── */
+
+static unix_sock_t g_pool[UNIX_SOCK_MAX];
+
+unix_sock_t *unix_sock_alloc(void) {
+    for (int i = 0; i < UNIX_SOCK_MAX; i++) {
+        if (g_pool[i].state == SOCK_ST_FREE) {
+            unix_sock_t *s = &g_pool[i];
+            /* zero-init */
+            uint8_t *p = (uint8_t *)s;
+            for (int j = 0; j < (int)sizeof(unix_sock_t); j++) p[j] = 0;
+            s->state = SOCK_ST_UNBOUND;
+            return s;
+        }
+    }
+    serial_puts("[UNIX] socket pool exhausted\n");
+    return (void*)0;
+}
+
+void unix_sock_free(unix_sock_t *s) {
+    if (!s) return;
+    s->state = SOCK_ST_FREE;
+    s->path[0] = '\0';
+    s->peer = (void*)0;
+}
+
+unix_sock_t *unix_sock_find(const char *path) {
+    if (!path) return (void*)0;
+    for (int i = 0; i < UNIX_SOCK_MAX; i++) {
+        unix_sock_t *s = &g_pool[i];
+        if (s->state != SOCK_ST_LISTENING) continue;
+        /* strcmp */
+        int k = 0;
+        while (s->path[k] && path[k] && s->path[k] == path[k]) k++;
+        if (s->path[k] == path[k]) return s;
+    }
+    return (void*)0;
+}

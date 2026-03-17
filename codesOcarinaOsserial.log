@@ -1,0 +1,80 @@
+[PMM] Total pages: 0x10000000  Free pages: 0xc717
+[VMM] HHDM offset: 0xffff800000000000
+[VMM] Paging active, kernel pagemap loaded.
+[GDT] Initialized with user-space segments and TSS.
+[IDT] Initialized, PIC remapped.
+[PIT] Timer initialized at ~100 Hz.
+[Heap] Kernel heap initialized (2 MB).
+[FB] native resolution accepted.
+[VGPU] Not found.
+[KBD] PS/2 keyboard initialized (layout: US QWERTY).
+[Mouse] PS/2 mouse initialized.
+[Mouse] IRQ12 unmasked.
+[SCHED] Scheduler initialized.
+[SYSCALL] Linux syscall interface initialized.
+[NT] NT syscall table initialized.
+[VFS] Virtual filesystem initialized.
+[VFS] Mounted /
+[VFS] devfs: /dev/{null,zero,serial,clipboard,fb0,input/event{0,1},shm} registered.
+[VFS] procfs: /proc/version /proc/self/status registered.
+[VFS] lib: /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+[VFS] lib: /lib/x86_64-linux-gnu/libc.so.6
+[VFS] lib: /lib/x86_64-linux-gnu/libm.so.6
+[VFS] lib: /lib/x86_64-linux-gnu/libpthread.so.0
+[VFS] lib: /lib/x86_64-linux-gnu/libdl.so.2
+[VFS] lib: /lib/x86_64-linux-gnu/libz.so.1
+[IPC] Bridge initialized.
+[Mach] Mach/BSD syscall table initialized.
+[e1000] MAC=52:ÿ54:ÿ00:ÿ12:ÿ34:ÿ56
+ÿ[e1000] ready
+[net] stack up, waiting for DHCP...
+[wayland] listening on /tmp/wayland-0
+[OcarinaOs] All subsystems ready.
+[EXEC] Linux ELF queued.
+[PE] Windows ELF queued.
+[MACHO] Loaded: entry=0x0000000100001000 base=0x0000000100000000
+[Mach] macOS ELF queued.
+[OcarinaOs] Starting compositor.
+[EXEC] Linux ELF queued.
+[EXEC] Linux ELF queued.
+[EXEC] Linux ELF queued.
+[Mouse] IRQ12 first byte received
+[EXEC] entry=0x0000000000401000
+Hello from Linux userspace!
+[PE] entry=0x0000000000400200
+Hello from Windows userspace!
+[NT] NtTerminateProcess: process exiting.
+[Mach] entry=0x0000000100001000
+Hello from macOS userspace!
+[Mach] BSD exit: process exiting.
+[EXEC] entry=0x0000000000401000
+[comp] starting
+[comp] fb 1280x800
+[mmap] SHARED ok
+[comp] fb0 mapped
+[comp] listening on /run/ocarina/compositor.sock
+[EXEC] entry=0x0000000000401000
+[setup] OcarinaOs Setup Wizard starting
+[EXEC] entry=0x0000000000401000
+[comp] new client
+[comp] new client
+[setup] connected to compositor
+[mmap] SHARED ok
+[comp] send type=1 sz=0 fd=7
+[comp] sent n=96
+[comp] window created id=win1
+[mmap] SHARED ok
+[comp] send type=1 sz=0 fd=8
+[comp] sent n=96
+[comp] window created id=win2
+[setup] recv n=96 t=1 sz=0
+[setup] raw=01 00 00 00 00 00 00 00 
+[setup] ERROR: did not receive MSG_WINDOW_CREATED
+[Boot] Hardware verified.
+[Boot] PCI scan complete.
+[Boot] VFS ready.
+[Boot] Linux personality ready.
+[Boot] Windows personality ready.
+[Boot] macOS personality ready.
+[Boot] Scheduler ready.
+[Boot] Userspace ready.

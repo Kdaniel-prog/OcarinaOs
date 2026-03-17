@@ -161,6 +161,56 @@ int ramfs_readdir(vnode_t *dir, int idx, char name_out[64], uint16_t *type_out) 
     return 0;
 }
 
+/* ── bigfile: external-buffer-backed read-only vnode ─────────────────────── */
+
+typedef struct {
+    const uint8_t *data;
+    uint64_t       size;
+} ramfs_bigfile_t;
+
+#define RAMFS_BIGFILE_POOL 32
+static ramfs_bigfile_t g_bigfiles[RAMFS_BIGFILE_POOL];
+static int             g_bigfile_count = 0;
+
+static int64_t bigfile_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) {
+    ramfs_bigfile_t *f = (ramfs_bigfile_t *)vn->private;
+    if (off >= f->size) return 0;
+    uint64_t avail = f->size - off;
+    if (len > avail) len = avail;
+    uint8_t       *dst = (uint8_t *)buf;
+    const uint8_t *src = f->data + off;
+    for (uint64_t i = 0; i < len; i++) dst[i] = src[i];
+    return (int64_t)len;
+}
+
+static vnode_ops_t bigfile_ops = {
+    .open      = NULL,
+    .close     = NULL,
+    .read      = bigfile_read,
+    .write     = NULL,
+    .lookup    = NULL,
+    .mmap_phys = NULL,
+    .poll      = NULL,
+};
+
+vnode_t *ramfs_create_bigfile(vnode_t *parent_dir, const char *name,
+                               const void *data, uint64_t size) {
+    if (g_bigfile_count >= RAMFS_BIGFILE_POOL) return NULL;
+    ramfs_bigfile_t *bf = &g_bigfiles[g_bigfile_count++];
+    bf->data = (const uint8_t *)data;
+    bf->size = size;
+
+    vnode_t *vn = (vnode_t *)kzalloc_page();
+    if (!vn) return NULL;
+    vn->type    = VFS_TYPE_REG;
+    vn->size    = (uint32_t)(size > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)size);
+    vn->ops     = &bigfile_ops;
+    vn->private = bf;
+    vn->mount   = NULL;
+    dir_add(parent_dir, name, vn);
+    return vn;
+}
+
 int ramfs_remove(vnode_t *dir, const char *name) {
     if (!dir || dir->type != VFS_TYPE_DIR) return -1;
     ramfs_dir_t *d = (ramfs_dir_t *)dir->private;

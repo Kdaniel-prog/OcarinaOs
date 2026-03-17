@@ -2,6 +2,13 @@
 #include "ramfs.h"
 #include "serial.h"
 #include "../clipboard/clipboard.h"
+#include "fb.h"
+#include "mm/vmm.h"
+#include "mm/pmm.h"
+#include <stdint.h>
+
+#define POLLIN  0x001
+#define POLLOUT 0x004
 
 /* ── /dev/null ───────────────────────────────────────────────────── */
 
@@ -75,6 +82,234 @@ static vnode_ops_t clipboard_ops = {
     .write = clipboard_vfs_write,
 };
 
+/* ── /dev/fb0 — linear framebuffer device ───────────────────────── *
+ *
+ * read(off=0, len>=16): returns fb_info_t {width,height,pitch,bpp}
+ * read(off>0, len):     returns raw XRGB pixel bytes at that offset
+ * write(off, buf, len): writes raw XRGB pixel bytes into framebuffer
+ *
+ * This is Phase M1a of the modern-OS migration: exposing the display
+ * to user-space so a future compositor can draw via open+write.
+ * ──────────────────────────────────────────────────────────────── */
+
+typedef struct { uint32_t width, height, pitch, bpp; } fb_info_t;
+
+static int64_t fb0_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) {
+    (void)vn;
+    uint8_t  *fb      = fb_get_base();
+    uint64_t  w       = fb_get_width();
+    uint64_t  h       = fb_get_height();
+    uint64_t  pitch   = fb_get_pitch();
+    uint64_t  fb_size = h * pitch;
+
+    /* Offset 0: return framebuffer info struct */
+    if (off == 0) {
+        fb_info_t info = { (uint32_t)w, (uint32_t)h, (uint32_t)pitch, 32 };
+        uint64_t  copy = len < sizeof(info) ? len : sizeof(info);
+        uint8_t  *dst  = (uint8_t *)buf;
+        uint8_t  *src  = (uint8_t *)&info;
+        for (uint64_t i = 0; i < copy; i++) dst[i] = src[i];
+        return (int64_t)copy;
+    }
+
+    /* Other offsets: raw pixel data */
+    if (!fb || off >= fb_size) return 0;
+    uint64_t avail = fb_size - off;
+    if (len > avail) len = avail;
+    uint8_t *dst = (uint8_t *)buf;
+    uint8_t *src = fb + off;
+    for (uint64_t i = 0; i < len; i++) dst[i] = src[i];
+    return (int64_t)len;
+}
+
+static int64_t fb0_write(vnode_t *vn, const void *buf, uint64_t off, uint64_t len) {
+    (void)vn;
+    uint8_t  *fb      = fb_get_base();
+    uint64_t  fb_size = fb_get_height() * fb_get_pitch();
+    if (!fb || off >= fb_size) return 0;
+    uint64_t avail = fb_size - off;
+    if (len > avail) len = avail;
+    const uint8_t *src = (const uint8_t *)buf;
+    uint8_t       *dst = fb + off;
+    for (uint64_t i = 0; i < len; i++) dst[i] = src[i];
+    return (int64_t)len;
+}
+
+static uint64_t fb0_mmap_phys(vnode_t *vn, uint64_t *size_out) {
+    (void)vn;
+    uint8_t  *base = fb_get_base();
+    uint64_t  size = fb_get_height() * fb_get_pitch();
+    if (!base || !size) return 0;
+    if (size_out) *size_out = size;
+    return virt_to_phys(base);
+}
+
+static int fb0_poll(vnode_t *vn, int events) {
+    (void)vn;
+    int r = 0;
+    if (events & POLLIN)  r |= POLLIN;
+    if (events & POLLOUT) r |= POLLOUT;
+    return r;
+}
+
+static vnode_ops_t fb0_ops = {
+    .read      = fb0_read,
+    .write     = fb0_write,
+    .mmap_phys = fb0_mmap_phys,
+    .poll      = fb0_poll,
+};
+
+/* ── /dev/input/event0 — keyboard event ring buffer (evdev-style) ──
+ * /dev/input/event1 — mouse event ring buffer
+ *
+ * Each read returns zero or more input_event_t records.
+ * External code pushes events via devfs_kbd_push() / devfs_mouse_push().
+ * ──────────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    uint64_t time_sec;   /* seconds (currently always 0) */
+    uint64_t time_usec;  /* microseconds (currently always 0) */
+    uint16_t type;       /* EV_SYN / EV_KEY / EV_REL */
+    uint16_t code;       /* key code or axis */
+    int32_t  value;      /* 1=press, 0=release, rel amount */
+} input_event_t;
+
+#define EV_SYN  0
+#define EV_KEY  1
+#define EV_REL  2
+
+#define INPUT_RING 128
+
+static volatile input_event_t g_kbd_ring[INPUT_RING];
+static volatile uint32_t g_kbd_head = 0, g_kbd_tail = 0;
+
+static volatile input_event_t g_mouse_ring[INPUT_RING];
+static volatile uint32_t g_mouse_head = 0, g_mouse_tail = 0;
+
+void devfs_kbd_push(uint16_t type, uint16_t code, int32_t value) {
+    uint32_t next = (g_kbd_tail + 1) % INPUT_RING;
+    if (next == g_kbd_head) return;  /* drop on overflow */
+    g_kbd_ring[g_kbd_tail].time_sec  = 0;
+    g_kbd_ring[g_kbd_tail].time_usec = 0;
+    g_kbd_ring[g_kbd_tail].type      = type;
+    g_kbd_ring[g_kbd_tail].code      = code;
+    g_kbd_ring[g_kbd_tail].value     = value;
+    g_kbd_tail = next;
+}
+
+void devfs_mouse_push(uint16_t type, uint16_t code, int32_t value) {
+    uint32_t next = (g_mouse_tail + 1) % INPUT_RING;
+    if (next == g_mouse_head) return;
+    g_mouse_ring[g_mouse_tail].time_sec  = 0;
+    g_mouse_ring[g_mouse_tail].time_usec = 0;
+    g_mouse_ring[g_mouse_tail].type      = type;
+    g_mouse_ring[g_mouse_tail].code      = code;
+    g_mouse_ring[g_mouse_tail].value     = value;
+    g_mouse_tail = next;
+}
+
+static int64_t evdev_read(volatile input_event_t *ring,
+                           volatile uint32_t *head, volatile uint32_t *tail,
+                           void *buf, uint64_t len) {
+    uint64_t out = 0;
+    uint8_t *dst = (uint8_t *)buf;
+    while (*head != *tail && out + sizeof(input_event_t) <= len) {
+        const uint8_t *src = (const uint8_t *)&ring[*head];
+        for (uint64_t i = 0; i < sizeof(input_event_t); i++) dst[out + i] = src[i];
+        out   += sizeof(input_event_t);
+        *head  = (*head + 1) % INPUT_RING;
+    }
+    return (int64_t)out;
+}
+
+static int64_t event0_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) {
+    (void)vn; (void)off;
+    return evdev_read(g_kbd_ring, &g_kbd_head, &g_kbd_tail, buf, len);
+}
+
+static int64_t event1_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) {
+    (void)vn; (void)off;
+    return evdev_read(g_mouse_ring, &g_mouse_head, &g_mouse_tail, buf, len);
+}
+
+static int event0_poll(vnode_t *vn, int events) {
+    (void)vn;
+    if ((events & POLLIN) && g_kbd_head != g_kbd_tail) return POLLIN;
+    return 0;
+}
+
+static int event1_poll(vnode_t *vn, int events) {
+    (void)vn;
+    if ((events & POLLIN) && g_mouse_head != g_mouse_tail) return POLLIN;
+    return 0;
+}
+
+static vnode_ops_t event0_ops = { .read = event0_read, .write = null_write, .poll = event0_poll };
+static vnode_ops_t event1_ops = { .read = event1_read, .write = null_write, .poll = event1_poll };
+
+/* ── /dev/shm — named shared memory (Phase M3) ──────────────────── *
+ * Compositor calls devfs_shm_create() to allocate contiguous physical
+ * pages.  Both compositor and clients mmap the vnode (MAP_SHARED) to
+ * get a writable view of the same physical memory.
+ * ──────────────────────────────────────────────────────────────────── */
+
+#define SHM_MAX      16
+#define SHM_NAME_MAX 64
+
+typedef struct {
+    char     name[SHM_NAME_MAX];
+    uint64_t phys_base;
+    uint64_t size;
+    int      in_use;
+} shm_obj_t;
+
+static shm_obj_t  g_shm_objs[SHM_MAX];
+static vnode_t   *g_shm_dir = (void*)0;
+
+static uint64_t shm_mmap_phys(vnode_t *vn, uint64_t *size_out) {
+    shm_obj_t *obj = (shm_obj_t *)vn->private;
+    if (!obj || !obj->phys_base) return 0;
+    if (size_out) *size_out = obj->size;
+    return obj->phys_base;
+}
+
+static vnode_ops_t shm_ops = {
+    .read      = null_read,
+    .write     = null_write,
+    .mmap_phys = shm_mmap_phys,
+};
+
+vnode_t *devfs_shm_create(const char *name, uint64_t size) {
+    if (!name || !size || !g_shm_dir) return (void*)0;
+
+    /* Find a free slot */
+    shm_obj_t *obj = (void*)0;
+    for (int i = 0; i < SHM_MAX; i++) {
+        if (!g_shm_objs[i].in_use) { obj = &g_shm_objs[i]; break; }
+    }
+    if (!obj) { serial_puts("[SHM] pool exhausted\n"); return (void*)0; }
+
+    uint64_t n_pages = (size + 4095) / 4096;
+    void *phys = pmm_alloc_contiguous(n_pages);
+    if (!phys) { serial_puts("[SHM] OOM\n"); return (void*)0; }
+
+    /* Zero via HHDM */
+    uint8_t *kva = (uint8_t *)phys_to_virt((uint64_t)phys);
+    for (uint64_t i = 0; i < n_pages * 4096; i++) kva[i] = 0;
+
+    obj->in_use    = 1;
+    obj->phys_base = (uint64_t)phys;
+    obj->size      = n_pages * 4096;
+
+    int j = 0;
+    while (j < SHM_NAME_MAX - 1 && name[j]) { obj->name[j] = name[j]; j++; }
+    obj->name[j] = '\0';
+
+    vnode_t *vn = ramfs_create_node(g_shm_dir, obj->name, VFS_TYPE_CHR, &shm_ops, obj);
+    if (!vn) { obj->in_use = 0; return (void*)0; }
+    return vn;
+}
+
 /* ── Public init ─────────────────────────────────────────────────── */
 
 void devfs_init(vnode_t *dev_dir) {
@@ -83,5 +318,17 @@ void devfs_init(vnode_t *dev_dir) {
     ramfs_create_node(dev_dir, "zero",      VFS_TYPE_CHR, &zero_ops,      NULL);
     ramfs_create_node(dev_dir, "serial",    VFS_TYPE_CHR, &serial_ops,    NULL);
     ramfs_create_node(dev_dir, "clipboard", VFS_TYPE_CHR, &clipboard_ops, NULL);
-    serial_puts("[VFS] devfs: /dev/null /dev/zero /dev/serial /dev/clipboard registered.\n");
+    ramfs_create_node(dev_dir, "fb0",       VFS_TYPE_CHR, &fb0_ops,       NULL);
+
+    /* /dev/input/event0 (keyboard) and event1 (mouse) */
+    vnode_t *input_dir = ramfs_mkdir(dev_dir, "input");
+    if (input_dir) {
+        ramfs_create_node(input_dir, "event0", VFS_TYPE_CHR, &event0_ops, NULL);
+        ramfs_create_node(input_dir, "event1", VFS_TYPE_CHR, &event1_ops, NULL);
+    }
+
+    /* /dev/shm — shared memory objects (Phase M3) */
+    g_shm_dir = ramfs_mkdir(dev_dir, "shm");
+
+    serial_puts("[VFS] devfs: /dev/{null,zero,serial,clipboard,fb0,input/event{0,1},shm} registered.\n");
 }

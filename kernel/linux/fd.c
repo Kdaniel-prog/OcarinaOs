@@ -39,3 +39,11 @@ fd_entry_t *fd_get(fd_table_t *fdt, int fd) {
     if (fdt->entries[fd].type == FD_NONE) return NULL;
     return &fdt->entries[fd];
 }
+
+fd_table_t *fd_table_copy(fd_table_t *src) {
+    if (!src) return NULL;
+    fd_table_t *dst = phys_to_virt((uint64_t)pmm_alloc());
+    if (!dst) return NULL;
+    for (int i = 0; i < FD_MAX; i++) dst->entries[i] = src->entries[i];
+    return dst;
+}

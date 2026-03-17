@@ -45,14 +45,26 @@ typedef struct thread {
     // Zero means this is a kernel thread (no user-space entry).
     uint64_t        user_rip;
     uint64_t        user_rsp;
+    uint64_t        user_rflags;   // used by fork child trampoline (0 = use 0x202)
+
+    // Per-thread save slot for per_cpu_data.user_rsp.
+    // syscall_entry stores the user RSP into per_cpu_data.user_rsp (a single
+    // global), so when sched_yield() is called from inside a syscall handler,
+    // the next thread's syscall will overwrite that slot.  do_switch() saves
+    // the outgoing thread's copy here and restores the incoming thread's copy.
+    uint64_t        saved_user_rsp;
 } thread_t;
 
 // ── Process Control Block ─────────────────────────────────────────────────────
 
 typedef struct process {
     uint64_t        pid;
+    uint64_t        parent_pid;      // 0 if no parent
+    volatile int    zombie;          // set by thread_exit(); waitpid() clears it
+    int             exit_code;       // set by sys_exit() before thread_exit()
     personality_t   personality;
     pagemap_t      *pagemap;
+    int             shared_pagemap;  // 1 = pagemap is shared with parent (vfork)
     thread_t       *threads;         // thread list
     struct process *next;
     uint64_t        capabilities;    // granted capability bitmask (cap_t)
@@ -85,5 +97,8 @@ typedef struct process {
 // ── API ───────────────────────────────────────────────────────────────────────
 
 process_t *process_create(personality_t personality);
+/* process_fork: create a child process sharing the parent's pagemap (vfork).
+ * Copies pdata.linux + fd_table. Returns NULL on OOM. */
+process_t *process_fork(process_t *parent);
 thread_t  *thread_create(process_t *proc, void (*entry)(void));
 void       thread_exit(void);

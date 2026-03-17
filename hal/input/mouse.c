@@ -3,6 +3,7 @@
 #include "display/fb.h"
 #include "cpu/idt.h"
 #include "platform/serial.h"
+#include "vfs/devfs.h"
 #include <stdint.h>
 
 static inline uint8_t inb(uint16_t port) {
@@ -111,6 +112,13 @@ void mouse_irq_c(void) {
     /* Move / drag */
     if (move_handler) move_handler((int)abs_x, (int)abs_y, buttons);
     if (move_cb)      move_cb     ((int)abs_x, (int)abs_y, buttons);
+
+    /* Feed evdev events into /dev/input/event1 */
+    if (dx) devfs_mouse_push(2 /*EV_REL*/, 0 /*REL_X*/, dx);
+    if (dy) devfs_mouse_push(2 /*EV_REL*/, 1 /*REL_Y*/, -dy);
+    if (pressed & 0x01) devfs_mouse_push(1 /*EV_KEY*/, 0x110 /*BTN_LEFT*/, 1);
+    if (pressed & 0x02) devfs_mouse_push(1 /*EV_KEY*/, 0x111 /*BTN_RIGHT*/, 1);
+    devfs_mouse_push(0 /*EV_SYN*/, 0, 0);
 }
 
 int32_t mouse_get_x(void)       { return abs_x; }

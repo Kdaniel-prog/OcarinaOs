@@ -46,8 +46,9 @@ static void *map_pages(pagemap_t *pml4, uint64_t virt_base,
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-int elf_load(const void *elf_data, size_t elf_size,
-             pagemap_t *pml4, elf_load_result_t *out) {
+int elf_load_at(const void *elf_data, size_t elf_size,
+                pagemap_t *pml4, uint64_t explicit_base,
+                elf_load_result_t *out) {
 
     if (!elf_data || elf_size < sizeof(elf64_ehdr_t)) return -1;
 
@@ -76,13 +77,30 @@ int elf_load(const void *elf_data, size_t elf_size,
         return -6;
     }
 
-    // For PIE (ET_DYN) we load at base 0 for now (position-independent already)
-    uint64_t load_base = 0;
+    // ET_EXEC: absolute addresses, ignore base.
+    // ET_DYN with explicit_base != 0: use that base (e.g. loading ld.so).
+    // ET_DYN with explicit_base == 0: use 0 (existing PIE behaviour).
+    uint64_t load_base = (ehdr->e_type == ET_DYN && explicit_base != 0)
+                         ? explicit_base : 0;
 
     uint64_t brk_end = 0;   // track highest virtual address loaded
 
     const elf64_phdr_t *phdrs =
         (const elf64_phdr_t *)((const uint8_t *)elf_data + ehdr->e_phoff);
+
+    /* Scan for PT_INTERP first */
+    out->interp[0] = '\0';
+    for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
+        const elf64_phdr_t *ph = &phdrs[i];
+        if (ph->p_type == 3 /* PT_INTERP */ && ph->p_filesz > 0) {
+            const char *interp_str = (const char *)elf_data + ph->p_offset;
+            size_t len = ph->p_filesz;
+            if (len >= sizeof(out->interp)) len = sizeof(out->interp) - 1;
+            for (size_t k = 0; k < len; k++) out->interp[k] = interp_str[k];
+            out->interp[len] = '\0';
+            break;
+        }
+    }
 
     for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
         const elf64_phdr_t *ph = &phdrs[i];
@@ -146,4 +164,188 @@ int elf_load(const void *elf_data, size_t elf_size,
     out->brk_start   = brk_end;
 
     return 0;
+}
+
+int elf_load(const void *elf_data, size_t elf_size,
+             pagemap_t *pml4, elf_load_result_t *out) {
+    return elf_load_at(elf_data, elf_size, pml4, 0, out);
+}
+
+/* ── Stack helper ─────────────────────────────────────────────────────────── */
+
+/* Walk the user pagemap and return a kernel-virtual pointer to a user virtual
+ * address (must be within an already-mapped page). */
+static uint8_t *uva_to_kva(pagemap_t *pml4, uint64_t uva) {
+    #define PTE_ADDR_MASK2 0x000FFFFFFFFFF000ULL
+    uint64_t *pml4v = phys_to_virt((uint64_t)pml4);
+    uint64_t idx4 = (uva >> 39) & 0x1FF;
+    uint64_t idx3 = (uva >> 30) & 0x1FF;
+    uint64_t idx2 = (uva >> 21) & 0x1FF;
+    uint64_t idx1 = (uva >> 12) & 0x1FF;
+    if (!(pml4v[idx4] & 1)) return (void*)0;
+    uint64_t *pdpt = phys_to_virt(pml4v[idx4] & PTE_ADDR_MASK2);
+    if (!(pdpt[idx3] & 1)) return (void*)0;
+    uint64_t *pd   = phys_to_virt(pdpt[idx3]  & PTE_ADDR_MASK2);
+    if (!(pd[idx2]   & 1)) return (void*)0;
+    uint64_t *pt   = phys_to_virt(pd[idx2]    & PTE_ADDR_MASK2);
+    if (!(pt[idx1]   & 1)) return (void*)0;
+    uint8_t  *page = phys_to_virt(pt[idx1]    & PTE_ADDR_MASK2);
+    return page + (uva & 0xFFF);
+    #undef PTE_ADDR_MASK2
+}
+
+/* Write a 64-bit value at a user virtual address (through HHDM). */
+static void write_u64_uva(pagemap_t *pml4, uint64_t uva, uint64_t val) {
+    uint8_t *kp = uva_to_kva(pml4, uva);
+    if (!kp) return;
+    kp[0] = (uint8_t)(val);
+    kp[1] = (uint8_t)(val >> 8);
+    kp[2] = (uint8_t)(val >> 16);
+    kp[3] = (uint8_t)(val >> 24);
+    kp[4] = (uint8_t)(val >> 32);
+    kp[5] = (uint8_t)(val >> 40);
+    kp[6] = (uint8_t)(val >> 48);
+    kp[7] = (uint8_t)(val >> 56);
+}
+
+/* Copy a string into user memory at uva, return bytes written (including NUL). */
+static size_t write_str_uva(pagemap_t *pml4, uint64_t uva, const char *s) {
+    size_t i = 0;
+    while (s[i]) {
+        uint8_t *kp = uva_to_kva(pml4, uva + i);
+        if (!kp) break;
+        *kp = (uint8_t)s[i];
+        i++;
+    }
+    uint8_t *kp = uva_to_kva(pml4, uva + i);
+    if (kp) *kp = 0;
+    return i + 1;
+}
+
+/* Auxiliary vector entry */
+#define AT_NULL     0
+#define AT_PHDR     3
+#define AT_PHENT    4
+#define AT_PHNUM    5
+#define AT_PAGESZ   6
+#define AT_BASE     7
+#define AT_FLAGS    8
+#define AT_ENTRY    9
+#define AT_UID      11
+#define AT_EUID     12
+#define AT_GID      13
+#define AT_EGID     14
+#define AT_SECURE   23
+#define AT_RANDOM   25
+
+uint64_t elf_setup_stack(pagemap_t *pml4,
+                         uint64_t   stack_top,
+                         const char *const *argv,
+                         const char *const *envp,
+                         const elf_load_result_t *main_res,
+                         uint64_t   interp_base) {
+
+    /* Count argv / envp */
+    int argc = 0;
+    while (argv && argv[argc]) argc++;
+    int envc = 0;
+    while (envp && envp[envc]) envc++;
+
+    /* --- Phase 1: place strings in user memory just below stack_top --- */
+    /* We use a "string cursor" that starts near the top and grows downward. */
+    uint64_t str_ptr = stack_top - 16; /* leave 16-byte red-zone gap at top */
+
+    /* Store argv strings */
+    uint64_t argv_uva[64];  /* at most 64 args */
+    if (argc > 63) argc = 63;
+    for (int i = argc - 1; i >= 0; i--) {
+        size_t len = 0;
+        while (argv[i][len]) len++;
+        len++;  /* include NUL */
+        str_ptr -= (uint64_t)len;
+        str_ptr &= ~0x0ULL;  /* no alignment needed for strings */
+        write_str_uva(pml4, str_ptr, argv[i]);
+        argv_uva[i] = str_ptr;
+    }
+
+    /* Store envp strings */
+    uint64_t envp_uva[256];
+    if (envc > 255) envc = 255;
+    for (int i = envc - 1; i >= 0; i--) {
+        size_t len = 0;
+        while (envp[i][len]) len++;
+        len++;
+        str_ptr -= (uint64_t)len;
+        write_str_uva(pml4, str_ptr, envp[i]);
+        envp_uva[i] = str_ptr;
+    }
+
+    /* 16-byte random seed for AT_RANDOM */
+    str_ptr -= 16;
+    uint64_t at_random_uva = str_ptr;
+    /* Write deterministic pseudo-random bytes */
+    for (int i = 0; i < 16; i++) {
+        uint8_t *kp = uva_to_kva(pml4, at_random_uva + (uint64_t)i);
+        if (kp) *kp = (uint8_t)(0xAB ^ i);
+    }
+
+    /* Align stack pointer down to 16 bytes */
+    str_ptr &= ~15ULL;
+
+    /* --- Phase 2: build the stack frame --- */
+    /* Layout (top=high, rsp=low):
+     *   auxv[n], ..., auxv[0], AT_NULL(2 words)
+     *   NULL
+     *   envp[n-1], ..., envp[0]
+     *   NULL
+     *   argv[n-1], ..., argv[0]
+     *   argc
+     *   <rsp>
+     */
+
+    /* Count aux entries: we push 9 entries + AT_NULL */
+    int n_aux = 9 + 1;  /* +1 for AT_NULL */
+    /* Total words on stack:
+     *   1 (argc) + (argc+1) (argv+NULL) + (envc+1) (envp+NULL) + n_aux*2 (auxv pairs) */
+    int n_words = 1 + (argc + 1) + (envc + 1) + n_aux * 2;
+    uint64_t rsp = str_ptr - (uint64_t)(n_words * 8);
+    rsp &= ~15ULL;  /* 16-byte align */
+
+    uint64_t cur = rsp;
+
+    /* argc */
+    write_u64_uva(pml4, cur, (uint64_t)argc); cur += 8;
+
+    /* argv pointers */
+    for (int i = 0; i < argc; i++) {
+        write_u64_uva(pml4, cur, argv_uva[i]); cur += 8;
+    }
+    write_u64_uva(pml4, cur, 0); cur += 8;  /* NULL */
+
+    /* envp pointers */
+    for (int i = 0; i < envc; i++) {
+        write_u64_uva(pml4, cur, envp_uva[i]); cur += 8;
+    }
+    write_u64_uva(pml4, cur, 0); cur += 8;  /* NULL */
+
+    /* Auxiliary vector */
+    #define AUX(t, v) do { \
+        write_u64_uva(pml4, cur, (uint64_t)(t)); cur += 8; \
+        write_u64_uva(pml4, cur, (uint64_t)(v)); cur += 8; \
+    } while (0)
+
+    AUX(AT_PHDR,   main_res->phdr_vaddr);
+    AUX(AT_PHENT,  64);   /* sizeof(elf64_phdr_t) */
+    AUX(AT_PHNUM,  main_res->phdr_count);
+    AUX(AT_PAGESZ, 4096);
+    AUX(AT_BASE,   interp_base);
+    AUX(AT_FLAGS,  0);
+    AUX(AT_ENTRY,  main_res->entry);
+    AUX(AT_RANDOM, at_random_uva);
+    AUX(AT_SECURE, 0);
+    AUX(AT_NULL,   0);
+
+    #undef AUX
+
+    return rsp;
 }
