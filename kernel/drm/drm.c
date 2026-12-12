@@ -286,32 +286,32 @@ static int64_t drm_gem_close(drm_client_t *client, void *data) {
 
 static int64_t drm_get_cap(drm_client_t *client, void *data) {
     (void)client;
-    struct drm_get_cap *cap = data;
-    switch (cap->capability) {
-    case DRM_CAP_DUMB_BUFFER:          cap->value = 1; return 0;
-    case DRM_CAP_VBLANK_HIGH_CRTC:     cap->value = 1; return 0;
-    case DRM_CAP_DUMB_PREFERRED_DEPTH: cap->value = 0; return 0;
-    case DRM_CAP_DUMB_PREFER_SHADOW:   cap->value = 0; return 0;
-    case DRM_CAP_PRIME:                cap->value = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT; return 0;
-    case DRM_CAP_TIMESTAMP_MONOTONIC:  cap->value = 1; return 0;
-    case DRM_CAP_ASYNC_PAGE_FLIP:      cap->value = 0; return 0;
+    struct drm_get_cap *request = data;
+    switch (request->capability) {
+    case DRM_CAP_DUMB_BUFFER:          request->value = 1; return 0;
+    case DRM_CAP_VBLANK_HIGH_CRTC:     request->value = 1; return 0;
+    case DRM_CAP_DUMB_PREFERRED_DEPTH: request->value = 0; return 0;
+    case DRM_CAP_DUMB_PREFER_SHADOW:   request->value = 0; return 0;
+    case DRM_CAP_PRIME:                request->value = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT; return 0;
+    case DRM_CAP_TIMESTAMP_MONOTONIC:  request->value = 1; return 0;
+    case DRM_CAP_ASYNC_PAGE_FLIP:      request->value = 0; return 0;
     case DRM_CAP_CURSOR_WIDTH:
-    case DRM_CAP_CURSOR_HEIGHT:        cap->value = DRM_CURSOR_SIZE; return 0;
-    case DRM_CAP_ADDFB2_MODIFIERS:     cap->value = 0; return 0;
-    case DRM_CAP_PAGE_FLIP_TARGET:     cap->value = 0; return 0;
-    case DRM_CAP_CRTC_IN_VBLANK_EVENT: cap->value = 1; return 0;
+    case DRM_CAP_CURSOR_HEIGHT:        request->value = DRM_CURSOR_SIZE; return 0;
+    case DRM_CAP_ADDFB2_MODIFIERS:     request->value = 0; return 0;
+    case DRM_CAP_PAGE_FLIP_TARGET:     request->value = 0; return 0;
+    case DRM_CAP_CRTC_IN_VBLANK_EVENT: request->value = 1; return 0;
     case DRM_CAP_SYNCOBJ:
-    case DRM_CAP_SYNCOBJ_TIMELINE:     cap->value = 0; return 0;
+    case DRM_CAP_SYNCOBJ_TIMELINE:     request->value = 0; return 0;
     default:                           return -EINVAL;
     }
 }
 
-/* No atomic or universal-plane support yet, so only the two passive caps are accepted. */
+/* No atomic or universal-plane support yet, so only the two passive client capabilities are accepted. */
 static int64_t drm_set_client_cap(drm_client_t *client, void *data) {
     (void)client;
-    struct drm_set_client_cap *cap = data;
-    if (cap->value > 1) return -EINVAL;
-    switch (cap->capability) {
+    struct drm_set_client_cap *request = data;
+    if (request->value > 1) return -EINVAL;
+    switch (request->capability) {
     case DRM_CLIENT_CAP_STEREO_3D:
     case DRM_CLIENT_CAP_ASPECT_RATIO:  return 0;
     case DRM_CLIENT_CAP_ATOMIC:        return -EOPNOTSUPP;

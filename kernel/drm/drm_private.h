@@ -6,6 +6,7 @@
 
 /* Linux errno values */
 #define ENOENT      2
+#define EIO         5
 #define EBADF       9
 #define EAGAIN      11
 #define ENOMEM      12
@@ -18,7 +19,6 @@
 #define ENOSPC      28
 #define ENOSYS      38
 #define EOPNOTSUPP  95
-#define EIO         5
 
 #define DRM_CLIENT_MAX        8
 #define DRM_HANDLE_MAX        64
@@ -40,7 +40,7 @@ typedef struct gem_object {
     uint64_t size;
     uint64_t map_offset;
     uint64_t last_fence_id;
-    uint32_t width, height, pitch;   /* pitch 0: layout owned by the host (3D resource) */
+    uint32_t pitch;                  /* 0: layout owned by the host (3D resource) */
     int      host_resource_created;
     int      is_3d;
     int      mapped;

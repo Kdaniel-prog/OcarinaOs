@@ -15,6 +15,9 @@
 #define DRM_CRTC_MASK             1
 #define DRM_ENCODER_MASK          1
 #define DRM_KEEP_CURRENT_FRAMEBUFFER 0xFFFFFFFFu
+#define BITS_PER_PIXEL            32
+#define LEGACY_DEPTH_XRGB         24
+#define LEGACY_DEPTH_ARGB         32
 
 /* Synthetic reduced-blanking timings for the virtual display. */
 #define MODE_REFRESH_HERTZ         60
@@ -356,8 +359,8 @@ int64_t drm_mode_addfb(drm_client_t *client, void *data) {
     struct drm_mode_fb_cmd *legacy = data;
     struct drm_mode_fb_cmd2 command;
     drm_zero(&command, sizeof(command));
-    if (legacy->bpp == 32 && legacy->depth == 24) command.pixel_format = DRM_FORMAT_XRGB8888;
-    else if (legacy->bpp == 32 && legacy->depth == 32) command.pixel_format = DRM_FORMAT_ARGB8888;
+    if (legacy->bpp == BITS_PER_PIXEL && legacy->depth == LEGACY_DEPTH_XRGB) command.pixel_format = DRM_FORMAT_XRGB8888;
+    else if (legacy->bpp == BITS_PER_PIXEL && legacy->depth == LEGACY_DEPTH_ARGB) command.pixel_format = DRM_FORMAT_ARGB8888;
     else return -EINVAL;
     command.width = legacy->width;
     command.height = legacy->height;
@@ -380,13 +383,11 @@ int64_t drm_mode_rmfb(drm_client_t *client, void *data) {
 int64_t drm_mode_create_dumb(drm_client_t *client, void *data) {
     struct drm_mode_create_dumb *dumb = data;
     if (!dumb->width || !dumb->height || !dumb->bpp || dumb->flags) return -EINVAL;
-    if (dumb->bpp != DRM_BYTES_PER_PIXEL * 8 || dumb->width > DRM_DIMENSION_MAX || dumb->height > DRM_DIMENSION_MAX)
+    if (dumb->bpp != BITS_PER_PIXEL || dumb->width > DRM_DIMENSION_MAX || dumb->height > DRM_DIMENSION_MAX)
         return -EINVAL;
     uint32_t pitch = dumb->width * DRM_BYTES_PER_PIXEL;
     gem_object_t *object = gem_object_allocate((uint64_t)pitch * dumb->height);
     if (!object) return -ENOMEM;
-    object->width = dumb->width;
-    object->height = dumb->height;
     object->pitch = pitch;
     int created = virtio_gpu_resource_create_2d(object->resource_id, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, dumb->width, dumb->height);
     int64_t result = gem_object_publish(client, object, created, &dumb->handle);

@@ -62,17 +62,17 @@ int64_t virtgpu_getparam(drm_client_t *client, void *data) {
 
 int64_t virtgpu_get_caps(drm_client_t *client, void *data) {
     (void)client;
-    struct drm_virtgpu_get_caps *caps = data;
+    struct drm_virtgpu_get_caps *request = data;
     if (virtio_gpu_capset_count() == 0) return -ENOSYS;
-    if (caps->size == 0) return -EINVAL;
+    if (request->size == 0) return -EINVAL;
     virtio_gpu_capset_t capset;
     int index = 0;
-    while (virtio_gpu_capset_info(index, &capset) && (capset.id != caps->cap_set_id || capset.max_version < caps->cap_set_ver))
+    while (virtio_gpu_capset_info(index, &capset) && (capset.id != request->cap_set_id || capset.max_version < request->cap_set_ver))
         index++;
     if (index == virtio_gpu_capset_count()) return -EINVAL;
-    uint32_t size = caps->size < capset.max_size ? caps->size : capset.max_size;
-    if (!drm_user_range_valid(caps->addr, size)) return -EFAULT;
-    return virtio_gpu_capset_read(capset.id, caps->cap_set_ver, (void *)caps->addr, size) ? 0 : -EIO;
+    uint32_t size = request->size < capset.max_size ? request->size : capset.max_size;
+    if (!drm_user_range_valid(request->addr, size)) return -EFAULT;
+    return virtio_gpu_capset_read(capset.id, request->cap_set_ver, (void *)request->addr, size) ? 0 : -EIO;
 }
 
 int64_t virtgpu_context_init(drm_client_t *client, void *data) {
@@ -118,8 +118,6 @@ int64_t virtgpu_resource_create(drm_client_t *client, void *data) {
     }
     gem_object_t *object = gem_object_allocate(create->size ? create->size : DRM_PAGE_SIZE);
     if (!object) return -ENOMEM;
-    object->width = create->width;
-    object->height = create->height;
     object->is_3d = virgl;
     object->pitch = virgl ? 0 : create->width * DRM_BYTES_PER_PIXEL;
     int created;

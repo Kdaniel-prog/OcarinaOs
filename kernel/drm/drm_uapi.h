@@ -69,7 +69,6 @@ struct drm_event_vblank {
 #define DRM_PRIME_CAP_EXPORT          0x2
 
 #define DRM_CLIENT_CAP_STEREO_3D            1
-#define DRM_CLIENT_CAP_UNIVERSAL_PLANES     2
 #define DRM_CLIENT_CAP_ATOMIC               3
 #define DRM_CLIENT_CAP_ASPECT_RATIO         4
 
