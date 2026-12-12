@@ -38,7 +38,6 @@ typedef struct {
 
 static io_apic_t io_apics[ACPI_MAXIMUM_IO_APICS];
 static int io_apic_count;
-static uint32_t bootstrap_apic_id;
 static spinlock_t io_apic_lock = SPINLOCK_INITIALIZER;
 
 static uint32_t io_apic_read(const io_apic_t *io_apic, uint32_t register_index) {
@@ -74,7 +73,6 @@ static void io_apic_set_entry(const io_apic_t *io_apic, uint32_t input, uint32_t
 
 void io_apic_initialize(void) {
     legacy_pic_disable();
-    bootstrap_apic_id = local_apic_id();
     const acpi_platform_t *platform = acpi_platform();
     for (int index = 0; index < platform->io_apic_count; index++) {
         io_apic_t *io_apic = &io_apics[io_apic_count++];
@@ -129,7 +127,7 @@ static void io_apic_program_legacy_irq(uint8_t irq, uint32_t low_bits) {
     }
     uint64_t flags = spinlock_acquire_save(&io_apic_lock);
     io_apic_set_entry(io_apic, global_interrupt - io_apic->global_interrupt_base, low_bits | redirection_flags,
-                      bootstrap_apic_id << IO_APIC_DESTINATION_SHIFT);
+                      local_apic_bootstrap_id() << IO_APIC_DESTINATION_SHIFT);
     spinlock_release_restore(&io_apic_lock, flags);
 }
 

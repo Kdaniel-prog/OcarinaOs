@@ -86,6 +86,7 @@ expect_no_crash "$hardware_log"                                 "no CPU exceptio
 expect_line "$hardware_log" "[ACPI] MADT: 4 CPUs"                 "ACPI: MADT lists 4 CPUs"
 expect_line "$hardware_log" "[APIC] IOAPIC routing active"        "IOAPIC replaces the 8259 PIC"
 expect_line "$hardware_log" "[APIC] LAPIC timer calibrated"       "LAPIC timer drives the system tick"
+expect_line "$hardware_log" "[PCI] ECAM configuration access"     "PCIe ECAM configuration access (MCFG)"
 # --- USB + Bluetooth checks ---
 # --- storage + HD Audio checks ---
 # --- Ethernet checks ---

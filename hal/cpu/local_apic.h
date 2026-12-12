@@ -8,6 +8,7 @@ void local_apic_initialize_bootstrap(uint64_t physical_address);
 void local_apic_initialize_application_processor(void);
 
 uint32_t local_apic_id(void);
+uint32_t local_apic_bootstrap_id(void);   /* destination of IOAPIC and MSI interrupts */
 void     local_apic_end_of_interrupt(void);
 
 /* Count LAPIC timer ticks across reference_ticks ticks of *reference_counter; returns ticks per reference tick. */

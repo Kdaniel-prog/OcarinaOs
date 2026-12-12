@@ -1,7 +1,10 @@
-/* hal/bus/pci.c — PCI enumeration and configuration access through ports 0xCF8/0xCFC (ECAM: docs/hardware.md). */
+/* hal/bus/pci.c — PCI enumeration, configuration access (PCIe ECAM, port 0xCF8/0xCFC fallback), MSI/MSI-X; see docs/drivers/platform.md. */
 #include "pci.h"
 #include "cpu/port_io.h"
+#include "cpu/local_apic.h"
+#include "platform/acpi.h"
 #include "platform/serial.h"
+#include "../../kernel/mm/vmm.h"
 #include <stddef.h>
 
 #define PCI_CONFIGURATION_ADDRESS_PORT 0xCF8
@@ -14,6 +17,32 @@
 #define PCI_VENDOR_NONE                0xFFFF
 #define PCI_HEADER_MULTIFUNCTION       0x80
 #define PCI_STATUS_CAPABILITY_LIST     0x0010
+#define PCI_LEGACY_CONFIGURATION_SIZE  0x100
+#define PCI_ALL_ONES                   0xFFFFFFFFu
+
+#define ECAM_BUS_SHIFT       20
+#define ECAM_DEVICE_SHIFT    15
+#define ECAM_FUNCTION_SHIFT  12
+#define ECAM_BUS_WINDOW_SIZE (1u << ECAM_BUS_SHIFT)
+
+#define PCI_CLASS_BRIDGE            0x06
+#define PCI_SUBCLASS_PCI_BRIDGE     0x04
+#define PCI_OFFSET_SECONDARY_BUS    0x19
+
+#define PCI_COMMAND_INTERRUPT_DISABLE 0x0400
+
+#define MSI_ADDRESS_BASE              0xFEE00000u
+#define MSI_ADDRESS_DESTINATION_SHIFT 12
+#define MSI_CONTROL_ENABLE            0x0001
+#define MSI_CONTROL_MULTIPLE_ENABLE   0x0070
+#define MSI_CONTROL_64_BIT            0x0080
+#define MSI_CONTROL_PER_VECTOR_MASK   0x0100
+#define MSIX_CONTROL_TABLE_SIZE_MASK  0x07FF
+#define MSIX_CONTROL_FUNCTION_MASK    0x4000
+#define MSIX_CONTROL_ENABLE           0x8000
+#define MSIX_TABLE_BAR_MASK           0x7
+#define MSIX_TABLE_ENTRY_SIZE         16
+#define MSIX_ENTRY_VECTOR_MASKED      0x1
 
 #define PCI_OFFSET_VENDOR_DEVICE   0x00
 #define PCI_OFFSET_COMMAND         0x04
@@ -25,40 +54,65 @@
 #define PCI_OFFSET_INTERRUPT       0x3C
 
 static pci_device_t pci_devices[PCI_MAXIMUM_DEVICES];
+static volatile uint32_t *msix_tables[PCI_MAXIMUM_DEVICES];
 static int pci_devices_found = 0;
+
+/* Segment-0 ECAM window from the MCFG; each bus's 1 MiB is mapped on first access. */
+static uint64_t ecam_physical_address;
+static uint8_t  ecam_start_bus;
+static uint8_t  ecam_end_bus;
+static volatile uint8_t *ecam_bus_windows[PCI_BUS_COUNT];
 
 static uint32_t pci_address(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset) {
     return PCI_ENABLE_BIT | ((uint32_t)bus << 16) | ((uint32_t)device << 11) | ((uint32_t)function << 8) | (offset & 0xFC);
 }
 
-static uint32_t pci_raw_read32(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset) {
-    port_write32(PCI_CONFIGURATION_ADDRESS_PORT, pci_address(bus, device, function, offset));
+static volatile uint32_t *pci_ecam_register(uint8_t bus, uint8_t device, uint8_t function, uint16_t offset) {
+    if (!ecam_physical_address || bus < ecam_start_bus || bus > ecam_end_bus) return NULL;
+    if (!ecam_bus_windows[bus]) {
+        uint64_t bus_physical_address = ecam_physical_address + ((uint64_t)(bus - ecam_start_bus) << ECAM_BUS_SHIFT);
+        ecam_bus_windows[bus] = (volatile uint8_t *)vmm_map_mmio(bus_physical_address, ECAM_BUS_WINDOW_SIZE);
+    }
+    uint32_t function_offset = ((uint32_t)device << ECAM_DEVICE_SHIFT) | ((uint32_t)function << ECAM_FUNCTION_SHIFT);
+    return (volatile uint32_t *)(ecam_bus_windows[bus] + function_offset + (offset & 0xFFC));
+}
+
+static uint32_t pci_raw_read32(uint8_t bus, uint8_t device, uint8_t function, uint16_t offset) {
+    volatile uint32_t *ecam_register = pci_ecam_register(bus, device, function, offset);
+    if (ecam_register) return *ecam_register;
+    if (offset >= PCI_LEGACY_CONFIGURATION_SIZE) return PCI_ALL_ONES;
+    port_write32(PCI_CONFIGURATION_ADDRESS_PORT, pci_address(bus, device, function, (uint8_t)offset));
     return port_read32(PCI_CONFIGURATION_DATA_PORT);
 }
 
-uint32_t pci_configuration_read32(const pci_device_t *device, uint8_t offset) {
+uint32_t pci_configuration_read32(const pci_device_t *device, uint16_t offset) {
     return pci_raw_read32(device->bus, device->device, device->function, offset);
 }
 
-uint16_t pci_configuration_read16(const pci_device_t *device, uint8_t offset) {
+uint16_t pci_configuration_read16(const pci_device_t *device, uint16_t offset) {
     return (uint16_t)(pci_configuration_read32(device, offset) >> ((offset & 2) * 8));
 }
 
-uint8_t pci_configuration_read8(const pci_device_t *device, uint8_t offset) {
+uint8_t pci_configuration_read8(const pci_device_t *device, uint16_t offset) {
     return (uint8_t)(pci_configuration_read32(device, offset) >> ((offset & 3) * 8));
 }
 
-void pci_configuration_write32(const pci_device_t *device, uint8_t offset, uint32_t value) {
-    port_write32(PCI_CONFIGURATION_ADDRESS_PORT, pci_address(device->bus, device->device, device->function, offset));
+void pci_configuration_write32(const pci_device_t *device, uint16_t offset, uint32_t value) {
+    volatile uint32_t *ecam_register = pci_ecam_register(device->bus, device->device, device->function, offset);
+    if (ecam_register) { *ecam_register = value; return; }
+    if (offset >= PCI_LEGACY_CONFIGURATION_SIZE) return;
+    port_write32(PCI_CONFIGURATION_ADDRESS_PORT, pci_address(device->bus, device->device, device->function, (uint8_t)offset));
     port_write32(PCI_CONFIGURATION_DATA_PORT, value);
 }
 
-void pci_configuration_write16(const pci_device_t *device, uint8_t offset, uint16_t value) {
+void pci_configuration_write16(const pci_device_t *device, uint16_t offset, uint16_t value) {
     uint32_t shift = (offset & 2) * 8;
     uint32_t dword = pci_configuration_read32(device, offset);
     dword = (dword & ~(0xFFFFu << shift)) | ((uint32_t)value << shift);
     pci_configuration_write32(device, offset, dword);
 }
+
+static void pci_scan_bus(uint8_t bus);
 
 static void pci_record_function(uint8_t bus, uint8_t slot, uint8_t function) {
     if (pci_devices_found >= PCI_MAXIMUM_DEVICES) return;
@@ -77,20 +131,55 @@ static void pci_record_function(uint8_t bus, uint8_t slot, uint8_t function) {
     device->class_code = (uint8_t)(class_revision >> 24);
     device->interrupt_line = (uint8_t)interrupt;
     device->interrupt_pin = (uint8_t)(interrupt >> 8);
+    if (device->class_code == PCI_CLASS_BRIDGE && device->subclass == PCI_SUBCLASS_PCI_BRIDGE) {
+        uint8_t secondary_bus = pci_configuration_read8(device, PCI_OFFSET_SECONDARY_BUS);
+        if (secondary_bus > bus) pci_scan_bus(secondary_bus);
+    }
 }
 
+static int pci_function_present(uint8_t bus, uint8_t slot, uint8_t function) {
+    return (uint16_t)pci_raw_read32(bus, slot, function, PCI_OFFSET_VENDOR_DEVICE) != PCI_VENDOR_NONE;
+}
+
+static uint8_t pci_function_count(uint8_t bus, uint8_t slot) {
+    uint8_t header_type = (uint8_t)(pci_raw_read32(bus, slot, 0, PCI_OFFSET_HEADER_TYPE & 0xFC) >> 16);
+    return (header_type & PCI_HEADER_MULTIFUNCTION) ? PCI_FUNCTIONS_PER_SLOT : 1;
+}
+
+/* Depth-first through PCI-to-PCI bridges, so only buses that exist are touched (and ECAM-mapped). */
+static void pci_scan_bus(uint8_t bus) {
+    for (uint8_t slot = 0; slot < PCI_SLOTS_PER_BUS; slot++) {
+        if (!pci_function_present(bus, slot, 0)) continue;
+        uint8_t function_count = pci_function_count(bus, slot);
+        for (uint8_t function = 0; function < function_count; function++)
+            if (pci_function_present(bus, slot, function)) pci_record_function(bus, slot, function);
+    }
+}
+
+static void pci_select_configuration_access(void) {
+    const acpi_platform_t *platform = acpi_platform();
+    for (int index = 0; index < platform->ecam_region_count; index++) {
+        if (platform->ecam_regions[index].segment != 0) continue;
+        ecam_physical_address = platform->ecam_regions[index].physical_address;
+        ecam_start_bus = platform->ecam_regions[index].start_bus;
+        ecam_end_bus = platform->ecam_regions[index].end_bus;
+        serial_puts("[PCI] ECAM configuration access at 0x");
+        serial_put_hex(ecam_physical_address);
+        serial_puts("\n");
+        return;
+    }
+    serial_puts("[PCI] port I/O configuration access (no MCFG)\n");
+}
+
+/* A multi-function host bridge at 00:00 means one root bus per function. */
 void pci_initialize(void) {
     pci_devices_found = 0;
-    for (uint32_t bus = 0; bus < PCI_BUS_COUNT; bus++) {
-        for (uint8_t slot = 0; slot < PCI_SLOTS_PER_BUS; slot++) {
-            if ((uint16_t)pci_raw_read32((uint8_t)bus, slot, 0, PCI_OFFSET_VENDOR_DEVICE) == PCI_VENDOR_NONE) continue;
-            uint8_t header_type = (uint8_t)(pci_raw_read32((uint8_t)bus, slot, 0, PCI_OFFSET_HEADER_TYPE & 0xFC) >> 16);
-            uint8_t function_count = (header_type & PCI_HEADER_MULTIFUNCTION) ? PCI_FUNCTIONS_PER_SLOT : 1;
-            for (uint8_t function = 0; function < function_count; function++) {
-                if ((uint16_t)pci_raw_read32((uint8_t)bus, slot, function, PCI_OFFSET_VENDOR_DEVICE) == PCI_VENDOR_NONE) continue;
-                pci_record_function((uint8_t)bus, slot, function);
-            }
-        }
+    pci_select_configuration_access();
+    if (pci_function_count(0, 0) == 1) {
+        pci_scan_bus(0);
+    } else {
+        for (uint8_t function = 0; function < PCI_FUNCTIONS_PER_SLOT; function++)
+            if (pci_function_present(0, 0, function)) pci_scan_bus(function);
     }
     serial_puts("[PCI] Enumerated ");
     serial_put_decimal((uint64_t)pci_devices_found);
@@ -165,4 +254,86 @@ uint8_t pci_find_capability(const pci_device_t *device, uint8_t capability_id, u
         offset = (uint8_t)(pci_configuration_read8(device, (uint8_t)(offset + 1)) & 0xFC);
     }
     return 0;
+}
+
+/* ── MSI / MSI-X (see docs/drivers/platform.md) ─────────────────────────────── */
+
+static uint32_t msi_message_address(void) {
+    return MSI_ADDRESS_BASE | (local_apic_bootstrap_id() << MSI_ADDRESS_DESTINATION_SHIFT);
+}
+
+static void pci_disable_legacy_interrupt(const pci_device_t *device) {
+    pci_enable(device, PCI_COMMAND_INTERRUPT_DISABLE);
+}
+
+int pci_enable_msi(const pci_device_t *device, uint8_t vector) {
+    uint8_t capability = pci_find_capability(device, PCI_CAPABILITY_MSI, 0);
+    if (!capability) return -1;
+    uint16_t control = pci_configuration_read16(device, (uint16_t)(capability + 2));
+    uint16_t data_offset = (control & MSI_CONTROL_64_BIT) ? 12 : 8;
+    pci_configuration_write32(device, (uint16_t)(capability + 4), msi_message_address());
+    if (control & MSI_CONTROL_64_BIT) pci_configuration_write32(device, (uint16_t)(capability + 8), 0);
+    pci_configuration_write16(device, (uint16_t)(capability + data_offset), vector);
+    if (control & MSI_CONTROL_PER_VECTOR_MASK) pci_configuration_write32(device, (uint16_t)(capability + data_offset + 4), 0);
+    control = (uint16_t)((control & ~MSI_CONTROL_MULTIPLE_ENABLE) | MSI_CONTROL_ENABLE);
+    pci_configuration_write16(device, (uint16_t)(capability + 2), control);
+    pci_disable_legacy_interrupt(device);
+    return 0;
+}
+
+uint16_t pci_msix_table_size(const pci_device_t *device) {
+    uint8_t capability = pci_find_capability(device, PCI_CAPABILITY_MSIX, 0);
+    if (!capability) return 0;
+    return (uint16_t)((pci_configuration_read16(device, (uint16_t)(capability + 2)) & MSIX_CONTROL_TABLE_SIZE_MASK) + 1);
+}
+
+/* Reads the BAR without the size probe, which would disturb a device that is already decoding. */
+static uint64_t pci_bar_physical_address(const pci_device_t *device, int bar_index) {
+    uint16_t offset = (uint16_t)(PCI_OFFSET_BAR0 + bar_index * 4);
+    uint32_t low = pci_configuration_read32(device, offset);
+    uint64_t address = low & ~0xFull;
+    if (((low >> 1) & 3) == 2 && bar_index < 5)
+        address |= (uint64_t)pci_configuration_read32(device, (uint16_t)(offset + 4)) << 32;
+    return address;
+}
+
+static volatile uint32_t *pci_msix_table(const pci_device_t *device, uint8_t capability, uint16_t table_size) {
+    int device_index = (int)(device - pci_devices);
+    if (device_index < 0 || device_index >= pci_devices_found) return NULL;
+    if (!msix_tables[device_index]) {
+        uint32_t table_location = pci_configuration_read32(device, (uint16_t)(capability + 4));
+        uint64_t bar_address = pci_bar_physical_address(device, (int)(table_location & MSIX_TABLE_BAR_MASK));
+        if (!bar_address) return NULL;
+        uint64_t table_address = bar_address + (table_location & ~(uint32_t)MSIX_TABLE_BAR_MASK);
+        msix_tables[device_index] = (volatile uint32_t *)vmm_map_mmio(table_address, (uint64_t)table_size * MSIX_TABLE_ENTRY_SIZE);
+    }
+    return msix_tables[device_index];
+}
+
+int pci_enable_msix(const pci_device_t *device, uint16_t entry_index, uint8_t vector) {
+    uint8_t capability = pci_find_capability(device, PCI_CAPABILITY_MSIX, 0);
+    uint16_t table_size = pci_msix_table_size(device);
+    if (!capability || entry_index >= table_size) return -1;
+    pci_enable(device, PCI_COMMAND_MEMORY_SPACE);
+    volatile uint32_t *table = pci_msix_table(device, capability, table_size);
+    if (!table) return -1;
+    uint16_t control = pci_configuration_read16(device, (uint16_t)(capability + 2));
+    pci_configuration_write16(device, (uint16_t)(capability + 2), (uint16_t)(control | MSIX_CONTROL_ENABLE | MSIX_CONTROL_FUNCTION_MASK));
+    volatile uint32_t *entry = table + entry_index * (MSIX_TABLE_ENTRY_SIZE / sizeof(uint32_t));
+    entry[3] = MSIX_ENTRY_VECTOR_MASKED;
+    entry[0] = msi_message_address();
+    entry[1] = 0;
+    entry[2] = vector;
+    entry[3] = 0;
+    pci_configuration_write16(device, (uint16_t)(capability + 2), (uint16_t)((control | MSIX_CONTROL_ENABLE) & ~MSIX_CONTROL_FUNCTION_MASK));
+    pci_disable_legacy_interrupt(device);
+    return 0;
+}
+
+int pci_attach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context) {
+    int vector = idt_allocate_vector(handler, context);
+    if (vector < 0) return -1;
+    if (pci_enable_msix(device, 0, (uint8_t)vector) == 0 || pci_enable_msi(device, (uint8_t)vector) == 0) return vector;
+    idt_register_handler((uint8_t)vector, NULL, NULL);
+    return -1;
 }
