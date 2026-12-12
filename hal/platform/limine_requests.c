@@ -35,3 +35,10 @@ struct limine_efi_system_table_request limine_efi_st_request = {
     .revision = 0,
     .response = NULL
 };
+
+__attribute__((used, section(".limine_requests")))
+struct limine_rsdp_request limine_rsdp_request = {
+    .id = LIMINE_RSDP_REQUEST,
+    .revision = 0,
+    .response = NULL
+};

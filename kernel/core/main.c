@@ -6,6 +6,7 @@
 #include "display/gfx.h"
 #include "display/virtio_gpu.h"
 #include "platform/limine_requests.h"
+#include "platform/acpi.h"
 #include "cpu/idt.h"
 #include "platform/pit.h"
 #include "cpu/gdt.h"
@@ -264,6 +265,7 @@ void kmain(void) {
         ::: "rax"
     );
     heap_init();
+    acpi_initialize();
 
     /* ── Framebuffer — use whatever QEMU/Limine negotiated ─────────── */
     if (limine_fb_request.response &&

@@ -36,6 +36,7 @@ C_SRCS  := kernel/core/main.c \
             hal/input/mouse.c \
             hal/platform/firmware.c \
             hal/platform/limine_requests.c \
+            hal/platform/acpi.c \
             hal/cpu/idt.c \
             hal/platform/pit.c \
             hal/cpu/gdt.c \

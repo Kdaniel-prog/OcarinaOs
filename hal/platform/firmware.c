@@ -2,6 +2,7 @@
 #include "serial.h"
 #include "display/fb.h"
 #include "limine_requests.h"
+#include "acpi.h"
 #include <stdint.h>
 
 /* ── Minimal EFI type definitions ────────────────────────────────────────── */
@@ -98,12 +99,12 @@ static EFI_RUNTIME_SERVICES *get_runtime_services(void) {
 /* ── Public API ──────────────────────────────────────────────────────────── */
 
 void firmware_enter_setup(void) {
-    EFI_RUNTIME_SERVICES *rt = get_runtime_services();
+    EFI_RUNTIME_SERVICES *runtime_services = get_runtime_services();
 
-    if (rt && rt->SetVariable && rt->ResetSystem) {
+    if (runtime_services && runtime_services->SetVariable && runtime_services->ResetSystem) {
         /* Ask firmware to boot to setup UI on next reset */
         uint64_t flags = EFI_OS_INDICATIONS_BOOT_TO_FW_UI;
-        rt->SetVariable(
+        runtime_services->SetVariable(
             os_indications_name,
             &efi_global_var_guid,
             EFI_VARIABLE_NV |
@@ -113,45 +114,25 @@ void firmware_enter_setup(void) {
             &flags
         );
         serial_puts("[FW] OsIndications set — rebooting to firmware setup...\n");
-        rt->ResetSystem(EFI_RESET_WARM, 0, 0, (void*)0);
-        /* Should not reach here */
+        runtime_services->ResetSystem(EFI_RESET_WARM, 0, 0, (void*)0);
     }
 
-    /* Fallback: simple cold reboot via PS/2 controller reset line */
-    serial_puts("[FW] No EFI runtime — issuing cold reboot via KBC.\n");
+    serial_puts("[FW] No EFI runtime, rebooting through ACPI.\n");
     fb_set_color(FB_COL_YELLOW, FB_COL_BG);
     fb_puts(" Rebooting (no UEFI runtime available)...\n");
     fb_set_color(FB_COL_FG, FB_COL_BG);
-    __asm__ volatile ("mov $0xFE, %%al; out %%al, $0x64" ::: "rax");
-    for (;;) __asm__ volatile ("hlt");
+    acpi_reset();
 }
 
 void firmware_shutdown(void) {
-    EFI_RUNTIME_SERVICES *rt = get_runtime_services();
+    EFI_RUNTIME_SERVICES *runtime_services = get_runtime_services();
 
-    if (rt && rt->ResetSystem) {
+    if (runtime_services && runtime_services->ResetSystem) {
         serial_puts("[FW] EFI shutdown.\n");
-        rt->ResetSystem(EFI_RESET_SHUTDOWN, 0, 0, (void*)0);
-        /* Should not reach here */
+        runtime_services->ResetSystem(EFI_RESET_SHUTDOWN, 0, 0, (void*)0);
     }
 
-    /* ACPI S5 shutdown — QEMU PIIX4 ACPI PM1a_CNT at 0x604 */
-    serial_puts("[FW] ACPI power-off via port 0x604.\n");
-    __asm__ volatile (
-        "mov $0x2000, %%ax\n\t"
-        "mov $0x604,  %%dx\n\t"
-        "out %%ax, %%dx"
-        ::: "rax", "rdx"
-    );
-
-    /* Fallback for QEMU TCG without ACPI: ISA DMA shutdown trick */
-    __asm__ volatile (
-        "mov $0x34, %%al\n\t"
-        "out %%al, $0x70\n\t"   /* CMOS reg 0x34 */
-        "mov $0x00, %%al\n\t"
-        "out %%al, $0x71"
-        ::: "rax"
-    );
-
-    for (;;) __asm__ volatile ("hlt");
+    acpi_power_off();
+    serial_puts("[FW] power-off failed, halting.\n");
+    for (;;) __asm__ volatile ("cli; hlt");
 }
