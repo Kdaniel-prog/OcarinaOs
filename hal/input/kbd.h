@@ -8,11 +8,14 @@ void kbd_init(void);
 int  kbd_poll(void);    /* returns char or -1 if buffer empty (non-blocking) */
 int  kbd_getc(void);    /* blocks (hlt) until a key is available             */
 
+/* Feeds one scancode set 1 byte (0xE0 prefix allowed) from any keyboard source, PS/2 or USB HID. */
+void keyboard_process_scancode(uint8_t scancode);
+
 /* Modifier state */
 int kbd_ctrl_held (void);
 int kbd_shift_held(void);
 int kbd_altgr_held(void);   /* Right Alt / AltGr */
-int kbd_key_held(uint8_t sc); /* 1 if scancode sc is currently pressed */
+int kbd_key_held(uint8_t scancode); /* 1 if the scancode is currently pressed */
 
 /* Common scancodes for kbd_key_held() */
 #define KBD_SC_BACKSPACE  0x0E
