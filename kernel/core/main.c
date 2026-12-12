@@ -35,6 +35,7 @@
 #include "../../hal/net/e1000.h"
 #include "storage/ata.h"
 #include "storage/ahci.h"
+#include "storage/nvme.h"
 
 volatile uint64_t tick_count = 0;
 
@@ -368,6 +369,7 @@ void kmain(void) {
     /* ── Storage and audio ──────────────────────────────────────────── */
     ata_initialize();
     ahci_initialize();
+    nvme_initialize();
     boot_splash_step(80, "Storage and audio...");
 
     /* ── Networking ─────────────────────────────────────────────────── */

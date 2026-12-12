@@ -86,6 +86,7 @@ expect_no_crash "$hardware_log"                                 "no CPU exceptio
 # --- USB + Bluetooth checks ---
 # --- storage + HD Audio checks ---
 expect_line "$hardware_log" "[AHCI] sector 0: OCARINA-TEST-DISK-sata"      "AHCI: SATA disk read"
+expect_line "$hardware_log" "[NVMe] sector 0: OCARINA-TEST-DISK-nvme"      "NVMe: disk read"
 # --- Ethernet checks ---
 
 echo
