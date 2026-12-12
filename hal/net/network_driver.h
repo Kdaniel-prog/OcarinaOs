@@ -39,3 +39,4 @@ void network_driver_report_failure(const char *driver_name, const char *reason);
 
 void virtio_net_probe(void);
 void e1000_probe(void);
+void rtl8139_probe(void);

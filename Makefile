@@ -76,6 +76,7 @@ C_SRCS  := kernel/core/main.c \
             kernel/net/socket/socket.c \
             hal/net/e1000.c \
             hal/net/virtio_net.c \
+            hal/net/rtl8139.c \
             kernel/wayland/wayland.c \
             hal/image/image.c \
             hal/image/img_bmp.c \
