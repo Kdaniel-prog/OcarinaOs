@@ -4,6 +4,8 @@
 #include "vfs.h"
 #include "ramfs.h"
 #include "ext2.h"
+#include "exfat.h"
+#include "ntfs.h"
 #include "fat.h"
 #include "platform/serial.h"
 #include <stddef.h>
@@ -13,7 +15,7 @@
 
 typedef vnode_t *(*filesystem_probe_t)(block_device_t *device);
 
-static const filesystem_probe_t probes[] = { ext2_mount, fat_mount };
+static const filesystem_probe_t probes[] = { ext2_mount, exfat_mount, ntfs_mount, fat_mount };
 
 static void mount_device(vnode_t *mount_directory, block_device_t *device) {
     for (uint64_t index = 0; index < sizeof(probes) / sizeof(probes[0]); index++) {

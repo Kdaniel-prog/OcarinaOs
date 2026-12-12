@@ -34,6 +34,7 @@ for number in $(seq -w 1 300); do printf 'entry %s\n' "$number" >"$work/sda-root
 /usr/sbin/e2fsck -fyD "$directory/filesystem-sda.img" >/dev/null 2>&1 || [ $? -le 1 ]
 
 # nvme0n1: GPT with four partitions; the primary header is damaged on purpose, so the kernel must use the backup.
+rm -f "$directory/filesystem-nvme.img" "$directory/filesystem-vda.img"   # sgdisk refuses to overwrite an old GPT
 truncate -s 64M "$directory/filesystem-nvme.img"
 /usr/sbin/sgdisk -n 1:2048:34815 -t 1:8300 -n 2:34816:67583 -t 2:0700 -n 3:67584:100351 -t 3:0700 \
     -n 4:100352:116735 -t 4:8300 "$directory/filesystem-nvme.img" >/dev/null
