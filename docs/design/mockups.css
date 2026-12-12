@@ -181,13 +181,15 @@ img.icon[src*="_chevron_"] { width: 12px; height: 12px; opacity: 0.75; }
   border-radius: var(--radius-control); background: var(--surface-card-hover); border: 1px solid var(--stroke-subtle); font-size: 13px; white-space: nowrap; }
 .button .icon { width: 16px; height: 16px; }
 .button.accent { background: var(--accent); color: var(--text-on-accent); font-weight: 600; border-color: transparent; }
+.button.disabled { background: rgba(255,255,255,0.05); color: var(--text-tertiary); border-color: var(--stroke-subtle); }
+.button.disabled img.icon { filter: invert(1); opacity: 0.45; }
 .toast-actions .button { flex: 1; }
 .text-size-large .button { font-size: 14px; }
 
 /* Context menus: shell (desktop, Explorer) and app menus */
 .context-menu { position: absolute; z-index: 2; min-width: 220px; padding: 4px; border-radius: var(--radius-window);
   background: rgba(44, 44, 48, 0.96); backdrop-filter: blur(40px); border: 1px solid var(--stroke-subtle); box-shadow: 0 16px 32px rgba(0,0,0,0.45); }
-.context-menu > div { height: 40px; display: flex; align-items: center; gap: 12px; padding: 0 12px; border-radius: var(--radius-control); white-space: nowrap; }
+.context-menu > div { height: 44px; display: flex; align-items: center; gap: 12px; padding: 0 12px; border-radius: var(--radius-control); white-space: nowrap; }
 .context-menu .icon { width: 19.2px; height: 19.2px; }
 .context-menu > div.hover { background: var(--surface-card-hover); }
 .context-menu hr { border: none; height: 1px; background: var(--stroke-subtle); margin: 4px 0; }
@@ -202,22 +204,22 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 /* Taskbar (built by shell.js) */
 .taskbar { position: absolute; left: 0; right: 0; bottom: 0; height: 48px; display: flex; align-items: center;
   background: var(--surface-acrylic); backdrop-filter: blur(60px) saturate(1.6); border-top: 1px solid var(--stroke-subtle); }
-.taskbar-apps { position: absolute; left: 50%; transform: translateX(-50%); display: flex; gap: 4px; height: 40px; }
+.taskbar-apps { position: absolute; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; height: 44px; }
 .taskbar[data-alignment="left"] .taskbar-apps { left: 8px; transform: none; }
-.taskbar-button { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control); position: relative; }
+.taskbar-button { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control); position: relative; }
 .taskbar-button .icon, .taskbar-button .ocarina-logo { width: var(--taskbar-icon-size); height: var(--taskbar-icon-size); }
 .taskbar-button.active, .taskbar-button.pressed { background: rgba(255,255,255,0.07); }
 .taskbar-button.running::after { content: ""; position: absolute; bottom: 2px; left: 50%; transform: translateX(-50%); width: 6px; height: 3px; border-radius: 2px; background: var(--text-tertiary); }
 .taskbar-button.active::after { width: 16px; background: var(--accent); }
 .taskbar-badge { position: absolute; right: 3px; top: 3px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px;
   background: var(--accent); color: var(--text-on-accent); font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center; }
-.taskbar-search { width: 200px; height: 34px; margin: 3px 4px; display: flex; align-items: center; gap: 10px; padding: 0 14px;
+.taskbar-search { width: 200px; height: 34px; margin: 0 4px; display: flex; align-items: center; gap: 10px; padding: 0 14px;
   border-radius: 17px; background: rgba(255,255,255,0.07); border: 1px solid var(--stroke-subtle); color: var(--text-tertiary); font-size: 13px; }
 .taskbar-search .icon { width: 16px; height: 16px; }
 .taskbar-search.focused { background: rgba(0,0,0,0.25); border-bottom: 2px solid var(--accent); color: var(--text-primary); }
 .text-size-large .taskbar-search { color: var(--text-secondary); font-size: 14px; }
-.tray { margin-left: auto; display: flex; align-items: center; gap: 2px; padding-right: 10px; height: 40px; }
-.tray-group { height: 40px; display: flex; align-items: center; gap: 12px; padding: 0 10px; border-radius: var(--radius-control); }
+.tray { margin-left: auto; display: flex; align-items: center; gap: 2px; padding-right: 10px; height: 44px; }
+.tray-group { height: 44px; display: flex; align-items: center; gap: 12px; padding: 0 10px; border-radius: var(--radius-control); }
 .tray-group .icon { width: 16px; height: 16px; }
 .tray-group.hover { background: rgba(255,255,255,0.07); }
 .clock { text-align: right; font-size: 12px; line-height: 1.35; padding: 0 10px; }
@@ -295,7 +297,6 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .checkbox { width: 20px; height: 20px; flex: none; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control); border: 1px solid #b0b0b0; }
 .checkbox.on { background: var(--accent); border-color: var(--accent); }
 .checkbox.on img.icon { width: 12px; height: 12px; filter: none; }
-.disabled { opacity: 0.45; }
 .link { color: var(--accent); }
 .text-field { height: var(--control-height); display: flex; align-items: center; gap: 10px; padding: 0 12px; border-radius: var(--radius-control);
   background: rgba(255,255,255,0.05); border: 1px solid var(--stroke-subtle); border-bottom-color: rgba(255,255,255,0.3); color: var(--text-secondary); }
@@ -401,7 +402,7 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .app-row .size { text-align: right; }
 .app-row.header { height: 32px; background: none; border: none; color: var(--text-secondary); font-size: 12.8px; }
 .app-row.header .sorted { display: flex; align-items: center; gap: 6px; }
-.more-button { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control); }
+.more-button { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control); }
 .more-button .icon { width: 20px; height: 20px; }
 .more-button.pressed { background: var(--surface-card-hover); }
 
@@ -542,10 +543,12 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .setup-eyebrow { color: var(--accent); font-size: 12.8px; font-weight: 600; letter-spacing: 0.02em; margin-bottom: 4px; }
 .setup-heading h1 { font-size: 30px; font-weight: 600; line-height: 1.2; }
 .setup-heading p { color: var(--text-secondary); font-size: 15px; margin-top: 6px; }
-.read-aloud-button { height: 44px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 8px 0 16px; border-radius: 22px; font-weight: 600;
-  background: var(--accent-tint); border: 1px solid rgba(76,194,255,0.55); color: #a8e2ff; }
-.read-aloud-button .icon { width: 22px; height: 22px; }
-.read-aloud-button .keycap { height: 28px; font-size: 12px; font-weight: 500; color: var(--text-secondary); background: rgba(0,0,0,0.2); border-radius: 14px; padding: 0 10px; }
+.read-aloud-control { flex: none; display: flex; align-items: center; gap: 12px; }
+.read-aloud-shortcut { display: flex; align-items: center; gap: 4px; color: var(--text-tertiary); }
+.read-aloud-shortcut .keycap { height: 28px; padding: 0 9px; color: var(--text-secondary); }
+.read-aloud-button { width: 48px; height: 48px; flex: none; display: flex; align-items: center; justify-content: center; border-radius: 50%;
+  background: var(--accent-tint); border: 1px solid rgba(76,194,255,0.55); }
+.read-aloud-button .icon { width: 24px; height: 24px; }
 .setup-page { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .setup-body { flex: 1; min-height: 0; }
 .setup-footer { height: 76px; flex: none; display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--stroke-subtle); margin: 0 -48px; padding: 0 48px; }
@@ -841,3 +844,29 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .download-parts { margin-left: auto; display: flex; gap: 16px; color: var(--text-secondary); }
 .download-parts span { display: flex; align-items: center; gap: 8px; }
 .download-parts i { width: 10px; height: 10px; border-radius: 50%; }
+
+/* Setup → Privacy defaults: one plain question per card, and a sample of the permission prompt apps show. */
+.privacy-choices .card { min-height: 88px; gap: 18px; padding: 12px 20px; }
+.privacy-choices .card > .icon { width: 28px; height: 28px; }
+.privacy-choices .card-text b { font-size: 16px; font-weight: 600; }
+.privacy-choices .card-text small { font-size: 14px; line-height: 1.45; margin-top: 4px; }
+.privacy-side { display: flex; flex-direction: column; gap: 12px; }
+.permission-prompt-sample { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 24px 24px 20px; border-radius: 12px; text-align: center;
+  background: rgba(44, 44, 48, 0.96); border: 1px solid var(--stroke-control); box-shadow: 0 16px 40px rgba(0,0,0,0.45); }
+.permission-prompt-sample > .icon { width: 56px; height: 56px; }
+.permission-prompt-sample b { font-size: 17px; font-weight: 600; line-height: 1.35; }
+.permission-prompt-sample p { color: var(--text-secondary); line-height: 1.5; }
+.permission-prompt-sample .prompt-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: 100%; margin-top: 6px; }
+.permission-prompt-sample .button { height: 44px; font-size: 15px; border-radius: 6px; }
+
+/* Setup → Summary: every earlier choice with a Change link, the disk to be erased called out on top. */
+.summary-erase > .link { margin-left: auto; height: 44px; display: flex; align-items: center; padding: 0 16px; border-radius: 8px; background: rgba(0,0,0,0.2); font-weight: 600; white-space: nowrap; }
+.summary-list { margin-top: 16px; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: repeat(6, auto); grid-auto-flow: column; gap: 8px 16px; }
+.summary-row { min-height: 64px; display: flex; align-items: center; gap: 16px; padding: 8px 8px 8px 18px; border-radius: 8px; background: var(--surface-card); border: 1px solid rgba(255,255,255,0.05); }
+.summary-row > .icon { width: 24px; height: 24px; }
+.summary-row > div { flex: 1; min-width: 0; }
+.summary-row small { display: block; color: var(--text-secondary); font-size: 12.8px; }
+.summary-row b { display: block; font-size: 15px; font-weight: 500; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.summary-row > .link { height: 44px; display: flex; align-items: center; padding: 0 14px; border-radius: 6px; font-weight: 600; }
+.summary-row.danger { background: rgba(255, 99, 115, 0.08); border-color: rgba(229, 82, 95, 0.6); }
+.summary-row.danger b { color: var(--danger); }

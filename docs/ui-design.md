@@ -3,6 +3,8 @@
 A Windows 11-style layout (centered taskbar, Start menu, rounded windows, translucent surfaces) with our **own** visual
 identity. We don't copy Microsoft brand assets: no Windows logo, no Segoe UI font, no Windows wallpapers and no icons taken from Windows itself.
 We use openly licensed fonts and icons instead (the MIT-licensed Fluent UI System Icons are allowed: they are an open-source release, not Windows brand assets).
+Third-party apps' own icons are fine where they stand for that app (an installed app's icon from its package, the app list in the setup wizard):
+they are not part of our icon set and never decorate anything else.
 
 **The UI must look like these mockups** (layout, colours, spacing, icon style): [desktop](design/desktop-mockup.png) · [Start menu + quick settings](design/start-menu-mockup.png).
 Screens drawn at the default "Large" text size (125%): [Task Manager processes](design/task-manager-mockup.png) · [Task Manager performance](design/task-manager-performance-mockup.png) ·
@@ -20,7 +22,7 @@ picks a view with a hash route:
 | `desktop-large-mockup.html` | `#left-start` → `desktop-left-taskbar-mockup.png`, `#search` → `search-flyout-mockup.png`, `#desktop-menu` → `desktop-context-menu-mockup.png`, `#file-menu` → `file-context-menu-mockup.png` |
 | `task-manager-mockup.html` | `#processes` → `task-manager-mockup.png`, `#performance` → `task-manager-performance-mockup.png` |
 | `settings-mockup.html` | `#taskbar`, `#accessibility`, `#display`, `#apps`, `#privacy` → `settings-<route>-mockup.png` |
-| `setup-mockup.html` | `#welcome`, `#accessibility`, `#keyboard`, `#timezone`, `#datetime`, `#network`, `#edition`, `#disk`, `#account`, `#apps`, `#progress`, `#done` → `setup-<route>-mockup.png`; the map is `world-timezones.svg` (open it with `#cet` to select Central European Time) |
+| `setup-mockup.html` | `#welcome`, `#accessibility`, `#keyboard`, `#timezone`, `#datetime`, `#network`, `#edition`, `#disk`, `#account`, `#privacy`, `#apps`, `#summary`, `#progress`, `#done` → `setup-<route>-mockup.png`; the map is `world-timezones.svg` (open it with `#cet` to select Central European Time) |
 
 Render with headless Chrome at `--window-size=1920,1080` and `--virtual-time-budget=4000` (so Inter loads), with a profile
 in `.tmp/`. Large screens put `class="text-size-large"` on `<html>`: CSS `zoom: 1.25` on a 1536×864 logical page, which is
@@ -38,7 +40,7 @@ splash and the setup wizard. In phase U1, crop it to the square tile and export 
 |-------|--------|---------|
 | UI font | Inter (body), Inter Display (titles) | SIL OFL |
 | Monospace font | JetBrains Mono | SIL OFL |
-| Icons | Ready-made sets only, never drawn by us (owner, 2026-12-12: CC0 or MIT). [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT), as in the mockups: `_color` icons for apps, files, folders, desktop items and notifications; `_regular` / `_filled` glyphs for toolbars, navigation, tray, caption buttons, chevrons, quick settings and Task Manager, recoloured to the text colour (`#212121` in the files; the mockups invert them to white). Third-party apps get a fitting Fluent icon, never their brand logo. Other CC0 sets only where Fluent has no icon: today just the plain colour folder from [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons). Ship the MIT licence text with the icons; list every icon file with its source in a `SOURCES.md` next to it ([design/icons/SOURCES.md](design/icons/SOURCES.md)) | MIT / CC0 |
+| Icons | Ready-made sets only, never drawn by us (owner, 2026-12-12: CC0 or MIT). [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT), as in the mockups: `_color` icons for apps, files, folders, desktop items and notifications; `_regular` / `_filled` glyphs for toolbars, navigation, tray, caption buttons, chevrons, quick settings and Task Manager, recoloured to the text colour (`#212121` in the files; the mockups invert them to white). In the mockups and in our shipped icon set, third-party apps get a fitting Fluent icon, never their brand logo; the running system shows each app's own icon from its package (see the apps step of the setup wizard). Other CC0 sets only where Fluent has no icon: today just the plain colour folder from [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons). Ship the MIT licence text with the icons; list every icon file with its source in a `SOURCES.md` next to it ([design/icons/SOURCES.md](design/icons/SOURCES.md)) | MIT / CC0 |
 | Wallpapers | our own, generated/drawn for OcarinaOs | ours |
 | Text-to-speech voice | [Piper](https://github.com/OHF-Voice/piper1-gpl), medium Hungarian voices `hu_HU-imre-medium` (no attribution), `hu_HU-anna-medium` and `hu_HU-berta-medium` (credit Hi-Fi TTS, CC BY 4.0), all on Piper's commercial-use list; bundle only the retrained copies (MODEL_CARD names rdh or hifi_tts_92, not lessac) and ship each MODEL_CARD | GPL-3.0 engine (a separate userspace program; ship its source), voices CC0 / CC BY 4.0 |
 
@@ -61,7 +63,7 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
 ## Shell components
 | Component | Behaviour |
 |-----------|-----------|
-| Taskbar | 48 px high, acrylic. Start, search, pinned and running apps centered. Running indicator is a pill under the icon, optional count badge on the icon. System tray right: keyboard layout, network, volume, battery, clock/date, notifications. Settings → Personalization → Taskbar (live preview at the top): **alignment Left / Center**, search **box / icon only / hidden**, size **Standard / Large / Extra large** (follows the text size), auto-hide, which pinned apps and tray icons show, badges, show on all displays |
+| Taskbar | 48 px high, acrylic, 44×44 buttons. Start, search, pinned and running apps centered. Running indicator is a pill under the icon, optional count badge on the icon. System tray right: keyboard layout, network, volume, battery, clock/date, notifications. Settings → Personalization → Taskbar (live preview at the top): **alignment Left / Center**, search **box / icon only / hidden**, size **Standard / Large / Extra large** (follows the text size), auto-hide, which pinned apps and tray icons show, badges, show on all displays |
 | Left alignment | Start, search, task view and apps start at the left edge (Windows 11 behaviour). The Start menu then opens from the bottom-left corner instead of the centre; the tray stays right |
 | Search flyout | Opens above the taskbar search box: query field, filter chips (All, Apps, Documents, Settings, Folders, Web), top result with a preview pane and actions (Open, pin, file location, app permissions, uninstall), then apps, files, settings and web results. Results show the Runs as pill |
 | Start menu | Search box, pinned app grid (6 columns), "Recommended" recent files, user avatar + power button |
@@ -72,7 +74,7 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
 | Notifications | Toasts bottom-right, notification center with calendar |
 | Settings | Left navigation (user card, search, Home, System, Bluetooth & devices, Network & internet, Personalization, Apps, Accounts, Time & language, Gaming, Accessibility, Privacy & permissions, Update), breadcrumb title and cards on the right, two card columns when the page is wide. Pages drawn so far: **Taskbar**; **Accessibility** (text and icon size with preview, read aloud with hotkey, Hungarian voices Anna / Berta / Imre and English voices, speed, read selected text, test voice; high contrast, reduce motion, keep notifications, keyboard hints, magnifier); **Display** (monitor tiles at relative size dragged into place with a snap guide on the shared edge, Identify, Extend / Duplicate / Show only on N dropdown, expanded Multiple displays options, scale, resolution, refresh rate, orientation, brightness, night light, HDR); **Apps → Installed apps** (search, filter All / Windows / Linux / Native, sort, list with publisher, date, size, Runs as pill and a `…` menu with Modify / Uninstall; Default apps and Startup under Apps); **Privacy & permissions** (one table of every app × camera, microphone, files, screen recording, location, network, recent activity, malware protection) |
 | Task Manager | Navigation: Processes, Performance, Startup apps, Users, Services, Settings. Processes: search in the title bar, Run new task / End task / Efficiency mode, columns Name, Runs as (Linux / Windows / Native pill), CPU, Memory, Disk, Network, GPU with totals and a heat tint, groups Apps and Background processes. Performance: device list with live graphs (CPU, memory, each disk, network, GPU) and per-core CPU graphs |
-| Context menus (owner, 2026-12-12) | Right-click on the **desktop background**: View ›, Sort by ›, Refresh, Next desktop background, New › (folder, text document, shortcut), Display settings, Personalize, then entries added by installed apps (e.g. "Open in Terminal", a GPU vendor panel), then "Show more options". Right-click on a **file or folder**: a row of icon buttons at the bottom (Cut, Copy, Rename, Share, Delete) plus Open, Open with ›, Compress to ›, Copy as path (Ctrl+Shift+C), Properties (Alt+Enter), app entries ("Edit with …", "Open with …"), "Show more options" for the full classic list. Acrylic surface, 8 px radius, 16 px Fluent icons (24 px at Large), keyboard shortcuts right-aligned, submenus open on hover and on the right arrow key. Apps register entries through freedesktop `.desktop` actions / Wine's registry shell verbs, so Windows apps installed through the Game Layer appear too |
+| Context menus (owner, 2026-12-12) | Right-click on the **desktop background**: View ›, Sort by ›, Refresh, Next desktop background, New › (folder, text document, shortcut), Display settings, Personalize, then entries added by installed apps (e.g. "Open in Terminal", a GPU vendor panel), then "Show more options". Right-click on a **file or folder**: a row of icon buttons at the bottom (Cut, Copy, Rename, Share, Delete) plus Open, Open with ›, Compress to ›, Copy as path (Ctrl+Shift+C), Properties (Alt+Enter), app entries ("Edit with …", "Open with …"), "Show more options" for the full classic list. Acrylic surface, 8 px radius, 44 px rows, 16 px Fluent icons (24 px at Large), keyboard shortcuts right-aligned, submenus open on hover and on the right arrow key. Apps register entries through freedesktop `.desktop` actions / Wine's registry shell verbs, so Windows apps installed through the Game Layer appear too |
 | Display arrangement (owner, 2026-12-12) | Settings → Display shows each monitor as a tile at its relative physical size; the user **drags tiles** to match the desk layout and tiles snap edge to edge (no gaps, no overlap). The arrangement defines the compositor's global coordinate space: the pointer and windows cross only along shared edges, at the matching position, so moving the mouse right off monitor 1 enters monitor 2 at the same height. Options: Identify (big number on each screen), Detect, Make this my main display (taskbar, notifications), Duplicate / Extend / Show only on N, **Ease cursor movement between displays** (scales the crossing point when monitors differ in height or DPI so the pointer never gets stuck on a corner), Remember window locations per monitor set, Minimize windows when a monitor is disconnected. Stored per set of connected monitors (EDID serials) and restored on hotplug (GFX-4) |
 
 ## Rendering rules
@@ -83,7 +85,9 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
 
 ## Accessibility: friendly for older users (owner, 2026-12-12)
 - **Bigger by default:** the setup wizard asks for the text and icon size: Standard, Large (default, 125%) or Extra large
-  (150%). The setting scales fonts, icons, the taskbar height and hit targets together. Minimum hit target 44×44 logical px.
+  (150%). The setting scales fonts, icons, the taskbar height and hit targets together. Minimum hit target 44×44 logical px:
+  context menu rows are 44 px high and taskbar buttons 44×44; the taskbar search box and tray are hit-tested over the full
+  taskbar height.
 - Icon sizes at Large: taskbar 32 px, desktop 64 px, Start menu grid 48 px, Explorer list 24 px.
 - **Read aloud:** every control exposes its role, name and state in an accessibility tree. A screen reader service reads
   the focused control and selected text through Piper (hotkey, plus "Read aloud" in context menus). Prefer the AT-SPI
@@ -97,11 +101,13 @@ the mockups below and replaces it; the old code is deleted when the new one land
 Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) · [text size and voice](design/setup-accessibility-mockup.png) ·
 [keyboard](design/setup-keyboard-mockup.png) · [**time zone**](design/setup-timezone-mockup.png) · [date and time](design/setup-datetime-mockup.png) ·
 [network](design/setup-network-mockup.png) · [personal or work use](design/setup-edition-mockup.png) · [disk](design/setup-disk-mockup.png) ·
-[account](design/setup-account-mockup.png) · [apps](design/setup-apps-mockup.png) · [progress](design/setup-progress-mockup.png) · [done](design/setup-done-mockup.png).
-Privacy defaults and Summary are not drawn yet.
+[account](design/setup-account-mockup.png) · [privacy defaults](design/setup-privacy-mockup.png) · [apps](design/setup-apps-mockup.png) · [**summary**](design/setup-summary-mockup.png) ·
+[progress](design/setup-progress-mockup.png) · [done](design/setup-done-mockup.png).
 - **Shape:** one full-screen window over the wallpaper, a step list on the left (done steps ticked), one question per
-  page, Back / Next at the bottom right, Large text by default, and every page readable aloud: a "Read aloud" button
-  is visible from the very first page, and the first page can be answered by voice-guided keyboard alone.
+  page, Back / Next at the bottom right, Large text by default, and every page readable aloud. The welcome page has a big
+  "Read this page aloud" card and can be answered by voice-guided keyboard alone. Every later page has an **icon-only read-aloud
+  button** (Fluent `read_aloud`, a 48 px round button, accessible name "Read aloud") at the top right, in the footer on
+  Progress and Done, with its shortcut shown beside it as keycaps (Ctrl+Alt+R).
 - **Steps:** Language → Text size and read aloud → Keyboard layout (with a test field) → **Region and time zone** →
   Date and time → Network (Wi-Fi list, skip allowed) → **Personal or work use** → Disk (install target, INST-1: whole disk / beside another OS /
   manual, with an explicit wipe confirmation that names the disk) → Account (name, password, picture) → Privacy
@@ -110,6 +116,19 @@ Privacy defaults and Summary are not drawn yet.
   no roles) and "For work or organisation" (Business edition, roadmap U9: roles, admin-only installs, directory join,
   disk encryption on by default). Choosing work asks for the organisation's licence or a directory server; the choice
   can be changed later in Settings → System → Edition without reinstalling.
+- **Disk page:** the red erase confirmation ("I understand, erase this disk") names the disk and what is lost and starts
+  **unticked**; Next stays disabled, with the hint "Tick “I understand, erase this disk” to continue" next to it, until it is
+  ticked. Nothing is written before Install on the Summary page.
+- **Privacy defaults page (U7 permissions):** one plain question per card with a one-line explanation: camera and microphone
+  "Ask every time" (or Never), location off, "Ask me before apps open my files" (macOS-style permission prompts for files,
+  screen recording, contacts) on, error reports to us off. A sample prompt shows what an app's request looks like; every
+  answer can be changed in Settings → Privacy & permissions.
+- **Apps page:** the mockup uses generic Fluent icons, but the real wizard shows **each app's own icon**, taken at runtime from
+  the app's package / AppStream metadata or the vendor's download. It is shown only to identify that app: it is not bundled
+  in our icon set and is not used anywhere else in the shell.
+- **Summary page:** every choice from the earlier pages in one list, each row with a "Change" link back to its page; the disk
+  that will be erased is called out in a red banner at the top (and its row is red); the primary button says **Install**
+  instead of Next.
 - **Time zone page (like Linux installers):** a world map with the time-zone bands (soft slate land on a deep blue sea,
   the selected band glowing in the accent colour, its countries tinted, the chosen country brightest, a red pin on the city); clicking the map selects the
   nearest city, highlights its zone band and shows a tooltip ("Budapest, Hungary · CET (UTC+01:00) · 14:32"); a search

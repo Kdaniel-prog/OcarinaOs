@@ -50,9 +50,9 @@
     </div>
 
     <!-- Shared heading of every page after the welcome page -->
-    <div class="setup-heading" data-routes="accessibility keyboard timezone datetime network edition disk account apps">
+    <div class="setup-heading" data-routes="accessibility keyboard timezone datetime network edition disk account privacy apps summary">
       <div><div class="setup-eyebrow"></div><h1 class="setup-title"></h1><p class="setup-lead"></p></div>
-      <div class="read-aloud-button"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt="">Read aloud<span class="keycap">Ctrl+Alt+R</span></div>
+      <div class="read-aloud-control"><span class="read-aloud-shortcut"><span class="keycap">Ctrl</span>+<span class="keycap">Alt</span>+<span class="keycap">R</span></span><div class="read-aloud-button" role="button" aria-label="Read aloud" title="Read aloud"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt=""></div></div>
     </div>
 
     <!-- 2. Text size and read aloud -->
@@ -276,10 +276,10 @@
         </div>
         <div class="erase-confirmation"><img class="icon" src="icons/ic_fluent_warning_24_color.svg" alt="">
           <div><b>This will erase all data on Samsung SSD 990 PRO 1 TB</b><small>Windows 11 and 412 GB of files on this disk will be deleted. This cannot be undone.</small></div>
-          <label><span class="checkbox on"><img class="icon" src="icons/ic_fluent_checkmark_16_filled.svg" alt=""></span>I understand, erase this disk</label>
+          <label><span class="checkbox"></span>I understand, erase this disk</label>
         </div>
       </div>
-      <div class="setup-footer"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_info_20_regular.svg" alt="">Tick “I understand, erase this disk” to continue.</span><span class="button">Back</span><span class="button accent disabled" aria-disabled="true">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
     </div>
 
     <!-- 9. Account -->
@@ -321,6 +321,30 @@
       <div class="setup-footer"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
     </div>
 
+    <!-- 10. Privacy defaults -->
+    <div class="setup-page" data-routes="privacy" data-title="Choose what apps may use" data-lead="We picked safe answers for you. Apps always ask before they use your camera, microphone or files.">
+      <div class="setup-body setup-columns" style="grid-template-columns: 1fr 400px">
+        <div class="card-group privacy-choices">
+          <div class="card"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt=""><div class="card-text"><b>Can apps use the camera?</b><small>Each time an app wants to turn on the camera, you are asked first.</small></div><div class="segmented"><span class="selected">Ask every time</span><span>Never</span></div></div>
+          <div class="card"><img class="icon" src="icons/ic_fluent_mic_24_regular.svg" alt=""><div class="card-text"><b>Can apps use the microphone?</b><small>Each time an app wants to listen, you are asked first.</small></div><div class="segmented"><span class="selected">Ask every time</span><span>Never</span></div></div>
+          <div class="card"><img class="icon" src="icons/ic_fluent_location_24_regular.svg" alt=""><div class="card-text"><b>Can apps see where you are?</b><small>Turn this on if you use maps or the weather. Apps still ask first.</small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+          <div class="card"><img class="icon" src="icons/ic_fluent_shield_task_24_regular.svg" alt=""><div class="card-text"><b>Ask me before apps open my files</b><small>A window like the one on the right asks before an app opens your files, records the screen or reads your contacts.</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+          <div class="card"><img class="icon" src="icons/ic_fluent_data_usage_24_regular.svg" alt=""><div class="card-text"><b>Send error reports to the OcarinaOs team?</b><small>They help us fix problems. Nothing is sent unless you turn this on.</small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+        </div>
+        <div class="privacy-side">
+          <div class="setup-label">This is how an app asks</div>
+          <div class="permission-prompt-sample">
+            <img class="icon" src="icons/ic_fluent_video_48_color.svg" alt="">
+            <b>“Video calls” wants to use your camera</b>
+            <p>It needs the camera to show you to the person you are calling.</p>
+            <div class="prompt-actions"><span class="button">Don’t allow</span><span class="button accent">Allow</span></div>
+          </div>
+          <div class="info-card"><img class="icon" src="icons/ic_fluent_lock_shield_48_color.svg" alt=""><div><b>No ads, no selling</b><p>OcarinaOs shows no ads and never sells what you do on this computer.</p></div></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_settings_20_regular.svg" alt="">Change any answer later in Settings → Privacy &amp; permissions.</span><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
     <!-- 11. Apps -->
     <div class="setup-page" data-routes="apps" data-title="Install your essentials" data-lead="Tick the apps you want. They download while OcarinaOs installs. Find more later in Store.">
       <div class="setup-body">
@@ -338,6 +362,30 @@
         </div>
       </div>
       <div class="setup-footer"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- 12. Summary -->
+    <div class="setup-page" data-routes="summary" data-title="Check your choices" data-lead="Nothing on this computer has changed yet. Press Install when everything looks right.">
+      <div class="setup-body">
+        <div class="erase-confirmation summary-erase"><img class="icon" src="icons/ic_fluent_warning_24_color.svg" alt="">
+          <div><b>Install will erase Samsung SSD 990 PRO 1 TB</b><small>Windows 11 and 412 GB of files on this disk will be deleted. This cannot be undone.</small></div>
+          <span class="link" role="link" aria-label="Change disk">Change disk</span>
+        </div>
+        <div class="summary-list">
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_local_language_24_regular.svg" alt=""><div><small>Language</small><b>Magyar (Hungarian)</b></div><span class="link" role="link" aria-label="Change language">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_text_font_size_24_regular.svg" alt=""><div><small>Text size and voice</small><b>Large (125%) · read aloud on, voice Anna</b></div><span class="link" role="link" aria-label="Change text size and voice">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt=""><div><small>Keyboard</small><b>Hungarian (QWERTZ)</b></div><span class="link" role="link" aria-label="Change keyboard">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_globe_location_24_regular.svg" alt=""><div><small>Time zone</small><b>Budapest · Central European Time (UTC+01:00)</b></div><span class="link" role="link" aria-label="Change time zone">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_clock_24_regular.svg" alt=""><div><small>Date and time</small><b>Set automatically · 24-hour clock</b></div><span class="link" role="link" aria-label="Change date and time">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_plug_connected_24_regular.svg" alt=""><div><small>Network</small><b>Ethernet, connected to the internet</b></div><span class="link" role="link" aria-label="Change network">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_home_20_regular.svg" alt=""><div><small>Use</small><b>For personal use (free)</b></div><span class="link" role="link" aria-label="Change use">Change</span></div>
+          <div class="summary-row danger"><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt=""><div><small>Disk</small><b>Whole disk: Samsung SSD 990 PRO 1 TB, erased</b></div><span class="link" role="link" aria-label="Change disk">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_person_circle_24_regular.svg" alt=""><div><small>Account</small><b>Kovács Anna (anna) · administrator</b></div><span class="link" role="link" aria-label="Change account">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_shield_task_24_regular.svg" alt=""><div><small>Privacy</small><b>Apps ask first · location and error reports off</b></div><span class="link" role="link" aria-label="Change privacy">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_apps_24_regular.svg" alt=""><div><small>Apps</small><b>Chrome, Steam, VLC · 470 MB download</b></div><span class="link" role="link" aria-label="Change apps">Change</span></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_power_24_regular.svg" alt="">Installing takes about 10 minutes. Keep the computer plugged in.</span><span class="button">Back</span><span class="button accent"><img class="icon" src="icons/ic_fluent_arrow_download_20_regular.svg" alt="">Install</span></div>
     </div>
 
     <!-- 13. Progress -->
@@ -361,7 +409,7 @@
           <div><b>Did you know?</b><p>Windows games run right away: open the <b style="display:inline">.exe</b> and the Ocarina Game Layer starts it for you. Press <span class="keycap">Ctrl</span>+<span class="keycap">Alt</span>+<span class="keycap">R</span> to hear any selected text.</p></div>
         </div>
       </div>
-      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_power_24_regular.svg" alt="">Keep the computer plugged in. Do not turn it off.</span><div class="read-aloud-button" style="margin-left:auto"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt="">Read aloud<span class="keycap">Ctrl+Alt+R</span></div></div>
+      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_power_24_regular.svg" alt="">Keep the computer plugged in. Do not turn it off.</span><div class="read-aloud-control" style="margin-left:auto"><span class="read-aloud-shortcut"><span class="keycap">Ctrl</span>+<span class="keycap">Alt</span>+<span class="keycap">R</span></span><div class="read-aloud-button" role="button" aria-label="Read aloud" title="Read aloud"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt=""></div></div></div>
     </div>
 
     <!-- 14. Done -->
@@ -377,7 +425,7 @@
         </div>
         <div class="done-actions"><span class="button accent"><img class="icon" src="icons/ic_fluent_arrow_clockwise_20_regular.svg" alt="">Restart now</span><span class="button">Restart later</span></div>
       </div>
-      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_info_20_regular.svg" alt="">Every choice can be changed later in Settings.</span><div class="read-aloud-button" style="margin-left:auto"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt="">Read aloud<span class="keycap">Ctrl+Alt+R</span></div></div>
+      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_info_20_regular.svg" alt="">Every choice can be changed later in Settings.</span><div class="read-aloud-control" style="margin-left:auto"><span class="read-aloud-shortcut"><span class="keycap">Ctrl</span>+<span class="keycap">Alt</span>+<span class="keycap">R</span></span><div class="read-aloud-button" role="button" aria-label="Read aloud" title="Read aloud"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt=""></div></div></div>
     </div>
   </div>
 </div>
