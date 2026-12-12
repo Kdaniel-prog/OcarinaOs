@@ -1,19 +1,18 @@
+/* hal/cpu/idt.h — IDT setup and device interrupt vectors (see docs/drivers/platform.md). */
 #pragma once
 #include <stdint.h>
 
-// Minimal interrupt frame pushed by CPU (no error code)
-typedef struct __attribute__((packed)) {
-    uint64_t rip, cs, rflags, rsp, ss;
-} interrupt_frame_t;
+#define IDT_VECTOR_LEGACY_IRQ_BASE   32    /* ISA IRQ n arrives on vector 32 + n */
+#define IDT_VECTOR_DYNAMIC_FIRST     48    /* MSI/MSI-X vectors come from 48-239 */
+#define IDT_VECTOR_DYNAMIC_LAST      0xEF
+#define IDT_VECTOR_LOCAL_APIC_TIMER  0xF0
+#define IDT_VECTOR_SPURIOUS          0xFF
 
-// Interrupt frame for exceptions that push an error code
-typedef struct __attribute__((packed)) {
-    uint64_t error;
-    uint64_t rip, cs, rflags, rsp, ss;
-} interrupt_frame_err_t;
+/* Runs in interrupt context with interrupts disabled; the LAPIC EOI is sent after it returns. */
+typedef void (*interrupt_handler_t)(void *context);
 
-typedef void (*irq_handler_t)(interrupt_frame_t *);
-
-void idt_init(void);
-void idt_set_gate(uint8_t vector, void *handler, uint8_t type_attr);
-void idt_register_handler(uint8_t vector, irq_handler_t handler);
+void idt_initialize(void);
+void idt_load(void);
+void idt_register_handler(uint8_t vector, interrupt_handler_t handler, void *context);
+/* Reserve a free vector from the dynamic range and install the handler; returns -1 when none is left. */
+int  idt_allocate_vector(interrupt_handler_t handler, void *context);

@@ -4,14 +4,16 @@
 #include "kbd_layout.h"
 #include "cpu/idt.h"
 #include "cpu/port_io.h"
+#include "platform/io_apic.h"
 #include "platform/serial.h"
 #include "platform/firmware.h"
 #include "vfs/devfs.h"
+#include "../../kernel/sched/sched.h"
 #include <stdint.h>
+#include <stddef.h>
 
 #define PS2_DATA_PORT          0x60
-#define PIC_MASTER_MASK_PORT   0x21
-#define PIC_KEYBOARD_IRQ_BIT   0x02
+#define KEYBOARD_IRQ           1
 #define SCANCODE_EXTENDED      0xE0
 #define SCANCODE_RELEASE_BIT   0x80
 #define EV_KEY                 1
@@ -32,12 +34,14 @@ static volatile uint8_t key_held_state[128] = {0};
 static volatile uint8_t character_buffer[CHARACTER_BUFFER_SIZE];
 static volatile uint8_t character_head = 0;
 static volatile uint8_t character_tail = 0;
+static wait_queue_t keyboard_wait_queue = WAIT_QUEUE_INITIALIZER;
 
 static void character_buffer_push(uint8_t character) {
     uint8_t next = (character_tail + 1) % CHARACTER_BUFFER_SIZE;
     if (next != character_head) {
         character_buffer[character_tail] = character;
         character_tail = next;
+        wait_queue_wake_all(&keyboard_wait_queue);
     }
 }
 
@@ -101,8 +105,8 @@ void keyboard_process_scancode(uint8_t scancode) {
     if (character) character_buffer_push((uint8_t)character);
 }
 
-/* ── IRQ1 handler (called from hal/cpu/irq.asm) ─────────────────────────── */
-void kbd_irq_c(void) {
+static void keyboard_interrupt_handler(void *context) {
+    (void)context;
     keyboard_process_scancode(port_read8(PS2_DATA_PORT));
 }
 
@@ -120,17 +124,21 @@ int kbd_poll(void) {
     return character;
 }
 
+static int keyboard_buffer_has_data(void *context) {
+    (void)context;
+    return character_head != character_tail;
+}
+
 int kbd_getc(void) {
     int character;
     while ((character = kbd_poll()) == -1)
-        __asm__ volatile ("hlt");
+        wait_queue_wait(&keyboard_wait_queue, keyboard_buffer_has_data, NULL);
     return character;
 }
 
-void kbd_init(void) {
-    extern void irq1_handler(void);
-    idt_set_gate(33, irq1_handler, 0x8E);
-    port_write8(PIC_MASTER_MASK_PORT, port_read8(PIC_MASTER_MASK_PORT) & (uint8_t)~PIC_KEYBOARD_IRQ_BIT);
+void keyboard_initialize(void) {
+    idt_register_handler(IDT_VECTOR_LEGACY_IRQ_BASE + KEYBOARD_IRQ, keyboard_interrupt_handler, NULL);
+    io_apic_route_legacy_irq(KEYBOARD_IRQ, IDT_VECTOR_LEGACY_IRQ_BASE + KEYBOARD_IRQ);
     serial_puts("[KBD] PS/2 keyboard initialized (layout: ");
     serial_puts(kbd_active_layout->name);
     serial_puts(").\n");

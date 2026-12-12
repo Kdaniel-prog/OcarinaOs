@@ -40,6 +40,7 @@ typedef struct thread {
     uint8_t        *kernel_stack;    // points to TOP of the kernel stack page
     struct process *process;
     struct thread  *next;            // scheduler run-queue link
+    struct thread  *wait_next;       // wait-queue link while THREAD_BLOCKED
 
     // Initial user-space entry point – used once on first dispatch, then zeroed.
     // Zero means this is a kernel thread (no user-space entry).

@@ -2,75 +2,68 @@
 bits 64
 section .text
 
-; ── IRQ0: PIT timer (vector 32) ───────────────────────────────────────────────
-global irq0_handler
-extern tick_count
+; ── Device interrupts (vectors 32-255) ─────────────────────────────────────────
+; Each stub pushes its vector and jumps to interrupt_common, which calls interrupt_dispatch(vector).
+extern interrupt_dispatch
 
-irq0_handler:
-    push rax
-    inc qword [rel tick_count]
-    mov al, 0x20
-    out 0x20, al        ; EOI to master PIC
-    pop rax
-    iretq
+%macro interrupt_stub 1
+interrupt_stub_%1:
+    push qword %1
+    jmp interrupt_common
+%endmacro
 
-; ── IRQ1: PS/2 Keyboard (vector 33) ───────────────────────────────────────────
-global irq1_handler
-extern kbd_irq_c
+%assign vector 32
+%rep 224
+interrupt_stub vector
+%assign vector vector + 1
+%endrep
 
-irq1_handler:
+; Stack on entry: [rsp] = vector, [rsp+8] = RIP, [rsp+16] = CS, then RFLAGS, RSP, SS.
+interrupt_common:
+    test qword [rsp + 16], 3
+    jz .kernel_entry
+    swapgs                      ; from ring 3: GS.base <- per-CPU data
+.kernel_entry:
     push rax
     push rcx
     push rdx
-    push rdi
     push rsi
+    push rdi
     push r8
     push r9
     push r10
     push r11
-    call kbd_irq_c
-    mov al, 0x20
-    out 0x20, al        ; EOI to master PIC
+    cld
+    mov rdi, [rsp + 9*8]
+    sub rsp, 8                  ; keep the C call 16-byte aligned
+    call interrupt_dispatch
+    add rsp, 8
     pop r11
     pop r10
     pop r9
     pop r8
-    pop rsi
     pop rdi
+    pop rsi
     pop rdx
     pop rcx
     pop rax
+    test qword [rsp + 16], 3
+    jz .kernel_exit
+    swapgs                      ; back to ring 3: restore the user GS.base
+.kernel_exit:
+    add rsp, 8
     iretq
 
-; ── IRQ12: PS/2 Mouse (vector 44) ─────────────────────────────────────────────
-global irq12_handler
-extern mouse_irq_c
+section .rodata
+global interrupt_stub_table
+interrupt_stub_table:
+%assign vector 32
+%rep 224
+    dq interrupt_stub_%+vector
+%assign vector vector + 1
+%endrep
 
-irq12_handler:
-    push rax
-    push rcx
-    push rdx
-    push rdi
-    push rsi
-    push r8
-    push r9
-    push r10
-    push r11
-    call mouse_irq_c
-    mov al, 0x20
-    out 0xA0, al        ; EOI to slave PIC
-    mov al, 0x20
-    out 0x20, al        ; EOI to master PIC
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rsi
-    pop rdi
-    pop rdx
-    pop rcx
-    pop rax
-    iretq
+section .text
 
 ; ── CPU exception stubs (vectors 0-31) ────────────────────────────────────────
 ; Each stub pushes (error_code=0 or real) and the vector number,

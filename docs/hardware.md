@@ -5,11 +5,12 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · 🟡 detecte
 ## Matrix
 | Class | Device | Status | Notes |
 |-------|--------|--------|-------|
-| Platform | x86_64 GDT/TSS, IDT, 8259 PIC, PIT | ✅ | |
-| Platform | Local APIC / IOAPIC, MSI/MSI-X | ❌ | needed for SMP and modern device interrupts |
-| Platform | ACPI tables (MADT, FADT, MCFG), power off/reboot | ❌ | only the QEMU port-0x604 shutdown exists |
-| Platform | SMP (multiple cores), HPET, CMOS RTC | ❌ | |
-| Bus | PCI configuration space | ✅ | shared driver `hal/bus/pci` (enumeration, BARs, capabilities). PCIe ECAM + MSI-X: phase H1 |
+| Platform | x86_64 GDT/TSS (per CPU), IDT, PIT | ✅ | the PIT only calibrates the LAPIC timer; the 8259 PIC is masked |
+| Platform | Local APIC, IOAPIC, LAPIC timer, MSI/MSI-X | ✅ | ISA IRQs go through the IOAPIC with MADT overrides; the LAPIC timer drives the 100 Hz tick. The MSI/MSI-X API was checked by hand, and no driver uses it yet. See [drivers/platform.md](drivers/platform.md) |
+| Platform | ACPI tables (MADT, FADT, MCFG, HPET), power off/reboot | ✅ | no AML interpreter: S5 comes from a DSDT scan; no `_PRT` (so no PCI INTx) and no SCI events |
+| Platform | SMP (multiple cores) | 🟡 | every CPU starts and initializes (q35 `-smp 4`), but threads run on the bootstrap CPU only |
+| Platform | HPET, CMOS RTC | ❌ | the HPET address is parsed only |
+| Bus | PCI configuration space | ✅ | shared driver `hal/bus/pci`: enumeration through bridges, BARs, capabilities, PCIe ECAM (MCFG) with port I/O fallback, MSI/MSI-X |
 | Display | Firmware framebuffer (Limine GOP/VBE) | ✅ | |
 | Display | Bochs BGA (QEMU `-vga std`) | ✅ | |
 | Display | VirtIO-GPU 2D (QEMU `-vga virtio`) | ✅ | UEFI needs `virtio-vga`. Bare `virtio-gpu-pci` gives OVMF no framebuffer |
@@ -35,7 +36,7 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · 🟡 detecte
 | Audio | virtio-snd | ❌ | |
 
 ## Priority order for real hardware
-1. Shared PCI/PCIe driver + APIC/IOAPIC + MSI-X + ACPI. Every other driver depends on these.
+1. Shared PCI/PCIe driver + APIC/IOAPIC + MSI-X + ACPI. Every other driver depends on these. Done in phase H1, except running threads on all cores.
 2. xHCI + USB HID, so keyboard and mouse work on modern PCs.
 3. NVMe + AHCI, so the system can install to a real disk.
 4. RTL8111/8125 + Intel I219/I225, which cover most onboard Ethernet.

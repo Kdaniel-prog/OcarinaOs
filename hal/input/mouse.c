@@ -4,10 +4,12 @@
 #include "display/fb.h"
 #include "cpu/idt.h"
 #include "cpu/port_io.h"
+#include "platform/io_apic.h"
 #include "platform/serial.h"
 #include "vfs/devfs.h"
 #include <stdint.h>
 
+#define MOUSE_IRQ                12
 #define PS2_DATA_PORT            0x60
 #define PS2_STATUS_PORT          0x64
 #define PS2_STATUS_OUTPUT_FULL   0x01
@@ -103,7 +105,8 @@ void mouse_process_motion(int32_t delta_x, int32_t delta_y, uint8_t new_buttons)
     devfs_mouse_push(EV_SYN, 0, 0);
 }
 
-void mouse_irq_c(void) {
+static void mouse_interrupt_handler(void *context) {
+    (void)context;
     uint8_t data = port_read8(PS2_DATA_PORT);
 
     irq_count++;
@@ -133,9 +136,7 @@ void mouse_set_click_cb(void (*callback)(int x, int y, uint8_t buttons))      { 
 void mouse_set_move_cb(void (*callback)(int x, int y, uint8_t buttons))       { move_callback = callback; }
 
 /* ── Initialisation ──────────────────────────────────────────────────────── */
-void mouse_init(void) {
-    extern void irq12_handler(void);
-
+void mouse_initialize(void) {
     ps2_flush();
     ps2_controller_command(0xA8);   /* enable the auxiliary (mouse) port */
     ps2_flush();
@@ -156,8 +157,8 @@ void mouse_init(void) {
     mouse_write(0xF4);
     if (mouse_read() != 0xFA) serial_puts("[Mouse] Enable: bad ACK\n");
 
-    /* IRQ12 stays masked until mouse_irq_enable(), so the first packet already uses the HW cursor. */
-    idt_set_gate(44, irq12_handler, 0x8E);
+    /* IRQ12 stays unrouted until mouse_irq_enable(), so the first packet already uses the HW cursor. */
+    idt_register_handler(IDT_VECTOR_LEGACY_IRQ_BASE + MOUSE_IRQ, mouse_interrupt_handler, NULL);
 
     cursor_x = (int32_t)fb_get_width()  / 2;
     cursor_y = (int32_t)fb_get_height() / 2;
@@ -167,7 +168,6 @@ void mouse_init(void) {
 }
 
 void mouse_irq_enable(void) {
-    port_write8(0x21, port_read8(0x21) & (uint8_t)~0x04);   /* unmask IRQ2 (cascade) on the master PIC */
-    port_write8(0xA1, port_read8(0xA1) & (uint8_t)~0x10);   /* unmask IRQ12 on the slave PIC */
+    io_apic_route_legacy_irq(MOUSE_IRQ, IDT_VECTOR_LEGACY_IRQ_BASE + MOUSE_IRQ);
     serial_puts("[Mouse] IRQ12 unmasked.\n");
 }

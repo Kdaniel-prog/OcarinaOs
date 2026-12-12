@@ -12,20 +12,13 @@
  * context switch. (4 KiB) of kernel stack allocated via pmm_alloc().
  * The stack pointer stored in thread_ctx_t.rsp is set to the TOP of that page
  * (stacks grow downward on x86-64).  When thread_create() is called with a
- * kernel entry function, context_switch() will begin executing entry() on the
- * first dispatch.
+ * kernel entry function, entry() starts on the first dispatch.
  *
- * ── Context switch contract ───────────────────────────────────────────────────
- * context_switch (kernel/sched/context_switch.asm) saves/restores the six
- * callee-saved registers (RBX, RBP, R12–R15) plus RSP.  On first dispatch the
- * saved RSP points to a synthetic frame:
- *
- *   [rsp+0]  return address → entry function
- *
- * so when context_switch does its final RET it jumps straight into entry().
+ * ── Context switch contract: sched_prepare_thread_context (kernel/sched/sched.c).
  */
 
 #include "process.h"
+#include "sched.h"
 #include "../mm/vmm.h"
 #include "../mm/pmm.h"
 #include "../mm/heap.h"
@@ -105,17 +98,6 @@ thread_t *thread_create(process_t *proc, void (*entry)(void))
     uint8_t *stack_virt = (uint8_t *)phys_to_virt((uint64_t)stack_phys);
     uint8_t *stack_top  = stack_virt + KSTACK_SIZE;
 
-    /* Build a minimal synthetic frame so context_switch() can do a RET
-     * straight into entry() on first dispatch.
-     *
-     * Stack layout before first context_switch RET:
-     *   stack_top - 8   ← return address (entry function pointer)
-     *
-     * RSP is set to point at this return address slot.
-     */
-    stack_top -= 8;
-    *(uint64_t *)stack_top = (uint64_t)entry;
-
     t->tid          = g_next_tid++;
     t->state        = THREAD_READY;
     t->kernel_stack = (uint8_t *)((uint64_t)stack_virt + KSTACK_SIZE);
@@ -124,11 +106,7 @@ thread_t *thread_create(process_t *proc, void (*entry)(void))
     t->user_rip     = 0;
     t->user_rsp     = 0;
 
-    /* All callee-saved regs start at zero; RSP points at our fake frame */
-    t->ctx.rbx = 0; t->ctx.rbp = 0;
-    t->ctx.r12 = 0; t->ctx.r13 = 0;
-    t->ctx.r14 = 0; t->ctx.r15 = 0;
-    t->ctx.rsp = (uint64_t)stack_top;
+    sched_prepare_thread_context(t, stack_top, entry);
 
     /* Append thread to process thread list */
     if (!proc->threads) {

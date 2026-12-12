@@ -6,3 +6,5 @@ extern struct limine_hhdm_request             limine_hhdm_request;
 extern struct limine_module_request           limine_module_request;
 extern struct limine_framebuffer_request      limine_fb_request;
 extern struct limine_efi_system_table_request limine_efi_st_request;
+extern struct limine_rsdp_request             limine_rsdp_request;
+extern struct limine_smp_request              limine_smp_request;

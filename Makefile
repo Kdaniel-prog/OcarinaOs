@@ -41,6 +41,11 @@ C_SRCS  := kernel/core/main.c \
             hal/usb/usb_storage.c \
             hal/platform/firmware.c \
             hal/platform/limine_requests.c \
+            hal/platform/acpi.c \
+            hal/platform/io_apic.c \
+            hal/platform/system_timer.c \
+            hal/cpu/local_apic.c \
+            hal/cpu/smp.c \
             hal/cpu/idt.c \
             hal/platform/pit.c \
             hal/cpu/gdt.c \
@@ -99,6 +104,7 @@ C_SRCS  := kernel/core/main.c \
 
 ASM_SRCS := kernel/sched/context_switch.asm \
             hal/cpu/irq.asm \
+            hal/cpu/smp_entry.asm \
             hal/cpu/syscall.asm
 
 C_OBJS   := $(C_SRCS:.c=.o)

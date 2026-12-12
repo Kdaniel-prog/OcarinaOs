@@ -78,6 +78,7 @@ syscall_entry:
     pop r11                         ; [RSP+ 8]  user RFLAGS for sysret
     pop rcx                         ; [RSP+ 0]  user RIP   for sysret
 
+    cli                             ; no interrupt may run on the user stack or GS
     mov rsp, [gs:0]                 ; restore user RSP (before swapgs)
     swapgs                          ; GS.base ← user GS
     o64 sysret
@@ -96,6 +97,7 @@ linux_enter_userspace:
     push rdx                        ; RFLAGS
     push qword 0x23                 ; CS  = user CS  (0x20 | RPL=3)
     push rdi                        ; RIP = user entry point
+    cli                             ; no interrupt between swapgs and iretq
     swapgs                          ; switch to user GS
     iretq                           ; enter ring 3
 
@@ -107,6 +109,7 @@ linux_fork_enter_userspace:
     push rdx
     push qword 0x23
     push rdi
+    cli
     swapgs
     xor eax, eax                    ; child fork() return value = 0
     iretq

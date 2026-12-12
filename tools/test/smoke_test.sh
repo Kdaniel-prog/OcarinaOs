@@ -83,6 +83,11 @@ hardware_log="$work_directory/hardware.log"
 expect_line "$hardware_log" "[OcarinaOs] All subsystems ready." "kernel initialization (q35)"
 expect_no_crash "$hardware_log"                                 "no CPU exception (q35)"
 # --- platform checks (APIC, ACPI, SMP) ---
+expect_line "$hardware_log" "[ACPI] MADT: 4 CPUs"                 "ACPI: MADT lists 4 CPUs"
+expect_line "$hardware_log" "[APIC] IOAPIC routing active"        "IOAPIC replaces the 8259 PIC"
+expect_line "$hardware_log" "[APIC] LAPIC timer calibrated"       "LAPIC timer drives the system tick"
+expect_line "$hardware_log" "[PCI] ECAM configuration access"     "PCIe ECAM configuration access (MCFG)"
+expect_line "$hardware_log" "[SMP] 4 CPUs online"                 "SMP: all 4 CPUs started"
 # --- USB + Bluetooth checks ---
 expect_line "$hardware_log" "[xHCI] controller ready"   "xHCI host controller"
 expect_line "$hardware_log" "[USB] HID keyboard ready"  "USB HID keyboard"

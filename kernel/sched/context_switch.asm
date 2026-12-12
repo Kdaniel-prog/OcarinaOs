@@ -13,6 +13,9 @@
 bits 64
 section .text
 global context_switch
+global thread_entry_trampoline
+extern sched_thread_start
+extern thread_exit
 
 context_switch:
     ; Save callee-saved registers to old context
@@ -40,3 +43,9 @@ context_switch:
     mov rsp, [rsi + 48]
 
     ret     ; returns into the new thread's saved RIP (top of its stack)
+
+; First return target of a new thread (see sched_prepare_thread_context): rbx = entry function.
+thread_entry_trampoline:
+    call sched_thread_start         ; release the scheduler lock, enable interrupts
+    call rbx
+    call thread_exit

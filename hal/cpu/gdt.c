@@ -1,4 +1,5 @@
 #include "gdt.h"
+#include "smp.h"
 #include "platform/serial.h"
 #include <stdint.h>
 
@@ -63,9 +64,10 @@ typedef struct __attribute__((packed)) {
     uint64_t base;
 } gdtr_t;
 
-static gdt_table_t gdt;
-static tss64_t     tss;
-static gdtr_t      gdtr;
+#define BOOTSTRAP_CPU_INDEX 0
+
+static gdt_table_t gdt_tables[SMP_MAXIMUM_CPUS];
+static tss64_t     task_state_segments[SMP_MAXIMUM_CPUS];
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -80,32 +82,36 @@ static gdt_entry_t make_entry(uint8_t access, uint8_t gran) {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
+/* Threads run on the bootstrap CPU only for now (docs/drivers/platform.md). */
 void gdt_set_tss_rsp0(uint64_t rsp0) {
-    tss.rsp0 = rsp0;
+    task_state_segments[BOOTSTRAP_CPU_INDEX].rsp0 = rsp0;
 }
 
-void gdt_init(void) {
-    gdt.null      = (gdt_entry_t){0};
+void gdt_initialize_cpu(uint32_t cpu_index) {
+    gdt_table_t *gdt = &gdt_tables[cpu_index];
+    tss64_t *tss = &task_state_segments[cpu_index];
+    gdtr_t gdtr;
+    gdt->null      = (gdt_entry_t){0};
 
     // access=0x9A: P=1 DPL=0 S=1 Type=1010 (code, exec/read)
     // gran=0xAF:   G=1 D=0 L=1 (64-bit) limit[19:16]=0xF
-    gdt.kernel_cs = make_entry(0x9A, 0xAF);
+    gdt->kernel_cs = make_entry(0x9A, 0xAF);
 
     // access=0x92: P=1 DPL=0 S=1 Type=0010 (data, read/write)
     // gran=0xCF:   G=1 D=1 limit[19:16]=0xF
-    gdt.kernel_ss = make_entry(0x92, 0xCF);
+    gdt->kernel_ss = make_entry(0x92, 0xCF);
 
     // access=0xF2: P=1 DPL=3 S=1 Type=0010 (data, ring 3)
-    gdt.user_ss   = make_entry(0xF2, 0xCF);
+    gdt->user_ss   = make_entry(0xF2, 0xCF);
 
     // access=0xFA: P=1 DPL=3 S=1 Type=1010 (code, ring 3, 64-bit)
-    gdt.user_cs   = make_entry(0xFA, 0xAF);
+    gdt->user_cs   = make_entry(0xFA, 0xAF);
 
     // TSS descriptor
-    tss.iopb = sizeof(tss64_t);   // no IOPB beyond the TSS itself
-    uint64_t tss_base  = (uint64_t)&tss;
+    tss->iopb = sizeof(tss64_t);   // no IOPB beyond the TSS itself
+    uint64_t tss_base  = (uint64_t)tss;
     uint16_t tss_limit = (uint16_t)(sizeof(tss64_t) - 1);
-    gdt.tss = (tss_desc_t){
+    gdt->tss = (tss_desc_t){
         .limit_low  = tss_limit,
         .base_low   = (uint16_t)(tss_base        & 0xFFFF),
         .base_mid1  = (uint8_t)((tss_base >> 16) & 0xFF),
@@ -117,7 +123,7 @@ void gdt_init(void) {
     };
 
     gdtr.limit = sizeof(gdt_table_t) - 1;
-    gdtr.base  = (uint64_t)&gdt;
+    gdtr.base  = (uint64_t)gdt;
 
     __asm__ volatile (
         "lgdt %0\n\t"
@@ -141,5 +147,5 @@ void gdt_init(void) {
     // Load TSS selector
     __asm__ volatile ("ltr %0" :: "r"((uint16_t)GDT_TSS));
 
-    serial_puts("[GDT] Initialized with user-space segments and TSS.\n");
+    if (cpu_index == BOOTSTRAP_CPU_INDEX) serial_puts("[GDT] Initialized with user-space segments and TSS.\n");
 }
