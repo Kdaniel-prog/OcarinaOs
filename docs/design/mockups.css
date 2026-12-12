@@ -317,17 +317,19 @@ img.icon { display: block; flex: none; }
 .card.stacked .card-heading { display: flex; align-items: center; gap: 16px; }
 .card.stacked .card-heading > .icon { width: 24px; height: 24px; }
 .expander-chevron { color: var(--text-secondary); font-size: 14px; width: 16px; text-align: center; }
+.inline-row { min-height: 44px; display: flex; align-items: center; gap: 14px; border-top: 1px solid var(--stroke-subtle); padding-top: 8px; }
+.inline-row > span:first-child { flex: 1; }
 .badge-new { font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 4px; background: var(--accent-tint); color: #7fd4ff; margin-left: 8px; }
 
 /* Settings → Taskbar: live preview */
-.taskbar-preview { position: relative; height: 150px; border-radius: 8px; overflow: hidden; border: 1px solid var(--stroke-subtle); }
+.taskbar-preview { position: relative; height: 124px; border-radius: 8px; overflow: hidden; border: 1px solid var(--stroke-subtle); }
 .taskbar-preview .taskbar { position: absolute; }
 .taskbar-preview-label { position: absolute; left: 16px; top: 14px; padding: 4px 10px; border-radius: 12px; background: rgba(0,0,0,0.35); font-size: 12.8px; }
-.choice-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.choice-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .choice-chip { height: var(--control-height); display: flex; align-items: center; gap: 10px; padding: 0 12px 0 10px; border-radius: 6px;
   background: rgba(255,255,255,0.04); border: 1px solid var(--stroke-subtle); }
 .choice-chip .icon { width: 20px; height: 20px; }
-.choice-chip .toggle { margin-left: 6px; }
+.choice-chip .toggle { margin-left: auto; }
 
 /* Settings → Accessibility */
 .text-size-preview { border-radius: 6px; padding: 16px 18px; background: var(--surface-sunken); border: 1px solid var(--stroke-subtle); display: flex; align-items: center; gap: 18px; }
@@ -363,7 +365,7 @@ img.icon { display: block; flex: none; }
 .list-toolbar .text-field { width: 300px; }
 .list-toolbar .label { color: var(--text-secondary); }
 .app-list { display: flex; flex-direction: column; gap: 2px; }
-.app-row { height: 60px; display: grid; grid-template-columns: 36px minmax(0, 1.5fr) 0.7fr 0.9fr 0.6fr 0.65fr 44px; align-items: center; gap: 14px;
+.app-row { height: 60px; display: grid; grid-template-columns: 36px minmax(0, 1.4fr) 0.95fr 0.7fr 0.55fr 0.6fr 44px; align-items: center; gap: 14px;
   padding: 0 8px 0 16px; background: var(--surface-card); border: 1px solid rgba(255,255,255,0.04); border-radius: 6px; position: relative; }
 .app-row > .icon { width: 32px; height: 32px; }
 .app-row b { font-weight: 500; display: block; }
@@ -389,6 +391,7 @@ img.icon { display: block; flex: none; }
 .permission-table td:first-child { border-radius: 6px 0 0 6px; text-align: left; padding-left: 14px; }
 .permission-table td:last-child { border-radius: 0 6px 6px 0; }
 .permission-table .toggle { display: inline-block; vertical-align: middle; }
+.permission-table td.permission-legend { background: none; height: 44px; color: var(--text-secondary); font-size: 12.8px; }
 .permission-table .not-requested { color: var(--text-tertiary); font-size: 12.8px; }
 .permission-app { display: flex; align-items: center; gap: 12px; }
 .permission-app .icon { width: 28px; height: 28px; }

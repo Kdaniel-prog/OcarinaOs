@@ -8,15 +8,22 @@ Every icon in this folder is a ready-made CC0 / public-domain icon, copied uncha
 | `accessories-text-editor.svg` | [Tango icon theme 0.8.90 `scalable/apps/accessories-text-editor.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `application-x-executable.svg` | [Tango icon theme 0.8.90 `scalable/mimetypes/application-x-executable.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `applications-games.svg` | [Tango icon theme 0.8.90 `scalable/categories/applications-games.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
+| `applications-graphics.svg` | [Tango icon theme 0.8.90 `scalable/categories/applications-graphics.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `applications-internet.svg` | [Tango icon theme 0.8.90 `scalable/categories/applications-internet.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
+| `applications-other.svg` | [Tango icon theme 0.8.90 `scalable/categories/applications-other.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `applications-system.svg` | [cc0-fluent-icons `8x8/applications-system.svg`](https://github.com/luisrguerra/cc0-fluent-icons/blob/main/8x8/applications-system.svg) | Luis Guerra | CC0-1.0 |
+| `audio-input-microphone.svg` | [Tango icon theme 0.8.90 `scalable/devices/audio-input-microphone.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `audio-volume-high.svg` | [Tango icon theme 0.8.90 `scalable/status/audio-volume-high.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `audio-volume-muted.svg` | [Tango icon theme 0.8.90 `scalable/status/audio-volume-muted.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `audio-x-generic.svg` | [Tango icon theme 0.8.90 `scalable/mimetypes/audio-x-generic.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
+| `battery.svg` | [Tango icon theme 0.8.90 `scalable/devices/battery.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `camera-photo.svg` | [Tango icon theme 0.8.90 `scalable/devices/camera-photo.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
+| `camera-video.svg` | [Tango icon theme 0.8.90 `scalable/devices/camera-video.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `computer.svg` | [Tango icon theme 0.8.90 `scalable/devices/computer.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
+| `dialog-error.svg` | [cc0-fluent-icons `8x8/dialog-error.svg`](https://github.com/luisrguerra/cc0-fluent-icons/blob/main/8x8/dialog-error.svg) | Luis Guerra | CC0-1.0 |
 | `dialog-information.svg` | [cc0-fluent-icons `8x8/dialog-information.svg`](https://github.com/luisrguerra/cc0-fluent-icons/blob/main/8x8/dialog-information.svg) | Luis Guerra | CC0-1.0 |
 | `document-new-24px.svg` | [cc0-fluent-icons `24x24/document-new-24px.svg`](https://github.com/luisrguerra/cc0-fluent-icons/blob/main/24x24/document-new-24px.svg) | Luis Guerra | CC0-1.0 |
+| `document-properties.svg` | [Tango icon theme 0.8.90 `scalable/actions/document-properties.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `drive-harddisk.svg` | [Tango icon theme 0.8.90 `scalable/devices/drive-harddisk.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `edit-copy-24px.svg` | [cc0-fluent-icons `24x24/edit-copy-24px.svg`](https://github.com/luisrguerra/cc0-fluent-icons/blob/main/24x24/edit-copy-24px.svg) | Luis Guerra | CC0-1.0 |
 | `edit-cut.svg` | [cc0-fluent-icons `24x24/edit-cut.svg`](https://github.com/luisrguerra/cc0-fluent-icons/blob/main/24x24/edit-cut.svg) | Luis Guerra | CC0-1.0 |
@@ -32,6 +39,7 @@ Every icon in this folder is a ready-made CC0 / public-domain icon, copied uncha
 | `help-browser.svg` | [Tango icon theme 0.8.90 `scalable/apps/help-browser.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `image-x-generic.svg` | [Tango icon theme 0.8.90 `scalable/mimetypes/image-x-generic.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `input-gaming.svg` | [Tango icon theme 0.8.90 `scalable/devices/input-gaming.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
+| `input-keyboard.svg` | [Tango icon theme 0.8.90 `scalable/devices/input-keyboard.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `internet-group-chat.svg` | [Tango icon theme 0.8.90 `scalable/apps/internet-group-chat.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `internet-mail.svg` | [Tango icon theme 0.8.90 `scalable/apps/internet-mail.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `internet-web-browser.svg` | [Tango icon theme 0.8.90 `scalable/apps/internet-web-browser.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
@@ -45,7 +53,12 @@ Every icon in this folder is a ready-made CC0 / public-domain icon, copied uncha
 | `package-x-generic.svg` | [Tango icon theme 0.8.90 `scalable/mimetypes/package-x-generic.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `play.svg` | [cc0-fluent-icons `8x8/play.svg`](https://github.com/luisrguerra/cc0-fluent-icons/blob/main/8x8/play.svg) | Luis Guerra | CC0-1.0 |
 | `plot-xy-curve.svg` | [cc0-fluent-icons `24x24/plot-xy-curve.svg`](https://github.com/luisrguerra/cc0-fluent-icons/blob/main/24x24/plot-xy-curve.svg) | Luis Guerra | CC0-1.0 |
+| `preferences-desktop-accessibility.svg` | [Tango icon theme 0.8.90 `scalable/apps/preferences-desktop-accessibility.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
+| `preferences-desktop-font.svg` | [Tango icon theme 0.8.90 `scalable/apps/preferences-desktop-font.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
+| `preferences-desktop-locale.svg` | [Tango icon theme 0.8.90 `scalable/apps/preferences-desktop-locale.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `preferences-desktop-peripherals.svg` | [Tango icon theme 0.8.90 `scalable/categories/preferences-desktop-peripherals.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
+| `preferences-desktop-theme.svg` | [Tango icon theme 0.8.90 `scalable/apps/preferences-desktop-theme.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
+| `preferences-desktop-wallpaper.svg` | [Tango icon theme 0.8.90 `scalable/apps/preferences-desktop-wallpaper.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `preferences-system.svg` | [Tango icon theme 0.8.90 `scalable/categories/preferences-system.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `preferences-system-windows.svg` | [Tango icon theme 0.8.90 `scalable/apps/preferences-system-windows.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `process-stop.svg` | [Tango icon theme 0.8.90 `scalable/actions/process-stop.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
@@ -54,6 +67,7 @@ Every icon in this folder is a ready-made CC0 / public-domain icon, copied uncha
 | `system-run.svg` | [cc0-fluent-icons `8x8/system-run.svg`](https://github.com/luisrguerra/cc0-fluent-icons/blob/main/8x8/system-run.svg) | Luis Guerra | CC0-1.0 |
 | `system-search.svg` | [Tango icon theme 0.8.90 `scalable/actions/system-search.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `system-shutdown.svg` | [Tango icon theme 0.8.90 `scalable/actions/system-shutdown.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
+| `system-software-update.svg` | [Tango icon theme 0.8.90 `scalable/apps/system-software-update.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `system-users.svg` | [Tango icon theme 0.8.90 `scalable/apps/system-users.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `tab-new.svg` | [Tango icon theme 0.8.90 `scalable/actions/tab-new.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `text-x-generic.svg` | [Tango icon theme 0.8.90 `scalable/mimetypes/text-x-generic.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
