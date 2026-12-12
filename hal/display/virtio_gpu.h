@@ -1,6 +1,7 @@
 /* hal/display/virtio_gpu.h — VirtIO-GPU driver: 2D scanout and virgl 3D commands (see docs/drivers/graphics.md). */
 #pragma once
 #include <stdint.h>
+#include "bus/pci.h"
 
 #define VIRTIO_GPU_FIRMWARE_RESOURCE_ID 1   /* resource backed by the firmware (GOP) framebuffer */
 #define VIRTIO_GPU_FIRST_FREE_RESOURCE_ID 16
@@ -36,11 +37,23 @@ typedef struct {
     uint32_t width_millimeters, height_millimeters;   /* from EDID, 0 if unknown */
 } virtio_gpu_display_t;
 
+/* Arguments of RESOURCE_CREATE_BLOB; guest_physical/guest_length describe the backing of guest blobs (0 otherwise). */
+typedef struct {
+    uint32_t context_id, blob_mem, blob_flags;
+    uint64_t blob_id, size;
+    uint64_t guest_physical;
+    uint32_t guest_length;
+} virtio_gpu_blob_t;
+
 /* Device setup. All other calls return 1 on success and 0 on failure. */
 int  virtio_gpu_init(void);
 int  virtio_gpu_active(void);
 int  virtio_gpu_has_virgl(void);
 int  virtio_gpu_has_context_init(void);
+int  virtio_gpu_has_resource_blob(void);
+/* Host-visible shared memory region (VIRTIO_GPU_SHM_ID_HOST_VISIBLE): physical base and size; 0 when absent. */
+int  virtio_gpu_host_visible_region(uint64_t *physical_address, uint64_t *size);
+const pci_device_t *virtio_gpu_pci_device(void);
 void virtio_gpu_display(virtio_gpu_display_t *display);
 int  virtio_gpu_capset_count(void);
 int  virtio_gpu_capset_info(int index, virtio_gpu_capset_t *capset);
@@ -66,3 +79,8 @@ int virtio_gpu_transfer_to_host_3d(const virtio_gpu_transfer_3d_t *transfer, uin
 int virtio_gpu_transfer_from_host_3d(const virtio_gpu_transfer_3d_t *transfer, uint64_t *fence_id);
 int virtio_gpu_submit_3d(uint32_t context_id, int ring_index, uint64_t commands_physical, uint32_t size,
                          uint64_t *fence_id);
+
+/* Blob resources (VIRTIO_GPU_F_RESOURCE_BLOB); map_blob places a host blob at offset in the host-visible region. */
+int virtio_gpu_resource_create_blob(uint32_t resource_id, const virtio_gpu_blob_t *blob);
+int virtio_gpu_resource_map_blob(uint32_t resource_id, uint64_t offset);
+int virtio_gpu_resource_unmap_blob(uint32_t resource_id);
