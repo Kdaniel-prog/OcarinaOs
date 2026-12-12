@@ -60,16 +60,16 @@ static void kbd_push(uint8_t character) {
 /* ── IRQ1 handler ─────────────────────────────────────────────────────── */
 static void keyboard_interrupt_handler(void *context) {
     (void)context;
-    uint8_t sc = inb(KBD_DATA);
+    uint8_t scancode = inb(KBD_DATA);
 
     /* ── Extended key prefix ── */
-    if (sc == 0xE0) {
+    if (scancode == 0xE0) {
         kbd_extended = 1;
         return;
     }
 
-    int released = (sc & 0x80) != 0;
-    uint8_t key  = sc & 0x7F;
+    int released = (scancode & 0x80) != 0;
+    uint8_t key  = scancode & 0x7F;
     if (key < 128) g_key_state[key] = released ? 0 : 1;
 
     /* Feed raw EV_KEY event into /dev/input/event0 */
@@ -121,7 +121,7 @@ static void keyboard_interrupt_handler(void *context) {
     /* ── F-keys ── */
     if (key >= 0x3B && key <= 0x44) {
         /* F1–F10: 0x3B–0x44 → codes 0xE1–0xEA */
-        uint8_t fcode = (uint8_t)(0xE0 + (key - 0x3A));
+        uint8_t function_key_code = (uint8_t)(0xE0 + (key - 0x3A));
 
         /* F2 → BIOS callback */
         if (key == 0x3C && kbd_f2_callback) {
@@ -129,7 +129,7 @@ static void keyboard_interrupt_handler(void *context) {
             return;
         }
 
-        kbd_push(fcode);
+        kbd_push(function_key_code);
         return;
     }
     if (key == 0x57) { kbd_push(0xEB); return; }   /* F11 */
@@ -138,15 +138,15 @@ static void keyboard_interrupt_handler(void *context) {
     /* ── Ctrl+letter → control character ── */
     if (kbd_ctrl) {
         /* Use US layout for control chars regardless of active layout */
-        char base = kbd_layout_us.normal[key];
-        if (base >= 'a' && base <= 'z') { kbd_push((uint8_t)(base - 'a' + 1)); return; }
-        if (base >= 'A' && base <= 'Z') { kbd_push((uint8_t)(base - 'A' + 1)); return; }
+        char base_character = kbd_layout_us.normal[key];
+        if (base_character >= 'a' && base_character <= 'z') { kbd_push((uint8_t)(base_character - 'a' + 1)); return; }
+        if (base_character >= 'A' && base_character <= 'Z') { kbd_push((uint8_t)(base_character - 'A' + 1)); return; }
         return;
     }
 
     /* ── Normal character via active layout ── */
-    char c = kbd_translate(key, kbd_shift, kbd_altgr);
-    if (c) kbd_push((uint8_t)c);
+    char character = kbd_translate(key, kbd_shift, kbd_altgr);
+    if (character) kbd_push((uint8_t)character);
 }
 
 /* ── Public API ──────────────────────────────────────────────────────────── */

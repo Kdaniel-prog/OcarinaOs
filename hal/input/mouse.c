@@ -89,20 +89,20 @@ static void mouse_interrupt_handler(void *context) {
     uint8_t flags = pkt[0];
     buttons = flags & 0x07;
 
-    int32_t dx = (int32_t)pkt[1] - ((flags & 0x10) ? 256 : 0);
-    int32_t dy = (int32_t)pkt[2] - ((flags & 0x20) ? 256 : 0);
+    int32_t delta_x = (int32_t)pkt[1] - ((flags & 0x10) ? 256 : 0);
+    int32_t delta_y = (int32_t)pkt[2] - ((flags & 0x20) ? 256 : 0);
 
-    int32_t w = (int32_t)fb_get_width();
-    int32_t h = (int32_t)fb_get_height();
-    if (w == 0 || h == 0) return;
+    int32_t screen_width = (int32_t)fb_get_width();
+    int32_t screen_height = (int32_t)fb_get_height();
+    if (screen_width == 0 || screen_height == 0) return;
 
-    abs_x += dx;
-    abs_y -= dy;
+    abs_x += delta_x;
+    abs_y -= delta_y;
 
     if (abs_x < 0)  abs_x = 0;
     if (abs_y < 0)  abs_y = 0;
-    if (abs_x >= w) abs_x = w - 1;
-    if (abs_y >= h) abs_y = h - 1;
+    if (abs_x >= screen_width) abs_x = screen_width - 1;
+    if (abs_y >= screen_height) abs_y = screen_height - 1;
 
     gfx_cursor_move((int)abs_x, (int)abs_y);
 
@@ -119,8 +119,8 @@ static void mouse_interrupt_handler(void *context) {
     if (move_cb)      move_cb     ((int)abs_x, (int)abs_y, buttons);
 
     /* Feed evdev events into /dev/input/event1 */
-    if (dx) devfs_mouse_push(2 /*EV_REL*/, 0 /*REL_X*/, dx);
-    if (dy) devfs_mouse_push(2 /*EV_REL*/, 1 /*REL_Y*/, -dy);
+    if (delta_x) devfs_mouse_push(2 /*EV_REL*/, 0 /*REL_X*/, delta_x);
+    if (delta_y) devfs_mouse_push(2 /*EV_REL*/, 1 /*REL_Y*/, -delta_y);
     if (pressed & 0x01) devfs_mouse_push(1 /*EV_KEY*/, 0x110 /*BTN_LEFT*/, 1);
     if (pressed & 0x02) devfs_mouse_push(1 /*EV_KEY*/, 0x111 /*BTN_RIGHT*/, 1);
     devfs_mouse_push(0 /*EV_SYN*/, 0, 0);
