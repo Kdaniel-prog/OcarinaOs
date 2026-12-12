@@ -6,8 +6,11 @@ CC      := x86_64-linux-gnu-gcc
 SCREEN_W ?= 1280
 SCREEN_H ?= 720
 
+# Heap debugging (red zones, poison on free, halt on double free): make KERNEL_DEBUG_HEAP=1, see docs/memory.md
+KERNEL_DEBUG_HEAP ?= 0
+
 CFLAGS  := -std=c11 -O2 -Wall -Wextra \
-           -DSCREEN_W=$(SCREEN_W) -DSCREEN_H=$(SCREEN_H) \
+           -DSCREEN_W=$(SCREEN_W) -DSCREEN_H=$(SCREEN_H) -DHEAP_DEBUG=$(KERNEL_DEBUG_HEAP) \
            -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel \
@@ -48,8 +51,12 @@ C_SRCS  := kernel/core/main.c \
             hal/platform/acpi.c \
             hal/platform/io_apic.c \
             hal/platform/system_timer.c \
+            hal/platform/hpet.c \
+            hal/platform/rtc.c \
+            hal/cpu/cpu.c \
             hal/cpu/local_apic.c \
             hal/cpu/smp.c \
+            hal/cpu/tlb.c \
             hal/cpu/idt.c \
             hal/platform/pit.c \
             hal/cpu/gdt.c \
@@ -70,6 +77,9 @@ C_SRCS  := kernel/core/main.c \
             kernel/mm/vmm.c \
             kernel/sched/sched.c \
             kernel/sched/process.c \
+            kernel/sched/balanced_tree.c \
+            kernel/sched/timer.c \
+            kernel/sched/kernel_lock.c \
             kernel/linux/elf_loader.c \
             kernel/linux/fd.c \
             kernel/linux/pipe.c \
@@ -87,6 +97,7 @@ C_SRCS  := kernel/core/main.c \
             kernel/linux/system_syscalls.c \
             kernel/linux/task.c \
             kernel/linux/time.c \
+            kernel/linux/scheduler_syscalls.c \
             kernel/linux/wait.c \
             kernel/linux/unix_socket.c \
             kernel/windows/pe_loader.c \
@@ -101,6 +112,7 @@ C_SRCS  := kernel/core/main.c \
             kernel/vfs/block_device_files.c \
             kernel/vfs/ext2.c \
             kernel/vfs/fat.c \
+            kernel/vfs/page_cache.c \
             kernel/clipboard/clipboard.c \
             kernel/ipc/ipc_bridge.c \
             kernel/security/caps.c \
@@ -108,6 +120,7 @@ C_SRCS  := kernel/core/main.c \
             kernel/macos/macho_loader.c \
             kernel/macos/mach_syscall.c \
             kernel/mm/heap.c \
+            kernel/mm/memory_report.c \
             kernel/boot/boot_flow.c \
             kernel/net/core/net.c \
             kernel/net/core/network_interface.c \
@@ -306,8 +319,26 @@ $(LINUX_COMPATIBILITY_SHIM_OBJECTS): $(LINUX_COMPATIBILITY_DIRECTORY)/%.o: $(LIN
 
 -include $(LINUX_COMPATIBILITY_SHIM_OBJECTS:.o=.d)
 
+# Allocator accounting tag of each kernel object, by subsystem directory (docs/memory.md).
+MEMORY_TAG := MEMORY_TAG_KERNEL
+kernel/mm/%.o:                  MEMORY_TAG := MEMORY_TAG_MEMORY
+kernel/sched/%.o:               MEMORY_TAG := MEMORY_TAG_SCHEDULER
+kernel/linux/%.o:               MEMORY_TAG := MEMORY_TAG_LINUX
+kernel/windows/%.o:             MEMORY_TAG := MEMORY_TAG_WINDOWS
+kernel/macos/%.o:               MEMORY_TAG := MEMORY_TAG_MACOS
+kernel/vfs/%.o:                 MEMORY_TAG := MEMORY_TAG_FILESYSTEM
+kernel/block/%.o:               MEMORY_TAG := MEMORY_TAG_FILESYSTEM
+kernel/net/%.o:                 MEMORY_TAG := MEMORY_TAG_NETWORK
+hal/net/%.o:                    MEMORY_TAG := MEMORY_TAG_NETWORK
+kernel/drm/%.o:                 MEMORY_TAG := MEMORY_TAG_GRAPHICS
+kernel/wayland/%.o:             MEMORY_TAG := MEMORY_TAG_GRAPHICS
+hal/display/%.o:                MEMORY_TAG := MEMORY_TAG_GRAPHICS
+hal/image/%.o:                  MEMORY_TAG := MEMORY_TAG_GRAPHICS
+hal/audio/%.o hal/bus/%.o hal/cpu/%.o hal/input/%.o hal/platform/%.o hal/storage/%.o hal/usb/%.o: MEMORY_TAG := MEMORY_TAG_DRIVERS
+kernel/linux_compatibility/%.o: MEMORY_TAG := MEMORY_TAG_LINUX_COMPATIBILITY
+
 %.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -DMEMORY_TAG=$(MEMORY_TAG) -c $< -o $@
 	@echo "[CC] $<"
 
 %.o: %.asm

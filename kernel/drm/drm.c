@@ -120,6 +120,21 @@ void drm_event_queue(drm_client_t *client, const struct drm_event_vblank *event)
 
 /* ── GEM objects and handles ────────────────────────────────────────────── */
 
+static uint64_t dma_buf_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t *size);
+
+/* Every open file and mapping of the dma-buf node holds a GEM reference (vfs_retain calls open). */
+static int dma_buf_open(vnode_t *vnode, int flags) {
+    (void)flags;
+    gem_object_reference((gem_object_t *)vnode->private);
+    return 0;
+}
+
+static void dma_buf_close(vnode_t *vnode) { gem_object_release((gem_object_t *)vnode->private); }
+
+static vnode_ops_t dma_buf_operations = {
+    .open = dma_buf_open, .close = dma_buf_close, .mmap_phys = dma_buf_mmap_physical,
+};
+
 gem_object_t *gem_object_allocate(uint64_t size) {
     int slot = 0;
     while (slot < DRM_OBJECT_MAX && objects[slot]) slot++;
@@ -136,17 +151,21 @@ gem_object_t *gem_object_allocate(uint64_t size) {
     object->resource_id = virtio_gpu_resource_id_allocate();
     object->map_offset = (uint64_t)(slot + 1) << DRM_MAP_OFFSET_SHIFT;
     object->reference_count = 1;
+    object->dma_buf.type = VFS_TYPE_CHR;
+    object->dma_buf.ops = &dma_buf_operations;
+    object->dma_buf.private = object;
+    object->dma_buf.size = object->size;
     objects[slot] = object;
     return object;
 }
 
 void gem_object_reference(gem_object_t *object) { object->reference_count++; }
 
-/* Pages stay allocated once mapped: munmap does not report back to the driver yet. */
+/* User mappings hold their own page references, so the pages outlive the object until munmap. */
 void gem_object_release(gem_object_t *object) {
     if (--object->reference_count) return;
     if (object->host_resource_created) virtio_gpu_resource_unref(object->resource_id);
-    if (!object->mapped) pmm_free_contiguous((void *)object->physical_address, object->size / DRM_PAGE_SIZE);
+    pmm_free_contiguous((void *)object->physical_address, object->size / DRM_PAGE_SIZE);
     objects[(object->map_offset >> DRM_MAP_OFFSET_SHIFT) - 1] = NULL;
     kfree(object);
 }
@@ -216,7 +235,6 @@ vnode_t *drm_file_descriptor_vnode(int32_t file_descriptor) {
 
 static uint64_t gem_object_mmap_physical(gem_object_t *object, uint64_t offset, uint64_t *size) {
     if (offset >= object->size) return 0;
-    object->mapped = 1;
     *size = object->size - offset;
     return object->physical_address + offset;
 }
@@ -225,22 +243,11 @@ static uint64_t dma_buf_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t 
     return gem_object_mmap_physical((gem_object_t *)vnode->private, offset, size);
 }
 
-static vnode_ops_t dma_buf_operations = { .mmap_phys = dma_buf_mmap_physical };
-
-/* An exported object is pinned: fd duplication and fork do not reference-count vnodes yet. */
 static int64_t drm_prime_handle_to_fd(drm_client_t *client, void *data) {
     struct drm_prime_handle *arguments = data;
     if (arguments->flags & ~(uint32_t)(DRM_CLOEXEC | DRM_RDWR)) return -EINVAL;
     gem_object_t *object = drm_handle_lookup(client, arguments->handle);
     if (!object) return -ENOENT;
-    if (!object->exported) {
-        object->dma_buf.type = VFS_TYPE_CHR;
-        object->dma_buf.ops = &dma_buf_operations;
-        object->dma_buf.private = object;
-        object->dma_buf.size = (uint32_t)object->size;
-        object->exported = 1;
-        gem_object_reference(object);
-    }
     int64_t file_descriptor = drm_file_descriptor_install(&object->dma_buf, arguments->flags);
     if (file_descriptor < 0) return file_descriptor;
     arguments->fd = (int32_t)file_descriptor;

@@ -57,9 +57,15 @@ typedef struct linux_process {
     char                    executable_path[VFS_PATH_MAX];
 } linux_process_t;
 
+/* Private memory: (address space, virtual address); shared memory: (NULL, physical address). See docs/linux-abi.md. */
+typedef struct futex_key {
+    const void *space;
+    uint64_t    address;
+} futex_key_t;
+
 /* A thread blocked in futex(FUTEX_WAIT); lives in its linux_thread_t. */
 typedef struct futex_waiter {
-    uint64_t             key;          /* physical address of the futex word */
+    futex_key_t          key;
     uint32_t             bitset;
     int                  woken;
     thread_t            *thread;
@@ -95,7 +101,8 @@ int32_t          linux_pid(const linux_process_t *process);
 linux_process_t *linux_process_create(linux_process_t *parent);
 linux_thread_t  *linux_thread_create(linux_process_t *process, const trap_frame_t *frame);
 void             linux_process_free(linux_process_t *process);
-void             linux_free_dead_processes(void);
+/* Frees exited threads and processes nobody waits for (never the calling thread). */
+void             linux_reap_exited_tasks(void);
 void             linux_thread_exit(int32_t wait_status) __attribute__((noreturn));
 void             linux_group_exit(int32_t wait_status) __attribute__((noreturn));
 void             linux_release_vfork_parent(linux_process_t *process);
@@ -125,7 +132,6 @@ uint64_t         linux_monotonic_nanoseconds(void);
 int64_t          linux_realtime_seconds(void);
 uint64_t         linux_timespec_to_ticks(const struct timespec *duration);
 uint64_t         linux_deadline_from_timespec(const struct timespec *time, int clock, int absolute);
-void             linux_time_initialize(void);
 
 /* Syscall registration, one function per topic file */
 void linux_register_file_syscalls(syscall_fn_t *table);
@@ -138,6 +144,7 @@ void linux_register_poll_syscalls(syscall_fn_t *table);
 void linux_register_socket_syscalls(syscall_fn_t *table);
 void linux_register_event_syscalls(syscall_fn_t *table);
 void linux_register_system_syscalls(syscall_fn_t *table);
+void linux_register_scheduler_syscalls(syscall_fn_t *table);
 
 /* User memory helpers: user pointers are dereferenced directly, faults are resolved by the page-fault hook. */
 int  user_range_valid(uint64_t address, uint64_t length);

@@ -4,6 +4,7 @@
 #include "lib/sleep_lock.h"
 #include "linux/task.h"
 #include "mm/heap.h"
+#include "page_cache.h"
 #include "platform/serial.h"
 #include <stddef.h>
 
@@ -1816,6 +1817,7 @@ static int orphan_remove(ext2_node_t *node) {
 
 static int node_destroy(ext2_node_t *node) {
     ext2_filesystem_t *filesystem = node->filesystem;
+    page_cache_invalidate(&node->vnode, 0, node->vnode.size);
     int result = node_blocks_release(node);
     if (result == 0 && node->orphan) result = orphan_remove(node);
     if (result < 0) return result;
@@ -2526,6 +2528,7 @@ static vnode_ops_t ext2_ops = {
     .open = ext2_open, .close = ext2_close, .read = ext2_read, .write = ext2_write, .lookup = ext2_lookup,
     .readdir = ext2_readdir, .create = ext2_create, .unlink = ext2_unlink, .rename = ext2_rename,
     .symlink = ext2_symlink, .readlink = ext2_readlink, .truncate = ext2_truncate, .sync = ext2_sync,
+    .read_page = page_cache_read_page,
 };
 
 /* ── Mount ───────────────────────────────────────────────────────────── */

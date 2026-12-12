@@ -72,6 +72,8 @@ typedef struct vnode_ops {
     int      (*truncate)(struct vnode *vn, uint64_t size);
     /* Physical page backing page_index of the file for shared mappings (allocates; 0 = unsupported). */
     uint64_t (*page)(struct vnode *vn, uint64_t page_index);
+    /* Page shared read-only by private mappings: referenced if PMM-managed, else permanent (docs/memory.md). */
+    uint64_t (*read_page)(struct vnode *vnode, uint64_t page_index);
     /* Makes everything written to vn's filesystem durable: journal commit plus device cache flush. */
     int      (*sync)(struct vnode *vn);
 } vnode_ops_t;
@@ -113,14 +115,14 @@ int      vfs_open (const char *path, int flags, vnode_t **out);
 void     vfs_close(vnode_t *vn);
 void     vfs_retain(vnode_t *vn);   /* extra reference released by vfs_close (open files, mappings) */
 int64_t  vfs_read (vnode_t *vn, void *buffer, uint64_t offset, uint64_t length);
-int64_t  vfs_write(vnode_t *vn, const void *buffer, uint64_t offset, uint64_t length);
+int64_t  vfs_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length);
 int      vfs_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *entry);
 int      vfs_create(const char *path, uint32_t mode, vnode_t **out);
 int      vfs_unlink(const char *path, int remove_directory);
 int      vfs_rename(const char *old_path, const char *new_path);
 int      vfs_symlink(const char *target, const char *path);
 int64_t  vfs_readlink(vnode_t *vn, char *buffer, uint64_t size);
-int      vfs_truncate(vnode_t *vn, uint64_t size);
+int      vfs_truncate(vnode_t *vnode, uint64_t size);
 int      vfs_sync(vnode_t *vn);     /* fsync, fdatasync and syncfs */
 int      vfs_sync_all(void);        /* sync: every mounted filesystem */
 

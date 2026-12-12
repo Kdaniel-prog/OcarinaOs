@@ -41,7 +41,7 @@ static int64_t sys_sysinfo(uint64_t address) {
     for (linux_process_t *process = linux_process_table(); process; process = process->next_in_table) processes++;
     information->uptime   = (int64_t)(tick_count / TICKS_PER_SECOND);
     information->freeram  = (uint64_t)pmm_free_pages() * PAGE_BYTES;
-    information->totalram = information->freeram;
+    information->totalram = (uint64_t)pmm_total_pages() * PAGE_BYTES;
     information->procs    = processes;
     information->mem_unit = 1;
     return 0;

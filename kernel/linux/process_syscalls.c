@@ -8,7 +8,6 @@
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
 #define COMMAND_NAME_LENGTH 16
-#define CPU_MASK_BYTES 8
 #define MSR_FS_BASE 0xC0000100
 
 static void write_fs_base(uint64_t value) {
@@ -40,7 +39,7 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
 static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
     if ((flags & CLONE_THREAD) && (!(flags & CLONE_SIGHAND) || !(flags & CLONE_VM))) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
-    linux_free_dead_processes();
+    linux_reap_exited_tasks();
     linux_process_t *parent = linux_current_process();
     linux_thread_t *self = linux_current_thread();
     linux_process_t *target = parent;
@@ -166,6 +165,7 @@ static int64_t sys_wait4(int64_t pid, uint64_t status_address, uint64_t options,
     if (usage_address && user_range_valid(usage_address, sizeof(struct rusage)))
         memory_set((void *)usage_address, 0, sizeof(struct rusage));
     linux_process_free(child);
+    linux_reap_exited_tasks();
     return child_pid;
 }
 
@@ -304,17 +304,6 @@ static int64_t sys_prctl(uint64_t option, uint64_t argument) {
     return -EINVAL;
 }
 
-static int64_t sys_sched_yield(void) { sched_yield(); return 0; }
-
-static int64_t sys_sched_getaffinity(int64_t pid, uint64_t size, uint64_t mask_address) {
-    (void)pid;
-    if (size < CPU_MASK_BYTES) return -EINVAL;
-    if (!user_range_valid(mask_address, size)) return -EFAULT;
-    memory_set((void *)mask_address, 0, size);
-    *(uint8_t *)mask_address = 1;
-    return CPU_MASK_BYTES;
-}
-
 static int64_t sys_getrusage(int64_t who, uint64_t usage_address) {
     (void)who;
     if (!user_range_valid(usage_address, sizeof(struct rusage))) return -EFAULT;
@@ -323,7 +312,6 @@ static int64_t sys_getrusage(int64_t who, uint64_t usage_address) {
 }
 
 void linux_register_process_syscalls(syscall_fn_t *table) {
-    SYSCALL(table, 24,  sys_sched_yield);
     SYSCALL(table, 39,  sys_getpid);
     SYSCALL(table, 56,  sys_clone);
     SYSCALL(table, 57,  sys_fork);
@@ -356,7 +344,6 @@ void linux_register_process_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 157, sys_prctl);
     SYSCALL(table, 158, sys_arch_prctl);
     SYSCALL(table, 186, sys_gettid);
-    SYSCALL(table, 204, sys_sched_getaffinity);
     SYSCALL(table, 218, sys_set_tid_address);
     SYSCALL(table, 231, sys_exit_group);
     SYSCALL(table, 247, sys_waitid);

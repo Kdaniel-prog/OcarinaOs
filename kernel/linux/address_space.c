@@ -2,25 +2,26 @@
 #include "task.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/heap.h"
+#include "../../kernel/vfs/page_cache.h"
+#include "cpu/tlb.h"
 #include <stddef.h>
 
-#define PTE_OWNED_PAGE   (1ULL << 9)   /* available bit: page allocated for this mapping, freed on unmap */
+#define PTE_OWNED_PAGE      (1ULL << 9)    /* available bit: the PTE holds a page reference, dropped on unmap */
+#define PTE_COPY_ON_WRITE   (1ULL << 10)   /* available bit: private page shared read-only, a write copies it */
+#define PTE_SOFTWARE_BITS   (PTE_OWNED_PAGE | PTE_COPY_ON_WRITE)
+
+static slab_cache_t region_cache = SLAB_CACHE(memory_region_t);
 
 static uint64_t page_down(uint64_t value) { return value & ~(USER_PAGE_SIZE - 1); }
 static uint64_t page_up(uint64_t value)   { return (value + USER_PAGE_SIZE - 1) & ~(USER_PAGE_SIZE - 1); }
 
-static uint64_t current_cr3(void) {
-    uint64_t value;
-    __asm__ volatile ("mov %%cr3, %0" : "=r"(value));
-    return value & VMM_ADDRESS_MASK;
-}
-
-static int space_is_active(const address_space_t *space) {
-    return current_cr3() == (uint64_t)space->pagemap;
-}
-
+/* Other CPUs may run threads of this address space (docs/scheduler.md, "TLB shootdown"). */
 static void flush_page(const address_space_t *space, uint64_t address) {
-    if (space_is_active(space)) __asm__ volatile ("invlpg (%0)" :: "r"(address) : "memory");
+    tlb_shootdown_page((uint64_t)space->pagemap, address);
+}
+
+static void flush_all(const address_space_t *space) {
+    tlb_shootdown_all((uint64_t)space->pagemap);
 }
 
 static uint64_t protection_to_pte_flags(uint32_t protection) {
@@ -31,12 +32,23 @@ static uint64_t protection_to_pte_flags(uint32_t protection) {
     return flags;
 }
 
-static void *zeroed_page(uint64_t *physical_out) {
-    uint64_t physical = (uint64_t)pmm_alloc();
+/* Keeps copy-on-write pages read-only whatever the region allows. */
+static uint64_t pte_with_protection(uint64_t pte, uint32_t protection) {
+    uint64_t flags = protection_to_pte_flags(protection);
+    if (pte & PTE_COPY_ON_WRITE) flags &= ~VMM_WRITABLE;
+    return (pte & (VMM_ADDRESS_MASK | PTE_SOFTWARE_BITS)) | flags;
+}
+
+static void *new_page(uint64_t *physical_out) {
+    uint64_t physical = (uint64_t)(uintptr_t)page_allocate_reclaiming(MEMORY_TAG);
     if (!physical) return NULL;
-    void *page = phys_to_virt(physical);
-    memory_set(page, 0, USER_PAGE_SIZE);
     *physical_out = physical;
+    return phys_to_virt(physical);
+}
+
+static void *zeroed_page(uint64_t *physical_out) {
+    void *page = new_page(physical_out);
+    if (page) memory_set(page, 0, USER_PAGE_SIZE);
     return page;
 }
 
@@ -67,7 +79,7 @@ static void region_insert(address_space_t *space, memory_region_t *region) {
 }
 
 static memory_region_t *region_duplicate(const memory_region_t *source) {
-    memory_region_t *copy = kmalloc(sizeof(memory_region_t));
+    memory_region_t *copy = slab_allocate(&region_cache);
     if (!copy) return NULL;
     *copy = *source;
     copy->next = NULL;
@@ -160,7 +172,7 @@ int64_t address_space_map(address_space_t *space, const region_request_t *reques
         start = find_free_range(space, length);
         if (!start) return -ENOMEM;
     }
-    memory_region_t *region = kmalloc(sizeof(memory_region_t));
+    memory_region_t *region = slab_allocate(&region_cache);
     if (!region) return -ENOMEM;
     memory_set(region, 0, sizeof(memory_region_t));
     region->start           = start;
@@ -190,11 +202,10 @@ int address_space_protect(address_space_t *space, uint64_t start, uint64_t lengt
         if (region->start < start) { if (region_split(region, start) < 0) return -ENOMEM; continue; }
         if (region->end > end && region_split(region, end) < 0) return -ENOMEM;
         region->protection = protection;
-        uint64_t flags = protection_to_pte_flags(protection);
         for (uint64_t address = region->start; address < region->end; address += USER_PAGE_SIZE) {
             uint64_t *pte = vmm_get_pte(space->pagemap, address, 0);
             if (!pte || !(*pte & VMM_PRESENT)) continue;
-            *pte = (*pte & (VMM_ADDRESS_MASK | PTE_OWNED_PAGE)) | flags;
+            *pte = pte_with_protection(*pte, protection);
             flush_page(space, address);
         }
     }
@@ -203,20 +214,33 @@ int address_space_protect(address_space_t *space, uint64_t start, uint64_t lengt
 
 /* ── Demand paging ───────────────────────────────────────────────────── */
 
-static int region_fill_page(memory_region_t *region, uint64_t page_address, uint64_t *physical_out, int *owned) {
+/* Page behind page_address and its PTE software bits; see docs/memory.md ("User memory"). */
+static int region_fill_page(memory_region_t *region, uint64_t page_address, int write, uint64_t *physical_out,
+                            uint64_t *software_bits) {
     uint64_t offset = page_address - region->start;
-    *owned = 1;
+    vnode_ops_t *operations = region->vnode ? region->vnode->ops : NULL;
+    *software_bits = PTE_OWNED_PAGE;
     if (region->kind == REGION_DEVICE) {
         *physical_out = region->device_physical + offset;
-        *owned = 0;
+        if (!pmm_page_reference(*physical_out)) *software_bits = 0;
         return 0;
     }
-    if (region->kind == REGION_FILE_SHARED && region->vnode->ops && region->vnode->ops->page) {
-        uint64_t physical = region->vnode->ops->page(region->vnode, (region->file_offset + offset) / USER_PAGE_SIZE);
+    if (region->kind == REGION_FILE_SHARED && operations && operations->page) {
+        uint64_t physical = operations->page(region->vnode, (region->file_offset + offset) / USER_PAGE_SIZE);
         if (!physical) return -ENOMEM;
         *physical_out = physical;
-        *owned = 0;
+        if (!pmm_page_reference(physical)) *software_bits = 0;
         return 0;
+    }
+    uint64_t file_position = region->file_offset + offset;
+    if (region->kind == REGION_FILE_PRIVATE && !write && operations && operations->read_page &&
+        offset + USER_PAGE_SIZE <= region->file_bytes && !(file_position & (USER_PAGE_SIZE - 1))) {
+        uint64_t physical = operations->read_page(region->vnode, file_position / USER_PAGE_SIZE);
+        if (physical) {
+            *physical_out = physical;
+            *software_bits = PTE_COPY_ON_WRITE | (pmm_page_references(physical) ? PTE_OWNED_PAGE : 0);
+            return 0;
+        }
     }
     uint8_t *page = zeroed_page(physical_out);
     if (!page) return -ENOMEM;
@@ -228,12 +252,26 @@ static int region_fill_page(memory_region_t *region, uint64_t page_address, uint
     return 0;
 }
 
-static int map_region_page(address_space_t *space, memory_region_t *region, uint64_t page_address) {
-    uint64_t physical;
-    int owned;
-    if (region_fill_page(region, page_address, &physical, &owned) < 0) return -ENOMEM;
-    uint64_t flags = protection_to_pte_flags(region->protection) | (owned ? PTE_OWNED_PAGE : 0);
-    vmm_map_page(space->pagemap, page_address, physical, flags);
+static int map_region_page(address_space_t *space, memory_region_t *region, uint64_t page_address, int write) {
+    uint64_t physical, software_bits;
+    if (region_fill_page(region, page_address, write, &physical, &software_bits) < 0) return -ENOMEM;
+    vmm_map_page(space->pagemap, page_address, physical, pte_with_protection(software_bits, region->protection));
+    return 0;
+}
+
+/* Gives the space its own copy of a copy-on-write page, or just makes it writable when no one else holds it. */
+static int copy_on_write_break(address_space_t *space, uint64_t *pte, uint64_t page_address, uint32_t protection) {
+    uint64_t physical = *pte & VMM_ADDRESS_MASK;
+    if (!(*pte & PTE_OWNED_PAGE) || pmm_page_references(physical) > 1) {
+        uint64_t copy;
+        void *page = new_page(&copy);
+        if (!page) return -ENOMEM;
+        memory_copy(page, phys_to_virt(physical), USER_PAGE_SIZE);
+        if (*pte & PTE_OWNED_PAGE) pmm_free((void *)physical);
+        physical = copy;
+    }
+    *pte = physical | PTE_OWNED_PAGE | protection_to_pte_flags(protection);
+    flush_page(space, page_address);
     return 0;
 }
 
@@ -258,11 +296,13 @@ int address_space_handle_fault(address_space_t *space, uint64_t address, int wri
     uint64_t page_address = page_down(address);
     uint64_t *pte = vmm_get_pte(space->pagemap, page_address, 0);
     if (pte && (*pte & VMM_PRESENT)) {
-        *pte = (*pte & (VMM_ADDRESS_MASK | PTE_OWNED_PAGE)) | protection_to_pte_flags(protection);
+        if (write && (*pte & PTE_COPY_ON_WRITE))
+            return copy_on_write_break(space, pte, page_address, protection) < 0 ? SEGV_MAPERR : 0;
+        *pte = pte_with_protection(*pte, protection);
         flush_page(space, page_address);
         return 0;
     }
-    return map_region_page(space, region, page_address) < 0 ? SEGV_MAPERR : 0;
+    return map_region_page(space, region, page_address, write) < 0 ? SEGV_MAPERR : 0;
 }
 
 int address_space_write(address_space_t *space, uint64_t address, const void *data, uint64_t length) {
@@ -270,9 +310,12 @@ int address_space_write(address_space_t *space, uint64_t address, const void *da
     while (length) {
         uint64_t page_address = page_down(address);
         uint64_t *pte = vmm_get_pte(space->pagemap, page_address, 0);
-        if (!pte || !(*pte & VMM_PRESENT)) {
+        if (!pte || !(*pte & VMM_PRESENT) || (*pte & PTE_COPY_ON_WRITE)) {
             memory_region_t *region = address_space_find(space, address);
-            if (!region || map_region_page(space, region, page_address) < 0) return -EFAULT;
+            if (!region) return -EFAULT;
+            int result = pte && (*pte & VMM_PRESENT) ? copy_on_write_break(space, pte, page_address, region->protection)
+                                                     : map_region_page(space, region, page_address, 1);
+            if (result < 0) return -EFAULT;
             pte = vmm_get_pte(space->pagemap, page_address, 0);
         }
         uint64_t in_page = address - page_address;
@@ -301,16 +344,13 @@ address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_
             uint64_t *pte = vmm_get_pte(source->pagemap, address, 0);
             if (!pte || !(*pte & VMM_PRESENT)) continue;
             uint64_t physical = *pte & VMM_ADDRESS_MASK;
-            if (*pte & PTE_OWNED_PAGE) {
-                uint64_t new_physical;
-                void *page = zeroed_page(&new_physical);
-                if (!page) { address_space_release(copy); return NULL; }
-                memory_copy(page, phys_to_virt(physical), USER_PAGE_SIZE);
-                physical = new_physical;
-            }
+            if (*pte & PTE_OWNED_PAGE) pmm_page_reference(physical);
+            if (region->kind == REGION_ANONYMOUS || region->kind == REGION_FILE_PRIVATE)
+                *pte = (*pte | PTE_COPY_ON_WRITE) & ~VMM_WRITABLE;
             vmm_map_page(target_pagemap, address, physical, *pte & ~VMM_ADDRESS_MASK);
         }
     }
+    flush_all(source);
     return copy;
 }
 

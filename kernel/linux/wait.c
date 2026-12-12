@@ -1,22 +1,25 @@
 #include "wait.h"
 #include "task.h"
 #include "../../kernel/sched/sched.h"
+#include "platform/system_timer.h"
 #include <stddef.h>
-
-extern volatile uint64_t tick_count;
 
 static linux_wait_queue_t io_queue;
 
-int linux_sleep(uint64_t deadline_tick) {
+int linux_sleep_until(uint64_t deadline) {
     linux_thread_t *self = linux_current_thread();
     if (self && (signal_deliverable(self) || self->killed)) return WAIT_INTERRUPTED;
-    if (deadline_tick && tick_count >= deadline_tick) return WAIT_TIMED_OUT;
+    if (deadline && system_timer_nanoseconds() >= deadline) return WAIT_TIMED_OUT;
     if (self) self->sleeping = 1;
-    sched_block_current(deadline_tick);
+    sched_block_current(deadline);
     if (self) self->sleeping = 0;
     if (self && (signal_deliverable(self) || self->killed)) return WAIT_INTERRUPTED;
-    if (deadline_tick && tick_count >= deadline_tick) return WAIT_TIMED_OUT;
+    if (deadline && system_timer_nanoseconds() >= deadline) return WAIT_TIMED_OUT;
     return WAIT_WOKEN;
+}
+
+int linux_sleep(uint64_t deadline_tick) {
+    return linux_sleep_until(deadline_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK);
 }
 
 /* Queues the calling thread's embedded entry (a thread sleeps on one queue at a time). */

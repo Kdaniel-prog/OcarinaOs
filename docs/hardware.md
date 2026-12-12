@@ -5,11 +5,11 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ writt
 ## Matrix
 | Class | Device | Status | Notes |
 |-------|--------|--------|-------|
-| Platform | x86_64 GDT/TSS (per CPU), IDT, PIT | ✅ | the PIT only calibrates the LAPIC timer; the 8259 PIC is masked |
-| Platform | Local APIC, IOAPIC, LAPIC timer, MSI/MSI-X | ✅ | ISA IRQs go through the IOAPIC with MADT overrides; the LAPIC timer drives the 100 Hz tick. The MSI/MSI-X API was checked by hand, and no driver uses it yet. See [drivers/platform.md](drivers/platform.md) |
+| Platform | x86_64 GDT/TSS (per CPU), IDT, PIT | ✅ | the PIT only calibrates the TSC, HPET and LAPIC timer at boot; the 8259 PIC is masked |
+| Platform | Local APIC, IOAPIC, LAPIC timer, MSI/MSI-X | ✅ | ISA IRQs go through the IOAPIC with MADT overrides; the LAPIC timer is one-shot (TSC-deadline mode when available), with no periodic tick on idle CPUs. The MSI/MSI-X API was checked by hand, and no driver uses it yet. See [drivers/platform.md](drivers/platform.md) |
 | Platform | ACPI tables (MADT, FADT, MCFG, HPET), power off/reboot | ✅ | no AML interpreter: S5 comes from a DSDT scan; no `_PRT` (so no PCI INTx) and no SCI events |
-| Platform | SMP (multiple cores) | 🟡 | every CPU starts and initializes (q35 `-smp 4`), but threads run on the bootstrap CPU only |
-| Platform | HPET, CMOS RTC | ❌ | the HPET address is parsed only |
+| Platform | SMP (multiple cores) | ✅ | threads run on every CPU: per-CPU EEVDF run queues, reschedule and TLB shootdown IPIs, affinity (q35 `-smp 4`, `make test` step 10). Kernel code is serialized by one kernel lock. See [scheduler.md](scheduler.md) |
+| Platform | HPET, CMOS RTC | ✅ | the HPET main counter is the clock source when the TSC is not invariant; the CMOS RTC sets `CLOCK_REALTIME` at boot. No RTC writes, alarms or HPET timers (comparators) yet |
 | Bus | PCI configuration space | ✅ | shared driver `hal/bus/pci`: enumeration through bridges, BARs, capabilities, PCIe ECAM (MCFG) with port I/O fallback, MSI/MSI-X |
 | Bus | virtio-pci (modern, virtio 1.x) | ✅ | shared transport `hal/bus/virtio` used by virtio-blk and virtio-net |
 | Display | Firmware framebuffer (Limine GOP/VBE) | ✅ | |

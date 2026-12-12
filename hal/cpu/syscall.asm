@@ -5,14 +5,19 @@ global syscall_entry
 global trap_return
 global linux_enter_userspace
 extern syscall_handle
+extern kernel_lock_acquire
+extern kernel_lock_release_all
+extern scheduler_return_to_user
+
+TRAP_FRAME_CS_OFFSET equ 144        ; 15 registers, vector, error_code, RIP, then CS
 
 ; SYSCALL entry (LSTAR). Builds a trap_frame_t (hal/cpu/trap_frame.h) on the kernel stack,
 ; so signal delivery, fork and execve can read and rewrite every user register.
 ; RCX = user RIP, R11 = user RFLAGS, RAX = syscall number, RSP = user RSP.
 syscall_entry:
-    swapgs                          ; GS.base = per_cpu_data
-    mov [gs:0], rsp                 ; per_cpu_data.user_rsp (scratch)
-    mov rsp, [gs:8]                 ; per_cpu_data.kernel_rsp
+    swapgs                          ; GS.base = this CPU's per_cpu_t
+    mov [gs:0], rsp                 ; per_cpu_t.user_rsp (scratch)
+    mov rsp, [gs:8]                 ; per_cpu_t.kernel_rsp
     push qword 0x1B                 ; ss
     push qword [gs:0]               ; rsp
     push r11                        ; rflags
@@ -35,13 +40,19 @@ syscall_entry:
     push r13
     push r14
     push r15
+    sti                             ; syscalls run with interrupts on
+    call kernel_lock_acquire        ; kernel code runs under the kernel lock (docs/scheduler.md)
     mov rdi, rsp
-    sti                             ; syscalls run with interrupts on so the PIT keeps time
     call syscall_handle             ; void syscall_handle(trap_frame_t *frame)
     ; fall through
 
 ; Restores a trap_frame_t at RSP and returns to the interrupted context.
+; Returns to ring 3 drop the kernel lock and take a pending reschedule first.
 trap_return:
+    test qword [rsp + TRAP_FRAME_CS_OFFSET], 3
+    jz .restore
+    call scheduler_return_to_user   ; returns with interrupts off
+.restore:
     cli
     pop r15
     pop r14
@@ -67,6 +78,13 @@ trap_return:
 
 ; linux_enter_userspace(rip, rsp, rflags): first entry of a PE or Mach-O thread.
 linux_enter_userspace:
+    push rdi
+    push rsi
+    push rdx
+    call kernel_lock_release_all    ; user mode runs without the kernel lock
+    pop rdx
+    pop rsi
+    pop rdi
     push qword 0x1B                 ; SS  = user SS  (0x18 | RPL=3)
     push rsi                        ; RSP = user RSP
     push rdx                        ; RFLAGS

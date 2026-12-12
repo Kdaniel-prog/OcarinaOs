@@ -62,18 +62,16 @@ int32_t linux_pid(const linux_process_t *process) { return (int32_t)process->pro
 linux_process_t *linux_process_table(void) { return process_table; }
 
 linux_process_t *linux_process_find(int32_t pid) {
-    for (linux_process_t *process = process_table; process; process = process->next_in_table)
-        if (linux_pid(process) == pid && !process->zombie) return process;
-    return NULL;
+    process_t *process = pid > 0 ? process_find_by_id((uint64_t)pid) : NULL;
+    if (!process || process->personality != PERSONALITY_LINUX) return NULL;
+    linux_process_t *linux = process->pdata.linux;
+    return linux && !linux->zombie ? linux : NULL;
 }
 
 linux_thread_t *linux_thread_find(int32_t tid) {
-    for (linux_process_t *process = process_table; process; process = process->next_in_table) {
-        if (process->zombie) continue;
-        for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
-            if ((int32_t)thread->tid == tid && thread->state != THREAD_DEAD) return thread->linux_thread;
-    }
-    return NULL;
+    thread_t *thread = tid > 0 ? thread_find_by_id((uint64_t)tid) : NULL;
+    if (!thread || thread->state == THREAD_DEAD || !thread->linux_thread) return NULL;
+    return thread->linux_thread->process->zombie ? NULL : thread->linux_thread;
 }
 
 int linux_resolve_path(int dirfd, const char *path, char *out) {
@@ -102,7 +100,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
     process_t *process = process_create(PERSONALITY_LINUX);
     if (!process) return NULL;
     linux_process_t *linux = kmalloc(sizeof(linux_process_t));
-    if (!linux) { pmm_free(process->pagemap); kfree(process); return NULL; }
+    if (!linux) { pmm_free(process->pagemap); process_destroy(process); return NULL; }
     memory_set(linux, 0, sizeof(linux_process_t));
     linux->process = process;
     process->pdata.linux = linux;
@@ -180,17 +178,34 @@ void linux_process_free(linux_process_t *process) {
     if (process->files) fd_table_release(process->files);
     if (process->address_space) address_space_release(process->address_space);
     if (process->signal_handlers) signal_handlers_release(process->signal_handlers);
-    kfree(base);
+    process_destroy(base);
     kfree(process);
 }
 
 static int process_fully_stopped(const linux_process_t *process) {
     for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
-        if (thread->state != THREAD_DEAD || thread == sched_current()) return 0;
+        if (!sched_thread_finished(thread)) return 0;
     return 1;
 }
 
-void linux_free_dead_processes(void) {
+/* A dead thread that is not running has been switched away from for good (threads run on one CPU). */
+static void free_exited_threads(void) {
+    thread_t *self = sched_current();
+    for (linux_process_t *process = process_table; process; process = process->next_in_table) {
+        thread_t *thread = process->process->threads;
+        while (thread) {
+            thread_t *following = thread->process_next;
+            if (thread->state == THREAD_DEAD && thread != self) {
+                kfree(thread->linux_thread);
+                thread_destroy(thread);
+            }
+            thread = following;
+        }
+    }
+}
+
+void linux_reap_exited_tasks(void) {
+    free_exited_threads();
     linux_process_t **link = &dead_processes;
     while (*link) {
         linux_process_t *process = *link;
@@ -260,6 +275,7 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
 }
 
 void linux_thread_exit(int32_t wait_status) {
+    linux_reap_exited_tasks();
     linux_thread_t *self = linux_current_thread();
     linux_process_t *process = self->process;
     if (self->clear_child_tid && process->address_space &&
@@ -290,7 +306,7 @@ void linux_group_exit(int32_t wait_status) {
 }
 
 int linux_spawn(const char *path, const char *const *argv, const char *const *envp) {
-    linux_free_dead_processes();
+    linux_reap_exited_tasks();
     linux_process_t *process = linux_process_create(NULL);
     if (!process) return -ENOMEM;
     process->files           = fd_table_create();
