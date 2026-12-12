@@ -1,0 +1,251 @@
+/* userspace/drm_test/drm_test.c — DRM smoke test: KMS dumb-buffer scanout on card0, virgl context on renderD128 (see docs/drivers/graphics.md). */
+#include "syscall.h"
+#include "drm_uapi.h"
+
+#define SYS_ioctl                 16
+#define O_RDWR                    2
+#define NAME_BUFFER_SIZE          32
+#define MODE_LIST_SIZE            4
+#define FLIP_USER_DATA            0x0CA21AULL
+#define POLL_TIMEOUT_MILLISECONDS 1000
+#define VIRTIO_GPU_CAPSET_VIRGL   1
+#define VIRTIO_GPU_CAPSET_VIRGL2  2
+#define CAPSET_PROBE_SIZE         64
+#define PIPE_TEXTURE_2D           2
+#define VIRGL_FORMAT_B8G8R8X8     2
+#define VIRGL_BIND_RENDER_TARGET  (1 << 1)
+#define VIRGL_CCMD_NOP            0
+#define TEXTURE_SIZE              64
+#define BYTES_PER_PIXEL           4
+#define PATTERN_MASK              0xFF
+#define COLOR_DEPTH               24
+
+typedef struct {
+    uint32_t handle;
+    uint32_t framebuffer_id;
+    uint64_t size;
+    uint32_t *pixels;
+} dumb_buffer_t;
+
+static int64_t drm_ioctl(int file_descriptor, uint32_t request, void *argument) {
+    return sc3(SYS_ioctl, file_descriptor, request, argument);
+}
+
+static void log_number(const char *prefix, uint32_t value, const char *suffix) {
+    char line[96];
+    char *end = line;
+    for (const char *text = prefix; *text; text++) *end++ = *text;
+    end = u32_to_dec(end, value);
+    for (const char *text = suffix; *text; text++) *end++ = *text;
+    *end = '\0';
+    serial_log(line);
+}
+
+static int fail(const char *step) {
+    serial_log("[drm-test] FAILED: ");
+    serial_log(step);
+    serial_log("\n");
+    return 0;
+}
+
+static int version_check(int card) {
+    char name[NAME_BUFFER_SIZE];
+    struct drm_version version;
+    mem_set(&version, 0, sizeof(version));
+    if (drm_ioctl(card, DRM_IOCTL_VERSION, &version)) return fail("DRM_IOCTL_VERSION");
+    if (version.name_len >= NAME_BUFFER_SIZE) return fail("driver name length");
+    version.name = (uint64_t)name;
+    if (drm_ioctl(card, DRM_IOCTL_VERSION, &version)) return fail("DRM_IOCTL_VERSION (name)");
+    name[version.name_len] = '\0';
+    serial_log("[drm-test] driver ");
+    serial_log(name);
+    log_number(" version ", (uint32_t)version.version_major, ".");
+    log_number("", (uint32_t)version.version_minor, "\n");
+    return str_eq(name, "virtio_gpu") ? 1 : fail("driver name");
+}
+
+static int dumb_buffer_create(int card, const struct drm_mode_modeinfo *mode, uint32_t color, dumb_buffer_t *buffer) {
+    struct drm_mode_create_dumb create;
+    mem_set(&create, 0, sizeof(create));
+    create.width = mode->hdisplay;
+    create.height = mode->vdisplay;
+    create.bpp = BYTES_PER_PIXEL * 8;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_CREATE_DUMB, &create)) return fail("MODE_CREATE_DUMB");
+    struct drm_mode_map_dumb map = { create.handle, 0, 0 };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_MAP_DUMB, &map)) return fail("MODE_MAP_DUMB");
+    buffer->handle = create.handle;
+    buffer->size = create.size;
+    buffer->pixels = (uint32_t *)sys_mmap(0, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (int64_t)map.offset);
+    if ((int64_t)buffer->pixels < 0) return fail("mmap of dumb buffer");
+    for (uint32_t row = 0; row < create.height; row++)
+        for (uint32_t column = 0; column < create.width; column++)
+            buffer->pixels[row * (create.pitch / BYTES_PER_PIXEL) + column] = color ^ ((row ^ column) & PATTERN_MASK);
+    struct drm_mode_fb_cmd framebuffer = { 0, create.width, create.height, create.pitch, BYTES_PER_PIXEL * 8, COLOR_DEPTH, create.handle };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_ADDFB, &framebuffer)) return fail("MODE_ADDFB");
+    buffer->framebuffer_id = framebuffer.fb_id;
+    return 1;
+}
+
+static void dumb_buffer_destroy(int card, dumb_buffer_t *buffer) {
+    drm_ioctl(card, DRM_IOCTL_MODE_RMFB, &buffer->framebuffer_id);
+    sys_munmap(buffer->pixels, buffer->size);
+    struct drm_mode_destroy_dumb destroy = { buffer->handle };
+    drm_ioctl(card, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+}
+
+static int crtc_set(int card, uint32_t crtc_id, uint32_t framebuffer_id, uint32_t *connector_id,
+                    const struct drm_mode_modeinfo *mode) {
+    struct drm_mode_crtc crtc;
+    mem_set(&crtc, 0, sizeof(crtc));
+    crtc.crtc_id = crtc_id;
+    crtc.fb_id = framebuffer_id;
+    crtc.set_connectors_ptr = (uint64_t)connector_id;
+    crtc.count_connectors = 1;
+    crtc.mode_valid = 1;
+    const uint8_t *source = (const uint8_t *)mode;
+    uint8_t *destination = (uint8_t *)&crtc.mode;
+    for (uint64_t index = 0; index < sizeof(*mode); index++) destination[index] = source[index];
+    return drm_ioctl(card, DRM_IOCTL_MODE_SETCRTC, &crtc) == 0;
+}
+
+static int page_flip_check(int card, uint32_t crtc_id, uint32_t framebuffer_id) {
+    struct drm_mode_crtc_page_flip flip = { crtc_id, framebuffer_id, DRM_MODE_PAGE_FLIP_EVENT, 0, FLIP_USER_DATA };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_PAGE_FLIP, &flip)) return fail("MODE_PAGE_FLIP");
+    pollfd_t poll_entry = { card, POLLIN, 0 };
+    if (sys_poll(&poll_entry, 1, POLL_TIMEOUT_MILLISECONDS) != 1) return fail("poll for flip event");
+    struct drm_event_vblank event;
+    if (sys_read(card, &event, sizeof(event)) != sizeof(event) || event.base.type != DRM_EVENT_FLIP_COMPLETE ||
+        event.user_data != FLIP_USER_DATA) return fail("flip event");
+    serial_log("[drm-test] page flip event received\n");
+    return 1;
+}
+
+static int modeset_test(int card) {
+    uint32_t crtc_id = 0, connector_id = 0, encoder_id = 0;
+    struct drm_mode_card_res resources;
+    mem_set(&resources, 0, sizeof(resources));
+    resources.crtc_id_ptr = (uint64_t)&crtc_id;
+    resources.connector_id_ptr = (uint64_t)&connector_id;
+    resources.encoder_id_ptr = (uint64_t)&encoder_id;
+    resources.count_crtcs = resources.count_connectors = resources.count_encoders = 1;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETRESOURCES, &resources)) return fail("MODE_GETRESOURCES");
+    log_number("[drm-test] resources: crtcs=", resources.count_crtcs, "");
+    log_number(" connectors=", resources.count_connectors, "");
+    log_number(" encoders=", resources.count_encoders, "\n");
+
+    struct drm_mode_modeinfo modes[MODE_LIST_SIZE];
+    struct drm_mode_get_connector connector;
+    mem_set(&connector, 0, sizeof(connector));
+    connector.connector_id = connector_id;
+    connector.modes_ptr = (uint64_t)modes;
+    connector.count_modes = MODE_LIST_SIZE;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETCONNECTOR, &connector) || connector.count_modes == 0)
+        return fail("MODE_GETCONNECTOR");
+    struct drm_mode_get_encoder encoder;
+    mem_set(&encoder, 0, sizeof(encoder));
+    encoder.encoder_id = encoder_id;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETENCODER, &encoder)) return fail("MODE_GETENCODER");
+    struct drm_mode_crtc saved;
+    mem_set(&saved, 0, sizeof(saved));
+    saved.crtc_id = crtc_id;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETCRTC, &saved) || !saved.mode_valid) return fail("MODE_GETCRTC");
+
+    dumb_buffer_t front, back;
+    if (!dumb_buffer_create(card, &modes[0], 0x00203060, &front) || !dumb_buffer_create(card, &modes[0], 0x00602030, &back))
+        return 0;
+    if (!crtc_set(card, crtc_id, front.framebuffer_id, &connector_id, &modes[0])) return fail("MODE_SETCRTC");
+    struct drm_mode_fb_dirty_cmd dirty = { front.framebuffer_id, 0, 0, 0, 0 };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_DIRTYFB, &dirty)) return fail("MODE_DIRTYFB");
+    log_number("[drm-test] dumb buffer ", modes[0].hdisplay, "x");
+    log_number("", modes[0].vdisplay, " scanned out\n");
+    if (!page_flip_check(card, crtc_id, back.framebuffer_id)) return 0;
+
+    if (!crtc_set(card, crtc_id, saved.fb_id, &connector_id, &saved.mode)) return fail("restore MODE_SETCRTC");
+    dumb_buffer_destroy(card, &front);
+    dumb_buffer_destroy(card, &back);
+    serial_log("[drm-test] KMS test passed, console restored\n");
+    return 1;
+}
+
+static int parameter_get(int render, uint64_t parameter, int *value) {
+    struct drm_virtgpu_getparam request = { parameter, (uint64_t)value };
+    return drm_ioctl(render, DRM_IOCTL_VIRTGPU_GETPARAM, &request) == 0;
+}
+
+static int capset_check(int render, int capset_mask) {
+    uint32_t capset_id = (capset_mask & (1 << VIRTIO_GPU_CAPSET_VIRGL2)) ? VIRTIO_GPU_CAPSET_VIRGL2 : VIRTIO_GPU_CAPSET_VIRGL;
+    uint32_t data[CAPSET_PROBE_SIZE / sizeof(uint32_t)];
+    struct drm_virtgpu_get_caps request = { capset_id, 0, (uint64_t)data, sizeof(data), 0 };
+    if (drm_ioctl(render, DRM_IOCTL_VIRTGPU_GET_CAPS, &request)) return fail("VIRTGPU_GET_CAPS");
+    log_number("[drm-test] capset ", capset_id, "");
+    log_number(" read, max_version=", data[0], "\n");
+    return 1;
+}
+
+static int virgl_submit_check(int render, uint32_t handle) {
+    uint32_t commands[1] = { VIRGL_CCMD_NOP };
+    struct drm_virtgpu_execbuffer execbuffer;
+    mem_set(&execbuffer, 0, sizeof(execbuffer));
+    execbuffer.flags = VIRTGPU_EXECBUF_FENCE_FD_OUT;
+    execbuffer.size = sizeof(commands);
+    execbuffer.command = (uint64_t)commands;
+    execbuffer.bo_handles = (uint64_t)&handle;
+    execbuffer.num_bo_handles = 1;
+    execbuffer.fence_fd = -1;
+    if (drm_ioctl(render, DRM_IOCTL_VIRTGPU_EXECBUFFER, &execbuffer)) return fail("VIRTGPU_EXECBUFFER");
+    pollfd_t poll_entry = { execbuffer.fence_fd, POLLIN, 0 };
+    if (sys_poll(&poll_entry, 1, POLL_TIMEOUT_MILLISECONDS) != 1) return fail("out-fence poll");
+    sys_close(execbuffer.fence_fd);
+    struct drm_virtgpu_3d_transfer_to_host transfer;
+    mem_set(&transfer, 0, sizeof(transfer));
+    transfer.bo_handle = handle;
+    transfer.box.w = transfer.box.h = TEXTURE_SIZE;
+    transfer.box.d = 1;
+    if (drm_ioctl(render, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, &transfer)) return fail("VIRTGPU_TRANSFER_TO_HOST");
+    struct drm_virtgpu_3d_wait wait = { handle, 0 };
+    if (drm_ioctl(render, DRM_IOCTL_VIRTGPU_WAIT, &wait)) return fail("VIRTGPU_WAIT");
+    serial_log("[drm-test] virgl fenced execbuffer + transfer passed\n");
+    return 1;
+}
+
+static int render_test(void) {
+    int render = (int)sys_open("/dev/dri/renderD128", O_RDWR);
+    if (render < 0) return fail("open /dev/dri/renderD128");
+    int has_3d = 0, capset_mask = 0;
+    if (!parameter_get(render, VIRTGPU_PARAM_3D_FEATURES, &has_3d)) { sys_close(render); return fail("VIRTGPU_GETPARAM"); }
+    if (!has_3d) {
+        serial_log("[drm-test] virgl not available, 3D skipped\n");
+        sys_close(render);
+        return 1;
+    }
+    parameter_get(render, VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs, &capset_mask);
+    struct drm_virtgpu_resource_create create;
+    mem_set(&create, 0, sizeof(create));
+    create.target = PIPE_TEXTURE_2D;
+    create.format = VIRGL_FORMAT_B8G8R8X8;
+    create.bind = VIRGL_BIND_RENDER_TARGET;
+    create.width = create.height = TEXTURE_SIZE;
+    create.depth = create.array_size = 1;
+    create.size = TEXTURE_SIZE * TEXTURE_SIZE * BYTES_PER_PIXEL;
+    int passed = capset_check(render, capset_mask);
+    if (passed && drm_ioctl(render, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &create)) passed = fail("VIRTGPU_RESOURCE_CREATE");
+    if (passed) {
+        log_number("[drm-test] virgl resource ", create.res_handle, " created\n");
+        passed = virgl_submit_check(render, create.bo_handle);
+        struct drm_gem_close close = { create.bo_handle, 0 };
+        drm_ioctl(render, DRM_IOCTL_GEM_CLOSE, &close);
+    }
+    sys_close(render);
+    return passed;
+}
+
+void drm_test_main(void) {
+    int card = (int)sys_open("/dev/dri/card0", O_RDWR);
+    if (card < 0) {
+        serial_log("[drm-test] no /dev/dri/card0, skipped\n");
+        return;
+    }
+    int passed = version_check(card) && modeset_test(card);
+    sys_close(card);
+    if (passed && render_test()) serial_log("[drm-test] all checks passed\n");
+}

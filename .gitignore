@@ -10,6 +10,7 @@
 /userspace/compositor/compositor
 /userspace/setup/setup
 /userspace/terminal/terminal
+/userspace/drm_test/drm_test
 
 # Logs
 *.log
