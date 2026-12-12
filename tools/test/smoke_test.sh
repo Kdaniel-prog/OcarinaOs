@@ -102,7 +102,7 @@ expect_line "$hardware_log" "[HDA] capture DMA running"                        "
 # --- Ethernet checks ---
 
 echo "== 6. Linux ABI + filesystems (ext4 + FAT32 IDE disks, busybox, glibc ABI test)"
-if tools/test/make_linux_disks.sh "$work_directory" >"$work_directory/disks.log" 2>&1; then
+if bash tools/test/make_linux_disks.sh "$work_directory" >"$work_directory/disks.log" 2>&1; then
     timeout "$BOOT_SECONDS" qemu-system-x86_64 -machine pc -cdrom ocarina.iso -m 512M -display none -no-reboot \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw \
