@@ -31,7 +31,7 @@
       <div class="navigation-item"><img class="icon" src="icons/ic_fluent_local_language_20_regular.svg" alt="">Time &amp; language</div>
       <div class="navigation-item"><img class="icon" src="icons/ic_fluent_games_20_regular.svg" alt="">Gaming</div>
       <div class="navigation-item" data-selected-on="accessibility"><img class="icon" src="icons/ic_fluent_accessibility_20_regular.svg" alt="">Accessibility</div>
-      <div class="navigation-item" data-selected-on="privacy"><img class="icon" src="icons/ic_fluent_shield_lock_24_regular.svg" alt="">Privacy &amp; permissions</div>
+      <div class="navigation-item" data-selected-on="privacy privacy-camera privacy-app-chrome"><img class="icon" src="icons/ic_fluent_shield_lock_24_regular.svg" alt="">Privacy &amp; permissions</div>
       <div class="navigation-item"><img class="icon" src="icons/ic_fluent_arrow_sync_20_regular.svg" alt="">Update</div>
     </div>
 
@@ -224,47 +224,88 @@
       </div>
     </div>
 
-    <!-- Privacy & permissions -->
+    <!-- Privacy & permissions: every app × permission; click a column or an app for its own page -->
     <div class="settings-content" data-routes="privacy">
       <h1>Privacy &amp; permissions</h1>
-      <p class="lead">Apps ask before they use these. You can change every answer here.</p>
-      <div class="settings-columns" style="grid-template-columns: 1.8fr 1fr">
-        <table class="permission-table">
-          <tr>
-            <th>App</th>
-            <th><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt="">Camera</th>
-            <th><img class="icon" src="icons/ic_fluent_mic_24_regular.svg" alt="">Micro&shy;phone</th>
-            <th><img class="icon" src="icons/ic_fluent_folder_24_regular.svg" alt="">Files</th>
-            <th><img class="icon" src="icons/ic_fluent_screenshot_record_24_regular.svg" alt="">Screen recording</th>
-            <th><img class="icon" src="icons/ic_fluent_location_24_regular.svg" alt="">Location</th>
-            <th><img class="icon" src="icons/ic_fluent_globe_24_regular.svg" alt="">Network</th>
-          </tr>
+      <p class="lead">Every app has its own answers. Click a permission or an app to change them one by one.</p>
+      <table class="permission-table">
+        <tr>
+          <th>App</th>
+          <th><div class="permission-column hover"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt=""><span>Camera<img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span><img class="icon pointer" src="icons/ic_fluent_cursor_24_filled.svg" alt="" style="left:62px;top:8px"></div></th>
+          <th><div class="permission-column"><img class="icon" src="icons/ic_fluent_mic_24_regular.svg" alt=""><span>Microphone<img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div></th>
+          <th><div class="permission-column"><img class="icon" src="icons/ic_fluent_folder_24_regular.svg" alt=""><span>Files<img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div></th>
+          <th><div class="permission-column"><img class="icon" src="icons/ic_fluent_screenshot_record_24_regular.svg" alt=""><span>Screen recording<img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div></th>
+          <th><div class="permission-column"><img class="icon" src="icons/ic_fluent_location_24_regular.svg" alt=""><span>Location<img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div></th>
+          <th><div class="permission-column"><img class="icon" src="icons/ic_fluent_globe_24_regular.svg" alt=""><span>Network<img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div></th>
+          <th></th>
+        </tr>
+        <tr class="defaults"><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_apps_24_regular.svg" alt=""><div>Default for new apps<small class="muted">Until an app asks</small></div></div></td>
+          <td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td></td></tr>
           <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_globe_24_color.svg" alt=""><div>Chrome<small><span class="personality linux">Linux</span></small></div></div></td>
-            <td><div class="toggle on"></div></td><td><div class="toggle on"></div></td><td><div class="toggle on"></div></td><td><div class="toggle"></div></td><td><div class="toggle"></div></td><td><div class="toggle on"></div></td></tr>
+            <td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
           <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_video_48_color.svg" alt=""><div>OBS Studio<small><span class="personality linux">Linux</span></small></div></div></td>
-            <td><div class="toggle on"></div></td><td><div class="toggle on"></div></td><td><div class="toggle on"></div></td><td><div class="toggle on"></div></td><td class="not-requested">—</td><td><div class="toggle on"></div></td></tr>
+            <td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td class="not-requested">—</td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
+          <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_camera_24_color.svg" alt=""><div>Camera<small><span class="personality native">Native</span></small></div></div></td>
+            <td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td class="not-requested">—</td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td class="not-requested">—</td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
+          <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_people_chat_24_color.svg" alt=""><div>Discord<small><span class="personality windows">Windows</span></small></div></div></td>
+            <td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td class="not-requested">—</td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
           <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_game_chat_20_color.svg" alt=""><div>Steam<small><span class="personality windows">Windows</span></small></div></div></td>
-            <td class="not-requested">—</td><td><div class="toggle on"></div></td><td><div class="toggle on"></div></td><td><div class="toggle"></div></td><td class="not-requested">—</td><td><div class="toggle on"></div></td></tr>
+            <td class="not-requested">—</td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></td><td class="not-requested">—</td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
           <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_code_24_color.svg" alt=""><div>Notepad++<small><span class="personality windows">Windows</span></small></div></div></td>
-            <td class="not-requested">—</td><td class="not-requested">—</td><td><div class="toggle on"></div></td><td class="not-requested">—</td><td class="not-requested">—</td><td><div class="toggle"></div></td></tr>
-          <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_puzzle_piece_48_color.svg" alt=""><div>supertux2<small><span class="personality linux">Linux</span></small></div></div></td>
-            <td class="not-requested">—</td><td class="not-requested">—</td><td><div class="toggle on"></div></td><td class="not-requested">—</td><td class="not-requested">—</td><td><div class="toggle"></div></td></tr>
+            <td class="not-requested">—</td><td class="not-requested">—</td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td class="not-requested">—</td><td class="not-requested">—</td><td><span class="permission-state never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
           <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_arrow_square_down_32_color.svg" alt=""><div>setup.exe<small><span class="personality windows">Windows</span></small></div></div></td>
-            <td class="not-requested">—</td><td class="not-requested">—</td><td><div class="toggle on"></div></td><td class="not-requested">—</td><td class="not-requested">—</td><td><div class="toggle on"></div></td></tr>
-          <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_window_console_20_regular.svg" alt=""><div>Terminal<small><span class="personality native">Native</span></small></div></div></td>
-            <td class="not-requested">—</td><td class="not-requested">—</td><td><div class="toggle on"></div></td><td class="not-requested">—</td><td class="not-requested">—</td><td><div class="toggle on"></div></td></tr>
-          <tr><td colspan="7" class="permission-legend">— means the app never asked. Turning a permission off takes effect at once.</td></tr>
-        </table>
+            <td><span class="permission-state never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></td><td class="not-requested">—</td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td class="not-requested">—</td><td class="not-requested">—</td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
+        <tr><td colspan="8" class="permission-legend">— means the app never asked. A change takes effect at once.</td></tr>
+      </table>
+      <div class="privacy-bottom">
+        <div class="card"><img class="icon" src="icons/ic_fluent_dismiss_circle_24_color.svg" alt=""><div class="card-text"><b class="blocked-title">Blocked: invoice.pdf.exe</b><small>It tried to encrypt 412 files in Documents. Yesterday 21:14</small></div><span class="button tall">Recent activity</span></div>
+        <div class="card"><img class="icon" src="icons/ic_fluent_shield_checkmark_24_regular.svg" alt=""><div class="card-text"><b>Malware protection</b><small>Stops apps that act like ransomware</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+      </div>
+    </div>
+    <!-- Privacy & permissions → Camera: the default for new apps and every app that asked -->
+    <div class="settings-content" data-routes="privacy-camera">
+      <h1><span class="crumb">Privacy &amp; permissions</span><span class="separator"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span>Camera</h1>
+      <div class="card"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt=""><div class="card-text"><b>Default for new apps</b><small>Apps that have not asked yet start with this. The apps below keep their own answer.</small></div><div class="permission-choice"><span class="selected ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask every time</span><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Always allow</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+      <h2>5 apps asked to use the camera</h2>
+      <div class="card-group permission-list">
+          <div class="card using"><img class="icon" src="icons/ic_fluent_globe_24_color.svg" alt=""><div class="card-text"><b>Chrome<span class="personality linux">Linux</span></b></div><span class="last-used"><span class="in-use"><img class="icon" src="icons/ic_fluent_camera_16_filled.svg" alt="">In use now</span></span><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+          <div class="card"><img class="icon" src="icons/ic_fluent_video_48_color.svg" alt=""><div class="card-text"><b>OBS Studio<span class="personality linux">Linux</span></b></div><span class="last-used">Last used 2 min ago</span><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+          <div class="card"><img class="icon" src="icons/ic_fluent_camera_24_color.svg" alt=""><div class="card-text"><b>Camera<span class="personality native">Native</span></b></div><span class="last-used">Last used yesterday</span><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+          <div class="card"><img class="icon" src="icons/ic_fluent_people_chat_24_color.svg" alt=""><div class="card-text"><b>Discord<span class="personality windows">Windows</span></b></div><span class="last-used">Last used 3 days ago</span><div class="permission-choice"><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span class="selected ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+          <div class="card"><img class="icon" src="icons/ic_fluent_arrow_square_down_32_color.svg" alt=""><div class="card-text"><b>setup.exe<span class="personality windows">Windows</span></b></div><span class="last-used">Last asked 3 hours ago</span><div class="permission-choice"><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span class="selected never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+      </div>
+      <p class="hint">Apps that never asked for the camera are not listed. Click an app to see all its permissions.</p>
+    </div>
+
+    <!-- Privacy & permissions → Chrome: every permission of one app -->
+    <div class="settings-content" data-routes="privacy-app-chrome">
+      <h1><span class="crumb">Privacy &amp; permissions</span><span class="separator"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span>Chrome</h1>
+      <div class="app-header"><img class="icon" src="icons/ic_fluent_globe_24_color.svg" alt=""><div><b>Chrome<span class="personality linux">Linux</span></b><small>Google LLC · Version 131.0 · Installed 12/11/2026</small></div></div>
+      <div class="settings-columns" style="grid-template-columns: 1.5fr 1fr">
         <div>
-          <div class="card stacked" style="gap:4px">
-            <div class="card-heading" style="margin-bottom:6px"><div class="card-text"><b>Recent activity</b></div><span class="link">See all</span></div>
-            <div class="activity-item"><img class="icon" src="icons/ic_fluent_mic_24_regular.svg" alt=""><div><b>Chrome used the microphone</b><small>2 min ago</small></div></div>
-            <div class="activity-item"><img class="icon" src="icons/ic_fluent_screenshot_record_24_regular.svg" alt=""><div><b>OBS Studio recorded the screen</b><small>18 min ago</small></div></div>
-            <div class="activity-item"><img class="icon" src="icons/ic_fluent_folder_24_regular.svg" alt=""><div><b>Steam opened files in Games (D:)</b><small>1 hour ago</small></div></div>
-            <div class="activity-item"><img class="icon" src="icons/ic_fluent_globe_24_regular.svg" alt=""><div><b>setup.exe used the network</b><small>Allowed once · 3 hours ago</small></div></div>
-            <div class="activity-item blocked"><img class="icon" src="icons/ic_fluent_dismiss_circle_24_color.svg" alt=""><div><b>Blocked: invoice.pdf.exe</b><small>It tried to encrypt 412 files in Documents. Yesterday 21:14 · <span class="link">Details</span></small></div></div>
+          <h2>Permissions</h2>
+          <div class="card-group">
+            <div class="card"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt=""><div class="card-text"><b>Camera</b><small><span class="in-use"><img class="icon" src="icons/ic_fluent_camera_16_filled.svg" alt="">In use now</span></small></div><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_mic_24_regular.svg" alt=""><div class="card-text"><b>Microphone</b><small>Last used 2 min ago</small></div><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_folder_24_regular.svg" alt=""><div class="card-text"><b>Files</b><small>Downloads · 1 hour ago</small></div><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_screenshot_record_24_regular.svg" alt=""><div class="card-text"><b>Screen recording</b><small>Last asked yesterday</small></div><div class="permission-choice"><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span class="selected ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_location_24_regular.svg" alt=""><div class="card-text"><b>Location</b><small>Not allowed · asked Dec 9</small></div><div class="permission-choice"><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span class="selected never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_globe_24_regular.svg" alt=""><div class="card-text"><b>Network</b><small>Last used now</small></div><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
           </div>
-          <div class="card" style="margin-top:12px"><img class="icon" src="icons/ic_fluent_shield_checkmark_24_regular.svg" alt=""><div class="card-text"><b>Malware protection</b><small>Stops apps that act like ransomware or steal passwords</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+        </div>
+        <div>
+          <h2>Recent use</h2>
+          <div class="card stacked" style="gap:4px">
+            <div class="activity-item using"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt=""><div><b>Using the camera now</b><small>Since 14:20</small></div></div>
+            <div class="activity-item"><img class="icon" src="icons/ic_fluent_mic_24_regular.svg" alt=""><div><b>Used the microphone</b><small>2 min ago</small></div></div>
+            <div class="activity-item"><img class="icon" src="icons/ic_fluent_folder_24_regular.svg" alt=""><div><b>Opened files in Downloads</b><small>1 hour ago</small></div></div>
+            <div class="activity-item"><img class="icon" src="icons/ic_fluent_screenshot_record_24_regular.svg" alt=""><div><b>Asked to record the screen</b><small>You chose Allow once · Yesterday 16:02</small></div></div>
+            <div class="activity-item"><img class="icon" src="icons/ic_fluent_location_24_regular.svg" alt=""><div><b>Asked for your location</b><small>You chose Don’t allow · Dec 9</small></div></div>
+          </div>
+          <div class="card stacked" style="margin-top:12px">
+            <div class="card-heading"><img class="icon" src="icons/ic_fluent_arrow_reset_20_regular.svg" alt=""><div class="card-text"><b>Start over</b><small>Chrome forgets every answer above and asks again the next time it needs something.</small></div></div>
+            <div><span class="button tall"><img class="icon" src="icons/ic_fluent_arrow_reset_20_regular.svg" alt="">Reset all permissions</span></div>
+          </div>
         </div>
       </div>
     </div>
@@ -272,7 +313,7 @@
 </div>
 
 <div class="taskbar" data-routes="taskbar" data-alignment="left" data-active="settings" data-running="files browser settings" data-badges="store:2"></div>
-<div class="taskbar" data-routes="accessibility display apps privacy" data-active="settings" data-running="files browser settings" data-badges="store:2"></div>
+<div class="taskbar" data-routes="accessibility display apps privacy privacy-camera privacy-app-chrome" data-active="settings" data-running="files browser settings" data-badges="store:2"></div>
 <script src="shell.js"></script>
 </body>
 </html>
