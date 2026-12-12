@@ -638,6 +638,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
   - The `link-status` property.
 - **Acceptance criteria:** with `-device virtio-gpu,max_outputs=2` both connectors list EDID modes. QEMU's monitor `set_link`/resize produces a hotplug uevent and an updated mode list.
 - **Automated tests:** `drm_test` on a two-output machine checks that the connector count is 2, that the modes include the EDID preferred mode, and that a uevent arrives after a monitor-triggered resize.
+- **Compositor side (owner, 2026-12-12):** the user arranges monitors by dragging tiles in Settings → Display; the compositor maps every output into one global coordinate space from that layout, moves the pointer across shared edges only (with "ease cursor movement" scaling for different heights and DPI), and restores the saved layout per monitor set on hotplug. See the "Display arrangement" row in `docs/ui-design.md`.
 - **Dependencies:** GFX-2, COMPAT-2.
 
 #### GFX-5 Several GPUs in one machine: hybrid laptops, two graphics cards, render offload  [Critical for gaming laptops]  Complexity: L
