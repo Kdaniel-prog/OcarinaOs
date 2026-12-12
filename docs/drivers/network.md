@@ -101,7 +101,7 @@ Intel Management Engine (ME/AMT). What the driver does and what it does not do y
 
 ### virtio-net
 Uses the shared modern virtio-pci transport `hal/bus/virtio.c` (also used by virtio-blk): the vendor capability walk
-maps the common, notify and device-config regions, `virtio_negotiate` does the status handshake, `virtio_setup_queue`
+maps the common, notify and device-config regions, `virtio_transport_negotiate` does the status handshake, `virtio_transport_setup_queue`
 builds a split virtqueue with interrupts suppressed. Features negotiated: `VERSION_1`, `MAC`, `STATUS` (link state). Queue 0 receives,
 queue 1 transmits, 32 entries each, one 2 KB buffer per descriptor with the 12-byte `virtio_net_hdr` in front.
 The legacy (I/O port) transport is not supported: QEMU's transitional device offers both, and modern-only devices

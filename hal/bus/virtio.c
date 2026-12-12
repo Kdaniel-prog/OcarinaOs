@@ -51,7 +51,7 @@ static void common_write64(virtio_device_t *device, uint32_t offset, uint64_t va
     common_write32(device, offset + 4, (uint32_t)(value >> 32));
 }
 
-int virtio_map_regions(const pci_device_t *pci_device, virtio_device_t *device) {
+int virtio_transport_map_regions(const pci_device_t *pci_device, virtio_device_t *device) {
     pci_bar_t bars[VIRTIO_BAR_COUNT];
     int bar_read[VIRTIO_BAR_COUNT] = {0};
     device->common = device->notify_base = device->device_configuration = NULL;
@@ -76,7 +76,7 @@ int virtio_map_regions(const pci_device_t *pci_device, virtio_device_t *device) 
     return device->common && device->notify_base && device->device_configuration;
 }
 
-int64_t virtio_negotiate(virtio_device_t *device, uint32_t wanted_features) {
+int64_t virtio_transport_negotiate(virtio_device_t *device, uint32_t wanted_features) {
     common_write8(device, VIRTIO_COMMON_DEVICE_STATUS, 0);
     if (!POLL_UNTIL(common_read8(device, VIRTIO_COMMON_DEVICE_STATUS) == 0, VIRTIO_RESET_TIMEOUT_MICROSECONDS)) return -1;
     common_write8(device, VIRTIO_COMMON_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
@@ -95,7 +95,7 @@ int64_t virtio_negotiate(virtio_device_t *device, uint32_t wanted_features) {
 }
 
 /* One DMA block: descriptor table, available ring, then the used ring at the next 4-byte boundary. */
-int virtio_setup_queue(virtio_device_t *device, uint16_t queue_index, uint16_t maximum_size, virtqueue_t *queue) {
+int virtio_transport_setup_queue(virtio_device_t *device, uint16_t queue_index, uint16_t maximum_size, virtqueue_t *queue) {
     common_write16(device, VIRTIO_COMMON_QUEUE_SELECT, queue_index);
     uint16_t device_size = common_read16(device, VIRTIO_COMMON_QUEUE_SIZE);
     if (!device_size) return 0;
@@ -127,28 +127,28 @@ int virtio_setup_queue(virtio_device_t *device, uint16_t queue_index, uint16_t m
     return 1;
 }
 
-void virtio_set_driver_ok(virtio_device_t *device) {
+void virtio_transport_set_driver_ok(virtio_device_t *device) {
     common_write8(device, VIRTIO_COMMON_DEVICE_STATUS,
                   VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK);
 }
 
-void virtio_set_failed(virtio_device_t *device) {
+void virtio_transport_set_failed(virtio_device_t *device) {
     common_write8(device, VIRTIO_COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED);
 }
 
-void virtqueue_make_available(virtqueue_t *queue, uint16_t descriptor_index) {
+void virtio_transport_queue_make_available(virtqueue_t *queue, uint16_t descriptor_index) {
     queue->available->ring[queue->available->index % queue->size] = descriptor_index;
     dma_memory_barrier();
     queue->available->index = (uint16_t)(queue->available->index + 1);
 }
 
-void virtqueue_notify(virtqueue_t *queue) {
+void virtio_transport_queue_notify(virtqueue_t *queue) {
     dma_memory_barrier();
     *queue->notify_register = queue->queue_index;
 }
 
-int virtqueue_next_used(virtqueue_t *queue, uint32_t *descriptor_index, uint32_t *length) {
-    if (!virtqueue_has_used(queue)) return 0;
+int virtio_transport_queue_next_used(virtqueue_t *queue, uint32_t *descriptor_index, uint32_t *length) {
+    if (!virtio_transport_queue_has_used(queue)) return 0;
     dma_memory_barrier();
     volatile virtqueue_used_element_t *element = &queue->used->ring[queue->last_used_index % queue->size];
     *descriptor_index = element->id;

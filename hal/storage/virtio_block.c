@@ -62,12 +62,12 @@ static int virtio_block_request(block_device_t *block_device, uint64_t first_sec
     virtio_block_set_descriptor(&queue->descriptors[0], request_physical, sizeof(*header), VIRTQUEUE_DESCRIPTOR_NEXT, 1);
     virtio_block_set_descriptor(&queue->descriptors[1], buffer_physical_address, sector_count * VIRTIO_BLOCK_SECTOR_SIZE, data_flags, 2);
     virtio_block_set_descriptor(&queue->descriptors[2], request_physical + VIRTIO_REQUEST_STATUS_OFFSET, 1, VIRTQUEUE_DESCRIPTOR_WRITE, 0);
-    virtqueue_make_available(queue, 0);
-    virtqueue_notify(queue);
+    virtio_transport_queue_make_available(queue, 0);
+    virtio_transport_queue_notify(queue);
 
     uint32_t descriptor_index, length;
-    if (!POLL_UNTIL(virtqueue_has_used(queue), VIRTIO_REQUEST_TIMEOUT_MICROSECONDS)) return -1;
-    virtqueue_next_used(queue, &descriptor_index, &length);
+    if (!POLL_UNTIL(virtio_transport_queue_has_used(queue), VIRTIO_REQUEST_TIMEOUT_MICROSECONDS)) return -1;
+    virtio_transport_queue_next_used(queue, &descriptor_index, &length);
     return *status == VIRTIO_BLOCK_STATUS_OK ? 0 : -1;
 }
 
@@ -82,19 +82,19 @@ static int virtio_block_write(block_device_t *device, uint64_t first_sector, uin
 static void virtio_block_initialize_device(const pci_device_t *pci_device) {
     if (virtio_block_devices_used >= VIRTIO_BLOCK_DEVICE_MAXIMUM) return;
     virtio_block_device_t *device = &virtio_block_devices[virtio_block_devices_used];
-    if (!virtio_map_regions(pci_device, &device->transport)) {
+    if (!virtio_transport_map_regions(pci_device, &device->transport)) {
         serial_puts("[virtio-blk] no modern virtio-pci capabilities\n");
         return;
     }
     pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
-    int64_t features = virtio_negotiate(&device->transport, VIRTIO_BLOCK_FEATURE_READ_ONLY);
-    if (features < 0 || !virtio_setup_queue(&device->transport, 0, VIRTQUEUE_ENTRIES, &device->queue) ||
+    int64_t features = virtio_transport_negotiate(&device->transport, VIRTIO_BLOCK_FEATURE_READ_ONLY);
+    if (features < 0 || !virtio_transport_setup_queue(&device->transport, 0, VIRTQUEUE_ENTRIES, &device->queue) ||
         !dma_allocate(1, &device->request_page)) {
-        virtio_set_failed(&device->transport);
+        virtio_transport_set_failed(&device->transport);
         serial_puts("[virtio-blk] device setup failed\n");
         return;
     }
-    virtio_set_driver_ok(&device->transport);
+    virtio_transport_set_driver_ok(&device->transport);
     virtio_block_devices_used++;
 
     volatile uint32_t *capacity = (volatile uint32_t *)device->transport.device_configuration;

@@ -50,16 +50,16 @@ typedef struct {
 } virtqueue_t;
 
 /* Finds and maps the common, notify and device configuration regions; returns 0 for legacy-only devices. */
-int  virtio_map_regions(const pci_device_t *pci_device, virtio_device_t *device);
+int  virtio_transport_map_regions(const pci_device_t *pci_device, virtio_device_t *device);
 /* Reset + status handshake (virtio 1.2 section 3.1.1); VERSION_1 is required. Returns the accepted feature word 0, or -1. */
-int64_t virtio_negotiate(virtio_device_t *device, uint32_t wanted_features);
+int64_t virtio_transport_negotiate(virtio_device_t *device, uint32_t wanted_features);
 /* Sets up queue_index with at most maximum_size entries, interrupts suppressed (polled drivers). */
-int  virtio_setup_queue(virtio_device_t *device, uint16_t queue_index, uint16_t maximum_size, virtqueue_t *queue);
-void virtio_set_driver_ok(virtio_device_t *device);
-void virtio_set_failed(virtio_device_t *device);
+int  virtio_transport_setup_queue(virtio_device_t *device, uint16_t queue_index, uint16_t maximum_size, virtqueue_t *queue);
+void virtio_transport_set_driver_ok(virtio_device_t *device);
+void virtio_transport_set_failed(virtio_device_t *device);
 
-void virtqueue_make_available(virtqueue_t *queue, uint16_t descriptor_index);
-void virtqueue_notify(virtqueue_t *queue);
-static inline int virtqueue_has_used(const virtqueue_t *queue) { return queue->used->index != queue->last_used_index; }
+void virtio_transport_queue_make_available(virtqueue_t *queue, uint16_t descriptor_index);
+void virtio_transport_queue_notify(virtqueue_t *queue);
+static inline int virtio_transport_queue_has_used(const virtqueue_t *queue) { return queue->used->index != queue->last_used_index; }
 /* Consumes one used element; returns 0 when the device has not completed anything new. */
-int  virtqueue_next_used(virtqueue_t *queue, uint32_t *descriptor_index, uint32_t *length);
+int  virtio_transport_queue_next_used(virtqueue_t *queue, uint32_t *descriptor_index, uint32_t *length);

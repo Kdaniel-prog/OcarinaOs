@@ -29,7 +29,7 @@ typedef struct {
 
 static void virtio_net_reclaim_transmitted(virtio_net_device_t *device) {
     uint32_t descriptor_index, length;
-    while (virtqueue_next_used(&device->transmit_queue, &descriptor_index, &length))
+    while (virtio_transport_queue_next_used(&device->transmit_queue, &descriptor_index, &length))
         if (descriptor_index < device->transmit_queue.size) device->transmit_busy[descriptor_index] = 0;
 }
 
@@ -44,8 +44,8 @@ static int virtio_net_send(network_interface_t *interface, const uint8_t *frame,
     queue->descriptors[descriptor_index].length = VIRTIO_NET_HEADER_LENGTH + network_copy_frame(buffer + VIRTIO_NET_HEADER_LENGTH, frame, length);
     device->transmit_busy[descriptor_index] = 1;
     device->transmit_next = (uint16_t)((descriptor_index + 1) % queue->size);
-    virtqueue_make_available(queue, descriptor_index);
-    virtqueue_notify(queue);
+    virtio_transport_queue_make_available(queue, descriptor_index);
+    virtio_transport_queue_notify(queue);
     return 0;
 }
 
@@ -54,15 +54,15 @@ static int virtio_net_poll(network_interface_t *interface, int budget) {
     virtqueue_t *queue = &device->receive_queue;
     uint32_t descriptor_index, length;
     int handled = 0;
-    while (handled < budget && virtqueue_next_used(queue, &descriptor_index, &length)) {
+    while (handled < budget && virtio_transport_queue_next_used(queue, &descriptor_index, &length)) {
         if (descriptor_index >= queue->size) continue;
         if (length > VIRTIO_NET_HEADER_LENGTH && length <= NETWORK_BUFFER_SIZE)
             network_interface_receive(interface, device->receive_buffers + descriptor_index * NETWORK_BUFFER_SIZE + VIRTIO_NET_HEADER_LENGTH,
                                       (uint16_t)(length - VIRTIO_NET_HEADER_LENGTH));
-        virtqueue_make_available(queue, (uint16_t)descriptor_index);
+        virtio_transport_queue_make_available(queue, (uint16_t)descriptor_index);
         handled++;
     }
-    if (handled) virtqueue_notify(queue);
+    if (handled) virtio_transport_queue_notify(queue);
     return handled;
 }
 
@@ -92,17 +92,17 @@ static int virtio_net_attach_buffers(virtqueue_t *queue, uint8_t **buffers, uint
 }
 
 static int virtio_net_setup(virtio_net_device_t *device) {
-    int64_t features = virtio_negotiate(&device->transport, VIRTIO_NET_FEATURE_MAC | VIRTIO_NET_FEATURE_STATUS);
+    int64_t features = virtio_transport_negotiate(&device->transport, VIRTIO_NET_FEATURE_MAC | VIRTIO_NET_FEATURE_STATUS);
     if (features < 0 || !(features & VIRTIO_NET_FEATURE_MAC)) return 0;
     device->has_link_status = (features & VIRTIO_NET_FEATURE_STATUS) != 0;
-    if (!virtio_setup_queue(&device->transport, VIRTIO_NET_RECEIVE_QUEUE, VIRTIO_NET_QUEUE_SIZE, &device->receive_queue) ||
-        !virtio_setup_queue(&device->transport, VIRTIO_NET_TRANSMIT_QUEUE, VIRTIO_NET_QUEUE_SIZE, &device->transmit_queue) ||
+    if (!virtio_transport_setup_queue(&device->transport, VIRTIO_NET_RECEIVE_QUEUE, VIRTIO_NET_QUEUE_SIZE, &device->receive_queue) ||
+        !virtio_transport_setup_queue(&device->transport, VIRTIO_NET_TRANSMIT_QUEUE, VIRTIO_NET_QUEUE_SIZE, &device->transmit_queue) ||
         !virtio_net_attach_buffers(&device->receive_queue, &device->receive_buffers, VIRTQUEUE_DESCRIPTOR_WRITE) ||
         !virtio_net_attach_buffers(&device->transmit_queue, &device->transmit_buffers, 0))
         return 0;
-    for (uint16_t index = 0; index < device->receive_queue.size; index++) virtqueue_make_available(&device->receive_queue, index);
-    virtio_set_driver_ok(&device->transport);
-    virtqueue_notify(&device->receive_queue);
+    for (uint16_t index = 0; index < device->receive_queue.size; index++) virtio_transport_queue_make_available(&device->receive_queue, index);
+    virtio_transport_set_driver_ok(&device->transport);
+    virtio_transport_queue_notify(&device->receive_queue);
     return 1;
 }
 
@@ -110,14 +110,14 @@ static void virtio_net_attach(const pci_device_t *pci_device) {
     virtio_net_device_t *device = kmalloc(sizeof(virtio_net_device_t));
     if (!device) { network_driver_report_failure("virtio-net", "out of memory"); return; }
     for (size_t offset = 0; offset < sizeof(virtio_net_device_t); offset++) ((uint8_t *)device)[offset] = 0;
-    if (!virtio_map_regions(pci_device, &device->transport)) {
+    if (!virtio_transport_map_regions(pci_device, &device->transport)) {
         network_driver_report_failure("virtio-net", "no modern virtio-pci capabilities");
         kfree(device);
         return;
     }
     pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     if (!virtio_net_setup(device)) {
-        virtio_set_failed(&device->transport);
+        virtio_transport_set_failed(&device->transport);
         network_driver_report_failure("virtio-net", "device setup failed");
         kfree(device);
         return;
