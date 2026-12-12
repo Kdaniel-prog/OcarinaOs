@@ -139,6 +139,17 @@ filesystem_checks=(
     "[ext2] vdb3: using the backup superblock, mounted read-only|ext4: bad primary superblock, backup used read-only"
     "OCARINA-CORRUPTED-VOLUMES-OK|corrupted FAT and ext4 volumes: EIO and read-only, no hang"
 )
+mesa_gl_checks=(
+    "[VGPU] control queue completes through MSI-X|virtio-gpu: commands sleep until the MSI-X interrupt"
+    ", host-visible memory|virtio-gpu: host-visible shared memory region found (hostmem)"
+    "GL_RENDERER: virgl|OpenGL ES: Mesa picks its virgl driver through EGL surfaceless + libdrm discovery"
+    "[gles-test] triangle rendered and read back correctly|OpenGL ES: triangle drawn on the host GPU, pixel read back"
+)
+mesa_venus_checks=(
+    "[vulkan-test] device: Virtio-GPU Venus|Vulkan: Mesa Venus finds the virtio-gpu device"
+    "[vulkan-test] triangle rendered and read back correctly|Vulkan: triangle drawn through Venus, pixel read back"
+)
+VENUS_DEVICE="virtio-vga-gl,blob=true,hostmem=1G,venus=true"
 
 write_expected_lines() {  # write_expected_lines <file> <checks...>
     local file="$1"; shift
@@ -209,6 +220,13 @@ bash tools/test/make_scheduler_disk.sh "$work_directory" >"$work_directory/sched
 scheduler_disk_process=$!
 bash tools/test/make_filesystem_disks.sh "$work_directory" >"$work_directory/filesystem_disks.log" 2>&1 &
 filesystem_disks_process=$!
+# The step-13 Mesa disk builds in parallel too, and so does the probe for a host QEMU that can run Venus.
+bash tools/test/make_mesa_disk.sh "$work_directory" >"$work_directory/mesa_disk.log" 2>&1 &
+mesa_disk_process=$!
+venus_available=0
+SDL_VIDEODRIVER=offscreen timeout 5 qemu-system-x86_64 -machine q35 -nodefaults -S -display sdl,gl=on \
+    -device "$VENUS_DEVICE" >"$work_directory/venus_probe.log" 2>&1 &
+venus_probe_process=$!
 
 echo "== 1. Build"
 make clean >/dev/null 2>&1
@@ -341,6 +359,22 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
     boot_until "$work_directory/wifi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wifi.expected" -- \
         -machine q35 -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso &
 fi
+wait "$venus_probe_process"
+if [ $? -eq 124 ]; then venus_available=1; fi   # still running when timeout stopped it: QEMU accepted the device
+mesa_disk_ready=0
+if wait "$mesa_disk_process"; then mesa_disk_ready=1; fi
+if [ "$venus_available" -eq 1 ]; then
+    mesa_gpu_device=$VENUS_DEVICE
+    write_expected_lines "$work_directory/mesa.expected" "${mesa_gl_checks[@]}" "${mesa_venus_checks[@]}"
+else
+    mesa_gpu_device=virtio-vga-gl,hostmem=256M
+    write_expected_lines "$work_directory/mesa.expected" "${mesa_gl_checks[@]}"
+fi
+if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ]; then
+    SDL_VIDEODRIVER=offscreen boot_until "$work_directory/mesa.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/mesa.expected" -- \
+        -machine q35 -bios "$FIRMWARE" -cdrom ocarina.iso -m 2G -vga none -device "$mesa_gpu_device" -display sdl,gl=on \
+        -drive file="$work_directory/mesa.img",if=none,id=mesa0,format=raw -device ide-hd,drive=mesa0,bus=ide.0 &
+fi
 wait
 
 echo "== 2. BIOS boot (e1000 network)"
@@ -421,6 +455,22 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
 else
     report FAIL "filesystem test disks (see tools/test/make_filesystem_disks.sh)"
     tail -5 "$work_directory/filesystem_disks.log"
+fi
+
+echo "== 13. Vulkan (Venus) + OpenGL (virgl) through Mesa"
+if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ] && grep -qF "[OcarinaOs] All subsystems ready." "$work_directory/mesa.log"; then
+    report_checks "$work_directory/mesa.log" "${mesa_gl_checks[@]}"
+    if [ "$venus_available" -eq 1 ]; then
+        report_checks "$work_directory/mesa.log" "${mesa_venus_checks[@]}"
+    else
+        echo "  SKIP Venus: host QEMU cannot run -device $VENUS_DEVICE (needs QEMU 9.2+ and /dev/udmabuf, see docs/testing.md)"
+    fi
+    expect_no_crash "$work_directory/mesa.log" "no CPU exception (Mesa)"
+elif [ "$mesa_disk_ready" -ne 1 ]; then
+    report FAIL "Mesa test disk (see tools/test/make_mesa_disk.sh)"
+    tail -5 "$work_directory/mesa_disk.log"
+else
+    echo "  SKIP Mesa: no OVMF, no virtio-vga-gl, or QEMU could not start with host OpenGL"
 fi
 
 echo "== 14. Wi-Fi (cfg80211, mac80211, two mac80211_hwsim radios)"

@@ -31,6 +31,7 @@
 #include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/vfs/devfs.h"
 #include "../../kernel/vfs/procfs.h"
+#include "../../kernel/vfs/sysfs.h"
 #include "../../kernel/vfs/disk_mount.h"
 #include "../../kernel/ipc/ipc_bridge.h"
 #include "../../kernel/macos/macho_loader.h"
@@ -214,6 +215,7 @@ void kmain(void) {
     vfs_mount("/", ramfs_root());
     boot_splash_step(46, "Mounting virtual filesystem...");
 
+    vnode_t *sys_dir  = ramfs_mkdir(ramfs_root(), "sys");  sysfs_initialize(sys_dir);   /* before devfs: DRM adds its devices */
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);
     vnode_t *run_dir  = ramfs_mkdir(ramfs_root(), "run");

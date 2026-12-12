@@ -22,7 +22,7 @@ picks a view with a hash route:
 | `desktop-large-mockup.html` | `#left-start` → `desktop-left-taskbar-mockup.png`, `#search` → `search-flyout-mockup.png`, `#desktop-menu` → `desktop-context-menu-mockup.png`, `#file-menu` → `file-context-menu-mockup.png` |
 | `task-manager-mockup.html` | `#processes` → `task-manager-mockup.png`, `#performance` → `task-manager-performance-mockup.png` |
 | `settings-mockup.html` | `#taskbar`, `#accessibility`, `#display`, `#apps`, `#privacy`, `#privacy-camera` → `settings-<route>-mockup.png`, `#privacy-app-chrome` → `settings-privacy-app-mockup.png` |
-| `setup-mockup.html` | `#welcome`, `#accessibility`, `#keyboard`, `#timezone`, `#datetime`, `#network`, `#edition`, `#disk`, `#account`, `#privacy`, `#apps`, `#summary`, `#progress`, `#done` → `setup-<route>-mockup.png`; the map is `world-timezones.svg` (open it with `#cet` to select Central European Time) |
+| `setup-mockup.html` | `#welcome`, `#accessibility`, `#keyboard`, `#timezone`, `#datetime`, `#network`, `#edition`, `#disk`, `#disk-erase`, `#disk-manual`, `#disk-format`, `#account`, `#privacy`, `#apps`, `#summary`, `#progress`, `#done` → `setup-<route>-mockup.png` (the `disk-*` routes are states of the Disk step); the map is `world-timezones.svg` (open it with `#cet` to select Central European Time) |
 
 Render with headless Chrome at `--window-size=1920,1080` and `--virtual-time-budget=4000` (so Inter loads), with a profile
 in `.tmp/`. Large screens put `class="text-size-large"` on `<html>`: CSS `zoom: 1.25` on a 1536×864 logical page, which is
@@ -100,7 +100,8 @@ The current `userspace/setup/` wizard is unusable. It is **not** a base for the 
 the mockups below and replaces it; the old code is deleted when the new one lands (roadmap U6).
 Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) · [text size and voice](design/setup-accessibility-mockup.png) ·
 [keyboard](design/setup-keyboard-mockup.png) · [**time zone**](design/setup-timezone-mockup.png) · [date and time](design/setup-datetime-mockup.png) ·
-[network](design/setup-network-mockup.png) · [personal or work use](design/setup-edition-mockup.png) · [disk](design/setup-disk-mockup.png) ·
+[network](design/setup-network-mockup.png) · [personal or work use](design/setup-edition-mockup.png) · **disk**: [beside Windows (default)](design/setup-disk-mockup.png),
+[erase chosen](design/setup-disk-erase-mockup.png), [manual partitioning](design/setup-disk-manual-mockup.png), [format dialog](design/setup-disk-format-mockup.png) ·
 [account](design/setup-account-mockup.png) · [privacy defaults](design/setup-privacy-mockup.png) · [apps](design/setup-apps-mockup.png) · [**summary**](design/setup-summary-mockup.png) ·
 [progress](design/setup-progress-mockup.png) · [done](design/setup-done-mockup.png).
 - **Shape:** one full-screen window over the wallpaper, a step list on the left (done steps ticked), one question per
@@ -118,18 +119,29 @@ Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) ·
   can be changed later in Settings → System → Edition without reinstalling.
 - **Disk page (owner, 2026-12-13: never erase other systems by default, dual boot is common):**
   - **Pick the target disk first:** every disk is a card with model, size, bus (NVMe / SATA / USB) and what is on it
-    ("Windows 11", "Ubuntu 24.04", "Data, NTFS", "Empty"), detected from partitions and OS boot files. Disks
-    the user did not pick are **never touched**; a USB stick the installer runs from is shown greyed out.
-  - **Then how to install on it:** when another OS or data is found, the default is **"Install beside it"** (dual
-    boot): a slider shrinks the largest partition (NTFS, ext4, exFAT) and shows the split before and after; Limine adds
-    the other OS to the boot menu, and the existing EFI system partition is reused, not reformatted. When the disk has
+    ("Windows 11 · 410 GB used", "Data, NTFS · “Games”", "Ubuntu 24.04", "Empty"), detected from partitions and OS boot files. Disks
+    the user did not pick are **never touched**, and a calm line under the cards says so ("Your other disks will not be changed.");
+    the USB stick the installer runs from is a greyed, dashed card without a radio ("Setup is running from it").
+  - **Then how to install on it:** a row of three method cards under "How should OcarinaOs use the <disk>?", with the
+    chosen method's details in a panel below. When another OS or data is found, the default is **"Install beside it"** (dual
+    boot, "Recommended" pill): the panel shows **Now / After** partition bars; the boundary between the shrunk partition (the largest
+    NTFS, ext4 or exFAT one) and the new OcarinaOs partition on the After bar is the **slider handle** (44 px hit area), and two number
+    fields ("Windows 11 keeps … GB", "OcarinaOs gets … GB") do the same by keyboard. Limits: the shrunk partition keeps its used
+    space plus 20 GB; OcarinaOs gets at least 40 GB. NTFS bars show used space lighter than free space. Two notes sit under it:
+    the boot menu (Limine) offers both systems, and the existing EFI system partition is reused, not reformatted. When the disk has
     free space, "Use the free space" is the default. **"Erase this disk"** is never pre-selected; choosing it shows
-    the red confirmation ("I understand, erase this disk") that names the disk and what is lost, starts **unticked**,
+    Now (struck through) / After bars and the red confirmation ("I understand, erase this disk") that names the disk and what is lost, starts **unticked**,
     and keeps Next disabled with the hint "Tick “I understand, erase this disk” to continue" until it is ticked.
-  - **"Manual partitioning"** (advanced, collapsed by default): a partition editor on the chosen disk with a bar per
-    disk and a table; create, delete, resize and **format** partitions (ext4, FAT32, exFAT, NTFS, swap), set the
-    mount point (`/`, `/home`, `/boot/efi`) and label, create a new GPT partition table; warnings for a missing EFI
-    partition or a too small root. A format of a partition that holds data asks again and names it.
+  - **"Manual partitioning"** (advanced: a quieter dashed card with an "Advanced" pill and a chevron that opens the editor): a partition editor
+    on the chosen disk. Disk tabs at the top (one per disk, each with its own bar), toolbar buttons **New, Delete, Resize, Format, New partition table**
+    (44 px high), the disk's bar with the selected partition outlined, and a table with partition (name and device), file system, size,
+    used, mount point and label. Create, delete, resize and **format** partitions (ext4, FAT32, exFAT, NTFS, swap), set the
+    mount point (`/`, `/home`, `/boot/efi`) and label, create a new GPT partition table. An amber strip ("Not ready to install yet")
+    names what is missing (a root partition of at least 40 GB, the EFI partition's `/boot/efi` mount point, which also shows as an amber
+    "Not set" in the table) and Next stays disabled until it is fixed. **Format** opens a small dialog: a file system dropdown whose options
+    carry a one-line hint (ext4 "Linux, best for OcarinaOs", FAT32 "EFI partition, small USB sticks", exFAT "Large USB drives, any computer",
+    NTFS "Shared with Windows", swap "Extra memory for OcarinaOs"), a label field, and, when the partition holds data, a red warning that
+    names what is lost ("Deletes Windows 11 and 410 GB of files"); Cancel and a red "Format C:" button.
   - Nothing is written before Install on the Summary page; the Summary lists every planned disk change.
 - **Privacy defaults page (U7 permissions):** one plain question per card with a one-line explanation: camera and microphone
   "Ask every time" by default (or Always allow, or Never; owner, 2026-12-12), location off, "Ask me before apps open my files" (macOS-style permission prompts for files,
@@ -138,9 +150,11 @@ Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) ·
 - **Apps page:** the mockup uses generic Fluent icons, but the real wizard shows **each app's own icon**, taken at runtime from
   the app's package / AppStream metadata or the vendor's download. It is shown only to identify that app: it is not bundled
   in our icon set and is not used anywhere else in the shell.
-- **Summary page:** every choice from the earlier pages in one list, each row with a "Change" link back to its page; every planned disk change
-  (shrink, new partitions, formats) is listed; only when a disk or partition will be erased is it called out in a red banner at the top (and its row is red); the primary button says **Install**
-  instead of Next.
+- **Summary page:** every choice from the earlier pages in one list, each row with a "Change" link back to its page. The disk plan is a
+  card at the top that lists every planned disk change (shrink "930 GB → 600 GB · files kept", new partitions with file system, mount point
+  and size, formats, a reused EFI partition) and ends with what is not changed ("Nothing is erased. The WD Blue (“Games”) and the USB stick
+  are not changed."). Only when a disk or partition will be erased does the card become a red banner naming what is lost (not the case in the
+  default dual-boot mockup); the primary button says **Install** instead of Next.
 - **Time zone page (like Linux installers):** a world map with the time-zone bands (soft slate land on a deep blue sea,
   the selected band glowing in the accent colour, its countries tinted, the chosen country brightest, a red pin on the city); clicking the map selects the
   nearest city, highlights its zone band and shows a tooltip ("Budapest, Hungary · CET (UTC+01:00) · 14:32"); a search

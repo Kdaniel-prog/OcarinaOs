@@ -83,7 +83,8 @@ r12-r15, saves the stack pointer, loads CR3 only if it changes, and pops the sam
 thread resumes with its own interrupt flag; new threads start with interrupts off and enable them in `sched_thread_start`. At boot,
 `sched_self_test()` switches between two threads with different interrupt flags and prints
 `[SCHED] self-test: interrupt flag kept per thread across context switches`. The old virtio-gpu workaround for the
-leaked flag is gone: the device's callers hold the kernel lock, so one command is in flight at a time.
+leaked flag is gone. virtio-gpu commands now sleep on the queue interrupt, so the driver keeps one command in flight
+with its own sleep lock (see below).
 
 ## TLB shootdown (`hal/cpu/tlb.c`)
 `tlb_shootdown_page(pagemap, address)` flushes the page locally if the page map is active, then sends vector 0xF2 to
@@ -171,6 +172,8 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
 - Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
   buffers have their own sleeping locks (`kernel/lib/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
-  volume lock, never the other way round). The VFS name cache uses a spinlock.
+  volume lock, never the other way round). The VFS name cache uses a spinlock. virtio-gpu commands sleep on MSI-X
+  too; the command page has a sleep lock (`command_lock` in `hal/display/virtio_gpu.c`, innermost, taken by DRM
+  ioctls and never held across another lock).
 - Serial output from several CPUs can interleave (interrupt and exception paths print without the kernel lock).
 - Kernel threads that exit (`boot_flow`) are not reaped.

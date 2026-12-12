@@ -8,6 +8,11 @@
 #define VIRTGPU_MAX_RINGS          64
 #define CAPSET_ID_LIMIT            64
 #define EXECBUFFER_SIZE_MAX        (1024ULL * 1024ULL)
+#define COMMAND_ALIGNMENT          4
+#define BLOB_FLAGS_SUPPORTED       (VIRTGPU_BLOB_FLAG_USE_MAPPABLE | VIRTGPU_BLOB_FLAG_USE_SHAREABLE)
+
+static vnode_ops_t signalled_fence_operations;
+static vnode_t signalled_fence = { .type = VFS_TYPE_CHR, .ops = &signalled_fence_operations };
 
 /* Submissions finish before their ioctl returns, so the out-fence handed to userspace is always signalled. */
 static int signalled_fence_poll(vnode_t *vnode, int events) {
@@ -15,22 +20,34 @@ static int signalled_fence_poll(vnode_t *vnode, int events) {
     return events & POLLIN;
 }
 
-static vnode_ops_t signalled_fence_operations = { .poll = signalled_fence_poll };
-static vnode_t signalled_fence = { .type = VFS_TYPE_CHR, .ops = &signalled_fence_operations };
+/* SYNC_IOC_MERGE of two signalled fences is another signalled fence (libsync's sync_merge, used by Mesa's virgl). */
+static int64_t signalled_fence_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
+    (void)vnode;
+    if (request != SYNC_IOC_MERGE) return -EINVAL;
+    if (!drm_user_range_valid(argument, sizeof(struct sync_merge_data))) return -EFAULT;
+    struct sync_merge_data *merge = (struct sync_merge_data *)argument;
+    if (merge->flags || merge->pad) return -EINVAL;
+    vnode_t *other = drm_file_descriptor_vnode(merge->fd2);
+    if (!other || other->ops != &signalled_fence_operations) return -ENOENT;
+    int64_t file_descriptor = drm_file_descriptor_install(&signalled_fence, DRM_CLOEXEC);
+    if (file_descriptor < 0) return file_descriptor;
+    merge->fence = (int32_t)file_descriptor;
+    return 0;
+}
 
-/* Contiguous staging pages for command streams; grows to the largest submission seen. */
-static uint64_t staging_physical;
-static uint64_t staging_page_count;
+static vnode_ops_t signalled_fence_operations = { .poll = signalled_fence_poll, .ioctl = signalled_fence_ioctl };
 
-static int staging_reserve(uint64_t size) {
-    uint64_t page_count = (size + DRM_PAGE_SIZE - 1) / DRM_PAGE_SIZE;
-    if (page_count <= staging_page_count) return 1;
-    void *pages = pmm_alloc_contiguous(page_count);
-    if (!pages) return 0;
-    if (staging_page_count) pmm_free_contiguous((void *)staging_physical, staging_page_count);
-    staging_physical = (uint64_t)pages;
-    staging_page_count = page_count;
-    return 1;
+/* Copies a command stream into its own contiguous pages: submissions sleep, so a shared buffer could be overwritten. */
+static int64_t commands_submit(drm_client_t *client, int ring_index, uint64_t commands, uint32_t size, uint64_t *fence_id) {
+    if (size > EXECBUFFER_SIZE_MAX) return -EINVAL;
+    if (size && !drm_user_range_valid(commands, size)) return -EFAULT;
+    uint64_t page_count = size ? (size + DRM_PAGE_SIZE - 1) / DRM_PAGE_SIZE : 1;
+    void *staging = pmm_alloc_contiguous(page_count);
+    if (!staging) return -ENOMEM;
+    drm_copy(phys_to_virt((uint64_t)staging), (const void *)commands, size);
+    int submitted = virtio_gpu_submit_3d(client->context_id, ring_index, (uint64_t)staging, size, fence_id);
+    pmm_free_contiguous(staging, page_count);
+    return submitted ? 0 : -EIO;
 }
 
 static uint64_t supported_capset_mask(void) {
@@ -41,6 +58,11 @@ static uint64_t supported_capset_mask(void) {
     return mask;
 }
 
+static int host_visible_available(void) {
+    uint64_t base, size;
+    return virtio_gpu_host_visible_region(&base, &size);
+}
+
 int64_t virtgpu_getparam(drm_client_t *client, void *data) {
     (void)client;
     struct drm_virtgpu_getparam *parameter = data;
@@ -48,8 +70,8 @@ int64_t virtgpu_getparam(drm_client_t *client, void *data) {
     switch (parameter->param) {
     case VIRTGPU_PARAM_3D_FEATURES:          value = virtio_gpu_has_virgl(); break;
     case VIRTGPU_PARAM_CAPSET_QUERY_FIX:     value = 1; break;
-    case VIRTGPU_PARAM_RESOURCE_BLOB:        value = 0; break;   /* RESOURCE_CREATE_BLOB is not implemented yet */
-    case VIRTGPU_PARAM_HOST_VISIBLE:         value = 0; break;
+    case VIRTGPU_PARAM_RESOURCE_BLOB:        value = virtio_gpu_has_resource_blob(); break;
+    case VIRTGPU_PARAM_HOST_VISIBLE:         value = host_visible_available(); break;
     case VIRTGPU_PARAM_CROSS_DEVICE:         value = 0; break;
     case VIRTGPU_PARAM_CONTEXT_INIT:         value = virtio_gpu_has_context_init(); break;
     case VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs: value = (int)supported_capset_mask(); break;
@@ -116,7 +138,7 @@ int64_t virtgpu_resource_create(drm_client_t *client, void *data) {
         int64_t result = drm_context_ensure(client);
         if (result) return result;
     }
-    gem_object_t *object = gem_object_allocate(create->size ? create->size : DRM_PAGE_SIZE);
+    gem_object_t *object = gem_object_allocate(create->size ? create->size : DRM_PAGE_SIZE, 1);
     if (!object) return -ENOMEM;
     object->is_3d = virgl;
     object->pitch = virgl ? 0 : create->width * DRM_BYTES_PER_PIXEL;
@@ -143,7 +165,7 @@ int64_t virtgpu_resource_info(drm_client_t *client, void *data) {
     if (!object) return -ENOENT;
     info->res_handle = object->resource_id;
     info->size = (uint32_t)object->size;
-    info->blob_mem = 0;
+    info->blob_mem = object->blob_mem;
     return 0;
 }
 
@@ -161,6 +183,7 @@ static int64_t transfer_3d(drm_client_t *client, const struct drm_virtgpu_3d_tra
     if (!object) return -ENOENT;
     int64_t result = drm_context_ensure(client);
     if (result) return result;
+    gem_object_reference(object);   /* another thread may close the handle while the transfer sleeps */
     virtio_gpu_transfer_3d_t transfer = {
         .context_id = client->context_id,
         .resource_id = object->resource_id,
@@ -172,6 +195,7 @@ static int64_t transfer_3d(drm_client_t *client, const struct drm_virtgpu_3d_tra
     };
     int done = to_host ? virtio_gpu_transfer_to_host_3d(&transfer, &object->last_fence_id)
                        : virtio_gpu_transfer_from_host_3d(&transfer, &object->last_fence_id);
+    gem_object_release(object);
     return done ? 0 : -EIO;
 }
 
@@ -216,8 +240,6 @@ int64_t virtgpu_execbuffer(drm_client_t *client, void *data) {
         if (execbuffer->ring_idx >= client->ring_count) return -EINVAL;
         ring_index = (int)execbuffer->ring_idx;
     }
-    if (execbuffer->size > EXECBUFFER_SIZE_MAX) return -EINVAL;
-    if (execbuffer->size && !drm_user_range_valid(execbuffer->command, execbuffer->size)) return -EFAULT;
     if (execbuffer->flags & VIRTGPU_EXECBUF_FENCE_FD_IN) {
         vnode_t *fence = drm_file_descriptor_vnode(execbuffer->fence_fd);
         if (!fence || fence->ops != &signalled_fence_operations) return -EINVAL;
@@ -225,18 +247,99 @@ int64_t virtgpu_execbuffer(drm_client_t *client, void *data) {
     int64_t result = execbuffer_objects_check(client, execbuffer);
     if (!result) result = drm_context_ensure(client);
     if (result) return result;
-    if (!staging_reserve(execbuffer->size ? execbuffer->size : 1)) return -ENOMEM;
-    drm_copy(phys_to_virt(staging_physical), (const void *)execbuffer->command, execbuffer->size);
-
     uint64_t fence_id;
-    if (!virtio_gpu_submit_3d(client->context_id, ring_index, staging_physical, execbuffer->size, &fence_id)) return -EIO;
+    result = commands_submit(client, ring_index, execbuffer->command, execbuffer->size, &fence_id);
+    if (result) return result;
     const uint32_t *handles = (const uint32_t *)execbuffer->bo_handles;
-    for (uint32_t index = 0; index < execbuffer->num_bo_handles; index++)
-        drm_handle_lookup(client, handles[index])->last_fence_id = fence_id;
+    for (uint32_t index = 0; index < execbuffer->num_bo_handles; index++) {
+        gem_object_t *object = drm_handle_lookup(client, handles[index]);   /* the handle may be gone after the sleep */
+        if (object) object->last_fence_id = fence_id;
+    }
     if (execbuffer->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) {
         int64_t file_descriptor = drm_file_descriptor_install(&signalled_fence, DRM_CLOEXEC);
         if (file_descriptor < 0) return file_descriptor;
         execbuffer->fence_fd = (int32_t)file_descriptor;
     }
+    return 0;
+}
+
+/* First fit over the ranges of live host-visible objects (at most DRM_OBJECT_MAX, so the quadratic scan stays small). */
+static int host_visible_range_allocate(gem_object_t *object) {
+    uint64_t region_base, region_size;
+    if (!virtio_gpu_host_visible_region(&region_base, &region_size)) return 0;
+    uint64_t candidate = region_base;
+    for (int slot = 0; slot < DRM_OBJECT_MAX; slot++) {
+        gem_object_t *other = gem_object_at(slot);
+        if (!other || other == object || !other->host_visible) continue;
+        if (candidate < other->physical_address + other->size && other->physical_address < candidate + object->size) {
+            candidate = other->physical_address + other->size;
+            slot = -1;
+        }
+    }
+    if (candidate + object->size > region_base + region_size) return 0;
+    object->physical_address = candidate;
+    return 1;
+}
+
+static int host_visible_map(gem_object_t *object) {
+    uint64_t region_base, region_size;
+    if (!host_visible_range_allocate(object)) return 0;
+    virtio_gpu_host_visible_region(&region_base, &region_size);
+    if (!virtio_gpu_resource_map_blob(object->resource_id, object->physical_address - region_base)) {
+        object->physical_address = 0;
+        return 0;
+    }
+    object->host_visible = 1;
+    return 1;
+}
+
+/* Same checks as Linux's verify_blob (drivers/gpu/drm/virtio/virtgpu_ioctl.c). */
+static int64_t blob_verify(const struct drm_virtgpu_resource_create_blob *create, int *guest_memory, int *host3d) {
+    if (!virtio_gpu_has_resource_blob()) return -EINVAL;
+    if (create->blob_flags & ~(uint32_t)BLOB_FLAGS_SUPPORTED) return -EINVAL;
+    switch (create->blob_mem) {
+    case VIRTGPU_BLOB_MEM_GUEST:        *guest_memory = 1; *host3d = 0; break;
+    case VIRTGPU_BLOB_MEM_HOST3D_GUEST: *guest_memory = 1; *host3d = 1; break;
+    case VIRTGPU_BLOB_MEM_HOST3D:       *guest_memory = 0; *host3d = 1; break;
+    default:                            return -EINVAL;
+    }
+    if (*host3d) {
+        if (!virtio_gpu_has_virgl() || create->cmd_size % COMMAND_ALIGNMENT) return -EINVAL;
+    } else if (create->blob_id || create->cmd_size) {
+        return -EINVAL;
+    }
+    if (!create->size) return -EINVAL;
+    return 0;
+}
+
+int64_t virtgpu_resource_create_blob(drm_client_t *client, void *data) {
+    struct drm_virtgpu_resource_create_blob *create = data;
+    int guest_memory, host3d;
+    int64_t result = blob_verify(create, &guest_memory, &host3d);
+    if (result) return result;
+    if (virtio_gpu_has_virgl() && (result = drm_context_ensure(client))) return result;
+    if (create->cmd_size && (result = commands_submit(client, -1, create->cmd, create->cmd_size, NULL))) return result;
+    gem_object_t *object = gem_object_allocate(create->size, guest_memory);
+    if (!object) return -ENOMEM;
+    object->blob_mem = create->blob_mem;
+    object->blob_flags = create->blob_flags;
+    object->is_3d = host3d;
+    virtio_gpu_blob_t blob = {
+        .context_id = host3d ? client->context_id : 0,
+        .blob_mem = create->blob_mem,
+        .blob_flags = create->blob_flags,
+        .blob_id = create->blob_id,
+        .size = create->size,
+        .guest_physical = object->physical_address,
+        .guest_length = guest_memory ? (uint32_t)object->size : 0,
+    };
+    int created = virtio_gpu_resource_create_blob(object->resource_id, &blob);
+    result = gem_object_publish(client, object, created, &create->bo_handle);
+    if (result) return result;
+    if (!guest_memory && (create->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE) && !host_visible_map(object)) {
+        drm_handle_close(client, create->bo_handle);
+        return -ENOMEM;
+    }
+    create->res_handle = object->resource_id;
     return 0;
 }
