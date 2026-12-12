@@ -1,6 +1,7 @@
 /* kernel/vfs/exfat.c — exFAT read and write; layouts follow Microsoft's "exFAT file system specification" (2019). */
 #include "exfat.h"
 #include "lib/sleep_lock.h"
+#include "page_cache.h"
 #include "linux/task.h"
 #include "mm/heap.h"
 #include "platform/serial.h"
@@ -1044,6 +1045,7 @@ static int64_t directory_find_free(exfat_node_t *directory, uint32_t entry_count
 
 /* Gives the clusters of an unlinked node back and frees it; called when its last opener is gone. */
 static int node_release(exfat_node_t *node) {
+    page_cache_invalidate(&node->vnode, 0, node->vnode.size);
     int result = node_free_from(node, 0);
     kfree(node);
     return result;
@@ -1386,7 +1388,7 @@ static int exfat_sync(vnode_t *vn) {
 static vnode_ops_t exfat_ops = {
     .open = exfat_open, .close = exfat_close, .read = exfat_read, .write = exfat_write, .lookup = exfat_lookup,
     .readdir = exfat_readdir, .create = exfat_create, .unlink = exfat_unlink, .rename = exfat_rename,
-    .truncate = exfat_truncate, .sync = exfat_sync,
+    .truncate = exfat_truncate, .sync = exfat_sync, .read_page = page_cache_read_page,
 };
 
 /* ── Mount ───────────────────────────────────────────────────────────── */

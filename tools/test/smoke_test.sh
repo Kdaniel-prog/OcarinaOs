@@ -86,6 +86,19 @@ scheduler_checks=(
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"
     "OCARINA-SCHED-REALTIME-OK|CLOCK_REALTIME from the CMOS clock"
 )
+filesystem_checks=(
+    "[part] nvme0n1: primary GPT damaged, using the backup header|GPT: backup header used when the primary one is damaged"
+    "OCARINA-PARTITIONS-OK|GPT and MBR partitions (with logical ones) mounted, /dev block nodes"
+    "OCARINA-MBR-LOGICAL-OK|read a file on an MBR logical partition"
+    "OCARINA-JOURNAL-REPLAY-OK|ext4: journal replayed at mount"
+    "OCARINA-EXT4-WRITE-OK|ext4: write, append, truncate, mkdir, rename, unlink, htree directory"
+    "OCARINA-EXT4-ERRORS-READ-ONLY-OK|ext4: a volume with the error flag is read-only"
+    "OCARINA-EXFAT-WRITE-OK|exFAT: write, case-insensitive rename, unlink"
+    "OCARINA-NTFS-READ-OK|NTFS: resident file"
+    "OCARINA-NTFS-DIRECTORY-OK|NTFS: index listing, read-only"
+    "OCARINA-NTFS-LARGE-FILE-OK|NTFS: non-resident file"
+    "OCARINA-FAT-RENAME-UNLINK-OK|FAT: rename over an existing file, unlink while open"
+)
 
 write_expected_lines() {  # write_expected_lines <file> <checks...>
     local file="$1"; shift
@@ -98,6 +111,30 @@ report_checks() {         # report_checks <log> <checks...>
     for check in "$@"; do expect_line "$log" "${check%%|*}" "${check#*|}"; done
 }
 
+# The guest is killed right after its last fsync; every volume must pass the host's fsck and keep the fsynced file.
+check_filesystem_images() {  # check_filesystem_images <directory>
+    local directory="$1" partition="$1/partition.img"
+    local tools="$directory/filesystem-tools"
+    tool() { find "$tools" -name "$1" -type f | head -1; }
+    extract() { dd if="$directory/$1" of="$partition" bs=512 skip="$2" count="$3" status=none; }
+    passes() { if "$@" >/dev/null 2>&1; then report PASS "$name"; else report FAIL "$name"; fi; }
+    export LD_LIBRARY_PATH="$tools/lib/x86_64-linux-gnu:$tools/usr/lib/x86_64-linux-gnu"
+    name="host e2fsck: whole-disk ext4 (sda)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sda.img"
+    extract filesystem-nvme.img 2048 32768
+    name="host e2fsck: ext4 after journal replay (nvme0n1p1)" passes /usr/sbin/e2fsck -fn "$partition"
+    extract filesystem-nvme.img 34816 32768
+    name="host fsck.exfat (nvme0n1p2)" passes "$(tool fsck.exfat)" -n "$partition"
+    extract filesystem-vda.img 2048 32768
+    name="host fsck.fat: FAT16 clean after the kill (vda1)" passes "$(tool fsck.fat)" -n "$partition"
+    if [ "$(MTOOLS_SKIP_CHECK=1 "$(tool mtools)" -c mtype -i "$partition" ::durable.txt 2>/dev/null)" = "OCARINA-DURABLE-AFTER-FSYNC" ]; then
+        report PASS "fsynced FAT file survives a QEMU kill"
+    else
+        report FAIL "fsynced FAT file survives a QEMU kill"
+    fi
+    rm -f "$partition"
+    unset LD_LIBRARY_PATH
+}
+
 # The step-6 disks (glibc test program, busybox, ext4 + FAT32 images) build while the kernel compiles.
 bash tools/test/make_linux_disks.sh "$work_directory" >"$work_directory/disks.log" 2>&1 &
 disks_process=$!
@@ -105,6 +142,8 @@ bash tools/test/make_memory_disk.sh "$work_directory" >"$work_directory/memory_d
 memory_disk_process=$!
 bash tools/test/make_scheduler_disk.sh "$work_directory" >"$work_directory/scheduler_disk.log" 2>&1 &
 scheduler_disk_process=$!
+bash tools/test/make_filesystem_disks.sh "$work_directory" >"$work_directory/filesystem_disks.log" 2>&1 &
+filesystem_disks_process=$!
 
 echo "== 1. Build"
 make clean >/dev/null 2>&1
@@ -113,7 +152,7 @@ if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_dire
 else
     report FAIL "kernel + userspace + ISO build"
     grep -E 'error' "$work_directory/build.log" | head -20
-    kill "$disks_process" "$memory_disk_process" "$scheduler_disk_process" 2>/dev/null
+    kill "$disks_process" "$memory_disk_process" "$scheduler_disk_process" "$filesystem_disks_process" 2>/dev/null
     exit 1
 fi
 warning_count=$(grep 'warning:' "$work_directory/build.log" | grep -vc 'Clock skew')   # drvfs timestamps run slightly ahead of the WSL clock
@@ -170,6 +209,16 @@ if [ "$scheduler_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
         -machine q35 -smp 4 -cdrom ocarina.iso -m 512M \
         -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
+fi
+filesystem_disks_ready=0
+if wait "$filesystem_disks_process"; then filesystem_disks_ready=1; fi
+echo "OCARINA-FILESYSTEM-TEST-DONE" >"$work_directory/filesystem.expected"
+if [ "$filesystem_disks_ready" -eq 1 ]; then
+    boot_until "$work_directory/filesystem.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
+        -machine q35 -smp 2 -cdrom ocarina.iso -m 512M -nic none \
+        -drive file="$work_directory/filesystem-sda.img",if=none,id=filesystem0,format=raw -device ide-hd,drive=filesystem0,bus=ide.0 \
+        -drive file="$work_directory/filesystem-nvme.img",if=none,id=filesystem1,format=raw -device nvme,serial=ocarinafs,drive=filesystem1 \
+        -drive file="$work_directory/filesystem-vda.img",if=none,id=filesystem2,format=raw -device virtio-blk-pci,drive=filesystem2 &
 fi
 
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
@@ -252,6 +301,17 @@ if [ "$scheduler_disk_ready" -eq 1 ]; then
 else
     report FAIL "scheduler test disk (see tools/test/make_scheduler_disk.sh)"
     tail -5 "$work_directory/scheduler_disk.log"
+fi
+
+echo "== 12. Filesystems (q35: GPT on NVMe, MBR on virtio-blk, ext4 on AHCI; ext4 journal, exFAT, NTFS, FAT)"
+if [ "$filesystem_disks_ready" -eq 1 ]; then
+    report_checks "$work_directory/filesystem.log" "${filesystem_checks[@]}"
+    grep -ao 'OCARINA-[A-Z0-9-]*-FAIL.*' "$work_directory/filesystem.log" | sed 's/^/        /'
+    expect_no_crash "$work_directory/filesystem.log" "no CPU exception (filesystems)"
+    check_filesystem_images "$work_directory"
+else
+    report FAIL "filesystem test disks (see tools/test/make_filesystem_disks.sh)"
+    tail -5 "$work_directory/filesystem_disks.log"
 fi
 
 echo

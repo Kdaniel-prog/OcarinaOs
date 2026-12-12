@@ -16,6 +16,8 @@
 #define NTFS_LARGE_BYTES      300000
 #define NTFS_PATTERN_SEED     5
 #define LINE_MAXIMUM          256
+#define FAT_FILLER_BYTES      (1024 * 1024)
+#define DURABLE_TEXT          "OCARINA-DURABLE-AFTER-FSYNC\n"
 
 static void report(const char *name, int passed, const char *detail) {
     if (passed) printf("OCARINA-%s-OK\n", name);
@@ -180,9 +182,13 @@ static void test_fat_rename(void) {
                  access("/mnt/vda1/save.tmp", F_OK) != 0;
     int descriptor = open("/mnt/vda1/save.dat", O_RDONLY);
     passed &= descriptor >= 0 && unlink("/mnt/vda1/save.dat") == 0;
-    unsigned char filler[8192];
-    fill_pattern(filler, sizeof(filler), 9);
-    passed &= write_file("/mnt/vda1/filler.bin", filler, sizeof(filler));
+    unsigned char *filler = malloc(FAT_FILLER_BYTES);
+    passed &= filler != NULL;
+    if (filler) {
+        fill_pattern(filler, FAT_FILLER_BYTES, 9);
+        passed &= write_file("/mnt/vda1/filler.bin", filler, FAT_FILLER_BYTES);
+        free(filler);
+    }
     char buffer[16] = {0};
     passed &= descriptor >= 0 && pread(descriptor, buffer, 10, 0) == 10 && memcmp(buffer, "version 2\n", 10) == 0;
     if (descriptor >= 0) close(descriptor);
@@ -209,6 +215,8 @@ int main(int argument_count, char **arguments) {
     test_ntfs();
     test_fat_rename();
     sync();
+    /* Only fsync protects this file: make test kills QEMU right after DONE and finds it on the host. */
+    write_file("/mnt/vda1/durable.txt", DURABLE_TEXT, sizeof(DURABLE_TEXT) - 1);
     printf("OCARINA-FILESYSTEM-TEST-DONE\n");
     fflush(stdout);
     return 0;

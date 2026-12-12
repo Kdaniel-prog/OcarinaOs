@@ -2,6 +2,7 @@
 #include "lib/sleep_lock.h"
 #include "platform/serial.h"
 #include "mm/heap.h"
+#include "page_cache.h"
 #include <stddef.h>
 
 /* Read-only NTFS 3.x; layouts follow the Linux-NTFS project's "NTFS Documentation" and ntfs-3g's layout.h. */
@@ -897,6 +898,7 @@ static int ntfs_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *e
 
 static vnode_ops_t ntfs_ops = {
     .read = ntfs_read, .write = ntfs_write, .lookup = ntfs_lookup, .readdir = ntfs_readdir, .truncate = ntfs_truncate,
+    .read_page = page_cache_read_page,
 };
 
 /* ── Mount ───────────────────────────────────────────────────────────── */

@@ -11,7 +11,7 @@ mkdir -p "$package_cache" "$tools_root" "$work"
 
 # Downloads go to a private directory and are renamed into the cache, so a parallel make_linux_disks.sh never sees half a file.
 download_directory=$(mktemp -d "$package_cache/.download-XXXXXX")
-for package in dosfstools exfatprogs ntfs-3g libntfs-3g89t64; do
+for package in dosfstools exfatprogs mtools ntfs-3g libntfs-3g89t64; do
     if ! ls "$package_cache/${package}_"*.deb >/dev/null 2>&1; then
         (cd "$download_directory" && apt-get download "$package" >/dev/null)
         mv -n "$download_directory/${package}_"*.deb "$package_cache/"
