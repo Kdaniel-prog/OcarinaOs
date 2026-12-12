@@ -54,10 +54,7 @@ function listFromAttribute(element, attribute) {
   return (element.dataset[attribute] || "").split(" ").filter(Boolean);
 }
 
-function buildTaskbarSearch(mode) {
-  if (mode === "hidden") return "";
-  if (mode === "icon") return `<div class="taskbar-button">${iconImage("system-search")}</div>`;
-  const focused = mode === "focused";
+function buildTaskbarSearch(focused) {
   return `<div class="taskbar-search${focused ? " focused" : ""}">${iconImage("system-search")}${focused ? "steam" : "Search"}</div>`;
 }
 
@@ -76,7 +73,7 @@ function buildTaskbar(taskbar) {
   taskbar.innerHTML = `
     <div class="taskbar-apps">
       <div class="${startClass}"><span class="ocarina-logo"></span></div>
-      ${buildTaskbarSearch(taskbar.dataset.search || "box")}
+      ${buildTaskbarSearch(taskbar.dataset.searchFocused !== undefined)}
       <div class="taskbar-button">${iconImage("preferences-system-windows")}</div>
       ${applications.map((applicationId) => buildTaskbarButton(applicationId, taskbar)).join("")}
     </div>

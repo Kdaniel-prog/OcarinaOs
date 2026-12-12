@@ -23,11 +23,15 @@ the row when they leave. The *About* page in Settings will show this list (phase
 | [BusyBox](https://busybox.net), [dosfstools](https://github.com/dosfstools/dosfstools), [mtools](https://www.gnu.org/software/mtools/) | Test disks in `make test` (Ubuntu packages) | their authors | GPL-2.0 / GPL-3.0 / GPL-3.0 |
 | [QEMU](https://www.qemu.org), [OVMF](https://github.com/tianocore/edk2) | Running the smoke tests | QEMU and TianoCore contributors | GPL-2.0 / BSD-2-Clause-Patent |
 
+## Design documents (`docs/design/`, not shipped)
+| Component | Used for | Author | License |
+|-----------|----------|--------|---------|
+| [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons), [Tango icon theme 0.8.90](http://tango.freedesktop.org) | Icons in the UI mockups (`docs/design/icons/`, one source line per file in its `SOURCES.md`); also the chosen icon sets for the OS | Luis Guerra; Tango Desktop Project | CC0-1.0 / public domain |
+
 ## Chosen for the UI phase (credit when they land)
 | Component | Used for | Author | License and obligation |
 |-----------|----------|--------|------------------------|
 | [Inter](https://rsms.me/inter/), [JetBrains Mono](https://www.jetbrains.com/lp/mono/) | UI and monospace fonts | Rasmus Andersson; JetBrains | SIL OFL 1.1 |
-| [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons), [Tango icons](http://tango.freedesktop.org) | Icons | Luis Guerra; Tango Desktop Project | CC0-1.0 / public domain |
 | [Piper](https://github.com/OHF-Voice/piper1-gpl) | Text-to-speech engine for read-aloud | Michael Hansen, Open Home Foundation | GPL-3.0-or-later (separate program, source shipped) |
 | Piper voice `hu_HU-imre-medium` | Hungarian voice (male) | Piper voice trainers, [OHF voice datasets](https://github.com/OHF-Voice/voice-datasets) | CC0 |
 | Piper voices `hu_HU-anna-medium`, `hu_HU-berta-medium` | Hungarian voices (female) | Piper voice trainers; base voice from **Hi-Fi TTS** reader 92 (Cori Samuel) | CC0 data; base [Hi-Fi TTS](https://www.openslr.org/109/) data **CC BY 4.0: credit "Hi-Fi TTS"** |
