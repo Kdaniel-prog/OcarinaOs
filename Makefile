@@ -101,6 +101,7 @@ C_SRCS  := kernel/core/main.c \
             kernel/vfs/disk_mount.c \
             kernel/vfs/ext2.c \
             kernel/vfs/fat.c \
+            kernel/vfs/page_cache.c \
             kernel/clipboard/clipboard.c \
             kernel/ipc/ipc_bridge.c \
             kernel/security/caps.c \

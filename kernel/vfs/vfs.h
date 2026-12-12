@@ -72,6 +72,9 @@ typedef struct vnode_ops {
     int      (*truncate)(struct vnode *vn, uint64_t size);
     /* Physical page backing page_index of the file for shared mappings (allocates; 0 = unsupported). */
     uint64_t (*page)(struct vnode *vn, uint64_t page_index);
+    /* Physical page holding page_index, shared read-only by private mappings: referenced if the PMM manages it,
+       otherwise memory that lives as long as the kernel (boot modules); 0 = unsupported. See docs/memory.md. */
+    uint64_t (*read_page)(struct vnode *vn, uint64_t page_index);
 } vnode_ops_t;
 
 /* Abstract file-system node */

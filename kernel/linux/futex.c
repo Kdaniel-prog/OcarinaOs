@@ -2,7 +2,8 @@
 #include "../../kernel/sched/sched.h"
 #include <stddef.h>
 
-/* Futex waiters are keyed by the physical address of the futex word, so private and shared futexes share one table. */
+/* Keys: private memory by (address space, virtual address), because copy-on-write moves its pages; shared memory by
+   physical address, so processes mapping the same page meet. */
 
 #define FUTEX_COMMAND_MASK 0x7F
 #define FUTEX_OP_SET  0
@@ -17,15 +18,25 @@
 #define FUTEX_OP_CMP_GT 4
 #define FUTEX_OP_CMP_GE 5
 
+#define NO_KEY ((futex_key_t){ 0 })
+
 static futex_waiter_t *waiters;
 
-/* Physical address of a user word; touching it first lets the page-fault hook map it. */
-static uint64_t futex_key(uint64_t user_address) {
-    linux_process_t *process = linux_current_process();
+/* Key of a user word (address 0 = fault); touching it first lets the page-fault hook map it. */
+static futex_key_t futex_key(uint64_t user_address) {
+    address_space_t *space = linux_current_process()->address_space;
     (void)*(volatile uint32_t *)user_address;
-    uint64_t *pte = vmm_get_pte(process->address_space->pagemap, user_address, 0);
-    if (!pte || !(*pte & VMM_PRESENT)) return 0;
-    return (*pte & VMM_ADDRESS_MASK) | (user_address & (USER_PAGE_SIZE - 1));
+    memory_region_t *region = address_space_find(space, user_address);
+    if (!region) return (futex_key_t){ 0 };
+    if (region->kind == REGION_ANONYMOUS || region->kind == REGION_FILE_PRIVATE)
+        return (futex_key_t){ .space = space, .address = user_address };
+    uint64_t *pte = vmm_get_pte(space->pagemap, user_address, 0);
+    if (!pte || !(*pte & VMM_PRESENT)) return (futex_key_t){ 0 };
+    return (futex_key_t){ .address = (*pte & VMM_ADDRESS_MASK) | (user_address & (USER_PAGE_SIZE - 1)) };
+}
+
+static int key_equal(futex_key_t first, futex_key_t second) {
+    return first.space == second.space && first.address == second.address;
 }
 
 static int address_valid(uint64_t address) {
@@ -34,8 +45,8 @@ static int address_valid(uint64_t address) {
 
 static int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline, int has_timeout, uint32_t bitset) {
     if (!bitset) return -EINVAL;
-    uint64_t key = futex_key(address);
-    if (!key) return -EFAULT;
+    futex_key_t key = futex_key(address);
+    if (!key.address) return -EFAULT;
     if (*(volatile uint32_t *)address != expected) return -EAGAIN;
     futex_waiter_t *waiter = &linux_current_thread()->futex_waiter;
     *waiter = (futex_waiter_t){ .key = key, .bitset = bitset, .woken = 0, .thread = sched_current(), .next = waiters };
@@ -51,15 +62,15 @@ static int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline, in
 }
 
 /* Wakes up to count waiters on key; with requeue_key, moves up to requeue_count more to it. */
-static int futex_wake_key(uint64_t key, int count, uint32_t bitset, uint64_t requeue_key, int requeue_count) {
+static int futex_wake_key(futex_key_t key, int count, uint32_t bitset, futex_key_t requeue_key, int requeue_count) {
     int woken = 0, moved = 0;
     for (futex_waiter_t *waiter = waiters; waiter; waiter = waiter->next) {
-        if (waiter->key != key || waiter->woken || !(waiter->bitset & bitset)) continue;
+        if (!key_equal(waiter->key, key) || waiter->woken || !(waiter->bitset & bitset)) continue;
         if (woken < count) {
             waiter->woken = 1;
             sched_wake(waiter->thread);
             woken++;
-        } else if (requeue_key && moved < requeue_count) {
+        } else if (requeue_key.address && moved < requeue_count) {
             waiter->key = requeue_key;
             moved++;
         }
@@ -68,8 +79,8 @@ static int futex_wake_key(uint64_t key, int count, uint32_t bitset, uint64_t req
 }
 
 int futex_wake_address(uint64_t user_address, int count) {
-    uint64_t key = futex_key(user_address);
-    return key ? futex_wake_key(key, count, FUTEX_BITSET_MATCH_ANY, 0, 0) : 0;
+    futex_key_t key = futex_key(user_address);
+    return key.address ? futex_wake_key(key, count, FUTEX_BITSET_MATCH_ANY, NO_KEY, 0) : 0;
 }
 
 static int futex_wake_operation(uint64_t address, uint64_t second_address, int count, int second_count, uint32_t operation) {
@@ -79,9 +90,9 @@ static int futex_wake_operation(uint64_t address, uint64_t second_address, int c
     uint32_t compare_argument = operation & 0xFFF;
     if ((operation >> 31) & 1) argument = 1U << argument;
     if (!address_valid(second_address)) return -EFAULT;
-    uint64_t second_key = futex_key(second_address);
-    uint64_t key = futex_key(address);
-    if (!key || !second_key) return -EFAULT;
+    futex_key_t second_key = futex_key(second_address);
+    futex_key_t key = futex_key(address);
+    if (!key.address || !second_key.address) return -EFAULT;
     volatile uint32_t *second_word = (volatile uint32_t *)second_address;
     uint32_t old_value = *second_word;
     switch (op) {
@@ -92,7 +103,7 @@ static int futex_wake_operation(uint64_t address, uint64_t second_address, int c
     case FUTEX_OP_XOR:  *second_word = old_value ^ argument; break;
     default: return -ENOSYS;
     }
-    int woken = futex_wake_key(key, count, FUTEX_BITSET_MATCH_ANY, 0, 0);
+    int woken = futex_wake_key(key, count, FUTEX_BITSET_MATCH_ANY, NO_KEY, 0);
     int condition;
     switch (compare) {
     case FUTEX_OP_CMP_EQ: condition = old_value == compare_argument; break;
@@ -103,7 +114,7 @@ static int futex_wake_operation(uint64_t address, uint64_t second_address, int c
     case FUTEX_OP_CMP_GE: condition = (int32_t)old_value >= (int32_t)compare_argument; break;
     default: return -ENOSYS;
     }
-    if (condition) woken += futex_wake_key(second_key, second_count, FUTEX_BITSET_MATCH_ANY, 0, 0);
+    if (condition) woken += futex_wake_key(second_key, second_count, FUTEX_BITSET_MATCH_ANY, NO_KEY, 0);
     return woken;
 }
 
@@ -129,15 +140,15 @@ static int64_t sys_futex(uint64_t address, uint64_t operation, uint64_t value,
     case FUTEX_WAKE_BITSET: {
         uint32_t bitset = command == FUTEX_WAKE ? FUTEX_BITSET_MATCH_ANY : (uint32_t)third_value;
         if (!bitset) return -EINVAL;
-        uint64_t key = futex_key(address);
-        return key ? futex_wake_key(key, (int)value, bitset, 0, 0) : -EFAULT;
+        futex_key_t key = futex_key(address);
+        return key.address ? futex_wake_key(key, (int)value, bitset, NO_KEY, 0) : -EFAULT;
     }
     case FUTEX_REQUEUE:
     case FUTEX_CMP_REQUEUE: {
         if (!address_valid(second_address)) return -EFAULT;
         if (command == FUTEX_CMP_REQUEUE && *(volatile uint32_t *)address != (uint32_t)third_value) return -EAGAIN;
-        uint64_t key = futex_key(address), second_key = futex_key(second_address);
-        if (!key || !second_key) return -EFAULT;
+        futex_key_t key = futex_key(address), second_key = futex_key(second_address);
+        if (!key.address || !second_key.address) return -EFAULT;
         return futex_wake_key(key, (int)value, FUTEX_BITSET_MATCH_ANY, second_key, (int)timeout_or_count);
     }
     case FUTEX_WAKE_OP:

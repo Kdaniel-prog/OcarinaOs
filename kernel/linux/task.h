@@ -57,9 +57,15 @@ typedef struct linux_process {
     char                    executable_path[VFS_PATH_MAX];
 } linux_process_t;
 
+/* Private memory: (address space, virtual address); shared memory: (NULL, physical address). See docs/linux-abi.md. */
+typedef struct futex_key {
+    const void *space;
+    uint64_t    address;
+} futex_key_t;
+
 /* A thread blocked in futex(FUTEX_WAIT); lives in its linux_thread_t. */
 typedef struct futex_waiter {
-    uint64_t             key;          /* physical address of the futex word */
+    futex_key_t          key;
     uint32_t             bitset;
     int                  woken;
     thread_t            *thread;

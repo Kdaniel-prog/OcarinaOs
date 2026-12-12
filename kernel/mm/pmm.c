@@ -235,6 +235,11 @@ int pmm_page_reference(uint64_t physical) {
     return frame != NULL;
 }
 
+uint32_t pmm_page_references(uint64_t physical) {
+    uint64_t page = physical / PAGE_SIZE;
+    return page < frame_count ? __atomic_load_n(&frames[page].reference_count, __ATOMIC_RELAXED) : 0;
+}
+
 void pmm_free(void *page_address) {
     uint64_t page = (uint64_t)(uintptr_t)page_address / PAGE_SIZE;
     if (page >= frame_count || (frames[page].flags & FRAME_RESERVED)) return;

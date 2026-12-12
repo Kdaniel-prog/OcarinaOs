@@ -1,6 +1,7 @@
 #include "ext2.h"
 #include "platform/serial.h"
 #include "mm/heap.h"
+#include "page_cache.h"
 #include <stddef.h>
 
 /* Read-only ext2/ext3/ext4 driver; layouts follow the Linux "ext4 Data Structures and Algorithms" documentation. */
@@ -310,6 +311,7 @@ static int ext2_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *e
 
 static vnode_ops_t ext2_ops = {
     .read = ext2_read, .lookup = ext2_lookup, .readdir = ext2_readdir, .readlink = ext2_readlink,
+    .read_page = page_cache_read_page,
 };
 
 /* ── Mount ───────────────────────────────────────────────────────────── */

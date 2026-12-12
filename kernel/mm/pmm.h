@@ -15,6 +15,8 @@ void  *pmm_allocate_page(memory_tag_t tag);
 void   pmm_free(void *page);
 /* Adds a reference to an allocated page; returns 0 (and does nothing) for free pages and memory the PMM does not manage. */
 int    pmm_page_reference(uint64_t physical);
+/* References held on the page; 0 for free pages and memory the PMM does not manage. */
+uint32_t pmm_page_references(uint64_t physical);
 
 /* page_count physically contiguous pages (DMA rings, kernel stacks): base physical address or NULL. */
 void  *pmm_allocate_contiguous(uint64_t page_count, memory_tag_t tag);

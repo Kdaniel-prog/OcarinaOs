@@ -13,7 +13,7 @@
 
 typedef enum {
     REGION_ANONYMOUS,      /* zero-filled private memory */
-    REGION_FILE_PRIVATE,   /* private copy of file contents */
+    REGION_FILE_PRIVATE,   /* file contents, shared with the file copy-on-write */
     REGION_FILE_SHARED,    /* pages owned by the file (ramfs, memfd) */
     REGION_DEVICE,         /* contiguous device memory (framebuffer, /dev/shm) */
 } region_kind_t;
@@ -52,7 +52,7 @@ typedef struct region_request {
 } region_request_t;
 
 address_space_t *address_space_create(pagemap_t *pagemap);
-/* Copies source into a new space on target_pagemap (fork): private pages are copied, shared pages shared. */
+/* Copies source into a new space on target_pagemap (fork): private pages become copy-on-write, shared pages shared. */
 address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_pagemap);
 /* Drops a reference; the last one frees every page, the page tables and the PML4 (must not be the live CR3). */
 void             address_space_release(address_space_t *space);

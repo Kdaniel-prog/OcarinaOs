@@ -187,6 +187,8 @@ void kmain(void) {
         "mov %%rax, %%cr4\n"
         ::: "rax"
     );
+    /* CR0.WP: kernel writes to read-only user pages fault too, so copy-on-write pages get copied first. */
+    __asm__ volatile ("mov %%cr0, %%rax; or $(1 << 16), %%rax; mov %%rax, %%cr0" ::: "rax");
     heap_init();
 
     /* ── Interrupt controllers and system tick (ACPI MADT → LAPIC + IOAPIC) ── */

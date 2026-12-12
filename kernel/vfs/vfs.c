@@ -1,6 +1,7 @@
 #include "vfs.h"
 #include "serial.h"
 #include "mm/heap.h"
+#include "page_cache.h"
 #include <stddef.h>
 
 #define WALK_DEPTH_MAX     64
@@ -177,7 +178,9 @@ int64_t vfs_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
 int64_t vfs_write(vnode_t *vn, const void *buffer, uint64_t offset, uint64_t length) {
     if (vn->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
     if (!vn->ops || !vn->ops->write) return VFS_ERROR_BAD_FILE;
-    return vn->ops->write(vn, buffer, offset, length);
+    int64_t written = vn->ops->write(vn, buffer, offset, length);
+    if (written > 0 && vn->ops->read_page == page_cache_read_page) page_cache_invalidate(vn, offset, (uint64_t)written);
+    return written;
 }
 
 int vfs_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *entry) {
@@ -238,7 +241,11 @@ int64_t vfs_readlink(vnode_t *vn, char *buffer, uint64_t size) {
 int vfs_truncate(vnode_t *vn, uint64_t size) {
     if (vn->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
     if (!vn->ops || !vn->ops->truncate) return VFS_ERROR_INVALID;
-    return vn->ops->truncate(vn, size);
+    uint64_t old_size = vn->size;
+    int result = vn->ops->truncate(vn, size);
+    if (result == 0 && size < old_size && vn->ops->read_page == page_cache_read_page)
+        page_cache_invalidate(vn, size, old_size - size);
+    return result;
 }
 
 int vfs_path_join(const char *base, const char *path, char *out) {
