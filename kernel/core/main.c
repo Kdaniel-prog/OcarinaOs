@@ -30,6 +30,7 @@
 #include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/vfs/devfs.h"
 #include "../../kernel/vfs/procfs.h"
+#include "../../kernel/vfs/disk_mount.h"
 #include "../../kernel/ipc/ipc_bridge.h"
 #include "../../kernel/macos/macho_loader.h"
 #include "../../kernel/macos/mach_syscall.h"
@@ -49,6 +50,8 @@ static void serial_hex64(uint64_t val) {
     for (int i = 15; i >= 0; i--) { buf[i] = h[val & 0xF]; val >>= 4; }
     serial_puts(buf);
 }
+
+#define AUTOSTART_PATH "/mnt/sda/ocarina-autostart"   /* Linux program or script run at boot when present */
 
 /* ── User-space stack layout (shared by all personalities) ─────────────── */
 #define USER_STACK_PAGES 8ULL
@@ -88,14 +91,10 @@ static void map_user_stack(pagemap_t *pm) {
     }
 }
 
-/* Starts a Linux program from /boot (Limine modules, see below) with the default environment. */
-static void linux_start(const char *name) {
+/* Starts a Linux program (Limine modules live in /boot, see below) with the default environment. */
+static void linux_start(const char *path) {
     static const char *const environment[] = { "XDG_RUNTIME_DIR=/tmp", "HOME=/", "PATH=/usr/bin:/bin", (void*)0 };
-    char path[VFS_PATH_MAX] = "/boot/";
-    int length = 6;
-    for (int index = 0; name[index] && length < VFS_PATH_MAX - 1; index++) path[length++] = name[index];
-    path[length] = '\0';
-    const char *const arguments[] = { name, (void*)0 };
+    const char *const arguments[] = { path, (void*)0 };
     linux_spawn(path, arguments, environment);
 }
 
@@ -140,8 +139,8 @@ static struct limine_file *get_module(uint64_t idx) {
 /* ── Post-splash launcher (called by boot_flow after the countdown) ─────── */
 static void post_splash_launch(void) {
     serial_puts("[OcarinaOs] Starting compositor.\n");
-    linux_start("compositor");
-    linux_start("setup");
+    linux_start("/boot/compositor");
+    linux_start("/boot/setup");
 }
 
 /* Network, USB and Wayland service loop; runs as a normal thread so busy clients cannot starve it (see docs/architecture.md). */
@@ -303,6 +302,7 @@ void kmain(void) {
     nvme_initialize();
     virtio_block_initialize();
     sound_initialize();
+    disk_mount_all();
     boot_splash_step(80, "Storage and audio...");
 
     /* ── Networking ─────────────────────────────────────────────────── */
@@ -321,7 +321,10 @@ void kmain(void) {
     struct limine_file *m;
 
     /* 0: hello (Linux ELF smoke-test) */
-    linux_start("hello");
+    linux_start("/boot/hello");
+    /* A disk can carry a boot script (used by make test, see docs/filesystems.md). */
+    vnode_t *autostart;
+    if (vfs_lookup(AUTOSTART_PATH, &autostart) == 0) linux_start(AUTOSTART_PATH);
     /* 1: wintest.exe (Windows PE) */
     if ((m = get_module(1))) windows_exec(m->address, (size_t)m->size);
     /* 2: mactest (Mach-O) */
