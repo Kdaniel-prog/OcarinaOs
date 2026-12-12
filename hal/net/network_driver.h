@@ -37,4 +37,5 @@ int  network_wait_for_bits(volatile uint8_t *registers, uint32_t offset, uint32_
 uint16_t network_copy_frame(uint8_t *destination, const uint8_t *frame, uint16_t length);
 void network_driver_report_failure(const char *driver_name, const char *reason);
 
+void virtio_net_probe(void);
 void e1000_probe(void);

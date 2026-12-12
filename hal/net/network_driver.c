@@ -13,6 +13,7 @@
 #define WAIT_STEP_MICROSECONDS   10
 
 void network_drivers_probe_all(void) {
+    virtio_net_probe();
     e1000_probe();
 }
 
