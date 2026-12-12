@@ -5,6 +5,7 @@
 #include "platform/system_timer.h"
 #include "platform/serial.h"
 #include "../mm/pmm.h"
+#include "../mm/heap.h"
 #include "../mm/vmm.h"
 #include "../sched/sched.h"
 #include "../sched/process.h"
@@ -22,8 +23,29 @@ typedef struct {
 
 static driver_thread_t driver_threads[DRIVER_THREAD_LIMIT];
 
+void *linux_compatibility_heap_allocate(unsigned long size) {
+    return heap_allocate(size, MEMORY_TAG_LINUX_COMPATIBILITY);
+}
+
+void linux_compatibility_heap_free(void *address) {
+    kfree(address);
+}
+
+void *linux_compatibility_block_allocate(unsigned long page_count) {
+    void *physical = pmm_allocate_block(page_count, MEMORY_TAG_LINUX_COMPATIBILITY);
+    return physical ? phys_to_virt((uint64_t)physical) : (void *)0;
+}
+
+unsigned long linux_compatibility_block_pages(const void *address) {
+    return pmm_block_pages(virt_to_phys((void *)address));
+}
+
+void linux_compatibility_block_free(void *address) {
+    pmm_free_block(virt_to_phys(address));
+}
+
 void *linux_compatibility_pages_allocate(unsigned long page_count) {
-    void *physical = pmm_alloc_contiguous(page_count);
+    void *physical = pmm_allocate_contiguous(page_count, MEMORY_TAG_LINUX_COMPATIBILITY);
     return physical ? phys_to_virt((uint64_t)physical) : (void *)0;
 }
 

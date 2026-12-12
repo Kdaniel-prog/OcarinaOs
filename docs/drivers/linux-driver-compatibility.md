@@ -114,7 +114,7 @@ after `make linux-compatibility-fetch`).
 ## How the shim maps onto OcarinaOs
 | Linux API | OcarinaOs primitive | Notes |
 |-----------|--------------------|-------|
-| `kmalloc`, `kzalloc`, `krealloc`, `kmem_cache_*` (the 6.18 `*_noprof` entry points) | slab classes 16–2048 bytes on PMM pages, read through the HHDM | Memory is physically contiguous and DMA-capable, as in Linux. Larger requests take whole pages. `page_offset_base` and `phys_base` are set from the kernel's HHDM and load address, so `__pa`/`__va` work. |
+| `kmalloc`, `kzalloc`, `krealloc`, `kmem_cache_*` (the 6.18 `*_noprof` entry points) | kernel slab heap (`heap_allocate`, tag `MEMORY_TAG_LINUX_COMPATIBILITY`) up to 2000 bytes with a 16-byte size header; larger requests are PMM blocks (`pmm_allocate_block`) | Memory is physically contiguous and DMA-capable, as in Linux, and shows up in the per-subsystem accounting ([memory.md](../memory.md)). `page_offset_base` and `phys_base` are set from the kernel's HHDM and load address, so `__pa`/`__va` work. |
 | `vmalloc`, `vzalloc`, `kvmalloc` | same as `kmalloc` | Physically contiguous. A real vmap comes when a driver needs huge buffers. |
 | `alloc_pages`, `__free_pages`, `page_address`, `struct page` | `pmm_alloc_contiguous` | `struct page *` is the upstream vmemmap arithmetic (`vmemmap_base + pfn`). It is never dereferenced. Stage 2 (TTM) needs a real `struct page` array. |
 | `dma_alloc_coherent`, `dma_set_mask_and_coherent` | PMM pages, zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |

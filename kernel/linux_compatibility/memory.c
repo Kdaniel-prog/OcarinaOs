@@ -3,17 +3,15 @@
 #include <linux/gfp.h>
 #include <linux/mm.h>
 #include <linux/vmalloc.h>
-#include <linux/list.h>
-#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uio.h>
 #include <linux/bug.h>
 #include "kernel_bridge.h"
 #include "internal.h"
 
-#define SMALLEST_OBJECT_SHIFT   4
-#define LARGEST_OBJECT_SHIFT    11
-#define SIZE_CLASS_COUNT        (LARGEST_OBJECT_SHIFT - SMALLEST_OBJECT_SHIFT + 1)
+/* Small objects carry their size in front, so ksize and krealloc work on the kernel heap (see docs/drivers/linux-driver-compatibility.md). */
+#define SMALL_OBJECT_HEADER     16
+#define SMALL_OBJECT_LIMIT      (2016 - SMALL_OBJECT_HEADER)   /* kernel heap slab limit (docs/memory.md) */
 /* Linux's default; struct page pointers are arithmetic handles until a driver needs a real page array. */
 #define VMEMMAP_DEFAULT_BASE    0xffffea0000000000UL
 
@@ -22,128 +20,38 @@ unsigned long phys_base;
 unsigned long vmemmap_base = VMEMMAP_DEFAULT_BASE;
 kmem_buckets kmalloc_caches[NR_KMALLOC_TYPES];
 
-struct slab_free_object {
-    struct slab_free_object *next;
-};
-
-struct slab_page {
-    u32 object_size;
-    u32 free_count;
-    u32 object_count;
-    struct slab_free_object *free_list;
-    struct list_head partial_entry;
-};
-
-struct large_allocation {
-    void            *address;
-    unsigned long    page_count;
-    struct list_head entry;
-};
-
 struct kmem_cache {
     const char  *name;
     unsigned int object_size;
     void       (*constructor)(void *object);
 };
 
-static struct list_head partial_slabs[SIZE_CLASS_COUNT];
-static LIST_HEAD(large_allocations);
-
 void linux_compatibility_memory_initialize(void)
 {
     page_offset_base = linux_compatibility_direct_map_offset();
     phys_base = linux_compatibility_kernel_physical_base();
-    for (unsigned int index = 0; index < SIZE_CLASS_COUNT; index++)
-        INIT_LIST_HEAD(&partial_slabs[index]);
-}
-
-static unsigned int size_class_index(size_t size)
-{
-    unsigned int shift = SMALLEST_OBJECT_SHIFT;
-    while ((1UL << shift) < size)
-        shift++;
-    return shift - SMALLEST_OBJECT_SHIFT;
-}
-
-static struct slab_page *slab_page_create(unsigned int object_size)
-{
-    struct slab_page *slab = linux_compatibility_pages_allocate(1);
-    if (!slab)
-        return NULL;
-    unsigned int first_offset = round_up((unsigned int)sizeof(struct slab_page), object_size);
-    slab->object_size = object_size;
-    slab->object_count = (PAGE_SIZE - first_offset) / object_size;
-    slab->free_count = slab->object_count;
-    slab->free_list = NULL;
-    for (unsigned int offset = PAGE_SIZE - object_size; offset >= first_offset; offset -= object_size) {
-        struct slab_free_object *object = (struct slab_free_object *)((char *)slab + offset);
-        object->next = slab->free_list;
-        slab->free_list = object;
-    }
-    return slab;
 }
 
 static void *small_allocate(size_t size)
 {
-    unsigned int index = size_class_index(size);
-    struct list_head *partial = &partial_slabs[index];
-    if (list_empty(partial)) {
-        struct slab_page *created = slab_page_create(1U << (index + SMALLEST_OBJECT_SHIFT));
-        if (!created)
-            return NULL;
-        list_add(&created->partial_entry, partial);
-    }
-    struct slab_page *slab = list_first_entry(partial, struct slab_page, partial_entry);
-    struct slab_free_object *object = slab->free_list;
-    slab->free_list = object->next;
-    if (--slab->free_count == 0)
-        list_del_init(&slab->partial_entry);
-    return object;
-}
-
-static void small_free(struct slab_page *slab, void *pointer)
-{
-    struct slab_free_object *object = pointer;
-    if (slab->free_count == 0)
-        list_add(&slab->partial_entry, &partial_slabs[size_class_index(slab->object_size)]);
-    object->next = slab->free_list;
-    slab->free_list = object;
-    if (++slab->free_count == slab->object_count) {
-        list_del(&slab->partial_entry);
-        linux_compatibility_pages_free(slab, 1);
-    }
-}
-
-static struct large_allocation *large_find(const void *address)
-{
-    struct large_allocation *allocation;
-    list_for_each_entry(allocation, &large_allocations, entry)
-        if (allocation->address == address)
-            return allocation;
-    return NULL;
-}
-
-static void *large_allocate(size_t size)
-{
-    struct large_allocation *record = small_allocate(sizeof(*record));
-    if (!record)
+    size_t *header = linux_compatibility_heap_allocate(size + SMALL_OBJECT_HEADER);
+    if (!header)
         return NULL;
-    record->page_count = PAGE_ALIGN(size) >> PAGE_SHIFT;
-    record->address = linux_compatibility_pages_allocate(record->page_count);
-    if (!record->address) {
-        small_free((struct slab_page *)((unsigned long)record & PAGE_MASK), record);
-        return NULL;
-    }
-    list_add(&record->entry, &large_allocations);
-    return record->address;
+    *header = size;
+    return (char *)header + SMALL_OBJECT_HEADER;
 }
 
-/* Every Linux caller holds the kernel lock, so the allocator lists need no lock of their own. */
+static bool is_large(const void *pointer)
+{
+    return !offset_in_page(pointer) && linux_compatibility_block_pages(pointer);
+}
+
 void *__kmalloc_noprof(size_t size, gfp_t flags)
 {
     if (size == 0)
         return ZERO_SIZE_PTR;
-    void *pointer = size <= (1UL << LARGEST_OBJECT_SHIFT) ? small_allocate(size) : large_allocate(size);
+    void *pointer = size <= SMALL_OBJECT_LIMIT ? small_allocate(size)
+                                               : linux_compatibility_block_allocate(PAGE_ALIGN(size) >> PAGE_SHIFT);
     if (pointer && (flags & __GFP_ZERO))
         memset(pointer, 0, size);
     return pointer;
@@ -197,16 +105,10 @@ void kfree(const void *pointer)
 {
     if (ZERO_OR_NULL_PTR(pointer))
         return;
-    if (offset_in_page(pointer)) {
-        small_free((struct slab_page *)((unsigned long)pointer & PAGE_MASK), (void *)pointer);
-        return;
-    }
-    struct large_allocation *record = large_find(pointer);
-    if (record) {
-        list_del(&record->entry);
-        linux_compatibility_pages_free(record->address, record->page_count);
-        small_free((struct slab_page *)((unsigned long)record & PAGE_MASK), record);
-    }
+    if (is_large(pointer))
+        linux_compatibility_block_free((void *)pointer);
+    else
+        linux_compatibility_heap_free((char *)pointer - SMALL_OBJECT_HEADER);
 }
 
 void kvfree(const void *pointer)
@@ -225,19 +127,14 @@ size_t ksize(const void *pointer)
 {
     if (ZERO_OR_NULL_PTR(pointer))
         return 0;
-    if (offset_in_page(pointer))
-        return ((const struct slab_page *)((unsigned long)pointer & PAGE_MASK))->object_size;
-    struct large_allocation *record = large_find(pointer);
-    return record ? record->page_count << PAGE_SHIFT : 0;
+    if (is_large(pointer))
+        return linux_compatibility_block_pages(pointer) << PAGE_SHIFT;
+    return *(const size_t *)((const char *)pointer - SMALL_OBJECT_HEADER);
 }
 
 size_t kmalloc_size_roundup(size_t size)
 {
-    if (size <= (1UL << SMALLEST_OBJECT_SHIFT))
-        return 1UL << SMALLEST_OBJECT_SHIFT;
-    if (size <= (1UL << LARGEST_OBJECT_SHIFT))
-        return 1UL << (size_class_index(size) + SMALLEST_OBJECT_SHIFT);
-    return PAGE_ALIGN(size);
+    return size <= SMALL_OBJECT_LIMIT ? size : PAGE_ALIGN(size);
 }
 
 void *krealloc_node_align_noprof(const void *pointer, size_t size, unsigned long align, gfp_t flags, int node)

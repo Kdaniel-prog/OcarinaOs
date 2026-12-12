@@ -1,44 +1,35 @@
-/*
- * pmm.h — OcarinaOs Physical Memory Manager
- */
+/* kernel/mm/pmm.h — physical page allocator with per-subsystem accounting (see docs/memory.md). */
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
-
-/*
- * Limine protocol header — provides struct limine_memmap_response
- * and struct limine_memmap_entry.
- * Path is relative to kernel/mm/ where this header lives.
- */
+#include "memory_tag.h"
 #include "platform/limine_requests.h"
 
-/* Initialise the bitmap PMM from the Limine memory map.
- * hhdm_offset: the HHDM base virtual address (phys + hhdm_offset = virt).
- * Storing the bitmap at its HHDM address keeps it accessible from any
- * pagemap — including kernel-thread pagemaps that lack identity mapping. */
+/* Builds the allocator from the Limine memory map; its metadata lives in the HHDM so every pagemap sees it. */
 void   pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset);
 
-/* Allocate one 4 KB physical page — returns physical address, or NULL on OOM */
-void  *pmm_alloc(void);
-
-/* Free a previously allocated page */
+/* One 4 KiB page charged to tag, with one reference: physical address, or NULL when memory is exhausted. */
+void  *pmm_allocate_page(memory_tag_t tag);
+#define pmm_alloc() pmm_allocate_page(MEMORY_TAG)
+/* Drops one reference; the page is free again when the last one is gone. */
 void   pmm_free(void *page);
+/* Adds a reference to an allocated page; returns 0 (and does nothing) for free pages and memory the PMM does not manage. */
+int    pmm_page_reference(uint64_t physical);
+/* References held on the page; 0 for free pages and memory the PMM does not manage. */
+uint32_t pmm_page_references(uint64_t physical);
 
-/* Return the number of currently free physical pages */
-size_t pmm_free_pages(void);
+/* page_count physically contiguous pages (DMA rings, kernel stacks): base physical address or NULL. */
+void  *pmm_allocate_contiguous(uint64_t page_count, memory_tag_t tag);
+#define pmm_alloc_contiguous(page_count) pmm_allocate_contiguous((page_count), MEMORY_TAG)
+void   pmm_free_contiguous(void *base, uint64_t page_count);
+/* A contiguous run that remembers its length, so it can be freed from its base address alone (large kmalloc). */
+void    *pmm_allocate_block(uint64_t page_count, memory_tag_t tag);
+/* Length of the block that starts at physical, or 0 when no live block starts there. */
+uint64_t pmm_block_pages(uint64_t physical);
+/* Frees the whole block that starts at physical; returns its length, or 0 (and does nothing) when there is none. */
+uint64_t pmm_free_block(uint64_t physical);
 
-/*
- * pmm_alloc_contiguous — allocate n physically-contiguous 4 KB pages.
- *
- * Returns the base physical address of the first page, or NULL if no
- * contiguous run of n free pages exists.  Used by drivers that need a
- * single scatter-gather entry (e.g. VirtIO-GPU backbuffer, virtqueues).
- */
-void  *pmm_alloc_contiguous(uint64_t n);
-
-/*
- * pmm_free_contiguous — free n physically-contiguous pages previously
- * returned by pmm_alloc_contiguous().  base must be the original base
- * physical address; pages are freed one-by-one via pmm_free().
- */
-void   pmm_free_contiguous(void *base, uint64_t n);
+size_t   pmm_free_pages(void);
+size_t   pmm_total_pages(void);
+/* Pages currently charged to tag. */
+uint64_t pmm_tag_pages(memory_tag_t tag);

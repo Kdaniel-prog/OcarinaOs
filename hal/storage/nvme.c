@@ -115,7 +115,8 @@ static void nvme_write64(nvme_controller_t *controller, uint32_t offset, uint64_
 }
 
 static int nvme_queue_create(nvme_controller_t *controller, nvme_queue_t *queue, uint16_t queue_id, uint32_t doorbell_stride) {
-    if (!dma_allocate(1, &queue->submission) || !dma_allocate(1, &queue->completion)) return 0;
+    if (!dma_allocate(1, &queue->submission)) return 0;
+    if (!dma_allocate(1, &queue->completion)) { dma_free(queue->submission.physical_address, 1); return 0; }
     volatile uint8_t *doorbells = controller->registers + NVME_REGISTER_DOORBELLS;
     queue->submission_doorbell = (volatile uint32_t *)(doorbells + (2u * queue_id) * doorbell_stride);
     queue->completion_doorbell = (volatile uint32_t *)(doorbells + (2u * queue_id + 1) * doorbell_stride);
@@ -220,8 +221,12 @@ static int nvme_reset(nvme_controller_t *controller) {
 
     nvme_write32(controller, NVME_REGISTER_CONFIGURATION, 0);
     if (!POLL_UNTIL(!(nvme_read32(controller, NVME_REGISTER_STATUS) & NVME_STATUS_READY), timeout)) return 0;
-    if (!nvme_queue_create(controller, &controller->admin_queue, NVME_ADMIN_QUEUE_ID, doorbell_stride) ||
-        !nvme_queue_create(controller, &controller->io_queue, NVME_IO_QUEUE_ID, doorbell_stride)) return 0;
+    if (!nvme_queue_create(controller, &controller->admin_queue, NVME_ADMIN_QUEUE_ID, doorbell_stride)) return 0;
+    if (!nvme_queue_create(controller, &controller->io_queue, NVME_IO_QUEUE_ID, doorbell_stride)) {
+        dma_free(controller->admin_queue.submission.physical_address, 1);
+        dma_free(controller->admin_queue.completion.physical_address, 1);
+        return 0;
+    }
 
     nvme_write32(controller, NVME_REGISTER_INTERRUPT_MASK, 0xFFFFFFFFu);
     nvme_write32(controller, NVME_REGISTER_ADMIN_ATTRIBUTES, ((uint32_t)(NVME_QUEUE_ENTRIES - 1) << 16) | (NVME_QUEUE_ENTRIES - 1));
@@ -293,7 +298,8 @@ static void nvme_initialize_controller(const pci_device_t *device) {
     nvme_controller_t *controller = &nvme_controllers[nvme_controllers_used];
     controller->index = nvme_controllers_used++;
     controller->registers = (volatile uint8_t *)vmm_map_mmio(bar.address, bar.size);
-    if (!dma_allocate(1, &controller->identify_page) || !dma_allocate(1, &controller->prp_list_page)) return;
+    if (!dma_allocate(1, &controller->identify_page)) return;
+    if (!dma_allocate(1, &controller->prp_list_page)) { dma_free(controller->identify_page.physical_address, 1); return; }
     if (!nvme_reset(controller)) {
         serial_puts("[NVMe] controller reset failed\n");
         return;

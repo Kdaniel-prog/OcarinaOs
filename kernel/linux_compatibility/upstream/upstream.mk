@@ -55,7 +55,10 @@ LINUX_UPSTREAM_CFLAGS  := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wno-pointer-sign 
             -Wno-dangling-pointer -Wno-stringop-truncation -Wno-array-bounds -Wno-alloc-size-larger-than \
             $(addprefix -I,$(LINUX_UPSTREAM_INCLUDE_DIRECTORIES)) $(LINUX_UPSTREAM_FORCED_INCLUDES)
 
-.PHONY: linux-compatibility-fetch linux-compatibility-iso
+.PHONY: linux-compatibility-fetch linux-compatibility-iso linux-compatibility-wireless
+
+# Build check for the Wi-Fi stack until it links into the kernel (see docs/drivers/linux-driver-compatibility.md "Wi-Fi").
+linux-compatibility-wireless: $(LINUX_WIRELESS_OBJECTS)
 
 linux-compatibility-fetch:
 	bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/fetch.sh $(LINUX_UPSTREAM_TAG) $(LINUX_UPSTREAM_SOURCE) \
@@ -91,8 +94,7 @@ $(LINUX_UPSTREAM_OUTPUT)/%.o: $(LINUX_UPSTREAM_SOURCE)/%.c $(LINUX_UPSTREAM_PREP
 # Shim and upstream objects become one relocatable object whose symbols cannot collide with the kernel's.
 $(LINUX_UPSTREAM_COMBINED): $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS) $(OBJS) \
                             $(addprefix $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/, isolate.sh linux.ld)
-	$(LD) -r -T $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/linux.ld -o $@.whole $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS) \
-		$(LINUX_WIRELESS_OBJECTS)
+	$(LD) -r -T $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/linux.ld -o $@.whole $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS)
 	bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/isolate.sh $@.whole $@ $(OBJS)
 	rm $@.whole
 

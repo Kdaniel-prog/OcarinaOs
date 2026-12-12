@@ -16,6 +16,12 @@ typedef struct {
     int           is_64_bit;
 } linux_compatibility_pci_bar_t;
 
+/* Small objects come from the kernel heap, large ones are PMM blocks that remember their length. */
+void         *linux_compatibility_heap_allocate(unsigned long size);
+void          linux_compatibility_heap_free(void *address);
+void         *linux_compatibility_block_allocate(unsigned long page_count);
+unsigned long linux_compatibility_block_pages(const void *address);
+void          linux_compatibility_block_free(void *address);
 void         *linux_compatibility_pages_allocate(unsigned long page_count);
 void          linux_compatibility_pages_free(void *address, unsigned long page_count);
 unsigned long linux_compatibility_direct_map_offset(void);

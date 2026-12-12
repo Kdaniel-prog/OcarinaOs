@@ -21,7 +21,8 @@ IPIs or a 1 s one-shot timer) and prints `[SMP] N CPUs online, threads run on al
 ## Kernel lock
 User code runs on all CPUs at once. Kernel code still runs under one **kernel lock** (`kernel/sched/kernel_lock.c`), the
 first step that the Linux, Windows and macOS personalities need, because their tables (fd tables, pipes, sockets, VFS,
-heap, PMM, address spaces, `kernel/linux/wait.c`) have no locks of their own.
+address spaces, `kernel/linux/wait.c`) have no locks of their own (the PMM, the heap's slab caches and the page cache
+have spinlocks).
 - Taken at syscall entry (`syscall.asm`), at a CPU exception from ring 3 (`irq.asm`), when a new thread starts
   (`sched_thread_start`) and when an interrupt from ring 3 has a signal to deliver (`sched_user_interrupt_return`).
 - Dropped at every return to ring 3 (`trap_return` → `scheduler_return_to_user`, `linux_enter_userspace`).
