@@ -41,8 +41,8 @@ Phases: [roadmap.md](roadmap.md). Hardware matrix: [hardware.md](hardware.md).
 ## Wave C: hardware still not ✅
 | ID | Ticket | Depends on |
 |----|--------|------------|
-| H7-2 | **Linux compatibility stage 2:** move to Linux 6.18 LTS, then DRM core + TTM + GEM, then `amdgpu`, `i915`/`xe`, NVIDIA open kernel modules ([plan](drivers/linux-driver-compatibility.md)) | Q2, S7 |
-| H7-3 | **Linux compatibility stage 3:** `mac80211`/`cfg80211`, `mac80211_hwsim` test in QEMU, then `iwlwifi`, `rtw88`/`rtw89`, `mt76`; WPA through `wpa_supplicant` | H5-2 |
+| H7-2 🟡 Partly done 2026-12-12 (worktree-agent-a9e46c402c50eef18): the shim moved to Linux 6.18 LTS and builds against upstream headers. Remaining: DRM core + TTM + GEM and the GPU drivers (next agent) | **Linux compatibility stage 2:** move to Linux 6.18 LTS, then DRM core + TTM + GEM, then `amdgpu`, `i915`/`xe`, NVIDIA open kernel modules ([plan](drivers/linux-driver-compatibility.md)) | Q2, S7 |
+| H7-3 🟡 Partly done 2026-12-12 (worktree-agent-a9e46c402c50eef18): cfg80211, mac80211 and `mac80211_hwsim` run unmodified on the shim, two radios register and their netdevs join `kernel/net` (smoke step 14); Linux drivers get real interrupts. Remaining: `AF_NETLINK` sockets + rtnetlink for `iw`/`wpa_supplicant`/`hostapd`, the WPA2 association test, `regulatory.db`, GCMP, linking `iwlwifi`/`rtw88`/`rtw89`/`mt76` (see the plan's tickets 3.2, 3.5, 3.6) | **Linux compatibility stage 3:** `mac80211`/`cfg80211`, `mac80211_hwsim` test in QEMU, then `iwlwifi`, `rtw88`/`rtw89`, `mt76`; WPA through `wpa_supplicant` | H5-2 |
 | H6-2 | **Venus (Vulkan) + blob resources + Mesa** built and running a Vulkan triangle in QEMU | Q2 |
 | H5-2 | **Filesystems:** partition tables (GPT/MBR), NVMe probing for mount, ext4 write with journal, exFAT, NTFS read (Windows game libraries) | — |
 | H5-3 | **Linux ABI gaps:** vfork/clone3, process groups and sessions, sigaltstack, signalfd, inotify, statfs, FIFOs, cryptographic `getrandom`, an init process (PID 1) | Q2 |

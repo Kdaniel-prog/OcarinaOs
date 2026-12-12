@@ -59,7 +59,17 @@ linux_compatibility_checks=(
     "[linux] driver compatibility layer (Linux 6.18 API)|shim started with built-in Linux drivers"
     ": bound to driver virtio-pci|Linux virtio-pci probed the device"
     ": bound to driver virtio_rng|Linux virtio-rng probed the virtio device"
+    "(1af4:1005) interrupt: INTx|Linux virtio-pci handler runs on the device interrupt (INTx)"
     "registered, read 16 random bytes|random bytes read through the Linux driver"
+)
+wifi_checks=(
+    "[linux] genetlink: family nl80211 registered|cfg80211 registers nl80211"
+    "[linux] genetlink: family MAC80211_HWSIM registered|mac80211_hwsim registers its netlink family"
+    "[linux] ieee80211 phy0: Selected rate control algorithm 'minstrel_ht'|mac80211: radio phy0 with minstrel_ht"
+    "[linux] ieee80211 phy1: Selected rate control algorithm 'minstrel_ht'|mac80211: radio phy1 with minstrel_ht"
+    "[linux] net wlan0: registered|station interface wlan0"
+    "[linux] net wlan1: registered|station interface wlan1"
+    "(linux) MAC=02:00:00:00:01:00|wlan1 is an interface of the OcarinaOs network stack"
 )
 abi_checks=(
     "OCARINA-ABI-THREADS-OK|Linux ABI: threads, futex, TLS"
@@ -178,10 +188,16 @@ fi
 linux_compatibility_available=0
 if [ -f third_party/linux/source/.fetched ]; then
     if make -j"$(nproc)" linux-compatibility-iso >"$work_directory/linux_build.log" 2>&1; then
-        report PASS "Linux 6.18 virtio drivers build against the shim"
+        report PASS "Linux 6.18 virtio drivers and Wi-Fi stack build against the shim"
         linux_compatibility_available=1
+        if make -j"$(nproc)" linux-compatibility-wifi-drivers >"$work_directory/wifi_drivers.log" 2>&1; then
+            report PASS "iwlwifi, rtw88, rtw89 and mt76 build against the shim (not linked yet)"
+        else
+            report FAIL "iwlwifi, rtw88, rtw89 and mt76 build against the shim (not linked yet)"
+            grep -E 'error' "$work_directory/wifi_drivers.log" | head -20
+        fi
     else
-        report FAIL "Linux 6.18 virtio drivers build against the shim"
+        report FAIL "Linux 6.18 virtio drivers and Wi-Fi stack build against the shim"
         grep -E 'error' "$work_directory/linux_build.log" | head -20
     fi
 fi
@@ -197,6 +213,7 @@ write_expected_lines "$work_directory/uefi.expected" "${uefi_checks[@]}"
 write_expected_lines "$work_directory/hardware.expected" "${hardware_checks[@]}"
 write_expected_lines "$work_directory/virgl.expected" "${virgl_checks[@]}"
 write_expected_lines "$work_directory/linux.expected" "${linux_compatibility_checks[@]}"
+write_expected_lines "$work_directory/wifi.expected" "${wifi_checks[@]}"
 write_expected_lines "$work_directory/interrupts.expected" "${interrupt_checks[@]}"
 write_expected_lines "$work_directory/virtio_sound.expected" "${virtio_sound_checks[@]}"
 virtio_sound_available=0
@@ -267,6 +284,8 @@ fi
 if [ "$linux_compatibility_available" -eq 1 ]; then
     boot_until "$work_directory/linux.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux.expected" -- \
         -machine q35 -m 512M -cdrom third_party/linux/build/ocarina-linux-compatibility.iso -device virtio-rng-pci &
+    boot_until "$work_directory/wifi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wifi.expected" -- \
+        -machine q35 -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso &
 fi
 wait
 
@@ -337,6 +356,14 @@ if [ "$virtio_sound_available" -eq 1 ]; then
     expect_no_crash "$work_directory/virtio_sound.log" "no CPU exception (virtio-snd)"
 else
     echo "  SKIP virtio-snd: this QEMU has no virtio-sound-pci"
+fi
+
+echo "== 14. Wi-Fi (cfg80211, mac80211, two mac80211_hwsim radios)"
+if [ "$linux_compatibility_available" -eq 1 ]; then
+    report_checks "$work_directory/wifi.log" "${wifi_checks[@]}"
+    expect_no_crash "$work_directory/wifi.log" "no CPU exception or panic (Wi-Fi)"
+else
+    echo "  SKIP Wi-Fi (run make linux-compatibility-fetch first)"
 fi
 
 echo

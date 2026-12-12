@@ -225,26 +225,6 @@ int register_netdevice(struct net_device *dev)
     return 0;
 }
 
-int dev_open(struct net_device *dev, struct netlink_ext_ack *extack)
-{
-    (void)extack;
-    if (dev->flags & IFF_UP)
-        return 0;
-    int error = call_netdevice_notifiers(NETDEV_PRE_UP, dev);
-    error = notifier_to_errno(error);
-    if (error)
-        return error;
-    if (dev->netdev_ops->ndo_open) {
-        error = dev->netdev_ops->ndo_open(dev);
-        if (error)
-            return error;
-    }
-    dev->flags |= IFF_UP;
-    set_bit(__LINK_STATE_START, &dev->state);
-    call_netdevice_notifiers(NETDEV_UP, dev);
-    return 0;
-}
-
 void dev_close(struct net_device *dev)
 {
     if (!(dev->flags & IFF_UP))

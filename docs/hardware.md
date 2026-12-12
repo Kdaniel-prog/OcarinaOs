@@ -27,7 +27,7 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ writt
 | Network | Intel I217/I218/I219 (e1000e, PCH) | ⚠️ | written, untested: no ULP/LANPHYPC handling yet, see [drivers/network.md](drivers/network.md) |
 | Network | Realtek RTL8111/8168/8125 (r8169 family) | ⚠️ | written to the Linux r8169 layout, untested (QEMU can't emulate it) |
 | Network | Intel I225/I226 (igc) | ⚠️ | written to the Linux igc layout, untested (QEMU can't emulate it) |
-| Network | Wi-Fi (Intel AX2xx etc.) | 🟡 | detection only; drivers come with the Linux driver compatibility layer (H7) |
+| Network | Wi-Fi (Intel AX2xx etc.) | 🟡 | default kernel: detection only. Linux-compat ISO: upstream cfg80211 + mac80211 run, `mac80211_hwsim` radios register (smoke step 14); `iwlwifi`, `rtw88`, `rtw89`, `mt76` compile but are not linked; no userspace configuration yet (H7, [plan](drivers/linux-driver-compatibility.md#stage-3-wi-fi)) |
 | Network | Bluetooth (HCI over USB) | 🟡 | HCI Reset, Read BD_ADDR, inquiry behind `bt_scan()`. **Untested**: QEMU has no Bluetooth device. No pairing, L2CAP or vendor firmware (Intel/Realtek). See [drivers/usb.md](drivers/usb.md) |
 | Storage | ATA PIO | ✅ | legacy primary IDE channel, 28-bit LBA; checked by hand with an IDE disk, not in `make test` ([drivers/storage.md](drivers/storage.md)) |
 | Storage | Block device layer (`kernel/block`) | ✅ | registry, bounce-buffered sector I/O under a sleeping lock, unregister on hot-unplug, boot self-test of sector 0 |

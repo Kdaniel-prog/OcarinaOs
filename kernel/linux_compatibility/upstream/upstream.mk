@@ -17,7 +17,9 @@ LINUX_UPSTREAM_SPARSE_PATHS := /COPYING /Makefile /include/ /arch/x86/include/ \
                                /lib/crypto/aes.c /lib/crypto/arc4.c /lib/crypto/utils.c /lib/crypto/memneq.c \
                                /lib/crc/crc32-main.c /lib/crc/gen_crc32table.c \
                                /drivers/virtio/ /drivers/char/hw_random/virtio-rng.c \
-                               /net/wireless/ /net/mac80211/ /drivers/net/wireless/virtual/mac80211_hwsim.[ch]
+                               /net/wireless/ /net/mac80211/ /drivers/net/wireless/virtual/mac80211_hwsim.[ch] \
+                               /drivers/net/wireless/intel/iwlwifi/ /drivers/net/wireless/realtek/rtw88/ \
+                               /drivers/net/wireless/realtek/rtw89/ /drivers/net/wireless/mediatek/mt76/
 LINUX_UPSTREAM_SOURCES := lib/iomap.c drivers/pci/iomap.c lib/idr.c lib/xarray.c lib/radix-tree.c \
                           lib/scatterlist.c lib/refcount.c lib/find_bit.c lib/bitmap.c lib/hweight.c \
                           lib/nlattr.c lib/rhashtable.c lib/rbtree.c lib/timerqueue.c lib/ctype.c lib/ratelimit.c lib/math/gcd.c \
@@ -61,7 +63,27 @@ LINUX_UPSTREAM_CFLAGS  := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wno-pointer-sign 
             -Wno-dangling-pointer -Wno-stringop-truncation -Wno-array-bounds -Wno-alloc-size-larger-than \
             $(addprefix -I,$(LINUX_UPSTREAM_INCLUDE_DIRECTORIES)) $(LINUX_UPSTREAM_FORCED_INCLUDES)
 
-.PHONY: linux-compatibility-fetch linux-compatibility-iso
+.PHONY: linux-compatibility-fetch linux-compatibility-iso linux-compatibility-wifi-drivers linux-compatibility-wifi-driver-objects
+
+# Real Wi-Fi drivers: build check only, not linked yet (ticket 3.6). kbuild_objects.sh reads their Kbuild Makefiles.
+LINUX_WIFI_DRIVER_DIRECTORIES := drivers/net/wireless/intel/iwlwifi drivers/net/wireless/realtek/rtw88 \
+                                 drivers/net/wireless/realtek/rtw89 drivers/net/wireless/mediatek/mt76
+LINUX_WIFI_DRIVER_OBJECTS = $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_WIFI_DRIVER_SOURCES))
+$(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/intel/%.o: LINUX_MODULE_NAME = iwlwifi
+$(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/intel/%.o: \
+    LINUX_EXTRA_CFLAGS = -I$(LINUX_UPSTREAM_SOURCE)/drivers/net/wireless/intel/iwlwifi
+$(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/realtek/rtw88/%.o: LINUX_MODULE_NAME = rtw88
+$(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/realtek/rtw89/%.o: LINUX_MODULE_NAME = rtw89
+$(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/mediatek/%.o: LINUX_MODULE_NAME = mt76
+$(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/mediatek/%.o: \
+    LINUX_EXTRA_CFLAGS = -I$(LINUX_UPSTREAM_SOURCE)/drivers/net/wireless/mediatek/mt76
+
+linux-compatibility-wifi-drivers: $(LINUX_UPSTREAM_PREPARED)
+	$(MAKE) linux-compatibility-wifi-driver-objects LINUX_WIFI_DRIVER_SOURCES="$$(bash \
+		$(LINUX_COMPATIBILITY_DIRECTORY)/upstream/kbuild_objects.sh $(LINUX_UPSTREAM_SOURCE) $(LINUX_UPSTREAM_CONFIG) \
+		$(LINUX_WIFI_DRIVER_DIRECTORIES))"
+
+linux-compatibility-wifi-driver-objects: $(LINUX_WIFI_DRIVER_OBJECTS)
 
 linux-compatibility-fetch:
 	bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/fetch.sh $(LINUX_UPSTREAM_TAG) $(LINUX_UPSTREAM_SOURCE) \
