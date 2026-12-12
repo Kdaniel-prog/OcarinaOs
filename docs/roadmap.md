@@ -5,7 +5,7 @@
 - Personalities: Linux ELF (~200 syscall paths, glibc modules loaded), Windows PE64 (a few NT calls), Mach-O (test only).
 - Desktop: userspace compositor over `/dev/fb0` + AF_UNIX + `/dev/shm`. OOBE setup wizard runs as a client.
 - Network: e1000 + DHCP works (lease verified by `make test`). Shared PCI driver enumerates all functions.
-- Storage: ATA PIO only, no real on-disk filesystem. Full hardware matrix: [hardware.md](hardware.md).
+- Storage: block layer with AHCI, NVMe, virtio-blk and ATA PIO drivers; no on-disk filesystem yet. Audio: Intel HDA playback/capture DMA. Full hardware matrix: [hardware.md](hardware.md).
 - Graphics: software rendering only (BGA / VirtIO-GPU 2D). No 3D.
 
 ## Strategy: games
