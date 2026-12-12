@@ -26,11 +26,12 @@ the row when they leave. The *About* page in Settings will show this list (phase
 ## Design documents (`docs/design/`, not shipped)
 | Component | Used for | Author | License |
 |-----------|----------|--------|---------|
-| [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons), [Tango icon theme 0.8.90](http://tango.freedesktop.org) | Icons in the UI mockups (`docs/design/icons/`, one source line per file in its `SOURCES.md`); also the chosen icon sets for the OS | Luis Guerra; Tango Desktop Project | CC0-1.0 / public domain |
+| [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (commit `e4d15ea`), [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons) | Icons in the UI mockups (`docs/design/icons/`, one source line per file in its `SOURCES.md`, MIT text in `LICENSE-fluentui-system-icons.txt`); cc0-fluent-icons only for the plain colour folder | Microsoft Corporation; Luis Guerra | MIT (keep the licence text) / CC0-1.0 |
 
 ## Chosen for the UI phase (credit when they land)
 | Component | Used for | Author | License and obligation |
 |-----------|----------|--------|------------------------|
+| [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | Icon set of the shell and apps (colour icons and glyphs) | Microsoft Corporation | MIT: ship the licence text with the icons |
 | [Inter](https://rsms.me/inter/), [JetBrains Mono](https://www.jetbrains.com/lp/mono/) | UI and monospace fonts | Rasmus Andersson; JetBrains | SIL OFL 1.1 |
 | [Piper](https://github.com/OHF-Voice/piper1-gpl) | Text-to-speech engine for read-aloud | Michael Hansen, Open Home Foundation | GPL-3.0-or-later (separate program, source shipped) |
 | Piper voice `hu_HU-imre-medium` | Hungarian voice (male) | Piper voice trainers, [OHF voice datasets](https://github.com/OHF-Voice/voice-datasets) | CC0 |
