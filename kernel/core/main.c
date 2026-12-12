@@ -19,6 +19,7 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/mm/heap.h"
+#include "../../kernel/mm/memory_report.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/sched/process.h"
 #include "../../kernel/linux/syscall.h"
@@ -319,6 +320,7 @@ void kmain(void) {
     linux_compatibility_initialize();
 
     serial_puts("[OcarinaOs] All subsystems ready.\n");
+    memory_report_log();
     boot_splash_step(100, "Starting userspace...");
 
     /* ── Launch userspace modules ───────────────────────────────────── */

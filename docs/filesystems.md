@@ -15,7 +15,7 @@ Disk filesystems sit on the block layer (`block_device_find`, `block_read`, `blo
 |------------|-------|----------|
 | ramfs (`ramfs.c`) | `/` | In-memory tree. Limine modules show up as read-only `/boot/<name>` files without a copy. Also anonymous files for `memfd_create` and shared anonymous mappings. |
 | devfs (`devfs.c`) | `/dev` | `null`, `zero`, `serial`, `clipboard`, `fb0`, `input/event{0,1}`, `shm` |
-| procfs (`procfs.c`) | `/proc` | `version`, `self/status`. The Linux personality answers `/proc/self/{exe,cwd,fd/N}` links itself. |
+| procfs (`procfs.c`) | `/proc` | `version`, `meminfo`, `memory_tags` ([memory.md](memory.md)), `self/status`. The Linux personality answers `/proc/self/{exe,cwd,fd/N}` links itself. |
 | ext2/3/4 (`ext2.c`) | `/mnt/<disk>` | read-only |
 | FAT16/FAT32 (`fat.c`) | `/mnt/<disk>` | read and write |
 
