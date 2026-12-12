@@ -31,12 +31,12 @@ else
     grep -E 'error' "$work_directory/build.log" | head -20
     exit 1
 fi
-warning_count=$(grep -c 'warning:' "$work_directory/build.log")
+warning_count=$(grep 'warning:' "$work_directory/build.log" | grep -vc 'Clock skew')   # drvfs timestamps run slightly ahead of the WSL clock
 if [ "$warning_count" -le "$WARNING_LIMIT" ]; then
     report PASS "warnings: $warning_count (limit $WARNING_LIMIT)"
 else
     report FAIL "warnings: $warning_count (limit $WARNING_LIMIT)"
-    grep 'warning:' "$work_directory/build.log" | head -20
+    grep 'warning:' "$work_directory/build.log" | grep -v 'Clock skew' | head -20
 fi
 
 echo "== 2. BIOS boot (e1000 network)"
