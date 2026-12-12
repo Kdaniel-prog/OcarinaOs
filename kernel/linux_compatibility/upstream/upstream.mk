@@ -9,16 +9,27 @@ LINUX_UPSTREAM_CONFIG  := $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/linux.config
 LINUX_UPSTREAM_PREPARED := $(LINUX_UPSTREAM_OUTPUT)/include/generated/autoconf.h
 
 LINUX_UPSTREAM_SPARSE_PATHS := /COPYING /Makefile /include/ /arch/x86/include/ \
-                               /arch/x86/entry/syscalls/syscall_64.tbl /arch/x86/tools/cpufeaturemasks.awk \
+                               /arch/x86/entry/syscalls/syscall_[36][24].tbl /arch/x86/tools/cpufeaturemasks.awk \
                                /scripts/syscallhdr.sh /kernel/bounds.c /kernel/time/timeconst.bc \
                                /lib/iomap.c /drivers/pci/iomap.c /drivers/pci/pci.h /lib/idr.c /lib/xarray.c /lib/radix-tree.[ch] \
                                /lib/scatterlist.c /lib/refcount.c /lib/find_bit.c /lib/bitmap.c /lib/hweight.c \
-                               /drivers/virtio/ /drivers/char/hw_random/virtio-rng.c
+                               /drivers/virtio/ /drivers/char/hw_random/virtio-rng.c \
+                               /net/wireless/ /net/mac80211/ /drivers/net/wireless/virtual/mac80211_hwsim.[ch]
 LINUX_UPSTREAM_SOURCES := lib/iomap.c drivers/pci/iomap.c lib/idr.c lib/xarray.c lib/radix-tree.c \
                           lib/scatterlist.c lib/refcount.c lib/find_bit.c lib/bitmap.c lib/hweight.c \
                           drivers/virtio/virtio.c drivers/virtio/virtio_anchor.c drivers/virtio/virtio_ring.c \
                           drivers/virtio/virtio_pci_common.c drivers/virtio/virtio_pci_modern.c \
                           drivers/virtio/virtio_pci_modern_dev.c drivers/char/hw_random/virtio-rng.c
+# cfg80211 + mac80211 + mac80211_hwsim (stage 3, see docs/drivers/linux-driver-compatibility.md "Wi-Fi").
+LINUX_CFG80211_SOURCES := $(addprefix net/wireless/, core.c sysfs.c radiotap.c util.c reg.c scan.c nl80211.c mlme.c \
+                          ibss.c sme.c chan.c ethtool.c mesh.c ap.c ocb.c pmsr.c)
+LINUX_MAC80211_SOURCES := $(addprefix net/mac80211/, main.c status.c driver-ops.c sta_info.c wep.c aead_api.c wpa.c \
+                          scan.c offchannel.c ht.c agg-tx.c agg-rx.c vht.c he.c s1g.c ibss.c iface.c link.c rate.c \
+                          michael.c tkip.c aes_cmac.c aes_gmac.c fils_aead.c cfg.c ethtool.c rx.c spectmgmt.c tx.c \
+                          key.c util.c parse.c wme.c chan.c mlme.c tdls.c ocb.c airtime.c eht.c wbrf.c \
+                          rc80211_minstrel_ht.c)
+LINUX_WIRELESS_SOURCES := $(LINUX_CFG80211_SOURCES) $(LINUX_MAC80211_SOURCES) drivers/net/wireless/virtual/mac80211_hwsim.c
+LINUX_WIRELESS_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_WIRELESS_SOURCES))
 LINUX_UPSTREAM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_UPSTREAM_SOURCES))
 LINUX_UPSTREAM_COMBINED := $(LINUX_UPSTREAM_OUTPUT)/linux.o
 LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/shim/, \
@@ -66,9 +77,12 @@ $(LINUX_SHIM_OBJECTS): $(LINUX_UPSTREAM_OUTPUT)/shim/%.o: $(LINUX_COMPATIBILITY_
 # Kbuild names a built-in object after its module; files of a multi-file module set LINUX_MODULE_NAME.
 $(LINUX_UPSTREAM_OUTPUT)/%.o: LINUX_MODULE_NAME = $(subst -,_,$(basename $(notdir $<)))
 $(addprefix $(LINUX_UPSTREAM_OUTPUT)/drivers/virtio/, virtio_pci_common.o virtio_pci_modern.o): LINUX_MODULE_NAME = virtio_pci
+$(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_CFG80211_SOURCES)): LINUX_MODULE_NAME = cfg80211
+$(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_MAC80211_SOURCES)): LINUX_MODULE_NAME = mac80211
+$(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_MAC80211_SOURCES)): LINUX_EXTRA_CFLAGS = -DDEBUG
 $(LINUX_UPSTREAM_OUTPUT)/%.o: $(LINUX_UPSTREAM_SOURCE)/%.c $(LINUX_UPSTREAM_PREPARED)
 	@mkdir -p $(dir $@)
-	$(CC) $(LINUX_UPSTREAM_CFLAGS) -DKBUILD_MODNAME='"$(LINUX_MODULE_NAME)"' -D__KBUILD_MODNAME=kmod_$(LINUX_MODULE_NAME) \
+	$(CC) $(LINUX_UPSTREAM_CFLAGS) $(LINUX_EXTRA_CFLAGS) -DKBUILD_MODNAME='"$(LINUX_MODULE_NAME)"' -D__KBUILD_MODNAME=kmod_$(LINUX_MODULE_NAME) \
 		-DKBUILD_BASENAME='"$(subst -,_,$(basename $(notdir $<)))"' -DKBUILD_MODFILE='"$(LINUX_MODULE_NAME)"' -c $< -o $@
 	@echo "[CC] $< (Linux $(LINUX_UPSTREAM_TAG))"
 
@@ -77,7 +91,8 @@ $(LINUX_UPSTREAM_OUTPUT)/%.o: $(LINUX_UPSTREAM_SOURCE)/%.c $(LINUX_UPSTREAM_PREP
 # Shim and upstream objects become one relocatable object whose symbols cannot collide with the kernel's.
 $(LINUX_UPSTREAM_COMBINED): $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS) $(OBJS) \
                             $(addprefix $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/, isolate.sh linux.ld)
-	$(LD) -r -T $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/linux.ld -o $@.whole $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS)
+	$(LD) -r -T $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/linux.ld -o $@.whole $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS) \
+		$(LINUX_WIRELESS_OBJECTS)
 	bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/isolate.sh $@.whole $@ $(OBJS)
 	rm $@.whole
 

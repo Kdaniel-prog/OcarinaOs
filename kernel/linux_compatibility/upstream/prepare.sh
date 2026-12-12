@@ -52,8 +52,13 @@ wrap_generic_headers "$source_directory/arch/x86/include/uapi/asm" "$source_dire
 
 awk -f "$source_directory/arch/x86/tools/cpufeaturemasks.awk" "$source_directory/arch/x86/include/asm/cpufeatures.h" \
     "$output/.config" >"$generated_asm/cpufeaturemasks.h"
-bash "$source_directory/scripts/syscallhdr.sh" --emit-nr --abis common,64 \
-    "$source_directory/arch/x86/entry/syscalls/syscall_64.tbl" "$generated_uapi_asm/unistd_64.h"
+syscall_tables="$source_directory/arch/x86/entry/syscalls"
+bash "$source_directory/scripts/syscallhdr.sh" --emit-nr --abis common,64 "$syscall_tables/syscall_64.tbl" \
+    "$generated_uapi_asm/unistd_64.h"
+bash "$source_directory/scripts/syscallhdr.sh" --emit-nr --abis common,x32 --prefix x32_ "$syscall_tables/syscall_64.tbl" \
+    "$generated_asm/unistd_64_x32.h"
+bash "$source_directory/scripts/syscallhdr.sh" --emit-nr --abis i386 --prefix ia32_ "$syscall_tables/syscall_32.tbl" \
+    "$generated_asm/unistd_32_ia32.h"
 
 # include/generated/bounds.h: constants computed by compiling kernel/bounds.c, as Kbuild does.
 include_flags=(-I"$shim_include" -I"$source_directory/arch/x86/include" -I"$output/arch/x86/include/generated" -I"$source_directory/include"
