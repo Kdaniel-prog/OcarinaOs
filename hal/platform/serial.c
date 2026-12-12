@@ -35,3 +35,18 @@ void serial_puts(const char *s) {
         serial_putc(*s++);
     }
 }
+
+void serial_put_decimal(uint64_t value) {
+    char digits[20];
+    int length = 0;
+    do { digits[length++] = (char)('0' + value % 10); value /= 10; } while (value);
+    while (length) serial_putc(digits[--length]);
+}
+
+void serial_put_ip4(uint32_t address_network_order) {
+    const uint8_t *octets = (const uint8_t *)&address_network_order;
+    for (int octet_index = 0; octet_index < 4; octet_index++) {
+        if (octet_index) serial_putc('.');
+        serial_put_decimal(octets[octet_index]);
+    }
+}

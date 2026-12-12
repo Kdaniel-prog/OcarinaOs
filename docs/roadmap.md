@@ -1,0 +1,58 @@
+# Roadmap — Windows + Linux games, Windows 11-style desktop
+
+## Where we are (2026-12-12)
+- Boots via Limine (BIOS/UEFI). PMM/VMM/heap, scheduler, VFS (ramfs/devfs/procfs), e1000 + TCP/IP.
+- Personalities: Linux ELF (~200 syscall paths, glibc modules loaded), Windows PE64 (a few NT calls), Mach-O (test only).
+- Desktop: userspace compositor over `/dev/fb0` + AF_UNIX + `/dev/shm`. OOBE setup wizard runs as a client.
+- Network: e1000 + DHCP works (lease verified by `make test`). Shared PCI driver enumerates all functions.
+- Storage: ATA PIO only, no real on-disk filesystem. Full hardware matrix: [hardware.md](hardware.md).
+- Graphics: software rendering only (BGA / VirtIO-GPU 2D). No 3D.
+
+## Strategy: games
+Games need a huge amount of API surface: Win32, DirectX 9–12, Vulkan/OpenGL, audio, input, threads, a filesystem.
+Rewriting that natively would take decades. The realistic path is the one Steam Deck uses:
+
+```
+Windows game (.exe) → Wine/Proton (Win32 in userspace) → DXVK/VKD3D (DirectX → Vulkan) ─┐
+Linux game (ELF)    → glibc, SDL2, Vulkan/OpenGL loader ───────────────────────────────┤
+                                                                                       ▼
+                                                    Mesa (userspace GPU driver)
+                                                                                       ▼
+                         OcarinaOs Linux ABI: syscalls, /dev/dri DRM ioctls, evdev, ALSA, futex, epoll
+```
+
+So the **Linux personality is the foundation for both game types**. Every Linux syscall we add correctly unlocks
+existing userspace software (Wine, Mesa, SDL) with no porting.
+The native NT personality stays for small native Windows tools. It is not the path for games.
+
+Limits to be honest about:
+- Kernel-level anti-cheat games (Valorant, many competitive shooters) will not run. They don't run on Linux either.
+- Real-hardware 3D needs a native GPU driver (amdgpu/i915-class work: very large). The first 3D target is QEMU
+  VirtIO-GPU with Venus (Vulkan) / virgl, so games use the host GPU.
+
+## Phases
+**Rule (owner, 2026-12-12): no UI work until the hardware phases H1–H7 are done.**
+
+| # | Phase | Key work | Unlocks |
+|---|-------|----------|---------|
+| G0 | Hygiene | CLAUDE.md, docs/, skills, `.gitignore`, dead code removed, `make test`, shared PCI driver (`hal/bus/pci`) + port I/O (`hal/cpu/port_io.h`); remaining: last 12 warnings, abbreviated names | Clean base |
+| H1 | Platform | ACPI (RSDP, MADT, FADT, MCFG, HPET), Local APIC + IOAPIC instead of the 8259 PIC, LAPIC timer, MSI/MSI-X, PCIe ECAM, SMP (all cores), spinlocks, wait queues, `hlt` idle | Multicore, modern interrupts, low idle CPU |
+| H2 | USB + Bluetooth | xHCI, USB core (enumeration, hubs), HID keyboard/mouse/gamepad, USB mass storage, Bluetooth HCI over USB | Input on modern PCs |
+| H3 | Storage + audio | Block layer, AHCI, NVMe, virtio-blk; Intel HDA codec + DMA playback/recording | Real disks, sound |
+| H4 | Ethernet | One network-interface layer; virtio-net, RTL8139, e1000e (Intel 82574/I219), RTL8111/8168/8125, Intel I225/I226 | Internet on real PCs |
+| H5 | Linux ABI + filesystems | threads, futex, signals, epoll, eventfd, memfd, `SCM_RIGHTS`, full mmap; ext4, FAT32/exFAT, NTFS read | Unmodified Linux programs (needed by Mesa) |
+| H6 | 3D in QEMU | DRM/KMS ioctls, VirtIO-GPU 3D (virgl/Venus), Mesa | 3D using the host GPU |
+| H7 | Linux driver compatibility layer | LinuxKPI-style shim (like FreeBSD): AMD `amdgpu`, Intel `i915`/`xe`, NVIDIA open kernel modules; Wi-Fi `iwlwifi` (Intel), `rtw88/rtw89` (Realtek), `mt76` (MediaTek) through the same shim | Real GPUs and Wi-Fi |
+| U1 | Desktop shell | Userspace Wayland compositor, Rust UI toolkit, taskbar, Start, File Explorer, Settings (`docs/ui-design.md`) | Beautiful usable desktop |
+| U2 | Apps | Package manager (.deb), Store, first-boot essentials, Google Chrome | Web, apps |
+| U3 | Linux games | Steam, Vulkan through Mesa, ALSA/PipeWire | Linux games |
+| U4 | Windows games | Ocarina Game Layer: Wine + DXVK + VKD3D-Proton | Windows games |
+| U5 | Trust | Secure Boot, TPM measured boot, attestation API for anti-cheat vendors | Vendor anti-cheat support possible |
+
+QEMU can't test RTL8111/8125, Intel I219/I225, real Wi-Fi or real GPUs. Those drivers are written to the datasheets
+or Linux sources and verified on real hardware. See [hardware.md](hardware.md).
+
+## Resource targets (match Linux-class footprint)
+- Idle desktop: under 150 MB RAM, about 0% CPU (the compositor redraws only damaged regions and only on events).
+- Kernel image under 2 MB. No kernel thread wakes up periodically without a reason.
+- Shared libraries mapped once and shared between processes. Page cache memory can be reclaimed.

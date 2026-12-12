@@ -1,0 +1,19 @@
+# Build output
+*.o
+*.elf
+/iso/
+/ocarina.iso
+/disk.img
+/userspace/hello
+/userspace/mactest
+/userspace/wintest.exe
+/userspace/compositor/compositor
+/userspace/setup/setup
+/userspace/terminal/terminal
+
+# Logs
+*.log
+
+# Local Claude state
+/.claude/settings.local.json
+/.claude/worktrees/

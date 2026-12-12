@@ -1,3 +1,4 @@
+#include "bus/pci.h"
 #include <stdint.h>
 #include <stddef.h>
 #include "platform/serial.h"
@@ -220,6 +221,22 @@ static void post_splash_launch(void) {
     if (g_setup_addr) linux_exec(g_setup_addr, g_setup_size);
 }
 
+/* Network + Wayland service loop; runs as a normal thread so busy clients cannot starve it (see docs/architecture.md). */
+static void kernel_services_thread(void) {
+    for (;;) {
+        net_tick();
+        wayland_tick();
+        sched_yield();
+    }
+}
+
+static void kernel_thread_start(void (*entry)(void)) {
+    process_t *process = process_create(PERSONALITY_KERNEL);
+    if (!process) return;
+    thread_t *thread = thread_create(process, entry);
+    if (thread) sched_add_thread(thread);
+}
+
 /* ── Kernel entry point ─────────────────────────────────────────────────── */
 void kmain(void) {
     serial_init();
@@ -260,6 +277,7 @@ void kmain(void) {
     boot_splash_init();
     boot_splash_step(5, "Initializing display...");
 
+    pci_initialize();
     virtio_gpu_init();   /* no-op if no virtio-gpu device */
     boot_splash_step(10, "Detecting graphics adapter...");
 
@@ -377,17 +395,11 @@ void kmain(void) {
     boot_flow_set_post_splash(post_splash_launch);
 
     /* ── Boot splash thread ─────────────────────────────────────────── */
-    process_t *bp = process_create(PERSONALITY_KERNEL);
-    if (bp) {
-        thread_t *bt = thread_create(bp, boot_flow_run);
-        if (bt) sched_add_thread(bt);
-    }
+    kernel_thread_start(boot_flow_run);
+    kernel_thread_start(kernel_services_thread);
 
     __asm__ volatile ("sti");
-    sched_yield();
     for (;;) {
-        net_tick();
-        wayland_tick();
         sched_yield();
         __asm__ volatile ("hlt");
     }

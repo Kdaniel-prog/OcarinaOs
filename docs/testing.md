@@ -1,0 +1,27 @@
+# Testing
+
+**Run `make test` at the end of every task.** A task is not done until it prints `ALL TESTS PASSED`.
+The script is `tools/test/smoke_test.sh`. It takes about 2 minutes and leaves no files behind (it uses `mktemp` + `trap`).
+
+From Windows:
+```bash
+wsl.exe -e bash -c "cd /mnt/b/codes/OcarinaOs && make test"
+```
+
+## What it checks
+| Step | Check | Proves |
+|------|-------|--------|
+| 1. Build | `make clean && make && make iso` succeeds | everything compiles and links |
+| 1. Build | warning count ≤ `WARNING_LIMIT` | no new warnings, which often point to dead code |
+| 2. BIOS boot (QEMU `pc`, e1000) | `All subsystems ready` | kernel init |
+| | `Hello from Linux/Windows/macOS userspace!` | all three personalities run user programs |
+| | `[DHCP] IP=` | Ethernet driver + TCP/IP stack + scheduler fairness |
+| | `[comp] listening`, `[setup] framebuffer mapped` | userspace compositor + GUI client |
+| | no `[EXCEPTION]` / `PANIC` | no CPU fault |
+| 3. UEFI boot (QEMU `q35`, OVMF, virtio-vga) | `[VGPU] VirtIO-GPU ready.`, compositor started, no exception | UEFI path + GPU driver |
+| 4. Hardware boot (QEMU `q35`, 4 CPUs, xHCI + USB keyboard/mouse, NVMe, AHCI, virtio-blk, virtio-net, RTL8139, e1000e, Intel HDA) | boots, no exception, plus one line per driver | each driver finds and initializes its device. Every test disk starts with `OCARINA-TEST-DISK-<nvme\|sata\|virtio>`, so storage drivers can prove a real sector read |
+
+## Rules
+- Keep the suite **small**. Add a check only when a new subsystem reaches "works". Use one `expect_line` per milestone.
+- `WARNING_LIMIT` is a ratchet: when you fix warnings, lower it to the new count. Never raise it.
+- When a test fails, fix the code, not the test. Change a test only when a log message changed on purpose.

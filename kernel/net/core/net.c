@@ -49,7 +49,6 @@ void net_init(void){
 typedef struct { ip4_t ip; uint8_t mac[6]; int valid; } arp_entry_t;
 static arp_entry_t g_arp[ARP_TABLE_SIZE];
 
-static const uint8_t bcast_mac[6] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
 
 typedef struct __attribute__((packed)){
     uint16_t htype, ptype; uint8_t hlen, plen; uint16_t oper;
@@ -267,11 +266,9 @@ static void dhcp_rx(ip4_t src, uint16_t sport, const uint8_t *data, uint16_t len
         g_my_gw   = gw   ? gw   : QEMU_GW;
         if(!dns) dns=QEMU_DNS;
         g_dhcp_done = 1;
-        uint8_t *ip=(uint8_t*)&g_my_ip;
         serial_puts("[DHCP] IP=");
-        char s[4]; s[3]='.';
-        /* just print via serial */
-        serial_puts("OK\n");
+        serial_put_ip4(g_my_ip);
+        serial_puts("\n");
         arp_announce();
     }
 }
@@ -296,7 +293,6 @@ int dhcp_done(void){ return g_dhcp_done; }
 typedef struct { char name[64]; ip4_t ip; int valid; } dns_entry_t;
 static dns_entry_t g_dns_cache[DNS_CACHE_SIZE];
 static uint16_t g_dns_txid = 1;
-static char g_dns_pending[64];
 static ip4_t g_dns_result;
 static int g_dns_got;
 
@@ -369,7 +365,8 @@ int dns_resolve(const char *hostname, ip4_t *out){
             /* Cache it */
             for(int i=0;i<DNS_CACHE_SIZE;i++) if(!g_dns_cache[i].valid){
                 int hl=str_len(hostname); if(hl>63)hl=63;
-                for(int j=0;j<hl;j++) g_dns_cache[i].name[j]=hostname[j]; g_dns_cache[i].name[hl]=0;
+                for(int j=0;j<hl;j++) g_dns_cache[i].name[j]=hostname[j];
+                g_dns_cache[i].name[hl]=0;
                 g_dns_cache[i].ip=g_dns_result; g_dns_cache[i].valid=1; break;
             }
             return 0;

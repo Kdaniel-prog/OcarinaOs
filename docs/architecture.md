@@ -1,0 +1,90 @@
+# OcarinaOs architecture
+
+OcarinaOs is its **own operating system with its own kernel**. It is not a Linux distribution.
+It runs Linux and Windows software by **speaking their interfaces (ABIs)**, the way WSL1 ran Linux programs on the NT
+kernel and FreeBSD's Linuxulator runs them on the FreeBSD kernel.
+Guiding principle: **implement interfaces exactly, then reuse existing software unmodified.**
+Every correct Linux syscall or Wayland message unlocks thousands of existing programs with zero porting.
+
+```
+┌───────────────────────────────────────────── User space ─────────────────────────────────────────────┐
+│  Ocarina Shell (Windows 11-style desktop): taskbar · Start · File Explorer · Settings · Store · Task Mgr │
+│  Ocarina UI toolkit (own widgets + design system, see ui-design.md)                                   │
+│                                                                                                       │
+│  Linux apps & games          Windows apps & games              Native Windows tools                   │
+│  (Chrome, Steam, SDL games)  (.exe → Ocarina Game Layer:       (small PE64 programs,                  │
+│        │                      Wine + DXVK + VKD3D-Proton)       NT personality)                       │
+│        ▼                              ▼                                │                              │
+│  Linux runtime: unmodified glibc + Debian-compatible libraries in /usr │                              │
+│  Mesa (Vulkan/OpenGL) · PipeWire/ALSA libs · fontconfig · OpenSSL     │                              │
+│                                                                        │                              │
+│  Ocarina Compositor: real Wayland protocol server (xdg-shell, wl_shm, linux-dmabuf, wl_seat)          │
+│  Ocarina Package Manager: .deb packages (Debian repos) + first-boot essentials (Chrome, Steam)        │
+└────────────────────────────────┬───────────────────────────────────────┬──────────────────────────────┘
+                     Linux syscall ABI (primary)                NT syscall ABI      Mach/BSD ABI (low priority)
+┌────────────────────────────────┴───────────────── Kernel ──────────────┴──────────────────────────────┐
+│  Personalities: linux/ (ELF, syscalls, signals, /proc, /sys)   windows/ (PE, NT calls)   macos/       │
+│  Core: scheduler (SMP, wait queues) · memory (demand paging, page cache, shared libs) · VFS           │
+│        (ext4, FAT32/exFAT, NTFS read, ramfs, devfs, procfs, sysfs) · IPC (AF_UNIX, pipes, shm, futex) │
+│  Network: virtio-net/e1000 → Ethernet/ARP → IPv4/IPv6 → TCP/UDP → DHCP/DNS → Linux socket ABI         │
+│  Device interfaces (Linux-compatible): /dev/dri/card0 (DRM/KMS) · /dev/input/event* · /dev/snd/*      │
+├───────────────────────────────────────── HAL ────────────────────────────────────────────────────────┤
+│  x86_64 (GDT/IDT/APIC/SMP) · VirtIO (gpu 3D, net, blk, snd) · AHCI/NVMe · xHCI/USB HID · PCI · ACPI   │
+│  Later: Linux GPU driver compatibility shim (like FreeBSD LinuxKPI) for real AMD/Intel GPUs           │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+## Layer rules (where code goes)
+| Rule | Why |
+|------|-----|
+| The kernel does no drawing and has no GUI. It exposes devices only. | Crash isolation and low kernel footprint |
+| GUI, shell and apps are userspace processes. | Same as every modern OS |
+| The compositor speaks the **real Wayland protocol**. The old custom `userspace/compositor/proto.h` protocol and the in-kernel `kernel/wayland/` server are migration leftovers: move the Wayland server into the userspace compositor, then delete both. | Chrome (Ozone/Wayland), Firefox, GTK, Qt, SDL2 and Wine's `winewayland.drv` all work with no porting |
+| Device interfaces copy Linux (DRM ioctls, evdev structs, ALSA). | Mesa, libinput and SDL run unmodified |
+| Networking is in the kernel up to sockets. TLS and HTTP live in userspace libraries. | Same split as Linux. Browsers bring their own TLS |
+| Windows games go through Wine/Proton on the Linux ABI, not through a native Win32 rewrite. | ReactOS shows that a native rewrite takes decades |
+| Bundle only freely redistributable software. Chrome and Steam are **downloaded from their vendors** on first boot by the package manager. | Licensing |
+
+## Key subsystems
+### Ocarina Game Layer (our "Proton")
+Wine runs Windows programs natively. It is not an emulator and not a virtual machine: it translates Win32 calls into
+POSIX/Linux calls. Valve's Proton = Wine + DXVK (D3D9/10/11 → Vulkan) + VKD3D-Proton (D3D12 → Vulkan).
+OcarinaOs ships the same stack as a system component. Double-clicking an `.exe` starts it in a per-app Wine prefix.
+Once Steam for Linux runs, Steam brings its own Proton for Steam games automatically.
+
+### Networking
+The stack is already there: e1000, DHCP, DNS, TCP, `AF_INET` stream sockets.
+Polling runs in `kernel_services_thread` (`kernel/core/main.c`), a normal round-robin thread. It used to run in the idle
+context and starved whenever a userspace client was busy. Phase H1/H4 replaces the polling with MSI interrupts + wait queues.
+Still needed: UDP, non-blocking sockets + `epoll`, `setsockopt`/`getsockopt`, virtio-net, IPv6, `/etc/resolv.conf`.
+Then a network indicator and Wi-Fi/Ethernet settings in the shell.
+
+### Package manager and first-boot essentials
+It installs `.deb` packages from Debian repositories (an `ar` + `tar` archive with dependency metadata) into `/usr`.
+The OOBE wizard offers essentials: Google Chrome (the official `.deb` from Google), Steam, a media player and an office suite.
+The Store app in the shell is a graphical front end for it.
+
+### Chrome bring-up checklist (the Linux ABI test target)
+`clone`/threads, `futex`, `epoll`, `eventfd`, `memfd_create`, `mmap(MAP_SHARED)` on memfd, `/dev/shm`, `socketpair`,
+`sendmsg` with `SCM_RIGHTS` (fd passing), `/proc/self/*`, fontconfig, Wayland compositor, software GL (SwiftShader).
+Phase 1 runs it with `--no-sandbox`. Later we implement seccomp-bpf + user namespaces for the real sandbox.
+
+### Anti-cheat (FACEIT, Vanguard, EAC, BattlEye)
+Two kinds exist:
+- **User-mode anti-cheat with Linux support** (Easy Anti-Cheat, BattlEye). The vendor ships a native Linux library, and
+  each game developer turns on Proton support. These games work through our Linux ABI, the same way they work on the Steam Deck.
+- **Kernel-driver anti-cheat** (FACEIT AC, Riot Vanguard, some others). These are Windows kernel drivers. They check
+  that they run on a genuine, unmodified Windows kernel with Secure Boot and TPM, and they don't support Linux or Wine.
+  Faking a Windows kernel to fool them counts as anti-cheat evasion. It would get accounts banned, and we won't build it.
+  The only legitimate path is official vendor support. To make that possible, OcarinaOs provides an
+  **anti-cheat-friendly platform**:
+  - Secure Boot with a signed kernel;
+  - TPM 2.0 measured boot and remote attestation;
+  - signed kernel modules only;
+  - a documented integrity API that a vendor can build an OcarinaOs client on.
+  Until a vendor supports OcarinaOs, these games run only on Windows (dual boot).
+
+## Resource principles (Linux-class footprint)
+- Idle means no work: block on wait queues, `hlt` when idle, the compositor redraws only damaged regions and only on events.
+- Memory: demand paging, copy-on-write `fork`, shared libraries mapped once, reclaimable page cache.
+- Small kernel: drivers load only for hardware that is present.

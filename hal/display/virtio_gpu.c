@@ -20,6 +20,8 @@
 #include "virtio_gpu.h"
 #include "fb.h"
 #include "platform/serial.h"
+#include "cpu/port_io.h"
+#include "bus/pci.h"
 #include "../kernel/mm/pmm.h"
 #include "../kernel/mm/vmm.h"
 #include <stdint.h>
@@ -129,30 +131,9 @@ typedef struct __attribute__((packed)) {
     uint32_t resource_id,hot_x,hot_y,padding;
 } vgpu_cursor_cmd_t;
 
-/* ── Port I/O ────────────────────────────────────────────────────────────── */
-static inline void     _outb(uint16_t p,uint8_t  v){__asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p));}
-static inline void     _outw(uint16_t p,uint16_t v){__asm__ volatile("outw %0,%1"::"a"(v),"Nd"(p));}
-static inline void     _outl(uint16_t p,uint32_t v){__asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p));}
-static inline uint16_t _inw (uint16_t p){uint16_t v;__asm__ volatile("inw %1,%0":"=a"(v):"Nd"(p));return v;}
-static inline uint32_t _inl (uint16_t p){uint32_t v;__asm__ volatile("inl %1,%0":"=a"(v):"Nd"(p));return v;}
+#define VIRTIO_PCI_VENDOR     0x1AF4
+#define VIRTIO_GPU_PCI_DEVICE 0x1050
 #define MFB __asm__ volatile("mfence":::"memory")
-
-/* ── PCI ─────────────────────────────────────────────────────────────────── */
-#define PCI_CFG_ADDR 0xCF8
-#define PCI_CFG_DATA 0xCFC
-
-static uint32_t pci_read32(uint8_t bus,uint8_t dev,uint8_t fn,uint8_t off){
-    _outl(PCI_CFG_ADDR,0x80000000u|((uint32_t)bus<<16)|((uint32_t)dev<<11)|((uint32_t)fn<<8)|(off&0xFC));
-    return _inl(PCI_CFG_DATA);
-}
-static uint8_t pci_read8(uint8_t bus,uint8_t dev,uint8_t fn,uint8_t off){
-    uint32_t v=pci_read32(bus,dev,fn,(uint8_t)(off&0xFC));
-    return (uint8_t)(v>>((off&3)*8));
-}
-static void pci_write32(uint8_t bus,uint8_t dev,uint8_t fn,uint8_t off,uint32_t v){
-    _outl(PCI_CFG_ADDR,0x80000000u|((uint32_t)bus<<16)|((uint32_t)dev<<11)|((uint32_t)fn<<8)|(off&0xFC));
-    _outl(PCI_CFG_DATA,v);
-}
 
 static void print_hex32(uint32_t v){
     char buf[9]; buf[8]=0;
@@ -207,17 +188,17 @@ static inline uint8_t  cfg_r8 (uint32_t off){MFB;return g_common_cfg[off];}
 static inline uint16_t cfg_r16(uint32_t off){MFB;return *(volatile uint16_t*)(g_common_cfg+off);}
 
 /* Legacy register accessors */
-static inline void     leg_w8 (uint32_t off,uint8_t  v){_outb((uint16_t)(g_iobase+off),v);}
-static inline void     leg_w16(uint32_t off,uint16_t v){_outw((uint16_t)(g_iobase+off),v);}
-static inline void     leg_w32(uint32_t off,uint32_t v){_outl((uint16_t)(g_iobase+off),v);}
-static inline uint16_t leg_r16(uint32_t off){return _inw((uint16_t)(g_iobase+off));}
+static inline void     leg_w8 (uint32_t off,uint8_t  v){port_write8((uint16_t)(g_iobase+off),v);}
+static inline void     leg_w16(uint32_t off,uint16_t v){port_write16((uint16_t)(g_iobase+off),v);}
+static inline void     leg_w32(uint32_t off,uint32_t v){port_write32((uint16_t)(g_iobase+off),v);}
+static inline uint16_t leg_r16(uint32_t off){return port_read16((uint16_t)(g_iobase+off));}
 
 /* ── PCI capability walk ─────────────────────────────────────────────────── */
-static int walk_caps(uint8_t bus, uint8_t dev) {
-    uint32_t sts = pci_read32(bus,dev,0,0x04);
+static int walk_caps(const pci_device_t *device) {
+    uint32_t sts = pci_configuration_read32(device,0x04);
     if (!((sts>>16)&0x10)) return 0;
 
-    uint8_t cap_ptr = pci_read8(bus,dev,0,0x34) & 0xFC;
+    uint8_t cap_ptr = pci_configuration_read8(device,0x34) & 0xFC;
     int found_common=0, found_notify=0;
     serial_puts("[VGPU] cap_ptr=0x");
     { char b[3]; uint8_t v=cap_ptr;
@@ -226,7 +207,7 @@ static int walk_caps(uint8_t bus, uint8_t dev) {
     serial_puts("\n");
 
     while (cap_ptr >= 0x40) {
-        uint32_t dw0 = pci_read32(bus,dev,0,cap_ptr);
+        uint32_t dw0 = pci_configuration_read32(device,cap_ptr);
         uint8_t  cap_id   = (uint8_t)(dw0 & 0xFF);
         uint8_t  cap_next = (uint8_t)((dw0>>8)&0xFF);
         uint8_t  cfg_type = (uint8_t)((dw0>>24)&0xFF);
@@ -239,9 +220,9 @@ static int walk_caps(uint8_t bus, uint8_t dev) {
         { char b[3]; b[0]="0123456789abcdef"[cfg_type>>4]; b[1]="0123456789abcdef"[cfg_type&0xF]; b[2]=0; serial_puts(b); }
         serial_puts("\n");
         if (cap_id == 0x09) {
-            uint32_t dw1    = pci_read32(bus,dev,0,(uint8_t)(cap_ptr+4));
+            uint32_t dw1    = pci_configuration_read32(device,(uint8_t)(cap_ptr+4));
             uint8_t  bar    = (uint8_t)(dw1 & 0xFF);
-            uint32_t offset = pci_read32(bus,dev,0,(uint8_t)(cap_ptr+8));
+            uint32_t offset = pci_configuration_read32(device,(uint8_t)(cap_ptr+8));
 
             serial_puts("[VGPU]  -> bar=");
             { char c[2]; c[0]='0'+bar; c[1]=0; serial_puts(c); }
@@ -261,7 +242,7 @@ static int walk_caps(uint8_t bus, uint8_t dev) {
                 }
                 if (cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG && !found_notify) {
                     g_notify_base = base;
-                    g_notify_mul = pci_read32(bus,dev,0,(uint8_t)(cap_ptr+16));
+                    g_notify_mul = pci_configuration_read32(device,(uint8_t)(cap_ptr+16));
                     found_notify = 1;
                     serial_puts("[VGPU] notify_cfg at bar");
                     { char c[2]; c[0]='0'+bar; c[1]=0; serial_puts(c); }
@@ -282,20 +263,20 @@ static uint64_t mmio_map(uint64_t phys, uint64_t size) {
     return vmm_map_mmio(phys, size);
 }
 
-static void map_bars(uint8_t bus, uint8_t dev) {
+static void map_bars(const pci_device_t *device) {
     for (int i=0;i<6;i++){
-        uint32_t v=pci_read32(bus,dev,0,(uint8_t)(0x10+i*4));
+        uint32_t v=pci_configuration_read32(device,(uint8_t)(0x10+i*4));
         serial_puts("[VGPU] raw"); { char c[2]; c[0]='0'+i; c[1]=0; serial_puts(c); }
         serial_puts("=0x"); print_hex32(v); serial_puts("\n");
     }
     int bi=0;
     while(bi<6){
-        uint32_t lo=pci_read32(bus,dev,0,(uint8_t)(0x10+bi*4));
+        uint32_t lo=pci_configuration_read32(device,(uint8_t)(0x10+bi*4));
         if(lo&1){bi++;continue;}
         int is64=(((lo>>1)&3)==2);
         uint64_t phys;
         if(is64&&bi<5){
-            uint32_t hi=pci_read32(bus,dev,0,(uint8_t)(0x10+(bi+1)*4));
+            uint32_t hi=pci_configuration_read32(device,(uint8_t)(0x10+(bi+1)*4));
             phys=(lo&0xFFFFFFF0u)|((uint64_t)hi<<32);
         } else {
             phys=lo&0xFFFFFFF0u;
@@ -431,27 +412,17 @@ static int cursor_send(const void *cmd,uint32_t cmd_len) {
 
 /* ── Public: init ────────────────────────────────────────────────────────── */
 int virtio_gpu_init(void) {
+    if (!fb_get_base()) { serial_puts("[VGPU] No firmware framebuffer to attach.\n"); return 0; }
     g_width  = (int)fb_get_width();
     g_height = (int)fb_get_height();
     g_fb_phys = virt_to_phys(fb_get_base());
 
-    uint8_t found_bus=0, found_dev=0;
-    int found=0;
-    for(uint32_t bus=0;bus<8&&!found;bus++) {
-        for(uint32_t dev=0;dev<32&&!found;dev++) {
-            uint32_t id=pci_read32((uint8_t)bus,(uint8_t)dev,0,0);
-            if((id&0xFFFF)!=0x1AF4) continue;
-            if(((id>>16)&0xFFFF)!=0x1050) continue;
-            found_bus=(uint8_t)bus; found_dev=(uint8_t)dev; found=1;
-        }
-    }
-    if(!found){serial_puts("[VGPU] Not found.\n");return 0;}
+    const pci_device_t *device = pci_find_next_by_ids(VIRTIO_PCI_VENDOR, VIRTIO_GPU_PCI_DEVICE, NULL);
+    if(!device){serial_puts("[VGPU] Not found.\n");return 0;}
+    pci_enable(device, PCI_COMMAND_IO_SPACE | PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
 
-    uint32_t cmd=pci_read32(found_bus,found_dev,0,4);
-    pci_write32(found_bus,found_dev,0,4,cmd|0x7);
-
-    map_bars(found_bus,found_dev);
-    if(walk_caps(found_bus,found_dev)) {
+    map_bars(device);
+    if(walk_caps(device)) {
         g_modern=1;
         serial_puts("[VGPU] Modern transport.\n");
 
@@ -471,7 +442,7 @@ int virtio_gpu_init(void) {
         serial_puts("[VGPU] Modern init OK.\n");
     } else {
         for(int bi=0;bi<6;bi++) {
-            uint32_t bar=pci_read32(found_bus,found_dev,0,(uint8_t)(0x10+bi*4));
+            uint32_t bar=pci_configuration_read32(device,(uint8_t)(0x10+bi*4));
             if((bar&1)&&(bar&~0x3u)){
                 g_iobase=(uint16_t)(bar&~0x3u); g_modern=0;
                 serial_puts("[VGPU] Legacy I/O at 0x");

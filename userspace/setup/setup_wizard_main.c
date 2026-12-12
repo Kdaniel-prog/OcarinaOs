@@ -505,7 +505,7 @@ static void draw_popup_wifi(void)
     int py = g_layout.window_height - g_layout.taskbar_height - ph - 8;
 
     draw_popup_panel(px, py, pw, ph);
-    draw_popup_title(px, py, "WiFi Networks");
+    draw_popup_title(px, py, pw, "WiFi Networks");
 
     static const char *k_nets[3]  = { "HomeNetwork", "PublicWifi",  "Neighbor5G" };
     static const int   k_sigs[3]  = { 4, 3, 2 };
@@ -542,7 +542,7 @@ static void draw_popup_lan(void)
     int py = g_layout.window_height - g_layout.taskbar_height - ph - 8;
 
     draw_popup_panel(px, py, pw, ph);
-    draw_popup_title(px, py, "Wired");
+    draw_popup_title(px, py, pw, "Wired");
 
     int ly = py + 44;
     /* Status */
@@ -588,7 +588,7 @@ static void draw_popup_sound(void)
     int py = g_layout.window_height - g_layout.taskbar_height - ph - 8;
 
     draw_popup_panel(px, py, pw, ph);
-    draw_popup_title(px, py, "Sound");
+    draw_popup_title(px, py, pw, "Sound");
 
     int ly = py + 44;
     int sx = px + 14;
@@ -641,7 +641,7 @@ static void draw_popup_keyboard(void)
     int py = g_layout.window_height - g_layout.taskbar_height - ph - 8;
 
     draw_popup_panel(px, py, pw, ph);
-    draw_popup_title(px, py, "Input");
+    draw_popup_title(px, py, pw, "Input");
 
     static const char *k_codes[4] = { "ENG", "HUN", "DEU", "FRA" };
     int bx = px + 14;

@@ -11,7 +11,7 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra \
            -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel \
-           -Ikernel -Ihal -Ihal/cpu -Ihal/display -Ihal/input -Ihal/audio -Ihal/net -Ihal/storage -Ihal/platform \
+           -Ikernel -Ihal -Ihal/bus -Ihal/cpu -Ihal/display -Ihal/input -Ihal/audio -Ihal/net -Ihal/storage -Ihal/platform \
            -Iinclude -Ihal/image -Ikernel/net -Ikernel/net/core -Ikernel/net/tcp -Ikernel/net/socket -Ikernel/wayland
 
 LD      := x86_64-linux-gnu-ld
@@ -27,6 +27,7 @@ C_SRCS  := kernel/core/main.c \
             hal/display/fb.c \
             hal/display/gfx.c \
             hal/display/bga.c \
+            hal/bus/pci.c \
             hal/display/virtio_gpu.c \
             hal/display/psf.c \
             hal/display/font_atlas.c \
@@ -141,7 +142,7 @@ TERM_OBJS := userspace/terminal/start.o \
              userspace/terminal/terminal.o
 TERM_ELF  := userspace/terminal/terminal
 
-.PHONY: all clean iso run run-uefi userspace disk
+.PHONY: all clean iso run run-uefi userspace disk test
 
 all: $(KERNEL) userspace
 
@@ -288,7 +289,7 @@ run: iso $(DISK_IMG)
 
 # UEFI boot with VirtIO-GPU — GPU-backed compositing.
 # Requires: OVMF firmware installed (apt install ovmf / brew install qemu).
-# Limine discovers the virtio-gpu display through the UEFI GOP protocol.
+# virtio-vga gives OVMF a GOP framebuffer (bare virtio-gpu-pci does not); see docs/hardware.md.
 # The VirtIO-GPU driver in virtio_gpu.c handles TRANSFER + FLUSH each frame.
 run-uefi: iso $(DISK_IMG)
 	qemu-system-x86_64 \
@@ -297,11 +298,14 @@ run-uefi: iso $(DISK_IMG)
 		-cdrom $(ISO) \
 		-drive file=$(DISK_IMG),format=raw,if=ide,index=0 \
 		-m 256M \
-		-vga none \
-		-device virtio-gpu-pci \
+		-vga virtio \
 		-serial stdio \
 		-no-reboot \
 		-no-shutdown
+
+# Smoke tests: clean build + BIOS boot + UEFI boot (see docs/testing.md).
+test:
+	bash tools/test/smoke_test.sh
 
 clean:
 	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO) \

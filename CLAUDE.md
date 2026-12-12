@@ -1,0 +1,67 @@
+# OcarinaOs — instructions for Claude
+
+## Goal
+A modern x86_64 OS that runs **Windows games and Linux games**, with a **Windows 11-style desktop**
+(centered taskbar, Start menu, File Explorer, icons, snap windows, dark theme).
+macOS (Mach-O) support exists but is low priority.
+It must stay **light on RAM and CPU, the way Linux is**.
+
+Architecture: [docs/architecture.md](docs/architecture.md) (load the **`os-architecture` skill** before designing anything). UI: [docs/ui-design.md](docs/ui-design.md). Phases: [docs/roadmap.md](docs/roadmap.md). Language choice: [docs/research/language-choice.md](docs/research/language-choice.md).
+
+## Hard rules (owner, 2026-12-12)
+**Order: hardware first. No UI work until roadmap phases H1–H7 are done.**
+Load the **`clean-code` skill** before writing or reviewing code, and run its finish checklist before closing a task.
+0. **No abbreviated names.** Use `buffer`, not `buf`. Use `keyboard_initialize`, not `init_kbd`. The only exceptions are
+   hardware/spec acronyms (GDT, IRQ, PCI…) and external ABI names (`sys_mmap`, `NtCreateFile`). See the skill for the full list.
+1. **No dead code.** Every function, variable, macro, file and asset must be used. If something is unused, delete it
+   (git keeps the history). Treat `-Wunused-*` warnings as bugs.
+2. **Comments:** at most a one-line comment in code. Put longer explanations in `docs/` and link to them from the code
+   if needed (`/* see docs/vfs.md */`).
+3. **Review `docs/` after every task**: update every doc the change touches, and remove docs that are out of date.
+4. **Leave no garbage:** delete temp files, logs, screenshots, test images and scratch scripts before finishing.
+   Use the session scratchpad for temporary files.
+5. **Resource budget:** no busy-wait or spin-poll loops in the kernel or the compositor (block on wait queues, `hlt` when idle).
+   Allocate lazily, share pages, keep static buffers small. Think about idle RAM and idle CPU use for every feature.
+6. Everything in English: code, comments, kernel messages, docs, README. (The owner chats in Hungarian.)
+7. Git commits: the owner's identity only, no `Co-Authored-By` or "Generated with" lines (see the `git-commits` skill).
+
+## Build & test (WSL2 Ubuntu, from Windows via `wsl.exe`)
+**`make test` must print `ALL TESTS PASSED` at the end of every task** ([docs/testing.md](docs/testing.md)).
+```bash
+wsl.exe -e bash -c "cd /mnt/b/codes/OcarinaOs && make test"   # build + BIOS boot + UEFI boot checks
+wsl.exe -e bash -c "cd /mnt/b/codes/OcarinaOs && make && make iso"
+# headless smoke test (serial only)
+wsl.exe -e bash -c "cd /mnt/b/codes/OcarinaOs && timeout 25 qemu-system-x86_64 -cdrom ocarina.iso -m 512M -serial stdio -display none -no-reboot"
+make run        # BIOS + BGA, QEMU window
+make run-uefi   # UEFI + virtio-vga (needs ovmf)
+```
+Toolchain: `x86_64-linux-gnu-gcc`, `x86_64-linux-gnu-ld`, `nasm -f elf64`, `xorriso`, `qemu-system-x86_64`.
+Skills: `/build`, `/test`, `/run`, `/status`, plus `clean-code` and `os-architecture` (loaded automatically by context).
+
+A good boot prints `Hello from Linux/Windows/macOS userspace!`, then `[comp] listening on /run/ocarina/compositor.sock`
+and `[setup] framebuffer mapped, entering render loop`.
+
+## Layout
+| Path | What |
+|------|------|
+| `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules) |
+| `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input, storage (ATA PIO), net (e1000), image decoders. Support matrix: [docs/hardware.md](docs/hardware.md) |
+| `kernel/core/main.c` | `kmain` init sequence |
+| `kernel/mm`, `kernel/sched` | PMM/VMM/heap, round-robin scheduler |
+| `kernel/linux` | ELF loader + Linux syscalls (`syscalls.c`), fd table, pipes, AF_UNIX |
+| `kernel/windows` | PE64 loader + NT syscalls, handles |
+| `kernel/macos` | Mach-O loader + BSD/Mach traps |
+| `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs |
+| `kernel/net` | e1000 driver glue, TCP/IP, DHCP, DNS |
+| `kernel/wayland` | in-kernel Wayland server: migration leftover, move it to the userspace compositor (U1) and then delete it |
+| `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `libc/syscall.h` |
+| `tools/` | host tools (bakefont, limine binaries), `test/smoke_test.sh` |
+
+GUI architecture: the kernel only exposes devices (`/dev/fb0`, evdev, shm, AF_UNIX). All drawing happens in userspace
+(compositor + client apps over `/run/ocarina/compositor.sock`). Never add new GUI code to the kernel.
+
+## Known pitfalls
+- PTE address mask must be `& 0x000FFFFFFFFFF000ULL` (NX bit is not part of the address).
+- Set EFER.NXE before any NX mapping. First ring-3 entry uses IRETQ, not SYSRETQ.
+- GS base: `MSR_GS_BASE=&per_cpu_data`, `MSR_KERNEL_GS_BASE=0`, `swapgs` on entry/exit.
+- Kernel CFLAGS disable SSE/MMX/red zone and use `-mcmodel=kernel`. Any Rust or other code linked in must match.

@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OcarinaOs desktop mockup</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=block" rel="stylesheet">
+<style>
+:root {
+  --surface-mica: rgba(32, 32, 32, 0.86);
+  --surface-acrylic: rgba(38, 38, 42, 0.72);
+  --surface-card: rgba(255, 255, 255, 0.05);
+  --surface-card-hover: rgba(255, 255, 255, 0.08);
+  --stroke-subtle: rgba(255, 255, 255, 0.08);
+  --text-primary: #ffffff;
+  --text-secondary: #c5c5c5;
+  --text-tertiary: #8f8f8f;
+  --accent: #4cc2ff;
+  --radius-window: 8px;
+  --radius-control: 4px;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1920px; height: 1080px; overflow: hidden; }
+body {
+  font-family: Inter, sans-serif; font-size: 14px; color: var(--text-primary);
+  -webkit-font-smoothing: antialiased; position: relative;
+}
+
+/* Wallpaper: OcarinaOs "Aurora Tide" */
+.wallpaper {
+  position: absolute; inset: 0;
+  background:
+    radial-gradient(1200px 700px at 78% 18%, rgba(76, 194, 255, 0.55), transparent 60%),
+    radial-gradient(900px 600px at 18% 85%, rgba(140, 82, 255, 0.55), transparent 60%),
+    radial-gradient(700px 500px at 55% 65%, rgba(0, 200, 170, 0.35), transparent 65%),
+    linear-gradient(160deg, #07111f 0%, #0b1a33 45%, #120a2a 100%);
+}
+.wallpaper svg { position: absolute; inset: 0; }
+
+/* Desktop icons */
+.desktop-icons { position: absolute; top: 18px; left: 14px; display: flex; flex-direction: column; gap: 14px; }
+.desktop-icon { width: 84px; display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 12px;
+  text-shadow: 0 1px 3px rgba(0,0,0,0.8); text-align: center; }
+.desktop-icon svg { width: 44px; height: 44px; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.4)); }
+
+/* Windows */
+.window {
+  position: absolute; border-radius: var(--radius-window); overflow: hidden;
+  background: var(--surface-mica); backdrop-filter: blur(60px) saturate(1.4);
+  border: 1px solid var(--stroke-subtle);
+  box-shadow: 0 32px 64px rgba(0,0,0,0.45), 0 2px 21px rgba(0,0,0,0.3);
+}
+.window.inactive { box-shadow: 0 16px 32px rgba(0,0,0,0.35); }
+.window-controls { display: flex; margin-left: auto; height: 100%; }
+.window-controls span { width: 46px; display: flex; align-items: center; justify-content: center; color: var(--text-secondary); }
+.window-controls span.close-hover { background: #c42b1c; color: #fff; }
+.window-controls svg { width: 10px; height: 10px; }
+
+/* File Explorer */
+.explorer { left: 128px; top: 72px; width: 1120px; height: 720px; display: flex; flex-direction: column; }
+.tabbar { height: 42px; display: flex; align-items: flex-end; padding-left: 8px; }
+.tab { height: 34px; padding: 0 12px; display: flex; align-items: center; gap: 8px; font-size: 12px;
+  border-radius: 8px 8px 0 0; min-width: 200px; color: var(--text-secondary); }
+.tab.active { background: rgba(255,255,255,0.06); color: var(--text-primary); }
+.tab .tab-close { margin-left: auto; color: var(--text-tertiary); font-size: 11px; }
+.tab svg { width: 16px; height: 16px; }
+.tab-new { padding: 0 12px; height: 34px; display: flex; align-items: center; color: var(--text-secondary); font-size: 18px; }
+.addressbar { height: 48px; display: flex; align-items: center; gap: 6px; padding: 0 10px; background: rgba(255,255,255,0.06); }
+.nav-button { width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; color: var(--text-secondary); border-radius: var(--radius-control); }
+.nav-button svg { width: 16px; height: 16px; }
+.breadcrumb { flex: 1; height: 32px; display: flex; align-items: center; gap: 10px; padding: 0 12px;
+  background: rgba(255,255,255,0.05); border: 1px solid var(--stroke-subtle); border-radius: var(--radius-control); font-size: 13px; }
+.breadcrumb .separator { color: var(--text-tertiary); }
+.search { width: 260px; height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 12px; color: var(--text-tertiary);
+  background: rgba(255,255,255,0.05); border: 1px solid var(--stroke-subtle); border-radius: var(--radius-control); font-size: 13px; }
+.search svg { width: 14px; height: 14px; }
+.commandbar { height: 48px; display: flex; align-items: center; gap: 4px; padding: 0 12px; background: rgba(255,255,255,0.06);
+  border-bottom: 1px solid var(--stroke-subtle); font-size: 13px; }
+.command { height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 10px; border-radius: var(--radius-control); color: var(--text-primary); }
+.command svg { width: 16px; height: 16px; color: var(--text-secondary); }
+.command.primary { background: var(--surface-card-hover); }
+.command-divider { width: 1px; height: 24px; background: var(--stroke-subtle); margin: 0 6px; }
+.explorer-body { flex: 1; display: flex; min-height: 0; }
+.navigation-pane { width: 230px; padding: 8px 6px; border-right: 1px solid var(--stroke-subtle); font-size: 13px; }
+.navigation-item { height: 32px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border-radius: var(--radius-control); }
+.navigation-item svg { width: 18px; height: 18px; flex: none; }
+.navigation-item.selected { background: var(--surface-card-hover); position: relative; }
+.navigation-item.selected::before { content: ""; position: absolute; left: 0; top: 9px; width: 3px; height: 14px; border-radius: 2px; background: var(--accent); }
+.navigation-divider { height: 1px; background: var(--stroke-subtle); margin: 8px 10px; }
+.drive-meter { margin-left: auto; width: 46px; height: 4px; border-radius: 2px; background: rgba(255,255,255,0.12); overflow: hidden; }
+.drive-meter i { display: block; height: 100%; background: var(--accent); }
+.content { flex: 1; padding: 18px 24px; overflow: hidden; }
+.section-title { font-size: 14px; font-weight: 600; margin: 4px 0 12px; display: flex; align-items: center; gap: 8px; }
+.section-title small { color: var(--text-tertiary); font-weight: 400; font-size: 12px; }
+.folder-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 26px; }
+.folder-card { height: 74px; display: flex; align-items: center; gap: 14px; padding: 0 16px; border-radius: 6px;
+  background: var(--surface-card); border: 1px solid rgba(255,255,255,0.04); }
+.folder-card svg { width: 40px; height: 40px; flex: none; }
+.folder-card b { font-weight: 500; display: block; }
+.folder-card small { color: var(--text-tertiary); font-size: 12px; }
+.file-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.file-table th { text-align: left; font-weight: 400; color: var(--text-secondary); font-size: 12px; padding: 6px 10px; border-bottom: 1px solid var(--stroke-subtle); }
+.file-table td { padding: 0 10px; height: 38px; }
+.file-table tr.selected td { background: rgba(76,194,255,0.14); }
+.file-table tr.selected td:first-child { border-radius: 4px 0 0 4px; }
+.file-table tr.selected td:last-child { border-radius: 0 4px 4px 0; }
+.file-name { display: flex; align-items: center; gap: 10px; }
+.file-name svg { width: 20px; height: 20px; }
+.muted { color: var(--text-secondary); }
+.personality { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 2px 8px; border-radius: 10px; }
+.personality.linux { background: rgba(255, 196, 0, 0.14); color: #ffd666; }
+.personality.windows { background: rgba(76, 194, 255, 0.14); color: #7fd4ff; }
+.personality.native { background: rgba(160, 120, 255, 0.16); color: #c3a8ff; }
+.statusbar { height: 28px; display: flex; align-items: center; padding: 0 14px; font-size: 12px; color: var(--text-secondary); gap: 18px; }
+
+/* Terminal */
+.terminal { left: 1276px; top: 96px; width: 616px; height: 400px; display: flex; flex-direction: column; background: rgba(12, 12, 16, 0.9); }
+.terminal-titlebar { height: 40px; display: flex; align-items: center; gap: 10px; padding-left: 14px; font-size: 12px; background: rgba(255,255,255,0.04); }
+.terminal-titlebar > svg { width: 16px; height: 16px; }
+.terminal-body { padding: 14px 16px; font-family: "JetBrains Mono", monospace; font-size: 13px; line-height: 1.6; color: #d6d6d6; }
+.prompt-user { color: #7ee787; font-weight: 600; }
+.prompt-path { color: var(--accent); font-weight: 600; }
+.tag-linux { color: #ffd666; }
+.tag-windows { color: #7fd4ff; }
+.cursor { display: inline-block; width: 8px; height: 16px; background: #d6d6d6; vertical-align: -3px; }
+
+/* Toast */
+.toast { position: absolute; right: 14px; bottom: 62px; width: 364px; padding: 14px 16px; border-radius: var(--radius-window);
+  background: var(--surface-acrylic); backdrop-filter: blur(60px) saturate(1.6); border: 1px solid var(--stroke-subtle);
+  box-shadow: 0 16px 32px rgba(0,0,0,0.4); display: none; }
+.toast-header { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); margin-bottom: 10px; }
+.toast-header svg { width: 16px; height: 16px; }
+.toast-body { display: flex; gap: 12px; }
+.toast-body svg { width: 44px; height: 44px; flex: none; }
+.toast-body b { display: block; font-weight: 600; margin-bottom: 3px; }
+.toast-body p { color: var(--text-secondary); font-size: 13px; line-height: 1.4; }
+.toast-actions { display: flex; gap: 8px; margin-top: 12px; }
+.button { flex: 1; height: 32px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control);
+  background: var(--surface-card-hover); border: 1px solid var(--stroke-subtle); font-size: 13px; }
+.button.accent { background: var(--accent); color: #002a3d; font-weight: 600; border-color: transparent; }
+
+/* Taskbar */
+.taskbar { position: absolute; left: 0; right: 0; bottom: 0; height: 48px; display: flex; align-items: center;
+  background: var(--surface-acrylic); backdrop-filter: blur(60px) saturate(1.6); border-top: 1px solid var(--stroke-subtle); }
+.taskbar-center { position: absolute; left: 50%; transform: translateX(-50%); display: flex; gap: 4px; height: 40px; }
+.taskbar-button { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control); position: relative; }
+.taskbar-button svg { width: 24px; height: 24px; }
+.taskbar-button.active { background: rgba(255,255,255,0.07); }
+.taskbar-button.running::after { content: ""; position: absolute; bottom: 2px; left: 50%; transform: translateX(-50%); width: 6px; height: 3px; border-radius: 2px; background: var(--text-tertiary); }
+.taskbar-button.active::after { width: 16px; background: var(--accent); }
+.taskbar-search { width: 200px; height: 34px; margin: 3px 4px; display: flex; align-items: center; gap: 10px; padding: 0 14px;
+  border-radius: 17px; background: rgba(255,255,255,0.07); border: 1px solid var(--stroke-subtle); color: var(--text-tertiary); font-size: 13px; }
+.taskbar-search svg { width: 16px; height: 16px; }
+.tray { margin-left: auto; display: flex; align-items: center; gap: 2px; padding-right: 10px; height: 40px; }
+.tray-group { height: 40px; display: flex; align-items: center; gap: 12px; padding: 0 10px; border-radius: var(--radius-control); }
+.tray-group svg { width: 16px; height: 16px; }
+.tray-group.hover { background: rgba(255,255,255,0.07); }
+.clock { text-align: right; font-size: 12px; line-height: 1.35; padding: 0 10px; }
+.keyboard-layout { font-size: 12px; font-weight: 500; }
+
+/* Start menu */
+.start-menu { position: absolute; left: 50%; bottom: 60px; transform: translateX(-50%); width: 660px; height: 680px;
+  border-radius: var(--radius-window); background: var(--surface-acrylic); backdrop-filter: blur(70px) saturate(1.6);
+  border: 1px solid var(--stroke-subtle); box-shadow: 0 32px 64px rgba(0,0,0,0.5); display: none; flex-direction: column; }
+.start-search { margin: 26px 32px 6px; height: 36px; display: flex; align-items: center; gap: 10px; padding: 0 14px; border-radius: 18px;
+  background: rgba(0,0,0,0.25); border: 1px solid var(--stroke-subtle); border-bottom: 2px solid var(--accent); color: var(--text-tertiary); font-size: 13px; }
+.start-search svg { width: 16px; height: 16px; }
+.start-section { padding: 18px 48px 0; }
+.start-section-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.start-section-header b { font-weight: 600; }
+.pill-button { font-size: 12px; padding: 4px 10px; border-radius: var(--radius-control); background: var(--surface-card-hover); border: 1px solid var(--stroke-subtle); }
+.app-grid { display: grid; grid-template-columns: repeat(6, 1fr); row-gap: 6px; }
+.app-tile { height: 84px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; border-radius: var(--radius-control); font-size: 12px; }
+.app-tile svg { width: 32px; height: 32px; }
+.app-tile.hover { background: var(--surface-card-hover); }
+.recommended { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 16px; }
+.recommended-item { height: 54px; display: flex; align-items: center; gap: 12px; padding: 0 12px; border-radius: var(--radius-control); }
+.recommended-item svg { width: 30px; height: 30px; flex: none; }
+.recommended-item b { display: block; font-weight: 500; font-size: 13px; }
+.recommended-item small { color: var(--text-tertiary); font-size: 12px; }
+.start-footer { margin-top: auto; height: 64px; display: flex; align-items: center; padding: 0 48px; background: rgba(0,0,0,0.18); border-top: 1px solid var(--stroke-subtle); }
+.avatar { width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #4cc2ff, #8c52ff); display: flex; align-items: center; justify-content: center; font-weight: 600; margin-right: 12px; }
+.power { margin-left: auto; width: 38px; height: 38px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control); }
+.power svg { width: 18px; height: 18px; }
+
+/* Quick settings */
+.quick-settings { position: absolute; right: 14px; bottom: 60px; width: 380px; border-radius: var(--radius-window);
+  background: var(--surface-acrylic); backdrop-filter: blur(70px) saturate(1.6); border: 1px solid var(--stroke-subtle);
+  box-shadow: 0 32px 64px rgba(0,0,0,0.5); display: none; }
+.quick-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; padding: 22px 22px 8px; }
+.quick-toggle { display: flex; flex-direction: column; gap: 8px; font-size: 12px; text-align: center; }
+.quick-toggle div { height: 48px; border-radius: 6px; display: flex; align-items: center; justify-content: center;
+  background: var(--surface-card-hover); border: 1px solid var(--stroke-subtle); }
+.quick-toggle div svg { width: 18px; height: 18px; }
+.quick-toggle.on div { background: var(--accent); color: #002a3d; border-color: transparent; }
+.slider-row { display: flex; align-items: center; gap: 14px; padding: 12px 24px; }
+.slider-row svg { width: 18px; height: 18px; color: var(--text-secondary); }
+.slider { flex: 1; height: 4px; border-radius: 2px; background: rgba(255,255,255,0.2); position: relative; }
+.slider i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px; background: var(--accent); }
+.slider b { position: absolute; top: -8px; width: 20px; height: 20px; border-radius: 50%; background: #454545; border: 5px solid var(--accent); box-shadow: 0 0 0 1px rgba(0,0,0,0.3); }
+.quick-footer { height: 48px; display: flex; align-items: center; padding: 0 22px; margin-top: 10px; background: rgba(0,0,0,0.18); border-top: 1px solid var(--stroke-subtle); font-size: 12px; color: var(--text-secondary); gap: 8px; }
+
+body.start-open .start-menu { display: flex; }
+body.start-open .quick-settings { display: block; }
+body.start-open .toast { display: none; }
+body.desktop .toast { display: block; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <linearGradient id="gradient-folder-back" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e0a526"/><stop offset="1" stop-color="#c98a12"/></linearGradient>
+    <linearGradient id="gradient-folder-front" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd76a"/><stop offset="1" stop-color="#f5b83d"/></linearGradient>
+    <linearGradient id="gradient-blue" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5fd0ff"/><stop offset="1" stop-color="#2a7fff"/></linearGradient>
+    <linearGradient id="gradient-violet" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#b48cff"/><stop offset="1" stop-color="#6a3dff"/></linearGradient>
+    <linearGradient id="gradient-green" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6ff0b0"/><stop offset="1" stop-color="#11a96b"/></linearGradient>
+    <linearGradient id="gradient-orange" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffb36b"/><stop offset="1" stop-color="#ff6a3d"/></linearGradient>
+    <linearGradient id="gradient-pink" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff8fc8"/><stop offset="1" stop-color="#e2337f"/></linearGradient>
+    <linearGradient id="gradient-gray" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9aa3ad"/><stop offset="1" stop-color="#5b6470"/></linearGradient>
+    <linearGradient id="gradient-ocarina" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4cc2ff"/><stop offset="0.55" stop-color="#7b6cff"/><stop offset="1" stop-color="#c05bff"/></linearGradient>
+
+    <symbol id="icon-ocarina" viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="8" fill="url(#gradient-ocarina)"/><g transform="rotate(-24 16 17)"><ellipse cx="15" cy="18" rx="10" ry="6.6" fill="#fff"/><rect x="21" y="12.4" width="7" height="4.4" rx="2.2" fill="#fff"/><circle cx="10.5" cy="17" r="1.5" fill="#6d6cff"/><circle cx="15" cy="15.6" r="1.5" fill="#6d6cff"/><circle cx="19" cy="18.4" r="1.5" fill="#6d6cff"/><circle cx="13" cy="21" r="1.2" fill="#6d6cff"/></g></symbol>
+    <symbol id="icon-folder" viewBox="0 0 48 48"><path d="M4 12a4 4 0 0 1 4-4h10l4 4h18a4 4 0 0 1 4 4v22a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z" fill="url(#gradient-folder-back)"/><path d="M4 18a3 3 0 0 1 3-3h34a3 3 0 0 1 3 3v20a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z" fill="url(#gradient-folder-front)"/></symbol>
+    <symbol id="icon-folder-documents" viewBox="0 0 48 48"><use href="#icon-folder"/><rect x="17" y="22" width="14" height="14" rx="2" fill="#2a7fff"/><path d="M20 27h8M20 31h6" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="icon-folder-downloads" viewBox="0 0 48 48"><use href="#icon-folder"/><circle cx="24" cy="29" r="8" fill="#11a96b"/><path d="M24 25v7m-3-3 3 3 3-3" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="icon-folder-pictures" viewBox="0 0 48 48"><use href="#icon-folder"/><rect x="16" y="22" width="16" height="13" rx="2" fill="#e2337f"/><path d="M18 33l4-5 3 3 2-2 3 4z" fill="#fff"/></symbol>
+    <symbol id="icon-folder-music" viewBox="0 0 48 48"><use href="#icon-folder"/><circle cx="24" cy="29" r="8" fill="#ff6a3d"/><path d="M23 33v-8l5-1" stroke="#fff" stroke-width="1.8" fill="none"/><circle cx="21.5" cy="33" r="2" fill="#fff"/></symbol>
+    <symbol id="icon-folder-games" viewBox="0 0 48 48"><use href="#icon-folder"/><rect x="15" y="24" width="18" height="11" rx="5.5" fill="#6a3dff"/><path d="M19 29.5h4M21 27.5v4" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/><circle cx="28" cy="28.5" r="1.2" fill="#fff"/><circle cx="29.5" cy="31" r="1.2" fill="#fff"/></symbol>
+    <symbol id="icon-folder-desktop" viewBox="0 0 48 48"><use href="#icon-folder"/><rect x="16" y="22" width="16" height="11" rx="1.5" fill="#2a7fff"/><path d="M21 36h6" stroke="#2a7fff" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="icon-folder-videos" viewBox="0 0 48 48"><use href="#icon-folder"/><rect x="16" y="23" width="16" height="12" rx="2" fill="#6a3dff"/><path d="M22 26v6l5-3z" fill="#fff"/></symbol>
+    <symbol id="icon-home" viewBox="0 0 24 24"><path d="M4 11 12 4l8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z" fill="url(#gradient-orange)"/></symbol>
+    <symbol id="icon-drive" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="2" fill="url(#gradient-gray)"/><circle cx="17" cy="12" r="1.3" fill="#7ee787"/><path d="M6 12h6" stroke="#2b3138" stroke-width="1.5"/></symbol>
+    <symbol id="icon-drive-system" viewBox="0 0 24 24"><use href="#icon-drive"/><circle cx="7.5" cy="12" r="2.6" fill="url(#gradient-ocarina)"/></symbol>
+    <symbol id="icon-penguin" viewBox="0 0 24 24"><ellipse cx="12" cy="13" rx="7" ry="8" fill="#1f2328"/><ellipse cx="12" cy="15" rx="4.5" ry="5.5" fill="#f2f2f2"/><circle cx="10" cy="9" r="1.2" fill="#fff"/><circle cx="14" cy="9" r="1.2" fill="#fff"/><path d="M10.5 11.5h3l-1.5 1.5z" fill="#f5b83d"/></symbol>
+    <symbol id="icon-network" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="url(#gradient-blue)"/><path d="M4 12h16M12 4c3 3 3 13 0 16M12 4c-3 3-3 13 0 16" stroke="#fff" stroke-width="1.2" fill="none" opacity="0.85"/></symbol>
+    <symbol id="icon-pc" viewBox="0 0 48 48"><rect x="6" y="9" width="36" height="24" rx="3" fill="url(#gradient-blue)"/><rect x="9" y="12" width="30" height="18" rx="1.5" fill="#0b1a33" opacity="0.35"/><path d="M18 40h12M24 33v7" stroke="#9aa3ad" stroke-width="3" stroke-linecap="round"/></symbol>
+    <symbol id="icon-trash" viewBox="0 0 48 48"><path d="M12 14h24l-2 26a3 3 0 0 1-3 3H17a3 3 0 0 1-3-3z" fill="url(#gradient-gray)" opacity="0.95"/><rect x="9" y="10" width="30" height="5" rx="2" fill="#c7ced6"/><path d="M20 20v17M28 20v17" stroke="#e8edf2" stroke-width="2" stroke-linecap="round" opacity="0.6"/></symbol>
+    <symbol id="icon-terminal" viewBox="0 0 32 32"><rect x="3" y="5" width="26" height="22" rx="4" fill="#1d2129"/><rect x="3" y="5" width="26" height="5" rx="2" fill="#2d333d"/><path d="M8 15l4 3-4 3" stroke="#7ee787" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M14 22h8" stroke="#d6d6d6" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="icon-files" viewBox="0 0 32 32"><path d="M3 9a3 3 0 0 1 3-3h7l3 3h10a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z" fill="url(#gradient-folder-back)"/><path d="M3 13a2 2 0 0 1 2-2h22a2 2 0 0 1 2 2v11a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z" fill="url(#gradient-folder-front)"/><rect x="10" y="16" width="12" height="2.4" rx="1.2" fill="#2a7fff"/></symbol>
+    <symbol id="icon-browser" viewBox="0 0 32 32"><circle cx="16" cy="16" r="13" fill="url(#gradient-blue)"/><path d="M3 16h26M16 3c4.5 4 4.5 22 0 26M16 3c-4.5 4-4.5 22 0 26" stroke="#fff" stroke-width="1.6" fill="none" opacity="0.9"/><circle cx="24" cy="24" r="6" fill="#0b1a33"/><path d="M21.5 24h5M24 21.5v5" stroke="#4cc2ff" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="icon-store" viewBox="0 0 32 32"><path d="M5 11h22l-1.5 15a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2z" fill="url(#gradient-violet)"/><path d="M11 11V9a5 5 0 0 1 10 0v2" stroke="#b48cff" stroke-width="2.4" fill="none"/><rect x="11" y="15" width="4.5" height="4.5" fill="#ff6a3d"/><rect x="16.5" y="15" width="4.5" height="4.5" fill="#11a96b"/><rect x="11" y="20.5" width="4.5" height="4.5" fill="#4cc2ff"/><rect x="16.5" y="20.5" width="4.5" height="4.5" fill="#f5b83d"/></symbol>
+    <symbol id="icon-games" viewBox="0 0 32 32"><path d="M9 9h14a7 7 0 0 1 6.8 8.6l-1.2 5a3.5 3.5 0 0 1-6 1.5L20 21h-8l-2.6 3.1a3.5 3.5 0 0 1-6-1.5l-1.2-5A7 7 0 0 1 9 9z" fill="url(#gradient-green)"/><path d="M8 15h5M10.5 12.5v5" stroke="#fff" stroke-width="2" stroke-linecap="round"/><circle cx="21" cy="14" r="1.6" fill="#fff"/><circle cx="24" cy="17" r="1.6" fill="#fff"/></symbol>
+    <symbol id="icon-settings" viewBox="0 0 32 32"><circle cx="16" cy="16" r="12" fill="url(#gradient-gray)"/><circle cx="16" cy="16" r="7" fill="none" stroke="#e8edf2" stroke-width="3" stroke-dasharray="3.2 2.3"/><circle cx="16" cy="16" r="3.4" fill="#e8edf2"/></symbol>
+    <symbol id="icon-mail" viewBox="0 0 32 32"><rect x="3" y="7" width="26" height="18" rx="3" fill="url(#gradient-blue)"/><path d="M4 9l12 9 12-9" stroke="#fff" stroke-width="2" fill="none" stroke-linejoin="round"/></symbol>
+    <symbol id="icon-photos" viewBox="0 0 32 32"><rect x="3" y="6" width="26" height="20" rx="4" fill="url(#gradient-pink)"/><circle cx="11" cy="13" r="2.6" fill="#fff"/><path d="M5 24l7-7 4 4 4-5 7 8" fill="#fff" opacity="0.9"/></symbol>
+    <symbol id="icon-music" viewBox="0 0 32 32"><circle cx="16" cy="16" r="13" fill="url(#gradient-orange)"/><path d="M14 21V10l8-2v11" stroke="#fff" stroke-width="2" fill="none"/><circle cx="12" cy="21" r="2.6" fill="#fff"/><circle cx="20" cy="19" r="2.6" fill="#fff"/></symbol>
+    <symbol id="icon-video" viewBox="0 0 32 32"><rect x="3" y="7" width="26" height="18" rx="4" fill="url(#gradient-violet)"/><path d="M13 11v10l9-5z" fill="#fff"/></symbol>
+    <symbol id="icon-notes" viewBox="0 0 32 32"><rect x="6" y="3" width="20" height="26" rx="3" fill="#f5b83d"/><path d="M10 10h12M10 15h12M10 20h8" stroke="#7a5200" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="icon-calculator" viewBox="0 0 32 32"><rect x="6" y="3" width="20" height="26" rx="3" fill="url(#gradient-gray)"/><rect x="9" y="6" width="14" height="6" rx="1" fill="#1d2129"/><g fill="#e8edf2"><rect x="9" y="15" width="3.5" height="3" rx="1"/><rect x="14.25" y="15" width="3.5" height="3" rx="1"/><rect x="19.5" y="15" width="3.5" height="3" rx="1"/><rect x="9" y="20" width="3.5" height="3" rx="1"/><rect x="14.25" y="20" width="3.5" height="3" rx="1"/></g><rect x="19.5" y="20" width="3.5" height="6" rx="1" fill="#4cc2ff"/></symbol>
+    <symbol id="icon-calendar" viewBox="0 0 32 32"><rect x="4" y="6" width="24" height="22" rx="3" fill="#f2f2f2"/><path d="M4 9a3 3 0 0 1 3-3h18a3 3 0 0 1 3 3v3H4z" fill="#e2337f"/><text x="16" y="25" font-family="Inter" font-weight="700" font-size="11" text-anchor="middle" fill="#1d2129">12</text></symbol>
+    <symbol id="icon-task-manager" viewBox="0 0 32 32"><rect x="3" y="5" width="26" height="22" rx="4" fill="#1d2129"/><path d="M6 20l5-6 4 4 5-8 6 6" stroke="#4cc2ff" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="icon-editor" viewBox="0 0 32 32"><rect x="5" y="3" width="22" height="26" rx="3" fill="#f2f2f2"/><path d="M9 9h14M9 13h14M9 17h9" stroke="#9aa3ad" stroke-width="2" stroke-linecap="round"/><path d="M19 25l7-7 2.5 2.5-7 7H19z" fill="url(#gradient-blue)"/></symbol>
+    <symbol id="icon-camera" viewBox="0 0 32 32"><rect x="3" y="9" width="26" height="18" rx="4" fill="url(#gradient-gray)"/><path d="M11 9l2-3h6l2 3" fill="#9aa3ad"/><circle cx="16" cy="18" r="5.5" fill="#1d2129"/><circle cx="16" cy="18" r="2.6" fill="#4cc2ff"/></symbol>
+    <symbol id="icon-weather" viewBox="0 0 32 32"><circle cx="12" cy="12" r="6" fill="#f5b83d"/><path d="M10 26h14a5 5 0 0 0 0-10 7 7 0 0 0-13.5 2A4 4 0 0 0 10 26z" fill="#e8edf2"/></symbol>
+    <symbol id="icon-maps" viewBox="0 0 32 32"><path d="M4 8l8-3 8 3 8-3v19l-8 3-8-3-8 3z" fill="url(#gradient-green)"/><path d="M12 5v19M20 8v19" stroke="#0a7a4b" stroke-width="1.4"/><path d="M22 10a3.5 3.5 0 0 0-3.5 3.5c0 2.6 3.5 6.5 3.5 6.5s3.5-3.9 3.5-6.5A3.5 3.5 0 0 0 22 10z" fill="#e2337f"/></symbol>
+    <symbol id="icon-exe" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" fill="url(#gradient-blue)"/><rect x="3" y="4" width="18" height="4" rx="2" fill="#1d6ad6"/><path d="M7 12h10M7 15h6" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/></symbol>
+    <symbol id="icon-elf" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" fill="#2d333d"/><path d="M7 10l3 2.5L7 15" stroke="#ffd666" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 15h5" stroke="#d6d6d6" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="icon-document" viewBox="0 0 24 24"><path d="M6 3h8l5 5v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z" fill="#f2f2f2"/><path d="M14 3v5h5" fill="#c7ced6"/><path d="M8 12h8M8 15h8M8 18h5" stroke="#2a7fff" stroke-width="1.3" stroke-linecap="round"/></symbol>
+    <symbol id="icon-image-file" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2" fill="url(#gradient-pink)"/><circle cx="9" cy="9" r="1.8" fill="#fff"/><path d="M5 18l5-5 3 3 2-2 4 4z" fill="#fff"/></symbol>
+    <symbol id="icon-package" viewBox="0 0 24 24"><path d="M12 3l8 4v10l-8 4-8-4V7z" fill="url(#gradient-orange)"/><path d="M4 7l8 4 8-4M12 11v10" stroke="#a83b14" stroke-width="1.2" fill="none"/></symbol>
+
+    <symbol id="glyph-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+    <symbol id="glyph-back" viewBox="0 0 16 16"><path d="M13 8H3m4-4L3 8l4 4" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-forward" viewBox="0 0 16 16"><path d="M3 8h10m-4-4 4 4-4 4" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-up" viewBox="0 0 16 16"><path d="M8 13V3M4 7l4-4 4 4" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-refresh" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-minimize" viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor" stroke-width="1"/></symbol>
+    <symbol id="glyph-maximize" viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9" rx="1.5" stroke="currentColor" fill="none"/></symbol>
+    <symbol id="glyph-close" viewBox="0 0 10 10"><path d="M0 0l10 10M10 0 0 10" stroke="currentColor" stroke-width="1"/></symbol>
+    <symbol id="glyph-new" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" stroke="currentColor" fill="none"/><path d="M8 5v6M5 8h6" stroke="currentColor" stroke-linecap="round"/></symbol>
+    <symbol id="glyph-cut" viewBox="0 0 16 16"><circle cx="4.5" cy="12" r="2" stroke="currentColor" fill="none"/><circle cx="11.5" cy="12" r="2" stroke="currentColor" fill="none"/><path d="M6 10.5 12 2M10 10.5 4 2" stroke="currentColor"/></symbol>
+    <symbol id="glyph-copy" viewBox="0 0 16 16"><rect x="5" y="5" width="8" height="9" rx="1.5" stroke="currentColor" fill="none"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10" stroke="currentColor" fill="none"/></symbol>
+    <symbol id="glyph-paste" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="11" rx="1.5" stroke="currentColor" fill="none"/><rect x="6" y="1.5" width="4" height="3" rx="1" stroke="currentColor" fill="none"/></symbol>
+    <symbol id="glyph-rename" viewBox="0 0 16 16"><path d="M2 12.5V14h1.5L12 5.5 10.5 4zM11.5 3l1.5 1.5" stroke="currentColor" fill="none" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-share" viewBox="0 0 16 16"><path d="M10 3l4 4-4 4M14 7H7a4 4 0 0 0-4 4v2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-delete" viewBox="0 0 16 16"><path d="M3 4h10M6 4V2.5h4V4M4.5 4l.7 9.5h5.6L11.5 4" stroke="currentColor" fill="none" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-sort" viewBox="0 0 16 16"><path d="M5 2v12M2 11l3 3 3-3M11 14V2M8 5l3-3 3 3" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-view" viewBox="0 0 16 16"><rect x="2" y="2" width="5" height="5" rx="1" stroke="currentColor" fill="none"/><rect x="9" y="2" width="5" height="5" rx="1" stroke="currentColor" fill="none"/><rect x="2" y="9" width="5" height="5" rx="1" stroke="currentColor" fill="none"/><rect x="9" y="9" width="5" height="5" rx="1" stroke="currentColor" fill="none"/></symbol>
+    <symbol id="glyph-wifi" viewBox="0 0 16 16"><path d="M1.5 6a9.5 9.5 0 0 1 13 0M3.8 8.5a6.3 6.3 0 0 1 8.4 0M6 11a3 3 0 0 1 4 0" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round"/><circle cx="8" cy="13.3" r="1" fill="currentColor"/></symbol>
+    <symbol id="glyph-volume" viewBox="0 0 16 16"><path d="M2 6h3l4-3v10L5 10H2z" fill="currentColor"/><path d="M11 5.5a3.5 3.5 0 0 1 0 5M12.8 3.5a6.3 6.3 0 0 1 0 9" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/></symbol>
+    <symbol id="glyph-ethernet" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="8" rx="1.5" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M5 11v2h6v-2M5.5 6v2M8 6v2M10.5 6v2" stroke="currentColor" stroke-width="1.2"/></symbol>
+    <symbol id="glyph-chevron-up" viewBox="0 0 16 16"><path d="M4 10l4-4 4 4" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-bell" viewBox="0 0 16 16"><path d="M4 11V7a4 4 0 0 1 8 0v4l1.5 1.5h-11zM6.5 14h3" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-power" viewBox="0 0 16 16"><path d="M8 2v6M4.5 4.2a5 5 0 1 0 7 0" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/></symbol>
+    <symbol id="glyph-bluetooth" viewBox="0 0 16 16"><path d="M4.5 5l7 6L8 14V2l3.5 3-7 6" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-airplane" viewBox="0 0 16 16"><path d="M8 1.5c.8 0 1.2 1 1.2 2V6l5 3v1.5l-5-1.5v3l1.5 1.2V14L8 13.2 5.3 14v-.8L6.8 12V9l-5 1.5V9l5-3V3.5c0-1 .4-2 1.2-2z" fill="currentColor"/></symbol>
+    <symbol id="glyph-moon" viewBox="0 0 16 16"><path d="M13 10A6 6 0 0 1 6 3a6 6 0 1 0 7 7z" fill="currentColor"/></symbol>
+    <symbol id="glyph-shield" viewBox="0 0 16 16"><path d="M8 1.5 13.5 3.5v4c0 3.5-2.4 6-5.5 7-3.1-1-5.5-3.5-5.5-7v-4z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/><path d="M5.5 8l2 2 3-3.5" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-do-not-disturb" viewBox="0 0 16 16"><path d="M4 11V7a4 4 0 0 1 8 0v4l1.5 1.5h-11zM6.5 14h3" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/><path d="M2 2l12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+    <symbol id="glyph-brightness" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.4 1.4M11.6 11.6 13 13M3 13l1.4-1.4M11.6 4.4 13 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></symbol>
+    <symbol id="glyph-edit" viewBox="0 0 16 16"><path d="M2 12.5V14h1.5L12 5.5 10.5 4z" stroke="currentColor" fill="none" stroke-linejoin="round"/></symbol>
+    <symbol id="glyph-taskview" viewBox="0 0 24 24"><rect x="3" y="5" width="11" height="14" rx="2" fill="#e8edf2"/><rect x="16" y="5" width="5" height="6" rx="1.5" fill="#9aa3ad"/><rect x="16" y="13" width="5" height="6" rx="1.5" fill="#9aa3ad"/></symbol>
+  </defs>
+</svg>
+
+<div class="wallpaper">
+  <svg viewBox="0 0 1920 1080" preserveAspectRatio="none">
+    <defs>
+      <linearGradient id="wave-a" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#4cc2ff" stop-opacity="0"/><stop offset="0.5" stop-color="#4cc2ff" stop-opacity="0.35"/><stop offset="1" stop-color="#c05bff" stop-opacity="0"/></linearGradient>
+      <linearGradient id="wave-b" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#8c52ff" stop-opacity="0"/><stop offset="0.6" stop-color="#8c52ff" stop-opacity="0.3"/><stop offset="1" stop-color="#00c8aa" stop-opacity="0"/></linearGradient>
+    </defs>
+    <path d="M0 720 C 400 560, 800 860, 1200 640 S 1700 520, 1920 600" stroke="url(#wave-a)" stroke-width="3" fill="none"/>
+    <path d="M0 760 C 420 610, 820 900, 1220 690 S 1720 570, 1920 650" stroke="url(#wave-a)" stroke-width="1.5" fill="none"/>
+    <path d="M0 820 C 380 700, 860 960, 1260 760 S 1740 650, 1920 720" stroke="url(#wave-b)" stroke-width="2.5" fill="none"/>
+    <path d="M0 300 C 500 180, 900 420, 1400 260 S 1800 200, 1920 240" stroke="url(#wave-b)" stroke-width="1.5" fill="none"/>
+  </svg>
+</div>
+
+<div class="desktop-icons">
+  <div class="desktop-icon"><svg><use href="#icon-pc"/></svg>This PC</div>
+  <div class="desktop-icon"><svg><use href="#icon-trash"/></svg>Trash</div>
+  <div class="desktop-icon"><svg viewBox="0 0 48 48"><use href="#icon-folder-games"/></svg>Games</div>
+</div>
+
+<!-- Terminal (inactive, behind) -->
+<div class="window terminal inactive">
+  <div class="terminal-titlebar">
+    <svg><use href="#icon-terminal"/></svg> Terminal — bash
+    <div class="window-controls">
+      <span><svg><use href="#glyph-minimize"/></svg></span><span><svg><use href="#glyph-maximize"/></svg></span><span><svg><use href="#glyph-close"/></svg></span>
+    </div>
+  </div>
+  <div class="terminal-body">
+    <div><span class="prompt-user">user@ocarina</span>:<span class="prompt-path">~/Games</span>$ ./supertux2</div>
+    <div><span class="tag-linux">[linux]</span> ELF64 · glibc 2.39 · Vulkan (Mesa venus)</div>
+    <div><span class="prompt-user">user@ocarina</span>:<span class="prompt-path">~/Games</span>$ ./setup.exe</div>
+    <div><span class="tag-windows">[windows]</span> PE64 · Ocarina Game Layer · DXVK 2.5</div>
+    <div><span class="prompt-user">user@ocarina</span>:<span class="prompt-path">~/Games</span>$ free -h</div>
+    <div>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;total&nbsp;&nbsp;&nbsp;&nbsp;used&nbsp;&nbsp;&nbsp;&nbsp;free</div>
+    <div>Mem:&nbsp;&nbsp;&nbsp;&nbsp;16Gi&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;412Mi&nbsp;&nbsp;&nbsp;15Gi</div>
+    <div><span class="prompt-user">user@ocarina</span>:<span class="prompt-path">~/Games</span>$ <span class="cursor"></span></div>
+  </div>
+</div>
+
+<!-- File Explorer (active) -->
+<div class="window explorer">
+  <div class="tabbar">
+    <div class="tab active"><svg viewBox="0 0 48 48"><use href="#icon-folder-documents"/></svg>Documents<span class="tab-close">✕</span></div>
+    <div class="tab"><svg viewBox="0 0 48 48"><use href="#icon-folder-downloads"/></svg>Downloads<span class="tab-close">✕</span></div>
+    <div class="tab-new">+</div>
+    <div class="window-controls" style="height:42px">
+      <span><svg><use href="#glyph-minimize"/></svg></span><span><svg><use href="#glyph-maximize"/></svg></span><span class="close-hover"><svg><use href="#glyph-close"/></svg></span>
+    </div>
+  </div>
+  <div class="addressbar">
+    <div class="nav-button"><svg><use href="#glyph-back"/></svg></div>
+    <div class="nav-button" style="opacity:.4"><svg><use href="#glyph-forward"/></svg></div>
+    <div class="nav-button"><svg><use href="#glyph-up"/></svg></div>
+    <div class="nav-button"><svg><use href="#glyph-refresh"/></svg></div>
+    <div class="breadcrumb"><svg width="16" height="16" viewBox="0 0 24 24"><use href="#icon-home"/></svg><span class="separator">›</span>Home<span class="separator">›</span>Documents</div>
+    <div class="search"><svg><use href="#glyph-search"/></svg>Search Documents</div>
+  </div>
+  <div class="commandbar">
+    <div class="command primary"><svg><use href="#glyph-new"/></svg>New</div>
+    <div class="command-divider"></div>
+    <div class="command"><svg><use href="#glyph-cut"/></svg></div>
+    <div class="command"><svg><use href="#glyph-copy"/></svg></div>
+    <div class="command"><svg><use href="#glyph-paste"/></svg></div>
+    <div class="command"><svg><use href="#glyph-rename"/></svg></div>
+    <div class="command"><svg><use href="#glyph-share"/></svg></div>
+    <div class="command"><svg><use href="#glyph-delete"/></svg></div>
+    <div class="command-divider"></div>
+    <div class="command"><svg><use href="#glyph-sort"/></svg>Sort</div>
+    <div class="command"><svg><use href="#glyph-view"/></svg>View</div>
+  </div>
+  <div class="explorer-body">
+    <div class="navigation-pane">
+      <div class="navigation-item"><svg viewBox="0 0 24 24"><use href="#icon-home"/></svg>Home</div>
+      <div class="navigation-divider"></div>
+      <div class="navigation-item"><svg viewBox="0 0 48 48"><use href="#icon-folder-desktop"/></svg>Desktop</div>
+      <div class="navigation-item"><svg viewBox="0 0 48 48"><use href="#icon-folder-downloads"/></svg>Downloads</div>
+      <div class="navigation-item selected"><svg viewBox="0 0 48 48"><use href="#icon-folder-documents"/></svg>Documents</div>
+      <div class="navigation-item"><svg viewBox="0 0 48 48"><use href="#icon-folder-pictures"/></svg>Pictures</div>
+      <div class="navigation-item"><svg viewBox="0 0 48 48"><use href="#icon-folder-music"/></svg>Music</div>
+      <div class="navigation-item"><svg viewBox="0 0 48 48"><use href="#icon-folder-videos"/></svg>Videos</div>
+      <div class="navigation-item"><svg viewBox="0 0 48 48"><use href="#icon-folder-games"/></svg>Games</div>
+      <div class="navigation-divider"></div>
+      <div class="navigation-item"><svg viewBox="0 0 24 24"><use href="#icon-drive-system"/></svg>OcarinaOs (C:)<span class="drive-meter"><i style="width:34%"></i></span></div>
+      <div class="navigation-item"><svg viewBox="0 0 24 24"><use href="#icon-drive"/></svg>Games (D:)<span class="drive-meter"><i style="width:62%"></i></span></div>
+      <div class="navigation-item"><svg viewBox="0 0 24 24"><use href="#icon-penguin"/></svg>Linux root (/)</div>
+      <div class="navigation-item"><svg viewBox="0 0 24 24"><use href="#icon-network"/></svg>Network</div>
+    </div>
+    <div class="content">
+      <div class="section-title">Folders <small>4 items</small></div>
+      <div class="folder-grid">
+        <div class="folder-card"><svg viewBox="0 0 48 48"><use href="#icon-folder"/></svg><div><b>Projects</b><small>12 items</small></div></div>
+        <div class="folder-card"><svg viewBox="0 0 48 48"><use href="#icon-folder-pictures"/></svg><div><b>Screenshots</b><small>48 items</small></div></div>
+        <div class="folder-card"><svg viewBox="0 0 48 48"><use href="#icon-folder-games"/></svg><div><b>Saved Games</b><small>7 items</small></div></div>
+        <div class="folder-card"><svg viewBox="0 0 48 48"><use href="#icon-folder"/></svg><div><b>Invoices</b><small>23 items</small></div></div>
+      </div>
+      <div class="section-title">Files</div>
+      <table class="file-table">
+        <tr><th style="width:42%">Name</th><th>Date modified</th><th>Type</th><th>Runs as</th><th style="text-align:right">Size</th></tr>
+        <tr class="selected"><td><div class="file-name"><svg><use href="#icon-exe"/></svg>setup.exe</div></td><td class="muted">12/12/2026 13:05</td><td class="muted">Application</td><td><span class="personality windows">● Windows</span></td><td class="muted" style="text-align:right">84.2 MB</td></tr>
+        <tr><td><div class="file-name"><svg><use href="#icon-elf"/></svg>supertux2</div></td><td class="muted">12/11/2026 21:40</td><td class="muted">Application</td><td><span class="personality linux">● Linux</span></td><td class="muted" style="text-align:right">31.6 MB</td></tr>
+        <tr><td><div class="file-name"><svg><use href="#icon-package"/></svg>chrome-stable.deb</div></td><td class="muted">12/11/2026 18:12</td><td class="muted">Package</td><td><span class="personality linux">● Linux</span></td><td class="muted" style="text-align:right">112 MB</td></tr>
+        <tr><td><div class="file-name"><svg><use href="#icon-elf"/></svg>ocarina-settings</div></td><td class="muted">12/10/2026 09:30</td><td class="muted">Application</td><td><span class="personality native">● Native</span></td><td class="muted" style="text-align:right">1.2 MB</td></tr>
+        <tr><td><div class="file-name"><svg><use href="#icon-document"/></svg>Roadmap.md</div></td><td class="muted">12/12/2026 11:58</td><td class="muted">Markdown</td><td class="muted">—</td><td class="muted" style="text-align:right">4 KB</td></tr>
+        <tr><td><div class="file-name"><svg><use href="#icon-image-file"/></svg>wallpaper-aurora.png</div></td><td class="muted">12/09/2026 16:22</td><td class="muted">PNG image</td><td class="muted">—</td><td class="muted" style="text-align:right">2.4 MB</td></tr>
+        <tr><td><div class="file-name"><svg><use href="#icon-document"/></svg>Notes.txt</div></td><td class="muted">12/08/2026 08:14</td><td class="muted">Text</td><td class="muted">—</td><td class="muted" style="text-align:right">1 KB</td></tr>
+      </table>
+    </div>
+  </div>
+  <div class="statusbar"><span>11 items</span><span>1 item selected · 84.2 MB</span></div>
+</div>
+
+<!-- Notification toast -->
+<div class="toast">
+  <div class="toast-header"><svg><use href="#icon-games"/></svg>Ocarina Game Layer<span style="margin-left:auto">now</span></div>
+  <div class="toast-body"><svg><use href="#icon-exe"/></svg><div><b>setup.exe is ready to run</b><p>Windows app detected. It will run with the Ocarina Game Layer (Wine + DXVK).</p></div></div>
+  <div class="toast-actions"><div class="button accent">Run</div><div class="button">Details</div></div>
+</div>
+
+<!-- Start menu -->
+<div class="start-menu">
+  <div class="start-search"><svg><use href="#glyph-search"/></svg>Search for apps, settings, and documents</div>
+  <div class="start-section">
+    <div class="start-section-header"><b>Pinned</b><span class="pill-button">All apps ›</span></div>
+    <div class="app-grid">
+      <div class="app-tile"><svg><use href="#icon-browser"/></svg>Browser</div>
+      <div class="app-tile hover"><svg><use href="#icon-files"/></svg>Files</div>
+      <div class="app-tile"><svg><use href="#icon-terminal"/></svg>Terminal</div>
+      <div class="app-tile"><svg><use href="#icon-store"/></svg>Store</div>
+      <div class="app-tile"><svg><use href="#icon-games"/></svg>Games</div>
+      <div class="app-tile"><svg><use href="#icon-settings"/></svg>Settings</div>
+      <div class="app-tile"><svg><use href="#icon-mail"/></svg>Mail</div>
+      <div class="app-tile"><svg><use href="#icon-photos"/></svg>Photos</div>
+      <div class="app-tile"><svg><use href="#icon-music"/></svg>Music</div>
+      <div class="app-tile"><svg><use href="#icon-video"/></svg>Video</div>
+      <div class="app-tile"><svg><use href="#icon-notes"/></svg>Notes</div>
+      <div class="app-tile"><svg><use href="#icon-calculator"/></svg>Calculator</div>
+      <div class="app-tile"><svg><use href="#icon-calendar"/></svg>Calendar</div>
+      <div class="app-tile"><svg><use href="#icon-task-manager"/></svg>Task Manager</div>
+      <div class="app-tile"><svg><use href="#icon-editor"/></svg>Text Editor</div>
+      <div class="app-tile"><svg><use href="#icon-camera"/></svg>Camera</div>
+      <div class="app-tile"><svg><use href="#icon-maps"/></svg>Maps</div>
+      <div class="app-tile"><svg><use href="#icon-weather"/></svg>Weather</div>
+    </div>
+  </div>
+  <div class="start-section">
+    <div class="start-section-header"><b>Recommended</b><span class="pill-button">More ›</span></div>
+    <div class="recommended">
+      <div class="recommended-item"><svg viewBox="0 0 24 24"><use href="#icon-exe"/></svg><div><b>setup.exe</b><small>Recently added</small></div></div>
+      <div class="recommended-item"><svg viewBox="0 0 24 24"><use href="#icon-document"/></svg><div><b>Roadmap.md</b><small>11:58</small></div></div>
+      <div class="recommended-item"><svg viewBox="0 0 24 24"><use href="#icon-elf"/></svg><div><b>supertux2</b><small>Yesterday 21:40</small></div></div>
+      <div class="recommended-item"><svg viewBox="0 0 24 24"><use href="#icon-image-file"/></svg><div><b>wallpaper-aurora.png</b><small>Dec 9</small></div></div>
+    </div>
+  </div>
+  <div class="start-footer">
+    <div class="avatar">U</div>Ocarina User
+    <div class="power"><svg><use href="#glyph-power"/></svg></div>
+  </div>
+</div>
+
+<!-- Quick settings -->
+<div class="quick-settings">
+  <div class="quick-grid">
+    <div class="quick-toggle on"><div><svg><use href="#glyph-wifi"/></svg></div>HomeNetwork</div>
+    <div class="quick-toggle on"><div><svg><use href="#glyph-bluetooth"/></svg></div>Bluetooth</div>
+    <div class="quick-toggle"><div><svg><use href="#glyph-airplane"/></svg></div>Airplane mode</div>
+    <div class="quick-toggle"><div><svg><use href="#glyph-do-not-disturb"/></svg></div>Do not disturb</div>
+    <div class="quick-toggle"><div><svg><use href="#glyph-moon"/></svg></div>Night light</div>
+    <div class="quick-toggle on"><div><svg><use href="#glyph-shield"/></svg></div>App permissions</div>
+  </div>
+  <div class="slider-row"><svg><use href="#glyph-brightness"/></svg><div class="slider"><i style="width:72%"></i><b style="left:calc(72% - 10px)"></b></div></div>
+  <div class="slider-row"><svg><use href="#glyph-volume"/></svg><div class="slider"><i style="width:48%"></i><b style="left:calc(48% - 10px)"></b></div></div>
+  <div class="quick-footer">Ethernet · 1 Gbps · 192.168.1.42<span style="margin-left:auto;display:flex"><svg width="16" height="16"><use href="#glyph-edit"/></svg></span></div>
+</div>
+
+<!-- Taskbar -->
+<div class="taskbar">
+  <div class="taskbar-center">
+    <div class="taskbar-button"><svg viewBox="0 0 32 32"><use href="#icon-ocarina"/></svg></div>
+    <div class="taskbar-search"><svg><use href="#glyph-search"/></svg>Search</div>
+    <div class="taskbar-button"><svg><use href="#glyph-taskview"/></svg></div>
+    <div class="taskbar-button running active"><svg><use href="#icon-files"/></svg></div>
+    <div class="taskbar-button running"><svg><use href="#icon-browser"/></svg></div>
+    <div class="taskbar-button running"><svg><use href="#icon-terminal"/></svg></div>
+    <div class="taskbar-button"><svg><use href="#icon-store"/></svg></div>
+    <div class="taskbar-button"><svg><use href="#icon-games"/></svg></div>
+    <div class="taskbar-button"><svg><use href="#icon-settings"/></svg></div>
+  </div>
+  <div class="tray">
+    <div class="tray-group"><svg><use href="#glyph-chevron-up"/></svg></div>
+    <div class="tray-group keyboard-layout">HU</div>
+    <div class="tray-group hover"><svg><use href="#glyph-ethernet"/></svg><svg><use href="#glyph-volume"/></svg></div>
+    <div class="clock">14:32<br>12/12/2026</div>
+    <div class="tray-group"><svg><use href="#glyph-bell"/></svg></div>
+  </div>
+</div>
+
+<script>
+  document.body.className = location.hash === "#start" ? "start-open" : "desktop";
+</script>
+</body>
+</html>
