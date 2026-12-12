@@ -1,9 +1,6 @@
-/*
- * kernel/linux/unix_socket.c — AF_UNIX socket pool and namespace
- */
+/* AF_UNIX socket pool and path namespace; see docs/linux-abi.md. */
 #include "unix_socket.h"
 #include "platform/serial.h"
-#include "fd.h"
 #include "fd.h"
 #include <stddef.h>
 

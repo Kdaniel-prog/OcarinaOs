@@ -1,11 +1,4 @@
-/*
- * kernel/linux/unix_socket.h — AF_UNIX (Unix domain socket) support
- *
- * Phase M2b of the modern-OS migration.
- * Provides socket(), bind(), listen(), connect(), accept(), send, recv
- * for SOCK_STREAM AF_UNIX sockets so that a future user-space compositor
- * can communicate with client apps via a well-known socket path.
- */
+/* AF_UNIX stream sockets: socket pool, path namespace, SCM_RIGHTS queues (see docs/linux-abi.md). */
 #pragma once
 #include <stdint.h>
 
@@ -15,9 +8,7 @@
 #define UNIX_SOCK_MAX    64     /* more sockets for Wayland clients */
 
 /* ── File-descriptor passing (SCM_RIGHTS) ───────────────────────────────── */
-/* When sendmsg() with SCM_RIGHTS is called, the kernel resolves the fds to
- * kernel-virtual shared-memory pointers and stores them here so that the
- * receiving side (or the kernel Wayland server) can access the backing pages. */
+/* Kernel-virtual views of passed shared-memory files, for the in-kernel Wayland server. */
 #define UNIX_PENDING_FDS 8
 
 typedef struct {

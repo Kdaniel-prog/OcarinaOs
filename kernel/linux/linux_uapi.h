@@ -8,7 +8,6 @@
 #define ESRCH            3
 #define EINTR            4
 #define EIO              5
-#define ENXIO            6
 #define E2BIG            7
 #define ENOEXEC          8
 #define EBADF            9
@@ -17,34 +16,23 @@
 #define ENOMEM          12
 #define EACCES          13
 #define EFAULT          14
-#define EBUSY           16
 #define EEXIST          17
-#define EXDEV           18
 #define ENODEV          19
 #define ENOTDIR         20
 #define EISDIR          21
 #define EINVAL          22
 #define EMFILE          24
 #define ENOTTY          25
-#define EFBIG           27
-#define ENOSPC          28
 #define ESPIPE          29
-#define EROFS           30
 #define EPIPE           32
 #define ERANGE          34
 #define ENAMETOOLONG    36
 #define ENOSYS          38
-#define ENOTEMPTY       39
 #define ELOOP           40
-#define EOVERFLOW       75
 #define ENOTSOCK        88
-#define EMSGSIZE        90
-#define ENOPROTOOPT     92
 #define EPROTONOSUPPORT 93
-#define EOPNOTSUPP      95
 #define EAFNOSUPPORT    97
 #define EADDRINUSE      98
-#define ECONNRESET     104
 #define ETOOMANYREFS   109
 #define EISCONN        106
 #define ENOTCONN       107
@@ -144,11 +132,7 @@ struct timeval  { int64_t tv_sec; int64_t tv_usec; };
 struct itimerspec { struct timespec it_interval; struct timespec it_value; };
 #define CLOCK_REALTIME           0
 #define CLOCK_MONOTONIC          1
-#define CLOCK_PROCESS_CPUTIME_ID 2
-#define CLOCK_THREAD_CPUTIME_ID  3
-#define CLOCK_MONOTONIC_RAW      4
 #define CLOCK_REALTIME_COARSE    5
-#define CLOCK_MONOTONIC_COARSE   6
 #define CLOCK_BOOTTIME           7
 #define TIMER_ABSTIME            1
 
@@ -171,8 +155,6 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define EPOLLONESHOT (1U << 30)
 
 /* ── signals (asm/signal.h, asm-generic/siginfo.h) ── */
-#define SIGHUP     1
-#define SIGINT     2
 #define SIGQUIT    3
 #define SIGILL     4
 #define SIGTRAP    5
@@ -180,12 +162,8 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define SIGBUS     7
 #define SIGFPE     8
 #define SIGKILL    9
-#define SIGUSR1   10
 #define SIGSEGV   11
-#define SIGUSR2   12
 #define SIGPIPE   13
-#define SIGALRM   14
-#define SIGTERM   15
 #define SIGCHLD   17
 #define SIGCONT   18
 #define SIGSTOP   19
@@ -204,8 +182,6 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
 #define SA_NOCLDWAIT 0x00000002
-#define SA_SIGINFO   0x00000004
-#define SA_RESTORER  0x04000000
 #define SA_ONSTACK   0x08000000
 #define SA_RESTART   0x10000000
 #define SA_NODEFER   0x40000000
@@ -270,7 +246,6 @@ struct ucontext {
 /* ── process ── */
 #define CSIGNAL              0x000000FF
 #define CLONE_VM             0x00000100
-#define CLONE_FS             0x00000200
 #define CLONE_FILES          0x00000400
 #define CLONE_SIGHAND        0x00000800
 #define CLONE_VFORK          0x00004000
@@ -303,7 +278,6 @@ struct clone_args {
 #define FUTEX_WAKE_OP       5
 #define FUTEX_WAIT_BITSET   9
 #define FUTEX_WAKE_BITSET  10
-#define FUTEX_PRIVATE_FLAG  128
 #define FUTEX_CLOCK_REALTIME 256
 #define FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFU
 struct rlimit { uint64_t rlim_cur; uint64_t rlim_max; };
@@ -323,7 +297,6 @@ struct sysinfo {
 };
 
 /* ── memory ── */
-#define PROT_NONE  0x0
 #define PROT_READ  0x1
 #define PROT_WRITE 0x2
 #define PROT_EXEC  0x4
@@ -334,7 +307,6 @@ struct sysinfo {
 #define MAP_FIXED           0x10
 #define MAP_ANONYMOUS       0x20
 #define MAP_GROWSDOWN       0x0100
-#define MAP_POPULATE        0x8000
 #define MAP_FIXED_NOREPLACE 0x100000
 #define MREMAP_MAYMOVE 1
 #define MREMAP_FIXED   2
@@ -361,14 +333,12 @@ struct termios { uint32_t c_iflag, c_oflag, c_cflag, c_lflag; uint8_t c_line; ui
 #define AF_INET   2
 #define SOCK_STREAM    1
 #define SOCK_DGRAM     2
-#define SOCK_SEQPACKET 5
 #define SOCK_TYPE_MASK 0xF
 #define SOCK_NONBLOCK  O_NONBLOCK
 #define SOCK_CLOEXEC   O_CLOEXEC
 #define SOL_SOCKET 1
 #define SCM_RIGHTS 1
 #define SO_TYPE    3
-#define SO_ERROR   4
 #define SHUT_RD   0
 #define SHUT_WR   1
 #define SHUT_RDWR 2
