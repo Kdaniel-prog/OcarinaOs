@@ -88,8 +88,9 @@ static void virtio_block_initialize_device(const pci_device_t *pci_device) {
     }
     pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     int64_t features = virtio_transport_negotiate(&device->transport, VIRTIO_BLOCK_FEATURE_READ_ONLY);
-    if (features < 0 || !virtio_transport_setup_queue(&device->transport, 0, VIRTQUEUE_ENTRIES, &device->queue) ||
-        !dma_allocate(1, &device->request_page)) {
+    int request_page_ready = features >= 0 && dma_allocate(1, &device->request_page);
+    if (!request_page_ready || !virtio_transport_setup_queue(&device->transport, 0, VIRTQUEUE_ENTRIES, &device->queue)) {
+        if (request_page_ready) dma_free(device->request_page.physical_address, 1);
         virtio_transport_set_failed(&device->transport);
         serial_puts("[virtio-blk] device setup failed\n");
         return;

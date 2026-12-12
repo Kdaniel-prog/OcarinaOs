@@ -203,19 +203,20 @@ int address_space_protect(address_space_t *space, uint64_t start, uint64_t lengt
 
 /* ── Demand paging ───────────────────────────────────────────────────── */
 
+/* *owned = the PTE holds a page reference; device RAM (GEM, /dev/shm) and file pages are referenced so they outlive their owner. */
 static int region_fill_page(memory_region_t *region, uint64_t page_address, uint64_t *physical_out, int *owned) {
     uint64_t offset = page_address - region->start;
     *owned = 1;
     if (region->kind == REGION_DEVICE) {
         *physical_out = region->device_physical + offset;
-        *owned = 0;
+        *owned = pmm_page_reference(*physical_out);
         return 0;
     }
     if (region->kind == REGION_FILE_SHARED && region->vnode->ops && region->vnode->ops->page) {
         uint64_t physical = region->vnode->ops->page(region->vnode, (region->file_offset + offset) / USER_PAGE_SIZE);
         if (!physical) return -ENOMEM;
         *physical_out = physical;
-        *owned = 0;
+        *owned = pmm_page_reference(physical);
         return 0;
     }
     uint8_t *page = zeroed_page(physical_out);
@@ -301,7 +302,10 @@ address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_
             uint64_t *pte = vmm_get_pte(source->pagemap, address, 0);
             if (!pte || !(*pte & VMM_PRESENT)) continue;
             uint64_t physical = *pte & VMM_ADDRESS_MASK;
-            if (*pte & PTE_OWNED_PAGE) {
+            int private_page = region->kind == REGION_ANONYMOUS || region->kind == REGION_FILE_PRIVATE;
+            if ((*pte & PTE_OWNED_PAGE) && !private_page) {
+                pmm_page_reference(physical);
+            } else if (*pte & PTE_OWNED_PAGE) {
                 uint64_t new_physical;
                 void *page = zeroed_page(&new_physical);
                 if (!page) { address_space_release(copy); return NULL; }

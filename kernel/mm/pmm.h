@@ -8,10 +8,13 @@
 /* Builds the allocator from the Limine memory map; its metadata lives in the HHDM so every pagemap sees it. */
 void   pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset);
 
-/* One 4 KiB page charged to tag: physical address, or NULL when memory is exhausted. */
+/* One 4 KiB page charged to tag, with one reference: physical address, or NULL when memory is exhausted. */
 void  *pmm_allocate_page(memory_tag_t tag);
 #define pmm_alloc() pmm_allocate_page(MEMORY_TAG)
+/* Drops one reference; the page is free again when the last one is gone. */
 void   pmm_free(void *page);
+/* Adds a reference to an allocated page; returns 0 (and does nothing) for free pages and memory the PMM does not manage. */
+int    pmm_page_reference(uint64_t physical);
 
 /* page_count physically contiguous pages (DMA rings, kernel stacks): base physical address or NULL. */
 void  *pmm_allocate_contiguous(uint64_t page_count, memory_tag_t tag);

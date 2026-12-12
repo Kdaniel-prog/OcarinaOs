@@ -43,9 +43,7 @@ typedef struct gem_object {
     uint32_t pitch;                  /* 0: layout owned by the host (3D resource) */
     int      host_resource_created;
     int      is_3d;
-    int      mapped;
-    int      exported;
-    vnode_t  dma_buf;
+    vnode_t  dma_buf;                /* PRIME export node; its open files and mappings hold references */
 } gem_object_t;
 
 /* Per-process DRM state (Linux keeps it per open file; see docs/drivers/graphics.md). */

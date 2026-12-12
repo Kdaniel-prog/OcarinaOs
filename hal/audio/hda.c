@@ -377,6 +377,7 @@ int hda_initialize(void) {
     hda_registers = (volatile uint8_t *)vmm_map_mmio(bar.address, bar.size);
     if (!hda_reset_controller() || !hda_setup_rings()) {
         serial_puts("[HDA] controller reset failed\n");
+        if (hda_ring_page.virtual_address) dma_free(hda_ring_page.physical_address, 1);
         return 0;
     }
     uint16_t codecs = hda_read16(HDA_STATE_CHANGE_STATUS) & HDA_CODEC_MASK;
@@ -461,8 +462,13 @@ static hda_stream_t *hda_stream_for(int is_output) { return &hda_streams[is_outp
 int16_t *hda_stream_buffer(int is_output, uint32_t *byte_count) {
     hda_stream_t *stream = hda_stream_for(is_output);
     if (!stream->registers) return NULL;
-    if (!stream->buffer.virtual_address &&
-        (!dma_allocate(HDA_STREAM_BUFFER_PAGES, &stream->buffer) || !dma_allocate(1, &stream->descriptor_list))) return NULL;
+    if (!stream->buffer.virtual_address) {
+        if (!dma_allocate(1, &stream->descriptor_list)) return NULL;
+        if (!dma_allocate(HDA_STREAM_BUFFER_PAGES, &stream->buffer)) {
+            dma_free(stream->descriptor_list.physical_address, 1);
+            return NULL;
+        }
+    }
     *byte_count = HDA_STREAM_BUFFER_PAGES * 4096u;
     return (int16_t *)stream->buffer.virtual_address;
 }

@@ -190,7 +190,24 @@ static int process_fully_stopped(const linux_process_t *process) {
     return 1;
 }
 
-void linux_free_dead_processes(void) {
+/* A dead thread that is not running has been switched away from for good (threads run on one CPU). */
+static void free_exited_threads(void) {
+    thread_t *self = sched_current();
+    for (linux_process_t *process = process_table; process; process = process->next_in_table) {
+        thread_t *thread = process->process->threads;
+        while (thread) {
+            thread_t *following = thread->process_next;
+            if (thread->state == THREAD_DEAD && thread != self) {
+                kfree(thread->linux_thread);
+                thread_destroy(thread);
+            }
+            thread = following;
+        }
+    }
+}
+
+void linux_reap_exited_tasks(void) {
+    free_exited_threads();
     linux_process_t **link = &dead_processes;
     while (*link) {
         linux_process_t *process = *link;
@@ -260,6 +277,7 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
 }
 
 void linux_thread_exit(int32_t wait_status) {
+    linux_reap_exited_tasks();
     linux_thread_t *self = linux_current_thread();
     linux_process_t *process = self->process;
     if (self->clear_child_tid && process->address_space &&
@@ -290,7 +308,7 @@ void linux_group_exit(int32_t wait_status) {
 }
 
 int linux_spawn(const char *path, const char *const *argv, const char *const *envp) {
-    linux_free_dead_processes();
+    linux_reap_exited_tasks();
     linux_process_t *process = linux_process_create(NULL);
     if (!process) return -ENOMEM;
     process->files           = fd_table_create();

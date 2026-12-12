@@ -95,7 +95,8 @@ int32_t          linux_pid(const linux_process_t *process);
 linux_process_t *linux_process_create(linux_process_t *parent);
 linux_thread_t  *linux_thread_create(linux_process_t *process, const trap_frame_t *frame);
 void             linux_process_free(linux_process_t *process);
-void             linux_free_dead_processes(void);
+/* Frees exited threads and processes nobody waits for (never the calling thread). */
+void             linux_reap_exited_tasks(void);
 void             linux_thread_exit(int32_t wait_status) __attribute__((noreturn));
 void             linux_group_exit(int32_t wait_status) __attribute__((noreturn));
 void             linux_release_vfork_parent(linux_process_t *process);
