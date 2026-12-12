@@ -136,7 +136,7 @@ char *strstr(const char *text, const char *pattern)
     return pattern_length ? NULL : (char *)text;
 }
 
-ssize_t strscpy(char *destination, const char *source, size_t count)
+ssize_t sized_strscpy(char *destination, const char *source, size_t count)
 {
     size_t length;
     if (count == 0)
@@ -164,7 +164,7 @@ bool sysfs_streq(const char *first, const char *second)
     return *first == '\n' && !first[1] && !*second;
 }
 
-void *kmemdup(const void *source, size_t length, gfp_t flags)
+void *kmemdup_noprof(const void *source, size_t length, gfp_t flags)
 {
     void *copy = kmalloc(length, flags);
     if (copy)

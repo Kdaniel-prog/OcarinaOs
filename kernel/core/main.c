@@ -316,7 +316,8 @@ void kmain(void) {
     wayland_init();
     boot_splash_step(92, "Wayland compositor server...");
 
-    linux_compatibility_initialize();
+    if (linux_compatibility_initialize) linux_compatibility_initialize();
+    else serial_puts("[linux] driver compatibility layer: no Linux drivers built in\n");
 
     serial_puts("[OcarinaOs] All subsystems ready.\n");
     boot_splash_step(100, "Starting userspace...");

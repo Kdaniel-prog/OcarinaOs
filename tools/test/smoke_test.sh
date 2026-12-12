@@ -55,7 +55,7 @@ virgl_checks=(
     "[comp] listening on|compositor started (virgl)"
 )
 linux_compatibility_checks=(
-    "[linux] driver compatibility layer (Linux 6.12 API)|shim started with built-in Linux drivers"
+    "[linux] driver compatibility layer (Linux 6.18 API)|shim started with built-in Linux drivers"
     ": bound to driver virtio-pci|Linux virtio-pci probed the device"
     ": bound to driver virtio_rng|Linux virtio-rng probed the virtio device"
     "registered, read 16 random bytes|random bytes read through the Linux driver"
@@ -109,10 +109,10 @@ fi
 linux_compatibility_available=0
 if [ -f third_party/linux/source/.fetched ]; then
     if make -j"$(nproc)" linux-compatibility-iso >"$work_directory/linux_build.log" 2>&1; then
-        report PASS "Linux 6.12 virtio drivers build against the shim"
+        report PASS "Linux 6.18 virtio drivers build against the shim"
         linux_compatibility_available=1
     else
-        report FAIL "Linux 6.12 virtio drivers build against the shim"
+        report FAIL "Linux 6.18 virtio drivers build against the shim"
         grep -E 'error' "$work_directory/linux_build.log" | head -20
     fi
 fi

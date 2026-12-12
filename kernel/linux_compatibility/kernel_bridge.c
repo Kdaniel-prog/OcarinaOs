@@ -2,6 +2,7 @@
 #include "kernel_bridge.h"
 #include "bus/pci.h"
 #include "cpu/port_io.h"
+#include "cpu/spinlock.h"
 #include "platform/serial.h"
 #include "../mm/pmm.h"
 #include "../mm/vmm.h"
@@ -13,34 +14,37 @@
 #define DRIVER_THREAD_LIMIT   16
 #define DIAGNOSTIC_PORT       0x80   /* a write stalls the bus for about one microsecond */
 
-extern volatile uint64_t tick_count;
-
 typedef struct {
-    thread_t *thread;
-    void    (*entry)(void *argument);
-    void     *argument;
+    thread_t     *thread;
+    void        (*entry)(void *argument);
+    void         *argument;
+    volatile int  wake_pending;
+    volatile int  sleeping;
 } driver_thread_t;
 
 static driver_thread_t driver_threads[DRIVER_THREAD_LIMIT];
+static uint32_t        world_owned;
+static wait_queue_t    world_waiters = WAIT_QUEUE_INITIALIZER;
 
-void *linux_compatibility_pages_allocate(uint64_t page_count) {
+void *linux_compatibility_pages_allocate(unsigned long page_count) {
     void *physical = pmm_alloc_contiguous(page_count);
     return physical ? phys_to_virt((uint64_t)physical) : (void *)0;
 }
 
-void linux_compatibility_pages_free(void *address, uint64_t page_count) {
+void linux_compatibility_pages_free(void *address, unsigned long page_count) {
     pmm_free_contiguous((void *)virt_to_phys(address), page_count);
 }
 
-uint64_t linux_compatibility_virtual_to_physical(const void *address) {
-    return virt_to_phys((void *)address);
+unsigned long linux_compatibility_direct_map_offset(void) {
+    return (unsigned long)phys_to_virt(0);
 }
 
-void *linux_compatibility_physical_to_virtual(uint64_t physical_address) {
-    return phys_to_virt(physical_address);
+unsigned long linux_compatibility_kernel_physical_base(void) {
+    uint64_t *entry = vmm_get_pte(kernel_pagemap, KERNEL_BASE, 0);
+    return entry ? (*entry & VMM_ADDRESS_MASK) : 0;
 }
 
-void *linux_compatibility_map_mmio(uint64_t physical_address, uint64_t size) {
+void *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size) {
     return (void *)vmm_map_mmio(physical_address, size);
 }
 
@@ -48,12 +52,23 @@ void linux_compatibility_serial_write(const char *text) {
     serial_puts(text);
 }
 
-uint64_t linux_compatibility_ticks(void) {
-    return tick_count;
+void linux_compatibility_delay_microseconds(unsigned long microseconds) {
+    while (microseconds--) port_write8(DIAGNOSTIC_PORT, 0);
 }
 
-void linux_compatibility_delay_microseconds(uint64_t microseconds) {
-    while (microseconds--) port_write8(DIAGNOSTIC_PORT, 0);
+/* Taken inside wait_queue_wait's condition, which runs under the scheduler lock. */
+static int world_try_take(void *context) {
+    (void)context;
+    return !__atomic_exchange_n(&world_owned, 1, __ATOMIC_ACQUIRE);
+}
+
+void linux_compatibility_world_acquire(void) {
+    wait_queue_wait(&world_waiters, world_try_take, (void *)0);
+}
+
+void linux_compatibility_world_release(void) {
+    __atomic_store_n(&world_owned, 0, __ATOMIC_RELEASE);
+    wait_queue_wake_all(&world_waiters);
 }
 
 static driver_thread_t *driver_thread_find(const thread_t *thread) {
@@ -64,7 +79,9 @@ static driver_thread_t *driver_thread_find(const thread_t *thread) {
 
 static void driver_thread_trampoline(void) {
     driver_thread_t *self = driver_thread_find(sched_current());
+    linux_compatibility_world_acquire();
     self->entry(self->argument);
+    linux_compatibility_world_release();
     self->thread = (thread_t *)0;
     thread_exit();
 }
@@ -76,9 +93,11 @@ void *linux_compatibility_thread_start(void (*entry)(void *argument), void *argu
     if (!process) return (void *)0;
     thread_t *thread = thread_create(process, driver_thread_trampoline);
     if (!thread) return (void *)0;
-    slot->thread   = thread;
-    slot->entry    = entry;
-    slot->argument = argument;
+    slot->thread       = thread;
+    slot->entry        = entry;
+    slot->argument     = argument;
+    slot->wake_pending = 0;
+    slot->sleeping     = 0;
     sched_add_thread(thread);
     return thread;
 }
@@ -88,18 +107,35 @@ void *linux_compatibility_thread_argument(void) {
     return self ? self->argument : (void *)0;
 }
 
-void linux_compatibility_thread_block(void) {
-    sched_current()->state = THREAD_BLOCKED;
-    sched_yield();
+/* Interrupts stay off from the wake check to the switch; driver threads run on the boot CPU only. */
+void linux_compatibility_thread_block(unsigned long wake_tick) {
+    driver_thread_t *self = driver_thread_find(sched_current());
+    uint64_t flags = interrupts_save_and_disable();
+    linux_compatibility_world_release();
+    if (!self->wake_pending) {
+        self->sleeping = 1;
+        sched_block_current(wake_tick);
+        self->sleeping = 0;
+    }
+    self->wake_pending = 0;
+    interrupts_restore(flags);
+    linux_compatibility_world_acquire();
 }
 
 void linux_compatibility_thread_wake(void *thread) {
-    thread_t *sleeper = thread;
-    if (sleeper->state == THREAD_BLOCKED) sched_add_thread(sleeper);
+    uint64_t flags = interrupts_save_and_disable();
+    driver_thread_t *sleeper = driver_thread_find(thread);
+    if (sleeper) {
+        sleeper->wake_pending = 1;
+        if (sleeper->sleeping) sched_wake(sleeper->thread);
+    }
+    interrupts_restore(flags);
 }
 
 void linux_compatibility_thread_yield(void) {
+    linux_compatibility_world_release();
     sched_yield();
+    linux_compatibility_world_acquire();
 }
 
 int linux_compatibility_pci_device_count(void) {
@@ -143,7 +179,7 @@ int linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pc
     return 1;
 }
 
-int64_t linux_compatibility_file_size(const char *path) {
+long linux_compatibility_file_size(const char *path) {
     vnode_t *file;
     if (vfs_open(path, VFS_O_RDONLY, &file) != 0) return -1;
     int64_t size = file->size;
@@ -151,7 +187,7 @@ int64_t linux_compatibility_file_size(const char *path) {
     return size;
 }
 
-int linux_compatibility_file_read(const char *path, void *buffer, uint64_t size) {
+int linux_compatibility_file_read(const char *path, void *buffer, unsigned long size) {
     vnode_t *file;
     if (vfs_open(path, VFS_O_RDONLY, &file) != 0) return 0;
     int64_t bytes_read = vfs_read(file, buffer, 0, size);

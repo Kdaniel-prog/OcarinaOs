@@ -1,20 +1,48 @@
-# Opt-in proof: unmodified Linux 6.12 drivers built against the shim (see docs/drivers/linux-driver-compatibility.md).
+# Opt-in: the shim and unmodified Linux 6.18 code, built against Linux's own headers (see docs/drivers/linux-driver-compatibility.md).
 # The source is fetched into third_party/linux (ignored by git); the default build never needs it.
 
-LINUX_UPSTREAM_TAG     := v6.12
+LINUX_UPSTREAM_TAG     := v6.18
 LINUX_UPSTREAM_SOURCE  := third_party/linux/source
 LINUX_UPSTREAM_OUTPUT  := third_party/linux/build
 LINUX_UPSTREAM_ISO     := $(LINUX_UPSTREAM_OUTPUT)/ocarina-linux-compatibility.iso
-LINUX_UPSTREAM_SPARSE_PATHS := /drivers/virtio/ /drivers/char/hw_random/virtio-rng.c \
-                               '/include/linux/virtio*.h' '/include/uapi/linux/virtio*.h' /COPYING
-LINUX_UPSTREAM_SOURCES := drivers/virtio/virtio.c drivers/virtio/virtio_anchor.c drivers/virtio/virtio_ring.c \
+LINUX_UPSTREAM_CONFIG  := $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/linux.config
+LINUX_UPSTREAM_PREPARED := $(LINUX_UPSTREAM_OUTPUT)/include/generated/autoconf.h
+
+LINUX_UPSTREAM_SPARSE_PATHS := /COPYING /Makefile /include/ /arch/x86/include/ \
+                               /arch/x86/entry/syscalls/syscall_64.tbl /arch/x86/tools/cpufeaturemasks.awk \
+                               /scripts/syscallhdr.sh /kernel/bounds.c /kernel/time/timeconst.bc \
+                               /lib/iomap.c /drivers/pci/iomap.c /drivers/pci/pci.h /lib/idr.c /lib/xarray.c /lib/radix-tree.[ch] \
+                               /lib/scatterlist.c /lib/refcount.c /lib/find_bit.c /lib/bitmap.c /lib/hweight.c \
+                               /drivers/virtio/ /drivers/char/hw_random/virtio-rng.c
+LINUX_UPSTREAM_SOURCES := lib/iomap.c drivers/pci/iomap.c lib/idr.c lib/xarray.c lib/radix-tree.c \
+                          lib/scatterlist.c lib/refcount.c lib/find_bit.c lib/bitmap.c lib/hweight.c \
+                          drivers/virtio/virtio.c drivers/virtio/virtio_anchor.c drivers/virtio/virtio_ring.c \
                           drivers/virtio/virtio_pci_common.c drivers/virtio/virtio_pci_modern.c \
                           drivers/virtio/virtio_pci_modern_dev.c drivers/char/hw_random/virtio-rng.c
 LINUX_UPSTREAM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_UPSTREAM_SOURCES))
+LINUX_UPSTREAM_COMBINED := $(LINUX_UPSTREAM_OUTPUT)/linux.o
+LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/shim/, \
+            memory.o string.o format.o printk.o random.o scheduling.o rcu.o timer.o interrupt.o workqueue.o \
+            device.o pci.o io.o dma.o firmware.o hw_random.o module.o)
 
-# Upstream warnings stay visible but are not counted by the warning ratchet (the smoke test builds this target separately).
-LINUX_UPSTREAM_CFLAGS  := $(LINUX_COMPATIBILITY_BASE_CFLAGS) -Wall \
-                          -I$(LINUX_UPSTREAM_SOURCE)/include -I$(LINUX_UPSTREAM_SOURCE)/include/uapi
+# Search order of Kbuild's LINUXINCLUDE; the shim's include/ comes first so it can replace single arch headers.
+LINUX_UPSTREAM_INCLUDE_DIRECTORIES := $(LINUX_UPSTREAM_SOURCE)/arch/x86/include \
+            $(LINUX_UPSTREAM_OUTPUT)/arch/x86/include/generated $(LINUX_UPSTREAM_SOURCE)/include $(LINUX_UPSTREAM_OUTPUT)/include \
+            $(LINUX_UPSTREAM_SOURCE)/arch/x86/include/uapi $(LINUX_UPSTREAM_OUTPUT)/arch/x86/include/generated/uapi \
+            $(LINUX_UPSTREAM_SOURCE)/include/uapi $(LINUX_UPSTREAM_OUTPUT)/include/generated/uapi
+LINUX_UPSTREAM_FORCED_INCLUDES := -include $(LINUX_UPSTREAM_SOURCE)/include/linux/kconfig.h \
+                                  -include $(LINUX_UPSTREAM_SOURCE)/include/linux/compiler_types.h
+# Kbuild's code-generation flags for x86-64; they must match because the headers' inline assembly assumes them.
+LINUX_UPSTREAM_BASE_CFLAGS := $(LINUX_COMPATIBILITY_BASE_CFLAGS) -fshort-wchar -funsigned-char -fno-asynchronous-unwind-tables \
+            -mno-3dnow -mno-avx -fno-jump-tables -fno-stack-check -I$(LINUX_COMPATIBILITY_DIRECTORY)/include
+# The shim is our code: every warning stops the build. Linux headers are system headers for it.
+LINUX_SHIM_CFLAGS      := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wextra -Werror \
+            $(addprefix -isystem ,$(LINUX_UPSTREAM_INCLUDE_DIRECTORIES)) $(LINUX_UPSTREAM_FORCED_INCLUDES)
+# Upstream warnings stay visible but are not counted by the warning ratchet; the -Wno set is Kbuild's.
+LINUX_UPSTREAM_CFLAGS  := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wno-pointer-sign -Wno-format-security -Wno-trigraphs \
+            -Wno-frame-address -Wno-address-of-packed-member -Wno-unused-but-set-variable -Wno-unused-const-variable \
+            -Wno-dangling-pointer -Wno-stringop-truncation -Wno-array-bounds -Wno-alloc-size-larger-than \
+            $(addprefix -I,$(LINUX_UPSTREAM_INCLUDE_DIRECTORIES)) $(LINUX_UPSTREAM_FORCED_INCLUDES)
 
 .PHONY: linux-compatibility-fetch linux-compatibility-iso
 
@@ -22,17 +50,41 @@ linux-compatibility-fetch:
 	bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/fetch.sh $(LINUX_UPSTREAM_TAG) $(LINUX_UPSTREAM_SOURCE) \
 		$(LINUX_UPSTREAM_SPARSE_PATHS)
 
-$(LINUX_UPSTREAM_OUTPUT)/%.o: $(LINUX_UPSTREAM_SOURCE)/%.c
+$(LINUX_UPSTREAM_PREPARED): $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/prepare.sh $(LINUX_UPSTREAM_CONFIG) \
+                            $(LINUX_UPSTREAM_SOURCE)/.fetched
+	bash $< $(LINUX_UPSTREAM_SOURCE) $(LINUX_UPSTREAM_OUTPUT) $(LINUX_UPSTREAM_CONFIG) \
+		$(LINUX_COMPATIBILITY_DIRECTORY)/include $(CC)
+	@echo "[GEN] Linux $(LINUX_UPSTREAM_TAG) generated headers"
+
+$(LINUX_SHIM_OBJECTS): $(LINUX_UPSTREAM_OUTPUT)/shim/%.o: $(LINUX_COMPATIBILITY_DIRECTORY)/%.c $(LINUX_UPSTREAM_PREPARED)
 	@mkdir -p $(dir $@)
-	$(CC) $(LINUX_UPSTREAM_CFLAGS) -DKBUILD_MODNAME='"$(subst -,_,$(basename $(notdir $<)))"' -c $< -o $@
+	$(CC) $(LINUX_SHIM_CFLAGS) -DKBUILD_MODNAME='"linux_compatibility"' -D__KBUILD_MODNAME=kmod_linux_compatibility \
+		-DKBUILD_MODFILE='"linux_compatibility"' \
+		-c $< -o $@
+	@echo "[CC] $< (shim, Linux $(LINUX_UPSTREAM_TAG) headers)"
+
+# Kbuild names a built-in object after its module; files of a multi-file module set LINUX_MODULE_NAME.
+$(LINUX_UPSTREAM_OUTPUT)/%.o: LINUX_MODULE_NAME = $(subst -,_,$(basename $(notdir $<)))
+$(addprefix $(LINUX_UPSTREAM_OUTPUT)/drivers/virtio/, virtio_pci_common.o virtio_pci_modern.o): LINUX_MODULE_NAME = virtio_pci
+$(LINUX_UPSTREAM_OUTPUT)/%.o: $(LINUX_UPSTREAM_SOURCE)/%.c $(LINUX_UPSTREAM_PREPARED)
+	@mkdir -p $(dir $@)
+	$(CC) $(LINUX_UPSTREAM_CFLAGS) -DKBUILD_MODNAME='"$(LINUX_MODULE_NAME)"' -D__KBUILD_MODNAME=kmod_$(LINUX_MODULE_NAME) \
+		-DKBUILD_BASENAME='"$(subst -,_,$(basename $(notdir $<)))"' -DKBUILD_MODFILE='"$(LINUX_MODULE_NAME)"' -c $< -o $@
 	@echo "[CC] $< (Linux $(LINUX_UPSTREAM_TAG))"
 
--include $(LINUX_UPSTREAM_OBJECTS:.o=.d)
+-include $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d)
 
-linux-compatibility-iso: iso $(LINUX_UPSTREAM_OBJECTS)
+# Shim and upstream objects become one relocatable object whose symbols cannot collide with the kernel's.
+$(LINUX_UPSTREAM_COMBINED): $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS) $(OBJS) \
+                            $(addprefix $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/, isolate.sh linux.ld)
+	$(LD) -r -T $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/linux.ld -o $@.whole $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS)
+	bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/isolate.sh $@.whole $@ $(OBJS)
+	rm $@.whole
+
+linux-compatibility-iso: iso $(LINUX_UPSTREAM_COMBINED)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT)/iso
 	cp -r iso $(LINUX_UPSTREAM_OUTPUT)/iso
-	$(LD) $(LDFLAGS) -o $(LINUX_UPSTREAM_OUTPUT)/iso/kernel/ocarina.elf \
-		$(OBJS) $(LINUX_UPSTREAM_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY)
+	$(LD) $(LDFLAGS) --defsym=jiffies=tick_count --defsym=jiffies_64=tick_count \
+		-o $(LINUX_UPSTREAM_OUTPUT)/iso/kernel/ocarina.elf $(OBJS) $(LINUX_UPSTREAM_COMBINED) $(LINUX_COMPATIBILITY_LIBRARY)
 	$(call iso_create,$(LINUX_UPSTREAM_OUTPUT)/iso,$(LINUX_UPSTREAM_ISO))
 	@echo "[ISO] $(LINUX_UPSTREAM_ISO) ready."

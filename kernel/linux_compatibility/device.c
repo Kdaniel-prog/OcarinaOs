@@ -14,6 +14,17 @@ struct bus_private {
     struct list_head       entry;
 };
 
+/* The driver core's private halves (drivers/base/base.h); upstream headers leave them opaque. */
+struct device_private {
+    struct list_head bus_entry;
+    struct device   *device;
+};
+
+struct driver_private {
+    struct list_head      bus_entry;
+    struct device_driver *driver;
+};
+
 struct devres_node {
     struct list_head entry;
     void           (*action)(void *data);
@@ -22,6 +33,8 @@ struct devres_node {
 };
 
 static LIST_HEAD(registered_buses);
+
+static void devres_release_all(struct device *dev);
 
 static struct bus_private *bus_private_find(const struct bus_type *bus)
 {
@@ -53,26 +66,6 @@ void bus_unregister(const struct bus_type *bus)
     }
 }
 
-int bus_for_each_dev(const struct bus_type *bus, struct device *start, void *data,
-                     int (*function)(struct device *dev, void *data))
-{
-    struct bus_private *private = bus_private_find(bus);
-    struct device *dev;
-    bool started = start == NULL;
-    if (!private)
-        return -EINVAL;
-    list_for_each_entry(dev, &private->devices, bus_list_entry) {
-        if (!started) {
-            started = dev == start;
-            continue;
-        }
-        int result = function(dev, data);
-        if (result)
-            return result;
-    }
-    return 0;
-}
-
 int dev_set_name(struct device *dev, const char *format, ...)
 {
     va_list arguments;
@@ -91,7 +84,6 @@ void device_initialize(struct device *dev)
     kref_init(&dev->kobj.kref);
     spin_lock_init(&dev->devres_lock);
     INIT_LIST_HEAD(&dev->devres_head);
-    INIT_LIST_HEAD(&dev->bus_list_entry);
 }
 
 bool linux_compatibility_driver_attach(struct device *dev, struct device_driver *driver)
@@ -126,6 +118,13 @@ static void driver_detach(struct device *dev)
 
 int device_add(struct device *dev)
 {
+    if (!dev->p) {
+        dev->p = kzalloc(sizeof(*dev->p), GFP_KERNEL);
+        if (!dev->p)
+            return -ENOMEM;
+        dev->p->device = dev;
+        INIT_LIST_HEAD(&dev->p->bus_entry);
+    }
     if (dev->init_name) {
         int error = dev_set_name(dev, "%s", dev->init_name);
         if (error)
@@ -137,13 +136,12 @@ int device_add(struct device *dev)
     if (!dev->kobj.name)
         return -EINVAL;
     get_device(dev->parent);
-    dev->registered = true;
     struct bus_private *private = dev->bus ? bus_private_find(dev->bus) : NULL;
     if (private) {
-        struct device_driver *driver;
-        list_add_tail(&dev->bus_list_entry, &private->devices);
-        list_for_each_entry(driver, &private->drivers, bus_list_entry)
-            if (linux_compatibility_driver_attach(dev, driver))
+        struct driver_private *driver;
+        list_add_tail(&dev->p->bus_entry, &private->devices);
+        list_for_each_entry(driver, &private->drivers, bus_entry)
+            if (linux_compatibility_driver_attach(dev, driver->driver))
                 break;
     }
     return 0;
@@ -158,8 +156,7 @@ int device_register(struct device *dev)
 void device_del(struct device *dev)
 {
     driver_detach(dev);
-    list_del_init(&dev->bus_list_entry);
-    dev->registered = false;
+    list_del_init(&dev->p->bus_entry);
     put_device(dev->parent);
 }
 
@@ -167,12 +164,14 @@ static void device_release(struct kref *kref)
 {
     struct device *dev = container_of(kref, struct device, kobj.kref);
     const char *name = dev->kobj.name;
+    struct device_private *private = dev->p;
     if (dev->release)
         dev->release(dev);
     else if (dev->type && dev->type->release)
         dev->type->release(dev);
     else
         printk(KERN_WARNING "device %s has no release function\n", name);
+    kfree(private);
     kfree(name);
 }
 
@@ -198,28 +197,34 @@ void device_unregister(struct device *dev)
 int driver_register(struct device_driver *driver)
 {
     struct bus_private *private = bus_private_find(driver->bus);
-    struct device *dev;
+    struct device_private *device;
     if (!private)
         return -EINVAL;
-    list_add_tail(&driver->bus_list_entry, &private->drivers);
-    list_for_each_entry(dev, &private->devices, bus_list_entry)
-        linux_compatibility_driver_attach(dev, driver);
+    driver->p = kzalloc(sizeof(*driver->p), GFP_KERNEL);
+    if (!driver->p)
+        return -ENOMEM;
+    driver->p->driver = driver;
+    list_add_tail(&driver->p->bus_entry, &private->drivers);
+    list_for_each_entry(device, &private->devices, bus_entry)
+        linux_compatibility_driver_attach(device->device, driver);
     return 0;
 }
 
 void driver_unregister(struct device_driver *driver)
 {
     struct bus_private *private = bus_private_find(driver->bus);
-    struct device *dev;
-    if (!private)
+    struct device_private *device;
+    if (!private || !driver->p)
         return;
-    list_for_each_entry(dev, &private->devices, bus_list_entry)
-        if (dev->driver == driver)
-            driver_detach(dev);
-    list_del(&driver->bus_list_entry);
+    list_for_each_entry(device, &private->devices, bus_entry)
+        if (device->device->driver == driver)
+            driver_detach(device->device);
+    list_del(&driver->p->bus_entry);
+    kfree(driver->p);
+    driver->p = NULL;
 }
 
-static struct devres_node *devres_add(struct device *dev, size_t size, gfp_t flags)
+static struct devres_node *devres_node_create(struct device *dev, size_t size, gfp_t flags)
 {
     struct devres_node *node = kmalloc(sizeof(*node) + size, flags);
     unsigned long irq_flags;
@@ -233,7 +238,7 @@ static struct devres_node *devres_add(struct device *dev, size_t size, gfp_t fla
     return node;
 }
 
-static struct devres_node *devres_take(struct device *dev, const void *data, void (*action)(void *data))
+static struct devres_node *devres_node_take(struct device *dev, const void *data, void (*action)(void *data))
 {
     struct devres_node *node;
     unsigned long irq_flags;
@@ -251,13 +256,13 @@ static struct devres_node *devres_take(struct device *dev, const void *data, voi
 
 void *devm_kmalloc(struct device *dev, size_t size, gfp_t flags)
 {
-    struct devres_node *node = devres_add(dev, size, flags);
+    struct devres_node *node = devres_node_create(dev, size, flags);
     return node ? node->data : NULL;
 }
 
 void devm_kfree(struct device *dev, const void *pointer)
 {
-    kfree(devres_take(dev, pointer, NULL));
+    kfree(devres_node_take(dev, pointer, NULL));
 }
 
 char *devm_kstrdup(struct device *dev, const char *text, gfp_t flags)
@@ -269,9 +274,10 @@ char *devm_kstrdup(struct device *dev, const char *text, gfp_t flags)
     return copy;
 }
 
-int devm_add_action(struct device *dev, void (*action)(void *data), void *data)
+int __devm_add_action(struct device *dev, void (*action)(void *data), void *data, const char *name)
 {
-    struct devres_node *node = devres_add(dev, 0, GFP_KERNEL);
+    (void)name;
+    struct devres_node *node = devres_node_create(dev, 0, GFP_KERNEL);
     if (!node)
         return -ENOMEM;
     node->action = action;
@@ -279,12 +285,14 @@ int devm_add_action(struct device *dev, void (*action)(void *data), void *data)
     return 0;
 }
 
-void devm_remove_action(struct device *dev, void (*action)(void *data), void *data)
+int devm_remove_action_nowarn(struct device *dev, void (*action)(void *data), void *data)
 {
-    kfree(devres_take(dev, data, action));
+    struct devres_node *node = devres_node_take(dev, data, action);
+    kfree(node);
+    return node ? 0 : -ENOENT;
 }
 
-void devres_release_all(struct device *dev)
+static void devres_release_all(struct device *dev)
 {
     unsigned long irq_flags;
     for (;;) {

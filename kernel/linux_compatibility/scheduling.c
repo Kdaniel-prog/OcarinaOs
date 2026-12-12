@@ -1,51 +1,120 @@
-/* kernel/linux_compatibility/scheduling.c — tasks, wait queues, completions, mutexes and rwsems over OcarinaOs threads. */
+/* kernel/linux_compatibility/scheduling.c — tasks, wait queues, completions, mutexes and rwsems over OcarinaOs threads (see docs/drivers/linux-driver-compatibility.md). */
 #include <linux/sched.h>
+#include <linux/sched/task.h>
 #include <linux/wait.h>
+#include <linux/swait.h>
 #include <linux/completion.h>
 #include <linux/mutex.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/bug.h>
+#include <linux/cpuhotplug.h>
+#include <linux/bottom_half.h>
 #include "kernel_bridge.h"
+#include "internal.h"
+
+#define RWSEM_WRITER_HOLDS (-1L)
+
+/* Linux's x86 per-CPU "current"; on this uniprocessor configuration it is a plain variable the world lock owner sets. */
+DEFINE_PER_CPU_CACHE_HOT(struct task_struct *, current_task);
+DEFINE_PER_CPU_CACHE_HOT(int, __preempt_count);
+struct cpumask __cpu_possible_mask = { CPU_BITS_CPU0 };
+struct cpumask __cpu_online_mask = { CPU_BITS_CPU0 };
+
+struct shim_task {
+    struct task_struct task;
+    void              *kernel_thread;
+    void             (*entry)(void *argument);
+    void              *argument;
+};
+
+/* A sleeper on a mutex, rwsem or completion; the world lock makes check-then-sleep atomic. */
+struct shim_waiter {
+    struct list_head    entry;
+    struct task_struct *task;
+};
+
+static struct shim_task *shim_task_of(struct task_struct *task)
+{
+    return container_of(task, struct shim_task, task);
+}
 
 static void task_trampoline(void *argument)
 {
-    struct task_struct *task = argument;
-    task->entry(task->argument);
-    kfree(task);
+    struct shim_task *shim = argument;
+    this_cpu_write(current_task, &shim->task);
+    shim->entry(shim->argument);
+    this_cpu_write(current_task, NULL);
+    kfree(shim);
 }
 
 struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument), void *argument, const char *name)
 {
-    struct task_struct *task = kzalloc(sizeof(*task), GFP_KERNEL);
-    if (!task)
+    struct shim_task *shim = kzalloc(sizeof(*shim), GFP_KERNEL);
+    if (!shim)
         return NULL;
-    task->__state = TASK_RUNNING;
-    task->entry = entry;
-    task->argument = argument;
-    strscpy(task->comm, name, sizeof(task->comm));
-    task->kernel_thread = linux_compatibility_thread_start(task_trampoline, task);
-    if (!task->kernel_thread) {
-        kfree(task);
+    shim->task.__state = TASK_RUNNING;
+    shim->entry = entry;
+    shim->argument = argument;
+    strscpy(shim->task.comm, name, sizeof(shim->task.comm));
+    shim->kernel_thread = linux_compatibility_thread_start(task_trampoline, shim);
+    if (!shim->kernel_thread) {
+        kfree(shim);
         return NULL;
     }
-    return task;
+    return &shim->task;
 }
 
-struct task_struct *get_current(void)
+/* Gives up the world lock until woken or until wake_tick (0 = none); "current" is ours again afterwards. */
+static void task_block(unsigned long wake_tick)
 {
-    struct task_struct *task = linux_compatibility_thread_argument();
-    BUG_ON(!task);
-    return task;
+    struct task_struct *self = current;
+    linux_compatibility_thread_block(wake_tick);
+    this_cpu_write(current_task, self);
+}
+
+static void task_yield(void)
+{
+    struct task_struct *self = current;
+    linux_compatibility_thread_yield();
+    this_cpu_write(current_task, self);
 }
 
 void schedule(void)
 {
-    if (READ_ONCE(current->__state) != TASK_RUNNING)
-        linux_compatibility_thread_block();
+    if (READ_ONCE(current->__state) == TASK_RUNNING)
+        task_yield();
     else
-        linux_compatibility_thread_yield();
+        task_block(0);
+}
+
+long schedule_timeout(long timeout)
+{
+    if (timeout == MAX_SCHEDULE_TIMEOUT) {
+        schedule();
+        return timeout;
+    }
+    unsigned long expires = jiffies + timeout;
+    if (READ_ONCE(current->__state) == TASK_RUNNING)
+        task_yield();
+    else
+        task_block(expires);
+    __set_current_state(TASK_RUNNING);
+    long remaining = (long)(expires - jiffies);
+    return remaining < 0 ? 0 : remaining;
+}
+
+long schedule_timeout_uninterruptible(long timeout)
+{
+    __set_current_state(TASK_UNINTERRUPTIBLE);
+    return schedule_timeout(timeout);
+}
+
+long schedule_timeout_interruptible(long timeout)
+{
+    __set_current_state(TASK_INTERRUPTIBLE);
+    return schedule_timeout(timeout);
 }
 
 int wake_up_process(struct task_struct *task)
@@ -53,23 +122,84 @@ int wake_up_process(struct task_struct *task)
     if (READ_ONCE(task->__state) == TASK_RUNNING)
         return 0;
     WRITE_ONCE(task->__state, TASK_RUNNING);
-    linux_compatibility_thread_wake(task->kernel_thread);
+    linux_compatibility_thread_wake(shim_task_of(task)->kernel_thread);
     return 1;
 }
 
-void yield(void)
+/* Softirqs run in their own threads here, so re-enabling bottom halves has nothing to run. */
+void __local_bh_enable_ip(unsigned long instruction_pointer, unsigned int count)
 {
-    linux_compatibility_thread_yield();
+    (void)instruction_pointer;
+    __preempt_count_sub(count);
 }
 
-int _cond_resched(void)
+/* Linux code sees one CPU that never goes away, so there is nothing to call back. */
+int __cpuhp_setup_state(enum cpuhp_state state, const char *name, bool invoke, int (*startup)(unsigned int cpu),
+                        int (*teardown)(unsigned int cpu), bool multi_instance)
 {
-    linux_compatibility_thread_yield();
+    (void)name;
+    (void)teardown;
+    (void)multi_instance;
+    int error = invoke && startup ? startup(0) : 0;
+    return error ? error : (state == CPUHP_AP_ONLINE_DYN ? CPUHP_AP_ONLINE_DYN : 0);
+}
+
+int __cond_resched(void)
+{
+    task_yield();
     return 1;
 }
 
-void __init_waitqueue_head(struct wait_queue_head *head)
+void msleep(unsigned int milliseconds)
 {
+    long timeout = (long)msecs_to_jiffies(milliseconds) + 1;
+    while (timeout)
+        timeout = schedule_timeout_uninterruptible(timeout);
+}
+
+void usleep_range_state(unsigned long minimum_microseconds, unsigned long maximum_microseconds, unsigned int state)
+{
+    (void)maximum_microseconds;
+    long timeout = (long)usecs_to_jiffies(minimum_microseconds) + 1;
+    while (timeout) {
+        __set_current_state(state);
+        timeout = schedule_timeout(timeout);
+    }
+}
+
+static void shim_waiters_wake_all(struct list_head *waiters)
+{
+    struct shim_waiter *waiter;
+    list_for_each_entry(waiter, waiters, entry)
+        wake_up_process(waiter->task);
+}
+
+static void shim_waiters_wake_first(struct list_head *waiters)
+{
+    struct shim_waiter *waiter = list_first_entry_or_null(waiters, struct shim_waiter, entry);
+    if (waiter)
+        wake_up_process(waiter->task);
+}
+
+/* Sleeps until try_take succeeds; returns early with false once a timeout of 'timeout' jiffies has passed. */
+static bool shim_wait(struct list_head *waiters, bool (*try_take)(void *object), void *object, long timeout)
+{
+    struct shim_waiter waiter = { .task = current };
+    while (!try_take(object)) {
+        if (timeout == 0)
+            return false;
+        list_add_tail(&waiter.entry, waiters);
+        __set_current_state(TASK_UNINTERRUPTIBLE);
+        timeout = schedule_timeout(timeout);
+        list_del(&waiter.entry);
+    }
+    return true;
+}
+
+void __init_waitqueue_head(struct wait_queue_head *head, const char *name, struct lock_class_key *key)
+{
+    (void)name;
+    (void)key;
     spin_lock_init(&head->lock);
     INIT_LIST_HEAD(&head->head);
 }
@@ -84,9 +214,9 @@ int default_wake_function(struct wait_queue_entry *entry, unsigned int mode, int
     return wake_up_process(task);
 }
 
-int autoremove_wake_function(struct wait_queue_entry *entry, unsigned int mode, int flags, void *key)
+int autoremove_wake_function(struct wait_queue_entry *entry, unsigned int mode, int sync, void *key)
 {
-    int woken = default_wake_function(entry, mode, flags, key);
+    int woken = default_wake_function(entry, mode, sync, key);
     if (woken)
         list_del_init(&entry->entry);
     return woken;
@@ -110,38 +240,27 @@ static void wait_queue_insert(struct wait_queue_head *head, struct wait_queue_en
 
 void add_wait_queue(struct wait_queue_head *head, struct wait_queue_entry *entry)
 {
-    unsigned long flags;
-    spin_lock_irqsave(&head->lock, flags);
     entry->flags &= ~WQ_FLAG_EXCLUSIVE;
     wait_queue_insert(head, entry);
-    spin_unlock_irqrestore(&head->lock, flags);
 }
 
 void add_wait_queue_exclusive(struct wait_queue_head *head, struct wait_queue_entry *entry)
 {
-    unsigned long flags;
-    spin_lock_irqsave(&head->lock, flags);
     entry->flags |= WQ_FLAG_EXCLUSIVE;
     wait_queue_insert(head, entry);
-    spin_unlock_irqrestore(&head->lock, flags);
 }
 
 void remove_wait_queue(struct wait_queue_head *head, struct wait_queue_entry *entry)
 {
-    unsigned long flags;
-    spin_lock_irqsave(&head->lock, flags);
+    (void)head;
     list_del_init(&entry->entry);
-    spin_unlock_irqrestore(&head->lock, flags);
 }
 
 long prepare_to_wait_event(struct wait_queue_head *head, struct wait_queue_entry *entry, int state)
 {
-    unsigned long flags;
-    spin_lock_irqsave(&head->lock, flags);
     if (list_empty(&entry->entry))
         wait_queue_insert(head, entry);
     set_current_state(state);
-    spin_unlock_irqrestore(&head->lock, flags);
     return 0;
 }
 
@@ -151,80 +270,91 @@ void prepare_to_wait(struct wait_queue_head *head, struct wait_queue_entry *entr
     prepare_to_wait_event(head, entry, state);
 }
 
-void prepare_to_wait_exclusive(struct wait_queue_head *head, struct wait_queue_entry *entry, int state)
+bool prepare_to_wait_exclusive(struct wait_queue_head *head, struct wait_queue_entry *entry, int state)
 {
+    bool was_empty = list_empty(&head->head);
     entry->flags |= WQ_FLAG_EXCLUSIVE;
     prepare_to_wait_event(head, entry, state);
+    return was_empty;
 }
 
 void finish_wait(struct wait_queue_head *head, struct wait_queue_entry *entry)
 {
-    unsigned long flags;
+    (void)head;
     __set_current_state(TASK_RUNNING);
-    if (!list_empty(&entry->entry)) {
-        spin_lock_irqsave(&head->lock, flags);
-        list_del_init(&entry->entry);
-        spin_unlock_irqrestore(&head->lock, flags);
-    }
+    list_del_init(&entry->entry);
 }
 
-void __wake_up(struct wait_queue_head *head, unsigned int mode, int exclusive_count, void *key)
+int __wake_up(struct wait_queue_head *head, unsigned int mode, int exclusive_count, void *key)
 {
     struct wait_queue_entry *entry, *next;
-    unsigned long flags;
-    spin_lock_irqsave(&head->lock, flags);
+    int remaining = exclusive_count;
     list_for_each_entry_safe(entry, next, &head->head, entry) {
         unsigned int entry_flags = entry->flags;
         int woken = entry->func(entry, mode, 0, key);
         if (woken < 0)
             break;
-        if (woken && (entry_flags & WQ_FLAG_EXCLUSIVE) && !--exclusive_count)
+        if (woken && (entry_flags & WQ_FLAG_EXCLUSIVE) && !--remaining)
             break;
     }
-    spin_unlock_irqrestore(&head->lock, flags);
+    return exclusive_count - remaining;
 }
 
-static bool completion_consume(struct completion *completion)
+void __init_swait_queue_head(struct swait_queue_head *head, const char *name, struct lock_class_key *key)
 {
-    unsigned long flags;
-    bool consumed = false;
-    spin_lock_irqsave(&completion->wait.lock, flags);
-    if (completion->done) {
-        if (completion->done != UINT_MAX)
-            completion->done--;
-        consumed = true;
-    }
-    spin_unlock_irqrestore(&completion->wait.lock, flags);
-    return consumed;
+    (void)name;
+    (void)key;
+    raw_spin_lock_init(&head->lock);
+    INIT_LIST_HEAD(&head->task_list);
+}
+
+static bool completion_consume(void *object)
+{
+    struct completion *completion = object;
+    if (!completion->done)
+        return false;
+    if (completion->done != UINT_MAX)
+        completion->done--;
+    return true;
 }
 
 void complete(struct completion *completion)
 {
-    unsigned long flags;
-    spin_lock_irqsave(&completion->wait.lock, flags);
     if (completion->done != UINT_MAX)
         completion->done++;
-    spin_unlock_irqrestore(&completion->wait.lock, flags);
-    wake_up(&completion->wait);
+    shim_waiters_wake_first(&completion->wait.task_list);
 }
 
 void complete_all(struct completion *completion)
 {
-    unsigned long flags;
-    spin_lock_irqsave(&completion->wait.lock, flags);
     completion->done = UINT_MAX;
-    spin_unlock_irqrestore(&completion->wait.lock, flags);
-    wake_up_all(&completion->wait);
+    shim_waiters_wake_all(&completion->wait.task_list);
 }
 
 void wait_for_completion(struct completion *completion)
 {
-    wait_event(completion->wait, completion_consume(completion));
+    shim_wait(&completion->wait.task_list, completion_consume, completion, MAX_SCHEDULE_TIMEOUT);
+}
+
+/* Shim threads never receive signals, so the killable and interruptible waits cannot be interrupted. */
+int wait_for_completion_killable(struct completion *completion)
+{
+    wait_for_completion(completion);
+    return 0;
+}
+
+int wait_for_completion_interruptible(struct completion *completion)
+{
+    wait_for_completion(completion);
+    return 0;
 }
 
 unsigned long wait_for_completion_timeout(struct completion *completion, unsigned long timeout)
 {
-    return wait_event_timeout(completion->wait, completion_consume(completion), timeout);
+    unsigned long expires = jiffies + timeout;
+    if (!shim_wait(&completion->wait.task_list, completion_consume, completion, (long)timeout))
+        return 0;
+    return max(1L, (long)(expires - jiffies));
 }
 
 bool try_wait_for_completion(struct completion *completion)
@@ -237,102 +367,119 @@ bool completion_done(struct completion *completion)
     return READ_ONCE(completion->done) != 0;
 }
 
-void __mutex_init(struct mutex *lock)
+void __mutex_init(struct mutex *lock, const char *name, struct lock_class_key *key)
 {
-    lock->locked = false;
-    init_waitqueue_head(&lock->waiters);
+    (void)name;
+    (void)key;
+    atomic_long_set(&lock->owner, 0);
+    raw_spin_lock_init(&lock->wait_lock);
+    INIT_LIST_HEAD(&lock->wait_list);
 }
 
 int mutex_trylock(struct mutex *lock)
 {
-    unsigned long flags;
-    int acquired = 0;
-    spin_lock_irqsave(&lock->waiters.lock, flags);
-    if (!lock->locked) {
-        lock->locked = true;
-        acquired = 1;
-    }
-    spin_unlock_irqrestore(&lock->waiters.lock, flags);
-    return acquired;
+    if (atomic_long_read(&lock->owner))
+        return 0;
+    atomic_long_set(&lock->owner, (long)current);
+    return 1;
+}
+
+static bool mutex_try_take(void *object)
+{
+    return mutex_trylock(object);
 }
 
 void mutex_lock(struct mutex *lock)
 {
-    wait_event(lock->waiters, mutex_trylock(lock));
+    shim_wait(&lock->wait_list, mutex_try_take, lock, MAX_SCHEDULE_TIMEOUT);
+}
+
+int mutex_lock_interruptible(struct mutex *lock)
+{
+    mutex_lock(lock);
+    return 0;
+}
+
+int mutex_lock_killable(struct mutex *lock)
+{
+    mutex_lock(lock);
+    return 0;
 }
 
 void mutex_unlock(struct mutex *lock)
 {
-    WRITE_ONCE(lock->locked, false);
-    wake_up(&lock->waiters);
+    atomic_long_set(&lock->owner, 0);
+    shim_waiters_wake_first(&lock->wait_list);
 }
 
 bool mutex_is_locked(struct mutex *lock)
 {
-    return READ_ONCE(lock->locked);
+    return atomic_long_read(&lock->owner) != 0;
 }
 
-#define RWSEM_WRITER_HOLDS (-1L)
-
-void __init_rwsem(struct rw_semaphore *semaphore)
+void __init_rwsem(struct rw_semaphore *semaphore, const char *name, struct lock_class_key *key)
 {
-    semaphore->count = 0;
-    init_waitqueue_head(&semaphore->waiters);
+    (void)name;
+    (void)key;
+    atomic_long_set(&semaphore->count, 0);
+    atomic_long_set(&semaphore->owner, 0);
+    raw_spin_lock_init(&semaphore->wait_lock);
+    INIT_LIST_HEAD(&semaphore->wait_list);
 }
 
 int down_read_trylock(struct rw_semaphore *semaphore)
 {
-    unsigned long flags;
-    int acquired = 0;
-    spin_lock_irqsave(&semaphore->waiters.lock, flags);
-    if (semaphore->count >= 0) {
-        semaphore->count++;
-        acquired = 1;
-    }
-    spin_unlock_irqrestore(&semaphore->waiters.lock, flags);
-    return acquired;
+    if (atomic_long_read(&semaphore->count) < 0)
+        return 0;
+    atomic_long_inc(&semaphore->count);
+    return 1;
 }
 
 int down_write_trylock(struct rw_semaphore *semaphore)
 {
-    unsigned long flags;
-    int acquired = 0;
-    spin_lock_irqsave(&semaphore->waiters.lock, flags);
-    if (semaphore->count == 0) {
-        semaphore->count = RWSEM_WRITER_HOLDS;
-        acquired = 1;
-    }
-    spin_unlock_irqrestore(&semaphore->waiters.lock, flags);
-    return acquired;
+    if (atomic_long_read(&semaphore->count) != 0)
+        return 0;
+    atomic_long_set(&semaphore->count, RWSEM_WRITER_HOLDS);
+    atomic_long_set(&semaphore->owner, (long)current);
+    return 1;
+}
+
+static bool rwsem_try_read(void *object)
+{
+    return down_read_trylock(object);
+}
+
+static bool rwsem_try_write(void *object)
+{
+    return down_write_trylock(object);
 }
 
 void down_read(struct rw_semaphore *semaphore)
 {
-    wait_event(semaphore->waiters, down_read_trylock(semaphore));
+    shim_wait(&semaphore->wait_list, rwsem_try_read, semaphore, MAX_SCHEDULE_TIMEOUT);
 }
 
 void down_write(struct rw_semaphore *semaphore)
 {
-    wait_event(semaphore->waiters, down_write_trylock(semaphore));
+    shim_wait(&semaphore->wait_list, rwsem_try_write, semaphore, MAX_SCHEDULE_TIMEOUT);
 }
 
 void up_read(struct rw_semaphore *semaphore)
 {
-    unsigned long flags;
-    spin_lock_irqsave(&semaphore->waiters.lock, flags);
-    semaphore->count--;
-    spin_unlock_irqrestore(&semaphore->waiters.lock, flags);
-    wake_up_all(&semaphore->waiters);
+    if (atomic_long_dec_return(&semaphore->count) == 0)
+        shim_waiters_wake_all(&semaphore->wait_list);
 }
 
 void up_write(struct rw_semaphore *semaphore)
 {
-    WRITE_ONCE(semaphore->count, 0);
-    wake_up_all(&semaphore->waiters);
+    atomic_long_set(&semaphore->owner, 0);
+    atomic_long_set(&semaphore->count, 0);
+    shim_waiters_wake_all(&semaphore->wait_list);
 }
 
 void downgrade_write(struct rw_semaphore *semaphore)
 {
-    WRITE_ONCE(semaphore->count, 1);
-    wake_up_all(&semaphore->waiters);
+    atomic_long_set(&semaphore->owner, 0);
+    atomic_long_set(&semaphore->count, 1);
+    shim_waiters_wake_all(&semaphore->wait_list);
 }

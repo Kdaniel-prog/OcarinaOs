@@ -4,22 +4,66 @@ OcarinaOs runs **unmodified Linux kernel drivers** through a shim. The shim impl
 OcarinaOs kernel services, in the same way FreeBSD's LinuxKPI does. This is how real GPUs (amdgpu, i915/xe, NVIDIA open
 modules) and Wi-Fi (iwlwifi, rtw88/rtw89, mt76) will work. Writing those drivers from scratch is not realistic.
 
-Status (stage 1): the shim exists in `kernel/linux_compatibility/`. Linux 6.12's virtio core, virtio-pci (modern) and
-virtio-rng compile unmodified against it. They probe a QEMU `virtio-rng-pci` device and read random bytes through a
-virtqueue. The proof runs in smoke step 7 (`make test`, after `make linux-compatibility-fetch`).
+Status (stage 1, moved to Linux 6.18 on 2026-12-12): the shim lives in `kernel/linux_compatibility/`. It is compiled
+against **Linux's own headers**, not re-declared copies. Linux 6.18's virtio core, virtio-pci (modern) and virtio-rng,
+plus the library code they need (`lib/idr.c`, `lib/xarray.c`, `lib/radix-tree.c`, `lib/scatterlist.c`, `lib/bitmap.c`,
+`lib/find_bit.c`, `lib/hweight.c`, `lib/refcount.c`, `lib/iomap.c`, `drivers/pci/iomap.c`), compile unmodified. They probe a
+QEMU `virtio-rng-pci` device and read random bytes through a virtqueue. The proof runs in smoke step 7 (`make test`,
+after `make linux-compatibility-fetch`).
 
 ## Target Linux version
-- **Linux 6.12 LTS**, tag `v6.12` (`LINUX_UPSTREAM_TAG` in `kernel/linux_compatibility/upstream/upstream.mk`).
+- **Linux 6.18 LTS**, tag `v6.18` (`LINUX_UPSTREAM_TAG` in `kernel/linux_compatibility/upstream/upstream.mk`).
 - The shim follows that version's internal API. Linux has no stable in-kernel API, so one tag is pinned and the whole
   shim moves to a new tag in one step.
-- kernel.org supports 6.12 until about December 2026. Stage 2 starts by moving to the newest LTS (6.18). Stage 1 uses
-  only a small API surface, so that move is cheap now and gets more expensive with every driver added.
+- kernel.org maintains 6.18 until at least December 2028 (6.12, the previous target, has the same projected end).
+  The next move is to the LTS after 6.18, expected at the end of 2026.
+
+### Why the shim uses upstream headers (changed with the 6.18 move)
+- Stage 1 re-declared about 85 Linux headers by hand. Every struct layout had to match what upstream `.c` files
+  expected, and mac80211, cfg80211 and the DRM core use thousands of fields and inline helpers.
+- Since 6.18 the shim's `.c` files include the real `include/linux/*.h` from the sparse checkout. The struct layouts
+  are then right by construction, and the upstream inline helpers (lists, bitops, atomics, refcounts, `container_of`,
+  `wait_event`) are used as they are.
+- Only one header is replaced: `kernel/linux_compatibility/include/asm/bug.h` (searched before the upstream arch
+  directory), so `BUG()` calls the shim instead of trapping on `ud2` with a bug table.
+- Upstream library files are built instead of re-implemented when they are self-contained (`lib/xarray.c` replaced the
+  shim's own sorted-array xarray and IDA).
+
+### Configuration and generated headers
+- `upstream/linux.config` is the Kconfig result the code is built with (Kconfig syntax, everything absent is `n`):
+  x86-64, `CONFIG_SMP=n`, `CONFIG_PREEMPT_NONE`, `CONFIG_TINY_RCU`, HZ=100, plus the options x86's Kconfig always
+  selects and the headers depend on (`GENERIC_ENTRY`, `HAVE_ARCH_WITHIN_STACK_FRAMES`, `ARCH_HAS_PTE_SPECIAL`, …).
+- `upstream/prepare.sh` writes what Kbuild's `make prepare` would generate, without running Kconfig: `autoconf.h`,
+  the version headers, `timeconst.h`, the `asm/*.h` wrappers for asm-generic headers, `cpufeaturemasks.h`,
+  `unistd_64.h` and `bounds.h` (compiled from `kernel/bounds.c` as Kbuild does). `rq-offsets.h` is a one-line stub:
+  only `migrate_disable()` reads it, and Linux code never migrates here.
+- The output goes to `third_party/linux/build/`, ignored by git.
+
+### Threads and the world lock
+- Linux code assumes `CONFIG_SMP=n`: per-CPU data is a plain variable, spinlocks compile to nothing and `current` is
+  the per-CPU `current_task`.
+- To make that true on an SMP kernel, a Linux thread runs Linux code only while it holds the **world lock**
+  (`linux_compatibility_world_acquire` in `kernel_bridge.c`). It drops the lock whenever it sleeps or yields and sets
+  `current_task` again when it gets it back.
+- Under the world lock, "check a condition, then sleep" cannot race with a waker, so mutexes, rwsems, completions and
+  wait queues need no extra locking.
+- A wake that arrives before the thread has gone to sleep is remembered (`wake_pending`), so no wakeup is lost.
+
+### Symbol isolation
+- The shim and upstream objects are linked into one relocatable `third_party/linux/build/linux.o`
+  (`ld -r -T upstream/linux.ld`, which also gathers the initcall levels like Kbuild's linker script).
+- `upstream/isolate.sh` then checks that Linux code calls nothing in the OcarinaOs kernel except `linux_compatibility_*`
+  bridge functions, and renames the few names both worlds define (`kmalloc`, `kfree`) to `linux_*` on the Linux side.
+- `jiffies` and `jiffies_64` are linker aliases of the kernel's `tick_count`, as `jiffies = jiffies_64` in Linux's own
+  `vmlinux.lds`.
+- The default kernel links no Linux code at all; `linux_compatibility_initialize` is a weak symbol there, and `kmain`
+  prints `[linux] driver compatibility layer: no Linux drivers built in`.
 
 ## Architecture
 ```
  upstream Linux driver (.c, unmodified)          third_party/linux/source/drivers/...   (fetched, never committed)
         │  #include <linux/...>
- shim headers                                   kernel/linux_compatibility/include/{linux,asm,xen}/
+ upstream headers (+ asm/bug.h override)        third_party/linux/source/include/, kernel/linux_compatibility/include/asm/
         │  calls
  shim implementation (Linux names)              kernel/linux_compatibility/*.c
         │  calls only linux_compatibility_* (stdint types)
@@ -27,34 +71,33 @@ virtqueue. The proof runs in smoke step 7 (`make test`, after `make linux-compat
         │  calls
  OcarinaOs kernel: PMM/VMM, scheduler, shared PCI driver, VFS, serial
 ```
-- **The bridge is the only shim file that includes OcarinaOs headers.** The kernel already has global `kmalloc(size)`,
-  `kfree`, `virt_to_phys`, `phys_to_virt` and `pci_find_capability`. Their signatures differ from Linux's. Keeping the
-  two header worlds apart avoids clashes, so neither side has to rename anything.
-- A name that exists in both worlds is a `static inline` in the shim header. It calls a `linux_compatibility_*`
-  function, so the linker never sees two definitions. Examples: `kmalloc`, `kfree`, `pci_find_capability`.
-- Build:
-  - The shim is a static library, `kernel/linux_compatibility/linux_compatibility.a`. It is linked into every kernel.
-  - With no Linux driver linked, `linux_compatibility_initialize()` only prints
-    `[linux] driver compatibility layer: no Linux drivers built in`.
+- **The bridge is the only shim file that includes OcarinaOs headers.** The kernel has its own `kmalloc(size)`,
+  `kfree`, `virt_to_phys`, `phys_to_virt` and `pci_find_capability` with different signatures. Keeping the two header
+  worlds apart, and renaming clashes in `linux.o`, means neither side has to rename anything.
+- The bridge header uses only plain C types, because Linux's `<linux/types.h>` and the kernel's `<stdint.h>` disagree
+  on `uint64_t`.
+- Build (`upstream/upstream.mk`):
+  - Shim files are built with the Linux headers as system headers and `-Wall -Wextra -Werror`: a shim warning stops
+    the build.
+  - Upstream files get Kbuild's warning set (`-Wall` plus Kbuild's `-Wno-*` list). They build in the opt-in target, so
+    their warnings are **not** counted by the `WARNING_LIMIT` ratchet. Today the only ones are three
+    `-Wmaybe-uninitialized` in `virtio_ring.c`, which GCC also prints on Linux. Upstream code is never edited to
+    silence a warning.
+  - Code-generation flags follow Kbuild for x86-64 (`-mcmodel=kernel`, no SSE/MMX/red zone, `-fno-strict-aliasing`,
+    `-funsigned-char`, `-fshort-wchar`, …).
+  - `KBUILD_MODNAME` is the module name, as Kbuild sets it: the file name with `-` replaced by `_`, or the multi-file
+    module's name (`virtio_pci` for `virtio_pci_common.c` and `virtio_pci_modern.c`).
   - The default `make` never touches the network or `third_party/`.
-- Compiler flags (`LINUX_COMPATIBILITY_BASE_CFLAGS` in the `Makefile`):
-  - The flags follow Kbuild where it matters: `-std=gnu11 -fno-strict-aliasing -fno-common
-    -fno-delete-null-pointer-checks -fno-strict-overflow -D__KERNEL__`, plus forced includes of `linux/kconfig.h` and
-    `linux/compiler_types.h`.
-  - Shim files also get `-Wall -Wextra`. They are part of the default build and count toward the `WARNING_LIMIT`
-    ratchet. Today they add 0 warnings.
-  - Upstream files get `-Wall` only. They build in the opt-in target, so their warnings are **not** counted by the
-    ratchet. Today the only ones are three `-Wmaybe-uninitialized` in `virtio_ring.c`, which GCC also prints on Linux.
-    Upstream code is never edited to silence a warning.
-- `KBUILD_MODNAME` is the source file name with `-` replaced by `_`, as Kbuild does.
 
 ### Initialization
-- `module_init`, `subsys_initcall` and the other initcall macros put entries into section `linux_compatibility_initcalls`.
-- `kmain` calls `linux_compatibility_initialize()` (`module.c`). It does four things:
-  1. Starts the system workqueues.
-  2. Builds `struct pci_dev`s for the delegated PCI devices.
-  3. Starts the `linux-events` thread.
-  4. Starts a `linux-init` thread that runs the initcalls in level order, 0 to 7.
+- The initcall macros of `include/linux/init.h` put entries into `.initcall<level>.init`; `upstream/linux.ld` gathers
+  them between `__initcall0_start` … `__initcall_end`, as Linux's linker script does.
+- `kmain` calls `linux_compatibility_initialize()` (`module.c`). It sets up the allocator and starts a `linux-init`
+  thread, which:
+  1. initializes the radix tree / xarray node cache and the system workqueues;
+  2. builds `struct pci_dev`s for the delegated PCI devices;
+  3. starts the `linux-events` thread (timers, RCU callbacks, polled interrupts);
+  4. runs the initcalls in level order, 0 to 7.
 - `driver_register` and `device_add` match drivers to devices through the bus `match` and `probe` callbacks, as the
   Linux driver core does. On a match the shim logs `<bus> <device>: bound to driver <name>`.
 
@@ -69,21 +112,22 @@ virtqueue. The proof runs in smoke step 7 (`make test`, after `make linux-compat
 ## How the shim maps onto OcarinaOs
 | Linux API | OcarinaOs primitive | Notes |
 |-----------|--------------------|-------|
-| `kmalloc`, `kzalloc`, `krealloc`, `kmem_cache_*` | slab classes 16–2048 bytes on PMM pages, read through the HHDM | Memory is physically contiguous and DMA-capable, as in Linux. Larger requests take whole pages. |
+| `kmalloc`, `kzalloc`, `krealloc`, `kmem_cache_*` (the 6.18 `*_noprof` entry points) | slab classes 16–2048 bytes on PMM pages, read through the HHDM | Memory is physically contiguous and DMA-capable, as in Linux. Larger requests take whole pages. `page_offset_base` and `phys_base` are set from the kernel's HHDM and load address, so `__pa`/`__va` work. |
 | `vmalloc`, `vzalloc`, `kvmalloc` | same as `kmalloc` | Physically contiguous. A real vmap comes when a driver needs huge buffers. |
-| `alloc_pages`, `__free_pages`, `page_address`, `struct page` | `pmm_alloc_contiguous` | `struct page *` is a handle: `linux_compatibility_page_map + pfn`. It is never dereferenced. Stage 2 (TTM) needs a real `struct page` array. |
+| `alloc_pages`, `__free_pages`, `page_address`, `struct page` | `pmm_alloc_contiguous` | `struct page *` is the upstream vmemmap arithmetic (`vmemmap_base + pfn`). It is never dereferenced. Stage 2 (TTM) needs a real `struct page` array. |
 | `dma_alloc_coherent`, `dma_set_mask_and_coherent` | PMM pages, zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
 | `ioremap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). `iounmap` keeps the mapping, because the VMM has no unmap for MMIO. |
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `hal/bus/pci` | Legacy config space only. Extended capabilities (≥ 0x100) report "absent" until H1 brings ECAM. |
 | `pci_alloc_irq_vectors`, `request_irq` | INTx line from config space, polled | MSI and MSI-X return `-ENOSPC`, so drivers fall back to INTx, as on a machine without MSI. See "Interim interrupts". |
 | `task_struct`, `kthread`-style tasks, `current`, `schedule`, `wake_up_process` | `process_create(PERSONALITY_KERNEL)` + `thread_create` (every kernel stack is 16 KiB, as Linux drivers expect) | A per-thread table in the bridge maps the scheduler thread to its `task_struct`. |
-| `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler | Built on Linux's own wait-queue logic. When H1 adds a kernel wait queue, the bridge calls it instead. |
-| `spinlock_t`, `rwlock_t` | atomic test-and-set + `local_irq_save` | Already SMP-safe. Holders never sleep, as in Linux. |
-| RCU | barriers | On a non-preemptive kernel, readers never sleep, so `synchronize_rcu()` only needs a barrier. It must become real RCU once the scheduler is preemptive or SMP. |
+| `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler, under the world lock | `wait_event` is upstream's macro; the shim implements `prepare_to_wait_event`, `__wake_up` and the sleeping locks. |
+| `spinlock_t`, `rwlock_t` | upstream `CONFIG_SMP=n` versions | They only disable preemption/interrupts; the world lock gives the mutual exclusion. |
+| RCU | `CONFIG_TINY_RCU`; `call_rcu` callbacks run on `linux-events` | Readers never sleep and no other Linux code runs while one is inside a read-side section, so `synchronize_rcu()` returns at once. |
 | `jiffies`, `HZ`, `msleep`, `schedule_timeout`, `timer_list` | PIT `tick_count` at 100 Hz | Timers run on the `linux-events` thread. |
-| `udelay`, `ndelay` | port `0x80` writes (about 1 µs each) | Short delays only, as in Linux. |
+| `udelay`, `ndelay` (`__udelay`, `__const_udelay`, `__ndelay`) | port `0x80` writes (about 1 µs each) | Short delays only, as in Linux. |
+| `get_random_bytes`, `get_random_u32` | xorshift seeded from the TSC | Not cryptographic. Must be fed by a hardware RNG before WPA keys are generated (stage 3). |
 | `workqueue_struct`, `queue_work`, `delayed_work` | one worker thread per queue, started lazily | Ordered and unbound queues share the same model. |
-| `xarray`, `idr`, `ida` | sorted arrays | Same API. Fine for the small ID counts drivers use. |
+| `xarray`, `idr`, `ida`, scatterlists, bitmaps | upstream `lib/` files | Built unmodified. |
 | `request_firmware` | VFS `vfs_open("/lib/firmware/<name>")` | See "Firmware". |
 | `printk`, `dev_*`, `pr_*` | COM1 serial, prefix `[linux] ` | `%pV` and `%p` are supported. `KERN_*` levels are removed. |
 | device model, devres, `kobject` | own lists | sysfs attributes are accepted and ignored until there is a `/sys`. |
@@ -119,20 +163,23 @@ virtqueue. The proof runs in smoke step 7 (`make test`, after `make linux-compat
 
 ## Build and test
 ```bash
-make linux-compatibility-fetch   # sparse, shallow, filtered clone of v6.12 into third_party/linux/source (about 60 files)
+make linux-compatibility-fetch   # sparse, shallow, filtered clone of v6.18 into third_party/linux/source
 make linux-compatibility-iso     # kernel + upstream objects -> third_party/linux/build/ocarina-linux-compatibility.iso
 make test                         # smoke step 7 boots that ISO on q35 with -device virtio-rng-pci and checks the log
 ```
 - **Fetch** (`upstream/fetch.sh`): `git clone --depth 1 --filter=blob:none --sparse` from the GitHub mirror, then
   `git sparse-checkout set` with `LINUX_UPSTREAM_SPARSE_PATHS`.
   - git.kernel.org does not support filtered clones; the full download is about 270 MB.
+  - The checkout keeps the whole `include/` and `arch/x86/include/` trees (headers only; about 80 MB on disk) plus
+    the `.c` files the build uses. Changing `LINUX_UPSTREAM_SPARSE_PATHS` widens the existing checkout; only a new tag
+    clones again.
   - Patches in `kernel/linux_compatibility/upstream/patches/*.patch` are applied after the checkout. There are none
-    today: all 7 files build unmodified.
+    today: all upstream files build unmodified.
 - **Smoke step 7:**
   - It runs the test only if `third_party/linux/source/.fetched` exists. Otherwise it prints a `SKIP` line, so
     `make test` stays offline-safe.
   - Expected lines:
-    - `[linux] driver compatibility layer (Linux 6.12 API)`
+    - `[linux] driver compatibility layer (Linux 6.18 API)`
     - `pci 0000:00:03.0: bound to driver virtio-pci`
     - `virtio virtio0: bound to driver virtio_rng`
     - `hwrng virtio_rng.0: registered, read 16 random bytes: …`
@@ -140,13 +187,14 @@ make test                         # smoke step 7 boots that ISO on q35 with -dev
   1. Add its directory to `LINUX_UPSTREAM_SPARSE_PATHS`.
   2. Add its `.c` files to `LINUX_UPSTREAM_SOURCES`.
   3. Add its PCI IDs to `delegated_devices[]`.
-  4. Implement the missing shim API until it links. The linker's undefined-symbol list is the to-do list.
+  4. Implement the missing shim API until it links. The linker's undefined-symbol list is the to-do list. Prefer
+     adding a self-contained upstream `lib/` file over writing the function again.
 
 ## Licensing
 - OcarinaOs is GPL-2.0-only, the same as Linux (owner decision, 2026-12-12; see `LICENSE`). Linking GPLv2 Linux drivers
   into the kernel is therefore allowed.
-- The shim is OcarinaOs code under the same license. Its headers re-declare the Linux API (names, struct layouts the
-  drivers use, macros). They are written for OcarinaOs, not copied from Linux.
+- The shim is OcarinaOs code under the same license. It includes Linux's headers from the fetched source; the only
+  header it carries, `include/asm/bug.h`, is written for OcarinaOs.
 - Upstream source stays **out of git**. It is fetched at build time into ignored `third_party/linux/`. This keeps the
   repository small and makes our own changes reviewable as small patch files.
 - A binary that ships with Linux drivers in it must offer the matching source. The pinned tag plus
@@ -178,7 +226,8 @@ Each ticket lists what it needs, what to build, and how it is checked.
   - Back the H1 wait queue with `thread_block`/`thread_wake`.
 - [ ] 1.6 **PCIe ECAM.** Needs H1 MCFG.
   - Extended config space, so `pci_find_ext_capability`, AER, resizable BAR and ATS work.
-- [ ] 1.7 **Move to the newest LTS (6.18).** Re-run the proof.
+- [x] 1.7 **Move to the newest LTS (6.18).** Done 2026-12-12: the shim now builds against upstream headers, and the
+  proof passes on 6.18.
 
 ### Stage 2: DRM core + TTM + amdgpu (real hardware only)
 QEMU has no AMD GPU, so the check for every ticket is a real Radeon (RDNA2 or newer) logging through serial or the
@@ -231,8 +280,9 @@ framebuffer.
 ## Known limitations (stage 1)
 - Interrupts are polled once per tick. There is no MSI/MSI-X and no extended config space (tickets 1.3, 1.6).
 - `vmalloc` is physically contiguous. `struct page` is a handle, not a structure.
+- `get_random_*` is not cryptographic yet.
 - DMA is identity-mapped. Masks below 32 bits are refused. There is no IOMMU and no bounce buffering.
 - `iounmap` leaves the mapping in place.
 - Each workqueue has one worker. sysfs and uevents are accepted and dropped.
-- RCU is barrier-only and correct only while the scheduler is cooperative.
+- Linux code runs on one CPU at a time (the world lock), even on an SMP machine.
 - Linux module unload is not supported. Drivers are built in, and initcalls run once at boot.

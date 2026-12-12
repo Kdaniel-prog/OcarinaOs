@@ -25,7 +25,7 @@ static int firmware_load(struct firmware *firmware, const char *name)
     int error = -ENOENT;
     if (!path)
         return -ENOMEM;
-    int64_t size = linux_compatibility_file_size(path);
+    long size = linux_compatibility_file_size(path);
     if (size >= 0) {
         void *data = vmalloc(size ? size : 1);
         error = -ENOMEM;

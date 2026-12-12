@@ -2,12 +2,16 @@
 #pragma once
 #include <linux/types.h>
 #include <linux/device.h>
+#include <linux/sched.h>
 
+void linux_compatibility_memory_initialize(void);
+struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument), void *argument, const char *name);
 void linux_compatibility_event_thread_start(void);
 void linux_compatibility_event_thread_wake(void);
+bool linux_compatibility_rcu_callbacks_pending(void);
+void linux_compatibility_rcu_callbacks_run(void);
 bool linux_compatibility_interrupts_registered(void);
 void linux_compatibility_interrupts_poll(void);
 void linux_compatibility_workqueues_initialize(void);
 int  linux_compatibility_pci_discover(void);
-bool linux_compatibility_driver_attach(struct device *dev, struct device_driver *driver);
-const char *linux_compatibility_device_driver_name(const struct device *dev);
+bool linux_compatibility_driver_attach(struct device *device, struct device_driver *driver);

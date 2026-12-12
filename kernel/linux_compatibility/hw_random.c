@@ -1,10 +1,21 @@
 /* kernel/linux_compatibility/hw_random.c — hardware RNG registration; like Linux's hwrng core it reads early randomness at once. */
 #include <linux/hw_random.h>
 #include <linux/kernel.h>
+#include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/workqueue.h>
 #include <linux/errno.h>
 
 #define EARLY_RANDOMNESS_BYTES 16
+
+/* struct hwrng has no room for our work item, so each registration gets a record. */
+struct hwrng_registration {
+    struct hwrng      *rng;
+    struct work_struct early_read_work;
+    struct list_head   entry;
+};
+
+static LIST_HEAD(registrations);
 
 static int hwrng_read_bytes(struct hwrng *rng, u8 *buffer, size_t size)
 {
@@ -19,7 +30,7 @@ static int hwrng_read_bytes(struct hwrng *rng, u8 *buffer, size_t size)
 
 static void hwrng_early_read(struct work_struct *work)
 {
-    struct hwrng *rng = container_of(work, struct hwrng, early_read_work);
+    struct hwrng *rng = container_of(work, struct hwrng_registration, early_read_work)->rng;
     u8 bytes[EARLY_RANDOMNESS_BYTES];
     char text[EARLY_RANDOMNESS_BYTES * 2 + 1];
     int count = hwrng_read_bytes(rng, bytes, sizeof(bytes));
@@ -27,9 +38,10 @@ static void hwrng_early_read(struct work_struct *work)
         printk(KERN_ERR "hwrng %s: early read failed with error %d\n", rng->name, count);
         return;
     }
-    for (int index = 0; index < count && index < EARLY_RANDOMNESS_BYTES; index++)
+    count = min(count, EARLY_RANDOMNESS_BYTES);
+    for (int index = 0; index < count; index++)
         snprintf(&text[index * 2], 3, "%02x", bytes[index]);
-    text[min(count, EARLY_RANDOMNESS_BYTES) * 2] = '\0';
+    text[count * 2] = '\0';
     printk(KERN_INFO "hwrng %s: registered, read %d random bytes: %s\n", rng->name, count, text);
 }
 
@@ -37,19 +49,34 @@ int hwrng_register(struct hwrng *rng)
 {
     if (!rng->name || (!rng->read && !rng->data_read))
         return -EINVAL;
+    struct hwrng_registration *registration = kzalloc(sizeof(*registration), GFP_KERNEL);
+    if (!registration)
+        return -ENOMEM;
     if (rng->init) {
         int error = rng->init(rng);
-        if (error)
+        if (error) {
+            kfree(registration);
             return error;
+        }
     }
-    INIT_WORK(&rng->early_read_work, hwrng_early_read);
-    schedule_work(&rng->early_read_work);
+    registration->rng = rng;
+    INIT_WORK(&registration->early_read_work, hwrng_early_read);
+    list_add_tail(&registration->entry, &registrations);
+    schedule_work(&registration->early_read_work);
     return 0;
 }
 
 void hwrng_unregister(struct hwrng *rng)
 {
-    cancel_work_sync(&rng->early_read_work);
-    if (rng->cleanup)
-        rng->cleanup(rng);
+    struct hwrng_registration *registration;
+    list_for_each_entry(registration, &registrations, entry) {
+        if (registration->rng != rng)
+            continue;
+        list_del(&registration->entry);
+        cancel_work_sync(&registration->early_read_work);
+        if (rng->cleanup)
+            rng->cleanup(rng);
+        kfree(registration);
+        return;
+    }
 }

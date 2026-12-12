@@ -49,3 +49,31 @@ int dma_set_coherent_mask(struct device *dev, u64 mask)
     dev->coherent_dma_mask = mask;
     return 0;
 }
+
+/* Identity mapping: no IOMMU and no bounce buffers, so the bus address is the physical address. */
+dma_addr_t dma_map_page_attrs(struct device *dev, struct page *page, size_t offset, size_t size,
+                              enum dma_data_direction direction, unsigned long attributes)
+{
+    (void)direction;
+    (void)attributes;
+    dma_addr_t bus_address = page_to_phys(page) + offset;
+    if (dev->dma_mask && bus_address + size - 1 > *dev->dma_mask)
+        return DMA_MAPPING_ERROR;
+    return bus_address;
+}
+
+void dma_unmap_page_attrs(struct device *dev, dma_addr_t address, size_t size, enum dma_data_direction direction,
+                          unsigned long attributes)
+{
+    (void)dev;
+    (void)address;
+    (void)size;
+    (void)direction;
+    (void)attributes;
+}
+
+size_t dma_max_mapping_size(struct device *dev)
+{
+    (void)dev;
+    return SIZE_MAX;
+}

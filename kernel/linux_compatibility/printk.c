@@ -6,7 +6,6 @@
 #include <linux/string.h>
 #include <linux/mm.h>
 #include "kernel_bridge.h"
-#include "internal.h"
 
 #define LOG_LINE_SIZE 512
 #define LOG_PREFIX    "[linux] "
@@ -28,7 +27,7 @@ int vprintk(const char *format, va_list arguments)
     return length;
 }
 
-int printk(const char *format, ...)
+int _printk(const char *format, ...)
 {
     va_list arguments;
     va_start(arguments, format);
@@ -51,16 +50,29 @@ void panic(const char *format, ...)
         __asm__ __volatile__("cli; hlt");
 }
 
-void linux_compatibility_warn(const char *file, int line)
+void warn_slowpath_fmt(const char *file, const int line, unsigned taint, const char *format, ...)
 {
+    (void)taint;
     printk(KERN_WARNING "WARNING at %s:%d\n", file, line);
+    if (!format)
+        return;
+    va_list arguments;
+    va_start(arguments, format);
+    vprintk(format, arguments);
+    va_end(arguments);
 }
 
-const char *linux_compatibility_device_driver_name(const struct device *dev)
+void linux_compatibility_bug(const char *file, int line)
 {
-    if (dev->driver)
-        return dev->driver->name;
-    return dev->bus ? dev->bus->name : "";
+    panic("BUG at %s:%d", file, line);
+}
+
+const char *dev_driver_string(const struct device *dev)
+{
+    const struct device_driver *driver = READ_ONCE(dev->driver);
+    if (driver)
+        return driver->name;
+    return dev->bus ? dev->bus->name : dev->class ? dev->class->name : "";
 }
 
 void _dev_printk(const char *level, const struct device *dev, const char *format, ...)
@@ -71,11 +83,31 @@ void _dev_printk(const char *level, const struct device *dev, const char *format
     message.fmt = format;
     message.va = &arguments;
     if (dev)
-        printk("%s%s %s: %pV", level, linux_compatibility_device_driver_name(dev), dev_name(dev), &message);
+        printk("%s%s %s: %pV", level, dev_driver_string(dev), dev_name(dev), &message);
     else
         printk("%s(NULL device): %pV", level, &message);
     va_end(arguments);
 }
+
+#define DEFINE_DEVICE_LOG_FUNCTION(function, level)                     \
+void function(const struct device *dev, const char *format, ...)        \
+{                                                                       \
+    struct va_format message;                                           \
+    va_list arguments;                                                  \
+    va_start(arguments, format);                                        \
+    message.fmt = format;                                               \
+    message.va = &arguments;                                            \
+    _dev_printk(level, dev, "%pV", &message);                           \
+    va_end(arguments);                                                  \
+}
+
+DEFINE_DEVICE_LOG_FUNCTION(_dev_emerg, KERN_EMERG)
+DEFINE_DEVICE_LOG_FUNCTION(_dev_alert, KERN_ALERT)
+DEFINE_DEVICE_LOG_FUNCTION(_dev_crit, KERN_CRIT)
+DEFINE_DEVICE_LOG_FUNCTION(_dev_err, KERN_ERR)
+DEFINE_DEVICE_LOG_FUNCTION(_dev_warn, KERN_WARNING)
+DEFINE_DEVICE_LOG_FUNCTION(_dev_notice, KERN_NOTICE)
+DEFINE_DEVICE_LOG_FUNCTION(_dev_info, KERN_INFO)
 
 int dev_err_probe(const struct device *dev, int error, const char *format, ...)
 {
@@ -88,24 +120,6 @@ int dev_err_probe(const struct device *dev, int error, const char *format, ...)
         _dev_printk(KERN_ERR, dev, "error %d: %pV", error, &message);
     va_end(arguments);
     return error;
-}
-
-int sysfs_emit(char *buffer, const char *format, ...)
-{
-    va_list arguments;
-    va_start(arguments, format);
-    int length = vscnprintf(buffer, PAGE_SIZE, format, arguments);
-    va_end(arguments);
-    return length;
-}
-
-int sysfs_emit_at(char *buffer, int at, const char *format, ...)
-{
-    va_list arguments;
-    va_start(arguments, format);
-    int length = vscnprintf(buffer + at, PAGE_SIZE - at, format, arguments);
-    va_end(arguments);
-    return length;
 }
 
 int add_uevent_var(struct kobj_uevent_env *environment, const char *format, ...)
