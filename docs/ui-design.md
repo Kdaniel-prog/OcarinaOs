@@ -8,7 +8,7 @@ We use openly licensed fonts and icons instead (the MIT-licensed Fluent UI Syste
 Screens drawn at the default "Large" text size (125%): [Task Manager processes](design/task-manager-mockup.png) · [Task Manager performance](design/task-manager-performance-mockup.png) ·
 [Settings → Taskbar](design/settings-taskbar-mockup.png) · [left-aligned taskbar + Start](design/desktop-left-taskbar-mockup.png) · [Settings → Accessibility](design/settings-accessibility-mockup.png) ·
 [Settings → Display](design/settings-display-mockup.png) · [Settings → Installed apps](design/settings-apps-mockup.png) · [Settings → Privacy & permissions](design/settings-privacy-mockup.png) · [search flyout](design/search-flyout-mockup.png) ·
-[desktop context menu](design/desktop-context-menu-mockup.png).
+[desktop context menu](design/desktop-context-menu-mockup.png) · [file context menu in File Explorer](design/file-context-menu-mockup.png).
 
 Sources live in [design/](design/): [mockups.css](design/mockups.css) holds the design tokens and components (the only copy),
 [shell.js](design/shell.js) builds the wallpaper, desktop icons, taskbar, Start menu and File Explorer the screens share, and each HTML file
@@ -17,7 +17,7 @@ picks a view with a hash route:
 | File | Routes → PNG |
 |------|--------------|
 | `desktop-mockup.html` (Standard size) | `#desktop` → `desktop-mockup.png`, `#start` → `start-menu-mockup.png` |
-| `desktop-large-mockup.html` | `#left-start` → `desktop-left-taskbar-mockup.png`, `#search` → `search-flyout-mockup.png`, `#desktop-menu` → `desktop-context-menu-mockup.png` |
+| `desktop-large-mockup.html` | `#left-start` → `desktop-left-taskbar-mockup.png`, `#search` → `search-flyout-mockup.png`, `#desktop-menu` → `desktop-context-menu-mockup.png`, `#file-menu` → `file-context-menu-mockup.png` |
 | `task-manager-mockup.html` | `#processes` → `task-manager-mockup.png`, `#performance` → `task-manager-performance-mockup.png` |
 | `settings-mockup.html` | `#taskbar`, `#accessibility`, `#display`, `#apps`, `#privacy` → `settings-<route>-mockup.png` |
 
