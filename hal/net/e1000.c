@@ -2,6 +2,7 @@
 #include "e1000.h"
 #include "network_interface.h"
 #include "../../kernel/mm/heap.h"
+#include "../../kernel/net/core/net.h"
 #include <stddef.h>
 
 #define E1000_TIPG           0x0410
@@ -18,6 +19,7 @@
 #define E1000_MTA            0x5200
 #define E1000_RAL0           0x5400
 #define E1000_RAH0           0x5404
+#define E1000_IVAR           0x00E4
 
 #define E1000_MTA_ENTRIES             128
 #define E1000_RAH_ADDRESS_VALID       (1u << 31)
@@ -42,6 +44,16 @@
 #define E1000_TRANSMIT_DESCRIPTOR_COUNT 32
 #define E1000_DESCRIPTOR_AREA_SIZE      4096
 
+#define E1000_INTERRUPT_LINK_CHANGE          (1u << 2)
+#define E1000_INTERRUPT_RECEIVE_LOW          (1u << 4)
+#define E1000_INTERRUPT_RECEIVE_OVERRUN      (1u << 6)
+#define E1000_INTERRUPT_RECEIVE_TIMER        (1u << 7)
+#define E1000_INTERRUPT_RECEIVE_QUEUE_0      (1u << 20)   /* 82574 MSI-X causes */
+#define E1000_INTERRUPT_OTHER                (1u << 24)
+#define E1000_INTERRUPTS_ENABLED             (E1000_INTERRUPT_LINK_CHANGE | E1000_INTERRUPT_RECEIVE_LOW | \
+                                              E1000_INTERRUPT_RECEIVE_OVERRUN | E1000_INTERRUPT_RECEIVE_TIMER)
+#define E1000_IVAR_ALL_CAUSES_ON_VECTOR_0    0x00088888u  /* receive 0/1, transmit 0/1 and other: valid, vector 0 */
+
 struct e1000_receive_descriptor {
     uint64_t buffer_address;
     uint16_t length;
@@ -62,6 +74,27 @@ struct e1000_transmit_descriptor {
 } __attribute__((packed));
 
 static const uint32_t e1000_speeds_megabits[] = { 10, 100, 1000, 1000 };
+
+/* Writing the causes back clears them on every family member, whichever way ICR reads behave. */
+static void e1000_interrupt(void *context) {
+    e1000_device_t *device = context;
+    uint32_t causes = e1000_read(device, E1000_ICR);
+    if (!causes) return;
+    e1000_write(device, E1000_ICR, causes);
+    network_request_service();
+}
+
+static int e1000_enable_interrupts(e1000_device_t *device) {
+    pci_interrupt_mode_t mode = pci_attach_interrupt(device->pci_device, e1000_interrupt, device);
+    uint32_t causes = E1000_INTERRUPTS_ENABLED;
+    if (mode == PCI_INTERRUPT_MSIX) {
+        // Only the 82574 has MSI-X; its causes reach a vector only through IVAR.
+        e1000_write(device, E1000_IVAR, E1000_IVAR_ALL_CAUSES_ON_VECTOR_0);
+        causes |= E1000_INTERRUPT_RECEIVE_QUEUE_0 | E1000_INTERRUPT_OTHER;
+    }
+    e1000_write(device, E1000_IMS, causes);
+    return mode != PCI_INTERRUPT_NONE;
+}
 
 void e1000_disable_interrupts(e1000_device_t *device) {
     e1000_write(device, E1000_IMC, 0xFFFFFFFFu);
@@ -158,8 +191,9 @@ int e1000_start(e1000_device_t *device, const char *driver_name) {
 
     uint32_t receive_buffers_size = E1000_RECEIVE_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
     uint32_t transmit_buffers_size = E1000_TRANSMIT_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
+    uint64_t memory_size = E1000_DESCRIPTOR_AREA_SIZE + receive_buffers_size + transmit_buffers_size;
     dma_buffer_t memory;
-    if (!network_dma_allocate(E1000_DESCRIPTOR_AREA_SIZE + receive_buffers_size + transmit_buffers_size, NETWORK_DMA_ANY_ADDRESS, &memory)) {
+    if (!network_dma_allocate(memory_size, NETWORK_DMA_ANY_ADDRESS, &memory)) {
         network_driver_report_failure(driver_name, "out of DMA memory");
         return 0;
     }
@@ -179,7 +213,18 @@ int e1000_start(e1000_device_t *device, const char *driver_name) {
     e1000_write(device, E1000_TIPG, E1000_TIPG_IEEE_COPPER);
     e1000_write(device, E1000_TCTL, E1000_TCTL_EN | E1000_TCTL_PSP | E1000_TCTL_COLLISION_THRESHOLD | E1000_TCTL_COLLISION_DISTANCE);
     e1000_write(device, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_SECRC);
-    return network_interface_register(driver_name, mac_address, &e1000_operations, device) != NULL;
+    int interrupt_driven = e1000_enable_interrupts(device);
+    network_interface_t *interface = network_interface_register(driver_name, mac_address, &e1000_operations, device);
+    if (!interface) {
+        e1000_disable_interrupts(device);
+        e1000_write(device, E1000_RCTL, 0);
+        e1000_write(device, E1000_TCTL, 0);
+        pci_detach_interrupt(device->pci_device, e1000_interrupt, device);
+        network_dma_free(&memory, memory_size);
+        return 0;
+    }
+    interface->interrupt_driven = interrupt_driven;
+    return 1;
 }
 
 /* 8254x parts with the classic register set; QEMU emulates 0x100E (default), 0x100F (e1000-82545em) and 0x100C (e1000-82544gc). */
@@ -198,6 +243,7 @@ static const uint16_t e1000_device_ids[] = {
 static void e1000_attach(const pci_device_t *pci_device) {
     e1000_device_t *device = kmalloc(sizeof(e1000_device_t));
     if (!device) { network_driver_report_failure("e1000", "out of memory"); return; }
+    device->pci_device = pci_device;
     device->registers = network_map_registers(pci_device);
     if (!device->registers) { network_driver_report_failure("e1000", "no register BAR"); kfree(device); return; }
     pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);

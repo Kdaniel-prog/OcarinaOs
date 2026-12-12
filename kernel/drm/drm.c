@@ -7,6 +7,7 @@
 #include "mm/vmm.h"
 #include "mm/heap.h"
 #include "sched/sched.h"
+#include "core/kernel_services.h"
 #include "linux/fd.h"
 #include "platform/serial.h"
 #include <stddef.h>
@@ -116,6 +117,7 @@ void drm_event_queue(drm_client_t *client, const struct drm_event_vblank *event)
     if (client->event_count == DRM_EVENT_QUEUE_SIZE) return;
     client->events[(client->event_head + client->event_count) % DRM_EVENT_QUEUE_SIZE] = *event;
     client->event_count++;
+    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
 }
 
 /* ── GEM objects and handles ────────────────────────────────────────────── */

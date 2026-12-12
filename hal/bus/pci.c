@@ -4,6 +4,7 @@
 #include "cpu/local_apic.h"
 #include "platform/acpi.h"
 #include "platform/serial.h"
+#include "platform/io_apic.h"
 #include "../../kernel/mm/vmm.h"
 #include <stddef.h>
 
@@ -56,6 +57,7 @@
 
 static pci_device_t pci_devices[PCI_MAXIMUM_DEVICES];
 static volatile uint32_t *msix_tables[PCI_MAXIMUM_DEVICES];
+static int16_t attached_vectors[PCI_MAXIMUM_DEVICES];   // MSI/MSI-X vector + 1 from pci_attach_interrupt, 0 = none
 static int pci_devices_found = 0;
 
 /* Segment-0 ECAM window from the MCFG; each bus's 1 MiB is mapped on first access. */
@@ -331,10 +333,118 @@ int pci_enable_msix(const pci_device_t *device, uint16_t entry_index, uint8_t ve
     return 0;
 }
 
-int pci_attach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context) {
+/* ── Legacy INTx through the firmware's interrupt line (see docs/drivers/platform.md) ── */
+
+#define PCI_LEGACY_IRQ_COUNT        16
+#define PCI_LEGACY_IRQ_CASCADE      2
+#define PCI_LEGACY_SHARERS_MAXIMUM  4
+
+typedef struct {
+    interrupt_handler_t handler;
+    void               *context;
+} pci_legacy_sharer_t;
+
+static pci_legacy_sharer_t legacy_sharers[PCI_LEGACY_IRQ_COUNT][PCI_LEGACY_SHARERS_MAXIMUM];
+
+/* INTx lines are shared and level-triggered: every driver on the line checks and acknowledges its own device. */
+static void pci_legacy_interrupt_dispatch(void *context) {
+    pci_legacy_sharer_t *sharers = context;
+    for (int index = 0; index < PCI_LEGACY_SHARERS_MAXIMUM; index++)
+        if (sharers[index].handler) sharers[index].handler(sharers[index].context);
+}
+
+static int pci_attach_legacy_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context) {
+    uint8_t irq = device->interrupt_line;
+    if (!device->interrupt_pin || irq == 0 || irq == PCI_LEGACY_IRQ_CASCADE || irq >= PCI_LEGACY_IRQ_COUNT) return -1;
+    pci_legacy_sharer_t *sharers = legacy_sharers[irq];
+    int free_index = 0;
+    while (free_index < PCI_LEGACY_SHARERS_MAXIMUM && sharers[free_index].handler) free_index++;
+    if (free_index == PCI_LEGACY_SHARERS_MAXIMUM) return -1;
+    sharers[free_index].context = context;
+    sharers[free_index].handler = handler;
+    uint8_t vector = (uint8_t)(IDT_VECTOR_LEGACY_IRQ_BASE + irq);
+    if (free_index == 0) {
+        idt_register_handler(vector, pci_legacy_interrupt_dispatch, sharers);
+        io_apic_route_legacy_irq(irq, vector);
+    }
+    uint16_t command = pci_configuration_read16(device, PCI_OFFSET_COMMAND);
+    pci_configuration_write16(device, PCI_OFFSET_COMMAND, (uint16_t)(command & ~PCI_COMMAND_INTERRUPT_DISABLE));
+    return vector;
+}
+
+static const char *pci_interrupt_mode_name(pci_interrupt_mode_t mode) {
+    switch (mode) {
+    case PCI_INTERRUPT_MSIX:   return "MSI-X";
+    case PCI_INTERRUPT_MSI:    return "MSI";
+    case PCI_INTERRUPT_LEGACY: return "INTx";
+    default:                   return "none";
+    }
+}
+
+static void pci_log_interrupt(const pci_device_t *device, pci_interrupt_mode_t mode, int vector) {
+    serial_puts("[PCI] ");
+    serial_put_hex(device->bus, 2);
+    serial_putc(':');
+    serial_put_hex(device->device, 2);
+    serial_putc('.');
+    serial_put_decimal(device->function);
+    serial_puts(" (");
+    serial_put_hex(device->vendor_id, 4);
+    serial_putc(':');
+    serial_put_hex(device->device_id, 4);
+    serial_puts(") interrupt: ");
+    serial_puts(pci_interrupt_mode_name(mode));
+    if (mode != PCI_INTERRUPT_NONE) {
+        serial_puts(" vector ");
+        serial_put_decimal((uint64_t)vector);
+    }
+    serial_puts("\n");
+}
+
+static pci_interrupt_mode_t pci_attach_interrupt_modes(const pci_device_t *device, interrupt_handler_t handler, void *context,
+                                                       int allow_msix) {
+    pci_interrupt_mode_t mode = PCI_INTERRUPT_NONE;
     int vector = idt_allocate_vector(handler, context);
-    if (vector < 0) return -1;
-    if (pci_enable_msix(device, 0, (uint8_t)vector) == 0 || pci_enable_msi(device, (uint8_t)vector) == 0) return vector;
-    idt_register_handler((uint8_t)vector, NULL, NULL);
-    return -1;
+    if (vector >= 0 && allow_msix && pci_enable_msix(device, 0, (uint8_t)vector) == 0) mode = PCI_INTERRUPT_MSIX;
+    else if (vector >= 0 && pci_enable_msi(device, (uint8_t)vector) == 0) mode = PCI_INTERRUPT_MSI;
+    else {
+        if (vector >= 0) idt_register_handler((uint8_t)vector, NULL, NULL);
+        vector = pci_attach_legacy_interrupt(device, handler, context);
+        if (vector >= 0) mode = PCI_INTERRUPT_LEGACY;
+    }
+    int device_index = (int)(device - pci_devices);
+    if (mode == PCI_INTERRUPT_MSIX || mode == PCI_INTERRUPT_MSI) attached_vectors[device_index] = (int16_t)(vector + 1);
+    pci_log_interrupt(device, mode, vector);
+    return mode;
+}
+
+pci_interrupt_mode_t pci_attach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context) {
+    return pci_attach_interrupt_modes(device, handler, context, 1);
+}
+
+pci_interrupt_mode_t pci_attach_interrupt_without_msix(const pci_device_t *device, interrupt_handler_t handler, void *context) {
+    return pci_attach_interrupt_modes(device, handler, context, 0);
+}
+
+void pci_detach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context) {
+    pci_enable(device, PCI_COMMAND_INTERRUPT_DISABLE);
+    uint8_t msix_capability = pci_find_capability(device, PCI_CAPABILITY_MSIX, 0);
+    if (msix_capability) {
+        uint16_t control = pci_configuration_read16(device, (uint16_t)(msix_capability + 2));
+        pci_configuration_write16(device, (uint16_t)(msix_capability + 2), (uint16_t)(control & ~MSIX_CONTROL_ENABLE));
+    }
+    uint8_t msi_capability = pci_find_capability(device, PCI_CAPABILITY_MSI, 0);
+    if (msi_capability) {
+        uint16_t control = pci_configuration_read16(device, (uint16_t)(msi_capability + 2));
+        pci_configuration_write16(device, (uint16_t)(msi_capability + 2), (uint16_t)(control & ~MSI_CONTROL_ENABLE));
+    }
+    int device_index = (int)(device - pci_devices);
+    if (attached_vectors[device_index]) {
+        idt_register_handler((uint8_t)(attached_vectors[device_index] - 1), NULL, NULL);
+        attached_vectors[device_index] = 0;
+    }
+    if (device->interrupt_line >= PCI_LEGACY_IRQ_COUNT) return;
+    pci_legacy_sharer_t *sharers = legacy_sharers[device->interrupt_line];
+    for (int index = 0; index < PCI_LEGACY_SHARERS_MAXIMUM; index++)
+        if (sharers[index].handler == handler && sharers[index].context == context) sharers[index].handler = NULL;
 }

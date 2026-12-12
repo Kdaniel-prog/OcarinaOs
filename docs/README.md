@@ -7,11 +7,12 @@ Review and update this folder after every task.
 |-----|----------|
 | [architecture.md](architecture.md) | Layers, layer rules, Game Layer (Wine/Proton), networking, package manager |
 | [ui-design.md](ui-design.md) | Windows 11-style design system: tokens, fonts, icons, shell components |
-| [design/](design/) | UI mockups (PNG), their HTML source, the official logo source |
+| [design/](design/) | UI mockups (PNG), their HTML/CSS/JS source, Fluent UI System Icons (MIT) and one CC0 icon, listed in `icons/SOURCES.md`, the official logo source |
 | [hardware.md](hardware.md) | Hardware support matrix, driver priorities, GPU (AMD/NVIDIA/Intel) plan |
-| [drivers/storage.md](drivers/storage.md) | Block layer, ATA PIO, AHCI, NVMe, virtio-blk: design, polling, limits |
-| [drivers/audio.md](drivers/audio.md) | Intel HDA: controller, codec graph walk, streams, `sound_*` API |
-| [drivers/usb.md](drivers/usb.md) | xHCI, USB core, HID, hubs, mass storage, Bluetooth HCI over USB, polling until MSI |
+| [drivers/storage.md](drivers/storage.md) | Block layer, ATA PIO, AHCI, NVMe, virtio-blk: design, interrupts, hot-unplug, limits |
+| [drivers/audio.md](drivers/audio.md) | ALSA `/dev/snd` (PCM, control, timer), Intel HDA, virtio-snd, remaining gaps |
+| [drivers/usb.md](drivers/usb.md) | xHCI, USB core, HID, hubs, mass storage on the block layer, Bluetooth HCI over USB, interrupts |
+| [drivers/input.md](drivers/input.md) | evdev nodes per device, HID report descriptor parser and its Linux-style mapping |
 | [drivers/network.md](drivers/network.md) | Network interface layer, Ethernet drivers (e1000, e1000e, virtio-net, RTL8139, r8169, igc), what is untested |
 | [drivers/graphics.md](drivers/graphics.md) | VirtIO-GPU 2D/virgl 3D, `/dev/dri` DRM ABI coverage, Mesa plan, limits |
 | [drivers/linux-driver-compatibility.md](drivers/linux-driver-compatibility.md) | Linux driver compatibility layer (H7): shim architecture, API mapping, virtio-rng proof, DRM/Wi-Fi stage tickets, licensing |
@@ -19,7 +20,7 @@ Review and update this folder after every task.
 | [linux-abi.md](linux-abi.md) | Linux personality: syscall coverage, threads, signals, memory, blocking primitive, known gaps |
 | [filesystems.md](filesystems.md) | VFS, ramfs/devfs/procfs, ext2/3/4 (read-only), FAT16/32 (read-write), disk mounting, autostart |
 | [testing.md](testing.md) | `make test` smoke tests: what they check, rules |
-| [drivers/platform.md](drivers/platform.md) | ACPI, LAPIC/IOAPIC, interrupt vectors, MSI/MSI-X API for drivers, ECAM, SMP bring-up, spinlocks, wait queues, idle |
+| [drivers/platform.md](drivers/platform.md) | ACPI, LAPIC/IOAPIC, interrupt vectors, MSI/MSI-X/INTx API for drivers, kernel services thread, ECAM, SMP bring-up, spinlocks, wait queues, idle |
 | [scheduler.md](scheduler.md) | EEVDF scheduler on all CPUs, kernel lock, TLB shootdown, tickless timers and clock, lock order, CPU offline design |
 | [roadmap.md](roadmap.md) | Goal, strategy for running Windows/Linux games, phase plan |
 | [backlog.md](backlog.md) | What is still missing, as agent-sized tickets in waves (leaks, performance, hardware), quality bar, AI datacenter edition idea |

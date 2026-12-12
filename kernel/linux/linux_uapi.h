@@ -8,6 +8,7 @@
 #define ESRCH            3
 #define EINTR            4
 #define EIO              5
+#define ENXIO            6
 #define E2BIG            7
 #define ENOEXEC          8
 #define EBADF            9
@@ -16,6 +17,7 @@
 #define ENOMEM          12
 #define EACCES          13
 #define EFAULT          14
+#define EBUSY           16
 #define EEXIST          17
 #define ENODEV          19
 #define ENOTDIR         20
@@ -32,6 +34,7 @@
 #define ENOSYS          38
 #define ELOOP           40
 #define EOVERFLOW       75
+#define EBADFD          77
 #define ENOTSOCK        88
 #define EPROTONOSUPPORT 93
 #define EAFNOSUPPORT    97

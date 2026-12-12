@@ -27,7 +27,7 @@ Load the **`clean-code` skill** before writing or reviewing code, and run its fi
 8. **Look it up before solving it the hard way.** When a problem is hard (a hardware quirk, an ABI detail, a build error),
    search the web first (Stack Overflow, mailing lists, Linux/Mesa/Wine sources and bug trackers). Someone has usually hit it.
 9. **UI (owner, 2026-12-12):** it must look like the mockups in `docs/design/`. Never draw icons yourself: use ready-made
-   CC0 icon sets. Make it friendly for older users: large text and icons by default, and text read aloud.
+   icon sets with a CC0 or MIT licence (Fluent UI System Icons first). Make it friendly for older users: large text and icons by default, and text read aloud.
    See [docs/ui-design.md](docs/ui-design.md).
 10. **Credits:** every third-party component (code, fonts, icons, voices, binaries) gets a row in [CREDITS.md](CREDITS.md)
     with author, license and any required attribution. Keep it current.
@@ -51,8 +51,8 @@ and `[setup] framebuffer mapped, entering render loop`.
 ## Layout
 | Path | What |
 |------|------|
-| `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test`, found by name) |
-| `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input, storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA), net (Ethernet drivers, Wi-Fi detection), image decoders. Support matrix: [docs/hardware.md](docs/hardware.md) |
+| `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test` and `alsa_test`, found by name) |
+| `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input (PS/2, evdev registry `input/evdev.c`), usb (xHCI, HID parser, mass storage), storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA, virtio-snd, ALSA `/dev/snd`), net (Ethernet drivers, Wi-Fi detection), image decoders. Support matrix: [docs/hardware.md](docs/hardware.md) |
 | `kernel/core/main.c` | `kmain` init sequence |
 | `kernel/mm`, `kernel/sched` | PMM/VMM/heap; SMP EEVDF scheduler with per-CPU run queues, tickless timers, kernel lock ([docs/scheduler.md](docs/scheduler.md)) |
 | `kernel/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX ([docs/linux-abi.md](docs/linux-abi.md)) |
@@ -64,7 +64,7 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `kernel/linux_compatibility` | Linux driver shim (LinuxKPI-style, own `include/linux/` headers, only `kernel_bridge.c` sees kernel headers); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |
 | `kernel/net` | network interface layer, ARP/IPv4/UDP/DHCP, TCP, AF_INET sockets ([docs/drivers/network.md](docs/drivers/network.md)) |
 | `kernel/wayland` | in-kernel Wayland server: migration leftover, move it to the userspace compositor (U1) and then delete it |
-| `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `libc/syscall.h` |
+| `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `alsa_test/` (ALSA smoke test), `libc/syscall.h` |
 | `tools/` | host tools (bakefont, limine binaries), `test/smoke_test.sh` |
 
 GUI architecture: the kernel only exposes devices (`/dev/fb0`, evdev, shm, AF_UNIX). All drawing happens in userspace

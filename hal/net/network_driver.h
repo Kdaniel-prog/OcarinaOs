@@ -25,6 +25,7 @@ void network_probe_devices(uint16_t vendor_id, const uint16_t *device_ids, int d
 
 volatile uint8_t *network_map_registers(const pci_device_t *device);
 int  network_dma_allocate(uint64_t size, network_dma_limit_t limit, dma_buffer_t *buffer);
+void network_dma_free(dma_buffer_t *buffer, uint64_t size);
 int  network_wait_for_bits(volatile uint8_t *registers, uint32_t offset, uint32_t mask, uint32_t expected, uint32_t timeout_microseconds);
 uint16_t network_copy_frame(uint8_t *destination, const uint8_t *frame, uint16_t length);
 void network_driver_report_failure(const char *driver_name, const char *reason);

@@ -55,4 +55,8 @@ typedef struct {
 
 /* condition runs with the queue lock held and interrupts off: keep it a cheap read. */
 void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context);
+/* Same, but gives up once tick_count reaches deadline_tick (0 = never); returns the final condition value. */
+int  wait_queue_wait_timeout(wait_queue_t *queue, int (*condition)(void *context), void *context, uint64_t deadline_tick);
 void wait_queue_wake_all(wait_queue_t *queue);
+/* Sleeps until tick_count reaches deadline_tick; the idle context halts instead of blocking. */
+void sched_sleep_until(uint64_t deadline_tick);

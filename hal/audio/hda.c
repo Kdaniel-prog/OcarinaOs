@@ -1,5 +1,6 @@
-/* hal/audio/hda.c — Intel HDA: controller reset, CORB/RIRB verbs, widget graph walk, BDL stream DMA (see docs/drivers/audio.md). */
+/* hal/audio/hda.c — Intel HDA: controller reset, interrupt-driven CORB/RIRB verbs, widget graph walk, period-interrupt BDL streams (see docs/drivers/audio.md). */
 #include "hda.h"
+#include "sound_card.h"
 #include "bus/pci.h"
 #include "cpu/poll.h"
 #include "mm/dma.h"
@@ -15,6 +16,7 @@
 #define HDA_GLOBAL_CONTROL                0x08
 #define HDA_STATE_CHANGE_STATUS           0x0E
 #define HDA_INTERRUPT_CONTROL             0x20
+#define HDA_INTERRUPT_STATUS              0x24
 #define HDA_CORB_LOWER_BASE               0x40
 #define HDA_CORB_UPPER_BASE               0x44
 #define HDA_CORB_WRITE_POINTER            0x48
@@ -32,6 +34,8 @@
 #define HDA_STREAM_DESCRIPTOR_SIZE        0x20
 
 #define HDA_GLOBAL_CONTROL_RUNNING        (1u << 0)
+#define HDA_INTERRUPT_GLOBAL_ENABLE       (1u << 31)
+#define HDA_INTERRUPT_CONTROLLER          (1u << 30)
 #define HDA_INPUT_STREAMS_SHIFT           8
 #define HDA_OUTPUT_STREAMS_SHIFT          12
 #define HDA_STREAM_COUNT_MASK             0xF
@@ -49,6 +53,7 @@
 #define HDA_RIRB_PAGE_OFFSET              1024
 
 #define HDA_STREAM_CONTROL                0x00
+#define HDA_STREAM_STATUS                 0x03
 #define HDA_STREAM_POSITION               0x04
 #define HDA_STREAM_CYCLIC_LENGTH          0x08
 #define HDA_STREAM_LAST_VALID_INDEX       0x0C
@@ -57,10 +62,15 @@
 #define HDA_STREAM_BDL_UPPER              0x1C
 #define HDA_STREAM_CONTROL_RESET          (1u << 0)
 #define HDA_STREAM_CONTROL_RUN            (1u << 1)
+#define HDA_STREAM_CONTROL_INTERRUPT_ON_COMPLETION (1u << 2)
+#define HDA_STREAM_STATUS_BUFFER_COMPLETE 0x04
+#define HDA_STREAM_STATUS_ALL             0x1C
 #define HDA_STREAM_TAG_SHIFT              20
-#define HDA_STREAM_FORMAT_48KHZ_16BIT_STEREO 0x0011
-#define HDA_STREAM_BUFFER_PAGES           16
-#define HDA_STREAM_BDL_ENTRIES            2
+#define HDA_STREAM_FORMAT_16BIT_STEREO    0x0011
+#define HDA_STREAM_FORMAT_BASE_44100      (1u << 14)
+#define HDA_BDL_INTERRUPT_ON_COMPLETION   1
+#define HDA_SELF_TEST_PERIOD_BYTES        4096
+#define HDA_SELF_TEST_PERIODS             2
 #define HDA_INPUT_STREAM                  0
 #define HDA_OUTPUT_STREAM                 1
 
@@ -121,12 +131,31 @@
 #define HDA_AMPLIFIER_MUTE                (1u << 7)
 #define HDA_AMPLIFIER_GAIN_MASK           0x7F
 #define HDA_AMPLIFIER_STEPS_SHIFT         8
+#define HDA_AMPLIFIER_STEP_SIZE_SHIFT     16
 
 #define HDA_RESET_TIMEOUT_MICROSECONDS    100000
 #define HDA_CODEC_WAKE_MICROSECONDS       1000
 #define HDA_RING_TIMEOUT_MICROSECONDS     10000
 #define HDA_VERB_TIMEOUT_MICROSECONDS     100000
-#define HDA_SELF_TEST_TIMEOUT_MICROSECONDS 2000000
+#define HDA_SELF_TEST_TIMEOUT_TICKS       (2 * SYSTEM_TIMER_TICKS_PER_SECOND)
+#define HDA_VERB_TIMEOUT_TICKS            (SYSTEM_TIMER_TICKS_PER_SECOND / 10 + 1)
+#define HDA_DEFAULT_PLAYBACK_PERCENT      75
+#define HDA_DEFAULT_CAPTURE_PERCENT       50
+#define HDA_QUARTER_DECIBEL_TO_CENTIBEL   25
+
+#define HDA_PATH_MAXIMUM_NODES 6
+#define HDA_DEVICE_HEADPHONE   0x2         /* default device field of a pin's configuration default */
+
+/* A widget chain from a converter to a pin: output paths run pin -> ... -> DAC, input paths ADC -> ... -> pin. */
+typedef struct {
+    int     is_output;
+    uint8_t pin_node;
+    uint8_t converter_node;
+    uint8_t default_device;
+    uint8_t node_count;
+    uint8_t nodes[HDA_PATH_MAXIMUM_NODES];
+    uint8_t connection_index[HDA_PATH_MAXIMUM_NODES];   /* connection taken from nodes[i] to nodes[i + 1] */
+} hda_path_t;
 
 typedef struct {
     uint8_t  node;
@@ -153,9 +182,11 @@ typedef struct {
 
 typedef struct {
     volatile uint8_t *registers;
-    dma_buffer_t      buffer;
     dma_buffer_t      descriptor_list;
     uint8_t           tag;
+    uint8_t           interrupt_bit;      /* SIE/SIS bit: input streams first, then output streams */
+    uint32_t          buffer_bytes;
+    const hda_path_t *path;
 } hda_stream_t;
 
 static volatile uint8_t *hda_registers;
@@ -168,6 +199,9 @@ static uint8_t hda_first_widget_node, hda_widget_count;
 static hda_path_t hda_paths[HDA_PATH_MAXIMUM];
 static int hda_paths_found = 0;
 static hda_stream_t hda_streams[2];
+static pci_interrupt_mode_t hda_interrupt_mode = PCI_INTERRUPT_NONE;
+static wait_queue_t hda_verb_wait_queue = WAIT_QUEUE_INITIALIZER;
+static sound_card_t hda_card;
 
 static uint8_t hda_read8(uint32_t offset) { return hda_registers[offset]; }
 static uint16_t hda_read16(uint32_t offset) { return *(volatile uint16_t *)(hda_registers + offset); }
@@ -180,7 +214,12 @@ static uint32_t hda_stream_read32(const hda_stream_t *stream, uint32_t offset) {
 static void hda_stream_write16(const hda_stream_t *stream, uint32_t offset, uint16_t value) { *(volatile uint16_t *)(stream->registers + offset) = value; }
 static void hda_stream_write32(const hda_stream_t *stream, uint32_t offset, uint32_t value) { *(volatile uint32_t *)(stream->registers + offset) = value; }
 
-/* Sends one verb through the CORB and polls the RIRB for its response; returns 0 on timeout. */
+static int hda_response_arrived(void *context) {
+    (void)context;
+    return (hda_read16(HDA_RIRB_WRITE_POINTER) & HDA_RING_POINTER_MASK) != hda_rirb_read_pointer;
+}
+
+/* Sends one verb through the CORB and sleeps until the RIRB interrupt (or polls without one); returns 0 on timeout. */
 static uint32_t hda_command(uint8_t node, uint32_t verb_and_payload) {
     uint32_t *corb = (uint32_t *)hda_ring_page.virtual_address;
     volatile hda_response_t *rirb = (volatile hda_response_t *)((uint8_t *)hda_ring_page.virtual_address + HDA_RIRB_PAGE_OFFSET);
@@ -188,8 +227,11 @@ static uint32_t hda_command(uint8_t node, uint32_t verb_and_payload) {
     corb[hda_corb_write_pointer] = ((uint32_t)hda_codec_address << 28) | ((uint32_t)node << 20) | (verb_and_payload & 0xFFFFF);
     dma_memory_barrier();
     hda_write16(HDA_CORB_WRITE_POINTER, hda_corb_write_pointer);
-    if (!POLL_UNTIL((hda_read16(HDA_RIRB_WRITE_POINTER) & HDA_RING_POINTER_MASK) != hda_rirb_read_pointer,
-                    HDA_VERB_TIMEOUT_MICROSECONDS)) return 0;
+    if (hda_interrupt_mode != PCI_INTERRUPT_NONE) {
+        if (!wait_queue_wait_timeout(&hda_verb_wait_queue, hda_response_arrived, NULL, tick_count + HDA_VERB_TIMEOUT_TICKS)) return 0;
+    } else if (!POLL_UNTIL(hda_response_arrived(NULL), HDA_VERB_TIMEOUT_MICROSECONDS)) {
+        return 0;
+    }
     hda_rirb_read_pointer = (uint16_t)((hda_rirb_read_pointer + 1) % hda_rirb_entries);
     uint32_t response = rirb[hda_rirb_read_pointer].response;
     hda_write8(HDA_RIRB_STATUS, HDA_RIRB_RESPONSE_INTERRUPT | HDA_RIRB_OVERRUN);
@@ -367,19 +409,282 @@ static void hda_setup_streams(void) {
         hda_streams[HDA_OUTPUT_STREAM].registers = hda_registers + HDA_STREAM_DESCRIPTORS + input_streams * HDA_STREAM_DESCRIPTOR_SIZE;
     hda_streams[HDA_INPUT_STREAM].tag = 2;
     hda_streams[HDA_OUTPUT_STREAM].tag = 1;
+    hda_streams[HDA_INPUT_STREAM].interrupt_bit = 0;
+    hda_streams[HDA_OUTPUT_STREAM].interrupt_bit = (uint8_t)input_streams;
 }
 
-int hda_initialize(void) {
+static void hda_path_enable(const hda_path_t *path) {
+    for (uint8_t position = 0; position < path->node_count; position++) {
+        const hda_widget_t *widget = hda_widget(path->nodes[position]);
+        hda_set(widget->node, HDA_VERB_SET_POWER_STATE, HDA_POWER_STATE_D0);
+        if (position + 1 < path->node_count && widget->connection_count > 1 && widget->type != HDA_WIDGET_MIXER)
+            hda_set(widget->node, HDA_VERB_SET_CONNECTION_SELECT, path->connection_index[position]);
+    }
+    const hda_widget_t *pin = hda_widget(path->pin_node);
+    uint8_t control = HDA_PIN_CONTROL_INPUT;
+    if (path->is_output) control = HDA_PIN_CONTROL_OUTPUT | (path->default_device == HDA_DEVICE_HEADPHONE ? HDA_PIN_CONTROL_HEADPHONE : 0);
+    hda_set(pin->node, HDA_VERB_SET_PIN_CONTROL, control);
+    if (path->is_output && (pin->pin_capabilities & HDA_PIN_EAPD_CAPABLE)) hda_set(pin->node, HDA_VERB_SET_EAPD, HDA_EAPD_ENABLE);
+}
+
+static void hda_set_amplifier(uint8_t node, uint32_t direction, uint8_t index, uint32_t gain, int muted) {
+    uint32_t payload = direction | HDA_AMPLIFIER_SET_BOTH_CHANNELS | ((uint32_t)index << HDA_AMPLIFIER_INDEX_SHIFT) |
+                       (muted ? HDA_AMPLIFIER_MUTE : 0) | (gain & HDA_AMPLIFIER_GAIN_MASK);
+    hda_set_wide(node, HDA_VERB_SET_AMPLIFIER, (uint16_t)payload);
+}
+
+/* The amplifier closest to the converter carries the volume: DAC output amp for playback, ADC input amp for capture. */
+static const hda_widget_t *hda_path_volume_widget(const hda_path_t *path) {
+    for (uint8_t step = 0; step < path->node_count; step++) {
+        uint8_t position = path->is_output ? (uint8_t)(path->node_count - 1 - step) : step;
+        const hda_widget_t *widget = hda_widget(path->nodes[position]);
+        if (widget->capabilities & (path->is_output ? HDA_WIDGET_OUTPUT_AMPLIFIER : HDA_WIDGET_INPUT_AMPLIFIER)) return widget;
+    }
+    return NULL;
+}
+
+/* Puts gain_step and the mute on the volume amplifier; every other amplifier on the path sits at 0 dB, unmuted. */
+static void hda_path_set_volume(const hda_path_t *path, uint32_t gain_step, int muted) {
+    const hda_widget_t *volume_widget = hda_path_volume_widget(path);
+    for (uint8_t position = 0; position < path->node_count; position++) {
+        const hda_widget_t *widget = hda_widget(path->nodes[position]);
+        int has_next = position + 1 < path->node_count;
+        uint32_t volume_capability = path->is_output ? HDA_WIDGET_OUTPUT_AMPLIFIER : HDA_WIDGET_INPUT_AMPLIFIER;
+        uint32_t amplifier = path->is_output ? widget->output_amplifier : widget->input_amplifier;
+        uint8_t volume_index = (path->is_output || !has_next) ? 0 : path->connection_index[position];
+        if (widget->capabilities & volume_capability)
+            hda_set_amplifier(widget->node, path->is_output ? HDA_AMPLIFIER_SET_OUTPUT : HDA_AMPLIFIER_SET_INPUT, volume_index,
+                              widget == volume_widget ? gain_step : amplifier & HDA_AMPLIFIER_GAIN_MASK, widget == volume_widget && muted);
+        if (path->is_output && has_next && (widget->capabilities & HDA_WIDGET_INPUT_AMPLIFIER))
+            hda_set_amplifier(widget->node, HDA_AMPLIFIER_SET_INPUT, path->connection_index[position],
+                              widget->input_amplifier & HDA_AMPLIFIER_GAIN_MASK, 0);
+        if (!path->is_output && (widget->capabilities & HDA_WIDGET_OUTPUT_AMPLIFIER))
+            hda_set_amplifier(widget->node, HDA_AMPLIFIER_SET_OUTPUT, 0, widget->output_amplifier & HDA_AMPLIFIER_GAIN_MASK, 0);
+    }
+}
+
+/* ── Streams ──────────────────────────────────────────────────────────── */
+
+static hda_stream_t *hda_stream_for(int direction) {
+    return &hda_streams[direction == SOUND_DIRECTION_PLAYBACK ? HDA_OUTPUT_STREAM : HDA_INPUT_STREAM];
+}
+
+static int hda_stream_reset(const hda_stream_t *stream) {
+    hda_stream_write32(stream, HDA_STREAM_CONTROL, HDA_STREAM_CONTROL_RESET);
+    if (!POLL_UNTIL(hda_stream_read32(stream, HDA_STREAM_CONTROL) & HDA_STREAM_CONTROL_RESET, HDA_RING_TIMEOUT_MICROSECONDS)) return 0;
+    hda_stream_write32(stream, HDA_STREAM_CONTROL, 0);
+    return POLL_UNTIL(!(hda_stream_read32(stream, HDA_STREAM_CONTROL) & HDA_STREAM_CONTROL_RESET), HDA_RING_TIMEOUT_MICROSECONDS);
+}
+
+static uint32_t hda_stream_idle_control(const hda_stream_t *stream) {
+    return ((uint32_t)stream->tag << HDA_STREAM_TAG_SHIFT) | HDA_STREAM_CONTROL_INTERRUPT_ON_COMPLETION;
+}
+
+/* One BDL entry per period, each with interrupt-on-completion: the stream raises exactly one interrupt per period. */
+static int hda_stream_prepare(sound_card_t *card, int direction, const sound_stream_setup_t *setup) {
+    (void)card;
+    hda_stream_t *stream = hda_stream_for(direction);
+    uint32_t periods = setup->buffer_bytes / setup->period_bytes;
+    if (!stream->path || periods > SOUND_PERIODS_MAXIMUM) return -1;
+    if (!stream->descriptor_list.virtual_address && !dma_allocate(1, &stream->descriptor_list)) return -1;
+    if (!hda_stream_reset(stream)) return -1;
+    hda_bdl_entry_t *entries = (hda_bdl_entry_t *)stream->descriptor_list.virtual_address;
+    for (uint32_t entry = 0; entry < periods; entry++) {
+        entries[entry].address = setup->buffer_physical + (uint64_t)entry * setup->period_bytes;
+        entries[entry].length = setup->period_bytes;
+        entries[entry].interrupt_on_completion = HDA_BDL_INTERRUPT_ON_COMPLETION;
+    }
+    dma_memory_barrier();
+    uint16_t format = (uint16_t)(HDA_STREAM_FORMAT_16BIT_STEREO | (setup->rate == 44100 ? HDA_STREAM_FORMAT_BASE_44100 : 0));
+    stream->buffer_bytes = setup->buffer_bytes;
+    hda_stream_write32(stream, HDA_STREAM_BDL_LOWER, (uint32_t)stream->descriptor_list.physical_address);
+    hda_stream_write32(stream, HDA_STREAM_BDL_UPPER, (uint32_t)(stream->descriptor_list.physical_address >> 32));
+    hda_stream_write32(stream, HDA_STREAM_CYCLIC_LENGTH, setup->buffer_bytes);
+    hda_stream_write16(stream, HDA_STREAM_LAST_VALID_INDEX, (uint16_t)(periods - 1));
+    hda_stream_write16(stream, HDA_STREAM_FORMAT, format);
+    hda_stream_write32(stream, HDA_STREAM_CONTROL, hda_stream_idle_control(stream));
+    hda_set_wide(stream->path->converter_node, HDA_VERB_SET_CONVERTER_FORMAT, format);
+    hda_set(stream->path->converter_node, HDA_VERB_SET_STREAM_CHANNEL, (uint8_t)(stream->tag << 4));
+    hda_write32(HDA_INTERRUPT_CONTROL, hda_read32(HDA_INTERRUPT_CONTROL) | (1u << stream->interrupt_bit));
+    return 0;
+}
+
+static void hda_stream_start(sound_card_t *card, int direction) {
+    (void)card;
+    const hda_stream_t *stream = hda_stream_for(direction);
+    hda_stream_write32(stream, HDA_STREAM_CONTROL, hda_stream_idle_control(stream) | HDA_STREAM_CONTROL_RUN);
+}
+
+/* Clearing RUN pauses the DMA engine; LPIB keeps its value, so a later RUN resumes where it stopped. */
+static void hda_stream_stop(sound_card_t *card, int direction) {
+    (void)card;
+    const hda_stream_t *stream = hda_stream_for(direction);
+    hda_stream_write32(stream, HDA_STREAM_CONTROL, hda_stream_idle_control(stream));
+    POLL_UNTIL(!(hda_stream_read32(stream, HDA_STREAM_CONTROL) & HDA_STREAM_CONTROL_RUN), HDA_RING_TIMEOUT_MICROSECONDS);
+}
+
+static uint32_t hda_stream_position(sound_card_t *card, int direction) {
+    (void)card;
+    const hda_stream_t *stream = hda_stream_for(direction);
+    return stream->buffer_bytes ? hda_stream_read32(stream, HDA_STREAM_POSITION) % stream->buffer_bytes : 0;
+}
+
+static void hda_stream_close(sound_card_t *card, int direction) {
+    (void)card;
+    const hda_stream_t *stream = hda_stream_for(direction);
+    hda_write32(HDA_INTERRUPT_CONTROL, hda_read32(HDA_INTERRUPT_CONTROL) & ~(1u << stream->interrupt_bit));
+    if (stream->path) hda_set(stream->path->converter_node, HDA_VERB_SET_STREAM_CHANNEL, 0);
+}
+
+/* RIRB responses wake the verb waiter; a stream's buffer-complete status is one elapsed period. */
+static void hda_interrupt(void *context) {
+    (void)context;
+    uint32_t status = hda_read32(HDA_INTERRUPT_STATUS);
+    if (status & HDA_INTERRUPT_CONTROLLER) {
+        hda_write8(HDA_RIRB_STATUS, HDA_RIRB_RESPONSE_INTERRUPT | HDA_RIRB_OVERRUN);
+        wait_queue_wake_all(&hda_verb_wait_queue);
+    }
+    int periods = 0;
+    for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++) {
+        const hda_stream_t *stream = hda_stream_for(direction);
+        if (!stream->registers || !(status & (1u << stream->interrupt_bit))) continue;
+        uint8_t stream_status = stream->registers[HDA_STREAM_STATUS];
+        stream->registers[HDA_STREAM_STATUS] = stream_status & HDA_STREAM_STATUS_ALL;
+        if (!(stream_status & HDA_STREAM_STATUS_BUFFER_COMPLETE)) continue;
+        sound_period_elapsed(&hda_card, direction);
+        periods = 1;
+    }
+    if (periods) sound_card_interrupt();
+}
+
+/* ── Sound card glue ──────────────────────────────────────────────────── */
+
+static void hda_control_apply(sound_card_t *card, const sound_control_t *control) {
+    const hda_path_t *path = hda_stream_for(control->direction)->path;
+    uint32_t gain = 0;
+    int enabled = 1;
+    for (int index = 0; index < card->control_count; index++) {
+        const sound_control_t *sibling = &card->controls[index];
+        if (sibling->direction != control->direction) continue;
+        if (sibling->is_switch) enabled = sibling->value;
+        else gain = (uint32_t)sibling->value;
+    }
+    if (path) hda_path_set_volume(path, gain, !enabled);
+}
+
+static const sound_card_operations_t hda_card_operations = {
+    .stream_prepare = hda_stream_prepare,
+    .stream_start = hda_stream_start,
+    .stream_stop = hda_stream_stop,
+    .stream_position = hda_stream_position,
+    .stream_close = hda_stream_close,
+    .control_apply = hda_control_apply,
+};
+
+static void hda_control_add(const char *name, int direction, int is_switch, int32_t maximum, int32_t value,
+                            int32_t decibel_minimum, int32_t decibel_step) {
+    sound_control_t *control = &hda_card.controls[hda_card.control_count++];
+    int length = 0;
+    while (name[length] && length < (int)sizeof(control->name) - 1) { control->name[length] = name[length]; length++; }
+    control->name[length] = '\0';
+    control->direction = direction;
+    control->is_switch = is_switch;
+    control->maximum = maximum;
+    control->value = value;
+    control->decibel_minimum = decibel_minimum;
+    control->decibel_step = decibel_step;
+}
+
+/* Volume in amplifier steps with the codec's dB scale (Linux HDA_COMPOSE_AMP_VAL style), plus an on/off switch. */
+static void hda_controls_add(const hda_path_t *path, const char *volume_name, const char *switch_name, int default_percent) {
+    int direction = path->is_output ? SOUND_DIRECTION_PLAYBACK : SOUND_DIRECTION_CAPTURE;
+    const hda_widget_t *widget = hda_path_volume_widget(path);
+    if (widget) {
+        uint32_t amplifier = path->is_output ? widget->output_amplifier : widget->input_amplifier;
+        int32_t offset = (int32_t)(amplifier & HDA_AMPLIFIER_GAIN_MASK);
+        int32_t steps = (int32_t)((amplifier >> HDA_AMPLIFIER_STEPS_SHIFT) & HDA_AMPLIFIER_GAIN_MASK);
+        int32_t step_size = (int32_t)(((amplifier >> HDA_AMPLIFIER_STEP_SIZE_SHIFT) & HDA_AMPLIFIER_GAIN_MASK) + 1) * HDA_QUARTER_DECIBEL_TO_CENTIBEL;
+        if (steps) hda_control_add(volume_name, direction, 0, steps, steps * default_percent / 100, -offset * step_size, step_size);
+    }
+    hda_control_add(switch_name, direction, 1, 1, 1, 0, 0);
+}
+
+static const hda_path_t *hda_first_path(int is_output) {
+    for (int path_index = 0; path_index < hda_paths_found; path_index++)
+        if (hda_paths[path_index].is_output == is_output) return &hda_paths[path_index];
+    return NULL;
+}
+
+/* Boot self-test: runs the stream on silence until LPIB advances (2 s at most, checked once per tick). */
+static void hda_stream_self_test(int direction) {
+    dma_buffer_t buffer;
+    if (!dma_allocate(HDA_SELF_TEST_PERIODS, &buffer)) return;
+    for (uint32_t byte = 0; byte < HDA_SELF_TEST_PERIODS * HDA_SELF_TEST_PERIOD_BYTES; byte++) ((uint8_t *)buffer.virtual_address)[byte] = 0;
+    sound_stream_setup_t setup = { 48000, buffer.physical_address, HDA_SELF_TEST_PERIODS * HDA_SELF_TEST_PERIOD_BYTES,
+                                   HDA_SELF_TEST_PERIOD_BYTES };
+    const hda_stream_t *stream = hda_stream_for(direction);
+    int advanced = 0;
+    if (hda_stream_prepare(&hda_card, direction, &setup) == 0) {
+        hda_stream_start(&hda_card, direction);
+        uint64_t deadline = tick_count + HDA_SELF_TEST_TIMEOUT_TICKS;
+        while (!advanced && tick_count < deadline) {
+            advanced = hda_stream_read32(stream, HDA_STREAM_POSITION) != 0;
+            if (!advanced) sched_sleep_until(tick_count + 1);
+        }
+    }
+    uint32_t position = hda_stream_read32(stream, HDA_STREAM_POSITION);
+    hda_stream_stop(&hda_card, direction);
+    hda_stream_close(&hda_card, direction);
+    hda_stream_reset(stream);
+    stream->registers[HDA_STREAM_STATUS] = HDA_STREAM_STATUS_ALL;
+    dma_free(buffer.physical_address, HDA_SELF_TEST_PERIODS);
+    serial_puts(direction == SOUND_DIRECTION_PLAYBACK ? "[HDA] playback DMA " : "[HDA] capture DMA ");
+    if (!advanced) {
+        serial_puts("did not advance\n");
+        return;
+    }
+    serial_puts("running, position=");
+    serial_put_decimal(position);
+    serial_puts("\n");
+}
+
+static void hda_card_register(void) {
+    const hda_path_t *output = hda_first_path(1), *input = hda_first_path(0);
+    hda_streams[HDA_OUTPUT_STREAM].path = hda_streams[HDA_OUTPUT_STREAM].registers ? output : NULL;
+    hda_streams[HDA_INPUT_STREAM].path = hda_streams[HDA_INPUT_STREAM].registers ? input : NULL;
+    hda_card.driver = "HDA-Intel";
+    hda_card.name = "HDA Intel";
+    hda_card.long_name = "Intel High Definition Audio";
+    hda_card.mixer_name = "HDA codec";
+    hda_card.operations = &hda_card_operations;
+    hda_card.rates = SOUND_RATE_44100 | SOUND_RATE_48000;
+    hda_card.can_pause = 1;
+    for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++) {
+        const hda_path_t *path = hda_stream_for(direction)->path;
+        if (!path) continue;
+        hda_card.has_direction[direction] = 1;
+        hda_path_enable(path);
+        if (direction == SOUND_DIRECTION_PLAYBACK) hda_controls_add(path, "Master Playback Volume", "Master Playback Switch", HDA_DEFAULT_PLAYBACK_PERCENT);
+        else hda_controls_add(path, "Capture Volume", "Capture Switch", HDA_DEFAULT_CAPTURE_PERCENT);
+    }
+    for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++)
+        if (hda_card.has_direction[direction]) hda_stream_self_test(direction);
+    if (sound_card_register(&hda_card) != 0) serial_puts("[HDA] /dev/snd registration failed\n");
+}
+
+void hda_initialize(void) {
     const pci_device_t *device = pci_find_next_by_class(HDA_PCI_CLASS_MULTIMEDIA, HDA_PCI_SUBCLASS_AUDIO, NULL);
     pci_bar_t bar;
-    if (!device || !pci_read_bar(device, 0, &bar) || bar.is_io_space) return 0;
+    if (!device || !pci_read_bar(device, 0, &bar) || bar.is_io_space) return;
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     hda_registers = (volatile uint8_t *)vmm_map_mmio(bar.address, bar.size);
     if (!hda_reset_controller() || !hda_setup_rings()) {
         serial_puts("[HDA] controller reset failed\n");
         if (hda_ring_page.virtual_address) dma_free(hda_ring_page.physical_address, 1);
-        return 0;
+        return;
     }
+    hda_interrupt_mode = pci_attach_interrupt(device, hda_interrupt, NULL);
+    if (hda_interrupt_mode != PCI_INTERRUPT_NONE) hda_write32(HDA_INTERRUPT_CONTROL, HDA_INTERRUPT_GLOBAL_ENABLE | HDA_INTERRUPT_CONTROLLER);
     uint16_t codecs = hda_read16(HDA_STATE_CHANGE_STATUS) & HDA_CODEC_MASK;
     while (!(codecs & (1u << hda_codec_address))) hda_codec_address++;
     serial_puts("[HDA] codec ");
@@ -391,7 +696,7 @@ int hda_initialize(void) {
     uint8_t function_group = hda_find_audio_function_group();
     if (!function_group || !hda_read_widgets(function_group)) {
         serial_puts("[HDA] no audio function group\n");
-        return 0;
+        return;
     }
     hda_set(function_group, HDA_VERB_SET_POWER_STATE, HDA_POWER_STATE_D0);
     hda_discover_paths();
@@ -401,136 +706,5 @@ int hda_initialize(void) {
     serial_puts(" paths from ");
     serial_put_decimal(hda_widget_count);
     serial_puts(" widgets\n");
-    return 1;
-}
-
-int hda_path_count(void) { return hda_paths_found; }
-
-const hda_path_t *hda_path_at(int index) { return (index >= 0 && index < hda_paths_found) ? &hda_paths[index] : NULL; }
-
-void hda_path_enable(const hda_path_t *path, int enabled) {
-    for (uint8_t position = 0; position < path->node_count; position++) {
-        const hda_widget_t *widget = hda_widget(path->nodes[position]);
-        hda_set(widget->node, HDA_VERB_SET_POWER_STATE, HDA_POWER_STATE_D0);
-        if (position + 1 < path->node_count && widget->connection_count > 1 && widget->type != HDA_WIDGET_MIXER)
-            hda_set(widget->node, HDA_VERB_SET_CONNECTION_SELECT, path->connection_index[position]);
-    }
-    const hda_widget_t *pin = hda_widget(path->pin_node);
-    uint8_t control = 0;
-    if (enabled && path->is_output)
-        control = HDA_PIN_CONTROL_OUTPUT | (path->default_device == HDA_DEVICE_HEADPHONE ? HDA_PIN_CONTROL_HEADPHONE : 0);
-    if (enabled && !path->is_output) control = HDA_PIN_CONTROL_INPUT;
-    hda_set(pin->node, HDA_VERB_SET_PIN_CONTROL, control);
-    if (path->is_output && (pin->pin_capabilities & HDA_PIN_EAPD_CAPABLE))
-        hda_set(pin->node, HDA_VERB_SET_EAPD, enabled ? HDA_EAPD_ENABLE : 0);
-}
-
-static void hda_set_amplifier(uint8_t node, uint32_t direction, uint8_t index, uint32_t gain, int muted) {
-    uint32_t payload = direction | HDA_AMPLIFIER_SET_BOTH_CHANNELS | ((uint32_t)index << HDA_AMPLIFIER_INDEX_SHIFT) |
-                       (muted ? HDA_AMPLIFIER_MUTE : 0) | (gain & HDA_AMPLIFIER_GAIN_MASK);
-    hda_set_wide(node, HDA_VERB_SET_AMPLIFIER, (uint16_t)payload);
-}
-
-/* The amplifier closest to the converter carries the volume; every other amplifier on the path sits at 0 dB. */
-void hda_path_set_volume(const hda_path_t *path, int volume_percent, int muted) {
-    int volume_applied = 0;
-    for (uint8_t step = 0; step < path->node_count; step++) {
-        uint8_t position = path->is_output ? (uint8_t)(path->node_count - 1 - step) : step;
-        const hda_widget_t *widget = hda_widget(path->nodes[position]);
-        int has_next = position + 1 < path->node_count;
-        uint32_t volume_capability = path->is_output ? HDA_WIDGET_OUTPUT_AMPLIFIER : HDA_WIDGET_INPUT_AMPLIFIER;
-        uint32_t amplifier = path->is_output ? widget->output_amplifier : widget->input_amplifier;
-        uint32_t zero_decibel = amplifier & HDA_AMPLIFIER_GAIN_MASK;
-        uint32_t steps = (amplifier >> HDA_AMPLIFIER_STEPS_SHIFT) & HDA_AMPLIFIER_GAIN_MASK;
-        uint8_t volume_index = (path->is_output || !has_next) ? 0 : path->connection_index[position];
-        if (widget->capabilities & volume_capability) {
-            int carries_volume = !volume_applied;
-            volume_applied = 1;
-            hda_set_amplifier(widget->node, path->is_output ? HDA_AMPLIFIER_SET_OUTPUT : HDA_AMPLIFIER_SET_INPUT, volume_index,
-                              carries_volume ? steps * (uint32_t)volume_percent / 100 : zero_decibel, carries_volume && muted);
-        }
-        if (path->is_output && has_next && (widget->capabilities & HDA_WIDGET_INPUT_AMPLIFIER))
-            hda_set_amplifier(widget->node, HDA_AMPLIFIER_SET_INPUT, path->connection_index[position],
-                              widget->input_amplifier & HDA_AMPLIFIER_GAIN_MASK, 0);
-        if (!path->is_output && (widget->capabilities & HDA_WIDGET_OUTPUT_AMPLIFIER))
-            hda_set_amplifier(widget->node, HDA_AMPLIFIER_SET_OUTPUT, 0, widget->output_amplifier & HDA_AMPLIFIER_GAIN_MASK, 0);
-    }
-}
-
-static hda_stream_t *hda_stream_for(int is_output) { return &hda_streams[is_output ? HDA_OUTPUT_STREAM : HDA_INPUT_STREAM]; }
-
-int16_t *hda_stream_buffer(int is_output, uint32_t *byte_count) {
-    hda_stream_t *stream = hda_stream_for(is_output);
-    if (!stream->registers) return NULL;
-    if (!stream->buffer.virtual_address) {
-        if (!dma_allocate(1, &stream->descriptor_list)) return NULL;
-        if (!dma_allocate(HDA_STREAM_BUFFER_PAGES, &stream->buffer)) {
-            dma_free(stream->descriptor_list.physical_address, 1);
-            return NULL;
-        }
-    }
-    *byte_count = HDA_STREAM_BUFFER_PAGES * 4096u;
-    return (int16_t *)stream->buffer.virtual_address;
-}
-
-static int hda_stream_reset(const hda_stream_t *stream) {
-    hda_stream_write32(stream, HDA_STREAM_CONTROL, HDA_STREAM_CONTROL_RESET);
-    if (!POLL_UNTIL(hda_stream_read32(stream, HDA_STREAM_CONTROL) & HDA_STREAM_CONTROL_RESET, HDA_RING_TIMEOUT_MICROSECONDS)) return 0;
-    hda_stream_write32(stream, HDA_STREAM_CONTROL, 0);
-    return POLL_UNTIL(!(hda_stream_read32(stream, HDA_STREAM_CONTROL) & HDA_STREAM_CONTROL_RESET), HDA_RING_TIMEOUT_MICROSECONDS);
-}
-
-/* Programs a cyclic two-entry BDL over the stream buffer, binds the converter to the stream tag and sets RUN. */
-int hda_stream_start(const hda_path_t *path) {
-    hda_stream_t *stream = hda_stream_for(path->is_output);
-    uint32_t byte_count;
-    if (!hda_stream_buffer(path->is_output, &byte_count) || !hda_stream_reset(stream)) return 0;
-    hda_bdl_entry_t *entries = (hda_bdl_entry_t *)stream->descriptor_list.virtual_address;
-    for (int entry = 0; entry < HDA_STREAM_BDL_ENTRIES; entry++) {
-        entries[entry].address = stream->buffer.physical_address + (uint64_t)entry * (byte_count / HDA_STREAM_BDL_ENTRIES);
-        entries[entry].length = byte_count / HDA_STREAM_BDL_ENTRIES;
-        entries[entry].interrupt_on_completion = 0;
-    }
-    dma_memory_barrier();
-    hda_stream_write32(stream, HDA_STREAM_BDL_LOWER, (uint32_t)stream->descriptor_list.physical_address);
-    hda_stream_write32(stream, HDA_STREAM_BDL_UPPER, (uint32_t)(stream->descriptor_list.physical_address >> 32));
-    hda_stream_write32(stream, HDA_STREAM_CYCLIC_LENGTH, byte_count);
-    hda_stream_write16(stream, HDA_STREAM_LAST_VALID_INDEX, HDA_STREAM_BDL_ENTRIES - 1);
-    hda_stream_write16(stream, HDA_STREAM_FORMAT, HDA_STREAM_FORMAT_48KHZ_16BIT_STEREO);
-    hda_stream_write32(stream, HDA_STREAM_CONTROL, (uint32_t)stream->tag << HDA_STREAM_TAG_SHIFT);
-    hda_set_wide(path->converter_node, HDA_VERB_SET_CONVERTER_FORMAT, HDA_STREAM_FORMAT_48KHZ_16BIT_STEREO);
-    hda_set(path->converter_node, HDA_VERB_SET_STREAM_CHANNEL, (uint8_t)(stream->tag << 4));
-    hda_stream_write32(stream, HDA_STREAM_CONTROL, ((uint32_t)stream->tag << HDA_STREAM_TAG_SHIFT) | HDA_STREAM_CONTROL_RUN);
-    return 1;
-}
-
-void hda_stream_stop(const hda_path_t *path) {
-    hda_stream_t *stream = hda_stream_for(path->is_output);
-    if (!stream->registers) return;
-    hda_stream_write32(stream, HDA_STREAM_CONTROL, (uint32_t)stream->tag << HDA_STREAM_TAG_SHIFT);
-    POLL_UNTIL(!(hda_stream_read32(stream, HDA_STREAM_CONTROL) & HDA_STREAM_CONTROL_RUN), HDA_RING_TIMEOUT_MICROSECONDS);
-    hda_set(path->converter_node, HDA_VERB_SET_STREAM_CHANNEL, 0);
-}
-
-int hda_stream_wait_for_position(const hda_path_t *path, uint32_t minimum_position, uint32_t timeout_microseconds) {
-    const hda_stream_t *stream = hda_stream_for(path->is_output);
-    return POLL_UNTIL(hda_stream_read32(stream, HDA_STREAM_POSITION) >= minimum_position, timeout_microseconds);
-}
-
-void hda_stream_self_test(const hda_path_t *path) {
-    uint32_t byte_count;
-    int16_t *samples = hda_stream_buffer(path->is_output, &byte_count);
-    if (!samples) return;
-    for (uint32_t sample = 0; sample < byte_count / sizeof(int16_t); sample++) samples[sample] = 0;
-    int advanced = hda_stream_start(path) && hda_stream_wait_for_position(path, 1, HDA_SELF_TEST_TIMEOUT_MICROSECONDS);
-    uint32_t position = hda_stream_read32(hda_stream_for(path->is_output), HDA_STREAM_POSITION);
-    hda_stream_stop(path);
-    serial_puts(path->is_output ? "[HDA] playback DMA " : "[HDA] capture DMA ");
-    if (!advanced) {
-        serial_puts("did not advance\n");
-        return;
-    }
-    serial_puts("running, position=");
-    serial_put_decimal(position);
-    serial_puts("\n");
+    hda_card_register();
 }

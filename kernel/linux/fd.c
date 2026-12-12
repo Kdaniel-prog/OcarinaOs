@@ -5,7 +5,6 @@
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
-extern volatile uint64_t tick_count;
 
 #define CONSOLE_ROWS    25
 #define CONSOLE_COLUMNS 80
@@ -105,12 +104,6 @@ static int vnode_file_poll(open_file_t *file) {
     return POLLIN | POLLOUT;
 }
 
-/* Device nodes fill their buffers from interrupt handlers without notifying, so pollers re-check every tick. */
-static uint64_t vnode_file_next_event(open_file_t *file) {
-    vnode_t *vn = file->vnode;
-    return (vn->ops && vn->ops->poll) ? tick_count + 1 : 0;
-}
-
 static int64_t vnode_file_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
     vnode_t *vn = file->vnode;
     return (vn->ops && vn->ops->ioctl) ? vn->ops->ioctl(vn, request, argument) : -ENOTTY;
@@ -119,7 +112,7 @@ static void vnode_file_release(open_file_t *file) { vfs_close(file->vnode); }
 
 static const file_operations_t vnode_file_operations = {
     .read = vnode_file_read, .write = vnode_file_write, .poll = vnode_file_poll,
-    .next_event_tick = vnode_file_next_event, .ioctl = vnode_file_ioctl, .release = vnode_file_release,
+    .ioctl = vnode_file_ioctl, .release = vnode_file_release,
 };
 
 int open_file_from_vnode(vnode_t *vn, const char *path, uint32_t status_flags, open_file_t **out) {

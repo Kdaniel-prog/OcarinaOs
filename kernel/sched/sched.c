@@ -605,18 +605,20 @@ static void wait_queue_unlink(wait_queue_t *queue, thread_t *thread) {
     thread->wait_next = NULL;
 }
 
-void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context) {
+int wait_queue_wait_timeout(wait_queue_t *queue, int (*condition)(void *context), void *context, uint64_t deadline_tick) {
     thread_t *self = sched_current();
+    uint64_t deadline = deadline_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK;
     for (;;) {
         uint64_t flags = spinlock_acquire_save(&queue->lock);
         wait_queue_unlink(queue, self);
-        if (condition(context)) {
+        int satisfied = condition(context);
+        if (satisfied || (deadline && system_timer_nanoseconds() >= deadline)) {
             spinlock_release_restore(&queue->lock, flags);
-            return;
+            return satisfied;
         }
         if (is_idle_thread(self)) {
             spinlock_release(&queue->lock);
-            __asm__ volatile("sti; hlt");
+            idle_thread_wait(self, deadline);
             interrupts_restore(flags);
             continue;
         }
@@ -624,9 +626,20 @@ void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void 
         queue->head = self;
         self->state = THREAD_BLOCKED;
         spinlock_release(&queue->lock);
+        if (deadline) timer_event_arm(&self->sleep_timer, deadline);
         schedule();
+        if (deadline) timer_event_cancel(&self->sleep_timer);
         interrupts_restore(flags);
     }
+}
+
+void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context) {
+    wait_queue_wait_timeout(queue, condition, context, 0);
+}
+
+void sched_sleep_until(uint64_t deadline_tick) {
+    uint64_t deadline = deadline_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK;
+    while (system_timer_nanoseconds() < deadline) sched_block_current(deadline);
 }
 
 /* Wakes under the queue lock, so a woken thread cannot re-queue itself while the list is walked. */

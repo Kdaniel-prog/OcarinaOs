@@ -33,6 +33,7 @@ struct network_interface {
     const network_driver_operations_t *operations;
     void                              *driver_context;
     int                                polling;
+    int                                interrupt_driven;   /* 0 = the network thread polls it every tick */
 };
 
 typedef void (*network_receive_handler_t)(network_interface_t *interface, const uint8_t *frame, uint16_t length);
@@ -43,8 +44,9 @@ void network_interface_set_receive_handler(network_receive_handler_t handler);
 void network_interface_receive(network_interface_t *interface, const uint8_t *frame, uint16_t length);
 
 int  network_interface_send(network_interface_t *interface, const uint8_t *frame, uint16_t length);
-void network_interface_poll(network_interface_t *interface);
-void network_interface_poll_all(void);
+/* Both return how many frames were received; budget_exhausted reports an interface that may hold more. */
+int  network_interface_poll(network_interface_t *interface);
+int  network_interface_poll_all(int *budget_exhausted);
 void network_interface_refresh_link(network_interface_t *interface);
 
 int  network_interface_count(void);

@@ -31,9 +31,11 @@ struct block_device {
 
 /* Copies the description into the registry, reads sector 0 as a boot self-test and scans a disk for partitions. */
 block_device_t *block_device_register(const block_device_t *description);
+/* Hot-unplug: waits for the transfer in flight, then frees the slots of the disk and its partitions; later I/O through old pointers fails. */
+void block_device_unregister(block_device_t *device);
 block_device_t *block_device_find(const char *name);
 
-/* Registered devices in registration order: index 0 .. block_device_count() - 1 (slots may be NULL after a rescan). */
+/* Registered devices in registration order: index 0 .. block_device_count() - 1 (NULL for a freed slot). */
 int             block_device_count(void);
 block_device_t *block_device_at(int index);
 
