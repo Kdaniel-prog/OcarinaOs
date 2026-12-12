@@ -87,3 +87,21 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
   protocol so Orca and GTK/Qt apps work unchanged.
 - High-contrast theme, contrast of at least 4.5:1 for all text, keyboard access to everything, no information by colour alone.
 - Respect "reduce motion" and keep notifications on screen until dismissed when the setting asks for it.
+
+## Setup wizard (owner, 2026-12-12: redesign from scratch)
+The current `userspace/setup/` wizard is unusable. It is **not** a base for the new one: the new wizard is designed from
+the mockups below and replaces it; the old code is deleted when the new one lands (roadmap U6).
+- **Shape:** one full-screen window over the wallpaper, a step list on the left (done steps ticked), one question per
+  page, Back / Next at the bottom right, Large text by default, and every page readable aloud: a "Read aloud" button
+  is visible from the very first page, and the first page can be answered by voice-guided keyboard alone.
+- **Steps:** Language → Text size and read aloud → Keyboard layout (with a test field) → **Region and time zone** →
+  Date and time → Network (Wi-Fi list, skip allowed) → Disk (install target, INST-1: whole disk / beside another OS /
+  manual, with an explicit wipe confirmation that names the disk) → Account (name, password, picture) → Privacy
+  defaults (U7 permissions) → Apps to install (Chrome, Steam, media player, office) → Summary → Progress → Done.
+- **Time zone page (like Linux installers):** a world map with the time-zone bands; clicking the map selects the
+  nearest city, highlights its zone band and shows a tooltip ("Budapest, Hungary · CET (UTC+01:00) · 14:32"); a search
+  field above the map finds cities and countries; region and city dropdowns below for keyboard users; the zone is
+  pre-selected from the network (GeoIP) when online, otherwise from the language. Map data: Natural Earth (public
+  domain) for land and borders, the IANA time zone database (public domain) for zones and cities.
+- **Date and time page:** "Set time automatically" (NTP, on by default) and "Set time zone automatically" toggles; when
+  off, a calendar and a time field; 24-hour or 12-hour clock from the region.
