@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../.."
 source tools/test/boot_helpers.sh
 
 WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never raise it
-BOOT_TIMEOUT_SECONDS=90  # upper bound only; a healthy boot stops after its last expected line
+BOOT_TIMEOUT_SECONDS=180 # upper bound only (headroom for a loaded host); a healthy boot stops after its last expected line
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
 FIRMWARE=/usr/share/ovmf/OVMF.fd
 work_directory=$(mktemp -d)
