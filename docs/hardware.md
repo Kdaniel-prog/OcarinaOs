@@ -16,8 +16,8 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ writt
 | Display | Bochs BGA (QEMU `-vga std`) | ✅ | |
 | Display | VirtIO-GPU 2D (QEMU `-vga virtio`) | ✅ | modern + legacy transport, firmware framebuffer scanout. UEFI needs `virtio-vga`. Bare `virtio-gpu-pci` gives OVMF no framebuffer ([drivers/graphics.md](drivers/graphics.md)) |
 | Display | DRM/KMS `/dev/dri/card0` + `renderD128` | ✅ | Linux DRM ABI: dumb buffers, SETCRTC, ADDFB/ADDFB2, PAGE_FLIP events, DIRTYFB, PRIME, virtgpu ioctls. No atomic, planes or cursor yet |
-| Display | VirtIO-GPU 3D: virgl (OpenGL) | ✅ | CTX_CREATE, fenced SUBMIT_3D, 3D transfers verified with `virtio-vga-gl`; synchronous fences, polled. Mesa not run yet (needs H5 ABI pieces) |
-| Display | VirtIO-GPU 3D: Venus (Vulkan) | ❌ | needs blob resources + host-visible memory |
+| Display | VirtIO-GPU 3D: virgl (OpenGL) | ✅ | unmodified Mesa renders OpenGL ES through virgl (step 13); commands sleep on MSI-X; fences still synchronous |
+| Display | VirtIO-GPU 3D: Venus (Vulkan) | 🟡 | blob resources, host-visible memory and `/sys` discovery done; not run yet: needs QEMU 9.2+ with `venus=true` and `/dev/udmabuf` on the host (the WSL2 test host has QEMU 8.2) |
 | Display | AMD Radeon, NVIDIA GeForce, Intel graphics | ❌ | see "GPU drivers" below |
 | Network | Network interface layer (`kernel/net/core/network_interface`) | ✅ | drivers register send/poll/link callbacks; the stack binds to the first interface with link. Details: [drivers/network.md](drivers/network.md) |
 | Network | Intel e1000 (8254x, QEMU default) | ✅ | DHCP lease verified in tests |
