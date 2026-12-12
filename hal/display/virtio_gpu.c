@@ -6,7 +6,6 @@
 #include "bus/pci.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
-#include "sched/sched.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -169,7 +168,6 @@ typedef struct { uint64_t physical_address; uint32_t length; int device_writable
 static int device_active;
 static int device_failed;
 static int transport_modern;
-static int yield_while_waiting;
 static uint64_t negotiated_features;
 
 static volatile uint8_t *common_configuration;
@@ -190,7 +188,6 @@ static uint8_t *command_page;
 static uint8_t *response_page;
 static uint64_t command_physical;
 static uint64_t response_physical;
-static volatile int command_lock;
 
 static virtio_gpu_capset_t capsets[VIRTIO_GPU_MAX_CAPSETS];
 static int capset_total;
@@ -370,7 +367,7 @@ static void control_queue_notify(void) {
     }
 }
 
-/* Polls the used ring; yields to other threads once the scheduler runs (interrupts arrive with phase H1). */
+/* Bounded polling of the used ring until MSI interrupts and wait queues exist (phase H1). */
 static int control_queue_wait(void) {
     for (uint64_t attempt = 0; attempt < COMMAND_TIMEOUT_ATTEMPTS; attempt++) {
         memory_barrier();
@@ -378,8 +375,7 @@ static int control_queue_wait(void) {
             queue_last_used = queue_used->idx;
             return 1;
         }
-        if (yield_while_waiting) sched_yield();
-        else __asm__ volatile("pause");
+        __asm__ volatile("pause");
     }
     device_failed = 1;
     serial_puts("[VGPU] command timeout, device disabled.\n");
@@ -403,25 +399,12 @@ static int control_queue_submit(const queue_buffer_t *buffers, int count) {
     return control_queue_wait();
 }
 
-/* ── Command helpers: begin takes the lock, end releases it ─────────────── */
-
-static void command_lock_acquire(void) {
-    while (__atomic_test_and_set(&command_lock, __ATOMIC_ACQUIRE)) {
-        if (yield_while_waiting) sched_yield();
-        else __asm__ volatile("pause");
-    }
-}
+/* ── Commands: syscalls are not preempted, so one command is in flight at a time ── */
 
 static void *command_begin(uint32_t type, uint32_t length) {
-    command_lock_acquire();
     memory_zero(command_page, length);
     ((virtio_gpu_ctrl_hdr_t *)command_page)->type = type;
     return command_page;
-}
-
-static int command_end(int result) {
-    __atomic_clear(&command_lock, __ATOMIC_RELEASE);
-    return result;
 }
 
 static int command_execute_chain(queue_buffer_t *chain, int count, uint32_t expected_response) {
@@ -440,7 +423,7 @@ static int command_execute(uint32_t length, uint32_t response_length, uint32_t e
 }
 
 static int command_finish(uint32_t length) {
-    return command_end(command_execute(length, sizeof(virtio_gpu_ctrl_hdr_t), VIRTIO_GPU_RESP_OK_NODATA));
+    return command_execute(length, sizeof(virtio_gpu_ctrl_hdr_t), VIRTIO_GPU_RESP_OK_NODATA);
 }
 
 static void command_fence(uint32_t context_id, uint64_t *fence_id) {
@@ -456,7 +439,7 @@ static int command_finish_fenced(uint32_t length) {
     uint64_t fence_id = ((virtio_gpu_ctrl_hdr_t *)command_page)->fence_id;
     int result = command_execute(length, sizeof(virtio_gpu_ctrl_hdr_t), VIRTIO_GPU_RESP_OK_NODATA);
     if (result) completed_fence_id = fence_id;
-    return command_end(result);
+    return result;
 }
 
 /* ── Device queries at init ─────────────────────────────────────────────── */
@@ -475,7 +458,6 @@ static void capsets_query(void) {
             capsets[capset_total].max_size = response->capset_max_size;
             capset_total++;
         }
-        command_end(result);
     }
 }
 
@@ -490,7 +472,6 @@ static void display_query(void) {
             display_info.height = response->pmodes[0].r.height;
         }
     }
-    command_end(0);
     if (!feature_negotiated(VIRTIO_GPU_F_EDID)) return;
     virtio_gpu_get_edid_t *command = command_begin(VIRTIO_GPU_CMD_GET_EDID, sizeof(*command));
     if (command_execute(sizeof(*command), sizeof(virtio_gpu_resp_edid_t), VIRTIO_GPU_RESP_OK_EDID)) {
@@ -498,7 +479,6 @@ static void display_query(void) {
         display_info.width_millimeters = response->edid[EDID_WIDTH_CENTIMETERS_OFFSET] * MILLIMETERS_PER_CENTIMETER;
         display_info.height_millimeters = response->edid[EDID_HEIGHT_CENTIMETERS_OFFSET] * MILLIMETERS_PER_CENTIMETER;
     }
-    command_end(0);
 }
 
 /* Shows the firmware framebuffer through resource 1; the resource is pitch/4 wide so host strides match. */
@@ -551,7 +531,6 @@ int virtio_gpu_init(void) {
     if (!firmware_scanout_setup()) { serial_puts("[VGPU] Firmware scanout setup failed.\n"); return 0; }
 
     device_active = 1;
-    yield_while_waiting = 1;
     serial_puts("[VGPU] VirtIO-GPU ready.\n");
     if (feature_negotiated(VIRTIO_GPU_F_VIRGL)) {
         serial_puts("[VGPU] virgl 3D enabled, capsets: ");
@@ -594,7 +573,7 @@ int virtio_gpu_capset_read(uint32_t capset_id, uint32_t version, void *destinati
         { command_physical, sizeof(*command), 0 },
         { (uint64_t)response_buffer, (uint32_t)response_length, 1 },
     };
-    int result = command_end(command_execute_chain(chain, 2, VIRTIO_GPU_RESP_OK_CAPSET));
+    int result = command_execute_chain(chain, 2, VIRTIO_GPU_RESP_OK_CAPSET);
     if (result) {
         const uint8_t *data = (const uint8_t *)phys_to_virt((uint64_t)response_buffer) + sizeof(virtio_gpu_ctrl_hdr_t);
         uint8_t *output = (uint8_t *)destination;
@@ -743,5 +722,5 @@ int virtio_gpu_submit_3d(uint32_t context_id, int ring_index, uint64_t commands_
     uint64_t submitted_fence = command->hdr.fence_id;
     int result = command_execute_chain(chain, 3, VIRTIO_GPU_RESP_OK_NODATA);
     if (result) completed_fence_id = submitted_fence;
-    return command_end(result);
+    return result;
 }

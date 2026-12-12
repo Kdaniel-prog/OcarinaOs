@@ -7,7 +7,6 @@
 #define VIRTIO_GPU_MAX_CAPSETS 8
 
 /* Pixel formats (virtio spec 5.7.6.8) */
-#define VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM 1
 #define VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM 2
 
 typedef struct { uint32_t x, y, width, height; } virtio_gpu_rectangle_t;
