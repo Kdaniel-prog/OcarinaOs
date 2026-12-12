@@ -1,0 +1,150 @@
+#pragma once
+#include <stdint.h>
+#include "linux_uapi.h"
+#include "wait.h"
+#include "fd.h"
+#include "address_space.h"
+#include "cpu/trap_frame.h"
+#include "../../kernel/sched/process.h"
+/* Linux processes (thread groups) and threads. See docs/linux-abi.md. */
+
+typedef int64_t (*syscall_fn_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+#define SYSCALL_MAX 512
+/* Syscall handlers take only the arguments they use; the SysV ABI makes the extra registers harmless. */
+#define WAIT_STATUS_EXITED(code)  (((code) & 0xFF) << 8)
+#define WAIT_STATUS_SIGNALED(signal) ((signal) & 0x7F)
+#define SYSCALL(table, number, function) ((table)[number] = (syscall_fn_t)(void *)(function))
+
+typedef struct signal_information {
+    int32_t  code;
+    int32_t  sender_pid;
+    uint32_t sender_uid;
+    int32_t  status;
+    uint64_t address;
+} signal_information_t;
+
+typedef struct signal_handlers {
+    int                     reference_count;
+    struct kernel_sigaction actions[LINUX_SIGNAL_COUNT];
+} signal_handlers_t;
+
+typedef struct linux_process {
+    process_t              *process;
+    struct linux_process   *parent;
+    struct linux_process   *first_child;
+    struct linux_process   *next_sibling;
+    struct linux_process   *next_in_table;
+    int32_t                 process_group;
+    int32_t                 session;
+    int                     zombie;
+    int32_t                 wait_status;       /* encoded like the status word of wait4 */
+    int                     exit_signal;       /* sent to the parent on exit, 0 = none */
+    int                     group_exiting;
+    int32_t                 group_exit_status;
+    int                     live_threads;
+    int                     vfork_done;
+    address_space_t        *address_space;
+    fd_table_t             *files;
+    signal_handlers_t      *signal_handlers;
+    uint64_t                shared_pending;
+    signal_information_t    shared_information[LINUX_SIGNAL_COUNT];
+    linux_wait_queue_t            child_events;      /* wait4 sleepers */
+    linux_wait_queue_t            vfork_waiters;
+    uint32_t                umask;
+    uint32_t                uid, gid;
+    char                    command_name[16];
+    char                    current_directory[VFS_PATH_MAX];
+    char                    executable_path[VFS_PATH_MAX];
+} linux_process_t;
+
+/* A thread blocked in futex(FUTEX_WAIT); lives in its linux_thread_t. */
+typedef struct futex_waiter {
+    uint64_t             key;          /* physical address of the futex word */
+    uint32_t             bitset;
+    int                  woken;
+    thread_t            *thread;
+    struct futex_waiter *next;
+} futex_waiter_t;
+
+typedef struct linux_thread {
+    thread_t             *thread;
+    linux_process_t      *process;
+    uint64_t              blocked_signals;
+    uint64_t              pending_signals;
+    signal_information_t  pending_information[LINUX_SIGNAL_COUNT];
+    uint64_t              saved_blocked_signals;   /* restored after the handler (sigsuspend, ppoll) */
+    int                   restore_saved_mask;
+    stack_t               alternate_stack;
+    uint64_t              clear_child_tid;
+    uint64_t              robust_list_head;
+    int                   sleeping;                /* in linux_sleep(): signals wake it */
+    int                   killed;                  /* exit at the next return to user mode */
+    linux_wait_entry_t    wait_entry;              /* used while sleeping on a linux_wait_queue_t */
+    futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT */
+} linux_thread_t;
+
+linux_thread_t  *linux_current_thread(void);
+linux_process_t *linux_current_process(void);
+trap_frame_t    *linux_current_frame(void);
+linux_process_t *linux_process_find(int32_t pid);
+linux_thread_t  *linux_thread_find(int32_t tid);
+linux_process_t *linux_process_table(void);
+int32_t          linux_pid(const linux_process_t *process);
+
+/* Process creation and teardown (task.c) */
+linux_process_t *linux_process_create(linux_process_t *parent);
+linux_thread_t  *linux_thread_create(linux_process_t *process, const trap_frame_t *frame);
+void             linux_process_free(linux_process_t *process);
+void             linux_free_dead_processes(void);
+void             linux_thread_exit(int32_t wait_status) __attribute__((noreturn));
+void             linux_group_exit(int32_t wait_status) __attribute__((noreturn));
+void             linux_release_vfork_parent(linux_process_t *process);
+/* Starts an executable at boot; returns the pid or a negative errno. */
+int              linux_spawn(const char *path, const char *const *argv, const char *const *envp);
+
+/* execve (exec.c): replaces the image of process and points frame at the new entry. */
+int64_t          linux_exec(linux_process_t *process, const char *path, const char *const *argv,
+                            const char *const *envp, trap_frame_t *frame);
+
+/* Signals (signal.c) */
+int              signal_deliverable(linux_thread_t *thread);
+void             signal_send_thread(linux_thread_t *thread, int signal, const signal_information_t *information);
+void             signal_send_process(linux_process_t *process, int signal, const signal_information_t *information);
+void             signal_force(linux_thread_t *thread, int signal, const signal_information_t *information);
+void             signal_reset_on_exec(linux_process_t *process);
+signal_handlers_t *signal_handlers_copy(const signal_handlers_t *source);
+void             signal_handlers_release(signal_handlers_t *handlers);
+void             linux_return_to_user(trap_frame_t *frame);
+void             linux_signal_initialize(void);   /* installs the exception hook */
+
+/* Futex wake used by thread exit (futex.c) */
+int              futex_wake_address(uint64_t user_address, int count);
+
+/* Time (time.c) */
+uint64_t         linux_monotonic_nanoseconds(void);
+int64_t          linux_realtime_seconds(void);
+uint64_t         linux_timespec_to_ticks(const struct timespec *duration);
+uint64_t         linux_deadline_from_timespec(const struct timespec *time, int clock, int absolute);
+void             linux_time_initialize(void);
+
+/* Syscall registration, one function per topic file */
+void linux_register_file_syscalls(syscall_fn_t *table);
+void linux_register_process_syscalls(syscall_fn_t *table);
+void linux_register_signal_syscalls(syscall_fn_t *table);
+void linux_register_memory_syscalls(syscall_fn_t *table);
+void linux_register_futex_syscalls(syscall_fn_t *table);
+void linux_register_time_syscalls(syscall_fn_t *table);
+void linux_register_poll_syscalls(syscall_fn_t *table);
+void linux_register_socket_syscalls(syscall_fn_t *table);
+void linux_register_event_syscalls(syscall_fn_t *table);
+void linux_register_system_syscalls(syscall_fn_t *table);
+
+/* User memory helpers: user pointers are dereferenced directly, faults are resolved by the page-fault hook. */
+int  user_range_valid(uint64_t address, uint64_t length);
+int  user_string_valid(uint64_t address);
+void memory_copy(void *destination, const void *source, uint64_t length);
+void memory_set(void *destination, uint8_t value, uint64_t length);
+uint64_t string_length(const char *text);
+void string_copy(char *destination, const char *source, uint64_t capacity);
+/* Absolute path for dirfd + path (AT_FDCWD = current directory); 0 or a negative errno. */
+int  linux_resolve_path(int dirfd, const char *path, char *out);

@@ -9,7 +9,7 @@
  * ── Memory layout ────────────────────────────────────────────────────────────
  * Each process gets its own page map (vmm_create_pagemap), which starts as a
  * clone of the kernel mappings so the kernel remains accessible after a
- * context switch. Each thread gets KSTACK_PAGES of kernel stack (more via thread_create_with_stack()).
+ * context switch. Each thread gets 16 KiB of kernel stack.
  * The stack pointer stored in thread_ctx_t.rsp is set to the TOP of that page
  * (stacks grow downward on x86-64).  When thread_create() is called with a
  * kernel entry function, entry() starts on the first dispatch.
@@ -27,11 +27,16 @@
 #include <stddef.h>
 
 /* ── Global counters ─────────────────────────────────────────────────────── */
-uint64_t g_next_pid = 1;   /* exported so syscalls.c can read child PID */
-static uint64_t g_next_tid = 1;
+/* PIDs and TIDs share one counter: the first thread of a process gets tid == pid, as Linux requires. */
+static uint64_t next_task_id = 1;
 
-/* ── Kernel stack size ───────────────────────────────────────────────────── */
-#define KSTACK_PAGES  1                        /* 4 KiB per thread           */
+/* ── Kernel stack: 16 KiB, the bottom 512 bytes hold the thread's FXSAVE area ── */
+#define KSTACK_PAGES      4
+#define KSTACK_SIZE       (KSTACK_PAGES * 4096ULL)
+#define FPU_STATE_SIZE    512
+#define FPU_CONTROL_WORD_DEFAULT  0x037F   /* x87 FCW after FNINIT */
+#define MXCSR_DEFAULT             0x1F80   /* all SSE exceptions masked */
+#define FXSAVE_MXCSR_OFFSET       24
 
 /* ── process_create ──────────────────────────────────────────────────────── */
 process_t *process_create(personality_t personality)
@@ -46,7 +51,7 @@ process_t *process_create(personality_t personality)
     uint8_t *p = (uint8_t *)proc;
     for (int i = 0; i < (int)sizeof(process_t); i++) p[i] = 0;
 
-    proc->pid         = g_next_pid++;
+    proc->pid         = next_task_id++;
     proc->personality = personality;
     proc->threads     = (void*)0;
     proc->next        = (void*)0;
@@ -71,83 +76,57 @@ process_t *process_create(personality_t personality)
 /* ── thread_create ───────────────────────────────────────────────────────── */
 thread_t *thread_create(process_t *proc, void (*entry)(void))
 {
-    return thread_create_with_stack(proc, entry, KSTACK_PAGES);
-}
-
-thread_t *thread_create_with_stack(process_t *proc, void (*entry)(void), uint64_t stack_pages)
-{
-    if (!proc || !entry || !stack_pages) return (void*)0;
-    uint64_t stack_size = stack_pages * 4096ULL;
+    if (!proc || !entry) return (void*)0;
 
     thread_t *t = (thread_t *)kmalloc(sizeof(thread_t));
     if (!t) {
         serial_puts("[PROC] OOM allocating TCB\n");
         return (void*)0;
     }
-
-    /* Zero TCB */
     uint8_t *p = (uint8_t *)t;
     for (int i = 0; i < (int)sizeof(thread_t); i++) p[i] = 0;
 
-    void *stack_phys = pmm_alloc_contiguous(stack_pages);
+    void *stack_phys = pmm_alloc_contiguous(KSTACK_PAGES);
     if (!stack_phys) {
         serial_puts("[PROC] OOM allocating kernel stack\n");
         kfree(t);
         return (void*)0;
     }
+    uint8_t *stack_base = (uint8_t *)phys_to_virt((uint64_t)stack_phys);
+    uint8_t *stack_top  = stack_base + KSTACK_SIZE;
 
-    /* The kernel operates in the HHDM, so the virtual address of the
-     * physical page is phys_to_virt(stack_phys).  We store the pointer
-     * to the TOP of the stack (stacks grow downward). */
-    uint8_t *stack_virt = (uint8_t *)phys_to_virt((uint64_t)stack_phys);
-    uint8_t *stack_top  = stack_virt + stack_size;
+    /* Default FPU/SSE state, restored by FXRSTOR on first dispatch. */
+    for (int i = 0; i < FPU_STATE_SIZE; i++) stack_base[i] = 0;
+    *(uint16_t *)stack_base = FPU_CONTROL_WORD_DEFAULT;
+    *(uint32_t *)(stack_base + FXSAVE_MXCSR_OFFSET) = MXCSR_DEFAULT;
 
-    t->tid          = g_next_tid++;
+
+    t->tid          = proc->threads ? next_task_id++ : proc->pid;
     t->state        = THREAD_READY;
-    t->kernel_stack = stack_virt + stack_size;
+    t->kernel_stack = stack_top;
+    t->fpu_state    = stack_base;
     t->process      = proc;
-    t->next         = (void*)0;
-    t->user_rip     = 0;
-    t->user_rsp     = 0;
-
     sched_prepare_thread_context(t, stack_top, entry);
 
-    /* Append thread to process thread list */
     if (!proc->threads) {
         proc->threads = t;
     } else {
         thread_t *cur = proc->threads;
-        while (cur->next) cur = cur->next;
-        cur->next = t;
+        while (cur->process_next) cur = cur->process_next;
+        cur->process_next = t;
     }
-
     return t;
 }
 
-/* ── process_fork ─────────────────────────────────────────────────────────── */
-extern void *fd_table_copy(void *src);   /* defined in kernel/linux/fd.c */
-
-process_t *process_fork(process_t *parent)
+/* ── thread_destroy ──────────────────────────────────────────────────────── */
+void thread_destroy(thread_t *thread)
 {
-    if (!parent) return (void*)0;
-
-    process_t *child = (process_t *)kmalloc(sizeof(process_t));
-    if (!child) { serial_puts("[PROC] OOM fork PCB\n"); return (void*)0; }
-
-    uint8_t *pb = (uint8_t *)child;
-    for (int i = 0; i < (int)sizeof(process_t); i++) pb[i] = 0;
-
-    child->pid            = g_next_pid++;
-    child->parent_pid     = parent->pid;
-    child->personality    = parent->personality;
-    child->shared_pagemap = 1;
-    child->pagemap        = parent->pagemap;   /* vfork: share page tables */
-    child->capabilities   = parent->capabilities;
-
-    child->pdata.linux    = parent->pdata.linux;
-    child->pdata.linux.fdt = fd_table_copy(parent->pdata.linux.fdt);
-
-    return child;
+    process_t *proc = thread->process;
+    thread_t **link = &proc->threads;
+    while (*link && *link != thread) link = &(*link)->process_next;
+    if (*link) *link = thread->process_next;
+    pmm_free_contiguous((void *)virt_to_phys(thread->fpu_state), KSTACK_PAGES);
+    kfree(thread);
 }
 
 /* ── thread_exit ─────────────────────────────────────────────────────────── */
@@ -159,7 +138,7 @@ void thread_exit(void)
     thread_t *t = sched_current();
     if (t) {
         t->state = THREAD_DEAD;
-        if (t->process) t->process->zombie = 1;   /* unblocks waitpid() */
+        if (t->process) t->process->zombie = 1;
     }
 
     sched_yield();

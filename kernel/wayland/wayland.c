@@ -936,7 +936,7 @@ static void client_tick(wl_client_t *c) {
 static void accept_clients(void) {
     if (!g_listen) return;
     while (g_listen->aq_head != g_listen->aq_tail) {
-        unix_sock_t *client_sock = g_listen->accept_q[g_listen->aq_head];
+        unix_sock_t *peer = g_listen->accept_q[g_listen->aq_head];   /* server-side end, already connected */
         g_listen->aq_head = (g_listen->aq_head + 1) % UNIX_ACCEPT_Q;
 
         /* Find a free client slot */
@@ -944,15 +944,11 @@ static void accept_clients(void) {
         for (int i = 0; i < WL_MAX_CLIENTS; i++) {
             if (!g_clients[i].active) { slot = i; break; }
         }
-        if (slot < 0) continue;  /* no room */
-
-        /* Create server-side peer socket */
-        unix_sock_t *peer = unix_sock_alloc();
-        if (!peer) continue;
-        peer->state        = SOCK_ST_CONNECTED;
-        peer->peer         = client_sock;
-        client_sock->peer  = peer;
-        client_sock->state = SOCK_ST_CONNECTED;
+        if (slot < 0) {   /* no room: hang up on the client */
+            if (peer->peer) { peer->peer->state = SOCK_ST_DISCONNECTED; peer->peer->peer = (void*)0; }
+            unix_sock_free(peer);
+            continue;
+        }
 
         /* Initialise client record */
         wl_client_t *wc = &g_clients[slot];

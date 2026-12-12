@@ -1,0 +1,101 @@
+# Linux ABI (phase H5)
+
+The Linux personality runs unmodified static x86_64 Linux programs: glibc and musl binaries, busybox, and the
+userspace compositor and setup client. The code is in `kernel/linux/`. Struct layouts, flags and errno values come from
+the Linux x86_64 UAPI headers. They live in `kernel/linux/linux_uapi.h`, and nothing there is invented.
+
+`make test` step 6 boots a QEMU `pc` machine with two IDE disks: an ext4 disk (busybox, the ABI test, an autostart
+script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-static` when the test runs and prints one
+`OCARINA-ABI-<AREA>-OK` line per area. See [testing.md](testing.md).
+
+## Layout
+| File | Contents |
+|------|----------|
+| `syscall.c` | Entry from `syscall_entry` with a `trap_frame_t`. Routes NT and Mach by personality, otherwise uses the Linux table (`SYSCALL(table, number, handler)`). Delivers pending signals on the way out. |
+| `task.c/h` | `linux_process_t` (pid, pgid, sid, credentials, fd table, address space, signal actions, children) and `linux_thread_t` (tid, signal mask, clear_child_tid, robust list, wait entry, futex waiter). `linux_spawn` starts a program from a VFS path. |
+| `process_syscalls.c` | clone/clone3/fork/vfork, execve/execveat, exit/exit_group, wait4/waitid, ids, pgid/sessions, arch_prctl, set_tid_address, prctl |
+| `exec.c`, `elf_loader.c/h` | execve: `#!` scripts, ELF64 static and `PT_INTERP` (dynamic loader) images, the initial stack with argv/envp/auxv |
+| `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, fork copies. mmap/munmap/mprotect/mremap/brk/madvise. |
+| `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
+| `futex.c` | FUTEX_WAIT/WAKE/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared), robust list cleanup on exit |
+| `fd.c/h` | Open file objects (shared by `dup` and `fork`), fd tables with `FD_CLOEXEC`, `file_wait_ready` |
+| `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
+| `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c` | 16 KiB pipes; AF_UNIX stream sockets with `SCM_RIGHTS`; AF_INET via the kernel TCP/IP stack |
+| `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create |
+| `time.c`, `system_syscalls.c` | clocks, nanosleep; uname, sysinfo, rlimits, getrandom |
+| `wait.c/h` | The block and wake primitive (see Blocking) |
+
+## Syscall coverage
+| Area | Syscalls | Status |
+|------|----------|--------|
+| Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT), clone3, set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
+| Futex | futex: WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, with and without FUTEX_PRIVATE_FLAG | done; no PI futexes |
+| Processes | fork, vfork, execve, execveat, wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME), getrusage, sched_yield, sched_getaffinity | done |
+| Credentials | getuid/getgid/geteuid/getegid, setuid/setgid/setreuid/setregid/setresuid/setresgid, getresuid/getresgid, getgroups | single user: values are stored, nothing is checked |
+| Signals | rt_sigaction (SA_SIGINFO, SA_RESTART, SA_NODEFER, SA_RESETHAND, SA_ONSTACK, SA_RESTORER), rt_sigprocmask, rt_sigpending, rt_sigtimedwait, rt_sigsuspend, rt_sigreturn, sigaltstack, kill (pid, 0, -1, -pgid) | done; SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGTRAP from CPU faults; SIGCHLD on child exit |
+| Memory | mmap (anonymous, file, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_PRIVATE, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_GROWSDOWN; other flags are ignored), munmap, mprotect, mremap, brk, madvise (MADV_DONTNEED zeroes), mlock/munlock (accepted) | done; no copy-on-write |
+| Files | read, write, pread64, pwrite64, readv, writev, preadv, pwritev, open, openat, creat, close, close_range, lseek, stat, fstat, lstat, newfstatat, statx, access, faccessat, faccessat2, getdents64, truncate, ftruncate, mkdir(at), rmdir, unlink(at), rename(at/at2), symlink(at), readlink(at), chdir, fchdir, getcwd, utimensat, sync, ioctl (TCGETS, TIOCGWINSZ, FIONBIO, FIOCLEX, FIONCLEX, FIONREAD), chmod/fchmod/fchmodat, chown/lchown/fchownat | done; modes and owners are kept in memory only, nothing checks them |
+| Descriptors | dup, dup2, dup3, fcntl (F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, F_GETFL, F_SETFL), pipe, pipe2 | done |
+| Events | poll, ppoll, select, pselect6, epoll_create(1), epoll_ctl, epoll_wait, epoll_pwait, epoll_pwait2, eventfd, eventfd2 (EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC), timerfd_create/settime/gettime (TFD_TIMER_ABSTIME), memfd_create | done; level-triggered epoll, EPOLLET and EPOLLONESHOT are accepted |
+| Sockets | socket, socketpair, bind, listen, accept, accept4, connect, sendto, recvfrom, sendmsg, recvmsg (SCM_RIGHTS, MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_PEEK), shutdown, getsockname, getpeername, setsockopt, getsockopt | AF_UNIX stream done; AF_INET TCP/UDP through the kernel stack |
+| Time | clock_gettime, clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time | done, 10 ms resolution |
+| System | uname, sysinfo, getrlimit, setrlimit, prlimit64, getrandom | done |
+| OcarinaOs | 400 `shm_create` | private extension for the compositor's shared buffers |
+
+Unknown syscall numbers return `-ENOSYS`.
+
+## Threads and processes
+`clone` with `CLONE_VM` shares the address space. Without it, the child gets a copy (`address_space_clone`: private
+pages are copied, shared mappings stay shared). `CLONE_THREAD` puts the thread in the caller's thread group: `getpid`
+returns the group leader's pid, and `exit_group` or a fatal signal ends every thread. A new kernel thread starts in
+`thread_entry_trampoline` like every other thread. The child's `trap_frame_t` sits just below its kernel stack top, and
+`linux_thread_start` returns to user mode through it. The FS base (TLS) and the FXSAVE area are saved and restored per
+thread in `sched_switch_locked`.
+
+`execve` reads the file from the VFS and replaces the address space. It closes `FD_CLOEXEC` descriptors, resets
+handled signals to default and wakes a `vfork` parent. On exit, a thread clears and futex-wakes `clear_child_tid` and
+walks its robust list. Then the process becomes a zombie, orphaned children are detached (zombies among them are freed; there is no init reaper yet), and the parent gets
+SIGCHLD and is woken in `wait4`.
+
+## Signals
+Each process has 64 `sigaction` slots. Each thread has a mask, a pending set and one `siginfo` per signal (the
+process has a shared pending set too). A signal sent twice before delivery is delivered once, real-time signals too. Signals go out on the way back to user mode, after a syscall or an exception. The kernel
+builds an `rt_sigframe` (return address = `sa_restorer`, `siginfo_t`, `ucontext_t` with the FXSAVE state) on the user
+stack or the alternate stack. A blocked syscall returns `-EINTR`. It is restarted when the handler has `SA_RESTART` and
+the call returned `-ERESTARTSYS`. CPU faults in user mode become SIGSEGV (`SEGV_MAPERR`/`SEGV_ACCERR`), SIGBUS, SIGFPE,
+SIGILL or SIGTRAP through `idt_set_exception_hook`.
+
+## Memory
+`address_space_t` keeps a sorted list of regions (start, end, protection, flags, backing vnode and offset). Pages are
+mapped on first touch by `address_space_handle_fault`. File mappings read from the vnode on fault. `MAP_SHARED` file
+mappings of mappable vnodes (memfd, `/dev/shm`, `/dev/fb0`) map the backing pages themselves, so writes show up in the
+file. `brk` grows a dedicated heap region.
+
+## Blocking
+`wait.c` is the one block/wake primitive of the personality. It sits on two scheduler calls:
+`sched_block_current(wake_tick)` blocks the current thread until `sched_wake(thread)` or until the tick deadline
+(`sleeping_threads` list, checked on every switch and in `sched_idle`).
+
+- `linux_wait_queue_t` is a list of `linux_wait_entry_t`. The entry is embedded in `linux_thread_t`, so waiting
+  never allocates. `linux_wait_queue_sleep` returns `WAIT_WOKEN`, `WAIT_INTERRUPTED` (a signal is pending) or
+  `WAIT_TIMED_OUT`. Futexes, `wait4` and vfork use their own queues.
+- File readiness (pipes, sockets, eventfd, timerfd, epoll) uses one global queue: `linux_io_wait(deadline)` and
+  `linux_io_notify()`. Waiters re-check their condition after every notify. `file_wait_ready(file, events)` turns this
+  into blocking read/write with `O_NONBLOCK` (`-EAGAIN`) and signal (`-ERESTARTSYS`) handling. Timers (timerfd,
+  sockets whose peer lives in the kernel, the TCP/IP stack) have no notify source yet, so those waiters also wake on
+  the next tick that matters.
+
+**Unifying with platform wait queues.** The platform `wait_queue_t` (`kernel/sched/sched.h`, see
+[drivers/platform.md](drivers/platform.md)) checks a condition under the scheduler lock and cannot time out or be
+interrupted. When it gains a deadline and a "signal pending" check, `linux_wait_queue_t` can become a thin wrapper:
+`linux_wait_queue_sleep` would call `wait_queue_wait` with a condition that reads `entry->woken` or the pending signal
+mask. `linux_io_notify` would be replaced by per-file queues that drivers wake from their interrupt handlers.
+
+## Known gaps
+- No copy-on-write: `fork` copies every private page at once. `vfork` and `posix_spawn` avoid the copy.
+- Time resolution is the 100 Hz system tick (10 ms). `CLOCK_REALTIME` starts from the CMOS clock.
+- Thread kernel stacks are freed when the process is reaped, not when the thread exits.
+- AF_INET sockets and kernel-side AF_UNIX peers (the in-kernel Wayland server) are re-polled every tick.
+- No FIFOs (`mknod`, `mkfifo`), no `statfs`, no `inotify`, no `signalfd`, no ptrace, no namespaces.
+- `getrandom` uses xorshift seeded from the TSC. It is not cryptographic.
+- The kernel runs Linux code on the bootstrap CPU only (see platform.md for the SMP plan).

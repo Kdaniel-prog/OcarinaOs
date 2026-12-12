@@ -1,11 +1,4 @@
-/*
- * kernel/linux/unix_socket.h — AF_UNIX (Unix domain socket) support
- *
- * Phase M2b of the modern-OS migration.
- * Provides socket(), bind(), listen(), connect(), accept(), send, recv
- * for SOCK_STREAM AF_UNIX sockets so that a future user-space compositor
- * can communicate with client apps via a well-known socket path.
- */
+/* AF_UNIX stream sockets: socket pool, path namespace, SCM_RIGHTS queues (see docs/linux-abi.md). */
 #pragma once
 #include <stdint.h>
 
@@ -15,9 +8,7 @@
 #define UNIX_SOCK_MAX    64     /* more sockets for Wayland clients */
 
 /* ── File-descriptor passing (SCM_RIGHTS) ───────────────────────────────── */
-/* When sendmsg() with SCM_RIGHTS is called, the kernel resolves the fds to
- * kernel-virtual shared-memory pointers and stores them here so that the
- * receiving side (or the kernel Wayland server) can access the backing pages. */
+/* Kernel-virtual views of passed shared-memory files, for the in-kernel Wayland server. */
 #define UNIX_PENDING_FDS 8
 
 typedef struct {
@@ -32,7 +23,11 @@ typedef enum {
     SOCK_ST_LISTENING  = 2,
     SOCK_ST_CONNECTING = 3,   /* client: waiting for accept */
     SOCK_ST_CONNECTED  = 4,
+    SOCK_ST_DISCONNECTED = 5,   /* the peer closed its end */
 } sock_state_t;
+
+#define UNIX_PASSED_FILES_MAX 16
+struct open_file;
 
 typedef struct unix_sock {
     sock_state_t  state;
@@ -52,6 +47,12 @@ typedef struct unix_sock {
     /* Pending fd transfers (SCM_RIGHTS) — received fds enqueued here */
     unix_pending_fd_t pending_fds[UNIX_PENDING_FDS];
     int               pd_head, pd_tail;
+
+    /* Open files received with SCM_RIGHTS, handed to the next recvmsg */
+    struct open_file *passed_files[UNIX_PASSED_FILES_MAX];
+    int               passed_head, passed_count;
+    int               has_file;         /* wrapped in an open file (0 = kernel-side endpoint) */
+    int               write_shutdown;   /* shutdown(SHUT_WR): the peer reads end-of-file */
 } unix_sock_t;
 
 /* Allocate / free sockets from static pool */

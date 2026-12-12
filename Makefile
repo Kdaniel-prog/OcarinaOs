@@ -72,7 +72,20 @@ C_SRCS  := kernel/core/main.c \
             kernel/linux/fd.c \
             kernel/linux/pipe.c \
             kernel/linux/syscall.c \
-            kernel/linux/syscalls.c \
+            kernel/linux/address_space.c \
+            kernel/linux/event_syscalls.c \
+            kernel/linux/exec.c \
+            kernel/linux/file_syscalls.c \
+            kernel/linux/futex.c \
+            kernel/linux/memory_syscalls.c \
+            kernel/linux/poll_syscalls.c \
+            kernel/linux/process_syscalls.c \
+            kernel/linux/signal.c \
+            kernel/linux/socket_syscalls.c \
+            kernel/linux/system_syscalls.c \
+            kernel/linux/task.c \
+            kernel/linux/time.c \
+            kernel/linux/wait.c \
             kernel/linux/unix_socket.c \
             kernel/windows/pe_loader.c \
             kernel/windows/handle.c \
@@ -82,6 +95,9 @@ C_SRCS  := kernel/core/main.c \
             kernel/vfs/ramfs.c \
             kernel/vfs/devfs.c \
             kernel/vfs/procfs.c \
+            kernel/vfs/disk_mount.c \
+            kernel/vfs/ext2.c \
+            kernel/vfs/fat.c \
             kernel/clipboard/clipboard.c \
             kernel/ipc/ipc_bridge.c \
             kernel/security/caps.c \

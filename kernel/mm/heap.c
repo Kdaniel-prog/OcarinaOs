@@ -2,11 +2,11 @@
 #include "platform/serial.h"
 
 /* ── Simple first-fit free-list heap ──────────────────────────────────────
- * 2 MB static array in BSS; no page mapping needed.
+ * 8 MB static array in BSS; no page mapping needed.
  * Each block: [block_t header][user data…]
  * ───────────────────────────────────────────────────────────────────────── */
 
-#define HEAP_SIZE   (2 * 1024 * 1024)   /* 2 MB */
+#define HEAP_SIZE   (8 * 1024 * 1024)   /* 8 MB */
 #define BLK_MAGIC   0xA110CA7Eu
 
 typedef struct block {
@@ -27,7 +27,7 @@ void heap_init(void) {
     heap_head->size  = HEAP_SIZE - sizeof(block_t);
     heap_head->free  = 1;
     heap_head->next  = (block_t*)0;
-    serial_puts("[Heap] Kernel heap initialized (2 MB).\n");
+    serial_puts("[Heap] Kernel heap initialized (8 MB).\n");
 }
 
 void *kmalloc(size_t size) {

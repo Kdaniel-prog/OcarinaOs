@@ -4,6 +4,7 @@
 #include "cpu/per_cpu.h"
 #include "cpu/gdt.h"
 #include "cpu/spinlock.h"
+#include "cpu/msr.h"
 #include "../../kernel/mm/vmm.h"
 #include <stddef.h>
 
@@ -16,6 +17,9 @@ static thread_t  idle_thread;        // kmain's boot context; never on the run q
 static process_t idle_process;
 
 extern void thread_entry_trampoline(void);
+extern volatile uint64_t tick_count;   // hal/platform/system_timer.c
+static thread_t *sleeping_threads = NULL;   // threads in sched_block_current() with a deadline
+
 
 // ── Run queue (caller holds scheduler_lock) ───────────────────────────────────
 
@@ -63,8 +67,32 @@ static thread_t *run_queue_take_next_ready(void) {
 
 thread_t *sched_current(void) { return current; }
 
+// ── Timed blocking (Linux personality sleeps: docs/linux-abi.md) ─────────────
+
+/* Wakes threads whose sched_block_current deadline passed; caller holds scheduler_lock. */
+static void wake_expired_sleepers(void) {
+    thread_t **link = &sleeping_threads;
+    while (*link) {
+        thread_t *thread = *link;
+        if (tick_count < thread->wake_tick) { link = &thread->sleep_next; continue; }
+        *link = thread->sleep_next;
+        thread->sleep_next = NULL;
+        thread->wake_tick  = 0;
+        if (thread->state == THREAD_BLOCKED) { thread->state = THREAD_READY; run_queue_insert(thread); }
+    }
+}
+
+static void sleep_list_remove(thread_t *thread) {
+    thread_t **link = &sleeping_threads;
+    while (*link && *link != thread) link = &(*link)->sleep_next;
+    if (*link) *link = thread->sleep_next;
+    thread->sleep_next = NULL;
+    thread->wake_tick  = 0;
+}
+
 /* Entered with scheduler_lock held and interrupts off; the lock passes to the next thread, which releases it. */
 static void sched_switch_locked(uint64_t flags) {
+    if (sleeping_threads) wake_expired_sleepers();
     if (current != &idle_thread) {
         if (current->state == THREAD_RUNNING) current->state = THREAD_READY;
         else if (current->state != THREAD_READY) run_queue_remove(current);
@@ -88,9 +116,10 @@ static void sched_switch_locked(uint64_t flags) {
         gdt_set_tss_rsp0(kernel_stack_top);
     }
 
-    // per_cpu_data.user_rsp is per thread: a thread may yield inside a syscall (see process.h).
-    previous->saved_user_rsp = per_cpu_data.user_rsp;
-    per_cpu_data.user_rsp    = next->saved_user_rsp;
+    // The kernel never touches SSE, so the live FPU registers belong to the previous thread's user code.
+    if (previous->fpu_state) __asm__ volatile ("fxsave (%0)" :: "r"(previous->fpu_state) : "memory");
+    if (next->fpu_state)     __asm__ volatile ("fxrstor (%0)" :: "r"(next->fpu_state) : "memory");
+    msr_write(MSR_FS_BASE, next->fs_base);
 
     context_switch(&previous->ctx, &next->ctx, (uint64_t)next->process->pagemap);
     spinlock_release_restore(&scheduler_lock, flags);
@@ -120,6 +149,24 @@ void sched_add_thread(thread_t *thread) {
 void sched_yield(void) {
     uint64_t flags = spinlock_acquire_save(&scheduler_lock);
     sched_switch_locked(flags);
+}
+
+void sched_block_current(uint64_t wake_tick) {
+    uint64_t flags = spinlock_acquire_save(&scheduler_lock);
+    current->state     = THREAD_BLOCKED;
+    current->wake_tick = wake_tick;
+    if (wake_tick) { current->sleep_next = sleeping_threads; sleeping_threads = current; }
+    sched_switch_locked(flags);
+}
+
+void sched_wake(thread_t *thread) {
+    uint64_t flags = spinlock_acquire_save(&scheduler_lock);
+    if (thread->state == THREAD_BLOCKED) {
+        if (thread->wake_tick) sleep_list_remove(thread);
+        thread->state = THREAD_READY;
+        run_queue_insert(thread);
+    }
+    spinlock_release_restore(&scheduler_lock, flags);
 }
 
 thread_t *sched_run_queue_head(void) {
@@ -180,6 +227,7 @@ static int run_queue_has_ready_thread(void) {
 void sched_idle(void) {
     for (;;) {
         uint64_t flags = spinlock_acquire_save(&scheduler_lock);
+        if (sleeping_threads) wake_expired_sleepers();
         if (run_queue_has_ready_thread()) {
             sched_switch_locked(flags);
             continue;

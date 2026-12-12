@@ -76,7 +76,7 @@ virtqueue. The proof runs in smoke step 7 (`make test`, after `make linux-compat
 | `ioremap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). `iounmap` keeps the mapping, because the VMM has no unmap for MMIO. |
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `hal/bus/pci` | Legacy config space only. Extended capabilities (≥ 0x100) report "absent" until H1 brings ECAM. |
 | `pci_alloc_irq_vectors`, `request_irq` | INTx line from config space, polled | MSI and MSI-X return `-ENOSPC`, so drivers fall back to INTx, as on a machine without MSI. See "Interim interrupts". |
-| `task_struct`, `kthread`-style tasks, `current`, `schedule`, `wake_up_process` | `process_create(PERSONALITY_KERNEL)` + `thread_create_with_stack` (16 KB stacks) | A per-thread table in the bridge maps the scheduler thread to its `task_struct`. |
+| `task_struct`, `kthread`-style tasks, `current`, `schedule`, `wake_up_process` | `process_create(PERSONALITY_KERNEL)` + `thread_create` (every kernel stack is 16 KiB, as Linux drivers expect) | A per-thread table in the bridge maps the scheduler thread to its `task_struct`. |
 | `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler | Built on Linux's own wait-queue logic. When H1 adds a kernel wait queue, the bridge calls it instead. |
 | `spinlock_t`, `rwlock_t` | atomic test-and-set + `local_irq_save` | Already SMP-safe. Holders never sleep, as in Linux. |
 | RCU | barriers | On a non-preemptive kernel, readers never sleep, so `synchronize_rcu()` only needs a barrier. It must become real RCU once the scheduler is preemptive or SMP. |

@@ -1,0 +1,319 @@
+#include "task.h"
+#include "platform/serial.h"
+#include "../../kernel/sched/sched.h"
+#include "../../kernel/mm/heap.h"
+#include "../../kernel/mm/pmm.h"
+#include <stddef.h>
+
+#define DEFAULT_UMASK 022
+
+static linux_process_t *process_table;
+static linux_process_t *dead_processes;   /* finished processes nobody will wait for, freed lazily */
+
+/* ── Small helpers shared by the Linux personality ───────────────────── */
+
+void memory_copy(void *destination, const void *source, uint64_t length) {
+    uint8_t *to = destination;
+    const uint8_t *from = source;
+    for (uint64_t index = 0; index < length; index++) to[index] = from[index];
+}
+
+void memory_set(void *destination, uint8_t value, uint64_t length) {
+    uint8_t *to = destination;
+    for (uint64_t index = 0; index < length; index++) to[index] = value;
+}
+
+uint64_t string_length(const char *text) {
+    uint64_t length = 0;
+    while (text[length]) length++;
+    return length;
+}
+
+void string_copy(char *destination, const char *source, uint64_t capacity) {
+    uint64_t index = 0;
+    while (source[index] && index + 1 < capacity) { destination[index] = source[index]; index++; }
+    destination[index] = '\0';
+}
+
+int user_range_valid(uint64_t address, uint64_t length) {
+    return address != 0 && address + length >= address && address + length <= USER_SPACE_END;
+}
+
+int user_string_valid(uint64_t address) {
+    return address != 0 && address < USER_SPACE_END;
+}
+
+linux_thread_t *linux_current_thread(void) {
+    thread_t *thread = sched_current();
+    return thread ? thread->linux_thread : NULL;
+}
+
+linux_process_t *linux_current_process(void) {
+    linux_thread_t *thread = linux_current_thread();
+    return thread ? thread->process : NULL;
+}
+
+trap_frame_t *linux_current_frame(void) {
+    return (trap_frame_t *)(sched_current()->kernel_stack - sizeof(trap_frame_t));
+}
+
+int32_t linux_pid(const linux_process_t *process) { return (int32_t)process->process->pid; }
+
+linux_process_t *linux_process_table(void) { return process_table; }
+
+linux_process_t *linux_process_find(int32_t pid) {
+    for (linux_process_t *process = process_table; process; process = process->next_in_table)
+        if (linux_pid(process) == pid && !process->zombie) return process;
+    return NULL;
+}
+
+linux_thread_t *linux_thread_find(int32_t tid) {
+    for (linux_process_t *process = process_table; process; process = process->next_in_table) {
+        if (process->zombie) continue;
+        for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
+            if ((int32_t)thread->tid == tid && thread->state != THREAD_DEAD) return thread->linux_thread;
+    }
+    return NULL;
+}
+
+int linux_resolve_path(int dirfd, const char *path, char *out) {
+    if (!user_string_valid((uint64_t)path)) return -EFAULT;
+    if (!path[0]) return -ENOENT;
+    if (string_length(path) >= VFS_PATH_MAX) return -ENAMETOOLONG;
+    linux_process_t *process = linux_current_process();
+    const char *base = "/";
+    if (path[0] != '/') {
+        if (dirfd == AT_FDCWD) {
+            base = process->current_directory;
+        } else {
+            open_file_t *directory = fd_get(process->files, dirfd);
+            if (!directory) return -EBADF;
+            if (!directory->path) return -ENOTDIR;
+            if (directory->type != VFS_TYPE_DIR) return -ENOTDIR;
+            base = directory->path;
+        }
+    }
+    return vfs_path_join(base, path, out);
+}
+
+/* ── Creation ────────────────────────────────────────────────────────── */
+
+linux_process_t *linux_process_create(linux_process_t *parent) {
+    process_t *process = process_create(PERSONALITY_LINUX);
+    if (!process) return NULL;
+    linux_process_t *linux = kmalloc(sizeof(linux_process_t));
+    if (!linux) { pmm_free(process->pagemap); kfree(process); return NULL; }
+    memory_set(linux, 0, sizeof(linux_process_t));
+    linux->process = process;
+    process->pdata.linux = linux;
+    linux->parent = parent;
+    if (parent) {
+        linux->next_sibling   = parent->first_child;
+        parent->first_child   = linux;
+        linux->process_group  = parent->process_group;
+        linux->session        = parent->session;
+        linux->umask          = parent->umask;
+        linux->uid            = parent->uid;
+        linux->gid            = parent->gid;
+        memory_copy(linux->command_name, parent->command_name, sizeof(linux->command_name));
+        string_copy(linux->current_directory, parent->current_directory, VFS_PATH_MAX);
+        string_copy(linux->executable_path, parent->executable_path, VFS_PATH_MAX);
+    } else {
+        linux->process_group  = linux_pid(linux);
+        linux->session        = linux_pid(linux);
+        linux->umask          = DEFAULT_UMASK;
+        string_copy(linux->current_directory, "/", VFS_PATH_MAX);
+    }
+    linux->next_in_table = process_table;
+    process_table = linux;
+    return linux;
+}
+
+/* First code a new Linux thread runs: deliver pending signals, then enter user mode. */
+static void linux_thread_start(void) {
+    trap_frame_t *frame = linux_current_frame();
+    linux_return_to_user(frame);
+    __asm__ volatile ("mov %0, %%rsp\n\tjmp trap_return" :: "r"(frame) : "memory");
+    __builtin_unreachable();
+}
+
+linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t *frame) {
+    linux_thread_t *linux = kmalloc(sizeof(linux_thread_t));
+    if (!linux) return NULL;
+    thread_t *thread = thread_create(process->process, linux_thread_start);
+    if (!thread) { kfree(linux); return NULL; }
+    memory_set(linux, 0, sizeof(linux_thread_t));
+    linux->thread  = thread;
+    linux->process = process;
+    linux->alternate_stack.ss_flags = SS_DISABLE;
+    thread->linux_thread = linux;
+
+    /* Kernel stack: the user trap frame at the top, the scheduler's start frame right below it. */
+    trap_frame_t *saved = (trap_frame_t *)(thread->kernel_stack - sizeof(trap_frame_t));
+    *saved = *frame;
+    sched_prepare_thread_context(thread, (uint8_t *)saved, linux_thread_start);
+    process->live_threads++;
+    return linux;
+}
+
+/* ── Teardown ────────────────────────────────────────────────────────── */
+
+static void unlink_child(linux_process_t *process) {
+    if (!process->parent) return;
+    linux_process_t **link = &process->parent->first_child;
+    while (*link && *link != process) link = &(*link)->next_sibling;
+    if (*link) *link = process->next_sibling;
+    process->parent = NULL;
+}
+
+void linux_process_free(linux_process_t *process) {
+    unlink_child(process);
+    linux_process_t **link = &process_table;
+    while (*link && *link != process) link = &(*link)->next_in_table;
+    if (*link) *link = process->next_in_table;
+    process_t *base = process->process;
+    while (base->threads) {
+        thread_t *thread = base->threads;
+        kfree(thread->linux_thread);
+        thread_destroy(thread);
+    }
+    if (process->files) fd_table_release(process->files);
+    if (process->address_space) address_space_release(process->address_space);
+    if (process->signal_handlers) signal_handlers_release(process->signal_handlers);
+    kfree(base);
+    kfree(process);
+}
+
+static int process_fully_stopped(const linux_process_t *process) {
+    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
+        if (thread->state != THREAD_DEAD || thread == sched_current()) return 0;
+    return 1;
+}
+
+void linux_free_dead_processes(void) {
+    linux_process_t **link = &dead_processes;
+    while (*link) {
+        linux_process_t *process = *link;
+        if (!process_fully_stopped(process)) { link = &process->next_sibling; continue; }
+        *link = process->next_sibling;
+        process->next_sibling = NULL;
+        linux_process_free(process);
+    }
+}
+
+static void mark_dead(linux_process_t *process) {
+    unlink_child(process);
+    process->next_sibling = dead_processes;
+    dead_processes = process;
+}
+
+void linux_release_vfork_parent(linux_process_t *process) {
+    if (process->vfork_done) return;
+    process->vfork_done = 1;
+    linux_wait_queue_wake_all(&process->vfork_waiters);
+}
+
+static void notify_parent(linux_process_t *process) {
+    linux_process_t *parent = process->parent;
+    if (!parent) { mark_dead(process); return; }
+    struct kernel_sigaction *action = &parent->signal_handlers->actions[SIGCHLD - 1];
+    if (process->exit_signal == SIGCHLD &&
+        (action->sa_handler == SIG_IGN || (action->sa_flags & SA_NOCLDWAIT))) {
+        mark_dead(process);
+        linux_wait_queue_wake_all(&parent->child_events);
+        return;
+    }
+    if (process->exit_signal) {
+        int32_t status = process->wait_status;
+        signal_information_t information = {
+            .code       = (status & 0x7F) ? CLD_KILLED : CLD_EXITED,
+            .sender_pid = linux_pid(process),
+            .sender_uid = process->uid,
+            .status     = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF),
+        };
+        signal_send_process(parent, process->exit_signal, &information);
+    }
+    linux_wait_queue_wake_all(&parent->child_events);
+}
+
+static void process_finish(linux_process_t *process, int32_t wait_status) {
+    if (process->files) { fd_table_release(process->files); process->files = NULL; }
+    if (process->address_space) {
+        vmm_switch_pagemap(kernel_pagemap);
+        process->process->pagemap = kernel_pagemap;
+        address_space_release(process->address_space);
+        process->address_space = NULL;
+    }
+    for (linux_process_t *child = process->first_child; child; ) {
+        linux_process_t *following = child->next_sibling;
+        child->parent = NULL;
+        child->next_sibling = NULL;
+        if (child->zombie) mark_dead(child);
+        child = following;
+    }
+    process->first_child = NULL;
+    process->wait_status = wait_status;
+    process->zombie      = 1;
+    linux_release_vfork_parent(process);
+    notify_parent(process);
+    linux_io_notify();
+}
+
+void linux_thread_exit(int32_t wait_status) {
+    linux_thread_t *self = linux_current_thread();
+    linux_process_t *process = self->process;
+    if (self->clear_child_tid && process->address_space &&
+        user_range_valid(self->clear_child_tid, sizeof(int32_t))) {
+        *(volatile int32_t *)self->clear_child_tid = 0;
+        futex_wake_address(self->clear_child_tid, 1);
+    }
+    if (--process->live_threads == 0)
+        process_finish(process, process->group_exiting ? process->group_exit_status : wait_status);
+    thread_exit();
+    __builtin_unreachable();
+}
+
+void linux_group_exit(int32_t wait_status) {
+    linux_thread_t *self = linux_current_thread();
+    linux_process_t *process = self->process;
+    if (!process->group_exiting) {
+        process->group_exiting     = 1;
+        process->group_exit_status = wait_status;
+    }
+    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
+        linux_thread_t *other = thread->linux_thread;
+        if (other == self || thread->state == THREAD_DEAD) continue;
+        other->killed = 1;
+        if (other->sleeping) sched_wake(thread);
+    }
+    linux_thread_exit(process->group_exit_status);
+}
+
+int linux_spawn(const char *path, const char *const *argv, const char *const *envp) {
+    linux_free_dead_processes();
+    linux_process_t *process = linux_process_create(NULL);
+    if (!process) return -ENOMEM;
+    process->files           = fd_table_create();
+    process->signal_handlers = signal_handlers_copy(NULL);
+    process->address_space   = address_space_create(process->process->pagemap);
+    if (!process->files || !process->signal_handlers || !process->address_space) {
+        linux_process_free(process);
+        return -ENOMEM;
+    }
+    trap_frame_t frame;
+    memory_set(&frame, 0, sizeof(frame));
+    int64_t result = linux_exec(process, path, argv, envp, &frame);
+    if (result < 0) {
+        serial_puts("[EXEC] cannot start ");
+        serial_puts(path);
+        serial_puts(": error ");
+        serial_put_decimal((uint64_t)-result);
+        serial_puts("\n");
+        linux_process_free(process);
+        return (int)result;
+    }
+    linux_thread_t *thread = linux_thread_create(process, &frame);
+    if (!thread) { linux_process_free(process); return -ENOMEM; }
+    sched_add_thread(thread->thread);
+    return linux_pid(process);
+}

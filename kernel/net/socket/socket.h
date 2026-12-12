@@ -1,6 +1,6 @@
 /*
  * kernel/net/socket.h — AF_INET socket wrapper for the TCP/UDP stack
- * Used by kernel/linux/syscalls.c to implement POSIX socket syscalls.
+ * Used by kernel/linux/socket_syscalls.c to implement POSIX socket syscalls.
  */
 #pragma once
 #include <stdint.h>

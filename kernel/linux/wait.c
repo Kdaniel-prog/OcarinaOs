@@ -1,0 +1,59 @@
+#include "wait.h"
+#include "task.h"
+#include "../../kernel/sched/sched.h"
+#include <stddef.h>
+
+extern volatile uint64_t tick_count;
+
+static linux_wait_queue_t io_queue;
+
+int linux_sleep(uint64_t deadline_tick) {
+    linux_thread_t *self = linux_current_thread();
+    if (self && (signal_deliverable(self) || self->killed)) return WAIT_INTERRUPTED;
+    if (deadline_tick && tick_count >= deadline_tick) return WAIT_TIMED_OUT;
+    if (self) self->sleeping = 1;
+    sched_block_current(deadline_tick);
+    if (self) self->sleeping = 0;
+    if (self && (signal_deliverable(self) || self->killed)) return WAIT_INTERRUPTED;
+    if (deadline_tick && tick_count >= deadline_tick) return WAIT_TIMED_OUT;
+    return WAIT_WOKEN;
+}
+
+/* Queues the calling thread's embedded entry (a thread sleeps on one queue at a time). */
+static linux_wait_entry_t *queue_current_thread(linux_wait_queue_t *queue) {
+    linux_wait_entry_t *entry = &linux_current_thread()->wait_entry;
+    entry->thread = sched_current();
+    entry->woken  = 0;
+    entry->next   = queue->head;
+    queue->head   = entry;
+    return entry;
+}
+
+static void dequeue_entry(linux_wait_queue_t *queue, linux_wait_entry_t *entry) {
+    linux_wait_entry_t **link = &queue->head;
+    while (*link && *link != entry) link = &(*link)->next;
+    if (*link) *link = entry->next;
+}
+
+int linux_wait_queue_sleep(linux_wait_queue_t *queue, uint64_t deadline_tick) {
+    linux_wait_entry_t *entry = queue_current_thread(queue);
+    int result = linux_sleep(deadline_tick);
+    dequeue_entry(queue, entry);
+    return entry->woken ? WAIT_WOKEN : result;
+}
+
+void linux_wait_queue_sleep_uninterruptible(linux_wait_queue_t *queue) {
+    linux_wait_entry_t *entry = queue_current_thread(queue);
+    while (!entry->woken) sched_block_current(0);
+    dequeue_entry(queue, entry);
+}
+
+void linux_wait_queue_wake_all(linux_wait_queue_t *queue) {
+    for (linux_wait_entry_t *entry = queue->head; entry; entry = entry->next) {
+        entry->woken = 1;
+        sched_wake(entry->thread);
+    }
+}
+
+int linux_io_wait(uint64_t deadline_tick) { return linux_wait_queue_sleep(&io_queue, deadline_tick); }
+void linux_io_notify(void)                { linux_wait_queue_wake_all(&io_queue); }

@@ -60,6 +60,18 @@ linux_compatibility_checks=(
     ": bound to driver virtio_rng|Linux virtio-rng probed the virtio device"
     "registered, read 16 random bytes|random bytes read through the Linux driver"
 )
+abi_checks=(
+    "OCARINA-ABI-THREADS-OK|Linux ABI: threads, futex, TLS"
+    "OCARINA-ABI-PROCESS-OK|Linux ABI: fork, execve, wait4"
+    "OCARINA-ABI-SIGNALS-OK|Linux ABI: signals"
+    "OCARINA-ABI-EVENTS-OK|Linux ABI: poll, epoll, eventfd, timerfd, SCM_RIGHTS"
+    "OCARINA-ABI-MEMORY-OK|Linux ABI: mmap, mprotect, memfd, brk"
+    "OCARINA-ABI-TIME-OK|Linux ABI: clock_gettime, nanosleep"
+    "OCARINA-EXT4-SYMLINK-OK|ext4: read through a symlink"
+    "OCARINA-FAT32-READ-OK|FAT32: read a long-name file"
+    "OCARINA-FAT-WRITE-OK|FAT32: write and read back"
+    "OCARINA-BUSYBOX-OK|busybox sh runs"
+)
 
 write_expected_lines() {  # write_expected_lines <file> <checks...>
     local file="$1"; shift
@@ -72,6 +84,10 @@ report_checks() {         # report_checks <log> <checks...>
     for check in "$@"; do expect_line "$log" "${check%%|*}" "${check#*|}"; done
 }
 
+# The step-6 disks (glibc test program, busybox, ext4 + FAT32 images) build while the kernel compiles.
+bash tools/test/make_linux_disks.sh "$work_directory" >"$work_directory/disks.log" 2>&1 &
+disks_process=$!
+
 echo "== 1. Build"
 make clean >/dev/null 2>&1
 if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_directory/build.log" 2>&1; then
@@ -79,6 +95,7 @@ if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_dire
 else
     report FAIL "kernel + userspace + ISO build"
     grep -E 'error' "$work_directory/build.log" | head -20
+    kill "$disks_process" 2>/dev/null
     exit 1
 fi
 warning_count=$(grep 'warning:' "$work_directory/build.log" | grep -vc 'Clock skew')   # drvfs timestamps run slightly ahead of the WSL clock
@@ -111,6 +128,15 @@ write_expected_lines "$work_directory/uefi.expected" "${uefi_checks[@]}"
 write_expected_lines "$work_directory/hardware.expected" "${hardware_checks[@]}"
 write_expected_lines "$work_directory/virgl.expected" "${virgl_checks[@]}"
 write_expected_lines "$work_directory/linux.expected" "${linux_compatibility_checks[@]}"
+disks_ready=0
+if wait "$disks_process"; then disks_ready=1; fi
+write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
+if [ "$disks_ready" -eq 1 ]; then
+    boot_until "$work_directory/abi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
+        -machine pc -cdrom ocarina.iso -m 512M \
+        -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
+        -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
+fi
 
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
     -machine pc -cdrom ocarina.iso -m 512M -net nic,model=e1000 -net user &
@@ -157,6 +183,15 @@ else
     echo "  SKIP virgl: no OVMF, no virtio-vga-gl, or QEMU could not start with host OpenGL"
 fi
 
+echo "== 6. Linux ABI + filesystems (ext4 + FAT32 IDE disks, busybox, glibc ABI test)"
+if [ "$disks_ready" -eq 1 ]; then
+    report_checks "$work_directory/abi.log" "${abi_checks[@]}"
+    expect_no_crash "$work_directory/abi.log" "no CPU exception (Linux ABI)"
+else
+    report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
+    tail -5 "$work_directory/disks.log"
+fi
+
 echo "== 7. Linux driver compatibility"
 if [ "$linux_compatibility_available" -eq 1 ]; then
     report_checks "$work_directory/linux.log" "${linux_compatibility_checks[@]}"
@@ -164,6 +199,7 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
 else
     echo "  SKIP Linux driver compatibility (run make linux-compatibility-fetch first)"
 fi
+
 
 echo
 echo "Finished in $((SECONDS - started_at)) s"

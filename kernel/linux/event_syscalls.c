@@ -1,0 +1,212 @@
+#include "task.h"
+#include "../../kernel/mm/heap.h"
+#include "../../kernel/vfs/ramfs.h"
+#include <stddef.h>
+
+extern volatile uint64_t tick_count;
+
+#define EVENTFD_MAXIMUM       0xFFFFFFFFFFFFFFFEULL
+#define EFD_CLOEXEC           O_CLOEXEC
+#define EFD_NONBLOCK          O_NONBLOCK
+#define TFD_CLOEXEC           O_CLOEXEC
+#define TFD_NONBLOCK          O_NONBLOCK
+#define MFD_ALLOW_SEALING     2
+#define MEMFD_NAME_MAX        249
+#define MEMFD_PREFIX          "/memfd:"
+#define NANOSECONDS_PER_TICK  10000000LL
+#define NANOSECONDS_PER_SECOND 1000000000LL
+
+/* ── eventfd ─────────────────────────────────────────────────────────── */
+
+typedef struct eventfd {
+    uint64_t counter;
+    int      semaphore;
+} eventfd_t;
+
+static int eventfd_poll(open_file_t *file) {
+    eventfd_t *event = file->private_data;
+    int ready = 0;
+    if (event->counter) ready |= POLLIN;
+    if (event->counter < EVENTFD_MAXIMUM) ready |= POLLOUT;
+    return ready;
+}
+
+static int64_t eventfd_read(open_file_t *file, void *buffer, uint64_t count) {
+    eventfd_t *event = file->private_data;
+    if (count < sizeof(uint64_t)) return -EINVAL;
+    int result = file_wait_ready(file, POLLIN);
+    if (result < 0) return result;
+    uint64_t value = event->semaphore ? 1 : event->counter;
+    event->counter -= value;
+    *(uint64_t *)buffer = value;
+    linux_io_notify();
+    return sizeof(uint64_t);
+}
+
+static int64_t eventfd_write(open_file_t *file, const void *buffer, uint64_t count) {
+    eventfd_t *event = file->private_data;
+    if (count < sizeof(uint64_t)) return -EINVAL;
+    uint64_t value = *(const uint64_t *)buffer;
+    if (value > EVENTFD_MAXIMUM) return -EINVAL;
+    while (EVENTFD_MAXIMUM - event->counter < value) {
+        if (file->status_flags & O_NONBLOCK) return -EAGAIN;
+        if (linux_io_wait(0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
+    }
+    event->counter += value;
+    if (value) linux_io_notify();
+    return sizeof(uint64_t);
+}
+
+static void private_data_release(open_file_t *file) { kfree(file->private_data); }
+
+static const file_operations_t eventfd_operations = {
+    .read = eventfd_read, .write = eventfd_write, .poll = eventfd_poll, .release = private_data_release,
+};
+
+static int64_t sys_eventfd2(uint64_t initial, uint64_t flags) {
+    if (flags & ~(uint64_t)(EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE)) return -EINVAL;
+    eventfd_t *event = kmalloc(sizeof(eventfd_t));
+    open_file_t *file = open_file_create(&eventfd_operations, O_RDWR | ((uint32_t)flags & EFD_NONBLOCK), 0);
+    if (!event || !file) { kfree(event); kfree(file); return -ENOMEM; }
+    event->counter   = (uint32_t)initial;
+    event->semaphore = (flags & EFD_SEMAPHORE) != 0;
+    file->private_data = event;
+    return fd_install(linux_current_process()->files, file, 0, (flags & EFD_CLOEXEC) != 0);
+}
+
+static int64_t sys_eventfd(uint64_t initial) { return sys_eventfd2(initial, 0); }
+
+/* ── timerfd (10 ms tick resolution) ─────────────────────────────────── */
+
+typedef struct timerfd {
+    int      clock;
+    uint64_t expiration_tick;    /* 0 = disarmed */
+    uint64_t interval_ticks;
+    uint64_t expirations;
+} timerfd_t;
+
+static void timerfd_update(timerfd_t *timer) {
+    if (!timer->expiration_tick || tick_count < timer->expiration_tick) return;
+    if (!timer->interval_ticks) {
+        timer->expirations++;
+        timer->expiration_tick = 0;
+        return;
+    }
+    uint64_t periods = (tick_count - timer->expiration_tick) / timer->interval_ticks + 1;
+    timer->expirations     += periods;
+    timer->expiration_tick += periods * timer->interval_ticks;
+}
+
+static int timerfd_poll(open_file_t *file) {
+    timerfd_t *timer = file->private_data;
+    timerfd_update(timer);
+    return timer->expirations ? POLLIN : 0;
+}
+
+static uint64_t timerfd_next_event(open_file_t *file) {
+    return ((timerfd_t *)file->private_data)->expiration_tick;
+}
+
+static int64_t timerfd_read(open_file_t *file, void *buffer, uint64_t count) {
+    timerfd_t *timer = file->private_data;
+    if (count < sizeof(uint64_t)) return -EINVAL;
+    int result = file_wait_ready(file, POLLIN);
+    if (result < 0) return result;
+    *(uint64_t *)buffer = timer->expirations;
+    timer->expirations = 0;
+    return sizeof(uint64_t);
+}
+
+static const file_operations_t timerfd_operations = {
+    .read = timerfd_read, .poll = timerfd_poll, .next_event_tick = timerfd_next_event,
+    .release = private_data_release,
+};
+
+static int64_t sys_timerfd_create(uint64_t clock, uint64_t flags) {
+    if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC && clock != CLOCK_BOOTTIME) return -EINVAL;
+    if (flags & ~(uint64_t)(TFD_CLOEXEC | TFD_NONBLOCK)) return -EINVAL;
+    timerfd_t *timer = kmalloc(sizeof(timerfd_t));
+    open_file_t *file = open_file_create(&timerfd_operations, O_RDONLY | ((uint32_t)flags & TFD_NONBLOCK), 0);
+    if (!timer || !file) { kfree(timer); kfree(file); return -ENOMEM; }
+    memory_set(timer, 0, sizeof(*timer));
+    timer->clock = (int)clock;
+    file->private_data = timer;
+    return fd_install(linux_current_process()->files, file, 0, (flags & TFD_CLOEXEC) != 0);
+}
+
+static timerfd_t *timerfd_from_fd(int64_t fd, int64_t *error) {
+    open_file_t *file = fd_get(linux_current_process()->files, (int)fd);
+    if (!file) { *error = -EBADF; return NULL; }
+    if (file->operations != &timerfd_operations) { *error = -EINVAL; return NULL; }
+    return file->private_data;
+}
+
+static void ticks_to_timespec(uint64_t ticks, struct timespec *time) {
+    int64_t nanoseconds = (int64_t)ticks * NANOSECONDS_PER_TICK;
+    time->tv_sec  = nanoseconds / NANOSECONDS_PER_SECOND;
+    time->tv_nsec = nanoseconds % NANOSECONDS_PER_SECOND;
+}
+
+static void timerfd_current_value(timerfd_t *timer, struct itimerspec *value) {
+    timerfd_update(timer);
+    ticks_to_timespec(timer->interval_ticks, &value->it_interval);
+    ticks_to_timespec(timer->expiration_tick ? timer->expiration_tick - tick_count : 0, &value->it_value);
+}
+
+static int64_t sys_timerfd_settime(int64_t fd, uint64_t flags, uint64_t new_address, uint64_t old_address) {
+    int64_t error = 0;
+    timerfd_t *timer = timerfd_from_fd(fd, &error);
+    if (!timer) return error;
+    if (flags & ~(uint64_t)TFD_TIMER_ABSTIME) return -EINVAL;
+    if (!user_range_valid(new_address, sizeof(struct itimerspec))) return -EFAULT;
+    if (old_address) {
+        if (!user_range_valid(old_address, sizeof(struct itimerspec))) return -EFAULT;
+        timerfd_current_value(timer, (struct itimerspec *)old_address);
+    }
+    const struct itimerspec *value = (const struct itimerspec *)new_address;
+    if (value->it_value.tv_nsec < 0 || value->it_value.tv_nsec >= NANOSECONDS_PER_SECOND ||
+        value->it_interval.tv_nsec < 0 || value->it_interval.tv_nsec >= NANOSECONDS_PER_SECOND) return -EINVAL;
+    timer->expirations = 0;
+    timer->interval_ticks = linux_timespec_to_ticks(&value->it_interval);
+    if (!value->it_value.tv_sec && !value->it_value.tv_nsec) timer->expiration_tick = 0;
+    else timer->expiration_tick = linux_deadline_from_timespec(&value->it_value, timer->clock,
+                                                               (flags & TFD_TIMER_ABSTIME) != 0);
+    linux_io_notify();
+    return 0;
+}
+
+static int64_t sys_timerfd_gettime(int64_t fd, uint64_t value_address) {
+    int64_t error = 0;
+    timerfd_t *timer = timerfd_from_fd(fd, &error);
+    if (!timer) return error;
+    if (!user_range_valid(value_address, sizeof(struct itimerspec))) return -EFAULT;
+    timerfd_current_value(timer, (struct itimerspec *)value_address);
+    return 0;
+}
+
+/* ── memfd_create ────────────────────────────────────────────────────── */
+
+static int64_t sys_memfd_create(uint64_t name_address, uint64_t flags) {
+    if (flags & ~(uint64_t)(MFD_CLOEXEC | MFD_ALLOW_SEALING)) return -EINVAL;
+    if (!user_string_valid(name_address)) return -EFAULT;
+    const char *name = (const char *)name_address;
+    if (string_length(name) > MEMFD_NAME_MAX) return -EINVAL;
+    char path[sizeof(MEMFD_PREFIX) + MEMFD_NAME_MAX];
+    string_copy(path, MEMFD_PREFIX, sizeof(path));
+    string_copy(path + sizeof(MEMFD_PREFIX) - 1, name, sizeof(path) - sizeof(MEMFD_PREFIX) + 1);
+    vnode_t *vn = ramfs_create_anonymous_file();
+    if (!vn) return -ENOMEM;
+    open_file_t *file;
+    int result = open_file_from_vnode(vn, path, O_RDWR, &file);
+    if (result < 0) return result;
+    return fd_install(linux_current_process()->files, file, 0, (flags & MFD_CLOEXEC) != 0);
+}
+
+void linux_register_event_syscalls(syscall_fn_t *table) {
+    SYSCALL(table, 283, sys_timerfd_create);
+    SYSCALL(table, 284, sys_eventfd);
+    SYSCALL(table, 286, sys_timerfd_settime);
+    SYSCALL(table, 287, sys_timerfd_gettime);
+    SYSCALL(table, 290, sys_eventfd2);
+    SYSCALL(table, 319, sys_memfd_create);
+}

@@ -1,8 +1,7 @@
-/*
- * kernel/linux/unix_socket.c — AF_UNIX socket pool and namespace
- */
+/* AF_UNIX socket pool and path namespace; see docs/linux-abi.md. */
 #include "unix_socket.h"
 #include "platform/serial.h"
+#include "fd.h"
 #include <stddef.h>
 
 /* ── Static socket pool ──────────────────────────────────────────────────── */
@@ -26,6 +25,11 @@ unix_sock_t *unix_sock_alloc(void) {
 
 void unix_sock_free(unix_sock_t *s) {
     if (!s) return;
+    while (s->passed_count) {
+        open_file_release(s->passed_files[s->passed_head]);
+        s->passed_head = (s->passed_head + 1) % UNIX_PASSED_FILES_MAX;
+        s->passed_count--;
+    }
     s->state = SOCK_ST_FREE;
     s->path[0] = '\0';
     s->peer = (void*)0;

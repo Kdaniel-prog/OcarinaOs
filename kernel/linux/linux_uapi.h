@@ -1,0 +1,370 @@
+#pragma once
+/* Linux x86_64 UAPI constants and structures; every value matches the Linux UAPI headers. */
+#include <stdint.h>
+
+/* ── errno (asm-generic/errno-base.h, errno.h) ── */
+#define EPERM            1
+#define ENOENT           2
+#define ESRCH            3
+#define EINTR            4
+#define EIO              5
+#define E2BIG            7
+#define ENOEXEC          8
+#define EBADF            9
+#define ECHILD          10
+#define EAGAIN          11
+#define ENOMEM          12
+#define EACCES          13
+#define EFAULT          14
+#define EEXIST          17
+#define ENODEV          19
+#define ENOTDIR         20
+#define EISDIR          21
+#define EINVAL          22
+#define EMFILE          24
+#define ENOTTY          25
+#define ESPIPE          29
+#define EPIPE           32
+#define ERANGE          34
+#define ENAMETOOLONG    36
+#define ENOSYS          38
+#define ELOOP           40
+#define ENOTSOCK        88
+#define EPROTONOSUPPORT 93
+#define EAFNOSUPPORT    97
+#define EADDRINUSE      98
+#define ETOOMANYREFS   109
+#define EISCONN        106
+#define ENOTCONN       107
+#define ETIMEDOUT      110
+#define ECONNREFUSED   111
+#define EINPROGRESS    115
+#define ERESTARTSYS    512   /* kernel internal: restart if the handler has SA_RESTART */
+
+/* ── open / fcntl (asm-generic/fcntl.h) ── */
+#define O_ACCMODE      0x00000003
+#define O_RDONLY       0x00000000
+#define O_WRONLY       0x00000001
+#define O_RDWR         0x00000002
+#define O_CREAT        0x00000040
+#define O_EXCL         0x00000080
+#define O_TRUNC        0x00000200
+#define O_APPEND       0x00000400
+#define O_NONBLOCK     0x00000800
+#define O_DIRECTORY    0x00010000
+#define O_NOFOLLOW     0x00020000
+#define O_CLOEXEC      0x00080000
+#define O_PATH         0x00200000
+#define F_DUPFD        0
+#define F_GETFD        1
+#define F_SETFD        2
+#define F_GETFL        3
+#define F_SETFL        4
+#define F_GETLK        5
+#define F_SETLK        6
+#define F_SETLKW       7
+#define F_DUPFD_CLOEXEC 1030
+#define FD_CLOEXEC     1
+#define AT_FDCWD            (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR        0x200
+#define AT_EMPTY_PATH       0x1000
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+
+/* ── stat (asm/stat.h for x86_64) ── */
+struct stat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint64_t st_nlink;
+    uint32_t st_mode;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint32_t __pad0;
+    uint64_t st_rdev;
+    int64_t  st_size;
+    int64_t  st_blksize;
+    int64_t  st_blocks;
+    uint64_t st_atime;
+    uint64_t st_atime_nsec;
+    uint64_t st_mtime;
+    uint64_t st_mtime_nsec;
+    uint64_t st_ctime;
+    uint64_t st_ctime_nsec;
+    int64_t  __unused[3];
+};
+
+struct statx_timestamp { int64_t tv_sec; uint32_t tv_nsec; int32_t __reserved; };
+struct statx {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t __spare0;
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    struct statx_timestamp stx_atime, stx_btime, stx_ctime, stx_mtime;
+    uint32_t stx_rdev_major;
+    uint32_t stx_rdev_minor;
+    uint32_t stx_dev_major;
+    uint32_t stx_dev_minor;
+    uint64_t __spare2[14];
+};
+#define STATX_BASIC_STATS 0x000007FF
+
+struct linux_dirent64 {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    char     d_name[];
+};
+
+/* ── time ── */
+struct timespec { int64_t tv_sec; int64_t tv_nsec; };
+struct timeval  { int64_t tv_sec; int64_t tv_usec; };
+struct itimerspec { struct timespec it_interval; struct timespec it_value; };
+#define CLOCK_REALTIME           0
+#define CLOCK_MONOTONIC          1
+#define CLOCK_REALTIME_COARSE    5
+#define CLOCK_BOOTTIME           7
+#define TIMER_ABSTIME            1
+
+/* ── poll / select / epoll ── */
+struct pollfd { int32_t fd; int16_t events; int16_t revents; };
+#define POLLIN     0x0001
+#define POLLPRI    0x0002
+#define POLLOUT    0x0004
+#define POLLERR    0x0008
+#define POLLHUP    0x0010
+#define POLLNVAL   0x0020
+#define POLLRDNORM 0x0040
+#define POLLWRNORM 0x0100
+#define FD_SETSIZE 1024
+struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
+#define EPOLL_CTL_ADD 1
+#define EPOLL_CTL_DEL 2
+#define EPOLL_CTL_MOD 3
+#define EPOLLET      (1U << 31)
+#define EPOLLONESHOT (1U << 30)
+
+/* ── signals (asm/signal.h, asm-generic/siginfo.h) ── */
+#define SIGQUIT    3
+#define SIGILL     4
+#define SIGTRAP    5
+#define SIGABRT    6
+#define SIGBUS     7
+#define SIGFPE     8
+#define SIGKILL    9
+#define SIGSEGV   11
+#define SIGPIPE   13
+#define SIGCHLD   17
+#define SIGCONT   18
+#define SIGSTOP   19
+#define SIGTSTP   20
+#define SIGTTIN   21
+#define SIGTTOU   22
+#define SIGURG    23
+#define SIGXCPU   24
+#define SIGXFSZ   25
+#define SIGWINCH  28
+#define SIGSYS    31
+#define LINUX_SIGNAL_COUNT 64
+#define SIG_DFL   0
+#define SIG_IGN   1
+#define SIG_BLOCK   0
+#define SIG_UNBLOCK 1
+#define SIG_SETMASK 2
+#define SA_NOCLDWAIT 0x00000002
+#define SA_ONSTACK   0x08000000
+#define SA_RESTART   0x10000000
+#define SA_NODEFER   0x40000000
+#define SA_RESETHAND 0x80000000U
+#define SS_ONSTACK  1
+#define SS_DISABLE  2
+#define MINSIGSTKSZ 2048
+#define SI_USER     0
+#define SI_KERNEL   0x80
+#define SI_TKILL    (-6)
+#define SEGV_MAPERR 1
+#define SEGV_ACCERR 2
+#define CLD_EXITED  1
+#define CLD_KILLED  2
+#define ILL_ILLOPN  2
+#define FPE_INTDIV  1
+
+struct kernel_sigaction {
+    uint64_t sa_handler;
+    uint64_t sa_flags;
+    uint64_t sa_restorer;
+    uint64_t sa_mask;
+};
+
+typedef struct {
+    uint64_t ss_sp;
+    int32_t  ss_flags;
+    int32_t  __pad;
+    uint64_t ss_size;
+} stack_t;
+
+typedef struct {
+    int32_t si_signo;
+    int32_t si_errno;
+    int32_t si_code;
+    int32_t __pad;
+    union {
+        struct { int32_t si_pid; uint32_t si_uid; int32_t si_status; } child;   // kill, SIGCHLD
+        struct { uint64_t si_addr; } fault;                                    // SIGSEGV, SIGILL...
+        uint8_t __size[112];
+    } fields;
+} siginfo_t;
+
+struct sigcontext {
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip;
+    uint64_t eflags;
+    uint16_t cs, gs, fs, ss;
+    uint64_t err, trapno, oldmask, cr2;
+    uint64_t fpstate;
+    uint64_t reserved1[8];
+};
+
+struct ucontext {
+    uint64_t          uc_flags;
+    uint64_t          uc_link;
+    stack_t           uc_stack;
+    struct sigcontext uc_mcontext;
+    uint64_t          uc_sigmask;
+};
+
+/* ── process ── */
+#define CSIGNAL              0x000000FF
+#define CLONE_VM             0x00000100
+#define CLONE_FILES          0x00000400
+#define CLONE_SIGHAND        0x00000800
+#define CLONE_VFORK          0x00004000
+#define CLONE_PARENT         0x00008000
+#define CLONE_THREAD         0x00010000
+#define CLONE_SETTLS         0x00080000
+#define CLONE_PARENT_SETTID  0x00100000
+#define CLONE_CHILD_CLEARTID 0x00200000
+#define CLONE_CHILD_SETTID   0x01000000
+struct clone_args {
+    uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls;
+};
+#define WNOHANG    0x00000001
+#define WUNTRACED  0x00000002
+#define WEXITED    0x00000004
+#define WNOWAIT    0x01000000
+#define __WALL     0x40000000
+#define __WCLONE   0x80000000
+#define P_ALL  0
+#define P_PID  1
+#define P_PGID 2
+#define ARCH_SET_GS 0x1001
+#define ARCH_SET_FS 0x1002
+#define ARCH_GET_FS 0x1003
+#define ARCH_GET_GS 0x1004
+#define FUTEX_WAIT          0
+#define FUTEX_WAKE          1
+#define FUTEX_REQUEUE       3
+#define FUTEX_CMP_REQUEUE   4
+#define FUTEX_WAKE_OP       5
+#define FUTEX_WAIT_BITSET   9
+#define FUTEX_WAKE_BITSET  10
+#define FUTEX_CLOCK_REALTIME 256
+#define FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFU
+struct rlimit { uint64_t rlim_cur; uint64_t rlim_max; };
+#define RLIM_INFINITY (~0ULL)
+#define RLIMIT_STACK  3
+#define RLIMIT_NOFILE 7
+struct rusage { struct timeval ru_utime, ru_stime; int64_t ru_other[14]; };
+struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
+struct sysinfo {
+    int64_t  uptime;
+    uint64_t loads[3];
+    uint64_t totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+    uint16_t procs, pad;
+    uint64_t totalhigh, freehigh;
+    uint32_t mem_unit;
+    char     _f[4];
+};
+
+/* ── memory ── */
+#define PROT_READ  0x1
+#define PROT_WRITE 0x2
+#define PROT_EXEC  0x4
+#define MAP_SHARED          0x01
+#define MAP_PRIVATE         0x02
+#define MAP_SHARED_VALIDATE 0x03
+#define MAP_TYPE            0x0F
+#define MAP_FIXED           0x10
+#define MAP_ANONYMOUS       0x20
+#define MAP_GROWSDOWN       0x0100
+#define MAP_FIXED_NOREPLACE 0x100000
+#define MREMAP_MAYMOVE 1
+#define MREMAP_FIXED   2
+#define MADV_DONTNEED  4
+
+/* ── terminal ioctls (asm-generic/ioctls.h, termbits.h) ── */
+#define TCGETS     0x5401
+#define TCSETS     0x5402
+#define TCSETSW    0x5403
+#define TCSETSF    0x5404
+#define TIOCGPGRP  0x540F
+#define TIOCSPGRP  0x5410
+#define TIOCGWINSZ 0x5413
+#define TIOCSWINSZ 0x5414
+#define FIONREAD   0x541B
+#define FIONBIO    0x5421
+#define FIONCLEX   0x5450
+#define FIOCLEX    0x5451
+struct winsize { uint16_t ws_row, ws_col, ws_xpixel, ws_ypixel; };
+struct termios { uint32_t c_iflag, c_oflag, c_cflag, c_lflag; uint8_t c_line; uint8_t c_cc[19]; };
+
+/* ── sockets ── */
+#define AF_UNIX   1
+#define AF_INET   2
+#define SOCK_STREAM    1
+#define SOCK_DGRAM     2
+#define SOCK_TYPE_MASK 0xF
+#define SOCK_NONBLOCK  O_NONBLOCK
+#define SOCK_CLOEXEC   O_CLOEXEC
+#define SOL_SOCKET 1
+#define SCM_RIGHTS 1
+#define SO_TYPE    3
+#define SHUT_RD   0
+#define SHUT_WR   1
+#define SHUT_RDWR 2
+#define MSG_PEEK          0x2
+#define MSG_CTRUNC        0x8
+#define MSG_DONTWAIT      0x40
+#define MSG_NOSIGNAL      0x4000
+#define MSG_CMSG_CLOEXEC  0x40000000
+struct iovec { uint64_t iov_base; uint64_t iov_len; };
+struct msghdr {
+    uint64_t msg_name;
+    uint32_t msg_namelen;
+    uint32_t __pad1;
+    uint64_t msg_iov;
+    uint64_t msg_iovlen;
+    uint64_t msg_control;
+    uint64_t msg_controllen;
+    int32_t  msg_flags;
+    uint32_t __pad2;
+};
+struct cmsghdr { uint64_t cmsg_len; int32_t cmsg_level; int32_t cmsg_type; };
+#define CMSG_ALIGN(length) (((length) + 7) & ~7ULL)
+struct sockaddr_un { uint16_t sun_family; char sun_path[108]; };
+struct sockaddr_in { uint16_t sin_family; uint16_t sin_port; uint32_t sin_addr; uint8_t sin_zero[8]; };
+
+/* ── event file descriptors ── */
+#define EFD_SEMAPHORE      1
+#define TFD_TIMER_ABSTIME  1
+#define MFD_CLOEXEC        1

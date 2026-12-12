@@ -10,7 +10,6 @@
 #include "../vfs/vfs.h"
 
 #define PAGE_BYTES            4096ULL
-#define DRIVER_STACK_PAGES    4      /* Linux drivers expect 16 KB kernel stacks */
 #define DRIVER_THREAD_LIMIT   16
 #define DIAGNOSTIC_PORT       0x80   /* a write stalls the bus for about one microsecond */
 
@@ -75,7 +74,7 @@ void *linux_compatibility_thread_start(void (*entry)(void *argument), void *argu
     if (!slot) return (void *)0;
     process_t *process = process_create(PERSONALITY_KERNEL);
     if (!process) return (void *)0;
-    thread_t *thread = thread_create_with_stack(process, driver_thread_trampoline, DRIVER_STACK_PAGES);
+    thread_t *thread = thread_create(process, driver_thread_trampoline);
     if (!thread) return (void *)0;
     slot->thread   = thread;
     slot->entry    = entry;

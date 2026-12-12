@@ -1,27 +1,139 @@
 #include "vfs.h"
 #include "serial.h"
+#include "mm/heap.h"
 #include <stddef.h>
 
-/* ── Mount table ─────────────────────────────────────────────────── */
+#define WALK_DEPTH_MAX     64
+#define SYMLINK_FOLLOW_MAX 40
+#define ROOT_DEVICE_NUMBER 1
 
 static mount_t  mount_table[VFS_MOUNT_MAX];
 static int      mount_count = 0;
+static vnode_t *root_vnode  = NULL;
 
 void vfs_init(void) {
     mount_count = 0;
     serial_puts("[VFS] Virtual filesystem initialized.\n");
 }
 
-int vfs_mount(const char *path, vnode_t *root) {
-    if (mount_count >= VFS_MOUNT_MAX) return -1;
+static void string_copy(char *destination, const char *source, int capacity) {
+    int index = 0;
+    while (source[index] && index < capacity - 1) { destination[index] = source[index]; index++; }
+    destination[index] = '\0';
+}
 
-    mount_t *m = &mount_table[mount_count++];
-    /* copy path */
-    int i = 0;
-    while (path[i] && i < VFS_PATH_MAX - 1) { m->path[i] = path[i]; i++; }
-    m->path[i] = '\0';
-    m->root = root;
-    root->mount = m;
+static int string_length(const char *text) {
+    int length = 0;
+    while (text[length]) length++;
+    return length;
+}
+
+static vnode_t *cross_mounts(vnode_t *vn) {
+    for (int index = 0; index < mount_count; index++) {
+        if (mount_table[index].covered == vn) { vn = mount_table[index].root; index = -1; }
+    }
+    return vn;
+}
+
+/* Walks an absolute path. parent_mode stops before the last component and copies it to last_name. */
+static int walk(const char *path, int follow_final, int parent_mode, vnode_t **out, char *last_name) {
+    if (!root_vnode) return VFS_ERROR_NOT_FOUND;
+    if (path[0] != '/') return VFS_ERROR_INVALID;
+    if (string_length(path) >= VFS_PATH_MAX) return VFS_ERROR_NAME_TOO_LONG;
+
+    char *work   = kmalloc(VFS_PATH_MAX * 2);
+    char *target = kmalloc(VFS_PATH_MAX);
+    if (!work || !target) { kfree(work); kfree(target); return VFS_ERROR_NO_MEMORY; }
+    string_copy(work, path, VFS_PATH_MAX * 2);
+
+    vnode_t *stack[WALK_DEPTH_MAX];
+    int depth = 0, links_followed = 0, result = 0;
+    stack[0] = root_vnode;
+    char *position = work;
+
+    for (;;) {
+        while (*position == '/') position++;
+        if (!*position) {
+            if (parent_mode) result = VFS_ERROR_EXISTS;
+            break;
+        }
+        char *component = position;
+        while (*position && *position != '/') position++;
+        int component_length = (int)(position - component);
+        char *rest = position;
+        while (*rest == '/') rest++;
+        int is_last = (*rest == '\0');
+        if (component_length > VFS_NAME_MAX) { result = VFS_ERROR_NAME_TOO_LONG; break; }
+
+        char name[VFS_NAME_MAX + 1];
+        for (int index = 0; index < component_length; index++) name[index] = component[index];
+        name[component_length] = '\0';
+
+        if (parent_mode && is_last) {
+            string_copy(last_name, name, VFS_NAME_MAX + 1);
+            break;
+        }
+        if (component_length == 1 && name[0] == '.') continue;
+        if (component_length == 2 && name[0] == '.' && name[1] == '.') {
+            if (depth > 0) depth--;
+            continue;
+        }
+
+        vnode_t *directory = stack[depth];
+        if (directory->type != VFS_TYPE_DIR) { result = VFS_ERROR_NOT_DIRECTORY; break; }
+        if (!directory->ops || !directory->ops->lookup) { result = VFS_ERROR_NOT_FOUND; break; }
+        vnode_t *child = NULL;
+        result = directory->ops->lookup(directory, name, &child);
+        if (result < 0) break;
+        child = cross_mounts(child);
+
+        if (child->type == VFS_TYPE_LNK && (!is_last || follow_final)) {
+            if (++links_followed > SYMLINK_FOLLOW_MAX) { result = VFS_ERROR_LOOP; break; }
+            int64_t target_length = vfs_readlink(child, target, VFS_PATH_MAX - 1);
+            if (target_length < 0) { result = (int)target_length; break; }
+            target[target_length] = '\0';
+            int rest_length = string_length(rest);
+            if (target_length + 1 + rest_length >= VFS_PATH_MAX) { result = VFS_ERROR_NAME_TOO_LONG; break; }
+            /* New work string = target + "/" + rest; rest lives inside work, so move it first. */
+            for (int index = rest_length; index >= 0; index--) work[target_length + 1 + index] = rest[index];
+            for (int index = 0; index < target_length; index++) work[index] = target[index];
+            work[target_length] = '/';
+            if (target[0] == '/') depth = 0;
+            position = work;
+            continue;
+        }
+        if (depth + 1 >= WALK_DEPTH_MAX) { result = VFS_ERROR_NAME_TOO_LONG; break; }
+        stack[++depth] = child;
+    }
+
+    if (result == 0) *out = stack[depth];
+    kfree(work);
+    kfree(target);
+    return result;
+}
+
+int vfs_lookup(const char *path, vnode_t **out)           { return walk(path, 1, 0, out, NULL); }
+int vfs_lookup_no_follow(const char *path, vnode_t **out) { return walk(path, 0, 0, out, NULL); }
+int vfs_lookup_parent(const char *path, vnode_t **directory, char *last_name) {
+    return walk(path, 1, 1, directory, last_name);
+}
+
+int vfs_mount(const char *path, vnode_t *root) {
+    if (mount_count >= VFS_MOUNT_MAX) return VFS_ERROR_NO_SPACE;
+    vnode_t *covered = NULL;
+    if (!(path[0] == '/' && path[1] == '\0')) {
+        int result = vfs_lookup(path, &covered);
+        if (result < 0) return result;
+        if (covered->type != VFS_TYPE_DIR) return VFS_ERROR_NOT_DIRECTORY;
+    }
+    mount_t *mount = &mount_table[mount_count];
+    string_copy(mount->path, path, VFS_PATH_MAX);
+    mount->covered       = covered;
+    mount->root          = root;
+    mount->device_number = ROOT_DEVICE_NUMBER + (uint32_t)mount_count;
+    mount_count++;
+    root->mount = mount;
+    if (!covered) root_vnode = root;
 
     serial_puts("[VFS] Mounted ");
     serial_puts(path);
@@ -29,86 +141,129 @@ int vfs_mount(const char *path, vnode_t *root) {
     return 0;
 }
 
-/* ── Path resolution ─────────────────────────────────────────────── */
+int vfs_mount_count(void) { return mount_count; }
+const mount_t *vfs_mount_at(int index) { return &mount_table[index]; }
 
-/* Return length of common prefix between mount path and query path.
-   Mount "/" matches everything; "/dev" matches "/dev/null" etc.    */
-static int path_prefix_len(const char *mount, const char *path) {
-    int i = 0;
-    while (mount[i] && path[i] && mount[i] == path[i]) i++;
-    /* full match if mount ended */
-    if (!mount[i]) {
-        /* root mount always matches */
-        if (i > 0 && mount[i-1] == '/') return i;
-        /* non-root: next char in path must be '/' or '\0' */
-        if (path[i] == '/' || path[i] == '\0') return i;
-    }
-    return 0;
+uint32_t vfs_device_number(const vnode_t *vn) {
+    return vn->mount ? vn->mount->device_number : ROOT_DEVICE_NUMBER;
 }
-
-int vfs_lookup(const char *path, vnode_t **out) {
-    /* Find the longest-matching mount point */
-    int best_len = 0;
-    mount_t *best = NULL;
-    for (int i = 0; i < mount_count; i++) {
-        int len = path_prefix_len(mount_table[i].path, path);
-        if (len > best_len) { best_len = len; best = &mount_table[i]; }
-    }
-    if (!best) return -2;   /* ENOENT — no mount covers this path */
-
-    vnode_t *cur = best->root;
-
-    /* Walk remaining path components through the filesystem */
-    const char *rest = path + best_len;
-    while (*rest == '/') rest++;    /* skip leading slashes after mount */
-
-    while (*rest) {
-        /* extract next component */
-        char component[VFS_PATH_MAX];
-        int ci = 0;
-        while (rest[ci] && rest[ci] != '/') {
-            component[ci] = rest[ci];
-            ci++;
-        }
-        component[ci] = '\0';
-        rest += ci;
-        while (*rest == '/') rest++;
-
-        if (!cur->ops || !cur->ops->lookup) return -2;
-        vnode_t *next = NULL;
-        int r = cur->ops->lookup(cur, component, &next);
-        if (r < 0) return r;
-        cur = next;
-    }
-
-    *out = cur;
-    return 0;
-}
-
-/* ── High-level API ──────────────────────────────────────────────── */
 
 int vfs_open(const char *path, int flags, vnode_t **out) {
     vnode_t *vn = NULL;
-    int r = vfs_lookup(path, &vn);
-    if (r < 0) return r;
+    int result = vfs_lookup(path, &vn);
+    if (result < 0) return result;
     if (vn->ops && vn->ops->open) {
-        r = vn->ops->open(vn, flags);
-        if (r < 0) return r;
+        result = vn->ops->open(vn, flags);
+        if (result < 0) return result;
     }
     *out = vn;
     return 0;
+}
+
+void vfs_retain(vnode_t *vn) {
+    if (vn->ops && vn->ops->open) vn->ops->open(vn, VFS_O_RDONLY);
 }
 
 void vfs_close(vnode_t *vn) {
     if (vn && vn->ops && vn->ops->close) vn->ops->close(vn);
 }
 
-int64_t vfs_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) {
-    if (!vn || !vn->ops || !vn->ops->read) return -9;  /* EBADF */
-    return vn->ops->read(vn, buf, off, len);
+int64_t vfs_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
+    if (vn->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
+    if (!vn->ops || !vn->ops->read) return VFS_ERROR_BAD_FILE;
+    return vn->ops->read(vn, buffer, offset, length);
 }
 
-int64_t vfs_write(vnode_t *vn, const void *buf, uint64_t off, uint64_t len) {
-    if (!vn || !vn->ops || !vn->ops->write) return -9;  /* EBADF */
-    return vn->ops->write(vn, buf, off, len);
+int64_t vfs_write(vnode_t *vn, const void *buffer, uint64_t offset, uint64_t length) {
+    if (vn->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
+    if (!vn->ops || !vn->ops->write) return VFS_ERROR_BAD_FILE;
+    return vn->ops->write(vn, buffer, offset, length);
+}
+
+int vfs_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *entry) {
+    if (dir->type != VFS_TYPE_DIR) return VFS_ERROR_NOT_DIRECTORY;
+    if (!dir->ops || !dir->ops->readdir) return 0;
+    return dir->ops->readdir(dir, cursor, entry);
+}
+
+int vfs_create(const char *path, uint32_t mode, vnode_t **out) {
+    vnode_t *directory;
+    char name[VFS_NAME_MAX + 1];
+    int result = vfs_lookup_parent(path, &directory, name);
+    if (result < 0) return result;
+    if (directory->type != VFS_TYPE_DIR) return VFS_ERROR_NOT_DIRECTORY;
+    if (!directory->ops || !directory->ops->create) return VFS_ERROR_READ_ONLY;
+    vnode_t *created = NULL;
+    result = directory->ops->create(directory, name, mode, &created);
+    if (result == 0 && out) *out = created;
+    return result;
+}
+
+int vfs_unlink(const char *path, int remove_directory) {
+    vnode_t *directory;
+    char name[VFS_NAME_MAX + 1];
+    int result = vfs_lookup_parent(path, &directory, name);
+    if (result < 0) return result;
+    if (!directory->ops || !directory->ops->unlink) return VFS_ERROR_READ_ONLY;
+    return directory->ops->unlink(directory, name, remove_directory);
+}
+
+int vfs_rename(const char *old_path, const char *new_path) {
+    vnode_t *old_directory, *new_directory;
+    char old_name[VFS_NAME_MAX + 1], new_name[VFS_NAME_MAX + 1];
+    int result = vfs_lookup_parent(old_path, &old_directory, old_name);
+    if (result < 0) return result;
+    result = vfs_lookup_parent(new_path, &new_directory, new_name);
+    if (result < 0) return result;
+    if (!old_directory->ops || !old_directory->ops->rename) return VFS_ERROR_READ_ONLY;
+    if (old_directory->ops != new_directory->ops) return VFS_ERROR_CROSS_DEVICE;
+    return old_directory->ops->rename(old_directory, old_name, new_directory, new_name);
+}
+
+int vfs_symlink(const char *target, const char *path) {
+    vnode_t *directory;
+    char name[VFS_NAME_MAX + 1];
+    int result = vfs_lookup_parent(path, &directory, name);
+    if (result < 0) return result;
+    if (!directory->ops || !directory->ops->symlink) return VFS_ERROR_READ_ONLY;
+    return directory->ops->symlink(directory, name, target);
+}
+
+int64_t vfs_readlink(vnode_t *vn, char *buffer, uint64_t size) {
+    if (vn->type != VFS_TYPE_LNK) return VFS_ERROR_INVALID;
+    if (!vn->ops || !vn->ops->readlink) return VFS_ERROR_INVALID;
+    return vn->ops->readlink(vn, buffer, size);
+}
+
+int vfs_truncate(vnode_t *vn, uint64_t size) {
+    if (vn->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
+    if (!vn->ops || !vn->ops->truncate) return VFS_ERROR_INVALID;
+    return vn->ops->truncate(vn, size);
+}
+
+int vfs_path_join(const char *base, const char *path, char *out) {
+    int length = 0;
+    const char *sources[2] = { path[0] == '/' ? "" : base, path };
+    out[length++] = '/';
+    for (int part = 0; part < 2; part++) {
+        const char *cursor = sources[part];
+        while (*cursor) {
+            while (*cursor == '/') cursor++;
+            if (!*cursor) break;
+            const char *start = cursor;
+            while (*cursor && *cursor != '/') cursor++;
+            int component_length = (int)(cursor - start);
+            if (component_length == 1 && start[0] == '.') continue;
+            if (component_length == 2 && start[0] == '.' && start[1] == '.') {
+                while (length > 1 && out[length - 1] != '/') length--;
+                if (length > 1) length--;
+                continue;
+            }
+            if (length + component_length + 2 >= VFS_PATH_MAX) return VFS_ERROR_NAME_TOO_LONG;
+            if (out[length - 1] != '/') out[length++] = '/';
+            for (int index = 0; index < component_length; index++) out[length++] = start[index];
+        }
+    }
+    out[length] = '\0';
+    return 0;
 }

@@ -15,8 +15,8 @@ The same idea as WSL1 and FreeBSD's Linux compatibility layer.
 | Area | State |
 |------|-------|
 | Boot | Limine (BIOS + UEFI), x86_64 higher-half kernel |
-| Kernel core | PMM/VMM, heap, round-robin scheduler, VFS (ramfs, devfs, procfs) |
-| Linux personality | ELF64 static + dynamic (glibc modules), ~200 syscall paths, AF_UNIX + AF_INET TCP sockets |
+| Kernel core | PMM/VMM, heap, round-robin scheduler, VFS (ramfs, devfs, procfs, ext2/3/4 read-only, FAT16/32 read-write) |
+| Linux personality | ELF64 static + dynamic, ~190 syscalls: threads, futex, fork/exec, signals, epoll/eventfd/timerfd, mmap, AF_UNIX with SCM_RIGHTS, AF_INET; runs static glibc programs and busybox ([docs/linux-abi.md](docs/linux-abi.md)) |
 | Windows personality | PE64 loader, basic NT syscalls |
 | macOS personality | Mach-O loader, BSD/Mach traps (test level, low priority) |
 | Network | Network interface layer; e1000, e1000e, virtio-net, RTL8139 (tested), RTL8111/8168/8125 + I225/I226 (untested); ARP, IPv4, DHCP, TCP (hardware matrix: [docs/hardware.md](docs/hardware.md)) |
@@ -28,6 +28,8 @@ The full plan, from storage, Linux ABI and Chrome through Steam to Windows games
 ## Documentation
 - [docs/architecture.md](docs/architecture.md): layers and the rules for where code goes
 - [docs/ui-design.md](docs/ui-design.md): desktop design system
+- [docs/linux-abi.md](docs/linux-abi.md): Linux syscall coverage and known gaps
+- [docs/filesystems.md](docs/filesystems.md): VFS, ext4, FAT32, disk mounting
 - [docs/roadmap.md](docs/roadmap.md): phases G0, H1–H7, U1–U5
 - [docs/research/language-choice.md](docs/research/language-choice.md): C vs Rust
 
@@ -35,6 +37,7 @@ The full plan, from storage, Linux ABI and Chrome through Steam to Windows games
 Requirements (Ubuntu / WSL2):
 ```bash
 sudo apt install nasm gcc-x86-64-linux-gnu binutils xorriso qemu-system-x86 ovmf
+sudo apt install gcc e2fsprogs   # make test step 6: static glibc test program, mkfs.ext4
 ```
 ```bash
 make && make iso   # build kernel + userspace, create ocarina.iso

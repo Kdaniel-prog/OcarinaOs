@@ -57,6 +57,21 @@ void vmm_map_page(pagemap_t *pml4_phys, uint64_t virt, uint64_t phys, uint64_t f
     pt[pt_idx(virt)] = (phys & ~0xFFFULL) | VMM_PRESENT | flags;
 }
 
+uint64_t *vmm_get_pte(pagemap_t *pml4_phys, uint64_t virt, int create) {
+    uint64_t *table = phys_to_virt((uint64_t)pml4_phys);
+    uint64_t indices[3] = { pml4_idx(virt), pdpt_idx(virt), pd_idx(virt) };
+    for (int level = 0; level < 3; level++) {
+        uint64_t entry = table[indices[level]];
+        if (!(entry & VMM_PRESENT)) {
+            if (!create) return NULL;
+            table = get_or_create(table, indices[level], VMM_WRITABLE | VMM_USER);
+        } else {
+            table = phys_to_virt(entry & VMM_ADDRESS_MASK);
+        }
+    }
+    return &table[pt_idx(virt)];
+}
+
 void vmm_unmap_page(pagemap_t *pml4_phys, uint64_t virt) {
     uint64_t *pml4 = phys_to_virt((uint64_t)pml4_phys);
     if (!(pml4[pml4_idx(virt)] & VMM_PRESENT)) return;

@@ -1,35 +1,109 @@
-/*
- * kernel/linux/pipe.c — anonymous kernel pipe pool
- */
 #include "pipe.h"
-#include "platform/serial.h"
+#include "task.h"
+#include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
-static pipe_t g_pool[PIPE_MAX];
+typedef struct pipe {
+    uint8_t  *buffer;
+    uint64_t  head;        /* index of the oldest byte */
+    uint64_t  count;       /* bytes stored */
+    int       readers;
+    int       writers;
+} pipe_t;
 
-pipe_t *pipe_alloc(void) {
-    for (int i = 0; i < PIPE_MAX; i++) {
-        if (!g_pool[i].in_use) {
-            pipe_t *p = &g_pool[i];
-            /* zero-init */
-            uint8_t *b = (uint8_t *)p;
-            for (int j = 0; j < (int)sizeof(pipe_t); j++) b[j] = 0;
-            p->in_use = 1;
-            return p;
-        }
+static int pipe_read_poll(open_file_t *file) {
+    pipe_t *pipe = file->private_data;
+    int ready = 0;
+    if (pipe->count) ready |= POLLIN;
+    if (!pipe->writers) ready |= POLLHUP;
+    return ready;
+}
+
+static int pipe_write_poll(open_file_t *file) {
+    pipe_t *pipe = file->private_data;
+    if (!pipe->readers) return POLLERR;
+    return pipe->count < PIPE_CAPACITY ? POLLOUT : 0;
+}
+
+static int64_t pipe_read(open_file_t *file, void *buffer, uint64_t count) {
+    pipe_t *pipe = file->private_data;
+    if (!count) return 0;
+    int result = file_wait_ready(file, POLLIN);
+    if (result < 0) return result;
+    uint64_t done = 0;
+    uint8_t *destination = buffer;
+    while (done < count && pipe->count) {
+        destination[done++] = pipe->buffer[pipe->head];
+        pipe->head = (pipe->head + 1) % PIPE_CAPACITY;
+        pipe->count--;
     }
-    serial_puts("[PIPE] pool exhausted\n");
-    return (void*)0;
+    if (done) linux_io_notify();
+    return (int64_t)done;
 }
 
-void pipe_close_write(pipe_t *p) {
-    if (!p) return;
-    p->wr_closed = 1;
-    if (p->rd_closed) p->in_use = 0;
+static int64_t pipe_write(open_file_t *file, const void *buffer, uint64_t count) {
+    pipe_t *pipe = file->private_data;
+    const uint8_t *source = buffer;
+    uint64_t done = 0;
+    while (done < count) {
+        if (!pipe->readers) {
+            signal_information_t information = { .code = SI_USER, .sender_pid = linux_pid(linux_current_process()) };
+            signal_send_thread(linux_current_thread(), SIGPIPE, &information);
+            return done ? (int64_t)done : -EPIPE;
+        }
+        int result = file_wait_ready(file, POLLOUT);
+        if (result < 0) return done ? (int64_t)done : result;
+        if (!pipe->readers) continue;
+        while (done < count && pipe->count < PIPE_CAPACITY) {
+            pipe->buffer[(pipe->head + pipe->count) % PIPE_CAPACITY] = source[done++];
+            pipe->count++;
+        }
+        linux_io_notify();
+    }
+    return (int64_t)done;
 }
 
-void pipe_close_read(pipe_t *p) {
-    if (!p) return;
-    p->rd_closed = 1;
-    if (p->wr_closed) p->in_use = 0;
+static int64_t pipe_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
+    pipe_t *pipe = file->private_data;
+    if (request != FIONREAD) return -ENOTTY;
+    if (!user_range_valid(argument, sizeof(int32_t))) return -EFAULT;
+    *(int32_t *)argument = (int32_t)pipe->count;
+    return 0;
+}
+
+static void pipe_free_if_unused(pipe_t *pipe) {
+    linux_io_notify();
+    if (pipe->readers || pipe->writers) return;
+    kfree(pipe->buffer);
+    kfree(pipe);
+}
+
+static void pipe_read_release(open_file_t *file)  { pipe_t *pipe = file->private_data; pipe->readers--; pipe_free_if_unused(pipe); }
+static void pipe_write_release(open_file_t *file) { pipe_t *pipe = file->private_data; pipe->writers--; pipe_free_if_unused(pipe); }
+
+static const file_operations_t pipe_read_operations = {
+    .read = pipe_read, .poll = pipe_read_poll, .ioctl = pipe_ioctl, .release = pipe_read_release,
+};
+static const file_operations_t pipe_write_operations = {
+    .write = pipe_write, .poll = pipe_write_poll, .ioctl = pipe_ioctl, .release = pipe_write_release,
+};
+
+int pipe_create(open_file_t **read_end, open_file_t **write_end) {
+    pipe_t *pipe = kmalloc(sizeof(pipe_t));
+    uint8_t *buffer = kmalloc(PIPE_CAPACITY);
+    open_file_t *reader = open_file_create(&pipe_read_operations, O_RDONLY, VFS_TYPE_FIFO);
+    open_file_t *writer = open_file_create(&pipe_write_operations, O_WRONLY, VFS_TYPE_FIFO);
+    if (!pipe || !buffer || !reader || !writer) {
+        kfree(pipe); kfree(buffer); kfree(reader); kfree(writer);
+        return -ENOMEM;
+    }
+    memory_set(pipe, 0, sizeof(pipe_t));
+    pipe->buffer  = buffer;
+    pipe->readers = 1;
+    pipe->writers = 1;
+    reader->private_data = pipe;
+    writer->private_data = pipe;
+    *read_end  = reader;
+    *write_end = writer;
+    return 0;
 }

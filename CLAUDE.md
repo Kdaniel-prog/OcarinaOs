@@ -48,10 +48,10 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input, storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA), net (Ethernet drivers, Wi-Fi detection), image decoders. Support matrix: [docs/hardware.md](docs/hardware.md) |
 | `kernel/core/main.c` | `kmain` init sequence |
 | `kernel/mm`, `kernel/sched` | PMM/VMM/heap, round-robin scheduler |
-| `kernel/linux` | ELF loader + Linux syscalls (`syscalls.c`), fd table, pipes, AF_UNIX |
+| `kernel/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX ([docs/linux-abi.md](docs/linux-abi.md)) |
 | `kernel/windows` | PE64 loader + NT syscalls, handles |
 | `kernel/macos` | Mach-O loader + BSD/Mach traps |
-| `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs |
+| `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs, ext2/3/4 (read-only), FAT16/32, disk auto-mount at `/mnt/<disk>` ([docs/filesystems.md](docs/filesystems.md)) |
 | `kernel/block` | block device registry and sector I/O shared by every disk driver ([docs/drivers/storage.md](docs/drivers/storage.md)) |
 | `kernel/drm` | Linux DRM ABI on `/dev/dri/card0` + `renderD128`: KMS, GEM, virtio-gpu ioctls ([docs/drivers/graphics.md](docs/drivers/graphics.md)) |
 | `kernel/linux_compatibility` | Linux driver shim (LinuxKPI-style, own `include/linux/` headers, only `kernel_bridge.c` sees kernel headers); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |

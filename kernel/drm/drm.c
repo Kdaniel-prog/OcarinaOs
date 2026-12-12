@@ -198,24 +198,20 @@ int64_t drm_handle_close(drm_client_t *client, uint32_t handle) {
 
 /* ── File descriptors for PRIME buffers and fences ──────────────────────── */
 
-static fd_table_t *current_file_table(void) {
-    thread_t *thread = sched_current();
-    if (!thread || !thread->process || thread->process->personality != PERSONALITY_LINUX) return NULL;
-    return (fd_table_t *)thread->process->pdata.linux.fdt;
-}
 
 int64_t drm_file_descriptor_install(vnode_t *vnode, uint32_t flags) {
-    fd_table_t *table = current_file_table();
+    fd_table_t *table = fd_table_current();
     if (!table) return -EBADF;
-    int file_descriptor = fd_alloc(table, FD_VFS, flags);
-    if (file_descriptor < 0) return -EMFILE;
-    fd_get(table, file_descriptor)->vnode = vnode;
-    return file_descriptor;
+    open_file_t *file;
+    int result = open_file_from_vnode(vnode, "/dmabuf:", flags & DRM_RDWR, &file);
+    if (result < 0) return result;
+    return fd_install(table, file, 0, (flags & DRM_CLOEXEC) != 0);
 }
 
 vnode_t *drm_file_descriptor_vnode(int32_t file_descriptor) {
-    fd_entry_t *entry = fd_get(current_file_table(), file_descriptor);
-    return entry && entry->type == FD_VFS ? entry->vnode : NULL;
+    fd_table_t *table = fd_table_current();
+    open_file_t *file = table ? fd_get(table, file_descriptor) : NULL;
+    return file ? file->vnode : NULL;
 }
 
 static uint64_t gem_object_mmap_physical(gem_object_t *object, uint64_t offset, uint64_t *size) {
