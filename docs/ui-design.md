@@ -109,16 +109,28 @@ Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) ·
   button** (Fluent `read_aloud`, a 48 px round button, accessible name "Read aloud") at the top right, in the footer on
   Progress and Done, with its shortcut shown beside it as keycaps (Ctrl+Alt+R).
 - **Steps:** Language → Text size and read aloud → Keyboard layout (with a test field) → **Region and time zone** →
-  Date and time → Network (Wi-Fi list, skip allowed) → **Personal or work use** → Disk (install target, INST-1: whole disk / beside another OS /
-  manual, with an explicit wipe confirmation that names the disk) → Account (name, password, picture) → Privacy
+  Date and time → Network (Wi-Fi list, skip allowed) → **Personal or work use** → Disk (INST-1: pick the target disk, then install beside another OS (default when one is found) / use free space /
+  erase this disk / manual partitioning) → Account (name, password, picture) → Privacy
   defaults (U7 permissions) → Apps to install (Chrome, Steam, media player, office) → Summary → Progress → Done.
 - **Personal or work use page:** two large cards, "For personal use" (free, the default: one administrator account,
   no roles) and "For work or organisation" (Business edition, roadmap U9: roles, admin-only installs, directory join,
   disk encryption on by default). Choosing work asks for the organisation's licence or a directory server; the choice
   can be changed later in Settings → System → Edition without reinstalling.
-- **Disk page:** the red erase confirmation ("I understand, erase this disk") names the disk and what is lost and starts
-  **unticked**; Next stays disabled, with the hint "Tick “I understand, erase this disk” to continue" next to it, until it is
-  ticked. Nothing is written before Install on the Summary page.
+- **Disk page (owner, 2026-12-13: never erase other systems by default, dual boot is common):**
+  - **Pick the target disk first:** every disk is a card with model, size, bus (NVMe / SATA / USB) and what is on it
+    ("Windows 11", "Ubuntu 24.04", "Data, NTFS", "Empty"), detected from partitions and OS boot files. Disks
+    the user did not pick are **never touched**; a USB stick the installer runs from is shown greyed out.
+  - **Then how to install on it:** when another OS or data is found, the default is **"Install beside it"** (dual
+    boot): a slider shrinks the largest partition (NTFS, ext4, exFAT) and shows the split before and after; Limine adds
+    the other OS to the boot menu, and the existing EFI system partition is reused, not reformatted. When the disk has
+    free space, "Use the free space" is the default. **"Erase this disk"** is never pre-selected; choosing it shows
+    the red confirmation ("I understand, erase this disk") that names the disk and what is lost, starts **unticked**,
+    and keeps Next disabled with the hint "Tick “I understand, erase this disk” to continue" until it is ticked.
+  - **"Manual partitioning"** (advanced, collapsed by default): a partition editor on the chosen disk with a bar per
+    disk and a table; create, delete, resize and **format** partitions (ext4, FAT32, exFAT, NTFS, swap), set the
+    mount point (`/`, `/home`, `/boot/efi`) and label, create a new GPT partition table; warnings for a missing EFI
+    partition or a too small root. A format of a partition that holds data asks again and names it.
+  - Nothing is written before Install on the Summary page; the Summary lists every planned disk change.
 - **Privacy defaults page (U7 permissions):** one plain question per card with a one-line explanation: camera and microphone
   "Ask every time" by default (or Always allow, or Never; owner, 2026-12-12), location off, "Ask me before apps open my files" (macOS-style permission prompts for files,
   screen recording, contacts) on, error reports to us off. A sample prompt shows what an app's request looks like; every
@@ -126,8 +138,8 @@ Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) ·
 - **Apps page:** the mockup uses generic Fluent icons, but the real wizard shows **each app's own icon**, taken at runtime from
   the app's package / AppStream metadata or the vendor's download. It is shown only to identify that app: it is not bundled
   in our icon set and is not used anywhere else in the shell.
-- **Summary page:** every choice from the earlier pages in one list, each row with a "Change" link back to its page; the disk
-  that will be erased is called out in a red banner at the top (and its row is red); the primary button says **Install**
+- **Summary page:** every choice from the earlier pages in one list, each row with a "Change" link back to its page; every planned disk change
+  (shrink, new partitions, formats) is listed; only when a disk or partition will be erased is it called out in a red banner at the top (and its row is red); the primary button says **Install**
   instead of Next.
 - **Time zone page (like Linux installers):** a world map with the time-zone bands (soft slate land on a deep blue sea,
   the selected band glowing in the accent colour, its countries tinted, the chosen country brightest, a red pin on the city); clicking the map selects the
