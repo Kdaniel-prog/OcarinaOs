@@ -2,8 +2,7 @@
 #include "../../kernel/sched/sched.h"
 #include <stddef.h>
 
-/* Keys: private memory by (address space, virtual address), because copy-on-write moves its pages; shared memory by
-   physical address, so processes mapping the same page meet. */
+/* Private memory is keyed by (address space, virtual address) since copy-on-write moves pages; see docs/linux-abi.md. */
 
 #define FUTEX_COMMAND_MASK 0x7F
 #define FUTEX_OP_SET  0

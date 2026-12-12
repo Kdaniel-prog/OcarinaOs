@@ -175,11 +175,11 @@ int64_t vfs_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
     return vn->ops->read(vn, buffer, offset, length);
 }
 
-int64_t vfs_write(vnode_t *vn, const void *buffer, uint64_t offset, uint64_t length) {
-    if (vn->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
-    if (!vn->ops || !vn->ops->write) return VFS_ERROR_BAD_FILE;
-    int64_t written = vn->ops->write(vn, buffer, offset, length);
-    if (written > 0 && vn->ops->read_page == page_cache_read_page) page_cache_invalidate(vn, offset, (uint64_t)written);
+int64_t vfs_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
+    if (vnode->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
+    if (!vnode->ops || !vnode->ops->write) return VFS_ERROR_BAD_FILE;
+    int64_t written = vnode->ops->write(vnode, buffer, offset, length);
+    if (written > 0 && vnode->ops->read_page == page_cache_read_page) page_cache_invalidate(vnode, offset, (uint64_t)written);
     return written;
 }
 
@@ -238,13 +238,13 @@ int64_t vfs_readlink(vnode_t *vn, char *buffer, uint64_t size) {
     return vn->ops->readlink(vn, buffer, size);
 }
 
-int vfs_truncate(vnode_t *vn, uint64_t size) {
-    if (vn->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
-    if (!vn->ops || !vn->ops->truncate) return VFS_ERROR_INVALID;
-    uint64_t old_size = vn->size;
-    int result = vn->ops->truncate(vn, size);
-    if (result == 0 && size < old_size && vn->ops->read_page == page_cache_read_page)
-        page_cache_invalidate(vn, size, old_size - size);
+int vfs_truncate(vnode_t *vnode, uint64_t size) {
+    if (vnode->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
+    if (!vnode->ops || !vnode->ops->truncate) return VFS_ERROR_INVALID;
+    uint64_t old_size = vnode->size;
+    int result = vnode->ops->truncate(vnode, size);
+    if (result == 0 && size < old_size && vnode->ops->read_page == page_cache_read_page)
+        page_cache_invalidate(vnode, size, old_size - size);
     return result;
 }
 

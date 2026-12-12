@@ -65,13 +65,13 @@ static int64_t generated_read(text_generator_t generate, void *buffer, uint64_t 
     return (int64_t)length;
 }
 
-static int64_t meminfo_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
-    (void)vn;
+static int64_t meminfo_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
+    (void)vnode;
     return generated_read(memory_report_meminfo, buffer, offset, length);
 }
 
-static int64_t memory_tags_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
-    (void)vn;
+static int64_t memory_tags_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
+    (void)vnode;
     return generated_read(memory_report_tags, buffer, offset, length);
 }
 

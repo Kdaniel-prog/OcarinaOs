@@ -214,8 +214,7 @@ int address_space_protect(address_space_t *space, uint64_t start, uint64_t lengt
 
 /* ── Demand paging ───────────────────────────────────────────────────── */
 
-/* Picks the page behind page_address and its PTE software bits: device RAM (GEM, /dev/shm) and file pages are referenced
-   so they outlive their owner; a read of a whole file page in a private mapping shares the file's page copy-on-write. */
+/* Page behind page_address and its PTE software bits; see docs/memory.md ("User memory"). */
 static int region_fill_page(memory_region_t *region, uint64_t page_address, int write, uint64_t *physical_out,
                             uint64_t *software_bits) {
     uint64_t offset = page_address - region->start;

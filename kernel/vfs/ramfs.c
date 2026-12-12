@@ -180,15 +180,15 @@ static uint64_t file_shared_page(vnode_t *vn, uint64_t page_index) {
     return page ? virt_to_phys(page) : 0;
 }
 
-static uint64_t file_read_page(vnode_t *vn, uint64_t page_index) {
-    uint64_t physical = file_shared_page(vn, page_index);
+static uint64_t file_read_page(vnode_t *vnode, uint64_t page_index) {
+    uint64_t physical = file_shared_page(vnode, page_index);
     return physical && pmm_page_reference(physical) ? physical : 0;
 }
 
 /* Boot modules stay in memory for the kernel's lifetime, so their pages are shared without a reference. */
-static uint64_t bigfile_read_page(vnode_t *vn, uint64_t page_index) {
-    const uint8_t *data = ((ramfs_node_t *)vn->private)->content.external_data;
-    if (((uint64_t)(uintptr_t)data & (RAMFS_PAGE_SIZE - 1)) || page_index >= (vn->size + RAMFS_PAGE_SIZE - 1) / RAMFS_PAGE_SIZE)
+static uint64_t bigfile_read_page(vnode_t *vnode, uint64_t page_index) {
+    const uint8_t *data = ((ramfs_node_t *)vnode->private)->content.external_data;
+    if (((uint64_t)(uintptr_t)data & (RAMFS_PAGE_SIZE - 1)) || page_index >= (vnode->size + RAMFS_PAGE_SIZE - 1) / RAMFS_PAGE_SIZE)
         return 0;
     return virt_to_phys((void *)(data + page_index * RAMFS_PAGE_SIZE));
 }

@@ -256,7 +256,8 @@ static vnode_ops_t event1_ops = { .read = event1_read, .write = null_write, .pol
  * get a writable view of the same physical memory.
  * ──────────────────────────────────────────────────────────────────── */
 
-#define SHM_NAME_MAX 64
+#define SHM_NAME_MAX  64
+#define SHM_PAGE_SIZE 4096
 
 typedef struct {
     char     name[SHM_NAME_MAX];
@@ -282,25 +283,23 @@ static vnode_ops_t shm_ops = {
 vnode_t *devfs_shm_create(const char *name, uint64_t size) {
     if (!name || !size || !g_shm_dir) return (void*)0;
 
-    shm_obj_t *obj = kmalloc(sizeof(shm_obj_t));
-    uint64_t n_pages = (size + 4095) / 4096;
-    void *phys = obj ? pmm_alloc_contiguous(n_pages) : (void*)0;
-    if (!phys) { kfree(obj); serial_puts("[SHM] OOM\n"); return (void*)0; }
+    shm_obj_t *object = kmalloc(sizeof(shm_obj_t));
+    uint64_t page_count = (size + SHM_PAGE_SIZE - 1) / SHM_PAGE_SIZE;
+    void *physical = object ? pmm_alloc_contiguous(page_count) : (void*)0;
+    if (!physical) { kfree(object); serial_puts("[SHM] out of memory\n"); return (void*)0; }
 
-    /* Zero via HHDM */
-    uint8_t *kva = (uint8_t *)phys_to_virt((uint64_t)phys);
-    for (uint64_t i = 0; i < n_pages * 4096; i++) kva[i] = 0;
+    uint8_t *bytes = (uint8_t *)phys_to_virt((uint64_t)physical);
+    for (uint64_t index = 0; index < page_count * SHM_PAGE_SIZE; index++) bytes[index] = 0;
+    object->phys_base = (uint64_t)physical;
+    object->size      = page_count * SHM_PAGE_SIZE;
 
-    obj->phys_base = (uint64_t)phys;
-    obj->size      = n_pages * 4096;
+    int length = 0;
+    while (length < SHM_NAME_MAX - 1 && name[length]) { object->name[length] = name[length]; length++; }
+    object->name[length] = '\0';
 
-    int j = 0;
-    while (j < SHM_NAME_MAX - 1 && name[j]) { obj->name[j] = name[j]; j++; }
-    obj->name[j] = '\0';
-
-    vnode_t *vn = ramfs_create_node(g_shm_dir, obj->name, VFS_TYPE_CHR, &shm_ops, obj);
-    if (!vn) { pmm_free_contiguous(phys, n_pages); kfree(obj); return (void*)0; }
-    return vn;
+    vnode_t *vnode = ramfs_create_node(g_shm_dir, object->name, VFS_TYPE_CHR, &shm_ops, object);
+    if (!vnode) { pmm_free_contiguous(physical, page_count); kfree(object); return (void*)0; }
+    return vnode;
 }
 
 /* ── Public init ─────────────────────────────────────────────────── */

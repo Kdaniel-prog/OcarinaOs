@@ -57,7 +57,7 @@ typedef struct unix_sock {
 
 /* Allocate (zeroed, unbound) / free an endpoint; NULL when memory is exhausted */
 unix_sock_t *unix_sock_alloc(void);
-void         unix_sock_free(unix_sock_t *s);
+void         unix_sock_free(unix_sock_t *socket);
 
 /* Find a listening socket by path (NULL if not found) */
 unix_sock_t *unix_sock_find(const char *path);
