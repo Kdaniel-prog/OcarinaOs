@@ -27,7 +27,7 @@ const START_PINNED = ["browser", "files", "terminal", "store", "games", "setting
 const START_RECOMMENDED = [
   { icon: "application-x-executable", name: "setup.exe", detail: "Recently added" },
   { icon: "text-x-generic", name: "Roadmap.md", detail: "11:58" },
-  { icon: "applications-games", name: "supertux2", detail: "Yesterday 21:40" },
+  { icon: "face-smile-big", name: "supertux2", detail: "Yesterday 21:40" },
   { icon: "image-x-generic", name: "wallpaper-aurora.png", detail: "Dec 9" },
 ];
 const WALLPAPER_WAVES = `
@@ -124,6 +124,9 @@ function showRoute() {
   document.body.dataset.route = route;
   document.querySelectorAll("[data-routes]").forEach((element) => {
     element.hidden = !listFromAttribute(element, "routes").includes(route);
+  });
+  document.querySelectorAll("[data-selected-on]").forEach((element) => {
+    element.classList.toggle("selected", listFromAttribute(element, "selectedOn").includes(route));
   });
 }
 
