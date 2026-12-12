@@ -21,7 +21,7 @@ static inline void poll_delay_microseconds(uint32_t microseconds) {
         poll_delay_microsecond();                                                    \
     (condition); })
 
-#define SLEEP_TICKS_FROM_MILLISECONDS(milliseconds) ((uint64_t)(milliseconds) * SYSTEM_TIMER_FREQUENCY_HZ / 1000 + 1)
+#define SLEEP_TICKS_FROM_MILLISECONDS(milliseconds) ((uint64_t)(milliseconds) * SYSTEM_TIMER_TICKS_PER_SECOND / 1000 + 1)
 
 /* Like POLL_UNTIL for slow device state changes that raise no interrupt: sleeps one tick between checks instead of spinning. */
 #define SLEEP_UNTIL(condition, timeout_milliseconds) ({                              \

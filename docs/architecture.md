@@ -46,6 +46,13 @@ Every correct Linux syscall or Wayland message unlocks thousands of existing pro
 | Bundle only freely redistributable software. Chrome and Steam are **downloaded from their vendors** on first boot by the package manager. | Licensing |
 
 ## Key subsystems
+### Scheduling, SMP and kernel locking
+Threads run on every CPU (per-CPU EEVDF run queues, idle stealing, reschedule and TLB shootdown IPIs). There is no
+periodic tick: each CPU's LAPIC timer is one-shot and programmed for the next timer event or slice end. Kernel code
+runs under one sleeping kernel lock, dropped on every return to user mode; interrupt handlers use spinlocks only.
+**Lock order** (outer to inner): kernel lock → driver/subsystem spinlocks → wait queue lock → run queue locks (pairs by
+address) → timer queue lock → leaf locks. Details, complexity and limits: [scheduler.md](scheduler.md).
+
 ### Ocarina Game Layer (our "Proton")
 Wine runs Windows programs natively. It is not an emulator and not a virtual machine: it translates Win32 calls into
 POSIX/Linux calls. Valve's Proton = Wine + DXVK (D3D9/10/11 → Vulkan) + VKD3D-Proton (D3D12 → Vulkan).
@@ -56,7 +63,7 @@ Once Steam for Linux runs, Steam brings its own Proton for Steam games automatic
 NIC drivers (`hal/net/`) register with the network interface layer (`kernel/net/core/network_interface`); the stack
 (ARP, IPv4, DHCP, TCP, `AF_INET` stream sockets) sends and receives only through it and binds to the first interface
 with link up. Details and the driver list: [drivers/network.md](drivers/network.md).
-Polling runs in `kernel_services_thread` (`kernel/core/main.c`), a normal round-robin thread. It used to run in the idle
+Polling runs in `kernel_services_thread` (`kernel/core/main.c`), a normal kernel thread that sleeps 10 ms between rounds. It used to run in the idle
 context and starved whenever a userspace client was busy. Phase H1 added MSI interrupts and wait queues
 ([drivers/platform.md](drivers/platform.md)). Phase H4 moves the network polling onto them.
 Still needed: per-interface IPv4 configuration + routing table, UDP sockets (for a userspace DNS resolver),

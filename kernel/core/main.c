@@ -10,9 +10,10 @@
 #include "cpu/idt.h"
 #include "cpu/local_apic.h"
 #include "cpu/smp.h"
+#include "cpu/cpu.h"
+#include "cpu/tlb.h"
 #include "platform/io_apic.h"
 #include "platform/system_timer.h"
-#include "cpu/gdt.h"
 #include "input/kbd.h"
 #include "input/mouse.h"
 #include "usb/usb.h"
@@ -160,17 +161,8 @@ void kmain(void) {
 
     pmm_init(limine_memmap_request.response, limine_hhdm_request.response->offset);
     vmm_init(limine_hhdm_request.response->offset);
-    gdt_initialize_cpu(0);
+    cpu_initialize_current(0);
     idt_initialize();
-
-    /* ── Enable SSE/SSE2 for userspace (CR4.OSFXSR + CR4.OSXMMEXCPT) ── */
-    __asm__ volatile(
-        "mov %%cr4, %%rax\n"
-        "or  $(1 << 9),  %%rax\n"   /* OSFXSR  — FXSAVE/FXRSTOR + SSE  */
-        "or  $(1 << 10), %%rax\n"   /* OSXMMEXCPT — SSE #XM exceptions  */
-        "mov %%rax, %%cr4\n"
-        ::: "rax"
-    );
     heap_init();
 
     /* ── Interrupt controllers and system tick (ACPI MADT → LAPIC + IOAPIC) ── */
@@ -179,7 +171,10 @@ void kmain(void) {
     local_apic_initialize_bootstrap(acpi_platform()->local_apic_physical_address);
     io_apic_initialize();
     system_timer_initialize();
-    smp_initialize();
+    tlb_initialize();
+    sched_init();
+    smp_initialize(sched_idle);
+    sched_self_test();
 
     /* ── Framebuffer — use whatever QEMU/Limine negotiated ─────────── */
     if (limine_fb_request.response &&
@@ -204,7 +199,6 @@ void kmain(void) {
     mouse_irq_enable();
     boot_splash_step(22, "Mouse controller...");
 
-    sched_init();
     boot_splash_step(28, "Process scheduler...");
 
     /* ── Syscall dispatch ───────────────────────────────────────────── */

@@ -1,98 +1,70 @@
+/* kernel/linux/time.c — clock and sleep syscalls on the nanosecond system clock (see docs/scheduler.md). */
 #include "task.h"
-#include "cpu/port_io.h"
+#include "../../kernel/sched/sched.h"
+#include "platform/system_timer.h"
 #include <stddef.h>
 
-/* Monotonic time comes from the 100 Hz PIT tick, wall-clock time from the CMOS RTC read at boot. */
+#define NANOSECONDS_PER_SECOND      1000000000ULL
+#define NANOSECONDS_PER_MICROSECOND 1000ULL
+#define HIGH_RESOLUTION_NANOSECONDS 1
+#define CLOCK_PROCESS_CPUTIME_ID    2
+#define CLOCK_THREAD_CPUTIME_ID     3
+#define CLOCK_MONOTONIC_COARSE      6
 
-extern volatile uint64_t tick_count;
+uint64_t linux_monotonic_nanoseconds(void) { return system_timer_nanoseconds(); }
 
-#define TICKS_PER_SECOND        100ULL
-#define NANOSECONDS_PER_SECOND  1000000000ULL
-#define NANOSECONDS_PER_TICK    (NANOSECONDS_PER_SECOND / TICKS_PER_SECOND)
-#define MICROSECONDS_PER_SECOND 1000000ULL
-#define CMOS_ADDRESS_PORT 0x70
-#define CMOS_DATA_PORT    0x71
-#define CMOS_SECONDS      0x00
-#define CMOS_MINUTES      0x02
-#define CMOS_HOURS        0x04
-#define CMOS_DAY          0x07
-#define CMOS_MONTH        0x08
-#define CMOS_YEAR         0x09
-#define CMOS_STATUS_A     0x0A
-#define CMOS_STATUS_B     0x0B
-#define CMOS_UPDATE_IN_PROGRESS 0x80
-#define CMOS_BINARY_MODE  0x04
-#define CMOS_24_HOUR_MODE 0x02
-#define CMOS_PM_BIT       0x80
-#define CMOS_UPDATE_WAIT_LIMIT 100000
-#define SECONDS_PER_DAY   86400
-
-static int64_t boot_epoch_seconds;
-
-static uint8_t cmos_read(uint8_t index) {
-    port_write8(CMOS_ADDRESS_PORT, index);
-    return port_read8(CMOS_DATA_PORT);
+static int64_t realtime_nanoseconds(void) {
+    return system_timer_realtime_offset() + (int64_t)system_timer_nanoseconds();
 }
 
-static uint32_t from_bcd(uint8_t value) { return (value & 0x0F) + (value >> 4) * 10; }
+int64_t linux_realtime_seconds(void) { return realtime_nanoseconds() / (int64_t)NANOSECONDS_PER_SECOND; }
 
-/* Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's days_from_civil). */
-static int64_t days_from_civil(int64_t year, uint32_t month, uint32_t day) {
-    year -= month <= 2;
-    int64_t era = (year >= 0 ? year : year - 399) / 400;
-    uint32_t year_of_era = (uint32_t)(year - era * 400);
-    uint32_t day_of_year = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
-    uint32_t day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    return era * 146097 + (int64_t)day_of_era - 719468;
+static uint64_t timespec_to_nanoseconds(const struct timespec *time) {
+    if (time->tv_sec < 0) return 0;
+    return (uint64_t)time->tv_sec * NANOSECONDS_PER_SECOND + (uint64_t)time->tv_nsec;
 }
 
-void linux_time_initialize(void) {
-    for (int attempt = 0; attempt < CMOS_UPDATE_WAIT_LIMIT && (cmos_read(CMOS_STATUS_A) & CMOS_UPDATE_IN_PROGRESS); attempt++) { }
-    uint8_t status = cmos_read(CMOS_STATUS_B);
-    uint8_t raw_hours = cmos_read(CMOS_HOURS);
-    uint32_t seconds = cmos_read(CMOS_SECONDS), minutes = cmos_read(CMOS_MINUTES);
-    uint32_t day = cmos_read(CMOS_DAY), month = cmos_read(CMOS_MONTH), year = cmos_read(CMOS_YEAR);
-    int pm = raw_hours & CMOS_PM_BIT;
-    uint32_t hours = raw_hours & (uint8_t)~CMOS_PM_BIT;
-    if (!(status & CMOS_BINARY_MODE)) {
-        seconds = from_bcd((uint8_t)seconds); minutes = from_bcd((uint8_t)minutes); hours = from_bcd((uint8_t)hours);
-        day = from_bcd((uint8_t)day); month = from_bcd((uint8_t)month); year = from_bcd((uint8_t)year);
-    }
-    if (!(status & CMOS_24_HOUR_MODE)) hours = (hours % 12) + (pm ? 12 : 0);
-    int64_t days = days_from_civil(2000 + (int64_t)year, month, day);
-    boot_epoch_seconds = days * SECONDS_PER_DAY + hours * 3600 + minutes * 60 + seconds
-                         - (int64_t)(tick_count / TICKS_PER_SECOND);
+static void nanoseconds_to_timespec(uint64_t nanoseconds, struct timespec *destination) {
+    destination->tv_sec  = (int64_t)(nanoseconds / NANOSECONDS_PER_SECOND);
+    destination->tv_nsec = (int64_t)(nanoseconds % NANOSECONDS_PER_SECOND);
 }
 
-uint64_t linux_monotonic_nanoseconds(void) { return tick_count * NANOSECONDS_PER_TICK; }
-int64_t  linux_realtime_seconds(void)      { return boot_epoch_seconds + (int64_t)(tick_count / TICKS_PER_SECOND); }
+static uint64_t ticks_rounded_up(uint64_t nanoseconds) {
+    return (nanoseconds + SYSTEM_TIMER_NANOSECONDS_PER_TICK - 1) / SYSTEM_TIMER_NANOSECONDS_PER_TICK;
+}
 
 uint64_t linux_timespec_to_ticks(const struct timespec *duration) {
-    if (duration->tv_sec < 0) return 0;
-    uint64_t nanoseconds = (uint64_t)duration->tv_nsec;
-    return (uint64_t)duration->tv_sec * TICKS_PER_SECOND + (nanoseconds + NANOSECONDS_PER_TICK - 1) / NANOSECONDS_PER_TICK;
+    return ticks_rounded_up(timespec_to_nanoseconds(duration));
 }
 
-/* tick_count deadline; an already expired time gives the current tick so sleeps time out at once. */
+/* Monotonic deadline in nanoseconds; an absolute CLOCK_REALTIME time is moved onto the monotonic clock. */
+static uint64_t deadline_nanoseconds(const struct timespec *time, int clock, int absolute) {
+    if (!absolute) return system_timer_nanoseconds() + timespec_to_nanoseconds(time);
+    int64_t deadline = (int64_t)timespec_to_nanoseconds(time);
+    if (clock == CLOCK_REALTIME) deadline -= system_timer_realtime_offset();
+    return deadline > 0 ? (uint64_t)deadline : 1;
+}
+
+/* tick_count deadline for the tick-based waits (futex, poll, timerfd); an expired time times out at once. */
 uint64_t linux_deadline_from_timespec(const struct timespec *time, int clock, int absolute) {
-    uint64_t now = tick_count;
-    uint64_t deadline;
-    if (!absolute) {
-        deadline = now + linux_timespec_to_ticks(time);
-    } else {
-        struct timespec monotonic = *time;
-        if (clock == CLOCK_REALTIME) monotonic.tv_sec -= boot_epoch_seconds;
-        deadline = linux_timespec_to_ticks(&monotonic);
-        if (deadline < now) deadline = now;
-    }
+    uint64_t deadline = ticks_rounded_up(deadline_nanoseconds(time, clock, absolute));
     return deadline ? deadline : 1;
 }
 
+static uint64_t process_runtime(const process_t *process) {
+    uint64_t runtime = 0;
+    for (const thread_t *thread = process->threads; thread; thread = thread->process_next) runtime += sched_thread_runtime(thread);
+    return runtime;
+}
+
 static void fill_timespec(struct timespec *destination, int clock) {
-    uint64_t nanoseconds = linux_monotonic_nanoseconds();
-    destination->tv_sec  = (int64_t)(nanoseconds / NANOSECONDS_PER_SECOND);
-    destination->tv_nsec = (int64_t)(nanoseconds % NANOSECONDS_PER_SECOND);
-    if (clock == CLOCK_REALTIME || clock == CLOCK_REALTIME_COARSE) destination->tv_sec += boot_epoch_seconds;
+    switch (clock) {
+    case CLOCK_REALTIME:
+    case CLOCK_REALTIME_COARSE:   nanoseconds_to_timespec((uint64_t)realtime_nanoseconds(), destination); return;
+    case CLOCK_PROCESS_CPUTIME_ID: nanoseconds_to_timespec(process_runtime(sched_current()->process), destination); return;
+    case CLOCK_THREAD_CPUTIME_ID:  nanoseconds_to_timespec(sched_thread_runtime(sched_current()), destination); return;
+    default:                       nanoseconds_to_timespec(system_timer_nanoseconds(), destination); return;
+    }
 }
 
 static int clock_valid(uint64_t clock) { return clock <= CLOCK_BOOTTIME; }
@@ -108,20 +80,19 @@ static int64_t sys_clock_getres(uint64_t clock, uint64_t resolution_address) {
     if (!clock_valid(clock)) return -EINVAL;
     if (!resolution_address) return 0;
     if (!user_range_valid(resolution_address, sizeof(struct timespec))) return -EFAULT;
-    struct timespec *resolution = (struct timespec *)resolution_address;
-    resolution->tv_sec = 0;
-    resolution->tv_nsec = (int64_t)NANOSECONDS_PER_TICK;
+    int coarse = clock == CLOCK_REALTIME_COARSE || clock == CLOCK_MONOTONIC_COARSE;
+    nanoseconds_to_timespec(coarse ? SYSTEM_TIMER_NANOSECONDS_PER_TICK : HIGH_RESOLUTION_NANOSECONDS,
+                            (struct timespec *)resolution_address);
     return 0;
 }
 
 static int64_t sys_gettimeofday(uint64_t time_address) {
     if (!time_address) return 0;
     if (!user_range_valid(time_address, sizeof(struct timeval))) return -EFAULT;
-    struct timespec now;
-    fill_timespec(&now, CLOCK_REALTIME);
+    uint64_t now = (uint64_t)realtime_nanoseconds();
     struct timeval *destination = (struct timeval *)time_address;
-    destination->tv_sec  = now.tv_sec;
-    destination->tv_usec = now.tv_nsec / (int64_t)(NANOSECONDS_PER_SECOND / MICROSECONDS_PER_SECOND);
+    destination->tv_sec  = (int64_t)(now / NANOSECONDS_PER_SECOND);
+    destination->tv_usec = (int64_t)(now % NANOSECONDS_PER_SECOND / NANOSECONDS_PER_MICROSECOND);
     return 0;
 }
 
@@ -136,17 +107,14 @@ static int64_t sys_time(uint64_t time_address) {
 
 static int64_t sleep_until(uint64_t deadline, uint64_t remaining_address) {
     for (;;) {
-        int result = linux_sleep(deadline);
+        int result = linux_sleep_until(deadline);
         if (result == WAIT_TIMED_OUT) return 0;
-        if (result == WAIT_INTERRUPTED) {
-            if (remaining_address && user_range_valid(remaining_address, sizeof(struct timespec))) {
-                struct timespec *remaining = (struct timespec *)remaining_address;
-                uint64_t left = deadline > tick_count ? (deadline - tick_count) * NANOSECONDS_PER_TICK : 0;
-                remaining->tv_sec  = (int64_t)(left / NANOSECONDS_PER_SECOND);
-                remaining->tv_nsec = (int64_t)(left % NANOSECONDS_PER_SECOND);
-            }
-            return -EINTR;
+        if (result != WAIT_INTERRUPTED) continue;
+        if (remaining_address && user_range_valid(remaining_address, sizeof(struct timespec))) {
+            uint64_t now = system_timer_nanoseconds();
+            nanoseconds_to_timespec(deadline > now ? deadline - now : 0, (struct timespec *)remaining_address);
         }
+        return -EINTR;
     }
 }
 
@@ -158,7 +126,7 @@ static int64_t sys_nanosleep(uint64_t request_address, uint64_t remaining_addres
     if (!user_range_valid(request_address, sizeof(struct timespec))) return -EFAULT;
     const struct timespec *request = (const struct timespec *)request_address;
     if (!timespec_valid(request)) return -EINVAL;
-    return sleep_until(linux_deadline_from_timespec(request, CLOCK_MONOTONIC, 0), remaining_address);
+    return sleep_until(deadline_nanoseconds(request, CLOCK_MONOTONIC, 0), remaining_address);
 }
 
 static int64_t sys_clock_nanosleep(uint64_t clock, uint64_t flags, uint64_t request_address, uint64_t remaining_address) {
@@ -167,7 +135,7 @@ static int64_t sys_clock_nanosleep(uint64_t clock, uint64_t flags, uint64_t requ
     const struct timespec *request = (const struct timespec *)request_address;
     if (!timespec_valid(request)) return -EINVAL;
     int absolute = (flags & TIMER_ABSTIME) != 0;
-    return sleep_until(linux_deadline_from_timespec(request, (int)clock, absolute), absolute ? 0 : remaining_address);
+    return sleep_until(deadline_nanoseconds(request, (int)clock, absolute), absolute ? 0 : remaining_address);
 }
 
 void linux_register_time_syscalls(syscall_fn_t *table) {

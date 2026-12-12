@@ -1,10 +1,25 @@
-/* hal/platform/system_timer.h — the 100 Hz system tick: PIT for calibration, then the LAPIC timer (see docs/drivers/platform.md). */
+/* hal/platform/system_timer.h — monotonic clock (invariant TSC or HPET), wall-clock offset and per-CPU one-shot timer (see docs/scheduler.md). */
 #pragma once
 #include <stdint.h>
 
-#define SYSTEM_TIMER_FREQUENCY_HZ 100
+#define SYSTEM_TIMER_NANOSECONDS_PER_TICK 10000000ULL   /* tick_count unit: 10 ms */
+#define SYSTEM_TIMER_TICKS_PER_SECOND     (1000000000ULL / SYSTEM_TIMER_NANOSECONDS_PER_TICK)
 
+/* Monotonic time in SYSTEM_TIMER_NANOSECONDS_PER_TICK units, kept for code that waits on ticks; see docs/scheduler.md. */
 extern volatile uint64_t tick_count;
 
-/* Needs the IOAPIC and the bootstrap LAPIC; briefly enables interrupts to calibrate. */
+/* Calibrate the TSC and the LAPIC timer against the HPET (or the PIT), pick the clock source, read the CMOS clock.
+   Needs the IOAPIC and the bootstrap LAPIC; briefly enables interrupts. */
 void system_timer_initialize(void);
+/* Put the calling application processor's LAPIC timer into the one-shot mode chosen at boot. */
+void system_timer_initialize_application_processor(void);
+
+uint64_t system_timer_nanoseconds(void);             /* monotonic, starts near 0 at boot */
+int64_t  system_timer_realtime_offset(void);         /* Unix time in nanoseconds at monotonic 0 */
+void     system_timer_update_ticks(uint64_t now);    /* advance tick_count to now */
+
+/* Fire the calling CPU's timer interrupt at deadline (monotonic nanoseconds); 0 disarms it. */
+void system_timer_set_event(uint64_t deadline);
+
+/* Re-base the clock on the current counter values so monotonic time continues (boot, and resume after suspend). */
+void system_timer_resynchronize(void);

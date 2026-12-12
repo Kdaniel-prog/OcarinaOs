@@ -2,6 +2,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "../../kernel/mm/vmm.h"
+#include "balanced_tree.h"
+#include "timer.h"
 
 // ── Personality ───────────────────────────────────────────────────────────────
 
@@ -11,13 +13,6 @@ typedef enum {
     PERSONALITY_WINDOWS = 2, // PE  / NT   ABI
     PERSONALITY_MACOS   = 3, // Mach-O / Mach+BSD ABI
 } personality_t;
-
-// ── Thread context (callee-saved + RSP) ──────────────────────────────────────
-
-typedef struct {
-    uint64_t rbx, rbp, r12, r13, r14, r15;
-    uint64_t rsp;   // stack pointer at last context switch
-} thread_ctx_t;
 
 // ── Thread state ──────────────────────────────────────────────────────────────
 
@@ -37,22 +32,40 @@ struct linux_thread;
 
 typedef struct thread {
     uint64_t        tid;
-    thread_state_t  state;
-    thread_ctx_t    ctx;
+    volatile thread_state_t state;
+    uint64_t        saved_stack_pointer; // context_switch keeps RFLAGS and callee-saved registers below it
     uint8_t        *kernel_stack;    // points to TOP of the kernel stack
     uint8_t        *fpu_state;       // 512-byte FXSAVE area at the bottom of the kernel stack
     uint64_t        fs_base;         // user FS base (TLS), loaded on every switch
-    uint64_t        wake_tick;       // tick_count deadline of a timed sched_block_current(), 0 = none
     struct process *process;
-    struct thread  *next;            // scheduler run-queue link
     struct thread  *wait_next;       // wait-queue link while THREAD_BLOCKED
     struct thread  *process_next;    // next thread of the same process
-    struct thread  *sleep_next;      // timed-sleep list link (sched.c)
+    struct thread  *identifier_next; // thread-ID hash chain (process.c)
     struct linux_thread *linux_thread; // Linux personality state, NULL for other personalities
 
     // Initial user-space entry point – used once on first dispatch, then zeroed.
     uint64_t        user_rip;
     uint64_t        user_rsp;
+
+    // Scheduling state, see docs/scheduler.md (owned by kernel/sched/sched.c).
+    volatile uint32_t cpu;                // run queue the thread belongs to
+    volatile uint32_t on_cpu;             // running or still being switched away from
+    volatile uint32_t wakeup_pending;     // a wake-up arrived; the next block returns at once
+    uint32_t        queued;               // in a run queue's ready tree
+    uint32_t        migrate_after_switch; // runnable but not allowed on the CPU it ran on
+    int32_t         nice;
+    uint32_t        weight;
+    uint64_t        affinity_mask;        // bit n = may run on CPU n
+    int64_t         vruntime;             // virtual runtime (nanoseconds scaled by NICE_0_WEIGHT / weight)
+    int64_t         virtual_deadline;
+    int64_t         subtree_minimum_vruntime;
+    int64_t         lag;                  // saved when the thread leaves a run queue
+    uint64_t        execution_start;      // monotonic time the current run started
+    uint64_t        runtime_nanoseconds;  // total CPU time
+    balanced_tree_node_t run_queue_node;
+    timer_event_t   sleep_timer;          // deadline of sched_block_current
+    uint32_t        kernel_lock_depth;
+    struct thread  *kernel_lock_next;
 } thread_t;
 
 // ── Process Control Block ─────────────────────────────────────────────────────
@@ -65,6 +78,7 @@ typedef struct process {
     pagemap_t      *pagemap;
     thread_t       *threads;         // thread list (linked by process_next)
     struct process *next;
+    struct process *identifier_next; // process-ID hash chain (process.c)
     uint64_t        capabilities;    // granted capability bitmask (cap_t)
 
     union {
@@ -84,6 +98,10 @@ typedef struct process {
 // ── API ───────────────────────────────────────────────────────────────────────
 
 process_t *process_create(personality_t personality);
+void       process_destroy(process_t *process);  // frees the PCB (not the pagemap); its threads are already gone
 thread_t  *thread_create(process_t *proc, void (*entry)(void));
 void       thread_destroy(thread_t *thread);   // frees the TCB and kernel stack of a dead thread
 void       thread_exit(void);
+/* Hashed lookups, O(1) on average; the caller checks state and personality. */
+process_t *process_find_by_id(uint64_t pid);
+thread_t  *thread_find_by_id(uint64_t tid);

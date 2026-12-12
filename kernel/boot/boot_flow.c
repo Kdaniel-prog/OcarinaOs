@@ -16,9 +16,9 @@
 #include "assets/images/logo_data.h"
 #include "assets/images/title_text.h"
 #include "sched/sched.h"
+#include "platform/system_timer.h"
 #include <stdint.h>
 
-extern volatile uint64_t tick_count;
 
 static void (*g_post_splash_cb)(void) = (void*)0;
 void boot_flow_set_post_splash(void (*cb)(void)) { g_post_splash_cb = cb; }
@@ -264,7 +264,7 @@ static void bios_wait_countdown(int secs) {
             uint8_t sc=pf_inb(0x60);
             if (sc==0x3C||sc==0x53) firmware_enter_setup();
         }
-        sched_sleep_until(tick_count + 1);
+        sched_block_current(system_timer_nanoseconds() + SYSTEM_TIMER_NANOSECONDS_PER_TICK);
     }
 
     gfx_cursor_show();
@@ -290,6 +290,4 @@ void boot_flow_run(void) {
     serial_puts("[boot] Splash done. Launching compositor and setup wizard.\n");
 
     if (g_post_splash_cb) g_post_splash_cb();
-
-    thread_exit();
 }

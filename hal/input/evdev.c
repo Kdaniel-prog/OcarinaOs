@@ -18,7 +18,8 @@
 #define EVDEV_KEY_BYTES        96      /* KEY_MAX 0x2FF */
 #define EVDEV_VERSION          0x010001
 #define SYN_DROPPED            3
-#define MICROSECONDS_PER_TICK  (1000000 / SYSTEM_TIMER_FREQUENCY_HZ)
+#define NANOSECONDS_PER_SECOND      1000000000ull
+#define NANOSECONDS_PER_MICROSECOND 1000ull
 
 #define EVDEV_IOCTL_TYPE       'E'
 #define EVDEV_GET_VERSION      0x01
@@ -145,9 +146,9 @@ static void ring_push(evdev_device_t *device, uint16_t type, uint16_t code, int3
         value = 0;
         next = (device->ring_tail + 1) % EVDEV_RING_EVENTS;
     }
-    uint64_t now = tick_count;
+    uint64_t now = system_timer_nanoseconds();
     device->ring[device->ring_tail] = (input_event_t){
-        now / SYSTEM_TIMER_FREQUENCY_HZ, (now % SYSTEM_TIMER_FREQUENCY_HZ) * MICROSECONDS_PER_TICK, type, code, value };
+        now / NANOSECONDS_PER_SECOND, (now % NANOSECONDS_PER_SECOND) / NANOSECONDS_PER_MICROSECOND, type, code, value };
     device->ring_tail = next;
 }
 

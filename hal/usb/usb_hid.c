@@ -29,7 +29,6 @@
 #define SCANCODE_EXTENDED_PREFIX   0xE0
 #define SCANCODE_RELEASE_BIT       0x80
 #define TABLE_EXTENDED             0x80   /* table flag: the key needs the 0xE0 prefix */
-#define RFLAGS_INTERRUPT_ENABLE    (1ull << 9)
 
 typedef struct {
     usb_device_t *device;
@@ -76,23 +75,11 @@ static const uint8_t modifier_to_scancode[8] = {
     0x1D, 0x2A, 0x38, TABLE_EXTENDED | 0x5B, TABLE_EXTENDED | 0x1D, 0x36, TABLE_EXTENDED | 0x38, TABLE_EXTENDED | 0x5C,
 };
 
-/* The PS/2 IRQ handlers share the input path, so USB input runs with interrupts off. */
-static uint64_t interrupts_save_and_disable(void) {
-    uint64_t flags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
-    return flags;
-}
-
-static void interrupts_restore(uint64_t flags) {
-    if (flags & RFLAGS_INTERRUPT_ENABLE) __asm__ volatile("sti" ::: "memory");
-}
-
+/* keyboard_process_scancode and mouse_process_motion lock against the PS/2 interrupt handlers themselves. */
 static void key_event(uint8_t table_entry, int pressed) {
     if (!table_entry) return;
-    uint64_t flags = interrupts_save_and_disable();
     if (table_entry & TABLE_EXTENDED) keyboard_process_scancode(SCANCODE_EXTENDED_PREFIX);
     keyboard_process_scancode((uint8_t)((table_entry & ~TABLE_EXTENDED) | (pressed ? 0 : SCANCODE_RELEASE_BIT)));
-    interrupts_restore(flags);
 }
 
 static uint8_t usage_lookup(uint8_t usage) {
@@ -122,9 +109,7 @@ static void keyboard_report_process(usb_hid_device_t *hid, const uint8_t *report
 }
 
 static void mouse_report_process(const uint8_t *report) {
-    uint64_t flags = interrupts_save_and_disable();
     mouse_process_motion((int8_t)report[1], (int8_t)report[2], report[0]);
-    interrupts_restore(flags);
 }
 
 static void evdev_sink(void *context, uint16_t type, uint16_t code, int32_t value) {

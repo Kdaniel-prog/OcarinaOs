@@ -23,3 +23,6 @@
 
 # Linux sources fetched at build time for the driver compatibility layer (never committed)
 /third_party/linux/
+
+# Temporary files (kept on B:, not on the system drive)
+/.tmp/

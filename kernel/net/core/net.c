@@ -8,7 +8,7 @@
 #include "../../kernel/core/kernel_services.h"
 #include <stdint.h>
 
-#define TICKS_PER_SECOND            SYSTEM_TIMER_FREQUENCY_HZ
+#define TICKS_PER_SECOND            SYSTEM_TIMER_TICKS_PER_SECOND
 #define DHCP_RETRY_TICKS            (5 * TICKS_PER_SECOND)
 #define BIND_RETRY_TICKS            TICKS_PER_SECOND
 #define LINK_SELF_TEST_RETRY_TICKS  TICKS_PER_SECOND

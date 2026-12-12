@@ -125,7 +125,6 @@ uint64_t         linux_monotonic_nanoseconds(void);
 int64_t          linux_realtime_seconds(void);
 uint64_t         linux_timespec_to_ticks(const struct timespec *duration);
 uint64_t         linux_deadline_from_timespec(const struct timespec *time, int clock, int absolute);
-void             linux_time_initialize(void);
 
 /* Syscall registration, one function per topic file */
 void linux_register_file_syscalls(syscall_fn_t *table);
@@ -138,6 +137,7 @@ void linux_register_poll_syscalls(syscall_fn_t *table);
 void linux_register_socket_syscalls(syscall_fn_t *table);
 void linux_register_event_syscalls(syscall_fn_t *table);
 void linux_register_system_syscalls(syscall_fn_t *table);
+void linux_register_scheduler_syscalls(syscall_fn_t *table);
 
 /* User memory helpers: user pointers are dereferenced directly, faults are resolved by the page-fault hook. */
 int  user_range_valid(uint64_t address, uint64_t length);

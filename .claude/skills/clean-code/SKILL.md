@@ -63,3 +63,4 @@ Prefix public functions with their subsystem's full name: `virtual_filesystem_op
 4. Delete garbage: temp files, logs, screenshots, test images, scratch scripts and stale worktrees.
    `git status` must show only intended changes.
 5. Mark ticket status in `docs/backlog.md`: check every ticket (wave tables and audit sections) against your work and mark the ones you touched `✅ Done <date> (<branch>)` or `🟡 Partly done <date> (<branch>): <what remains>`.
+6. Update `CREDITS.md` when third-party code, data, fonts, icons, voices or binaries come in or leave (author, license, required attribution).
