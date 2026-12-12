@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en" class="text-size-large">
+<head>
+<meta charset="utf-8">
+<title>OcarinaOs desktop at Large text size</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=block" rel="stylesheet">
+<link href="mockups.css" rel="stylesheet">
+</head>
+<body data-default-route="left-start">
+<div class="wallpaper"></div>
+<div class="desktop-icons"></div>
+
+<div class="window terminal inactive" style="left:812px;top:56px;width:680px;height:340px">
+  <div class="titlebar">
+    <img class="icon" src="icons/utilities-terminal.svg" alt=""> Terminal — bash
+    <div class="window-controls"><span>—</span><span>☐</span><span>✕</span></div>
+  </div>
+  <div class="terminal-body">
+    <div><span class="prompt-user">user@ocarina</span>:<span class="prompt-path">~/Games</span>$ ./supertux2</div>
+    <div><span class="tag-linux">[linux]</span> ELF64 · glibc 2.39 · Vulkan (Mesa venus)</div>
+    <div><span class="prompt-user">user@ocarina</span>:<span class="prompt-path">~/Games</span>$ ./setup.exe</div>
+    <div><span class="tag-windows">[windows]</span> PE64 · Ocarina Game Layer · DXVK 2.5</div>
+    <div><span class="prompt-user">user@ocarina</span>:<span class="prompt-path">~/Games</span>$ <span class="cursor"></span></div>
+  </div>
+</div>
+
+<div class="start-menu left" data-routes="left-start"></div>
+
+<div class="search-flyout" data-routes="search">
+  <div class="start-search"><img class="icon" src="icons/system-search.svg" alt="">steam<span class="cursor" style="height:20px;margin-left:-6px"></span></div>
+  <div class="search-filters"><span class="selected">All</span><span>Apps</span><span>Documents</span><span>Settings</span><span>Folders</span><span>Web</span></div>
+  <div class="search-results">
+    <div class="result-list">
+      <div class="result-section-title">Top result</div>
+      <div class="result top"><img class="icon" src="icons/applications-games.svg" alt=""><span><b>Steam</b><small>App · Valve Corporation</small></span><span class="personality windows" style="margin-left:auto">Windows</span></div>
+      <div class="result-section-title">Apps</div>
+      <div class="result"><img class="icon" src="icons/video-display.svg" alt="">Steam Link<span class="personality linux" style="margin-left:auto">Linux</span></div>
+      <div class="result-section-title">Files</div>
+      <div class="result"><img class="icon" src="icons/application-x-executable.svg" alt="">SteamSetup.exe<small>Downloads · 2.3 MB</small></div>
+      <div class="result"><img class="icon" src="icons/text-x-generic.svg" alt="">steam_install.log<small>Documents › Logs</small></div>
+      <div class="result-section-title">Settings</div>
+      <div class="result"><img class="icon" src="icons/applications-system.svg" alt="">Startup apps: Steam<small>Apps</small></div>
+      <div class="result"><img class="icon" src="icons/system-lock-screen.svg" alt="">Permissions for Steam<small>Privacy &amp; permissions</small></div>
+      <div class="result-section-title">Search the web</div>
+      <div class="result"><img class="icon" src="icons/applications-internet.svg" alt="">steam<small>See web results ›</small></div>
+      <div class="result"><img class="icon" src="icons/applications-internet.svg" alt="">steam deck games list<small>›</small></div>
+    </div>
+    <div class="result-preview">
+      <img class="icon" src="icons/applications-games.svg" alt="">
+      <h2>Steam</h2>
+      <p>App · Valve Corporation</p>
+      <span class="personality windows">Windows · Ocarina Game Layer</span>
+      <hr>
+      <div class="button accent" style="width:100%;margin-bottom:8px">Open</div>
+      <div class="preview-action"><img class="icon" src="icons/bookmark-new-24px.svg" alt="">Pin to Start</div>
+      <div class="preview-action"><img class="icon" src="icons/bookmark-new-24px.svg" alt="">Pin to taskbar</div>
+      <div class="preview-action"><img class="icon" src="icons/folder.svg" alt="">Open file location</div>
+      <div class="preview-action"><img class="icon" src="icons/system-lock-screen.svg" alt="">App permissions</div>
+      <div class="preview-action"><img class="icon" src="icons/edit-delete.svg" alt="">Uninstall</div>
+    </div>
+  </div>
+</div>
+
+<div class="taskbar" data-routes="left-start" data-alignment="left" data-start-pressed data-running="browser terminal"></div>
+<div class="taskbar" data-routes="search" data-search="focused" data-running="browser terminal"></div>
+<script src="shell.js"></script>
+</body>
+</html>

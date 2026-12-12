@@ -226,8 +226,8 @@ img.icon { display: block; flex: none; }
 .start-footer { margin-top: auto; height: 64px; display: flex; align-items: center; padding: 0 48px; background: rgba(0,0,0,0.18); border-top: 1px solid var(--stroke-subtle); }
 .avatar { width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #4cc2ff, #8c52ff); display: flex; align-items: center; justify-content: center; font-weight: 600; margin-right: 12px; flex: none; }
 .power { margin-left: auto; width: 38px; height: 38px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control); }
-.power .icon { width: 18px; height: 18px; }
-.text-size-large .start-menu { width: 640px; height: 700px; }
+.power .icon { width: 24px; height: 24px; }
+.text-size-large .start-menu { width: 640px; height: 652px; }
 .text-size-large .start-section { padding: 16px 36px 0; }
 .text-size-large .start-search { margin: 22px 28px 4px; font-size: 14px; color: var(--text-secondary); }
 .text-size-large .app-tile { height: 86px; font-size: 13px; gap: 6px; }

@@ -17,6 +17,7 @@ Every icon in this folder is a ready-made CC0 / public-domain icon, copied uncha
 | `audio-volume-muted.svg` | [Tango icon theme 0.8.90 `scalable/status/audio-volume-muted.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `audio-x-generic.svg` | [Tango icon theme 0.8.90 `scalable/mimetypes/audio-x-generic.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `battery.svg` | [Tango icon theme 0.8.90 `scalable/devices/battery.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
+| `bookmark-new-24px.svg` | [cc0-fluent-icons `24x24/bookmark-new-24px.svg`](https://github.com/luisrguerra/cc0-fluent-icons/blob/main/24x24/bookmark-new-24px.svg) | Luis Guerra | CC0-1.0 |
 | `camera-photo.svg` | [Tango icon theme 0.8.90 `scalable/devices/camera-photo.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `camera-video.svg` | [Tango icon theme 0.8.90 `scalable/devices/camera-video.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `computer.svg` | [Tango icon theme 0.8.90 `scalable/devices/computer.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
