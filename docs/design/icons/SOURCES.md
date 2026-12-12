@@ -69,7 +69,6 @@ Every icon in this folder is a ready-made CC0 / public-domain icon, copied uncha
 | `system-shutdown.svg` | [Tango icon theme 0.8.90 `scalable/actions/system-shutdown.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `system-software-update.svg` | [Tango icon theme 0.8.90 `scalable/apps/system-software-update.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `system-users.svg` | [Tango icon theme 0.8.90 `scalable/apps/system-users.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
-| `tab-new.svg` | [Tango icon theme 0.8.90 `scalable/actions/tab-new.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `text-x-generic.svg` | [Tango icon theme 0.8.90 `scalable/mimetypes/text-x-generic.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `user-desktop.svg` | [Tango icon theme 0.8.90 `scalable/places/user-desktop.svg`](http://tango.freedesktop.org/releases/tango-icon-theme-0.8.90.tar.gz) | Tango Desktop Project | Public domain |
 | `user-home.svg` | [cc0-fluent-icons `8x8/user-home.svg`](https://github.com/luisrguerra/cc0-fluent-icons/blob/main/8x8/user-home.svg) | Luis Guerra | CC0-1.0 |
