@@ -661,10 +661,10 @@ static void run_queue_prepare_current_cpu(void) {
 }
 
 void sched_idle(void) {
-    kernel_lock_release_all();
     __asm__ volatile("cli");
     per_cpu_t *cpu = per_cpu_current();
     if (!run_queues[cpu->index].idle_thread) run_queue_prepare_current_cpu();
+    kernel_lock_release_all();
     run_queues[cpu->index].in_idle_loop = 1;
     __atomic_or_fetch(&scheduler_cpu_mask, 1ULL << cpu->index, __ATOMIC_SEQ_CST);
     for (;;) {

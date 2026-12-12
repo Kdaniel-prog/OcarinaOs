@@ -32,7 +32,7 @@ hardware_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization (q35)"
     "[ACPI] MADT: 4 CPUs|ACPI: MADT lists 4 CPUs"
     "[APIC] IOAPIC routing active|IOAPIC replaces the 8259 PIC"
-    "[APIC] LAPIC timer calibrated|LAPIC timer drives the system tick"
+    "[TIMER] tickless: no periodic tick on idle CPUs|one-shot LAPIC timer, no periodic tick when idle"
     "[PCI] ECAM configuration access|PCIe ECAM configuration access (MCFG)"
     "[SMP] 4 CPUs online|SMP: all 4 CPUs started"
     "[xHCI] controller ready|xHCI host controller"

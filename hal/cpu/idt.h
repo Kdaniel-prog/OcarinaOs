@@ -21,5 +21,5 @@ void idt_register_handler(uint8_t vector, interrupt_handler_t handler, void *con
 int  idt_allocate_vector(interrupt_handler_t handler, void *context);
 
 /* Called first for every CPU exception; returns 1 if it resolved the exception and execution may resume. */
-typedef int (*exception_hook_t)(trap_frame_t *frame);
+typedef int (*exception_hook_t)(trap_frame_t *frame, uint64_t fault_address);
 void idt_set_exception_hook(exception_hook_t hook);

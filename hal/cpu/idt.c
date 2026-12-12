@@ -68,12 +68,9 @@ static void serial_hex64(uint64_t value) {
     serial_puts(digits);
 }
 
-// Called from isr_common in hal/cpu/irq.asm; returns only when the hook resolved the exception.
-void exception_dispatch(trap_frame_t *frame) {
-    if (exception_hook && exception_hook(frame)) return;
-
-    uint64_t fault_address = 0;
-    if (frame->vector == 14) __asm__ volatile ("mov %%cr2, %0" : "=r"(fault_address));
+// Called from isr_common in hal/cpu/irq.asm with CR2 read at entry; returns only when the hook resolved the exception.
+void exception_dispatch(trap_frame_t *frame, uint64_t fault_address) {
+    if (exception_hook && exception_hook(frame, fault_address)) return;
 
     serial_puts("\n[EXCEPTION] ");
     if (frame->vector < 32) serial_puts(exc_names[frame->vector]);

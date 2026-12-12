@@ -72,7 +72,7 @@ section .text
 ;
 ; Exceptions that push an error code: 8, 10, 11, 12, 13, 14, 17, 21, 29, 30
 
-extern exception_dispatch       ; void exception_dispatch(trap_frame_t *frame)
+extern exception_dispatch       ; void exception_dispatch(trap_frame_t *frame, uint64_t fault_address)
 extern kernel_lock_acquire
 
 %macro isr_noerr 1
@@ -146,11 +146,13 @@ isr_common:
     push r14
     push r15
     cld
+    mov rbx, cr2                    ; read before anything can block: another thread's fault would overwrite CR2
     test qword [rsp + TRAP_FRAME_CS_OFFSET], 3
     jz .dispatch
     call kernel_lock_acquire        ; user-mode faults run personality code (page faults, signals)
 .dispatch:
     mov rdi, rsp
+    mov rsi, rbx
     call exception_dispatch         ; returns only if the fault was resolved
     jmp trap_return
 
