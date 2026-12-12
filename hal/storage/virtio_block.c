@@ -110,7 +110,7 @@ static void virtio_block_initialize_device(const pci_device_t *pci_device) {
     pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     int64_t features;
     if (!virtio_block_setup(pci_device, device, &features)) {
-        virtio_transport_set_failed(&device->transport);
+        virtio_transport_release(pci_device, &device->transport);
         serial_puts("[virtio-blk] device setup failed\n");
         return;
     }

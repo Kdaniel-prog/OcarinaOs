@@ -7,6 +7,7 @@
 
 #define EFER_SYSCALL_ENABLE    (1ULL << 0)
 #define EFER_NO_EXECUTE_ENABLE (1ULL << 11)
+#define CR0_WRITE_PROTECT      (1ULL << 16)   /* ring 0 honours read-only pages */
 #define CR4_OSFXSR             (1ULL << 9)    /* FXSAVE/FXRSTOR and SSE in user mode */
 #define CR4_OSXMMEXCPT         (1ULL << 10)   /* SSE exceptions raise #XM */
 #define RFLAGS_TRAP            (1ULL << 8)
@@ -32,6 +33,9 @@ static void cpu_enable_features(void) {
     uint64_t control_register_4;
     __asm__ volatile("mov %%cr4, %0" : "=r"(control_register_4));
     __asm__ volatile("mov %0, %%cr4" :: "r"(control_register_4 | CR4_OSFXSR | CR4_OSXMMEXCPT));
+    uint64_t control_register_0;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(control_register_0));
+    __asm__ volatile("mov %0, %%cr0" :: "r"(control_register_0 | CR0_WRITE_PROTECT));   /* kernel writes hit copy-on-write too */
 }
 
 /* STAR: kernel CS/SS on entry; SYSRET would use user SS = base+8, CS = base+16 (we return with IRETQ). */

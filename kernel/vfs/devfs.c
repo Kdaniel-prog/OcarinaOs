@@ -8,6 +8,7 @@
 #include "mm/vmm.h"
 #include "mm/pmm.h"
 #include "core/kernel_services.h"
+#include "mm/heap.h"
 #include <stdint.h>
 
 #define POLLIN  0x001
@@ -258,17 +259,15 @@ static vnode_ops_t event1_ops = { .read = event1_read, .write = null_write, .pol
  * get a writable view of the same physical memory.
  * ──────────────────────────────────────────────────────────────────── */
 
-#define SHM_MAX      16
-#define SHM_NAME_MAX 64
+#define SHM_NAME_MAX  64
+#define SHM_PAGE_SIZE 4096
 
 typedef struct {
     char     name[SHM_NAME_MAX];
     uint64_t phys_base;
     uint64_t size;
-    int      in_use;
 } shm_obj_t;
 
-static shm_obj_t  g_shm_objs[SHM_MAX];
 static vnode_t   *g_shm_dir = (void*)0;
 
 static uint64_t shm_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) {
@@ -287,32 +286,23 @@ static vnode_ops_t shm_ops = {
 vnode_t *devfs_shm_create(const char *name, uint64_t size) {
     if (!name || !size || !g_shm_dir) return (void*)0;
 
-    /* Find a free slot */
-    shm_obj_t *obj = (void*)0;
-    for (int i = 0; i < SHM_MAX; i++) {
-        if (!g_shm_objs[i].in_use) { obj = &g_shm_objs[i]; break; }
-    }
-    if (!obj) { serial_puts("[SHM] pool exhausted\n"); return (void*)0; }
+    shm_obj_t *object = kmalloc(sizeof(shm_obj_t));
+    uint64_t page_count = (size + SHM_PAGE_SIZE - 1) / SHM_PAGE_SIZE;
+    void *physical = object ? pmm_alloc_contiguous(page_count) : (void*)0;
+    if (!physical) { kfree(object); serial_puts("[SHM] out of memory\n"); return (void*)0; }
 
-    uint64_t n_pages = (size + 4095) / 4096;
-    void *phys = pmm_alloc_contiguous(n_pages);
-    if (!phys) { serial_puts("[SHM] OOM\n"); return (void*)0; }
+    uint8_t *bytes = (uint8_t *)phys_to_virt((uint64_t)physical);
+    for (uint64_t index = 0; index < page_count * SHM_PAGE_SIZE; index++) bytes[index] = 0;
+    object->phys_base = (uint64_t)physical;
+    object->size      = page_count * SHM_PAGE_SIZE;
 
-    /* Zero via HHDM */
-    uint8_t *kva = (uint8_t *)phys_to_virt((uint64_t)phys);
-    for (uint64_t i = 0; i < n_pages * 4096; i++) kva[i] = 0;
+    int length = 0;
+    while (length < SHM_NAME_MAX - 1 && name[length]) { object->name[length] = name[length]; length++; }
+    object->name[length] = '\0';
 
-    obj->in_use    = 1;
-    obj->phys_base = (uint64_t)phys;
-    obj->size      = n_pages * 4096;
-
-    int j = 0;
-    while (j < SHM_NAME_MAX - 1 && name[j]) { obj->name[j] = name[j]; j++; }
-    obj->name[j] = '\0';
-
-    vnode_t *vn = ramfs_create_node(g_shm_dir, obj->name, VFS_TYPE_CHR, &shm_ops, obj);
-    if (!vn) { obj->in_use = 0; return (void*)0; }
-    return vn;
+    vnode_t *vnode = ramfs_create_node(g_shm_dir, object->name, VFS_TYPE_CHR, &shm_ops, object);
+    if (!vnode) { pmm_free_contiguous(physical, page_count); kfree(object); return (void*)0; }
+    return vnode;
 }
 
 /* ── Public init ─────────────────────────────────────────────────── */

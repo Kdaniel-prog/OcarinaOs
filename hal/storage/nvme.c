@@ -123,6 +123,7 @@ static void nvme_write64(nvme_controller_t *controller, uint32_t offset, uint64_
 }
 
 static int nvme_queue_create(nvme_controller_t *controller, nvme_queue_t *queue, uint16_t queue_id, uint32_t doorbell_stride) {
+    // nvme_release_controller frees whatever was allocated when this fails halfway.
     if (!dma_allocate(1, &queue->submission) || !dma_allocate(1, &queue->completion)) return 0;
     volatile uint8_t *doorbells = controller->registers + NVME_REGISTER_DOORBELLS;
     queue->submission_doorbell = (volatile uint32_t *)(doorbells + (2u * queue_id) * doorbell_stride);

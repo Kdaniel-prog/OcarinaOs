@@ -680,6 +680,7 @@ void hda_initialize(void) {
     hda_registers = (volatile uint8_t *)vmm_map_mmio(bar.address, bar.size);
     if (!hda_reset_controller() || !hda_setup_rings()) {
         serial_puts("[HDA] controller reset failed\n");
+        if (hda_ring_page.virtual_address) dma_free(hda_ring_page.physical_address, 1);
         return;
     }
     hda_interrupt_mode = pci_attach_interrupt(device, hda_interrupt, NULL);

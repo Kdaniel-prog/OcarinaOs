@@ -11,6 +11,7 @@
 
 /* PIDs and TIDs share one counter: the first thread of a process gets tid == pid, as Linux requires. */
 static uint64_t next_task_id = 1;
+static slab_cache_t thread_cache = SLAB_CACHE(thread_t);
 
 /* Kernel stack: 16 KiB, the bottom 512 bytes hold the thread's FXSAVE area. */
 #define KERNEL_STACK_PAGES        4
@@ -85,7 +86,7 @@ thread_t *thread_find_by_id(uint64_t tid) {
 
 thread_t *thread_create(process_t *process, void (*entry)(void)) {
     if (!process || !entry) return NULL;
-    thread_t *thread = kmalloc(sizeof(thread_t));
+    thread_t *thread = slab_allocate(&thread_cache);
     if (!thread) {
         serial_puts("[PROC] OOM allocating TCB\n");
         return NULL;

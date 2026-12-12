@@ -7,7 +7,7 @@ Disk filesystems sit on the block layer (`block_device_find`, `block_read`, `blo
 ## VFS
 | Piece | Role |
 |-------|------|
-| `vnode_t` + `vnode_ops_t` (`vfs.h`) | One node per file: type (`VFS_TYPE_REG/DIR/LNK/CHR/BLK/FIFO/SOCK`), size, mode, owner, and `read`, `write`, `lookup`, `readdir`, `create`, `unlink`, `truncate`, `readlink`, `page`, `ioctl` operations. A missing operation means "not supported". |
+| `vnode_t` + `vnode_ops_t` (`vfs.h`) | One node per file: type (`VFS_TYPE_REG/DIR/LNK/CHR/BLK/FIFO/SOCK`), size, mode, owner, and `read`, `write`, `lookup`, `readdir`, `create`, `unlink`, `truncate`, `readlink`, `page`, `read_page`, `ioctl` operations. A missing operation means "not supported". `read_page` hands out a file page for read-only sharing by private mappings: ramfs pages, boot-module pages, or the page cache (`page_cache.c`) for ext4 and FAT ([memory.md](memory.md#user-memory-copy-on-write-and-the-page-cache)). |
 | Mount table | `vfs_mount(path, root)` covers a directory. Path walks cross mount points. |
 | Path walk (`vfs_lookup`, `vfs_lookup_no_follow`, `vfs_lookup_parent`) | Handles `.`, `..` and symlinks (at most 40 per walk, then `VFS_ERROR_LOOP`). |
 
@@ -15,7 +15,7 @@ Disk filesystems sit on the block layer (`block_device_find`, `block_read`, `blo
 |------------|-------|----------|
 | ramfs (`ramfs.c`) | `/` | In-memory tree. Limine modules show up as read-only `/boot/<name>` files without a copy. Also anonymous files for `memfd_create` and shared anonymous mappings. |
 | devfs (`devfs.c`) | `/dev` | `null`, `zero`, `serial`, `clipboard`, `fb0`, `input/event{0,1}`, `shm` |
-| procfs (`procfs.c`) | `/proc` | `version`, `self/status`. The Linux personality answers `/proc/self/{exe,cwd,fd/N}` links itself. |
+| procfs (`procfs.c`) | `/proc` | `version`, `meminfo`, `memory_tags` ([memory.md](memory.md)), `self/status`. The Linux personality answers `/proc/self/{exe,cwd,fd/N}` links itself. |
 | ext2/3/4 (`ext2.c`) | `/mnt/<disk>` | read-only |
 | FAT16/FAT32 (`fat.c`) | `/mnt/<disk>` | read and write |
 

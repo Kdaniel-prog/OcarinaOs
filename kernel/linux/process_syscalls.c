@@ -39,7 +39,7 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
 static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
     if ((flags & CLONE_THREAD) && (!(flags & CLONE_SIGHAND) || !(flags & CLONE_VM))) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
-    linux_free_dead_processes();
+    linux_reap_exited_tasks();
     linux_process_t *parent = linux_current_process();
     linux_thread_t *self = linux_current_thread();
     linux_process_t *target = parent;
@@ -165,6 +165,7 @@ static int64_t sys_wait4(int64_t pid, uint64_t status_address, uint64_t options,
     if (usage_address && user_range_valid(usage_address, sizeof(struct rusage)))
         memory_set((void *)usage_address, 0, sizeof(struct rusage));
     linux_process_free(child);
+    linux_reap_exited_tasks();
     return child_pid;
 }
 
