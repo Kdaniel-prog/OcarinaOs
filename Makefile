@@ -43,7 +43,13 @@ C_SRCS  := kernel/core/main.c \
             hal/net/bluetooth.c \
             hal/net/network_driver.c \
             hal/audio/sound.c \
+            hal/audio/hda.c \
             hal/storage/ata.c \
+            hal/storage/ahci.c \
+            hal/storage/nvme.c \
+            hal/storage/virtio_block.c \
+            kernel/block/block.c \
+            kernel/mm/dma.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
             kernel/sched/sched.c \

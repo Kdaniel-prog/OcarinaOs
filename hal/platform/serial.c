@@ -50,3 +50,9 @@ void serial_put_ip4(uint32_t address_network_order) {
         serial_put_decimal(octets[octet_index]);
     }
 }
+
+void serial_put_hex(uint64_t value, int digit_count) {
+    static const char hexadecimal_digits[] = "0123456789abcdef";
+    for (int digit_index = digit_count - 1; digit_index >= 0; digit_index--)
+        serial_putc(hexadecimal_digits[(value >> (digit_index * 4)) & 0xF]);
+}

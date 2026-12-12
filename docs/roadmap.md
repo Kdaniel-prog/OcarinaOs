@@ -5,7 +5,7 @@
 - Personalities: Linux ELF (~200 syscall paths, glibc modules loaded), Windows PE64 (a few NT calls), Mach-O (test only).
 - Desktop: userspace compositor over `/dev/fb0` + AF_UNIX + `/dev/shm`. OOBE setup wizard runs as a client.
 - Network: interface layer + e1000, e1000e, virtio-net, RTL8139 verified in QEMU (DHCP lease, ARP round trips); RTL8111/8168/8125 and I225/I226 written but untested. Shared PCI driver enumerates all functions.
-- Storage: ATA PIO only, no real on-disk filesystem. Full hardware matrix: [hardware.md](hardware.md).
+- Storage: block layer with AHCI, NVMe, virtio-blk and ATA PIO drivers; no on-disk filesystem yet. Audio: Intel HDA playback/capture DMA. Full hardware matrix: [hardware.md](hardware.md).
 - Graphics: software rendering only (BGA / VirtIO-GPU 2D). No 3D.
 
 ## Strategy: games
@@ -48,6 +48,15 @@ Limits to be honest about:
 | U3 | Linux games | Steam, Vulkan through Mesa, ALSA/PipeWire | Linux games |
 | U4 | Windows games | Ocarina Game Layer: Wine + DXVK + VKD3D-Proton | Windows games |
 | U5 | Trust | Secure Boot, TPM measured boot, attestation API for anti-cheat vendors | Vendor anti-cheat support possible |
+
+**Goal (owner, 2026-12-12): every row of `docs/hardware.md` reaches ✅.**
+Work waves (each wave starts when what it depends on is merged and `make test` is green):
+1. **Wave 1, running now:** 4 parallel agents on H1 platform, H2 USB + Bluetooth, H3 storage + HD Audio, H4 Ethernet.
+2. **Wave 2:**
+   - H6 3D in QEMU: VirtIO-GPU 3D commands, DRM/KMS ioctls on `/dev/dri/card0`.
+   - H5 Linux ABI + filesystems: needed before Mesa and firmware files can load from disk.
+3. **Wave 3:** H7 Linux driver compatibility layer (needs SMP, MSI, wait queues, DMA API and firmware loading from H1/H5),
+   then `amdgpu`, `i915`/`xe`, the NVIDIA open modules and the Wi-Fi drivers on top of it.
 
 QEMU can't test RTL8111/8125, Intel I219/I225, real Wi-Fi or real GPUs. Those drivers are written to the datasheets
 or Linux sources and verified on real hardware. See [hardware.md](hardware.md).

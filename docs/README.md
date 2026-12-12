@@ -9,6 +9,8 @@ Review and update this folder after every task.
 | [ui-design.md](ui-design.md) | Windows 11-style design system: tokens, fonts, icons, shell components |
 | [design/](design/) | UI mockups (PNG), their HTML source, the official logo source |
 | [hardware.md](hardware.md) | Hardware support matrix, driver priorities, GPU (AMD/NVIDIA/Intel) plan |
+| [drivers/storage.md](drivers/storage.md) | Block layer, ATA PIO, AHCI, NVMe, virtio-blk: design, polling, limits |
+| [drivers/audio.md](drivers/audio.md) | Intel HDA: controller, codec graph walk, streams, `sound_*` API |
 | [drivers/network.md](drivers/network.md) | Network interface layer, Ethernet drivers (e1000, e1000e, virtio-net, RTL8139, r8169, igc), what is untested |
 | [testing.md](testing.md) | `make test` smoke tests: what they check, rules |
 | [roadmap.md](roadmap.md) | Goal, strategy for running Windows/Linux games, phase plan |

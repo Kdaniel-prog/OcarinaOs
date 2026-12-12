@@ -25,11 +25,14 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ writt
 | Network | Intel I225/I226 (igc) | ⚠️ | written to the Linux igc layout, untested (QEMU can't emulate it) |
 | Network | Wi-Fi (Intel AX2xx etc.) | 🟡 | detection only; drivers come with the Linux driver compatibility layer (H7) |
 | Network | Bluetooth | 🟡 | needs USB + an HCI stack |
-| Storage | ATA PIO | ✅ | slow, legacy |
-| Storage | AHCI (SATA), NVMe, virtio-blk | ❌ | phase H3. NVMe is the norm on real PCs |
+| Storage | ATA PIO | ✅ | legacy primary IDE channel, 28-bit LBA; checked by hand with an IDE disk, not in `make test` ([drivers/storage.md](drivers/storage.md)) |
+| Storage | Block device layer (`kernel/block`) | ✅ | registry, bounce-buffered sector I/O, boot self-test of sector 0 |
+| Storage | AHCI (SATA) | ✅ | HBA reset, READ/WRITE DMA EXT, polled. No ATAPI, no NCQ |
+| Storage | NVMe | ✅ | admin queues + one I/O queue pair, PRP lists, polled. **The norm on real PCs** |
+| Storage | virtio-blk | ✅ | modern virtio-pci transport, one polled queue |
 | Input | PS/2 keyboard + mouse | ✅ | |
 | Input | USB: xHCI controller, HID keyboard/mouse, gamepads | ❌ | **many real PCs have no PS/2, so this is required for bare metal** |
-| Audio | Intel HDA | 🟡 | controller detected, no codec or DMA |
+| Audio | Intel HDA | ✅ | CORB/RIRB, widget graph walk, BDL playback + capture DMA, volume. Polled, no `/dev/snd` yet ([drivers/audio.md](drivers/audio.md)) |
 | Audio | virtio-snd | ❌ | |
 
 ## Priority order for real hardware
