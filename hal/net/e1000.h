@@ -8,6 +8,7 @@
 #define E1000_EECD           0x0010
 #define E1000_CTRL_EXT       0x0018
 #define E1000_ICR            0x00C0
+#define E1000_IMS            0x00D0
 #define E1000_IMC            0x00D8
 #define E1000_RCTL           0x0100
 #define E1000_TCTL           0x0400
@@ -29,6 +30,7 @@
 #define E1000_RESET_TIMEOUT_MICROSECONDS 100000
 
 typedef struct {
+    const pci_device_t *pci_device;
     volatile uint8_t *registers;
     volatile struct e1000_receive_descriptor  *receive_descriptors;
     volatile struct e1000_transmit_descriptor *transmit_descriptors;
@@ -43,4 +45,5 @@ static inline void e1000_write(e1000_device_t *device, uint32_t offset, uint32_t
 
 void e1000_disable_interrupts(e1000_device_t *device);
 void e1000_set_link_up(e1000_device_t *device);
+/* Sets up the rings and the interrupt, then registers the interface; returns 0 (everything released) on failure. */
 int  e1000_start(e1000_device_t *device, const char *driver_name);

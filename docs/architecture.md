@@ -72,9 +72,9 @@ It does not change the plan: Windows apps go through the Game Layer, and Windows
 NIC drivers (`hal/net/`) register with the network interface layer (`kernel/net/core/network_interface`); the stack
 (ARP, IPv4, DHCP, TCP, `AF_INET` stream sockets) sends and receives only through it and binds to the first interface
 with link up. Details and the driver list: [drivers/network.md](drivers/network.md).
-Polling runs in `kernel_services_thread` (`kernel/core/main.c`), a normal kernel thread that sleeps 10 ms between rounds. It used to run in the idle
-context and starved whenever a userspace client was busy. Phase H1 added MSI interrupts and wait queues
-([drivers/platform.md](drivers/platform.md)). Phase H4 moves the network polling onto them.
+NIC interrupts wake the network thread (`kernel/net/core/net.c`), which sleeps until the next interrupt or stack
+timer; socket waiters are woken through the kernel services thread (`kernel/core/kernel_services.c`), which only runs
+when an interrupt handler asks for it ([drivers/platform.md](drivers/platform.md#kernel-services-thread-kernelcorekernel_servicesc)).
 Still needed: per-interface IPv4 configuration + routing table, UDP sockets (for a userspace DNS resolver),
 non-blocking sockets + `epoll`, `setsockopt`/`getsockopt`, IPv6, `/sys/class/net` + `SIOCGIF*` for the shell.
 Then a network indicator and Wi-Fi/Ethernet settings in the shell.

@@ -1,7 +1,9 @@
-/* hal/usb/usb_hid.c — USB HID boot keyboards and mice, fed into the PS/2 input path and /dev/input (see docs/drivers/usb.md). */
+/* hal/usb/usb_hid.c — USB HID: boot keyboards and mice on the PS/2 input path, everything else parsed onto its own evdev node (see docs/drivers/usb.md). */
 #include "usb_hid.h"
 #include "input/kbd.h"
 #include "input/mouse.h"
+#include "input/evdev.h"
+#include "hid_report.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
 
@@ -9,10 +11,13 @@
 #define HID_SUBCLASS_BOOT          1
 #define HID_PROTOCOL_KEYBOARD      1
 #define HID_PROTOCOL_MOUSE         2
+#define HID_PROTOCOL_REPORT        0xFF   /* driver-internal: reports go through the parsed descriptor */
 #define HID_REQUEST_SET_IDLE       0x0A
 #define HID_REQUEST_SET_PROTOCOL   0x0B
 #define HID_BOOT_PROTOCOL          0
 #define HID_MAXIMUM_DEVICES        8
+#define HID_NAME_LENGTH            24
+#define HID_REPORT_BUFFER_SIZE     4096   /* one DMA page */
 #define HID_RESTART_LIMIT          3
 
 #define KEYBOARD_REPORT_SIZE       8
@@ -35,6 +40,8 @@ typedef struct {
     uint8_t  previous_report[KEYBOARD_REPORT_SIZE];
     int      needs_restart;
     int      restart_count;
+    hid_report_t   *parsed;             /* report protocol devices only */
+    evdev_device_t *evdev;
 } usb_hid_device_t;
 
 static usb_hid_device_t *hid_devices[HID_MAXIMUM_DEVICES];
@@ -105,6 +112,15 @@ static void mouse_report_process(const uint8_t *report) {
     mouse_process_motion((int8_t)report[1], (int8_t)report[2], report[0]);
 }
 
+static void evdev_sink(void *context, uint16_t type, uint16_t code, int32_t value) {
+    evdev_emit(context, type, code, value);
+}
+
+static void capability_sink(void *context, uint16_t type, uint16_t code, int32_t minimum, int32_t maximum, int32_t fuzz, int32_t flat) {
+    if (type == EV_ABS) evdev_set_axis(context, code, minimum, maximum, fuzz, flat);
+    else evdev_set_capability(context, type, code);
+}
+
 static void report_received(void *context, uint8_t completion_code, uint32_t length);
 
 static int report_submit(usb_hid_device_t *hid) {
@@ -120,6 +136,7 @@ static void report_received(void *context, uint8_t completion_code, uint32_t len
     }
     if (hid->protocol == HID_PROTOCOL_KEYBOARD && length >= KEYBOARD_REPORT_SIZE) keyboard_report_process(hid, hid->report);
     if (hid->protocol == HID_PROTOCOL_MOUSE && length >= MOUSE_REPORT_MINIMUM_SIZE) mouse_report_process(hid->report);
+    if (hid->protocol == HID_PROTOCOL_REPORT) hid_report_decode(hid->parsed, hid->report, length, evdev_sink, hid->evdev);
     if (report_submit(hid) != 0) hid->needs_restart = 1;
 }
 
@@ -138,14 +155,44 @@ static void hid_disconnect(void *driver_data) {
     usb_hid_device_t *hid = driver_data;
     for (int index = 0; index < HID_MAXIMUM_DEVICES; index++)
         if (hid_devices[index] == hid) hid_devices[index] = NULL;
-    dma_free(hid->report_physical, 1);
+    if (hid->evdev) evdev_unregister(hid->evdev);
+    if (hid->parsed) kfree(hid->parsed);
+    if (hid->report) dma_free(hid->report_physical, 1);
     kfree(hid);
+}
+
+static void name_append_hex(char *name, int *position, uint16_t value) {
+    static const char digits[] = "0123456789abcdef";
+    for (int shift = 12; shift >= 0; shift -= 4) name[(*position)++] = digits[(value >> shift) & 0xF];
+}
+
+/* Fetches and parses the report descriptor, then builds the evdev node; 0 when the device maps to evdev. */
+static int report_protocol_setup(usb_hid_device_t *hid, const usb_interface_t *interface) {
+    usb_device_t *device = hid->device;
+    uint16_t length = interface->hid_report_descriptor_length;
+    if (!length || length > USB_CONTROL_BUFFER_SIZE) return -1;
+    int received = usb_control_transfer(device, USB_REQUEST_DIRECTION_IN | USB_REQUEST_RECIPIENT_INTERFACE, USB_REQUEST_GET_DESCRIPTOR,
+                                        USB_DESCRIPTOR_HID_REPORT << 8, interface->descriptor.interface_number, length);
+    if (received <= 0) return -1;
+    hid->parsed = kmalloc(sizeof(hid_report_t));
+    if (!hid->parsed) return -1;
+    char name[HID_NAME_LENGTH] = "USB HID ";
+    int position = 8;
+    name_append_hex(name, &position, device->descriptor.vendor_id);
+    name[position++] = ':';
+    name_append_hex(name, &position, device->descriptor.product_id);
+    hid->evdev = evdev_create(name, BUS_USB, device->descriptor.vendor_id, device->descriptor.product_id);
+    if (!hid->evdev) return -1;
+    int mapped = hid_report_parse(hid->parsed, device->control_buffer, (uint32_t)received, capability_sink, hid->evdev);
+    if (mapped <= 0 || hid->parsed->input_report_bytes > HID_REPORT_BUFFER_SIZE) return -1;
+    if (hid->parsed->input_report_bytes > hid->report_length) hid->report_length = (uint16_t)hid->parsed->input_report_bytes;
+    return 0;
 }
 
 static void *hid_probe(usb_device_t *device, const usb_interface_t *interface) {
     const usb_interface_descriptor_t *descriptor = &interface->descriptor;
-    if (descriptor->interface_subclass != HID_SUBCLASS_BOOT) return NULL;
-    if (descriptor->interface_protocol != HID_PROTOCOL_KEYBOARD && descriptor->interface_protocol != HID_PROTOCOL_MOUSE) return NULL;
+    int boot = descriptor->interface_subclass == HID_SUBCLASS_BOOT &&
+               (descriptor->interface_protocol == HID_PROTOCOL_KEYBOARD || descriptor->interface_protocol == HID_PROTOCOL_MOUSE);
     const usb_endpoint_descriptor_t *endpoint = usb_interface_find_endpoint(interface, USB_TRANSFER_TYPE_INTERRUPT, 1);
     int free_index = 0;
     while (free_index < HID_MAXIMUM_DEVICES && hid_devices[free_index]) free_index++;
@@ -156,21 +203,34 @@ static void *hid_probe(usb_device_t *device, const usb_interface_t *interface) {
     uint8_t *bytes = (uint8_t *)hid;
     for (size_t offset = 0; offset < sizeof(*hid); offset++) bytes[offset] = 0;
     hid->device = device;
-    hid->protocol = descriptor->interface_protocol;
+    hid->protocol = boot ? descriptor->interface_protocol : HID_PROTOCOL_REPORT;
     hid->endpoint_address = endpoint->endpoint_address;
     hid->report_length = endpoint->max_packet_size & 0x7FF;
     hid->report = xhci_dma_allocate(1, &hid->report_physical);
     if (!hid->report) { kfree(hid); return NULL; }
 
     uint8_t request_type = USB_REQUEST_TYPE_CLASS | USB_REQUEST_RECIPIENT_INTERFACE;
-    usb_control_transfer(device, request_type, HID_REQUEST_SET_PROTOCOL, HID_BOOT_PROTOCOL, descriptor->interface_number, 0);
+    if (boot) usb_control_transfer(device, request_type, HID_REQUEST_SET_PROTOCOL, HID_BOOT_PROTOCOL, descriptor->interface_number, 0);
+    else if (report_protocol_setup(hid, interface) != 0) {
+        hid_disconnect(hid);
+        return NULL;
+    }
     usb_control_transfer(device, request_type, HID_REQUEST_SET_IDLE, 0, descriptor->interface_number, 0);   /* optional, may stall */
-    if (usb_endpoint_open(device, endpoint) != 0 || report_submit(hid) != 0) {
+    if (usb_endpoint_open(device, endpoint) != 0) {
+        hid_disconnect(hid);
+        return NULL;
+    }
+    if (!boot && evdev_register(hid->evdev) != 0) {
+        hid->evdev = NULL;   /* evdev_register freed it */
+        hid_disconnect(hid);
+        return NULL;
+    }
+    if (report_submit(hid) != 0) {
         hid_disconnect(hid);
         return NULL;
     }
     hid_devices[free_index] = hid;
-    serial_puts(hid->protocol == HID_PROTOCOL_KEYBOARD ? "[USB] HID keyboard ready\n" : "[USB] HID mouse ready\n");
+    if (boot) serial_puts(hid->protocol == HID_PROTOCOL_KEYBOARD ? "[USB] HID keyboard ready\n" : "[USB] HID mouse ready\n");
     return hid;
 }
 

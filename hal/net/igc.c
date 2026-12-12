@@ -1,5 +1,6 @@
-/* hal/net/igc.c — Intel I225/I226 2.5G Ethernet (Linux igc register layout), advanced descriptors, polled; untested (see docs/drivers/network.md). */
+/* hal/net/igc.c — Intel I225/I226 2.5G Ethernet (Linux igc register layout), advanced descriptors, interrupt driven; untested (see docs/drivers/network.md). */
 #include "network_driver.h"
+#include "../../kernel/net/core/net.h"
 #include "network_interface.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
@@ -11,6 +12,7 @@
 #define IGC_RCTL                   0x00100
 #define IGC_TCTL                   0x00400
 #define IGC_ICR                    0x01500
+#define IGC_IMS                    0x01508
 #define IGC_IMC                    0x0150C
 #define IGC_EIMC                   0x01528
 #define IGC_MTA                    0x05200
@@ -67,6 +69,8 @@
 #define IGC_DESCRIPTOR_AREA_SIZE      4096
 #define IGC_QUIESCE_MICROSECONDS      10000
 #define IGC_TIMEOUT_MICROSECONDS      100000
+#define IGC_MEMORY_SIZE               (IGC_DESCRIPTOR_AREA_SIZE + 2 * IGC_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE)
+#define IGC_INTERRUPTS_ENABLED        0x000000D4u   /* link change, receive descriptor minimum, receive overrun, receive timer */
 
 /* Advanced descriptors: the driver writes the read format, the NIC overwrites it with the write-back format. */
 typedef struct __attribute__((packed)) {
@@ -81,7 +85,9 @@ typedef struct __attribute__((packed)) {
 } igc_transmit_descriptor_t;
 
 typedef struct {
+    const pci_device_t *pci_device;
     volatile uint8_t *registers;
+    dma_buffer_t      memory;
     volatile igc_receive_descriptor_t  *receive_descriptors;
     volatile igc_transmit_descriptor_t *transmit_descriptors;
     uint8_t  *receive_buffers;
@@ -152,6 +158,14 @@ static void igc_disable_interrupts(igc_device_t *device) {
     igc_read(device, IGC_ICR);
 }
 
+static void igc_interrupt(void *context) {
+    igc_device_t *device = context;
+    uint32_t causes = igc_read(device, IGC_ICR);
+    if (!causes) return;
+    igc_write(device, IGC_ICR, causes);
+    network_request_service();
+}
+
 static int igc_reset(igc_device_t *device) {
     igc_disable_interrupts(device);
     igc_write(device, IGC_RCTL, 0);
@@ -171,7 +185,8 @@ static int igc_reset(igc_device_t *device) {
 static int igc_setup_rings(igc_device_t *device) {
     uint32_t buffers_size = IGC_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
     dma_buffer_t memory;
-    if (!network_dma_allocate(IGC_DESCRIPTOR_AREA_SIZE + 2 * buffers_size, NETWORK_DMA_ANY_ADDRESS, &memory)) return 0;
+    if (!network_dma_allocate(IGC_MEMORY_SIZE, NETWORK_DMA_ANY_ADDRESS, &memory)) return 0;
+    device->memory = memory;
     uint32_t transmit_descriptors_offset = IGC_DESCRIPTOR_AREA_SIZE / 2;
     uint64_t transmit_buffers_physical = memory.physical_address + IGC_DESCRIPTOR_AREA_SIZE + buffers_size;
     device->receive_descriptors = (volatile igc_receive_descriptor_t *)memory.virtual_address;
@@ -217,9 +232,18 @@ static void igc_start(igc_device_t *device) {
     igc_write(device, IGC_RCTL, IGC_RCTL_ENABLE | IGC_RCTL_BROADCAST_ACCEPT | IGC_RCTL_STRIP_CRC);
 }
 
+static void igc_release(igc_device_t *device) {
+    igc_reset(device);
+    pci_detach_interrupt(device->pci_device, igc_interrupt, device);
+    if (device->memory.physical_address) network_dma_free(&device->memory, IGC_MEMORY_SIZE);
+    kfree(device);
+}
+
 static void igc_attach(const pci_device_t *pci_device) {
     igc_device_t *device = kmalloc(sizeof(igc_device_t));
     if (!device) { network_driver_report_failure("igc", "out of memory"); return; }
+    device->pci_device = pci_device;
+    device->memory.physical_address = 0;
     device->registers = network_map_registers(pci_device);
     if (!device->registers) { network_driver_report_failure("igc", "no register BAR"); kfree(device); return; }
     pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
@@ -235,9 +259,13 @@ static void igc_attach(const pci_device_t *pci_device) {
 
     igc_write(device, IGC_CTRL_EXT, igc_read(device, IGC_CTRL_EXT) | IGC_CTRL_EXT_DRIVER_LOADED);
     igc_write(device, IGC_CTRL, igc_read(device, IGC_CTRL) | IGC_CTRL_SET_LINK_UP);
-    if (!igc_setup_rings(device)) { network_driver_report_failure("igc", "queue setup failed"); kfree(device); return; }
+    if (!igc_setup_rings(device)) { network_driver_report_failure("igc", "queue setup failed"); igc_release(device); return; }
     igc_start(device);
-    network_interface_register("igc", mac_address, &igc_operations, device);
+    int interrupt_driven = pci_attach_interrupt_without_msix(pci_device, igc_interrupt, device) != PCI_INTERRUPT_NONE;
+    if (interrupt_driven) igc_write(device, IGC_IMS, IGC_INTERRUPTS_ENABLED);
+    network_interface_t *interface = network_interface_register("igc", mac_address, &igc_operations, device);
+    if (!interface) { igc_release(device); return; }
+    interface->interrupt_driven = interrupt_driven;
 }
 
 void igc_probe(void) {

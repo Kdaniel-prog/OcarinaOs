@@ -28,7 +28,9 @@ the RSDT, and it checks every checksum. `acpi_platform()` returns what it found:
 
 There is no AML interpreter. The S5 sleep type comes from a byte scan of the DSDT for the `\_S5` package, which is
 the usual approach without AML. Two things need AML later: the PCI `_PRT` (legacy INTx routing in APIC mode) and
-ACPI events (SCI, power button). **Drivers must use MSI or MSI-X. Legacy PCI INTx is not routed.**
+ACPI events (SCI, power button). Drivers prefer MSI-X or MSI. The INTx fallback uses the firmware's interrupt-line
+register and the MADT overrides instead of `_PRT`, which is correct on QEMU and on most PCs that still have the
+ISA-compatible routing (see below).
 
 ## Interrupt vectors
 | Vector | Use |
@@ -75,9 +77,10 @@ static void nic_interrupt(void *context) {           /* interrupt context: ackno
     wait_queue_wake_all(&nic->receive_wait_queue);
 }
 
-/* Simple case: one vector, MSI-X entry 0 if the device has MSI-X, otherwise MSI. */
-int vector = pci_attach_interrupt(device, nic_interrupt, nic);
-if (vector < 0) { /* no MSI support: poll, INTx needs ACPI _PRT */ }
+/* Simple case: one vector, MSI-X entry 0 if the device has MSI-X, else MSI, else INTx. Logs the choice. */
+pci_interrupt_mode_t mode = pci_attach_interrupt(device, nic_interrupt, nic);
+if (mode == PCI_INTERRUPT_NONE) { /* no interrupt at all: the driver polls on a timeout */ }
+pci_detach_interrupt(device, nic_interrupt, nic);    /* error and removal paths */
 
 /* Several queues: one vector per MSI-X table entry. */
 for (uint16_t queue = 0; queue < queue_count && queue < pci_msix_table_size(device); queue++) {
@@ -88,7 +91,27 @@ for (uint16_t queue = 0; queue < queue_count && queue < pci_msix_table_size(devi
 `pci_enable_msi` programs a single message (no multiple-message mode) and clears the per-vector mask if there is one.
 `pci_enable_msix` maps the table from the BAR (read without the size probe) and caches the mapping per device. It
 masks the function while it writes the entry, then unmasks the entry. Both functions were checked by hand in QEMU
-q35 with an e1000e (MSI and MSI-X entry 0, raised with the ICS register). No driver in the tree uses them yet.
+q35 with an e1000e (MSI and MSI-X entry 0, raised with the ICS register).
+
+`pci_attach_interrupt` prints `[PCI] 00:08.0 (8086:2668) interrupt: MSI vector 51`. `pci_attach_interrupt_without_msix`
+skips MSI-X for devices whose MSI-X mode needs per-cause routing that the driver does not program (igc). The INTx
+fallback registers up to 4 handlers per ISA line (`legacy_sharers`). The line is shared and level-triggered, so every
+handler checks and acknowledges its own device. `virtio_transport_attach_interrupt` (`hal/bus/virtio.c`) accepts
+MSI-X (every queue on table entry 0, no config-change vector) or INTx (it reads the ISR register), but not plain MSI, which
+virtio does not define.
+
+Users (S7): NVMe, AHCI, virtio-blk, virtio-net, e1000, e1000e, RTL8139, r8169, igc, xHCI, HDA and virtio-snd. Each
+handler acknowledges the device and wakes a wait queue, or asks the kernel services thread (below) for the work that
+must run in thread context. Without an interrupt, each driver falls back to sleeping on its wait queue with a one-tick
+deadline, so nothing spins.
+
+## Kernel services thread (`kernel/core/kernel_services.c`)
+Interrupt handlers cannot take the kernel lock, so they cannot wake Linux poll and read waiters themselves.
+`kernel_services_request(flags)` is interrupt-safe: it ORs the flags into a pending mask and wakes the thread, which
+otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` runs `linux_io_notify()` (poll, `read` and socket
+waiters; evdev, DRM events, the network stack and sound use it), `KERNEL_SERVICE_SOUND` runs `sound_service()` (PCM
+pointers, then IO_NOTIFY) and `KERNEL_SERVICE_WAYLAND` runs one pass of the in-kernel Wayland leftover. Nothing in it
+polls on a timer.
 
 ## SMP (`hal/cpu/smp.c`)
 Limine starts the APs, and they wait for a `goto_address`. For each AP, `smp_initialize` allocates a 16 KiB stack,
@@ -119,8 +142,8 @@ block can't be lost. If the idle context (kmain) calls it, it sleeps in `hlt` in
 ## Idle
 Every CPU ends in `sched_idle()`. If a thread is ready, or another CPU's queue has one it may steal, it switches to it.
 Otherwise it programs only its next timer event (no periodic tick) and does `sti; hlt`. The `sti` shadow means a
-wake-up interrupt can't arrive between the check and the `hlt`. The bootstrap CPU still wakes 100 times a second for
-`kernel_services_thread` (network, USB and Wayland polling every 10 ms) until those drivers use MSI + wait queues.
+wake-up interrupt can't arrive between the check and the `hlt`. With the GUI disabled, an idle system takes no timer
+or device interrupts at all ([../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
 
 ## Tests
 `make test` step 4 (q35, `-smp 4`) checks `[ACPI] MADT: 4 CPUs`, `[APIC] IOAPIC routing active`,

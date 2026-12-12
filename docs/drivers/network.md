@@ -37,14 +37,22 @@ IPv4 frames from other interfaces are ignored; their ARP frames are only used by
 Later work: per-interface IPv4 configuration, a routing table that picks the interface per destination, link-down
 handling (rebind + new DHCP lease), and IPv6.
 
-### Polling and the switch to MSI
-There is no interrupt infrastructure yet, so `kernel_services_thread` (`kernel/core/main.c`) calls `net_tick()` →
-`network_interface_poll_all()` once per scheduler round, and socket syscalls call `net_tick()` while they wait.
-A poll costs one descriptor read in DMA memory for e1000, e1000e, igc, r8169 and virtio-net, and one I/O port read for
-RTL8139. Every driver masks its interrupts (`IMC`, `IntrMask`, virtio `NO_INTERRUPT` + no MSI-X vector).
-To move to MSI/MSI-X (phase H1): unmask the receive interrupt in each driver, call `network_interface_poll()` for that
-interface from the handler (or wake a network thread from it), and drop the per-round polling. The driver callbacks
-stay the same.
+### Interrupts and the network thread (S7)
+Every NIC driver attaches its interrupt with `pci_attach_interrupt` (`pci_attach_interrupt_without_msix` for igc,
+`virtio_transport_attach_interrupt` for virtio-net), unmasks its receive and link causes and sets
+`interrupt_driven` on its interface. The handler reads and acknowledges the cause register (`ICR`, `ISR`,
+`IntrStatus`, the virtio ISR on INTx) and calls `network_request_service()`, which is interrupt-safe and wakes the
+network thread (`kernel/net/core/net.c`).
+
+The network thread polls every interface with a budget of `NETWORK_INTERFACE_POLL_BUDGET` frames, runs ARP, DHCP and
+TCP timers, asks the kernel services thread to wake socket waiters (`KERNEL_SERVICE_IO_NOTIFY`) when frames arrived,
+then sleeps until the next interrupt or the earliest stack deadline (`network_next_deadline`: DHCP retry, link
+self-test, bind retry, TCP retransmit). When the budget runs out it yields and polls again. An interface without an
+interrupt makes the thread wake once per tick. Socket syscalls no longer poll: they sleep in `linux_io_wait` until
+that notification. TCP queues outgoing data and calls `network_request_service()` too.
+
+With nothing to do, the network costs no wakeups (see [../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
+r8169 and igc have no QEMU model, so their interrupt paths are untested.
 
 ### Boot self-test
 At boot every interface sends an ARP request for 10.0.2.2 (the QEMU user-network gateway) with sender address 0.0.0.0,
@@ -102,7 +110,8 @@ Intel Management Engine (ME/AMT). What the driver does and what it does not do y
 ### virtio-net
 Uses the shared modern virtio-pci transport `hal/bus/virtio.c` (also used by virtio-blk): the vendor capability walk
 maps the common, notify and device-config regions, `virtio_transport_negotiate` does the status handshake, `virtio_transport_setup_queue`
-builds a split virtqueue with interrupts suppressed. Features negotiated: `VERSION_1`, `MAC`, `STATUS` (link state). Queue 0 receives,
+builds a split virtqueue. The receive queue interrupts (MSI-X or INTx); the transmit queue has its interrupts suppressed
+and is reclaimed on the next send. Features negotiated: `VERSION_1`, `MAC`, `STATUS` (link state). Queue 0 receives,
 queue 1 transmits, 32 entries each, one 2 KB buffer per descriptor with the 12-byte `virtio_net_hdr` in front.
 The legacy (I/O port) transport is not supported: QEMU's transitional device offers both, and modern-only devices
 (`disable-legacy=on`, ID 1041) work the same way.
@@ -123,7 +132,7 @@ autonegotiation state, which BIOS/UEFI normally leaves it in.
 ### Intel I225/I226 (untested)
 Written from the public Linux `igc` register layout. Device reset (`CTRL.DEV_RST`), NVM auto-read wait, queue 0 with
 advanced one-buffer descriptors (`SRRCTL.DESCTYPE` = 1, 2 KB buffers), transmit write-back threshold 0 so every
-descriptor with RS reports DONE immediately (needed for polling). Not implemented: PHY access (the internal GPY PHY
+descriptor with RS reports DONE immediately, so transmit slots free up without a transmit interrupt. Not implemented: PHY access (the internal GPY PHY
 autonegotiates on its own), EEE, flow control, the I225 stepping workarounds.
 
 ### Wi-Fi

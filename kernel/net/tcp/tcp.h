@@ -40,4 +40,7 @@ void tcp_close(struct tcp_pcb *p);
 /* Called by net stack — do not use directly. */
 void tcp_init(void);
 void tcp_rx(ip4_t src, const uint8_t *seg, uint16_t len);
-void tcp_tick(void);
+/* Runs retransmit and TIME_WAIT timers elapsed_ticks forward and sends queued data. */
+void tcp_tick(uint32_t elapsed_ticks);
+/* Ticks until the earliest running timer fires, 0 = none. */
+uint32_t tcp_next_timer_ticks(void);

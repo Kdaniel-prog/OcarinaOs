@@ -5,7 +5,7 @@
 - Personalities: Linux ELF (~190 syscalls: threads, futex, fork/exec, signals, epoll, mmap; static glibc programs and busybox run: [linux-abi.md](linux-abi.md)), Windows PE64 (a few NT calls), Mach-O (test only).
 - Desktop: userspace compositor over `/dev/fb0` + AF_UNIX + `/dev/shm`. OOBE setup wizard runs as a client.
 - Network: interface layer + e1000, e1000e, virtio-net, RTL8139 verified in QEMU (DHCP lease, ARP round trips); RTL8111/8168/8125 and I225/I226 written but untested. Shared PCI driver enumerates all functions.
-- Storage: block layer with AHCI, NVMe, virtio-blk and ATA PIO drivers; disks with ext4 or FAT32 mount at `/mnt/<disk>`. Audio: Intel HDA playback/capture DMA. Full hardware matrix: [hardware.md](hardware.md).
+- Storage: block layer with AHCI, NVMe, virtio-blk, USB mass storage and ATA PIO drivers; disks with ext4 or FAT32 mount at `/mnt/<disk>`. Audio: ALSA `/dev/snd` on Intel HDA and virtio-snd. Input: PS/2, USB boot keyboards and mice, report-protocol HID (gamepads, tablets) as evdev nodes. Every PCI driver is interrupt-driven. Full hardware matrix: [hardware.md](hardware.md).
 - Graphics: BGA / VirtIO-GPU 2D, DRM/KMS on `/dev/dri/card0`, virgl 3D commands verified in QEMU (no Mesa yet). See [drivers/graphics.md](drivers/graphics.md).
 
 ## Strategy: games

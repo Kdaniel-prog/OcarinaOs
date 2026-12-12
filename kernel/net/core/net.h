@@ -52,8 +52,9 @@ static inline uint16_t inet_cksum(const void *data, size_t len){
 #define IP_PROTO_UDP   17
 
 /* ── Stack entry points ───────────────────────────────────────────────────── */
-void net_init(void);   /* after the NIC drivers registered their interfaces */
-void net_tick(void);   /* polls every interface; called by kernel_services_thread and socket syscalls */
+void net_init(void);   /* after the NIC drivers registered their interfaces; starts the network thread */
+/* Interrupt-safe: wakes the network thread to poll the interfaces (NIC interrupts, queued TCP data). */
+void network_request_service(void);
 
 /* ── Protocol APIs ────────────────────────────────────────────────────────── */
 void arp_init(void);
@@ -71,7 +72,6 @@ int  udp_send(ip4_t dst, uint16_t sport, uint16_t dport,
 
 void tcp_init(void);
 void tcp_rx(ip4_t src, const uint8_t *seg, uint16_t len);
-void tcp_tick(void);
 
 void dhcp_start(void);
 void dhcp_tick(void);

@@ -3,14 +3,18 @@
 #include "usb_hid.h"
 #include "usb_hub.h"
 #include "usb_storage.h"
+#include "hid_report.h"
 #include "net/bluetooth.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
+#include "../../kernel/sched/process.h"
+#include "../../kernel/core/kernel_services.h"
 
 #define USB_MAXIMUM_DEVICES             32
 #define USB_ROUTE_PORT_LIMIT            15
 #define USB_ROUTE_BITS_PER_TIER         4
 #define USB_DEVICE_DESCRIPTOR_PREFIX    8
+#define USB_HID_DESCRIPTOR_SIZE         9
 #define USB_CONNECT_DEBOUNCE_TICKS      10
 #define USB_SUPER_SPEED_PACKET_SIZE     512
 #define USB_HIGH_SPEED_PACKET_SIZE      64
@@ -25,7 +29,6 @@ static const usb_class_driver_t *const class_drivers[] = {
 #define CLASS_DRIVER_COUNT (sizeof(class_drivers) / sizeof(class_drivers[0]))
 
 static usb_device_t *devices[USB_MAXIMUM_DEVICES];
-static int controllers_started = 0;
 
 static const char *speed_name(uint8_t speed) {
     switch (speed) {
@@ -131,6 +134,9 @@ static void interfaces_parse(usb_device_t *device, uint16_t total_length) {
         } else if (descriptor[1] == USB_DESCRIPTOR_ENDPOINT && length >= sizeof(usb_endpoint_descriptor_t)
                    && current && current->endpoint_count < USB_MAXIMUM_INTERFACE_ENDPOINTS) {
             usb_memory_copy(&current->endpoints[current->endpoint_count++], descriptor, sizeof(usb_endpoint_descriptor_t));
+        } else if (descriptor[1] == USB_DESCRIPTOR_HID && length >= USB_HID_DESCRIPTOR_SIZE && current) {
+            // bcdHID, country, descriptor count, then (type, length) pairs; the first pair is the report descriptor.
+            if (descriptor[6] == USB_DESCRIPTOR_HID_REPORT) current->hid_report_descriptor_length = (uint16_t)(descriptor[7] | descriptor[8] << 8);
         }
         offset += length;
     }
@@ -249,11 +255,7 @@ static void root_port_changed(xhci_controller_t *controller, uint8_t port) {
     usb_device_attach(controller, NULL, port, xhci_port_speed(controller, port));
 }
 
-void usb_poll(void) {
-    if (!controllers_started) {
-        controllers_started = 1;
-        xhci_initialize();
-    }
+static void usb_service(void) {
     xhci_process_all_events();
     for (int index = 0; index < xhci_controller_count(); index++) {
         xhci_controller_t *controller = xhci_controller_at(index);
@@ -262,4 +264,19 @@ void usb_poll(void) {
     }
     for (unsigned driver_index = 0; driver_index < CLASS_DRIVER_COUNT; driver_index++)
         if (class_drivers[driver_index]->poll) class_drivers[driver_index]->poll();
+}
+
+/* Enumeration waits for slow devices, so controller start and hotplug run on their own thread. */
+static void usb_thread(void) {
+    serial_puts(hid_report_self_test() ? "[USB] HID report parser self-test: joystick mapped like Linux\n"
+                                       : "[USB] HID report parser self-test FAILED\n");
+    if (!xhci_initialize()) thread_exit();
+    for (;;) {
+        usb_service();
+        xhci_wait_for_work();
+    }
+}
+
+void usb_initialize(void) {
+    kernel_thread_start(usb_thread);
 }

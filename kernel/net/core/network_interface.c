@@ -45,6 +45,7 @@ network_interface_t *network_interface_register(const char *driver_name, const u
     interface->operations = operations;
     interface->driver_context = driver_context;
     interface->polling = 0;
+    interface->interrupt_driven = 0;
     network_interface_refresh_link(interface);
 
     serial_puts("[NET] "); serial_puts(interface->name); serial_puts(" ("); serial_puts(driver_name);
@@ -65,15 +66,23 @@ int network_interface_send(network_interface_t *interface, const uint8_t *frame,
 }
 
 /* The polling flag stops re-entry when the stack sends (and waits for a reply) from inside a receive callback. */
-void network_interface_poll(network_interface_t *interface) {
-    if (!interface || interface->polling) return;
+int network_interface_poll(network_interface_t *interface) {
+    if (!interface || interface->polling) return 0;
     interface->polling = 1;
-    interface->operations->poll(interface, NETWORK_INTERFACE_POLL_BUDGET);
+    int handled = interface->operations->poll(interface, NETWORK_INTERFACE_POLL_BUDGET);
     interface->polling = 0;
+    return handled;
 }
 
-void network_interface_poll_all(void) {
-    for (int index = 0; index < interfaces_registered; index++) network_interface_poll(&interfaces[index]);
+int network_interface_poll_all(int *budget_exhausted) {
+    int received = 0;
+    *budget_exhausted = 0;
+    for (int index = 0; index < interfaces_registered; index++) {
+        int handled = network_interface_poll(&interfaces[index]);
+        if (handled == NETWORK_INTERFACE_POLL_BUDGET) *budget_exhausted = 1;
+        received += handled;
+    }
+    return received;
 }
 
 void network_interface_refresh_link(network_interface_t *interface) {

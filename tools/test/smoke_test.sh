@@ -86,6 +86,32 @@ scheduler_checks=(
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"
     "OCARINA-SCHED-REALTIME-OK|CLOCK_REALTIME from the CMOS clock"
 )
+interrupt_checks=(
+    "(1b36:0010) interrupt: MSI-X|NVMe: MSI-X"
+    "(8086:2922) interrupt: MSI|AHCI: MSI"
+    "(1af4:1001) interrupt: MSI-X|virtio-blk: MSI-X"
+    "(1af4:1000) interrupt: MSI-X|virtio-net: MSI-X"
+    "(8086:10d3) interrupt: MSI-X|e1000e: MSI-X"
+    "(10ec:8139) interrupt: INTx|RTL8139: INTx (no MSI capability)"
+    "(1b36:000d) interrupt: MSI-X|xHCI: MSI-X"
+    "(8086:2668) interrupt: MSI|HD Audio: MSI"
+    "[USB] HID report parser self-test: joystick mapped like Linux|HID report parser maps a joystick like Linux"
+    "[USB-storage] sector 0: OCARINA-TEST-DISK-usb|USB mass storage: read through the block layer"
+    "[USB-storage] sector 1 write verified|USB mass storage: write through the block layer"
+    "USB HID 0627:0001 abs 0=0..32767, 1=0..32767|usb-tablet: own evdev node with EV_ABS ranges"
+    "[ALSA] card 0: HDA Intel, playback, capture|ALSA: HDA card with playback and capture"
+    "[alsa-test] control:|ALSA control: elements, volume write/read, dB TLV"
+    "[alsa-test] playback:|ALSA PCM: WRITEI + DRAIN on period interrupts"
+    "[alsa-test] timer:|ALSA timer: system timer tick read after poll"
+    "[alsa-test] all checks passed|ALSA raw-ioctl test (HDA)"
+    "[USB-storage] sdb removed|USB hot-unplug: block device unregistered"
+    "[evdev] /dev/input/event2 removed|USB hot-unplug: evdev node removed"
+)
+virtio_sound_checks=(
+    "(1af4:1059) interrupt: MSI-X|virtio-snd: MSI-X"
+    "[ALSA] card 0: VirtIO SoundCard, playback, capture|ALSA: virtio-snd card"
+    "[alsa-test] all checks passed|ALSA raw-ioctl test (virtio-snd)"
+)
 
 write_expected_lines() {  # write_expected_lines <file> <checks...>
     local file="$1"; shift
@@ -96,6 +122,31 @@ write_expected_lines() {  # write_expected_lines <file> <checks...>
 report_checks() {         # report_checks <log> <checks...>
     local log="$1"; shift
     for check in "$@"; do expect_line "$log" "${check%%|*}" "${check#*|}"; done
+}
+
+expect_period_interrupts() {  # expect_period_interrupts <log> <test name>
+    if grep -qE 'pcmC0D0p: stopped after [1-9][0-9]* period interrupts' "$1"; then report PASS "$2"; else report FAIL "$2"; fi
+}
+
+# unplug_when_ready <log> <QMP socket> <ready line> <device id>...: once the line is logged, removes the devices over QMP.
+unplug_when_ready() {
+    local log="$1" socket="$2" ready="$3"; shift 3
+    local deadline=$((SECONDS + BOOT_TIMEOUT_SECONDS))
+    until grep -qF -- "$ready" "$log" 2>/dev/null; do
+        [ "$SECONDS" -lt "$deadline" ] && ! grep -qE '\[EXCEPTION\]|PANIC' "$log" 2>/dev/null || return 0
+        sleep "$POLL_INTERVAL_SECONDS"
+    done
+    python3 - "$socket" "$@" <<'PYTHON'
+import json, socket, sys
+connection = socket.socket(socket.AF_UNIX)
+connection.connect(sys.argv[1])
+stream = connection.makefile("rw")
+stream.readline()
+for command in [{"execute": "qmp_capabilities"}] + [{"execute": "device_del", "arguments": {"id": name}} for name in sys.argv[2:]]:
+    stream.write(json.dumps(command) + "\n")
+    stream.flush()
+    stream.readline()
+PYTHON
 }
 
 # The step-6 disks (glibc test program, busybox, ext4 + FAT32 images) build while the kernel compiles.
@@ -137,7 +188,7 @@ fi
 virgl_available=0
 if [ -f "$FIRMWARE" ] && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-vga-gl"'; then virgl_available=1; fi
 
-for disk in nvme sata virtio; do
+for disk in nvme sata virtio usb; do
     truncate -s 64M "$work_directory/$disk.img"
     printf 'OCARINA-TEST-DISK-%s' "$disk" | dd of="$work_directory/$disk.img" conv=notrunc status=none
 done
@@ -146,6 +197,10 @@ write_expected_lines "$work_directory/uefi.expected" "${uefi_checks[@]}"
 write_expected_lines "$work_directory/hardware.expected" "${hardware_checks[@]}"
 write_expected_lines "$work_directory/virgl.expected" "${virgl_checks[@]}"
 write_expected_lines "$work_directory/linux.expected" "${linux_compatibility_checks[@]}"
+write_expected_lines "$work_directory/interrupts.expected" "${interrupt_checks[@]}"
+write_expected_lines "$work_directory/virtio_sound.expected" "${virtio_sound_checks[@]}"
+virtio_sound_available=0
+if qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-sound-pci"'; then virtio_sound_available=1; fi
 disks_ready=0
 if wait "$disks_process"; then disks_ready=1; fi
 memory_disk_ready=0
@@ -186,6 +241,24 @@ boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directo
     -netdev user,id=network1 -device rtl8139,netdev=network1 \
     -netdev user,id=network2 -device e1000e,netdev=network2 \
     -audiodev none,id=audio0 -device intel-hda -device hda-duplex,audiodev=audio0 &
+# Step 11: every interrupt-driven driver at once; the USB disk and tablet are unplugged over QMP after the ALSA test.
+for disk in nvme sata virtio; do truncate -s 64M "$work_directory/interrupts_$disk.img"; done
+unplug_when_ready "$work_directory/interrupts.log" "$work_directory/qmp.socket" "[alsa-test] all checks passed" usbdisk usbtablet &
+boot_until "$work_directory/interrupts.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/interrupts.expected" -- \
+    -machine q35 -smp 2 -m 1G -cdrom ocarina.iso -qmp unix:"$work_directory/qmp.socket",server,nowait \
+    -device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0,id=usbtablet \
+    -drive file="$work_directory/usb.img",if=none,id=usbdrive,format=raw -device usb-storage,bus=xhci.0,drive=usbdrive,id=usbdisk \
+    -drive file="$work_directory/interrupts_nvme.img",if=none,id=nvme0,format=raw -device nvme,serial=ocarina1,drive=nvme0 \
+    -drive file="$work_directory/interrupts_sata.img",if=none,id=sata0,format=raw -device ide-hd,drive=sata0,bus=ide.0 \
+    -drive file="$work_directory/interrupts_virtio.img",if=none,id=virtio0,format=raw -device virtio-blk-pci,drive=virtio0 \
+    -netdev user,id=network0 -device virtio-net-pci,netdev=network0 \
+    -netdev user,id=network1 -device rtl8139,netdev=network1 \
+    -netdev user,id=network2 -device e1000e,netdev=network2 \
+    -audiodev none,id=audio0 -device intel-hda -device hda-duplex,audiodev=audio0 &
+if [ "$virtio_sound_available" -eq 1 ]; then
+    boot_until "$work_directory/virtio_sound.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/virtio_sound.expected" -- \
+        -machine q35 -m 512M -cdrom ocarina.iso -audiodev none,id=audio0 -device virtio-sound-pci,audiodev=audio0 &
+fi
 if [ "$virgl_available" -eq 1 ]; then
     # virgl renders with host OpenGL; SDL's offscreen driver provides it headless (WSLg or a desktop session).
     SDL_VIDEODRIVER=offscreen boot_until "$work_directory/virgl.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/virgl.expected" -- \
@@ -252,6 +325,18 @@ if [ "$scheduler_disk_ready" -eq 1 ]; then
 else
     report FAIL "scheduler test disk (see tools/test/make_scheduler_disk.sh)"
     tail -5 "$work_directory/scheduler_disk.log"
+fi
+
+echo "== 11. Interrupt-driven drivers, USB, ALSA"
+report_checks "$work_directory/interrupts.log" "${interrupt_checks[@]}"
+expect_period_interrupts "$work_directory/interrupts.log" "HD Audio: playback driven by period interrupts"
+expect_no_crash "$work_directory/interrupts.log" "no CPU exception (interrupts, USB unplug)"
+if [ "$virtio_sound_available" -eq 1 ]; then
+    report_checks "$work_directory/virtio_sound.log" "${virtio_sound_checks[@]}"
+    expect_period_interrupts "$work_directory/virtio_sound.log" "virtio-snd: playback driven by period interrupts"
+    expect_no_crash "$work_directory/virtio_sound.log" "no CPU exception (virtio-snd)"
+else
+    echo "  SKIP virtio-snd: this QEMU has no virtio-sound-pci"
 fi
 
 echo
