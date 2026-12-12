@@ -50,7 +50,7 @@
     </div>
 
     <!-- Shared heading of every page after the welcome page -->
-    <div class="setup-heading" data-routes="accessibility keyboard timezone datetime network edition disk account privacy apps summary">
+    <div class="setup-heading" data-routes="accessibility keyboard timezone datetime network edition disk disk-erase disk-manual disk-format account privacy apps summary">
       <div><div class="setup-eyebrow"></div><h1 class="setup-title"></h1><p class="setup-lead"></p></div>
       <div class="read-aloud-control"><span class="read-aloud-shortcut"><span class="keycap">Ctrl</span>+<span class="keycap">Alt</span>+<span class="keycap">R</span></span><div class="read-aloud-button" role="button" aria-label="Read aloud" title="Read aloud"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt=""></div></div>
     </div>
@@ -244,42 +244,107 @@
       <div class="setup-footer"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
     </div>
 
-    <!-- 8. Disk -->
-    <div class="setup-page" data-routes="disk" data-title="Where should OcarinaOs go?" data-lead="Choose the disk and how to use it. Nothing changes until you press Install on the summary page.">
+    <!-- 8. Disk: pick the disk, then how to install on it. #disk: beside Windows (the default), #disk-erase: "Erase this disk" chosen -->
+    <div class="setup-page" data-routes="disk disk-erase" data-title="Where should OcarinaOs go?" data-lead="Choose a disk, then how to use it. Nothing changes until you press Install on the summary page.">
       <div class="setup-body">
-        <div class="timezone-pickers" style="margin:0 0 14px"><label>Disk<span class="dropdown" style="min-width:460px"><span style="display:flex;align-items:center;gap:10px"><img class="icon" src="icons/ic_fluent_hard_drive_20_regular.svg" alt="" style="width:18px;height:18px">Samsung SSD 990 PRO 1 TB · NVMe · 1000 GB</span></span></label><span class="setup-hint" style="margin:0 0 10px">2 disks found</span></div>
-        <div class="option-cards" style="grid-template-columns: repeat(3, 1fr)">
-          <div class="option-card selected"><span class="radio on"></span>
-            <img class="icon option-icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt="" style="width:40px;height:40px">
-            <h2>Use the whole disk</h2>
-            <p>Samsung SSD 990 PRO 1 TB. The simplest choice for a new or spare disk.</p>
-            <p class="danger-text">Erases everything on this disk</p>
+        <div class="setup-label">Disk <small>3 found</small></div>
+        <div class="disk-cards">
+          <div class="disk-card selected"><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt=""><div><b>Samsung 990 PRO</b><small>1 TB · NVMe</small><span class="disk-contents">Windows 11 · 410 GB used</span></div><span class="radio on"></span></div>
+          <div class="disk-card"><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt=""><div><b>WD Blue</b><small>2 TB · SATA</small><span class="disk-contents">Data, NTFS · “Games”</span></div><span class="radio"></span></div>
+          <div class="disk-card unavailable" aria-disabled="true"><img class="icon" src="icons/ic_fluent_usb_stick_24_regular.svg" alt=""><div><b>SanDisk Ultra USB stick</b><small>32 GB · USB</small><span class="disk-contents">Setup is running from it</span></div></div>
+        </div>
+        <div class="setup-hint disk-reassurance"><img class="icon" src="icons/ic_fluent_shield_checkmark_24_regular.svg" alt="">Your other disks will not be changed.</div>
+        <div class="setup-label">How should OcarinaOs use the Samsung 990 PRO?</div>
+        <div class="method-cards">
+          <div class="method-card" data-selected-on="disk"><span class="radio"></span><img class="icon" src="icons/ic_fluent_split_vertical_24_regular.svg" alt=""><div><b>Install beside Windows 11 <span class="pill">Recommended</span></b><small>Keeps Windows and all your files</small></div></div>
+          <div class="method-card" data-selected-on="disk-erase"><span class="radio"></span><img class="icon" src="icons/ic_fluent_delete_20_regular.svg" alt=""><div><b>Erase this disk</b><small>Deletes everything on it</small></div></div>
+          <div class="method-card advanced"><img class="icon" src="icons/ic_fluent_wrench_20_regular.svg" alt=""><div><b>Manual partitioning <span class="pill">Advanced</span></b><small>Create, resize and format partitions</small></div><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></div>
+        </div>
+        <div class="method-detail" data-routes="disk">
+          <div class="partition-preview">
+            <span>Now</span>
+            <div class="partition-bar"><div class="esp" style="flex:0 0 44px">EFI</div><div class="ntfs" style="flex:930;--used:44%">Windows 11 (C:) · NTFS<small>930 GB · 410 GB used</small></div><div class="recovery" style="flex:0 0 88px">Recovery<small>1 GB</small></div></div>
+            <span>After</span>
+            <div class="partition-bar"><div class="esp" style="flex:0 0 44px">EFI</div><div class="ntfs" style="flex:600;--used:68%">Windows 11 (C:) · NTFS<small>600 GB · 190 GB free</small></div><span class="split-handle" role="slider" aria-label="Space for Windows 11" aria-valuenow="600"></span><div class="ocarina" style="flex:330">OcarinaOs · ext4<small>330 GB · new</small></div><div class="recovery" style="flex:0 0 88px">Recovery<small>1 GB</small></div></div>
           </div>
-          <div class="option-card"><span class="radio"></span>
-            <img class="icon option-icon" src="icons/ic_fluent_split_vertical_24_regular.svg" alt="" style="width:40px;height:40px">
-            <h2>Install beside Windows 11</h2>
-            <p>Keeps Windows and your files. Choose which system starts when the computer turns on.</p>
-            <p class="muted">Shrinks the Windows partition</p>
+          <div class="split-sizes">
+            <label>Windows 11 keeps<span class="text-field filled">600</span>GB</label>
+            <label>OcarinaOs gets<span class="text-field filled">330</span>GB</label>
+            <span class="setup-hint">Drag the handle or type a size. Windows needs at least 430 GB, OcarinaOs at least 40 GB.</span>
           </div>
-          <div class="option-card"><span class="radio"></span>
-            <img class="icon option-icon" src="icons/ic_fluent_wrench_20_regular.svg" alt="" style="width:40px;height:40px">
-            <h2>Manual partitioning</h2>
-            <p>For experts: create, resize and format partitions yourself.</p>
-            <p class="muted">Needs an EFI partition and a root partition</p>
+          <div class="method-notes">
+            <span><img class="icon" src="icons/ic_fluent_power_24_regular.svg" alt="">When the computer starts, a menu lets you choose Windows 11 or OcarinaOs.</span>
+            <span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">The existing EFI partition is reused, not erased.</span>
           </div>
         </div>
-        <div class="partition-preview">
-          <span>Now</span>
-          <div class="partition-bar erased"><div class="esp" style="flex:0 0 46px">EFI</div><div class="ntfs" style="flex:1">Windows 11 · NTFS<small>930 GB · 412 GB used</small></div><div class="recovery" style="flex:0 0 90px">Recovery<small>1 GB</small></div></div>
-          <span>After</span>
-          <div class="partition-bar"><div class="esp" style="flex:0 0 120px">ESP · FAT32<small>1 GB</small></div><div class="ocarina" style="flex:1">OcarinaOs · ext4<small>999 GB · system, apps and your files</small></div></div>
-        </div>
-        <div class="erase-confirmation"><img class="icon" src="icons/ic_fluent_warning_24_color.svg" alt="">
-          <div><b>This will erase all data on Samsung SSD 990 PRO 1 TB</b><small>Windows 11 and 412 GB of files on this disk will be deleted. This cannot be undone.</small></div>
-          <label><span class="checkbox"></span>I understand, erase this disk</label>
+        <div class="method-detail" data-routes="disk-erase">
+          <div class="partition-preview">
+            <span>Now</span>
+            <div class="partition-bar erased"><div class="esp" style="flex:0 0 44px">EFI</div><div class="ntfs" style="flex:930;--used:44%">Windows 11 (C:) · NTFS<small>930 GB · 410 GB used</small></div><div class="recovery" style="flex:0 0 88px">Recovery<small>1 GB</small></div></div>
+            <span>After</span>
+            <div class="partition-bar"><div class="esp" style="flex:0 0 120px">EFI · FAT32<small>1 GB</small></div><div class="ocarina" style="flex:1">OcarinaOs · ext4<small>930 GB · system, apps and your files</small></div></div>
+          </div>
+          <div class="erase-confirmation"><img class="icon" src="icons/ic_fluent_warning_24_color.svg" alt="">
+            <div><b>This will erase all data on the Samsung 990 PRO (1 TB)</b><small>Windows 11 and 410 GB of files on this disk will be deleted. This cannot be undone.</small></div>
+            <label><span class="checkbox"></span>I understand, erase this disk</label>
+          </div>
         </div>
       </div>
-      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_info_20_regular.svg" alt="">Tick “I understand, erase this disk” to continue.</span><span class="button">Back</span><span class="button accent disabled" aria-disabled="true">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+      <div class="setup-footer" data-routes="disk"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+      <div class="setup-footer" data-routes="disk-erase"><span class="note"><img class="icon" src="icons/ic_fluent_info_20_regular.svg" alt="">Tick “I understand, erase this disk” to continue.</span><span class="button">Back</span><span class="button accent disabled" aria-disabled="true">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- 8b. Disk → Manual partitioning: the partition editor on disk 1 (#disk-manual), with the Format dialog open (#disk-format) -->
+    <div class="setup-page" data-routes="disk-manual disk-format" data-title="Manual partitioning" data-lead="For experts. Plan the partitions yourself. Nothing is written until you press Install on the summary page.">
+      <div class="setup-body">
+        <div class="partition-toolbar">
+          <div class="segmented disk-tabs"><span class="selected"><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt="">Samsung 990 PRO · 1 TB</span><span><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt="">WD Blue · 2 TB</span></div>
+          <div class="partition-actions">
+            <span class="button"><img class="icon" src="icons/ic_fluent_add_20_regular.svg" alt="">New</span>
+            <span class="button"><img class="icon" src="icons/ic_fluent_delete_20_regular.svg" alt="">Delete</span>
+            <span class="button"><img class="icon" src="icons/ic_fluent_resize_20_regular.svg" alt="">Resize</span>
+            <span class="button" data-selected-on="disk-format"><img class="icon" src="icons/ic_fluent_eraser_20_regular.svg" alt="">Format</span>
+            <span class="button"><img class="icon" src="icons/ic_fluent_table_add_20_regular.svg" alt="">New partition table</span>
+          </div>
+        </div>
+        <div class="partition-bar"><div class="esp" style="flex:0 0 44px">EFI</div><div class="msr" style="flex:0 0 14px"></div><div class="ntfs selected" style="flex:930;--used:44%">Windows 11 (C:) · NTFS<small>930 GB · 410 GB used</small></div><div class="recovery" style="flex:0 0 88px">Recovery<small>1 GB</small></div></div>
+        <table class="partition-table">
+          <thead><tr><th>Partition</th><th>File system</th><th>Size</th><th>Used</th><th>Mount point</th><th>Label</th></tr></thead>
+          <tbody>
+            <tr><td><div class="partition-name"><span class="partition-swatch esp"></span><span>EFI system partition<small>nvme0n1p1</small></span></div></td><td>FAT32</td><td>100 MB</td><td>32 MB</td><td class="mount-missing">Not set</td><td>SYSTEM</td></tr>
+            <tr><td><div class="partition-name"><span class="partition-swatch msr"></span><span>Microsoft reserved<small>nvme0n1p2</small></span></div></td><td class="muted">None</td><td>16 MB</td><td class="muted">–</td><td class="muted">–</td><td class="muted">–</td></tr>
+            <tr class="selected"><td><div class="partition-name"><span class="partition-swatch ntfs"></span><span>Windows 11 (C:)<small>nvme0n1p3</small></span></div></td><td>NTFS</td><td>930 GB</td><td>410 GB</td><td class="muted">–</td><td>Windows</td></tr>
+            <tr><td><div class="partition-name"><span class="partition-swatch recovery"></span><span>Windows recovery<small>nvme0n1p4</small></span></div></td><td>NTFS</td><td>1 GB</td><td>520 MB</td><td class="muted">–</td><td>Recovery</td></tr>
+          </tbody>
+        </table>
+        <div class="partition-warning"><img class="icon" src="icons/ic_fluent_warning_24_color.svg" alt="">
+          <div><b>Not ready to install yet</b><small>Create a root partition ( / ) of at least 40 GB, and set the EFI system partition’s mount point to /boot/efi.</small></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="button">Back</span><span class="button accent disabled" aria-disabled="true">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+      <div class="setup-dialog-scrim" data-routes="disk-format">
+        <div class="setup-dialog" role="dialog" aria-label="Format Windows 11 (C:)">
+          <div class="setup-dialog-header"><img class="icon" src="icons/ic_fluent_eraser_20_regular.svg" alt=""><div><b>Format Windows 11 (C:)</b><small>nvme0n1p3 · NTFS · 930 GB on the Samsung 990 PRO</small></div><span class="dialog-close" role="button" aria-label="Close"><img class="icon" src="icons/ic_fluent_dismiss_16_regular.svg" alt=""></span></div>
+          <div class="setup-dialog-body">
+            <div class="field"><span>File system</span><div class="dropdown open">ext4</div>
+              <div class="dropdown-list" role="listbox">
+                <span class="selected" role="option">ext4<small>Linux, best for OcarinaOs</small></span>
+                <span role="option">FAT32<small>EFI partition, small USB sticks</small></span>
+                <span role="option">exFAT<small>Large USB drives, any computer</small></span>
+                <span role="option">NTFS<small>Shared with Windows</small></span>
+                <span role="option">swap<small>Extra memory for OcarinaOs</small></span>
+              </div>
+            </div>
+            <div class="format-side">
+              <label class="field"><span>Label</span><span class="text-field focused">OcarinaOs<span class="text-caret" style="margin-left:-8px"></span></span><span class="setup-hint" style="margin:0">The name shown in File Explorer</span></label>
+              <div class="erase-confirmation"><img class="icon" src="icons/ic_fluent_warning_24_color.svg" alt="">
+                <div><b>Deletes Windows 11 and 410 GB of files</b><small>Windows will no longer start. This cannot be undone.</small></div>
+              </div>
+            </div>
+          </div>
+          <div class="setup-dialog-footer"><span class="button">Cancel</span><span class="button danger"><img class="icon" src="icons/ic_fluent_eraser_20_regular.svg" alt="">Format C:</span></div>
+        </div>
+      </div>
     </div>
 
     <!-- 9. Account -->
@@ -439,7 +504,8 @@ const SETUP_STEPS = [
   ["privacy", "Privacy"], ["apps", "Apps"], ["summary", "Summary"], ["progress", "Install"], ["done", "Done"],
 ];
 const route = document.body.dataset.route;
-const currentStep = SETUP_STEPS.findIndex(([stepRoute]) => stepRoute === route);
+const stepOfRoute = route.replace(/-.*/, "");
+const currentStep = SETUP_STEPS.findIndex(([stepRoute]) => stepRoute === stepOfRoute);
 const tick = `<img class="icon" src="icons/ic_fluent_checkmark_16_filled.svg" alt="">`;
 document.querySelector(".setup-steps").innerHTML = SETUP_STEPS.map(([, label], index) => {
   const state = index < currentStep ? "done" : index === currentStep ? "current" : "";
