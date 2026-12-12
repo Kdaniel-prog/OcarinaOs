@@ -1,12 +1,15 @@
-/* kernel/net/core/net.c — network stack: interface binding, ARP, IPv4, UDP, DHCP (see docs/drivers/network.md). */
+/* kernel/net/core/net.c — network stack: the network thread, interface binding, ARP, IPv4, UDP, DHCP (see docs/drivers/network.md). */
 #include "net.h"
 #include "network_interface.h"
+#include "tcp.h"
 #include "../../hal/platform/serial.h"
+#include "../../hal/platform/system_timer.h"
+#include "../../kernel/sched/sched.h"
+#include "../../kernel/core/kernel_services.h"
 #include <stdint.h>
 
-extern volatile uint64_t tick_count;
-
-#define TICKS_PER_SECOND            100
+#define TICKS_PER_SECOND            SYSTEM_TIMER_FREQUENCY_HZ
+#define DHCP_RETRY_TICKS            (5 * TICKS_PER_SECOND)
 #define BIND_RETRY_TICKS            TICKS_PER_SECOND
 #define LINK_SELF_TEST_RETRY_TICKS  TICKS_PER_SECOND
 #define LINK_SELF_TEST_ATTEMPTS     5
@@ -31,6 +34,8 @@ typedef struct {
 static link_self_test_t link_self_tests[NETWORK_INTERFACE_MAXIMUM];
 
 static void arp_rx(network_interface_t *interface, const uint8_t *frame, uint16_t length);
+static void network_thread(void);
+static uint64_t dhcp_next_discover_tick;
 
 static void net_rx_frame(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
     if (length < ETH_HDR_LEN) return;
@@ -185,14 +190,6 @@ void arp_announce(void) {
     if (bound_interface) arp_send(bound_interface, ARP_OPERATION_REQUEST, broadcast_mac, g_my_ip, unknown_mac, g_my_ip);
 }
 
-void net_tick(void) {
-    network_interface_poll_all();
-    link_self_test_tick();
-    if (!bound_interface) { net_bind_interface(); return; }
-    dhcp_tick();
-    tcp_tick();
-}
-
 void net_init(void) {
     arp_init();
     ip4_init();
@@ -202,6 +199,7 @@ void net_init(void) {
     link_self_test_start();
     net_bind_interface();
     if (!bound_interface) serial_puts("[net] no interface with link yet\n");
+    if (network_interface_count()) kernel_thread_start(network_thread);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -353,12 +351,70 @@ static void dhcp_rx(ip4_t source, uint16_t source_port, const uint8_t *data, uin
     }
 }
 
-static int g_dhcp_timer = 0;
 void dhcp_start(void){
     udp_register(DHCP_CLIENT_PORT, dhcp_rx);
+    dhcp_next_discover_tick = tick_count + DHCP_RETRY_TICKS;
     dhcp_send_discover();
 }
 void dhcp_tick(void){
-    if(g_dhcp_done) return;
-    if(++g_dhcp_timer > 500){ g_dhcp_timer=0; dhcp_send_discover(); }
+    if(g_dhcp_done || tick_count < dhcp_next_discover_tick) return;
+    dhcp_next_discover_tick = tick_count + DHCP_RETRY_TICKS;
+    dhcp_send_discover();
+}
+
+/* ── Network thread (see docs/drivers/network.md, "Interrupts and the network thread") ── */
+
+static wait_queue_t network_wait_queue = WAIT_QUEUE_INITIALIZER;
+static volatile uint32_t network_work_pending;
+static uint64_t tcp_last_tick;
+
+void network_request_service(void) {
+    __atomic_store_n(&network_work_pending, 1, __ATOMIC_RELEASE);
+    wait_queue_wake_all(&network_wait_queue);
+}
+
+static int network_work_is_pending(void *context) {
+    (void)context;
+    return network_work_pending != 0;
+}
+
+static uint64_t earliest_deadline(uint64_t first, uint64_t second) {
+    if (!first) return second;
+    if (!second) return first;
+    return first < second ? first : second;
+}
+
+/* Every timer the stack owns, as one deadline (0 = none): the thread sleeps until then or the next interrupt. */
+static uint64_t network_next_deadline(void) {
+    uint64_t deadline = 0;
+    for (int index = 0; index < network_interface_count(); index++) {
+        if (link_self_tests[index].pending) deadline = earliest_deadline(deadline, link_self_tests[index].next_attempt_tick);
+        if (!network_interface_at(index)->interrupt_driven) deadline = earliest_deadline(deadline, tick_count + 1);
+    }
+    if (!bound_interface && network_interface_count()) deadline = earliest_deadline(deadline, next_bind_attempt_tick);
+    if (bound_interface && !g_dhcp_done) deadline = earliest_deadline(deadline, dhcp_next_discover_tick);
+    uint64_t tcp_ticks = tcp_next_timer_ticks();
+    if (tcp_ticks) deadline = earliest_deadline(deadline, tcp_last_tick + tcp_ticks);
+    return deadline;
+}
+
+static void network_thread(void) {
+    tcp_last_tick = tick_count;
+    for (;;) {
+        __atomic_store_n(&network_work_pending, 0, __ATOMIC_RELEASE);
+        int budget_exhausted;
+        int received = network_interface_poll_all(&budget_exhausted);
+        link_self_test_tick();
+        if (!bound_interface) net_bind_interface();
+        else dhcp_tick();
+        tcp_tick((uint32_t)(tick_count - tcp_last_tick));
+        tcp_last_tick = tick_count;
+        if (received) kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
+        if (budget_exhausted) {
+            // More frames are waiting: let other threads run, then poll again.
+            sched_yield();
+            continue;
+        }
+        wait_queue_wait_timeout(&network_wait_queue, network_work_is_pending, NULL, network_next_deadline());
+    }
 }

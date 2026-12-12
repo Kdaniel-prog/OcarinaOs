@@ -22,7 +22,7 @@ NASMFLAGS := -f elf64
 
 # ── Kernel sources ────────────────────────────────────────────────────────────
 
-C_SRCS  := kernel/core/main.c \
+C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             hal/platform/serial.c \
             hal/display/fb.c \
             hal/display/gfx.c \

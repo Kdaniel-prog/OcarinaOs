@@ -175,12 +175,20 @@ thread_t *sched_run_queue_head(void) {
 
 // ── Wait queues ───────────────────────────────────────────────────────────────
 
-void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context) {
+static void wait_queue_remove(wait_queue_t *queue, thread_t *thread) {
+    thread_t **link = &queue->head;
+    while (*link && *link != thread) link = &(*link)->wait_next;
+    if (*link) *link = thread->wait_next;
+    thread->wait_next = NULL;
+}
+
+int wait_queue_wait_timeout(wait_queue_t *queue, int (*condition)(void *context), void *context, uint64_t deadline_tick) {
     for (;;) {
         uint64_t flags = spinlock_acquire_save(&scheduler_lock);
-        if (condition(context)) {
+        int satisfied = condition(context);
+        if (satisfied || (deadline_tick && tick_count >= deadline_tick)) {
             spinlock_release_restore(&scheduler_lock, flags);
-            return;
+            return satisfied;
         }
         if (current == &idle_thread) {
             // The idle context cannot block: sleep until the next interrupt, then re-check.
@@ -192,8 +200,32 @@ void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void 
         current->state     = THREAD_BLOCKED;
         current->wait_next = queue->head;
         queue->head        = current;
+        if (deadline_tick) {
+            current->wake_tick  = deadline_tick;
+            current->sleep_next = sleeping_threads;
+            sleeping_threads    = current;
+        }
         sched_switch_locked(flags);
+        // A timeout leaves the thread on the queue, a wake-up leaves it on the sleep list: unlink both.
+        flags = spinlock_acquire_save(&scheduler_lock);
+        wait_queue_remove(queue, current);
+        if (current->wake_tick) sleep_list_remove(current);
+        spinlock_release_restore(&scheduler_lock, flags);
     }
+}
+
+void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context) {
+    wait_queue_wait_timeout(queue, condition, context, 0);
+}
+
+static int sched_never(void *context) {
+    (void)context;
+    return 0;
+}
+
+void sched_sleep_until(uint64_t deadline_tick) {
+    wait_queue_t nobody_wakes = WAIT_QUEUE_INITIALIZER;
+    wait_queue_wait_timeout(&nobody_wakes, sched_never, NULL, deadline_tick);
 }
 
 void wait_queue_wake_all(wait_queue_t *queue) {

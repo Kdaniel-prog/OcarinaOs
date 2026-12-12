@@ -8,6 +8,7 @@
 #include "tcp.h"
 #include "../../kernel/mm/heap.h"
 #include "../../hal/platform/serial.h"
+#include "../../hal/platform/system_timer.h"
 #include <stdint.h>
 
 /* ── TCP header ────────────────────────────────────────────────────────────── */
@@ -76,11 +77,10 @@ struct tcp_pcb {
 };
 
 static struct tcp_pcb g_pcbs[TCP_MAX_PCB];
-static uint32_t g_tcp_tick = 0;
 static uint16_t g_tcp_ephemeral = 49152;
 
 /* ── ISS generator ─────────────────────────────────────────────────────── */
-static uint32_t tcp_iss(void){ return g_tcp_tick * 1000 + 0xA0B1C2D3u; }
+static uint32_t tcp_iss(void){ return (uint32_t)tick_count * 1000 + 0xA0B1C2D3u; }
 
 /* ── TX/RX ring helpers ──────────────────────────────────────────────────── */
 static uint32_t tx_avail(struct tcp_pcb *p){
@@ -250,6 +250,7 @@ int tcp_write(struct tcp_pcb *p, const uint8_t *data, uint32_t len){
     uint32_t avail = tx_avail(p);
     if(len > avail) len = avail;
     tx_write(p, data, len);
+    network_request_service();
     return (int)len;
 }
 
@@ -391,57 +392,66 @@ void tcp_rx(ip4_t src_ip, const uint8_t *seg, uint16_t len){
     }
 }
 
-/* ── Periodic tick (called every 10ms from net_tick) ──────────────────────── */
-void tcp_tick(void){
-    g_tcp_tick++;
+/* ── Timers, run by the network thread with the ticks elapsed since its last pass ── */
+static uint32_t timer_advance(uint32_t *timer, uint32_t elapsed_ticks){
+    *timer = (*timer > elapsed_ticks) ? *timer - elapsed_ticks : 0;
+    return *timer;
+}
+
+/* Sends queued data while the peer's window has room. */
+static void tcp_flush(struct tcp_pcb *p){
+    for(;;){
+        uint32_t in_flight = p->snd_nxt - p->snd_una;
+        if(in_flight >= p->snd_wnd || p->snd_nxt >= p->tx_head) return;
+        uint16_t chunk=(uint16_t)(p->tx_head-p->snd_nxt);
+        if(chunk>TCP_MSS) chunk=TCP_MSS;
+        if(chunk>(p->snd_wnd-in_flight)) chunk=(uint16_t)(p->snd_wnd-in_flight);
+        if(!chunk) return;
+        tcp_send_seg(p, TCP_PSH|TCP_ACK, p->tx_buf + (p->snd_nxt % TCP_TX_BUF_SIZE), chunk, p->snd_nxt);
+        p->snd_nxt += chunk;
+        p->rto_timer = p->rto_ticks;
+    }
+}
+
+void tcp_tick(uint32_t elapsed_ticks){
     for(int i=0;i<TCP_MAX_PCB;i++){
         struct tcp_pcb *p=&g_pcbs[i];
         if(!p->in_use) continue;
 
-        /* TIME_WAIT expiry */
         if(p->state==TCP_TIME_WAIT){
-            if(p->rto_timer>0) p->rto_timer--;
-            else pcb_free(p);
+            if(!timer_advance(&p->rto_timer, elapsed_ticks)) pcb_free(p);
             continue;
         }
 
-        /* Flush TX buffer: send unsent data */
-        if(p->state==TCP_ESTABLISHED){
-            uint32_t in_flight = p->snd_nxt - p->snd_una;
-            if(in_flight < p->snd_wnd && p->snd_nxt < p->tx_head){
-                uint16_t chunk=(uint16_t)(p->tx_head-p->snd_nxt);
-                if(chunk>TCP_MSS) chunk=TCP_MSS;
-                if(chunk>(p->snd_wnd-in_flight)) chunk=(uint16_t)(p->snd_wnd-in_flight);
-                if(chunk>0){
-                    tcp_send_seg(p, TCP_PSH|TCP_ACK,
-                                 p->tx_buf + (p->snd_nxt % TCP_TX_BUF_SIZE),
-                                 chunk, p->snd_nxt);
-                    p->snd_nxt += chunk;
-                    p->rto_timer = p->rto_ticks;
-                }
-            }
+        uint32_t timer_was_running = p->rto_timer;
+        if(p->state==TCP_ESTABLISHED) tcp_flush(p);
+        else if(timer_was_running) timer_advance(&p->rto_timer, elapsed_ticks);
+
+        /* Retransmit from snd_una on timeout */
+        if(p->state==TCP_ESTABLISHED && timer_was_running && !timer_advance(&p->rto_timer, elapsed_ticks) &&
+           p->snd_una!=p->snd_nxt){
+            uint16_t chunk=(uint16_t)(p->snd_nxt-p->snd_una);
+            if(chunk>TCP_MSS) chunk=TCP_MSS;
+            tcp_send_seg(p, TCP_PSH|TCP_ACK, p->tx_buf+(p->snd_una%TCP_TX_BUF_SIZE), chunk, p->snd_una);
+            p->rto_ticks = (p->rto_ticks < 3000) ? p->rto_ticks*2 : 3000;
+            p->rto_timer = p->rto_ticks;
         }
 
-        /* Retransmit on timeout */
-        if(p->rto_timer>0){
-            p->rto_timer--;
-            if(p->rto_timer==0 && p->state==TCP_ESTABLISHED && p->snd_una!=p->snd_nxt){
-                /* Retransmit from snd_una */
-                uint16_t chunk=(uint16_t)(p->snd_nxt-p->snd_una);
-                if(chunk>TCP_MSS) chunk=TCP_MSS;
-                tcp_send_seg(p, TCP_PSH|TCP_ACK,
-                             p->tx_buf+(p->snd_una%TCP_TX_BUF_SIZE),
-                             chunk, p->snd_una);
-                p->rto_ticks = (p->rto_ticks < 3000) ? p->rto_ticks*2 : 3000;
-                p->rto_timer = p->rto_ticks;
-            }
-        }
-
-        /* CLOSE_WAIT: send FIN if app has called close */
+        /* CLOSE_WAIT: send FIN once the application's data is out */
         if(p->state==TCP_CLOSE_WAIT && p->tx_head==p->snd_nxt){
             tcp_send_seg(p, TCP_FIN|TCP_ACK, (void*)0, 0, p->snd_nxt);
             p->snd_nxt++;
             p->state=TCP_LAST_ACK;
         }
     }
+}
+
+uint32_t tcp_next_timer_ticks(void){
+    uint32_t earliest = 0;
+    for(int i=0;i<TCP_MAX_PCB;i++){
+        struct tcp_pcb *p=&g_pcbs[i];
+        if(!p->in_use || !p->rto_timer) continue;
+        if(!earliest || p->rto_timer < earliest) earliest = p->rto_timer;
+    }
+    return earliest;
 }

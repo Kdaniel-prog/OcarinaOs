@@ -138,13 +138,9 @@ static int inet_poll(open_file_t *file) {
     return ready;
 }
 
-/* The network stack has no wakeups yet, so blocked readers re-check every tick. */
-static uint64_t inet_next_event(open_file_t *file) { (void)file; return tick_count + 1; }
-
 static int64_t inet_read(open_file_t *file, void *buffer, uint64_t count) {
     net_sock_t *socket = file->private_data;
     if (!socket->pcb) return -ENOTCONN;
-    net_tick();
     int result = file_wait_ready(file, POLLIN);
     if (result < 0) return result;
     int received = tcp_read(socket->pcb, buffer, (uint32_t)count);
@@ -165,7 +161,7 @@ static void inet_release(open_file_t *file) {
 }
 
 static const file_operations_t inet_operations = {
-    .read = inet_read, .write = inet_write, .poll = inet_poll, .next_event_tick = inet_next_event,
+    .read = inet_read, .write = inet_write, .poll = inet_poll,
     .release = inet_release,
 };
 
@@ -320,8 +316,7 @@ static int64_t inet_connect(open_file_t *file, uint64_t address, uint64_t length
             socket->pcb = NULL;
             return -ETIMEDOUT;
         }
-        net_tick();
-        if (linux_io_wait(tick_count + 1) == WAIT_INTERRUPTED) return -EINTR;
+        if (linux_io_wait(deadline) == WAIT_INTERRUPTED) return -EINTR;
     }
     return 0;
 }
@@ -365,8 +360,7 @@ static int64_t sys_accept4(int64_t fd, uint64_t address, uint64_t length_address
         struct tcp_pcb *connection;
         while (!(connection = tcp_accept(listener->pcb))) {
             if (file->status_flags & O_NONBLOCK) return -EAGAIN;
-            net_tick();
-            if (linux_io_wait(tick_count + 1) == WAIT_INTERRUPTED) return -ERESTARTSYS;
+            if (linux_io_wait(0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
         }
         net_sock_t *socket = net_sock_alloc(SOCK_STREAM);
         if (!socket) { tcp_close(connection); return -ENOMEM; }

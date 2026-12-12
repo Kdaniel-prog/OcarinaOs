@@ -3,6 +3,7 @@
 #include "mm/dma.h"
 #include "mm/heap.h"
 #include "platform/serial.h"
+#include "sched/sched.h"
 #include <stddef.h>
 
 #define BLOCK_DEVICE_MAXIMUM        16
@@ -16,6 +17,8 @@
 static block_device_t block_devices[BLOCK_DEVICE_MAXIMUM];
 static int block_devices_registered = 0;
 static dma_buffer_t block_bounce_buffer;
+static wait_queue_t block_bounce_wait_queue = WAIT_QUEUE_INITIALIZER;   // drivers sleep mid-transfer, so the bounce buffer needs a sleeping lock
+static volatile uint32_t block_bounce_busy;
 
 static void block_copy_bytes(void *destination, const void *source, uint64_t length) {
     uint8_t *destination_bytes = (uint8_t *)destination;
@@ -49,17 +52,17 @@ void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const ch
     }
 }
 
-static int block_transfer(block_device_t *device, uint64_t first_sector, uint32_t sector_count,
-                          void *buffer, int is_write) {
-    if (!device || first_sector > device->sector_count || sector_count > device->sector_count - first_sector) return -1;
-    block_transfer_function_t transfer = is_write ? device->write : device->read;
-    if (!transfer) return -1;
-    if (!block_bounce_buffer.virtual_address && !dma_allocate(BLOCK_BOUNCE_PAGES, &block_bounce_buffer)) return -1;
+static int block_bounce_try_acquire(void *context) {
+    (void)context;
+    return __atomic_exchange_n(&block_bounce_busy, 1, __ATOMIC_ACQUIRE) == 0;
+}
 
+static int block_transfer_locked(block_device_t *device, block_transfer_function_t transfer, uint64_t first_sector,
+                                 uint32_t sector_count, uint8_t *position, int is_write) {
+    if (!block_bounce_buffer.virtual_address && !dma_allocate(BLOCK_BOUNCE_PAGES, &block_bounce_buffer)) return -1;
     uint32_t chunk_limit = BLOCK_BOUNCE_BYTES / device->sector_size;
     if (device->maximum_sectors_per_transfer && device->maximum_sectors_per_transfer < chunk_limit)
         chunk_limit = device->maximum_sectors_per_transfer;
-    uint8_t *position = (uint8_t *)buffer;
     while (sector_count) {
         uint32_t chunk = sector_count < chunk_limit ? sector_count : chunk_limit;
         uint64_t chunk_bytes = (uint64_t)chunk * device->sector_size;
@@ -71,6 +74,18 @@ static int block_transfer(block_device_t *device, uint64_t first_sector, uint32_
         sector_count -= chunk;
     }
     return 0;
+}
+
+static int block_transfer(block_device_t *device, uint64_t first_sector, uint32_t sector_count,
+                          void *buffer, int is_write) {
+    if (!device || first_sector > device->sector_count || sector_count > device->sector_count - first_sector) return -1;
+    block_transfer_function_t transfer = is_write ? device->write : device->read;
+    if (!transfer) return -1;
+    wait_queue_wait(&block_bounce_wait_queue, block_bounce_try_acquire, NULL);
+    int result = block_transfer_locked(device, transfer, first_sector, sector_count, (uint8_t *)buffer, is_write);
+    __atomic_store_n(&block_bounce_busy, 0, __ATOMIC_RELEASE);
+    wait_queue_wake_all(&block_bounce_wait_queue);
+    return result;
 }
 
 int block_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, void *buffer) {

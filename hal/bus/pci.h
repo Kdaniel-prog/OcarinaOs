@@ -54,5 +54,14 @@ uint8_t pci_find_capability(const pci_device_t *device, uint8_t capability_id, u
 int      pci_enable_msi(const pci_device_t *device, uint8_t vector);
 int      pci_enable_msix(const pci_device_t *device, uint16_t entry_index, uint8_t vector);
 uint16_t pci_msix_table_size(const pci_device_t *device);   /* 0 = no MSI-X capability */
-/* Allocate a vector, install handler and enable MSI-X entry 0 or else MSI; returns the vector or -1 (no MSI support). */
-int      pci_attach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context);
+typedef enum {
+    PCI_INTERRUPT_NONE,
+    PCI_INTERRUPT_LEGACY,   /* INTx on the firmware-assigned ISA line; shared and level-triggered */
+    PCI_INTERRUPT_MSI,
+    PCI_INTERRUPT_MSIX,     /* table entry 0 */
+} pci_interrupt_mode_t;
+
+/* Installs handler on MSI-X entry 0, else MSI, else the legacy INTx line, and logs the choice. */
+pci_interrupt_mode_t pci_attach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context);
+/* Undoes pci_attach_interrupt on a driver's error or removal path. */
+void pci_detach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context);

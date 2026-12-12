@@ -1,0 +1,40 @@
+/* kernel/core/kernel_services.c — kernel threads and the deferred-work service thread (see docs/architecture.md, "Kernel threads"). */
+#include "kernel_services.h"
+#include "../../kernel/sched/sched.h"
+#include "../../kernel/sched/process.h"
+#include "../../kernel/linux/wait.h"
+#include "../../kernel/wayland/wayland.h"
+
+static volatile uint32_t pending_services = 0;
+static wait_queue_t services_wait_queue = WAIT_QUEUE_INITIALIZER;
+
+void kernel_thread_start(void (*entry)(void)) {
+    process_t *process = process_create(PERSONALITY_KERNEL);
+    if (!process) return;
+    thread_t *thread = thread_create(process, entry);
+    if (thread) sched_add_thread(thread);
+}
+
+void kernel_services_request(uint32_t services) {
+    __atomic_or_fetch(&pending_services, services, __ATOMIC_SEQ_CST);
+    wait_queue_wake_all(&services_wait_queue);
+}
+
+static int services_pending(void *context) {
+    (void)context;
+    return pending_services != 0;
+}
+
+/* Interrupt handlers cannot touch Linux wait queues, so they hand the wake-up to this thread. */
+static void kernel_services_thread(void) {
+    for (;;) {
+        wait_queue_wait(&services_wait_queue, services_pending, NULL);
+        uint32_t services = __atomic_exchange_n(&pending_services, 0, __ATOMIC_SEQ_CST);
+        if (services & KERNEL_SERVICE_IO_NOTIFY) linux_io_notify();
+        wayland_tick();
+    }
+}
+
+void kernel_services_start(void) {
+    kernel_thread_start(kernel_services_thread);
+}

@@ -35,6 +35,7 @@
 #include "../../kernel/macos/macho_loader.h"
 #include "../../kernel/macos/mach_syscall.h"
 #include "../../kernel/boot/boot_flow.h"
+#include "kernel_services.h"
 #include "../../kernel/wayland/wayland.h"
 #include "../../kernel/net/core/net.h"
 #include "net/network_driver.h"
@@ -145,21 +146,12 @@ static void post_splash_launch(void) {
     linux_start("/boot/setup");
 }
 
-/* Network, USB and Wayland service loop; runs as a normal thread so busy clients cannot starve it (see docs/architecture.md). */
-static void kernel_services_thread(void) {
+/* USB is still polled: its own thread until xHCI interrupts land (see docs/drivers/usb.md). */
+static void usb_thread(void) {
     for (;;) {
-        net_tick();
         usb_poll();
-        wayland_tick();
-        sched_yield();
+        sched_sleep_until(tick_count + 1);
     }
-}
-
-static void kernel_thread_start(void (*entry)(void)) {
-    process_t *process = process_create(PERSONALITY_KERNEL);
-    if (!process) return;
-    thread_t *thread = thread_create(process, entry);
-    if (thread) sched_add_thread(thread);
 }
 
 /* ── Kernel entry point ─────────────────────────────────────────────────── */
@@ -340,7 +332,8 @@ void kmain(void) {
 
     /* ── Boot splash thread ─────────────────────────────────────────── */
     kernel_thread_start(boot_flow_run);
-    kernel_thread_start(kernel_services_thread);
+    kernel_services_start();
+    kernel_thread_start(usb_thread);
 
     sched_idle();
 }
