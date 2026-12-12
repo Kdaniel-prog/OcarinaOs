@@ -125,9 +125,12 @@ boot line reports which case applies.
 
 ### Measured (QEMU q35, 4 CPUs, TCG)
 - Before: a 100 Hz periodic LAPIC tick on the bootstrap CPU, always on; APs were never used.
-- After, GUI processes disabled: 0 timer interrupts per second on the 3 APs. The bootstrap CPU wakes about 98 times
-  a second, all of it for `kernel_services_thread`, which polls the network, USB and the Wayland leftover every 10 ms
-  (the drivers have no interrupts yet). With that thread at 1 Hz, the whole system wakes 1.5 times a second.
+- After, with interrupt-driven drivers and the event-driven kernel services thread (S7), step-4 machine (NVMe, SATA,
+  virtio-blk, three NICs, xHCI keyboard and mouse, HDA), GUI processes disabled: 0 timer interrupts and 0 device
+  interrupts on all 4 CPUs over 60 s of idle. The only wakeups were the injected key presses.
+- Same machine with the GUI on: about 190 timer interrupts, 470 reschedule IPIs and 950 context switches per second.
+  All of it is userspace: the setup wizard renders in a loop (render, commit, `sched_yield`, no blocking wait) and the
+  compositor polls with a 16 ms timeout.
 - `nanosleep(1 ms)`: never early, average 1.22-1.33 ms on a quiet host, single outliers up to 9 ms while `make test`
   runs all its QEMU boots at once (step-10 bound: median under 2 ms).
 - Nice 0 against nice 10 on one CPU: 7.3-8.6 : 1 (ideal 9.3 : 1).

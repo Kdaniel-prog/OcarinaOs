@@ -1,4 +1,4 @@
-/* kernel/core/kernel_services.c — kernel threads and the deferred-work service thread (see docs/architecture.md, "Kernel threads"). */
+/* kernel/core/kernel_services.c — kernel threads and the deferred-work service thread (see docs/drivers/platform.md, "Kernel services thread"). */
 #include "kernel_services.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/sched/process.h"

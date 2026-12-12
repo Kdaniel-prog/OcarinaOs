@@ -1,4 +1,4 @@
-/* kernel/core/kernel_services.h — kernel threads and the deferred-work service thread (see docs/architecture.md, "Kernel threads"). */
+/* kernel/core/kernel_services.h — kernel threads and the deferred-work service thread (see docs/drivers/platform.md, "Kernel services thread"). */
 #pragma once
 #include <stdint.h>
 

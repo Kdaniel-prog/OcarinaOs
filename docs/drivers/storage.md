@@ -7,7 +7,8 @@ Every disk driver fills a `block_device_t` (name, driver name, sector size, sect
 optional `maximum_sectors_per_transfer`) and calls `block_device_register`. The layer:
 
 - keeps up to 16 devices and finds them by name (`block_device_find`), which also rejects duplicate names;
-- names disks like Linux: `sda`, `sdb` (ATA and AHCI), `nvme0n1` (NVMe controller 0, namespace 1), `vda` (virtio-blk).
+- names disks like Linux: `sda`, `sdb` (ATA, AHCI and USB mass storage), `nvme0n1` (NVMe controller 0, namespace 1),
+  `vda` (virtio-blk).
   `block_device_name_with_letter` picks the first free letter;
 - `block_read` / `block_write` take any kernel buffer. They check the range, split the request into chunks and copy
   through one 64 KiB DMA bounce buffer, so driver callbacks always get a physically contiguous, page-aligned buffer;
@@ -15,17 +16,27 @@ optional `maximum_sectors_per_transfer`) and calls `block_device_register`. The 
   (`[NVMe] sector 0: OCARINA-TEST-DISK-nvme`). Only when sector 0 starts with `OCARINA-TEST-DISK-` (the `make test`
   disks) it also writes a pattern to sector 1 and reads it back (`sector 1 write verified`). Real disks never get written.
 
-Not yet: `/dev/sdX` nodes in devfs, partitions (MBR/GPT), a page cache, locking. The bounce buffer is shared, so
-block I/O must stay single-threaded until wait queues and spinlocks exist (phase H1).
+- serializes all I/O on the shared bounce buffer with a sleeping lock (a wait queue plus a busy flag), because
+  drivers sleep mid-transfer;
+- `block_device_unregister` (USB hot-unplug) takes that lock, so the request in flight finishes first, then zeroes
+  the slot. Later I/O on the zeroed slot fails (it has no callbacks), and `block_device_register` reuses free slots.
 
-## Polling instead of interrupts
-There is no interrupt infrastructure for PCI devices yet (MSI/MSI-X comes with phase H1). Every driver submits one
-command and polls its completion with `POLL_UNTIL(condition, timeout)` from `hal/cpu/poll.h`. The delay unit is a
-write to port 0x80, about 1 µs on real chipsets and shorter under QEMU TCG, so timeouts are generous upper bounds.
-Each driver has exactly one place that waits for a completion (`ahci_issue`, `nvme_execute`, `virtio_block_request`),
-so moving to MSI means replacing that wait with a wait queue woken by the interrupt handler. Device interrupts are
-masked or not enabled: AHCI `GHC.IE` and `PxIE` are 0, NVMe queues are created without `IEN` and `INTMS` masks
-everything, virtio sets `VIRTQ_AVAIL_F_NO_INTERRUPT` and no MSI-X vector.
+Not yet: `/dev/sdX` nodes in devfs, partitions (MBR/GPT), per-device request queues (one bounce buffer serializes
+every disk), unmounting a file system whose disk was unplugged. File data is cached above this layer by the page cache
+([../memory.md](../memory.md#user-memory-copy-on-write-and-the-page-cache)).
+
+## Interrupts (S7)
+AHCI, NVMe and virtio-blk get their interrupt from `pci_attach_interrupt` or `virtio_transport_attach_interrupt`
+([platform.md](platform.md#msi-and-msi-x-for-drivers)). Each driver has one place that waits for a completion
+(`ahci_issue`, `nvme_execute`, `virtio_block_request`). It submits the command, then sleeps on the controller's wait
+queue with the command timeout as the deadline. The interrupt handler acknowledges the device (AHCI `IS`/`PxIS`
+collected per port, NVMe masks vector 0 through `INTMS` when it is not on MSI-X, virtio reads nothing on MSI-X and the
+ISR register on INTx) and wakes the queue. Without any interrupt (`PCI_INTERRUPT_NONE`) the waiter re-checks once per
+tick instead.
+
+Slow state changes that raise no interrupt (controller reset, port spin-up, BIOS handoff) use `SLEEP_UNTIL` from
+`hal/cpu/poll.h`, which sleeps one tick between checks. `POLL_UNTIL` (port 0x80 delays, about 1 µs each) is left only
+for short register handshakes and for code that runs before the scheduler.
 
 DMA memory comes from `dma_allocate` (`kernel/mm/dma.c`): zeroed, physically contiguous pages reached through the
 HHDM. Descriptor writes are ordered before the doorbell with `dma_memory_barrier`.
@@ -55,7 +66,8 @@ Not yet: ATAPI (CD-ROM), NCQ, multiple slots, port multipliers, hot plug, 32-bit
 5. READ/WRITE use PRP1/PRP2; a transfer longer than two pages uses the controller's PRP list page. The transfer
    limit is the smaller of MDTS and one PRP list page.
 
-Completion: the driver polls the phase bit of the next completion entry, then advances the CQ head doorbell.
+Completion: the I/O completion queue is created with interrupts enabled on vector 0. The waiter checks the phase bit
+of the next completion entry after each wake-up, then advances the CQ head doorbell.
 
 ## virtio-blk (`hal/storage/virtio_block.c`)
 Matches 1AF4:1042 (modern) and 1AF4:1001 (transitional, as on QEMU's q35 root bus) and uses only the modern
