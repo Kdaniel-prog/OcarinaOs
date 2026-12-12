@@ -3,6 +3,7 @@
 #include "usb_hid.h"
 #include "usb_hub.h"
 #include "usb_storage.h"
+#include "net/bluetooth.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
 
@@ -19,6 +20,7 @@ static const usb_class_driver_t *const class_drivers[] = {
     &usb_hub_driver,
     &usb_hid_driver,
     &usb_storage_driver,
+    &bluetooth_usb_driver,
 };
 #define CLASS_DRIVER_COUNT (sizeof(class_drivers) / sizeof(class_drivers[0]))
 
