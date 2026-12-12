@@ -101,4 +101,5 @@ process_t *process_create(personality_t personality);
  * Copies pdata.linux + fd_table. Returns NULL on OOM. */
 process_t *process_fork(process_t *parent);
 thread_t  *thread_create(process_t *proc, void (*entry)(void));
+thread_t  *thread_create_with_stack(process_t *proc, void (*entry)(void), uint64_t stack_pages);
 void       thread_exit(void);

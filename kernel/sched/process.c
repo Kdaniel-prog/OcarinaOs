@@ -9,7 +9,7 @@
  * ── Memory layout ────────────────────────────────────────────────────────────
  * Each process gets its own page map (vmm_create_pagemap), which starts as a
  * clone of the kernel mappings so the kernel remains accessible after a
- * context switch. (4 KiB) of kernel stack allocated via pmm_alloc().
+ * context switch. Each thread gets KSTACK_PAGES of kernel stack (more via thread_create_with_stack()).
  * The stack pointer stored in thread_ctx_t.rsp is set to the TOP of that page
  * (stacks grow downward on x86-64).  When thread_create() is called with a
  * kernel entry function, context_switch() will begin executing entry() on the
@@ -39,7 +39,6 @@ static uint64_t g_next_tid = 1;
 
 /* ── Kernel stack size ───────────────────────────────────────────────────── */
 #define KSTACK_PAGES  1                        /* 4 KiB per thread           */
-#define KSTACK_SIZE   (KSTACK_PAGES * 4096ULL)
 
 /* ── process_create ──────────────────────────────────────────────────────── */
 process_t *process_create(personality_t personality)
@@ -79,7 +78,13 @@ process_t *process_create(personality_t personality)
 /* ── thread_create ───────────────────────────────────────────────────────── */
 thread_t *thread_create(process_t *proc, void (*entry)(void))
 {
-    if (!proc || !entry) return (void*)0;
+    return thread_create_with_stack(proc, entry, KSTACK_PAGES);
+}
+
+thread_t *thread_create_with_stack(process_t *proc, void (*entry)(void), uint64_t stack_pages)
+{
+    if (!proc || !entry || !stack_pages) return (void*)0;
+    uint64_t stack_size = stack_pages * 4096ULL;
 
     thread_t *t = (thread_t *)kmalloc(sizeof(thread_t));
     if (!t) {
@@ -91,8 +96,7 @@ thread_t *thread_create(process_t *proc, void (*entry)(void))
     uint8_t *p = (uint8_t *)t;
     for (int i = 0; i < (int)sizeof(thread_t); i++) p[i] = 0;
 
-    /* Allocate one physical page for the kernel stack */
-    void *stack_phys = pmm_alloc();
+    void *stack_phys = pmm_alloc_contiguous(stack_pages);
     if (!stack_phys) {
         serial_puts("[PROC] OOM allocating kernel stack\n");
         kfree(t);
@@ -103,7 +107,7 @@ thread_t *thread_create(process_t *proc, void (*entry)(void))
      * physical page is phys_to_virt(stack_phys).  We store the pointer
      * to the TOP of the stack (stacks grow downward). */
     uint8_t *stack_virt = (uint8_t *)phys_to_virt((uint64_t)stack_phys);
-    uint8_t *stack_top  = stack_virt + KSTACK_SIZE;
+    uint8_t *stack_top  = stack_virt + stack_size;
 
     /* Build a minimal synthetic frame so context_switch() can do a RET
      * straight into entry() on first dispatch.
@@ -118,7 +122,7 @@ thread_t *thread_create(process_t *proc, void (*entry)(void))
 
     t->tid          = g_next_tid++;
     t->state        = THREAD_READY;
-    t->kernel_stack = (uint8_t *)((uint64_t)stack_virt + KSTACK_SIZE);
+    t->kernel_stack = stack_virt + stack_size;
     t->process      = proc;
     t->next         = (void*)0;
     t->user_rip     = 0;
