@@ -10,7 +10,7 @@
 <div class="wallpaper"></div>
 <div class="desktop-icons"></div>
 
-<div class="window terminal inactive" style="left:812px;top:56px;width:680px;height:340px">
+<div class="window terminal inactive" data-routes="left-start search desktop-menu" style="left:812px;top:56px;width:680px;height:340px">
   <div class="titlebar">
     <img class="icon" src="icons/ic_fluent_window_console_20_regular.svg" alt=""> Terminal — bash
     <div class="window-controls"><span><img class="icon" src="icons/ic_fluent_subtract_16_regular.svg" alt=""></span><span><img class="icon" src="icons/ic_fluent_maximize_16_regular.svg" alt=""></span><span><img class="icon" src="icons/ic_fluent_dismiss_16_regular.svg" alt=""></span></div>
@@ -23,6 +23,31 @@
     <div><span class="prompt-user">user@ocarina</span>:<span class="prompt-path">~/Games</span>$ <span class="cursor"></span></div>
   </div>
 </div>
+
+<!-- Right-click on the desktop background, New › open -->
+<div class="context-menu" data-routes="desktop-menu" style="left:240px;top:112px;width:300px">
+  <div><img class="icon" src="icons/ic_fluent_grid_24_regular.svg" alt="">View<span class="submenu-arrow"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+  <div><img class="icon" src="icons/ic_fluent_arrow_sort_20_regular.svg" alt="">Sort by<span class="submenu-arrow"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+  <div><img class="icon" src="icons/ic_fluent_arrow_clockwise_20_regular.svg" alt="">Refresh</div>
+  <hr>
+  <div><img class="icon" src="icons/ic_fluent_image_arrow_forward_20_regular.svg" alt="">Next desktop background</div>
+  <div class="hover"><img class="icon" src="icons/ic_fluent_add_20_regular.svg" alt="">New<span class="submenu-arrow"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+  <hr>
+  <div><img class="icon" src="icons/ic_fluent_desktop_20_regular.svg" alt="">Display settings</div>
+  <div><img class="icon" src="icons/ic_fluent_paint_brush_20_regular.svg" alt="">Personalize</div>
+  <hr>
+  <div><img class="icon" src="icons/ic_fluent_developer_board_20_regular.svg" alt="">Graphics settings</div>
+  <div><img class="icon" src="icons/ic_fluent_window_console_20_regular.svg" alt="">Open in Terminal</div>
+  <div><img class="icon" src="icons/ic_fluent_code_24_color.svg" alt="">Open with Code editor</div>
+  <hr>
+  <div><img class="icon" src="icons/ic_fluent_more_horizontal_20_regular.svg" alt="">Show more options<span class="shortcut">Shift+F10</span></div>
+</div>
+<div class="context-menu" data-routes="desktop-menu" style="left:536px;top:281px;width:230px">
+  <div><img class="icon" src="icons/folder.svg" alt="">Folder</div>
+  <div><img class="icon" src="icons/ic_fluent_document_text_48_color.svg" alt="">Text document</div>
+  <div><img class="icon" src="icons/ic_fluent_link_24_color.svg" alt="">Shortcut</div>
+</div>
+<img class="icon pointer" data-routes="desktop-menu" src="icons/ic_fluent_cursor_24_filled.svg" alt="" style="left:452px;top:298px">
 
 <div class="start-menu left" data-routes="left-start"></div>
 
@@ -63,6 +88,7 @@
 
 <div class="taskbar" data-routes="left-start" data-alignment="left" data-start-pressed data-running="browser terminal"></div>
 <div class="taskbar" data-routes="search" data-search-focused data-running="browser terminal"></div>
+<div class="taskbar" data-routes="desktop-menu" data-running="browser terminal"></div>
 <script src="shell.js"></script>
 </body>
 </html>
