@@ -3,6 +3,7 @@
 #include "usb_hid.h"
 #include "usb_hub.h"
 #include "usb_storage.h"
+#include "hid_report.h"
 #include "net/bluetooth.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
@@ -13,6 +14,7 @@
 #define USB_ROUTE_PORT_LIMIT            15
 #define USB_ROUTE_BITS_PER_TIER         4
 #define USB_DEVICE_DESCRIPTOR_PREFIX    8
+#define USB_HID_DESCRIPTOR_SIZE         9
 #define USB_CONNECT_DEBOUNCE_TICKS      10
 #define USB_SUPER_SPEED_PACKET_SIZE     512
 #define USB_HIGH_SPEED_PACKET_SIZE      64
@@ -132,6 +134,9 @@ static void interfaces_parse(usb_device_t *device, uint16_t total_length) {
         } else if (descriptor[1] == USB_DESCRIPTOR_ENDPOINT && length >= sizeof(usb_endpoint_descriptor_t)
                    && current && current->endpoint_count < USB_MAXIMUM_INTERFACE_ENDPOINTS) {
             usb_memory_copy(&current->endpoints[current->endpoint_count++], descriptor, sizeof(usb_endpoint_descriptor_t));
+        } else if (descriptor[1] == USB_DESCRIPTOR_HID && length >= USB_HID_DESCRIPTOR_SIZE && current) {
+            // bcdHID, country, descriptor count, then (type, length) pairs; the first pair is the report descriptor.
+            if (descriptor[6] == USB_DESCRIPTOR_HID_REPORT) current->hid_report_descriptor_length = (uint16_t)(descriptor[7] | descriptor[8] << 8);
         }
         offset += length;
     }
@@ -263,6 +268,8 @@ static void usb_service(void) {
 
 /* Enumeration waits for slow devices, so controller start and hotplug run on their own thread. */
 static void usb_thread(void) {
+    serial_puts(hid_report_self_test() ? "[USB] HID report parser self-test: joystick mapped like Linux\n"
+                                       : "[USB] HID report parser self-test FAILED\n");
     if (!xhci_initialize()) thread_exit();
     for (;;) {
         usb_service();

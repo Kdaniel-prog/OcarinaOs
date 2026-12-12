@@ -78,11 +78,13 @@ static int block_transfer_locked(block_device_t *device, block_transfer_function
 
 static int block_transfer(block_device_t *device, uint64_t first_sector, uint32_t sector_count,
                           void *buffer, int is_write) {
-    if (!device || first_sector > device->sector_count || sector_count > device->sector_count - first_sector) return -1;
-    block_transfer_function_t transfer = is_write ? device->write : device->read;
-    if (!transfer) return -1;
+    if (!device) return -1;
     wait_queue_wait(&block_bounce_wait_queue, block_bounce_try_acquire, NULL);
-    int result = block_transfer_locked(device, transfer, first_sector, sector_count, (uint8_t *)buffer, is_write);
+    // Checked under the lock: an unplugged device's slot is zeroed, so its I/O fails here.
+    block_transfer_function_t transfer = is_write ? device->write : device->read;
+    int result = -1;
+    if (transfer && first_sector <= device->sector_count && sector_count <= device->sector_count - first_sector)
+        result = block_transfer_locked(device, transfer, first_sector, sector_count, (uint8_t *)buffer, is_write);
     __atomic_store_n(&block_bounce_busy, 0, __ATOMIC_RELEASE);
     wait_queue_wake_all(&block_bounce_wait_queue);
     return result;
@@ -139,10 +141,17 @@ static void block_self_test(block_device_t *device) {
     kfree(sector);
 }
 
+/* Slots of unplugged devices (empty name) are reused before the table grows. */
+static block_device_t *block_device_slot_allocate(void) {
+    for (int device_index = 0; device_index < block_devices_registered; device_index++)
+        if (!block_devices[device_index].name[0]) return &block_devices[device_index];
+    return block_devices_registered < BLOCK_DEVICE_MAXIMUM ? &block_devices[block_devices_registered++] : NULL;
+}
+
 block_device_t *block_device_register(const block_device_t *description) {
-    if (block_devices_registered >= BLOCK_DEVICE_MAXIMUM || !description->sector_size || block_device_find(description->name))
-        return NULL;
-    block_device_t *device = &block_devices[block_devices_registered++];
+    if (!description->sector_size || !description->name[0] || block_device_find(description->name)) return NULL;
+    block_device_t *device = block_device_slot_allocate();
+    if (!device) return NULL;
     *device = *description;
     block_log_prefix(device);
     serial_puts(device->name);
@@ -153,4 +162,14 @@ block_device_t *block_device_register(const block_device_t *description) {
     serial_puts(" bytes\n");
     block_self_test(device);
     return device;
+}
+
+void block_device_unregister(block_device_t *device) {
+    wait_queue_wait(&block_bounce_wait_queue, block_bounce_try_acquire, NULL);
+    block_log_prefix(device);
+    serial_puts(device->name);
+    serial_puts(" removed\n");
+    *device = (block_device_t){ 0 };
+    __atomic_store_n(&block_bounce_busy, 0, __ATOMIC_RELEASE);
+    wait_queue_wake_all(&block_bounce_wait_queue);
 }
