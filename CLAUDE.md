@@ -19,11 +19,18 @@ Load the **`clean-code` skill** before writing or reviewing code, and run its fi
    if needed (`/* see docs/vfs.md */`).
 3. **Review `docs/` after every task**: update every doc the change touches, and remove docs that are out of date.
 4. **Leave no garbage:** delete temp files, logs, screenshots, test images and scratch scripts before finishing.
-   Use the session scratchpad for temporary files.
+   Put temporary files in the gitignored project folder `.tmp/` or in WSL `~`/`/tmp` (on drive B:), never on drive C:.
 5. **Resource budget:** no busy-wait or spin-poll loops in the kernel or the compositor (block on wait queues, `hlt` when idle).
    Allocate lazily, share pages, keep static buffers small. Think about idle RAM and idle CPU use for every feature.
 6. Everything in English: code, comments, kernel messages, docs, README. (The owner chats in Hungarian.)
 7. Git commits: the owner's identity only, no `Co-Authored-By` or "Generated with" lines (see the `git-commits` skill).
+8. **Look it up before solving it the hard way.** When a problem is hard (a hardware quirk, an ABI detail, a build error),
+   search the web first (Stack Overflow, mailing lists, Linux/Mesa/Wine sources and bug trackers). Someone has usually hit it.
+9. **UI (owner, 2026-12-12):** it must look like the mockups in `docs/design/`. Never draw icons yourself: use ready-made
+   CC0 icon sets. Make it friendly for older users: large text and icons by default, and text read aloud.
+   See [docs/ui-design.md](docs/ui-design.md).
+10. **Credits:** every third-party component (code, fonts, icons, voices, binaries) gets a row in [CREDITS.md](CREDITS.md)
+    with author, license and any required attribution. Keep it current.
 
 ## Build & test (WSL2 Ubuntu, from Windows via `wsl.exe`)
 **`make test` must print `ALL TESTS PASSED` at the end of every task** ([docs/testing.md](docs/testing.md)).
@@ -47,7 +54,7 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test`, found by name) |
 | `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input, storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA), net (Ethernet drivers, Wi-Fi detection), image decoders. Support matrix: [docs/hardware.md](docs/hardware.md) |
 | `kernel/core/main.c` | `kmain` init sequence |
-| `kernel/mm`, `kernel/sched` | PMM/VMM/heap, round-robin scheduler |
+| `kernel/mm`, `kernel/sched` | PMM/VMM/heap; SMP EEVDF scheduler with per-CPU run queues, tickless timers, kernel lock ([docs/scheduler.md](docs/scheduler.md)) |
 | `kernel/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX ([docs/linux-abi.md](docs/linux-abi.md)) |
 | `kernel/windows` | PE64 loader + NT syscalls, handles |
 | `kernel/macos` | Mach-O loader + BSD/Mach traps |

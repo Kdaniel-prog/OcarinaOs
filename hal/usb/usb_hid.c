@@ -68,13 +68,11 @@ static const uint8_t modifier_to_scancode[8] = {
     0x1D, 0x2A, 0x38, TABLE_EXTENDED | 0x5B, TABLE_EXTENDED | 0x1D, 0x36, TABLE_EXTENDED | 0x38, TABLE_EXTENDED | 0x5C,
 };
 
-/* The PS/2 IRQ handlers share the input path, so USB input runs with interrupts off (cpu/spinlock.h helpers). */
+/* keyboard_process_scancode and mouse_process_motion lock against the PS/2 interrupt handlers themselves. */
 static void key_event(uint8_t table_entry, int pressed) {
     if (!table_entry) return;
-    uint64_t flags = interrupts_save_and_disable();
     if (table_entry & TABLE_EXTENDED) keyboard_process_scancode(SCANCODE_EXTENDED_PREFIX);
     keyboard_process_scancode((uint8_t)((table_entry & ~TABLE_EXTENDED) | (pressed ? 0 : SCANCODE_RELEASE_BIT)));
-    interrupts_restore(flags);
 }
 
 static uint8_t usage_lookup(uint8_t usage) {
@@ -104,9 +102,7 @@ static void keyboard_report_process(usb_hid_device_t *hid, const uint8_t *report
 }
 
 static void mouse_report_process(const uint8_t *report) {
-    uint64_t flags = interrupts_save_and_disable();
     mouse_process_motion((int8_t)report[1], (int8_t)report[2], report[0]);
-    interrupts_restore(flags);
 }
 
 static void report_received(void *context, uint8_t completion_code, uint32_t length);

@@ -7,6 +7,8 @@
 #define IDT_VECTOR_DYNAMIC_FIRST     48    /* MSI/MSI-X vectors come from 48-239 */
 #define IDT_VECTOR_DYNAMIC_LAST      0xEF
 #define IDT_VECTOR_LOCAL_APIC_TIMER  0xF0
+#define IDT_VECTOR_RESCHEDULE        0xF1  /* IPI with no handler: the return from the interrupt reschedules */
+#define IDT_VECTOR_TLB_SHOOTDOWN     0xF2
 #define IDT_VECTOR_SPURIOUS          0xFF
 
 /* Runs in interrupt context with interrupts disabled; the LAPIC EOI is sent after it returns. */
@@ -19,5 +21,5 @@ void idt_register_handler(uint8_t vector, interrupt_handler_t handler, void *con
 int  idt_allocate_vector(interrupt_handler_t handler, void *context);
 
 /* Called first for every CPU exception; returns 1 if it resolved the exception and execution may resume. */
-typedef int (*exception_hook_t)(trap_frame_t *frame);
+typedef int (*exception_hook_t)(trap_frame_t *frame, uint64_t fault_address);
 void idt_set_exception_hook(exception_hook_t hook);

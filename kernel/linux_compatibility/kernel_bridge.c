@@ -88,14 +88,13 @@ void *linux_compatibility_thread_argument(void) {
     return self ? self->argument : (void *)0;
 }
 
+/* Callers re-check their condition: the scheduler may return early (docs/scheduler.md). */
 void linux_compatibility_thread_block(void) {
-    sched_current()->state = THREAD_BLOCKED;
-    sched_yield();
+    sched_block_current(0);
 }
 
 void linux_compatibility_thread_wake(void *thread) {
-    thread_t *sleeper = thread;
-    if (sleeper->state == THREAD_BLOCKED) sched_add_thread(sleeper);
+    sched_wake(thread);
 }
 
 void linux_compatibility_thread_yield(void) {

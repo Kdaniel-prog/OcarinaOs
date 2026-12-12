@@ -1,18 +1,23 @@
+/* hal/platform/pit.c — 8254 PIT channel 0: reference interrupt for timer calibration at boot (see docs/scheduler.md). */
 #include "pit.h"
-#include "serial.h"
+#include "cpu/port_io.h"
 
-#define PIT_CHANNEL0  0x40
-#define PIT_CMD       0x43
-#define PIT_BASE_HZ   1193182
+#define PIT_CHANNEL_0_PORT      0x40
+#define PIT_COMMAND_PORT        0x43
+#define PIT_INPUT_FREQUENCY_HZ  1193182ULL
+#define PIT_CHANNEL_0_RATE_GENERATOR 0x34   /* channel 0, low byte then high byte, mode 2 */
+#define NANOSECONDS_PER_SECOND  1000000000ULL
 
-static inline void outb(uint16_t port, uint8_t val) {
-    __asm__ volatile ("outb %0, %1" :: "a"(val), "Nd"(port));
+static uint16_t divisor;
+
+/* Mode 2 (rate generator): square-wave mode 3 raised two interrupts per period through QEMU's IOAPIC. */
+void pit_initialize(uint32_t frequency_hz) {
+    divisor = (uint16_t)(PIT_INPUT_FREQUENCY_HZ / frequency_hz);
+    port_write8(PIT_COMMAND_PORT, PIT_CHANNEL_0_RATE_GENERATOR);
+    port_write8(PIT_CHANNEL_0_PORT, (uint8_t)(divisor & 0xFF));
+    port_write8(PIT_CHANNEL_0_PORT, (uint8_t)(divisor >> 8));
 }
 
-void pit_init(uint32_t frequency_hz) {
-    uint16_t divisor = (uint16_t)(PIT_BASE_HZ / frequency_hz);
-    outb(PIT_CMD,      0x34);             // channel 0, lobyte/hibyte, mode 2
-    outb(PIT_CHANNEL0, (uint8_t)(divisor & 0xFF));
-    outb(PIT_CHANNEL0, (uint8_t)(divisor >> 8));
-    serial_puts("[PIT] Timer initialized at ~100 Hz.\n");
+uint64_t pit_period_nanoseconds(void) {
+    return (uint64_t)divisor * NANOSECONDS_PER_SECOND / PIT_INPUT_FREQUENCY_HZ;
 }

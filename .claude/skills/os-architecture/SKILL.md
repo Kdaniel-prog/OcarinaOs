@@ -24,7 +24,9 @@ Read these before you design anything:
    fix our ABI, not the program.
 6. **Device interfaces copy Linux** so Mesa, libinput and SDL work without changes.
 7. **Licensing:** bundle only redistributable software. Chrome and Steam are downloaded from their vendors by the package
-   manager. No Microsoft brand assets in the UI (see `docs/ui-design.md` for the open fonts and icons we use).
+   manager. No Microsoft brand assets in the UI. Icons come only from ready-made CC0 sets, never drawn by us; the UI must
+   match the mockups in `docs/design/` and be friendly for older users: large text, large icons, read aloud
+   (see `docs/ui-design.md`).
 8. **Resource budget:** idle means no work. Use wait queues, `hlt` and damage-based redraw. Allocate lazily and share pages.
 
 ## When adding something

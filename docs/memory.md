@@ -37,9 +37,10 @@ User mappings of device RAM (GEM buffers, `/dev/shm`) and of shared file pages t
 free its pages while they are still mapped. `pmm_free` of a page that is already free prints `[PMM] error: …`.
 
 **Locking.** One spinlock (`spinlock_acquire_save`, so interrupt handlers may allocate) guards the lists and counters.
-**No per-CPU page caches yet:** threads and interrupt handlers run on the bootstrap CPU only, so a per-CPU cache would
-only hold pages back. Add them (a small array of order-0 pages per CPU, refilled and drained in batches) together with
-SMP scheduling (backlog S1).
+**No per-CPU page caches yet:** user code runs on every CPU, but kernel code still runs under the one kernel lock
+([scheduler.md](scheduler.md#kernel-lock)), so allocations are serialized anyway and a per-CPU cache would only hold
+pages back. Add them when the kernel lock is split: a small array of order-0 pages in `per_cpu_t`, filled and drained
+in batches under `pmm_lock`, drained by `pmm_allocate_contiguous` before it fails.
 
 ## Kernel heap: slab caches
 

@@ -18,7 +18,9 @@ typedef struct linux_wait_queue {
 #define WAIT_INTERRUPTED  (-4)    /* -EINTR: a signal is pending */
 #define WAIT_TIMED_OUT    (-110)  /* -ETIMEDOUT */
 
-/* Sleeps until woken, a signal arrives or tick_count >= deadline_tick (0 = no deadline). */
+/* Sleeps until woken, a signal arrives or the monotonic clock reaches deadline nanoseconds (0 = no deadline). */
+int  linux_sleep_until(uint64_t deadline);
+/* The same with a tick_count deadline (10 ms units). */
 int  linux_sleep(uint64_t deadline_tick);
 int  linux_wait_queue_sleep(linux_wait_queue_t *queue, uint64_t deadline_tick);
 void linux_wait_queue_wake_all(linux_wait_queue_t *queue);

@@ -3,6 +3,7 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/vfs/page_cache.h"
+#include "cpu/tlb.h"
 #include <stddef.h>
 
 #define PTE_OWNED_PAGE      (1ULL << 9)    /* available bit: the PTE holds a page reference, dropped on unmap */
@@ -14,22 +15,13 @@ static slab_cache_t region_cache = SLAB_CACHE(memory_region_t);
 static uint64_t page_down(uint64_t value) { return value & ~(USER_PAGE_SIZE - 1); }
 static uint64_t page_up(uint64_t value)   { return (value + USER_PAGE_SIZE - 1) & ~(USER_PAGE_SIZE - 1); }
 
-static uint64_t current_cr3(void) {
-    uint64_t value;
-    __asm__ volatile ("mov %%cr3, %0" : "=r"(value));
-    return value & VMM_ADDRESS_MASK;
-}
-
-static int space_is_active(const address_space_t *space) {
-    return current_cr3() == (uint64_t)space->pagemap;
-}
-
+/* Other CPUs may run threads of this address space (docs/scheduler.md, "TLB shootdown"). */
 static void flush_page(const address_space_t *space, uint64_t address) {
-    if (space_is_active(space)) __asm__ volatile ("invlpg (%0)" :: "r"(address) : "memory");
+    tlb_shootdown_page((uint64_t)space->pagemap, address);
 }
 
 static void flush_all(const address_space_t *space) {
-    if (space_is_active(space)) __asm__ volatile ("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");
+    tlb_shootdown_all((uint64_t)space->pagemap);
 }
 
 static uint64_t protection_to_pte_flags(uint32_t protection) {

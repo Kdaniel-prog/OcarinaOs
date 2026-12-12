@@ -68,12 +68,9 @@ static void serial_hex64(uint64_t value) {
     serial_puts(digits);
 }
 
-// Called from isr_common in hal/cpu/irq.asm; returns only when the hook resolved the exception.
-void exception_dispatch(trap_frame_t *frame) {
-    if (exception_hook && exception_hook(frame)) return;
-
-    uint64_t fault_address = 0;
-    if (frame->vector == 14) __asm__ volatile ("mov %%cr2, %0" : "=r"(fault_address));
+// Called from isr_common in hal/cpu/irq.asm with CR2 read at entry; returns only when the hook resolved the exception.
+void exception_dispatch(trap_frame_t *frame, uint64_t fault_address) {
+    if (exception_hook && exception_hook(frame, fault_address)) return;
 
     serial_puts("\n[EXCEPTION] ");
     if (frame->vector < 32) serial_puts(exc_names[frame->vector]);
@@ -125,7 +122,8 @@ int idt_allocate_vector(interrupt_handler_t handler, void *context) {
 }
 
 /* Called from interrupt_common in irq.asm for vectors 32-255. */
-void interrupt_dispatch(uint64_t vector) {
+void interrupt_dispatch(trap_frame_t *frame) {
+    uint64_t vector = frame->vector;
     if (vector == IDT_VECTOR_SPURIOUS) return;
     interrupt_registration_t *registration = &interrupt_registrations[vector];
     if (registration->handler) registration->handler(registration->context);

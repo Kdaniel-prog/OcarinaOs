@@ -57,8 +57,10 @@ Prefix public functions with their subsystem's full name: `virtual_filesystem_op
   lazily.
 
 ## 5. Finish checklist (run before saying a task is done)
-1. `make test` prints `ALL TESTS PASSED` (build, warning ratchet, BIOS + UEFI boot). If you fixed warnings, lower `WARNING_LIMIT`.
+1. `make test` prints `ALL TESTS PASSED` (build with 0 warnings, all QEMU boot steps).
 2. Diff review: there are no abbreviated new names, no unused code, and no multi-line comments.
 3. Review `docs/`: update every doc your change affects, delete docs that are out of date, and keep `docs/README.md`'s index current.
 4. Delete garbage: temp files, logs, screenshots, test images, scratch scripts and stale worktrees.
    `git status` must show only intended changes.
+5. Mark ticket status in `docs/backlog.md`: check every ticket (wave tables and audit sections) against your work and mark the ones you touched `✅ Done <date> (<branch>)` or `🟡 Partly done <date> (<branch>): <what remains>`.
+6. Update `CREDITS.md` when third-party code, data, fonts, icons, voices or binaries come in or leave (author, license, required attribution).

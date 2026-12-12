@@ -33,7 +33,7 @@ hardware_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization (q35)"
     "[ACPI] MADT: 4 CPUs|ACPI: MADT lists 4 CPUs"
     "[APIC] IOAPIC routing active|IOAPIC replaces the 8259 PIC"
-    "[APIC] LAPIC timer calibrated|LAPIC timer drives the system tick"
+    "[TIMER] tickless: no periodic tick on idle CPUs|one-shot LAPIC timer, no periodic tick when idle"
     "[PCI] ECAM configuration access|PCIe ECAM configuration access (MCFG)"
     "[SMP] 4 CPUs online|SMP: all 4 CPUs started"
     "[xHCI] controller ready|xHCI host controller"
@@ -77,6 +77,15 @@ abi_checks=(
 leak_checks=(
     "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, mmap, files, DRM buffers"
 )
+scheduler_checks=(
+    "[SMP] 4 CPUs online|SMP: 4 CPUs schedule threads"
+    "[SCHED] self-test: interrupt flag kept per thread|no interrupt-flag leak across context switches"
+    "OCARINA-SCHED-PARALLEL-OK|threads run on several CPUs at once (sched_getcpu)"
+    "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
+    "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
+    "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"
+    "OCARINA-SCHED-REALTIME-OK|CLOCK_REALTIME from the CMOS clock"
+)
 
 write_expected_lines() {  # write_expected_lines <file> <checks...>
     local file="$1"; shift
@@ -94,6 +103,8 @@ bash tools/test/make_linux_disks.sh "$work_directory" >"$work_directory/disks.lo
 disks_process=$!
 bash tools/test/make_memory_disk.sh "$work_directory" >"$work_directory/memory_disk.log" 2>&1 &
 memory_disk_process=$!
+bash tools/test/make_scheduler_disk.sh "$work_directory" >"$work_directory/scheduler_disk.log" 2>&1 &
+scheduler_disk_process=$!
 
 echo "== 1. Build"
 make clean >/dev/null 2>&1
@@ -102,7 +113,7 @@ if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_dire
 else
     report FAIL "kernel + userspace + ISO build"
     grep -E 'error' "$work_directory/build.log" | head -20
-    kill "$disks_process" "$memory_disk_process" 2>/dev/null
+    kill "$disks_process" "$memory_disk_process" "$scheduler_disk_process" 2>/dev/null
     exit 1
 fi
 warning_count=$(grep 'warning:' "$work_directory/build.log" | grep -vc 'Clock skew')   # drvfs timestamps run slightly ahead of the WSL clock
@@ -151,6 +162,14 @@ if [ "$disks_ready" -eq 1 ]; then
         -machine pc -cdrom ocarina.iso -m 512M \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
+fi
+scheduler_disk_ready=0
+if wait "$scheduler_disk_process"; then scheduler_disk_ready=1; fi
+write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]}"
+if [ "$scheduler_disk_ready" -eq 1 ]; then
+    boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
+        -machine q35 -smp 4 -cdrom ocarina.iso -m 512M \
+        -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
 fi
 
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
@@ -223,6 +242,16 @@ if [ "$memory_disk_ready" -eq 1 ]; then
 else
     report FAIL "leak test disk image (see tools/test/make_memory_disk.sh)"
     tail -5 "$work_directory/memory_disk.log"
+fi
+
+echo "== 10. Scheduler + SMP + timers (q35, 4 CPUs, glibc scheduler test)"
+if [ "$scheduler_disk_ready" -eq 1 ]; then
+    report_checks "$work_directory/scheduler.log" "${scheduler_checks[@]}"
+    grep -ao 'OCARINA-SCHED-[A-Z]*-[A-Z]* .*' "$work_directory/scheduler.log" | sed 's/^/        /'
+    expect_no_crash "$work_directory/scheduler.log" "no CPU exception (scheduler)"
+else
+    report FAIL "scheduler test disk (see tools/test/make_scheduler_disk.sh)"
+    tail -5 "$work_directory/scheduler_disk.log"
 fi
 
 echo

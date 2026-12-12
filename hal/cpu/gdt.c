@@ -82,9 +82,8 @@ static gdt_entry_t make_entry(uint8_t access, uint8_t gran) {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/* Threads run on the bootstrap CPU only for now (docs/drivers/platform.md). */
-void gdt_set_tss_rsp0(uint64_t rsp0) {
-    task_state_segments[BOOTSTRAP_CPU_INDEX].rsp0 = rsp0;
+void gdt_set_tss_rsp0(uint32_t cpu_index, uint64_t rsp0) {
+    task_state_segments[cpu_index].rsp0 = rsp0;
 }
 
 void gdt_initialize_cpu(uint32_t cpu_index) {
