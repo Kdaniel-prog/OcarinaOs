@@ -11,6 +11,11 @@ Phases: [roadmap.md](roadmap.md). Hardware matrix: [hardware.md](hardware.md).
 - **Pick the better algorithm.** Prefer O(1) or O(log n) structures on hot paths (scheduler, allocators, lookups, timers)
   and explain the choice in the driver/subsystem doc.
 - `make test` prints `ALL TESTS PASSED`; docs are updated; no dead code, no abbreviations (see the `clean-code` skill).
+- **Track ticket status here.** Before finishing, every agent checks *all* tickets in this file (the wave tables and
+  the audit sections) against its work and marks each one it touched, right after the ticket ID:
+  `✅ Done <date> (<branch>)` when every acceptance criterion and test passes, or
+  `🟡 Partly done <date> (<branch>): <what remains>` otherwise. Unmarked means open. The agent's final report lists
+  every ticket it marked.
 
 ## Wave A: correctness and leaks (first, everything else builds on it)
 | ID | Ticket | Depends on |
@@ -18,7 +23,7 @@ Phases: [roadmap.md](roadmap.md). Hardware matrix: [hardware.md](hardware.md).
 | Q1 | **Leak test + allocator accounting.** Counters in PMM and heap (pages and bytes in use, per subsystem tag). Smoke step: run a stress program 200× (fork/exec/exit, threads, pipes, sockets, mmap/munmap, open/close, DRM buffer create/free) and require free memory to return to its baseline. Kernel debug build: heap red zones, poison on free, double-free detection | — |
 | Q2 | **Fix the known leaks and lifetimes:** kernel stack of an exited thread is freed only at reap; exported DRM objects are pinned (vnode reference counting for dup/fork); zombie handling without init; USB mass-storage and block-device unregister paths; `dma_free` on every driver error path | Q1 |
 | Q3 | **Scheduler IF bug:** syscalls run with IF=0 and the context switch does not save RFLAGS.IF, so IF=0 can leak into the next thread. Save and restore RFLAGS per thread; remove the virtio-gpu workaround | — |
-| Q4 | Done (2026-12-12): build has 0 warnings, `WARNING_LIMIT=0` | — |
+| Q4 ✅ Done 2026-12-12 (hardware-drivers) | Fix the last 7 warnings: build has 0 warnings, `WARNING_LIMIT=0` | — |
 | Q5 | **Concurrency audit:** every global touched from interrupts or other CPUs gets a spinlock or is per-CPU; document lock ordering in `docs/architecture.md`. Required before S1 | Q3 |
 
 ## Wave B: performance (better algorithms)
