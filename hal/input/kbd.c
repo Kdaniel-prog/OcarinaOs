@@ -1,6 +1,4 @@
-/*
- * kbd.c — OcarinaOs keyboard input: PS/2 IRQ1 driver plus the shared scancode path (USB HID feeds it too).
- */
+/* hal/input/kbd.c — PS/2 keyboard driver (IRQ1) plus the shared scancode path (USB HID feeds it too). */
 
 #include "kbd.h"
 #include "kbd_layout.h"
