@@ -72,6 +72,15 @@ abi_checks=(
     "OCARINA-FAT-WRITE-OK|FAT32: write and read back"
     "OCARINA-BUSYBOX-OK|busybox sh runs"
 )
+scheduler_checks=(
+    "[SMP] 4 CPUs online|SMP: 4 CPUs schedule threads"
+    "[SCHED] self-test: interrupt flag kept per thread|no interrupt-flag leak across context switches"
+    "OCARINA-SCHED-PARALLEL-OK|threads run on several CPUs at once (sched_getcpu)"
+    "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
+    "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
+    "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, average under 2 ms"
+    "OCARINA-SCHED-REALTIME-OK|CLOCK_REALTIME from the CMOS clock"
+)
 
 write_expected_lines() {  # write_expected_lines <file> <checks...>
     local file="$1"; shift
@@ -87,6 +96,8 @@ report_checks() {         # report_checks <log> <checks...>
 # The step-6 disks (glibc test program, busybox, ext4 + FAT32 images) build while the kernel compiles.
 bash tools/test/make_linux_disks.sh "$work_directory" >"$work_directory/disks.log" 2>&1 &
 disks_process=$!
+bash tools/test/make_scheduler_disk.sh "$work_directory" >"$work_directory/scheduler_disk.log" 2>&1 &
+scheduler_disk_process=$!
 
 echo "== 1. Build"
 make clean >/dev/null 2>&1
@@ -95,7 +106,7 @@ if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_dire
 else
     report FAIL "kernel + userspace + ISO build"
     grep -E 'error' "$work_directory/build.log" | head -20
-    kill "$disks_process" 2>/dev/null
+    kill "$disks_process" "$scheduler_disk_process" 2>/dev/null
     exit 1
 fi
 warning_count=$(grep 'warning:' "$work_directory/build.log" | grep -vc 'Clock skew')   # drvfs timestamps run slightly ahead of the WSL clock
@@ -136,6 +147,14 @@ if [ "$disks_ready" -eq 1 ]; then
         -machine pc -cdrom ocarina.iso -m 512M \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
+fi
+scheduler_disk_ready=0
+if wait "$scheduler_disk_process"; then scheduler_disk_ready=1; fi
+write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]}"
+if [ "$scheduler_disk_ready" -eq 1 ]; then
+    boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
+        -machine q35 -smp 4 -cdrom ocarina.iso -m 512M \
+        -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
 fi
 
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
@@ -200,6 +219,15 @@ else
     echo "  SKIP Linux driver compatibility (run make linux-compatibility-fetch first)"
 fi
 
+echo "== 10. Scheduler + SMP + timers (q35, 4 CPUs, glibc scheduler test)"
+if [ "$scheduler_disk_ready" -eq 1 ]; then
+    report_checks "$work_directory/scheduler.log" "${scheduler_checks[@]}"
+    grep -ao 'OCARINA-SCHED-[A-Z]*-[A-Z]* .*' "$work_directory/scheduler.log" | sed 's/^/        /'
+    expect_no_crash "$work_directory/scheduler.log" "no CPU exception (scheduler)"
+else
+    report FAIL "scheduler test disk (see tools/test/make_scheduler_disk.sh)"
+    tail -5 "$work_directory/scheduler_disk.log"
+fi
 
 echo
 echo "Finished in $((SECONDS - started_at)) s"
