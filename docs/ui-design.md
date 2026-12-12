@@ -150,9 +150,11 @@ Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) ·
 - **Apps page:** the mockup uses generic Fluent icons, but the real wizard shows **each app's own icon**, taken at runtime from
   the app's package / AppStream metadata or the vendor's download. It is shown only to identify that app: it is not bundled
   in our icon set and is not used anywhere else in the shell.
-- **Summary page:** every choice from the earlier pages in one list, each row with a "Change" link back to its page; every planned disk change
-  (shrink, new partitions, formats) is listed; only when a disk or partition will be erased is it called out in a red banner at the top (and its row is red); the primary button says **Install**
-  instead of Next.
+- **Summary page:** every choice from the earlier pages in one list, each row with a "Change" link back to its page. The disk plan is a
+  card at the top that lists every planned disk change (shrink "930 GB → 600 GB · files kept", new partitions with file system, mount point
+  and size, formats, a reused EFI partition) and ends with what is not changed ("Nothing is erased. The WD Blue (“Games”) and the USB stick
+  are not changed."). Only when a disk or partition will be erased does the card become a red banner naming what is lost (not the case in the
+  default dual-boot mockup); the primary button says **Install** instead of Next.
 - **Time zone page (like Linux installers):** a world map with the time-zone bands (soft slate land on a deep blue sea,
   the selected band glowing in the accent colour, its countries tinted, the chosen country brightest, a red pin on the city); clicking the map selects the
   nearest city, highlights its zone band and shows a tooltip ("Budapest, Hungary · CET (UTC+01:00) · 14:32"); a search

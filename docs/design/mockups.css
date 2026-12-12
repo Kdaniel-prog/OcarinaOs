@@ -943,14 +943,24 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .permission-prompt-sample .prompt-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: 100%; margin-top: 6px; }
 .permission-prompt-sample .button { height: 44px; font-size: 15px; border-radius: 6px; }
 
-/* Setup → Summary: every earlier choice with a Change link, the disk to be erased called out on top. */
-.summary-erase > .link { margin-left: auto; height: 44px; display: flex; align-items: center; padding: 0 16px; border-radius: 8px; background: rgba(0,0,0,0.2); font-weight: 600; white-space: nowrap; }
-.summary-list { margin-top: 16px; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: repeat(6, auto); grid-auto-flow: column; gap: 8px 16px; }
+/* Setup → Summary: every earlier choice with a Change link, and the planned disk changes on top. */
+.disk-plan { padding: 12px 8px 14px 18px; border-radius: 10px; background: linear-gradient(160deg, rgba(76,194,255,0.12), rgba(76,194,255,0.04)); border: 1px solid rgba(76,194,255,0.4); }
+.disk-plan-header { display: flex; align-items: center; gap: 16px; }
+.disk-plan-header > .icon { width: 24px; height: 24px; }
+.disk-plan-header > div { flex: 1; min-width: 0; }
+.disk-plan-header small { display: block; color: var(--text-secondary); font-size: 12.8px; }
+.disk-plan-header b { display: block; font-size: 15px; font-weight: 600; margin-top: 2px; }
+.disk-plan-changes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 10px 10px 0 40px; }
+.disk-plan-changes div { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 8px; background: rgba(0,0,0,0.2); }
+.disk-plan-changes .icon { width: 20px; height: 20px; }
+.disk-plan-changes b { display: block; font-weight: 600; }
+.disk-plan-changes small { color: var(--text-secondary); font-size: 14px; }
+.disk-plan-footer { display: flex; align-items: center; gap: 10px; margin: 12px 0 0 40px; color: var(--text-secondary); font-size: 15px; }
+.disk-plan-footer .icon { width: 20px; height: 20px; }
+.summary-list { margin-top: 16px; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: repeat(5, auto); grid-auto-flow: column; gap: 8px 16px; }
 .summary-row { min-height: 64px; display: flex; align-items: center; gap: 16px; padding: 8px 8px 8px 18px; border-radius: 8px; background: var(--surface-card); border: 1px solid rgba(255,255,255,0.05); }
 .summary-row > .icon { width: 24px; height: 24px; }
 .summary-row > div { flex: 1; min-width: 0; }
 .summary-row small { display: block; color: var(--text-secondary); font-size: 12.8px; }
 .summary-row b { display: block; font-size: 15px; font-weight: 500; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.summary-row > .link { height: 44px; display: flex; align-items: center; padding: 0 14px; border-radius: 6px; font-weight: 600; }
-.summary-row.danger { background: rgba(255, 99, 115, 0.08); border-color: rgba(229, 82, 95, 0.6); }
-.summary-row.danger b { color: var(--danger); }
+.summary-row > .link, .disk-plan-header > .link { height: 44px; display: flex; align-items: center; padding: 0 14px; border-radius: 6px; font-weight: 600; }

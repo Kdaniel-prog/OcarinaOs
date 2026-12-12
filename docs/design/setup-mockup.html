@@ -432,9 +432,14 @@
     <!-- 12. Summary -->
     <div class="setup-page" data-routes="summary" data-title="Check your choices" data-lead="Nothing on this computer has changed yet. Press Install when everything looks right.">
       <div class="setup-body">
-        <div class="erase-confirmation summary-erase"><img class="icon" src="icons/ic_fluent_warning_24_color.svg" alt="">
-          <div><b>Install will erase Samsung SSD 990 PRO 1 TB</b><small>Windows 11 and 412 GB of files on this disk will be deleted. This cannot be undone.</small></div>
-          <span class="link" role="link" aria-label="Change disk">Change disk</span>
+        <div class="disk-plan">
+          <div class="disk-plan-header"><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt=""><div><small>Disk</small><b>Samsung 990 PRO (1 TB), beside Windows 11</b></div><span class="link" role="link" aria-label="Change disk">Change</span></div>
+          <div class="disk-plan-changes">
+            <div><img class="icon" src="icons/ic_fluent_resize_20_regular.svg" alt=""><span><b>Shrink Windows 11 (C:)</b><small>930 GB → 600 GB · files kept</small></span></div>
+            <div><img class="icon" src="icons/ic_fluent_add_20_regular.svg" alt=""><span><b>Create OcarinaOs ( / )</b><small>New ext4 partition · 330 GB</small></span></div>
+            <div><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt=""><span><b>Reuse the EFI partition</b><small>Not formatted · boot menu offers both</small></span></div>
+          </div>
+          <div class="disk-plan-footer"><img class="icon" src="icons/ic_fluent_shield_checkmark_24_regular.svg" alt="">Nothing is erased. The WD Blue (“Games”) and the USB stick are not changed.</div>
         </div>
         <div class="summary-list">
           <div class="summary-row"><img class="icon" src="icons/ic_fluent_local_language_24_regular.svg" alt=""><div><small>Language</small><b>Magyar (Hungarian)</b></div><span class="link" role="link" aria-label="Change language">Change</span></div>
@@ -444,7 +449,6 @@
           <div class="summary-row"><img class="icon" src="icons/ic_fluent_clock_24_regular.svg" alt=""><div><small>Date and time</small><b>Set automatically · 24-hour clock</b></div><span class="link" role="link" aria-label="Change date and time">Change</span></div>
           <div class="summary-row"><img class="icon" src="icons/ic_fluent_plug_connected_24_regular.svg" alt=""><div><small>Network</small><b>Ethernet, connected to the internet</b></div><span class="link" role="link" aria-label="Change network">Change</span></div>
           <div class="summary-row"><img class="icon" src="icons/ic_fluent_home_20_regular.svg" alt=""><div><small>Use</small><b>For personal use (free)</b></div><span class="link" role="link" aria-label="Change use">Change</span></div>
-          <div class="summary-row danger"><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt=""><div><small>Disk</small><b>Whole disk: Samsung SSD 990 PRO 1 TB, erased</b></div><span class="link" role="link" aria-label="Change disk">Change</span></div>
           <div class="summary-row"><img class="icon" src="icons/ic_fluent_person_circle_24_regular.svg" alt=""><div><small>Account</small><b>Kovács Anna (anna) · administrator</b></div><span class="link" role="link" aria-label="Change account">Change</span></div>
           <div class="summary-row"><img class="icon" src="icons/ic_fluent_shield_task_24_regular.svg" alt=""><div><small>Privacy</small><b>Apps ask first · location and error reports off</b></div><span class="link" role="link" aria-label="Change privacy">Change</span></div>
           <div class="summary-row"><img class="icon" src="icons/ic_fluent_apps_24_regular.svg" alt=""><div><small>Apps</small><b>Chrome, Steam, VLC · 470 MB download</b></div><span class="link" role="link" aria-label="Change apps">Change</span></div>
@@ -482,9 +486,9 @@
       <div class="setup-body progress-page">
         <img class="icon done-icon" src="icons/ic_fluent_checkmark_circle_48_color.svg" alt="">
         <h2>All done, Anna!</h2>
-        <p>OcarinaOs is installed. Remove the USB stick, then restart to start using your computer.</p>
+        <p>OcarinaOs is installed. Remove the USB stick and restart. When the computer starts, choose OcarinaOs or Windows 11.</p>
         <div class="done-summary">
-          <div><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt=""><span>Samsung SSD 990 PRO<small>OcarinaOs · ext4 · 999 GB</small></span></div>
+          <div><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt=""><span>Samsung 990 PRO<small>Beside Windows 11 · 330 GB</small></span></div>
           <div><img class="icon" src="icons/ic_fluent_person_24_color.svg" alt=""><span>Kovács Anna<small>Administrator · personal use</small></span></div>
           <div><img class="icon" src="icons/ic_fluent_apps_24_regular.svg" alt=""><span>3 apps installed<small>Chrome, Steam, VLC</small></span></div>
         </div>
