@@ -120,7 +120,7 @@ Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) ·
   **unticked**; Next stays disabled, with the hint "Tick “I understand, erase this disk” to continue" next to it, until it is
   ticked. Nothing is written before Install on the Summary page.
 - **Privacy defaults page (U7 permissions):** one plain question per card with a one-line explanation: camera and microphone
-  "Ask every time" (or Never), location off, "Ask me before apps open my files" (macOS-style permission prompts for files,
+  "Ask every time" by default (or Always allow, or Never; owner, 2026-12-12), location off, "Ask me before apps open my files" (macOS-style permission prompts for files,
   screen recording, contacts) on, error reports to us off. A sample prompt shows what an app's request looks like; every
   answer can be changed in Settings → Privacy & permissions.
 - **Apps page:** the mockup uses generic Fluent icons, but the real wizard shows **each app's own icon**, taken at runtime from
