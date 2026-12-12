@@ -9,6 +9,8 @@ typedef struct block_device block_device_t;
 /* Drivers transfer sector_count sectors to or from a physically contiguous DMA buffer. */
 typedef int (*block_transfer_function_t)(block_device_t *device, uint64_t first_sector,
                                          uint32_t sector_count, uint64_t buffer_physical_address);
+/* Makes every completed write durable (drains the device's volatile write cache). */
+typedef int (*block_flush_function_t)(block_device_t *device);
 
 struct block_device {
     char                      name[BLOCK_DEVICE_NAME_LENGTH];
@@ -18,12 +20,22 @@ struct block_device {
     uint32_t                  maximum_sectors_per_transfer;   /* 0 = limited only by the bounce buffer */
     block_transfer_function_t read;
     block_transfer_function_t write;
+    block_flush_function_t    flush;                          /* NULL = no volatile write cache */
     void                     *driver_data;
+    block_device_t           *parent;                         /* whole disk of a partition, NULL for a disk */
+    uint64_t                  parent_first_sector;            /* partition start on the parent disk */
+    uint32_t                  partition_number;               /* 1-based, 0 for a whole disk */
+    uint32_t                  partition_count;                /* partitions registered on this disk */
+    int                       mounted;                        /* a filesystem uses it, so no partition rescan */
 };
 
-/* Copies the description into the registry, then reads sector 0 as a boot self-test. Returns NULL when full. */
+/* Copies the description into the registry, reads sector 0 as a boot self-test and scans a disk for partitions. */
 block_device_t *block_device_register(const block_device_t *description);
 block_device_t *block_device_find(const char *name);
+
+/* Registered devices in registration order: index 0 .. block_device_count() - 1 (slots may be NULL after a rescan). */
+int             block_device_count(void);
+block_device_t *block_device_at(int index);
 
 /* Writes prefix plus the first free letter ("sda", "sdb", ...) into name. */
 void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const char *prefix);
@@ -31,3 +43,9 @@ void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const ch
 /* Return 0 on success, -1 on a range or device error. */
 int block_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, void *buffer);
 int block_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, const void *buffer);
+int block_flush(block_device_t *device);
+
+/* Reads the MBR or GPT of a whole disk and registers one device per partition; returns the partition count. */
+int block_partitions_scan(block_device_t *disk);
+/* Drops the disk's partitions and scans again; returns -1 while one of them is mounted. */
+int block_partitions_rescan(block_device_t *disk);

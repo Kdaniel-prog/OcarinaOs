@@ -241,6 +241,20 @@ int vfs_truncate(vnode_t *vn, uint64_t size) {
     return vn->ops->truncate(vn, size);
 }
 
+int vfs_sync(vnode_t *vn) {
+    if (!vn->ops || !vn->ops->sync) return 0;
+    return vn->ops->sync(vn);
+}
+
+int vfs_sync_all(void) {
+    int result = 0;
+    for (int index = 0; index < mount_count; index++) {
+        int mount_result = vfs_sync(mount_table[index].root);
+        if (mount_result < 0) result = mount_result;
+    }
+    return result;
+}
+
 int vfs_path_join(const char *base, const char *path, char *out) {
     int length = 0;
     const char *sources[2] = { path[0] == '/' ? "" : base, path };

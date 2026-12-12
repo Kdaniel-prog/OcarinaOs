@@ -63,6 +63,8 @@ C_SRCS  := kernel/core/main.c \
             hal/storage/nvme.c \
             hal/storage/virtio_block.c \
             kernel/block/block.c \
+            kernel/block/partition.c \
+            kernel/lib/crc32.c \
             kernel/mm/dma.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
@@ -96,6 +98,7 @@ C_SRCS  := kernel/core/main.c \
             kernel/vfs/devfs.c \
             kernel/vfs/procfs.c \
             kernel/vfs/disk_mount.c \
+            kernel/vfs/block_device_files.c \
             kernel/vfs/ext2.c \
             kernel/vfs/fat.c \
             kernel/clipboard/clipboard.c \

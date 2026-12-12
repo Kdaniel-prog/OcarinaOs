@@ -127,6 +127,15 @@ static int ata_write(block_device_t *device, uint64_t first_sector, uint32_t sec
     return ata_wait_not_busy() ? 0 : -1;
 }
 
+static int ata_flush(block_device_t *device) {
+    if (!ata_wait_not_busy()) return -1;
+    port_write8(ATA_PORT_DRIVE_SELECT, (uint8_t)(ATA_SELECT_LBA | ((const ata_drive_t *)device->driver_data)->select_bits));
+    ata_settle();
+    port_write8(ATA_PORT_COMMAND, ATA_COMMAND_FLUSH_CACHE);
+    ata_settle();
+    return ata_wait_not_busy() && !(ata_status() & ATA_STATUS_ERROR) ? 0 : -1;
+}
+
 /* Returns 1 and fills identity when an ATA (not ATAPI) disk answers IDENTIFY. */
 static int ata_identify(const ata_drive_t *drive, ata_identity_t *identity) {
     port_write8(ATA_PORT_DRIVE_SELECT, (uint8_t)(ATA_SELECT_IDENTIFY | drive->select_bits));
@@ -168,6 +177,7 @@ void ata_initialize(void) {
             .maximum_sectors_per_transfer = ATA_PIO_MAXIMUM_SECTORS,
             .read = ata_read,
             .write = ata_write,
+            .flush = ata_flush,
             .driver_data = drive,
         };
         block_device_name_with_letter(description.name, "sd");

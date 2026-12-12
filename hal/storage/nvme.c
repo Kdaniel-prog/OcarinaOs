@@ -34,6 +34,7 @@
 #define NVME_ADMIN_CREATE_SUBMISSION_QUEUE   0x01
 #define NVME_ADMIN_CREATE_COMPLETION_QUEUE   0x05
 #define NVME_ADMIN_IDENTIFY                  0x06
+#define NVME_IO_FLUSH                        0x00
 #define NVME_IO_WRITE                        0x01
 #define NVME_IO_READ                         0x02
 #define NVME_IDENTIFY_NAMESPACE              0x00
@@ -44,6 +45,8 @@
 #define NVME_CONTROLLER_MODEL_LENGTH         40
 #define NVME_CONTROLLER_TRANSFER_SIZE_OFFSET 77
 #define NVME_CONTROLLER_NAMESPACES_OFFSET    516
+#define NVME_CONTROLLER_WRITE_CACHE_OFFSET   525
+#define NVME_CONTROLLER_WRITE_CACHE_PRESENT  0x01
 #define NVME_NAMESPACE_FORMAT_OFFSET         26
 #define NVME_NAMESPACE_FORMATS_OFFSET        128
 #define NVME_FORMAT_INDEX_MASK               0x0F
@@ -92,6 +95,7 @@ typedef struct {
     dma_buffer_t      identify_page;
     dma_buffer_t      prp_list_page;
     int               index;
+    int               volatile_write_cache;   /* Identify Controller VWC: Flush is needed for durability */
 } nvme_controller_t;
 
 typedef struct {
@@ -194,6 +198,14 @@ static int nvme_write_sectors(block_device_t *device, uint64_t first_sector, uin
     return nvme_transfer(device, first_sector, sector_count, buffer_physical_address, NVME_IO_WRITE);
 }
 
+static int nvme_flush(block_device_t *device) {
+    nvme_namespace_t *namespace_entry = (nvme_namespace_t *)device->driver_data;
+    nvme_submission_entry_t command = {0};
+    command.command_dword0 = NVME_IO_FLUSH;
+    command.namespace_id = namespace_entry->id;
+    return nvme_execute(&namespace_entry->controller->io_queue, &command) == 0 ? 0 : -1;
+}
+
 static int nvme_create_io_queues(nvme_controller_t *controller) {
     nvme_submission_entry_t command = {0};
     uint32_t size_and_id = ((uint32_t)(NVME_QUEUE_ENTRIES - 1) << 16) | NVME_IO_QUEUE_ID;
@@ -274,6 +286,7 @@ static void nvme_register_namespace(nvme_controller_t *controller, uint32_t name
         .maximum_sectors_per_transfer = maximum_sectors_bytes / sector_size,
         .read = nvme_read_sectors,
         .write = nvme_write_sectors,
+        .flush = controller->volatile_write_cache ? nvme_flush : NULL,
         .driver_data = namespace_entry,
     };
     int length = 0;
@@ -306,6 +319,7 @@ static void nvme_initialize_controller(const pci_device_t *device) {
     const uint8_t *identify = (const uint8_t *)controller->identify_page.virtual_address;
     uint32_t transfer_size_shift = identify[NVME_CONTROLLER_TRANSFER_SIZE_OFFSET];
     uint32_t namespace_count = *(const uint32_t *)(identify + NVME_CONTROLLER_NAMESPACES_OFFSET);
+    controller->volatile_write_cache = identify[NVME_CONTROLLER_WRITE_CACHE_OFFSET] & NVME_CONTROLLER_WRITE_CACHE_PRESENT;
     uint32_t maximum_transfer_bytes = NVME_PAGE_SIZE * (NVME_PAGE_SIZE / sizeof(uint64_t));
     if (transfer_size_shift && (NVME_PAGE_SIZE << transfer_size_shift) < maximum_transfer_bytes)
         maximum_transfer_bytes = NVME_PAGE_SIZE << transfer_size_shift;

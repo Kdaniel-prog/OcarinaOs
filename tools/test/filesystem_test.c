@@ -1,0 +1,215 @@
+/* Filesystem smoke test (glibc -static, autostart of make test step 12): partitions, ext4 write + journal, exFAT, NTFS. */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define LARGE_FILE_BYTES      (1024 * 1024 + 4097)
+#define MANY_DIRECTORY_FILES  300
+#define NEW_ENTRIES           120
+#define NTFS_GAME_FILES       40
+#define NTFS_LARGE_BYTES      300000
+#define NTFS_PATTERN_SEED     5
+#define LINE_MAXIMUM          256
+
+static void report(const char *name, int passed, const char *detail) {
+    if (passed) printf("OCARINA-%s-OK\n", name);
+    else printf("OCARINA-%s-FAIL: %s (errno %d)\n", name, detail, errno);
+    fflush(stdout);
+}
+
+static int write_file(const char *path, const void *data, size_t length) {
+    int descriptor = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (descriptor < 0) return 0;
+    int passed = write(descriptor, data, length) == (ssize_t)length && fsync(descriptor) == 0;
+    return close(descriptor) == 0 && passed;
+}
+
+/* Returns the byte count read into buffer (at most capacity), or -1. */
+static ssize_t read_file(const char *path, void *buffer, size_t capacity) {
+    int descriptor = open(path, O_RDONLY);
+    if (descriptor < 0) return -1;
+    size_t total = 0;
+    ssize_t count;
+    while (total < capacity && (count = read(descriptor, (char *)buffer + total, capacity - total)) > 0) total += (size_t)count;
+    close(descriptor);
+    return (ssize_t)total;
+}
+
+static int file_equals(const char *path, const void *expected, size_t length) {
+    char *buffer = malloc(length + 1);
+    if (!buffer) return 0;
+    int equal = read_file(path, buffer, length + 1) == (ssize_t)length && memcmp(buffer, expected, length) == 0;
+    free(buffer);
+    return equal;
+}
+
+static void print_file(const char *path) {
+    char line[LINE_MAXIMUM] = {0};
+    if (read_file(path, line, sizeof(line) - 1) > 0) fputs(line, stdout);
+    fflush(stdout);
+}
+
+static int is_directory(const char *path) {
+    struct stat status;
+    return stat(path, &status) == 0 && S_ISDIR(status.st_mode);
+}
+
+static void fill_pattern(unsigned char *data, size_t length, unsigned seed) {
+    for (size_t index = 0; index < length; index++) data[index] = (unsigned char)((index * 31 + seed) ^ (index >> 9));
+}
+
+/* ── Partition tables ────────────────────────────────────────────────── */
+
+static void test_partitions(void) {
+    static const char *const mounts[] = { "/mnt/nvme0n1p1", "/mnt/nvme0n1p2", "/mnt/nvme0n1p3", "/mnt/nvme0n1p4",
+                                          "/mnt/vda1", "/mnt/vda5", "/mnt/vda6" };
+    int passed = 1;
+    for (size_t index = 0; index < sizeof(mounts) / sizeof(mounts[0]); index++) passed &= is_directory(mounts[index]);
+    struct stat status;
+    passed &= stat("/dev/nvme0n1p3", &status) == 0 && S_ISBLK(status.st_mode);
+    report("PARTITIONS", passed, "a GPT or MBR partition is not mounted");
+    print_file("/mnt/vda5/logical.txt");
+}
+
+/* ── ext4: data, directories, htree, rename, unlink, read-only on errors ─ */
+
+static int test_ext4_files(const char *root) {
+    char path[LINE_MAXIMUM], other[LINE_MAXIMUM];
+    unsigned char *large = malloc(LARGE_FILE_BYTES);
+    if (!large) return 0;
+    fill_pattern(large, LARGE_FILE_BYTES, 7);
+    snprintf(path, sizeof(path), "%s/large.bin", root);
+    int passed = write_file(path, large, LARGE_FILE_BYTES) && file_equals(path, large, LARGE_FILE_BYTES);
+
+    int descriptor = open(path, O_WRONLY | O_APPEND);
+    passed &= descriptor >= 0 && write(descriptor, "tail", 4) == 4 && close(descriptor) == 0;
+    passed &= truncate(path, 4096) == 0;
+    struct stat status;
+    passed &= stat(path, &status) == 0 && status.st_size == 4096 && file_equals(path, large, 4096);
+
+    snprintf(path, sizeof(path), "%s/directory", root);
+    passed &= mkdir(path, 0755) == 0 && is_directory(path);
+    snprintf(path, sizeof(path), "%s/directory/note.txt", root);
+    passed &= write_file(path, "note\n", 5);
+    snprintf(other, sizeof(other), "%s/renamed.txt", root);
+    passed &= rename(path, other) == 0 && access(path, F_OK) != 0 && file_equals(other, "note\n", 5);
+    snprintf(path, sizeof(path), "%s/directory", root);
+    passed &= rmdir(path) == 0 && !is_directory(path);
+    passed &= unlink(other) == 0 && access(other, F_OK) != 0;
+    free(large);
+    return passed;
+}
+
+static int test_ext4_htree(const char *root) {
+    char path[LINE_MAXIMUM];
+    int passed = 1;
+    for (int number = 1; number <= NEW_ENTRIES && passed; number++) {
+        snprintf(path, sizeof(path), "%s/many/new-entry-with-a-longer-name-%03d.txt", root, number);
+        passed &= write_file(path, path, strlen(path));
+    }
+    for (int number = 1; number <= MANY_DIRECTORY_FILES && passed; number += 3) {
+        snprintf(path, sizeof(path), "%s/many/file-%03d.txt", root, number);
+        passed &= unlink(path) == 0;
+    }
+    snprintf(path, sizeof(path), "%s/many/new-entry-with-a-longer-name-%03d.txt", root, NEW_ENTRIES / 2);
+    passed &= file_equals(path, path, strlen(path));
+    snprintf(path, sizeof(path), "%s/many/file-002.txt", root);
+    passed &= file_equals(path, "entry 002\n", 10);
+    snprintf(path, sizeof(path), "%s/many/file-001.txt", root);
+    passed &= access(path, F_OK) != 0 && errno == ENOENT;
+
+    snprintf(path, sizeof(path), "%s/many", root);
+    DIR *directory = opendir(path);
+    int entries = 0;
+    for (struct dirent *entry; directory && (entry = readdir(directory));) if (entry->d_name[0] != '.') entries++;
+    if (directory) closedir(directory);
+    passed &= entries == MANY_DIRECTORY_FILES - (MANY_DIRECTORY_FILES + 2) / 3 + NEW_ENTRIES;
+    return passed;
+}
+
+static void test_ext4(void) {
+    print_file("/mnt/nvme0n1p1/replay.txt");
+    report("EXT4-WRITE", test_ext4_files("/mnt/sda") && test_ext4_htree("/mnt/sda") &&
+           write_file("/mnt/nvme0n1p1/after-replay.txt", "written\n", 8), "ext4 write");
+    int descriptor = open("/mnt/nvme0n1p4/refused.txt", O_WRONLY | O_CREAT, 0644);
+    report("EXT4-ERRORS-READ-ONLY", descriptor < 0 && errno == EROFS, "a volume with the error flag accepted a write");
+    if (descriptor >= 0) close(descriptor);
+}
+
+/* ── exFAT, NTFS, FAT ────────────────────────────────────────────────── */
+
+static void test_exfat(void) {
+    unsigned char *data = malloc(LARGE_FILE_BYTES);
+    if (!data) return;
+    fill_pattern(data, LARGE_FILE_BYTES, 3);
+    int passed = mkdir("/mnt/nvme0n1p2/Saved Games", 0755) == 0 &&
+                 write_file("/mnt/nvme0n1p2/Saved Games/slot one.sav", data, LARGE_FILE_BYTES) &&
+                 file_equals("/mnt/nvme0n1p2/Saved Games/slot one.sav", data, LARGE_FILE_BYTES) &&
+                 rename("/mnt/nvme0n1p2/Saved Games/slot one.sav", "/mnt/nvme0n1p2/Saved Games/SLOT-1.sav") == 0 &&
+                 file_equals("/mnt/nvme0n1p2/saved games/slot-1.SAV", data, LARGE_FILE_BYTES) &&
+                 write_file("/mnt/nvme0n1p2/small.txt", "small\n", 6) && unlink("/mnt/nvme0n1p2/small.txt") == 0;
+    report("EXFAT-WRITE", passed, "exFAT write and read back");
+    free(data);
+}
+
+static void test_ntfs(void) {
+    print_file("/mnt/nvme0n1p3/hello.txt");
+    int game_files = 0;
+    DIR *directory = opendir("/mnt/nvme0n1p3");
+    for (struct dirent *entry; directory && (entry = readdir(directory));)
+        if (strncmp(entry->d_name, "game-file-", 10) == 0) game_files++;
+    if (directory) closedir(directory);
+    int refused = open("/mnt/nvme0n1p3/new.txt", O_WRONLY | O_CREAT, 0644) < 0 && errno == EROFS;
+    report("NTFS-DIRECTORY", game_files == NTFS_GAME_FILES && refused, "NTFS index listing or read-only check");
+    unsigned char *expected = malloc(NTFS_LARGE_BYTES);
+    if (!expected) return;
+    fill_pattern(expected, NTFS_LARGE_BYTES, NTFS_PATTERN_SEED);
+    report("NTFS-LARGE-FILE", file_equals("/mnt/nvme0n1p3/large.bin", expected, NTFS_LARGE_BYTES), "non-resident data");
+    free(expected);
+}
+
+static void test_fat_rename(void) {
+    int passed = write_file("/mnt/vda1/save.tmp", "version 2\n", 10) && write_file("/mnt/vda1/save.dat", "version 1\n", 10) &&
+                 rename("/mnt/vda1/save.tmp", "/mnt/vda1/save.dat") == 0 && file_equals("/mnt/vda1/save.dat", "version 2\n", 10) &&
+                 access("/mnt/vda1/save.tmp", F_OK) != 0;
+    int descriptor = open("/mnt/vda1/save.dat", O_RDONLY);
+    passed &= descriptor >= 0 && unlink("/mnt/vda1/save.dat") == 0;
+    unsigned char filler[8192];
+    fill_pattern(filler, sizeof(filler), 9);
+    passed &= write_file("/mnt/vda1/filler.bin", filler, sizeof(filler));
+    char buffer[16] = {0};
+    passed &= descriptor >= 0 && pread(descriptor, buffer, 10, 0) == 10 && memcmp(buffer, "version 2\n", 10) == 0;
+    if (descriptor >= 0) close(descriptor);
+    report("FAT-RENAME-UNLINK", passed, "FAT rename or unlink while open");
+}
+
+/* On the host, "--write-pattern <file>" writes the NTFS test file that the guest later compares. */
+static int write_ntfs_pattern(const char *path) {
+    unsigned char *data = malloc(NTFS_LARGE_BYTES);
+    if (!data) return 1;
+    fill_pattern(data, NTFS_LARGE_BYTES, NTFS_PATTERN_SEED);
+    FILE *file = fopen(path, "wb");
+    int failed = !file || fwrite(data, 1, NTFS_LARGE_BYTES, file) != NTFS_LARGE_BYTES;
+    if (file) fclose(file);
+    free(data);
+    return failed;
+}
+
+int main(int argument_count, char **arguments) {
+    if (argument_count == 3 && strcmp(arguments[1], "--write-pattern") == 0) return write_ntfs_pattern(arguments[2]);
+    test_partitions();
+    test_ext4();
+    test_exfat();
+    test_ntfs();
+    test_fat_rename();
+    sync();
+    printf("OCARINA-FILESYSTEM-TEST-DONE\n");
+    fflush(stdout);
+    return 0;
+}

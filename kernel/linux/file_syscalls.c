@@ -618,9 +618,15 @@ static int64_t sys_utimensat(int64_t dirfd, uint64_t path, uint64_t times, uint6
     return 0;
 }
 
-/* fsync, fdatasync, flock and fchown: data is written through and ownership is not enforced. */
+/* flock and fchown: ownership is not enforced. */
 static int64_t sys_validate_descriptor(int64_t fd) { return current_file(fd) ? 0 : -EBADF; }
-static int64_t sys_sync(void) { return 0; }
+/* fsync, fdatasync and syncfs commit the file's whole filesystem and flush the device cache. */
+static int64_t sys_fsync(int64_t fd) {
+    open_file_t *file = current_file(fd);
+    if (!file) return -EBADF;
+    return file->vnode ? vfs_sync(file->vnode) : 0;
+}
+static int64_t sys_sync(void) { vfs_sync_all(); return 0; }
 
 void linux_register_file_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 0,   sys_read);
@@ -642,8 +648,8 @@ void linux_register_file_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 33,  sys_dup2);
     SYSCALL(table, 72,  sys_fcntl);
     SYSCALL(table, 73,  sys_validate_descriptor);   /* flock */
-    SYSCALL(table, 74,  sys_validate_descriptor);   /* fsync */
-    SYSCALL(table, 75,  sys_validate_descriptor);   /* fdatasync */
+    SYSCALL(table, 74,  sys_fsync);
+    SYSCALL(table, 75,  sys_fsync);                 /* fdatasync */
     SYSCALL(table, 76,  sys_truncate);
     SYSCALL(table, 77,  sys_ftruncate);
     SYSCALL(table, 79,  sys_getcwd);
@@ -662,6 +668,7 @@ void linux_register_file_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 93,  sys_validate_descriptor);   /* fchown */
     SYSCALL(table, 94,  sys_lchown);
     SYSCALL(table, 162, sys_sync);
+    SYSCALL(table, 306, sys_fsync);                 /* syncfs */
     SYSCALL(table, 217, sys_getdents64);
     SYSCALL(table, 257, sys_openat);
     SYSCALL(table, 258, sys_mkdirat);

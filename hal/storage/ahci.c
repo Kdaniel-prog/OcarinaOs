@@ -123,7 +123,8 @@ static int ahci_issue(ahci_port_t *port, uint8_t command, uint64_t first_sector,
     ahci_command_header_t *header = (ahci_command_header_t *)port->memory.virtual_address;
     ahci_command_table_t *table = (ahci_command_table_t *)((uint8_t *)port->memory.virtual_address + AHCI_COMMAND_TABLE_OFFSET);
     uint64_t table_physical = port->memory.physical_address + AHCI_COMMAND_TABLE_OFFSET;
-    header->flags_and_prdt_length = AHCI_FIS_LENGTH_DWORDS | (is_write ? AHCI_HEADER_WRITE : 0) | (1u << AHCI_HEADER_PRDT_COUNT_SHIFT);
+    header->flags_and_prdt_length = AHCI_FIS_LENGTH_DWORDS | (is_write ? AHCI_HEADER_WRITE : 0) |
+                                    ((byte_count ? 1u : 0u) << AHCI_HEADER_PRDT_COUNT_SHIFT);
     header->transferred_bytes = 0;
     header->command_table_low = (uint32_t)table_physical;
     header->command_table_high = (uint32_t)(table_physical >> 32);
@@ -165,6 +166,10 @@ static int ahci_read_sectors(block_device_t *device, uint64_t first_sector, uint
 
 static int ahci_write_sectors(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
     return ahci_transfer(device, first_sector, sector_count, buffer_physical_address, 1);
+}
+
+static int ahci_flush(block_device_t *device) {
+    return ahci_issue((ahci_port_t *)device->driver_data, ATA_COMMAND_FLUSH_CACHE_EXT, 0, 0, 0, 0, 0);
 }
 
 static int ahci_port_stop(volatile uint8_t *port) {
@@ -210,6 +215,7 @@ static void ahci_port_register_disk(ahci_port_t *port, int port_number) {
         .sector_count = identity.sector_count,
         .read = ahci_read_sectors,
         .write = ahci_write_sectors,
+        .flush = ahci_flush,
         .driver_data = port,
     };
     block_device_name_with_letter(description.name, "sd");
