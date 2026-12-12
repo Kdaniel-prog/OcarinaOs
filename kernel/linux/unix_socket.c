@@ -1,26 +1,33 @@
-/* AF_UNIX socket pool and path namespace; see docs/linux-abi.md. */
+/* AF_UNIX sockets (heap-allocated) and path namespace; see docs/linux-abi.md. */
 #include "unix_socket.h"
 #include "platform/serial.h"
 #include "fd.h"
+#include "../mm/heap.h"
+#include "cpu/spinlock.h"
 #include <stddef.h>
 
-/* ── Static socket pool ──────────────────────────────────────────────────── */
-
-static unix_sock_t g_pool[UNIX_SOCK_MAX];
+static unix_sock_t *live_sockets;
+static spinlock_t   live_sockets_lock = SPINLOCK_INITIALIZER;
 
 unix_sock_t *unix_sock_alloc(void) {
-    for (int i = 0; i < UNIX_SOCK_MAX; i++) {
-        if (g_pool[i].state == SOCK_ST_FREE) {
-            unix_sock_t *s = &g_pool[i];
-            /* zero-init */
-            uint8_t *p = (uint8_t *)s;
-            for (int j = 0; j < (int)sizeof(unix_sock_t); j++) p[j] = 0;
-            s->state = SOCK_ST_UNBOUND;
-            return s;
-        }
+    unix_sock_t *s = kmalloc(sizeof(unix_sock_t));
+    uint8_t *ring = kmalloc(UNIX_BUF_SZ);
+    if (!s || !ring) {
+        kfree(s);
+        kfree(ring);
+        serial_puts("[UNIX] out of memory for a socket\n");
+        return (void*)0;
     }
-    serial_puts("[UNIX] socket pool exhausted\n");
-    return (void*)0;
+    uint8_t *p = (uint8_t *)s;
+    for (int j = 0; j < (int)sizeof(unix_sock_t); j++) p[j] = 0;
+    s->state = SOCK_ST_UNBOUND;
+    s->rx_buf = ring;
+    uint64_t flags = spinlock_acquire_save(&live_sockets_lock);
+    s->next_socket = live_sockets;
+    if (live_sockets) live_sockets->previous_socket = s;
+    live_sockets = s;
+    spinlock_release_restore(&live_sockets_lock, flags);
+    return s;
 }
 
 void unix_sock_free(unix_sock_t *s) {
@@ -30,20 +37,25 @@ void unix_sock_free(unix_sock_t *s) {
         s->passed_head = (s->passed_head + 1) % UNIX_PASSED_FILES_MAX;
         s->passed_count--;
     }
-    s->state = SOCK_ST_FREE;
-    s->path[0] = '\0';
-    s->peer = (void*)0;
+    uint64_t flags = spinlock_acquire_save(&live_sockets_lock);
+    if (s->previous_socket) s->previous_socket->next_socket = s->next_socket;
+    else live_sockets = s->next_socket;
+    if (s->next_socket) s->next_socket->previous_socket = s->previous_socket;
+    spinlock_release_restore(&live_sockets_lock, flags);
+    kfree(s->rx_buf);
+    kfree(s);
 }
 
 unix_sock_t *unix_sock_find(const char *path) {
     if (!path) return (void*)0;
-    for (int i = 0; i < UNIX_SOCK_MAX; i++) {
-        unix_sock_t *s = &g_pool[i];
+    uint64_t flags = spinlock_acquire_save(&live_sockets_lock);
+    unix_sock_t *s = live_sockets;
+    for (; s; s = s->next_socket) {
         if (s->state != SOCK_ST_LISTENING) continue;
-        /* strcmp */
         int k = 0;
         while (s->path[k] && path[k] && s->path[k] == path[k]) k++;
-        if (s->path[k] == path[k]) return s;
+        if (s->path[k] == path[k]) break;
     }
-    return (void*)0;
+    spinlock_release_restore(&live_sockets_lock, flags);
+    return s;
 }

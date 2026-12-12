@@ -6,6 +6,8 @@
 
 #define PTE_OWNED_PAGE   (1ULL << 9)   /* available bit: page allocated for this mapping, freed on unmap */
 
+static slab_cache_t region_cache = SLAB_CACHE(memory_region_t);
+
 static uint64_t page_down(uint64_t value) { return value & ~(USER_PAGE_SIZE - 1); }
 static uint64_t page_up(uint64_t value)   { return (value + USER_PAGE_SIZE - 1) & ~(USER_PAGE_SIZE - 1); }
 
@@ -67,7 +69,7 @@ static void region_insert(address_space_t *space, memory_region_t *region) {
 }
 
 static memory_region_t *region_duplicate(const memory_region_t *source) {
-    memory_region_t *copy = kmalloc(sizeof(memory_region_t));
+    memory_region_t *copy = slab_allocate(&region_cache);
     if (!copy) return NULL;
     *copy = *source;
     copy->next = NULL;
@@ -160,7 +162,7 @@ int64_t address_space_map(address_space_t *space, const region_request_t *reques
         start = find_free_range(space, length);
         if (!start) return -ENOMEM;
     }
-    memory_region_t *region = kmalloc(sizeof(memory_region_t));
+    memory_region_t *region = slab_allocate(&region_cache);
     if (!region) return -ENOMEM;
     memory_set(region, 0, sizeof(memory_region_t));
     region->start           = start;

@@ -20,6 +20,12 @@ int    pmm_page_reference(uint64_t physical);
 void  *pmm_allocate_contiguous(uint64_t page_count, memory_tag_t tag);
 #define pmm_alloc_contiguous(page_count) pmm_allocate_contiguous((page_count), MEMORY_TAG)
 void   pmm_free_contiguous(void *base, uint64_t page_count);
+/* A contiguous run that remembers its length, so it can be freed from its base address alone (large kmalloc). */
+void    *pmm_allocate_block(uint64_t page_count, memory_tag_t tag);
+/* Length of the block that starts at physical, or 0 when no live block starts there. */
+uint64_t pmm_block_pages(uint64_t physical);
+/* Frees the whole block that starts at physical; returns its length, or 0 (and does nothing) when there is none. */
+uint64_t pmm_free_block(uint64_t physical);
 
 size_t   pmm_free_pages(void);
 size_t   pmm_total_pages(void);

@@ -7,6 +7,7 @@
 #include "drm/drm.h"
 #include "mm/vmm.h"
 #include "mm/pmm.h"
+#include "mm/heap.h"
 #include <stdint.h>
 
 #define POLLIN  0x001
@@ -255,17 +256,14 @@ static vnode_ops_t event1_ops = { .read = event1_read, .write = null_write, .pol
  * get a writable view of the same physical memory.
  * ──────────────────────────────────────────────────────────────────── */
 
-#define SHM_MAX      16
 #define SHM_NAME_MAX 64
 
 typedef struct {
     char     name[SHM_NAME_MAX];
     uint64_t phys_base;
     uint64_t size;
-    int      in_use;
 } shm_obj_t;
 
-static shm_obj_t  g_shm_objs[SHM_MAX];
 static vnode_t   *g_shm_dir = (void*)0;
 
 static uint64_t shm_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) {
@@ -284,22 +282,15 @@ static vnode_ops_t shm_ops = {
 vnode_t *devfs_shm_create(const char *name, uint64_t size) {
     if (!name || !size || !g_shm_dir) return (void*)0;
 
-    /* Find a free slot */
-    shm_obj_t *obj = (void*)0;
-    for (int i = 0; i < SHM_MAX; i++) {
-        if (!g_shm_objs[i].in_use) { obj = &g_shm_objs[i]; break; }
-    }
-    if (!obj) { serial_puts("[SHM] pool exhausted\n"); return (void*)0; }
-
+    shm_obj_t *obj = kmalloc(sizeof(shm_obj_t));
     uint64_t n_pages = (size + 4095) / 4096;
-    void *phys = pmm_alloc_contiguous(n_pages);
-    if (!phys) { serial_puts("[SHM] OOM\n"); return (void*)0; }
+    void *phys = obj ? pmm_alloc_contiguous(n_pages) : (void*)0;
+    if (!phys) { kfree(obj); serial_puts("[SHM] OOM\n"); return (void*)0; }
 
     /* Zero via HHDM */
     uint8_t *kva = (uint8_t *)phys_to_virt((uint64_t)phys);
     for (uint64_t i = 0; i < n_pages * 4096; i++) kva[i] = 0;
 
-    obj->in_use    = 1;
     obj->phys_base = (uint64_t)phys;
     obj->size      = n_pages * 4096;
 
@@ -308,7 +299,7 @@ vnode_t *devfs_shm_create(const char *name, uint64_t size) {
     obj->name[j] = '\0';
 
     vnode_t *vn = ramfs_create_node(g_shm_dir, obj->name, VFS_TYPE_CHR, &shm_ops, obj);
-    if (!vn) { obj->in_use = 0; return (void*)0; }
+    if (!vn) { pmm_free_contiguous(phys, n_pages); kfree(obj); return (void*)0; }
     return vn;
 }
 

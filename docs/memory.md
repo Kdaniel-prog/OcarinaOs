@@ -6,7 +6,7 @@ Kernel memory lives in `kernel/mm/`. User address spaces (regions, page faults, 
 | File | What |
 |------|------|
 | `pmm.c/h` | Physical page allocator: binary buddy system, page reference counts, per-tag page counters |
-| `heap.c/h` | Kernel heap (`kmalloc`/`kfree`), per-tag byte counters, debug red zones |
+| `heap.c/h` | Kernel heap: slab caches (`kmalloc`, `slab_allocate`, `kfree`), per-tag byte counters, debug red zones |
 | `vmm.c/h` | Page tables, HHDM helpers, MMIO window |
 | `dma.c/h` | Zeroed, physically contiguous DMA buffers on top of the PMM |
 | `memory_tag.h` | Subsystem tags used for accounting |
@@ -41,6 +41,32 @@ free its pages while they are still mapped. `pmm_free` of a page that is already
 only hold pages back. Add them (a small array of order-0 pages per CPU, refilled and drained in batches) together with
 SMP scheduling (backlog S1).
 
+## Kernel heap: slab caches
+
+`heap.c` has no arena of its own: it takes pages from the PMM when it needs them and gives empty ones back, so it
+grows with demand (up to free RAM) and costs nothing it does not use. Slab pages are charged to the `memory` tag.
+
+- **Slabs.** A slab is one 4 KiB page cut into equal slots. Its header sits at the start of the page: magic, owning
+  cache, free count, a free list threaded through the free slots, and one tag byte per slot (the accounting tag, or
+  `0xFF` = free). `kfree` rounds the pointer down to the page to find the header, so there is no per-object header and
+  no search. Allocation and free are O(1).
+- **`kmalloc(size)`** picks the smallest of eight size classes: 16, 32, 64, 128, 256, 512, 1008, 2016 bytes (the last
+  two fill a page with 4 and 2 slots exactly). Larger requests take a **PMM block** (`pmm_allocate_block`): whole
+  pages charged to the caller's tag, no header, so `kmalloc(4096)` costs exactly one page. Slab slots are never
+  page-aligned (the header comes first), so a page-aligned pointer tells `kfree` it is a block; the PMM marks the
+  block's first page `FRAME_BLOCK_HEAD` and the rest `FRAME_BLOCK_TAIL`, so `pmm_free_block` finds its length.
+- **Dedicated caches** for hot fixed-size objects whose size falls between classes:
+  `static slab_cache_t cache = SLAB_CACHE(type);` and `slab_allocate(&cache)`; `kfree` frees them like any heap
+  pointer. Used for `thread_t` (168 bytes, 24 per page instead of 15) and `memory_region_t` (72 bytes, 55 per page
+  instead of 31). `vnode_t` and `open_file_t` are exactly 64 bytes, so the 64-byte class already packs them.
+- **Partial list.** Each cache keeps a doubly linked list of slabs that have a free slot, and at most **one** fully
+  free slab; a second empty slab goes straight back to the PMM. Idle cost: at most one spare page per cache.
+- **Locking.** One spinlock per cache (`spinlock_acquire_save`), taken before the PMM lock; counters are atomic.
+- Network packets do not use the heap: drivers receive into their DMA rings and the stack works on static frames.
+- **No fixed object pools** for AF_UNIX sockets (endpoint from the 1008-byte class + a one-page receive ring, on a list
+  for path lookup) and `/dev/shm` objects: they are allocated per object. The Windows handle table is still one
+  global array (moves to per-process tables with SEC-4).
+
 ## Accounting
 
 Every page and every heap allocation is charged to a **subsystem tag** (`memory_tag_t`): kernel, memory, scheduler,
@@ -49,13 +75,14 @@ linux, windows, macos, filesystem, network, graphics, drivers, linux_compatibili
 `MEMORY_TAG`, and the Makefile defines `MEMORY_TAG` for every kernel object from its directory (for example
 `kernel/linux/*.o` → `MEMORY_TAG_LINUX`, `hal/net/*.o` → `MEMORY_TAG_NETWORK`). A file that allocates on behalf of
 another subsystem can call `heap_allocate(size, tag)` or `pmm_allocate_page(tag)` directly. The PMM stores the tag of
-each page in its page frame entry, the heap stores it in the block header, so a free decrements the right counter.
+each page in its page frame entry, the heap stores it in the slab's per-slot tag byte (large allocations are PMM pages with the caller's tag), so a
+free decrements the right counter.
 
 The counters are visible in three places:
 
 - `/proc/meminfo`, Linux format (`Key:` padded to 16 columns, value right-aligned in 8, then ` kB`). `MemTotal` is
   the usable RAM the PMM manages, `MemFree` the free pages, `MemAvailable` the free pages plus reclaimable caches.
-  `Slab`/`SUnreclaim` report the heap bytes in use. Tools such as `free` and glibc's `sysinfo` users read it.
+  `Slab`/`SUnreclaim` report the pages the heap holds (used or free slots). Tools such as `free` and glibc's `sysinfo` users read it.
 - `/proc/memory_tags` (OcarinaOs only): one line per tag with its pages and heap bytes, then a `total` line.
 - The serial log: `kmain` prints `[MEM] free … kB of … kB, heap … bytes in use` and one `[MEM]` line per tag after
   `All subsystems ready`.
@@ -64,8 +91,9 @@ The counters are visible in three places:
 
 `make KERNEL_DEBUG_HEAP=1` (off by default, `HEAP_DEBUG` in the code) turns on:
 
-- **Red zones:** 16 bytes before and after every allocation, filled with `0xFD` and checked by `kfree`.
-- **Poison on free:** freed blocks are filled with `0x6B`, so a use after free reads an obvious pattern.
-- **Double-free and bad-pointer detection:** `kfree` of a freed block or of a pointer without the block magic prints
+- **Red zones:** 16 bytes before every allocation (its first 4 bytes store the requested size) and the rest of the slot
+  after it, filled with `0xFD` and checked by `kfree`.
+- **Poison on free:** freed slots are filled with `0x6B`, so a use after free reads an obvious pattern.
+- **Double-free and bad-pointer detection:** `kfree` of a free slot, of a pointer that is not a slot start, or of a page without the slab magic prints
   `[HEAP] PANIC: …` with the address and halts. Without the debug option the same check prints `[HEAP] error: …` and
   ignores the call.

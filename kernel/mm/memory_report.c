@@ -78,7 +78,7 @@ static uint64_t heap_used_bytes(void) {
 uint64_t memory_report_meminfo(char *buffer, uint64_t capacity) {
     text_t text = { buffer, capacity, 0 };
     uint64_t free_kilobytes = pmm_free_pages() * KILOBYTES_PER_PAGE;
-    uint64_t slab_kilobytes = heap_used_bytes() / BYTES_PER_KILOBYTE;
+    uint64_t slab_kilobytes = heap_capacity_bytes() / BYTES_PER_KILOBYTE;
     meminfo_line(&text, "MemTotal:",     pmm_total_pages() * KILOBYTES_PER_PAGE);
     meminfo_line(&text, "MemFree:",      free_kilobytes);
     meminfo_line(&text, "MemAvailable:", free_kilobytes);

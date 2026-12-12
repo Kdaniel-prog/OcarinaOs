@@ -7,6 +7,8 @@
 #define ORDER_COUNT    19          /* blocks of 1 page up to 2^18 pages (1 GiB) */
 #define FRAME_RESERVED 0x01        /* not RAM, or RAM the PMM does not manage */
 #define FRAME_FREE     0x02        /* first page of a free block of 2^order pages */
+#define FRAME_BLOCK_HEAD 0x04      /* first page of a pmm_allocate_block run */
+#define FRAME_BLOCK_TAIL 0x08      /* later page of that run */
 
 typedef struct {
     uint32_t reference_count;      /* 0 = free or reserved */
@@ -82,6 +84,7 @@ static void pages_take(uint64_t first, uint64_t count, memory_tag_t tag) {
     for (uint64_t page = first; page < first + count; page++) {
         frames[page].reference_count = 1;
         frames[page].tag = (uint8_t)tag;
+        frames[page].flags = 0;
     }
     tag_pages[tag] += count;
     free_pages -= count;
@@ -180,6 +183,45 @@ void *pmm_allocate_contiguous(uint64_t page_count, memory_tag_t tag) {
     return first >= 0 ? (void *)(uintptr_t)((uint64_t)first * PAGE_SIZE) : NULL;
 }
 
+void *pmm_allocate_block(uint64_t page_count, memory_tag_t tag) {
+    void *base = pmm_allocate_contiguous(page_count, tag);
+    if (!base) return NULL;
+    uint64_t first = (uint64_t)(uintptr_t)base / PAGE_SIZE;
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    frames[first].flags = FRAME_BLOCK_HEAD;
+    for (uint64_t page = first + 1; page < first + page_count; page++) frames[page].flags = FRAME_BLOCK_TAIL;
+    spinlock_release_restore(&pmm_lock, flags);
+    return base;
+}
+
+static int block_head(uint64_t page) {
+    return page < frame_count && frames[page].reference_count && (frames[page].flags & FRAME_BLOCK_HEAD);
+}
+
+static uint64_t block_length(uint64_t first) {
+    uint64_t page = first + 1;
+    while (page < frame_count && (frames[page].flags & FRAME_BLOCK_TAIL)) page++;
+    return page - first;
+}
+
+uint64_t pmm_block_pages(uint64_t physical) {
+    uint64_t first = physical / PAGE_SIZE;
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    uint64_t page_count = block_head(first) ? block_length(first) : 0;
+    spinlock_release_restore(&pmm_lock, flags);
+    return page_count;
+}
+
+uint64_t pmm_free_block(uint64_t physical) {
+    uint64_t first = physical / PAGE_SIZE;
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    uint64_t page_count = block_head(first) ? block_length(first) : 0;
+    for (uint64_t page = first; page < first + page_count; page++) frames[page].flags = 0;
+    spinlock_release_restore(&pmm_lock, flags);
+    pmm_free_contiguous((void *)(uintptr_t)physical, page_count);
+    return page_count;
+}
+
 static page_frame_t *allocated_frame(uint64_t physical) {
     uint64_t page = physical / PAGE_SIZE;
     return page < frame_count && frames[page].reference_count ? &frames[page] : NULL;
@@ -206,6 +248,7 @@ void pmm_free(void *page_address) {
         return;
     }
     if (--frame->reference_count == 0) {
+        frame->flags = 0;
         tag_pages[frame->tag]--;
         free_pages++;
         block_free(page, 0);

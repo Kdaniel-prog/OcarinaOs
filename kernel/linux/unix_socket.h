@@ -1,11 +1,10 @@
-/* AF_UNIX stream sockets: socket pool, path namespace, SCM_RIGHTS queues (see docs/linux-abi.md). */
+/* AF_UNIX stream sockets: heap-allocated endpoints, path namespace, SCM_RIGHTS queues (see docs/linux-abi.md). */
 #pragma once
 #include <stdint.h>
 
 #define UNIX_PATH_MAX    108
 #define UNIX_BUF_SZ      4096   /* bumped for Wayland protocol messages */
 #define UNIX_ACCEPT_Q    8
-#define UNIX_SOCK_MAX    64     /* more sockets for Wayland clients */
 
 /* ── File-descriptor passing (SCM_RIGHTS) ───────────────────────────────── */
 /* Kernel-virtual views of passed shared-memory files, for the in-kernel Wayland server. */
@@ -18,7 +17,6 @@ typedef struct {
 } unix_pending_fd_t;
 
 typedef enum {
-    SOCK_ST_FREE       = 0,
     SOCK_ST_UNBOUND    = 1,
     SOCK_ST_LISTENING  = 2,
     SOCK_ST_CONNECTING = 3,   /* client: waiting for accept */
@@ -34,7 +32,7 @@ typedef struct unix_sock {
     char          path[UNIX_PATH_MAX];  /* bound path (listeners) */
 
     /* RX ring — data sent TO this endpoint */
-    uint8_t       rx_buf[UNIX_BUF_SZ];
+    uint8_t      *rx_buf;               /* one page, UNIX_BUF_SZ bytes */
     volatile uint32_t rx_head, rx_tail;
 
     /* Connected peer (both directions use each other's rx_buf) */
@@ -53,9 +51,11 @@ typedef struct unix_sock {
     int               passed_head, passed_count;
     int               has_file;         /* wrapped in an open file (0 = kernel-side endpoint) */
     int               write_shutdown;   /* shutdown(SHUT_WR): the peer reads end-of-file */
+    struct unix_sock *next_socket;      /* list of live sockets searched by unix_sock_find */
+    struct unix_sock *previous_socket;
 } unix_sock_t;
 
-/* Allocate / free sockets from static pool */
+/* Allocate (zeroed, unbound) / free an endpoint; NULL when memory is exhausted */
 unix_sock_t *unix_sock_alloc(void);
 void         unix_sock_free(unix_sock_t *s);
 

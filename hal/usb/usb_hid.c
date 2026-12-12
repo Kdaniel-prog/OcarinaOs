@@ -24,7 +24,6 @@
 #define SCANCODE_EXTENDED_PREFIX   0xE0
 #define SCANCODE_RELEASE_BIT       0x80
 #define TABLE_EXTENDED             0x80   /* table flag: the key needs the 0xE0 prefix */
-#define RFLAGS_INTERRUPT_ENABLE    (1ull << 9)
 
 typedef struct {
     usb_device_t *device;
@@ -69,17 +68,7 @@ static const uint8_t modifier_to_scancode[8] = {
     0x1D, 0x2A, 0x38, TABLE_EXTENDED | 0x5B, TABLE_EXTENDED | 0x1D, 0x36, TABLE_EXTENDED | 0x38, TABLE_EXTENDED | 0x5C,
 };
 
-/* The PS/2 IRQ handlers share the input path, so USB input runs with interrupts off. */
-static uint64_t interrupts_save_and_disable(void) {
-    uint64_t flags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
-    return flags;
-}
-
-static void interrupts_restore(uint64_t flags) {
-    if (flags & RFLAGS_INTERRUPT_ENABLE) __asm__ volatile("sti" ::: "memory");
-}
-
+/* The PS/2 IRQ handlers share the input path, so USB input runs with interrupts off (cpu/spinlock.h helpers). */
 static void key_event(uint8_t table_entry, int pressed) {
     if (!table_entry) return;
     uint64_t flags = interrupts_save_and_disable();
