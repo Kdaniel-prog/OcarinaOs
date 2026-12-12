@@ -44,6 +44,9 @@ C_SRCS  := kernel/core/main.c \
             hal/net/lan.c \
             hal/audio/sound.c \
             hal/storage/ata.c \
+            hal/storage/ahci.c \
+            kernel/block/block.c \
+            kernel/mm/dma.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
             kernel/sched/sched.c \

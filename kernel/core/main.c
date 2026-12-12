@@ -33,6 +33,8 @@
 #include "../../kernel/wayland/wayland.h"
 #include "../../kernel/net/core/net.h"
 #include "../../hal/net/e1000.h"
+#include "storage/ata.h"
+#include "storage/ahci.h"
 
 volatile uint64_t tick_count = 0;
 
@@ -362,6 +364,11 @@ void kmain(void) {
 
     mach_syscall_init();
     boot_splash_step(76, "macOS Mach-O personality...");
+
+    /* ── Storage and audio ──────────────────────────────────────────── */
+    ata_initialize();
+    ahci_initialize();
+    boot_splash_step(80, "Storage and audio...");
 
     /* ── Networking ─────────────────────────────────────────────────── */
     e1000_init(net_rx_frame);
