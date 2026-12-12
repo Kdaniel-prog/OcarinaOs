@@ -324,12 +324,15 @@
     <!-- 10. Privacy defaults -->
     <div class="setup-page" data-routes="privacy" data-title="Choose what apps may use" data-lead="We picked safe answers for you. Apps always ask before they use your camera, microphone or files.">
       <div class="setup-body setup-columns" style="grid-template-columns: 1fr 400px">
-        <div class="card-group privacy-choices">
-          <div class="card"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt=""><div class="card-text"><b>Can apps use the camera?</b><small>Each time an app wants to turn on the camera, you are asked first.</small></div><div class="segmented"><span class="selected">Ask every time</span><span>Always allow</span><span>Never</span></div></div>
-          <div class="card"><img class="icon" src="icons/ic_fluent_mic_24_regular.svg" alt=""><div class="card-text"><b>Can apps use the microphone?</b><small>Each time an app wants to listen, you are asked first.</small></div><div class="segmented"><span class="selected">Ask every time</span><span>Always allow</span><span>Never</span></div></div>
-          <div class="card"><img class="icon" src="icons/ic_fluent_location_24_regular.svg" alt=""><div class="card-text"><b>Can apps see where you are?</b><small>Turn this on if you use maps or the weather. Apps still ask first.</small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
-          <div class="card"><img class="icon" src="icons/ic_fluent_shield_task_24_regular.svg" alt=""><div class="card-text"><b>Ask me before apps open my files</b><small>A window like the one on the right asks before an app opens your files, records the screen or reads your contacts.</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
-          <div class="card"><img class="icon" src="icons/ic_fluent_data_usage_24_regular.svg" alt=""><div class="card-text"><b>Send error reports to the OcarinaOs team?</b><small>They help us fix problems. Nothing is sent unless you turn this on.</small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+        <div>
+          <div class="card-group privacy-choices">
+            <div class="card stacked"><div class="card-heading"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt=""><div class="card-text"><b>Can apps use the camera?</b><small>Each time an app wants to turn on the camera, you are asked first.</small></div></div><div class="permission-choice"><span class="selected ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask every time</span><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Always allow</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card stacked"><div class="card-heading"><img class="icon" src="icons/ic_fluent_mic_24_regular.svg" alt=""><div class="card-text"><b>Can apps use the microphone?</b><small>Each time an app wants to listen, you are asked first.</small></div></div><div class="permission-choice"><span class="selected ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask every time</span><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Always allow</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_location_24_regular.svg" alt=""><div class="card-text"><b>Can apps see where you are?</b><small>Turn this on if you use maps or the weather. Apps still ask first.</small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_shield_task_24_regular.svg" alt=""><div class="card-text"><b>Ask me before apps open my files</b><small>A window like the one on the right asks before an app opens your files, records the screen or reads your contacts.</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_data_usage_24_regular.svg" alt=""><div class="card-text"><b>Send error reports to the OcarinaOs team?</b><small>They help us fix problems. Nothing is sent unless you turn this on.</small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+          </div>
+          <p class="privacy-defaults-note"><img class="icon" src="icons/ic_fluent_settings_20_regular.svg" alt="">These are the defaults for all apps. Later, set each app in Settings → Privacy &amp; permissions.</p>
         </div>
         <div class="privacy-side">
           <div class="setup-label">This is how an app asks</div>
@@ -337,12 +340,13 @@
             <img class="icon" src="icons/ic_fluent_video_48_color.svg" alt="">
             <b>“Video calls” wants to use your camera</b>
             <p>It needs the camera to show you to the person you are calling.</p>
-            <div class="prompt-actions"><span class="button">Don’t allow</span><span class="button accent">Allow</span></div>
+            <div class="prompt-actions"><span class="button accent">Allow once</span><span class="button">Always allow</span><span class="button">Don’t allow</span></div>
+            <small>Your answer counts for this app only.</small>
           </div>
           <div class="info-card"><img class="icon" src="icons/ic_fluent_lock_shield_48_color.svg" alt=""><div><b>No ads, no selling</b><p>OcarinaOs shows no ads and never sells what you do on this computer.</p></div></div>
         </div>
       </div>
-      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_settings_20_regular.svg" alt="">Change any answer later in Settings → Privacy &amp; permissions.</span><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+      <div class="setup-footer"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
     </div>
 
     <!-- 11. Apps -->

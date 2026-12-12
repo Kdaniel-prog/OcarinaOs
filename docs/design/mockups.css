@@ -890,8 +890,11 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .download-parts i { width: 10px; height: 10px; border-radius: 50%; }
 
 /* Setup → Privacy defaults: one plain question per card, and a sample of the permission prompt apps show. */
-.privacy-choices .card { min-height: 88px; gap: 18px; padding: 12px 20px; }
-.privacy-choices .card > .icon { width: 28px; height: 28px; }
+.privacy-choices .card { min-height: 80px; gap: 18px; padding: 12px 20px; }
+.privacy-choices .card > .icon, .privacy-choices .card.stacked .card-heading > .icon { width: 28px; height: 28px; }
+.privacy-choices .card.stacked { gap: 10px; padding: 12px 20px 14px; }
+.privacy-choices .card.stacked .card-heading { gap: 18px; }
+.privacy-choices .permission-choice { align-self: flex-start; margin-left: 46px; }
 .privacy-choices .card-text b { font-size: 16px; font-weight: 600; }
 .privacy-choices .card-text small { font-size: 14px; line-height: 1.45; margin-top: 4px; }
 .privacy-side { display: flex; flex-direction: column; gap: 12px; }
@@ -900,8 +903,11 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .permission-prompt-sample > .icon { width: 56px; height: 56px; }
 .permission-prompt-sample b { font-size: 17px; font-weight: 600; line-height: 1.35; }
 .permission-prompt-sample p { color: var(--text-secondary); line-height: 1.5; }
-.permission-prompt-sample .prompt-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: 100%; margin-top: 6px; }
+.permission-prompt-sample .prompt-actions { display: grid; gap: 8px; width: 100%; margin-top: 6px; }
 .permission-prompt-sample .button { height: 44px; font-size: 15px; border-radius: 6px; }
+.permission-prompt-sample small { color: var(--text-secondary); font-size: 13px; }
+.privacy-defaults-note { display: flex; align-items: center; gap: 12px; margin-top: 12px; padding: 10px 16px; border-radius: 8px; font-size: 15px; background: var(--accent-tint); border: 1px solid rgba(76,194,255,0.35); }
+.privacy-defaults-note .icon { width: 20px; height: 20px; }
 
 /* Setup → Summary: every earlier choice with a Change link, the disk to be erased called out on top. */
 .summary-erase > .link { margin-left: auto; height: 44px; display: flex; align-items: center; padding: 0 16px; border-radius: 8px; background: rgba(0,0,0,0.2); font-weight: 600; white-space: nowrap; }
