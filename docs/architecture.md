@@ -84,6 +84,11 @@ Two kinds exist:
   - a documented integrity API that a vendor can build an OcarinaOs client on.
   Until a vendor supports OcarinaOs, these games run only on Windows (dual boot).
 
+## License
+GPL-2.0-only, like Linux (owner decision, 2026-12-12; see `LICENSE`). Linux kernel drivers (GPLv2-only) can be linked into
+the kernel directly. New third-party code must be GPLv2-compatible, which rules out Apache-2.0 and GPLv3-only code in the
+kernel. Userspace programs we only ship, such as Chrome or Steam, are separate works and keep their own licenses.
+
 ## Resource principles (Linux-class footprint)
 - Idle means no work: block on wait queues, `hlt` when idle, the compositor redraws only damaged regions and only on events.
 - Memory: demand paging, copy-on-write `fork`, shared libraries mapped once, reclaimable page cache.

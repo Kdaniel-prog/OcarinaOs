@@ -43,6 +43,13 @@ make run-uefi      # QEMU, UEFI + VirtIO-GPU (virtio-vga)
 make test          # smoke tests: build + BIOS boot + UEFI boot (run after every change)
 ```
 
+## License
+Copyright (C) 2026 Daniel Kiszel.
+OcarinaOs is licensed under the **GNU General Public License, version 2 only** (GPL-2.0-only), the same license as the
+Linux kernel. See [LICENSE](LICENSE). This means Linux GPU and Wi-Fi drivers can be built into the kernel through the
+Linux driver compatibility layer. Bundled third-party parts keep their own compatible licenses: Limine (BSD-2-Clause),
+stb_truetype (MIT / public domain), Terminus font (SIL OFL).
+
 ## Layout
 ```
 boot/        Limine config
