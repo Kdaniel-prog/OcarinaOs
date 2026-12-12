@@ -3,6 +3,7 @@
 #include "limine_requests.h"
 #include "serial.h"
 #include "cpu/port_io.h"
+#include "cpu/poll.h"
 #include "../../kernel/mm/vmm.h"
 #include <stddef.h>
 
@@ -28,7 +29,7 @@
 #define PM1_CONTROL_SCI_ENABLE   0x0001
 #define PM1_CONTROL_SLEEP_TYPE_SHIFT 10
 #define PM1_CONTROL_SLEEP_ENABLE (1u << 13)
-#define ACPI_ENABLE_POLL_LIMIT   100000
+#define ACPI_ENABLE_TIMEOUT_MICROSECONDS 1000000
 
 #define AML_NAME_OP     0x08
 #define AML_ROOT_CHAR   0x5C
@@ -39,6 +40,7 @@
 #define AML_PACKAGE_LENGTH_EXTRA_SHIFT 6
 
 #define KEYBOARD_CONTROLLER_COMMAND_PORT 0x64
+#define PHYSICAL_ADDRESS_HEX_DIGITS      16
 #define KEYBOARD_CONTROLLER_PULSE_RESET  0xFE
 
 typedef struct __attribute__((packed)) {
@@ -308,7 +310,7 @@ static void hpet_parse(void) {
     if (!hpet || hpet->base_address.address_space != GAS_SPACE_SYSTEM_MEMORY) return;
     platform.hpet_physical_address = hpet->base_address.address;
     serial_puts("[ACPI] HPET at 0x");
-    serial_put_hex(platform.hpet_physical_address);
+    serial_put_hex(platform.hpet_physical_address, PHYSICAL_ADDRESS_HEX_DIGITS);
     serial_puts("\n");
 }
 
@@ -339,10 +341,8 @@ static void acpi_enter_acpi_mode(void) {
     if (port_read16(pm1a_control_port) & PM1_CONTROL_SCI_ENABLE) return;
     if (!smi_command_port || !acpi_enable_value) return;
     port_write8((uint16_t)smi_command_port, acpi_enable_value);
-    for (int attempt = 0; attempt < ACPI_ENABLE_POLL_LIMIT; attempt++) {
-        if (port_read16(pm1a_control_port) & PM1_CONTROL_SCI_ENABLE) return;
-        __asm__ volatile("pause");
-    }
+    if (!POLL_UNTIL(port_read16(pm1a_control_port) & PM1_CONTROL_SCI_ENABLE, ACPI_ENABLE_TIMEOUT_MICROSECONDS))
+        serial_puts("[ACPI] firmware did not enter ACPI mode\n");
 }
 
 void acpi_power_off(void) {

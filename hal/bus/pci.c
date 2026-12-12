@@ -19,6 +19,7 @@
 #define PCI_STATUS_CAPABILITY_LIST     0x0010
 #define PCI_LEGACY_CONFIGURATION_SIZE  0x100
 #define PCI_ALL_ONES                   0xFFFFFFFFu
+#define PHYSICAL_ADDRESS_HEX_DIGITS    16
 
 #define ECAM_BUS_SHIFT       20
 #define ECAM_DEVICE_SHIFT    15
@@ -164,7 +165,7 @@ static void pci_select_configuration_access(void) {
         ecam_start_bus = platform->ecam_regions[index].start_bus;
         ecam_end_bus = platform->ecam_regions[index].end_bus;
         serial_puts("[PCI] ECAM configuration access at 0x");
-        serial_put_hex(ecam_physical_address);
+        serial_put_hex(ecam_physical_address, PHYSICAL_ADDRESS_HEX_DIGITS);
         serial_puts("\n");
         return;
     }

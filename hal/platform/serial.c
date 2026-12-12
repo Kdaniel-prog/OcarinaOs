@@ -43,17 +43,16 @@ void serial_put_decimal(uint64_t value) {
     while (length) serial_putc(digits[--length]);
 }
 
-void serial_put_hex(uint64_t value) {
-    static const char hex_digits[] = "0123456789ABCDEF";
-    int shift = 60;
-    while (shift > 0 && ((value >> shift) & 0xF) == 0) shift -= 4;
-    for (; shift >= 0; shift -= 4) serial_putc(hex_digits[(value >> shift) & 0xF]);
-}
-
 void serial_put_ip4(uint32_t address_network_order) {
     const uint8_t *octets = (const uint8_t *)&address_network_order;
     for (int octet_index = 0; octet_index < 4; octet_index++) {
         if (octet_index) serial_putc('.');
         serial_put_decimal(octets[octet_index]);
     }
+}
+
+void serial_put_hex(uint64_t value, int digit_count) {
+    static const char hexadecimal_digits[] = "0123456789abcdef";
+    for (int digit_index = digit_count - 1; digit_index >= 0; digit_index--)
+        serial_putc(hexadecimal_digits[(value >> (digit_index * 4)) & 0xF]);
 }
