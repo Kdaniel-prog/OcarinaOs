@@ -34,6 +34,9 @@
 #define AML_ROOT_CHAR   0x5C
 #define AML_PACKAGE_OP  0x12
 #define AML_BYTE_PREFIX 0x0A
+#define AML_NAME_LENGTH 4
+#define AML_PACKAGE_LENGTH_EXTRA_BYTES 0xC0   /* PkgLength lead byte bits 7:6 = count of extra length bytes */
+#define AML_PACKAGE_LENGTH_EXTRA_SHIFT 6
 
 #define KEYBOARD_CONTROLLER_COMMAND_PORT 0x64
 #define KEYBOARD_CONTROLLER_PULSE_RESET  0xFE
@@ -186,22 +189,18 @@ static const acpi_header_t *acpi_find_table(const char *signature) {
     return NULL;
 }
 
-static void madt_add_processor(uint32_t processor_uid, uint32_t apic_id, uint32_t flags) {
-    if (!(flags & (MADT_PROCESSOR_ENABLED | MADT_PROCESSOR_ONLINE_CAPABLE))) return;
-    if (platform.processor_count >= ACPI_MAXIMUM_PROCESSORS) return;
-    platform.processors[platform.processor_count].processor_uid = processor_uid;
-    platform.processors[platform.processor_count].apic_id = apic_id;
-    platform.processor_count++;
+static void madt_count_processor(uint32_t flags) {
+    if (flags & (MADT_PROCESSOR_ENABLED | MADT_PROCESSOR_ONLINE_CAPABLE)) platform.processor_count++;
 }
 
 static void madt_parse_entry(const acpi_madt_entry_t *entry) {
     const uint8_t *bytes = (const uint8_t *)entry;
     switch (entry->type) {
     case MADT_ENTRY_LOCAL_APIC:
-        madt_add_processor(bytes[2], bytes[3], *(const uint32_t *)(bytes + 4));
+        madt_count_processor(*(const uint32_t *)(bytes + 4));
         break;
     case MADT_ENTRY_LOCAL_X2APIC:
-        madt_add_processor(*(const uint32_t *)(bytes + 12), *(const uint32_t *)(bytes + 4), *(const uint32_t *)(bytes + 8));
+        madt_count_processor(*(const uint32_t *)(bytes + 8));
         break;
     case MADT_ENTRY_IO_APIC:
         if (platform.io_apic_count >= ACPI_MAXIMUM_IO_APICS) break;
@@ -253,9 +252,9 @@ static void dsdt_find_s5_sleep_type(const acpi_header_t *dsdt) {
     for (uint32_t index = sizeof(acpi_header_t) + 2; index + 8 < dsdt->length; index++) {
         if (bytes[index] != '_' || bytes[index + 1] != 'S' || bytes[index + 2] != '5' || bytes[index + 3] != '_') continue;
         int named = bytes[index - 1] == AML_NAME_OP || (bytes[index - 2] == AML_NAME_OP && bytes[index - 1] == AML_ROOT_CHAR);
-        if (!named || bytes[index + 4] != AML_PACKAGE_OP) continue;
-        const uint8_t *cursor = bytes + index + 5;
-        cursor += ((*cursor & 0xC0) >> 6) + 2;
+        if (!named || bytes[index + AML_NAME_LENGTH] != AML_PACKAGE_OP) continue;
+        const uint8_t *cursor = bytes + index + AML_NAME_LENGTH + 1;
+        cursor += ((*cursor & AML_PACKAGE_LENGTH_EXTRA_BYTES) >> AML_PACKAGE_LENGTH_EXTRA_SHIFT) + 2;  /* PkgLength + NumElements */
         if (*cursor == AML_BYTE_PREFIX) cursor++;
         sleep_type_s5_a = *cursor++;
         if (*cursor == AML_BYTE_PREFIX) cursor++;

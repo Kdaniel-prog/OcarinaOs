@@ -36,7 +36,7 @@ Limits to be honest about:
 | # | Phase | Key work | Unlocks |
 |---|-------|----------|---------|
 | G0 | Hygiene | CLAUDE.md, docs/, skills, `.gitignore`, dead code removed, `make test`, shared PCI driver (`hal/bus/pci`) + port I/O (`hal/cpu/port_io.h`); remaining: last 12 warnings, abbreviated names | Clean base |
-| H1 | Platform | ACPI (RSDP, MADT, FADT, MCFG, HPET), Local APIC + IOAPIC instead of the 8259 PIC, LAPIC timer, MSI/MSI-X, PCIe ECAM, SMP (all cores), spinlocks, wait queues, `hlt` idle | Multicore, modern interrupts, low idle CPU |
+| H1 | Platform | ACPI (RSDP, MADT, FADT, MCFG, HPET), Local APIC + IOAPIC instead of the 8259 PIC, LAPIC timer, MSI/MSI-X, PCIe ECAM, SMP (all cores), spinlocks, wait queues, `hlt` idle; remaining: running threads on the APs ([drivers/platform.md](drivers/platform.md)) | Multicore, modern interrupts, low idle CPU |
 | H2 | USB + Bluetooth | xHCI, USB core (enumeration, hubs), HID keyboard/mouse/gamepad, USB mass storage, Bluetooth HCI over USB | Input on modern PCs |
 | H3 | Storage + audio | Block layer, AHCI, NVMe, virtio-blk; Intel HDA codec + DMA playback/recording | Real disks, sound |
 | H4 | Ethernet | One network-interface layer; virtio-net, RTL8139, e1000e (Intel 82574/I219), RTL8111/8168/8125, Intel I225/I226 | Internet on real PCs |

@@ -2,7 +2,6 @@
 #pragma once
 #include <stdint.h>
 
-#define ACPI_MAXIMUM_PROCESSORS  64
 #define ACPI_MAXIMUM_IO_APICS    8
 #define ACPI_MAXIMUM_OVERRIDES   16
 #define ACPI_MAXIMUM_ECAM_REGIONS 4
@@ -12,11 +11,6 @@
 #define ACPI_POLARITY_ACTIVE_LOW 0x3
 #define ACPI_TRIGGER_MASK        0xC
 #define ACPI_TRIGGER_LEVEL       0xC
-
-typedef struct {
-    uint32_t processor_uid;
-    uint32_t apic_id;
-} acpi_processor_t;
 
 typedef struct {
     uint8_t  id;
@@ -39,8 +33,7 @@ typedef struct {
 
 typedef struct {
     uint64_t local_apic_physical_address;
-    int      processor_count;
-    acpi_processor_t processors[ACPI_MAXIMUM_PROCESSORS];
+    int      processor_count;   /* enabled or online-capable CPUs; Limine's MP response starts them */
     int      io_apic_count;
     acpi_io_apic_t io_apics[ACPI_MAXIMUM_IO_APICS];
     int      override_count;

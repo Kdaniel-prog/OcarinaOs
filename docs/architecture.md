@@ -55,7 +55,8 @@ Once Steam for Linux runs, Steam brings its own Proton for Steam games automatic
 ### Networking
 The stack is already there: e1000, DHCP, DNS, TCP, `AF_INET` stream sockets.
 Polling runs in `kernel_services_thread` (`kernel/core/main.c`), a normal round-robin thread. It used to run in the idle
-context and starved whenever a userspace client was busy. Phase H1/H4 replaces the polling with MSI interrupts + wait queues.
+context and starved whenever a userspace client was busy. Phase H1 added MSI interrupts and wait queues
+([drivers/platform.md](drivers/platform.md)). Phase H4 moves the network polling onto them.
 Still needed: UDP, non-blocking sockets + `epoll`, `setsockopt`/`getsockopt`, virtio-net, IPv6, `/etc/resolv.conf`.
 Then a network indicator and Wi-Fi/Ethernet settings in the shell.
 
