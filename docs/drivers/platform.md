@@ -94,11 +94,11 @@ up to one second and prints `[SMP] N CPUs online`.
 **Threads still run on the bootstrap CPU only.** APs idle in `sti; hlt`, and no interrupt is routed to them, so they
 use no CPU. Before the scheduler can use them, the kernel needs:
 - a per-CPU `current` thread and idle thread (today `current` in `sched.c` is global), and `per_cpu_data` accesses
-  through GS instead of the BSP's global block (`sched.c`, fork/clone in `kernel/linux/syscalls.c`);
+  through GS instead of the BSP's global block (`sched.c`, `linux_syscall_init` in `kernel/linux/syscall.c`);
 - per-CPU TSS.RSP0 updates (`gdt_set_tss_rsp0` only updates CPU 0) and the syscall MSRs, CR4.OSFXSR and EFER.SCE set
   on every AP;
 - locks around the heap, PMM, VFS, fd tables, pipes, sockets and the network stack (or a big kernel lock as a first step);
-- a TLB shootdown IPI for unmaps while a process runs on more than one CPU, and FS base (TLS) saved per thread;
+- a TLB shootdown IPI for unmaps while a process runs on more than one CPU;
 - a reschedule IPI and timer preemption, so a woken thread can run on an idle AP.
 
 ## Spinlocks, scheduler lock, wait queues

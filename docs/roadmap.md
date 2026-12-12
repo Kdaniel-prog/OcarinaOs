@@ -1,11 +1,11 @@
 # Roadmap — Windows + Linux games, Windows 11-style desktop
 
 ## Where we are (2026-12-12)
-- Boots via Limine (BIOS/UEFI). PMM/VMM/heap, scheduler, VFS (ramfs/devfs/procfs), e1000 + TCP/IP.
-- Personalities: Linux ELF (~200 syscall paths, glibc modules loaded), Windows PE64 (a few NT calls), Mach-O (test only).
+- Boots via Limine (BIOS/UEFI). PMM/VMM/heap, scheduler, VFS (ramfs/devfs/procfs, ext2/3/4 read-only, FAT16/32 read-write: [filesystems.md](filesystems.md)), e1000 + TCP/IP.
+- Personalities: Linux ELF (~190 syscalls: threads, futex, fork/exec, signals, epoll, mmap; static glibc programs and busybox run: [linux-abi.md](linux-abi.md)), Windows PE64 (a few NT calls), Mach-O (test only).
 - Desktop: userspace compositor over `/dev/fb0` + AF_UNIX + `/dev/shm`. OOBE setup wizard runs as a client.
 - Network: e1000 + DHCP works (lease verified by `make test`). Shared PCI driver enumerates all functions.
-- Storage: block layer with AHCI, NVMe, virtio-blk and ATA PIO drivers; no on-disk filesystem yet. Audio: Intel HDA playback/capture DMA. Full hardware matrix: [hardware.md](hardware.md).
+- Storage: block layer with AHCI, NVMe, virtio-blk and ATA PIO drivers; disks with ext4 or FAT32 mount at `/mnt/<disk>`. Audio: Intel HDA playback/capture DMA. Full hardware matrix: [hardware.md](hardware.md).
 - Graphics: software rendering only (BGA / VirtIO-GPU 2D). No 3D.
 
 ## Strategy: games
