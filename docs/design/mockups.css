@@ -187,7 +187,7 @@ img.icon[src*="_chevron_"] { width: 12px; height: 12px; opacity: 0.75; }
 /* Context menus: shell (desktop, Explorer) and app menus */
 .context-menu { position: absolute; z-index: 2; min-width: 220px; padding: 4px; border-radius: var(--radius-window);
   background: rgba(44, 44, 48, 0.96); backdrop-filter: blur(40px); border: 1px solid var(--stroke-subtle); box-shadow: 0 16px 32px rgba(0,0,0,0.45); }
-.context-menu > div { height: 40px; display: flex; align-items: center; gap: 12px; padding: 0 12px; border-radius: var(--radius-control); white-space: nowrap; }
+.context-menu > div { height: 44px; display: flex; align-items: center; gap: 12px; padding: 0 12px; border-radius: var(--radius-control); white-space: nowrap; }
 .context-menu .icon { width: 19.2px; height: 19.2px; }
 .context-menu > div.hover { background: var(--surface-card-hover); }
 .context-menu hr { border: none; height: 1px; background: var(--stroke-subtle); margin: 4px 0; }
@@ -202,22 +202,22 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 /* Taskbar (built by shell.js) */
 .taskbar { position: absolute; left: 0; right: 0; bottom: 0; height: 48px; display: flex; align-items: center;
   background: var(--surface-acrylic); backdrop-filter: blur(60px) saturate(1.6); border-top: 1px solid var(--stroke-subtle); }
-.taskbar-apps { position: absolute; left: 50%; transform: translateX(-50%); display: flex; gap: 4px; height: 40px; }
+.taskbar-apps { position: absolute; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; height: 44px; }
 .taskbar[data-alignment="left"] .taskbar-apps { left: 8px; transform: none; }
-.taskbar-button { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control); position: relative; }
+.taskbar-button { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control); position: relative; }
 .taskbar-button .icon, .taskbar-button .ocarina-logo { width: var(--taskbar-icon-size); height: var(--taskbar-icon-size); }
 .taskbar-button.active, .taskbar-button.pressed { background: rgba(255,255,255,0.07); }
 .taskbar-button.running::after { content: ""; position: absolute; bottom: 2px; left: 50%; transform: translateX(-50%); width: 6px; height: 3px; border-radius: 2px; background: var(--text-tertiary); }
 .taskbar-button.active::after { width: 16px; background: var(--accent); }
 .taskbar-badge { position: absolute; right: 3px; top: 3px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px;
   background: var(--accent); color: var(--text-on-accent); font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center; }
-.taskbar-search { width: 200px; height: 34px; margin: 3px 4px; display: flex; align-items: center; gap: 10px; padding: 0 14px;
+.taskbar-search { width: 200px; height: 34px; margin: 0 4px; display: flex; align-items: center; gap: 10px; padding: 0 14px;
   border-radius: 17px; background: rgba(255,255,255,0.07); border: 1px solid var(--stroke-subtle); color: var(--text-tertiary); font-size: 13px; }
 .taskbar-search .icon { width: 16px; height: 16px; }
 .taskbar-search.focused { background: rgba(0,0,0,0.25); border-bottom: 2px solid var(--accent); color: var(--text-primary); }
 .text-size-large .taskbar-search { color: var(--text-secondary); font-size: 14px; }
-.tray { margin-left: auto; display: flex; align-items: center; gap: 2px; padding-right: 10px; height: 40px; }
-.tray-group { height: 40px; display: flex; align-items: center; gap: 12px; padding: 0 10px; border-radius: var(--radius-control); }
+.tray { margin-left: auto; display: flex; align-items: center; gap: 2px; padding-right: 10px; height: 44px; }
+.tray-group { height: 44px; display: flex; align-items: center; gap: 12px; padding: 0 10px; border-radius: var(--radius-control); }
 .tray-group .icon { width: 16px; height: 16px; }
 .tray-group.hover { background: rgba(255,255,255,0.07); }
 .clock { text-align: right; font-size: 12px; line-height: 1.35; padding: 0 10px; }
@@ -401,7 +401,7 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .app-row .size { text-align: right; }
 .app-row.header { height: 32px; background: none; border: none; color: var(--text-secondary); font-size: 12.8px; }
 .app-row.header .sorted { display: flex; align-items: center; gap: 6px; }
-.more-button { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control); }
+.more-button { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius-control); }
 .more-button .icon { width: 20px; height: 20px; }
 .more-button.pressed { background: var(--surface-card-hover); }
 
