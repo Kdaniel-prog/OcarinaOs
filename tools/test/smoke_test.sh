@@ -101,6 +101,26 @@ expect_line "$hardware_log" "[HDA] playback DMA running"                       "
 expect_line "$hardware_log" "[HDA] capture DMA running"                        "HD Audio: capture DMA"
 # --- Ethernet checks ---
 
+echo "== 6. Linux ABI + filesystems (ext4 + FAT32 IDE disks, busybox, glibc ABI test)"
+if tools/test/make_linux_disks.sh "$work_directory" >"$work_directory/disks.log" 2>&1; then
+    timeout "$BOOT_SECONDS" qemu-system-x86_64 -machine pc -cdrom ocarina.iso -m 512M -display none -no-reboot \
+        -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
+        -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw \
+        -serial file:"$work_directory/linux.log" >/dev/null 2>&1
+    linux_log="$work_directory/linux.log"
+    for area in THREADS PROCESS SIGNALS EVENTS MEMORY TIME; do
+        expect_line "$linux_log" "OCARINA-ABI-$area-OK"    "Linux ABI: $area"
+    done
+    expect_line "$linux_log" "OCARINA-EXT4-SYMLINK-OK"     "ext4: read through a symlink"
+    expect_line "$linux_log" "OCARINA-FAT32-READ-OK"       "FAT32: read a long-name file"
+    expect_line "$linux_log" "OCARINA-FAT-WRITE-OK"        "FAT32: write and read back"
+    expect_line "$linux_log" "OCARINA-BUSYBOX-OK"          "busybox sh runs"
+    expect_no_crash "$linux_log"                           "no CPU exception (Linux ABI)"
+else
+    report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
+    tail -5 "$work_directory/disks.log"
+fi
+
 echo
 if [ "$failures" -eq 0 ]; then echo "ALL TESTS PASSED"; else echo "$failures TEST(S) FAILED"; fi
 exit $((failures > 0))
