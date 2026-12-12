@@ -20,7 +20,7 @@ The same idea as WSL1 and FreeBSD's Linux compatibility layer.
 | Windows personality | PE64 loader, basic NT syscalls |
 | macOS personality | Mach-O loader, BSD/Mach traps (test level, low priority) |
 | Network | e1000, TCP/IP, DHCP, DNS (hardware matrix: [docs/hardware.md](docs/hardware.md)) |
-| Display | BGA / VirtIO-GPU 2D framebuffer, userspace compositor, OOBE setup wizard |
+| Display | BGA / VirtIO-GPU 2D framebuffer, DRM/KMS `/dev/dri` + virgl 3D (QEMU), userspace compositor, OOBE setup wizard |
 
 Current phase: **H1–H4 – hardware drivers** (platform, USB, storage, audio, Ethernet). The desktop UI comes after the hardware phases.
 The full plan, from storage, Linux ABI and Chrome through Steam to Windows games, is in [docs/roadmap.md](docs/roadmap.md).

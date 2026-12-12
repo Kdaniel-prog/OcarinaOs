@@ -44,7 +44,7 @@ and `[setup] framebuffer mapped, entering render loop`.
 ## Layout
 | Path | What |
 |------|------|
-| `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules) |
+| `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test`, found by name) |
 | `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input, storage (ATA PIO), net (e1000), image decoders. Support matrix: [docs/hardware.md](docs/hardware.md) |
 | `kernel/core/main.c` | `kmain` init sequence |
 | `kernel/mm`, `kernel/sched` | PMM/VMM/heap, round-robin scheduler |
@@ -52,9 +52,10 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `kernel/windows` | PE64 loader + NT syscalls, handles |
 | `kernel/macos` | Mach-O loader + BSD/Mach traps |
 | `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs |
+| `kernel/drm` | Linux DRM ABI on `/dev/dri/card0` + `renderD128`: KMS, GEM, virtio-gpu ioctls ([docs/drivers/graphics.md](docs/drivers/graphics.md)) |
 | `kernel/net` | e1000 driver glue, TCP/IP, DHCP, DNS |
 | `kernel/wayland` | in-kernel Wayland server: migration leftover, move it to the userspace compositor (U1) and then delete it |
-| `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `libc/syscall.h` |
+| `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `libc/syscall.h` |
 | `tools/` | host tools (bakefont, limine binaries), `test/smoke_test.sh` |
 
 GUI architecture: the kernel only exposes devices (`/dev/fb0`, evdev, shm, AF_UNIX). All drawing happens in userspace

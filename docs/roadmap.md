@@ -6,7 +6,7 @@
 - Desktop: userspace compositor over `/dev/fb0` + AF_UNIX + `/dev/shm`. OOBE setup wizard runs as a client.
 - Network: e1000 + DHCP works (lease verified by `make test`). Shared PCI driver enumerates all functions.
 - Storage: ATA PIO only, no real on-disk filesystem. Full hardware matrix: [hardware.md](hardware.md).
-- Graphics: software rendering only (BGA / VirtIO-GPU 2D). No 3D.
+- Graphics: BGA / VirtIO-GPU 2D, DRM/KMS on `/dev/dri/card0`, virgl 3D commands verified in QEMU (no Mesa yet). See [drivers/graphics.md](drivers/graphics.md).
 
 ## Strategy: games
 Games need a huge amount of API surface: Win32, DirectX 9–12, Vulkan/OpenGL, audio, input, threads, a filesystem.
