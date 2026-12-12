@@ -50,7 +50,7 @@
 
 typedef struct {
     uint16_t io_base;
-    network_dma_buffer_t memory;
+    dma_buffer_t memory;
     uint16_t receive_offset;
     uint8_t  transmit_next;
 } rtl8139_device_t;
@@ -66,11 +66,7 @@ static void rtl8139_write32(rtl8139_device_t *device, uint16_t offset, uint32_t 
 static int rtl8139_hardware_start(rtl8139_device_t *device) {
     rtl8139_write8(device, RTL8139_CONFIG1, 0);
     rtl8139_write8(device, RTL8139_COMMAND, RTL8139_COMMAND_RESET);
-    uint32_t waited = 0;
-    while (rtl8139_read8(device, RTL8139_COMMAND) & RTL8139_COMMAND_RESET) {
-        if (waited++ >= RTL8139_RESET_TIMEOUT_MICROSECONDS) return 0;
-        network_delay_microseconds(1);
-    }
+    if (!POLL_UNTIL(!(rtl8139_read8(device, RTL8139_COMMAND) & RTL8139_COMMAND_RESET), RTL8139_RESET_TIMEOUT_MICROSECONDS)) return 0;
     for (int slot = 0; slot < RTL8139_TRANSMIT_SLOT_COUNT; slot++)
         rtl8139_write32(device, (uint16_t)(RTL8139_TRANSMIT_ADDRESS0 + slot * 4),
                         (uint32_t)(device->memory.physical_address + RTL8139_RECEIVE_AREA_ALIGNED + (uint64_t)slot * NETWORK_BUFFER_SIZE));
@@ -90,9 +86,9 @@ static int rtl8139_send(network_interface_t *interface, const uint8_t *frame, ui
     rtl8139_device_t *device = interface->driver_context;
     uint16_t status_register = (uint16_t)(RTL8139_TRANSMIT_STATUS0 + device->transmit_next * 4);
     if (!(rtl8139_read32(device, status_register) & RTL8139_TRANSMIT_HOST_OWNS)) return -1;
-    uint8_t *buffer = device->memory.virtual_address + RTL8139_RECEIVE_AREA_ALIGNED + (uint32_t)device->transmit_next * NETWORK_BUFFER_SIZE;
+    uint8_t *buffer = (uint8_t *)device->memory.virtual_address + RTL8139_RECEIVE_AREA_ALIGNED + (uint32_t)device->transmit_next * NETWORK_BUFFER_SIZE;
     uint16_t padded_length = network_copy_frame(buffer, frame, length);
-    network_memory_barrier();
+    dma_memory_barrier();
     rtl8139_write32(device, status_register, padded_length);   /* clearing OWN starts the transmission */
     device->transmit_next = (uint8_t)((device->transmit_next + 1) % RTL8139_TRANSMIT_SLOT_COUNT);
     return 0;
@@ -102,7 +98,7 @@ static int rtl8139_poll(network_interface_t *interface, int budget) {
     rtl8139_device_t *device = interface->driver_context;
     int handled = 0;
     while (handled < budget && !(rtl8139_read8(device, RTL8139_COMMAND) & RTL8139_COMMAND_BUFFER_EMPTY)) {
-        const uint8_t *header = device->memory.virtual_address + device->receive_offset;
+        const uint8_t *header = (uint8_t *)device->memory.virtual_address + device->receive_offset;
         uint16_t status = (uint16_t)(header[0] | (header[1] << 8));
         uint16_t length = (uint16_t)(header[2] | (header[3] << 8));
         if (!(status & RTL8139_RECEIVE_STATUS_OK) || length < ETHERNET_MINIMUM_FRAME_LENGTH + RTL8139_CRC_LENGTH ||

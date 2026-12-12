@@ -10,6 +10,7 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ writt
 | Platform | ACPI tables (MADT, FADT, MCFG), power off/reboot | ❌ | only the QEMU port-0x604 shutdown exists |
 | Platform | SMP (multiple cores), HPET, CMOS RTC | ❌ | |
 | Bus | PCI configuration space | ✅ | shared driver `hal/bus/pci` (enumeration, BARs, capabilities). PCIe ECAM + MSI-X: phase H1 |
+| Bus | virtio-pci (modern, virtio 1.x) | ✅ | shared transport `hal/bus/virtio` used by virtio-blk and virtio-net |
 | Display | Firmware framebuffer (Limine GOP/VBE) | ✅ | |
 | Display | Bochs BGA (QEMU `-vga std`) | ✅ | |
 | Display | VirtIO-GPU 2D (QEMU `-vga virtio`) | ✅ | UEFI needs `virtio-vga`. Bare `virtio-gpu-pci` gives OVMF no framebuffer |

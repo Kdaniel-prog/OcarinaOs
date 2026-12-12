@@ -67,7 +67,7 @@ static int e1000e_reset(e1000_device_t *device, int chipset_integrated) {
     e1000_disable_interrupts(device);
     e1000_write(device, E1000_RCTL, 0);
     e1000_write(device, E1000_TCTL, E1000_TCTL_PSP);
-    network_delay_microseconds(E1000E_QUIESCE_MICROSECONDS);
+    poll_delay_microseconds(E1000E_QUIESCE_MICROSECONDS);
 
     e1000_write(device, E1000_CTRL, e1000_read(device, E1000_CTRL) | E1000_CTRL_GIO_MASTER_DISABLE);
     if (!network_wait_for_bits(device->registers, E1000_STATUS, E1000_STATUS_GIO_MASTER_ENABLE, 0, E1000E_MASTER_DISABLE_TIMEOUT_MICROSECONDS))
@@ -78,7 +78,7 @@ static int e1000e_reset(e1000_device_t *device, int chipset_integrated) {
         return 0;
     }
     e1000_write(device, E1000_CTRL, e1000_read(device, E1000_CTRL) | E1000_CTRL_RST);
-    network_delay_microseconds(E1000E_RESET_SETTLE_MICROSECONDS);
+    poll_delay_microseconds(E1000E_RESET_SETTLE_MICROSECONDS);
     int reset_done = network_wait_for_bits(device->registers, E1000_CTRL, E1000_CTRL_RST, 0, E1000_RESET_TIMEOUT_MICROSECONDS);
     if (chipset_integrated) e1000e_release_software_flag(device);
     if (!reset_done) { network_driver_report_failure("e1000e", "reset timed out"); return 0; }

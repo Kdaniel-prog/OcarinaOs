@@ -28,6 +28,7 @@ C_SRCS  := kernel/core/main.c \
             hal/display/gfx.c \
             hal/display/bga.c \
             hal/bus/pci.c \
+            hal/bus/virtio.c \
             hal/display/virtio_gpu.c \
             hal/display/psf.c \
             hal/display/font_atlas.c \

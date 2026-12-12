@@ -1,16 +1,13 @@
 /* hal/net/network_driver.c — helpers shared by the Ethernet drivers, and the driver probe list (see docs/drivers/network.md). */
 #include "network_driver.h"
 #include "network_interface.h"
-#include "cpu/port_io.h"
 #include "platform/serial.h"
-#include "../../kernel/mm/pmm.h"
-#include "../../kernel/mm/vmm.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
 #include <stddef.h>
 
-#define PAGE_SIZE                4096
-#define POST_CODE_PORT           0x80   /* writes to it take about one microsecond on every PC chipset */
-#define FOUR_GIGABYTES           0x100000000ull
-#define WAIT_STEP_MICROSECONDS   10
+#define PAGE_SIZE       4096
+#define FOUR_GIGABYTES  0x100000000ull
 
 void network_drivers_probe_all(void) {
     virtio_net_probe();
@@ -39,30 +36,18 @@ volatile uint8_t *network_map_registers(const pci_device_t *device) {
     return NULL;
 }
 
-int network_dma_allocate(uint64_t size, network_dma_limit_t limit, network_dma_buffer_t *buffer) {
+int network_dma_allocate(uint64_t size, network_dma_limit_t limit, dma_buffer_t *buffer) {
     uint64_t page_count = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-    void *physical = pmm_alloc_contiguous(page_count);
-    if (!physical) return 0;
-    if (limit == NETWORK_DMA_BELOW_4_GIGABYTES && (uint64_t)physical + page_count * PAGE_SIZE > FOUR_GIGABYTES) {
-        pmm_free_contiguous(physical, page_count);
+    if (!dma_allocate(page_count, buffer)) return 0;
+    if (limit == NETWORK_DMA_BELOW_4_GIGABYTES && buffer->physical_address + page_count * PAGE_SIZE > FOUR_GIGABYTES) {
+        pmm_free_contiguous((void *)buffer->physical_address, page_count);
         return 0;
     }
-    buffer->physical_address = (uint64_t)physical;
-    buffer->virtual_address = (uint8_t *)phys_to_virt(buffer->physical_address);
-    for (uint64_t offset = 0; offset < page_count * PAGE_SIZE; offset++) buffer->virtual_address[offset] = 0;
     return 1;
 }
 
-void network_delay_microseconds(uint32_t microseconds) {
-    while (microseconds--) port_write8(POST_CODE_PORT, 0);
-}
-
 int network_wait_for_bits(volatile uint8_t *registers, uint32_t offset, uint32_t mask, uint32_t expected, uint32_t timeout_microseconds) {
-    for (uint32_t waited = 0; waited <= timeout_microseconds; waited += WAIT_STEP_MICROSECONDS) {
-        if ((mmio_read32(registers, offset) & mask) == expected) return 1;
-        network_delay_microseconds(WAIT_STEP_MICROSECONDS);
-    }
-    return 0;
+    return POLL_UNTIL((mmio_read32(registers, offset) & mask) == expected, timeout_microseconds);
 }
 
 /* Copies a frame into a DMA buffer and zero-pads it to the Ethernet minimum, since not every NIC pads by itself. */

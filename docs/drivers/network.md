@@ -56,9 +56,9 @@ probe is harmless and simply gets no reply.
 ## Shared driver helpers (`hal/net/network_driver.c`)
 `network_drivers_probe_all()` is the probe list (called from `kmain`). Helpers: `network_probe_devices()` (exact
 vendor/device ID match on the shared PCI driver), `network_map_registers()` (first memory BAR through `vmm_map_mmio`),
-`network_dma_allocate()` (zeroed `pmm_alloc_contiguous` memory, optionally below 4 GB for 32-bit DMA engines),
-`network_wait_for_bits()` (bounded register poll), `network_delay_microseconds()` (port 0x80 writes) and
-`network_copy_frame()` (copy + zero-pad to 60 bytes). Each driver uses 32 receive and 32 transmit buffers of 2 KB
+`network_dma_allocate()` (`dma_allocate` from `kernel/mm/dma`, optionally rejected above 4 GB for 32-bit DMA engines),
+`network_wait_for_bits()` (bounded register poll on `POLL_UNTIL` from `hal/cpu/poll.h`) and
+`network_copy_frame()` (copy + zero-pad to 60 bytes). Doorbell ordering uses `dma_memory_barrier()`. Each driver uses 32 receive and 32 transmit buffers of 2 KB
 (RTL8139: an 8 KB receive ring and 4 transmit buffers): 130 to 145 KB of DMA memory per NIC, allocated only when the NIC
 is present.
 
@@ -100,8 +100,9 @@ Intel Management Engine (ME/AMT). What the driver does and what it does not do y
   `MANC`, so firmware keeps its defaults.
 
 ### virtio-net
-Modern virtio-pci transport (VIRTIO 1.x): the vendor capability walk finds the common, notify and device-config regions,
-each mapped with `vmm_map_mmio`. Features negotiated: `VERSION_1`, `MAC`, `STATUS` (link state). Queue 0 receives,
+Uses the shared modern virtio-pci transport `hal/bus/virtio.c` (also used by virtio-blk): the vendor capability walk
+maps the common, notify and device-config regions, `virtio_negotiate` does the status handshake, `virtio_setup_queue`
+builds a split virtqueue with interrupts suppressed. Features negotiated: `VERSION_1`, `MAC`, `STATUS` (link state). Queue 0 receives,
 queue 1 transmits, 32 entries each, one 2 KB buffer per descriptor with the 12-byte `virtio_net_hdr` in front.
 The legacy (I/O port) transport is not supported: QEMU's transitional device offers both, and modern-only devices
 (`disable-legacy=on`, ID 1041) work the same way.

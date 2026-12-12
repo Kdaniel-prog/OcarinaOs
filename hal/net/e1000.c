@@ -93,7 +93,7 @@ static int e1000_send(network_interface_t *interface, const uint8_t *frame, uint
     descriptor->command = E1000_TRANSMIT_COMMAND_EOP | E1000_TRANSMIT_COMMAND_IFCS | E1000_TRANSMIT_COMMAND_RS;
     descriptor->status = 0;
     device->transmit_next = (uint16_t)((device->transmit_next + 1) % E1000_TRANSMIT_DESCRIPTOR_COUNT);
-    network_memory_barrier();
+    dma_memory_barrier();
     e1000_write(device, E1000_TDT, device->transmit_next);
     return 0;
 }
@@ -108,7 +108,7 @@ static int e1000_poll(network_interface_t *interface, int budget) {
             network_interface_receive(interface, device->receive_buffers + (uint32_t)device->receive_next * NETWORK_BUFFER_SIZE,
                                       descriptor->length);
         descriptor->status = 0;
-        network_memory_barrier();
+        dma_memory_barrier();
         e1000_write(device, E1000_RDT, device->receive_next);
         device->receive_next = (uint16_t)((device->receive_next + 1) % E1000_RECEIVE_DESCRIPTOR_COUNT);
         handled++;
@@ -158,7 +158,7 @@ int e1000_start(e1000_device_t *device, const char *driver_name) {
 
     uint32_t receive_buffers_size = E1000_RECEIVE_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
     uint32_t transmit_buffers_size = E1000_TRANSMIT_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
-    network_dma_buffer_t memory;
+    dma_buffer_t memory;
     if (!network_dma_allocate(E1000_DESCRIPTOR_AREA_SIZE + receive_buffers_size + transmit_buffers_size, NETWORK_DMA_ANY_ADDRESS, &memory)) {
         network_driver_report_failure(driver_name, "out of DMA memory");
         return 0;
@@ -168,8 +168,8 @@ int e1000_start(e1000_device_t *device, const char *driver_name) {
     uint64_t receive_buffers_physical = memory.physical_address + E1000_DESCRIPTOR_AREA_SIZE;
     uint64_t transmit_buffers_physical = receive_buffers_physical + receive_buffers_size;
     device->receive_descriptors = (volatile struct e1000_receive_descriptor *)memory.virtual_address;
-    device->transmit_descriptors = (volatile struct e1000_transmit_descriptor *)(memory.virtual_address + E1000_DESCRIPTOR_AREA_SIZE / 2);
-    device->receive_buffers = memory.virtual_address + E1000_DESCRIPTOR_AREA_SIZE;
+    device->transmit_descriptors = (volatile struct e1000_transmit_descriptor *)((uint8_t *)memory.virtual_address + E1000_DESCRIPTOR_AREA_SIZE / 2);
+    device->receive_buffers = (uint8_t *)memory.virtual_address + E1000_DESCRIPTOR_AREA_SIZE;
     device->transmit_buffers = device->receive_buffers + receive_buffers_size;
 
     e1000_setup_receive_ring(device, receive_descriptors_physical, receive_buffers_physical);
@@ -204,7 +204,7 @@ static void e1000_attach(const pci_device_t *pci_device) {
 
     e1000_disable_interrupts(device);
     e1000_write(device, E1000_CTRL, e1000_read(device, E1000_CTRL) | E1000_CTRL_RST);
-    network_delay_microseconds(10);
+    poll_delay_microseconds(10);
     if (!network_wait_for_bits(device->registers, E1000_CTRL, E1000_CTRL_RST, 0, E1000_RESET_TIMEOUT_MICROSECONDS)) {
         network_driver_report_failure("e1000", "reset timed out");
         kfree(device);

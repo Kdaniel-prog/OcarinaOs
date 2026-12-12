@@ -64,5 +64,5 @@ the common, notify and device configuration regions. Negotiates `VIRTIO_F_VERSIO
 offered, which drops the write callback), sets up queue 0 with up to 16 entries in one page and reads the capacity
 from the device configuration. Each request is a three-descriptor chain: header, data, status byte.
 
-The virtio transport code is separate from `hal/display/virtio_gpu.c`; a shared `hal/bus/virtio` transport should
-replace both once virtio-net lands.
+The transport (capability walk, status handshake, split virtqueue) lives in `hal/bus/virtio.c`, shared with virtio-net.
+`hal/display/virtio_gpu.c` still has its own copy (with a legacy fallback) and should move onto it too.

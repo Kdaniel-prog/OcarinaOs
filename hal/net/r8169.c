@@ -88,10 +88,10 @@ static int r8169_send(network_interface_t *interface, const uint8_t *frame, uint
     if (descriptor->options1 & R8169_DESCRIPTOR_OWNED_BY_NIC) return -1;
     uint16_t padded_length = network_copy_frame(device->transmit_buffers + (uint32_t)index * NETWORK_BUFFER_SIZE, frame, length);
     descriptor->options2 = 0;
-    network_memory_barrier();
+    dma_memory_barrier();
     descriptor->options1 = R8169_DESCRIPTOR_OWNED_BY_NIC | R8169_DESCRIPTOR_FIRST | R8169_DESCRIPTOR_LAST | r8169_ring_end(index) | padded_length;
     device->transmit_next = (uint16_t)((index + 1) % R8169_DESCRIPTOR_COUNT);
-    network_memory_barrier();
+    dma_memory_barrier();
     if (device->is_8125) mmio_write16(device->registers, R8125_TRANSMIT_POLL, R8125_TRANSMIT_POLL_NORMAL);
     else mmio_write8(device->registers, R8168_TRANSMIT_POLL, R8168_TRANSMIT_POLL_NORMAL);
     return 0;
@@ -144,10 +144,7 @@ static void r8169_disable_interrupts(r8169_device_t *device) {
 static int r8169_reset(r8169_device_t *device) {
     r8169_disable_interrupts(device);
     mmio_write8(device->registers, R8169_COMMAND, R8169_COMMAND_RESET);
-    for (uint32_t waited = 0; mmio_read8(device->registers, R8169_COMMAND) & R8169_COMMAND_RESET; waited += 10) {
-        if (waited >= R8169_RESET_TIMEOUT_MICROSECONDS) return 0;
-        network_delay_microseconds(10);
-    }
+    if (!POLL_UNTIL(!(mmio_read8(device->registers, R8169_COMMAND) & R8169_COMMAND_RESET), R8169_RESET_TIMEOUT_MICROSECONDS)) return 0;
     uint32_t miscellaneous = mmio_read32(device->registers, R8169_MISCELLANEOUS);
     if (miscellaneous & R8169_RECEIVE_GATE_ENABLED)
         mmio_write32(device->registers, R8169_MISCELLANEOUS, miscellaneous & ~R8169_RECEIVE_GATE_ENABLED);
@@ -161,12 +158,12 @@ static void r8169_write_ring_address(r8169_device_t *device, uint32_t offset, ui
 
 static int r8169_setup_rings(r8169_device_t *device) {
     uint32_t buffers_size = R8169_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
-    network_dma_buffer_t memory;
+    dma_buffer_t memory;
     if (!network_dma_allocate(R8169_DESCRIPTOR_AREA_SIZE + 2 * buffers_size, NETWORK_DMA_BELOW_4_GIGABYTES, &memory)) return 0;
     uint32_t transmit_descriptors_offset = R8169_DESCRIPTOR_AREA_SIZE / 2;
     device->receive_descriptors = (volatile r8169_descriptor_t *)memory.virtual_address;
-    device->transmit_descriptors = (volatile r8169_descriptor_t *)(memory.virtual_address + transmit_descriptors_offset);
-    device->receive_buffers = memory.virtual_address + R8169_DESCRIPTOR_AREA_SIZE;
+    device->transmit_descriptors = (volatile r8169_descriptor_t *)((uint8_t *)memory.virtual_address + transmit_descriptors_offset);
+    device->receive_buffers = (uint8_t *)memory.virtual_address + R8169_DESCRIPTOR_AREA_SIZE;
     device->transmit_buffers = device->receive_buffers + buffers_size;
     uint64_t receive_buffers_physical = memory.physical_address + R8169_DESCRIPTOR_AREA_SIZE;
     for (uint16_t index = 0; index < R8169_DESCRIPTOR_COUNT; index++) {
@@ -177,7 +174,7 @@ static int r8169_setup_rings(r8169_device_t *device) {
     }
     device->receive_next = 0;
     device->transmit_next = 0;
-    network_memory_barrier();
+    dma_memory_barrier();
     r8169_write_ring_address(device, R8169_TRANSMIT_DESCRIPTORS, memory.physical_address + transmit_descriptors_offset);
     r8169_write_ring_address(device, R8169_RECEIVE_DESCRIPTORS, memory.physical_address);
     return 1;

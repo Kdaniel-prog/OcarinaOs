@@ -109,7 +109,7 @@ static int igc_send(network_interface_t *interface, const uint8_t *frame, uint16
                                       IGC_TRANSMIT_INSERT_CRC | IGC_TRANSMIT_REPORT_STATUS | padded_length;
     descriptor->offload_status = (uint32_t)padded_length << IGC_TRANSMIT_PAYLOAD_SHIFT;
     device->transmit_next = (uint16_t)((index + 1) % IGC_DESCRIPTOR_COUNT);
-    network_memory_barrier();
+    dma_memory_barrier();
     igc_write(device, IGC_TRANSMIT_QUEUE0 + IGC_QUEUE_TAIL, device->transmit_next);
     return 0;
 }
@@ -126,7 +126,7 @@ static int igc_poll(network_interface_t *interface, int budget) {
         if ((status & IGC_RECEIVE_END_OF_PACKET) && !(status & IGC_RECEIVE_ERROR) && length && length <= NETWORK_BUFFER_SIZE)
             network_interface_receive(interface, device->receive_buffers + (uint32_t)index * NETWORK_BUFFER_SIZE, length);
         igc_give_receive_descriptor(device, index);
-        network_memory_barrier();
+        dma_memory_barrier();
         igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_TAIL, index);
         device->receive_next = (uint16_t)((index + 1) % IGC_DESCRIPTOR_COUNT);
         handled++;
@@ -156,12 +156,12 @@ static int igc_reset(igc_device_t *device) {
     igc_disable_interrupts(device);
     igc_write(device, IGC_RCTL, 0);
     igc_write(device, IGC_TCTL, IGC_TCTL_PAD_SHORT_PACKETS);
-    network_delay_microseconds(IGC_QUIESCE_MICROSECONDS);
+    poll_delay_microseconds(IGC_QUIESCE_MICROSECONDS);
     igc_write(device, IGC_CTRL, igc_read(device, IGC_CTRL) | IGC_CTRL_GIO_MASTER_DISABLE);
     if (!network_wait_for_bits(device->registers, IGC_STATUS, IGC_STATUS_GIO_MASTER_ENABLE, 0, IGC_TIMEOUT_MICROSECONDS))
         network_driver_report_failure("igc", "bus master did not stop");
     igc_write(device, IGC_CTRL, igc_read(device, IGC_CTRL) | IGC_CTRL_DEVICE_RESET);
-    network_delay_microseconds(IGC_QUIESCE_MICROSECONDS);
+    poll_delay_microseconds(IGC_QUIESCE_MICROSECONDS);
     if (!network_wait_for_bits(device->registers, IGC_EECD, IGC_EECD_AUTO_READ_DONE, IGC_EECD_AUTO_READ_DONE, IGC_TIMEOUT_MICROSECONDS))
         return 0;
     igc_disable_interrupts(device);
@@ -170,13 +170,13 @@ static int igc_reset(igc_device_t *device) {
 
 static int igc_setup_rings(igc_device_t *device) {
     uint32_t buffers_size = IGC_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
-    network_dma_buffer_t memory;
+    dma_buffer_t memory;
     if (!network_dma_allocate(IGC_DESCRIPTOR_AREA_SIZE + 2 * buffers_size, NETWORK_DMA_ANY_ADDRESS, &memory)) return 0;
     uint32_t transmit_descriptors_offset = IGC_DESCRIPTOR_AREA_SIZE / 2;
     uint64_t transmit_buffers_physical = memory.physical_address + IGC_DESCRIPTOR_AREA_SIZE + buffers_size;
     device->receive_descriptors = (volatile igc_receive_descriptor_t *)memory.virtual_address;
-    device->transmit_descriptors = (volatile igc_transmit_descriptor_t *)(memory.virtual_address + transmit_descriptors_offset);
-    device->receive_buffers = memory.virtual_address + IGC_DESCRIPTOR_AREA_SIZE;
+    device->transmit_descriptors = (volatile igc_transmit_descriptor_t *)((uint8_t *)memory.virtual_address + transmit_descriptors_offset);
+    device->receive_buffers = (uint8_t *)memory.virtual_address + IGC_DESCRIPTOR_AREA_SIZE;
     device->transmit_buffers = device->receive_buffers + buffers_size;
     device->receive_buffers_physical = memory.physical_address + IGC_DESCRIPTOR_AREA_SIZE;
     for (uint16_t index = 0; index < IGC_DESCRIPTOR_COUNT; index++) {
@@ -211,7 +211,7 @@ static int igc_setup_rings(igc_device_t *device) {
 
 static void igc_start(igc_device_t *device) {
     for (int entry = 0; entry < IGC_MTA_ENTRIES; entry++) igc_write(device, IGC_MTA + entry * 4, 0);
-    network_memory_barrier();
+    dma_memory_barrier();
     igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_TAIL, IGC_DESCRIPTOR_COUNT - 1);
     igc_write(device, IGC_TCTL, IGC_TCTL_ENABLE | IGC_TCTL_PAD_SHORT_PACKETS | IGC_TCTL_COLLISION_THRESHOLD | IGC_TCTL_RETRANSMIT_LATE_COLLISION);
     igc_write(device, IGC_RCTL, IGC_RCTL_ENABLE | IGC_RCTL_BROADCAST_ACCEPT | IGC_RCTL_STRIP_CRC);
