@@ -42,3 +42,11 @@ struct limine_rsdp_request limine_rsdp_request = {
     .revision = 0,
     .response = NULL
 };
+
+__attribute__((used, section(".limine_requests")))
+struct limine_smp_request limine_smp_request = {
+    .id = LIMINE_SMP_REQUEST,
+    .revision = 0,
+    .response = NULL,
+    .flags = 0
+};

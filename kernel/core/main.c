@@ -9,6 +9,7 @@
 #include "platform/acpi.h"
 #include "cpu/idt.h"
 #include "cpu/local_apic.h"
+#include "cpu/smp.h"
 #include "platform/io_apic.h"
 #include "platform/system_timer.h"
 #include "cpu/gdt.h"
@@ -250,7 +251,7 @@ void kmain(void) {
 
     pmm_init(limine_memmap_request.response, limine_hhdm_request.response->offset);
     vmm_init(limine_hhdm_request.response->offset);
-    gdt_init();
+    gdt_initialize_cpu(0);
     idt_initialize();
 
     /* ── Enable SSE/SSE2 for userspace (CR4.OSFXSR + CR4.OSXMMEXCPT) ── */
@@ -269,6 +270,7 @@ void kmain(void) {
     local_apic_initialize_bootstrap(acpi_platform()->local_apic_physical_address);
     io_apic_initialize();
     system_timer_initialize();
+    smp_initialize();
 
     /* ── Framebuffer — use whatever QEMU/Limine negotiated ─────────── */
     if (limine_fb_request.response &&
