@@ -7,7 +7,7 @@ Disk filesystems sit on the block layer (`block_device_find`, `block_read`, `blo
 ## VFS
 | Piece | Role |
 |-------|------|
-| `vnode_t` + `vnode_ops_t` (`vfs.h`) | One node per file: type (`VFS_TYPE_REG/DIR/LNK/CHR/BLK/FIFO/SOCK`), size, mode, owner, and `open`, `close`, `read`, `write`, `lookup`, `readdir`, `create`, `unlink`, `rename`, `symlink`, `readlink`, `truncate`, `sync`, `page`, `read_page`, `ioctl` operations. A missing operation means "not supported". `read_page` hands out a file page for read-only sharing by private mappings: ramfs pages, boot-module pages, or the page cache (`page_cache.c`) for ext4, FAT, exFAT and NTFS ([memory.md](memory.md#user-memory-copy-on-write-and-the-page-cache)). |
+| `vnode_t` + `vnode_ops_t` (`vfs.h`) | One node per file: type (`VFS_TYPE_REG/DIR/LNK/CHR/BLK/FIFO/SOCK`), size, mode, owner, and `open`, `close`, `read`, `write`, `lookup`, `readdir`, `create`, `unlink`, `rename`, `symlink`, `readlink`, `truncate`, `sync`, `page`, `read_page`, `ioctl`, `mmap_phys`, `mmap_redirect` operations. A missing operation means "not supported". Device nodes carry `represented_device` (Linux `new_encode_dev` packing of major:minor, helpers `vfs_device_encode/major/minor`), reported as `st_rdev`. `mmap_redirect` lets a node that selects an object by mmap offset (DRM GEM) hand the mapping to the object's own vnode, so the region holds that object until `munmap`. `read_page` hands out a file page for read-only sharing by private mappings: ramfs pages, boot-module pages, or the page cache (`page_cache.c`) for ext4, FAT, exFAT and NTFS ([memory.md](memory.md#user-memory-copy-on-write-and-the-page-cache)). |
 | Mount table | `vfs_mount(path, root)` covers a directory. Path walks cross mount points. |
 | Path walk (`vfs_lookup`, `vfs_lookup_no_follow`, `vfs_lookup_parent`) | Handles `.`, `..` and symlinks (at most 40 per walk, then `VFS_ERROR_LOOP`). |
 | Name cache (`vfs.c`) | See below. |
@@ -18,6 +18,7 @@ Disk filesystems sit on the block layer (`block_device_find`, `block_read`, `blo
 | ramfs (`ramfs.c`) | `/` | In-memory tree. Limine modules show up as read-only `/boot/<name>` files without a copy. Also anonymous files for `memfd_create` and shared anonymous mappings. |
 | devfs (`devfs.c`) | `/dev` | `null`, `zero`, `serial`, `clipboard`, `fb0`, `input/event{0,1}`, `shm`. Drivers add their own nodes: `input/event2+` per HID device ([drivers/input.md](drivers/input.md)), `snd/*` ([drivers/audio.md](drivers/audio.md)), `dri/*`, and block devices (below) |
 | procfs (`procfs.c`) | `/proc` | `version`, `meminfo`, `memory_tags` ([memory.md](memory.md)), `self/status`. The Linux personality answers `/proc/self/{exe,cwd,fd/N}` links itself. |
+| sysfs (`sysfs.c`) | `/sys` | Linux device tree subset for device discovery; see [sysfs](#sysfs). |
 | ext2/3/4 (`ext2.c`) | `/mnt/<device>` | ext4 read and write with a journal; ext2/ext3 read-only |
 | FAT16/FAT32 (`fat.c`) | `/mnt/<device>` | read and write |
 | exFAT (`exfat.c`) | `/mnt/<device>` | read and write |
@@ -37,6 +38,20 @@ protects the table; the kernel lock alone would not do, because filesystem looku
 `flock`, POSIX record locks and OFD locks are kept above the VFS, keyed by vnode identity, so they work the same on
 every filesystem ([linux-abi.md](linux-abi.md#file-locks)). Every filesystem's node cache keeps that identity stable
 while a file is open; no filesystem needs a lock operation.
+
+### sysfs
+`/sys` is a ramfs directory filled by `sysfs.c` with Linux paths and attribute formats, so libdrm's
+`drmGetDevices2` finds the GPU without udev ([drivers/graphics.md](drivers/graphics.md#device-discovery-libdrm-mesa)).
+Files are read-only text written once when a device registers; links are ramfs symlinks.
+- `sysfs_pci_device_add`: `/sys/devices/pci0000:00/<domain:bus:slot.function>/` with `vendor`, `device`,
+  `subsystem_vendor`, `subsystem_device`, `revision`, `class` and a `uevent` with Linux `pci_uevent` keys (`DRIVER`,
+  `PCI_CLASS`, `PCI_ID`, `PCI_SUBSYS_ID`, `PCI_SLOT_NAME`, `MODALIAS`), plus `driver` and `subsystem` links and the
+  `/sys/bus/pci/devices/<slot>` entry.
+- `sysfs_child_device_add`: a child device on another bus (`virtio0` on `virtio`).
+- `sysfs_character_device_add`: `<device>/<class>/<name>` with `dev` (`major:minor`) and `uevent` (`MAJOR`, `MINOR`,
+  `DEVNAME`), linked from `/sys/class/<class>/<name>` and `/sys/dev/char/<major>:<minor>`.
+
+Only the virtio-gpu registers today. Other devices, `/sys/block`, CPU topology and uevent broadcasts are COMPAT-2.
 
 ## Block devices and partitions
 `disk_mount_all()` (`disk_mount.c`) runs once after the storage drivers start. It first creates `/dev/<name>` block
