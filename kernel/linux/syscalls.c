@@ -269,7 +269,7 @@ static int64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot,
         }
 
         uint64_t phys_size = 0;
-        uint64_t phys_base = fe->vnode->ops->mmap_phys(fe->vnode, &phys_size);
+        uint64_t phys_base = fe->vnode->ops->mmap_phys(fe->vnode, offset, &phys_size);
         if (!phys_base) {
             serial_puts("[mmap] SHARED: phys_base=0\n");
             return -EINVAL;
@@ -427,13 +427,15 @@ static int64_t sys_rt_sigprocmask(uint64_t a1 __attribute__((unused)),
 // ── 16: ioctl ────────────────────────────────────────────────────────────────
 #define TCGETS 0x5401
 static int64_t sys_ioctl(uint64_t fd_n, uint64_t request,
-                         uint64_t arg __attribute__((unused)),
+                         uint64_t arg,
                          uint64_t a4 __attribute__((unused)),
                          uint64_t a5 __attribute__((unused)),
                          uint64_t a6 __attribute__((unused))) {
     fd_entry_t *fe = fd_get(current_fdt(), (int)fd_n);
     if (!fe) return -EBADF;
     if (request == TCGETS && fe->type == FD_SERIAL) return 0;
+    if (fe->type == FD_VFS && fe->vnode && fe->vnode->ops && fe->vnode->ops->ioctl)
+        return fe->vnode->ops->ioctl(fe->vnode, request, arg);
     return -EINVAL;
 }
 
@@ -1679,7 +1681,7 @@ static int resolve_fd_to_shm(int fdn, uint8_t **kvirt_out, uint64_t *size_out) {
     /* VFS-backed shm node */
     if (fe->type == FD_VFS && fe->vnode && fe->vnode->ops && fe->vnode->ops->mmap_phys) {
         uint64_t phys_size = 0;
-        uint64_t phys = fe->vnode->ops->mmap_phys(fe->vnode, &phys_size);
+        uint64_t phys = fe->vnode->ops->mmap_phys(fe->vnode, 0, &phys_size);
         if (!phys) return 0;
         *kvirt_out = (uint8_t *)phys_to_virt(phys);
         *size_out  = phys_size;

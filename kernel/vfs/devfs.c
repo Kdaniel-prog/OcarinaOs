@@ -3,6 +3,8 @@
 #include "serial.h"
 #include "../clipboard/clipboard.h"
 #include "fb.h"
+#include "virtio_gpu.h"
+#include "drm/drm.h"
 #include "mm/vmm.h"
 #include "mm/pmm.h"
 #include <stdint.h>
@@ -135,13 +137,13 @@ static int64_t fb0_write(vnode_t *vn, const void *buf, uint64_t off, uint64_t le
     return (int64_t)len;
 }
 
-static uint64_t fb0_mmap_phys(vnode_t *vn, uint64_t *size_out) {
+static uint64_t fb0_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) {
     (void)vn;
     uint8_t  *base = fb_get_base();
     uint64_t  size = fb_get_height() * fb_get_pitch();
-    if (!base || !size) return 0;
-    if (size_out) *size_out = size;
-    return virt_to_phys(base);
+    if (!base || offset >= size) return 0;
+    if (size_out) *size_out = size - offset;
+    return virt_to_phys(base) + offset;
 }
 
 static int fb0_poll(vnode_t *vn, int events) {
@@ -266,11 +268,11 @@ typedef struct {
 static shm_obj_t  g_shm_objs[SHM_MAX];
 static vnode_t   *g_shm_dir = (void*)0;
 
-static uint64_t shm_mmap_phys(vnode_t *vn, uint64_t *size_out) {
+static uint64_t shm_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) {
     shm_obj_t *obj = (shm_obj_t *)vn->private;
-    if (!obj || !obj->phys_base) return 0;
-    if (size_out) *size_out = obj->size;
-    return obj->phys_base;
+    if (!obj || !obj->phys_base || offset >= obj->size) return 0;
+    if (size_out) *size_out = obj->size - offset;
+    return obj->phys_base + offset;
 }
 
 static vnode_ops_t shm_ops = {
@@ -329,6 +331,10 @@ void devfs_init(vnode_t *dev_dir) {
 
     /* /dev/shm — shared memory objects (Phase M3) */
     g_shm_dir = ramfs_mkdir(dev_dir, "shm");
+
+    /* /dev/dri/card0 + renderD128 — DRM/KMS (see docs/drivers/graphics.md) */
+    vnode_t *dri_directory = virtio_gpu_active() ? ramfs_mkdir(dev_dir, "dri") : NULL;
+    if (dri_directory) drm_create_device_nodes(dri_directory);
 
     serial_puts("[VFS] devfs: /dev/{null,zero,serial,clipboard,fb0,input/event{0,1},shm} registered.\n");
 }
