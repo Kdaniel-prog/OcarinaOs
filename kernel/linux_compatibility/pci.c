@@ -8,6 +8,7 @@
 #define PCI_ALL_STANDARD_BARS ((1 << PCI_STD_NUM_BARS) - 1)
 #define PCI_BAR_PREFETCHABLE  0x08
 #define PCI_CAPABILITY_LIST_LIMIT 48   /* drivers/pci/pci.h PCI_FIND_CAP_TTL: guards against looped lists */
+#define PCI_IRQ_BASE              32   /* Linux interrupt number of delegated PCI device 0; 0 means none */
 
 /* What the shim keeps next to each delegated struct pci_dev. */
 struct shim_pci_device {
@@ -326,7 +327,6 @@ static void pci_device_create(int index)
     struct shim_pci_device *shim = kzalloc(sizeof(*shim), GFP_KERNEL);
     linux_compatibility_pci_location_t location;
     u32 class_revision;
-    u8 interrupt_line;
     if (!shim)
         return;
     struct pci_dev *pdev = &shim->pci;
@@ -344,8 +344,7 @@ static void pci_device_create(int index)
     pci_read_config_word(pdev, PCI_SUBSYSTEM_VENDOR_ID, &pdev->subsystem_vendor);
     pci_read_config_word(pdev, PCI_SUBSYSTEM_ID, &pdev->subsystem_device);
     pci_read_config_byte(pdev, PCI_INTERRUPT_PIN, &pdev->pin);
-    pci_read_config_byte(pdev, PCI_INTERRUPT_LINE, &interrupt_line);
-    pdev->irq = pdev->pin && interrupt_line && interrupt_line != 0xff ? interrupt_line : 0;
+    pdev->irq = PCI_IRQ_BASE + index;
     pdev->pm_cap = pci_find_capability(pdev, PCI_CAP_ID_PM);
     pdev->msi_cap = pci_find_capability(pdev, PCI_CAP_ID_MSI);
     pdev->msix_cap = pci_find_capability(pdev, PCI_CAP_ID_MSIX);
@@ -380,4 +379,10 @@ int linux_compatibility_pci_discover(void)
         delegated++;
     }
     return delegated;
+}
+
+int linux_compatibility_pci_index_of_irq(unsigned int irq)
+{
+    int index = (int)irq - PCI_IRQ_BASE;
+    return irq >= PCI_IRQ_BASE && index < linux_compatibility_pci_device_count() ? index : -1;
 }

@@ -48,6 +48,10 @@ unsigned char linux_compatibility_pci_read8(int index, unsigned char offset);
 void          linux_compatibility_pci_write32(int index, unsigned char offset, unsigned int value);
 void          linux_compatibility_pci_write16(int index, unsigned char offset, unsigned short value);
 int           linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pci_bar_t *bar);
+/* signal(context) runs in interrupt context; INTx stays masked at the device until the shim calls unmask. */
+int           linux_compatibility_pci_interrupt_attach(int index, void (*signal)(void *context), void *context);
+void          linux_compatibility_pci_interrupt_detach(int index);
+void          linux_compatibility_pci_interrupt_unmask(int index);
 
 long          linux_compatibility_file_size(const char *path);
 int           linux_compatibility_file_read(const char *path, void *buffer, unsigned long size);

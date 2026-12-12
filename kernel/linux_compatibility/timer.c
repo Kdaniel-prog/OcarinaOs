@@ -1,4 +1,4 @@
-/* kernel/linux_compatibility/timer.c — timer_list, delays and the event thread that runs timers and polled interrupts. */
+/* kernel/linux_compatibility/timer.c — timer_list, delays and the event thread that runs timers, interrupts, tasklets and RCU callbacks. */
 #include <linux/timer.h>
 #include <linux/delay.h>
 #include <linux/sched.h>
@@ -76,7 +76,7 @@ static struct timer_list *timer_take_expired(void)
     return NULL;
 }
 
-/* Tick at which the event thread must run next: the earliest timer, or the next tick while interrupts are polled. */
+/* Tick at which the event thread must run next: the earliest timer or hrtimer, 0 when none is queued. */
 static unsigned long next_event_tick(void)
 {
     struct timer_list *timer;
@@ -87,12 +87,9 @@ static unsigned long next_event_tick(void)
     unsigned long hrtimer_tick = linux_compatibility_hrtimers_next_tick();
     if (hrtimer_tick && (!next || time_before(hrtimer_tick, next)))
         next = hrtimer_tick;
-    if (linux_compatibility_interrupts_registered() && (!next || time_after(next, jiffies + 1)))
-        next = jiffies + 1;
     return next;
 }
 
-/* Interrupts are polled once per tick until H1 routes device interrupts (see docs/drivers/linux-driver-compatibility.md). */
 static void event_thread_main(void *argument)
 {
     (void)argument;
@@ -101,12 +98,13 @@ static void event_thread_main(void *argument)
         while ((timer = timer_take_expired()))
             if (timer->function)
                 timer->function(timer);
+        linux_compatibility_interrupts_run();
         linux_compatibility_hrtimers_run();
         linux_compatibility_tasklets_run();
         linux_compatibility_rcu_callbacks_run();
-        linux_compatibility_interrupts_poll();
         __set_current_state(TASK_INTERRUPTIBLE);
-        if (linux_compatibility_rcu_callbacks_pending() || linux_compatibility_tasklets_pending()) {
+        if (linux_compatibility_interrupts_pending() || linux_compatibility_rcu_callbacks_pending() ||
+            linux_compatibility_tasklets_pending()) {
             __set_current_state(TASK_RUNNING);
             continue;
         }

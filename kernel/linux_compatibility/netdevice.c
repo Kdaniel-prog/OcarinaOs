@@ -315,15 +315,6 @@ struct net_device *dev_get_by_index(struct net *net, int interface_index)
     return dev;
 }
 
-struct net_device *linux_compatibility_netdev_find(const char *name)
-{
-    struct net_device *dev;
-    for_each_netdev(&init_net, dev)
-        if (!strcmp(dev->name, name))
-            return dev;
-    return NULL;
-}
-
 void dev_addr_mod(struct net_device *dev, unsigned int offset, const void *address, size_t length)
 {
     memcpy((unsigned char *)dev->dev_addr + offset, address, length);

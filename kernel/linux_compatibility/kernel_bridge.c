@@ -15,6 +15,9 @@
 #define PAGE_BYTES            4096ULL
 #define DRIVER_THREAD_LIMIT   16
 #define DIAGNOSTIC_PORT       0x80   /* a write stalls the bus for about one microsecond */
+#define PCI_OFFSET_COMMAND_REGISTER   0x04
+#define PCI_COMMAND_INTX_DISABLE      0x0400
+#define LINUX_INTERRUPT_SLOTS         64   /* PCI_MAXIMUM_DEVICES in hal/bus/pci.c */
 
 typedef struct {
     thread_t     *thread;
@@ -157,6 +160,49 @@ void linux_compatibility_pci_write32(int index, uint8_t offset, uint32_t value) 
 
 void linux_compatibility_pci_write16(int index, uint8_t offset, uint16_t value) {
     pci_configuration_write16(pci_device_at(index), offset, value);
+}
+
+typedef struct {
+    void                (*signal)(void *context);
+    void                 *context;
+    pci_interrupt_mode_t  mode;
+} linux_interrupt_t;
+
+static linux_interrupt_t linux_interrupts[LINUX_INTERRUPT_SLOTS];
+
+static void linux_interrupt_set_intx_disable(int index, int disabled) {
+    const pci_device_t *device = pci_device_at(index);
+    uint16_t command = pci_configuration_read16(device, PCI_OFFSET_COMMAND_REGISTER);
+    command = disabled ? (uint16_t)(command | PCI_COMMAND_INTX_DISABLE) : (uint16_t)(command & ~PCI_COMMAND_INTX_DISABLE);
+    pci_configuration_write16(device, PCI_OFFSET_COMMAND_REGISTER, command);
+}
+
+/* The Linux handler needs the kernel lock, so it runs later on the shim's event thread; a level-triggered INTx is quieted meanwhile. */
+static void linux_interrupt_dispatch(void *slot) {
+    linux_interrupt_t *interrupt = slot;
+    int index = (int)(interrupt - linux_interrupts);
+    if (interrupt->mode == PCI_INTERRUPT_LEGACY) linux_interrupt_set_intx_disable(index, 1);
+    interrupt->signal(interrupt->context);
+}
+
+/* Linux drivers here see INTx only (CONFIG_PCI_MSI=n), so MSI-X, which needs driver programming, is never chosen. */
+int linux_compatibility_pci_interrupt_attach(int index, void (*signal)(void *context), void *context) {
+    if (index < 0 || index >= LINUX_INTERRUPT_SLOTS) return 0;
+    linux_interrupt_t *interrupt = &linux_interrupts[index];
+    interrupt->signal = signal;
+    interrupt->context = context;
+    interrupt->mode = pci_attach_interrupt_without_msix(pci_device_at(index), linux_interrupt_dispatch, interrupt);
+    return interrupt->mode != PCI_INTERRUPT_NONE;
+}
+
+void linux_compatibility_pci_interrupt_detach(int index) {
+    linux_interrupt_t *interrupt = &linux_interrupts[index];
+    pci_detach_interrupt(pci_device_at(index), linux_interrupt_dispatch, interrupt);
+    interrupt->mode = PCI_INTERRUPT_NONE;
+}
+
+void linux_compatibility_pci_interrupt_unmask(int index) {
+    if (linux_interrupts[index].mode == PCI_INTERRUPT_LEGACY) linux_interrupt_set_intx_disable(index, 0);
 }
 
 int linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pci_bar_t *bar) {
