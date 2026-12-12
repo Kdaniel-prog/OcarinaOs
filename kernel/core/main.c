@@ -43,6 +43,7 @@
 #include "storage/nvme.h"
 #include "storage/virtio_block.h"
 #include "audio/sound.h"
+#include "../../kernel/linux_compatibility/linux_compatibility.h"
 
 extern void linux_enter_userspace(uint64_t rip, uint64_t rsp, uint64_t rflags);
 
@@ -406,6 +407,8 @@ void kmain(void) {
     /* ── Wayland compositor server ───────────────────────────────────── */
     wayland_init();
     boot_splash_step(92, "Wayland compositor server...");
+
+    linux_compatibility_initialize();
 
     serial_puts("[OcarinaOs] All subsystems ready.\n");
     boot_splash_step(100, "Starting userspace...");

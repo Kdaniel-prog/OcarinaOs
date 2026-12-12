@@ -117,6 +117,24 @@ ASM_SRCS := kernel/sched/context_switch.asm \
             hal/cpu/smp_entry.asm \
             hal/cpu/syscall.asm
 
+# -- Linux driver compatibility layer (phase H7, see docs/drivers/linux-driver-compatibility.md) --
+
+LINUX_COMPATIBILITY_DIRECTORY := kernel/linux_compatibility
+LINUX_COMPATIBILITY_LIBRARY   := $(LINUX_COMPATIBILITY_DIRECTORY)/linux_compatibility.a
+LINUX_COMPATIBILITY_SHIM_OBJECTS := $(addprefix $(LINUX_COMPATIBILITY_DIRECTORY)/, \
+            memory.o string.o format.o printk.o scheduling.o timer.o interrupt.o workqueue.o \
+            idr.o device.o pci.o io.o dma.o firmware.o hw_random.o module.o)
+LINUX_COMPATIBILITY_OBJECTS := $(LINUX_COMPATIBILITY_SHIM_OBJECTS) $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge.o
+
+# Linux code needs GNU C and Linux's own code-generation flags.
+LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+           -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel \
+           -fno-strict-aliasing -fno-common -fno-delete-null-pointer-checks -fno-strict-overflow \
+           -fno-tree-loop-distribute-patterns -D__KERNEL__ -MMD -MP \
+           -I$(LINUX_COMPATIBILITY_DIRECTORY)/include \
+           -include linux/kconfig.h -include linux/compiler_types.h
+LINUX_COMPATIBILITY_CFLAGS := $(LINUX_COMPATIBILITY_BASE_CFLAGS) -Wall -Wextra
+
 C_OBJS   := $(C_SRCS:.c=.o)
 ASM_OBJS := $(ASM_SRCS:.asm=.o)
 OBJS     := $(C_OBJS) $(ASM_OBJS)
@@ -253,10 +271,21 @@ userspace/drm_test/drm_test.o: userspace/drm_test/drm_test.c kernel/drm/drm_uapi
 
 # ── Kernel ────────────────────────────────────────────────────────────────────
 
-$(KERNEL): $(OBJS) kernel/linker.ld
+$(KERNEL): $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY) kernel/linker.ld
 	@mkdir -p iso/kernel
-	$(LD) $(LDFLAGS) -o $@ $(OBJS)
+	$(LD) $(LDFLAGS) -o $@ $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY)
 	@echo "[LD] Kernel linked: $@"
+
+$(LINUX_COMPATIBILITY_LIBRARY): $(LINUX_COMPATIBILITY_OBJECTS)
+	rm -f $@
+	x86_64-linux-gnu-ar rcs $@ $^
+	@echo "[AR] $@"
+
+$(LINUX_COMPATIBILITY_SHIM_OBJECTS): $(LINUX_COMPATIBILITY_DIRECTORY)/%.o: $(LINUX_COMPATIBILITY_DIRECTORY)/%.c
+	$(CC) $(LINUX_COMPATIBILITY_CFLAGS) -c $< -o $@
+	@echo "[CC] $<"
+
+-include $(LINUX_COMPATIBILITY_SHIM_OBJECTS:.o=.d)
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -271,6 +300,17 @@ $(KERNEL): $(OBJS) kernel/linker.ld
 # glibc libraries to bundle (copied from WSL2 host at ISO build time)
 GLIBC_SRC := /lib/x86_64-linux-gnu
 GLIBC_LIBS := ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 libz.so.1
+
+# iso_create <directory>,<image>: bootable BIOS + UEFI ISO from a staged directory tree.
+define iso_create
+	xorriso -as mkisofs \
+		-b boot/limine/limine-bios-cd.bin \
+		-no-emul-boot -boot-load-size 4 -boot-info-table \
+		--efi-boot boot/limine/limine-uefi-cd.bin \
+		-efi-boot-part --efi-boot-image --protective-msdos-label \
+		$(1) -o $(2)
+	$(LIMINE_DIR)/limine bios-install $(2)
+endef
 
 iso: $(KERNEL) userspace
 	@mkdir -p iso/boot/limine iso/userspace iso/lib/x86_64-linux-gnu
@@ -294,13 +334,7 @@ iso: $(KERNEL) userspace
 	cp $(LIMINE_DIR)/limine-bios.sys    iso/boot/limine/
 	cp $(LIMINE_DIR)/limine-bios-cd.bin iso/boot/limine/
 	cp $(LIMINE_DIR)/limine-uefi-cd.bin iso/boot/limine/
-	xorriso -as mkisofs \
-		-b boot/limine/limine-bios-cd.bin \
-		-no-emul-boot -boot-load-size 4 -boot-info-table \
-		--efi-boot boot/limine/limine-uefi-cd.bin \
-		-efi-boot-part --efi-boot-image --protective-msdos-label \
-		iso -o $(ISO)
-	$(LIMINE_DIR)/limine bios-install $(ISO)
+	$(call iso_create,iso,$(ISO))
 	@echo "[ISO] $(ISO) ready."
 
 # ── Disk image ────────────────────────────────────────────────────────────────
@@ -361,6 +395,8 @@ run-uefi-3d: iso $(DISK_IMG)
 		-no-reboot \
 		-no-shutdown
 
+include $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
+
 # Smoke tests: clean build + BIOS boot + UEFI boot (see docs/testing.md).
 test:
 	bash tools/test/smoke_test.sh
@@ -371,4 +407,6 @@ clean:
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
 	      $(TERM_OBJS) $(TERM_ELF) \
-	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF)
+	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) \
+	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_LIBRARY)
+	rm -rf $(LINUX_UPSTREAM_OUTPUT)
