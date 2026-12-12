@@ -1,34 +1,34 @@
 // Builds the parts every mockup screen shares (wallpaper, desktop icons, taskbar, Start menu) and shows the hash route.
 
 const APPLICATIONS = {
-  files: { name: "Files", icon: "folder" },
-  browser: { name: "Browser", icon: "internet-web-browser" },
-  terminal: { name: "Terminal", icon: "utilities-terminal" },
-  store: { name: "Store", icon: "system-installer" },
-  games: { name: "Games", icon: "input-gaming" },
-  settings: { name: "Settings", icon: "applications-system" },
-  mail: { name: "Mail", icon: "internet-mail" },
-  photos: { name: "Photos", icon: "image-x-generic" },
-  music: { name: "Music", icon: "audio-x-generic" },
-  video: { name: "Video", icon: "video-x-generic" },
-  notes: { name: "Notes", icon: "accessories-text-editor" },
-  calculator: { name: "Calculator", icon: "accessories-calculator" },
-  calendar: { name: "Calendar", icon: "office-calendar" },
-  "task-manager": { name: "Task Manager", icon: "utilities-system-monitor" },
-  help: { name: "Help", icon: "help-browser" },
-  camera: { name: "Camera", icon: "camera-photo" },
-  chat: { name: "Chat", icon: "internet-group-chat" },
-  weather: { name: "Weather", icon: "weather-few-clouds" },
-  steam: { name: "Steam", icon: "applications-games" },
+  files: { name: "Files", icon: "ic_fluent_document_folder_24_color" },
+  browser: { name: "Browser", icon: "ic_fluent_globe_24_color" },
+  terminal: { name: "Terminal", icon: "ic_fluent_window_console_20_regular" },
+  store: { name: "Store", icon: "ic_fluent_building_store_24_color" },
+  games: { name: "Games", icon: "ic_fluent_trophy_48_color" },
+  settings: { name: "Settings", icon: "ic_fluent_settings_48_color" },
+  mail: { name: "Mail", icon: "ic_fluent_mail_48_color" },
+  photos: { name: "Photos", icon: "ic_fluent_image_48_color" },
+  music: { name: "Music", icon: "ic_fluent_headphones_48_color" },
+  video: { name: "Video", icon: "ic_fluent_video_48_color" },
+  notes: { name: "Notes", icon: "ic_fluent_notebook_32_color" },
+  calculator: { name: "Calculator", icon: "ic_fluent_calculator_24_regular" },
+  calendar: { name: "Calendar", icon: "ic_fluent_calendar_48_color" },
+  "task-manager": { name: "Task Manager", icon: "ic_fluent_data_area_32_color" },
+  "text-editor": { name: "Text Editor", icon: "ic_fluent_document_edit_24_color" },
+  camera: { name: "Camera", icon: "ic_fluent_camera_24_color" },
+  maps: { name: "Maps", icon: "ic_fluent_location_ripple_24_color" },
+  weather: { name: "Weather", icon: "ic_fluent_weather_sunny_low_48_color" },
+  steam: { name: "Steam", icon: "ic_fluent_game_chat_20_color" },
 };
 const TASKBAR_PINNED = ["files", "browser", "terminal", "store", "games", "settings"];
 const START_PINNED = ["browser", "files", "terminal", "store", "games", "settings", "mail", "photos", "music",
-  "video", "notes", "calculator", "calendar", "task-manager", "help", "camera", "chat", "weather"];
+  "video", "notes", "calculator", "calendar", "task-manager", "text-editor", "camera", "maps", "weather"];
 const START_RECOMMENDED = [
-  { icon: "application-x-executable", name: "setup.exe", detail: "Recently added" },
-  { icon: "text-x-generic", name: "Roadmap.md", detail: "11:58" },
-  { icon: "face-smile-big", name: "supertux2", detail: "Yesterday 21:40" },
-  { icon: "image-x-generic", name: "wallpaper-aurora.png", detail: "Dec 9" },
+  { icon: "ic_fluent_arrow_square_down_32_color", name: "setup.exe", detail: "Recently added" },
+  { icon: "ic_fluent_document_text_48_color", name: "Roadmap.md", detail: "11:58" },
+  { icon: "ic_fluent_puzzle_piece_48_color", name: "supertux2", detail: "Yesterday 21:40" },
+  { icon: "ic_fluent_image_48_color", name: "wallpaper-aurora.png", detail: "Dec 9" },
 ];
 const WALLPAPER_WAVES = `
   <svg viewBox="0 0 1920 1080" preserveAspectRatio="none">
@@ -55,7 +55,7 @@ function listFromAttribute(element, attribute) {
 }
 
 function buildTaskbarSearch(focused) {
-  return `<div class="taskbar-search${focused ? " focused" : ""}">${iconImage("system-search")}${focused ? "steam" : "Search"}</div>`;
+  return `<div class="taskbar-search${focused ? " focused" : ""}">${iconImage("ic_fluent_search_20_regular")}${focused ? "steam" : "Search"}</div>`;
 }
 
 function buildTaskbarButton(applicationId, taskbar) {
@@ -74,15 +74,15 @@ function buildTaskbar(taskbar) {
     <div class="taskbar-apps">
       <div class="${startClass}"><span class="ocarina-logo"></span></div>
       ${buildTaskbarSearch(taskbar.dataset.searchFocused !== undefined)}
-      <div class="taskbar-button">${iconImage("preferences-system-windows")}</div>
+      <div class="taskbar-button">${iconImage("ic_fluent_window_multiple_24_regular")}</div>
       ${applications.map((applicationId) => buildTaskbarButton(applicationId, taskbar)).join("")}
     </div>
     <div class="tray">
-      <div class="tray-group tray-chevron">⌃</div>
+      <div class="tray-group tray-chevron">${iconImage("ic_fluent_chevron_up_16_regular")}</div>
       <div class="tray-group keyboard-layout">HU</div>
-      <div class="tray-group hover">${iconImage("network-wired")}${iconImage("audio-volume-high")}</div>
+      <div class="tray-group hover">${iconImage("ic_fluent_network_adapter_16_regular")}${iconImage("ic_fluent_speaker_2_20_regular")}</div>
       <div class="clock">14:32<br>12/12/2026</div>
-      <div class="tray-group">${iconImage("dialog-information")}</div>
+      <div class="tray-group">${iconImage("ic_fluent_alert_24_color")}</div>
     </div>`;
 }
 
@@ -94,26 +94,26 @@ function buildStartMenu(startMenu) {
   const recommended = START_RECOMMENDED.map((item) =>
     `<div class="recommended-item">${iconImage(item.icon)}<div><b>${item.name}</b><small>${item.detail}</small></div></div>`).join("");
   startMenu.innerHTML = `
-    <div class="start-search">${iconImage("system-search")}Search for apps, settings, and documents</div>
+    <div class="start-search">${iconImage("ic_fluent_search_20_regular")}Search for apps, settings, and documents</div>
     <div class="start-section">
-      <div class="start-section-header"><b>Pinned</b><span class="pill-button">All apps ›</span></div>
+      <div class="start-section-header"><b>Pinned</b><span class="pill-button">All apps${iconImage("ic_fluent_chevron_right_16_regular")}</span></div>
       <div class="app-grid">${tiles}</div>
     </div>
     <div class="start-section">
-      <div class="start-section-header"><b>Recommended</b><span class="pill-button">More ›</span></div>
+      <div class="start-section-header"><b>Recommended</b><span class="pill-button">More${iconImage("ic_fluent_chevron_right_16_regular")}</span></div>
       <div class="recommended">${recommended}</div>
     </div>
     <div class="start-footer">
       <div class="avatar">U</div>Ocarina User
-      <div class="power">${iconImage("system-shutdown")}</div>
+      <div class="power">${iconImage("ic_fluent_power_24_regular")}</div>
     </div>`;
 }
 
 function buildDesktopIcons(desktopIcons) {
   desktopIcons.innerHTML = `
-    <div class="desktop-icon">${iconImage("computer")}This PC</div>
-    <div class="desktop-icon">${iconImage("user-trash")}Trash</div>
-    <div class="desktop-icon">${folderWithEmblem("input-gaming")}Games</div>`;
+    <div class="desktop-icon">${iconImage("ic_fluent_laptop_48_color")}This PC</div>
+    <div class="desktop-icon">${iconImage("ic_fluent_bin_recycle_24_regular")}Trash</div>
+    <div class="desktop-icon">${folderWithEmblem("ic_fluent_trophy_48_color")}Games</div>`;
 }
 
 function showRoute() {
