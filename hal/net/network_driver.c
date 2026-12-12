@@ -15,6 +15,7 @@
 void network_drivers_probe_all(void) {
     virtio_net_probe();
     e1000_probe();
+    e1000e_probe();
     rtl8139_probe();
 }
 

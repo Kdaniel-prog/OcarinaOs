@@ -7,7 +7,6 @@
 #define E1000_STATUS         0x0008
 #define E1000_EECD           0x0010
 #define E1000_CTRL_EXT       0x0018
-#define E1000_MDIC           0x0020
 #define E1000_ICR            0x00C0
 #define E1000_IMC            0x00D8
 #define E1000_RCTL           0x0100
