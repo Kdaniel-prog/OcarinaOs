@@ -7,7 +7,7 @@
 void devfs_init(vnode_t *dev_dir);
 
 /* ── Input event push API (Phase M1b/M1c) ───────────────────────── *
- * Called from IRQ handlers (kbd_irq_c, mouse_irq_c) to feed
+ * Called from the PS/2 keyboard and mouse IRQ handlers to feed
  * evdev-style events into /dev/input/event0 and event1.
  * type: EV_SYN=0, EV_KEY=1, EV_REL=2
  * code: key scancode or REL_X/REL_Y axis

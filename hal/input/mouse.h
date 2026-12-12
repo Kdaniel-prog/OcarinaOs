@@ -3,17 +3,8 @@
 
 /* PS/2 mouse driver (IRQ12, scancode set 1, 3-byte packets). */
 
-/*
- * mouse_init  — configure PS/2 controller, install IDT gate, set initial
- *               cursor position, draw SW cursor.  Does NOT unmask IRQ12 yet
- *               so the caller can set up the HW cursor before any IRQ fires.
- * mouse_irq_enable — unmask IRQ12 on master+slave PIC.  Call this AFTER
- *               virtio_gpu_cursor_init() + gfx_set_hw_cursor(1) so the first
- *               IRQ12 packet already uses the HW cursor path in gfx_cursor_move.
- */
-void    mouse_init(void);
-void    mouse_irq_enable(void);      /* unmask IRQ12 — call after HW cursor ready */
-void    mouse_irq_c(void);           /* called from irq12_handler (irq.asm)       */
+void    mouse_initialize(void);      /* configure the PS/2 aux port and install the IRQ12 handler, still masked */
+void    mouse_irq_enable(void);      /* route IRQ12 through the IOAPIC once the cursor path is ready */
 
 int32_t mouse_get_x(void);
 int32_t mouse_get_y(void);

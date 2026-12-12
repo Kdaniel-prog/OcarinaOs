@@ -37,6 +37,9 @@ C_SRCS  := kernel/core/main.c \
             hal/platform/firmware.c \
             hal/platform/limine_requests.c \
             hal/platform/acpi.c \
+            hal/platform/io_apic.c \
+            hal/platform/system_timer.c \
+            hal/cpu/local_apic.c \
             hal/cpu/idt.c \
             hal/platform/pit.c \
             hal/cpu/gdt.c \

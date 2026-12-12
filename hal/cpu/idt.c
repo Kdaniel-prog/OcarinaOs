@@ -1,10 +1,14 @@
 #include "idt.h"
+#include "local_apic.h"
+#include "spinlock.h"
 #include "platform/serial.h"
 #include <stdint.h>
 #include <stddef.h>
 
 #define IDT_ENTRIES 256
 #define KERNEL_CS   0x08
+#define IDT_FIRST_DEVICE_VECTOR      32
+#define IDT_GATE_INTERRUPT_KERNEL    0x8E
 
 typedef struct __attribute__((packed)) {
     uint16_t offset_low;
@@ -24,11 +28,13 @@ typedef struct __attribute__((packed)) {
 static idt_entry_t idt[IDT_ENTRIES];
 static idtr_t      idtr;
 
-static irq_handler_t handlers[IDT_ENTRIES];
+typedef struct {
+    interrupt_handler_t handler;
+    void *context;
+} interrupt_registration_t;
 
-static inline void outb(uint16_t port, uint8_t val) {
-    __asm__ volatile ("outb %0, %1" :: "a"(val), "Nd"(port));
-}
+static interrupt_registration_t interrupt_registrations[IDT_ENTRIES];
+static spinlock_t interrupt_registration_lock = SPINLOCK_INITIALIZER;
 
 // ── Exception names ───────────────────────────────────────────────────────────
 
@@ -100,19 +106,46 @@ void exception_handler(uint64_t vec, uint64_t err, uint64_t rip, uint64_t cs) {
 
 // ── Gate setup ────────────────────────────────────────────────────────────────
 
-void idt_set_gate(uint8_t vector, void *handler, uint8_t type_attr) {
-    uint64_t addr = (uint64_t)handler;
-    idt[vector].offset_low  = (uint16_t)(addr & 0xFFFF);
+static void idt_set_gate(uint8_t vector, const void *handler) {
+    uint64_t address = (uint64_t)handler;
+    idt[vector].offset_low  = (uint16_t)(address & 0xFFFF);
     idt[vector].selector    = KERNEL_CS;
     idt[vector].ist         = 0;
-    idt[vector].type_attr   = type_attr;
-    idt[vector].offset_mid  = (uint16_t)((addr >> 16) & 0xFFFF);
-    idt[vector].offset_high = (uint32_t)((addr >> 32) & 0xFFFFFFFF);
+    idt[vector].type_attr   = IDT_GATE_INTERRUPT_KERNEL;
+    idt[vector].offset_mid  = (uint16_t)((address >> 16) & 0xFFFF);
+    idt[vector].offset_high = (uint32_t)((address >> 32) & 0xFFFFFFFF);
     idt[vector].reserved    = 0;
 }
 
-void idt_register_handler(uint8_t vector, irq_handler_t handler) {
-    handlers[vector] = handler;
+// ── Device interrupt registration and dispatch ───────────────────────────────
+
+void idt_register_handler(uint8_t vector, interrupt_handler_t handler, void *context) {
+    uint64_t flags = spinlock_acquire_save(&interrupt_registration_lock);
+    interrupt_registrations[vector].context = context;
+    interrupt_registrations[vector].handler = handler;
+    spinlock_release_restore(&interrupt_registration_lock, flags);
+}
+
+int idt_allocate_vector(interrupt_handler_t handler, void *context) {
+    int allocated_vector = -1;
+    uint64_t flags = spinlock_acquire_save(&interrupt_registration_lock);
+    for (int vector = IDT_VECTOR_DYNAMIC_FIRST; vector <= IDT_VECTOR_DYNAMIC_LAST; vector++) {
+        if (interrupt_registrations[vector].handler) continue;
+        interrupt_registrations[vector].context = context;
+        interrupt_registrations[vector].handler = handler;
+        allocated_vector = vector;
+        break;
+    }
+    spinlock_release_restore(&interrupt_registration_lock, flags);
+    return allocated_vector;
+}
+
+/* Called from interrupt_common in irq.asm for vectors 32-255. */
+void interrupt_dispatch(uint64_t vector) {
+    if (vector == IDT_VECTOR_SPURIOUS) return;
+    interrupt_registration_t *registration = &interrupt_registrations[vector];
+    if (registration->handler) registration->handler(registration->context);
+    local_apic_end_of_interrupt();
 }
 
 // ── Init ──────────────────────────────────────────────────────────────────────
@@ -145,29 +178,21 @@ static void *isr_stubs[32] = {
     isr_stub_28, isr_stub_29, isr_stub_30, isr_stub_31,
 };
 
-void idt_init(void) {
-    // Remap PIC: IRQ0-7 → vectors 32-39, IRQ8-15 → 40-47
-    outb(0x20, 0x11); outb(0xA0, 0x11);
-    outb(0x21, 0x20); outb(0xA1, 0x28);
-    outb(0x21, 0x04); outb(0xA1, 0x02);
-    outb(0x21, 0x01); outb(0xA1, 0x01);
-    outb(0x21, 0xFE);   // mask all IRQs except IRQ0
-    outb(0xA1, 0xFF);
+extern const uint64_t interrupt_stub_table[IDT_ENTRIES - IDT_FIRST_DEVICE_VECTOR];
 
-    // CPU exceptions 0-31: NASM stubs (no __attribute__((interrupt)))
-    for (int i = 0; i < 32; i++) {
-        idt_set_gate((uint8_t)i, isr_stubs[i], 0x8E);
-        handlers[i] = NULL;
-    }
-    // IRQ vectors 32-255: use isr_stub_0 as fallback (prints and halts)
-    for (int i = 32; i < IDT_ENTRIES; i++) {
-        idt_set_gate((uint8_t)i, isr_stub_0, 0x8E);
-        handlers[i] = NULL;
-    }
+void idt_load(void) {
+    __asm__ volatile ("lidt %0" :: "m"(idtr));
+}
+
+void idt_initialize(void) {
+    for (int vector = 0; vector < IDT_FIRST_DEVICE_VECTOR; vector++)
+        idt_set_gate((uint8_t)vector, isr_stubs[vector]);
+    for (int vector = IDT_FIRST_DEVICE_VECTOR; vector < IDT_ENTRIES; vector++)
+        idt_set_gate((uint8_t)vector, (const void *)interrupt_stub_table[vector - IDT_FIRST_DEVICE_VECTOR]);
 
     idtr.limit = sizeof(idt) - 1;
     idtr.base  = (uint64_t)&idt;
-    __asm__ volatile ("lidt %0" :: "m"(idtr));
+    idt_load();
 
-    serial_puts("[IDT] Initialized, PIC remapped.\n");
+    serial_puts("[IDT] Initialized.\n");
 }

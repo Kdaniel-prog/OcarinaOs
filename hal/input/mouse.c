@@ -2,9 +2,13 @@
 #include "display/gfx.h"
 #include "display/fb.h"
 #include "cpu/idt.h"
+#include "platform/io_apic.h"
 #include "platform/serial.h"
 #include "vfs/devfs.h"
 #include <stdint.h>
+#include <stddef.h>
+
+#define MOUSE_IRQ 12
 
 static inline uint8_t inb(uint16_t port) {
     uint8_t v;
@@ -65,7 +69,8 @@ static void (*move_handler)(int x, int y, uint8_t buttons) = (void*)0;
 static void (*click_cb)(int x, int y, uint8_t buttons) = (void*)0;
 static void (*move_cb )(int x, int y, uint8_t buttons) = (void*)0;
 
-void mouse_irq_c(void) {
+static void mouse_interrupt_handler(void *context) {
+    (void)context;
     uint8_t data = inb(0x60);
 
     irq_count++;
@@ -141,9 +146,7 @@ void mouse_set_move_cb(void (*fn)(int x, int y, uint8_t buttons)) {
 }
 
 /* ── Initialisation ──────────────────────────────────────────────────────── */
-void mouse_init(void) {
-    extern void irq12_handler(void);
-
+void mouse_initialize(void) {
     ps2_flush();
 
     /* Enable auxiliary (mouse) port */
@@ -170,15 +173,8 @@ void mouse_init(void) {
     ack = mouse_read();
     if (ack != 0xFA) serial_puts("[Mouse] Enable: bad ACK\n");
 
-    /* Install IDT gate for vector 44 (IRQ12) */
-    idt_set_gate(44, irq12_handler, 0x8E);
-
-    /*
-     * Do NOT unmask IRQ12 here.  Leave it masked on both PICs until
-     * mouse_irq_enable() is called — after virtio_gpu_cursor_init() and
-     * gfx_set_hw_cursor(1) — so the very first IRQ12 packet already uses
-     * the HW cursor path in gfx_cursor_move() and never flickers SW cursor.
-     */
+    /* IRQ12 stays masked until mouse_irq_enable(), once the cursor path is ready. */
+    idt_register_handler(IDT_VECTOR_LEGACY_IRQ_BASE + MOUSE_IRQ, mouse_interrupt_handler, NULL);
 
     abs_x = (int32_t)fb_get_width()  / 2;
     abs_y = (int32_t)fb_get_height() / 2;
@@ -187,15 +183,7 @@ void mouse_init(void) {
     serial_puts("[Mouse] PS/2 mouse initialized.\n");
 }
 
-/*
- * mouse_irq_enable — unmask IRQ12 on master + slave PIC.
- *
- * Call this AFTER virtio_gpu_cursor_init() and gfx_set_hw_cursor(1) in
- * main.c so that gfx_cursor_move() is already in HW mode when the first
- * mouse packet arrives.
- */
 void mouse_irq_enable(void) {
-    outb(0x21, inb(0x21) & ~0x04);   /* unmask IRQ2  on master PIC */
-    outb(0xA1, inb(0xA1) & ~0x10);   /* unmask IRQ12 on slave  PIC */
+    io_apic_route_legacy_irq(MOUSE_IRQ, IDT_VECTOR_LEGACY_IRQ_BASE + MOUSE_IRQ);
     serial_puts("[Mouse] IRQ12 unmasked.\n");
 }

@@ -12,13 +12,15 @@
 #include "kbd.h"
 #include "kbd_layout.h"
 #include "cpu/idt.h"
+#include "platform/io_apic.h"
 #include "platform/serial.h"
 #include "platform/firmware.h"
 #include "vfs/devfs.h"
 #include <stdint.h>
+#include <stddef.h>
 
 #define KBD_DATA  0x60
-#define PIC_MASK  0x21
+#define KEYBOARD_IRQ 1
 
 /* ── F2 global callback ──────────────────────────────────────────────────── */
 void (*kbd_f2_callback)(void) = (void*)0;
@@ -43,9 +45,6 @@ static inline uint8_t inb(uint16_t port) {
     __asm__ volatile ("inb %1, %0" : "=a"(v) : "Nd"(port));
     return v;
 }
-static inline void outb(uint16_t port, uint8_t v) {
-    __asm__ volatile ("outb %0, %1" :: "a"(v), "Nd"(port));
-}
 
 static void kbd_push(uint8_t c) {
     uint8_t next = (kbd_tail + 1) % KBD_BUF;
@@ -55,8 +54,9 @@ static void kbd_push(uint8_t c) {
     }
 }
 
-/* ── IRQ1 handler (called from hal/irq.asm) ─────────────────────────────── */
-void kbd_irq_c(void) {
+/* ── IRQ1 handler ─────────────────────────────────────────────────────── */
+static void keyboard_interrupt_handler(void *context) {
+    (void)context;
     uint8_t sc = inb(KBD_DATA);
 
     /* ── Extended key prefix ── */
@@ -167,11 +167,9 @@ int kbd_getc(void) {
     return c;
 }
 
-void kbd_init(void) {
-    extern void irq1_handler(void);
-    idt_set_gate(33, irq1_handler, 0x8E);
-    uint8_t mask = inb(PIC_MASK);
-    outb(PIC_MASK, mask & ~0x02);
+void keyboard_initialize(void) {
+    idt_register_handler(IDT_VECTOR_LEGACY_IRQ_BASE + KEYBOARD_IRQ, keyboard_interrupt_handler, NULL);
+    io_apic_route_legacy_irq(KEYBOARD_IRQ, IDT_VECTOR_LEGACY_IRQ_BASE + KEYBOARD_IRQ);
     serial_puts("[KBD] PS/2 keyboard initialized (layout: ");
     serial_puts(kbd_active_layout->name);
     serial_puts(").\n");

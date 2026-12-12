@@ -8,7 +8,9 @@
 #include "platform/limine_requests.h"
 #include "platform/acpi.h"
 #include "cpu/idt.h"
-#include "platform/pit.h"
+#include "cpu/local_apic.h"
+#include "platform/io_apic.h"
+#include "platform/system_timer.h"
 #include "cpu/gdt.h"
 #include "input/kbd.h"
 #include "input/mouse.h"
@@ -35,9 +37,6 @@
 #include "../../kernel/net/core/net.h"
 #include "../../hal/net/e1000.h"
 
-volatile uint64_t tick_count = 0;
-
-extern void irq0_handler(void);
 extern void linux_enter_userspace(uint64_t rip, uint64_t rsp, uint64_t rflags);
 
 static void serial_hex64(uint64_t val) {
@@ -252,9 +251,7 @@ void kmain(void) {
     pmm_init(limine_memmap_request.response, limine_hhdm_request.response->offset);
     vmm_init(limine_hhdm_request.response->offset);
     gdt_init();
-    idt_init();
-    idt_set_gate(32, irq0_handler, 0x8E);
-    pit_init(100);
+    idt_initialize();
 
     /* ── Enable SSE/SSE2 for userspace (CR4.OSFXSR + CR4.OSXMMEXCPT) ── */
     __asm__ volatile(
@@ -265,7 +262,13 @@ void kmain(void) {
         ::: "rax"
     );
     heap_init();
-    acpi_initialize();
+
+    /* ── Interrupt controllers and system tick (ACPI MADT → LAPIC + IOAPIC) ── */
+    if (!acpi_initialize())
+        { serial_puts("[ACPI] FATAL: no MADT, interrupts cannot be routed\n"); for (;;) __asm__("hlt"); }
+    local_apic_initialize_bootstrap(acpi_platform()->local_apic_physical_address);
+    io_apic_initialize();
+    system_timer_initialize();
 
     /* ── Framebuffer — use whatever QEMU/Limine negotiated ─────────── */
     if (limine_fb_request.response &&
@@ -283,10 +286,10 @@ void kmain(void) {
     virtio_gpu_init();   /* no-op if no virtio-gpu device */
     boot_splash_step(10, "Detecting graphics adapter...");
 
-    kbd_init();
+    keyboard_initialize();
     boot_splash_step(16, "Keyboard controller...");
 
-    mouse_init();
+    mouse_initialize();
     mouse_irq_enable();
     boot_splash_step(22, "Mouse controller...");
 
