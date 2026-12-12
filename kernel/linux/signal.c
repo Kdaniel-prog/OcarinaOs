@@ -286,9 +286,9 @@ static int linux_exception_hook(trap_frame_t *frame) {
     if (frame->vector == EXCEPTION_PAGE_FAULT) {
         uint64_t address;
         __asm__ volatile ("mov %%cr2, %0" : "=r"(address));
-        if (address >= USER_SPACE_END) return 0;
+        if (address >= USER_SPACE_END && !TRAP_FRAME_USER_MODE(frame)) return 0;
         linux_process_t *process = thread->process;
-        int result = process->address_space
+        int result = process->address_space && address < USER_SPACE_END
             ? address_space_handle_fault(process->address_space, address,
                                          (frame->error_code & PAGE_FAULT_WRITE) != 0,
                                          (frame->error_code & PAGE_FAULT_INSTRUCTION) != 0)

@@ -67,6 +67,31 @@ grows with demand (up to free RAM) and costs nothing it does not use. Slab pages
   for path lookup) and `/dev/shm` objects: they are allocated per object. The Windows handle table is still one
   global array (moves to per-process tables with SEC-4).
 
+## User memory: copy-on-write and the page cache
+
+User address spaces live in `kernel/linux/address_space.c`; pages are mapped on the first fault (demand paging). Two
+software bits in each PTE say what the mapping owns: `PTE_OWNED_PAGE` (the PTE holds one PMM reference, dropped on
+unmap) and `PTE_COPY_ON_WRITE` (the page is shared read-only; a write gets a private copy).
+
+- **fork** shares every private page: one more reference, both PTEs read-only + copy-on-write, one TLB flush. A
+  write fault copies the page, unless the faulting space holds the only reference, then the PTE just becomes writable.
+  The leak-test boot (3 × 200 stress rounds) dropped from about 127 s to 47 s.
+- **Private file mappings** map a page that lies wholly inside the file data straight from `vnode_ops.read_page`,
+  read-only and copy-on-write: boot modules (glibc in `/lib`, no reference needed, they live forever), ramfs pages, or
+  the page cache for ext4 and FAT. So each library page exists once however many processes map it. The partial last
+  page of a segment (file data followed by zeroed `.bss`) is still a private copy.
+- **Page cache** (`kernel/vfs/page_cache.c`): a 1024-bucket hash of (vnode, page index) → page, plus an LRU list.
+  `page_cache_read_page` returns the page with a reference for the mapping; a miss reads the page with `vfs_read`
+  outside the lock. `vfs_write` and `vfs_truncate` drop the cached pages they change (mappings keep their old copy, as
+  `MAP_PRIVATE` allows). Disk vnodes are never freed (ext2 and FAT keep them cached), so a vnode pointer is a stable key.
+- **Reclaim.** A cached page whose reference count is 1 is used by no mapping. `page_allocate_reclaiming` (every user
+  page allocation) frees up to 32 such pages, oldest first, when free RAM drops under 1/64 of RAM (at least 1 MiB) or
+  an allocation fails. `MemAvailable` = free + cached pages, `Cached` = page-cache pages.
+
+Not done yet (backlog S6): writable `MAP_SHARED` of ext4/FAT files through the cache with writeback on
+`msync`/`munmap`/`fsync`, `read`/`write` through the cache, a metadata buffer cache, readahead, two-list LRU or
+CLOCK-Pro, and a writeback thread.
+
 ## Accounting
 
 Every page and every heap allocation is charged to a **subsystem tag** (`memory_tag_t`): kernel, memory, scheduler,
@@ -81,7 +106,7 @@ free decrements the right counter.
 The counters are visible in three places:
 
 - `/proc/meminfo`, Linux format (`Key:` padded to 16 columns, value right-aligned in 8, then ` kB`). `MemTotal` is
-  the usable RAM the PMM manages, `MemFree` the free pages, `MemAvailable` the free pages plus reclaimable caches.
+  the usable RAM the PMM manages, `MemFree` the free pages, `MemAvailable` the free pages plus the page cache.
   `Slab`/`SUnreclaim` report the pages the heap holds (used or free slots). Tools such as `free` and glibc's `sysinfo` users read it.
 - `/proc/memory_tags` (OcarinaOs only): one line per tag with its pages and heap bytes, then a `total` line.
 - The serial log: `kmain` prints `[MEM] free … kB of … kB, heap … bytes in use` and one `[MEM]` line per tag after
