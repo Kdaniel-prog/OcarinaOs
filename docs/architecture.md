@@ -59,6 +59,15 @@ POSIX/Linux calls. Valve's Proton = Wine + DXVK (D3D9/10/11 → Vulkan) + VKD3D-
 OcarinaOs ships the same stack as a system component. Double-clicking an `.exe` starts it in a per-app Wine prefix.
 Once Steam for Linux runs, Steam brings its own Proton for Steam games automatically.
 
+**ReactOS (checked 2026-12-12):** its user-mode DLLs are almost all Wine code, so it does not run Windows programs
+better than Wine. What it does give us:
+- its own `ntdll`, `kernel32`, `user32`, `gdi32` and NT kernel. These are GPL-2.0, the same as our kernel, so they are
+  a legal reference, and a code source with credit, for the small native NT personality (`kernel/windows/`);
+- its API tests (`modules/rostests`), which document undocumented NT behaviour.
+
+It does not change the plan: Windows apps go through the Game Layer, and Windows kernel drivers are not a goal
+(Linux drivers come through the shim).
+
 ### Networking
 NIC drivers (`hal/net/`) register with the network interface layer (`kernel/net/core/network_interface`); the stack
 (ARP, IPv4, DHCP, TCP, `AF_INET` stream sockets) sends and receives only through it and binds to the first interface

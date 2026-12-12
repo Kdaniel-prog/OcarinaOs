@@ -27,7 +27,7 @@ Load the **`clean-code` skill** before writing or reviewing code, and run its fi
 8. **Look it up before solving it the hard way.** When a problem is hard (a hardware quirk, an ABI detail, a build error),
    search the web first (Stack Overflow, mailing lists, Linux/Mesa/Wine sources and bug trackers). Someone has usually hit it.
 9. **UI (owner, 2026-12-12):** it must look like the mockups in `docs/design/`. Never draw icons yourself: use ready-made
-   CC0 icon sets. Make it friendly for older users: large text and icons by default, and text read aloud.
+   icon sets with a CC0 or MIT licence (Fluent UI System Icons first). Make it friendly for older users: large text and icons by default, and text read aloud.
    See [docs/ui-design.md](docs/ui-design.md).
 10. **Credits:** every third-party component (code, fonts, icons, voices, binaries) gets a row in [CREDITS.md](CREDITS.md)
     with author, license and any required attribution. Keep it current.
