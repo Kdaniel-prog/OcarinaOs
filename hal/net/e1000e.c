@@ -91,6 +91,7 @@ static int e1000e_reset(e1000_device_t *device, int chipset_integrated) {
 static void e1000e_attach(const pci_device_t *pci_device, int chipset_integrated) {
     e1000_device_t *device = kmalloc(sizeof(e1000_device_t));
     if (!device) { network_driver_report_failure("e1000e", "out of memory"); return; }
+    device->pci_device = pci_device;
     device->registers = network_map_registers(pci_device);
     if (!device->registers) { network_driver_report_failure("e1000e", "no register BAR"); kfree(device); return; }
     pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);

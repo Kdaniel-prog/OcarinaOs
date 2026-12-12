@@ -13,6 +13,7 @@
 /userspace/setup/setup
 /userspace/terminal/terminal
 /userspace/drm_test/drm_test
+/userspace/alsa_test/alsa_test
 
 # Logs
 *.log

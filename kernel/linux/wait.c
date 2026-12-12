@@ -1,6 +1,7 @@
 #include "wait.h"
 #include "task.h"
 #include "../../kernel/sched/sched.h"
+#include "../../kernel/core/kernel_services.h"
 #include "platform/system_timer.h"
 #include <stddef.h>
 
@@ -59,4 +60,7 @@ void linux_wait_queue_wake_all(linux_wait_queue_t *queue) {
 }
 
 int linux_io_wait(uint64_t deadline_tick) { return linux_wait_queue_sleep(&io_queue, deadline_tick); }
-void linux_io_notify(void)                { linux_wait_queue_wake_all(&io_queue); }
+void linux_io_notify(void) {
+    linux_wait_queue_wake_all(&io_queue);
+    kernel_services_request(KERNEL_SERVICE_WAYLAND);   // the in-kernel Wayland server reads Unix sockets
+}

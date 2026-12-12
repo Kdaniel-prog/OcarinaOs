@@ -23,6 +23,8 @@ struct block_device {
 
 /* Copies the description into the registry, then reads sector 0 as a boot self-test. Returns NULL when full. */
 block_device_t *block_device_register(const block_device_t *description);
+/* Hot-unplug: waits for the transfer in flight, then frees the slot; later I/O through old pointers fails. */
+void block_device_unregister(block_device_t *device);
 block_device_t *block_device_find(const char *name);
 
 /* Writes prefix plus the first free letter ("sda", "sdb", ...) into name. */

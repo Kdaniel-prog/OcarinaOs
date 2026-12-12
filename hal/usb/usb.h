@@ -8,6 +8,8 @@
 #define USB_DESCRIPTOR_CONFIGURATION   2
 #define USB_DESCRIPTOR_INTERFACE       4
 #define USB_DESCRIPTOR_ENDPOINT        5
+#define USB_DESCRIPTOR_HID             0x21
+#define USB_DESCRIPTOR_HID_REPORT      0x22
 
 #define USB_REQUEST_GET_STATUS         0
 #define USB_REQUEST_CLEAR_FEATURE      1
@@ -84,6 +86,7 @@ typedef struct {
     usb_interface_descriptor_t descriptor;
     uint8_t endpoint_count;
     usb_endpoint_descriptor_t endpoints[USB_MAXIMUM_INTERFACE_ENDPOINTS];
+    uint16_t hid_report_descriptor_length;     /* from the HID class descriptor, 0 if none */
 } usb_interface_t;
 
 struct usb_class_driver;
@@ -113,8 +116,8 @@ typedef struct usb_class_driver {
     void  (*poll)(void);                /* deferred work outside transfer callbacks, may be NULL */
 } usb_class_driver_t;
 
-/* Called from kernel_services_thread: first call starts the controllers, later calls handle events and hotplug. */
-void usb_poll(void);
+/* Starts the USB thread: controller start, enumeration, hotplug and class-driver deferred work, all interrupt driven. */
+void usb_initialize(void);
 
 usb_device_t *usb_device_attach(xhci_controller_t *controller, usb_device_t *parent, uint8_t port, uint8_t speed);
 void usb_device_detach(usb_device_t *device);

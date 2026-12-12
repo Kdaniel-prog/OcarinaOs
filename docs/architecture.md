@@ -59,13 +59,22 @@ POSIX/Linux calls. Valve's Proton = Wine + DXVK (D3D9/10/11 → Vulkan) + VKD3D-
 OcarinaOs ships the same stack as a system component. Double-clicking an `.exe` starts it in a per-app Wine prefix.
 Once Steam for Linux runs, Steam brings its own Proton for Steam games automatically.
 
+**ReactOS (checked 2026-12-12):** its user-mode DLLs are almost all Wine code, so it does not run Windows programs
+better than Wine. What it does give us:
+- its own `ntdll`, `kernel32`, `user32`, `gdi32` and NT kernel. These are GPL-2.0, the same as our kernel, so they are
+  a legal reference, and a code source with credit, for the small native NT personality (`kernel/windows/`);
+- its API tests (`modules/rostests`), which document undocumented NT behaviour.
+
+It does not change the plan: Windows apps go through the Game Layer, and Windows kernel drivers are not a goal
+(Linux drivers come through the shim).
+
 ### Networking
 NIC drivers (`hal/net/`) register with the network interface layer (`kernel/net/core/network_interface`); the stack
 (ARP, IPv4, DHCP, TCP, `AF_INET` stream sockets) sends and receives only through it and binds to the first interface
 with link up. Details and the driver list: [drivers/network.md](drivers/network.md).
-Polling runs in `kernel_services_thread` (`kernel/core/main.c`), a normal kernel thread that sleeps 10 ms between rounds. It used to run in the idle
-context and starved whenever a userspace client was busy. Phase H1 added MSI interrupts and wait queues
-([drivers/platform.md](drivers/platform.md)). Phase H4 moves the network polling onto them.
+NIC interrupts wake the network thread (`kernel/net/core/net.c`), which sleeps until the next interrupt or stack
+timer; socket waiters are woken through the kernel services thread (`kernel/core/kernel_services.c`), which only runs
+when an interrupt handler asks for it ([drivers/platform.md](drivers/platform.md#kernel-services-thread-kernelcorekernel_servicesc)).
 Still needed: per-interface IPv4 configuration + routing table, UDP sockets (for a userspace DNS resolver),
 non-blocking sockets + `epoll`, `setsockopt`/`getsockopt`, IPv6, `/sys/class/net` + `SIOCGIF*` for the shell.
 Then a network indicator and Wi-Fi/Ethernet settings in the shell.

@@ -1,11 +1,28 @@
 # Ocarina UI design system
 
 A Windows 11-style layout (centered taskbar, Start menu, rounded windows, translucent surfaces) with our **own** visual
-identity. We don't copy Microsoft brand assets: no Windows logo, no Segoe UI font, no Windows wallpapers or icons.
-We use openly licensed fonts and icons instead.
+identity. We don't copy Microsoft brand assets: no Windows logo, no Segoe UI font, no Windows wallpapers and no icons taken from Windows itself.
+We use openly licensed fonts and icons instead (the MIT-licensed Fluent UI System Icons are allowed: they are an open-source release, not Windows brand assets).
 
 **The UI must look like these mockups** (layout, colours, spacing, icon style): [desktop](design/desktop-mockup.png) · [Start menu + quick settings](design/start-menu-mockup.png).
-Source: [design/desktop-mockup.html](design/desktop-mockup.html). Render it with headless Chrome at 1920x1080; add `#start` to the URL for the Start menu view.
+Screens drawn at the default "Large" text size (125%): [Task Manager processes](design/task-manager-mockup.png) · [Task Manager performance](design/task-manager-performance-mockup.png) ·
+[Settings → Taskbar](design/settings-taskbar-mockup.png) · [left-aligned taskbar + Start](design/desktop-left-taskbar-mockup.png) · [Settings → Accessibility](design/settings-accessibility-mockup.png) ·
+[Settings → Display](design/settings-display-mockup.png) · [Settings → Installed apps](design/settings-apps-mockup.png) · [Settings → Privacy & permissions](design/settings-privacy-mockup.png) · [search flyout](design/search-flyout-mockup.png).
+
+Sources live in [design/](design/): [mockups.css](design/mockups.css) holds the design tokens and components (the only copy),
+[shell.js](design/shell.js) builds the wallpaper, desktop icons, taskbar and Start menu every screen shares, and each HTML file
+picks a view with a hash route:
+
+| File | Routes → PNG |
+|------|--------------|
+| `desktop-mockup.html` (Standard size) | `#desktop` → `desktop-mockup.png`, `#start` → `start-menu-mockup.png` |
+| `desktop-large-mockup.html` | `#left-start` → `desktop-left-taskbar-mockup.png`, `#search` → `search-flyout-mockup.png` |
+| `task-manager-mockup.html` | `#processes` → `task-manager-mockup.png`, `#performance` → `task-manager-performance-mockup.png` |
+| `settings-mockup.html` | `#taskbar`, `#accessibility`, `#display`, `#apps`, `#privacy` → `settings-<route>-mockup.png` |
+
+Render with headless Chrome at `--window-size=1920,1080` and `--virtual-time-budget=4000` (so Inter loads), with a profile
+in `.tmp/`. Large screens put `class="text-size-large"` on `<html>`: CSS `zoom: 1.25` on a 1536×864 logical page, which is
+exactly what the OS does at 125%.
 The toolkit is written in Rust (`tiny-skia` for 2D drawing, `fontdue` for glyph rasterizing).
 
 ## Logo
@@ -19,7 +36,7 @@ splash and the setup wizard. In phase U1, crop it to the square tile and export 
 |-------|--------|---------|
 | UI font | Inter (body), Inter Display (titles) | SIL OFL |
 | Monospace font | JetBrains Mono | SIL OFL |
-| Icons | Ready-made **CC0** sets only, never drawn by us: [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons) (Fluent style, freedesktop names) first, [Tango](https://en.wikipedia.org/wiki/Tango_Desktop_Project) (public domain from 0.8.90) as fallback. Keep the source URL and licence of every icon in `assets/icons/SOURCES.md` | CC0 / public domain |
+| Icons | Ready-made sets only, never drawn by us (owner, 2026-12-12: CC0 or MIT). First choice [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT, thousands of icons, regular/filled/color variants: the look of the reference mockup); [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons) and [Tango](https://en.wikipedia.org/wiki/Tango_Desktop_Project) only for gaps. Ship the MIT licence text with the icons; list every icon file with its source in a `SOURCES.md` next to it | MIT / CC0 / public domain |
 | Wallpapers | our own, generated/drawn for OcarinaOs | ours |
 | Text-to-speech voice | [Piper](https://github.com/OHF-Voice/piper1-gpl), medium Hungarian voices `hu_HU-imre-medium` (no attribution), `hu_HU-anna-medium` and `hu_HU-berta-medium` (credit Hi-Fi TTS, CC BY 4.0), all on Piper's commercial-use list; bundle only the retrained copies (MODEL_CARD names rdh or hifi_tts_92, not lessac) and ship each MODEL_CARD | GPL-3.0 engine (a separate userspace program; ship its source), voices CC0 / CC BY 4.0 |
 
@@ -42,14 +59,16 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
 ## Shell components
 | Component | Behaviour |
 |-----------|-----------|
-| Taskbar | 48 px high, acrylic. Start, search, pinned and running apps centered (left alignment optional). Running indicator is a pill under the icon. System tray right: network, volume, battery, clock/date, notifications |
+| Taskbar | 48 px high, acrylic. Start, search, pinned and running apps centered. Running indicator is a pill under the icon, optional count badge on the icon. System tray right: keyboard layout, network, volume, battery, clock/date, notifications. Settings → Personalization → Taskbar (live preview at the top): **alignment Left / Center**, search **box / icon only / hidden**, size **Standard / Large / Extra large** (follows the text size), auto-hide, which pinned apps and tray icons show, badges, show on all displays |
+| Left alignment | Start, search, task view and apps start at the left edge (Windows 11 behaviour). The Start menu then opens from the bottom-left corner instead of the centre; the tray stays right |
+| Search flyout | Opens above the taskbar search box: query field, filter chips (All, Apps, Documents, Settings, Folders, Web), top result with a preview pane and actions (Open, pin, file location, app permissions, uninstall), then apps, files, settings and web results. Results show the Runs as pill |
 | Start menu | Search box, pinned app grid (6 columns), "Recommended" recent files, user avatar + power button |
 | File Explorer | Tabs, address bar with breadcrumbs, navigation pane (Home, Desktop, Documents, Downloads, drives), icon/details views, right-click context menu |
 | Window chrome | Title bar with app icon + title, minimize/maximize/close (close turns red on hover). Snap layouts on hovering maximize. Drag to an edge to snap |
 | Quick settings | Wi-Fi, Bluetooth, airplane mode, do not disturb, night light, app permissions; brightness + volume sliders; network status line |
 | Notifications | Toasts bottom-right, notification center with calendar |
-| Settings | Left navigation (System, Network, Personalization, Apps, Accounts, Privacy, Update), cards on the right |
-| Task Manager | Processes tagged Linux / Windows / Native, with CPU, memory, disk and network graphs |
+| Settings | Left navigation (user card, search, Home, System, Bluetooth & devices, Network & internet, Personalization, Apps, Accounts, Time & language, Gaming, Accessibility, Privacy & permissions, Update), breadcrumb title and cards on the right, two card columns when the page is wide. Pages drawn so far: **Taskbar**; **Accessibility** (text and icon size with preview, read aloud with hotkey, Hungarian voices Anna / Berta / Imre and English voices, speed, read selected text, test voice; high contrast, reduce motion, keep notifications, keyboard hints, magnifier); **Display** (monitor arrangement, Identify, Duplicate / Extend / only 1 / only 2, scale, resolution, refresh rate, orientation, brightness, night light, HDR); **Apps → Installed apps** (search, filter All / Windows / Linux / Native, sort, list with publisher, date, size, Runs as pill and a `…` menu with Modify / Uninstall; Default apps and Startup under Apps); **Privacy & permissions** (one table of every app × camera, microphone, files, screen recording, location, network, recent activity, malware protection) |
+| Task Manager | Navigation: Processes, Performance, Startup apps, Users, Services, Settings. Processes: search in the title bar, Run new task / End task / Efficiency mode, columns Name, Runs as (Linux / Windows / Native pill), CPU, Memory, Disk, Network, GPU with totals and a heat tint, groups Apps and Background processes. Performance: device list with live graphs (CPU, memory, each disk, network, GPU) and per-core CPU graphs |
 
 ## Rendering rules
 - Every surface is drawn by the compositor or by client apps in userspace. Nothing is drawn in the kernel.

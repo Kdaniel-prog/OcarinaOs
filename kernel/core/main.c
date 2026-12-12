@@ -36,6 +36,7 @@
 #include "../../kernel/macos/macho_loader.h"
 #include "../../kernel/macos/mach_syscall.h"
 #include "../../kernel/boot/boot_flow.h"
+#include "kernel_services.h"
 #include "../../kernel/wayland/wayland.h"
 #include "../../kernel/net/core/net.h"
 #include "net/network_driver.h"
@@ -43,7 +44,7 @@
 #include "storage/ahci.h"
 #include "storage/nvme.h"
 #include "storage/virtio_block.h"
-#include "audio/sound.h"
+#include "audio/sound_card.h"
 #include "../../kernel/linux_compatibility/linux_compatibility.h"
 
 static void serial_hex64(uint64_t val) {
@@ -146,22 +147,6 @@ static void post_splash_launch(void) {
     linux_start("/boot/setup");
 }
 
-/* Network, USB and Wayland polling once per tick (10 ms) until those drivers are interrupt-driven (see docs/architecture.md). */
-static void kernel_services_thread(void) {
-    for (;;) {
-        net_tick();
-        usb_poll();
-        wayland_tick();
-        sched_block_current(system_timer_nanoseconds() + SYSTEM_TIMER_NANOSECONDS_PER_TICK);
-    }
-}
-
-static void kernel_thread_start(void (*entry)(void)) {
-    process_t *process = process_create(PERSONALITY_KERNEL);
-    if (!process) return;
-    thread_t *thread = thread_create(process, entry);
-    if (thread) sched_add_thread(thread);
-}
 
 /* ── Kernel entry point ─────────────────────────────────────────────────── */
 void kmain(void) {
@@ -292,7 +277,7 @@ void kmain(void) {
     mach_syscall_init();
     boot_splash_step(76, "macOS Mach-O personality...");
 
-    /* Storage and audio drivers poll for completion until MSI exists (see docs/drivers/storage.md). */
+    /* Storage and audio drivers sleep on their completion interrupts (see docs/drivers/storage.md). */
     ata_initialize();
     ahci_initialize();
     nvme_initialize();
@@ -330,12 +315,15 @@ void kmain(void) {
     if ((m = get_module(2))) macos_exec(m->address, (size_t)m->size);
     /* drm_test: DRM/KMS + virgl smoke test (see docs/drivers/graphics.md) */
     linux_start("/boot/drm_test");
+    /* alsa_test: /dev/snd mixer, PCM playback and timer smoke test (see docs/drivers/audio.md) */
+    linux_start("/boot/alsa_test");
     /* 3, 4: compositor and setup start after the splash; 5: terminal is started on demand. */
     boot_flow_set_post_splash(post_splash_launch);
 
     /* ── Boot splash thread ─────────────────────────────────────────── */
     kernel_thread_start(boot_flow_run);
-    kernel_thread_start(kernel_services_thread);
+    kernel_services_start();
+    usb_initialize();
 
     sched_idle();
 }

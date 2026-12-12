@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #define SYSTEM_TIMER_NANOSECONDS_PER_TICK 10000000ULL   /* tick_count unit: 10 ms */
+#define SYSTEM_TIMER_TICKS_PER_SECOND     (1000000000ULL / SYSTEM_TIMER_NANOSECONDS_PER_TICK)
 
 /* Monotonic time in SYSTEM_TIMER_NANOSECONDS_PER_TICK units, kept for code that waits on ticks; see docs/scheduler.md. */
 extern volatile uint64_t tick_count;

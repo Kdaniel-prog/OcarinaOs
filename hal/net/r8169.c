@@ -1,5 +1,6 @@
-/* hal/net/r8169.c — Realtek RTL8111/8168 and RTL8125 (Linux r8169 register layout), polled; untested (see docs/drivers/network.md). */
+/* hal/net/r8169.c — Realtek RTL8111/8168 and RTL8125 (Linux r8169 register layout), interrupt driven; untested (see docs/drivers/network.md). */
 #include "network_driver.h"
+#include "../../kernel/net/core/net.h"
 #include "network_interface.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
@@ -57,6 +58,8 @@
 #define R8169_DESCRIPTOR_COUNT        32
 #define R8169_DESCRIPTOR_AREA_SIZE    4096
 #define R8169_RESET_TIMEOUT_MICROSECONDS 10000
+#define R8169_MEMORY_SIZE             (R8169_DESCRIPTOR_AREA_SIZE + 2 * R8169_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE)
+#define R8169_INTERRUPTS_ENABLED      0x0073u   /* receive OK and error, no receive descriptor, link change, FIFO overflow */
 
 typedef struct __attribute__((packed)) {
     uint32_t options1;
@@ -65,8 +68,10 @@ typedef struct __attribute__((packed)) {
 } r8169_descriptor_t;
 
 typedef struct {
+    const pci_device_t *pci_device;
     volatile uint8_t *registers;
     int               is_8125;
+    dma_buffer_t      memory;
     volatile r8169_descriptor_t *receive_descriptors;
     volatile r8169_descriptor_t *transmit_descriptors;
     uint8_t          *receive_buffers;
@@ -141,6 +146,24 @@ static void r8169_disable_interrupts(r8169_device_t *device) {
     }
 }
 
+static uint32_t r8169_read_interrupt_status(r8169_device_t *device) {
+    return device->is_8125 ? mmio_read32(device->registers, R8125_INTERRUPT_STATUS) : mmio_read16(device->registers, R8168_INTERRUPT_STATUS);
+}
+
+static void r8169_interrupt(void *context) {
+    r8169_device_t *device = context;
+    uint32_t causes = r8169_read_interrupt_status(device);
+    if (!causes || causes == 0xFFFFu || causes == 0xFFFFFFFFu) return;
+    if (device->is_8125) mmio_write32(device->registers, R8125_INTERRUPT_STATUS, causes);
+    else mmio_write16(device->registers, R8168_INTERRUPT_STATUS, (uint16_t)causes);
+    network_request_service();
+}
+
+static void r8169_enable_interrupts(r8169_device_t *device) {
+    if (device->is_8125) mmio_write32(device->registers, R8125_INTERRUPT_MASK, R8169_INTERRUPTS_ENABLED);
+    else mmio_write16(device->registers, R8168_INTERRUPT_MASK, (uint16_t)R8169_INTERRUPTS_ENABLED);
+}
+
 static int r8169_reset(r8169_device_t *device) {
     r8169_disable_interrupts(device);
     mmio_write8(device->registers, R8169_COMMAND, R8169_COMMAND_RESET);
@@ -159,7 +182,8 @@ static void r8169_write_ring_address(r8169_device_t *device, uint32_t offset, ui
 static int r8169_setup_rings(r8169_device_t *device) {
     uint32_t buffers_size = R8169_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
     dma_buffer_t memory;
-    if (!network_dma_allocate(R8169_DESCRIPTOR_AREA_SIZE + 2 * buffers_size, NETWORK_DMA_BELOW_4_GIGABYTES, &memory)) return 0;
+    if (!network_dma_allocate(R8169_MEMORY_SIZE, NETWORK_DMA_BELOW_4_GIGABYTES, &memory)) return 0;
+    device->memory = memory;
     uint32_t transmit_descriptors_offset = R8169_DESCRIPTOR_AREA_SIZE / 2;
     device->receive_descriptors = (volatile r8169_descriptor_t *)memory.virtual_address;
     device->transmit_descriptors = (volatile r8169_descriptor_t *)((uint8_t *)memory.virtual_address + transmit_descriptors_offset);
@@ -194,6 +218,7 @@ static void r8169_attach(const pci_device_t *pci_device, int is_8125) {
     const char *driver_name = is_8125 ? "r8125" : "r8168";
     r8169_device_t *device = kmalloc(sizeof(r8169_device_t));
     if (!device) { network_driver_report_failure(driver_name, "out of memory"); return; }
+    device->pci_device = pci_device;
     device->is_8125 = is_8125;
     device->registers = network_map_registers(pci_device);
     if (!device->registers) { network_driver_report_failure(driver_name, "no register BAR"); kfree(device); return; }
@@ -210,7 +235,17 @@ static void r8169_attach(const pci_device_t *pci_device, int is_8125) {
     uint8_t mac_address[MAC_ADDRESS_LENGTH];
     for (int byte_index = 0; byte_index < MAC_ADDRESS_LENGTH; byte_index++)
         mac_address[byte_index] = mmio_read8(device->registers, (uint32_t)(R8169_MAC_ADDRESS0 + byte_index));
-    network_interface_register(driver_name, mac_address, &r8169_operations, device);
+    int interrupt_driven = pci_attach_interrupt(pci_device, r8169_interrupt, device) != PCI_INTERRUPT_NONE;
+    if (interrupt_driven) r8169_enable_interrupts(device);
+    network_interface_t *interface = network_interface_register(driver_name, mac_address, &r8169_operations, device);
+    if (!interface) {
+        r8169_reset(device);
+        pci_detach_interrupt(pci_device, r8169_interrupt, device);
+        network_dma_free(&device->memory, R8169_MEMORY_SIZE);
+        kfree(device);
+        return;
+    }
+    interface->interrupt_driven = interrupt_driven;
 }
 
 static void r8168_attach(const pci_device_t *pci_device) { r8169_attach(pci_device, 0); }
