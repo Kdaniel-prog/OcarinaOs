@@ -87,6 +87,14 @@ expect_no_crash "$hardware_log"                                 "no CPU exceptio
 # --- storage + HD Audio checks ---
 # --- Ethernet checks ---
 
+echo "== 7. Linux driver compatibility"
+if [ -f third_party/linux/source/.fetched ]; then
+    bash tools/test/linux_compatibility_test.sh | tee "$work_directory/linux_compatibility.log"
+    failures=$((failures + $(grep -c '^  FAIL' "$work_directory/linux_compatibility.log")))
+else
+    echo "  SKIP Linux driver compatibility (run make linux-compatibility-fetch first)"
+fi
+
 echo
 if [ "$failures" -eq 0 ]; then echo "ALL TESTS PASSED"; else echo "$failures TEST(S) FAILED"; fi
 exit $((failures > 0))
