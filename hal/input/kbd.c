@@ -16,6 +16,7 @@
 #include "platform/serial.h"
 #include "platform/firmware.h"
 #include "vfs/devfs.h"
+#include "../../kernel/sched/sched.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -39,6 +40,7 @@ static volatile uint8_t g_key_state[128] = {0};
 static volatile uint8_t kbd_buf[KBD_BUF];
 static volatile uint8_t kbd_head = 0;
 static volatile uint8_t kbd_tail = 0;
+static wait_queue_t keyboard_wait_queue = WAIT_QUEUE_INITIALIZER;
 
 static inline uint8_t inb(uint16_t port) {
     uint8_t v;
@@ -46,11 +48,12 @@ static inline uint8_t inb(uint16_t port) {
     return v;
 }
 
-static void kbd_push(uint8_t c) {
+static void kbd_push(uint8_t character) {
     uint8_t next = (kbd_tail + 1) % KBD_BUF;
     if (next != kbd_head) {
-        kbd_buf[kbd_tail] = c;
+        kbd_buf[kbd_tail] = character;
         kbd_tail = next;
+        wait_queue_wake_all(&keyboard_wait_queue);
     }
 }
 
@@ -160,11 +163,16 @@ int kbd_poll(void) {
     return c;
 }
 
+static int keyboard_buffer_has_data(void *context) {
+    (void)context;
+    return kbd_head != kbd_tail;
+}
+
 int kbd_getc(void) {
-    int c;
-    while ((c = kbd_poll()) == -1)
-        __asm__ volatile ("hlt");
-    return c;
+    int character;
+    while ((character = kbd_poll()) == -1)
+        wait_queue_wait(&keyboard_wait_queue, keyboard_buffer_has_data, NULL);
+    return character;
 }
 
 void keyboard_initialize(void) {

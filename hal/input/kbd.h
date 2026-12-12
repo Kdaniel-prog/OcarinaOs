@@ -6,7 +6,7 @@
 
 void keyboard_initialize(void);   /* install the IRQ1 handler and route IRQ1 through the IOAPIC */
 int  kbd_poll(void);    /* returns char or -1 if buffer empty (non-blocking) */
-int  kbd_getc(void);    /* blocks (hlt) until a key is available             */
+int  kbd_getc(void);    /* sleeps on a wait queue until a key is available   */
 
 /* Modifier state */
 int kbd_ctrl_held (void);

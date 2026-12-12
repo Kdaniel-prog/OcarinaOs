@@ -3,8 +3,10 @@
 
 void sched_init(void);
 void sched_add_thread(thread_t *t);
-void sched_tick(void);          // called from PIT IRQ handler
 void sched_yield(void);         // voluntary switch
+void sched_idle(void);          // kmain ends here: run ready threads, hlt when there are none
+/* New threads start in thread_entry_trampoline, which calls entry with interrupts enabled. */
+void sched_prepare_thread_context(thread_t *thread, uint8_t *stack_top, void (*entry)(void));
 thread_t *sched_current(void);  // currently running thread
 thread_t *sched_run_queue_head(void); // head of circular run queue (for ps)
 
@@ -12,3 +14,14 @@ thread_t *sched_run_queue_head(void); // head of circular run queue (for ps)
 extern void context_switch(thread_ctx_t *old_ctx,
                             thread_ctx_t *new_ctx,
                             uint64_t      new_cr3);
+
+// Wait queues: block until condition(context) is true; drivers wake waiters from interrupt handlers.
+typedef struct {
+    thread_t *head;
+} wait_queue_t;
+
+#define WAIT_QUEUE_INITIALIZER { NULL }
+
+/* condition runs with the scheduler lock held and interrupts off: keep it a cheap read. */
+void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context);
+void wait_queue_wake_all(wait_queue_t *queue);

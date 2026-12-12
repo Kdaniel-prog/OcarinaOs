@@ -405,9 +405,5 @@ void kmain(void) {
     kernel_thread_start(boot_flow_run);
     kernel_thread_start(kernel_services_thread);
 
-    __asm__ volatile ("sti");
-    for (;;) {
-        sched_yield();
-        __asm__ volatile ("hlt");
-    }
+    sched_idle();
 }

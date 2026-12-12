@@ -18,6 +18,7 @@ static inline uint64_t interrupts_save_and_disable(void) {
 
 static inline void interrupts_restore(uint64_t flags) {
     if (flags & RFLAGS_INTERRUPT_ENABLE) __asm__ volatile("sti" ::: "memory");
+    else __asm__ volatile("cli" ::: "memory");
 }
 
 static inline void spinlock_acquire(spinlock_t *lock) {
