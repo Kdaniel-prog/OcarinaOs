@@ -7,6 +7,7 @@
 #include "drm/drm.h"
 #include "mm/vmm.h"
 #include "mm/pmm.h"
+#include "core/kernel_services.h"
 #include <stdint.h>
 
 #define POLLIN  0x001
@@ -197,6 +198,7 @@ void devfs_kbd_push(uint16_t type, uint16_t code, int32_t value) {
     g_kbd_ring[g_kbd_tail].code      = code;
     g_kbd_ring[g_kbd_tail].value     = value;
     g_kbd_tail = next;
+    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY | KERNEL_SERVICE_WAYLAND);
 }
 
 void devfs_mouse_push(uint16_t type, uint16_t code, int32_t value) {
@@ -208,6 +210,7 @@ void devfs_mouse_push(uint16_t type, uint16_t code, int32_t value) {
     g_mouse_ring[g_mouse_tail].code      = code;
     g_mouse_ring[g_mouse_tail].value     = value;
     g_mouse_tail = next;
+    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY | KERNEL_SERVICE_WAYLAND);
 }
 
 static int64_t evdev_read(volatile input_event_t *ring,

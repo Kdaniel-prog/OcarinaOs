@@ -6,6 +6,8 @@
 #include "net/bluetooth.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
+#include "../../kernel/sched/process.h"
+#include "../../kernel/core/kernel_services.h"
 
 #define USB_MAXIMUM_DEVICES             32
 #define USB_ROUTE_PORT_LIMIT            15
@@ -25,7 +27,6 @@ static const usb_class_driver_t *const class_drivers[] = {
 #define CLASS_DRIVER_COUNT (sizeof(class_drivers) / sizeof(class_drivers[0]))
 
 static usb_device_t *devices[USB_MAXIMUM_DEVICES];
-static int controllers_started = 0;
 
 static const char *speed_name(uint8_t speed) {
     switch (speed) {
@@ -249,11 +250,7 @@ static void root_port_changed(xhci_controller_t *controller, uint8_t port) {
     usb_device_attach(controller, NULL, port, xhci_port_speed(controller, port));
 }
 
-void usb_poll(void) {
-    if (!controllers_started) {
-        controllers_started = 1;
-        xhci_initialize();
-    }
+static void usb_service(void) {
     xhci_process_all_events();
     for (int index = 0; index < xhci_controller_count(); index++) {
         xhci_controller_t *controller = xhci_controller_at(index);
@@ -262,4 +259,17 @@ void usb_poll(void) {
     }
     for (unsigned driver_index = 0; driver_index < CLASS_DRIVER_COUNT; driver_index++)
         if (class_drivers[driver_index]->poll) class_drivers[driver_index]->poll();
+}
+
+/* Enumeration waits for slow devices, so controller start and hotplug run on their own thread. */
+static void usb_thread(void) {
+    if (!xhci_initialize()) thread_exit();
+    for (;;) {
+        usb_service();
+        xhci_wait_for_work();
+    }
+}
+
+void usb_initialize(void) {
+    kernel_thread_start(usb_thread);
 }

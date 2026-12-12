@@ -264,7 +264,7 @@ static void bios_wait_countdown(int secs) {
             uint8_t sc=pf_inb(0x60);
             if (sc==0x3C||sc==0x53) firmware_enter_setup();
         }
-        sched_yield();
+        sched_sleep_until(tick_count + 1);
     }
 
     gfx_cursor_show();
@@ -291,5 +291,5 @@ void boot_flow_run(void) {
 
     if (g_post_splash_cb) g_post_splash_cb();
 
-    for (;;) sched_yield();
+    thread_exit();
 }

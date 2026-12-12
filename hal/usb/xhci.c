@@ -7,6 +7,7 @@
 #include "../../kernel/mm/dma.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/sched/sched.h"
+#include "platform/system_timer.h"
 #include <stddef.h>
 
 extern volatile uint64_t tick_count;
@@ -47,6 +48,9 @@ extern volatile uint64_t tick_count;
 #define XHCI_PORT_REGISTER_STRIDE    0x10
 #define XHCI_USBCMD_RUN              (1u << 0)
 #define XHCI_USBCMD_RESET            (1u << 1)
+#define XHCI_USBCMD_INTERRUPT_ENABLE (1u << 2)
+#define XHCI_USBSTS_EVENT_INTERRUPT  (1u << 3)
+#define XHCI_USBSTS_PORT_CHANGE      (1u << 4)
 #define XHCI_USBSTS_HALTED           (1u << 0)
 #define XHCI_USBSTS_NOT_READY        (1u << 11)
 
@@ -62,6 +66,11 @@ extern volatile uint64_t tick_count;
 
 /* Interrupter 0 (runtime registers). */
 #define XHCI_RUNTIME_INTERRUPTER0    0x20
+#define XHCI_INTERRUPTER_MANAGEMENT  0x00
+#define XHCI_INTERRUPTER_MODERATION  0x04
+#define XHCI_INTERRUPTER_PENDING     (1u << 0)
+#define XHCI_INTERRUPTER_ENABLE      (1u << 1)
+#define XHCI_MODERATION_ONE_MILLISECOND 4000u   /* 250 ns units: at most 1000 interrupts per second */
 #define XHCI_INTERRUPTER_TABLE_SIZE  0x08
 #define XHCI_INTERRUPTER_TABLE_BASE  0x10
 #define XHCI_INTERRUPTER_DEQUEUE     0x18
@@ -178,6 +187,7 @@ struct xhci_controller {
     uint8_t  command_completion_code;
     uint8_t  command_slot_id;
     int      processing_events;
+    pci_interrupt_mode_t interrupt_mode;
     uint32_t port_changes[8];
     xhci_slot_t *slots[XHCI_MAXIMUM_SLOTS + 1];
 };
@@ -190,6 +200,12 @@ typedef struct {
 
 static xhci_controller_t controllers[XHCI_MAXIMUM_CONTROLLERS];
 static int controllers_ready = 0;
+
+/* One queue for every waiter (USB thread, commands, synchronous transfers): event processing wakes them all. */
+static wait_queue_t event_wait_queue = WAIT_QUEUE_INITIALIZER;
+static volatile int interrupt_pending;     /* set by xhci_interrupt, cleared by whoever processes events next */
+static volatile int events_handled;        /* events were processed: the USB thread runs class-driver deferred work */
+static int polling_needed;                 /* a controller has no interrupt, so waiters re-check every tick */
 
 /* ── Small helpers ────────────────────────────────────────────────────────── */
 
@@ -220,15 +236,15 @@ void *xhci_dma_allocate(uint64_t page_count, uint64_t *physical_out) {
 }
 
 void xhci_sleep_ticks(uint64_t ticks) {
-    uint64_t start = tick_count;
-    while (tick_count - start < ticks) sched_yield();
+    sched_sleep_until(tick_count + ticks);
 }
 
+/* Controller state changes raise no event, so this re-checks once per tick. */
 static int wait_for_register(volatile uint8_t *base, uint32_t offset, uint32_t mask, uint32_t expected) {
     uint64_t start = tick_count;
     while ((register_read32(base, offset) & mask) != expected) {
         if (tick_count - start >= XHCI_TIMEOUT_RESET_TICKS) return -1;
-        sched_yield();
+        sched_sleep_until(tick_count + 1);
     }
     return 0;
 }
@@ -341,38 +357,76 @@ static void process_events(xhci_controller_t *controller) {
     if (processed) {
         uint64_t dequeue = controller->event_ring_physical + controller->event_dequeue_index * sizeof(xhci_trb_t);
         register_write64(controller->interrupter_registers, XHCI_INTERRUPTER_DEQUEUE, dequeue | XHCI_DEQUEUE_HANDLER_BUSY);
+        events_handled = 1;
+        wait_queue_wake_all(&event_wait_queue);
     }
     controller->processing_events = 0;
+}
+
+/* Acknowledges the interrupter and the controller status, then lets a waiter process the event ring. */
+static void xhci_interrupt(void *context) {
+    xhci_controller_t *controller = context;
+    uint32_t management = register_read32(controller->interrupter_registers, XHCI_INTERRUPTER_MANAGEMENT);
+    uint32_t status = register_read32(controller->operational_registers, XHCI_OPERATIONAL_USBSTS);
+    if (!(management & XHCI_INTERRUPTER_PENDING) && !(status & XHCI_USBSTS_EVENT_INTERRUPT)) return;
+    register_write32(controller->operational_registers, XHCI_OPERATIONAL_USBSTS,
+                     status & (XHCI_USBSTS_EVENT_INTERRUPT | XHCI_USBSTS_PORT_CHANGE));
+    register_write32(controller->interrupter_registers, XHCI_INTERRUPTER_MANAGEMENT, management);
+    interrupt_pending = 1;
+    wait_queue_wake_all(&event_wait_queue);
+}
+
+static uint64_t next_check_tick(uint64_t deadline) {
+    return polling_needed ? tick_count + 1 : deadline;
 }
 
 void xhci_process_all_events(void) {
     for (int index = 0; index < controllers_ready; index++) process_events(&controllers[index]);
 }
 
+static int flag_or_interrupt(void *context) {
+    return *(volatile int *)context || interrupt_pending;
+}
+
 int xhci_wait_for_flag(volatile int *flag, uint64_t timeout_ticks) {
-    uint64_t start = tick_count;
+    uint64_t deadline = tick_count + timeout_ticks;
     for (;;) {
+        interrupt_pending = 0;
         xhci_process_all_events();
         if (*flag) return 0;
-        if (tick_count - start >= timeout_ticks) return -1;
-        sched_yield();
+        if (tick_count >= deadline) return -1;
+        wait_queue_wait_timeout(&event_wait_queue, flag_or_interrupt, (void *)flag, next_check_tick(deadline));
     }
+}
+
+static int work_pending(void *context) {
+    (void)context;
+    return interrupt_pending || events_handled;
+}
+
+void xhci_wait_for_work(void) {
+    wait_queue_wait_timeout(&event_wait_queue, work_pending, NULL, next_check_tick(0));
+    interrupt_pending = 0;
+    events_handled = 0;
 }
 
 /* ── Commands ─────────────────────────────────────────────────────────────── */
 
+static int command_ring_free(void *context) {
+    return !((xhci_controller_t *)context)->command_busy;
+}
+
 static int command_execute(xhci_controller_t *controller, uint64_t parameter, uint32_t control, uint8_t *slot_id_out) {
-    uint64_t start = tick_count;
-    while (controller->command_busy) {
-        if (tick_count - start >= XHCI_TIMEOUT_COMMAND_TICKS) return -1;
-        sched_yield();
-    }
+    uint64_t deadline = tick_count + XHCI_TIMEOUT_COMMAND_TICKS;
+    while (controller->command_busy)
+        if (!wait_queue_wait_timeout(&event_wait_queue, command_ring_free, controller, deadline)) return -1;
     controller->command_busy = 1;
     controller->command_done = 0;
     ring_enqueue(&controller->command_ring, parameter, 0, control);
     controller->doorbells[0] = 0;
     int result = xhci_wait_for_flag(&controller->command_done, XHCI_TIMEOUT_COMMAND_TICKS);
     controller->command_busy = 0;
+    wait_queue_wake_all(&event_wait_queue);
     if (result != 0) {
         serial_puts("[xHCI] command timed out\n");
         return -1;
@@ -505,7 +559,16 @@ static int controller_start(xhci_controller_t *controller, const pci_device_t *d
     if (controller_reset(controller) != 0) { serial_puts("[xHCI] reset failed\n"); return -1; }
     if (rings_create(controller) != 0) { serial_puts("[xHCI] out of memory\n"); return -1; }
 
-    register_write32(controller->operational_registers, XHCI_OPERATIONAL_USBCMD, XHCI_USBCMD_RUN);
+    controller->interrupt_mode = pci_attach_interrupt(device, xhci_interrupt, controller);
+    uint32_t command = XHCI_USBCMD_RUN;
+    if (controller->interrupt_mode != PCI_INTERRUPT_NONE) {
+        register_write32(controller->interrupter_registers, XHCI_INTERRUPTER_MODERATION, XHCI_MODERATION_ONE_MILLISECOND);
+        register_write32(controller->interrupter_registers, XHCI_INTERRUPTER_MANAGEMENT, XHCI_INTERRUPTER_ENABLE | XHCI_INTERRUPTER_PENDING);
+        command |= XHCI_USBCMD_INTERRUPT_ENABLE;
+    } else {
+        polling_needed = 1;
+    }
+    register_write32(controller->operational_registers, XHCI_OPERATIONAL_USBCMD, command);
     if (wait_for_register(controller->operational_registers, XHCI_OPERATIONAL_USBSTS, XHCI_USBSTS_HALTED, 0) != 0) return -1;
     ports_power_on(controller);
 
@@ -567,7 +630,7 @@ int xhci_port_reset(xhci_controller_t *controller, uint8_t port) {
     uint64_t start = tick_count;
     while (!(register_read32(operational, port_register(port)) & XHCI_PORTSC_RESET_CHANGE)) {
         if (tick_count - start >= XHCI_TIMEOUT_PORT_RESET_TICKS) return -1;
-        sched_yield();
+        sched_sleep_until(tick_count + 1);
     }
     status = register_read32(operational, port_register(port));
     register_write32(operational, port_register(port), port_status_neutral(status) | XHCI_PORTSC_RESET_CHANGE);

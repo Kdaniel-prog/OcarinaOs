@@ -146,13 +146,6 @@ static void post_splash_launch(void) {
     linux_start("/boot/setup");
 }
 
-/* USB is still polled: its own thread until xHCI interrupts land (see docs/drivers/usb.md). */
-static void usb_thread(void) {
-    for (;;) {
-        usb_poll();
-        sched_sleep_until(tick_count + 1);
-    }
-}
 
 /* ── Kernel entry point ─────────────────────────────────────────────────── */
 void kmain(void) {
@@ -333,7 +326,7 @@ void kmain(void) {
     /* ── Boot splash thread ─────────────────────────────────────────── */
     kernel_thread_start(boot_flow_run);
     kernel_services_start();
-    kernel_thread_start(usb_thread);
+    usb_initialize();
 
     sched_idle();
 }
