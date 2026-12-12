@@ -1,7 +1,7 @@
 # Testing
 
 **Run `make test` at the end of every task.** A task is not done until it prints `ALL TESTS PASSED`.
-The script is `tools/test/smoke_test.sh`. It takes about 2 minutes and leaves no files behind (it uses `mktemp` + `trap`).
+The script is `tools/test/smoke_test.sh`. It takes about 3 minutes and leaves no files behind (it uses `mktemp` + `trap`).
 
 From Windows:
 ```bash
@@ -20,6 +20,7 @@ wsl.exe -e bash -c "cd /mnt/b/codes/OcarinaOs && make test"
 | | no `[EXCEPTION]` / `PANIC` | no CPU fault |
 | 3. UEFI boot (QEMU `q35`, OVMF, virtio-vga) | `[VGPU] VirtIO-GPU ready.`, compositor started, no exception | UEFI path + GPU driver |
 | 4. Hardware boot (QEMU `q35`, 4 CPUs, xHCI + USB keyboard/mouse, NVMe, AHCI, virtio-blk, virtio-net, RTL8139, e1000e, Intel HDA) | boots, no exception, plus one line per driver | each driver finds and initializes its device. Every test disk starts with `OCARINA-TEST-DISK-<nvme\|sata\|virtio>`, so storage drivers can prove a real sector read |
+| 5. 3D graphics | step 3 log: DRM nodes, `drm_test` KMS scanout + page-flip event. Extra boot on `virtio-vga-gl` (`-display sdl,gl=on`, `SDL_VIDEODRIVER=offscreen`): `[VGPU] virgl 3D enabled`, `[DRM] 3D context 1 created`, fenced execbuffer + 3D transfer | DRM/KMS ABI and virgl commands ([drivers/graphics.md](drivers/graphics.md)). Prints `SKIP` (not a failure) when the host QEMU has no OpenGL |
 
 ## Rules
 - Keep the suite **small**. Add a check only when a new subsystem reaches "works". Use one `expect_line` per milestone.

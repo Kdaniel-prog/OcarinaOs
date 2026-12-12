@@ -89,13 +89,6 @@ void gfx_cursor_refresh(void); /* after compositor blit: resave bg + redraw */
 int gfx_cursor_get_x(void);
 int gfx_cursor_get_y(void);
 
-/*
- * gfx_set_hw_cursor — notify gfx.c that the VirtIO-GPU hardware cursor is
- * active.  When set, gfx_cursor_move() delegates to virtio_gpu_cursor_move()
- * instead of doing software erase/draw.
- */
-void gfx_set_hw_cursor(int active);
-
 /* gfx_cursor_set_shape — switch cursor shape immediately.
  * 0 = default arrow,  1 = text I-beam.
  * Safe to call every frame; no-op if shape is unchanged. */

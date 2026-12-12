@@ -27,12 +27,14 @@ typedef struct vnode_ops {
     int64_t (*write)(struct vnode *vn, const void *buf, uint64_t off, uint64_t len);
     /* lookup: find child named 'name' under directory vn, fill *out */
     int     (*lookup)(struct vnode *vn, const char *name, struct vnode **out);
-    /* mmap_phys: return physical base address and size for MAP_SHARED mmap.
+    /* mmap_phys: physical address behind file offset `offset` and the bytes mappable from there (MAP_SHARED).
      * Returns 0 if the device does not support memory-mapping. */
-    uint64_t (*mmap_phys)(struct vnode *vn, uint64_t *size_out);
+    uint64_t (*mmap_phys)(struct vnode *vn, uint64_t offset, uint64_t *size_out);
     /* poll: return bitmask of ready events (POLLIN=0x001, POLLOUT=0x004).
      * Returns 0 if no requested events are currently ready. */
     int      (*poll)(struct vnode *vn, int events);
+    /* Device-specific ioctl; returns a Linux result (negative errno on failure). */
+    int64_t  (*ioctl)(struct vnode *vn, uint64_t request, uint64_t argument);
 } vnode_ops_t;
 
 /* Abstract file-system node */

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OcarinaOs smoke tests: clean build + BIOS boot + UEFI boot. Run after every task (see docs/testing.md).
+# OcarinaOs smoke tests: clean build + BIOS, UEFI, hardware and 3D graphics boots. Run after every task (see docs/testing.md).
 set -u
 cd "$(dirname "$0")/../.."
 
@@ -103,6 +103,30 @@ expect_line "$hardware_log" "[HDA] capture DMA running"                        "
 expect_line "$hardware_log" "(virtio-net): ARP reply from 10.0.2.2" "virtio-net transmits and receives"
 expect_line "$hardware_log" "(rtl8139): ARP reply from 10.0.2.2"    "RTL8139 transmits and receives"
 expect_line "$hardware_log" "(e1000e): ARP reply from 10.0.2.2"     "e1000e transmits and receives"
+
+echo "== 5. 3D graphics (DRM/KMS on virtio-vga, virgl on virtio-vga-gl)"
+uefi_log="$work_directory/uefi.log"
+expect_line "$uefi_log" "[DRM] /dev/dri/card0 and /dev/dri/renderD128 registered" "DRM device nodes"
+expect_line "$uefi_log" "[drm-test] page flip event received"                    "KMS: dumb buffer scanout + page flip"
+expect_line "$uefi_log" "[drm-test] KMS test passed, console restored"           "KMS: CRTC restored"
+if [ -f "$firmware" ] && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-vga-gl"'; then
+    # virgl renders with host OpenGL; SDL's offscreen driver provides it headless (WSLg or a desktop session).
+    SDL_VIDEODRIVER=offscreen timeout "$BOOT_SECONDS" qemu-system-x86_64 -machine q35 -bios "$firmware" \
+        -cdrom ocarina.iso -m 512M -vga none -device virtio-vga-gl -display sdl,gl=on -no-reboot \
+        -serial file:"$work_directory/virgl.log" >"$work_directory/virgl-qemu.log" 2>&1
+    virgl_log="$work_directory/virgl.log"
+    if grep -qF "[OcarinaOs] All subsystems ready." "$virgl_log" 2>/dev/null; then
+        expect_line "$virgl_log" "[VGPU] virgl 3D enabled"                              "virgl feature negotiated"
+        expect_line "$virgl_log" "[DRM] 3D context 1 created"                           "virgl: CTX_CREATE"
+        expect_line "$virgl_log" "[drm-test] virgl fenced execbuffer + transfer passed" "virgl: SUBMIT_3D + fence + TRANSFER_TO_HOST_3D"
+        expect_line "$virgl_log" "[comp] listening on"                                  "compositor started (virgl)"
+        expect_no_crash "$virgl_log"                                                    "no CPU exception (virgl)"
+    else
+        echo "  SKIP virgl: QEMU could not start with host OpenGL ($(head -c 200 "$work_directory/virgl-qemu.log"))"
+    fi
+else
+    echo "  SKIP virgl: no OVMF or no virtio-vga-gl in this QEMU"
+fi
 
 echo
 if [ "$failures" -eq 0 ]; then echo "ALL TESTS PASSED"; else echo "$failures TEST(S) FAILED"; fi

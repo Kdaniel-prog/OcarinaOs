@@ -30,6 +30,9 @@ C_SRCS  := kernel/core/main.c \
             hal/bus/pci.c \
             hal/bus/virtio.c \
             hal/display/virtio_gpu.c \
+            kernel/drm/drm.c \
+            kernel/drm/drm_mode.c \
+            kernel/drm/drm_virtgpu.c \
             hal/display/psf.c \
             hal/display/font_atlas.c \
             hal/input/kbd.c \
@@ -166,11 +169,15 @@ TERM_OBJS := userspace/terminal/start.o \
              userspace/terminal/terminal.o
 TERM_ELF  := userspace/terminal/terminal
 
-.PHONY: all clean iso run run-uefi userspace disk test
+DRM_TEST_OBJS := userspace/drm_test/start.o \
+                 userspace/drm_test/drm_test.o
+DRM_TEST_ELF  := userspace/drm_test/drm_test
+
+.PHONY: all clean iso run run-uefi run-uefi-3d userspace disk test
 
 all: $(KERNEL) userspace
 
-userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF)
+userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF)
 
 $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
@@ -232,6 +239,18 @@ userspace/terminal/terminal.o: $(TERM_C)
 	$(CC) $(UCFLAGS) -Iuserspace/terminal -c $< -o $@
 	@echo "[CC] $<"
 
+$(DRM_TEST_ELF): $(DRM_TEST_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(DRM_TEST_OBJS) -o $@
+	@echo "[LD] $@"
+
+userspace/drm_test/start.o: userspace/drm_test/start.asm
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+userspace/drm_test/drm_test.o: userspace/drm_test/drm_test.c kernel/drm/drm_uapi.h
+	$(CC) $(UCFLAGS) -Ikernel/drm -c $< -o $@
+	@echo "[CC] $<"
+
 # ── Kernel ────────────────────────────────────────────────────────────────────
 
 $(KERNEL): $(OBJS) kernel/linker.ld
@@ -262,6 +281,7 @@ iso: $(KERNEL) userspace
 	cp $(COMP_ELF)         iso/userspace/compositor
 	cp $(SETUP_ELF)        iso/userspace/setup
 	cp $(TERM_ELF)         iso/userspace/terminal
+	cp $(DRM_TEST_ELF)     iso/userspace/drm_test
 	@echo "[LIBS] Copying glibc libraries..."
 	@for lib in $(GLIBC_LIBS); do \
 		if [ -f "$(GLIBC_SRC)/$$lib" ]; then \
@@ -314,7 +334,7 @@ run: iso $(DISK_IMG)
 # UEFI boot with VirtIO-GPU — GPU-backed compositing.
 # Requires: OVMF firmware installed (apt install ovmf / brew install qemu).
 # virtio-vga gives OVMF a GOP framebuffer (bare virtio-gpu-pci does not); see docs/hardware.md.
-# The VirtIO-GPU driver in virtio_gpu.c handles TRANSFER + FLUSH each frame.
+# DRM clients on /dev/dri/card0 push frames with DIRTYFB / PAGE_FLIP (see docs/drivers/graphics.md).
 run-uefi: iso $(DISK_IMG)
 	qemu-system-x86_64 \
 		-machine q35 \
@@ -323,6 +343,20 @@ run-uefi: iso $(DISK_IMG)
 		-drive file=$(DISK_IMG),format=raw,if=ide,index=0 \
 		-m 256M \
 		-vga virtio \
+		-serial stdio \
+		-no-reboot \
+		-no-shutdown
+
+# UEFI boot with VirtIO-GPU 3D (virgl): needs host OpenGL, e.g. WSLg or a desktop Linux session.
+run-uefi-3d: iso $(DISK_IMG)
+	qemu-system-x86_64 \
+		-machine q35 \
+		-bios /usr/share/ovmf/OVMF.fd \
+		-cdrom $(ISO) \
+		-drive file=$(DISK_IMG),format=raw,if=ide,index=0 \
+		-m 256M \
+		-vga none -device virtio-vga-gl \
+		-display sdl,gl=on \
 		-serial stdio \
 		-no-reboot \
 		-no-shutdown
@@ -336,4 +370,5 @@ clean:
 	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
-	      $(TERM_OBJS) $(TERM_ELF)
+	      $(TERM_OBJS) $(TERM_ELF) \
+	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF)

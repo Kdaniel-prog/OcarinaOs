@@ -1,87 +1,68 @@
-/*
- * hal/virtio_gpu.h — VirtIO-GPU 2D driver public API
- *
- * Implemented in hal/virtio_gpu.c.
- * All callers (compositor, kmain) #include only this header.
- */
-
-#ifndef VIRTIO_GPU_H
-#define VIRTIO_GPU_H
-
+/* hal/display/virtio_gpu.h — VirtIO-GPU driver: 2D scanout and virgl 3D commands (see docs/drivers/graphics.md). */
+#pragma once
 #include <stdint.h>
 
-/*
- * virtio_gpu_init — scan PCI bus for VirtIO-GPU device (vendor 0x1AF4 /
- * device 0x1050), negotiate legacy transport, create a 2D resource backed
- * by the GOP framebuffer, and set it as scanout 0.
- *
- * Returns 1 on success, 0 if the device was not found or init failed.
- * Safe to call even when QEMU is launched without -device virtio-gpu-pci;
- * in that case it logs a message and returns 0.
- */
-int  virtio_gpu_init(void);
+#define VIRTIO_GPU_FIRMWARE_RESOURCE_ID 1   /* resource backed by the firmware (GOP) framebuffer */
+#define VIRTIO_GPU_FIRST_FREE_RESOURCE_ID 16
+#define VIRTIO_GPU_MAX_CAPSETS 8
 
-/*
- * virtio_gpu_active — returns 1 if init succeeded and the driver is ready
- * to accept flush commands.
- */
-int  virtio_gpu_active(void);
+/* Pixel formats (virtio spec 5.7.6.8) */
+#define VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM 2
 
-/*
- * virtio_gpu_flush — send TRANSFER_TO_HOST_2D + RESOURCE_FLUSH for the
- * rectangle (x, y, w, h) in screen coordinates.
- *
- * The compositor calls this with (0, 0, screen_w, screen_h) once per frame
- * after all CPU blitting is done.  The VirtIO device reads the pixel data
- * from the attached backing store (the GOP framebuffer) and pushes it to
- * the host display.
- *
- * No-op if virtio_gpu_active() == 0.
- */
-void virtio_gpu_flush(int x, int y, int w, int h);
-
-/* ── Hardware cursor (VirtIO-GPU cursorq) ──────────────────────────────────
- *
- * virtio_gpu_cursor_init — allocate cursorq (queue 1), create a 64×64 BGRA
- * cursor resource (resource_id=2).  Call after virtio_gpu_init().
- * Returns 1 on success, 0 if no GPU or OOM.
- */
-int virtio_gpu_cursor_init(void);
-
-/*
- * virtio_gpu_cursor_move — move hardware cursor to (x,y) on scanout 0.
- * No-op if cursor not initialized or GPU not active.
- */
-void virtio_gpu_cursor_move(int x, int y);
-
-/*
- * virtio_gpu_cursor_set_image — upload a 64×64 BGRA pixel buffer as cursor.
- * `pixels` must point to 64*64*4 = 16384 bytes of BGRA data.
- */
-void virtio_gpu_cursor_set_image(const uint32_t *pixels);
-
-/* ── Multi-monitor / display info ──────────────────────────────────────────
- */
-#define VGPU_MAX_SCANOUTS 4
+typedef struct { uint32_t x, y, width, height; } virtio_gpu_rectangle_t;
+typedef struct { uint32_t x, y, z, width, height, depth; } virtio_gpu_box_t;
 
 typedef struct {
-    int enabled;
-    int x, y, w, h;
-} vgpu_display_t;
+    uint32_t id;
+    uint32_t max_version;
+    uint32_t max_size;
+} virtio_gpu_capset_t;
 
-/*
- * virtio_gpu_get_displays — query display info via GET_DISPLAY_INFO.
- * Fills up to max_count entries in out[].
- * Returns the number of enabled displays found.
- */
-int virtio_gpu_get_displays(vgpu_display_t *out, int max_count);
+/* Arguments of RESOURCE_CREATE_3D, named as in the virtio spec. */
+typedef struct {
+    uint32_t target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags;
+} virtio_gpu_resource_3d_t;
 
-/*
- * virtio_gpu_set_scanout_ex — set scanout for a specific display index.
- * resource_id 0 = disable scanout.
- * Returns 1 on success, 0 on failure.
- */
-int virtio_gpu_set_scanout_ex(int scanout_id, int resource_id,
-                               int x, int y, int w, int h);
+typedef struct {
+    uint32_t context_id;
+    uint32_t resource_id;
+    virtio_gpu_box_t box;
+    uint64_t offset;
+    uint32_t level, stride, layer_stride;
+} virtio_gpu_transfer_3d_t;
 
-#endif /* VIRTIO_GPU_H */
+typedef struct {
+    uint32_t width, height;           /* preferred mode of scanout 0 */
+    uint32_t width_millimeters, height_millimeters;   /* from EDID, 0 if unknown */
+} virtio_gpu_display_t;
+
+/* Device setup. All other calls return 1 on success and 0 on failure. */
+int  virtio_gpu_init(void);
+int  virtio_gpu_active(void);
+int  virtio_gpu_has_virgl(void);
+int  virtio_gpu_has_context_init(void);
+void virtio_gpu_display(virtio_gpu_display_t *display);
+int  virtio_gpu_capset_count(void);
+int  virtio_gpu_capset_info(int index, virtio_gpu_capset_t *capset);
+int  virtio_gpu_capset_read(uint32_t capset_id, uint32_t version, void *destination, uint32_t size);
+uint64_t virtio_gpu_completed_fence(void);
+
+/* Resources (2D and 3D). */
+uint32_t virtio_gpu_resource_id_allocate(void);
+int virtio_gpu_resource_create_2d(uint32_t resource_id, uint32_t format, uint32_t width, uint32_t height);
+int virtio_gpu_resource_create_3d(uint32_t resource_id, const virtio_gpu_resource_3d_t *parameters);
+int virtio_gpu_resource_attach_backing(uint32_t resource_id, uint64_t physical_address, uint32_t length);
+int virtio_gpu_resource_unref(uint32_t resource_id);
+int virtio_gpu_set_scanout(uint32_t scanout_id, uint32_t resource_id, const virtio_gpu_rectangle_t *rectangle);
+int virtio_gpu_transfer_to_host_2d(uint32_t resource_id, const virtio_gpu_rectangle_t *rectangle, uint64_t offset);
+int virtio_gpu_resource_flush(uint32_t resource_id, const virtio_gpu_rectangle_t *rectangle);
+
+/* virgl 3D contexts. Fenced calls return when the host has signalled the fence. */
+int virtio_gpu_context_create(uint32_t context_id, uint32_t capset_id, const char *debug_name);
+int virtio_gpu_context_destroy(uint32_t context_id);
+int virtio_gpu_context_attach_resource(uint32_t context_id, uint32_t resource_id);
+int virtio_gpu_context_detach_resource(uint32_t context_id, uint32_t resource_id);
+int virtio_gpu_transfer_to_host_3d(const virtio_gpu_transfer_3d_t *transfer, uint64_t *fence_id);
+int virtio_gpu_transfer_from_host_3d(const virtio_gpu_transfer_3d_t *transfer, uint64_t *fence_id);
+int virtio_gpu_submit_3d(uint32_t context_id, int ring_index, uint64_t commands_physical, uint32_t size,
+                         uint64_t *fence_id);

@@ -218,6 +218,19 @@ static struct limine_file *get_module(uint64_t idx) {
     return limine_module_request.response->modules[idx];
 }
 
+/* Modules appended after the indexed ones are found by their cmdline. */
+static struct limine_file *module_find(const char *cmdline) {
+    if (!limine_module_request.response) return (void*)0;
+    for (uint64_t index = 0; index < limine_module_request.response->module_count; index++) {
+        struct limine_file *module = limine_module_request.response->modules[index];
+        const char *candidate = module ? module->cmdline : (void*)0;
+        uint64_t position = 0;
+        while (candidate && candidate[position] && candidate[position] == cmdline[position]) position++;
+        if (candidate && candidate[position] == cmdline[position]) return module;
+    }
+    return (void*)0;
+}
+
 /* ── Post-splash launcher (called by boot_flow after the countdown) ─────── */
 static void   *g_comp_addr  = (void*)0; static size_t g_comp_size  = 0;
 static void   *g_setup_addr = (void*)0; static size_t g_setup_size = 0;
@@ -406,6 +419,8 @@ void kmain(void) {
     if ((m = get_module(1))) windows_exec(m->address, (size_t)m->size);
     /* 2: mactest (Mach-O) */
     if ((m = get_module(2))) macos_exec(m->address, (size_t)m->size);
+    /* drm_test: DRM/KMS + virgl smoke test (see docs/drivers/graphics.md) */
+    if ((m = module_find("drm_test"))) linux_exec(m->address, (size_t)m->size);
     /* 5: terminal — registered for on-demand launch, not auto-started */
     if ((m = get_module(5))) {
         exec_register("terminal", m->address, (uint64_t)m->size);

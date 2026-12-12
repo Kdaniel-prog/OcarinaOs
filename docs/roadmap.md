@@ -6,7 +6,7 @@
 - Desktop: userspace compositor over `/dev/fb0` + AF_UNIX + `/dev/shm`. OOBE setup wizard runs as a client.
 - Network: interface layer + e1000, e1000e, virtio-net, RTL8139 verified in QEMU (DHCP lease, ARP round trips); RTL8111/8168/8125 and I225/I226 written but untested. Shared PCI driver enumerates all functions.
 - Storage: block layer with AHCI, NVMe, virtio-blk and ATA PIO drivers; no on-disk filesystem yet. Audio: Intel HDA playback/capture DMA. Full hardware matrix: [hardware.md](hardware.md).
-- Graphics: software rendering only (BGA / VirtIO-GPU 2D). No 3D.
+- Graphics: BGA / VirtIO-GPU 2D, DRM/KMS on `/dev/dri/card0`, virgl 3D commands verified in QEMU (no Mesa yet). See [drivers/graphics.md](drivers/graphics.md).
 
 ## Strategy: games
 Games need a huge amount of API surface: Win32, DirectX 9–12, Vulkan/OpenGL, audio, input, threads, a filesystem.
