@@ -11,7 +11,6 @@
 
 #include "gfx.h"
 #include "fb.h"
-#include "virtio_gpu.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -384,7 +383,6 @@ static int      g_cur_off_x     = 0;  /* bitmap = mouse - offset */
 static int      g_cur_off_y     = 0;
 static int      cur_visible = 0;
 static int      cur_cx = 0, cur_cy = 0;  /* always the MOUSE position */
-static int      g_hw_cursor_init = 0;
 
 /* ── Backbuffer registration (API kept for compositor_init) ──────────────── */
 /* Cursor erase now uses direct FB save/restore (cursor_bg array) so it
@@ -394,7 +392,6 @@ static uint32_t *g_backbuf_ptr = NULL;
 static int       g_backbuf_sw  = 0;
 
 void gfx_set_backbuf(uint32_t *buf, int sw) { g_backbuf_ptr = buf; g_backbuf_sw = sw; }
-void gfx_set_hw_cursor(int active)           { g_hw_cursor_init = active; }
 
 /* ── Cursor background: saved FB pixels beneath the cursor sprite ────────── */
 /* Saved directly from the framebuffer, not from the backbuf.  This means
@@ -462,18 +459,12 @@ void gfx_cursor_init(int x, int y) {
 }
 
 void gfx_cursor_hide(void) {
-    if (g_hw_cursor_init) return;
     if (!cur_visible) return;
     cursor_restore_bg(cur_bx(), cur_by());
     cur_visible = 0;
 }
 
 void gfx_cursor_move(int x, int y) {
-    if (virtio_gpu_active() && g_hw_cursor_init) {
-        cur_cx = x; cur_cy = y;
-        virtio_gpu_cursor_move(x, y);
-        return;
-    }
     cursor_restore_bg(cur_bx(), cur_by());
     cur_cx = x; cur_cy = y;
     cursor_save_bg(cur_bx(), cur_by());
@@ -592,9 +583,6 @@ static void cursor_save_bg_from_backbuf(int x, int y) {
 }
 
 void gfx_cursor_show(void) {
-    /* Hardware cursor (VirtIO-GPU overlay plane): the GPU composites the
-     * cursor on top of the framebuffer itself — never draw it in software. */
-    if (g_hw_cursor_init) return;
     /* Refresh cursor_bg from the cursor-free backbuf so that the next
      * cursor_restore_bg() call writes correct pixels, not stale ones.     */
     cursor_save_bg_from_backbuf(cur_bx(), cur_by());

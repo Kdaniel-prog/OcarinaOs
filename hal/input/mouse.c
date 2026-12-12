@@ -173,13 +173,7 @@ void mouse_init(void) {
     /* Install IDT gate for vector 44 (IRQ12) */
     idt_set_gate(44, irq12_handler, 0x8E);
 
-    /*
-     * Do NOT unmask IRQ12 here.  Leave it masked on both PICs until
-     * mouse_irq_enable() is called — after virtio_gpu_cursor_init() and
-     * gfx_set_hw_cursor(1) — so the very first IRQ12 packet already uses
-     * the HW cursor path in gfx_cursor_move() and never flickers SW cursor.
-     */
-
+    /* IRQ12 stays masked until mouse_irq_enable(). */
     abs_x = (int32_t)fb_get_width()  / 2;
     abs_y = (int32_t)fb_get_height() / 2;
     gfx_cursor_init((int)abs_x, (int)abs_y);
@@ -187,13 +181,7 @@ void mouse_init(void) {
     serial_puts("[Mouse] PS/2 mouse initialized.\n");
 }
 
-/*
- * mouse_irq_enable — unmask IRQ12 on master + slave PIC.
- *
- * Call this AFTER virtio_gpu_cursor_init() and gfx_set_hw_cursor(1) in
- * main.c so that gfx_cursor_move() is already in HW mode when the first
- * mouse packet arrives.
- */
+/* mouse_irq_enable — unmask IRQ12 on master + slave PIC. */
 void mouse_irq_enable(void) {
     outb(0x21, inb(0x21) & ~0x04);   /* unmask IRQ2  on master PIC */
     outb(0xA1, inb(0xA1) & ~0x10);   /* unmask IRQ12 on slave  PIC */
