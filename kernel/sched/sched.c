@@ -560,11 +560,13 @@ uint64_t sched_timer_tick(uint64_t now) {
     run_queue_t *queue = &run_queues[cpu->index];
     spinlock_acquire(&queue->lock);
     int waiting = queue->ready_count != 0;
-    if (queue->current != queue->idle_thread && (account_current(queue, now) || now >= queue->slice_end) && waiting)
+    int busy = queue->current != queue->idle_thread;
+    if (busy && (account_current(queue, now) || now >= queue->slice_end) && waiting)
         cpu->reschedule_requested = 1;
     uint64_t deadline = scheduler_deadline(queue, now);
     spinlock_release(&queue->lock);
-    if (waiting) kick_idle_cpu();
+    // An idle CPU runs its own woken threads; only a busy one asks an idle CPU to steal.
+    if (waiting && busy) kick_idle_cpu();
     return deadline;
 }
 
