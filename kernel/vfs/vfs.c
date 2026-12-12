@@ -2,11 +2,14 @@
 #include "serial.h"
 #include "mm/heap.h"
 #include "page_cache.h"
+#include "cpu/spinlock.h"
 #include <stddef.h>
 
-#define WALK_DEPTH_MAX     64
-#define SYMLINK_FOLLOW_MAX 40
-#define ROOT_DEVICE_NUMBER 1
+#define WALK_DEPTH_MAX          64
+#define SYMLINK_FOLLOW_MAX      40
+#define ROOT_DEVICE_NUMBER      1
+#define NAME_CACHE_ENTRIES      512     /* power of two; allocated on the first insert */
+#define NAME_CACHE_NAME_MAXIMUM 31      /* longer names are looked up uncached */
 
 static mount_t  mount_table[VFS_MOUNT_MAX];
 static int      mount_count = 0;
@@ -27,6 +30,77 @@ static int string_length(const char *text) {
     int length = 0;
     while (text[length]) length++;
     return length;
+}
+
+/* ── Name cache: (directory, name) -> child, see docs/filesystems.md ── */
+
+typedef struct name_cache_entry {
+    vnode_t  *directory;
+    vnode_t  *child;
+    uint32_t  generation;
+    char      name[NAME_CACHE_NAME_MAXIMUM + 1];
+} name_cache_entry_t;
+
+static name_cache_entry_t *name_cache;
+static uint32_t            name_cache_generation = 1;     /* entries of older generations are invalid */
+static spinlock_t          name_cache_lock = SPINLOCK_INITIALIZER;
+
+static name_cache_entry_t *name_cache_slot(const vnode_t *directory, const char *name) {
+    uint64_t hash = (uint64_t)(uintptr_t)directory * 0x9E3779B97F4A7C15ULL;
+    for (const char *character = name; *character; character++) hash = (hash ^ (uint8_t)*character) * 0x100000001B3ULL;
+    return &name_cache[(hash >> 32) & (NAME_CACHE_ENTRIES - 1)];
+}
+
+static int names_equal(const char *left, const char *right) {
+    while (*left && *left == *right) { left++; right++; }
+    return *left == *right;
+}
+
+static vnode_t *name_cache_find(vnode_t *directory, const char *name) {
+    vnode_t *child = NULL;
+    uint64_t flags = spinlock_acquire_save(&name_cache_lock);
+    if (name_cache) {
+        name_cache_entry_t *entry = name_cache_slot(directory, name);
+        if (entry->directory == directory && entry->generation == name_cache_generation && names_equal(entry->name, name))
+            child = entry->child;
+    }
+    spinlock_release_restore(&name_cache_lock, flags);
+    return child;
+}
+
+/* generation is the value read before the filesystem lookup: a rename or unlink since then makes the result stale. */
+static void name_cache_insert(vnode_t *directory, const char *name, vnode_t *child, uint32_t generation) {
+    if (string_length(name) > NAME_CACHE_NAME_MAXIMUM) return;
+    if (!name_cache) {
+        name_cache_entry_t *table = kmalloc(NAME_CACHE_ENTRIES * sizeof(name_cache_entry_t));
+        if (!table) return;
+        for (uint64_t index = 0; index < NAME_CACHE_ENTRIES * sizeof(name_cache_entry_t); index++) ((uint8_t *)table)[index] = 0;
+        uint64_t flags = spinlock_acquire_save(&name_cache_lock);
+        if (!name_cache) { name_cache = table; table = NULL; }
+        spinlock_release_restore(&name_cache_lock, flags);
+        kfree(table);
+    }
+    uint64_t flags = spinlock_acquire_save(&name_cache_lock);
+    if (generation == name_cache_generation) {
+        name_cache_entry_t *entry = name_cache_slot(directory, name);
+        entry->directory = directory;
+        entry->child = child;
+        entry->generation = generation;
+        string_copy(entry->name, name, NAME_CACHE_NAME_MAXIMUM + 1);
+    }
+    spinlock_release_restore(&name_cache_lock, flags);
+}
+
+static uint32_t name_cache_current_generation(void) { return __atomic_load_n(&name_cache_generation, __ATOMIC_ACQUIRE); }
+
+/* Unlink and rename may free vnodes or move names, so every cached entry is dropped at once. */
+static void name_cache_invalidate(void) {
+    uint64_t flags = spinlock_acquire_save(&name_cache_lock);
+    if (++name_cache_generation == 0) {
+        name_cache_generation = 1;
+        if (name_cache) for (uint64_t index = 0; index < NAME_CACHE_ENTRIES; index++) name_cache[index].directory = NULL;
+    }
+    spinlock_release_restore(&name_cache_lock, flags);
 }
 
 static vnode_t *cross_mounts(vnode_t *vn) {
@@ -83,9 +157,13 @@ static int walk(const char *path, int follow_final, int parent_mode, vnode_t **o
         vnode_t *directory = stack[depth];
         if (directory->type != VFS_TYPE_DIR) { result = VFS_ERROR_NOT_DIRECTORY; break; }
         if (!directory->ops || !directory->ops->lookup) { result = VFS_ERROR_NOT_FOUND; break; }
-        vnode_t *child = NULL;
-        result = directory->ops->lookup(directory, name, &child);
-        if (result < 0) break;
+        vnode_t *child = name_cache_find(directory, name);
+        if (!child) {
+            uint32_t generation = name_cache_current_generation();
+            result = directory->ops->lookup(directory, name, &child);
+            if (result < 0) break;
+            name_cache_insert(directory, name, child, generation);
+        }
         child = cross_mounts(child);
 
         if (child->type == VFS_TYPE_LNK && (!is_last || follow_final)) {
@@ -208,7 +286,9 @@ int vfs_unlink(const char *path, int remove_directory) {
     int result = vfs_lookup_parent(path, &directory, name);
     if (result < 0) return result;
     if (!directory->ops || !directory->ops->unlink) return VFS_ERROR_READ_ONLY;
-    return directory->ops->unlink(directory, name, remove_directory);
+    result = directory->ops->unlink(directory, name, remove_directory);
+    name_cache_invalidate();
+    return result;
 }
 
 int vfs_rename(const char *old_path, const char *new_path) {
@@ -220,7 +300,9 @@ int vfs_rename(const char *old_path, const char *new_path) {
     if (result < 0) return result;
     if (!old_directory->ops || !old_directory->ops->rename) return VFS_ERROR_READ_ONLY;
     if (old_directory->ops != new_directory->ops) return VFS_ERROR_CROSS_DEVICE;
-    return old_directory->ops->rename(old_directory, old_name, new_directory, new_name);
+    result = old_directory->ops->rename(old_directory, old_name, new_directory, new_name);
+    name_cache_invalidate();
+    return result;
 }
 
 int vfs_symlink(const char *target, const char *path) {
