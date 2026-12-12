@@ -4,7 +4,7 @@ set -u
 cd "$(dirname "$0")/../.."
 source tools/test/boot_helpers.sh
 
-WARNING_LIMIT=7          # ratchet: lower it whenever warnings are fixed, never raise it
+WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never raise it
 BOOT_TIMEOUT_SECONDS=90  # upper bound only; a healthy boot stops after its last expected line
 FIRMWARE=/usr/share/ovmf/OVMF.fd
 work_directory=$(mktemp -d)

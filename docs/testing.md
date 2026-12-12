@@ -26,5 +26,5 @@ wsl.exe -e bash -c "cd /mnt/b/codes/OcarinaOs && make test"
 
 ## Rules
 - Keep the suite **small**. Add a check only when a new subsystem reaches "works". Use one `expect_line` per milestone.
-- `WARNING_LIMIT` is a ratchet: when you fix warnings, lower it to the new count. Never raise it.
+- `WARNING_LIMIT` is 0: the build must stay free of warnings. Every NASM file linked into an ELF ends with `section .note.GNU-stack noalloc noexec nowrite progbits`.
 - When a test fails, fix the code, not the test. Change a test only when a log message changed on purpose.

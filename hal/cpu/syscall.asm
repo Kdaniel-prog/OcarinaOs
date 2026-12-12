@@ -75,3 +75,5 @@ linux_enter_userspace:
     cli                             ; no interrupt between swapgs and iretq
     swapgs                          ; switch to user GS
     iretq                           ; enter ring 3
+
+section .note.GNU-stack noalloc noexec nowrite progbits

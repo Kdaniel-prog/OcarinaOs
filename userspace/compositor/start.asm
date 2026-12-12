@@ -15,3 +15,5 @@ _start:
     xor rdi, rdi
     syscall
     hlt
+
+section .note.GNU-stack noalloc noexec nowrite progbits

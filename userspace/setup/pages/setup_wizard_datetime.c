@@ -253,7 +253,8 @@ void setup_wizard_page_datetime_click(int mx, int my)
     int content_h  = layout->content_height;
     int map_margin = 20;
     int map_h      = content_h * 33 / 100;
-    if (map_h < 90) map_h = 90; if (map_h > 200) map_h = 200;
+    if (map_h < 90) map_h = 90;
+    if (map_h > 200) map_h = 200;
     int map_y      = 76;
     int pill_y     = map_y + map_h + 30;
     int pill_cols  = 4;

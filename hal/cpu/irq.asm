@@ -148,3 +148,5 @@ isr_common:
     mov rdi, rsp
     call exception_dispatch         ; returns only if the fault was resolved
     jmp trap_return
+
+section .note.GNU-stack noalloc noexec nowrite progbits

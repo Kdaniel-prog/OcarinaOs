@@ -91,15 +91,6 @@ static void blit_window(window_t *win) {
     }
 }
 
-/* Draw a 5×7 pixel glyph for printable ASCII using a tiny 1-bit font.
- * Used to label title bars without PSF dependency in user-space. */
-static const uint8_t g_font5x7[95][7] = {
-    /* 0x20 space */ { 0x00,0x00,0x00,0x00,0x00,0x00,0x00 },
-    /* 0x21 !     */ { 0x04,0x04,0x04,0x04,0x00,0x04,0x00 },
-    /* ... minimal set — only letters/digits needed for titles */
-    /* We skip detailed bitmaps; title bar just shows a filled rect for now */
-};
-
 static void draw_title_bar(window_t *win) {
     uint32_t color = (win == &g_wins[g_focused]) ? 0xFF3D3D8A : TITLE_COLOR;
     fb_fill_rect(win->x, win->y, win->w, TITLE_H, color);

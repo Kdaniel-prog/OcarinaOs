@@ -23,11 +23,6 @@ static const char *k_page_names[WIZARD_PAGE_COUNT] = {
     "Welcome", "Account", "Keyboard", "Date & Time", "Sound", "Finish"
 };
 
-static const int k_page_icons[WIZARD_PAGE_COUNT] = {
-    WIZARD_ICON_WELCOME, WIZARD_ICON_USER,  WIZARD_ICON_KEYBOARD,
-    WIZARD_ICON_GLOBE,   WIZARD_ICON_SOUND, WIZARD_ICON_CHECKMARK
-};
-
 /* ═══════════════════════════════════════════════════════════════════════════
  * LAYOUT INIT  (called after window dimensions are known)
  * ═══════════════════════════════════════════════════════════════════════════ */

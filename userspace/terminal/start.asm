@@ -14,3 +14,5 @@ _start:
     mov rax, 60
     syscall
     ud2
+
+section .note.GNU-stack noalloc noexec nowrite progbits

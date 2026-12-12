@@ -16,3 +16,5 @@ smp_application_processor_entry:
     cli
     hlt
     jmp .park
+
+section .note.GNU-stack noalloc noexec nowrite progbits

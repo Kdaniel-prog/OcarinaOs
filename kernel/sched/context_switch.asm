@@ -49,3 +49,5 @@ thread_entry_trampoline:
     call sched_thread_start         ; release the scheduler lock, enable interrupts
     call rbx
     call thread_exit
+
+section .note.GNU-stack noalloc noexec nowrite progbits
