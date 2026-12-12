@@ -401,10 +401,11 @@ static void pci_log_interrupt(const pci_device_t *device, pci_interrupt_mode_t m
     serial_puts("\n");
 }
 
-pci_interrupt_mode_t pci_attach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context) {
+static pci_interrupt_mode_t pci_attach_interrupt_modes(const pci_device_t *device, interrupt_handler_t handler, void *context,
+                                                       int allow_msix) {
     pci_interrupt_mode_t mode = PCI_INTERRUPT_NONE;
     int vector = idt_allocate_vector(handler, context);
-    if (vector >= 0 && pci_enable_msix(device, 0, (uint8_t)vector) == 0) mode = PCI_INTERRUPT_MSIX;
+    if (vector >= 0 && allow_msix && pci_enable_msix(device, 0, (uint8_t)vector) == 0) mode = PCI_INTERRUPT_MSIX;
     else if (vector >= 0 && pci_enable_msi(device, (uint8_t)vector) == 0) mode = PCI_INTERRUPT_MSI;
     else {
         if (vector >= 0) idt_register_handler((uint8_t)vector, NULL, NULL);
@@ -415,6 +416,14 @@ pci_interrupt_mode_t pci_attach_interrupt(const pci_device_t *device, interrupt_
     if (mode == PCI_INTERRUPT_MSIX || mode == PCI_INTERRUPT_MSI) attached_vectors[device_index] = (int16_t)(vector + 1);
     pci_log_interrupt(device, mode, vector);
     return mode;
+}
+
+pci_interrupt_mode_t pci_attach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context) {
+    return pci_attach_interrupt_modes(device, handler, context, 1);
+}
+
+pci_interrupt_mode_t pci_attach_interrupt_without_msix(const pci_device_t *device, interrupt_handler_t handler, void *context) {
+    return pci_attach_interrupt_modes(device, handler, context, 0);
 }
 
 void pci_detach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context) {
