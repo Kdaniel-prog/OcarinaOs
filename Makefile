@@ -46,6 +46,7 @@ C_SRCS  := kernel/core/main.c \
             hal/storage/ata.c \
             hal/storage/ahci.c \
             hal/storage/nvme.c \
+            hal/storage/virtio_block.c \
             kernel/block/block.c \
             kernel/mm/dma.c \
             kernel/mm/pmm.c \

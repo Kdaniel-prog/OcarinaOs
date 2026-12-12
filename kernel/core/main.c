@@ -36,6 +36,7 @@
 #include "storage/ata.h"
 #include "storage/ahci.h"
 #include "storage/nvme.h"
+#include "storage/virtio_block.h"
 
 volatile uint64_t tick_count = 0;
 
@@ -370,6 +371,7 @@ void kmain(void) {
     ata_initialize();
     ahci_initialize();
     nvme_initialize();
+    virtio_block_initialize();
     boot_splash_step(80, "Storage and audio...");
 
     /* ── Networking ─────────────────────────────────────────────────── */
