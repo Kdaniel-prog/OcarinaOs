@@ -28,10 +28,12 @@ typedef enum {
 
 #define UNIX_PASSED_FILES_MAX 16
 struct open_file;
+struct vnode;
 
 typedef struct unix_sock {
     sock_state_t  state;
     char          path[UNIX_PATH_MAX];  /* bound path (listeners) */
+    struct vnode *bound_vnode;          /* socket file created by bind (holds a reference), NULL for abstract names */
 
     /* RX ring — data sent TO this endpoint */
     uint8_t       rx_buf[UNIX_BUF_SZ];
@@ -59,8 +61,10 @@ typedef struct unix_sock {
 unix_sock_t *unix_sock_alloc(void);
 void         unix_sock_free(unix_sock_t *s);
 
-/* Find a listening socket by path (NULL if not found) */
+/* Listening socket without a socket file (abstract name, kernel-side listener) by path; NULL if none. */
 unix_sock_t *unix_sock_find(const char *path);
+/* Listening socket bound to the socket file vnode; NULL if none. */
+unix_sock_t *unix_sock_find_bound(const struct vnode *vnode);
 
 /* Push / pop a pending fd transfer.  Returns 1 on success, 0 on queue full/empty. */
 static inline int unix_fd_push(unix_sock_t *s, uint8_t *kvirt, uint64_t size) {

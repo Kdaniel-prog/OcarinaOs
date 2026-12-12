@@ -120,6 +120,7 @@ static void sched_switch_locked(uint64_t flags) {
     if (previous->fpu_state) __asm__ volatile ("fxsave (%0)" :: "r"(previous->fpu_state) : "memory");
     if (next->fpu_state)     __asm__ volatile ("fxrstor (%0)" :: "r"(next->fpu_state) : "memory");
     msr_write(MSR_FS_BASE, next->fs_base);
+    msr_write(MSR_KERNEL_GS_BASE, next->gs_base);
 
     context_switch(&previous->ctx, &next->ctx, (uint64_t)next->process->pagemap);
     spinlock_release_restore(&scheduler_lock, flags);

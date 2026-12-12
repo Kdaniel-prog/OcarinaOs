@@ -42,6 +42,7 @@ typedef struct thread {
     uint8_t        *kernel_stack;    // points to TOP of the kernel stack
     uint8_t        *fpu_state;       // 512-byte FXSAVE area at the bottom of the kernel stack
     uint64_t        fs_base;         // user FS base (TLS), loaded on every switch
+    uint64_t        gs_base;         // user GS base (Wine keeps the TEB there), lives in MSR_KERNEL_GS_BASE while in the kernel
     uint64_t        wake_tick;       // tick_count deadline of a timed sched_block_current(), 0 = none
     struct process *process;
     struct thread  *next;            // scheduler run-queue link

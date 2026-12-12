@@ -27,7 +27,7 @@ typedef struct ramfs_node {
     } content;
 } ramfs_node_t;
 
-static vnode_ops_t directory_ops, file_ops, symlink_ops, bigfile_ops;
+static vnode_ops_t directory_ops, file_ops, symlink_ops, bigfile_ops, socket_ops;
 static ramfs_node_t *root_node;
 static uint64_t next_inode_number = 1;
 
@@ -71,7 +71,7 @@ static ramfs_node_t *node_allocate(uint16_t type, uint16_t permissions, vnode_op
 
 static int is_ramfs_owned(const vnode_t *vn) {
     return vn->ops == &directory_ops || vn->ops == &file_ops ||
-           vn->ops == &symlink_ops   || vn->ops == &bigfile_ops;
+           vn->ops == &symlink_ops   || vn->ops == &bigfile_ops || vn->ops == &socket_ops;
 }
 
 /* ── Regular file storage ────────────────────────────────────────────── */
@@ -250,6 +250,8 @@ static vnode_t *node_create_for_mode(uint32_t mode) {
         if (node) node->vnode.link_count = 2;
     } else if (type == VFS_TYPE_REG || type == 0) {
         node = node_allocate(VFS_TYPE_REG, permissions ? permissions : DEFAULT_FILE_PERMISSIONS, &file_ops);
+    } else if (type == VFS_TYPE_SOCK) {
+        node = node_allocate(VFS_TYPE_SOCK, permissions ? permissions : DEFAULT_FILE_PERMISSIONS, &socket_ops);
     }
     return node ? &node->vnode : NULL;
 }
@@ -350,6 +352,7 @@ static vnode_ops_t file_ops = {
     .truncate = file_truncate, .page = file_shared_page,
 };
 static vnode_ops_t symlink_ops = { .readlink = symlink_readlink };
+static vnode_ops_t socket_ops  = { .open = node_open, .close = node_close };   /* AF_UNIX bind() target */
 static vnode_ops_t bigfile_ops = { .read = bigfile_read };
 
 /* ── Public API ──────────────────────────────────────────────────────── */

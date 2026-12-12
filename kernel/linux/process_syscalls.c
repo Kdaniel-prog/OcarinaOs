@@ -9,11 +9,16 @@
 #define PR_GET_NAME 16
 #define COMMAND_NAME_LENGTH 16
 #define CPU_MASK_BYTES 8
-#define MSR_FS_BASE 0xC0000100
 
 static void write_fs_base(uint64_t value) {
     sched_current()->fs_base = value;
     msr_write(MSR_FS_BASE, value);
+}
+
+/* Inside the kernel the user GS base sits in MSR_KERNEL_GS_BASE; swapgs puts it back on return. */
+static void write_gs_base(uint64_t value) {
+    sched_current()->gs_base = value;
+    msr_write(MSR_KERNEL_GS_BASE, value);
 }
 
 /* ── clone / fork / vfork ────────────────────────────────────────────── */
@@ -61,6 +66,7 @@ static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uin
     thread_t *thread = child->thread;
     __asm__ volatile ("fxsave (%0)" :: "r"(thread->fpu_state) : "memory");
     thread->fs_base = (flags & CLONE_SETTLS) ? tls : sched_current()->fs_base;
+    thread->gs_base = sched_current()->gs_base;
     child->blocked_signals = self->blocked_signals;
     child->alternate_stack = (flags & CLONE_VM) && !(flags & CLONE_VFORK) ? (stack_t){ .ss_flags = SS_DISABLE }
                                                                          : self->alternate_stack;
@@ -238,13 +244,15 @@ static int64_t sys_arch_prctl(uint64_t code, uint64_t address) {
         if (address >= USER_SPACE_END) return -EPERM;
         write_fs_base(address);
         return 0;
-    case ARCH_GET_FS:
-        if (!user_range_valid(address, sizeof(uint64_t))) return -EFAULT;
-        *(uint64_t *)address = sched_current()->fs_base;
-        return 0;
     case ARCH_SET_GS:
+        if (address >= USER_SPACE_END) return -EPERM;
+        write_gs_base(address);
+        return 0;
+    case ARCH_GET_FS:
     case ARCH_GET_GS:
-        return -EINVAL;
+        if (!user_range_valid(address, sizeof(uint64_t))) return -EFAULT;
+        *(uint64_t *)address = code == ARCH_GET_FS ? sched_current()->fs_base : sched_current()->gs_base;
+        return 0;
     default:
         return -EINVAL;
     }

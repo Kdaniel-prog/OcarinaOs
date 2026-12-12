@@ -262,6 +262,34 @@ static int unix_address_path(uint64_t address, uint64_t length, char *path) {
     return 0;
 }
 
+/* bind() on a filesystem path creates a socket file there, like Linux; an existing file means EADDRINUSE. */
+static int unix_create_socket_file(unix_sock_t *socket, const char *path) {
+    vnode_t *node = NULL;
+    uint32_t permissions = 0777 & ~linux_current_process()->umask;
+    int result = vfs_create(path, VFS_TYPE_SOCK | permissions, &node);
+    if (result == VFS_ERROR_EXISTS) return -EADDRINUSE;
+    if (result == VFS_ERROR_NOT_SUPPORTED) return -EPERM;
+    if (result < 0) return result;
+    vfs_retain(node);
+    node->uid = linux_current_process()->uid;
+    node->gid = linux_current_process()->gid;
+    socket->bound_vnode = node;
+    return 0;
+}
+
+/* connect() target: the listener bound to the socket file at path, or a listener without a file. */
+static int unix_find_listener(const char *path, unix_sock_t **listener) {
+    vnode_t *node = NULL;
+    int result = path[0] == '@' ? VFS_ERROR_NOT_FOUND : vfs_lookup(path, &node);
+    if (result == 0) {
+        *listener = node->type == VFS_TYPE_SOCK ? unix_sock_find_bound(node) : NULL;
+        return *listener ? 0 : -ECONNREFUSED;
+    }
+    *listener = unix_sock_find(path);
+    if (*listener) return 0;
+    return path[0] == '@' ? -ECONNREFUSED : result;
+}
+
 static uint16_t inet_port(const struct sockaddr_in *address) { return (uint16_t)((address->sin_port >> 8) | (address->sin_port << 8)); }
 
 static int64_t sys_bind(int64_t fd, uint64_t address, uint64_t length) {
@@ -282,7 +310,12 @@ static int64_t sys_bind(int64_t fd, uint64_t address, uint64_t length) {
     char path[UNIX_PATH_MAX + 1];
     int result = unix_address_path(address, length, path);
     if (result < 0) return result;
-    if (unix_sock_find(path)) return -EADDRINUSE;
+    if (path[0] == '@') {
+        if (unix_sock_find(path)) return -EADDRINUSE;
+    } else {
+        result = unix_create_socket_file(socket, path);
+        if (result < 0) return result;
+    }
     string_copy(socket->path, path, UNIX_PATH_MAX);
     return 0;
 }
@@ -337,8 +370,9 @@ static int64_t sys_connect(int64_t fd, uint64_t address, uint64_t length) {
     char path[UNIX_PATH_MAX + 1];
     int result = unix_address_path(address, length, path);
     if (result < 0) return result;
-    unix_sock_t *listener = unix_sock_find(path);
-    if (!listener) return -ECONNREFUSED;
+    unix_sock_t *listener = NULL;
+    result = unix_find_listener(path, &listener);
+    if (result < 0) return result;
     int next = (listener->aq_tail + 1) % UNIX_ACCEPT_Q;
     if (next == listener->aq_head) return -EAGAIN;
     unix_sock_t *server = unix_sock_alloc();

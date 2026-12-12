@@ -2,18 +2,12 @@
 # Builds the step-6 test disks in <directory>: ext4.img (busybox, ABI test, autostart) and fat32.img. See docs/testing.md.
 set -eu
 cd "$(dirname "$0")/../.."
+source tools/test/package_cache.sh
 directory=$1
-package_cache="${XDG_CACHE_HOME:-$HOME/.cache}/ocarina-os/packages"
 tools_root="$directory/tools"
 disk_root="$directory/ext4-root"
-mkdir -p "$package_cache" "$tools_root" "$disk_root/bin"
-
-for package in busybox-static dosfstools mtools; do
-    if ! ls "$package_cache/${package}_"*.deb >/dev/null 2>&1; then
-        (cd "$package_cache" && apt-get download "$package" >/dev/null)
-    fi
-    for archive in "$package_cache/${package}_"*.deb; do dpkg-deb -x "$archive" "$tools_root"; done
-done
+mkdir -p "$tools_root" "$disk_root/bin"
+extract_packages "$tools_root" busybox-static dosfstools mtools
 
 cp "$(find "$tools_root" -name busybox -type f | head -1)" "$disk_root/bin/busybox"
 for applet in sh ls cat echo; do ln -s busybox "$disk_root/bin/$applet"; done
