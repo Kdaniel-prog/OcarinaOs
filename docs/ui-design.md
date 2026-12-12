@@ -3,6 +3,8 @@
 A Windows 11-style layout (centered taskbar, Start menu, rounded windows, translucent surfaces) with our **own** visual
 identity. We don't copy Microsoft brand assets: no Windows logo, no Segoe UI font, no Windows wallpapers and no icons taken from Windows itself.
 We use openly licensed fonts and icons instead (the MIT-licensed Fluent UI System Icons are allowed: they are an open-source release, not Windows brand assets).
+Third-party apps' own icons are fine where they stand for that app (an installed app's icon from its package, the app list in the setup wizard):
+they are not part of our icon set and never decorate anything else.
 
 **The UI must look like these mockups** (layout, colours, spacing, icon style): [desktop](design/desktop-mockup.png) · [Start menu + quick settings](design/start-menu-mockup.png).
 Screens drawn at the default "Large" text size (125%): [Task Manager processes](design/task-manager-mockup.png) · [Task Manager performance](design/task-manager-performance-mockup.png) ·
@@ -38,7 +40,7 @@ splash and the setup wizard. In phase U1, crop it to the square tile and export 
 |-------|--------|---------|
 | UI font | Inter (body), Inter Display (titles) | SIL OFL |
 | Monospace font | JetBrains Mono | SIL OFL |
-| Icons | Ready-made sets only, never drawn by us (owner, 2026-12-12: CC0 or MIT). [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT), as in the mockups: `_color` icons for apps, files, folders, desktop items and notifications; `_regular` / `_filled` glyphs for toolbars, navigation, tray, caption buttons, chevrons, quick settings and Task Manager, recoloured to the text colour (`#212121` in the files; the mockups invert them to white). Third-party apps get a fitting Fluent icon, never their brand logo. Other CC0 sets only where Fluent has no icon: today just the plain colour folder from [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons). Ship the MIT licence text with the icons; list every icon file with its source in a `SOURCES.md` next to it ([design/icons/SOURCES.md](design/icons/SOURCES.md)) | MIT / CC0 |
+| Icons | Ready-made sets only, never drawn by us (owner, 2026-12-12: CC0 or MIT). [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT), as in the mockups: `_color` icons for apps, files, folders, desktop items and notifications; `_regular` / `_filled` glyphs for toolbars, navigation, tray, caption buttons, chevrons, quick settings and Task Manager, recoloured to the text colour (`#212121` in the files; the mockups invert them to white). In the mockups and in our shipped icon set, third-party apps get a fitting Fluent icon, never their brand logo; the running system shows each app's own icon from its package (see the apps step of the setup wizard). Other CC0 sets only where Fluent has no icon: today just the plain colour folder from [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons). Ship the MIT licence text with the icons; list every icon file with its source in a `SOURCES.md` next to it ([design/icons/SOURCES.md](design/icons/SOURCES.md)) | MIT / CC0 |
 | Wallpapers | our own, generated/drawn for OcarinaOs | ours |
 | Text-to-speech voice | [Piper](https://github.com/OHF-Voice/piper1-gpl), medium Hungarian voices `hu_HU-imre-medium` (no attribution), `hu_HU-anna-medium` and `hu_HU-berta-medium` (credit Hi-Fi TTS, CC BY 4.0), all on Piper's commercial-use list; bundle only the retrained copies (MODEL_CARD names rdh or hifi_tts_92, not lessac) and ship each MODEL_CARD | GPL-3.0 engine (a separate userspace program; ship its source), voices CC0 / CC BY 4.0 |
 
@@ -121,6 +123,9 @@ Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) ·
   "Ask every time" (or Never), location off, "Ask me before apps open my files" (macOS-style permission prompts for files,
   screen recording, contacts) on, error reports to us off. A sample prompt shows what an app's request looks like; every
   answer can be changed in Settings → Privacy & permissions.
+- **Apps page:** the mockup uses generic Fluent icons, but the real wizard shows **each app's own icon**, taken at runtime from
+  the app's package / AppStream metadata or the vendor's download. It is shown only to identify that app: it is not bundled
+  in our icon set and is not used anywhere else in the shell.
 - **Summary page:** every choice from the earlier pages in one list, each row with a "Change" link back to its page; the disk
   that will be erased is called out in a red banner at the top (and its row is red); the primary button says **Install**
   instead of Next.
