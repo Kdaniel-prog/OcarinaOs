@@ -54,50 +54,34 @@ static const char *exc_names[32] = {
     "#SX Security Exception",   "Reserved-31"
 };
 
-// Called from isr_common in hal/irq.asm
-void exception_handler(uint64_t vec, uint64_t err, uint64_t rip, uint64_t cs) {
-    static const char hex[] = "0123456789ABCDEF";
-    char buf[19];
+static exception_hook_t exception_hook;
 
-    /* For page faults, read CR2 (faulting virtual address) immediately */
-    uint64_t cr2 = 0;
-    if (vec == 14) __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+void idt_set_exception_hook(exception_hook_t hook) {
+    exception_hook = hook;
+}
+
+static void serial_hex64(uint64_t value) {
+    static const char hex[] = "0123456789ABCDEF";
+    char digits[17];
+    for (int digit = 15; digit >= 0; digit--) { digits[digit] = hex[value & 0xF]; value >>= 4; }
+    digits[16] = '\0';
+    serial_puts(digits);
+}
+
+// Called from isr_common in hal/cpu/irq.asm; returns only when the hook resolved the exception.
+void exception_dispatch(trap_frame_t *frame) {
+    if (exception_hook && exception_hook(frame)) return;
+
+    uint64_t fault_address = 0;
+    if (frame->vector == 14) __asm__ volatile ("mov %%cr2, %0" : "=r"(fault_address));
 
     serial_puts("\n[EXCEPTION] ");
-    if (vec < 32) serial_puts(exc_names[vec]);
-
-    // Print vec, err, rip, cs in hex
-    serial_puts("  vec=0x");
-    buf[0] = hex[(vec >> 4) & 0xF];
-    buf[1] = hex[vec & 0xF];
-    buf[2] = '\0';
-    serial_puts(buf);
-
-    serial_puts("  err=0x");
-    buf[16] = '\0';
-    uint64_t v = err;
-    for (int i = 15; i >= 0; i--) { buf[i] = hex[v & 0xF]; v >>= 4; }
-    serial_puts(buf);
-
-    serial_puts("  rip=0x");
-    v = rip;
-    for (int i = 15; i >= 0; i--) { buf[i] = hex[v & 0xF]; v >>= 4; }
-    serial_puts(buf);
-
-    // CS tells us the ring level: 0x08 = ring 0 (kernel), 0x23 = ring 3 (user)
-    serial_puts("  cs=0x");
-    buf[0] = hex[(cs >> 4) & 0xF];
-    buf[1] = hex[cs & 0xF];
-    buf[2] = '\0';
-    serial_puts(buf);
-
-    if (vec == 14) {
-        serial_puts("  cr2=0x");
-        v = cr2;
-        for (int i = 15; i >= 0; i--) { buf[i] = hex[v & 0xF]; v >>= 4; }
-        serial_puts(buf);
-    }
-
+    if (frame->vector < 32) serial_puts(exc_names[frame->vector]);
+    serial_puts("  vec=0x");  serial_hex64(frame->vector);
+    serial_puts("  err=0x");  serial_hex64(frame->error_code);
+    serial_puts("  rip=0x");  serial_hex64(frame->rip);
+    serial_puts("  cs=0x");   serial_hex64(frame->cs);
+    if (frame->vector == 14) { serial_puts("  cr2=0x"); serial_hex64(fault_address); }
     serial_puts("\n[EXCEPTION] System halted.\n");
 
     __asm__ volatile ("cli");

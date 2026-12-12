@@ -1,49 +1,215 @@
 #include "fd.h"
-#include "../../kernel/mm/pmm.h"
-#include "../../kernel/mm/vmm.h"
+#include "task.h"
+#include "platform/serial.h"
+#include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
+extern volatile uint64_t tick_count;
+
+#define CONSOLE_ROWS    25
+#define CONSOLE_COLUMNS 80
+
+open_file_t *open_file_create(const file_operations_t *operations, uint32_t status_flags, uint32_t type) {
+    open_file_t *file = kmalloc(sizeof(open_file_t));
+    if (!file) return NULL;
+    memory_set(file, 0, sizeof(open_file_t));
+    file->reference_count = 1;
+    file->operations      = operations;
+    file->status_flags    = status_flags;
+    file->type            = type;
+    return file;
+}
+
+void open_file_retain(open_file_t *file) { file->reference_count++; }
+
+void open_file_release(open_file_t *file) {
+    if (--file->reference_count > 0) return;
+    if (file->operations && file->operations->release) file->operations->release(file);
+    kfree(file->path);
+    kfree(file);
+}
+
+/* ── Console: stdin/stdout/stderr on the serial port ─────────────────── */
+
+static int64_t console_read(open_file_t *file, void *buffer, uint64_t count) {
+    (void)file; (void)buffer; (void)count;
+    return 0;
+}
+
+static int64_t console_write(open_file_t *file, const void *buffer, uint64_t count) {
+    (void)file;
+    const char *bytes = buffer;
+    for (uint64_t index = 0; index < count; index++) serial_putc(bytes[index]);
+    return (int64_t)count;
+}
+
+static int console_poll(open_file_t *file) { (void)file; return POLLIN | POLLOUT; }
+
+static int32_t console_foreground_group;
+
+static int64_t console_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
+    (void)file;
+    switch (request) {
+    case TCGETS:
+        if (!user_range_valid(argument, sizeof(struct termios))) return -EFAULT;
+        memory_set((void *)argument, 0, sizeof(struct termios));
+        return 0;
+    case TCSETS: case TCSETSW: case TCSETSF:
+        return 0;
+    case TIOCGWINSZ: {
+        if (!user_range_valid(argument, sizeof(struct winsize))) return -EFAULT;
+        struct winsize *size = (struct winsize *)argument;
+        size->ws_row = CONSOLE_ROWS; size->ws_col = CONSOLE_COLUMNS;
+        size->ws_xpixel = 0; size->ws_ypixel = 0;
+        return 0;
+    }
+    case TIOCSWINSZ:
+        return 0;
+    case TIOCGPGRP:
+        if (!user_range_valid(argument, sizeof(int32_t))) return -EFAULT;
+        *(int32_t *)argument = console_foreground_group;
+        return 0;
+    case TIOCSPGRP:
+        if (!user_range_valid(argument, sizeof(int32_t))) return -EFAULT;
+        console_foreground_group = *(int32_t *)argument;
+        return 0;
+    default:
+        return -ENOTTY;
+    }
+}
+
+static const file_operations_t console_operations = {
+    .read = console_read, .write = console_write, .poll = console_poll, .ioctl = console_ioctl,
+};
+
+/* ── VFS-backed files ────────────────────────────────────────────────── */
+
+static int64_t vnode_file_read(open_file_t *file, void *buffer, uint64_t count) {
+    int64_t result = vfs_read(file->vnode, buffer, file->position, count);
+    if (result > 0) file->position += (uint64_t)result;
+    return result;
+}
+
+static int64_t vnode_file_write(open_file_t *file, const void *buffer, uint64_t count) {
+    if (file->status_flags & O_APPEND) file->position = file->vnode->size;
+    int64_t result = vfs_write(file->vnode, buffer, file->position, count);
+    if (result > 0) file->position += (uint64_t)result;
+    return result;
+}
+
+static int vnode_file_poll(open_file_t *file) {
+    vnode_t *vn = file->vnode;
+    if (vn->ops && vn->ops->poll) return vn->ops->poll(vn, POLLIN | POLLOUT);
+    return POLLIN | POLLOUT;
+}
+
+/* Device nodes fill their buffers from interrupt handlers without notifying, so pollers re-check every tick. */
+static uint64_t vnode_file_next_event(open_file_t *file) {
+    vnode_t *vn = file->vnode;
+    return (vn->ops && vn->ops->poll) ? tick_count + 1 : 0;
+}
+
+static void vnode_file_release(open_file_t *file) { vfs_close(file->vnode); }
+
+static const file_operations_t vnode_file_operations = {
+    .read = vnode_file_read, .write = vnode_file_write, .poll = vnode_file_poll,
+    .next_event_tick = vnode_file_next_event, .release = vnode_file_release,
+};
+
+int open_file_from_vnode(vnode_t *vn, const char *path, uint32_t status_flags, open_file_t **out) {
+    char *path_copy = kmalloc(string_length(path) + 1);
+    open_file_t *file = open_file_create(&vnode_file_operations, status_flags, vn->type);
+    if (!path_copy || !file) { kfree(path_copy); kfree(file); return -ENOMEM; }
+    string_copy(path_copy, path, string_length(path) + 1);
+    vfs_retain(vn);
+    file->vnode = vn;
+    file->path  = path_copy;
+    *out = file;
+    return 0;
+}
+
+/* ── Descriptor tables ───────────────────────────────────────────────── */
+
+static fd_table_t *fd_table_allocate(void) {
+    fd_table_t *table = kmalloc(sizeof(fd_table_t));
+    if (!table) return NULL;
+    memory_set(table, 0, sizeof(fd_table_t));
+    table->reference_count = 1;
+    return table;
+}
+
 fd_table_t *fd_table_create(void) {
-    fd_table_t *fdt = phys_to_virt((uint64_t)pmm_alloc());
-    if (!fdt) return NULL;
+    fd_table_t *table = fd_table_allocate();
+    if (!table) return NULL;
+    open_file_t *console = open_file_create(&console_operations, O_RDWR, VFS_TYPE_CHR);
+    if (!console) { kfree(table); return NULL; }
+    for (int fd = 0; fd < 3; fd++) { table->files[fd] = console; open_file_retain(console); }
+    open_file_release(console);
+    return table;
+}
 
-    for (int i = 0; i < FD_MAX; i++) {
-        fdt->entries[i] = (fd_entry_t){ .type = FD_NONE, .flags = 0, .offset = 0 };
+fd_table_t *fd_table_copy(fd_table_t *source) {
+    fd_table_t *table = fd_table_allocate();
+    if (!table) return NULL;
+    for (int fd = 0; fd < FD_MAX; fd++) {
+        table->files[fd] = source->files[fd];
+        table->close_on_exec[fd] = source->close_on_exec[fd];
+        if (table->files[fd]) open_file_retain(table->files[fd]);
     }
-
-    // Standard streams
-    fdt->entries[0] = (fd_entry_t){ .type = FD_STDIN,  .flags = 0 }; // stdin
-    fdt->entries[1] = (fd_entry_t){ .type = FD_SERIAL, .flags = 0 }; // stdout
-    fdt->entries[2] = (fd_entry_t){ .type = FD_SERIAL, .flags = 0 }; // stderr
-
-    return fdt;
+    return table;
 }
 
-int fd_alloc(fd_table_t *fdt, fd_type_t type, uint32_t flags) {
-    for (int i = 3; i < FD_MAX; i++) {
-        if (fdt->entries[i].type == FD_NONE) {
-            fdt->entries[i] = (fd_entry_t){ .type = type, .flags = flags, .offset = 0 };
-            return i;
-        }
+void fd_table_release(fd_table_t *table) {
+    if (--table->reference_count > 0) return;
+    for (int fd = 0; fd < FD_MAX; fd++) if (table->files[fd]) open_file_release(table->files[fd]);
+    kfree(table);
+}
+
+void fd_table_close_on_exec(fd_table_t *table) {
+    for (int fd = 0; fd < FD_MAX; fd++) if (table->close_on_exec[fd]) fd_close(table, fd);
+}
+
+int fd_install(fd_table_t *table, open_file_t *file, int minimum_fd, int close_on_exec) {
+    for (int fd = minimum_fd < 0 ? 0 : minimum_fd; fd < FD_MAX; fd++) {
+        if (table->files[fd]) continue;
+        table->files[fd] = file;
+        table->close_on_exec[fd] = (uint8_t)(close_on_exec != 0);
+        return fd;
     }
-    return -1;
+    open_file_release(file);
+    return -EMFILE;
 }
 
-void fd_free(fd_table_t *fdt, int fd) {
-    if (fd < 0 || fd >= FD_MAX) return;
-    fdt->entries[fd] = (fd_entry_t){ .type = FD_NONE };
+int fd_install_at(fd_table_t *table, int fd, open_file_t *file, int close_on_exec) {
+    if (fd < 0 || fd >= FD_MAX) return -EBADF;
+    open_file_retain(file);
+    open_file_t *previous = table->files[fd];
+    table->files[fd] = file;
+    table->close_on_exec[fd] = (uint8_t)(close_on_exec != 0);
+    if (previous) open_file_release(previous);
+    return fd;
 }
 
-fd_entry_t *fd_get(fd_table_t *fdt, int fd) {
-    if (!fdt || fd < 0 || fd >= FD_MAX) return NULL;
-    if (fdt->entries[fd].type == FD_NONE) return NULL;
-    return &fdt->entries[fd];
+open_file_t *fd_get(fd_table_t *table, int fd) {
+    if (!table || fd < 0 || fd >= FD_MAX) return NULL;
+    return table->files[fd];
 }
 
-fd_table_t *fd_table_copy(fd_table_t *src) {
-    if (!src) return NULL;
-    fd_table_t *dst = phys_to_virt((uint64_t)pmm_alloc());
-    if (!dst) return NULL;
-    for (int i = 0; i < FD_MAX; i++) dst->entries[i] = src->entries[i];
-    return dst;
+int fd_close(fd_table_t *table, int fd) {
+    open_file_t *file = fd_get(table, fd);
+    if (!file) return -EBADF;
+    table->files[fd] = NULL;
+    table->close_on_exec[fd] = 0;
+    open_file_release(file);
+    return 0;
+}
+
+int file_wait_ready(open_file_t *file, int events) {
+    for (;;) {
+        int ready = file->operations->poll ? file->operations->poll(file) : events;
+        if (ready & (events | POLLERR | POLLHUP)) return 0;
+        if (file->status_flags & O_NONBLOCK) return -EAGAIN;
+        uint64_t deadline = file->operations->next_event_tick ? file->operations->next_event_tick(file) : 0;
+        if (linux_io_wait(deadline) == WAIT_INTERRUPTED) return -ERESTARTSYS;
+    }
 }

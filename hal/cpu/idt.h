@@ -1,6 +1,7 @@
 /* hal/cpu/idt.h — IDT setup and device interrupt vectors (see docs/drivers/platform.md). */
 #pragma once
 #include <stdint.h>
+#include "trap_frame.h"
 
 #define IDT_VECTOR_LEGACY_IRQ_BASE   32    /* ISA IRQ n arrives on vector 32 + n */
 #define IDT_VECTOR_DYNAMIC_FIRST     48    /* MSI/MSI-X vectors come from 48-239 */
@@ -16,3 +17,7 @@ void idt_load(void);
 void idt_register_handler(uint8_t vector, interrupt_handler_t handler, void *context);
 /* Reserve a free vector from the dynamic range and install the handler; returns -1 when none is left. */
 int  idt_allocate_vector(interrupt_handler_t handler, void *context);
+
+/* Called first for every CPU exception; returns 1 if it resolved the exception and execution may resume. */
+typedef int (*exception_hook_t)(trap_frame_t *frame);
+void idt_set_exception_hook(exception_hook_t hook);

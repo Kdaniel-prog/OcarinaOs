@@ -1,51 +1,54 @@
 #pragma once
 #include <stdint.h>
+#include "../../kernel/vfs/vfs.h"
+/* Open file descriptions (shared by dup/fork) and per-process descriptor tables. */
 
-#define FD_MAX 64
+#define FD_MAX 256
 
-typedef enum {
-    FD_NONE    = 0,
-    FD_SERIAL  = 1,    // serial console (stdout / stderr)
-    FD_STDIN   = 2,    // stdin placeholder (reads return -EAGAIN)
-    FD_VFS     = 3,    // VFS-backed file or device
-    FD_SOCK    = 4,    // Unix domain socket (AF_UNIX)
-    FD_PIPE    = 5,    // kernel anonymous pipe
-    FD_NETSOCK = 6,    // AF_INET TCP/UDP socket
-} fd_type_t;
+struct open_file;
 
-/* Forward declarations */
-struct vnode;
-struct unix_sock;
-struct pipe_obj;
-struct net_sock;
+typedef struct file_operations {
+    int64_t  (*read)(struct open_file *file, void *buffer, uint64_t count);
+    int64_t  (*write)(struct open_file *file, const void *buffer, uint64_t count);
+    int      (*poll)(struct open_file *file);             /* current POLLIN/POLLOUT/POLLHUP/POLLERR mask */
+    uint64_t (*next_event_tick)(struct open_file *file);  /* tick when readiness may change without a notify, 0 = never */
+    int64_t  (*ioctl)(struct open_file *file, uint64_t request, uint64_t argument);
+    void     (*release)(struct open_file *file);
+} file_operations_t;
 
-typedef struct {
-    fd_type_t        type;
-    uint32_t         flags;       // O_RDONLY / O_WRONLY / O_RDWR etc.
-    int64_t          offset;      // current file offset (for seekable fds)
-    struct vnode    *vnode;       // non-NULL for FD_VFS entries
-    struct unix_sock *socket;     // non-NULL for FD_SOCK entries
-    struct pipe_obj *pipe;        // non-NULL for FD_PIPE entries
-    int              pipe_write;  // 1=write end, 0=read end
-    struct net_sock *inet;        // non-NULL for FD_NETSOCK entries
-} fd_entry_t;
+typedef struct open_file {
+    int                      reference_count;
+    const file_operations_t *operations;
+    uint32_t                 status_flags;   /* O_ACCMODE | O_APPEND | O_NONBLOCK | O_PATH ... */
+    uint32_t                 type;           /* VFS_TYPE_* reported by fstat */
+    uint64_t                 position;
+    uint64_t                 directory_cursor;
+    vnode_t                 *vnode;          /* VFS-backed files and directories */
+    char                    *path;           /* absolute path of VFS-backed files */
+    void                    *private_data;
+} open_file_t;
 
-typedef struct {
-    fd_entry_t entries[FD_MAX];
+typedef struct fd_table {
+    int          reference_count;
+    open_file_t *files[FD_MAX];
+    uint8_t      close_on_exec[FD_MAX];
 } fd_table_t;
 
-// Allocate a new fd table pre-populated with stdin/stdout/stderr on serial.
-fd_table_t *fd_table_create(void);
+open_file_t *open_file_create(const file_operations_t *operations, uint32_t status_flags, uint32_t type);
+void         open_file_retain(open_file_t *file);
+void         open_file_release(open_file_t *file);
+/* Opens a VFS path as a file (path must be absolute); returns 0 or a negative errno. */
+int          open_file_from_vnode(vnode_t *vn, const char *path, uint32_t status_flags, open_file_t **out);
 
-// Allocate the next free fd slot (starting from 3) and assign it.
-// Returns the fd number or -1 if the table is full.
-int fd_alloc(fd_table_t *fdt, fd_type_t type, uint32_t flags);
-
-// Release a file descriptor slot.
-void fd_free(fd_table_t *fdt, int fd);
-
-// Look up a descriptor.  Returns NULL if fd is out of range or unused.
-fd_entry_t *fd_get(fd_table_t *fdt, int fd);
-
-// Duplicate an fd table (used by fork).
-fd_table_t *fd_table_copy(fd_table_t *src);
+fd_table_t  *fd_table_create(void);              /* descriptors 0, 1 and 2 on the console */
+fd_table_t  *fd_table_copy(fd_table_t *source);
+void         fd_table_release(fd_table_t *table);
+void         fd_table_close_on_exec(fd_table_t *table);
+/* Installs file at the lowest free descriptor >= minimum_fd and takes over the caller's reference. */
+int          fd_install(fd_table_t *table, open_file_t *file, int minimum_fd, int close_on_exec);
+/* Installs file at exactly fd, closing what was there; takes a new reference. */
+int          fd_install_at(fd_table_t *table, int fd, open_file_t *file, int close_on_exec);
+open_file_t *fd_get(fd_table_t *table, int fd);
+int          fd_close(fd_table_t *table, int fd);
+/* Blocks until poll reports one of events (or an error/hangup); -EAGAIN for O_NONBLOCK, -ERESTARTSYS on a signal. */
+int          file_wait_ready(open_file_t *file, int events);

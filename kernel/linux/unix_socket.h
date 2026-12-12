@@ -32,7 +32,11 @@ typedef enum {
     SOCK_ST_LISTENING  = 2,
     SOCK_ST_CONNECTING = 3,   /* client: waiting for accept */
     SOCK_ST_CONNECTED  = 4,
+    SOCK_ST_DISCONNECTED = 5,   /* the peer closed its end */
 } sock_state_t;
+
+#define UNIX_PASSED_FILES_MAX 16
+struct open_file;
 
 typedef struct unix_sock {
     sock_state_t  state;
@@ -52,6 +56,12 @@ typedef struct unix_sock {
     /* Pending fd transfers (SCM_RIGHTS) — received fds enqueued here */
     unix_pending_fd_t pending_fds[UNIX_PENDING_FDS];
     int               pd_head, pd_tail;
+
+    /* Open files received with SCM_RIGHTS, handed to the next recvmsg */
+    struct open_file *passed_files[UNIX_PASSED_FILES_MAX];
+    int               passed_head, passed_count;
+    int               has_file;         /* wrapped in an open file (0 = kernel-side endpoint) */
+    int               write_shutdown;   /* shutdown(SHUT_WR): the peer reads end-of-file */
 } unix_sock_t;
 
 /* Allocate / free sockets from static pool */

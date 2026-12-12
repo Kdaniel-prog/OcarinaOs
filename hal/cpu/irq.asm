@@ -67,11 +67,11 @@ section .text
 
 ; ── CPU exception stubs (vectors 0-31) ────────────────────────────────────────
 ; Each stub pushes (error_code=0 or real) and the vector number,
-; then jumps to isr_common which calls exception_handler(vector, error_code).
+; then jumps to isr_common which calls exception_dispatch(frame).
 ;
 ; Exceptions that push an error code: 8, 10, 11, 12, 13, 14, 17, 21, 29, 30
 
-extern exception_handler        ; void exception_handler(uint64_t vec, uint64_t err)
+extern exception_dispatch       ; void exception_dispatch(trap_frame_t *frame)
 
 %macro isr_noerr 1
 global isr_stub_%1
@@ -121,45 +121,30 @@ isr_noerr 29
 isr_err   30    ; #SX  Security Exception
 isr_noerr 31
 
-; ── Common exception entry ────────────────────────────────────────────────────
-; Stack on entry (from ring 0, no privilege change):
-;   [rsp+0]   = vector  (pushed by stub)
-;   [rsp+8]   = error_code (0 or real, pushed by stub or CPU)
-;   [rsp+16]  = rip   (pushed by CPU)
-;   [rsp+24]  = cs    (pushed by CPU)
-;   [rsp+32]  = rflags (pushed by CPU)
-;   [rsp+40]  = rsp   (pushed by CPU, only for ring change)
-;   [rsp+48]  = ss    (pushed by CPU, only for ring change)
+; Common exception entry: completes a trap_frame_t (hal/cpu/trap_frame.h) and calls exception_dispatch(frame).
+; The stub pushed error_code and vector; the CPU pushed rip, cs, rflags, rsp, ss.
+extern trap_return
 
 isr_common:
-    ; Save caller-saved registers (we don't restore them – this is a panic handler)
+    test qword [rsp + 24], 3        ; came from ring 3?
+    jz .kernel_entry
+    swapgs                          ; GS.base = per_cpu_data
+.kernel_entry:
     push rax
+    push rbx
     push rcx
     push rdx
-    push rdi
     push rsi
+    push rdi
+    push rbp
     push r8
     push r9
     push r10
     push r11
-
-    ; Stack layout after 9 pushes (frame indices from current RSP):
-    ;   [rsp + 9*8 +  0] = vector
-    ;   [rsp + 9*8 +  8] = error_code
-    ;   [rsp + 9*8 + 16] = faulting RIP  (pushed by CPU)
-    ;   [rsp + 9*8 + 24] = CS            (pushed by CPU)
-    ;   [rsp + 9*8 + 32] = RFLAGS        (pushed by CPU)
-    ;   [rsp + 9*8 + 40] = RSP           (pushed by CPU, always in 64-bit mode)
-    ;   [rsp + 9*8 + 48] = SS            (pushed by CPU, always in 64-bit mode)
-    mov rdi, [rsp + 9*8]        ; arg1: vector
-    mov rsi, [rsp + 9*8 + 8]    ; arg2: error_code
-    mov rdx, [rsp + 9*8 + 16]   ; arg3: faulting RIP
-    mov rcx, [rsp + 9*8 + 24]   ; arg4: CS (ring level: 0x08 = ring 0, 0x23 = ring 3)
-
-    call exception_handler       ; exception_handler(vec, err, rip, cs)
-
-    ; exception_handler halts – this is never reached
-    cli
-.hang:
-    hlt
-    jmp .hang
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    call exception_dispatch         ; returns only if the fault was resolved
+    jmp trap_return

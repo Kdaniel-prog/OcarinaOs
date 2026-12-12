@@ -10,6 +10,7 @@
 #define VMM_WRITABLE  (1ULL << 1)
 #define VMM_USER      (1ULL << 2)
 #define VMM_NX        (1ULL << 63)
+#define VMM_ADDRESS_MASK 0x000FFFFFFFFFF000ULL   /* physical address bits of a PTE */
 
 /* ── Virtual address space layout ───────────────────────────────────────── */
 #define KERNEL_BASE   0xFFFFFFFF80000000ULL   /* kernel -2 GB               */
@@ -40,6 +41,8 @@ pagemap_t *vmm_new_pagemap(void);
 void       vmm_map_page  (pagemap_t *pml4, uint64_t virt, uint64_t phys, uint64_t flags);
 void       vmm_unmap_page(pagemap_t *pml4, uint64_t virt);
 void       vmm_switch_pagemap(pagemap_t *pml4);
+/* Returns a pointer to the last-level PTE for virt, creating tables if create != 0 (NULL if absent). */
+uint64_t  *vmm_get_pte(pagemap_t *pml4, uint64_t virt, int create);
 
 /*
  * vmm_map_mmio — map a physical MMIO region into the kernel MMIO window.
