@@ -278,14 +278,13 @@ static int exception_signal(uint64_t vector, int32_t *code) {
     }
 }
 
-static int linux_exception_hook(trap_frame_t *frame) {
+static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
     linux_thread_t *thread = linux_current_thread();
     if (!thread) return 0;
     signal_information_t information = { 0 };
     int signal;
     if (frame->vector == EXCEPTION_PAGE_FAULT) {
-        uint64_t address;
-        __asm__ volatile ("mov %%cr2, %0" : "=r"(address));
+        uint64_t address = fault_address;
         if (address >= USER_SPACE_END) return 0;
         linux_process_t *process = thread->process;
         int result = process->address_space

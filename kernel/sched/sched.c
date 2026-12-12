@@ -1,256 +1,743 @@
-/* kernel/sched/sched.c — round-robin scheduler, wait queues and the idle loop (process lifecycle in process.c) */
+/* kernel/sched/sched.c — per-CPU EEVDF run queues, wake-ups, work stealing, wait queues and idle; see docs/scheduler.md. */
 #include "sched.h"
+#include "kernel_lock.h"
+#include "timer.h"
 #include "platform/serial.h"
+#include "platform/system_timer.h"
 #include "cpu/per_cpu.h"
 #include "cpu/gdt.h"
-#include "cpu/spinlock.h"
+#include "cpu/idt.h"
+#include "cpu/local_apic.h"
 #include "cpu/msr.h"
 #include "../../kernel/mm/vmm.h"
+#include "../../kernel/mm/pmm.h"
 #include <stddef.h>
 
-// One lock guards the run queue, every wait queue and thread states (see docs/drivers/platform.md).
-static spinlock_t scheduler_lock = SPINLOCK_INITIALIZER;
+#define NICE_0_WEIGHT                  1024
+#define NICE_LEVELS                    40
+#define BASE_SLICE_NANOSECONDS         3000000ULL    /* Linux EEVDF default on 4-8 CPUs */
+#define HOUSEKEEPING_TICK_NANOSECONDS  SYSTEM_TIMER_NANOSECONDS_PER_TICK
+#define LAG_LIMIT_SLICES               2
+#define ALL_CPUS                       (~0ULL)
+#define NO_CPU                         SMP_MAXIMUM_CPUS
+#define INITIAL_RFLAGS                 0x2           /* reserved bit 1; interrupts stay off until sched_thread_start */
+#define SELF_TEST_SWITCHES             3
 
-static thread_t *run_queue = NULL;   // circular list, head = next candidate
-static thread_t *current   = NULL;   // threads run on the bootstrap CPU only for now
-static thread_t  idle_thread;        // kmain's boot context; never on the run queue
-static process_t idle_process;
+/* Linux sched_prio_to_weight: each nice step changes the CPU share by about 10 %. */
+static const uint32_t nice_to_weight[NICE_LEVELS] = {
+    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+     9548,  7620,  6100,  4904,  3906,  3121,  2501,  1991,  1586,  1277,
+     1024,   820,   655,   526,   423,   335,   272,   215,   172,   137,
+      110,    87,    70,    56,    45,    36,    29,    23,    18,    15,
+};
+
+typedef struct {
+    spinlock_t      lock;
+    balanced_tree_t ready;               // runnable threads except current, ordered by virtual deadline
+    uint32_t        ready_count;
+    uint64_t        total_weight;        // ready threads + current when it is runnable
+    int64_t         weighted_vruntime;   // sum of weight * (vruntime - zero_vruntime) over the same threads
+    int64_t         zero_vruntime;       // reference point that keeps the sum small
+    thread_t       *current;
+    thread_t       *idle_thread;
+    thread_t       *previous;            // thread switched away from, finished by the incoming one
+    uint64_t        next_tick;           // housekeeping tick while busy
+    uint64_t        slice_end;           // monotonic time at which current's slice runs out
+    volatile uint32_t in_idle_loop;      // this CPU has reached sched_idle
+} run_queue_t;
+
+static run_queue_t run_queues[SMP_MAXIMUM_CPUS];
+static thread_t    idle_threads[SMP_MAXIMUM_CPUS];   // each CPU's boot context
+static process_t   idle_process;
+static volatile uint64_t scheduler_cpu_mask;          // CPUs that run threads
+static int  (*user_return_pending)(thread_t *thread);
+static void (*user_return_work)(trap_frame_t *frame);
 
 extern void thread_entry_trampoline(void);
-extern volatile uint64_t tick_count;   // hal/platform/system_timer.c
-static thread_t *sleeping_threads = NULL;   // threads in sched_block_current() with a deadline
 
-
-// ── Run queue (caller holds scheduler_lock) ───────────────────────────────────
-
-static void run_queue_insert(thread_t *thread) {
-    if (!run_queue) {
-        run_queue    = thread;
-        thread->next = thread;
-        return;
-    }
-    thread_t *tail = run_queue;
-    while (tail->next != run_queue) tail = tail->next;
-    tail->next   = thread;
-    thread->next = run_queue;
+static thread_t *thread_of(const balanced_tree_node_t *node) {
+    return BALANCED_TREE_ENTRY(node, thread_t, run_queue_node);
 }
 
-static void run_queue_remove(thread_t *thread) {
-    if (!run_queue) return;
-    if (run_queue == thread && thread->next == thread) {
-        run_queue = NULL;
-        return;
-    }
-    thread_t *previous = run_queue;
-    while (previous->next != thread) {
-        previous = previous->next;
-        if (previous == run_queue) return;
-    }
-    previous->next = thread->next;
-    if (run_queue == thread) run_queue = thread->next;
+static run_queue_t *current_run_queue(void) {
+    return &run_queues[per_cpu_current()->index];
 }
 
-static thread_t *run_queue_take_next_ready(void) {
-    if (!run_queue) return NULL;
-    thread_t *candidate = run_queue;
-    do {
-        if (candidate->state == THREAD_READY) {
-            run_queue = candidate->next;
-            return candidate;
-        }
-        candidate = candidate->next;
-    } while (candidate != run_queue);
-    return NULL;
+static int is_idle_thread(const thread_t *thread) {
+    return thread->process == &idle_process;
+}
+
+// ── Virtual time (EEVDF) ──────────────────────────────────────────────────────
+
+static int64_t virtual_from_real(uint64_t nanoseconds, uint32_t weight) {
+    return (int64_t)(nanoseconds * NICE_0_WEIGHT / weight);
+}
+
+static uint64_t real_from_virtual(int64_t virtual_nanoseconds, uint32_t weight) {
+    return virtual_nanoseconds > 0 ? (uint64_t)virtual_nanoseconds * weight / NICE_0_WEIGHT : 0;
+}
+
+static int64_t virtual_slice(const thread_t *thread) {
+    return virtual_from_real(BASE_SLICE_NANOSECONDS, thread->weight);
+}
+
+static int deadline_less(const balanced_tree_node_t *first, const balanced_tree_node_t *second) {
+    const thread_t *first_thread = thread_of(first), *second_thread = thread_of(second);
+    if (first_thread->virtual_deadline != second_thread->virtual_deadline)
+        return first_thread->virtual_deadline < second_thread->virtual_deadline;
+    return first_thread < second_thread;
+}
+
+static void update_subtree_minimum(balanced_tree_node_t *node) {
+    thread_t *thread = thread_of(node);
+    int64_t minimum = thread->vruntime;
+    if (node->left && thread_of(node->left)->subtree_minimum_vruntime < minimum) minimum = thread_of(node->left)->subtree_minimum_vruntime;
+    if (node->right && thread_of(node->right)->subtree_minimum_vruntime < minimum) minimum = thread_of(node->right)->subtree_minimum_vruntime;
+    thread->subtree_minimum_vruntime = minimum;
+}
+
+/* Eligible means lag >= 0: vruntime <= the weighted average V, compared without a division. */
+static int vruntime_eligible(const run_queue_t *queue, int64_t vruntime) {
+    return (vruntime - queue->zero_vruntime) * (int64_t)queue->total_weight <= queue->weighted_vruntime;
+}
+
+static int64_t average_vruntime(const run_queue_t *queue) {
+    if (!queue->total_weight) return queue->zero_vruntime;
+    return queue->zero_vruntime + queue->weighted_vruntime / (int64_t)queue->total_weight;
+}
+
+static void account_add(run_queue_t *queue, const thread_t *thread) {
+    queue->total_weight += thread->weight;
+    queue->weighted_vruntime += (int64_t)thread->weight * (thread->vruntime - queue->zero_vruntime);
+}
+
+static void account_remove(run_queue_t *queue, const thread_t *thread) {
+    queue->total_weight -= thread->weight;
+    queue->weighted_vruntime -= (int64_t)thread->weight * (thread->vruntime - queue->zero_vruntime);
+}
+
+static void move_zero_vruntime(run_queue_t *queue) {
+    int64_t minimum = queue->zero_vruntime;
+    int found = 0;
+    thread_t *current = queue->current;
+    if (current != queue->idle_thread && current->state == THREAD_RUNNING) { minimum = current->vruntime; found = 1; }
+    if (queue->ready.root) {
+        int64_t tree_minimum = thread_of(queue->ready.root)->subtree_minimum_vruntime;
+        if (!found || tree_minimum < minimum) minimum = tree_minimum;
+        found = 1;
+    }
+    if (!found) return;
+    queue->weighted_vruntime -= (minimum - queue->zero_vruntime) * (int64_t)queue->total_weight;
+    queue->zero_vruntime = minimum;
+}
+
+/* Lag is kept across sleeps and migrations, clamped so a long sleeper gets no burst of extra CPU. */
+static void save_lag(const run_queue_t *queue, thread_t *thread) {
+    int64_t limit = LAG_LIMIT_SLICES * virtual_slice(thread);
+    int64_t lag = average_vruntime(queue) - thread->vruntime;
+    thread->lag = lag > limit ? limit : (lag < -limit ? -limit : lag);
+}
+
+static void ready_insert(run_queue_t *queue, thread_t *thread) {
+    thread->queued = 1;
+    balanced_tree_insert(&queue->ready, &thread->run_queue_node);
+    queue->ready_count++;
+}
+
+static void ready_remove(run_queue_t *queue, thread_t *thread) {
+    balanced_tree_remove(&queue->ready, &thread->run_queue_node);
+    thread->queued = 0;
+    queue->ready_count--;
+}
+
+/* Thread joins the queue: vruntime from its saved lag, a fresh virtual deadline one slice ahead. */
+static void enqueue(run_queue_t *queue, thread_t *thread) {
+    thread->vruntime = average_vruntime(queue) - thread->lag;
+    thread->virtual_deadline = thread->vruntime + virtual_slice(thread);
+    thread->state = THREAD_READY;
+    account_add(queue, thread);
+    ready_insert(queue, thread);
+}
+
+static void leave_queue_accounting(run_queue_t *queue, thread_t *thread) {
+    save_lag(queue, thread);
+    account_remove(queue, thread);
+}
+
+/* Charges the running thread; returns 1 when its slice ran out (it then gets the next virtual deadline). */
+static int account_current(run_queue_t *queue, uint64_t now) {
+    thread_t *current = queue->current;
+    if (current == queue->idle_thread || now <= current->execution_start) return 0;
+    uint64_t delta = now - current->execution_start;
+    current->execution_start = now;
+    current->runtime_nanoseconds += delta;
+    int64_t virtual_delta = virtual_from_real(delta, current->weight);
+    current->vruntime += virtual_delta;
+    queue->weighted_vruntime += (int64_t)current->weight * virtual_delta;
+    if (current->vruntime < current->virtual_deadline) return 0;
+    current->virtual_deadline = current->vruntime + virtual_slice(current);
+    return 1;
+}
+
+/* Earliest virtual deadline among eligible threads, O(log n) through the subtree minimum vruntime. */
+static thread_t *pick_eligible(const run_queue_t *queue) {
+    balanced_tree_node_t *node = queue->ready.root;
+    while (node) {
+        if (node->left && vruntime_eligible(queue, thread_of(node->left)->subtree_minimum_vruntime)) { node = node->left; continue; }
+        if (vruntime_eligible(queue, thread_of(node)->vruntime)) return thread_of(node);
+        node = node->right;
+        if (node && !vruntime_eligible(queue, thread_of(node)->subtree_minimum_vruntime)) break;
+    }
+    balanced_tree_node_t *first = balanced_tree_first(&queue->ready);
+    return first ? thread_of(first) : NULL;
+}
+
+// ── CPU selection, IPIs, work stealing ────────────────────────────────────────
+
+static void run_queue_lock_pair(run_queue_t *first, run_queue_t *second) {
+    if (first == second) { spinlock_acquire(&first->lock); return; }
+    if (first < second) { spinlock_acquire(&first->lock); spinlock_acquire(&second->lock); return; }
+    spinlock_acquire(&second->lock);
+    spinlock_acquire(&first->lock);
+}
+
+static void run_queue_unlock_pair(run_queue_t *first, run_queue_t *second) {
+    spinlock_release(&first->lock);
+    if (first != second) spinlock_release(&second->lock);
+}
+
+static int cpu_available(uint32_t cpu) {
+    const run_queue_t *queue = &run_queues[cpu];
+    return queue->in_idle_loop && queue->current == queue->idle_thread && !queue->ready_count;
+}
+
+static uint64_t allowed_cpus(const thread_t *thread) {
+    uint64_t allowed = thread->affinity_mask & scheduler_cpu_mask;
+    return allowed ? allowed : scheduler_cpu_mask;
+}
+
+/* Prefer the last CPU when it is idle, then any idle allowed CPU, then the allowed CPU with the fewest ready threads. */
+static uint32_t select_cpu(const thread_t *thread, uint32_t previous_cpu) {
+    uint64_t allowed = allowed_cpus(thread);
+    if ((allowed & (1ULL << previous_cpu)) && cpu_available(previous_cpu)) return previous_cpu;
+    uint32_t best = NO_CPU, best_load = 0;
+    for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++) {
+        if (!(allowed & (1ULL << cpu))) continue;
+        if (cpu_available(cpu)) return cpu;
+        uint32_t load = run_queues[cpu].ready_count + (run_queues[cpu].current != run_queues[cpu].idle_thread);
+        if (best == NO_CPU || load < best_load || (load == best_load && cpu == previous_cpu)) { best = cpu; best_load = load; }
+    }
+    return best;
+}
+
+static void request_reschedule(uint32_t cpu_index) {
+    per_cpu_t *cpu = &per_cpu_blocks[cpu_index];
+    if (cpu == per_cpu_current()) { cpu->reschedule_requested = 1; return; }
+    if (__atomic_exchange_n(&cpu->reschedule_requested, 1, __ATOMIC_SEQ_CST)) return;
+    local_apic_send_ipi(cpu->local_apic_id, IDT_VECTOR_RESCHEDULE);
+}
+
+/* Wake-up preemption: an eligible thread with an earlier virtual deadline takes the CPU (low latency for interactive threads). */
+static void check_preempt(const run_queue_t *queue, const thread_t *woken, uint32_t cpu) {
+    const thread_t *current = queue->current;
+    if (current == queue->idle_thread ||
+        (vruntime_eligible(queue, woken->vruntime) && woken->virtual_deadline < current->virtual_deadline))
+        request_reschedule(cpu);
+}
+
+/* Queue a runnable thread that is in no run queue (new, or moved off a CPU it may not use). */
+static void place_thread(thread_t *thread) {
+    uint32_t cpu = select_cpu(thread, thread->cpu);
+    run_queue_t *queue = &run_queues[cpu];
+    uint64_t flags = spinlock_acquire_save(&queue->lock);
+    thread->cpu = cpu;
+    enqueue(queue, thread);
+    check_preempt(queue, thread, cpu);
+    spinlock_release_restore(&queue->lock, flags);
+}
+
+/* In-order search: the first ready thread that may run on cpu. */
+static thread_t *find_movable(balanced_tree_node_t *node, uint64_t cpu_bit) {
+    if (!node) return NULL;
+    thread_t *found = find_movable(node->left, cpu_bit);
+    if (found) return found;
+    if (thread_of(node)->affinity_mask & cpu_bit) return thread_of(node);
+    return find_movable(node->right, cpu_bit);
+}
+
+/* An idle CPU takes one ready thread from the busiest run queue; returns 1 if it got one. */
+static int steal_thread(uint32_t thief) {
+    uint32_t victim = NO_CPU, most_ready = 0;
+    for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++) {
+        if (cpu == thief || !(scheduler_cpu_mask & (1ULL << cpu))) continue;
+        if (run_queues[cpu].ready_count > most_ready) { most_ready = run_queues[cpu].ready_count; victim = cpu; }
+    }
+    if (victim == NO_CPU) return 0;
+    run_queue_t *own = &run_queues[thief], *busiest = &run_queues[victim];
+    run_queue_lock_pair(own, busiest);
+    thread_t *stolen = find_movable(busiest->ready.root, 1ULL << thief);
+    if (stolen) {
+        ready_remove(busiest, stolen);
+        leave_queue_accounting(busiest, stolen);
+        stolen->cpu = thief;
+        enqueue(own, stolen);
+    }
+    run_queue_unlock_pair(own, busiest);
+    return stolen != NULL;
+}
+
+/* A busy CPU with waiting threads wakes one idle CPU, which then steals. */
+static void kick_idle_cpu(void) {
+    for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++) {
+        if (!(scheduler_cpu_mask & (1ULL << cpu)) || !per_cpu_blocks[cpu].idle) continue;
+        request_reschedule(cpu);
+        return;
+    }
 }
 
 // ── Switching ─────────────────────────────────────────────────────────────────
 
-thread_t *sched_current(void) { return current; }
+thread_t *sched_current(void) { return per_cpu_current()->current_thread; }
 
-// ── Timed blocking (Linux personality sleeps: docs/linux-abi.md) ─────────────
+uint32_t sched_current_cpu(void) { return per_cpu_current()->index; }
 
-/* Wakes threads whose sched_block_current deadline passed; caller holds scheduler_lock. */
-static void wake_expired_sleepers(void) {
-    thread_t **link = &sleeping_threads;
-    while (*link) {
-        thread_t *thread = *link;
-        if (tick_count < thread->wake_tick) { link = &thread->sleep_next; continue; }
-        *link = thread->sleep_next;
-        thread->sleep_next = NULL;
-        thread->wake_tick  = 0;
-        if (thread->state == THREAD_BLOCKED) { thread->state = THREAD_READY; run_queue_insert(thread); }
-    }
+uint64_t sched_online_cpu_mask(void) { return scheduler_cpu_mask; }
+
+uint64_t sched_thread_runtime(const thread_t *thread) {
+    uint64_t runtime = thread->runtime_nanoseconds;
+    if (thread == sched_current()) runtime += system_timer_nanoseconds() - thread->execution_start;
+    return runtime;
 }
 
-static void sleep_list_remove(thread_t *thread) {
-    thread_t **link = &sleeping_threads;
-    while (*link && *link != thread) link = &(*link)->sleep_next;
-    if (*link) *link = thread->sleep_next;
-    thread->sleep_next = NULL;
-    thread->wake_tick  = 0;
+int sched_thread_finished(const thread_t *thread) {
+    return thread->state == THREAD_DEAD && !__atomic_load_n(&thread->on_cpu, __ATOMIC_ACQUIRE);
 }
 
-/* Entered with scheduler_lock held and interrupts off; the lock passes to the next thread, which releases it. */
-static void sched_switch_locked(uint64_t flags) {
-    if (sleeping_threads) wake_expired_sleepers();
-    if (current != &idle_thread) {
-        if (current->state == THREAD_RUNNING) current->state = THREAD_READY;
-        else if (current->state != THREAD_READY) run_queue_remove(current);
+static uint64_t scheduler_deadline(run_queue_t *queue, uint64_t now) {
+    // kmain's boot code runs as the idle thread before sched_idle(); it still needs tick_count to advance.
+    if (queue->current == queue->idle_thread && queue->in_idle_loop) return 0;
+    if (now >= queue->next_tick) queue->next_tick = now + HOUSEKEEPING_TICK_NANOSECONDS;
+    uint64_t deadline = queue->next_tick;
+    if (queue->ready_count && queue->slice_end > now && queue->slice_end < deadline) deadline = queue->slice_end;
+    return deadline;
+}
+
+/* The outgoing thread goes back to the tree, leaves the CPU (blocked, dead) or is moved after the switch. */
+static void put_previous(run_queue_t *queue, thread_t *previous, uint32_t cpu, uint64_t now) {
+    account_current(queue, now);
+    if (previous->state == THREAD_BLOCKED && previous->wakeup_pending) {
+        previous->wakeup_pending = 0;
+        previous->state = THREAD_RUNNING;
     }
-    thread_t *next = run_queue_take_next_ready();
-    if (!next) next = (current->state == THREAD_READY) ? current : &idle_thread;
-    if (next == current) {
-        current->state = THREAD_RUNNING;
-        spinlock_release_restore(&scheduler_lock, flags);
+    if (previous->state != THREAD_RUNNING) {
+        leave_queue_accounting(queue, previous);
         return;
     }
+    previous->state = THREAD_READY;
+    if (previous->affinity_mask & (1ULL << cpu)) {
+        ready_insert(queue, previous);
+        return;
+    }
+    leave_queue_accounting(queue, previous);
+    previous->migrate_after_switch = 1;
+}
 
-    thread_t *previous = current;
-    current = next;
-    current->state = THREAD_RUNNING;
+/* Runs on the incoming thread right after context_switch, with the run queue lock taken by the outgoing one. */
+static void finish_switch(run_queue_t *queue) {
+    thread_t *previous = queue->previous;
+    int migrate = previous->migrate_after_switch;
+    previous->migrate_after_switch = 0;
+    __atomic_store_n(&previous->on_cpu, 0, __ATOMIC_RELEASE);
+    spinlock_release(&queue->lock);
+    if (migrate) place_thread(previous);
+}
 
+static void switch_to(run_queue_t *queue, per_cpu_t *cpu, thread_t *previous, thread_t *next, uint64_t now) {
+    queue->previous = previous;
+    queue->current = next;
+    cpu->current_thread = next;
+    next->state = THREAD_RUNNING;
+    next->on_cpu = 1;
+    next->cpu = cpu->index;
+    next->execution_start = now;
+    queue->slice_end = now + real_from_virtual(next->virtual_deadline - next->vruntime, next->weight);
     // Syscall entry and ring-3 interrupts must land on the incoming thread's kernel stack.
     if (next->kernel_stack) {
-        uint64_t kernel_stack_top = (uint64_t)next->kernel_stack;
-        per_cpu_data.kernel_rsp = kernel_stack_top;
-        gdt_set_tss_rsp0(kernel_stack_top);
+        cpu->kernel_rsp = (uint64_t)next->kernel_stack;
+        gdt_set_tss_rsp0(cpu->index, (uint64_t)next->kernel_stack);
     }
-
     // The kernel never touches SSE, so the live FPU registers belong to the previous thread's user code.
     if (previous->fpu_state) __asm__ volatile ("fxsave (%0)" :: "r"(previous->fpu_state) : "memory");
     if (next->fpu_state)     __asm__ volatile ("fxrstor (%0)" :: "r"(next->fpu_state) : "memory");
     msr_write(MSR_FS_BASE, next->fs_base);
-
-    context_switch(&previous->ctx, &next->ctx, (uint64_t)next->process->pagemap);
-    spinlock_release_restore(&scheduler_lock, flags);
+    uint64_t pagemap = (uint64_t)next->process->pagemap;
+    __atomic_store_n(&cpu->active_pagemap, pagemap, __ATOMIC_SEQ_CST);
+    timer_program_current_cpu(scheduler_deadline(queue, now));
+    context_switch(&previous->saved_stack_pointer, next->saved_stack_pointer, pagemap);
+    finish_switch(current_run_queue());
 }
 
-/* First code of every new thread (called from thread_entry_trampoline): finish the switch that started it. */
+/* Interrupts off, no lock held. The kernel lock is dropped while the thread is switched out. */
+static void schedule(void) {
+    thread_t *previous = sched_current();
+    uint32_t kernel_lock_depth = kernel_lock_release_for_switch(previous);
+    per_cpu_t *cpu = per_cpu_current();
+    run_queue_t *queue = &run_queues[cpu->index];
+    spinlock_acquire(&queue->lock);
+    cpu->reschedule_requested = 0;
+    uint64_t now = system_timer_nanoseconds();
+    system_timer_update_ticks(now);
+    if (previous != queue->idle_thread) put_previous(queue, previous, cpu->index, now);
+    thread_t *next = pick_eligible(queue);
+    if (next) ready_remove(queue, next);
+    else next = queue->idle_thread;
+    move_zero_vruntime(queue);
+    if (next == previous) {
+        previous->state = THREAD_RUNNING;
+        queue->slice_end = now + real_from_virtual(previous->virtual_deadline - previous->vruntime, previous->weight);
+        timer_program_current_cpu(scheduler_deadline(queue, now));
+        spinlock_release(&queue->lock);
+    } else {
+        switch_to(queue, cpu, previous, next, now);
+    }
+    kernel_lock_reacquire(previous, kernel_lock_depth);
+}
+
+/* First code of every new thread (called from thread_entry_trampoline): finish the switch, take the kernel lock. */
 void sched_thread_start(void) {
-    spinlock_release(&scheduler_lock);
+    finish_switch(current_run_queue());
+    kernel_lock_reacquire(sched_current(), 1);
     __asm__ volatile("sti");
 }
 
 void sched_prepare_thread_context(thread_t *thread, uint8_t *stack_top, void (*entry)(void)) {
-    stack_top -= sizeof(uint64_t);
-    *(uint64_t *)stack_top = (uint64_t)thread_entry_trampoline;
-    thread->ctx = (thread_ctx_t){0};
-    thread->ctx.rbx = (uint64_t)entry;
-    thread->ctx.rsp = (uint64_t)stack_top;
+    uint64_t *stack = (uint64_t *)stack_top;
+    *--stack = (uint64_t)thread_entry_trampoline;   // return address of context_switch
+    *--stack = INITIAL_RFLAGS;
+    *--stack = (uint64_t)entry;                      // rbx
+    for (int register_index = 0; register_index < 5; register_index++) *--stack = 0;   // rbp, r12-r15
+    thread->saved_stack_pointer = (uint64_t)stack;
+}
+
+static void sleep_timer_expired(timer_event_t *timer) {
+    sched_wake(BALANCED_TREE_ENTRY(timer, thread_t, sleep_timer));
+}
+
+void sched_initialize_thread(thread_t *thread) {
+    thread_t *parent = sched_current();
+    int inherit = parent && !is_idle_thread(parent);
+    thread->nice = inherit ? parent->nice : 0;
+    thread->weight = nice_to_weight[thread->nice - SCHED_NICE_MINIMUM];
+    thread->affinity_mask = inherit ? parent->affinity_mask : ALL_CPUS;
+    thread->cpu = parent ? parent->cpu : 0;
+    timer_event_initialize(&thread->sleep_timer, sleep_timer_expired);
 }
 
 void sched_add_thread(thread_t *thread) {
-    uint64_t flags = spinlock_acquire_save(&scheduler_lock);
-    thread->state = THREAD_READY;
-    run_queue_insert(thread);
-    spinlock_release_restore(&scheduler_lock, flags);
+    thread->lag = 0;
+    place_thread(thread);
 }
 
 void sched_yield(void) {
-    uint64_t flags = spinlock_acquire_save(&scheduler_lock);
-    sched_switch_locked(flags);
-}
-
-void sched_block_current(uint64_t wake_tick) {
-    uint64_t flags = spinlock_acquire_save(&scheduler_lock);
-    current->state     = THREAD_BLOCKED;
-    current->wake_tick = wake_tick;
-    if (wake_tick) { current->sleep_next = sleeping_threads; sleeping_threads = current; }
-    sched_switch_locked(flags);
-}
-
-void sched_wake(thread_t *thread) {
-    uint64_t flags = spinlock_acquire_save(&scheduler_lock);
-    if (thread->state == THREAD_BLOCKED) {
-        if (thread->wake_tick) sleep_list_remove(thread);
-        thread->state = THREAD_READY;
-        run_queue_insert(thread);
+    uint64_t flags = interrupts_save_and_disable();
+    run_queue_t *queue = current_run_queue();
+    spinlock_acquire(&queue->lock);
+    thread_t *current = queue->current;
+    if (current != queue->idle_thread) {
+        account_current(queue, system_timer_nanoseconds());
+        current->virtual_deadline = current->vruntime + virtual_slice(current);
     }
-    spinlock_release_restore(&scheduler_lock, flags);
+    spinlock_release(&queue->lock);
+    schedule();
+    interrupts_restore(flags);
 }
 
-thread_t *sched_run_queue_head(void) {
-    return run_queue;
+/* The idle context cannot block: it waits for an interrupt (a wake-up sends a reschedule IPI). */
+static void idle_thread_wait(thread_t *idle, uint64_t deadline) {
+    if (deadline) timer_event_arm(&idle->sleep_timer, deadline);
+    if (!idle->wakeup_pending) __asm__ volatile("sti; hlt; cli");
+    idle->wakeup_pending = 0;
+    if (deadline) timer_event_cancel(&idle->sleep_timer);
+}
+
+void sched_block_current(uint64_t deadline) {
+    uint64_t flags = interrupts_save_and_disable();
+    thread_t *thread = sched_current();
+    if (is_idle_thread(thread)) {
+        idle_thread_wait(thread, deadline);
+    } else {
+        if (deadline) timer_event_arm(&thread->sleep_timer, deadline);
+        thread->state = THREAD_BLOCKED;
+        schedule();
+        if (deadline) timer_event_cancel(&thread->sleep_timer);
+    }
+    interrupts_restore(flags);
+}
+
+/* The permit (wakeup_pending) closes the race with a thread that is still on its way into schedule(). */
+void sched_wake(thread_t *thread) {
+    __atomic_store_n(&thread->wakeup_pending, 1, __ATOMIC_SEQ_CST);
+    uint64_t flags = interrupts_save_and_disable();
+    if (is_idle_thread(thread)) {
+        request_reschedule(thread->cpu);
+        interrupts_restore(flags);
+        return;
+    }
+    for (;;) {
+        uint32_t source_cpu = thread->cpu;
+        uint32_t target_cpu = select_cpu(thread, source_cpu);
+        run_queue_t *source = &run_queues[source_cpu], *target = &run_queues[target_cpu];
+        run_queue_lock_pair(source, target);
+        if (thread->cpu != source_cpu) { run_queue_unlock_pair(source, target); continue; }
+        if (thread->state == THREAD_BLOCKED && !thread->on_cpu) {
+            thread->wakeup_pending = 0;
+            thread->cpu = target_cpu;
+            enqueue(target, thread);
+            check_preempt(target, thread, target_cpu);
+        }
+        run_queue_unlock_pair(source, target);
+        break;
+    }
+    interrupts_restore(flags);
+}
+
+// ── Affinity and nice ─────────────────────────────────────────────────────────
+
+/* Locks the run queue the thread belongs to; thread->cpu only changes under that lock. */
+static run_queue_t *lock_thread_run_queue(const thread_t *thread) {
+    for (;;) {
+        uint32_t cpu = thread->cpu;
+        run_queue_t *queue = &run_queues[cpu];
+        spinlock_acquire(&queue->lock);
+        if (thread->cpu == cpu) return queue;
+        spinlock_release(&queue->lock);
+    }
+}
+
+int sched_set_affinity(thread_t *thread, uint64_t mask) {
+    if (!(mask & scheduler_cpu_mask)) return -1;
+    uint64_t flags = interrupts_save_and_disable();
+    run_queue_t *queue = lock_thread_run_queue(thread);
+    thread->affinity_mask = mask;
+    uint64_t cpu_bit = 1ULL << thread->cpu;
+    int move = thread->queued && !(mask & cpu_bit);
+    if (move) {
+        ready_remove(queue, thread);
+        leave_queue_accounting(queue, thread);
+    } else if (queue->current == thread && !(mask & cpu_bit)) {
+        request_reschedule(thread->cpu);
+    }
+    spinlock_release(&queue->lock);
+    if (move) place_thread(thread);
+    interrupts_restore(flags);
+    return 0;
+}
+
+/* Re-weighting keeps the virtual lag, as Linux reweight_entity does. */
+void sched_set_nice(thread_t *thread, int nice) {
+    if (nice < SCHED_NICE_MINIMUM) nice = SCHED_NICE_MINIMUM;
+    if (nice > SCHED_NICE_MAXIMUM) nice = SCHED_NICE_MAXIMUM;
+    uint64_t flags = interrupts_save_and_disable();
+    run_queue_t *queue = lock_thread_run_queue(thread);
+    int accounted = thread->queued || (queue->current == thread && thread->state == THREAD_RUNNING);
+    if (thread->queued) ready_remove(queue, thread);
+    if (accounted) leave_queue_accounting(queue, thread);
+    thread->nice = nice;
+    thread->weight = nice_to_weight[nice - SCHED_NICE_MINIMUM];
+    if (accounted) {
+        thread->vruntime = average_vruntime(queue) - thread->lag;
+        thread->virtual_deadline = thread->vruntime + virtual_slice(thread);
+        account_add(queue, thread);
+    }
+    if (thread->state == THREAD_READY && accounted) ready_insert(queue, thread);
+    spinlock_release(&queue->lock);
+    interrupts_restore(flags);
+}
+
+// ── Timer tick and the way back to user mode ──────────────────────────────────
+
+uint64_t sched_timer_tick(uint64_t now) {
+    per_cpu_t *cpu = per_cpu_current();
+    run_queue_t *queue = &run_queues[cpu->index];
+    spinlock_acquire(&queue->lock);
+    int waiting = queue->ready_count != 0;
+    int busy = queue->current != queue->idle_thread;
+    if (busy && (account_current(queue, now) || now >= queue->slice_end) && waiting)
+        cpu->reschedule_requested = 1;
+    uint64_t deadline = scheduler_deadline(queue, now);
+    spinlock_release(&queue->lock);
+    // An idle CPU runs its own woken threads; only a busy one asks an idle CPU to steal.
+    if (waiting && busy) kick_idle_cpu();
+    return deadline;
+}
+
+void sched_set_user_return_hooks(int (*pending)(thread_t *thread), void (*work)(trap_frame_t *frame)) {
+    user_return_pending = pending;
+    user_return_work = work;
+}
+
+/* interrupt_common, after the handler: an interrupt from user mode lets the personality deliver signals. */
+void sched_user_interrupt_return(trap_frame_t *frame) {
+    thread_t *thread = sched_current();
+    if (is_idle_thread(thread) || !user_return_pending || !user_return_pending(thread)) return;
+    __asm__ volatile("sti");
+    kernel_lock_acquire();
+    user_return_work(frame);
+    __asm__ volatile("cli");
+}
+
+/* trap_return, for every return to ring 3: drop the kernel lock, then take a requested reschedule. */
+void scheduler_return_to_user(void) {
+    kernel_lock_release_all();
+    __asm__ volatile("cli");
+    while (per_cpu_current()->reschedule_requested) {
+        schedule();
+        __asm__ volatile("cli");
+    }
 }
 
 // ── Wait queues ───────────────────────────────────────────────────────────────
 
+static void wait_queue_unlink(wait_queue_t *queue, thread_t *thread) {
+    thread_t **link = &queue->head;
+    while (*link && *link != thread) link = &(*link)->wait_next;
+    if (*link) *link = thread->wait_next;
+    thread->wait_next = NULL;
+}
+
 void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context) {
+    thread_t *self = sched_current();
     for (;;) {
-        uint64_t flags = spinlock_acquire_save(&scheduler_lock);
+        uint64_t flags = spinlock_acquire_save(&queue->lock);
+        wait_queue_unlink(queue, self);
         if (condition(context)) {
-            spinlock_release_restore(&scheduler_lock, flags);
+            spinlock_release_restore(&queue->lock, flags);
             return;
         }
-        if (current == &idle_thread) {
-            // The idle context cannot block: sleep until the next interrupt, then re-check.
-            spinlock_release(&scheduler_lock);
+        if (is_idle_thread(self)) {
+            spinlock_release(&queue->lock);
             __asm__ volatile("sti; hlt");
             interrupts_restore(flags);
             continue;
         }
-        current->state     = THREAD_BLOCKED;
-        current->wait_next = queue->head;
-        queue->head        = current;
-        sched_switch_locked(flags);
+        self->wait_next = queue->head;
+        queue->head = self;
+        self->state = THREAD_BLOCKED;
+        spinlock_release(&queue->lock);
+        schedule();
+        interrupts_restore(flags);
     }
 }
 
+/* Wakes under the queue lock, so a woken thread cannot re-queue itself while the list is walked. */
 void wait_queue_wake_all(wait_queue_t *queue) {
-    uint64_t flags = spinlock_acquire_save(&scheduler_lock);
+    uint64_t flags = spinlock_acquire_save(&queue->lock);
     thread_t *thread = queue->head;
     queue->head = NULL;
     while (thread) {
         thread_t *following = thread->wait_next;
         thread->wait_next = NULL;
-        if (thread->state == THREAD_BLOCKED) {
-            thread->state = THREAD_READY;
-            run_queue_insert(thread);
-        }
+        sched_wake(thread);
         thread = following;
     }
-    spinlock_release_restore(&scheduler_lock, flags);
+    spinlock_release_restore(&queue->lock, flags);
 }
 
 // ── Idle ──────────────────────────────────────────────────────────────────────
 
-static int run_queue_has_ready_thread(void) {
-    if (!run_queue) return 0;
-    thread_t *candidate = run_queue;
-    do {
-        if (candidate->state == THREAD_READY) return 1;
-        candidate = candidate->next;
-    } while (candidate != run_queue);
-    return 0;
+/* Makes the calling CPU's boot context its idle thread. */
+static void run_queue_prepare_current_cpu(void) {
+    per_cpu_t *cpu = per_cpu_current();
+    run_queue_t *queue = &run_queues[cpu->index];
+    thread_t *idle = &idle_threads[cpu->index];
+    idle->state   = THREAD_RUNNING;
+    idle->process = &idle_process;
+    idle->cpu     = cpu->index;
+    idle->on_cpu  = 1;
+    timer_event_initialize(&idle->sleep_timer, sleep_timer_expired);
+    queue->lock = (spinlock_t)SPINLOCK_INITIALIZER;
+    queue->ready = (balanced_tree_t){ .root = NULL, .less = deadline_less, .update = update_subtree_minimum };
+    queue->idle_thread = idle;
+    queue->current = idle;
+    cpu->current_thread = idle;
+    cpu->active_pagemap = (uint64_t)kernel_pagemap;
 }
 
 void sched_idle(void) {
+    __asm__ volatile("cli");
+    per_cpu_t *cpu = per_cpu_current();
+    if (!run_queues[cpu->index].idle_thread) run_queue_prepare_current_cpu();
+    kernel_lock_release_all();
+    run_queues[cpu->index].in_idle_loop = 1;
+    __atomic_or_fetch(&scheduler_cpu_mask, 1ULL << cpu->index, __ATOMIC_SEQ_CST);
     for (;;) {
-        uint64_t flags = spinlock_acquire_save(&scheduler_lock);
-        if (sleeping_threads) wake_expired_sleepers();
-        if (run_queue_has_ready_thread()) {
-            sched_switch_locked(flags);
+        cpu = per_cpu_current();
+        run_queue_t *queue = &run_queues[cpu->index];
+        if (cpu->reschedule_requested || queue->ready_count || steal_thread(cpu->index)) {
+            schedule();
             continue;
         }
-        // sti takes effect after hlt starts, so a wake-up interrupt cannot slip in between.
-        spinlock_release(&scheduler_lock);
-        __asm__ volatile("sti; hlt");
+        // No periodic tick while idle: only the earliest timer event may wake this CPU.
+        cpu->idle = 1;
+        timer_program_current_cpu(0);
+        if (!cpu->reschedule_requested && !queue->ready_count) __asm__ volatile("sti; hlt; cli");
+        cpu->idle = 0;
+        system_timer_update_ticks(system_timer_nanoseconds());
     }
 }
 
-// ── Init ──────────────────────────────────────────────────────────────────────
+// ── Self-test and initialization ────────────────────────────────────────────────────────
+
+static volatile int self_test_interrupts_enabled;
+
+static int interrupts_enabled(void) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0" : "=r"(flags));
+    return (flags & RFLAGS_INTERRUPT_ENABLE) != 0;
+}
+
+/* Blocks with interrupts on; resumed by a thread that switches to it with interrupts off. */
+static void self_test_thread_main(void) {
+    for (int round = 0; round < SELF_TEST_SWITCHES; round++) {
+        sched_block_current(0);
+        if (!interrupts_enabled()) self_test_interrupts_enabled = 0;
+    }
+}
+
+void sched_self_test(void) {
+    process_t *process = process_create(PERSONALITY_KERNEL);
+    thread_t *thread = process ? thread_create(process, self_test_thread_main) : NULL;
+    if (!thread) {
+        serial_puts("[SCHED] self-test: no memory\n");
+        if (process) process_destroy(process);
+        return;
+    }
+    self_test_interrupts_enabled = 1;
+    sched_set_affinity(thread, 1ULL << sched_current_cpu());
+    sched_add_thread(thread);
+    int kept_own_flag = 1;
+    while (!sched_thread_finished(thread)) {
+        __asm__ volatile("cli");
+        sched_wake(thread);
+        sched_yield();
+        if (interrupts_enabled()) kept_own_flag = 0;
+        __asm__ volatile("sti");
+    }
+    thread_destroy(thread);
+    pmm_free((void *)process->pagemap);
+    process_destroy(process);
+    serial_puts(self_test_interrupts_enabled && kept_own_flag
+        ? "[SCHED] self-test: interrupt flag kept per thread across context switches\n"
+        : "[SCHED] self-test FAILED: interrupt flag leaked across a context switch\n");
+}
 
 void sched_init(void) {
     idle_process.pid         = 0;
     idle_process.personality = PERSONALITY_KERNEL;
     idle_process.pagemap     = kernel_pagemap;
-
-    // The context is saved by the first switch away from kmain.
-    idle_thread.tid     = 0;
-    idle_thread.state   = THREAD_RUNNING;
-    idle_thread.process = &idle_process;
-
-    current = &idle_thread;
-
-    serial_puts("[SCHED] Scheduler initialized.\n");
+    run_queue_prepare_current_cpu();
+    scheduler_cpu_mask = 1ULL << per_cpu_current()->index;
+    timer_initialize();
+    kernel_lock_acquire();
+    serial_puts("[SCHED] EEVDF scheduler initialized.\n");
 }

@@ -48,8 +48,12 @@ C_SRCS  := kernel/core/main.c \
             hal/platform/acpi.c \
             hal/platform/io_apic.c \
             hal/platform/system_timer.c \
+            hal/platform/hpet.c \
+            hal/platform/rtc.c \
+            hal/cpu/cpu.c \
             hal/cpu/local_apic.c \
             hal/cpu/smp.c \
+            hal/cpu/tlb.c \
             hal/cpu/idt.c \
             hal/platform/pit.c \
             hal/cpu/gdt.c \
@@ -68,6 +72,9 @@ C_SRCS  := kernel/core/main.c \
             kernel/mm/vmm.c \
             kernel/sched/sched.c \
             kernel/sched/process.c \
+            kernel/sched/balanced_tree.c \
+            kernel/sched/timer.c \
+            kernel/sched/kernel_lock.c \
             kernel/linux/elf_loader.c \
             kernel/linux/fd.c \
             kernel/linux/pipe.c \
@@ -85,6 +92,7 @@ C_SRCS  := kernel/core/main.c \
             kernel/linux/system_syscalls.c \
             kernel/linux/task.c \
             kernel/linux/time.c \
+            kernel/linux/scheduler_syscalls.c \
             kernel/linux/wait.c \
             kernel/linux/unix_socket.c \
             kernel/windows/pe_loader.c \

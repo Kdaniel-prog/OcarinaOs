@@ -399,7 +399,7 @@ static int control_queue_submit(const queue_buffer_t *buffers, int count) {
     return control_queue_wait();
 }
 
-/* ── Commands: syscalls are not preempted, so one command is in flight at a time ── */
+/* ── Commands: callers hold the kernel lock (docs/scheduler.md), so one command is in flight at a time ── */
 
 static void *command_begin(uint32_t type, uint32_t length) {
     memory_zero(command_page, length);

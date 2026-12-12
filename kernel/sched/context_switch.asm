@@ -1,14 +1,4 @@
-; context_switch(thread_ctx_t *old_ctx, thread_ctx_t *new_ctx, uint64_t new_cr3)
-; rdi = old_ctx, rsi = new_ctx, rdx = new_cr3
-;
-; thread_ctx_t layout:
-;   +0  rbx
-;   +8  rbp
-;   +16 r12
-;   +24 r13
-;   +32 r14
-;   +40 r15
-;   +48 rsp
+; kernel/sched/context_switch.asm — thread switch; stack layout and the per-thread RFLAGS rule: docs/scheduler.md.
 
 bits 64
 section .text
@@ -17,36 +7,37 @@ global thread_entry_trampoline
 extern sched_thread_start
 extern thread_exit
 
+; context_switch(rdi = where to save the old stack pointer, rsi = new stack pointer, rdx = new CR3)
 context_switch:
-    ; Save callee-saved registers to old context
-    mov [rdi + 0],  rbx
-    mov [rdi + 8],  rbp
-    mov [rdi + 16], r12
-    mov [rdi + 24], r13
-    mov [rdi + 32], r14
-    mov [rdi + 40], r15
-    mov [rdi + 48], rsp
+    pushfq
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov [rdi], rsp
 
-    ; Switch page table if new_cr3 is non-zero
-    test rdx, rdx
-    jz .no_cr3_switch
+    ; Threads of one process share CR3: reloading it would only flush the TLB.
+    mov rax, cr3
+    cmp rax, rdx
+    je .same_address_space
     mov cr3, rdx
-.no_cr3_switch:
+.same_address_space:
 
-    ; Restore callee-saved registers from new context
-    mov rbx, [rsi + 0]
-    mov rbp, [rsi + 8]
-    mov r12, [rsi + 16]
-    mov r13, [rsi + 24]
-    mov r14, [rsi + 32]
-    mov r15, [rsi + 40]
-    mov rsp, [rsi + 48]
-
-    ret     ; returns into the new thread's saved RIP (top of its stack)
+    mov rsp, rsi
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    popfq
+    ret
 
 ; First return target of a new thread (see sched_prepare_thread_context): rbx = entry function.
 thread_entry_trampoline:
-    call sched_thread_start         ; release the scheduler lock, enable interrupts
+    call sched_thread_start         ; finish the switch, take the kernel lock, enable interrupts
     call rbx
     call thread_exit
 
