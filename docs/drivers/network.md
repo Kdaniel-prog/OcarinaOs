@@ -136,6 +136,12 @@ descriptor with RS reports DONE immediately, so transmit slots free up without a
 autonegotiates on its own), EEE, flow control, the I225 stepping workarounds.
 
 ### Wi-Fi
-`wifi.c` only reports adapters on the serial log. Wi-Fi drivers need vendor firmware and an 802.11/WPA stack; they will
-come through the Linux driver compatibility layer in phase H7 (`iwlwifi`, `rtw88/rtw89`, `mt76`), see
-[../roadmap.md](../roadmap.md). Nothing pretends to scan or connect.
+`wifi.c` only reports adapters on the serial log of the default kernel. The 802.11 stack comes from Linux through the
+driver compatibility layer (phase H7): the Linux-compat ISO runs upstream cfg80211, mac80211 and `mac80211_hwsim`
+([linux-driver-compatibility.md](linux-driver-compatibility.md#networking-and-wi-fi)).
+- Every Ethernet-framed Linux netdev (a Wi-Fi station such as `wlan0`) is registered with `network_interface_register`
+  by the shim's bridge, driver name `linux`, and gets the next `eth<N>` name. Frames go through the normal
+  `send`/`network_interface_receive` path, so ARP, IPv4, DHCP and TCP need no Wi-Fi-specific code.
+- The interface reports link up only when the netdev is running and associated (carrier on). Nothing can bring it up
+  or associate yet: that needs `AF_NETLINK` for `wpa_supplicant` (ticket 3.2 in the compatibility plan).
+- Real drivers (`iwlwifi`, `rtw88`/`rtw89`, `mt76`) are ticket 3.6.
