@@ -25,8 +25,6 @@ struct alsa_timespec { int64_t tv_sec; int64_t tv_nsec; };
 #define SNDRV_PCM_STATE_XRUN         4
 #define SNDRV_PCM_STATE_DRAINING     5
 #define SNDRV_PCM_STATE_PAUSED       6
-#define SNDRV_PCM_STATE_SUSPENDED    7
-#define SNDRV_PCM_STATE_DISCONNECTED 8
 
 #define SNDRV_PCM_ACCESS_MMAP_INTERLEAVED 0
 #define SNDRV_PCM_ACCESS_RW_INTERLEAVED   3

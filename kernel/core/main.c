@@ -277,7 +277,7 @@ void kmain(void) {
     mach_syscall_init();
     boot_splash_step(76, "macOS Mach-O personality...");
 
-    /* Storage and audio drivers poll for completion until MSI exists (see docs/drivers/storage.md). */
+    /* Storage and audio drivers sleep on their completion interrupts (see docs/drivers/storage.md). */
     ata_initialize();
     ahci_initialize();
     nvme_initialize();

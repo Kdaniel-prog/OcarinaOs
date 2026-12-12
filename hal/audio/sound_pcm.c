@@ -491,7 +491,7 @@ static int64_t pcm_move_application(sound_pcm_t *pcm, uint64_t argument, int for
 static int64_t pcm_info(sound_pcm_t *pcm, uint64_t argument) {
     struct snd_pcm_info info;
     sound_bytes_zero(&info, sizeof(info));
-    info.stream = pcm->direction;
+    info.stream = pcm->direction == SOUND_DIRECTION_PLAYBACK ? SNDRV_PCM_STREAM_PLAYBACK : SNDRV_PCM_STREAM_CAPTURE;
     info.card = pcm->card->index;
     sound_text_copy(info.id, pcm->card->driver, sizeof(info.id));
     sound_text_copy(info.name, pcm->card->name, sizeof(info.name));
