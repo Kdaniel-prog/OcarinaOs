@@ -56,11 +56,11 @@ Ticket details are in the audit sections below.
 
 | Group | Agent | Tickets, in order |
 |-------|-------|-------------------|
-| E1 | Kernel hardening | SEC-1, SEC-3, SEC-5, SEC-6, SEC-7 |
+| E1 | Kernel hardening | SEC-1, SEC-2 (first: S1 already landed with the scheduler track, see the audit risk), SEC-3, SEC-5, SEC-6, SEC-7 |
 | E1 | Diagnostics and logging | BOOT-1, BOOT-2, REL-2, REL-3 |
 | E1 | VFS core | refactor into open file / inode / dentry with reference counts (audit risk 2), then FS-1, FS-3, the rest of FS-4 |
 | E1 | Network rewrite | NET-1, NET-2, NET-3, NET-4, NET-5 (netlink core shared with the Wi-Fi track) |
-| E2 | Safe user memory | SEC-2, then SEC-4 |
+| E2 | Safe user memory | SEC-4 (NT and Mach on the SEC-2 helpers) |
 | E2 | Device discovery | PWR-3 driver model, COMPAT-2 (`/sys`, device numbers, uevents; plan for unmodified udevd), COMPAT-1 `/proc`, INP-1 evdev core |
 | E2 | Users and processes | PROC-1 init, SEC-8, SEC-9, PROC-2, PROC-3, PROC-4, PROC-5 |
 | E2 | Graphics ABI | GFX-1, GFX-2, GFX-3 |
