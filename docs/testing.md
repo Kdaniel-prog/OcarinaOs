@@ -20,6 +20,7 @@ wsl.exe -e bash -c "cd /mnt/b/codes/OcarinaOs && make test"
 | | no `[EXCEPTION]` / `PANIC` | no CPU fault |
 | 3. UEFI boot (QEMU `q35`, OVMF, virtio-vga) | `[VGPU] VirtIO-GPU ready.`, compositor started, no exception | UEFI path + GPU driver |
 | 4. Hardware boot (QEMU `q35`, 4 CPUs, xHCI + USB keyboard/mouse, NVMe, AHCI, virtio-blk, virtio-net, RTL8139, e1000e, Intel HDA) | boots, no exception, plus one line per driver | each driver finds and initializes its device. Every test disk starts with `OCARINA-TEST-DISK-<nvme\|sata\|virtio>`, so storage drivers can prove a real sector read |
+| 7. Linux driver compatibility (QEMU `q35`, virtio-rng) | upstream Linux 6.12 virtio-pci + virtio-rng build against the shim, bind, read random bytes; no exception | the Linux driver shim works ([details](drivers/linux-driver-compatibility.md)). Runs only after `make linux-compatibility-fetch`, otherwise prints `SKIP`. Upstream warnings are not counted by `WARNING_LIMIT` |
 
 ## Rules
 - Keep the suite **small**. Add a check only when a new subsystem reaches "works". Use one `expect_line` per milestone.

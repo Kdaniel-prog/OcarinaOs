@@ -52,6 +52,7 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `kernel/windows` | PE64 loader + NT syscalls, handles |
 | `kernel/macos` | Mach-O loader + BSD/Mach traps |
 | `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs |
+| `kernel/linux_compatibility` | Linux driver shim (LinuxKPI-style, own `include/linux/` headers, only `kernel_bridge.c` sees kernel headers); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |
 | `kernel/net` | e1000 driver glue, TCP/IP, DHCP, DNS |
 | `kernel/wayland` | in-kernel Wayland server: migration leftover, move it to the userspace compositor (U1) and then delete it |
 | `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `libc/syscall.h` |

@@ -41,7 +41,8 @@ These are the largest drivers in any OS. Linux's amdgpu alone is several million
 headers, and it needs vendor firmware blobs. Writing them from scratch is not realistic.
 The proven approach is **FreeBSD's LinuxKPI**: a layer that implements the Linux kernel's internal APIs (DRM, DMA, PCI,
 workqueues, …). FreeBSD runs Linux's amdgpu and i915 drivers through this layer almost unmodified.
-OcarinaOs follows the same plan (phase H7). Wi-Fi drivers (Intel `iwlwifi`, Realtek `rtw88/rtw89`, MediaTek `mt76`) go through the same layer, as on FreeBSD:
+OcarinaOs follows the same plan (phase H7; stage 1 works: the shim runs Linux's virtio-pci + virtio-rng unmodified, see
+[drivers/linux-driver-compatibility.md](drivers/linux-driver-compatibility.md)). Wi-Fi drivers (Intel `iwlwifi`, Realtek `rtw88/rtw89`, MediaTek `mt76`) go through the same layer, as on FreeBSD:
 
 | Vendor | Kernel driver (through the shim) | Userspace (Vulkan / OpenGL) |
 |--------|----------------------------------|-----------------------------|
