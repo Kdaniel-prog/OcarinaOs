@@ -28,11 +28,14 @@ the row when they leave. The *About* page in Settings will show this list (phase
 | Component | Used for | Author | License |
 |-----------|----------|--------|---------|
 | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (commit `e4d15ea`), [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons) | Icons in the UI mockups (`docs/design/icons/`, one source line per file in its `SOURCES.md`, MIT text in `LICENSE-fluentui-system-icons.txt`); cc0-fluent-icons only for the plain colour folder | Microsoft Corporation; Luis Guerra | MIT (keep the licence text) / CC0-1.0 |
+| [Natural Earth](https://www.naturalearthdata.com) (`ne_50m_admin_0_countries`, `ne_10m_time_zones`, `ne_110m_populated_places_simple`) | World map and time-zone bands in the setup mockup (`docs/design/world-timezones.svg`) | Natural Earth contributors | Public domain |
 
 ## Chosen for the UI phase (credit when they land)
 | Component | Used for | Author | License and obligation |
 |-----------|----------|--------|------------------------|
 | [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | Icon set of the shell and apps (colour icons and glyphs) | Microsoft Corporation | MIT: ship the licence text with the icons |
+| [IANA time zone database](https://www.iana.org/time-zones) (tzdata) | Time zones, offsets, summer time rules and city list of the setup wizard and the clock | Paul Eggert and the tz contributors | Public domain |
+| [Natural Earth](https://www.naturalearthdata.com) | World map and time-zone bands of the setup wizard's time zone page | Natural Earth contributors | Public domain |
 | [Inter](https://rsms.me/inter/), [JetBrains Mono](https://www.jetbrains.com/lp/mono/) | UI and monospace fonts | Rasmus Andersson; JetBrains | SIL OFL 1.1 |
 | [Piper](https://github.com/OHF-Voice/piper1-gpl) | Text-to-speech engine for read-aloud | Michael Hansen, Open Home Foundation | GPL-3.0-or-later (separate program, source shipped) |
 | Piper voice `hu_HU-imre-medium` | Hungarian voice (male) | Piper voice trainers, [OHF voice datasets](https://github.com/OHF-Voice/voice-datasets) | CC0 |
