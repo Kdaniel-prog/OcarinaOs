@@ -26,9 +26,12 @@
 #define ESPIPE          29
 #define EPIPE           32
 #define ERANGE          34
+#define EDEADLK         35
 #define ENAMETOOLONG    36
+#define ENOLCK          37
 #define ENOSYS          38
 #define ELOOP           40
+#define EOVERFLOW       75
 #define ENOTSOCK        88
 #define EPROTONOSUPPORT 93
 #define EAFNOSUPPORT    97
@@ -63,7 +66,19 @@
 #define F_GETLK        5
 #define F_SETLK        6
 #define F_SETLKW       7
+#define F_OFD_GETLK    36
+#define F_OFD_SETLK    37
+#define F_OFD_SETLKW   38
 #define F_DUPFD_CLOEXEC 1030
+#define F_RDLCK        0
+#define F_WRLCK        1
+#define F_UNLCK        2
+#define LOCK_SH        1
+#define LOCK_EX        2
+#define LOCK_NB        4
+#define LOCK_UN        8
+/* struct flock64 has the same layout on x86_64. */
+struct flock { int16_t l_type; int16_t l_whence; int64_t l_start; int64_t l_len; int32_t l_pid; };
 #define FD_CLOEXEC     1
 #define AT_FDCWD            (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100

@@ -1,4 +1,5 @@
 #include "fd.h"
+#include "file_lock.h"
 #include "task.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
@@ -24,6 +25,7 @@ void open_file_retain(open_file_t *file) { file->reference_count++; }
 
 void open_file_release(open_file_t *file) {
     if (--file->reference_count > 0) return;
+    file_lock_release_description_locks(file);
     if (file->operations && file->operations->release) file->operations->release(file);
     kfree(file->path);
     kfree(file);
@@ -134,6 +136,12 @@ int open_file_from_vnode(vnode_t *vn, const char *path, uint32_t status_flags, o
 
 /* ── Descriptor tables ───────────────────────────────────────────────── */
 
+/* Every close of a descriptor drops the process's POSIX locks on that inode (Linux semantics). */
+static void descriptor_release(fd_table_t *table, open_file_t *file) {
+    file_lock_release_process_locks(file, table);
+    open_file_release(file);
+}
+
 fd_table_t *fd_table_current(void) {
     linux_process_t *process = linux_current_process();
     return process ? process->files : NULL;
@@ -170,7 +178,7 @@ fd_table_t *fd_table_copy(fd_table_t *source) {
 
 void fd_table_release(fd_table_t *table) {
     if (--table->reference_count > 0) return;
-    for (int fd = 0; fd < FD_MAX; fd++) if (table->files[fd]) open_file_release(table->files[fd]);
+    for (int fd = 0; fd < FD_MAX; fd++) if (table->files[fd]) descriptor_release(table, table->files[fd]);
     kfree(table);
 }
 
@@ -195,7 +203,7 @@ int fd_install_at(fd_table_t *table, int fd, open_file_t *file, int close_on_exe
     open_file_t *previous = table->files[fd];
     table->files[fd] = file;
     table->close_on_exec[fd] = (uint8_t)(close_on_exec != 0);
-    if (previous) open_file_release(previous);
+    if (previous) descriptor_release(table, previous);
     return fd;
 }
 
@@ -209,7 +217,7 @@ int fd_close(fd_table_t *table, int fd) {
     if (!file) return -EBADF;
     table->files[fd] = NULL;
     table->close_on_exec[fd] = 0;
-    open_file_release(file);
+    descriptor_release(table, file);
     return 0;
 }
 

@@ -82,6 +82,7 @@ C_SRCS  := kernel/core/main.c \
             kernel/sched/kernel_lock.c \
             kernel/linux/elf_loader.c \
             kernel/linux/fd.c \
+            kernel/linux/file_lock.c \
             kernel/linux/pipe.c \
             kernel/linux/syscall.c \
             kernel/linux/address_space.c \
