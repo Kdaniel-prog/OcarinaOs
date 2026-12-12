@@ -386,7 +386,7 @@ int64_t drm_mode_create_dumb(drm_client_t *client, void *data) {
     if (dumb->bpp != BITS_PER_PIXEL || dumb->width > DRM_DIMENSION_MAX || dumb->height > DRM_DIMENSION_MAX)
         return -EINVAL;
     uint32_t pitch = dumb->width * DRM_BYTES_PER_PIXEL;
-    gem_object_t *object = gem_object_allocate((uint64_t)pitch * dumb->height);
+    gem_object_t *object = gem_object_allocate((uint64_t)pitch * dumb->height, 1);
     if (!object) return -ENOMEM;
     object->pitch = pitch;
     int created = virtio_gpu_resource_create_2d(object->resource_id, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, dumb->width, dumb->height);

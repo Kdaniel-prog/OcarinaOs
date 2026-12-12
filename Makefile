@@ -115,6 +115,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/vfs/ramfs.c \
             kernel/vfs/devfs.c \
             kernel/vfs/procfs.c \
+            kernel/vfs/sysfs.c \
             kernel/vfs/disk_mount.c \
             kernel/vfs/block_device_files.c \
             kernel/vfs/ext2.c \

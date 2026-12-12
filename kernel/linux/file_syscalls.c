@@ -274,6 +274,7 @@ static uint32_t default_permissions(uint32_t type) {
 static void fill_stat_from_vnode(struct stat *status, const vnode_t *vn) {
     memory_set(status, 0, sizeof(*status));
     status->st_dev     = vfs_device_number(vn);
+    status->st_rdev    = vn->represented_device;
     status->st_ino     = vn->inode_number ? vn->inode_number : (uint64_t)vn;
     status->st_nlink   = vn->link_count ? vn->link_count : 1;
     status->st_mode    = vn->type | (vn->permissions ? vn->permissions : default_permissions(vn->type));
@@ -353,6 +354,8 @@ static int64_t sys_statx(int64_t dirfd, uint64_t path, uint64_t flags, uint64_t 
     extended->stx_blocks    = (uint64_t)status.st_blocks;
     extended->stx_atime.tv_sec = extended->stx_mtime.tv_sec = extended->stx_ctime.tv_sec = (int64_t)status.st_mtime;
     extended->stx_dev_minor = (uint32_t)status.st_dev;
+    extended->stx_rdev_major = vfs_device_major((uint32_t)status.st_rdev);
+    extended->stx_rdev_minor = vfs_device_minor((uint32_t)status.st_rdev);
     return 0;
 }
 

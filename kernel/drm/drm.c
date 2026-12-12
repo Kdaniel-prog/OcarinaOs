@@ -3,6 +3,7 @@
 #include "drm_private.h"
 #include "display/virtio_gpu.h"
 #include "vfs/ramfs.h"
+#include "vfs/sysfs.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "mm/heap.h"
@@ -21,6 +22,9 @@
 
 #define DRM_NODE_PRIMARY        0
 #define DRM_NODE_RENDER         1
+#define DRM_MAJOR               226
+#define DRM_PRIMARY_MINOR       0
+#define DRM_RENDER_MINOR        128
 #define DRM_IOCTL_BUFFER_SIZE   256
 #define DRM_CURSOR_SIZE         64
 #define DRM_MAP_OFFSET_SHIFT    32     /* fake mmap offsets start above 4 GiB, like Linux */
@@ -137,18 +141,21 @@ static vnode_ops_t dma_buf_operations = {
     .open = dma_buf_open, .close = dma_buf_close, .mmap_phys = dma_buf_mmap_physical,
 };
 
-gem_object_t *gem_object_allocate(uint64_t size) {
+/* Host blobs (with_guest_memory = 0) live in host memory; they get an address only when mapped into the host-visible region. */
+gem_object_t *gem_object_allocate(uint64_t size, int with_guest_memory) {
     int slot = 0;
     while (slot < DRM_OBJECT_MAX && objects[slot]) slot++;
     if (slot == DRM_OBJECT_MAX) return NULL;
     uint64_t page_count = (size + DRM_PAGE_SIZE - 1) / DRM_PAGE_SIZE;
     gem_object_t *object = (gem_object_t *)kmalloc(sizeof(gem_object_t));
     if (!object) return NULL;
-    void *pages = pmm_alloc_contiguous(page_count);
-    if (!pages) { kfree(object); return NULL; }
     drm_zero(object, sizeof(*object));
-    drm_zero(phys_to_virt((uint64_t)pages), page_count * DRM_PAGE_SIZE);
-    object->physical_address = (uint64_t)pages;
+    if (with_guest_memory) {
+        void *pages = pmm_alloc_contiguous(page_count);
+        if (!pages) { kfree(object); return NULL; }
+        drm_zero(phys_to_virt((uint64_t)pages), page_count * DRM_PAGE_SIZE);
+        object->physical_address = (uint64_t)pages;
+    }
     object->size = page_count * DRM_PAGE_SIZE;
     object->resource_id = virtio_gpu_resource_id_allocate();
     object->map_offset = (uint64_t)(slot + 1) << DRM_MAP_OFFSET_SHIFT;
@@ -161,13 +168,17 @@ gem_object_t *gem_object_allocate(uint64_t size) {
     return object;
 }
 
+gem_object_t *gem_object_at(int slot) { return slot >= 0 && slot < DRM_OBJECT_MAX ? objects[slot] : NULL; }
+
 void gem_object_reference(gem_object_t *object) { object->reference_count++; }
 
-/* User mappings hold their own page references, so the pages outlive the object until munmap. */
+/* Every mapping holds a reference through dma_buf (mmap_redirect), so nothing maps the object once it is freed. */
 void gem_object_release(gem_object_t *object) {
     if (--object->reference_count) return;
+    if (object->host_visible) virtio_gpu_resource_unmap_blob(object->resource_id);
     if (object->host_resource_created) virtio_gpu_resource_unref(object->resource_id);
-    pmm_free_contiguous((void *)object->physical_address, object->size / DRM_PAGE_SIZE);
+    if (object->physical_address && !object->host_visible)
+        pmm_free_contiguous((void *)object->physical_address, object->size / DRM_PAGE_SIZE);
     objects[(object->map_offset >> DRM_MAP_OFFSET_SHIFT) - 1] = NULL;
     kfree(object);
 }
@@ -176,8 +187,9 @@ void gem_object_release(gem_object_t *object) {
 int64_t gem_object_publish(drm_client_t *client, gem_object_t *object, int host_resource_created, uint32_t *handle) {
     int64_t result = -EIO;
     object->host_resource_created = host_resource_created;
-    if (host_resource_created &&
-        virtio_gpu_resource_attach_backing(object->resource_id, object->physical_address, (uint32_t)object->size))
+    /* Blobs receive their guest pages in RESOURCE_CREATE_BLOB itself. */
+    if (host_resource_created && (object->blob_mem ||
+        virtio_gpu_resource_attach_backing(object->resource_id, object->physical_address, (uint32_t)object->size)))
         result = drm_handle_create(client, object, handle);
     gem_object_release(object);
     return result;
@@ -236,7 +248,7 @@ vnode_t *drm_file_descriptor_vnode(int32_t file_descriptor) {
 }
 
 static uint64_t gem_object_mmap_physical(gem_object_t *object, uint64_t offset, uint64_t *size) {
-    if (offset >= object->size) return 0;
+    if (offset >= object->size || !object->physical_address) return 0;
     *size = object->size - offset;
     return object->physical_address + offset;
 }
@@ -361,6 +373,7 @@ static const drm_ioctl_descriptor_t ioctl_table[] = {
     { DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,   virtgpu_transfer_to_host,   1 },
     { DRM_IOCTL_VIRTGPU_WAIT,               virtgpu_wait,               1 },
     { DRM_IOCTL_VIRTGPU_GET_CAPS,           virtgpu_get_caps,           1 },
+    { DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, virtgpu_resource_create_blob, 1 },
     { DRM_IOCTL_VIRTGPU_CONTEXT_INIT,       virtgpu_context_init,       1 },
 };
 
@@ -435,11 +448,13 @@ static int drm_node_poll(vnode_t *vnode, int events) {
     return ready;
 }
 
-static uint64_t drm_node_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t *size) {
+/* The mapping then retains the object's dma_buf node, so like Linux's drm_gem_vm_open it holds the object until munmap. */
+static vnode_t *drm_node_mmap_redirect(vnode_t *vnode, uint64_t *offset) {
     (void)vnode;
-    uint64_t slot = (offset >> DRM_MAP_OFFSET_SHIFT) - 1;
-    if (offset >> DRM_MAP_OFFSET_SHIFT == 0 || slot >= DRM_OBJECT_MAX || !objects[slot]) return 0;
-    return gem_object_mmap_physical(objects[slot], offset - objects[slot]->map_offset, size);
+    uint64_t slot = (*offset >> DRM_MAP_OFFSET_SHIFT) - 1;
+    if (*offset >> DRM_MAP_OFFSET_SHIFT == 0 || slot >= DRM_OBJECT_MAX || !objects[slot]) return NULL;
+    *offset -= objects[slot]->map_offset;
+    return &objects[slot]->dma_buf;
 }
 
 static vnode_ops_t drm_node_operations = {
@@ -447,13 +462,28 @@ static vnode_ops_t drm_node_operations = {
     .close     = drm_node_close,
     .read      = drm_node_read,
     .poll      = drm_node_poll,
-    .mmap_phys = drm_node_mmap_physical,
+    .mmap_redirect = drm_node_mmap_redirect,
     .ioctl     = drm_node_ioctl,
 };
 
+static void device_node_create(vnode_t *dri_directory, const char *name, uintptr_t node_type, uint32_t minor) {
+    vnode_t *node = ramfs_create_node(dri_directory, name, VFS_TYPE_CHR, &drm_node_operations, (void *)node_type);
+    if (node) node->represented_device = vfs_device_encode(DRM_MAJOR, minor);
+}
+
+/* Linux layout: PCI function -> virtio0 -> drm/{card0,renderD128}; libdrm's drmGetDevices2 walks it. */
+static int sysfs_entries_create(void) {
+    sysfs_device_t pci_function, virtio_device;
+    return sysfs_pci_device_add(virtio_gpu_pci_device(), "virtio-pci", &pci_function) &&
+           sysfs_child_device_add(&pci_function, "virtio0", "virtio", DRM_DRIVER_NAME, &virtio_device) &&
+           sysfs_character_device_add(&virtio_device, "drm", "card0", "dri/card0", DRM_MAJOR, DRM_PRIMARY_MINOR) &&
+           sysfs_character_device_add(&virtio_device, "drm", "renderD128", "dri/renderD128", DRM_MAJOR, DRM_RENDER_MINOR);
+}
+
 void drm_create_device_nodes(vnode_t *dri_directory) {
     drm_mode_initialize();
-    ramfs_create_node(dri_directory, "card0", VFS_TYPE_CHR, &drm_node_operations, (void *)(uintptr_t)DRM_NODE_PRIMARY);
-    ramfs_create_node(dri_directory, "renderD128", VFS_TYPE_CHR, &drm_node_operations, (void *)(uintptr_t)DRM_NODE_RENDER);
+    device_node_create(dri_directory, "card0", DRM_NODE_PRIMARY, DRM_PRIMARY_MINOR);
+    device_node_create(dri_directory, "renderD128", DRM_NODE_RENDER, DRM_RENDER_MINOR);
+    if (!sysfs_entries_create()) serial_puts("[DRM] could not create the /sys entries\n");
     serial_puts("[DRM] /dev/dri/card0 and /dev/dri/renderD128 registered (virtio_gpu).\n");
 }

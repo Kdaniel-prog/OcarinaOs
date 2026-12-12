@@ -1,9 +1,10 @@
 # Graphics: VirtIO-GPU and the DRM ABI
 
-Status 2026-12-12 (phase H6). QEMU only: `-vga virtio` for 2D/KMS, `-device virtio-vga-gl` for virgl 3D.
+Status 2026-12-13 (phase H6). QEMU only: `-vga virtio` for 2D/KMS, `-device virtio-vga-gl` for virgl 3D. Unmodified
+Ubuntu Mesa renders OpenGL ES through virgl; Venus (Vulkan) is implemented but blocked on the host (see below).
 
 ```
-Mesa (virgl Gallium driver, later venus Vulkan)   compositor / KMS clients
+Mesa (virgl Gallium driver, venus Vulkan driver)   compositor / KMS clients
         │ DRM_IOCTL_VIRTGPU_*                            │ DRM_IOCTL_MODE_*
         ▼                                                ▼
 /dev/dri/renderD128 ─────────── kernel/drm ─────────── /dev/dri/card0
@@ -15,22 +16,29 @@ hal/display/virtio_gpu.c   PCI transport, control queue, 2D + virgl 3D commands
 ```
 
 ## VirtIO-GPU driver (`hal/display/virtio_gpu.c`)
-- **Transport:** modern virtio-pci (vendor capabilities: common, notify, device config) with a legacy I/O-port
-  fallback. The legacy queue uses the device's queue size and the legacy ring layout. Only the control queue is set up.
+- **Transport:** modern virtio-pci (vendor capabilities: common, notify, device config, and the shared-memory
+  capability with id `VIRTIO_GPU_SHM_ID_HOST_VISIBLE`) with a legacy I/O-port fallback. The legacy queue uses the
+  device's queue size and the legacy ring layout. Only the control queue is set up.
+- **Host-visible memory:** with `hostmem=` QEMU exposes a BAR window. The driver records its physical range but does
+  not map it in the kernel; only userspace maps blobs placed in it (`[VGPU] ... host-visible memory` at boot).
 - **Features:** `VIRTIO_F_VERSION_1` (modern only), `VIRTIO_GPU_F_VIRGL`, `F_EDID`, `F_RESOURCE_BLOB` and
-  `F_CONTEXT_INIT` when the device offers them. Blob resources are negotiated but not used yet.
+  `F_CONTEXT_INIT` when the device offers them.
 - **Boot:** queries capsets (virgl only), the display info of scanout 0 and the EDID physical size. Then it creates
   resource 1, backs it with the firmware (GOP) framebuffer and scans it out. The resource is `pitch / 4` pixels wide,
   so host strides match the guest pitch.
 - **Commands:** `RESOURCE_CREATE_2D/3D`, `RESOURCE_ATTACH_BACKING` (one contiguous entry), `RESOURCE_UNREF`,
   `SET_SCANOUT`, `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`, `GET_CAPSET_INFO`, `GET_CAPSET`, `GET_EDID`,
-  `CTX_CREATE/DESTROY`, `CTX_ATTACH/DETACH_RESOURCE`, `TRANSFER_TO_HOST_3D`, `TRANSFER_FROM_HOST_3D`, `SUBMIT_3D`.
-- **Completion:** one command is in flight at a time. The driver polls the used ring with a bounded loop
-  (device interrupts are masked with `VIRTQ_AVAIL_F_NO_INTERRUPT`). Syscalls are not preempted, so no lock is needed.
-  A timeout disables the device. Phase H1 (MSI-X + wait queues) replaces the polling with a sleep on the queue interrupt.
+  `CTX_CREATE/DESTROY`, `CTX_ATTACH/DETACH_RESOURCE`, `TRANSFER_TO_HOST_3D`, `TRANSFER_FROM_HOST_3D`, `SUBMIT_3D`,
+  `RESOURCE_CREATE_BLOB` (one guest memory entry), `RESOURCE_MAP_BLOB`, `RESOURCE_UNMAP_BLOB`.
+- **Completion:** the control queue gets MSI-X table entry 0 through `pci_attach_interrupt`. A command sleeps on a
+  wait queue until the interrupt reports a used-ring entry (`[VGPU] control queue completes through MSI-X`). One
+  command is in flight at a time: the kernel lock is dropped while a command sleeps ([../scheduler.md](../scheduler.md)),
+  so the shared command page has its own sleep lock (`command_lock`). Only the legacy transport and devices without
+  MSI-X still poll the used ring with a bounded loop; there a timeout disables the device.
 - **Fences:** 3D transfers and `SUBMIT_3D` carry `VIRTIO_GPU_FLAG_FENCE` and a rising fence id. The device answers a
-  fenced command only after the fence has signalled, so these calls return with the work done. This is correct but
-  serial: the guest never overlaps CPU work with GPU work. Asynchronous fences need the queue interrupt (H1).
+  fenced command only after the fence has signalled, so these calls return with the work done. The CPU now sleeps
+  instead of spinning, but the guest still never overlaps CPU work with GPU work. Asynchronous fences per ring are
+  ticket GFX-3.
 
 The cursor queue is not used. A DRM cursor (`DRM_IOCTL_MODE_CURSOR` or a cursor plane) will bring it back.
 
@@ -56,19 +64,24 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 | `MODE_ADDFB`, `ADDFB2`, `RMFB` | ✅ | `XRGB8888`, `ARGB8888`, offset 0, no modifiers |
 | `MODE_PAGE_FLIP` | ✅ | completes immediately; `DRM_MODE_PAGE_FLIP_EVENT` queues a `drm_event_vblank` read from the fd |
 | `MODE_DIRTYFB` | ✅ | transfers the damaged clips to the host and flushes them (needed for front-buffer rendering) |
-| `VIRTGPU_GETPARAM` | ✅ | `3D_FEATURES`, `CAPSET_QUERY_FIX`, `CONTEXT_INIT`, `SUPPORTED_CAPSET_IDs`; blob and host-visible report 0 |
+| `VIRTGPU_GETPARAM` | ✅ | `3D_FEATURES`, `CAPSET_QUERY_FIX`, `RESOURCE_BLOB`, `HOST_VISIBLE`, `CONTEXT_INIT`, `SUPPORTED_CAPSET_IDs`; `CROSS_DEVICE` reports 0 |
 | `VIRTGPU_GET_CAPS` | ✅ | fetched from the host on every call |
 | `VIRTGPU_RESOURCE_CREATE`, `RESOURCE_INFO`, `MAP` | ✅ | 3D resource with virgl, otherwise 2D with Linux's 2D restrictions |
-| `VIRTGPU_EXECBUFFER` | 🟡 | `FENCE_FD_OUT` returns an always-signalled fence fd; `FENCE_FD_IN` accepts only those; `RING_IDX` checked against `NUM_RINGS`; no syncobjs |
+| `VIRTGPU_EXECBUFFER` | 🟡 | `FENCE_FD_OUT` returns an always-signalled fence fd (`SYNC_IOC_MERGE` of two gives another one); `FENCE_FD_IN` accepts only those; `RING_IDX` checked against `NUM_RINGS`; each submission is copied to its own contiguous pages (up to 1 MiB); no syncobjs |
 | `VIRTGPU_WAIT` | ✅ | never busy, because submission is synchronous |
 | `VIRTGPU_TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST` | ✅ | fenced 3D transfers; 2D transfer without virgl, like Linux |
 | `VIRTGPU_CONTEXT_INIT` | 🟡 | capset id, ring count accepted; ring polling and debug name ignored. Untested: QEMU 8.2's `virtio-vga-gl` does not offer `F_CONTEXT_INIT` |
-| `VIRTGPU_RESOURCE_CREATE_BLOB` | ❌ | needed by venus |
+| `VIRTGPU_RESOURCE_CREATE_BLOB` | 🟡 | `BLOB_MEM_GUEST`, `HOST3D`, `HOST3D_GUEST`; flags `USE_MAPPABLE`, `USE_SHAREABLE` (`USE_CROSS_DEVICE` → `-EINVAL`); the optional command stream is submitted first, as in Linux. Untested: QEMU 8.2 offers no blob feature without `/dev/udmabuf` |
 | `MODE_GETPLANERESOURCES`, `GETPLANE`, `SETPLANE`, `ATOMIC`, `GETPROPERTY`, `OBJ_GETPROPERTIES`, `GETFB`, `CURSOR`, `WAIT_VBLANK`, syncobj ioctls | ❌ | next steps for a real compositor |
 
 ### Objects and clients
-- **GEM objects** are physically contiguous, zeroed guest pages plus one host resource. `MAP_DUMB` / `VIRTGPU_MAP`
-  return a fake offset `(slot + 1) << 32`, and `mmap` on the DRM fd maps the pages behind it.
+- **GEM objects** are physically contiguous, zeroed guest pages plus one host resource. Host blobs (`BLOB_MEM_HOST3D`)
+  have no guest pages; a mappable one gets a range in the host-visible region (first fit over the live blobs) and
+  `RESOURCE_MAP_BLOB` places it there. `MAP_DUMB` / `VIRTGPU_MAP` return a fake offset `(slot + 1) << 32`.
+- **Mappings:** `mmap` on the DRM fd goes through the vnode operation `mmap_redirect`, which swaps in the object's own
+  dma-buf vnode and makes the offset relative to it. The memory region then retains that vnode, and its `open`/`close`
+  hold a GEM reference, so like Linux's `drm_gem_vm_open` a mapping keeps the object (and its host-visible range)
+  alive until `munmap`. Guest pages also carry page references ([../linux-abi.md](../linux-abi.md)).
 - **Clients:** Linux keeps DRM state per open file. Our vnodes have no per-open data yet, so state is kept **per
   process**: GEM handles, the virgl context (id = client slot + 1), queued events and owned framebuffers. A process
   that opens the device twice shares one client. A client is released when its last DRM fd is closed. Its framebuffers
@@ -77,16 +90,27 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 - **virgl contexts** are created lazily, as in Linux: on the first handle, transfer or submission, or by `CONTEXT_INIT`.
   Every new handle is attached to the client's context with `CTX_ATTACH_RESOURCE`.
 
-## How Mesa will use it
-- **virgl (OpenGL):** Mesa's `virtio_gpu` Gallium driver opens `renderD128`, reads `VIRTGPU_GETPARAM` and `GET_CAPS`
-  (capset 2, virgl2), creates resources with `RESOURCE_CREATE` and sends Gallium command streams with `EXECBUFFER`.
-  It synchronises with `WAIT` and fence fds. All of those exist now.
-- **venus (Vulkan):** needs `CONTEXT_INIT` with capset 4, `RESOURCE_CREATE_BLOB`, and host-visible memory (the
-  `VIRTIO_GPU_SHM_ID_HOST_VISIBLE` shared-memory region and `RESOURCE_MAP_BLOB`). On the host it needs QEMU with
-  venus enabled. This is the path to DXVK/VKD3D games.
-- **Before Mesa can load**, the Linux ABI still needs (phase H5): `fstat` reporting a character device with major 226
-  (`st_rdev`), `/sys/dev/char/226:*` and `/sys/class/drm` for libdrm's device enumeration, real `sync_file` fds, and
-  vnode reference counts.
+## Device discovery (libdrm, Mesa)
+libdrm finds the GPU without udev: `drmGetNodeTypeFromFd` checks `st_rdev`, and `drmGetDevices2` walks `/sys`.
+- `card0` and `renderD128` report `st_rdev` 226:0 and 226:128 (`vnode_t.represented_device`, Linux's
+  `new_encode_dev` packing; `stat` and `statx` fill it).
+- `drm_create_device_nodes` adds the Linux layout through `kernel/vfs/sysfs.c` ([../filesystems.md](../filesystems.md#sysfs)):
+  the PCI function `/sys/devices/pci0000:00/0000:BB:DD.F` (`vendor`, `device`, `subsystem_*`, `revision`, `class`,
+  `uevent`, `driver` → `virtio-pci`, `subsystem` → `/sys/bus/pci`), its child `virtio0` (bus `virtio`, driver
+  `virtio_gpu`) and `virtio0/drm/{card0,renderD128}` with `dev`, `uevent`, `device` and `subsystem`, plus the links
+  `/sys/dev/char/226:{0,128}` and `/sys/class/drm/{card0,renderD128}`.
+
+## Mesa
+- **virgl (OpenGL), works:** Mesa's `virtio_gpu` Gallium driver opens `renderD128`, reads `VIRTGPU_GETPARAM` and
+  `GET_CAPS` (capset 2, virgl2), creates resources with `RESOURCE_CREATE` and sends Gallium command streams with
+  `EXECBUFFER`. It synchronises with `WAIT` and fence fds. Step 13 runs unmodified Ubuntu 24.04 Mesa (25.x) through
+  glvnd and EGL surfaceless: `GL_RENDERER: virgl (...)`, and a triangle read back with `glReadPixels`.
+- **venus (Vulkan), blocked on the host:** the guest side is in place (`CONTEXT_INIT` with capset 4,
+  `RESOURCE_CREATE_BLOB`, host-visible memory and `RESOURCE_MAP_BLOB`, `mmap` of host blobs). QEMU needs
+  `-device virtio-vga-gl,blob=true,hostmem=...,venus=true`: the `venus` property arrived in QEMU 9.2, and blob
+  resources need `/dev/udmabuf` on the host. The WSL2 test host has QEMU 8.2.2 and its kernel has no `udmabuf`, so
+  the Vulkan half of step 13 prints `SKIP` there and runs by itself on a capable host. This is the path to DXVK/VKD3D
+  games.
 
 ## Testing
 `make test` step 5 ([../testing.md](../testing.md)) runs `userspace/drm_test` (started at boot from the `drm_test`
@@ -100,15 +124,18 @@ Limine module, found by name so the fixed module indices stay untouched):
   `-display egl-headless` does not work in WSL2 (no DRM render node on the host).
 `make run-uefi-3d` opens a window with virgl enabled.
 
-Untested: the legacy transport, `CONTEXT_INIT`, `RING_IDX`, PRIME export/import, `TRANSFER_FROM_HOST`, EDID sizes,
-and every real Mesa workload.
+Step 13 boots `virtio-vga-gl,hostmem=256M` with a Mesa disk (`tools/test/make_mesa_disk.sh`): MSI-X completion,
+the host-visible region, Mesa's virgl driver chosen through `/sys` discovery, and the GLES triangle
+(`tools/test/mesa_gles_test.c`). With a Venus-capable QEMU it boots `blob=true,hostmem=1G,venus=true` instead and
+also requires `tools/test/mesa_vulkan_test.c` to find `Virtio-GPU Venus` and read back its triangle.
+
+Untested: the legacy transport, `CONTEXT_INIT`, `RING_IDX`, blob resources, PRIME export/import,
+`TRANSFER_FROM_HOST`, EDID sizes.
 
 ## Limits
-- Exported (PRIME) objects are pinned, and the pages of a mapped object are not returned to the PMM when the object
-  is destroyed. `fork`/`dup` do not reference-count vnodes and `munmap` does not tell the driver, so freeing them could
-  leave a live mapping on freed memory. Fixed with vnode reference counts and VM-area tracking (H5).
-- Process exit does not close fds, so a client of a process that exits without `close` is never released.
+- DRM state is per process, not per open file (GFX-1).
 - `read` on the DRM fd never blocks; call `poll` first, as libdrm users do.
+- No per-command timeout or device reset once commands sleep on the interrupt (GFX-3).
 - One scanout, no hardware cursor, no gamma, no vblank counter beyond page-flip events.
-- Buffer objects need physically contiguous memory, and the command-stream staging buffer grows to the largest
-  submission (1 MiB cap).
+- Buffer objects and command streams need physically contiguous memory.
+- `/sys` holds only the GPU's entries; the rest of COMPAT-2 (other devices, uevents) is open.

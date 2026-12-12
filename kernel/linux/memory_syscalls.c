@@ -42,6 +42,7 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
     if ((file->status_flags & O_ACCMODE) == O_WRONLY) return -EACCES;
     if (map_type != MAP_PRIVATE && (protection & PROT_WRITE) && (file->status_flags & O_ACCMODE) != O_RDWR)
         return -EACCES;
+    if (vn->ops && vn->ops->mmap_redirect && !(vn = vn->ops->mmap_redirect(vn, &offset))) return -EINVAL;
     request.vnode       = vn;
     request.file_offset = offset;
     if (vn->ops && vn->ops->mmap_phys) {

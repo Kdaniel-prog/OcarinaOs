@@ -296,6 +296,23 @@ struct drm_virtgpu_3d_wait { uint32_t handle; uint32_t flags; };
 
 struct drm_virtgpu_get_caps { uint32_t cap_set_id; uint32_t cap_set_ver; uint64_t addr; uint32_t size; uint32_t pad; };
 
+#define VIRTGPU_BLOB_MEM_GUEST             0x0001
+#define VIRTGPU_BLOB_MEM_HOST3D            0x0002
+#define VIRTGPU_BLOB_MEM_HOST3D_GUEST      0x0003
+#define VIRTGPU_BLOB_FLAG_USE_MAPPABLE     0x0001
+#define VIRTGPU_BLOB_FLAG_USE_SHAREABLE    0x0002
+struct drm_virtgpu_resource_create_blob {
+    uint32_t blob_mem;
+    uint32_t blob_flags;
+    uint32_t bo_handle;
+    uint32_t res_handle;
+    uint64_t size;
+    uint32_t pad;
+    uint32_t cmd_size;
+    uint64_t cmd;
+    uint64_t blob_id;
+};
+
 struct drm_virtgpu_context_set_param { uint64_t param; uint64_t value; };
 struct drm_virtgpu_context_init { uint32_t num_params; uint32_t pad; uint64_t ctx_set_params; };
 
@@ -331,4 +348,13 @@ struct drm_virtgpu_context_init { uint32_t num_params; uint32_t pad; uint64_t ct
 #define DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST   DRM_IOWR(DRM_COMMAND_BASE + 0x07, struct drm_virtgpu_3d_transfer_to_host)
 #define DRM_IOCTL_VIRTGPU_WAIT               DRM_IOWR(DRM_COMMAND_BASE + 0x08, struct drm_virtgpu_3d_wait)
 #define DRM_IOCTL_VIRTGPU_GET_CAPS           DRM_IOWR(DRM_COMMAND_BASE + 0x09, struct drm_virtgpu_get_caps)
+#define DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB DRM_IOWR(DRM_COMMAND_BASE + 0x0a, struct drm_virtgpu_resource_create_blob)
 #define DRM_IOCTL_VIRTGPU_CONTEXT_INIT       DRM_IOWR(DRM_COMMAND_BASE + 0x0b, struct drm_virtgpu_context_init)
+
+/* ── sync_file.h (fence file descriptors returned by EXECBUFFER) ────────── */
+#define SYNC_IOCTL_MAGIC  '>'
+#define SYNC_FENCE_NAME_SIZE 32
+struct sync_merge_data { char name[SYNC_FENCE_NAME_SIZE]; int32_t fd2; int32_t fence; uint32_t flags; uint32_t pad; };
+#define SYNC_IOC_MERGE \
+    (((DRM_IOCTL_DIRECTION_WRITE | DRM_IOCTL_DIRECTION_READ) << DRM_IOCTL_DIRECTION_SHIFT) | \
+     ((uint32_t)sizeof(struct sync_merge_data) << DRM_IOCTL_SIZE_SHIFT) | ((uint32_t)SYNC_IOCTL_MAGIC << DRM_IOCTL_TYPE_SHIFT) | 3U)

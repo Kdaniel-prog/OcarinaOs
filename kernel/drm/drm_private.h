@@ -36,14 +36,17 @@
 typedef struct gem_object {
     uint32_t resource_id;
     uint32_t reference_count;
-    uint64_t physical_address;
+    uint64_t physical_address;       /* guest pages, or the blob's place in the host-visible region; 0: not mappable */
     uint64_t size;
     uint64_t map_offset;
     uint64_t last_fence_id;
     uint32_t pitch;                  /* 0: layout owned by the host (3D resource) */
+    uint32_t blob_mem;               /* VIRTGPU_BLOB_MEM_*, 0 for classic resources */
+    uint32_t blob_flags;
     int      host_resource_created;
+    int      host_visible;           /* host blob mapped into the host-visible region (RESOURCE_MAP_BLOB) */
     int      is_3d;
-    vnode_t  dma_buf;                /* PRIME export node; its open files and mappings hold references */
+    vnode_t  dma_buf;                /* PRIME export node; its open files and all mappings hold references */
 } gem_object_t;
 
 /* Per-process DRM state (Linux keeps it per open file; see docs/drivers/graphics.md). */
@@ -67,7 +70,8 @@ int  drm_user_range_valid(uint64_t address, uint64_t length);
 void drm_copy(void *destination, const void *source, uint64_t length);
 void drm_zero(void *destination, uint64_t length);
 uint64_t drm_monotonic_microseconds(void);
-gem_object_t *gem_object_allocate(uint64_t size);
+gem_object_t *gem_object_allocate(uint64_t size, int with_guest_memory);
+gem_object_t *gem_object_at(int slot);
 void gem_object_reference(gem_object_t *object);
 void gem_object_release(gem_object_t *object);
 int64_t gem_object_publish(drm_client_t *client, gem_object_t *object, int host_resource_created, uint32_t *handle);
@@ -107,3 +111,4 @@ int64_t virtgpu_transfer_to_host(drm_client_t *client, void *data);
 int64_t virtgpu_wait(drm_client_t *client, void *data);
 int64_t virtgpu_get_caps(drm_client_t *client, void *data);
 int64_t virtgpu_context_init(drm_client_t *client, void *data);
+int64_t virtgpu_resource_create_blob(drm_client_t *client, void *data);
