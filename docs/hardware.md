@@ -1,6 +1,6 @@
 # Hardware support
 
-Status as of 2026-12-12. ✅ works and is covered by `make test` · 🟡 detected only (no data path) · ❌ missing.
+Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ written but untested (no emulator, needs real hardware) · 🟡 detected only (no data path) · ❌ missing.
 
 ## Matrix
 | Class | Device | Status | Notes |
@@ -11,16 +11,21 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · 🟡 detecte
 | Platform | SMP (multiple cores) | 🟡 | every CPU starts and initializes (q35 `-smp 4`), but threads run on the bootstrap CPU only |
 | Platform | HPET, CMOS RTC | ❌ | the HPET address is parsed only |
 | Bus | PCI configuration space | ✅ | shared driver `hal/bus/pci`: enumeration through bridges, BARs, capabilities, PCIe ECAM (MCFG) with port I/O fallback, MSI/MSI-X |
+| Bus | virtio-pci (modern, virtio 1.x) | ✅ | shared transport `hal/bus/virtio` used by virtio-blk and virtio-net |
 | Display | Firmware framebuffer (Limine GOP/VBE) | ✅ | |
 | Display | Bochs BGA (QEMU `-vga std`) | ✅ | |
 | Display | VirtIO-GPU 2D (QEMU `-vga virtio`) | ✅ | UEFI needs `virtio-vga`. Bare `virtio-gpu-pci` gives OVMF no framebuffer |
 | Display | VirtIO-GPU 3D (virgl/Venus), DRM/KMS `/dev/dri` | ❌ | phase H6 |
 | Display | AMD Radeon, NVIDIA GeForce, Intel graphics | ❌ | see "GPU drivers" below |
-| Network | Intel e1000 (82540EM, QEMU default) | ✅ | DHCP lease verified in tests |
-| Network | Realtek RTL8139 | 🟡 | |
-| Network | virtio-net | ❌ | best QEMU performance |
-| Network | Realtek RTL8111/8168/8125, Intel I219 (e1000e) / I225/I226 (igc) | ❌ | **most common onboard Ethernet on real PCs** |
-| Network | Wi-Fi (Intel AX2xx etc.) | 🟡 | needs the vendor firmware + an 802.11/WPA stack |
+| Network | Network interface layer (`kernel/net/core/network_interface`) | ✅ | drivers register send/poll/link callbacks; the stack binds to the first interface with link. Details: [drivers/network.md](drivers/network.md) |
+| Network | Intel e1000 (8254x, QEMU default) | ✅ | DHCP lease verified in tests |
+| Network | Intel e1000e (82574L, QEMU `e1000e`) | ✅ | ARP round trip verified in tests |
+| Network | virtio-net (modern virtio-pci) | ✅ | ARP round trip verified in tests |
+| Network | Realtek RTL8139 | ✅ | ARP round trip verified in tests |
+| Network | Intel I217/I218/I219 (e1000e, PCH) | ⚠️ | written, untested: no ULP/LANPHYPC handling yet, see [drivers/network.md](drivers/network.md) |
+| Network | Realtek RTL8111/8168/8125 (r8169 family) | ⚠️ | written to the Linux r8169 layout, untested (QEMU can't emulate it) |
+| Network | Intel I225/I226 (igc) | ⚠️ | written to the Linux igc layout, untested (QEMU can't emulate it) |
+| Network | Wi-Fi (Intel AX2xx etc.) | 🟡 | detection only; drivers come with the Linux driver compatibility layer (H7) |
 | Network | Bluetooth (HCI over USB) | 🟡 | HCI Reset, Read BD_ADDR, inquiry behind `bt_scan()`. **Untested**: QEMU has no Bluetooth device. No pairing, L2CAP or vendor firmware (Intel/Realtek). See [drivers/usb.md](drivers/usb.md) |
 | Storage | ATA PIO | ✅ | legacy primary IDE channel, 28-bit LBA; checked by hand with an IDE disk, not in `make test` ([drivers/storage.md](drivers/storage.md)) |
 | Storage | Block device layer (`kernel/block`) | ✅ | registry, bounce-buffered sector I/O, boot self-test of sector 0 |
@@ -39,7 +44,7 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · 🟡 detecte
 1. Shared PCI/PCIe driver + APIC/IOAPIC + MSI-X + ACPI. Every other driver depends on these. Done in phase H1, except running threads on all cores.
 2. xHCI + USB HID, so keyboard and mouse work on modern PCs.
 3. NVMe + AHCI, so the system can install to a real disk.
-4. RTL8111/8125 + Intel I219/I225, which cover most onboard Ethernet.
+4. RTL8111/8125 + Intel I219/I225, which cover most onboard Ethernet: drivers written, verify them on real hardware.
 5. HDA codec + DMA for audio.
 6. GPU (below). After that, Wi-Fi.
 

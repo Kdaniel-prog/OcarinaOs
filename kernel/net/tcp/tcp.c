@@ -88,9 +88,6 @@ static uint32_t tx_avail(struct tcp_pcb *p){
            (p->tx_tail - p->tx_head - 1) :
            (TCP_TX_BUF_SIZE - p->tx_head + p->tx_tail - 1);
 }
-static uint32_t tx_used(struct tcp_pcb *p){
-    return TCP_TX_BUF_SIZE - 1 - tx_avail(p);
-}
 static uint32_t rx_avail(struct tcp_pcb *p){
     return (p->rx_head >= p->rx_tail) ?
            (p->rx_head - p->rx_tail) :
@@ -410,10 +407,6 @@ void tcp_tick(void){
 
         /* Flush TX buffer: send unsent data */
         if(p->state==TCP_ESTABLISHED){
-            uint32_t unsent = p->tx_head - p->snd_nxt + p->snd_una;
-            /* Simplified: compare head vs snd_nxt */
-            uint32_t to_send = p->tx_head;
-            (void)to_send;
             uint32_t in_flight = p->snd_nxt - p->snd_una;
             if(in_flight < p->snd_wnd && p->snd_nxt < p->tx_head){
                 uint16_t chunk=(uint16_t)(p->tx_head-p->snd_nxt);

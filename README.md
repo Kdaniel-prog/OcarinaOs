@@ -19,7 +19,7 @@ The same idea as WSL1 and FreeBSD's Linux compatibility layer.
 | Linux personality | ELF64 static + dynamic (glibc modules), ~200 syscall paths, AF_UNIX + AF_INET TCP sockets |
 | Windows personality | PE64 loader, basic NT syscalls |
 | macOS personality | Mach-O loader, BSD/Mach traps (test level, low priority) |
-| Network | e1000, TCP/IP, DHCP, DNS (hardware matrix: [docs/hardware.md](docs/hardware.md)) |
+| Network | Network interface layer; e1000, e1000e, virtio-net, RTL8139 (tested), RTL8111/8168/8125 + I225/I226 (untested); ARP, IPv4, DHCP, TCP (hardware matrix: [docs/hardware.md](docs/hardware.md)) |
 | Display | BGA / VirtIO-GPU 2D framebuffer, userspace compositor, OOBE setup wizard |
 
 Current phase: **H1–H4 – hardware drivers** (platform, USB, storage, audio, Ethernet). The desktop UI comes after the hardware phases.

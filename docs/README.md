@@ -12,6 +12,7 @@ Review and update this folder after every task.
 | [drivers/storage.md](drivers/storage.md) | Block layer, ATA PIO, AHCI, NVMe, virtio-blk: design, polling, limits |
 | [drivers/audio.md](drivers/audio.md) | Intel HDA: controller, codec graph walk, streams, `sound_*` API |
 | [drivers/usb.md](drivers/usb.md) | xHCI, USB core, HID, hubs, mass storage, Bluetooth HCI over USB, polling until MSI |
+| [drivers/network.md](drivers/network.md) | Network interface layer, Ethernet drivers (e1000, e1000e, virtio-net, RTL8139, r8169, igc), what is untested |
 | [testing.md](testing.md) | `make test` smoke tests: what they check, rules |
 | [drivers/platform.md](drivers/platform.md) | ACPI, LAPIC/IOAPIC, interrupt vectors, MSI/MSI-X API for drivers, ECAM, SMP, spinlocks, wait queues, idle |
 | [roadmap.md](roadmap.md) | Goal, strategy for running Windows/Linux games, phase plan |

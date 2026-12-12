@@ -37,7 +37,7 @@
 #include "../../kernel/boot/boot_flow.h"
 #include "../../kernel/wayland/wayland.h"
 #include "../../kernel/net/core/net.h"
-#include "../../hal/net/e1000.h"
+#include "net/network_driver.h"
 #include "storage/ata.h"
 #include "storage/ahci.h"
 #include "storage/nvme.h"
@@ -386,7 +386,7 @@ void kmain(void) {
     boot_splash_step(80, "Storage and audio...");
 
     /* ── Networking ─────────────────────────────────────────────────── */
-    e1000_init(net_rx_frame);
+    network_drivers_probe_all();
     net_init();
     boot_splash_step(84, "Network stack...");
 

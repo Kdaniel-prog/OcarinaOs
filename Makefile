@@ -28,6 +28,7 @@ C_SRCS  := kernel/core/main.c \
             hal/display/gfx.c \
             hal/display/bga.c \
             hal/bus/pci.c \
+            hal/bus/virtio.c \
             hal/display/virtio_gpu.c \
             hal/display/psf.c \
             hal/display/font_atlas.c \
@@ -51,7 +52,7 @@ C_SRCS  := kernel/core/main.c \
             hal/cpu/gdt.c \
             hal/net/wifi.c \
             hal/net/bluetooth.c \
-            hal/net/lan.c \
+            hal/net/network_driver.c \
             hal/audio/sound.c \
             hal/audio/hda.c \
             hal/storage/ata.c \
@@ -87,9 +88,15 @@ C_SRCS  := kernel/core/main.c \
             kernel/mm/heap.c \
             kernel/boot/boot_flow.c \
             kernel/net/core/net.c \
+            kernel/net/core/network_interface.c \
             kernel/net/tcp/tcp.c \
             kernel/net/socket/socket.c \
             hal/net/e1000.c \
+            hal/net/virtio_net.c \
+            hal/net/rtl8139.c \
+            hal/net/e1000e.c \
+            hal/net/igc.c \
+            hal/net/r8169.c \
             kernel/wayland/wayland.c \
             hal/image/image.c \
             hal/image/img_bmp.c \

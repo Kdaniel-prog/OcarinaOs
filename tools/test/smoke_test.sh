@@ -3,7 +3,7 @@
 set -u
 cd "$(dirname "$0")/../.."
 
-WARNING_LIMIT=12          # ratchet: lower it whenever warnings are fixed, never raise it
+WARNING_LIMIT=7           # ratchet: lower it whenever warnings are fixed, never raise it
 BOOT_SECONDS=60   # generous: parallel builds on the same host slow QEMU down
 work_directory=$(mktemp -d)
 trap 'rm -rf "$work_directory"' EXIT
@@ -100,6 +100,9 @@ expect_line "$hardware_log" "[HDA] codec 0 vendor="                            "
 expect_line "$hardware_log" "[HDA] playback DMA running"                       "HD Audio: playback DMA"
 expect_line "$hardware_log" "[HDA] capture DMA running"                        "HD Audio: capture DMA"
 # --- Ethernet checks ---
+expect_line "$hardware_log" "(virtio-net): ARP reply from 10.0.2.2" "virtio-net transmits and receives"
+expect_line "$hardware_log" "(rtl8139): ARP reply from 10.0.2.2"    "RTL8139 transmits and receives"
+expect_line "$hardware_log" "(e1000e): ARP reply from 10.0.2.2"     "e1000e transmits and receives"
 
 echo
 if [ "$failures" -eq 0 ]; then echo "ALL TESTS PASSED"; else echo "$failures TEST(S) FAILED"; fi

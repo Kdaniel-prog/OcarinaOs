@@ -1,6 +1,4 @@
-/*
- * kernel/net/net.h — Common network types and packet pool
- */
+/* kernel/net/core/net.h — network stack types and protocol entry points (see docs/drivers/network.md). */
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -19,13 +17,10 @@ typedef uint32_t ip4_t;   /* network byte order */
 #define IP4_ANY       0u
 #define IP4_BROADCAST 0xFFFFFFFFu
 
-/* QEMU user-mode default addresses */
+/* QEMU user-mode network gateway */
 #define QEMU_GW      IP4(10,0,2,2)
-#define QEMU_DNS     IP4(10,0,2,3)
-#define QEMU_DHCP    IP4(10,0,2,2)
 
 /* ── Ethernet frame ─────────────────────────────────────────────────────── */
-#define ETH_ALEN   6
 #define ETH_P_IP   0x0800
 #define ETH_P_ARP  0x0806
 #define ETH_HDR_LEN 14
@@ -33,18 +28,10 @@ typedef uint32_t ip4_t;   /* network byte order */
 typedef struct __attribute__((packed)) {
     uint8_t  dst[6];
     uint8_t  src[6];
-    uint16_t type;  /* host byte order after htons */
+    uint16_t type;  /* network byte order */
 } eth_hdr_t;
 
-/* ── Packet buffer ───────────────────────────────────────────────────────── */
-#define PKT_MAX   1536
-typedef struct {
-    uint8_t  data[PKT_MAX];
-    uint16_t len;
-    uint16_t offset;   /* current read position */
-} pkt_t;
-
-/* ── Global network state ────────────────────────────────────────────────── */
+/* ── Global network state (one IPv4 configuration, on the bound interface) ── */
 extern ip4_t  g_my_ip;
 extern ip4_t  g_my_mask;
 extern ip4_t  g_my_gw;
@@ -61,22 +48,16 @@ static inline uint16_t inet_cksum(const void *data, size_t len){
 }
 
 /* ── IP protocols ────────────────────────────────────────────────────────── */
-#define IP_PROTO_ICMP  1
 #define IP_PROTO_TCP   6
 #define IP_PROTO_UDP   17
 
-/* ── Stack entry points (called by net_rx_frame) ─────────────────────────── */
-void net_init(void);
-void net_rx_frame(const uint8_t *frame, uint16_t len);  /* called by e1000 callback */
-void net_tick(void);                                     /* call every ~10ms */
-
-/* ── Transmit helpers ─────────────────────────────────────────────────────── */
-int  net_send_frame(const uint8_t *frame, uint16_t len);
+/* ── Stack entry points ───────────────────────────────────────────────────── */
+void net_init(void);   /* after the NIC drivers registered their interfaces */
+void net_tick(void);   /* polls every interface; called by kernel_services_thread and socket syscalls */
 
 /* ── Protocol APIs ────────────────────────────────────────────────────────── */
 void arp_init(void);
-void arp_rx(const uint8_t *frame, uint16_t len);
-int  arp_resolve(ip4_t ip, uint8_t mac_out[6]);  /* 0=ok, -1=need to wait */
+int  arp_resolve(ip4_t ip, uint8_t mac_address[6]);  /* 0 = resolved, -1 = no reply */
 void arp_announce(void);
 
 void ip4_init(void);
@@ -94,7 +75,3 @@ void tcp_tick(void);
 
 void dhcp_start(void);
 void dhcp_tick(void);
-int  dhcp_done(void);
-
-void dns_init(void);
-int  dns_resolve(const char *hostname, ip4_t *out);  /* blocking-ish poll */
