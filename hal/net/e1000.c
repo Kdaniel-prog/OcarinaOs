@@ -1,319 +1,220 @@
-/*
- * hal/net/e1000.c — Intel 82540EM NIC driver
- * Tested with QEMU -net nic,model=e1000 -net user
- *
- * Uses legacy TX/RX descriptors with 32-slot rings.
- * Polling mode only (no IRQ handler needed for basic operation).
- */
+/* hal/net/e1000.c — Intel 8254x (e1000) driver plus the legacy-descriptor core shared with e1000e (see docs/drivers/network.md). */
 #include "e1000.h"
-#include "../../kernel/mm/vmm.h"   /* phys_to_virt */
-#include "../../kernel/mm/pmm.h"   /* pmm_alloc    */
+#include "network_interface.h"
 #include "../../kernel/mm/heap.h"
-#include "../platform/serial.h"
-#include <stdint.h>
 #include <stddef.h>
 
-/* ── PCI helpers (I/O port config space) ────────────────────────────────── */
-static inline void outl_p(uint16_t p, uint32_t v){__asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p));}
-static inline uint32_t inl_p(uint16_t p){uint32_t v;__asm__ volatile("inl %1,%0":"=a"(v):"Nd"(p));return v;}
+#define E1000_TIPG           0x0410
+#define E1000_RDBAL          0x2800
+#define E1000_RDBAH          0x2804
+#define E1000_RDLEN          0x2808
+#define E1000_RDH            0x2810
+#define E1000_RDT            0x2818
+#define E1000_TDBAL          0x3800
+#define E1000_TDBAH          0x3804
+#define E1000_TDLEN          0x3808
+#define E1000_TDH            0x3810
+#define E1000_TDT            0x3818
+#define E1000_MTA            0x5200
+#define E1000_RAL0           0x5400
+#define E1000_RAH0           0x5404
 
-#define PCI_ADDR 0xCF8
-#define PCI_DATA 0xCFC
+#define E1000_MTA_ENTRIES             128
+#define E1000_RAH_ADDRESS_VALID       (1u << 31)
+#define E1000_STATUS_SPEED_SHIFT      6
+#define E1000_STATUS_SPEED_MASK       3u
 
-static uint32_t pci_read(uint8_t bus,uint8_t dev,uint8_t fn,uint8_t reg){
-    outl_p(PCI_ADDR, 0x80000000u|((uint32_t)bus<<16)|((uint32_t)dev<<11)|((uint32_t)fn<<8)|(reg&0xFC));
-    return inl_p(PCI_DATA);
-}
-static void pci_write(uint8_t bus,uint8_t dev,uint8_t fn,uint8_t reg,uint32_t val){
-    outl_p(PCI_ADDR, 0x80000000u|((uint32_t)bus<<16)|((uint32_t)dev<<11)|((uint32_t)fn<<8)|(reg&0xFC));
-    outl_p(PCI_DATA, val);
-}
+#define E1000_RCTL_EN                 (1u << 1)
+#define E1000_RCTL_BAM                (1u << 15)
+#define E1000_RCTL_SECRC              (1u << 26)
+#define E1000_TCTL_EN                 (1u << 1)
+#define E1000_TCTL_COLLISION_THRESHOLD (0x10u << 4)
+#define E1000_TCTL_COLLISION_DISTANCE  (0x40u << 12)
+#define E1000_TIPG_IEEE_COPPER        0x0060200Au   /* IPGT 10, IPGR1 8, IPGR2 6 */
 
-/* ── e1000 MMIO registers ────────────────────────────────────────────────── */
-#define E1000_CTRL   0x0000
-#define E1000_STATUS 0x0008
-#define E1000_EECD   0x0010
-#define E1000_EERD   0x0014
-#define E1000_ICR    0x00C0
-#define E1000_IMS    0x00D0
-#define E1000_IMC    0x00D8
-#define E1000_RCTL   0x0100
-#define E1000_TCTL   0x0400
-#define E1000_TIPG   0x0410
-#define E1000_RDBAL  0x2800
-#define E1000_RDBAH  0x2804
-#define E1000_RDLEN  0x2808
-#define E1000_RDH    0x2810
-#define E1000_RDT    0x2818
-#define E1000_TDBAL  0x3800
-#define E1000_TDBAH  0x3804
-#define E1000_TDLEN  0x3808
-#define E1000_TDH    0x3810
-#define E1000_TDT    0x3818
-#define E1000_MTA    0x5200   /* 128 × 4 bytes */
-#define E1000_RAL0   0x5400
-#define E1000_RAH0   0x5404
+#define E1000_TRANSMIT_COMMAND_EOP    0x01
+#define E1000_TRANSMIT_COMMAND_IFCS   0x02
+#define E1000_TRANSMIT_COMMAND_RS     0x08
+#define E1000_DESCRIPTOR_DONE         0x01
+#define E1000_RECEIVE_END_OF_PACKET   0x02
 
-/* CTRL */
-#define CTRL_LRST    (1u<<3)
-#define CTRL_ASDE    (1u<<5)
-#define CTRL_SLU     (1u<<6)
-#define CTRL_RST     (1u<<26)
+#define E1000_RECEIVE_DESCRIPTOR_COUNT  32
+#define E1000_TRANSMIT_DESCRIPTOR_COUNT 32
+#define E1000_DESCRIPTOR_AREA_SIZE      4096
 
-/* RCTL */
-#define RCTL_EN      (1u<<1)
-#define RCTL_SBP     (1u<<2)
-#define RCTL_UPE     (1u<<3)
-#define RCTL_MPE     (1u<<4)
-#define RCTL_BAM     (1u<<15)  /* accept broadcast */
-#define RCTL_BSIZE_2048 0
-#define RCTL_SECRC   (1u<<26)
-
-/* TCTL */
-#define TCTL_EN      (1u<<1)
-#define TCTL_PSP     (1u<<3)
-#define TCTL_CT_SHIFT 4
-#define TCTL_COLD_SHIFT 12
-
-/* TX descriptor command bits */
-#define TDESC_CMD_EOP   0x01
-#define TDESC_CMD_IFCS  0x02
-#define TDESC_CMD_RS    0x08
-
-/* TX/RX descriptor status */
-#define DESC_STATUS_DD  0x01
-
-/* ── Descriptor structures ───────────────────────────────────────────────── */
-#define TX_RING_SIZE  32
-#define RX_RING_SIZE  32
-#define RX_BUF_SIZE   2048
-
-typedef struct __attribute__((packed)) {
-    uint64_t addr;
-    uint16_t len;
-    uint8_t  cso;
-    uint8_t  cmd;
-    uint8_t  status;
-    uint8_t  css;
-    uint16_t special;
-} tx_desc_t;
-
-typedef struct __attribute__((packed)) {
-    uint64_t addr;
-    uint16_t len;
+struct e1000_receive_descriptor {
+    uint64_t buffer_address;
+    uint16_t length;
     uint16_t checksum;
     uint8_t  status;
     uint8_t  errors;
     uint16_t special;
-} rx_desc_t;
+} __attribute__((packed));
 
-/* ── Driver state ────────────────────────────────────────────────────────── */
-static volatile uint8_t  *g_mmio;
-static tx_desc_t *g_tx_ring;
-static rx_desc_t *g_rx_ring;
-static uint8_t   *g_tx_bufs[TX_RING_SIZE];
-static uint8_t   *g_rx_bufs[RX_RING_SIZE];
-static uint16_t   g_tx_tail;
-static uint16_t   g_rx_tail;
-static uint8_t    g_mac[6];
-static int        g_ready;
-static e1000_rx_cb_t g_rx_cb;
+struct e1000_transmit_descriptor {
+    uint64_t buffer_address;
+    uint16_t length;
+    uint8_t  checksum_offset;
+    uint8_t  command;
+    uint8_t  status;
+    uint8_t  checksum_start;
+    uint16_t special;
+} __attribute__((packed));
 
-/* ── MMIO access ─────────────────────────────────────────────────────────── */
-static void e_write(uint32_t reg, uint32_t val){
-    *((volatile uint32_t*)(g_mmio + reg)) = val;
-}
-static uint32_t e_read(uint32_t reg){
-    return *((volatile uint32_t*)(g_mmio + reg));
+static const uint32_t e1000_speeds_megabits[] = { 10, 100, 1000, 1000 };
+
+void e1000_disable_interrupts(e1000_device_t *device) {
+    e1000_write(device, E1000_IMC, 0xFFFFFFFFu);
+    e1000_read(device, E1000_ICR);
 }
 
-/* ── EEPROM read (for MAC address) ──────────────────────────────────────── */
-static uint16_t eeprom_read(uint8_t addr){
-    e_write(E1000_EERD, (1u) | ((uint32_t)addr << 8));
-    uint32_t v;
-    int tries = 1000;
-    while (tries-- > 0) {
-        v = e_read(E1000_EERD);
-        if (v & (1u << 4)) break;     /* DONE bit */
-    }
-    return (uint16_t)(v >> 16);
+void e1000_set_link_up(e1000_device_t *device) {
+    uint32_t control = e1000_read(device, E1000_CTRL);
+    control |= E1000_CTRL_SLU | E1000_CTRL_ASDE;
+    control &= ~(E1000_CTRL_LRST | E1000_CTRL_ILOS | E1000_CTRL_PHY_RST);
+    e1000_write(device, E1000_CTRL, control);
 }
 
-/* ── Spin delay ──────────────────────────────────────────────────────────── */
-static void e1000_delay(int n){
-    while(n--) __asm__ volatile("pause");
+/* The hardware loads receive address 0 from the EEPROM/NVM on every reset. */
+static int e1000_read_mac_address(e1000_device_t *device, uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    uint32_t low = e1000_read(device, E1000_RAL0);
+    uint32_t high = e1000_read(device, E1000_RAH0);
+    for (int byte_index = 0; byte_index < 4; byte_index++) mac_address[byte_index] = (uint8_t)(low >> (8 * byte_index));
+    mac_address[4] = (uint8_t)high;
+    mac_address[5] = (uint8_t)(high >> 8);
+    return (high & E1000_RAH_ADDRESS_VALID) && (low | (high & 0xFFFF));
 }
 
-/* ── PCI scan for 8086:100E ──────────────────────────────────────────────── */
-static int pci_find_e1000(uint8_t *out_bus, uint8_t *out_dev){
-    for(int bus=0;bus<256;bus++)
-        for(int dev=0;dev<32;dev++){
-            uint32_t id = pci_read((uint8_t)bus,(uint8_t)dev,0,0);
-            if((id&0xFFFF)==0x8086 && ((id>>16)&0xFFFF)==0x100E){
-                *out_bus=(uint8_t)bus; *out_dev=(uint8_t)dev; return 1;
-            }
-        }
+static int e1000_send(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
+    e1000_device_t *device = interface->driver_context;
+    volatile struct e1000_transmit_descriptor *descriptor = &device->transmit_descriptors[device->transmit_next];
+    if (!(descriptor->status & E1000_DESCRIPTOR_DONE)) return -1;
+    descriptor->length = network_copy_frame(device->transmit_buffers + (uint32_t)device->transmit_next * NETWORK_BUFFER_SIZE, frame, length);
+    descriptor->command = E1000_TRANSMIT_COMMAND_EOP | E1000_TRANSMIT_COMMAND_IFCS | E1000_TRANSMIT_COMMAND_RS;
+    descriptor->status = 0;
+    device->transmit_next = (uint16_t)((device->transmit_next + 1) % E1000_TRANSMIT_DESCRIPTOR_COUNT);
+    network_memory_barrier();
+    e1000_write(device, E1000_TDT, device->transmit_next);
     return 0;
 }
 
-/* ── Init ────────────────────────────────────────────────────────────────── */
-int e1000_init(e1000_rx_cb_t rx_cb){
-    g_rx_cb = rx_cb;
-    uint8_t bus, dev;
-    if(!pci_find_e1000(&bus, &dev)){
-        serial_puts("[e1000] not found\n");
-        return -1;
+static int e1000_poll(network_interface_t *interface, int budget) {
+    e1000_device_t *device = interface->driver_context;
+    int handled = 0;
+    while (handled < budget) {
+        volatile struct e1000_receive_descriptor *descriptor = &device->receive_descriptors[device->receive_next];
+        if (!(descriptor->status & E1000_DESCRIPTOR_DONE)) break;
+        if ((descriptor->status & E1000_RECEIVE_END_OF_PACKET) && !descriptor->errors && descriptor->length)
+            network_interface_receive(interface, device->receive_buffers + (uint32_t)device->receive_next * NETWORK_BUFFER_SIZE,
+                                      descriptor->length);
+        descriptor->status = 0;
+        network_memory_barrier();
+        e1000_write(device, E1000_RDT, device->receive_next);
+        device->receive_next = (uint16_t)((device->receive_next + 1) % E1000_RECEIVE_DESCRIPTOR_COUNT);
+        handled++;
     }
-
-    /* Enable bus mastering + MMIO in PCI command */
-    uint32_t cmd = pci_read(bus, dev, 0, 0x04);
-    pci_write(bus, dev, 0, 0x04, (cmd & ~0xFFFF) | 0x0006);
-
-    /* BAR0: MMIO base — detect 32-bit vs 64-bit BAR type (bits 2:1 of raw BAR) */
-    uint32_t bar0_raw = pci_read(bus, dev, 0, 0x10);
-    uint32_t bar0     = bar0_raw & ~0xFu;          /* strip type bits            */
-    uint64_t phys_mmio;
-    if ((bar0_raw & 0x6u) == 0x4u) {
-        /* 64-bit BAR: BAR1 holds the upper 32 address bits */
-        uint32_t bar1 = pci_read(bus, dev, 0, 0x14);
-        phys_mmio = (uint64_t)bar0 | ((uint64_t)bar1 << 32);
-    } else {
-        /* 32-bit BAR: BAR1 is an independent resource, ignore it */
-        phys_mmio = (uint64_t)bar0;
-    }
-
-    /* PCI MMIO is not covered by the HHDM — map it explicitly into the kernel
-     * page tables at the HHDM-equivalent virtual address (128 KB = 32 pages). */
-    uint64_t virt_mmio = (uint64_t)phys_to_virt(phys_mmio);
-    for (int _p = 0; _p < 32; _p++)
-        vmm_map_page(kernel_pagemap,
-                     virt_mmio  + (uint64_t)_p * 4096,
-                     phys_mmio  + (uint64_t)_p * 4096,
-                     VMM_WRITABLE);   /* supervisor RW, not NX so MMIO works */
-    g_mmio = (volatile uint8_t*)virt_mmio;
-
-    /* Reset */
-    e_write(E1000_CTRL, e_read(E1000_CTRL) | CTRL_RST);
-    e1000_delay(10000);
-    while(e_read(E1000_CTRL) & CTRL_RST) e1000_delay(1000);
-
-    /* Link up */
-    e_write(E1000_CTRL, e_read(E1000_CTRL) | CTRL_SLU | CTRL_ASDE);
-
-    /* Disable interrupts */
-    e_write(E1000_IMC, 0xFFFFFFFFu);
-    e_read(E1000_ICR);
-
-    /* Read MAC from EEPROM */
-    uint16_t w0 = eeprom_read(0);
-    uint16_t w1 = eeprom_read(1);
-    uint16_t w2 = eeprom_read(2);
-    g_mac[0]=(uint8_t)w0; g_mac[1]=(uint8_t)(w0>>8);
-    g_mac[2]=(uint8_t)w1; g_mac[3]=(uint8_t)(w1>>8);
-    g_mac[4]=(uint8_t)w2; g_mac[5]=(uint8_t)(w2>>8);
-
-    serial_puts("[e1000] MAC=");
-    static const char hex[]="0123456789ABCDEF";
-    for(int i=0;i<6;i++){
-        char b[3]={hex[g_mac[i]>>4],hex[g_mac[i]&0xF],i<5?':':'\n'};
-        serial_puts(b);
-    }
-
-    /* ── TX ring ── */
-    void *tx_phys = pmm_alloc();
-    if(!tx_phys) return -1;
-    g_tx_ring = (tx_desc_t*)phys_to_virt((uint64_t)tx_phys);
-    for(int i=0;i<TX_RING_SIZE;i++){
-        void *bp = pmm_alloc(); if(!bp) return -1;
-        g_tx_bufs[i] = (uint8_t*)phys_to_virt((uint64_t)bp);
-        g_tx_ring[i].addr   = (uint64_t)bp;
-        g_tx_ring[i].status = DESC_STATUS_DD; /* mark done so we can use it */
-    }
-    e_write(E1000_TDBAL, (uint32_t)((uint64_t)tx_phys & 0xFFFFFFFFu));
-    e_write(E1000_TDBAH, (uint32_t)((uint64_t)tx_phys >> 32));
-    e_write(E1000_TDLEN, TX_RING_SIZE * sizeof(tx_desc_t));
-    e_write(E1000_TDH, 0);
-    e_write(E1000_TDT, 0);
-    g_tx_tail = 0;
-    e_write(E1000_TCTL,
-        TCTL_EN | TCTL_PSP |
-        (0x10u << TCTL_CT_SHIFT) |
-        (0x40u << TCTL_COLD_SHIFT));
-    e_write(E1000_TIPG, 0x0060200Au);
-
-    /* ── RX ring ── */
-    void *rx_phys = pmm_alloc();
-    if(!rx_phys) return -1;
-    g_rx_ring = (rx_desc_t*)phys_to_virt((uint64_t)rx_phys);
-    for(int i=0;i<RX_RING_SIZE;i++){
-        void *bp = pmm_alloc(); if(!bp) return -1;
-        g_rx_bufs[i] = (uint8_t*)phys_to_virt((uint64_t)bp);
-        g_rx_ring[i].addr   = (uint64_t)bp;
-        g_rx_ring[i].status = 0;
-    }
-    e_write(E1000_RDBAL, (uint32_t)((uint64_t)rx_phys & 0xFFFFFFFFu));
-    e_write(E1000_RDBAH, (uint32_t)((uint64_t)rx_phys >> 32));
-    e_write(E1000_RDLEN, RX_RING_SIZE * sizeof(rx_desc_t));
-    e_write(E1000_RDH, 0);
-    e_write(E1000_RDT, RX_RING_SIZE - 1);
-    g_rx_tail = 0;
-
-    /* Receive Address (our MAC) */
-    uint32_t ral = (uint32_t)g_mac[0]|(uint32_t)g_mac[1]<<8|(uint32_t)g_mac[2]<<16|(uint32_t)g_mac[3]<<24;
-    uint32_t rah = (uint32_t)g_mac[4]|(uint32_t)g_mac[5]<<8|(1u<<31);
-    e_write(E1000_RAL0, ral);
-    e_write(E1000_RAH0, rah);
-
-    /* Clear MTA */
-    for(int i=0;i<128;i++) e_write(E1000_MTA + i*4, 0);
-
-    e_write(E1000_RCTL,
-        RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_SECRC |
-        RCTL_BSIZE_2048);
-
-    g_ready = 1;
-    serial_puts("[e1000] ready\n");
-    return 0;
+    return handled;
 }
 
-/* ── Poll for received packets ───────────────────────────────────────────── */
-void e1000_poll(void){
-    if(!g_ready) return;
-    while(g_rx_ring[g_rx_tail].status & DESC_STATUS_DD){
-        uint16_t len = g_rx_ring[g_rx_tail].len;
-        if(len > 0 && g_rx_cb)
-            g_rx_cb(g_rx_bufs[g_rx_tail], len);
-        g_rx_ring[g_rx_tail].status = 0;
-        e_write(E1000_RDT, g_rx_tail);
-        g_rx_tail = (uint16_t)((g_rx_tail + 1) % RX_RING_SIZE);
+static void e1000_read_link(network_interface_t *interface, network_link_t *link) {
+    uint32_t status = e1000_read(interface->driver_context, E1000_STATUS);
+    link->up = (status & E1000_STATUS_LU) != 0;
+    link->full_duplex = (status & E1000_STATUS_FD) != 0;
+    link->speed_megabits_per_second = e1000_speeds_megabits[(status >> E1000_STATUS_SPEED_SHIFT) & E1000_STATUS_SPEED_MASK];
+}
+
+static const network_driver_operations_t e1000_operations = {
+    .send = e1000_send, .poll = e1000_poll, .read_link = e1000_read_link,
+};
+
+static void e1000_setup_receive_ring(e1000_device_t *device, uint64_t descriptors_physical, uint64_t buffers_physical) {
+    for (int index = 0; index < E1000_RECEIVE_DESCRIPTOR_COUNT; index++)
+        device->receive_descriptors[index].buffer_address = buffers_physical + (uint64_t)index * NETWORK_BUFFER_SIZE;
+    e1000_write(device, E1000_RDBAL, (uint32_t)descriptors_physical);
+    e1000_write(device, E1000_RDBAH, (uint32_t)(descriptors_physical >> 32));
+    e1000_write(device, E1000_RDLEN, E1000_RECEIVE_DESCRIPTOR_COUNT * sizeof(struct e1000_receive_descriptor));
+    e1000_write(device, E1000_RDH, 0);
+    e1000_write(device, E1000_RDT, E1000_RECEIVE_DESCRIPTOR_COUNT - 1);
+    device->receive_next = 0;
+}
+
+/* Transmit descriptors start with DONE set, which marks them free for e1000_send. */
+static void e1000_setup_transmit_ring(e1000_device_t *device, uint64_t descriptors_physical, uint64_t buffers_physical) {
+    for (int index = 0; index < E1000_TRANSMIT_DESCRIPTOR_COUNT; index++) {
+        device->transmit_descriptors[index].buffer_address = buffers_physical + (uint64_t)index * NETWORK_BUFFER_SIZE;
+        device->transmit_descriptors[index].status = E1000_DESCRIPTOR_DONE;
     }
+    e1000_write(device, E1000_TDBAL, (uint32_t)descriptors_physical);
+    e1000_write(device, E1000_TDBAH, (uint32_t)(descriptors_physical >> 32));
+    e1000_write(device, E1000_TDLEN, E1000_TRANSMIT_DESCRIPTOR_COUNT * sizeof(struct e1000_transmit_descriptor));
+    e1000_write(device, E1000_TDH, 0);
+    e1000_write(device, E1000_TDT, 0);
+    device->transmit_next = 0;
 }
 
-/* ── Send a frame ────────────────────────────────────────────────────────── */
-int e1000_send(const uint8_t *frame, uint16_t len){
-    if(!g_ready || len > 1514) return -1;
-    /* Wait until descriptor is free */
-    int tries = 100000;
-    while(!(g_tx_ring[g_tx_tail].status & DESC_STATUS_DD) && tries-- > 0)
-        e1000_delay(10);
-    if(!(g_tx_ring[g_tx_tail].status & DESC_STATUS_DD)) return -1;
+int e1000_start(e1000_device_t *device, const char *driver_name) {
+    uint8_t mac_address[MAC_ADDRESS_LENGTH];
+    if (!e1000_read_mac_address(device, mac_address)) { network_driver_report_failure(driver_name, "no valid MAC address"); return 0; }
 
-    /* Copy frame into buffer */
-    uint8_t *buf = g_tx_bufs[g_tx_tail];
-    for(uint16_t i=0;i<len;i++) buf[i]=frame[i];
+    uint32_t receive_buffers_size = E1000_RECEIVE_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
+    uint32_t transmit_buffers_size = E1000_TRANSMIT_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
+    network_dma_buffer_t memory;
+    if (!network_dma_allocate(E1000_DESCRIPTOR_AREA_SIZE + receive_buffers_size + transmit_buffers_size, NETWORK_DMA_ANY_ADDRESS, &memory)) {
+        network_driver_report_failure(driver_name, "out of DMA memory");
+        return 0;
+    }
+    uint64_t receive_descriptors_physical = memory.physical_address;
+    uint64_t transmit_descriptors_physical = memory.physical_address + E1000_DESCRIPTOR_AREA_SIZE / 2;
+    uint64_t receive_buffers_physical = memory.physical_address + E1000_DESCRIPTOR_AREA_SIZE;
+    uint64_t transmit_buffers_physical = receive_buffers_physical + receive_buffers_size;
+    device->receive_descriptors = (volatile struct e1000_receive_descriptor *)memory.virtual_address;
+    device->transmit_descriptors = (volatile struct e1000_transmit_descriptor *)(memory.virtual_address + E1000_DESCRIPTOR_AREA_SIZE / 2);
+    device->receive_buffers = memory.virtual_address + E1000_DESCRIPTOR_AREA_SIZE;
+    device->transmit_buffers = device->receive_buffers + receive_buffers_size;
 
-    g_tx_ring[g_tx_tail].len    = len;
-    g_tx_ring[g_tx_tail].cmd    = TDESC_CMD_EOP | TDESC_CMD_IFCS | TDESC_CMD_RS;
-    g_tx_ring[g_tx_tail].status = 0;
+    e1000_setup_receive_ring(device, receive_descriptors_physical, receive_buffers_physical);
+    e1000_setup_transmit_ring(device, transmit_descriptors_physical, transmit_buffers_physical);
+    for (int entry = 0; entry < E1000_MTA_ENTRIES; entry++) e1000_write(device, E1000_MTA + entry * 4, 0);
 
-    uint16_t old = g_tx_tail;
-    g_tx_tail = (uint16_t)((g_tx_tail + 1) % TX_RING_SIZE);
-    e_write(E1000_TDT, g_tx_tail);
-    (void)old;
-    return 0;
+    e1000_write(device, E1000_TIPG, E1000_TIPG_IEEE_COPPER);
+    e1000_write(device, E1000_TCTL, E1000_TCTL_EN | E1000_TCTL_PSP | E1000_TCTL_COLLISION_THRESHOLD | E1000_TCTL_COLLISION_DISTANCE);
+    e1000_write(device, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_SECRC);
+    return network_interface_register(driver_name, mac_address, &e1000_operations, device) != NULL;
 }
 
-void e1000_get_mac(uint8_t mac[6]){
-    for(int i=0;i<6;i++) mac[i]=g_mac[i];
+/* 8254x parts with the classic register set; QEMU emulates 0x100E (default), 0x100F (e1000-82545em) and 0x100C (e1000-82544gc). */
+static const uint16_t e1000_device_ids[] = {
+    0x100C,   /* 82544GC copper */
+    0x100E,   /* 82540EM desktop */
+    0x100F,   /* 82545EM copper */
+    0x1010,   /* 82546EB copper, dual port */
+    0x1015,   /* 82540EM LOM */
+    0x1016,   /* 82540EP LOM */
+    0x1017,   /* 82540EP */
+    0x101E,   /* 82540EP mobile */
+    0x1026,   /* 82545GM copper */
+};
+
+static void e1000_attach(const pci_device_t *pci_device) {
+    e1000_device_t *device = kmalloc(sizeof(e1000_device_t));
+    if (!device) { network_driver_report_failure("e1000", "out of memory"); return; }
+    device->registers = network_map_registers(pci_device);
+    if (!device->registers) { network_driver_report_failure("e1000", "no register BAR"); kfree(device); return; }
+    pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
+
+    e1000_disable_interrupts(device);
+    e1000_write(device, E1000_CTRL, e1000_read(device, E1000_CTRL) | E1000_CTRL_RST);
+    network_delay_microseconds(10);
+    if (!network_wait_for_bits(device->registers, E1000_CTRL, E1000_CTRL_RST, 0, E1000_RESET_TIMEOUT_MICROSECONDS)) {
+        network_driver_report_failure("e1000", "reset timed out");
+        kfree(device);
+        return;
+    }
+    e1000_disable_interrupts(device);
+    e1000_set_link_up(device);
+    if (!e1000_start(device, "e1000")) kfree(device);
 }
-int e1000_ready(void){ return g_ready; }
+
+void e1000_probe(void) {
+    network_probe_devices(PCI_VENDOR_INTEL, e1000_device_ids, sizeof(e1000_device_ids) / sizeof(e1000_device_ids[0]), e1000_attach);
+}

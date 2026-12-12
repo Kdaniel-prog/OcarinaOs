@@ -32,7 +32,7 @@
 #include "../../kernel/boot/boot_flow.h"
 #include "../../kernel/wayland/wayland.h"
 #include "../../kernel/net/core/net.h"
-#include "../../hal/net/e1000.h"
+#include "net/network_driver.h"
 
 volatile uint64_t tick_count = 0;
 
@@ -364,7 +364,7 @@ void kmain(void) {
     boot_splash_step(76, "macOS Mach-O personality...");
 
     /* ── Networking ─────────────────────────────────────────────────── */
-    e1000_init(net_rx_frame);
+    network_drivers_probe_all();
     net_init();
     boot_splash_step(84, "Network stack...");
 

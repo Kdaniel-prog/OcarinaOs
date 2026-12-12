@@ -1,130 +1,212 @@
-/*
- * kernel/net/net.c — Network stack glue + DHCP client
- */
+/* kernel/net/core/net.c — network stack: interface binding, ARP, IPv4, UDP, DHCP (see docs/drivers/network.md). */
 #include "net.h"
-#include "../../hal/net/e1000.h"
+#include "network_interface.h"
 #include "../../hal/platform/serial.h"
-#include "../../kernel/mm/heap.h"
 #include <stdint.h>
+
+extern volatile uint64_t tick_count;
+
+#define TICKS_PER_SECOND            100
+#define BIND_RETRY_TICKS            TICKS_PER_SECOND
+#define LINK_SELF_TEST_RETRY_TICKS  TICKS_PER_SECOND
+#define LINK_SELF_TEST_ATTEMPTS     5
+#define ARP_RESOLVE_POLL_ROUNDS     1000
+#define ARP_RESOLVE_PAUSES_PER_ROUND 1000
 
 ip4_t  g_my_ip   = 0;
 ip4_t  g_my_mask = 0;
 ip4_t  g_my_gw   = 0;
 mac_t  g_my_mac  = {0};
 
-/* ── Frame dispatch ──────────────────────────────────────────────────────── */
-void net_rx_frame(const uint8_t *frame, uint16_t len){
-    if(len < ETH_HDR_LEN) return;
-    const eth_hdr_t *eth = (const eth_hdr_t*)frame;
-    uint16_t type = ntohs(eth->type);
-    if(type == ETH_P_ARP)      arp_rx(frame, len);
-    else if(type == ETH_P_IP)  ip4_rx(frame + ETH_HDR_LEN, (uint16_t)(len - ETH_HDR_LEN));
+/* The stack has one IPv4 configuration and uses one interface at a time (see docs/drivers/network.md). */
+static network_interface_t *bound_interface = NULL;
+static uint64_t next_bind_attempt_tick = 0;
+
+typedef struct {
+    int      pending;
+    int      attempts;
+    uint64_t next_attempt_tick;
+} link_self_test_t;
+
+static link_self_test_t link_self_tests[NETWORK_INTERFACE_MAXIMUM];
+
+static void arp_rx(network_interface_t *interface, const uint8_t *frame, uint16_t length);
+
+static void net_rx_frame(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
+    if (length < ETH_HDR_LEN) return;
+    uint16_t type = ntohs(((const eth_hdr_t *)frame)->type);
+    if (type == ETH_P_ARP) arp_rx(interface, frame, length);
+    else if (type == ETH_P_IP && interface == bound_interface) ip4_rx(frame + ETH_HDR_LEN, (uint16_t)(length - ETH_HDR_LEN));
 }
 
-int net_send_frame(const uint8_t *frame, uint16_t len){
-    return e1000_send(frame, len);
+static int net_send_frame(const uint8_t *frame, uint16_t length) {
+    return network_interface_send(bound_interface, frame, length);
 }
 
-void net_tick(void){
-    e1000_poll();
-    dhcp_tick();
-    tcp_tick();
-}
-
-void net_init(void){
-    e1000_get_mac(g_my_mac);
-    arp_init();
-    ip4_init();
-    udp_init();
-    tcp_init();
-    dns_init();
+static void net_bind_interface(void) {
+    if (tick_count < next_bind_attempt_tick) return;
+    next_bind_attempt_tick = tick_count + BIND_RETRY_TICKS;
+    bound_interface = network_interface_first_with_link();
+    if (!bound_interface) return;
+    for (int byte_index = 0; byte_index < MAC_ADDRESS_LENGTH; byte_index++) g_my_mac[byte_index] = bound_interface->mac_address[byte_index];
+    serial_puts("[net] stack bound to "); serial_puts(bound_interface->name); serial_puts(", waiting for DHCP...\n");
     dhcp_start();
-    serial_puts("[net] stack up, waiting for DHCP...\n");
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
    ARP
    ═══════════════════════════════════════════════════════════════════════════ */
-#define ARP_TABLE_SIZE 16
-typedef struct { ip4_t ip; uint8_t mac[6]; int valid; } arp_entry_t;
-static arp_entry_t g_arp[ARP_TABLE_SIZE];
+#define ARP_TABLE_SIZE         16
+#define ARP_HARDWARE_ETHERNET  1
+#define ARP_OPERATION_REQUEST  1
+#define ARP_OPERATION_REPLY    2
 
+typedef struct { ip4_t ip; uint8_t mac_address[MAC_ADDRESS_LENGTH]; int valid; } arp_entry_t;
+static arp_entry_t arp_table[ARP_TABLE_SIZE];
 
-typedef struct __attribute__((packed)){
-    uint16_t htype, ptype; uint8_t hlen, plen; uint16_t oper;
-    uint8_t sha[6]; uint32_t spa; uint8_t tha[6]; uint32_t tpa;
-} arp_pkt_t;
+typedef struct __attribute__((packed)) {
+    uint16_t hardware_type;
+    uint16_t protocol_type;
+    uint8_t  hardware_length;
+    uint8_t  protocol_length;
+    uint16_t operation;
+    uint8_t  sender_mac[MAC_ADDRESS_LENGTH];
+    uint32_t sender_ip;
+    uint8_t  target_mac[MAC_ADDRESS_LENGTH];
+    uint32_t target_ip;
+} arp_packet_t;
 
-void arp_init(void){ for(int i=0;i<ARP_TABLE_SIZE;i++) g_arp[i].valid=0; }
+static const uint8_t broadcast_mac[MAC_ADDRESS_LENGTH] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+static const uint8_t unknown_mac[MAC_ADDRESS_LENGTH] = { 0 };
 
-static void arp_cache(ip4_t ip, const uint8_t *mac){
-    for(int i=0;i<ARP_TABLE_SIZE;i++) if(g_arp[i].valid && g_arp[i].ip==ip){ for(int j=0;j<6;j++) g_arp[i].mac[j]=mac[j]; return; }
-    for(int i=0;i<ARP_TABLE_SIZE;i++) if(!g_arp[i].valid){ g_arp[i].ip=ip; for(int j=0;j<6;j++) g_arp[i].mac[j]=mac[j]; g_arp[i].valid=1; return; }
+static void copy_mac(uint8_t destination[MAC_ADDRESS_LENGTH], const uint8_t source[MAC_ADDRESS_LENGTH]) {
+    for (int byte_index = 0; byte_index < MAC_ADDRESS_LENGTH; byte_index++) destination[byte_index] = source[byte_index];
 }
 
-void arp_rx(const uint8_t *frame, uint16_t len){
-    if(len < ETH_HDR_LEN + (int)sizeof(arp_pkt_t)) return;
-    const arp_pkt_t *a=(const arp_pkt_t*)(frame+ETH_HDR_LEN);
-    ip4_t spa=a->spa, tpa=a->tpa;
-    arp_cache(spa, a->sha);
-    if(ntohs(a->oper)==1 && tpa==g_my_ip){
-        /* Reply */
-        uint8_t buf[ETH_HDR_LEN+sizeof(arp_pkt_t)];
-        eth_hdr_t *e=(eth_hdr_t*)buf;
-        for(int i=0;i<6;i++){e->dst[i]=a->sha[i];e->src[i]=g_my_mac[i];}
-        e->type=htons(ETH_P_ARP);
-        arp_pkt_t *r=(arp_pkt_t*)(buf+ETH_HDR_LEN);
-        r->htype=htons(1);r->ptype=htons(0x0800);r->hlen=6;r->plen=4;
-        r->oper=htons(2);
-        for(int i=0;i<6;i++){r->sha[i]=g_my_mac[i];r->tha[i]=a->sha[i];}
-        r->spa=g_my_ip; r->tpa=spa;
-        net_send_frame(buf,(uint16_t)sizeof(buf));
+void arp_init(void) { for (int entry = 0; entry < ARP_TABLE_SIZE; entry++) arp_table[entry].valid = 0; }
+
+static void arp_cache(ip4_t ip, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    if (!ip) return;
+    arp_entry_t *free_entry = NULL;
+    for (int entry = 0; entry < ARP_TABLE_SIZE; entry++) {
+        if (arp_table[entry].valid && arp_table[entry].ip == ip) { copy_mac(arp_table[entry].mac_address, mac_address); return; }
+        if (!arp_table[entry].valid && !free_entry) free_entry = &arp_table[entry];
+    }
+    if (!free_entry) return;
+    free_entry->ip = ip;
+    copy_mac(free_entry->mac_address, mac_address);
+    free_entry->valid = 1;
+}
+
+static int arp_lookup(ip4_t ip, uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    for (int entry = 0; entry < ARP_TABLE_SIZE; entry++)
+        if (arp_table[entry].valid && arp_table[entry].ip == ip) { copy_mac(mac_address, arp_table[entry].mac_address); return 1; }
+    return 0;
+}
+
+static int arp_send(network_interface_t *interface, uint16_t operation, const uint8_t destination_mac[MAC_ADDRESS_LENGTH],
+                    ip4_t sender_ip, const uint8_t target_mac[MAC_ADDRESS_LENGTH], ip4_t target_ip) {
+    uint8_t frame[ETH_HDR_LEN + sizeof(arp_packet_t)];
+    eth_hdr_t *ethernet = (eth_hdr_t *)frame;
+    arp_packet_t *arp = (arp_packet_t *)(frame + ETH_HDR_LEN);
+    copy_mac(ethernet->dst, destination_mac);
+    copy_mac(ethernet->src, interface->mac_address);
+    ethernet->type = htons(ETH_P_ARP);
+    arp->hardware_type = htons(ARP_HARDWARE_ETHERNET);
+    arp->protocol_type = htons(ETH_P_IP);
+    arp->hardware_length = MAC_ADDRESS_LENGTH;
+    arp->protocol_length = sizeof(ip4_t);
+    arp->operation = htons(operation);
+    copy_mac(arp->sender_mac, interface->mac_address);
+    arp->sender_ip = sender_ip;
+    copy_mac(arp->target_mac, target_mac);
+    arp->target_ip = target_ip;
+    return network_interface_send(interface, frame, (uint16_t)sizeof(frame));
+}
+
+/* Boot-time check that every NIC transmits and receives: ARP-probe the QEMU user-network gateway (see docs/testing.md). */
+static void link_self_test_start(void) {
+    for (int index = 0; index < network_interface_count(); index++) link_self_tests[index].pending = 1;
+}
+
+static void link_self_test_report(network_interface_t *interface, const char *result) {
+    serial_puts("[NET] "); serial_puts(interface->name); serial_puts(" ("); serial_puts(interface->driver_name);
+    serial_puts("): "); serial_puts(result); serial_put_ip4(QEMU_GW); serial_puts("\n");
+}
+
+static void link_self_test_tick(void) {
+    for (int index = 0; index < network_interface_count(); index++) {
+        link_self_test_t *test = &link_self_tests[index];
+        if (!test->pending || tick_count < test->next_attempt_tick) continue;
+        network_interface_t *interface = network_interface_at(index);
+        if (test->attempts == LINK_SELF_TEST_ATTEMPTS) {
+            test->pending = 0;
+            link_self_test_report(interface, "no ARP reply from ");
+            continue;
+        }
+        test->attempts++;
+        test->next_attempt_tick = tick_count + LINK_SELF_TEST_RETRY_TICKS;
+        arp_send(interface, ARP_OPERATION_REQUEST, broadcast_mac, IP4_ANY, unknown_mac, QEMU_GW);
     }
 }
 
-int arp_resolve(ip4_t ip, uint8_t mac_out[6]){
-    /* Direct broadcast */
-    if(ip==IP4_BROADCAST||ip==0){for(int i=0;i<6;i++)mac_out[i]=0xFF;return 0;}
-    /* Check cache */
-    for(int i=0;i<ARP_TABLE_SIZE;i++) if(g_arp[i].valid&&g_arp[i].ip==ip){ for(int j=0;j<6;j++) mac_out[j]=g_arp[i].mac[j]; return 0; }
-    /* Send request */
-    uint8_t buf[ETH_HDR_LEN+sizeof(arp_pkt_t)];
-    eth_hdr_t *e=(eth_hdr_t*)buf;
-    for(int i=0;i<6;i++){e->dst[i]=0xFF;e->src[i]=g_my_mac[i];}
-    e->type=htons(ETH_P_ARP);
-    arp_pkt_t *a=(arp_pkt_t*)(buf+ETH_HDR_LEN);
-    a->htype=htons(1);a->ptype=htons(0x0800);a->hlen=6;a->plen=4;a->oper=htons(1);
-    for(int i=0;i<6;i++){a->sha[i]=g_my_mac[i];a->tha[i]=0;}
-    a->spa=g_my_ip; a->tpa=ip;
-    net_send_frame(buf,(uint16_t)sizeof(buf));
-    /* Poll up to 100ms */
-    for(int t=0;t<1000;t++){
-        e1000_poll();
-        for(int i=0;i<ARP_TABLE_SIZE;i++) if(g_arp[i].valid&&g_arp[i].ip==ip){ for(int j=0;j<6;j++) mac_out[j]=g_arp[i].mac[j]; return 0; }
-        for(int d=0;d<1000;d++) __asm__ volatile("pause");
+static void link_self_test_reply(network_interface_t *interface) {
+    link_self_test_t *test = &link_self_tests[interface->index];
+    if (!test->pending) return;
+    test->pending = 0;
+    link_self_test_report(interface, "ARP reply from ");
+}
+
+static void arp_rx(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
+    if (length < ETH_HDR_LEN + sizeof(arp_packet_t)) return;
+    const arp_packet_t *arp = (const arp_packet_t *)(frame + ETH_HDR_LEN);
+    uint16_t operation = ntohs(arp->operation);
+    if (operation == ARP_OPERATION_REPLY && arp->sender_ip == QEMU_GW) link_self_test_reply(interface);
+    if (interface != bound_interface) return;
+    arp_cache(arp->sender_ip, arp->sender_mac);
+    if (operation == ARP_OPERATION_REQUEST && g_my_ip && arp->target_ip == g_my_ip)
+        arp_send(interface, ARP_OPERATION_REPLY, arp->sender_mac, g_my_ip, arp->sender_mac, arp->sender_ip);
+}
+
+int arp_resolve(ip4_t ip, uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    if (ip == IP4_BROADCAST || ip == IP4_ANY) { copy_mac(mac_address, broadcast_mac); return 0; }
+    if (arp_lookup(ip, mac_address)) return 0;
+    if (!bound_interface) return -1;
+    arp_send(bound_interface, ARP_OPERATION_REQUEST, broadcast_mac, g_my_ip, unknown_mac, ip);
+    for (int round = 0; round < ARP_RESOLVE_POLL_ROUNDS; round++) {
+        network_interface_poll(bound_interface);
+        if (arp_lookup(ip, mac_address)) return 0;
+        for (int pause = 0; pause < ARP_RESOLVE_PAUSES_PER_ROUND; pause++) __asm__ volatile("pause");
     }
     return -1;
 }
 
-void arp_announce(void){
-    uint8_t buf[ETH_HDR_LEN+sizeof(arp_pkt_t)];
-    eth_hdr_t *e=(eth_hdr_t*)buf;
-    for(int i=0;i<6;i++){e->dst[i]=0xFF;e->src[i]=g_my_mac[i];}
-    e->type=htons(ETH_P_ARP);
-    arp_pkt_t *a=(arp_pkt_t*)(buf+ETH_HDR_LEN);
-    a->htype=htons(1);a->ptype=htons(0x0800);a->hlen=6;a->plen=4;a->oper=htons(1);
-    for(int i=0;i<6;i++){a->sha[i]=g_my_mac[i];a->tha[i]=0;}
-    a->spa=g_my_ip; a->tpa=g_my_ip;
-    net_send_frame(buf,(uint16_t)sizeof(buf));
+void arp_announce(void) {
+    if (bound_interface) arp_send(bound_interface, ARP_OPERATION_REQUEST, broadcast_mac, g_my_ip, unknown_mac, g_my_ip);
+}
+
+void net_tick(void) {
+    network_interface_poll_all();
+    link_self_test_tick();
+    if (!bound_interface) { net_bind_interface(); return; }
+    dhcp_tick();
+    tcp_tick();
+}
+
+void net_init(void) {
+    arp_init();
+    ip4_init();
+    udp_init();
+    tcp_init();
+    network_interface_set_receive_handler(net_rx_frame);
+    link_self_test_start();
+    net_bind_interface();
+    if (!bound_interface) serial_puts("[net] no interface with link yet\n");
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
    IPv4
    ═══════════════════════════════════════════════════════════════════════════ */
-#define IP_PROTO_ICMP 1
-#define IP_PROTO_TCP  6
-#define IP_PROTO_UDP  17
-
 typedef struct __attribute__((packed)){
     uint8_t  vihl, tos; uint16_t len, id, frag; uint8_t ttl, proto;
     uint16_t cksum; uint32_t src, dst;
@@ -238,7 +320,7 @@ static void dhcp_rx(ip4_t src, uint16_t sport, const uint8_t *data, uint16_t len
     /* Parse options */
     uint8_t msg_type=0;
     ip4_t offered=*(ip4_t*)(data+16);
-    ip4_t mask=0,gw=0,dns=0;
+    ip4_t mask=0,gw=0;
     const uint8_t *opt=data+240;
     while(opt<data+len && *opt!=255){
         uint8_t t=*opt++; if(t==0) continue;
@@ -246,7 +328,6 @@ static void dhcp_rx(ip4_t src, uint16_t sport, const uint8_t *data, uint16_t len
         if(t==53&&l>=1) msg_type=opt[0];
         else if(t==1&&l==4) mask=*(ip4_t*)opt;
         else if(t==3&&l>=4) gw=*(ip4_t*)opt;
-        else if(t==6&&l>=4) dns=*(ip4_t*)opt;
         opt+=l;
     }
     if(msg_type==2){ /* DHCP Offer → send Request */
@@ -264,7 +345,6 @@ static void dhcp_rx(ip4_t src, uint16_t sport, const uint8_t *data, uint16_t len
         g_my_ip   = offered;
         g_my_mask = mask ? mask : IP4(255,255,255,0);
         g_my_gw   = gw   ? gw   : QEMU_GW;
-        if(!dns) dns=QEMU_DNS;
         g_dhcp_done = 1;
         serial_puts("[DHCP] IP=");
         serial_put_ip4(g_my_ip);
@@ -281,97 +361,4 @@ void dhcp_start(void){
 void dhcp_tick(void){
     if(g_dhcp_done) return;
     if(++g_dhcp_timer > 500){ g_dhcp_timer=0; dhcp_send_discover(); }
-}
-int dhcp_done(void){ return g_dhcp_done; }
-
-/* ═══════════════════════════════════════════════════════════════════════════
-   DNS
-   ═══════════════════════════════════════════════════════════════════════════ */
-#define DNS_PORT 53
-#define DNS_CACHE_SIZE 16
-
-typedef struct { char name[64]; ip4_t ip; int valid; } dns_entry_t;
-static dns_entry_t g_dns_cache[DNS_CACHE_SIZE];
-static uint16_t g_dns_txid = 1;
-static ip4_t g_dns_result;
-static int g_dns_got;
-
-static void dns_rx(ip4_t src, uint16_t sport, const uint8_t *data, uint16_t len){
-    (void)src;(void)sport;
-    if(len<12) return;
-    uint16_t txid=ntohs(*(uint16_t*)data);
-    if(txid!=g_dns_txid-1) return;
-    uint16_t ancount=ntohs(*(uint16_t*)(data+6));
-    if(!ancount) return;
-    /* Skip question section: walk past name */
-    const uint8_t *p=data+12;
-    while(p<data+len && *p){ if((*p&0xC0)==0xC0){p+=2;goto answer;} p+=*p+1; }
-    p++; p+=4; /* null label + qtype+qclass */
-answer:
-    for(uint16_t i=0;i<ancount&&p+10<data+len;i++){
-        /* skip name (may be pointer) */
-        if((*p&0xC0)==0xC0) p+=2; else { while(p<data+len&&*p) p+=*p+1; p++; }
-        uint16_t rtype=ntohs(*(uint16_t*)p); p+=2;
-        p+=2; p+=4; /* class + ttl */
-        uint16_t rdlen=ntohs(*(uint16_t*)p); p+=2;
-        if(rtype==1 && rdlen==4){ g_dns_result=*(ip4_t*)p; g_dns_got=1; return; }
-        p+=rdlen;
-    }
-}
-
-void dns_init(void){
-    for(int i=0;i<DNS_CACHE_SIZE;i++) g_dns_cache[i].valid=0;
-    udp_register(DNS_PORT, dns_rx); /* bind local port 53 — hack */
-    /* Register as high port */
-}
-
-static int str_eq(const char *a, const char *b){ while(*a&&*b&&*a==*b){a++;b++;} return !*a&&!*b; }
-static int str_len(const char *s){ int n=0; while(s[n]) n++; return n; }
-
-int dns_resolve(const char *hostname, ip4_t *out){
-    /* Cache check */
-    for(int i=0;i<DNS_CACHE_SIZE;i++) if(g_dns_cache[i].valid && str_eq(g_dns_cache[i].name,hostname)){ *out=g_dns_cache[i].ip; return 0; }
-
-    /* Build DNS query */
-    uint8_t pkt[512]; int p=0;
-    *(uint16_t*)(pkt+0)=htons(g_dns_txid++); /* txid */
-    *(uint16_t*)(pkt+2)=htons(0x0100); /* standard query */
-    *(uint16_t*)(pkt+4)=htons(1);      /* QDCOUNT=1 */
-    *(uint16_t*)(pkt+6)=0;*(uint16_t*)(pkt+8)=0;*(uint16_t*)(pkt+10)=0;
-    p=12;
-    /* Encode hostname as DNS labels */
-    const char *h=hostname;
-    while(*h){
-        const char *dot=h; while(*dot&&*dot!='.') dot++;
-        int llen=(int)(dot-h);
-        pkt[p++]=(uint8_t)llen;
-        for(int i=0;i<llen;i++) pkt[p++]=(uint8_t)h[i];
-        h=dot; if(*h=='.') h++;
-    }
-    pkt[p++]=0;             /* root label */
-    *(uint16_t*)(pkt+p)=htons(1); p+=2;  /* QTYPE A */
-    *(uint16_t*)(pkt+p)=htons(1); p+=2;  /* QCLASS IN */
-
-    g_dns_got=0;
-    /* Need to temporarily register a callback for a random high port */
-    /* For simplicity, send to DNS server */
-    udp_send(QEMU_DNS, 1053, DNS_PORT, pkt, (uint16_t)p);
-
-    /* Poll for reply (~200ms) */
-    for(int t=0;t<2000;t++){
-        e1000_poll();
-        if(g_dns_got){
-            *out=g_dns_result;
-            /* Cache it */
-            for(int i=0;i<DNS_CACHE_SIZE;i++) if(!g_dns_cache[i].valid){
-                int hl=str_len(hostname); if(hl>63)hl=63;
-                for(int j=0;j<hl;j++) g_dns_cache[i].name[j]=hostname[j];
-                g_dns_cache[i].name[hl]=0;
-                g_dns_cache[i].ip=g_dns_result; g_dns_cache[i].valid=1; break;
-            }
-            return 0;
-        }
-        for(int d=0;d<1000;d++) __asm__ volatile("pause");
-    }
-    return -1;
 }

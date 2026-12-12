@@ -41,7 +41,7 @@ C_SRCS  := kernel/core/main.c \
             hal/cpu/gdt.c \
             hal/net/wifi.c \
             hal/net/bluetooth.c \
-            hal/net/lan.c \
+            hal/net/network_driver.c \
             hal/audio/sound.c \
             hal/storage/ata.c \
             kernel/mm/pmm.c \
@@ -71,6 +71,7 @@ C_SRCS  := kernel/core/main.c \
             kernel/mm/heap.c \
             kernel/boot/boot_flow.c \
             kernel/net/core/net.c \
+            kernel/net/core/network_interface.c \
             kernel/net/tcp/tcp.c \
             kernel/net/socket/socket.c \
             hal/net/e1000.c \
