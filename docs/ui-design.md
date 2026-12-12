@@ -4,7 +4,7 @@ A Windows 11-style layout (centered taskbar, Start menu, rounded windows, transl
 identity. We don't copy Microsoft brand assets: no Windows logo, no Segoe UI font, no Windows wallpapers or icons.
 We use openly licensed fonts and icons instead.
 
-Mockups: [desktop](design/desktop-mockup.png) · [Start menu + quick settings](design/start-menu-mockup.png).
+**The UI must look like these mockups** (layout, colours, spacing, icon style): [desktop](design/desktop-mockup.png) · [Start menu + quick settings](design/start-menu-mockup.png).
 Source: [design/desktop-mockup.html](design/desktop-mockup.html). Render it with headless Chrome at 1920x1080; add `#start` to the URL for the Start menu view.
 The toolkit is written in Rust (`tiny-skia` for 2D drawing, `fontdue` for glyph rasterizing).
 
@@ -19,8 +19,9 @@ splash and the setup wizard. In phase U1, crop it to the square tile and export 
 |-------|--------|---------|
 | UI font | Inter (body), Inter Display (titles) | SIL OFL |
 | Monospace font | JetBrains Mono | SIL OFL |
-| Icons | Fluent UI System Icons (Microsoft, open source) or Phosphor | MIT |
+| Icons | Ready-made **CC0** sets only, never drawn by us: [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons) (Fluent style, freedesktop names) first, [Tango](https://en.wikipedia.org/wiki/Tango_Desktop_Project) (public domain from 0.8.90) as fallback. Keep the source URL and licence of every icon in `assets/icons/SOURCES.md` | CC0 / public domain |
 | Wallpapers | our own, generated/drawn for OcarinaOs | ours |
+| Text-to-speech voice | [Piper](https://github.com/OHF-Voice/piper1-gpl) with the Hungarian and English voices; check each voice MODEL_CARD licence before bundling, else download on first use | GPL-3.0 engine (separate userspace process), CC0 Hungarian training data |
 
 ## Design tokens (dark theme default, light theme supported)
 | Token | Dark | Light |
@@ -34,7 +35,7 @@ splash and the setup wizard. In phase U1, crop it to the square tile and export 
 | `accent` (user-selectable) | `#4CC2FF` | `#0067C0` |
 
 Geometry: window corner radius 8 px, control radius 4 px, flyout radius 8 px, spacing grid 4 px.
-Typography (Inter): caption 12, body 14, body-strong 14 semibold, subtitle 20 semibold, title 28 semibold.
+Typography (Inter): caption 12, body 14, body-strong 14 semibold, subtitle 20 semibold, title 28 semibold (sizes at the "Standard" text size; see Accessibility).
 Motion: 150–250 ms ease-out. Windows open with scale 0.95 → 1 plus fade. Respect a "reduce motion" setting.
 Shadows: windows get a 2-layer soft shadow. The active window has a stronger shadow than inactive ones.
 
@@ -55,3 +56,13 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
 - Blur is computed once per wallpaper change for static backgrounds (cached), not every frame. This keeps idle CPU near 0.
 - Text uses anti-aliased glyph atlases (grayscale AA, gamma-correct), cached per size.
 - Scale with the display: 100/125/150/200% scaling. Lay everything out in logical pixels.
+
+## Accessibility: friendly for older users (owner, 2026-12-12)
+- **Bigger by default:** the setup wizard asks for the text and icon size: Standard, Large (default, 125%) or Extra large
+  (150%). The setting scales fonts, icons, the taskbar height and hit targets together. Minimum hit target 44×44 logical px.
+- Icon sizes at Large: taskbar 32 px, desktop 64 px, Start menu grid 48 px, Explorer list 24 px.
+- **Read aloud:** every control exposes its role, name and state in an accessibility tree. A screen reader service reads
+  the focused control and selected text through Piper (hotkey, plus "Read aloud" in context menus). Prefer the AT-SPI
+  protocol so Orca and GTK/Qt apps work unchanged.
+- High-contrast theme, contrast of at least 4.5:1 for all text, keyboard access to everything, no information by colour alone.
+- Respect "reduce motion" and keep notifications on screen until dismissed when the setting asks for it.
