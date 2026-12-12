@@ -21,7 +21,7 @@ splash and the setup wizard. In phase U1, crop it to the square tile and export 
 | Monospace font | JetBrains Mono | SIL OFL |
 | Icons | Ready-made **CC0** sets only, never drawn by us: [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons) (Fluent style, freedesktop names) first, [Tango](https://en.wikipedia.org/wiki/Tango_Desktop_Project) (public domain from 0.8.90) as fallback. Keep the source URL and licence of every icon in `assets/icons/SOURCES.md` | CC0 / public domain |
 | Wallpapers | our own, generated/drawn for OcarinaOs | ours |
-| Text-to-speech voice | [Piper](https://github.com/OHF-Voice/piper1-gpl) with the Hungarian and English voices; check each voice MODEL_CARD licence before bundling, else download on first use | GPL-3.0 engine (separate userspace process), CC0 Hungarian training data |
+| Text-to-speech voice | [Piper](https://github.com/OHF-Voice/piper1-gpl), medium Hungarian voices `hu_HU-imre-medium` (no attribution), `hu_HU-anna-medium` and `hu_HU-berta-medium` (credit Hi-Fi TTS, CC BY 4.0), all on Piper's commercial-use list; bundle only the retrained copies (MODEL_CARD names rdh or hifi_tts_92, not lessac) and ship each MODEL_CARD | GPL-3.0 engine (a separate userspace program; ship its source), voices CC0 / CC BY 4.0 |
 
 ## Design tokens (dark theme default, light theme supported)
 | Token | Dark | Light |
