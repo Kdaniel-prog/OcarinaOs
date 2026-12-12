@@ -20,7 +20,7 @@ picks a view with a hash route:
 | `desktop-large-mockup.html` | `#left-start` → `desktop-left-taskbar-mockup.png`, `#search` → `search-flyout-mockup.png`, `#desktop-menu` → `desktop-context-menu-mockup.png`, `#file-menu` → `file-context-menu-mockup.png` |
 | `task-manager-mockup.html` | `#processes` → `task-manager-mockup.png`, `#performance` → `task-manager-performance-mockup.png` |
 | `settings-mockup.html` | `#taskbar`, `#accessibility`, `#display`, `#apps`, `#privacy` → `settings-<route>-mockup.png` |
-| `setup-mockup.html` | `#welcome`, `#accessibility`, `#keyboard`, `#timezone`, `#datetime`, `#network`, `#edition`, `#disk`, `#account`, `#apps`, `#progress`, `#done` → `setup-<route>-mockup.png`; the map is `world-timezones.svg` (open it with `#cet` to select Central European Time) |
+| `setup-mockup.html` | `#welcome`, `#accessibility`, `#keyboard`, `#timezone`, `#datetime`, `#network`, `#edition`, `#disk`, `#account`, `#privacy`, `#apps`, `#summary`, `#progress`, `#done` → `setup-<route>-mockup.png`; the map is `world-timezones.svg` (open it with `#cet` to select Central European Time) |
 
 Render with headless Chrome at `--window-size=1920,1080` and `--virtual-time-budget=4000` (so Inter loads), with a profile
 in `.tmp/`. Large screens put `class="text-size-large"` on `<html>`: CSS `zoom: 1.25` on a 1536×864 logical page, which is
@@ -99,11 +99,13 @@ the mockups below and replaces it; the old code is deleted when the new one land
 Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) · [text size and voice](design/setup-accessibility-mockup.png) ·
 [keyboard](design/setup-keyboard-mockup.png) · [**time zone**](design/setup-timezone-mockup.png) · [date and time](design/setup-datetime-mockup.png) ·
 [network](design/setup-network-mockup.png) · [personal or work use](design/setup-edition-mockup.png) · [disk](design/setup-disk-mockup.png) ·
-[account](design/setup-account-mockup.png) · [apps](design/setup-apps-mockup.png) · [progress](design/setup-progress-mockup.png) · [done](design/setup-done-mockup.png).
-Privacy defaults and Summary are not drawn yet.
+[account](design/setup-account-mockup.png) · [privacy defaults](design/setup-privacy-mockup.png) · [apps](design/setup-apps-mockup.png) · [**summary**](design/setup-summary-mockup.png) ·
+[progress](design/setup-progress-mockup.png) · [done](design/setup-done-mockup.png).
 - **Shape:** one full-screen window over the wallpaper, a step list on the left (done steps ticked), one question per
-  page, Back / Next at the bottom right, Large text by default, and every page readable aloud: a "Read aloud" button
-  is visible from the very first page, and the first page can be answered by voice-guided keyboard alone.
+  page, Back / Next at the bottom right, Large text by default, and every page readable aloud. The welcome page has a big
+  "Read this page aloud" card and can be answered by voice-guided keyboard alone. Every later page has an **icon-only read-aloud
+  button** (Fluent `read_aloud`, a 48 px round button, accessible name "Read aloud") at the top right, in the footer on
+  Progress and Done, with its shortcut shown beside it as keycaps (Ctrl+Alt+R).
 - **Steps:** Language → Text size and read aloud → Keyboard layout (with a test field) → **Region and time zone** →
   Date and time → Network (Wi-Fi list, skip allowed) → **Personal or work use** → Disk (install target, INST-1: whole disk / beside another OS /
   manual, with an explicit wipe confirmation that names the disk) → Account (name, password, picture) → Privacy
@@ -112,6 +114,16 @@ Privacy defaults and Summary are not drawn yet.
   no roles) and "For work or organisation" (Business edition, roadmap U9: roles, admin-only installs, directory join,
   disk encryption on by default). Choosing work asks for the organisation's licence or a directory server; the choice
   can be changed later in Settings → System → Edition without reinstalling.
+- **Disk page:** the red erase confirmation ("I understand, erase this disk") names the disk and what is lost and starts
+  **unticked**; Next stays disabled, with the hint "Tick “I understand, erase this disk” to continue" next to it, until it is
+  ticked. Nothing is written before Install on the Summary page.
+- **Privacy defaults page (U7 permissions):** one plain question per card with a one-line explanation: camera and microphone
+  "Ask every time" (or Never), location off, "Ask me before apps open my files" (macOS-style permission prompts for files,
+  screen recording, contacts) on, error reports to us off. A sample prompt shows what an app's request looks like; every
+  answer can be changed in Settings → Privacy & permissions.
+- **Summary page:** every choice from the earlier pages in one list, each row with a "Change" link back to its page; the disk
+  that will be erased is called out in a red banner at the top (and its row is red); the primary button says **Install**
+  instead of Next.
 - **Time zone page (like Linux installers):** a world map with the time-zone bands (soft slate land on a deep blue sea,
   the selected band glowing in the accent colour, its countries tinted, the chosen country brightest, a red pin on the city); clicking the map selects the
   nearest city, highlights its zone band and shows a tooltip ("Budapest, Hungary · CET (UTC+01:00) · 14:32"); a search
