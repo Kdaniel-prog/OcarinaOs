@@ -75,3 +75,9 @@ include_flags=(-I"$shim_include" -I"$source_directory/arch/x86/include" -I"$outp
     echo "#endif"
 } >"$output/include/generated/bounds.h"
 rm "$output/bounds.s"
+
+# lib/crc/crc32table.h: CRC tables printed by the host program gen_crc32table, as Kbuild does.
+mkdir -p "$output/lib/crc"
+"$compiler" -O2 -iquote "$output/lib/crc" "$source_directory/lib/crc/gen_crc32table.c" -o "$output/lib/crc/gen_crc32table"
+"$output/lib/crc/gen_crc32table" >"$output/lib/crc/crc32table.h"
+rm "$output/lib/crc/gen_crc32table"

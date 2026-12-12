@@ -10,6 +10,7 @@
 #include "../sched/sched.h"
 #include "../sched/process.h"
 #include "../vfs/vfs.h"
+#include "../net/core/network_interface.h"
 
 #define PAGE_BYTES            4096ULL
 #define DRIVER_THREAD_LIMIT   16
@@ -72,6 +73,14 @@ void linux_compatibility_serial_write(const char *text) {
 
 void linux_compatibility_delay_microseconds(unsigned long microseconds) {
     while (microseconds--) port_write8(DIAGNOSTIC_PORT, 0);
+}
+
+unsigned long linux_compatibility_monotonic_nanoseconds(void) {
+    return system_timer_nanoseconds();
+}
+
+long linux_compatibility_realtime_offset_nanoseconds(void) {
+    return system_timer_realtime_offset();
 }
 
 static driver_thread_t *driver_thread_find(const thread_t *thread) {
@@ -174,4 +183,46 @@ int linux_compatibility_file_read(const char *path, void *buffer, unsigned long 
     int64_t bytes_read = vfs_read(file, buffer, 0, size);
     vfs_close(file);
     return bytes_read == (int64_t)size;
+}
+
+/* Weak: the default kernel links the bridge without the shim, and then never registers a Linux netdev. */
+#pragma weak linux_compatibility_network_transmit
+#pragma weak linux_compatibility_network_link_up
+
+static int linux_network_send(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
+    return interface->driver_context ? linux_compatibility_network_transmit(interface->driver_context, frame, length) : -1;
+}
+
+/* Linux netdevs hand frames over as they arrive, so there is nothing to poll. */
+static int linux_network_poll(network_interface_t *interface, int budget) {
+    (void)interface;
+    (void)budget;
+    return 0;
+}
+
+static void linux_network_read_link(network_interface_t *interface, network_link_t *link) {
+    link->up = interface->driver_context && linux_compatibility_network_link_up(interface->driver_context);
+    link->full_duplex = 0;
+    link->speed_megabits_per_second = 0;
+}
+
+static const network_driver_operations_t linux_network_operations = {
+    .send      = linux_network_send,
+    .poll      = linux_network_poll,
+    .read_link = linux_network_read_link,
+};
+
+void *linux_compatibility_network_register(const unsigned char *mac_address, void *netdev) {
+    return network_interface_register("linux", mac_address, &linux_network_operations, netdev);
+}
+
+/* kernel/net has no interface removal; the interface stays registered but loses its netdev and its link. */
+void linux_compatibility_network_unregister(void *interface) {
+    network_interface_t *network_interface = interface;
+    network_interface->driver_context = (void *)0;
+    network_interface_refresh_link(network_interface);
+}
+
+void linux_compatibility_network_receive(void *interface, const void *frame, unsigned int length) {
+    network_interface_receive(interface, frame, (uint16_t)length);
 }

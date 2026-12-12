@@ -36,6 +36,15 @@ int _printk(const char *format, ...)
     return length;
 }
 
+int _printk_deferred(const char *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    int length = vprintk(format, arguments);
+    va_end(arguments);
+    return length;
+}
+
 void panic(const char *format, ...)
 {
     char line[LOG_LINE_SIZE];
@@ -82,8 +91,9 @@ void _dev_printk(const char *level, const struct device *dev, const char *format
     va_start(arguments, format);
     message.fmt = format;
     message.va = &arguments;
+    const char *driver = dev ? dev_driver_string(dev) : NULL;
     if (dev)
-        printk("%s%s %s: %pV", level, dev_driver_string(dev), dev_name(dev), &message);
+        printk("%s%s%s%s: %pV", level, driver, *driver ? " " : "", dev_name(dev), &message);
     else
         printk("%s(NULL device): %pV", level, &message);
     va_end(arguments);

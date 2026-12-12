@@ -308,3 +308,16 @@ void kmem_cache_free(struct kmem_cache *cache, void *object)
     (void)cache;
     kfree(object);
 }
+
+/* CONFIG_SMP=n: a per-CPU object is one plain allocation and this_cpu accessors need no segment prefix. */
+void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved, gfp_t flags)
+{
+    (void)reserved;
+    WARN_ON_ONCE(align > ARCH_KMALLOC_MINALIGN * 2);
+    return (void __percpu *)kzalloc(size, flags);
+}
+
+void free_percpu(void __percpu *pointer)
+{
+    kfree((void __force *)pointer);
+}

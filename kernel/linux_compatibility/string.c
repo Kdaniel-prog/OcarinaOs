@@ -2,6 +2,7 @@
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/errno.h>
+#include <linux/overflow.h>
 
 void *memcpy(void *destination, const void *source, size_t count)
 {
@@ -170,6 +171,12 @@ void *kmemdup_noprof(const void *source, size_t length, gfp_t flags)
     if (copy)
         memcpy(copy, source, length);
     return copy;
+}
+
+void *kmemdup_array(const void *source, size_t count, size_t element_size, gfp_t flags)
+{
+    size_t length;
+    return check_mul_overflow(count, element_size, &length) ? NULL : kmemdup(source, length, flags);
 }
 
 char *kstrndup(const char *text, size_t limit, gfp_t flags)

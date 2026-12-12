@@ -3,7 +3,10 @@
 #include <linux/kernel.h>
 #include <linux/sched.h>
 #include <linux/radix-tree.h>
+#include <linux/moduleparam.h>
+#include <linux/utsname.h>
 #include <generated/uapi/linux/version.h>
+#include <generated/utsrelease.h>
 #include "linux_compatibility.h"
 #include "internal.h"
 
@@ -13,6 +16,15 @@
 extern initcall_entry_t __initcall0_start[], __initcall1_start[], __initcall2_start[], __initcall3_start[],
                         __initcall4_start[], __initcall5_start[], __initcall6_start[], __initcall7_start[],
                         __initcall_end[];
+
+/* Module parameters keep their compiled-in defaults: nothing parses a Linux kernel command line. */
+const struct kernel_param_ops param_ops_bool;
+const struct kernel_param_ops param_ops_int;
+const struct kernel_param_ops param_ops_charp;
+
+struct uts_namespace init_uts_ns = {
+    .name = { .sysname = "Linux", .nodename = "ocarina", .release = UTS_RELEASE, .machine = "x86_64" },
+};
 
 static initcall_entry_t *const initcall_levels[INITCALL_LEVEL_COUNT + 1] = {
     __initcall0_start, __initcall1_start, __initcall2_start, __initcall3_start,
@@ -24,6 +36,7 @@ static void initcalls_run(void *argument)
     (void)argument;
     radix_tree_init();
     linux_compatibility_workqueues_initialize();
+    linux_compatibility_network_initialize();
     int delegated = linux_compatibility_pci_discover();
     linux_compatibility_event_thread_start();
     printk(KERN_INFO "driver compatibility layer (Linux %d.%d API): %ld initcalls, %d delegated PCI devices\n",

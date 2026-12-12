@@ -1,7 +1,10 @@
 /* kernel/linux_compatibility/rcu.c — RCU: grace periods end once the kernel lock changes hands (see docs/drivers/linux-driver-compatibility.md, "RCU"). */
 #include <linux/rcupdate.h>
 #include <linux/list.h>
+#include <linux/slab.h>
 #include "internal.h"
+
+#define KVFREE_OFFSET_LIMIT 4096   /* kernel/rcu/rcu.h: no function lives in the first page */
 
 static struct rcu_head *pending_callbacks;
 static struct rcu_head **pending_tail = &pending_callbacks;
@@ -21,6 +24,21 @@ void synchronize_rcu(void)
 {
 }
 
+/* As in kernel/rcu/tiny.c, a small "function" value is the offset of the rcu_head inside the object to free. */
+void kvfree_call_rcu(struct rcu_head *head, void *pointer)
+{
+    if (!head) {
+        kvfree(pointer);
+        return;
+    }
+    call_rcu(head, (rcu_callback_t)((void *)head - pointer));
+}
+
+void rcu_barrier(void)
+{
+    linux_compatibility_rcu_callbacks_run();
+}
+
 bool linux_compatibility_rcu_callbacks_pending(void)
 {
     return pending_callbacks != NULL;
@@ -33,7 +51,10 @@ void linux_compatibility_rcu_callbacks_run(void)
     pending_tail = &pending_callbacks;
     while (head) {
         struct rcu_head *next = head->next;
-        head->func(head);
+        if ((unsigned long)head->func < KVFREE_OFFSET_LIMIT)
+            kvfree((void *)head - (unsigned long)head->func);
+        else
+            head->func(head);
         head = next;
     }
 }

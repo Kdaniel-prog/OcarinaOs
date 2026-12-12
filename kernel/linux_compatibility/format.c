@@ -3,6 +3,8 @@
 #include <linux/sprintf.h>
 #include <linux/string.h>
 #include <linux/slab.h>
+#include <linux/ctype.h>
+#include <linux/if_ether.h>
 
 #define FLAG_LEFT_ALIGN  0x01
 #define FLAG_ZERO_PAD    0x02
@@ -116,9 +118,20 @@ static void output_pointer(struct output *output, const char **format, void *poi
         *format = extension;
         return;
     }
+    if (*extension == 'M' && pointer) {
+        const u8 *address = pointer;
+        struct conversion byte_conversion = { FLAG_ZERO_PAD, 2, -1 };
+        for (int index = 0; index < ETH_ALEN; index++) {
+            if (index)
+                output_character(output, ':');
+            output_number(output, address[index], false, 16, false, &byte_conversion);
+        }
+    }
     while ((*extension >= 'a' && *extension <= 'z') || (*extension >= 'A' && *extension <= 'Z'))
         extension++;
     *format = extension - 1;
+    if (extension[-1] == 'M' && pointer)
+        return;
     conversion->flags |= FLAG_ALTERNATE;
     output_number(output, (unsigned long)pointer, false, 16, false, conversion);
 }
@@ -262,4 +275,69 @@ char *kasprintf(gfp_t flags, const char *format, ...)
     char *text = kvasprintf(flags, format, arguments);
     va_end(arguments);
     return text;
+}
+
+static bool parse_digits(const char **input, unsigned int base, unsigned long *value)
+{
+    const char *position = *input;
+    *value = 0;
+    for (;; position++) {
+        unsigned int digit = isdigit(*position) ? (unsigned int)(*position - '0')
+                           : isxdigit(*position) ? (unsigned int)(tolower(*position) - 'a' + 10) : base;
+        if (digit >= base)
+            break;
+        *value = *value * base + digit;
+    }
+    bool parsed = position != *input;
+    *input = position;
+    return parsed;
+}
+
+/* The conversions Linux code here parses with: literals, whitespace, %d, %u, %x and %n. */
+int vsscanf(const char *input, const char *format, va_list arguments)
+{
+    const char *start = input;
+    int converted = 0;
+    for (; *format; format++) {
+        if (isspace(*format)) {
+            while (isspace(*input))
+                input++;
+            continue;
+        }
+        if (*format != '%' || *++format == '%') {
+            if (*input != *format)
+                break;
+            input++;
+            continue;
+        }
+        if (*format == 'n') {
+            *va_arg(arguments, int *) = (int)(input - start);
+            continue;
+        }
+        if (*format != 'd' && *format != 'u' && *format != 'x') {
+            WARN_ONCE(1, "sscanf: unsupported conversion %%%c\n", *format);
+            break;
+        }
+        bool negative = *format == 'd' && *input == '-';
+        if (negative)
+            input++;
+        unsigned long value;
+        if (!parse_digits(&input, *format == 'x' ? 16 : 10, &value))
+            break;
+        if (*format == 'd')
+            *va_arg(arguments, int *) = negative ? -(int)value : (int)value;
+        else
+            *va_arg(arguments, unsigned int *) = (unsigned int)value;
+        converted++;
+    }
+    return converted;
+}
+
+int sscanf(const char *input, const char *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    int converted = vsscanf(input, format, arguments);
+    va_end(arguments);
+    return converted;
 }

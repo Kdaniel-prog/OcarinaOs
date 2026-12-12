@@ -84,6 +84,9 @@ static unsigned long next_event_tick(void)
     hlist_for_each_entry(timer, &pending_timers, entry)
         if (!next || time_before(timer->expires, next))
             next = timer->expires;
+    unsigned long hrtimer_tick = linux_compatibility_hrtimers_next_tick();
+    if (hrtimer_tick && (!next || time_before(hrtimer_tick, next)))
+        next = hrtimer_tick;
     if (linux_compatibility_interrupts_registered() && (!next || time_after(next, jiffies + 1)))
         next = jiffies + 1;
     return next;
@@ -98,10 +101,12 @@ static void event_thread_main(void *argument)
         while ((timer = timer_take_expired()))
             if (timer->function)
                 timer->function(timer);
+        linux_compatibility_hrtimers_run();
+        linux_compatibility_tasklets_run();
         linux_compatibility_rcu_callbacks_run();
         linux_compatibility_interrupts_poll();
         __set_current_state(TASK_INTERRUPTIBLE);
-        if (linux_compatibility_rcu_callbacks_pending()) {
+        if (linux_compatibility_rcu_callbacks_pending() || linux_compatibility_tasklets_pending()) {
             __set_current_state(TASK_RUNNING);
             continue;
         }

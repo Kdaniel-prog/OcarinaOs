@@ -33,6 +33,16 @@ u32 get_random_u32(void)
     return (u32)random_next();
 }
 
+u16 get_random_u16(void)
+{
+    return (u16)random_next();
+}
+
+u8 get_random_u8(void)
+{
+    return (u8)random_next();
+}
+
 u32 __get_random_u32_below(u32 ceiling)
 {
     return (u32)(mul_u32_u32(get_random_u32(), ceiling) >> 32);

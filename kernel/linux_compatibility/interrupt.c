@@ -109,3 +109,51 @@ void linux_compatibility_interrupts_poll(void)
             action->thread_function(action->irq, action->dev_id);
     }
 }
+
+static struct tasklet_struct *pending_tasklets;
+
+void tasklet_setup(struct tasklet_struct *tasklet, void (*callback)(struct tasklet_struct *tasklet))
+{
+    memset(tasklet, 0, sizeof(*tasklet));
+    tasklet->callback = callback;
+    tasklet->use_callback = true;
+}
+
+/* tasklet_schedule() set TASKLET_STATE_SCHED, so a tasklet is queued at most once. */
+void __tasklet_schedule(struct tasklet_struct *tasklet)
+{
+    tasklet->next = pending_tasklets;
+    pending_tasklets = tasklet;
+    linux_compatibility_event_thread_wake();
+}
+
+void tasklet_kill(struct tasklet_struct *tasklet)
+{
+    for (struct tasklet_struct **link = &pending_tasklets; *link; link = &(*link)->next) {
+        if (*link == tasklet) {
+            *link = tasklet->next;
+            break;
+        }
+    }
+    clear_bit(TASKLET_STATE_SCHED, &tasklet->state);
+}
+
+bool linux_compatibility_tasklets_pending(void)
+{
+    return pending_tasklets != NULL;
+}
+
+void linux_compatibility_tasklets_run(void)
+{
+    while (pending_tasklets) {
+        struct tasklet_struct *tasklet = pending_tasklets;
+        pending_tasklets = tasklet->next;
+        clear_bit(TASKLET_STATE_SCHED, &tasklet->state);
+        if (atomic_read(&tasklet->count))
+            continue;   /* disabled: dropped, like a tasklet killed while disabled */
+        if (tasklet->use_callback)
+            tasklet->callback(tasklet);
+        else
+            tasklet->func(tasklet->data);
+    }
+}

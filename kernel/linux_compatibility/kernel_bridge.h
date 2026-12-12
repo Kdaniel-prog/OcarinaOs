@@ -30,6 +30,8 @@ void         *linux_compatibility_map_mmio(unsigned long physical_address, unsig
 
 void          linux_compatibility_serial_write(const char *text);
 void          linux_compatibility_delay_microseconds(unsigned long microseconds);
+unsigned long linux_compatibility_monotonic_nanoseconds(void);
+long          linux_compatibility_realtime_offset_nanoseconds(void);
 
 void         *linux_compatibility_thread_start(void (*entry)(void *argument), void *argument);
 void         *linux_compatibility_thread_argument(void);
@@ -49,3 +51,11 @@ int           linux_compatibility_pci_bar(int index, int bar_index, linux_compat
 
 long          linux_compatibility_file_size(const char *path);
 int           linux_compatibility_file_read(const char *path, void *buffer, unsigned long size);
+
+/* Ethernet-framed Linux netdevs (Wi-Fi stations) become OcarinaOs network interfaces in kernel/net. */
+void         *linux_compatibility_network_register(const unsigned char *mac_address, void *netdev);
+void          linux_compatibility_network_unregister(void *interface);
+void          linux_compatibility_network_receive(void *interface, const void *frame, unsigned int length);
+/* Implemented by the shim (netdevice.c), called by the bridge. */
+int           linux_compatibility_network_transmit(void *netdev, const void *frame, unsigned int length);
+int           linux_compatibility_network_link_up(void *netdev);
