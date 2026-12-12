@@ -86,7 +86,7 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
 ## Accessibility: friendly for older users (owner, 2026-12-12)
 - **Bigger by default:** the setup wizard asks for the text and icon size: Standard, Large (default, 125%) or Extra large
   (150%). The setting scales fonts, icons, the taskbar height and hit targets together. Minimum hit target 44×44 logical px:
-  context menu rows are 44 px high and taskbar buttons 44×44; the taskbar search box and tray are hit-tested over the full
+  context menu rows, Settings and File Explorer navigation rows and window title bars (caption buttons) are 44 px high, taskbar buttons 44×44 (owner, 2026-12-12: not the 40 px Windows uses); the taskbar search box and tray are hit-tested over the full
   taskbar height.
 - Icon sizes at Large: taskbar 32 px, desktop 64 px, Start menu grid 48 px, Explorer list 24 px.
 - **Read aloud:** every control exposes its role, name and state in an accessibility tree. A screen reader service reads

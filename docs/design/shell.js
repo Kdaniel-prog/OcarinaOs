@@ -164,7 +164,7 @@ function buildExplorer(explorer) {
     <div class="tab active">${iconImage("ic_fluent_document_20_regular")}Documents${tabClose}</div>
     <div class="tab">${iconImage("ic_fluent_arrow_download_20_regular")}Downloads${tabClose}</div>
     <div class="tab-new">${iconImage("ic_fluent_add_20_regular")}</div>
-    <div class="window-controls" style="height:42px">${buildCaptionButtons(explorer.dataset.closeHover !== undefined)}</div>
+    <div class="window-controls">${buildCaptionButtons(explorer.dataset.closeHover !== undefined)}</div>
   </div>
   <div class="addressbar">
     <div class="nav-button">${iconImage("ic_fluent_arrow_left_20_regular")}</div>

@@ -84,7 +84,7 @@ img.icon[src*="_chevron_"] { width: 12px; height: 12px; opacity: 0.75; }
   display: flex; flex-direction: column;
 }
 .window.inactive { box-shadow: 0 16px 32px rgba(0,0,0,0.35); }
-.titlebar { height: 40px; flex: none; display: flex; align-items: center; gap: 10px; padding-left: 14px; font-size: 12px; }
+.titlebar { height: 44px; flex: none; display: flex; align-items: center; gap: 10px; padding-left: 14px; font-size: 12px; }
 .titlebar > .icon { width: 16px; height: 16px; }
 .window-controls { display: flex; margin-left: auto; height: 100%; align-self: stretch; }
 .window-controls span { width: 46px; display: flex; align-items: center; justify-content: center; color: var(--text-secondary);
@@ -95,7 +95,8 @@ img.icon[src*="_chevron_"] { width: 12px; height: 12px; opacity: 0.75; }
 
 /* File Explorer */
 .explorer { left: 128px; top: 72px; width: 1120px; height: 720px; }
-.tabbar { height: 42px; display: flex; align-items: flex-end; padding-left: 8px; }
+html:not(.text-size-large) .explorer { height: 770px; }
+.tabbar { height: 44px; display: flex; align-items: flex-end; padding-left: 8px; }
 .tab { height: 34px; padding: 0 12px; display: flex; align-items: center; gap: 8px; font-size: 12px;
   border-radius: 8px 8px 0 0; min-width: 200px; color: var(--text-secondary); }
 .tab.active { background: rgba(255,255,255,0.06); color: var(--text-primary); }
@@ -120,8 +121,8 @@ img.icon[src*="_chevron_"] { width: 12px; height: 12px; opacity: 0.75; }
 .command.primary { background: var(--surface-card-hover); }
 .command-divider { width: 1px; height: 24px; background: var(--stroke-subtle); margin: 0 6px; }
 .explorer-body { flex: 1; display: flex; min-height: 0; }
-.navigation-pane { width: 230px; padding: 8px 6px; border-right: 1px solid var(--stroke-subtle); font-size: 13px; }
-.navigation-item { height: 32px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border-radius: var(--radius-control); position: relative; }
+.navigation-pane { width: 230px; padding: 8px 6px; border-right: 1px solid var(--stroke-subtle); font-size: 13px; overflow: hidden; }
+.navigation-item { height: 44px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border-radius: var(--radius-control); position: relative; }
 .navigation-item .icon { width: 18px; height: 18px; }
 .navigation-item.selected { background: var(--surface-card-hover); }
 .navigation-item.selected::before { content: ""; position: absolute; left: 0; top: calc(50% - 7px); width: 3px; height: 14px; border-radius: 2px; background: var(--accent); }
@@ -305,7 +306,7 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 /* Settings app */
 .settings-window { left: 96px; top: 14px; width: 1344px; height: 792px; }
 .settings-window .titlebar { height: 44px; font-size: 13px; }
-.settings-window .titlebar .back { width: 36px; height: 36px; display: flex; align-items: center; justify-content: center; }
+.settings-window .titlebar .back { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; }
 .settings-window .titlebar .back .icon { width: 16px; height: 16px; }
 .settings-body { flex: 1; display: flex; min-height: 0; }
 .settings-navigation { width: 296px; flex: none; padding: 4px 12px 0 16px; }
@@ -314,9 +315,9 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .settings-user b { display: block; font-weight: 600; }
 .settings-user small { color: var(--text-secondary); font-size: 12.8px; }
 .settings-navigation .text-field { margin-bottom: 10px; }
-.settings-navigation .navigation-item { height: 38px; gap: 14px; font-size: 14px; }
+.settings-navigation .navigation-item { height: 44px; gap: 14px; font-size: 14px; }
 .settings-navigation .navigation-item .icon { width: 20px; height: 20px; }
-.settings-navigation .navigation-item.child { padding-left: 48px; height: 36px; color: var(--text-secondary); }
+.settings-navigation .navigation-item.child { padding-left: 48px; height: 44px; color: var(--text-secondary); }
 .settings-navigation .navigation-item.child.selected { color: var(--text-primary); }
 .settings-content { flex: 1; min-width: 0; padding: 4px 36px 0 20px; overflow: hidden; position: relative; }
 .settings-content h1 { font-size: 28px; font-weight: 600; margin: 4px 0 18px; display: flex; align-items: center; gap: 12px; }
