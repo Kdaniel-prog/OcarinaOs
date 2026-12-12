@@ -1,5 +1,7 @@
 # Build output
 *.o
+*.d
+*.a
 *.elf
 /iso/
 /ocarina.iso
@@ -17,3 +19,6 @@
 # Local Claude state
 /.claude/settings.local.json
 /.claude/worktrees/
+
+# Linux sources fetched at build time for the driver compatibility layer (never committed)
+/third_party/linux/

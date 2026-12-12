@@ -33,6 +33,7 @@
 #include "../../kernel/wayland/wayland.h"
 #include "../../kernel/net/core/net.h"
 #include "../../hal/net/e1000.h"
+#include "../../kernel/linux_compatibility/linux_compatibility.h"
 
 volatile uint64_t tick_count = 0;
 
@@ -371,6 +372,8 @@ void kmain(void) {
     /* ── Wayland compositor server ───────────────────────────────────── */
     wayland_init();
     boot_splash_step(92, "Wayland compositor server...");
+
+    linux_compatibility_initialize();
 
     serial_puts("[OcarinaOs] All subsystems ready.\n");
     boot_splash_step(100, "Starting userspace...");
