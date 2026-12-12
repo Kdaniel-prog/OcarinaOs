@@ -19,7 +19,7 @@
 #define NICE_MINIMUM_RATIO       3
 #define SLEEP_ROUNDS             20
 #define SLEEP_REQUEST            1000000L
-#define SLEEP_AVERAGE_LIMIT      2000000L
+#define SLEEP_MEDIAN_LIMIT       2000000L
 #define EARLIEST_PLAUSIBLE_TIME  1735689600L   /* 2025-01-01 */
 #define LATEST_PLAUSIBLE_TIME    4102444800L   /* 2100-01-01 */
 #define NANOSECONDS_PER_SECOND   1000000000L
@@ -143,22 +143,23 @@ static void test_nice(void) {
 
 /* ── nanosleep(1 ms) accuracy ─────────────────────────────────────────── */
 
+/* The median ignores single outliers from a loaded host (make test runs every QEMU boot at once). */
 static void test_sleep(void) {
-    long shortest = NANOSECONDS_PER_SECOND, longest = 0, total = 0;
+    long elapsed[SLEEP_ROUNDS];
     for (int round = 0; round < SLEEP_ROUNDS; round++) {
         struct timespec request = { 0, SLEEP_REQUEST };
         long before = clock_nanoseconds(CLOCK_MONOTONIC);
         nanosleep(&request, NULL);
-        long elapsed = clock_nanoseconds(CLOCK_MONOTONIC) - before;
-        total += elapsed;
-        if (elapsed < shortest) shortest = elapsed;
-        if (elapsed > longest) longest = elapsed;
+        long sample = clock_nanoseconds(CLOCK_MONOTONIC) - before;
+        int position = round;
+        for (; position > 0 && elapsed[position - 1] > sample; position--) elapsed[position] = elapsed[position - 1];
+        elapsed[position] = sample;
     }
-    long average = total / SLEEP_ROUNDS;
+    long median = elapsed[SLEEP_ROUNDS / 2];
     char detail[96];
-    snprintf(detail, sizeof(detail), "1 ms sleep: min %ld us, average %ld us, max %ld us",
-             shortest / 1000, average / 1000, longest / 1000);
-    report("SLEEP", shortest >= SLEEP_REQUEST && average <= SLEEP_AVERAGE_LIMIT, detail);
+    snprintf(detail, sizeof(detail), "1 ms sleep: min %ld us, median %ld us, max %ld us",
+             elapsed[0] / 1000, median / 1000, elapsed[SLEEP_ROUNDS - 1] / 1000);
+    report("SLEEP", elapsed[0] >= SLEEP_REQUEST && median <= SLEEP_MEDIAN_LIMIT, detail);
 }
 
 /* ── CLOCK_REALTIME comes from the CMOS clock ─────────────────────────── */

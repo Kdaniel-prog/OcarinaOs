@@ -78,7 +78,7 @@ scheduler_checks=(
     "OCARINA-SCHED-PARALLEL-OK|threads run on several CPUs at once (sched_getcpu)"
     "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
-    "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, average under 2 ms"
+    "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"
     "OCARINA-SCHED-REALTIME-OK|CLOCK_REALTIME from the CMOS clock"
 )
 

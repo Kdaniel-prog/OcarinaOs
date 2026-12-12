@@ -80,7 +80,7 @@ virtqueue. The proof runs in smoke step 7 (`make test`, after `make linux-compat
 | `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler | Built on Linux's own wait-queue logic. When H1 adds a kernel wait queue, the bridge calls it instead. |
 | `spinlock_t`, `rwlock_t` | atomic test-and-set + `local_irq_save` | Already SMP-safe. Holders never sleep, as in Linux. |
 | RCU | barriers | On a non-preemptive kernel, readers never sleep, so `synchronize_rcu()` only needs a barrier. It must become real RCU once the scheduler is preemptive or SMP. |
-| `jiffies`, `HZ`, `msleep`, `schedule_timeout`, `timer_list` | PIT `tick_count` at 100 Hz | Timers run on the `linux-events` thread. |
+| `jiffies`, `HZ`, `msleep`, `schedule_timeout`, `timer_list` | `tick_count` (10 ms units, derived from the system clock) | Timers run on the `linux-events` thread. |
 | `udelay`, `ndelay` | port `0x80` writes (about 1 µs each) | Short delays only, as in Linux. |
 | `workqueue_struct`, `queue_work`, `delayed_work` | one worker thread per queue, started lazily | Ordered and unbound queues share the same model. |
 | `xarray`, `idr`, `ida` | sorted arrays | Same API. Fine for the small ID counts drivers use. |

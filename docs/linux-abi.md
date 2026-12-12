@@ -23,6 +23,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c` | 16 KiB pipes; AF_UNIX stream sockets with `SCM_RIGHTS`; AF_INET via the kernel TCP/IP stack |
 | `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create |
 | `time.c`, `system_syscalls.c` | clocks, nanosleep; uname, sysinfo, rlimits, getrandom |
+| `scheduler_syscalls.c` | sched_yield, affinity, getcpu, nice; the signal check for interrupt returns ([scheduler.md](scheduler.md)) |
 | `wait.c/h` | The block and wake primitive (see Blocking) |
 
 ## Syscall coverage
@@ -30,7 +31,8 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 |------|----------|--------|
 | Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT), clone3, set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
 | Futex | futex: WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, with and without FUTEX_PRIVATE_FLAG | done; no PI futexes |
-| Processes | fork, vfork, execve, execveat, wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME), getrusage, sched_yield, sched_getaffinity | done |
+| Processes | fork, vfork, execve, execveat, wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME), getrusage | done |
+| Scheduling | sched_yield, sched_setaffinity, sched_getaffinity (real 64-CPU masks), getcpu, getpriority, setpriority (nice per thread, EEVDF weights) | done; no SCHED_FIFO/SCHED_RR |
 | Credentials | getuid/getgid/geteuid/getegid, setuid/setgid/setreuid/setregid/setresuid/setresgid, getresuid/getresgid, getgroups | single user: values are stored, nothing is checked |
 | Signals | rt_sigaction (SA_SIGINFO, SA_RESTART, SA_NODEFER, SA_RESETHAND, SA_ONSTACK, SA_RESTORER), rt_sigprocmask, rt_sigpending, rt_sigtimedwait, rt_sigsuspend, rt_sigreturn, sigaltstack, kill (pid, 0, -1, -pgid) | done; SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGTRAP from CPU faults; SIGCHLD on child exit |
 | Memory | mmap (anonymous, file, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_PRIVATE, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_GROWSDOWN; other flags are ignored), munmap, mprotect, mremap, brk, madvise (MADV_DONTNEED zeroes), mlock/munlock (accepted) | done; no copy-on-write |
@@ -38,7 +40,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | Descriptors | dup, dup2, dup3, fcntl (F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, F_GETFL, F_SETFL), pipe, pipe2 | done |
 | Events | poll, ppoll, select, pselect6, epoll_create(1), epoll_ctl, epoll_wait, epoll_pwait, epoll_pwait2, eventfd, eventfd2 (EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC), timerfd_create/settime/gettime (TFD_TIMER_ABSTIME), memfd_create | done; level-triggered epoll, EPOLLET and EPOLLONESHOT are accepted |
 | Sockets | socket, socketpair, bind, listen, accept, accept4, connect, sendto, recvfrom, sendmsg, recvmsg (SCM_RIGHTS, MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_PEEK), shutdown, getsockname, getpeername, setsockopt, getsockopt | AF_UNIX stream done; AF_INET TCP/UDP through the kernel stack |
-| Time | clock_gettime, clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time | done, 10 ms resolution |
+| Time | clock_gettime (MONOTONIC, REALTIME, BOOTTIME, *_RAW, *_COARSE, PROCESS/THREAD_CPUTIME_ID), clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time | done; nanosecond clocks, sleeps wake within about 0.3 ms; no vDSO |
 | System | uname, sysinfo, getrlimit, setrlimit, prlimit64, getrandom | done |
 | OcarinaOs | 400 `shm_create` | private extension for the compositor's shared buffers |
 
@@ -50,7 +52,7 @@ pages are copied, shared mappings stay shared). `CLONE_THREAD` puts the thread i
 returns the group leader's pid, and `exit_group` or a fatal signal ends every thread. A new kernel thread starts in
 `thread_entry_trampoline` like every other thread. The child's `trap_frame_t` sits just below its kernel stack top, and
 `linux_thread_start` returns to user mode through it. The FS base (TLS) and the FXSAVE area are saved and restored per
-thread in `sched_switch_locked`.
+thread in `switch_to` (`kernel/sched/sched.c`).
 
 `execve` reads the file from the VFS and replaces the address space. It closes `FD_CLOEXEC` descriptors, resets
 handled signals to default and wakes a `vfork` parent. On exit, a thread clears and futex-wakes `clear_child_tid` and
@@ -73,8 +75,10 @@ file. `brk` grows a dedicated heap region.
 
 ## Blocking
 `wait.c` is the one block/wake primitive of the personality. It sits on two scheduler calls:
-`sched_block_current(wake_tick)` blocks the current thread until `sched_wake(thread)` or until the tick deadline
-(`sleeping_threads` list, checked on every switch and in `sched_idle`).
+`sched_block_current(deadline)` blocks the current thread until `sched_wake(thread)` or until the deadline in
+nanoseconds (the thread's own timer event on a one-shot per-CPU timer queue, see [scheduler.md](scheduler.md)).
+`linux_sleep_until(nanoseconds)` sleeps to an exact deadline; `linux_sleep(tick)` and the poll, futex and timerfd
+timeouts still count in 10 ms ticks.
 
 - `linux_wait_queue_t` is a list of `linux_wait_entry_t`. The entry is embedded in `linux_thread_t`, so waiting
   never allocates. `linux_wait_queue_sleep` returns `WAIT_WOKEN`, `WAIT_INTERRUPTED` (a signal is pending) or
@@ -86,16 +90,19 @@ file. `brk` grows a dedicated heap region.
   the next tick that matters.
 
 **Unifying with platform wait queues.** The platform `wait_queue_t` (`kernel/sched/sched.h`, see
-[drivers/platform.md](drivers/platform.md)) checks a condition under the scheduler lock and cannot time out or be
-interrupted. When it gains a deadline and a "signal pending" check, `linux_wait_queue_t` can become a thin wrapper:
+[drivers/platform.md](drivers/platform.md)) checks a condition under its own spinlock and cannot time out or be
+interrupted. `wait.c` needs no lock of its own today because every caller holds the kernel lock. When it gains a deadline and a "signal pending" check, `linux_wait_queue_t` can become a thin wrapper:
 `linux_wait_queue_sleep` would call `wait_queue_wait` with a condition that reads `entry->woken` or the pending signal
 mask. `linux_io_notify` would be replaced by per-file queues that drivers wake from their interrupt handlers.
 
 ## Known gaps
 - No copy-on-write: `fork` copies every private page at once. `vfork` and `posix_spawn` avoid the copy.
-- Time resolution is the 100 Hz system tick (10 ms). `CLOCK_REALTIME` starts from the CMOS clock.
+- Sleeps use nanosecond deadlines, but poll/epoll/futex/timerfd timeouts round to 10 ms ticks. `CLOCK_REALTIME` starts
+  from the CMOS clock. There is no vDSO, so `clock_gettime` is a syscall and takes the kernel lock.
 - Thread kernel stacks are freed when the process is reaped, not when the thread exits.
 - AF_INET sockets and kernel-side AF_UNIX peers (the in-kernel Wayland server) are re-polled every tick.
 - No FIFOs (`mknod`, `mkfifo`), no `statfs`, no `inotify`, no `signalfd`, no ptrace, no namespaces.
 - `getrandom` uses xorshift seeded from the TSC. It is not cryptographic.
-- The kernel runs Linux code on the bootstrap CPU only (see platform.md for the SMP plan).
+- Threads run on all CPUs, but kernel code runs under one kernel lock, so syscalls are serialized
+  ([scheduler.md](scheduler.md)). User structures are read in place, sometimes twice (SEC-2); another thread on another
+  CPU can change them in between.

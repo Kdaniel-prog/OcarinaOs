@@ -1,8 +1,4 @@
-; kernel/sched/context_switch.asm — thread switch; see docs/scheduler.md.
-; context_switch(uint64_t *old_stack_pointer, uint64_t new_stack_pointer, uint64_t new_cr3)
-; rdi = where to save the old stack pointer, rsi = new stack pointer, rdx = new CR3.
-; The old stack keeps, from the saved pointer up: r15, r14, r13, r12, rbp, rbx, RFLAGS, return address.
-; RFLAGS is saved per thread, so no thread inherits the interrupt flag of the thread that switched to it.
+; kernel/sched/context_switch.asm — thread switch; stack layout and the per-thread RFLAGS rule: docs/scheduler.md.
 
 bits 64
 section .text
@@ -11,6 +7,7 @@ global thread_entry_trampoline
 extern sched_thread_start
 extern thread_exit
 
+; context_switch(rdi = where to save the old stack pointer, rsi = new stack pointer, rdx = new CR3)
 context_switch:
     pushfq
     push rbx

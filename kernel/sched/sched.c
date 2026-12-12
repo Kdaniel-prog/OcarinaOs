@@ -314,7 +314,8 @@ int sched_thread_finished(const thread_t *thread) {
 }
 
 static uint64_t scheduler_deadline(run_queue_t *queue, uint64_t now) {
-    if (queue->current == queue->idle_thread) return 0;
+    // kmain's boot code runs as the idle thread before sched_idle(); it still needs tick_count to advance.
+    if (queue->current == queue->idle_thread && queue->in_idle_loop) return 0;
     if (now >= queue->next_tick) queue->next_tick = now + HOUSEKEEPING_TICK_NANOSECONDS;
     uint64_t deadline = queue->next_tick;
     if (queue->ready_count && queue->slice_end > now && queue->slice_end < deadline) deadline = queue->slice_end;
@@ -685,7 +686,7 @@ void sched_idle(void) {
     }
 }
 
-// ── Self-test and init ────────────────────────────────────────────────────────
+// ── Self-test and initialization ────────────────────────────────────────────────────────
 
 static volatile int self_test_interrupts_enabled;
 
