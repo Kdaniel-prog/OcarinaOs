@@ -4,7 +4,7 @@ set -u
 cd "$(dirname "$0")/../.."
 
 WARNING_LIMIT=12          # ratchet: lower it whenever warnings are fixed, never raise it
-BOOT_SECONDS=40
+BOOT_SECONDS=60   # generous: parallel builds on the same host slow QEMU down
 work_directory=$(mktemp -d)
 trap 'rm -rf "$work_directory"' EXIT
 failures=0

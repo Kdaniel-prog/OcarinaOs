@@ -1,5 +1,6 @@
 /* hal/usb/xhci.h — xHCI USB host controller driver: rings, slots, ports, transfers (see docs/drivers/usb.md). */
 #pragma once
+#include "../../kernel/mm/dma.h"
 #include <stdint.h>
 
 /* Port speed IDs as reported in PORTSC (default protocol speed IDs). */
@@ -61,4 +62,3 @@ void xhci_sleep_ticks(uint64_t ticks);
 
 /* Zeroed, physically contiguous DMA pages for rings and transfer buffers. */
 void *xhci_dma_allocate(uint64_t page_count, uint64_t *physical_out);
-void  xhci_dma_free(uint64_t physical, uint64_t page_count);

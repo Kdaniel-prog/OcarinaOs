@@ -155,8 +155,8 @@ static void storage_disconnect(void *driver_data) {
     usb_storage_device_t *storage = driver_data;
     for (int index = 0; index < USB_STORAGE_MAXIMUM_DEVICES; index++)
         if (storage_devices[index] == storage) storage_devices[index] = NULL;
-    if (storage->command_page) xhci_dma_free(storage->command_page_physical, 1);
-    if (storage->transfer_buffer) xhci_dma_free(storage->transfer_physical, STORAGE_TRANSFER_PAGES);
+    if (storage->command_page) dma_free(storage->command_page_physical, 1);
+    if (storage->transfer_buffer) dma_free(storage->transfer_physical, STORAGE_TRANSFER_PAGES);
     kfree(storage);
 }
 

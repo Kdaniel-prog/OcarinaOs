@@ -224,7 +224,7 @@ static void bluetooth_disconnect(void *driver_data) {
     bluetooth_adapter_t *bluetooth = driver_data;
     if (adapter == bluetooth) adapter = NULL;
     adapter_state = BT_OFF;
-    xhci_dma_free(bluetooth->event_dma_physical, 1);
+    dma_free(bluetooth->event_dma_physical, 1);
     kfree(bluetooth);
 }
 

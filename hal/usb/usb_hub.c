@@ -142,7 +142,7 @@ static void hub_disconnect(void *driver_data) {
     usb_hub_t *hub = driver_data;
     for (int index = 0; index < HUB_MAXIMUM_HUBS; index++)
         if (hubs[index] == hub) hubs[index] = NULL;
-    xhci_dma_free(hub->status_physical, 1);
+    dma_free(hub->status_physical, 1);
     kfree(hub);
 }
 

@@ -4,6 +4,7 @@
 #include "platform/serial.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
+#include "../../kernel/mm/dma.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/sched/sched.h"
 #include <stddef.h>
@@ -206,24 +207,16 @@ static inline void register_write64(volatile uint8_t *base, uint32_t offset, uin
     register_write32(base, offset + 4, (uint32_t)(value >> 32));
 }
 
-static inline void memory_barrier(void) { __asm__ volatile("" ::: "memory"); }
-
 static void memory_zero(void *destination, size_t length) {
     volatile uint8_t *bytes = destination;
     while (length--) *bytes++ = 0;
 }
 
 void *xhci_dma_allocate(uint64_t page_count, uint64_t *physical_out) {
-    void *physical = pmm_alloc_contiguous(page_count);
-    if (!physical) return NULL;
-    void *virtual_address = phys_to_virt((uint64_t)physical);
-    memory_zero(virtual_address, page_count * XHCI_PAGE_SIZE);
-    *physical_out = (uint64_t)physical;
-    return virtual_address;
-}
-
-void xhci_dma_free(uint64_t physical, uint64_t page_count) {
-    pmm_free_contiguous((void *)physical, page_count);
+    dma_buffer_t buffer;
+    if (!dma_allocate(page_count, &buffer)) return NULL;
+    *physical_out = buffer.physical_address;
+    return buffer.virtual_address;
 }
 
 void xhci_sleep_ticks(uint64_t ticks) {
@@ -264,7 +257,7 @@ static int ring_create(xhci_ring_t *ring) {
 
 static void ring_destroy(xhci_ring_t *ring) {
     if (!ring->trbs) return;
-    xhci_dma_free(ring->physical_address, 1);
+    dma_free(ring->physical_address, 1);
     ring->trbs = NULL;
 }
 
@@ -273,13 +266,13 @@ static uint64_t ring_enqueue(xhci_ring_t *ring, uint64_t parameter, uint32_t sta
     uint64_t trb_physical = ring->physical_address + ring->enqueue_index * sizeof(xhci_trb_t);
     trb->parameter = parameter;
     trb->status = status;
-    memory_barrier();
+    dma_memory_barrier();
     trb->control = control | ring->cycle_state;   /* cycle bit last: it hands the TRB to the controller */
     if (++ring->enqueue_index == XHCI_RING_TRB_COUNT - 1) {
         volatile xhci_trb_t *link = &ring->trbs[ring->enqueue_index];
         link->parameter = ring->physical_address;
         link->status = 0;
-        memory_barrier();
+        dma_memory_barrier();
         link->control = TRB_TYPE(TRB_LINK) | TRB_TOGGLE_CYCLE | ring->cycle_state;
         ring->enqueue_index = 0;
         ring->cycle_state ^= TRB_CYCLE;
@@ -337,7 +330,7 @@ static void process_events(xhci_controller_t *controller) {
     while (processed < XHCI_EVENTS_PER_POLL) {
         volatile xhci_trb_t *event = &controller->event_ring[controller->event_dequeue_index];
         if ((event->control & TRB_CYCLE) != controller->event_cycle_state) break;
-        memory_barrier();
+        dma_memory_barrier();
         handle_event(controller, event);
         if (++controller->event_dequeue_index == XHCI_RING_TRB_COUNT) {
             controller->event_dequeue_index = 0;
@@ -602,8 +595,8 @@ static void slot_free(xhci_controller_t *controller, uint8_t slot_id) {
     xhci_slot_t *slot = controller->slots[slot_id];
     if (!slot) return;
     for (int index = 0; index < XHCI_ENDPOINT_COUNT; index++) ring_destroy(&slot->endpoints[index].ring);
-    if (slot->device_context) xhci_dma_free(slot->device_context_physical, 1);
-    if (slot->input_context) xhci_dma_free(slot->input_context_physical, 1);
+    if (slot->device_context) dma_free(slot->device_context_physical, 1);
+    if (slot->input_context) dma_free(slot->input_context_physical, 1);
     controller->device_context_base_array[slot_id] = 0;
     controller->slots[slot_id] = NULL;
     kfree(slot);
@@ -726,7 +719,7 @@ static void synchronous_completion_callback(void *context, uint8_t completion_co
 }
 
 static void doorbell_ring(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_index) {
-    memory_barrier();
+    dma_memory_barrier();
     controller->doorbells[slot_id] = endpoint_index;
 }
 

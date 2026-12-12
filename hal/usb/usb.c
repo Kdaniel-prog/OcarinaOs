@@ -37,11 +37,6 @@ static const char *speed_name(uint8_t speed) {
     }
 }
 
-static void serial_put_hex16(uint16_t value) {
-    static const char digits[] = "0123456789abcdef";
-    for (int shift = 12; shift >= 0; shift -= 4) serial_putc(digits[(value >> shift) & 0xF]);
-}
-
 int usb_control_transfer(usb_device_t *device, uint8_t request_type, uint8_t request,
                          uint16_t value, uint16_t index, uint16_t length) {
     if (length > USB_CONTROL_BUFFER_SIZE) return -1;
@@ -169,9 +164,9 @@ static void drivers_bind(usb_device_t *device) {
 
 static void device_log(const usb_device_t *device) {
     serial_puts("[USB] device ");
-    serial_put_hex16(device->descriptor.vendor_id);
+    serial_put_hex(device->descriptor.vendor_id, 4);
     serial_putc(':');
-    serial_put_hex16(device->descriptor.product_id);
+    serial_put_hex(device->descriptor.product_id, 4);
     serial_puts(", ");
     serial_puts(speed_name(device->location.speed));
     serial_puts(" speed, port ");
@@ -185,7 +180,7 @@ static void device_log(const usb_device_t *device) {
 
 static void device_free(usb_device_t *device) {
     if (device->slot_id) xhci_device_destroy(device->controller, device->slot_id);
-    if (device->control_buffer) xhci_dma_free(device->control_buffer_physical, 1);
+    if (device->control_buffer) dma_free(device->control_buffer_physical, 1);
     kfree(device);
 }
 

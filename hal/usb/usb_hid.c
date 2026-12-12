@@ -153,7 +153,7 @@ static void hid_disconnect(void *driver_data) {
     usb_hid_device_t *hid = driver_data;
     for (int index = 0; index < HID_MAXIMUM_DEVICES; index++)
         if (hid_devices[index] == hid) hid_devices[index] = NULL;
-    xhci_dma_free(hid->report_physical, 1);
+    dma_free(hid->report_physical, 1);
     kfree(hid);
 }
 

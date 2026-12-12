@@ -15,3 +15,7 @@ int dma_allocate(uint64_t page_count, dma_buffer_t *buffer) {
         words[word_index] = 0;
     return 1;
 }
+
+void dma_free(uint64_t physical_address, uint64_t page_count) {
+    pmm_free_contiguous((void *)physical_address, page_count);
+}
