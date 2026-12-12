@@ -1,7 +1,7 @@
 # Testing
 
 **Run `make test` at the end of every task.** A task is not done until it prints `ALL TESTS PASSED`.
-The script is `tools/test/smoke_test.sh`. It takes about 3 minutes and leaves no files behind (it uses `mktemp` + `trap`).
+The script is `tools/test/smoke_test.sh` (helpers in `tools/test/boot_helpers.sh`). The build runs with `make -j`, then every QEMU boot runs in parallel and stops as soon as its last expected line appears, so the suite takes about 35 seconds. It leaves no files behind (it uses `mktemp` + `trap`).
 
 From Windows:
 ```bash
@@ -11,7 +11,7 @@ wsl.exe -e bash -c "cd /mnt/b/codes/OcarinaOs && make test"
 ## What it checks
 | Step | Check | Proves |
 |------|-------|--------|
-| 1. Build | `make clean && make && make iso` succeeds | everything compiles and links |
+| 1. Build | `make clean && make -j && make iso` succeeds, plus the Linux compatibility ISO when fetched | everything compiles and links |
 | 1. Build | warning count ≤ `WARNING_LIMIT` | no new warnings, which often point to dead code |
 | 2. BIOS boot (QEMU `pc`, e1000) | `All subsystems ready` | kernel init |
 | | `Hello from Linux/Windows/macOS userspace!` | all three personalities run user programs |

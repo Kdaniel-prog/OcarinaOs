@@ -12,11 +12,11 @@ LINUX_UPSTREAM_SOURCES := drivers/virtio/virtio.c drivers/virtio/virtio_anchor.c
                           drivers/virtio/virtio_pci_modern_dev.c drivers/char/hw_random/virtio-rng.c
 LINUX_UPSTREAM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_UPSTREAM_SOURCES))
 
-# Upstream warnings stay visible but are not counted by the warning ratchet (smoke test step 1 never builds this).
+# Upstream warnings stay visible but are not counted by the warning ratchet (the smoke test builds this target separately).
 LINUX_UPSTREAM_CFLAGS  := $(LINUX_COMPATIBILITY_BASE_CFLAGS) -Wall \
                           -I$(LINUX_UPSTREAM_SOURCE)/include -I$(LINUX_UPSTREAM_SOURCE)/include/uapi
 
-.PHONY: linux-compatibility-fetch linux-compatibility-iso linux-compatibility-test
+.PHONY: linux-compatibility-fetch linux-compatibility-iso
 
 linux-compatibility-fetch:
 	bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/fetch.sh $(LINUX_UPSTREAM_TAG) $(LINUX_UPSTREAM_SOURCE) \
@@ -36,6 +36,3 @@ linux-compatibility-iso: iso $(LINUX_UPSTREAM_OBJECTS)
 		$(OBJS) $(LINUX_UPSTREAM_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY)
 	$(call iso_create,$(LINUX_UPSTREAM_OUTPUT)/iso,$(LINUX_UPSTREAM_ISO))
 	@echo "[ISO] $(LINUX_UPSTREAM_ISO) ready."
-
-linux-compatibility-test: linux-compatibility-fetch
-	bash tools/test/linux_compatibility_test.sh

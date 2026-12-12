@@ -6,7 +6,7 @@ modules) and Wi-Fi (iwlwifi, rtw88/rtw89, mt76) will work. Writing those drivers
 
 Status (stage 1): the shim exists in `kernel/linux_compatibility/`. Linux 6.12's virtio core, virtio-pci (modern) and
 virtio-rng compile unmodified against it. They probe a QEMU `virtio-rng-pci` device and read random bytes through a
-virtqueue. The proof runs in smoke step 7, `make linux-compatibility-test`.
+virtqueue. The proof runs in smoke step 7 (`make test`, after `make linux-compatibility-fetch`).
 
 ## Target Linux version
 - **Linux 6.12 LTS**, tag `v6.12` (`LINUX_UPSTREAM_TAG` in `kernel/linux_compatibility/upstream/upstream.mk`).
@@ -121,7 +121,7 @@ virtqueue. The proof runs in smoke step 7, `make linux-compatibility-test`.
 ```bash
 make linux-compatibility-fetch   # sparse, shallow, filtered clone of v6.12 into third_party/linux/source (about 60 files)
 make linux-compatibility-iso     # kernel + upstream objects -> third_party/linux/build/ocarina-linux-compatibility.iso
-make linux-compatibility-test    # fetch + build + boot QEMU q35 with -device virtio-rng-pci, check the log
+make test                         # smoke step 7 boots that ISO on q35 with -device virtio-rng-pci and checks the log
 ```
 - **Fetch** (`upstream/fetch.sh`): `git clone --depth 1 --filter=blob:none --sparse` from the GitHub mirror, then
   `git sparse-checkout set` with `LINUX_UPSTREAM_SPARSE_PATHS`.
