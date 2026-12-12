@@ -20,4 +20,5 @@ Review and update this folder after every task.
 | [testing.md](testing.md) | `make test` smoke tests: what they check, rules |
 | [drivers/platform.md](drivers/platform.md) | ACPI, LAPIC/IOAPIC, interrupt vectors, MSI/MSI-X API for drivers, ECAM, SMP, spinlocks, wait queues, idle |
 | [roadmap.md](roadmap.md) | Goal, strategy for running Windows/Linux games, phase plan |
+| [backlog.md](backlog.md) | What is still missing, as agent-sized tickets in waves (leaks, performance, hardware), quality bar, AI datacenter edition idea |
 | [research/language-choice.md](research/language-choice.md) | C vs Rust vs Zig vs C++ for the kernel and userspace |

@@ -6,7 +6,7 @@ A modern x86_64 OS that runs **Windows games and Linux games**, with a **Windows
 macOS (Mach-O) support exists but is low priority.
 It must stay **light on RAM and CPU, the way Linux is**.
 
-Architecture: [docs/architecture.md](docs/architecture.md) (load the **`os-architecture` skill** before designing anything). UI: [docs/ui-design.md](docs/ui-design.md). Phases: [docs/roadmap.md](docs/roadmap.md). Language choice: [docs/research/language-choice.md](docs/research/language-choice.md).
+Architecture: [docs/architecture.md](docs/architecture.md) (load the **`os-architecture` skill** before designing anything). UI: [docs/ui-design.md](docs/ui-design.md). Phases: [docs/roadmap.md](docs/roadmap.md). Open tickets: [docs/backlog.md](docs/backlog.md). Language choice: [docs/research/language-choice.md](docs/research/language-choice.md).
 
 ## Hard rules (owner, 2026-12-12)
 **Order: hardware first. No UI work until roadmap phases H1–H7 are done.**
