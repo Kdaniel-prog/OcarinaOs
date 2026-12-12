@@ -4,6 +4,7 @@
 #include "display/fb.h"
 #include "cpu/idt.h"
 #include "cpu/port_io.h"
+#include "cpu/spinlock.h"
 #include "platform/io_apic.h"
 #include "platform/serial.h"
 #include "vfs/devfs.h"
@@ -67,6 +68,8 @@ static int32_t  cursor_y         = 0;
 static uint8_t  buttons          = 0;
 static uint8_t  previous_buttons = 0;
 static int      irq_count        = 0;
+/* The PS/2 interrupt (bootstrap CPU) and USB HID (any CPU) both feed the motion path. */
+static spinlock_t motion_lock = SPINLOCK_INITIALIZER;
 
 static void (*button_handler)(int x, int y, uint8_t pressed) = (void*)0;
 static void (*move_handler)  (int x, int y, uint8_t buttons) = (void*)0;
@@ -78,7 +81,7 @@ static int32_t clamp_to_range(int32_t value, int32_t limit) {
     return value >= limit ? limit - 1 : value;
 }
 
-void mouse_process_motion(int32_t delta_x, int32_t delta_y, uint8_t new_buttons) {
+static void mouse_handle_motion(int32_t delta_x, int32_t delta_y, uint8_t new_buttons) {
     int32_t screen_width  = (int32_t)fb_get_width();
     int32_t screen_height = (int32_t)fb_get_height();
     if (screen_width == 0 || screen_height == 0) return;
@@ -103,6 +106,12 @@ void mouse_process_motion(int32_t delta_x, int32_t delta_y, uint8_t new_buttons)
     if (pressed & 0x01) devfs_mouse_push(EV_KEY, BTN_LEFT, 1);
     if (pressed & 0x02) devfs_mouse_push(EV_KEY, BTN_RIGHT, 1);
     devfs_mouse_push(EV_SYN, 0, 0);
+}
+
+void mouse_process_motion(int32_t delta_x, int32_t delta_y, uint8_t new_buttons) {
+    uint64_t flags = spinlock_acquire_save(&motion_lock);
+    mouse_handle_motion(delta_x, delta_y, new_buttons);
+    spinlock_release_restore(&motion_lock, flags);
 }
 
 static void mouse_interrupt_handler(void *context) {

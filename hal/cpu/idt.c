@@ -125,7 +125,8 @@ int idt_allocate_vector(interrupt_handler_t handler, void *context) {
 }
 
 /* Called from interrupt_common in irq.asm for vectors 32-255. */
-void interrupt_dispatch(uint64_t vector) {
+void interrupt_dispatch(trap_frame_t *frame) {
+    uint64_t vector = frame->vector;
     if (vector == IDT_VECTOR_SPURIOUS) return;
     interrupt_registration_t *registration = &interrupt_registrations[vector];
     if (registration->handler) registration->handler(registration->context);
