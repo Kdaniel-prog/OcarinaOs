@@ -37,6 +37,7 @@
 #include "storage/ahci.h"
 #include "storage/nvme.h"
 #include "storage/virtio_block.h"
+#include "audio/sound.h"
 
 volatile uint64_t tick_count = 0;
 
@@ -367,11 +368,12 @@ void kmain(void) {
     mach_syscall_init();
     boot_splash_step(76, "macOS Mach-O personality...");
 
-    /* ── Storage and audio ──────────────────────────────────────────── */
+    /* Storage and audio drivers poll for completion until MSI exists (see docs/drivers/storage.md). */
     ata_initialize();
     ahci_initialize();
     nvme_initialize();
     virtio_block_initialize();
+    sound_initialize();
     boot_splash_step(80, "Storage and audio...");
 
     /* ── Networking ─────────────────────────────────────────────────── */
