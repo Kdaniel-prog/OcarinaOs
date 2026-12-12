@@ -2,3 +2,6 @@
 *.sh     text eol=lf
 Makefile text eol=lf
 *.asm    text eol=lf
+*.mk     text eol=lf
+*.ld     text eol=lf
+*.config text eol=lf
