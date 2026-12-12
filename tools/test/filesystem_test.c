@@ -195,6 +195,33 @@ static void test_fat_rename(void) {
     report("FAT-RENAME-UNLINK", passed, "FAT rename or unlink while open");
 }
 
+/* ── Corrupted volumes (FS-1): rejected or read-only, never a hang ───── */
+
+/* mkdir reaches the filesystem without a lookup of the new name, which a corrupted directory would fail with EIO first. */
+static int refuses_writes(const char *path) {
+    return mkdir(path, 0755) < 0 && errno == EROFS;
+}
+
+/* Reads until the end; returns 1 when the last read failed with EIO. */
+static int read_ends_with_io_error(const char *path) {
+    int descriptor = open(path, O_RDONLY);
+    if (descriptor < 0) return errno == EIO;
+    static char buffer[65536];
+    ssize_t count;
+    while ((count = read(descriptor, buffer, sizeof(buffer))) > 0) {}
+    int io_error = count < 0 && errno == EIO;
+    close(descriptor);
+    return io_error;
+}
+
+static void test_corrupted_volumes(void) {
+    int passed = !is_directory("/mnt/vdb1");
+    passed &= read_ends_with_io_error("/mnt/vdb2/cyclic.txt") && refuses_writes("/mnt/vdb2/new");
+    passed &= file_equals("/mnt/vdb3/backup.txt", "OCARINA-BACKUP-SUPERBLOCK-OK\n", 29) && refuses_writes("/mnt/vdb3/new");
+    passed &= read_ends_with_io_error("/mnt/vdb4/file.txt") && refuses_writes("/mnt/vdb4/new");
+    report("CORRUPTED-VOLUMES", passed, "a corrupted volume was mounted writable or a read did not fail with EIO");
+}
+
 /* On the host, "--write-pattern <file>" writes the NTFS test file that the guest later compares. */
 static int write_ntfs_pattern(const char *path) {
     unsigned char *data = malloc(NTFS_LARGE_BYTES);
@@ -214,6 +241,7 @@ int main(int argument_count, char **arguments) {
     test_exfat();
     test_ntfs();
     test_fat_rename();
+    test_corrupted_volumes();
     sync();
     /* Only fsync protects this file: make test kills QEMU right after DONE and finds it on the host. */
     write_file("/mnt/vda1/durable.txt", DURABLE_TEXT, sizeof(DURABLE_TEXT) - 1);

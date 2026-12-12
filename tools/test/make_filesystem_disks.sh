@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the step-12 test disks in <directory> (docs/testing.md): a whole-disk ext4 with the test program, a GPT disk
-# (ext4 with an unreplayed journal, exFAT, NTFS, ext4 with the error flag) and an MBR disk with logical partitions.
+# (ext4 with an unreplayed journal, exFAT, NTFS, ext4 with the error flag), an MBR disk with logical partitions and an
+# MBR disk of deliberately corrupted volumes (FS-1).
 set -eu
 cd "$(dirname "$0")/../.."
 directory=$1
@@ -25,6 +26,12 @@ sector_bytes=512
 place() {  # place <image> <partition image> <first sector>
     dd if="$2" of="$1" bs=$sector_bytes seek="$3" conv=notrunc status=none
 }
+patch16() {  # patch16 <image> <byte offset> <value>: little-endian 16-bit write
+    printf "$(printf '\\%03o\\%03o' $(($3 & 255)) $(($3 >> 8 & 255)))" | dd of="$1" bs=1 seek="$2" conv=notrunc status=none
+}
+read16() {  # read16 <image> <byte offset>
+    od -An -tu2 -j"$2" -N2 "$1" | tr -d ' '
+}
 
 # sda: whole-disk ext4 with the test program as autostart and a directory big enough for an htree index.
 mkdir -p "$work/sda-root/many"
@@ -34,7 +41,7 @@ for number in $(seq -w 1 300); do printf 'entry %s\n' "$number" >"$work/sda-root
 /usr/sbin/e2fsck -fyD "$directory/filesystem-sda.img" >/dev/null 2>&1 || [ $? -le 1 ]
 
 # nvme0n1: GPT with four partitions; the primary header is damaged on purpose, so the kernel must use the backup.
-rm -f "$directory/filesystem-nvme.img" "$directory/filesystem-vda.img"   # sgdisk refuses to overwrite an old GPT
+rm -f "$directory/filesystem-nvme.img" "$directory/filesystem-vda.img" "$directory/filesystem-vdb.img"   # sgdisk refuses to overwrite an old GPT
 truncate -s 64M "$directory/filesystem-nvme.img"
 /usr/sbin/sgdisk -n 1:2048:34815 -t 1:8300 -n 2:34816:67583 -t 2:0700 -n 3:67584:100351 -t 3:0700 \
     -n 4:100352:116735 -t 4:8300 "$directory/filesystem-nvme.img" >/dev/null
@@ -76,4 +83,34 @@ printf 'OCARINA-MBR-LOGICAL-OK\n' >"$work/logical-root/logical.txt"
 place "$directory/filesystem-vda.img" "$work/logical.img" "$(partition_start 5)"
 /usr/sbin/mkfs.ext2 -q -F "$work/second-logical.img" 4M
 place "$directory/filesystem-vda.img" "$work/second-logical.img" "$(partition_start 6)"
+
+# vdb: corrupted volumes. 1: FAT16 whose FAT is too small, 2: FAT16 file with a cyclic cluster chain, 3: ext4 with a bad
+# block size in the primary superblock (the backup is good), 4: ext4 whose root directory has name_len > rec_len.
+truncate -s 40M "$directory/filesystem-vdb.img"
+printf 'label: dos\nstart=2048, size=8192, type=6\nstart=10240, size=8192, type=6\nstart=18432, size=32768, type=83\nstart=51200, size=8192, type=83\n' |
+    /usr/sbin/sfdisk -q "$directory/filesystem-vdb.img" >/dev/null
+"$(tool mkfs.fat)" -F 16 -s 1 -C "$work/small-fat.img" 4096 >/dev/null
+patch16 "$work/small-fat.img" 22 1
+place "$directory/filesystem-vdb.img" "$work/small-fat.img" 2048
+"$(tool mkfs.fat)" -F 16 -s 1 -C "$work/cyclic.img" 4096 >/dev/null
+head -c 2048 /dev/zero | tr '\0' 'c' >"$work/cyclic.txt"
+MTOOLS_SKIP_CHECK=1 "$(tool mtools)" -c mcopy -i "$work/cyclic.img" "$work/cyclic.txt" ::cyclic.txt
+fat_start=$(( $(read16 "$work/cyclic.img" 14) * sector_bytes ))
+fat_bytes=$(( $(read16 "$work/cyclic.img" 22) * sector_bytes ))
+for copy in 0 1; do patch16 "$work/cyclic.img" $((fat_start + copy * fat_bytes + 5 * 2)) 2; done   # clusters 2..5, 5 -> 2
+entry=$(grep -obUa 'CYCLIC  TXT' "$work/cyclic.img" | head -1 | cut -d: -f1)
+patch16 "$work/cyclic.img" $((entry + 30)) 80   # size 5 MiB: more clusters than the volume has, so reading must detect the cycle
+place "$directory/filesystem-vdb.img" "$work/cyclic.img" 10240
+mkdir -p "$work/backup-root"
+printf 'OCARINA-BACKUP-SUPERBLOCK-OK\n' >"$work/backup-root/backup.txt"
+/usr/sbin/mkfs.ext4 -q -F -b 1024 -d "$work/backup-root" "$work/bad-block-size.img" 16M
+patch16 "$work/bad-block-size.img" $((1024 + 24)) 20
+place "$directory/filesystem-vdb.img" "$work/bad-block-size.img" 18432
+mkdir -p "$work/bad-entry-root"
+printf 'unreachable\n' >"$work/bad-entry-root/file.txt"
+/usr/sbin/mkfs.ext4 -q -F -d "$work/bad-entry-root" "$work/bad-entry.img" 4M
+root_block=$(/usr/sbin/debugfs -R 'bmap <2> 0' "$work/bad-entry.img" 2>/dev/null)
+block_bytes=$(/usr/sbin/dumpe2fs -h "$work/bad-entry.img" 2>/dev/null | awk '/^Block size:/ { print $3 }')
+printf '\310' | dd of="$work/bad-entry.img" bs=1 seek=$((root_block * block_bytes + 24 + 6)) conv=notrunc status=none   # third entry: name_len 200
+place "$directory/filesystem-vdb.img" "$work/bad-entry.img" 51200
 rm -rf "$work"
