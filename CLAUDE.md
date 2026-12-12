@@ -45,14 +45,14 @@ and `[setup] framebuffer mapped, entering render loop`.
 | Path | What |
 |------|------|
 | `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules) |
-| `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input, storage (ATA PIO), net (e1000), image decoders. Support matrix: [docs/hardware.md](docs/hardware.md) |
+| `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input, storage (ATA PIO), net (Ethernet drivers, Wi-Fi detection), image decoders. Support matrix: [docs/hardware.md](docs/hardware.md) |
 | `kernel/core/main.c` | `kmain` init sequence |
 | `kernel/mm`, `kernel/sched` | PMM/VMM/heap, round-robin scheduler |
 | `kernel/linux` | ELF loader + Linux syscalls (`syscalls.c`), fd table, pipes, AF_UNIX |
 | `kernel/windows` | PE64 loader + NT syscalls, handles |
 | `kernel/macos` | Mach-O loader + BSD/Mach traps |
 | `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs |
-| `kernel/net` | e1000 driver glue, TCP/IP, DHCP, DNS |
+| `kernel/net` | network interface layer, ARP/IPv4/UDP/DHCP, TCP, AF_INET sockets ([docs/drivers/network.md](docs/drivers/network.md)) |
 | `kernel/wayland` | in-kernel Wayland server: migration leftover, move it to the userspace compositor (U1) and then delete it |
 | `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `libc/syscall.h` |
 | `tools/` | host tools (bakefont, limine binaries), `test/smoke_test.sh` |

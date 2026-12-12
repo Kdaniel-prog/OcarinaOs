@@ -48,7 +48,6 @@ static inline uint16_t inet_cksum(const void *data, size_t len){
 }
 
 /* ── IP protocols ────────────────────────────────────────────────────────── */
-#define IP_PROTO_ICMP  1
 #define IP_PROTO_TCP   6
 #define IP_PROTO_UDP   17
 

@@ -53,10 +53,14 @@ OcarinaOs ships the same stack as a system component. Double-clicking an `.exe` 
 Once Steam for Linux runs, Steam brings its own Proton for Steam games automatically.
 
 ### Networking
-The stack is already there: e1000, DHCP, DNS, TCP, `AF_INET` stream sockets.
+NIC drivers (`hal/net/`) register with the network interface layer (`kernel/net/core/network_interface`); the stack
+(ARP, IPv4, DHCP, TCP, `AF_INET` stream sockets) sends and receives only through it and binds to the first interface
+with link up. Details and the driver list: [drivers/network.md](drivers/network.md).
 Polling runs in `kernel_services_thread` (`kernel/core/main.c`), a normal round-robin thread. It used to run in the idle
-context and starved whenever a userspace client was busy. Phase H1/H4 replaces the polling with MSI interrupts + wait queues.
-Still needed: UDP, non-blocking sockets + `epoll`, `setsockopt`/`getsockopt`, virtio-net, IPv6, `/etc/resolv.conf`.
+context and starved whenever a userspace client was busy. Once phase H1 adds MSI, each driver's receive interrupt
+replaces the polling (the driver callbacks stay the same).
+Still needed: per-interface IPv4 configuration + a routing table, UDP sockets (for the userspace DNS resolver),
+non-blocking sockets + `epoll`, `setsockopt`/`getsockopt`, IPv6, `/sys/class/net` + `SIOCGIF*` for the shell.
 Then a network indicator and Wi-Fi/Ethernet settings in the shell.
 
 ### Package manager and first-boot essentials

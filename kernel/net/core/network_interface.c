@@ -16,6 +16,13 @@ static void serial_put_mac_address(const uint8_t mac_address[MAC_ADDRESS_LENGTH]
     }
 }
 
+static void serial_put_link(const network_link_t *link) {
+    if (!link->up) { serial_puts(" link down\n"); return; }
+    serial_puts(" link up");
+    if (link->speed_megabits_per_second) { serial_puts(", "); serial_put_decimal(link->speed_megabits_per_second); serial_puts(" Mbit/s"); }
+    serial_puts(link->full_duplex ? ", full duplex\n" : ", half duplex\n");
+}
+
 static void interface_set_name(network_interface_t *interface) {
     static const char prefix[] = "eth";
     int length = 0;
@@ -42,7 +49,7 @@ network_interface_t *network_interface_register(const char *driver_name, const u
 
     serial_puts("[NET] "); serial_puts(interface->name); serial_puts(" ("); serial_puts(driver_name);
     serial_puts(") MAC="); serial_put_mac_address(interface->mac_address);
-    serial_puts(interface->link.up ? " link up\n" : " link down\n");
+    serial_put_link(&interface->link);
     return interface;
 }
 

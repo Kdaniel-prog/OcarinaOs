@@ -1,6 +1,6 @@
 # Hardware support
 
-Status as of 2026-12-12. ✅ works and is covered by `make test` · 🟡 detected only (no data path) · ❌ missing.
+Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ written but untested (no emulator, needs real hardware) · 🟡 detected only (no data path) · ❌ missing.
 
 ## Matrix
 | Class | Device | Status | Notes |
@@ -15,11 +15,15 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · 🟡 detecte
 | Display | VirtIO-GPU 2D (QEMU `-vga virtio`) | ✅ | UEFI needs `virtio-vga`. Bare `virtio-gpu-pci` gives OVMF no framebuffer |
 | Display | VirtIO-GPU 3D (virgl/Venus), DRM/KMS `/dev/dri` | ❌ | phase H6 |
 | Display | AMD Radeon, NVIDIA GeForce, Intel graphics | ❌ | see "GPU drivers" below |
-| Network | Intel e1000 (82540EM, QEMU default) | ✅ | DHCP lease verified in tests |
-| Network | Realtek RTL8139 | 🟡 | |
-| Network | virtio-net | ❌ | best QEMU performance |
-| Network | Realtek RTL8111/8168/8125, Intel I219 (e1000e) / I225/I226 (igc) | ❌ | **most common onboard Ethernet on real PCs** |
-| Network | Wi-Fi (Intel AX2xx etc.) | 🟡 | needs the vendor firmware + an 802.11/WPA stack |
+| Network | Network interface layer (`kernel/net/core/network_interface`) | ✅ | drivers register send/poll/link callbacks; the stack binds to the first interface with link. Details: [drivers/network.md](drivers/network.md) |
+| Network | Intel e1000 (8254x, QEMU default) | ✅ | DHCP lease verified in tests |
+| Network | Intel e1000e (82574L, QEMU `e1000e`) | ✅ | ARP round trip verified in tests |
+| Network | virtio-net (modern virtio-pci) | ✅ | ARP round trip verified in tests |
+| Network | Realtek RTL8139 | ✅ | ARP round trip verified in tests |
+| Network | Intel I217/I218/I219 (e1000e, PCH) | ⚠️ | written, untested: no ULP/LANPHYPC handling yet, see [drivers/network.md](drivers/network.md) |
+| Network | Realtek RTL8111/8168/8125 (r8169 family) | ⚠️ | written to the Linux r8169 layout, untested (QEMU can't emulate it) |
+| Network | Intel I225/I226 (igc) | ⚠️ | written to the Linux igc layout, untested (QEMU can't emulate it) |
+| Network | Wi-Fi (Intel AX2xx etc.) | 🟡 | detection only; drivers come with the Linux driver compatibility layer (H7) |
 | Network | Bluetooth | 🟡 | needs USB + an HCI stack |
 | Storage | ATA PIO | ✅ | slow, legacy |
 | Storage | AHCI (SATA), NVMe, virtio-blk | ❌ | phase H3. NVMe is the norm on real PCs |
@@ -32,7 +36,7 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · 🟡 detecte
 1. Shared PCI/PCIe driver + APIC/IOAPIC + MSI-X + ACPI. Every other driver depends on these.
 2. xHCI + USB HID, so keyboard and mouse work on modern PCs.
 3. NVMe + AHCI, so the system can install to a real disk.
-4. RTL8111/8125 + Intel I219/I225, which cover most onboard Ethernet.
+4. RTL8111/8125 + Intel I219/I225, which cover most onboard Ethernet: drivers written, verify them on real hardware.
 5. HDA codec + DMA for audio.
 6. GPU (below). After that, Wi-Fi.
 

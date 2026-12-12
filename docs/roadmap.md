@@ -1,10 +1,10 @@
 # Roadmap — Windows + Linux games, Windows 11-style desktop
 
 ## Where we are (2026-12-12)
-- Boots via Limine (BIOS/UEFI). PMM/VMM/heap, scheduler, VFS (ramfs/devfs/procfs), e1000 + TCP/IP.
+- Boots via Limine (BIOS/UEFI). PMM/VMM/heap, scheduler, VFS (ramfs/devfs/procfs), Ethernet + TCP/IP.
 - Personalities: Linux ELF (~200 syscall paths, glibc modules loaded), Windows PE64 (a few NT calls), Mach-O (test only).
 - Desktop: userspace compositor over `/dev/fb0` + AF_UNIX + `/dev/shm`. OOBE setup wizard runs as a client.
-- Network: e1000 + DHCP works (lease verified by `make test`). Shared PCI driver enumerates all functions.
+- Network: interface layer + e1000, e1000e, virtio-net, RTL8139 verified in QEMU (DHCP lease, ARP round trips); RTL8111/8168/8125 and I225/I226 written but untested. Shared PCI driver enumerates all functions.
 - Storage: ATA PIO only, no real on-disk filesystem. Full hardware matrix: [hardware.md](hardware.md).
 - Graphics: software rendering only (BGA / VirtIO-GPU 2D). No 3D.
 
