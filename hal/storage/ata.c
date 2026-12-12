@@ -1,236 +1,176 @@
-/*
- * hal/ata.c — OcarinaOs ATA PIO disk driver
- *
- * Supports primary IDE channel only (master + slave).
- * Uses 28-bit LBA PIO mode — sufficient to read MBR/GPT on any disk ≤ 128 GB.
- *
- * QEMU usage: add  -drive file=disk.img,format=raw,if=ide
- * The drive appears as primary master; IDENTIFY fills in model + size.
- */
-
+/* hal/storage/ata.c — legacy ATA PIO driver for the primary IDE channel, 28-bit LBA (see docs/drivers/storage.md). */
 #include "ata.h"
+#include "block/block.h"
+#include "cpu/poll.h"
+#include "cpu/port_io.h"
+#include "mm/vmm.h"
 #include "platform/serial.h"
-#include <stdint.h>
+#include <stddef.h>
 
-/* ── ATA I/O port map (primary channel) ─────────────────────────────── */
-#define ATA_DATA       0x1F0u   /* data register (16-bit reads/writes)  */
-#define ATA_ERROR      0x1F1u   /* error register (read)                */
-#define ATA_FEATURES   0x1F1u   /* features register (write)            */
-#define ATA_SECCOUNT   0x1F2u   /* sector count                         */
-#define ATA_LBA0       0x1F3u   /* LBA bits  0-7                        */
-#define ATA_LBA1       0x1F4u   /* LBA bits  8-15                       */
-#define ATA_LBA2       0x1F5u   /* LBA bits 16-23                       */
-#define ATA_HEAD       0x1F6u   /* drive select + LBA bits 24-27        */
-#define ATA_STATUS     0x1F7u   /* status register (read)               */
-#define ATA_COMMAND    0x1F7u   /* command register (write)             */
-#define ATA_ALTSTATUS  0x3F6u   /* alternate status (no interrupt clear)*/
-#define ATA_DEVCTRL    0x3F6u   /* device control                       */
+#define ATA_PORT_DATA            0x1F0
+#define ATA_PORT_SECTOR_COUNT    0x1F2
+#define ATA_PORT_LBA_LOW         0x1F3
+#define ATA_PORT_LBA_MIDDLE      0x1F4
+#define ATA_PORT_LBA_HIGH        0x1F5
+#define ATA_PORT_DRIVE_SELECT    0x1F6
+#define ATA_PORT_STATUS          0x1F7
+#define ATA_PORT_COMMAND         0x1F7
+#define ATA_PORT_CONTROL         0x3F6
 
-/* ATA status bits */
-#define ATA_SR_BSY   0x80u
-#define ATA_SR_DRDY  0x40u
-#define ATA_SR_DRQ   0x08u
-#define ATA_SR_ERR   0x01u
+#define ATA_STATUS_BUSY          0x80
+#define ATA_STATUS_DATA_REQUEST  0x08
+#define ATA_STATUS_ERROR         0x01
+#define ATA_STATUS_FLOATING_BUS  0xFF
+#define ATA_CONTROL_SOFT_RESET   0x04
 
-/* ATA commands */
-#define ATA_CMD_IDENTIFY  0xECu
-#define ATA_CMD_READ_PIO  0x20u
-#define ATA_CMD_WRITE_PIO 0x30u
+#define ATA_SELECT_IDENTIFY      0xA0
+#define ATA_SELECT_LBA           0xE0
+#define ATA_SELECT_SLAVE         0x10
+#define ATA_DRIVES_PER_CHANNEL   2
+#define ATA_LBA28_LIMIT          (1u << 28)
+#define ATA_PIO_MAXIMUM_SECTORS  255
+#define ATA_TIMEOUT_MICROSECONDS 1000000
 
-/* Drive select values */
-#define ATA_DRIVE_MASTER  0xA0u
-#define ATA_DRIVE_SLAVE   0xB0u
+#define ATA_IDENTIFY_MODEL_FIRST_WORD      27
+#define ATA_IDENTIFY_LBA28_WORD            60
+#define ATA_IDENTIFY_FEATURES_WORD         83
+#define ATA_IDENTIFY_FEATURE_LBA48         (1u << 10)
+#define ATA_IDENTIFY_LBA48_WORD            100
+#define ATA_IDENTIFY_SECTOR_FORMAT_WORD    106
+#define ATA_IDENTIFY_SECTOR_FORMAT_VALID   0x4000
+#define ATA_IDENTIFY_SECTOR_FORMAT_MASK    0xC000
+#define ATA_IDENTIFY_LONG_LOGICAL_SECTOR   (1u << 12)
+#define ATA_IDENTIFY_LOGICAL_SIZE_WORD     117
 
-/* ── I/O helpers ─────────────────────────────────────────────────────── */
-static inline void ata_outb(uint16_t port, uint8_t v){
-    __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(port));
-}
-static inline uint8_t ata_inb(uint16_t port){
-    uint8_t v; __asm__ volatile("inb %1,%0":"=a"(v):"Nd"(port)); return v;
-}
-static inline uint16_t ata_inw(uint16_t port){
-    uint16_t v; __asm__ volatile("inw %1,%0":"=a"(v):"Nd"(port)); return v;
-}
-static inline void ata_outw(uint16_t port, uint16_t v){
-    __asm__ volatile("outw %0,%1"::"a"(v),"Nd"(port));
-}
+typedef struct {
+    uint8_t select_bits;            /* ATA_SELECT_SLAVE for the second drive, 0 for the first */
+} ata_drive_t;
 
-/* 400 ns delay — read alt-status 4 times (each ~100 ns at PCI bus speed) */
-static void ata_delay(void){
-    ata_inb(ATA_ALTSTATUS); ata_inb(ATA_ALTSTATUS);
-    ata_inb(ATA_ALTSTATUS); ata_inb(ATA_ALTSTATUS);
-}
+static ata_drive_t ata_drives[ATA_DRIVES_PER_CHANNEL];
 
-/* Wait until BSY clears; returns status byte, or 0xFF on timeout */
-static uint8_t ata_wait_bsy(void){
-    for(int i = 0; i < 100000; i++){
-        uint8_t s = ata_inb(ATA_STATUS);
-        if(!(s & ATA_SR_BSY)) return s;
+void ata_identify_parse(const uint16_t *identify_words, ata_identity_t *identity) {
+    for (int character_pair = 0; character_pair < ATA_MODEL_LENGTH / 2; character_pair++) {
+        uint16_t word = identify_words[ATA_IDENTIFY_MODEL_FIRST_WORD + character_pair];
+        identity->model[character_pair * 2] = (char)(word >> 8);
+        identity->model[character_pair * 2 + 1] = (char)word;
     }
-    return 0xFFu;  /* timeout */
-}
+    identity->model[ATA_MODEL_LENGTH] = '\0';
+    for (int index = ATA_MODEL_LENGTH - 1; index >= 0 && identity->model[index] == ' '; index--) identity->model[index] = '\0';
 
-/* Wait until DRQ set; returns status byte, or 0xFF on timeout */
-static uint8_t ata_wait_drq(void){
-    for(int i = 0; i < 100000; i++){
-        uint8_t s = ata_inb(ATA_STATUS);
-        if(s & ATA_SR_ERR) return s;
-        if(s & ATA_SR_DRQ) return s;
-    }
-    return 0xFFu;
-}
-
-/* ── Internal state ──────────────────────────────────────────────────── */
-static ata_disk_t g_disks[2];
-static int        g_ndisks     = 0;
-static int        g_ata_inited = 0;  /* guard — IDENTIFY only runs once */
-
-/* ── IDENTIFY ─────────────────────────────────────────────────────────── */
-static int identify_drive(int slave, ata_disk_t *out)
-{
-    uint8_t sel = slave ? ATA_DRIVE_SLAVE : ATA_DRIVE_MASTER;
-
-    /* Software reset */
-    ata_outb(ATA_DEVCTRL, 0x04u);   /* SRST bit */
-    ata_delay();
-    ata_outb(ATA_DEVCTRL, 0x00u);   /* clear SRST */
-    ata_delay();
-
-    /* Select drive */
-    ata_outb(ATA_HEAD, sel);
-    ata_delay();
-
-    /* Check if drive is present: status == 0 or 0xFF = absent */
-    uint8_t st = ata_inb(ATA_STATUS);
-    if(st == 0x00u || st == 0xFFu) return 0;
-
-    /* Send IDENTIFY */
-    ata_outb(ATA_SECCOUNT, 0);
-    ata_outb(ATA_LBA0,     0);
-    ata_outb(ATA_LBA1,     0);
-    ata_outb(ATA_LBA2,     0);
-    ata_outb(ATA_COMMAND, ATA_CMD_IDENTIFY);
-    ata_delay();
-
-    /* Poll until BSY clears */
-    st = ata_wait_bsy();
-    if(st == 0xFFu || (st & ATA_SR_ERR)) return 0;
-
-    /* Check LBA1/LBA2 — non-ATA devices write non-zero here */
-    if(ata_inb(ATA_LBA1) || ata_inb(ATA_LBA2)) return 0;
-
-    /* Wait for DRQ */
-    st = ata_wait_drq();
-    if(st & ATA_SR_ERR) return 0;
-
-    /* Read 256 words of IDENTIFY data */
-    uint16_t id[256];
-    for(int i = 0; i < 256; i++) id[i] = ata_inw(ATA_DATA);
-
-    /* Model string: words 27-46, byte-swapped */
-    int mi = 0;
-    for(int w = 27; w <= 46; w++){
-        out->model[mi++] = (char)(id[w] >> 8);
-        out->model[mi++] = (char)(id[w] & 0xFF);
-    }
-    out->model[40] = '\0';
-    /* Trim trailing spaces */
-    for(int i = 39; i >= 0 && out->model[i] == ' '; i--) out->model[i] = '\0';
-
-    /* LBA28 total sectors: word 60 (lo) + word 61 (hi) */
-    out->lba28_sectors = ((uint32_t)id[61] << 16) | id[60];
-
-    /* LBA48: word 83 bit 10 = LBA48 supported; sectors at words 100-103 */
-    if(id[83] & (1u<<10)){
-        out->lba48_sectors =
-            ((uint64_t)id[103] << 48) | ((uint64_t)id[102] << 32) |
-            ((uint64_t)id[101] << 16) | (uint64_t)id[100];
-    } else {
-        out->lba48_sectors = out->lba28_sectors;
+    identity->sector_count = ((uint32_t)identify_words[ATA_IDENTIFY_LBA28_WORD + 1] << 16) | identify_words[ATA_IDENTIFY_LBA28_WORD];
+    if (identify_words[ATA_IDENTIFY_FEATURES_WORD] & ATA_IDENTIFY_FEATURE_LBA48) {
+        identity->sector_count = 0;
+        for (int word_index = 3; word_index >= 0; word_index--)
+            identity->sector_count = (identity->sector_count << 16) | identify_words[ATA_IDENTIFY_LBA48_WORD + word_index];
     }
 
-    out->present = 1;
-    return 1;
-}
-
-/* ════════════════════════════════════════════════════════════════════════
- * Public API
- * ════════════════════════════════════════════════════════════════════════ */
-
-int ata_init(void)
-{
-    if(g_ata_inited) return g_ndisks;  /* already done — return cached count */
-    g_ata_inited = 1;
-    g_ndisks = 0;
-    for(int s = 0; s < 2; s++){
-        g_disks[s].present = 0;
-        if(identify_drive(s, &g_disks[s])){
-            g_ndisks++;
-            serial_puts("[ATA] drive "); serial_puts(s?"slave":"master");
-            serial_puts(": "); serial_puts(g_disks[s].model); serial_puts("\n");
-        }
+    identity->sector_size = ATA_SECTOR_SIZE;
+    uint16_t sector_format = identify_words[ATA_IDENTIFY_SECTOR_FORMAT_WORD];
+    if ((sector_format & ATA_IDENTIFY_SECTOR_FORMAT_MASK) == ATA_IDENTIFY_SECTOR_FORMAT_VALID &&
+        (sector_format & ATA_IDENTIFY_LONG_LOGICAL_SECTOR)) {
+        uint32_t size_in_words = ((uint32_t)identify_words[ATA_IDENTIFY_LOGICAL_SIZE_WORD + 1] << 16) |
+                                 identify_words[ATA_IDENTIFY_LOGICAL_SIZE_WORD];
+        identity->sector_size = size_in_words * 2;
     }
-    if(g_ndisks == 0) serial_puts("[ATA] no drives detected\n");
-    return g_ndisks;
 }
 
-int ata_disk_count(void){ return g_ndisks; }
+static uint8_t ata_status(void) { return port_read8(ATA_PORT_STATUS); }
 
-int ata_get_disk(int idx, ata_disk_t *out){
-    if(idx < 0 || idx > 1) return -1;
-    *out = g_disks[idx];
-    return 0;
+/* Reading the alternate status four times gives the 400 ns the drive needs after a select. */
+static void ata_settle(void) {
+    for (int read_index = 0; read_index < 4; read_index++) port_read8(ATA_PORT_CONTROL);
 }
 
-int ata_read(int drive, uint32_t lba, uint8_t count, void *buf)
-{
-    if(drive < 0 || drive > 1 || !g_disks[drive].present) return -1;
-    if(count == 0) return 0;
+static int ata_wait_not_busy(void) {
+    return POLL_UNTIL(!(ata_status() & ATA_STATUS_BUSY), ATA_TIMEOUT_MICROSECONDS);
+}
 
-    uint8_t sel = (drive == 1 ? 0xF0u : 0xE0u) | (uint8_t)((lba >> 24) & 0x0Fu);
+/* Returns 1 when the drive asks for data, 0 on error or timeout. */
+static int ata_wait_data_request(void) {
+    if (!POLL_UNTIL(ata_status() & (ATA_STATUS_DATA_REQUEST | ATA_STATUS_ERROR), ATA_TIMEOUT_MICROSECONDS)) return 0;
+    return !(ata_status() & ATA_STATUS_ERROR);
+}
 
-    ata_wait_bsy();
-    ata_outb(ATA_HEAD,    sel);
-    ata_outb(ATA_SECCOUNT,(uint8_t)count);
-    ata_outb(ATA_LBA0,    (uint8_t)(lba));
-    ata_outb(ATA_LBA1,    (uint8_t)(lba >>  8));
-    ata_outb(ATA_LBA2,    (uint8_t)(lba >> 16));
-    ata_outb(ATA_COMMAND, ATA_CMD_READ_PIO);
+static void ata_select_sectors(const ata_drive_t *drive, uint64_t first_sector, uint32_t sector_count) {
+    port_write8(ATA_PORT_DRIVE_SELECT, (uint8_t)(ATA_SELECT_LBA | drive->select_bits | ((first_sector >> 24) & 0x0F)));
+    ata_settle();
+    port_write8(ATA_PORT_SECTOR_COUNT, (uint8_t)sector_count);
+    port_write8(ATA_PORT_LBA_LOW, (uint8_t)first_sector);
+    port_write8(ATA_PORT_LBA_MIDDLE, (uint8_t)(first_sector >> 8));
+    port_write8(ATA_PORT_LBA_HIGH, (uint8_t)(first_sector >> 16));
+}
 
-    uint16_t *p = (uint16_t *)buf;
-    for(int s = 0; s < count; s++){
-        uint8_t st = ata_wait_drq();
-        if(st & ATA_SR_ERR) return -1;
-        /* Read 256 words = 512 bytes */
-        for(int i = 0; i < 256; i++) *p++ = ata_inw(ATA_DATA);
+static int ata_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
+    uint16_t *words = (uint16_t *)phys_to_virt(buffer_physical_address);
+    if (!ata_wait_not_busy()) return -1;
+    ata_select_sectors((const ata_drive_t *)device->driver_data, first_sector, sector_count);
+    port_write8(ATA_PORT_COMMAND, ATA_COMMAND_READ_SECTORS);
+    for (uint32_t sector = 0; sector < sector_count; sector++) {
+        ata_settle();
+        if (!ata_wait_not_busy() || !ata_wait_data_request()) return -1;
+        for (int word_index = 0; word_index < ATA_SECTOR_SIZE / 2; word_index++) *words++ = port_read16(ATA_PORT_DATA);
     }
     return 0;
 }
 
-int ata_write(int drive, uint32_t lba, uint8_t count, const void *buf)
-{
-    if(drive < 0 || drive > 1 || !g_disks[drive].present) return -1;
-    if(count == 0) return 0;
-
-    uint8_t sel = (drive == 1 ? 0xF0u : 0xE0u) | (uint8_t)((lba >> 24) & 0x0Fu);
-
-    ata_wait_bsy();
-    ata_outb(ATA_HEAD,     sel);
-    ata_outb(ATA_SECCOUNT, (uint8_t)count);
-    ata_outb(ATA_LBA0,     (uint8_t)(lba));
-    ata_outb(ATA_LBA1,     (uint8_t)(lba >>  8));
-    ata_outb(ATA_LBA2,     (uint8_t)(lba >> 16));
-    ata_outb(ATA_COMMAND,  ATA_CMD_WRITE_PIO);
-
-    const uint16_t *p = (const uint16_t *)buf;
-    for(int s = 0; s < count; s++){
-        uint8_t st = ata_wait_drq();
-        if(st & ATA_SR_ERR) return -1;
-        /* Write 256 words = 512 bytes */
-        for(int i = 0; i < 256; i++) ata_outw(ATA_DATA, *p++);
-        /* 400 ns flush + wait BSY to confirm write complete */
-        ata_delay();
-        ata_wait_bsy();
+static int ata_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
+    const uint16_t *words = (const uint16_t *)phys_to_virt(buffer_physical_address);
+    if (!ata_wait_not_busy()) return -1;
+    ata_select_sectors((const ata_drive_t *)device->driver_data, first_sector, sector_count);
+    port_write8(ATA_PORT_COMMAND, ATA_COMMAND_WRITE_SECTORS);
+    for (uint32_t sector = 0; sector < sector_count; sector++) {
+        ata_settle();
+        if (!ata_wait_not_busy() || !ata_wait_data_request()) return -1;
+        for (int word_index = 0; word_index < ATA_SECTOR_SIZE / 2; word_index++) port_write16(ATA_PORT_DATA, *words++);
     }
-    return 0;
+    ata_settle();
+    return ata_wait_not_busy() ? 0 : -1;
+}
+
+/* Returns 1 and fills identity when an ATA (not ATAPI) disk answers IDENTIFY. */
+static int ata_identify(const ata_drive_t *drive, ata_identity_t *identity) {
+    port_write8(ATA_PORT_DRIVE_SELECT, (uint8_t)(ATA_SELECT_IDENTIFY | drive->select_bits));
+    ata_settle();
+    uint8_t status = ata_status();
+    if (status == 0 || status == ATA_STATUS_FLOATING_BUS) return 0;
+    port_write8(ATA_PORT_SECTOR_COUNT, 0);
+    port_write8(ATA_PORT_LBA_LOW, 0);
+    port_write8(ATA_PORT_LBA_MIDDLE, 0);
+    port_write8(ATA_PORT_LBA_HIGH, 0);
+    port_write8(ATA_PORT_COMMAND, ATA_COMMAND_IDENTIFY);
+    ata_settle();
+    if (ata_status() == 0 || !ata_wait_not_busy()) return 0;
+    if (port_read8(ATA_PORT_LBA_MIDDLE) || port_read8(ATA_PORT_LBA_HIGH)) return 0;
+    if (!ata_wait_data_request()) return 0;
+    uint16_t identify_words[ATA_IDENTIFY_WORDS];
+    for (int word_index = 0; word_index < ATA_IDENTIFY_WORDS; word_index++) identify_words[word_index] = port_read16(ATA_PORT_DATA);
+    ata_identify_parse(identify_words, identity);
+    return identity->sector_size == ATA_SECTOR_SIZE;
+}
+
+void ata_initialize(void) {
+    port_write8(ATA_PORT_CONTROL, ATA_CONTROL_SOFT_RESET);
+    ata_settle();
+    port_write8(ATA_PORT_CONTROL, 0);
+    ata_settle();
+    for (int drive_index = 0; drive_index < ATA_DRIVES_PER_CHANNEL; drive_index++) {
+        ata_drive_t *drive = &ata_drives[drive_index];
+        drive->select_bits = drive_index ? ATA_SELECT_SLAVE : 0;
+        ata_identity_t identity;
+        if (!ata_identify(drive, &identity)) continue;
+        serial_puts(drive_index ? "[ATA] slave: " : "[ATA] master: ");
+        serial_puts(identity.model);
+        serial_puts("\n");
+        block_device_t description = {
+            .driver_name = "ATA",
+            .sector_size = ATA_SECTOR_SIZE,
+            .sector_count = identity.sector_count < ATA_LBA28_LIMIT ? identity.sector_count : ATA_LBA28_LIMIT,
+            .maximum_sectors_per_transfer = ATA_PIO_MAXIMUM_SECTORS,
+            .read = ata_read,
+            .write = ata_write,
+            .driver_data = drive,
+        };
+        block_device_name_with_letter(description.name, "sd");
+        block_device_register(&description);
+    }
 }

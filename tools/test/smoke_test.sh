@@ -85,6 +85,12 @@ expect_no_crash "$hardware_log"                                 "no CPU exceptio
 # --- platform checks (APIC, ACPI, SMP) ---
 # --- USB + Bluetooth checks ---
 # --- storage + HD Audio checks ---
+expect_line "$hardware_log" "[AHCI] sector 0: OCARINA-TEST-DISK-sata"          "AHCI: SATA disk read"
+expect_line "$hardware_log" "[NVMe] sector 0: OCARINA-TEST-DISK-nvme"          "NVMe: disk read"
+expect_line "$hardware_log" "[virtio-blk] sector 0: OCARINA-TEST-DISK-virtio"  "virtio-blk: disk read"
+expect_line "$hardware_log" "[HDA] codec 0 vendor="                            "HD Audio: codec found"
+expect_line "$hardware_log" "[HDA] playback DMA running"                       "HD Audio: playback DMA"
+expect_line "$hardware_log" "[HDA] capture DMA running"                        "HD Audio: capture DMA"
 # --- Ethernet checks ---
 
 echo
