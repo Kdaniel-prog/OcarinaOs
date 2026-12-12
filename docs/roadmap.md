@@ -49,6 +49,15 @@ Limits to be honest about:
 | U4 | Windows games | Ocarina Game Layer: Wine + DXVK + VKD3D-Proton | Windows games |
 | U5 | Trust | Secure Boot, TPM measured boot, attestation API for anti-cheat vendors | Vendor anti-cheat support possible |
 
+**Goal (owner, 2026-12-12): every row of `docs/hardware.md` reaches ✅.**
+Work waves (each wave starts when what it depends on is merged and `make test` is green):
+1. **Wave 1, running now:** 4 parallel agents on H1 platform, H2 USB + Bluetooth, H3 storage + HD Audio, H4 Ethernet.
+2. **Wave 2:**
+   - H6 3D in QEMU: VirtIO-GPU 3D commands, DRM/KMS ioctls on `/dev/dri/card0`.
+   - H5 Linux ABI + filesystems: needed before Mesa and firmware files can load from disk.
+3. **Wave 3:** H7 Linux driver compatibility layer (needs SMP, MSI, wait queues, DMA API and firmware loading from H1/H5),
+   then `amdgpu`, `i915`/`xe`, the NVIDIA open modules and the Wi-Fi drivers on top of it.
+
 QEMU can't test RTL8111/8125, Intel I219/I225, real Wi-Fi or real GPUs. Those drivers are written to the datasheets
 or Linux sources and verified on real hardware. See [hardware.md](hardware.md).
 
