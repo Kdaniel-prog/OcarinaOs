@@ -95,9 +95,13 @@ the mockups below and replaces it; the old code is deleted when the new one land
   page, Back / Next at the bottom right, Large text by default, and every page readable aloud: a "Read aloud" button
   is visible from the very first page, and the first page can be answered by voice-guided keyboard alone.
 - **Steps:** Language → Text size and read aloud → Keyboard layout (with a test field) → **Region and time zone** →
-  Date and time → Network (Wi-Fi list, skip allowed) → Disk (install target, INST-1: whole disk / beside another OS /
+  Date and time → Network (Wi-Fi list, skip allowed) → **Personal or work use** → Disk (install target, INST-1: whole disk / beside another OS /
   manual, with an explicit wipe confirmation that names the disk) → Account (name, password, picture) → Privacy
   defaults (U7 permissions) → Apps to install (Chrome, Steam, media player, office) → Summary → Progress → Done.
+- **Personal or work use page:** two large cards, "For personal use" (free, the default: one administrator account,
+  no roles) and "For work or organisation" (Business edition, roadmap U9: roles, admin-only installs, directory join,
+  disk encryption on by default). Choosing work asks for the organisation's licence or a directory server; the choice
+  can be changed later in Settings → System → Edition without reinstalling.
 - **Time zone page (like Linux installers):** a world map with the time-zone bands; clicking the map selects the
   nearest city, highlights its zone band and shows a tooltip ("Budapest, Hungary · CET (UTC+01:00) · 14:32"); a search
   field above the map finds cities and countries; region and city dropdowns below for keyboard users; the zone is

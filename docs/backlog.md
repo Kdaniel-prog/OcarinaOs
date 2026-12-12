@@ -86,6 +86,15 @@ chain and vulnerability handling), plus a document that maps each control to the
 itself, as a software vendor in the EU, also falls under the Cyber Resilience Act (vulnerability handling, SBOM,
 security updates for the support period): see ENT-9.
 
+**Editions (owner, 2026-12-12).** Nothing here is mandatory. Setup asks "For personal use" or "For work or
+organisation" (like Windows). Personal use is **free** and stays simple (one administrator account, no roles). The
+Business edition is **paid, at a low price**. OcarinaOs is GPL-2.0-only, so the code itself cannot be locked behind a
+licence key (anyone may rebuild and share it). What a company buys, as with Red Hat or SUSE: official signed builds
+under the OcarinaOs Business name (trademark), guaranteed security updates for a fixed support period, the central
+management server and console (ENT-6; a separate userspace program the owner may license separately if all of its
+code is the owner's), support, and the NIS2/CRA documentation pack (ENT-9). Check the pricing and trademark plan with
+a lawyer before launch.
+
 | ID | Feature | Implementation requirements | Acceptance criteria | Automated tests | Depends on | Size |
 |----|---------|-----------------------------|---------------------|-----------------|------------|------|
 | ENT-1 **Critical** | Several user accounts per PC | Login screen with user list, fast user switching, per-user home and settings, per-user Wine prefixes, standard vs administrator accounts, guest account | Two users signed in at once cannot read each other's files | Scripted two-user boot, permission checks | SEC-8, SEC-9, PROC-1 | M |
@@ -97,6 +106,7 @@ security updates for the support period): see ENT-9.
 | ENT-7 | Multi-factor sign-in | FIDO2 security keys, TOTP and smart cards (PIV) for sign-in and elevation; policy can require MFA for administrators | Admin elevation needs the second factor when policy says so | Software FIDO2 token in QEMU | ENT-1, ENT-2 | M |
 | ENT-8 | Updates and backup for business continuity | Managed update rings with deferral and reporting (INST-3 A/B images), file-history backup of homes to a network share with restore | A failed update rolls back; a deleted file is restored from backup | Scripted update + rollback; backup/restore test | INST-3, ENT-6 | M |
 | ENT-9 | NIS2 and CRA documentation | `docs/security/nis2-mapping.md`: each Article 21(2) measure → OcarinaOs control and how to configure it; a published vulnerability disclosure policy and security-update support period; SBOM (SPDX) generated at build time | Mapping document reviewed against the directive text; SBOM produced by `make` | SBOM file exists and lists every CREDITS.md component | ENT-1..ENT-8 | S |
+| ENT-10 **Critical** | Personal or work use choice | Setup page and Settings → System → Edition (see docs/ui-design.md); personal: one administrator, roles and policy service off (no idle cost); work: turns on ENT-1..ENT-8 features, asks for the organisation licence or a directory server; switching later needs no reinstall and keeps user data | A personal install has no policy daemon running; switching to work enables roles without reinstalling | Setup run in both modes; switch test | ENT-2, U6 | S |
 
 ## Idea: an AI datacenter node edition (part of U8, not started)
 Linux wins in datacenters because of its drivers (NVIDIA, Mellanox/RDMA) and its ecosystem (CUDA, Kubernetes).
