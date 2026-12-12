@@ -78,6 +78,26 @@ Steam's runtime).
 U1 desktop shell → U2 apps and Chrome → U3 Linux games → U4 Windows games (Wine + DXVK + VKD3D-Proton) →
 U5 trust → U6 everyday features → U7 permissions + malware protection → U8 editions.
 
+## Business use and NIS2 (owner, 2026-12-12; roadmap U9)
+An operating system cannot be "NIS2 compliant" by itself: NIS2 binds the organisation. OcarinaOs must give a company
+the technical controls that the Article 21(2) measures and Implementing Regulation (EU) 2024/2690 ask for (access
+control, MFA, cryptography, logging for incident handling, backups for business continuity, secure updates for supply
+chain and vulnerability handling), plus a document that maps each control to the measure it supports. The project
+itself, as a software vendor in the EU, also falls under the Cyber Resilience Act (vulnerability handling, SBOM,
+security updates for the support period): see ENT-9.
+
+| ID | Feature | Implementation requirements | Acceptance criteria | Automated tests | Depends on | Size |
+|----|---------|-----------------------------|---------------------|-----------------|------------|------|
+| ENT-1 **Critical** | Several user accounts per PC | Login screen with user list, fast user switching, per-user home and settings, per-user Wine prefixes, standard vs administrator accounts, guest account | Two users signed in at once cannot read each other's files | Scripted two-user boot, permission checks | SEC-8, SEC-9, PROC-1 | M |
+| ENT-2 **Critical** | Roles and a policy service | A polkit-compatible authorization daemon (so unmodified Linux tools ask it); built-in roles Administrator, Standard user, Restricted user, plus **custom roles** built from permissions (install apps, remove apps, change network, change time, manage users, use USB storage, run unsigned programs…); assigned per user or group; elevation prompt asks for an administrator's credentials | A Standard user's request is refused or asks for admin credentials, according to the role | ABI/policy test with three roles | ENT-1 | M |
+| ENT-3 **Critical** | App install and removal only for permitted roles | Package manager, Store, `.deb`, AppImage/Flatpak **and Windows installers through the Game Layer** check the "install apps" / "remove apps" permission; system-wide installs only with it; optional allow-list of approved apps (by publisher signature or hash); per-user installs can be turned off by policy | Without a system administrator nobody else can install or uninstall software; the Uninstall button is greyed out with an explanation | Smoke: a Standard user runs a Windows installer and gets refused | ENT-2, U4 | M |
+| ENT-4 **Critical** | Audit log | Tamper-evident (hash-chained) log of sign-ins, elevations, installs, policy and user changes, USB storage use; local viewer; forwarding to a company SIEM via syslog (RFC 5424) over TLS | Each event above appears once with user, time and result | Grep the audit log after a scripted session | ENT-2, REL-2 | M |
+| ENT-5 **Critical** | Full-disk encryption | LUKS2 (dm-crypt compatible) root and home, unlocked by TPM 2.0 + PIN, recovery key escrow to the directory (ENT-6) or printed | Disk unreadable without the key; boots with TPM+PIN | Install-test with encryption, offline read must fail | INST-1, BOOT-4 | L |
+| ENT-6 | Company directory and central policies | Join Active Directory or LDAP/Kerberos (SSSD/Samba-compatible), domain sign-in, group-to-role mapping, policies pushed from a server (settings, allowed apps, USB, updates), offline cached sign-in | A domain user signs in and gets the role of their AD group | Samba AD DC container in CI | ENT-2, NET-3, NET-4 | XL |
+| ENT-7 | Multi-factor sign-in | FIDO2 security keys, TOTP and smart cards (PIV) for sign-in and elevation; policy can require MFA for administrators | Admin elevation needs the second factor when policy says so | Software FIDO2 token in QEMU | ENT-1, ENT-2 | M |
+| ENT-8 | Updates and backup for business continuity | Managed update rings with deferral and reporting (INST-3 A/B images), file-history backup of homes to a network share with restore | A failed update rolls back; a deleted file is restored from backup | Scripted update + rollback; backup/restore test | INST-3, ENT-6 | M |
+| ENT-9 | NIS2 and CRA documentation | `docs/security/nis2-mapping.md`: each Article 21(2) measure → OcarinaOs control and how to configure it; a published vulnerability disclosure policy and security-update support period; SBOM (SPDX) generated at build time | Mapping document reviewed against the directive text; SBOM produced by `make` | SBOM file exists and lists every CREDITS.md component | ENT-1..ENT-8 | S |
+
 ## Idea: an AI datacenter node edition (part of U8, not started)
 Linux wins in datacenters because of its drivers (NVIDIA, Mellanox/RDMA) and its ecosystem (CUDA, Kubernetes).
 A new OS cannot replace all of that. It can win a narrow role: **a minimal, immutable OS for GPU inference and
