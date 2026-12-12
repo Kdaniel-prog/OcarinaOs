@@ -40,4 +40,7 @@ void network_driver_report_failure(const char *driver_name, const char *reason);
 void virtio_net_probe(void);
 void e1000_probe(void);
 void e1000e_probe(void);
+void igc_probe(void);
 void rtl8139_probe(void);
+void r8169_probe(void);
+void wifi_detect_adapters(void);

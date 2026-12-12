@@ -16,7 +16,10 @@ void network_drivers_probe_all(void) {
     virtio_net_probe();
     e1000_probe();
     e1000e_probe();
+    igc_probe();
     rtl8139_probe();
+    r8169_probe();
+    wifi_detect_adapters();
 }
 
 void network_probe_devices(uint16_t vendor_id, const uint16_t *device_ids, int device_id_count, network_attach_function_t attach) {
