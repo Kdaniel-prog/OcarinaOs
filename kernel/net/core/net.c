@@ -311,40 +311,40 @@ static void dhcp_send_discover(void){
     udp_send(IP4_BROADCAST, DHCP_CLIENT_PORT, DHCP_SERVER_PORT, pkt, 244);
 }
 
-static void dhcp_rx(ip4_t src, uint16_t sport, const uint8_t *data, uint16_t len){
-    (void)src;(void)sport;
-    if(len<240) return;
+static void dhcp_rx(ip4_t source, uint16_t source_port, const uint8_t *data, uint16_t length){
+    (void)source;(void)source_port;
+    if(length<240) return;
     if(ntohl(*(uint32_t*)(data+4)) != g_dhcp_xid) return;
     if(ntohl(*(uint32_t*)(data+236)) != DHCP_MAGIC) return;
     if(g_dhcp_done) return;
     /* Parse options */
-    uint8_t msg_type=0;
+    uint8_t message_type=0;
     ip4_t offered=*(ip4_t*)(data+16);
-    ip4_t mask=0,gw=0;
-    const uint8_t *opt=data+240;
-    while(opt<data+len && *opt!=255){
-        uint8_t t=*opt++; if(t==0) continue;
-        uint8_t l=*opt++;
-        if(t==53&&l>=1) msg_type=opt[0];
-        else if(t==1&&l==4) mask=*(ip4_t*)opt;
-        else if(t==3&&l>=4) gw=*(ip4_t*)opt;
-        opt+=l;
+    ip4_t mask=0,gateway=0;
+    const uint8_t *option=data+240;
+    while(option<data+length && *option!=255){
+        uint8_t option_type=*option++; if(option_type==0) continue;
+        uint8_t option_length=*option++;
+        if(option_type==53&&option_length>=1) message_type=option[0];
+        else if(option_type==1&&option_length==4) mask=*(ip4_t*)option;
+        else if(option_type==3&&option_length>=4) gateway=*(ip4_t*)option;
+        option+=option_length;
     }
-    if(msg_type==2){ /* DHCP Offer → send Request */
-        uint8_t pkt[300]; for(int i=0;i<300;i++) pkt[i]=0;
-        pkt[0]=1;pkt[1]=1;pkt[2]=6;
-        *(uint32_t*)(pkt+4)=htonl(g_dhcp_xid);
-        pkt[10]=0x80;
-        for(int i=0;i<6;i++) pkt[28+i]=g_my_mac[i];
-        *(uint32_t*)(pkt+236)=htonl(DHCP_MAGIC);
-        pkt[240]=53;pkt[241]=1;pkt[242]=3;  /* Request */
-        pkt[243]=50;pkt[244]=4;*(ip4_t*)(pkt+245)=offered;
-        pkt[249]=255;
-        udp_send(IP4_BROADCAST,DHCP_CLIENT_PORT,DHCP_SERVER_PORT,pkt,250);
-    } else if(msg_type==5){ /* DHCP Ack */
+    if(message_type==2){ /* DHCP Offer → send Request */
+        uint8_t request[300]; for(int byte_index=0;byte_index<300;byte_index++) request[byte_index]=0;
+        request[0]=1;request[1]=1;request[2]=6;
+        *(uint32_t*)(request+4)=htonl(g_dhcp_xid);
+        request[10]=0x80;
+        for(int byte_index=0;byte_index<6;byte_index++) request[28+byte_index]=g_my_mac[byte_index];
+        *(uint32_t*)(request+236)=htonl(DHCP_MAGIC);
+        request[240]=53;request[241]=1;request[242]=3;  /* Request */
+        request[243]=50;request[244]=4;*(ip4_t*)(request+245)=offered;
+        request[249]=255;
+        udp_send(IP4_BROADCAST,DHCP_CLIENT_PORT,DHCP_SERVER_PORT,request,250);
+    } else if(message_type==5){ /* DHCP Ack */
         g_my_ip   = offered;
-        g_my_mask = mask ? mask : IP4(255,255,255,0);
-        g_my_gw   = gw   ? gw   : QEMU_GW;
+        g_my_mask = mask    ? mask    : IP4(255,255,255,0);
+        g_my_gw   = gateway ? gateway : QEMU_GW;
         g_dhcp_done = 1;
         serial_puts("[DHCP] IP=");
         serial_put_ip4(g_my_ip);
