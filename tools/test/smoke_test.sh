@@ -84,6 +84,9 @@ expect_line "$hardware_log" "[OcarinaOs] All subsystems ready." "kernel initiali
 expect_no_crash "$hardware_log"                                 "no CPU exception (q35)"
 # --- platform checks (APIC, ACPI, SMP) ---
 # --- USB + Bluetooth checks ---
+expect_line "$hardware_log" "[xHCI] controller ready"   "xHCI host controller"
+expect_line "$hardware_log" "[USB] HID keyboard ready"  "USB HID keyboard"
+expect_line "$hardware_log" "[USB] HID mouse ready"     "USB HID mouse"
 # --- storage + HD Audio checks ---
 # --- Ethernet checks ---
 

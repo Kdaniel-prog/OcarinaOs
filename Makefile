@@ -34,6 +34,9 @@ C_SRCS  := kernel/core/main.c \
             hal/input/kbd.c \
             hal/input/kbd_layout.c \
             hal/input/mouse.c \
+            hal/usb/xhci.c \
+            hal/usb/usb.c \
+            hal/usb/usb_hid.c \
             hal/platform/firmware.c \
             hal/platform/limine_requests.c \
             hal/cpu/idt.c \
