@@ -78,6 +78,43 @@ Steam's runtime).
 U1 desktop shell → U2 apps and Chrome → U3 Linux games → U4 Windows games (Wine + DXVK + VKD3D-Proton) →
 U5 trust → U6 everyday features → U7 permissions + malware protection → U8 editions.
 
+### Everyday features asked for by the owner (2026-12-12; roadmap U6)
+| ID | Feature | Implementation requirements | Acceptance criteria | Automated tests | Depends on | Size |
+|----|---------|-----------------------------|---------------------|-----------------|------------|------|
+| DESK-1 | Recycle Bin | freedesktop.org Trash specification (`~/.local/share/Trash`, `.Trash-<uid>` on other drives) so Linux apps (`gio trash`) and Windows apps through Wine (whose shell32 maps the Recycle Bin to the XDG trash) share one bin; restore to the original path; size cap per drive (default 10%), optional auto-empty after 30 days; the shell watches the trash folders with inotify (no polling) to switch the desktop and taskbar icon between empty and full (docs/ui-design.md) | Deleting one file turns the icon full; Restore puts it back; emptying turns it empty | Delete + restore + empty script, icon state from the compositor log | U1, inotify, writable home (H5-2 ext4 write) | S |
+| DESK-2 | Restore points on disk | Like Windows System Restore: a restore point holds system files, settings and installed apps (Wine prefixes included), not personal files; created automatically before every app install or removal, driver install and update, plus daily and by hand; stored on the system disk or another chosen disk with a space cap (default 5%, oldest removed first); restore from Settings → System → Recovery or from the boot menu when the system does not start. First version: Timeshift-style hard-linked copies on ext4 (only changed files take space); later block-level or reflink snapshots. Builds on the INST-3 A/B system slots | Install an app, restore the previous point: the app is gone and the system boots | QEMU: create point, change system, restore, reboot, check | H5-2 ext4 write, INST-3, BOOT-4 | L |
+| DESK-3 | Shared folders on the network | **Server:** right-click a folder → "Share on the network": choose people (accounts, ENT-1) or everyone, read only or read and write; SMB 3 compatible with Windows, macOS and Linux (ksmbd-style in-kernel server through the Linux compatibility layer or Samba in userspace; pick the lighter one that passes the Windows interop test); SMB1 off, signing and encryption on, password-protected sharing by default; only on networks marked Private, never on Public. **Client:** File Explorer → Network finds PCs through WS-Discovery (Windows) and mDNS/DNS-SD (Linux, macOS); open `\\pc\share` or `smb://pc/share`, "Map network drive" with a drive letter for Wine apps. **No idle cost:** the server runs only while at least one folder is shared | A Windows 11 PC opens and writes a folder shared from OcarinaOs, and OcarinaOs opens a Windows share | QEMU guest-to-guest SMB test with Samba `smbclient`; Windows interop on real hardware | NET-1..NET-5, SEC-9, ENT-1, U1 | L |
+
+## Business use and NIS2 (owner, 2026-12-12; roadmap U9)
+An operating system cannot be "NIS2 compliant" by itself: NIS2 binds the organisation. OcarinaOs must give a company
+the technical controls that the Article 21(2) measures and Implementing Regulation (EU) 2024/2690 ask for (access
+control, MFA, cryptography, logging for incident handling, backups for business continuity, secure updates for supply
+chain and vulnerability handling), plus a document that maps each control to the measure it supports. The project
+itself, as a software vendor in the EU, also falls under the Cyber Resilience Act (vulnerability handling, SBOM,
+security updates for the support period): see ENT-9.
+
+**Editions (owner, 2026-12-12).** Nothing here is mandatory. Setup asks "For personal use" or "For work or
+organisation" (like Windows). Personal use is **free** and stays simple (one administrator account, no roles). The
+Business edition is **paid, at a low price**. OcarinaOs is GPL-2.0-only, so the code itself cannot be locked behind a
+licence key (anyone may rebuild and share it). What a company buys, as with Red Hat or SUSE: official signed builds
+under the OcarinaOs Business name (trademark), guaranteed security updates for a fixed support period, the central
+management server and console (ENT-6; a separate userspace program the owner may license separately if all of its
+code is the owner's), support, and the NIS2/CRA documentation pack (ENT-9). Check the pricing and trademark plan with
+a lawyer before launch.
+
+| ID | Feature | Implementation requirements | Acceptance criteria | Automated tests | Depends on | Size |
+|----|---------|-----------------------------|---------------------|-----------------|------------|------|
+| ENT-1 **Critical** | Several user accounts per PC | Login screen with user list, fast user switching, per-user home and settings, per-user Wine prefixes, standard vs administrator accounts, guest account | Two users signed in at once cannot read each other's files | Scripted two-user boot, permission checks | SEC-8, SEC-9, PROC-1 | M |
+| ENT-2 **Critical** | Roles and a policy service | A polkit-compatible authorization daemon (so unmodified Linux tools ask it); built-in roles Administrator, Standard user, Restricted user, plus **custom roles** built from permissions (install apps, remove apps, change network, change time, manage users, use USB storage, run unsigned programs…); assigned per user or group; elevation prompt asks for an administrator's credentials | A Standard user's request is refused or asks for admin credentials, according to the role | ABI/policy test with three roles | ENT-1 | M |
+| ENT-3 **Critical** | App install and removal only for permitted roles | Package manager, Store, `.deb`, AppImage/Flatpak **and Windows installers through the Game Layer** check the "install apps" / "remove apps" permission; system-wide installs only with it; optional allow-list of approved apps (by publisher signature or hash); per-user installs can be turned off by policy | Without a system administrator nobody else can install or uninstall software; the Uninstall button is greyed out with an explanation | Smoke: a Standard user runs a Windows installer and gets refused | ENT-2, U4 | M |
+| ENT-4 **Critical** | Audit log | Tamper-evident (hash-chained) log of sign-ins, elevations, installs, policy and user changes, USB storage use; local viewer; forwarding to a company SIEM via syslog (RFC 5424) over TLS | Each event above appears once with user, time and result | Grep the audit log after a scripted session | ENT-2, REL-2 | M |
+| ENT-5 **Critical** | Full-disk encryption | LUKS2 (dm-crypt compatible) root and home, unlocked by TPM 2.0 + PIN, recovery key escrow to the directory (ENT-6) or printed | Disk unreadable without the key; boots with TPM+PIN | Install-test with encryption, offline read must fail | INST-1, BOOT-4 | L |
+| ENT-6 | Company directory and central policies | Join Active Directory or LDAP/Kerberos (SSSD/Samba-compatible), domain sign-in, group-to-role mapping, policies pushed from a server (settings, allowed apps, USB, updates), offline cached sign-in | A domain user signs in and gets the role of their AD group | Samba AD DC container in CI | ENT-2, NET-3, NET-4 | XL |
+| ENT-7 | Multi-factor sign-in | FIDO2 security keys, TOTP and smart cards (PIV) for sign-in and elevation; policy can require MFA for administrators | Admin elevation needs the second factor when policy says so | Software FIDO2 token in QEMU | ENT-1, ENT-2 | M |
+| ENT-8 | Updates and backup for business continuity | Managed update rings with deferral and reporting (INST-3 A/B images), file-history backup of homes to a network share with restore | A failed update rolls back; a deleted file is restored from backup | Scripted update + rollback; backup/restore test | INST-3, ENT-6 | M |
+| ENT-9 | NIS2 and CRA documentation | `docs/security/nis2-mapping.md`: each Article 21(2) measure → OcarinaOs control and how to configure it; a published vulnerability disclosure policy and security-update support period; SBOM (SPDX) generated at build time | Mapping document reviewed against the directive text; SBOM produced by `make` | SBOM file exists and lists every CREDITS.md component | ENT-1..ENT-8 | S |
+| ENT-10 **Critical** | Personal or work use choice | Setup page and Settings → System → Edition (see docs/ui-design.md); personal: one administrator, roles and policy service off (no idle cost); work: turns on ENT-1..ENT-8 features, asks for the organisation licence or a directory server; switching later needs no reinstall and keeps user data | A personal install has no policy daemon running; switching to work enables roles without reinstalling | Setup run in both modes; switch test | ENT-2, U6 | S |
+
 ## Idea: an AI datacenter node edition (part of U8, not started)
 Linux wins in datacenters because of its drivers (NVIDIA, Mellanox/RDMA) and its ecosystem (CUDA, Kubernetes).
 A new OS cannot replace all of that. It can win a narrow role: **a minimal, immutable OS for GPU inference and
@@ -638,6 +675,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
   - The `link-status` property.
 - **Acceptance criteria:** with `-device virtio-gpu,max_outputs=2` both connectors list EDID modes. QEMU's monitor `set_link`/resize produces a hotplug uevent and an updated mode list.
 - **Automated tests:** `drm_test` on a two-output machine checks that the connector count is 2, that the modes include the EDID preferred mode, and that a uevent arrives after a monitor-triggered resize.
+- **Compositor side (owner, 2026-12-12):** the user arranges monitors by dragging tiles in Settings → Display; the compositor maps every output into one global coordinate space from that layout, moves the pointer across shared edges only (with "ease cursor movement" scaling for different heights and DPI), and restores the saved layout per monitor set on hotplug. See the "Display arrangement" row in `docs/ui-design.md`.
 - **Dependencies:** GFX-2, COMPAT-2.
 
 #### GFX-5 Several GPUs in one machine: hybrid laptops, two graphics cards, render offload  [Critical for gaming laptops]  Complexity: L
