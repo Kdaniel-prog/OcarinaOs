@@ -44,7 +44,7 @@
 #include "storage/ahci.h"
 #include "storage/nvme.h"
 #include "storage/virtio_block.h"
-#include "audio/sound.h"
+#include "audio/sound_card.h"
 #include "../../kernel/linux_compatibility/linux_compatibility.h"
 
 static void serial_hex64(uint64_t val) {
@@ -314,6 +314,8 @@ void kmain(void) {
     if ((m = get_module(2))) macos_exec(m->address, (size_t)m->size);
     /* drm_test: DRM/KMS + virgl smoke test (see docs/drivers/graphics.md) */
     linux_start("/boot/drm_test");
+    /* alsa_test: /dev/snd mixer, PCM playback and timer smoke test (see docs/drivers/audio.md) */
+    linux_start("/boot/alsa_test");
     /* 3, 4: compositor and setup start after the splash; 5: terminal is started on demand. */
     boot_flow_set_post_splash(post_splash_launch);
 

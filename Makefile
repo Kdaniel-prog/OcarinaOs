@@ -62,7 +62,11 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             hal/net/wifi.c \
             hal/net/bluetooth.c \
             hal/net/network_driver.c \
-            hal/audio/sound.c \
+            hal/audio/sound_card.c \
+            hal/audio/sound_pcm.c \
+            hal/audio/sound_control.c \
+            hal/audio/sound_timer.c \
+            hal/audio/virtio_sound.c \
             hal/audio/hda.c \
             hal/storage/ata.c \
             hal/storage/ahci.c \
@@ -216,12 +220,15 @@ TERM_ELF  := userspace/terminal/terminal
 DRM_TEST_OBJS := userspace/drm_test/start.o \
                  userspace/drm_test/drm_test.o
 DRM_TEST_ELF  := userspace/drm_test/drm_test
+ALSA_TEST_OBJS := userspace/alsa_test/start.o \
+                  userspace/alsa_test/alsa_test.o
+ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
 
 .PHONY: all clean iso run run-uefi run-uefi-3d userspace disk test
 
 all: $(KERNEL) userspace
 
-userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF)
+userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF) $(ALSA_TEST_ELF)
 
 $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
@@ -295,6 +302,18 @@ userspace/drm_test/drm_test.o: userspace/drm_test/drm_test.c kernel/drm/drm_uapi
 	$(CC) $(UCFLAGS) -Ikernel/drm -c $< -o $@
 	@echo "[CC] $<"
 
+$(ALSA_TEST_ELF): $(ALSA_TEST_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(ALSA_TEST_OBJS) -o $@
+	@echo "[LD] $@"
+
+userspace/alsa_test/start.o: userspace/alsa_test/start.asm
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+userspace/alsa_test/alsa_test.o: userspace/alsa_test/alsa_test.c hal/audio/alsa_uapi.h
+	$(CC) $(UCFLAGS) -Ihal/audio -c $< -o $@
+	@echo "[CC] $<"
+
 # ── Kernel ────────────────────────────────────────────────────────────────────
 
 $(KERNEL): $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY) kernel/linker.ld
@@ -348,6 +367,7 @@ iso: $(KERNEL) userspace
 	cp $(SETUP_ELF)        iso/userspace/setup
 	cp $(TERM_ELF)         iso/userspace/terminal
 	cp $(DRM_TEST_ELF)     iso/userspace/drm_test
+	cp $(ALSA_TEST_ELF)    iso/userspace/alsa_test
 	@echo "[LIBS] Copying glibc libraries..."
 	@for lib in $(GLIBC_LIBS); do \
 		if [ -f "$(GLIBC_SRC)/$$lib" ]; then \
@@ -433,6 +453,6 @@ clean:
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
 	      $(TERM_OBJS) $(TERM_ELF) \
-	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) \
+	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) \
 	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_LIBRARY)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT)
