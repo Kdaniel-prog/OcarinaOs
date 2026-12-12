@@ -74,6 +74,8 @@ typedef struct vnode_ops {
     uint64_t (*page)(struct vnode *vn, uint64_t page_index);
     /* Page shared read-only by private mappings: referenced if PMM-managed, else permanent (docs/memory.md). */
     uint64_t (*read_page)(struct vnode *vnode, uint64_t page_index);
+    /* Makes everything written to vn's filesystem durable: journal commit plus device cache flush. */
+    int      (*sync)(struct vnode *vn);
 } vnode_ops_t;
 
 /* Abstract file-system node */
@@ -121,6 +123,8 @@ int      vfs_rename(const char *old_path, const char *new_path);
 int      vfs_symlink(const char *target, const char *path);
 int64_t  vfs_readlink(vnode_t *vn, char *buffer, uint64_t size);
 int      vfs_truncate(vnode_t *vnode, uint64_t size);
+int      vfs_sync(vnode_t *vn);     /* fsync, fdatasync and syncfs */
+int      vfs_sync_all(void);        /* sync: every mounted filesystem */
 
 /* Absolute canonical form of path relative to base (both NUL-terminated); returns 0 or -ENAMETOOLONG. */
 int      vfs_path_join(const char *base, const char *path, char *out);

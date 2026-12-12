@@ -1,22 +1,29 @@
+/* kernel/vfs/fat.c — FAT16/FAT32 with long file names, read and write; see docs/filesystems.md. */
 #include "fat.h"
+#include "lib/sleep_lock.h"
 #include "platform/serial.h"
 #include "mm/heap.h"
 #include "page_cache.h"
 #include <stddef.h>
 
-/* FAT16/FAT32 with long file names, read and write; layouts follow the Microsoft FAT specification (fatgen103). */
+/* Layouts follow the Microsoft FAT specification (fatgen103). */
 
 #define BOOT_SIGNATURE_OFFSET   510
 #define BOOT_SIGNATURE          0xAA55
 #define FAT12_CLUSTER_LIMIT     4085
 #define FAT16_CLUSTER_LIMIT     65525
+#define FAT32_CLUSTER_LIMIT     0x0FFFFFF5
 #define FAT32_ENTRY_MASK        0x0FFFFFFF
 #define FAT16_END_OF_CHAIN      0xFFF8
 #define FAT32_END_OF_CHAIN      0x0FFFFFF8
 #define FAT16_END_MARK          0xFFFF
 #define FAT32_END_MARK          0x0FFFFFFF
+#define FAT16_CLEAN_BIT         0x8000         /* FAT[1]: set = volume cleanly unmounted */
+#define FAT32_CLEAN_BIT         0x08000000
+#define VOLUME_STATE_CLUSTER    1
 #define FIRST_DATA_CLUSTER      2
 #define ENTRY_SIZE              32
+#define DIRECTORY_BYTES_MAXIMUM (65536 * ENTRY_SIZE)
 #define SHORT_NAME_LENGTH       11
 #define LONG_NAME_CHARACTERS    13
 #define LONG_NAME_LAST          0x40
@@ -33,6 +40,8 @@
 #define CASE_LOWER_EXTENSION    0x10
 #define ALIAS_SUFFIX_MAX        999999
 #define VNODE_CACHE_BUCKETS     64
+#define NO_BUFFERED_SECTOR      UINT32_MAX
+#define TRANSFER_CHUNK_BYTES    (64 * 1024)    /* caller memory is copied outside the volume lock */
 
 /* BIOS parameter block offsets */
 #define BPB_BYTES_PER_SECTOR    11
@@ -45,6 +54,18 @@
 #define BPB_TOTAL_SECTORS_32    32
 #define BPB_FAT_SIZE_32         36
 #define BPB_ROOT_CLUSTER        44
+#define BPB_FSINFO_SECTOR       48
+
+/* FAT32 FSInfo sector */
+#define FSINFO_LEAD_SIGNATURE   0x41615252
+#define FSINFO_STRUCT_SIGNATURE 0x61417272
+#define FSINFO_TRAIL_SIGNATURE  0xAA550000
+#define FSINFO_LEAD             0
+#define FSINFO_STRUCT           484
+#define FSINFO_FREE_COUNT       488
+#define FSINFO_NEXT_FREE        492
+#define FSINFO_TRAIL            508
+#define FREE_COUNT_UNKNOWN      0xFFFFFFFF
 
 /* Directory entry offsets */
 #define ENTRY_ATTRIBUTES        11
@@ -69,7 +90,13 @@ typedef struct fat_filesystem {
     int               is_fat32;
     uint32_t          root_cluster;
     uint32_t          free_search_start;
-    uint8_t          *sector_buffer;
+    uint32_t          free_count;               /* FREE_COUNT_UNKNOWN until FSInfo provides it */
+    uint32_t          fsinfo_sector;            /* 0 = none */
+    int               read_only;                /* corruption found: no more writes (errors=remount-ro) */
+    int               dirty_on_disk;            /* FAT[1] says "not cleanly unmounted" */
+    uint8_t          *sector_buffer;            /* one FAT sector */
+    uint32_t          buffered_sector;          /* FAT sector held in sector_buffer */
+    sleep_lock_t      lock;                     /* every vnode operation holds it */
     struct fat_node  *cache[VNODE_CACHE_BUCKETS];
 } fat_filesystem_t;
 
@@ -80,7 +107,8 @@ typedef struct fat_node {
     struct fat_node  *parent;                 /* directory holding the entry, NULL for the root */
     uint64_t          entry_offset;           /* byte offset of the short entry in the parent */
     uint64_t          first_entry_offset;     /* first long-name entry, == entry_offset without one */
-    int               deleted;
+    uint32_t          open_count;
+    int               deleted;                /* name removed; clusters freed on the last close */
     struct fat_node  *cache_next;
 } fat_node_t;
 
@@ -105,22 +133,44 @@ static void zero_bytes(void *destination, uint64_t length) {
 static char upper(char character) { return (character >= 'a' && character <= 'z') ? (char)(character - 32) : character; }
 static char lower(char character) { return (character >= 'A' && character <= 'Z') ? (char)(character + 32) : character; }
 
+static void volume_log(const fat_filesystem_t *filesystem, const char *message) {
+    serial_puts("[FAT] ");
+    serial_puts(filesystem->device->name);
+    serial_puts(message);
+}
+
+/* Logs once and stops all writes, like Linux errors=remount-ro. */
+static void mark_corrupt(fat_filesystem_t *filesystem, const char *message) {
+    if (filesystem->read_only) return;
+    filesystem->read_only = 1;
+    volume_log(filesystem, message);
+}
+
 /* ── File allocation table ───────────────────────────────────────────── */
 
-static uint32_t end_of_chain(const fat_filesystem_t *filesystem) { return filesystem->is_fat32 ? FAT32_END_OF_CHAIN : FAT16_END_OF_CHAIN; }
+static uint32_t end_mark(const fat_filesystem_t *filesystem) { return filesystem->is_fat32 ? FAT32_END_MARK : FAT16_END_MARK; }
+
+static int cluster_valid(const fat_filesystem_t *filesystem, uint32_t cluster) {
+    return cluster >= FIRST_DATA_CLUSTER && cluster < filesystem->cluster_count + FIRST_DATA_CLUSTER;
+}
 
 static int fat_locate(fat_filesystem_t *filesystem, uint32_t cluster, uint32_t *sector, uint32_t *offset) {
     uint32_t byte_offset = cluster * (filesystem->is_fat32 ? 4 : 2);
     *sector = filesystem->reserved_sectors + byte_offset / filesystem->sector_size;
     *offset = byte_offset % filesystem->sector_size;
-    return block_read(filesystem->device, *sector, 1, filesystem->sector_buffer);
+    if (*sector == filesystem->buffered_sector) return 0;
+    filesystem->buffered_sector = NO_BUFFERED_SECTOR;
+    if (block_read(filesystem->device, *sector, 1, filesystem->sector_buffer) < 0) return VFS_ERROR_IO;
+    filesystem->buffered_sector = *sector;
+    return 0;
 }
 
-static uint32_t fat_get(fat_filesystem_t *filesystem, uint32_t cluster) {
+static int fat_get(fat_filesystem_t *filesystem, uint32_t cluster, uint32_t *value) {
     uint32_t sector, offset;
-    if (fat_locate(filesystem, cluster, &sector, &offset) < 0) return end_of_chain(filesystem);
-    return filesystem->is_fat32 ? read32(filesystem->sector_buffer, offset) & FAT32_ENTRY_MASK
-                                : read16(filesystem->sector_buffer, offset);
+    if (fat_locate(filesystem, cluster, &sector, &offset) < 0) return VFS_ERROR_IO;
+    *value = filesystem->is_fat32 ? read32(filesystem->sector_buffer, offset) & FAT32_ENTRY_MASK
+                                  : read16(filesystem->sector_buffer, offset);
+    return 0;
 }
 
 static int fat_set(fat_filesystem_t *filesystem, uint32_t cluster, uint32_t value) {
@@ -134,10 +184,6 @@ static int fat_set(fat_filesystem_t *filesystem, uint32_t cluster, uint32_t valu
         if (block_write(filesystem->device, sector + copy * filesystem->fat_sectors, 1, filesystem->sector_buffer) < 0)
             return VFS_ERROR_IO;
     return 0;
-}
-
-static int cluster_valid(const fat_filesystem_t *filesystem, uint32_t cluster) {
-    return cluster >= FIRST_DATA_CLUSTER && cluster < filesystem->cluster_count + FIRST_DATA_CLUSTER;
 }
 
 static uint64_t cluster_sector(const fat_filesystem_t *filesystem, uint32_t cluster) {
@@ -157,23 +203,69 @@ static int zero_cluster(fat_filesystem_t *filesystem, uint32_t cluster) {
 static int64_t allocate_cluster(fat_filesystem_t *filesystem, uint32_t previous) {
     for (uint32_t step = 0; step < filesystem->cluster_count; step++) {
         uint32_t cluster = FIRST_DATA_CLUSTER + (filesystem->free_search_start + step) % filesystem->cluster_count;
-        if (fat_get(filesystem, cluster) != 0) continue;
-        int result = fat_set(filesystem, cluster, filesystem->is_fat32 ? FAT32_END_MARK : FAT16_END_MARK);
+        uint32_t value;
+        if (fat_get(filesystem, cluster, &value) < 0) return VFS_ERROR_IO;
+        if (value != 0) continue;
+        int result = fat_set(filesystem, cluster, end_mark(filesystem));
         if (result == 0) result = zero_cluster(filesystem, cluster);
         if (result == 0 && previous) result = fat_set(filesystem, previous, cluster);
         if (result < 0) return result;
         filesystem->free_search_start = cluster - FIRST_DATA_CLUSTER + 1;
+        if (filesystem->free_count != FREE_COUNT_UNKNOWN && filesystem->free_count) filesystem->free_count--;
         return cluster;
     }
     return VFS_ERROR_NO_SPACE;
 }
 
-static void free_chain(fat_filesystem_t *filesystem, uint32_t cluster) {
-    while (cluster_valid(filesystem, cluster)) {
-        uint32_t following = fat_get(filesystem, cluster);
-        fat_set(filesystem, cluster, 0);
+static int free_chain(fat_filesystem_t *filesystem, uint32_t cluster) {
+    for (uint32_t step = 0; cluster_valid(filesystem, cluster); step++) {
+        if (step >= filesystem->cluster_count) { mark_corrupt(filesystem, ": cyclic cluster chain, read-only\n"); return VFS_ERROR_IO; }
+        uint32_t following;
+        if (fat_get(filesystem, cluster, &following) < 0 || fat_set(filesystem, cluster, 0) < 0) return VFS_ERROR_IO;
+        if (filesystem->free_count != FREE_COUNT_UNKNOWN) filesystem->free_count++;
         cluster = following;
     }
+    return 0;
+}
+
+/* ── Volume state: dirty bit and FSInfo ──────────────────────────────── */
+
+static int volume_state_write(fat_filesystem_t *filesystem, int clean) {
+    uint32_t value, bit = filesystem->is_fat32 ? FAT32_CLEAN_BIT : FAT16_CLEAN_BIT;
+    if (fat_get(filesystem, VOLUME_STATE_CLUSTER, &value) < 0) return VFS_ERROR_IO;
+    if (fat_set(filesystem, VOLUME_STATE_CLUSTER, clean ? value | bit : value & ~bit) < 0) return VFS_ERROR_IO;
+    filesystem->dirty_on_disk = !clean;
+    return 0;
+}
+
+/* Every change starts here: refuses writes on a read-only volume and marks the volume dirty before the first one. */
+static int change_begin(fat_filesystem_t *filesystem) {
+    if (filesystem->read_only) return VFS_ERROR_READ_ONLY;
+    return filesystem->dirty_on_disk ? 0 : volume_state_write(filesystem, 0);
+}
+
+static int fsinfo_write(fat_filesystem_t *filesystem) {
+    if (!filesystem->fsinfo_sector) return 0;
+    uint8_t *sector = kmalloc(filesystem->sector_size);
+    if (!sector) return VFS_ERROR_NO_MEMORY;
+    int result = block_read(filesystem->device, filesystem->fsinfo_sector, 1, sector);
+    if (result == 0) {
+        write32(sector, FSINFO_FREE_COUNT, filesystem->free_count);
+        write32(sector, FSINFO_NEXT_FREE, filesystem->free_search_start + FIRST_DATA_CLUSTER);
+        result = block_write(filesystem->device, filesystem->fsinfo_sector, 1, sector);
+    }
+    kfree(sector);
+    return result < 0 ? VFS_ERROR_IO : 0;
+}
+
+/* Data and FAT reach the medium before FAT[1] says "clean", so a crash never leaves a clean-marked broken volume. */
+static int volume_sync(fat_filesystem_t *filesystem) {
+    if (!filesystem->dirty_on_disk || filesystem->read_only) return block_flush(filesystem->device) < 0 ? VFS_ERROR_IO : 0;
+    int result = fsinfo_write(filesystem);
+    if (result == 0 && block_flush(filesystem->device) < 0) result = VFS_ERROR_IO;
+    if (result == 0) result = volume_state_write(filesystem, 1);
+    if (result == 0 && block_flush(filesystem->device) < 0) result = VFS_ERROR_IO;
+    return result;
 }
 
 /* ── Node data (cluster chains, or the fixed FAT16 root directory) ───── */
@@ -208,8 +300,13 @@ static int64_t node_transfer(fat_node_t *node, uint64_t offset, void *buffer, ui
                     continue;
                 }
                 if (unit_index == wanted) break;
+                if (unit_index >= filesystem->cluster_count) {
+                    mark_corrupt(filesystem, ": cyclic cluster chain, read-only\n");
+                    result = VFS_ERROR_IO;
+                    goto finished;
+                }
                 previous = cluster;
-                cluster = fat_get(filesystem, cluster);
+                if (fat_get(filesystem, cluster, &cluster) < 0) { result = VFS_ERROR_IO; goto finished; }
                 unit_index++;
             }
             sector = cluster_sector(filesystem, cluster);
@@ -218,7 +315,8 @@ static int64_t node_transfer(fat_node_t *node, uint64_t offset, void *buffer, ui
         uint64_t in_unit = position % unit;
         uint64_t chunk = unit - in_unit;
         if (chunk > length - done) chunk = length - done;
-        if (block_read(filesystem->device, sector, sectors, data) < 0) { result = VFS_ERROR_IO; break; }
+        int whole_unit = writing && in_unit == 0 && chunk == unit;
+        if (!whole_unit && block_read(filesystem->device, sector, sectors, data) < 0) { result = VFS_ERROR_IO; break; }
         if (writing) {
             copy_bytes(data + in_unit, (uint8_t *)buffer + done, chunk);
             if (block_write(filesystem->device, sector, sectors, data) < 0) { result = VFS_ERROR_IO; break; }
@@ -272,6 +370,7 @@ static void format_short_name(const uint8_t *raw, char *name) {
 /* Returns 1 with the next live entry, 0 at the end of the directory. */
 static int directory_next(fat_node_t *directory, directory_scan_t *scan, directory_entry_t *entry) {
     for (;;) {
+        if (scan->offset >= DIRECTORY_BYTES_MAXIMUM) return 0;
         int64_t result = node_transfer(directory, scan->offset, entry->raw, ENTRY_SIZE, 0);
         if (result < ENTRY_SIZE) return result < 0 ? (int)result : 0;
         uint64_t offset = scan->offset;
@@ -326,14 +425,30 @@ static uint32_t entry_cluster(const uint8_t *raw) {
 
 /* ── Vnodes ──────────────────────────────────────────────────────────── */
 
+static fat_node_t **cache_bucket(fat_node_t *directory, uint64_t entry_offset) {
+    return &directory->filesystem->cache[(entry_offset / ENTRY_SIZE + directory->first_cluster) % VNODE_CACHE_BUCKETS];
+}
+
+static void node_cache_insert(fat_node_t *node) {
+    fat_node_t **bucket = cache_bucket(node->parent, node->entry_offset);
+    node->cache_next = *bucket;
+    *bucket = node;
+}
+
+static void node_cache_remove(fat_node_t *node) {
+    fat_node_t **link = cache_bucket(node->parent, node->entry_offset);
+    while (*link && *link != node) link = &(*link)->cache_next;
+    if (*link) *link = node->cache_next;
+}
+
 static vnode_t *node_for_entry(fat_node_t *directory, const directory_entry_t *entry) {
     fat_filesystem_t *filesystem = directory->filesystem;
-    uint32_t bucket = (uint32_t)((entry->entry_offset / ENTRY_SIZE + directory->first_cluster) % VNODE_CACHE_BUCKETS);
-    for (fat_node_t *node = filesystem->cache[bucket]; node; node = node->cache_next)
-        if (node->parent == directory && node->entry_offset == entry->entry_offset && !node->deleted) return &node->vnode;
+    for (fat_node_t *node = *cache_bucket(directory, entry->entry_offset); node; node = node->cache_next)
+        if (node->parent == directory && node->entry_offset == entry->entry_offset) return &node->vnode;
     fat_node_t *node = kmalloc(sizeof(fat_node_t));
     if (!node) return NULL;
     int is_directory = entry->raw[ENTRY_ATTRIBUTES] & ATTRIBUTE_DIRECTORY;
+    *node = (fat_node_t){0};
     node->vnode = (vnode_t){
         .type         = is_directory ? VFS_TYPE_DIR : VFS_TYPE_REG,
         .permissions  = (entry->raw[ENTRY_ATTRIBUTES] & ATTRIBUTE_READ_ONLY) ? 0555 : (is_directory ? 0755 : 0644),
@@ -348,11 +463,25 @@ static vnode_t *node_for_entry(fat_node_t *directory, const directory_entry_t *e
     node->parent             = directory;
     node->entry_offset       = entry->entry_offset;
     node->first_entry_offset = entry->first_entry_offset;
-    node->deleted            = 0;
     node->vnode.inode_number = (uint64_t)(uintptr_t)node;
-    node->cache_next = filesystem->cache[bucket];
-    filesystem->cache[bucket] = node;
+    node_cache_insert(node);
     return &node->vnode;
+}
+
+/* Frees the clusters and the node of an unlinked file nobody has open. */
+static int node_release(fat_node_t *node) {
+    page_cache_invalidate(&node->vnode, 0, node->vnode.size);
+    int result = free_chain(node->filesystem, node->first_cluster);
+    kfree(node);
+    return result;
+}
+
+/* Takes the name away; the clusters stay until the last opener closes the file. */
+static int node_delete(fat_node_t *node) {
+    node_cache_remove(node);
+    node->deleted = 1;
+    node->vnode.link_count = 0;
+    return node->open_count ? 0 : node_release(node);
 }
 
 static int find_entry(fat_node_t *directory, const char *name, directory_entry_t *entry) {
@@ -367,39 +496,19 @@ static int find_entry(fat_node_t *directory, const char *name, directory_entry_t
     return result == 1 ? 0 : (result < 0 ? result : VFS_ERROR_NOT_FOUND);
 }
 
-static int fat_lookup(vnode_t *dir, const char *name, vnode_t **out) {
+static int lookup_locked(fat_node_t *directory, const char *name, fat_node_t **out) {
     directory_entry_t entry;
-    int result = find_entry(dir->private, name, &entry);
+    int result = find_entry(directory, name, &entry);
     if (result < 0) return result;
-    vnode_t *child = node_for_entry(dir->private, &entry);
+    vnode_t *child = node_for_entry(directory, &entry);
     if (!child) return VFS_ERROR_NO_MEMORY;
-    *out = child;
+    *out = child->private;
     return 0;
-}
-
-static int fat_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *out) {
-    directory_scan_t *scan = kmalloc(sizeof(directory_scan_t));
-    directory_entry_t *entry = kmalloc(sizeof(directory_entry_t));
-    if (!scan || !entry) { kfree(scan); kfree(entry); return VFS_ERROR_NO_MEMORY; }
-    scan->offset = *cursor;
-    scan->long_valid = 0;
-    int result = directory_next(dir->private, scan, entry);
-    if (result == 1) {
-        *cursor = scan->offset;
-        out->inode_number = entry->entry_offset + 1;
-        out->type = (entry->raw[ENTRY_ATTRIBUTES] & ATTRIBUTE_DIRECTORY) ? VFS_TYPE_DIR : VFS_TYPE_REG;
-        int index = 0;
-        while (entry->name[index]) { out->name[index] = entry->name[index]; index++; }
-        out->name[index] = '\0';
-    }
-    kfree(scan);
-    kfree(entry);
-    return result;
 }
 
 /* Rewrites size and first cluster in the node's short directory entry. */
 static int update_entry(fat_node_t *node) {
-    if (!node->parent) return 0;
+    if (!node->parent || node->deleted) return 0;
     uint8_t raw[ENTRY_SIZE];
     if (node_transfer(node->parent, node->entry_offset, raw, ENTRY_SIZE, 0) != ENTRY_SIZE) return VFS_ERROR_IO;
     write16(raw, ENTRY_CLUSTER_HIGH, (uint16_t)(node->first_cluster >> 16));
@@ -408,45 +517,44 @@ static int update_entry(fat_node_t *node) {
     return node_transfer(node->parent, node->entry_offset, raw, ENTRY_SIZE, 1) == ENTRY_SIZE ? 0 : VFS_ERROR_IO;
 }
 
-static int64_t fat_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
-    if (offset >= vn->size) return 0;
-    if (length > vn->size - offset) length = vn->size - offset;
-    return node_transfer(vn->private, offset, buffer, length, 0);
-}
-
-static int64_t fat_write(vnode_t *vn, const void *buffer, uint64_t offset, uint64_t length) {
-    fat_node_t *node = vn->private;
-    if (offset + length > UINT32_MAX) return VFS_ERROR_NO_SPACE;
+static int64_t write_locked(fat_node_t *node, const void *buffer, uint64_t offset, uint64_t length) {
+    int result = change_begin(node->filesystem);
+    if (result < 0) return result;
+    uint32_t first_cluster = node->first_cluster;
+    uint64_t old_size = node->vnode.size;
     int64_t written = node_transfer(node, offset, (void *)buffer, length, 1);
     if (written <= 0) return written;
-    if (offset + (uint64_t)written > vn->size) vn->size = offset + (uint64_t)written;
-    int result = update_entry(node);
+    if (offset + (uint64_t)written > old_size) node->vnode.size = offset + (uint64_t)written;
+    if (node->vnode.size != old_size || node->first_cluster != first_cluster) result = update_entry(node);
     return result < 0 ? result : written;
 }
 
-static int fat_truncate(vnode_t *vn, uint64_t size) {
-    fat_node_t *node = vn->private;
+static int truncate_locked(fat_node_t *node, uint64_t size) {
     fat_filesystem_t *filesystem = node->filesystem;
-    if (size > UINT32_MAX) return VFS_ERROR_NO_SPACE;
+    int result = change_begin(filesystem);
+    if (result < 0) return result;
     uint64_t keep_clusters = (size + filesystem->cluster_bytes - 1) / filesystem->cluster_bytes;
     if (keep_clusters == 0) {
-        free_chain(filesystem, node->first_cluster);
+        result = free_chain(filesystem, node->first_cluster);
         node->first_cluster = 0;
     } else if (node->first_cluster) {
-        uint32_t cluster = node->first_cluster;
-        for (uint64_t index = 1; index < keep_clusters && cluster_valid(filesystem, fat_get(filesystem, cluster)); index++)
-            cluster = fat_get(filesystem, cluster);
-        uint32_t rest = fat_get(filesystem, cluster);
-        if (cluster_valid(filesystem, rest)) {
-            fat_set(filesystem, cluster, filesystem->is_fat32 ? FAT32_END_MARK : FAT16_END_MARK);
-            free_chain(filesystem, rest);
+        uint32_t cluster = node->first_cluster, rest = 0;
+        for (uint64_t index = 1; result == 0; index++) {
+            if ((result = fat_get(filesystem, cluster, &rest)) < 0 || index >= keep_clusters || !cluster_valid(filesystem, rest)) break;
+            if (index > filesystem->cluster_count) { mark_corrupt(filesystem, ": cyclic cluster chain, read-only\n"); return VFS_ERROR_IO; }
+            cluster = rest;
+        }
+        if (result == 0 && cluster_valid(filesystem, rest)) {
+            result = fat_set(filesystem, cluster, end_mark(filesystem));
+            if (result == 0) result = free_chain(filesystem, rest);
         }
     }
-    if (size > vn->size) {
+    if (result < 0) return result;
+    if (size > node->vnode.size) {
         uint8_t zero = 0;
         if (node_transfer(node, size - 1, &zero, 1, 1) != 1) return VFS_ERROR_NO_SPACE;
     }
-    vn->size = size;
+    node->vnode.size = size;
     return update_entry(node);
 }
 
@@ -502,7 +610,7 @@ static int64_t find_free_slots(fat_node_t *directory, int count) {
     uint8_t raw[ENTRY_SIZE];
     uint64_t run_start = 0;
     int run = 0;
-    for (uint64_t offset = 0; ; offset += ENTRY_SIZE) {
+    for (uint64_t offset = 0; offset < DIRECTORY_BYTES_MAXIMUM; offset += ENTRY_SIZE) {
         int64_t result = node_transfer(directory, offset, raw, ENTRY_SIZE, 0);
         if (result < 0) return result;
         if (result < ENTRY_SIZE || raw[0] == ENTRY_END || raw[0] == ENTRY_FREE) {
@@ -516,10 +624,12 @@ static int64_t find_free_slots(fat_node_t *directory, int count) {
         }
         run = 0;
     }
+    return VFS_ERROR_NO_SPACE;
 }
 
-static int write_entries(fat_node_t *directory, const char *name, const uint8_t *alias, uint8_t attributes,
-                         uint32_t cluster, directory_entry_t *created) {
+/* Writes the long-name entries and a short entry made of alias plus bytes 11..31 of template. */
+static int write_entries(fat_node_t *directory, const char *name, const uint8_t *alias, const uint8_t *template,
+                         directory_entry_t *created) {
     int name_length = 0;
     while (name[name_length]) name_length++;
     int long_entries = (name_length + LONG_NAME_CHARACTERS - 1) / LONG_NAME_CHARACTERS;
@@ -540,11 +650,9 @@ static int write_entries(fat_node_t *directory, const char *name, const uint8_t 
         uint64_t offset = (uint64_t)start + (uint64_t)(long_entries - order) * ENTRY_SIZE;
         if (node_transfer(directory, offset, raw, ENTRY_SIZE, 1) != ENTRY_SIZE) return VFS_ERROR_IO;
     }
-    zero_bytes(created->raw, ENTRY_SIZE);
+    copy_bytes(created->raw, template, ENTRY_SIZE);
     copy_bytes(created->raw, alias, SHORT_NAME_LENGTH);
-    created->raw[ENTRY_ATTRIBUTES] = attributes;
-    write16(created->raw, ENTRY_CLUSTER_HIGH, (uint16_t)(cluster >> 16));
-    write16(created->raw, ENTRY_CLUSTER_LOW, (uint16_t)cluster);
+    created->raw[ENTRY_CASE] = 0;
     created->first_entry_offset = (uint64_t)start;
     created->entry_offset = (uint64_t)start + (uint64_t)long_entries * ENTRY_SIZE;
     int index = 0;
@@ -553,16 +661,29 @@ static int write_entries(fat_node_t *directory, const char *name, const uint8_t 
     return node_transfer(directory, created->entry_offset, created->raw, ENTRY_SIZE, 1) == ENTRY_SIZE ? 0 : VFS_ERROR_IO;
 }
 
-static int fat_create(vnode_t *dir, const char *name, uint32_t mode, vnode_t **out) {
-    fat_node_t *directory = dir->private;
+static int remove_entries(fat_node_t *directory, uint64_t first_entry_offset, uint64_t entry_offset) {
+    uint8_t marker = ENTRY_FREE;
+    for (uint64_t offset = first_entry_offset; offset <= entry_offset; offset += ENTRY_SIZE)
+        if (node_transfer(directory, offset, &marker, 1, 1) != 1) return VFS_ERROR_IO;
+    return 0;
+}
+
+static void entry_set_cluster(uint8_t *raw, uint32_t cluster) {
+    write16(raw, ENTRY_CLUSTER_HIGH, (uint16_t)(cluster >> 16));
+    write16(raw, ENTRY_CLUSTER_LOW, (uint16_t)cluster);
+}
+
+/* The ".." entry of a directory names its parent's first cluster, 0 for the root. */
+static uint32_t parent_reference(const fat_node_t *directory) { return directory->parent ? directory->first_cluster : 0; }
+
+static int create_locked(fat_node_t *directory, const char *name, uint32_t type, fat_node_t **out) {
     fat_filesystem_t *filesystem = directory->filesystem;
-    uint32_t type = mode & VFS_TYPE_MASK;
-    if (type != VFS_TYPE_REG && type != VFS_TYPE_DIR) return VFS_ERROR_NOT_SUPPORTED;
+    int result = change_begin(filesystem);
+    if (result < 0) return result;
     directory_entry_t entry;
     if (find_entry(directory, name, &entry) == 0) return VFS_ERROR_EXISTS;
     uint8_t alias[SHORT_NAME_LENGTH];
-    int result = make_alias(directory, name, alias);
-    if (result < 0) return result;
+    if ((result = make_alias(directory, name, alias)) < 0) return result;
     uint32_t cluster = 0;
     if (type == VFS_TYPE_DIR) {
         int64_t allocated = allocate_cluster(filesystem, 0);
@@ -571,27 +692,26 @@ static int fat_create(vnode_t *dir, const char *name, uint32_t mode, vnode_t **o
         uint8_t *dots = kmalloc(filesystem->sector_size);
         if (!dots) return VFS_ERROR_NO_MEMORY;
         zero_bytes(dots, filesystem->sector_size);
-        uint32_t parent_cluster = directory->parent ? directory->first_cluster : 0;
         for (int index = 0; index < 2; index++) {
             uint8_t *raw = dots + index * ENTRY_SIZE;
             for (int character = 0; character < SHORT_NAME_LENGTH; character++) raw[character] = ' ';
             raw[0] = '.';
             if (index) raw[1] = '.';
             raw[ENTRY_ATTRIBUTES] = ATTRIBUTE_DIRECTORY;
-            uint32_t target = index ? parent_cluster : cluster;
-            write16(raw, ENTRY_CLUSTER_HIGH, (uint16_t)(target >> 16));
-            write16(raw, ENTRY_CLUSTER_LOW, (uint16_t)target);
+            entry_set_cluster(raw, index ? parent_reference(directory) : cluster);
         }
         result = block_write(filesystem->device, cluster_sector(filesystem, cluster), 1, dots);
         kfree(dots);
         if (result < 0) return VFS_ERROR_IO;
     }
-    result = write_entries(directory, name, alias, type == VFS_TYPE_DIR ? ATTRIBUTE_DIRECTORY : ATTRIBUTE_ARCHIVE,
-                           cluster, &entry);
+    uint8_t template[ENTRY_SIZE] = {0};
+    template[ENTRY_ATTRIBUTES] = type == VFS_TYPE_DIR ? ATTRIBUTE_DIRECTORY : ATTRIBUTE_ARCHIVE;
+    entry_set_cluster(template, cluster);
+    result = write_entries(directory, name, alias, template, &entry);
     if (result < 0) { free_chain(filesystem, cluster); return result; }
     vnode_t *created = node_for_entry(directory, &entry);
     if (!created) return VFS_ERROR_NO_MEMORY;
-    if (out) *out = created;
+    *out = created->private;
     return 0;
 }
 
@@ -612,34 +732,260 @@ static int directory_empty(fat_node_t *directory) {
     return result < 0 ? result : empty;
 }
 
-static int fat_unlink(vnode_t *dir, const char *name, int remove_directory) {
-    fat_node_t *directory = dir->private;
-    vnode_t *child_vnode;
-    int result = fat_lookup(dir, name, &child_vnode);
+/* Checks that target may be replaced by (or removed for) a node of type source_type. */
+static int replace_allowed(fat_node_t *target, uint16_t source_type) {
+    if (source_type == VFS_TYPE_DIR && target->vnode.type != VFS_TYPE_DIR) return VFS_ERROR_NOT_DIRECTORY;
+    if (source_type != VFS_TYPE_DIR && target->vnode.type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
+    if (target->vnode.type != VFS_TYPE_DIR) return 0;
+    int empty = directory_empty(target);
+    return empty < 0 ? empty : (empty ? 0 : VFS_ERROR_NOT_EMPTY);
+}
+
+static int unlink_locked(fat_node_t *directory, const char *name, int remove_directory) {
+    int result = change_begin(directory->filesystem);
     if (result < 0) return result;
+    fat_node_t *child;
+    if ((result = lookup_locked(directory, name, &child)) < 0) return result;
+    if ((result = replace_allowed(child, remove_directory ? VFS_TYPE_DIR : VFS_TYPE_REG)) < 0) return result;
+    if ((result = remove_entries(directory, child->first_entry_offset, child->entry_offset)) < 0) return result;
+    return node_delete(child);
+}
+
+static int is_dot_name(const char *name) { return name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2])); }
+
+/* An existing target is switched by rewriting its short entry in one sector write, so the new name never disappears. */
+static int rename_locked(fat_node_t *old_directory, const char *old_name, fat_node_t *new_directory, const char *new_name) {
+    if (is_dot_name(old_name) || is_dot_name(new_name)) return VFS_ERROR_INVALID;
+    int result = change_begin(old_directory->filesystem);
+    if (result < 0) return result;
+    directory_entry_t source, target;
+    if ((result = find_entry(old_directory, old_name, &source)) < 0) return result;
+    vnode_t *child_vnode = node_for_entry(old_directory, &source);
+    if (!child_vnode) return VFS_ERROR_NO_MEMORY;
     fat_node_t *child = child_vnode->private;
-    if (remove_directory && child_vnode->type != VFS_TYPE_DIR) return VFS_ERROR_NOT_DIRECTORY;
-    if (!remove_directory && child_vnode->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
-    if (remove_directory) {
-        int empty = directory_empty(child);
-        if (empty < 0) return empty;
-        if (!empty) return VFS_ERROR_NOT_EMPTY;
+    for (fat_node_t *ancestor = new_directory; ancestor; ancestor = ancestor->parent)
+        if (ancestor == child) return VFS_ERROR_INVALID;
+    fat_node_t *replaced = NULL;
+    result = find_entry(new_directory, new_name, &target);
+    if (result < 0 && result != VFS_ERROR_NOT_FOUND) return result;
+    if (result == 0) {
+        vnode_t *target_vnode = node_for_entry(new_directory, &target);
+        if (!target_vnode) return VFS_ERROR_NO_MEMORY;
+        replaced = target_vnode->private;
+        if (replaced == child) replaced = NULL;
+        else if ((result = replace_allowed(replaced, child->vnode.type)) < 0) return result;
     }
-    uint8_t marker = ENTRY_FREE;
-    for (uint64_t offset = child->first_entry_offset; offset <= child->entry_offset; offset += ENTRY_SIZE)
-        if (node_transfer(directory, offset, &marker, 1, 1) != 1) return VFS_ERROR_IO;
-    free_chain(directory->filesystem, child->first_cluster);
-    child->deleted = 1;
-    child_vnode->link_count = 0;
+    uint8_t short_entry[ENTRY_SIZE];
+    copy_bytes(short_entry, source.raw, ENTRY_SIZE);
+    entry_set_cluster(short_entry, child->first_cluster);
+    write32(short_entry, ENTRY_FILE_SIZE, child->vnode.type == VFS_TYPE_DIR ? 0 : (uint32_t)child->vnode.size);
+    directory_entry_t created;
+    if (replaced) {
+        copy_bytes(short_entry, target.raw, SHORT_NAME_LENGTH);
+        short_entry[ENTRY_CASE] = target.raw[ENTRY_CASE];
+        if (node_transfer(new_directory, target.entry_offset, short_entry, ENTRY_SIZE, 1) != ENTRY_SIZE) return VFS_ERROR_IO;
+        created = target;
+    } else {
+        uint8_t alias[SHORT_NAME_LENGTH];
+        if ((result = make_alias(new_directory, new_name, alias)) < 0) return result;
+        if ((result = write_entries(new_directory, new_name, alias, short_entry, &created)) < 0) return result;
+    }
+    if ((result = remove_entries(old_directory, source.first_entry_offset, source.entry_offset)) < 0) return result;
+    if (child->vnode.type == VFS_TYPE_DIR && old_directory != new_directory) {
+        uint8_t dot_dot[ENTRY_SIZE];
+        if (node_transfer(child, ENTRY_SIZE, dot_dot, ENTRY_SIZE, 0) != ENTRY_SIZE) return VFS_ERROR_IO;
+        entry_set_cluster(dot_dot, parent_reference(new_directory));
+        if (node_transfer(child, ENTRY_SIZE, dot_dot, ENTRY_SIZE, 1) != ENTRY_SIZE) return VFS_ERROR_IO;
+    }
+    if (replaced) node_cache_remove(replaced);
+    node_cache_remove(child);
+    child->parent = new_directory;
+    child->entry_offset = created.entry_offset;
+    child->first_entry_offset = created.first_entry_offset;
+    node_cache_insert(child);
+    if (!replaced) return 0;
+    replaced->deleted = 1;
+    replaced->vnode.link_count = 0;
+    return replaced->open_count ? 0 : node_release(replaced);
+}
+
+/* ── Vnode operations (each holds the volume lock) ───────────────────── */
+
+static int fat_open(vnode_t *vn, int flags) {
+    (void)flags;
+    fat_node_t *node = vn->private;
+    sleep_lock_acquire(&node->filesystem->lock);
+    node->open_count++;
+    sleep_lock_release(&node->filesystem->lock);
     return 0;
 }
 
+static void fat_close(vnode_t *vn) {
+    fat_node_t *node = vn->private;
+    fat_filesystem_t *filesystem = node->filesystem;
+    sleep_lock_acquire(&filesystem->lock);
+    if (node->open_count) node->open_count--;
+    if (!node->open_count && node->deleted) node_release(node);
+    sleep_lock_release(&filesystem->lock);
+}
+
+static int fat_lookup(vnode_t *dir, const char *name, vnode_t **out) {
+    fat_node_t *directory = dir->private, *child = NULL;
+    sleep_lock_acquire(&directory->filesystem->lock);
+    int result = lookup_locked(directory, name, &child);
+    sleep_lock_release(&directory->filesystem->lock);
+    if (result == 0) *out = &child->vnode;
+    return result;
+}
+
+static int fat_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *out) {
+    fat_node_t *directory = dir->private;
+    directory_scan_t *scan = kmalloc(sizeof(directory_scan_t));
+    directory_entry_t *entry = kmalloc(sizeof(directory_entry_t));
+    if (!scan || !entry) { kfree(scan); kfree(entry); return VFS_ERROR_NO_MEMORY; }
+    scan->offset = *cursor;
+    scan->long_valid = 0;
+    sleep_lock_acquire(&directory->filesystem->lock);
+    int result = directory_next(directory, scan, entry);
+    sleep_lock_release(&directory->filesystem->lock);
+    if (result == 1) {
+        *cursor = scan->offset;
+        out->inode_number = entry->entry_offset + 1;
+        out->type = (entry->raw[ENTRY_ATTRIBUTES] & ATTRIBUTE_DIRECTORY) ? VFS_TYPE_DIR : VFS_TYPE_REG;
+        int index = 0;
+        while (entry->name[index]) { out->name[index] = entry->name[index]; index++; }
+        out->name[index] = '\0';
+    }
+    kfree(scan);
+    kfree(entry);
+    return result;
+}
+
+static int64_t fat_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
+    fat_node_t *node = vn->private;
+    uint8_t *bounce = kmalloc(TRANSFER_CHUNK_BYTES);
+    if (!bounce) return VFS_ERROR_NO_MEMORY;
+    uint64_t done = 0;
+    int64_t result = 0;
+    while (done < length) {
+        uint64_t chunk = length - done < TRANSFER_CHUNK_BYTES ? length - done : TRANSFER_CHUNK_BYTES;
+        sleep_lock_acquire(&node->filesystem->lock);
+        uint64_t position = offset + done;
+        if (position >= vn->size) result = 0;
+        else result = node_transfer(node, position, bounce, chunk < vn->size - position ? chunk : vn->size - position, 0);
+        sleep_lock_release(&node->filesystem->lock);
+        if (result <= 0) break;
+        copy_bytes((uint8_t *)buffer + done, bounce, (uint64_t)result);
+        done += (uint64_t)result;
+        if ((uint64_t)result < chunk) break;
+    }
+    kfree(bounce);
+    return done ? (int64_t)done : result;
+}
+
+static int64_t fat_write(vnode_t *vn, const void *buffer, uint64_t offset, uint64_t length) {
+    fat_node_t *node = vn->private;
+    if (offset + length > UINT32_MAX) return VFS_ERROR_NO_SPACE;
+    uint8_t *bounce = kmalloc(TRANSFER_CHUNK_BYTES);
+    if (!bounce) return VFS_ERROR_NO_MEMORY;
+    uint64_t done = 0;
+    int64_t result = 0;
+    while (done < length) {
+        uint64_t chunk = length - done < TRANSFER_CHUNK_BYTES ? length - done : TRANSFER_CHUNK_BYTES;
+        copy_bytes(bounce, (const uint8_t *)buffer + done, chunk);
+        sleep_lock_acquire(&node->filesystem->lock);
+        result = write_locked(node, bounce, offset + done, chunk);
+        sleep_lock_release(&node->filesystem->lock);
+        if (result <= 0) break;
+        done += (uint64_t)result;
+        if ((uint64_t)result < chunk) break;
+    }
+    kfree(bounce);
+    return done ? (int64_t)done : result;
+}
+
+static int fat_truncate(vnode_t *vn, uint64_t size) {
+    fat_node_t *node = vn->private;
+    if (size > UINT32_MAX) return VFS_ERROR_NO_SPACE;
+    sleep_lock_acquire(&node->filesystem->lock);
+    int result = truncate_locked(node, size);
+    sleep_lock_release(&node->filesystem->lock);
+    return result;
+}
+
+static int fat_create(vnode_t *dir, const char *name, uint32_t mode, vnode_t **out) {
+    fat_node_t *directory = dir->private, *created = NULL;
+    uint32_t type = mode & VFS_TYPE_MASK;
+    if (type != VFS_TYPE_REG && type != VFS_TYPE_DIR) return VFS_ERROR_NOT_SUPPORTED;
+    sleep_lock_acquire(&directory->filesystem->lock);
+    int result = create_locked(directory, name, type, &created);
+    sleep_lock_release(&directory->filesystem->lock);
+    if (result == 0 && out) *out = &created->vnode;
+    return result;
+}
+
+static int fat_unlink(vnode_t *dir, const char *name, int remove_directory) {
+    fat_node_t *directory = dir->private;
+    sleep_lock_acquire(&directory->filesystem->lock);
+    int result = unlink_locked(directory, name, remove_directory);
+    sleep_lock_release(&directory->filesystem->lock);
+    return result;
+}
+
+static int fat_rename(vnode_t *old_dir, const char *old_name, vnode_t *new_dir, const char *new_name) {
+    fat_node_t *old_directory = old_dir->private, *new_directory = new_dir->private;
+    if (old_directory->filesystem != new_directory->filesystem) return VFS_ERROR_CROSS_DEVICE;
+    sleep_lock_acquire(&old_directory->filesystem->lock);
+    int result = rename_locked(old_directory, old_name, new_directory, new_name);
+    sleep_lock_release(&old_directory->filesystem->lock);
+    return result;
+}
+
+static int fat_sync(vnode_t *vn) {
+    fat_filesystem_t *filesystem = ((fat_node_t *)vn->private)->filesystem;
+    sleep_lock_acquire(&filesystem->lock);
+    int result = volume_sync(filesystem);
+    sleep_lock_release(&filesystem->lock);
+    return result;
+}
+
 static vnode_ops_t fat_ops = {
-    .read = fat_read, .write = fat_write, .lookup = fat_lookup, .readdir = fat_readdir, .read_page = page_cache_read_page,
-    .create = fat_create, .unlink = fat_unlink, .truncate = fat_truncate,
+    .open = fat_open, .close = fat_close, .read = fat_read, .write = fat_write, .lookup = fat_lookup,
+    .readdir = fat_readdir, .create = fat_create, .unlink = fat_unlink, .rename = fat_rename, .truncate = fat_truncate,
+    .sync = fat_sync, .read_page = page_cache_read_page,
 };
 
 /* ── Mount ───────────────────────────────────────────────────────────── */
+
+static void fsinfo_load(fat_filesystem_t *filesystem, uint32_t sector_number) {
+    filesystem->free_count = FREE_COUNT_UNKNOWN;
+    if (!sector_number || sector_number >= filesystem->reserved_sectors) return;
+    uint8_t *sector = kmalloc(filesystem->sector_size);
+    if (!sector) return;
+    if (block_read(filesystem->device, sector_number, 1, sector) == 0 && read32(sector, FSINFO_LEAD) == FSINFO_LEAD_SIGNATURE &&
+        read32(sector, FSINFO_STRUCT) == FSINFO_STRUCT_SIGNATURE && read32(sector, FSINFO_TRAIL) == FSINFO_TRAIL_SIGNATURE) {
+        filesystem->fsinfo_sector = sector_number;
+        uint32_t free_count = read32(sector, FSINFO_FREE_COUNT), next_free = read32(sector, FSINFO_NEXT_FREE);
+        if (free_count <= filesystem->cluster_count) filesystem->free_count = free_count;
+        if (cluster_valid(filesystem, next_free)) filesystem->free_search_start = next_free - FIRST_DATA_CLUSTER;
+    }
+    kfree(sector);
+}
+
+/* Validates the BPB against the specification; returns NULL or a reason to reject the volume. */
+static const char *geometry_check(fat_filesystem_t *filesystem, uint32_t total_sectors) {
+    uint32_t sectors_per_cluster = filesystem->sectors_per_cluster;
+    if (sectors_per_cluster & (sectors_per_cluster - 1)) return ": sectors per cluster not a power of two, rejected\n";
+    if (!filesystem->fat_sectors) return ": FAT size is zero, rejected\n";
+    if (total_sectors > filesystem->device->sector_count) return ": volume larger than the device, rejected\n";
+    if (filesystem->first_data_sector >= total_sectors) return ": no data region, rejected\n";
+    if (filesystem->cluster_count < FAT12_CLUSTER_LIMIT) return ": FAT12 is not supported, rejected\n";
+    if (filesystem->cluster_count > FAT32_CLUSTER_LIMIT - FIRST_DATA_CLUSTER) return ": too many clusters, rejected\n";
+    uint64_t entries = (uint64_t)filesystem->fat_sectors * filesystem->sector_size / (filesystem->is_fat32 ? 4 : 2);
+    if (entries < (uint64_t)filesystem->cluster_count + FIRST_DATA_CLUSTER) return ": FAT too small for the cluster count, rejected\n";
+    if (filesystem->is_fat32 && !cluster_valid(filesystem, filesystem->root_cluster)) return ": bad root cluster, rejected\n";
+    return NULL;
+}
 
 vnode_t *fat_mount(block_device_t *device) {
     if (device->sector_size < ENTRY_SIZE * 16) return NULL;
@@ -656,6 +1002,8 @@ vnode_t *fat_mount(block_device_t *device) {
     if (!filesystem || !root) { kfree(boot); kfree(filesystem); kfree(root); return NULL; }
     *filesystem = (fat_filesystem_t){0};
     filesystem->device              = device;
+    filesystem->lock                = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
+    filesystem->buffered_sector     = NO_BUFFERED_SECTOR;
     filesystem->sector_size         = device->sector_size;
     filesystem->sectors_per_cluster = boot[BPB_SECTORS_PER_CLUSTER];
     filesystem->cluster_bytes       = filesystem->sectors_per_cluster * filesystem->sector_size;
@@ -664,23 +1012,32 @@ vnode_t *fat_mount(block_device_t *device) {
     filesystem->fat_sectors         = read16(boot, BPB_FAT_SIZE_16) ? read16(boot, BPB_FAT_SIZE_16) : read32(boot, BPB_FAT_SIZE_32);
     uint32_t total_sectors          = read16(boot, BPB_TOTAL_SECTORS_16) ? read16(boot, BPB_TOTAL_SECTORS_16)
                                                                          : read32(boot, BPB_TOTAL_SECTORS_32);
-    filesystem->root_directory_sector  = filesystem->reserved_sectors + filesystem->fat_count * filesystem->fat_sectors;
+    uint64_t root_directory_sector  = filesystem->reserved_sectors + (uint64_t)filesystem->fat_count * filesystem->fat_sectors;
+    filesystem->root_directory_sector  = root_directory_sector > UINT32_MAX ? UINT32_MAX : (uint32_t)root_directory_sector;
     filesystem->root_directory_sectors = (read16(boot, BPB_ROOT_ENTRIES) * ENTRY_SIZE + filesystem->sector_size - 1) /
                                          filesystem->sector_size;
-    filesystem->first_data_sector      = filesystem->root_directory_sector + filesystem->root_directory_sectors;
+    uint64_t first_data_sector         = root_directory_sector + filesystem->root_directory_sectors;
+    filesystem->first_data_sector      = first_data_sector > UINT32_MAX ? UINT32_MAX : (uint32_t)first_data_sector;
     filesystem->cluster_count = total_sectors > filesystem->first_data_sector
         ? (total_sectors - filesystem->first_data_sector) / filesystem->sectors_per_cluster : 0;
     filesystem->is_fat32     = filesystem->cluster_count >= FAT16_CLUSTER_LIMIT;
     filesystem->root_cluster = filesystem->is_fat32 ? read32(boot, BPB_ROOT_CLUSTER) : 0;
     filesystem->sector_buffer = kmalloc(filesystem->sector_size);
+    uint32_t fsinfo_sector = filesystem->is_fat32 ? read16(boot, BPB_FSINFO_SECTOR) : 0;
     kfree(boot);
-    if (filesystem->cluster_count < FAT12_CLUSTER_LIMIT || !filesystem->sector_buffer ||
-        (filesystem->is_fat32 && !cluster_valid(filesystem, filesystem->root_cluster))) {
+    const char *problem = geometry_check(filesystem, total_sectors);
+    uint32_t volume_state = 0;
+    if (!problem && (!filesystem->sector_buffer || fat_get(filesystem, VOLUME_STATE_CLUSTER, &volume_state) < 0))
+        problem = ": unreadable FAT, rejected\n";
+    if (problem) {
+        volume_log(filesystem, problem);
         kfree(filesystem->sector_buffer);
         kfree(filesystem);
         kfree(root);
         return NULL;
     }
+    fsinfo_load(filesystem, fsinfo_sector);
+    filesystem->dirty_on_disk = !(volume_state & (filesystem->is_fat32 ? FAT32_CLEAN_BIT : FAT16_CLEAN_BIT));
     *root = (fat_node_t){0};
     root->vnode = (vnode_t){ .type = VFS_TYPE_DIR, .permissions = 0755, .link_count = 1, .inode_number = 1,
                              .ops = &fat_ops, .private = root };
@@ -689,5 +1046,6 @@ vnode_t *fat_mount(block_device_t *device) {
     serial_puts(filesystem->is_fat32 ? "[FAT] FAT32 volume on " : "[FAT] FAT16 volume on ");
     serial_puts(device->name);
     serial_puts("\n");
+    if (filesystem->dirty_on_disk) volume_log(filesystem, ": volume was not cleanly unmounted, run fsck.fat\n");
     return &root->vnode;
 }

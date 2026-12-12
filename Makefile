@@ -76,6 +76,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             hal/storage/nvme.c \
             hal/storage/virtio_block.c \
             kernel/block/block.c \
+            kernel/block/partition.c \
+            kernel/lib/crc32.c \
             kernel/mm/dma.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
@@ -86,6 +88,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/sched/kernel_lock.c \
             kernel/linux/elf_loader.c \
             kernel/linux/fd.c \
+            kernel/linux/file_lock.c \
             kernel/linux/pipe.c \
             kernel/linux/syscall.c \
             kernel/linux/address_space.c \
@@ -113,8 +116,11 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/vfs/devfs.c \
             kernel/vfs/procfs.c \
             kernel/vfs/disk_mount.c \
+            kernel/vfs/block_device_files.c \
             kernel/vfs/ext2.c \
             kernel/vfs/fat.c \
+            kernel/vfs/exfat.c \
+            kernel/vfs/ntfs.c \
             kernel/vfs/page_cache.c \
             kernel/clipboard/clipboard.c \
             kernel/ipc/ipc_bridge.c \

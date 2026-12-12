@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -110,6 +111,19 @@ static void exercise_processes(void) {
           result == &thread, "pthread_create + join");
 }
 
+static int set_lock(int file, int command, short type, off_t start, off_t length) {
+    struct flock lock = { .l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = length };
+    return fcntl(file, command, &lock);
+}
+
+/* The locks are left for close to drop, so close must free every lock record. */
+static void exercise_locks(void) {
+    int file = open(self_path, O_RDONLY | O_CLOEXEC);
+    check(file >= 0 && set_lock(file, F_SETLK, F_RDLCK, 0, 100) == 0 && set_lock(file, F_SETLK, F_UNLCK, 40, 20) == 0 &&
+          set_lock(file, F_OFD_SETLK, F_RDLCK, 200, 0) == 0 && flock(file, LOCK_SH) == 0 && close(file) == 0,
+          "POSIX, OFD and flock locks + close");
+}
+
 static void exercise_descriptors(void) {
     char message[MESSAGE_BYTES] = "leak", reply[MESSAGE_BYTES];
     int ends[2];
@@ -175,6 +189,7 @@ static void exercise_drm(int card) {
 static void exercise(int card) {
     exercise_processes();
     exercise_descriptors();
+    exercise_locks();
     exercise_mappings();
     if (card >= 0) exercise_drm(card);
 }

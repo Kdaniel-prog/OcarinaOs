@@ -11,8 +11,10 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
@@ -28,6 +30,13 @@
 #define SLEEP_MINIMUM      40000000L
 #define TIMER_NANOSECONDS  20000000L
 #define EVENT_COUNTER_VALUE 3
+#define LOCK_CYCLES         200
+#define LOCK_HOLD_NANOSECONDS    100000000L
+#define LOCK_WAIT_MINIMUM        50000000L
+#define SIGNAL_DELAY_NANOSECONDS 100000000L
+#define DEADLOCK_CHILD_LOCKED    1
+#define DEADLOCK_CHILD_DETECTED  2
+#define LOCK_DETAIL_LENGTH       128
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -277,6 +286,223 @@ static void test_time(void) {
     report("TIME", elapsed >= SLEEP_MINIMUM && wall.tv_sec > 1700000000L, "sleep or wall clock");
 }
 
+/* ── File locks: POSIX record locks, OFD locks and flock across fork ──── */
+
+static void sleep_nanoseconds(long nanoseconds) {
+    struct timespec pause = { 0, nanoseconds };
+    while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+}
+
+static long nanoseconds_since(const struct timespec *start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - start->tv_sec) * 1000000000L + (now.tv_nsec - start->tv_nsec);
+}
+
+static int set_lock(int fd, int command, short type, off_t start, off_t length) {
+    struct flock lock = { .l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = length };
+    return fcntl(fd, command, &lock);
+}
+
+static int child_exit_code(pid_t child) {
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
+
+/* F_GETLK from a forked child, so the caller's own POSIX locks count as another process's. */
+static struct flock probe_from_child(const char *path, int command, short type, off_t start, off_t length) {
+    struct flock result = { .l_type = -1 };
+    int channel[2];
+    if (pipe(channel) != 0) return result;
+    pid_t child = fork();
+    if (child == 0) {
+        int own = open(path, O_RDWR);
+        struct flock lock = { .l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = length };
+        if (own < 0 || fcntl(own, command, &lock) != 0) lock.l_type = -1;
+        _exit(write(channel[1], &lock, sizeof(lock)) == sizeof(lock) ? 0 : 1);
+    }
+    close(channel[1]);
+    if (child < 0 || read(channel[0], &result, sizeof(result)) != sizeof(result)) result.l_type = -1;
+    close(channel[0]);
+    child_exit_code(child);
+    return result;
+}
+
+static int flock_from_child(const char *path) {
+    pid_t child = fork();
+    if (child == 0) {
+        int own = open(path, O_RDWR);
+        _exit(own >= 0 && flock(own, LOCK_EX | LOCK_NB) == 0 ? 0 : 1);
+    }
+    return child_exit_code(child);
+}
+
+static const char *check_lock_visibility(const char *path, int fd) {
+    if (set_lock(fd, F_SETLK, F_WRLCK, 0, 100) != 0 || set_lock(fd, F_SETLK, F_UNLCK, 40, 20) != 0) return "F_SETLK";
+    int description = open(path, O_RDWR);
+    if (description < 0 || set_lock(description, F_OFD_SETLK, F_RDLCK, 1000, 0) != 0) return "F_OFD_SETLK";
+    struct flock head = probe_from_child(path, F_GETLK, F_WRLCK, 0, 1);
+    struct flock hole = probe_from_child(path, F_GETLK, F_WRLCK, 50, 1);
+    struct flock tail = probe_from_child(path, F_OFD_GETLK, F_RDLCK, 70, 1);
+    struct flock shared = probe_from_child(path, F_GETLK, F_WRLCK, 5000, 1);
+    close(description);
+    struct flock after_close = probe_from_child(path, F_GETLK, F_WRLCK, 0, 0);
+    if (head.l_type != F_WRLCK || head.l_pid != getpid() || head.l_start != 0 || head.l_len != 40)
+        return "F_GETLK in the child did not report the parent's lock and pid";
+    if (hole.l_type != F_UNLCK || tail.l_type != F_WRLCK || tail.l_start != 60 || tail.l_len != 40)
+        return "unlocking the middle of a range did not split it";
+    if (shared.l_type != F_RDLCK || shared.l_pid != -1 || shared.l_start != 1000 || shared.l_len != 0)
+        return "OFD lock not reported with l_pid -1";
+    return after_close.l_type == F_UNLCK ? NULL : "close of another descriptor did not drop the POSIX locks";
+}
+
+static const char *check_wait_for_exit(const char *path) {
+    int ready[2];
+    if (pipe(ready) != 0) return "pipe";
+    pid_t child = fork();
+    if (child == 0) {
+        int own = open(path, O_RDWR);
+        char locked = own >= 0 && set_lock(own, F_SETLK, F_WRLCK, 0, 0) == 0;
+        if (write(ready[1], &locked, 1) != 1) _exit(1);
+        sleep_nanoseconds(LOCK_HOLD_NANOSECONDS);
+        _exit(0);
+    }
+    close(ready[1]);
+    char locked = 0;
+    int synchronized = read(ready[0], &locked, 1) == 1 && locked;
+    close(ready[0]);
+    int fd = open(path, O_RDWR);
+    int refused = set_lock(fd, F_SETLK, F_WRLCK, 0, 1) == -1 && errno == EAGAIN;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int waited = set_lock(fd, F_SETLKW, F_WRLCK, 0, 1) == 0 && nanoseconds_since(&start) >= LOCK_WAIT_MINIMUM;
+    child_exit_code(child);
+    close(fd);
+    return !synchronized ? "child could not lock" : !refused ? "F_SETLK did not return EAGAIN"
+         : !waited ? "F_SETLKW did not wait for the holder to exit" : NULL;
+}
+
+static const char *check_flock(const char *path, int fd) {
+    if (flock(fd, LOCK_SH) != 0 || flock(fd, LOCK_EX) != 0) return "flock shared to exclusive";
+    pid_t child = fork();
+    if (child == 0) {
+        int own = open(path, O_RDWR);
+        int exclusive_refused = flock(own, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK;
+        int shared_refused = flock(own, LOCK_SH | LOCK_NB) == -1 && errno == EWOULDBLOCK;
+        int independent = set_lock(own, F_SETLK, F_WRLCK, 0, 0) == 0;
+        int inherited = flock(fd, LOCK_EX | LOCK_NB) == 0;
+        _exit(!exclusive_refused ? 1 : !shared_refused ? 2 : !independent ? 3 : !inherited ? 4 : 0);
+    }
+    int code = child_exit_code(child);
+    int unlocked = flock(fd, LOCK_UN) == 0;
+    switch (code) {
+    case 0:  return unlocked ? NULL : "LOCK_UN";
+    case 1:  return "flock(LOCK_EX | LOCK_NB) did not return EWOULDBLOCK";
+    case 2:  return "flock(LOCK_SH | LOCK_NB) did not return EWOULDBLOCK";
+    case 3:  return "a flock lock blocked a POSIX lock";
+    case 4:  return "an inherited descriptor did not share the flock lock";
+    default: return "flock child";
+    }
+}
+
+/* Both processes hold one byte and wait for the other's: exactly one of them must get EDEADLK. */
+static const char *check_deadlock(const char *path, int fd) {
+    int ready[2], go[2];
+    if (pipe(ready) != 0) return "pipe";
+    if (pipe(go) != 0) { close(ready[0]); close(ready[1]); return "pipe"; }
+    if (set_lock(fd, F_SETLK, F_WRLCK, 0, 1) != 0) return "lock A";
+    pid_t child = fork();
+    if (child == 0) {
+        int own = open(path, O_RDWR);
+        char byte = own >= 0 && set_lock(own, F_SETLK, F_WRLCK, 1, 1) == 0 ? 'B' : '!';
+        if (write(ready[1], &byte, 1) != 1 || read(go[0], &byte, 1) != 1) _exit(3);
+        if (set_lock(own, F_SETLKW, F_WRLCK, 0, 1) == 0) _exit(DEADLOCK_CHILD_LOCKED);
+        _exit(errno == EDEADLK ? DEADLOCK_CHILD_DETECTED : 3);
+    }
+    char byte = 0;
+    int synchronized = read(ready[0], &byte, 1) == 1 && byte == 'B' && write(go[1], &byte, 1) == 1;
+    close(ready[0]); close(ready[1]); close(go[0]); close(go[1]);
+    int parent_locked = 0, parent_detected = 0;
+    if (synchronized) {
+        parent_locked = set_lock(fd, F_SETLKW, F_WRLCK, 1, 1) == 0;
+        parent_detected = !parent_locked && errno == EDEADLK;
+        if (parent_detected) set_lock(fd, F_SETLK, F_UNLCK, 0, 1);
+    }
+    int code = child_exit_code(child);
+    set_lock(fd, F_SETLK, F_UNLCK, 0, 0);
+    if (!synchronized) return "child could not lock B";
+    return (parent_detected && code == DEADLOCK_CHILD_LOCKED) || (parent_locked && code == DEADLOCK_CHILD_DETECTED)
+         ? NULL : "AB/BA lock order did not return EDEADLK";
+}
+
+static void interrupt_handler(int signal) { (void)signal; }
+
+static const char *check_interrupt(const char *path, int fd) {
+    int ready[2];
+    if (pipe(ready) != 0) return "pipe";
+    if (set_lock(fd, F_SETLK, F_WRLCK, 0, 1) != 0) return "lock";
+    pid_t child = fork();
+    if (child == 0) {
+        struct sigaction action = { .sa_handler = interrupt_handler };
+        sigaction(SIGUSR2, &action, NULL);
+        int own = open(path, O_RDWR);
+        char byte = 'R';
+        if (own < 0 || write(ready[1], &byte, 1) != 1) _exit(3);
+        if (set_lock(own, F_SETLKW, F_WRLCK, 0, 1) == 0) _exit(1);
+        _exit(errno == EINTR ? 0 : 2);
+    }
+    char byte = 0;
+    int synchronized = read(ready[0], &byte, 1) == 1;
+    close(ready[0]); close(ready[1]);
+    sleep_nanoseconds(SIGNAL_DELAY_NANOSECONDS);
+    kill(child, SIGUSR2);
+    sleep_nanoseconds(SIGNAL_DELAY_NANOSECONDS);
+    set_lock(fd, F_SETLK, F_UNLCK, 0, 1);
+    int code = child_exit_code(child);
+    return !synchronized ? "child" : code == 0 ? NULL : "a signal did not interrupt F_SETLKW with EINTR";
+}
+
+static const char *check_lock_cycles(const char *path, int fd) {
+    for (int cycle = 0; cycle < LOCK_CYCLES; cycle++) {
+        int description = open(path, O_RDWR);
+        int cycled = description >= 0 && set_lock(fd, F_SETLK, F_WRLCK, cycle, 10) == 0 &&
+                     set_lock(fd, F_SETLK, F_RDLCK, cycle + 2, 3) == 0 &&
+                     set_lock(description, F_OFD_SETLK, F_RDLCK, 1000 + cycle, 1) == 0 &&
+                     flock(description, LOCK_EX) == 0 && set_lock(fd, F_SETLK, F_UNLCK, 0, 0) == 0;
+        if (description >= 0) close(description);
+        if (!cycled) return "lock/unlock cycle";
+    }
+    struct flock left = probe_from_child(path, F_GETLK, F_WRLCK, 0, 0);
+    if (left.l_type != F_UNLCK) return "a record lock survived unlock and close";
+    return flock_from_child(path) == 0 ? NULL : "a flock lock survived the last close";
+}
+
+static void test_locks(void) {
+    static const struct { const char *name; const char *path; } files[] = {
+        { "ext4", "/mnt/sda/lock-test" }, { "FAT32", "/mnt/sdb/lock-test" }, { "ramfs", "/tmp/lock-test" },
+    };
+    static char detail[LOCK_DETAIL_LENGTH];
+    signal(SIGCHLD, SIG_DFL);
+    mkdir("/tmp", 0777);
+    const char *failure = NULL;
+    for (unsigned index = 0; index < sizeof(files) / sizeof(files[0]) && !failure; index++) {
+        const char *path = files[index].path;
+        int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        failure = fd < 0 ? "open" : NULL;
+        if (!failure) failure = check_lock_visibility(path, fd);
+        if (!failure) failure = check_wait_for_exit(path);
+        if (!failure) failure = check_flock(path, fd);
+        if (!failure) failure = check_deadlock(path, fd);
+        if (!failure) failure = check_interrupt(path, fd);
+        if (!failure) failure = check_lock_cycles(path, fd);
+        if (fd >= 0) close(fd);
+        unlink(path);
+        if (failure) snprintf(detail, sizeof(detail), "%s: %s", files[index].name, failure);
+    }
+    report("LOCKS", !failure, detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_threads();
@@ -286,5 +512,6 @@ int main(int argc, char **argv) {
     test_memory();
     test_copy_on_write();
     test_time();
+    test_locks();
     return 0;
 }

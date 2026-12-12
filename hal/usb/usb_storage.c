@@ -1,4 +1,4 @@
-/* hal/usb/usb_storage.c — USB mass storage: Bulk-Only Transport with SCSI READ(10)/WRITE(10), registered as a kernel/block disk. */
+/* hal/usb/usb_storage.c — USB mass storage: Bulk-Only Transport with SCSI READ(10)/WRITE(10)/SYNCHRONIZE CACHE(10), registered as a kernel/block disk. */
 #include "usb_storage.h"
 #include "block/block.h"
 #include "platform/serial.h"
@@ -17,6 +17,7 @@
 #define SCSI_READ_CAPACITY_10        0x25
 #define SCSI_READ_10                 0x28
 #define SCSI_WRITE_10                0x2A
+#define SCSI_SYNCHRONIZE_CACHE_10    0x35
 #define SCSI_COMMAND_LENGTH_6        6
 #define SCSI_COMMAND_LENGTH_10       10
 #define READ_CAPACITY_LENGTH         8
@@ -157,6 +158,15 @@ static int storage_write(block_device_t *block_device, uint64_t first_sector, ui
     return storage_transfer(block_device, first_sector, sector_count, buffer_physical_address, 1);
 }
 
+/* Writes the device's volatile cache to the medium; a device without a cache may reject it, which counts as done. */
+static int storage_flush(block_device_t *block_device) {
+    usb_storage_device_t *storage = block_device->driver_data;
+    if (!storage) return -1;
+    const uint8_t command[SCSI_COMMAND_LENGTH_10] = { SCSI_SYNCHRONIZE_CACHE_10 };
+    scsi_command(storage, command, sizeof(command), 0, 0, 0);
+    return 0;
+}
+
 /* Unregistering waits for the block request in flight, so nothing touches the device state after this. */
 static void storage_disconnect(void *driver_data) {
     usb_storage_device_t *storage = driver_data;
@@ -198,6 +208,7 @@ static void *storage_probe(usb_device_t *device, const usb_interface_t *interfac
         .maximum_sectors_per_transfer = STORAGE_MAXIMUM_SECTORS,
         .read = storage_read,
         .write = storage_write,
+        .flush = storage_flush,
         .driver_data = storage,
     };
     block_device_name_with_letter(description.name, "sd");

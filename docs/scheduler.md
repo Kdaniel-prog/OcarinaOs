@@ -138,6 +138,7 @@ boot line reports which case applies.
 ## Lock order
 Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
+   Then the filesystem **volume locks** and last the **block bounce-buffer lock** (all sleeping, thread context only).
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash).
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
@@ -167,8 +168,9 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
   and the merge (docs/linux-abi.md) is part of the Linux ABI track.
 - `timerfd`, `poll`, `epoll_wait`, `futex` timeouts still round to 10 ms ticks; only sleeps use the timer queues.
 - No periodic balancing between busy CPUs, no NUMA or SMT awareness, no `SCHED_FIFO`/`SCHED_RR`, no cgroups.
-- The shared filesystem and block buffers (`ext2_filesystem_t.block_buffer`, `fat_filesystem_t.sector_buffer`,
-  `block_bounce_buffer`) are safe only because storage drivers poll without sleeping, so the kernel lock is held for the
-  whole request. When S7 makes those drivers sleep on interrupts, they need per-mount and per-device sleeping locks.
+- Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
+  buffers have their own sleeping locks (`kernel/lib/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
+  for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
+  volume lock, never the other way round). The VFS name cache uses a spinlock.
 - Serial output from several CPUs can interleave (interrupt and exception paths print without the kernel lock).
 - Kernel threads that exit (`boot_flow`) are not reaped.

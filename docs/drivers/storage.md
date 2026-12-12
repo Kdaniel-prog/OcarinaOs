@@ -3,10 +3,11 @@
 Phase H3. Code: `kernel/block/`, `hal/storage/`. Status matrix: [../hardware.md](../hardware.md).
 
 ## Block device layer (`kernel/block/block.c`)
-Every disk driver fills a `block_device_t` (name, driver name, sector size, sector count, read/write callbacks,
+Every disk driver fills a `block_device_t` (name, driver name, sector size, sector count, read/write/flush callbacks,
 optional `maximum_sectors_per_transfer`) and calls `block_device_register`. The layer:
 
-- keeps up to 16 devices and finds them by name (`block_device_find`), which also rejects duplicate names;
+- keeps up to 64 devices (disks and partitions) in slots that never move, finds them by name (`block_device_find`,
+  which also rejects duplicate names) and lists them with `block_device_count` / `block_device_at`;
 - names disks like Linux: `sda`, `sdb` (ATA, AHCI and USB mass storage), `nvme0n1` (NVMe controller 0, namespace 1),
   `vda` (virtio-blk).
   `block_device_name_with_letter` picks the first free letter;
@@ -16,13 +17,39 @@ optional `maximum_sectors_per_transfer`) and calls `block_device_register`. The 
   (`[NVMe] sector 0: OCARINA-TEST-DISK-nvme`). Only when sector 0 starts with `OCARINA-TEST-DISK-` (the `make test`
   disks) it also writes a pattern to sector 1 and reads it back (`sector 1 write verified`). Real disks never get written.
 
-- serializes all I/O on the shared bounce buffer with a sleeping lock (a wait queue plus a busy flag), because
+- serializes all I/O on the shared bounce buffer with a sleeping lock (`kernel/lib/sleep_lock.h`), because
   drivers sleep mid-transfer;
+- `block_flush` makes completed writes durable: it calls the disk's `flush` callback under the same lock (a partition
+  flushes its disk). Drivers: ATA `FLUSH CACHE` (0xE7), AHCI `FLUSH CACHE EXT` (0xEA, a command without a PRDT
+  entry), NVMe Flush when Identify Controller reports a volatile write cache (VWC bit 0), virtio-blk
+  `VIRTIO_BLK_T_FLUSH` (a two-descriptor chain) when `VIRTIO_BLK_F_FLUSH` is negotiated. `NULL` means no write cache;
+- scans partition tables when a disk registers, see below;
 - `block_device_unregister` (USB hot-unplug) takes that lock, so the request in flight finishes first, then zeroes
-  the slot. Later I/O on the zeroed slot fails (it has no callbacks), and `block_device_register` reuses free slots.
+  the slot of the disk and of its partitions. Later I/O on a zeroed slot fails (it has no callbacks), and
+  `block_device_register` reuses free slots.
 
-Not yet: `/dev/sdX` nodes in devfs, partitions (MBR/GPT), per-device request queues (one bounce buffer serializes
-every disk), unmounting a file system whose disk was unplugged. File data is cached above this layer by the page cache
+Not yet: per-device request queues (one bounce buffer serializes every disk), unmounting a file system whose disk was
+unplugged (a reused slot could then be reached through the old mount; the driver model PWR-3 should refcount devices),
+FUA writes.
+
+## Partitions (`kernel/block/partition.c`)
+`block_partitions_scan` runs for every whole disk at registration. Each partition becomes its own `block_device_t`
+with `parent` and `parent_first_sector` set; its read and write callbacks add the offset and call the disk's driver,
+so the bounce buffer, flush and hot-unplug work unchanged. Names follow Linux: `sda1`, `vda5`, and `nvme0n1p1`
+(a `p` when the disk name ends in a digit). Log line: `[virtio-blk] vda5: partition at sector 36864, 8192 sectors`.
+
+- **MBR:** four primary entries; extended partitions (types 0x05, 0x0F, 0x85) are followed through their EBR chain,
+  logical partitions are numbered from 5, at most 60 of them, every logical partition must lie inside the extended partition, and the EBR chain may only move forward (so it cannot loop).
+  A sector 0 that is really a FAT, exFAT or NTFS boot sector (they also end in `55 AA`) is not taken for an MBR, so whole-disk
+  filesystems keep working.
+- **GPT:** a protective MBR (type 0xEE) leads to the GPT header at LBA 1. Header and entry array CRC32s are checked
+  (`kernel/lib/crc32.c`); when the primary header or its entries are bad, the backup header in the last sector is
+  used (`[part] nvme0n1: primary GPT damaged, using the backup header`). Entries must lie inside the usable range;
+  unused entries (zero type GUID) are skipped, and partition numbers keep their table index.
+- `block_partitions_rescan` (the `BLKRRPART` ioctl on `/dev/<disk>`) drops the disk's partitions and scans again; it
+  fails with `EBUSY` while one of them is mounted (`block_device_t.mounted`).
+- `/dev/<name>` nodes for disks and partitions are created by `kernel/vfs/block_device_files.c`
+  ([../filesystems.md](../filesystems.md#block-devices-and-partitions)). File data is cached above this layer by the page cache
 ([../memory.md](../memory.md#user-memory-copy-on-write-and-the-page-cache)).
 
 ## Interrupts (S7)
@@ -52,7 +79,8 @@ size) and is shared with AHCI. On q35 there is no legacy IDE channel and the pro
 3. For each implemented port: spin up and power on, wait for `SSTS.DET = 3`, stop the port, point `PxCLB`/`PxFB`
    at one page (command list at 0, received FIS at 1024, one command table at 2048, IDENTIFY buffer at 3072),
    enable FIS receive. The signature then tells ATA (0x00000101) from ATAPI; only ATA disks are started.
-4. Commands use slot 0 and one PRDT entry: IDENTIFY, READ DMA EXT, WRITE DMA EXT (48-bit LBA).
+4. Commands use slot 0 and one PRDT entry: IDENTIFY, READ DMA EXT, WRITE DMA EXT (48-bit LBA); FLUSH CACHE EXT
+   has no PRDT entry.
 
 Not yet: ATAPI (CD-ROM), NCQ, multiple slots, port multipliers, hot plug, 32-bit-only HBAs with DMA above 4 GiB.
 
@@ -74,7 +102,8 @@ Matches 1AF4:1042 (modern) and 1AF4:1001 (transitional, as on QEMU's q35 root bu
 transport: walks the vendor-specific capabilities (`pci_find_capability(..., PCI_CAPABILITY_VENDOR, ...)`) and maps
 the common, notify and device configuration regions. Negotiates `VIRTIO_F_VERSION_1` (plus `VIRTIO_BLK_F_RO` when
 offered, which drops the write callback), sets up queue 0 with up to 16 entries in one page and reads the capacity
-from the device configuration. Each request is a three-descriptor chain: header, data, status byte.
+from the device configuration. Each request is a three-descriptor chain: header, data, status byte. A flush
+(`VIRTIO_BLK_F_FLUSH`, negotiated when offered) has no data descriptor.
 
 The transport (capability walk, status handshake, split virtqueue) lives in `hal/bus/virtio.c`, shared with virtio-net.
 `hal/display/virtio_gpu.c` still has its own copy (with a legacy fallback) and should move onto it too.

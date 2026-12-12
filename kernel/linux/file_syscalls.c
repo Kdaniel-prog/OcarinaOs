@@ -1,5 +1,6 @@
 #include "task.h"
 #include "pipe.h"
+#include "file_lock.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
@@ -10,7 +11,6 @@
 #define ANONYMOUS_FILE_PERMISSIONS    0600
 #define BLOCK_SIZE                    4096
 #define STAT_BLOCK_SIZE               512
-#define F_UNLCK                       2
 #define IOV_MAX                       1024
 #define DECIMAL_DIGITS_MAX            20
 #define RESOLVE_FLAGS_EMPTY           0
@@ -215,13 +215,9 @@ static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
         file->status_flags = (file->status_flags & ~(uint32_t)(O_APPEND | O_NONBLOCK)) |
                              ((uint32_t)argument & (O_APPEND | O_NONBLOCK));
         return 0;
-    case F_GETLK:
-        if (!user_range_valid(argument, sizeof(int16_t))) return -EFAULT;
-        *(int16_t *)argument = F_UNLCK;
-        return 0;
-    case F_SETLK:
-    case F_SETLKW:
-        return 0;
+    case F_GETLK: case F_SETLK: case F_SETLKW:
+    case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW:
+        return file_lock_fcntl(table, (int)fd, (int)command, argument);
     default:
         return -EINVAL;
     }
@@ -618,9 +614,16 @@ static int64_t sys_utimensat(int64_t dirfd, uint64_t path, uint64_t times, uint6
     return 0;
 }
 
-/* fsync, fdatasync, flock and fchown: data is written through and ownership is not enforced. */
+static int64_t sys_flock(int64_t fd, uint64_t operation) { return file_lock_flock(current_files(), (int)fd, (int)operation); }
+/* fchown: ownership is not enforced. */
 static int64_t sys_validate_descriptor(int64_t fd) { return current_file(fd) ? 0 : -EBADF; }
-static int64_t sys_sync(void) { return 0; }
+/* fsync, fdatasync and syncfs commit the file's whole filesystem and flush the device cache. */
+static int64_t sys_fsync(int64_t fd) {
+    open_file_t *file = current_file(fd);
+    if (!file) return -EBADF;
+    return file->vnode ? vfs_sync(file->vnode) : 0;
+}
+static int64_t sys_sync(void) { vfs_sync_all(); return 0; }
 
 void linux_register_file_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 0,   sys_read);
@@ -641,9 +644,9 @@ void linux_register_file_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 32,  sys_dup);
     SYSCALL(table, 33,  sys_dup2);
     SYSCALL(table, 72,  sys_fcntl);
-    SYSCALL(table, 73,  sys_validate_descriptor);   /* flock */
-    SYSCALL(table, 74,  sys_validate_descriptor);   /* fsync */
-    SYSCALL(table, 75,  sys_validate_descriptor);   /* fdatasync */
+    SYSCALL(table, 73,  sys_flock);
+    SYSCALL(table, 74,  sys_fsync);
+    SYSCALL(table, 75,  sys_fsync);                 /* fdatasync */
     SYSCALL(table, 76,  sys_truncate);
     SYSCALL(table, 77,  sys_ftruncate);
     SYSCALL(table, 79,  sys_getcwd);
@@ -662,6 +665,7 @@ void linux_register_file_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 93,  sys_validate_descriptor);   /* fchown */
     SYSCALL(table, 94,  sys_lchown);
     SYSCALL(table, 162, sys_sync);
+    SYSCALL(table, 306, sys_fsync);                 /* syncfs */
     SYSCALL(table, 217, sys_getdents64);
     SYSCALL(table, 257, sys_openat);
     SYSCALL(table, 258, sys_mkdirat);
