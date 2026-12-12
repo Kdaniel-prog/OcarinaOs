@@ -11,5 +11,5 @@
 // Build and load the GDT (five segments + TSS) of one CPU; the bootstrap CPU is index 0.
 void gdt_initialize_cpu(uint32_t cpu_index);
 
-// Update TSS.RSP0 – called on every context switch to the new thread's kernel stack.
-void gdt_set_tss_rsp0(uint64_t rsp0);
+// Update a CPU's TSS.RSP0 – called on every context switch to the new thread's kernel stack.
+void gdt_set_tss_rsp0(uint32_t cpu_index, uint64_t rsp0);

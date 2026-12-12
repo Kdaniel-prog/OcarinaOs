@@ -39,15 +39,17 @@ after `make linux-compatibility-fetch`).
   only `migrate_disable()` reads it, and Linux code never migrates here.
 - The output goes to `third_party/linux/build/`, ignored by git.
 
-### Threads and the world lock
+### Threads and the kernel lock
 - Linux code assumes `CONFIG_SMP=n`: per-CPU data is a plain variable, spinlocks compile to nothing and `current` is
   the per-CPU `current_task`.
-- To make that true on an SMP kernel, a Linux thread runs Linux code only while it holds the **world lock**
-  (`linux_compatibility_world_acquire` in `kernel_bridge.c`). It drops the lock whenever it sleeps or yields and sets
-  `current_task` again when it gets it back.
-- Under the world lock, "check a condition, then sleep" cannot race with a waker, so mutexes, rwsems, completions and
-  wait queues need no extra locking.
-- A wake that arrives before the thread has gone to sleep is remembered (`wake_pending`), so no wakeup is lost.
+- That holds on the SMP kernel because Linux code runs only in kernel threads, and kernel code runs under the
+  **kernel lock** and is not preemptible ([scheduler.md](../scheduler.md)). A Linux thread gives the lock up only when
+  it blocks or yields, and sets `current_task` again when it runs.
+- So "check a condition, then sleep" cannot race with a waker, and mutexes, rwsems, completions and wait queues need
+  no extra locking. A wake that arrives before the thread blocks is kept by the scheduler's wake permit.
+- Sleeps with a timeout (`schedule_timeout`, `msleep`, the `linux-events` thread waiting for the next `timer_list`)
+  block in `sched_block_current` with a nanosecond deadline, which arms a kernel timer event. Nothing polls.
+- When the kernel lock is split per subsystem, the shim needs its own lock with the same rules.
 
 ### Symbol isolation
 - The shim and upstream objects are linked into one relocatable `third_party/linux/build/linux.o`
@@ -120,10 +122,10 @@ after `make linux-compatibility-fetch`).
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `hal/bus/pci` | Legacy config space only. Extended capabilities (≥ 0x100) report "absent" until H1 brings ECAM. |
 | `pci_alloc_irq_vectors`, `request_irq` | INTx line from config space, polled | MSI and MSI-X return `-ENOSPC`, so drivers fall back to INTx, as on a machine without MSI. See "Interim interrupts". |
 | `task_struct`, `kthread`-style tasks, `current`, `schedule`, `wake_up_process` | `process_create(PERSONALITY_KERNEL)` + `thread_create` (every kernel stack is 16 KiB, as Linux drivers expect) | A per-thread table in the bridge maps the scheduler thread to its `task_struct`. |
-| `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler, under the world lock | `wait_event` is upstream's macro; the shim implements `prepare_to_wait_event`, `__wake_up` and the sleeping locks. |
-| `spinlock_t`, `rwlock_t` | upstream `CONFIG_SMP=n` versions | They only disable preemption/interrupts; the world lock gives the mutual exclusion. |
+| `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler, under the kernel lock | `wait_event` is upstream's macro; the shim implements `prepare_to_wait_event`, `__wake_up` and the sleeping locks. |
+| `spinlock_t`, `rwlock_t` | upstream `CONFIG_SMP=n` versions | They only disable preemption/interrupts; the kernel lock gives the mutual exclusion. |
 | RCU | `CONFIG_TINY_RCU`; `call_rcu` callbacks run on `linux-events` | Readers never sleep and no other Linux code runs while one is inside a read-side section, so `synchronize_rcu()` returns at once. |
-| `jiffies`, `HZ`, `msleep`, `schedule_timeout`, `timer_list` | PIT `tick_count` at 100 Hz | Timers run on the `linux-events` thread. |
+| `jiffies`, `HZ`, `msleep`, `schedule_timeout`, `timer_list` | `tick_count` (10 ms units, derived from the system clock) | Timers run on the `linux-events` thread. |
 | `udelay`, `ndelay` (`__udelay`, `__const_udelay`, `__ndelay`) | port `0x80` writes (about 1 µs each) | Short delays only, as in Linux. |
 | `get_random_bytes`, `get_random_u32` | xorshift seeded from the TSC | Not cryptographic. Must be fed by a hardware RNG before WPA keys are generated (stage 3). |
 | `workqueue_struct`, `queue_work`, `delayed_work` | one worker thread per queue, started lazily | Ordered and unbound queues share the same model. |
@@ -284,5 +286,5 @@ framebuffer.
 - DMA is identity-mapped. Masks below 32 bits are refused. There is no IOMMU and no bounce buffering.
 - `iounmap` leaves the mapping in place.
 - Each workqueue has one worker. sysfs and uevents are accepted and dropped.
-- Linux code runs on one CPU at a time (the world lock), even on an SMP machine.
+- Linux code runs on one CPU at a time (the kernel lock), even on an SMP machine.
 - Linux module unload is not supported. Drivers are built in, and initcalls run once at boot.

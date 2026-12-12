@@ -28,7 +28,7 @@ printf '#define UTS_RELEASE "%s.%s.%s-ocarina"\n' "$version" "$patchlevel" "$sub
         "$version" "$patchlevel" "$sublevel"
 } >"$output/include/generated/uapi/linux/version.h"
 
-# Only migrate_disable() reads it; under the shim's world lock there is no migration (see docs/drivers/linux-driver-compatibility.md).
+# Only migrate_disable() reads it; under the kernel lock there is no migration (see docs/drivers/linux-driver-compatibility.md).
 echo '#define RQ_nr_pinned 0' >"$output/include/generated/rq-offsets.h"
 
 hz=$(sed -n 's/^CONFIG_HZ=//p' "$output/.config")

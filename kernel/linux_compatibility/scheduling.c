@@ -16,7 +16,7 @@
 
 #define RWSEM_WRITER_HOLDS (-1L)
 
-/* Linux's x86 per-CPU "current"; on this uniprocessor configuration it is a plain variable the world lock owner sets. */
+/* Linux's x86 per-CPU "current"; with CONFIG_SMP=n it is a plain variable the kernel lock owner sets. */
 DEFINE_PER_CPU_CACHE_HOT(struct task_struct *, current_task);
 DEFINE_PER_CPU_CACHE_HOT(int, __preempt_count);
 struct cpumask __cpu_possible_mask = { CPU_BITS_CPU0 };
@@ -29,7 +29,7 @@ struct shim_task {
     void              *argument;
 };
 
-/* A sleeper on a mutex, rwsem or completion; the world lock makes check-then-sleep atomic. */
+/* A sleeper on a mutex, rwsem or completion; the kernel lock makes check-then-sleep atomic. */
 struct shim_waiter {
     struct list_head    entry;
     struct task_struct *task;
@@ -66,7 +66,7 @@ struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument)
     return &shim->task;
 }
 
-/* Gives up the world lock until woken or until wake_tick (0 = none); "current" is ours again afterwards. */
+/* Gives up the kernel lock until woken or until wake_tick (0 = none); "current" is ours again afterwards. */
 static void task_block(unsigned long wake_tick)
 {
     struct task_struct *self = current;

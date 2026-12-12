@@ -1,75 +1,78 @@
-/* hal/cpu/smp.c — bring-up of the application processors; see docs/drivers/platform.md. */
+/* hal/cpu/smp.c — bring-up of the application processors; see docs/scheduler.md. */
 #include "smp.h"
-#include "gdt.h"
+#include "cpu.h"
 #include "idt.h"
-#include "msr.h"
 #include "per_cpu.h"
 #include "local_apic.h"
 #include "spinlock.h"
 #include "platform/limine_requests.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
-#include "../../kernel/mm/heap.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include <stddef.h>
 
 #define APPLICATION_PROCESSOR_STACK_PAGES 4
 #define PAGE_SIZE                         4096
-#define EFER_NO_EXECUTE_ENABLE            (1ULL << 11)
-#define STARTUP_TIMEOUT_TICKS             SYSTEM_TIMER_FREQUENCY_HZ
+#define STARTUP_TIMEOUT_NANOSECONDS       1000000000ULL
 
 typedef struct {
-    uint64_t   stack_top;   /* first field: read by smp_entry.asm */
-    uint32_t   cpu_index;
-    per_cpu_t *per_cpu;
+    uint64_t stack_top;   /* first field: read by smp_entry.asm */
+    uint32_t cpu_index;
 } application_processor_start_t;
 
 extern void smp_application_processor_entry(struct limine_smp_info *info);
 
 static application_processor_start_t start_blocks[SMP_MAXIMUM_CPUS];
-static volatile uint32_t online_cpu_count = 1;
+static void (*application_processor_idle)(void);
 
 void smp_application_processor_main(application_processor_start_t *start);
 
-/* No interrupt is routed to an application processor yet, so it sleeps until threads can run on it. */
+/* The same per-CPU setup as the bootstrap CPU, then a reschedule IPI tells the waiting bootstrap CPU it is up. */
 void smp_application_processor_main(application_processor_start_t *start) {
-    msr_write(MSR_EFER, msr_read(MSR_EFER) | EFER_NO_EXECUTE_ENABLE);
     vmm_switch_pagemap(kernel_pagemap);
-    gdt_initialize_cpu(start->cpu_index);
-    idt_load();
-    msr_write(MSR_GS_BASE, (uint64_t)start->per_cpu);
-    msr_write(MSR_KERNEL_GS_BASE, 0);
+    cpu_initialize_current(start->cpu_index);
     local_apic_initialize_application_processor();
-    __atomic_fetch_add(&online_cpu_count, 1, __ATOMIC_SEQ_CST);
-    for (;;) __asm__ volatile("sti; hlt");
+    system_timer_initialize_application_processor();
+    __atomic_or_fetch(&per_cpu_online_mask, 1ULL << start->cpu_index, __ATOMIC_SEQ_CST);
+    local_apic_send_ipi(local_apic_bootstrap_id(), IDT_VECTOR_RESCHEDULE);
+    application_processor_idle();
 }
 
 static int smp_prepare_start_block(uint32_t cpu_index) {
     void *stack_physical = pmm_alloc_contiguous(APPLICATION_PROCESSOR_STACK_PAGES);
-    per_cpu_t *per_cpu = kmalloc(sizeof(per_cpu_t));
-    if (!stack_physical || !per_cpu) return 0;
-    *per_cpu = (per_cpu_t){0};
+    if (!stack_physical) return 0;
     start_blocks[cpu_index].stack_top = (uint64_t)phys_to_virt((uint64_t)stack_physical) + APPLICATION_PROCESSOR_STACK_PAGES * PAGE_SIZE;
     start_blocks[cpu_index].cpu_index = cpu_index;
-    start_blocks[cpu_index].per_cpu = per_cpu;
     return 1;
 }
 
+static uint32_t online_cpu_count(void) {
+    uint64_t mask = per_cpu_online_mask;
+    uint32_t count = 0;
+    for (; mask; mask &= mask - 1) count++;
+    return count;
+}
+
+/* Sleeps in hlt; each application processor's IPI or the timeout timer wakes it. */
 static void smp_wait_for_application_processors(uint32_t expected_cpu_count) {
+    uint64_t deadline = system_timer_nanoseconds() + STARTUP_TIMEOUT_NANOSECONDS;
     uint64_t flags = interrupts_save_and_disable();
-    uint64_t deadline = tick_count + STARTUP_TIMEOUT_TICKS;
-    while (__atomic_load_n(&online_cpu_count, __ATOMIC_SEQ_CST) < expected_cpu_count && tick_count < deadline)
+    while (online_cpu_count() < expected_cpu_count && system_timer_nanoseconds() < deadline) {
+        system_timer_set_event(deadline);
         __asm__ volatile("sti; hlt; cli");
+    }
+    system_timer_set_event(0);
     interrupts_restore(flags);
 }
 
-void smp_initialize(void) {
+void smp_initialize(void (*idle)(void)) {
     struct limine_smp_response *response = limine_smp_request.response;
     if (!response) {
         serial_puts("[SMP] no MP response from the bootloader, 1 CPU online\n");
         return;
     }
+    application_processor_idle = idle;
     uint32_t next_cpu_index = 1;
     for (uint64_t index = 0; index < response->cpu_count && next_cpu_index < SMP_MAXIMUM_CPUS; index++) {
         struct limine_smp_info *info = response->cpus[index];
@@ -81,6 +84,6 @@ void smp_initialize(void) {
     }
     smp_wait_for_application_processors(next_cpu_index);
     serial_puts("[SMP] ");
-    serial_put_decimal(online_cpu_count);
-    serial_puts(" CPUs online, application processors idle in hlt\n");
+    serial_put_decimal(online_cpu_count());
+    serial_puts(" CPUs online, threads run on all of them\n");
 }

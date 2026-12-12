@@ -51,7 +51,7 @@ int timer_delete(struct timer_list *timer)
     return was_pending;
 }
 
-/* Callbacks run on the event thread under the world lock, so none is mid-flight while the caller runs. */
+/* Callbacks run on the event thread under the kernel lock, so none is mid-flight while the caller runs. */
 int timer_delete_sync(struct timer_list *timer)
 {
     return timer_delete(timer);

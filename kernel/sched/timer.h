@@ -1,0 +1,24 @@
+/* kernel/sched/timer.h — per-CPU timer queues on the one-shot LAPIC timer (see docs/scheduler.md). */
+#pragma once
+#include <stdint.h>
+#include "balanced_tree.h"
+
+#define TIMER_EVENT_NOT_ARMED (-1)
+
+typedef struct timer_event {
+    balanced_tree_node_t node;
+    uint64_t             deadline;     // monotonic nanoseconds
+    /* Runs in interrupt context with interrupts off and no lock held; may re-arm the timer. */
+    void               (*expire)(struct timer_event *timer);
+    volatile int32_t     queue_cpu;    // CPU whose queue holds the timer, TIMER_EVENT_NOT_ARMED otherwise
+} timer_event_t;
+
+/* Registers the LAPIC timer vector; needs system_timer_initialize(). */
+void timer_initialize(void);
+void timer_event_initialize(timer_event_t *timer, void (*expire)(timer_event_t *timer));
+/* Queue the timer on the calling CPU, O(log n); an armed timer is moved. */
+void timer_event_arm(timer_event_t *timer, uint64_t deadline);
+/* Safe from any CPU and if the timer already fired, O(log n). */
+void timer_event_cancel(timer_event_t *timer);
+/* Program the calling CPU's timer for its earliest event or scheduler_deadline (0 = none); interrupts off. */
+void timer_program_current_cpu(uint64_t scheduler_deadline);

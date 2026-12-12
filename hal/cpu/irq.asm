@@ -1,13 +1,20 @@
-; hal/irq.asm – Raw NASM interrupt/exception handlers
+; hal/cpu/irq.asm — interrupt and exception entry stubs; both build a trap_frame_t (hal/cpu/trap_frame.h).
 bits 64
 section .text
 
+TRAP_FRAME_DEVICE_INTERRUPT equ -1     ; error_code of device interrupt frames (syscalls use 0)
+TRAP_FRAME_CS_OFFSET        equ 144    ; 15 registers, vector, error_code, RIP, then CS
+
+extern trap_return
+
 ; ── Device interrupts (vectors 32-255) ─────────────────────────────────────────
-; Each stub pushes its vector and jumps to interrupt_common, which calls interrupt_dispatch(vector).
+; Each stub pushes the marker and its vector. A full frame lets the way back to user mode deliver signals and reschedule.
 extern interrupt_dispatch
+extern sched_user_interrupt_return
 
 %macro interrupt_stub 1
 interrupt_stub_%1:
+    push qword TRAP_FRAME_DEVICE_INTERRUPT
     push qword %1
     jmp interrupt_common
 %endmacro
@@ -18,41 +25,35 @@ interrupt_stub vector
 %assign vector vector + 1
 %endrep
 
-; Stack on entry: [rsp] = vector, [rsp+8] = RIP, [rsp+16] = CS, then RFLAGS, RSP, SS.
+; Stack on entry: [rsp] = vector, [rsp+8] = marker, [rsp+16] = RIP, [rsp+24] = CS, then RFLAGS, RSP, SS.
 interrupt_common:
-    test qword [rsp + 16], 3
+    test qword [rsp + 24], 3
     jz .kernel_entry
     swapgs                      ; from ring 3: GS.base <- per-CPU data
 .kernel_entry:
     push rax
+    push rbx
     push rcx
     push rdx
     push rsi
     push rdi
+    push rbp
     push r8
     push r9
     push r10
     push r11
+    push r12
+    push r13
+    push r14
+    push r15
     cld
-    mov rdi, [rsp + 9*8]
-    sub rsp, 8                  ; keep the C call 16-byte aligned
-    call interrupt_dispatch
-    add rsp, 8
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rax
-    test qword [rsp + 16], 3
-    jz .kernel_exit
-    swapgs                      ; back to ring 3: restore the user GS.base
-.kernel_exit:
-    add rsp, 8
-    iretq
+    mov rdi, rsp
+    call interrupt_dispatch     ; void interrupt_dispatch(trap_frame_t *frame)
+    test qword [rsp + TRAP_FRAME_CS_OFFSET], 3
+    jz trap_return
+    mov rdi, rsp
+    call sched_user_interrupt_return
+    jmp trap_return
 
 section .rodata
 global interrupt_stub_table
@@ -71,7 +72,8 @@ section .text
 ;
 ; Exceptions that push an error code: 8, 10, 11, 12, 13, 14, 17, 21, 29, 30
 
-extern exception_dispatch       ; void exception_dispatch(trap_frame_t *frame)
+extern exception_dispatch       ; void exception_dispatch(trap_frame_t *frame, uint64_t fault_address)
+extern kernel_lock_acquire
 
 %macro isr_noerr 1
 global isr_stub_%1
@@ -123,8 +125,6 @@ isr_noerr 31
 
 ; Common exception entry: completes a trap_frame_t (hal/cpu/trap_frame.h) and calls exception_dispatch(frame).
 ; The stub pushed error_code and vector; the CPU pushed rip, cs, rflags, rsp, ss.
-extern trap_return
-
 isr_common:
     test qword [rsp + 24], 3        ; came from ring 3?
     jz .kernel_entry
@@ -145,7 +145,14 @@ isr_common:
     push r13
     push r14
     push r15
+    cld
+    mov rbx, cr2                    ; read before anything can block: another thread's fault would overwrite CR2
+    test qword [rsp + TRAP_FRAME_CS_OFFSET], 3
+    jz .dispatch
+    call kernel_lock_acquire        ; user-mode faults run personality code (page faults, signals)
+.dispatch:
     mov rdi, rsp
+    mov rsi, rbx
     call exception_dispatch         ; returns only if the fault was resolved
     jmp trap_return
 

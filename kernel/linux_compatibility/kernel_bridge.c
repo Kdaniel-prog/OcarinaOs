@@ -2,7 +2,7 @@
 #include "kernel_bridge.h"
 #include "bus/pci.h"
 #include "cpu/port_io.h"
-#include "cpu/spinlock.h"
+#include "platform/system_timer.h"
 #include "platform/serial.h"
 #include "../mm/pmm.h"
 #include "../mm/vmm.h"
@@ -18,13 +18,9 @@ typedef struct {
     thread_t     *thread;
     void        (*entry)(void *argument);
     void         *argument;
-    volatile int  wake_pending;
-    volatile int  sleeping;
 } driver_thread_t;
 
 static driver_thread_t driver_threads[DRIVER_THREAD_LIMIT];
-static uint32_t        world_owned;
-static wait_queue_t    world_waiters = WAIT_QUEUE_INITIALIZER;
 
 void *linux_compatibility_pages_allocate(unsigned long page_count) {
     void *physical = pmm_alloc_contiguous(page_count);
@@ -56,21 +52,6 @@ void linux_compatibility_delay_microseconds(unsigned long microseconds) {
     while (microseconds--) port_write8(DIAGNOSTIC_PORT, 0);
 }
 
-/* Taken inside wait_queue_wait's condition, which runs under the scheduler lock. */
-static int world_try_take(void *context) {
-    (void)context;
-    return !__atomic_exchange_n(&world_owned, 1, __ATOMIC_ACQUIRE);
-}
-
-void linux_compatibility_world_acquire(void) {
-    wait_queue_wait(&world_waiters, world_try_take, (void *)0);
-}
-
-void linux_compatibility_world_release(void) {
-    __atomic_store_n(&world_owned, 0, __ATOMIC_RELEASE);
-    wait_queue_wake_all(&world_waiters);
-}
-
 static driver_thread_t *driver_thread_find(const thread_t *thread) {
     for (int slot = 0; slot < DRIVER_THREAD_LIMIT; slot++)
         if (driver_threads[slot].thread == thread) return &driver_threads[slot];
@@ -79,9 +60,7 @@ static driver_thread_t *driver_thread_find(const thread_t *thread) {
 
 static void driver_thread_trampoline(void) {
     driver_thread_t *self = driver_thread_find(sched_current());
-    linux_compatibility_world_acquire();
     self->entry(self->argument);
-    linux_compatibility_world_release();
     self->thread = (thread_t *)0;
     thread_exit();
 }
@@ -96,8 +75,6 @@ void *linux_compatibility_thread_start(void (*entry)(void *argument), void *argu
     slot->thread       = thread;
     slot->entry        = entry;
     slot->argument     = argument;
-    slot->wake_pending = 0;
-    slot->sleeping     = 0;
     sched_add_thread(thread);
     return thread;
 }
@@ -107,35 +84,17 @@ void *linux_compatibility_thread_argument(void) {
     return self ? self->argument : (void *)0;
 }
 
-/* Interrupts stay off from the wake check to the switch; driver threads run on the boot CPU only. */
+/* Callers re-check their condition: the scheduler may return early, and a wake before the block is kept (docs/scheduler.md). */
 void linux_compatibility_thread_block(unsigned long wake_tick) {
-    driver_thread_t *self = driver_thread_find(sched_current());
-    uint64_t flags = interrupts_save_and_disable();
-    linux_compatibility_world_release();
-    if (!self->wake_pending) {
-        self->sleeping = 1;
-        sched_block_current(wake_tick);
-        self->sleeping = 0;
-    }
-    self->wake_pending = 0;
-    interrupts_restore(flags);
-    linux_compatibility_world_acquire();
+    sched_block_current(wake_tick ? wake_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK : 0);
 }
 
 void linux_compatibility_thread_wake(void *thread) {
-    uint64_t flags = interrupts_save_and_disable();
-    driver_thread_t *sleeper = driver_thread_find(thread);
-    if (sleeper) {
-        sleeper->wake_pending = 1;
-        if (sleeper->sleeping) sched_wake(sleeper->thread);
-    }
-    interrupts_restore(flags);
+    sched_wake(thread);
 }
 
 void linux_compatibility_thread_yield(void) {
-    linux_compatibility_world_release();
     sched_yield();
-    linux_compatibility_world_acquire();
 }
 
 int linux_compatibility_pci_device_count(void) {

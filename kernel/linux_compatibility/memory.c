@@ -138,7 +138,7 @@ static void *large_allocate(size_t size)
     return record->address;
 }
 
-/* Every Linux caller holds the world lock, so the allocator lists need no lock of their own. */
+/* Every Linux caller holds the kernel lock, so the allocator lists need no lock of their own. */
 void *__kmalloc_noprof(size_t size, gfp_t flags)
 {
     if (size == 0)

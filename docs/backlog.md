@@ -11,27 +11,32 @@ Phases: [roadmap.md](roadmap.md). Hardware matrix: [hardware.md](hardware.md).
 - **Pick the better algorithm.** Prefer O(1) or O(log n) structures on hot paths (scheduler, allocators, lookups, timers)
   and explain the choice in the driver/subsystem doc.
 - `make test` prints `ALL TESTS PASSED`; docs are updated; no dead code, no abbreviations (see the `clean-code` skill).
+- **Track ticket status here.** Before finishing, every agent checks *all* tickets in this file (the wave tables and
+  the audit sections) against its work and marks each one it touched, right after the ticket ID:
+  `✅ Done <date> (<branch>)` when every acceptance criterion and test passes, or
+  `🟡 Partly done <date> (<branch>): <what remains>` otherwise. Unmarked means open. The agent's final report lists
+  every ticket it marked.
 
 ## Wave A: correctness and leaks (first, everything else builds on it)
 | ID | Ticket | Depends on |
 |----|--------|------------|
 | Q1 | **Leak test + allocator accounting.** Counters in PMM and heap (pages and bytes in use, per subsystem tag). Smoke step: run a stress program 200× (fork/exec/exit, threads, pipes, sockets, mmap/munmap, open/close, DRM buffer create/free) and require free memory to return to its baseline. Kernel debug build: heap red zones, poison on free, double-free detection | — |
 | Q2 | **Fix the known leaks and lifetimes:** kernel stack of an exited thread is freed only at reap; exported DRM objects are pinned (vnode reference counting for dup/fork); zombie handling without init; USB mass-storage and block-device unregister paths; `dma_free` on every driver error path | Q1 |
-| Q3 | **Scheduler IF bug:** syscalls run with IF=0 and the context switch does not save RFLAGS.IF, so IF=0 can leak into the next thread. Save and restore RFLAGS per thread; remove the virtio-gpu workaround | — |
-| Q4 | Done (2026-12-12): build has 0 warnings, `WARNING_LIMIT=0` | — |
-| Q5 | **Concurrency audit:** every global touched from interrupts or other CPUs gets a spinlock or is per-CPU; document lock ordering in `docs/architecture.md`. Required before S1 | Q3 |
+| Q3 ✅ Done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5) | **Scheduler IF bug:** syscalls run with IF=0 and the context switch does not save RFLAGS.IF, so IF=0 can leak into the next thread. Save and restore RFLAGS per thread; remove the virtio-gpu workaround | — |
+| Q4 ✅ Done 2026-12-12 (hardware-drivers) | Fix the last 7 warnings: build has 0 warnings, `WARNING_LIMIT=0` | — |
+| Q5 🟡 Partly done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5): a sleeping kernel lock serializes kernel code, interrupt-shared data has spinlocks, lock order in docs/scheduler.md and docs/architecture.md; remaining: per-subsystem locks to replace the kernel lock, per-mount/per-device sleeping locks for the FS and block buffers once S7 drivers sleep, a serial console lock | **Concurrency audit:** every global touched from interrupts or other CPUs gets a spinlock or is per-CPU; document lock ordering in `docs/architecture.md`. Required before S1 | Q3 |
 
 ## Wave B: performance (better algorithms)
 | ID | Ticket | Depends on |
 |----|--------|------------|
-| S1 | **SMP scheduling:** run threads on every CPU. Per-CPU run queues, load balancing by work stealing, IPI wake-up, TLB shootdown | Q5 |
-| S2 | **Scheduler algorithm:** replace the round-robin circular list with per-priority O(1) queues or an EEVDF-style virtual-deadline tree (what Linux 6.6+ uses), so interactive and game threads get low latency | S1 |
-| S3 | **Tickless timer:** one-shot LAPIC/TSC-deadline timer and a timer heap (or wheel) instead of a periodic 10 ms tick; nanosecond `clock_gettime` from the TSC; HPET + CMOS RTC drivers | — |
+| S1 🟡 Partly done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5): per-CPU run queues, idle work stealing, reschedule IPIs, TLB shootdown, real affinity masks, per-CPU setup hooks (microcode, MCA, LAPIC LVTs) and `make test` step 10 work; remaining: CPU offline/online is only designed (docs/scheduler.md), no periodic balancing between busy CPUs | **SMP scheduling:** run threads on every CPU. Per-CPU run queues, load balancing by work stealing, IPI wake-up, TLB shootdown | Q5 |
+| S2 ✅ Done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5) | **Scheduler algorithm:** replace the round-robin circular list with per-priority O(1) queues or an EEVDF-style virtual-deadline tree (what Linux 6.6+ uses), so interactive and game threads get low latency | S1 |
+| S3 🟡 Partly done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5): one-shot LAPIC timer (TSC-deadline when available), per-CPU timer queues, no tick on idle CPUs, nanosecond clocks from the invariant TSC or HPET, HPET and CMOS RTC drivers, ARAT check, `system_timer_resynchronize()`; remaining: poll/epoll/futex/timerfd timeouts still round to 10 ms ticks, no HPET broadcast for deep C-states | **Tickless timer:** one-shot LAPIC/TSC-deadline timer and a timer heap (or wheel) instead of a periodic 10 ms tick; nanosecond `clock_gettime` from the TSC; HPET + CMOS RTC drivers | — |
 | S4 | **Physical memory:** buddy allocator instead of the linear bitmap scan (O(log n) contiguous allocations), per-CPU page caches | Q1 |
 | S5 | **Kernel heap:** slab caches for fixed-size objects (threads, vnodes, open files, packets) instead of the first-fit list; the heap grows on demand instead of a fixed 8 MB | Q1 |
 | S6 | **Copy-on-write fork + demand paging + page cache** with reclaim; shared libraries are mapped once for every process | S4 |
 | S7 | **Interrupt-driven drivers:** move NVMe, AHCI, xHCI, HDA, virtio and the NICs from polling to MSI/MSI-X with wait queues; AF_INET and device files notify pollers instead of being re-checked every tick | — |
-| S8 | **Faster lookups:** hashed directory entries (dentry cache) in the VFS, hashed PID/TID lookup, a hash table for TCP connections | S5 |
+| S8 🟡 Partly done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5): hashed PID/TID lookup (256 buckets, `process_find_by_id`, `thread_find_by_id`); remaining: dentry cache, TCP connection hash | **Faster lookups:** hashed directory entries (dentry cache) in the VFS, hashed PID/TID lookup, a hash table for TCP connections | S5 |
 
 ## Wave C: hardware still not ✅
 | ID | Ticket | Depends on |
@@ -44,6 +49,30 @@ Phases: [roadmap.md](roadmap.md). Hardware matrix: [hardware.md](hardware.md).
 | H2-2 | **USB:** HID report-descriptor parser (gamepads, tablets), mass storage on the block layer, read/write | Q2 |
 | H8 | **Audio stack:** ALSA-compatible `/dev/snd` on top of HDA, virtio-snd driver (needed by PipeWire and games) | S7 |
 | HW | **Real-hardware test round:** boot on real PCs to verify r8169, igc, I219, Bluetooth, Wi-Fi detection; fix what fails | H7-2 |
+
+## Wave E: critical blockers from the audits (starts when the wave A–C tracks are merged)
+One line = one agent. Lines in the same group can run in parallel; a later group needs the earlier one merged.
+Ticket details are in the audit sections below.
+
+| Group | Agent | Tickets, in order |
+|-------|-------|-------------------|
+| E1 | Kernel hardening | SEC-1, SEC-2 (first: S1 already landed with the scheduler track, see the audit risk), SEC-3, SEC-5, SEC-6, SEC-7 |
+| E1 | Diagnostics and logging | BOOT-1, BOOT-2, REL-2, REL-3 |
+| E1 | VFS core | refactor into open file / inode / dentry with reference counts (audit risk 2), then FS-1, FS-3, the rest of FS-4 |
+| E1 | Network rewrite | NET-1, NET-2, NET-3, NET-4, NET-5 (netlink core shared with the Wi-Fi track) |
+| E2 | Safe user memory | SEC-4 (NT and Mach on the SEC-2 helpers) |
+| E2 | Device discovery | PWR-3 driver model, COMPAT-2 (`/sys`, device numbers, uevents; plan for unmodified udevd), COMPAT-1 `/proc`, INP-1 evdev core |
+| E2 | Users and processes | PROC-1 init, SEC-8, SEC-9, PROC-2, PROC-3, PROC-4, PROC-5 |
+| E2 | Graphics ABI | GFX-1, GFX-2, GFX-3 |
+| E3 | ACPI and laptops | PWR-1 uACPI, then PWR-2, PWR-4, PWR-5, PWR-7, PWR-6 |
+| E3 | Gaming compatibility | COMPAT-3, COMPAT-4, INP-2 |
+| E3 | Installation | BOOT-3, INST-1, INST-2 |
+| E4 | GPU drivers | H7-2 (amdgpu, i915/xe, NVIDIA open) on the driver model (PWR-3) |
+| E4 | Real-hardware round | HW: USB image + checklist, the owner boots it on real PCs and laptops |
+
+"Can wait" tickets (SEC-10..12, PROC-6, PROC-7, BOOT-4, INST-3, REL-5..7, PWR-8, PWR-9, FS-5, NET-6..8, GFX-4, INP-3,
+COMPAT-5, COMPAT-6) follow after E4, or earlier when a U-phase needs them (COMPAT-6 and SEC-12 are needed by Chrome and
+Steam's runtime).
 
 ## Wave D: after the hardware (UI and apps, see roadmap U1–U8)
 U1 desktop shell → U2 apps and Chrome → U3 Linux games → U4 Windows games (Wine + DXVK + VKD3D-Proton) →
@@ -67,3 +96,610 @@ Where it could beat a general-purpose Linux:
 Prerequisites: S1–S7, H7-2 (NVIDIA), an RDMA NIC driver (`mlx5`) through the shim, the U5 trust chain.
 Competitors already in this space (minimal Linux images such as Talos and Bottlerocket, unikernels such as Unikraft)
 show there is demand. They also show that the advantage must be measurable: latency, density, boot time, security.
+
+## Audit: security and process management (2026-12-12, read-only, verified at `ab0e852`)
+Critical blockers first. Every ticket lists its tests; ABI checks go into `tools/test/linux_abi_test.c` as new
+`OCARINA-ABI-<AREA>-OK` areas (run by smoke step 6).
+
+| ID | Feature | Why it matters (evidence) | Implementation requirements | Acceptance criteria | Automated tests | Depends on | Size |
+|----|---------|---------------------------|-----------------------------|---------------------|-----------------|------------|------|
+| SEC-1 **Critical** | User register state cannot halt the kernel | `iretq` with a non-canonical RIP faults in ring 0 after `swapgs` and halts (`hal/cpu/syscall.asm:64-66`, `idt.c:72-89`). Reachable from `rt_sigreturn` (`signal.c:384`), unchecked `sa_handler` (`signal.c:200`), ELF `e_entry` (`elf_loader.c:117`), `CLONE_SETTLS` (`process_syscalls.c:63` → `wrmsr` in `sched.c:122`). `USER_SPACE_END` includes the last canonical page (`address_space.h:7`); `MAP_FIXED` at 0 allowed (`address_space.c:152`); unknown clone flags (namespaces) silently ignored | `user_register_state_valid()` before every return to ring 3 (SIGSEGV on failure); validate handler, restorer, entry (`-ENOEXEC`), TLS (`-EPERM`); `USER_SPACE_END=0x7FFFFFFFF000`; `mmap_min_addr` 64 KiB; clone/clone3 reject unsupported flags (`-EINVAL`) | No user input halts the kernel; each case returns Linux's error | `OCARINA-ABI-HARDENING-OK`: forked children try each attack, parent checks SIGSEGV/errno; no-exception grep still passes | — | S |
+| SEC-2 **Critical** | `copy_from_user`/`copy_to_user` with fault recovery, SMAP | User pointers are dereferenced directly after a range check (`task.h:142`, `signal.c:346`, `system_syscalls.c:69`); a bad pointer kills the process mid-syscall and leaks (`signal.c:297`, `exec.c:153`); double reads (`socket_syscalls.c:439`) become exploitable with SMP; SMAP impossible | Assembly helpers + sorted exception table (binary search) returning `-EFAULT`; copy structures once, validate the copy; convert Linux, DRM, NT, Mach paths; CR4.SMAP with `stac`/`clac` only in the helpers | No direct user dereference outside the helpers; SMAP on; `read()` into an unmapped page returns `-EFAULT` | ABI area with bad/read-only/`PROT_NONE` pointers on read, write, sigprocmask, uname, sendmsg, execve; grep `[CPU] SMEP SMAP UMIP on` | SEC-1; before S1 | L |
+| SEC-3 **Critical** | CPU protection bits, kernel page-table hygiene | No SMEP/UMIP (`main.c:182-188`); lower-half identity map copied into `kernel_pagemap` (`vmm.c:186-191`), no Limine base revision request; MMIO mapped executable and cacheable (`vmm.c:117-131`); kernel intermediate tables created with `VMM_USER` (`vmm.c:54`); `~0xFFF` masks keep NX in addresses (`vmm.c:43,82`) | SMEP, UMIP, CR0.WP; Limine base revision 3, drop lower half; MMIO NX + uncacheable; no `VMM_USER` for higher-half tables; `VMM_ADDRESS_MASK` everywhere | Kernel faults on executing user memory; no lower-half kernel entries; no W+X kernel pages (documented exceptions only) | Boot self-test prints `OCARINA-WX-OK`; ABI test: `sidt` from user raises SIGSEGV | — | S |
+| SEC-4 **Critical** | NT and Mach personalities: no arbitrary kernel read/write | `NtReadFile` writes to any address (`nt_syscalls.c:132`), unchecked `handle_ptr` (`:112`); `NtWriteFile`/`bsd_write` print kernel memory (`nt_syscalls.c:49`, `mach_syscall.c:35`); one global handle table (`ipc_bridge.c:4`); exit never frees the process; unknown Mach traps succeed (`mach_syscall.c:127`) | SEC-2 helpers on every pointer; per-process handle tables, delete `ipc_bridge`; shared process teardown; unknown traps fail | No NT/Mach call accepts a kernel address; exit frees all memory | `wintest.asm`/`mactest.asm` pass a kernel pointer, expect an error, print a marker | SEC-2, Q1 | M |
+| SEC-5 **Critical** | Kernel CSPRNG, `/dev/urandom`, `/dev/random` | `getrandom` is xorshift seeded from `rdtsc` (`system_syscalls.c:50-71`); `AT_RANDOM` from an LCG (`elf_loader.c:193`), so glibc's stack canary and pointer guard are guessable; no `/dev/urandom` | ChaCha20 generator (like Linux `random.c`), RDSEED/RDRAND + interrupt jitter, reseeding, input from hardware RNGs (virtio-rng); `random_bytes()` kernel API; `getrandom` blocks until seeded, `GRND_NONBLOCK`/`GRND_INSECURE`; devfs nodes; `AT_RANDOM` from it. Replaces that item of H5-3 | `AT_RANDOM` differs between boots; RFC 8439 test vector matches | `OCARINA-RANDOM-KAT-OK` self-test; ABI test reads `/dev/urandom` (chi-square), compares `AT_RANDOM` parent vs child | — | M |
+| SEC-6 **Critical** | User-space ASLR | Fixed PIE base, ld.so base (`exec.c:10-11`), stack top (`address_space.h:9`), mmap top (`address_space.c:136`), brk (`exec.c:180`) | Random per-exec bases (28 bits like Linux) for PIE, mmap, stack (+ sub-page offset), brk, interpreter; `personality(ADDR_NO_RANDOMIZE)` (Wine preloader); document layout in `linux-abi.md` | Two runs differ in all five bases; all ABI areas still pass | `OCARINA-ABI-ASLR-OK`: exec self twice, compare addresses | SEC-5 | M |
+| SEC-7 **Critical** | Kernel stack guard pages, IST stacks, stack protector | 16 KiB stacks in the direct map with FXSAVE at the bottom, no guard (`process.c:33-35,92`); IST unused (`idt.c:97`, `gdt.c:38`) so overflow → triple fault; NMI/#MC can run on the user RSP; `-fno-stack-protector` (`Makefile:11`) | Stacks in a dedicated virtual range with unmapped guard pages, FXSAVE moved into `thread_t`; per-CPU IST stacks for #DF/NMI/#MC; `-fstack-protector-strong` with per-CPU canary seeded from SEC-5 (also for the Linux shim); `-ftrivial-auto-var-init=zero` | Deliberate overflow prints "kernel stack overflow" instead of a triple fault | Debug-build smoke variant greps `OCARINA-STACK-GUARD-OK`; corrupted canary prints `stack protector` | SEC-5, Q2; coordinate S1, S5 | M |
+| SEC-8 **Critical** | Credentials and capabilities | Everything runs as uid 0 (`elf_loader.c:226`); `setuid` writes any value, `setres*`/`setgroups` are no-ops (`process_syscalls.c:113,206,346`); `kill` has no permission check (`signal.c:468`); `kernel/security/caps.c`, `perm.c` are dead code and `perm.c` draws GUI in the kernel | Reference-counted `credentials_t` (r/e/s/fs uid+gid, groups, capability sets), exact Linux semantics for set*id, `capget`/`capset`, `PR_SET_NO_NEW_PRIVS`, `PR_CAPBSET_*`; permission checks on kill/setpgid/prlimit/sched; `AT_*ID`, `AT_SECURE`; delete `kernel/security/` | After `setuid(1000)` the process can't regain root or signal root processes | `OCARINA-ABI-CREDENTIALS-OK` | PROC-1 | L |
+| SEC-9 **Critical** | File permission checks, device ownership, peer credentials | Vnode uid/gid never checked; exec ignores the x bit (`exec.c:122`); anyone opens `/dev/input/event*`, `/dev/fb0`, `/dev/dri/card0` (`devfs.c:323`); `/dev/shm` global pool of 16 with no size bound (`devfs.c:258`); `MAP_PRIVATE`+write of a device file maps real pages writable (`memory_syscalls.c:43`); no `SO_PEERCRED` | `vfs_permission()` with owner/group/other + `CAP_DAC_OVERRIDE`/`CAP_FOWNER` in open/exec/create/unlink/rename/chmod/chown/access; devfs modes (`0660`, input/render groups); device mappings shared only; bounded per-owner shm; `SO_PEERCRED`, `SO_PASSCRED`, `SCM_CREDENTIALS` | uid 1000 can't read a 0600 root file or open `/dev/input/event0`; `SO_PEERCRED` returns peer pid/uid/gid | `OCARINA-ABI-PERMISSIONS-OK` on ext4 and ramfs | SEC-8, SEC-2 | M |
+| PROC-1 **Critical** | Init (PID 1), reparenting, service supervisor | Kernel starts every program (`main.c:96,142,328`); orphans get no parent, `getppid` returns 0 (`task.c:247`, `process_syscalls.c:200`); no restart of a crashed compositor; disk autostart runs with full privileges (`main.c:331`): an autorun hole | Static `/sbin/init` (`init=` cmdline): reaps orphans, starts services from `/etc/ocarina/services` with dependencies and restart backoff, sets up `/run` `/tmp`, shutdown on SIGTERM; kernel reparents to subreaper/PID 1, protects PID 1, `kill(-1)`; remove autostart, test script via a test-only `limine.conf`. Replaces those items of H5-3 and Q2 | Kernel launches only `/sbin/init`; killed compositor returns within 2 s; orphan sees `getppid()==1` | Grep `[init] started compositor`, `[init] restarted compositor`; ABI test for reparenting/subreaper | Q2 (SEC-8 later) | M |
+| PROC-2 **Critical** 🟡 Partly done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5): CPU-time clocks report per-thread and per-process runtime from the scheduler; remaining: getrusage, times, RSS, `/proc/<pid>`, `/proc/stat` | Per-process CPU/memory accounting, `/proc/<pid>` | `getrusage`/`wait4` rusage are zero (`process_syscalls.c:166,318`); CPU-time clocks return monotonic time (`time.c:98`); static `/proc/self/status`, no `/proc/<pid>` (`procfs.c:29`); `sysinfo` totalram=freeram | TSC-based user/system time per thread; RSS by type, faults, peak; `getrusage`, `times`, CPU-time clocks, `/proc/<pid>/{stat,statm,status,cmdline,comm,exe,fd}`, `/proc/meminfo`, `/proc/stat` generated on read | `getrusage` within one tick of measured time; `busybox ps`/`top` work | `OCARINA-ABI-ACCOUNTING-OK`; grep `ps` output | S8 (S3 helps) | M |
+| PROC-3 **Critical** | Resource limits, bounded kernel objects | `setrlimit` ignored (`system_syscalls.c:91`); unbounded threads/processes; fixed 8 MB heap, 16 KiB per pipe (`pipe.c:92`); global pools of 64 Unix sockets, 16 shm, 64 handles: one client can lock out the compositor | Per-process rlimits with soft/hard + `CAP_SYS_RESOURCE`; enforce NOFILE, NPROC, AS/DATA, STACK, CPU, FSIZE, SIGPENDING, MEMLOCK, NICE, RTPRIO; pools become dynamic, owner-charged objects | Fork bomb as uid 1000 hits `EAGAIN`, compositor stays responsive | `OCARINA-ABI-RLIMIT-OK` | PROC-2, SEC-8, S5 | M |
+| PROC-4 **Critical** | Out-of-memory handling, OOM killer | Page-table allocation failure halts forever (`vmm.c:22-26`), reachable from user mmap/fork; fault-path OOM gives SIGSEGV (`address_space.c:265`) | Errors propagate from `vmm_map_page`; `oom_kill()` picks largest RSS adjusted by `oom_score_adj`, never PID 1, waits on a wait queue; emergency reserve; `[oom] killed pid N`; reclaim page cache first (after S6) | A runaway allocator is killed; system keeps running | Smoke boot with `-m 256M` runs a memory hog, greps `[oom] killed` and later markers | PROC-2 (S5 for the heap side) | M |
+| PROC-5 **Critical** | Job control, controlling terminal, pseudo-terminals | SIGSTOP/TSTP/TTIN/TTOU treated as ignored (`signal.c:45`); `WUNTRACED` never reported; one global foreground group (`fd.c:72`); no `/dev/ptmx`, `/dev/pts` | Stopped state for thread groups, SIGCONT, `WUNTRACED`/`WCONTINUED`/`waitid`; pty driver with line discipline (canonical, echo, ISIG), termios ioctls, TIOCSCTTY/TIOCGPGRP/TIOCSPGRP/TIOCGPTN/TIOCSPTLCK, window size + SIGWINCH; session SIGHUP. Pty may be a separate ticket | `busybox sh` on a pty handles `&`, `fg`, `^Z`, `bg`, `^C` | `OCARINA-ABI-JOBCONTROL-OK` | PROC-1 | L |
+| SEC-10 Can wait | CPU vulnerability mitigations, KASLR | Direct map of all RAM in every process, no KPTI (`vmm.c:94`); no `array_index_nospec` in dispatch (`syscall.c:34`), no `lfence` after `swapgs`; no retpoline/IBRS/`verw`; fixed kernel address | CPUID/ARCH_CAPABILITIES detection; KPTI with PCID; Spectre v1 barriers, retpoline flags, `verw`, `PR_SET_SPECULATION_CTRL`; `/sys/devices/system/cpu/vulnerabilities/*`; PIE kernel + Limine KASLR | KPTI active on `-cpu Skylake-Client`, status files correct | Extra boot greps `[CPU] KPTI on` | SEC-7, S1 | L |
+| SEC-11 Can wait | seccomp-bpf, no_new_privs | Chrome sandbox, Flatpak, Steam runtime need it; U7 needs per-app syscall policy | `seccomp` strict/filter, cBPF verifier + interpreter, inherited ref-counted filters, all return actions, TSYNC; O(1) fast path without filters | libseccomp tests and Chrome's seccomp self-check pass | `OCARINA-ABI-SECCOMP-OK` | SEC-8, SEC-2 | L |
+| SEC-12 Can wait | Namespaces (user, PID, mount, net, UTS, IPC) | Steam's pressure-vessel runtime (Proton games!) needs user + mount namespaces, so this is on the U3/U4 path; `linux_pid()` returns the global pid everywhere (`task.c:60`) | `struct pid` per namespace level; user namespace with uid/gid maps; per-process mount table, `pivot_root`/`chroot`/bind mounts; network namespaces; `unshare`, `setns`, `/proc/<pid>/ns/*` | `bwrap --unshare-all --ro-bind / / sh -c 'id; echo $$'` shows mapped uid and PID 1 | `OCARINA-ABI-NAMESPACES-OK` | PROC-6, SEC-8, SEC-9, PROC-1 | XL |
+| PROC-6 Can wait | PID allocator, pidfd, parent-death signal | PIDs from an ever-growing counter truncated to int32 (`process.c:31`, `task.c:60`); no pidfd; no `PR_SET_PDEATHSIG`; linear lookups (`task.c:64`) | IDR-style allocator with `pid_max` and reuse, ref-counted `struct pid` (do with S8's PID hash); `pidfd_open`, `CLONE_PIDFD`, `pidfd_send_signal`, `waitid(P_PIDFD)`, pollable pidfd; `PR_SET_PDEATHSIG` | Polling a pidfd wakes on exit; PIDs wrap without collisions | `OCARINA-ABI-PIDFD-OK`; debug build with tiny `pid_max` | S8, PROC-1 | M |
+| PROC-7 Can wait | ptrace, `process_vm_readv/writev`, core dumps | Crash reporters, gdb, strace, Wine debugging; fatal signals only print a serial line (`signal.c:214`) | ptrace attach/seize, peek/poke via SEC-2, registers, single-step, syscall stops, fork/exec events; Yama-style restriction; `process_vm_*`; ELF core dumps with `RLIMIT_CORE` | `strace busybox true` and gdb breakpoints work; non-parent uid 1000 gets `EPERM` | `OCARINA-ABI-PTRACE-OK` | PROC-5, SEC-8, SEC-2 | L |
+
+Changes to earlier tickets: H5-3 loses "cryptographic getrandom" (→ SEC-5) and "init process" (→ PROC-1); Q2 loses
+"zombie handling without init" (→ PROC-1) and coordinates kernel-stack allocation with SEC-7; S1 depends on SEC-2;
+S5 also removes the fixed global pools that PROC-3 charges to owners.
+
+Architectural risks found:
+- Direct user-pointer dereferences in about 190 syscalls: every new syscall copies the pattern. Do SEC-2 before S1 and before the Chrome bring-up (U2).
+- The global PID is used everywhere, but Proton games inside Steam's runtime need PID and user namespaces: add `struct pid` (PROC-6) early.
+- Single-user design: the U7 permission prompts have nothing to enforce until SEC-8 and SEC-9 exist.
+- Fixed 8 MB heap and tiny global pools make any process a denial-of-service on the whole system (PROC-3/PROC-4 need S5).
+- The kernel launches programs itself and runs a disk autostart hook: no place for supervision or privilege dropping until PROC-1.
+- No KPTI and guard-less kernel stacks in the direct map: design SEC-7 so SEC-10 fits later without redoing the entry paths.
+
+## Audit: boot, power, reliability, installation (2026-12-12, read-only)
+Overlaps merged: OOM handling is PROC-4 (this audit's REL-4 adds: compositor and init get `oom_score_adj=-1000`, test
+`OCARINA-OOM-SURVIVED` in a 512 MiB VM). IST stacks and kernel-stack guard pages are SEC-7. The Limine base revision is
+SEC-3 (BOOT-3 builds on it).
+
+| ID | Feature | Why it matters (evidence) | Implementation requirements | Acceptance criteria | Automated tests | Depends on | Size |
+|----|---------|---------------------------|-----------------------------|---------------------|-----------------|------------|------|
+| BOOT-1 **Critical** | Panic and fault diagnostics visible on real hardware | `exception_dispatch` prints 5 values then `cli; hlt` (`idt.c:72-88`): no registers, backtrace, symbols, thread; serial only, framebuffer mirror off (`main.c:168`), laptops have no serial port; ad hoc `for(;;) hlt` fatal paths (`main.c:172,193`, `vmm.c:21,126`); a user fault in a PE/Mach-O process halts the OS (`signal.c:283`) | One `kernel_panic()`; full trap frame + CR0/2/3/4, CPU, thread, PID; frame-pointer backtrace with an embedded sorted symbol table (second link pass); NMI IPI stops other CPUs; lock-free panic console that forces the framebuffer on; ring-3 faults in any personality kill only that process; fix stale "4 KiB stack" in `docs/drivers/platform.md:41` | Kernel NULL dereference prints `[PANIC]`, registers and `Call trace:` with names on serial and screen; faulting `wintest.exe` is killed, system keeps running | Extra boot writes `c` to `/proc/sysrq-trigger`; grep `[PANIC]`, `Call trace:`, a symbol; QMP `screendump` pixel check | SEC-7 (IST, guard pages); before HW | M |
+| BOOT-2 **Critical** 🟡 Partly done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5): the final `for(;;) sched_yield()` busy loop in `boot_flow.c` is gone and the countdown sleeps; remaining: everything else | Kernel command line, safe-mode and recovery entries | No executable-cmdline request (`limine_requests.c`); single entry in `boot/limine.conf`; 5 s kernel-drawn F2 countdown polling port 0x64 (`boot_flow.c:230-268`) then `for(;;) sched_yield()` (`:293`): breaks no-GUI-in-kernel and no-busy-wait | Parse `loglevel=`, `init=`, `nosmp`, `nomodeset`, `noshim`, `panic=`, `recovery`, `root=`; entries normal / safe (`nosmp nomodeset noshim`) / recovery (busybox shell on the framebuffer console); delete the countdown and F2; the boot thread exits | Boot about 5 s faster; `nosmp` prints `[SMP] disabled by command line`; recovery reaches a shell; no spinning kernel thread | QEMU boot per entry (test `limine.conf` `default_entry`), grep markers | — | M |
+| BOOT-3 **Critical** | Correct UEFI runtime services, efivarfs | `firmware_enter_setup` calls `SetVariable`/`ResetSystem` through a physical pointer from the keyboard IRQ under any CR3 (`firmware.c:91-117`, `kbd.c:53,89`); no EFI memory map; no serialization or FPU save; `firmware_shutdown` is dead code (`firmware.c:127`) | Request the EFI memory map; dedicated EFI page map (or `SetVirtualAddressMap` once); one wrapper: CR3 switch, FXSAVE, global lock, thread context only; `GetVariable`, `GetNextVariableName`, `QueryVariableInfo`; `/sys/firmware/efi/efivars`; wire `firmware_shutdown` into PWR-2 or delete it | `efibootmgr -v` lists OVMF entries; `OsIndications` + reboot enters setup | UEFI boot with writable VARS copy runs static `efibootmgr`, grep `Boot0000` | SEC-3 | M |
+| PWR-1 **Critical** | Port uACPI: AML, namespace, SCI, GPEs, fixed events, EC | No AML interpreter (`acpi.c:1`); `\_S5` found by byte scan (`acpi.c:251`); never enters ACPI mode properly; SCI never routed; no `_PRT`, `_PIC(1)`, `_OSI`, `_PTS`. Battery, lid, buttons, EC, thermal, `_CST`, `_CPC`, S3/s2idle, backlight, `_OSC` all wait on this | Port **uACPI** (MIT; ACPICA as fallback); kernel API on our primitives. Hidden prerequisite: **MMIO unmap + free-range allocator** (`vmm_map_mmio` is a bump allocator, `vmm.c:116`); sleepable mutexes/events, work queue, generic GSI routing with polarity (`io_apic.h:8`); `_PIC(1)`, `_OSI` like Windows 10/11; fixed events + GPEs; EC driver driven by its GPE; `_PRT` lookup for INTx; replace the `_S5` scan | `[ACPI] namespace loaded (N objects)`; SCI costs no idle CPU; QEMU power button raises an event | q35 boot + QMP `system_powerdown`, grep `[ACPI] power button` (EC needs real hardware) | Q3, Q5 | XL |
+| PWR-2 **Critical** | Orderly shutdown and reboot | No `reboot(2)` (syscall 169); `acpi_power_off`/`acpi_reset` unreachable from userspace; nothing flushes or unmounts before S5, so FAT volumes corrupt | `reboot(2)` with Linux magic/commands; sequence: SIGTERM→SIGKILL via init, `sync` + unmount (REL-1), driver `shutdown` hooks (NVMe CC.SHN, stop DMA/NICs), `_PTS(5)`, EFI `ResetSystem` → ACPI S5 → halt; reboot via FADT reset register then 8042; power button → userspace power key, kernel fallback | busybox `poweroff`/`reboot` work on pc, q35, UEFI; FAT32 dirty bit clear after power-off | Boot runs `poweroff -f`, QEMU exits without exception; host `dosfsck -n` on the image | REL-1, PWR-3, PROC-1 (BOOT-3 optional) | M |
+| PWR-3 **Critical** | Driver model with power hooks, sysfs | No device/driver abstraction: drivers scan PCI once in fixed order from `kmain` (`pci.h:36-55`, `main.c:302-311`); no probe/remove/shutdown/suspend/resume, no PCI config save/restore, no `/sys`, no block nodes in devfs (`devfs.c:319`) | `device_t` tree + `driver_t` with ID tables and probe/remove/shutdown/suspend/resume/runtime PM; PCI, USB, ACPI bus matching; PCI config/BAR/MSI-X save-restore, D0/D3hot; reverse-order suspend; shim `dev_pm_ops` mapping; minimal sysfs (`/sys/devices`, `/sys/bus/pci/devices`, `/sys/class/{block,net,power_supply,backlight,thermal}`); `/dev/sdX`, `/dev/nvmeXnY`; convert all drivers | All drivers bind through the model; `ls /sys/bus/pci/devices` matches the scan; debug device suspend/resume keeps disk, network, display working | q35 boot: debug suspend/resume cycle, then sector read + ARP round trip | Q2; coordinate H7-2 and the graphics track's sysfs | L |
+| PWR-4 **Critical** 🟡 Partly done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5): ARAT check and the tickless idle (no timer interrupts on idle APs); remaining: MWAIT C-states, governor, HPET broadcast, sysfs residency, the 100 Hz `kernel_services_thread` polling (S7) | CPU idle with MWAIT C-states | Idle is `sti; hlt` only and the BSP rarely gets there (`kernel_services_thread` loop `main.c:149`, boot spin, 100 Hz tick); no package C-states → a fraction of Linux battery life | Idle driver with MWAIT hints (Intel per-model tables like `intel_idle`; `_CST`/`_LPI` elsewhere, HLT fallback); TEO/menu-style governor from the next timer event; ARAT check, else TSC-deadline or HPET broadcast; residency in `/sys/devices/system/cpu/cpuN/cpuidle` | Idle desktop under 1% busy per CPU over 10 s; C-state visible; PC8+ residency on real laptops | QEMU: busy-time and wake-up counts; residency on real hardware | S7, S3 (extend S3 with ARAT/broadcast), PWR-1 | M |
+| PWR-5 **Critical** | CPU frequency scaling | No P-state code at all: no turbo in games, high clocks on battery | Intel HWP via MSRs (can land before PWR-1); AMD `amd-pstate` via `_CPC`; `_PSS`/`_PCT` fallback; EPP by AC/battery; `/sys/devices/system/cpu/cpufreq` ABI; event driven, no governor tick | On Intel: HWP on, turbo under load, low idle clock, EPP changes on unplug | QEMU: `[CPUFREQ] no HWP/CPPC` graceful path; rest on real hardware | PWR-1, PWR-7, S1 | M |
+| PWR-6 **Critical** 🟡 Partly done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5): `system_timer_resynchronize()` for the clock after resume and the CPU offline/online design (docs/scheduler.md); remaining: everything else | Suspend-to-RAM (S3) and s2idle | No suspend at all; many 2020+ laptops only have s2idle | Freeze userspace; device suspend (PWR-3); APs offline (extend S1 with CPU hotplug); `_PTS(3)`/`_TTS`; save CPU state (GDT, IDT, TSS, CRs, EFER, syscall MSRs, GS bases, PAT/MTRR, LAPIC, IOAPIC, timer); real-mode wake trampoline below 1 MiB in the FACS vector; restore, TSC resync, `_WAK`; s2idle: D3, LPS0 `_DSM`, deepest MWAIT, wake on GPE; `/sys/power/state`, `mem_sleep` | 20 suspend/resume cycles in a row with disk, network, display, USB working; lid-close suspend and SLP_S0 on real hardware | QEMU S3: `pc` + `-global PIIX4_PM.disable_s3=0`, q35 + `ICH9-LPC.disable_s3=0` + OVMF; QMP `query-status` → `system_wakeup`, grep `[PM] resumed` + disk marker | PWR-1, PWR-3, S1, S3 | XL |
+| PWR-7 **Critical** | Laptop ACPI devices: battery, AC, lid, buttons | None exist: no low-battery shutdown, no lid action | ACPI drivers on PWR-1/PWR-3, event driven (`Notify`, EC `_Qxx`): battery PNP0C0A `_BIF`/`_BIX`/`_BST` (coarse ≥60 s re-read while discharging), AC ACPI0003 `_PSR`, lid PNP0C0D, buttons; `/sys/class/power_supply/{BAT0,AC}`; evdev `KEY_POWER`, `KEY_SLEEP`, `SW_LID`; kernel emergency action at critical battery | Correct battery % and charging state, lid events, power key on a real laptop | QEMU: test SSDT (`iasl`) via `-acpitable` with static battery/AC/lid, grep `/sys/class/power_supply/BAT0/capacity`; `system_powerdown` | PWR-1, PWR-3 | L |
+| REL-1 **Critical** | Block cache flush, real `fsync`/`sync` | No flush in `block_device_t` (`block.h:13-22`), no FLUSH/NVMe Flush in any driver; `sync` is a no-op (`file_syscalls.c:623`), `fsync` only validates the fd (`:645`): data lost on power-off | `flush` (+ optional FUA): AHCI 0xEA, ATA 0xE7, NVMe Flush when VWC, virtio-blk `T_FLUSH`; FAT write ordering + dirty bit; `fsync`/`fdatasync`/`sync`/`syncfs` → filesystem sync + device flush | Data written before "fsync done" survives `kill -9` of QEMU; dirty bit set after kill, clear after poweroff | Two boots on one FAT image with `cache=writeback`, first killed | — (coordinate with the filesystem track) | M |
+| REL-2 **Critical** | Kernel log ring, log levels, `/dev/kmsg`, `syslog(2)` | Every message is a synchronous `serial_puts` at 38400 baud busy-waiting per character (`serial.c:19,27`), about 260 µs per char in hot and IRQ paths; no levels, timestamps, buffer; no `dmesg` | `log_write(level, …)` into one MPSC ring (64–128 KiB static) with seq/timestamp/level/CPU; console sinks (serial 115200, framebuffer) drained by a worker woken via a wait queue; panic synchronous; `/dev/kmsg` Linux format, `syslog(2)` actions 2,3,4,9,10; route `serial_puts` and the shim's `printk` | `busybox dmesg` shows timestamped boot log; no serial busy-wait outside panic | Step 6 runs `dmesg \| grep "All subsystems ready"` | — | M |
+| REL-3 **Critical** 🟡 Partly done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5): empty per-CPU machine-check hook in `cpu_initialize_current`; remaining: CR4.MCE, MCA banks, CMCI, #MC and NMI handlers | Machine-check and NMI handling | CR4.MCE never set (`main.c:181`): a machine check silently shuts the CPU down; no MCA banks, no CMCI; NMI and #MC in user mode become SIGSEGV for an innocent process (`signal.c:277`) | Per CPU: CR4.MCE, `MCG_CAP`, enable banks, clear stale status, CMCI via LAPIC; #MC handler on IST (log, panic on uncorrectable); NMI dispatcher (watchdog, panic stop, unknown NMI); exclude vectors 2 and 18 from signal mapping | Corrected error logged and system continues; fatal error shows a panic; NMI kills no process | HMP `mce …` (corrected and fatal) and `nmi`, grep `[MCE]`, `[NMI]` | BOOT-1, SEC-7 | M |
+| INST-1 **Critical** | Installer: GPT layout, ESP, persistent root | Root is ramfs from boot modules (`main.c:233-292`): nothing persists; whole-disk `sd`/`vd` mounts only (`disk_mount.c:14-40`); no block nodes; ISO only, no `BOOTX64.EFI` for a disk ESP, `disk.img` unused (`Makefile:358`) | Reuse unmodified `sgdisk`/`sfdisk`, `mkfs.fat`, `mkfs.ext4`, `efibootmgr` through the ABI (needs block nodes, `BLKGETSIZE64`/`BLKSSZGET`/`BLKRRPART`, partition rescan); ESP (FAT32 + Limine) + ext4 root + optional swap; boot entry via efivarfs; `root=` switches from ramfs; boot modules become files; OOBE disk step with explicit wipe confirmation | Install to `disk.img` from the ISO (UEFI and BIOS), boot from the disk alone, reach the compositor with root on ext4 | Scripted non-interactive install boot, then a second boot without `-cdrom`; grep `[VFS] root on sda2`, `[comp] listening` | H5-2 (extend with `BLKRRPART`, `/dev/sdXN`, NVMe namespaces), BOOT-2, BOOT-3, PWR-3, REL-1 | XL |
+| INST-2 **Critical** 🟡 Partly done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5): empty per-CPU microcode hook in `cpu_initialize_current` runs on every CPU before it schedules; remaining: firmware files and the microcode loader | Firmware files and microcode | `request_firmware` reads `/lib/firmware`, which is never created (`firmware.c:12-41`, `main.c:245`); linux-firmware ships `.zst`/`.xz`; amdgpu, i915 GuC/HuC/DMC, iwlwifi, Bluetooth need firmware; no early microcode update | `/lib/firmware` on disk (INST-1), Limine `fw:<path>` modules until then; try `.zst`, `.xz`, plain (in-kernel zstd, GPL-compatible); firmware packages split per vendor; early microcode module applied on every CPU before SMP and after resume; later fwupd/LVFS capsules | `request_firmware` loads a `.zst` blob; `[UCODE] revision X -> Y` on real hardware | Shim boot loads a compressed test firmware and checks its checksum | INST-1 (module path independent) | M |
+| BOOT-4 Can wait | Secure Boot chain, TPM measured boot (U5) | No `#blake2b` hashes in `limine.conf`, unsigned EFI binary: won't boot with Secure Boot on; no TPM driver or PCR measurements (needed for anti-cheat attestation) | Hash kernel + modules, `limine enroll-config`, sign (shim + MOK or own `db` key); TPM 2.0 CRB/TIS via the `TPM2` table; TCG event log, PCR extends (PCR 8/9 conventions), `/dev/tpm0`, `/dev/tpmrm0`; lockdown under Secure Boot | Boots under enforcing OVMF Secure Boot, modified module refused; `tpm2_pcrread` shows PCRs | OVMF secboot + `q35,smm=on` + enrolled VARS; swtpm + `tpm-crb` | BOOT-3, INST-1 | L |
+| INST-3 Can wait | Atomic A/B updates, boot counting, rollback | No update mechanism; one boot entry: a bad update bricks the machine | Two read-only system slots + writable `/home`, `/var`; updater writes the inactive slot, verifies a signature, switches default; boot counting on the ESP, userspace marks good (like `systemd-bless-boot`); check Limine for boot-next first, else write-then-rename of an included file (needs FAT rename) | Broken slot rolls back automatically after N tries | QEMU with `panic=1` reboots: three failures then `[BOOT] slot B` | INST-1, BOOT-1, BOOT-2, BOOT-4 | L |
+| REL-5 Can wait | Persistent crash logs (pstore), reboot after panic | Panic halts forever and its log is lost | On panic write ring tail + dump to ACPI ERST, EFI variables or ramoops; next boot exposes `/sys/fs/pstore/*`, prints `[pstore] previous boot crashed`; `panic=<s>` reboots | Crash log from boot N readable in boot N+1 | QEMU `-device acpi-erst` with file-backed memory across two boots | BOOT-1, REL-2 | M |
+| REL-6 Can wait | Watchdogs: soft/hard lockup, hung task, hardware | No watchdog: an interrupts-off loop hangs forever | Soft lockup check from timer events; hard lockup via PMU NMI or cross-CPU heartbeat; hung-task report after 120 s; iTCO and i6300esb as `/dev/watchdog`, pinged by init; no periodic thread | Deliberate `cli; jmp .` is reported and reboots; userspace ping keeps it alive | q35 `-device i6300esb -action watchdog=poweroff`, expect QEMU exit after the hang | REL-3, S1, PROC-1 | M |
+| REL-7 Can wait | PCIe AER, firmware-first errors (APEI) | AER capability never parsed, no HEST/GHES, no `_OSC` (so no native AER, hotplug, ASPM) | `_OSC` negotiation; AER on root ports with MSI handler, link reset/recovery through driver callbacks; GHES as HEST requests | Correctable error logged; uncorrectable resets the link and the driver recovers | HMP `pcie_aer_inject_error` behind `pcie-root-port` | PWR-1, PWR-3, REL-2 | M |
+| PWR-8 Can wait | Thermal zones and events | No thermal code: no passive cooling, no orderly `_CRT` shutdown, no LAPIC thermal LVT | ACPI `_TMP`, `_CRT`, `_HOT`, `_PSV`, `_ACx` (poll only if `_TZP` asks); package/core thermal MSRs + LAPIC interrupt; passive cooling clamps cpufreq; `_CRT` → PWR-2; `/sys/class/thermal` | Zone above `_CRT` triggers orderly power-off with a log line | Test SSDT with `_TMP > _CRT`, expect `[THERMAL] critical` and QEMU exit | PWR-1, PWR-2, PWR-5 | M |
+| PWR-9 Can wait | Backlight | No brightness control | ACPI video LNXVIDEO (`_BCL`/`_BCM`/`_BQC`, hotkeys → evdev brightness keys); native GPU backlight via the shim, preferred like Linux; `/sys/class/backlight`; restore on resume | Brightness changes via sysfs and hotkeys on a real laptop | Test SSDT with LNXVIDEO `_BCM` storing into a Name, read back | PWR-1, PWR-3, H7-2 | S |
+
+Changes to earlier tickets: S1 also gets CPU offline/online plus per-CPU microcode, MCA banks and LAPIC LVT setup; S3 also
+gets the ARAT check, TSC-deadline/HPET broadcast for deep C-states and clock resync after resume; H5-2 also gets
+`BLKRRPART`, `/dev/sdXN` nodes and NVMe namespaces as mount sources; PROC-1 (init) runs the shutdown sequence and pings
+`/dev/watchdog`.
+
+Architectural risks found:
+- One gate for every laptop feature: the AML interpreter (PWR-1), which itself needs MMIO unmap, sleepable locks, a work queue and generic GSI routing.
+- No driver model: suspend, hotplug, runtime PM, sysfs and the shim's `dev_pm_ops` (required by amdgpu/i915) need PWR-3; do it before H7-2 brings big drivers in on the old pattern.
+- Nothing persists: firmware, logs, updates, installs and crash dumps all need a disk root (INST-1).
+- Polling defeats power work: C-states and P-states give nothing until S7, S3 and BOOT-2 remove the spinning.
+- Single-CPU assumptions (`gdt_set_tss_rsp0` only on CPU 0, global `current`): design CPU hotplug into S1 now.
+- Silent failures and data loss on real hardware unless BOOT-1, REL-1 and REL-2 land before the HW round.
+
+## Audit: filesystems, networking, graphics/input, compatibility (2026-12-12, read-only, verified at `ab0e852`)
+Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's extra points: `EROFS` on read-only mounts, persisting chmod/chown, `fchown`); FS-4 extends REL-1 (unlink-while-open on FAT, FAT rename, FSInfo, `msync`); COMPAT-5 is SEC-11 + SEC-12 + PROC-7 (mount/bind mounts/tmpfs/`pivot_root` go into SEC-12); NET-5 shares the netlink socket core with the Wi-Fi track's generic netlink (one core, two families); the `/dev/urandom` part of the H5-3 extension is SEC-5.
+### Critical blockers
+
+#### FS-1 Make the on-disk parsers safe against corrupt or hostile disks  [Critical]  Complexity: M
+- **Why it matters:** a corrupt or crafted USB stick or disk image can hang or crash the kernel:
+  - ext2: `block_size = 1024 << s_log_block_size` is never range-checked, so a large shift is undefined behaviour and the allocation is huge (`kernel/vfs/ext2.c:337`). `descriptor_size` is not checked either (`ext2.c:343`).
+  - ext2 extent walk: the entry count is not limited by `eh_max` or by the block size, so it reads past the buffer. The depth loop has no bound, so an index block that points to itself loops forever (`ext2.c:152-177`).
+  - ext2 directories: `name_length` is never compared with `rec_len`, so up to 255 bytes are read past the end of the block (`ext2.c:254-265`). Inode numbers are not checked against `s_inodes_count`.
+  - FAT: the mount never checks that the FAT region covers `cluster_count + 2` entries (`fat.c:658-680`). `fat_set` can then write FAT entries into the second FAT copy, the root directory or file data.
+  - FAT: `free_chain` loops forever on a cyclic chain (`fat.c:170-176`). An I/O error in `fat_get` returns end-of-chain (`fat.c:120`), so the file is silently truncated. `free_chain` ignores write errors.
+- **Implementation requirements:**
+  - Validate every superblock and BPB field against the spec: log block size from 0 to 6, descriptor size a power of two from 32 to block size, inode size a power of two up to block size, and FAT size large enough for the cluster count.
+  - ext2: limit extent entries by `eh_max` and by the block size, require depth to drop by one per level (at most 5 levels), and check `name_len + 8 <= rec_len`.
+  - FAT: stop chain walks after `cluster_count` steps.
+  - Pass I/O errors up as `-EIO` and never treat them as end of data.
+  - Try the ext2 backup superblock when the primary one is bad.
+  - Mark a corrupt filesystem read-only (Linux `errors=remount-ro` behaviour) and log one line.
+- **Acceptance criteria:** none of the corrupted images below hangs, faults or causes a write to the device. Reads return `-EIO`. Clean images behave as they do today.
+- **Automated tests:** `make_linux_disks.sh` builds a set of corrupted images with `debugfs` or `dd` patches: an extent tree that loops, `rec_len` and `name_len` that overflow, a huge `s_log_block_size`, a FAT size that is too small, a cyclic FAT chain. Smoke step 6 attaches them and expects `[ext2] ... rejected` / `[FAT] ... rejected` lines and the boot to finish. `linux_abi_test` reading a cyclic file gets `EIO`.
+- **Dependencies:** none.
+
+#### FS-2 Real POSIX permissions and a complete credential model  [Critical]  Complexity: L
+- **Why it matters:**
+  - Nothing is checked. `faccessat2` ignores `mode` (`kernel/linux/file_syscalls.c:363-368`). `open`, `unlink`, `exec` and `create` never compare uid or gid with the file mode.
+  - A process has only `uid` and `gid` (`kernel/linux/task.h:54`). There is no effective, saved or filesystem uid, no supplementary groups and no capabilities.
+  - `chmod` and `chown` change only the in-memory vnode, succeed even on read-only ext4 (they should fail with `EROFS`) and are lost on reboot (`file_syscalls.c:575,583,593`). `fchown` is a no-op (`file_syscalls.c:662`).
+  - Permission prompts (U7), multi-user setups, the sandboxes in COMPAT-5 and `SO_PEERCRED` in COMPAT-6 all need this model first.
+- **Implementation requirements:**
+  - Add a `credentials_t` shared by reference and copied on change: real, effective, saved and filesystem uid and gid, a group list and capability sets (effective, permitted, inheritable, bounding).
+  - Make `set*uid`, `set*gid`, `setgroups` and `setfs*` follow Linux rules. Add `capget` and `capset`.
+  - Add one helper, `vfs_permission(vnode, credentials, MAY_READ/WRITE/EXEC)`, that applies owner, group and other bits plus `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH`, including search permission on every directory walked in a path. Call it from open, exec, create, unlink, rename and `access`.
+  - Apply the sticky bit and setuid/setgid on exec.
+  - Add a vnode `setattr` operation so mode, owner and times persist (ext4 once H5-2 lands). FAT uses `uid=`/`gid=`/`umask=` mount options, as Linux vfat does. Read-only mounts return `EROFS`.
+  - Ship `/etc/passwd` and `/etc/group`.
+- **Acceptance criteria:**
+  - A process with uid 1000 cannot open a 0600 root file (`EACCES`).
+  - `access(W_OK)` respects the mode bits.
+  - `chmod` on ext4 returns `EROFS`.
+  - `setresuid` drops privileges and the drop cannot be undone.
+- **Automated tests:** a new `OCARINA-ABI-PERMISSIONS` area in `linux_abi_test.c` that forks, calls `setresuid(1000)` and checks open, unlink, exec and access on prepared files.
+- **Dependencies:** none. This makes the uid model concrete for U7.
+
+#### FS-3 File locking: `flock`, POSIX record locks and open-file-description (OFD) locks  [Critical]  Complexity: M
+- **Why it matters:**
+  - `F_GETLK` always reports unlocked, and `F_SETLK`/`F_SETLKW` always succeed (`file_syscalls.c:218-224`).
+  - `flock` is a no-op (`file_syscalls.c:644`).
+  - `F_OFD_*` returns `EINVAL`.
+  - Programs that rely on locks will corrupt data without any error: wineserver (`NtLockFile`), SQLite (Steam, Chrome, Firefox), dpkg lock files (U2) and single-instance apps such as Steam.
+- **Implementation requirements:**
+  - Keep a lock list per inode, with owner identity matching Linux:
+    - POSIX locks belong to the process and are dropped on any `close` of that file.
+    - OFD and `flock` locks belong to the open file description.
+  - Merge and split byte ranges.
+  - `F_SETLKW` and blocking `flock` sleep on a per-inode wait queue, are interruptible (`EINTR` / `ERESTARTSYS`) and detect deadlock (`EDEADLK`) on the POSIX wait-for graph.
+  - Release locks on close and on exit.
+  - Locks must be keyed by a stable inode identity, which needs the VFS refcount work in Q2.
+- **Acceptance criteria:**
+  - A second process sees the first process's lock through `F_GETLK` with the correct pid.
+  - `F_SETLKW` blocks until the holder exits.
+  - `flock(LOCK_EX | LOCK_NB)` returns `EWOULDBLOCK`.
+  - An AB/BA lock order returns `EDEADLK`.
+  - No leaks after 200 lock/unlock cycles (Q1).
+- **Automated tests:** `OCARINA-ABI-LOCKS` with fork and pipe synchronisation on ext4, FAT and tmpfs files.
+- **Dependencies:** Q2 (vnode refcount and identity).
+
+#### FS-4 Durability: device cache flush, `fsync`, unlink-while-open and FAT consistency  [Critical]  Complexity: M
+- **Why it matters:**
+  - `fsync`, `fdatasync`, `sync` and `msync` are no-ops (`file_syscalls.c:623,645-646`, `memory_syscalls.c:155`).
+  - The block layer has no flush operation (`kernel/block/block.h:13-22`), so data left in the drive's write cache is lost on power failure.
+  - FAT `unlink` frees the cluster chain even while the file is still open (`fat.c:629-632`). Open descriptors then read and write clusters that another file may already own, which corrupts data across files.
+  - FAT has no `rename` (`fat_ops`, `fat.c:636-639`), so atomic saves (write a temp file, then rename) fail. There is no dirty-volume bit (FAT32 `FAT[1]` bit 27) and FSInfo is ignored.
+  - Every write rewrites the whole cluster and the directory entry (`fat.c:219-224,419-423`).
+- **Implementation requirements:**
+  - Add a `flush` callback to `block_device` and implement it in every disk driver: ATA `FLUSH CACHE EXT`, NVMe Flush, `VIRTIO_BLK_T_FLUSH`, and SCSI `SYNCHRONIZE CACHE` for USB storage.
+  - Add a vnode `fsync` operation. `fsync`, `fdatasync`, `syncfs` and `sync` write back and then flush.
+  - Support orphan inodes: unlink removes only the name, and the clusters or blocks are freed on the last close.
+  - FAT:
+    - Implement `rename`: same-directory and cross-directory moves, with the `..` entry rewritten for directories.
+    - Set the dirty bit at mount and clear it at clean unmount or `sync`. Warn when mounting a dirty volume.
+    - Read and update FSInfo.
+    - Order writes as data, then FAT, then directory entry.
+  - Flush all mounts at shutdown and reboot.
+- **Acceptance criteria:**
+  - Unlinking an open FAT file and then writing 1 MiB to another file leaves the first descriptor's data intact.
+  - `rename` replaces the target atomically.
+  - After `fsync` and a QEMU hard kill (`-no-shutdown` + `quit`), the data is in the image (checked with host `mtools`).
+- **Automated tests:** an `OCARINA-ABI-DURABILITY` area, plus a smoke step that kills QEMU after `fsync` and checks the FAT image on the host with `fsck.vfat -n` and `mtype`.
+- **Dependencies:** Q2 (vnode refcount for orphans).
+
+#### NET-1 Harden IPv4 input; add ICMP, loopback and a non-blocking ARP cache  [Critical]  Complexity: M
+- **Why it matters:**
+  - `ip4_rx` never checks `ntohs(ip->len) <= len` (`kernel/net/core/net.c:219-230`). A remote host can make the stack read up to 64 KiB past the 2 KiB receive buffer. That data flows into UDP or TCP payloads, so kernel memory leaks to the network.
+  - The DHCP option parser reads past the end of the packet (`net.c:324-331`).
+  - The IP header checksum is not verified. There is no ICMP (no echo, no destination-unreachable, no fragmentation-needed / path MTU) and no fragment reassembly.
+  - There is no loopback. 127.0.0.1 is sent to the gateway through ARP (`net.c:237-242`) and received packets are dropped unless addressed to `g_my_ip` (`net.c:223`). Yet `/etc/hosts` maps `localhost` (`kernel/core/main.c:261`).
+  - `arp_resolve` spins on `pause` inside the syscall path (`net.c:175-181`), which breaks rule 5. ARP entries never expire.
+- **Implementation requirements:**
+  - Validate lengths and checksums at every layer.
+  - Add a `lo` interface (127.0.0.0/8) that hands packets back through a deferred queue (no recursion).
+  - Add ICMP echo reply, destination-unreachable for closed UDP ports, and handling of fragmentation-needed for path MTU (RFC 1191).
+  - Reassemble fragments (RFC 815) with a 30 s timeout and a total memory cap.
+  - Replace the spin with a neighbour cache (RFC 1122/4861 style states: incomplete, reachable, stale), a per-entry queue of pending packets, and retries driven by timers instead of spinning.
+  - Accept subnet broadcast.
+- **Acceptance criteria:**
+  - Crafted oversized or truncated frames are dropped and counted.
+  - `ping 127.0.0.1` and pinging the guest from the host work.
+  - No `pause` loops remain in `kernel/net`.
+- **Automated tests:**
+  - A kernel self-test feeds a table of malformed frames to `network_interface_receive` and expects `[net] self-test malformed frames dropped`.
+  - `linux_abi_test` opens a raw ICMP socket or a TCP connection to 127.0.0.1 (after NET-3).
+  - busybox `ping -c1 10.0.2.2` in smoke step 6 with `-netdev user`.
+- **Dependencies:** none. S7 later replaces polling with receive interrupts.
+
+#### NET-2 UDP sockets  [Critical]  Complexity: M
+- **Why it matters:**
+  - `socket(AF_INET, SOCK_DGRAM)` is accepted (`kernel/linux/socket_syscalls.c:204`) but has no data path:
+    - `inet_write` requires an established TCP connection (`socket_syscalls.c:156`).
+    - `sys_sendto` ignores the destination address (`socket_syscalls.c:414-420`).
+    - `recvfrom` zeroes the address length (`socket_syscalls.c:428`).
+    - UDP demultiplexing is a fixed table of 8 callbacks for kernel users only (`net.c:264-279`).
+  - So DNS (glibc `getaddrinfo`), multiplayer games, Steam networking, QUIC and mDNS cannot work.
+- **Implementation requirements:**
+  - A UDP protocol control block in a port hash table.
+  - `bind` (port 0 picks an ephemeral port), `connect` filtering, and `sendto`/`sendmsg` with addresses.
+  - `recvfrom`/`recvmsg` returning the source address, with `MSG_PEEK`, `MSG_DONTWAIT` and `MSG_TRUNC`.
+  - A receive queue per socket, limited by `SO_RCVBUF` bytes. Overflow drops the datagram, as Linux does.
+  - Checksum generation and verification, `SO_BROADCAST`, `SO_REUSEADDR`/`SO_REUSEPORT`, `IP_PKTINFO`, ICMP port-unreachable reported back as `ECONNREFUSED`, readiness through poll/epoll, and `recvmmsg`/`sendmmsg`.
+- **Acceptance criteria:** glibc `getaddrinfo` resolves a name through the configured DNS server. A UDP echo round trip over loopback and over the NIC works.
+- **Automated tests:** `OCARINA-ABI-UDP`:
+  - A UDP echo pair on 127.0.0.1.
+  - A small in-test DNS responder on 127.0.0.1:53 with a test `resolv.conf`, so `getaddrinfo("test.invalid")` works without internet.
+  - `-netdev user` DNS at 10.0.2.3 resolving `10.0.2.2.in-addr.arpa`, which is optional.
+- **Dependencies:** NET-1 (loopback, ICMP).
+
+#### NET-3 Rewrite TCP correctly per RFC 9293  [Critical]  Complexity: XL
+- **Why it matters:** the current TCP cannot carry data reliably.
+  - **Sending is broken.**
+    - Sequence numbers are compared with ring-buffer indices: `p->snd_nxt < p->tx_head` with `snd_nxt = ISS + 1` and `tx_head` starting at 0 (`kernel/net/tcp/tcp.c:166,224,404`). For almost every ISS nothing is ever sent.
+    - Data is read at `snd_nxt % size` but written at `tx_head % size`.
+    - `tx_tail` never moves on ACK, so `tx_avail` underflows after 64 KiB.
+  - **Receiving corrupts the stream.**
+    - Any segment is appended without checking `seq == rcv_nxt` or free space (`tcp.c:350-357`), so duplicates, reordering and overflow corrupt the stream.
+    - The advertised window is a constant (`tcp.c:140`).
+  - **The state machine and lifetimes are wrong.**
+    - A SYN is never retransmitted (`tcp.c:225,418`).
+    - An RST is accepted without sequence validation (`tcp.c:316`).
+    - The checksum is never verified on receive.
+    - `CLOSE_WAIT` sends FIN before the application closes, which breaks half-close (`tcp.c:431-435`).
+    - The 9th pending connection overwrites the listen backlog (`tcp.c:338-342`).
+    - An RST frees the PCB while the socket still points at it (`tcp.c:316`, `socket_syscalls.c:150`). The slot is then reused by another connection, so data can leak between connections.
+  - **Security and memory.**
+    - The ISS is predictable (`tcp.c:82`).
+    - 32 static PCBs with 128 KiB buffers each make 4 MiB of always-resident BSS (`tcp.c:29-31,77`), which breaks rule 5.
+- **Implementation requirements:**
+  - PCBs allocated per connection from a slab, with refcounts shared with the socket, in a 4-tuple hash table (this covers the TCP part of S8).
+  - Send and receive buffers that grow on demand up to `SO_SNDBUF`/`SO_RCVBUF`.
+  - A sequence-space ring and an out-of-order reassembly queue.
+  - The full RFC 9293 state machine, including simultaneous open and close.
+  - ISS per RFC 6528 (keyed hash), RST and SYN validation per RFC 5961, RTO per RFC 6298 (measured SRTT/RTTVAR, Karn's algorithm), and SYN and SYN-ACK retransmission.
+  - MSS option, persist timer for a zero window, keepalive, and a TIME_WAIT of 2×MSL.
+  - Connection errors reported through `SO_ERROR`. A nonblocking `connect` completes through `POLLOUT`, and `poll` reports `POLLHUP`/`POLLERR`.
+  - `shutdown(SHUT_WR)` sends FIN only then.
+  - All timers on the kernel timer facility, with no per-tick scan of every PCB.
+- **Acceptance criteria:**
+  - A 64 MiB transfer guest→host and host→guest has a matching SHA-256.
+  - Half-close works.
+  - 500 connect/close cycles leave no leaked PCBs (Q1).
+  - With a debug drop knob discarding 5% of segments, the transfer still completes intact.
+- **Automated tests:** `smoke_test.sh` starts a host Python TCP sink/echo, reached through `-netdev user,guestfwd=` or at 10.0.2.2. The `OCARINA-ABI-TCP` area runs the transfers, loopback client and server, half-close and a nonblocking connect to a refused port (`ECONNREFUSED` through `SO_ERROR`).
+- **Dependencies:** NET-1. Should land with S3 (timers) and S7 (receive interrupts), but can run on the tick.
+
+#### NET-4 DHCP per RFC 2131, per-interface configuration, routing table, and DNS/NTP configuration  [Critical]  Complexity: M
+- **Why it matters:**
+  - The DHCP transaction id is fixed at `0xDEADBEEF` (`net.c:300`).
+  - The REQUEST has no server identifier, option 54 (`net.c:338-345`).
+  - The lease time is ignored and the lease is never renewed or rebound (`net.c:361-363`), so real networks drop the host after the lease expires.
+  - When no router is offered, the gateway falls back to QEMU's 10.0.2.2 (`net.c:349`).
+  - The DNS servers in option 6 are ignored: `/etc/resolv.conf` is hard-coded to `nameserver 10.0.2.3` and `/etc/hosts` to 10.0.2.15 (`kernel/core/main.c:259-266`).
+  - There is one global IPv4 configuration (`kernel/net/core/net.h:34-38`), with no handling when the link goes down or comes back.
+  - Nothing sets the clock: `clock_settime`, `settimeofday` and `adjtimex` (syscalls 227, 164, 159) are missing, so TLS certificate checks depend on the CMOS clock. On a Windows dual boot the CMOS clock holds local time.
+- **Implementation requirements:**
+  - A DHCP client state machine per interface: INIT, SELECTING, REQUESTING, BOUND, RENEWING, REBINDING, INIT-REBOOT. Random transaction id, randomised exponential backoff, T1/T2/lease timers, and DHCPRELEASE at shutdown.
+  - Parse options 1, 3, 6, 15, 26, 42, 51, 54, 58, 59 and 121.
+  - IPv4 configuration per interface and a longest-prefix-match routing table.
+  - Rewrite `/etc/resolv.conf` atomically (temp file + rename) from the lease. Remove the hard-coded QEMU values.
+  - Add `clock_settime`, `settimeofday`, `adjtimex`/`clock_adjtime` so an unmodified userspace NTP client (`systemd-timesyncd` or `chrony`) can run with the option-42 servers.
+- **Acceptance criteria:**
+  - `resolv.conf` matches what the DHCP server sent.
+  - A lease expiring in the self-test drops the address, and renewal at T1 sends a unicast REQUEST.
+  - Unplugging and replugging the link (QEMU `set_link`) triggers INIT-REBOOT.
+- **Automated tests:**
+  - Smoke step 6 with `-netdev user,dns=10.0.2.3,domainname=ocarina.test`. `linux_abi_test` checks that `/etc/resolv.conf` contains `nameserver 10.0.2.3` and `search ocarina.test`.
+  - A kernel self-test feeds a scripted OFFER/ACK with a 4 s lease and expects `[DHCP] renewed` and `[DHCP] lease expired`.
+  - `set_link` through the QEMU monitor.
+- **Dependencies:** NET-2 (UDP), S3 (timers, preferred).
+
+#### NET-5 `AF_NETLINK` (route and uevent) and the `SIOCGIF*` ioctls  [Critical]  Complexity: L
+- **Why it matters:**
+  - Every family except `AF_UNIX` and `AF_INET` returns `EAFNOSUPPORT` (`socket_syscalls.c:212`).
+  - AF_INET sockets have no ioctl (`socket_syscalls.c:167-170`), so `SIOCGIFCONF`, `SIOCGIFINDEX` and `SIOCGIFADDR` return `ENOTTY`.
+  - Without netlink, glibc `getifaddrs`, `if_nameindex` and the `AI_ADDRCONFIG` handling in `getaddrinfo` fail. So do Wine's `iphlpapi` (`GetAdaptersAddresses`), Chrome's network-change notifier, NetworkManager and `ip`.
+  - `NETLINK_KOBJECT_UEVENT` is how udev learns about hotplug (COMPAT-2).
+- **Implementation requirements:**
+  - A netlink socket core: `SOCK_RAW`/`SOCK_DGRAM`, multicast groups, `nlmsghdr` framing, `NLM_F_DUMP`, ACK and error messages, and the `NETLINK_ROUTE` messages `RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`, `RTM_NEWADDR`/`RTM_DELADDR` notifications, with attributes encoded as in the Linux UAPI.
+  - `NETLINK_KOBJECT_UEVENT` broadcast.
+  - `SIOCGIFCONF`, `SIOCGIFFLAGS`, `SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFHWADDR` and `SIOCGIFMTU`.
+- **Acceptance criteria:** `getifaddrs` lists `lo` and `eth0` with their addresses. busybox `ip addr` and `ip route` print the configuration.
+- **Automated tests:** `OCARINA-ABI-NETLINK` covering `getifaddrs`, `if_nametoindex("lo") == 1`, and an `RTM_NEWADDR` notification received after DHCP.
+- **Dependencies:** NET-1 (`lo`), NET-4 (per-interface configuration).
+
+#### GFX-1 DRM state per open file, plus DRM master and seat rules  [Critical]  Complexity: M
+- **Why it matters:**
+  - DRM client state is kept per process, not per open file (`kernel/drm/drm.c:68-97`, `docs/drivers/graphics.md:72-76`). A process that opens `card0` and `renderD128` gets one GEM handle namespace. A `GEM_CLOSE` through one file then closes the other's handle, which Mesa and GBM do not expect.
+  - `SET_MASTER` and `DROP_MASTER` always succeed (`drm.c:329-330`), so any process, including a game, can modeset over the compositor.
+  - Process exit does not release the client (`graphics.md:110`).
+- **Implementation requirements:**
+  - Give vnode operations the open file, with private data per open, as Linux `struct file` does.
+  - Create a DRM client on each `open` and free it on the last `close` and on exit.
+  - Master rules: the first opener of the primary node becomes master. Only the master may call the KMS set ioctls (`-EACCES` otherwise). `DROP_MASTER` and `SET_MASTER` follow Linux, with root or the previous master allowed back in. Lease and auth stubs return correct errors.
+- **Acceptance criteria:**
+  - Two files opened by one process have separate handle namespaces.
+  - A non-master `SETCRTC` returns `EACCES`.
+  - Killing the master restores the firmware scanout.
+- **Automated tests:** extend `userspace/drm_test` with checks for two files, a non-master modeset attempt and handle isolation.
+- **Dependencies:** Q2 (vnode refcount).
+
+#### GFX-2 Universal planes, KMS properties and atomic modesetting  [Critical]  Complexity: L
+- **Why it matters:**
+  - Connectors report no properties (`kernel/drm/drm_mode.c:201`).
+  - `SET_CLIENT_CAP(ATOMIC)` returns `EOPNOTSUPP` and `UNIVERSAL_PLANES` returns `EINVAL` (`graphics.md:49`). The plane, property, ATOMIC, GETFB, CURSOR and WAIT_VBLANK ioctls are all missing (`graphics.md:67`).
+  - Real compositors (wlroots, KWin, Mutter, gamescope) and the U1 compositor need planes and properties, and gamescope needs atomic.
+- **Implementation requirements:**
+  - Plane objects: one primary and one cursor per CRTC. The cursor goes through the virtio-gpu cursor queue (`UPDATE_CURSOR`/`MOVE_CURSOR`).
+  - A generic property and blob registry: `MODE_ID`, `ACTIVE`, `CRTC_ID`, `FB_ID`, `SRC_*`/`CRTC_*`, `IN_FORMATS`, `type`, `EDID`, `DPMS`, `link-status`, `non-desktop`.
+  - The ioctls `GETPLANERESOURCES`, `GETPLANE`, `SETPLANE`, `OBJ_GETPROPERTIES`, `OBJ_SETPROPERTY`, `GETPROPBLOB`, `CREATEPROPBLOB`/`DESTROYPROPBLOB`, `CURSOR`/`CURSOR2`, `GETFB2`.
+  - `ATOMIC` with `TEST_ONLY`, `NONBLOCK`, `ALLOW_MODESET` and `PAGE_FLIP_EVENT`, using check-then-commit state objects.
+- **Acceptance criteria:**
+  - `modetest -p` lists the planes.
+  - libdrm's `atomictest`-style commit (and `kmscube`, once Mesa runs) flips through atomic.
+  - The cursor plane moves the hardware cursor.
+- **Automated tests:** `drm_test` adds atomic test-only plus a real commit, a cursor update and a property dump compared with expected IDs.
+- **Dependencies:** GFX-1.
+
+#### GFX-3 Asynchronous fences, vblank pacing and GPU hang recovery  [Critical]  Complexity: L
+- **Why it matters:**
+  - A page flip completes and sends its event at once (`drm_mode.c:277-295`). Games and compositors therefore have no vsync pacing: they spin at unlimited frame rate and burn CPU and GPU.
+  - Out-fences are always signalled because every submission is synchronous (`graphics.md:31-33,62`), so CPU and GPU never overlap.
+  - Command completion busy-polls with `pause` (`hal/display/virtio_gpu.c:371-382`).
+  - One timeout disables the GPU for good (`virtio_gpu.c:380`).
+- **Implementation requirements:**
+  - Complete virtqueue commands from the interrupt handler (with S7).
+  - A fence context per virgl ring. Real `sync_file` fds signalled by fence interrupts, and the `SYNCOBJ_*` ioctls including timeline points (Mesa and Vulkan need them).
+  - A software vblank timer per CRTC at the mode's refresh rate. Flips complete on the next vblank. Add `WAIT_VBLANK`, `CRTC_GET_SEQUENCE` and `CRTC_QUEUE_SEQUENCE`.
+  - Per-job timeouts. On a hang: reset the virtio device, re-create the scanout and the GEM resources still alive, mark the guilty context lost (`-ENODEV` on its next submit, so GL robustness reports a lost context), and keep the firmware console usable.
+  - Fold in the userspace compositor's 16 ms wake-ups (`userspace/compositor/compositor.c:408`): poll with no timeout and paint on flip events.
+- **Acceptance criteria:**
+  - Back-to-back flips are paced at 60 Hz ± 1 ms.
+  - An idle compositor makes 0 wake-ups per second.
+  - An injected never-signalling fence (debug knob) recovers within 2 s and the next client renders.
+- **Automated tests:** `drm_test` measures 30 flip intervals, polls an out-fence (it must become readable after `WAIT`), and runs the hang-injection path on the virgl machine.
+- **Dependencies:** S3 (timers), S7 (interrupts), GFX-2.
+
+#### INP-1 A proper evdev core: one node per device, events per open file, ioctls, correct keycodes  [Critical]  Complexity: M
+- **Why it matters:**
+  - **Fixed, shared nodes.** Only static `event0` and `event1` exist (`kernel/vfs/devfs.c:326-329`). Each has one global ring that every reader drains (`devfs.c:185-189`), so two readers steal each other's events.
+  - **Missing data.**
+    - Timestamps are always 0 (`devfs.c:171-177`).
+    - There is no ioctl operation (`devfs.c:249-250`), so `EVIOCGBIT`, `EVIOCGNAME`, `EVIOCGABS`, `EVIOCGRAB` and the others are missing.
+    - A keyboard event is followed by no `EV_SYN` (`hal/input/kbd.c:66`).
+  - **Wrong mouse data.** The mouse reports button presses only, never releases, and has no middle button or wheel (`hal/input/mouse.c:101-105`).
+  - **Wrong keycodes.** Raw set-1 scancodes go out without the E0 prefix (`kbd.c:65-66`), so Right Ctrl reads as Left Ctrl and the arrow keys read as keypad keys. USB HID reports are converted into synthetic set-1 scancodes.
+  - libinput, SDL, Wine's `winebus` and a Wayland compositor cannot work on top of this.
+- **Implementation requirements:**
+  - An `input_device` registry: name, IDs, capability bitmaps, absolute-axis info.
+  - `/dev/input/eventN` created and removed on hotplug.
+  - A client per open file with its own ring, and `SYN_DROPPED` on overflow.
+  - `CLOCK_MONOTONIC` timestamps, with `EVIOCSCLOCKID`.
+  - The ioctls `EVIOCGVERSION`, `GID`, `GNAME`, `GPHYS`, `GUNIQ`, `GPROP`, `GBIT`, `GKEY`, `GLED`, `GSW`, `GABS`/`SABS`, `GRAB`, `GREP`/`SREP`, `GMTSLOTS`.
+  - `EV_MSC/MSC_SCAN`, `EV_REP` autorepeat, and `EV_LED` writes that drive the PS/2 and USB keyboard LEDs.
+  - Tables mapping set-1 (with E0) and HID usages to `KEY_*` codes.
+  - The IntelliMouse wheel, buttons 4 and 5, and release events.
+  - Keyboard layouts stay in userspace (xkbcommon). `hal/input/kbd_layout.c` is for the kernel console only.
+- **Acceptance criteria:**
+  - `evtest` shows correct names, bits, timestamps and SYN framing.
+  - Right Ctrl reports `KEY_RIGHTCTRL` (97).
+  - Two readers both receive every event.
+  - Plugging a USB keyboard creates a new event node.
+- **Automated tests:** a smoke step sends keys and mouse movement through the QEMU monitor (`sendkey ctrl_r`, `mouse_button`, `mouse_move`). An `OCARINA-ABI-EVDEV` test program reads them through two files and checks codes, `EV_SYN` and the ioctl results.
+- **Dependencies:** S7 (wake readers from the interrupt). This is a prerequisite for H2-2's gamepad output.
+
+#### INP-2 Game controller stack beyond the HID parser (`hidraw`, `uinput`, Xbox `xpad`/GIP, force feedback)  [Critical]  Complexity: L
+- **Why it matters:**
+  - Only boot-protocol keyboards and mice exist (`docs/hardware.md`, Input row). H2-2 adds the report-descriptor parser but nothing else.
+  - SDL's HIDAPI drivers and Steam Input talk to DualShock 4, DualSense, Switch Pro and Steam Controller pads through `/dev/hidraw*`.
+  - Steam Input creates virtual Xbox pads through `/dev/uinput`.
+  - Xbox 360, One and Series pads are vendor-class devices (XInput and GIP), not HID.
+  - Rumble needs `EV_FF`.
+  - None of these exist.
+- **Implementation requirements:**
+  - `/dev/hidrawN`: read, write, the `HIDIOCGRDESC`/`GRAWINFO`/`G`/`SFEATURE` ioctls and poll.
+  - `/dev/uinput`: the `UI_DEV_SETUP`, `UI_SET_*BIT`, `UI_DEV_CREATE` and `UI_ABS_SETUP` ioctls, with force-feedback upload callbacks.
+  - An `xpad` USB class driver: Xbox 360 wired protocol and the GIP handshake for One/Series, mapped to the Linux gamepad layout (`BTN_SOUTH`, `ABS_X`…).
+  - `EV_FF`: `EVIOCSFF`, `EVIOCRMFF` and playback through writes. Rumble for HID pads through output reports, and for xpad.
+  - The Linux `hid-sony`/`hid-playstation` style mappings for the common pads.
+- **Acceptance criteria:**
+  - SDL `testcontroller` sees a QEMU-passthrough or real Xbox pad, and rumble plays.
+  - A test can create a uinput gamepad and read it back through evdev.
+- **Automated tests:** `OCARINA-ABI-UINPUT` creates a virtual pad, injects `BTN_SOUTH` and `ABS_X` and reads them back. QEMU `usb-host` passthrough is a manual real-hardware check (HW round).
+- **Dependencies:** H2-2, INP-1, COMPAT-2 (udev rules and the `uaccess` tag need sysfs).
+
+#### COMPAT-1 A real `/proc`  [Critical]  Complexity: L
+- **Why it matters:**
+  - procfs is two static strings. `/proc/self/status` reports `Pid: 1` for every process (`kernel/vfs/procfs.c:30-35,53-62`).
+  - There is no `/proc/<pid>`, `maps`, `cmdline`, `stat`, `fd/` listing, `mountinfo`, `cpuinfo`, `meminfo`, `stat`, `uptime` or `sys/` tree.
+  - Programs that read these:
+    - glibc `pthread_getattr_np` reads `/proc/self/maps` (used by Rust, Java and V8).
+    - Steam tracks game processes through `/proc/<pid>/stat` and `cmdline`.
+    - Proton and games check `/proc/sys/vm/max_map_count`.
+    - `closefrom` and posix-spawn implementations list `/proc/self/fd`.
+    - Wine reads `/proc/cpuinfo`.
+    - `ps`, `top` and a Task Manager (U6) need it.
+- **Implementation requirements:**
+  - A synthetic procfs whose `lookup`/`readdir` generate entries from the process table.
+  - `/proc/self` and `/proc/thread-self` as symlinks.
+  - Per process: `stat`, `status` (real values), `cmdline`, `environ`, `comm` (writable), `maps`, `smaps_rollup`, `exe`/`cwd`/`root`, `fd/` and `fdinfo/`, `task/<tid>/`, `mountinfo`, `mounts`, `limits`, `oom_score_adj`, `auxv`.
+  - Global: `cpuinfo` from CPUID, `meminfo` from the PMM counters (Q1), `stat`, `uptime`, `loadavg`, `filesystems`, `mounts`.
+  - `sys/kernel/{osrelease,pid_max,random/boot_id,random/uuid}`, `sys/vm/max_map_count`, `sys/fs/file-max` and `sys/fs/inotify/*`.
+  - Content generated at read time, with no static buffers.
+- **Acceptance criteria:**
+  - busybox `ps`, `top -n1`, `free` and `mount` show correct data.
+  - `pthread_getattr_np` on the main thread succeeds.
+  - Listing `/proc/self/fd` matches the open descriptors.
+- **Automated tests:** `OCARINA-ABI-PROC` compares `/proc/self/stat` with `getpid`/`getppid`, parses `maps` for the stack, lists `fd/`, and reads `cpuinfo`/`meminfo` fields.
+- **Dependencies:** Q1 (memory counters).
+
+#### COMPAT-2 Device numbers, `/sys` and uevents (device discovery)  [Critical]  Complexity: L
+- **Why it matters:**
+  - `stat` never fills `st_rdev` (`kernel/linux/file_syscalls.c:278-290`) and `vnode_t` has no device number (`kernel/vfs/vfs.h:85-97`). libdrm's `drmGetNodeTypeFromFd` checks major 226 and fails, and so does Mesa's device lookup.
+  - There is no `/sys` at all. Without it these cannot find devices:
+    - libdrm's `drmGetDevices2` (venus and RADV device selection, the Vulkan loader)
+    - libinput and udev
+    - alsa-lib and PipeWire's card discovery
+    - SDL and Steam hardware detection
+    - `/sys/class/net` for the shell (`docs/architecture.md:63`)
+- **Implementation requirements:**
+  - Major and minor numbers in vnodes, matching Linux: mem 1, tty 4/5, misc 10, input 13, sound 116, DRM 226, hidraw and block dynamic.
+  - A small kobject tree exported as sysfs:
+    - `/sys/dev/char/M:m` symlinks
+    - `/sys/class/{drm,input,sound,net,hidraw,block,tty}`
+    - `/sys/bus/pci/devices/*/{vendor,device,class,subsystem_vendor,subsystem_device,revision,config,resource,uevent}`, plus the `driver` and `subsystem` links
+    - `/sys/devices/system/cpu/{online,possible,present,cpuN/topology}`
+    - `/sys/block`
+  - A `uevent` file per device.
+  - Broadcast `ADD`/`REMOVE`/`CHANGE` uevents over `NETLINK_KOBJECT_UEVENT` (NET-5).
+  - Decide, and record in the architecture doc, to run an unmodified `systemd-udevd` or `eudev` rather than imitating `/run/udev`.
+- **Acceptance criteria:**
+  - `drmGetDevices2` returns the virtio-gpu PCI device with both nodes.
+  - `udevadm info /dev/input/event0` works once udevd runs.
+  - `stat /dev/dri/card0` reports 226:0.
+- **Automated tests:** `OCARINA-ABI-SYSFS` checks `st_rdev` of the DRM, input and null devices, resolves `/sys/dev/char/226:0/device/vendor` to `0x1af4`, and receives a uevent on USB hot-plug (QEMU `device_add` through the monitor).
+- **Dependencies:** NET-5 (uevent socket), INP-1 (input devices).
+
+#### COMPAT-3 Missing syscalls that Steam, Wine, SDL and Chrome call  [Critical]  Complexity: L  🟡 Partly done 2026-12-12 (worktree-agent-a922d30bc5fdf70e5): sched_setaffinity, getcpu, getpriority, setpriority added; remaining: the rest of the list
+- **Why it matters:** these are not in the syscall table (checked against every `SYSCALL(table, …)` registration):
+  - SysV IPC: `shmget`, `shmat`, `shmctl` (29-31) and `semget`…`msgctl` (64-71). X11 MIT-SHM needs them (Xwayland clients, Wine's X11 driver, the Steam client).
+  - Timers: `getitimer`, `alarm`, `setitimer` (36-38) and `timer_create`…`timer_delete` (222-226).
+  - Scheduling: `sched_setaffinity` (203), `sched_{set,get}{scheduler,param}`, `sched_get_priority_max/min` (142-148), `getpriority`/`setpriority` (140/141). Wine, PipeWire and games set priorities and affinity.
+  - Files: `link`/`linkat` (86/265), `utime`/`utimes`/`futimesat` (132/235/261), `fallocate` (285), `sendfile` (40), `copy_file_range` (326).
+  - Other: `times` (100), `personality` (135), `process_vm_readv`/`writev` (310/311; Wine `NtReadVirtualMemory`), `membarrier` (324; .NET and Unity IL2CPP), `getcpu` (309), `pidfd_open` and `pidfd_send_signal` (434/424), `recvmmsg`/`sendmmsg` (299/307).
+  - No pseudo-terminals: no `/dev/ptmx` and no devpts. Terminal emulators and `ssh` need them.
+- **Implementation requirements:**
+  - Implement each call with Linux semantics and the UAPI structs, using existing subsystems:
+    - SysV shm on top of the shared anonymous files that `/dev/shm` already uses, with IPC IDs and `IPC_RMID` deferred until the last detach.
+    - Interval and POSIX timers as signal sources on the kernel timer heap.
+    - Affinity masks stored per thread now and honoured by S1.
+  - Add devpts with `TIOCGPTN`, `TIOCSPTLCK`, a line discipline (canonical and raw mode, echo, `ISIG`), and job-control signals.
+  - Remove the matching rows from the "Known gaps" section of `docs/linux-abi.md`.
+- **Acceptance criteria:** each call matches Linux results and errno in the test program. `xdpyinfo` lists the MIT-SHM extension (later, with Xwayland). busybox `script` runs through a pty.
+- **Automated tests:** new areas `OCARINA-ABI-SYSV` (shm shared across fork, semaphore operation), `-TIMERS` (`setitimer` delivers `SIGALRM`, `timer_create` with `SIGEV_THREAD_ID`), `-SCHED`, `-LINK` (hard link count) and `-PTY` (`openpty`, write to master, read from slave in raw mode).
+- **Dependencies:** S3 (precise timers, preferred).
+
+#### COMPAT-4 Gaming synchronisation: `futex_waitv`, `/dev/ntsync`, priority-inheritance futexes, growable fd table  [Critical]  Complexity: M
+- **Why it matters:**
+  - `futex_waitv` (449) is missing and there are no priority-inheritance futexes (`docs/linux-abi.md`, futex row). Proton's fsync needs `futex_waitv`, and PipeWire and glibc `PTHREAD_PRIO_INHERIT` mutexes need priority inheritance.
+  - The fd table is a fixed `FD_MAX = 256` (`kernel/linux/fd.h:6`) and `RLIMIT_NOFILE` is pinned to it (`kernel/linux/system_syscalls.c:75`). Proton's esync needs a limit of at least 524288.
+  - So the only sync mode left for Wine is the slow server round trip.
+  - Wine 10 and later and recent Proton prefer `/dev/ntsync` (Linux 6.14), which matches NT semantics exactly.
+- **Implementation requirements:**
+  - `futex_waitv`: up to 128 waiters on one wait entry, with 32-bit futexes and the private flag.
+  - `FUTEX_LOCK_PI`, `UNLOCK_PI`, `TRYLOCK_PI` and `CMP_REQUEUE_PI`, with priority boosting when S2 lands. Until then, owner handoff without the boost.
+  - An fd table that grows on demand: an array that doubles plus a bitmap, with `RLIMIT_NOFILE` raisable up to `nr_open = 1048576`. This keeps idle RAM small.
+  - A `/dev/ntsync` misc device following the Linux UAPI: `NTSYNC_IOC_CREATE_SEM`, `CREATE_MUTEX`, `CREATE_EVENT`, `WAIT_ANY`, `WAIT_ALL`, plus the semaphore, mutex and event operations.
+- **Acceptance criteria:**
+  - `futex_waitv` wakes on any of N futexes.
+  - A process can open 100,000 eventfds after `setrlimit`.
+  - The ntsync UAPI selftest cases from Linux `tools/testing/selftests/drivers/ntsync` pass.
+- **Automated tests:** an `OCARINA-ABI-GAMESYNC` area that runs a port of the ntsync selftests, 64 threads × `futex_waitv`, a priority-inheritance mutex handed between threads, and an fd-limit stress test with a leak check (Q1).
+- **Dependencies:** Q1, Q2.
+
+### Can wait
+
+#### FS-5 Replay the ext4 journal in memory for read-only mounts  [Can wait]  Complexity: M
+- **Why it matters:** an ext4 disk that Linux did not shut down cleanly mounts "without replay" (`ext2.c:357-359`). Metadata in the journal is ignored, so reads can return stale directories and inodes, or garbage. Metadata checksums are never verified (`docs/filesystems.md`).
+- **Implementation requirements:**
+  - Parse the jbd2 journal: superblock v1/v2, descriptor, commit and revoke blocks, the 64-bit and `CSUM_V2`/`V3` variants.
+  - Run the three passes (scan, revoke, replay) into an in-memory remap table (block → journal block), consulted by `read_block`, without writing the disk.
+  - Verify the `metadata_csum` crc32c of the superblock, group descriptors, inodes and extent blocks, and fail with `EIO`.
+  - H5-2's journaled write path reuses this code.
+- **Acceptance criteria:** an image with a committed but unreplayed transaction (created on the host with `debugfs` or by killing a `-o journal_checkpoint` loop) shows the post-transaction contents.
+- **Automated tests:** `make_linux_disks.sh` builds a "needs recovery" image. `linux_abi_test` checks that the file created in the journaled transaction exists.
+- **Dependencies:** FS-1.
+
+#### NET-6 TCP throughput: window scaling, SACK, timestamps, congestion control  [Can wait]  Complexity: L
+- **Why it matters:** with no window scaling, the window caps at 64 KiB, which limits a connection to about 6 Mbit/s at 80 ms round-trip time. That makes downloading Steam games impractical. There is no congestion control at all (no `cwnd`), so the stack is unfair to other traffic and collapses under loss.
+- **Implementation requirements:**
+  - RFC 7323 window scaling and timestamps, RFC 2018 SACK with RFC 6675 loss recovery, and RFC 5681 slow start and congestion avoidance with NewReno (RFC 6582) first, then CUBIC (RFC 9438) as the default.
+  - Delayed ACK (RFC 1122) and Nagle, with `TCP_NODELAY`.
+  - Receive buffers that auto-tune up to `tcp_rmem` max.
+  - `TCP_INFO`.
+- **Acceptance criteria:** at least 500 Mbit/s guest-to-host on virtio-net under `-netdev user`, or the slirp limit. With 1% drop (debug knob) the throughput stays within 3× of loss-free.
+- **Automated tests:** a timed 256 MiB transfer in the NET-3 harness that prints throughput. The test fails below a floor, and checks `getsockopt(TCP_INFO)` fields.
+- **Dependencies:** NET-3.
+
+#### NET-7 IPv6  [Can wait]  Complexity: L
+- **Why it matters:** there is no IPv6 anywhere, and `AF_INET6` returns `EAFNOSUPPORT` (`socket_syscalls.c:212`). Many networks are IPv6-first, and Chrome and Steam use it when it is available.
+- **Implementation requirements:**
+  - IPv6 input and output with extension-header walking, ICMPv6, NDP (RFC 4861) on the NET-1 neighbour cache, and SLAAC (RFC 4862) with RFC 7217 stable privacy addresses.
+  - The DAD/MLD minimum.
+  - Dual-stack `AF_INET6` sockets with `IPV6_V6ONLY`.
+  - `::1` on `lo`.
+  - Optional DHCPv6 and the RDNSS option (RFC 8106) written to `resolv.conf`.
+- **Acceptance criteria:** `ping6 ::1` and a TCP/UDP echo over `::1` work. A SLAAC address is configured under QEMU `-netdev user,ipv6=on`.
+- **Automated tests:** an `OCARINA-ABI-IPV6` area that runs the loopback echo and checks `getifaddrs` for a global address from slirp's `fec0::/64` prefix.
+- **Dependencies:** NET-1, NET-2, NET-3, NET-5.
+
+#### NET-8 Packet filter and per-application network isolation  [Can wait]  Complexity: M
+- **Why it matters:** there is no packet filter at all. The network permission prompts in U7 and the server edition both need one.
+- **Implementation requirements:**
+  - Hook points: ingress, local in, local out and forward.
+  - Rule sets compiled to a match tree (or nftables-compatible netlink later), with connection tracking (5-tuple hash, TCP state, timeouts).
+  - Socket ownership by cgroup or process for per-application policy.
+  - Default policy: deny inbound, allow established.
+- **Acceptance criteria:** inbound connections to an unlisted port get RST or are dropped. A process tagged "no network" gets `EACCES`/`EPERM` on `connect`.
+- **Automated tests:** a loopback listener plus a rule test in `OCARINA-ABI-FIREWALL`.
+- **Dependencies:** NET-3, NET-5, FS-2 (credentials).
+
+#### GFX-4 Multiple monitors, hotplug, and EDID-derived modes  [Can wait]  Complexity: M
+- **Why it matters:**
+  - Only virtio-gpu scanout 0 is read (`hal/display/virtio_gpu.c:470`). There is one CRTC and one connector (`drm_mode.c:6-8,178-183`).
+  - The mode list is one or two synthesized timings (`drm_mode.c:142-146`). EDID is used only for the physical size.
+  - There is no hotplug: no `VIRTIO_GPU_EVENT_DISPLAY` handling and no uevent.
+  - U6 needs duplicate and extend modes, and DPI and scale need the real physical sizes.
+- **Implementation requirements:**
+  - One CRTC, encoder, connector and primary plane per enabled scanout, up to `num_scanouts`.
+  - Re-read display info and EDID on the configuration-change interrupt, update the connector state, and send a `CHANGE` uevent with `HOTPLUG=1` on the card.
+  - An EDID parser: base block DTDs, standard and established timings, the CTA-861 extension, preferred mode, physical size, and monitor name and serial for the `EDID` blob.
+  - The `link-status` property.
+- **Acceptance criteria:** with `-device virtio-gpu,max_outputs=2` both connectors list EDID modes. QEMU's monitor `set_link`/resize produces a hotplug uevent and an updated mode list.
+- **Automated tests:** `drm_test` on a two-output machine checks that the connector count is 2, that the modes include the EDID preferred mode, and that a uevent arrives after a monitor-triggered resize.
+- **Dependencies:** GFX-2, COMPAT-2.
+
+#### INP-3 Touchpads: PS/2 Synaptics/ALPS/Elantech and I2C-HID multitouch  [Can wait]  Complexity: XL
+- **Why it matters:** the PS/2 driver speaks only the 3-byte relative protocol (`hal/input/mouse.c`). There is no multitouch evdev (`ABS_MT_*`, `INPUT_PROP_BUTTONPAD`) and no I2C-HID. Almost every laptop touchpad is I2C-HID or PS/2 Synaptics or Elantech.
+- **Implementation requirements:**
+  - PS/2 protocol detection and absolute modes (Synaptics, ALPS v3-v8, Elantech v2-v4) emitting multitouch protocol B.
+  - An I2C core plus the Intel LPSS DesignWare I2C driver, ACPI `PNP0C50` enumeration, a GPIO interrupt (`INT33xx` pinctrl), and HID-over-I2C on top of the H2-2 parser (Windows Precision Touchpad usages).
+- **Acceptance criteria:** libinput's `list-devices` shows a touchpad with tap and two-finger scroll on real hardware.
+- **Automated tests:** a kernel self-test decoding recorded Synaptics and Elantech packet streams into expected multitouch events. Real hardware goes in the HW round.
+- **Dependencies:** INP-1, H2-2, and an ACPI AML interpreter (not in the backlog; see the risks).
+
+#### COMPAT-5 Namespaces, `mount`, `seccomp` and `ptrace` for containers and sandboxes  [Can wait]  Complexity: XL
+- **Why it matters:**
+  - Proton through Steam runs inside the Steam Linux Runtime. Its pressure-vessel launcher uses bubblewrap, which needs user and mount namespaces (and PID namespaces), `mount` with bind mounts and tmpfs, `pivot_root` and `uid_map`.
+  - The real Chrome sandbox needs `seccomp-bpf` and `PR_SET_NO_NEW_PRIVS` (`docs/architecture.md:76`).
+  - Crash reporters (breakpad in Steam and Chrome), gdb and strace need `ptrace`.
+  - None of the syscalls exist: 101, 155, 165, 166, 272, 308 and 317 are all missing.
+  - The mount table is a fixed global array of 16 entries (`kernel/vfs/vfs.c:10`, `vfs.h:8`).
+- **Implementation requirements:**
+  - Mount namespaces: a per-process mount table shared by reference, bind and recursive-bind mounts, propagation flags in their basic form, `umount2` with `MNT_DETACH`, and tmpfs.
+  - `pivot_root`, `chroot`.
+  - User namespaces with `uid_map`/`gid_map` (needs FS-2), and PID namespaces.
+  - `unshare`, `setns`, and `clone` with the `CLONE_NEW*` flags.
+  - The classic-BPF `seccomp` interpreter with `SECCOMP_RET_*` (including TRAP to `SIGSYS`) and `PR_SET_NO_NEW_PRIVS`.
+  - `ptrace`: attach, peek and poke, getregs and setregs, single step, syscall stops, and `PTRACE_O_*` events.
+- **Acceptance criteria:** unmodified `bwrap --unshare-user --ro-bind / / --proc /proc true` exits 0, and a seccomp filter denies a chosen syscall with `SIGSYS`.
+- **Automated tests:** `OCARINA-ABI-NAMESPACES`, `-SECCOMP` and `-PTRACE` (fork, trace the child's syscalls, compare the sequence), plus a static `bwrap` on the ext4 test disk.
+- **Dependencies:** FS-2, COMPAT-1. H5-3 should go first because of the process-group and init work.
+
+#### COMPAT-6 AF_UNIX completeness and real socket options  [Can wait, but D-Bus and Chrome need it early]  Complexity: M
+- **Why it matters:**
+  - AF_UNIX supports `SOCK_STREAM` only, in both `socket` and `socketpair` (`socket_syscalls.c:196,219`). Chrome IPC uses `SOCK_SEQPACKET`, and journald, udev control and many daemons use `SOCK_DGRAM`.
+  - `setsockopt` is a no-op (`socket_syscalls.c:580-583`), so `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_KEEPALIVE`, `SO_LINGER` and `TCP_NODELAY` are silently ignored.
+  - `getsockopt` returns 0 for everything except `SO_TYPE` (`socket_syscalls.c:585-599`). So `SO_ERROR` hides a failed nonblocking `connect`, and `SO_PEERCRED` returns garbage. D-Bus EXTERNAL authentication needs `SO_PEERCRED` or `SCM_CREDENTIALS`.
+  - The AF_UNIX buffer is a fixed 16 KiB (`docs/linux-abi.md`).
+- **Implementation requirements:**
+  - Datagram and seqpacket AF_UNIX that preserve message boundaries, including unconnected `sendto` to a bound path.
+  - `SO_PEERCRED`, `SO_PASSCRED` with `SCM_CREDENTIALS`, and `SO_PEERSEC` returning `ENOPROTOOPT`.
+  - Per-socket option storage with the semantics applied (timeouts feed `file_wait_ready`, buffer sizes), `SO_ERROR`, `SO_ACCEPTCONN`, `SO_DOMAIN` and `SO_PROTOCOL`.
+  - `SIOCINQ`/`SIOCOUTQ`.
+  - Buffers sized by `SO_SNDBUF`.
+- **Acceptance criteria:** `dbus-daemon --session` accepts a `dbus-send` client. `SOCK_SEQPACKET` keeps record boundaries. `SO_RCVTIMEO` makes `read` time out with `EAGAIN`.
+- **Automated tests:** an `OCARINA-ABI-UNIX` area for datagram and seqpacket boundaries, peer credentials across fork, the receive timeout, and `SO_ERROR` after a refused connect (with NET-3).
+- **Dependencies:** FS-2 (real credentials in `SO_PEERCRED`).
+
+### Extensions to existing tickets
+- **S6 (page cache):**
+  - Today a writable `MAP_SHARED` mapping of an ext4 or FAT file silently becomes a private copy, because those filesystems have no `page` operation (`memory_syscalls.c:57-62`, `fat.c:636-639`, `ext2.c:310-312`). Writes are lost and processes do not see each other's changes, which corrupts SQLite's WAL `-shm` file.
+  - S6 must back shared file mappings with the page cache, write them back on `msync`, `munmap` and `fsync`, and add a buffer cache for filesystem metadata.
+  - Without a cache, FAT re-reads a disk sector for every FAT entry (`fat.c:118-123,157-168`), and ext2 reads each directory block twice per lookup (`ext2.c:252`).
+  - Add CLOCK-Pro or two-list LRU reclaim, readahead, and a writeback thread driven by deadlines that sleeps when nothing is dirty.
+- **Q5 (concurrency audit):** add the unlocked shared buffers in the filesystems and the block layer: `ext2_filesystem_t.block_buffer`, `fat_filesystem_t.sector_buffer` and the single `block_bounce_buffer` (`kernel/block/block.c:18`). They need per-mount and per-device sleeping locks before S1.
+- **H5-3 (cryptographic `getrandom`):** also add `/dev/random` and `/dev/urandom` (neither exists, `devfs.c:319-336`), seeded from RDSEED/RDRAND plus interrupt jitter into a ChaCha20 generator, with Linux `GRND_NONBLOCK`/`GRND_INSECURE` semantics. TLS, the TCP ISS (NET-3) and the DHCP transaction id (NET-4) depend on it.
+- **H8 (ALSA):**
+  - Include the full PCM ioctl set (`HW_PARAMS`/`SW_PARAMS`, `SYNC_PTR`, mmap of the status and control pages, `TTSTAMP`) and `/dev/snd/controlC0` with `ELEM_LIST`/`INFO`/`READ`/`WRITE` and TLV.
+  - Add `/dev/snd/timer`, period interrupts (no polling), `/proc/asound/cards` and `/sys/class/sound`. alsa-lib and PipeWire's udev-based card discovery need them, so this depends on COMPAT-1 and COMPAT-2.
+- **H2-2 (HID parser):** send the parsed devices to INP-1 evdev nodes with the proper `EV_ABS` ranges, not to the PS/2 path.
+
+### Architectural risks found
+1. **There is no persistent writable root filesystem.** `/` is ramfs, ext4 is read-only, and FAT cannot hold POSIX semantics (no symlinks, modes or hard links). Wine prefixes, Steam libraries, configs and the package manager are all blocked on H5-2's ext4 write path plus FS-2, FS-3 and FS-4. Plan how the root filesystem gets mounted and installed now.
+2. **The VFS lacks a separate open-file layer, inode identity and reference counts.** Vnode operations never see the open file. FAT reports `st_ino` as a heap pointer while `readdir`'s `d_ino` is the entry offset (`fat.c:350,385`). The mount table is fixed and global. This blocks DRM state per open file, locks, unlink-while-open, inotify and namespaces. Do one VFS core refactor (file / inode / dentry, as Linux does) before more drivers grow on the current shape.
+3. **Linux device discovery has no foundation.** There are no device numbers, no `/sys` and no uevents, so libdrm, Mesa and venus, libinput, PipeWire, SDL and Steam Input cannot find devices. Decide now to run unmodified udevd so `/run/udev` is not imitated piecemeal.
+4. **The network stack is a prototype, not a base.** It has one global IPv4 configuration, static tables, tick polling, remotely triggerable out-of-bounds reads, and a TCP that never carried data in `make test`. Rewrite it (NET-1 to NET-4) instead of patching it, and add a real host-side TCP and UDP transfer test to the smoke suite before the U-phases rely on networking.
+5. **There is no ACPI AML interpreter** (`docs/hardware.md`, ACPI row). I2C-HID touchpads, PCI interrupt routing through `_PRT`, battery, lid, backlight and laptop hotkeys all depend on it. Porting uACPI (MIT licence, compatible with GPL-2.0) is an unlisted prerequisite for laptops.
+6. **Pointer-sized state is shared between subsystems without ownership.** A TCP PCB is freed under a live socket, a FAT node is freed under an open descriptor, and DRM objects are pinned. Q1 and Q2 must land before the large features above, or every new ticket will inherit lifetime bugs.

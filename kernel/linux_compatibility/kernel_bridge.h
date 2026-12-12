@@ -25,13 +25,9 @@ void         *linux_compatibility_map_mmio(unsigned long physical_address, unsig
 void          linux_compatibility_serial_write(const char *text);
 void          linux_compatibility_delay_microseconds(unsigned long microseconds);
 
-/* Every Linux thread runs Linux code only while it holds the world lock, so Linux sees one CPU (CONFIG_SMP=n). */
-void          linux_compatibility_world_acquire(void);
-void          linux_compatibility_world_release(void);
-
 void         *linux_compatibility_thread_start(void (*entry)(void *argument), void *argument);
 void         *linux_compatibility_thread_argument(void);
-/* Releases the world lock, sleeps until woken or until tick wake_tick (0 = no deadline), then takes it back. */
+/* Sleeps until woken or until tick wake_tick (0 = none); the kernel lock is dropped meanwhile, so other Linux code runs. */
 void          linux_compatibility_thread_block(unsigned long wake_tick);
 void          linux_compatibility_thread_wake(void *thread);
 void          linux_compatibility_thread_yield(void);

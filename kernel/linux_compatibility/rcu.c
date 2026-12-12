@@ -1,4 +1,4 @@
-/* kernel/linux_compatibility/rcu.c — RCU: grace periods end once the world lock changes hands (see docs/drivers/linux-driver-compatibility.md, "RCU"). */
+/* kernel/linux_compatibility/rcu.c — RCU: grace periods end once the kernel lock changes hands (see docs/drivers/linux-driver-compatibility.md, "RCU"). */
 #include <linux/rcupdate.h>
 #include <linux/list.h>
 #include "internal.h"
@@ -6,7 +6,7 @@
 static struct rcu_head *pending_callbacks;
 static struct rcu_head **pending_tail = &pending_callbacks;
 
-/* Readers never sleep and only the world lock owner runs Linux code, so callbacks run safely on the event thread. */
+/* Readers never sleep and only the kernel lock owner runs Linux code, so callbacks run safely on the event thread. */
 void call_rcu(struct rcu_head *head, rcu_callback_t function)
 {
     head->func = function;

@@ -18,7 +18,8 @@ Review and update this folder after every task.
 | [linux-abi.md](linux-abi.md) | Linux personality: syscall coverage, threads, signals, memory, blocking primitive, known gaps |
 | [filesystems.md](filesystems.md) | VFS, ramfs/devfs/procfs, ext2/3/4 (read-only), FAT16/32 (read-write), disk mounting, autostart |
 | [testing.md](testing.md) | `make test` smoke tests: what they check, rules |
-| [drivers/platform.md](drivers/platform.md) | ACPI, LAPIC/IOAPIC, interrupt vectors, MSI/MSI-X API for drivers, ECAM, SMP, spinlocks, wait queues, idle |
+| [drivers/platform.md](drivers/platform.md) | ACPI, LAPIC/IOAPIC, interrupt vectors, MSI/MSI-X API for drivers, ECAM, SMP bring-up, spinlocks, wait queues, idle |
+| [scheduler.md](scheduler.md) | EEVDF scheduler on all CPUs, kernel lock, TLB shootdown, tickless timers and clock, lock order, CPU offline design |
 | [roadmap.md](roadmap.md) | Goal, strategy for running Windows/Linux games, phase plan |
 | [backlog.md](backlog.md) | What is still missing, as agent-sized tickets in waves (leaks, performance, hardware), quality bar, AI datacenter edition idea |
 | [research/language-choice.md](research/language-choice.md) | C vs Rust vs Zig vs C++ for the kernel and userspace |
