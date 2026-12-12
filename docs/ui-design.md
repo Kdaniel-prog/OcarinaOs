@@ -1,8 +1,8 @@
 # Ocarina UI design system
 
 A Windows 11-style layout (centered taskbar, Start menu, rounded windows, translucent surfaces) with our **own** visual
-identity. We don't copy Microsoft brand assets: no Windows logo, no Segoe UI font, no Windows wallpapers or icons.
-We use openly licensed fonts and icons instead.
+identity. We don't copy Microsoft brand assets: no Windows logo, no Segoe UI font, no Windows wallpapers and no icons taken from Windows itself.
+We use openly licensed fonts and icons instead (the MIT-licensed Fluent UI System Icons are allowed: they are an open-source release, not Windows brand assets).
 
 **The UI must look like these mockups** (layout, colours, spacing, icon style): [desktop](design/desktop-mockup.png) · [Start menu + quick settings](design/start-menu-mockup.png).
 Screens drawn at the default "Large" text size (125%): [Task Manager processes](design/task-manager-mockup.png) · [Task Manager performance](design/task-manager-performance-mockup.png) ·
@@ -36,7 +36,7 @@ splash and the setup wizard. In phase U1, crop it to the square tile and export 
 |-------|--------|---------|
 | UI font | Inter (body), Inter Display (titles) | SIL OFL |
 | Monospace font | JetBrains Mono | SIL OFL |
-| Icons | Ready-made **CC0** sets only, never drawn by us: [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons) (Fluent style, freedesktop names) first, [Tango](https://en.wikipedia.org/wiki/Tango_Desktop_Project) (public domain from 0.8.90) as fallback. Keep the source URL and licence of every icon in `assets/icons/SOURCES.md` (the mockups use unchanged copies in `design/icons/`, listed in its `SOURCES.md`). cc0-fluent-icons has only ~40 icons, so most come from Tango. Third-party apps (Chrome, Steam, …) show their own icon at runtime; mockups use a generic CC0 icon for them, never a brand logo. Window buttons, chevrons and `…` are font characters, not icons | CC0 / public domain |
+| Icons | Ready-made sets only, never drawn by us (owner, 2026-12-12: CC0 or MIT). First choice [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT, thousands of icons, regular/filled/color variants: the look of the reference mockup); [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons) and [Tango](https://en.wikipedia.org/wiki/Tango_Desktop_Project) only for gaps. Ship the MIT licence text with the icons; list every icon file with its source in a `SOURCES.md` next to it | MIT / CC0 / public domain |
 | Wallpapers | our own, generated/drawn for OcarinaOs | ours |
 | Text-to-speech voice | [Piper](https://github.com/OHF-Voice/piper1-gpl), medium Hungarian voices `hu_HU-imre-medium` (no attribution), `hu_HU-anna-medium` and `hu_HU-berta-medium` (credit Hi-Fi TTS, CC BY 4.0), all on Piper's commercial-use list; bundle only the retrained copies (MODEL_CARD names rdh or hifi_tts_92, not lessac) and ship each MODEL_CARD | GPL-3.0 engine (a separate userspace program; ship its source), voices CC0 / CC BY 4.0 |
 
