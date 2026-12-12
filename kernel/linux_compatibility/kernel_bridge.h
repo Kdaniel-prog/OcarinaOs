@@ -1,45 +1,65 @@
 /* kernel/linux_compatibility/kernel_bridge.h — the only door from the Linux shim into OcarinaOs kernel services (see docs/drivers/linux-driver-compatibility.md). */
 #pragma once
-#include <stdint.h>
-#include <stddef.h>
+
+/* Plain C types only: Linux's <linux/types.h> and the kernel's <stdint.h> disagree on what uint64_t is. */
 
 typedef struct {
-    uint8_t bus;
-    uint8_t device;
-    uint8_t function;
+    unsigned char bus;
+    unsigned char device;
+    unsigned char function;
 } linux_compatibility_pci_location_t;
 
 typedef struct {
-    uint64_t address;
-    uint64_t size;
-    int      is_io_space;
-    int      is_64_bit;
+    unsigned long address;
+    unsigned long size;
+    int           is_io_space;
+    int           is_64_bit;
 } linux_compatibility_pci_bar_t;
 
-void    *linux_compatibility_pages_allocate(uint64_t page_count);
-void     linux_compatibility_pages_free(void *address, uint64_t page_count);
-uint64_t linux_compatibility_virtual_to_physical(const void *address);
-void    *linux_compatibility_physical_to_virtual(uint64_t physical_address);
-void    *linux_compatibility_map_mmio(uint64_t physical_address, uint64_t size);
+/* Small objects come from the kernel heap, large ones are PMM blocks that remember their length. */
+void         *linux_compatibility_heap_allocate(unsigned long size);
+void          linux_compatibility_heap_free(void *address);
+void         *linux_compatibility_block_allocate(unsigned long page_count);
+unsigned long linux_compatibility_block_pages(const void *address);
+void          linux_compatibility_block_free(void *address);
+void         *linux_compatibility_pages_allocate(unsigned long page_count);
+void          linux_compatibility_pages_free(void *address, unsigned long page_count);
+unsigned long linux_compatibility_direct_map_offset(void);
+unsigned long linux_compatibility_kernel_physical_base(void);
+void         *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size);
 
-void     linux_compatibility_serial_write(const char *text);
-uint64_t linux_compatibility_ticks(void);
-void     linux_compatibility_delay_microseconds(uint64_t microseconds);
+void          linux_compatibility_serial_write(const char *text);
+void          linux_compatibility_delay_microseconds(unsigned long microseconds);
+unsigned long linux_compatibility_monotonic_nanoseconds(void);
+long          linux_compatibility_realtime_offset_nanoseconds(void);
 
-void    *linux_compatibility_thread_start(void (*entry)(void *argument), void *argument);
-void    *linux_compatibility_thread_argument(void);
-void     linux_compatibility_thread_block(void);
-void     linux_compatibility_thread_wake(void *thread);
-void     linux_compatibility_thread_yield(void);
+void         *linux_compatibility_thread_start(void (*entry)(void *argument), void *argument);
+void         *linux_compatibility_thread_argument(void);
+/* Sleeps until woken or until tick wake_tick (0 = none); the kernel lock is dropped meanwhile, so other Linux code runs. */
+void          linux_compatibility_thread_block(unsigned long wake_tick);
+void          linux_compatibility_thread_wake(void *thread);
+void          linux_compatibility_thread_yield(void);
 
-int      linux_compatibility_pci_device_count(void);
-void     linux_compatibility_pci_location(int index, linux_compatibility_pci_location_t *location);
-uint32_t linux_compatibility_pci_read32(int index, uint8_t offset);
-uint16_t linux_compatibility_pci_read16(int index, uint8_t offset);
-uint8_t  linux_compatibility_pci_read8(int index, uint8_t offset);
-void     linux_compatibility_pci_write32(int index, uint8_t offset, uint32_t value);
-void     linux_compatibility_pci_write16(int index, uint8_t offset, uint16_t value);
-int      linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pci_bar_t *bar);
+int           linux_compatibility_pci_device_count(void);
+void          linux_compatibility_pci_location(int index, linux_compatibility_pci_location_t *location);
+unsigned int  linux_compatibility_pci_read32(int index, unsigned char offset);
+unsigned short linux_compatibility_pci_read16(int index, unsigned char offset);
+unsigned char linux_compatibility_pci_read8(int index, unsigned char offset);
+void          linux_compatibility_pci_write32(int index, unsigned char offset, unsigned int value);
+void          linux_compatibility_pci_write16(int index, unsigned char offset, unsigned short value);
+int           linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pci_bar_t *bar);
+/* signal(context) runs in interrupt context; INTx stays masked at the device until the shim calls unmask. */
+int           linux_compatibility_pci_interrupt_attach(int index, void (*signal)(void *context), void *context);
+void          linux_compatibility_pci_interrupt_detach(int index);
+void          linux_compatibility_pci_interrupt_unmask(int index);
 
-int64_t  linux_compatibility_file_size(const char *path);
-int      linux_compatibility_file_read(const char *path, void *buffer, uint64_t size);
+long          linux_compatibility_file_size(const char *path);
+int           linux_compatibility_file_read(const char *path, void *buffer, unsigned long size);
+
+/* Ethernet-framed Linux netdevs (Wi-Fi stations) become OcarinaOs network interfaces in kernel/net. */
+void         *linux_compatibility_network_register(const unsigned char *mac_address, void *netdev);
+void          linux_compatibility_network_unregister(void *interface);
+void          linux_compatibility_network_receive(void *interface, const void *frame, unsigned int length);
+/* Implemented by the shim (netdevice.c), called by the bridge. */
+int           linux_compatibility_network_transmit(void *netdev, const void *frame, unsigned int length);
+int           linux_compatibility_network_link_up(void *netdev);

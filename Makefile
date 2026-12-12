@@ -162,19 +162,14 @@ ASM_SRCS := kernel/sched/context_switch.asm \
 
 LINUX_COMPATIBILITY_DIRECTORY := kernel/linux_compatibility
 LINUX_COMPATIBILITY_LIBRARY   := $(LINUX_COMPATIBILITY_DIRECTORY)/linux_compatibility.a
-LINUX_COMPATIBILITY_SHIM_OBJECTS := $(addprefix $(LINUX_COMPATIBILITY_DIRECTORY)/, \
-            memory.o string.o format.o printk.o scheduling.o timer.o interrupt.o workqueue.o \
-            idr.o device.o pci.o io.o dma.o firmware.o hw_random.o module.o)
-LINUX_COMPATIBILITY_OBJECTS := $(LINUX_COMPATIBILITY_SHIM_OBJECTS) $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge.o
+# The default kernel links only the bridge's archive; nothing pulls it in until the opt-in build adds the shim.
+LINUX_COMPATIBILITY_OBJECTS := $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge.o
 
-# Linux code needs GNU C and Linux's own code-generation flags.
+# Linux code needs GNU C and Linux's own code-generation flags (the rest is in upstream/upstream.mk).
 LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel \
            -fno-strict-aliasing -fno-common -fno-delete-null-pointer-checks -fno-strict-overflow \
-           -fno-tree-loop-distribute-patterns -D__KERNEL__ -MMD -MP \
-           -I$(LINUX_COMPATIBILITY_DIRECTORY)/include \
-           -include linux/kconfig.h -include linux/compiler_types.h
-LINUX_COMPATIBILITY_CFLAGS := $(LINUX_COMPATIBILITY_BASE_CFLAGS) -Wall -Wextra
+           -fno-tree-loop-distribute-patterns -D__KERNEL__ -MMD -MP
 
 C_OBJS   := $(C_SRCS:.c=.o)
 ASM_OBJS := $(ASM_SRCS:.asm=.o)
@@ -336,12 +331,6 @@ $(LINUX_COMPATIBILITY_LIBRARY): $(LINUX_COMPATIBILITY_OBJECTS)
 	rm -f $@
 	x86_64-linux-gnu-ar rcs $@ $^
 	@echo "[AR] $@"
-
-$(LINUX_COMPATIBILITY_SHIM_OBJECTS): $(LINUX_COMPATIBILITY_DIRECTORY)/%.o: $(LINUX_COMPATIBILITY_DIRECTORY)/%.c
-	$(CC) $(LINUX_COMPATIBILITY_CFLAGS) -c $< -o $@
-	@echo "[CC] $<"
-
--include $(LINUX_COMPATIBILITY_SHIM_OBJECTS:.o=.d)
 
 # Allocator accounting tag of each kernel object, by subsystem directory (docs/memory.md).
 MEMORY_TAG := MEMORY_TAG_KERNEL

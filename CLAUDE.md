@@ -62,7 +62,7 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `kernel/block` | block device registry, sector I/O and flush shared by every disk driver, MBR/GPT partitions ([docs/drivers/storage.md](docs/drivers/storage.md)) |
 | `kernel/lib` | small shared helpers: CRC32 and CRC32C, sleeping locks |
 | `kernel/drm` | Linux DRM ABI on `/dev/dri/card0` + `renderD128`: KMS, GEM, virtio-gpu ioctls ([docs/drivers/graphics.md](docs/drivers/graphics.md)) |
-| `kernel/linux_compatibility` | Linux driver shim (LinuxKPI-style, own `include/linux/` headers, only `kernel_bridge.c` sees kernel headers); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |
+| `kernel/linux_compatibility` | Linux driver shim (LinuxKPI-style, built against upstream Linux 6.18 headers, only `kernel_bridge.c` sees kernel headers; runs virtio-rng and the cfg80211/mac80211 Wi-Fi stack); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |
 | `kernel/net` | network interface layer, ARP/IPv4/UDP/DHCP, TCP, AF_INET sockets ([docs/drivers/network.md](docs/drivers/network.md)) |
 | `kernel/wayland` | in-kernel Wayland server: migration leftover, move it to the userspace compositor (U1) and then delete it |
 | `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `alsa_test/` (ALSA smoke test), `libc/syscall.h` |

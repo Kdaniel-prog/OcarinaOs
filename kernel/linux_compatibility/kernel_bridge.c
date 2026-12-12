@@ -2,45 +2,71 @@
 #include "kernel_bridge.h"
 #include "bus/pci.h"
 #include "cpu/port_io.h"
+#include "platform/system_timer.h"
 #include "platform/serial.h"
 #include "../mm/pmm.h"
+#include "../mm/heap.h"
 #include "../mm/vmm.h"
 #include "../sched/sched.h"
 #include "../sched/process.h"
 #include "../vfs/vfs.h"
+#include "../net/core/network_interface.h"
 
 #define PAGE_BYTES            4096ULL
 #define DRIVER_THREAD_LIMIT   16
 #define DIAGNOSTIC_PORT       0x80   /* a write stalls the bus for about one microsecond */
-
-extern volatile uint64_t tick_count;
+#define PCI_OFFSET_COMMAND_REGISTER   0x04
+#define PCI_COMMAND_INTX_DISABLE      0x0400
+#define LINUX_INTERRUPT_SLOTS         64   /* PCI_MAXIMUM_DEVICES in hal/bus/pci.c */
 
 typedef struct {
-    thread_t *thread;
-    void    (*entry)(void *argument);
-    void     *argument;
+    thread_t     *thread;
+    void        (*entry)(void *argument);
+    void         *argument;
 } driver_thread_t;
 
 static driver_thread_t driver_threads[DRIVER_THREAD_LIMIT];
 
-void *linux_compatibility_pages_allocate(uint64_t page_count) {
-    void *physical = pmm_alloc_contiguous(page_count);
+void *linux_compatibility_heap_allocate(unsigned long size) {
+    return heap_allocate(size, MEMORY_TAG_LINUX_COMPATIBILITY);
+}
+
+void linux_compatibility_heap_free(void *address) {
+    kfree(address);
+}
+
+void *linux_compatibility_block_allocate(unsigned long page_count) {
+    void *physical = pmm_allocate_block(page_count, MEMORY_TAG_LINUX_COMPATIBILITY);
     return physical ? phys_to_virt((uint64_t)physical) : (void *)0;
 }
 
-void linux_compatibility_pages_free(void *address, uint64_t page_count) {
+unsigned long linux_compatibility_block_pages(const void *address) {
+    return pmm_block_pages(virt_to_phys((void *)address));
+}
+
+void linux_compatibility_block_free(void *address) {
+    pmm_free_block(virt_to_phys(address));
+}
+
+void *linux_compatibility_pages_allocate(unsigned long page_count) {
+    void *physical = pmm_allocate_contiguous(page_count, MEMORY_TAG_LINUX_COMPATIBILITY);
+    return physical ? phys_to_virt((uint64_t)physical) : (void *)0;
+}
+
+void linux_compatibility_pages_free(void *address, unsigned long page_count) {
     pmm_free_contiguous((void *)virt_to_phys(address), page_count);
 }
 
-uint64_t linux_compatibility_virtual_to_physical(const void *address) {
-    return virt_to_phys((void *)address);
+unsigned long linux_compatibility_direct_map_offset(void) {
+    return (unsigned long)phys_to_virt(0);
 }
 
-void *linux_compatibility_physical_to_virtual(uint64_t physical_address) {
-    return phys_to_virt(physical_address);
+unsigned long linux_compatibility_kernel_physical_base(void) {
+    uint64_t *entry = vmm_get_pte(kernel_pagemap, KERNEL_BASE, 0);
+    return entry ? (*entry & VMM_ADDRESS_MASK) : 0;
 }
 
-void *linux_compatibility_map_mmio(uint64_t physical_address, uint64_t size) {
+void *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size) {
     return (void *)vmm_map_mmio(physical_address, size);
 }
 
@@ -48,12 +74,16 @@ void linux_compatibility_serial_write(const char *text) {
     serial_puts(text);
 }
 
-uint64_t linux_compatibility_ticks(void) {
-    return tick_count;
+void linux_compatibility_delay_microseconds(unsigned long microseconds) {
+    while (microseconds--) port_write8(DIAGNOSTIC_PORT, 0);
 }
 
-void linux_compatibility_delay_microseconds(uint64_t microseconds) {
-    while (microseconds--) port_write8(DIAGNOSTIC_PORT, 0);
+unsigned long linux_compatibility_monotonic_nanoseconds(void) {
+    return system_timer_nanoseconds();
+}
+
+long linux_compatibility_realtime_offset_nanoseconds(void) {
+    return system_timer_realtime_offset();
 }
 
 static driver_thread_t *driver_thread_find(const thread_t *thread) {
@@ -76,9 +106,9 @@ void *linux_compatibility_thread_start(void (*entry)(void *argument), void *argu
     if (!process) return (void *)0;
     thread_t *thread = thread_create(process, driver_thread_trampoline);
     if (!thread) return (void *)0;
-    slot->thread   = thread;
-    slot->entry    = entry;
-    slot->argument = argument;
+    slot->thread       = thread;
+    slot->entry        = entry;
+    slot->argument     = argument;
     sched_add_thread(thread);
     return thread;
 }
@@ -88,9 +118,9 @@ void *linux_compatibility_thread_argument(void) {
     return self ? self->argument : (void *)0;
 }
 
-/* Callers re-check their condition: the scheduler may return early (docs/scheduler.md). */
-void linux_compatibility_thread_block(void) {
-    sched_block_current(0);
+/* Callers re-check their condition: the scheduler may return early, and a wake before the block is kept (docs/scheduler.md). */
+void linux_compatibility_thread_block(unsigned long wake_tick) {
+    sched_block_current(wake_tick ? wake_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK : 0);
 }
 
 void linux_compatibility_thread_wake(void *thread) {
@@ -132,6 +162,49 @@ void linux_compatibility_pci_write16(int index, uint8_t offset, uint16_t value) 
     pci_configuration_write16(pci_device_at(index), offset, value);
 }
 
+typedef struct {
+    void                (*signal)(void *context);
+    void                 *context;
+    pci_interrupt_mode_t  mode;
+} linux_interrupt_t;
+
+static linux_interrupt_t linux_interrupts[LINUX_INTERRUPT_SLOTS];
+
+static void linux_interrupt_set_intx_disable(int index, int disabled) {
+    const pci_device_t *device = pci_device_at(index);
+    uint16_t command = pci_configuration_read16(device, PCI_OFFSET_COMMAND_REGISTER);
+    command = disabled ? (uint16_t)(command | PCI_COMMAND_INTX_DISABLE) : (uint16_t)(command & ~PCI_COMMAND_INTX_DISABLE);
+    pci_configuration_write16(device, PCI_OFFSET_COMMAND_REGISTER, command);
+}
+
+/* The Linux handler needs the kernel lock, so it runs later on the shim's event thread; a level-triggered INTx is quieted meanwhile. */
+static void linux_interrupt_dispatch(void *slot) {
+    linux_interrupt_t *interrupt = slot;
+    int index = (int)(interrupt - linux_interrupts);
+    if (interrupt->mode == PCI_INTERRUPT_LEGACY) linux_interrupt_set_intx_disable(index, 1);
+    interrupt->signal(interrupt->context);
+}
+
+/* Linux drivers here see INTx only (CONFIG_PCI_MSI=n), so MSI-X, which needs driver programming, is never chosen. */
+int linux_compatibility_pci_interrupt_attach(int index, void (*signal)(void *context), void *context) {
+    if (index < 0 || index >= LINUX_INTERRUPT_SLOTS) return 0;
+    linux_interrupt_t *interrupt = &linux_interrupts[index];
+    interrupt->signal = signal;
+    interrupt->context = context;
+    interrupt->mode = pci_attach_interrupt_without_msix(pci_device_at(index), linux_interrupt_dispatch, interrupt);
+    return interrupt->mode != PCI_INTERRUPT_NONE;
+}
+
+void linux_compatibility_pci_interrupt_detach(int index) {
+    linux_interrupt_t *interrupt = &linux_interrupts[index];
+    pci_detach_interrupt(pci_device_at(index), linux_interrupt_dispatch, interrupt);
+    interrupt->mode = PCI_INTERRUPT_NONE;
+}
+
+void linux_compatibility_pci_interrupt_unmask(int index) {
+    if (linux_interrupts[index].mode == PCI_INTERRUPT_LEGACY) linux_interrupt_set_intx_disable(index, 0);
+}
+
 int linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pci_bar_t *bar) {
     pci_bar_t decoded;
     if (!pci_read_bar(pci_device_at(index), bar_index, &decoded)) return 0;
@@ -142,7 +215,7 @@ int linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pc
     return 1;
 }
 
-int64_t linux_compatibility_file_size(const char *path) {
+long linux_compatibility_file_size(const char *path) {
     vnode_t *file;
     if (vfs_open(path, VFS_O_RDONLY, &file) != 0) return -1;
     int64_t size = file->size;
@@ -150,10 +223,52 @@ int64_t linux_compatibility_file_size(const char *path) {
     return size;
 }
 
-int linux_compatibility_file_read(const char *path, void *buffer, uint64_t size) {
+int linux_compatibility_file_read(const char *path, void *buffer, unsigned long size) {
     vnode_t *file;
     if (vfs_open(path, VFS_O_RDONLY, &file) != 0) return 0;
     int64_t bytes_read = vfs_read(file, buffer, 0, size);
     vfs_close(file);
     return bytes_read == (int64_t)size;
+}
+
+/* Weak: the default kernel links the bridge without the shim, and then never registers a Linux netdev. */
+#pragma weak linux_compatibility_network_transmit
+#pragma weak linux_compatibility_network_link_up
+
+static int linux_network_send(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
+    return interface->driver_context ? linux_compatibility_network_transmit(interface->driver_context, frame, length) : -1;
+}
+
+/* Linux netdevs hand frames over as they arrive, so there is nothing to poll. */
+static int linux_network_poll(network_interface_t *interface, int budget) {
+    (void)interface;
+    (void)budget;
+    return 0;
+}
+
+static void linux_network_read_link(network_interface_t *interface, network_link_t *link) {
+    link->up = interface->driver_context && linux_compatibility_network_link_up(interface->driver_context);
+    link->full_duplex = 0;
+    link->speed_megabits_per_second = 0;
+}
+
+static const network_driver_operations_t linux_network_operations = {
+    .send      = linux_network_send,
+    .poll      = linux_network_poll,
+    .read_link = linux_network_read_link,
+};
+
+void *linux_compatibility_network_register(const unsigned char *mac_address, void *netdev) {
+    return network_interface_register("linux", mac_address, &linux_network_operations, netdev);
+}
+
+/* kernel/net has no interface removal; the interface stays registered but loses its netdev and its link. */
+void linux_compatibility_network_unregister(void *interface) {
+    network_interface_t *network_interface = interface;
+    network_interface->driver_context = (void *)0;
+    network_interface_refresh_link(network_interface);
+}
+
+void linux_compatibility_network_receive(void *interface, const void *frame, unsigned int length) {
+    network_interface_receive(interface, frame, (uint16_t)length);
 }

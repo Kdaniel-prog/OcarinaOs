@@ -8,7 +8,7 @@ We use openly licensed fonts and icons instead (the MIT-licensed Fluent UI Syste
 Screens drawn at the default "Large" text size (125%): [Task Manager processes](design/task-manager-mockup.png) · [Task Manager performance](design/task-manager-performance-mockup.png) ·
 [Settings → Taskbar](design/settings-taskbar-mockup.png) · [left-aligned taskbar + Start](design/desktop-left-taskbar-mockup.png) · [Settings → Accessibility](design/settings-accessibility-mockup.png) ·
 [Settings → Display](design/settings-display-mockup.png) · [Settings → Installed apps](design/settings-apps-mockup.png) · [Settings → Privacy & permissions](design/settings-privacy-mockup.png) · [search flyout](design/search-flyout-mockup.png) ·
-[desktop context menu](design/desktop-context-menu-mockup.png) · [file context menu in File Explorer](design/file-context-menu-mockup.png).
+[desktop context menu](design/desktop-context-menu-mockup.png) · [file context menu in File Explorer](design/file-context-menu-mockup.png) · the [setup wizard](#setup-wizard-owner-2026-12-12-redesign-from-scratch) pages.
 
 Sources live in [design/](design/): [mockups.css](design/mockups.css) holds the design tokens and components (the only copy),
 [shell.js](design/shell.js) builds the wallpaper, desktop icons, taskbar, Start menu and File Explorer the screens share, and each HTML file
@@ -20,6 +20,7 @@ picks a view with a hash route:
 | `desktop-large-mockup.html` | `#left-start` → `desktop-left-taskbar-mockup.png`, `#search` → `search-flyout-mockup.png`, `#desktop-menu` → `desktop-context-menu-mockup.png`, `#file-menu` → `file-context-menu-mockup.png` |
 | `task-manager-mockup.html` | `#processes` → `task-manager-mockup.png`, `#performance` → `task-manager-performance-mockup.png` |
 | `settings-mockup.html` | `#taskbar`, `#accessibility`, `#display`, `#apps`, `#privacy` → `settings-<route>-mockup.png` |
+| `setup-mockup.html` | `#welcome`, `#accessibility`, `#keyboard`, `#timezone`, `#datetime`, `#network`, `#edition`, `#disk`, `#account`, `#apps`, `#progress`, `#done` → `setup-<route>-mockup.png`; the map is `world-timezones.svg` (open it with `#cet` to select Central European Time) |
 
 Render with headless Chrome at `--window-size=1920,1080` and `--virtual-time-budget=4000` (so Inter loads), with a profile
 in `.tmp/`. Large screens put `class="text-size-large"` on `<html>`: CSS `zoom: 1.25` on a 1536×864 logical page, which is
@@ -64,7 +65,8 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
 | Left alignment | Start, search, task view and apps start at the left edge (Windows 11 behaviour). The Start menu then opens from the bottom-left corner instead of the centre; the tray stays right |
 | Search flyout | Opens above the taskbar search box: query field, filter chips (All, Apps, Documents, Settings, Folders, Web), top result with a preview pane and actions (Open, pin, file location, app permissions, uninstall), then apps, files, settings and web results. Results show the Runs as pill |
 | Start menu | Search box, pinned app grid (6 columns), "Recommended" recent files, user avatar + power button |
-| File Explorer | Tabs, address bar with breadcrumbs, navigation pane (Home, Desktop, Documents, Downloads, drives), icon/details views, right-click context menu |
+| File Explorer | Tabs, address bar with breadcrumbs, navigation pane (Home, Desktop, Documents, Downloads, drives, **Network**), icon/details views, right-click context menu. Network lists the PCs and shared folders on the local network; a folder's context menu has "Share on the network" (DESK-3) |
+| Recycle Bin (owner, 2026-12-12) | On the desktop and **pinned to the taskbar** by default. The icon is **full whenever at least one item is in the bin** and empty otherwise (Fluent `bin_recycle_full` / `bin_recycle`), updated live. Delete moves to the bin, Shift+Delete deletes for good after a confirmation; the bin window offers Restore, Restore all and Empty Recycle Bin (DESK-1) |
 | Window chrome | Title bar with app icon + title, minimize/maximize/close (close turns red on hover). Snap layouts on hovering maximize. Drag to an edge to snap |
 | Quick settings | Wi-Fi, Bluetooth, airplane mode, do not disturb, night light, app permissions; brightness + volume sliders; network status line |
 | Notifications | Toasts bottom-right, notification center with calendar |
@@ -92,6 +94,11 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
 ## Setup wizard (owner, 2026-12-12: redesign from scratch)
 The current `userspace/setup/` wizard is unusable. It is **not** a base for the new one: the new wizard is designed from
 the mockups below and replaces it; the old code is deleted when the new one lands (roadmap U6).
+Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) · [text size and voice](design/setup-accessibility-mockup.png) ·
+[keyboard](design/setup-keyboard-mockup.png) · [**time zone**](design/setup-timezone-mockup.png) · [date and time](design/setup-datetime-mockup.png) ·
+[network](design/setup-network-mockup.png) · [personal or work use](design/setup-edition-mockup.png) · [disk](design/setup-disk-mockup.png) ·
+[account](design/setup-account-mockup.png) · [apps](design/setup-apps-mockup.png) · [progress](design/setup-progress-mockup.png) · [done](design/setup-done-mockup.png).
+Privacy defaults and Summary are not drawn yet.
 - **Shape:** one full-screen window over the wallpaper, a step list on the left (done steps ticked), one question per
   page, Back / Next at the bottom right, Large text by default, and every page readable aloud: a "Read aloud" button
   is visible from the very first page, and the first page can be answered by voice-guided keyboard alone.
@@ -103,7 +110,8 @@ the mockups below and replaces it; the old code is deleted when the new one land
   no roles) and "For work or organisation" (Business edition, roadmap U9: roles, admin-only installs, directory join,
   disk encryption on by default). Choosing work asks for the organisation's licence or a directory server; the choice
   can be changed later in Settings → System → Edition without reinstalling.
-- **Time zone page (like Linux installers):** a world map with the time-zone bands; clicking the map selects the
+- **Time zone page (like Linux installers):** a world map with the time-zone bands (soft slate land on a deep blue sea,
+  the selected band glowing in the accent colour, its countries tinted, the chosen country brightest, a red pin on the city); clicking the map selects the
   nearest city, highlights its zone band and shows a tooltip ("Budapest, Hungary · CET (UTC+01:00) · 14:32"); a search
   field above the map finds cities and countries; region and city dropdowns below for keyboard users; the zone is
   pre-selected from the network (GeoIP) when online, otherwise from the language. Map data: Natural Earth (public
