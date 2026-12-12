@@ -11,6 +11,7 @@
 #include "cpu/gdt.h"
 #include "input/kbd.h"
 #include "input/mouse.h"
+#include "usb/usb.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/mm/heap.h"
@@ -226,10 +227,11 @@ static void post_splash_launch(void) {
     if (g_setup_addr) linux_exec(g_setup_addr, g_setup_size);
 }
 
-/* Network + Wayland service loop; runs as a normal thread so busy clients cannot starve it (see docs/architecture.md). */
+/* Network, USB and Wayland service loop; runs as a normal thread so busy clients cannot starve it (see docs/architecture.md). */
 static void kernel_services_thread(void) {
     for (;;) {
         net_tick();
+        usb_poll();
         wayland_tick();
         sched_yield();
     }

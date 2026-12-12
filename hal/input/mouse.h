@@ -15,6 +15,9 @@ void    mouse_init(void);
 void    mouse_irq_enable(void);      /* unmask IRQ12 — call after HW cursor ready */
 void    mouse_irq_c(void);           /* called from irq12_handler (irq.asm)       */
 
+/* Shared motion path for PS/2 and USB HID mice: screen-space deltas (Y grows downwards), bit0=left bit1=right bit2=middle. */
+void    mouse_process_motion(int32_t delta_x, int32_t delta_y, uint8_t buttons);
+
 int32_t mouse_get_x(void);
 int32_t mouse_get_y(void);
 uint8_t mouse_get_buttons(void); /* bit0=left  bit1=right  bit2=middle  */

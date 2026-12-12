@@ -1,201 +1,173 @@
+/* hal/input/mouse.c — PS/2 mouse driver (IRQ12) plus the shared motion path (USB HID feeds it too). */
 #include "mouse.h"
 #include "display/gfx.h"
 #include "display/fb.h"
 #include "cpu/idt.h"
+#include "cpu/port_io.h"
 #include "platform/serial.h"
 #include "vfs/devfs.h"
 #include <stdint.h>
 
-static inline uint8_t inb(uint16_t port) {
-    uint8_t v;
-    __asm__ volatile ("inb %1, %0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-static inline void outb(uint16_t port, uint8_t v) {
-    __asm__ volatile ("outb %0, %1" :: "a"(v), "Nd"(port));
-}
+#define PS2_DATA_PORT            0x60
+#define PS2_STATUS_PORT          0x64
+#define PS2_STATUS_OUTPUT_FULL   0x01
+#define PS2_STATUS_INPUT_FULL    0x02
+#define PS2_TIMEOUT              100000
+#define PS2_FLUSH_LIMIT          32
+
+#define EV_SYN     0
+#define EV_KEY     1
+#define EV_REL     2
+#define REL_X      0
+#define REL_Y      1
+#define BTN_LEFT   0x110
+#define BTN_RIGHT  0x111
 
 /* ── PS/2 controller I/O with timeouts ──────────────────────────────────── */
-#define PS2_TIMEOUT 100000
-
-static int ps2_wait_wr(void) {
-    for (int i = 0; i < PS2_TIMEOUT; i++)
-        if (!(inb(0x64) & 0x02)) return 1;
-    serial_puts("[Mouse] ps2_wait_wr timeout\n");
+static int ps2_wait_until_writable(void) {
+    for (int attempt = 0; attempt < PS2_TIMEOUT; attempt++)
+        if (!(port_read8(PS2_STATUS_PORT) & PS2_STATUS_INPUT_FULL)) return 1;
+    serial_puts("[Mouse] PS/2 write timeout\n");
     return 0;
 }
-static int ps2_wait_rd(void) {
-    for (int i = 0; i < PS2_TIMEOUT; i++)
-        if (inb(0x64) & 0x01) return 1;
-    serial_puts("[Mouse] ps2_wait_rd timeout\n");
+static int ps2_wait_until_readable(void) {
+    for (int attempt = 0; attempt < PS2_TIMEOUT; attempt++)
+        if (port_read8(PS2_STATUS_PORT) & PS2_STATUS_OUTPUT_FULL) return 1;
+    serial_puts("[Mouse] PS/2 read timeout\n");
     return 0;
 }
 
-/* Flush any stale bytes from the output buffer */
 static void ps2_flush(void) {
-    for (int i = 0; i < 32; i++) {
-        if (!(inb(0x64) & 0x01)) break;
-        inb(0x60);
+    for (int attempt = 0; attempt < PS2_FLUSH_LIMIT; attempt++) {
+        if (!(port_read8(PS2_STATUS_PORT) & PS2_STATUS_OUTPUT_FULL)) break;
+        port_read8(PS2_DATA_PORT);
     }
 }
 
-static void mouse_write(uint8_t d) {
-    ps2_wait_wr(); outb(0x64, 0xD4);
-    ps2_wait_wr(); outb(0x60, d);
+static void ps2_controller_command(uint8_t command) {
+    ps2_wait_until_writable(); port_write8(PS2_STATUS_PORT, command);
+}
+
+static void mouse_write(uint8_t data) {
+    ps2_controller_command(0xD4);
+    ps2_wait_until_writable(); port_write8(PS2_DATA_PORT, data);
 }
 static uint8_t mouse_read(void) {
-    if (!ps2_wait_rd()) return 0;
-    return inb(0x60);
+    if (!ps2_wait_until_readable()) return 0;
+    return port_read8(PS2_DATA_PORT);
 }
 
-/* ── 3-byte packet state ─────────────────────────────────────────────────── */
-static uint8_t  pkt[3];
-static int      pkt_idx  = 0;
-static int32_t  abs_x    = 0;
-static int32_t  abs_y    = 0;
-static uint8_t  buttons  = 0;
-static uint8_t  prev_btn = 0;
-static int      irq_count = 0;
+/* ── Packet and cursor state ─────────────────────────────────────────────── */
+static uint8_t  packet[3];
+static int      packet_index     = 0;
+static int32_t  cursor_x         = 0;
+static int32_t  cursor_y         = 0;
+static uint8_t  buttons          = 0;
+static uint8_t  previous_buttons = 0;
+static int      irq_count        = 0;
 
-/* Original handlers */
-static void (*btn_handler) (int x, int y, uint8_t pressed) = (void*)0;
-static void (*move_handler)(int x, int y, uint8_t buttons) = (void*)0;
+static void (*button_handler)(int x, int y, uint8_t pressed) = (void*)0;
+static void (*move_handler)  (int x, int y, uint8_t buttons) = (void*)0;
+static void (*click_callback)(int x, int y, uint8_t buttons) = (void*)0;
+static void (*move_callback) (int x, int y, uint8_t buttons) = (void*)0;
 
-/* Phase 12 aliases */
-static void (*click_cb)(int x, int y, uint8_t buttons) = (void*)0;
-static void (*move_cb )(int x, int y, uint8_t buttons) = (void*)0;
+static int32_t clamp_to_range(int32_t value, int32_t limit) {
+    if (value < 0) return 0;
+    return value >= limit ? limit - 1 : value;
+}
+
+void mouse_process_motion(int32_t delta_x, int32_t delta_y, uint8_t new_buttons) {
+    int32_t screen_width  = (int32_t)fb_get_width();
+    int32_t screen_height = (int32_t)fb_get_height();
+    if (screen_width == 0 || screen_height == 0) return;
+
+    buttons  = new_buttons & 0x07;
+    cursor_x = clamp_to_range(cursor_x + delta_x, screen_width);
+    cursor_y = clamp_to_range(cursor_y + delta_y, screen_height);
+    gfx_cursor_move((int)cursor_x, (int)cursor_y);
+
+    uint8_t pressed = (uint8_t)(buttons & ~previous_buttons);
+    if (pressed) {
+        if (button_handler) button_handler((int)cursor_x, (int)cursor_y, pressed);
+        if (click_callback) click_callback((int)cursor_x, (int)cursor_y, buttons);
+    }
+    previous_buttons = buttons;
+
+    if (move_handler)  move_handler ((int)cursor_x, (int)cursor_y, buttons);
+    if (move_callback) move_callback((int)cursor_x, (int)cursor_y, buttons);
+
+    if (delta_x) devfs_mouse_push(EV_REL, REL_X, delta_x);
+    if (delta_y) devfs_mouse_push(EV_REL, REL_Y, delta_y);
+    if (pressed & 0x01) devfs_mouse_push(EV_KEY, BTN_LEFT, 1);
+    if (pressed & 0x02) devfs_mouse_push(EV_KEY, BTN_RIGHT, 1);
+    devfs_mouse_push(EV_SYN, 0, 0);
+}
 
 void mouse_irq_c(void) {
-    uint8_t data = inb(0x60);
+    uint8_t data = port_read8(PS2_DATA_PORT);
 
     irq_count++;
     if (irq_count == 1)
         serial_puts("[Mouse] IRQ12 first byte received\n");
 
-    if (pkt_idx == 0 && !(data & 0x08)) {
-        /* Bit 3 always set in valid first byte — resync */
-        return;
-    }
+    /* Bit 3 is always set in a valid first byte; anything else means we lost sync. */
+    if (packet_index == 0 && !(data & 0x08)) return;
 
-    pkt[pkt_idx++] = data;
-    if (pkt_idx < 3) return;
-    pkt_idx = 0;
+    packet[packet_index++] = data;
+    if (packet_index < 3) return;
+    packet_index = 0;
 
-    uint8_t flags = pkt[0];
-    buttons = flags & 0x07;
-
-    int32_t dx = (int32_t)pkt[1] - ((flags & 0x10) ? 256 : 0);
-    int32_t dy = (int32_t)pkt[2] - ((flags & 0x20) ? 256 : 0);
-
-    int32_t w = (int32_t)fb_get_width();
-    int32_t h = (int32_t)fb_get_height();
-    if (w == 0 || h == 0) return;
-
-    abs_x += dx;
-    abs_y -= dy;
-
-    if (abs_x < 0)  abs_x = 0;
-    if (abs_y < 0)  abs_y = 0;
-    if (abs_x >= w) abs_x = w - 1;
-    if (abs_y >= h) abs_y = h - 1;
-
-    gfx_cursor_move((int)abs_x, (int)abs_y);
-
-    /* Button press edge */
-    uint8_t pressed = (uint8_t)(buttons & ~prev_btn);
-    if (pressed) {
-        if (btn_handler) btn_handler((int)abs_x, (int)abs_y, pressed);
-        if (click_cb)    click_cb   ((int)abs_x, (int)abs_y, buttons);
-    }
-    prev_btn = buttons;
-
-    /* Move / drag */
-    if (move_handler) move_handler((int)abs_x, (int)abs_y, buttons);
-    if (move_cb)      move_cb     ((int)abs_x, (int)abs_y, buttons);
-
-    /* Feed evdev events into /dev/input/event1 */
-    if (dx) devfs_mouse_push(2 /*EV_REL*/, 0 /*REL_X*/, dx);
-    if (dy) devfs_mouse_push(2 /*EV_REL*/, 1 /*REL_Y*/, -dy);
-    if (pressed & 0x01) devfs_mouse_push(1 /*EV_KEY*/, 0x110 /*BTN_LEFT*/, 1);
-    if (pressed & 0x02) devfs_mouse_push(1 /*EV_KEY*/, 0x111 /*BTN_RIGHT*/, 1);
-    devfs_mouse_push(0 /*EV_SYN*/, 0, 0);
+    uint8_t flags   = packet[0];
+    int32_t delta_x = (int32_t)packet[1] - ((flags & 0x10) ? 256 : 0);
+    int32_t delta_y = (int32_t)packet[2] - ((flags & 0x20) ? 256 : 0);
+    mouse_process_motion(delta_x, -delta_y, flags);   /* PS/2 Y grows upwards */
 }
 
-int32_t mouse_get_x(void)       { return abs_x; }
-int32_t mouse_get_y(void)       { return abs_y; }
+int32_t mouse_get_x(void)       { return cursor_x; }
+int32_t mouse_get_y(void)       { return cursor_y; }
 uint8_t mouse_get_buttons(void) { return buttons; }
 
-void mouse_set_button_handler(void (*fn)(int x, int y, uint8_t pressed)) {
-    btn_handler = fn;
-}
-void mouse_set_move_handler(void (*fn)(int x, int y, uint8_t buttons)) {
-    move_handler = fn;
-}
-
-/* ── Phase 12 aliases ───────────────────────────────────────────────────── */
-void mouse_set_click_cb(void (*fn)(int x, int y, uint8_t buttons)) {
-    click_cb = fn;
-}
-void mouse_set_move_cb(void (*fn)(int x, int y, uint8_t buttons)) {
-    move_cb = fn;
-}
+void mouse_set_button_handler(void (*handler)(int x, int y, uint8_t pressed)) { button_handler = handler; }
+void mouse_set_move_handler(void (*handler)(int x, int y, uint8_t buttons))   { move_handler = handler; }
+void mouse_set_click_cb(void (*callback)(int x, int y, uint8_t buttons))      { click_callback = callback; }
+void mouse_set_move_cb(void (*callback)(int x, int y, uint8_t buttons))       { move_callback = callback; }
 
 /* ── Initialisation ──────────────────────────────────────────────────────── */
 void mouse_init(void) {
     extern void irq12_handler(void);
 
     ps2_flush();
-
-    /* Enable auxiliary (mouse) port */
-    ps2_wait_wr(); outb(0x64, 0xA8);
+    ps2_controller_command(0xA8);   /* enable the auxiliary (mouse) port */
     ps2_flush();
 
-    /* Read PS/2 controller config byte, enable IRQ12, enable mouse clock */
-    ps2_wait_wr(); outb(0x64, 0x20);
-    if (ps2_wait_rd()) {
-        uint8_t status = inb(0x60);
-        status |=  0x02;   /* enable IRQ12 */
-        status &= ~0x20;   /* enable mouse clock */
-        ps2_wait_wr(); outb(0x64, 0x60);
-        ps2_wait_wr(); outb(0x60, status);
+    /* Controller configuration byte: enable IRQ12 and the mouse clock. */
+    ps2_controller_command(0x20);
+    if (ps2_wait_until_readable()) {
+        uint8_t configuration = port_read8(PS2_DATA_PORT);
+        configuration |=  0x02;
+        configuration &= (uint8_t)~0x20;
+        ps2_controller_command(0x60);
+        ps2_wait_until_writable(); port_write8(PS2_DATA_PORT, configuration);
     }
 
-    /* Set mouse defaults then enable data reporting */
     ps2_flush();
     mouse_write(0xF6);
-    uint8_t ack = mouse_read();
-    if (ack != 0xFA) serial_puts("[Mouse] Set Defaults: bad ACK\n");
-
+    if (mouse_read() != 0xFA) serial_puts("[Mouse] Set Defaults: bad ACK\n");
     mouse_write(0xF4);
-    ack = mouse_read();
-    if (ack != 0xFA) serial_puts("[Mouse] Enable: bad ACK\n");
+    if (mouse_read() != 0xFA) serial_puts("[Mouse] Enable: bad ACK\n");
 
-    /* Install IDT gate for vector 44 (IRQ12) */
+    /* IRQ12 stays masked until mouse_irq_enable(), so the first packet already uses the HW cursor. */
     idt_set_gate(44, irq12_handler, 0x8E);
 
-    /*
-     * Do NOT unmask IRQ12 here.  Leave it masked on both PICs until
-     * mouse_irq_enable() is called — after virtio_gpu_cursor_init() and
-     * gfx_set_hw_cursor(1) — so the very first IRQ12 packet already uses
-     * the HW cursor path in gfx_cursor_move() and never flickers SW cursor.
-     */
-
-    abs_x = (int32_t)fb_get_width()  / 2;
-    abs_y = (int32_t)fb_get_height() / 2;
-    gfx_cursor_init((int)abs_x, (int)abs_y);
+    cursor_x = (int32_t)fb_get_width()  / 2;
+    cursor_y = (int32_t)fb_get_height() / 2;
+    gfx_cursor_init((int)cursor_x, (int)cursor_y);
 
     serial_puts("[Mouse] PS/2 mouse initialized.\n");
 }
 
-/*
- * mouse_irq_enable — unmask IRQ12 on master + slave PIC.
- *
- * Call this AFTER virtio_gpu_cursor_init() and gfx_set_hw_cursor(1) in
- * main.c so that gfx_cursor_move() is already in HW mode when the first
- * mouse packet arrives.
- */
 void mouse_irq_enable(void) {
-    outb(0x21, inb(0x21) & ~0x04);   /* unmask IRQ2  on master PIC */
-    outb(0xA1, inb(0xA1) & ~0x10);   /* unmask IRQ12 on slave  PIC */
+    port_write8(0x21, port_read8(0x21) & (uint8_t)~0x04);   /* unmask IRQ2 (cascade) on the master PIC */
+    port_write8(0xA1, port_read8(0xA1) & (uint8_t)~0x10);   /* unmask IRQ12 on the slave PIC */
     serial_puts("[Mouse] IRQ12 unmasked.\n");
 }

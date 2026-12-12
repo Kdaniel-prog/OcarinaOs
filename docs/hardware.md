@@ -20,14 +20,17 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · 🟡 detecte
 | Network | virtio-net | ❌ | best QEMU performance |
 | Network | Realtek RTL8111/8168/8125, Intel I219 (e1000e) / I225/I226 (igc) | ❌ | **most common onboard Ethernet on real PCs** |
 | Network | Wi-Fi (Intel AX2xx etc.) | 🟡 | needs the vendor firmware + an 802.11/WPA stack |
-| Network | Bluetooth | 🟡 | needs USB + an HCI stack |
+| Network | Bluetooth (HCI over USB) | 🟡 | HCI Reset, Read BD_ADDR, inquiry behind `bt_scan()`. **Untested**: QEMU has no Bluetooth device. No pairing, L2CAP or vendor firmware (Intel/Realtek). See [drivers/usb.md](drivers/usb.md) |
 | Storage | ATA PIO | ✅ | legacy primary IDE channel, 28-bit LBA; checked by hand with an IDE disk, not in `make test` ([drivers/storage.md](drivers/storage.md)) |
 | Storage | Block device layer (`kernel/block`) | ✅ | registry, bounce-buffered sector I/O, boot self-test of sector 0 |
 | Storage | AHCI (SATA) | ✅ | HBA reset, READ/WRITE DMA EXT, polled. No ATAPI, no NCQ |
 | Storage | NVMe | ✅ | admin queues + one I/O queue pair, PRP lists, polled. **The norm on real PCs** |
 | Storage | virtio-blk | ✅ | modern virtio-pci transport, one polled queue |
 | Input | PS/2 keyboard + mouse | ✅ | |
-| Input | USB: xHCI controller, HID keyboard/mouse, gamepads | ❌ | **many real PCs have no PS/2, so this is required for bare metal** |
+| Input | USB HID boot keyboard + mouse | ✅ | verified in tests (`usb-kbd`, `usb-mouse`); feeds the PS/2 input path and `/dev/input/event*`. No autorepeat or LEDs yet |
+| Input | USB gamepads, tablets, other report-protocol HID | ❌ | needs a HID report descriptor parser |
+| USB | xHCI host controller, hubs, hotplug | ✅ | polled from `kernel_services_thread` until MSI exists. Hubs and hotplug verified by hand. See [drivers/usb.md](drivers/usb.md) |
+| USB | Mass storage (Bulk-Only + SCSI) | 🟡 | read-only `usb_storage_read_sectors()`, verified by hand with `usb-storage`; not yet hooked into the block layer |
 | Audio | Intel HDA | ✅ | CORB/RIRB, widget graph walk, BDL playback + capture DMA, volume. Polled, no `/dev/snd` yet ([drivers/audio.md](drivers/audio.md)) |
 | Audio | virtio-snd | ❌ | |
 
