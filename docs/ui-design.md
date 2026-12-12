@@ -64,7 +64,8 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
 | Left alignment | Start, search, task view and apps start at the left edge (Windows 11 behaviour). The Start menu then opens from the bottom-left corner instead of the centre; the tray stays right |
 | Search flyout | Opens above the taskbar search box: query field, filter chips (All, Apps, Documents, Settings, Folders, Web), top result with a preview pane and actions (Open, pin, file location, app permissions, uninstall), then apps, files, settings and web results. Results show the Runs as pill |
 | Start menu | Search box, pinned app grid (6 columns), "Recommended" recent files, user avatar + power button |
-| File Explorer | Tabs, address bar with breadcrumbs, navigation pane (Home, Desktop, Documents, Downloads, drives), icon/details views, right-click context menu |
+| File Explorer | Tabs, address bar with breadcrumbs, navigation pane (Home, Desktop, Documents, Downloads, drives, **Network**), icon/details views, right-click context menu. Network lists the PCs and shared folders on the local network; a folder's context menu has "Share on the network" (DESK-3) |
+| Recycle Bin (owner, 2026-12-12) | On the desktop and **pinned to the taskbar** by default. The icon is **full whenever at least one item is in the bin** and empty otherwise (Fluent `bin_recycle_full` / `bin_recycle`), updated live. Delete moves to the bin, Shift+Delete deletes for good after a confirmation; the bin window offers Restore, Restore all and Empty Recycle Bin (DESK-1) |
 | Window chrome | Title bar with app icon + title, minimize/maximize/close (close turns red on hover). Snap layouts on hovering maximize. Drag to an edge to snap |
 | Quick settings | Wi-Fi, Bluetooth, airplane mode, do not disturb, night light, app permissions; brightness + volume sliders; network status line |
 | Notifications | Toasts bottom-right, notification center with calendar |
