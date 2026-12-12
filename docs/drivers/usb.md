@@ -105,7 +105,8 @@ retries) and READ CAPACITY(10), then registers a block device `sdX` with the blo
 any other.
 
 Reads and writes use READ(10) and WRITE(10) through the block layer's DMA bounce buffer, at most 0xFFFF sectors per
-command (the block layer splits larger requests). Requests are serialized by the block layer.
+command (the block layer splits larger requests). Requests are serialized by the block layer. `block_flush` sends
+SYNCHRONIZE CACHE(10); a device without a write cache may reject it, and that counts as success (no REQUEST SENSE yet).
 
 **Hot-unplug:** disconnect calls `block_device_unregister()`, which waits for the request in flight, clears the slot
 (later I/O on it fails) and lets the slot be reused, then the driver frees its DMA page and state.

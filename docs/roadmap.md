@@ -1,7 +1,7 @@
 # Roadmap — Windows + Linux games, Windows 11-style desktop
 
 ## Where we are (2026-12-12)
-- Boots via Limine (BIOS/UEFI). PMM/VMM/heap, scheduler, VFS (ramfs/devfs/procfs, ext2/3/4 read-only, FAT16/32 read-write: [filesystems.md](filesystems.md)), Ethernet + TCP/IP.
+- Boots via Limine (BIOS/UEFI). PMM/VMM/heap, scheduler, VFS (ramfs/devfs/procfs, ext4 read-write with journal, FAT16/32 and exFAT read-write, NTFS read-only, GPT/MBR partitions: [filesystems.md](filesystems.md)), Ethernet + TCP/IP.
 - Personalities: Linux ELF (~190 syscalls: threads, futex, fork/exec, signals, epoll, mmap; static glibc programs and busybox run: [linux-abi.md](linux-abi.md)), Windows PE64 (a few NT calls), Mach-O (test only).
 - Desktop: userspace compositor over `/dev/fb0` + AF_UNIX + `/dev/shm`. OOBE setup wizard runs as a client.
 - Network: interface layer + e1000, e1000e, virtio-net, RTL8139 verified in QEMU (DHCP lease, ARP round trips); RTL8111/8168/8125 and I225/I226 written but untested. Shared PCI driver enumerates all functions.
@@ -40,7 +40,7 @@ Limits to be honest about:
 | H2 | USB + Bluetooth | xHCI, USB core (enumeration, hubs), HID keyboard/mouse/gamepad, USB mass storage, Bluetooth HCI over USB | Input on modern PCs |
 | H3 | Storage + audio | Block layer, AHCI, NVMe, virtio-blk; Intel HDA codec + DMA playback/recording | Real disks, sound |
 | H4 | Ethernet | One network-interface layer; virtio-net, RTL8139, e1000e (Intel 82574/I219), RTL8111/8168/8125, Intel I225/I226 | Internet on real PCs |
-| H5 | Linux ABI + filesystems | threads, futex, signals, epoll, eventfd, memfd, `SCM_RIGHTS`, full mmap; ext4, FAT32/exFAT, NTFS read. Done: the ABI part, ext2/3/4 read-only, FAT16/32 read-write ([linux-abi.md](linux-abi.md), [filesystems.md](filesystems.md)); remaining: ext4 write, exFAT, NTFS, partition tables | Unmodified Linux programs (needed by Mesa) |
+| H5 | Linux ABI + filesystems | threads, futex, signals, epoll, eventfd, memfd, `SCM_RIGHTS`, full mmap; ext4, FAT32/exFAT, NTFS read. Done: the ABI part, ext4 read-write with journal, FAT16/32 and exFAT read-write, NTFS read, GPT/MBR partitions, flush/fsync, file locks ([linux-abi.md](linux-abi.md), [filesystems.md](filesystems.md)); remaining: the H5-3 ABI gaps | Unmodified Linux programs (needed by Mesa) |
 | H6 | 3D in QEMU | DRM/KMS ioctls, VirtIO-GPU 3D (virgl/Venus), Mesa. Done: DRM/KMS on `/dev/dri`, virgl commands ([drivers/graphics.md](drivers/graphics.md)); remaining: Venus, blob resources, Mesa | 3D using the host GPU |
 | H7 | Linux driver compatibility layer | LinuxKPI-style shim (like FreeBSD): AMD `amdgpu`, Intel `i915`/`xe`, NVIDIA open kernel modules; Wi-Fi `iwlwifi` (Intel), `rtw88/rtw89` (Realtek), `mt76` (MediaTek) through the same shim. Stage 1 done: shim + unmodified Linux virtio-rng proof ([plan](drivers/linux-driver-compatibility.md)) | Real GPUs and Wi-Fi |
 | U1 | Desktop shell | Userspace Wayland compositor, Rust UI toolkit, taskbar, Start, File Explorer, Settings (`docs/ui-design.md`) | Beautiful usable desktop |
