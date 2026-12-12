@@ -37,6 +37,8 @@ C_SRCS  := kernel/core/main.c \
             hal/usb/xhci.c \
             hal/usb/usb.c \
             hal/usb/usb_hid.c \
+            hal/usb/usb_hub.c \
+            hal/usb/usb_storage.c \
             hal/platform/firmware.c \
             hal/platform/limine_requests.c \
             hal/cpu/idt.c \

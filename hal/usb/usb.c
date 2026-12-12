@@ -1,6 +1,8 @@
 /* hal/usb/usb.c — USB core: enumeration, configuration, class driver dispatch, hotplug (see docs/drivers/usb.md). */
 #include "usb.h"
 #include "usb_hid.h"
+#include "usb_hub.h"
+#include "usb_storage.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
 
@@ -14,7 +16,9 @@
 #define USB_FULL_SPEED_PACKET_SIZE      8
 
 static const usb_class_driver_t *const class_drivers[] = {
+    &usb_hub_driver,
     &usb_hid_driver,
+    &usb_storage_driver,
 };
 #define CLASS_DRIVER_COUNT (sizeof(class_drivers) / sizeof(class_drivers[0]))
 
