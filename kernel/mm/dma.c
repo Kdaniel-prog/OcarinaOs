@@ -5,8 +5,8 @@
 
 #define DMA_PAGE_SIZE 4096
 
-int dma_allocate(uint64_t page_count, dma_buffer_t *buffer) {
-    void *physical = pmm_alloc_contiguous(page_count);
+int dma_allocate_tagged(uint64_t page_count, dma_buffer_t *buffer, memory_tag_t tag) {
+    void *physical = pmm_allocate_contiguous(page_count, tag);
     if (!physical) return 0;
     buffer->physical_address = (uint64_t)physical;
     buffer->virtual_address = phys_to_virt(buffer->physical_address);

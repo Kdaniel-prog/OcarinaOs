@@ -426,16 +426,34 @@ static int controller_reset(xhci_controller_t *controller) {
     return wait_for_register(operational, XHCI_OPERATIONAL_USBSTS, XHCI_USBSTS_NOT_READY, 0);
 }
 
-static int scratchpad_create(xhci_controller_t *controller) {
+static uint32_t scratchpad_count(xhci_controller_t *controller) {
     uint32_t parameters = register_read32(controller->capability_registers, XHCI_CAPABILITY_HCSPARAMS2);
-    uint32_t count = (((parameters >> 21) & 0x1F) << 5) | ((parameters >> 27) & 0x1F);
+    return (((parameters >> 21) & 0x1F) << 5) | ((parameters >> 27) & 0x1F);
+}
+
+static uint64_t scratchpad_array_pages(uint32_t count) {
+    return (count * sizeof(uint64_t) + XHCI_PAGE_SIZE - 1) / XHCI_PAGE_SIZE;
+}
+
+/* Frees the first buffer_count scratchpad buffers and the array that lists them. */
+static void scratchpad_free(uint64_t array_physical, uint32_t buffer_count, uint32_t count) {
+    uint64_t *array = phys_to_virt(array_physical);
+    for (uint32_t index = 0; index < buffer_count; index++) dma_free(array[index], 1);
+    dma_free(array_physical, scratchpad_array_pages(count));
+}
+
+static int scratchpad_create(xhci_controller_t *controller) {
+    uint32_t count = scratchpad_count(controller);
     if (count == 0) return 0;
     uint64_t array_physical;
-    uint64_t *array = xhci_dma_allocate((count * sizeof(uint64_t) + XHCI_PAGE_SIZE - 1) / XHCI_PAGE_SIZE, &array_physical);
+    uint64_t *array = xhci_dma_allocate(scratchpad_array_pages(count), &array_physical);
     if (!array) return -1;
     for (uint32_t index = 0; index < count; index++) {
         uint64_t buffer_physical;
-        if (!xhci_dma_allocate(1, &buffer_physical)) return -1;
+        if (!xhci_dma_allocate(1, &buffer_physical)) {
+            scratchpad_free(array_physical, index, count);
+            return -1;
+        }
         array[index] = buffer_physical;
     }
     controller->device_context_base_array[0] = array_physical;
@@ -447,8 +465,18 @@ static int rings_create(xhci_controller_t *controller) {
     controller->device_context_base_array = xhci_dma_allocate(1, &base_array_physical);
     xhci_event_ring_segment_t *segment_table = xhci_dma_allocate(1, &segment_table_physical);
     controller->event_ring = xhci_dma_allocate(1, &controller->event_ring_physical);
-    if (!controller->device_context_base_array || !segment_table || !controller->event_ring) return -1;
-    if (scratchpad_create(controller) != 0 || ring_create(&controller->command_ring) != 0) return -1;
+    int ready = controller->device_context_base_array && segment_table && controller->event_ring;
+    int scratchpad_ready = ready && scratchpad_create(controller) == 0;
+    if (!scratchpad_ready || ring_create(&controller->command_ring) != 0) {
+        uint32_t count = scratchpad_count(controller);
+        if (scratchpad_ready && count) scratchpad_free(controller->device_context_base_array[0], count, count);
+        if (controller->device_context_base_array) dma_free(base_array_physical, 1);
+        if (segment_table) dma_free(segment_table_physical, 1);
+        if (controller->event_ring) dma_free(controller->event_ring_physical, 1);
+        controller->device_context_base_array = NULL;
+        controller->event_ring = NULL;
+        return -1;
+    }
 
     volatile uint8_t *operational = controller->operational_registers;
     register_write32(operational, XHCI_OPERATIONAL_CONFIG, controller->slot_count);

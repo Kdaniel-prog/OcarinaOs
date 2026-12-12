@@ -15,7 +15,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `task.c/h` | `linux_process_t` (pid, pgid, sid, credentials, fd table, address space, signal actions, children) and `linux_thread_t` (tid, signal mask, clear_child_tid, robust list, wait entry, futex waiter). `linux_spawn` starts a program from a VFS path. |
 | `process_syscalls.c` | clone/clone3/fork/vfork, execve/execveat, exit/exit_group, wait4/waitid, ids, pgid/sessions, arch_prctl, set_tid_address, prctl |
 | `exec.c`, `elf_loader.c/h` | execve: `#!` scripts, ELF64 static and `PT_INTERP` (dynamic loader) images, the initial stack with argv/envp/auxv |
-| `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, fork copies. mmap/munmap/mprotect/mremap/brk/madvise. |
+| `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise. |
 | `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
 | `futex.c` | FUTEX_WAIT/WAKE/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared), robust list cleanup on exit |
 | `fd.c/h` | Open file objects (shared by `dup` and `fork`), fd tables with `FD_CLOEXEC`, `file_wait_ready` |
@@ -35,7 +35,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | Scheduling | sched_yield, sched_setaffinity, sched_getaffinity (real 64-CPU masks), getcpu, getpriority, setpriority (nice per thread, EEVDF weights) | done; no SCHED_FIFO/SCHED_RR |
 | Credentials | getuid/getgid/geteuid/getegid, setuid/setgid/setreuid/setregid/setresuid/setresgid, getresuid/getresgid, getgroups | single user: values are stored, nothing is checked |
 | Signals | rt_sigaction (SA_SIGINFO, SA_RESTART, SA_NODEFER, SA_RESETHAND, SA_ONSTACK, SA_RESTORER), rt_sigprocmask, rt_sigpending, rt_sigtimedwait, rt_sigsuspend, rt_sigreturn, sigaltstack, kill (pid, 0, -1, -pgid) | done; SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGTRAP from CPU faults; SIGCHLD on child exit |
-| Memory | mmap (anonymous, file, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_PRIVATE, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_GROWSDOWN; other flags are ignored), munmap, mprotect, mremap, brk, madvise (MADV_DONTNEED zeroes), mlock/munlock (accepted) | done; no copy-on-write |
+| Memory | mmap (anonymous, file, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_PRIVATE, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_GROWSDOWN; other flags are ignored), munmap, mprotect, mremap, brk, madvise (MADV_DONTNEED zeroes), mlock/munlock (accepted) | done; copy-on-write fork, private file pages shared through the page cache |
 | Files | read, write, pread64, pwrite64, readv, writev, preadv, pwritev, open, openat, creat, close, close_range, lseek, stat, fstat, lstat, newfstatat, statx, access, faccessat, faccessat2, getdents64, truncate, ftruncate, mkdir(at), rmdir, unlink(at), rename(at/at2), symlink(at), readlink(at), chdir, fchdir, getcwd, utimensat, sync, ioctl (TCGETS, TIOCGWINSZ, FIONBIO, FIOCLEX, FIONCLEX, FIONREAD), chmod/fchmod/fchmodat, chown/lchown/fchownat | done; modes and owners are kept in memory only, nothing checks them |
 | Descriptors | dup, dup2, dup3, fcntl (F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, F_GETFL, F_SETFL), pipe, pipe2 | done |
 | Events | poll, ppoll, select, pselect6, epoll_create(1), epoll_ctl, epoll_wait, epoll_pwait, epoll_pwait2, eventfd, eventfd2 (EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC), timerfd_create/settime/gettime (TFD_TIMER_ABSTIME), memfd_create | done; level-triggered epoll, EPOLLET and EPOLLONESHOT are accepted |
@@ -47,8 +47,15 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 Unknown syscall numbers return `-ENOSYS`.
 
 ## Threads and processes
-`clone` with `CLONE_VM` shares the address space. Without it, the child gets a copy (`address_space_clone`: private
-pages are copied, shared mappings stay shared). `CLONE_THREAD` puts the thread in the caller's thread group: `getpid`
+`clone` with `CLONE_VM` shares the address space. Without it, the child gets a copy (`address_space_clone`): private
+pages become **copy-on-write** (both PTEs read-only with the `PTE_COPY_ON_WRITE` software bit and one more page
+reference), shared mappings stay shared. The first write fault copies the page, or just makes it writable again when
+the faulting space holds the last reference. `CR0.WP` is set, so a syscall writing to user memory takes the same fault.
+Private file mappings (ELF segments, shared libraries) map whole file pages read-only and copy-on-write from
+`vnode_ops.read_page`: the boot-module page for glibc in `/lib`, the ramfs page, or the page cache for ext4/FAT, so
+every process shares one copy until it writes (see [memory.md](memory.md#user-memory-copy-on-write-and-the-page-cache)).
+Futex waiters on private memory are keyed by (address space, virtual address), because copy-on-write moves the page;
+on shared memory by physical address. `CLONE_THREAD` puts the thread in the caller's thread group: `getpid`
 returns the group leader's pid, and `exit_group` or a fatal signal ends every thread. A new kernel thread starts in
 `thread_entry_trampoline` like every other thread. The child's `trap_frame_t` sits just below its kernel stack top, and
 `linux_thread_start` returns to user mode through it. The FS base (TLS) and the FXSAVE area are saved and restored per
@@ -96,10 +103,8 @@ interrupted. `wait.c` needs no lock of its own today because every caller holds 
 mask. `linux_io_notify` would be replaced by per-file queues that drivers wake from their interrupt handlers.
 
 ## Known gaps
-- No copy-on-write: `fork` copies every private page at once. `vfork` and `posix_spawn` avoid the copy.
 - Sleeps use nanosecond deadlines, but poll/epoll/futex/timerfd timeouts round to 10 ms ticks. `CLOCK_REALTIME` starts
   from the CMOS clock. There is no vDSO, so `clock_gettime` is a syscall and takes the kernel lock.
-- Thread kernel stacks are freed when the process is reaped, not when the thread exits.
 - AF_INET sockets and kernel-side AF_UNIX peers (the in-kernel Wayland server) are re-polled every tick.
 - No FIFOs (`mknod`, `mkfifo`), no `statfs`, no `inotify`, no `signalfd`, no ptrace, no namespaces.
 - `getrandom` uses xorshift seeded from the TSC. It is not cryptographic.

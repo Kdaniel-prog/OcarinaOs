@@ -1,6 +1,7 @@
 #include "fat.h"
 #include "platform/serial.h"
 #include "mm/heap.h"
+#include "page_cache.h"
 #include <stddef.h>
 
 /* FAT16/FAT32 with long file names, read and write; layouts follow the Microsoft FAT specification (fatgen103). */
@@ -634,7 +635,7 @@ static int fat_unlink(vnode_t *dir, const char *name, int remove_directory) {
 }
 
 static vnode_ops_t fat_ops = {
-    .read = fat_read, .write = fat_write, .lookup = fat_lookup, .readdir = fat_readdir,
+    .read = fat_read, .write = fat_write, .lookup = fat_lookup, .readdir = fat_readdir, .read_page = page_cache_read_page,
     .create = fat_create, .unlink = fat_unlink, .truncate = fat_truncate,
 };
 

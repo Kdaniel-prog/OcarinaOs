@@ -1,164 +1,270 @@
+/* kernel/mm/pmm.c — binary buddy allocator for physical pages, with reference counts and accounting tags (see docs/memory.md). */
 #include "pmm.h"
 #include "platform/serial.h"
+#include "cpu/spinlock.h"
 
-#define PAGE_SIZE 4096
+#define PAGE_SIZE      4096ULL
+#define ORDER_COUNT    19          /* blocks of 1 page up to 2^18 pages (1 GiB) */
+#define FRAME_RESERVED 0x01        /* not RAM, or RAM the PMM does not manage */
+#define FRAME_FREE     0x02        /* first page of a free block of 2^order pages */
+#define FRAME_BLOCK_HEAD 0x04      /* first page of a pmm_allocate_block run */
+#define FRAME_BLOCK_TAIL 0x08      /* later page of that run */
 
-// Simple bitmap-based physical memory manager
-// Each bit = 1 physical page (4KB)
-// 0 = free, 1 = used
+typedef struct {
+    uint32_t reference_count;      /* 0 = free or reserved */
+    uint8_t  tag;                  /* memory_tag_t charged while allocated */
+    uint8_t  order;                /* order of the free block this page heads */
+    uint8_t  flags;
+} page_frame_t;
 
-static uint8_t  *bitmap      = NULL;  /* HHDM virtual pointer to bitmap */
-static uint64_t  bitmap_phys = 0;     /* physical base of bitmap region */
-static uint64_t  bitmap_size = 0; // in bytes
-static uint64_t  total_pages = 0;
-static uint64_t  free_pages  = 0;
-static uint64_t  base_addr   = 0; // lowest managed physical address
-static uint64_t  g_hhdm_off  = 0; // HHDM offset (set in pmm_init)
+/* Free blocks are linked through their own first page (HHDM address). */
+typedef struct free_block {
+    struct free_block *next;
+    struct free_block *previous;
+} free_block_t;
 
-static void bitmap_set(uint64_t page_idx) {
-    bitmap[page_idx / 8] |= (1 << (page_idx % 8));
+static spinlock_t    pmm_lock = SPINLOCK_INITIALIZER;
+static page_frame_t *frames;
+static uint64_t      frame_count;
+static uint64_t      hhdm_base;
+static free_block_t *free_lists[ORDER_COUNT];
+static uint64_t      usable_pages;
+static uint64_t      free_pages;
+static uint64_t      tag_pages[MEMORY_TAG_COUNT];
+
+static free_block_t *block_of(uint64_t page)  { return (free_block_t *)(hhdm_base + page * PAGE_SIZE); }
+static uint64_t page_of(const free_block_t *block) { return ((uint64_t)block - hhdm_base) / PAGE_SIZE; }
+
+static void free_list_insert(uint64_t page, int order) {
+    free_block_t *block = block_of(page);
+    block->previous = NULL;
+    block->next = free_lists[order];
+    if (block->next) block->next->previous = block;
+    free_lists[order] = block;
+    frames[page].flags = FRAME_FREE;
+    frames[page].order = (uint8_t)order;
 }
 
-static void bitmap_clear(uint64_t page_idx) {
-    bitmap[page_idx / 8] &= ~(1 << (page_idx % 8));
+static void free_list_remove(uint64_t page, int order) {
+    free_block_t *block = block_of(page);
+    if (block->previous) block->previous->next = block->next;
+    else free_lists[order] = block->next;
+    if (block->next) block->next->previous = block->previous;
+    frames[page].flags = 0;
 }
 
-static int bitmap_test(uint64_t page_idx) {
-    return (bitmap[page_idx / 8] >> (page_idx % 8)) & 1;
-}
-
-// Minimal hex printer (no printf available)
-static void serial_hex(uint64_t val) {
-    char buf[17];
-    buf[16] = '\0';
-    for (int i = 15; i >= 0; i--) {
-        int nibble = val & 0xF;
-        buf[i] = nibble < 10 ? '0' + nibble : 'a' + nibble - 10;
-        val >>= 4;
+/* Merges the block with its buddy while the buddy is a free block of the same order: O(log n). */
+static void block_free(uint64_t page, int order) {
+    while (order < ORDER_COUNT - 1) {
+        uint64_t buddy = page ^ (1ULL << order);
+        if (buddy + (1ULL << order) > frame_count) break;
+        if (frames[buddy].flags != FRAME_FREE || frames[buddy].order != order) break;
+        free_list_remove(buddy, order);
+        if (buddy < page) page = buddy;
+        order++;
     }
-    // Trim leading zeros (keep at least 1 digit)
-    char *p = buf;
-    while (*p == '0' && *(p+1) != '\0') p++;
-    serial_puts("0x");
-    serial_puts(p);
+    free_list_insert(page, order);
+}
+
+/* Takes the smallest free block of at least 2^order pages and splits off the unused halves: O(log n). */
+static int64_t block_allocate(int order) {
+    int found = order;
+    while (found < ORDER_COUNT && !free_lists[found]) found++;
+    if (found == ORDER_COUNT) return -1;
+    uint64_t page = page_of(free_lists[found]);
+    free_list_remove(page, found);
+    while (found > order) {
+        found--;
+        free_list_insert(page + (1ULL << found), found);
+    }
+    return (int64_t)page;
+}
+
+static void pages_take(uint64_t first, uint64_t count, memory_tag_t tag) {
+    for (uint64_t page = first; page < first + count; page++) {
+        frames[page].reference_count = 1;
+        frames[page].tag = (uint8_t)tag;
+        frames[page].flags = 0;
+    }
+    tag_pages[tag] += count;
+    free_pages -= count;
+}
+
+static int order_for(uint64_t page_count) {
+    int order = 0;
+    while ((1ULL << order) < page_count) order++;
+    return order;
+}
+
+/* Hands [first, end) to the buddy lists as the largest aligned blocks that fit. */
+static void range_free(uint64_t first, uint64_t end) {
+    while (first < end) {
+        int order = 0;
+        while (order + 1 < ORDER_COUNT && !(first & ((1ULL << (order + 1)) - 1)) && first + (1ULL << (order + 1)) <= end)
+            order++;
+        free_list_insert(first, order);
+        free_pages += 1ULL << order;
+        first += 1ULL << order;
+    }
 }
 
 void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
-    g_hhdm_off = hhdm_offset;
-    // Pass 1: find the highest physical address
+    hhdm_base = hhdm_offset;
     uint64_t highest = 0;
-    for (uint64_t i = 0; i < memmap->entry_count; i++) {
-        struct limine_memmap_entry *e = memmap->entries[i];
-        uint64_t end = e->base + e->length;
-        if (end > highest) highest = end;
+    for (uint64_t index = 0; index < memmap->entry_count; index++) {
+        struct limine_memmap_entry *entry = memmap->entries[index];
+        if (entry->type == LIMINE_MEMMAP_USABLE && entry->base + entry->length > highest)
+            highest = entry->base + entry->length;
     }
-
-    total_pages = highest / PAGE_SIZE;
-    bitmap_size = (total_pages + 7) / 8;
-
-    // Pass 2: place bitmap in first usable region large enough
-    for (uint64_t i = 0; i < memmap->entry_count; i++) {
-        struct limine_memmap_entry *e = memmap->entries[i];
-        if (e->type == LIMINE_MEMMAP_USABLE && e->length >= bitmap_size) {
-            bitmap_phys = e->base;
-            bitmap      = (uint8_t *)(g_hhdm_off + e->base); /* HHDM virt addr */
-            base_addr   = 0;
+    frame_count = highest / PAGE_SIZE;
+    uint64_t metadata_pages = (frame_count * sizeof(page_frame_t) + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint64_t metadata_first = 0;
+    for (uint64_t index = 0; index < memmap->entry_count; index++) {
+        struct limine_memmap_entry *entry = memmap->entries[index];
+        if (entry->type == LIMINE_MEMMAP_USABLE && entry->base && entry->length >= metadata_pages * PAGE_SIZE) {
+            metadata_first = entry->base / PAGE_SIZE;
             break;
         }
     }
-
-    if (bitmap == NULL) {
-        serial_puts("[PMM] FATAL: No usable region for bitmap!\n");
+    if (!metadata_first) {
+        serial_puts("[PMM] PANIC: no usable region for the page frame table\n");
         for (;;) __asm__ volatile ("hlt");
     }
+    frames = (page_frame_t *)(hhdm_offset + metadata_first * PAGE_SIZE);
+    for (uint64_t page = 0; page < frame_count; page++) frames[page] = (page_frame_t){ .flags = FRAME_RESERVED };
 
-    // Mark everything as used
-    for (uint64_t i = 0; i < bitmap_size; i++) bitmap[i] = 0xFF;
-
-    // Pass 3: free usable regions
-    for (uint64_t i = 0; i < memmap->entry_count; i++) {
-        struct limine_memmap_entry *e = memmap->entries[i];
-        if (e->type != LIMINE_MEMMAP_USABLE) continue;
-
-        uint64_t start_page = e->base / PAGE_SIZE;
-        uint64_t page_count = e->length / PAGE_SIZE;
-        for (uint64_t p = start_page; p < start_page + page_count; p++) {
-            bitmap_clear(p);
-            free_pages++;
+    for (uint64_t index = 0; index < memmap->entry_count; index++) {
+        struct limine_memmap_entry *entry = memmap->entries[index];
+        if (entry->type != LIMINE_MEMMAP_USABLE) continue;
+        uint64_t first = (entry->base + PAGE_SIZE - 1) / PAGE_SIZE, end = (entry->base + entry->length) / PAGE_SIZE;
+        if (first == 0) first = 1;   /* physical 0 would read as the NULL "out of memory" result */
+        for (uint64_t page = first; page < end; page++) frames[page].flags = 0;
+        if (first <= metadata_first && metadata_first < end) {
+            range_free(first, metadata_first);
+            range_free(metadata_first + metadata_pages, end);
+        } else {
+            range_free(first, end);
         }
     }
-
-    // Mark bitmap pages as used
-    uint64_t bm_start = bitmap_phys / PAGE_SIZE;
-    uint64_t bm_pages = (bitmap_size + PAGE_SIZE - 1) / PAGE_SIZE;
-    for (uint64_t p = bm_start; p < bm_start + bm_pages; p++) {
-        if (!bitmap_test(p)) {
-            bitmap_set(p);
-            free_pages--;
-        }
+    for (uint64_t page = metadata_first; page < metadata_first + metadata_pages; page++) {
+        frames[page].reference_count = 1;
+        frames[page].tag = MEMORY_TAG_MEMORY;
     }
+    tag_pages[MEMORY_TAG_MEMORY] += metadata_pages;
+    usable_pages = free_pages + metadata_pages;
 
-    serial_puts("[PMM] Total pages: ");
-    serial_hex(total_pages);
-    serial_puts("  Free pages: ");
-    serial_hex(free_pages);
+    serial_puts("[PMM] buddy allocator: usable pages ");
+    serial_put_decimal(usable_pages);
+    serial_puts(", free ");
+    serial_put_decimal(free_pages);
     serial_puts("\n");
 }
 
-void *pmm_alloc(void) {
-    for (uint64_t i = 0; i < total_pages; i++) {
-        if (!bitmap_test(i)) {
-            bitmap_set(i);
-            free_pages--;
-            return (void *)(uintptr_t)(i * PAGE_SIZE);
-        }
-    }
-    return NULL; // OOM
+void *pmm_allocate_page(memory_tag_t tag) {
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    int64_t page = block_allocate(0);
+    if (page >= 0) pages_take((uint64_t)page, 1, tag);
+    spinlock_release_restore(&pmm_lock, flags);
+    return page >= 0 ? (void *)(uintptr_t)((uint64_t)page * PAGE_SIZE) : NULL;
 }
 
-void pmm_free(void *page) {
-    uint64_t idx = (uint64_t)(uintptr_t)page / PAGE_SIZE;
-    if (idx < total_pages && bitmap_test(idx)) {
-        bitmap_clear(idx);
+/* Every page of the run gets its own reference, so callers may free the pages one by one. */
+void *pmm_allocate_contiguous(uint64_t page_count, memory_tag_t tag) {
+    if (page_count == 0 || page_count > frame_count) return NULL;
+    int order = order_for(page_count);
+    if (order >= ORDER_COUNT) return NULL;
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    int64_t first = block_allocate(order);
+    if (first >= 0) {
+        for (uint64_t page = (uint64_t)first + page_count; page < (uint64_t)first + (1ULL << order); page++) block_free(page, 0);
+        pages_take((uint64_t)first, page_count, tag);
+    }
+    spinlock_release_restore(&pmm_lock, flags);
+    return first >= 0 ? (void *)(uintptr_t)((uint64_t)first * PAGE_SIZE) : NULL;
+}
+
+void *pmm_allocate_block(uint64_t page_count, memory_tag_t tag) {
+    void *base = pmm_allocate_contiguous(page_count, tag);
+    if (!base) return NULL;
+    uint64_t first = (uint64_t)(uintptr_t)base / PAGE_SIZE;
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    frames[first].flags = FRAME_BLOCK_HEAD;
+    for (uint64_t page = first + 1; page < first + page_count; page++) frames[page].flags = FRAME_BLOCK_TAIL;
+    spinlock_release_restore(&pmm_lock, flags);
+    return base;
+}
+
+static int block_head(uint64_t page) {
+    return page < frame_count && frames[page].reference_count && (frames[page].flags & FRAME_BLOCK_HEAD);
+}
+
+static uint64_t block_length(uint64_t first) {
+    uint64_t page = first + 1;
+    while (page < frame_count && (frames[page].flags & FRAME_BLOCK_TAIL)) page++;
+    return page - first;
+}
+
+uint64_t pmm_block_pages(uint64_t physical) {
+    uint64_t first = physical / PAGE_SIZE;
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    uint64_t page_count = block_head(first) ? block_length(first) : 0;
+    spinlock_release_restore(&pmm_lock, flags);
+    return page_count;
+}
+
+uint64_t pmm_free_block(uint64_t physical) {
+    uint64_t first = physical / PAGE_SIZE;
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    uint64_t page_count = block_head(first) ? block_length(first) : 0;
+    for (uint64_t page = first; page < first + page_count; page++) frames[page].flags = 0;
+    spinlock_release_restore(&pmm_lock, flags);
+    pmm_free_contiguous((void *)(uintptr_t)physical, page_count);
+    return page_count;
+}
+
+static page_frame_t *allocated_frame(uint64_t physical) {
+    uint64_t page = physical / PAGE_SIZE;
+    return page < frame_count && frames[page].reference_count ? &frames[page] : NULL;
+}
+
+int pmm_page_reference(uint64_t physical) {
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    page_frame_t *frame = allocated_frame(physical);
+    if (frame) frame->reference_count++;
+    spinlock_release_restore(&pmm_lock, flags);
+    return frame != NULL;
+}
+
+uint32_t pmm_page_references(uint64_t physical) {
+    uint64_t page = physical / PAGE_SIZE;
+    return page < frame_count ? __atomic_load_n(&frames[page].reference_count, __ATOMIC_RELAXED) : 0;
+}
+
+void pmm_free(void *page_address) {
+    uint64_t page = (uint64_t)(uintptr_t)page_address / PAGE_SIZE;
+    if (page >= frame_count || (frames[page].flags & FRAME_RESERVED)) return;
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    page_frame_t *frame = &frames[page];
+    if (!frame->reference_count) {
+        spinlock_release_restore(&pmm_lock, flags);
+        serial_puts("[PMM] error: free of a free page at 0x");
+        serial_put_hex(page * PAGE_SIZE, 16);
+        serial_puts("\n");
+        return;
+    }
+    if (--frame->reference_count == 0) {
+        frame->flags = 0;
+        tag_pages[frame->tag]--;
         free_pages++;
+        block_free(page, 0);
     }
+    spinlock_release_restore(&pmm_lock, flags);
 }
 
-size_t pmm_free_pages(void) {
-    return (size_t)free_pages;
+void pmm_free_contiguous(void *base, uint64_t page_count) {
+    for (uint64_t page = 0; page < page_count; page++) pmm_free((uint8_t *)base + page * PAGE_SIZE);
 }
 
-void *pmm_alloc_contiguous(uint64_t n)
-{
-    if (n == 0 || n > total_pages) return NULL;
-
-    for (uint64_t i = 0; i + n <= total_pages; i++) {
-        /* Quick check: page i must be free before scanning the run */
-        if (bitmap_test(i)) continue;
-
-        /* Verify all n pages in the run are free */
-        uint64_t j;
-        for (j = 1; j < n; j++) {
-            if (bitmap_test(i + j)) break;
-        }
-        if (j < n) {
-            i += j;   /* skip past the used page */
-            continue;
-        }
-
-        /* Found a free run of n pages — mark them all used */
-        for (uint64_t k = 0; k < n; k++) {
-            bitmap_set(i + k);
-            free_pages--;
-        }
-        return (void *)(uintptr_t)((i) * 4096ULL);
-    }
-    return NULL;   /* no contiguous run available */
-}
-
-void pmm_free_contiguous(void *base, uint64_t n)
-{
-    uint8_t *p = (uint8_t *)base;
-    for (uint64_t i = 0; i < n; i++)
-        pmm_free(p + i * 4096ULL);
-}
+size_t pmm_free_pages(void)  { return (size_t)free_pages; }
+size_t pmm_total_pages(void) { return (size_t)usable_pages; }
+uint64_t pmm_tag_pages(memory_tag_t tag) { return tag_pages[tag]; }

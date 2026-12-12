@@ -237,6 +237,33 @@ static void test_memory(void) {
            !passed ? "mmap/MAP_FIXED/mprotect" : !shared ? "memfd MAP_SHARED" : "malloc/brk");
 }
 
+/* ── Copy-on-write fork and private file mappings (page cache) ────────── */
+
+static void test_copy_on_write(void) {
+    volatile char *value = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int forked = value != MAP_FAILED;
+    if (forked) {
+        *value = 1;
+        pid_t child = fork();
+        if (child == 0) {
+            int saw_parent = *value == 1;
+            *value = 2;
+            _exit(saw_parent && *value == 2 ? 0 : 1);
+        }
+        int status = 0;
+        forked = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+                 *value == 1 && (*value = 3, *value == 3);
+    }
+    char self[PATH_MAX] = {0};
+    int file = readlink("/proc/self/exe", self, sizeof(self) - 1) > 0 ? open(self, O_RDONLY) : -1;
+    char *first = file >= 0 ? mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, file, 0) : MAP_FAILED;
+    char *second = file >= 0 ? mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE, file, 0) : MAP_FAILED;
+    char on_disk = 0;
+    int private_file = first != MAP_FAILED && second != MAP_FAILED && memcmp(first, "\177ELF", 4) == 0 &&
+                       (first[0] = 'X', second[0] == 0177) && pread(file, &on_disk, 1, 0) == 1 && on_disk == 0177;
+    report("COW", forked && private_file, !forked ? "fork child changed the parent's page" : "private file mapping");
+}
+
 /* ── clock_gettime and nanosleep ──────────────────────────────────────── */
 
 static void test_time(void) {
@@ -257,6 +284,7 @@ int main(int argc, char **argv) {
     test_signals();
     test_events();
     test_memory();
+    test_copy_on_write();
     test_time();
     return 0;
 }

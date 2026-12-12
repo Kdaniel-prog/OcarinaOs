@@ -7,6 +7,8 @@
 #include "../../kernel/mm/vmm.h"
 #include <stddef.h>
 
+#define FLUSH_ALL_ADDRESS UINT64_MAX   /* shootdown_address value: drop every non-global entry */
+
 static spinlock_t shootdown_lock = SPINLOCK_INITIALIZER;
 static volatile uint64_t shootdown_pagemap;
 static volatile uint64_t shootdown_address;
@@ -19,7 +21,8 @@ static uint64_t current_pagemap(void) {
 }
 
 static void invalidate_page(uint64_t address) {
-    __asm__ volatile("invlpg (%0)" :: "r"(address) : "memory");
+    if (address == FLUSH_ALL_ADDRESS) __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");
+    else __asm__ volatile("invlpg (%0)" :: "r"(address) : "memory");
 }
 
 static void shootdown_interrupt(void *context) {
@@ -34,7 +37,7 @@ void tlb_initialize(void) {
 
 /* Idle CPUs run on the kernel page map and reload CR3 before they run a thread, so they are skipped.
    The initiator waits with interrupts on, so two CPUs that shoot down at once still answer each other. */
-void tlb_shootdown_page(uint64_t pagemap, uint64_t address) {
+static void shootdown(uint64_t pagemap, uint64_t address) {
     if (current_pagemap() == pagemap) invalidate_page(address);
     per_cpu_t *self = per_cpu_current();
     if (per_cpu_online_mask == (1ULL << self->index)) return;
@@ -55,3 +58,6 @@ void tlb_shootdown_page(uint64_t pagemap, uint64_t address) {
     while (__atomic_load_n(&shootdown_pending, __ATOMIC_ACQUIRE)) __asm__ volatile("pause");
     spinlock_release(&shootdown_lock);
 }
+
+void tlb_shootdown_page(uint64_t pagemap, uint64_t address) { shootdown(pagemap, address); }
+void tlb_shootdown_all(uint64_t pagemap) { shootdown(pagemap, FLUSH_ALL_ADDRESS); }
