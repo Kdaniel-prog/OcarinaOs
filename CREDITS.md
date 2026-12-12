@@ -1,0 +1,33 @@
+# Credits
+
+OcarinaOs is GPL-2.0 ([LICENSE](LICENSE)). It builds on the work of the projects below. Every agent and contributor
+keeps this list current: add a row when third-party code, data, fonts, icons, voices or binaries come in, and remove
+the row when they leave. The *About* page in Settings will show this list (phase U1).
+
+## Shipped in the OS image
+| Component | Used for | Author | License |
+|-----------|----------|--------|---------|
+| [Limine](https://github.com/limine-bootloader/limine) | Bootloader (BIOS + UEFI), `limine.h` boot protocol header | Mintsuki and contributors | BSD-2-Clause |
+| [GNU C Library](https://www.gnu.org/software/libc/) | `libc.so.6`, `ld-linux-x86-64.so.2` boot modules for Linux programs (taken from the Ubuntu packages at build time) | Free Software Foundation and contributors | LGPL-2.1-or-later |
+| UI font atlases `include/assets/fonts/font14.h`, `font22.h` | Kernel and early UI text | **Unknown source font; verify or re-bake from Inter before release** | to be checked |
+
+## Fetched at build time, never committed
+| Component | Used for | Author | License |
+|-----------|----------|--------|---------|
+| [Linux kernel](https://kernel.org) (sparse checkout in `third_party/linux/`) | Unmodified drivers built against the Linux driver compatibility layer | Linus Torvalds and the Linux contributors | GPL-2.0 |
+
+## Build tools and tests only (not shipped)
+| Component | Used for | Author | License |
+|-----------|----------|--------|---------|
+| [stb_truetype](https://github.com/nothings/stb) | `tools/bakefont` glyph rasterizer | Sean Barrett | Public domain / MIT |
+| [BusyBox](https://busybox.net), [dosfstools](https://github.com/dosfstools/dosfstools), [mtools](https://www.gnu.org/software/mtools/) | Test disks in `make test` (Ubuntu packages) | their authors | GPL-2.0 / GPL-3.0 / GPL-3.0 |
+| [QEMU](https://www.qemu.org), [OVMF](https://github.com/tianocore/edk2) | Running the smoke tests | QEMU and TianoCore contributors | GPL-2.0 / BSD-2-Clause-Patent |
+
+## Chosen for the UI phase (credit when they land)
+| Component | Used for | Author | License and obligation |
+|-----------|----------|--------|------------------------|
+| [Inter](https://rsms.me/inter/), [JetBrains Mono](https://www.jetbrains.com/lp/mono/) | UI and monospace fonts | Rasmus Andersson; JetBrains | SIL OFL 1.1 |
+| [cc0-fluent-icons](https://github.com/luisrguerra/cc0-fluent-icons), [Tango icons](http://tango.freedesktop.org) | Icons | Luis Guerra; Tango Desktop Project | CC0-1.0 / public domain |
+| [Piper](https://github.com/OHF-Voice/piper1-gpl) | Text-to-speech engine for read-aloud | Michael Hansen, Open Home Foundation | GPL-3.0-or-later (separate program, source shipped) |
+| Piper voice `hu_HU-imre-medium` | Hungarian voice (male) | Piper voice trainers, [OHF voice datasets](https://github.com/OHF-Voice/voice-datasets) | CC0 |
+| Piper voices `hu_HU-anna-medium`, `hu_HU-berta-medium` | Hungarian voices (female) | Piper voice trainers; base voice from **Hi-Fi TTS** reader 92 (Cori Samuel) | CC0 data; base [Hi-Fi TTS](https://www.openslr.org/109/) data **CC BY 4.0: credit "Hi-Fi TTS"** |
