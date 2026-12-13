@@ -34,6 +34,25 @@ Every correct Linux syscall or Wayland message unlocks thousands of existing pro
 └──────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
+## Kernel and distributions (owner, 2026-12-13)
+Like Linux, the kernel and the systems built on it are separate products:
+
+| Name | What | Contents |
+|------|------|----------|
+| **Ocarina** | The kernel | `kernel/`, `hal/`, the Linux driver compatibility layer, the Linux/NT/Mach ABIs |
+| **OcarinaOs Desktop** | First distribution | Wayland compositor, Windows 11-style shell, setup wizard, Game Layer, package manager |
+| **OcarinaOs Server** | Headless distribution for AI and other servers | No compositor; SSH, containers (namespaces, cgroup v2), GPU compute (CUDA through the NVIDIA open modules, ROCm through `amdgpu`), remote management (ENT) |
+| Later | Tablet, phone, game edition | Game edition: a gamescope session with Steam Big Picture, like SteamOS's Game Mode |
+
+Rules:
+- **A distribution uses only the Linux ABI.** Ocarina-only interfaces (for example `/proc/memory_tags`) are optional
+  extras with a fallback. So **OcarinaOs Desktop and Server also run on the Linux kernel**. That lets them ship on real
+  hardware early, with Linux's GPU and Wi-Fi drivers, and switch to the Ocarina kernel once it passes the hardware tests.
+- **Anyone may build a distribution on Ocarina** (GPL-2.0). Milestone proving the ABI is complete: an unmodified Debian
+  userspace with systemd boots on the Ocarina kernel ([roadmap.md](roadmap.md#kernel-and-distributions-owner-2026-12-13)).
+- One repository, split at the top level into kernel, distributions, tools and docs (ticket REPO-1, done after the open
+  branches are merged).
+
 ## Layer rules (where code goes)
 | Rule | Why |
 |------|-----|
@@ -58,8 +77,10 @@ Details and rules for new syscalls: [security.md](security.md).
 Threads run on every CPU (per-CPU EEVDF run queues, idle stealing, reschedule and TLB shootdown IPIs). There is no
 periodic tick: each CPU's LAPIC timer is one-shot and programmed for the next timer event or slice end. Kernel code
 runs under one sleeping kernel lock, dropped on every return to user mode; interrupt handlers use spinlocks only.
-**Lock order** (outer to inner): kernel lock → driver/subsystem spinlocks → wait queue lock → run queue locks (pairs by
-address) → timer queue lock → leaf locks. Details, complexity and limits: [scheduler.md](scheduler.md).
+**Lock order** (outer to inner): kernel lock → driver/subsystem spinlocks (futex buckets: pairs by address) → wait queue
+lock → run queue locks (pairs by address) → timer queue lock → leaf locks. A dead thread is freed only after the CPU
+that ran it has switched away (the reaper frees it; the address space goes with the last thread of a process).
+Details, complexity and limits: [scheduler.md](scheduler.md).
 
 ### Ocarina Game Layer (our "Proton")
 Wine runs Windows programs natively. It is not an emulator and not a virtual machine: it translates Win32 calls into
@@ -91,6 +112,11 @@ Then a network indicator and Wi-Fi/Ethernet settings in the shell.
 It installs `.deb` packages from Debian repositories (an `ar` + `tar` archive with dependency metadata) into `/usr`.
 The OOBE wizard offers essentials: Google Chrome (the official `.deb` from Google), Steam, a media player and an office suite.
 The Store app in the shell is a graphical front end for it.
+
+**File formats (owner decision, 2026-12-13): no format of our own.** Programs are Linux ELF files, recognised by
+their magic bytes and the execute bit, not by an extension. Windows `.exe` files run through the Game Layer. Packages
+are `.deb` and Flatpak (AppImage runs as a plain ELF). Start menu and desktop shortcuts are freedesktop `.desktop` files.
+Shared libraries are `.so`. File Explorer shows the name and icon from the `.desktop` file and the type "Application".
 
 ### Chrome bring-up checklist (the Linux ABI test target)
 `clone`/threads, `futex`, `epoll`, `eventfd`, `memfd_create`, `mmap(MAP_SHARED)` on memfd, `/dev/shm`, `socketpair`,

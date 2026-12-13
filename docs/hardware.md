@@ -64,4 +64,20 @@ OcarinaOs follows the same plan (phase H7; stage 1 works: the shim runs Linux's 
 | Intel | Linux `i915` / `xe` | Mesa ANV / iris |
 | NVIDIA | NVIDIA open kernel modules (Turing and newer) | Mesa NVK, or NVIDIA's proprietary userspace |
 
+### Plan for real GPUs (owner, 2026-12-13)
+No GPU driver means no games on real PCs: the biggest risk of the project. It is removed step by step
+(tickets GPU-0..GPU-5 in [backlog.md](backlog.md#kernel-distributions-and-real-gpus-owner-2026-12-13)):
+1. **Fallback that works now:** the desktop runs on the UEFI framebuffer with Mesa's software renderers (llvmpipe for
+   OpenGL, lavapipe for Vulkan, so DXVK works too, slowly). And OcarinaOs Desktop runs on the Linux kernel (roadmap D1).
+2. **Hardware lab first (GPU-0):** WSL2 cannot pass a GPU through. A Linux PC with an IOMMU and a cheap AMD card boots
+   OcarinaOs in QEMU with VFIO passthrough, so real-GPU tests run automatically; bare-metal USB boots log over the network.
+3. **Upstream DRM core in the shim, tested in QEMU (GPU-1):** run Linux's DRM core, TTM, dma-buf, dma-fence and
+   drm_sched, plus Linux's own `virtio_gpu` driver, through the compatibility layer. This proves the whole DRM surface
+   without real hardware; then each GPU driver only adds its own APIs. One DRM implementation remains afterwards.
+4. **AMD first (GPU-2):** `amdgpu` is open, FreeBSD's drm-kmod already runs it through LinuxKPI, Mesa RADV is the best
+   Vulkan driver for Proton, and most handhelds use AMD. Firmware from linux-firmware (redistributable).
+5. **Intel next (GPU-3):** `i915`/`xe` for laptops, tested on a bare-metal laptop.
+6. **NVIDIA (GPU-4):** the NVIDIA open kernel modules (Turing and newer, MIT/GPL); userspace either NVIDIA's own
+   (a plain Linux program on our ABI) or Mesa NVK.
+
 Until then, 3D runs in QEMU through VirtIO-GPU, which uses the host's GPU.

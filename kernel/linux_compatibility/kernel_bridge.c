@@ -1,7 +1,6 @@
 /* kernel/linux_compatibility/kernel_bridge.c — maps the Linux shim onto OcarinaOs PMM/VMM, scheduler, PCI and VFS. */
 #include "kernel_bridge.h"
 #include "bus/pci.h"
-#include "cpu/port_io.h"
 #include "platform/system_timer.h"
 #include "platform/serial.h"
 #include "../mm/pmm.h"
@@ -15,7 +14,6 @@
 
 #define PAGE_BYTES            4096ULL
 #define DRIVER_THREAD_LIMIT   16
-#define DIAGNOSTIC_PORT       0x80   /* a write stalls the bus for about one microsecond */
 #define PCI_OFFSET_COMMAND_REGISTER   0x04
 #define PCI_COMMAND_INTX_DISABLE      0x0400
 #define LINUX_INTERRUPT_SLOTS         64   /* PCI_MAXIMUM_DEVICES in hal/bus/pci.c */
@@ -76,7 +74,7 @@ void linux_compatibility_serial_write(const char *text) {
 }
 
 void linux_compatibility_delay_microseconds(unsigned long microseconds) {
-    while (microseconds--) port_write8(DIAGNOSTIC_PORT, 0);
+    system_timer_delay_microseconds((uint32_t)microseconds);
 }
 
 unsigned long linux_compatibility_monotonic_nanoseconds(void) {

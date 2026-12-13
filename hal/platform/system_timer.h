@@ -21,5 +21,8 @@ void     system_timer_update_ticks(uint64_t now);    /* advance tick_count to no
 /* Fire the calling CPU's timer interrupt at deadline (monotonic nanoseconds); 0 disarms it. */
 void system_timer_set_event(uint64_t deadline);
 
+/* Busy-waits for a short hardware delay on the clock; before calibration, on port 0x80 writes (about 1 us each). */
+void     system_timer_delay_microseconds(uint32_t microseconds);
+
 /* Re-base the clock on the current counter values so monotonic time continues (boot, and resume after suspend). */
 void system_timer_resynchronize(void);

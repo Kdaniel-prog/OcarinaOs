@@ -75,7 +75,23 @@ There is no periodic rebalancing between busy CPUs yet; wake-up placement and id
 `schedule()` (state already `THREAD_BLOCKED`, `on_cpu` still set) sees the permit and does not sleep, so a wake-up is
 never lost. The run queue lock is held across `context_switch` and released by the incoming thread
 (`finish_switch`), which also clears the outgoing thread's `on_cpu`. A thread is only freed after it is `THREAD_DEAD`
-and off every CPU (`sched_thread_finished`).
+and off every CPU: see Thread teardown.
+
+### Thread teardown
+A dying thread sets `THREAD_DEAD` and switches away (`thread_exit`). The incoming thread's `finish_switch` clears the
+dead thread's `on_cpu` and then pushes it onto a lock-free finished list (Linux `finish_task_switch`); the kernel
+services thread (`KERNEL_SERVICE_REAP`) frees it under the kernel lock. A Linux process is reference-counted (one
+reference for its zombie, one per thread not yet freed); its address space goes with its last freed thread, when no
+CPU can still have its page map loaded (Linux `mmdrop`). `execve` kills the other threads and waits on
+`thread_released` until they are freed; a second concurrent `execve` gets `-EAGAIN` (Linux `de_thread`).
+
+### Wait queues, timers and IPIs
+Wait-queue entries live on the waiter's stack. Exclusive waiters queue at the tail and `wait_queue_hand_off` wakes
+only the first one with the resource granted, so a sleep-lock release wakes one waiter in FIFO order.
+`timer_event_cancel` also waits for an `expire()` running on another CPU (Linux `del_timer_sync`), so never call it
+from `expire()`. `local_apic_send_ipi` writes the ICR with interrupts off (an interrupt between the two xAPIC writes
+would redirect the IPI). `system_timer_delay_microseconds` is the one short delay (TSC clock after calibration,
+port 0x80 before), used by `poll.h` and the Linux driver shim.
 
 ### Preemption and the interrupt flag
 The kernel is not preemptible. A thread is preempted when it returns to ring 3 (syscall or interrupt return), when
@@ -177,4 +193,3 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
   ioctls and never held across another lock). DRM takes its own sleep locks outside it (per-file `context_lock`,
   device `mode_lock`) and reference-counts GEM objects across every sleep ([drivers/graphics.md](drivers/graphics.md)).
 - Serial output from several CPUs can interleave (interrupt and exception paths print without the kernel lock).
-- Kernel threads that exit (`boot_flow`) are not reaped.

@@ -24,8 +24,8 @@ int  linux_sleep_until(uint64_t deadline);
 int  linux_sleep(uint64_t deadline_tick);
 int  linux_wait_queue_sleep(linux_wait_queue_t *queue, uint64_t deadline_tick);
 void linux_wait_queue_wake_all(linux_wait_queue_t *queue);
-/* Ignores signals (vfork parent until the child execs or exits). */
-void linux_wait_queue_sleep_uninterruptible(linux_wait_queue_t *queue);
+/* One sleep that only a wake-up or a fatal signal ends (Linux TASK_KILLABLE: vfork, execve); WAIT_INTERRUPTED once a kill is pending. */
+int  linux_wait_queue_sleep_killable(linux_wait_queue_t *queue);
 
 /* One queue for every I/O readiness change (pipes, sockets, eventfd, epoll); waiters re-check their condition. */
 int  linux_io_wait(uint64_t deadline_tick);
