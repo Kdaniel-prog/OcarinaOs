@@ -68,6 +68,11 @@
 #define IOVEC_RACE_ROUNDS        2000
 #define IOVEC_DETAIL_LENGTH      96
 #define IOV_MAX_COUNT            1024
+#define INFINITE_SLEEP_PROBE_NANOSECONDS 200000000L
+#define QUEUED_SIGNAL_COUNT      8
+#define SIGCHLD_WAIT_SECONDS     5
+#define RECURSIVE_FAULT_ALARM_SECONDS 5
+#define ERESTARTSYS_VALUE        512
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -178,6 +183,114 @@ static void test_signals(void) {
 
     report("SIGNALS", delivered && segfault && child_signals > 0 && masked && taken,
            !delivered ? "SIGUSR1 handler" : !segfault ? "SIGSEGV child" : !child_signals ? "SIGCHLD" : "mask");
+}
+
+/* ── Signal and time semantics: saturation, real_blocked, queueing, force_sig, restart marker ── */
+
+/* nanosleep with the largest timespec must sleep (Linux saturates at KTIME_MAX), not wrap and return. */
+static int infinite_sleep_sleeps(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        struct timespec forever = { LONG_MAX, 999999999L };
+        nanosleep(&forever, NULL);
+        _exit(0);
+    }
+    struct timespec probe = { 0, INFINITE_SLEEP_PROBE_NANOSECONDS };
+    nanosleep(&probe, NULL);
+    int still_asleep = waitpid(child, NULL, WNOHANG) == 0;
+    kill(child, SIGKILL);
+    int status = 0;
+    waitpid(child, &status, 0);
+    return still_asleep && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+}
+
+/* SIGCHLD is ignored by default, but a blocked one must still reach sigtimedwait. */
+static int blocked_child_signal_waits(void) {
+    signal(SIGCHLD, SIG_DFL);
+    sigset_t child_only, previous;
+    sigemptyset(&child_only);
+    sigaddset(&child_only, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &child_only, &previous);
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    siginfo_t information = {0};
+    struct timespec limit = { SIGCHLD_WAIT_SECONDS, 0 };
+    int received = sigtimedwait(&child_only, &information, &limit) == SIGCHLD && information.si_pid == child;
+    waitpid(child, NULL, 0);
+    sigprocmask(SIG_SETMASK, &previous, NULL);
+    return received;
+}
+
+static int queued_value_arrives(int index) {
+    sigset_t real_time_only;
+    sigemptyset(&real_time_only);
+    sigaddset(&real_time_only, SIGRTMIN);
+    siginfo_t information = {0};
+    struct timespec no_wait = {0, 0};
+    return sigtimedwait(&real_time_only, &information, &no_wait) == SIGRTMIN &&
+           information.si_code == SI_QUEUE && information.si_value.sival_int == index;
+}
+
+/* Every real-time sigqueue() arrives, in order, with its value; a standard signal pends only once. */
+static int queued_signals_keep_values(void) {
+    sigset_t set, previous;
+    sigemptyset(&set);
+    sigaddset(&set, SIGRTMIN);
+    sigaddset(&set, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &set, &previous);
+    for (int index = 0; index < QUEUED_SIGNAL_COUNT; index++) sigqueue(getpid(), SIGRTMIN, (union sigval){ .sival_int = index });
+    sigqueue(getpid(), SIGUSR2, (union sigval){ .sival_int = 0 });
+    sigqueue(getpid(), SIGUSR2, (union sigval){ .sival_int = 1 });
+    int in_order = 1;
+    for (int index = 0; index < QUEUED_SIGNAL_COUNT; index++) in_order = in_order && queued_value_arrives(index);
+    struct timespec no_wait = {0, 0};
+    int standard_once = sigtimedwait(&set, NULL, &no_wait) == SIGUSR2 && sigtimedwait(&set, NULL, &no_wait) < 0 && errno == EAGAIN;
+    sigprocmask(SIG_SETMASK, &previous, NULL);
+    return in_order && standard_once;
+}
+
+static void faulting_handler(int signal) {
+    (void)signal;
+    *(volatile char *)UNMAPPED_LOW_ADDRESS = 1;
+}
+
+/* A fault inside the SIGSEGV handler (SIGSEGV blocked there) kills the process instead of recursing (Linux force_sig). */
+static int recursive_fault_kills(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        alarm(RECURSIVE_FAULT_ALARM_SECONDS);
+        signal(SIGSEGV, faulting_handler);
+        faulting_handler(0);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV;
+}
+
+static void return_value_handler(int signal, siginfo_t *information, void *context) {
+    (void)signal; (void)information;
+    ((ucontext_t *)context)->uc_mcontext.gregs[REG_RAX] = -ERESTARTSYS_VALUE;
+}
+
+/* rt_sigreturn clears the in-syscall marker: a restored -ERESTARTSYS is returned as it is, never restarted. */
+static int sigreturn_does_not_restart(void) {
+    struct sigaction action = {0}, previous;
+    action.sa_sigaction = return_value_handler;
+    action.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGUSR1, &action, &previous);
+    long result = syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGUSR1);
+    int error = errno;
+    sigaction(SIGUSR1, &previous, NULL);
+    return result == -1 && error == ERESTARTSYS_VALUE;
+}
+
+static void test_signals_semantics(void) {
+    int sleeps = infinite_sleep_sleeps(), child_signal = blocked_child_signal_waits();
+    int queued = queued_signals_keep_values(), recursive = recursive_fault_kills(), marker = sigreturn_does_not_restart();
+    report("SIGNALS2", sleeps && child_signal && queued && recursive && marker,
+           !sleeps ? "sleep infinity returned" : !child_signal ? "blocked SIGCHLD lost" :
+           !queued ? "sigqueue values" : !recursive ? "fault in SIGSEGV handler" : "restart after rt_sigreturn");
 }
 
 /* ── pipe/poll, epoll, eventfd, timerfd, socketpair with SCM_RIGHTS ───── */
@@ -994,6 +1107,7 @@ int main(int argc, char **argv) {
     test_threads();
     test_process();
     test_signals();
+    test_signals_semantics();
     test_events();
     test_memory();
     test_copy_on_write();

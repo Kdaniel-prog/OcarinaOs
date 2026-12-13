@@ -80,6 +80,7 @@ abi_checks=(
     "OCARINA-ABI-THREADS-OK|Linux ABI: threads, futex, TLS"
     "OCARINA-ABI-PROCESS-OK|Linux ABI: fork, execve, wait4"
     "OCARINA-ABI-SIGNALS-OK|Linux ABI: signals"
+    "OCARINA-ABI-SIGNALS2-OK|Linux ABI: saturated sleep, blocked SIGCHLD, sigqueue values, force_sig, restart marker"
     "OCARINA-ABI-EVENTS-OK|Linux ABI: poll, epoll, eventfd, timerfd, SCM_RIGHTS"
     "OCARINA-ABI-MEMORY-OK|Linux ABI: mmap, mprotect, memfd, brk"
     "OCARINA-ABI-COW-OK|Linux ABI: copy-on-write fork, private file mappings"
@@ -109,6 +110,9 @@ scheduler_checks=(
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"
     "OCARINA-SCHED-REALTIME-OK|CLOCK_REALTIME from the CMOS clock"
+    "OCARINA-SCHED-TEARDOWN-OK|fork/exec/exit storm of multithreaded children on 4 CPUs, two execs at once, no leak"
+    "OCARINA-SCHED-SHOOTDOWN-OK|mprotect TLB shootdown storm while threads wake each other"
+    "OCARINA-SCHED-FUTEX-OK|4 threads on one FUTEX_WAKE_OP word, op encoding, CMP_REQUEUE counts"
 )
 interrupt_checks=(
     "(1b36:0010) interrupt: MSI-X|NVMe: MSI-X"
