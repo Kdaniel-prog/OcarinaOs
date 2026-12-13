@@ -9,8 +9,11 @@ BOOT_TIMEOUT_SECONDS=180 # upper bound only (headroom for a loaded host); a heal
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
 ABI_TIMEOUT_SECONDS=360  # step 6 echoes 64 MiB through the host over TCG e1000 (about 2 minutes)
 STACK_SELF_TEST_TIMEOUT_SECONDS=60   # the guest halts after its self-test, so QEMU always runs until this timeout
+QMP_TIMEOUT_SECONDS=60   # a QMP session (link bounce) takes seconds; a stuck socket must not hang the run
 FIRMWARE=/usr/share/ovmf/OVMF.fd
 PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED
+DISK_SETUP_TIMEOUT_SECONDS=900   # package downloads and disk builds; a hung one must not block the run
+acquire_test_slot
 work_directory=$(mktemp -d)
 trap 'rm -rf "$work_directory"' EXIT
 started_at=$SECONDS
@@ -241,7 +244,7 @@ qmp_when_ready() {
         [ "$SECONDS" -lt "$deadline" ] && ! grep -qE '\[EXCEPTION\]|PANIC' "$log" 2>/dev/null || return 0
         sleep "$POLL_INTERVAL_SECONDS"
     done
-    python3 - "$socket" "$@" <<'PYTHON'
+    run_bounded "$log.qmp" "$QMP_TIMEOUT_SECONDS" python3 - "$socket" "$@" <<'PYTHON'
 import json, socket, sys, time
 connection = socket.socket(socket.AF_UNIX)
 connection.connect(sys.argv[1])
@@ -284,19 +287,19 @@ check_filesystem_images() {  # check_filesystem_images <directory>
 }
 
 # The step-6 disks (glibc test program, busybox, ext4 + FAT32 images) build while the kernel compiles.
-bash tools/test/make_linux_disks.sh "$work_directory" >"$work_directory/disks.log" 2>&1 &
+run_bounded "$work_directory/disks" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_linux_disks.sh "$work_directory" >"$work_directory/disks.log" 2>&1 &
 disks_process=$!
-bash tools/test/make_memory_disk.sh "$work_directory" >"$work_directory/memory_disk.log" 2>&1 &
+run_bounded "$work_directory/memory_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_memory_disk.sh "$work_directory" >"$work_directory/memory_disk.log" 2>&1 &
 memory_disk_process=$!
-bash tools/test/make_scheduler_disk.sh "$work_directory" >"$work_directory/scheduler_disk.log" 2>&1 &
+run_bounded "$work_directory/scheduler_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_scheduler_disk.sh "$work_directory" >"$work_directory/scheduler_disk.log" 2>&1 &
 scheduler_disk_process=$!
-bash tools/test/make_filesystem_disks.sh "$work_directory" >"$work_directory/filesystem_disks.log" 2>&1 &
+run_bounded "$work_directory/filesystem_disks" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_filesystem_disks.sh "$work_directory" >"$work_directory/filesystem_disks.log" 2>&1 &
 filesystem_disks_process=$!
 # The step-13 Mesa disk builds in parallel too, and so does the probe for a host QEMU that can run Venus.
-bash tools/test/make_mesa_disk.sh "$work_directory" >"$work_directory/mesa_disk.log" 2>&1 &
+run_bounded "$work_directory/mesa_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_mesa_disk.sh "$work_directory" >"$work_directory/mesa_disk.log" 2>&1 &
 mesa_disk_process=$!
 venus_available=0
-SDL_VIDEODRIVER=offscreen timeout 5 qemu-system-x86_64 -machine q35 -nodefaults -S -display sdl,gl=on \
+SDL_VIDEODRIVER=offscreen run_bounded "$work_directory/venus_probe" 5 qemu-system-x86_64 -machine q35 -nodefaults -S -display sdl,gl=on \
     -device "$VENUS_DEVICE" >"$work_directory/venus_probe.log" 2>&1 &
 venus_probe_process=$!
 
@@ -381,7 +384,7 @@ scheduler_disk_ready=0
 if wait "$scheduler_disk_process"; then scheduler_disk_ready=1; fi
 write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]}"
 if [ "$scheduler_disk_ready" -eq 1 ]; then
-    boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
+    EXCLUSIVE=1 boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M \
         -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
     write_expected_lines "$work_directory/drm_stress.expected" "${drm_stress_checks[@]}"
@@ -414,7 +417,7 @@ qmp_when_ready "$work_directory/bios.log" "$work_directory/bios-qmp.socket" "[DH
     '{"execute": "set_link", "arguments": {"name": "network0", "up": false}}' 2 \
     '{"execute": "set_link", "arguments": {"name": "network0", "up": true}}' &
 if [ "$stack_self_test_available" -eq 1 ]; then
-    timeout "$STACK_SELF_TEST_TIMEOUT_SECONDS" qemu-system-x86_64 -machine pc -cpu "$PROTECTED_CPU" -m 512M -nic none \
+    run_bounded "$work_directory/stack" "$STACK_SELF_TEST_TIMEOUT_SECONDS" qemu-system-x86_64 -machine pc -cpu "$PROTECTED_CPU" -m 512M -nic none \
         -cdrom ocarina-stack-self-test.iso -display none -no-reboot -serial file:"$work_directory/stack.log" >/dev/null 2>&1 &
 fi
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
@@ -453,7 +456,7 @@ if [ "$virtio_sound_available" -eq 1 ]; then
 fi
 if [ "$virgl_available" -eq 1 ]; then
     # virgl renders with host OpenGL; SDL's offscreen driver provides it headless (WSLg or a desktop session).
-    SDL_VIDEODRIVER=offscreen boot_until "$work_directory/virgl.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/virgl.expected" -- \
+    EXCLUSIVE=1 SDL_VIDEODRIVER=offscreen boot_until "$work_directory/virgl.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/virgl.expected" -- \
         -machine q35 -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga none -device virtio-vga-gl -display sdl,gl=on &
 fi
 if [ "$linux_compatibility_available" -eq 1 ]; then
@@ -463,7 +466,8 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
         -machine q35 -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso &
 fi
 wait "$venus_probe_process"
-if [ $? -eq 124 ]; then venus_available=1; fi   # still running when timeout stopped it: QEMU accepted the device
+probe_status=$?
+if [ "$probe_status" -eq 124 ] || [ "$probe_status" -eq 137 ]; then venus_available=1; fi   # still running when timeout stopped it: QEMU accepted the device
 mesa_disk_ready=0
 if wait "$mesa_disk_process"; then mesa_disk_ready=1; fi
 if [ "$venus_available" -eq 1 ]; then
@@ -474,7 +478,7 @@ else
     write_expected_lines "$work_directory/mesa.expected" "${mesa_gl_checks[@]}"
 fi
 if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ]; then
-    SDL_VIDEODRIVER=offscreen boot_until "$work_directory/mesa.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/mesa.expected" -- \
+    EXCLUSIVE=1 SDL_VIDEODRIVER=offscreen boot_until "$work_directory/mesa.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/mesa.expected" -- \
         -machine q35 -bios "$FIRMWARE" -cdrom ocarina.iso -m 2G -vga none -device "$mesa_gpu_device" -display sdl,gl=on \
         -drive file="$work_directory/mesa.img",if=none,id=mesa0,format=raw -device ide-hd,drive=mesa0,bus=ide.0 &
 fi
@@ -633,6 +637,7 @@ else
 fi
 
 echo
+report_stuck_processes "$work_directory"
 echo "Finished in $((SECONDS - started_at)) s"
 if [ "$failures" -eq 0 ]; then echo "ALL TESTS PASSED"; else echo "$failures TEST(S) FAILED"; fi
 exit $((failures > 0))

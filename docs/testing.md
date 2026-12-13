@@ -1,7 +1,7 @@
 # Testing
 
 **Run `make test` at the end of every task.** A task is not done until it prints `ALL TESTS PASSED`.
-The script is `tools/test/smoke_test.sh` (helpers in `tools/test/boot_helpers.sh`). The build runs with `make -j`, then every QEMU boot runs in parallel and stops as soon as its last expected line appears, so the suite takes about 50 seconds. It leaves no files behind (it uses `mktemp` + `trap`). Step 6 caches downloaded packages in `~/.cache/ocarina-os`. `make test` takes the lock `~/.ocarina-test.lock` (`flock`), so runs from several worktrees queue up one after another instead of overloading the host and timing out.
+The script is `tools/test/smoke_test.sh` (helpers in `tools/test/boot_helpers.sh`). The build runs with `make -j`, then every QEMU boot runs in parallel and stops as soon as its last expected line appears, so the suite takes about 50 seconds. It leaves no files behind (it uses `mktemp` + `trap`). Step 6 caches downloaded packages in `~/.cache/ocarina-os`. Runs from several worktrees share the host: see "Parallel runs and stuck processes" below.
 
 From Windows:
 ```bash
@@ -87,3 +87,9 @@ Known crashes (not fixed yet; `make fuzz-ntfs` finds the first one within a minu
 - No crash in the partition scanner, ext4, FAT or exFAT after 7 minutes each (805 thousand executions for the partition scanner, 505 thousand for FAT, 529 thousand for exFAT, 70 thousand for ext4).
 
 Host-side limits: the harness never writes, renames or unlinks, so the write paths are not fuzzed yet; there is one sector size (512 bytes); network input and ioctls have no target.
+
+## Parallel runs and stuck processes
+
+- **Slots:** the script takes one of `OCARINA_TEST_SLOTS` (default 2) run slots, `flock` on `~/.ocarina-test-slot-<n>.lock`, and prints `Test slot <n> of <N>`. A third run waits (checks every 2 s) until a slot is free. Everything else is per run: the work directory is `mktemp -d`, QMP sockets live in it, and no host port is forwarded (`guestfwd` is private to each QEMU), so no ports or sockets can collide. Each worktree builds its own ISOs.
+- **Exclusive lock:** the boots whose result depends on host load or on the single GPU take `~/.ocarina-test-exclusive.lock` first (`EXCLUSIVE=1 boot_until`): the SMP scheduler and DRM stress boot, the virgl boot and the Mesa/Venus boot. Everything else overlaps freely between runs. The exclusive lock is never nested, so it cannot deadlock.
+- **Stuck processes:** every QEMU ends. `boot_until` sends SIGTERM at the end of its timeout; a process still alive 10 s later gets SIGKILL and the run reports `FAIL <log>: ignored SIGTERM for 10 s, killed with SIGKILL`. The other waits are bounded the same way (`run_bounded`: `timeout --kill-after=10`): the stack self-test QEMU, the Venus probe, the QMP helper (60 s) and the disk builders (900 s). A hung QEMU therefore holds a slot for at most its timeout plus 10 s.
