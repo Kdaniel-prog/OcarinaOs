@@ -163,6 +163,21 @@ code (ENT-10): signed builds and LTS updates, the management server, support, an
 | PUB-2 | Nobody adds code without review | Branch protection on `main`: pull requests only, at least one approving review from the owner (CODEOWNERS), `make test` and `make analyze` in GitHub Actions (KVM runners) must pass, no force-push; DCO sign-off (or a CLA if dual licensing is wanted, owner decides); CONTRIBUTING.md with the code rules | A direct push and an unreviewed PR are both rejected | CI on every PR | PUB-1 | S |
 | PUB-3 | Press launch | Launch when there is a story: the desktop on our own kernel running a Windows game on a real PC. Press kit: website, 2-minute demo video, screenshots of the mockup-faithful desktop, a one-page fact sheet (own kernel, Windows + Linux games, privacy alerts, elder-friendly, free for personal use, cheap Business edition, made in Hungary). Targets: Phoronix, LWN, The Register, Ars Technica, OSnews, Hacker News; Hungarian: HWSW, Prohardver, Telex | Articles published; the download and the issue tracker handle the traffic | — | PUB-2, U4 demo on real hardware (GPU-2) | M |
 
+## Kernel gaps found 2026-12-13 (not tracked before)
+Compared with what Linux 6.x and Windows 11 kernels offer. Order follows the gaming-first priority (roadmap "Priority").
+
+| ID | Feature | Implementation requirements | Acceptance criteria | Automated tests | Depends on | Size |
+|----|---------|-----------------------------|---------------------|-----------------|------------|------|
+| GAP-1 | IOMMU (Intel VT-d, AMD-Vi) | DMAR/IVRS tables, per-device DMA domains, DMA API maps through the IOMMU, Thunderbolt/PCIe hot-plug DMA protection; needed for safe GPU drivers and the GPU-0 lab | A device cannot DMA outside its buffers | QEMU `-device intel-iommu`, fault on a stray DMA | REV-15 | L |
+| GAP-2 | io_uring | Linux UAPI: submission/completion rings in shared memory, read/write/fsync/poll/accept/send/recv ops, SQPOLL off by default (no busy polling) | liburing tests for the supported ops pass | liburing test subset in step 6 | REV-6 | L |
+| GAP-3 | Sleep and hibernation | ACPI S3 suspend-to-RAM and S0ix (modern standby), S4 hibernation to swap (needs MEM-5 and a persistent swap key), device suspend/resume callbacks in every driver | Laptop sleeps and wakes with Wi-Fi, audio and display back | QEMU S3 (`system_wakeup` over QMP) | PWR-1, MEM-5 | XL |
+| GAP-4 | CPU frequency and thermal | intel_pstate/amd-pstate (CPPC/HWP), schedutil-style governor fed by the scheduler, ACPI thermal zones, fan control, throttling notifications | Idle CPU drops to its lowest P-state; load raises it; no overheating | QEMU checks of the ACPI paths; bare-metal log in GPU-0 lab | H1 | L |
+| GAP-5 | NUMA and hybrid CPUs | SRAT/SLIT, per-node page allocation, scheduler aware of Intel P/E cores (ITD/HFI) and AMD CCDs | Games stay on P-cores; memory allocated on the local node | QEMU `-numa` boot check | scheduler | M |
+| GAP-6 | Thunderbolt / USB4 | USB4 router discovery, PCIe tunnelling, security levels with user approval | A Thunderbolt dock works after approval | Bare-metal | GAP-1 | L |
+| GAP-7 | Kernel crash capture and live update | pstore (EFI variables) for the last kernel log, kexec for fast reboot and crash kernel; livepatch later for LTS (Business) | A kernel panic log survives the reboot | QEMU forced panic, log read back | BOOT-2 | M |
+| GAP-8 | More filesystems | Btrfs (snapshots for DESK-2 restore points) or XFS; read-write NTFS (ntfs3 through the shim or own) for dual boot | Restore points use Btrfs snapshots; NTFS files writable | Step 12 extensions | REV-9 | XL |
+| GAP-9 | Install counting (privacy-first) | Like Fedora's countme: the update client sends one anonymous request per week with only the OS version, edition and a week counter (no ID, no IP stored); optional, opt-in hardware survey like Steam's or Debian popcon, shown to the user before sending; public statistics page | Usage numbers without tracking anyone; GDPR-compliant | Unit test that the request carries no identifier | U2 update service | S |
+
 ## Business use and NIS2 (owner, 2026-12-12; roadmap U9)
 An operating system cannot be "NIS2 compliant" by itself: NIS2 binds the organisation. OcarinaOs must give a company
 the technical controls that the Article 21(2) measures and Implementing Regulation (EU) 2024/2690 ask for (access
