@@ -7,6 +7,7 @@ source tools/test/boot_helpers.sh
 WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never raise it
 BOOT_TIMEOUT_SECONDS=180 # upper bound only (headroom for a loaded host); a healthy boot stops after its last expected line
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
+ABI_TIMEOUT_SECONDS=360  # step 6 echoes 64 MiB through the host over TCG e1000 (about 2 minutes)
 FIRMWARE=/usr/share/ovmf/OVMF.fd
 work_directory=$(mktemp -d)
 trap 'rm -rf "$work_directory"' EXIT
@@ -307,7 +308,7 @@ if [ "$memory_disk_ready" -eq 1 ]; then
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
 if [ "$disks_ready" -eq 1 ]; then
-    boot_until "$work_directory/abi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
+    boot_until "$work_directory/abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
         -machine pc -cdrom ocarina.iso -m 512M \
         -netdev user,id=network0,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
