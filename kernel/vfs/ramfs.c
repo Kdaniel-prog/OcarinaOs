@@ -10,17 +10,27 @@
 #define DEFAULT_FILE_PERMISSIONS      0644
 #define DEFAULT_DEVICE_PERMISSIONS    0666
 #define SYMLINK_PERMISSIONS           0777
+#define ENTRY_BUCKETS_MINIMUM         256       /* powers of two, sized from RAM on first use */
+#define ENTRY_BUCKETS_MAXIMUM         16384
+#define PAGES_PER_ENTRY_BUCKET        64
+#define READDIR_FIRST_ENTRY           2         /* cursors 0 and 1 are "." and ".." */
 
+/* Entries are hashed by (directory, name) and by (directory, cookie); see docs/filesystems.md (ramfs). */
 typedef struct ramfs_entry {
     char               *name;
     vnode_t            *vnode;
-    struct ramfs_entry *next;
+    struct ramfs_node  *directory;
+    uint64_t            cookie;         /* readdir position, increasing in insertion order */
+    struct ramfs_entry *name_next;      /* hash chains */
+    struct ramfs_entry *cookie_next;
+    struct ramfs_entry *next;           /* the directory's entries in cookie order */
+    struct ramfs_entry *previous;
 } ramfs_entry_t;
 
 typedef struct ramfs_node {
     vnode_t        vnode;
     union {
-        ramfs_entry_t *entries;                                    /* directory */
+        struct { ramfs_entry_t *first, *last; uint64_t next_cookie; } directory;
         struct { uint64_t *pages; uint64_t page_capacity; } file;   /* regular file: physical pages, 0 = hole */
         char          *link_target;                                 /* symlink */
         const uint8_t *external_data;                               /* bigfile */
@@ -28,6 +38,8 @@ typedef struct ramfs_node {
 } ramfs_node_t;
 
 static vnode_ops_t directory_ops, file_ops, symlink_ops, bigfile_ops;
+static ramfs_entry_t **name_buckets, **cookie_buckets;
+static uint64_t        entry_bucket_mask;
 static ramfs_node_t *root_node;
 static uint64_t next_inode_number = 1;
 
@@ -186,28 +198,92 @@ static uint64_t bigfile_read_page(vnode_t *vnode, uint64_t page_index) {
 
 /* ── Directories ─────────────────────────────────────────────────────── */
 
-static ramfs_entry_t **entry_find(ramfs_node_t *directory, const char *name) {
-    ramfs_entry_t **link = &directory->content.entries;
-    while (*link && !name_equal((*link)->name, name)) link = &(*link)->next;
-    return link;
+static uint64_t name_hash(const ramfs_node_t *directory, const char *name) {
+    uint64_t hash = (uint64_t)(uintptr_t)directory * 0x9E3779B97F4A7C15ULL;
+    while (*name) hash = (hash ^ (uint8_t)*name++) * 0x100000001B3ULL;   /* FNV-1a */
+    return (hash >> 17) & entry_bucket_mask;
+}
+
+static uint64_t cookie_hash(const ramfs_node_t *directory, uint64_t cookie) {
+    return (((uint64_t)(uintptr_t)directory >> 6) * 0x9E3779B97F4A7C15ULL ^ cookie * 0xC2B2AE3D27D4EB4FULL) >> 32 & entry_bucket_mask;
+}
+
+static int entry_buckets_allocate(void) {
+    uint64_t count = ENTRY_BUCKETS_MINIMUM;
+    while (count < ENTRY_BUCKETS_MAXIMUM && count * PAGES_PER_ENTRY_BUCKET < pmm_total_pages()) count *= 2;
+    name_buckets   = kmalloc(count * sizeof(ramfs_entry_t *));
+    cookie_buckets = kmalloc(count * sizeof(ramfs_entry_t *));
+    if (!name_buckets || !cookie_buckets) {
+        kfree(name_buckets); kfree(cookie_buckets);
+        name_buckets = cookie_buckets = NULL;
+        return VFS_ERROR_NO_SPACE;
+    }
+    memory_zero(name_buckets, count * sizeof(ramfs_entry_t *));
+    memory_zero(cookie_buckets, count * sizeof(ramfs_entry_t *));
+    entry_bucket_mask = count - 1;
+    return 0;
+}
+
+static ramfs_entry_t *entry_find(ramfs_node_t *directory, const char *name) {
+    if (!name_buckets) return NULL;
+    for (ramfs_entry_t *entry = name_buckets[name_hash(directory, name)]; entry; entry = entry->name_next)
+        if (entry->directory == directory && name_equal(entry->name, name)) return entry;
+    return NULL;
+}
+
+static ramfs_entry_t *entry_by_cookie(ramfs_node_t *directory, uint64_t cookie) {
+    if (!cookie_buckets) return NULL;
+    for (ramfs_entry_t *entry = cookie_buckets[cookie_hash(directory, cookie)]; entry; entry = entry->cookie_next)
+        if (entry->directory == directory && entry->cookie == cookie) return entry;
+    return NULL;
+}
+
+static void entry_link(ramfs_node_t *node, ramfs_entry_t *entry) {
+    entry->directory = node;
+    entry->cookie    = ++node->content.directory.next_cookie;
+    ramfs_entry_t **name_bucket = &name_buckets[name_hash(node, entry->name)];
+    entry->name_next = *name_bucket;
+    *name_bucket = entry;
+    ramfs_entry_t **cookie_bucket = &cookie_buckets[cookie_hash(node, entry->cookie)];
+    entry->cookie_next = *cookie_bucket;
+    *cookie_bucket = entry;
+    entry->next     = NULL;
+    entry->previous = node->content.directory.last;
+    if (entry->previous) entry->previous->next = entry;
+    else node->content.directory.first = entry;
+    node->content.directory.last = entry;
+}
+
+static void entry_unlink(ramfs_entry_t *entry) {
+    ramfs_node_t *node = entry->directory;
+    ramfs_entry_t **link = &name_buckets[name_hash(node, entry->name)];
+    while (*link != entry) link = &(*link)->name_next;
+    *link = entry->name_next;
+    link = &cookie_buckets[cookie_hash(node, entry->cookie)];
+    while (*link != entry) link = &(*link)->cookie_next;
+    *link = entry->cookie_next;
+    if (entry->previous) entry->previous->next = entry->next;
+    else node->content.directory.first = entry->next;
+    if (entry->next) entry->next->previous = entry->previous;
+    else node->content.directory.last = entry->previous;
 }
 
 static int entry_add(vnode_t *directory, const char *name, vnode_t *child) {
     ramfs_node_t *node = directory->private;
-    if (*entry_find(node, name)) return VFS_ERROR_EXISTS;
+    if (!name_buckets && entry_buckets_allocate() < 0) return VFS_ERROR_NO_SPACE;
+    if (entry_find(node, name)) return VFS_ERROR_EXISTS;
     ramfs_entry_t *entry = kmalloc(sizeof(ramfs_entry_t));
     char *copy = string_duplicate(name);
     if (!entry || !copy) { kfree(entry); kfree(copy); return VFS_ERROR_NO_SPACE; }
     entry->name  = copy;
     entry->vnode = child;
-    entry->next  = node->content.entries;
-    node->content.entries = entry;
+    entry_link(node, entry);
     if (child->type == VFS_TYPE_DIR) directory->link_count++;
     return 0;
 }
 
 static int directory_lookup(vnode_t *vn, const char *name, vnode_t **out) {
-    ramfs_entry_t *entry = *entry_find(vn->private, name);
+    ramfs_entry_t *entry = entry_find(vn->private, name);
     if (!entry) return VFS_ERROR_NOT_FOUND;
     vnode_retain(entry->vnode);
     *out = entry->vnode;
@@ -223,15 +299,17 @@ static int directory_readdir(vnode_t *vn, uint64_t *cursor, vfs_directory_entry_
         (*cursor)++;
         return 1;
     }
-    ramfs_entry_t *entry = node->content.entries;
-    for (uint64_t index = 2; entry && index < *cursor; index++) entry = entry->next;
+    uint64_t previous_cookie = *cursor - READDIR_FIRST_ENTRY;   /* the cursor names the last entry returned */
+    ramfs_entry_t *previous = previous_cookie ? entry_by_cookie(node, previous_cookie) : NULL;
+    ramfs_entry_t *entry = previous ? previous->next : node->content.directory.first;
+    while (!previous && entry && entry->cookie <= previous_cookie) entry = entry->next;   /* it was removed meanwhile */
     if (!entry) return 0;
     out->inode_number = entry->vnode->inode_number;
     out->type         = entry->vnode->type;
     int index = 0;
     while (entry->name[index] && index < VFS_NAME_MAX) { out->name[index] = entry->name[index]; index++; }
     out->name[index] = '\0';
-    (*cursor)++;
+    *cursor = entry->cookie + READDIR_FIRST_ENTRY;
     return 1;
 }
 
@@ -249,7 +327,7 @@ static vnode_t *node_create_for_mode(uint32_t mode) {
 }
 
 static int directory_create(vnode_t *directory, const char *name, uint32_t mode, vnode_t **out) {
-    if (*entry_find(directory->private, name)) return VFS_ERROR_EXISTS;
+    if (entry_find(directory->private, name)) return VFS_ERROR_EXISTS;
     vnode_t *child = node_create_for_mode(mode);
     if (!child) return VFS_ERROR_NOT_SUPPORTED;
     int result = entry_add(directory, name, child);
@@ -260,9 +338,8 @@ static int directory_create(vnode_t *directory, const char *name, uint32_t mode,
 }
 
 /* Removes a directory entry; drop_child also drops the child's link, freeing it now if nothing references it. */
-static void entry_remove(vnode_t *directory, ramfs_entry_t **link, int drop_child) {
-    ramfs_entry_t *entry = *link;
-    *link = entry->next;
+static void entry_remove(vnode_t *directory, ramfs_entry_t *entry, int drop_child) {
+    entry_unlink(entry);
     vnode_t *child = entry->vnode;
     if (child->type == VFS_TYPE_DIR) directory->link_count--;
     kfree(entry->name);
@@ -275,39 +352,39 @@ static void entry_remove(vnode_t *directory, ramfs_entry_t **link, int drop_chil
 }
 
 static int directory_unlink(vnode_t *directory, const char *name, int remove_directory) {
-    ramfs_entry_t **link = entry_find(directory->private, name);
-    if (!*link) return VFS_ERROR_NOT_FOUND;
-    vnode_t *child = (*link)->vnode;
+    ramfs_entry_t *entry = entry_find(directory->private, name);
+    if (!entry) return VFS_ERROR_NOT_FOUND;
+    vnode_t *child = entry->vnode;
     if (remove_directory) {
         if (child->type != VFS_TYPE_DIR) return VFS_ERROR_NOT_DIRECTORY;
-        if (child->ops == &directory_ops && ((ramfs_node_t *)child->private)->content.entries)
+        if (child->ops == &directory_ops && ((ramfs_node_t *)child->private)->content.directory.first)
             return VFS_ERROR_NOT_EMPTY;
     } else if (child->type == VFS_TYPE_DIR) {
         return VFS_ERROR_IS_DIRECTORY;
     }
-    entry_remove(directory, link, 1);
+    entry_remove(directory, entry, 1);
     return 0;
 }
 
 static int directory_rename(vnode_t *old_directory, const char *old_name,
                             vnode_t *new_directory, const char *new_name) {
-    ramfs_entry_t **old_link = entry_find(old_directory->private, old_name);
-    if (!*old_link) return VFS_ERROR_NOT_FOUND;
-    vnode_t *moved = (*old_link)->vnode;
-    ramfs_entry_t **new_link = entry_find(new_directory->private, new_name);
-    if (*new_link) {
-        if ((*new_link)->vnode == moved) return 0;
-        int result = directory_unlink(new_directory, new_name, (*new_link)->vnode->type == VFS_TYPE_DIR);
+    ramfs_entry_t *old_entry = entry_find(old_directory->private, old_name);
+    if (!old_entry) return VFS_ERROR_NOT_FOUND;
+    vnode_t *moved = old_entry->vnode;
+    ramfs_entry_t *new_entry = entry_find(new_directory->private, new_name);
+    if (new_entry) {
+        if (new_entry->vnode == moved) return 0;
+        int result = directory_unlink(new_directory, new_name, new_entry->vnode->type == VFS_TYPE_DIR);
         if (result < 0) return result;
     }
     int result = entry_add(new_directory, new_name, moved);
     if (result < 0) return result;
-    entry_remove(old_directory, entry_find(old_directory->private, old_name), 0);
+    entry_remove(old_directory, old_entry, 0);
     return 0;
 }
 
 static int directory_symlink(vnode_t *directory, const char *name, const char *target) {
-    if (*entry_find(directory->private, name)) return VFS_ERROR_EXISTS;
+    if (entry_find(directory->private, name)) return VFS_ERROR_EXISTS;
     ramfs_node_t *node = node_allocate(VFS_TYPE_LNK, SYMLINK_PERMISSIONS, &symlink_ops);
     if (!node) return VFS_ERROR_NO_SPACE;
     node->content.link_target = string_duplicate(target);
@@ -386,7 +463,7 @@ int ramfs_create_symlink(vnode_t *parent_dir, const char *name, const char *targ
 }
 
 vnode_t *ramfs_child(vnode_t *parent_dir, const char *name) {
-    ramfs_entry_t *entry = *entry_find(parent_dir->private, name);
+    ramfs_entry_t *entry = entry_find(parent_dir->private, name);
     return entry ? entry->vnode : NULL;
 }
 
