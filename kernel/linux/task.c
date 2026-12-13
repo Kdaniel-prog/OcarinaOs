@@ -248,7 +248,6 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
     process->zombie      = 1;
     linux_release_vfork_parent(process);
     notify_parent(process);
-    linux_io_notify();
 }
 
 /* Linux mm_release at exit and exec: robust locks get OWNER_DIED, clear_child_tid is zeroed if anyone shares the memory. */

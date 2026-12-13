@@ -2,6 +2,8 @@
 #include "unix_socket.h"
 #include "platform/serial.h"
 #include "fd.h"
+#include "linux_uapi.h"
+#include "../core/kernel_services.h"
 #include "../mm/heap.h"
 #include "cpu/spinlock.h"
 #include <stddef.h>
@@ -58,4 +60,31 @@ unix_sock_t *unix_sock_find(const char *path) {
     }
     spinlock_release_restore(&live_sockets_lock, flags);
     return socket;
+}
+
+void unix_sock_wake(unix_sock_t *socket, int events) {
+    linux_wait_queue_wake(&socket->queue, events);
+    if (!socket->has_file) kernel_services_request(KERNEL_SERVICE_WAYLAND);
+}
+
+int unix_rx_push(unix_sock_t *socket, const uint8_t *data, uint32_t length) {
+    uint32_t written = 0;
+    while (written < length) {
+        uint32_t next = (socket->rx_tail + 1) % UNIX_BUF_SZ;
+        if (next == socket->rx_head) break;
+        socket->rx_buf[socket->rx_tail] = data[written++];
+        socket->rx_tail = next;
+    }
+    if (written) unix_sock_wake(socket, POLLIN);
+    return (int)written;
+}
+
+int unix_rx_pop(unix_sock_t *socket, uint8_t *buffer, uint32_t length) {
+    uint32_t read = 0;
+    while (read < length && socket->rx_head != socket->rx_tail) {
+        buffer[read++] = socket->rx_buf[socket->rx_head];
+        socket->rx_head = (socket->rx_head + 1) % UNIX_BUF_SZ;
+    }
+    if (read && socket->peer) unix_sock_wake(socket->peer, POLLOUT);
+    return (int)read;
 }

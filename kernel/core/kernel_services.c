@@ -47,15 +47,8 @@ static void kernel_services_thread(void) {
         wait_queue_wait(&services_wait_queue, services_pending, NULL);
         uint32_t services = __atomic_exchange_n(&pending_services, 0, __ATOMIC_SEQ_CST);
         if (services & KERNEL_SERVICE_REAP) release_finished_threads();
-        if (services & KERNEL_SERVICE_SOUND) {
-            sound_service();
-            services |= KERNEL_SERVICE_IO_NOTIFY;
-        }
-        if (services & KERNEL_SERVICE_IO_NOTIFY) {
-            linux_io_notify();
-            // linux_io_notify asks for the Wayland pass that follows anyway.
-            __atomic_and_fetch(&pending_services, ~KERNEL_SERVICE_WAYLAND, __ATOMIC_SEQ_CST);
-        }
+        if (services & KERNEL_SERVICE_SOUND) sound_service();
+        if (services & KERNEL_SERVICE_IO_NOTIFY) linux_wait_run_deferred();
         wayland_tick();
     }
 }

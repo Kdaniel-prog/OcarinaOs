@@ -133,22 +133,40 @@ nanoseconds (the thread's own timer event on a one-shot per-CPU timer queue, see
 `linux_sleep_until(nanoseconds)` sleeps to an exact deadline; `linux_sleep(tick)` and the poll, futex and timerfd
 timeouts still count in 10 ms ticks.
 
-- `linux_wait_queue_t` is a list of `linux_wait_entry_t`. The entry is embedded in `linux_thread_t`, so waiting
-  never allocates. `linux_wait_queue_sleep` returns `WAIT_WOKEN`, `WAIT_INTERRUPTED` (a signal is pending) or
-  `WAIT_TIMED_OUT`. Futexes, `wait4` and vfork use their own queues.
-- File readiness (pipes, sockets, eventfd, timerfd, epoll) uses one global queue: `linux_io_wait(deadline)` and
-  `linux_io_notify()`. Waiters re-check their condition after every notify. `file_wait_ready(file, events)` turns this
-  into blocking read/write with `O_NONBLOCK` (`-EAGAIN`) and signal (`-ERESTARTSYS`) handling. `MSG_DONTWAIT`
-  sets `call_nonblocking` on the calling thread for that one call (`file_nonblocking`), so it never changes the
-  shared open file another thread may be blocked on. Timers (timerfd,
-  sockets whose peer lives in the kernel, the TCP/IP stack) have no notify source yet, so those waiters also wake on
-  the next tick that matters.
+- `linux_wait_queue_t` is a doubly linked list of `linux_wait_entry_t` (add and remove are O(1)). An entry either
+  wakes its thread or runs a callback (`wake`), and exclusive entries sit at the tail: `linux_wait_queue_wake(queue,
+  events)` runs every non-exclusive entry and stops at the first exclusive one that woke (Linux wake-one). A thread
+  sleeping on one queue uses the entry embedded in `linux_thread_t`; `linux_wait_queue_sleep` returns `WAIT_WOKEN`,
+  `WAIT_INTERRUPTED` (a signal is pending) or `WAIT_TIMED_OUT`. Futexes, `wait4` and vfork use their own queues.
+- **Per-object queues.** Every pollable object owns its queues and wakes them with the events that changed: pipes
+  (readers and writers), AF_UNIX endpoints, AF_INET sockets (woken by a TCP notify hook in the network thread),
+  eventfd, timerfd (a kernel timer event), epoll instances, evdev devices, DRM clients, ALSA PCM streams and the ALSA
+  timer. A write to one pipe wakes only that pipe's readers. Interrupt handlers and timer callbacks cannot take the
+  kernel lock, so they call `linux_wait_queue_wake_deferred`: the queue goes on a spinlock-protected list that the
+  services thread drains (`KERNEL_SERVICE_IO_NOTIFY`); an object whose queue may be on that list calls
+  `linux_wait_queue_destroy` before it is freed. There is no signalfd yet.
+- **Poll tables** (Linux `poll_table`). `poll(file, table)` reports the ready mask and calls `poll_wait(table, queue)`
+  for every queue it depends on. `poll`, `select` and blocking I/O use a `poll_set_t`: the first pass adds an entry
+  (holding a file reference) on each registered queue, later passes only re-check, and the thread sleeps until an
+  entry wakes it, a signal or the deadline. `file_wait_ready(file, events)` turns this into blocking read/write with
+  `O_NONBLOCK` (`-EAGAIN`) and signal (`-ERESTARTSYS`) handling. `MSG_DONTWAIT` sets `call_nonblocking` on the
+  calling thread for that one call (`file_nonblocking`), so it never changes the shared open file another thread may
+  be blocked on.
+- **epoll** (`poll_syscalls.c`, Linux `eventpoll.c`). Interests live in an AVL tree keyed by (file, fd), so
+  `epoll_ctl` is O(log n), and on a list in the watched file, so its last release drops them. Adding an interest
+  polls the file with a table that hooks a callback entry onto each of its queues. The callback puts the interest on
+  the instance's ready list in O(1) and wakes the instance's waiters, so `epoll_wait` visits only the ready list:
+  O(ready), not O(watched). Each ready interest is polled again before it is reported; level-triggered ones go back
+  to the tail, edge-triggered ones wait for the next callback, `EPOLLONESHOT` ones are disabled until
+  `EPOLL_CTL_MOD`, and `EPOLLEXCLUSIVE` hooks are exclusive entries (only allowed with `EPOLL_CTL_ADD`, not on epoll
+  files, `EINVAL` for `MOD`). An epoll file is readable when an interest on its ready list is ready; nesting is
+  limited to 4 levels and loops give `ELOOP`.
 
 **Unifying with platform wait queues.** The platform `wait_queue_t` (`kernel/sched/sched.h`, see
 [drivers/platform.md](drivers/platform.md)) checks a condition under its own spinlock and cannot time out or be
 interrupted. `wait.c` needs no lock of its own today because every caller holds the kernel lock. When it gains a deadline and a "signal pending" check, `linux_wait_queue_t` can become a thin wrapper:
 `linux_wait_queue_sleep` would call `wait_queue_wait` with a condition that reads `entry->woken` or the pending signal
-mask. `linux_io_notify` would be replaced by per-file queues that drivers wake from their interrupt handlers.
+mask.
 
 ## File locks
 Code: `kernel/linux/file_lock.c`. `fcntl` record locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`), open-file-description locks

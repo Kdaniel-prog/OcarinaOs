@@ -73,6 +73,9 @@ struct tcp_pcb {
     /* Parent (for accepted connections) */
     struct tcp_pcb *parent;
 
+    void      (*notify)(void *context);   /* data, a connection or a state change for the socket layer */
+    void       *notify_context;
+
     int         in_use;
 };
 
@@ -170,6 +173,7 @@ static struct tcp_pcb *pcb_alloc(void){
         p->rto_ticks=300; p->rto_timer=0;
         p->backlog_head=0; p->backlog_tail=0;
         p->parent=(void*)0;
+        p->notify=(void*)0; p->notify_context=(void*)0;
         for(int j=0;j<8;j++) p->backlog[j]=(void*)0;
         p->in_use=1;
         return p;
@@ -264,6 +268,15 @@ int tcp_rx_available(struct tcp_pcb *p){ return p ? (int)rx_avail(p) : 0; }
 int tcp_established(struct tcp_pcb *p){ return p && p->state==TCP_ESTABLISHED; }
 int tcp_connected(struct tcp_pcb *p){ return p && (p->state==TCP_ESTABLISHED||p->state==TCP_SYN_SENT||p->state==TCP_SYN_RCVD); }
 
+void tcp_set_notify(struct tcp_pcb *p, void (*notify)(void *context), void *context){
+    p->notify = notify;
+    p->notify_context = context;
+}
+
+static void pcb_notify(struct tcp_pcb *p){
+    if(p && p->notify) p->notify(p->notify_context);
+}
+
 /* Close */
 void tcp_close(struct tcp_pcb *p){
     if(!p) return;
@@ -316,7 +329,7 @@ void tcp_rx(ip4_t src_ip, const uint8_t *seg, uint16_t len){
     }
     if(!p) return;
 
-    if(flags & TCP_RST){ pcb_free(p); return; }
+    if(flags & TCP_RST){ pcb_notify(p); pcb_free(p); return; }
 
     /* Update remote window */
     p->snd_wnd = wnd;
@@ -340,6 +353,7 @@ void tcp_rx(ip4_t src_ip, const uint8_t *seg, uint16_t len){
                 int bh = p->parent->backlog_head;
                 p->parent->backlog[bh%8] = p;
                 p->parent->backlog_head++;
+                pcb_notify(p->parent);
             }
         }
         break;
@@ -390,6 +404,7 @@ void tcp_rx(ip4_t src_ip, const uint8_t *seg, uint16_t len){
         break;
     default: break;
     }
+    pcb_notify(p);
 }
 
 /* ── Timers, run by the network thread with the ticks elapsed since its last pass ── */

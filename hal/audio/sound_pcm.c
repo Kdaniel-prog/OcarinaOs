@@ -50,6 +50,7 @@ typedef struct {
     volatile uint64_t period_interrupts;
     uint64_t  avail_max;
     uint64_t  trigger_nanoseconds;
+    linux_wait_queue_t queue;        /* woken by the services thread after a period interrupt and on state changes */
 } sound_pcm_t;
 
 /* Closed integer range used while refining; hw_params intervals convert to and from it. */
@@ -77,6 +78,7 @@ static void timespec_set(volatile struct alsa_timespec *timespec, uint64_t nanos
 static void state_set(sound_pcm_t *pcm, int state) {
     pcm->state = state;
     pcm->status->state = state;
+    linux_wait_queue_wake_all(&pcm->queue);
 }
 
 /* Frames the application may write (playback) or read (capture) now. */
@@ -139,7 +141,9 @@ void sound_period_elapsed(sound_card_t *card, int direction) {
 }
 
 void sound_pcm_service(sound_card_t *card, int direction) {
-    pcm_update_hardware_pointer(card->streams[direction]);
+    sound_pcm_t *pcm = card->streams[direction];
+    pcm_update_hardware_pointer(pcm);
+    linux_wait_queue_wake_all(&pcm->queue);
 }
 
 static void application_moved(sound_pcm_t *pcm) {
@@ -437,7 +441,7 @@ static int64_t pcm_transfer(sound_pcm_t *pcm, uint64_t argument) {
         uint64_t avail = pcm_avail(pcm);
         if (!avail) {
             if (tick_count >= deadline) { error = -EIO; break; }
-            if (linux_io_wait(deadline) == WAIT_INTERRUPTED) { error = -EINTR; break; }
+            if (linux_wait_queue_sleep(&pcm->queue, deadline) == WAIT_INTERRUPTED) { error = -EINTR; break; }
             continue;
         }
         deadline = tick_count + PCM_WRITE_TIMEOUT_TICKS;
@@ -469,7 +473,7 @@ static int64_t pcm_drain(sound_pcm_t *pcm) {
     while (pcm->state == SNDRV_PCM_STATE_DRAINING) {
         pcm_update_hardware_pointer(pcm);
         if (pcm->state != SNDRV_PCM_STATE_DRAINING) break;
-        if (linux_io_wait(tick_count + PCM_WRITE_TIMEOUT_TICKS) == WAIT_INTERRUPTED) return -EINTR;
+        if (linux_wait_queue_sleep(&pcm->queue, tick_count + PCM_WRITE_TIMEOUT_TICKS) == WAIT_INTERRUPTED) return -EINTR;
     }
     return 0;
 }
@@ -600,9 +604,10 @@ static int64_t pcm_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
 }
 
 /* Linux snd_pcm_poll: ready once avail_min frames can move; error outside the running states. */
-static int pcm_poll(vnode_t *vnode, int events) {
+static int pcm_poll(vnode_t *vnode, int events, poll_table_t *table) {
     (void)events;
     sound_pcm_t *pcm = vnode->private;
+    poll_wait(table, &pcm->queue);
     int ready = pcm->direction == SOUND_DIRECTION_PLAYBACK ? POLLOUT | POLLWRNORM : POLLIN | POLLRDNORM;
     pcm_update_hardware_pointer(pcm);
     switch (pcm->state) {

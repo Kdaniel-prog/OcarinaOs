@@ -44,6 +44,7 @@ struct vnode;
 struct mount;
 struct dentry;
 struct open_file;
+struct poll_table;
 
 /* Device numbers as Linux new_encode_dev packs them: minor bits 0-7, major bits 8-19, upper minor bits 20-31. */
 #define VFS_DEVICE_MINOR_LOW_MASK   0xFFu
@@ -81,7 +82,7 @@ typedef struct vnode_ops {
     /* Nodes that select an object by mmap offset (DRM GEM): a new reference to the object's vnode, *offset made relative. */
     struct vnode *(*mmap_redirect)(struct vnode *vn, uint64_t *offset);
     /* Ready mask (POLLIN=0x001, POLLOUT=0x004) for device nodes. */
-    int      (*poll)(struct vnode *vn, int events);
+    int      (*poll)(struct vnode *vn, int events, struct poll_table *table);   /* registers its wait queues (poll_wait) */
     /* Device-specific ioctl; returns a Linux result (negative errno on failure). */
     int64_t  (*ioctl)(struct vnode *vn, uint64_t request, uint64_t argument);
     /* Next entry at *cursor; returns 1 with *entry filled, 0 at the end, <0 on error. */

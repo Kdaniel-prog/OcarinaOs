@@ -171,6 +171,8 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define EPOLL_CTL_MOD 3
 #define EPOLLET      (1U << 31)
 #define EPOLLONESHOT (1U << 30)
+#define EPOLLWAKEUP  (1U << 29)
+#define EPOLLEXCLUSIVE (1U << 28)
 
 /* ── signals (asm/signal.h, asm-generic/siginfo.h) ── */
 #define SIGQUIT    3
