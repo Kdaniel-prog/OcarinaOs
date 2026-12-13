@@ -116,12 +116,21 @@ SYNCHRONIZE CACHE(10); a device without a write cache may reject it, and that co
 A command whose status wrapper reports a residue (less data moved than asked) fails, and a stuck transfer is
 returned to the block layer as `BLOCK_TRANSFER_DEVICE_STUCK`.
 
+**Reset recovery (Bulk-Only 5.3.4):** when the device loses Bulk-Only sync (the command block is stalled or not
+taken, the status wrapper does not arrive, has a bad signature or tag, or reports a phase error), the driver sends the
+class request Bulk-Only Mass Storage Reset (`0xFF` to the interface), clears the halt on both bulk endpoints and
+retries the command once (`[USB] mass storage: Bulk-Only reset recovery done, retrying the command`). A failed
+command (status 1, for example TEST UNIT READY on a unit that is not ready) is not a transport error and gets no reset.
+With the kernel command line `ocarina.self_test=faults` the first command after probe gets a command block with a bad
+signature, which QEMU's `usb-storage` stalls, so the recovery path runs on every `make test`.
+
 **Hot-unplug:** disconnect calls `block_device_unregister()`, which waits for the request in flight, clears the slot
 (later I/O on it fails) and lets the slot be reused, then the driver frees its DMA page and state.
 
 Missing: READ CAPACITY(16) and READ(16)/WRITE(16) for disks over 2 TB, more than one LUN, UAS (USB Attached SCSI),
-the Bulk-Only reset recovery after repeated failures, and unmounting a file system whose disk was pulled (the mount
-stays, and its I/O fails).
+a USB port reset when the Bulk-Only reset itself fails, resetting the host side data toggle after `CLEAR_FEATURE` on an
+endpoint that did not stall (Linux `usb_reset_endpoint`; QEMU does not model toggles), and unmounting a file system
+whose disk was pulled (the mount stays, and its I/O fails).
 
 ## Bluetooth (HCI over USB)
 
@@ -149,7 +158,8 @@ Out of scope for now:
 `make test` step 4 boots q35 with `qemu-xhci`, `usb-kbd` and `usb-mouse` and expects `[xHCI] controller ready`,
 `[USB] HID keyboard ready` and `[USB] HID mouse ready`. Step 11 adds `usb-storage` and `usb-tablet`: the block
 layer's sector 0 read and sector 1 write on `sdb`, the tablet's evdev node with its two absolute axes, the HID parser
-self-test, and a QMP `device_del` of both that must log their removal ([../testing.md](../testing.md)). Hubs were
+self-test, and a QMP `device_del` of both that must log their removal ([../testing.md](../testing.md)). Step 17
+forces the Bulk-Only reset recovery (above) and checks that the retried read returns the disk's signature. Hubs were
 checked by hand with:
 
 ```bash

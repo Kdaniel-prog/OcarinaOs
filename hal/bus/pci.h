@@ -11,7 +11,7 @@
 #define PCI_CAPABILITY_VENDOR     0x09
 #define PCI_CAPABILITY_MSIX       0x11
 
-typedef struct {
+typedef struct pci_device {
     uint8_t  bus;
     uint8_t  device;
     uint8_t  function;
@@ -23,6 +23,7 @@ typedef struct {
     uint8_t  revision;
     uint8_t  interrupt_line;
     uint8_t  interrupt_pin;
+    const struct pci_device *parent_bridge;   /* the PCI-to-PCI bridge in front of this bus, NULL on a root bus */
 } pci_device_t;
 
 typedef struct {
@@ -45,6 +46,7 @@ uint16_t pci_configuration_read16(const pci_device_t *device, uint16_t offset);
 uint8_t  pci_configuration_read8(const pci_device_t *device, uint16_t offset);
 void     pci_configuration_write32(const pci_device_t *device, uint16_t offset, uint32_t value);
 void     pci_configuration_write16(const pci_device_t *device, uint16_t offset, uint16_t value);
+void     pci_configuration_write8(const pci_device_t *device, uint16_t offset, uint8_t value);
 
 void pci_enable(const pci_device_t *device, uint16_t command_bits);
 int  pci_read_bar(const pci_device_t *device, int bar_index, pci_bar_t *bar);
@@ -56,7 +58,7 @@ int      pci_enable_msix(const pci_device_t *device, uint16_t entry_index, uint8
 uint16_t pci_msix_table_size(const pci_device_t *device);   /* 0 = no MSI-X capability */
 typedef enum {
     PCI_INTERRUPT_NONE,
-    PCI_INTERRUPT_LEGACY,   /* INTx on the firmware-assigned ISA line; shared and level-triggered */
+    PCI_INTERRUPT_LEGACY,   /* shared INTx line: the IOAPIC input from the ACPI _PRT, else the firmware's ISA line */
     PCI_INTERRUPT_MSI,
     PCI_INTERRUPT_MSIX,     /* table entry 0 */
 } pci_interrupt_mode_t;
