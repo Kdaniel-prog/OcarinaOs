@@ -19,7 +19,8 @@
 #define BOOT_SIGNATURE_OFFSET          510
 #define BOOT_SIGNATURE                 0xAA55
 #define BOOT_SECTOR_MINIMUM            512
-#define SECTORS_PER_CLUSTER_DIRECT_MAX 0x80
+#define SECTORS_PER_CLUSTER_DIRECT_MAXIMUM 0x80
+#define SECTORS_PER_CLUSTER_SHIFT_MAXIMUM  12     /* 0xF4: 4096 sectors, the largest value Linux ntfs3 accepts */
 #define BYTES_PER_SECTOR_MINIMUM       256
 #define BYTES_PER_SECTOR_MAXIMUM       4096
 #define CLUSTER_SIZE_MAXIMUM           (2u * 1024 * 1024)
@@ -911,14 +912,20 @@ static uint32_t record_size_from_boot(uint8_t encoded, uint32_t cluster_size) {
     return (uint32_t)size;
 }
 
+/* Values up to 0x80 count sectors, larger ones n mean 2^(256 - n) sectors; returns 0 for a shift that is out of range. */
+static uint64_t sectors_per_cluster_from_boot(uint8_t encoded) {
+    if (encoded <= SECTORS_PER_CLUSTER_DIRECT_MAXIMUM) return encoded;
+    uint32_t shift = 256u - encoded;
+    return shift <= SECTORS_PER_CLUSTER_SHIFT_MAXIMUM ? 1ULL << shift : 0;
+}
+
 /* Fills the volume geometry from the boot sector; returns 0 or -1 when any field is out of range. */
 static int boot_sector_parse(ntfs_filesystem_t *filesystem, const uint8_t *boot, uint64_t *mft_lcn) {
     block_device_t *device = filesystem->device;
     if (read16(boot, BOOT_SIGNATURE_OFFSET) != BOOT_SIGNATURE || !bytes_equal(boot + BOOT_OEM_OFFSET, BOOT_OEM, BOOT_OEM_LENGTH))
         return -1;
     uint32_t bytes_per_sector = read16(boot, BOOT_BYTES_PER_SECTOR);
-    uint8_t encoded = boot[BOOT_SECTORS_PER_CLUSTER];
-    uint64_t sectors_per_cluster = encoded <= SECTORS_PER_CLUSTER_DIRECT_MAX ? encoded : 1ULL << (256 - encoded);
+    uint64_t sectors_per_cluster = sectors_per_cluster_from_boot(boot[BOOT_SECTORS_PER_CLUSTER]);
     if (!is_power_of_two(bytes_per_sector) || bytes_per_sector < BYTES_PER_SECTOR_MINIMUM || bytes_per_sector > BYTES_PER_SECTOR_MAXIMUM ||
         !is_power_of_two(sectors_per_cluster) || sectors_per_cluster * bytes_per_sector > CLUSTER_SIZE_MAXIMUM)
         return -1;
