@@ -632,8 +632,8 @@ static uint64_t pcm_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t *siz
     return pcm->buffer.physical_address + offset;
 }
 
-static int pcm_open(vnode_t *vnode, int flags) {
-    (void)flags;
+static int pcm_open(vnode_t *vnode, struct open_file *file) {
+    (void)file;
     sound_pcm_t *pcm = vnode->private;
     if (pcm->open) return -EBUSY;
     if (!pcm->status_page.virtual_address) {
@@ -654,7 +654,8 @@ static int pcm_open(vnode_t *vnode, int flags) {
     return 0;
 }
 
-static void pcm_close(vnode_t *vnode) {
+static void pcm_close(vnode_t *vnode, struct open_file *file) {
+    (void)file;
     sound_pcm_t *pcm = vnode->private;
     pcm_stop(pcm, SNDRV_PCM_STATE_OPEN);
     if (pcm->card->operations->stream_close) pcm->card->operations->stream_close(pcm->card, pcm->direction);

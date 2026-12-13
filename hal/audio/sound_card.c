@@ -52,6 +52,7 @@ int sound_card_register(sound_card_t *card) {
         vnode_t *device_directory;
         if (vfs_lookup("/dev", &device_directory) != 0) return -1;
         sound_directory = ramfs_mkdir(device_directory, "snd");
+        vnode_release(device_directory);
         if (!sound_directory || sound_timer_create(sound_directory) != 0) return -1;
     }
     card->index = registered_cards;

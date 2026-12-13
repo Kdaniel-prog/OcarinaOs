@@ -22,7 +22,7 @@ typedef struct memory_region {
     uint64_t              start, end;
     uint32_t              protection;     /* PROT_* */
     region_kind_t         kind;
-    vnode_t              *vnode;          /* file kinds; holds a vfs_retain reference */
+    vnode_t              *vnode;          /* file kinds; holds a vnode reference */
     uint64_t              file_offset;    /* file offset of start */
     uint64_t              file_bytes;     /* bytes of file data from start; the rest reads as zero */
     uint64_t              device_physical;

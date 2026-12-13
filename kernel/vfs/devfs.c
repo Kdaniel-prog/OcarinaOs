@@ -277,7 +277,17 @@ static uint64_t shm_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) 
     return obj->phys_base + offset;
 }
 
+/* unlink /dev/shm/<name>: the pages go with the last open file or mapping. */
+static void shm_release(vnode_t *vn) {
+    if (!vnode_release_finish(vn) || vn->link_count) return;
+    shm_obj_t *object = vn->private;
+    pmm_free_contiguous((void *)object->phys_base, object->size / SHM_PAGE_SIZE);
+    kfree(object);
+    kfree(vn);
+}
+
 static vnode_ops_t shm_ops = {
+    .release   = shm_release,
     .read      = null_read,
     .write     = null_write,
     .mmap_phys = shm_mmap_phys,

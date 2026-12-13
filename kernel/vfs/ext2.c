@@ -284,7 +284,6 @@ typedef struct ext2_node {
     uint32_t           flags;
     uint32_t           checksum_seed;
     uint32_t           deletion_time;           /* i_dtime: next orphan while on the orphan list */
-    uint32_t           open_count;
     int                orphan;
     uint64_t           block_total;             /* i_blocks */
     uint64_t           extended_attribute_block;
@@ -1830,15 +1829,24 @@ static int node_destroy(ext2_node_t *node) {
     return result;
 }
 
-static int node_release_if_unused(ext2_node_t *node) {
-    if (node->vnode.link_count || node->open_count || node->filesystem->read_only) return 0;
-    return node_destroy(node);
+/* With no references left: an unlinked inode is freed on disk (it sat on the orphan list), a linked one leaves memory. */
+static int node_evict(ext2_node_t *node) {
+    if (!node->vnode.link_count && !node->filesystem->read_only) return node_destroy(node);
+    page_cache_invalidate(&node->vnode, 0, node->vnode.size);
+    node_forget(node);
+    return 0;
 }
 
+/* Nodes the filesystem looked up for itself leave memory again unless someone references them. */
+static void node_forget_if_unused(ext2_node_t *node) {
+    if (!vnode_in_use(&node->vnode)) node_forget(node);
+}
+
+/* As in Linux, a referenced inode losing its last link goes on the orphan list until its last reference. */
 static int node_unlinked(ext2_node_t *node) {
     int result = inode_store(node);
     if (result < 0 || node->vnode.link_count) return result;
-    return node->open_count ? orphan_add(node) : node_destroy(node);
+    return vnode_in_use(&node->vnode) ? orphan_add(node) : node_destroy(node);
 }
 
 /* A crash while unlinked files were open leaves them on the orphan list; free them at mount. */
@@ -1857,6 +1865,7 @@ static int orphans_cleanup(ext2_filesystem_t *filesystem) {
         node->deletion_time = 0;
         result = node->vnode.link_count ? inode_store(node) : node_destroy(node);
         if (result < 0) return result;
+        if (node->vnode.link_count) node_forget_if_unused(node);
     }
     return filesystem_corrupt(filesystem, "orphan list loops");
 }
@@ -2000,9 +2009,12 @@ static int directory_inside(ext2_node_t *directory, uint32_t ancestor) {
         if (current->vnode.inode_number == ancestor) return 1;
         if (current->vnode.inode_number == ROOT_INODE) return 0;
         directory_position_t position;
+        ext2_node_t *parent = NULL;
         int result = directory_find(current, "..", &position);
-        if (result == 0) result = node_get(current->filesystem, position.inode_number, current->vnode.mount, &current);
+        if (result == 0) result = node_get(current->filesystem, position.inode_number, current->vnode.mount, &parent);
+        if (current != directory) node_forget_if_unused(current);
         if (result < 0) return result;
+        current = parent;
     }
     return filesystem_corrupt(directory->filesystem, "directory tree loops");
 }
@@ -2336,6 +2348,7 @@ static int journal_open(ext2_filesystem_t *filesystem, uint32_t inode_number) {
     uint32_t block_size = filesystem->block_size;
     int result = node_get(filesystem, inode_number, NULL, &filesystem->journal);
     if (result < 0) return result;
+    vnode_retain(&filesystem->journal->vnode);       /* the filesystem keeps its journal inode */
     filesystem->journal_length = 1;                  /* only the journal superblock is readable until it is parsed */
     filesystem->journal_superblock = kmalloc(block_size);
     if (!filesystem->journal_superblock) return VFS_ERROR_NO_MEMORY;
@@ -2384,18 +2397,10 @@ static int64_t operation_end(ext2_filesystem_t *filesystem, int64_t result) {
     return result < 0 ? result : committed < 0 ? committed : result;
 }
 
-static int ext2_open(vnode_t *vnode, int flags) {
-    (void)flags;
+static void ext2_release(vnode_t *vnode) {
     ext2_filesystem_t *filesystem = operation_begin(vnode);
-    node_of(vnode)->open_count++;
-    return (int)operation_end(filesystem, 0);
-}
-
-static void ext2_close(vnode_t *vnode) {
-    ext2_filesystem_t *filesystem = operation_begin(vnode);
-    ext2_node_t *node = node_of(vnode);
-    if (node->open_count) node->open_count--;
-    operation_end(filesystem, node_release_if_unused(node));
+    int result = vnode_release_finish(vnode) ? node_evict(node_of(vnode)) : 0;
+    if (operation_end(filesystem, result) < 0) log_device(filesystem->device, "freeing an unlinked inode failed");
 }
 
 static int64_t locked_read(vnode_t *vnode, uint8_t *chunk, uint64_t offset, uint64_t length) {
@@ -2454,7 +2459,10 @@ static int ext2_lookup(vnode_t *directory, const char *name, vnode_t **out) {
     ext2_node_t *child = NULL;
     int result = directory_find(node_of(directory), name, &position);
     if (result == 0) result = node_get(filesystem, position.inode_number, directory->mount, &child);
-    if (result == 0) *out = &child->vnode;
+    if (result == 0) {
+        vnode_retain(&child->vnode);
+        *out = &child->vnode;
+    }
     return (int)operation_end(filesystem, result);
 }
 
@@ -2475,7 +2483,10 @@ static int ext2_create(vnode_t *directory, const char *name, uint32_t mode, vnod
     ext2_node_t *created = NULL;
     int result = filesystem->read_only ? VFS_ERROR_READ_ONLY
                : node_create(node_of(directory), name, mode & VFS_TYPE_MASK, mode & 07777, NULL, &created);
-    if (result == 0 && out) *out = &created->vnode;
+    if (result == 0) {
+        vnode_retain(&created->vnode);
+        *out = &created->vnode;
+    }
     return (int)operation_end(filesystem, result);
 }
 
@@ -2485,6 +2496,7 @@ static int ext2_symlink(vnode_t *directory, const char *name, const char *target
     int result = filesystem->read_only ? VFS_ERROR_READ_ONLY
                : string_length(target) >= filesystem->block_size ? VFS_ERROR_NAME_TOO_LONG
                : node_create(node_of(directory), name, VFS_TYPE_LNK, 0777, target, &created);
+    if (result == 0) node_forget_if_unused(created);
     return (int)operation_end(filesystem, result);
 }
 
@@ -2525,7 +2537,7 @@ static int ext2_sync(vnode_t *vnode) {
 }
 
 static vnode_ops_t ext2_ops = {
-    .open = ext2_open, .close = ext2_close, .read = ext2_read, .write = ext2_write, .lookup = ext2_lookup,
+    .release = ext2_release, .read = ext2_read, .write = ext2_write, .lookup = ext2_lookup,
     .readdir = ext2_readdir, .create = ext2_create, .unlink = ext2_unlink, .rename = ext2_rename,
     .symlink = ext2_symlink, .readlink = ext2_readlink, .truncate = ext2_truncate, .sync = ext2_sync,
     .read_page = page_cache_read_page,

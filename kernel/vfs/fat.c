@@ -24,6 +24,8 @@
 #define FIRST_DATA_CLUSTER      2
 #define ENTRY_SIZE              32
 #define DIRECTORY_BYTES_MAXIMUM (65536 * ENTRY_SIZE)
+#define INODE_CLUSTER_SHIFT     32             /* inode number = directory cluster, then entry index */
+#define FIRST_ENTRY_INODE       2              /* 1 is the root */
 #define SHORT_NAME_LENGTH       11
 #define LONG_NAME_CHARACTERS    13
 #define LONG_NAME_LAST          0x40
@@ -104,11 +106,10 @@ typedef struct fat_node {
     vnode_t          vnode;
     fat_filesystem_t *filesystem;
     uint32_t          first_cluster;
-    struct fat_node  *parent;                 /* directory holding the entry, NULL for the root */
+    struct fat_node  *parent;                 /* directory holding the entry (referenced), NULL for the root */
     uint64_t          entry_offset;           /* byte offset of the short entry in the parent */
     uint64_t          first_entry_offset;     /* first long-name entry, == entry_offset without one */
-    uint32_t          open_count;
-    int               deleted;                /* name removed; clusters freed on the last close */
+    int               deleted;                /* name removed; clusters freed with the last reference */
     struct fat_node  *cache_next;
 } fat_node_t;
 
@@ -441,6 +442,11 @@ static void node_cache_remove(fat_node_t *node) {
     if (*link) *link = node->cache_next;
 }
 
+/* Stable while the entry stays put, and the same number readdir reports. */
+static uint64_t location_inode_number(const fat_node_t *directory, uint64_t entry_offset) {
+    return (uint64_t)directory->first_cluster << INODE_CLUSTER_SHIFT | (entry_offset / ENTRY_SIZE + FIRST_ENTRY_INODE);
+}
+
 static vnode_t *node_for_entry(fat_node_t *directory, const directory_entry_t *entry) {
     fat_filesystem_t *filesystem = directory->filesystem;
     for (fat_node_t *node = *cache_bucket(directory, entry->entry_offset); node; node = node->cache_next)
@@ -454,34 +460,42 @@ static vnode_t *node_for_entry(fat_node_t *directory, const directory_entry_t *e
         .permissions  = (entry->raw[ENTRY_ATTRIBUTES] & ATTRIBUTE_READ_ONLY) ? 0555 : (is_directory ? 0755 : 0644),
         .link_count   = 1,
         .size         = is_directory ? 0 : read32(entry->raw, ENTRY_FILE_SIZE),
+        .flags        = is_directory ? VNODE_FLAG_CASE_INSENSITIVE : 0,
         .ops          = &fat_ops,
         .private      = node,
         .mount        = directory->vnode.mount,
     };
+    vnode_retain(&directory->vnode);
     node->filesystem         = filesystem;
     node->first_cluster      = entry_cluster(entry->raw);
     node->parent             = directory;
     node->entry_offset       = entry->entry_offset;
     node->first_entry_offset = entry->first_entry_offset;
-    node->vnode.inode_number = (uint64_t)(uintptr_t)node;
+    node->vnode.inode_number = location_inode_number(directory, entry->entry_offset);
     node_cache_insert(node);
     return &node->vnode;
 }
 
-/* Frees the clusters and the node of an unlinked file nobody has open. */
-static int node_release(fat_node_t *node) {
+/* Drops an unreferenced node, and its clusters once deleted; *parent is the caller's to release outside the lock. */
+static int node_evict(fat_node_t *node, fat_node_t **parent) {
     page_cache_invalidate(&node->vnode, 0, node->vnode.size);
-    int result = free_chain(node->filesystem, node->first_cluster);
+    int result = node->deleted ? free_chain(node->filesystem, node->first_cluster) : 0;
+    if (!node->deleted) node_cache_remove(node);
+    *parent = node->parent;
     kfree(node);
     return result;
 }
 
-/* Takes the name away; the clusters stay until the last opener closes the file. */
+/* Takes the name away; the clusters stay until the last reference goes. The caller holds the directory. */
 static int node_delete(fat_node_t *node) {
     node_cache_remove(node);
     node->deleted = 1;
     node->vnode.link_count = 0;
-    return node->open_count ? 0 : node_release(node);
+    if (vnode_in_use(&node->vnode)) return 0;
+    fat_node_t *parent;
+    int result = node_evict(node, &parent);
+    vnode_release(&parent->vnode);
+    return result;
 }
 
 static int find_entry(fat_node_t *directory, const char *name, directory_entry_t *entry) {
@@ -797,42 +811,35 @@ static int rename_locked(fat_node_t *old_directory, const char *old_name, fat_no
         entry_set_cluster(dot_dot, parent_reference(new_directory));
         if (node_transfer(child, ENTRY_SIZE, dot_dot, ENTRY_SIZE, 1) != ENTRY_SIZE) return VFS_ERROR_IO;
     }
-    if (replaced) node_cache_remove(replaced);
     node_cache_remove(child);
-    child->parent = new_directory;
+    if (replaced && (result = node_delete(replaced)) < 0) return result;
+    if (child->parent != new_directory) {
+        vnode_retain(&new_directory->vnode);
+        vnode_release(&old_directory->vnode);   /* the caller still holds old_directory */
+        child->parent = new_directory;
+    }
     child->entry_offset = created.entry_offset;
     child->first_entry_offset = created.first_entry_offset;
     node_cache_insert(child);
-    if (!replaced) return 0;
-    replaced->deleted = 1;
-    replaced->vnode.link_count = 0;
-    return replaced->open_count ? 0 : node_release(replaced);
+    return 0;
 }
 
 /* ── Vnode operations (each holds the volume lock) ───────────────────── */
 
-static int fat_open(vnode_t *vn, int flags) {
-    (void)flags;
-    fat_node_t *node = vn->private;
-    sleep_lock_acquire(&node->filesystem->lock);
-    node->open_count++;
-    sleep_lock_release(&node->filesystem->lock);
-    return 0;
-}
-
-static void fat_close(vnode_t *vn) {
-    fat_node_t *node = vn->private;
+static void fat_release(vnode_t *vn) {
+    fat_node_t *node = vn->private, *parent = NULL;
     fat_filesystem_t *filesystem = node->filesystem;
     sleep_lock_acquire(&filesystem->lock);
-    if (node->open_count) node->open_count--;
-    if (!node->open_count && node->deleted) node_release(node);
+    if (vnode_release_finish(vn) && node_evict(node, &parent) < 0) volume_log(filesystem, ": freeing a deleted file failed\n");
     sleep_lock_release(&filesystem->lock);
+    if (parent) vnode_release(&parent->vnode);
 }
 
 static int fat_lookup(vnode_t *dir, const char *name, vnode_t **out) {
     fat_node_t *directory = dir->private, *child = NULL;
     sleep_lock_acquire(&directory->filesystem->lock);
     int result = lookup_locked(directory, name, &child);
+    if (result == 0) vnode_retain(&child->vnode);
     sleep_lock_release(&directory->filesystem->lock);
     if (result == 0) *out = &child->vnode;
     return result;
@@ -850,7 +857,7 @@ static int fat_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *ou
     sleep_lock_release(&directory->filesystem->lock);
     if (result == 1) {
         *cursor = scan->offset;
-        out->inode_number = entry->entry_offset + 1;
+        out->inode_number = location_inode_number(directory, entry->entry_offset);
         out->type = (entry->raw[ENTRY_ATTRIBUTES] & ATTRIBUTE_DIRECTORY) ? VFS_TYPE_DIR : VFS_TYPE_REG;
         int index = 0;
         while (entry->name[index]) { out->name[index] = entry->name[index]; index++; }
@@ -919,8 +926,9 @@ static int fat_create(vnode_t *dir, const char *name, uint32_t mode, vnode_t **o
     if (type != VFS_TYPE_REG && type != VFS_TYPE_DIR) return VFS_ERROR_NOT_SUPPORTED;
     sleep_lock_acquire(&directory->filesystem->lock);
     int result = create_locked(directory, name, type, &created);
+    if (result == 0) vnode_retain(&created->vnode);
     sleep_lock_release(&directory->filesystem->lock);
-    if (result == 0 && out) *out = &created->vnode;
+    if (result == 0) *out = &created->vnode;
     return result;
 }
 
@@ -950,7 +958,7 @@ static int fat_sync(vnode_t *vn) {
 }
 
 static vnode_ops_t fat_ops = {
-    .open = fat_open, .close = fat_close, .read = fat_read, .write = fat_write, .lookup = fat_lookup,
+    .release = fat_release, .read = fat_read, .write = fat_write, .lookup = fat_lookup,
     .readdir = fat_readdir, .create = fat_create, .unlink = fat_unlink, .rename = fat_rename, .truncate = fat_truncate,
     .sync = fat_sync, .read_page = page_cache_read_page,
 };
@@ -1040,7 +1048,7 @@ vnode_t *fat_mount(block_device_t *device) {
     filesystem->dirty_on_disk = !(volume_state & (filesystem->is_fat32 ? FAT32_CLEAN_BIT : FAT16_CLEAN_BIT));
     *root = (fat_node_t){0};
     root->vnode = (vnode_t){ .type = VFS_TYPE_DIR, .permissions = 0755, .link_count = 1, .inode_number = 1,
-                             .ops = &fat_ops, .private = root };
+                             .flags = VNODE_FLAG_CASE_INSENSITIVE, .ops = &fat_ops, .private = root };
     root->filesystem    = filesystem;
     root->first_cluster = filesystem->root_cluster;
     serial_puts(filesystem->is_fat32 ? "[FAT] FAT32 volume on " : "[FAT] FAT16 volume on ");

@@ -1,5 +1,6 @@
 #include "fd.h"
 #include "file_lock.h"
+#include "../../kernel/vfs/dentry.h"
 #include "task.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
@@ -26,7 +27,7 @@ void open_file_release(open_file_t *file) {
     if (--file->reference_count > 0) return;
     file_lock_release_description_locks(file);
     if (file->operations && file->operations->release) file->operations->release(file);
-    kfree(file->path);
+    kfree(file->anonymous_name);
     kfree(file);
 }
 
@@ -108,22 +109,51 @@ static int64_t vnode_file_ioctl(open_file_t *file, uint64_t request, uint64_t ar
     vnode_t *vn = file->vnode;
     return (vn->ops && vn->ops->ioctl) ? vn->ops->ioctl(vn, request, argument) : -ENOTTY;
 }
-static void vnode_file_release(open_file_t *file) { vfs_close(file->vnode); }
+static void vnode_file_release(open_file_t *file) {
+    vnode_t *vnode = file->vnode;
+    if (vnode->ops && vnode->ops->close) vnode->ops->close(vnode, file);
+    dentry_release(file->dentry);
+    vnode_release(vnode);
+}
 
 static const file_operations_t vnode_file_operations = {
     .read = vnode_file_read, .write = vnode_file_write, .poll = vnode_file_poll,
     .ioctl = vnode_file_ioctl, .release = vnode_file_release,
 };
 
-int open_file_from_vnode(vnode_t *vn, const char *path, uint32_t status_flags, open_file_t **out) {
-    char *path_copy = kmalloc(string_length(path) + 1);
-    open_file_t *file = open_file_create(&vnode_file_operations, status_flags, vn->type);
-    if (!path_copy || !file) { kfree(path_copy); kfree(file); return -ENOMEM; }
-    string_copy(path_copy, path, string_length(path) + 1);
-    vfs_retain(vn);
-    file->vnode = vn;
-    file->path  = path_copy;
+static int open_file_attach(vnode_t *vnode, dentry_t *dentry, char *anonymous_name, uint32_t status_flags,
+                            open_file_t **out) {
+    open_file_t *file = open_file_create(&vnode_file_operations, status_flags, vnode->type);
+    if (!file) { kfree(anonymous_name); return -ENOMEM; }
+    file->anonymous_name = anonymous_name;
+    if (vnode->ops && vnode->ops->open) {
+        int result = vnode->ops->open(vnode, file);
+        if (result < 0) { kfree(anonymous_name); kfree(file); return result; }
+    }
+    vnode_retain(vnode);
+    if (dentry) dentry_retain(dentry);
+    file->vnode  = vnode;
+    file->dentry = dentry;
     *out = file;
+    return 0;
+}
+
+int open_file_from_dentry(dentry_t *dentry, uint32_t status_flags, open_file_t **out) {
+    return open_file_attach(dentry->vnode, dentry, NULL, status_flags, out);
+}
+
+int open_file_from_vnode(vnode_t *vnode, const char *name, uint32_t status_flags, open_file_t **out) {
+    char *copy = kmalloc(string_length(name) + 1);
+    if (!copy) return -ENOMEM;
+    string_copy(copy, name, string_length(name) + 1);
+    return open_file_attach(vnode, NULL, copy, status_flags, out);
+}
+
+int open_file_path(const open_file_t *file, char *buffer, uint64_t size) {
+    if (file->dentry) return dentry_path(file->dentry, buffer, size);
+    if (!file->anonymous_name) return -ENOENT;
+    if (string_length(file->anonymous_name) + 1 > size) return -ENAMETOOLONG;
+    string_copy(buffer, file->anonymous_name, size);
     return 0;
 }
 
@@ -203,6 +233,12 @@ int fd_install_at(fd_table_t *table, int fd, open_file_t *file, int close_on_exe
 open_file_t *fd_get(fd_table_t *table, int fd) {
     if (!table || fd < 0 || fd >= FD_MAX) return NULL;
     return table->files[fd];
+}
+
+open_file_t *fd_get_reference(fd_table_t *table, int fd) {
+    open_file_t *file = fd_get(table, fd);
+    if (file) open_file_retain(file);
+    return file;
 }
 
 int fd_close(fd_table_t *table, int fd) {

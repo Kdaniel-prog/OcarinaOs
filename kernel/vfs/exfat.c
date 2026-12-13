@@ -197,11 +197,10 @@ typedef struct exfat_node {
     int                 no_fat_chain;
     uint64_t            valid_data_length;
     uint16_t            attributes;
-    struct exfat_node  *parent;                  /* directory holding the entry set, NULL for the root */
+    struct exfat_node  *parent;                  /* directory holding the entry set (referenced), NULL for the root */
     uint64_t            entry_offset;            /* byte offset of the File entry in the parent */
     uint32_t            entry_count;
-    uint32_t            open_count;
-    int                 unlinked;                /* entry set deleted; clusters stay until the last close */
+    int                 unlinked;                /* entry set deleted; clusters stay until the last reference goes */
     struct exfat_node  *cache_next;
 } exfat_node_t;
 
@@ -937,7 +936,12 @@ static uint64_t node_inode_number(const exfat_node_t *directory, uint64_t entry_
     return (uint64_t)directory->first_cluster << INODE_CLUSTER_SHIFT | (entry_offset / ENTRY_SIZE + FIRST_ENTRY_INODE);
 }
 
+/* A moved node's old directory is still held by the rename caller, so dropping it here never frees it. */
 static void node_place(exfat_node_t *node, exfat_node_t *directory, const entry_set_t *set) {
+    if (node->parent != directory) {
+        vnode_retain(&directory->vnode);
+        if (node->parent) vnode_release(&node->parent->vnode);
+    }
     node->parent = directory;
     node->entry_offset = set->offset;
     node->entry_count = set->entry_count;
@@ -974,6 +978,7 @@ static exfat_node_t *node_for_set(exfat_node_t *directory, const entry_set_t *se
         .size              = data_length,
         .modification_time = epoch_from_timestamp(read32(file_entry, FILE_MODIFIED_TIMESTAMP), file_entry[FILE_MODIFIED_10MS],
                                                   file_entry[FILE_MODIFIED_UTC_OFFSET]),
+        .flags             = is_directory ? VNODE_FLAG_CASE_INSENSITIVE : 0,
         .ops               = &exfat_ops,
         .private           = node,
         .mount             = directory->vnode.mount,
@@ -1043,35 +1048,30 @@ static int64_t directory_find_free(exfat_node_t *directory, uint32_t entry_count
     }
 }
 
-/* Gives the clusters of an unlinked node back and frees it; called when its last opener is gone. */
-static int node_release(exfat_node_t *node) {
+/* Drops an unreferenced node from memory, and the clusters of an unlinked one; *parent is the caller's to release. */
+static int node_evict(exfat_node_t *node, exfat_node_t **parent) {
     page_cache_invalidate(&node->vnode, 0, node->vnode.size);
-    int result = node_free_from(node, 0);
+    int result = node->unlinked ? node_free_from(node, 0) : 0;
+    if (!node->unlinked) node_cache_remove(node);
+    *parent = node->parent;
     kfree(node);
     return result;
 }
 
 /* ── Vnode operations (each takes the per-volume lock) ───────────────── */
 
-static int exfat_open(vnode_t *vn, int flags) {
-    (void)flags;
-    exfat_node_t *node = vn->private;
-    sleep_lock_acquire(&node->filesystem->lock);
-    node->open_count++;
-    sleep_lock_release(&node->filesystem->lock);
-    return 0;
-}
-
-static void exfat_close(vnode_t *vn) {
-    exfat_node_t *node = vn->private;
+static void exfat_release(vnode_t *vn) {
+    exfat_node_t *node = vn->private, *parent = NULL;
     exfat_filesystem_t *filesystem = node->filesystem;
     sleep_lock_acquire(&filesystem->lock);
-    if (node->open_count) node->open_count--;
-    if (!node->open_count && node->unlinked && change_begin(filesystem) == 0) {
-        node_release(node);
-        metadata_flush(filesystem);
+    if (vnode_release_finish(vn)) {
+        int freeing = node->unlinked && change_begin(filesystem) == 0;   /* a volume gone read-only keeps the clusters */
+        node->unlinked = freeing;
+        node_evict(node, &parent);
+        if (freeing) metadata_flush(filesystem);
     }
     sleep_lock_release(&filesystem->lock);
+    if (parent) vnode_release(&parent->vnode);
 }
 
 static int64_t exfat_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
@@ -1161,6 +1161,7 @@ static int lookup_locked(exfat_node_t *directory, const char *name, vnode_t **ou
     if (result == 0) {
         exfat_node_t *child = node_for_set(directory, set, &result);
         if (child) {
+            vnode_retain(&child->vnode);
             *out = &child->vnode;
             result = 0;
         }
@@ -1227,7 +1228,8 @@ static int create_locked(exfat_node_t *directory, const char *name, uint32_t typ
     if ((result = entry_set_write(directory, set, 1)) < 0) { node_free_from(&created, 0); metadata_flush(filesystem); return result; }
     exfat_node_t *node = node_for_set(directory, set, &result);
     if (!node) return result;
-    if (out) *out = &node->vnode;
+    vnode_retain(&node->vnode);
+    *out = &node->vnode;
     return 0;
 }
 
@@ -1245,12 +1247,16 @@ static int exfat_create(vnode_t *dir, const char *name, uint32_t mode, vnode_t *
     return result;
 }
 
-/* Detaches a node whose entry set is gone; its clusters are freed now or at its last close. */
+/* Detaches a node whose entry set is gone; its clusters are freed now or with its last reference. */
 static int node_unlink(exfat_node_t *node) {
     node_cache_remove(node);
     node->unlinked = 1;
     node->vnode.link_count = 0;
-    return node->open_count ? 0 : node_release(node);
+    if (vnode_in_use(&node->vnode)) return 0;
+    exfat_node_t *parent;
+    int result = node_evict(node, &parent);
+    vnode_release(&parent->vnode);
+    return result;
 }
 
 static int unlink_locked(exfat_node_t *directory, const char *name, int remove_directory, entry_set_t *set) {
@@ -1386,7 +1392,7 @@ static int exfat_sync(vnode_t *vn) {
 }
 
 static vnode_ops_t exfat_ops = {
-    .open = exfat_open, .close = exfat_close, .read = exfat_read, .write = exfat_write, .lookup = exfat_lookup,
+    .release = exfat_release, .read = exfat_read, .write = exfat_write, .lookup = exfat_lookup,
     .readdir = exfat_readdir, .create = exfat_create, .unlink = exfat_unlink, .rename = exfat_rename,
     .truncate = exfat_truncate, .sync = exfat_sync, .read_page = page_cache_read_page,
 };
@@ -1596,7 +1602,7 @@ vnode_t *exfat_mount(block_device_t *device) {
     filesystem->data_sector = kmalloc(filesystem->sector_size);
     filesystem->directory_sector = kmalloc(filesystem->sector_size);
     root->vnode = (vnode_t){ .type = VFS_TYPE_DIR, .permissions = 0755, .link_count = 1, .inode_number = ROOT_INODE,
-                             .ops = &exfat_ops, .private = root };
+                             .flags = VNODE_FLAG_CASE_INSENSITIVE, .ops = &exfat_ops, .private = root };
     root->filesystem = filesystem;
     root->first_cluster = root_cluster;
     uint8_t bitmap_entry[ENTRY_SIZE], upcase_entry[ENTRY_SIZE];
