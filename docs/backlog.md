@@ -153,6 +153,16 @@ Plan: [architecture.md](architecture.md#kernel-and-distributions-owner-2026-12-1
 | GPU-4 | NVIDIA open kernel modules | Build `open-gpu-kernel-modules` against the shim (`nvidia`, `nvidia-modeset`, `nvidia-drm`, `nvidia-uvm`); NVIDIA userspace or Mesa NVK | vkcube; CUDA sample for the Server edition | Hardware log check | GPU-1 | XL |
 | GPU-5 | Software rendering fallback | Mesa llvmpipe and lavapipe in the image; the desktop picks them when no GPU driver binds | Desktop and a DXVK triangle run with no GPU driver | Smoke boot with `-vga std` | H6 | S |
 
+## Publication and press (owner, 2026-12-13)
+The repository (GitHub, private today) goes public under GPL-2.0-only. Business revenue comes from services, not closed
+code (ENT-10): signed builds and LTS updates, the management server, support, and the OcarinaOs trademark.
+
+| ID | Feature | Implementation requirements | Acceptance criteria | Automated tests | Depends on | Size |
+|----|---------|-----------------------------|---------------------|-----------------|------------|------|
+| PUB-1 | Clean public history | Publish as a fresh, squashed history (no private e-mail, no old secrets or large binaries in old commits); before that, scan the tree for secrets (gitleaks), large files and local settings; CREDITS.md and every licence file checked; trademark search for the name | Public repository with one clean initial commit; the scan reports nothing | gitleaks in CI | REV freeze over, all branches merged | S |
+| PUB-2 | Nobody adds code without review | Branch protection on `main`: pull requests only, at least one approving review from the owner (CODEOWNERS), `make test` and `make analyze` in GitHub Actions (KVM runners) must pass, no force-push; DCO sign-off (or a CLA if dual licensing is wanted, owner decides); CONTRIBUTING.md with the code rules | A direct push and an unreviewed PR are both rejected | CI on every PR | PUB-1 | S |
+| PUB-3 | Press launch | Launch when there is a story: the desktop on our own kernel running a Windows game on a real PC. Press kit: website, 2-minute demo video, screenshots of the mockup-faithful desktop, a one-page fact sheet (own kernel, Windows + Linux games, privacy alerts, elder-friendly, free for personal use, cheap Business edition, made in Hungary). Targets: Phoronix, LWN, The Register, Ars Technica, OSnews, Hacker News; Hungarian: HWSW, Prohardver, Telex | Articles published; the download and the issue tracker handle the traffic | — | PUB-2, U4 demo on real hardware (GPU-2) | M |
+
 ## Business use and NIS2 (owner, 2026-12-12; roadmap U9)
 An operating system cannot be "NIS2 compliant" by itself: NIS2 binds the organisation. OcarinaOs must give a company
 the technical controls that the Article 21(2) measures and Implementing Regulation (EU) 2024/2690 ask for (access
