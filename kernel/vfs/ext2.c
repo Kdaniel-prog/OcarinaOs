@@ -7,6 +7,8 @@
 #include "core/kernel_services.h"
 #include "linux/task.h"
 #include "mm/heap.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
 #include "node_hash.h"
 #include "page_cache.h"
 #include "platform/serial.h"
@@ -32,9 +34,11 @@
 #define DEFAULT_EXTRA_INODE_SIZE     32
 #define LINK_COUNT_MAXIMUM           65000
 #define DIRECTORY_DEPTH_LIMIT        4096
-#define TRANSACTION_TARGET_BYTES     (1024 * 1024)  /* a transaction this large commits when its operation ends */
-#define TRANSACTION_HARD_FACTOR      4          /* one operation may grow it to this many times the target */
-#define METADATA_CACHE_BYTES         (2 * 1024 * 1024)  /* committed metadata blocks kept for reads */
+#define TRANSACTION_TARGET_BYTES     (4 * 1024 * 1024)  /* a transaction this large commits when its operation ends */
+#define TRANSACTION_HARD_FACTOR      2          /* one operation may grow it to this many times the target */
+#define METADATA_CACHE_BYTES         (8 * 1024 * 1024)  /* committed metadata blocks kept for reads, at most */
+#define METADATA_CACHE_RAM_DIVISOR   64         /* and at most this share of RAM */
+#define WRITE_BATCH_BLOCKS           16         /* contiguous blocks written in one request at commit */
 #define COMMIT_INTERVAL_TICKS        500        /* 5 s of 10 ms ticks, the jbd2 default commit interval */
 #define DATA_RUN_MAXIMUM_BLOCKS      64
 #define WRITE_PIECE_BYTES            (128 * 1024)
@@ -315,6 +319,7 @@ typedef struct ext2_filesystem {
     node_hash_t         cache;                  /* cached_block_t by block number */
     cached_block_t     *cache_newest, *cache_oldest;
     uint32_t            cache_count;
+    uint32_t            cache_capacity;         /* blocks */
     node_hash_t         transaction;            /* transaction_block_t by block number */
     transaction_block_t *transaction_blocks;
     transaction_block_t *operation_blocks;
@@ -456,7 +461,7 @@ static cached_block_t *cache_find(ext2_filesystem_t *filesystem, uint64_t block)
 /* Remembers the on-disk contents of a block; when the cache is full the oldest entry is reused. */
 static void cache_store(ext2_filesystem_t *filesystem, uint64_t block, const uint8_t *data) {
     cached_block_t *entry = cache_find(filesystem, block);
-    if (!entry && filesystem->cache_count >= METADATA_CACHE_BYTES / filesystem->block_size) {
+    if (!entry && filesystem->cache_count >= filesystem->cache_capacity) {
         entry = filesystem->cache_oldest;
         cache_unlink(filesystem, entry);
         node_hash_remove(&filesystem->cache, &entry->hash_link);
@@ -3155,9 +3160,33 @@ static uint32_t journal_blocks_needed(const ext2_filesystem_t *filesystem, uint3
     return count + (count + tags - 1) / tags + 1;
 }
 
+/* Blocks staged for one write request while their numbers stay contiguous. */
+typedef struct write_batch {
+    uint8_t *buffer;          /* WRITE_BATCH_BLOCKS blocks */
+    uint64_t first;
+    uint32_t count;
+} write_batch_t;
+
+static int write_batch_flush(ext2_filesystem_t *filesystem, write_batch_t *batch) {
+    int result = batch->count ? device_write_blocks(filesystem, batch->first, batch->count, batch->buffer) : 0;
+    batch->count = 0;
+    return result;
+}
+
+/* The staging slot for block physical; the batch is written first when physical does not continue it or it is full. */
+static int write_batch_slot(ext2_filesystem_t *filesystem, write_batch_t *batch, uint64_t physical, uint8_t **slot) {
+    if (batch->count && (physical != batch->first + batch->count || batch->count == WRITE_BATCH_BLOCKS)) {
+        int result = write_batch_flush(filesystem, batch);
+        if (result < 0) return result;
+    }
+    if (!batch->count) batch->first = physical;
+    *slot = batch->buffer + (uint64_t)batch->count++ * filesystem->block_size;
+    return 0;
+}
+
 typedef struct journal_writer {
     uint8_t             *descriptor;
-    uint8_t             *copy;
+    write_batch_t        batch;
     transaction_block_t *entry;          /* next block to log */
     uint32_t             sequence;
     uint32_t             position;       /* next free journal block */
@@ -3174,17 +3203,20 @@ static int journal_log_descriptor(ext2_filesystem_t *filesystem, journal_writer_
         transaction_block_t *entry = writer->entry;
         writer->entry = entry->next;
         uint32_t flags = (index ? JOURNAL_TAG_SAME_UUID : 0) | (index + 1 == count ? JOURNAL_TAG_LAST : 0);
-        memory_copy(writer->copy, entry->data, block_size);
-        if (big_endian_read32(writer->copy, 0) == JOURNAL_MAGIC) { big_endian_write32(writer->copy, 0, 0); flags |= JOURNAL_TAG_ESCAPE; }
+        uint64_t physical = journal_physical(filesystem, writer->position++);
+        uint8_t *copy = NULL;
+        if (!physical) return filesystem_corrupt(filesystem, "journal block outside the journal");
+        int result = write_batch_slot(filesystem, &writer->batch, physical, &copy);
+        if (result < 0) return result;
+        memory_copy(copy, entry->data, block_size);
+        if (big_endian_read32(copy, 0) == JOURNAL_MAGIC) { big_endian_write32(copy, 0, 0); flags |= JOURNAL_TAG_ESCAPE; }
         journal_tag_write(filesystem, writer->descriptor + offset, entry->hash_link.key, flags,
-                          journal_block_checksum(filesystem, writer->sequence, writer->copy));
+                          journal_block_checksum(filesystem, writer->sequence, copy));
         offset += filesystem->journal_tag_size;
         if (!index) {
             memory_copy(writer->descriptor + offset, filesystem->journal_superblock + JOURNAL_UUID, UUID_SIZE);
             offset += UUID_SIZE;
         }
-        int result = journal_block_transfer(filesystem, writer->position++, writer->copy, 1);
-        if (result < 0) return result;
     }
     journal_block_seal(filesystem, writer->descriptor, block_size - JOURNAL_TAIL_SIZE);
     return journal_block_transfer(filesystem, descriptor_position, writer->descriptor, 1);
@@ -3201,23 +3233,23 @@ static int journal_write_commit_block(ext2_filesystem_t *filesystem, journal_wri
 }
 
 /* Ordered mode: data is already on disk; log the metadata after the previous transaction, flush, commit, flush. */
-static int journal_commit(ext2_filesystem_t *filesystem, uint32_t count) {
+static int journal_commit(ext2_filesystem_t *filesystem, uint32_t count, uint8_t *staging) {
     int result = filesystem->recover_flag_set ? 0 : superblock_write_recover_flag(filesystem, 1);
     if (result == 0 && !filesystem->journal_in_use) {
         result = journal_superblock_write(filesystem, filesystem->journal_first, filesystem->journal_sequence);
         filesystem->journal_in_use = result == 0;
     }
     if (result < 0) return result;
-    journal_writer_t writer = { kmalloc(filesystem->block_size), kmalloc(filesystem->block_size), filesystem->transaction_blocks,
+    journal_writer_t writer = { kmalloc(filesystem->block_size), { staging, 0, 0 }, filesystem->transaction_blocks,
                                 filesystem->journal_sequence, filesystem->journal_head };
-    if (!writer.descriptor || !writer.copy) result = VFS_ERROR_NO_MEMORY;
+    if (!writer.descriptor) result = VFS_ERROR_NO_MEMORY;
     for (uint32_t logged = 0; logged < count && result == 0; logged += filesystem->journal_tags_per_descriptor)
         result = journal_log_descriptor(filesystem, &writer, count - logged);
+    if (result == 0) result = write_batch_flush(filesystem, &writer.batch);
     if (result == 0 && block_flush(filesystem->device) < 0) result = VFS_ERROR_IO;
     if (result == 0) result = journal_write_commit_block(filesystem, &writer);
     if (result == 0 && block_flush(filesystem->device) < 0) result = VFS_ERROR_IO;
     kfree(writer.descriptor);
-    kfree(writer.copy);
     if (result == 0) {
         filesystem->journal_sequence++;
         filesystem->journal_head = writer.position;
@@ -3240,18 +3272,44 @@ static int journal_must_empty(const ext2_filesystem_t *filesystem) {
            filesystem->journal_length - filesystem->journal_head < journal_blocks_needed(filesystem, filesystem->transaction_limit);
 }
 
+/* Merge sort by block number, so neighbouring blocks go to the journal and home in shared requests. */
+static transaction_block_t *transaction_sort(transaction_block_t *list) {
+    if (!list || !list->next) return list;
+    transaction_block_t *slow = list, *fast = list->next;
+    while (fast && fast->next) { slow = slow->next; fast = fast->next->next; }
+    transaction_block_t *second = transaction_sort(slow->next), *head = NULL, **tail = &head;
+    slow->next = NULL;
+    for (transaction_block_t *first = transaction_sort(list); first || second; tail = &(*tail)->next) {
+        if (!second || (first && first->hash_link.key < second->hash_link.key)) { *tail = first; first = first->next; }
+        else { *tail = second; second = second->next; }
+    }
+    return head;
+}
+
+static int transaction_write_home(ext2_filesystem_t *filesystem, uint8_t *staging) {
+    write_batch_t batch = { staging, 0, 0 };
+    int result = 0;
+    for (transaction_block_t *entry = filesystem->transaction_blocks; entry && result == 0; entry = entry->next) {
+        if (entry->absent) continue;
+        uint8_t *slot = NULL;
+        if ((result = write_batch_slot(filesystem, &batch, entry->hash_link.key, &slot)) < 0) break;
+        memory_copy(slot, entry->data, filesystem->block_size);
+        cache_store(filesystem, entry->hash_link.key, entry->data);
+        descriptors_committed(filesystem, entry);
+    }
+    return result == 0 ? write_batch_flush(filesystem, &batch) : result;
+}
+
 static int transaction_commit(ext2_filesystem_t *filesystem) {
     uint32_t count = 0;
     for (transaction_block_t *entry = filesystem->transaction_blocks; entry; entry = entry->next) count += !entry->absent;
     if (!count) { transaction_discard(filesystem); return 0; }
     if (filesystem->corrupt) { transaction_discard(filesystem); return VFS_ERROR_IO; }
-    int result = filesystem->journal ? journal_commit(filesystem, count) : 0;
-    for (transaction_block_t *entry = filesystem->transaction_blocks; entry && result == 0; entry = entry->next) {
-        if (entry->absent) continue;
-        result = device_write_blocks(filesystem, entry->hash_link.key, 1, entry->data);
-        if (result == 0) cache_store(filesystem, entry->hash_link.key, entry->data);
-        descriptors_committed(filesystem, entry);
-    }
+    uint8_t *staging = kmalloc((uint64_t)WRITE_BATCH_BLOCKS * filesystem->block_size);
+    filesystem->transaction_blocks = transaction_sort(filesystem->transaction_blocks);
+    int result = !staging ? VFS_ERROR_NO_MEMORY : filesystem->journal ? journal_commit(filesystem, count, staging) : 0;
+    if (result == 0) result = transaction_write_home(filesystem, staging);
+    kfree(staging);
     if (result == 0 && filesystem->journal && journal_must_empty(filesystem)) result = journal_empty(filesystem);
     transaction_discard(filesystem);
     filesystem->commits++;
@@ -3859,6 +3917,8 @@ static void filesystem_read_geometry(ext2_filesystem_t *filesystem, const uint8_
     filesystem->extra_inode_size  = extra;
     filesystem->next_generation   = (uint32_t)linux_realtime_seconds();
     filesystem->transaction_target = TRANSACTION_TARGET_BYTES / block_size;
+    uint64_t cache_bytes = (uint64_t)pmm_total_pages() * VMM_PAGE_SIZE / METADATA_CACHE_RAM_DIVISOR;
+    filesystem->cache_capacity = (uint32_t)((cache_bytes < METADATA_CACHE_BYTES ? cache_bytes : METADATA_CACHE_BYTES) / block_size);
     filesystem->transaction_limit = filesystem->transaction_target * TRANSACTION_HARD_FACTOR;
     filesystem_read_layout(filesystem, superblock);
 }

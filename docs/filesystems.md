@@ -180,13 +180,14 @@ Layouts follow the kernel's "ext4 Data Structures and Algorithms" documentation 
 - **Journal (ordered mode, group commit):** operations run one at a time under the per-volume sleep lock and join the
   running transaction: changed metadata blocks are kept in memory in a hash table by block number. File data goes to
   its home blocks before the metadata that points at it is committed. A transaction commits (descriptor blocks with
-  the escaped block copies, flush, commit block, flush, then the home locations) when it reaches 1 MiB of metadata,
+  the escaped block copies, flush, commit block, flush, then the home locations, sorted by block number so up to 16
+  neighbouring blocks share one request) when it reaches 4 MiB of metadata,
   when an operation freed blocks (they must not be reused for data before the free is durable), on `fsync`/`sync`,
   or when the commit thread's 5 s timer runs out (jbd2's `kjournald2`; the thread sleeps on a wait queue while no
   volume has a pending transaction). Committed transactions stay in the journal until blocks are freed, the journal
   is nearly full, or sync runs; then the journal is marked empty after a flush (emptying replaces revoke records).
-  `/proc/fs/jbd2/<device>-<journal inode>/info` counts the commits. Committed metadata blocks stay in a 2 MiB LRU
-  cache (hash by block number) for later reads; freed blocks leave it, and it is emptied after a journal replay. The first change an operation makes to a block
+  `/proc/fs/jbd2/<device>-<journal inode>/info` counts the commits. Committed metadata blocks stay in an LRU cache
+  (hash by block number, at most 8 MiB and 1/64 of RAM per volume, filled only by use) for later reads; freed blocks leave it, and it is emptied after a journal replay. The first change an operation makes to a block
   saves its old contents, so an operation that fails is undone alone (its blocks get their old contents back, blocks
   it added are dropped) and every inode it touched is reloaded from disk; earlier operations stay in the transaction.
 - **Truncate and delete:** blocks are freed from the end of the file in batches that fit one transaction; the inode is
