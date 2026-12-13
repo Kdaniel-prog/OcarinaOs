@@ -1,12 +1,15 @@
 /* kernel/core/panic.c — kernel panics and fatal user faults (see docs/logging.md). */
 #include "panic.h"
 #include "kernel_symbols.h"
+#include "boot_parameters.h"
 #include "lib/format.h"
 #include "cpu/local_apic.h"
 #include "cpu/msr.h"
 #include "cpu/per_cpu.h"
 #include "display/fb.h"
+#include "platform/acpi.h"
 #include "platform/serial.h"
+#include "platform/system_timer.h"
 #include "sched/process.h"
 #include <stdarg.h>
 
@@ -20,6 +23,7 @@
 #define EXCEPTION_PAGE_FAULT     14
 #define KERNEL_SPACE_START       0xFFFF800000000000ULL
 #define NULL_PAGE_END            4096
+#define NANOSECONDS_PER_SECOND   1000000000ULL
 
 static volatile uint32_t panic_cpu = PANIC_NO_CPU;
 static char panic_line[PANIC_LINE_SIZE];   /* only the panicking CPU writes it */
@@ -171,9 +175,22 @@ static void panic_begin(const char *reason) {
     panic_print_task();
 }
 
+/* panic=N: interrupts stay off after a panic, so the wait polls the clock (see docs/boot.md). */
+static void panic_reboot_if_requested(void) {
+    int64_t seconds = boot_parameters.panic_reboot_seconds;
+    if (seconds == 0) return;
+    if (seconds > 0 && system_timer_ready()) {
+        panic_print("Rebooting in %ld seconds..\n", seconds);
+        uint64_t deadline = system_timer_nanoseconds() + (uint64_t)seconds * NANOSECONDS_PER_SECOND;
+        while (system_timer_nanoseconds() < deadline) __asm__ volatile("pause");
+    }
+    acpi_reset();
+}
+
 static void panic_end(const char *reason) __attribute__((noreturn));
 static void panic_end(const char *reason) {
     panic_print("---[ end Kernel panic - not syncing: %s ]---\n", reason);
+    panic_reboot_if_requested();
     panic_stop_this_cpu();
 }
 

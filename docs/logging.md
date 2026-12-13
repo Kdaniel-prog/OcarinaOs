@@ -76,4 +76,4 @@ kernel mode, which must end in a panic with a call trace. Step 15 of `make test`
 ## Limits
 - With virtio-gpu (UEFI test boots) the panic text goes to the firmware framebuffer, which is no longer scanned out,
   so only serial shows it there. A polled virtio-gpu flush for the panic path is still missing.
-- No reboot after a panic and no persistent crash log yet (BOOT-2 `panic=`, REL-5).
+- `panic=N` reboots after a panic ([boot.md](boot.md)); there is no persistent crash log yet (REL-5).

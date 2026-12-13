@@ -8,3 +8,4 @@ extern struct limine_framebuffer_request      limine_fb_request;
 extern struct limine_efi_system_table_request limine_efi_st_request;
 extern struct limine_rsdp_request             limine_rsdp_request;
 extern struct limine_smp_request              limine_smp_request;
+extern struct limine_kernel_file_request      limine_kernel_file_request;   /* its cmdline is the kernel command line */

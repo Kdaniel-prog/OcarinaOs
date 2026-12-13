@@ -1,27 +1,18 @@
 /*
  * kernel/boot/boot_flow.c — OcarinaOs boot splash
  *
- * Rich animated splash: logo + gradient progress bar + title text + BIOS
- * countdown.  All drawing uses hal/display only — no kernel-space GUI.
- * Ends by handing off to the userspace compositor.
+ * Splash: logo + gradient progress bar + title text while kmain initializes.
+ * All drawing uses hal/display only; the userspace compositor takes over.
  */
 
 #include "boot_flow.h"
 #include "display/fb.h"
 #include "display/gfx.h"
 #include "display/font_atlas.h"
-#include "platform/serial.h"
-#include "input/kbd.h"
-#include "platform/firmware.h"
 #include "assets/images/logo_data.h"
 #include "assets/images/title_text.h"
-#include "sched/sched.h"
-#include "platform/system_timer.h"
 #include <stdint.h>
 
-
-static void (*g_post_splash_cb)(void) = (void*)0;
-void boot_flow_set_post_splash(void (*cb)(void)) { g_post_splash_cb = cb; }
 
 /* ── Palette (0xRRGGBB — alpha byte unused by gfx_fill_rect on FB path) ── */
 #define COL_BG          0x000000
@@ -31,17 +22,6 @@ void boot_flow_set_post_splash(void (*cb)(void)) { g_post_splash_cb = cb; }
 #define COL_BAR_HI      0x48BDE5
 #define COL_BAR_SHINE   0x9EEEFF
 #define COL_STEP_PEND   0x1A3A55
-#define COL_HINT        0x141E28
-#define COL_ACCENT      0x48BDE5
-#define COL_MODAL_BG    0x0A0A0A
-#define COL_MODAL_BRD   0x202020
-
-/* ── I/O helpers (keyboard poll) ────────────────────────────────────────── */
-static inline uint8_t pf_inb(uint16_t p) {
-    uint8_t v; __asm__ volatile("inb %1,%0" : "=a"(v) : "Nd"(p)); return v;
-}
-
-static int slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
 
 /* ── Colour lerp ─────────────────────────────────────────────────────────── */
 static uint32_t lerp_col(uint32_t a, uint32_t b, int t, int max) {
@@ -160,16 +140,16 @@ static void update_splash(int pct, const char *label) {
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
- * Static splash frame (logo + bar layout + title text + hint)
+ * Static splash frame (logo + bar layout + title text)
  * ════════════════════════════════════════════════════════════════════════════ */
 static void draw_splash_static(void) {
     g_sw=(int)fb_get_width();
     g_sh=(int)fb_get_height();
     gfx_fill_rect(0, 0, g_sw, g_sh, COL_BG);
 
-    int cx=g_sw/2;
+    int center_x=g_sw/2;
 
-    draw_logo(cx, g_sh*25/100);
+    draw_logo(center_x, g_sh*25/100);
 
     g_bar_w=360; g_bar_h=6;
     g_bar_x=(g_sw-g_bar_w)/2;
@@ -178,11 +158,7 @@ static void draw_splash_static(void) {
     g_step_y=g_bar_y+g_bar_h+10;
 
     draw_progress_bar(0);
-    draw_image_argb(cx, g_sh*87/100, title_text_pixels, title_text_w, title_text_h);
-
-    const char *hint="Press F2 or DEL to enter BIOS setup";
-    int hw=slen(hint)*9;
-    draw_str(cx-hw/2, g_sh-22, hint, COL_HINT, 14);
+    draw_image_argb(center_x, g_sh*87/100, title_text_pixels, title_text_w, title_text_h);
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
@@ -200,94 +176,4 @@ void boot_splash_init(void) {
  * Safe to call from the main kernel thread — no sched_yield inside. */
 void boot_splash_step(int pct, const char *label) {
     update_splash(pct, label);
-}
-
-/* ════════════════════════════════════════════════════════════════════════════
- * BIOS countdown modal — 5 s real-time, F2/DEL → firmware setup
- * ════════════════════════════════════════════════════════════════════════════ */
-static int itodec(int v, char *buf) {
-    if (!v) { buf[0]='0'; buf[1]='\0'; return 1; }
-    int i=0; char tmp[12];
-    while (v>0) { tmp[i++]='0'+v%10; v/=10; }
-    for (int j=0;j<i;j++) buf[j]=tmp[i-1-j];
-    buf[i]='\0'; return i;
-}
-
-static void bios_wait_countdown(int secs) {
-    gfx_cursor_hide();
-
-    gfx_fill_rect(0, 0, g_sw, g_sh, COL_BG);
-    draw_logo(g_sw/2, g_sh*25/100);
-    draw_image_argb(g_sw/2, g_sh*87/100, title_text_pixels, title_text_w, title_text_h);
-
-    int cx=g_sw/2;
-    int cw=380, ch=90;
-    int card_x=cx-cw/2, card_y=g_sh*58/100-ch/2;
-
-    gfx_fill_rect_rounded(card_x, card_y, cw, ch, 10, COL_MODAL_BG);
-    gfx_draw_rect_rounded(card_x, card_y, cw, ch, 10, COL_MODAL_BRD);
-
-    const char *hdr="Press F2 or DEL to enter BIOS setup";
-    int hw=slen(hdr)*9;
-    draw_str(cx-hw/2, card_y+18, hdr, COL_ACCENT, 14);
-
-    __asm__ volatile("sti");
-
-    uint64_t start=tick_count;
-    uint64_t total_t=(uint64_t)secs*100;
-    int last_sec=-1;
-
-    while (1) {
-        uint64_t el=tick_count-start;
-        if (el>=total_t) break;
-
-        int rem=secs-(int)(el/100);
-        if (rem<0) rem=0;
-
-        if (rem!=last_sec) {
-            last_sec=rem;
-            char sub[48]; int si=0;
-            const char *s1="Continuing in ";
-            for (int k=0;s1[k];k++) sub[si++]=s1[k];
-            char nb[4]; itodec(rem,nb); for(int k=0;nb[k];k++) sub[si++]=nb[k];
-            const char *s2=(rem==1)?" second...":" seconds...";
-            for (int k=0;s2[k];k++) sub[si++]=s2[k];
-            sub[si]='\0';
-
-            int sub_y=card_y+54;
-            gfx_fill_rect(card_x+10, sub_y, cw-20, 18, COL_MODAL_BG);
-            int sw2=slen(sub)*9;
-            draw_str(cx-sw2/2, sub_y, sub, 0xC0D0E0, 14);
-        }
-
-        if (pf_inb(0x64)&0x01) {
-            uint8_t sc=pf_inb(0x60);
-            if (sc==0x3C||sc==0x53) firmware_enter_setup();
-        }
-        sched_block_current(system_timer_nanoseconds() + SYSTEM_TIMER_NANOSECONDS_PER_TICK);
-    }
-
-    gfx_cursor_show();
-}
-
-/* ════════════════════════════════════════════════════════════════════════════
- * boot_flow_run — entry point called from kmain
- * ════════════════════════════════════════════════════════════════════════════ */
-void boot_flow_run(void) {
-    kbd_f2_callback = firmware_enter_setup;
-
-    /* Splash was already drawn by boot_splash_init() + boot_splash_step()
-     * in kmain while each subsystem was initialised.  Just wait for the
-     * first PIT tick (safety) then show the BIOS countdown. */
-    __asm__ volatile("sti");
-    while (tick_count == 0) __asm__ volatile("sti; hlt");
-
-    /* 5-second BIOS countdown: F2/DEL → firmware setup, else continue */
-    bios_wait_countdown(5);
-
-    kbd_f2_callback = (void*)0;
-
-    serial_puts("[boot] Splash done. Launching compositor and setup wizard.\n");
-
-    if (g_post_splash_cb) g_post_splash_cb();
 }

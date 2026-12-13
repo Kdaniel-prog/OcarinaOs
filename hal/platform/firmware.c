@@ -1,6 +1,5 @@
 #include "firmware.h"
 #include "serial.h"
-#include "display/fb.h"
 #include "limine_requests.h"
 #include "acpi.h"
 #include <stdint.h>
@@ -10,22 +9,6 @@
 typedef uint64_t EFI_STATUS;
 typedef void    *EFI_HANDLE;
 typedef uint16_t CHAR16;
-
-typedef struct {
-    uint32_t Data1;
-    uint16_t Data2;
-    uint16_t Data3;
-    uint8_t  Data4[8];
-} EFI_GUID;
-
-/* EFI calling convention = Microsoft x64 ABI (RCX/RDX/R8/R9 + shadow space) */
-typedef EFI_STATUS (__attribute__((ms_abi)) *EFI_SET_VARIABLE_FN)(
-    CHAR16         *VariableName,
-    EFI_GUID       *VendorGuid,
-    uint32_t        Attributes,
-    uint64_t        DataSize,
-    void           *Data
-);
 
 typedef void (__attribute__((ms_abi)) *EFI_RESET_SYSTEM_FN)(
     int             ResetType,    /* 0=Cold  1=Warm  2=Shutdown */
@@ -45,7 +28,7 @@ typedef struct {
     void                *ConvertPointer;         /* +64                       */
     void                *GetVariable;            /* +72                       */
     void                *GetNextVariableName;    /* +80                       */
-    EFI_SET_VARIABLE_FN  SetVariable;            /* +88                       */
+    void                *SetVariable;            /* +88                       */
     void                *GetNextHighMonoCount;   /* +96                       */
     EFI_RESET_SYSTEM_FN  ResetSystem;            /* +104                      */
 } EFI_RUNTIME_SERVICES;
@@ -65,26 +48,8 @@ typedef struct {
     EFI_RUNTIME_SERVICES*RuntimeServices;         /* +88  ← what we need      */
 } EFI_SYSTEM_TABLE;
 
-/* EFI Global Variable GUID {8BE4DF61-93CA-11D2-AA0D-00E098032B8C} */
-static EFI_GUID efi_global_var_guid = {
-    0x8BE4DF61u, 0x93CAu, 0x11D2u,
-    { 0xAAu, 0x0Du, 0x00u, 0xE0u, 0x98u, 0x03u, 0x2Bu, 0x8Cu }
-};
-
-/* L"OsIndications" in UCS-2 */
-static CHAR16 os_indications_name[] = {
-    'O','s','I','n','d','i','c','a','t','i','o','n','s', 0
-};
-
-#define EFI_RESET_COLD      0
-#define EFI_RESET_WARM      1
 #define EFI_RESET_SHUTDOWN  2
 
-#define EFI_VARIABLE_NV                          0x00000001u
-#define EFI_VARIABLE_BOOTSERVICE_ACCESS          0x00000002u
-#define EFI_VARIABLE_RUNTIME_ACCESS              0x00000004u
-
-#define EFI_OS_INDICATIONS_BOOT_TO_FW_UI         0x0000000000000004ULL
 
 /* ── Helpers ─────────────────────────────────────────────────────────────── */
 
@@ -97,32 +62,6 @@ static EFI_RUNTIME_SERVICES *get_runtime_services(void) {
 }
 
 /* ── Public API ──────────────────────────────────────────────────────────── */
-
-void firmware_enter_setup(void) {
-    EFI_RUNTIME_SERVICES *runtime_services = get_runtime_services();
-
-    if (runtime_services && runtime_services->SetVariable && runtime_services->ResetSystem) {
-        /* Ask firmware to boot to setup UI on next reset */
-        uint64_t flags = EFI_OS_INDICATIONS_BOOT_TO_FW_UI;
-        runtime_services->SetVariable(
-            os_indications_name,
-            &efi_global_var_guid,
-            EFI_VARIABLE_NV |
-            EFI_VARIABLE_BOOTSERVICE_ACCESS |
-            EFI_VARIABLE_RUNTIME_ACCESS,
-            sizeof(flags),
-            &flags
-        );
-        serial_puts("[FW] OsIndications set — rebooting to firmware setup...\n");
-        runtime_services->ResetSystem(EFI_RESET_WARM, 0, 0, (void*)0);
-    }
-
-    serial_puts("[FW] No EFI runtime, rebooting through ACPI.\n");
-    fb_set_color(FB_COL_YELLOW, FB_COL_BG);
-    fb_puts(" Rebooting (no UEFI runtime available)...\n");
-    fb_set_color(FB_COL_FG, FB_COL_BG);
-    acpi_reset();
-}
 
 void firmware_shutdown(void) {
     EFI_RUNTIME_SERVICES *runtime_services = get_runtime_services();

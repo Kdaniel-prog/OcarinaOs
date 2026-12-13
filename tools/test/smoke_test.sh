@@ -150,6 +150,14 @@ panic_checks=(
     "] sysrq_trigger_write+0x|call trace resolves function names (embedded symbol table)"
     "---[ end Kernel panic|panic report complete"
 )
+safe_mode_checks=(
+    "[BOOT] command line: nosmp nomodeset noshim|safe entry passes its command line"
+    "[SMP] disabled by command line|nosmp: application processors stay halted"
+    "[GPU] nomodeset|nomodeset: no GPU driver, firmware framebuffer"
+    "[linux] driver compatibility layer disabled by command line|noshim: Linux driver layer off"
+    "[setup] framebuffer mapped|setup wizard renders on the firmware framebuffer"
+)
+SAFE_MODE_ENTRY=2   # second entry of boot/limine.conf
 PANIC_BACKGROUND_COLOR="43 0 0"   # PANIC_BACKGROUND_COLOR in kernel/core/panic.c, as red green blue
 
 # expect_panic_screen <PPM screendump> <test name>: the top-left pixel has the panic colour and text was drawn.
@@ -257,7 +265,8 @@ venus_probe_process=$!
 
 echo "== 1. Build"
 make clean >/dev/null 2>&1
-if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_directory/build.log" 2>&1; then
+if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_directory/build.log" 2>&1 \
+    && make boot-entry-iso ENTRY=$SAFE_MODE_ENTRY OUTPUT="$work_directory/safe.iso" >>"$work_directory/build.log" 2>&1; then
     report PASS "kernel + userspace + ISO build"
 else
     report FAIL "kernel + userspace + ISO build"
@@ -346,6 +355,9 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 &
 fi
 
+write_expected_lines "$work_directory/safe.expected" "${safe_mode_checks[@]}"
+boot_until "$work_directory/safe.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/safe.expected" -- \
+    -machine q35 -smp 2 -bios "$FIRMWARE" -cdrom "$work_directory/safe.iso" -m 512M -vga virtio -nic none &
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
     -machine pc -cdrom ocarina.iso -m 512M -net nic,model=e1000 -net user &
 boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/uefi.expected" -- \
@@ -518,6 +530,10 @@ if [ "$disks_ready" -eq 1 ]; then
 else
     report FAIL "panic test disk (see tools/test/make_linux_disks.sh)"
 fi
+
+echo "== 16. Safe mode boot entry (nosmp nomodeset noshim, UEFI, 2 CPUs)"
+report_checks "$work_directory/safe.log" "${safe_mode_checks[@]}"
+expect_no_crash "$work_directory/safe.log" "no CPU exception (safe mode)"
 
 echo
 echo "Finished in $((SECONDS - started_at)) s"

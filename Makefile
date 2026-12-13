@@ -27,6 +27,7 @@ NASMFLAGS := -f elf64
 
 C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/core/panic.c \
+            kernel/core/boot_parameters.c \
             kernel/core/kernel_symbols.c \
             hal/platform/serial.c \
             hal/display/fb.c \
@@ -235,7 +236,7 @@ ALSA_TEST_OBJS := userspace/alsa_test/start.o \
                   userspace/alsa_test/alsa_test.o
 ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
 
-.PHONY: all clean iso run run-uefi run-uefi-3d userspace disk test
+.PHONY: all clean iso boot-entry-iso run run-uefi run-uefi-3d userspace disk test
 
 all: $(KERNEL) userspace
 
@@ -405,6 +406,14 @@ iso: $(KERNEL) userspace
 	cp $(LIMINE_DIR)/limine-uefi-cd.bin iso/boot/limine/
 	$(call iso_create,iso,$(ISO))
 	@echo "[ISO] $(ISO) ready."
+
+# boot-entry-iso ENTRY=<n> OUTPUT=<image>: the staged iso/ tree booting Limine entry n without a menu (run make iso first).
+boot-entry-iso:
+	rm -rf $(OUTPUT).tree
+	cp -r iso $(OUTPUT).tree
+	sed -i -e 's/^timeout:.*/timeout: 0/' -e 's/^default_entry:.*/default_entry: $(ENTRY)/' $(OUTPUT).tree/boot/limine/limine.conf
+	$(call iso_create,$(OUTPUT).tree,$(OUTPUT))
+	rm -rf $(OUTPUT).tree
 
 # ── Disk image ────────────────────────────────────────────────────────────────
 

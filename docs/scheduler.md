@@ -176,4 +176,4 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
   too; the command page has a sleep lock (`command_lock` in `hal/display/virtio_gpu.c`, innermost, taken by DRM
   ioctls and never held across another lock).
 - Serial output from several CPUs can interleave (interrupt and exception paths print without the kernel lock).
-- Kernel threads that exit (`boot_flow`) are not reaped.
+- Kernel threads that exit are not reaped.

@@ -50,3 +50,10 @@ struct limine_smp_request limine_smp_request = {
     .response = NULL,
     .flags = 0
 };
+
+__attribute__((used, section(".limine_requests")))
+struct limine_kernel_file_request limine_kernel_file_request = {
+    .id = LIMINE_KERNEL_FILE_REQUEST,
+    .revision = 0,
+    .response = NULL
+};

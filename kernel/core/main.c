@@ -38,6 +38,7 @@
 #include "../../kernel/macos/mach_syscall.h"
 #include "../../kernel/boot/boot_flow.h"
 #include "kernel_services.h"
+#include "boot_parameters.h"
 #include "panic.h"
 #include "../../kernel/wayland/wayland.h"
 #include "../../kernel/net/core/net.h"
@@ -142,8 +143,23 @@ static struct limine_file *get_module(uint64_t idx) {
 }
 
 
-/* ── Post-splash launcher (called by boot_flow after the countdown) ─────── */
-static void post_splash_launch(void) {
+/* Test programs first, then the desktop; init= replaces all of them (see docs/boot.md). */
+static void userspace_launch(void) {
+    if (boot_parameters.init_path) {
+        serial_puts("[BOOT] init: "); serial_puts(boot_parameters.init_path); serial_puts("\n");
+        linux_start(boot_parameters.init_path);
+        return;
+    }
+    struct limine_file *module;
+    linux_start("/boot/hello");
+    /* A disk can carry a boot script (used by make test, see docs/filesystems.md). */
+    vnode_t *autostart;
+    if (vfs_lookup(AUTOSTART_PATH, &autostart) == 0) linux_start(AUTOSTART_PATH);
+    if ((module = get_module(1))) windows_exec(module->address, (size_t)module->size);
+    if ((module = get_module(2))) macos_exec(module->address, (size_t)module->size);
+    /* DRM/KMS + virgl and ALSA smoke tests (see docs/drivers/graphics.md, docs/drivers/audio.md) */
+    linux_start("/boot/drm_test");
+    linux_start("/boot/alsa_test");
     serial_puts("[OcarinaOs] Starting compositor.\n");
     linux_start("/boot/compositor");
     linux_start("/boot/setup");
@@ -154,6 +170,7 @@ static void post_splash_launch(void) {
 void kmain(void) {
     serial_init();
     fb_set_silent(1);
+    boot_parameters_parse();
 
     /* ── Hardware init ──────────────────────────────────────────────── */
     if (!limine_memmap_request.response) kernel_panic("no memory map from the bootloader");
@@ -172,7 +189,8 @@ void kmain(void) {
     system_timer_initialize();
     tlb_initialize();
     sched_init();
-    smp_initialize(sched_idle);
+    if (boot_parameters.smp_disabled) serial_puts("[SMP] disabled by command line\n");
+    else smp_initialize(sched_idle);
     sched_self_test();
 
     /* ── Framebuffer — use whatever QEMU/Limine negotiated ─────────── */
@@ -188,7 +206,8 @@ void kmain(void) {
     boot_splash_step(5, "Initializing display...");
 
     pci_initialize();
-    virtio_gpu_init();   /* no-op if no virtio-gpu device */
+    if (boot_parameters.mode_setting_disabled) serial_puts("[GPU] nomodeset: no GPU driver, the firmware framebuffer stays\n");
+    else virtio_gpu_init();   /* no-op if no virtio-gpu device */
     boot_splash_step(10, "Detecting graphics adapter...");
 
     keyboard_initialize();
@@ -295,33 +314,14 @@ void kmain(void) {
     wayland_init();
     boot_splash_step(92, "Wayland compositor server...");
 
-    if (linux_compatibility_initialize) linux_compatibility_initialize();
+    if (boot_parameters.linux_drivers_disabled) serial_puts("[linux] driver compatibility layer disabled by command line\n");
+    else if (linux_compatibility_initialize) linux_compatibility_initialize();
     else serial_puts("[linux] driver compatibility layer: no Linux drivers built in\n");
 
     serial_puts("[OcarinaOs] All subsystems ready.\n");
     boot_splash_step(100, "Starting userspace...");
 
-    /* ── Launch userspace modules ───────────────────────────────────── */
-    struct limine_file *m;
-
-    /* 0: hello (Linux ELF smoke-test) */
-    linux_start("/boot/hello");
-    /* A disk can carry a boot script (used by make test, see docs/filesystems.md). */
-    vnode_t *autostart;
-    if (vfs_lookup(AUTOSTART_PATH, &autostart) == 0) linux_start(AUTOSTART_PATH);
-    /* 1: wintest.exe (Windows PE) */
-    if ((m = get_module(1))) windows_exec(m->address, (size_t)m->size);
-    /* 2: mactest (Mach-O) */
-    if ((m = get_module(2))) macos_exec(m->address, (size_t)m->size);
-    /* drm_test: DRM/KMS + virgl smoke test (see docs/drivers/graphics.md) */
-    linux_start("/boot/drm_test");
-    /* alsa_test: /dev/snd mixer, PCM playback and timer smoke test (see docs/drivers/audio.md) */
-    linux_start("/boot/alsa_test");
-    /* 3, 4: compositor and setup start after the splash; 5: terminal is started on demand. */
-    boot_flow_set_post_splash(post_splash_launch);
-
-    /* ── Boot splash thread ─────────────────────────────────────────── */
-    kernel_thread_start(boot_flow_run);
+    userspace_launch();
     kernel_services_start();
     usb_initialize();
 

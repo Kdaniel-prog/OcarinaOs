@@ -22,12 +22,6 @@ int kbd_key_held(uint8_t scancode); /* 1 if the scancode is currently pressed */
 #define KBD_SC_LEFT       0x4B   /* extended — not tracked */
 #define KBD_SC_RIGHT      0x4D   /* extended — not tracked */
 
-/* F2 → firmware setup callback.
- * Set this to firmware_enter_setup (or any function) and it fires
- * from the keyboard IRQ whenever F2 is pressed — works from boot,
- * splash screen, desktop, or shell. */
-extern void (*kbd_f2_callback)(void);
-
 /* Special key codes returned by kbd_poll / kbd_getc */
 #define KBD_KEY_F1   0xE1
 #define KBD_KEY_F2   0xE2

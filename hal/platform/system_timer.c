@@ -70,6 +70,10 @@ uint64_t system_timer_nanoseconds(void) {
     return nanoseconds_at_base + fixed_point_multiply(read_clock_counter() - counter_at_base, counter_to_nanoseconds);
 }
 
+int system_timer_ready(void) {
+    return counter_to_nanoseconds != 0;
+}
+
 int64_t system_timer_realtime_offset(void) {
     return realtime_offset;
 }
