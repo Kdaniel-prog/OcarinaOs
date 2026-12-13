@@ -32,7 +32,9 @@ static void report(struct source_location *location, const char *kind) {
     serial_puts("\n");
 }
 
+/* The compiler calls these by name; the prototype first keeps Sparse from asking for static. */
 #define UBSAN_HANDLER(name, kind) \
+    void __ubsan_handle_##name(struct ubsan_data *data); \
     void __ubsan_handle_##name(struct ubsan_data *data) { report(&data->location, kind); }
 
 UBSAN_HANDLER(add_overflow, "signed integer overflow in addition")
@@ -49,6 +51,7 @@ UBSAN_HANDLER(vla_bound_not_positive, "variable length array bound not positive"
 UBSAN_HANDLER(invalid_builtin, "builtin called with an invalid argument")
 UBSAN_HANDLER(alignment_assumption, "alignment assumption violated")
 
+void __ubsan_handle_type_mismatch_v1(struct type_mismatch_data *data, uintptr_t pointer);
 void __ubsan_handle_type_mismatch_v1(struct type_mismatch_data *data, uintptr_t pointer) {
     const char *kind = "access with the wrong size";
     if (!pointer) kind = "null pointer dereference";
@@ -56,6 +59,7 @@ void __ubsan_handle_type_mismatch_v1(struct type_mismatch_data *data, uintptr_t 
     report(&data->location, kind);
 }
 
+void __ubsan_handle_builtin_unreachable(struct ubsan_data *data);
 void __ubsan_handle_builtin_unreachable(struct ubsan_data *data) {
     report(&data->location, "unreachable code reached");
     for (;;) __asm__ volatile ("cli; hlt");
