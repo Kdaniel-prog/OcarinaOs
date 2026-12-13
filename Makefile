@@ -16,7 +16,10 @@ UBSAN_STAGE     := $(UBSAN_DIRECTORY)/stage
 UBSAN_ISO       := $(UBSAN_DIRECTORY)/ocarina-ubsan.iso
 UBSAN_FLAGS     := -fsanitize=undefined -fno-sanitize=vptr
 
-CFLAGS  := -std=c11 -O2 -Wall -Wextra \
+# Each object also writes a .d file listing the headers it includes, so editing a header rebuilds its users.
+DEPENDENCY_FLAGS := -MMD -MP
+
+CFLAGS  := -std=c11 -O2 -Wall -Wextra $(DEPENDENCY_FLAGS) \
            -DSCREEN_W=$(SCREEN_W) -DSCREEN_H=$(SCREEN_H) -DHEAP_DEBUG=$(KERNEL_DEBUG_HEAP) \
            -ffreestanding -fstack-protector-strong -mstack-protector-guard=global -ftrivial-auto-var-init=zero \
            -fno-pic -fno-pie \
@@ -131,6 +134,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/windows/nt_syscall.c \
             kernel/windows/nt_syscalls.c \
             kernel/vfs/vfs.c \
+            kernel/vfs/dentry.c \
             kernel/vfs/ramfs.c \
             kernel/vfs/devfs.c \
             kernel/vfs/procfs.c \
@@ -190,7 +194,7 @@ LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fstack-protect
                                    -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel \
            -fno-strict-aliasing -fno-common -fno-delete-null-pointer-checks -fno-strict-overflow \
-           -fno-tree-loop-distribute-patterns -D__KERNEL__ -MMD -MP
+           -fno-tree-loop-distribute-patterns -D__KERNEL__ $(DEPENDENCY_FLAGS)
 
 ifeq ($(UBSAN),1)
 C_SRCS         += kernel/lib/ubsan.c
@@ -222,7 +226,7 @@ USER_MACTEST_BIN := userspace/mactest
 
 # ── Compositor (Phase M3) ───────────────────────────────────────────────────
 # Separate CFLAGS: no kernel-mode restrictions, standard x86-64 user-space model.
-UCFLAGS := -std=c11 -O2 -Wall -Wextra \
+UCFLAGS := -std=c11 -O2 -Wall -Wextra $(DEPENDENCY_FLAGS) \
            -ffreestanding -nostdlib -fno-stack-protector \
            -fno-pic -fno-pie \
            -Iuserspace/libc -Iuserspace/compositor
@@ -258,6 +262,9 @@ DRM_TEST_ELF  := userspace/drm_test/drm_test
 ALSA_TEST_OBJS := userspace/alsa_test/start.o \
                   userspace/alsa_test/alsa_test.o
 ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
+
+USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS))
+DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
 
 .PHONY: all clean iso iso-stack-self-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
@@ -333,7 +340,7 @@ userspace/drm_test/start.o: userspace/drm_test/start.asm
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
 
-userspace/drm_test/drm_test.o: userspace/drm_test/drm_test.c kernel/drm/drm_uapi.h
+userspace/drm_test/drm_test.o: userspace/drm_test/drm_test.c
 	$(CC) $(UCFLAGS) -Ikernel/drm -c $< -o $@
 	@echo "[CC] $<"
 
@@ -345,7 +352,7 @@ userspace/alsa_test/start.o: userspace/alsa_test/start.asm
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
 
-userspace/alsa_test/alsa_test.o: userspace/alsa_test/alsa_test.c hal/audio/alsa_uapi.h
+userspace/alsa_test/alsa_test.o: userspace/alsa_test/alsa_test.c
 	$(CC) $(UCFLAGS) -Ihal/audio -c $< -o $@
 	@echo "[CC] $<"
 
@@ -392,6 +399,8 @@ kernel/lib/ubsan.ubsan.o: UBSAN_FLAGS :=
 %.o: %.asm
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
+
+-include $(DEPENDENCY_FILES)
 
 # ── ISO ───────────────────────────────────────────────────────────────────────
 
@@ -546,6 +555,6 @@ clean:
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
 	      $(TERM_OBJS) $(TERM_ELF) \
 	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) \
-	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_LIBRARY)
+	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY)
-	rm -f $(C_SRCS:.c=.ubsan.o) kernel/lib/ubsan.ubsan.o
+	rm -f $(C_SRCS:.c=.ubsan.o) $(C_SRCS:.c=.ubsan.d) kernel/lib/ubsan.ubsan.o kernel/lib/ubsan.ubsan.d

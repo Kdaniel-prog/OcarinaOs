@@ -1,19 +1,15 @@
-#include "vfs.h"
+#include "dentry.h"
 #include "serial.h"
 #include "mm/heap.h"
 #include "page_cache.h"
-#include "cpu/spinlock.h"
 #include <stddef.h>
 
-#define WALK_DEPTH_MAX          64
 #define SYMLINK_FOLLOW_MAX      40
 #define ROOT_DEVICE_NUMBER      1
-#define NAME_CACHE_ENTRIES      512     /* power of two; allocated on the first insert */
-#define NAME_CACHE_NAME_MAXIMUM 31      /* longer names are looked up uncached */
 
-static mount_t  mount_table[VFS_MOUNT_MAX];
-static int      mount_count = 0;
-static vnode_t *root_vnode  = NULL;
+static mount_t    mount_table[VFS_MOUNT_MAX];
+static int        mount_count = 0;
+static dentry_t  *root_dentry = NULL;
 
 void vfs_init(void) {
     mount_count = 0;
@@ -32,87 +28,69 @@ static int string_length(const char *text) {
     return length;
 }
 
-/* ── Name cache: (directory, name) -> child, see docs/filesystems.md ── */
+/* ── Vnode references ────────────────────────────────────────────────── */
 
-typedef struct name_cache_entry {
-    vnode_t  *directory;
-    vnode_t  *child;
-    uint32_t  generation;
-    char      name[NAME_CACHE_NAME_MAXIMUM + 1];
-} name_cache_entry_t;
+void vnode_retain(vnode_t *vnode) { __atomic_add_fetch(&vnode->reference_count, 1, __ATOMIC_RELAXED); }
 
-static name_cache_entry_t *name_cache;
-static uint32_t            name_cache_generation = 1;     /* entries of older generations are invalid */
-static spinlock_t          name_cache_lock = SPINLOCK_INITIALIZER;
-
-static name_cache_entry_t *name_cache_slot(const vnode_t *directory, const char *name) {
-    uint64_t hash = (uint64_t)(uintptr_t)directory * 0x9E3779B97F4A7C15ULL;
-    for (const char *character = name; *character; character++) hash = (hash ^ (uint8_t)*character) * 0x100000001B3ULL;
-    return &name_cache[(hash >> 32) & (NAME_CACHE_ENTRIES - 1)];
+/* A release operation may sleep on its volume lock; the pending flag keeps a second one from starting meanwhile. */
+void vnode_release(vnode_t *vnode) {
+    if (!vnode || __atomic_sub_fetch(&vnode->reference_count, 1, __ATOMIC_ACQ_REL)) return;
+    if (!vnode->ops || !vnode->ops->release || (vnode->flags & VNODE_FLAG_RELEASE_PENDING)) return;
+    vnode->flags |= VNODE_FLAG_RELEASE_PENDING;
+    if (vnode->ops->page == page_cache_shared_page) page_cache_write_back(vnode);
+    vnode->ops->release(vnode);
 }
 
-static int names_equal(const char *left, const char *right) {
-    while (*left && *left == *right) { left++; right++; }
-    return *left == *right;
+int vnode_release_finish(vnode_t *vnode) {
+    vnode->flags &= (uint16_t)~VNODE_FLAG_RELEASE_PENDING;
+    return __atomic_load_n(&vnode->reference_count, __ATOMIC_ACQUIRE) == 0;
 }
 
-static vnode_t *name_cache_find(vnode_t *directory, const char *name) {
-    vnode_t *child = NULL;
-    uint64_t flags = spinlock_acquire_save(&name_cache_lock);
-    if (name_cache) {
-        name_cache_entry_t *entry = name_cache_slot(directory, name);
-        if (entry->directory == directory && entry->generation == name_cache_generation && names_equal(entry->name, name))
-            child = entry->child;
+/* ── Path walk over the dentry cache ─────────────────────────────────── */
+
+/* Positive child with a reference; misses become negative dentries except in case-insensitive directories. */
+static int lookup_child(dentry_t *parent, const char *name, dentry_t **out) {
+    dentry_t *child = dentry_cache_find(parent, name);
+    if (!child) {
+        vnode_t *directory = parent->vnode;
+        uint32_t generation = dentry_generation();
+        vnode_t *vnode = NULL;
+        int result = directory->ops->lookup(directory, name, &vnode);
+        if (result < 0 && (result != VFS_ERROR_NOT_FOUND || (directory->flags & VNODE_FLAG_CASE_INSENSITIVE))) return result;
+        child = dentry_cache_find(parent, name);
+        if (child) {
+            vnode_release(vnode);
+        } else {
+            child = dentry_allocate(parent, name, vnode);
+            if (!child) { vnode_release(vnode); return VFS_ERROR_NO_MEMORY; }
+            if (generation == dentry_generation()) dentry_hash(child);
+        }
     }
-    spinlock_release_restore(&name_cache_lock, flags);
-    return child;
+    if (!child->vnode) { dentry_release(child); return VFS_ERROR_NOT_FOUND; }
+    *out = child;
+    return 0;
 }
 
-/* generation is the value read before the filesystem lookup: a rename or unlink since then makes the result stale. */
-static void name_cache_insert(vnode_t *directory, const char *name, vnode_t *child, uint32_t generation) {
-    if (string_length(name) > NAME_CACHE_NAME_MAXIMUM) return;
-    if (!name_cache) {
-        name_cache_entry_t *table = kmalloc(NAME_CACHE_ENTRIES * sizeof(name_cache_entry_t));
-        if (!table) return;
-        for (uint64_t index = 0; index < NAME_CACHE_ENTRIES * sizeof(name_cache_entry_t); index++) ((uint8_t *)table)[index] = 0;
-        uint64_t flags = spinlock_acquire_save(&name_cache_lock);
-        if (!name_cache) { name_cache = table; table = NULL; }
-        spinlock_release_restore(&name_cache_lock, flags);
-        kfree(table);
-    }
-    uint64_t flags = spinlock_acquire_save(&name_cache_lock);
-    if (generation == name_cache_generation) {
-        name_cache_entry_t *entry = name_cache_slot(directory, name);
-        entry->directory = directory;
-        entry->child = child;
-        entry->generation = generation;
-        string_copy(entry->name, name, NAME_CACHE_NAME_MAXIMUM + 1);
-    }
-    spinlock_release_restore(&name_cache_lock, flags);
+static const mount_t *mount_covering(const vnode_t *vnode) {
+    for (int index = 0; index < mount_count; index++)
+        if (mount_table[index].covered && mount_table[index].covered->vnode == vnode) return &mount_table[index];
+    return NULL;
 }
 
-static uint32_t name_cache_current_generation(void) { return __atomic_load_n(&name_cache_generation, __ATOMIC_ACQUIRE); }
-
-/* Unlink and rename may free vnodes or move names, so every cached entry is dropped at once. */
-static void name_cache_invalidate(void) {
-    uint64_t flags = spinlock_acquire_save(&name_cache_lock);
-    if (++name_cache_generation == 0) {
-        name_cache_generation = 1;
-        if (name_cache) for (uint64_t index = 0; index < NAME_CACHE_ENTRIES; index++) name_cache[index].directory = NULL;
+static dentry_t *cross_mounts(dentry_t *dentry) {
+    const mount_t *mount;
+    while ((mount = mount_covering(dentry->vnode))) {
+        dentry_retain(mount->root);
+        dentry_release(dentry);
+        dentry = mount->root;
     }
-    spinlock_release_restore(&name_cache_lock, flags);
+    return dentry;
 }
 
-static vnode_t *cross_mounts(vnode_t *vn) {
-    for (int index = 0; index < mount_count; index++) {
-        if (mount_table[index].covered == vn) { vn = mount_table[index].root; index = -1; }
-    }
-    return vn;
-}
-
-/* Walks an absolute path. parent_mode stops before the last component and copies it to last_name. */
-static int walk(const char *path, int follow_final, int parent_mode, vnode_t **out, char *last_name) {
-    if (!root_vnode) return VFS_ERROR_NOT_FOUND;
+/* Walks an absolute path; a non-NULL last_name stops before the last component and copies it there. */
+static int walk(const char *path, int follow_final, dentry_t **out, char *last_name) {
+    int parent_mode = last_name != NULL;
+    if (!root_dentry) return VFS_ERROR_NOT_FOUND;
     if (path[0] != '/') return VFS_ERROR_INVALID;
     if (string_length(path) >= VFS_PATH_MAX) return VFS_ERROR_NAME_TOO_LONG;
 
@@ -121,9 +99,9 @@ static int walk(const char *path, int follow_final, int parent_mode, vnode_t **o
     if (!work || !target) { kfree(work); kfree(target); return VFS_ERROR_NO_MEMORY; }
     string_copy(work, path, VFS_PATH_MAX * 2);
 
-    vnode_t *stack[WALK_DEPTH_MAX];
-    int depth = 0, links_followed = 0, result = 0;
-    stack[0] = root_vnode;
+    int links_followed = 0, result = 0;
+    dentry_t *current = root_dentry;
+    dentry_retain(current);
     char *position = work;
 
     for (;;) {
@@ -148,71 +126,87 @@ static int walk(const char *path, int follow_final, int parent_mode, vnode_t **o
             string_copy(last_name, name, VFS_NAME_MAX + 1);
             break;
         }
+        vnode_t *directory = current->vnode;
+        if (directory->type != VFS_TYPE_DIR) { result = VFS_ERROR_NOT_DIRECTORY; break; }
         if (component_length == 1 && name[0] == '.') continue;
         if (component_length == 2 && name[0] == '.' && name[1] == '.') {
-            if (depth > 0) depth--;
+            dentry_t *parent = current->parent;
+            if (parent) { dentry_retain(parent); dentry_release(current); current = parent; }
             continue;
         }
-
-        vnode_t *directory = stack[depth];
-        if (directory->type != VFS_TYPE_DIR) { result = VFS_ERROR_NOT_DIRECTORY; break; }
         if (!directory->ops || !directory->ops->lookup) { result = VFS_ERROR_NOT_FOUND; break; }
-        vnode_t *child = name_cache_find(directory, name);
-        if (!child) {
-            uint32_t generation = name_cache_current_generation();
-            result = directory->ops->lookup(directory, name, &child);
-            if (result < 0) break;
-            name_cache_insert(directory, name, child, generation);
-        }
+        dentry_t *child;
+        result = lookup_child(current, name, &child);
+        if (result < 0) break;
         child = cross_mounts(child);
 
-        if (child->type == VFS_TYPE_LNK && (!is_last || follow_final)) {
-            if (++links_followed > SYMLINK_FOLLOW_MAX) { result = VFS_ERROR_LOOP; break; }
-            int64_t target_length = vfs_readlink(child, target, VFS_PATH_MAX - 1);
+        if (child->vnode->type == VFS_TYPE_LNK && (!is_last || follow_final)) {
+            int64_t target_length = ++links_followed > SYMLINK_FOLLOW_MAX ? VFS_ERROR_LOOP
+                                                                           : vfs_readlink(child->vnode, target, VFS_PATH_MAX - 1);
+            dentry_release(child);
             if (target_length < 0) { result = (int)target_length; break; }
             target[target_length] = '\0';
             int rest_length = string_length(rest);
             if (target_length + 1 + rest_length >= VFS_PATH_MAX) { result = VFS_ERROR_NAME_TOO_LONG; break; }
-            /* New work string = target + "/" + rest; rest lives inside work, so move it first. */
-            for (int index = rest_length; index >= 0; index--) work[target_length + 1 + index] = rest[index];
-            for (int index = 0; index < target_length; index++) work[index] = target[index];
-            work[target_length] = '/';
-            if (target[0] == '/') depth = 0;
+            /* New work string = target + "/" + rest, built in target first because rest lives inside work. */
+            target[target_length] = '/';
+            for (int index = 0; index <= rest_length; index++) target[target_length + 1 + index] = rest[index];
+            for (int index = 0; index <= target_length + rest_length; index++) work[index] = target[index];
+            work[target_length + 1 + rest_length] = '\0';
+            if (target[0] == '/') {
+                dentry_retain(root_dentry);
+                dentry_release(current);
+                current = root_dentry;
+            }
             position = work;
             continue;
         }
-        if (depth + 1 >= WALK_DEPTH_MAX) { result = VFS_ERROR_NAME_TOO_LONG; break; }
-        stack[++depth] = child;
+        dentry_release(current);
+        current = child;
     }
 
-    if (result == 0) *out = stack[depth];
+    if (result == 0) *out = current;
+    else dentry_release(current);
     kfree(work);
     kfree(target);
     return result;
 }
 
-int vfs_lookup(const char *path, vnode_t **out)           { return walk(path, 1, 0, out, NULL); }
-int vfs_lookup_no_follow(const char *path, vnode_t **out) { return walk(path, 0, 0, out, NULL); }
-int vfs_lookup_parent(const char *path, vnode_t **directory, char *last_name) {
-    return walk(path, 1, 1, directory, last_name);
+int vfs_lookup_dentry(const char *path, int follow_final, dentry_t **out) { return walk(path, follow_final, out, NULL); }
+
+static int lookup_vnode(const char *path, int follow_final, vnode_t **out) {
+    dentry_t *dentry;
+    int result = walk(path, follow_final, &dentry, NULL);
+    if (result < 0) return result;
+    vnode_retain(dentry->vnode);
+    *out = dentry->vnode;
+    dentry_release(dentry);
+    return 0;
 }
+
+int vfs_lookup(const char *path, vnode_t **out)           { return lookup_vnode(path, 1, out); }
+int vfs_lookup_no_follow(const char *path, vnode_t **out) { return lookup_vnode(path, 0, out); }
 
 int vfs_mount(const char *path, vnode_t *root) {
     if (mount_count >= VFS_MOUNT_MAX) return VFS_ERROR_NO_SPACE;
-    vnode_t *covered = NULL;
+    dentry_t *covered = NULL;
     if (!(path[0] == '/' && path[1] == '\0')) {
-        int result = vfs_lookup(path, &covered);
+        int result = walk(path, 1, &covered, NULL);
         if (result < 0) return result;
-        if (covered->type != VFS_TYPE_DIR) return VFS_ERROR_NOT_DIRECTORY;
+        if (covered->vnode->type != VFS_TYPE_DIR) { dentry_release(covered); return VFS_ERROR_NOT_DIRECTORY; }
     }
+    vnode_retain(root);
+    dentry_t *root_entry = dentry_allocate(covered ? covered->parent : NULL, covered ? covered->name : "/", root);
+    if (!root_entry) { vnode_release(root); dentry_release(covered); return VFS_ERROR_NO_MEMORY; }
+    root_entry->flags |= DENTRY_MOUNT_ROOT;
     mount_t *mount = &mount_table[mount_count];
     string_copy(mount->path, path, VFS_PATH_MAX);
     mount->covered       = covered;
-    mount->root          = root;
+    mount->root          = root_entry;
     mount->device_number = ROOT_DEVICE_NUMBER + (uint32_t)mount_count;
     mount_count++;
     root->mount = mount;
-    if (!covered) root_vnode = root;
+    if (!covered) root_dentry = root_entry;
 
     serial_puts("[VFS] Mounted ");
     serial_puts(path);
@@ -227,37 +221,19 @@ uint32_t vfs_device_number(const vnode_t *vn) {
     return vn->mount ? vn->mount->device_number : ROOT_DEVICE_NUMBER;
 }
 
-int vfs_open(const char *path, int flags, vnode_t **out) {
-    vnode_t *vn = NULL;
-    int result = vfs_lookup(path, &vn);
-    if (result < 0) return result;
-    if (vn->ops && vn->ops->open) {
-        result = vn->ops->open(vn, flags);
-        if (result < 0) return result;
-    }
-    *out = vn;
-    return 0;
-}
-
-void vfs_retain(vnode_t *vn) {
-    if (vn->ops && vn->ops->open) vn->ops->open(vn, VFS_O_RDONLY);
-}
-
-void vfs_close(vnode_t *vn) {
-    if (vn && vn->ops && vn->ops->close) vn->ops->close(vn);
-}
-
 int64_t vfs_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
     if (vn->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
     if (!vn->ops || !vn->ops->read) return VFS_ERROR_BAD_FILE;
-    return vn->ops->read(vn, buffer, offset, length);
+    int64_t done = vn->ops->read(vn, buffer, offset, length);
+    if (done > 0 && vn->ops->page == page_cache_shared_page) page_cache_read_shared(vn, offset, buffer, (uint64_t)done);
+    return done;
 }
 
 int64_t vfs_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
     if (vnode->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
     if (!vnode->ops || !vnode->ops->write) return VFS_ERROR_BAD_FILE;
     int64_t written = vnode->ops->write(vnode, buffer, offset, length);
-    if (written > 0 && vnode->ops->read_page == page_cache_read_page) page_cache_invalidate(vnode, offset, (uint64_t)written);
+    if (written > 0 && vnode->ops->read_page == page_cache_read_page) page_cache_write_through(vnode, offset, buffer, (uint64_t)written);
     return written;
 }
 
@@ -267,51 +243,137 @@ int vfs_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *entry) {
     return dir->ops->readdir(dir, cursor, entry);
 }
 
-int vfs_create(const char *path, uint32_t mode, vnode_t **out) {
-    vnode_t *directory;
-    char name[VFS_NAME_MAX + 1];
-    int result = vfs_lookup_parent(path, &directory, name);
+typedef enum { PARENT_FOR_CREATE, PARENT_FOR_UNLINK, PARENT_FOR_RMDIR, PARENT_FOR_RENAME } parent_purpose_t;
+
+/* Linux errors when the last component is ".", ".." or the path is "/" (namei.c, LAST_DOT/LAST_DOTDOT/LAST_ROOT). */
+static const int special_name_errors[][3] = {
+    [PARENT_FOR_CREATE] = { VFS_ERROR_EXISTS, VFS_ERROR_EXISTS, VFS_ERROR_EXISTS },
+    [PARENT_FOR_UNLINK] = { VFS_ERROR_IS_DIRECTORY, VFS_ERROR_IS_DIRECTORY, VFS_ERROR_IS_DIRECTORY },
+    [PARENT_FOR_RMDIR]  = { VFS_ERROR_INVALID, VFS_ERROR_NOT_EMPTY, VFS_ERROR_BUSY },
+    [PARENT_FOR_RENAME] = { VFS_ERROR_BUSY, VFS_ERROR_BUSY, VFS_ERROR_BUSY },
+};
+
+static int walk_parent(const char *path, dentry_t **directory, char *name, parent_purpose_t purpose) {
+    int result = walk(path, 1, directory, name);
+    if (result == VFS_ERROR_EXISTS) return special_name_errors[purpose][2];
     if (result < 0) return result;
-    if (directory->type != VFS_TYPE_DIR) return VFS_ERROR_NOT_DIRECTORY;
-    if (!directory->ops || !directory->ops->create) return VFS_ERROR_READ_ONLY;
-    vnode_t *created = NULL;
-    result = directory->ops->create(directory, name, mode, &created);
-    if (result == 0 && out) *out = created;
+    if ((*directory)->vnode->type != VFS_TYPE_DIR) { dentry_release(*directory); return VFS_ERROR_NOT_DIRECTORY; }
+    int dots = name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2])) ? (name[1] ? 2 : 1) : 0;
+    if (!dots) return 0;
+    dentry_release(*directory);
+    return special_name_errors[purpose][dots - 1];
+}
+
+/* rename(2) rules the VFS can check from dentries: no directory into its own subtree, matching file types. */
+static int rename_allowed(const dentry_t *source, const dentry_t *new_directory, const dentry_t *target) {
+    int source_is_directory = source->vnode->type == VFS_TYPE_DIR;
+    if (source_is_directory)
+        for (const dentry_t *step = new_directory; step; step = step->parent)
+            if (step == source) return VFS_ERROR_INVALID;
+    if (!target || target->vnode == source->vnode) return 0;
+    int target_is_directory = target->vnode->type == VFS_TYPE_DIR;
+    if (source_is_directory && !target_is_directory) return VFS_ERROR_NOT_DIRECTORY;
+    if (!source_is_directory && target_is_directory) return VFS_ERROR_IS_DIRECTORY;
+    return 0;
+}
+
+/* Forgets a cached (usually negative) entry for name after the filesystem created it. */
+static void drop_cached_child(dentry_t *directory, const char *name) {
+    dentry_t *child = dentry_cache_find(directory, name);
+    if (!child) return;
+    dentry_drop(child);
+    dentry_release(child);
+}
+
+int vfs_create(const char *path, uint32_t mode, dentry_t **out) {
+    dentry_t *directory, *child = NULL;
+    char name[VFS_NAME_MAX + 1];
+    int result = walk_parent(path, &directory, name, PARENT_FOR_CREATE);
+    if (result < 0) return result;
+    vnode_t *parent = directory->vnode;
+    child = dentry_cache_find(directory, name);
+    if (!parent->ops || !parent->ops->create) result = VFS_ERROR_READ_ONLY;
+    else if (child && child->vnode) result = VFS_ERROR_EXISTS;
+    else {
+        vnode_t *created = NULL;
+        dentry_release(child);
+        child = NULL;
+        result = parent->ops->create(parent, name, mode, &created);
+        if (result == 0) {
+            drop_cached_child(directory, name);
+            child = dentry_allocate(directory, name, created);
+            if (!child) { vnode_release(created); result = VFS_ERROR_NO_MEMORY; }
+            else dentry_hash(child);
+        }
+    }
+    if (result == 0 && out) { *out = child; child = NULL; }
+    dentry_release(child);
+    dentry_release(directory);
     return result;
 }
 
 int vfs_unlink(const char *path, int remove_directory) {
-    vnode_t *directory;
+    dentry_t *directory, *child;
     char name[VFS_NAME_MAX + 1];
-    int result = vfs_lookup_parent(path, &directory, name);
+    int result = walk_parent(path, &directory, name, remove_directory ? PARENT_FOR_RMDIR : PARENT_FOR_UNLINK);
     if (result < 0) return result;
-    if (!directory->ops || !directory->ops->unlink) return VFS_ERROR_READ_ONLY;
-    result = directory->ops->unlink(directory, name, remove_directory);
-    name_cache_invalidate();
+    vnode_t *parent = directory->vnode;
+    if (!parent->ops || !parent->ops->unlink) result = VFS_ERROR_READ_ONLY;
+    else if ((result = lookup_child(directory, name, &child)) == 0) {
+        result = mount_covering(child->vnode) ? VFS_ERROR_BUSY : parent->ops->unlink(parent, name, remove_directory);
+        if (result == 0) {
+            dentry_generation_advance();
+            if (remove_directory) dentry_prune_children(child);
+            dentry_drop_aliases_in(directory, child->vnode);
+        }
+        dentry_release(child);
+    }
+    dentry_release(directory);
     return result;
 }
 
 int vfs_rename(const char *old_path, const char *new_path) {
-    vnode_t *old_directory, *new_directory;
+    dentry_t *old_directory, *new_directory = NULL, *source = NULL, *target = NULL;
     char old_name[VFS_NAME_MAX + 1], new_name[VFS_NAME_MAX + 1];
-    int result = vfs_lookup_parent(old_path, &old_directory, old_name);
+    int result = walk_parent(old_path, &old_directory, old_name, PARENT_FOR_RENAME);
     if (result < 0) return result;
-    result = vfs_lookup_parent(new_path, &new_directory, new_name);
-    if (result < 0) return result;
-    if (!old_directory->ops || !old_directory->ops->rename) return VFS_ERROR_READ_ONLY;
-    if (old_directory->ops != new_directory->ops) return VFS_ERROR_CROSS_DEVICE;
-    result = old_directory->ops->rename(old_directory, old_name, new_directory, new_name);
-    name_cache_invalidate();
+    if ((result = walk_parent(new_path, &new_directory, new_name, PARENT_FOR_RENAME)) < 0) new_directory = NULL;
+    else if (!old_directory->vnode->ops || !old_directory->vnode->ops->rename) result = VFS_ERROR_READ_ONLY;
+    else if (vfs_device_number(old_directory->vnode) != vfs_device_number(new_directory->vnode)) result = VFS_ERROR_CROSS_DEVICE;
+    else if ((result = lookup_child(old_directory, old_name, &source)) == 0) {
+        result = lookup_child(new_directory, new_name, &target);
+        if (result == VFS_ERROR_NOT_FOUND) result = 0;
+        if (result == 0 && (mount_covering(source->vnode) || (target && mount_covering(target->vnode)))) result = VFS_ERROR_BUSY;
+        if (result == 0) result = rename_allowed(source, new_directory, target);
+        if (result == 0) result = old_directory->vnode->ops->rename(old_directory->vnode, old_name, new_directory->vnode, new_name);
+        if (result == 0) {
+            dentry_generation_advance();
+            if (target && target->vnode != source->vnode) {
+                if (target->vnode->type == VFS_TYPE_DIR) dentry_prune_children(target);
+                dentry_drop_aliases_in(new_directory, target->vnode);
+            }
+            drop_cached_child(new_directory, new_name);
+            dentry_drop_aliases_in(old_directory, source->vnode);
+            dentry_move(source, new_directory, new_name);
+        }
+    }
+    dentry_release(target);
+    dentry_release(source);
+    dentry_release(new_directory);
+    dentry_release(old_directory);
     return result;
 }
 
 int vfs_symlink(const char *target, const char *path) {
-    vnode_t *directory;
+    dentry_t *directory;
     char name[VFS_NAME_MAX + 1];
-    int result = vfs_lookup_parent(path, &directory, name);
+    int result = walk_parent(path, &directory, name, PARENT_FOR_CREATE);
     if (result < 0) return result;
-    if (!directory->ops || !directory->ops->symlink) return VFS_ERROR_READ_ONLY;
-    return directory->ops->symlink(directory, name, target);
+    vnode_t *parent = directory->vnode;
+    result = parent->ops && parent->ops->symlink ? parent->ops->symlink(parent, name, target) : VFS_ERROR_READ_ONLY;
+    if (result == 0) drop_cached_child(directory, name);
+    dentry_release(directory);
+    return result;
 }
 
 int64_t vfs_readlink(vnode_t *vn, char *buffer, uint64_t size) {
@@ -331,17 +393,29 @@ int vfs_truncate(vnode_t *vnode, uint64_t size) {
 }
 
 int vfs_sync(vnode_t *vn) {
-    if (!vn->ops || !vn->ops->sync) return 0;
-    return vn->ops->sync(vn);
+    if (!vn->ops) return 0;
+    int result = vn->ops->page == page_cache_shared_page ? page_cache_write_back(vn) : 0;
+    int sync_result = vn->ops->sync ? vn->ops->sync(vn) : 0;
+    return result < 0 ? result : sync_result;
 }
 
 int vfs_sync_all(void) {
-    int result = 0;
+    int result = page_cache_write_back(NULL);
     for (int index = 0; index < mount_count; index++) {
-        int mount_result = vfs_sync(mount_table[index].root);
+        int mount_result = vfs_sync(mount_table[index].root->vnode);
         if (mount_result < 0) result = mount_result;
     }
     return result;
+}
+
+int vfs_path_append(const char *base, const char *path, char *out) {
+    uint64_t path_length = string_length(path), base_length = path[0] == '/' ? 0 : (uint64_t)string_length(base);
+    int separator = base_length && base[base_length - 1] != '/';
+    if (base_length + separator + path_length >= VFS_PATH_MAX) return VFS_ERROR_NAME_TOO_LONG;
+    for (uint64_t index = 0; index < base_length; index++) out[index] = base[index];
+    if (separator) out[base_length] = '/';
+    string_copy(out + base_length + separator, path, path_length + 1);
+    return 0;
 }
 
 int vfs_path_join(const char *base, const char *path, char *out) {

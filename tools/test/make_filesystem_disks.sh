@@ -89,7 +89,9 @@ printf 'sif crafted.txt block[0] 0x00C8F30A\nsif crafted.txt links_count 0\nssv 
     >"$work/crafted-commands"
 /usr/sbin/debugfs -w -f "$work/crafted-commands" "$work/crafted.img" >/dev/null 2>&1
 place "$directory/filesystem-nvme.img" "$work/crafted.img" 116736
-printf 'X' | dd of="$directory/filesystem-nvme.img" bs=1 seek=$((sector_bytes + 16)) conv=notrunc status=none
+# Inverting the stored header CRC always breaks it; a fixed byte would be a no-op when the CRC already holds it.
+gpt_header_crc_offset=$((sector_bytes + 16))
+patch16 "$directory/filesystem-nvme.img" $gpt_header_crc_offset $(( $(read16 "$directory/filesystem-nvme.img" $gpt_header_crc_offset) ^ 0xFFFF ))
 
 # vda: MBR with a primary FAT16 partition and an extended partition holding two logical ext2 partitions.
 truncate -s 40M "$directory/filesystem-vda.img"

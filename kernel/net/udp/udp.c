@@ -181,7 +181,7 @@ static void enqueue(udp_socket_t *socket, const ipv4_receive_information_t *info
     }
     socket->receive_buffer_used += length + UDP_DATAGRAM_OVERHEAD;
     network_packet_queue_append(&socket->receive_queue, packet);
-    network_socket_wakeup();
+    network_socket_wakeup(socket->wait_queue);
 }
 
 void udp_receive(const ipv4_receive_information_t *information, const uint8_t *segment, uint32_t length) {
@@ -219,6 +219,6 @@ void udp_icmp_error(const icmp_transport_error_t *error) {
         if (socket->remote_port && (socket->remote_address != error->destination || socket->remote_port != error->destination_port)) continue;
         if (!socket->remote_port && !(socket->options & UDP_OPTION_RECEIVE_ERRORS)) continue;
         socket->pending_error = error->error;
-        network_socket_wakeup();
+        network_socket_wakeup(socket->wait_queue);
     }
 }

@@ -11,6 +11,7 @@ typedef struct raw_socket {
     uint32_t                icmp_filter;         /* ICMP_FILTER: bit n set drops ICMP type n */
     uint32_t                receive_buffer_limit;
     network_packet_queue_t  receive_queue;       /* whole datagrams, IPv4 header included */
+    struct linux_wait_queue *wait_queue;         /* the owning socket's waiters */
 } raw_socket_t;
 
 raw_socket_t *raw_socket_create(uint8_t protocol);

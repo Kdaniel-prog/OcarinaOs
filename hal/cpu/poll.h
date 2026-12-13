@@ -1,24 +1,16 @@
 /* hal/cpu/poll.h — bounded polling and tick sleeping for driver waits that have no interrupt (see docs/drivers/storage.md). */
 #pragma once
 #include <stdint.h>
-#include "cpu/port_io.h"
 #include "platform/system_timer.h"
 #include "../../kernel/sched/sched.h"
 
-#define POLL_DIAGNOSTIC_PORT 0x80
-
-/* A write to the POST diagnostic port stalls the bus for about one microsecond. */
-static inline void poll_delay_microsecond(void) { port_write8(POLL_DIAGNOSTIC_PORT, 0); }
-
-static inline void poll_delay_microseconds(uint32_t microseconds) {
-    while (microseconds--) poll_delay_microsecond();
-}
+static inline void poll_delay_microseconds(uint32_t microseconds) { system_timer_delay_microseconds(microseconds); }
 
 /* Evaluates to nonzero once condition holds, or to zero after timeout_microseconds. */
 #define POLL_UNTIL(condition, timeout_microseconds) ({                               \
     uint32_t poll_elapsed_microseconds = 0;                                          \
     while (!(condition) && poll_elapsed_microseconds++ < (uint32_t)(timeout_microseconds)) \
-        poll_delay_microsecond();                                                    \
+        system_timer_delay_microseconds(1);                                          \
     (condition); })
 
 #define SLEEP_TICKS_FROM_MILLISECONDS(milliseconds) ((uint64_t)(milliseconds) * SYSTEM_TIMER_TICKS_PER_SECOND / 1000 + 1)

@@ -9,10 +9,10 @@
 #include "platform/system_timer.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/core/kernel_services.h"
+#include "../../kernel/linux/wait.h"
 
 static wait_queue_t network_wait_queue = WAIT_QUEUE_INITIALIZER;
 static volatile uint32_t network_work_pending;
-static int socket_wakeup_pending;
 static uint64_t frames_malformed;
 
 static void receive_frame(network_interface_t *interface, const uint8_t *frame, uint32_t length) {
@@ -51,9 +51,8 @@ void network_request_service(void) {
     wait_queue_wake_all(&network_wait_queue);
 }
 
-void network_socket_wakeup(void) {
-    socket_wakeup_pending = 1;
-    network_request_service();
+void network_socket_wakeup(struct linux_wait_queue *queue) {
+    if (queue) linux_wait_queue_wake(queue, LINUX_WAKE_ALL);
 }
 
 static int network_work_is_pending(void *context) {
@@ -81,10 +80,6 @@ static void network_thread(void) {
         network_interface_process_deferred();
         network_interface_refresh_links();
         network_timers_run(network_milliseconds());
-        if (socket_wakeup_pending) {
-            socket_wakeup_pending = 0;
-            kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
-        }
         if (budget_exhausted) {
             // More frames are waiting: let other threads run, then poll again.
             sched_yield();

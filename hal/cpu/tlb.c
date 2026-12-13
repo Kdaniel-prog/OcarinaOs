@@ -36,8 +36,7 @@ void tlb_initialize(void) {
     idt_register_handler(IDT_VECTOR_TLB_SHOOTDOWN, shootdown_interrupt, NULL);
 }
 
-/* Idle CPUs run on the kernel page map and reload CR3 before they run a thread, so they are skipped for user
-   address spaces. The initiator waits with interrupts on, so two CPUs that shoot down at once still answer each other. */
+/* Skips idle CPUs (kernel page map); waits with interrupts on, so two CPUs that shoot down at once answer each other. */
 static void shootdown(uint64_t pagemap, uint64_t address) {
     if (pagemap == EVERY_PAGEMAP || current_pagemap() == pagemap) invalidate_page(address);
     per_cpu_t *self = per_cpu_current();

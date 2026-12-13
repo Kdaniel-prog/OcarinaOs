@@ -54,11 +54,7 @@ static int64_t bsd_exit(uint64_t code, uint64_t a2, uint64_t a3,
                          uint64_t a4, uint64_t a5, uint64_t a6) {
     (void)code; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
     serial_puts("[Mach] BSD exit: process exiting.\n");
-    thread_t *t = sched_current();
-    if (t) t->state = THREAD_DEAD;
-    sched_yield();
-    for (;;) __asm__ volatile ("hlt");
-    __builtin_unreachable();
+    thread_exit();
 }
 
 static int64_t bsd_getpid(uint64_t a1, uint64_t a2, uint64_t a3,

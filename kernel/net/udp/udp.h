@@ -27,6 +27,7 @@ typedef struct udp_socket {
     network_packet_queue_t  receive_queue;         /* payloads; metadata in the packet fields */
     int                     pending_error;         /* positive errno from ICMP, reported once */
     uint64_t                drops;
+    struct linux_wait_queue *wait_queue;           /* the owning socket's waiters, NULL for kernel users */
     /* Kernel users (DHCP) get datagrams here instead of the queue; the callback must not keep the packet. */
     void                  (*kernel_receive)(struct udp_socket *socket, const network_packet_t *packet);
     void                   *kernel_context;

@@ -2,6 +2,7 @@
 #include "process.h"
 #include "sched.h"
 #include "../mm/vmm.h"
+#include "../mm/pmm.h"
 #include "../mm/heap.h"
 #include "../mm/kernel_stack.h"
 #include "cpu/spinlock.h"
@@ -130,10 +131,17 @@ void thread_destroy(thread_t *thread) {
     kfree(thread);
 }
 
+void thread_release_finished(thread_t *thread) {
+    process_t *process = thread->process;
+    thread_destroy(thread);
+    if (process->threads || process->personality != PERSONALITY_KERNEL) return;
+    pmm_free(process->pagemap);
+    process_destroy(process);
+}
+
+/* The CPU that switches away from the dead thread hands it to the reaper (docs/scheduler.md, "Thread teardown"). */
 void thread_exit(void) {
-    thread_t *thread = sched_current();
-    thread->state = THREAD_DEAD;
-    if (thread->process) thread->process->zombie = 1;
+    sched_current()->state = THREAD_DEAD;
     sched_yield();
-    for (;;) __asm__ volatile ("hlt");
+    __builtin_unreachable();
 }

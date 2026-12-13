@@ -5,13 +5,42 @@ Disk filesystems sit on the block layer (`block_device_find`, `block_read`, `blo
 [drivers/storage.md](drivers/storage.md)).
 
 ## VFS
-| Piece | Role |
-|-------|------|
-| `vnode_t` + `vnode_ops_t` (`vfs.h`) | One node per file: type (`VFS_TYPE_REG/DIR/LNK/CHR/BLK/FIFO/SOCK`), size, mode, owner, and `open`, `close`, `read`, `write`, `lookup`, `readdir`, `create`, `unlink`, `rename`, `symlink`, `readlink`, `truncate`, `sync`, `page`, `read_page`, `ioctl`, `mmap_phys`, `mmap_redirect` operations. A missing operation means "not supported". Device nodes carry `represented_device` (Linux `new_encode_dev` packing of major:minor, helpers `vfs_device_encode/major/minor`), reported as `st_rdev`. `mmap_redirect` lets a node that selects an object by mmap offset (DRM GEM) hand the mapping to the object's own vnode, so the region holds that object until `munmap`. `read_page` hands out a file page for read-only sharing by private mappings: ramfs pages, boot-module pages, or the page cache (`page_cache.c`) for ext4, FAT, exFAT and NTFS ([memory.md](memory.md#user-memory-copy-on-write-and-the-page-cache)). |
-| Mount table | `vfs_mount(path, root)` covers a directory. Path walks cross mount points. |
-| Path walk (`vfs_lookup`, `vfs_lookup_no_follow`, `vfs_lookup_parent`) | Handles `.`, `..` and symlinks (at most 40 per walk, then `VFS_ERROR_LOOP`). |
-| Name cache (`vfs.c`) | See below. |
-| `vfs_sync`, `vfs_sync_all` | `fsync`, `fdatasync`, `syncfs` call the file's `sync` operation; `sync` calls it for every mount. Each filesystem writes its metadata back, then `block_flush` drains the drive's write cache. |
+The VFS follows Linux's split into three reference-counted objects ([architecture.md](architecture.md)):
+
+| Object | Linux name | Role |
+|--------|------------|------|
+| `vnode_t` + `vnode_ops_t` (`vfs.h`) | inode | One per file: type (`VFS_TYPE_REG/DIR/LNK/CHR/BLK/FIFO/SOCK`), size, mode, owner, link count, and the operations `open`, `close`, `release`, `read`, `write`, `lookup`, `readdir`, `create`, `unlink`, `rename`, `symlink`, `readlink`, `truncate`, `sync`, `page`, `read_page`, `ioctl`, `mmap_phys`, `mmap_redirect`. A missing operation means "not supported". |
+| `dentry_t` (`dentry.c`) | dentry | A name in a directory: parent dentry, name, vnode (or none: a negative entry). Holds a reference on its parent and its vnode. Doubles as the name cache. |
+| `open_file_t` (`kernel/linux/fd.h`) | `struct file` | One open file description: vnode, dentry, offset, flags. Shared by `dup`, `fork` and `SCM_RIGHTS`; reference counted by the descriptors that point at it. |
+
+- **Vnode lifetime:** `vnode_retain` / `vnode_release`. Every `lookup`, `create` and `mmap_redirect` result carries a
+  reference for the caller, and dentries, open files, memory regions, the cwd walk and mount points hold their own.
+  When the count reaches zero the VFS writes the vnode's dirty mapped pages back and calls its `release` operation,
+  which frees it from the filesystem's node cache, or destroys the file when its last link is gone (unlinked while
+  open). `release` may sleep on the volume lock; `VNODE_FLAG_RELEASE_PENDING` keeps a second release from starting
+  meanwhile, and `vnode_release_finish` tells it whether someone took a new reference while it slept.
+- **Device opens:** `open(vnode, file)` and `close(vnode, file)` run once per open file description, so a driver can
+  keep per-open state (DRM, ALSA, evdev). A memory mapping holds the vnode, not the open file, so `close` runs at the
+  last descriptor close even while a mapping stays (Linux keeps the file until `munmap`).
+- **Mount table:** `vfs_mount(path, root)` covers a directory. The root of a mount is a dentry named after the mount
+  point whose parent is the mount point's parent, so `..` and path names work across mounts. `unlink`, `rmdir` and
+  `rename` of a mount point give `EBUSY`; `rename` across mounts gives `EXDEV`.
+- **Path walk** (`vfs_lookup`, `vfs_lookup_no_follow`, `vfs_lookup_dentry`): `.`, `..`, symlinks (at most 40 per
+  walk, then `VFS_ERROR_LOOP`) and mount points, over the dentry cache. `..` follows the dentry parent, so it is
+  resolved after the symlinks before it (Linux namei); the Linux personality appends paths to the cwd or dirfd name
+  without folding `..` (`vfs_path_append`). `unlink`, `rmdir`, `rename` and the create calls reject `.` and `..` as
+  the last component with Linux's errors, and `rename` refuses a directory into its own subtree.
+- `vfs_sync`, `vfs_sync_all`: `fsync`, `fdatasync`, `syncfs` and `msync(MS_SYNC)` write the file's dirty mapped pages
+  and call its `sync` operation; `sync` does that for every mount. Each filesystem writes its metadata back, then
+  `block_flush` drains the drive's write cache.
+
+Device nodes carry `represented_device` (Linux `new_encode_dev` packing of major:minor, helpers
+`vfs_device_encode/major/minor`), reported as `st_rdev`. `mmap_redirect` lets a node that selects an object by mmap
+offset (DRM GEM) hand the mapping to the object's own vnode, so the region holds that object until `munmap`.
+`read_page` hands out a file page for read-only sharing by private mappings: ramfs pages, boot-module pages, or the
+page cache (`page_cache.c`) for ext4, FAT, exFAT and NTFS
+([memory.md](memory.md#user-memory-copy-on-write-and-the-page-cache)). `page` does the same for `MAP_SHARED`
+(ramfs, memfd, and the page cache of ext4, FAT and exFAT, see [Durability](#durability-and-corrupt-disks)).
 
 | Filesystem | Where | Contents |
 |------------|-------|----------|
@@ -24,20 +53,34 @@ Disk filesystems sit on the block layer (`block_device_find`, `block_read`, `blo
 | exFAT (`exfat.c`) | `/mnt/<device>` | read and write |
 | NTFS (`ntfs.c`) | `/mnt/<device>` | read-only |
 
-### Name cache
-A hashed table maps (directory vnode, name) to the child vnode, so repeated path walks skip the filesystem's
-directory scan (a linked list in ramfs, disk reads in ext4 or FAT). It has 512 direct-mapped entries (about 28 KiB,
-allocated on the first lookup) and caches names up to 31 bytes; longer names are always looked up in the filesystem.
-Only positive results are cached, so `create` needs no invalidation. `unlink` and `rename` can free vnodes or move
-names (and FAT, exFAT and NTFS match names without case, so one vnode can sit under several spellings), so each of them
-bumps a generation number that invalidates every entry at once. A lookup that started before such a change does not
-insert its result. Mount points are crossed after the cache, so mounts need no invalidation either. A spinlock
-protects the table; the kernel lock alone would not do, because filesystem lookups sleep on disk I/O.
+### ramfs directories
+ramfs directory entries live in two global hash tables, keyed by (directory, name) and (directory, cookie), allocated
+on the first entry and sized from RAM (one bucket per 64 pages, 256 to 16384). Each entry gets an increasing cookie
+when it is linked, and each directory keeps its entries in cookie order. The `getdents` position is the cookie of
+the last entry returned (plus 2, after `.` and `..`), so unlinking or creating names during a directory scan never
+skips or repeats a surviving entry, as on Linux.
+
+### Dentry cache
+Dentries live in a 512-bucket hash table keyed by (parent dentry, name), so repeated path walks skip the filesystem's
+directory scan (a hash lookup in ramfs, disk reads in ext4 or FAT). They come from a slab cache; names up to 31 bytes
+are stored inline. A dentry nobody references stays hashed on an LRU list, bounded at 1024 entries; the oldest ones
+are freed first, which also drops their vnodes from the filesystems' node caches.
+
+- **Negative dentries** remember that a name does not exist (a `PATH` search, a missing config file), except in
+  case-insensitive directories (`VNODE_FLAG_CASE_INSENSITIVE`: FAT, exFAT, NTFS), where another spelling of the
+  name could be created and a negative entry would hide it.
+- `create`, `symlink` and `mkdir` replace a negative entry with the new one. `unlink` and `rmdir` drop the name's
+  dentries (and the children of a removed directory); `rename` moves the source dentry and drops the target's.
+  An open file keeps its dentry, so `/proc/self/fd/N` follows renames and shows `(deleted)` after an unlink.
+- Every vnode lists its dentries (aliases), so a case-insensitive directory can drop all spellings of a removed file.
+- A lookup that sleeps in the filesystem while an `unlink` or `rename` runs does not insert its result (generation
+  number), and a lookup that finds the name was added meanwhile uses the existing dentry.
+- The kernel lock protects the cache: lookups that sleep drop it, so every scan restarts after a dentry is freed.
 
 ### Advisory file locks
 `flock`, POSIX record locks and OFD locks are kept above the VFS, keyed by vnode identity, so they work the same on
-every filesystem ([linux-abi.md](linux-abi.md#file-locks)). Every filesystem's node cache keeps that identity stable
-while a file is open; no filesystem needs a lock operation.
+every filesystem ([linux-abi.md](linux-abi.md#file-locks)). An open file holds a vnode reference, which keeps that
+identity stable; no filesystem needs a lock operation.
 
 ### sysfs
 `/sys` is a ramfs directory filled by `sysfs.c` with Linux paths and attribute formats, so libdrm's
@@ -76,8 +119,18 @@ ELF file or a `#!` script. `make test` steps 6, 9, 10 and 12 use this to run the
 - **Flush:** every disk driver implements `block_device_t.flush` (ATA `FLUSH CACHE`, AHCI `FLUSH CACHE EXT`, NVMe
   Flush when the controller reports a volatile write cache, virtio-blk `VIRTIO_BLK_T_FLUSH` when negotiated).
   `block_flush` on a partition flushes its disk.
-- **Unlinked but open files** (orphans) keep their data until the last close on ext4 (on the ext4 orphan list, so a
-  crash frees them at the next mount), FAT and exFAT. ramfs does the same.
+- **Unlinked but open files** (orphans) keep their data until the last reference goes (open files, mappings, the
+  cwd) on ext4 (on the ext4 orphan list, so a crash frees them at the next mount), FAT and exFAT. ramfs does the
+  same. Each costs ext4 one extra transaction at unlink, as on Linux.
+- **Shared file mappings:** `MAP_SHARED` mappings of ext4, FAT and exFAT files map page cache pages. `write` copies
+  into cached pages and `read` copies newer data from shared-mapped pages, so file I/O and mappings agree. The CPU's
+  dirty bit of a mapped page is handed to the page cache at `munmap`, exit and `msync`; dirty pages go to the disk at
+  `msync(MS_SYNC)`, `fsync`, `sync`, and when the vnode is freed. `MS_ASYNC` only records the dirty pages (Linux
+  writes them later with its flusher threads; there is no flusher here yet). Dirty pages are never reclaimed before
+  they are written. Writes through a mapping that is still live are not seen by `fsync` until `msync` or `munmap`
+  (Linux write-protects clean pages to catch them).
+- **Shutdown and reboot:** `vfs_sync_all()` writes back every dirty page and syncs every mount. The firmware-setup
+  reboot (F2 at the boot countdown) calls it; `reboot(2)` and power-off (PWR-2) must call it first too.
 - **Volume state:** ext4 sets the journal's needs-recovery flag before its first commit and clears it on sync. FAT sets
   the dirty bit in `FAT[1]` before the first change and clears it on sync after flushing the data and the FAT; exFAT
   does the same with `VolumeDirty`. A volume that was not cleanly unmounted is reported at mount
@@ -90,8 +143,7 @@ ELF file or a `#!` script. `make test` steps 6, 9, 10 and 12 use this to run the
   while mounted makes the volume read-only with one log line (`... read-only`), like Linux `errors=remount-ro`. An ext4
   volume with a bad primary superblock is mounted read-only from the backup in group 1. Step 12 of `make test` mounts a
   disk of such volumes.
-- Not done yet: flushing all mounts at shutdown and reboot (there is no `reboot(2)` yet, see PWR-2), `msync` (disk
-  files have no writable shared mappings yet), FUA writes.
+- Not done yet: FUA writes, a flusher that writes dirty data on a timer.
 
 ## ext2, ext3, ext4
 Layouts follow the kernel's "ext4 Data Structures and Algorithms" documentation and jbd2's on-disk format.
@@ -150,6 +202,8 @@ says (`< 4085` is FAT12, which is not supported, and `< 65525` is FAT16).
   directory gets its `..` entry rewritten). Rename over an existing name rewrites the target's short entry in one
   sector write, so the name never disappears (atomic save with write-then-rename works).
 - FSInfo (FAT32) is read at mount for the free count and next-free hint and written back on sync.
+- Inode numbers (`st_ino`, `d_ino`) come from the position of the file's directory entry, as Linux `vfat` does, so
+  they stay the same while the file is not renamed.
 - One FAT sector is cached; every FAT copy is updated on each change. Writes reach the device as data, then FAT,
   then directory entry.
 - Every operation holds the per-volume sleep lock; caller memory is copied through a 64 KiB buffer outside it.
@@ -172,7 +226,9 @@ Layouts follow Microsoft's "exFAT file system specification".
 Layouts follow the Linux-NTFS project's documentation and ntfs-3g's `layout.h`. Meant for Windows game libraries on
 a dual-boot disk.
 
-- Boot sector geometry checks, MFT mapped through its own runlist, update-sequence fixups on every multi-sector
+- Boot sector geometry checks (a sectors-per-cluster byte n above 0x80 means 2^(256 - n) sectors; like Linux ntfs3
+  only 0xF4 to 0xFF, at most 4096 sectors, are accepted, so a crafted byte cannot cause an oversized shift), MFT mapped
+  through its own runlist, update-sequence fixups on every multi-sector
   record, `$ATTRIBUTE_LIST` with extension records, resident and non-resident `$DATA` (runlists, sparse runs, bytes
   past the initialized size read as zeros).
 - Directories: `$INDEX_ROOT` plus `$INDEX_ALLOCATION` B+ trees, searched with `$UpCase` collation (case-insensitive
@@ -183,7 +239,7 @@ a dual-boot disk.
 | Item | Plan |
 |------|------|
 | Persistent root | `/` is ramfs; INST-1 installs to a GPT disk with an ext4 root |
-| Real dentries | the VFS has no dentry or open-file objects with reference counts yet (E1 VFS core); the name cache is a lookup accelerator only |
 | ext4 group commit | batch transactions from a kernel thread instead of two flushes per operation |
 | NTFS write, compressed files | not planned before the game layer needs them |
-| Flush at shutdown | PWR-2 adds `reboot(2)`; it must call `vfs_sync_all()` first |
+| Flush at shutdown | PWR-2 adds `reboot(2)` and power-off; they must call `vfs_sync_all()` first |
+| Writeback flusher | a kernel thread that writes dirty mapped pages and commits the ext4 journal on a timer |

@@ -25,8 +25,9 @@ Every syscall and the network thread hold the kernel lock, so the stack needs no
 only call `network_request_service()`.
 
 ## Network thread and timers
-The thread polls interfaces, processes deferred frames, refreshes links, runs expired timers and asks the kernel
-services thread to wake socket waiters. Then it sleeps until the next interrupt or the earliest timer deadline.
+The thread polls interfaces, processes deferred frames, refreshes links and runs expired timers. Then it sleeps until
+the next interrupt or the earliest timer deadline. A socket whose readiness changes is woken at once through the wait
+queue its UDP, raw or TCP object points to (`network_socket_wakeup`); no other socket is disturbed.
 Timers (`network_timer.c`) live in an AVL tree ordered by millisecond deadline; arming a timer that becomes the
 earliest wakes the thread. With nothing pending the stack costs no wakeups (rule 5).
 

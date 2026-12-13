@@ -58,8 +58,8 @@ int raw_receive(const ipv4_receive_information_t *information, const uint8_t *pa
         copy->destination_address = information->destination;
         copy->interface_index = information->interface->index;
         network_packet_queue_append(&socket->receive_queue, copy);
+        network_socket_wakeup(socket->wait_queue);
         delivered++;
     }
-    if (delivered) network_socket_wakeup();
     return delivered;
 }

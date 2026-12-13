@@ -204,6 +204,8 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define EPOLL_CTL_MOD 3
 #define EPOLLET      (1U << 31)
 #define EPOLLONESHOT (1U << 30)
+#define EPOLLWAKEUP  (1U << 29)
+#define EPOLLEXCLUSIVE (1U << 28)
 
 /* ── signals (asm/signal.h, asm-generic/siginfo.h) ── */
 #define SIGQUIT    3
@@ -226,6 +228,7 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define SIGXFSZ   25
 #define SIGWINCH  28
 #define SIGSYS    31
+#define SIGRTMIN  32   /* kernel value; glibc reserves 32 and 33 for itself */
 #define LINUX_SIGNAL_COUNT 64
 #define SIG_DFL   0
 #define SIG_IGN   1
@@ -242,6 +245,7 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define MINSIGSTKSZ 2048
 #define SI_USER     0
 #define SI_KERNEL   0x80
+#define SI_QUEUE    (-1)
 #define SI_TKILL    (-6)
 #define SEGV_MAPERR 1
 #define SEGV_ACCERR 2
@@ -271,6 +275,7 @@ typedef struct {
     int32_t __pad;
     union {
         struct { int32_t si_pid; uint32_t si_uid; int32_t si_status; } child;   // kill, SIGCHLD
+        struct { int32_t si_pid; uint32_t si_uid; uint64_t si_value; } queued;  // sigqueue, real-time signals
         struct { uint64_t si_addr; } fault;                                    // SIGSEGV, SIGILL...
         uint8_t __size[112];
     } fields;
@@ -372,6 +377,11 @@ struct sysinfo {
 #define MREMAP_MAYMOVE 1
 #define MREMAP_FIXED   2
 #define MADV_DONTNEED  4
+#define CLOSE_RANGE_UNSHARE 2
+#define CLOSE_RANGE_CLOEXEC 4
+#define MS_ASYNC       1
+#define MS_INVALIDATE  2
+#define MS_SYNC        4
 
 /* ── terminal ioctls (asm-generic/ioctls.h, termbits.h) ── */
 #define TCGETS     0x5401

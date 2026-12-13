@@ -15,12 +15,12 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `task.c/h` | `linux_process_t` (pid, pgid, sid, credentials, fd table, address space, signal actions, children) and `linux_thread_t` (tid, signal mask, clear_child_tid, robust list, wait entry, futex waiter). `linux_spawn` starts a program from a VFS path. |
 | `process_syscalls.c` | clone/clone3/fork/vfork, execve/execveat, exit/exit_group, wait4/waitid, ids, pgid/sessions, arch_prctl, set_tid_address, prctl |
 | `exec.c`, `elf_loader.c/h` | execve: `#!` scripts, ELF64 static and `PT_INTERP` (dynamic loader) images, the initial stack with argv/envp/auxv |
-| `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise. |
+| `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise/msync. |
 | `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
-| `futex.c` | FUTEX_WAIT/WAKE/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared), robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec |
-| `fd.c/h` | Open file objects (shared by `dup` and `fork`), fd tables with `FD_CLOEXEC`, `file_wait_ready` |
+| `futex.c` | FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared) on 256 hashed buckets, robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec |
+| `fd.c/h` | Open file descriptions (`open_file_t`, Linux `struct file`: vnode and dentry references, offset, flags; shared by `dup`, `fork` and `SCM_RIGHTS`), fd tables with `FD_CLOEXEC`, `fd_get_reference` for syscalls that sleep, `file_wait_ready` |
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
-| `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c`, `socket.h` | 16 KiB pipes; AF_UNIX stream sockets with `SCM_RIGHTS`; generic socket syscalls that dispatch to a socket family ([Sockets](#sockets)) |
+| `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c`, `socket.h` | 16 KiB pipes (writes up to `PIPE_BUF` = 4096 bytes are atomic; the write end polls writable with 4096 bytes free, as on Linux); AF_UNIX stream sockets with `SCM_RIGHTS`; generic socket syscalls that dispatch to a socket family ([Sockets](#sockets)) |
 | `inet_socket.c/h`, `tcp_socket.c`, `network_ioctl.c` | AF_INET families (UDP and raw, TCP) over `kernel/net`, `SIOCGIF*`/`SIOCSIF*` ioctls ([network-stack.md](network-stack.md)) |
 | `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create |
 | `time.c`, `system_syscalls.c` | clocks, nanosleep, clock setting and NTP adjustment; uname, sysinfo, rlimits, getrandom (ChaCha20 generator, [security.md](security.md#random-numbers-sec-5)) |
@@ -32,15 +32,15 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | Area | Syscalls | Status |
 |------|----------|--------|
 | Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT; SYSVSEM, PTRACE, UNTRACED, DETACHED and IO are accepted; namespace, pidfd and cgroup flags fail with `EINVAL`), clone3, set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
-| Futex | futex: WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, with and without FUTEX_PRIVATE_FLAG | done; no PI futexes |
+| Futex | futex: WAIT, WAKE, WAKE_OP, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, with and without FUTEX_PRIVATE_FLAG | done; no PI futexes |
 | Processes | fork, vfork, execve, execveat, personality (ADDR_NO_RANDOMIZE), wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME), getrusage | done |
 | Scheduling | sched_yield, sched_setaffinity, sched_getaffinity (real 64-CPU masks), getcpu, getpriority, setpriority (nice per thread, EEVDF weights) | done; no SCHED_FIFO/SCHED_RR |
 | Credentials | getuid/getgid/geteuid/getegid, setuid/setgid/setreuid/setregid/setresuid/setresgid, getresuid/getresgid, getgroups | single user: values are stored, nothing is checked |
 | Signals | rt_sigaction (SA_SIGINFO, SA_RESTART, SA_NODEFER, SA_RESETHAND, SA_ONSTACK, SA_RESTORER), rt_sigprocmask, rt_sigpending, rt_sigtimedwait, rt_sigsuspend, rt_sigreturn, sigaltstack, kill (pid, 0, -1, -pgid) | done; SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGTRAP from CPU faults; SIGCHLD on child exit |
-| Memory | mmap (anonymous, file, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_PRIVATE, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_GROWSDOWN; other flags are ignored), munmap, mprotect, mremap, brk, madvise (MADV_DONTNEED zeroes), mlock/munlock (accepted) | done; copy-on-write fork, private file pages shared through the page cache |
-| Files | read, write, pread64, pwrite64, readv, writev, preadv, pwritev, open, openat, creat, close, close_range, lseek, stat, fstat, lstat, newfstatat, statx, access, faccessat, faccessat2, getdents64, truncate, ftruncate, mkdir(at), rmdir, unlink(at), rename(at/at2), symlink(at), readlink(at), chdir, fchdir, getcwd, utimensat, sync, syncfs, fsync, fdatasync, ioctl (TCGETS, TIOCGWINSZ, FIONBIO, FIOCLEX, FIONCLEX, FIONREAD), chmod/fchmod/fchmodat, chown/lchown/fchownat | done; `stat`/`statx` report `st_rdev` for device nodes (DRM 226:0 and 226:128); modes and owners are kept in memory only, nothing checks them; the sync calls write the filesystem back and flush the disk cache ([filesystems.md](filesystems.md#durability-and-corrupt-disks)) |
+| Memory | mmap (anonymous, file, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_PRIVATE, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_GROWSDOWN; other flags are ignored), munmap, mprotect, mremap, brk, madvise (MADV_DONTNEED zeroes), msync (MS_SYNC, MS_ASYNC, MS_INVALIDATE), mlock/munlock (accepted) | done; copy-on-write fork, private file pages shared through the page cache, shared disk-file mappings written back by msync and fsync |
+| Files | read, write, pread64, pwrite64, readv, writev, preadv, pwritev, open, openat, creat, close, close_range (`CLOSE_RANGE_CLOEXEC`, `CLOSE_RANGE_UNSHARE`), lseek, stat, fstat, lstat, newfstatat, statx, access, faccessat, faccessat2, getdents64, truncate, ftruncate, mkdir(at), rmdir, unlink(at), rename(at/at2), symlink(at), readlink(at), chdir, fchdir, getcwd, utimensat, sync, syncfs, fsync, fdatasync, ioctl (TCGETS, TIOCGWINSZ, FIONBIO, FIOCLEX, FIONCLEX, FIONREAD), chmod/fchmod/fchmodat, chown/lchown/fchownat | done; `pread`/`pwrite`/`preadv`/`pwritev` never move the shared file offset (`pwrite` appends on `O_APPEND` files, as on Linux); paths keep `..` until the walk has resolved the symlinks before it, and the cwd is stored as the canonical name of its dentry; a last component of `.` or `..` gives the Linux errors (`rmdir`: EINVAL/ENOTEMPTY, `unlink`: EISDIR, create: EEXIST, rename: EBUSY); `rename` refuses a directory into its own subtree (EINVAL) and mismatched types (ENOTDIR/EISDIR); `stat`/`statx` report `st_rdev` for device nodes (DRM 226:0 and 226:128); modes and owners are kept in memory only, nothing checks them; the sync calls write the filesystem back and flush the disk cache ([filesystems.md](filesystems.md#durability-and-corrupt-disks)) |
 | Descriptors | dup, dup2, dup3, fcntl (F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_GETLK, F_SETLK, F_SETLKW, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW), flock, pipe, pipe2 | done; locks see [File locks](#file-locks) |
-| Events | poll, ppoll, select, pselect6, epoll_create(1), epoll_ctl, epoll_wait, epoll_pwait, epoll_pwait2, eventfd, eventfd2 (EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC), timerfd_create/settime/gettime (TFD_TIMER_ABSTIME), memfd_create | done; level-triggered epoll, EPOLLET and EPOLLONESHOT are accepted |
+| Events | poll, ppoll, select, pselect6, epoll_create(1), epoll_ctl, epoll_wait, epoll_pwait, epoll_pwait2, eventfd, eventfd2 (EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC), timerfd_create/settime/gettime (TFD_TIMER_ABSTIME), memfd_create | done; an epoll interest belongs to the open file and goes away with its last release (Linux `eventpoll_release`); nesting loops and more than 4 levels give `ELOOP`; EPOLLET reports a ready file again only after new I/O (a global I/O sequence, so an unrelated event can repeat an edge); EPOLLONESHOT. All waiters still share one I/O wait queue (REV-6) |
 | Sockets | socket, socketpair, bind, listen, accept, accept4, connect, sendto, recvfrom, sendmsg, recvmsg, sendmmsg, recvmmsg (MSG_WAITFORONE), shutdown, getsockname, getpeername, setsockopt, getsockopt | AF_UNIX stream done; AF_INET `SOCK_STREAM` (TCP), `SOCK_DGRAM` (UDP), `SOCK_RAW` done ([Sockets](#sockets)); AF_NETLINK `NETLINK_ROUTE` done, uevent and generic netlink sockets without producers ([Sockets](#sockets)) |
 | Time | clock_gettime (MONOTONIC, REALTIME, BOOTTIME, *_RAW, *_COARSE, PROCESS/THREAD_CPUTIME_ID), clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time, clock_settime, settimeofday, adjtimex, clock_adjtime | done; nanosecond clocks, sleeps wake within about 0.3 ms; no vDSO. Setting the clock needs uid 0 (`EPERM` otherwise). adjtimex keeps the NTP fields (status, frequency, errors, time constant, TAI): `ADJ_SETOFFSET` and `clock_settime` step the clock, `ADJ_FREQUENCY` changes its rate (at most 500 ppm), `ADJ_OFFSET` (with `STA_PLL`) and `ADJ_OFFSET_SINGLESHOT` slew at 500 ppm; there is no PLL/FLL loop, so an NTP client converges by its own corrections. The CMOS clock is not written back |
 | System | uname, sysinfo, getrlimit, setrlimit, prlimit64, getrandom | done |
@@ -62,7 +62,10 @@ Private file mappings (ELF segments, shared libraries) map whole file pages read
 `vnode_ops.read_page`: the boot-module page for glibc in `/lib`, the ramfs page, or the page cache for ext4/FAT, so
 every process shares one copy until it writes (see [memory.md](memory.md#user-memory-copy-on-write-and-the-page-cache)).
 Futex waiters on private memory are keyed by (address space, virtual address), because copy-on-write moves the page;
-on shared memory by physical address. `CLONE_THREAD` puts the thread in the caller's thread group: `getpid`
+on shared memory by physical address. A key hashes (Fibonacci hashing) to one of 256 buckets, each a FIFO list with its
+own spinlock; requeue takes both bucket locks in address order. `FUTEX_WAKE_OP` changes the second word with a
+`lock cmpxchg` loop on user memory and decodes its argument like Linux: 12-bit operand and comparison argument
+sign-extended, an `OPARG_SHIFT` shift above 31 masked to 5 bits, an unknown operation or comparison `-ENOSYS`. `CLONE_THREAD` puts the thread in the caller's thread group: `getpid`
 returns the group leader's pid, and `exit_group` or a fatal signal ends every thread. A new kernel thread starts in
 `thread_entry_trampoline` like every other thread. The child's `trap_frame_t` sits just below its kernel stack top, and
 `linux_thread_start` returns to user mode through it. The FS base (TLS) and the FXSAVE area are saved and restored per
@@ -76,19 +79,37 @@ to `clear_child_tid` and futex-wakes it. Both fields are cleared first, and a fa
 address cannot crash the kernel or reach the next image. Then the process becomes a zombie, orphaned children are detached (zombies among them are freed; there is no init reaper yet), and the parent gets
 SIGCHLD and is woken in `wait4`.
 
+Lifetime (SMP-safe, see [scheduler.md](scheduler.md#thread-teardown)): a dying thread only marks itself dead and
+switches away; the CPU that switched away hands it to the reaper, which frees its kernel stack and `linux_thread_t`.
+A `linux_process_t` holds one reference for its zombie (dropped by `wait4`/`waitid` or an ignoring parent) and one per
+thread not yet freed; the address space goes with the last freed thread, because only then has no CPU its page map
+loaded. A multithreaded `execve` first kills the other threads and waits (killable) until the reaper has freed them; a
+second `execve` meanwhile, or a pending fatal signal, gives `-EAGAIN` (Linux `de_thread`). `clone` fails with `-EINTR`
+once the caller is being killed, and a `vfork` parent's wait is killable.
+
 ## Signals
-Each process has 64 `sigaction` slots. Each thread has a mask, a pending set and one `siginfo` per signal (the
-process has a shared pending set too). A signal sent twice before delivery is delivered once, real-time signals too. Signals go out on the way back to user mode, after a syscall or an exception. The kernel
+Each process has 64 `sigaction` slots. Each thread has a mask and a pending set (the process has a shared pending set
+too). A standard signal sent twice before delivery is delivered once; every real-time signal (`SIGRTMIN` and up) is
+queued with its `siginfo` and `si_value` (`rt_sigqueueinfo`, `rt_tgsigqueueinfo`), at most 1024 per process; past that
+a `kill` still sets the bit without data and a `sigqueue` gets `-EAGAIN`. Fault signals are dequeued first, then the
+lowest number. A signal is dropped as ignored only if the target does not block it (the leader thread's mask for a
+process signal); `sigtimedwait` keeps the old mask in `real_blocked`, so a blocked default-ignored SIGCHLD still reaches
+it. A fault signal raised while blocked or ignored resets the handler to `SIG_DFL` and kills (Linux `force_sig`).
+Timespecs saturate at `KTIME_MAX`, so `sleep infinity` sleeps. Signals go out on the way back to user mode, after a syscall or an exception. The kernel
 builds an `rt_sigframe` (return address = `sa_restorer`, `siginfo_t`, `ucontext_t` with the FXSAVE state) on the user
 stack or the alternate stack. A blocked syscall returns `-EINTR`. It is restarted when the handler has `SA_RESTART` and
-the call returned `-ERESTARTSYS`. CPU faults in user mode become SIGSEGV (`SEGV_MAPERR`/`SEGV_ACCERR`), SIGBUS, SIGFPE,
+the call returned `-ERESTARTSYS` on the syscall path (`frame->vector` holds the syscall number, Linux `orig_ax`;
+`rt_sigreturn` sets it to -1, so a restored `-ERESTARTSYS` is never restarted). CPU faults in user mode become SIGSEGV (`SEGV_MAPERR`/`SEGV_ACCERR`), SIGBUS, SIGFPE,
 SIGILL or SIGTRAP through `idt_set_exception_hook`.
 
 ## Memory
 `address_space_t` keeps a sorted list of regions (start, end, protection, flags, backing vnode and offset). Pages are
 mapped on first touch by `address_space_handle_fault`. File mappings read from the vnode on fault. `MAP_SHARED` file
 mappings of mappable vnodes (memfd, `/dev/shm`, `/dev/fb0`) map the backing pages themselves, so writes show up in the
-file. `brk` grows a dedicated heap region.
+file. `MAP_SHARED` mappings of ext4, FAT and exFAT files map page cache pages; `munmap`, exit and `msync` pass the
+CPU's dirty bits to the page cache, and `msync(MS_SYNC)`, `fsync` and `sync` write those pages to the disk
+([filesystems.md](filesystems.md#durability-and-corrupt-disks)). A region holds a vnode reference, so a mapped file
+stays alive after `close` and `unlink`. `brk` grows a dedicated heap region.
 
 **Layout and ASLR (SEC-6).** Every `execve` picks a new layout (`address_space_choose_layout`) with the same entropy
 as Linux x86-64:
@@ -113,20 +134,40 @@ nanoseconds (the thread's own timer event on a one-shot per-CPU timer queue, see
 `linux_sleep_until(nanoseconds)` sleeps to an exact deadline; `linux_sleep(tick)` and the poll, futex and timerfd
 timeouts still count in 10 ms ticks.
 
-- `linux_wait_queue_t` is a list of `linux_wait_entry_t`. The entry is embedded in `linux_thread_t`, so waiting
-  never allocates. `linux_wait_queue_sleep` returns `WAIT_WOKEN`, `WAIT_INTERRUPTED` (a signal is pending) or
-  `WAIT_TIMED_OUT`. Futexes, `wait4` and vfork use their own queues.
-- File readiness (pipes, sockets, eventfd, timerfd, epoll) uses one global queue: `linux_io_wait(deadline)` and
-  `linux_io_notify()`. Waiters re-check their condition after every notify. `file_wait_ready(file, events)` turns this
-  into blocking read/write with `O_NONBLOCK` (`-EAGAIN`) and signal (`-ERESTARTSYS`) handling. Timers (timerfd,
-  sockets whose peer lives in the kernel, the TCP/IP stack) have no notify source yet, so those waiters also wake on
-  the next tick that matters.
+- `linux_wait_queue_t` is a doubly linked list of `linux_wait_entry_t` (add and remove are O(1)). An entry either
+  wakes its thread or runs a callback (`wake`), and exclusive entries sit at the tail: `linux_wait_queue_wake(queue,
+  events)` runs every non-exclusive entry and stops at the first exclusive one that woke (Linux wake-one). A thread
+  sleeping on one queue uses the entry embedded in `linux_thread_t`; `linux_wait_queue_sleep` returns `WAIT_WOKEN`,
+  `WAIT_INTERRUPTED` (a signal is pending) or `WAIT_TIMED_OUT`. Futexes, `wait4` and vfork use their own queues.
+- **Per-object queues.** Every pollable object owns its queues and wakes them with the events that changed: pipes
+  (readers and writers), AF_UNIX endpoints, AF_INET sockets (woken by a TCP notify hook in the network thread),
+  eventfd, timerfd (a kernel timer event), epoll instances, evdev devices, DRM clients, ALSA PCM streams and the ALSA
+  timer. A write to one pipe wakes only that pipe's readers. Interrupt handlers and timer callbacks cannot take the
+  kernel lock, so they call `linux_wait_queue_wake_deferred`: the queue goes on a spinlock-protected list that the
+  services thread drains (`KERNEL_SERVICE_IO_NOTIFY`); an object whose queue may be on that list calls
+  `linux_wait_queue_destroy` before it is freed. There is no signalfd yet.
+- **Poll tables** (Linux `poll_table`). `poll(file, table)` reports the ready mask and calls `poll_wait(table, queue)`
+  for every queue it depends on. `poll`, `select` and blocking I/O use a `poll_set_t`: the first pass adds an entry
+  (holding a file reference) on each registered queue, later passes only re-check, and the thread sleeps until an
+  entry wakes it, a signal or the deadline. `file_wait_ready(file, events)` turns this into blocking read/write with
+  `O_NONBLOCK` (`-EAGAIN`) and signal (`-ERESTARTSYS`) handling. `MSG_DONTWAIT` sets `call_nonblocking` on the
+  calling thread for that one call (`file_nonblocking`), so it never changes the shared open file another thread may
+  be blocked on.
+- **epoll** (`poll_syscalls.c`, Linux `eventpoll.c`). Interests live in an AVL tree keyed by (file, fd), so
+  `epoll_ctl` is O(log n), and on a list in the watched file, so its last release drops them. Adding an interest
+  polls the file with a table that hooks a callback entry onto each of its queues. The callback puts the interest on
+  the instance's ready list in O(1) and wakes the instance's waiters, so `epoll_wait` visits only the ready list:
+  O(ready), not O(watched). Each ready interest is polled again before it is reported; level-triggered ones go back
+  to the tail, edge-triggered ones wait for the next callback, `EPOLLONESHOT` ones are disabled until
+  `EPOLL_CTL_MOD`, and `EPOLLEXCLUSIVE` hooks are exclusive entries (only allowed with `EPOLL_CTL_ADD`, not on epoll
+  files, `EINVAL` for `MOD`). An epoll file is readable when an interest on its ready list is ready; nesting is
+  limited to 4 levels and loops give `ELOOP`.
 
 **Unifying with platform wait queues.** The platform `wait_queue_t` (`kernel/sched/sched.h`, see
 [drivers/platform.md](drivers/platform.md)) checks a condition under its own spinlock and cannot time out or be
 interrupted. `wait.c` needs no lock of its own today because every caller holds the kernel lock. When it gains a deadline and a "signal pending" check, `linux_wait_queue_t` can become a thin wrapper:
 `linux_wait_queue_sleep` would call `wait_queue_wait` with a condition that reads `entry->woken` or the pending signal
-mask. `linux_io_notify` would be replaced by per-file queues that drivers wake from their interrupt handlers.
+mask.
 
 ## File locks
 Code: `kernel/linux/file_lock.c`. `fcntl` record locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`), open-file-description locks

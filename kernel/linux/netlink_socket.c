@@ -171,7 +171,7 @@ static int readable(open_file_t *file) {
 static void deliver(netlink_socket_t *socket, const uint8_t *data, uint32_t length, const netlink_origin_t *origin) {
     if (socket->receive_queue.bytes + length > socket->socket_options.receive_buffer) {
         if (!(socket->options & (1u << NETLINK_NO_ENOBUFS))) socket->overrun = 1;
-        network_socket_wakeup();
+        linux_wait_queue_wake(&socket->common.queue, LINUX_WAKE_ALL);
         return;
     }
     network_packet_t *packet = network_packet_allocate(0, length);
@@ -180,7 +180,7 @@ static void deliver(netlink_socket_t *socket, const uint8_t *data, uint32_t leng
     packet->source_address = origin->sender_port;
     packet->destination_address = origin->group;
     network_packet_queue_append(&socket->receive_queue, packet);
-    network_socket_wakeup();
+    linux_wait_queue_wake(&socket->common.queue, LINUX_WAKE_ALL);
 }
 
 static void broadcast(int protocol, const uint8_t *data, uint32_t length, const netlink_origin_t *origin) {
@@ -605,8 +605,10 @@ static int64_t netlink_get_option(open_file_t *file, socket_option_t *option) {
     return socket_option_put_integer(option, (socket->options >> option->name) & 1);
 }
 
-static int netlink_poll(open_file_t *file) {
-    return POLLOUT | POLLWRNORM | (readable(file) ? POLLIN | POLLRDNORM : 0) | (((netlink_socket_t *)file->private_data)->overrun ? POLLERR : 0);
+static int netlink_poll(open_file_t *file, poll_table_t *table) {
+    netlink_socket_t *socket = file->private_data;
+    poll_wait(table, &socket->common.queue);
+    return POLLOUT | POLLWRNORM | (readable(file) ? POLLIN | POLLRDNORM : 0) | (socket->overrun ? POLLERR : 0);
 }
 
 static int64_t netlink_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {

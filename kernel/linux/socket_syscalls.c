@@ -34,8 +34,9 @@ static int unix_peer_finished(const unix_sock_t *socket) {
     return socket->state == SOCK_ST_DISCONNECTED || (socket->peer && socket->peer->write_shutdown);
 }
 
-static int unix_poll(open_file_t *file) {
+static int unix_poll(open_file_t *file, poll_table_t *table) {
     unix_sock_t *socket = file->private_data;
+    poll_wait(table, &socket->queue);
     if (socket->state == SOCK_ST_LISTENING) return socket->aq_head != socket->aq_tail ? POLLIN : 0;
     if (socket->state == SOCK_ST_UNBOUND) return POLLOUT | POLLHUP;
     int ready = 0;
@@ -44,12 +45,6 @@ static int unix_poll(open_file_t *file) {
     if (socket->peer && ring_free(socket->peer)) ready |= POLLOUT;
     if (socket->state == SOCK_ST_DISCONNECTED) ready |= POLLERR;
     return ready;
-}
-
-/* The in-kernel Wayland server never notifies, so sockets talking to it are re-polled every tick. */
-static uint64_t unix_next_event(open_file_t *file) {
-    unix_sock_t *socket = file->private_data;
-    return (socket->peer && !socket->peer->has_file) ? tick_count + 1 : 0;
 }
 
 static int64_t unix_receive(open_file_t *file, void *buffer, uint64_t count, int peek) {
@@ -61,7 +56,6 @@ static int64_t unix_receive(open_file_t *file, void *buffer, uint64_t count, int
     if (count > UNIX_BUF_SZ) count = UNIX_BUF_SZ;
     int64_t received = peek ? (int64_t)ring_peek(socket, buffer, (uint32_t)count)
                             : unix_rx_pop(socket, buffer, (uint32_t)count);
-    if (received && !peek) linux_io_notify();
     return received;
 }
 
@@ -84,7 +78,6 @@ static int64_t unix_send(open_file_t *file, const void *buffer, uint64_t count, 
         uint64_t chunk = count - sent;
         if (chunk > UNIX_BUF_SZ) chunk = UNIX_BUF_SZ;
         sent += (uint64_t)unix_rx_push(socket->peer, source + sent, (uint32_t)chunk);
-        linux_io_notify();
     }
     return (int64_t)sent;
 }
@@ -102,21 +95,25 @@ static void unix_release(open_file_t *file) {
     if (socket->peer) {
         socket->peer->state = SOCK_ST_DISCONNECTED;
         socket->peer->peer  = NULL;
+        unix_sock_wake(socket->peer, POLLIN | POLLHUP | POLLERR);
     }
     if (socket->state == SOCK_ST_LISTENING) {
         while (socket->aq_head != socket->aq_tail) {
             unix_sock_t *pending = socket->accept_q[socket->aq_head];
             socket->aq_head = (socket->aq_head + 1) % UNIX_ACCEPT_Q;
-            if (pending->peer) { pending->peer->state = SOCK_ST_DISCONNECTED; pending->peer->peer = NULL; }
+            if (pending->peer) {
+                pending->peer->state = SOCK_ST_DISCONNECTED;
+                pending->peer->peer  = NULL;
+                unix_sock_wake(pending->peer, POLLIN | POLLHUP | POLLERR);
+            }
             unix_sock_free(pending);
         }
     }
     unix_sock_free(socket);
-    linux_io_notify();
 }
 
 static const file_operations_t unix_operations = {
-    .read = unix_read, .write = unix_write, .poll = unix_poll, .next_event_tick = unix_next_event,
+    .read = unix_read, .write = unix_write, .poll = unix_poll,
     .ioctl = unix_ioctl, .release = unix_release,
 };
 
@@ -230,13 +227,22 @@ int64_t socket_wait(open_file_t *file, int (*ready)(open_file_t *file), int flag
     socket_common_t *socket = file->private_data;
     uint64_t timeout = sending ? socket->send_timeout_ticks : socket->receive_timeout_ticks;
     uint64_t deadline = timeout ? tick_count + timeout : 0;
-    for (;;) {
-        if (ready(file)) return 0;
-        if ((file->status_flags & O_NONBLOCK) || (flags & MSG_DONTWAIT)) return -EAGAIN;
-        if (deadline && tick_count >= deadline) return -EAGAIN;
+    if (ready(file)) return 0;
+    if ((file->status_flags & O_NONBLOCK) || (flags & MSG_DONTWAIT)) return -EAGAIN;
+    poll_set_t set;
+    poll_set_initialize(&set);
+    int64_t result = 0;
+    for (int pass = 0; ; pass++) {
+        set.woken = 0;
+        poll_set_file(&set, file, pass == 0);   // registers the socket's wait queue on the first pass
+        if (ready(file)) break;
+        if (set.error) { result = set.error; break; }
+        if (deadline && tick_count >= deadline) { result = -EAGAIN; break; }
         // Linux restarts only waits without a timeout (sock_intr_errno).
-        if (linux_io_wait(deadline) == WAIT_INTERRUPTED) return timeout ? -EINTR : -ERESTARTSYS;
+        if (poll_set_sleep(&set, deadline) == WAIT_INTERRUPTED) { result = timeout ? -EINTR : -ERESTARTSYS; break; }
     }
+    poll_set_finish(&set);
+    return result;
 }
 
 /* read and write already bounced the payload into kernel memory (file_syscalls.c). */
@@ -422,7 +428,7 @@ static int64_t unix_connect(open_file_t *file, const socket_address_t *address) 
     string_copy(server->path, path, UNIX_PATH_MAX);
     listener->accept_q[listener->aq_tail] = server;
     listener->aq_tail = next;
-    linux_io_notify();
+    unix_sock_wake(listener, POLLIN);
     return 0;
 }
 
@@ -639,7 +645,6 @@ static int64_t unix_receive_payload(message_call_t *call) {
         uint64_t copied = vector_copy(&call->cursor, bounce, (uint64_t)result, 1);
         if (consume_after_copy && copied) {
             unix_rx_pop(socket, bounce, (uint32_t)copied);
-            linux_io_notify();
         }
         received += (int64_t)copied;
         if (call->cursor.fault) { if (!received) received = -EFAULT; break; }
@@ -878,7 +883,8 @@ static int64_t sys_shutdown(int64_t fd, uint64_t how) {
     unix_sock_t *socket = file->private_data;
     if (socket->state != SOCK_ST_CONNECTED && socket->state != SOCK_ST_DISCONNECTED) return -ENOTCONN;
     if (how != SHUT_RD) socket->write_shutdown = 1;
-    linux_io_notify();
+    if (socket->peer) unix_sock_wake(socket->peer, POLLIN | POLLHUP);
+    unix_sock_wake(socket, LINUX_WAKE_ALL);
     return 0;
 }
 

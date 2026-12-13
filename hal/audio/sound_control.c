@@ -138,8 +138,9 @@ static int64_t control_read(vnode_t *vnode, void *buffer, uint64_t offset, uint6
     return -EAGAIN;
 }
 
-static int control_poll(vnode_t *vnode, int events) {
-    (void)vnode; (void)events;
+/* No control events are generated yet, so nothing ever wakes a poller. */
+static int control_poll(vnode_t *vnode, int events, struct poll_table *table) {
+    (void)vnode; (void)events; (void)table;
     return 0;
 }
 

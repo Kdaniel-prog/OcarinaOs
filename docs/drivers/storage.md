@@ -72,6 +72,9 @@ reused. So a driver never returns from a timeout while the device can still touc
 - **NVMe:** completions are matched by command identifier, and stale ones from an earlier command are skipped. On a
   timeout the controller is reset (`CC.EN = 0` ends every outstanding command) and the I/O queues are created again.
 - **virtio-blk:** the device is reset (status 0, which stops all queue access) and the disk goes offline.
+- **ATA PIO:** after the soft reset at boot the driver sleeps until the drive leaves BSY (up to 31 s, the ATA limit),
+  because QEMU finishes the reset later and drops an IDENTIFY sent before. Data transfers poll with a 1 s limit. `FLUSH CACHE` sleeps a tick between status checks for up to
+  30 s (Linux's command timeout), because the drive (or QEMU's host `fdatasync`) may write back a large cache.
 - If a device cannot be stopped, the driver returns `BLOCK_TRANSFER_DEVICE_STUCK`. The block layer then leaves the
   64 KiB bounce buffer to the device and allocates a new one, and the driver fails every later request at once.
 
@@ -84,7 +87,9 @@ Slow state changes that raise no interrupt (controller reset, port spin-up, BIOS
 for short register handshakes and for code that runs before the scheduler.
 
 DMA memory comes from `dma_allocate` (`kernel/mm/dma.c`): zeroed, physically contiguous pages reached through the
-HHDM. Descriptor writes are ordered before the doorbell with `dma_memory_barrier`.
+HHDM. Descriptor writes are ordered before the doorbell with `dma_memory_barrier`. Never hand a stack buffer to a
+device or to `virt_to_phys`: kernel stacks live outside the HHDM ([../security.md](../security.md#kernel-stacks-sec-7)).
+`block_read` and `block_write` accept any kernel buffer, stack included, because they copy through the bounce buffer.
 
 ## ATA PIO (`hal/storage/ata.c`)
 Primary legacy IDE channel (ports 0x1F0/0x3F6), master and slave, 28-bit LBA, 512-byte sectors, at most 255

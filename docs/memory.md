@@ -82,17 +82,27 @@ unmap) and `PTE_COPY_ON_WRITE` (the page is shared read-only; a write gets a pri
   read-only and copy-on-write: boot modules (glibc in `/lib`, no reference needed, they live forever), ramfs pages, or
   the page cache for ext4 and FAT. So each library page exists once however many processes map it. The partial last
   page of a segment (file data followed by zeroed `.bss`) is still a private copy.
-- **Page cache** (`kernel/vfs/page_cache.c`): a 1024-bucket hash of (vnode, page index) → page, plus an LRU list.
+- **Page cache** (`kernel/vfs/page_cache.c`): each vnode indexes its cached pages with a radix tree of 64-slot
+  nodes and a present bitmap per node (like Linux's xarray). A file with only page 0 cached needs no node, and the
+  tree shrinks when its upper levels hold only slot 0. Lookup costs O(tree height); truncate and eviction visit only
+  the cached pages inside the range (`tree_next` finds the next one by bitmap). Dirty pages sit on a global list for
+  `sync` and on the vnode's own list for `fsync`/`msync`. One global LRU list feeds reclaim; the split
+  active/inactive lists come with the reclaim thread (MEM-3).
   `page_cache_read_page` returns the page with a reference for the mapping; a miss reads the page with `vfs_read`
-  outside the lock. `vfs_write` and `vfs_truncate` drop the cached pages they change (mappings keep their old copy, as
-  `MAP_PRIVATE` allows). Disk vnodes are never freed (ext2 and FAT keep them cached), so a vnode pointer is a stable key.
-- **Reclaim.** A cached page whose reference count is 1 is used by no mapping. `page_allocate_reclaiming` (every user
+  outside the lock. `vfs_write` copies the written bytes into cached pages, so private mappings that have not copied
+  a page yet see the new data (as on Linux); `vfs_truncate` drops the pages past the new end. A filesystem drops a
+  vnode's pages when it frees the vnode, so a vnode pointer is a stable key while pages are cached.
+- **Shared file pages:** `page_cache_shared_page` hands the same pages to `MAP_SHARED` mappings of ext4, FAT and
+  exFAT files. `vfs_read` copies shared-mapped pages over what the disk returned. The PTE dirty bit goes to the page
+  cache (`page_cache_mark_dirty`) at `munmap`, exit and `msync`; dirty pages sit on a list and `page_cache_write_back`
+  writes them at `msync(MS_SYNC)`, `fsync`, `sync` and when the vnode is freed
+  ([filesystems.md](filesystems.md#durability-and-corrupt-disks)).
+- **Reclaim.** A cached page whose reference count is 1 is used by no mapping; dirty pages wait for their write-back. `page_allocate_reclaiming` (every user
   page allocation) frees up to 32 such pages, oldest first, when free RAM drops under 1/64 of RAM (at least 1 MiB) or
   an allocation fails. `MemAvailable` = free + cached pages, `Cached` = page-cache pages.
 
-Not done yet (backlog S6): writable `MAP_SHARED` of ext4/FAT files through the cache with writeback on
-`msync`/`munmap`/`fsync`, `read`/`write` through the cache, a metadata buffer cache, readahead, two-list LRU or
-CLOCK-Pro, and a writeback thread.
+Not done yet (backlog S6): `read`/`write` served from the cache (they still go to the disk and only keep the cache
+current), a metadata buffer cache, readahead, two-list LRU or CLOCK-Pro, and a writeback thread.
 
 ## Accounting
 

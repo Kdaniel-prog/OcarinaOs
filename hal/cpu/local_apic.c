@@ -3,6 +3,7 @@
 #include "msr.h"
 #include "idt.h"
 #include "per_cpu.h"
+#include "spinlock.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/vmm.h"
 
@@ -85,11 +86,13 @@ void local_apic_end_of_interrupt(void) {
     local_apic_write(LOCAL_APIC_REGISTER_EOI, 0);
 }
 
-/* The delivery-status bit clears within a few bus cycles once the previous IPI is accepted. */
+/* Interrupts stay off across the two ICR writes: a handler that sends an IPI in between would redirect this one. */
 void local_apic_send_ipi(uint32_t destination_apic_id, uint8_t vector) {
+    uint64_t flags = interrupts_save_and_disable();
     while (local_apic_read(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW) & LOCAL_APIC_DELIVERY_PENDING) __asm__ volatile("pause");
     local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_HIGH, destination_apic_id << LOCAL_APIC_DESTINATION_SHIFT);
     local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW, vector);
+    interrupts_restore(flags);
 }
 
 void local_apic_timer_start_counting(void) {

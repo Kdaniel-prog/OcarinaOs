@@ -85,6 +85,7 @@ struct tcp_connection {
     int                     error, soft_error;
     int                     was_connected, orphaned;
     int                     stack_reference;          // the tables hold a reference until tcp_done
+    struct linux_wait_queue *wait_queue;   // the owning socket's waiters, NULL until accepted and after release
     /* Listening sockets: children in SYN-RECEIVED and the accept queue; children point back. */
     struct tcp_connection  *parent;
     struct tcp_connection  *accept_head, *accept_tail, *accept_next;
@@ -307,6 +308,14 @@ static void accept_queue_remove(tcp_connection_t *listener, tcp_connection_t *ch
     listener->accept_count--;
 }
 
+/* Wakes the socket of the connection and, for a connection not accepted yet, its listener's socket. */
+static void connection_wakeup(tcp_connection_t *connection) {
+    network_socket_wakeup(connection->wait_queue);
+    if (connection->parent) network_socket_wakeup(connection->parent->wait_queue);
+}
+
+void tcp_set_wait_queue(tcp_connection_t *connection, struct linux_wait_queue *queue) { connection->wait_queue = queue; }
+
 static void detach_from_parent(tcp_connection_t *connection) {
     tcp_connection_t *parent = connection->parent;
     if (!parent) return;
@@ -326,7 +335,7 @@ static void tcp_done(tcp_connection_t *connection) {
     hash_remove(connection);
     bind_remove(connection);
     ring_free(&connection->send_queue);
-    network_socket_wakeup();
+    connection_wakeup(connection);
     connection_put(connection);
 }
 
@@ -573,7 +582,7 @@ static void enter_time_wait(tcp_connection_t *connection) {
     network_timer_cancel(&connection->keepalive_timer);
     ring_free(&connection->send_queue);
     network_timer_arm_in(&connection->state_timer, TCP_TIME_WAIT_LENGTH);
-    network_socket_wakeup();
+    connection_wakeup(connection);
 }
 
 /* ── Application side ────────────────────────────────────────────────── */
@@ -739,12 +748,12 @@ int tcp_shutdown(tcp_connection_t *connection, int read, int write) {
     if (connection->state == TCP_CLOSED || connection->state == TCP_SYN_SENT) return -ENOTCONN;
     if (read) {
         connection->read_shut_down = 1;
-        network_socket_wakeup();
+        connection_wakeup(connection);
     }
     if (write && !connection->fin_requested) {
         connection->fin_requested = 1;
         tcp_output(connection);
-        network_socket_wakeup();
+        connection_wakeup(connection);
     }
     return 0;
 }
@@ -888,7 +897,7 @@ static void become_established(tcp_connection_t *connection, const segment_t *se
     connection->congestion_window = minimum(10u * connection->send_mss, maximum(2u * connection->send_mss, 14600));
     network_timer_cancel(&connection->retransmit_timer);
     arm_keepalive(connection);
-    network_socket_wakeup();
+    connection_wakeup(connection);
 }
 
 static void listen_receive(tcp_connection_t *listener, const ipv4_receive_information_t *information, const tcp_header_t *header,
@@ -1005,7 +1014,7 @@ static void process_fin(tcp_connection_t *connection) {
     default:
         break;
     }
-    network_socket_wakeup();
+    connection_wakeup(connection);
 }
 
 /* Moves out-of-order data that now continues the stream into the receive queue. */
@@ -1054,7 +1063,7 @@ static void process_data(tcp_connection_t *connection, const segment_t *segment)
             if (ring_append(&connection->receive_queue, segment->data, segment->data_length) < 0) return;
             connection->receive_next += segment->data_length;
             drain_out_of_order(connection);
-            network_socket_wakeup();
+            connection_wakeup(connection);
         } else {
             store_out_of_order(connection, segment);
         }
@@ -1127,7 +1136,7 @@ static int process_ack(tcp_connection_t *connection, const segment_t *segment) {
         congestion_on_new_ack(connection, acknowledged);
         if (connection->send_unacknowledged == connection->send_maximum) network_timer_cancel(&connection->retransmit_timer);
         else arm_retransmit(connection);
-        network_socket_wakeup();
+        connection_wakeup(connection);
     } else if (acknowledgment == connection->send_unacknowledged && !segment->data_length && !(segment->flags & (TCP_FLAG_SYN | TCP_FLAG_FIN)) &&
                segment->window == connection->send_window && connection->send_maximum != connection->send_unacknowledged) {
         congestion_on_duplicate_ack(connection);

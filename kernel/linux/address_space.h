@@ -20,7 +20,7 @@
 typedef enum {
     REGION_ANONYMOUS,      /* zero-filled private memory */
     REGION_FILE_PRIVATE,   /* file contents, shared with the file copy-on-write */
-    REGION_FILE_SHARED,    /* pages owned by the file (ramfs, memfd) */
+    REGION_FILE_SHARED,    /* pages owned by the file: ramfs and memfd, or the page cache of a disk file */
     REGION_DEVICE,         /* contiguous device memory (framebuffer, /dev/shm) */
 } region_kind_t;
 
@@ -28,7 +28,7 @@ typedef struct memory_region {
     uint64_t              start, end;
     uint32_t              protection;     /* PROT_* */
     region_kind_t         kind;
-    vnode_t              *vnode;          /* file kinds; holds a vfs_retain reference */
+    vnode_t              *vnode;          /* file kinds; holds a vnode reference */
     uint64_t              file_offset;    /* file offset of start */
     uint64_t              file_bytes;     /* bytes of file data from start; the rest reads as zero */
     uint64_t              device_physical;
@@ -79,6 +79,8 @@ void             address_space_release(address_space_t *space);
 int64_t address_space_map(address_space_t *space, const region_request_t *request);
 int     address_space_unmap(address_space_t *space, uint64_t start, uint64_t length);
 int     address_space_protect(address_space_t *space, uint64_t start, uint64_t length, uint32_t protection);
+/* msync of [start, end) (page aligned): 0, -ENOMEM when part of it is unmapped, or a write-back error. */
+int     address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int synchronous);
 /* Resolves a page fault; returns 0, SEGV_MAPERR (no region) or SEGV_ACCERR (protection). */
 int     address_space_handle_fault(address_space_t *space, uint64_t address, int write, int instruction_fetch);
 /* Copies into user memory of a space that need not be active (execve stack, fork child). */

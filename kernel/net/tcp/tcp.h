@@ -47,6 +47,8 @@ int  tcp_connect(tcp_connection_t *connection, ip4_t address, uint16_t port);
 int  tcp_listen(tcp_connection_t *connection, int backlog);
 /* The next established connection, with a reference for the caller, or NULL. */
 tcp_connection_t *tcp_accept(tcp_connection_t *listener);
+/* Readiness changes wake queue (the socket layer's wait queue); NULL detaches the socket. */
+void tcp_set_wait_queue(tcp_connection_t *connection, struct linux_wait_queue *queue);
 /* Queues up to length bytes; returns the bytes taken (0 = send queue full) or a negative errno. */
 int64_t tcp_send(tcp_connection_t *connection, const tcp_buffer_t *buffer);
 /* Copies up to length received bytes out; returns the bytes copied (0 = none or end of stream). */

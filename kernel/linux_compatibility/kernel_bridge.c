@@ -1,7 +1,6 @@
 /* kernel/linux_compatibility/kernel_bridge.c — maps the Linux shim onto OcarinaOs PMM/VMM, scheduler, PCI and VFS. */
 #include "kernel_bridge.h"
 #include "bus/pci.h"
-#include "cpu/port_io.h"
 #include "platform/system_timer.h"
 #include "platform/serial.h"
 #include "../mm/pmm.h"
@@ -14,7 +13,6 @@
 #include "../net/core/network_interface.h"
 
 #define PAGE_BYTES            4096ULL
-#define DIAGNOSTIC_PORT       0x80   /* a write stalls the bus for about one microsecond */
 #define PCI_OFFSET_COMMAND_REGISTER   0x04
 #define PCI_COMMAND_INTX_DISABLE      0x0400
 #define LINUX_INTERRUPT_SLOTS         64   /* PCI_MAXIMUM_DEVICES in hal/bus/pci.c */
@@ -67,7 +65,7 @@ void linux_compatibility_serial_write(const char *text) {
 }
 
 void linux_compatibility_delay_microseconds(unsigned long microseconds) {
-    while (microseconds--) port_write8(DIAGNOSTIC_PORT, 0);
+    system_timer_delay_microseconds((uint32_t)microseconds);
 }
 
 unsigned long linux_compatibility_monotonic_nanoseconds(void) {
@@ -91,34 +89,19 @@ long linux_compatibility_realtime_offset_nanoseconds(void) {
 #pragma weak linux_compatibility_task_main
 void linux_compatibility_task_main(void *task);
 
-static process_t *driver_process;      // one kernel process holds every shim thread
-static thread_t  *exited_threads;      // finished shim threads waiting to be freed, linked through wait_next
-
-/* Frees the shim threads that have left the CPU for good; called whenever a shim thread starts or exits. */
-static void driver_threads_reap(void) {
-    for (thread_t **link = &exited_threads; *link;) {
-        thread_t *thread = *link;
-        if (!sched_thread_finished(thread)) { link = &thread->wait_next; continue; }
-        *link = thread->wait_next;
-        thread_destroy(thread);
-    }
-}
-
 static void driver_thread_trampoline(void) {
-    thread_t *self = sched_current();
-    linux_compatibility_task_main(self->linux_compatibility_task);
-    driver_threads_reap();
-    self->wait_next = exited_threads;
-    exited_threads = self;
-    thread_exit();
+    linux_compatibility_task_main(sched_current()->linux_compatibility_task);
+    thread_exit();   // the kernel services thread frees the thread and its process
 }
 
 /* The thread runs linux_compatibility_task_main(task); there is no limit on the number of threads. */
 void *linux_compatibility_thread_start(void *task) {
-    driver_threads_reap();
-    if (!driver_process) driver_process = process_create(PERSONALITY_KERNEL);
-    thread_t *thread = driver_process ? thread_create(driver_process, driver_thread_trampoline) : (thread_t *)0;
-    if (!thread) return (void *)0;
+    process_t *process = process_create(PERSONALITY_KERNEL);
+    thread_t *thread = process ? thread_create(process, driver_thread_trampoline) : (thread_t *)0;
+    if (!thread) {
+        if (process) { pmm_free(process->pagemap); process_destroy(process); }
+        return (void *)0;
+    }
     thread->linux_compatibility_task = task;
     sched_add_thread(thread);
     return thread;
@@ -229,17 +212,17 @@ int linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pc
 
 long linux_compatibility_file_size(const char *path) {
     vnode_t *file;
-    if (vfs_open(path, VFS_O_RDONLY, &file) != 0) return -1;
+    if (vfs_lookup(path, &file) != 0) return -1;
     int64_t size = file->size;
-    vfs_close(file);
+    vnode_release(file);
     return size;
 }
 
 int linux_compatibility_file_read(const char *path, void *buffer, unsigned long size) {
     vnode_t *file;
-    if (vfs_open(path, VFS_O_RDONLY, &file) != 0) return 0;
+    if (vfs_lookup(path, &file) != 0) return 0;
     int64_t bytes_read = vfs_read(file, buffer, 0, size);
-    vfs_close(file);
+    vnode_release(file);
     return bytes_read == (int64_t)size;
 }
 

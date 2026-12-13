@@ -37,10 +37,12 @@ Every NIC driver attaches its interrupt with `pci_attach_interrupt` (`pci_attach
 network thread (`kernel/net/core/net.c`).
 
 The network thread polls every interface with a budget of `NETWORK_INTERFACE_POLL_BUDGET` frames, processes deferred
-frames, runs the stack timers, asks the kernel services thread to wake socket waiters (`KERNEL_SERVICE_IO_NOTIFY`),
-then sleeps until the next interrupt or the earliest timer ([../network-stack.md](../network-stack.md#network-thread-and-timers)).
-When the budget runs out it yields and polls again. An interface without an interrupt makes the thread wake once per
-tick. With nothing to do, the network costs no wakeups (see [../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
+frames, runs the stack timers, then sleeps until the next interrupt or the earliest timer
+([../network-stack.md](../network-stack.md#network-thread-and-timers)). When the budget runs out it yields and polls
+again. An interface without an interrupt makes the thread wake once per tick. Socket syscalls never poll: every UDP,
+raw and TCP object points to its socket's wait queue, and the stack wakes only that queue when the socket becomes
+readable, writable or fails (`network_socket_wakeup`). With nothing to do, the network costs no wakeups (see
+[../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
 r8169 and igc have no QEMU model, so their interrupt paths are untested.
 
 ### Boot checks

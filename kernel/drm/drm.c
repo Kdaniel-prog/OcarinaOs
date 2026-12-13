@@ -9,7 +9,6 @@
 #include "mm/heap.h"
 #include "mm/user_memory.h"
 #include "sched/sched.h"
-#include "core/kernel_services.h"
 #include "linux/fd.h"
 #include "platform/serial.h"
 #include <stddef.h>
@@ -117,25 +116,26 @@ void drm_event_queue(drm_client_t *client, const struct drm_event_vblank *event)
     if (client->event_count == DRM_EVENT_QUEUE_SIZE) return;
     client->events[(client->event_head + client->event_count) % DRM_EVENT_QUEUE_SIZE] = *event;
     client->event_count++;
-    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
+    linux_wait_queue_wake(&client->event_queue, POLLIN);
 }
 
 /* ── GEM objects and handles ────────────────────────────────────────────── */
 
 static uint64_t dma_buf_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t *size);
 
-/* Every open file and mapping of the dma-buf node holds a GEM reference (vfs_retain calls open). */
-static int dma_buf_open(vnode_t *vnode, int flags) {
-    (void)flags;
-    gem_object_reference((gem_object_t *)vnode->private);
-    return 0;
+/* While anything references the dma-buf node (open files, mappings) it holds one GEM reference, like Linux's dma-buf file. */
+static void dma_buf_release(vnode_t *vnode) {
+    if (vnode_release_finish(vnode)) gem_object_release((gem_object_t *)vnode->private);
 }
 
-static void dma_buf_close(vnode_t *vnode) { gem_object_release((gem_object_t *)vnode->private); }
+static vnode_ops_t dma_buf_operations = { .release = dma_buf_release, .mmap_phys = dma_buf_mmap_physical };
 
-static vnode_ops_t dma_buf_operations = {
-    .open = dma_buf_open, .close = dma_buf_close, .mmap_phys = dma_buf_mmap_physical,
-};
+/* A new reference to the object's dma-buf node; the first one takes the node's GEM reference. */
+static vnode_t *dma_buf_reference(gem_object_t *object) {
+    if (object->dma_buf.reference_count == 0) gem_object_reference(object);
+    vnode_retain(&object->dma_buf);
+    return &object->dma_buf;
+}
 
 /* Host blobs (with_guest_memory = 0) live in host memory; they get an address only when mapped into the host-visible region. */
 gem_object_t *gem_object_allocate(uint64_t size, int with_guest_memory) {
@@ -258,7 +258,9 @@ static int64_t drm_prime_handle_to_fd(drm_client_t *client, void *data) {
     if (arguments->flags & ~(uint32_t)(DRM_CLOEXEC | DRM_RDWR)) return -EINVAL;
     gem_object_t *object = drm_handle_lookup(client, arguments->handle);
     if (!object) return -ENOENT;
-    int64_t file_descriptor = drm_file_descriptor_install(&object->dma_buf, arguments->flags);
+    vnode_t *dma_buf = dma_buf_reference(object);
+    int64_t file_descriptor = drm_file_descriptor_install(dma_buf, arguments->flags);
+    vnode_release(dma_buf);
     if (file_descriptor < 0) return file_descriptor;
     arguments->fd = (int32_t)file_descriptor;
     return 0;
@@ -405,8 +407,8 @@ static int64_t drm_node_ioctl(vnode_t *vnode, uint64_t request, uint64_t argumen
     return result;
 }
 
-static int drm_node_open(vnode_t *vnode, int flags) {
-    (void)vnode; (void)flags;
+static int drm_node_open(vnode_t *vnode, struct open_file *file) {
+    (void)vnode; (void)file;
     drm_client_t *client = client_for_current_process();
     if (!client) return -ENOMEM;
     client->open_count++;
@@ -414,8 +416,8 @@ static int drm_node_open(vnode_t *vnode, int flags) {
 }
 
 /* Forked children share fds without an open() call, so they never release the parent's client. */
-static void drm_node_close(vnode_t *vnode) {
-    (void)vnode;
+static void drm_node_close(vnode_t *vnode, struct open_file *file) {
+    (void)vnode; (void)file;
     drm_client_t *client = client_find(current_process_id());
     if (!client || client->open_count == 0) return;
     if (--client->open_count == 0) client_release(client);
@@ -437,9 +439,10 @@ static int64_t drm_node_read(vnode_t *vnode, void *buffer, uint64_t offset, uint
     return (int64_t)copied;
 }
 
-static int drm_node_poll(vnode_t *vnode, int events) {
+static int drm_node_poll(vnode_t *vnode, int events, poll_table_t *table) {
     (void)vnode;
     drm_client_t *client = client_find(current_process_id());
+    if (client) poll_wait(table, &client->event_queue);
     int ready = events & POLLOUT;
     if ((events & POLLIN) && client && client->event_count) ready |= POLLIN;
     return ready;
@@ -451,7 +454,7 @@ static vnode_t *drm_node_mmap_redirect(vnode_t *vnode, uint64_t *offset) {
     uint64_t slot = (*offset >> DRM_MAP_OFFSET_SHIFT) - 1;
     if (*offset >> DRM_MAP_OFFSET_SHIFT == 0 || slot >= DRM_OBJECT_MAX || !objects[slot]) return NULL;
     *offset -= objects[slot]->map_offset;
-    return &objects[slot]->dma_buf;
+    return dma_buf_reference(objects[slot]);
 }
 
 static vnode_ops_t drm_node_operations = {

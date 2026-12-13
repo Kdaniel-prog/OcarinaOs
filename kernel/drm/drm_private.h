@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "vfs/vfs.h"
 #include "drm_uapi.h"
+#include "linux/wait.h"
 
 /* Linux errno values */
 #define ENOENT      2
@@ -63,6 +64,7 @@ typedef struct drm_client {
     struct drm_event_vblank events[DRM_EVENT_QUEUE_SIZE];
     uint32_t event_head;
     uint32_t event_count;
+    linux_wait_queue_t event_queue;   /* woken when an event is queued */
 } drm_client_t;
 
 /* drm.c: helpers */

@@ -87,11 +87,16 @@ abi_checks=(
     "OCARINA-ABI-THREADS-OK|Linux ABI: threads, futex, TLS"
     "OCARINA-ABI-PROCESS-OK|Linux ABI: fork, execve, wait4"
     "OCARINA-ABI-SIGNALS-OK|Linux ABI: signals"
+    "OCARINA-ABI-SIGNALS2-OK|Linux ABI: saturated sleep, blocked SIGCHLD, sigqueue values, force_sig, restart marker"
     "OCARINA-ABI-EVENTS-OK|Linux ABI: poll, epoll, eventfd, timerfd, SCM_RIGHTS"
     "OCARINA-ABI-MEMORY-OK|Linux ABI: mmap, mprotect, memfd, brk"
     "OCARINA-ABI-COW-OK|Linux ABI: copy-on-write fork, private file mappings"
     "OCARINA-ABI-TIME-OK|Linux ABI: clock_gettime, nanosleep"
     "OCARINA-ABI-LOCKS-OK|Linux ABI: flock, POSIX and OFD locks"
+    "OCARINA-ABI-DURABILITY-OK|Linux ABI: fsync, msync of shared file mappings, unlink and rename while open"
+    "OCARINA-ABI-DESCRIPTORS-OK|Linux ABI: close during a blocking read, pread/pwrite, close_range, atomic pipe writes"
+    "OCARINA-ABI-EPOLL-OK|Linux ABI: epoll loops, edge-triggered wake-ups, epoll set outliving its creator"
+    "OCARINA-ABI-PATHS-OK|Linux ABI: dot names, symlinks and .., rename rules, removed open directory"
     "OCARINA-NET-DHCP-OK|network: DHCP writes resolv.conf (name server, search domain) and the default route"
     "OCARINA-NET-IOCTL-OK|network: SIOCGIF* ioctls, if_nametoindex"
     "OCARINA-NET-ICMP-OK|network: raw-socket ping to 127.0.0.1 and the gateway"
@@ -125,6 +130,9 @@ scheduler_checks=(
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"
     "OCARINA-SCHED-REALTIME-OK|CLOCK_REALTIME from the CMOS clock"
+    "OCARINA-SCHED-TEARDOWN-OK|fork/exec/exit storm of multithreaded children on 4 CPUs, two execs at once, no leak"
+    "OCARINA-SCHED-SHOOTDOWN-OK|mprotect TLB shootdown storm while threads wake each other"
+    "OCARINA-SCHED-FUTEX-OK|4 threads on one FUTEX_WAKE_OP word, op encoding, CMP_REQUEUE counts"
 )
 interrupt_checks=(
     "(1b36:0010) interrupt: MSI-X|NVMe: MSI-X"
@@ -503,6 +511,7 @@ fi
 echo "== 6. Linux ABI + filesystems (ext4 + FAT32 IDE disks, busybox, glibc ABI test)"
 if [ "$disks_ready" -eq 1 ]; then
     report_checks "$work_directory/abi.log" "${abi_checks[@]}"
+    grep -a 'OCARINA-ABI-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
     expect_no_crash "$work_directory/abi.log" "no CPU exception (Linux ABI)"
 else
     report FAIL "test disk images (see tools/test/make_linux_disks.sh)"

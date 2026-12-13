@@ -6,6 +6,7 @@
 #include "udp/udp.h"
 #include "platform/serial.h"
 #include "vfs/vfs.h"
+#include "vfs/dentry.h"
 #include "../../kernel/mm/heap.h"
 
 #define DHCP_SERVER_PORT        67
@@ -122,9 +123,11 @@ static uint64_t randomized(uint64_t milliseconds) {
 
 static void write_file_atomically(const char *path, const char *temporary_path, const char *text, uint32_t length) {
     vfs_unlink(temporary_path, 0);
-    vnode_t *file;
+    dentry_t *file;
     if (vfs_create(temporary_path, VFS_TYPE_REG | 0644, &file) < 0) return;
-    if (vfs_write(file, text, 0, length) == (int64_t)length) vfs_rename(temporary_path, path);
+    int written = vfs_write(file->vnode, text, 0, length) == (int64_t)length;
+    dentry_release(file);
+    if (written) vfs_rename(temporary_path, path);
     else vfs_unlink(temporary_path, 0);
 }
 

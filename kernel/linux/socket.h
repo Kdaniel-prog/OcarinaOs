@@ -58,6 +58,7 @@ typedef struct socket_common {
     int      domain, type, protocol;
     uint64_t receive_timeout_ticks;   /* SO_RCVTIMEO, 0 = none */
     uint64_t send_timeout_ticks;      /* SO_SNDTIMEO, 0 = none */
+    linux_wait_queue_t queue;         /* woken by the network stack when readiness changes */
 } socket_common_t;
 
 /* Shared helpers (socket_syscalls.c). */

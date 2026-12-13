@@ -68,8 +68,9 @@ static int ready_accept(open_file_t *file) {
 }
 
 /* The same mask Linux tcp_poll computes. */
-static int tcp_poll(open_file_t *file) {
+static int tcp_poll(open_file_t *file, poll_table_t *table) {
     tcp_socket_t *socket = file->private_data;
+    poll_wait(table, &socket->common.queue);
     tcp_connection_t *connection = socket->connection;
     tcp_state_t state = tcp_state(connection);
     if (state == TCP_LISTEN) return tcp_accept_pending(connection) ? POLLIN | POLLRDNORM : 0;
@@ -142,9 +143,11 @@ static int64_t tcp_socket_accept(open_file_t *file, uint32_t status_flags, open_
     tcp_socket_t *socket = kmalloc(sizeof(tcp_socket_t));
     if (!socket) { tcp_close(connection); tcp_connection_release(connection); return -ENOMEM; }
     *socket = *listener;
+    socket->common.queue = (linux_wait_queue_t){ 0 };
     socket->connection = connection;
     *accepted = socket_file_create(&tcp_operations, &socket->common, status_flags);
     if (!*accepted) { tcp_close(connection); tcp_connection_release(connection); kfree(socket); return -ENOMEM; }
+    tcp_set_wait_queue(connection, &socket->common.queue);
     ip4_t remote;
     uint16_t port;
     tcp_remote_address(connection, &remote, &port);
@@ -310,6 +313,7 @@ static int64_t tcp_socket_ioctl(open_file_t *file, uint64_t request, uint64_t ar
 
 static void tcp_socket_release(open_file_t *file) {
     tcp_socket_t *socket = file->private_data;
+    tcp_set_wait_queue(socket->connection, NULL);
     tcp_close(socket->connection);
     tcp_connection_release(socket->connection);
     kfree(socket);
@@ -341,6 +345,7 @@ int tcp_socket_create(uint32_t status_flags, open_file_t **file) {
     };
     socket->connection = tcp_connection_create(&settings);
     if (!socket->connection) { kfree(socket); return -ENOMEM; }
+    tcp_set_wait_queue(socket->connection, &socket->common.queue);
     *file = socket_file_create(&tcp_operations, &socket->common, status_flags);
     if (!*file) { tcp_connection_release(socket->connection); kfree(socket); return -ENOMEM; }
     return 0;

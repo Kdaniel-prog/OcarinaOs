@@ -171,8 +171,9 @@ static int datagram_readable(open_file_t *file) {
     return receive_queue_of(socket)->head || datagram_pending_error(socket) || socket->read_shutdown;
 }
 
-static int datagram_poll(open_file_t *file) {
+static int datagram_poll(open_file_t *file, poll_table_t *table) {
     datagram_socket_t *socket = file->private_data;
+    poll_wait(table, &socket->common.queue);
     int ready = POLLOUT;
     if (receive_queue_of(socket)->head || socket->read_shutdown) ready |= POLLIN;
     if (datagram_pending_error(socket)) ready |= POLLERR;
@@ -284,7 +285,7 @@ static int64_t datagram_receive(open_file_t *file, socket_message_t *message, in
 static int64_t datagram_shutdown(open_file_t *file, int how) {
     datagram_socket_t *socket = file->private_data;
     if (how != SHUT_WR) socket->read_shutdown = 1;
-    linux_io_notify();
+    linux_wait_queue_wake(&socket->common.queue, LINUX_WAKE_ALL);
     return socket->udp && !socket->udp->remote_port ? -ENOTCONN : 0;
 }
 
@@ -383,13 +384,15 @@ static int datagram_socket_create(int type, int protocol, uint32_t status_flags,
     socket->common.type = type;
     socket->common.protocol = protocol;
     inet_options_initialize(&socket->options, SOCKET_MAXIMUM_BUFFER, SOCKET_MAXIMUM_BUFFER);
-    if (type == SOCK_RAW) {
-        socket->raw = raw_socket_create((uint8_t)protocol);
-        socket->raw->header_included = protocol == IPPROTO_RAW;
-    } else {
-        socket->udp = udp_socket_create();
-    }
+    if (type == SOCK_RAW) socket->raw = raw_socket_create((uint8_t)protocol);
+    else socket->udp = udp_socket_create();
     if (!socket->raw && !socket->udp) { kfree(socket); return -ENOMEM; }
+    if (socket->raw) {
+        socket->raw->header_included = protocol == IPPROTO_RAW;
+        socket->raw->wait_queue = &socket->common.queue;
+    } else {
+        socket->udp->wait_queue = &socket->common.queue;
+    }
     *file = socket_file_create(&datagram_operations, &socket->common, status_flags);
     if (!*file) { datagram_release(&(open_file_t){ .private_data = socket }); return -ENOMEM; }
     return 0;

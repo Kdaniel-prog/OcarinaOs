@@ -68,6 +68,11 @@ static int block_device_file_sync(vnode_t *vn) {
     return block_flush(vn->private) < 0 ? VFS_ERROR_IO : 0;
 }
 
+/* Partition nodes go away on BLKRRPART; the node is freed once nothing references it. */
+static void block_device_file_release(vnode_t *vn) {
+    if (vnode_release_finish(vn) && vn->link_count == 0) kfree(vn);
+}
+
 static void device_path(char path[DEVICE_PATH_MAXIMUM], const char *name) {
     int length = 0;
     for (const char *prefix = DEVICE_DIRECTORY; *prefix; prefix++) path[length++] = *prefix;
@@ -117,7 +122,7 @@ static int64_t block_device_file_ioctl(vnode_t *vn, uint64_t request, uint64_t a
 }
 
 static vnode_ops_t block_device_file_ops = {
-    .read = block_device_file_read, .write = block_device_file_write, .ioctl = block_device_file_ioctl,
+    .release = block_device_file_release, .read = block_device_file_read, .write = block_device_file_write, .ioctl = block_device_file_ioctl,
     .sync = block_device_file_sync,
 };
 
@@ -126,12 +131,11 @@ void block_device_files_create(void) {
     if (vfs_lookup(DEVICE_DIRECTORY, &device_directory) < 0) return;
     for (int index = 0; index < block_device_count(); index++) {
         block_device_t *device = block_device_at(index);
-        vnode_t *existing;
-        if (!device || !device_directory->ops->lookup || device_directory->ops->lookup(device_directory, device->name, &existing) == 0)
-            continue;
+        if (!device || ramfs_child(device_directory, device->name)) continue;
         vnode_t *node = ramfs_create_node(device_directory, device->name, VFS_TYPE_BLK, &block_device_file_ops, device);
         if (!node) continue;
         node->permissions = BLOCK_FILE_PERMISSIONS;
         node->size = device->sector_count * device->sector_size;
     }
+    vnode_release(device_directory);
 }
