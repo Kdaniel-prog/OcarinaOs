@@ -96,6 +96,8 @@ abi_checks=(
     "OCARINA-ABI-ASLR-OK|Linux ABI: five bases differ per exec, ADDR_NO_RANDOMIZE fixes them"
     "OCARINA-ABI-EXIT-OK|Linux ABI: bad clear_child_tid at exit, robust mutex owner death"
     "OCARINA-ABI-IOVEC-OK|Linux ABI: iovec, msghdr and cmsg read once, IOV_MAX and cmsg_len limits"
+    "OCARINA-ABI-MAPPING-OK|Linux ABI: MADV_DONTNEED across regions, split /dev/fb0 mappings, mremap moves pages, mmap hint wrap, protected kernel writes, VM_MAYWRITE"
+    "OCARINA-ABI-ADDRESS-SPACE-OK|address space: a 1 TiB reservation adds under 1 ms to fork + exit, mmap among 10000 regions stays O(log n)"
     "[RANDOM] generator seeded with 256 bits of entropy|random generator seeded from RDSEED"
     "[CPU] SMEP SMAP UMIP on|CPU: SMEP, SMAP and UMIP enabled"
     "OCARINA-EXT4-SYMLINK-OK|ext4: read through a symlink"
@@ -104,7 +106,7 @@ abi_checks=(
     "OCARINA-BUSYBOX-OK|busybox sh runs"
 )
 leak_checks=(
-    "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, mmap, files, file locks, DRM buffers"
+    "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, mmap, a 1 TiB reservation with mremap and DONTNEED, files, file locks, DRM buffers"
 )
 scheduler_checks=(
     "[SMP] 4 CPUs online|SMP: 4 CPUs schedule threads"

@@ -1,6 +1,5 @@
 #include "task.h"
 #include "../../kernel/vfs/ramfs.h"
-#include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
 #define PAGE_MASK (USER_PAGE_SIZE - 1)
@@ -28,20 +27,6 @@ static int64_t file_map(address_space_t *space, region_request_t request, uint64
         request.file_bytes = vn->size > offset ? vn->size - offset : 0;
     }
     return address_space_map(space, &request);
-}
-
-/* Copies user memory to user memory one page at a time through a kernel page; 0 or -ENOMEM/-EFAULT. */
-static int user_memory_move(uint64_t destination, uint64_t source, uint64_t length) {
-    uint8_t *page = kmalloc(USER_PAGE_SIZE);
-    if (!page) return -ENOMEM;
-    int result = 0;
-    for (uint64_t offset = 0; offset < length && result == 0; offset += USER_PAGE_SIZE) {
-        uint64_t chunk = length - offset < USER_PAGE_SIZE ? length - offset : USER_PAGE_SIZE;
-        result = copy_from_user(page, source + offset, chunk);
-        if (result == 0) result = copy_to_user(destination + offset, page, chunk);
-    }
-    kfree(page);
-    return result;
 }
 
 static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, uint64_t flags,
@@ -79,8 +64,8 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
     if (!vn || (file->status_flags & O_PATH)) return -EACCES;
     if (vn->type == VFS_TYPE_DIR) return -ENODEV;
     if ((file->status_flags & O_ACCMODE) == O_WRONLY) return -EACCES;
-    if (map_type != MAP_PRIVATE && (protection & PROT_WRITE) && (file->status_flags & O_ACCMODE) != O_RDWR)
-        return -EACCES;
+    request.write_denied = map_type != MAP_PRIVATE && (file->status_flags & O_ACCMODE) != O_RDWR;
+    if (request.write_denied && (protection & PROT_WRITE)) return -EACCES;
     if (vn->ops && vn->ops->mmap_redirect) {
         if (!(vn = vn->ops->mmap_redirect(vn, &offset))) return -EINVAL;
     } else {
@@ -122,60 +107,25 @@ static int64_t sys_brk(uint64_t requested) {
     return (int64_t)requested;
 }
 
-/* Moves or resizes a mapping; growth is done by mapping a new region and copying the old contents. */
-static int64_t sys_mremap(uint64_t old_address, uint64_t old_length, uint64_t new_length, uint64_t flags) {
-    if ((old_address & PAGE_MASK) || !new_length || (flags & ~(uint64_t)(MREMAP_MAYMOVE | MREMAP_FIXED)))
-        return -EINVAL;
-    if (flags & MREMAP_FIXED) return -EINVAL;
-    address_space_t *space = linux_current_process()->address_space;
-    memory_region_t *region = address_space_find(space, old_address);
-    if (!region || region->end < old_address + old_length) return -EFAULT;
-    old_length = page_up(old_length);
-    new_length = page_up(new_length);
-    if (new_length <= old_length) {
-        if (new_length < old_length) address_space_unmap(space, old_address + new_length, old_length - new_length);
-        return (int64_t)old_address;
-    }
-    region_request_t request = {
-        .address = old_address + old_length, .length = new_length - old_length,
-        .protection = region->protection, .kind = REGION_ANONYMOUS, .fixed = 1, .no_replace = 1,
+/* Moves or resizes a mapping with its pages; shared and file mappings stay what they are. */
+static int64_t sys_mremap(uint64_t old_address, uint64_t old_length, uint64_t new_length, uint64_t flags,
+                          uint64_t new_address) {
+    if ((old_address & PAGE_MASK) || (flags & ~(uint64_t)(MREMAP_MAYMOVE | MREMAP_FIXED))) return -EINVAL;
+    if ((flags & MREMAP_FIXED) && !(flags & MREMAP_MAYMOVE)) return -EINVAL;
+    remap_request_t request = {
+        .old_address = old_address, .old_length = old_length, .new_length = new_length, .new_address = new_address,
+        .may_move = (flags & MREMAP_MAYMOVE) != 0, .fixed = (flags & MREMAP_FIXED) != 0,
     };
-    if (region->kind == REGION_ANONYMOUS && region->end == old_address + old_length &&
-        address_space_map(space, &request) >= 0)
-        return (int64_t)old_address;
-    if (!(flags & MREMAP_MAYMOVE)) return -ENOMEM;
-    if (region->kind == REGION_DEVICE) return -EINVAL;
-    request.address    = 0;
-    request.length     = new_length;
-    request.fixed      = 0;
-    request.no_replace = 0;
-    request.protection = region->protection | PROT_READ | PROT_WRITE;
-    int64_t new_address = address_space_map(space, &request);
-    if (new_address < 0) return new_address;
-    int moved = user_memory_move((uint64_t)new_address, old_address, old_length);
-    if (moved < 0) {
-        address_space_unmap(space, (uint64_t)new_address, new_length);
-        return moved;
-    }
-    uint32_t protection = region->protection;
-    address_space_unmap(space, old_address, old_length);
-    address_space_protect(space, (uint64_t)new_address, new_length, protection);
-    return new_address;
+    return address_space_remap(linux_current_process()->address_space, &request);
 }
 
-/* MADV_DONTNEED on private anonymous memory must read back as zeros: drop and re-create the range. */
+/* MADV_DONTNEED drops the pages of every region in the range: private memory reads back as zeros or file data. */
 static int64_t sys_madvise(uint64_t address, uint64_t length, uint64_t advice) {
     if (address & PAGE_MASK) return -EINVAL;
-    if (advice != MADV_DONTNEED || !length) return 0;
-    address_space_t *space = linux_current_process()->address_space;
-    memory_region_t *region = address_space_find(space, address);
-    if (!region || region->kind != REGION_ANONYMOUS || region->grows_down || region->end < address + page_up(length)) return 0;
-    region_request_t request = {
-        .address = address, .length = length, .protection = region->protection,
-        .kind = REGION_ANONYMOUS, .fixed = 1,
-    };
-    int64_t result = address_space_map(space, &request);
-    return result < 0 ? result : 0;
+    uint64_t end = page_up(address + length);
+    if (end < address || (length && end == address)) return -EINVAL;
+    if (advice != MADV_DONTNEED || end == address) return 0;
+    return address_space_discard(linux_current_process()->address_space, address, end);
 }
 
 /* Linux msync(2): MS_ASYNC only records the dirty pages (they go to disk with the next fsync or sync). */

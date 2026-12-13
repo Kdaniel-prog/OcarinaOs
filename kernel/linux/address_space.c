@@ -10,6 +10,7 @@
 #define PTE_OWNED_PAGE      (1ULL << 9)    /* available bit: the PTE holds a page reference, dropped on unmap */
 #define PTE_COPY_ON_WRITE   (1ULL << 10)   /* available bit: private page shared read-only, a write copies it */
 #define PTE_SOFTWARE_BITS   (PTE_OWNED_PAGE | PTE_COPY_ON_WRITE)
+#define GATHER_PAGE_BATCH   32             /* pages freed per TLB shootdown; 256 bytes of stack */
 
 static slab_cache_t region_cache = SLAB_CACHE(memory_region_t);
 
@@ -18,7 +19,7 @@ static uint64_t page_up(uint64_t value)   { return (value + USER_PAGE_SIZE - 1) 
 
 /* Other CPUs may run threads of this address space (docs/scheduler.md, "TLB shootdown"). */
 static void flush_page(const address_space_t *space, uint64_t address) {
-    tlb_shootdown_page((uint64_t)space->pagemap, address);
+    tlb_shootdown_range((uint64_t)space->pagemap, address, address + USER_PAGE_SIZE);
 }
 
 static void flush_all(const address_space_t *space) {
@@ -53,7 +54,56 @@ static void *zeroed_page(uint64_t *physical_out) {
     return page;
 }
 
-/* ── Region list ─────────────────────────────────────────────────────── */
+/* ── TLB gather: one shootdown per batch, pages freed only after it (Linux mmu_gather) ── */
+
+typedef struct {
+    const address_space_t *space;
+    uint64_t               start, end;   /* span of the PTEs changed since the last flush; empty when start >= end */
+    uint32_t               page_count;
+    uint64_t               pages[GATHER_PAGE_BATCH];
+} tlb_gather_t;
+
+static void gather_reset(tlb_gather_t *gather) {
+    gather->start = UINT64_MAX;
+    gather->end = 0;
+    gather->page_count = 0;
+}
+
+static void gather_begin(tlb_gather_t *gather, const address_space_t *space) {
+    gather->space = space;
+    gather_reset(gather);
+}
+
+static void gather_address(tlb_gather_t *gather, uint64_t address) {
+    if (address < gather->start) gather->start = address;
+    if (address + USER_PAGE_SIZE > gather->end) gather->end = address + USER_PAGE_SIZE;
+}
+
+static void gather_flush(tlb_gather_t *gather) {
+    if (gather->start < gather->end) tlb_shootdown_range((uint64_t)gather->space->pagemap, gather->start, gather->end);
+    for (uint32_t index = 0; index < gather->page_count; index++) pmm_free((void *)gather->pages[index]);
+    gather_reset(gather);
+}
+
+static void gather_page(tlb_gather_t *gather, uint64_t physical) {
+    if (gather->page_count == GATHER_PAGE_BATCH) gather_flush(gather);
+    gather->pages[gather->page_count++] = physical;
+}
+
+/* ── Region tree ─────────────────────────────────────────────────────── */
+
+static memory_region_t *region_of(range_node_t *node) {
+    return node ? RANGE_ENTRY(node, memory_region_t, range) : NULL;
+}
+
+static memory_region_t *region_next(const memory_region_t *region) {
+    return region_of(region->range.next);
+}
+
+/* The region containing address, or the first one above it. */
+static memory_region_t *region_first_ending_above(address_space_t *space, uint64_t address) {
+    return region_of(range_tree_first_ending_above(&space->regions, address));
+}
 
 address_space_t *address_space_create(pagemap_t *pagemap) {
     address_space_t *space = kmalloc(sizeof(address_space_t));
@@ -61,6 +111,7 @@ address_space_t *address_space_create(pagemap_t *pagemap) {
     memory_set(space, 0, sizeof(address_space_t));
     space->reference_count = 1;
     space->pagemap = pagemap;
+    range_tree_initialize(&space->regions, 0);
     address_space_choose_layout(space, 0);
     return space;
 }
@@ -82,40 +133,32 @@ void address_space_choose_layout(address_space_t *space, int randomize) {
 }
 
 memory_region_t *address_space_find(address_space_t *space, uint64_t address) {
-    for (memory_region_t *region = space->regions; region; region = region->next) {
-        if (address < region->start) return NULL;
-        if (address < region->end) return region;
-    }
-    return NULL;
-}
-
-static void region_insert(address_space_t *space, memory_region_t *region) {
-    memory_region_t **link = &space->regions;
-    while (*link && (*link)->start < region->start) link = &(*link)->next;
-    region->next = *link;
-    *link = region;
+    return region_of(range_tree_find(&space->regions, address));
 }
 
 static memory_region_t *region_duplicate(const memory_region_t *source) {
     memory_region_t *copy = slab_allocate(&region_cache);
     if (!copy) return NULL;
     *copy = *source;
-    copy->next = NULL;
     if (copy->vnode) vnode_retain(copy->vnode);
     return copy;
 }
 
-/* Splits region at address (inside it); the upper half follows it in the list. */
-static int region_split(memory_region_t *region, uint64_t address) {
+/* The region now starts delta bytes further into its backing. */
+static void backing_advance(memory_region_t *region, uint64_t delta) {
+    region->file_offset += delta;
+    region->file_bytes = region->file_bytes > delta ? region->file_bytes - delta : 0;
+    if (region->kind == REGION_DEVICE) region->device_physical += delta;
+}
+
+/* Splits region at address (inside it); the upper half becomes the next region. */
+static int region_split(address_space_t *space, memory_region_t *region, uint64_t address) {
     memory_region_t *upper = region_duplicate(region);
     if (!upper) return -ENOMEM;
-    uint64_t delta = address - region->start;
-    upper->start = address;
-    upper->file_offset += delta;
-    upper->file_bytes   = region->file_bytes > delta ? region->file_bytes - delta : 0;
-    region->end  = address;
-    upper->next  = region->next;
-    region->next = upper;
+    backing_advance(upper, address - region->range.start);
+    upper->range.start = address;
+    range_tree_resize(&space->regions, &region->range, region->range.start, address);
+    range_tree_insert(&space->regions, &upper->range);
     return 0;
 }
 
@@ -124,83 +167,174 @@ static void region_free(memory_region_t *region) {
     kfree(region);
 }
 
+/* Removed regions wait on a chain through range.next until the TLB flush is done. */
+static void removed_push(memory_region_t **removed, memory_region_t *region) {
+    region->range.next = *removed ? &(*removed)->range : NULL;
+    *removed = region;
+}
+
+static void removed_free(memory_region_t *removed) {
+    while (removed) {
+        memory_region_t *next = region_of(removed->range.next);
+        region_free(removed);
+        removed = next;
+    }
+}
+
+/* Neighbours that map the same backing contiguously with the same rights (Linux vma_merge). */
+static int regions_mergeable(const memory_region_t *lower, const memory_region_t *upper) {
+    if (lower->range.end != upper->range.start || lower->kind != upper->kind || lower->vnode != upper->vnode ||
+        lower->protection != upper->protection || lower->grows_down != upper->grows_down ||
+        lower->write_denied != upper->write_denied)
+        return 0;
+    uint64_t length = lower->range.end - lower->range.start;
+    if (lower->kind == REGION_ANONYMOUS) return 1;
+    if (lower->kind == REGION_DEVICE) return lower->device_physical + length == upper->device_physical;
+    if (lower->file_offset + length != upper->file_offset) return 0;
+    return lower->file_bytes > length ? upper->file_bytes == lower->file_bytes - length : upper->file_bytes == 0;
+}
+
+/* Joins every mergeable pair from the region touching start to the one touching end. */
+static void regions_merge(address_space_t *space, uint64_t start, uint64_t end) {
+    memory_region_t *region = region_first_ending_above(space, start ? start - 1 : 0);
+    while (region && region->range.start <= end) {
+        memory_region_t *next = region_next(region);
+        if (!next || !regions_mergeable(region, next)) {
+            region = next;
+            continue;
+        }
+        range_tree_remove(&space->regions, &next->range);
+        range_tree_resize(&space->regions, &region->range, region->range.start, next->range.end);
+        region_free(next);   /* region keeps a reference to the same vnode, so this is not the last one */
+    }
+}
+
 /* Shared mappings of disk files: their written pages go back to the file (docs/filesystems.md#durability). */
 static int region_writes_back(const memory_region_t *region) {
     return region->kind == REGION_FILE_SHARED && region->vnode->ops->page == page_cache_shared_page;
 }
 
+static uint64_t region_file_page(const memory_region_t *region, uint64_t address) {
+    return (region->file_offset + address - region->range.start) / USER_PAGE_SIZE;
+}
+
 /* Hands the CPU's dirty bit of a shared file page to the page cache, which writes the page back later. */
 static void dirty_bit_transfer(const memory_region_t *region, uint64_t *pte, uint64_t address) {
     if (!(__atomic_fetch_and(pte, ~VMM_DIRTY, __ATOMIC_ACQ_REL) & VMM_DIRTY)) return;
-    page_cache_mark_dirty(region->vnode, (region->file_offset + address - region->start) / USER_PAGE_SIZE);
+    page_cache_mark_dirty(region->vnode, region_file_page(region, address));
 }
 
-static void unmap_region(address_space_t *space, const memory_region_t *region) {
-    int writes_back = region_writes_back(region);
-    for (uint64_t address = region->start; address < region->end; address += USER_PAGE_SIZE) {
-        uint64_t *pte = vmm_get_pte(space->pagemap, address, 0);
-        if (!pte || !(*pte & VMM_PRESENT)) continue;
-        if (writes_back) dirty_bit_transfer(region, pte, address);
-        if (*pte & PTE_OWNED_PAGE) pmm_free((void *)(*pte & VMM_ADDRESS_MASK));
-        *pte = 0;
-        flush_page(space, address);
-    }
+/* ── Page table range operations ─────────────────────────────────────── */
+
+typedef struct {
+    tlb_gather_t          *gather;
+    const memory_region_t *region;
+} region_walk_t;
+
+static void zap_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
+    region_walk_t *context = walk->context;
+    uint64_t entry = __atomic_exchange_n(pte, 0, __ATOMIC_ACQ_REL);
+    if ((entry & VMM_DIRTY) && region_writes_back(context->region))
+        page_cache_mark_dirty(context->region->vnode, region_file_page(context->region, address));
+    gather_address(context->gather, address);
+    if (entry & PTE_OWNED_PAGE) gather_page(context->gather, entry & VMM_ADDRESS_MASK);
 }
+
+/* Unmaps the pages of region inside [start, end); the gather frees them after its flush. */
+static void region_zap(tlb_gather_t *gather, const memory_region_t *region, uint64_t start, uint64_t end) {
+    region_walk_t context = { .gather = gather, .region = region };
+    vmm_walk_range(&(page_table_walk_t){ .pagemap = gather->space->pagemap, .start = start, .end = end,
+                                         .visit = zap_visit, .context = &context });
+}
+
+static void protect_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
+    region_walk_t *context = walk->context;
+    uint64_t entry = __atomic_exchange_n(pte, 0, __ATOMIC_ACQ_REL);
+    *pte = pte_with_protection(entry, context->region->protection);
+    gather_address(context->gather, address);
+}
+
+static void sync_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
+    region_walk_t *context = walk->context;
+    if (!(*pte & VMM_DIRTY)) return;
+    dirty_bit_transfer(context->region, pte, address);
+    gather_address(context->gather, address);
+}
+
+/* Runs visit over the present PTEs of region inside [start, end). */
+static void region_walk(region_walk_t *context, uint64_t start, uint64_t end,
+                        void (*visit)(page_table_walk_t *walk, uint64_t *pte, uint64_t address)) {
+    vmm_walk_range(&(page_table_walk_t){ .pagemap = context->gather->space->pagemap, .start = start, .end = end,
+                                         .visit = visit, .context = context });
+}
+
+static uint64_t maximum(uint64_t first, uint64_t second) { return first > second ? first : second; }
+static uint64_t minimum(uint64_t first, uint64_t second) { return first < second ? first : second; }
 
 int address_space_unmap(address_space_t *space, uint64_t start, uint64_t length) {
     if (start & (USER_PAGE_SIZE - 1)) return -EINVAL;
     uint64_t end = page_up(start + length);
     if (end <= start || end > USER_SPACE_END) return -EINVAL;
-    memory_region_t **link = &space->regions, *removed = NULL;
+    tlb_gather_t gather;
+    gather_begin(&gather, space);
+    memory_region_t *removed = NULL;
     int result = 0;
-    while (*link) {
-        memory_region_t *region = *link;
-        if (region->end <= start) { link = &region->next; continue; }
-        if (region->start >= end) break;
-        if (region->start < start) {
-            if (region_split(region, start) < 0) { result = -ENOMEM; break; }
-            link = &region->next;
+    memory_region_t *region = region_first_ending_above(space, start);
+    while (region && region->range.start < end) {
+        if (region->range.start < start) {
+            if (region_split(space, region, start) < 0) { result = -ENOMEM; break; }
+            region = region_next(region);
             continue;
         }
-        if (region->end > end && region_split(region, end) < 0) { result = -ENOMEM; break; }
-        unmap_region(space, region);
-        *link = region->next;
-        region->next = removed;
-        removed = region;
+        if (region->range.end > end && region_split(space, region, end) < 0) { result = -ENOMEM; break; }
+        memory_region_t *next = region_next(region);
+        region_zap(&gather, region, region->range.start, region->range.end);
+        range_tree_remove(&space->regions, &region->range);
+        removed_push(&removed, region);
+        region = next;
     }
-    while (removed) {   /* after the walk: dropping the last vnode reference may sleep */
-        memory_region_t *next = removed->next;
-        region_free(removed);
-        removed = next;
-    }
+    gather_flush(&gather);
+    removed_free(removed);   /* after the flush: dropping the last vnode reference may sleep */
     return result;
+}
+
+int address_space_discard(address_space_t *space, uint64_t start, uint64_t end) {
+    tlb_gather_t gather;
+    gather_begin(&gather, space);
+    int result = 0;
+    uint64_t covered = start;
+    memory_region_t *region = region_first_ending_above(space, start);
+    for (; region && region->range.start < end; region = region_next(region)) {
+        if (region->range.start > covered) result = -ENOMEM;
+        region_zap(&gather, region, maximum(start, region->range.start), minimum(end, region->range.end));
+        covered = region->range.end;
+    }
+    gather_flush(&gather);
+    return covered < end ? -ENOMEM : result;
 }
 
 /* msync: the dirty bits of shared file pages go to the page cache; synchronous also writes those files back. */
 int address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int synchronous) {
+    tlb_gather_t gather;
+    gather_begin(&gather, space);
     int result = 0;
     uint64_t covered = start;
-    for (memory_region_t *region = space->regions; region && region->start < end; region = region->next) {
-        if (region->end <= start) continue;
-        if (region->start > covered) result = -ENOMEM;
-        covered = region->end;
+    memory_region_t *region = region_first_ending_above(space, start);
+    for (; region && region->range.start < end; region = region_next(region)) {
+        if (region->range.start > covered) result = -ENOMEM;
+        covered = region->range.end;
         if (!region_writes_back(region)) continue;
-        for (uint64_t address = region->start > start ? region->start : start; address < region->end && address < end;
-             address += USER_PAGE_SIZE) {
-            uint64_t *pte = vmm_get_pte(space->pagemap, address, 0);
-            if (pte && (*pte & VMM_PRESENT) && (*pte & VMM_DIRTY)) {
-                dirty_bit_transfer(region, pte, address);
-                flush_page(space, address);
-            }
-        }
+        region_walk_t context = { .gather = &gather, .region = region };
+        region_walk(&context, maximum(start, region->range.start), minimum(end, region->range.end), sync_visit);
     }
+    gather_flush(&gather);
     if (covered < end) result = -ENOMEM;
-    for (uint64_t cursor = start; synchronous && cursor < end; ) {   /* the region list may change while a sync sleeps */
-        memory_region_t *region = space->regions;
-        while (region && (region->end <= cursor || !region_writes_back(region)) && region->start < end) region = region->next;
-        if (!region || region->start >= end) break;
+    for (uint64_t cursor = start; synchronous && cursor < end; ) {   /* the region tree may change while a sync sleeps */
+        region = region_first_ending_above(space, cursor);
+        while (region && region->range.start < end && !region_writes_back(region)) region = region_next(region);
+        if (!region || region->range.start >= end) break;
         vnode_t *vnode = region->vnode;
-        cursor = region->end;
+        cursor = region->range.end;
         vnode_retain(vnode);
         int sync_result = vfs_sync(vnode);
         vnode_release(vnode);
@@ -209,23 +343,42 @@ int address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int
     return result;
 }
 
-static int range_is_free(address_space_t *space, uint64_t start, uint64_t end) {
-    for (memory_region_t *region = space->regions; region; region = region->next)
-        if (region->start < end && region->end > start) return 0;
-    return 1;
+/* ── mmap and mprotect ───────────────────────────────────────────────── */
+
+/* [start, start + length) lies in user space without wrapping. */
+static int range_is_user(uint64_t start, uint64_t length) {
+    return length <= USER_SPACE_END && start <= USER_SPACE_END - length;
 }
 
-/* Highest free gap below the layout's mmap top that fits length (top-down like Linux). */
+static int range_is_free(address_space_t *space, uint64_t start, uint64_t end) {
+    memory_region_t *region = region_first_ending_above(space, start);
+    return !region || region->range.start >= end;
+}
+
+/* Highest free gap below the layout's mmap top that fits length (top-down like Linux), O(log n). */
 static uint64_t find_free_range(address_space_t *space, uint64_t length) {
-    uint64_t best = 0, gap_start = USER_MMAP_BOTTOM, top = space->layout.mmap_top;
-    for (memory_region_t *region = space->regions; ; region = region->next) {
-        uint64_t gap_end = region ? region->start : top;
-        if (gap_end > top) gap_end = top;
-        if (gap_end > gap_start && gap_end - gap_start >= length) best = gap_end - length;
-        if (!region || region->start >= top) break;
-        if (region->end > gap_start) gap_start = region->end;
-    }
-    return best;
+    range_gap_request_t request = {
+        .length = length, .alignment = USER_PAGE_SIZE, .lowest = USER_MMAP_BOTTOM, .highest = space->layout.mmap_top,
+    };
+    return range_tree_find_gap(&space->regions, &request);
+}
+
+static memory_region_t *region_from_request(const region_request_t *request, uint64_t start, uint64_t length) {
+    memory_region_t *region = slab_allocate(&region_cache);
+    if (!region) return NULL;
+    *region = (memory_region_t){
+        .range           = { .start = start, .end = start + length },
+        .protection      = request->protection,
+        .kind            = request->kind,
+        .vnode           = request->vnode,
+        .file_offset     = request->file_offset,
+        .file_bytes      = request->file_bytes,
+        .device_physical = request->device_physical,
+        .grows_down      = request->grows_down != 0,
+        .write_denied    = request->write_denied != 0,
+    };
+    if (region->vnode) vnode_retain(region->vnode);
+    return region;
 }
 
 int64_t address_space_map(address_space_t *space, const region_request_t *request) {
@@ -234,56 +387,178 @@ int64_t address_space_map(address_space_t *space, const region_request_t *reques
     uint64_t start = page_down(request->address);
     if (request->fixed) {
         if (start != request->address) return -EINVAL;
-        if (start + length > USER_SPACE_END || start + length < start) return -ENOMEM;
+        if (!range_is_user(start, length)) return -ENOMEM;
         if (start < USER_MMAP_MINIMUM_ADDRESS) return -EPERM;
         if (!range_is_free(space, start, start + length)) {
             if (request->no_replace) return -EEXIST;
             int result = address_space_unmap(space, start, length);
             if (result < 0) return result;
         }
-    } else if (start < USER_MMAP_MINIMUM_ADDRESS || start + length > USER_SPACE_END || start + length < start ||
+    } else if (start < USER_MMAP_MINIMUM_ADDRESS || !range_is_user(start, length) ||
                !range_is_free(space, start, start + length)) {
         start = find_free_range(space, length);
         if (!start) return -ENOMEM;
     }
-    memory_region_t *region = slab_allocate(&region_cache);
+    memory_region_t *region = region_from_request(request, start, length);
     if (!region) return -ENOMEM;
-    memory_set(region, 0, sizeof(memory_region_t));
-    region->start           = start;
-    region->end             = start + length;
-    region->protection      = request->protection;
-    region->kind            = request->kind;
-    region->vnode           = request->vnode;
-    region->file_offset     = request->file_offset;
-    region->file_bytes      = request->file_bytes;
-    region->device_physical = request->device_physical;
-    region->grows_down      = request->grows_down;
-    if (region->vnode) vnode_retain(region->vnode);
-    region_insert(space, region);
+    range_tree_insert(&space->regions, &region->range);
+    regions_merge(space, start, start + length);
     return (int64_t)start;
+}
+
+/* mprotect needs [start, end) fully mapped, and PROT_WRITE only where the mapping may become writable. */
+static int protection_allowed(address_space_t *space, uint64_t start, uint64_t end, uint32_t protection) {
+    uint64_t covered = start;
+    for (memory_region_t *region = region_first_ending_above(space, start); covered < end; region = region_next(region)) {
+        if (!region || region->range.start > covered) return -ENOMEM;
+        if ((protection & PROT_WRITE) && region->write_denied) return -EACCES;
+        covered = region->range.end;
+    }
+    return 0;
 }
 
 int address_space_protect(address_space_t *space, uint64_t start, uint64_t length, uint32_t protection) {
     if (start & (USER_PAGE_SIZE - 1)) return -EINVAL;
     uint64_t end = page_up(start + length);
-    for (uint64_t address = start; address < end; ) {
-        memory_region_t *region = address_space_find(space, address);
-        if (!region) return -ENOMEM;
-        address = region->end;
-    }
-    for (memory_region_t *region = space->regions; region && region->start < end; region = region->next) {
-        if (region->end <= start) continue;
-        if (region->start < start) { if (region_split(region, start) < 0) return -ENOMEM; continue; }
-        if (region->end > end && region_split(region, end) < 0) return -ENOMEM;
-        region->protection = protection;
-        for (uint64_t address = region->start; address < region->end; address += USER_PAGE_SIZE) {
-            uint64_t *pte = vmm_get_pte(space->pagemap, address, 0);
-            if (!pte || !(*pte & VMM_PRESENT)) continue;
-            *pte = pte_with_protection(*pte, protection);
-            flush_page(space, address);
+    if (end < start) return -ENOMEM;
+    int result = protection_allowed(space, start, end, protection);
+    if (result < 0) return result;
+    tlb_gather_t gather;
+    gather_begin(&gather, space);
+    memory_region_t *region = region_first_ending_above(space, start);
+    while (region && region->range.start < end) {
+        if (region->range.start < start) {
+            if (region_split(space, region, start) < 0) { result = -ENOMEM; break; }
+            region = region_next(region);
+            continue;
         }
+        if (region->range.end > end && region_split(space, region, end) < 0) { result = -ENOMEM; break; }
+        region->protection = protection;
+        region_walk_t context = { .gather = &gather, .region = region };
+        region_walk(&context, region->range.start, region->range.end, protect_visit);
+        region = region_next(region);
     }
-    return 0;
+    gather_flush(&gather);
+    regions_merge(space, start, end);
+    return result;
+}
+
+/* ── mremap: page table entries move with the region (Linux move_page_tables) ── */
+
+typedef struct {
+    tlb_gather_t *gather;
+    uint64_t      displacement;   /* destination - source, modulo 2^64 */
+} move_walk_t;
+
+static void move_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
+    move_walk_t *move = walk->context;
+    uint64_t entry = __atomic_exchange_n(pte, 0, __ATOMIC_ACQ_REL);
+    vmm_map_page(walk->pagemap, address + move->displacement, entry & VMM_ADDRESS_MASK, entry & ~VMM_ADDRESS_MASK);
+    gather_address(move->gather, address);
+}
+
+/* Cuts [start, end) out of the region containing it into a region of its own; NULL when out of memory. */
+static memory_region_t *region_isolate(address_space_t *space, uint64_t start, uint64_t end) {
+    memory_region_t *region = address_space_find(space, start);
+    if (region->range.start < start) {
+        if (region_split(space, region, start) < 0) return NULL;
+        region = region_next(region);
+    }
+    if (region->range.end > end && region_split(space, region, end) < 0) return NULL;
+    return region;
+}
+
+/* Moves [old_address, + old_length) with its pages to destination and gives it new_length. */
+static int64_t region_move(address_space_t *space, const remap_request_t *remap, uint64_t destination) {
+    uint64_t old_end = remap->old_address + remap->old_length;
+    memory_region_t *region = region_isolate(space, remap->old_address, old_end);
+    if (!region) return -ENOMEM;
+    tlb_gather_t gather;
+    gather_begin(&gather, space);
+    move_walk_t move = { .gather = &gather, .displacement = destination - remap->old_address };
+    vmm_walk_range(&(page_table_walk_t){ .pagemap = space->pagemap, .start = remap->old_address, .end = old_end,
+                                         .visit = move_visit, .context = &move });
+    gather_flush(&gather);
+    range_tree_remove(&space->regions, &region->range);
+    region->range.start = destination;
+    region->range.end = destination + remap->new_length;
+    range_tree_insert(&space->regions, &region->range);
+    regions_merge(space, destination, destination + remap->new_length);
+    return (int64_t)destination;
+}
+
+/* old_length 0: a second mapping of the same shared pages at destination. */
+static int64_t region_copy(address_space_t *space, const remap_request_t *remap, uint64_t destination) {
+    memory_region_t *source = address_space_find(space, remap->old_address);
+    if (!source) return -EFAULT;
+    memory_region_t *copy = region_duplicate(source);
+    if (!copy) return -ENOMEM;
+    backing_advance(copy, remap->old_address - source->range.start);
+    copy->range.start = destination;
+    copy->range.end = destination + remap->new_length;
+    range_tree_insert(&space->regions, &copy->range);
+    regions_merge(space, destination, destination + remap->new_length);
+    return (int64_t)destination;
+}
+
+/* MREMAP_FIXED: frees the destination; the two ranges must not overlap. */
+static int fixed_destination_prepare(address_space_t *space, const remap_request_t *remap) {
+    uint64_t destination = remap->new_address;
+    if ((destination & (USER_PAGE_SIZE - 1)) || !range_is_user(destination, remap->new_length)) return -EINVAL;
+    if (destination < USER_MMAP_MINIMUM_ADDRESS) return -EPERM;
+    if (destination < remap->old_address + remap->old_length && remap->old_address < destination + remap->new_length)
+        return -EINVAL;
+    return address_space_unmap(space, destination, remap->new_length);
+}
+
+static int64_t remap_fixed(address_space_t *space, remap_request_t *remap) {
+    int prepared = fixed_destination_prepare(space, remap);
+    if (prepared < 0) return prepared;
+    if (remap->old_length > remap->new_length) {
+        address_space_unmap(space, remap->old_address + remap->new_length, remap->old_length - remap->new_length);
+        remap->old_length = remap->new_length;
+    }
+    return remap->old_length ? region_move(space, remap, remap->new_address) : region_copy(space, remap, remap->new_address);
+}
+
+static int64_t remap_copy(address_space_t *space, remap_request_t *remap, const memory_region_t *region) {
+    if (region->kind != REGION_FILE_SHARED && region->kind != REGION_DEVICE) return -EINVAL;
+    if (region->kind == REGION_DEVICE && remap->new_length > region->range.end - remap->old_address) return -EFAULT;
+    if (remap->fixed) return remap_fixed(space, remap);
+    uint64_t destination = find_free_range(space, remap->new_length);
+    return destination ? region_copy(space, remap, destination) : -ENOMEM;
+}
+
+static int grow_in_place(address_space_t *space, memory_region_t *region, uint64_t new_end) {
+    if (!range_is_free(space, region->range.end, new_end)) return 0;
+    uint64_t start = region->range.start;
+    range_tree_resize(&space->regions, &region->range, start, new_end);
+    regions_merge(space, start, new_end);
+    return 1;
+}
+
+int64_t address_space_remap(address_space_t *space, const remap_request_t *request) {
+    remap_request_t remap = *request;
+    remap.old_length = page_up(request->old_length);
+    remap.new_length = page_up(request->new_length);
+    if (!remap.new_length || remap.new_length > USER_SPACE_END || remap.old_length < request->old_length) return -EINVAL;
+    memory_region_t *region = address_space_find(space, remap.old_address);
+    if (!region || remap.old_length > region->range.end - remap.old_address) return -EFAULT;
+    if (!remap.old_length) return remap.may_move ? remap_copy(space, &remap, region) : -EINVAL;
+    if (region->kind == REGION_DEVICE && remap.new_length > remap.old_length) return -EFAULT;   /* Linux VM_DONTEXPAND */
+    if (remap.fixed) return remap_fixed(space, &remap);
+    uint64_t old_end = remap.old_address + remap.old_length;
+    if (remap.new_length <= remap.old_length) {
+        if (remap.new_length < remap.old_length) address_space_unmap(space, remap.old_address + remap.new_length,
+                                                                     remap.old_length - remap.new_length);
+        return (int64_t)remap.old_address;
+    }
+    uint64_t new_end = remap.old_address + remap.new_length;
+    if (old_end == region->range.end && new_end <= USER_SPACE_END && grow_in_place(space, region, new_end))
+        return (int64_t)remap.old_address;
+    if (!remap.may_move) return -ENOMEM;
+    uint64_t destination = find_free_range(space, remap.new_length);
+    return destination ? region_move(space, &remap, destination) : -ENOMEM;
 }
 
 /* ── Demand paging ───────────────────────────────────────────────────── */
@@ -291,7 +566,7 @@ int address_space_protect(address_space_t *space, uint64_t start, uint64_t lengt
 /* Page behind page_address and its PTE software bits; see docs/memory.md ("User memory"). */
 static int region_fill_page(memory_region_t *region, uint64_t page_address, int write, uint64_t *physical_out,
                             uint64_t *software_bits) {
-    uint64_t offset = page_address - region->start;
+    uint64_t offset = page_address - region->range.start;
     vnode_ops_t *operations = region->vnode ? region->vnode->ops : NULL;
     *software_bits = PTE_OWNED_PAGE;
     if (region->kind == REGION_DEVICE) {
@@ -335,27 +610,26 @@ static int map_region_page(address_space_t *space, memory_region_t *region, uint
 /* Gives the space its own copy of a copy-on-write page, or just makes it writable when no one else holds it. */
 static int copy_on_write_break(address_space_t *space, uint64_t *pte, uint64_t page_address, uint32_t protection) {
     uint64_t physical = *pte & VMM_ADDRESS_MASK;
+    uint64_t dropped = 0;
     if (!(*pte & PTE_OWNED_PAGE) || pmm_page_references(physical) > 1) {
         uint64_t copy;
         void *page = new_page(&copy);
         if (!page) return -ENOMEM;
         memory_copy(page, phys_to_virt(physical), USER_PAGE_SIZE);
-        if (*pte & PTE_OWNED_PAGE) pmm_free((void *)physical);
+        if (*pte & PTE_OWNED_PAGE) dropped = physical;
         physical = copy;
     }
     *pte = physical | PTE_OWNED_PAGE | protection_to_pte_flags(protection);
     flush_page(space, page_address);
+    if (dropped) pmm_free((void *)dropped);   /* only after no CPU can still reach it through this space */
     return 0;
 }
 
 static memory_region_t *grow_stack_region(address_space_t *space, uint64_t address) {
-    for (memory_region_t *region = space->regions; region; region = region->next) {
-        if (region->start <= address) continue;
-        if (!region->grows_down || region->end - page_down(address) > USER_STACK_SIZE) return NULL;
-        region->start = page_down(address);
-        return region;
-    }
-    return NULL;
+    memory_region_t *region = region_first_ending_above(space, address);
+    if (!region || !region->grows_down || region->range.end - page_down(address) > USER_STACK_SIZE) return NULL;
+    range_tree_resize(&space->regions, &region->range, page_down(address), region->range.end);
+    return region;
 }
 
 int address_space_handle_fault(address_space_t *space, uint64_t address, int write, int instruction_fetch) {
@@ -378,17 +652,14 @@ int address_space_handle_fault(address_space_t *space, uint64_t address, int wri
     return map_region_page(space, region, page_address, write) < 0 ? SEGV_MAPERR : 0;
 }
 
+/* A page the kernel may write: present and writable, or made so by the fault path, which checks PROT_WRITE. */
 int address_space_write(address_space_t *space, uint64_t address, const void *data, uint64_t length) {
     const uint8_t *source = data;
     while (length) {
         uint64_t page_address = page_down(address);
         uint64_t *pte = vmm_get_pte(space->pagemap, page_address, 0);
-        if (!pte || !(*pte & VMM_PRESENT) || (*pte & PTE_COPY_ON_WRITE)) {
-            memory_region_t *region = address_space_find(space, address);
-            if (!region) return -EFAULT;
-            int result = pte && (*pte & VMM_PRESENT) ? copy_on_write_break(space, pte, page_address, region->protection)
-                                                     : map_region_page(space, region, page_address, 1);
-            if (result < 0) return -EFAULT;
+        if (!pte || (*pte & (VMM_PRESENT | VMM_WRITABLE)) != (VMM_PRESENT | VMM_WRITABLE)) {
+            if (address_space_handle_fault(space, address, 1, 0) != 0) return -EFAULT;
             pte = vmm_get_pte(space->pagemap, page_address, 0);
         }
         uint64_t in_page = address - page_address;
@@ -402,27 +673,37 @@ int address_space_write(address_space_t *space, uint64_t address, const void *da
 
 /* ── fork and teardown ───────────────────────────────────────────────── */
 
+typedef struct {
+    const memory_region_t *region;
+    pagemap_t             *target;
+} clone_walk_t;
+
+static void clone_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
+    clone_walk_t *clone = walk->context;
+    uint64_t physical = *pte & VMM_ADDRESS_MASK;
+    if (*pte & PTE_OWNED_PAGE) pmm_page_reference(physical);
+    if (clone->region->kind == REGION_ANONYMOUS || clone->region->kind == REGION_FILE_PRIVATE)
+        *pte = (*pte | PTE_COPY_ON_WRITE) & ~VMM_WRITABLE;
+    vmm_map_page(clone->target, address, physical, *pte & ~VMM_ADDRESS_MASK);
+}
+
 address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_pagemap) {
     address_space_t *copy = address_space_create(target_pagemap);
     if (!copy) return NULL;
     copy->brk_start = source->brk_start;
     copy->brk_end   = source->brk_end;
     copy->layout    = source->layout;
-    memory_region_t **tail = &copy->regions;
-    for (memory_region_t *region = source->regions; region; region = region->next) {
+    for (memory_region_t *region = region_of(source->regions.first); region; region = region_next(region)) {
         memory_region_t *duplicate = region_duplicate(region);
-        if (!duplicate) { address_space_release(copy); return NULL; }
-        *tail = duplicate;
-        tail = &duplicate->next;
-        for (uint64_t address = region->start; address < region->end; address += USER_PAGE_SIZE) {
-            uint64_t *pte = vmm_get_pte(source->pagemap, address, 0);
-            if (!pte || !(*pte & VMM_PRESENT)) continue;
-            uint64_t physical = *pte & VMM_ADDRESS_MASK;
-            if (*pte & PTE_OWNED_PAGE) pmm_page_reference(physical);
-            if (region->kind == REGION_ANONYMOUS || region->kind == REGION_FILE_PRIVATE)
-                *pte = (*pte | PTE_COPY_ON_WRITE) & ~VMM_WRITABLE;
-            vmm_map_page(target_pagemap, address, physical, *pte & ~VMM_ADDRESS_MASK);
+        if (!duplicate) {
+            flush_all(source);
+            address_space_release(copy);
+            return NULL;
         }
+        range_tree_insert(&copy->regions, &duplicate->range);
+        clone_walk_t clone = { .region = region, .target = target_pagemap };
+        vmm_walk_range(&(page_table_walk_t){ .pagemap = source->pagemap, .start = region->range.start,
+                                             .end = region->range.end, .visit = clone_visit, .context = &clone });
     }
     flush_all(source);
     return copy;
@@ -447,11 +728,15 @@ static void free_page_tables(pagemap_t *pagemap) {
 
 void address_space_release(address_space_t *space) {
     if (--space->reference_count > 0) return;
-    while (space->regions) {
-        memory_region_t *region = space->regions;
-        space->regions = region->next;
-        unmap_region(space, region);
+    tlb_gather_t gather;
+    gather_begin(&gather, space);
+    for (memory_region_t *region = region_of(space->regions.first); region; region = region_next(region))
+        region_zap(&gather, region, region->range.start, region->range.end);
+    gather_flush(&gather);
+    for (memory_region_t *region = region_of(space->regions.first); region; ) {
+        memory_region_t *next = region_next(region);
         region_free(region);
+        region = next;
     }
     free_page_tables(space->pagemap);
     kfree(space);

@@ -1,4 +1,4 @@
-/* kernel/lib/balanced_tree.h — intrusive AVL tree with an optional augmentation callback (see docs/scheduler.md). */
+/* kernel/lib/balanced_tree.h — intrusive AVL tree with an optional augmentation callback (see docs/scheduler.md, docs/memory.md). */
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -25,3 +25,5 @@ void balanced_tree_insert(balanced_tree_t *tree, balanced_tree_node_t *node);
 void balanced_tree_remove(balanced_tree_t *tree, balanced_tree_node_t *node);
 /* Smallest node or NULL, O(log n). */
 balanced_tree_node_t *balanced_tree_first(const balanced_tree_t *tree);
+/* Recomputes the augmentation from the root down to node after node's augmented data changed, O(log n). */
+void balanced_tree_update_path(balanced_tree_t *tree, const balanced_tree_node_t *node);

@@ -3,6 +3,7 @@
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/vfs/vfs.h"
 #include "../../kernel/mm/user_memory.h"
+#include "../../kernel/lib/range_tree.h"
 /* Per-process user address space: memory regions + demand paging. See docs/linux-abi.md ("Memory"). */
 
 #define USER_PAGE_SIZE      4096ULL
@@ -25,15 +26,15 @@ typedef enum {
 } region_kind_t;
 
 typedef struct memory_region {
-    uint64_t              start, end;
+    range_node_t          range;          /* [range.start, range.end) in the space's region tree */
     uint32_t              protection;     /* PROT_* */
     region_kind_t         kind;
     vnode_t              *vnode;          /* file kinds; holds a vnode reference */
     uint64_t              file_offset;    /* file offset of start */
     uint64_t              file_bytes;     /* bytes of file data from start; the rest reads as zero */
-    uint64_t              device_physical;
-    int                   grows_down;
-    struct memory_region *next;           /* sorted by start */
+    uint64_t              device_physical;   /* physical address of start (REGION_DEVICE) */
+    uint8_t               grows_down;
+    uint8_t               write_denied;   /* shared mapping of a file opened without write access (Linux !VM_MAYWRITE) */
 } memory_region_t;
 
 /* Per-exec layout; random like Linux unless the process has ADDR_NO_RANDOMIZE (see docs/linux-abi.md, "Memory"). */
@@ -48,7 +49,7 @@ typedef struct address_space_layout {
 typedef struct address_space {
     int                    reference_count;
     pagemap_t             *pagemap;
-    memory_region_t       *regions;
+    range_tree_t           regions;       /* memory_region_t by address, largest free gap per subtree */
     uint64_t               brk_start, brk_end;
     address_space_layout_t layout;
 } address_space_t;
@@ -61,11 +62,20 @@ typedef struct region_request {
     int           fixed;          /* replace whatever is mapped there */
     int           no_replace;     /* with fixed: fail with -EEXIST instead */
     int           grows_down;
+    int           write_denied;   /* mprotect may not add PROT_WRITE */
     vnode_t      *vnode;
     uint64_t      file_offset;
     uint64_t      file_bytes;
     uint64_t      device_physical;
 } region_request_t;
+
+/* mremap(2) arguments after the flag checks. */
+typedef struct remap_request {
+    uint64_t old_address, old_length, new_length;
+    uint64_t new_address;         /* with fixed */
+    int      may_move;            /* MREMAP_MAYMOVE */
+    int      fixed;               /* MREMAP_FIXED */
+} remap_request_t;
 
 address_space_t *address_space_create(pagemap_t *pagemap);
 /* Picks the layout of a new image: the fixed classic layout, or random bases with Linux's entropy. */
@@ -79,10 +89,14 @@ void             address_space_release(address_space_t *space);
 int64_t address_space_map(address_space_t *space, const region_request_t *request);
 int     address_space_unmap(address_space_t *space, uint64_t start, uint64_t length);
 int     address_space_protect(address_space_t *space, uint64_t start, uint64_t length, uint32_t protection);
+/* Moves, grows or shrinks a mapping, moving its page table entries (Linux mremap); new address or negative errno. */
+int64_t address_space_remap(address_space_t *space, const remap_request_t *request);
+/* MADV_DONTNEED of [start, end): drops the pages, the next touch refills them from the region's backing. */
+int     address_space_discard(address_space_t *space, uint64_t start, uint64_t end);
 /* msync of [start, end) (page aligned): 0, -ENOMEM when part of it is unmapped, or a write-back error. */
 int     address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int synchronous);
 /* Resolves a page fault; returns 0, SEGV_MAPERR (no region) or SEGV_ACCERR (protection). */
 int     address_space_handle_fault(address_space_t *space, uint64_t address, int write, int instruction_fetch);
-/* Copies into user memory of a space that need not be active (execve stack, fork child). */
+/* Copies into user memory of a space that need not be active (execve stack, fork child); obeys PROT_WRITE. */
 int     address_space_write(address_space_t *space, uint64_t address, const void *data, uint64_t length);
 memory_region_t *address_space_find(address_space_t *space, uint64_t address);

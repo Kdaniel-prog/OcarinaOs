@@ -91,3 +91,12 @@ balanced_tree_node_t *balanced_tree_first(const balanced_tree_t *tree) {
     while (node && node->left) node = node->left;
     return node;
 }
+
+static void update_below(const balanced_tree_t *tree, balanced_tree_node_t *root, const balanced_tree_node_t *node) {
+    if (root != node) update_below(tree, tree->less(node, root) ? root->left : root->right, node);
+    node_refresh(tree, root);
+}
+
+void balanced_tree_update_path(balanced_tree_t *tree, const balanced_tree_node_t *node) {
+    update_below(tree, tree->root, node);
+}

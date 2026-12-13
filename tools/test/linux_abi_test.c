@@ -80,6 +80,18 @@
 #define SIGCHLD_WAIT_SECONDS     5
 #define RECURSIVE_FAULT_ALARM_SECONDS 5
 #define ERESTARTSYS_VALUE        512
+#define MAPPING_DETAIL_LENGTH    96
+#define FRAMEBUFFER_TEST_PAGES   3
+#define FRAMEBUFFER_ATTEMPTS     3
+#define FRAMEBUFFER_MARKER       0x4F434152494E4100UL
+#define MREMAP_MARKER            42
+#define HIGH_HINT_ADDRESS        0xFFFFFFFFFFFFF000UL
+#define RESERVATION_BYTES        (1UL << 40)
+#define RESERVATION_FORK_LIMIT_NANOSECONDS 1000000L
+#define TIMING_RUNS              5
+#define REGION_COUNT             10000
+#define MAP_TIMING_OPERATIONS    1000
+#define MAP_SCALING_LIMIT        4
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -1447,6 +1459,229 @@ static void test_iovec(void) {
     report("IOVEC", iovec_checks(), iovec_detail);
 }
 
+/* ── madvise across regions, split device mappings, mremap, hint wrap, kernel writes, VM_MAYWRITE ── */
+
+static char mapping_detail[MAPPING_DETAIL_LENGTH];
+
+static int mapping_failed(const char *what) {
+    snprintf(mapping_detail, sizeof(mapping_detail), "%s", what);
+    return 0;
+}
+
+static int open_self(void) {
+    char self[PATH_MAX] = {0};
+    return readlink("/proc/self/exe", self, sizeof(self) - 1) > 0 ? open(self, O_RDONLY | O_CLOEXEC) : -1;
+}
+
+/* jemalloc's calloc trusts MADV_DONTNEED to zero private pages, even across a region boundary. */
+static int dontneed_crosses_regions(void) {
+    char *area = mmap(NULL, 4 * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (area == MAP_FAILED) return mapping_failed("mmap");
+    memset(area, 1, 4 * PAGE_SIZE);
+    int zeroed = mprotect(area + 2 * PAGE_SIZE, 2 * PAGE_SIZE, PROT_READ) == 0 &&
+                 madvise(area, 4 * PAGE_SIZE, MADV_DONTNEED) == 0;
+    for (int index = 0; zeroed && index < 4 * PAGE_SIZE; index++) zeroed = area[index] == 0;
+    munmap(area, 4 * PAGE_SIZE);
+    if (!zeroed) return mapping_failed("MADV_DONTNEED across two regions left data");
+    int file = open_self();
+    char *image = file >= 0 ? mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, file, 0) : MAP_FAILED;
+    int restored = image != MAP_FAILED && (image[0] = 'X', madvise(image, PAGE_SIZE, MADV_DONTNEED) == 0) &&
+                   image[0] == 0177;
+    if (image != MAP_FAILED) munmap(image, PAGE_SIZE);
+    if (file >= 0) close(file);
+    return restored ? 1 : mapping_failed("MADV_DONTNEED on a private file mapping kept the private copy");
+}
+
+/* A marker written through view shows up through reference when both map the same device page. */
+static int same_device_page(volatile uint64_t *view, volatile uint64_t *reference, uint64_t marker) {
+    for (int attempt = 0; attempt < FRAMEBUFFER_ATTEMPTS; attempt++) {   /* the compositor may draw over the marker */
+        uint64_t saved = *reference;
+        *view = marker + (uint64_t)attempt;
+        int same = *reference == marker + (uint64_t)attempt;
+        *reference = saved;
+        if (same) return 1;
+    }
+    return 0;
+}
+
+static int framebuffer_pages_match(char *view, char *reference, int first_page, int page_count) {
+    int passed = 1;
+    for (int page = 0; passed && page < page_count; page++)
+        passed = same_device_page((volatile uint64_t *)(view + page * PAGE_SIZE),
+                                  (volatile uint64_t *)(reference + (first_page + page) * PAGE_SIZE),
+                                  FRAMEBUFFER_MARKER + (uint64_t)(first_page + page) * FRAMEBUFFER_ATTEMPTS);
+    return passed;
+}
+
+/* After a partial munmap and an mremap, the rest of a /dev/fb0 mapping still shows its own pixels. */
+static int framebuffer_split_keeps_pages(void) {
+    int framebuffer = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+    if (framebuffer < 0) return mapping_failed("open /dev/fb0");
+    size_t length = FRAMEBUFFER_TEST_PAGES * PAGE_SIZE;
+    char *reference = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, framebuffer, 0);
+    char *view = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, framebuffer, 0);
+    char *target = mmap(NULL, 2 * PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int split = reference != MAP_FAILED && view != MAP_FAILED && target != MAP_FAILED && munmap(view, PAGE_SIZE) == 0 &&
+                framebuffer_pages_match(view + PAGE_SIZE, reference, 1, FRAMEBUFFER_TEST_PAGES - 1);
+    int moved = split && mremap(view + PAGE_SIZE, 2 * PAGE_SIZE, 2 * PAGE_SIZE, MREMAP_MAYMOVE | MREMAP_FIXED, target) == target &&
+                framebuffer_pages_match(target, reference, 1, 2);
+    if (reference != MAP_FAILED) munmap(reference, length);
+    if (view != MAP_FAILED) munmap(view, length);
+    if (target != MAP_FAILED) munmap(target, 2 * PAGE_SIZE);
+    close(framebuffer);
+    if (!split) return mapping_failed("a partly unmapped /dev/fb0 mapping shows the wrong pages");
+    return moved ? 1 : mapping_failed("mremap of a /dev/fb0 mapping lost its pages");
+}
+
+/* Growing past a neighbour moves the mapping; a memfd mapping stays shared with the file. */
+static int mremap_keeps_shared_mapping(void) {
+    int memory_file = memfd_create("abi-mremap", MFD_CLOEXEC);
+    char *view = memory_file >= 0 && ftruncate(memory_file, 2 * PAGE_SIZE) == 0
+        ? mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, memory_file, 0) : MAP_FAILED;
+    if (view == MAP_FAILED) return mapping_failed("memfd mmap");
+    char *blocker = mmap(view + PAGE_SIZE, PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    char *moved = mremap(view, PAGE_SIZE, 2 * PAGE_SIZE, MREMAP_MAYMOVE);
+    char text = 0;
+    int passed = moved != MAP_FAILED && moved != view && (moved[PAGE_SIZE] = 's', pread(memory_file, &text, 1, PAGE_SIZE) == 1) &&
+                 text == 's';
+    munmap(moved != MAP_FAILED ? moved : view, moved != MAP_FAILED ? 2 * PAGE_SIZE : PAGE_SIZE);
+    if (blocker != MAP_FAILED) munmap(blocker, PAGE_SIZE);
+    close(memory_file);
+    return passed ? 1 : mapping_failed("mremap turned a shared memfd mapping into a private copy");
+}
+
+/* A PROT_NONE mapping moves with its pages (no copy through user access), and MREMAP_FIXED lands where asked. */
+static int mremap_moves_pages(void) {
+    char *area = mmap(NULL, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (area == MAP_FAILED) return mapping_failed("mmap");
+    area[PAGE_SIZE] = MREMAP_MARKER;
+    char *blocker = mmap(area + 2 * PAGE_SIZE, PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    char *moved = mprotect(area, 2 * PAGE_SIZE, PROT_NONE) == 0
+        ? mremap(area, 2 * PAGE_SIZE, 4 * PAGE_SIZE, MREMAP_MAYMOVE) : MAP_FAILED;
+    int passed = moved != MAP_FAILED && mprotect(moved, 2 * PAGE_SIZE, PROT_READ) == 0 && moved[PAGE_SIZE] == MREMAP_MARKER;
+    char *target = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int fixed = passed && target != MAP_FAILED &&
+                mremap(moved + PAGE_SIZE, PAGE_SIZE, PAGE_SIZE, MREMAP_MAYMOVE | MREMAP_FIXED, target) == target &&
+                target[0] == MREMAP_MARKER && msync(moved + PAGE_SIZE, PAGE_SIZE, MS_ASYNC) == -1 && errno == ENOMEM;
+    if (moved != MAP_FAILED) munmap(moved, 4 * PAGE_SIZE);
+    if (target != MAP_FAILED) munmap(target, PAGE_SIZE);
+    if (blocker != MAP_FAILED) munmap(blocker, PAGE_SIZE);
+    if (!passed) return mapping_failed("mremap of a PROT_NONE mapping lost its pages");
+    return fixed ? 1 : mapping_failed("MREMAP_FIXED");
+}
+
+static int high_hint_stays_in_user_space(void) {
+    char *mapped = mmap((void *)HIGH_HINT_ADDRESS, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int passed = mapped != MAP_FAILED && (uintptr_t)mapped < NON_CANONICAL_ADDRESS;
+    if (mapped != MAP_FAILED) munmap(mapped, 2 * PAGE_SIZE);
+    return passed ? 1 : mapping_failed("an mmap hint near 2^64 left user space");
+}
+
+/* The kernel's CLONE_CHILD_SETTID store obeys the page protection like a user store would. */
+static int child_tid_obeys_protection(void) {
+    int memory_file = memfd_create("abi-settid", MFD_CLOEXEC);
+    volatile int *word = memory_file >= 0 && ftruncate(memory_file, PAGE_SIZE) == 0
+        ? mmap(NULL, PAGE_SIZE, PROT_READ, MAP_SHARED, memory_file, 0) : MAP_FAILED;
+    if (word == MAP_FAILED) return mapping_failed("memfd mmap");
+    long child = syscall(SYS_clone, CLONE_CHILD_SETTID | SIGCHLD, 0, NULL, word, 0);
+    if (child == 0) _exit(0);
+    int status = 0;
+    int passed = child > 0 && waitpid((pid_t)child, &status, 0) == child && *word == 0;
+    munmap((void *)word, PAGE_SIZE);
+    close(memory_file);
+    return passed ? 1 : mapping_failed("CLONE_CHILD_SETTID wrote into a read-only shared page");
+}
+
+static int read_only_file_stays_read_only(void) {
+    int file = open_self();
+    char *view = file >= 0 ? mmap(NULL, PAGE_SIZE, PROT_READ, MAP_SHARED, file, 0) : MAP_FAILED;
+    int denied = view != MAP_FAILED && mprotect(view, PAGE_SIZE, PROT_READ | PROT_WRITE) == -1 && errno == EACCES;
+    if (view != MAP_FAILED) munmap(view, PAGE_SIZE);
+    if (file >= 0) close(file);
+    return denied ? 1 : mapping_failed("mprotect(PROT_WRITE) on a shared mapping of an O_RDONLY file");
+}
+
+static void test_mapping(void) {
+    report("MAPPING", dontneed_crosses_regions() && framebuffer_split_keeps_pages() && mremap_keeps_shared_mapping() &&
+                      mremap_moves_pages() && high_hint_stays_in_user_space() && child_tid_obeys_protection() &&
+                      read_only_file_stays_read_only(), mapping_detail);
+}
+
+/* ── Address-space scaling: fork with a 1 TiB reservation, mmap among 10000 regions ── */
+
+static char address_space_detail[MAPPING_DETAIL_LENGTH];
+
+static long fork_exit_nanoseconds(void) {
+    long best = LONG_MAX;
+    for (int run = 0; run < TIMING_RUNS; run++) {
+        struct timespec start;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        pid_t child = fork();
+        if (child == 0) _exit(0);
+        if (child < 0 || waitpid(child, NULL, 0) != child) return LONG_MAX;
+        long elapsed = nanoseconds_since(&start);
+        if (elapsed < best) best = elapsed;
+    }
+    return best;
+}
+
+/* Fastest of a few runs: the cost of one mmap + munmap of a page. */
+static long map_unmap_nanoseconds(void) {
+    long best = LONG_MAX;
+    for (int run = 0; run < TIMING_RUNS; run++) {
+        struct timespec start;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (int operation = 0; operation < MAP_TIMING_OPERATIONS; operation++) {
+            void *page = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (page == MAP_FAILED || munmap(page, PAGE_SIZE) != 0) return LONG_MAX;
+        }
+        long elapsed = nanoseconds_since(&start) / MAP_TIMING_OPERATIONS;
+        if (elapsed < best) best = elapsed;
+    }
+    return best;
+}
+
+/* Extra fork + exit time caused by a Wine-style 1 TiB PROT_NONE reservation with one committed page. */
+static long reservation_fork_cost(void) {
+    long plain = fork_exit_nanoseconds();
+    char *reservation = mmap(NULL, RESERVATION_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (reservation == MAP_FAILED) return LONG_MAX;
+    char *committed = reservation + RESERVATION_BYTES / 2;
+    long reserved = mprotect(committed, PAGE_SIZE, PROT_READ | PROT_WRITE) == 0 && (committed[0] = 1)
+        ? fork_exit_nanoseconds() : LONG_MAX;
+    munmap(reservation, RESERVATION_BYTES);
+    printf("[abi-test] fork + exit: %ld us, with a 1 TiB reservation: %ld us\n", plain / 1000, reserved / 1000);
+    return reserved == LONG_MAX || plain == LONG_MAX ? LONG_MAX : reserved - plain;
+}
+
+/* mmap + munmap among 10000 regions costs about the same as among a few (O(log n), not O(n)). */
+static int mapping_scales(void) {
+    long few = map_unmap_nanoseconds();
+    void **regions = malloc(REGION_COUNT * sizeof(void *));
+    int count = 0;
+    while (regions && count < REGION_COUNT &&   /* alternate protections keep neighbours from merging */
+           (regions[count] = mmap(NULL, PAGE_SIZE, count % 2 ? PROT_READ : PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED)
+        count++;
+    long many = count == REGION_COUNT ? map_unmap_nanoseconds() : LONG_MAX;
+    for (int index = 0; index < count; index++) munmap(regions[index], PAGE_SIZE);
+    free(regions);
+    printf("[abi-test] mmap + munmap: %ld ns among few regions, %ld ns among %d\n", few, many, REGION_COUNT);
+    return few != LONG_MAX && many != LONG_MAX && many <= few * MAP_SCALING_LIMIT;
+}
+
+static void test_address_space(void) {
+    long reservation_cost = reservation_fork_cost();
+    int scales = mapping_scales();
+    if (reservation_cost >= RESERVATION_FORK_LIMIT_NANOSECONDS)
+        snprintf(address_space_detail, sizeof(address_space_detail), "a 1 TiB reservation adds %ld us to fork + exit",
+                 reservation_cost == LONG_MAX ? -1L : reservation_cost / 1000);
+    else if (!scales)
+        snprintf(address_space_detail, sizeof(address_space_detail), "mmap among 10000 regions is more than %dx slower",
+                 MAP_SCALING_LIMIT);
+    report("ADDRESS-SPACE", reservation_cost < RESERVATION_FORK_LIMIT_NANOSECONDS && scales, address_space_detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     if (argc > 1 && strcmp(argv[1], "at-random-child") == 0)
@@ -1470,5 +1705,7 @@ int main(int argc, char **argv) {
     test_aslr();
     test_exit();
     test_iovec();
+    test_mapping();
+    test_address_space();
     return 0;
 }

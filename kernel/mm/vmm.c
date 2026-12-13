@@ -287,3 +287,24 @@ void vmm_check_kernel_mappings(void) {
     violations += check_subtree(pml4, 0, 0, 1, 1);
     serial_puts(violations ? "[VMM] kernel page tables: violations found\n" : "OCARINA-WX-OK\n");
 }
+
+#define LEVEL_COUNT 4
+#define PML4_SHIFT  39
+#define LEVEL_SHIFT 9
+
+/* Visits the present leaf entries of [walk->start, walk->end) under table; absent subtrees cost one check each. */
+static void walk_table(page_table_walk_t *walk, uint64_t *table, int level, uint64_t base) {
+    uint64_t shift = PML4_SHIFT - LEVEL_SHIFT * (uint64_t)level;
+    uint64_t first = walk->start > base ? (walk->start - base) >> shift : 0;
+    for (uint64_t index = first; index < VMM_ENTRIES_PER_TABLE; index++) {
+        uint64_t address = base + (index << shift);
+        if (address >= walk->end) return;
+        if (!(table[index] & VMM_PRESENT)) continue;
+        if (level == LEVEL_COUNT - 1) walk->visit(walk, &table[index], address);
+        else walk_table(walk, phys_to_virt(table[index] & VMM_ADDRESS_MASK), level + 1, address);
+    }
+}
+
+void vmm_walk_range(page_table_walk_t *walk) {
+    walk_table(walk, phys_to_virt((uint64_t)walk->pagemap), 0, 0);
+}

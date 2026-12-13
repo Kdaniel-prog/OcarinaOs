@@ -75,3 +75,12 @@ void vmm_check_kernel_mappings(void);
 
 /* ── Kernel pagemap (set during vmm_init) ────────────────────────────────── */
 extern pagemap_t *kernel_pagemap;
+/* Range walk over the 4 KiB PTEs of a user range (the user half has no large pages). */
+typedef struct page_table_walk {
+    pagemap_t *pagemap;
+    uint64_t   start, end;    /* page aligned, end <= VMM_USER_HALF_END */
+    void     (*visit)(struct page_table_walk *walk, uint64_t *pte, uint64_t address);
+    void      *context;
+} page_table_walk_t;
+/* Calls walk->visit for every present PTE in the range, skipping absent tables: O(present tables), not O(range). */
+void vmm_walk_range(page_table_walk_t *walk);

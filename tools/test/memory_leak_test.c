@@ -27,6 +27,7 @@
 #define PAGE_SIZE                   4096
 #define ANONYMOUS_PAGES             16
 #define MEMFD_PAGES                 4
+#define RESERVATION_BYTES           (1UL << 40)
 #define MESSAGE_BYTES               64
 #define DUMB_WIDTH                  64
 #define DUMB_HEIGHT                 64
@@ -159,6 +160,25 @@ static void exercise_mappings(void) {
     if (memory_file >= 0) close(memory_file);
 }
 
+/* A Wine-style 1 TiB PROT_NONE reservation: pages committed inside it, discarded, moved by mremap, inherited by fork. */
+static void exercise_reservation(void) {
+    char *reservation = mmap(NULL, RESERVATION_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    check(reservation != MAP_FAILED, "1 TiB PROT_NONE reservation");
+    if (reservation == MAP_FAILED) return;
+    char *committed = reservation + RESERVATION_BYTES / 2;
+    size_t length = ANONYMOUS_PAGES * PAGE_SIZE;
+    check(mprotect(committed, length, PROT_READ | PROT_WRITE) == 0, "mprotect inside the reservation");
+    memset(committed, 1, length);
+    check(madvise(committed, PAGE_SIZE, MADV_DONTNEED) == 0 && committed[0] == 0, "MADV_DONTNEED");
+    char *moved = mremap(committed, length, 2 * length, MREMAP_MAYMOVE);
+    check(moved != MAP_FAILED && moved[PAGE_SIZE] == 1, "mremap move");
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    check(child > 0 && waitpid(child, NULL, 0) == child, "fork with a 1 TiB reservation");
+    if (moved != MAP_FAILED) check(munmap(moved, 2 * length) == 0, "munmap of the moved pages");
+    check(munmap(reservation, RESERVATION_BYTES) == 0, "munmap of the reservation");
+}
+
 /* Dumb buffer: map through the card, export as dma-buf, map that, share it with a child, then free everything. */
 static void exercise_drm(int card) {
     struct drm_mode_create_dumb create = { .width = DUMB_WIDTH, .height = DUMB_HEIGHT, .bpp = DUMB_BITS_PER_PIXEL };
@@ -191,6 +211,7 @@ static void exercise(int card) {
     exercise_descriptors();
     exercise_locks();
     exercise_mappings();
+    exercise_reservation();
     if (card >= 0) exercise_drm(card);
 }
 
