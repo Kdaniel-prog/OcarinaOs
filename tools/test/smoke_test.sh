@@ -33,6 +33,11 @@ uefi_checks=(
     "[DRM] /dev/dri/card0 and /dev/dri/renderD128 registered|DRM device nodes"
     "[drm-test] page flip event received|KMS: dumb buffer scanout + page flip"
     "[drm-test] KMS test passed, console restored|KMS: CRTC restored"
+    "[drm-test] a second client cannot map or close the first one's buffer, PRIME shares it|DRM: handles and mmap offsets per open file, PRIME across files"
+    "[drm-test] only the DRM master modesets, master moves after DROP_MASTER|DRM master: SETCRTC from a non-master is EACCES, SET_MASTER is EBUSY"
+    "[drm-test] the master authenticates a GET_MAGIC token once, leases are refused|DRM: GET_MAGIC and AUTH_MAGIC as in Linux, leases EOPNOTSUPP"
+    "[drm-test] 64 MiB buffer in scatter-gather runs mapped and written|DRM: 64 MiB buffer object backed by scatter-gather runs"
+    "[drm-test] 10000 buffer objects in one file, released on close|DRM: 10000 buffer objects in one file"
 )
 hardware_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization (q35)"
@@ -104,7 +109,7 @@ abi_checks=(
     "OCARINA-BUSYBOX-OK|busybox sh runs"
 )
 leak_checks=(
-    "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, mmap, files, file locks, DRM buffers"
+    "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, mmap, files, file locks, DRM buffers, threads racing on one DRM file"
 )
 scheduler_checks=(
     "[SMP] 4 CPUs online|SMP: 4 CPUs schedule threads"
@@ -117,6 +122,9 @@ scheduler_checks=(
     "OCARINA-SCHED-TEARDOWN-OK|fork/exec/exit storm of multithreaded children on 4 CPUs, two execs at once, no leak"
     "OCARINA-SCHED-SHOOTDOWN-OK|mprotect TLB shootdown storm while threads wake each other"
     "OCARINA-SCHED-FUTEX-OK|4 threads on one FUTEX_WAKE_OP word, op encoding, CMP_REQUEUE counts"
+)
+drm_stress_checks=(
+    "OCARINA-DRM-STRESS-OK|DRM: 4 threads on 4 CPUs race GEM_CLOSE, mmap and buffer churn on one file"
 )
 interrupt_checks=(
     "(1b36:0010) interrupt: MSI-X|NVMe: MSI-X"
@@ -239,7 +247,7 @@ stream.readline()
 for command in [{"execute": "qmp_capabilities"}] + [{"execute": "device_del", "arguments": {"id": name}} for name in sys.argv[2:]]:
     stream.write(json.dumps(command) + "\n")
     stream.flush()
-    stream.readline()
+    while "event" in json.loads(stream.readline()): pass   # wait for the reply: QEMU drops queued commands on disconnect
 PYTHON
 }
 
@@ -371,6 +379,10 @@ if [ "$scheduler_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M \
         -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
+    write_expected_lines "$work_directory/drm_stress.expected" "${drm_stress_checks[@]}"
+    boot_until "$work_directory/drm_stress.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/drm_stress.expected" -- \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M -vga virtio \
+        -drive file="$work_directory/drm_stress.img",if=none,id=drm_stress0,format=raw -device ide-hd,drive=drm_stress0,bus=ide.0 &
 fi
 filesystem_disks_ready=0
 if wait "$filesystem_disks_process"; then filesystem_disks_ready=1; fi
@@ -543,6 +555,9 @@ if [ "$scheduler_disk_ready" -eq 1 ]; then
     report_checks "$work_directory/scheduler.log" "${scheduler_checks[@]}"
     grep -ao 'OCARINA-SCHED-[A-Z]*-[A-Z]* .*' "$work_directory/scheduler.log" | sed 's/^/        /'
     expect_no_crash "$work_directory/scheduler.log" "no CPU exception (scheduler)"
+    report_checks "$work_directory/drm_stress.log" "${drm_stress_checks[@]}"
+    grep -ao 'OCARINA-DRM-STRESS-[A-Z]* .*' "$work_directory/drm_stress.log" | sed 's/^/        /'
+    expect_no_crash "$work_directory/drm_stress.log" "no CPU exception (DRM stress)"
 else
     report FAIL "scheduler test disk (see tools/test/make_scheduler_disk.sh)"
     tail -5 "$work_directory/scheduler_disk.log"

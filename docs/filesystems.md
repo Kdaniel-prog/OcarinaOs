@@ -20,7 +20,8 @@ The VFS follows Linux's split into three reference-counted objects ([architectur
   open). `release` may sleep on the volume lock; `VNODE_FLAG_RELEASE_PENDING` keeps a second release from starting
   meanwhile, and `vnode_release_finish` tells it whether someone took a new reference while it slept.
 - **Device opens:** `open(vnode, file)` and `close(vnode, file)` run once per open file description, so a driver can
-  keep per-open state (DRM, ALSA, evdev). A memory mapping holds the vnode, not the open file, so `close` runs at the
+  keep per-open state (DRM, ALSA, evdev). DRM's `open` also installs its own file operations (ioctl, read, poll
+  per open file) and its release ends with `vnode_file_release`, which drops the node and dentry references. A memory mapping holds the vnode, not the open file, so `close` runs at the
   last descriptor close even while a mapping stays (Linux keeps the file until `munmap`).
 - **Mount table:** `vfs_mount(path, root)` covers a directory. The root of a mount is a dentry named after the mount
   point whose parent is the mount point's parent, so `..` and path names work across mounts. `unlink`, `rmdir` and
@@ -35,8 +36,10 @@ The VFS follows Linux's split into three reference-counted objects ([architectur
   `block_flush` drains the drive's write cache.
 
 Device nodes carry `represented_device` (Linux `new_encode_dev` packing of major:minor, helpers
-`vfs_device_encode/major/minor`), reported as `st_rdev`. `mmap_redirect` lets a node that selects an object by mmap
-offset (DRM GEM) hand the mapping to the object's own vnode, so the region holds that object until `munmap`.
+`vfs_device_encode/major/minor`), reported as `st_rdev`. `mmap_redirect` gets the open file and lets a node that selects an object by mmap
+offset (DRM GEM) hand the mapping the object's own vnode, so the region holds the object until `munmap`; it fails
+with the driver's error (`EINVAL` unknown offset, `EACCES` object of another file). Mappings of such objects must be
+`MAP_SHARED` and fit inside the object (`EINVAL` otherwise, as Linux `drm_gem_mmap_obj`).
 `read_page` hands out a file page for read-only sharing by private mappings: ramfs pages, boot-module pages, or the
 page cache (`page_cache.c`) for ext4, FAT, exFAT and NTFS
 ([memory.md](memory.md#user-memory-copy-on-write-and-the-page-cache)). `page` does the same for `MAP_SHARED`

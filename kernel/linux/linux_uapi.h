@@ -25,6 +25,7 @@
 #define EINVAL          22
 #define EMFILE          24
 #define ENOTTY          25
+#define ENOSPC          28
 #define ESPIPE          29
 #define EPIPE           32
 #define ERANGE          34
@@ -37,6 +38,7 @@
 #define EBADFD          77
 #define ENOTSOCK        88
 #define EPROTONOSUPPORT 93
+#define EOPNOTSUPP      95
 #define EAFNOSUPPORT    97
 #define EADDRINUSE      98
 #define ETOOMANYREFS   109

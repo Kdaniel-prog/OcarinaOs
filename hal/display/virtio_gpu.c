@@ -155,7 +155,7 @@ typedef struct __attribute__((packed)) {
 } virtio_gpu_resource_create_3d_t;
 typedef struct __attribute__((packed)) { virtio_gpu_ctrl_hdr_t hdr; uint32_t resource_id, padding; } virtio_gpu_resource_command_t;
 typedef struct __attribute__((packed)) {
-    virtio_gpu_ctrl_hdr_t hdr; uint32_t resource_id, nr_entries; uint64_t addr; uint32_t length, padding;
+    virtio_gpu_ctrl_hdr_t hdr; uint32_t resource_id, nr_entries;
 } virtio_gpu_resource_attach_backing_t;
 typedef struct __attribute__((packed)) {
     virtio_gpu_ctrl_hdr_t hdr; virtio_gpu_rectangle_t r; uint32_t scanout_id, resource_id;
@@ -564,8 +564,12 @@ static int firmware_scanout_setup(void) {
     uint32_t height = (uint32_t)fb_get_height();
     uint32_t pitch = (uint32_t)fb_get_pitch();
     virtio_gpu_rectangle_t visible = { 0, 0, width, height };
+    virtio_gpu_memory_run_t framebuffer_run = {
+        virt_to_phys(fb_get_base()), align_up((uint64_t)pitch * height, MEMORY_PAGE_SIZE) / MEMORY_PAGE_SIZE, 0,
+    };
+    virtio_gpu_memory_runs_t framebuffer_memory = { &framebuffer_run, 1 };
     return virtio_gpu_resource_create_2d(VIRTIO_GPU_FIRMWARE_RESOURCE_ID, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, pitch / 4, height) &&
-           virtio_gpu_resource_attach_backing(VIRTIO_GPU_FIRMWARE_RESOURCE_ID, virt_to_phys(fb_get_base()), pitch * height) &&
+           virtio_gpu_resource_attach_backing(VIRTIO_GPU_FIRMWARE_RESOURCE_ID, &framebuffer_memory) &&
            virtio_gpu_set_scanout(0, VIRTIO_GPU_FIRMWARE_RESOURCE_ID, &visible) &&
            virtio_gpu_transfer_to_host_2d(VIRTIO_GPU_FIRMWARE_RESOURCE_ID, &visible, 0) &&
            virtio_gpu_resource_flush(VIRTIO_GPU_FIRMWARE_RESOURCE_ID, &visible);
@@ -701,13 +705,33 @@ int virtio_gpu_resource_create_3d(uint32_t resource_id, const virtio_gpu_resourc
     return command_finish(sizeof(*command));
 }
 
-int virtio_gpu_resource_attach_backing(uint32_t resource_id, uint64_t physical_address, uint32_t length) {
+/* The memory-entry table travels in its own buffer between command and response, as in Linux virtio_gpu_object_attach. */
+static int command_finish_with_entries(uint32_t length, const virtio_gpu_memory_runs_t *memory) {
+    uint64_t table_bytes = (uint64_t)memory->run_count * sizeof(virtio_gpu_mem_entry_t);
+    uint64_t table_pages = (table_bytes + MEMORY_PAGE_SIZE - 1) / MEMORY_PAGE_SIZE;
+    void *table = table_pages ? pmm_alloc_contiguous(table_pages) : NULL;
+    if (table_pages && !table) return command_end(0);
+    virtio_gpu_mem_entry_t *entries = table ? (virtio_gpu_mem_entry_t *)phys_to_virt((uint64_t)table) : NULL;
+    for (uint32_t index = 0; index < memory->run_count; index++) {
+        entries[index].addr = memory->runs[index].physical_address;
+        entries[index].length = (uint32_t)(memory->runs[index].page_count * MEMORY_PAGE_SIZE);
+        entries[index].padding = 0;
+    }
+    queue_buffer_t chain[3];
+    int count = 0;
+    chain[count++] = (queue_buffer_t){ command_physical, length, 0 };
+    if (table) chain[count++] = (queue_buffer_t){ (uint64_t)table, (uint32_t)table_bytes, 0 };
+    chain[count++] = (queue_buffer_t){ response_physical, sizeof(virtio_gpu_ctrl_hdr_t), 1 };
+    int result = command_execute_chain(chain, count, VIRTIO_GPU_RESP_OK_NODATA);
+    if (table) pmm_free_contiguous(table, table_pages);
+    return command_end(result);
+}
+
+int virtio_gpu_resource_attach_backing(uint32_t resource_id, const virtio_gpu_memory_runs_t *memory) {
     virtio_gpu_resource_attach_backing_t *command = command_begin(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING, sizeof(*command));
     command->resource_id = resource_id;
-    command->nr_entries = 1;
-    command->addr = physical_address;
-    command->length = length;
-    return command_finish(sizeof(*command));
+    command->nr_entries = memory->run_count;
+    return command_finish_with_entries(sizeof(*command), memory);
 }
 
 int virtio_gpu_resource_unref(uint32_t resource_id) {
@@ -824,22 +848,15 @@ int virtio_gpu_submit_3d(uint32_t context_id, int ring_index, uint64_t commands_
 /* ── Blob resources ─────────────────────────────────────────────────────── */
 
 int virtio_gpu_resource_create_blob(uint32_t resource_id, const virtio_gpu_blob_t *blob) {
-    uint32_t entry_count = blob->guest_length ? 1 : 0;
-    uint32_t length = (uint32_t)(sizeof(virtio_gpu_resource_create_blob_t) + entry_count * sizeof(virtio_gpu_mem_entry_t));
-    virtio_gpu_resource_create_blob_t *command = command_begin(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, length);
+    virtio_gpu_resource_create_blob_t *command = command_begin(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, sizeof(*command));
     command->hdr.ctx_id = blob->context_id;
     command->resource_id = resource_id;
     command->blob_mem = blob->blob_mem;
     command->blob_flags = blob->blob_flags;
-    command->nr_entries = entry_count;
+    command->nr_entries = blob->guest_memory.run_count;
     command->blob_id = blob->blob_id;
     command->size = blob->size;
-    if (entry_count) {
-        virtio_gpu_mem_entry_t *entry = (virtio_gpu_mem_entry_t *)(command + 1);
-        entry->addr = blob->guest_physical;
-        entry->length = blob->guest_length;
-    }
-    return command_finish(length);
+    return command_finish_with_entries(sizeof(*command), &blob->guest_memory);
 }
 
 int virtio_gpu_resource_map_blob(uint32_t resource_id, uint64_t offset) {

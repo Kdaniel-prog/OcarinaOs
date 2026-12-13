@@ -106,7 +106,7 @@ static int64_t vnode_file_ioctl(open_file_t *file, uint64_t request, uint64_t ar
     vnode_t *vn = file->vnode;
     return (vn->ops && vn->ops->ioctl) ? vn->ops->ioctl(vn, request, argument) : -ENOTTY;
 }
-static void vnode_file_release(open_file_t *file) {
+void vnode_file_release(open_file_t *file) {
     vnode_t *vnode = file->vnode;
     if (vnode->ops && vnode->ops->close && !(file->status_flags & O_PATH)) vnode->ops->close(vnode, file);
     dentry_release(file->dentry);

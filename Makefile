@@ -46,6 +46,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/bus/virtio.c \
             hal/display/virtio_gpu.c \
             kernel/drm/drm.c \
+            kernel/drm/drm_gem.c \
             kernel/drm/drm_mode.c \
             kernel/drm/drm_virtgpu.c \
             hal/display/font_atlas.c \
@@ -92,6 +93,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/block/block.c \
             kernel/block/partition.c \
             kernel/lib/crc32.c \
+            kernel/lib/id_table.c \
+            kernel/lib/range_allocator.c \
             kernel/lib/chacha20.c \
             kernel/lib/blake2s.c \
             kernel/lib/random.c \

@@ -45,6 +45,8 @@ void         open_file_release(open_file_t *file);
 int          open_file_from_dentry(struct dentry *dentry, uint32_t status_flags, open_file_t **out);
 /* The same for a node without a name (dma-buf, memfd); name is what /proc/self/fd shows. */
 int          open_file_from_vnode(vnode_t *vnode, const char *name, uint32_t status_flags, open_file_t **out);
+/* Release of a VFS-backed file: driver close, then its dentry and vnode references; for drivers that replace operations. */
+void         vnode_file_release(open_file_t *file);
 /* Current absolute path of a VFS-backed file (follows renames); 0, -ENOENT without one, or -ENAMETOOLONG. */
 int          open_file_path(const open_file_t *file, char *buffer, uint64_t size);
 
