@@ -76,7 +76,7 @@ containers, netlink, the NVIDIA open modules for CUDA). Testing targets OcarinaO
 headless boot check until its own phase. Order:
 1. Finish the REV review tickets (freeze).
 2. Gaming-critical kernel ABI: COMPAT-4 (`futex_waitv`, `/dev/ntsync`), SEC-12 namespaces, cgroup v2, NET-5 netlink, MEM-1..MEM-7.
-3. The other kernel work: SEC-8/9 credentials and permissions, PWR tickets, GAP-1..GAP-8.
+3. The other kernel work: backlog wave E rows E1–E3 (users and processes, device discovery, ACPI and laptops) and GAP-1..GAP-8.
 4. INST-1 installer with a persistent root on disk.
 5. Real GPUs last (owner, 2026-12-13): GPU-5 fallback, GPU-0 lab, GPU-1 upstream DRM core, GPU-2 `amdgpu`, then GPU-3 and GPU-4.
 6. UI phases after H1–H7: U1 shell, U2 apps, U3 Steam and Linux games, U4 Windows games.
