@@ -120,7 +120,9 @@ timeouts still count in 10 ms ticks.
   `WAIT_TIMED_OUT`. Futexes, `wait4` and vfork use their own queues.
 - File readiness (pipes, sockets, eventfd, timerfd, epoll) uses one global queue: `linux_io_wait(deadline)` and
   `linux_io_notify()`. Waiters re-check their condition after every notify. `file_wait_ready(file, events)` turns this
-  into blocking read/write with `O_NONBLOCK` (`-EAGAIN`) and signal (`-ERESTARTSYS`) handling. Timers (timerfd,
+  into blocking read/write with `O_NONBLOCK` (`-EAGAIN`) and signal (`-ERESTARTSYS`) handling. `MSG_DONTWAIT`
+  sets `call_nonblocking` on the calling thread for that one call (`file_nonblocking`), so it never changes the
+  shared open file another thread may be blocked on. Timers (timerfd,
   sockets whose peer lives in the kernel, the TCP/IP stack) have no notify source yet, so those waiters also wake on
   the next tick that matters.
 

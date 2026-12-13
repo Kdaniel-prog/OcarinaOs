@@ -53,9 +53,16 @@ page cache (`page_cache.c`) for ext4, FAT, exFAT and NTFS
 | exFAT (`exfat.c`) | `/mnt/<device>` | read and write |
 | NTFS (`ntfs.c`) | `/mnt/<device>` | read-only |
 
+### ramfs directories
+ramfs directory entries live in two global hash tables, keyed by (directory, name) and (directory, cookie), allocated
+on the first entry and sized from RAM (one bucket per 64 pages, 256 to 16384). Each entry gets an increasing cookie
+when it is linked, and each directory keeps its entries in cookie order. The `getdents` position is the cookie of
+the last entry returned (plus 2, after `.` and `..`), so unlinking or creating names during a directory scan never
+skips or repeats a surviving entry, as on Linux.
+
 ### Dentry cache
 Dentries live in a 512-bucket hash table keyed by (parent dentry, name), so repeated path walks skip the filesystem's
-directory scan (a linked list in ramfs, disk reads in ext4 or FAT). They come from a slab cache; names up to 31 bytes
+directory scan (a hash lookup in ramfs, disk reads in ext4 or FAT). They come from a slab cache; names up to 31 bytes
 are stored inline. A dentry nobody references stays hashed on an LRU list, bounded at 1024 entries; the oldest ones
 are freed first, which also drops their vnodes from the filesystems' node caches.
 
