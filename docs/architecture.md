@@ -34,6 +34,25 @@ Every correct Linux syscall or Wayland message unlocks thousands of existing pro
 └──────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
+## Kernel and distributions (owner, 2026-12-13)
+Like Linux, the kernel and the systems built on it are separate products:
+
+| Name | What | Contents |
+|------|------|----------|
+| **Ocarina** | The kernel | `kernel/`, `hal/`, the Linux driver compatibility layer, the Linux/NT/Mach ABIs |
+| **OcarinaOs Desktop** | First distribution | Wayland compositor, Windows 11-style shell, setup wizard, Game Layer, package manager |
+| **OcarinaOs Server** | Headless distribution for AI and other servers | No compositor; SSH, containers (namespaces, cgroup v2), GPU compute (CUDA through the NVIDIA open modules, ROCm through `amdgpu`), remote management (ENT) |
+| Later | Tablet, phone, game edition | Game edition: a gamescope session with Steam Big Picture, like SteamOS's Game Mode |
+
+Rules:
+- **A distribution uses only the Linux ABI.** Ocarina-only interfaces (for example `/proc/memory_tags`) are optional
+  extras with a fallback. So **OcarinaOs Desktop and Server also run on the Linux kernel**. That lets them ship on real
+  hardware early, with Linux's GPU and Wi-Fi drivers, and switch to the Ocarina kernel once it passes the hardware tests.
+- **Anyone may build a distribution on Ocarina** (GPL-2.0). Milestone proving the ABI is complete: an unmodified Debian
+  userspace with systemd boots on the Ocarina kernel ([roadmap.md](roadmap.md#kernel-and-distributions-owner-2026-12-13)).
+- One repository, split at the top level into kernel, distributions, tools and docs (ticket REPO-1, done after the open
+  branches are merged).
+
 ## Layer rules (where code goes)
 | Rule | Why |
 |------|-----|

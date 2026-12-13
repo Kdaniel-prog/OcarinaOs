@@ -140,6 +140,19 @@ Design: [memory.md](memory.md#planned-separation-process-layout-reclaim-and-swap
 | MEM-6 | Swap files and system-managed size | Swap files on ext4 (fixed extent map, reject holes and FAT/exFAT/NTFS); userspace service grows/shrinks swap files on PSI and commit pressure (no timers); never on removable drives | System-managed mode adds a file under pressure and removes it when empty | Scripted pressure boot | MEM-5, MEM-4 | M |
 | MEM-7 | Settings: Virtual memory per drive | Settings → System → Storage → Advanced → *Virtual memory* (Windows-style): per internal drive *No swap* / *System managed* / *Custom size* (initial, maximum in MiB), priority, zram size, current usage; admin rights required (ENT) | Choices persist and take effect without a reboot where possible | UI test with the compositor (later phase) | MEM-6, U-phase, ENT-2 | M |
 
+## Kernel, distributions and real GPUs (owner, 2026-12-13)
+Plan: [architecture.md](architecture.md#kernel-and-distributions-owner-2026-12-13), [hardware.md](hardware.md#plan-for-real-gpus-owner-2026-12-13).
+
+| ID | Feature | Implementation requirements | Acceptance criteria | Automated tests | Depends on | Size |
+|----|---------|-----------------------------|---------------------|-----------------|------------|------|
+| REPO-1 | Folder split: kernel and distributions | One mechanical commit: kernel (`kernel/`, `hal/`, shim) under the kernel folder, `userspace/` under `distributions/desktop/`, server parts under `distributions/server/`; Makefile, docs, skills and CLAUDE.md layout updated | `make test` green; no other change in the commit | `make test` | all open branches merged | M |
+| GPU-0 | Hardware lab | Linux host with IOMMU, a cheap AMD GPU (RDNA2, e.g. RX 6400), QEMU VFIO passthrough; `make test-hardware` boots OcarinaOs with the card; network log for bare-metal USB boots | The card is enumerated in the guest; logs collected automatically | `make test-hardware` | — | M |
+| GPU-1 | Upstream DRM core through the shim | Linux DRM core, KMS helpers, GEM shmem, TTM, dma-buf, dma-fence, drm_sched in the shim; `/dev/dri` routes to it; Linux `virtio_gpu` driver replaces `kernel/drm` once Mesa and the DRM tests pass on it, then delete `kernel/drm` | Step 13 (Mesa virgl + Venus) passes on the upstream driver | Smoke steps 12–13 on the shim driver | H7 shim, REV freeze | XL |
+| GPU-2 | AMD `amdgpu` | amdgpu + display core through the shim, firmware loading from `/lib/firmware`, MMU notifiers, runtime PM; Mesa RADV | vkcube and a DXVK triangle on the lab card | `make test-hardware` greps | GPU-0, GPU-1 | XL |
+| GPU-3 | Intel `i915`/`xe` | Through the shim, GuC/HuC firmware; Mesa ANV/iris | vkcube on a bare-metal Intel laptop | Hardware log check | GPU-1 | XL |
+| GPU-4 | NVIDIA open kernel modules | Build `open-gpu-kernel-modules` against the shim (`nvidia`, `nvidia-modeset`, `nvidia-drm`, `nvidia-uvm`); NVIDIA userspace or Mesa NVK | vkcube; CUDA sample for the Server edition | Hardware log check | GPU-1 | XL |
+| GPU-5 | Software rendering fallback | Mesa llvmpipe and lavapipe in the image; the desktop picks them when no GPU driver binds | Desktop and a DXVK triangle run with no GPU driver | Smoke boot with `-vga std` | H6 | S |
+
 ## Business use and NIS2 (owner, 2026-12-12; roadmap U9)
 An operating system cannot be "NIS2 compliant" by itself: NIS2 binds the organisation. OcarinaOs must give a company
 the technical controls that the Article 21(2) measures and Implementing Regulation (EU) 2024/2690 ask for (access

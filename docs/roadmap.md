@@ -69,6 +69,16 @@ Work waves (each wave starts when what it depends on is merged and `make test` i
 QEMU can't test RTL8111/8125, Intel I219/I225, real Wi-Fi or real GPUs. Those drivers are written to the datasheets
 or Linux sources and verified on real hardware. See [hardware.md](hardware.md).
 
+## Kernel and distributions (owner, 2026-12-13)
+See [architecture.md](architecture.md#kernel-and-distributions-owner-2026-12-13). Steps, after the review freeze:
+- **D1: OcarinaOs Desktop on the Linux kernel too.** A test boots the same desktop userspace on a stock Linux kernel in
+  QEMU. This is the fallback that gives games on real GPUs before Ocarina's own GPU drivers are ready.
+- **D2: Distribution milestone.** An unmodified Debian userspace with systemd boots on the Ocarina kernel (needs cgroup v2,
+  namespaces, netlink, udev uevents, complete `/sys` and `/proc`).
+- **D3: Game edition (optional).** gamescope + Steam Big Picture session, SteamOS-style, on either kernel.
+- **REPO-1:** top-level folder split into kernel and distributions ([backlog.md](backlog.md#kernel-distributions-and-real-gpus-owner-2026-12-13)).
+- **Real GPUs:** the plan in [hardware.md](hardware.md#plan-for-real-gpus-owner-2026-12-13).
+
 ## Resource targets (match Linux-class footprint)
 - Idle desktop: under 150 MB RAM, about 0% CPU (the compositor redraws only damaged regions and only on events).
 - Kernel image under 2 MB. No kernel thread wakes up periodically without a reason.
