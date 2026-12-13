@@ -8,3 +8,5 @@ void tlb_initialize(void);
 void tlb_shootdown_page(uint64_t pagemap, uint64_t address);
 /* Same for every user page of the address space (fork marking the parent's pages copy-on-write). */
 void tlb_shootdown_all(uint64_t pagemap);
+/* Drop every non-global TLB entry on every online CPU, idle ones included (unmapped kernel stacks). */
+void tlb_shootdown_kernel(void);

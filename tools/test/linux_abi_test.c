@@ -1,9 +1,12 @@
 /* Linux ABI smoke test (glibc -static, run inside OcarinaOs by make test step 6); see docs/linux-abi.md. */
 #define _GNU_SOURCE
+#include <asm/prctl.h>
+#include <elf.h>
 #include <errno.h>
 #include <linux/close_range.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/sched.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -12,14 +15,19 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/auxv.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/personality.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #define THREAD_COUNT       4
@@ -44,6 +52,29 @@
 #define CLOSE_DELAY_NANOSECONDS  50000000L
 #define CLOSE_RANGE_BAD_FLAG     1
 #define RESULT_TIMEOUT_MS        5000
+#define KERNEL_ADDRESS           0xFFFFFFFF80000000UL
+#define NON_CANONICAL_ADDRESS    0x0000800000000000UL
+#define LAST_CANONICAL_PAGE      0x00007FFFFFFFF000UL
+#define BAD_POINTER_DETAIL_LENGTH 96
+#define MMAP_MINIMUM_ADDRESS     0x10000UL
+#define AT_RANDOM_BYTES          16
+#define ASLR_BASE_COUNT          5
+#define ASLR_LINE_LENGTH         128
+#define ASLR_PROBE_PATH          "/mnt/sda/bin/aslr_probe"
+#define PERSONALITY_QUERY        0xFFFFFFFFUL
+#define CPUID_UMIP               (1U << 2)
+#define UMIP_DUMMY_GDT_BASE      0xFFFFFFFFFFFE0000UL
+#define UMIP_DUMMY_IDT_BASE      0xFFFFFFFFFFFF0000UL
+#define UMIP_DUMMY_MACHINE_STATUS 0x80050033UL
+#define RANDOM_SAMPLE_BYTES      65536
+#define RANDOM_CHI_SQUARE_LIMIT  400.0
+#define UNMAPPED_LOW_ADDRESS     0x1000UL
+#define EXIT_DETAIL_LENGTH       96
+#define EXIT_THREAD_WAIT_NANOSECONDS 50000000L
+#define ROBUST_HOLD_NANOSECONDS  100000000L
+#define IOVEC_RACE_ROUNDS        2000
+#define IOVEC_DETAIL_LENGTH      96
+#define IOV_MAX_COUNT            1024
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -850,8 +881,463 @@ static void test_paths(void) {
     report("PATHS", !failure, detail);
 }
 
+/* ── Bad user pointers: every call returns EFAULT, nothing crashes (SEC-2) ── */
+
+static char bad_pointer_detail[BAD_POINTER_DETAIL_LENGTH];
+
+static int expect_fault(const char *call, long result) {
+    if (result == -1 && errno == EFAULT) return 1;
+    snprintf(bad_pointer_detail, sizeof(bad_pointer_detail), "%s returned %ld errno %d", call, result, errno);
+    return 0;
+}
+
+static void *map_page(int protection) {
+    void *page = mmap(NULL, PAGE_SIZE, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return page == MAP_FAILED ? NULL : page;
+}
+
+/* execve with an unreadable argv string must fail in the caller, which then exits normally. */
+static int execve_bad_argument_returns(const char *self, void *unmapped) {
+    pid_t child = fork();
+    if (child == 0) {
+        char *arguments[] = { (char *)self, unmapped, NULL };
+        long result = syscall(SYS_execve, self, arguments, environ);
+        _exit(result == -1 && errno == EFAULT ? 0 : 1);
+    }
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int bad_pointer_checks(const char *self, char *unmapped, char *read_only, char *no_access, int file, int pipe_ends[2],
+                              int sockets[2]) {
+    char *const targets[] = { unmapped, read_only, no_access, (char *)KERNEL_ADDRESS, (char *)NON_CANONICAL_ADDRESS,
+                              (char *)LAST_CANONICAL_PAGE };
+    for (unsigned index = 0; index < sizeof(targets) / sizeof(targets[0]); index++) {
+        char *target = targets[index];
+        if (!expect_fault("read", syscall(SYS_read, file, target, 16))) return 0;
+        if (!expect_fault("uname", syscall(SYS_uname, target))) return 0;
+        if (!expect_fault("sigprocmask old", syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, target, 8))) return 0;
+        if (!expect_fault("clock_gettime", syscall(SYS_clock_gettime, CLOCK_MONOTONIC, target))) return 0;
+        if (target == read_only) continue;
+        if (!expect_fault("write", syscall(SYS_write, pipe_ends[1], target, 16))) return 0;
+        if (!expect_fault("sigprocmask new", syscall(SYS_rt_sigprocmask, SIG_BLOCK, target, NULL, 8))) return 0;
+        if (!expect_fault("sendmsg header", syscall(SYS_sendmsg, sockets[0], target, 0))) return 0;
+        struct iovec vector = { .iov_base = target, .iov_len = 16 };
+        struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1 };
+        if (!expect_fault("sendmsg data", syscall(SYS_sendmsg, sockets[0], &message, 0))) return 0;
+        if (!expect_fault("execve path", syscall(SYS_execve, target, NULL, NULL))) return 0;
+    }
+    if (syscall(SYS_write, pipe_ends[1], read_only, 16) != 16) {
+        snprintf(bad_pointer_detail, sizeof(bad_pointer_detail), "write from a read-only page failed");
+        return 0;
+    }
+    if (!execve_bad_argument_returns(self, unmapped)) {
+        snprintf(bad_pointer_detail, sizeof(bad_pointer_detail), "execve with a bad argv string did not return EFAULT");
+        return 0;
+    }
+    return 1;
+}
+
+static void test_bad_pointers(void) {
+    char *unmapped = map_page(PROT_READ | PROT_WRITE);
+    char *read_only = map_page(PROT_READ);
+    char *no_access = map_page(PROT_NONE);
+    char self[PATH_MAX] = {0};
+    int file = open("/tmp/user-memory-test", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int pipe_ends[2] = { -1, -1 }, sockets[2] = { -1, -1 };
+    const char *failure = !unmapped || !read_only || !no_access ? "mmap"
+                        : readlink("/proc/self/exe", self, sizeof(self) - 1) <= 0 ? "readlink /proc/self/exe"
+                        : file < 0 || write(file, self, sizeof(self)) != sizeof(self) || lseek(file, 0, SEEK_SET) != 0 ? "test file"
+                        : pipe(pipe_ends) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0 ? "pipe or socketpair"
+                        : munmap(unmapped, PAGE_SIZE) != 0 ? "munmap" : NULL;
+    if (failure) snprintf(bad_pointer_detail, sizeof(bad_pointer_detail), "setup: %s", failure);
+    int passed = !failure && bad_pointer_checks(self, unmapped, read_only, no_access, file, pipe_ends, sockets);
+    int descriptors[] = { file, pipe_ends[0], pipe_ends[1], sockets[0], sockets[1] };
+    for (unsigned index = 0; index < sizeof(descriptors) / sizeof(descriptors[0]); index++)
+        if (descriptors[index] >= 0) close(descriptors[index]);
+    if (read_only) munmap(read_only, PAGE_SIZE);
+    if (no_access) munmap(no_access, PAGE_SIZE);
+    unlink("/tmp/user-memory-test");
+    report("USER-MEMORY", passed, bad_pointer_detail);
+}
+
+/* ── Hostile register state and arguments: SIGSEGV or Linux's errno, never a kernel halt (SEC-1) ── */
+
+static char hardening_detail[BAD_POINTER_DETAIL_LENGTH];
+
+static int hardening_failed(const char *what) {
+    snprintf(hardening_detail, sizeof(hardening_detail), "%s", what);
+    return 0;
+}
+
+/* Runs attack in a forked child; the child must die from SIGSEGV. */
+static int child_gets_sigsegv(void (*attack)(void)) {
+    pid_t child = fork();
+    if (child == 0) { attack(); _exit(0); }
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV;
+}
+
+static void attack_sigreturn(void) {
+    static ucontext_t context;
+    static char stack[PAGE_SIZE];
+    context.uc_mcontext.gregs[REG_RIP] = (greg_t)NON_CANONICAL_ADDRESS;
+    context.uc_mcontext.gregs[REG_RSP] = (greg_t)(stack + sizeof(stack));
+    __asm__ volatile ("mov %0, %%rsp\n\tmov %1, %%eax\n\tsyscall" :: "r"(&context), "i"(SYS_rt_sigreturn) : "memory");
+}
+
+static void attack_signal_handler(void) {
+    struct sigaction action = { .sa_handler = (void (*)(int))NON_CANONICAL_ADDRESS };
+    sigaction(SIGUSR2, &action, NULL);
+    raise(SIGUSR2);
+}
+
+static void attack_store_task_register(void) {
+    unsigned short selector;
+    __asm__ volatile ("str %0" : "=m"(selector));
+}
+
+/* With UMIP, Linux emulates SGDT/SIDT/SMSW with dummy values (Wine games use them) and STR raises SIGSEGV. */
+static int umip_behaves_like_linux(void) {
+    unsigned int eax = 7, ebx, ecx = 0, edx;
+    __asm__ volatile ("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    if (!(ecx & CPUID_UMIP)) return 1;
+    struct __attribute__((packed)) { unsigned short limit; unsigned long base; } global = { 1, 0 }, interrupt = { 1, 0 };
+    unsigned long machine_status = 0;
+    __asm__ volatile ("sgdt %0\n\tsidt %1\n\tsmsw %2" : "=m"(global), "=m"(interrupt), "=r"(machine_status));
+    return global.base == UMIP_DUMMY_GDT_BASE && global.limit == 0 && interrupt.base == UMIP_DUMMY_IDT_BASE &&
+           interrupt.limit == 0 && machine_status == UMIP_DUMMY_MACHINE_STATUS && child_gets_sigsegv(attack_store_task_register);
+}
+
+/* syscall() result that may be a child of a successful clone: that child leaves at once. */
+static long clone_result(long result) {
+    if (result == 0) syscall(SYS_exit, 0);
+    if (result > 0) waitpid((pid_t)result, NULL, __WALL);
+    return result;
+}
+
+static int expect_errno(long result, int expected) { return result == -1 && errno == expected; }
+
+/* Minimal static ELF whose entry point is not a user address; Linux fails the exec with EINVAL (BAD_ADDR). */
+static int exec_bad_entry_rejected(void) {
+    static const char path[] = "/tmp/bad-entry";
+    struct { Elf64_Ehdr header; Elf64_Phdr segment; } image = {
+        .header = { .e_ident = { ELFMAG0, ELFMAG1, ELFMAG2, ELFMAG3, ELFCLASS64, ELFDATA2LSB, EV_CURRENT },
+                    .e_type = ET_EXEC, .e_machine = EM_X86_64, .e_version = EV_CURRENT,
+                    .e_entry = NON_CANONICAL_ADDRESS, .e_phoff = sizeof(Elf64_Ehdr), .e_ehsize = sizeof(Elf64_Ehdr),
+                    .e_phentsize = sizeof(Elf64_Phdr), .e_phnum = 1 },
+        .segment = { .p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_vaddr = 0x400000, .p_filesz = sizeof(image),
+                     .p_memsz = PAGE_SIZE, .p_align = PAGE_SIZE },
+    };
+    int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    int written = file >= 0 && write(file, &image, sizeof(image)) == sizeof(image);
+    if (file >= 0) close(file);
+    pid_t child = written ? fork() : -1;
+    if (child == 0) {
+        char *const arguments[] = { (char *)path, NULL };
+        execve(path, arguments, environ);
+        _exit(errno == EINVAL ? 0 : 1);
+    }
+    int status = 0;
+    int rejected = child > 0 && waitpid(child, &status, 0) == child &&
+                   ((WIFEXITED(status) && WEXITSTATUS(status) == 0) || (WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV));
+    unlink(path);
+    return rejected;
+}
+
+static int hardening_checks(void) {
+    if (!child_gets_sigsegv(attack_sigreturn)) return hardening_failed("rt_sigreturn to a non-canonical RIP");
+    if (!child_gets_sigsegv(attack_signal_handler)) return hardening_failed("non-canonical signal handler");
+    if (!umip_behaves_like_linux()) return hardening_failed("UMIP: sgdt/sidt/smsw emulation or str SIGSEGV");
+    if (!expect_errno(clone_result(syscall(SYS_clone, CLONE_SETTLS | SIGCHLD, 0, 0, 0, NON_CANONICAL_ADDRESS)), EPERM))
+        return hardening_failed("clone CLONE_SETTLS with a non-canonical TLS");
+    if (!expect_errno(syscall(SYS_arch_prctl, ARCH_SET_FS, NON_CANONICAL_ADDRESS), EPERM))
+        return hardening_failed("arch_prctl ARCH_SET_FS non-canonical");
+    if (!expect_errno(clone_result(syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0)), EINVAL))
+        return hardening_failed("clone CLONE_NEWUSER");
+    struct clone_args namespace_arguments = { .flags = CLONE_NEWNS, .exit_signal = SIGCHLD };
+    if (!expect_errno(clone_result(syscall(SYS_clone3, &namespace_arguments, sizeof(namespace_arguments))), EINVAL))
+        return hardening_failed("clone3 CLONE_NEWNS");
+    struct clone_args signal_in_flags = { .flags = SIGCHLD };
+    if (!expect_errno(clone_result(syscall(SYS_clone3, &signal_in_flags, sizeof(signal_in_flags))), EINVAL))
+        return hardening_failed("clone3 with a signal in flags");
+    int anonymous = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    if (mmap(NULL, PAGE_SIZE, PROT_READ, anonymous, -1, 0) != MAP_FAILED || errno != EPERM)
+        return hardening_failed("MAP_FIXED at address 0");
+    if (mmap((void *)LAST_CANONICAL_PAGE, PAGE_SIZE, PROT_READ, anonymous, -1, 0) != MAP_FAILED || errno != ENOMEM)
+        return hardening_failed("MAP_FIXED on the last canonical page");
+    void *lowest = mmap((void *)MMAP_MINIMUM_ADDRESS, PAGE_SIZE, PROT_READ, anonymous | MAP_FIXED_NOREPLACE, -1, 0);
+    if (lowest != (void *)MMAP_MINIMUM_ADDRESS) return hardening_failed("MAP_FIXED at mmap_min_addr");
+    munmap(lowest, PAGE_SIZE);
+    if (!exec_bad_entry_rejected()) return hardening_failed("execve of an ELF with a non-canonical entry");
+    return 1;
+}
+
+static void test_hardening(void) {
+    report("HARDENING", hardening_checks(), hardening_detail);
+}
+
+/* ── Kernel random generator: /dev/urandom, getrandom, AT_RANDOM (SEC-5) ── */
+
+static char random_detail[BAD_POINTER_DETAIL_LENGTH];
+
+static int random_failed(const char *what) {
+    snprintf(random_detail, sizeof(random_detail), "%s", what);
+    return 0;
+}
+
+/* Chi-square of byte counts over 255 degrees of freedom: mean 255; a uniform source exceeds 400 with p < 1e-7. */
+static int bytes_look_uniform(const unsigned char *bytes, size_t length) {
+    double counts[256] = { 0 }, expected = (double)length / 256, chi_square = 0;
+    for (size_t index = 0; index < length; index++) counts[bytes[index]]++;
+    for (int value = 0; value < 256; value++) chi_square += (counts[value] - expected) * (counts[value] - expected) / expected;
+    return chi_square < RANDOM_CHI_SQUARE_LIMIT;
+}
+
+/* The exec'd child writes its own AT_RANDOM bytes to the pipe; they must differ from the parent's. */
+static int at_random_differs_after_exec(const char *self) {
+    int ends[2];
+    if (pipe(ends) != 0) return 0;
+    pid_t child = fork();
+    if (child == 0) {
+        dup2(ends[1], STDOUT_FILENO);
+        char *const arguments[] = { (char *)self, "at-random-child", NULL };
+        execve(self, arguments, environ);
+        _exit(1);
+    }
+    close(ends[1]);
+    unsigned char child_bytes[AT_RANDOM_BYTES];
+    ssize_t received = read(ends[0], child_bytes, sizeof(child_bytes));
+    close(ends[0]);
+    waitpid(child, NULL, 0);
+    return received == AT_RANDOM_BYTES && memcmp(child_bytes, (const void *)getauxval(AT_RANDOM), AT_RANDOM_BYTES) != 0;
+}
+
+static int random_checks(void) {
+    static unsigned char bytes[RANDOM_SAMPLE_BYTES];
+    int device = open("/dev/urandom", O_RDONLY);
+    ssize_t received = device >= 0 ? read(device, bytes, sizeof(bytes)) : -1;
+    if (device >= 0) close(device);
+    if (received != (ssize_t)sizeof(bytes)) return random_failed("read /dev/urandom");
+    if (!bytes_look_uniform(bytes, sizeof(bytes))) return random_failed("/dev/urandom bytes fail the chi-square test");
+    device = open("/dev/random", O_RDONLY);
+    received = device >= 0 ? read(device, bytes, AT_RANDOM_BYTES) : -1;
+    if (device >= 0) close(device);
+    if (received != AT_RANDOM_BYTES) return random_failed("read /dev/random");
+    if (syscall(SYS_getrandom, bytes, AT_RANDOM_BYTES, 0) != AT_RANDOM_BYTES) return random_failed("blocking getrandom");
+    if (syscall(SYS_getrandom, bytes, AT_RANDOM_BYTES, GRND_NONBLOCK) != AT_RANDOM_BYTES)
+        return random_failed("getrandom GRND_NONBLOCK after seeding");
+    if (!expect_errno(syscall(SYS_getrandom, bytes, AT_RANDOM_BYTES, GRND_RANDOM | GRND_INSECURE), EINVAL))
+        return random_failed("getrandom GRND_RANDOM | GRND_INSECURE");
+    char self[PATH_MAX] = {0};
+    if (readlink("/proc/self/exe", self, sizeof(self) - 1) <= 0) return random_failed("readlink /proc/self/exe");
+    if (!at_random_differs_after_exec(self)) return random_failed("AT_RANDOM equal in parent and exec'd child");
+    return 1;
+}
+
+static void test_random(void) {
+    report("RANDOM", random_checks(), random_detail);
+}
+
+/* ── User-space ASLR: two execs differ in all five bases, ADDR_NO_RANDOMIZE makes them equal (SEC-6) ── */
+
+static char aslr_detail[BAD_POINTER_DETAIL_LENGTH];
+
+/* Runs the dynamic probe and reads its executable, loader, stack, heap and mmap addresses. */
+static int probe_layout(unsigned long addresses[ASLR_BASE_COUNT], int no_randomize) {
+    int ends[2];
+    if (pipe(ends) != 0) return 0;
+    pid_t child = fork();
+    if (child == 0) {
+        dup2(ends[1], STDOUT_FILENO);
+        if (no_randomize) personality(ADDR_NO_RANDOMIZE);
+        char *const arguments[] = { ASLR_PROBE_PATH, NULL };
+        execve(ASLR_PROBE_PATH, arguments, environ);
+        _exit(1);
+    }
+    close(ends[1]);
+    char text[ASLR_LINE_LENGTH] = {0};
+    ssize_t received = read(ends[0], text, sizeof(text) - 1);
+    close(ends[0]);
+    waitpid(child, NULL, 0);
+    return received > 0 && sscanf(text, "%lx %lx %lx %lx %lx", &addresses[0], &addresses[1], &addresses[2], &addresses[3],
+                                  &addresses[4]) == ASLR_BASE_COUNT;
+}
+
+static int aslr_checks(void) {
+    static const char *const names[ASLR_BASE_COUNT] = { "executable", "dynamic loader", "stack", "brk", "mmap" };
+    unsigned long first[ASLR_BASE_COUNT], second[ASLR_BASE_COUNT];
+    if (!probe_layout(first, 0) || !probe_layout(second, 0)) {
+        snprintf(aslr_detail, sizeof(aslr_detail), "running %s failed", ASLR_PROBE_PATH);
+        return 0;
+    }
+    for (int base = 0; base < ASLR_BASE_COUNT; base++) {
+        if (first[base] != second[base]) continue;
+        snprintf(aslr_detail, sizeof(aslr_detail), "%s base %lx did not change", names[base], first[base]);
+        return 0;
+    }
+    if (!probe_layout(first, 1) || !probe_layout(second, 1)) {
+        snprintf(aslr_detail, sizeof(aslr_detail), "probe with ADDR_NO_RANDOMIZE failed");
+        return 0;
+    }
+    for (int base = 0; base < ASLR_BASE_COUNT; base++) {
+        if (first[base] == second[base]) continue;
+        snprintf(aslr_detail, sizeof(aslr_detail), "%s base changed under ADDR_NO_RANDOMIZE", names[base]);
+        return 0;
+    }
+    if (personality(PERSONALITY_QUERY) != 0) {
+        snprintf(aslr_detail, sizeof(aslr_detail), "personality query is not 0");
+        return 0;
+    }
+    return 1;
+}
+
+static void test_aslr(void) {
+    report("ASLR", aslr_checks(), aslr_detail);
+}
+
+/* ── Exit and exec forget the thread's user-memory hooks (REV-1) ──────── */
+
+static char exit_detail[EXIT_DETAIL_LENGTH];
+
+static int child_exit_status(pid_t child) {
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static void *exit_with_bad_tid(void *read_only_page) {
+    syscall(SYS_set_tid_address, read_only_page);
+    syscall(SYS_exit, 0);
+    return NULL;
+}
+
+/* A thread exiting with a read-only clear_child_tid makes the kernel's write fault; the process carries on. */
+static int bad_tid_child(void) {
+    void *read_only = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    pthread_t thread;
+    if (read_only == MAP_FAILED || pthread_create(&thread, NULL, exit_with_bad_tid, read_only) != 0) return 1;
+    struct timespec wait = { 0, EXIT_THREAD_WAIT_NANOSECONDS };
+    nanosleep(&wait, NULL);
+    return 0;
+}
+
+/* The child dies holding a robust mutex while the parent sleeps in pthread_mutex_lock. */
+static int robust_mutex_check(void) {
+    pthread_mutex_t *mutex = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pthread_mutexattr_t attributes;
+    int ends[2];
+    if (mutex == MAP_FAILED || pipe(ends) < 0) return 0;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    pthread_mutex_init(mutex, &attributes);
+    pid_t child = fork();
+    if (child == 0) {
+        pthread_mutex_lock(mutex);
+        if (write(ends[1], "L", 1) != 1) _exit(1);
+        struct timespec hold = { 0, ROBUST_HOLD_NANOSECONDS };
+        nanosleep(&hold, NULL);
+        _exit(0);
+    }
+    char byte;
+    int locked = read(ends[0], &byte, 1) == 1;
+    int result = locked ? pthread_mutex_lock(mutex) : -1;
+    if (result == EOWNERDEAD) {
+        pthread_mutex_consistent(mutex);
+        pthread_mutex_unlock(mutex);
+    }
+    close(ends[0]);
+    close(ends[1]);
+    child_exit_status(child);
+    munmap(mutex, PAGE_SIZE);
+    return result == EOWNERDEAD;
+}
+
+static int exit_checks(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        syscall(SYS_set_tid_address, UNMAPPED_LOW_ADDRESS);
+        _exit(0);
+    }
+    if (child_exit_status(child) != 0) return snprintf(exit_detail, sizeof(exit_detail), "unmapped tid address"), 0;
+    child = fork();
+    if (child == 0) _exit(bad_tid_child());
+    if (child_exit_status(child) != 0) return snprintf(exit_detail, sizeof(exit_detail), "read-only tid address"), 0;
+    if (!robust_mutex_check()) return snprintf(exit_detail, sizeof(exit_detail), "robust mutex owner death"), 0;
+    return 1;
+}
+
+static void test_exit(void) {
+    report("EXIT", exit_checks(), exit_detail);
+}
+
+/* ── iovec, msghdr and cmsg are read from user memory once (REV-2) ──── */
+
+static char iovec_detail[IOVEC_DETAIL_LENGTH];
+static struct iovec racing_vector;
+static volatile int racing;
+
+static void *flip_vector_base(void *buffer) {
+    while (racing) {
+        racing_vector.iov_base = (void *)KERNEL_ADDRESS;
+        racing_vector.iov_base = buffer;
+    }
+    return NULL;
+}
+
+/* Each readv sees either the good or the kernel base: a full read or EFAULT, nothing else. */
+static int iovec_race_check(int file) {
+    static char buffer[PAGE_SIZE];
+    racing_vector = (struct iovec){ .iov_base = buffer, .iov_len = sizeof(buffer) };
+    racing = 1;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, flip_vector_base, buffer) != 0) return 0;
+    int passed = 1;
+    for (int round = 0; passed && round < IOVEC_RACE_ROUNDS; round++) {
+        ssize_t result = preadv(file, &racing_vector, 1, 0);
+        passed = result == (ssize_t)sizeof(buffer) || (result < 0 && errno == EFAULT);
+    }
+    racing = 0;
+    pthread_join(thread, NULL);
+    return passed;
+}
+
+static int iovec_checks(void) {
+    char self[PATH_MAX] = {0};
+    int file = readlink("/proc/self/exe", self, sizeof(self) - 1) > 0 ? open(self, O_RDONLY) : -1;
+    if (file < 0) return snprintf(iovec_detail, sizeof(iovec_detail), "setup"), 0;
+    int raced = iovec_race_check(file);
+    struct iovec vector = { .iov_base = iovec_detail, .iov_len = 1 };
+    errno = 0;
+    int too_many = syscall(SYS_readv, file, &vector, IOV_MAX_COUNT + 1) < 0 && errno == EINVAL;   /* checked before the array is read */
+    close(file);
+    if (!raced) return snprintf(iovec_detail, sizeof(iovec_detail), "racing iov_base gave a short read"), 0;
+    if (!too_many) return snprintf(iovec_detail, sizeof(iovec_detail), "readv above IOV_MAX"), 0;
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) < 0) return snprintf(iovec_detail, sizeof(iovec_detail), "socketpair"), 0;
+    struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1UL << 60 };
+    errno = 0;
+    int message_size = sendmsg(sockets[0], &message, 0) < 0 && errno == EMSGSIZE;
+    union { struct cmsghdr header; char space[CMSG_SPACE(sizeof(int))]; } control = { 0 };
+    control.header = (struct cmsghdr){ .cmsg_len = sizeof(control.space) * 2, .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS };
+    message = (struct msghdr){ .msg_iov = &vector, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control.space) };
+    errno = 0;
+    int control_length = sendmsg(sockets[0], &message, 0) < 0 && errno == EINVAL;
+    close(sockets[0]);
+    close(sockets[1]);
+    if (!message_size) return snprintf(iovec_detail, sizeof(iovec_detail), "msg_iovlen 2^60 is not EMSGSIZE"), 0;
+    if (!control_length) return snprintf(iovec_detail, sizeof(iovec_detail), "oversized cmsg_len is not EINVAL"), 0;
+    return 1;
+}
+
+static void test_iovec(void) {
+    report("IOVEC", iovec_checks(), iovec_detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
+    if (argc > 1 && strcmp(argv[1], "at-random-child") == 0)
+        return write(STDOUT_FILENO, (const void *)getauxval(AT_RANDOM), AT_RANDOM_BYTES) == AT_RANDOM_BYTES ? 0 : 1;
     test_threads();
     test_process();
     test_signals();
@@ -864,5 +1350,11 @@ int main(int argc, char **argv) {
     test_descriptors();
     test_epoll();
     test_paths();
+    test_bad_pointers();
+    test_hardening();
+    test_random();
+    test_aslr();
+    test_exit();
+    test_iovec();
     return 0;
 }

@@ -174,9 +174,15 @@ static int acpi_signature_equals(const char *signature, const char *expected) {
     return 1;
 }
 
+/* ACPI memory is not in the base revision 3 HHDM: map the header, then the whole table. */
+static const acpi_header_t *acpi_table_map(uint64_t physical_address) {
+    const acpi_header_t *header = vmm_map_firmware_memory(physical_address, sizeof(acpi_header_t));
+    return vmm_map_firmware_memory(physical_address, header->length);
+}
+
 static const acpi_header_t *acpi_find_table(const char *signature) {
     int use_xsdt = rsdp->revision >= ACPI_RSDP_REVISION_XSDT && rsdp->xsdt_address;
-    const acpi_header_t *root = phys_to_virt(use_xsdt ? rsdp->xsdt_address : rsdp->rsdt_address);
+    const acpi_header_t *root = acpi_table_map(use_xsdt ? rsdp->xsdt_address : rsdp->rsdt_address);
     if (!acpi_checksum_valid(root, root->length)) return NULL;
     uint32_t entry_size = use_xsdt ? 8 : 4;
     uint32_t entry_count = (root->length - (uint32_t)sizeof(acpi_header_t)) / entry_size;
@@ -184,7 +190,7 @@ static const acpi_header_t *acpi_find_table(const char *signature) {
     for (uint32_t index = 0; index < entry_count; index++) {
         uint64_t table_address = use_xsdt ? *(const uint64_t *)(entries + index * 8)
                                           : *(const uint32_t *)(entries + index * 4);
-        const acpi_header_t *table = phys_to_virt(table_address);
+        const acpi_header_t *table = acpi_table_map(table_address);
         if (acpi_signature_equals(table->signature, signature) && acpi_checksum_valid(table, table->length))
             return table;
     }
@@ -280,7 +286,7 @@ static void fadt_parse(void) {
     }
     uint64_t dsdt_address = fadt->dsdt;
     if (fadt->header.length >= FADT_MINIMUM_EXTENDED_LENGTH && fadt->extended_dsdt) dsdt_address = fadt->extended_dsdt;
-    const acpi_header_t *dsdt = dsdt_address ? phys_to_virt(dsdt_address) : NULL;
+    const acpi_header_t *dsdt = dsdt_address ? acpi_table_map(dsdt_address) : NULL;
     if (dsdt && acpi_signature_equals(dsdt->signature, "DSDT")) dsdt_find_s5_sleep_type(dsdt);
     serial_puts("[ACPI] FADT: power-off ");
     serial_puts(pm1a_control_port && has_s5_sleep_type ? "yes" : "no");
@@ -320,7 +326,7 @@ int acpi_initialize(void) {
         serial_puts("[ACPI] no RSDP from the bootloader\n");
         return 0;
     }
-    rsdp = (const acpi_rsdp_t *)response->address;
+    rsdp = vmm_map_firmware_memory((uint64_t)response->address, sizeof(acpi_rsdp_t));   /* physical in base revision 3 */
     uint32_t rsdp_length = rsdp->revision >= ACPI_RSDP_REVISION_XSDT ? rsdp->length : ACPI_RSDP_VERSION1_LENGTH;
     if (!acpi_checksum_valid(rsdp, rsdp_length)) {
         serial_puts("[ACPI] RSDP checksum invalid\n");

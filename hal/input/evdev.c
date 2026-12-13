@@ -7,7 +7,7 @@
 #include "mm/heap.h"
 #include "core/kernel_services.h"
 #include "linux/linux_uapi.h"
-#include "linux/task.h"
+#include "mm/user_memory.h"
 #include <stddef.h>
 
 #define EVDEV_FIRST_NUMBER     2
@@ -206,8 +206,7 @@ static int evdev_poll(vnode_t *vnode, int events) {
 /* Copies a bitmap or string reply, truncated to the caller's buffer; returns the bytes copied. */
 static int64_t reply(uint64_t argument, uint64_t capacity, const void *data, uint64_t length) {
     if (length > capacity) length = capacity;
-    if (length && !user_range_valid(argument, length)) return -EFAULT;
-    bytes_copy((void *)argument, data, length);
+    if (copy_to_user(argument, data, length) < 0) return -EFAULT;
     return (int64_t)length;
 }
 

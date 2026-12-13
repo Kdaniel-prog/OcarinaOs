@@ -91,7 +91,7 @@ static int data_phase(usb_storage_device_t *storage, uint8_t endpoint_address, u
         uint32_t chunk = (uint32_t)(TRB_BOUNDARY - (physical & (TRB_BOUNDARY - 1)));
         if (chunk > length) chunk = length;
         int transferred = bulk_transfer(storage, endpoint_address, physical, chunk);
-        if (transferred < 0) return -1;
+        if (transferred < 0) return transferred;
         if ((uint32_t)transferred < chunk) return 0;
         physical += chunk;
         length -= chunk;
@@ -112,11 +112,15 @@ static int scsi_command(usb_storage_device_t *storage, const uint8_t *command, u
     usb_memory_copy(block->command, command, command_length);
 
     if (bulk_transfer(storage, storage->bulk_out, storage->command_page_physical, COMMAND_BLOCK_SIZE) != COMMAND_BLOCK_SIZE) return -1;
-    if (data_length) data_phase(storage, data_in ? storage->bulk_in : storage->bulk_out, data_physical, data_length);
+    // A failed data phase still ends with the CSW (Bulk-Only 6.7.2), unless the transfer could not be stopped at all.
+    if (data_length && data_phase(storage, data_in ? storage->bulk_in : storage->bulk_out, data_physical, data_length) == XHCI_TRANSFER_STUCK)
+        return BLOCK_TRANSFER_DEVICE_STUCK;
     if (bulk_transfer(storage, storage->bulk_in, storage->command_page_physical + COMMAND_STATUS_OFFSET, COMMAND_STATUS_SIZE)
         != COMMAND_STATUS_SIZE) return -1;
     const command_status_wrapper_t *status = (const command_status_wrapper_t *)(storage->command_page + COMMAND_STATUS_OFFSET);
-    if (status->signature != COMMAND_STATUS_SIGNATURE || status->tag != block->tag || status->status != 0) return -1;
+    // A residue means a short transfer: the bounce buffer would hand back stale bytes.
+    if (status->signature != COMMAND_STATUS_SIGNATURE || status->tag != block->tag || status->status != 0 || status->data_residue)
+        return -1;
     return 0;
 }
 
@@ -214,7 +218,7 @@ static void *storage_probe(usb_device_t *device, const usb_interface_t *interfac
     block_device_name_with_letter(description.name, "sd");
     storage->block_device = block_device_register(&description);
     if (!storage->block_device) {
-        serial_puts("[USB] mass storage: block device table full\n");
+        serial_puts("[USB] mass storage: block device not registered\n");
         storage_disconnect(storage);
         return NULL;
     }

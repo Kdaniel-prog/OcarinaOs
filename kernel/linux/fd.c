@@ -54,28 +54,23 @@ static int64_t console_ioctl(open_file_t *file, uint64_t request, uint64_t argum
     (void)file;
     switch (request) {
     case TCGETS:
-        if (!user_range_valid(argument, sizeof(struct termios))) return -EFAULT;
-        memory_set((void *)argument, 0, sizeof(struct termios));
-        return 0;
+        return clear_user(argument, sizeof(struct termios));
     case TCSETS: case TCSETSW: case TCSETSF:
         return 0;
     case TIOCGWINSZ: {
-        if (!user_range_valid(argument, sizeof(struct winsize))) return -EFAULT;
-        struct winsize *size = (struct winsize *)argument;
-        size->ws_row = CONSOLE_ROWS; size->ws_col = CONSOLE_COLUMNS;
-        size->ws_xpixel = 0; size->ws_ypixel = 0;
-        return 0;
+        struct winsize size = { .ws_row = CONSOLE_ROWS, .ws_col = CONSOLE_COLUMNS };
+        return copy_to_user(argument, &size, sizeof(size));
     }
     case TIOCSWINSZ:
         return 0;
     case TIOCGPGRP:
-        if (!user_range_valid(argument, sizeof(int32_t))) return -EFAULT;
-        *(int32_t *)argument = console_foreground_group;
+        return put_user(console_foreground_group, argument);
+    case TIOCSPGRP: {
+        int32_t group;
+        if (get_user(group, argument) < 0) return -EFAULT;
+        console_foreground_group = group;
         return 0;
-    case TIOCSPGRP:
-        if (!user_range_valid(argument, sizeof(int32_t))) return -EFAULT;
-        console_foreground_group = *(int32_t *)argument;
-        return 0;
+    }
     default:
         return -ENOTTY;
     }

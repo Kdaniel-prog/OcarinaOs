@@ -1,6 +1,10 @@
 #include "idt.h"
 #include "local_apic.h"
 #include "spinlock.h"
+#include "exception_table.h"
+#include "gdt.h"
+#include "mm/kernel_stack.h"
+#include "lib/random.h"
 #include "platform/serial.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -9,6 +13,10 @@
 #define KERNEL_CS   0x08
 #define IDT_FIRST_DEVICE_VECTOR      32
 #define IDT_GATE_INTERRUPT_KERNEL    0x8E
+#define EXCEPTION_NMI                2
+#define EXCEPTION_DOUBLE_FAULT       8
+#define EXCEPTION_PAGE_FAULT         14
+#define EXCEPTION_MACHINE_CHECK      18
 
 typedef struct __attribute__((packed)) {
     uint16_t offset_low;
@@ -68,9 +76,31 @@ static void serial_hex64(uint64_t value) {
     serial_puts(digits);
 }
 
-// Called from isr_common in hal/cpu/irq.asm with CR2 read at entry; returns only when the hook resolved the exception.
+// Called from isr_common in hal/cpu/irq.asm with CR2 read at entry; returns only when the exception was resolved.
+static void __attribute__((noreturn)) halt_forever(void) {
+    serial_puts("[EXCEPTION] System halted.\n");
+    __asm__ volatile ("cli");
+    for (;;) __asm__ volatile ("hlt");
+}
+
+/* A kernel #PF in a guard page, or the #DF it turns into when RSP itself is there (CR2 keeps the address). */
+static void report_stack_overflow(const trap_frame_t *frame, uint64_t fault_address) {
+    int overflow = (frame->vector == EXCEPTION_PAGE_FAULT || frame->vector == EXCEPTION_DOUBLE_FAULT) &&
+                   !TRAP_FRAME_USER_MODE(frame) && kernel_stack_guard_hit(fault_address);
+    if (!overflow) return;
+    serial_puts("\n[EXCEPTION] kernel stack overflow  cr2=0x");
+    serial_hex64(fault_address);
+    serial_puts("\n");
+    if (kernel_stack_overflow_expected) serial_puts("OCARINA-STACK-GUARD-OK\n");
+    halt_forever();
+}
+
 void exception_dispatch(trap_frame_t *frame, uint64_t fault_address) {
-    if (exception_hook && exception_hook(frame, fault_address)) return;
+    report_stack_overflow(frame, fault_address);
+    int fatal = frame->vector == EXCEPTION_NMI || frame->vector == EXCEPTION_DOUBLE_FAULT ||
+                frame->vector == EXCEPTION_MACHINE_CHECK;
+    if (!fatal && exception_hook && exception_hook(frame, fault_address)) return;
+    if (!fatal && !TRAP_FRAME_USER_MODE(frame) && exception_table_fixup(frame)) return;
 
     serial_puts("\n[EXCEPTION] ");
     if (frame->vector < 32) serial_puts(exc_names[frame->vector]);
@@ -78,20 +108,28 @@ void exception_dispatch(trap_frame_t *frame, uint64_t fault_address) {
     serial_puts("  err=0x");  serial_hex64(frame->error_code);
     serial_puts("  rip=0x");  serial_hex64(frame->rip);
     serial_puts("  cs=0x");   serial_hex64(frame->cs);
-    if (frame->vector == 14) { serial_puts("  cr2=0x"); serial_hex64(fault_address); }
-    serial_puts("\n[EXCEPTION] System halted.\n");
-
-    __asm__ volatile ("cli");
-    for (;;) __asm__ volatile ("hlt");
+    if (frame->vector == EXCEPTION_PAGE_FAULT) { serial_puts("  cr2=0x"); serial_hex64(fault_address); }
+    serial_puts("\n");
+    halt_forever();
 }
 
 // ── Gate setup ────────────────────────────────────────────────────────────────
+
+/* #DF, NMI and #MC run on per-CPU IST stacks: they can strike with RSP in a guard page or still on a user stack. */
+static uint8_t interrupt_stack_slot(int vector) {
+    switch (vector) {
+    case EXCEPTION_DOUBLE_FAULT:  return GDT_IST_DOUBLE_FAULT;
+    case EXCEPTION_NMI:           return GDT_IST_NMI;
+    case EXCEPTION_MACHINE_CHECK: return GDT_IST_MACHINE_CHECK;
+    default:                      return 0;
+    }
+}
 
 static void idt_set_gate(uint8_t vector, const void *handler) {
     uint64_t address = (uint64_t)handler;
     idt[vector].offset_low  = (uint16_t)(address & 0xFFFF);
     idt[vector].selector    = KERNEL_CS;
-    idt[vector].ist         = 0;
+    idt[vector].ist         = interrupt_stack_slot(vector);
     idt[vector].type_attr   = IDT_GATE_INTERRUPT_KERNEL;
     idt[vector].offset_mid  = (uint16_t)((address >> 16) & 0xFFFF);
     idt[vector].offset_high = (uint32_t)((address >> 32) & 0xFFFFFFFF);
@@ -125,6 +163,7 @@ int idt_allocate_vector(interrupt_handler_t handler, void *context) {
 void interrupt_dispatch(trap_frame_t *frame) {
     uint64_t vector = frame->vector;
     if (vector == IDT_VECTOR_SPURIOUS) return;
+    random_add_interrupt_entropy(vector);
     interrupt_registration_t *registration = &interrupt_registrations[vector];
     if (registration->handler) registration->handler(registration->context);
     local_apic_end_of_interrupt();

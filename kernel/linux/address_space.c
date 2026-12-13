@@ -1,4 +1,5 @@
 #include "address_space.h"
+#include "../../kernel/lib/random.h"
 #include "task.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/heap.h"
@@ -60,7 +61,24 @@ address_space_t *address_space_create(pagemap_t *pagemap) {
     memory_set(space, 0, sizeof(address_space_t));
     space->reference_count = 1;
     space->pagemap = pagemap;
+    address_space_choose_layout(space, 0);
     return space;
+}
+
+/* Linux x86-64: 28 bits of pages for mmap and PIE (arch_mmap_rnd), 22 bits for the stack (STACK_RND_MASK), 1 GiB for brk. */
+void address_space_choose_layout(address_space_t *space, int randomize) {
+    address_space_layout_t *layout = &space->layout;
+    layout->executable_base = USER_EXECUTABLE_BASE;
+    layout->mmap_top        = USER_MMAP_TOP;
+    layout->stack_top       = USER_STACK_TOP;
+    layout->stack_gap       = 0;
+    layout->brk_gap         = 0;
+    if (!randomize) return;
+    layout->executable_base += (random_u64() & LAYOUT_MMAP_RANDOM_MASK) * USER_PAGE_SIZE;
+    layout->mmap_top        -= (random_u64() & LAYOUT_MMAP_RANDOM_MASK) * USER_PAGE_SIZE;
+    layout->stack_top       -= (random_u64() & LAYOUT_STACK_RANDOM_MASK) * USER_PAGE_SIZE;
+    layout->stack_gap        = (random_u64() % LAYOUT_STACK_GAP_LIMIT) & ~15ULL;
+    layout->brk_gap          = (random_u64() & LAYOUT_BRK_RANDOM_MASK) * USER_PAGE_SIZE;
 }
 
 memory_region_t *address_space_find(address_space_t *space, uint64_t address) {
@@ -197,14 +215,14 @@ static int range_is_free(address_space_t *space, uint64_t start, uint64_t end) {
     return 1;
 }
 
-/* Highest free gap below USER_MMAP_TOP that fits length (top-down like Linux). */
+/* Highest free gap below the layout's mmap top that fits length (top-down like Linux). */
 static uint64_t find_free_range(address_space_t *space, uint64_t length) {
-    uint64_t best = 0, gap_start = USER_MMAP_BOTTOM;
+    uint64_t best = 0, gap_start = USER_MMAP_BOTTOM, top = space->layout.mmap_top;
     for (memory_region_t *region = space->regions; ; region = region->next) {
-        uint64_t gap_end = region ? region->start : USER_MMAP_TOP;
-        if (gap_end > USER_MMAP_TOP) gap_end = USER_MMAP_TOP;
+        uint64_t gap_end = region ? region->start : top;
+        if (gap_end > top) gap_end = top;
         if (gap_end > gap_start && gap_end - gap_start >= length) best = gap_end - length;
-        if (!region || region->start >= USER_MMAP_TOP) break;
+        if (!region || region->start >= top) break;
         if (region->end > gap_start) gap_start = region->end;
     }
     return best;
@@ -215,13 +233,16 @@ int64_t address_space_map(address_space_t *space, const region_request_t *reques
     if (!length) return -EINVAL;
     uint64_t start = page_down(request->address);
     if (request->fixed) {
-        if (start != request->address || start + length > USER_SPACE_END || start + length < start) return -EINVAL;
+        if (start != request->address) return -EINVAL;
+        if (start + length > USER_SPACE_END || start + length < start) return -ENOMEM;
+        if (start < USER_MMAP_MINIMUM_ADDRESS) return -EPERM;
         if (!range_is_free(space, start, start + length)) {
             if (request->no_replace) return -EEXIST;
             int result = address_space_unmap(space, start, length);
             if (result < 0) return result;
         }
-    } else if (!start || start + length > USER_SPACE_END || !range_is_free(space, start, start + length)) {
+    } else if (start < USER_MMAP_MINIMUM_ADDRESS || start + length > USER_SPACE_END || start + length < start ||
+               !range_is_free(space, start, start + length)) {
         start = find_free_range(space, length);
         if (!start) return -ENOMEM;
     }
@@ -386,6 +407,7 @@ address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_
     if (!copy) return NULL;
     copy->brk_start = source->brk_start;
     copy->brk_end   = source->brk_end;
+    copy->layout    = source->layout;
     memory_region_t **tail = &copy->regions;
     for (memory_region_t *region = source->regions; region; region = region->next) {
         memory_region_t *duplicate = region_duplicate(region);

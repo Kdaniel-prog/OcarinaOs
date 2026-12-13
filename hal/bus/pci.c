@@ -11,13 +11,14 @@
 #define PCI_CONFIGURATION_ADDRESS_PORT 0xCF8
 #define PCI_CONFIGURATION_DATA_PORT    0xCFC
 #define PCI_ENABLE_BIT                 0x80000000u
-#define PCI_MAXIMUM_DEVICES            64
+#define PCI_MAXIMUM_DEVICES            256
 #define PCI_BUS_COUNT                  256
 #define PCI_SLOTS_PER_BUS              32
 #define PCI_FUNCTIONS_PER_SLOT         8
 #define PCI_VENDOR_NONE                0xFFFF
 #define PCI_HEADER_MULTIFUNCTION       0x80
 #define PCI_STATUS_CAPABILITY_LIST     0x0010
+#define PCI_CAPABILITY_WALK_LIMIT      48
 #define PCI_LEGACY_CONFIGURATION_SIZE  0x100
 #define PCI_ALL_ONES                   0xFFFFFFFFu
 #define PHYSICAL_ADDRESS_HEX_DIGITS    16
@@ -118,7 +119,10 @@ void pci_configuration_write16(const pci_device_t *device, uint16_t offset, uint
 static void pci_scan_bus(uint8_t bus);
 
 static void pci_record_function(uint8_t bus, uint8_t slot, uint8_t function) {
-    if (pci_devices_found >= PCI_MAXIMUM_DEVICES) return;
+    if (pci_devices_found >= PCI_MAXIMUM_DEVICES) {
+        serial_puts("[PCI] device table full, function ignored\n");
+        return;
+    }
     pci_device_t *device = &pci_devices[pci_devices_found++];
     uint32_t identifiers = pci_raw_read32(bus, slot, function, PCI_OFFSET_VENDOR_DEVICE);
     uint32_t class_revision = pci_raw_read32(bus, slot, function, PCI_OFFSET_CLASS_REVISION);
@@ -252,7 +256,8 @@ uint8_t pci_find_capability(const pci_device_t *device, uint8_t capability_id, u
     if (!(pci_configuration_read16(device, PCI_OFFSET_STATUS) & PCI_STATUS_CAPABILITY_LIST)) return 0;
     uint8_t offset = start_offset ? (uint8_t)(pci_configuration_read8(device, (uint8_t)(start_offset + 1)) & 0xFC)
                                   : (uint8_t)(pci_configuration_read8(device, PCI_OFFSET_CAPABILITIES) & 0xFC);
-    while (offset >= 0x40) {
+    // A looping list from a broken device must not hang the boot: Linux stops after PCI_FIND_CAP_TTL entries.
+    for (uint32_t step = 0; step < PCI_CAPABILITY_WALK_LIMIT && offset >= 0x40; step++) {
         if (pci_configuration_read8(device, offset) == capability_id) return offset;
         offset = (uint8_t)(pci_configuration_read8(device, (uint8_t)(offset + 1)) & 0xFC);
     }

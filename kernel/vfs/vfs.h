@@ -32,6 +32,7 @@
 #define VFS_ERROR_NOT_DIRECTORY  (-20)
 #define VFS_ERROR_IS_DIRECTORY   (-21)
 #define VFS_ERROR_INVALID        (-22)
+#define VFS_ERROR_FILE_TOO_BIG   (-27)
 #define VFS_ERROR_NO_SPACE       (-28)
 #define VFS_ERROR_READ_ONLY      (-30)
 #define VFS_ERROR_NAME_TOO_LONG  (-36)

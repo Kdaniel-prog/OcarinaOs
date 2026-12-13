@@ -6,7 +6,6 @@
 #include "mm/dma.h"
 #include "mm/vmm.h"
 #include "platform/serial.h"
-#include "platform/system_timer.h"
 #include "sched/sched.h"
 #include <stddef.h>
 
@@ -63,9 +62,12 @@
 #define NVME_IO_QUEUE_ID              1
 #define NVME_CONTROLLER_MAXIMUM       4
 #define NVME_NAMESPACE_MAXIMUM        8
-#define NVME_COMMAND_TIMEOUT_TICKS    (5 * SYSTEM_TIMER_TICKS_PER_SECOND)
 #define NVME_COMPLETION_PHASE         (1u << 16)
 #define NVME_COMPLETION_STATUS_SHIFT  17
+#define NVME_COMPLETION_IDENTIFIER_MASK 0xFFFFu
+#define NVME_STATUS_TIMED_OUT         (-1)
+#define NVME_SECTOR_SHIFT_MINIMUM     9
+#define NVME_SECTOR_SHIFT_MAXIMUM     31
 
 typedef struct {
     uint32_t command_dword0;        /* opcode in bits 0-7, command identifier in bits 16-31 */
@@ -104,6 +106,7 @@ typedef struct {
     wait_queue_t         completion_wait_queue;
     int                  index;
     int                  volatile_write_cache;   /* Identify Controller VWC: Flush is needed for durability */
+    int                  failed;                 /* the reset failed: every later command fails at once */
 } nvme_controller_t;
 
 typedef struct {
@@ -126,9 +129,17 @@ static void nvme_write64(nvme_controller_t *controller, uint32_t offset, uint64_
     nvme_write32(controller, offset + 4, (uint32_t)(value >> 32));
 }
 
+static void nvme_page_zero(void *page) {
+    for (uint32_t index = 0; index < NVME_PAGE_SIZE / sizeof(uint64_t); index++) ((volatile uint64_t *)page)[index] = 0;
+}
+
+/* A reset reuses the queue pages, emptied so that no stale completion carries the expected phase bit. */
 static int nvme_queue_create(nvme_controller_t *controller, nvme_queue_t *queue, uint16_t queue_id, uint32_t doorbell_stride) {
     // nvme_release_controller frees whatever was allocated when this fails halfway.
-    if (!dma_allocate(1, &queue->submission) || !dma_allocate(1, &queue->completion)) return 0;
+    if ((!queue->submission.physical_address && !dma_allocate(1, &queue->submission)) ||
+        (!queue->completion.physical_address && !dma_allocate(1, &queue->completion))) return 0;
+    nvme_page_zero(queue->submission.virtual_address);
+    nvme_page_zero(queue->completion.virtual_address);
     volatile uint8_t *doorbells = controller->registers + NVME_REGISTER_DOORBELLS;
     queue->submission_doorbell = (volatile uint32_t *)(doorbells + (2u * queue_id) * doorbell_stride);
     queue->completion_doorbell = (volatile uint32_t *)(doorbells + (2u * queue_id + 1) * doorbell_stride);
@@ -142,39 +153,52 @@ static volatile nvme_completion_entry_t *nvme_completion_slot(nvme_queue_t *queu
     return (volatile nvme_completion_entry_t *)queue->completion.virtual_address + queue->completion_head;
 }
 
-/* MSI and INTx share one mask bit: masked here, unmasked by the next submission once the waiter consumed the entry. */
-static void nvme_interrupt(void *context) {
-    nvme_controller_t *controller = context;
-    if (controller->interrupt_mode != PCI_INTERRUPT_MSIX) nvme_write32(controller, NVME_REGISTER_INTERRUPT_MASK_SET, NVME_INTERRUPT_VECTOR_ZERO);
-    wait_queue_wake_all(&controller->completion_wait_queue);
-}
-
 static int nvme_completion_ready(void *context) {
     nvme_queue_t *queue = context;
     return (nvme_completion_slot(queue)->identifier_phase_status & NVME_COMPLETION_PHASE) == queue->expected_phase;
 }
 
-/* Submits one command and sleeps until its completion interrupt; returns the NVMe status code (0 = success, -1 = timeout). */
+/* MSI and INTx share one mask bit: masked here, unmasked by the next submission. A shared line is ours only with a new completion (Linux nvme_irq). */
+static void nvme_interrupt(void *context) {
+    nvme_controller_t *controller = context;
+    if (controller->interrupt_mode != PCI_INTERRUPT_MSIX) {
+        if (!nvme_completion_ready(&controller->admin_queue) && !nvme_completion_ready(&controller->io_queue)) return;
+        nvme_write32(controller, NVME_REGISTER_INTERRUPT_MASK_SET, NVME_INTERRUPT_VECTOR_ZERO);
+    }
+    wait_queue_wake_all(&controller->completion_wait_queue);
+}
+
+/* Submits one command and sleeps until the completion with its identifier; returns the NVMe status (0 = success) or NVME_STATUS_TIMED_OUT. */
 static int nvme_execute(nvme_controller_t *controller, nvme_queue_t *queue, nvme_submission_entry_t *command) {
-    command->command_dword0 |= (uint32_t)queue->submission_tail << 16;
+    uint16_t identifier = queue->submission_tail;
+    command->command_dword0 |= (uint32_t)identifier << 16;
     ((nvme_submission_entry_t *)queue->submission.virtual_address)[queue->submission_tail] = *command;
     queue->submission_tail = (uint16_t)((queue->submission_tail + 1) % NVME_QUEUE_ENTRIES);
     if (controller->interrupt_mode != PCI_INTERRUPT_MSIX) nvme_write32(controller, NVME_REGISTER_INTERRUPT_MASK_CLEAR, NVME_INTERRUPT_VECTOR_ZERO);
     dma_memory_barrier();
     *queue->submission_doorbell = queue->submission_tail;
 
-    uint64_t deadline = tick_count + NVME_COMMAND_TIMEOUT_TICKS;
-    while (!nvme_completion_ready(queue)) {
-        if (tick_count >= deadline) return -1;
-        // Without any interrupt the waiter re-checks on every tick.
-        uint64_t wake_tick = controller->interrupt_mode == PCI_INTERRUPT_NONE ? tick_count + 1 : deadline;
-        wait_queue_wait_timeout(&controller->completion_wait_queue, nvme_completion_ready, queue, wake_tick);
+    // Completions with another identifier are stale; a full queue of them counts as a timeout.
+    for (uint32_t completion = 0; completion < NVME_QUEUE_ENTRIES; completion++) {
+        if (!block_command_wait(&controller->completion_wait_queue, nvme_completion_ready, queue,
+                                controller->interrupt_mode == PCI_INTERRUPT_NONE)) return NVME_STATUS_TIMED_OUT;
+        uint32_t entry = nvme_completion_slot(queue)->identifier_phase_status;
+        queue->completion_head = (uint16_t)((queue->completion_head + 1) % NVME_QUEUE_ENTRIES);
+        if (queue->completion_head == 0) queue->expected_phase ^= NVME_COMPLETION_PHASE;
+        *queue->completion_doorbell = queue->completion_head;
+        if ((entry & NVME_COMPLETION_IDENTIFIER_MASK) == identifier) return (int)(entry >> NVME_COMPLETION_STATUS_SHIFT);
     }
-    uint32_t status = nvme_completion_slot(queue)->identifier_phase_status >> NVME_COMPLETION_STATUS_SHIFT;
-    queue->completion_head = (uint16_t)((queue->completion_head + 1) % NVME_QUEUE_ENTRIES);
-    if (queue->completion_head == 0) queue->expected_phase ^= NVME_COMPLETION_PHASE;
-    *queue->completion_doorbell = queue->completion_head;
-    return (int)status;
+    return NVME_STATUS_TIMED_OUT;
+}
+
+static int nvme_recover(nvme_controller_t *controller);
+
+/* A timed-out command is cancelled by a controller reset before its buffer can be reused. */
+static int nvme_execute_io(nvme_controller_t *controller, nvme_submission_entry_t *command) {
+    if (controller->failed) return -1;
+    int status = nvme_execute(controller, &controller->io_queue, command);
+    if (status == NVME_STATUS_TIMED_OUT) return nvme_recover(controller);
+    return status == 0 ? 0 : -1;
 }
 
 static int nvme_identify(nvme_controller_t *controller, uint32_t structure, uint32_t namespace_id) {
@@ -214,7 +238,7 @@ static int nvme_transfer(block_device_t *device, uint64_t first_sector, uint32_t
     command.command_specific[0] = (uint32_t)first_sector;
     command.command_specific[1] = (uint32_t)(first_sector >> 32);
     command.command_specific[2] = sector_count - 1;
-    return nvme_execute(controller, &controller->io_queue, &command) == 0 ? 0 : -1;
+    return nvme_execute_io(controller, &command);
 }
 
 static int nvme_read_sectors(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
@@ -230,8 +254,7 @@ static int nvme_flush(block_device_t *device) {
     nvme_submission_entry_t command = {0};
     command.command_dword0 = NVME_IO_FLUSH;
     command.namespace_id = namespace_entry->id;
-    nvme_controller_t *controller = namespace_entry->controller;
-    return nvme_execute(controller, &controller->io_queue, &command) == 0 ? 0 : -1;
+    return nvme_execute_io(namespace_entry->controller, &command);
 }
 
 static int nvme_create_io_queues(nvme_controller_t *controller) {
@@ -272,6 +295,17 @@ static int nvme_reset(nvme_controller_t *controller) {
     return !(nvme_read32(controller, NVME_REGISTER_STATUS) & NVME_STATUS_FATAL);
 }
 
+/* Linux nvme_timeout ends in a controller reset: disabling the controller ends every command, then the queues are rebuilt. */
+static int nvme_recover(nvme_controller_t *controller) {
+    serial_puts("[NVMe] command timed out, resetting the controller\n");
+    int recovered = nvme_reset(controller);
+    if (recovered && !nvme_create_io_queues(controller)) recovered = 0;
+    if (recovered) return -1;
+    controller->failed = 1;
+    serial_puts("[NVMe] controller reset failed, controller disabled\n");
+    return (nvme_read32(controller, NVME_REGISTER_STATUS) & NVME_STATUS_READY) ? BLOCK_TRANSFER_DEVICE_STUCK : -1;
+}
+
 static void nvme_log_model(nvme_controller_t *controller) {
     const char *identify = (const char *)controller->identify_page.virtual_address;
     char model[NVME_CONTROLLER_MODEL_LENGTH + 1];
@@ -301,7 +335,9 @@ static void nvme_register_namespace(nvme_controller_t *controller, uint32_t name
     if (!sector_count) return;
     uint32_t format_index = identify[NVME_NAMESPACE_FORMAT_OFFSET] & NVME_FORMAT_INDEX_MASK;
     uint32_t format = *(const uint32_t *)(identify + NVME_NAMESPACE_FORMATS_OFFSET + 4 * format_index);
-    uint32_t sector_size = 1u << ((format >> NVME_FORMAT_SECTOR_SHIFT_BIT) & 0xFF);
+    uint32_t sector_shift = (format >> NVME_FORMAT_SECTOR_SHIFT_BIT) & 0xFF;
+    if (sector_shift < NVME_SECTOR_SHIFT_MINIMUM || sector_shift > NVME_SECTOR_SHIFT_MAXIMUM) return;
+    uint32_t sector_size = 1u << sector_shift;
 
     nvme_namespace_t *namespace_entry = &nvme_namespaces[nvme_namespaces_used++];
     namespace_entry->controller = controller;

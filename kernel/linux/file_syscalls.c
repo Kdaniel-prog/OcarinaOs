@@ -15,6 +15,9 @@
 #define IOV_MAX                       1024
 #define DECIMAL_DIGITS_MAX            20
 #define RESOLVE_FLAGS_EMPTY           0
+#define TRANSFER_CHUNK_MAX            (64 * 1024)   /* bounds the kernel copy of one read or write; larger requests loop */
+#define SMALL_TRANSFER_MAX            256           /* tiny transfers (eventfd, single bytes) use the stack, not the heap */
+#define MAX_RW_COUNT                  0x7FFFF000ULL /* Linux caps one transfer at INT_MAX rounded down to a page */
 
 static fd_table_t *current_files(void) { return linux_current_process()->files; }
 static open_file_t *current_file(int64_t fd) { return fd_get(current_files(), (int)fd); }
@@ -33,22 +36,101 @@ static int string_starts_with(const char *text, const char *prefix) {
 
 /* ── read / write ────────────────────────────────────────────────────── */
 
-static int64_t file_read(open_file_t *file, void *buffer, uint64_t count) {
+/* Files and drivers only see kernel buffers: data moves through a bounce buffer and the copy helpers. */
+static int file_read_allowed(const open_file_t *file) {
     if ((file->status_flags & O_ACCMODE) == O_WRONLY || (file->status_flags & O_PATH)) return -EBADF;
-    if (!file->operations->read) return -EINVAL;
-    return file->operations->read(file, buffer, count);
+    return file->operations->read ? 0 : -EINVAL;
 }
 
-static int64_t file_write(open_file_t *file, const void *buffer, uint64_t count) {
+static int file_write_allowed(const open_file_t *file) {
     if ((file->status_flags & O_ACCMODE) == O_RDONLY || (file->status_flags & O_PATH)) return -EBADF;
-    if (!file->operations->write) return -EINVAL;
-    return file->operations->write(file, buffer, count);
+    return file->operations->write ? 0 : -EINVAL;
 }
 
+/* Regular files and disks fill a whole request; pipes, sockets and devices may return less, so one chunk is enough. */
+static int file_repeats_transfer(const open_file_t *file) {
+    return file->type == VFS_TYPE_REG || file->type == VFS_TYPE_BLK;
+}
+
+static uint8_t *bounce_allocate(uint64_t count, uint8_t *small_buffer, uint64_t *capacity) {
+    *capacity = count < TRANSFER_CHUNK_MAX ? count : TRANSFER_CHUNK_MAX;
+    return *capacity <= SMALL_TRANSFER_MAX ? small_buffer : kmalloc(*capacity);
+}
+
+static void bounce_free(uint8_t *bounce, const uint8_t *small_buffer) {
+    if (bounce != small_buffer) kfree(bounce);
+}
+
+/* One chunk at the call's own offset (pread family, *offset advances) or at the shared file position (*offset < 0). */
+static int64_t chunk_read(open_file_t *file, uint8_t *bounce, uint64_t chunk, int64_t *offset) {
+    if (*offset < 0) return file->operations->read(file, bounce, chunk);
+    int64_t result = vfs_read(file->vnode, bounce, (uint64_t)*offset, chunk);
+    if (result > 0) *offset += result;
+    return result;
+}
+
+static int64_t chunk_write(open_file_t *file, const uint8_t *bounce, uint64_t chunk, int64_t *offset) {
+    if (*offset < 0) return file->operations->write(file, bounce, chunk);
+    if (file->status_flags & O_APPEND) *offset = (int64_t)file->vnode->size;   /* Linux pwrite appends on O_APPEND */
+    int64_t result = vfs_write(file->vnode, bounce, (uint64_t)*offset, chunk);
+    if (result > 0) *offset += result;
+    return result;
+}
+
+/* offset < 0 uses and advances the shared file position; otherwise the position never moves (Linux pread). */
+static int64_t file_read(open_file_t *file, uint64_t user_buffer, uint64_t count, int64_t offset) {
+    int allowed = file_read_allowed(file);
+    if (allowed < 0) return allowed;
+    if (count > MAX_RW_COUNT) count = MAX_RW_COUNT;
+    if (count && !user_range_valid(user_buffer, count)) return -EFAULT;
+    uint8_t small_buffer[SMALL_TRANSFER_MAX];
+    uint64_t capacity;
+    uint8_t *bounce = bounce_allocate(count, small_buffer, &capacity);
+    if (!bounce) return -ENOMEM;
+    int64_t total = 0;
+    do {
+        uint64_t chunk = count - (uint64_t)total < capacity ? count - (uint64_t)total : capacity;
+        int64_t result = chunk_read(file, bounce, chunk, &offset);
+        if (result < 0) { if (!total) total = result; break; }
+        if (copy_to_user(user_buffer + (uint64_t)total, bounce, (uint64_t)result) < 0) {
+            if (offset < 0 && file_repeats_transfer(file)) file->position -= (uint64_t)result;   /* undelivered bytes stay unread */
+            if (!total) total = -EFAULT;
+            break;
+        }
+        total += result;
+        if ((uint64_t)result < chunk || !file_repeats_transfer(file)) break;
+    } while ((uint64_t)total < count);
+    bounce_free(bounce, small_buffer);
+    return total;
+}
+
+static int64_t file_write(open_file_t *file, uint64_t user_buffer, uint64_t count, int64_t offset) {
+    int allowed = file_write_allowed(file);
+    if (allowed < 0) return allowed;
+    if (count > MAX_RW_COUNT) count = MAX_RW_COUNT;
+    if (count && !user_range_valid(user_buffer, count)) return -EFAULT;
+    uint8_t small_buffer[SMALL_TRANSFER_MAX];
+    uint64_t capacity;
+    uint8_t *bounce = bounce_allocate(count, small_buffer, &capacity);
+    if (!bounce) return -ENOMEM;
+    int64_t total = 0;
+    do {
+        uint64_t chunk = count - (uint64_t)total < capacity ? count - (uint64_t)total : capacity;
+        if (copy_from_user(bounce, user_buffer + (uint64_t)total, chunk) < 0) { if (!total) total = -EFAULT; break; }
+        int64_t result = chunk_write(file, bounce, chunk, &offset);
+        if (result < 0) { if (!total) total = result; break; }
+        total += result;
+        if ((uint64_t)result < chunk) break;
+    } while ((uint64_t)total < count);
+    bounce_free(bounce, small_buffer);
+    return total;
+}
+
+/* A file reference is held for the whole call, so a close in another thread cannot free it (Linux fdget). */
 static int64_t sys_read(int64_t fd, uint64_t buffer, uint64_t count) {
     open_file_t *file = current_file_reference(fd);
     if (!file) return -EBADF;
-    int64_t result = count && !user_range_valid(buffer, count) ? -EFAULT : file_read(file, (void *)buffer, count);
+    int64_t result = file_read(file, buffer, count, -1);
     open_file_release(file);
     return result;
 }
@@ -56,18 +138,26 @@ static int64_t sys_read(int64_t fd, uint64_t buffer, uint64_t count) {
 static int64_t sys_write(int64_t fd, uint64_t buffer, uint64_t count) {
     open_file_t *file = current_file_reference(fd);
     if (!file) return -EBADF;
-    int64_t result = count && !user_range_valid(buffer, count) ? -EFAULT : file_write(file, (const void *)buffer, count);
+    int64_t result = file_write(file, buffer, count, -1);
     open_file_release(file);
     return result;
 }
 
-/* pread/pwrite family: the offset belongs to the call, so the shared file position never moves (Linux semantics). */
-static int64_t file_transfer_at(open_file_t *file, const struct iovec *segment, uint64_t offset, int writing) {
-    uint32_t mode = file->status_flags & O_ACCMODE;
-    if ((file->status_flags & O_PATH) || mode == (writing ? O_RDONLY : O_WRONLY)) return -EBADF;
-    if (!writing) return vfs_read(file->vnode, (void *)segment->iov_base, offset, segment->iov_len);
-    if (file->status_flags & O_APPEND) offset = file->vnode->size;   /* Linux pwrite appends on O_APPEND files */
-    return vfs_write(file->vnode, (const void *)segment->iov_base, offset, segment->iov_len);
+static int seekable(const open_file_t *file) {
+    return file->vnode && file->vnode->type != VFS_TYPE_FIFO && file->vnode->type != VFS_TYPE_SOCK;
+}
+
+/* Copies and checks the whole iovec array before any transfer, as Linux's import_iovec does. */
+static int64_t vector_import(uint64_t vector_address, uint64_t count, struct iovec *vector) {
+    if (copy_from_user(vector, vector_address, count * sizeof(struct iovec)) < 0) return -EFAULT;
+    uint64_t total = 0;
+    for (uint64_t index = 0; index < count; index++) {
+        if ((int64_t)vector[index].iov_len < 0) return -EINVAL;
+        if (vector[index].iov_len && !user_range_valid(vector[index].iov_base, vector[index].iov_len)) return -EFAULT;
+        if (vector[index].iov_len > MAX_RW_COUNT - total) vector[index].iov_len = MAX_RW_COUNT - total;
+        total += vector[index].iov_len;
+    }
+    return 0;
 }
 
 typedef struct vector_request {
@@ -77,30 +167,25 @@ typedef struct vector_request {
     int64_t  offset;              /* -1: use and advance the file position */
 } vector_request_t;
 
-static int seekable(const open_file_t *file) {
-    return file->vnode && file->vnode->type != VFS_TYPE_FIFO && file->vnode->type != VFS_TYPE_SOCK;
-}
-
 static int64_t file_vector_transfer(open_file_t *file, const vector_request_t *request) {
-    uint64_t vector_address = request->vector_address, count = request->count;
-    int writing = request->writing;
-    int64_t offset = request->offset;
-    if (count > IOV_MAX) return -EINVAL;
-    if (!user_range_valid(vector_address, count * sizeof(struct iovec))) return count ? -EFAULT : 0;
-    if (offset >= 0 && !seekable(file)) return -ESPIPE;
-    const struct iovec *vector = (const struct iovec *)vector_address;
-    int64_t total = 0;
-    for (uint64_t index = 0; index < count; index++) {
-        void *base = (void *)vector[index].iov_base;
-        uint64_t length = vector[index].iov_len;
-        if (!length) continue;
-        if (!user_range_valid((uint64_t)base, length)) { total = total ? total : -EFAULT; break; }
-        int64_t result = offset >= 0 ? file_transfer_at(file, &vector[index], (uint64_t)offset + (uint64_t)total, writing)
-                         : writing   ? file_write(file, base, length) : file_read(file, base, length);
+    int allowed = request->writing ? file_write_allowed(file) : file_read_allowed(file);
+    if (allowed < 0) return allowed;
+    if (request->count > IOV_MAX) return -EINVAL;
+    if (!request->count) return 0;
+    if (request->offset >= 0 && !seekable(file)) return -ESPIPE;
+    struct iovec *vector = kmalloc(request->count * sizeof(struct iovec));
+    if (!vector) return -ENOMEM;
+    int64_t total = vector_import(request->vector_address, request->count, vector);
+    for (uint64_t index = 0; total >= 0 && index < request->count; index++) {
+        if (!vector[index].iov_len) continue;
+        int64_t offset = request->offset < 0 ? -1 : request->offset + total;
+        int64_t result = request->writing ? file_write(file, vector[index].iov_base, vector[index].iov_len, offset)
+                                          : file_read(file, vector[index].iov_base, vector[index].iov_len, offset);
         if (result < 0) { if (!total) total = result; break; }
         total += result;
-        if ((uint64_t)result < length) break;
+        if ((uint64_t)result < vector[index].iov_len) break;
     }
+    kfree(vector);
     return total;
 }
 
@@ -130,8 +215,8 @@ static int64_t positional_transfer(int64_t fd, const struct iovec *segment, int6
     open_file_t *file = current_file_reference(fd);
     if (!file) return -EBADF;
     int64_t result = !seekable(file) ? -ESPIPE
-                   : segment->iov_len && !user_range_valid(segment->iov_base, segment->iov_len) ? -EFAULT
-                   : file_transfer_at(file, segment, (uint64_t)offset, writing);
+                   : writing ? file_write(file, segment->iov_base, segment->iov_len, offset)
+                             : file_read(file, segment->iov_base, segment->iov_len, offset);
     open_file_release(file);
     return result;
 }
@@ -164,7 +249,7 @@ static int64_t sys_lseek(int64_t fd, int64_t offset, uint64_t whence) {
 
 static int64_t sys_openat(int64_t dirfd, uint64_t path_address, uint64_t flags, uint64_t mode) {
     char path[VFS_PATH_MAX];
-    int result = linux_resolve_path((int)dirfd, (const char *)path_address, path);
+    int result = linux_resolve_path((int)dirfd, path_address, path);
     if (result < 0) return result;
     linux_process_t *process = linux_current_process();
     dentry_t *dentry = NULL;
@@ -274,11 +359,13 @@ static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
     switch (request) {
     case FIOCLEX:  table->close_on_exec[fd] = 1; return 0;
     case FIONCLEX: table->close_on_exec[fd] = 0; return 0;
-    case FIONBIO:
-        if (!user_range_valid(argument, sizeof(int32_t))) return -EFAULT;
-        if (*(int32_t *)argument) file->status_flags |= O_NONBLOCK;
+    case FIONBIO: {
+        int32_t nonblocking;
+        if (get_user(nonblocking, argument) < 0) return -EFAULT;
+        if (nonblocking) file->status_flags |= O_NONBLOCK;
         else file->status_flags &= ~(uint32_t)O_NONBLOCK;
         return 0;
+    }
     default: {
         if (!file->operations->ioctl) return -ENOTTY;
         open_file_retain(file);
@@ -291,7 +378,6 @@ static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
 
 static int64_t sys_pipe2(uint64_t fds_address, uint64_t flags) {
     if (flags & ~(uint64_t)(O_CLOEXEC | O_NONBLOCK)) return -EINVAL;
-    if (!user_range_valid(fds_address, 2 * sizeof(int32_t))) return -EFAULT;
     open_file_t *read_end, *write_end;
     if (pipe_create(&read_end, &write_end) < 0) return -ENOMEM;
     read_end->status_flags  |= (uint32_t)flags & O_NONBLOCK;
@@ -301,9 +387,11 @@ static int64_t sys_pipe2(uint64_t fds_address, uint64_t flags) {
     if (read_fd < 0) { open_file_release(write_end); return read_fd; }
     int write_fd = fd_install(current_files(), write_end, 0, close_on_exec);
     if (write_fd < 0) { fd_close(current_files(), read_fd); return write_fd; }
-    ((int32_t *)fds_address)[0] = read_fd;
-    ((int32_t *)fds_address)[1] = write_fd;
-    return 0;
+    int32_t descriptors[2] = { read_fd, write_fd };
+    if (copy_to_user(fds_address, descriptors, sizeof(descriptors)) == 0) return 0;
+    fd_close(current_files(), read_fd);   /* Linux reports EFAULT and leaves no descriptors behind */
+    fd_close(current_files(), write_fd);
+    return -EFAULT;
 }
 
 static int64_t sys_pipe(uint64_t fds_address) { return sys_pipe2(fds_address, 0); }
@@ -347,7 +435,8 @@ static void fill_stat_from_file(struct stat *status, const open_file_t *file) {
 /* dirfd + path of the *at calls to a referenced vnode (*out may be NULL for AT_EMPTY_PATH on a vnode-less fd). */
 static int lookup_at(int64_t dirfd, uint64_t path_address, uint64_t flags, vnode_t **out, open_file_t **file) {
     *file = NULL;
-    if ((flags & AT_EMPTY_PATH) && user_string_valid(path_address) && !*(const char *)path_address) {
+    char first_character;
+    if ((flags & AT_EMPTY_PATH) && get_user(first_character, path_address) == 0 && first_character == '\0') {
         *file = current_file(dirfd);
         if (!*file) return -EBADF;
         *out = (*file)->vnode;
@@ -355,36 +444,12 @@ static int lookup_at(int64_t dirfd, uint64_t path_address, uint64_t flags, vnode
         return 0;
     }
     char path[VFS_PATH_MAX];
-    int result = linux_resolve_path((int)dirfd, (const char *)path_address, path);
+    int result = linux_resolve_path((int)dirfd, path_address, path);
     if (result < 0) return result;
     return (flags & AT_SYMLINK_NOFOLLOW) ? vfs_lookup_no_follow(path, out) : vfs_lookup(path, out);
 }
 
 static int64_t sys_newfstatat(int64_t dirfd, uint64_t path, uint64_t status_address, uint64_t flags) {
-    if (!user_range_valid(status_address, sizeof(struct stat))) return -EFAULT;
-    vnode_t *vn;
-    open_file_t *file;
-    int result = lookup_at(dirfd, path, flags, &vn, &file);
-    if (result < 0) return result;
-    if (file) fill_stat_from_file((struct stat *)status_address, file);
-    else fill_stat_from_vnode((struct stat *)status_address, vn);
-    vnode_release(vn);
-    return 0;
-}
-
-static int64_t sys_stat(uint64_t path, uint64_t status)  { return sys_newfstatat(AT_FDCWD, path, status, 0); }
-static int64_t sys_lstat(uint64_t path, uint64_t status) { return sys_newfstatat(AT_FDCWD, path, status, AT_SYMLINK_NOFOLLOW); }
-static int64_t sys_fstat(int64_t fd, uint64_t status_address) {
-    open_file_t *file = current_file(fd);
-    if (!file) return -EBADF;
-    if (!user_range_valid(status_address, sizeof(struct stat))) return -EFAULT;
-    fill_stat_from_file((struct stat *)status_address, file);
-    return 0;
-}
-
-static int64_t sys_statx(int64_t dirfd, uint64_t path, uint64_t flags, uint64_t mask, uint64_t statx_address) {
-    (void)mask;
-    if (!user_range_valid(statx_address, sizeof(struct statx))) return -EFAULT;
     vnode_t *vn;
     open_file_t *file;
     int result = lookup_at(dirfd, path, flags, &vn, &file);
@@ -393,7 +458,31 @@ static int64_t sys_statx(int64_t dirfd, uint64_t path, uint64_t flags, uint64_t 
     if (file) fill_stat_from_file(&status, file);
     else fill_stat_from_vnode(&status, vn);
     vnode_release(vn);
-    struct statx *extended = (struct statx *)statx_address;
+    return copy_to_user(status_address, &status, sizeof(status));
+}
+
+static int64_t sys_stat(uint64_t path, uint64_t status)  { return sys_newfstatat(AT_FDCWD, path, status, 0); }
+static int64_t sys_lstat(uint64_t path, uint64_t status) { return sys_newfstatat(AT_FDCWD, path, status, AT_SYMLINK_NOFOLLOW); }
+static int64_t sys_fstat(int64_t fd, uint64_t status_address) {
+    open_file_t *file = current_file(fd);
+    if (!file) return -EBADF;
+    struct stat status;
+    fill_stat_from_file(&status, file);
+    return copy_to_user(status_address, &status, sizeof(status));
+}
+
+static int64_t sys_statx(int64_t dirfd, uint64_t path, uint64_t flags, uint64_t mask, uint64_t statx_address) {
+    (void)mask;
+    vnode_t *vn;
+    open_file_t *file;
+    int result = lookup_at(dirfd, path, flags, &vn, &file);
+    if (result < 0) return result;
+    struct stat status;
+    if (file) fill_stat_from_file(&status, file);
+    else fill_stat_from_vnode(&status, vn);
+    vnode_release(vn);
+    struct statx extended_status;
+    struct statx *extended = &extended_status;
     memory_set(extended, 0, sizeof(*extended));
     extended->stx_mask      = STATX_BASIC_STATS;
     extended->stx_blksize   = (uint32_t)status.st_blksize;
@@ -408,7 +497,7 @@ static int64_t sys_statx(int64_t dirfd, uint64_t path, uint64_t flags, uint64_t 
     extended->stx_dev_minor = (uint32_t)status.st_dev;
     extended->stx_rdev_major = vfs_device_major((uint32_t)status.st_rdev);
     extended->stx_rdev_minor = vfs_device_minor((uint32_t)status.st_rdev);
-    return 0;
+    return copy_to_user(statx_address, extended, sizeof(*extended));
 }
 
 static int64_t sys_faccessat2(int64_t dirfd, uint64_t path, uint64_t mode, uint64_t flags) {
@@ -425,37 +514,47 @@ static int64_t sys_access(uint64_t path, uint64_t mode) { return sys_faccessat2(
 
 /* ── Directories ─────────────────────────────────────────────────────── */
 
+typedef struct directory_record_buffer {
+    vfs_directory_entry_t entry;
+    uint8_t               record[sizeof(struct linux_dirent64) + VFS_NAME_MAX + 1 + sizeof(uint64_t)] __attribute__((aligned(8)));
+} directory_record_buffer_t;
+
+/* Each record is built in kernel memory and copied out alone; a fault after the first record returns the bytes so far. */
 static int64_t sys_getdents64(int64_t fd, uint64_t buffer, uint64_t count) {
     open_file_t *file = current_file(fd);
     if (!file) return -EBADF;
     if (!file->vnode || file->type != VFS_TYPE_DIR) return -ENOTDIR;
-    if (!user_range_valid(buffer, count)) return -EFAULT;
-    vfs_directory_entry_t *entry = kmalloc(sizeof(vfs_directory_entry_t));
-    if (!entry) return -ENOMEM;
+    directory_record_buffer_t *scratch = kmalloc(sizeof(directory_record_buffer_t));
+    if (!scratch) return -ENOMEM;
     open_file_retain(file);
     uint64_t used = 0;
     int64_t result = 0;
     for (;;) {
         uint64_t cursor = file->directory_cursor;
-        int status = vfs_readdir(file->vnode, &cursor, entry);
+        int status = vfs_readdir(file->vnode, &cursor, &scratch->entry);
         if (status < 0) { result = status; break; }
         if (status == 0) break;
-        uint64_t name_length = string_length(entry->name);
+        uint64_t name_length = string_length(scratch->entry.name);
         uint64_t record_length = CMSG_ALIGN(sizeof(struct linux_dirent64) + name_length + 1);
         if (used + record_length > count) {
             if (!used) result = -EINVAL;
             break;
         }
-        struct linux_dirent64 *record = (struct linux_dirent64 *)(buffer + used);
-        record->d_ino    = entry->inode_number ? entry->inode_number : 1;
+        memory_set(scratch->record, 0, record_length);
+        struct linux_dirent64 *record = (struct linux_dirent64 *)scratch->record;
+        record->d_ino    = scratch->entry.inode_number ? scratch->entry.inode_number : 1;
         record->d_off    = (int64_t)cursor;
         record->d_reclen = (uint16_t)record_length;
-        record->d_type   = (uint8_t)(entry->type >> 12);
-        memory_copy(record->d_name, entry->name, name_length + 1);
+        record->d_type   = (uint8_t)(scratch->entry.type >> 12);
+        memory_copy(record->d_name, scratch->entry.name, name_length + 1);
+        if (copy_to_user(buffer + used, scratch->record, record_length) < 0) {
+            if (!used) result = -EFAULT;
+            break;
+        }
         used += record_length;
         file->directory_cursor = cursor;
     }
-    kfree(entry);
+    kfree(scratch);
     open_file_release(file);
     return result < 0 ? result : (int64_t)used;
 }
@@ -464,8 +563,7 @@ static int64_t sys_getcwd(uint64_t buffer, uint64_t size) {
     const char *directory = linux_current_process()->current_directory;
     uint64_t length = string_length(directory) + 1;
     if (size < length) return -ERANGE;
-    if (!user_range_valid(buffer, length)) return -EFAULT;
-    memory_copy((void *)buffer, directory, length);
+    if (copy_to_user(buffer, directory, length) < 0) return -EFAULT;
     return (int64_t)length;
 }
 
@@ -482,7 +580,7 @@ static int change_directory(const char *path) {
 
 static int64_t sys_chdir(uint64_t path_address) {
     char path[VFS_PATH_MAX];
-    int result = linux_resolve_path(AT_FDCWD, (const char *)path_address, path);
+    int result = linux_resolve_path(AT_FDCWD, path_address, path);
     return result < 0 ? result : change_directory(path);
 }
 
@@ -500,7 +598,7 @@ static int64_t sys_fchdir(int64_t fd) {
 
 static int64_t sys_mkdirat(int64_t dirfd, uint64_t path_address, uint64_t mode) {
     char path[VFS_PATH_MAX];
-    int result = linux_resolve_path((int)dirfd, (const char *)path_address, path);
+    int result = linux_resolve_path((int)dirfd, path_address, path);
     if (result < 0) return result;
     uint32_t permissions = (uint32_t)mode & 07777 & ~linux_current_process()->umask;
     return vfs_create(path, VFS_TYPE_DIR | permissions, NULL);
@@ -511,7 +609,7 @@ static int64_t sys_mkdir(uint64_t path, uint64_t mode) { return sys_mkdirat(AT_F
 static int64_t sys_unlinkat(int64_t dirfd, uint64_t path_address, uint64_t flags) {
     if (flags & ~(uint64_t)AT_REMOVEDIR) return -EINVAL;
     char path[VFS_PATH_MAX];
-    int result = linux_resolve_path((int)dirfd, (const char *)path_address, path);
+    int result = linux_resolve_path((int)dirfd, path_address, path);
     if (result < 0) return result;
     return vfs_unlink(path, (flags & AT_REMOVEDIR) != 0);
 }
@@ -524,8 +622,8 @@ static int64_t sys_renameat2(int64_t old_dirfd, uint64_t old_address, int64_t ne
     if (flags) return -EINVAL;
     char *paths = kmalloc(2 * VFS_PATH_MAX);
     if (!paths) return -ENOMEM;
-    int result = linux_resolve_path((int)old_dirfd, (const char *)old_address, paths);
-    if (result == 0) result = linux_resolve_path((int)new_dirfd, (const char *)new_address, paths + VFS_PATH_MAX);
+    int result = linux_resolve_path((int)old_dirfd, old_address, paths);
+    if (result == 0) result = linux_resolve_path((int)new_dirfd, new_address, paths + VFS_PATH_MAX);
     if (result == 0) result = vfs_rename(paths, paths + VFS_PATH_MAX);
     kfree(paths);
     return result;
@@ -538,11 +636,15 @@ static int64_t sys_rename(uint64_t old_path, uint64_t new_path) {
     return sys_renameat2(AT_FDCWD, old_path, AT_FDCWD, new_path, 0);
 }
 
-static int64_t sys_symlinkat(uint64_t target, int64_t dirfd, uint64_t path_address) {
-    if (!user_string_valid(target)) return -EFAULT;
+static int64_t sys_symlinkat(uint64_t target_address, int64_t dirfd, uint64_t path_address) {
+    char *target = kmalloc(VFS_PATH_MAX);
+    if (!target) return -ENOMEM;
     char path[VFS_PATH_MAX];
-    int result = linux_resolve_path((int)dirfd, (const char *)path_address, path);
-    return result < 0 ? result : vfs_symlink((const char *)target, path);
+    int result = linux_copy_path_from_user(target, target_address);
+    if (result == 0) result = linux_resolve_path((int)dirfd, path_address, path);
+    if (result == 0) result = vfs_symlink(target, path);
+    kfree(target);
+    return result;
 }
 
 static int64_t sys_symlink(uint64_t target, uint64_t path) { return sys_symlinkat(target, AT_FDCWD, path); }
@@ -552,8 +654,7 @@ static int64_t sys_symlink(uint64_t target, uint64_t path) { return sys_symlinka
 static int64_t copy_link_text(const char *text, uint64_t buffer, uint64_t size) {
     uint64_t length = string_length(text);
     if (length > size) length = size;
-    if (!user_range_valid(buffer, length)) return -EFAULT;
-    memory_copy((void *)buffer, text, length);
+    if (copy_to_user(buffer, text, length) < 0) return -EFAULT;
     return (int64_t)length;
 }
 
@@ -591,7 +692,7 @@ static int64_t process_self_link(const char *path, uint64_t buffer, uint64_t siz
 static int64_t sys_readlinkat(int64_t dirfd, uint64_t path_address, uint64_t buffer, uint64_t size) {
     if ((int64_t)size <= 0) return -EINVAL;
     char path[VFS_PATH_MAX];
-    int result = linux_resolve_path((int)dirfd, (const char *)path_address, path);
+    int result = linux_resolve_path((int)dirfd, path_address, path);
     if (result < 0) return result;
     if (string_starts_with(path, "/proc/self/")) return process_self_link(path, buffer, size);
     vnode_t *vn;
@@ -628,7 +729,7 @@ static int64_t sys_ftruncate(int64_t fd, int64_t length) {
 
 static int64_t sys_truncate(uint64_t path_address, int64_t length) {
     char path[VFS_PATH_MAX];
-    int result = linux_resolve_path(AT_FDCWD, (const char *)path_address, path);
+    int result = linux_resolve_path(AT_FDCWD, path_address, path);
     if (result < 0) return result;
     vnode_t *vn;
     result = vfs_lookup(path, &vn);

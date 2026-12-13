@@ -45,7 +45,7 @@ page cache (`page_cache.c`) for ext4, FAT, exFAT and NTFS
 | Filesystem | Where | Contents |
 |------------|-------|----------|
 | ramfs (`ramfs.c`) | `/` | In-memory tree. Limine modules show up as read-only `/boot/<name>` files without a copy. Also anonymous files for `memfd_create` and shared anonymous mappings. |
-| devfs (`devfs.c`) | `/dev` | `null`, `zero`, `serial`, `clipboard`, `fb0`, `input/event{0,1}`, `shm`. Drivers add their own nodes: `input/event2+` per HID device ([drivers/input.md](drivers/input.md)), `snd/*` ([drivers/audio.md](drivers/audio.md)), `dri/*`, and block devices (below) |
+| devfs (`devfs.c`) | `/dev` | `null`, `zero`, `random`, `urandom` ([security.md](security.md#random-numbers-sec-5)), `serial`, `clipboard`, `fb0`, `input/event{0,1}`, `shm`. Drivers add their own nodes: `input/event2+` per HID device ([drivers/input.md](drivers/input.md)), `snd/*` ([drivers/audio.md](drivers/audio.md)), `dri/*`, and block devices (below) |
 | procfs (`procfs.c`) | `/proc` | `version`, `meminfo`, `memory_tags` ([memory.md](memory.md)), `self/status`. The Linux personality answers `/proc/self/{exe,cwd,fd/N}` links itself. |
 | sysfs (`sysfs.c`) | `/sys` | Linux device tree subset for device discovery; see [sysfs](#sysfs). |
 | ext2/3/4 (`ext2.c`) | `/mnt/<device>` | ext4 read and write with a journal; ext2/ext3 read-only |
@@ -129,7 +129,9 @@ ELF file or a `#!` script. `make test` steps 6, 9, 10 and 12 use this to run the
   does the same with `VolumeDirty`. A volume that was not cleanly unmounted is reported at mount
   (`[FAT] sdb: volume was not cleanly unmounted, run fsck.fat`); exFAT then mounts read-only.
 - **Corrupt volumes (FS-1):** every superblock or BPB field is range-checked before use; cluster chain and extent tree
-  walks are bounded (a cycle cannot hang the kernel), directory records are checked against their block, and I/O
+  walks are bounded (a cycle cannot hang the kernel), every ext4 extent node is checked like Linux `ext4_ext_check`
+  before use (magic, `max` within the node, entries within `max`, depth at most 5 and as expected, entries sorted,
+  not overlapping and inside the volume; a bad inode root logs `bad extent tree root`), directory records are checked against their block, and I/O
   errors are passed up as `EIO`, never treated as end of data. A rejected volume logs `... rejected`. Corruption found
   while mounted makes the volume read-only with one log line (`... read-only`), like Linux `errors=remount-ro`. An ext4
   volume with a bad primary superblock is mounted read-only from the backup in group 1. Step 12 of `make test` mounts a
@@ -147,7 +149,9 @@ Layouts follow the kernel's "ext4 Data Structures and Algorithms" documentation 
   error flag (`s_state` bit 2) mounts read-only.
 - **Operations:** create (files, directories, fast and block symlinks), write, append, truncate (shrink and grow),
   unlink, rmdir, rename (across directories, over an existing file or empty directory, `..` and link counts fixed),
-  sync. Files that still use indirect block maps can be read and unlinked but not written (`EROFS`).
+  sync. Files that still use indirect block maps can be read and unlinked but not written (`EROFS`). Writes and
+  truncates past the largest file the block size allows (Linux `ext4_max_size`, 16 TiB at 4 KiB) fail with `EFBIG`.
+- **Sector sizes:** 512-byte and 4 KiB-sector (4Kn) disks; the superblock is read in whole sectors.
 - **Checksums (`metadata_csum`, crc32c):** superblock, group descriptors, both bitmaps, inodes, extent blocks, directory
   block tails and the xattr block are written with correct checksums (host `e2fsck -fn` is clean after step 12).
 - **Journal (ordered mode):** every VFS operation is one transaction under the per-volume sleep lock. File data goes to
@@ -155,7 +159,13 @@ Layouts follow the kernel's "ext4 Data Structures and Algorithms" documentation 
   flushed, the commit block is written and flushed, and the blocks are written to their home locations. Committed
   transactions stay in the journal until an operation frees blocks, the journal is nearly full, or sync runs; then the
   journal is marked empty after a flush (emptying replaces revoke records). Each metadata operation costs about two
-  device flushes; group commit from a kernel thread (as Linux does every 5 s) is not done yet.
+  device flushes; group commit from a kernel thread (as Linux does every 5 s) is not done yet. An operation that fails
+  after changing metadata discards its transaction and reloads every inode it touched from disk, so a half-done
+  change never reaches the journal or stays in memory.
+- **Truncate and delete:** blocks are freed from the end of the file in batches that fit one transaction; the inode is
+  on the orphan list (`s_last_orphan`) from the first batch until the last, so a crash in between finishes the
+  truncate or delete at the next mount. Each batch leaves a valid extent tree, so a 40 GiB sparse file is removed
+  in many small transactions.
 - **Replay:** at mount, a journal that needs recovery is replayed with jbd2's scan, revoke and replay passes (64-bit
   and checksum v2/v3 tag layouts; checksums are not verified during replay). A read-only mount reads without replay
   and says so.
@@ -165,8 +175,11 @@ Layouts follow the kernel's "ext4 Data Structures and Algorithms" documentation 
 - **Extents:** new blocks merge with a touching extent; the tree grows from depth 0 to depth 1 (an append starts a new
   leaf, other inserts split the leaf in half), so files written here hold at most 4 leaves (about 1360 extents at
   4 KiB). Deeper trees stay readable and can be truncated. Preallocated extents are zeroed on first write.
-- **Allocation:** first fit from the block after the previous one, else from the start of the inode's group; groups
-  marked uninitialised are skipped; free counts are kept current.
+- **Allocation:** first fit from the block after the previous one, else from the start of the inode's group; free
+  counts are kept current. Groups that `mkfs.ext4` left uninitialised (`BLOCK_UNINIT`, `INODE_UNINIT`) are
+  initialised on first use as Linux `ext4_init_block_bitmap` and `__ext4_new_inode` do: the block bitmap is built from
+  the group's superblock backup, descriptor blocks and its own bitmaps and inode table, the inode bitmap starts empty,
+  the flag is cleared and both bitmap checksums are written. A fresh volume fills to the last block and inode.
 - I/O runs in batches of up to 64 blocks; caller memory is copied through a 128 KiB kernel buffer outside the volume
   lock, so a page fault in user memory cannot deadlock against the bounce-buffer lock. There is no metadata cache.
 - New files get uid and gid 0 and `chmod`/`chown` reach the disk only with the next inode write (FS-2 adds `setattr`).

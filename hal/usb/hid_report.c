@@ -189,7 +189,8 @@ static void slot_map(mapping_state_t *state, hid_field_t *field, int slot, uint3
         if (!claim(state, type, code)) return;
         int32_t minimum = field->logical_minimum, maximum = field->logical_maximum;
         int joystick = type == EV_ABS && is_joystick_like(state->report->application);
-        int32_t fuzz = joystick ? (maximum - minimum) >> 8 : 0, flat = joystick ? (maximum - minimum) >> 4 : 0;
+        int64_t span = (int64_t)maximum - minimum;
+        int32_t fuzz = joystick ? (int32_t)(span >> 8) : 0, flat = joystick ? (int32_t)(span >> 4) : 0;
         if (state->sink) state->sink(state->context, type, code, minimum, maximum, fuzz, flat);
     }
     field->types[slot] = type;
@@ -221,8 +222,11 @@ static void input_item(mapping_state_t *state, const global_state_t *global, loc
     if (!field->is_variable) {
         // Array of buttons: every usage the logical range can select is a key.
         if (field->usage_page != PAGE_BUTTON) return;
-        for (int32_t value = field->logical_minimum; value <= field->logical_maximum; value++) {
-            uint16_t button = (uint16_t)(field->usage_minimum + value - field->logical_minimum);
+        // The device sets the range; buttons past KEY_MAXIMUM cannot become keys, so the loop stops there.
+        int64_t last = field->logical_maximum;
+        if (last - field->logical_minimum > KEY_MAXIMUM) last = (int64_t)field->logical_minimum + KEY_MAXIMUM;
+        for (int64_t value = field->logical_minimum; value <= last; value++) {
+            uint16_t button = (uint16_t)(field->usage_minimum + (value - field->logical_minimum));
             uint16_t code = button_code(report->application, button);
             if (button && claim(state, EV_KEY, code) && state->sink) state->sink(state->context, EV_KEY, code, 0, 1, 0, 0);
         }
@@ -324,10 +328,10 @@ static int32_t field_value(const hid_field_t *field, uint32_t raw) {
 static void hat_direction(const hid_field_t *field, int32_t value, int *x, int *y) {
     static const int8_t x_of[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
     static const int8_t y_of[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
-    int32_t range = field->logical_maximum - field->logical_minimum + 1;
+    int64_t range = (int64_t)field->logical_maximum - field->logical_minimum + 1;
     *x = *y = 0;
     if (value == INT32_MIN || value < field->logical_minimum || value > field->logical_maximum || range <= 0) return;
-    int32_t direction = (value - field->logical_minimum) * 8 / range;
+    int64_t direction = ((int64_t)value - field->logical_minimum) * 8 / range;
     *x = x_of[direction & 7];
     *y = y_of[direction & 7];
 }
@@ -355,13 +359,13 @@ static void array_decode(hid_report_t *report, hid_field_t *field, const uint8_t
     }
     for (int slot = 0; slot < count; slot++) {
         if (field->previous[slot] && !array_contains(current, count, field->previous[slot])) {
-            sink(context, EV_KEY, button_code(report->application, (uint16_t)(field->usage_minimum + field->previous[slot] - field->logical_minimum)), 0);
+            sink(context, EV_KEY, button_code(report->application, (uint16_t)(field->usage_minimum + ((int64_t)field->previous[slot] - field->logical_minimum))), 0);
             *changed = 1;
         }
     }
     for (int slot = 0; slot < count; slot++) {
         if (current[slot] && !array_contains(field->previous, count, current[slot])) {
-            sink(context, EV_KEY, button_code(report->application, (uint16_t)(field->usage_minimum + current[slot] - field->logical_minimum)), 1);
+            sink(context, EV_KEY, button_code(report->application, (uint16_t)(field->usage_minimum + ((int64_t)current[slot] - field->logical_minimum))), 1);
             *changed = 1;
         }
     }
@@ -443,9 +447,18 @@ static void self_test_event(void *context, uint16_t type, uint16_t code, int32_t
     if (type == EV_SYN && code == SYN_REPORT) result->synchronised = 1;
 }
 
+/* Hostile: a button array whose Logical Maximum is 0x7FFFFFFF; the parser must stop at KEY_MAXIMUM instead of looping 2^31 times. */
+static const uint8_t hostile_descriptor[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x2A, 0xFF, 0xFF, 0x15, 0x00,
+    0x27, 0xFF, 0xFF, 0xFF, 0x7F, 0x75, 0x08, 0x95, 0x06, 0x81, 0x00, 0xC0,
+};
+
 int hid_report_self_test(void) {
     static hid_report_t report;
     self_test_result_t result = { 0 };
+    if (hid_report_parse(&report, hostile_descriptor, sizeof(hostile_descriptor), self_test_capability, &result) < 0 ||
+        result.keys > KEY_MAXIMUM + 1) return 0;
+    result = (self_test_result_t){ 0 };
     // X, Y, Z, Rz (the second Z is a duplicate and stays unmapped), the hat as HAT0X/HAT0Y, 12 buttons.
     if (hid_report_parse(&report, joystick_descriptor, sizeof(joystick_descriptor), self_test_capability, &result) != 17) return 0;
     hid_report_decode(&report, joystick_sample_report, sizeof(joystick_sample_report), self_test_event, &result);

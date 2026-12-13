@@ -47,6 +47,12 @@ segment, then set `Run/Stop` and power the ports.
 - **Errors:** a stall or transaction error halts the endpoint. Synchronous callers recover it at once (Reset
   Endpoint + Set TR Dequeue Pointer). Asynchronous users (HID, hubs, Bluetooth) flag it in the callback and call
   `xhci_endpoint_recover()` from their `poll` hook, giving up after 3 attempts.
+- **Timeouts:** command completions are matched to their command TRB, so a late completion is not taken for the
+  next command. A command that times out is aborted (`CRCR.CA`, then wait until the ring stops). A synchronous
+  transfer that times out stops its endpoint (Stop Endpoint, then Set TR Dequeue Pointer past the TRB) before the
+  caller gets its buffer back. If the endpoint cannot be stopped the caller gets `XHCI_TRANSFER_STUCK` and keeps
+  the buffer away from reuse. Freeing a slot completes its pending transfers with "device gone".
+- **Descriptors:** `bMaxPacketSize0` must be 512 on SuperSpeed and a power of two from 8 to 64 otherwise.
 - **Root ports:** USB 3 ports enable themselves after link training. USB 2 ports get a port reset. The speed comes
   from `PORTSC`.
 
@@ -107,6 +113,8 @@ any other.
 Reads and writes use READ(10) and WRITE(10) through the block layer's DMA bounce buffer, at most 0xFFFF sectors per
 command (the block layer splits larger requests). Requests are serialized by the block layer. `block_flush` sends
 SYNCHRONIZE CACHE(10); a device without a write cache may reject it, and that counts as success (no REQUEST SENSE yet).
+A command whose status wrapper reports a residue (less data moved than asked) fails, and a stuck transfer is
+returned to the block layer as `BLOCK_TRANSFER_DEVICE_STUCK`.
 
 **Hot-unplug:** disconnect calls `block_device_unregister()`, which waits for the request in flight, clears the slot
 (later I/O on it fails) and lets the slot be reused, then the driver frees its DMA page and state.

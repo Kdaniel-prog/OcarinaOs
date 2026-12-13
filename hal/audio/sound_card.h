@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "mm/dma.h"
+#include "mm/user_memory.h"
 
 #define SOUND_CARD_MAXIMUM          2
 #define SOUND_CONTROL_MAXIMUM       8
@@ -84,8 +85,6 @@ void sound_bytes_copy(void *destination, const void *source, uint64_t length);
 void sound_bytes_zero(void *destination, uint64_t length);
 void sound_text_copy(uint8_t *destination, const char *source, uint64_t capacity);
 /* Return 0 or -EFAULT. */
-int  sound_copy_from_user(void *destination, uint64_t source, uint64_t length);
-int  sound_copy_to_user(uint64_t destination, const void *source, uint64_t length);
 int  sound_card_count(void);
 sound_card_t *sound_card_at(int index);
 int  sound_pcm_create(sound_card_t *card, int direction, void *directory);

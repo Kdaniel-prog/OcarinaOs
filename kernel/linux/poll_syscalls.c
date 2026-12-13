@@ -13,6 +13,9 @@ extern volatile uint64_t tick_count;
 #define EPOLL_MAX_EVENTS            (1 << 16)
 #define EPOLL_MAX_NESTS             4
 #define EPOLL_CLOEXEC               O_CLOEXEC
+#define POLL_DESCRIPTORS_MAXIMUM    (FD_MAX * 4)   /* stands in for RLIMIT_NOFILE */
+#define POLL_STACK_DESCRIPTORS      16             /* typical poll sets stay on the stack, larger ones use the heap */
+#define SELECT_SET_WORDS            (FD_MAX / BITS_PER_WORD)
 
 static int file_ready_mask(open_file_t *file) {
     return file->operations->poll ? file->operations->poll(file) : (POLLIN | POLLOUT);
@@ -37,15 +40,26 @@ static uint64_t deadline_from_milliseconds(int64_t milliseconds) {
     return linux_deadline_from_timespec(&duration, CLOCK_MONOTONIC, 0);
 }
 
+/* Deadline from an optional user timespec (0 = none); -EFAULT if it cannot be read. */
+static int deadline_from_user_timespec(uint64_t timeout_address, uint64_t *deadline) {
+    *deadline = 0;
+    if (!timeout_address) return 0;
+    struct timespec timeout;
+    if (copy_from_user(&timeout, timeout_address, sizeof(timeout)) < 0) return -EFAULT;
+    *deadline = linux_deadline_from_timespec(&timeout, CLOCK_MONOTONIC, 0);
+    return 0;
+}
+
 /* Applies a temporary signal mask for ppoll/pselect/epoll_pwait; the original is restored after the handler. */
 static int apply_temporary_mask(uint64_t mask_address, uint64_t mask_size) {
     if (!mask_address) return 0;
     if (mask_size != sizeof(uint64_t)) return -EINVAL;
-    if (!user_range_valid(mask_address, sizeof(uint64_t))) return -EFAULT;
+    uint64_t mask;
+    if (get_user(mask, mask_address) < 0) return -EFAULT;
     linux_thread_t *self = linux_current_thread();
     self->saved_blocked_signals = self->blocked_signals;
     self->restore_saved_mask    = 1;
-    self->blocked_signals = *(uint64_t *)mask_address & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+    self->blocked_signals = mask & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
     return 0;
 }
 
@@ -82,10 +96,25 @@ static int64_t do_poll(struct pollfd *descriptors, uint64_t count, uint64_t dead
     }
 }
 
+/* Like Linux do_sys_poll: one copy in, and every revents is written back, even after -EINTR. */
 static int64_t poll_with_deadline(uint64_t descriptors_address, uint64_t count, uint64_t deadline) {
-    if (count > FD_MAX * 4) return -EINVAL;
-    if (count && !user_range_valid(descriptors_address, count * sizeof(struct pollfd))) return -EFAULT;
-    return do_poll((struct pollfd *)descriptors_address, count, deadline);
+    if (count > POLL_DESCRIPTORS_MAXIMUM) return -EINVAL;
+    struct pollfd stack_descriptors[POLL_STACK_DESCRIPTORS];
+    struct pollfd *descriptors = stack_descriptors;
+    if (count > POLL_STACK_DESCRIPTORS) {
+        descriptors = kmalloc(count * sizeof(struct pollfd));
+        if (!descriptors) return -ENOMEM;
+    }
+    int64_t result = copy_from_user(descriptors, descriptors_address, count * sizeof(struct pollfd));
+    if (result == 0) {
+        result = do_poll(descriptors, count, deadline);
+        for (uint64_t index = 0; index < count; index++) {
+            uint64_t revents_address = descriptors_address + index * sizeof(struct pollfd) + offsetof(struct pollfd, revents);
+            if (put_user(descriptors[index].revents, revents_address) < 0) { result = -EFAULT; break; }
+        }
+    }
+    if (descriptors != stack_descriptors) kfree(descriptors);
+    return result;
 }
 
 static int64_t sys_poll(uint64_t descriptors, uint64_t count, int64_t timeout) {
@@ -94,12 +123,10 @@ static int64_t sys_poll(uint64_t descriptors, uint64_t count, int64_t timeout) {
 }
 
 static int64_t sys_ppoll(uint64_t descriptors, uint64_t count, uint64_t timeout_address, uint64_t mask, uint64_t mask_size) {
-    uint64_t deadline = 0;
-    if (timeout_address) {
-        if (!user_range_valid(timeout_address, sizeof(struct timespec))) return -EFAULT;
-        deadline = linux_deadline_from_timespec((const struct timespec *)timeout_address, CLOCK_MONOTONIC, 0);
-    }
-    int result = apply_temporary_mask(mask, mask_size);
+    uint64_t deadline;
+    int result = deadline_from_user_timespec(timeout_address, &deadline);
+    if (result < 0) return result;
+    result = apply_temporary_mask(mask, mask_size);
     if (result < 0) return result;
     int64_t ready = poll_with_deadline(descriptors, count, deadline);
     finish_temporary_mask(ready);
@@ -111,14 +138,18 @@ static int64_t sys_ppoll(uint64_t descriptors, uint64_t count, uint64_t timeout_
 static int bit_test(const uint64_t *set, int index) { return set && (set[index / BITS_PER_WORD] >> (index % BITS_PER_WORD)) & 1; }
 static void bit_set(uint64_t *set, int index)       { set[index / BITS_PER_WORD] |= 1ULL << (index % BITS_PER_WORD); }
 
-static int64_t do_select(int count, uint64_t read_address, uint64_t write_address, uint64_t except_address,
-                         uint64_t deadline) {
-    if (count < 0 || count > FD_SETSIZE) return -EINVAL;
+/* Linux core_sys_select: count is clamped to the descriptor table size, each set is copied in and out once. */
+static int64_t do_select(int count, const uint64_t set_addresses[3], uint64_t deadline) {
+    if (count < 0) return -EINVAL;
+    if (count > FD_MAX) count = FD_MAX;
     uint64_t set_bytes = (uint64_t)((count + BITS_PER_WORD - 1) / BITS_PER_WORD) * sizeof(uint64_t);
-    uint64_t *sets[3] = { (uint64_t *)read_address, (uint64_t *)write_address, (uint64_t *)except_address };
+    uint64_t set_storage[3][SELECT_SET_WORDS];
+    uint64_t *sets[3];
     static const int events[3] = { SELECT_READ_EVENTS, SELECT_WRITE_EVENTS, SELECT_EXCEPT_EVENTS };
-    for (int kind = 0; kind < 3; kind++)
-        if (sets[kind] && set_bytes && !user_range_valid((uint64_t)sets[kind], set_bytes)) return -EFAULT;
+    for (int kind = 0; kind < 3; kind++) {
+        sets[kind] = set_addresses[kind] ? set_storage[kind] : NULL;
+        if (sets[kind] && copy_from_user(sets[kind], set_addresses[kind], set_bytes) < 0) return -EFAULT;
+    }
 
     struct pollfd *descriptors = kmalloc((uint64_t)(count ? count : 1) * sizeof(struct pollfd));
     if (!descriptors) return -ENOMEM;
@@ -142,6 +173,8 @@ static int64_t do_select(int count, uint64_t read_address, uint64_t write_addres
                 result++;
             }
         }
+        for (int kind = 0; kind < 3; kind++)
+            if (sets[kind] && copy_to_user(set_addresses[kind], sets[kind], set_bytes) < 0) result = -EFAULT;
     }
     kfree(descriptors);
     return result;
@@ -151,31 +184,29 @@ static int64_t sys_select(int64_t count, uint64_t read_set, uint64_t write_set, 
                           uint64_t timeout_address) {
     uint64_t deadline = 0;
     if (timeout_address) {
-        if (!user_range_valid(timeout_address, sizeof(struct timeval))) return -EFAULT;
-        const struct timeval *timeout = (const struct timeval *)timeout_address;
-        struct timespec duration = { .tv_sec = timeout->tv_sec, .tv_nsec = timeout->tv_usec * 1000 };
+        struct timeval timeout;
+        if (copy_from_user(&timeout, timeout_address, sizeof(timeout)) < 0) return -EFAULT;
+        struct timespec duration = { .tv_sec = timeout.tv_sec, .tv_nsec = timeout.tv_usec * 1000 };
         deadline = linux_deadline_from_timespec(&duration, CLOCK_MONOTONIC, 0);
     }
-    return do_select((int)count, read_set, write_set, except_set, deadline);
+    const uint64_t set_addresses[3] = { read_set, write_set, except_set };
+    return do_select((int)count, set_addresses, deadline);
 }
 
+/* Linux reads the sixth argument { const sigset_t *mask; size_t size; } first, then the timeout, then the mask. */
 static int64_t sys_pselect6(int64_t count, uint64_t read_set, uint64_t write_set, uint64_t except_set,
                             uint64_t timeout_address, uint64_t mask_argument) {
-    uint64_t deadline = 0;
-    if (timeout_address) {
-        if (!user_range_valid(timeout_address, sizeof(struct timespec))) return -EFAULT;
-        deadline = linux_deadline_from_timespec((const struct timespec *)timeout_address, CLOCK_MONOTONIC, 0);
-    }
-    /* The sixth argument points at { const sigset_t *mask; size_t size; }. */
-    if (mask_argument) {
-        if (!user_range_valid(mask_argument, 2 * sizeof(uint64_t))) return -EFAULT;
-        const uint64_t *pair = (const uint64_t *)mask_argument;
-        int result = apply_temporary_mask(pair[0], pair[1]);
-        if (result < 0) return result;
-    }
-    int64_t result = do_select((int)count, read_set, write_set, except_set, deadline);
-    finish_temporary_mask(result);
-    return result;
+    uint64_t mask_pair[2] = { 0, 0 };
+    if (mask_argument && copy_from_user(mask_pair, mask_argument, sizeof(mask_pair)) < 0) return -EFAULT;
+    uint64_t deadline;
+    int result = deadline_from_user_timespec(timeout_address, &deadline);
+    if (result < 0) return result;
+    result = apply_temporary_mask(mask_pair[0], mask_pair[1]);
+    if (result < 0) return result;
+    const uint64_t set_addresses[3] = { read_set, write_set, except_set };
+    int64_t ready = do_select((int)count, set_addresses, deadline);
+    finish_temporary_mask(ready);
+    return ready;
 }
 
 /* ── epoll ───────────────────────────────────────────────────────────── */
@@ -305,14 +336,12 @@ static int interest_add(epoll_instance_t *instance, int fd, open_file_t *target,
     return 0;
 }
 
-static int64_t epoll_control(epoll_instance_t *instance, uint64_t operation, int fd, uint64_t event_address) {
+static int64_t epoll_control(epoll_instance_t *instance, uint64_t operation, int fd, const struct epoll_event *event) {
     open_file_t *target = fd_get(linux_current_process()->files, fd);
     if (!target) return -EBADF;
     if (target->private_data == instance) return -EINVAL;
     epoll_interest_t **link = &instance->interests;
     while (*link && ((*link)->fd != fd || (*link)->file != target)) link = &(*link)->next;
-    if (operation != EPOLL_CTL_DEL && !user_range_valid(event_address, sizeof(struct epoll_event))) return -EFAULT;
-    const struct epoll_event *event = (const struct epoll_event *)event_address;
     switch (operation) {
     case EPOLL_CTL_ADD:
         return *link ? -EEXIST : interest_add(instance, fd, target, event);
@@ -337,27 +366,38 @@ static int64_t epoll_control(epoll_instance_t *instance, uint64_t operation, int
 }
 
 static int64_t sys_epoll_ctl(int64_t epoll_fd, uint64_t operation, int64_t fd, uint64_t event_address) {
+    struct epoll_event event = { 0 };
+    if (operation != EPOLL_CTL_DEL && copy_from_user(&event, event_address, sizeof(event)) < 0) return -EFAULT;
     int64_t error = 0;
     open_file_t *file = epoll_file_from_fd(epoll_fd, &error);
     if (!file) return error;
-    int64_t result = epoll_control(file->private_data, operation, (int)fd, event_address);
+    int64_t result = epoll_control(file->private_data, operation, (int)fd, &event);
     open_file_release(file);
     return result;
 }
 
-static int64_t epoll_collect(epoll_instance_t *instance, struct epoll_event *events, int64_t maximum, uint64_t deadline) {
+typedef struct epoll_wait_request {
+    uint64_t events_address;
+    int64_t  maximum;
+    uint64_t deadline;
+} epoll_wait_request_t;
+
+/* Like Linux, an event that cannot be copied out stays pending; earlier events are still reported. */
+static int64_t epoll_collect(epoll_instance_t *instance, const epoll_wait_request_t *request) {
     for (;;) {
         int64_t ready = 0;
-        uint64_t wake_tick = deadline;
-        for (epoll_interest_t *interest = instance->interests; interest && ready < maximum; interest = interest->next) {
-            uint32_t reported = interest_events(interest, 1);
+        uint64_t wake_tick = request->deadline;
+        for (epoll_interest_t *interest = instance->interests; interest && ready < request->maximum; interest = interest->next) {
+            uint32_t reported = interest_events(interest, 0);
             if (!reported) { wake_tick = earliest_tick(wake_tick, file_next_event(interest->file)); continue; }
-            events[ready].events = reported;
-            events[ready].data   = interest->data;
+            struct epoll_event event = { .events = reported, .data = interest->data };
+            if (copy_to_user(request->events_address + (uint64_t)ready * sizeof(event), &event, sizeof(event)) < 0)
+                return ready ? ready : -EFAULT;
+            interest_events(interest, 1);
             ready++;
         }
         if (ready) return ready;
-        if (deadline && tick_count >= deadline) return 0;
+        if (request->deadline && tick_count >= request->deadline) return 0;
         if (linux_io_wait(wake_tick) == WAIT_INTERRUPTED) return -EINTR;
     }
 }
@@ -368,7 +408,7 @@ static int64_t epoll_wait_until(int64_t epoll_fd, uint64_t events_address, int64
     int64_t error = 0;
     open_file_t *file = epoll_file_from_fd(epoll_fd, &error);
     if (!file) return error;
-    int64_t ready = epoll_collect(file->private_data, (struct epoll_event *)events_address, maximum, deadline);
+    int64_t ready = epoll_collect(file->private_data, &(epoll_wait_request_t){ events_address, maximum, deadline });
     open_file_release(file);
     return ready;
 }
@@ -393,12 +433,10 @@ static int64_t sys_epoll_pwait(int64_t epoll_fd, uint64_t events, int64_t maximu
 
 static int64_t sys_epoll_pwait2(int64_t epoll_fd, uint64_t events, int64_t maximum, uint64_t timeout_address,
                                 uint64_t mask, uint64_t mask_size) {
-    uint64_t deadline = 0;
-    if (timeout_address) {
-        if (!user_range_valid(timeout_address, sizeof(struct timespec))) return -EFAULT;
-        deadline = linux_deadline_from_timespec((const struct timespec *)timeout_address, CLOCK_MONOTONIC, 0);
-    }
-    int result = apply_temporary_mask(mask, mask_size);
+    uint64_t deadline;
+    int result = deadline_from_user_timespec(timeout_address, &deadline);
+    if (result < 0) return result;
+    result = apply_temporary_mask(mask, mask_size);
     if (result < 0) return result;
     int64_t ready = epoll_wait_until(epoll_fd, events, maximum, deadline);
     finish_temporary_mask(ready);

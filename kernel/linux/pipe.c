@@ -66,9 +66,7 @@ static int64_t pipe_write(open_file_t *file, const void *buffer, uint64_t count)
 static int64_t pipe_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
     pipe_t *pipe = file->private_data;
     if (request != FIONREAD) return -ENOTTY;
-    if (!user_range_valid(argument, sizeof(int32_t))) return -EFAULT;
-    *(int32_t *)argument = (int32_t)pipe->count;
-    return 0;
+    return put_user((int32_t)pipe->count, argument);
 }
 
 static void pipe_free_if_unused(pipe_t *pipe) {

@@ -6,7 +6,6 @@
 #include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/core/kernel_services.h"
 #include "../../kernel/linux/linux_uapi.h"
-#include "../../kernel/linux/task.h"
 #include <stddef.h>
 
 static sound_card_t *cards[SOUND_CARD_MAXIMUM];
@@ -28,18 +27,6 @@ void sound_text_copy(uint8_t *destination, const char *source, uint64_t capacity
     uint64_t length = 0;
     while (source[length] && length + 1 < capacity) { destination[length] = (uint8_t)source[length]; length++; }
     destination[length] = 0;
-}
-
-int sound_copy_from_user(void *destination, uint64_t source, uint64_t length) {
-    if (!user_range_valid(source, length)) return -EFAULT;
-    sound_bytes_copy(destination, (const void *)source, length);
-    return 0;
-}
-
-int sound_copy_to_user(uint64_t destination, const void *source, uint64_t length) {
-    if (!user_range_valid(destination, length)) return -EFAULT;
-    sound_bytes_copy((void *)destination, source, length);
-    return 0;
 }
 
 int sound_card_count(void) { return registered_cards; }
