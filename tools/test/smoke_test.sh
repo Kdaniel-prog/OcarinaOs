@@ -82,6 +82,7 @@ abi_checks=(
     "OCARINA-ABI-TIME-OK|Linux ABI: clock_gettime, nanosleep"
     "OCARINA-ABI-LOCKS-OK|Linux ABI: flock, POSIX and OFD locks"
     "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
+    "OCARINA-ABI-HARDENING-OK|Linux ABI: hostile registers, TLS, clone flags, mmap at 0, bad ELF entry"
     "[CPU] SMEP SMAP UMIP on|CPU: SMEP, SMAP and UMIP enabled"
     "OCARINA-EXT4-SYMLINK-OK|ext4: read through a symlink"
     "OCARINA-FAT32-READ-OK|FAT32: read a long-name file"

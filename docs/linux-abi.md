@@ -29,7 +29,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 ## Syscall coverage
 | Area | Syscalls | Status |
 |------|----------|--------|
-| Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT), clone3, set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
+| Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT; SYSVSEM, PTRACE, UNTRACED, DETACHED and IO are accepted; namespace, pidfd and cgroup flags fail with `EINVAL`), clone3, set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
 | Futex | futex: WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, with and without FUTEX_PRIVATE_FLAG | done; no PI futexes |
 | Processes | fork, vfork, execve, execveat, wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME), getrusage | done |
 | Scheduling | sched_yield, sched_setaffinity, sched_getaffinity (real 64-CPU masks), getcpu, getpriority, setpriority (nice per thread, EEVDF weights) | done; no SCHED_FIFO/SCHED_RR |
@@ -45,6 +45,11 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | OcarinaOs | 400 `shm_create` | private extension for the compositor's shared buffers |
 
 Unknown syscall numbers return `-ENOSYS`.
+
+**User memory and hostile input.** Syscalls touch user memory only through `copy_from_user`, `copy_to_user` and
+friends, which return `-EFAULT` for bad pointers, and every return to user mode checks the register state. The
+address-space limit is `USER_SPACE_END = 0x7FFFFFFFF000` and `MAP_FIXED` below 64 KiB fails with `EPERM`. See
+[security.md](security.md).
 
 ## Threads and processes
 `clone` with `CLONE_VM` shares the address space. Without it, the child gets a copy (`address_space_clone`): private
@@ -130,5 +135,4 @@ Code: `kernel/linux/file_lock.c`. `fcntl` record locks (`F_GETLK`/`F_SETLK`/`F_S
 - No FIFOs (`mknod`, `mkfifo`), no `statfs`, no `inotify`, no `signalfd`, no ptrace, no namespaces.
 - `getrandom` uses xorshift seeded from the TSC. It is not cryptographic.
 - Threads run on all CPUs, but kernel code runs under one kernel lock, so syscalls are serialized
-  ([scheduler.md](scheduler.md)). User structures are read in place, sometimes twice (SEC-2); another thread on another
-  CPU can change them in between.
+  ([scheduler.md](scheduler.md)).

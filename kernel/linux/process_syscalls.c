@@ -8,6 +8,9 @@
 
 #define CLONE_ARGUMENTS_SIZE_VERSION_0 64
 #define CLONE_ARGUMENTS_SIZE_MAXIMUM   4096   /* PAGE_SIZE: larger sizes fail with E2BIG */
+#define CLONE_SUPPORTED_FLAGS (CSIGNAL | CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_PTRACE | CLONE_VFORK | \
+                               CLONE_PARENT | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | \
+                               CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_UNTRACED | CLONE_CHILD_SETTID | CLONE_IO)
 #define RUSAGE_SELF     0
 #define RUSAGE_CHILDREN (-1)
 #define RUSAGE_THREAD   1
@@ -43,6 +46,8 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
 }
 
 static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
+    if (flags & ~CLONE_SUPPORTED_FLAGS) return -EINVAL;   /* namespaces, pidfd, cgroups: a Linux built without them */
+    if ((flags & CLONE_SETTLS) && tls >= USER_SPACE_END) return -EPERM;
     if ((flags & CLONE_THREAD) && (!(flags & CLONE_SIGHAND) || !(flags & CLONE_VM))) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
     linux_reap_exited_tasks();
@@ -110,6 +115,7 @@ static int64_t sys_clone3(uint64_t arguments_address, uint64_t size) {
         if (tail < 0) return tail;
     }
     if ((arguments.exit_signal & ~(uint64_t)CSIGNAL) || arguments.exit_signal > LINUX_SIGNAL_COUNT) return -EINVAL;
+    if (arguments.flags & (CLONE_DETACHED | CSIGNAL)) return -EINVAL;   /* clone3 takes the signal in exit_signal */
     uint64_t stack = arguments.stack ? arguments.stack + arguments.stack_size : 0;
     return do_clone(arguments.flags | arguments.exit_signal, stack,
                     arguments.parent_tid, arguments.child_tid, arguments.tls);

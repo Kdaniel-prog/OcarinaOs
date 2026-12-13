@@ -115,10 +115,11 @@ void signal_send_process(linux_process_t *process, int signal, const signal_info
     }
 }
 
+/* Like Linux force_sig_info: a blocked or ignored signal is unblocked and gets the default action. */
 void signal_force(linux_thread_t *thread, int signal, const signal_information_t *information) {
-    thread->blocked_signals &= ~SIGNAL_BIT(signal);
     struct kernel_sigaction *action = action_of(thread->process, signal);
-    if (action->sa_handler == SIG_IGN) action->sa_handler = SIG_DFL;
+    if (action->sa_handler == SIG_IGN || (thread->blocked_signals & SIGNAL_BIT(signal))) action->sa_handler = SIG_DFL;
+    thread->blocked_signals &= ~SIGNAL_BIT(signal);
     signal_send_thread(thread, signal, information);
 }
 
@@ -224,10 +225,12 @@ static void report_fatal_signal(linux_process_t *process, int signal) {
     serial_puts("\n");
 }
 
-/* Runs on every return to user mode: group exit, signal handlers, syscall restart. */
-void linux_return_to_user(trap_frame_t *frame) {
-    linux_thread_t *thread = linux_current_thread();
-    if (!thread) return;
+/* IRETQ to a non-canonical RIP faults in ring 0 after SWAPGS, so such a state becomes SIGSEGV instead (SEC-1). */
+static int user_register_state_valid(const trap_frame_t *frame) {
+    return frame->rip < USER_SPACE_END && frame->cs == (GDT_USER_CS | 3) && frame->ss == (GDT_USER_SS | 3);
+}
+
+static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame) {
     linux_process_t *process = thread->process;
     int from_syscall = (frame->rax == (uint64_t)-ERESTARTSYS) && frame->error_code == 0;
     for (;;) {
@@ -265,6 +268,18 @@ void linux_return_to_user(trap_frame_t *frame) {
     if (thread->restore_saved_mask) {
         thread->blocked_signals = thread->saved_blocked_signals;
         thread->restore_saved_mask = 0;
+    }
+}
+
+/* Runs on every return to user mode: group exit, signal handlers, syscall restart, register state check. */
+void linux_return_to_user(trap_frame_t *frame) {
+    linux_thread_t *thread = linux_current_thread();
+    if (!thread) return;
+    for (;;) {
+        deliver_signals(thread, frame);
+        if (user_register_state_valid(frame)) return;
+        signal_information_t information = { .code = SI_KERNEL };
+        signal_force(thread, SIGSEGV, &information);
     }
 }
 

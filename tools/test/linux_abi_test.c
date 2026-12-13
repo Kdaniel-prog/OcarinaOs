@@ -1,8 +1,11 @@
 /* Linux ABI smoke test (glibc -static, run inside OcarinaOs by make test step 6); see docs/linux-abi.md. */
 #define _GNU_SOURCE
+#include <asm/prctl.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/sched.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -20,6 +23,7 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #define THREAD_COUNT       4
@@ -42,6 +46,7 @@
 #define NON_CANONICAL_ADDRESS    0x0000800000000000UL
 #define LAST_CANONICAL_PAGE      0x00007FFFFFFFF000UL
 #define BAD_POINTER_DETAIL_LENGTH 96
+#define MMAP_MINIMUM_ADDRESS     0x10000UL
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -524,18 +529,18 @@ static void *map_page(int protection) {
 }
 
 /* execve with an unreadable argv string must fail in the caller, which then exits normally. */
-static int execve_bad_argument_returns(void *unmapped) {
+static int execve_bad_argument_returns(const char *self, void *unmapped) {
     pid_t child = fork();
     if (child == 0) {
-        char *arguments[] = { "/proc/self/exe", unmapped, NULL };
-        long result = syscall(SYS_execve, "/proc/self/exe", arguments, environ);
+        char *arguments[] = { (char *)self, unmapped, NULL };
+        long result = syscall(SYS_execve, self, arguments, environ);
         _exit(result == -1 && errno == EFAULT ? 0 : 1);
     }
     int status = 0;
     return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-static int bad_pointer_checks(char *unmapped, char *read_only, char *no_access, int file, int pipe_ends[2],
+static int bad_pointer_checks(const char *self, char *unmapped, char *read_only, char *no_access, int file, int pipe_ends[2],
                               int sockets[2]) {
     char *const targets[] = { unmapped, read_only, no_access, (char *)KERNEL_ADDRESS, (char *)NON_CANONICAL_ADDRESS,
                               (char *)LAST_CANONICAL_PAGE };
@@ -558,7 +563,7 @@ static int bad_pointer_checks(char *unmapped, char *read_only, char *no_access, 
         snprintf(bad_pointer_detail, sizeof(bad_pointer_detail), "write from a read-only page failed");
         return 0;
     }
-    if (!execve_bad_argument_returns(unmapped)) {
+    if (!execve_bad_argument_returns(self, unmapped)) {
         snprintf(bad_pointer_detail, sizeof(bad_pointer_detail), "execve with a bad argv string did not return EFAULT");
         return 0;
     }
@@ -569,18 +574,127 @@ static void test_bad_pointers(void) {
     char *unmapped = map_page(PROT_READ | PROT_WRITE);
     char *read_only = map_page(PROT_READ);
     char *no_access = map_page(PROT_NONE);
-    int file = open("/proc/self/exe", O_RDONLY);
+    char self[PATH_MAX] = {0};
+    int file = open("/tmp/user-memory-test", O_RDWR | O_CREAT | O_TRUNC, 0644);
     int pipe_ends[2] = { -1, -1 }, sockets[2] = { -1, -1 };
-    int ready = unmapped && read_only && no_access && file >= 0 && pipe(pipe_ends) == 0 &&
-                socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0 && munmap(unmapped, PAGE_SIZE) == 0;
-    if (!ready) snprintf(bad_pointer_detail, sizeof(bad_pointer_detail), "setup failed");
-    int passed = ready && bad_pointer_checks(unmapped, read_only, no_access, file, pipe_ends, sockets);
+    const char *failure = !unmapped || !read_only || !no_access ? "mmap"
+                        : readlink("/proc/self/exe", self, sizeof(self) - 1) <= 0 ? "readlink /proc/self/exe"
+                        : file < 0 || write(file, self, sizeof(self)) != sizeof(self) || lseek(file, 0, SEEK_SET) != 0 ? "test file"
+                        : pipe(pipe_ends) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0 ? "pipe or socketpair"
+                        : munmap(unmapped, PAGE_SIZE) != 0 ? "munmap" : NULL;
+    if (failure) snprintf(bad_pointer_detail, sizeof(bad_pointer_detail), "setup: %s", failure);
+    int passed = !failure && bad_pointer_checks(self, unmapped, read_only, no_access, file, pipe_ends, sockets);
     int descriptors[] = { file, pipe_ends[0], pipe_ends[1], sockets[0], sockets[1] };
     for (unsigned index = 0; index < sizeof(descriptors) / sizeof(descriptors[0]); index++)
         if (descriptors[index] >= 0) close(descriptors[index]);
     if (read_only) munmap(read_only, PAGE_SIZE);
     if (no_access) munmap(no_access, PAGE_SIZE);
+    unlink("/tmp/user-memory-test");
     report("USER-MEMORY", passed, bad_pointer_detail);
+}
+
+/* ── Hostile register state and arguments: SIGSEGV or Linux's errno, never a kernel halt (SEC-1) ── */
+
+static char hardening_detail[BAD_POINTER_DETAIL_LENGTH];
+
+static int hardening_failed(const char *what) {
+    snprintf(hardening_detail, sizeof(hardening_detail), "%s", what);
+    return 0;
+}
+
+/* Runs attack in a forked child; the child must die from SIGSEGV. */
+static int child_gets_sigsegv(void (*attack)(void)) {
+    pid_t child = fork();
+    if (child == 0) { attack(); _exit(0); }
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV;
+}
+
+static void attack_sigreturn(void) {
+    static ucontext_t context;
+    static char stack[PAGE_SIZE];
+    context.uc_mcontext.gregs[REG_RIP] = (greg_t)NON_CANONICAL_ADDRESS;
+    context.uc_mcontext.gregs[REG_RSP] = (greg_t)(stack + sizeof(stack));
+    __asm__ volatile ("mov %0, %%rsp\n\tmov %1, %%eax\n\tsyscall" :: "r"(&context), "i"(SYS_rt_sigreturn) : "memory");
+}
+
+static void attack_signal_handler(void) {
+    struct sigaction action = { .sa_handler = (void (*)(int))NON_CANONICAL_ADDRESS };
+    sigaction(SIGUSR2, &action, NULL);
+    raise(SIGUSR2);
+}
+
+static void attack_read_descriptor_table(void) {
+    struct __attribute__((packed)) { unsigned short limit; unsigned long base; } table;
+    __asm__ volatile ("sidt %0" : "=m"(table));
+}
+
+/* syscall() result that may be a child of a successful clone: that child leaves at once. */
+static long clone_result(long result) {
+    if (result == 0) syscall(SYS_exit, 0);
+    if (result > 0) waitpid((pid_t)result, NULL, __WALL);
+    return result;
+}
+
+static int expect_errno(long result, int expected) { return result == -1 && errno == expected; }
+
+/* Minimal static ELF whose entry point is not a user address; Linux fails the exec with EINVAL (BAD_ADDR). */
+static int exec_bad_entry_rejected(void) {
+    static const char path[] = "/tmp/bad-entry";
+    struct { Elf64_Ehdr header; Elf64_Phdr segment; } image = {
+        .header = { .e_ident = { ELFMAG0, ELFMAG1, ELFMAG2, ELFMAG3, ELFCLASS64, ELFDATA2LSB, EV_CURRENT },
+                    .e_type = ET_EXEC, .e_machine = EM_X86_64, .e_version = EV_CURRENT,
+                    .e_entry = NON_CANONICAL_ADDRESS, .e_phoff = sizeof(Elf64_Ehdr), .e_ehsize = sizeof(Elf64_Ehdr),
+                    .e_phentsize = sizeof(Elf64_Phdr), .e_phnum = 1 },
+        .segment = { .p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_vaddr = 0x400000, .p_filesz = sizeof(image),
+                     .p_memsz = PAGE_SIZE, .p_align = PAGE_SIZE },
+    };
+    int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    int written = file >= 0 && write(file, &image, sizeof(image)) == sizeof(image);
+    if (file >= 0) close(file);
+    pid_t child = written ? fork() : -1;
+    if (child == 0) {
+        char *const arguments[] = { (char *)path, NULL };
+        execve(path, arguments, environ);
+        _exit(errno == EINVAL ? 0 : 1);
+    }
+    int status = 0;
+    int rejected = child > 0 && waitpid(child, &status, 0) == child &&
+                   ((WIFEXITED(status) && WEXITSTATUS(status) == 0) || (WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV));
+    unlink(path);
+    return rejected;
+}
+
+static int hardening_checks(void) {
+    if (!child_gets_sigsegv(attack_sigreturn)) return hardening_failed("rt_sigreturn to a non-canonical RIP");
+    if (!child_gets_sigsegv(attack_signal_handler)) return hardening_failed("non-canonical signal handler");
+    if (!child_gets_sigsegv(attack_read_descriptor_table)) return hardening_failed("sidt in user mode (UMIP)");
+    if (!expect_errno(clone_result(syscall(SYS_clone, CLONE_SETTLS | SIGCHLD, 0, 0, 0, NON_CANONICAL_ADDRESS)), EPERM))
+        return hardening_failed("clone CLONE_SETTLS with a non-canonical TLS");
+    if (!expect_errno(syscall(SYS_arch_prctl, ARCH_SET_FS, NON_CANONICAL_ADDRESS), EPERM))
+        return hardening_failed("arch_prctl ARCH_SET_FS non-canonical");
+    if (!expect_errno(clone_result(syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0)), EINVAL))
+        return hardening_failed("clone CLONE_NEWUSER");
+    struct clone_args namespace_arguments = { .flags = CLONE_NEWNS, .exit_signal = SIGCHLD };
+    if (!expect_errno(clone_result(syscall(SYS_clone3, &namespace_arguments, sizeof(namespace_arguments))), EINVAL))
+        return hardening_failed("clone3 CLONE_NEWNS");
+    struct clone_args signal_in_flags = { .flags = SIGCHLD };
+    if (!expect_errno(clone_result(syscall(SYS_clone3, &signal_in_flags, sizeof(signal_in_flags))), EINVAL))
+        return hardening_failed("clone3 with a signal in flags");
+    int anonymous = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    if (mmap(NULL, PAGE_SIZE, PROT_READ, anonymous, -1, 0) != MAP_FAILED || errno != EPERM)
+        return hardening_failed("MAP_FIXED at address 0");
+    if (mmap((void *)LAST_CANONICAL_PAGE, PAGE_SIZE, PROT_READ, anonymous, -1, 0) != MAP_FAILED || errno != ENOMEM)
+        return hardening_failed("MAP_FIXED on the last canonical page");
+    void *lowest = mmap((void *)MMAP_MINIMUM_ADDRESS, PAGE_SIZE, PROT_READ, anonymous | MAP_FIXED_NOREPLACE, -1, 0);
+    if (lowest != (void *)MMAP_MINIMUM_ADDRESS) return hardening_failed("MAP_FIXED at mmap_min_addr");
+    munmap(lowest, PAGE_SIZE);
+    if (!exec_bad_entry_rejected()) return hardening_failed("execve of an ELF with a non-canonical entry");
+    return 1;
+}
+
+static void test_hardening(void) {
+    report("HARDENING", hardening_checks(), hardening_detail);
 }
 
 int main(int argc, char **argv) {
@@ -594,5 +708,6 @@ int main(int argc, char **argv) {
     test_time();
     test_locks();
     test_bad_pointers();
+    test_hardening();
     return 0;
 }

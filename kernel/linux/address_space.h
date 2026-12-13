@@ -10,6 +10,7 @@
 #define USER_STACK_SIZE     (8ULL * 1024 * 1024)
 #define USER_MMAP_TOP       0x00007F0000000000ULL
 #define USER_MMAP_BOTTOM    0x0000000010000000ULL
+#define USER_MMAP_MINIMUM_ADDRESS 0x10000ULL   /* Linux vm.mmap_min_addr default: page 0 stays unmapped */
 
 typedef enum {
     REGION_ANONYMOUS,      /* zero-filled private memory */

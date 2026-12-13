@@ -144,7 +144,7 @@ static int load_image(exec_request_t *request, address_space_t *space, elf_image
             *entry = interpreter_image.entry;
             *interpreter_base = interpreter_image.load_base;
         }
-        return 0;
+        return *entry < USER_SPACE_END ? 0 : -EINVAL;   /* Linux BAD_ADDR(elf_entry) */
     }
 }
 

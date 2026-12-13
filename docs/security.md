@@ -54,6 +54,22 @@ stays O(log n) as helpers are added.
 - `execve` copies argv and envp into one kernel buffer before the old image is torn down, so a bad pointer returns
   `-EFAULT` to the caller instead of killing it.
 
+## Register state and address limits (SEC-1)
+User input must never make the kernel fault. The cases and what Linux does, which the kernel copies:
+
+| Input | Result |
+|-------|--------|
+| A return to user mode with RIP at or above `USER_SPACE_END` (`rt_sigreturn`, a signal handler address), or wrong CS/SS | `linux_return_to_user` checks `user_register_state_valid()` last and forces SIGSEGV instead of running `iretq`, which would fault in ring 0 after `swapgs`. Linux reaches the same SIGSEGV through its bad-IRET fixup |
+| `CLONE_SETTLS` or `arch_prctl(ARCH_SET_FS)` with a TLS base at or above `USER_SPACE_END` | `-EPERM` (Linux `do_arch_prctl_64`), so `wrmsr` never sees a non-canonical value |
+| ELF entry point (the interpreter's when there is one) at or above `USER_SPACE_END` | `-EINVAL` (Linux `BAD_ADDR`). Linux reports it after the point of no return and the process dies with SIGSEGV; OcarinaOs checks before the old image is dropped, so `execve` returns the error |
+| `MAP_FIXED` below `USER_MMAP_MINIMUM_ADDRESS` (64 KiB, Linux `vm.mmap_min_addr`) | `-EPERM`; a hint below it is ignored. Page 0 stays unmapped, so a kernel NULL dereference can never reach user data. Linux lets `CAP_SYS_RAWIO` map lower; there are no capabilities yet (SEC-8) |
+| `MAP_FIXED` reaching past `USER_SPACE_END` | `-ENOMEM` |
+| `clone` flags OcarinaOs does not implement (namespaces, `CLONE_PIDFD`, `CLONE_NEWTIME`, `CLONE_CLEAR_SIGHAND`, `CLONE_INTO_CGROUP`) | `-EINVAL`, what a Linux kernel built without those features returns. `clone3` also rejects a signal or `CLONE_DETACHED` in `flags` |
+
+`signal_force` follows Linux `force_sig_info`: a forced signal that is blocked or ignored gets the default action, so
+a SIGSEGV raised while the SIGSEGV handler runs, or a handler address that is itself bad, ends the process instead of
+looping. The NT and Mach personalities return to user mode without this check yet (SEC-4).
+
 ## CPU protection bits
 `cpu_enable_features` (`hal/cpu/cpu.c`) sets, on every CPU, whatever CPUID leaf 7 reports:
 - **SMEP** (CR4 bit 20): the kernel faults instead of executing a user page.
@@ -73,6 +89,11 @@ The bootstrap CPU prints what it enabled, for example `[CPU] SMEP SMAP UMIP on`,
   `clock_gettime`, `write`, `sendmsg` (bad header and bad payload) and `execve` (bad path, and a bad argv string in a
   forked child that must survive) with unmapped, read-only, `PROT_NONE`, kernel, non-canonical and last-canonical-page
   pointers all return `EFAULT`; a write from a read-only page still works.
+- `OCARINA-ABI-HARDENING-OK` (step 6): forked children `rt_sigreturn` to a non-canonical RIP, install a
+  non-canonical signal handler and run `sidt` (UMIP); each must die from SIGSEGV. The parent checks `EPERM` for a
+  non-canonical TLS in `clone` and `arch_prctl`, `EINVAL` for `CLONE_NEWUSER`, `clone3` with `CLONE_NEWNS` and with a
+  signal in `flags`, `EPERM` for `MAP_FIXED` at 0, `ENOMEM` for `MAP_FIXED` on the last canonical page, success at
+  64 KiB, and that an ELF with a non-canonical entry point is rejected.
 - Steps 3, 6, 9, 10, 11 and 12 boot with `-cpu qemu64,+smep,+smap,+umip`, so any kernel access to user memory outside
   the helpers halts with `[EXCEPTION]` and fails the step. Steps 2 and 4 keep the default CPU to cover the path without
   SMAP. Step 6 also greps `[CPU] SMEP SMAP UMIP on`.

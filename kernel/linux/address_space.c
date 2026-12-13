@@ -162,13 +162,16 @@ int64_t address_space_map(address_space_t *space, const region_request_t *reques
     if (!length) return -EINVAL;
     uint64_t start = page_down(request->address);
     if (request->fixed) {
-        if (start != request->address || start + length > USER_SPACE_END || start + length < start) return -EINVAL;
+        if (start != request->address) return -EINVAL;
+        if (start + length > USER_SPACE_END || start + length < start) return -ENOMEM;
+        if (start < USER_MMAP_MINIMUM_ADDRESS) return -EPERM;
         if (!range_is_free(space, start, start + length)) {
             if (request->no_replace) return -EEXIST;
             int result = address_space_unmap(space, start, length);
             if (result < 0) return result;
         }
-    } else if (!start || start + length > USER_SPACE_END || !range_is_free(space, start, start + length)) {
+    } else if (start < USER_MMAP_MINIMUM_ADDRESS || start + length > USER_SPACE_END || start + length < start ||
+               !range_is_free(space, start, start + length)) {
         start = find_free_range(space, length);
         if (!start) return -ENOMEM;
     }
