@@ -176,7 +176,6 @@ Compared with what Linux 6.x and Windows 11 kernels offer. Order follows the gam
 | GAP-6 | Thunderbolt / USB4 | USB4 router discovery, PCIe tunnelling, security levels with user approval | A Thunderbolt dock works after approval | Bare-metal | GAP-1 | L |
 | GAP-7 | Kernel crash capture and live update | pstore (EFI variables) for the last kernel log, kexec for fast reboot and crash kernel; livepatch later for LTS (Business) | A kernel panic log survives the reboot | QEMU forced panic, log read back | BOOT-2 | M |
 | GAP-8 | More filesystems | Btrfs (snapshots for DESK-2 restore points) or XFS; read-write NTFS (ntfs3 through the shim or own) for dual boot | Restore points use Btrfs snapshots; NTFS files writable | Step 12 extensions | REV-9 | XL |
-| GAP-9 | Install counting (privacy-first) | Like Fedora's countme: the update client sends one anonymous request per week with only the OS version, edition and a week counter (no ID, no IP stored); optional, opt-in hardware survey like Steam's or Debian popcon, shown to the user before sending; public statistics page | Usage numbers without tracking anyone; GDPR-compliant | Unit test that the request carries no identifier | U2 update service | S |
 
 ## Business use and NIS2 (owner, 2026-12-12; roadmap U9)
 An operating system cannot be "NIS2 compliant" by itself: NIS2 binds the organisation. OcarinaOs must give a company
