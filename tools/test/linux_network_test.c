@@ -403,18 +403,14 @@ static const char *host_echo_failure(void) {
 }
 
 static void test_tcp(void) {
-    fprintf(stderr, "DEBUG tcp start\n");
     const char *failure = loopback_transfer_failure(LOOPBACK_TRANSFER);
-    fprintf(stderr, "DEBUG loopback done %s\n", failure ? failure : "ok");
     if (!failure) {
         write_text(DROP_PERCENT_PATH, "5");
         failure = loopback_transfer_failure(LOSSY_TRANSFER);
         write_text(DROP_PERCENT_PATH, "0");
         if (failure) failure = "transfer with 5% segment loss";
     }
-    fprintf(stderr, "DEBUG lossy done\n");
     if (!failure) failure = refused_connect_failure();
-    fprintf(stderr, "DEBUG refused done\n");
     if (!failure) failure = host_echo_failure();
     report("TCP", failure == NULL, failure);
 }
@@ -495,7 +491,7 @@ static int set_interface_up(int socket_descriptor, const char *name, int up) {
     struct ifreq request;
     if (interface_ioctl(socket_descriptor, SIOCGIFFLAGS, name, &request) != 0) return -1;
     request.ifr_flags = up ? (request.ifr_flags | IFF_UP) : (request.ifr_flags & ~IFF_UP);
-    return interface_ioctl(socket_descriptor, SIOCSIFFLAGS, name, &request);
+    return ioctl(socket_descriptor, SIOCSIFFLAGS, &request);
 }
 
 /* Reads notifications until an RTM_NEWADDR for the interface index arrives or the wait ends. */
