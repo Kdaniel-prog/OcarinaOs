@@ -284,9 +284,8 @@ static int access_allows(const open_file_t *file, int type) {
 int64_t file_lock_fcntl(fd_table_t *table, int fd, int command, uint64_t argument) {
     open_file_t *file = fd_get(table, fd);
     if (!file || (file->status_flags & O_PATH)) return -EBADF;
-    if (!user_range_valid(argument, sizeof(struct flock))) return -EFAULT;
     struct flock user_lock;
-    memory_copy(&user_lock, (const void *)argument, sizeof(user_lock));
+    if (copy_from_user(&user_lock, argument, sizeof(user_lock)) < 0) return -EFAULT;
     int description_lock = command == F_OFD_GETLK || command == F_OFD_SETLK || command == F_OFD_SETLKW;
     int testing = command == F_GETLK || command == F_OFD_GETLK;
     if (user_lock.l_type != F_RDLCK && user_lock.l_type != F_WRLCK && (testing || user_lock.l_type != F_UNLCK))
@@ -301,8 +300,7 @@ int64_t file_lock_fcntl(fd_table_t *table, int fd, int command, uint64_t argumen
     if (result < 0) return result;
     if (testing) {
         report_conflict(inode_of(file), &request, &user_lock);
-        memory_copy((void *)argument, &user_lock, sizeof(user_lock));
-        return 0;
+        return copy_to_user(argument, &user_lock, sizeof(user_lock));
     }
     if (!access_allows(file, request.type)) return -EBADF;
     open_file_retain(file);   /* keeps the description and its vnode alive while F_SETLKW sleeps */

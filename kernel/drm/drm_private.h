@@ -82,7 +82,6 @@ struct drm_file {
 };
 
 /* drm.c: helpers, files, events */
-int  drm_user_range_valid(uint64_t address, uint64_t length);
 void drm_copy(void *destination, const void *source, uint64_t length);
 void drm_zero(void *destination, uint64_t length);
 uint64_t drm_monotonic_microseconds(void);

@@ -153,44 +153,47 @@ static void timerfd_current_value(timerfd_t *timer, struct itimerspec *value) {
     ticks_to_timespec(timer->expiration_tick ? timer->expiration_tick - tick_count : 0, &value->it_value);
 }
 
+static int timespec_valid(const struct timespec *time) {
+    return time->tv_sec >= 0 && time->tv_nsec >= 0 && time->tv_nsec < NANOSECONDS_PER_SECOND;
+}
+
+/* Linux order: copy the new value, check flags and value, find the timer, then write the old value back. */
 static int64_t sys_timerfd_settime(int64_t fd, uint64_t flags, uint64_t new_address, uint64_t old_address) {
+    struct itimerspec value;
+    if (copy_from_user(&value, new_address, sizeof(value)) < 0) return -EFAULT;
+    if ((flags & ~(uint64_t)TFD_TIMER_ABSTIME) || !timespec_valid(&value.it_value) || !timespec_valid(&value.it_interval))
+        return -EINVAL;
     int64_t error = 0;
     timerfd_t *timer = timerfd_from_fd(fd, &error);
     if (!timer) return error;
-    if (flags & ~(uint64_t)TFD_TIMER_ABSTIME) return -EINVAL;
-    if (!user_range_valid(new_address, sizeof(struct itimerspec))) return -EFAULT;
-    if (old_address) {
-        if (!user_range_valid(old_address, sizeof(struct itimerspec))) return -EFAULT;
-        timerfd_current_value(timer, (struct itimerspec *)old_address);
-    }
-    const struct itimerspec *value = (const struct itimerspec *)new_address;
-    if (value->it_value.tv_nsec < 0 || value->it_value.tv_nsec >= NANOSECONDS_PER_SECOND ||
-        value->it_interval.tv_nsec < 0 || value->it_interval.tv_nsec >= NANOSECONDS_PER_SECOND) return -EINVAL;
+    struct itimerspec old_value;
+    timerfd_current_value(timer, &old_value);
     timer->expirations = 0;
-    timer->interval_ticks = linux_timespec_to_ticks(&value->it_interval);
-    if (!value->it_value.tv_sec && !value->it_value.tv_nsec) timer->expiration_tick = 0;
-    else timer->expiration_tick = linux_deadline_from_timespec(&value->it_value, timer->clock,
+    timer->interval_ticks = linux_timespec_to_ticks(&value.it_interval);
+    if (!value.it_value.tv_sec && !value.it_value.tv_nsec) timer->expiration_tick = 0;
+    else timer->expiration_tick = linux_deadline_from_timespec(&value.it_value, timer->clock,
                                                                (flags & TFD_TIMER_ABSTIME) != 0);
     linux_io_notify();
-    return 0;
+    return old_address ? copy_to_user(old_address, &old_value, sizeof(old_value)) : 0;
 }
 
 static int64_t sys_timerfd_gettime(int64_t fd, uint64_t value_address) {
     int64_t error = 0;
     timerfd_t *timer = timerfd_from_fd(fd, &error);
     if (!timer) return error;
-    if (!user_range_valid(value_address, sizeof(struct itimerspec))) return -EFAULT;
-    timerfd_current_value(timer, (struct itimerspec *)value_address);
-    return 0;
+    struct itimerspec value;
+    timerfd_current_value(timer, &value);
+    return copy_to_user(value_address, &value, sizeof(value));
 }
 
 /* ── memfd_create ────────────────────────────────────────────────────── */
 
 static int64_t sys_memfd_create(uint64_t name_address, uint64_t flags) {
     if (flags & ~(uint64_t)(MFD_CLOEXEC | MFD_ALLOW_SEALING)) return -EINVAL;
-    if (!user_string_valid(name_address)) return -EFAULT;
-    const char *name = (const char *)name_address;
-    if (string_length(name) > MEMFD_NAME_MAX) return -EINVAL;
+    char name[MEMFD_NAME_MAX + 1];
+    int64_t length = copy_string_from_user(name, name_address, sizeof(name));
+    if (length < 0) return -EFAULT;
+    if (length > MEMFD_NAME_MAX) return -EINVAL;
     char path[sizeof(MEMFD_PREFIX) + MEMFD_NAME_MAX];
     string_copy(path, MEMFD_PREFIX, sizeof(path));
     string_copy(path + sizeof(MEMFD_PREFIX) - 1, name, sizeof(path) - sizeof(MEMFD_PREFIX) + 1);

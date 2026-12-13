@@ -1,6 +1,7 @@
 #include "gdt.h"
 #include "smp.h"
 #include "platform/serial.h"
+#include "../../kernel/mm/kernel_stack.h"
 #include <stdint.h>
 
 // ── 8-byte GDT entry ──────────────────────────────────────────────────────────
@@ -35,7 +36,7 @@ typedef struct __attribute__((packed)) {
     uint64_t rsp1;
     uint64_t rsp2;
     uint64_t reserved1;
-    uint64_t ist[7];       // interrupt stack table (unused for now)
+    uint64_t ist[7];       // interrupt stack table; ist[n - 1] is IST slot n
     uint64_t reserved2;
     uint16_t reserved3;
     uint16_t iopb;         // offset past end of TSS = no IOPB
@@ -108,6 +109,10 @@ void gdt_initialize_cpu(uint32_t cpu_index) {
 
     // TSS descriptor
     tss->iopb = sizeof(tss64_t);   // no IOPB beyond the TSS itself
+    for (int slot = 0; slot < GDT_IST_STACK_COUNT; slot++) {
+        if (!tss->ist[slot]) tss->ist[slot] = (uint64_t)kernel_stack_allocate();
+        if (!tss->ist[slot]) { serial_puts("[GDT] FATAL: no memory for interrupt stacks\n"); for (;;) __asm__ volatile ("hlt"); }
+    }
     uint64_t tss_base  = (uint64_t)tss;
     uint16_t tss_limit = (uint16_t)(sizeof(tss64_t) - 1);
     gdt->tss = (tss_desc_t){

@@ -5,6 +5,7 @@
 #include "vfs/ramfs.h"
 #include "vfs/sysfs.h"
 #include "mm/heap.h"
+#include "mm/user_memory.h"
 #include "core/kernel_services.h"
 #include "linux/fd.h"
 #include "platform/serial.h"
@@ -25,7 +26,6 @@
 #define DRM_RENDER_MINOR        128
 #define DRM_IOCTL_BUFFER_SIZE   256
 #define DRM_CURSOR_SIZE         64
-#define USER_SPACE_END          0x0000800000000000ULL
 #define NANOSECONDS_PER_MICROSECOND 1000
 
 typedef int64_t (*drm_ioctl_handler_t)(drm_file_t *file, void *data);
@@ -36,10 +36,6 @@ typedef struct {
 } drm_ioctl_descriptor_t;
 
 /* ── Small helpers ──────────────────────────────────────────────────────── */
-
-int drm_user_range_valid(uint64_t address, uint64_t length) {
-    return address && address + length >= address && address + length <= USER_SPACE_END;
-}
 
 /* rep movsb / rep stosb: fast strings (ERMS) without SSE, which kernel code may not use. */
 void drm_copy(void *destination, const void *source, uint64_t length) {
@@ -115,11 +111,13 @@ void drm_event_queue(drm_file_t *file, const struct drm_event_vblank *event) {
 
 /* ── Core ioctls ────────────────────────────────────────────────────────── */
 
-static void version_field_copy(uint64_t *user_length, uint64_t user_buffer, const char *value) {
+/* Linux drm_copy_field: the length is always reported, the string copied only into a non-NULL buffer. */
+static int version_field_copy(uint64_t *user_length, uint64_t user_buffer, const char *value) {
     uint64_t length = string_length(value);
     uint64_t copy_length = length < *user_length ? length : *user_length;
     *user_length = length;
-    if (copy_length && drm_user_range_valid(user_buffer, copy_length)) drm_copy((void *)user_buffer, value, copy_length);
+    if (!copy_length || !user_buffer) return 0;
+    return copy_to_user(user_buffer, value, copy_length);
 }
 
 static int64_t drm_version(drm_file_t *file, void *data) {
@@ -128,10 +126,10 @@ static int64_t drm_version(drm_file_t *file, void *data) {
     version->version_major = DRM_DRIVER_MAJOR;
     version->version_minor = DRM_DRIVER_MINOR;
     version->version_patchlevel = DRM_DRIVER_PATCHLEVEL;
-    version_field_copy(&version->name_len, version->name, DRM_DRIVER_NAME);
-    version_field_copy(&version->date_len, version->date, DRM_DRIVER_DATE);
-    version_field_copy(&version->desc_len, version->desc, DRM_DRIVER_DESCRIPTION);
-    return 0;
+    int result = version_field_copy(&version->name_len, version->name, DRM_DRIVER_NAME);
+    if (!result) result = version_field_copy(&version->date_len, version->date, DRM_DRIVER_DATE);
+    if (!result) result = version_field_copy(&version->desc_len, version->desc, DRM_DRIVER_DESCRIPTION);
+    return result;
 }
 
 static int64_t drm_get_cap(drm_file_t *file, void *data) {
@@ -225,11 +223,10 @@ static int64_t ioctl_run(drm_file_t *file, const drm_ioctl_descriptor_t *descrip
     uint32_t output_size = (direction & DRM_IOCTL_DIRECTION_READ) ? user_size : 0;
     uint64_t buffer[DRM_IOCTL_BUFFER_SIZE / sizeof(uint64_t)];
     if (user_size > sizeof(buffer) || DRM_IOCTL_SIZE(descriptor->request) > sizeof(buffer)) return -EINVAL;
-    if ((input_size || output_size) && !drm_user_range_valid(argument, user_size)) return -EFAULT;
     drm_zero(buffer, sizeof(buffer));
-    drm_copy(buffer, (const void *)argument, input_size);
+    if (copy_from_user(buffer, argument, input_size) < 0) return -EFAULT;
     int64_t result = descriptor->handler(file, buffer);
-    drm_copy((void *)argument, buffer, output_size);
+    if (copy_to_user(argument, buffer, output_size) < 0) return -EFAULT;   /* Linux drm_ioctl copies out whatever the result */
     return result;
 }
 

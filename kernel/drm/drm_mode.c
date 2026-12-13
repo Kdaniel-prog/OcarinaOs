@@ -3,11 +3,13 @@
 #include "display/virtio_gpu.h"
 #include "display/fb.h"
 #include "mm/heap.h"
+#include "mm/user_memory.h"
 
 #define DRM_CRTC_ID               1
 #define DRM_ENCODER_ID            2
 #define DRM_CONNECTOR_ID          3
 #define DRM_CONNECTOR_TYPE_ID     1
+#define DRM_CONNECTOR_COUNT       1
 #define DRM_FIRST_FRAMEBUFFER_ID  16
 #define DRM_MODE_MAX              2
 #define DRM_CONNECTOR_COUNT       1
@@ -165,12 +167,9 @@ void drm_mode_initialize(void) {
 /* ── Resource queries ───────────────────────────────────────────────────── */
 
 /* Stores id at array[index] if the caller's array has room, as Linux put_user loops do. */
-static int64_t id_store(uint64_t array, uint32_t capacity, uint32_t index, uint32_t id) {
+static int id_store(uint64_t array, uint32_t capacity, uint32_t index, uint32_t id) {
     if (index >= capacity) return 0;
-    uint64_t address = array + (uint64_t)index * sizeof(uint32_t);
-    if (!drm_user_range_valid(address, sizeof(uint32_t))) return -EFAULT;
-    *(uint32_t *)address = id;
-    return 0;
+    return put_user(id, array + (uint64_t)index * sizeof(uint32_t));
 }
 
 /* Lists the caller's own framebuffers, like Linux (file_priv->fbs); looked up again per id since a store can sleep. */
@@ -202,9 +201,8 @@ int64_t drm_mode_getconnector(drm_file_t *file, void *data) {
     struct drm_mode_get_connector *connector = data;
     if (connector->connector_id != DRM_CONNECTOR_ID) return -ENOENT;
     if (connector->count_modes >= mode_count) {
-        uint64_t length = (uint64_t)mode_count * sizeof(struct drm_mode_modeinfo);
-        if (!drm_user_range_valid(connector->modes_ptr, length)) return -EFAULT;
-        drm_copy((void *)connector->modes_ptr, modes, length);
+        if (copy_to_user(connector->modes_ptr, modes, (uint64_t)mode_count * sizeof(struct drm_mode_modeinfo)) < 0)
+            return -EFAULT;
     }
     if (id_store(connector->encoders_ptr, connector->count_encoders, 0, DRM_ENCODER_ID)) return -EFAULT;
     connector->count_modes = mode_count;
@@ -250,11 +248,11 @@ int64_t drm_mode_getcrtc(drm_file_t *file, void *data) {
 /* Like Linux drm_mode_setcrtc: more connectors than the device has is EINVAL. */
 static int64_t connectors_check(const struct drm_mode_crtc *request) {
     if (request->count_connectors == 0 || request->count_connectors > DRM_CONNECTOR_COUNT) return -EINVAL;
-    uint64_t length = (uint64_t)request->count_connectors * sizeof(uint32_t);
-    if (!drm_user_range_valid(request->set_connectors_ptr, length)) return -EFAULT;
-    const uint32_t *connector_ids = (const uint32_t *)request->set_connectors_ptr;
-    for (uint32_t index = 0; index < request->count_connectors; index++)
-        if (connector_ids[index] != DRM_CONNECTOR_ID) return -ENOENT;
+    for (uint32_t index = 0; index < request->count_connectors; index++) {
+        uint32_t connector_id;
+        if (get_user(connector_id, request->set_connectors_ptr + (uint64_t)index * sizeof(uint32_t)) < 0) return -EFAULT;
+        if (connector_id != DRM_CONNECTOR_ID) return -ENOENT;
+    }
     return 0;
 }
 
@@ -323,12 +321,12 @@ int64_t drm_mode_page_flip(drm_file_t *file, void *data) {
     return result;
 }
 
-static int64_t clips_flush(const drm_framebuffer_t *framebuffer, const struct drm_mode_fb_dirty_cmd *dirty, int copy_pairs) {
+static int64_t clips_flush(const drm_framebuffer_t *framebuffer, const struct drm_mode_fb_dirty_cmd *dirty,
+                           const struct drm_clip_rect *clips, int copy_pairs) {
     if (!dirty->num_clips) {
         virtio_gpu_rectangle_t whole = { 0, 0, framebuffer->width, framebuffer->height };
         return framebuffer_flush(framebuffer, &whole);
     }
-    const struct drm_clip_rect *clips = (const struct drm_clip_rect *)dirty->clips_ptr;
     for (uint32_t index = (uint32_t)copy_pairs; index < dirty->num_clips; index += 1u + (uint32_t)copy_pairs) {
         struct drm_clip_rect clip = clips[index];
         uint32_t right = clip.x2 < framebuffer->width ? clip.x2 : framebuffer->width;
@@ -341,19 +339,27 @@ static int64_t clips_flush(const drm_framebuffer_t *framebuffer, const struct dr
     return 0;
 }
 
+/* The clips are copied before the mode lock: a fault on user memory may sleep. */
 int64_t drm_mode_dirtyfb(drm_file_t *file, void *data) {
     (void)file;
     struct drm_mode_fb_dirty_cmd *dirty = data;
     if ((dirty->flags & ~(uint32_t)DRM_MODE_FB_DIRTY_FLAGS) || dirty->num_clips > DRM_MODE_FB_DIRTY_MAX_CLIPS) return -EINVAL;
     int copy_pairs = (dirty->flags & DRM_MODE_FB_DIRTY_ANNOTATE_COPY) != 0;
     if (copy_pairs && dirty->num_clips % 2) return -EINVAL;
-    if (dirty->num_clips && !drm_user_range_valid(dirty->clips_ptr, (uint64_t)dirty->num_clips * sizeof(struct drm_clip_rect)))
-        return -EFAULT;
+    uint64_t clips_length = (uint64_t)dirty->num_clips * sizeof(struct drm_clip_rect);
+    struct drm_clip_rect *clips = NULL;
+    if (dirty->num_clips) {
+        clips = kmalloc(clips_length);
+        if (!clips) return -ENOMEM;
+        if (copy_from_user(clips, dirty->clips_ptr, clips_length) < 0) { kfree(clips); return -EFAULT; }
+    }
     sleep_lock_acquire(&mode_lock);
     drm_framebuffer_t *framebuffer = framebuffer_find(dirty->fb_id);
     int64_t result = framebuffer ? 0 : -ENOENT;
-    if (framebuffer && crtc.enabled && crtc.framebuffer_id == framebuffer->id) result = clips_flush(framebuffer, dirty, copy_pairs);
+    if (framebuffer && crtc.enabled && crtc.framebuffer_id == framebuffer->id)
+        result = clips_flush(framebuffer, dirty, clips, copy_pairs);
     sleep_lock_release(&mode_lock);
+    kfree(clips);
     return result;
 }
 
