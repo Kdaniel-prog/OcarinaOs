@@ -4,7 +4,7 @@
 #include <stdlib.h>
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-    block_device_t *disk = memory_disk_register(data, size);
+    block_device_t *disk = memory_disk_register(data, size, 0);
     if (!disk) return 0;
     uint8_t sector[MEMORY_DISK_SECTOR_SIZE];
     for (int index = 0; index < block_device_count(); index++) {

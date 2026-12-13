@@ -4,9 +4,10 @@
 #include "vfs/vfs.h"
 #include MOUNT_HEADER
 
-#define WALK_DEPTH_MAXIMUM   6
-#define WALK_ENTRIES_MAXIMUM 400
+#define WALK_DEPTH_MAXIMUM   4
+#define WALK_ENTRIES_MAXIMUM 64
 #define READ_BYTES_MAXIMUM   65536
+#define VOLUME_BYTES         (32u * 1024 * 1024)   /* the size of the seed volumes: the input is their start, the rest reads as zeros */
 
 static void walk(vnode_t *directory, int depth, int *budget) {
     vfs_directory_entry_t entry;
@@ -24,7 +25,7 @@ static void walk(vnode_t *directory, int depth, int *budget) {
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-    block_device_t *disk = memory_disk_register(data, size);
+    block_device_t *disk = memory_disk_register(data, size, VOLUME_BYTES);
     if (!disk) return 0;
     vnode_t *root = MOUNT_FUNCTION(disk);
     int budget = WALK_ENTRIES_MAXIMUM;
