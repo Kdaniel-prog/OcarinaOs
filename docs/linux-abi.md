@@ -17,7 +17,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `exec.c`, `elf_loader.c/h` | execve: `#!` scripts, ELF64 static and `PT_INTERP` (dynamic loader) images, the initial stack with argv/envp/auxv |
 | `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise/msync. |
 | `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
-| `futex.c` | FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared) on 256 hashed buckets, `futex_waitv`, robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec |
+| `futex.c` | FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared) on 256 hashed buckets, `futex_waitv`, robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec; `futex.h` holds the internals shared with `futex_priority_inheritance.c` (LOCK_PI/LOCK_PI2/TRYLOCK_PI/UNLOCK_PI/WAIT_REQUEUE_PI/CMP_REQUEUE_PI) |
 | `fd.c/h` | Open file descriptions (`open_file_t`, Linux `struct file`: vnode and dentry references, offset, flags; shared by `dup`, `fork` and `SCM_RIGHTS`), growable fd tables with `FD_CLOEXEC` ([Descriptor table](#descriptor-table)), `fd_get_reference` for syscalls that sleep, `file_wait_ready` |
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
 | `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c`, `socket.h` | 16 KiB pipes (writes up to `PIPE_BUF` = 4096 bytes are atomic; the write end polls writable with 4096 bytes free, as on Linux); AF_UNIX stream sockets with `SCM_RIGHTS`; generic socket syscalls that dispatch to a socket family ([Sockets](#sockets)) |
@@ -32,7 +32,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | Area | Syscalls | Status |
 |------|----------|--------|
 | Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT; SYSVSEM, PTRACE, UNTRACED, DETACHED and IO are accepted; namespace, pidfd and cgroup flags fail with `EINVAL`), clone3, set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
-| Futex | futex: WAIT, WAKE, WAKE_OP, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, with and without FUTEX_PRIVATE_FLAG; futex_waitv (449) | done; no PI futexes |
+| Futex | futex: WAIT, WAKE, WAKE_OP, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, LOCK_PI, LOCK_PI2, TRYLOCK_PI, UNLOCK_PI, WAIT_REQUEUE_PI, CMP_REQUEUE_PI, with and without FUTEX_PRIVATE_FLAG; futex_waitv (449) | done; PI futexes hand the lock over but do not boost priority yet (S2) |
 | Processes | fork, vfork, execve, execveat, personality (ADDR_NO_RANDOMIZE), wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME), getrusage | done |
 | Scheduling | sched_yield, sched_setaffinity, sched_getaffinity (real 64-CPU masks), getcpu, getpriority, setpriority (nice per thread, EEVDF weights) | done; no SCHED_FIFO/SCHED_RR |
 | Credentials | getuid/getgid/geteuid/getegid, setuid/setgid/setreuid/setregid/setresuid/setresgid, getresuid/getresgid, getgroups | single user: values are stored, nothing is checked |
@@ -70,7 +70,21 @@ sign-extended, an `OPARG_SHIFT` shift above 31 masked to 5 bits, an unknown oper
 `FUTEX2_MPOL` are accepted, there is one node). The waiters are one heap array queued in the same buckets, so a
 `FUTEX_WAKE` on any word wakes the thread; it returns the index of a woken word, `EAGAIN` when a word no longer holds
 its value, `ETIMEDOUT` at the absolute `CLOCK_MONOTONIC` or `CLOCK_REALTIME` deadline (nanosecond precision) and
-`ERESTARTSYS` on a signal, like Linux `futex_wait_multiple`. `CLONE_THREAD` puts the thread in the caller's thread group: `getpid`
+`ERESTARTSYS` on a signal, like Linux `futex_wait_multiple`.
+
+**Priority-inheritance futexes** (glibc `PTHREAD_PRIO_INHERIT` mutexes, PipeWire). The word holds the owner's TID,
+`FUTEX_WAITERS` and `FUTEX_OWNER_DIED`, as on Linux. A contended word gets a `futex_pi_state_t` (Linux
+`futex_pi_state`) on its bucket and on its owner's `pi_states` list; PI waiters are queued with bitset 0, so
+`FUTEX_WAKE` and `FUTEX_REQUEUE` never touch them. `UNLOCK_PI` writes `FUTEX_WAITERS | new owner` and wakes the longest
+waiter, which then owns the lock (Linux orders by priority; all `SCHED_OTHER` threads have the same one, so FIFO is
+the same order today). When an owner exits or execs, its states go to their first waiters, and the new owner writes
+its own TID into the word, keeping `OWNER_DIED` from the robust list (Linux `exit_pi_state_list`,
+`fixup_pi_state_owner`), so a robust PI mutex returns `EOWNERDEAD`. `LOCK_PI` takes an absolute `CLOCK_REALTIME`
+timeout, `LOCK_PI2` and `WAIT_REQUEUE_PI` `CLOCK_MONOTONIC` unless `FUTEX_CLOCK_REALTIME` (any other PI call with that
+flag is `ENOSYS`); errors are `EDEADLK` (own lock), `EPERM` (unlock by a non-owner), `ESRCH` (owner TID gone),
+`EAGAIN` (`TRYLOCK_PI`), and an interrupted lock wait restarts (`ERESTARTNOINTR`). `CMP_REQUEUE_PI` takes the PI word
+for the first waiter when it is free and moves the others onto it as PI waiters. Priority boosting waits for real-time
+scheduling classes (S2), the only case where Linux boosts. `CLONE_THREAD` puts the thread in the caller's thread group: `getpid`
 returns the group leader's pid, and `exit_group` or a fatal signal ends every thread. A new kernel thread starts in
 `thread_entry_trampoline` like every other thread. The child's `trap_frame_t` sits just below its kernel stack top, and
 `linux_thread_start` returns to user mode through it. The FS base (TLS) and the FXSAVE area are saved and restored per

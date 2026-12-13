@@ -256,8 +256,9 @@ void linux_thread_release_user_memory(linux_thread_t *thread) {
     linux_process_t *process = thread->process;
     uint64_t clear_child_tid = thread->clear_child_tid;
     thread->clear_child_tid = 0;
+    if (process->address_space) futex_release_robust_list(thread, (int32_t)thread->thread->tid);
+    futex_release_pi_states(thread);
     if (!process->address_space) return;
-    futex_release_robust_list(thread, (int32_t)thread->thread->tid);
     if (!clear_child_tid || (process->live_threads <= 1 && process->address_space->reference_count <= 1)) return;
     if (put_user((int32_t)0, clear_child_tid) == 0) futex_wake_address(clear_child_tid, 1);
 }

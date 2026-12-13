@@ -1,5 +1,4 @@
-#include "task.h"
-#include "cpu/spinlock.h"
+#include "futex.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
@@ -32,26 +31,10 @@
 #define FUTEX_OP_CMP_GT 4
 #define FUTEX_OP_CMP_GE 5
 
-typedef struct futex_bucket {
-    spinlock_t      lock;
-    futex_waiter_t *head, *tail;   /* FIFO: the longest waiter is woken first */
-} futex_bucket_t;
-
-/* The six futex(2) arguments, decoded once. */
-typedef struct futex_call {
-    uint64_t address;
-    uint32_t command;
-    uint32_t value;
-    uint64_t timeout_or_count;     /* timeout pointer, or val2 for REQUEUE and WAKE_OP */
-    uint64_t second_address;
-    uint32_t third_value;          /* bitset, compare value or encoded operation */
-    int      clock;
-} futex_call_t;
-
 static futex_bucket_t buckets[FUTEX_BUCKET_COUNT];
 
 /* Key of a user word (address 0 = fault); reading it first lets the page-fault hook map it. */
-static futex_key_t futex_key(uint64_t user_address) {
+futex_key_t futex_key_lookup(uint64_t user_address) {
     address_space_t *space = linux_current_process()->address_space;
     uint32_t value;
     if (get_user(value, user_address) < 0) return (futex_key_t){ 0 };
@@ -64,22 +47,22 @@ static futex_key_t futex_key(uint64_t user_address) {
     return (futex_key_t){ .address = (*pte & VMM_ADDRESS_MASK) | (user_address & (USER_PAGE_SIZE - 1)) };
 }
 
-static int key_equal(futex_key_t first, futex_key_t second) {
+int futex_key_equal(futex_key_t first, futex_key_t second) {
     return first.space == second.space && first.address == second.address;
 }
 
-static futex_bucket_t *bucket_of(futex_key_t key) {
+futex_bucket_t *futex_bucket_of(futex_key_t key) {
     uint64_t mixed = (key.address ^ ((uint64_t)key.space * FUTEX_HASH_MULTIPLIER)) * FUTEX_HASH_MULTIPLIER;
     return &buckets[mixed >> (64 - FUTEX_BUCKET_BITS)];
 }
 
 /* Linux get_futex_key: a misaligned word is EINVAL, one outside user space EFAULT. */
-static int address_check(uint64_t address) {
+int futex_address_check(uint64_t address) {
     if (address & (FUTEX_WORD_SIZE - 1)) return -EINVAL;
     return user_range_valid(address, FUTEX_WORD_SIZE) ? 0 : -EFAULT;
 }
 
-static void bucket_append(futex_bucket_t *bucket, futex_waiter_t *waiter) {
+void futex_bucket_append(futex_bucket_t *bucket, futex_waiter_t *waiter) {
     waiter->next = NULL;
     waiter->previous = bucket->tail;
     if (bucket->tail) bucket->tail->next = waiter; else bucket->head = waiter;
@@ -87,20 +70,20 @@ static void bucket_append(futex_bucket_t *bucket, futex_waiter_t *waiter) {
     __atomic_store_n(&waiter->bucket, bucket, __ATOMIC_RELEASE);
 }
 
-static void bucket_remove(futex_bucket_t *bucket, futex_waiter_t *waiter) {
+void futex_bucket_remove(futex_bucket_t *bucket, futex_waiter_t *waiter) {
     if (waiter->previous) waiter->previous->next = waiter->next; else bucket->head = waiter->next;
     if (waiter->next) waiter->next->previous = waiter->previous; else bucket->tail = waiter->previous;
     __atomic_store_n(&waiter->bucket, NULL, __ATOMIC_RELEASE);
 }
 
 /* A requeue may move the waiter between buckets, so lock, re-check, retry (Linux futex_unqueue). */
-static void waiter_unqueue(futex_waiter_t *waiter) {
+void futex_waiter_unqueue(futex_waiter_t *waiter) {
     for (;;) {
         futex_bucket_t *bucket = __atomic_load_n(&waiter->bucket, __ATOMIC_ACQUIRE);
         if (!bucket) return;
         spinlock_acquire(&bucket->lock);
         int still_there = waiter->bucket == bucket;
-        if (still_there) bucket_remove(bucket, waiter);
+        if (still_there) futex_bucket_remove(bucket, waiter);
         spinlock_release(&bucket->lock);
         if (still_there) return;
     }
@@ -108,7 +91,7 @@ static void waiter_unqueue(futex_waiter_t *waiter) {
 
 /* Called with the bucket locked: the waiter leaves the bucket before it can run again. */
 static void waiter_wake(futex_bucket_t *bucket, futex_waiter_t *waiter) {
-    bucket_remove(bucket, waiter);
+    futex_bucket_remove(bucket, waiter);
     waiter->woken = 1;
     sched_wake(waiter->thread);
 }
@@ -127,18 +110,18 @@ static void buckets_unlock(futex_bucket_t *first, futex_bucket_t *second) {
 /* The word is read before the bucket lock (it may fault); the kernel lock keeps wakers out until the waiter is queued. */
 static int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline_tick, uint32_t bitset) {
     if (!bitset) return -EINVAL;
-    futex_key_t key = futex_key(address);
+    futex_key_t key = futex_key_lookup(address);
     uint32_t current;
     if (!key.address || get_user(current, address) < 0) return -EFAULT;
     if (current != expected) return -EAGAIN;
     futex_waiter_t *waiter = &linux_current_thread()->futex_waiter;
     *waiter = (futex_waiter_t){ .key = key, .bitset = bitset, .thread = sched_current() };
-    futex_bucket_t *bucket = bucket_of(key);
+    futex_bucket_t *bucket = futex_bucket_of(key);
     spinlock_acquire(&bucket->lock);
-    bucket_append(bucket, waiter);
+    futex_bucket_append(bucket, waiter);
     spinlock_release(&bucket->lock);
     int result = linux_sleep(deadline_tick);
-    waiter_unqueue(waiter);
+    futex_waiter_unqueue(waiter);
     if (waiter->woken) return 0;
     if (result == WAIT_TIMED_OUT) return -ETIMEDOUT;
     if (result == WAIT_INTERRUPTED) return deadline_tick ? -EINTR : -ERESTARTSYS;
@@ -147,12 +130,12 @@ static int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline_tic
 
 /* Linux futex_wake: wakes at least one matching waiter, even when count is 0 or negative. */
 static int futex_wake_key(futex_key_t key, int count, uint32_t bitset) {
-    futex_bucket_t *bucket = bucket_of(key);
+    futex_bucket_t *bucket = futex_bucket_of(key);
     int woken = 0;
     spinlock_acquire(&bucket->lock);
     for (futex_waiter_t *waiter = bucket->head, *following; waiter && woken < (count > 0 ? count : 1); waiter = following) {
         following = waiter->next;
-        if (!key_equal(waiter->key, key) || !(waiter->bitset & bitset)) continue;
+        if (!futex_key_equal(waiter->key, key) || !(waiter->bitset & bitset)) continue;
         waiter_wake(bucket, waiter);
         woken++;
     }
@@ -161,23 +144,23 @@ static int futex_wake_key(futex_key_t key, int count, uint32_t bitset) {
 }
 
 int futex_wake_address(uint64_t user_address, int count) {
-    futex_key_t key = futex_key(user_address);
+    futex_key_t key = futex_key_lookup(user_address);
     return key.address ? futex_wake_key(key, count, FUTEX_BITSET_MATCH_ANY) : 0;
 }
 
 /* Linux futex_requeue: wake count waiters, move up to requeue_count more to the second key; returns both together. */
 static int requeue_waiters(futex_key_t key, futex_key_t second_key, int count, int requeue_count) {
-    futex_bucket_t *bucket = bucket_of(key), *second_bucket = bucket_of(second_key);
+    futex_bucket_t *bucket = futex_bucket_of(key), *second_bucket = futex_bucket_of(second_key);
     int handled = 0;
     buckets_lock(bucket, second_bucket);
     for (futex_waiter_t *waiter = bucket->head, *following; waiter; waiter = following) {
         following = waiter->next;
         if (handled - count >= requeue_count) break;
-        if (!key_equal(waiter->key, key)) continue;
+        if (!futex_key_equal(waiter->key, key) || waiter->pi_state || waiter->requeue_priority_inheritance) continue;
         if (++handled <= count) { waiter_wake(bucket, waiter); continue; }
-        bucket_remove(bucket, waiter);
+        futex_bucket_remove(bucket, waiter);
         waiter->key = second_key;
-        bucket_append(second_bucket, waiter);
+        futex_bucket_append(second_bucket, waiter);
     }
     buckets_unlock(bucket, second_bucket);
     return handled;
@@ -186,9 +169,9 @@ static int requeue_waiters(futex_key_t key, futex_key_t second_key, int count, i
 static int64_t futex_requeue(const futex_call_t *call) {
     int count = (int)call->value, requeue_count = (int)(uint32_t)call->timeout_or_count;
     if (count < 0 || requeue_count < 0) return -EINVAL;
-    int result = address_check(call->second_address);
+    int result = futex_address_check(call->second_address);
     if (result < 0) return result;
-    futex_key_t key = futex_key(call->address), second_key = futex_key(call->second_address);
+    futex_key_t key = futex_key_lookup(call->address), second_key = futex_key_lookup(call->second_address);
     if (!key.address || !second_key.address) return -EFAULT;
     uint32_t current;
     if (call->command == FUTEX_CMP_REQUEUE && get_user(current, call->address) < 0) return -EFAULT;
@@ -250,9 +233,9 @@ static int apply_encoded_operation(uint64_t address, uint32_t encoded) {
 }
 
 static int64_t futex_wake_operation(const futex_call_t *call) {
-    int result = address_check(call->second_address);
+    int result = futex_address_check(call->second_address);
     if (result < 0) return result;
-    futex_key_t key = futex_key(call->address), second_key = futex_key(call->second_address);
+    futex_key_t key = futex_key_lookup(call->address), second_key = futex_key_lookup(call->second_address);
     if (!key.address || !second_key.address) return -EFAULT;
     int condition = apply_encoded_operation(call->second_address, call->third_value);
     if (condition < 0) return condition;
@@ -271,7 +254,7 @@ static int64_t futex_wait_command(const futex_call_t *call) {
         if (!linux_timespec_valid(&timeout)) return -EINVAL;
         deadline_tick = linux_deadline_from_timespec(&timeout, call->clock, call->command == FUTEX_WAIT_BITSET);
     }
-    int result = address_check(call->address);
+    int result = futex_address_check(call->address);
     if (result < 0) return result;
     uint32_t bitset = call->command == FUTEX_WAIT ? FUTEX_BITSET_MATCH_ANY : call->third_value;
     return futex_wait(call->address, call->value, deadline_tick, bitset);
@@ -280,9 +263,9 @@ static int64_t futex_wait_command(const futex_call_t *call) {
 static int64_t futex_wake_command(const futex_call_t *call) {
     uint32_t bitset = call->command == FUTEX_WAKE ? FUTEX_BITSET_MATCH_ANY : call->third_value;
     if (!bitset) return -EINVAL;
-    int result = address_check(call->address);
+    int result = futex_address_check(call->address);
     if (result < 0) return result;
-    futex_key_t key = futex_key(call->address);
+    futex_key_t key = futex_key_lookup(call->address);
     return key.address ? futex_wake_key(key, (int)call->value, bitset) : -EFAULT;
 }
 
@@ -300,13 +283,19 @@ static int64_t sys_futex(uint64_t address, uint64_t operation, uint64_t value,
     case FUTEX_WAKE_BITSET:  return futex_wake_command(&call);
     case FUTEX_REQUEUE:
     case FUTEX_CMP_REQUEUE: {
-        int result = address_check(address);
+        int result = futex_address_check(address);
         return result < 0 ? result : futex_requeue(&call);
     }
     case FUTEX_WAKE_OP: {
-        int result = address_check(address);
+        int result = futex_address_check(address);
         return result < 0 ? result : futex_wake_operation(&call);
     }
+    case FUTEX_LOCK_PI:
+    case FUTEX_LOCK_PI2:
+    case FUTEX_TRYLOCK_PI:
+    case FUTEX_UNLOCK_PI:
+    case FUTEX_WAIT_REQUEUE_PI:
+    case FUTEX_CMP_REQUEUE_PI: return futex_priority_inheritance_command(&call);
     default:                 return -ENOSYS;
     }
 }
@@ -320,9 +309,9 @@ static int waitv_parse(futex_waiter_t *waiters, uint32_t *expected, uint64_t use
         if (copy_from_user(&entry, user_vector + index * sizeof(entry), sizeof(entry)) < 0) return -EFAULT;
         if ((entry.flags & ~FUTEX2_VALID_MASK) || entry.reserved) return -EINVAL;
         if ((entry.flags & FUTEX2_SIZE_MASK) != FUTEX2_SIZE_U32 || (entry.value >> 32)) return -EINVAL;
-        int result = address_check(entry.address);
+        int result = futex_address_check(entry.address);
         if (result < 0) return result;
-        futex_key_t key = futex_key(entry.address);
+        futex_key_t key = futex_key_lookup(entry.address);
         if (!key.address) return -EFAULT;
         waiters[index] = (futex_waiter_t){ .key = key, .bitset = FUTEX_BITSET_MATCH_ANY, .thread = sched_current(),
                                            .user_address = entry.address };
@@ -335,7 +324,7 @@ static int waitv_parse(futex_waiter_t *waiters, uint32_t *expected, uint64_t use
 static int waitv_unqueue(futex_waiter_t *waiters, uint32_t count) {
     int woken = -1;
     for (uint32_t index = 0; index < count; index++) {
-        waiter_unqueue(&waiters[index]);
+        futex_waiter_unqueue(&waiters[index]);
         if (waiters[index].woken) woken = (int)index;
     }
     return woken;
@@ -349,9 +338,9 @@ static int waitv_queue(futex_waiter_t *waiters, const uint32_t *expected, uint32
         uint32_t current;
         int fault = get_user(current, waiters[index].user_address);
         if (!fault && current == expected[index]) {
-            futex_bucket_t *bucket = bucket_of(waiters[index].key);
+            futex_bucket_t *bucket = futex_bucket_of(waiters[index].key);
             spinlock_acquire(&bucket->lock);
-            bucket_append(bucket, &waiters[index]);
+            futex_bucket_append(bucket, &waiters[index]);
             spinlock_release(&bucket->lock);
             continue;
         }

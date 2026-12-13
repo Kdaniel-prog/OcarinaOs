@@ -1,4 +1,4 @@
-/* Gaming kernel ABI test (glibc -static, run inside OcarinaOs by make test step 6): descriptor limits, futex_waitv; see docs/testing.md. */
+/* Gaming kernel ABI test (glibc -static, run inside OcarinaOs by make test step 6): descriptor limits, futex_waitv, PI futexes; see docs/testing.md. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -29,6 +29,9 @@
 #define SHORT_TIMEOUT_NANOSECONDS 20000000L
 #define SETTLE_NANOSECONDS     100000000L
 #define NANOSECONDS_PER_SECOND 1000000000L
+#define PI_THREADS             4
+#define PI_ITERATIONS          2000
+#define OWNER_HOLD_NANOSECONDS 100000000L
 
 static char detail[DETAIL_LENGTH];
 
@@ -180,8 +183,127 @@ static void test_futex_waitv(void) {
     report("FUTEX-WAITV", waitv_errors_match() && waitv_wakes_threads());
 }
 
+/* ── Priority-inheritance futexes: raw calls, glibc PTHREAD_PRIO_INHERIT mutexes, owner death, requeue ── */
+
+static long futex_call(uint32_t *word, int operation, uint32_t value, const struct timespec *timeout, uint32_t *second, uint32_t third) {
+    return syscall(SYS_futex, word, operation, value, timeout, second, third);
+}
+
+static uint32_t own_tid(void) { return (uint32_t)syscall(SYS_gettid); }
+
+static uint32_t pi_word, requeue_condition;
+static uint32_t pi_thread_tid;
+static long pi_thread_result;
+
+static void *pi_locker(void *argument) {
+    int operation = (int)(intptr_t)argument;
+    __atomic_store_n(&pi_thread_tid, own_tid(), __ATOMIC_SEQ_CST);
+    if (operation == FUTEX_WAIT_REQUEUE_PI) pi_thread_result = futex_call(&requeue_condition, operation, 0, NULL, &pi_word, 0);
+    else pi_thread_result = futex_call(&pi_word, operation, 0, NULL, NULL, 0);
+    if (pi_thread_result == 0 && (__atomic_load_n(&pi_word, __ATOMIC_SEQ_CST) & FUTEX_TID_MASK) != own_tid()) pi_thread_result = -2;
+    if (pi_thread_result == 0 && futex_call(&pi_word, FUTEX_UNLOCK_PI, 0, NULL, NULL, 0) != 0) pi_thread_result = -3;
+    return NULL;
+}
+
+/* Waits until the other thread sleeps in the kernel: /proc is not needed, the word shows FUTEX_WAITERS. */
+static int pi_handed_over(pthread_t thread) {
+    for (int step = 0; step < 100 && !(__atomic_load_n(&pi_word, __ATOMIC_SEQ_CST) & FUTEX_WAITERS); step++)
+        nanosleep(&(struct timespec){ 0, SHORT_TIMEOUT_NANOSECONDS }, NULL);
+    long unlocked = futex_call(&pi_word, FUTEX_UNLOCK_PI, 0, NULL, NULL, 0);
+    pthread_join(thread, NULL);
+    return unlocked == 0 && pi_thread_result == 0 && pi_word == 0;
+}
+
+static int pi_raw_calls(void) {
+    pi_word = 0;
+    if (futex_call(&pi_word, FUTEX_LOCK_PI, 0, NULL, NULL, 0) != 0 || pi_word != own_tid()) return failed("LOCK_PI on a free word");
+    if (futex_call(&pi_word, FUTEX_LOCK_PI, 0, NULL, NULL, 0) != -1 || errno != EDEADLK) return failed("relocking is not EDEADLK");
+    struct timespec soon = absolute_time(CLOCK_MONOTONIC, SHORT_TIMEOUT_NANOSECONDS);
+    pid_t child = fork();
+    if (child == 0) {
+        int busy = futex_call(&pi_word, FUTEX_TRYLOCK_PI, 0, NULL, NULL, 0) == -1 && errno == EAGAIN;
+        int timed_out = futex_call(&pi_word, FUTEX_LOCK_PI2, 0, &soon, NULL, 0) == -1 && errno == ETIMEDOUT;
+        int not_owner = futex_call(&pi_word, FUTEX_UNLOCK_PI, 0, NULL, NULL, 0) == -1 && errno == EPERM;
+        _exit(busy && timed_out && not_owner ? 0 : 1);
+    }
+    if (child_exit_code(child) != 0) return failed("TRYLOCK_PI, LOCK_PI2 timeout or foreign UNLOCK_PI");
+    if (futex_call(&pi_word, FUTEX_LOCK_PI | FUTEX_CLOCK_REALTIME, 0, NULL, NULL, 0) != -1 || errno != ENOSYS)
+        return failed("LOCK_PI with FUTEX_CLOCK_REALTIME is not ENOSYS");
+    pthread_t thread;
+    pthread_create(&thread, NULL, pi_locker, (void *)(intptr_t)FUTEX_LOCK_PI);
+    return pi_handed_over(thread) || failed("UNLOCK_PI did not hand the word to the waiter");
+}
+
+static int pi_requeue(void) {
+    pthread_t thread;
+    requeue_condition = 0;
+    pi_word = 0;
+    pi_thread_tid = 0;
+    pthread_create(&thread, NULL, pi_locker, (void *)(intptr_t)FUTEX_WAIT_REQUEUE_PI);
+    while (!__atomic_load_n(&pi_thread_tid, __ATOMIC_SEQ_CST)) sched_yield();
+    nanosleep(&(struct timespec){ 0, SETTLE_NANOSECONDS }, NULL);
+    long moved = futex_call(&requeue_condition, FUTEX_CMP_REQUEUE_PI, 1, (void *)(intptr_t)INT_MAX, &pi_word, 0);
+    pthread_join(thread, NULL);
+    if (moved != 1 || pi_thread_result != 0) return failed("CMP_REQUEUE_PI to a free word");
+    if (futex_call(&pi_word, FUTEX_LOCK_PI, 0, NULL, NULL, 0) != 0) return failed("LOCK_PI before the second requeue");
+    pi_thread_tid = 0;
+    pthread_create(&thread, NULL, pi_locker, (void *)(intptr_t)FUTEX_WAIT_REQUEUE_PI);
+    while (!__atomic_load_n(&pi_thread_tid, __ATOMIC_SEQ_CST)) sched_yield();
+    nanosleep(&(struct timespec){ 0, SETTLE_NANOSECONDS }, NULL);
+    moved = futex_call(&requeue_condition, FUTEX_CMP_REQUEUE_PI, 1, (void *)(intptr_t)INT_MAX, &pi_word, 0);
+    if (moved != 1) return failed("CMP_REQUEUE_PI onto an owned word");
+    return pi_handed_over(thread) || failed("a requeued waiter did not get the word");
+}
+
+static pthread_mutex_t pi_mutex, robust_mutex;
+static long pi_counter;
+
+static void *pi_mutex_worker(void *argument) {
+    (void)argument;
+    for (int iteration = 0; iteration < PI_ITERATIONS; iteration++) {
+        pthread_mutex_lock(&pi_mutex);
+        pi_counter++;
+        pthread_mutex_unlock(&pi_mutex);
+    }
+    return NULL;
+}
+
+static void *robust_owner(void *argument) {
+    (void)argument;
+    pthread_mutex_lock(&robust_mutex);
+    nanosleep(&(struct timespec){ 0, OWNER_HOLD_NANOSECONDS }, NULL);
+    return NULL;   /* exits holding the mutex */
+}
+
+static int pi_mutexes(void) {
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT);
+    pthread_mutex_init(&pi_mutex, &attributes);
+    pthread_t threads[PI_THREADS];
+    for (int index = 0; index < PI_THREADS; index++) pthread_create(&threads[index], NULL, pi_mutex_worker, NULL);
+    for (int index = 0; index < PI_THREADS; index++) pthread_join(threads[index], NULL);
+    if (pi_counter != PI_THREADS * PI_ITERATIONS) return failed("PTHREAD_PRIO_INHERIT mutex lost an increment");
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    pthread_mutex_init(&robust_mutex, &attributes);
+    pthread_t owner;
+    pthread_create(&owner, NULL, robust_owner, NULL);
+    nanosleep(&(struct timespec){ 0, OWNER_HOLD_NANOSECONDS / 2 }, NULL);
+    int locked = pthread_mutex_lock(&robust_mutex);
+    pthread_join(owner, NULL);
+    if (locked != EOWNERDEAD) return failed("a waiter on a robust PI mutex whose owner died did not get EOWNERDEAD");
+    pthread_mutex_consistent(&robust_mutex);
+    pthread_mutex_unlock(&robust_mutex);
+    return 1;
+}
+
+static void test_priority_inheritance(void) {
+    report("PI-FUTEX", pi_raw_calls() && pi_requeue() && pi_mutexes());
+}
+
 int main(void) {
     test_descriptor_limits();
     test_futex_waitv();
+    test_priority_inheritance();
     return 0;
 }

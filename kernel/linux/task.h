@@ -92,6 +92,11 @@ typedef struct futex_waiter {
     thread_t            *thread;
     struct futex_bucket *bucket;              /* NULL once woken or unqueued; changes on requeue */
     struct futex_waiter *previous, *next;
+    struct futex_pi_state *pi_state;          /* queued for a priority-inheritance word (never matched by FUTEX_WAKE) */
+    futex_key_t          requeue_target;      /* FUTEX_WAIT_REQUEUE_PI: the PI word it may be moved to */
+    uint8_t              requeue_priority_inheritance;
+    uint8_t              lock_acquired;       /* CMP_REQUEUE_PI took the PI word for it */
+    uint8_t              fix_owner_word;      /* handed over at the owner's exit: write our TID into the word */
 } futex_waiter_t;
 
 typedef struct linux_thread {
@@ -109,7 +114,8 @@ typedef struct linux_thread {
     int                   killed;                  /* exit at the next return to user mode */
     int                   call_nonblocking;        /* MSG_DONTWAIT of the running socket call, never stored in the file */
     linux_wait_entry_t    wait_entry;              /* used while sleeping on a linux_wait_queue_t */
-    futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT */
+    futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT and the PI futex calls */
+    struct futex_pi_state *pi_states;              /* contended PI words this thread owns, handed over at exit */
 } linux_thread_t;
 
 linux_thread_t  *linux_current_thread(void);
@@ -158,6 +164,8 @@ void             linux_signal_initialize(void);   /* installs the exception hook
 /* Futex helpers used by thread exit and exec (futex.c) */
 int              futex_wake_address(uint64_t user_address, int count);
 void             futex_release_robust_list(linux_thread_t *thread, int32_t tid);
+/* Hands every contended PI word the thread owns to its first waiter (Linux exit_pi_state_list). */
+void             futex_release_pi_states(linux_thread_t *thread);
 void             linux_thread_release_user_memory(linux_thread_t *thread);
 
 /* RLIMIT_* defaults of the first process; later ones inherit their parent's (system_syscalls.c). */
