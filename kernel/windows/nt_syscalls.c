@@ -5,6 +5,8 @@
 #include "../../kernel/sched/process.h"
 #include "../../kernel/vfs/vfs.h"
 #include "../../kernel/ipc/ipc_bridge.h"
+#include "../../kernel/mm/heap.h"
+#include "../../kernel/mm/user_memory.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -13,6 +15,11 @@
 #define STATUS_NOT_IMPLEMENTED  ((int64_t)(int32_t)0xC0000002)
 #define STATUS_INVALID_HANDLE   ((int64_t)(int32_t)0xC0000008)
 #define STATUS_INVALID_PARAMETER ((int64_t)(int32_t)0xC000000D)
+#define STATUS_ACCESS_VIOLATION ((int64_t)(int32_t)0xC0000005)
+#define STATUS_NO_MEMORY        ((int64_t)(int32_t)0xC0000017)
+#define NT_COPY_CHUNK_SIZE      256
+#define NT_PATH_MAX             1024
+#define NT_READ_CHUNK_SIZE      4096
 
 // ── Helper: is the handle a writable console handle? ─────────────────────────
 
@@ -31,9 +38,6 @@ static int is_console_write_handle(uint64_t handle) {
 //   NT arg2 (rdx) = Buffer virtual address
 //   NT arg3 (r8)  = Length in bytes
 //   NT arg4 (r9)  = 0 (unused)
-//
-// During syscall handling the user pagemap is still active (CR3 unchanged),
-// so user virtual addresses are directly dereferenceable from kernel code.
 
 static int64_t sys_NtWriteFile(uint64_t handle, uint64_t buffer_va,
                                 uint64_t length, uint64_t reserved,
@@ -45,10 +49,12 @@ static int64_t sys_NtWriteFile(uint64_t handle, uint64_t buffer_va,
     }
     if (length == 0) return STATUS_SUCCESS;
 
-    // User pagemap is active – buffer_va is directly accessible.
-    const uint8_t *buf = (const uint8_t *)buffer_va;
-    for (uint64_t i = 0; i < length; i++) {
-        serial_putc(buf[i]);
+    char chunk[NT_COPY_CHUNK_SIZE];
+    for (uint64_t written = 0; written < length; ) {
+        uint64_t size = length - written < sizeof(chunk) ? length - written : sizeof(chunk);
+        if (copy_from_user(chunk, buffer_va + written, size) < 0) return STATUS_ACCESS_VIOLATION;
+        for (uint64_t index = 0; index < size; index++) serial_putc(chunk[index]);
+        written += size;
     }
     return STATUS_SUCCESS;
 }
@@ -92,7 +98,10 @@ static int64_t sys_NtCreateFile(uint64_t handle_ptr, uint64_t access,
                                   uint64_t disposition, uint64_t _a6) {
     (void)access; (void)io_status; (void)disposition; (void)_a6;
 
-    const char *path = (const char *)path_va;
+    char path[NT_PATH_MAX];
+    int64_t path_length = copy_string_from_user(path, path_va, sizeof(path));
+    if (path_length < 0) return STATUS_ACCESS_VIOLATION;
+    if (path_length == (int64_t)sizeof(path)) return STATUS_OBJECT_NAME_NOT_FOUND;
     vnode_t *vn = NULL;
     int flags = VFS_O_RDONLY;
     if (access & 0x40000000) flags = VFS_O_RDWR;   /* GENERIC_WRITE bit */
@@ -104,7 +113,7 @@ static int64_t sys_NtCreateFile(uint64_t handle_ptr, uint64_t access,
     if (idx < 0) return STATUS_NOT_IMPLEMENTED;
 
     int64_t h = ipc_fd_to_handle(idx);
-    if (handle_ptr) *(int64_t *)handle_ptr = h;
+    if (handle_ptr && put_user(h, handle_ptr) < 0) return STATUS_ACCESS_VIOLATION;
     return STATUS_SUCCESS;
 }
 
@@ -124,10 +133,23 @@ static int64_t sys_NtReadFile(uint64_t handle, uint64_t buffer_va,
     ipc_file_t *f = ipc_get(fd);
     if (!f) return STATUS_INVALID_HANDLE;
 
-    uint64_t off = (byte_offset_va) ? *(uint64_t *)byte_offset_va : f->offset;
-    int64_t n = vfs_read(f->vnode, (void *)buffer_va, off, length);
-    if (n > 0) f->offset = off + (uint64_t)n;
-    return (n >= 0) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+    uint64_t off = f->offset;
+    if (byte_offset_va && get_user(off, byte_offset_va) < 0) return STATUS_ACCESS_VIOLATION;
+    uint8_t *bounce = kmalloc(NT_READ_CHUNK_SIZE);
+    if (!bounce) return STATUS_NO_MEMORY;
+    int64_t status = STATUS_SUCCESS;
+    uint64_t total = 0;
+    while (total < length) {
+        uint64_t size = length - total < NT_READ_CHUNK_SIZE ? length - total : NT_READ_CHUNK_SIZE;
+        int64_t n = vfs_read(f->vnode, bounce, off + total, size);
+        if (n < 0) { status = total ? STATUS_SUCCESS : STATUS_INVALID_HANDLE; break; }
+        if (copy_to_user(buffer_va + total, bounce, (uint64_t)n) < 0) { status = STATUS_ACCESS_VIOLATION; break; }
+        total += (uint64_t)n;
+        if ((uint64_t)n < size) break;
+    }
+    kfree(bounce);
+    f->offset = off + total;
+    return status;
 }
 
 // ── NtClose (syscall 0x000F) ──────────────────────────────────────────────────

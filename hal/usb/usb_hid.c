@@ -134,6 +134,7 @@ static void report_received(void *context, uint8_t completion_code, uint32_t len
         hid->needs_restart = 1;
         return;
     }
+    hid->restart_count = 0;   /* the limit counts consecutive failures, not failures over the device's lifetime */
     if (hid->protocol == HID_PROTOCOL_KEYBOARD && length >= KEYBOARD_REPORT_SIZE) keyboard_report_process(hid, hid->report);
     if (hid->protocol == HID_PROTOCOL_MOUSE && length >= MOUSE_REPORT_MINIMUM_SIZE) mouse_report_process(hid->report);
     if (hid->protocol == HID_PROTOCOL_REPORT) hid_report_decode(hid->parsed, hid->report, length, evdev_sink, hid->evdev);

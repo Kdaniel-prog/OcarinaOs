@@ -4,6 +4,8 @@
 /* ELF64 loading into an address space and the initial process stack (argc, argv, envp, auxv). */
 
 #define ELF_INTERPRETER_PATH_MAX 256
+#define ELF_STACK_STRING_LIMIT   (64ULL * 1024)   /* argv + envp + path strings on the initial stack; more is E2BIG */
+#define ELF_ARGUMENT_COUNT_LIMIT 4096             /* strings per argv or envp array; more is E2BIG */
 
 typedef struct elf_image {
     uint64_t entry;

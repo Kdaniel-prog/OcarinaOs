@@ -6,6 +6,7 @@
 #include "../mm/pmm.h"
 #include "../mm/heap.h"
 #include "../mm/vmm.h"
+#include "../lib/random.h"
 #include "../sched/sched.h"
 #include "../sched/process.h"
 #include "../vfs/vfs.h"
@@ -78,6 +79,15 @@ void linux_compatibility_delay_microseconds(unsigned long microseconds) {
 
 unsigned long linux_compatibility_monotonic_nanoseconds(void) {
     return system_timer_nanoseconds();
+}
+
+void linux_compatibility_random_bytes(void *buffer, unsigned long length) {
+    random_bytes(buffer, length);
+}
+
+/* A hardware RNG (virtio-rng) is a full-entropy source, like Linux's hwrng quality 1000. */
+void linux_compatibility_random_add_hardware(const void *data, unsigned long length) {
+    random_add_entropy(data, length, (uint64_t)length * 8);
 }
 
 long linux_compatibility_realtime_offset_nanoseconds(void) {

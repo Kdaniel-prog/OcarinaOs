@@ -11,6 +11,7 @@
 
 #define XHCI_COMPLETION_SUCCESS       1
 #define XHCI_COMPLETION_SHORT_PACKET  13
+#define XHCI_TRANSFER_STUCK           (-2)   /* a timed-out transfer could not be stopped: the device may still use the buffer */
 
 typedef struct xhci_controller xhci_controller_t;
 

@@ -66,7 +66,6 @@ typedef struct drm_client {
 } drm_client_t;
 
 /* drm.c: helpers */
-int  drm_user_range_valid(uint64_t address, uint64_t length);
 void drm_copy(void *destination, const void *source, uint64_t length);
 void drm_zero(void *destination, uint64_t length);
 uint64_t drm_monotonic_microseconds(void);

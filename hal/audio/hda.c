@@ -122,6 +122,7 @@
 #define HDA_CONNECTION_LONG_FORM          0x80
 #define HDA_CONNECTION_LENGTH_MASK        0x7F
 #define HDA_CONNECTION_MAXIMUM            16
+#define HDA_NODE_LIMIT                    256   /* verbs carry an 8-bit node ID */
 #define HDA_PATH_MAXIMUM                  16
 
 #define HDA_AMPLIFIER_SET_OUTPUT          (1u << 15)
@@ -223,6 +224,8 @@ static int hda_response_arrived(void *context) {
 static uint32_t hda_command(uint8_t node, uint32_t verb_and_payload) {
     uint32_t *corb = (uint32_t *)hda_ring_page.virtual_address;
     volatile hda_response_t *rirb = (volatile hda_response_t *)((uint8_t *)hda_ring_page.virtual_address + HDA_RIRB_PAGE_OFFSET);
+    // Responses that arrived after an earlier timeout are dropped, so this verb never takes another verb's answer.
+    hda_rirb_read_pointer = hda_read16(HDA_RIRB_WRITE_POINTER) & HDA_RING_POINTER_MASK;
     hda_corb_write_pointer = (uint16_t)((hda_corb_write_pointer + 1) % hda_corb_entries);
     corb[hda_corb_write_pointer] = ((uint32_t)hda_codec_address << 28) | ((uint32_t)node << 20) | (verb_and_payload & 0xFFFFF);
     dma_memory_barrier();
@@ -316,8 +319,9 @@ static void hda_read_connections(hda_widget_t *widget) {
     for (int entry_index = 0; entry_index < length && entry_index < HDA_CONNECTION_MAXIMUM; entry_index++) {
         if (entry_index % entries_per_response == 0)
             response = hda_command(widget->node, ((uint32_t)HDA_VERB_GET_CONNECTION_ENTRY << 8) | (uint32_t)entry_index);
-        uint32_t entry = response >> ((entry_index % entries_per_response) * entry_bits);
-        widget->connections[widget->connection_count++] = (uint8_t)(entry & node_mask);
+        uint32_t connected = (response >> ((entry_index % entries_per_response) * entry_bits)) & node_mask;
+        // Verbs address 8-bit nodes: a wider long-form ID becomes 0 (the root, never a widget) but keeps its index.
+        widget->connections[widget->connection_count++] = connected < HDA_NODE_LIMIT ? (uint8_t)connected : 0;
     }
 }
 
@@ -325,6 +329,7 @@ static int hda_read_widgets(uint8_t function_group) {
     uint32_t node_count = hda_get_parameter(function_group, HDA_PARAMETER_NODE_COUNT);
     hda_first_widget_node = (uint8_t)(node_count >> 16);
     hda_widget_count = (uint8_t)node_count;
+    if ((uint32_t)hda_first_widget_node + hda_widget_count > HDA_NODE_LIMIT) hda_widget_count = (uint8_t)(HDA_NODE_LIMIT - hda_first_widget_node);
     hda_widgets = (hda_widget_t *)kmalloc(sizeof(hda_widget_t) * hda_widget_count);
     if (!hda_widgets) return 0;
     uint32_t default_input_amplifier = hda_get_parameter(function_group, HDA_PARAMETER_INPUT_AMPLIFIER);
@@ -394,9 +399,11 @@ static void hda_discover_paths(void) {
 
 static uint8_t hda_find_audio_function_group(void) {
     uint32_t root_nodes = hda_get_parameter(0, HDA_PARAMETER_NODE_COUNT);
-    uint8_t first = (uint8_t)(root_nodes >> 16);
-    for (uint8_t node = first; node < first + (uint8_t)root_nodes; node++)
-        if ((hda_get_parameter(node, HDA_PARAMETER_FUNCTION_TYPE) & HDA_FUNCTION_TYPE_MASK) == HDA_FUNCTION_TYPE_AUDIO) return node;
+    uint32_t first = (root_nodes >> 16) & 0xFF, end = first + (root_nodes & 0xFF);
+    if (end > HDA_NODE_LIMIT) end = HDA_NODE_LIMIT;
+    for (uint32_t node = first; node < end; node++)
+        if ((hda_get_parameter((uint8_t)node, HDA_PARAMETER_FUNCTION_TYPE) & HDA_FUNCTION_TYPE_MASK) == HDA_FUNCTION_TYPE_AUDIO)
+            return (uint8_t)node;
     return 0;
 }
 

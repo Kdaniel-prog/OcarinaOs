@@ -2,6 +2,7 @@
 #include "platform/serial.h"
 #include "sched/sched.h"
 #include "sched/process.h"
+#include "mm/user_memory.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -9,6 +10,8 @@
 #define ENOSYS_BSD  78
 #define EBADF_BSD    9
 #define EINVAL_BSD  22
+#define EFAULT_BSD  14
+#define BSD_WRITE_CHUNK_SIZE 256
 
 /* ── macOS syscall numbers (x86_64, BSD class) ───────────────────── */
 #define SYS_exit        1
@@ -31,8 +34,13 @@ static int64_t bsd_write(uint64_t fd, uint64_t buf_va, uint64_t len,
     (void)a4; (void)a5; (void)a6;
     /* fd 1 and 2 map to serial (same as Linux personality) */
     if (fd != 1 && fd != 2) return -EBADF_BSD;
-    const char *p = (const char *)buf_va;
-    for (uint64_t i = 0; i < len; i++) serial_putc(p[i]);
+    char chunk[BSD_WRITE_CHUNK_SIZE];
+    for (uint64_t written = 0; written < len; ) {
+        uint64_t size = len - written < sizeof(chunk) ? len - written : sizeof(chunk);
+        if (copy_from_user(chunk, buf_va + written, size) < 0) return written ? (int64_t)written : -EFAULT_BSD;
+        for (uint64_t index = 0; index < size; index++) serial_putc(chunk[index]);
+        written += size;
+    }
     return (int64_t)len;
 }
 

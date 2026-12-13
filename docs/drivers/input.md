@@ -69,6 +69,8 @@ reports for that device (6 axes including the hat, 12 buttons), then decodes a s
 
 ## Limits
 - At most 32 Input fields per device and 16 mapped usages per field. Report descriptors are at most one page.
+  Logical ranges are handled in 64-bit arithmetic and button arrays are bounded by the key range, so a hostile
+  descriptor (for example Logical Maximum 0x7FFFFFFF) cannot overflow or loop for long; the self-test parses one.
 - Not mapped yet: keyboard and consumer pages on report-protocol devices (multimedia keys), multi-touch (contact
   IDs, `ABS_MT_*`), battery strength, LEDs and force feedback (Output reports).
 - Vendor drivers: Xbox controllers use the vendor class (xpad, INP-2). DualShock and DualSense are HID class and

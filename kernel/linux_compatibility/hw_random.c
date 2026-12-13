@@ -1,10 +1,11 @@
-/* kernel/linux_compatibility/hw_random.c — hardware RNG registration; like Linux's hwrng core it reads early randomness at once. */
+/* kernel/linux_compatibility/hw_random.c — hardware RNG registration; like Linux's hwrng core it feeds early randomness to the kernel pool. */
 #include <linux/hw_random.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
 #include <linux/errno.h>
+#include "kernel_bridge.h"
 
 #define EARLY_RANDOMNESS_BYTES 16
 
@@ -39,6 +40,7 @@ static void hwrng_early_read(struct work_struct *work)
         return;
     }
     count = min(count, EARLY_RANDOMNESS_BYTES);
+    linux_compatibility_random_add_hardware(bytes, (unsigned long)count);
     for (int index = 0; index < count; index++)
         snprintf(&text[index * 2], 3, "%02x", bytes[index]);
     text[count * 2] = '\0';

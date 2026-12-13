@@ -72,9 +72,11 @@ usb_device_t *usb_device_find_child(xhci_controller_t *controller, const usb_dev
 
 /* ── Enumeration ──────────────────────────────────────────────────────────── */
 
+/* A short descriptor fails: the rest of the buffer would be stale data from an earlier request. */
 static int descriptor_read(usb_device_t *device, uint8_t type, uint16_t length) {
-    return usb_control_transfer(device, USB_REQUEST_DIRECTION_IN | USB_REQUEST_RECIPIENT_DEVICE,
-                                USB_REQUEST_GET_DESCRIPTOR, (uint16_t)(type << 8), 0, length);
+    int received = usb_control_transfer(device, USB_REQUEST_DIRECTION_IN | USB_REQUEST_RECIPIENT_DEVICE,
+                                        USB_REQUEST_GET_DESCRIPTOR, (uint16_t)(type << 8), 0, length);
+    return received < length ? -1 : received;
 }
 
 static void location_compute(usb_device_t *device, uint8_t speed) {
@@ -112,7 +114,11 @@ static uint16_t default_packet_size(uint8_t speed) {
 static int control_packet_size_discover(usb_device_t *device) {
     if (descriptor_read(device, USB_DESCRIPTOR_DEVICE, USB_DEVICE_DESCRIPTOR_PREFIX) < 0) return -1;
     uint8_t reported = device->control_buffer[USB_DEVICE_DESCRIPTOR_PREFIX - 1];
-    uint16_t packet_size = device->location.speed == XHCI_SPEED_SUPER ? (uint16_t)(1u << reported) : reported;
+    // Like Linux usb_ep0_reinit: SuperSpeed uses 512 (exponent 9); others need 8, 16, 32 or 64.
+    int super_speed = device->location.speed == XHCI_SPEED_SUPER;
+    uint16_t packet_size = super_speed ? USB_SUPER_SPEED_PACKET_SIZE : reported;
+    if (!super_speed && (reported < USB_FULL_SPEED_PACKET_SIZE || reported > USB_HIGH_SPEED_PACKET_SIZE || (reported & (reported - 1))))
+        return -1;
     if (packet_size == default_packet_size(device->location.speed)) return 0;
     return xhci_control_endpoint_update(device->controller, device->slot_id, packet_size);
 }

@@ -10,7 +10,8 @@ Every CPU has a `per_cpu_t` (`hal/cpu/per_cpu.h`) in `per_cpu_blocks[]`, reached
 idle flag and the active page map. `cpu_initialize_current(index)` (`hal/cpu/cpu.c`) does the same setup on the
 bootstrap CPU and on every application processor (AP): EFER.SCE/NXE, CR4.OSFXSR, its own GDT + TSS, the IDT, GS base,
 the syscall MSRs. It also has two empty hooks, one for a microcode update (backlog INST-2) and one for the
-machine-check banks (REL-3). `gdt_set_tss_rsp0(cpu, stack)` updates only that CPU's TSS. The LAPIC LVTs of each CPU
+machine-check banks (REL-3). `gdt_set_tss_rsp0(cpu, stack)` updates only that CPU's TSS. Each TSS also gets three
+interrupt stacks (IST 1-3, guarded kernel stacks) for #DF, NMI and #MC, see [security.md](security.md#kernel-stacks-sec-7). The LAPIC LVTs of each CPU
 are set by `local_apic_initialize_application_processor()` and the LAPIC timer by
 `system_timer_initialize_application_processor()`.
 
@@ -105,7 +106,9 @@ with its own sleep lock (see below).
 ## TLB shootdown (`hal/cpu/tlb.c`)
 `tlb_shootdown_page(pagemap, address)` flushes the page locally if the page map is active, then sends vector 0xF2 to
 every other online CPU that is not idle and spins until each has run `invlpg` (only if its CR3 matches). Idle CPUs run
-the kernel page map, so they need no IPI. `address_space.c` calls it for `munmap`, `mprotect` and the PTE updates of
+the kernel page map, so they need no IPI. `tlb_shootdown_kernel()` is for kernel-half changes that every page map
+shares: every other online CPU, idle ones included, reloads CR3 (kernel stacks are mapped without the global bit). It
+runs once per 32 freed kernel stacks. `address_space.c` calls it for `munmap`, `mprotect` and the PTE updates of
 the page-fault handler. The spin is bounded by one IPI round trip. A dying process and `execve` switch to another page
 map before the old one is freed.
 
@@ -178,9 +181,6 @@ Not implemented yet. The plan:
 For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then the APs come back online.
 
 ## Known risks and gaps
-- **SEC-2 (double reads of user memory)**: syscalls read user structures in place, sometimes twice (no
-  `copy_from_user` snapshot). With threads now running on other CPUs during a syscall, another thread can change the
-  structure between the check and the use. Not fixed here; tracked as SEC-2.
 - Linux blocking (`kernel/linux/wait.c`) is still separate from `wait_queue_t`; it is protected by the kernel lock,
   and the merge (docs/linux-abi.md) is part of the Linux ABI track.
 - `timerfd`, `poll`, `epoll_wait`, `futex` timeouts still round to 10 ms ticks; only sleeps use the timer queues.

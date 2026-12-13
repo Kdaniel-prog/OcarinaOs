@@ -4,6 +4,7 @@
 #include "../mm/vmm.h"
 #include "../mm/pmm.h"
 #include "../mm/heap.h"
+#include "../mm/kernel_stack.h"
 #include "cpu/spinlock.h"
 #include "platform/serial.h"
 #include <stdint.h>
@@ -13,10 +14,6 @@
 static uint64_t next_task_id = 1;
 static slab_cache_t thread_cache = SLAB_CACHE(thread_t);
 
-/* Kernel stack: 16 KiB, the bottom 512 bytes hold the thread's FXSAVE area. */
-#define KERNEL_STACK_PAGES        4
-#define KERNEL_STACK_SIZE         (KERNEL_STACK_PAGES * 4096ULL)
-#define FPU_STATE_SIZE            512
 #define FPU_CONTROL_WORD_DEFAULT  0x037F   /* x87 FCW after FNINIT */
 #define MXCSR_DEFAULT             0x1F80   /* all SSE exceptions masked */
 #define FXSAVE_MXCSR_OFFSET       24
@@ -92,24 +89,20 @@ thread_t *thread_create(process_t *process, void (*entry)(void)) {
         return NULL;
     }
     memory_zero(thread, sizeof(thread_t));
-    void *stack_physical = pmm_alloc_contiguous(KERNEL_STACK_PAGES);
-    if (!stack_physical) {
+    uint8_t *stack_top = kernel_stack_allocate();
+    if (!stack_top) {
         serial_puts("[PROC] OOM allocating kernel stack\n");
         kfree(thread);
         return NULL;
     }
-    uint8_t *stack_base = (uint8_t *)phys_to_virt((uint64_t)stack_physical);
-    uint8_t *stack_top  = stack_base + KERNEL_STACK_SIZE;
 
     /* Default FPU/SSE state, restored by FXRSTOR on first dispatch. */
-    memory_zero(stack_base, FPU_STATE_SIZE);
-    *(uint16_t *)stack_base = FPU_CONTROL_WORD_DEFAULT;
-    *(uint32_t *)(stack_base + FXSAVE_MXCSR_OFFSET) = MXCSR_DEFAULT;
+    *(uint16_t *)thread->fpu_state = FPU_CONTROL_WORD_DEFAULT;
+    *(uint32_t *)(thread->fpu_state + FXSAVE_MXCSR_OFFSET) = MXCSR_DEFAULT;
 
     thread->tid          = process->threads ? allocate_task_id() : process->pid;
     thread->state        = THREAD_READY;
     thread->kernel_stack = stack_top;
-    thread->fpu_state    = stack_base;
     thread->process      = process;
     sched_initialize_thread(thread);
     sched_prepare_thread_context(thread, stack_top, entry);
@@ -134,7 +127,7 @@ void thread_destroy(thread_t *thread) {
     while (*link && *link != thread) link = &(*link)->identifier_next;
     if (*link) *link = thread->identifier_next;
     spinlock_release_restore(&identifier_lock, flags);
-    pmm_free_contiguous((void *)virt_to_phys(thread->fpu_state), KERNEL_STACK_PAGES);
+    kernel_stack_free(thread->kernel_stack);
     kfree(thread);
 }
 

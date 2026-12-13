@@ -8,6 +8,7 @@
 #include <stddef.h>
 
 #define FLUSH_ALL_ADDRESS UINT64_MAX   /* shootdown_address value: drop every non-global entry */
+#define EVERY_PAGEMAP     0            /* shootdown_pagemap value: a kernel-half change, every CPU flushes */
 
 static spinlock_t shootdown_lock = SPINLOCK_INITIALIZER;
 static volatile uint64_t shootdown_pagemap;
@@ -27,7 +28,7 @@ static void invalidate_page(uint64_t address) {
 
 static void shootdown_interrupt(void *context) {
     (void)context;
-    if (current_pagemap() == shootdown_pagemap) invalidate_page(shootdown_address);
+    if (shootdown_pagemap == EVERY_PAGEMAP || current_pagemap() == shootdown_pagemap) invalidate_page(shootdown_address);
     __atomic_fetch_sub(&shootdown_pending, 1, __ATOMIC_RELEASE);
 }
 
@@ -37,7 +38,7 @@ void tlb_initialize(void) {
 
 /* Skips idle CPUs (kernel page map); waits with interrupts on, so two CPUs that shoot down at once answer each other. */
 static void shootdown(uint64_t pagemap, uint64_t address) {
-    if (current_pagemap() == pagemap) invalidate_page(address);
+    if (pagemap == EVERY_PAGEMAP || current_pagemap() == pagemap) invalidate_page(address);
     per_cpu_t *self = per_cpu_current();
     if (per_cpu_online_mask == (1ULL << self->index)) return;
     spinlock_acquire(&shootdown_lock);
@@ -47,7 +48,8 @@ static void shootdown(uint64_t pagemap, uint64_t address) {
     uint64_t targets = 0;
     uint32_t target_count = 0;
     for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++) {
-        if (cpu == self->index || !(per_cpu_online_mask & (1ULL << cpu)) || per_cpu_blocks[cpu].idle) continue;
+        if (cpu == self->index || !(per_cpu_online_mask & (1ULL << cpu))) continue;
+        if (pagemap != EVERY_PAGEMAP && per_cpu_blocks[cpu].idle) continue;
         targets |= 1ULL << cpu;
         target_count++;
     }
@@ -60,3 +62,4 @@ static void shootdown(uint64_t pagemap, uint64_t address) {
 
 void tlb_shootdown_page(uint64_t pagemap, uint64_t address) { shootdown(pagemap, address); }
 void tlb_shootdown_all(uint64_t pagemap) { shootdown(pagemap, FLUSH_ALL_ADDRESS); }
+void tlb_shootdown_kernel(void) { shootdown(EVERY_PAGEMAP, FLUSH_ALL_ADDRESS); }

@@ -383,8 +383,8 @@ static void switch_to(run_queue_t *queue, per_cpu_t *cpu, thread_t *previous, th
         gdt_set_tss_rsp0(cpu->index, (uint64_t)next->kernel_stack);
     }
     // The kernel never touches SSE, so the live FPU registers belong to the previous thread's user code.
-    if (previous->fpu_state) __asm__ volatile ("fxsave (%0)" :: "r"(previous->fpu_state) : "memory");
-    if (next->fpu_state)     __asm__ volatile ("fxrstor (%0)" :: "r"(next->fpu_state) : "memory");
+    __asm__ volatile ("fxsave (%0)" :: "r"(previous->fpu_state) : "memory");
+    __asm__ volatile ("fxrstor (%0)" :: "r"(next->fpu_state) : "memory");
     msr_write(MSR_FS_BASE, next->fs_base);
     uint64_t pagemap = (uint64_t)next->process->pagemap;
     __atomic_store_n(&cpu->active_pagemap, pagemap, __ATOMIC_SEQ_CST);

@@ -23,30 +23,26 @@ static thread_t *target_thread(int64_t pid) {
 static int64_t sys_sched_setaffinity(int64_t pid, uint64_t size, uint64_t mask_address) {
     if (size < sizeof(uint8_t)) return -EINVAL;
     uint64_t length = size < CPU_MASK_BYTES ? size : CPU_MASK_BYTES;
-    if (!user_range_valid(mask_address, length)) return -EFAULT;
+    uint64_t mask = 0;
+    if (copy_from_user(&mask, mask_address, length) < 0) return -EFAULT;
     thread_t *thread = target_thread(pid);
     if (!thread) return -ESRCH;
-    uint64_t mask = 0;
-    memory_copy(&mask, (const void *)mask_address, length);
     return sched_set_affinity(thread, mask) < 0 ? -EINVAL : 0;
 }
 
 static int64_t sys_sched_getaffinity(int64_t pid, uint64_t size, uint64_t mask_address) {
-    if (size < CPU_MASK_BYTES) return -EINVAL;
-    if (!user_range_valid(mask_address, CPU_MASK_BYTES)) return -EFAULT;
+    if (size < CPU_MASK_BYTES || (size & (sizeof(uint64_t) - 1))) return -EINVAL;
     thread_t *thread = target_thread(pid);
     if (!thread) return -ESRCH;
     uint64_t mask = thread->affinity_mask & sched_online_cpu_mask();
-    memory_copy((void *)mask_address, &mask, CPU_MASK_BYTES);
-    return CPU_MASK_BYTES;
+    return copy_to_user(mask_address, &mask, CPU_MASK_BYTES) < 0 ? -EFAULT : CPU_MASK_BYTES;
 }
 
 static int64_t sys_getcpu(uint64_t cpu_address, uint64_t node_address) {
-    if (cpu_address && !user_range_valid(cpu_address, sizeof(uint32_t))) return -EFAULT;
-    if (node_address && !user_range_valid(node_address, sizeof(uint32_t))) return -EFAULT;
-    if (cpu_address) *(uint32_t *)cpu_address = sched_current_cpu();
-    if (node_address) *(uint32_t *)node_address = 0;
-    return 0;
+    int failed = 0;   /* Linux stores both and then reports any fault */
+    if (cpu_address) failed |= put_user((uint32_t)sched_current_cpu(), cpu_address) < 0;
+    if (node_address) failed |= put_user((uint32_t)0, node_address) < 0;
+    return failed ? -EFAULT : 0;
 }
 
 static int64_t sys_getpriority(int64_t which, int64_t who) {

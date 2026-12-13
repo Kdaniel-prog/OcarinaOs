@@ -49,10 +49,11 @@ typedef struct futex_call {
 
 static futex_bucket_t buckets[FUTEX_BUCKET_COUNT];
 
-/* Key of a user word (address 0 = fault); touching it first lets the page-fault hook map it. */
+/* Key of a user word (address 0 = fault); reading it first lets the page-fault hook map it. */
 static futex_key_t futex_key(uint64_t user_address) {
     address_space_t *space = linux_current_process()->address_space;
-    (void)*(volatile uint32_t *)user_address;
+    uint32_t value;
+    if (get_user(value, user_address) < 0) return (futex_key_t){ 0 };
     memory_region_t *region = address_space_find(space, user_address);
     if (!region) return (futex_key_t){ 0 };
     if (region->kind == REGION_ANONYMOUS || region->kind == REGION_FILE_PRIVATE)
@@ -126,8 +127,9 @@ static void buckets_unlock(futex_bucket_t *first, futex_bucket_t *second) {
 static int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline_tick, uint32_t bitset) {
     if (!bitset) return -EINVAL;
     futex_key_t key = futex_key(address);
-    if (!key.address) return -EFAULT;
-    if (*(volatile uint32_t *)address != expected) return -EAGAIN;
+    uint32_t current;
+    if (!key.address || get_user(current, address) < 0) return -EFAULT;
+    if (current != expected) return -EAGAIN;
     futex_waiter_t *waiter = &linux_current_thread()->futex_waiter;
     *waiter = (futex_waiter_t){ .key = key, .bitset = bitset, .thread = sched_current() };
     futex_bucket_t *bucket = bucket_of(key);
@@ -187,7 +189,9 @@ static int64_t futex_requeue(const futex_call_t *call) {
     if (result < 0) return result;
     futex_key_t key = futex_key(call->address), second_key = futex_key(call->second_address);
     if (!key.address || !second_key.address) return -EFAULT;
-    if (call->command == FUTEX_CMP_REQUEUE && *(volatile uint32_t *)call->address != call->third_value) return -EAGAIN;
+    uint32_t current;
+    if (call->command == FUTEX_CMP_REQUEUE && get_user(current, call->address) < 0) return -EFAULT;
+    if (call->command == FUTEX_CMP_REQUEUE && current != call->third_value) return -EAGAIN;
     return requeue_waiters(key, second_key, count, requeue_count);
 }
 
@@ -195,16 +199,29 @@ static int32_t sign_extend_field(uint32_t field) {
     return (int32_t)(field << (32 - FUTEX_OP_FIELD_BITS)) >> (32 - FUTEX_OP_FIELD_BITS);
 }
 
-/* One locked instruction on the user word (xchg, lock xadd, or a lock cmpxchg loop); returns the old value. */
-static int atomic_operation(volatile uint32_t *word, uint32_t operation, uint32_t argument, uint32_t *old_value) {
+static int operation_known(uint32_t operation) { return operation <= FUTEX_OP_XOR; }
+
+static uint32_t operation_result(uint32_t operation, uint32_t old_value, uint32_t argument) {
     switch (operation) {
-    case FUTEX_OP_SET:  *old_value = __atomic_exchange_n(word, argument, __ATOMIC_SEQ_CST); return 0;
-    case FUTEX_OP_ADD:  *old_value = __atomic_fetch_add(word, argument, __ATOMIC_SEQ_CST); return 0;
-    case FUTEX_OP_OR:   *old_value = __atomic_fetch_or(word, argument, __ATOMIC_SEQ_CST); return 0;
-    case FUTEX_OP_ANDN: *old_value = __atomic_fetch_and(word, ~argument, __ATOMIC_SEQ_CST); return 0;
-    case FUTEX_OP_XOR:  *old_value = __atomic_fetch_xor(word, argument, __ATOMIC_SEQ_CST); return 0;
-    default:            return -ENOSYS;
+    case FUTEX_OP_SET:  return argument;
+    case FUTEX_OP_ADD:  return old_value + argument;
+    case FUTEX_OP_OR:   return old_value | argument;
+    case FUTEX_OP_ANDN: return old_value & ~argument;
+    default:            return old_value ^ argument;
     }
+}
+
+/* A lock cmpxchg loop on the user word (Linux arch_futex_atomic_op_inuser); a fault or read-only page gives -EFAULT. */
+static int atomic_operation(uint64_t address, uint32_t operation, uint32_t argument, uint32_t *old_value) {
+    uint32_t observed;
+    if (get_user(observed, address) < 0) return -EFAULT;
+    for (;;) {
+        uint32_t expected = observed;
+        if (user_compare_exchange_uint32(address, &observed, operation_result(operation, expected, argument)) < 0) return -EFAULT;
+        if (observed == expected) break;
+    }
+    *old_value = observed;
+    return 0;
 }
 
 static int comparison_holds(uint32_t comparison, int32_t old_value, int32_t compare_argument) {
@@ -223,10 +240,9 @@ static int comparison_holds(uint32_t comparison, int32_t old_value, int32_t comp
 static int apply_encoded_operation(uint64_t address, uint32_t encoded) {
     int32_t argument = sign_extend_field(FUTEX_OP_ARGUMENT(encoded));
     if (encoded & FUTEX_OP_ARGUMENT_SHIFT_FLAG) argument = (int32_t)(1u << ((uint32_t)argument & FUTEX_OP_LARGEST_SHIFT));
-    memory_region_t *region = address_space_find(linux_current_process()->address_space, address);
-    if (!region || !(region->protection & PROT_WRITE)) return -EFAULT;
+    if (!operation_known(FUTEX_OP_OPERATION(encoded))) return -ENOSYS;
     uint32_t old_value;
-    int result = atomic_operation((volatile uint32_t *)address, FUTEX_OP_OPERATION(encoded), (uint32_t)argument, &old_value);
+    int result = atomic_operation(address, FUTEX_OP_OPERATION(encoded), (uint32_t)argument, &old_value);
     if (result < 0) return result;
     return comparison_holds(FUTEX_OP_COMPARISON(encoded), (int32_t)old_value,
                             sign_extend_field(FUTEX_OP_COMPARE_ARGUMENT(encoded)));
@@ -249,10 +265,10 @@ static int64_t futex_wait_command(const futex_call_t *call) {
     if (call->clock == CLOCK_REALTIME && call->command != FUTEX_WAIT_BITSET) return -ENOSYS;
     uint64_t deadline_tick = 0;
     if (call->timeout_or_count) {
-        if (!user_range_valid(call->timeout_or_count, sizeof(struct timespec))) return -EFAULT;
-        const struct timespec *timeout = (const struct timespec *)call->timeout_or_count;
-        if (!linux_timespec_valid(timeout)) return -EINVAL;
-        deadline_tick = linux_deadline_from_timespec(timeout, call->clock, call->command == FUTEX_WAIT_BITSET);
+        struct timespec timeout;
+        if (copy_from_user(&timeout, call->timeout_or_count, sizeof(timeout)) < 0) return -EFAULT;
+        if (!linux_timespec_valid(&timeout)) return -EINVAL;
+        deadline_tick = linux_deadline_from_timespec(&timeout, call->clock, call->command == FUTEX_WAIT_BITSET);
     }
     int result = address_check(call->address);
     if (result < 0) return result;
@@ -294,6 +310,57 @@ static int64_t sys_futex(uint64_t address, uint64_t operation, uint64_t value,
     }
 }
 
+/* Linux handle_futex_death: a lock word still owned by the dying thread gets OWNER_DIED and wakes one waiter. */
+static int robust_futex_release(uint64_t address, int32_t tid, int priority_inheritance, int pending) {
+    uint32_t value;
+    if ((address & (sizeof(uint32_t) - 1)) || get_user(value, address) < 0) return -EFAULT;
+    if (pending && !priority_inheritance && !value) {
+        futex_wake_address(address, 1);
+        return 0;
+    }
+    while ((value & FUTEX_TID_MASK) == (uint32_t)tid) {
+        uint32_t observed = value;
+        if (user_compare_exchange_uint32(address, &observed, (value & FUTEX_WAITERS) | FUTEX_OWNER_DIED) < 0) return -EFAULT;
+        if (observed == value) {
+            if (!priority_inheritance && (value & FUTEX_WAITERS)) futex_wake_address(address, 1);
+            return 0;
+        }
+        value = observed;
+    }
+    return 0;
+}
+
+/* An entry's low bit marks a priority-inheritance lock (Linux fetch_robust_entry). */
+static int robust_entry_fetch(uint64_t user_address, uint64_t *entry, int *priority_inheritance) {
+    uint64_t value;
+    if (get_user(value, user_address) < 0) return -EFAULT;
+    *entry = value & ~1ULL;
+    *priority_inheritance = value & 1;
+    return 0;
+}
+
+/* Linux exit_robust_list: runs at exit and exec while the thread's address space is still mapped. */
+void futex_release_robust_list(linux_thread_t *thread, int32_t tid) {
+    uint64_t head = thread->robust_list_head;
+    thread->robust_list_head = 0;
+    uint64_t entry, pending;
+    int64_t futex_offset;
+    int priority_inheritance, pending_priority_inheritance;
+    if (!head || robust_entry_fetch(head, &entry, &priority_inheritance) < 0 ||
+        get_user(futex_offset, head + sizeof(uint64_t)) < 0 ||
+        robust_entry_fetch(head + 2 * sizeof(uint64_t), &pending, &pending_priority_inheritance) < 0) return;
+    for (int limit = ROBUST_LIST_LIMIT; entry != head && limit > 0; limit--) {
+        uint64_t next;
+        int next_priority_inheritance;
+        int fetched = robust_entry_fetch(entry, &next, &next_priority_inheritance);
+        if (entry != pending && robust_futex_release(entry + (uint64_t)futex_offset, tid, priority_inheritance, 0) < 0) return;
+        if (fetched < 0) return;
+        entry = next;
+        priority_inheritance = next_priority_inheritance;
+    }
+    if (pending) robust_futex_release(pending + (uint64_t)futex_offset, tid, pending_priority_inheritance, 1);
+}
+
 static int64_t sys_set_robust_list(uint64_t head, uint64_t length) {
     if (length != 3 * sizeof(uint64_t)) return -EINVAL;
     linux_current_thread()->robust_list_head = head;
@@ -303,11 +370,8 @@ static int64_t sys_set_robust_list(uint64_t head, uint64_t length) {
 static int64_t sys_get_robust_list(int64_t tid, uint64_t head_address, uint64_t length_address) {
     linux_thread_t *thread = tid ? linux_thread_find((int32_t)tid) : linux_current_thread();
     if (!thread) return -ESRCH;
-    if (!user_range_valid(head_address, sizeof(uint64_t)) || !user_range_valid(length_address, sizeof(uint64_t)))
-        return -EFAULT;
-    *(uint64_t *)head_address = thread->robust_list_head;
-    *(uint64_t *)length_address = 3 * sizeof(uint64_t);
-    return 0;
+    if (put_user((uint64_t)(3 * sizeof(uint64_t)), length_address) < 0) return -EFAULT;   /* Linux order: length, then head */
+    return put_user(thread->robust_list_head, head_address);
 }
 
 void linux_register_futex_syscalls(syscall_fn_t *table) {

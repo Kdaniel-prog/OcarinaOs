@@ -1,4 +1,4 @@
-/* Filesystem smoke test (glibc -static, autostart of make test step 12): partitions, ext4 write + journal, exFAT, NTFS. */
+/* Filesystem smoke test (glibc -static, autostart of make test step 12): partitions, ext4 write + journal + fill, exFAT, NTFS, 4Kn. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -18,6 +18,14 @@
 #define LINE_MAXIMUM          256
 #define FAT_FILLER_BYTES      (1024 * 1024)
 #define DURABLE_TEXT          "OCARINA-DURABLE-AFTER-FSYNC\n"
+#define FILL_FILES            300                    /* the fill volume has 16 inodes per group */
+#define FILL_CHUNK_BYTES      (128 * 1024)
+#define FILL_PERCENT          95
+#define SPARSE_FILE_BYTES     (40ULL << 30)
+#define SPARSE_STEP_BYTES     (128ULL << 20)
+#define SPARSE_CHUNK_BYTES    4096
+#define EXT4_1K_MAXIMUM_BYTES (4294967295ULL * 1024)  /* Linux ext4_max_size for 1 KiB blocks with huge_file */
+#define SECTOR_4KN_TEXT       "OCARINA-4KN-OK\n"
 
 static void report(const char *name, int passed, const char *detail) {
     if (passed) printf("OCARINA-%s-OK\n", name);
@@ -70,7 +78,7 @@ static void fill_pattern(unsigned char *data, size_t length, unsigned seed) {
 
 static void test_partitions(void) {
     static const char *const mounts[] = { "/mnt/nvme0n1p1", "/mnt/nvme0n1p2", "/mnt/nvme0n1p3", "/mnt/nvme0n1p4",
-                                          "/mnt/vda1", "/mnt/vda5", "/mnt/vda6" };
+                                          "/mnt/nvme0n1p5", "/mnt/vda1", "/mnt/vda5", "/mnt/vda6" };
     int passed = 1;
     for (size_t index = 0; index < sizeof(mounts) / sizeof(mounts[0]); index++) passed &= is_directory(mounts[index]);
     struct stat status;
@@ -142,6 +150,74 @@ static void test_ext4(void) {
     int descriptor = open("/mnt/nvme0n1p4/refused.txt", O_WRONLY | O_CREAT, 0644);
     report("EXT4-ERRORS-READ-ONLY", descriptor < 0 && errno == EROFS, "a volume with the error flag accepted a write");
     if (descriptor >= 0) close(descriptor);
+}
+
+/* ── ext4 on a fresh lazy mkfs.ext4 volume: every group's inodes and blocks, batched delete, file size limits ── */
+
+static int create_many_files(const char *root) {
+    char path[LINE_MAXIMUM];
+    snprintf(path, sizeof(path), "%s/files", root);
+    if (mkdir(path, 0755) != 0) return 0;
+    for (int number = 1; number <= FILL_FILES; number++) {
+        snprintf(path, sizeof(path), "%s/files/file-%03d.txt", root, number);
+        if (!write_file(path, path, strlen(path))) return 0;
+    }
+    return 1;
+}
+
+/* Writes until ENOSPC; returns the bytes written, or 0 when writing stopped for another reason. */
+static unsigned long long fill_volume(const char *path) {
+    static unsigned char chunk[FILL_CHUNK_BYTES];
+    int descriptor = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (descriptor < 0) return 0;
+    fill_pattern(chunk, sizeof(chunk), 11);
+    unsigned long long total = 0;
+    ssize_t count;
+    while ((count = write(descriptor, chunk, sizeof(chunk))) > 0) total += (unsigned long long)count;
+    int full = count < 0 && errno == ENOSPC;
+    int synced = fsync(descriptor) == 0;
+    close(descriptor);
+    return full && synced ? total : 0;
+}
+
+static void test_ext4_fill(void) {
+    char text[LINE_MAXIMUM] = {0};
+    unsigned long long free_bytes = read_file("/mnt/sda/sdb-free-bytes.txt", text, sizeof(text) - 1) > 0 ? strtoull(text, NULL, 10) : 0;
+    int passed = free_bytes && create_many_files("/mnt/sdb");
+    unsigned long long written = passed ? fill_volume("/mnt/sdb/fill.bin") : 0;
+    passed &= written >= free_bytes / 100 * FILL_PERCENT;
+    passed &= unlink("/mnt/sdb/fill.bin") == 0;
+    unsigned char *data = malloc(LARGE_FILE_BYTES);
+    passed &= data != NULL;
+    if (data) {
+        fill_pattern(data, LARGE_FILE_BYTES, 13);
+        passed &= write_file("/mnt/sdb/after-delete.bin", data, LARGE_FILE_BYTES) &&
+                  file_equals("/mnt/sdb/after-delete.bin", data, LARGE_FILE_BYTES);
+        free(data);
+    }
+    report("EXT4-FILL", passed, "lazy groups not used, volume not filled or delete failed");
+}
+
+static void test_ext4_file_size(void) {
+    static unsigned char chunk[SPARSE_CHUNK_BYTES];
+    int descriptor = open("/mnt/sdb/sparse.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int passed = descriptor >= 0;
+    passed &= pwrite(descriptor, chunk, 1, (off_t)EXT4_1K_MAXIMUM_BYTES) < 0 && errno == EFBIG;
+    passed &= ftruncate(descriptor, (off_t)EXT4_1K_MAXIMUM_BYTES + 1) < 0 && errno == EFBIG;
+    for (unsigned long long offset = 0; passed && offset < SPARSE_FILE_BYTES; offset += SPARSE_STEP_BYTES)
+        passed &= pwrite(descriptor, chunk, sizeof(chunk), (off_t)offset) == (ssize_t)sizeof(chunk);
+    struct stat status;
+    passed &= ftruncate(descriptor, (off_t)SPARSE_FILE_BYTES) == 0 && fstat(descriptor, &status) == 0 &&
+              (unsigned long long)status.st_size == SPARSE_FILE_BYTES;
+    if (descriptor >= 0) close(descriptor);
+    passed &= unlink("/mnt/sdb/sparse.bin") == 0;
+    report("EXT4-FILE-SIZE", passed, "EFBIG not returned, or the sparse file could not be written or deleted");
+}
+
+static void test_4kn(void) {
+    int passed = file_equals("/mnt/nvme1n1/sector4k.txt", SECTOR_4KN_TEXT, sizeof(SECTOR_4KN_TEXT) - 1) &&
+                 write_file("/mnt/nvme1n1/written.txt", "written\n", 8) && file_equals("/mnt/nvme1n1/written.txt", "written\n", 8);
+    report("4KN", passed, "ext4 on the 4096-byte-sector disk");
 }
 
 /* ── exFAT, NTFS, FAT ────────────────────────────────────────────────── */
@@ -219,6 +295,7 @@ static void test_corrupted_volumes(void) {
     passed &= read_ends_with_io_error("/mnt/vdb2/cyclic.txt") && refuses_writes("/mnt/vdb2/new");
     passed &= file_equals("/mnt/vdb3/backup.txt", "OCARINA-BACKUP-SUPERBLOCK-OK\n", 29) && refuses_writes("/mnt/vdb3/new");
     passed &= read_ends_with_io_error("/mnt/vdb4/file.txt") && refuses_writes("/mnt/vdb4/new");
+    passed &= refuses_writes("/mnt/nvme0n1p5/new");
     report("CORRUPTED-VOLUMES", passed, "a corrupted volume was mounted writable or a read did not fail with EIO");
 }
 
@@ -238,6 +315,9 @@ int main(int argument_count, char **arguments) {
     if (argument_count == 3 && strcmp(arguments[1], "--write-pattern") == 0) return write_ntfs_pattern(arguments[2]);
     test_partitions();
     test_ext4();
+    test_ext4_fill();
+    test_ext4_file_size();
+    test_4kn();
     test_exfat();
     test_ntfs();
     test_fat_rename();

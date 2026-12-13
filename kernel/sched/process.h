@@ -14,6 +14,8 @@ typedef enum {
     PERSONALITY_MACOS   = 3, // Mach-O / Mach+BSD ABI
 } personality_t;
 
+#define THREAD_FPU_STATE_SIZE 512   // FXSAVE area
+
 // ── Thread state ──────────────────────────────────────────────────────────────
 
 typedef enum {
@@ -34,8 +36,7 @@ typedef struct thread {
     uint64_t        tid;
     volatile thread_state_t state;
     uint64_t        saved_stack_pointer; // context_switch keeps RFLAGS and callee-saved registers below it
-    uint8_t        *kernel_stack;    // points to TOP of the kernel stack
-    uint8_t        *fpu_state;       // 512-byte FXSAVE area at the bottom of the kernel stack
+    uint8_t        *kernel_stack;    // points to TOP of the kernel stack (kernel/mm/kernel_stack.c)
     uint64_t        fs_base;         // user FS base (TLS), loaded on every switch
     struct process *process;
     struct thread  *finished_next;   // finished-thread list, after the last switch away (sched.c)
@@ -66,6 +67,7 @@ typedef struct thread {
     timer_event_t   sleep_timer;          // deadline of sched_block_current
     uint32_t        kernel_lock_depth;
     struct thread  *kernel_lock_next;
+    uint8_t         fpu_state[THREAD_FPU_STATE_SIZE] __attribute__((aligned(16)));   // FXSAVE area
 } thread_t;
 
 // ── Process Control Block ─────────────────────────────────────────────────────

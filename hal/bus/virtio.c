@@ -41,6 +41,7 @@
 #define VIRTQUEUE_USED_ALIGNMENT          4
 #define VIRTIO_PAGE_SIZE                  4096
 #define VIRTIO_RESET_TIMEOUT_MICROSECONDS 1000000
+#define VIRTIO_RESET_TIMEOUT_MILLISECONDS 1000
 
 static uint8_t common_read8(virtio_device_t *device, uint32_t offset) { return device->common[offset]; }
 static uint16_t common_read16(virtio_device_t *device, uint32_t offset) { return *(volatile uint16_t *)(device->common + offset); }
@@ -99,6 +100,11 @@ int64_t virtio_transport_negotiate(virtio_device_t *device, uint32_t wanted_feat
     common_write8(device, VIRTIO_COMMON_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK);
     if (!(common_read8(device, VIRTIO_COMMON_DEVICE_STATUS) & VIRTIO_STATUS_FEATURES_OK)) return -1;
     return accepted_features;
+}
+
+int virtio_transport_reset(virtio_device_t *device) {
+    common_write8(device, VIRTIO_COMMON_DEVICE_STATUS, 0);
+    return SLEEP_UNTIL(common_read8(device, VIRTIO_COMMON_DEVICE_STATUS) == 0, VIRTIO_RESET_TIMEOUT_MILLISECONDS);
 }
 
 /* On a shared INTx line the ISR read both tells whether this device interrupted and deasserts the line. */
