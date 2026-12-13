@@ -1,7 +1,7 @@
 # Kernel security hardening
 
 This page describes how the kernel protects itself from user programs: safe access to user memory, CPU protection bits,
-and the related tests. Tickets: SEC-1 to SEC-7 in [backlog.md](backlog.md).
+users and capabilities, and the related tests. Tickets: SEC-1 to SEC-8 in [backlog.md](backlog.md).
 
 ## User memory (SEC-2)
 Kernel code never dereferences a user pointer. Every read or write of user memory goes through the helpers in
@@ -190,7 +190,59 @@ brk start, with Linux's entropy. The table and the `ADDR_NO_RANDOMIZE` opt-out a
 The bootstrap CPU prints what it enabled, for example `[CPU] SMEP SMAP UMIP on`, or
 `[CPU] no SMEP, SMAP or UMIP on this CPU`.
 
+## Credentials (SEC-8)
+`kernel/linux/credentials.c` follows Linux `struct cred`: real, effective, saved and filesystem UID and GID, the
+supplementary groups (sorted with heap sort, searched with binary search, shared by reference count), the five
+capability sets (inheritable, permitted, effective, bounding, ambient; capabilities 0 to 40 like Linux 6.x) and the
+securebits. Credentials belong to a thread (`linux_thread_t.credentials`, Linux `task->cred`), are shared with
+reference counts, and never change once installed: a change copies them, edits the copy and installs it
+(`credentials_copy` + `linux_credentials_commit`, Linux `prepare_creds`/`commit_creds`). glibc applies `set*id` to all
+threads with its `SIGSETXID` broadcast, as on Linux. init starts as root with every capability, and children inherit
+their creator's credentials.
+
+- **IDs** (`kernel/linux/credential_syscalls.c`, Linux `kernel/sys.c`): `setuid`, `setgid`, `setreuid`, `setregid`,
+  `setresuid`, `setresgid`, `setfsuid`, `setfsgid`, `setgroups`/`getgroups` with Linux's rules: without `CAP_SETUID`
+  (`CAP_SETGID`) a process may only pick one of its current real, effective or saved IDs; `-1` keeps an ID;
+  `setuid(-1)` is `EINVAL`; `setfsuid` returns the old value either way; `setgroups` needs `CAP_SETGID` (`EPERM`) and at
+  most 65536 groups (`EINVAL`). Capabilities follow the UIDs like Linux `cap_emulate_setxuid`: leaving every root UID
+  clears permitted and effective (permitted stays with `PR_SET_KEEPCAPS`) and ambient; leaving effective UID 0 clears
+  effective; returning to it restores effective from permitted; `setfsuid` drops or restores the filesystem
+  capabilities. `SECBIT_NO_SETUID_FIXUP` turns this off.
+- **Capabilities:** `capget`/`capset` (versions 1, 2, 3; an unknown version gets version 3 written back and `EINVAL`,
+  a `NULL` data pointer probes), with `cap_capset`'s rules (no new permitted bits, effective within permitted,
+  inheritable within inheritable|permitted unless `CAP_SETPCAP`, and within the bounding set). `prctl`:
+  `PR_CAPBSET_READ`/`DROP`, `PR_CAP_AMBIENT` (`IS_SET`, `RAISE`, `LOWER`, `CLEAR_ALL`), `PR_GET`/`SET_KEEPCAPS`,
+  `PR_GET`/`SET_SECUREBITS` (with the lock bits), `PR_GET`/`SET_NO_NEW_PRIVS` (per thread, inherited, never cleared).
+- **execve** (Linux `bprm_fill_uid` + `cap_bprm_creds_from_file`; files have no capability attributes): a set-user-ID
+  file sets the effective UID to its owner, a set-group-ID file with group execute the effective GID, both ignored
+  under `no_new_privs`. Root (real or effective, unless `SECBIT_NOROOT`) gets bounding|inheritable as permitted, and
+  effective root gets them as effective too; others keep only their ambient set. With `no_new_privs`, an exec that
+  would change IDs or add capabilities falls back to the real IDs and the old permitted set. Saved and filesystem IDs
+  follow the effective ones, a set-ID exec clears the ambient set and the personality flags of `PER_CLEAR_ON_SETID`
+  (so `ADDR_NO_RANDOMIZE` cannot reach a set-user-ID program), `SECBIT_KEEP_CAPS` is cleared. The auxiliary vector
+  carries `AT_UID`, `AT_EUID`, `AT_GID`, `AT_EGID` and `AT_SECURE` (set for a set-ID exec or a non-root exec that
+  gains capabilities), which makes glibc ignore `LD_*` variables.
+- **Permission checks:** `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo` need the same real or saved UID as the target's
+  real or saved UID (sender's real or effective), or `CAP_KILL`; `SIGCONT` within the session is always allowed
+  (Linux `check_kill_permission`). `kill(pid)` reports `EPERM`, a process group succeeds if one member got the signal,
+  `kill(-1)` counts refusals as sent. `setpgid` follows Linux (only the caller or its own child, `EACCES` once the
+  child called `execve`, `EPERM` across sessions, for a session leader, or for a group that does not exist in the
+  session). `prlimit64` on another process needs all its real, effective and saved IDs equal to the caller's real ones,
+  or `CAP_SYS_RESOURCE`. `sched_setaffinity` and `setpriority` on another user's thread need `CAP_SYS_NICE` (`EPERM`),
+  and lowering a nice value needs it too (`EACCES`, as `RLIMIT_NICE` is 0). `reboot` needs `CAP_SYS_BOOT`,
+  `clock_settime`/`settimeofday`/`adjtimex` `CAP_SYS_TIME`, network interface changes and netlink multicast groups
+  `CAP_NET_ADMIN`, DRM master without having been master before `CAP_SYS_ADMIN`.
+- No user namespaces yet (SEC-12): every ID is a global kernel ID.
+
 ## Tests
+- `OCARINA-ABI-CREDENTIALS-OK` (`tools/test/process_security_test.c`, step 6): forked children drop to uid 1000 and
+  check that `setuid(0)`, `setreuid(-1, 0)`, `setresuid(0, -1, -1)`, `setgid(0)` and `setgroups` fail with `EPERM`,
+  that root processes (init, the parent) cannot be signalled, that `setpriority`, `prlimit` and `sched_setaffinity`
+  on the parent and a lower nice value fail, that `reboot` is `EPERM` and that capabilities are gone; supplementary
+  groups read back sorted; a saved UID 0 lets `seteuid(0)` restore the effective capabilities; `PR_SET_KEEPCAPS` keeps
+  permitted, `capset` raises `CAP_KILL` from it and cannot add new bits; `capget` version probing, `no_new_privs`,
+  `PR_CAPBSET_DROP` (a root exec then lacks the dropped capability), and a set-user-ID root copy of the test run by
+  uid 1000 (euid 0, saved 0, `AT_SECURE` 1, `AT_UID`/`AT_EUID`), which `no_new_privs` disables.
 - `OCARINA-ABI-USER-MEMORY-OK` (`tools/test/linux_abi_test.c`, step 6): `read`, `uname`, `rt_sigprocmask`,
   `clock_gettime`, `write`, `sendmsg` (bad header and bad payload) and `execve` (bad path, and a bad argv string in a
   forked child that must survive) with unmapped, read-only, `PROT_NONE`, kernel, non-canonical and last-canonical-page

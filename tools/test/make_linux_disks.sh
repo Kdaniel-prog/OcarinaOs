@@ -34,7 +34,7 @@ cat "/mnt/sdb/Long File Name.txt"
 echo OCARINA-FAT-WRITE-OK >/mnt/sdb/written.txt
 cat /mnt/sdb/written.txt
 busybox sh -c 'echo OCARINA-BUSYBOX-OK; ls /'
-process_security_test
+/mnt/sda/bin/process_security_test
 kill -TERM 1
 EOF
 chmod +x "$disk_root/ocarina-autostart"

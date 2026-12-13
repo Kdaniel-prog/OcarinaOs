@@ -29,7 +29,6 @@
 #define NANOSECONDS_PER_MICROSECOND 1000
 #define DRM_IOCTL_RENDER_ALLOW  1      /* Linux DRM_RENDER_ALLOW */
 #define DRM_IOCTL_MASTER        2      /* Linux DRM_MASTER: only the current master may call it */
-#define ROOT_USER_ID            0
 
 typedef int64_t (*drm_ioctl_handler_t)(drm_file_t *file, void *data);
 typedef struct {
@@ -180,10 +179,10 @@ static int64_t drm_set_client_cap(drm_file_t *file, void *data) {
     }
 }
 
-/* Like Linux drm_master_check_perm: root, or the opener of a file that was master before. */
+/* Like Linux drm_master_check_perm: CAP_SYS_ADMIN, or the opener of a file that was master before. */
 static int64_t master_permission_check(const drm_file_t *file) {
     linux_process_t *process = linux_current_process();
-    if (!process || process->uid == ROOT_USER_ID) return 0;
+    if (!process || capable(CAP_SYS_ADMIN)) return 0;
     return file->was_master && file->opener_process_id == linux_pid(process) ? 0 : -EACCES;
 }
 

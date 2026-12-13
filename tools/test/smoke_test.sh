@@ -132,6 +132,7 @@ abi_checks=(
     "OCARINA-BUSYBOX-OK|busybox sh runs"
     "OCARINA-ABI-INIT-OK|init: orphans reparented to PID 1 and to a subreaper, PID 1 survives SIGKILL, /tmp 1777, reboot magic"
     "[init] restarted compositor|init restarts a killed compositor within 2 s"
+    "OCARINA-ABI-CREDENTIALS-OK|credentials: setuid(1000) cannot regain root or signal root, saved IDs, KEEPCAPS, capget/capset, no_new_privs, bounding set, set-user-ID exec and AT_SECURE"
     "reboot: Power down|init: SIGTERM stops every process, syncs and powers off"
 )
 leak_checks=(

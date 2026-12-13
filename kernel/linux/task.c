@@ -54,6 +54,31 @@ linux_process_t *linux_process_table(void) { return process_table; }
 
 linux_process_t *linux_init_process(void) { return init_process; }
 
+const credentials_t *linux_process_credentials(linux_process_t *process) {
+    const credentials_t *any = NULL;
+    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
+        if (thread->state == THREAD_DEAD) continue;
+        if (thread->tid == process->process->pid) return thread->linux_thread->credentials;
+        if (!any) any = thread->linux_thread->credentials;
+    }
+    return any;
+}
+
+int linux_may_signal(linux_process_t *target) {
+    const credentials_t *sender = current_credentials();
+    const credentials_t *receiver = linux_process_credentials(target);
+    if (!receiver) return 1;
+    return sender->euid == receiver->suid || sender->euid == receiver->uid ||
+           sender->uid == receiver->suid || sender->uid == receiver->uid || credentials_capable(sender, CAP_KILL);
+}
+
+void linux_credentials_commit(credentials_t *credentials) {
+    linux_thread_t *thread = linux_current_thread();
+    credentials_t *old = thread->credentials;
+    thread->credentials = credentials;
+    credentials_put(old);
+}
+
 linux_process_t *linux_process_find(int32_t pid) {
     process_t *process = pid > 0 ? process_find_by_id((uint64_t)pid) : NULL;
     if (!process || process->personality != PERSONALITY_LINUX) return NULL;
@@ -110,8 +135,6 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         linux->session        = parent->session;
         linux->umask          = parent->umask;
         linux->execution_domain = parent->execution_domain;
-        linux->uid            = parent->uid;
-        linux->gid            = parent->gid;
         memory_copy(linux->command_name, parent->command_name, sizeof(linux->command_name));
         string_copy(linux->current_directory, parent->current_directory, VFS_PATH_MAX);
         string_copy(linux->executable_path, parent->executable_path, VFS_PATH_MAX);
@@ -135,7 +158,7 @@ static void linux_thread_start(void) {
     __builtin_unreachable();
 }
 
-linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t *frame) {
+linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t *frame, credentials_t *credentials) {
     linux_thread_t *linux = kmalloc(sizeof(linux_thread_t));
     if (!linux) return NULL;
     thread_t *thread = thread_create(process->process, linux_thread_start);
@@ -144,6 +167,7 @@ linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t
     linux->thread  = thread;
     linux->process = process;
     linux->alternate_stack.ss_flags = SS_DISABLE;
+    linux->credentials = credentials_get(credentials);
     thread->linux_thread = linux;
 
     /* Kernel stack: the user trap frame at the top, the scheduler's start frame right below it. */
@@ -199,6 +223,7 @@ void linux_process_release(linux_process_t *process) {
 void linux_thread_release(thread_t *thread) {
     linux_process_t *process = thread->linux_thread->process;
     signal_pending_clear(&thread->linux_thread->pending, process);
+    credentials_put(thread->linux_thread->credentials);
     kfree(thread->linux_thread);
     thread_destroy(thread);
     if (!process->process->threads) release_address_space(process);
@@ -227,7 +252,7 @@ static void notify_parent(linux_process_t *process) {
         signal_information_t information = {
             .code       = (status & 0x7F) ? CLD_KILLED : CLD_EXITED,
             .sender_pid = linux_pid(process),
-            .sender_uid = process->uid,
+            .sender_uid = process->exit_uid,
             .status     = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF),
         };
         signal_send_process(parent, process->exit_signal, &information);
@@ -267,6 +292,7 @@ static void __attribute__((noreturn)) init_exited(int32_t wait_status) {
 /* The address space stays until the reaper frees the last thread: a CPU may still run on it until then. */
 static void process_finish(linux_process_t *process, int32_t wait_status) {
     if (process == init_process) init_exited(wait_status);
+    process->exit_uid = current_credentials()->uid;
     if (process->files) { fd_table_release(process->files); process->files = NULL; }
     reparent_children(process);
     process->wait_status = wait_status;
@@ -327,7 +353,9 @@ int linux_start_init(const char *path) {
     trap_frame_t frame;
     memory_set(&frame, 0, sizeof(frame));
     int64_t result = linux_exec(process, path, arguments, environment, &frame);
-    linux_thread_t *thread = result < 0 ? NULL : linux_thread_create(process, &frame);
+    credentials_t *root = credentials_create_root();
+    linux_thread_t *thread = result < 0 || !root ? NULL : linux_thread_create(process, &frame, root);
+    credentials_put(root);
     if (!thread) {
         linux_process_release(process);
         return result < 0 ? (int)result : -ENOMEM;

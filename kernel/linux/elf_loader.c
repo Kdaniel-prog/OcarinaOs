@@ -154,8 +154,10 @@ static uint64_t cpu_feature_bits(void) {
     return edx;
 }
 
-int64_t elf_build_stack(address_space_t *space, const char *const *argv, const char *const *envp,
-                        const elf_image_t *main_image, uint64_t interpreter_base, const char *executable_path) {
+int64_t elf_build_stack(address_space_t *space, const elf_stack_request_t *stack_request) {
+    const char *const *argv = stack_request->argv, *const *envp = stack_request->envp;
+    const elf_image_t *main_image = stack_request->main_image;
+    const char *executable_path = stack_request->executable_path;
     region_request_t request = {
         .address = space->layout.stack_top - STACK_INITIAL_SIZE, .length = STACK_INITIAL_SIZE, .fixed = 1,
         .protection = PROT_READ | PROT_WRITE, .kind = REGION_ANONYMOUS, .grows_down = 1,
@@ -216,17 +218,17 @@ int64_t elf_build_stack(address_space_t *space, const char *const *argv, const c
         AT_PHENT,  sizeof(elf64_phdr_t),
         AT_PHNUM,  main_image->program_header_count,
         AT_PAGESZ, USER_PAGE_SIZE,
-        AT_BASE,   interpreter_base,
+        AT_BASE,   stack_request->interpreter_base,
         AT_FLAGS,  0,
         AT_ENTRY,  main_image->entry,
-        AT_UID,    0,
-        AT_EUID,   0,
-        AT_GID,    0,
-        AT_EGID,   0,
+        AT_UID,    stack_request->uid,
+        AT_EUID,   stack_request->euid,
+        AT_GID,    stack_request->gid,
+        AT_EGID,   stack_request->egid,
         AT_PLATFORM, platform_address,
         AT_HWCAP,  cpu_feature_bits(),
         AT_CLKTCK, CLOCK_TICKS_PER_SECOND,
-        AT_SECURE, 0,
+        AT_SECURE, (uint64_t)stack_request->secure,
         AT_RANDOM, random_address,
         AT_EXECFN, execfn_address,
         AT_NULL,   0,

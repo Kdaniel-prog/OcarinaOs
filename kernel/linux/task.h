@@ -4,6 +4,7 @@
 #include "wait.h"
 #include "fd.h"
 #include "address_space.h"
+#include "credentials.h"
 #include "cpu/trap_frame.h"
 #include "../../kernel/sched/process.h"
 /* Linux processes (thread groups) and threads. See docs/linux-abi.md. */
@@ -62,6 +63,8 @@ typedef struct linux_process {
     int                     exec_in_progress;  /* a thread is in execve and waits for the others to be freed */
     int                     child_subreaper;   /* PR_SET_CHILD_SUBREAPER: orphaned descendants are reparented here */
     int                     unkillable;        /* init: signals with the default action are dropped (Linux SIGNAL_UNKILLABLE) */
+    int                     executed;          /* called execve since fork: setpgid from the parent fails (Linux !PF_FORKNOEXEC) */
+    uint32_t                exit_uid;          /* real UID of the last thread, for the parent's SIGCHLD and waitid */
     address_space_t        *address_space;
     fd_table_t             *files;
     signal_handlers_t      *signal_handlers;
@@ -72,7 +75,6 @@ typedef struct linux_process {
     linux_wait_queue_t      thread_released;   /* the reaper freed one of the threads (execve waits here) */
     uint32_t                umask;
     uint32_t                execution_domain;   /* Linux personality(2) value, kept across fork and exec */
-    uint32_t                uid, gid;
     char                    command_name[16];
     char                    current_directory[VFS_PATH_MAX];
     char                    executable_path[VFS_PATH_MAX];
@@ -108,6 +110,8 @@ typedef struct linux_thread {
     int                   sleeping;                /* in linux_sleep(): signals wake it */
     int                   killed;                  /* exit at the next return to user mode */
     int                   call_nonblocking;        /* MSG_DONTWAIT of the running socket call, never stored in the file */
+    int                   no_new_privileges;       /* PR_SET_NO_NEW_PRIVS: inherited, never cleared */
+    credentials_t        *credentials;             /* shared until changed, per thread like Linux task->cred */
     linux_wait_entry_t    wait_entry;              /* used while sleeping on a linux_wait_queue_t */
     futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT */
 } linux_thread_t;
@@ -121,10 +125,17 @@ linux_process_t *linux_process_table(void);
 int32_t          linux_pid(const linux_process_t *process);
 /* PID 1, the reaper of orphans; NULL before it starts. */
 linux_process_t *linux_init_process(void);
+/* Credentials of the thread group leader, or of any live thread; NULL for a zombie (Linux __task_cred). */
+const credentials_t *linux_process_credentials(linux_process_t *process);
+/* Linux kill_ok_by_cred: same real or saved UID as the sender, or CAP_KILL. */
+int              linux_may_signal(linux_process_t *target);
 
 /* Process creation and teardown (task.c) */
 linux_process_t *linux_process_create(linux_process_t *parent);
-linux_thread_t  *linux_thread_create(linux_process_t *process, const trap_frame_t *frame);
+/* The thread takes its own reference to credentials. */
+linux_thread_t  *linux_thread_create(linux_process_t *process, const trap_frame_t *frame, credentials_t *credentials);
+/* Installs credentials (a new reference) in the calling thread and drops the old ones (Linux commit_creds). */
+void             linux_credentials_commit(credentials_t *credentials);
 /* Drops the reaped reference (wait4, a failed fork); the memory goes once the last thread is freed too. */
 void             linux_process_release(linux_process_t *process);
 /* The reaper's part of thread exit, after the thread's last switch away (docs/linux-abi.md, "Threads and processes"). */
@@ -182,6 +193,11 @@ void linux_register_socket_syscalls(syscall_fn_t *table);
 void linux_register_event_syscalls(syscall_fn_t *table);
 void linux_register_system_syscalls(syscall_fn_t *table);
 void linux_register_scheduler_syscalls(syscall_fn_t *table);
+void linux_register_credential_syscalls(syscall_fn_t *table);
+
+/* prctl takes five arguments; the credential options live in credential_syscalls.c (-EINVAL for unknown options). */
+typedef struct prctl_arguments { uint64_t option, argument2, argument3, argument4, argument5; } prctl_arguments_t;
+int64_t linux_credentials_prctl(const prctl_arguments_t *arguments);
 
 /* User memory goes through copy_from_user/copy_to_user (kernel/mm/user_memory.h, see docs/security.md). */
 void memory_copy(void *destination, const void *source, uint64_t length);

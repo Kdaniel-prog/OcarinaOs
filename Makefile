@@ -119,6 +119,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/memory_syscalls.c \
             kernel/linux/poll_syscalls.c \
             kernel/linux/process_syscalls.c \
+            kernel/linux/credentials.c \
+            kernel/linux/credential_syscalls.c \
             kernel/linux/signal.c \
             kernel/linux/umip.c \
             kernel/linux/socket_syscalls.c \
@@ -149,8 +151,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/vfs/ntfs.c \
             kernel/vfs/page_cache.c \
             kernel/clipboard/clipboard.c \
-            kernel/security/caps.c \
-            kernel/security/perm.c \
             kernel/macos/macho_loader.c \
             kernel/macos/mach_syscall.c \
             kernel/mm/heap.c \

@@ -493,7 +493,7 @@ static int64_t netlink_connect(open_file_t *file, const socket_address_t *addres
     if (address->length < sizeof(requested)) return -EINVAL;
     memory_copy(&requested, address->bytes, sizeof(requested));
     if (requested.nl_family != AF_NETLINK) return -EINVAL;
-    if (requested.nl_groups && linux_current_process()->uid != 0) return -EPERM;
+    if (requested.nl_groups && !capable(CAP_NET_ADMIN)) return -EPERM;
     socket->peer_port_id = requested.nl_pid;
     return port_autobind(socket);
 }
@@ -514,7 +514,7 @@ static int64_t netlink_send(open_file_t *file, socket_message_t *message, int fl
     if (message->address.length) {
         if (message->address.length < sizeof(destination) || message->address.family != AF_NETLINK) return -EINVAL;
         memory_copy(&destination, message->address.bytes, sizeof(destination));
-        if (destination.nl_groups && linux_current_process()->uid != 0) return -EPERM;
+        if (destination.nl_groups && !capable(CAP_NET_ADMIN)) return -EPERM;
     }
     uint64_t length = socket_message_length(message);
     if (length > socket->socket_options.send_buffer - 32) return -EMSGSIZE;

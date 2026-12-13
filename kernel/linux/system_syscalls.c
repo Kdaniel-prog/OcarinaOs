@@ -90,11 +90,22 @@ static void resource_limit(uint64_t resource, struct rlimit *limit) {
     if (resource == RLIMIT_STACK) limit->rlim_cur = DEFAULT_STACK_LIMIT;
 }
 
-/* Linux order: copy the new limit (EFAULT), find the process (ESRCH), check it (EINVAL), store the old one. New limits are not enforced yet (PROC-3). */
-static int64_t sys_prlimit64(int64_t pid, uint64_t resource, uint64_t new_limit, uint64_t old_limit) {
+/* Linux check_prlimit_permission: all six real, effective and saved IDs match the caller's real ones, or CAP_SYS_RESOURCE. */
+static int prlimit_permitted(linux_process_t *target) {
+    const credentials_t *caller = current_credentials(), *owner = linux_process_credentials(target);
+    if (target == linux_current_process() || !owner) return 1;
+    int same_ids = caller->uid == owner->uid && caller->uid == owner->euid && caller->uid == owner->suid &&
+                   caller->gid == owner->gid && caller->gid == owner->egid && caller->gid == owner->sgid;
+    return same_ids || credentials_capable(caller, CAP_SYS_RESOURCE);
+}
+
+/* Linux order: copy the new limit (EFAULT), find the process (ESRCH), permission (EPERM), check it (EINVAL), store the old one. New limits are not enforced yet (PROC-3). */
+static int64_t sys_prlimit64(int32_t pid, uint64_t resource, uint64_t new_limit, uint64_t old_limit) {
     struct rlimit requested;
     if (new_limit && copy_from_user(&requested, new_limit, sizeof(requested)) < 0) return -EFAULT;
-    if (pid && !linux_process_find((int32_t)pid)) return -ESRCH;
+    linux_process_t *target = pid ? linux_process_find(pid) : linux_current_process();
+    if (!target) return -ESRCH;
+    if (!prlimit_permitted(target)) return -EPERM;
     if (resource >= RLIMIT_COUNT) return -EINVAL;
     if (new_limit && requested.rlim_cur > requested.rlim_max) return -EINVAL;
     if (!old_limit) return 0;
@@ -114,7 +125,7 @@ static int reboot_magic_valid(uint32_t magic, uint32_t second_magic) {
 
 /* Linux reboot(2): userspace syncs first (init does); Ctrl+Alt+Del is not routed anywhere, so CAD_ON/OFF only succeed. */
 static int64_t sys_reboot(uint64_t magic, uint64_t second_magic, uint64_t command) {
-    if (linux_current_process()->uid != 0) return -EPERM;   // CAP_SYS_BOOT
+    if (!capable(CAP_SYS_BOOT)) return -EPERM;
     if (!reboot_magic_valid((uint32_t)magic, (uint32_t)second_magic)) return -EINVAL;
     switch ((uint32_t)command) {
     case LINUX_REBOOT_CMD_CAD_ON:

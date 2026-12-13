@@ -85,7 +85,6 @@ typedef struct process {
     thread_t       *threads;         // thread list (linked by process_next)
     struct process *next;
     struct process *identifier_next; // process-ID hash chain (process.c)
-    uint64_t        capabilities;    // granted capability bitmask (cap_t)
 
     union {
         struct linux_process *linux; // kernel/linux/task.h
