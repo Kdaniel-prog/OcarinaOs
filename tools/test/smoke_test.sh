@@ -108,6 +108,7 @@ abi_checks=(
     "OCARINA-ABI-FD-LIMIT-OK|Linux ABI: RLIMIT_NOFILE, 100,000 eventfds in a growing descriptor table"
     "OCARINA-ABI-FUTEX-WAITV-OK|Linux ABI: futex_waitv errors, 64 threads waiting on 8 words each"
     "OCARINA-ABI-PI-FUTEX-OK|Linux ABI: PI futex lock, trylock, timeout and hand-off, requeue PI, PTHREAD_PRIO_INHERIT and robust owner death"
+    "OCARINA-ABI-NTSYNC-OK|Linux ABI: /dev/ntsync semaphores, mutexes, events, WAIT_ANY/WAIT_ALL and alerts (Linux selftest cases)"
     "OCARINA-NET-DHCP-OK|network: DHCP writes resolv.conf (name server, search domain) and the default route"
     "OCARINA-NET-IOCTL-OK|network: SIOCGIF* ioctls, if_nametoindex"
     "OCARINA-NET-ICMP-OK|network: raw-socket ping to 127.0.0.1 and the gateway"

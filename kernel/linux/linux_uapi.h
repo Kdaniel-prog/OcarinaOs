@@ -68,6 +68,15 @@
 #define ERESTARTSYS    512   /* kernel internal: restart if the handler has SA_RESTART */
 #define ERESTARTNOINTR 513   /* kernel internal: always restart after the handler */
 
+/* ── ioctl numbers (asm-generic/ioctl.h) ── */
+#define LINUX_IOC_WRITE 1U   /* _IOC_WRITE: userspace writes, the kernel reads */
+#define LINUX_IOC_READ  2U   /* _IOC_READ: the kernel writes back */
+#define LINUX_IOC(direction, type, number, size) \
+    (((uint32_t)(direction) << 30) | ((uint32_t)(size) << 16) | ((uint32_t)(type) << 8) | (uint32_t)(number))
+#define LINUX_IOR(type, number, size)  LINUX_IOC(LINUX_IOC_READ, type, number, size)
+#define LINUX_IOW(type, number, size)  LINUX_IOC(LINUX_IOC_WRITE, type, number, size)
+#define LINUX_IOWR(type, number, size) LINUX_IOC(LINUX_IOC_READ | LINUX_IOC_WRITE, type, number, size)
+
 /* ── open / fcntl (asm-generic/fcntl.h) ── */
 #define O_ACCMODE      0x00000003
 #define O_RDONLY       0x00000000

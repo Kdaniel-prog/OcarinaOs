@@ -18,6 +18,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise/msync. |
 | `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
 | `futex.c` | FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared) on 256 hashed buckets, `futex_waitv`, robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec; `futex.h` holds the internals shared with `futex_priority_inheritance.c` (LOCK_PI/LOCK_PI2/TRYLOCK_PI/UNLOCK_PI/WAIT_REQUEUE_PI/CMP_REQUEUE_PI) |
+| `ntsync.c/h` | `/dev/ntsync` (char 10:125), Wine's NT synchronization objects ([ntsync](#ntsync)) |
 | `fd.c/h` | Open file descriptions (`open_file_t`, Linux `struct file`: vnode and dentry references, offset, flags; shared by `dup`, `fork` and `SCM_RIGHTS`), growable fd tables with `FD_CLOEXEC` ([Descriptor table](#descriptor-table)), `fd_get_reference` for syscalls that sleep, `file_wait_ready` |
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
 | `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c`, `socket.h` | 16 KiB pipes (writes up to `PIPE_BUF` = 4096 bytes are atomic; the write end polls writable with 4096 bytes free, as on Linux); AF_UNIX stream sockets with `SCM_RIGHTS`; generic socket syscalls that dispatch to a socket family ([Sockets](#sockets)) |
@@ -116,6 +117,23 @@ Descriptors must stay below the `RLIMIT_NOFILE` soft limit: `open`/`dup`/`eventf
 table size, as on Linux. The defaults are 1024 (soft, safe for `select`) and 524288 (hard, systemd's default, which
 Proton's esync checks for); the hard limit can go up to `nr_open` = 1048576 (`EPERM` above it, and raising it needs
 uid 0). Test: `OCARINA-ABI-FD-LIMIT-OK` (100,000 eventfds, a high `dup2`, `fork` of the grown table).
+
+## ntsync
+`/dev/ntsync` implements the Linux 6.14 UAPI (`include/uapi/linux/ntsync.h`) that Wine 10 and Proton use for NT
+semaphores, mutexes and events. Every `open` makes a device; `NTSYNC_IOC_CREATE_SEM`/`MUTEX`/`EVENT` return an
+`O_CLOEXEC` descriptor for a new object, which keeps its device alive. The object ioctls (`SEM_RELEASE`,
+`MUTEX_UNLOCK`, `MUTEX_KILL`, `EVENT_SET`/`RESET`/`PULSE`, the three `*_READ`) return the previous state and the Linux
+errors (`EINVAL`, `EOVERFLOW`, `EPERM`; a killed mutex reads and is acquired with `EOWNERDEAD`, Windows
+`WAIT_ABANDONED`). `NTSYNC_IOC_WAIT_ANY` and `WAIT_ALL` take up to 64 objects of the same device, an absolute
+`CLOCK_MONOTONIC` timeout (`NTSYNC_WAIT_REALTIME` for `CLOCK_REALTIME`, `UINT64_MAX` for none), an owner for
+mutexes and an optional alert event whose index is `count`. Each object keeps a FIFO list of wait-any entries and one
+of wait-all entries; a state change first tries the wait-all waiters (all objects at once, or nothing), then hands
+the object to wait-any waiters in order, like Linux `try_wake_all_obj` and `try_wake_any_obj`. The big kernel lock
+replaces Linux's per-object and `wait_all_lock` locks. A wait-all names each object once (`EINVAL`, checked with a
+per-wait marker instead of a scan), a satisfied wait reports success even if a signal or the deadline came at the
+same time, and a signal otherwise gives `ERESTARTSYS`. Test: `OCARINA-ABI-NTSYNC-OK` (the cases of the Linux
+selftest `tools/testing/selftests/drivers/ntsync`: object states, wait-any and wait-all, wake-ups from other
+threads, alerts, closing objects during a wait).
 
 ## Signals
 Each process has 64 `sigaction` slots. Each thread has a mask and a pending set (the process has a shared pending set

@@ -12,6 +12,7 @@
 #include "lib/random.h"
 #include "sched/sched.h"
 #include "linux/wait.h"
+#include "linux/ntsync.h"
 #include <stdint.h>
 
 #define POLLIN  0x001
@@ -378,6 +379,8 @@ void devfs_init(vnode_t *dev_dir) {
         ramfs_create_node(input_dir, "event1", VFS_TYPE_CHR, &event1_ops, NULL);
     }
 
+    ntsync_create_device_node(dev_dir);
+
     /* /dev/shm — shared memory objects (Phase M3) */
     g_shm_dir = ramfs_mkdir(dev_dir, "shm");
 
@@ -385,5 +388,5 @@ void devfs_init(vnode_t *dev_dir) {
     vnode_t *dri_directory = virtio_gpu_active() ? ramfs_mkdir(dev_dir, "dri") : NULL;
     if (dri_directory) drm_create_device_nodes(dri_directory);
 
-    serial_puts("[VFS] devfs: /dev/{null,zero,serial,clipboard,fb0,input/event{0,1},shm} registered.\n");
+    serial_puts("[VFS] devfs: /dev/{null,zero,serial,clipboard,fb0,input/event{0,1},ntsync,shm} registered.\n");
 }

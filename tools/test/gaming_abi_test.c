@@ -1,4 +1,4 @@
-/* Gaming kernel ABI test (glibc -static, run inside OcarinaOs by make test step 6): descriptor limits, futex_waitv, PI futexes; see docs/testing.md. */
+/* Gaming kernel ABI test (glibc -static, run inside OcarinaOs by make test step 6): descriptor limits, futex_waitv, PI futexes, /dev/ntsync; see docs/testing.md. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -32,6 +33,12 @@
 #define PI_THREADS             4
 #define PI_ITERATIONS          2000
 #define OWNER_HOLD_NANOSECONDS 100000000L
+#define NTSYNC_MAX_WAIT_COUNT  64
+#define NTSYNC_WAIT_MILLISECONDS 5000
+#define BLOCKED_MILLISECONDS   100
+#define WOKEN_MILLISECONDS     2000
+#define NANOSECONDS_PER_MILLISECOND 1000000L
+#define DEAD_BEEF              0xdeadbeef
 
 static char detail[DETAIL_LENGTH];
 
@@ -301,9 +308,390 @@ static void test_priority_inheritance(void) {
     report("PI-FUTEX", pi_raw_calls() && pi_requeue() && pi_mutexes());
 }
 
+/* ── /dev/ntsync: the cases of Linux tools/testing/selftests/drivers/ntsync ── */
+
+/* UAPI (include/uapi/linux/ntsync.h); the host headers may predate Linux 6.14. */
+struct ntsync_sem_args { uint32_t count, max; };
+struct ntsync_mutex_args { uint32_t owner, count; };
+struct ntsync_event_args { uint32_t manual, signaled; };
+struct ntsync_wait_args { uint64_t timeout, objs; uint32_t count, index, flags, owner, alert, pad; };
+#define NTSYNC_IOC_CREATE_SEM   _IOW('N', 0x80, struct ntsync_sem_args)
+#define NTSYNC_IOC_SEM_RELEASE  _IOWR('N', 0x81, uint32_t)
+#define NTSYNC_IOC_WAIT_ANY     _IOWR('N', 0x82, struct ntsync_wait_args)
+#define NTSYNC_IOC_WAIT_ALL     _IOWR('N', 0x83, struct ntsync_wait_args)
+#define NTSYNC_IOC_CREATE_MUTEX _IOW('N', 0x84, struct ntsync_mutex_args)
+#define NTSYNC_IOC_MUTEX_UNLOCK _IOWR('N', 0x85, struct ntsync_mutex_args)
+#define NTSYNC_IOC_MUTEX_KILL   _IOW('N', 0x86, uint32_t)
+#define NTSYNC_IOC_CREATE_EVENT _IOW('N', 0x87, struct ntsync_event_args)
+#define NTSYNC_IOC_EVENT_SET    _IOR('N', 0x88, uint32_t)
+#define NTSYNC_IOC_EVENT_RESET  _IOR('N', 0x89, uint32_t)
+#define NTSYNC_IOC_EVENT_PULSE  _IOR('N', 0x8a, uint32_t)
+#define NTSYNC_IOC_SEM_READ     _IOR('N', 0x8b, struct ntsync_sem_args)
+#define NTSYNC_IOC_MUTEX_READ   _IOR('N', 0x8c, struct ntsync_mutex_args)
+#define NTSYNC_IOC_EVENT_READ   _IOR('N', 0x8d, struct ntsync_event_args)
+
+static int ntsync_device, ntsync_alert, ntsync_ok;
+
+/* Records the first failed check (with its line) and keeps going, like the selftest's EXPECT_*. */
+#define EXPECT(condition) expect_line((condition), __LINE__)
+static void expect_line(int condition, int line) {
+    if (condition || !ntsync_ok) return;
+    ntsync_ok = 0;
+    snprintf(detail, sizeof(detail), "ntsync check at gaming_abi_test.c:%d (errno %d)", line, errno);
+}
+
+static int fails(int result, int error) { return result == -1 && errno == error; }
+
+static int create_semaphore(uint32_t count, uint32_t maximum) {
+    struct ntsync_sem_args arguments = { count, maximum };
+    return ioctl(ntsync_device, NTSYNC_IOC_CREATE_SEM, &arguments);
+}
+
+static int create_mutex(uint32_t owner, uint32_t count) {
+    struct ntsync_mutex_args arguments = { owner, count };
+    return ioctl(ntsync_device, NTSYNC_IOC_CREATE_MUTEX, &arguments);
+}
+
+static int create_event(uint32_t manual, uint32_t signaled) {
+    struct ntsync_event_args arguments = { manual, signaled };
+    return ioctl(ntsync_device, NTSYNC_IOC_CREATE_EVENT, &arguments);
+}
+
+static int semaphore_is(int semaphore, uint32_t count, uint32_t maximum) {
+    struct ntsync_sem_args state = { DEAD_BEEF, DEAD_BEEF };
+    return ioctl(semaphore, NTSYNC_IOC_SEM_READ, &state) == 0 && state.count == count && state.max == maximum;
+}
+
+static int mutex_is(int mutex, uint32_t count, uint32_t owner) {
+    struct ntsync_mutex_args state = { DEAD_BEEF, DEAD_BEEF };
+    return ioctl(mutex, NTSYNC_IOC_MUTEX_READ, &state) == 0 && state.count == count && state.owner == owner;
+}
+
+static int event_is(int event, uint32_t signaled, uint32_t manual) {
+    struct ntsync_event_args state = { DEAD_BEEF, DEAD_BEEF };
+    return ioctl(event, NTSYNC_IOC_EVENT_READ, &state) == 0 && state.signaled == signaled && state.manual == manual;
+}
+
+static int semaphore_release(int semaphore, uint32_t count, uint32_t *previous) {
+    *previous = count;
+    return ioctl(semaphore, NTSYNC_IOC_SEM_RELEASE, previous);
+}
+
+static int mutex_unlock(int mutex, uint32_t owner, uint32_t *previous) {
+    struct ntsync_mutex_args arguments = { owner, DEAD_BEEF };
+    int result = ioctl(mutex, NTSYNC_IOC_MUTEX_UNLOCK, &arguments);
+    *previous = arguments.count;
+    return result;
+}
+
+static int event_ioctl(int event, unsigned long request, uint32_t *previous) {
+    *previous = DEAD_BEEF;
+    return ioctl(event, request, previous);
+}
+
+/* A wait that times out at once (the selftest passes the current monotonic time); ntsync_alert is the alert event. */
+static int wait_objects(unsigned long request, uint32_t count, const int *objects, uint32_t owner_and_index[2]) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    struct ntsync_wait_args arguments = { .timeout = (uint64_t)now.tv_sec * NANOSECONDS_PER_SECOND + (uint64_t)now.tv_nsec,
+        .objs = (uintptr_t)objects, .count = count, .index = DEAD_BEEF, .owner = owner_and_index[0], .alert = (uint32_t)ntsync_alert };
+    int result = ioctl(ntsync_device, request, &arguments);
+    owner_and_index[1] = arguments.index;
+    return result;
+}
+
+static int wait_any(uint32_t count, const int *objects, uint32_t owner, uint32_t *index) {
+    uint32_t owner_and_index[2] = { owner, 0 };
+    int result = wait_objects(NTSYNC_IOC_WAIT_ANY, count, objects, owner_and_index);
+    *index = owner_and_index[1];
+    return result;
+}
+
+static int wait_all(uint32_t count, const int *objects, uint32_t owner, uint32_t *index) {
+    uint32_t owner_and_index[2] = { owner, 0 };
+    int result = wait_objects(NTSYNC_IOC_WAIT_ALL, count, objects, owner_and_index);
+    *index = owner_and_index[1];
+    return result;
+}
+
+static void ntsync_semaphore_state(void) {
+    uint32_t count, index;
+    EXPECT(fails(create_semaphore(3, 2), EINVAL));
+    int semaphore = create_semaphore(2, 2);
+    EXPECT(semaphore >= 0 && semaphore_is(semaphore, 2, 2));
+    EXPECT(semaphore_release(semaphore, 0, &count) == 0 && count == 2 && semaphore_is(semaphore, 2, 2));
+    EXPECT(fails(semaphore_release(semaphore, 1, &count), EOVERFLOW) && semaphore_is(semaphore, 2, 2));
+    EXPECT(wait_any(1, &semaphore, 123, &index) == 0 && index == 0 && semaphore_is(semaphore, 1, 2));
+    EXPECT(wait_any(1, &semaphore, 123, &index) == 0 && index == 0 && semaphore_is(semaphore, 0, 2));
+    EXPECT(fails(wait_any(1, &semaphore, 123, &index), ETIMEDOUT));
+    EXPECT(fails(semaphore_release(semaphore, 3, &count), EOVERFLOW) && semaphore_is(semaphore, 0, 2));
+    EXPECT(semaphore_release(semaphore, 2, &count) == 0 && count == 0 && semaphore_is(semaphore, 2, 2));
+    EXPECT(wait_any(1, &semaphore, 123, &index) == 0 && wait_any(1, &semaphore, 123, &index) == 0);
+    EXPECT(semaphore_release(semaphore, 1, &count) == 0 && count == 0 && semaphore_is(semaphore, 1, 2));
+    EXPECT(fails(semaphore_release(semaphore, ~0u, &count), EOVERFLOW) && semaphore_is(semaphore, 1, 2));
+    close(semaphore);
+}
+
+static int mutex_reads_dead(int mutex) {
+    struct ntsync_mutex_args state = { DEAD_BEEF, DEAD_BEEF };
+    return fails(ioctl(mutex, NTSYNC_IOC_MUTEX_READ, &state), EOWNERDEAD) && state.count == 0 && state.owner == 0;
+}
+
+static void ntsync_mutex_state(void) {
+    uint32_t count, index, owner;
+    EXPECT(fails(create_mutex(123, 0), EINVAL) && fails(create_mutex(0, 2), EINVAL));
+    int mutex = create_mutex(123, 2);
+    EXPECT(mutex >= 0 && mutex_is(mutex, 2, 123));
+    EXPECT(fails(mutex_unlock(mutex, 0, &count), EINVAL));
+    EXPECT(fails(mutex_unlock(mutex, 456, &count), EPERM) && mutex_is(mutex, 2, 123));
+    EXPECT(mutex_unlock(mutex, 123, &count) == 0 && count == 2 && mutex_is(mutex, 1, 123));
+    EXPECT(mutex_unlock(mutex, 123, &count) == 0 && count == 1 && mutex_is(mutex, 0, 0));
+    EXPECT(fails(mutex_unlock(mutex, 123, &count), EPERM));
+    EXPECT(wait_any(1, &mutex, 456, &index) == 0 && index == 0 && mutex_is(mutex, 1, 456));
+    EXPECT(wait_any(1, &mutex, 456, &index) == 0 && index == 0 && mutex_is(mutex, 2, 456));
+    EXPECT(mutex_unlock(mutex, 456, &count) == 0 && count == 2 && mutex_is(mutex, 1, 456));
+    EXPECT(fails(wait_any(1, &mutex, 123, &index), ETIMEDOUT));
+    owner = 0;
+    EXPECT(fails(ioctl(mutex, NTSYNC_IOC_MUTEX_KILL, &owner), EINVAL));
+    owner = 123;
+    EXPECT(fails(ioctl(mutex, NTSYNC_IOC_MUTEX_KILL, &owner), EPERM) && mutex_is(mutex, 1, 456));
+    owner = 456;
+    EXPECT(ioctl(mutex, NTSYNC_IOC_MUTEX_KILL, &owner) == 0 && mutex_reads_dead(mutex) && mutex_reads_dead(mutex));
+    EXPECT(fails(wait_any(1, &mutex, 123, &index), EOWNERDEAD) && index == 0 && mutex_is(mutex, 1, 123));
+    owner = 123;
+    EXPECT(ioctl(mutex, NTSYNC_IOC_MUTEX_KILL, &owner) == 0 && mutex_reads_dead(mutex));
+    EXPECT(fails(wait_any(1, &mutex, 123, &index), EOWNERDEAD) && index == 0 && mutex_is(mutex, 1, 123));
+    close(mutex);
+    mutex = create_mutex(0, 0);
+    EXPECT(mutex >= 0 && mutex_is(mutex, 0, 0));
+    EXPECT(wait_any(1, &mutex, 123, &index) == 0 && index == 0 && mutex_is(mutex, 1, 123));
+    close(mutex);
+    mutex = create_mutex(123, ~0u);
+    EXPECT(mutex >= 0 && mutex_is(mutex, ~0u, 123));
+    EXPECT(fails(wait_any(1, &mutex, 123, &index), ETIMEDOUT));
+    close(mutex);
+}
+
+static void ntsync_event_state(uint32_t manual) {
+    uint32_t signaled, index;
+    int event = create_event(manual, !manual);
+    EXPECT(event >= 0 && event_is(event, !manual, manual));
+    if (manual) {
+        EXPECT(event_ioctl(event, NTSYNC_IOC_EVENT_SET, &signaled) == 0 && signaled == 0 && event_is(event, 1, 1));
+    }
+    EXPECT(event_ioctl(event, NTSYNC_IOC_EVENT_SET, &signaled) == 0 && signaled == 1 && event_is(event, 1, manual));
+    EXPECT(wait_any(1, &event, 123, &index) == 0 && index == 0 && event_is(event, manual, manual));
+    EXPECT(event_ioctl(event, NTSYNC_IOC_EVENT_RESET, &signaled) == 0 && signaled == manual && event_is(event, 0, manual));
+    EXPECT(event_ioctl(event, NTSYNC_IOC_EVENT_RESET, &signaled) == 0 && signaled == 0 && event_is(event, 0, manual));
+    EXPECT(fails(wait_any(1, &event, 123, &index), ETIMEDOUT));
+    EXPECT(event_ioctl(event, NTSYNC_IOC_EVENT_SET, &signaled) == 0 && signaled == 0);
+    EXPECT(event_ioctl(event, NTSYNC_IOC_EVENT_PULSE, &signaled) == 0 && signaled == 1 && event_is(event, 0, manual));
+    EXPECT(event_ioctl(event, NTSYNC_IOC_EVENT_PULSE, &signaled) == 0 && signaled == 0 && event_is(event, 0, manual));
+    close(event);
+}
+
+static void ntsync_wait_any_cases(void) {
+    int objects[NTSYNC_MAX_WAIT_COUNT + 1];
+    uint32_t index, count, owner;
+    objects[0] = create_semaphore(2, 3);
+    objects[1] = create_mutex(0, 0);
+    EXPECT(wait_any(2, objects, 123, &index) == 0 && index == 0 && semaphore_is(objects[0], 1, 3) && mutex_is(objects[1], 0, 0));
+    EXPECT(wait_any(2, objects, 123, &index) == 0 && index == 0 && semaphore_is(objects[0], 0, 3) && mutex_is(objects[1], 0, 0));
+    EXPECT(wait_any(2, objects, 123, &index) == 0 && index == 1 && semaphore_is(objects[0], 0, 3) && mutex_is(objects[1], 1, 123));
+    EXPECT(semaphore_release(objects[0], 1, &count) == 0 && count == 0);
+    EXPECT(wait_any(2, objects, 123, &index) == 0 && index == 0 && semaphore_is(objects[0], 0, 3) && mutex_is(objects[1], 1, 123));
+    EXPECT(wait_any(2, objects, 123, &index) == 0 && index == 1 && mutex_is(objects[1], 2, 123));
+    EXPECT(fails(wait_any(2, objects, 456, &index), ETIMEDOUT));
+    owner = 123;
+    EXPECT(ioctl(objects[1], NTSYNC_IOC_MUTEX_KILL, &owner) == 0);
+    EXPECT(fails(wait_any(2, objects, 456, &index), EOWNERDEAD) && index == 1);
+    EXPECT(wait_any(2, objects, 456, &index) == 0 && index == 1);
+    close(objects[1]);
+    EXPECT(semaphore_release(objects[0], 2, &count) == 0 && count == 0);
+    objects[1] = objects[0];
+    EXPECT(wait_any(2, objects, 456, &index) == 0 && index == 0 && semaphore_is(objects[0], 1, 3));
+    EXPECT(fails(wait_any(0, NULL, 456, &index), ETIMEDOUT));
+    for (int slot = 1; slot < NTSYNC_MAX_WAIT_COUNT + 1; slot++) objects[slot] = objects[0];
+    EXPECT(wait_any(NTSYNC_MAX_WAIT_COUNT, objects, 123, &index) == 0 && index == 0);
+    EXPECT(fails(wait_any(NTSYNC_MAX_WAIT_COUNT + 1, objects, 123, &index), EINVAL));
+    EXPECT(fails(wait_any((uint32_t)-1, objects, 123, &index), EINVAL));
+    close(objects[0]);
+}
+
+static void ntsync_wait_all_cases(void) {
+    int objects[2];
+    uint32_t index, count, owner;
+    objects[0] = create_semaphore(2, 3);
+    objects[1] = create_mutex(0, 0);
+    EXPECT(wait_all(2, objects, 123, &index) == 0 && index == 0 && semaphore_is(objects[0], 1, 3) && mutex_is(objects[1], 1, 123));
+    EXPECT(fails(wait_all(2, objects, 456, &index), ETIMEDOUT) && semaphore_is(objects[0], 1, 3) && mutex_is(objects[1], 1, 123));
+    EXPECT(wait_all(2, objects, 123, &index) == 0 && index == 0 && semaphore_is(objects[0], 0, 3) && mutex_is(objects[1], 2, 123));
+    EXPECT(fails(wait_all(2, objects, 123, &index), ETIMEDOUT) && semaphore_is(objects[0], 0, 3) && mutex_is(objects[1], 2, 123));
+    EXPECT(semaphore_release(objects[0], 3, &count) == 0 && count == 0);
+    EXPECT(wait_all(2, objects, 123, &index) == 0 && index == 0 && semaphore_is(objects[0], 2, 3) && mutex_is(objects[1], 3, 123));
+    owner = 123;
+    EXPECT(ioctl(objects[1], NTSYNC_IOC_MUTEX_KILL, &owner) == 0);
+    EXPECT(fails(wait_all(2, objects, 123, &index), EOWNERDEAD) && semaphore_is(objects[0], 1, 3) && mutex_is(objects[1], 1, 123));
+    close(objects[1]);
+    objects[1] = create_event(1, 1);
+    EXPECT(wait_all(2, objects, 123, &index) == 0 && index == 0 && semaphore_is(objects[0], 0, 3) && event_is(objects[1], 1, 1));
+    close(objects[1]);
+    objects[1] = objects[0];
+    EXPECT(fails(wait_all(2, objects, 123, &index), EINVAL));
+    close(objects[0]);
+}
+
+typedef struct {
+    unsigned long           request;
+    struct ntsync_wait_args arguments;
+    int                     result;
+    int                     error;
+} blocked_wait_t;
+
+static void *blocked_wait_thread(void *argument) {
+    blocked_wait_t *wait = argument;
+    wait->result = ioctl(ntsync_device, wait->request, &wait->arguments);
+    wait->error = errno;
+    return NULL;
+}
+
+/* Starts a waiter with a timeout milliseconds away; 1 when it is still blocked after BLOCKED_MILLISECONDS. */
+static int blocked_wait_start(blocked_wait_t *wait, pthread_t *thread, uint32_t milliseconds) {
+    struct timespec now, join_deadline;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    wait->arguments.timeout = (uint64_t)now.tv_sec * NANOSECONDS_PER_SECOND + (uint64_t)now.tv_nsec +
+                              (uint64_t)milliseconds * NANOSECONDS_PER_MILLISECOND;
+    wait->arguments.index = DEAD_BEEF;
+    pthread_create(thread, NULL, blocked_wait_thread, wait);
+    join_deadline = absolute_time(CLOCK_REALTIME, BLOCKED_MILLISECONDS * NANOSECONDS_PER_MILLISECOND);
+    return pthread_timedjoin_np(*thread, NULL, &join_deadline) == ETIMEDOUT;
+}
+
+/* 1 when the waiter finished in time with result and index. */
+static int blocked_wait_ended(blocked_wait_t *wait, pthread_t thread, int result, uint32_t index) {
+    struct timespec join_deadline = absolute_time(CLOCK_REALTIME, WOKEN_MILLISECONDS * NANOSECONDS_PER_MILLISECOND);
+    if (pthread_timedjoin_np(thread, NULL, &join_deadline) != 0) return 0;
+    if (result == -1) return wait->result == -1 && wait->error == ETIMEDOUT;
+    return wait->result == result && wait->arguments.index == index;
+}
+
+static void ntsync_wake_any(void) {
+    int objects[2];
+    uint32_t count, index, signaled;
+    pthread_t thread;
+    objects[0] = create_semaphore(0, 3);
+    objects[1] = create_mutex(123, 1);
+    blocked_wait_t wait = { .request = NTSYNC_IOC_WAIT_ANY, .arguments = { .objs = (uintptr_t)objects, .count = 2, .owner = 456 } };
+    EXPECT(blocked_wait_start(&wait, &thread, NTSYNC_WAIT_MILLISECONDS));
+    EXPECT(semaphore_release(objects[0], 1, &count) == 0 && count == 0 && semaphore_is(objects[0], 0, 3));
+    EXPECT(blocked_wait_ended(&wait, thread, 0, 0));
+    EXPECT(wait_any(1, &objects[1], 123, &index) == 0 && index == 0);
+    EXPECT(blocked_wait_start(&wait, &thread, NTSYNC_WAIT_MILLISECONDS));
+    EXPECT(mutex_unlock(objects[1], 123, &count) == 0 && count == 2 && pthread_tryjoin_np(thread, NULL) == EBUSY);
+    EXPECT(mutex_unlock(objects[1], 123, &count) == 0 && count == 1);
+    EXPECT(blocked_wait_ended(&wait, thread, 0, 1) && mutex_is(objects[1], 1, 456));
+    close(objects[1]);
+    for (uint32_t manual = 0; manual <= 1; manual++) {
+        objects[1] = create_event(manual, 0);
+        EXPECT(blocked_wait_start(&wait, &thread, NTSYNC_WAIT_MILLISECONDS));
+        EXPECT(event_ioctl(objects[1], NTSYNC_IOC_EVENT_SET, &signaled) == 0 && signaled == 0 && event_is(objects[1], manual, manual));
+        EXPECT(blocked_wait_ended(&wait, thread, 0, 1));
+        EXPECT(event_ioctl(objects[1], NTSYNC_IOC_EVENT_RESET, &signaled) == 0 && signaled == manual);
+        EXPECT(blocked_wait_start(&wait, &thread, NTSYNC_WAIT_MILLISECONDS));
+        EXPECT(event_ioctl(objects[1], NTSYNC_IOC_EVENT_PULSE, &signaled) == 0 && signaled == 0 && event_is(objects[1], 0, manual));
+        EXPECT(blocked_wait_ended(&wait, thread, 0, 1));
+        if (!manual) close(objects[1]);
+    }
+    wait.arguments.owner = 123;
+    EXPECT(blocked_wait_start(&wait, &thread, 2 * BLOCKED_MILLISECONDS + WOKEN_MILLISECONDS / 2));
+    close(objects[0]);
+    close(objects[1]);
+    EXPECT(blocked_wait_ended(&wait, thread, -1, 0));   /* closing the objects does not end the wait */
+}
+
+static void ntsync_wake_all(void) {
+    int objects[4];
+    uint32_t count, index, signaled;
+    pthread_t thread;
+    objects[0] = create_semaphore(0, 3);
+    objects[1] = create_mutex(123, 1);
+    objects[2] = create_event(1, 1);
+    objects[3] = create_event(0, 1);
+    blocked_wait_t wait = { .request = NTSYNC_IOC_WAIT_ALL, .arguments = { .objs = (uintptr_t)objects, .count = 4, .owner = 456 } };
+    EXPECT(blocked_wait_start(&wait, &thread, NTSYNC_WAIT_MILLISECONDS));
+    EXPECT(semaphore_release(objects[0], 1, &count) == 0 && count == 0 && pthread_tryjoin_np(thread, NULL) == EBUSY);
+    EXPECT(semaphore_is(objects[0], 1, 3) && wait_any(1, &objects[0], 123, &index) == 0 && index == 0);
+    EXPECT(mutex_unlock(objects[1], 123, &count) == 0 && count == 1 && pthread_tryjoin_np(thread, NULL) == EBUSY);
+    EXPECT(mutex_is(objects[1], 0, 0));
+    EXPECT(event_ioctl(objects[2], NTSYNC_IOC_EVENT_RESET, &signaled) == 0 && signaled == 1);
+    EXPECT(semaphore_release(objects[0], 2, &count) == 0 && count == 0 && semaphore_is(objects[0], 2, 3));
+    EXPECT(event_ioctl(objects[3], NTSYNC_IOC_EVENT_RESET, &signaled) == 0 && signaled == 1);
+    EXPECT(event_ioctl(objects[2], NTSYNC_IOC_EVENT_SET, &signaled) == 0 && signaled == 0);
+    EXPECT(event_ioctl(objects[3], NTSYNC_IOC_EVENT_SET, &signaled) == 0 && signaled == 0);
+    EXPECT(semaphore_is(objects[0], 1, 3) && mutex_is(objects[1], 1, 456) && event_is(objects[2], 1, 1) && event_is(objects[3], 0, 0));
+    EXPECT(blocked_wait_ended(&wait, thread, 0, 0));
+    for (int slot = 0; slot < 4; slot++) close(objects[slot]);
+}
+
+static void ntsync_alerts(void) {
+    int objects[2];
+    uint32_t index, count, signaled;
+    pthread_t thread;
+    objects[0] = create_semaphore(0, 2);
+    objects[1] = create_semaphore(1, 2);
+    ntsync_alert = create_event(1, 1);
+    EXPECT(wait_any(0, NULL, 123, &index) == 0 && index == 0);
+    EXPECT(event_ioctl(ntsync_alert, NTSYNC_IOC_EVENT_RESET, &signaled) == 0 && fails(wait_any(0, NULL, 123, &index), ETIMEDOUT));
+    EXPECT(event_ioctl(ntsync_alert, NTSYNC_IOC_EVENT_SET, &signaled) == 0);
+    EXPECT(wait_any(2, objects, 123, &index) == 0 && index == 1);
+    EXPECT(wait_any(2, objects, 123, &index) == 0 && index == 2);
+    EXPECT(event_ioctl(ntsync_alert, NTSYNC_IOC_EVENT_RESET, &signaled) == 0);
+    blocked_wait_t wait = { .request = NTSYNC_IOC_WAIT_ANY,
+                            .arguments = { .objs = (uintptr_t)objects, .count = 2, .owner = 123, .alert = (uint32_t)ntsync_alert } };
+    EXPECT(blocked_wait_start(&wait, &thread, NTSYNC_WAIT_MILLISECONDS));
+    EXPECT(event_ioctl(ntsync_alert, NTSYNC_IOC_EVENT_SET, &signaled) == 0 && blocked_wait_ended(&wait, thread, 0, 2));
+    close(ntsync_alert);
+    ntsync_alert = create_event(0, 1);
+    EXPECT(semaphore_release(objects[0], 1, &count) == 0);
+    EXPECT(wait_any(2, objects, 123, &index) == 0 && index == 0);
+    EXPECT(wait_any(2, objects, 123, &index) == 0 && index == 2);
+    EXPECT(fails(wait_any(2, objects, 123, &index), ETIMEDOUT));
+    close(ntsync_alert);
+    EXPECT(semaphore_release(objects[0], 2, &count) == 0 && semaphore_release(objects[1], 1, &count) == 0);
+    ntsync_alert = create_event(1, 1);
+    EXPECT(wait_all(2, objects, 123, &index) == 0 && index == 0);
+    EXPECT(wait_all(2, objects, 123, &index) == 0 && index == 2);
+    EXPECT(event_ioctl(ntsync_alert, NTSYNC_IOC_EVENT_RESET, &signaled) == 0);
+    wait.request = NTSYNC_IOC_WAIT_ALL;
+    EXPECT(blocked_wait_start(&wait, &thread, NTSYNC_WAIT_MILLISECONDS));
+    EXPECT(event_ioctl(ntsync_alert, NTSYNC_IOC_EVENT_SET, &signaled) == 0 && blocked_wait_ended(&wait, thread, 0, 2));
+    close(ntsync_alert);
+    ntsync_alert = 0;
+    close(objects[0]);
+    close(objects[1]);
+}
+
+static void test_ntsync(void) {
+    ntsync_ok = 1;
+    ntsync_device = open("/dev/ntsync", O_CLOEXEC | O_RDONLY);
+    if (ntsync_device < 0) { report("NTSYNC", failed("open /dev/ntsync")); return; }
+    ntsync_semaphore_state();
+    ntsync_mutex_state();
+    ntsync_event_state(1);
+    ntsync_event_state(0);
+    ntsync_wait_any_cases();
+    ntsync_wait_all_cases();
+    ntsync_wake_any();
+    ntsync_wake_all();
+    ntsync_alerts();
+    close(ntsync_device);
+    report("NTSYNC", ntsync_ok);
+}
+
 int main(void) {
     test_descriptor_limits();
     test_futex_waitv();
     test_priority_inheritance();
+    test_ntsync();
     return 0;
 }
