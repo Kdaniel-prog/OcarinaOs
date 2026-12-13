@@ -18,6 +18,7 @@ done
 cp "$(find "$tools_root" -name busybox -type f | head -1)" "$disk_root/bin/busybox"
 for applet in sh ls cat echo; do ln -s busybox "$disk_root/bin/$applet"; done
 gcc -static -O2 -pthread -o "$disk_root/bin/linux_abi_test" tools/test/linux_abi_test.c
+gcc -O2 -fPIE -pie -o "$disk_root/bin/aslr_probe" tools/test/aslr_probe.c   # dynamic: needs the ISO's glibc and ld.so
 printf 'OCARINA-EXT4-SYMLINK-OK\n' >"$disk_root/message.txt"
 ln -s message.txt "$disk_root/link-to-message"
 cat >"$disk_root/ocarina-autostart" <<'EOF'

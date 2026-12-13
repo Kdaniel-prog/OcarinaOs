@@ -1,11 +1,26 @@
 #include "task.h"
 #include "../../kernel/vfs/ramfs.h"
+#include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
 #define PAGE_MASK (USER_PAGE_SIZE - 1)
 #define BRK_LIMIT (1ULL << 30)
 
 static uint64_t page_up(uint64_t value) { return (value + PAGE_MASK) & ~PAGE_MASK; }
+
+/* Copies user memory to user memory one page at a time through a kernel page; 0 or -ENOMEM/-EFAULT. */
+static int user_memory_move(uint64_t destination, uint64_t source, uint64_t length) {
+    uint8_t *page = kmalloc(USER_PAGE_SIZE);
+    if (!page) return -ENOMEM;
+    int result = 0;
+    for (uint64_t offset = 0; offset < length && result == 0; offset += USER_PAGE_SIZE) {
+        uint64_t chunk = length - offset < USER_PAGE_SIZE ? length - offset : USER_PAGE_SIZE;
+        result = copy_from_user(page, source + offset, chunk);
+        if (result == 0) result = copy_to_user(destination + offset, page, chunk);
+    }
+    kfree(page);
+    return result;
+}
 
 static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, uint64_t flags,
                         int64_t fd, uint64_t offset) {
@@ -123,7 +138,11 @@ static int64_t sys_mremap(uint64_t old_address, uint64_t old_length, uint64_t ne
     request.protection = region->protection | PROT_READ | PROT_WRITE;
     int64_t new_address = address_space_map(space, &request);
     if (new_address < 0) return new_address;
-    memory_copy((void *)new_address, (const void *)old_address, old_length);
+    int moved = user_memory_move((uint64_t)new_address, old_address, old_length);
+    if (moved < 0) {
+        address_space_unmap(space, (uint64_t)new_address, new_length);
+        return moved;
+    }
     uint32_t protection = region->protection;
     address_space_unmap(space, old_address, old_length);
     address_space_protect(space, (uint64_t)new_address, new_length, protection);

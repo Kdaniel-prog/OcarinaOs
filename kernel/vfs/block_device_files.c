@@ -13,7 +13,6 @@
 #define BLOCK_IOCTL_SIZE_IN_BYTES       0x80081272 /* BLKGETSIZE64 */
 #define LINUX_SECTOR_SIZE               512
 #define ERRNO_BUSY                      16
-#define ERRNO_FAULT                     14
 #define ERRNO_NOT_TERMINAL              25
 #define DEVICE_DIRECTORY                "/dev/"
 #define DEVICE_PATH_MAXIMUM             (sizeof(DEVICE_DIRECTORY) + BLOCK_DEVICE_NAME_LENGTH)
@@ -98,22 +97,16 @@ static int64_t reread_partitions(block_device_t *disk) {
     return 0;
 }
 
-static int64_t store_user_value(uint64_t address, uint64_t value, uint64_t size) {
-    if (!user_range_valid(address, size)) return -ERRNO_FAULT;
-    copy_bytes((void *)address, &value, size);
-    return 0;
-}
-
 static int64_t block_device_file_ioctl(vnode_t *vn, uint64_t request, uint64_t argument) {
     block_device_t *device = vn->private;
     switch (request) {
     case BLOCK_IOCTL_SIZE_IN_BYTES:
-        return store_user_value(argument, device->sector_count * device->sector_size, sizeof(uint64_t));
+        return put_user((uint64_t)(device->sector_count * device->sector_size), argument);
     case BLOCK_IOCTL_SIZE_IN_512_SECTORS:
-        return store_user_value(argument, device->sector_count * device->sector_size / LINUX_SECTOR_SIZE, sizeof(uint64_t));
+        return put_user((uint64_t)(device->sector_count * device->sector_size / LINUX_SECTOR_SIZE), argument);
     case BLOCK_IOCTL_LOGICAL_SECTOR_SIZE:
     case BLOCK_IOCTL_PHYSICAL_SECTOR_SIZE:
-        return store_user_value(argument, device->sector_size, sizeof(uint32_t));
+        return put_user((uint32_t)device->sector_size, argument);
     case BLOCK_IOCTL_FLUSH_BUFFERS:
         return block_flush(device) < 0 ? VFS_ERROR_IO : 0;
     case BLOCK_IOCTL_REREAD_PARTITIONS:

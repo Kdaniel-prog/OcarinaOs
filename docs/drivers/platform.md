@@ -8,7 +8,8 @@ Scheduling on all CPUs, the kernel lock, tickless timers and the lock order are 
 ## Boot order (`kmain`)
 1. `idt_initialize()`: exception gates 0-31 and one stub per device vector 32-255. `cpu_initialize_current(0)`: GDT,
    TSS, IDT, GS base, EFER, CR4 and the syscall MSRs of the bootstrap CPU (the APs run the same function).
-2. `acpi_initialize()`: needs the HHDM (`vmm_init`). Boot stops if there is no MADT, because interrupts can't be routed.
+2. `acpi_initialize()`: needs `vmm_init`; the RSDP and every table are mapped with `vmm_map_firmware_memory`, because
+   Limine base revision 3 leaves ACPI memory out of the HHDM. Boot stops if there is no MADT, because interrupts can't be routed.
 3. `local_apic_initialize_bootstrap()`, `io_apic_initialize()`: the 8259 PIC is remapped to 0x20-0x2F and fully masked.
 4. `system_timer_initialize()`: the PIT calibrates the TSC, HPET and LAPIC timer, then is masked; the LAPIC timer
    runs one-shot (no periodic tick). `tlb_initialize()`, `sched_init()`.
@@ -46,7 +47,7 @@ ISA-compatible routing (see below).
 Every device vector enters `interrupt_common` (`hal/cpu/irq.asm`). The stub does `swapgs` when it interrupted ring 3,
 saves a full `trap_frame_t` and calls `interrupt_dispatch(frame)`. That function runs the registered handler and
 then sends the LAPIC EOI. A handler has the type `void handler(void *context)`. It runs with interrupts disabled on the
-interrupted thread's kernel stack (4 KiB), so it must be short, must not block and must not allocate. To hand work to a
+interrupted thread's kernel stack (16 KiB, with a guard page below), so it must be short, must not block and must not allocate. To hand work to a
 thread, wake a wait queue. On the way back to ring 3 the stub lets the scheduler switch threads and deliver signals.
 
 ISA devices call `idt_register_handler(IDT_VECTOR_LEGACY_IRQ_BASE + irq, handler, context)`, then

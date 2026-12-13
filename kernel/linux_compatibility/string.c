@@ -24,14 +24,6 @@ void *memmove(void *destination, const void *source, size_t count)
     return destination;
 }
 
-void *memset(void *destination, int value, size_t count)
-{
-    unsigned char *to = destination;
-    while (count--)
-        *to++ = (unsigned char)value;
-    return destination;
-}
-
 int memcmp(const void *first, const void *second, size_t count)
 {
     const unsigned char *left = first, *right = second;
