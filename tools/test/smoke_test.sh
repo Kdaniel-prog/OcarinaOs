@@ -138,6 +138,11 @@ filesystem_checks=(
     "[FAT] vdb1: FAT too small for the cluster count, rejected|FAT: a FAT too small for the volume is rejected"
     "[ext2] vdb3: using the backup superblock, mounted read-only|ext4: bad primary superblock, backup used read-only"
     "OCARINA-CORRUPTED-VOLUMES-OK|corrupted FAT and ext4 volumes: EIO and read-only, no hang"
+    "[ext2] nvme0n1p5: bad extent tree root, read-only|ext4: a crafted extent root on the orphan list is caught at mount"
+    "OCARINA-EXT4-FILL-OK|ext4: a fresh lazy mkfs.ext4 volume fills to 95 %, then a 120-group delete runs in batches"
+    "OCARINA-EXT4-FILE-SIZE-OK|ext4: EFBIG past the maximum file size, sparse file across the volume deleted"
+    "OCARINA-4KN-OK|ext4 on a 4096-byte-sector NVMe namespace (4Kn)"
+    "sector size 65536 not supported, rejected|block layer: a device with 65536-byte sectors is rejected"
 )
 mesa_gl_checks=(
     "[VGPU] control queue completes through MSI-X|virtio-gpu: commands sleep until the MSI-X interrupt"
@@ -196,6 +201,8 @@ check_filesystem_images() {  # check_filesystem_images <directory>
     passes() { if "$@" >/dev/null 2>&1; then report PASS "$name"; else report FAIL "$name"; fi; }
     export LD_LIBRARY_PATH="$tools/lib/x86_64-linux-gnu:$tools/usr/lib/x86_64-linux-gnu"
     name="host e2fsck: whole-disk ext4 (sda)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sda.img"
+    name="host e2fsck: lazy mkfs.ext4 volume after fill and delete (sdb)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sdb.img"
+    name="host e2fsck: ext4 written on a 4Kn disk (nvme1n1)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-4kn.img"
     extract filesystem-nvme.img 2048 32768
     name="host e2fsck: ext4 after journal replay (nvme0n1p1)" passes /usr/sbin/e2fsck -fn "$partition"
     extract filesystem-nvme.img 34816 32768
@@ -311,7 +318,12 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
     boot_until "$work_directory/filesystem.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
         -machine q35 -smp 2 -cdrom ocarina.iso -m 512M -nic none \
         -drive file="$work_directory/filesystem-sda.img",if=none,id=filesystem0,format=raw -device ide-hd,drive=filesystem0,bus=ide.0 \
+        -drive file="$work_directory/filesystem-sdb.img",if=none,id=filesystem4,format=raw -device ide-hd,drive=filesystem4,bus=ide.1 \
         -drive file="$work_directory/filesystem-nvme.img",if=none,id=filesystem1,format=raw -device nvme,serial=ocarinafs,drive=filesystem1 \
+        -drive file="$work_directory/filesystem-4kn.img",if=none,id=filesystem5,format=raw \
+        -device nvme,serial=ocarina4kn,drive=filesystem5,logical_block_size=4096,physical_block_size=4096 \
+        -drive file="$work_directory/filesystem-64k.img",if=none,id=filesystem6,format=raw \
+        -device nvme,serial=ocarina64k,drive=filesystem6,logical_block_size=65536,physical_block_size=65536 \
         -drive file="$work_directory/filesystem-vda.img",if=none,id=filesystem2,format=raw -device virtio-blk-pci,drive=filesystem2 \
         -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 &
 fi
