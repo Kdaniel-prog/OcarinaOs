@@ -18,7 +18,7 @@ Review and update this folder after every task.
 | [drivers/linux-driver-compatibility.md](drivers/linux-driver-compatibility.md) | Linux driver compatibility layer (H7): shim architecture, API mapping, virtio-rng proof, DRM/Wi-Fi stage tickets, licensing |
 | [memory.md](memory.md) | Physical allocator, kernel heap, accounting tags, `/proc/meminfo`, heap debugging, leak test |
 | [linux-abi.md](linux-abi.md) | Linux personality: syscall coverage, threads, signals, memory, blocking primitive, known gaps |
-| [filesystems.md](filesystems.md) | VFS, name cache, ramfs/devfs/procfs, ext4 (read-write, journal), FAT16/32 and exFAT (read-write), NTFS (read-only), partitions and disk mounting, durability, autostart |
+| [filesystems.md](filesystems.md) | VFS (vnodes, dentry cache, open files), ramfs/devfs/procfs, ext4 (read-write, journal), FAT16/32 and exFAT (read-write), NTFS (read-only), partitions and disk mounting, durability, autostart |
 | [testing.md](testing.md) | `make test` smoke tests: what they check, rules |
 | [drivers/platform.md](drivers/platform.md) | ACPI, LAPIC/IOAPIC, interrupt vectors, MSI/MSI-X/INTx API for drivers, kernel services thread, ECAM, SMP bring-up, spinlocks, wait queues, idle |
 | [scheduler.md](scheduler.md) | EEVDF scheduler on all CPUs, kernel lock, TLB shootdown, tickless timers and clock, lock order, CPU offline design |
