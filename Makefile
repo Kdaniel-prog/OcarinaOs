@@ -246,7 +246,7 @@ ALSA_TEST_OBJS := userspace/alsa_test/start.o \
                   userspace/alsa_test/alsa_test.o
 ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
 
-.PHONY: all clean iso run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso
+.PHONY: all clean iso run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
@@ -503,6 +503,15 @@ analyze:
 
 analyze-update:
 	@$(ANALYZE_COMMAND) --update
+
+# Fuzzing of the partition and filesystem parsers with libFuzzer + ASan + UBSan (docs/testing.md, "Fuzzing"): make fuzz-ext4 FUZZ_SECONDS=300.
+FUZZ_SECONDS ?= 30
+
+fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs:
+	bash tools/fuzz/fuzz.sh $(patsubst fuzz-%,%,$@) $(FUZZ_SECONDS)
+
+fuzz-smoke:
+	bash tools/fuzz/fuzz.sh smoke $(FUZZ_SECONDS)
 
 # Smoke tests: clean build + BIOS boot + UEFI boot (see docs/testing.md).
 test:
