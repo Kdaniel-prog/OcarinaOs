@@ -4,11 +4,15 @@
 #include "lib/byte_order.h"
 #include "lib/memory.h"
 #include "lib/sleep_lock.h"
+#include "core/kernel_services.h"
 #include "linux/task.h"
 #include "mm/heap.h"
 #include "node_hash.h"
 #include "page_cache.h"
 #include "platform/serial.h"
+#include "platform/system_timer.h"
+#include "procfs.h"
+#include "sched/sched.h"
 #include <stddef.h>
 
 #define SUPERBLOCK_OFFSET            1024
@@ -28,7 +32,9 @@
 #define DEFAULT_EXTRA_INODE_SIZE     32
 #define LINK_COUNT_MAXIMUM           65000
 #define DIRECTORY_DEPTH_LIMIT        4096
-#define TRANSACTION_MAXIMUM_BLOCKS   256
+#define TRANSACTION_TARGET_BYTES     (1024 * 1024)  /* a transaction this large commits when its operation ends */
+#define TRANSACTION_HARD_FACTOR      4          /* one operation may grow it to this many times the target */
+#define COMMIT_INTERVAL_TICKS        500        /* 5 s of 10 ms ticks, the jbd2 default commit interval */
 #define DATA_RUN_MAXIMUM_BLOCKS      64
 #define WRITE_PIECE_BYTES            (128 * 1024)
 #define CHECKSUM_TYPE_CRC32C         1
@@ -230,10 +236,22 @@
 
 #define NO_PREVIOUS_ENTRY            0xFFFFFFFFu
 
+/* A metadata block of the running transaction; see docs/filesystems.md, "ext4 transactions". */
 typedef struct transaction_block {
-    uint64_t block;
-    uint8_t *data;
+    node_hash_link_t          hash_link;          /* key: block number */
+    struct transaction_block *next;               /* every block of the transaction */
+    struct transaction_block *operation_next;     /* blocks the running operation changed */
+    uint8_t                  *data;
+    uint8_t                  *undo;               /* contents before the running operation; NULL if it added the block */
+    uint32_t                  operation;          /* operation_sequence that last took an undo copy */
+    uint8_t                   absent;             /* freed: written nowhere */
+    uint8_t                   undo_absent;
 } transaction_block_t;
+
+typedef struct block_run {
+    uint64_t first;
+    uint64_t count;
+} block_run_t;
 
 typedef struct block_mapping {
     uint64_t physical;        /* 0 = hole */
@@ -277,9 +295,17 @@ typedef struct ext2_filesystem {
     int                 recover_flag_set;
     int                 transaction_freed;      /* the running transaction freed blocks */
     uint8_t            *scratch;                /* one block for short reads that copy out at once */
-    transaction_block_t transaction[TRANSACTION_MAXIMUM_BLOCKS];
+    uint8_t            *descriptors;            /* the committed group descriptor table */
+    node_hash_t         transaction;            /* transaction_block_t by block number */
+    transaction_block_t *transaction_blocks;
+    transaction_block_t *operation_blocks;
     uint32_t            transaction_count;
-    uint32_t            transaction_limit;
+    uint32_t            transaction_target;     /* blocks; reaching it commits at the end of the operation */
+    uint32_t            transaction_limit;      /* blocks; no operation pins more */
+    uint64_t            commit_deadline;        /* tick_count when the commit thread commits; 0 = nothing pending */
+    uint32_t            commits;
+    uint32_t            commits_requested;      /* by sync and fsync */
+    struct ext2_filesystem *commit_next;        /* writable volumes the commit thread serves */
     struct ext2_node   *journal;
     uint8_t            *journal_superblock;     /* journal block 0 */
     uint32_t            journal_features;
@@ -290,6 +316,7 @@ typedef struct ext2_filesystem {
     int                 journal_in_use;         /* the on-disk journal superblock points at logged transactions */
     uint32_t            journal_checksum_seed;
     uint32_t            journal_tag_size;
+    uint32_t            journal_tags_per_descriptor;
     node_hash_t         nodes;      /* ext2_node_t by inode number, only referenced or in-operation nodes */
 } ext2_filesystem_t;
 
@@ -386,34 +413,67 @@ static int range_valid(const ext2_filesystem_t *filesystem, uint64_t block, uint
 
 /* ── Metadata transaction ────────────────────────────────────────────── */
 
-static transaction_block_t *transaction_find(ext2_filesystem_t *filesystem, uint64_t block) {
-    for (uint32_t index = 0; index < filesystem->transaction_count; index++)
-        if (filesystem->transaction[index].block == block) return &filesystem->transaction[index];
-    return NULL;
+static transaction_block_t *transaction_find(const ext2_filesystem_t *filesystem, uint64_t block) {
+    node_hash_link_t *link = node_hash_find(&filesystem->transaction, block);
+    return link ? (transaction_block_t *)((uint8_t *)link - offsetof(transaction_block_t, hash_link)) : NULL;
+}
+
+/* The block's current contents for readers: the transaction copy, unless the block was freed in it. */
+static const uint8_t *transaction_data(const ext2_filesystem_t *filesystem, uint64_t block) {
+    transaction_block_t *entry = transaction_find(filesystem, block);
+    return entry && !entry->absent ? entry->data : NULL;
 }
 
 /* Copies a metadata block, seeing the changes of the running transaction. */
 static int metadata_read(ext2_filesystem_t *filesystem, uint64_t block, uint8_t *buffer) {
-    transaction_block_t *entry = transaction_find(filesystem, block);
-    if (entry) { memory_copy(buffer, entry->data, filesystem->block_size); return 0; }
+    const uint8_t *data = transaction_data(filesystem, block);
+    if (data) { memory_copy(buffer, data, filesystem->block_size); return 0; }
     return device_read_blocks(filesystem, block, 1, buffer);
+}
+
+/* The first change by an operation saves the old contents, so a failure undoes only that operation. */
+static int transaction_touch(ext2_filesystem_t *filesystem, transaction_block_t *entry) {
+    if (entry->operation == filesystem->operation_sequence) return 0;
+    uint8_t *undo = kmalloc(filesystem->block_size);
+    if (!undo) return VFS_ERROR_NO_MEMORY;
+    memory_copy(undo, entry->data, filesystem->block_size);
+    entry->undo = undo;
+    entry->undo_absent = entry->absent;
+    entry->operation = filesystem->operation_sequence;
+    entry->operation_next = filesystem->operation_blocks;
+    filesystem->operation_blocks = entry;
+    return 0;
+}
+
+static transaction_block_t *transaction_add(ext2_filesystem_t *filesystem, uint64_t block) {
+    if (filesystem->transaction_count >= filesystem->transaction_limit) return NULL;
+    transaction_block_t *entry = kmalloc(sizeof(transaction_block_t));
+    uint8_t *data = entry ? kmalloc(filesystem->block_size) : NULL;
+    if (!data) { kfree(entry); return NULL; }
+    *entry = (transaction_block_t){ .next = filesystem->transaction_blocks, .operation_next = filesystem->operation_blocks,
+                                    .data = data, .operation = filesystem->operation_sequence, .absent = 1 };
+    node_hash_insert(&filesystem->transaction, &entry->hash_link, block);
+    filesystem->transaction_blocks = entry;
+    filesystem->operation_blocks = entry;
+    filesystem->transaction_count++;
+    return entry;
 }
 
 /* Pins a block in the running transaction (read from disk unless fresh) and returns its writable copy. */
 static int metadata_pin(ext2_filesystem_t *filesystem, uint64_t block, int fresh, uint8_t **data) {
     transaction_block_t *entry = transaction_find(filesystem, block);
-    if (entry) {
+    int result = entry ? transaction_touch(filesystem, entry) : 0;
+    if (result < 0) return result;
+    if (!entry && !(entry = transaction_add(filesystem, block)))
+        return filesystem->transaction_count >= filesystem->transaction_limit ? VFS_ERROR_NO_SPACE : VFS_ERROR_NO_MEMORY;
+    if (entry->absent) {
         if (fresh) memory_zero(entry->data, filesystem->block_size);
-        *data = entry->data;
-        return 0;
+        else if (device_read_blocks(filesystem, block, 1, entry->data) < 0) return VFS_ERROR_IO;
+        entry->absent = 0;
+    } else if (fresh) {
+        memory_zero(entry->data, filesystem->block_size);
     }
-    if (filesystem->transaction_count >= filesystem->transaction_limit) return VFS_ERROR_NO_SPACE;
-    uint8_t *copy = kmalloc(filesystem->block_size);
-    if (!copy) return VFS_ERROR_NO_MEMORY;
-    if (fresh) memory_zero(copy, filesystem->block_size);
-    else if (device_read_blocks(filesystem, block, 1, copy) < 0) { kfree(copy); return VFS_ERROR_IO; }
-    filesystem->transaction[filesystem->transaction_count++] = (transaction_block_t){ block, copy };
-    *data = copy;
+    *data = entry->data;
     return 0;
 }
 
@@ -425,20 +485,60 @@ static int metadata_create(ext2_filesystem_t *filesystem, uint64_t block, uint8_
     return metadata_pin(filesystem, block, 1, data);
 }
 
-/* Freed blocks leave the transaction, so a stale metadata copy never overwrites their next owner. */
-static void transaction_forget_range(ext2_filesystem_t *filesystem, uint64_t first, uint64_t count) {
-    for (uint32_t index = 0; index < filesystem->transaction_count;) {
-        transaction_block_t *entry = &filesystem->transaction[index];
-        if (entry->block < first || entry->block - first >= count) { index++; continue; }
-        kfree(entry->data);
-        *entry = filesystem->transaction[--filesystem->transaction_count];
+/* Freed blocks are left out of the commit, so a stale metadata copy never overwrites their next owner. */
+static int transaction_forget_range(ext2_filesystem_t *filesystem, uint64_t first, uint64_t count) {
+    if (count > filesystem->transaction_count) {
+        for (transaction_block_t *entry = filesystem->transaction_blocks; entry; entry = entry->next) {
+            uint64_t block = entry->hash_link.key;
+            if (block < first || block - first >= count || entry->absent) continue;
+            if (transaction_touch(filesystem, entry) < 0) return VFS_ERROR_NO_MEMORY;
+            entry->absent = 1;
+        }
+        return 0;
     }
+    for (uint64_t block = first; block - first < count; block++) {
+        transaction_block_t *entry = transaction_find(filesystem, block);
+        if (!entry || entry->absent) continue;
+        if (transaction_touch(filesystem, entry) < 0) return VFS_ERROR_NO_MEMORY;
+        entry->absent = 1;
+    }
+    return 0;
+}
+
+/* The running operation succeeded: its undo copies are no longer needed. */
+static void operation_keep(ext2_filesystem_t *filesystem) {
+    for (transaction_block_t *entry = filesystem->operation_blocks; entry; entry = entry->operation_next) {
+        kfree(entry->undo);
+        entry->undo = NULL;
+    }
+    filesystem->operation_blocks = NULL;
+}
+
+/* The running operation failed: blocks it changed get their old contents back, blocks it added are dropped. */
+static void operation_undo(ext2_filesystem_t *filesystem) {
+    for (transaction_block_t *entry = filesystem->operation_blocks; entry; entry = entry->operation_next) {
+        if (!entry->undo) { entry->absent = 1; continue; }
+        memory_copy(entry->data, entry->undo, filesystem->block_size);
+        entry->absent = entry->undo_absent;
+        kfree(entry->undo);
+        entry->undo = NULL;
+    }
+    filesystem->operation_blocks = NULL;
 }
 
 static void transaction_discard(ext2_filesystem_t *filesystem) {
-    for (uint32_t index = 0; index < filesystem->transaction_count; index++) kfree(filesystem->transaction[index].data);
+    for (transaction_block_t *entry = filesystem->transaction_blocks, *following; entry; entry = following) {
+        following = entry->next;
+        node_hash_remove(&filesystem->transaction, &entry->hash_link);
+        kfree(entry->undo);
+        kfree(entry->data);
+        kfree(entry);
+    }
+    filesystem->transaction_blocks = NULL;
+    filesystem->operation_blocks = NULL;
     filesystem->transaction_count = 0;
     filesystem->transaction_freed = 0;
+    filesystem->commit_deadline = 0;
 }
 
 static int transaction_commit(ext2_filesystem_t *filesystem);
@@ -504,15 +604,31 @@ static uint64_t descriptor_location(const ext2_filesystem_t *filesystem, uint32_
     return filesystem->descriptor_table_block + byte_offset / filesystem->block_size;
 }
 
-static int descriptor_read(ext2_filesystem_t *filesystem, uint32_t group, uint8_t descriptor[DESCRIPTOR_SIZE_64BIT]) {
+/* Copies a group descriptor from the running transaction or the in-memory committed table. */
+static void descriptor_read(const ext2_filesystem_t *filesystem, uint32_t group, uint8_t descriptor[DESCRIPTOR_SIZE_64BIT]) {
     uint32_t offset;
     uint64_t block = descriptor_location(filesystem, group, &offset);
-    int result = metadata_read(filesystem, block, filesystem->scratch);
-    if (result < 0) return result;
+    const uint8_t *data = transaction_data(filesystem, block);
+    if (!data) data = filesystem->descriptors + (block - filesystem->descriptor_table_block) * filesystem->block_size;
     memory_zero(descriptor, DESCRIPTOR_SIZE_64BIT);
-    memory_copy(descriptor, filesystem->scratch + offset,
+    memory_copy(descriptor, data + offset,
                filesystem->descriptor_size < DESCRIPTOR_SIZE_64BIT ? filesystem->descriptor_size : DESCRIPTOR_SIZE_64BIT);
-    return 0;
+}
+
+static int descriptors_load(ext2_filesystem_t *filesystem) {
+    uint32_t blocks = filesystem->descriptor_blocks;
+    if (!range_valid(filesystem, filesystem->descriptor_table_block, blocks))
+        return filesystem_corrupt(filesystem, "group descriptors outside the volume");
+    if (!filesystem->descriptors && !(filesystem->descriptors = kmalloc((uint64_t)blocks * filesystem->block_size)))
+        return VFS_ERROR_NO_MEMORY;
+    return device_read_blocks(filesystem, filesystem->descriptor_table_block, blocks, filesystem->descriptors);
+}
+
+/* After a commit the written descriptor blocks become the committed table. */
+static void descriptors_committed(ext2_filesystem_t *filesystem, const transaction_block_t *entry) {
+    uint64_t index = entry->hash_link.key - filesystem->descriptor_table_block;
+    if (entry->hash_link.key >= filesystem->descriptor_table_block && index < filesystem->descriptor_blocks)
+        memory_copy(filesystem->descriptors + index * filesystem->block_size, entry->data, filesystem->block_size);
 }
 
 static int descriptor_modify(ext2_filesystem_t *filesystem, uint32_t group, uint8_t **descriptor) {
@@ -571,8 +687,7 @@ static int inode_location(ext2_filesystem_t *filesystem, uint32_t inode_number, 
     uint32_t group = (inode_number - 1) / filesystem->inodes_per_group;
     uint32_t index = (inode_number - 1) % filesystem->inodes_per_group;
     uint8_t descriptor[DESCRIPTOR_SIZE_64BIT];
-    int result = descriptor_read(filesystem, group, descriptor);
-    if (result < 0) return result;
+    descriptor_read(filesystem, group, descriptor);
     uint64_t table = descriptor_block(filesystem, descriptor, DESCRIPTOR_INODE_TABLE_LOW, DESCRIPTOR_INODE_TABLE_HIGH);
     uint64_t byte_offset = (uint64_t)index * filesystem->inode_size;
     *block = table + byte_offset / filesystem->block_size;
@@ -815,32 +930,45 @@ static void extent_block_checksum_update(const ext2_node_t *node, uint8_t *block
     little_endian_write32(block, tail, crc32c_update(node->checksum_seed, block, tail));
 }
 
+/* Index of the last entry whose first logical block is at most logical, or -1: entries are sorted. */
+static int32_t extent_search(uint8_t *header, uint64_t logical) {
+    int32_t low = 0, high = (int32_t)little_endian_read16(header, EXTENT_HEADER_ENTRIES) - 1, found = -1;
+    while (low <= high) {
+        int32_t middle = low + (high - low) / 2;
+        if (little_endian_read32(extent_entry(header, (uint32_t)middle), 0) <= logical) { found = middle; low = middle + 1; }
+        else high = middle - 1;
+    }
+    return found;
+}
+
+/* A hole reports its length up to the next mapped block, so writers can allocate it as one run. */
 static int extent_lookup(ext2_node_t *node, uint64_t logical, block_mapping_t *mapping) {
     ext2_filesystem_t *filesystem = node->filesystem;
     uint8_t *header = node->block_map, *block = NULL;
     int result = extent_root_check(node);
     if (result < 0) return result;
     int depth = little_endian_read16(header, EXTENT_HEADER_DEPTH);
+    uint64_t hole_end = (uint64_t)UINT32_MAX + 1;
     for (;;) {
         uint32_t entries = little_endian_read16(header, EXTENT_HEADER_ENTRIES);
+        int32_t index = extent_search(header, logical);
+        if ((uint32_t)(index + 1) < entries && little_endian_read32(extent_entry(header, (uint32_t)(index + 1)), 0) < hole_end)
+            hole_end = little_endian_read32(extent_entry(header, (uint32_t)(index + 1)), 0);
         if (depth == 0) {
-            for (uint32_t index = 0; index < entries; index++) {
-                uint8_t *extent = extent_entry(header, index);
-                uint64_t first = little_endian_read32(extent, 0), length = extent_length(extent), start = extent_start(extent);
-                if (logical < first || logical >= first + length) continue;
-                mapping->physical = start + (logical - first);
+            uint8_t *extent = index >= 0 ? extent_entry(header, (uint32_t)index) : NULL;
+            uint64_t first = extent ? little_endian_read32(extent, 0) : 0, length = extent ? extent_length(extent) : 0;
+            if (extent && logical < first + length) {
+                mapping->physical = extent_start(extent) + (logical - first);
                 mapping->count = first + length - logical;
                 mapping->uninitialized = extent_uninitialized(extent);
-                break;
+            } else if (logical < hole_end) {
+                mapping->count = hole_end - logical;
             }
             break;
         }
-        uint8_t *chosen = NULL;
-        for (uint32_t index = 0; index < entries; index++)
-            if (little_endian_read32(extent_entry(header, index), 0) <= logical) chosen = extent_entry(header, index);
-        if (!chosen) break;
+        if (index < 0) { mapping->count = hole_end - logical; break; }
         if (!block && !(block = kmalloc(filesystem->block_size))) { result = VFS_ERROR_NO_MEMORY; break; }
-        if ((result = metadata_read(filesystem, index_child(chosen), block)) < 0) break;
+        if ((result = metadata_read(filesystem, index_child(extent_entry(header, (uint32_t)index)), block)) < 0) break;
         if (!extent_node_valid(filesystem, block, extent_block_capacity(filesystem), --depth)) {
             result = filesystem_corrupt(filesystem, "bad extent tree block");
             break;
@@ -889,17 +1017,32 @@ static uint32_t blocks_in_group(const ext2_filesystem_t *filesystem, uint32_t gr
     return remaining < filesystem->blocks_per_group ? (uint32_t)remaining : filesystem->blocks_per_group;
 }
 
-/* Finds a clear bit from start, wrapping once; returns -1 when the bitmap is full. */
-static int64_t bitmap_find_clear(const uint8_t *bitmap, uint32_t start, uint32_t limit) {
-    for (uint32_t step = 0; step < limit; step++) {
-        uint32_t bit = (start + step) % limit;
-        if (bitmap[bit / BITS_PER_BYTE] == 0xFF && bit % BITS_PER_BYTE == 0 && limit - bit >= BITS_PER_BYTE) {
-            step += BITS_PER_BYTE - 1;
+#define BITS_PER_WORD                64
+
+/* First bit at or after start and before limit that is set (or clear); limit when none. Reads whole words. */
+static uint32_t bitmap_next(const uint8_t *bitmap, uint32_t start, uint32_t limit, int set) {
+    for (uint32_t bit = start; bit < limit; bit = (bit & ~(uint32_t)(BITS_PER_WORD - 1)) + BITS_PER_WORD) {
+        uint64_t word = little_endian_read64(bitmap, bit / BITS_PER_WORD * sizeof(uint64_t));
+        if (!set) word = ~word;
+        word &= UINT64_MAX << (bit % BITS_PER_WORD);
+        if (!word) continue;
+        uint32_t found = (bit & ~(uint32_t)(BITS_PER_WORD - 1)) + (uint32_t)__builtin_ctzll(word);
+        return found < limit ? found : limit;
+    }
+    return limit;
+}
+
+static void bitmap_assign(uint8_t *bitmap, uint32_t first, uint32_t count, int set) {
+    for (uint32_t bit = first; bit < first + count;) {
+        if (bit % BITS_PER_BYTE == 0 && first + count - bit >= BITS_PER_BYTE) {
+            bitmap[bit / BITS_PER_BYTE] = set ? 0xFF : 0;
+            bit += BITS_PER_BYTE;
             continue;
         }
-        if (!(bitmap[bit / BITS_PER_BYTE] & (1u << (bit % BITS_PER_BYTE)))) return bit;
+        uint8_t mask = (uint8_t)(1u << (bit % BITS_PER_BYTE));
+        bitmap[bit / BITS_PER_BYTE] = set ? bitmap[bit / BITS_PER_BYTE] | mask : bitmap[bit / BITS_PER_BYTE] & (uint8_t)~mask;
+        bit++;
     }
-    return -1;
 }
 
 static uint64_t group_first_block(const ext2_filesystem_t *filesystem, uint32_t group) {
@@ -973,12 +1116,12 @@ static int block_bitmap_build(ext2_filesystem_t *filesystem, uint32_t group, con
 /* Pins the group's block bitmap; a BLOCK_UNINIT group gets it built, its free count reset and the flag cleared, as on Linux. */
 static int block_bitmap_load(ext2_filesystem_t *filesystem, uint32_t group, uint8_t **bitmap) {
     uint8_t descriptor[DESCRIPTOR_SIZE_64BIT], *modified = NULL;
-    int result = descriptor_read(filesystem, group, descriptor);
-    if (result < 0) return result;
+    descriptor_read(filesystem, group, descriptor);
     uint64_t bitmap_block = descriptor_block(filesystem, descriptor, DESCRIPTOR_BLOCK_BITMAP_LOW, DESCRIPTOR_BLOCK_BITMAP_HIGH);
     if (!block_valid(filesystem, bitmap_block)) return filesystem_corrupt(filesystem, "block bitmap outside the volume");
     if (!group_uninitialized(filesystem, descriptor, GROUP_BLOCKS_UNINITIALIZED)) return metadata_modify(filesystem, bitmap_block, bitmap);
     if (!group) return filesystem_corrupt(filesystem, "block bitmap of group 0 marked uninitialized");
+    int result;
     if ((result = metadata_create(filesystem, bitmap_block, bitmap)) < 0 ||
         (result = block_bitmap_build(filesystem, group, descriptor, *bitmap)) < 0 ||
         (result = descriptor_modify(filesystem, group, &modified)) < 0) return result;
@@ -990,34 +1133,38 @@ static int block_bitmap_load(ext2_filesystem_t *filesystem, uint32_t group, uint
     return 0;
 }
 
-static int block_allocate(ext2_filesystem_t *filesystem, uint64_t goal, uint64_t *allocated) {
+/* Takes up to wanted free blocks in a row at the first free block from goal on, through every group and back. */
+static int blocks_allocate(ext2_filesystem_t *filesystem, uint64_t goal, uint64_t wanted, block_run_t *run) {
     if (goal < filesystem->first_data_block || goal >= filesystem->block_count) goal = filesystem->first_data_block;
     uint32_t first_group = (uint32_t)((goal - filesystem->first_data_block) / filesystem->blocks_per_group);
     uint32_t start = (uint32_t)((goal - filesystem->first_data_block) % filesystem->blocks_per_group);
-    for (uint32_t step = 0; step < filesystem->group_count; step++, start = 0) {
+    for (uint32_t step = 0; step <= filesystem->group_count; step++, start = 0) {
         uint32_t group = (first_group + step) % filesystem->group_count;
         uint8_t descriptor[DESCRIPTOR_SIZE_64BIT], *bitmap = NULL, *modified = NULL;
-        int result = descriptor_read(filesystem, group, descriptor);
+        descriptor_read(filesystem, group, descriptor);
+        uint32_t free_blocks = descriptor_count(filesystem, descriptor, DESCRIPTOR_FREE_BLOCKS_LOW, DESCRIPTOR_FREE_BLOCKS_HIGH);
+        if (!free_blocks) continue;
+        int result = block_bitmap_load(filesystem, group, &bitmap);
         if (result < 0) return result;
-        if (!descriptor_count(filesystem, descriptor, DESCRIPTOR_FREE_BLOCKS_LOW, DESCRIPTOR_FREE_BLOCKS_HIGH)) continue;
-        if ((result = block_bitmap_load(filesystem, group, &bitmap)) < 0) return result;
-        int64_t bit = bitmap_find_clear(bitmap, start, blocks_in_group(filesystem, group));
-        if (bit < 0) continue;
-        bitmap_set(bitmap, (uint64_t)bit);
+        uint32_t limit = blocks_in_group(filesystem, group), bit = bitmap_next(bitmap, start, limit, 0);
+        if (bit == limit) continue;
+        uint32_t end = bitmap_next(bitmap, bit, wanted < limit - bit ? bit + (uint32_t)wanted : limit, 1);
         if ((result = descriptor_modify(filesystem, group, &modified)) < 0) return result;
-        descriptor_count_set(filesystem, modified, DESCRIPTOR_FREE_BLOCKS_LOW, DESCRIPTOR_FREE_BLOCKS_HIGH,
-                             descriptor_count(filesystem, modified, DESCRIPTOR_FREE_BLOCKS_LOW, DESCRIPTOR_FREE_BLOCKS_HIGH) - 1);
+        bitmap_assign(bitmap, bit, end - bit, 1);
+        free_blocks = descriptor_count(filesystem, modified, DESCRIPTOR_FREE_BLOCKS_LOW, DESCRIPTOR_FREE_BLOCKS_HIGH);
+        if (free_blocks < end - bit) return filesystem_corrupt(filesystem, "group free block count too small");
+        descriptor_count_set(filesystem, modified, DESCRIPTOR_FREE_BLOCKS_LOW, DESCRIPTOR_FREE_BLOCKS_HIGH, free_blocks - (end - bit));
         block_bitmap_checksum_update(filesystem, modified, bitmap);
         descriptor_checksum_update(filesystem, group, modified);
-        *allocated = group_first_block(filesystem, group) + (uint64_t)bit;
-        return superblock_adjust_free(filesystem, -1, 0);
+        *run = (block_run_t){ group_first_block(filesystem, group) + bit, end - bit };
+        return superblock_adjust_free(filesystem, -(int64_t)(end - bit), 0);
     }
     return VFS_ERROR_NO_SPACE;
 }
 
 static int blocks_free(ext2_filesystem_t *filesystem, uint64_t first, uint64_t count) {
     if (count && !range_valid(filesystem, first, count)) return filesystem_corrupt(filesystem, "freeing blocks outside the volume");
-    transaction_forget_range(filesystem, first, count);
+    if (transaction_forget_range(filesystem, first, count) < 0) return VFS_ERROR_NO_MEMORY;
     filesystem->transaction_freed = 1;
     while (count) {
         uint32_t group = (uint32_t)((first - filesystem->first_data_block) / filesystem->blocks_per_group);
@@ -1027,12 +1174,9 @@ static int blocks_free(ext2_filesystem_t *filesystem, uint64_t first, uint64_t c
         uint8_t *bitmap = NULL, *modified = NULL;
         int result = block_bitmap_load(filesystem, group, &bitmap);
         if (result < 0) return result;
-        uint32_t freed = 0;
-        for (uint32_t index = bit; index < bit + run; index++) {
-            uint8_t mask = (uint8_t)(1u << (index % BITS_PER_BYTE));
-            if (bitmap[index / BITS_PER_BYTE] & mask) { bitmap[index / BITS_PER_BYTE] &= (uint8_t)~mask; freed++; }
-        }
-        if (freed != run) return filesystem_corrupt(filesystem, "freeing a block that is already free");
+        if (bitmap_next(bitmap, bit, bit + run, 0) != bit + run) return filesystem_corrupt(filesystem, "freeing a block that is already free");
+        bitmap_assign(bitmap, bit, run, 0);
+        uint32_t freed = run;
         if ((result = descriptor_modify(filesystem, group, &modified)) < 0) return result;
         descriptor_count_set(filesystem, modified, DESCRIPTOR_FREE_BLOCKS_LOW, DESCRIPTOR_FREE_BLOCKS_HIGH,
                              descriptor_count(filesystem, modified, DESCRIPTOR_FREE_BLOCKS_LOW, DESCRIPTOR_FREE_BLOCKS_HIGH) + freed);
@@ -1058,13 +1202,12 @@ static int inode_bitmap_load(ext2_filesystem_t *filesystem, uint32_t group, cons
 }
 
 static int64_t inode_bitmap_find_clear(const ext2_filesystem_t *filesystem, uint32_t group, const uint8_t *bitmap) {
-    for (uint32_t index = 0; index < filesystem->inodes_per_group; index++) {
-        uint64_t number = (uint64_t)group * filesystem->inodes_per_group + index + 1;
-        if (number < filesystem->first_inode) continue;
-        if (number > filesystem->inode_count) return -1;
-        if (!(bitmap[index / BITS_PER_BYTE] & (1u << (index % BITS_PER_BYTE)))) return index;
-    }
-    return -1;
+    uint64_t group_first = (uint64_t)group * filesystem->inodes_per_group + 1;
+    uint32_t start = group_first < filesystem->first_inode ? (uint32_t)(filesystem->first_inode - group_first) : 0;
+    uint32_t limit = filesystem->inodes_per_group;
+    if (group_first + limit - 1 > filesystem->inode_count) limit = (uint32_t)(filesystem->inode_count - group_first + 1);
+    uint32_t index = start < limit ? bitmap_next(bitmap, start, limit, 0) : limit;
+    return index < limit ? (int64_t)index : -1;
 }
 
 static int descriptor_directories_adjust(ext2_filesystem_t *filesystem, uint32_t group, int32_t change) {
@@ -1102,9 +1245,9 @@ static int inode_allocate(ext2_filesystem_t *filesystem, uint32_t preferred_grou
     for (uint32_t step = 0; step < filesystem->group_count; step++) {
         uint32_t group = (preferred_group + step) % filesystem->group_count;
         uint8_t descriptor[DESCRIPTOR_SIZE_64BIT], *bitmap = NULL;
-        int result = descriptor_read(filesystem, group, descriptor);
-        if (result < 0) return result;
+        descriptor_read(filesystem, group, descriptor);
         if (!descriptor_count(filesystem, descriptor, DESCRIPTOR_FREE_INODES_LOW, DESCRIPTOR_FREE_INODES_HIGH)) continue;
+        int result;
         if ((result = inode_bitmap_load(filesystem, group, descriptor, &bitmap)) < 0) return result;
         int64_t index = inode_bitmap_find_clear(filesystem, group, bitmap);
         if (index < 0) continue;
@@ -1121,8 +1264,8 @@ static int inode_free(ext2_filesystem_t *filesystem, uint32_t inode_number, int 
     uint32_t group = (inode_number - 1) / filesystem->inodes_per_group;
     uint32_t index = (inode_number - 1) % filesystem->inodes_per_group;
     uint8_t descriptor[DESCRIPTOR_SIZE_64BIT], *bitmap = NULL, *modified = NULL;
-    int result = descriptor_read(filesystem, group, descriptor);
-    if (result == 0) result = inode_bitmap_load(filesystem, group, descriptor, &bitmap);
+    descriptor_read(filesystem, group, descriptor);
+    int result = inode_bitmap_load(filesystem, group, descriptor, &bitmap);
     if (result < 0) return result;
     uint8_t mask = (uint8_t)(1u << (index % BITS_PER_BYTE));
     if (!(bitmap[index / BITS_PER_BYTE] & mask)) return filesystem_corrupt(filesystem, "freeing an inode that is already free");
@@ -1141,9 +1284,16 @@ static uint64_t node_group_start(const ext2_node_t *node) {
     return group_first_block(filesystem, (uint32_t)((node->vnode.inode_number - 1) / filesystem->inodes_per_group));
 }
 
+static int node_blocks_allocate(ext2_node_t *node, uint64_t goal, uint64_t wanted, block_run_t *run) {
+    int result = blocks_allocate(node->filesystem, goal ? goal : node_group_start(node), wanted, run);
+    if (result == 0) node->block_total += run->count * node_block_units(node);
+    return result;
+}
+
 static int node_block_allocate(ext2_node_t *node, uint64_t goal, uint64_t *allocated) {
-    int result = block_allocate(node->filesystem, goal ? goal : node_group_start(node), allocated);
-    if (result == 0) node->block_total += node_block_units(node);
+    block_run_t run;
+    int result = node_blocks_allocate(node, goal, 1, &run);
+    if (result == 0) *allocated = run.first;
     return result;
 }
 
@@ -1221,21 +1371,20 @@ static int extent_make_room(ext2_node_t *node, extent_leaf_t *leaf, uint64_t log
     return 0;
 }
 
-/* Maps one logical block to physical, merging with a neighbouring extent when they touch. */
-static int extent_map_block(ext2_node_t *node, uint64_t logical, uint64_t physical) {
+/* Maps count blocks from logical (a hole) to physical, merging with a neighbouring extent when they touch. */
+static int extent_map_range(ext2_node_t *node, uint64_t logical, uint64_t physical, uint32_t count) {
     for (int attempt = 0; attempt < 2; attempt++) {
         extent_leaf_t leaf;
         int result = extent_leaf_find(node, logical, &leaf);
         if (result < 0) return result;
         uint8_t *header = leaf.header;
-        uint32_t entries = little_endian_read16(header, EXTENT_HEADER_ENTRIES), position = 0;
-        while (position < entries && little_endian_read32(extent_entry(header, position), 0) < logical) position++;
+        uint32_t entries = little_endian_read16(header, EXTENT_HEADER_ENTRIES), position = (uint32_t)(extent_search(header, logical) + 1);
         if (position > 0) {
             uint8_t *previous = extent_entry(header, position - 1);
             uint32_t length = extent_length(previous);
             if (!extent_uninitialized(previous) && little_endian_read32(previous, 0) + length == logical &&
-                extent_start(previous) + length == physical && length < EXTENT_INITIALIZED_MAXIMUM) {
-                extent_set_length(previous, length + 1, 0);
+                extent_start(previous) + length == physical && length + count <= EXTENT_INITIALIZED_MAXIMUM) {
+                extent_set_length(previous, length + count, 0);
                 extent_leaf_store(node, &leaf);
                 return 0;
             }
@@ -1243,11 +1392,11 @@ static int extent_map_block(ext2_node_t *node, uint64_t logical, uint64_t physic
         if (position < entries) {
             uint8_t *next = extent_entry(header, position);
             uint32_t length = extent_length(next);
-            if (!extent_uninitialized(next) && little_endian_read32(next, 0) == logical + 1 && extent_start(next) == physical + 1 &&
-                length < EXTENT_INITIALIZED_MAXIMUM) {
+            if (!extent_uninitialized(next) && little_endian_read32(next, 0) == logical + count && extent_start(next) == physical + count &&
+                length + count <= EXTENT_INITIALIZED_MAXIMUM) {
                 little_endian_write32(next, 0, (uint32_t)logical);
                 extent_set_start(next, physical);
-                extent_set_length(next, length + 1, 0);
+                extent_set_length(next, length + count, 0);
                 if (leaf.index && position == 0 && logical < little_endian_read32(leaf.index, 0)) little_endian_write32(leaf.index, 0, (uint32_t)logical);
                 extent_leaf_store(node, &leaf);
                 return 0;
@@ -1260,7 +1409,7 @@ static int extent_map_block(ext2_node_t *node, uint64_t logical, uint64_t physic
         memory_move(extent_entry(header, position + 1), extent_entry(header, position), (uint64_t)(entries - position) * EXTENT_ENTRY_SIZE);
         uint8_t *extent = extent_entry(header, position);
         little_endian_write32(extent, 0, (uint32_t)logical);
-        extent_set_length(extent, 1, 0);
+        extent_set_length(extent, count, 0);
         extent_set_start(extent, physical);
         little_endian_write16(header, EXTENT_HEADER_ENTRIES, entries + 1);
         if (leaf.index && position == 0 && logical < little_endian_read32(leaf.index, 0)) little_endian_write32(leaf.index, 0, (uint32_t)logical);
@@ -1481,88 +1630,82 @@ static int64_t file_read(ext2_node_t *node, uint8_t *buffer, uint64_t offset, ui
     return done ? (int64_t)done : result;
 }
 
-typedef struct write_run {
-    uint64_t       physical;
-    uint64_t       count;
-    const uint8_t *source;
-} write_run_t;
-
-/* Full data blocks are written straight from the caller's buffer, batched while they stay contiguous. */
-static int write_run_flush(ext2_filesystem_t *filesystem, write_run_t *run) {
-    int result = run->count ? device_write_blocks(filesystem, run->physical, run->count, run->source) : 0;
-    run->count = 0;
-    return result;
-}
-
-static int write_run_add(ext2_filesystem_t *filesystem, write_run_t *run, uint64_t physical, const uint8_t *source) {
-    if (run->count && run->physical + run->count == physical && run->source + run->count * filesystem->block_size == source &&
-        run->count < DATA_RUN_MAXIMUM_BLOCKS) {
-        run->count++;
-        return 0;
-    }
-    int result = write_run_flush(filesystem, run);
-    *run = (write_run_t){ physical, 1, source };
-    return result;
-}
-
-static int file_map_for_write(ext2_node_t *node, uint64_t logical, uint64_t *goal, block_mapping_t *mapping, int *fresh) {
+/* Maps the blocks from logical on for writing; a hole gets up to wanted new blocks in one run. */
+static int file_map_for_write(ext2_node_t *node, uint64_t logical, uint64_t wanted, block_mapping_t *mapping) {
     int result = map_block(node, logical, mapping);
     if (result == 0 && mapping->uninitialized) {
         if ((result = extent_initialize(node, logical)) == 0) result = map_block(node, logical, mapping);
     }
-    if (result < 0) return result;
-    *fresh = !mapping->physical;
-    if (*fresh) {
-        if (!*goal && logical) {
-            block_mapping_t previous;
-            if (map_block(node, logical - 1, &previous) == 0 && previous.physical) *goal = previous.physical + 1;
-        }
-        if ((result = node_block_allocate(node, *goal, &mapping->physical)) < 0) return result;
-        if ((result = extent_map_block(node, logical, mapping->physical)) < 0) {
-            node_blocks_free(node, mapping->physical, 1);
-            return result;
-        }
+    if (result < 0 || mapping->physical) return result;
+    uint64_t goal = 0;
+    block_mapping_t previous;
+    if (logical && map_block(node, logical - 1, &previous) == 0 && previous.physical) goal = previous.physical + 1;
+    if (wanted > mapping->count) wanted = mapping->count;
+    if (wanted > EXTENT_INITIALIZED_MAXIMUM) wanted = EXTENT_INITIALIZED_MAXIMUM;
+    block_run_t run;
+    if ((result = node_blocks_allocate(node, goal, wanted, &run)) < 0) return result;
+    if ((result = extent_map_range(node, logical, run.first, (uint32_t)run.count)) < 0) {
+        node_blocks_free(node, run.first, run.count);
+        return result;
     }
-    *goal = mapping->physical + 1;
-    return 0;
+    *mapping = (block_mapping_t){ run.first, run.count, 0 };
+    return 1;
 }
 
+typedef struct block_piece {
+    uint64_t physical;
+    uint32_t offset;          /* bytes into the block */
+    uint32_t length;
+    int      fresh;           /* allocated by this write: the rest of the block is zeros */
+} block_piece_t;
+
+/* A partial block is read and merged, unless it is fresh: then the rest of it is zeros, never stale data. */
+static int partial_block_write(ext2_filesystem_t *filesystem, const block_piece_t *piece, const uint8_t *source) {
+    uint8_t *block = kmalloc(filesystem->block_size);
+    if (!block) return VFS_ERROR_NO_MEMORY;
+    int result = 0;
+    if (piece->fresh) memory_zero(block, filesystem->block_size);
+    else result = device_read_blocks(filesystem, piece->physical, 1, block);
+    memory_copy(block + piece->offset, source, piece->length);
+    if (result == 0) result = device_write_blocks(filesystem, piece->physical, 1, block);
+    kfree(block);
+    return result;
+}
+
+/* Full blocks go straight from the caller's buffer, a whole mapped or newly allocated run per request. */
 static int64_t file_write(ext2_node_t *node, const uint8_t *buffer, uint64_t offset, uint64_t length) {
     ext2_filesystem_t *filesystem = node->filesystem;
     uint32_t block_size = filesystem->block_size;
     if (!(node->flags & INODE_FLAG_EXTENTS)) return VFS_ERROR_READ_ONLY;
     if (offset >= filesystem->maximum_file_size) return VFS_ERROR_FILE_TOO_BIG;
     if (length > filesystem->maximum_file_size - offset) length = filesystem->maximum_file_size - offset;
-    uint8_t *partial = NULL;
-    write_run_t run = { 0, 0, NULL };
-    uint64_t done = 0, goal = 0;
+    uint64_t done = 0;
+    block_run_t fresh = { 0, 0 };
     int result = 0;
     while (done < length) {
-        uint64_t position = offset + done, in_block = position % block_size, chunk = block_size - in_block;
-        if (chunk > length - done) chunk = length - done;
+        uint64_t position = offset + done, in_block = position % block_size;
+        uint64_t wanted = (in_block + length - done + block_size - 1) / block_size;
         block_mapping_t mapping;
-        int fresh;
-        if ((result = file_map_for_write(node, position / block_size, &goal, &mapping, &fresh)) < 0) break;
-        if (chunk == block_size) {
-            if ((result = write_run_add(filesystem, &run, mapping.physical, buffer + done)) < 0) break;
-        } else {
-            if ((result = write_run_flush(filesystem, &run)) < 0) break;
-            if (!partial && !(partial = kmalloc(block_size))) { result = VFS_ERROR_NO_MEMORY; break; }
-            if (fresh) memory_zero(partial, block_size);
-            else if ((result = device_read_blocks(filesystem, mapping.physical, 1, partial)) < 0) break;
-            memory_copy(partial + in_block, buffer + done, chunk);
-            if ((result = device_write_blocks(filesystem, mapping.physical, 1, partial)) < 0) break;
+        if ((result = file_map_for_write(node, position / block_size, wanted, &mapping)) < 0) break;
+        if (result == 1) fresh = (block_run_t){ mapping.physical, mapping.count };
+        if (in_block == 0 && length - done >= block_size) {
+            uint64_t blocks = (length - done) / block_size;
+            if (blocks > mapping.count) blocks = mapping.count;
+            if ((result = device_write_blocks(filesystem, mapping.physical, blocks, buffer + done)) < 0) break;
+            done += blocks * block_size;
+            continue;
         }
+        uint64_t chunk = block_size - in_block < length - done ? block_size - in_block : length - done;
+        const block_piece_t piece = { mapping.physical, (uint32_t)in_block, (uint32_t)chunk,
+                                      mapping.physical >= fresh.first && mapping.physical - fresh.first < fresh.count };
+        if ((result = partial_block_write(filesystem, &piece, buffer + done)) < 0) break;
         done += chunk;
     }
-    int flushed = write_run_flush(filesystem, &run);
-    if (result == 0) result = flushed;
-    kfree(partial);
     if (done) {
         if (offset + done > node->vnode.size) node->vnode.size = offset + done;
         node->vnode.modification_time = current_time();
         int stored = inode_store(node);
-        if (result == 0) result = stored;
+        if (result >= 0) result = stored;
     }
     return result < 0 && !done ? result : (int64_t)done;
 }
@@ -1793,7 +1936,7 @@ static int directory_grow(ext2_node_t *directory, uint64_t goal, uint64_t *physi
     uint8_t *data = NULL;
     int result = node_block_allocate(directory, goal, physical);
     if (result < 0) return result;
-    if ((result = extent_map_block(directory, directory_block_count(directory), *physical)) < 0 ||
+    if ((result = extent_map_range(directory, directory_block_count(directory), *physical, 1)) < 0 ||
         (result = metadata_create(filesystem, *physical, &data)) < 0) {
         node_blocks_free(directory, *physical, 1);
         return result;
@@ -2321,61 +2464,78 @@ static void journal_header_write(uint8_t *block, uint32_t type, uint32_t sequenc
     big_endian_write32(block, JOURNAL_HEADER_SEQUENCE, sequence);
 }
 
-static int journal_log_blocks(ext2_filesystem_t *filesystem, uint8_t *descriptor, uint32_t sequence) {
-    uint32_t block_size = filesystem->block_size, offset = JOURNAL_HEADER_SIZE;
-    uint8_t *escaped = kmalloc(block_size);
-    if (!escaped) return VFS_ERROR_NO_MEMORY;
-    int result = 0;
-    for (uint32_t index = 0; index < filesystem->transaction_count && result == 0; index++) {
-        transaction_block_t *entry = &filesystem->transaction[index];
-        uint32_t flags = (index ? JOURNAL_TAG_SAME_UUID : 0) | (index + 1 == filesystem->transaction_count ? JOURNAL_TAG_LAST : 0);
-        memory_copy(escaped, entry->data, block_size);
-        if (big_endian_read32(escaped, 0) == JOURNAL_MAGIC) { big_endian_write32(escaped, 0, 0); flags |= JOURNAL_TAG_ESCAPE; }
-        journal_tag_write(filesystem, descriptor + offset, entry->block, flags, journal_block_checksum(filesystem, sequence, escaped));
+/* Journal blocks a transaction of count blocks takes: its descriptor blocks, the copies and the commit block. */
+static uint32_t journal_blocks_needed(const ext2_filesystem_t *filesystem, uint32_t count) {
+    uint32_t tags = filesystem->journal_tags_per_descriptor;
+    return count + (count + tags - 1) / tags + 1;
+}
+
+typedef struct journal_writer {
+    uint8_t             *descriptor;
+    uint8_t             *copy;
+    transaction_block_t *entry;          /* next block to log */
+    uint32_t             sequence;
+    uint32_t             position;       /* next free journal block */
+} journal_writer_t;
+
+/* Writes one descriptor block and up to a descriptor's worth of escaped block copies behind it. */
+static int journal_log_descriptor(ext2_filesystem_t *filesystem, journal_writer_t *writer, uint32_t remaining) {
+    uint32_t block_size = filesystem->block_size, offset = JOURNAL_HEADER_SIZE, descriptor_position = writer->position++;
+    uint32_t count = remaining < filesystem->journal_tags_per_descriptor ? remaining : filesystem->journal_tags_per_descriptor;
+    memory_zero(writer->descriptor, block_size);
+    journal_header_write(writer->descriptor, JOURNAL_DESCRIPTOR_BLOCK, writer->sequence);
+    for (uint32_t index = 0; index < count; index++) {
+        while (writer->entry->absent) writer->entry = writer->entry->next;
+        transaction_block_t *entry = writer->entry;
+        writer->entry = entry->next;
+        uint32_t flags = (index ? JOURNAL_TAG_SAME_UUID : 0) | (index + 1 == count ? JOURNAL_TAG_LAST : 0);
+        memory_copy(writer->copy, entry->data, block_size);
+        if (big_endian_read32(writer->copy, 0) == JOURNAL_MAGIC) { big_endian_write32(writer->copy, 0, 0); flags |= JOURNAL_TAG_ESCAPE; }
+        journal_tag_write(filesystem, writer->descriptor + offset, entry->hash_link.key, flags,
+                          journal_block_checksum(filesystem, writer->sequence, writer->copy));
         offset += filesystem->journal_tag_size;
         if (!index) {
-            memory_copy(descriptor + offset, filesystem->journal_superblock + JOURNAL_UUID, UUID_SIZE);
+            memory_copy(writer->descriptor + offset, filesystem->journal_superblock + JOURNAL_UUID, UUID_SIZE);
             offset += UUID_SIZE;
         }
-        result = journal_block_transfer(filesystem, filesystem->journal_head + 1 + index, escaped, 1);
+        int result = journal_block_transfer(filesystem, writer->position++, writer->copy, 1);
+        if (result < 0) return result;
     }
-    kfree(escaped);
-    return result;
+    journal_block_seal(filesystem, writer->descriptor, block_size - JOURNAL_TAIL_SIZE);
+    return journal_block_transfer(filesystem, descriptor_position, writer->descriptor, 1);
+}
+
+static int journal_write_commit_block(ext2_filesystem_t *filesystem, journal_writer_t *writer) {
+    uint64_t seconds = (uint64_t)linux_realtime_seconds();
+    memory_zero(writer->descriptor, filesystem->block_size);
+    journal_header_write(writer->descriptor, JOURNAL_COMMIT_BLOCK, writer->sequence);
+    big_endian_write32(writer->descriptor, JOURNAL_COMMIT_SECONDS, (uint32_t)(seconds >> 32));
+    big_endian_write32(writer->descriptor, JOURNAL_COMMIT_SECONDS + 4, (uint32_t)seconds);
+    journal_block_seal(filesystem, writer->descriptor, JOURNAL_COMMIT_CHECKSUM);
+    return journal_block_transfer(filesystem, writer->position++, writer->descriptor, 1);
 }
 
 /* Ordered mode: data is already on disk; log the metadata after the previous transaction, flush, commit, flush. */
-static int journal_commit(ext2_filesystem_t *filesystem) {
-    uint32_t block_size = filesystem->block_size, sequence = filesystem->journal_sequence;
+static int journal_commit(ext2_filesystem_t *filesystem, uint32_t count) {
     int result = filesystem->recover_flag_set ? 0 : superblock_write_recover_flag(filesystem, 1);
     if (result == 0 && !filesystem->journal_in_use) {
-        result = journal_superblock_write(filesystem, filesystem->journal_first, sequence);
+        result = journal_superblock_write(filesystem, filesystem->journal_first, filesystem->journal_sequence);
         filesystem->journal_in_use = result == 0;
     }
-    uint8_t *block = result == 0 ? kmalloc(block_size) : NULL;
     if (result < 0) return result;
-    if (!block) return VFS_ERROR_NO_MEMORY;
-    memory_zero(block, block_size);
-    journal_header_write(block, JOURNAL_DESCRIPTOR_BLOCK, sequence);
-    result = journal_log_blocks(filesystem, block, sequence);
-    if (result == 0) {
-        journal_block_seal(filesystem, block, block_size - JOURNAL_TAIL_SIZE);
-        result = journal_block_transfer(filesystem, filesystem->journal_head, block, 1);
-    }
+    journal_writer_t writer = { kmalloc(filesystem->block_size), kmalloc(filesystem->block_size), filesystem->transaction_blocks,
+                                filesystem->journal_sequence, filesystem->journal_head };
+    if (!writer.descriptor || !writer.copy) result = VFS_ERROR_NO_MEMORY;
+    for (uint32_t logged = 0; logged < count && result == 0; logged += filesystem->journal_tags_per_descriptor)
+        result = journal_log_descriptor(filesystem, &writer, count - logged);
     if (result == 0 && block_flush(filesystem->device) < 0) result = VFS_ERROR_IO;
-    if (result == 0) {
-        uint64_t seconds = (uint64_t)linux_realtime_seconds();
-        memory_zero(block, block_size);
-        journal_header_write(block, JOURNAL_COMMIT_BLOCK, sequence);
-        big_endian_write32(block, JOURNAL_COMMIT_SECONDS, (uint32_t)(seconds >> 32));
-        big_endian_write32(block, JOURNAL_COMMIT_SECONDS + 4, (uint32_t)seconds);
-        journal_block_seal(filesystem, block, JOURNAL_COMMIT_CHECKSUM);
-        result = journal_block_transfer(filesystem, filesystem->journal_head + 1 + filesystem->transaction_count, block, 1);
-    }
+    if (result == 0) result = journal_write_commit_block(filesystem, &writer);
     if (result == 0 && block_flush(filesystem->device) < 0) result = VFS_ERROR_IO;
-    kfree(block);
+    kfree(writer.descriptor);
+    kfree(writer.copy);
     if (result == 0) {
         filesystem->journal_sequence++;
-        filesystem->journal_head += filesystem->transaction_count + JOURNAL_COMMIT_OVERHEAD;
+        filesystem->journal_head = writer.position;
     }
     return result;
 }
@@ -2392,17 +2552,23 @@ static int journal_empty(ext2_filesystem_t *filesystem) {
 /* Freed blocks may be reused for data, so no logged copy of them may stay replayable (no revoke records needed). */
 static int journal_must_empty(const ext2_filesystem_t *filesystem) {
     return filesystem->transaction_freed ||
-           filesystem->journal_length - filesystem->journal_head < filesystem->transaction_limit + JOURNAL_COMMIT_OVERHEAD;
+           filesystem->journal_length - filesystem->journal_head < journal_blocks_needed(filesystem, filesystem->transaction_limit);
 }
 
 static int transaction_commit(ext2_filesystem_t *filesystem) {
-    if (!filesystem->transaction_count) return 0;
+    uint32_t count = 0;
+    for (transaction_block_t *entry = filesystem->transaction_blocks; entry; entry = entry->next) count += !entry->absent;
+    if (!count) { transaction_discard(filesystem); return 0; }
     if (filesystem->corrupt) { transaction_discard(filesystem); return VFS_ERROR_IO; }
-    int result = filesystem->journal ? journal_commit(filesystem) : 0;
-    for (uint32_t index = 0; index < filesystem->transaction_count && result == 0; index++)
-        result = device_write_blocks(filesystem, filesystem->transaction[index].block, 1, filesystem->transaction[index].data);
+    int result = filesystem->journal ? journal_commit(filesystem, count) : 0;
+    for (transaction_block_t *entry = filesystem->transaction_blocks; entry && result == 0; entry = entry->next) {
+        if (entry->absent) continue;
+        result = device_write_blocks(filesystem, entry->hash_link.key, 1, entry->data);
+        descriptors_committed(filesystem, entry);
+    }
     if (result == 0 && filesystem->journal && journal_must_empty(filesystem)) result = journal_empty(filesystem);
     transaction_discard(filesystem);
+    filesystem->commits++;
     if (result < 0) filesystem_corrupt(filesystem, "metadata write failed");
     return result;
 }
@@ -2545,9 +2711,10 @@ static int journal_open(ext2_filesystem_t *filesystem, uint32_t inode_number) {
             ((filesystem->journal_features & JOURNAL_FEATURE_CSUM_V2) ? JOURNAL_TAG_CSUM_V2_EXTRA : 0);
     }
     uint32_t tag_space = block_size - JOURNAL_HEADER_SIZE - UUID_SIZE - (journal_checksummed(filesystem) ? JOURNAL_TAIL_SIZE : 0);
-    uint32_t limit = tag_space / filesystem->journal_tag_size;
-    if (limit > length - first - JOURNAL_COMMIT_OVERHEAD) limit = length - first - JOURNAL_COMMIT_OVERHEAD;
-    if (limit < filesystem->transaction_limit) filesystem->transaction_limit = limit;
+    filesystem->journal_tags_per_descriptor = tag_space / filesystem->journal_tag_size;
+    while (filesystem->transaction_limit > 1 && journal_blocks_needed(filesystem, filesystem->transaction_limit) > length - first)
+        filesystem->transaction_limit = (length - first - 1) * filesystem->journal_tags_per_descriptor / (filesystem->journal_tags_per_descriptor + 1);
+    if (filesystem->transaction_target > filesystem->transaction_limit / 2) filesystem->transaction_target = filesystem->transaction_limit / 2;
     return 0;
 }
 
@@ -2606,16 +2773,76 @@ static void nodes_reload_touched(ext2_filesystem_t *filesystem) {
         }
 }
 
+/* A failed mount start drops everything it changed. */
 static void transaction_abort(ext2_filesystem_t *filesystem) {
     transaction_discard(filesystem);
     nodes_reload_touched(filesystem);
 }
 
-/* Every operation is one transaction: it commits before the lock is released, or is discarded when it failed. */
+/* ── Group commit ────────────────────────────────────────────────────── */
+
+static wait_queue_t commit_queue = WAIT_QUEUE_INITIALIZER;
+static ext2_filesystem_t *commit_filesystems;
+static int commit_thread_started;
+
+static uint64_t commit_earliest_deadline(void) {
+    uint64_t earliest = 0;
+    for (ext2_filesystem_t *filesystem = __atomic_load_n(&commit_filesystems, __ATOMIC_ACQUIRE); filesystem;
+         filesystem = filesystem->commit_next) {
+        uint64_t deadline = __atomic_load_n(&filesystem->commit_deadline, __ATOMIC_RELAXED);
+        if (deadline && (!earliest || deadline < earliest)) earliest = deadline;
+    }
+    return earliest;
+}
+
+static int commit_pending(void *context) {
+    (void)context;
+    return commit_earliest_deadline() != 0;
+}
+
+/* jbd2's kjournald2: sleeps until a transaction is due, commits it, and sleeps on the queue while nothing is pending. */
+static void commit_thread(void) {
+    for (;;) {
+        wait_queue_wait(&commit_queue, commit_pending, NULL);
+        sched_sleep_until(commit_earliest_deadline());
+        for (ext2_filesystem_t *filesystem = __atomic_load_n(&commit_filesystems, __ATOMIC_ACQUIRE); filesystem;
+             filesystem = filesystem->commit_next) {
+            uint64_t deadline = __atomic_load_n(&filesystem->commit_deadline, __ATOMIC_RELAXED);
+            if (!deadline || deadline > tick_count) continue;
+            sleep_lock_acquire(&filesystem->lock);
+            if (filesystem->commit_deadline && filesystem->commit_deadline <= tick_count) transaction_commit(filesystem);
+            sleep_lock_release(&filesystem->lock);
+        }
+    }
+}
+
+static void commit_schedule(ext2_filesystem_t *filesystem) {
+    __atomic_store_n(&filesystem->commit_deadline, tick_count + COMMIT_INTERVAL_TICKS, __ATOMIC_RELAXED);
+    if (!__atomic_exchange_n(&commit_thread_started, 1, __ATOMIC_ACQ_REL)) kernel_thread_start(commit_thread);
+    wait_queue_wake_all(&commit_queue);
+}
+
+static void commit_register(ext2_filesystem_t *filesystem) {
+    filesystem->commit_next = __atomic_load_n(&commit_filesystems, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&commit_filesystems, &filesystem->commit_next, filesystem, 0, __ATOMIC_RELEASE,
+                                        __ATOMIC_RELAXED)) {}
+}
+
+/* A failed operation is undone alone; a finished one joins the running transaction, which commits when it is large,
+   when it freed blocks (they must not be reused before the free is durable) or when the commit thread's timer runs out. */
 static int64_t operation_end(ext2_filesystem_t *filesystem, int64_t result) {
     int committed = 0;
-    if (result < 0 && filesystem->transaction_count) transaction_abort(filesystem);
-    else committed = transaction_commit(filesystem);
+    if (result < 0 && filesystem->operation_blocks) {
+        operation_undo(filesystem);
+        filesystem->transaction_freed = 0;
+        nodes_reload_touched(filesystem);
+    } else {
+        operation_keep(filesystem);
+        if (filesystem->transaction_freed || filesystem->transaction_count >= filesystem->transaction_target)
+            committed = transaction_commit(filesystem);
+        else if (filesystem->transaction_count && !filesystem->commit_deadline)
+            commit_schedule(filesystem);
+    }
     sleep_lock_release(&filesystem->lock);
     return result < 0 ? result : committed < 0 ? committed : result;
 }
@@ -2735,9 +2962,10 @@ static int64_t ext2_readlink(vnode_t *vnode, char *buffer, uint64_t size) {
     return result;
 }
 
-/* Operations commit as they finish, so sync marks the journal clean and drains the device cache. */
+/* Commits the running transaction now, marks the journal clean and drains the device cache. */
 static int ext2_sync(vnode_t *vnode) {
     ext2_filesystem_t *filesystem = operation_begin(vnode);
+    filesystem->commits_requested += filesystem->transaction_count != 0;
     int result = transaction_commit(filesystem);
     if (result == 0 && filesystem->journal) result = journal_empty(filesystem);
     if (result == 0 && filesystem->recover_flag_set) result = superblock_write_recover_flag(filesystem, 0);
@@ -2751,6 +2979,59 @@ static vnode_ops_t ext2_ops = {
     .symlink = ext2_symlink, .readlink = ext2_readlink, .truncate = ext2_truncate, .sync = ext2_sync,
     .page = page_cache_shared_page, .read_page = page_cache_read_page,
 };
+
+/* ── /proc/fs/jbd2/<device>-<journal inode>/info ─────────────────────── */
+
+#define JOURNAL_INFO_CAPACITY        128
+#define DECIMAL_DIGITS_MAXIMUM       20
+
+typedef struct text {
+    char    *characters;
+    uint32_t length;
+    uint32_t capacity;
+} text_t;
+
+static void text_string(text_t *text, const char *string) {
+    while (*string && text->length < text->capacity) text->characters[text->length++] = *string++;
+}
+
+static void text_decimal(text_t *text, uint64_t value) {
+    char digits[DECIMAL_DIGITS_MAXIMUM + 1];
+    uint32_t count = DECIMAL_DIGITS_MAXIMUM;
+    digits[count] = '\0';
+    do { digits[--count] = (char)('0' + value % 10); value /= 10; } while (value);
+    text_string(text, digits + count);
+}
+
+/* The first line of the Linux file: how many transactions committed, how many sync asked for, their maximum size. */
+static int64_t journal_info_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
+    const ext2_filesystem_t *filesystem = vnode->private;
+    char characters[JOURNAL_INFO_CAPACITY];
+    text_t text = { characters, 0, sizeof(characters) };
+    text_decimal(&text, filesystem->commits);
+    text_string(&text, " transactions (");
+    text_decimal(&text, filesystem->commits_requested);
+    text_string(&text, " requested), each up to ");
+    text_decimal(&text, filesystem->transaction_limit);
+    text_string(&text, " blocks\n");
+    if (offset >= text.length) return 0;
+    if (length > text.length - offset) length = text.length - offset;
+    memory_copy(buffer, characters + offset, length);
+    return (int64_t)length;
+}
+
+static vnode_ops_t journal_info_ops = { .read = journal_info_read };
+
+static void journal_info_register(ext2_filesystem_t *filesystem) {
+    char directory[VFS_NAME_MAX + 1];
+    text_t text = { directory, 0, sizeof(directory) - 1 };
+    text_string(&text, "fs/jbd2/");
+    text_string(&text, filesystem->device->name);
+    text_string(&text, "-");
+    text_decimal(&text, filesystem->journal->vnode.inode_number);
+    directory[text.length] = '\0';
+    procfs_create_file(directory, "info", &journal_info_ops, filesystem);
+}
 
 /* ── Mount ───────────────────────────────────────────────────────────── */
 
@@ -2827,6 +3108,8 @@ static void filesystem_destroy(ext2_filesystem_t *filesystem) {
         }
     node_hash_destroy(nodes);
     transaction_discard(filesystem);
+    node_hash_destroy(&filesystem->transaction);
+    kfree(filesystem->descriptors);
     kfree(filesystem->journal_superblock);
     kfree(filesystem->scratch);
     kfree(filesystem);
@@ -2884,7 +3167,8 @@ static void filesystem_read_geometry(ext2_filesystem_t *filesystem, const uint8_
     if (GOOD_OLD_INODE_SIZE + extra > filesystem->inode_size) extra = filesystem->inode_size - GOOD_OLD_INODE_SIZE;
     filesystem->extra_inode_size  = extra;
     filesystem->next_generation   = (uint32_t)linux_realtime_seconds();
-    filesystem->transaction_limit = TRANSACTION_MAXIMUM_BLOCKS;
+    filesystem->transaction_target = TRANSACTION_TARGET_BYTES / block_size;
+    filesystem->transaction_limit = filesystem->transaction_target * TRANSACTION_HARD_FACTOR;
     filesystem_read_layout(filesystem, superblock);
 }
 
@@ -2897,13 +3181,16 @@ static const char *read_only_reason(const uint8_t *superblock) {
     return NULL;
 }
 
-static int filesystem_start_writing(ext2_filesystem_t *filesystem, const uint8_t *superblock) {
+/* A replayed journal may have rewritten the descriptors and the root inode read before it. */
+static int filesystem_start_writing(ext2_filesystem_t *filesystem, const uint8_t *superblock, ext2_node_t *root) {
     int result = 0;
     if (little_endian_read32(superblock, SUPERBLOCK_COMPATIBLE) & COMPATIBLE_HAS_JOURNAL) {
         result = journal_open(filesystem, little_endian_read32(superblock, SUPERBLOCK_JOURNAL_INODE));
         if (result == 0)
             result = journal_recover(filesystem, (little_endian_read32(superblock, SUPERBLOCK_INCOMPATIBLE) & INCOMPATIBLE_RECOVER) != 0);
+        if (result == 0) result = descriptors_load(filesystem);
         if (result < 0) return result;
+        node_reload(root);
     }
     result = orphans_cleanup(filesystem);
     if (result == 0) result = transaction_commit(filesystem);
@@ -2937,11 +3224,12 @@ vnode_t *ext2_mount(block_device_t *device) {
     if (read_only && read_only[0]) log_device(device, read_only);
     ext2_node_t *root = NULL;
     filesystem->scratch = kmalloc(filesystem->block_size);
-    int result = filesystem->scratch && node_hash_initialize(&filesystem->nodes) == 0
-               ? node_get(filesystem, ROOT_INODE, NULL, &root) : VFS_ERROR_NO_MEMORY;
+    int result = filesystem->scratch && node_hash_initialize(&filesystem->nodes) == 0 &&
+                 node_hash_initialize(&filesystem->transaction) == 0 ? descriptors_load(filesystem) : VFS_ERROR_NO_MEMORY;
+    if (result == 0) result = node_get(filesystem, ROOT_INODE, NULL, &root);
     if (result == 0 && (root->vnode.type != VFS_TYPE_DIR || !root->vnode.link_count))
         result = filesystem_corrupt(filesystem, "root is not a linked directory");
-    if (result == 0 && !filesystem->read_only && filesystem_start_writing(filesystem, superblock) < 0) {
+    if (result == 0 && !filesystem->read_only && filesystem_start_writing(filesystem, superblock, root) < 0) {
         transaction_abort(filesystem);
         filesystem->read_only = 1;
         if (!filesystem->corrupt) log_device(device, "journal unusable, mounted read-only");
@@ -2953,6 +3241,8 @@ vnode_t *ext2_mount(block_device_t *device) {
         filesystem_destroy(filesystem);
         return NULL;
     }
+    if (!filesystem->read_only) commit_register(filesystem);
+    if (filesystem->journal) journal_info_register(filesystem);
     serial_puts((filesystem->incompatible_features & INCOMPATIBLE_EXTENTS) ? "[ext2] ext4 volume on " : "[ext2] ext2 volume on ");
     serial_puts(device->name);
     serial_puts(filesystem->read_only ? " (read-only)\n" : "\n");

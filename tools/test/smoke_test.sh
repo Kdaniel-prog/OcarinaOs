@@ -9,7 +9,7 @@ BOOT_TIMEOUT_SECONDS=180 # upper bound only (headroom for a loaded host); a heal
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
 STACK_SELF_TEST_TIMEOUT_SECONDS=60   # the guest halts after its self-test, so QEMU always runs until this timeout
 FIRMWARE=/usr/share/ovmf/OVMF.fd
-PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED
+PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED; x86-64-v2 for the crc32 instruction
 work_directory=$(mktemp -d)
 trap 'rm -rf "$work_directory"' EXIT
 started_at=$SECONDS

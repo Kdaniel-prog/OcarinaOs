@@ -1,7 +1,9 @@
 /* tools/fuzz/host_kernel.c — the other kernel services the block layer and the filesystems call, on the host (docs/testing.md, "Fuzzing"). */
+#include "core/kernel_services.h"
 #include "linux/task.h"
 #include "sched/sched.h"
 #include "vfs/page_cache.h"
+#include "vfs/procfs.h"
 #include "platform/serial.h"
 
 void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context) {
@@ -60,4 +62,17 @@ void vnode_release(vnode_t *vnode) {
 int vnode_release_finish(vnode_t *vnode) {
     vnode->flags &= (uint16_t)~VNODE_FLAG_RELEASE_PENDING;
     return vnode->reference_count == 0;
+}
+
+/* No threads on the host: ext4 commits only when the fuzzed mount itself commits. */
+void kernel_thread_start(void (*entry)(void)) { (void)entry; }
+
+void sched_sleep_until(uint64_t deadline_tick) { (void)deadline_tick; }
+
+vnode_t *procfs_create_file(const char *directory, const char *name, vnode_ops_t *ops, void *private_data) {
+    (void)directory;
+    (void)name;
+    (void)ops;
+    (void)private_data;
+    return NULL;
 }
