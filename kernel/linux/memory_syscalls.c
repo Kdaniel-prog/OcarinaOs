@@ -7,6 +7,29 @@
 
 static uint64_t page_up(uint64_t value) { return (value + PAGE_MASK) & ~PAGE_MASK; }
 
+static int64_t device_map(address_space_t *space, region_request_t *request) {
+    vnode_t *vn = request->vnode;
+    uint64_t mappable_size = 0;
+    uint64_t physical = vn->ops->mmap_phys(vn, request->file_offset, &mappable_size);
+    if (!physical) return -EINVAL;
+    if (request->length > mappable_size) request->length = mappable_size;
+    request->kind            = REGION_DEVICE;
+    request->device_physical = physical;
+    return address_space_map(space, request);
+}
+
+/* The node picks an object by offset (DRM GEM) and holds it until the new region has its own reference. */
+static int64_t redirected_map(address_space_t *space, region_request_t *request, open_file_t *file, uint64_t offset) {
+    int error = -EINVAL;
+    vnode_t *vn = file->vnode->ops->mmap_redirect(file, &offset, &error);
+    if (!vn) return error;
+    request->vnode       = vn;
+    request->file_offset = offset;
+    int64_t result = vn->ops && vn->ops->mmap_phys ? device_map(space, request) : -ENODEV;
+    vfs_close(vn);
+    return result;
+}
+
 static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, uint64_t flags,
                         int64_t fd, uint64_t offset) {
     if (!length || (offset & PAGE_MASK)) return -EINVAL;
@@ -42,19 +65,10 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
     if ((file->status_flags & O_ACCMODE) == O_WRONLY) return -EACCES;
     if (map_type != MAP_PRIVATE && (protection & PROT_WRITE) && (file->status_flags & O_ACCMODE) != O_RDWR)
         return -EACCES;
-    if (vn->ops && vn->ops->mmap_redirect && !(vn = vn->ops->mmap_redirect(vn, &offset))) return -EINVAL;
+    if (vn->ops && vn->ops->mmap_redirect) return redirected_map(space, &request, file, offset);
     request.vnode       = vn;
     request.file_offset = offset;
-    if (vn->ops && vn->ops->mmap_phys) {
-        uint64_t mappable_size = 0;
-        uint64_t physical = vn->ops->mmap_phys(vn, offset, &mappable_size);
-        if (!physical) return -EINVAL;
-        if (length > mappable_size) length = mappable_size;
-        request.length          = length;
-        request.kind            = REGION_DEVICE;
-        request.device_physical = physical;
-        return address_space_map(space, &request);
-    }
+    if (vn->ops && vn->ops->mmap_phys) return device_map(space, &request);
     if (map_type != MAP_PRIVATE && vn->ops && vn->ops->page) {
         request.kind = REGION_FILE_SHARED;
     } else {

@@ -123,6 +123,10 @@ int open_file_from_vnode(vnode_t *vn, const char *path, uint32_t status_flags, o
     vfs_retain(vn);
     file->vnode = vn;
     file->path  = path_copy;
+    if (vn->ops && vn->ops->file_open && !(status_flags & O_PATH)) {
+        int result = vn->ops->file_open(vn, file);
+        if (result < 0) { open_file_release(file); return result; }
+    }
     *out = file;
     return 0;
 }
