@@ -47,6 +47,8 @@ void     pci_configuration_write32(const pci_device_t *device, uint16_t offset, 
 void     pci_configuration_write16(const pci_device_t *device, uint16_t offset, uint16_t value);
 
 void pci_enable(const pci_device_t *device, uint16_t command_bits);
+/* kexec: no device may DMA into memory the next kernel is copied over (Linux pci_device_shutdown clears it too). */
+void pci_disable_bus_mastering_all(void);
 int  pci_read_bar(const pci_device_t *device, int bar_index, pci_bar_t *bar);
 uint8_t pci_find_capability(const pci_device_t *device, uint8_t capability_id, uint8_t start_offset);
 

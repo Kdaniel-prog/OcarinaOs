@@ -23,6 +23,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c`, `socket.h` | 16 KiB pipes (writes up to `PIPE_BUF` = 4096 bytes are atomic; the write end polls writable with 4096 bytes free, as on Linux); AF_UNIX stream sockets with `SCM_RIGHTS`; generic socket syscalls that dispatch to a socket family ([Sockets](#sockets)) |
 | `inet_socket.c/h`, `tcp_socket.c`, `network_ioctl.c` | AF_INET families (UDP and raw, TCP) over `kernel/net`, `SIOCGIF*`/`SIOCSIF*` ioctls ([network-stack.md](network-stack.md)) |
 | `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create |
+| `reboot_syscalls.c` | reboot (restart, halt, power off, `LINUX_REBOOT_CMD_KEXEC`) and kexec_load with Linux's checks and errno values ([crash-capture.md](crash-capture.md)) |
 | `time.c`, `system_syscalls.c` | clocks, nanosleep, clock setting and NTP adjustment; uname, sysinfo, rlimits, getrandom (ChaCha20 generator, [security.md](security.md#random-numbers-sec-5)) |
 | `umip.c` | SGDT/SIDT/SMSW emulation under UMIP, like Linux |
 | `scheduler_syscalls.c` | sched_yield, affinity, getcpu, nice; the signal check for interrupt returns ([scheduler.md](scheduler.md)) |
@@ -44,6 +45,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | Sockets | socket, socketpair, bind, listen, accept, accept4, connect, sendto, recvfrom, sendmsg, recvmsg, sendmmsg, recvmmsg (MSG_WAITFORONE), shutdown, getsockname, getpeername, setsockopt, getsockopt | AF_UNIX stream done; AF_INET `SOCK_STREAM` (TCP), `SOCK_DGRAM` (UDP), `SOCK_RAW` done ([Sockets](#sockets)); AF_NETLINK `NETLINK_ROUTE` done, uevent and generic netlink sockets without producers ([Sockets](#sockets)) |
 | Time | clock_gettime (MONOTONIC, REALTIME, BOOTTIME, *_RAW, *_COARSE, PROCESS/THREAD_CPUTIME_ID), clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time, clock_settime, settimeofday, adjtimex, clock_adjtime | done; nanosecond clocks, sleeps wake within about 0.3 ms; no vDSO. Setting the clock needs uid 0 (`EPERM` otherwise). adjtimex keeps the NTP fields (status, frequency, errors, time constant, TAI): `ADJ_SETOFFSET` and `clock_settime` step the clock, `ADJ_FREQUENCY` changes its rate (at most 500 ppm), `ADJ_OFFSET` (with `STA_PLL`) and `ADJ_OFFSET_SINGLESHOT` slew at 500 ppm; there is no PLL/FLL loop, so an NTP client converges by its own corrections. The CMOS clock is not written back |
 | System | uname, sysinfo, getrlimit, setrlimit, prlimit64, getrandom | done |
+| Reboot | reboot (RESTART, RESTART2, HALT, POWER_OFF, CAD_ON/OFF, KEXEC), kexec_load (normal images) | done for uid 0 (`CAP_SYS_BOOT`); CAD_ON/OFF are accepted but Ctrl+Alt+Del is not routed to init; no `kexec_file_load`, crash kernels and `SW_SUSPEND` (see [crash-capture.md](crash-capture.md#what-is-left)) |
 | OcarinaOs | 400 `shm_create` | private extension for the compositor's shared buffers |
 
 Unknown syscall numbers return `-ENOSYS`.

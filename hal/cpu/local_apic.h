@@ -12,6 +12,7 @@ uint32_t local_apic_bootstrap_id(void);   /* destination of IOAPIC and MSI inter
 void     local_apic_end_of_interrupt(void);
 
 void     local_apic_send_ipi(uint32_t destination_apic_id, uint8_t vector);
+void     local_apic_send_nmi(uint32_t destination_apic_id);   /* reaches a CPU even with interrupts off (panic, kexec) */
 
 /* Calibration: count down from the maximum (divide by 16, interrupt masked) and read how far it got. */
 void     local_apic_timer_start_counting(void);

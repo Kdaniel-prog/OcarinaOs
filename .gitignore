@@ -7,6 +7,8 @@
 /ocarina.iso
 /ocarina-stack-self-test.iso
 /iso-stack-self-test/
+/ocarina-crash-test.iso
+/iso-crash-test/
 /disk.img
 /userspace/hello
 /userspace/mactest

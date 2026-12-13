@@ -35,6 +35,7 @@
 #include "../../kernel/vfs/devfs.h"
 #include "../../kernel/vfs/procfs.h"
 #include "../../kernel/vfs/sysfs.h"
+#include "../../kernel/vfs/pstore.h"
 #include "../../kernel/vfs/disk_mount.h"
 #include "../../kernel/macos/macho_loader.h"
 #include "../../kernel/boot/boot_flow.h"
@@ -138,6 +139,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     if (!LIMINE_BASE_REVISION_SUPPORTED)
         { serial_puts("[BOOT] FATAL: the bootloader does not support Limine base revision 3\n"); for (;;) __asm__("hlt"); }
 
+    pstore_reserve_memory();
     pmm_init(limine_memmap_request.response, limine_hhdm_request.response->offset);
     vmm_init(limine_hhdm_request.response->offset);
     kernel_stack_initialize();
@@ -198,6 +200,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     boot_splash_step(46, "Mounting virtual filesystem...");
 
     vnode_t *sys_dir  = ramfs_mkdir(ramfs_root(), "sys");  sysfs_initialize(sys_dir);   /* before devfs: DRM adds its devices */
+    pstore_initialize(sys_dir);
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);
     vnode_t *run_dir  = ramfs_mkdir(ramfs_root(), "run");

@@ -220,6 +220,14 @@ void pci_enable(const pci_device_t *device, uint16_t command_bits) {
     pci_configuration_write16(device, PCI_OFFSET_COMMAND, (uint16_t)(command | command_bits));
 }
 
+void pci_disable_bus_mastering_all(void) {
+    for (int index = 0; index < pci_device_count(); index++) {
+        const pci_device_t *device = pci_device_at(index);
+        uint16_t command = pci_configuration_read16(device, PCI_OFFSET_COMMAND);
+        pci_configuration_write16(device, PCI_OFFSET_COMMAND, (uint16_t)(command & ~PCI_COMMAND_BUS_MASTER));
+    }
+}
+
 /* Size probe writes all ones to the BAR; done once per driver init, before the device is enabled. */
 int pci_read_bar(const pci_device_t *device, int bar_index, pci_bar_t *bar) {
     if (bar_index < 0 || bar_index > 5) return 0;

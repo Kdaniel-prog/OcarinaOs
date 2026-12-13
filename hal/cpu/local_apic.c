@@ -27,6 +27,7 @@
 #define LOCAL_APIC_SOFTWARE_ENABLE     0x100
 #define LOCAL_APIC_LVT_MASKED          0x10000
 #define LOCAL_APIC_LVT_DELIVERY_NMI    0x400
+#define LOCAL_APIC_COMMAND_DELIVERY_NMI 0x400   /* ICR delivery mode 100b; the vector field is ignored */
 #define LOCAL_APIC_TIMER_TSC_DEADLINE  0x40000
 #define LOCAL_APIC_DELIVERY_PENDING    0x1000
 #define LOCAL_APIC_DESTINATION_SHIFT   24
@@ -87,12 +88,20 @@ void local_apic_end_of_interrupt(void) {
 }
 
 /* Interrupts stay off across the two ICR writes: a handler that sends an IPI in between would redirect this one. */
-void local_apic_send_ipi(uint32_t destination_apic_id, uint8_t vector) {
+static void send_interrupt_command(uint32_t destination_apic_id, uint32_t command) {
     uint64_t flags = interrupts_save_and_disable();
     while (local_apic_read(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW) & LOCAL_APIC_DELIVERY_PENDING) __asm__ volatile("pause");
     local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_HIGH, destination_apic_id << LOCAL_APIC_DESTINATION_SHIFT);
-    local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW, vector);
+    local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW, command);
     interrupts_restore(flags);
+}
+
+void local_apic_send_ipi(uint32_t destination_apic_id, uint8_t vector) {
+    send_interrupt_command(destination_apic_id, vector);
+}
+
+void local_apic_send_nmi(uint32_t destination_apic_id) {
+    send_interrupt_command(destination_apic_id, LOCAL_APIC_COMMAND_DELIVERY_NMI);
 }
 
 void local_apic_timer_start_counting(void) {

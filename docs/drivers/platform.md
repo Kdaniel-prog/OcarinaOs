@@ -36,7 +36,7 @@ ISA-compatible routing (see below).
 ## Interrupt vectors
 | Vector | Use |
 |--------|-----|
-| 0-31 | CPU exceptions (`exception_handler` prints and halts) |
+| 0-31 | CPU exceptions (`exception_handler` prints and calls `kernel_panic`); an NMI during a panic or kexec parks the CPU ([crash-capture.md](../crash-capture.md#panic)) |
 | 32-47 | ISA IRQ n on vector 32 + n, through the IOAPIC (PIT 32, keyboard 33, mouse 44) |
 | 48-239 | dynamic: `idt_allocate_vector()` (MSI/MSI-X) |
 | 0xF0 | LAPIC timer, one-shot (timer events, slice end) |

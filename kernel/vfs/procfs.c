@@ -5,6 +5,7 @@
 #include "mm/memory_report.h"
 #include "tcp/tcp.h"
 #include "route.h"
+#include "core/panic.h"
 
 #define GENERATED_FILE_CAPACITY 1024
 
@@ -106,10 +107,26 @@ static int64_t drop_percent_write(vnode_t *vnode, const void *buffer, uint64_t o
     return (int64_t)length;
 }
 
-/* Shells open with O_TRUNC; a sysctl ignores it, as on Linux. */
-static int drop_percent_truncate(vnode_t *vnode, uint64_t size) { (void)vnode; (void)size; return 0; }
+/* Shells open with O_TRUNC; sysctls and sysrq-trigger ignore it, as on Linux. */
+static int truncate_ignored(vnode_t *vnode, uint64_t size) { (void)vnode; (void)size; return 0; }
 
-static vnode_ops_t drop_percent_ops = { .read = drop_percent_read, .write = drop_percent_write, .truncate = drop_percent_truncate };
+static vnode_ops_t drop_percent_ops = { .read = drop_percent_read, .write = drop_percent_write, .truncate = truncate_ignored };
+
+/* ── /proc/sysrq-trigger: the crash key of Linux's magic SysRq, used by the crash-capture test (docs/crash-capture.md) ── */
+
+#define SYSRQ_TRIGGER_PERMISSIONS 0200
+
+static int64_t sysrq_trigger_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
+    (void)vnode; (void)offset;
+    if (length && ((const char *)buffer)[0] == 'c') {
+        serial_puts("sysrq: Trigger a crash\n");
+        kernel_panic("sysrq triggered crash");
+    }
+    if (length) serial_puts("sysrq: HELP : crash(c)\n");
+    return (int64_t)length;
+}
+
+static vnode_ops_t sysrq_trigger_ops = { .write = sysrq_trigger_write, .truncate = truncate_ignored };
 
 /* ── /proc/net/route: the main IPv4 routing table in Linux's fixed 128-byte lines (busybox route, netstat -r) ── */
 
@@ -183,6 +200,8 @@ void procfs_init(vnode_t *proc_dir) {
     ramfs_create_node(proc_dir, "version", VFS_TYPE_REG, &version_ops, NULL);
     ramfs_create_node(proc_dir, "meminfo", VFS_TYPE_REG, &meminfo_ops, NULL);
     ramfs_create_node(proc_dir, "memory_tags", VFS_TYPE_REG, &memory_tags_ops, NULL);
+    vnode_t *sysrq_trigger = ramfs_create_node(proc_dir, "sysrq-trigger", VFS_TYPE_REG, &sysrq_trigger_ops, NULL);
+    if (sysrq_trigger) sysrq_trigger->permissions = SYSRQ_TRIGGER_PERMISSIONS;
     vnode_t *system_dir = ramfs_mkdir(proc_dir, "sys");
     vnode_t *network_dir = system_dir ? ramfs_mkdir(system_dir, "net") : NULL;
     vnode_t *ipv4_dir = network_dir ? ramfs_mkdir(network_dir, "ipv4") : NULL;
@@ -195,5 +214,5 @@ void procfs_init(vnode_t *proc_dir) {
     if (self_dir)
         ramfs_create_node(self_dir, "status", VFS_TYPE_REG, &status_ops, NULL);
 
-    serial_puts("[VFS] procfs: /proc/version /proc/meminfo /proc/memory_tags /proc/self/status registered.\n");
+    serial_puts("[VFS] procfs: /proc/version /proc/meminfo /proc/memory_tags /proc/sysrq-trigger /proc/self/status registered.\n");
 }

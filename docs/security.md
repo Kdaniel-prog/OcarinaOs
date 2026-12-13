@@ -34,7 +34,7 @@ path) and `linux_resolve_path(dirfd, user_path, out)` in `kernel/linux/task.c`.
    which means outside a helper.
 4. If the hook cannot resolve the fault, `exception_dispatch` (`hal/cpu/idt.c`) looks the faulting RIP up in the
    exception table (`hal/cpu/exception_table.c`) and resumes at the fixup, which returns the bytes not copied. The
-   C wrapper turns that into `-EFAULT`. A kernel fault with no table entry is a kernel bug and halts as before.
+   C wrapper turns that into `-EFAULT`. A kernel fault with no table entry is a kernel bug and panics.
 
 The table is sorted once at boot (insertion sort, four entries today) and searched with a binary search, so the lookup
 stays O(log n) as helpers are added.
@@ -158,12 +158,13 @@ brk start, with Linux's entropy. The table and the `ADDR_NO_RANDOMIZE` opt-out a
 - **IST stacks**: #DF, NMI and #MC switch to per-CPU stacks of their own (IST 1-3, guarded slots too), so they work
   when RSP is in a guard page or, for NMI and #MC, still a user value. A kernel #PF in a guard page, or the #DF it
   becomes when RSP itself is there (CR2 keeps the address), prints `[EXCEPTION] kernel stack overflow  cr2=…` and
-  halts instead of triple-faulting. NMI, #DF and #MC are fatal: they never take the kernel lock (B49), never run the
-  personality hook and halt.
+  panics instead of triple-faulting. NMI, #DF and #MC are fatal: they never take the kernel lock (B49), never run the
+  personality hook and panic ([crash-capture.md](crash-capture.md#panic)); an NMI sent to stop the CPUs for a panic
+  or kexec parks its CPU instead.
 - **Stack protector**: the kernel and the Linux shim build with `-fstack-protector-strong
   -mstack-protector-guard=global`. `kernel/core/stack_protector.c` seeds `__stack_chk_guard` from the random generator
   in `kmain` (marked `no_stack_protector`, it is the only function live at that moment) before any other thread
-  exists; `__stack_chk_fail` prints `[EXCEPTION] stack protector: kernel stack corrupted, return address …` and halts.
+  exists; `__stack_chk_fail` prints `[EXCEPTION] stack protector: kernel stack corrupted, return address …` and panics.
   The ticket asked for a per-CPU canary; one global value is used because threads migrate between CPUs in the middle
   of a function, and a per-thread canary at `%gs:` (Linux's way) would be wrong in early boot and in NMIs before
   `swapgs`.

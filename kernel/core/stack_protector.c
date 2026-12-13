@@ -4,11 +4,11 @@
 #include "mm/kernel_stack.h"
 #include "sched/process.h"
 #include "sched/sched.h"
-#include "platform/limine_requests.h"
+#include "command_line.h"
+#include "panic.h"
 #include "platform/serial.h"
 #include <stdint.h>
 
-#define SELF_TEST_COMMAND_LINE "ocarina.self_test=stack"
 #define SMASH_BUFFER_BYTES     16
 #define SMASH_OVERRUN_BYTES    32
 #define RECURSION_FRAME_BYTES  512
@@ -45,9 +45,7 @@ void __attribute__((noreturn)) __stack_chk_fail(void) {
         kernel_stack_overflow_expected = 1;
         overflow_stack(&start, 0);
     }
-    serial_puts("[EXCEPTION] System halted.\n");
-    __asm__ volatile ("cli");
-    for (;;) __asm__ volatile ("hlt");
+    kernel_panic("stack-protector: Kernel stack is corrupted");
 }
 
 /* Writes past a protected array, so its return runs __stack_chk_fail. */
@@ -65,15 +63,8 @@ static void self_test_thread_main(void) {
     thread_exit();
 }
 
-static int command_line_equals(const char *text, const char *expected) {
-    for (; *text && *text == *expected; text++, expected++) {}
-    return *text == *expected;
-}
-
 void stack_self_test_start(void) {
-    struct limine_kernel_file_response *response = limine_kernel_file_request.response;
-    const char *command_line = response && response->kernel_file ? response->kernel_file->cmdline : NULL;
-    if (!command_line || !command_line_equals(command_line, SELF_TEST_COMMAND_LINE)) return;
+    if (!command_line_has("ocarina.self_test", "stack")) return;
     process_t *process = process_create(PERSONALITY_KERNEL);
     thread_t *thread = process ? thread_create(process, self_test_thread_main) : NULL;
     if (thread) sched_add_thread(thread);

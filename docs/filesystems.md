@@ -49,8 +49,9 @@ page cache (`page_cache.c`) for ext4, FAT, exFAT and NTFS
 |------------|-------|----------|
 | ramfs (`ramfs.c`) | `/` | In-memory tree. Limine modules show up as read-only `/boot/<name>` files without a copy. Also anonymous files for `memfd_create` and shared anonymous mappings. |
 | devfs (`devfs.c`) | `/dev` | `null`, `zero`, `random`, `urandom` ([security.md](security.md#random-numbers-sec-5)), `serial`, `clipboard`, `fb0`, `input/event{0,1}`, `shm`. Drivers add their own nodes: `input/event2+` per HID device ([drivers/input.md](drivers/input.md)), `snd/*` ([drivers/audio.md](drivers/audio.md)), `dri/*`, and block devices (below) |
-| procfs (`procfs.c`) | `/proc` | `version`, `meminfo`, `memory_tags` ([memory.md](memory.md)), `self/status`. The Linux personality answers `/proc/self/{exe,cwd,fd/N}` links itself. |
+| procfs (`procfs.c`) | `/proc` | `version`, `meminfo`, `memory_tags` ([memory.md](memory.md)), `sysrq-trigger` (key `c` only, [crash-capture.md](crash-capture.md)), `self/status`. The Linux personality answers `/proc/self/{exe,cwd,fd/N}` links itself. |
 | sysfs (`sysfs.c`) | `/sys` | Linux device tree subset for device discovery; see [sysfs](#sysfs). |
+| pstore (`pstore.c`, `pstore_efi.c`, `pstore_ram.c`) | `/sys/fs/pstore` | the console log saved by the last kernel panic, with Linux's file names; unlink erases the stored copy ([crash-capture.md](crash-capture.md)) |
 | ext2/3/4 (`ext2.c`) | `/mnt/<device>` | ext4 read and write with a journal; ext2/ext3 read-only |
 | FAT16/FAT32 (`fat.c`) | `/mnt/<device>` | read and write |
 | exFAT (`exfat.c`) | `/mnt/<device>` | read and write |
