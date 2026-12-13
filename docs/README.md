@@ -25,3 +25,4 @@ Review and update this folder after every task.
 | [roadmap.md](roadmap.md) | Goal, strategy for running Windows/Linux games, phase plan |
 | [backlog.md](backlog.md) | What is still missing, as agent-sized tickets in waves (leaks, performance, hardware), quality bar, AI datacenter edition idea |
 | [research/language-choice.md](research/language-choice.md) | C vs Rust vs Zig vs C++ for the kernel and userspace |
+| [review/2026-12-13-code-review.md](review/2026-12-13-code-review.md) | Code review of the kernel at `9b3b39e`: bugs ranked by severity, algorithms, clean code, architecture, proposed REV tickets |
