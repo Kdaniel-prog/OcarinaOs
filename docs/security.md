@@ -84,7 +84,8 @@ looping. The NT and Mach personalities return to user mode without this check ye
 - `vmm_init` copies only the higher half of Limine's PML4 into the kernel page map, sets NX on every higher-half PML4
   entry except the kernel image's, and clears the user bit Limine puts on its higher-half tables. New higher-half
   tables never get the user bit (`table_flags_for`), and every PTE address is masked with `VMM_ADDRESS_MASK`.
-- MMIO from `vmm_map_mmio` is NX and uncacheable (PCD + PWT select PAT entry 3, UC in Limine's PAT layout).
+- MMIO from `vmm_map_mmio` is NX and uncacheable (PCD + PWT select PAT entry 3, UC in Limine's PAT layout);
+  `vmm_map_mmio_write_combining` is NX and uses PAT entry 5 (WC). Both live in their own window ([memory.md](memory.md#dma-buffers-and-device-memory)).
 - UEFI runtime services are called with physical pointers (no `SetVirtualAddressMap` yet), so `firmware_enter_setup`
   switches to a throwaway page map with the kernel half plus a 2 MiB-page identity map of the first 4 GiB and every
   memory-map region (`vmm_new_identity_pagemap`). BOOT-3 replaces this with a proper EFI page map.

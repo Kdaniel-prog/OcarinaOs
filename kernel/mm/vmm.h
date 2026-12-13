@@ -2,6 +2,8 @@
  * vmm.h — OcarinaOs Virtual Memory Manager
  */
 #pragma once
+#ifndef KERNEL_MM_VMM_H   /* also when reached through two include paths (sparse) */
+#define KERNEL_MM_VMM_H
 #include <stdint.h>
 #include <stddef.h>
 
@@ -77,3 +79,4 @@ typedef struct page_table_walk {
 } page_table_walk_t;
 /* Calls walk->visit for every present PTE in the range, skipping absent tables: O(present tables), not O(range). */
 void vmm_walk_range(page_table_walk_t *walk);
+#endif

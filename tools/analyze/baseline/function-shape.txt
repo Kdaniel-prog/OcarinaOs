@@ -56,11 +56,6 @@ kernel/linux/file_lock.c|cut_range|parameters
 kernel/linux/file_lock.c|wait_until_free|parameters
 kernel/linux/file_syscalls.c|linux_register_file_syscalls|lines
 kernel/linux/file_syscalls.c|lookup_at|parameters
-kernel/linux/file_syscalls.c|positional_transfer|parameters
-kernel/linux/file_syscalls.c|vector_transfer|parameters
-kernel/linux/futex.c|futex_wait|parameters
-kernel/linux/futex.c|futex_wake_key|parameters
-kernel/linux/futex.c|futex_wake_operation|parameters
 kernel/linux/process_syscalls.c|do_clone|parameters
 kernel/linux/signal.c|build_signal_frame|parameters
 kernel/linux/socket_syscalls.c|message_import|parameters
@@ -107,7 +102,6 @@ kernel/vfs/sysfs.c|pci_uevent_add|parameters
 kernel/vfs/sysfs.c|sysfs_character_device_add|parameters
 kernel/vfs/sysfs.c|sysfs_child_device_add|parameters
 kernel/vfs/vfs.c|walk|lines
-kernel/vfs/vfs.c|walk|parameters
 kernel/wayland/wayland.c|dispatch|parameters
 kernel/wayland/wayland.c|evt_global|parameters
 kernel/wayland/wayland.c|evt_pointer_enter|parameters

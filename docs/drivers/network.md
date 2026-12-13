@@ -64,7 +64,7 @@ probe is harmless and simply gets no reply.
 ## Shared driver helpers (`hal/net/network_driver.c`)
 `network_drivers_probe_all()` is the probe list (called from `kmain`). Helpers: `network_probe_devices()` (exact
 vendor/device ID match on the shared PCI driver), `network_map_registers()` (first memory BAR through `vmm_map_mmio`),
-`network_dma_allocate()` (`dma_allocate` from `kernel/mm/dma`, optionally rejected above 4 GB for 32-bit DMA engines),
+`network_dma_allocate()` (`dma_allocate` from `kernel/mm/dma` with the device's address limit: `DMA_LIMIT_32_BIT` for RTL8139 and r8169),
 `network_wait_for_bits()` (bounded register poll on `POLL_UNTIL` from `hal/cpu/poll.h`) and
 `network_copy_frame()` (copy + zero-pad to 60 bytes). Doorbell ordering uses `dma_memory_barrier()`. Each driver uses 32 receive and 32 transmit buffers of 2 KB
 (RTL8139: an 8 KB receive ring and 4 transmit buffers): 130 to 145 KB of DMA memory per NIC, allocated only when the NIC

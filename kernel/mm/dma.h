@@ -1,5 +1,7 @@
 /* kernel/mm/dma.h — zeroed, physically contiguous memory that devices can reach by DMA (see docs/memory.md). */
 #pragma once
+#ifndef KERNEL_MM_DMA_H   /* also when reached through two include paths (sparse) */
+#define KERNEL_MM_DMA_H
 #include <stdint.h>
 #include "memory_tag.h"
 
@@ -20,3 +22,4 @@ void dma_self_test(void);
 
 /* Orders descriptor writes in DMA memory before the MMIO doorbell write that hands them to the device. */
 static inline void dma_memory_barrier(void) { __asm__ volatile("mfence" ::: "memory"); }
+#endif

@@ -7,9 +7,9 @@ Kernel memory lives in `kernel/mm/`. User address spaces (regions, page faults, 
 |------|------|
 | `pmm.c/h` | Physical page allocator: binary buddy system, page reference counts, per-tag page counters |
 | `heap.c/h` | Kernel heap: slab caches (`kmalloc`, `slab_allocate`, `kfree`), per-tag byte counters, debug red zones |
-| `vmm.c/h` | Page tables, HHDM helpers, MMIO window, firmware-table mappings, the W^X self-test ([security.md](security.md#kernel-page-tables-sec-3)) |
+| `vmm.c/h` | Page tables, HHDM helpers, page-table range walker, the MMIO window (`ioremap`/`iounmap`), firmware-table mappings, the W^X self-test ([security.md](security.md#kernel-page-tables-sec-3)) |
 | `kernel_stack.c/h` | 16 KiB kernel stacks (threads and IST) in their own range at `0xFFFFFE0000000000` (PML4 entry 508), each above 16 KiB of unmapped guard pages; next-fit slot bitmap, freed slots reused after one batched `tlb_shootdown_kernel` per 32 ([security.md](security.md#kernel-stacks-sec-7)) |
-| `dma.c/h` | Zeroed, physically contiguous DMA buffers on top of the PMM |
+| `dma.c/h` | Zeroed, physically contiguous DMA buffers under a device address limit, and the DMA self-test |
 | `memory_tag.h` | Subsystem tags used for accounting |
 | `memory_report.c/h` | `/proc/meminfo`, `/proc/memory_tags` and the `[MEM]` boot log |
 
@@ -27,6 +27,12 @@ The list links live inside the free block itself (through the HHDM), so free mem
   3-page request costs 3 pages, not 4. Requests up to 1 GiB succeed whenever a large enough aligned block is free.
   The old bitmap scan was O(n) per page and O(n·k) per contiguous run.
 
+**Zones (Linux `ZONE_DMA32` and `ZONE_NORMAL`).** Each zone has its own free lists: pages below 4 GiB in DMA32, the
+rest in NORMAL. A 4 GiB boundary is aligned for every order, so a block and its buddy are always in the same zone.
+Ordinary allocations try NORMAL first and fall back to DMA32, so the memory that 32-bit DMA devices need stays free as
+long as possible. `pmm_allocate_below(n, highest_address, tag)` serves a device's DMA mask: a mask that covers all RAM
+uses every zone, a 32-bit mask only DMA32. No ISA zone (below 16 MiB): no supported device needs one.
+
 Every page has an 8-byte `page_frame_t` in a table placed at boot in the first large usable region (about 0.2% of
 RAM): reference count, accounting tag, free-block order and flags (`FRAME_FREE`, `FRAME_RESERVED` for holes and
 non-RAM). Physical page 0 is never handed out, because 0 means "out of memory".
@@ -42,6 +48,36 @@ free its pages while they are still mapped. `pmm_free` of a page that is already
 ([scheduler.md](scheduler.md#kernel-lock)), so allocations are serialized anyway and a per-CPU cache would only hold
 pages back. Add them when the kernel lock is split: a small array of order-0 pages in `per_cpu_t`, filled and drained
 in batches under `pmm_lock`, drained by `pmm_allocate_contiguous` before it fails.
+
+## DMA buffers and device memory
+
+**DMA buffers.** `dma_allocate(page_count, address_limit, &buffer)` returns zeroed, physically contiguous pages whose
+last byte lies at or below `address_limit` (the device's DMA mask: `DMA_LIMIT_32_BIT` or `DMA_LIMIT_64_BIT`). Drivers
+pass what the device reports: AHCI `CAP.S64A`, HDA `GCAP.64OK`, xHCI `HCCPARAMS1.AC64` (per controller, also used
+by the USB class drivers), and RTL8139 and r8169 always ask for 32 bits. NVMe, virtio and e1000/igc use 64 bits. The
+shared block bounce buffer stays below 4 GiB because one buffer serves every disk driver. The Linux shim's
+`dma_alloc_coherent` allocates under the device's `coherent_dma_mask` (32 bits without a device). There is no IOMMU and
+no bounce buffering, so the bus address is the physical address. Every allocation is counted, and the boot line
+`[DMA] self-test: N buffers, M above 4 GiB, every buffer within its device's DMA limit` checks them (smoke step 4 boots
+with 6 GiB, so most buffers really lie above 4 GiB).
+
+**Device memory (`ioremap`).** BARs and other MMIO are mapped into a 512 GiB kernel window of its own
+(`MMIO_WINDOW_BASE`, PML4 entry 507). Its page directory pointer table is created at boot, so every page map shares it.
+- `vmm_map_mmio(physical, size)` maps uncached (PCD + PWT, PAT entry 3); `vmm_map_mmio_write_combining` uses PAT
+  entry 5, which is WC in Limine's PAT layout (WB, WT, UC-, UC, WP, WC; Limine maps the framebuffer with it too). The
+  shim's `ioremap` and `ioremap_wc` call them. Both return NULL when the window or memory is exhausted, and every caller
+  checks it.
+- Virtual ranges come from a **range tree** (`kernel/lib/range_tree.c`, below): the highest free gap that fits, found in
+  O(log n). A mapping of 2 MiB or more gets a 2 MiB-aligned range shifted by the physical address's offset within
+  2 MiB, so every fully covered 2 MiB block is one large page and only the edges use 4 KiB pages. A 2 GiB BAR costs one
+  page directory and no page tables.
+- `vmm_unmap_mmio(address)` (`iounmap`) takes any address inside a mapping: it clears the leaves, shoots the range down
+  on every CPU (`tlb_shootdown_kernel_range`, a full flush above 33 pages), and only then frees the page tables that
+  became empty and gives the range back.
+- The ACPI reset register is mapped only for the reset write and unmapped if the machine is still running.
+- Boot self-test: a 2 GiB write-combining BAR at 256 GiB (never touched) is mapped and unmapped 100 times, each time
+  with write-combining 2 MiB pages; an unaligned 4-byte register keeps its page offset; a request larger than the
+  window returns NULL; no page table is leaked. It prints `OCARINA-IOREMAP-OK`.
 
 ## Kernel heap: slab caches
 
@@ -59,8 +95,8 @@ grows with demand (up to free RAM) and costs nothing it does not use. Slab pages
   block's first page `FRAME_BLOCK_HEAD` and the rest `FRAME_BLOCK_TAIL`, so `pmm_free_block` finds its length.
 - **Dedicated caches** for hot fixed-size objects whose size falls between classes:
   `static slab_cache_t cache = SLAB_CACHE(type);` and `slab_allocate(&cache)`; `kfree` frees them like any heap
-  pointer. Used for `thread_t` (168 bytes, 24 per page instead of 15) and `memory_region_t` (72 bytes, 55 per page
-  instead of 31). `vnode_t` and `open_file_t` are exactly 64 bytes, so the 64-byte class already packs them.
+  pointer. Used for `thread_t` (168 bytes, 24 per page instead of 15) and `memory_region_t` (120 bytes with its tree node, 33 per page
+  instead of 31 in the 128-byte class). `vnode_t` and `open_file_t` are exactly 64 bytes, so the 64-byte class already packs them.
 - **Partial list.** Each cache keeps a doubly linked list of slabs that have a free slot, and at most **one** fully
   free slab; a second empty slab goes straight back to the PMM. Idle cost: at most one spare page per cache.
 - **Locking.** One spinlock per cache (`spinlock_acquire_save`), taken before the PMM lock; counters are atomic.
@@ -104,11 +140,47 @@ unmap) and `PTE_COPY_ON_WRITE` (the page is shared read-only; a write gets a pri
 Not done yet (backlog S6): `read`/`write` served from the cache (they still go to the disk and only keep the cache
 current), a metadata buffer cache, readahead, two-list LRU or CLOCK-Pro, and a writeback thread.
 
+## User address spaces: region tree and range operations
+
+A process's regions (`memory_region_t`, Linux's VMAs) live in a **range tree** (`kernel/lib/range_tree.c`): an AVL
+tree (`kernel/lib/balanced_tree.c`, shared with the scheduler) ordered by start address, each node augmented with the
+largest free gap in its subtree, like Linux's VMA tree before the maple tree. The nodes are also linked in address
+order, so walking a range costs O(log n + regions in it).
+- **Lookup** (page fault, `address_space_find`): O(log n).
+- **Free range search** (non-fixed mmap, mremap moves): the highest gap below the layout's mmap top that fits, top-down
+  like Linux. Subtrees whose largest gap is too small are skipped whole, so the search is O(log n). A hint is used only
+  when it lies in user space without wrapping and is free.
+- **Merging** (Linux `vma_merge`): after mmap, mprotect and mremap, neighbours with the same kind, protection and
+  flags that map the same backing contiguously (same vnode and consecutive file offsets, consecutive device memory, or
+  both anonymous) become one region, so `brk` steps and glibc's mprotect patterns do not grow the tree.
+- **Splitting** moves the backing with the upper half: file offset, file bytes and `device_physical`.
+
+**Page-table range walker.** `vmm_walk_range` visits the present PTEs of a range and skips an absent PML4, PDPT or PD
+entry in one step, so unmap, mprotect, msync, `MADV_DONTNEED`, mremap, fork and exit cost O(present page tables), not
+O(range size). A Wine-style 1 TiB `PROT_NONE` reservation adds nothing measurable to fork and exit (the ABI test
+checks under 1 ms).
+
+**TLB gather** (Linux `mmu_gather`). Range operations clear PTEs into a gather: it records the span of changed
+addresses and up to 32 pages to free. A flush is one shootdown of the span (`tlb_shootdown_range`; every CPU flushes
+everything above 33 pages, Linux's `tlb_single_page_flush_ceiling`), and the pages are freed only after it, so no CPU
+can write through a stale TLB entry into a page that has been reused. Removed regions (and their vnode references) are
+freed after the flush too. Single-page changes on a fault use a one-page range.
+
+**mremap** moves the region and its PTEs (Linux `move_page_tables`): pages are never copied, a `PROT_NONE` source works,
+and shared, file and device mappings keep their kind. A region grows in place when the space after it is free,
+`MREMAP_FIXED` unmaps the destination first, and `old_length == 0` makes a second mapping of shared pages. Device
+mappings cannot grow (Linux `VM_DONTEXPAND`).
+
+**Protection checks.** `address_space_write` (the kernel writing into a space that need not be active: `execve` stack,
+`CLONE_CHILD_SETTID`) only writes pages that are present and writable or that the fault path makes writable, so it
+obeys `PROT_WRITE`. A shared mapping of a file opened without write access is marked `write_denied` (Linux without
+`VM_MAYWRITE`), and `mprotect(PROT_WRITE)` on it fails with `EACCES`.
+
 ## Accounting
 
 Every page and every heap allocation is charged to a **subsystem tag** (`memory_tag_t`): kernel, memory, scheduler,
 linux, windows, macos, filesystem, network, graphics, drivers, linux_compatibility. Callers do not pass the tag:
-`kmalloc(size)`, `pmm_alloc()`, `pmm_alloc_contiguous(n)` and `dma_allocate(n, buffer)` are macros that add
+`kmalloc(size)`, `pmm_alloc()`, `pmm_alloc_contiguous(n)` and `dma_allocate(n, limit, buffer)` are macros that add
 `MEMORY_TAG`, and the Makefile defines `MEMORY_TAG` for every kernel object from its directory (for example
 `kernel/linux/*.o` → `MEMORY_TAG_LINUX`, `hal/net/*.o` → `MEMORY_TAG_NETWORK`). A file that allocates on behalf of
 another subsystem can call `heap_allocate(size, tag)` or `pmm_allocate_page(tag)` directly. The PMM stores the tag of
