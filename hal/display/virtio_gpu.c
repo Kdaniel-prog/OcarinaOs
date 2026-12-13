@@ -448,9 +448,9 @@ static int firmware_scanout_setup(void) {
     uint32_t height = (uint32_t)fb_get_height();
     uint32_t pitch = (uint32_t)fb_get_pitch();
     virtio_gpu_rectangle_t visible = { 0, 0, width, height };
-    virtio_gpu_memory_run_t framebuffer_run = { virt_to_phys(fb_get_base()), page_count_for_bytes((uint64_t)pitch * height), 0 };
-    virtio_gpu_memory_run_t *framebuffer_chunk = &framebuffer_run;
-    virtio_gpu_memory_runs_t framebuffer_memory = { &framebuffer_chunk, 1, 1 };
+    page_run_t framebuffer_run = { virt_to_phys(fb_get_base()), page_count_for_bytes((uint64_t)pitch * height), 0 };
+    page_run_t *framebuffer_chunk = &framebuffer_run;
+    page_runs_t framebuffer_memory = { &framebuffer_chunk, 1, 1 };
     return virtio_gpu_resource_create_2d(VIRTIO_GPU_FIRMWARE_RESOURCE_ID, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, pitch / 4, height) &&
            virtio_gpu_resource_attach_backing(VIRTIO_GPU_FIRMWARE_RESOURCE_ID, &framebuffer_memory) &&
            virtio_gpu_set_scanout(0, VIRTIO_GPU_FIRMWARE_RESOURCE_ID, &visible) &&
@@ -610,11 +610,11 @@ int virtio_gpu_resource_create_3d(uint32_t resource_id, const virtio_gpu_resourc
 }
 
 /* Writes the memory-entry table into single pages already in the chain, MEMORY_ENTRIES_PER_PAGE entries each. */
-static void memory_entries_fill(command_slot_t *slot, uint32_t first_entry, const virtio_gpu_memory_runs_t *memory) {
+static void memory_entries_fill(command_slot_t *slot, uint32_t first_entry, const page_runs_t *memory) {
     for (uint32_t index = 0; index < memory->run_count; index++) {
         volatile virtqueue_descriptor_t *descriptor = &slot->table[first_entry + index / MEMORY_ENTRIES_PER_PAGE];
         virtio_gpu_mem_entry_t *entry = (virtio_gpu_mem_entry_t *)phys_to_virt(descriptor->address) + index % MEMORY_ENTRIES_PER_PAGE;
-        const virtio_gpu_memory_run_t *run = virtio_gpu_memory_run(memory, index);
+        const page_run_t *run = page_runs_entry(memory, index);
         entry->addr = run->physical_address;
         entry->length = (uint32_t)(run->page_count * VIRTIO_GPU_PAGE_SIZE);
         entry->padding = 0;
@@ -623,7 +623,7 @@ static void memory_entries_fill(command_slot_t *slot, uint32_t first_entry, cons
 }
 
 /* The memory-entry table travels between command and response, one descriptor per page (Linux virtio_gpu_object_attach). */
-static int command_finish_with_entries(void *command, uint32_t length, const virtio_gpu_memory_runs_t *memory) {
+static int command_finish_with_entries(void *command, uint32_t length, const page_runs_t *memory) {
     command_slot_t *slot = command_slot(command);
     uint64_t page_count = page_count_for_bytes((uint64_t)memory->run_count * sizeof(virtio_gpu_mem_entry_t));
     int result = slot && chain_reserve(slot, page_count + 2);
@@ -641,7 +641,7 @@ static int command_finish_with_entries(void *command, uint32_t length, const vir
     return result;
 }
 
-int virtio_gpu_resource_attach_backing(uint32_t resource_id, const virtio_gpu_memory_runs_t *memory) {
+int virtio_gpu_resource_attach_backing(uint32_t resource_id, const page_runs_t *memory) {
     virtio_gpu_resource_attach_backing_t *command = command_begin(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING, sizeof(*command));
     command->resource_id = resource_id;
     command->nr_entries = memory->run_count;
@@ -738,7 +738,7 @@ static uint32_t submission_run_count(const virtio_gpu_submission_t *submission) 
     uint64_t covered = 0;
     uint32_t count = 0;
     while (covered < submission->size && count < submission->commands->run_count)
-        covered += virtio_gpu_memory_run(submission->commands, count++)->page_count * VIRTIO_GPU_PAGE_SIZE;
+        covered += page_runs_entry(submission->commands, count++)->page_count * VIRTIO_GPU_PAGE_SIZE;
     return covered >= submission->size ? count : 0;
 }
 
@@ -758,7 +758,7 @@ int virtio_gpu_submit_3d(const virtio_gpu_submission_t *submission, uint64_t *fe
         chain_add_command(slot, sizeof(*command));
         uint64_t remaining = submission->size;
         for (uint32_t index = 0; index < run_count; index++) {
-            const virtio_gpu_memory_run_t *run = virtio_gpu_memory_run(submission->commands, index);
+            const page_run_t *run = page_runs_entry(submission->commands, index);
             uint64_t length = run->page_count * VIRTIO_GPU_PAGE_SIZE < remaining ? run->page_count * VIRTIO_GPU_PAGE_SIZE : remaining;
             chain_add(slot, run->physical_address, (uint32_t)length, 0);
             remaining -= length;
