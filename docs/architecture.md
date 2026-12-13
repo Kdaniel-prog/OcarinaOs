@@ -46,6 +46,14 @@ Every correct Linux syscall or Wayland message unlocks thousands of existing pro
 | Bundle only freely redistributable software. Chrome and Steam are **downloaded from their vendors** on first boot by the package manager. | Licensing |
 
 ## Key subsystems
+### Kernel protection from user programs
+Kernel code never dereferences a user pointer: every personality copies user memory through `copy_from_user`,
+`copy_to_user` and friends (`kernel/mm/user_memory.h`), which turn faults into `-EFAULT` through an exception table.
+SMEP, SMAP and UMIP are on wherever the CPU has them, and every return to user mode checks the register state.
+Kernel page tables are W^X with no user bit, user address spaces are randomized per exec, and kernel stacks have guard
+pages, IST stacks for #DF/NMI/#MC and a stack-protector canary seeded from the ChaCha20 random generator.
+Details and rules for new syscalls: [security.md](security.md).
+
 ### Scheduling, SMP and kernel locking
 Threads run on every CPU (per-CPU EEVDF run queues, idle stealing, reschedule and TLB shootdown IPIs). There is no
 periodic tick: each CPU's LAPIC timer is one-shot and programmed for the next timer event or slice end. Kernel code

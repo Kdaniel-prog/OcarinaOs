@@ -40,21 +40,26 @@ static inline uint64_t pt_idx(uint64_t virt)    { return (virt >> 12) & 0x1FF; }
 
 static uint64_t *get_or_create(uint64_t *table, uint64_t idx, uint64_t flags) {
     if (table[idx] & VMM_PRESENT) {
-        return phys_to_virt(table[idx] & ~0xFFFULL);
+        return phys_to_virt(table[idx] & VMM_ADDRESS_MASK);
     }
     uint64_t *child = alloc_table();
     table[idx] = virt_to_phys(child) | VMM_PRESENT | flags;
     return child;
 }
 
+/* Only user-half tables carry the user bit, so no higher-half entry is ever reachable from ring 3. */
+static uint64_t table_flags_for(uint64_t virt) {
+    return virt < VMM_USER_HALF_END ? VMM_WRITABLE | VMM_USER : VMM_WRITABLE;
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
 void vmm_map_page(pagemap_t *pml4_phys, uint64_t virt, uint64_t phys, uint64_t flags) {
     uint64_t *pml4 = phys_to_virt((uint64_t)pml4_phys);
-    uint64_t *pdpt = get_or_create(pml4, pml4_idx(virt), VMM_WRITABLE | VMM_USER);
-    uint64_t *pd   = get_or_create(pdpt, pdpt_idx(virt), VMM_WRITABLE | VMM_USER);
-    uint64_t *pt   = get_or_create(pd,   pd_idx(virt),   VMM_WRITABLE | VMM_USER);
-    pt[pt_idx(virt)] = (phys & ~0xFFFULL) | VMM_PRESENT | flags;
+    uint64_t *pdpt = get_or_create(pml4, pml4_idx(virt), table_flags_for(virt));
+    uint64_t *pd   = get_or_create(pdpt, pdpt_idx(virt), table_flags_for(virt));
+    uint64_t *pt   = get_or_create(pd,   pd_idx(virt),   table_flags_for(virt));
+    pt[pt_idx(virt)] = (phys & VMM_ADDRESS_MASK) | VMM_PRESENT | flags;
 }
 
 uint64_t *vmm_get_pte(pagemap_t *pml4_phys, uint64_t virt, int create) {
@@ -64,7 +69,7 @@ uint64_t *vmm_get_pte(pagemap_t *pml4_phys, uint64_t virt, int create) {
         uint64_t entry = table[indices[level]];
         if (!(entry & VMM_PRESENT)) {
             if (!create) return NULL;
-            table = get_or_create(table, indices[level], VMM_WRITABLE | VMM_USER);
+            table = get_or_create(table, indices[level], table_flags_for(virt));
         } else {
             table = phys_to_virt(entry & VMM_ADDRESS_MASK);
         }
@@ -75,11 +80,11 @@ uint64_t *vmm_get_pte(pagemap_t *pml4_phys, uint64_t virt, int create) {
 void vmm_unmap_page(pagemap_t *pml4_phys, uint64_t virt) {
     uint64_t *pml4 = phys_to_virt((uint64_t)pml4_phys);
     if (!(pml4[pml4_idx(virt)] & VMM_PRESENT)) return;
-    uint64_t *pdpt = phys_to_virt(pml4[pml4_idx(virt)] & ~0xFFFULL);
+    uint64_t *pdpt = phys_to_virt(pml4[pml4_idx(virt)] & VMM_ADDRESS_MASK);
     if (!(pdpt[pdpt_idx(virt)] & VMM_PRESENT)) return;
-    uint64_t *pd   = phys_to_virt(pdpt[pdpt_idx(virt)] & ~0xFFFULL);
+    uint64_t *pd   = phys_to_virt(pdpt[pdpt_idx(virt)] & VMM_ADDRESS_MASK);
     if (!(pd[pd_idx(virt)] & VMM_PRESENT)) return;
-    uint64_t *pt   = phys_to_virt(pd[pd_idx(virt)] & ~0xFFFULL);
+    uint64_t *pt   = phys_to_virt(pd[pd_idx(virt)] & VMM_ADDRESS_MASK);
     pt[pt_idx(virt)] = 0;
     // Invalidate TLB entry
     __asm__ volatile ("invlpg (%0)" :: "r"(virt) : "memory");
@@ -118,9 +123,9 @@ static uint64_t mmio_virt_bump = MMIO_VIRT_BASE;
 
 uint64_t vmm_map_mmio(uint64_t phys, uint64_t size) {
     // Align base down and size up to 4 KB boundaries.
-    uint64_t phys_base  = phys & ~0xFFFULL;
+    uint64_t phys_base  = phys & ~(VMM_PAGE_SIZE - 1);
     uint64_t page_offset = phys - phys_base;          // offset within first page
-    uint64_t map_size   = (page_offset + size + 0xFFF) & ~0xFFFULL;
+    uint64_t map_size   = (page_offset + size + VMM_PAGE_SIZE - 1) & ~(VMM_PAGE_SIZE - 1);
 
     if (mmio_virt_bump + map_size > MMIO_VIRT_END) {
         serial_puts("[VMM] FATAL: MMIO virtual window exhausted!\n");
@@ -130,14 +135,12 @@ uint64_t vmm_map_mmio(uint64_t phys, uint64_t size) {
     uint64_t virt_base = mmio_virt_bump;
     mmio_virt_bump += map_size;
 
-    // Map each page: Present + Writable, no NX (MMIO registers need
-    // execution disabled by convention but the CPU won't fetch from here).
-    // We deliberately do NOT set VMM_USER — MMIO is kernel-only.
-    for (uint64_t off = 0; off < map_size; off += 0x1000) {
+    // Kernel-only, never executable, uncacheable (PCD+PWT = PAT entry 3, UC in Limine's PAT layout).
+    for (uint64_t off = 0; off < map_size; off += VMM_PAGE_SIZE) {
         vmm_map_page(kernel_pagemap,
                      virt_base  + off,
                      phys_base  + off,
-                     VMM_PRESENT | VMM_WRITABLE);
+                     VMM_PRESENT | VMM_WRITABLE | VMM_NX | VMM_WRITE_THROUGH | VMM_CACHE_DISABLE);
     }
 
     serial_puts("[VMM] MMIO mapped phys=0x");
@@ -188,22 +191,99 @@ static void serial_hex(uint64_t val) {
     serial_puts("0x"); serial_puts(p);
 }
 
+/* Limine marks its higher-half tables user-accessible; the kernel half must not be. */
+static void clear_user_bits(uint64_t *table, int level) {
+    for (uint64_t index = 0; index < VMM_ENTRIES_PER_TABLE; index++) {
+        if (!(table[index] & VMM_PRESENT)) continue;
+        table[index] &= ~VMM_USER;
+        if (level < 3 && !(level > 0 && (table[index] & VMM_HUGE)))
+            clear_user_bits(phys_to_virt(table[index] & VMM_ADDRESS_MASK), level + 1);
+    }
+}
+
 void vmm_init(uint64_t hhdm_offset) {
     hhdm_off = hhdm_offset;
     serial_puts("[VMM] HHDM offset: ");
     serial_hex(hhdm_offset);
     serial_puts("\n");
 
-    // Read Limine's current PML4 from CR3
     uint64_t cr3;
     __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
-    uint64_t *limine_pml4 = phys_to_virt(cr3 & ~0xFFFULL);
+    uint64_t *limine_pml4 = phys_to_virt(cr3 & VMM_ADDRESS_MASK);
 
-    // New kernel PML4: copy all entries from Limine's PML4
+    // Kernel PML4: only the higher half (no lower-half identity map); everything except the kernel image is never executed.
     uint64_t *pml4 = alloc_table();
-    for (int i = 0; i < 512; i++) pml4[i] = limine_pml4[i];
+    for (uint64_t index = VMM_HIGHER_HALF_FIRST_ENTRY; index < VMM_ENTRIES_PER_TABLE; index++) {
+        pml4[index] = limine_pml4[index] & ~VMM_USER;
+        if (!(pml4[index] & VMM_PRESENT)) continue;
+        if (index != pml4_idx(KERNEL_BASE)) pml4[index] |= VMM_NX;
+        clear_user_bits(phys_to_virt(pml4[index] & VMM_ADDRESS_MASK), 1);
+    }
     kernel_pagemap = (pagemap_t *)virt_to_phys(pml4);
 
     vmm_switch_pagemap(kernel_pagemap);
     serial_puts("[VMM] Paging active, kernel pagemap loaded.\n");
+}
+
+/* Pointer to the HHDM table entry that maps virt at some level (a 4 KiB, 2 MiB or 1 GiB leaf), or NULL. */
+static uint64_t *hhdm_leaf(uint64_t virt) {
+    uint64_t *table = phys_to_virt((uint64_t)kernel_pagemap);
+    uint64_t indices[4] = { pml4_idx(virt), pdpt_idx(virt), pd_idx(virt), pt_idx(virt) };
+    for (int level = 0; level < 4; level++) {
+        uint64_t *entry = &table[indices[level]];
+        if (!(*entry & VMM_PRESENT)) return NULL;
+        if (level == 3 || (level > 0 && (*entry & VMM_HUGE))) return entry;
+        table = phys_to_virt(*entry & VMM_ADDRESS_MASK);
+    }
+    return NULL;
+}
+
+void *vmm_map_firmware_memory(uint64_t phys, uint64_t size) {
+    uint64_t first = phys & ~(VMM_PAGE_SIZE - 1);
+    for (uint64_t page = first; page < phys + size; page += VMM_PAGE_SIZE)
+        if (!hhdm_leaf(page + hhdm_off)) vmm_map_page(kernel_pagemap, page + hhdm_off, page, VMM_PRESENT | VMM_NX);
+    return phys_to_virt(phys);
+}
+
+pagemap_t *vmm_new_identity_pagemap(uint64_t limit) {
+    pagemap_t *pagemap = vmm_new_pagemap();
+    uint64_t *pml4 = phys_to_virt((uint64_t)pagemap);
+    for (uint64_t address = 0; address < limit; address += VMM_LARGE_PAGE_SIZE) {
+        uint64_t *pdpt = get_or_create(pml4, pml4_idx(address), VMM_WRITABLE);
+        uint64_t *pd   = get_or_create(pdpt, pdpt_idx(address), VMM_WRITABLE);
+        pd[pd_idx(address)] = address | VMM_PRESENT | VMM_WRITABLE | VMM_HUGE;
+    }
+    return pagemap;
+}
+
+/* Walks one subtree: effective writable = AND along the path, executable = no NX anywhere on the path. */
+static uint64_t check_subtree(const uint64_t *table, int level, uint64_t base, int writable, int executable) {
+    uint64_t violations = 0;
+    for (uint64_t index = 0; index < VMM_ENTRIES_PER_TABLE; index++) {
+        uint64_t entry = table[index];
+        if (!(entry & VMM_PRESENT)) continue;
+        uint64_t virt = base | (index << (39 - 9 * level));
+        if (level == 0 && index >= VMM_HIGHER_HALF_FIRST_ENTRY) virt |= VMM_SIGN_EXTENSION;
+        int entry_writable = writable && (entry & VMM_WRITABLE);
+        int entry_executable = executable && !(entry & VMM_NX);
+        int leaf = level == 3 || (level > 0 && (entry & VMM_HUGE));
+        if ((entry & VMM_USER) || (leaf && entry_writable && entry_executable)) {
+            serial_puts("[VMM] W^X or user bit violation at ");
+            serial_hex(virt);
+            serial_puts("\n");
+            violations++;
+        }
+        if (!leaf) violations += check_subtree(phys_to_virt(entry & VMM_ADDRESS_MASK), level + 1, virt, entry_writable,
+                                               entry_executable);
+    }
+    return violations;
+}
+
+void vmm_check_kernel_mappings(void) {
+    const uint64_t *pml4 = phys_to_virt((uint64_t)kernel_pagemap);
+    uint64_t violations = 0;
+    for (uint64_t index = 0; index < VMM_HIGHER_HALF_FIRST_ENTRY; index++)
+        if (pml4[index]) violations++;
+    violations += check_subtree(pml4, 0, 0, 1, 1);
+    serial_puts(violations ? "[VMM] kernel page tables: violations found\n" : "OCARINA-WX-OK\n");
 }

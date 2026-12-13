@@ -75,8 +75,8 @@ Always pick the best known algorithm and data structure for the job, and check t
 - When code you touch uses a weak algorithm, fix it or add a backlog ticket with the better choice.
 
 ## 6. Automated checks and agents
-- Let tools find bugs before people do: the compiler warnings, `make analyze` (GCC `-fanalyzer`, cppcheck, Sparse
-  `__user` checks), UBSAN in the smoke test, the leak test, and fuzzers for parsers of untrusted data (filesystems,
+- Let tools find bugs before people do: the compiler warnings, `make analyze` (GCC `-fanalyzer`, cppcheck, Sparse,
+  function shape; baselines in `tools/analyze/baseline/`, `make analyze-update` only after fixing), UBSAN in the smoke test (step 16), the leak test, and `make fuzz-smoke` for parsers of untrusted data (filesystems,
   partition tables, network input, ioctls). New warnings from any of them count as bugs (0-warning ratchet).
 - Rust code: `cargo clippy -- -D warnings`, `miri` for unsafe code, `cargo fuzz` for parsers.
 - **Agents:** give small, well-defined jobs (docs, mockups, test logs, narrow reviews, tooling) to a cheaper model

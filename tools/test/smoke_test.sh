@@ -7,7 +7,9 @@ source tools/test/boot_helpers.sh
 WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never raise it
 BOOT_TIMEOUT_SECONDS=180 # upper bound only (headroom for a loaded host); a healthy boot stops after its last expected line
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
+STACK_SELF_TEST_TIMEOUT_SECONDS=60   # the guest halts after its self-test, so QEMU always runs until this timeout
 FIRMWARE=/usr/share/ovmf/OVMF.fd
+PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED
 work_directory=$(mktemp -d)
 trap 'rm -rf "$work_directory"' EXIT
 started_at=$SECONDS
@@ -15,6 +17,8 @@ started_at=$SECONDS
 # Each boot lists "expected line|test name" pairs; the boot ends once all expected lines are in its log.
 bios_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization"
+    "OCARINA-WX-OK|kernel page tables: no lower half, no user bit, no writable+executable page"
+    "OCARINA-RANDOM-KAT-OK|ChaCha20 (RFC 8439) and BLAKE2s (RFC 7693) known-answer tests"
     "Hello from Linux userspace!|Linux personality (ELF)"
     "Hello from Windows userspace!|Windows personality (PE)"
     "Hello from macOS userspace!|macOS personality (Mach-O)"
@@ -24,6 +28,7 @@ bios_checks=(
 )
 uefi_checks=(
     "[VGPU] VirtIO-GPU ready.|VirtIO-GPU driver"
+    "OCARINA-WX-OK|kernel page tables: W^X self-test (UEFI)"
     "[comp] listening on|compositor started (UEFI)"
     "[DRM] /dev/dri/card0 and /dev/dri/renderD128 registered|DRM device nodes"
     "[drm-test] page flip event received|KMS: dumb buffer scanout + page flip"
@@ -80,6 +85,14 @@ abi_checks=(
     "OCARINA-ABI-COW-OK|Linux ABI: copy-on-write fork, private file mappings"
     "OCARINA-ABI-TIME-OK|Linux ABI: clock_gettime, nanosleep"
     "OCARINA-ABI-LOCKS-OK|Linux ABI: flock, POSIX and OFD locks"
+    "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
+    "OCARINA-ABI-HARDENING-OK|Linux ABI: hostile registers, TLS, clone flags, mmap at 0, bad ELF entry"
+    "OCARINA-ABI-RANDOM-OK|Linux ABI: /dev/urandom chi-square, getrandom, AT_RANDOM differs after exec"
+    "OCARINA-ABI-ASLR-OK|Linux ABI: five bases differ per exec, ADDR_NO_RANDOMIZE fixes them"
+    "OCARINA-ABI-EXIT-OK|Linux ABI: bad clear_child_tid at exit, robust mutex owner death"
+    "OCARINA-ABI-IOVEC-OK|Linux ABI: iovec, msghdr and cmsg read once, IOV_MAX and cmsg_len limits"
+    "[RANDOM] generator seeded with 256 bits of entropy|random generator seeded from RDSEED"
+    "[CPU] SMEP SMAP UMIP on|CPU: SMEP, SMAP and UMIP enabled"
     "OCARINA-EXT4-SYMLINK-OK|ext4: read through a symlink"
     "OCARINA-FAT32-READ-OK|FAT32: read a long-name file"
     "OCARINA-FAT-WRITE-OK|FAT32: write and read back"
@@ -138,6 +151,11 @@ filesystem_checks=(
     "[FAT] vdb1: FAT too small for the cluster count, rejected|FAT: a FAT too small for the volume is rejected"
     "[ext2] vdb3: using the backup superblock, mounted read-only|ext4: bad primary superblock, backup used read-only"
     "OCARINA-CORRUPTED-VOLUMES-OK|corrupted FAT and ext4 volumes: EIO and read-only, no hang"
+    "[ext2] nvme0n1p5: bad extent tree root, read-only|ext4: a crafted extent root on the orphan list is caught at mount"
+    "OCARINA-EXT4-FILL-OK|ext4: a fresh lazy mkfs.ext4 volume fills to 95 %, then a 120-group delete runs in batches"
+    "OCARINA-EXT4-FILE-SIZE-OK|ext4: EFBIG past the maximum file size, sparse file across the volume deleted"
+    "OCARINA-4KN-OK|ext4 on a 4096-byte-sector NVMe namespace (4Kn)"
+    "sector size 65536 not supported, rejected|block layer: a device with 65536-byte sectors is rejected"
 )
 mesa_gl_checks=(
     "[VGPU] control queue completes through MSI-X|virtio-gpu: commands sleep until the MSI-X interrupt"
@@ -148,6 +166,11 @@ mesa_gl_checks=(
 mesa_venus_checks=(
     "[vulkan-test] device: Virtio-GPU Venus|Vulkan: Mesa Venus finds the virtio-gpu device"
     "[vulkan-test] triangle rendered and read back correctly|Vulkan: triangle drawn through Venus, pixel read back"
+)
+stack_checks=(
+    "[EXCEPTION] stack protector: kernel stack corrupted|stack protector: a corrupted canary is caught"
+    "[EXCEPTION] kernel stack overflow|guard page: a kernel stack overflow is reported instead of a triple fault"
+    "OCARINA-STACK-GUARD-OK|guard page: the overflow ran into the self-test thread's guard page"
 )
 VENUS_DEVICE="virtio-vga-gl,blob=true,hostmem=1G,venus=true"
 
@@ -204,6 +227,8 @@ check_filesystem_images() {  # check_filesystem_images <directory>
     passes() { if "$@" >/dev/null 2>&1; then report PASS "$name"; else report FAIL "$name"; fi; }
     export LD_LIBRARY_PATH="$tools/lib/x86_64-linux-gnu:$tools/usr/lib/x86_64-linux-gnu"
     name="host e2fsck: whole-disk ext4 (sda)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sda.img"
+    name="host e2fsck: lazy mkfs.ext4 volume after fill and delete (sdb)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sdb.img"
+    name="host e2fsck: ext4 written on a 4Kn disk (nvme1n1)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-4kn.img"
     extract filesystem-nvme.img 2048 32768
     name="host e2fsck: ext4 after journal replay (nvme0n1p1)" passes /usr/sbin/e2fsck -fn "$partition"
     extract filesystem-nvme.img 34816 32768
@@ -254,7 +279,7 @@ else
     grep 'warning:' "$work_directory/build.log" | grep -v 'Clock skew' | head -20
 fi
 
-make -j"$(nproc)" ubsan-iso >"$work_directory/ubsan_build.log" 2>&1 &   # UBSAN kernel, built while the other steps start (step 15)
+make -j"$(nproc)" ubsan-iso >"$work_directory/ubsan_build.log" 2>&1 &   # UBSAN kernel, built while the other steps start (step 16)
 ubsan_build_process=$!
 
 linux_compatibility_available=0
@@ -273,6 +298,8 @@ if [ -f third_party/linux/source/.fetched ]; then
         grep -E 'error' "$work_directory/linux_build.log" | head -20
     fi
 fi
+stack_self_test_available=0
+if make iso-stack-self-test >"$work_directory/stack_build.log" 2>&1; then stack_self_test_available=1; fi
 virgl_available=0
 if [ -f "$FIRMWARE" ] && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-vga-gl"'; then virgl_available=1; fi
 
@@ -297,7 +324,7 @@ if wait "$memory_disk_process"; then memory_disk_ready=1; fi
 echo "OCARINA-LEAK-TEST-" >"$work_directory/leak.expected"   # stops on OK or FAIL
 if [ "$memory_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/leak.log" "$LEAK_TIMEOUT_SECONDS" "$work_directory/leak.expected" -- \
-        -machine pc -cdrom ocarina.iso -m 512M -nic none -vga virtio \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M -nic none -vga virtio \
         -drive file="$work_directory/memory.img",if=ide,index=0,format=raw &
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
@@ -306,7 +333,7 @@ if [ "$disks_ready" -eq 1 ]; then
 fi
 if [ "$disks_ready" -eq 1 ]; then
     boot_until "$work_directory/abi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-        -machine pc -cdrom ocarina.iso -m 512M \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
 fi
@@ -315,7 +342,7 @@ if wait "$scheduler_disk_process"; then scheduler_disk_ready=1; fi
 write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]}"
 if [ "$scheduler_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
-        -machine q35 -smp 4 -cdrom ocarina.iso -m 512M \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M \
         -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
 fi
 filesystem_disks_ready=0
@@ -326,17 +353,26 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
 fi
 if [ "$filesystem_disks_ready" -eq 1 ]; then
     boot_until "$work_directory/filesystem.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
-        -machine q35 -smp 2 -cdrom ocarina.iso -m 512M -nic none \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina.iso -m 512M -nic none \
         -drive file="$work_directory/filesystem-sda.img",if=none,id=filesystem0,format=raw -device ide-hd,drive=filesystem0,bus=ide.0 \
+        -drive file="$work_directory/filesystem-sdb.img",if=none,id=filesystem4,format=raw -device ide-hd,drive=filesystem4,bus=ide.1 \
         -drive file="$work_directory/filesystem-nvme.img",if=none,id=filesystem1,format=raw -device nvme,serial=ocarinafs,drive=filesystem1 \
+        -drive file="$work_directory/filesystem-4kn.img",if=none,id=filesystem5,format=raw \
+        -device nvme,serial=ocarina4kn,drive=filesystem5,logical_block_size=4096,physical_block_size=4096 \
+        -drive file="$work_directory/filesystem-64k.img",if=none,id=filesystem6,format=raw \
+        -device nvme,serial=ocarina64k,drive=filesystem6,logical_block_size=65536,physical_block_size=65536 \
         -drive file="$work_directory/filesystem-vda.img",if=none,id=filesystem2,format=raw -device virtio-blk-pci,drive=filesystem2 \
         -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 &
 fi
 
+if [ "$stack_self_test_available" -eq 1 ]; then
+    timeout "$STACK_SELF_TEST_TIMEOUT_SECONDS" qemu-system-x86_64 -machine pc -cpu "$PROTECTED_CPU" -m 512M -nic none \
+        -cdrom ocarina-stack-self-test.iso -display none -no-reboot -serial file:"$work_directory/stack.log" >/dev/null 2>&1 &
+fi
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
     -machine pc -cdrom ocarina.iso -m 512M -net nic,model=e1000 -net user &
 boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/uefi.expected" -- \
-    -machine q35 -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
+    -machine q35 -cpu "$PROTECTED_CPU" -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
 boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/hardware.expected" -- \
     -machine q35 -smp 4 -m 1G -cdrom ocarina.iso \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
@@ -351,7 +387,7 @@ boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directo
 for disk in nvme sata virtio; do truncate -s 64M "$work_directory/interrupts_$disk.img"; done
 unplug_when_ready "$work_directory/interrupts.log" "$work_directory/qmp.socket" "[alsa-test] all checks passed" usbdisk usbtablet &
 boot_until "$work_directory/interrupts.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/interrupts.expected" -- \
-    -machine q35 -smp 2 -m 1G -cdrom ocarina.iso -qmp unix:"$work_directory/qmp.socket",server,nowait \
+    -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -m 1G -cdrom ocarina.iso -qmp unix:"$work_directory/qmp.socket",server,nowait \
     -device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0,id=usbtablet \
     -drive file="$work_directory/usb.img",if=none,id=usbdrive,format=raw -device usb-storage,bus=xhci.0,drive=usbdrive,id=usbdisk \
     -drive file="$work_directory/interrupts_nvme.img",if=none,id=nvme0,format=raw -device nvme,serial=ocarina1,drive=nvme0 \
@@ -520,7 +556,15 @@ else
     echo "  SKIP Wi-Fi (run make linux-compatibility-fetch first)"
 fi
 
-echo "== 15. UBSAN kernel (every Linux ABI and filesystem test and the main drivers, undefined behaviour reported once per site)"
+echo "== 15. Kernel stack protection (ocarina.self_test=stack: canary, guard page, IST double-fault stack)"
+if [ "$stack_self_test_available" -eq 1 ]; then
+    report_checks "$work_directory/stack.log" "${stack_checks[@]}"
+else
+    report FAIL "stack self-test ISO build"
+    tail -5 "$work_directory/stack_build.log"
+fi
+
+echo "== 16. UBSAN kernel (every Linux ABI and filesystem test and the main drivers, undefined behaviour reported once per site)"
 if [ "$ubsan_boots_started" -eq 1 ]; then
     expect_line "$work_directory/ubsan_abi.log" "OCARINA-BUSYBOX-OK" "UBSAN kernel: Linux ABI test, ext4, FAT32 and busybox ran to the end"
     expect_line "$work_directory/ubsan_filesystem.log" "OCARINA-FILESYSTEM-TEST-DONE" "UBSAN kernel: filesystem test finished"

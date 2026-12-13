@@ -41,6 +41,7 @@
 #define AHCI_PORT_TASK_FILE           0x20
 #define AHCI_PORT_SIGNATURE           0x24
 #define AHCI_PORT_SATA_STATUS         0x28
+#define AHCI_PORT_SATA_CONTROL        0x2C
 #define AHCI_PORT_SATA_ERROR          0x30
 #define AHCI_PORT_COMMAND_ISSUE       0x38
 
@@ -57,6 +58,8 @@
 #define AHCI_TASK_FILE_ERROR                0x01
 #define AHCI_SATA_STATUS_DETECTION_MASK     0x0F
 #define AHCI_SATA_DEVICE_PRESENT            0x03
+#define AHCI_SATA_CONTROL_DETECTION_MASK    0x0F
+#define AHCI_SATA_CONTROL_COMRESET          0x01
 #define AHCI_SIGNATURE_ATA                  0x00000101u
 
 #define AHCI_PORT_MAXIMUM             32
@@ -76,7 +79,8 @@
 #define AHCI_HANDOFF_TIMEOUT_MILLISECONDS  2000
 #define AHCI_LINK_TIMEOUT_MILLISECONDS     20
 #define AHCI_PORT_TIMEOUT_MILLISECONDS     500
-#define AHCI_COMMAND_TIMEOUT_TICKS         (5 * SYSTEM_TIMER_TICKS_PER_SECOND)
+#define AHCI_COMRESET_HOLD_MILLISECONDS    1
+#define AHCI_DEVICE_READY_TIMEOUT_MILLISECONDS 2000
 
 typedef struct {
     uint32_t flags_and_prdt_length;
@@ -111,6 +115,7 @@ typedef struct {
     volatile uint8_t  *registers;              /* this port's register block inside the ABAR */
     dma_buffer_t       memory;                 /* command list, received FIS, one command table and the IDENTIFY buffer */
     volatile uint32_t  interrupt_status;       /* port interrupt causes collected by ahci_interrupt */
+    int                failed;                 /* recovery failed: every later command fails at once */
 } ahci_port_t;
 
 static ahci_controller_t ahci_controllers[AHCI_CONTROLLER_MAXIMUM];
@@ -148,11 +153,52 @@ static int ahci_command_finished(void *context) {
            ((port->interrupt_status | ahci_read(port->registers, AHCI_PORT_INTERRUPT_STATUS)) & AHCI_PORT_INTERRUPT_TASK_FILE_ERROR);
 }
 
+static int ahci_engine_stop(volatile uint8_t *port) {
+    ahci_write(port, AHCI_PORT_COMMAND, ahci_read(port, AHCI_PORT_COMMAND) & ~AHCI_PORT_COMMAND_START);
+    return SLEEP_UNTIL(!(ahci_read(port, AHCI_PORT_COMMAND) & AHCI_PORT_COMMAND_LIST_RUNNING), AHCI_PORT_TIMEOUT_MILLISECONDS);
+}
+
+/* COMRESET (AHCI 1.3.1 section 10.4.2): DET=1 for at least 1 ms, DET=0, then wait for the link and the device. */
+static int ahci_link_reset(volatile uint8_t *port) {
+    uint32_t control = ahci_read(port, AHCI_PORT_SATA_CONTROL) & ~AHCI_SATA_CONTROL_DETECTION_MASK;
+    ahci_write(port, AHCI_PORT_SATA_CONTROL, control | AHCI_SATA_CONTROL_COMRESET);
+    sched_sleep_until(tick_count + SLEEP_TICKS_FROM_MILLISECONDS(AHCI_COMRESET_HOLD_MILLISECONDS));
+    ahci_write(port, AHCI_PORT_SATA_CONTROL, control);
+    if (!SLEEP_UNTIL((ahci_read(port, AHCI_PORT_SATA_STATUS) & AHCI_SATA_STATUS_DETECTION_MASK) == AHCI_SATA_DEVICE_PRESENT,
+                     AHCI_LINK_TIMEOUT_MILLISECONDS)) return 0;
+    ahci_write(port, AHCI_PORT_SATA_ERROR, 0xFFFFFFFFu);
+    return SLEEP_UNTIL(ahci_port_idle(port), AHCI_DEVICE_READY_TIMEOUT_MILLISECONDS);
+}
+
+/* AHCI 1.3.1 section 6.2.2: once the command list stops the HBA no longer touches the buffer; COMRESET a busy device, restart. */
+static int ahci_port_recover(ahci_port_t *port) {
+    volatile uint8_t *registers = port->registers;
+    serial_puts("[AHCI] command failed or timed out, resetting the port\n");
+    if (!ahci_engine_stop(registers)) {
+        port->failed = 1;
+        return BLOCK_TRANSFER_DEVICE_STUCK;
+    }
+    ahci_write(registers, AHCI_PORT_SATA_ERROR, 0xFFFFFFFFu);
+    ahci_write(registers, AHCI_PORT_INTERRUPT_STATUS, 0xFFFFFFFFu);
+    port->interrupt_status = 0;
+    if (!ahci_port_idle(registers) && !ahci_link_reset(registers)) {
+        port->failed = 1;
+        return -1;
+    }
+    ahci_write(registers, AHCI_PORT_COMMAND, ahci_read(registers, AHCI_PORT_COMMAND) | AHCI_PORT_COMMAND_START);
+    return -1;
+}
+
+static int ahci_command_failed(ahci_port_t *port) {
+    return ((port->interrupt_status | ahci_read(port->registers, AHCI_PORT_INTERRUPT_STATUS)) & AHCI_PORT_INTERRUPT_TASK_FILE_ERROR) ||
+           (ahci_read(port->registers, AHCI_PORT_TASK_FILE) & AHCI_TASK_FILE_ERROR);
+}
+
 /* Issues one command in slot 0 with a single PRDT entry and sleeps until the completion interrupt. */
 static int ahci_issue(ahci_port_t *port, uint8_t command, uint64_t first_sector, uint32_t sector_count,
                       uint64_t buffer_physical_address, uint32_t byte_count, int is_write) {
     volatile uint8_t *registers = port->registers;
-    if (!SLEEP_UNTIL(ahci_port_idle(registers), AHCI_PORT_TIMEOUT_MILLISECONDS)) return -1;
+    if (port->failed || !SLEEP_UNTIL(ahci_port_idle(registers), AHCI_PORT_TIMEOUT_MILLISECONDS)) return -1;
 
     ahci_command_header_t *header = (ahci_command_header_t *)port->memory.virtual_address;
     ahci_command_table_t *table = (ahci_command_table_t *)((uint8_t *)port->memory.virtual_address + AHCI_COMMAND_TABLE_OFFSET);
@@ -185,15 +231,10 @@ static int ahci_issue(ahci_port_t *port, uint8_t command, uint64_t first_sector,
     dma_memory_barrier();
     ahci_write(registers, AHCI_PORT_COMMAND_ISSUE, 1);
     ahci_controller_t *controller = port->controller;
-    uint64_t deadline = tick_count + AHCI_COMMAND_TIMEOUT_TICKS;
-    while (!ahci_command_finished(port)) {
-        if (tick_count >= deadline) return -1;
-        // Without any interrupt the waiter re-checks on every tick.
-        uint64_t wake_tick = controller->interrupt_mode == PCI_INTERRUPT_NONE ? tick_count + 1 : deadline;
-        wait_queue_wait_timeout(&controller->completion_wait_queue, ahci_command_finished, port, wake_tick);
-    }
-    if ((port->interrupt_status | ahci_read(registers, AHCI_PORT_INTERRUPT_STATUS)) & AHCI_PORT_INTERRUPT_TASK_FILE_ERROR) return -1;
-    return (ahci_read(registers, AHCI_PORT_TASK_FILE) & AHCI_TASK_FILE_ERROR) ? -1 : 0;
+    if (!block_command_wait(&controller->completion_wait_queue, ahci_command_finished, port,
+                            controller->interrupt_mode == PCI_INTERRUPT_NONE) || ahci_command_failed(port))
+        return ahci_port_recover(port);
+    return 0;
 }
 
 static int ahci_transfer(block_device_t *device, uint64_t first_sector, uint32_t sector_count,
@@ -215,8 +256,7 @@ static int ahci_flush(block_device_t *device) {
 }
 
 static int ahci_port_stop(volatile uint8_t *port) {
-    ahci_write(port, AHCI_PORT_COMMAND, ahci_read(port, AHCI_PORT_COMMAND) & ~AHCI_PORT_COMMAND_START);
-    if (!SLEEP_UNTIL(!(ahci_read(port, AHCI_PORT_COMMAND) & AHCI_PORT_COMMAND_LIST_RUNNING), AHCI_PORT_TIMEOUT_MILLISECONDS)) return 0;
+    if (!ahci_engine_stop(port)) return 0;
     ahci_write(port, AHCI_PORT_COMMAND, ahci_read(port, AHCI_PORT_COMMAND) & ~AHCI_PORT_COMMAND_FIS_RECEIVE);
     return SLEEP_UNTIL(!(ahci_read(port, AHCI_PORT_COMMAND) & AHCI_PORT_COMMAND_FIS_RUNNING), AHCI_PORT_TIMEOUT_MILLISECONDS);
 }
