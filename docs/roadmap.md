@@ -69,6 +69,17 @@ Work waves (each wave starts when what it depends on is merged and `make test` i
 QEMU can't test RTL8111/8125, Intel I219/I225, real Wi-Fi or real GPUs. Those drivers are written to the datasheets
 or Linux sources and verified on real hardware. See [hardware.md](hardware.md).
 
+## Priority (owner, 2026-12-13)
+**First goal: OcarinaOs Desktop that runs games.** Kernel features the Server edition needs are built at the same time
+when they are kernel work (most are shared with gaming: namespaces and cgroup v2 for Steam's pressure-vessel and for
+containers, netlink, the NVIDIA open modules for CUDA). Testing targets OcarinaOs Desktop; the Server edition gets only a
+headless boot check until its own phase. Order:
+1. Finish the REV review tickets (freeze).
+2. Gaming-critical kernel ABI: COMPAT-4 (`futex_waitv`, `/dev/ntsync`), SEC-12 namespaces, cgroup v2, NET-5 netlink, MEM-1..MEM-5.
+3. Real GPUs: GPU-5 fallback, GPU-0 lab, GPU-1 upstream DRM core, GPU-2 `amdgpu`, then GPU-3 and GPU-4.
+4. INST-1 installer with a persistent root on disk.
+5. UI phases after H1–H7: U1 shell, U2 apps, U3 Steam and Linux games, U4 Windows games.
+
 ## Kernel and distributions (owner, 2026-12-13)
 See [architecture.md](architecture.md#kernel-and-distributions-owner-2026-12-13). Steps, after the review freeze:
 - **D1: OcarinaOs Desktop on the Linux kernel too.** A test boots the same desktop userspace on a stock Linux kernel in
