@@ -59,6 +59,8 @@ int           linux_compatibility_file_read(const char *path, void *buffer, unsi
 /* Ethernet-framed Linux netdevs (Wi-Fi stations) become OcarinaOs network interfaces in kernel/net. */
 void         *linux_compatibility_network_register(const unsigned char *mac_address, void *netdev);
 void          linux_compatibility_network_unregister(void *interface);
+/* A netdev's carrier or up state changed: the network thread re-reads the link. */
+void          linux_compatibility_network_link_changed(void);
 void          linux_compatibility_network_receive(void *interface, const void *frame, unsigned int length);
 /* Implemented by the shim (netdevice.c), called by the bridge. */
 int           linux_compatibility_network_transmit(void *netdev, const void *frame, unsigned int length);

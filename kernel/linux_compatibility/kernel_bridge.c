@@ -259,16 +259,21 @@ static const network_driver_operations_t linux_network_operations = {
 };
 
 void *linux_compatibility_network_register(const unsigned char *mac_address, void *netdev) {
-    return network_interface_register("linux", mac_address, &linux_network_operations, netdev);
+    network_interface_t *interface = network_interface_register("linux", mac_address, &linux_network_operations, netdev);
+    if (interface) interface->interrupt_driven = 1;   // frames and link changes are pushed, never polled
+    return interface;
 }
+
+void linux_compatibility_network_link_changed(void) { network_request_service(); }
 
 /* kernel/net has no interface removal; the interface stays registered but loses its netdev and its link. */
 void linux_compatibility_network_unregister(void *interface) {
     network_interface_t *network_interface = interface;
     network_interface->driver_context = (void *)0;
-    network_interface_refresh_link(network_interface);
+    linux_compatibility_network_link_changed();
 }
 
 void linux_compatibility_network_receive(void *interface, const void *frame, unsigned int length) {
-    network_interface_receive(interface, frame, (uint16_t)length);
+    // A Linux driver may hand over a frame while the stack is still transmitting (mac80211_hwsim does): defer it.
+    network_interface_receive_deferred(interface, frame, length);
 }

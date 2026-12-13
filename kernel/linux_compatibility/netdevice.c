@@ -235,6 +235,7 @@ void dev_close(struct net_device *dev)
         dev->netdev_ops->ndo_stop(dev);
     dev->flags &= ~IFF_UP;
     call_netdevice_notifiers(NETDEV_DOWN, dev);
+    linux_compatibility_network_link_changed();
 }
 
 static void netdev_unregister_now(struct net_device *dev)
@@ -381,14 +382,18 @@ void netdev_set_default_ethtool_ops(struct net_device *dev, const struct ethtool
 
 void netif_carrier_on(struct net_device *dev)
 {
-    if (test_and_clear_bit(__LINK_STATE_NOCARRIER, &dev->state))
+    if (test_and_clear_bit(__LINK_STATE_NOCARRIER, &dev->state)) {
         printk(KERN_INFO "net %s: carrier on\n", dev->name);
+        linux_compatibility_network_link_changed();
+    }
 }
 
 void netif_carrier_off(struct net_device *dev)
 {
-    if (!test_and_set_bit(__LINK_STATE_NOCARRIER, &dev->state))
+    if (!test_and_set_bit(__LINK_STATE_NOCARRIER, &dev->state)) {
         printk(KERN_INFO "net %s: carrier off\n", dev->name);
+        linux_compatibility_network_link_changed();
+    }
 }
 
 int __dev_queue_xmit(struct sk_buff *skb, struct net_device *subordinate)
