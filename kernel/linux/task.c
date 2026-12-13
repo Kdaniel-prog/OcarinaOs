@@ -35,14 +35,6 @@ void string_copy(char *destination, const char *source, uint64_t capacity) {
     destination[index] = '\0';
 }
 
-int user_range_valid(uint64_t address, uint64_t length) {
-    return address != 0 && address + length >= address && address + length <= USER_SPACE_END;
-}
-
-int user_string_valid(uint64_t address) {
-    return address != 0 && address < USER_SPACE_END;
-}
-
 linux_thread_t *linux_current_thread(void) {
     thread_t *thread = sched_current();
     return thread ? thread->linux_thread : NULL;
@@ -74,10 +66,17 @@ linux_thread_t *linux_thread_find(int32_t tid) {
     return thread->linux_thread->process->zombie ? NULL : thread->linux_thread;
 }
 
-int linux_resolve_path(int dirfd, const char *path, char *out) {
-    if (!user_string_valid((uint64_t)path)) return -EFAULT;
-    if (!path[0]) return -ENOENT;
-    if (string_length(path) >= VFS_PATH_MAX) return -ENAMETOOLONG;
+int linux_copy_path_from_user(char *destination, uint64_t user_path) {
+    int64_t length = copy_string_from_user(destination, user_path, VFS_PATH_MAX);
+    if (length < 0) return (int)length;
+    if (length == VFS_PATH_MAX) return -ENAMETOOLONG;
+    return length ? 0 : -ENOENT;
+}
+
+int linux_resolve_path(int dirfd, uint64_t user_path, char *out) {
+    char path[VFS_PATH_MAX];
+    int copied = linux_copy_path_from_user(path, user_path);
+    if (copied < 0) return copied;
     linux_process_t *process = linux_current_process();
     const char *base = "/";
     if (path[0] != '/') {
@@ -278,9 +277,8 @@ void linux_thread_exit(int32_t wait_status) {
     linux_reap_exited_tasks();
     linux_thread_t *self = linux_current_thread();
     linux_process_t *process = self->process;
-    if (self->clear_child_tid && process->address_space &&
-        user_range_valid(self->clear_child_tid, sizeof(int32_t))) {
-        *(volatile int32_t *)self->clear_child_tid = 0;
+    if (self->clear_child_tid && process->address_space) {
+        put_user((int32_t)0, self->clear_child_tid);
         futex_wake_address(self->clear_child_tid, 1);
     }
     if (--process->live_threads == 0)

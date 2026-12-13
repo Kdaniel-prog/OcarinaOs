@@ -146,12 +146,12 @@ void linux_register_event_syscalls(syscall_fn_t *table);
 void linux_register_system_syscalls(syscall_fn_t *table);
 void linux_register_scheduler_syscalls(syscall_fn_t *table);
 
-/* User memory helpers: user pointers are dereferenced directly, faults are resolved by the page-fault hook. */
-int  user_range_valid(uint64_t address, uint64_t length);
-int  user_string_valid(uint64_t address);
+/* User memory goes through copy_from_user/copy_to_user (kernel/mm/user_memory.h, see docs/security.md). */
 void memory_copy(void *destination, const void *source, uint64_t length);
 void memory_set(void *destination, uint8_t value, uint64_t length);
 uint64_t string_length(const char *text);
 void string_copy(char *destination, const char *source, uint64_t capacity);
-/* Absolute path for dirfd + path (AT_FDCWD = current directory); 0 or a negative errno. */
-int  linux_resolve_path(int dirfd, const char *path, char *out);
+/* Copies a user path into a VFS_PATH_MAX buffer: 0, -EFAULT, -ENAMETOOLONG or -ENOENT (empty path). */
+int  linux_copy_path_from_user(char *destination, uint64_t user_path);
+/* Absolute path for dirfd + user path (AT_FDCWD = current directory); 0 or a negative errno. */
+int  linux_resolve_path(int dirfd, uint64_t user_path, char *out);

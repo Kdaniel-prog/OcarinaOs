@@ -2,9 +2,15 @@
 #include "cpu/msr.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/mm/pmm.h"
+#include "../../kernel/mm/heap.h"
+#include "elf_loader.h"
 #include <stddef.h>
 
-#define CLONE_ARGUMENTS_MINIMUM_SIZE 64
+#define CLONE_ARGUMENTS_SIZE_VERSION_0 64
+#define CLONE_ARGUMENTS_SIZE_MAXIMUM   4096   /* PAGE_SIZE: larger sizes fail with E2BIG */
+#define RUSAGE_SELF     0
+#define RUSAGE_CHILDREN (-1)
+#define RUSAGE_THREAD   1
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
 #define COMMAND_NAME_LENGTH 16
@@ -65,7 +71,7 @@ static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uin
                                                                          : self->alternate_stack;
     int32_t tid = (int32_t)thread->tid;
     if (flags & CLONE_CHILD_CLEARTID) child->clear_child_tid = child_tid;
-    if ((flags & CLONE_PARENT_SETTID) && user_range_valid(parent_tid, sizeof(int32_t))) *(int32_t *)parent_tid = tid;
+    if (flags & CLONE_PARENT_SETTID) put_user(tid, parent_tid);   /* Linux ignores a fault here too */
     if ((flags & CLONE_CHILD_SETTID) && user_range_valid(child_tid, sizeof(int32_t)))
         address_space_write(target->address_space, child_tid, &tid, sizeof(tid));
 
@@ -80,39 +86,105 @@ static int64_t sys_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, ui
     return do_clone(flags, stack, parent_tid, child_tid, tls);
 }
 
+/* Bytes past the kernel's struct clone_args must be zero (Linux copy_struct_from_user). */
+static int64_t user_tail_is_zero(uint64_t address, uint64_t length) {
+    uint8_t chunk[64];
+    while (length) {
+        uint64_t size = length < sizeof(chunk) ? length : sizeof(chunk);
+        if (copy_from_user(chunk, address, size) < 0) return -EFAULT;
+        for (uint64_t index = 0; index < size; index++) if (chunk[index]) return -E2BIG;
+        address += size;
+        length -= size;
+    }
+    return 0;
+}
+
 static int64_t sys_clone3(uint64_t arguments_address, uint64_t size) {
-    if (size < CLONE_ARGUMENTS_MINIMUM_SIZE) return -EINVAL;
-    if (!user_range_valid(arguments_address, CLONE_ARGUMENTS_MINIMUM_SIZE)) return -EFAULT;
-    const struct clone_args *arguments = (const struct clone_args *)arguments_address;
-    if (arguments->exit_signal & ~(uint64_t)CSIGNAL) return -EINVAL;
-    uint64_t stack = arguments->stack ? arguments->stack + arguments->stack_size : 0;
-    return do_clone(arguments->flags | arguments->exit_signal, stack,
-                    arguments->parent_tid, arguments->child_tid, arguments->tls);
+    if (size > CLONE_ARGUMENTS_SIZE_MAXIMUM) return -E2BIG;
+    if (size < CLONE_ARGUMENTS_SIZE_VERSION_0) return -EINVAL;
+    struct clone_args arguments = { 0 };
+    uint64_t known = size < sizeof(arguments) ? size : sizeof(arguments);
+    if (copy_from_user(&arguments, arguments_address, known) < 0) return -EFAULT;
+    if (size > sizeof(arguments)) {
+        int64_t tail = user_tail_is_zero(arguments_address + sizeof(arguments), size - sizeof(arguments));
+        if (tail < 0) return tail;
+    }
+    if ((arguments.exit_signal & ~(uint64_t)CSIGNAL) || arguments.exit_signal > LINUX_SIGNAL_COUNT) return -EINVAL;
+    uint64_t stack = arguments.stack ? arguments.stack + arguments.stack_size : 0;
+    return do_clone(arguments.flags | arguments.exit_signal, stack,
+                    arguments.parent_tid, arguments.child_tid, arguments.tls);
 }
 
 static int64_t sys_fork(void)  { return do_clone(SIGCHLD, 0, 0, 0, 0); }
 static int64_t sys_vfork(void) { return do_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0); }
 
-/* Every pointer of a NULL-terminated argv/envp array must be a user address. */
-static int user_string_array_valid(uint64_t array) {
-    if (!array) return 1;
-    for (uint64_t index = 0; ; index++) {
-        uint64_t slot = array + index * sizeof(uint64_t);
-        if (!user_range_valid(slot, sizeof(uint64_t))) return 0;
-        uint64_t string = *(const uint64_t *)slot;
-        if (!string) return 1;
-        if (!user_string_valid(string)) return 0;
+/* argv and envp copied into the kernel before exec discards the old image: strings back to back, then the arrays. */
+typedef struct exec_arguments {
+    char        *strings;
+    uint64_t     used;
+    const char **pointers;   /* argv, NULL, envp, NULL */
+    int          argument_count, environment_count;
+} exec_arguments_t;
+
+/* Copies one NULL-terminated user array of strings; NULL means empty, as in Linux. */
+static int copy_string_array_from_user(exec_arguments_t *arguments, uint64_t user_array, int *count) {
+    *count = 0;
+    if (!user_array) return 0;
+    for (;;) {
+        if (*count >= ELF_ARGUMENT_COUNT_LIMIT) return -E2BIG;
+        uint64_t string_address;
+        if (get_user(string_address, user_array + (uint64_t)*count * sizeof(uint64_t)) < 0) return -EFAULT;
+        if (!string_address) return 0;
+        uint64_t capacity = ELF_STACK_STRING_LIMIT - arguments->used;
+        int64_t length = copy_string_from_user(arguments->strings + arguments->used, string_address, capacity);
+        if (length < 0) return (int)length;
+        if ((uint64_t)length == capacity) return -E2BIG;
+        arguments->used += (uint64_t)length + 1;
+        (*count)++;
     }
+}
+
+static void exec_arguments_free(exec_arguments_t *arguments) {
+    kfree(arguments->strings);
+    kfree(arguments->pointers);
+}
+
+static int exec_arguments_copy(exec_arguments_t *arguments, uint64_t user_argv, uint64_t user_envp) {
+    *arguments = (exec_arguments_t){ 0 };
+    arguments->strings = kmalloc(ELF_STACK_STRING_LIMIT);
+    if (!arguments->strings) return -ENOMEM;
+    int result = copy_string_array_from_user(arguments, user_argv, &arguments->argument_count);
+    if (result == 0) result = copy_string_array_from_user(arguments, user_envp, &arguments->environment_count);
+    if (result < 0) return result;
+    int total = arguments->argument_count + arguments->environment_count;
+    arguments->pointers = kmalloc((uint64_t)(total + 2) * sizeof(char *));
+    if (!arguments->pointers) return -ENOMEM;
+    const char *cursor = arguments->strings;
+    int slot = 0;
+    for (int index = 0; index < total; index++) {
+        if (index == arguments->argument_count) arguments->pointers[slot++] = NULL;
+        arguments->pointers[slot++] = cursor;
+        cursor += string_length(cursor) + 1;
+    }
+    if (total == arguments->argument_count) arguments->pointers[slot++] = NULL;
+    arguments->pointers[slot] = NULL;
+    return 0;
 }
 
 static int64_t sys_execveat(int64_t dirfd, uint64_t path, uint64_t argv, uint64_t envp, uint64_t flags) {
     if (flags & ~(uint64_t)(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) return -EINVAL;
     char resolved[VFS_PATH_MAX];
-    int result = linux_resolve_path((int)dirfd, (const char *)path, resolved);
+    int64_t result = linux_resolve_path((int)dirfd, path, resolved);
     if (result < 0) return result;
-    if (!user_string_array_valid(argv) || !user_string_array_valid(envp)) return -EFAULT;
-    return linux_exec(linux_current_process(), resolved, (const char *const *)argv,
-                      (const char *const *)envp, linux_current_frame());
+    exec_arguments_t arguments;
+    result = exec_arguments_copy(&arguments, argv, envp);
+    if (result == 0) {
+        const char *const *argument_pointers = arguments.pointers;
+        result = linux_exec(linux_current_process(), resolved, argument_pointers,
+                            argument_pointers + arguments.argument_count + 1, linux_current_frame());
+    }
+    exec_arguments_free(&arguments);
+    return result;
 }
 
 static int64_t sys_execve(uint64_t path, uint64_t argv, uint64_t envp) {
@@ -156,16 +228,15 @@ static int64_t wait_for_child(int64_t pid, uint64_t options, linux_process_t **f
 
 static int64_t sys_wait4(int64_t pid, uint64_t status_address, uint64_t options, uint64_t usage_address) {
     if (options & ~(uint64_t)(WNOHANG | WUNTRACED | __WALL | __WCLONE)) return -EINVAL;
-    if (status_address && !user_range_valid(status_address, sizeof(int32_t))) return -EFAULT;
     linux_process_t *child;
     int64_t result = wait_for_child(pid, options, &child);
     if (result < 0 || !child) return result;
-    int32_t child_pid = linux_pid(child);
-    if (status_address) *(int32_t *)status_address = child->wait_status;
-    if (usage_address && user_range_valid(usage_address, sizeof(struct rusage)))
-        memory_set((void *)usage_address, 0, sizeof(struct rusage));
+    int32_t child_pid = linux_pid(child), status = child->wait_status;
     linux_process_free(child);
     linux_reap_exited_tasks();
+    /* As in Linux, the child is reaped even when the status or usage cannot be stored. */
+    if (status_address && put_user(status, status_address) < 0) return -EFAULT;
+    if (usage_address && clear_user(usage_address, sizeof(struct rusage)) < 0) return -EFAULT;
     return child_pid;
 }
 
@@ -176,21 +247,18 @@ static int64_t sys_waitid(uint64_t id_type, int64_t id, uint64_t information_add
     linux_process_t *child;
     int64_t result = wait_for_child(pid, options, &child);
     if (result < 0) return result;
-    if (information_address) {
-        if (!user_range_valid(information_address, sizeof(siginfo_t))) return -EFAULT;
-        siginfo_t *information = (siginfo_t *)information_address;
-        memory_set(information, 0, sizeof(*information));
-        if (child) {
-            int32_t status = child->wait_status;
-            information->si_signo = SIGCHLD;
-            information->si_code  = (status & 0x7F) ? CLD_KILLED : CLD_EXITED;
-            information->fields.child.si_pid    = linux_pid(child);
-            information->fields.child.si_uid    = child->uid;
-            information->fields.child.si_status = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF);
-        }
+    siginfo_t information;
+    memory_set(&information, 0, sizeof(information));
+    if (child) {
+        int32_t status = child->wait_status;
+        information.si_signo = SIGCHLD;
+        information.si_code  = (status & 0x7F) ? CLD_KILLED : CLD_EXITED;
+        information.fields.child.si_pid    = linux_pid(child);
+        information.fields.child.si_uid    = child->uid;
+        information.fields.child.si_status = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF);
+        if (!(options & WNOWAIT)) linux_process_free(child);
     }
-    if (child && !(options & WNOWAIT)) linux_process_free(child);
-    return 0;
+    return information_address ? copy_to_user(information_address, &information, sizeof(information)) : 0;
 }
 
 /* ── Identity ────────────────────────────────────────────────────────── */
@@ -206,22 +274,20 @@ static int64_t sys_getgid(void)  { return linux_current_process()->gid; }
 static int64_t sys_setuid(uint64_t uid) { linux_current_process()->uid = (uint32_t)uid; return 0; }
 static int64_t sys_setgid(uint64_t gid) { linux_current_process()->gid = (uint32_t)gid; return 0; }
 
+/* Stores real, effective and saved id in that order and stops at the first fault, like Linux. */
+static int64_t store_three_ids(uint32_t id, uint64_t real, uint64_t effective, uint64_t saved) {
+    int result = put_user(id, real);
+    if (result == 0) result = put_user(id, effective);
+    if (result == 0) result = put_user(id, saved);
+    return result;
+}
+
 static int64_t sys_getresuid(uint64_t real, uint64_t effective, uint64_t saved) {
-    uint64_t addresses[3] = { real, effective, saved };
-    for (int index = 0; index < 3; index++) {
-        if (!user_range_valid(addresses[index], sizeof(uint32_t))) return -EFAULT;
-        *(uint32_t *)addresses[index] = linux_current_process()->uid;
-    }
-    return 0;
+    return store_three_ids(linux_current_process()->uid, real, effective, saved);
 }
 
 static int64_t sys_getresgid(uint64_t real, uint64_t effective, uint64_t saved) {
-    uint64_t addresses[3] = { real, effective, saved };
-    for (int index = 0; index < 3; index++) {
-        if (!user_range_valid(addresses[index], sizeof(uint32_t))) return -EFAULT;
-        *(uint32_t *)addresses[index] = linux_current_process()->gid;
-    }
-    return 0;
+    return store_three_ids(linux_current_process()->gid, real, effective, saved);
 }
 
 static int64_t sys_getgroups(uint64_t size) { (void)size; return 0; }
@@ -239,9 +305,7 @@ static int64_t sys_arch_prctl(uint64_t code, uint64_t address) {
         write_fs_base(address);
         return 0;
     case ARCH_GET_FS:
-        if (!user_range_valid(address, sizeof(uint64_t))) return -EFAULT;
-        *(uint64_t *)address = sched_current()->fs_base;
-        return 0;
+        return put_user(sched_current()->fs_base, address);
     case ARCH_SET_GS:
     case ARCH_GET_GS:
         return -EINVAL;
@@ -292,23 +356,18 @@ static int64_t sys_umask(uint64_t mask) {
 static int64_t sys_prctl(uint64_t option, uint64_t argument) {
     linux_process_t *self = linux_current_process();
     if (option == PR_SET_NAME) {
-        if (!user_string_valid(argument)) return -EFAULT;
-        string_copy(self->command_name, (const char *)argument, COMMAND_NAME_LENGTH);
+        char name[COMMAND_NAME_LENGTH] = { 0 };   /* zero padding, like Linux set_task_comm */
+        if (copy_string_from_user(name, argument, COMMAND_NAME_LENGTH - 1) < 0) return -EFAULT;
+        memory_copy(self->command_name, name, COMMAND_NAME_LENGTH);
         return 0;
     }
-    if (option == PR_GET_NAME) {
-        if (!user_range_valid(argument, COMMAND_NAME_LENGTH)) return -EFAULT;
-        memory_copy((void *)argument, self->command_name, COMMAND_NAME_LENGTH);
-        return 0;
-    }
+    if (option == PR_GET_NAME) return copy_to_user(argument, self->command_name, COMMAND_NAME_LENGTH);
     return -EINVAL;
 }
 
 static int64_t sys_getrusage(int64_t who, uint64_t usage_address) {
-    (void)who;
-    if (!user_range_valid(usage_address, sizeof(struct rusage))) return -EFAULT;
-    memory_set((void *)usage_address, 0, sizeof(struct rusage));
-    return 0;
+    if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD) return -EINVAL;
+    return clear_user(usage_address, sizeof(struct rusage));
 }
 
 void linux_register_process_syscalls(syscall_fn_t *table) {

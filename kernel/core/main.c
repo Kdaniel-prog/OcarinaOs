@@ -8,6 +8,7 @@
 #include "platform/limine_requests.h"
 #include "platform/acpi.h"
 #include "cpu/idt.h"
+#include "cpu/exception_table.h"
 #include "cpu/local_apic.h"
 #include "cpu/smp.h"
 #include "cpu/cpu.h"
@@ -164,6 +165,7 @@ void kmain(void) {
     vmm_init(limine_hhdm_request.response->offset);
     cpu_initialize_current(0);
     idt_initialize();
+    exception_table_initialize();
     heap_init();
 
     /* ── Interrupt controllers and system tick (ACPI MADT → LAPIC + IOAPIC) ── */

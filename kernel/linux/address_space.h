@@ -2,9 +2,9 @@
 #include <stdint.h>
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/vfs/vfs.h"
+#include "../../kernel/mm/user_memory.h"
 /* Per-process user address space: memory regions + demand paging. See docs/linux-abi.md ("Memory"). */
 
-#define USER_SPACE_END      0x0000800000000000ULL
 #define USER_PAGE_SIZE      4096ULL
 #define USER_STACK_TOP      0x00007FFFFFFFF000ULL
 #define USER_STACK_SIZE     (8ULL * 1024 * 1024)

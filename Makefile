@@ -60,6 +60,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             hal/cpu/smp.c \
             hal/cpu/tlb.c \
             hal/cpu/idt.c \
+            hal/cpu/exception_table.c \
             hal/platform/pit.c \
             hal/cpu/gdt.c \
             hal/net/wifi.c \
@@ -81,6 +82,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/mm/dma.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
+            kernel/mm/user_memory.c \
             kernel/sched/sched.c \
             kernel/sched/process.c \
             kernel/sched/balanced_tree.c \
@@ -157,7 +159,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
 ASM_SRCS := kernel/sched/context_switch.asm \
             hal/cpu/irq.asm \
             hal/cpu/smp_entry.asm \
-            hal/cpu/syscall.asm
+            hal/cpu/syscall.asm \
+            hal/cpu/user_copy.asm
 
 # -- Linux driver compatibility layer (phase H7, see docs/drivers/linux-driver-compatibility.md) --
 

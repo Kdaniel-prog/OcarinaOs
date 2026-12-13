@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -37,6 +38,10 @@
 #define DEADLOCK_CHILD_LOCKED    1
 #define DEADLOCK_CHILD_DETECTED  2
 #define LOCK_DETAIL_LENGTH       128
+#define KERNEL_ADDRESS           0xFFFFFFFF80000000UL
+#define NON_CANONICAL_ADDRESS    0x0000800000000000UL
+#define LAST_CANONICAL_PAGE      0x00007FFFFFFFF000UL
+#define BAD_POINTER_DETAIL_LENGTH 96
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -503,6 +508,81 @@ static void test_locks(void) {
     report("LOCKS", !failure, detail);
 }
 
+/* ── Bad user pointers: every call returns EFAULT, nothing crashes (SEC-2) ── */
+
+static char bad_pointer_detail[BAD_POINTER_DETAIL_LENGTH];
+
+static int expect_fault(const char *call, long result) {
+    if (result == -1 && errno == EFAULT) return 1;
+    snprintf(bad_pointer_detail, sizeof(bad_pointer_detail), "%s returned %ld errno %d", call, result, errno);
+    return 0;
+}
+
+static void *map_page(int protection) {
+    void *page = mmap(NULL, PAGE_SIZE, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return page == MAP_FAILED ? NULL : page;
+}
+
+/* execve with an unreadable argv string must fail in the caller, which then exits normally. */
+static int execve_bad_argument_returns(void *unmapped) {
+    pid_t child = fork();
+    if (child == 0) {
+        char *arguments[] = { "/proc/self/exe", unmapped, NULL };
+        long result = syscall(SYS_execve, "/proc/self/exe", arguments, environ);
+        _exit(result == -1 && errno == EFAULT ? 0 : 1);
+    }
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int bad_pointer_checks(char *unmapped, char *read_only, char *no_access, int file, int pipe_ends[2],
+                              int sockets[2]) {
+    char *const targets[] = { unmapped, read_only, no_access, (char *)KERNEL_ADDRESS, (char *)NON_CANONICAL_ADDRESS,
+                              (char *)LAST_CANONICAL_PAGE };
+    for (unsigned index = 0; index < sizeof(targets) / sizeof(targets[0]); index++) {
+        char *target = targets[index];
+        if (!expect_fault("read", syscall(SYS_read, file, target, 16))) return 0;
+        if (!expect_fault("uname", syscall(SYS_uname, target))) return 0;
+        if (!expect_fault("sigprocmask old", syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, target, 8))) return 0;
+        if (!expect_fault("clock_gettime", syscall(SYS_clock_gettime, CLOCK_MONOTONIC, target))) return 0;
+        if (target == read_only) continue;
+        if (!expect_fault("write", syscall(SYS_write, pipe_ends[1], target, 16))) return 0;
+        if (!expect_fault("sigprocmask new", syscall(SYS_rt_sigprocmask, SIG_BLOCK, target, NULL, 8))) return 0;
+        if (!expect_fault("sendmsg header", syscall(SYS_sendmsg, sockets[0], target, 0))) return 0;
+        struct iovec vector = { .iov_base = target, .iov_len = 16 };
+        struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1 };
+        if (!expect_fault("sendmsg data", syscall(SYS_sendmsg, sockets[0], &message, 0))) return 0;
+        if (!expect_fault("execve path", syscall(SYS_execve, target, NULL, NULL))) return 0;
+    }
+    if (syscall(SYS_write, pipe_ends[1], read_only, 16) != 16) {
+        snprintf(bad_pointer_detail, sizeof(bad_pointer_detail), "write from a read-only page failed");
+        return 0;
+    }
+    if (!execve_bad_argument_returns(unmapped)) {
+        snprintf(bad_pointer_detail, sizeof(bad_pointer_detail), "execve with a bad argv string did not return EFAULT");
+        return 0;
+    }
+    return 1;
+}
+
+static void test_bad_pointers(void) {
+    char *unmapped = map_page(PROT_READ | PROT_WRITE);
+    char *read_only = map_page(PROT_READ);
+    char *no_access = map_page(PROT_NONE);
+    int file = open("/proc/self/exe", O_RDONLY);
+    int pipe_ends[2] = { -1, -1 }, sockets[2] = { -1, -1 };
+    int ready = unmapped && read_only && no_access && file >= 0 && pipe(pipe_ends) == 0 &&
+                socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0 && munmap(unmapped, PAGE_SIZE) == 0;
+    if (!ready) snprintf(bad_pointer_detail, sizeof(bad_pointer_detail), "setup failed");
+    int passed = ready && bad_pointer_checks(unmapped, read_only, no_access, file, pipe_ends, sockets);
+    int descriptors[] = { file, pipe_ends[0], pipe_ends[1], sockets[0], sockets[1] };
+    for (unsigned index = 0; index < sizeof(descriptors) / sizeof(descriptors[0]); index++)
+        if (descriptors[index] >= 0) close(descriptors[index]);
+    if (read_only) munmap(read_only, PAGE_SIZE);
+    if (no_access) munmap(no_access, PAGE_SIZE);
+    report("USER-MEMORY", passed, bad_pointer_detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_threads();
@@ -513,5 +593,6 @@ int main(int argc, char **argv) {
     test_copy_on_write();
     test_time();
     test_locks();
+    test_bad_pointers();
     return 0;
 }

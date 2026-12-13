@@ -1,6 +1,7 @@
 #include "idt.h"
 #include "local_apic.h"
 #include "spinlock.h"
+#include "exception_table.h"
 #include "platform/serial.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -68,9 +69,10 @@ static void serial_hex64(uint64_t value) {
     serial_puts(digits);
 }
 
-// Called from isr_common in hal/cpu/irq.asm with CR2 read at entry; returns only when the hook resolved the exception.
+// Called from isr_common in hal/cpu/irq.asm with CR2 read at entry; returns only when the exception was resolved.
 void exception_dispatch(trap_frame_t *frame, uint64_t fault_address) {
     if (exception_hook && exception_hook(frame, fault_address)) return;
+    if (!TRAP_FRAME_USER_MODE(frame) && exception_table_fixup(frame)) return;
 
     serial_puts("\n[EXCEPTION] ");
     if (frame->vector < 32) serial_puts(exc_names[frame->vector]);

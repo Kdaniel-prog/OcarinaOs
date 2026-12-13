@@ -8,6 +8,7 @@ WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never 
 BOOT_TIMEOUT_SECONDS=180 # upper bound only (headroom for a loaded host); a healthy boot stops after its last expected line
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
 FIRMWARE=/usr/share/ovmf/OVMF.fd
+PROTECTED_CPU=qemu64,+smep,+smap,+umip   # boots with it catch any kernel access to user memory outside the copy helpers
 work_directory=$(mktemp -d)
 trap 'rm -rf "$work_directory"' EXIT
 started_at=$SECONDS
@@ -80,6 +81,8 @@ abi_checks=(
     "OCARINA-ABI-COW-OK|Linux ABI: copy-on-write fork, private file mappings"
     "OCARINA-ABI-TIME-OK|Linux ABI: clock_gettime, nanosleep"
     "OCARINA-ABI-LOCKS-OK|Linux ABI: flock, POSIX and OFD locks"
+    "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
+    "[CPU] SMEP SMAP UMIP on|CPU: SMEP, SMAP and UMIP enabled"
     "OCARINA-EXT4-SYMLINK-OK|ext4: read through a symlink"
     "OCARINA-FAT32-READ-OK|FAT32: read a long-name file"
     "OCARINA-FAT-WRITE-OK|FAT32: write and read back"
@@ -286,13 +289,13 @@ if wait "$memory_disk_process"; then memory_disk_ready=1; fi
 echo "OCARINA-LEAK-TEST-" >"$work_directory/leak.expected"   # stops on OK or FAIL
 if [ "$memory_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/leak.log" "$LEAK_TIMEOUT_SECONDS" "$work_directory/leak.expected" -- \
-        -machine pc -cdrom ocarina.iso -m 512M -nic none -vga virtio \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M -nic none -vga virtio \
         -drive file="$work_directory/memory.img",if=ide,index=0,format=raw &
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
 if [ "$disks_ready" -eq 1 ]; then
     boot_until "$work_directory/abi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-        -machine pc -cdrom ocarina.iso -m 512M \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
 fi
@@ -301,7 +304,7 @@ if wait "$scheduler_disk_process"; then scheduler_disk_ready=1; fi
 write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]}"
 if [ "$scheduler_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
-        -machine q35 -smp 4 -cdrom ocarina.iso -m 512M \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M \
         -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
 fi
 filesystem_disks_ready=0
@@ -309,7 +312,7 @@ if wait "$filesystem_disks_process"; then filesystem_disks_ready=1; fi
 echo "OCARINA-FILESYSTEM-TEST-DONE" >"$work_directory/filesystem.expected"
 if [ "$filesystem_disks_ready" -eq 1 ]; then
     boot_until "$work_directory/filesystem.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
-        -machine q35 -smp 2 -cdrom ocarina.iso -m 512M -nic none \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina.iso -m 512M -nic none \
         -drive file="$work_directory/filesystem-sda.img",if=none,id=filesystem0,format=raw -device ide-hd,drive=filesystem0,bus=ide.0 \
         -drive file="$work_directory/filesystem-nvme.img",if=none,id=filesystem1,format=raw -device nvme,serial=ocarinafs,drive=filesystem1 \
         -drive file="$work_directory/filesystem-vda.img",if=none,id=filesystem2,format=raw -device virtio-blk-pci,drive=filesystem2 \
@@ -319,7 +322,7 @@ fi
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
     -machine pc -cdrom ocarina.iso -m 512M -net nic,model=e1000 -net user &
 boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/uefi.expected" -- \
-    -machine q35 -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
+    -machine q35 -cpu "$PROTECTED_CPU" -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
 boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/hardware.expected" -- \
     -machine q35 -smp 4 -m 1G -cdrom ocarina.iso \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
@@ -334,7 +337,7 @@ boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directo
 for disk in nvme sata virtio; do truncate -s 64M "$work_directory/interrupts_$disk.img"; done
 unplug_when_ready "$work_directory/interrupts.log" "$work_directory/qmp.socket" "[alsa-test] all checks passed" usbdisk usbtablet &
 boot_until "$work_directory/interrupts.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/interrupts.expected" -- \
-    -machine q35 -smp 2 -m 1G -cdrom ocarina.iso -qmp unix:"$work_directory/qmp.socket",server,nowait \
+    -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -m 1G -cdrom ocarina.iso -qmp unix:"$work_directory/qmp.socket",server,nowait \
     -device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0,id=usbtablet \
     -drive file="$work_directory/usb.img",if=none,id=usbdrive,format=raw -device usb-storage,bus=xhci.0,drive=usbdrive,id=usbdisk \
     -drive file="$work_directory/interrupts_nvme.img",if=none,id=nvme0,format=raw -device nvme,serial=ocarina1,drive=nvme0 \

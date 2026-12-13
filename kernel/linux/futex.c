@@ -18,13 +18,15 @@
 #define FUTEX_OP_CMP_GE 5
 
 #define NO_KEY ((futex_key_t){ 0 })
+#define NANOSECONDS_PER_SECOND 1000000000
 
 static futex_waiter_t *waiters;
 
-/* Key of a user word (address 0 = fault); touching it first lets the page-fault hook map it. */
+/* Key of a user word (address 0 = fault); reading it first lets the page-fault hook map it. */
 static futex_key_t futex_key(uint64_t user_address) {
     address_space_t *space = linux_current_process()->address_space;
-    (void)*(volatile uint32_t *)user_address;
+    uint32_t value;
+    if (get_user(value, user_address) < 0) return (futex_key_t){ 0 };
     memory_region_t *region = address_space_find(space, user_address);
     if (!region) return (futex_key_t){ 0 };
     if (region->kind == REGION_ANONYMOUS || region->kind == REGION_FILE_PRIVATE)
@@ -38,15 +40,18 @@ static int key_equal(futex_key_t first, futex_key_t second) {
     return first.space == second.space && first.address == second.address;
 }
 
-static int address_valid(uint64_t address) {
-    return user_range_valid(address, sizeof(uint32_t)) && (address & 3) == 0;
+/* Linux get_futex_key: a misaligned word is EINVAL, an address outside user space EFAULT. */
+static int address_check(uint64_t address) {
+    if (address & (sizeof(uint32_t) - 1)) return -EINVAL;
+    return user_range_valid(address, sizeof(uint32_t)) ? 0 : -EFAULT;
 }
 
 static int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline, int has_timeout, uint32_t bitset) {
     if (!bitset) return -EINVAL;
     futex_key_t key = futex_key(address);
-    if (!key.address) return -EFAULT;
-    if (*(volatile uint32_t *)address != expected) return -EAGAIN;
+    uint32_t current;
+    if (!key.address || get_user(current, address) < 0) return -EFAULT;
+    if (current != expected) return -EAGAIN;
     futex_waiter_t *waiter = &linux_current_thread()->futex_waiter;
     *waiter = (futex_waiter_t){ .key = key, .bitset = bitset, .woken = 0, .thread = sched_current(), .next = waiters };
     waiters = waiter;
@@ -88,20 +93,21 @@ static int futex_wake_operation(uint64_t address, uint64_t second_address, int c
     uint32_t argument = (operation >> 12) & 0xFFF;
     uint32_t compare_argument = operation & 0xFFF;
     if ((operation >> 31) & 1) argument = 1U << argument;
-    if (!address_valid(second_address)) return -EFAULT;
+    int checked = address_check(second_address);
+    if (checked < 0) return checked;
     futex_key_t second_key = futex_key(second_address);
     futex_key_t key = futex_key(address);
-    if (!key.address || !second_key.address) return -EFAULT;
-    volatile uint32_t *second_word = (volatile uint32_t *)second_address;
-    uint32_t old_value = *second_word;
+    uint32_t old_value, new_value;
+    if (!key.address || !second_key.address || get_user(old_value, second_address) < 0) return -EFAULT;
     switch (op) {
-    case FUTEX_OP_SET:  *second_word = argument; break;
-    case FUTEX_OP_ADD:  *second_word = old_value + argument; break;
-    case FUTEX_OP_OR:   *second_word = old_value | argument; break;
-    case FUTEX_OP_ANDN: *second_word = old_value & ~argument; break;
-    case FUTEX_OP_XOR:  *second_word = old_value ^ argument; break;
+    case FUTEX_OP_SET:  new_value = argument; break;
+    case FUTEX_OP_ADD:  new_value = old_value + argument; break;
+    case FUTEX_OP_OR:   new_value = old_value | argument; break;
+    case FUTEX_OP_ANDN: new_value = old_value & ~argument; break;
+    case FUTEX_OP_XOR:  new_value = old_value ^ argument; break;
     default: return -ENOSYS;
     }
+    if (put_user(new_value, second_address) < 0) return -EFAULT;
     int woken = futex_wake_key(key, count, FUTEX_BITSET_MATCH_ANY, NO_KEY, 0);
     int condition;
     switch (compare) {
@@ -119,19 +125,22 @@ static int futex_wake_operation(uint64_t address, uint64_t second_address, int c
 
 static int64_t sys_futex(uint64_t address, uint64_t operation, uint64_t value,
                          uint64_t timeout_or_count, uint64_t second_address, uint64_t third_value) {
-    if (!address_valid(address)) return -EFAULT;
     uint32_t command = (uint32_t)operation & FUTEX_COMMAND_MASK;
     int clock = (operation & FUTEX_CLOCK_REALTIME) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+    uint64_t deadline = 0;
+    /* As in Linux sys_futex, the timeout is copied and checked before the futex word. */
+    if (timeout_or_count && (command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET)) {
+        struct timespec timeout;
+        if (copy_from_user(&timeout, timeout_or_count, sizeof(timeout)) < 0) return -EFAULT;
+        if (timeout.tv_sec < 0 || timeout.tv_nsec < 0 || timeout.tv_nsec >= NANOSECONDS_PER_SECOND) return -EINVAL;
+        /* FUTEX_WAIT takes a relative timeout, FUTEX_WAIT_BITSET an absolute one. */
+        deadline = linux_deadline_from_timespec(&timeout, clock, command == FUTEX_WAIT_BITSET);
+    }
+    int checked = address_check(address);
+    if (checked < 0) return checked;
     switch (command) {
     case FUTEX_WAIT:
     case FUTEX_WAIT_BITSET: {
-        uint64_t deadline = 0;
-        if (timeout_or_count) {
-            if (!user_range_valid(timeout_or_count, sizeof(struct timespec))) return -EFAULT;
-            /* FUTEX_WAIT takes a relative timeout, FUTEX_WAIT_BITSET an absolute one. */
-            deadline = linux_deadline_from_timespec((const struct timespec *)timeout_or_count, clock,
-                                                    command == FUTEX_WAIT_BITSET);
-        }
         uint32_t bitset = command == FUTEX_WAIT ? FUTEX_BITSET_MATCH_ANY : (uint32_t)third_value;
         return futex_wait(address, (uint32_t)value, deadline, timeout_or_count != 0, bitset);
     }
@@ -144,10 +153,13 @@ static int64_t sys_futex(uint64_t address, uint64_t operation, uint64_t value,
     }
     case FUTEX_REQUEUE:
     case FUTEX_CMP_REQUEUE: {
-        if (!address_valid(second_address)) return -EFAULT;
-        if (command == FUTEX_CMP_REQUEUE && *(volatile uint32_t *)address != (uint32_t)third_value) return -EAGAIN;
+        checked = address_check(second_address);
+        if (checked < 0) return checked;
         futex_key_t key = futex_key(address), second_key = futex_key(second_address);
         if (!key.address || !second_key.address) return -EFAULT;
+        uint32_t current;
+        if (command == FUTEX_CMP_REQUEUE && get_user(current, address) < 0) return -EFAULT;
+        if (command == FUTEX_CMP_REQUEUE && current != (uint32_t)third_value) return -EAGAIN;
         return futex_wake_key(key, (int)value, FUTEX_BITSET_MATCH_ANY, second_key, (int)timeout_or_count);
     }
     case FUTEX_WAKE_OP:
@@ -166,11 +178,8 @@ static int64_t sys_set_robust_list(uint64_t head, uint64_t length) {
 static int64_t sys_get_robust_list(int64_t tid, uint64_t head_address, uint64_t length_address) {
     linux_thread_t *thread = tid ? linux_thread_find((int32_t)tid) : linux_current_thread();
     if (!thread) return -ESRCH;
-    if (!user_range_valid(head_address, sizeof(uint64_t)) || !user_range_valid(length_address, sizeof(uint64_t)))
-        return -EFAULT;
-    *(uint64_t *)head_address = thread->robust_list_head;
-    *(uint64_t *)length_address = 3 * sizeof(uint64_t);
-    return 0;
+    if (put_user((uint64_t)(3 * sizeof(uint64_t)), length_address) < 0) return -EFAULT;   /* Linux order: length, then head */
+    return put_user(thread->robust_list_head, head_address);
 }
 
 void linux_register_futex_syscalls(syscall_fn_t *table) {

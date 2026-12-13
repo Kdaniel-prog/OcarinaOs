@@ -6,8 +6,7 @@
 
 #define PROGRAM_HEADER_LIMIT   64
 #define STACK_INITIAL_SIZE     (128ULL * 1024)
-#define STACK_STRING_LIMIT     (STACK_INITIAL_SIZE / 2)
-#define ARGUMENT_COUNT_LIMIT   4096
+_Static_assert(ELF_STACK_STRING_LIMIT <= STACK_INITIAL_SIZE / 2, "the strings must leave room for the pointers");
 #define AUXV_ENTRY_COUNT       18
 #define RANDOM_BYTES           16
 #define CPUID_FEATURES_LEAF    1
@@ -141,7 +140,7 @@ done:
 static int count_strings(const char *const *strings, uint64_t *total_bytes) {
     int count = 0;
     while (strings && strings[count]) {
-        if (count >= ARGUMENT_COUNT_LIMIT) return -E2BIG;
+        if (count >= ELF_ARGUMENT_COUNT_LIMIT) return -E2BIG;
         *total_bytes += string_length(strings[count]) + 1;
         count++;
     }
@@ -167,7 +166,7 @@ int64_t elf_build_stack(address_space_t *space, const char *const *argv, const c
     uint64_t string_bytes = string_length(executable_path) + 1 + sizeof(platform);
     int argument_count = count_strings(argv, &string_bytes);
     int environment_count = count_strings(envp, &string_bytes);
-    if (argument_count < 0 || environment_count < 0 || string_bytes > STACK_STRING_LIMIT) return -E2BIG;
+    if (argument_count < 0 || environment_count < 0 || string_bytes > ELF_STACK_STRING_LIMIT) return -E2BIG;
 
     uint64_t cursor = USER_STACK_TOP - sizeof(uint64_t) - string_bytes;
     uint64_t strings_start = cursor;
