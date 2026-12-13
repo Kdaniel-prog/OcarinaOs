@@ -120,7 +120,9 @@ typedef struct vnode {
     void           *private;        /* filesystem-private data */
     struct mount   *mount;          /* filesystem mount this vnode belongs to (NULL = boot ramfs) */
     struct dentry  *aliases;        /* dentries naming this vnode */
-    struct cached_page *cached_pages; /* page_cache.c: this vnode's pages in the page cache */
+    void           *page_tree;      /* page_cache.c: radix tree of this vnode's cached pages */
+    struct cached_page *dirty_pages;    /* page_cache.c: this vnode's pages a mapping wrote */
+    uint8_t         page_tree_height;   /* 0: page_tree is the page at index 0 itself */
 } vnode_t;
 
 typedef struct mount {
