@@ -172,11 +172,12 @@ LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fno-stack-prot
            -fno-strict-aliasing -fno-common -fno-delete-null-pointer-checks -fno-strict-overflow \
            -fno-tree-loop-distribute-patterns -D__KERNEL__ -MMD -MP
 
+KERNEL     := iso/kernel/ocarina.elf
+
 C_OBJS   := $(C_SRCS:.c=.o)
 ASM_OBJS := $(ASM_SRCS:.asm=.o)
 OBJS     := $(C_OBJS) $(ASM_OBJS)
 
-KERNEL     := iso/kernel/ocarina.elf
 ISO        := ocarina.iso
 LIMINE_DIR := tools/limine
 
@@ -231,7 +232,7 @@ ALSA_TEST_OBJS := userspace/alsa_test/start.o \
                   userspace/alsa_test/alsa_test.o
 ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
 
-.PHONY: all clean iso run run-uefi run-uefi-3d userspace disk test
+.PHONY: all clean iso run run-uefi run-uefi-3d userspace disk test analyze analyze-update
 
 all: $(KERNEL) userspace
 
@@ -461,6 +462,17 @@ run-uefi-3d: iso $(DISK_IMG)
 		-no-shutdown
 
 include $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
+
+# Static analysis with a 0-new-warnings ratchet (docs/testing.md, "Static analysis"): make analyze, make analyze-update rewrites the baselines.
+ANALYZE_COMMAND = python3 tools/analyze/analyze.py --kernel-sources $(C_SRCS) \
+    --kernel-flags "$(CFLAGS) -DMEMORY_TAG=MEMORY_TAG_KERNEL" \
+    --user-flags "$(UCFLAGS) -Iuserspace/setup -Iuserspace/terminal -Ikernel/drm -Ihal/audio"
+
+analyze:
+	@$(ANALYZE_COMMAND)
+
+analyze-update:
+	@$(ANALYZE_COMMAND) --update
 
 # Smoke tests: clean build + BIOS boot + UEFI boot (see docs/testing.md).
 test:

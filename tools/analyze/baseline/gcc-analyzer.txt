@@ -1,0 +1,5 @@
+hal/audio/sound_pcm.c||-Wanalyzer-use-of-uninitialized-value|use of uninitialized value '((pcm_range_t *)constraints)[2].minimum' [CWE-457]
+hal/input/evdev.c||-Wanalyzer-out-of-bounds|buffer over-read [CWE-126]
+kernel/drm/drm_mode.c|drm_mode_page_flip|-Wanalyzer-null-dereference|dereference of NULL '0' [CWE-476]
+kernel/linux/task.c|linux_group_exit|-Wanalyzer-null-dereference|dereference of NULL '0' [CWE-476]
+kernel/linux/task.c|linux_thread_exit|-Wanalyzer-null-dereference|dereference of NULL '0' [CWE-476]
