@@ -1,6 +1,7 @@
 /* AF_UNIX stream sockets: heap-allocated endpoints, path namespace, SCM_RIGHTS queues (see docs/linux-abi.md). */
 #pragma once
 #include <stdint.h>
+#include "wait.h"
 
 #define UNIX_PATH_MAX    108
 #define UNIX_BUF_SZ      4096   /* bumped for Wayland protocol messages */
@@ -51,6 +52,7 @@ typedef struct unix_sock {
     int               passed_head, passed_count;
     int               has_file;         /* wrapped in an open file (0 = kernel-side endpoint) */
     int               write_shutdown;   /* shutdown(SHUT_WR): the peer reads end-of-file */
+    linux_wait_queue_t queue;           /* data, room, connections or a state change on this endpoint */
     struct unix_sock *next_socket;      /* list of live sockets searched by unix_sock_find */
     struct unix_sock *previous_socket;
 } unix_sock_t;
@@ -84,23 +86,8 @@ static inline int unix_fd_pop(unix_sock_t *s, uint8_t **kvirt_out, uint64_t *siz
     return 1;
 }
 
-/* Ring buffer helpers (inlined for speed) */
-static inline int unix_rx_push(unix_sock_t *s, const uint8_t *data, uint32_t len) {
-    uint32_t written = 0;
-    while (written < len) {
-        uint32_t next = (s->rx_tail + 1) % UNIX_BUF_SZ;
-        if (next == s->rx_head) break;   /* full */
-        s->rx_buf[s->rx_tail] = data[written++];
-        s->rx_tail = next;
-    }
-    return (int)written;
-}
-
-static inline int unix_rx_pop(unix_sock_t *s, uint8_t *buf, uint32_t len) {
-    uint32_t read = 0;
-    while (read < len && s->rx_head != s->rx_tail) {
-        buf[read++] = s->rx_buf[s->rx_head];
-        s->rx_head  = (s->rx_head + 1) % UNIX_BUF_SZ;
-    }
-    return (int)read;
-}
+/* Wakes the endpoint's waiters; a kernel-side endpoint (no open file) asks the in-kernel Wayland server to look. */
+void unix_sock_wake(unix_sock_t *socket, int events);
+/* Ring buffer: push wakes the receiver (POLLIN), pop wakes the sender (POLLOUT); both return bytes moved. */
+int  unix_rx_push(unix_sock_t *socket, const uint8_t *data, uint32_t length);
+int  unix_rx_pop(unix_sock_t *socket, uint8_t *buffer, uint32_t length);

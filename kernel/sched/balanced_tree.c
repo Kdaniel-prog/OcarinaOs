@@ -91,3 +91,13 @@ balanced_tree_node_t *balanced_tree_first(const balanced_tree_t *tree) {
     while (node && node->left) node = node->left;
     return node;
 }
+
+balanced_tree_node_t *balanced_tree_find(const balanced_tree_t *tree, const balanced_tree_node_t *key) {
+    balanced_tree_node_t *node = tree->root;
+    while (node) {
+        if (tree->less(key, node)) node = node->left;
+        else if (tree->less(node, key)) node = node->right;
+        else return node;
+    }
+    return NULL;
+}

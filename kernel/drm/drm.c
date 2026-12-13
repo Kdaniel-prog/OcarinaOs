@@ -9,7 +9,6 @@
 #include "mm/heap.h"
 #include "mm/user_memory.h"
 #include "sched/sched.h"
-#include "core/kernel_services.h"
 #include "linux/fd.h"
 #include "platform/serial.h"
 #include <stddef.h>
@@ -117,7 +116,7 @@ void drm_event_queue(drm_client_t *client, const struct drm_event_vblank *event)
     if (client->event_count == DRM_EVENT_QUEUE_SIZE) return;
     client->events[(client->event_head + client->event_count) % DRM_EVENT_QUEUE_SIZE] = *event;
     client->event_count++;
-    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
+    linux_wait_queue_wake(&client->event_queue, POLLIN);
 }
 
 /* ── GEM objects and handles ────────────────────────────────────────────── */
@@ -440,9 +439,10 @@ static int64_t drm_node_read(vnode_t *vnode, void *buffer, uint64_t offset, uint
     return (int64_t)copied;
 }
 
-static int drm_node_poll(vnode_t *vnode, int events) {
+static int drm_node_poll(vnode_t *vnode, int events, poll_table_t *table) {
     (void)vnode;
     drm_client_t *client = client_find(current_process_id());
+    if (client) poll_wait(table, &client->event_queue);
     int ready = events & POLLOUT;
     if ((events & POLLIN) && client && client->event_count) ready |= POLLIN;
     return ready;

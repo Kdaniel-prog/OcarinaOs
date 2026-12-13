@@ -1,17 +1,30 @@
 #pragma once
 #include <stdint.h>
-/* Minimal block/wake primitive for the Linux personality; see docs/linux-abi.md ("Blocking"). */
+/* Wait queues and poll tables for the Linux personality; see docs/linux-abi.md ("Blocking"). */
 
 struct thread;
+struct linux_wait_entry;
+
+#define LINUX_WAKE_ALL (-1)   /* wake-up events: every POLL* bit */
+
+/* Called for each entry of a woken queue; returns 1 when it woke someone (an exclusive wake-up stops there). */
+typedef int (*linux_wake_function_t)(struct linux_wait_entry *entry, int events);
 
 typedef struct linux_wait_entry {
-    struct thread     *thread;
-    int                woken;
+    struct thread           *thread;     /* woken when wake is NULL */
+    linux_wake_function_t    wake;
+    int                      woken;
+    int                      exclusive;  /* EPOLLEXCLUSIVE: only the first exclusive entry that wakes is woken */
     struct linux_wait_entry *next;
+    struct linux_wait_entry *previous;
 } linux_wait_entry_t;
 
 typedef struct linux_wait_queue {
-    linux_wait_entry_t *head;
+    linux_wait_entry_t      *head;            /* non-exclusive entries first, exclusive ones at the tail */
+    linux_wait_entry_t      *tail;
+    struct linux_wait_queue *deferred_next;   /* on the list the services thread wakes */
+    struct linux_wait_queue *deferred_previous;
+    int                      deferred_events; /* nonzero while on that list */
 } linux_wait_queue_t;
 
 #define WAIT_WOKEN        0
@@ -23,12 +36,26 @@ int  linux_sleep_until(uint64_t deadline);
 /* The same with a tick_count deadline (10 ms units). */
 int  linux_sleep(uint64_t deadline_tick);
 int  linux_wait_queue_sleep(linux_wait_queue_t *queue, uint64_t deadline_tick);
-void linux_wait_queue_wake_all(linux_wait_queue_t *queue);
 /* One sleep that only a wake-up or a fatal signal ends (Linux TASK_KILLABLE: vfork, execve); WAIT_INTERRUPTED once a kill is pending. */
 int  linux_wait_queue_sleep_killable(linux_wait_queue_t *queue);
 
-/* One queue for every I/O readiness change (pipes, sockets, eventfd, epoll); waiters re-check their condition. */
-int  linux_io_wait(uint64_t deadline_tick);
-void linux_io_notify(void);
-/* Counts linux_io_notify calls; EPOLLET reports a ready file again only after new I/O. */
-uint64_t linux_io_sequence(void);
+void linux_wait_queue_add(linux_wait_queue_t *queue, linux_wait_entry_t *entry);
+void linux_wait_queue_remove(linux_wait_queue_t *queue, linux_wait_entry_t *entry);
+/* Runs the entries interested in events: every non-exclusive one and the first exclusive one that wakes. */
+void linux_wait_queue_wake(linux_wait_queue_t *queue, int events);
+void linux_wait_queue_wake_all(linux_wait_queue_t *queue);
+/* For interrupt handlers and timer callbacks, which cannot take the kernel lock: the services thread wakes the queue. */
+void linux_wait_queue_wake_deferred(linux_wait_queue_t *queue, int events);
+/* Must run before memory holding a queue that may be on the deferred list is freed. */
+void linux_wait_queue_destroy(linux_wait_queue_t *queue);
+/* Services thread: wakes every queue an interrupt handler deferred. */
+void linux_wait_run_deferred(void);
+
+/* Linux poll_table: a poll operation registers every wait queue its readiness depends on. */
+typedef struct poll_table {
+    void (*register_queue)(struct poll_table *table, linux_wait_queue_t *queue);
+} poll_table_t;
+
+static inline void poll_wait(poll_table_t *table, linux_wait_queue_t *queue) {
+    if (table) table->register_queue(table, queue);
+}

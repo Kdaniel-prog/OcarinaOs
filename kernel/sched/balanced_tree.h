@@ -25,3 +25,5 @@ void balanced_tree_insert(balanced_tree_t *tree, balanced_tree_node_t *node);
 void balanced_tree_remove(balanced_tree_t *tree, balanced_tree_node_t *node);
 /* Smallest node or NULL, O(log n). */
 balanced_tree_node_t *balanced_tree_first(const balanced_tree_t *tree);
+/* The node ordered equal to key (neither less than the other) or NULL, O(log n). */
+balanced_tree_node_t *balanced_tree_find(const balanced_tree_t *tree, const balanced_tree_node_t *key);

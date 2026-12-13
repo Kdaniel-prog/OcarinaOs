@@ -3,9 +3,8 @@
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/core/kernel_services.h"
 #include "platform/system_timer.h"
+#include "cpu/spinlock.h"
 #include <stddef.h>
-
-static linux_wait_queue_t io_queue;
 
 int linux_sleep_until(uint64_t deadline) {
     linux_thread_t *self = linux_current_thread();
@@ -23,26 +22,58 @@ int linux_sleep(uint64_t deadline_tick) {
     return linux_sleep_until(deadline_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK);
 }
 
-/* Queues the calling thread's embedded entry (a thread sleeps on one queue at a time). */
-static linux_wait_entry_t *queue_current_thread(linux_wait_queue_t *queue) {
-    linux_wait_entry_t *entry = &linux_current_thread()->wait_entry;
-    entry->thread = sched_current();
-    entry->woken  = 0;
-    entry->next   = queue->head;
-    queue->head   = entry;
-    return entry;
+void linux_wait_queue_add(linux_wait_queue_t *queue, linux_wait_entry_t *entry) {
+    if (entry->exclusive) {
+        entry->next     = NULL;
+        entry->previous = queue->tail;
+        if (queue->tail) queue->tail->next = entry;
+        else queue->head = entry;
+        queue->tail = entry;
+        return;
+    }
+    entry->previous = NULL;
+    entry->next     = queue->head;
+    if (queue->head) queue->head->previous = entry;
+    else queue->tail = entry;
+    queue->head = entry;
 }
 
-static void dequeue_entry(linux_wait_queue_t *queue, linux_wait_entry_t *entry) {
-    linux_wait_entry_t **link = &queue->head;
-    while (*link && *link != entry) link = &(*link)->next;
-    if (*link) *link = entry->next;
+void linux_wait_queue_remove(linux_wait_queue_t *queue, linux_wait_entry_t *entry) {
+    if (entry->previous) entry->previous->next = entry->next;
+    else queue->head = entry->next;
+    if (entry->next) entry->next->previous = entry->previous;
+    else queue->tail = entry->previous;
+    entry->next = entry->previous = NULL;
+}
+
+static int thread_wake(linux_wait_entry_t *entry) {
+    entry->woken = 1;
+    sched_wake(entry->thread);
+    return 1;
+}
+
+void linux_wait_queue_wake(linux_wait_queue_t *queue, int events) {
+    for (linux_wait_entry_t *entry = queue->head, *next; entry; entry = next) {
+        next = entry->next;
+        int woke = entry->wake ? entry->wake(entry, events) : thread_wake(entry);
+        if (woke && entry->exclusive) return;
+    }
+}
+
+void linux_wait_queue_wake_all(linux_wait_queue_t *queue) { linux_wait_queue_wake(queue, LINUX_WAKE_ALL); }
+
+/* Queues the calling thread's embedded entry (a thread sleeps on one such queue at a time). */
+static linux_wait_entry_t *queue_current_thread(linux_wait_queue_t *queue) {
+    linux_wait_entry_t *entry = &linux_current_thread()->wait_entry;
+    *entry = (linux_wait_entry_t){ .thread = sched_current() };
+    linux_wait_queue_add(queue, entry);
+    return entry;
 }
 
 int linux_wait_queue_sleep(linux_wait_queue_t *queue, uint64_t deadline_tick) {
     linux_wait_entry_t *entry = queue_current_thread(queue);
     int result = linux_sleep(deadline_tick);
-    dequeue_entry(queue, entry);
+    linux_wait_queue_remove(queue, entry);
     return entry->woken ? WAIT_WOKEN : result;
 }
 
@@ -52,24 +83,48 @@ int linux_wait_queue_sleep_killable(linux_wait_queue_t *queue) {
     self->sleeping = 1;
     if (!signal_fatal_pending(self)) sched_block_current(0);
     self->sleeping = 0;
-    dequeue_entry(queue, entry);
+    linux_wait_queue_remove(queue, entry);
     return signal_fatal_pending(self) ? WAIT_INTERRUPTED : WAIT_WOKEN;
 }
 
-void linux_wait_queue_wake_all(linux_wait_queue_t *queue) {
-    for (linux_wait_entry_t *entry = queue->head; entry; entry = entry->next) {
-        entry->woken = 1;
-        sched_wake(entry->thread);
-    }
+static linux_wait_queue_t *deferred_first;
+static spinlock_t          deferred_lock = SPINLOCK_INITIALIZER;
+
+static void deferred_unlink(linux_wait_queue_t *queue) {
+    if (queue->deferred_previous) queue->deferred_previous->deferred_next = queue->deferred_next;
+    else deferred_first = queue->deferred_next;
+    if (queue->deferred_next) queue->deferred_next->deferred_previous = queue->deferred_previous;
+    queue->deferred_next = queue->deferred_previous = NULL;
 }
 
-int linux_io_wait(uint64_t deadline_tick) { return linux_wait_queue_sleep(&io_queue, deadline_tick); }
-static uint64_t io_sequence;
+void linux_wait_queue_wake_deferred(linux_wait_queue_t *queue, int events) {
+    uint64_t flags = spinlock_acquire_save(&deferred_lock);
+    if (!queue->deferred_events) {
+        queue->deferred_previous = NULL;
+        queue->deferred_next     = deferred_first;
+        if (deferred_first) deferred_first->deferred_previous = queue;
+        deferred_first = queue;
+    }
+    queue->deferred_events |= events;
+    spinlock_release_restore(&deferred_lock, flags);
+    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
+}
 
-uint64_t linux_io_sequence(void) { return io_sequence; }
+void linux_wait_queue_destroy(linux_wait_queue_t *queue) {
+    uint64_t flags = spinlock_acquire_save(&deferred_lock);
+    if (queue->deferred_events) deferred_unlink(queue);
+    queue->deferred_events = 0;
+    spinlock_release_restore(&deferred_lock, flags);
+}
 
-void linux_io_notify(void) {
-    io_sequence++;
-    linux_wait_queue_wake_all(&io_queue);
-    kernel_services_request(KERNEL_SERVICE_WAYLAND);   // the in-kernel Wayland server reads Unix sockets
+void linux_wait_run_deferred(void) {
+    for (;;) {
+        uint64_t flags = spinlock_acquire_save(&deferred_lock);
+        linux_wait_queue_t *queue = deferred_first;
+        int events = queue ? queue->deferred_events : 0;
+        if (queue) { deferred_unlink(queue); queue->deferred_events = 0; }
+        spinlock_release_restore(&deferred_lock, flags);
+        if (!queue) return;
+        linux_wait_queue_wake(queue, events);
+    }
 }

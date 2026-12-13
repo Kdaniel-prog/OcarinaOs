@@ -17,8 +17,8 @@ static vnode_ops_t signalled_fence_operations;
 static vnode_t signalled_fence = { .type = VFS_TYPE_CHR, .ops = &signalled_fence_operations };
 
 /* Submissions finish before their ioctl returns, so the out-fence handed to userspace is always signalled. */
-static int signalled_fence_poll(vnode_t *vnode, int events) {
-    (void)vnode;
+static int signalled_fence_poll(vnode_t *vnode, int events, struct poll_table *table) {
+    (void)vnode; (void)table;
     return events & POLLIN;
 }
 
