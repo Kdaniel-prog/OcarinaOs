@@ -2,12 +2,10 @@
 #include "network_driver.h"
 #include "network_interface.h"
 #include "platform/serial.h"
-#include "mm/pmm.h"
 #include "mm/vmm.h"
 #include <stddef.h>
 
 #define PAGE_SIZE       4096
-#define FOUR_GIGABYTES  0x100000000ull
 
 void network_drivers_probe_all(void) {
     virtio_net_probe();
@@ -36,14 +34,8 @@ volatile uint8_t *network_map_registers(const pci_device_t *device) {
     return NULL;
 }
 
-int network_dma_allocate(uint64_t size, network_dma_limit_t limit, dma_buffer_t *buffer) {
-    uint64_t page_count = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-    if (!dma_allocate(page_count, buffer)) return 0;
-    if (limit == NETWORK_DMA_BELOW_4_GIGABYTES && buffer->physical_address + page_count * PAGE_SIZE > FOUR_GIGABYTES) {
-        pmm_free_contiguous((void *)buffer->physical_address, page_count);
-        return 0;
-    }
-    return 1;
+int network_dma_allocate(uint64_t size, uint64_t address_limit, dma_buffer_t *buffer) {
+    return dma_allocate((size + PAGE_SIZE - 1) / PAGE_SIZE, address_limit, buffer);
 }
 
 void network_dma_free(dma_buffer_t *buffer, uint64_t size) {

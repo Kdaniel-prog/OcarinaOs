@@ -210,7 +210,7 @@ usb_device_t *usb_device_attach(xhci_controller_t *controller, usb_device_t *par
     device->port = port;
     location_compute(device, speed);
 
-    device->control_buffer = xhci_dma_allocate(1, &device->control_buffer_physical);
+    device->control_buffer = xhci_dma_allocate(controller, 1, &device->control_buffer_physical);
     if (device->control_buffer)
         device->slot_id = xhci_device_create(controller, &device->location, default_packet_size(speed));
     if (!device->slot_id || control_packet_size_discover(device) != 0

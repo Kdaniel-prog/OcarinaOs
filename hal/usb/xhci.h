@@ -63,5 +63,5 @@ void xhci_sleep_ticks(uint64_t ticks);
 /* USB thread: sleeps until an xHCI interrupt arrives or some waiter processed events. */
 void xhci_wait_for_work(void);
 
-/* Zeroed, physically contiguous DMA pages for rings and transfer buffers. */
-void *xhci_dma_allocate(uint64_t page_count, uint64_t *physical_out);
+/* Zeroed, physically contiguous DMA pages for rings and transfer buffers, within the controller's DMA limit (AC64). */
+void *xhci_dma_allocate(const xhci_controller_t *controller, uint64_t page_count, uint64_t *physical_out);

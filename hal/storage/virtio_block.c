@@ -109,7 +109,7 @@ static int virtio_block_flush(block_device_t *device) {
 static int virtio_block_setup(const pci_device_t *pci_device, virtio_block_device_t *device, int64_t *features) {
     *features = virtio_transport_negotiate(&device->transport, VIRTIO_BLOCK_FEATURE_READ_ONLY | VIRTIO_BLOCK_FEATURE_FLUSH);
     if (*features < 0 || !virtio_transport_attach_interrupt(pci_device, &device->transport, virtio_block_interrupt, device)) return 0;
-    if (!dma_allocate(1, &device->request_page)) return 0;
+    if (!dma_allocate(1, DMA_LIMIT_64_BIT, &device->request_page)) return 0;
     if (virtio_transport_setup_queue(&device->transport, 0, VIRTQUEUE_ENTRIES, &device->queue)) return 1;
     dma_free(device->request_page.physical_address, 1);
     return 0;

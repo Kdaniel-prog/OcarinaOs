@@ -9,8 +9,6 @@
 #define PCI_VENDOR_INTEL     0x8086
 #define PCI_VENDOR_REALTEK   0x10EC
 
-typedef enum { NETWORK_DMA_ANY_ADDRESS, NETWORK_DMA_BELOW_4_GIGABYTES } network_dma_limit_t;
-
 static inline uint32_t mmio_read32(volatile uint8_t *base, uint32_t offset) { return *(volatile uint32_t *)(base + offset); }
 static inline uint16_t mmio_read16(volatile uint8_t *base, uint32_t offset) { return *(volatile uint16_t *)(base + offset); }
 static inline uint8_t  mmio_read8(volatile uint8_t *base, uint32_t offset)  { return *(volatile uint8_t *)(base + offset); }
@@ -24,7 +22,7 @@ void network_drivers_probe_all(void);
 void network_probe_devices(uint16_t vendor_id, const uint16_t *device_ids, int device_id_count, network_attach_function_t attach);
 
 volatile uint8_t *network_map_registers(const pci_device_t *device);
-int  network_dma_allocate(uint64_t size, network_dma_limit_t limit, dma_buffer_t *buffer);
+int  network_dma_allocate(uint64_t size, uint64_t address_limit, dma_buffer_t *buffer);
 void network_dma_free(dma_buffer_t *buffer, uint64_t size);
 int  network_wait_for_bits(volatile uint8_t *registers, uint32_t offset, uint32_t mask, uint32_t expected, uint32_t timeout_microseconds);
 uint16_t network_copy_frame(uint8_t *destination, const uint8_t *frame, uint16_t length);

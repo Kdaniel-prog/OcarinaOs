@@ -193,7 +193,7 @@ int e1000_start(e1000_device_t *device, const char *driver_name) {
     uint32_t transmit_buffers_size = E1000_TRANSMIT_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
     uint64_t memory_size = E1000_DESCRIPTOR_AREA_SIZE + receive_buffers_size + transmit_buffers_size;
     dma_buffer_t memory;
-    if (!network_dma_allocate(memory_size, NETWORK_DMA_ANY_ADDRESS, &memory)) {
+    if (!network_dma_allocate(memory_size, DMA_LIMIT_64_BIT, &memory)) {
         network_driver_report_failure(driver_name, "out of DMA memory");
         return 0;
     }

@@ -53,6 +53,7 @@ hardware_checks=(
     "(virtio-net): ARP reply from 10.0.2.2|virtio-net transmits and receives"
     "(rtl8139): ARP reply from 10.0.2.2|RTL8139 transmits and receives"
     "(e1000e): ARP reply from 10.0.2.2|e1000e transmits and receives"
+    "every buffer within its device's DMA limit|DMA: with 6 GiB of RAM every driver buffer fits its device's DMA limit (AHCI S64A, HDA 64OK, xHCI AC64, RTL8139)"
 )
 virgl_checks=(
     "[VGPU] virgl 3D enabled|virgl feature negotiated"
@@ -384,7 +385,7 @@ boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/b
 boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/uefi.expected" -- \
     -machine q35 -cpu "$PROTECTED_CPU" -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
 boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/hardware.expected" -- \
-    -machine q35 -smp 4 -m 1G -cdrom ocarina.iso \
+    -machine q35 -smp 4 -m 6G -cdrom ocarina.iso \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
     -drive file="$work_directory/nvme.img",if=none,id=nvme0,format=raw -device nvme,serial=ocarina0,drive=nvme0 \
     -drive file="$work_directory/sata.img",if=none,id=sata0,format=raw -device ide-hd,drive=sata0,bus=ide.0 \

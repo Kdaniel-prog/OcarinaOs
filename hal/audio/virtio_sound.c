@@ -290,7 +290,7 @@ static int virtio_sound_setup(virtio_sound_device_t *device) {
         !virtio_transport_setup_queue(&device->transport, VIRTIO_SOUND_RECEIVE_QUEUE, VIRTIO_SOUND_QUEUE_SIZE, &device->queues[SOUND_DIRECTION_CAPTURE]) ||
         device->queues[SOUND_DIRECTION_PLAYBACK].size < VIRTIO_SOUND_QUEUE_SIZE ||
         device->queues[SOUND_DIRECTION_CAPTURE].size < VIRTIO_SOUND_QUEUE_SIZE ||
-        !dma_allocate(1, &device->control_page) || !dma_allocate(1, &device->message_page))
+        !dma_allocate(1, DMA_LIMIT_64_BIT, &device->control_page) || !dma_allocate(1, DMA_LIMIT_64_BIT, &device->message_page))
         return 0;
     virtio_transport_set_driver_ok(&device->transport);
     return streams_discover(device);
@@ -325,6 +325,7 @@ void virtio_sound_initialize(void) {
     device->card.mixer_name = "virtio-snd";
     device->card.operations = &virtio_sound_operations;
     device->card.driver_data = device;
+    device->card.dma_limit = DMA_LIMIT_64_BIT;
     // Nodes created before a failure keep pointing at the card, so the device stays allocated either way.
     if (sound_card_register(&device->card) != 0) serial_puts("[virtio-snd] /dev/snd registration failed\n");
 }

@@ -21,6 +21,7 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/mm/heap.h"
+#include "../../kernel/mm/dma.h"
 #include "../../kernel/lib/random.h"
 #include "../../kernel/mm/kernel_stack.h"
 #include "stack_protector.h"
@@ -310,6 +311,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     if (linux_compatibility_initialize) linux_compatibility_initialize();
     else serial_puts("[linux] driver compatibility layer: no Linux drivers built in\n");
 
+    dma_self_test();
     vmm_check_kernel_mappings();
     serial_puts("[OcarinaOs] All subsystems ready.\n");
     stack_self_test_start();

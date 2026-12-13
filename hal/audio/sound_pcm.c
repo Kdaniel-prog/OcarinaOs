@@ -336,7 +336,7 @@ static int64_t pcm_hw_params(sound_pcm_t *pcm, uint64_t argument) {
     if (constraints_refine(pcm->card, choice) != 0) return -EINVAL;
     range_fix(buffer, buffer->maximum);
     if (constraints_refine(pcm->card, choice) != 0) return -EINVAL;
-    if (!pcm->buffer.virtual_address && !dma_allocate(PCM_BUFFER_PAGES, &pcm->buffer)) return -ENOMEM;
+    if (!pcm->buffer.virtual_address && !dma_allocate(PCM_BUFFER_PAGES, pcm->card->dma_limit, &pcm->buffer)) return -ENOMEM;
     sound_bytes_zero(pcm->buffer.virtual_address, SOUND_BUFFER_BYTES_MAXIMUM);
     pcm->access = choice->access_bits == (1u << SNDRV_PCM_ACCESS_MMAP_INTERLEAVED) ? SNDRV_PCM_ACCESS_MMAP_INTERLEAVED : SNDRV_PCM_ACCESS_RW_INTERLEAVED;
     pcm->rate = (uint32_t)rate->minimum;
@@ -636,8 +636,8 @@ static int pcm_open(vnode_t *vnode, struct open_file *file) {
     sound_pcm_t *pcm = vnode->private;
     if (pcm->open) return -EBUSY;
     if (!pcm->status_page.virtual_address) {
-        if (!dma_allocate(1, &pcm->status_page)) return -ENOMEM;
-        if (!dma_allocate(1, &pcm->control_page)) {
+        if (!dma_allocate(1, DMA_LIMIT_64_BIT, &pcm->status_page)) return -ENOMEM;
+        if (!dma_allocate(1, DMA_LIMIT_64_BIT, &pcm->control_page)) {
             dma_free(pcm->status_page.physical_address, 1);
             pcm->status_page.virtual_address = NULL;
             return -ENOMEM;

@@ -34,6 +34,7 @@
 #define HDA_STREAM_DESCRIPTOR_SIZE        0x20
 
 #define HDA_GLOBAL_CONTROL_RUNNING        (1u << 0)
+#define HDA_GLOBAL_CAPABILITIES_64_BIT    (1u << 0)    /* GCAP.64OK: 64-bit DMA addresses */
 #define HDA_INTERRUPT_GLOBAL_ENABLE       (1u << 31)
 #define HDA_INTERRUPT_CONTROLLER          (1u << 30)
 #define HDA_INPUT_STREAMS_SHIFT           8
@@ -258,7 +259,7 @@ static uint16_t hda_select_ring_size(uint32_t size_register) {
 }
 
 static int hda_setup_rings(void) {
-    if (!dma_allocate(1, &hda_ring_page)) return 0;
+    if (!dma_allocate(1, hda_card.dma_limit, &hda_ring_page)) return 0;
     hda_write8(HDA_CORB_CONTROL, 0);
     hda_write8(HDA_RIRB_CONTROL, 0);
     if (!POLL_UNTIL(!(hda_read8(HDA_CORB_CONTROL) & HDA_RING_DMA_RUN) && !(hda_read8(HDA_RIRB_CONTROL) & HDA_RING_DMA_RUN),
@@ -493,7 +494,7 @@ static int hda_stream_prepare(sound_card_t *card, int direction, const sound_str
     hda_stream_t *stream = hda_stream_for(direction);
     uint32_t periods = setup->buffer_bytes / setup->period_bytes;
     if (!stream->path || periods > SOUND_PERIODS_MAXIMUM) return -1;
-    if (!stream->descriptor_list.virtual_address && !dma_allocate(1, &stream->descriptor_list)) return -1;
+    if (!stream->descriptor_list.virtual_address && !dma_allocate(1, hda_card.dma_limit, &stream->descriptor_list)) return -1;
     if (!hda_stream_reset(stream)) return -1;
     hda_bdl_entry_t *entries = (hda_bdl_entry_t *)stream->descriptor_list.virtual_address;
     for (uint32_t entry = 0; entry < periods; entry++) {
@@ -625,7 +626,7 @@ static const hda_path_t *hda_first_path(int is_output) {
 /* Boot self-test: runs the stream on silence until LPIB advances (2 s at most, checked once per tick). */
 static void hda_stream_self_test(int direction) {
     dma_buffer_t buffer;
-    if (!dma_allocate(HDA_SELF_TEST_PERIODS, &buffer)) return;
+    if (!dma_allocate(HDA_SELF_TEST_PERIODS, hda_card.dma_limit, &buffer)) return;
     for (uint32_t byte = 0; byte < HDA_SELF_TEST_PERIODS * HDA_SELF_TEST_PERIOD_BYTES; byte++) ((uint8_t *)buffer.virtual_address)[byte] = 0;
     sound_stream_setup_t setup = { 48000, buffer.physical_address, HDA_SELF_TEST_PERIODS * HDA_SELF_TEST_PERIOD_BYTES,
                                    HDA_SELF_TEST_PERIOD_BYTES };
@@ -685,6 +686,7 @@ void hda_initialize(void) {
     if (!device || !pci_read_bar(device, 0, &bar) || bar.is_io_space) return;
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     hda_registers = (volatile uint8_t *)vmm_map_mmio(bar.address, bar.size);
+    hda_card.dma_limit = (hda_read16(HDA_GLOBAL_CAPABILITIES) & HDA_GLOBAL_CAPABILITIES_64_BIT) ? DMA_LIMIT_64_BIT : DMA_LIMIT_32_BIT;
     if (!hda_reset_controller() || !hda_setup_rings()) {
         serial_puts("[HDA] controller reset failed\n");
         if (hda_ring_page.virtual_address) dma_free(hda_ring_page.physical_address, 1);

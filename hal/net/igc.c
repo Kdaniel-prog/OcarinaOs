@@ -185,7 +185,7 @@ static int igc_reset(igc_device_t *device) {
 static int igc_setup_rings(igc_device_t *device) {
     uint32_t buffers_size = IGC_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
     dma_buffer_t memory;
-    if (!network_dma_allocate(IGC_MEMORY_SIZE, NETWORK_DMA_ANY_ADDRESS, &memory)) return 0;
+    if (!network_dma_allocate(IGC_MEMORY_SIZE, DMA_LIMIT_64_BIT, &memory)) return 0;
     device->memory = memory;
     uint32_t transmit_descriptors_offset = IGC_DESCRIPTOR_AREA_SIZE / 2;
     uint64_t transmit_buffers_physical = memory.physical_address + IGC_DESCRIPTOR_AREA_SIZE + buffers_size;

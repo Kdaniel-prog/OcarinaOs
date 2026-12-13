@@ -6,6 +6,7 @@
 #include "../mm/pmm.h"
 #include "../mm/heap.h"
 #include "../mm/vmm.h"
+#include "../mm/dma.h"
 #include "../lib/random.h"
 #include "../sched/sched.h"
 #include "../sched/process.h"
@@ -54,6 +55,11 @@ void *linux_compatibility_pages_allocate(unsigned long page_count) {
 
 void linux_compatibility_pages_free(void *address, unsigned long page_count) {
     pmm_free_contiguous((void *)virt_to_phys(address), page_count);
+}
+
+void *linux_compatibility_dma_pages_allocate(unsigned long page_count, unsigned long long address_limit) {
+    dma_buffer_t buffer;
+    return dma_allocate_tagged(page_count, address_limit, &buffer, MEMORY_TAG_LINUX_COMPATIBILITY) ? buffer.virtual_address : (void *)0;
 }
 
 unsigned long linux_compatibility_direct_map_offset(void) {

@@ -76,7 +76,8 @@ int block_command_wait(wait_queue_t *queue, int (*condition)(void *context), voi
 
 static int block_transfer_locked(block_device_t *device, block_transfer_function_t transfer, uint64_t first_sector,
                                  uint32_t sector_count, uint8_t *position, int is_write) {
-    if (!block_bounce_buffer.virtual_address && !dma_allocate(BLOCK_BOUNCE_PAGES, &block_bounce_buffer)) return -1;
+    /* One buffer serves every disk driver, and some controllers (AHCI without S64A) reach only 32 bits. */
+    if (!block_bounce_buffer.virtual_address && !dma_allocate(BLOCK_BOUNCE_PAGES, DMA_LIMIT_32_BIT, &block_bounce_buffer)) return -1;
     uint32_t chunk_limit = BLOCK_BOUNCE_BYTES / device->sector_size;
     if (device->maximum_sectors_per_transfer && device->maximum_sectors_per_transfer < chunk_limit)
         chunk_limit = device->maximum_sectors_per_transfer;
