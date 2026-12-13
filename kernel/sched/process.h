@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "../../kernel/mm/vmm.h"
-#include "balanced_tree.h"
+#include "../lib/balanced_tree.h"
 #include "timer.h"
 
 // ── Personality ───────────────────────────────────────────────────────────────

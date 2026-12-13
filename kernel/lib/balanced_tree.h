@@ -1,4 +1,4 @@
-/* kernel/sched/balanced_tree.h — intrusive AVL tree with an optional augmentation callback (see docs/scheduler.md). */
+/* kernel/lib/balanced_tree.h — intrusive AVL tree with an optional augmentation callback (see docs/scheduler.md). */
 #pragma once
 #include <stdint.h>
 #include <stddef.h>

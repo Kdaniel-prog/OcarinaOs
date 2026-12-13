@@ -49,7 +49,7 @@ Each CPU has its own run queue. The policy is EEVDF, as in Linux 6.6+:
   sleepers (interactive programs, input handlers, audio) get low latency this way.
 - `sched_yield` moves the caller's deadline forward by one slice.
 
-Each run queue keeps its ready threads in an AVL tree (`kernel/sched/balanced_tree.c`) ordered by virtual deadline.
+Each run queue keeps its ready threads in an AVL tree (`kernel/lib/balanced_tree.c`) ordered by virtual deadline.
 Every node also stores the smallest `vruntime` in its subtree, so the search for the earliest eligible deadline skips
 subtrees with no eligible thread.
 

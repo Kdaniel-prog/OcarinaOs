@@ -93,6 +93,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/lib/blake2s.c \
             kernel/lib/random.c \
             kernel/lib/memory.c \
+            kernel/lib/balanced_tree.c \
             kernel/mm/dma.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
@@ -100,7 +101,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/mm/user_memory.c \
             kernel/sched/sched.c \
             kernel/sched/process.c \
-            kernel/sched/balanced_tree.c \
             kernel/sched/timer.c \
             kernel/sched/kernel_lock.c \
             kernel/linux/elf_loader.c \

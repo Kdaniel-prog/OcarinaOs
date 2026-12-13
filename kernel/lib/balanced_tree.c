@@ -1,4 +1,4 @@
-/* kernel/sched/balanced_tree.c — recursive AVL insert and remove; the depth stays below 1.44 log2(n). */
+/* kernel/lib/balanced_tree.c — recursive AVL insert and remove; the depth stays below 1.44 log2(n). */
 #include "balanced_tree.h"
 
 static int32_t node_height(const balanced_tree_node_t *node) {
