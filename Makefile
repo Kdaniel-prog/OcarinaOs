@@ -475,8 +475,9 @@ run-uefi-3d: iso $(DISK_IMG)
 include $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
 
 # Smoke tests: clean build + BIOS boot + UEFI boot (see docs/testing.md).
+# One test run at a time per host: parallel worktrees would overload the CPUs and make QEMU timeouts flaky.
 test:
-	bash tools/test/smoke_test.sh
+	flock $(HOME)/.ocarina-test.lock bash tools/test/smoke_test.sh
 
 clean:
 	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO) \

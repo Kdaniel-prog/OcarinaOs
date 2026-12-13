@@ -31,6 +31,10 @@ Load the **`clean-code` skill** before writing or reviewing code, and run its fi
    See [docs/ui-design.md](docs/ui-design.md).
 10. **Credits:** every third-party component (code, fonts, icons, voices, binaries) gets a row in [CREDITS.md](CREDITS.md)
     with author, license and any required attribution. Keep it current.
+11. **Algorithms and small functions (owner, 2026-12-13):** always use the best known algorithm and data structure
+    (hash tables, trees, heaps instead of linear scans that can grow; `O(log n)`/`O(1)` where possible) and check it in
+    every review. A function takes at most 4 parameters; more means split it or pass a struct. Use the automated checks
+    (`make analyze`, UBSAN, fuzzers, leak test) and give small jobs to cheaper agent models. See the `clean-code` skill.
 
 ## Build & test (WSL2 Ubuntu, from Windows via `wsl.exe`)
 **`make test` must print `ALL TESTS PASSED` at the end of every task** ([docs/testing.md](docs/testing.md)).
