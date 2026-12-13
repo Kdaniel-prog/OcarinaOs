@@ -124,3 +124,81 @@ The counters are visible in three places:
 - **Double-free and bad-pointer detection:** `kfree` of a free slot, of a pointer that is not a slot start, or of a page without the slab magic prints
   `[HEAP] PANIC: …` with the address and halts. Without the debug option the same check prints `[HEAP] error: …` and
   ignores the call.
+
+## Planned: separation, process layout, reclaim and swap (owner, 2026-12-13)
+
+Design for the backlog tickets MEM-1..MEM-7 ([backlog.md](backlog.md#memory-ram-stack-heap-and-swap-owner-2026-12-13)).
+It follows Linux, so unmodified glibc, Wine and games behave the same. Rule: free RAM is used as cache, but idle
+cost stays low and the desktop never freezes under memory pressure.
+
+### What is kept apart
+
+| Boundary | Rule |
+|----------|------|
+| Kernel / user | Kernel in the upper half, user space `0`–`0x7FFFFFFFF000`. SMEP/SMAP, user access only through the copy helpers ([security.md](security.md)); KPTI with SEC-10 |
+| Process / process | Own page tables per process. Pages are shared only on purpose: copy-on-write after `fork`, file mappings, `/dev/shm`, memfd, GEM buffers |
+| Pageable / pinned | Kernel memory (heap, page tables, kernel stacks, DMA buffers) is never swapped. User anonymous pages can be swapped; clean file pages are dropped and read again; `mlock` pins user pages (limited by `RLIMIT_MEMLOCK`) |
+| Executable / writable | W^X everywhere: stacks and heap are NX; code is read-only |
+
+### Process address-space layout (Linux x86_64)
+
+From low to high addresses, every base randomized by ASLR (SEC-6):
+1. **Guard:** nothing below `mmap_min_addr` (64 KiB), so a NULL dereference faults.
+2. **Program:** text, rodata, data, bss of the ELF (or the PE image under Wine).
+3. **Heap (`brk`):** grows up from just after bss. glibc `malloc` serves small blocks from it; blocks ≥128 KiB come
+   from `mmap` and go back to the kernel on `free`. `RLIMIT_DATA` caps it.
+4. **mmap area:** grows top-down below the stack: shared libraries, large `malloc` blocks, file mappings,
+   **thread stacks** (glibc maps each with a guard page, 8 MiB default from `RLIMIT_STACK`).
+5. **Main stack:** at the top, grows down on fault up to `RLIMIT_STACK` (8 MiB default, `ulimit -s` changes it,
+   `unlimited` allowed). A **stack guard gap** of 256 pages (1 MiB, Linux `stack_guard_gap`) keeps other mappings
+   away from it, so a stack overflow is a SIGSEGV, not a silent write into a library. Today the limit is the fixed
+   `USER_STACK_SIZE` and there is no gap.
+6. **vDSO / vvar:** fast `clock_gettime` without a syscall.
+
+The kernel does not manage the user heap: it gives pages with `brk`/`mmap` and takes them back with `munmap`,
+`MADV_DONTNEED` (zero on next touch) and `MADV_FREE` (taken back lazily, only under pressure). Pages are allocated on
+first touch, never at `mmap` time.
+
+### How the system uses RAM
+
+- **Watermarks** per memory zone: *min*, *low*, *high* (Linux `vm.min_free_kbytes` scaling). Below *low* the
+  **reclaim thread** is woken (it sleeps on a wait queue, never polls) and works until *high*. Below *min* the
+  allocating thread reclaims itself; only interrupt handlers and the kernel may dip under *min*.
+- **Reclaim order:** clean page-cache pages → dirty file pages after writeback → anonymous pages to zram → anonymous
+  pages to disk swap. Two lists per type (active/inactive, Linux's split LRU; MGLRU later), so a single large file
+  read does not push the game out of RAM. `vm.swappiness` (default 60) balances file against anonymous pages.
+- **Overcommit:** Linux heuristic mode (`vm.overcommit_memory=0`), with commit accounting in `/proc/meminfo`
+  (`Committed_AS`, `CommitLimit`) so modes 1 and 2 work too.
+- **OOM killer:** when reclaim fails, kill the process with the highest `oom_score` (RSS + swap + page tables, scaled
+  by `oom_score_adj`). The compositor, the session and system services run with `oom_score_adj=-1000`. The user gets
+  a notification naming the app that was closed.
+- **Pressure information:** `/proc/pressure/memory` (PSI) wakes a userspace low-memory service before the OOM killer
+  is needed (like systemd-oomd). Apps can register PSI triggers.
+- **Limits per app and per user:** cgroup v2 memory controller (`memory.max`, `memory.high`, `memory.swap.max`), used by
+  the Business edition (ENT) and by the game layer to keep background apps small while a game runs.
+- **Huge pages:** transparent huge pages in `madvise` mode, so games and Wine get 2 MiB pages (fewer TLB misses)
+  without extra RAM for everyone else.
+
+### Virtual memory: swap per drive
+
+Swap uses the Linux on-disk format (`SWAPSPACE2` header, `mkswap`, `swapon`/`swapoff` syscalls, `/proc/swaps`), so a
+Linux swap partition of a dual-boot system is recognized.
+
+- **zram first:** a compressed swap device in RAM (lz4; zstd selectable), on by default, size 50% of RAM, priority 100.
+  It costs nothing until pages are swapped, and on a low-RAM machine it roughly doubles what fits.
+- **Disk swap:** swap **partitions** and swap **files** on ext4 (files need a fixed block map; not on FAT, exFAT or
+  NTFS). Each swap area has a **priority**: higher is used first, equal priorities are striped round-robin, which is
+  how several fast drives share the load.
+- **Per-drive setting** (Windows "Virtual memory" dialog, see [ui-design.md](ui-design.md)): each internal drive gets
+  *No swap* / *System managed* / *Custom size* (initial and maximum in MiB) and a priority. The default is
+  *System managed* on the system drive and *No swap* elsewhere. Removable USB drives cannot hold swap. Changing it needs
+  administrator rights (ENT roles).
+- **System managed** = a userspace service creates a swap file (start: min(RAM, 4 GiB)), adds another file when
+  `Committed_AS` nears `CommitLimit` or PSI reports swap pressure, and removes the extra files once they are empty. It is
+  woken by PSI triggers, never by a timer.
+- **Encrypted:** swap holds secrets (keys, passwords in process memory), so each swap area is encrypted with a random
+  key made at boot (dm-crypt style, XTS-AES). Hibernation (later, PWR) will need a persistent key and swap ≥ RAM.
+- **Kernel side:** a swapped page's PTE holds (swap area, slot) in its non-present bits; a **swap cache** (hash of
+  area+slot → page) lets shared pages be swapped once and read once; slots are allocated in **clusters** of 256 per
+  CPU from a per-area free-cluster list (O(1), sequential writes); neighbouring slots are read ahead on a fault;
+  freed slots on SSDs are discarded (TRIM) in batches.
