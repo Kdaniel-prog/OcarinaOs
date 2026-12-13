@@ -329,6 +329,9 @@ struct sysinfo {
 #define MREMAP_MAYMOVE 1
 #define MREMAP_FIXED   2
 #define MADV_DONTNEED  4
+#define MS_ASYNC       1
+#define MS_INVALIDATE  2
+#define MS_SYNC        4
 
 /* ── terminal ioctls (asm-generic/ioctls.h, termbits.h) ── */
 #define TCGETS     0x5401

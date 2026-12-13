@@ -9,6 +9,7 @@
 #define VMM_PRESENT   (1ULL << 0)
 #define VMM_WRITABLE  (1ULL << 1)
 #define VMM_USER      (1ULL << 2)
+#define VMM_DIRTY     (1ULL << 6)    /* set by the CPU on a write through the PTE */
 #define VMM_NX        (1ULL << 63)
 #define VMM_ADDRESS_MASK 0x000FFFFFFFFFF000ULL   /* physical address bits of a PTE */
 

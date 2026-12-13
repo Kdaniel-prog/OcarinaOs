@@ -2540,7 +2540,7 @@ static vnode_ops_t ext2_ops = {
     .release = ext2_release, .read = ext2_read, .write = ext2_write, .lookup = ext2_lookup,
     .readdir = ext2_readdir, .create = ext2_create, .unlink = ext2_unlink, .rename = ext2_rename,
     .symlink = ext2_symlink, .readlink = ext2_readlink, .truncate = ext2_truncate, .sync = ext2_sync,
-    .read_page = page_cache_read_page,
+    .page = page_cache_shared_page, .read_page = page_cache_read_page,
 };
 
 /* ── Mount ───────────────────────────────────────────────────────────── */

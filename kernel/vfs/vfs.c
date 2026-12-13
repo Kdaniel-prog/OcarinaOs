@@ -37,6 +37,7 @@ void vnode_release(vnode_t *vnode) {
     if (!vnode || __atomic_sub_fetch(&vnode->reference_count, 1, __ATOMIC_ACQ_REL)) return;
     if (!vnode->ops || !vnode->ops->release || (vnode->flags & VNODE_FLAG_RELEASE_PENDING)) return;
     vnode->flags |= VNODE_FLAG_RELEASE_PENDING;
+    if (vnode->ops->page == page_cache_shared_page) page_cache_write_back(vnode);
     vnode->ops->release(vnode);
 }
 
@@ -222,14 +223,16 @@ uint32_t vfs_device_number(const vnode_t *vn) {
 int64_t vfs_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
     if (vn->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
     if (!vn->ops || !vn->ops->read) return VFS_ERROR_BAD_FILE;
-    return vn->ops->read(vn, buffer, offset, length);
+    int64_t done = vn->ops->read(vn, buffer, offset, length);
+    if (done > 0 && vn->ops->page == page_cache_shared_page) page_cache_read_shared(vn, offset, buffer, (uint64_t)done);
+    return done;
 }
 
 int64_t vfs_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
     if (vnode->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
     if (!vnode->ops || !vnode->ops->write) return VFS_ERROR_BAD_FILE;
     int64_t written = vnode->ops->write(vnode, buffer, offset, length);
-    if (written > 0 && vnode->ops->read_page == page_cache_read_page) page_cache_invalidate(vnode, offset, (uint64_t)written);
+    if (written > 0 && vnode->ops->read_page == page_cache_read_page) page_cache_write_through(vnode, offset, buffer, (uint64_t)written);
     return written;
 }
 
@@ -361,12 +364,14 @@ int vfs_truncate(vnode_t *vnode, uint64_t size) {
 }
 
 int vfs_sync(vnode_t *vn) {
-    if (!vn->ops || !vn->ops->sync) return 0;
-    return vn->ops->sync(vn);
+    if (!vn->ops) return 0;
+    int result = vn->ops->page == page_cache_shared_page ? page_cache_write_back(vn) : 0;
+    int sync_result = vn->ops->sync ? vn->ops->sync(vn) : 0;
+    return result < 0 ? result : sync_result;
 }
 
 int vfs_sync_all(void) {
-    int result = 0;
+    int result = page_cache_write_back(NULL);
     for (int index = 0; index < mount_count; index++) {
         int mount_result = vfs_sync(mount_table[index].root->vnode);
         if (mount_result < 0) result = mount_result;

@@ -159,6 +159,17 @@ static int64_t sys_madvise(uint64_t address, uint64_t length, uint64_t advice) {
     return result < 0 ? result : 0;
 }
 
+/* Linux msync(2): MS_ASYNC only records the dirty pages (they go to disk with the next fsync or sync). */
+static int64_t sys_msync(uint64_t address, uint64_t length, uint64_t flags) {
+    if ((address & PAGE_MASK) || (flags & ~(uint64_t)(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) ||
+        ((flags & MS_ASYNC) && (flags & MS_SYNC)))
+        return -EINVAL;
+    uint64_t end = page_up(address + length);
+    if (end < address) return -ENOMEM;
+    if (end == address) return 0;
+    return address_space_sync(linux_current_process()->address_space, address, end, (flags & MS_SYNC) != 0);
+}
+
 static int64_t sys_accept_memory_hint(void) { return 0; }
 
 void linux_register_memory_syscalls(syscall_fn_t *table) {
@@ -167,7 +178,7 @@ void linux_register_memory_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 11,  sys_munmap);
     SYSCALL(table, 12,  sys_brk);
     SYSCALL(table, 25,  sys_mremap);
-    SYSCALL(table, 26,  sys_accept_memory_hint);   /* msync */
+    SYSCALL(table, 26,  sys_msync);
     SYSCALL(table, 28,  sys_madvise);
     SYSCALL(table, 149, sys_accept_memory_hint);   /* mlock */
     SYSCALL(table, 150, sys_accept_memory_hint);   /* munlock */

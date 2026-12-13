@@ -960,7 +960,7 @@ static int fat_sync(vnode_t *vn) {
 static vnode_ops_t fat_ops = {
     .release = fat_release, .read = fat_read, .write = fat_write, .lookup = fat_lookup,
     .readdir = fat_readdir, .create = fat_create, .unlink = fat_unlink, .rename = fat_rename, .truncate = fat_truncate,
-    .sync = fat_sync, .read_page = page_cache_read_page,
+    .sync = fat_sync, .page = page_cache_shared_page, .read_page = page_cache_read_page,
 };
 
 /* ── Mount ───────────────────────────────────────────────────────────── */

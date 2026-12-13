@@ -1394,7 +1394,7 @@ static int exfat_sync(vnode_t *vn) {
 static vnode_ops_t exfat_ops = {
     .release = exfat_release, .read = exfat_read, .write = exfat_write, .lookup = exfat_lookup,
     .readdir = exfat_readdir, .create = exfat_create, .unlink = exfat_unlink, .rename = exfat_rename,
-    .truncate = exfat_truncate, .sync = exfat_sync, .read_page = page_cache_read_page,
+    .truncate = exfat_truncate, .sync = exfat_sync, .page = page_cache_shared_page, .read_page = page_cache_read_page,
 };
 
 /* ── Mount ───────────────────────────────────────────────────────────── */

@@ -10,20 +10,34 @@
 #define RECLAIM_BATCH          32
 #define LOW_WATERMARK_DIVISOR  64        /* keep 1/64 of RAM free for allocators that cannot reclaim */
 #define LOW_WATERMARK_MINIMUM  256
+#define WRITE_BACK_BATCH       16
 
 typedef struct cached_page {
     vnode_t            *vnode;
     uint64_t            page_index;
     uint64_t            physical;       /* the cache holds one reference */
+    uint8_t             shared;         /* handed to a MAP_SHARED mapping: newer than the disk until written back */
+    uint8_t             dirty;          /* a mapping wrote it (PTE dirty bit seen); on the dirty list */
     struct cached_page *hash_next;
     struct cached_page *newer;          /* LRU list */
     struct cached_page *older;
+    struct cached_page *dirty_next;
+    struct cached_page *dirty_previous;
 } cached_page_t;
+
+typedef struct dirty_page {
+    vnode_t  *vnode;                    /* referenced */
+    uint64_t  page_index;
+    uint64_t  physical;                 /* referenced */
+} dirty_page_t;
 
 static slab_cache_t   entry_cache = SLAB_CACHE(cached_page_t);
 static cached_page_t *buckets[HASH_BUCKETS];
 static cached_page_t *newest, *oldest;
+static cached_page_t *dirty_list;
 static uint64_t       cached_count;
+static uint64_t       shared_count;
+static uint64_t       dirty_count;
 static spinlock_t     cache_lock = SPINLOCK_INITIALIZER;
 
 static cached_page_t **bucket_of(const vnode_t *vnode, uint64_t page_index) {
@@ -60,12 +74,31 @@ static void entry_insert(cached_page_t *entry) {
     cached_count++;
 }
 
+static void dirty_link(cached_page_t *entry) {
+    entry->dirty = 1;
+    entry->dirty_previous = NULL;
+    entry->dirty_next = dirty_list;
+    if (dirty_list) dirty_list->dirty_previous = entry;
+    dirty_list = entry;
+    dirty_count++;
+}
+
+static void dirty_unlink(cached_page_t *entry) {
+    if (entry->dirty_previous) entry->dirty_previous->dirty_next = entry->dirty_next;
+    else dirty_list = entry->dirty_next;
+    if (entry->dirty_next) entry->dirty_next->dirty_previous = entry->dirty_previous;
+    entry->dirty = 0;
+    dirty_count--;
+}
+
 static void entry_remove(cached_page_t *entry) {
     cached_page_t **link = bucket_of(entry->vnode, entry->page_index);
     while (*link != entry) link = &(*link)->hash_next;
     *link = entry->hash_next;
     lru_unlink(entry);
     cached_count--;
+    if (entry->shared) shared_count--;
+    if (entry->dirty) dirty_unlink(entry);
 }
 
 static void entry_free(cached_page_t *entry) {
@@ -73,14 +106,21 @@ static void entry_free(cached_page_t *entry) {
     kfree(entry);
 }
 
+static void entry_mark_shared(cached_page_t *entry, int shared) {
+    if (!shared || entry->shared) return;
+    entry->shared = 1;
+    shared_count++;
+}
+
 /* Lookups touch the entry (LRU); the disk read runs without the lock, so a second reader may race and lose. */
-uint64_t page_cache_read_page(vnode_t *vnode, uint64_t page_index) {
+static uint64_t cached_page(vnode_t *vnode, uint64_t page_index, int shared) {
     uint64_t flags = spinlock_acquire_save(&cache_lock);
     cached_page_t *entry = lookup(vnode, page_index);
     if (entry) {
         pmm_page_reference(entry->physical);
         lru_unlink(entry);
         lru_push_newest(entry);
+        entry_mark_shared(entry, shared);
         uint64_t physical = entry->physical;
         spinlock_release_restore(&cache_lock, flags);
         return physical;
@@ -109,11 +149,92 @@ uint64_t page_cache_read_page(vnode_t *vnode, uint64_t page_index) {
         entry = created;
         entry_insert(entry);
     }
+    entry_mark_shared(entry, shared);
     pmm_page_reference(entry->physical);
     uint64_t physical = entry->physical;
     spinlock_release_restore(&cache_lock, flags);
     if (loser) entry_free(loser);
     return physical;
+}
+
+uint64_t page_cache_read_page(vnode_t *vnode, uint64_t page_index)   { return cached_page(vnode, page_index, 0); }
+uint64_t page_cache_shared_page(vnode_t *vnode, uint64_t page_index) { return cached_page(vnode, page_index, 1); }
+
+/* Copies between buffer and the cached pages of a range, outside the lock; shared_only skips pages no mapping changed. */
+static void cached_range_visit(vnode_t *vnode, uint64_t offset, uint8_t *buffer, uint64_t length, int shared_only,
+                               int to_cache) {
+    for (uint64_t done = 0; done < length; ) {
+        uint64_t position = offset + done, in_page = position % PAGE_SIZE;
+        uint64_t chunk = PAGE_SIZE - in_page < length - done ? PAGE_SIZE - in_page : length - done;
+        uint64_t flags = spinlock_acquire_save(&cache_lock);
+        cached_page_t *entry = lookup(vnode, position / PAGE_SIZE);
+        uint64_t physical = entry && (entry->shared || !shared_only) ? entry->physical : 0;
+        if (physical) pmm_page_reference(physical);
+        spinlock_release_restore(&cache_lock, flags);
+        if (physical) {
+            uint8_t *page = (uint8_t *)phys_to_virt(physical) + in_page;
+            for (uint64_t index = 0; index < chunk; index++) {
+                if (to_cache) page[index] = buffer[done + index];
+                else buffer[done + index] = page[index];
+            }
+            pmm_free((void *)(uintptr_t)physical);
+        }
+        done += chunk;
+    }
+}
+
+void page_cache_write_through(vnode_t *vnode, uint64_t offset, const void *buffer, uint64_t length) {
+    if (__atomic_load_n(&cached_count, __ATOMIC_RELAXED)) cached_range_visit(vnode, offset, (uint8_t *)buffer, length, 0, 1);
+}
+
+void page_cache_read_shared(vnode_t *vnode, uint64_t offset, void *buffer, uint64_t length) {
+    if (__atomic_load_n(&shared_count, __ATOMIC_RELAXED)) cached_range_visit(vnode, offset, buffer, length, 1, 0);
+}
+
+void page_cache_mark_dirty(vnode_t *vnode, uint64_t page_index) {
+    uint64_t flags = spinlock_acquire_save(&cache_lock);
+    cached_page_t *entry = lookup(vnode, page_index);
+    if (entry && !entry->dirty) dirty_link(entry);
+    spinlock_release_restore(&cache_lock, flags);
+}
+
+/* Moves up to WRITE_BACK_BATCH dirty pages of vnode (of any vnode when NULL) off the dirty list. */
+static uint64_t dirty_pages_take(vnode_t *vnode, dirty_page_t *pages) {
+    uint64_t taken = 0;
+    uint64_t flags = spinlock_acquire_save(&cache_lock);
+    for (cached_page_t *entry = dirty_list, *next; entry && taken < WRITE_BACK_BATCH; entry = next) {
+        next = entry->dirty_next;
+        if (vnode && entry->vnode != vnode) continue;
+        dirty_unlink(entry);
+        vnode_retain(entry->vnode);
+        pmm_page_reference(entry->physical);
+        pages[taken++] = (dirty_page_t){ entry->vnode, entry->page_index, entry->physical };
+    }
+    spinlock_release_restore(&cache_lock, flags);
+    return taken;
+}
+
+/* Writes one page, never past the end of the file; like Linux, a failed page is reported once and not retried. */
+static int dirty_page_write(const dirty_page_t *page) {
+    uint64_t position = page->page_index * PAGE_SIZE, size = page->vnode->size;
+    int64_t result = 0;
+    if (position < size)
+        result = page->vnode->ops->write(page->vnode, phys_to_virt(page->physical), position,
+                                         size - position < PAGE_SIZE ? size - position : PAGE_SIZE);
+    pmm_free((void *)(uintptr_t)page->physical);
+    vnode_release(page->vnode);
+    return result < 0 ? (int)result : 0;
+}
+
+int page_cache_write_back(vnode_t *vnode) {
+    dirty_page_t pages[WRITE_BACK_BATCH];
+    int result = 0;
+    for (uint64_t taken; __atomic_load_n(&dirty_count, __ATOMIC_RELAXED) && (taken = dirty_pages_take(vnode, pages)); )
+        for (uint64_t index = 0; index < taken; index++) {
+            int page_result = dirty_page_write(&pages[index]);
+            if (page_result < 0) result = page_result;
+        }
+    return result;
 }
 
 void page_cache_invalidate(vnode_t *vnode, uint64_t offset, uint64_t length) {
@@ -130,14 +251,14 @@ void page_cache_invalidate(vnode_t *vnode, uint64_t offset, uint64_t length) {
     }
 }
 
-/* One pass from the oldest entry; pages a mapping still references (count > 1) stay. */
+/* One pass from the oldest entry; pages a mapping still references (count > 1) or not written back yet stay. */
 uint64_t page_cache_reclaim(uint64_t page_count) {
     cached_page_t *victims = NULL;
     uint64_t freed = 0;
     uint64_t flags = spinlock_acquire_save(&cache_lock);
     for (cached_page_t *entry = oldest, *newer; entry && freed < page_count; entry = newer) {
         newer = entry->newer;
-        if (pmm_page_references(entry->physical) > 1) continue;
+        if (entry->dirty || pmm_page_references(entry->physical) > 1) continue;
         entry_remove(entry);
         entry->hash_next = victims;
         victims = entry;
