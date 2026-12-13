@@ -160,6 +160,8 @@ void kmain(void) {
         { serial_puts("[PMM] FATAL: no memmap\n"); for (;;) __asm__("hlt"); }
     if (!limine_hhdm_request.response)
         { serial_puts("[VMM] FATAL: no HHDM\n");   for (;;) __asm__("hlt"); }
+    if (!LIMINE_BASE_REVISION_SUPPORTED)
+        { serial_puts("[BOOT] FATAL: the bootloader does not support Limine base revision 3\n"); for (;;) __asm__("hlt"); }
 
     pmm_init(limine_memmap_request.response, limine_hhdm_request.response->offset);
     vmm_init(limine_hhdm_request.response->offset);
@@ -302,6 +304,7 @@ void kmain(void) {
     if (linux_compatibility_initialize) linux_compatibility_initialize();
     else serial_puts("[linux] driver compatibility layer: no Linux drivers built in\n");
 
+    vmm_check_kernel_mappings();
     serial_puts("[OcarinaOs] All subsystems ready.\n");
     boot_splash_step(100, "Starting userspace...");
 

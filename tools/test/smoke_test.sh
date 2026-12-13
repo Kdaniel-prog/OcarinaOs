@@ -16,6 +16,7 @@ started_at=$SECONDS
 # Each boot lists "expected line|test name" pairs; the boot ends once all expected lines are in its log.
 bios_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization"
+    "OCARINA-WX-OK|kernel page tables: no lower half, no user bit, no writable+executable page"
     "Hello from Linux userspace!|Linux personality (ELF)"
     "Hello from Windows userspace!|Windows personality (PE)"
     "Hello from macOS userspace!|macOS personality (Mach-O)"
@@ -25,6 +26,7 @@ bios_checks=(
 )
 uefi_checks=(
     "[VGPU] VirtIO-GPU ready.|VirtIO-GPU driver"
+    "OCARINA-WX-OK|kernel page tables: W^X self-test (UEFI)"
     "[comp] listening on|compositor started (UEFI)"
     "[DRM] /dev/dri/card0 and /dev/dri/renderD128 registered|DRM device nodes"
     "[drm-test] page flip event received|KMS: dumb buffer scanout + page flip"

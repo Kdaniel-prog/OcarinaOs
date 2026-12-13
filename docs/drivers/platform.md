@@ -8,7 +8,8 @@ Scheduling on all CPUs, the kernel lock, tickless timers and the lock order are 
 ## Boot order (`kmain`)
 1. `idt_initialize()`: exception gates 0-31 and one stub per device vector 32-255. `cpu_initialize_current(0)`: GDT,
    TSS, IDT, GS base, EFER, CR4 and the syscall MSRs of the bootstrap CPU (the APs run the same function).
-2. `acpi_initialize()`: needs the HHDM (`vmm_init`). Boot stops if there is no MADT, because interrupts can't be routed.
+2. `acpi_initialize()`: needs `vmm_init`; the RSDP and every table are mapped with `vmm_map_firmware_memory`, because
+   Limine base revision 3 leaves ACPI memory out of the HHDM. Boot stops if there is no MADT, because interrupts can't be routed.
 3. `local_apic_initialize_bootstrap()`, `io_apic_initialize()`: the 8259 PIC is remapped to 0x20-0x2F and fully masked.
 4. `system_timer_initialize()`: the PIT calibrates the TSC, HPET and LAPIC timer, then is masked; the LAPIC timer
    runs one-shot (no periodic tick). `tlb_initialize()`, `sched_init()`.

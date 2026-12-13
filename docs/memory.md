@@ -7,7 +7,7 @@ Kernel memory lives in `kernel/mm/`. User address spaces (regions, page faults, 
 |------|------|
 | `pmm.c/h` | Physical page allocator: binary buddy system, page reference counts, per-tag page counters |
 | `heap.c/h` | Kernel heap: slab caches (`kmalloc`, `slab_allocate`, `kfree`), per-tag byte counters, debug red zones |
-| `vmm.c/h` | Page tables, HHDM helpers, MMIO window |
+| `vmm.c/h` | Page tables, HHDM helpers, MMIO window, firmware-table mappings, the W^X self-test ([security.md](security.md#kernel-page-tables-sec-3)) |
 | `dma.c/h` | Zeroed, physically contiguous DMA buffers on top of the PMM |
 | `memory_tag.h` | Subsystem tags used for accounting |
 | `memory_report.c/h` | `/proc/meminfo`, `/proc/memory_tags` and the `[MEM]` boot log |

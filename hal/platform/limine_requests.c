@@ -1,6 +1,10 @@
 #include <stddef.h>
 #include "limine_requests.h"
 
+/* Base revision 3: no lower-half identity map and an HHDM limited to RAM, modules and framebuffers (docs/security.md). */
+__attribute__((used, section(".limine_requests")))
+LIMINE_BASE_REVISION(3)
+
 __attribute__((used, section(".limine_requests")))
 struct limine_memmap_request limine_memmap_request = {
     .id = LIMINE_MEMMAP_REQUEST,

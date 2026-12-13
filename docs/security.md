@@ -70,6 +70,22 @@ User input must never make the kernel fault. The cases and what Linux does, whic
 a SIGSEGV raised while the SIGSEGV handler runs, or a handler address that is itself bad, ends the process instead of
 looping. The NT and Mach personalities return to user mode without this check yet (SEC-4).
 
+## Kernel page tables (SEC-3)
+- **Limine base revision 3** (`hal/platform/limine_requests.c`; `kmain` stops if the bootloader does not honour it):
+  no lower-half identity map, and the HHDM covers only usable RAM, bootloader-reclaimable memory, the kernel and
+  modules, and framebuffers. Firmware tables are mapped on demand with `vmm_map_firmware_memory` (read-only, NX); ACPI
+  uses it for the RSDP (a physical address in revision 3) and every table.
+- `vmm_init` copies only the higher half of Limine's PML4 into the kernel page map, sets NX on every higher-half PML4
+  entry except the kernel image's, and clears the user bit Limine puts on its higher-half tables. New higher-half
+  tables never get the user bit (`table_flags_for`), and every PTE address is masked with `VMM_ADDRESS_MASK`.
+- MMIO from `vmm_map_mmio` is NX and uncacheable (PCD + PWT select PAT entry 3, UC in Limine's PAT layout).
+- UEFI runtime services are called with physical pointers (no `SetVirtualAddressMap` yet), so `firmware_enter_setup`
+  switches to a throwaway page map with the kernel half plus a 2 MiB-page identity map of the first 4 GiB and every
+  memory-map region (`vmm_new_identity_pagemap`). BOOT-3 replaces this with a proper EFI page map.
+- **Self-test** `vmm_check_kernel_mappings` (end of `kmain`) walks the kernel page map: no lower-half entry, no user
+  bit and no writable + executable leaf anywhere in the kernel half. It prints `OCARINA-WX-OK` or one line per
+  violation. There are no documented exceptions today: Limine maps the kernel text R-X, rodata R and data RW-NX.
+
 ## CPU protection bits
 `cpu_enable_features` (`hal/cpu/cpu.c`) sets, on every CPU, whatever CPUID leaf 7 reports:
 - **SMEP** (CR4 bit 20): the kernel faults instead of executing a user page.
@@ -94,6 +110,7 @@ The bootstrap CPU prints what it enabled, for example `[CPU] SMEP SMAP UMIP on`,
   non-canonical TLS in `clone` and `arch_prctl`, `EINVAL` for `CLONE_NEWUSER`, `clone3` with `CLONE_NEWNS` and with a
   signal in `flags`, `EPERM` for `MAP_FIXED` at 0, `ENOMEM` for `MAP_FIXED` on the last canonical page, success at
   64 KiB, and that an ELF with a non-canonical entry point is rejected.
+- `OCARINA-WX-OK` (steps 2 and 3): the page-table self-test above.
 - Steps 3, 6, 9, 10, 11 and 12 boot with `-cpu qemu64,+smep,+smap,+umip`, so any kernel access to user memory outside
   the helpers halts with `[EXCEPTION]` and fails the step. Steps 2 and 4 keep the default CPU to cover the path without
   SMAP. Step 6 also greps `[CPU] SMEP SMAP UMIP on`.
