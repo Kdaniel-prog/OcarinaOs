@@ -16,9 +16,10 @@ for package in busybox-static dosfstools mtools; do
 done
 
 cp "$(find "$tools_root" -name busybox -type f | head -1)" "$disk_root/bin/busybox"
-for applet in sh ls cat echo ping; do ln -s busybox "$disk_root/bin/$applet"; done
+for applet in sh ls cat echo ping kill; do ln -s busybox "$disk_root/bin/$applet"; done
 gcc -static -O2 -pthread -o "$disk_root/bin/linux_abi_test" tools/test/linux_abi_test.c
 gcc -static -O2 -pthread -o "$disk_root/bin/linux_network_test" tools/test/linux_network_test.c
+gcc -static -O2 -o "$disk_root/bin/process_security_test" tools/test/process_security_test.c
 gcc -O2 -fPIE -pie -o "$disk_root/bin/aslr_probe" tools/test/aslr_probe.c   # dynamic: needs the ISO's glibc and ld.so
 printf 'OCARINA-EXT4-SYMLINK-OK\n' >"$disk_root/message.txt"
 ln -s message.txt "$disk_root/link-to-message"
@@ -33,6 +34,8 @@ cat "/mnt/sdb/Long File Name.txt"
 echo OCARINA-FAT-WRITE-OK >/mnt/sdb/written.txt
 cat /mnt/sdb/written.txt
 busybox sh -c 'echo OCARINA-BUSYBOX-OK; ls /'
+process_security_test
+kill -TERM 1
 EOF
 chmod +x "$disk_root/ocarina-autostart"
 /usr/sbin/mkfs.ext4 -q -F -d "$disk_root" "$directory/ext4.img" 64M >/dev/null

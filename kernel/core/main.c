@@ -49,13 +49,24 @@
 #include "audio/sound_card.h"
 #include "../../kernel/linux_compatibility/linux_compatibility.h"
 
-#define AUTOSTART_PATH "/mnt/sda/ocarina-autostart"   /* Linux program or script run at boot when present */
+#define INIT_DEFAULT_PATH   "/sbin/init"
+#define INIT_ARGUMENT       "init="
+#define INIT_PATH_MAXIMUM   128
 
-/* Starts a Linux program (Limine modules live in /boot, see below) with the default environment. */
-static void linux_start(const char *path) {
-    static const char *const environment[] = { "XDG_RUNTIME_DIR=/tmp", "HOME=/", "PATH=/usr/bin:/bin", (void*)0 };
-    const char *const arguments[] = { path, (void*)0 };
-    linux_spawn(path, arguments, environment);
+/* The value of init= on the kernel command line (like Linux), else /sbin/init. */
+static void init_path_from_command_line(char *path) {
+    struct limine_kernel_file_response *response = limine_kernel_file_request.response;
+    const char *command_line = response && response->kernel_file ? response->kernel_file->cmdline : NULL;
+    const char *source = INIT_DEFAULT_PATH;
+    for (const char *cursor = command_line; cursor && *cursor; cursor++) {
+        if (cursor != command_line && cursor[-1] != ' ') continue;
+        const char *key = INIT_ARGUMENT, *value = cursor;
+        while (*key && *value == *key) { key++; value++; }
+        if (!*key) { source = value; break; }
+    }
+    size_t length = 0;
+    while (source[length] && source[length] != ' ' && length + 1 < INIT_PATH_MAXIMUM) { path[length] = source[length]; length++; }
+    path[length] = '\0';
 }
 
 /* ── NT and Mach processes: image, stack and one thread ─────────────────── */
@@ -117,11 +128,35 @@ static struct limine_file *get_module(uint64_t idx) {
 }
 
 
-/* ── Post-splash launcher (called by boot_flow after the countdown) ─────── */
+/* ── Post-splash launcher (called by boot_flow after the countdown): init starts every Linux program ── */
 static void post_splash_launch(void) {
-    serial_puts("[OcarinaOs] Starting compositor.\n");
-    linux_start("/boot/compositor");
-    linux_start("/boot/setup");
+    char path[INIT_PATH_MAXIMUM];
+    init_path_from_command_line(path);
+    serial_puts("[OcarinaOs] Starting ");
+    serial_puts(path);
+    serial_puts("\n");
+    int result = linux_start_init(path);
+    if (result == 0) return;
+    serial_puts("[OcarinaOs] cannot start init: error ");
+    serial_put_decimal((uint64_t)-result);
+    serial_puts(": kernel panic\n");
+    for (;;) __asm__ volatile ("cli; hlt");
+}
+
+/* Module command line "/a/b/c": a read-only ramfs file at that absolute path, directories created on the way. */
+static void module_install_at_path(const char *path, const struct limine_file *module) {
+    vnode_t *directory = ramfs_root();
+    char component[VFS_NAME_MAX + 1];
+    while (directory && *path) {
+        while (*path == '/') path++;
+        size_t length = 0;
+        while (path[length] && path[length] != '/' && length < VFS_NAME_MAX) { component[length] = path[length]; length++; }
+        component[length] = '\0';
+        path += length;
+        if (!*path) { ramfs_create_bigfile(directory, component, module->address, (uint64_t)module->size); return; }
+        vnode_t *child = ramfs_child(directory, component);
+        directory = child ? child : ramfs_mkdir(directory, component);
+    }
 }
 
 
@@ -200,8 +235,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     vnode_t *sys_dir  = ramfs_mkdir(ramfs_root(), "sys");  sysfs_initialize(sys_dir);   /* before devfs: DRM adds its devices */
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);
-    vnode_t *run_dir  = ramfs_mkdir(ramfs_root(), "run");
-    if (run_dir) ramfs_mkdir(run_dir, "ocarina");
+    ramfs_mkdir(ramfs_root(), "run");   /* init creates /run/ocarina */
     boot_splash_step(52, "Device and proc filesystems...");
 
     /* ── Standard filesystem layout ─────────────────────────────── */
@@ -241,6 +275,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
             const char *cmd = lm->cmdline;
             int is_lib = (cmd[0]=='l' && cmd[1]=='i' && cmd[2]=='b' && cmd[3]==':');
             int is_ld  = (cmd[0]=='l' && cmd[1]=='d'  && cmd[2]==':');
+            if (cmd[0] == '/') { module_install_at_path(cmd, lm); continue; }
             if (!is_lib && !is_ld) {
                 if (boot_dir) ramfs_create_bigfile(boot_dir, cmd, lm->address, (uint64_t)lm->size);
                 continue;
@@ -283,14 +318,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     /* ── Launch userspace modules ───────────────────────────────────── */
     struct limine_file *m;
 
-    /* 0: hello (Linux ELF smoke-test) */
-    linux_start("/boot/hello");
-    /* A disk can carry a boot script (used by make test, see docs/filesystems.md). */
-    vnode_t *autostart;
-    if (vfs_lookup(AUTOSTART_PATH, &autostart) == 0) {
-        vnode_release(autostart);
-        linux_start(AUTOSTART_PATH);
-    }
+    /* Linux programs are services of init (docs/init.md); execve has no PE or Mach-O loader, so the kernel starts these. */
     /* 1: wintest.exe (Windows PE), twice: the boot test checks that handles never cross processes. */
     if ((m = get_module(1))) {
         foreign_process_start(&windows_personality, m);
@@ -298,11 +326,6 @@ void __attribute__((no_stack_protector)) kmain(void) {
     }
     /* 2: mactest (Mach-O) */
     if ((m = get_module(2))) foreign_process_start(&macos_personality, m);
-    /* drm_test: DRM/KMS + virgl smoke test (see docs/drivers/graphics.md) */
-    linux_start("/boot/drm_test");
-    /* alsa_test: /dev/snd mixer, PCM playback and timer smoke test (see docs/drivers/audio.md) */
-    linux_start("/boot/alsa_test");
-    /* 3, 4: compositor and setup start after the splash; 5: terminal is started on demand. */
     boot_flow_set_post_splash(post_splash_launch);
 
     /* ── Boot splash thread ─────────────────────────────────────────── */

@@ -115,8 +115,9 @@ The block nodes support `read`, `write` and the Linux ioctls `BLKGETSIZE64`, `BL
 `BLKFLSBUF` (flushes the device cache) and `BLKRRPART` (rescan; `EBUSY` while a partition of the disk is mounted).
 These are what `sgdisk`, `sfdisk`, `mkfs.*` and the installer (INST-1) need.
 
-If `/mnt/sda/ocarina-autostart` exists, `kmain` starts it as a Linux program after the built-in demos. It can be an
-ELF file or a `#!` script. `make test` steps 6, 9, 10 and 12 use this to run their test programs (see [testing.md](testing.md)).
+The test-only ISO (`make iso-test`) gives init an `autostart` service that runs `/mnt/sda/ocarina-autostart`, an ELF file
+or a `#!` script. `make test` steps 6, 9, 10, 12 and 13 use it to run their test programs (see [init.md](init.md) and
+[testing.md](testing.md)); the release ISO runs nothing from a disk.
 
 ## Durability and corrupt disks
 - **Flush:** every disk driver implements `block_device_t.flush` (ATA `FLUSH CACHE`, AHCI `FLUSH CACHE EXT`, NVMe

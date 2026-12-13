@@ -2,6 +2,9 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/vfs/devfs.h"
 #include "../../kernel/lib/random.h"
+#include "platform/firmware.h"
+#include "platform/acpi.h"
+#include "platform/serial.h"
 #include <stddef.h>
 
 extern volatile uint64_t tick_count;
@@ -16,6 +19,16 @@ extern volatile uint64_t tick_count;
 #define SHM_NAME_MAX      64
 #define RANDOM_CHUNK_BYTES 256
 #define MAXIMUM_TRANSFER_BYTES 0x7FFFF000ULL   /* Linux MAX_RW_COUNT */
+#define LINUX_REBOOT_MAGIC1        0xFEE1DEADU
+#define LINUX_REBOOT_MAGIC2        672274793U
+#define LINUX_REBOOT_MAGIC2A       85072278U
+#define LINUX_REBOOT_MAGIC2B       369367448U
+#define LINUX_REBOOT_MAGIC2C       537993216U
+#define LINUX_REBOOT_CMD_RESTART   0x01234567U
+#define LINUX_REBOOT_CMD_HALT      0xCDEF0123U
+#define LINUX_REBOOT_CMD_CAD_ON    0x89ABCDEFU
+#define LINUX_REBOOT_CMD_CAD_OFF   0x00000000U
+#define LINUX_REBOOT_CMD_POWER_OFF 0x4321FEDCU
 
 static const char *const system_name = "Linux";
 static const char *const node_name   = "ocarina";
@@ -93,6 +106,36 @@ static int64_t sys_prlimit64(int64_t pid, uint64_t resource, uint64_t new_limit,
 static int64_t sys_getrlimit(uint64_t resource, uint64_t limit) { return sys_prlimit64(0, resource, 0, limit); }
 static int64_t sys_setrlimit(uint64_t resource, uint64_t limit) { return sys_prlimit64(0, resource, limit, 0); }
 
+static int reboot_magic_valid(uint32_t magic, uint32_t second_magic) {
+    return magic == LINUX_REBOOT_MAGIC1 &&
+           (second_magic == LINUX_REBOOT_MAGIC2 || second_magic == LINUX_REBOOT_MAGIC2A ||
+            second_magic == LINUX_REBOOT_MAGIC2B || second_magic == LINUX_REBOOT_MAGIC2C);
+}
+
+/* Linux reboot(2): userspace syncs first (init does); Ctrl+Alt+Del is not routed anywhere, so CAD_ON/OFF only succeed. */
+static int64_t sys_reboot(uint64_t magic, uint64_t second_magic, uint64_t command) {
+    if (linux_current_process()->uid != 0) return -EPERM;   // CAP_SYS_BOOT
+    if (!reboot_magic_valid((uint32_t)magic, (uint32_t)second_magic)) return -EINVAL;
+    switch ((uint32_t)command) {
+    case LINUX_REBOOT_CMD_CAD_ON:
+    case LINUX_REBOOT_CMD_CAD_OFF:
+        return 0;
+    case LINUX_REBOOT_CMD_RESTART:
+        serial_puts("reboot: Restarting system\n");
+        acpi_reset();
+        return 0;
+    case LINUX_REBOOT_CMD_POWER_OFF:
+        serial_puts("reboot: Power down\n");
+        firmware_shutdown();
+        return 0;
+    case LINUX_REBOOT_CMD_HALT:
+        serial_puts("reboot: System halted\n");
+        for (;;) __asm__ volatile ("cli; hlt");
+    default:
+        return -EINVAL;
+    }
+}
+
 /* OcarinaOs extension 400: shm_create(name, size) creates /dev/shm/<name> and returns an open descriptor. */
 static int64_t sys_shm_create(uint64_t name_address, uint64_t size) {
     if (!size) return -EINVAL;
@@ -116,6 +159,7 @@ void linux_register_system_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 97,  sys_getrlimit);
     SYSCALL(table, 99,  sys_sysinfo);
     SYSCALL(table, 160, sys_setrlimit);
+    SYSCALL(table, 169, sys_reboot);
     SYSCALL(table, 302, sys_prlimit64);
     SYSCALL(table, 318, sys_getrandom);
     SYSCALL(table, 400, sys_shm_create);

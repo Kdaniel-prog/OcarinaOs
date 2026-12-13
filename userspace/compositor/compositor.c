@@ -351,6 +351,7 @@ void compositor_main(void) {
     addr.sun_family = AF_UNIX;
     str_copy(addr.sun_path, SOCK_PATH);
 
+    sys_unlink(SOCK_PATH);   /* a socket left by a previous instance that init restarted */
     if (sys_bind(g_server_fd, &addr, sizeof(addr)) < 0) {
         serial_log("[comp] bind() failed\n"); sys_exit(1);
     }

@@ -1,0 +1,2 @@
+command=/boot/compositor
+restart=always

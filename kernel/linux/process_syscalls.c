@@ -16,6 +16,8 @@
 #define RUSAGE_THREAD   1
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
+#define PR_SET_CHILD_SUBREAPER 36
+#define PR_GET_CHILD_SUBREAPER 37
 #define COMMAND_NAME_LENGTH 16
 #define MSR_FS_BASE 0xC0000100
 
@@ -51,6 +53,7 @@ static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uin
     if ((flags & CLONE_THREAD) && (!(flags & CLONE_SIGHAND) || !(flags & CLONE_VM))) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
     linux_process_t *parent = linux_current_process();
+    if ((flags & CLONE_PARENT) && parent == linux_init_process()) return -EINVAL;   /* init has no parent to share */
     linux_thread_t *self = linux_current_thread();
     // A thread that exit_group or execve has killed must not add threads they would miss (Linux copy_process).
     if (self->killed || parent->group_exiting) return -EINTR;
@@ -232,7 +235,7 @@ static int64_t wait_for_child(int64_t pid, uint64_t options, linux_process_t **f
     }
 }
 
-static int64_t sys_wait4(int64_t pid, uint64_t status_address, uint64_t options, uint64_t usage_address) {
+static int64_t sys_wait4(int32_t pid, uint64_t status_address, uint64_t options, uint64_t usage_address) {
     if (options & ~(uint64_t)(WNOHANG | WUNTRACED | __WALL | __WCLONE)) return -EINVAL;
     linux_process_t *child;
     int64_t result = wait_for_child(pid, options, &child);
@@ -245,7 +248,7 @@ static int64_t sys_wait4(int64_t pid, uint64_t status_address, uint64_t options,
     return child_pid;
 }
 
-static int64_t sys_waitid(uint64_t id_type, int64_t id, uint64_t information_address, uint64_t options) {
+static int64_t sys_waitid(uint32_t id_type, int32_t id, uint64_t information_address, uint64_t options) {
     if (!(options & WEXITED)) return -EINVAL;
     int64_t pid = id_type == P_ALL ? -1 : id_type == P_PID ? id : id_type == P_PGID ? -id : 0;
     if (id_type > P_PGID) return -EINVAL;
@@ -326,7 +329,7 @@ static int64_t sys_arch_prctl(uint64_t code, uint64_t address) {
 
 /* ── Process groups and sessions ─────────────────────────────────────── */
 
-static int64_t sys_setpgid(int64_t pid, int64_t group) {
+static int64_t sys_setpgid(int32_t pid, int32_t group) {
     linux_process_t *self = linux_current_process();
     linux_process_t *target = pid ? linux_process_find((int32_t)pid) : self;
     if (!target || (target != self && target->parent != self)) return -ESRCH;
@@ -335,7 +338,7 @@ static int64_t sys_setpgid(int64_t pid, int64_t group) {
     return 0;
 }
 
-static int64_t sys_getpgid(int64_t pid) {
+static int64_t sys_getpgid(int32_t pid) {
     linux_process_t *target = pid ? linux_process_find((int32_t)pid) : linux_current_process();
     return target ? target->process_group : -ESRCH;
 }
@@ -349,7 +352,7 @@ static int64_t sys_setsid(void) {
     return self->session;
 }
 
-static int64_t sys_getsid(int64_t pid) {
+static int64_t sys_getsid(int32_t pid) {
     linux_process_t *target = pid ? linux_process_find((int32_t)pid) : linux_current_process();
     return target ? target->session : -ESRCH;
 }
@@ -372,6 +375,8 @@ static int64_t sys_prctl(uint64_t option, uint64_t argument) {
         return 0;
     }
     if (option == PR_GET_NAME) return copy_to_user(argument, self->command_name, COMMAND_NAME_LENGTH);
+    if (option == PR_SET_CHILD_SUBREAPER) { self->child_subreaper = argument != 0; return 0; }
+    if (option == PR_GET_CHILD_SUBREAPER) return put_user((int32_t)self->child_subreaper, argument);
     return -EINVAL;
 }
 

@@ -72,6 +72,7 @@ static int handler_ignores(linux_process_t *process, int signal) {
 /* Linux sig_ignored: a signal the target blocks is never dropped, since the handler may change before it is unblocked. */
 static int signal_ignored(const linux_thread_t *target, int signal) {
     if ((target->blocked_signals | target->real_blocked_signals) & SIGNAL_BIT(signal)) return 0;
+    if (target->process->unkillable && action_of(target->process, signal)->sa_handler == SIG_DFL) return 1;
     return handler_ignores(target->process, signal);
 }
 
@@ -220,6 +221,7 @@ void signal_force(linux_thread_t *thread, int signal, const signal_information_t
         action->sa_handler = SIG_DFL;
         thread->blocked_signals &= ~SIGNAL_BIT(signal);
     }
+    if (action->sa_handler == SIG_DFL) thread->process->unkillable = 0;
     signal_send_thread(thread, signal, information);
 }
 
@@ -342,7 +344,7 @@ static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int fro
         struct kernel_sigaction *action = action_of(process, signal);
         if (action->sa_handler == SIG_IGN) continue;
         if (action->sa_handler == SIG_DFL) {
-            if (default_ignored(signal)) continue;
+            if (default_ignored(signal) || process->unkillable) continue;
             report_fatal_signal(process, signal);
             linux_group_exit(WAIT_STATUS_SIGNALED(signal) | (default_dumps_core(signal) ? WAIT_STATUS_CORE : 0));
         }
@@ -601,7 +603,7 @@ static signal_information_t user_signal_information(void) {
     return information;
 }
 
-static int64_t sys_kill(int64_t pid, uint64_t signal) {
+static int64_t sys_kill(int32_t pid, int32_t signal) {
     if (signal && !signal_valid(signal)) return -EINVAL;
     signal_information_t information = user_signal_information();
     linux_process_t *self = linux_current_process();
@@ -615,7 +617,7 @@ static int64_t sys_kill(int64_t pid, uint64_t signal) {
     int found = 0;
     for (linux_process_t *target = linux_process_table(); target; target = target->next_in_table) {
         if (target->zombie) continue;
-        if (pid == -1 ? target == self : target->process_group != group) continue;
+        if (pid == -1 ? target == self || target == linux_init_process() : target->process_group != group) continue;
         found = 1;
         if (signal) signal_send_process(target, (int)signal, &information);
     }
@@ -635,12 +637,12 @@ static signal_information_t thread_kill_information(void) {
     return information;
 }
 
-static int64_t sys_tkill(int64_t tid, uint64_t signal) {
+static int64_t sys_tkill(int32_t tid, int32_t signal) {
     signal_information_t information = thread_kill_information();
     return send_to_thread(0, tid, signal, &information);
 }
 
-static int64_t sys_tgkill(int64_t group, int64_t tid, uint64_t signal) {
+static int64_t sys_tgkill(int32_t group, int32_t tid, int32_t signal) {
     if (group <= 0) return -EINVAL;
     signal_information_t information = thread_kill_information();
     return send_to_thread(group, tid, signal, &information);
@@ -660,7 +662,7 @@ static int impersonates_kernel(const signal_information_t *information) {
     return information->code >= 0 || information->code == SI_TKILL;
 }
 
-static int64_t sys_rt_sigqueueinfo(int64_t pid, uint64_t signal, uint64_t information_address) {
+static int64_t sys_rt_sigqueueinfo(int32_t pid, int32_t signal, uint64_t information_address) {
     signal_information_t information;
     int result = copy_queued_information(information_address, &information);
     if (result < 0) return result;
@@ -671,7 +673,7 @@ static int64_t sys_rt_sigqueueinfo(int64_t pid, uint64_t signal, uint64_t inform
     return signal ? signal_send_process(target, (int)signal, &information) : 0;
 }
 
-static int64_t sys_rt_tgsigqueueinfo(int64_t group, int64_t tid, uint64_t signal, uint64_t information_address) {
+static int64_t sys_rt_tgsigqueueinfo(int32_t group, int32_t tid, int32_t signal, uint64_t information_address) {
     signal_information_t information;
     int result = copy_queued_information(information_address, &information);
     if (result < 0) return result;

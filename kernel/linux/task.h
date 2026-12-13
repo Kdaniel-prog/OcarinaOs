@@ -60,6 +60,8 @@ typedef struct linux_process {
     int                     live_threads;
     int                     vfork_done;
     int                     exec_in_progress;  /* a thread is in execve and waits for the others to be freed */
+    int                     child_subreaper;   /* PR_SET_CHILD_SUBREAPER: orphaned descendants are reparented here */
+    int                     unkillable;        /* init: signals with the default action are dropped (Linux SIGNAL_UNKILLABLE) */
     address_space_t        *address_space;
     fd_table_t             *files;
     signal_handlers_t      *signal_handlers;
@@ -117,6 +119,8 @@ linux_process_t *linux_process_find(int32_t pid);
 linux_thread_t  *linux_thread_find(int32_t tid);
 linux_process_t *linux_process_table(void);
 int32_t          linux_pid(const linux_process_t *process);
+/* PID 1, the reaper of orphans; NULL before it starts. */
+linux_process_t *linux_init_process(void);
 
 /* Process creation and teardown (task.c) */
 linux_process_t *linux_process_create(linux_process_t *parent);
@@ -128,8 +132,8 @@ void             linux_thread_release(thread_t *thread);
 void             linux_thread_exit(int32_t wait_status) __attribute__((noreturn));
 void             linux_group_exit(int32_t wait_status) __attribute__((noreturn));
 void             linux_release_vfork_parent(linux_process_t *process);
-/* Starts an executable at boot; returns the pid or a negative errno. */
-int              linux_spawn(const char *path, const char *const *argv, const char *const *envp);
+/* Starts the init program as PID 1 (docs/init.md); returns 0 or a negative errno. */
+int              linux_start_init(const char *path);
 
 /* execve (exec.c): replaces the image of process and points frame at the new entry. */
 int64_t          linux_exec(linux_process_t *process, const char *path, const char *const *argv,

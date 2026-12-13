@@ -1,0 +1,3 @@
+command=/boot/setup
+after=compositor
+restart=on-failure

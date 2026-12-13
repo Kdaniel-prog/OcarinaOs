@@ -76,8 +76,8 @@ handled signals to default and wakes a `vfork` parent. At exit and at exec a thr
 (`linux_thread_release_user_memory`): it walks its robust list (at most 2048 entries) and marks every lock word it still
 owns with `FUTEX_OWNER_DIED`, waking one waiter; then, if another thread or a `vfork` parent shares the memory, it writes 0
 to `clear_child_tid` and futex-wakes it. Both fields are cleared first, and a fault on either write is skipped, so a bad
-address cannot crash the kernel or reach the next image. Then the process becomes a zombie, orphaned children are detached (zombies among them are freed; there is no init reaper yet), and the parent gets
-SIGCHLD and is woken in `wait4`.
+address cannot crash the kernel or reach the next image. Then the process becomes a zombie, its children are reparented to the closest subreaper ancestor or to init
+(PID 1, see [init.md](init.md)), and the parent gets SIGCHLD and is woken in `wait4`.
 
 Lifetime (SMP-safe, see [scheduler.md](scheduler.md#thread-teardown)): a dying thread only marks itself dead and
 switches away; the CPU that switched away hands it to the reaper, which frees its kernel stack and `linux_thread_t`.

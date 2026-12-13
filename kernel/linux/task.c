@@ -7,6 +7,7 @@
 #define DEFAULT_UMASK 022
 
 static linux_process_t *process_table;   /* doubly linked: O(1) unlink when a process is reaped */
+static linux_process_t *init_process;
 
 /* ── Small helpers shared by the Linux personality ───────────────────── */
 
@@ -51,6 +52,8 @@ int32_t linux_pid(const linux_process_t *process) { return (int32_t)process->pro
 
 linux_process_t *linux_process_table(void) { return process_table; }
 
+linux_process_t *linux_init_process(void) { return init_process; }
+
 linux_process_t *linux_process_find(int32_t pid) {
     process_t *process = pid > 0 ? process_find_by_id((uint64_t)pid) : NULL;
     if (!process || process->personality != PERSONALITY_LINUX) return NULL;
@@ -91,7 +94,7 @@ int linux_resolve_path(int dirfd, uint64_t user_path, char *out) {
 /* ── Creation ────────────────────────────────────────────────────────── */
 
 linux_process_t *linux_process_create(linux_process_t *parent) {
-    process_t *process = process_create(PERSONALITY_LINUX);
+    process_t *process = parent ? process_create(PERSONALITY_LINUX) : process_create_init(PERSONALITY_LINUX);
     if (!process) return NULL;
     linux_process_t *linux = kmalloc(sizeof(linux_process_t));
     if (!linux) { process_release(process); return NULL; }
@@ -232,17 +235,40 @@ static void notify_parent(linux_process_t *process) {
     linux_wait_queue_wake_all(&parent->child_events);
 }
 
-/* The address space stays until the reaper frees the last thread: a CPU may still run on it until then. */
-static void process_finish(linux_process_t *process, int32_t wait_status) {
-    if (process->files) { fd_table_release(process->files); process->files = NULL; }
+/* Linux find_new_reaper: the closest living subreaper ancestor, else init. */
+static linux_process_t *new_reaper(linux_process_t *process) {
+    for (linux_process_t *ancestor = process->parent; ancestor; ancestor = ancestor->parent)
+        if (ancestor->child_subreaper && !ancestor->zombie && ancestor->live_threads > 0) return ancestor;
+    return init_process;
+}
+
+/* Linux reparent_leader: the new parent waits for the child, and an orphan that already exited is reported to it. */
+static void reparent_children(linux_process_t *process) {
+    linux_process_t *reaper = new_reaper(process);
     for (linux_process_t *child = process->first_child; child; ) {
         linux_process_t *following = child->next_sibling;
-        child->parent = NULL;
-        child->next_sibling = NULL;
-        if (child->zombie) linux_process_release(child);
+        child->parent       = reaper;
+        child->next_sibling = reaper->first_child;
+        reaper->first_child = child;
+        child->exit_signal  = SIGCHLD;
+        if (child->zombie) notify_parent(child);
         child = following;
     }
     process->first_child = NULL;
+}
+
+static void __attribute__((noreturn)) init_exited(int32_t wait_status) {
+    serial_puts("[init] PID 1 exited with status 0x");
+    serial_put_hex((uint32_t)wait_status, 8);
+    serial_puts(": kernel panic\n");
+    for (;;) __asm__ volatile ("cli; hlt");
+}
+
+/* The address space stays until the reaper frees the last thread: a CPU may still run on it until then. */
+static void process_finish(linux_process_t *process, int32_t wait_status) {
+    if (process == init_process) init_exited(wait_status);
+    if (process->files) { fd_table_release(process->files); process->files = NULL; }
+    reparent_children(process);
     process->wait_status = wait_status;
     process->zombie      = 1;
     linux_release_vfork_parent(process);
@@ -286,7 +312,9 @@ void linux_group_exit(int32_t wait_status) {
     linux_thread_exit(process->group_exit_status);
 }
 
-int linux_spawn(const char *path, const char *const *argv, const char *const *envp) {
+int linux_start_init(const char *path) {
+    static const char *const environment[] = { "HOME=/", "TERM=linux", NULL };
+    const char *const arguments[] = { path, NULL };
     linux_process_t *process = linux_process_create(NULL);
     if (!process) return -ENOMEM;
     process->files           = fd_table_create();
@@ -298,18 +326,14 @@ int linux_spawn(const char *path, const char *const *argv, const char *const *en
     }
     trap_frame_t frame;
     memory_set(&frame, 0, sizeof(frame));
-    int64_t result = linux_exec(process, path, argv, envp, &frame);
-    if (result < 0) {
-        serial_puts("[EXEC] cannot start ");
-        serial_puts(path);
-        serial_puts(": error ");
-        serial_put_decimal((uint64_t)-result);
-        serial_puts("\n");
+    int64_t result = linux_exec(process, path, arguments, environment, &frame);
+    linux_thread_t *thread = result < 0 ? NULL : linux_thread_create(process, &frame);
+    if (!thread) {
         linux_process_release(process);
-        return (int)result;
+        return result < 0 ? (int)result : -ENOMEM;
     }
-    linux_thread_t *thread = linux_thread_create(process, &frame);
-    if (!thread) { linux_process_release(process); return -ENOMEM; }
+    process->unkillable = 1;
+    init_process = process;
     sched_add_thread(thread->thread);
-    return linux_pid(process);
+    return 0;
 }
