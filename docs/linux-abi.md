@@ -20,9 +20,10 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `futex.c` | FUTEX_WAIT/WAKE/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared), robust list cleanup on exit |
 | `fd.c/h` | Open file objects (shared by `dup` and `fork`), fd tables with `FD_CLOEXEC`, `file_wait_ready` |
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
-| `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c` | 16 KiB pipes; AF_UNIX stream sockets with `SCM_RIGHTS`; AF_INET via the kernel TCP/IP stack |
+| `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c`, `socket.h` | 16 KiB pipes; AF_UNIX stream sockets with `SCM_RIGHTS`; generic socket syscalls that dispatch to a socket family ([Sockets](#sockets)) |
+| `inet_socket.c/h`, `tcp_socket.c`, `network_ioctl.c` | AF_INET families (UDP and raw, TCP) over `kernel/net`, `SIOCGIF*`/`SIOCSIF*` ioctls ([network-stack.md](network-stack.md)) |
 | `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create |
-| `time.c`, `system_syscalls.c` | clocks, nanosleep; uname, sysinfo, rlimits, getrandom |
+| `time.c`, `system_syscalls.c` | clocks, nanosleep, clock setting and NTP adjustment; uname, sysinfo, rlimits, getrandom |
 | `scheduler_syscalls.c` | sched_yield, affinity, getcpu, nice; the signal check for interrupt returns ([scheduler.md](scheduler.md)) |
 | `wait.c/h` | The block and wake primitive (see Blocking) |
 
@@ -39,8 +40,8 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | Files | read, write, pread64, pwrite64, readv, writev, preadv, pwritev, open, openat, creat, close, close_range, lseek, stat, fstat, lstat, newfstatat, statx, access, faccessat, faccessat2, getdents64, truncate, ftruncate, mkdir(at), rmdir, unlink(at), rename(at/at2), symlink(at), readlink(at), chdir, fchdir, getcwd, utimensat, sync, syncfs, fsync, fdatasync, ioctl (TCGETS, TIOCGWINSZ, FIONBIO, FIOCLEX, FIONCLEX, FIONREAD), chmod/fchmod/fchmodat, chown/lchown/fchownat | done; `stat`/`statx` report `st_rdev` for device nodes (DRM 226:0 and 226:128); modes and owners are kept in memory only, nothing checks them; the sync calls write the filesystem back and flush the disk cache ([filesystems.md](filesystems.md#durability-and-corrupt-disks)) |
 | Descriptors | dup, dup2, dup3, fcntl (F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_GETLK, F_SETLK, F_SETLKW, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW), flock, pipe, pipe2 | done; locks see [File locks](#file-locks) |
 | Events | poll, ppoll, select, pselect6, epoll_create(1), epoll_ctl, epoll_wait, epoll_pwait, epoll_pwait2, eventfd, eventfd2 (EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC), timerfd_create/settime/gettime (TFD_TIMER_ABSTIME), memfd_create | done; level-triggered epoll, EPOLLET and EPOLLONESHOT are accepted |
-| Sockets | socket, socketpair, bind, listen, accept, accept4, connect, sendto, recvfrom, sendmsg, recvmsg (SCM_RIGHTS, MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_PEEK), shutdown, getsockname, getpeername, setsockopt, getsockopt | AF_UNIX stream done; AF_INET TCP/UDP through the kernel stack; AF_NETLINK not yet (`socket` fails with `EAFNOSUPPORT`; needed by `iw`/`wpa_supplicant`, see [Wi-Fi](drivers/linux-driver-compatibility.md#networking-and-wi-fi)) |
-| Time | clock_gettime (MONOTONIC, REALTIME, BOOTTIME, *_RAW, *_COARSE, PROCESS/THREAD_CPUTIME_ID), clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time | done; nanosecond clocks, sleeps wake within about 0.3 ms; no vDSO |
+| Sockets | socket, socketpair, bind, listen, accept, accept4, connect, sendto, recvfrom, sendmsg, recvmsg, sendmmsg, recvmmsg (MSG_WAITFORONE), shutdown, getsockname, getpeername, setsockopt, getsockopt | AF_UNIX stream done; AF_INET `SOCK_STREAM` (TCP), `SOCK_DGRAM` (UDP), `SOCK_RAW` done ([Sockets](#sockets)); AF_NETLINK not yet (`socket` fails with `EAFNOSUPPORT`; needed by `ip`, `iw`, `wpa_supplicant`, see [Wi-Fi](drivers/linux-driver-compatibility.md#networking-and-wi-fi)) |
+| Time | clock_gettime (MONOTONIC, REALTIME, BOOTTIME, *_RAW, *_COARSE, PROCESS/THREAD_CPUTIME_ID), clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time, clock_settime, settimeofday, adjtimex, clock_adjtime | done; nanosecond clocks, sleeps wake within about 0.3 ms; no vDSO. Setting the clock needs uid 0 (`EPERM` otherwise). adjtimex keeps the NTP fields (status, frequency, errors, time constant, TAI): `ADJ_SETOFFSET` and `clock_settime` step the clock, `ADJ_FREQUENCY` changes its rate (at most 500 ppm), `ADJ_OFFSET` (with `STA_PLL`) and `ADJ_OFFSET_SINGLESHOT` slew at 500 ppm; there is no PLL/FLL loop, so an NTP client converges by its own corrections. The CMOS clock is not written back |
 | System | uname, sysinfo, getrlimit, setrlimit, prlimit64, getrandom | done |
 | OcarinaOs | 400 `shm_create` | private extension for the compositor's shared buffers |
 
@@ -123,10 +124,29 @@ Code: `kernel/linux/file_lock.c`. `fcntl` record locks (`F_GETLK`/`F_SETLK`/`F_S
 - Not done: leases (`F_SETLEASE`), mandatory locks, `/proc/locks`. Test: `OCARINA-ABI-LOCKS-OK` (step 6), and the
   step-9 leak test takes and drops locks.
 
+## Sockets
+`socket_syscalls.c` copies addresses, `msghdr` and iovecs (at most `IOV_MAX` = 1024, else `EMSGSIZE`) into the kernel
+and calls the socket's `socket_family_operations_t` (`socket.h`): bind, connect, listen, accept, send, receive,
+shutdown, name, set_option, get_option. Family sockets are files whose `read` is `socket_file_read`. Blocking follows
+Linux: `SO_RCVTIMEO`/`SO_SNDTIMEO` give `EAGAIN` on timeout, a signal gives `EINTR` with a timeout and `ERESTARTSYS`
+without (`sock_intr_errno`), and a blocking connect that times out returns `EINPROGRESS`.
+
+| Family | Notes |
+|--------|-------|
+| AF_INET `SOCK_STREAM` | TCP options `TCP_NODELAY`, `TCP_MAXSEG`, `TCP_CORK`, `TCP_KEEPIDLE/KEEPINTVL/KEEPCNT`, `TCP_QUICKACK`; `SO_LINGER`, `SO_ERROR`, `SO_ACCEPTCONN`; poll masks as Linux `tcp_poll` (`POLLRDHUP`, `POLLHUP` only when both directions are shut); `EPIPE` + `SIGPIPE` unless `MSG_NOSIGNAL`; `MSG_WAITALL`, `MSG_PEEK`; backlog clamped to `SOMAXCONN` 4096; `FIONREAD` |
+| AF_INET `SOCK_DGRAM` | UDP; `SO_BROADCAST` (else `EACCES`), `IP_PKTINFO` control messages, `IP_RECVERR` (ICMP errors also on unconnected sockets, no error queue), `MSG_TRUNC`, `MSG_PEEK`, `FIONREAD` = next datagram size; `IPPROTO_ICMP` datagram sockets give `EACCES` (default `ping_group_range`) |
+| AF_INET `SOCK_RAW` | whole datagrams with the IP header, `IP_HDRINCL`, `ICMP_FILTER` |
+| all AF_INET | `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_RCVBUF`/`SO_SNDBUF` (stored doubled, as Linux reports them; `*FORCE` variants), `SO_BINDTODEVICE`, `SO_TYPE/DOMAIN/PROTOCOL`, `IP_TTL`, `IP_TOS`, `IP_MTU_DISCOVER`, `IP_MTU` |
+
+Datagrams sent to a local address are delivered before the send syscall returns. Interface ioctls (`network_ioctl.c`)
+use the 40-byte `struct ifreq`: `SIOCGIFNAME`, `SIOCGIFCONF`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFBRDADDR`,
+`SIOCGIFNETMASK`, `SIOCGIFMETRIC`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFINDEX`, `SIOCGIFTXQLEN`, and as uid 0
+`SIOCSIFFLAGS`, `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFMTU`. `lo` is always index 1.
+
 ## Known gaps
 - Sleeps use nanosecond deadlines, but poll/epoll/futex/timerfd timeouts round to 10 ms ticks. `CLOCK_REALTIME` starts
   from the CMOS clock. There is no vDSO, so `clock_gettime` is a syscall and takes the kernel lock.
-- AF_INET sockets and kernel-side AF_UNIX peers (the in-kernel Wayland server) are re-polled every tick.
+- Kernel-side AF_UNIX peers (the in-kernel Wayland server) are re-polled every tick.
 - No FIFOs (`mknod`, `mkfifo`), no `statfs`, no `inotify`, no `signalfd`, no ptrace, no namespaces.
 - `getrandom` uses xorshift seeded from the TSC. It is not cryptographic.
 - Threads run on all CPUs, but kernel code runs under one kernel lock, so syscalls are serialized

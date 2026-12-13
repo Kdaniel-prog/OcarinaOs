@@ -176,10 +176,13 @@ after `make linux-compatibility-fetch`).
   interface (`linux_compatibility_network_register`, driver name `linux`), so `wlan0` and `wlan1` appear as further
   `eth<N>` interfaces next to the native NICs. No `kernel/net` change was needed: the bridge uses `network_interface_register`.
   - Send: the interface's `send` builds an `sk_buff` and calls `dev_queue_xmit` (`linux_compatibility_network_transmit`).
-  - Receive: `netif_receive_skb` passes the frame, with the Ethernet header that `eth_type_trans` pulled, to
-    `network_interface_receive`.
-  - Link: up when the netdev is running and has carrier. On unregister the interface stays (kernel/net has no removal)
-    but loses its netdev and its link.
+  - Receive: `netif_receive_skb` copies the frame, with the Ethernet header that `eth_type_trans` pulled, into
+    `network_interface_receive_deferred`; the network thread processes it later, so `kernel/net` never runs inside
+    mac80211's RCU section or on `linux-events`, and a hwsim frame delivered during a send cannot re-enter the stack.
+  - Link: up when the netdev is running and has carrier. Carrier changes, `dev_close` and unregister call
+    `linux_compatibility_network_link_changed()`, which wakes the network thread to refresh the link (DHCP starts on
+    link up). The interface is marked interrupt-driven, so it costs no per-tick polling. On unregister the interface
+    stays (kernel/net has no removal) but loses its netdev and its link.
 - **Regulatory database.** cfg80211 asks for `/lib/firmware/regulatory.db`; it is not packed yet, so cfg80211 logs
   `failed to load regulatory.db` and uses the world domain (`00`).
 - **Not done yet (ticket 3.2):** `AF_NETLINK` sockets in the Linux personality. Generic netlink families register in the

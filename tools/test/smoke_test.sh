@@ -18,7 +18,11 @@ bios_checks=(
     "Hello from Linux userspace!|Linux personality (ELF)"
     "Hello from Windows userspace!|Windows personality (PE)"
     "Hello from macOS userspace!|macOS personality (Mach-O)"
-    "[DHCP] IP=|Ethernet: DHCP lease"
+    "[net] self-test malformed frames dropped (10 of 10)|IPv4/ARP input drops malformed frames"
+    "[DHCP] self-test: unicast renewal at T1, renewed, lease expired|DHCP renewal and expiry (scripted server)"
+    "[DHCP] eth0 (e1000): IP=10.0.2.15/24 gateway 10.0.2.2|e1000: DHCP lease"
+    "[DHCP] eth0 (e1000): INIT-REBOOT, requesting 10.0.2.15|DHCP: link bounce (QMP set_link) re-requests the lease"
+    "[DHCP] eth0 (e1000): confirmed, IP=10.0.2.15/24|DHCP: lease confirmed after INIT-REBOOT"
     "[comp] listening on|compositor started"
     "[setup] framebuffer mapped|setup wizard rendering"
 )
@@ -45,9 +49,9 @@ hardware_checks=(
     "[HDA] codec 0 vendor=|HD Audio: codec found"
     "[HDA] playback DMA running|HD Audio: playback DMA"
     "[HDA] capture DMA running|HD Audio: capture DMA"
-    "(virtio-net): ARP reply from 10.0.2.2|virtio-net transmits and receives"
-    "(rtl8139): ARP reply from 10.0.2.2|RTL8139 transmits and receives"
-    "(e1000e): ARP reply from 10.0.2.2|e1000e transmits and receives"
+    "(virtio-net): IP=10.0.2.15|virtio-net: DHCP lease"
+    "(rtl8139): IP=10.0.2.15|RTL8139: DHCP lease"
+    "(e1000e): IP=10.0.2.15|e1000e: DHCP lease"
 )
 virgl_checks=(
     "[VGPU] virgl 3D enabled|virgl feature negotiated"
@@ -80,13 +84,21 @@ abi_checks=(
     "OCARINA-ABI-COW-OK|Linux ABI: copy-on-write fork, private file mappings"
     "OCARINA-ABI-TIME-OK|Linux ABI: clock_gettime, nanosleep"
     "OCARINA-ABI-LOCKS-OK|Linux ABI: flock, POSIX and OFD locks"
+    "OCARINA-NET-DHCP-OK|network: DHCP writes resolv.conf (name server, search domain) and the default route"
+    "OCARINA-NET-IOCTL-OK|network: SIOCGIF* ioctls, if_nametoindex"
+    "OCARINA-NET-ICMP-OK|network: raw-socket ping to 127.0.0.1 and the gateway"
+    "OCARINA-NET-UDP-OK|network: UDP loopback, MSG_PEEK/TRUNC, sendmmsg/recvmmsg, ECONNREFUSED"
+    "OCARINA-NET-DNS-OK|network: glibc getaddrinfo through a local DNS responder"
+    "OCARINA-NET-TCP-OK|network: TCP loopback, 5% loss, half-close, refused connect, 64 MiB host echo"
+    "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex, clock_adjtime"
+    "OCARINA-BUSYBOX-PING-OK|network: busybox ping 10.0.2.2"
     "OCARINA-EXT4-SYMLINK-OK|ext4: read through a symlink"
     "OCARINA-FAT32-READ-OK|FAT32: read a long-name file"
     "OCARINA-FAT-WRITE-OK|FAT32: write and read back"
     "OCARINA-BUSYBOX-OK|busybox sh runs"
 )
 leak_checks=(
-    "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, mmap, files, file locks, DRM buffers"
+    "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, TCP and UDP on loopback, mmap, files, file locks, DRM buffers"
 )
 scheduler_checks=(
     "[SMP] 4 CPUs online|SMP: 4 CPUs schedule threads"
@@ -166,8 +178,9 @@ expect_period_interrupts() {  # expect_period_interrupts <log> <test name>
     if grep -qE 'pcmC0D0p: stopped after [1-9][0-9]* period interrupts' "$1"; then report PASS "$2"; else report FAIL "$2"; fi
 }
 
-# unplug_when_ready <log> <QMP socket> <ready line> <device id>...: once the line is logged, removes the devices over QMP.
-unplug_when_ready() {
+# qmp_when_ready <log> <QMP socket> <ready line> <command>...: once the line is logged, sends each QMP command
+# (JSON text); a number instead of a command waits that many seconds.
+qmp_when_ready() {
     local log="$1" socket="$2" ready="$3"; shift 3
     local deadline=$((SECONDS + BOOT_TIMEOUT_SECONDS))
     until grep -qF -- "$ready" "$log" 2>/dev/null; do
@@ -175,13 +188,16 @@ unplug_when_ready() {
         sleep "$POLL_INTERVAL_SECONDS"
     done
     python3 - "$socket" "$@" <<'PYTHON'
-import json, socket, sys
+import json, socket, sys, time
 connection = socket.socket(socket.AF_UNIX)
 connection.connect(sys.argv[1])
 stream = connection.makefile("rw")
 stream.readline()
-for command in [{"execute": "qmp_capabilities"}] + [{"execute": "device_del", "arguments": {"id": name}} for name in sys.argv[2:]]:
-    stream.write(json.dumps(command) + "\n")
+for command in ['{"execute": "qmp_capabilities"}'] + sys.argv[2:]:
+    if command.isdigit():
+        time.sleep(int(command))
+        continue
+    stream.write(command + "\n")
     stream.flush()
     stream.readline()
 PYTHON
@@ -293,6 +309,7 @@ write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
 if [ "$disks_ready" -eq 1 ]; then
     boot_until "$work_directory/abi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
         -machine pc -cdrom ocarina.iso -m 512M \
+        -netdev user,id=network0,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
 fi
@@ -316,8 +333,13 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 &
 fi
 
+# Step 2 bounces the e1000 link over QMP once DHCP has a lease: the client must re-request it (INIT-REBOOT).
+qmp_when_ready "$work_directory/bios.log" "$work_directory/bios-qmp.socket" "[DHCP] eth0 (e1000): IP=" \
+    '{"execute": "set_link", "arguments": {"name": "network0", "up": false}}' 2 \
+    '{"execute": "set_link", "arguments": {"name": "network0", "up": true}}' &
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
-    -machine pc -cdrom ocarina.iso -m 512M -net nic,model=e1000 -net user &
+    -machine pc -cdrom ocarina.iso -m 512M -qmp unix:"$work_directory/bios-qmp.socket",server,nowait \
+    -netdev user,id=network0 -device e1000,netdev=network0 &
 boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/uefi.expected" -- \
     -machine q35 -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
 boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/hardware.expected" -- \
@@ -332,7 +354,8 @@ boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directo
     -audiodev none,id=audio0 -device intel-hda -device hda-duplex,audiodev=audio0 &
 # Step 11: every interrupt-driven driver at once; the USB disk and tablet are unplugged over QMP after the ALSA test.
 for disk in nvme sata virtio; do truncate -s 64M "$work_directory/interrupts_$disk.img"; done
-unplug_when_ready "$work_directory/interrupts.log" "$work_directory/qmp.socket" "[alsa-test] all checks passed" usbdisk usbtablet &
+qmp_when_ready "$work_directory/interrupts.log" "$work_directory/qmp.socket" "[alsa-test] all checks passed" \
+    '{"execute": "device_del", "arguments": {"id": "usbdisk"}}' '{"execute": "device_del", "arguments": {"id": "usbtablet"}}' &
 boot_until "$work_directory/interrupts.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/interrupts.expected" -- \
     -machine q35 -smp 2 -m 1G -cdrom ocarina.iso -qmp unix:"$work_directory/qmp.socket",server,nowait \
     -device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0,id=usbtablet \
