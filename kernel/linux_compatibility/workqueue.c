@@ -3,7 +3,7 @@
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/sprintf.h>
-#include <linux/bug.h>
+#include <linux/printk.h>
 #include "internal.h"
 
 #define WORKQUEUE_NAME_SIZE 24
@@ -12,6 +12,7 @@ struct workqueue_struct {
     struct list_head    pending;
     struct work_struct *running;
     struct task_struct *worker;
+    bool                stopping;      /* destroy_workqueue: the worker exits once the queue is empty */
     struct list_head    entry;
     char                name[WORKQUEUE_NAME_SIZE];
 };
@@ -35,8 +36,10 @@ static void worker_main(void *argument)
 {
     struct workqueue_struct *queue = argument;
     for (;;) {
-        __set_current_state(TASK_INTERRUPTIBLE);
+        linux_compatibility_set_current_state(TASK_INTERRUPTIBLE);
         struct work_struct *work = list_first_entry_or_null(&queue->pending, struct work_struct, entry);
+        if (!work && queue->stopping)
+            break;
         if (!work) {
             schedule();
             continue;
@@ -49,17 +52,26 @@ static void worker_main(void *argument)
         queue->running = NULL;
         wake_up_all(&work_finished);
     }
+    __set_current_state(TASK_RUNNING);
+    queue->worker = NULL;
+    wake_up_all(&work_finished);
 }
 
-static void workqueue_insert(struct workqueue_struct *queue, struct work_struct *work)
+/* A queue whose worker cannot start hands its work to system_wq; false only when not even that is possible. */
+static bool workqueue_insert(struct workqueue_struct *queue, struct work_struct *work)
 {
-    list_add_tail(&work->entry, &queue->pending);
-    if (!queue->worker) {
+    if (!queue->worker)
         queue->worker = linux_compatibility_task_start(worker_main, queue, queue->name);
-        BUG_ON(!queue->worker);
-    } else {
-        wake_up_process(queue->worker);
+    if (!queue->worker) {
+        if (queue != system_wq)
+            return workqueue_insert(system_wq, work);
+        pr_warn("workqueue %s: no worker thread, %ps dropped\n", queue->name, work->func);
+        clear_bit(WORK_STRUCT_PENDING_BIT, work_data_bits(work));
+        return false;
     }
+    list_add_tail(&work->entry, &queue->pending);
+    wake_up_process(queue->worker);
+    return true;
 }
 
 struct workqueue_struct *alloc_workqueue_noprof(const char *format, unsigned int flags, int max_active, ...)
@@ -88,13 +100,18 @@ void __flush_workqueue(struct workqueue_struct *queue)
     wait_event(work_finished, workqueue_idle(queue));
 }
 
-/* Destroying a queue with a started worker would leak the thread; drivers destroy theirs only on unload, which the shim never does. */
+static bool workqueue_worker_gone(struct workqueue_struct *queue)
+{
+    return !queue->worker;
+}
+
+/* Lets the worker finish the queued work and exit; the bridge frees its thread. */
 void destroy_workqueue(struct workqueue_struct *queue)
 {
-    __flush_workqueue(queue);
-    WARN_ON(queue->worker);
+    queue->stopping = true;
     if (queue->worker)
-        return;
+        wake_up_process(queue->worker);
+    wait_event(work_finished, workqueue_worker_gone(queue));
     list_del(&queue->entry);
     kfree(queue);
 }
@@ -104,8 +121,7 @@ bool queue_work_on(int cpu, struct workqueue_struct *queue, struct work_struct *
     (void)cpu;
     if (test_and_set_bit(WORK_STRUCT_PENDING_BIT, work_data_bits(work)))
         return false;
-    workqueue_insert(queue, work);
-    return true;
+    return workqueue_insert(queue, work);
 }
 
 bool cancel_work(struct work_struct *work)
@@ -155,10 +171,8 @@ bool queue_delayed_work_on(int cpu, struct workqueue_struct *queue, struct delay
     (void)cpu;
     if (test_and_set_bit(WORK_STRUCT_PENDING_BIT, work_data_bits(&delayed->work)))
         return false;
-    if (!delay) {
-        workqueue_insert(queue, &delayed->work);
-        return true;
-    }
+    if (!delay)
+        return workqueue_insert(queue, &delayed->work);
     delayed->wq = queue;
     mod_timer(&delayed->timer, jiffies + delay);
     return true;
@@ -195,7 +209,7 @@ bool flush_delayed_work(struct delayed_work *delayed)
     return flush_work(&delayed->work);
 }
 
-void linux_compatibility_workqueues_initialize(void)
+bool linux_compatibility_workqueues_initialize(void)
 {
     system_wq = alloc_workqueue("events", 0, 0);
     system_highpri_wq = alloc_workqueue("events_highpri", WQ_HIGHPRI, 0);
@@ -203,9 +217,47 @@ void linux_compatibility_workqueues_initialize(void)
     system_unbound_wq = alloc_workqueue("events_unbound", WQ_UNBOUND, 0);
     system_freezable_wq = alloc_workqueue("events_freezable", WQ_FREEZABLE, 0);
     system_power_efficient_wq = alloc_workqueue("events_power_efficient", WQ_POWER_EFFICIENT, 0);
-    BUG_ON(!system_wq || !system_highpri_wq || !system_long_wq || !system_unbound_wq || !system_freezable_wq ||
-           !system_power_efficient_wq);
     system_percpu_wq = system_wq;
     system_dfl_wq = system_unbound_wq;
     system_freezable_power_efficient_wq = system_freezable_wq;
+    return system_wq && system_highpri_wq && system_long_wq && system_unbound_wq && system_freezable_wq &&
+           system_power_efficient_wq;
+}
+
+/* ── Boot self-test: more workqueues than the old 16-thread limit, each with its own live worker ── */
+
+#define SELF_TEST_WORKQUEUES 64
+
+struct self_test_work {
+    struct work_struct work;
+    bool               ran;
+};
+
+static void self_test_work_run(struct work_struct *work)
+{
+    container_of(work, struct self_test_work, work)->ran = true;
+}
+
+bool linux_compatibility_workqueue_self_test(void)
+{
+    struct workqueue_struct **queues = kcalloc(SELF_TEST_WORKQUEUES, sizeof(*queues), GFP_KERNEL);
+    struct self_test_work *works = kcalloc(SELF_TEST_WORKQUEUES, sizeof(*works), GFP_KERNEL);
+    bool passed = queues && works;
+    for (int index = 0; passed && index < SELF_TEST_WORKQUEUES; index++) {
+        queues[index] = alloc_workqueue("self-test/%d", 0, 0, index);
+        passed = queues[index] != NULL;
+        if (passed) {
+            INIT_WORK(&works[index].work, self_test_work_run);
+            queue_work(queues[index], &works[index].work);
+        }
+    }
+    for (int index = 0; queues && index < SELF_TEST_WORKQUEUES && queues[index]; index++) {
+        flush_workqueue(queues[index]);
+        passed = passed && works[index].ran && queues[index]->worker;
+    }
+    for (int index = 0; queues && index < SELF_TEST_WORKQUEUES && queues[index]; index++)
+        destroy_workqueue(queues[index]);
+    kfree(works);
+    kfree(queues);
+    return passed;
 }

@@ -3,7 +3,7 @@
 #include "network_interface.h"
 #include "cpu/port_io.h"
 #include "../../kernel/mm/heap.h"
-#include "../../kernel/net/core/net.h"
+#include "core/net.h"
 #include <stddef.h>
 
 #define RTL8139_DEVICE_ID        0x8139
@@ -49,7 +49,7 @@
 #define RTL8139_RECEIVE_AREA_ALIGNED     ((RTL8139_RECEIVE_AREA_SIZE + 4095) & ~4095)
 #define RTL8139_RESET_TIMEOUT_MICROSECONDS 100000
 #define RTL8139_MEMORY_SIZE              (RTL8139_RECEIVE_AREA_ALIGNED + RTL8139_TRANSMIT_SLOT_COUNT * NETWORK_BUFFER_SIZE)
-#define RTL8139_INTERRUPTS_ENABLED       0x0073   /* receive OK and error, ring overflow, link change, FIFO overflow */
+#define RTL8139_INTERRUPTS_ENABLED       0x007F   /* receive and transmit OK and error, ring overflow, link change, FIFO overflow */
 
 typedef struct {
     const pci_device_t *pci_device;

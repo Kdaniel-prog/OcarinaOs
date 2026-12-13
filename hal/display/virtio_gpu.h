@@ -37,12 +37,24 @@ typedef struct {
     uint32_t width_millimeters, height_millimeters;   /* from EDID, 0 if unknown */
 } virtio_gpu_display_t;
 
-/* Arguments of RESOURCE_CREATE_BLOB; guest_physical/guest_length describe the backing of guest blobs (0 otherwise). */
+/* A run of physically contiguous guest pages; first_page is its page index inside the resource. */
+typedef struct {
+    uint64_t physical_address;
+    uint64_t page_count;
+    uint64_t first_page;
+} virtio_gpu_memory_run_t;
+
+/* Guest memory of a resource as scatter-gather runs, in order (one virtio memory entry each). */
+typedef struct {
+    virtio_gpu_memory_run_t *runs;
+    uint32_t run_count;
+} virtio_gpu_memory_runs_t;
+
+/* Arguments of RESOURCE_CREATE_BLOB; guest_memory is empty for host-only blobs. */
 typedef struct {
     uint32_t context_id, blob_mem, blob_flags;
     uint64_t blob_id, size;
-    uint64_t guest_physical;
-    uint32_t guest_length;
+    virtio_gpu_memory_runs_t guest_memory;
 } virtio_gpu_blob_t;
 
 /* Device setup. All other calls return 1 on success and 0 on failure. */
@@ -64,7 +76,7 @@ uint64_t virtio_gpu_completed_fence(void);
 uint32_t virtio_gpu_resource_id_allocate(void);
 int virtio_gpu_resource_create_2d(uint32_t resource_id, uint32_t format, uint32_t width, uint32_t height);
 int virtio_gpu_resource_create_3d(uint32_t resource_id, const virtio_gpu_resource_3d_t *parameters);
-int virtio_gpu_resource_attach_backing(uint32_t resource_id, uint64_t physical_address, uint32_t length);
+int virtio_gpu_resource_attach_backing(uint32_t resource_id, const virtio_gpu_memory_runs_t *memory);
 int virtio_gpu_resource_unref(uint32_t resource_id);
 int virtio_gpu_set_scanout(uint32_t scanout_id, uint32_t resource_id, const virtio_gpu_rectangle_t *rectangle);
 int virtio_gpu_transfer_to_host_2d(uint32_t resource_id, const virtio_gpu_rectangle_t *rectangle, uint64_t offset);

@@ -75,6 +75,7 @@ void virtio_transport_release(const pci_device_t *pci_device, virtio_device_t *d
 void virtio_transport_free_queue(virtqueue_t *queue);
 /* For queues whose completions the driver collects lazily (transmit rings). */
 static inline void virtio_transport_queue_suppress_interrupts(virtqueue_t *queue) { queue->available->flags = VIRTQUEUE_AVAILABLE_NO_INTERRUPT; }
+static inline void virtio_transport_queue_allow_interrupts(virtqueue_t *queue) { queue->available->flags = 0; }
 
 void virtio_transport_queue_make_available(virtqueue_t *queue, uint16_t descriptor_index);
 void virtio_transport_queue_notify(virtqueue_t *queue);

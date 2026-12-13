@@ -1,11 +1,12 @@
 /*
  * vmm.h — OcarinaOs Virtual Memory Manager
  */
-#pragma once
-#ifndef KERNEL_MM_VMM_H   /* also when reached through two include paths (sparse) */
-#define KERNEL_MM_VMM_H
+/* An include guard, not #pragma once: Sparse sees this header under several relative paths. */
+#ifndef OCARINA_VMM_H
+#define OCARINA_VMM_H
 #include <stdint.h>
 #include <stddef.h>
+#include "memory_tag.h"
 
 /* ── x86_64 page table entry flags ──────────────────────────────────────── */
 #define VMM_PRESENT   (1ULL << 0)
@@ -17,6 +18,7 @@
 #define VMM_HUGE      (1ULL << 7)    /* 2 MiB (PD) or 1 GiB (PDPT) leaf */
 #define VMM_PAT_SMALL (1ULL << 7)    /* PAT index bit 2 in a 4 KiB PTE */
 #define VMM_PAT_LARGE (1ULL << 12)   /* PAT index bit 2 in a 2 MiB or 1 GiB leaf */
+#define VMM_OWNED_PAGE (1ULL << 9)   /* available bit: the PTE holds a page reference, dropped on unmap */
 #define VMM_NX        (1ULL << 63)
 #define VMM_ADDRESS_MASK 0x000FFFFFFFFFF000ULL   /* physical address bits of a PTE */
 #define VMM_PAGE_SIZE          0x1000ULL
@@ -60,6 +62,19 @@ void *vmm_map_mmio_write_combining(uint64_t physical, uint64_t size);
 void  vmm_unmap_mmio(volatile void *address);
 /* Boot self-test: a 2 GiB write-combining BAR mapped and unmapped 100 times with 2 MiB pages, no table leaked. */
 void  vmm_mmio_self_test(void);
+/* Zeroed pages a loader maps for a new image or stack, owned by the page map and charged to tag. */
+typedef struct vmm_page_range {
+    uint64_t     start;        /* page aligned, inside user space (the caller checks) */
+    uint64_t     page_count;
+    uint64_t     flags;        /* VMM_USER, VMM_WRITABLE, VMM_NX */
+    memory_tag_t tag;
+} vmm_page_range_t;
+/* 0, or -1 when memory runs out (pages mapped so far stay owned). Mapped pages are kept: sections may share a page. */
+int        vmm_map_zeroed_pages(pagemap_t *pagemap, const vmm_page_range_t *range);
+/* Copies kernel bytes into pages mapped in another page map; -1 when a page is missing. */
+int        vmm_copy_to_pagemap(pagemap_t *pagemap, uint64_t address, const void *source, uint64_t length);
+/* Frees the user half (owned pages and page tables) and the PML4; the page map must not be loaded on any CPU. */
+void       vmm_release_user_pagemap(pagemap_t *pagemap);
 
 /* Maps firmware tables (ACPI) that base revision 3 leaves out of the HHDM, read-only and NX; returns the HHDM address. */
 void *vmm_map_firmware_memory(uint64_t phys, uint64_t size);

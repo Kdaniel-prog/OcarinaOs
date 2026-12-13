@@ -1,9 +1,13 @@
-/* kernel/linux_compatibility/interrupt.c — request_irq on real PCI interrupts, run on the event thread; tasklets. */
+/* kernel/linux_compatibility/interrupt.c — request_irq on real PCI interrupts, one thread per interrupt line; tasklets. */
 #include <linux/interrupt.h>
 #include <linux/list.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/errno.h>
+#include <linux/sched.h>
+#include <linux/wait.h>
+#include <linux/delay.h>
+#include <linux/completion.h>
 #include "kernel_bridge.h"
 #include "internal.h"
 
@@ -14,18 +18,26 @@ struct interrupt_action {
     const char      *name;
     void            *dev_id;
     unsigned int     disable_depth;
+    bool             removed;          /* free_irq: never called again, unlinked once the running pass ends */
     struct list_head entry;
 };
 
-/* One line per delegated PCI device; the bridge signals it from interrupt context. */
+/* One line per interrupt number, with its own thread so a sleeping handler stalls nothing else. */
 struct interrupt_line {
-    unsigned int     irq;
-    bool             pending;
-    struct list_head entry;
+    unsigned int        irq;
+    bool                pending;       /* set from interrupt context */
+    bool                in_progress;   /* the thread is running this line's handlers */
+    unsigned long       completed_passes;
+    bool                stopping;
+    bool                attached;      /* a PCI interrupt signals this line */
+    struct task_struct *thread;
+    struct list_head    entry;
 };
 
 static LIST_HEAD(interrupt_actions);
 static LIST_HEAD(interrupt_lines);
+/* Woken whenever a line's handlers finish, so synchronize_irq can re-check. */
+static DECLARE_WAIT_QUEUE_HEAD(interrupt_handlers_finished);
 
 static struct interrupt_line *interrupt_line_find(unsigned int irq)
 {
@@ -40,7 +52,7 @@ static void interrupt_line_signal(void *context)
 {
     struct interrupt_line *line = context;
     WRITE_ONCE(line->pending, true);
-    linux_compatibility_event_thread_wake();
+    wake_up_process(line->thread);
 }
 
 static bool interrupt_line_in_use(unsigned int irq)
@@ -50,6 +62,95 @@ static bool interrupt_line_in_use(unsigned int irq)
         if (action->irq == irq)
             return true;
     return false;
+}
+
+static bool interrupt_line_runnable(const struct interrupt_line *line)
+{
+    struct interrupt_action *action;
+    if (!READ_ONCE(line->pending))
+        return false;
+    list_for_each_entry(action, &interrupt_actions, entry)
+        if (action->irq == line->irq && action->disable_depth)
+            return false;
+    return true;
+}
+
+static void interrupt_handlers_run(unsigned int irq)
+{
+    struct interrupt_action *action;
+    list_for_each_entry(action, &interrupt_actions, entry) {
+        if (action->irq != irq || action->removed)
+            continue;
+        irqreturn_t result = action->handler ? action->handler(irq, action->dev_id) : IRQ_WAKE_THREAD;
+        if (result == IRQ_WAKE_THREAD && action->thread_function)
+            action->thread_function(irq, action->dev_id);
+    }
+}
+
+/* A handler may sleep; free_irq only unlinks an action between passes, so the walk stays valid. */
+static void interrupt_thread_main(void *argument)
+{
+    struct interrupt_line *line = argument;
+    for (;;) {
+        linux_compatibility_set_current_state(TASK_INTERRUPTIBLE);
+        if (READ_ONCE(line->stopping))
+            break;
+        if (!interrupt_line_runnable(line)) {
+            schedule();
+            continue;
+        }
+        __set_current_state(TASK_RUNNING);
+        WRITE_ONCE(line->pending, false);
+        line->in_progress = true;
+        interrupt_handlers_run(line->irq);
+        line->in_progress = false;
+        line->completed_passes++;
+        wake_up_all(&interrupt_handlers_finished);
+        if (line->attached)
+            linux_compatibility_pci_interrupt_unmask(linux_compatibility_pci_index_of_irq(line->irq));
+    }
+    __set_current_state(TASK_RUNNING);
+    kfree(line);
+}
+
+static struct interrupt_line *interrupt_line_create(unsigned int irq)
+{
+    struct interrupt_line *line = kzalloc(sizeof(*line), GFP_KERNEL);
+    if (!line)
+        return NULL;
+    line->irq = irq;
+    line->thread = linux_compatibility_task_start(interrupt_thread_main, line, "irq");
+    if (!line->thread) {
+        kfree(line);
+        return NULL;
+    }
+    list_add_tail(&line->entry, &interrupt_lines);
+    return line;
+}
+
+/* The line's thread frees it; nothing signals the line any more once its PCI interrupt is detached. */
+static void interrupt_line_stop(struct interrupt_line *line)
+{
+    list_del(&line->entry);
+    WRITE_ONCE(line->stopping, true);
+    wake_up_process(line->thread);
+}
+
+static int interrupt_action_add(struct interrupt_action *action, int pci_index)
+{
+    struct interrupt_line *line = interrupt_line_find(action->irq);
+    if (!line) {
+        line = interrupt_line_create(action->irq);
+        if (!line)
+            return -ENOMEM;
+        if (pci_index >= 0 && !linux_compatibility_pci_interrupt_attach(pci_index, interrupt_line_signal, line)) {
+            interrupt_line_stop(line);
+            return -ENODEV;
+        }
+        line->attached = pci_index >= 0;
+    }
+    list_add_tail(&action->entry, &interrupt_actions);
+    return 0;
 }
 
 int request_threaded_irq(unsigned int irq, irq_handler_t handler, irq_handler_t thread_function,
@@ -67,43 +168,39 @@ int request_threaded_irq(unsigned int irq, irq_handler_t handler, irq_handler_t 
     action->thread_function = thread_function;
     action->name = name;
     action->dev_id = dev_id;
-    if (!interrupt_line_find(irq)) {
-        struct interrupt_line *line = kzalloc(sizeof(*line), GFP_KERNEL);
-        if (!line) {
-            kfree(action);
-            return -ENOMEM;
-        }
-        line->irq = irq;
-        list_add_tail(&line->entry, &interrupt_lines);
-        if (!linux_compatibility_pci_interrupt_attach(index, interrupt_line_signal, line)) {
-            list_del(&line->entry);
-            kfree(line);
-            kfree(action);
-            return -ENODEV;
-        }
-    }
-    list_add_tail(&action->entry, &interrupt_actions);
-    return 0;
+    int error = interrupt_action_add(action, index);
+    if (error)
+        kfree(action);
+    return error;
 }
 
-const void *free_irq(unsigned int irq, void *dev_id)
+static struct interrupt_action *interrupt_action_find(unsigned int irq, void *dev_id)
 {
     struct interrupt_action *action;
-    list_for_each_entry(action, &interrupt_actions, entry) {
-        if (action->irq == irq && action->dev_id == dev_id) {
-            const char *name = action->name;
-            list_del(&action->entry);
-            kfree(action);
-            struct interrupt_line *line = interrupt_line_find(irq);
-            if (line && !interrupt_line_in_use(irq)) {
-                linux_compatibility_pci_interrupt_detach(linux_compatibility_pci_index_of_irq(irq));
-                list_del(&line->entry);
-                kfree(line);
-            }
-            return name;
-        }
-    }
+    list_for_each_entry(action, &interrupt_actions, entry)
+        if (action->irq == irq && action->dev_id == dev_id && !action->removed)
+            return action;
     return NULL;
+}
+
+/* As Linux's __free_irq: the handler is not running when this returns, and never runs again. */
+const void *free_irq(unsigned int irq, void *dev_id)
+{
+    struct interrupt_action *action = interrupt_action_find(irq, dev_id);
+    if (!action)
+        return NULL;
+    action->removed = true;
+    synchronize_irq(irq);
+    const char *name = action->name;
+    list_del(&action->entry);
+    kfree(action);
+    struct interrupt_line *line = interrupt_line_find(irq);
+    if (line && !interrupt_line_in_use(irq)) {
+        if (line->attached)
+            linux_compatibility_pci_interrupt_detach(linux_compatibility_pci_index_of_irq(irq));
+        interrupt_line_stop(line);
+    }
+    return name;
 }
 
 static void interrupt_actions_adjust(unsigned int irq, int change)
@@ -128,54 +225,121 @@ void disable_irq(unsigned int irq)
 void enable_irq(unsigned int irq)
 {
     interrupt_actions_adjust(irq, -1);
-    linux_compatibility_event_thread_wake();
+    struct interrupt_line *line = interrupt_line_find(irq);
+    if (line)
+        wake_up_process(line->thread);
 }
 
-/* Handlers only run on the event thread under the kernel lock, so none is mid-flight while another thread runs. */
+static bool interrupt_pass_finished(unsigned int irq, unsigned long target)
+{
+    struct interrupt_line *line = interrupt_line_find(irq);
+    return !line || !line->in_progress || line->completed_passes >= target;
+}
+
+/* Waits for the handler pass running now (handlers may sleep); later passes do not delay it, even in a storm. */
 void synchronize_irq(unsigned int irq)
 {
-    (void)irq;
+    struct interrupt_line *line = interrupt_line_find(irq);
+    if (!line || !line->in_progress)
+        return;
+    unsigned long target = line->completed_passes + 1;
+    wait_event(interrupt_handlers_finished, interrupt_pass_finished(irq, target));
 }
 
-static bool interrupt_line_runnable(const struct interrupt_line *line)
-{
-    struct interrupt_action *action;
-    if (!READ_ONCE(line->pending))
-        return false;
-    list_for_each_entry(action, &interrupt_actions, entry)
-        if (action->irq == line->irq && action->disable_depth)
-            return false;
-    return true;
-}
+/* ── Boot self-test: free_irq while a storm keeps signalling the line and the handler sleeps ── */
 
-bool linux_compatibility_interrupts_pending(void)
-{
+#define SELF_TEST_IRQ          0xFFFF0000u   /* no PCI device has it, so the line is never attached */
+#define SELF_TEST_SETTLE_MS    100
+#define SELF_TEST_HANDLER_MS   20     /* the threaded handler sleeps this long, so free_irq lands inside it */
+#define SELF_TEST_STORM_LIMIT_MS 2000 /* the storm stops by itself if the test never stops it */
+
+struct interrupt_storm {
     struct interrupt_line *line;
-    list_for_each_entry(line, &interrupt_lines, entry)
-        if (interrupt_line_runnable(line))
-            return true;
-    return false;
+    bool                   stop;
+    bool                   sleeper_running;
+    unsigned int           sleeper_runs;
+    unsigned int           other_runs;
+    struct completion      finished;
+};
+
+static struct interrupt_storm storm;
+
+static irqreturn_t storm_sleeping_handler(int irq, void *dev_id)
+{
+    (void)irq;
+    (void)dev_id;
+    storm.sleeper_running = true;
+    msleep(SELF_TEST_HANDLER_MS);
+    storm.sleeper_runs++;
+    storm.sleeper_running = false;
+    return IRQ_HANDLED;
 }
 
-void linux_compatibility_interrupts_run(void)
+static irqreturn_t storm_other_handler(int irq, void *dev_id)
 {
-    struct interrupt_line *line, *next_line;
-    list_for_each_entry_safe(line, next_line, &interrupt_lines, entry) {
-        if (!interrupt_line_runnable(line))
-            continue;
-        WRITE_ONCE(line->pending, false);
-        unsigned int irq = line->irq;
-        struct interrupt_action *action, *next_action;
-        list_for_each_entry_safe(action, next_action, &interrupt_actions, entry) {
-            if (action->irq != irq)
-                continue;
-            irqreturn_t result = action->handler ? action->handler(irq, action->dev_id) : IRQ_WAKE_THREAD;
-            if (result == IRQ_WAKE_THREAD && action->thread_function)
-                action->thread_function(irq, action->dev_id);
-        }
-        if (interrupt_line_find(irq))
-            linux_compatibility_pci_interrupt_unmask(linux_compatibility_pci_index_of_irq(irq));
+    (void)irq;
+    (void)dev_id;
+    storm.other_runs++;
+    return IRQ_HANDLED;
+}
+
+static void storm_main(void *argument)
+{
+    (void)argument;
+    unsigned long deadline = jiffies + msecs_to_jiffies(SELF_TEST_STORM_LIMIT_MS);
+    while (!READ_ONCE(storm.stop) && time_before(jiffies, deadline)) {
+        interrupt_line_signal(storm.line);
+        msleep(1);
     }
+    complete(&storm.finished);
+}
+
+static struct interrupt_action *storm_action(irq_handler_t handler, irq_handler_t thread_function, void *dev_id)
+{
+    struct interrupt_action *action = kzalloc(sizeof(*action), GFP_KERNEL);
+    if (!action)
+        return NULL;
+    *action = (struct interrupt_action){ .irq = SELF_TEST_IRQ, .handler = handler, .thread_function = thread_function,
+                                         .name = "self-test", .dev_id = dev_id };
+    if (interrupt_action_add(action, -1) == 0)
+        return action;
+    kfree(action);
+    return NULL;
+}
+
+/* After free_irq returns, the sleeping handler is not running and never runs again; the shared line keeps working. */
+static bool storm_free_irq_checks(void *sleeper_cookie)
+{
+    msleep(SELF_TEST_SETTLE_MS);
+    for (int attempt = 0; attempt < SELF_TEST_SETTLE_MS && !storm.sleeper_running; attempt++)
+        msleep(1);
+    bool freed_while_running = storm.sleeper_running;
+    free_irq(SELF_TEST_IRQ, sleeper_cookie);
+    bool idle_at_return = !storm.sleeper_running;
+    unsigned int sleeper_runs = storm.sleeper_runs, other_runs = storm.other_runs;
+    msleep(SELF_TEST_SETTLE_MS);
+    return freed_while_running && idle_at_return && storm.sleeper_runs == sleeper_runs && storm.other_runs > other_runs;
+}
+
+bool linux_compatibility_interrupt_self_test(void)
+{
+    static int sleeper_cookie, other_cookie;
+    memset(&storm, 0, sizeof(storm));
+    init_completion(&storm.finished);
+    if (!storm_action(NULL, storm_sleeping_handler, &sleeper_cookie))
+        return false;
+    bool passed = storm_action(storm_other_handler, NULL, &other_cookie) != NULL;
+    storm.line = interrupt_line_find(SELF_TEST_IRQ);
+    if (passed && linux_compatibility_task_start(storm_main, NULL, "irq-storm")) {
+        passed = storm_free_irq_checks(&sleeper_cookie);
+        WRITE_ONCE(storm.stop, true);
+        wait_for_completion(&storm.finished);
+    } else {
+        passed = false;
+    }
+    free_irq(SELF_TEST_IRQ, &sleeper_cookie);
+    free_irq(SELF_TEST_IRQ, &other_cookie);
+    return passed && !interrupt_line_find(SELF_TEST_IRQ);
 }
 
 static struct tasklet_struct *pending_tasklets;

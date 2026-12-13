@@ -80,9 +80,10 @@ and off every CPU: see Thread teardown.
 ### Thread teardown
 A dying thread sets `THREAD_DEAD` and switches away (`thread_exit`). The incoming thread's `finish_switch` clears the
 dead thread's `on_cpu` and then pushes it onto a lock-free finished list (Linux `finish_task_switch`); the kernel
-services thread (`KERNEL_SERVICE_REAP`) frees it under the kernel lock. A Linux process is reference-counted (one
-reference for its zombie, one per thread not yet freed); its address space goes with its last freed thread, when no
-CPU can still have its page map loaded (Linux `mmdrop`). `execve` kills the other threads and waits on
+services thread (`KERNEL_SERVICE_REAP`) frees it under the kernel lock. Every process ends in `process_release`
+(personality hook, user pages and page tables, PCB): kernel, NT and Mach processes with their last freed thread.
+A Linux process is reference-counted (one reference for its zombie, one per thread not yet freed); its address space
+goes with its last freed thread, when no CPU can still have its page map loaded (Linux `mmdrop`). `execve` kills the other threads and waits on
 `thread_released` until they are freed; a second concurrent `execve` gets `-EAGAIN` (Linux `de_thread`).
 
 ### Wait queues, timers and IPIs
@@ -193,5 +194,6 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
   volume lock, never the other way round). The dentry cache relies on the kernel lock and restarts its scans after anything that may sleep; the page cache uses a spinlock. virtio-gpu commands sleep on MSI-X
   too; the command page has a sleep lock (`command_lock` in `hal/display/virtio_gpu.c`, innermost, taken by DRM
-  ioctls and never held across another lock).
+  ioctls and never held across another lock). DRM takes its own sleep locks outside it (per-file `context_lock`,
+  device `mode_lock`) and reference-counts GEM objects across every sleep ([drivers/graphics.md](drivers/graphics.md)).
 - Serial output from several CPUs can interleave (interrupt and exception paths print without the kernel lock).

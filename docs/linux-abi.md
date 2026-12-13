@@ -20,9 +20,10 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `futex.c` | FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared) on 256 hashed buckets, robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec |
 | `fd.c/h` | Open file descriptions (`open_file_t`, Linux `struct file`: vnode and dentry references, offset, flags; shared by `dup`, `fork` and `SCM_RIGHTS`), fd tables with `FD_CLOEXEC`, `fd_get_reference` for syscalls that sleep, `file_wait_ready` |
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
-| `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c` | 16 KiB pipes (writes up to `PIPE_BUF` = 4096 bytes are atomic; the write end polls writable with 4096 bytes free, as on Linux); AF_UNIX stream sockets with `SCM_RIGHTS`; AF_INET via the kernel TCP/IP stack |
+| `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c`, `socket.h` | 16 KiB pipes (writes up to `PIPE_BUF` = 4096 bytes are atomic; the write end polls writable with 4096 bytes free, as on Linux); AF_UNIX stream sockets with `SCM_RIGHTS`; generic socket syscalls that dispatch to a socket family ([Sockets](#sockets)) |
+| `inet_socket.c/h`, `tcp_socket.c`, `network_ioctl.c` | AF_INET families (UDP and raw, TCP) over `kernel/net`, `SIOCGIF*`/`SIOCSIF*` ioctls ([network-stack.md](network-stack.md)) |
 | `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create |
-| `time.c`, `system_syscalls.c` | clocks, nanosleep; uname, sysinfo, rlimits, getrandom (ChaCha20 generator, [security.md](security.md#random-numbers-sec-5)) |
+| `time.c`, `system_syscalls.c` | clocks, nanosleep, clock setting and NTP adjustment; uname, sysinfo, rlimits, getrandom (ChaCha20 generator, [security.md](security.md#random-numbers-sec-5)) |
 | `umip.c` | SGDT/SIDT/SMSW emulation under UMIP, like Linux |
 | `scheduler_syscalls.c` | sched_yield, affinity, getcpu, nice; the signal check for interrupt returns ([scheduler.md](scheduler.md)) |
 | `wait.c/h` | The block and wake primitive (see Blocking) |
@@ -40,8 +41,8 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | Files | read, write, pread64, pwrite64, readv, writev, preadv, pwritev, open, openat, creat, close, close_range (`CLOSE_RANGE_CLOEXEC`, `CLOSE_RANGE_UNSHARE`), lseek, stat, fstat, lstat, newfstatat, statx, access, faccessat, faccessat2, getdents64, truncate, ftruncate, mkdir(at), rmdir, unlink(at), rename(at/at2), symlink(at), readlink(at), chdir, fchdir, getcwd, utimensat, sync, syncfs, fsync, fdatasync, ioctl (TCGETS, TIOCGWINSZ, FIONBIO, FIOCLEX, FIONCLEX, FIONREAD), chmod/fchmod/fchmodat, chown/lchown/fchownat | done; `pread`/`pwrite`/`preadv`/`pwritev` never move the shared file offset (`pwrite` appends on `O_APPEND` files, as on Linux); paths keep `..` until the walk has resolved the symlinks before it, and the cwd is stored as the canonical name of its dentry; a last component of `.` or `..` gives the Linux errors (`rmdir`: EINVAL/ENOTEMPTY, `unlink`: EISDIR, create: EEXIST, rename: EBUSY); `rename` refuses a directory into its own subtree (EINVAL) and mismatched types (ENOTDIR/EISDIR); `stat`/`statx` report `st_rdev` for device nodes (DRM 226:0 and 226:128); modes and owners are kept in memory only, nothing checks them; the sync calls write the filesystem back and flush the disk cache ([filesystems.md](filesystems.md#durability-and-corrupt-disks)) |
 | Descriptors | dup, dup2, dup3, fcntl (F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_GETLK, F_SETLK, F_SETLKW, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW), flock, pipe, pipe2 | done; locks see [File locks](#file-locks) |
 | Events | poll, ppoll, select, pselect6, epoll_create(1), epoll_ctl, epoll_wait, epoll_pwait, epoll_pwait2, eventfd, eventfd2 (EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC), timerfd_create/settime/gettime (TFD_TIMER_ABSTIME), memfd_create | done; an epoll interest belongs to the open file and goes away with its last release (Linux `eventpoll_release`); nesting loops and more than 4 levels give `ELOOP`; EPOLLET reports a ready file again only after new I/O (a global I/O sequence, so an unrelated event can repeat an edge); EPOLLONESHOT. All waiters still share one I/O wait queue (REV-6) |
-| Sockets | socket, socketpair, bind, listen, accept, accept4, connect, sendto, recvfrom, sendmsg, recvmsg (SCM_RIGHTS, MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_PEEK), shutdown, getsockname, getpeername, setsockopt, getsockopt | AF_UNIX stream done; AF_INET TCP/UDP through the kernel stack; AF_NETLINK not yet (`socket` fails with `EAFNOSUPPORT`; needed by `iw`/`wpa_supplicant`, see [Wi-Fi](drivers/linux-driver-compatibility.md#networking-and-wi-fi)) |
-| Time | clock_gettime (MONOTONIC, REALTIME, BOOTTIME, *_RAW, *_COARSE, PROCESS/THREAD_CPUTIME_ID), clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time | done; nanosecond clocks, sleeps wake within about 0.3 ms; no vDSO |
+| Sockets | socket, socketpair, bind, listen, accept, accept4, connect, sendto, recvfrom, sendmsg, recvmsg, sendmmsg, recvmmsg (MSG_WAITFORONE), shutdown, getsockname, getpeername, setsockopt, getsockopt | AF_UNIX stream done; AF_INET `SOCK_STREAM` (TCP), `SOCK_DGRAM` (UDP), `SOCK_RAW` done ([Sockets](#sockets)); AF_NETLINK `NETLINK_ROUTE` done, uevent and generic netlink sockets without producers ([Sockets](#sockets)) |
+| Time | clock_gettime (MONOTONIC, REALTIME, BOOTTIME, *_RAW, *_COARSE, PROCESS/THREAD_CPUTIME_ID), clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time, clock_settime, settimeofday, adjtimex, clock_adjtime | done; nanosecond clocks, sleeps wake within about 0.3 ms; no vDSO. Setting the clock needs uid 0 (`EPERM` otherwise). adjtimex keeps the NTP fields (status, frequency, errors, time constant, TAI): `ADJ_SETOFFSET` and `clock_settime` step the clock, `ADJ_FREQUENCY` changes its rate (at most 500 ppm), `ADJ_OFFSET` (with `STA_PLL`) and `ADJ_OFFSET_SINGLESHOT` slew at 500 ppm; there is no PLL/FLL loop, so an NTP client converges by its own corrections. The CMOS clock is not written back |
 | System | uname, sysinfo, getrlimit, setrlimit, prlimit64, getrandom | done |
 | OcarinaOs | 400 `shm_create` | private extension for the compositor's shared buffers |
 
@@ -137,22 +138,40 @@ nanoseconds (the thread's own timer event on a one-shot per-CPU timer queue, see
 `linux_sleep_until(nanoseconds)` sleeps to an exact deadline; `linux_sleep(tick)` and the poll, futex and timerfd
 timeouts still count in 10 ms ticks.
 
-- `linux_wait_queue_t` is a list of `linux_wait_entry_t`. The entry is embedded in `linux_thread_t`, so waiting
-  never allocates. `linux_wait_queue_sleep` returns `WAIT_WOKEN`, `WAIT_INTERRUPTED` (a signal is pending) or
-  `WAIT_TIMED_OUT`. Futexes, `wait4` and vfork use their own queues.
-- File readiness (pipes, sockets, eventfd, timerfd, epoll) uses one global queue: `linux_io_wait(deadline)` and
-  `linux_io_notify()`. Waiters re-check their condition after every notify. `file_wait_ready(file, events)` turns this
-  into blocking read/write with `O_NONBLOCK` (`-EAGAIN`) and signal (`-ERESTARTSYS`) handling. `MSG_DONTWAIT`
-  sets `call_nonblocking` on the calling thread for that one call (`file_nonblocking`), so it never changes the
-  shared open file another thread may be blocked on. Timers (timerfd,
-  sockets whose peer lives in the kernel, the TCP/IP stack) have no notify source yet, so those waiters also wake on
-  the next tick that matters.
+- `linux_wait_queue_t` is a doubly linked list of `linux_wait_entry_t` (add and remove are O(1)). An entry either
+  wakes its thread or runs a callback (`wake`), and exclusive entries sit at the tail: `linux_wait_queue_wake(queue,
+  events)` runs every non-exclusive entry and stops at the first exclusive one that woke (Linux wake-one). A thread
+  sleeping on one queue uses the entry embedded in `linux_thread_t`; `linux_wait_queue_sleep` returns `WAIT_WOKEN`,
+  `WAIT_INTERRUPTED` (a signal is pending) or `WAIT_TIMED_OUT`. Futexes, `wait4` and vfork use their own queues.
+- **Per-object queues.** Every pollable object owns its queues and wakes them with the events that changed: pipes
+  (readers and writers), AF_UNIX endpoints, AF_INET sockets (woken by a TCP notify hook in the network thread),
+  eventfd, timerfd (a kernel timer event), epoll instances, evdev devices, DRM clients, ALSA PCM streams and the ALSA
+  timer. A write to one pipe wakes only that pipe's readers. Interrupt handlers and timer callbacks cannot take the
+  kernel lock, so they call `linux_wait_queue_wake_deferred`: the queue goes on a spinlock-protected list that the
+  services thread drains (`KERNEL_SERVICE_IO_NOTIFY`); an object whose queue may be on that list calls
+  `linux_wait_queue_destroy` before it is freed. There is no signalfd yet.
+- **Poll tables** (Linux `poll_table`). `poll(file, table)` reports the ready mask and calls `poll_wait(table, queue)`
+  for every queue it depends on. `poll`, `select` and blocking I/O use a `poll_set_t`: the first pass adds an entry
+  (holding a file reference) on each registered queue, later passes only re-check, and the thread sleeps until an
+  entry wakes it, a signal or the deadline. `file_wait_ready(file, events)` turns this into blocking read/write with
+  `O_NONBLOCK` (`-EAGAIN`) and signal (`-ERESTARTSYS`) handling. `MSG_DONTWAIT` sets `call_nonblocking` on the
+  calling thread for that one call (`file_nonblocking`), so it never changes the shared open file another thread may
+  be blocked on.
+- **epoll** (`poll_syscalls.c`, Linux `eventpoll.c`). Interests live in an AVL tree keyed by (file, fd), so
+  `epoll_ctl` is O(log n), and on a list in the watched file, so its last release drops them. Adding an interest
+  polls the file with a table that hooks a callback entry onto each of its queues. The callback puts the interest on
+  the instance's ready list in O(1) and wakes the instance's waiters, so `epoll_wait` visits only the ready list:
+  O(ready), not O(watched). Each ready interest is polled again before it is reported; level-triggered ones go back
+  to the tail, edge-triggered ones wait for the next callback, `EPOLLONESHOT` ones are disabled until
+  `EPOLL_CTL_MOD`, and `EPOLLEXCLUSIVE` hooks are exclusive entries (only allowed with `EPOLL_CTL_ADD`, not on epoll
+  files, `EINVAL` for `MOD`). An epoll file is readable when an interest on its ready list is ready; nesting is
+  limited to 4 levels and loops give `ELOOP`.
 
 **Unifying with platform wait queues.** The platform `wait_queue_t` (`kernel/sched/sched.h`, see
 [drivers/platform.md](drivers/platform.md)) checks a condition under its own spinlock and cannot time out or be
 interrupted. `wait.c` needs no lock of its own today because every caller holds the kernel lock. When it gains a deadline and a "signal pending" check, `linux_wait_queue_t` can become a thin wrapper:
 `linux_wait_queue_sleep` would call `wait_queue_wait` with a condition that reads `entry->woken` or the pending signal
-mask. `linux_io_notify` would be replaced by per-file queues that drivers wake from their interrupt handlers.
+mask.
 
 ## File locks
 Code: `kernel/linux/file_lock.c`. `fcntl` record locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`), open-file-description locks
@@ -175,10 +194,30 @@ Code: `kernel/linux/file_lock.c`. `fcntl` record locks (`F_GETLK`/`F_SETLK`/`F_S
 - Not done: leases (`F_SETLEASE`), mandatory locks, `/proc/locks`. Test: `OCARINA-ABI-LOCKS-OK` (step 6), and the
   step-9 leak test takes and drops locks.
 
+## Sockets
+`socket_syscalls.c` copies addresses, `msghdr` and iovecs (at most `IOV_MAX` = 1024, else `EMSGSIZE`) into the kernel
+and calls the socket's `socket_family_operations_t` (`socket.h`): bind, connect, listen, accept, send, receive,
+shutdown, name, set_option, get_option. Family sockets are files whose `read` is `socket_file_read`. Blocking follows
+Linux: `SO_RCVTIMEO`/`SO_SNDTIMEO` give `EAGAIN` on timeout, a signal gives `EINTR` with a timeout and `ERESTARTSYS`
+without (`sock_intr_errno`), and a blocking connect that times out returns `EINPROGRESS`.
+
+| Family | Notes |
+|--------|-------|
+| AF_INET `SOCK_STREAM` | TCP options `TCP_NODELAY`, `TCP_MAXSEG`, `TCP_CORK`, `TCP_KEEPIDLE/KEEPINTVL/KEEPCNT`, `TCP_QUICKACK`; `SO_LINGER`, `SO_ERROR`, `SO_ACCEPTCONN`; poll masks as Linux `tcp_poll` (`POLLRDHUP`, `POLLHUP` only when both directions are shut); `EPIPE` + `SIGPIPE` unless `MSG_NOSIGNAL`; `MSG_WAITALL`, `MSG_PEEK`; backlog clamped to `SOMAXCONN` 4096; `FIONREAD` |
+| AF_INET `SOCK_DGRAM` | UDP; `SO_BROADCAST` (else `EACCES`), `IP_PKTINFO` control messages, `IP_RECVERR` (ICMP errors also on unconnected sockets, no error queue), `MSG_TRUNC`, `MSG_PEEK`, `FIONREAD` = next datagram size; `IPPROTO_ICMP` datagram sockets give `EACCES` (default `ping_group_range`) |
+| AF_INET `SOCK_RAW` | whole datagrams with the IP header, `IP_HDRINCL`, `ICMP_FILTER` |
+| all AF_INET | `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_RCVBUF`/`SO_SNDBUF` (stored doubled, as Linux reports them; `*FORCE` variants), `SO_BINDTODEVICE`, `SO_TYPE/DOMAIN/PROTOCOL`, `IP_TTL`, `IP_TOS`, `IP_MTU_DISCOVER`, `IP_MTU` |
+| AF_NETLINK `SOCK_RAW`/`SOCK_DGRAM` | `kernel/linux/netlink_socket.c`. `NETLINK_ROUTE`: `RTM_GETLINK` (dump or one by index/`IFLA_IFNAME`), `RTM_GETADDR` and `RTM_GETROUTE` dumps with Linux attributes (`IFLA_STATS64`, `IFA_CACHEINFO`, routes in table 254, host routes as `RTN_LOCAL` in table 255), packed into 3776-byte datagrams ending in `NLMSG_DONE`; `RTM_NEWLINK` (group 1) and `RTM_NEWADDR`/`RTM_DELADDR` (group 5) notifications; other types `EOPNOTSUPP`. `NLM_F_ACK` and error replies as `netlink_ack` (request echoed unless `NETLINK_CAP_ACK`). Port ids hashed per protocol, autobind to the tgid then negative ids; user-to-user unicast and multicast (root). `NETLINK_ADD/DROP_MEMBERSHIP`, `PKTINFO`, `NO_ENOBUFS`, `LIST_MEMBERSHIPS`, `CAP_ACK`, `EXT_ACK`, `GET_STRICT_CHK`; a full receive buffer drops the datagram and the next `recv` gives `ENOBUFS`. `NETLINK_KOBJECT_UEVENT` binds but has no producer yet; `NETLINK_GENERIC` answers `nlctrl` with `ENOENT` (no families until it reaches the shim). `socketpair` gives `EOPNOTSUPP` |
+
+Datagrams sent to a local address are delivered before the send syscall returns. Interface ioctls (`network_ioctl.c`)
+use the 40-byte `struct ifreq`: `SIOCGIFNAME`, `SIOCGIFCONF`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFBRDADDR`,
+`SIOCGIFNETMASK`, `SIOCGIFMETRIC`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFINDEX`, `SIOCGIFTXQLEN`, and as uid 0
+`SIOCSIFFLAGS`, `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFMTU`. `lo` is always index 1.
+
 ## Known gaps
 - Sleeps use nanosecond deadlines, but poll/epoll/futex/timerfd timeouts round to 10 ms ticks. `CLOCK_REALTIME` starts
   from the CMOS clock. There is no vDSO, so `clock_gettime` is a syscall and takes the kernel lock.
-- AF_INET sockets and kernel-side AF_UNIX peers (the in-kernel Wayland server) are re-polled every tick.
+- Kernel-side AF_UNIX peers (the in-kernel Wayland server) are re-polled every tick.
 - No FIFOs (`mknod`, `mkfifo`), no `statfs`, no `inotify`, no `signalfd`, no ptrace, no namespaces.
 - Threads run on all CPUs, but kernel code runs under one kernel lock, so syscalls are serialized
   ([scheduler.md](scheduler.md)).

@@ -100,3 +100,13 @@ static void update_below(const balanced_tree_t *tree, balanced_tree_node_t *root
 void balanced_tree_update_path(balanced_tree_t *tree, const balanced_tree_node_t *node) {
     update_below(tree, tree->root, node);
 }
+
+balanced_tree_node_t *balanced_tree_find(const balanced_tree_t *tree, const balanced_tree_node_t *key) {
+    balanced_tree_node_t *node = tree->root;
+    while (node) {
+        if (tree->less(key, node)) node = node->left;
+        else if (tree->less(node, key)) node = node->right;
+        else return node;
+    }
+    return NULL;
+}

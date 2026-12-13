@@ -18,10 +18,6 @@ kernel/core/stack_protector.c|symbol '__stack_chk_fail' was not declared. Should
 kernel/core/stack_protector.c|symbol '__stack_chk_guard' was not declared. Should it be static?
 kernel/lib/balanced_tree.h|redefinition of struct balanced_tree_node
 kernel/linux/umip.c|cast truncates bits from constant value (80050033 becomes 33)
-kernel/net/core/net.c|symbol 'udp_register' was not declared. Should it be static?
-kernel/net/core/net.h|cast truncates bits from constant value (80008 becomes 8)
-kernel/net/core/net.h|cast truncates bits from constant value (800080 becomes 80)
-kernel/net/core/net.h|cast truncates bits from constant value (80608 becomes 608)
 kernel/sched/sched.c|symbol 'sched_thread_start' was not declared. Should it be static?
 kernel/sched/sched.c|symbol 'sched_user_interrupt_return' was not declared. Should it be static?
 kernel/sched/sched.c|symbol 'scheduler_return_to_user' was not declared. Should it be static?
@@ -36,7 +32,6 @@ userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
 userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
 userspace/alsa_test/alsa_test.c|symbol 'alsa_test_main' was not declared. Should it be static?
 userspace/compositor/compositor.c|symbol 'compositor_main' was not declared. Should it be static?
-userspace/drm_test/drm_test.c|Using plain integer as NULL pointer
 userspace/drm_test/drm_test.c|symbol 'drm_test_main' was not declared. Should it be static?
 userspace/setup/setup_wizard_main.c|Using plain integer as NULL pointer
 userspace/setup/setup_wizard_main.c|symbol 'setup_main' was not declared. Should it be static?

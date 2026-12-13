@@ -7,6 +7,7 @@ source tools/test/boot_helpers.sh
 WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never raise it
 BOOT_TIMEOUT_SECONDS=180 # upper bound only (headroom for a loaded host); a healthy boot stops after its last expected line
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
+ABI_TIMEOUT_SECONDS=360  # step 6 echoes 64 MiB through the host over TCG e1000 (about 2 minutes)
 STACK_SELF_TEST_TIMEOUT_SECONDS=60   # the guest halts after its self-test, so QEMU always runs until this timeout
 FIRMWARE=/usr/share/ovmf/OVMF.fd
 PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED
@@ -22,7 +23,14 @@ bios_checks=(
     "Hello from Linux userspace!|Linux personality (ELF)"
     "Hello from Windows userspace!|Windows personality (PE)"
     "Hello from macOS userspace!|macOS personality (Mach-O)"
-    "[DHCP] IP=|Ethernet: DHCP lease"
+    "OCARINA-NT-SECURITY-OK|NT: own handle table per process, kernel pointers rejected, unknown service fails"
+    "OCARINA-MACH-SECURITY-OK|Mach: kernel pointers rejected, unknown BSD call and Mach trap fail"
+    "OCARINA-FOREIGN-TEARDOWN-OK|NT and Mach exit frees image, stack and handle table"
+    "[net] self-test malformed frames dropped (10 of 10)|IPv4/ARP input drops malformed frames"
+    "[DHCP] self-test: unicast renewal at T1, renewed, lease expired|DHCP renewal and expiry (scripted server)"
+    "[DHCP] eth0 (e1000): IP=10.0.2.15/24 gateway 10.0.2.2|e1000: DHCP lease"
+    "[DHCP] eth0 (e1000): INIT-REBOOT, requesting 10.0.2.15|DHCP: link bounce (QMP set_link) re-requests the lease"
+    "[DHCP] eth0 (e1000): confirmed, IP=10.0.2.15/24|DHCP: lease confirmed after INIT-REBOOT"
     "[comp] listening on|compositor started"
     "[setup] framebuffer mapped|setup wizard rendering"
 )
@@ -34,6 +42,11 @@ uefi_checks=(
     "[DRM] /dev/dri/card0 and /dev/dri/renderD128 registered|DRM device nodes"
     "[drm-test] page flip event received|KMS: dumb buffer scanout + page flip"
     "[drm-test] KMS test passed, console restored|KMS: CRTC restored"
+    "[drm-test] a second client cannot map or close the first one's buffer, PRIME shares it|DRM: handles and mmap offsets per open file, PRIME across files"
+    "[drm-test] only the DRM master modesets, master moves after DROP_MASTER|DRM master: SETCRTC from a non-master is EACCES, SET_MASTER is EBUSY"
+    "[drm-test] the master authenticates a GET_MAGIC token once, leases are refused|DRM: GET_MAGIC and AUTH_MAGIC as in Linux, leases EOPNOTSUPP"
+    "[drm-test] 64 MiB buffer in scatter-gather runs mapped and written|DRM: 64 MiB buffer object backed by scatter-gather runs"
+    "[drm-test] 10000 buffer objects in one file, released on close|DRM: 10000 buffer objects in one file"
 )
 hardware_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization (q35)"
@@ -51,9 +64,9 @@ hardware_checks=(
     "[HDA] codec 0 vendor=|HD Audio: codec found"
     "[HDA] playback DMA running|HD Audio: playback DMA"
     "[HDA] capture DMA running|HD Audio: capture DMA"
-    "(virtio-net): ARP reply from 10.0.2.2|virtio-net transmits and receives"
-    "(rtl8139): ARP reply from 10.0.2.2|RTL8139 transmits and receives"
-    "(e1000e): ARP reply from 10.0.2.2|e1000e transmits and receives"
+    "(virtio-net): IP=10.0.2.15|virtio-net: DHCP lease"
+    "(rtl8139): IP=10.0.2.15|RTL8139: DHCP lease"
+    "(e1000e): IP=10.0.2.15|e1000e: DHCP lease"
     "every buffer within its device's DMA limit|DMA: with 6 GiB of RAM every driver buffer fits its device's DMA limit (AHCI S64A, HDA 64OK, xHCI AC64, RTL8139)"
 )
 virgl_checks=(
@@ -64,6 +77,8 @@ virgl_checks=(
 )
 linux_compatibility_checks=(
     "[linux] driver compatibility layer (Linux 6.18 API)|shim started with built-in Linux drivers"
+    "[linux] self-test: 64 workqueues ran their work on 64 worker threads|shim: 64 workqueues, each with its own worker thread"
+    "[linux] self-test: free_irq during an interrupt storm waited for the sleeping handler|shim: free_irq waits for a sleeping threaded handler in an interrupt storm"
     ": bound to driver virtio-pci|Linux virtio-pci probed the device"
     ": bound to driver virtio_rng|Linux virtio-rng probed the virtio device"
     "(1af4:1005) interrupt: INTx|Linux virtio-pci handler runs on the device interrupt (INTx)"
@@ -92,6 +107,15 @@ abi_checks=(
     "OCARINA-ABI-DESCRIPTORS-OK|Linux ABI: close during a blocking read, pread/pwrite, close_range, atomic pipe writes"
     "OCARINA-ABI-EPOLL-OK|Linux ABI: epoll loops, edge-triggered wake-ups, epoll set outliving its creator"
     "OCARINA-ABI-PATHS-OK|Linux ABI: dot names, symlinks and .., rename rules, removed open directory"
+    "OCARINA-NET-DHCP-OK|network: DHCP writes resolv.conf (name server, search domain) and the default route"
+    "OCARINA-NET-IOCTL-OK|network: SIOCGIF* ioctls, if_nametoindex"
+    "OCARINA-NET-ICMP-OK|network: raw-socket ping to 127.0.0.1 and the gateway"
+    "OCARINA-NET-UDP-OK|network: UDP loopback, MSG_PEEK/TRUNC, sendmmsg/recvmmsg, ECONNREFUSED"
+    "OCARINA-NET-DNS-OK|network: glibc getaddrinfo through a local DNS responder"
+    "OCARINA-NET-TCP-OK|network: TCP loopback, 5% loss, half-close, refused connect, 64 MiB host echo"
+    "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex, clock_adjtime"
+    "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps (getifaddrs, if_nameindex) and RTM_NEWADDR notifications"
+    "OCARINA-BUSYBOX-PING-OK|network: busybox ping 10.0.2.2"
     "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
     "OCARINA-ABI-HARDENING-OK|Linux ABI: hostile registers, TLS, clone flags, mmap at 0, bad ELF entry"
     "OCARINA-ABI-RANDOM-OK|Linux ABI: /dev/urandom chi-square, getrandom, AT_RANDOM differs after exec"
@@ -108,7 +132,7 @@ abi_checks=(
     "OCARINA-BUSYBOX-OK|busybox sh runs"
 )
 leak_checks=(
-    "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, mmap, a 1 TiB reservation with mremap and DONTNEED, files, file locks, DRM buffers"
+    "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, TCP and UDP on loopback, mmap, a 1 TiB reservation with mremap and DONTNEED, files, file locks, DRM buffers, threads racing on one DRM file"
 )
 scheduler_checks=(
     "[SMP] 4 CPUs online|SMP: 4 CPUs schedule threads"
@@ -121,6 +145,9 @@ scheduler_checks=(
     "OCARINA-SCHED-TEARDOWN-OK|fork/exec/exit storm of multithreaded children on 4 CPUs, two execs at once, no leak"
     "OCARINA-SCHED-SHOOTDOWN-OK|mprotect TLB shootdown storm while threads wake each other"
     "OCARINA-SCHED-FUTEX-OK|4 threads on one FUTEX_WAKE_OP word, op encoding, CMP_REQUEUE counts"
+)
+drm_stress_checks=(
+    "OCARINA-DRM-STRESS-OK|DRM: 4 threads on 4 CPUs race GEM_CLOSE, mmap and buffer churn on one file"
 )
 interrupt_checks=(
     "(1b36:0010) interrupt: MSI-X|NVMe: MSI-X"
@@ -209,8 +236,9 @@ check_ubsan() {           # check_ubsan <logs...>
     if [ -z "$unknown" ]; then report PASS "no new UBSAN site ($(wc -l <"$found") known sites hit, see tools/test/ubsan_known.txt)"; else report FAIL "new UBSAN sites"; printf '        %s\n' "$unknown"; fi
 }
 
-# unplug_when_ready <log> <QMP socket> <ready line> <device id>...: once the line is logged, removes the devices over QMP.
-unplug_when_ready() {
+# qmp_when_ready <log> <QMP socket> <ready line> <command>...: once the line is logged, sends each QMP command
+# (JSON text); a number instead of a command waits that many seconds.
+qmp_when_ready() {
     local log="$1" socket="$2" ready="$3"; shift 3
     local deadline=$((SECONDS + BOOT_TIMEOUT_SECONDS))
     until grep -qF -- "$ready" "$log" 2>/dev/null; do
@@ -218,15 +246,18 @@ unplug_when_ready() {
         sleep "$POLL_INTERVAL_SECONDS"
     done
     python3 - "$socket" "$@" <<'PYTHON'
-import json, socket, sys
+import json, socket, sys, time
 connection = socket.socket(socket.AF_UNIX)
 connection.connect(sys.argv[1])
 stream = connection.makefile("rw")
 stream.readline()
-for command in [{"execute": "qmp_capabilities"}] + [{"execute": "device_del", "arguments": {"id": name}} for name in sys.argv[2:]]:
-    stream.write(json.dumps(command) + "\n")
+for command in ['{"execute": "qmp_capabilities"}'] + sys.argv[2:]:
+    if command.isdigit():
+        time.sleep(int(command))
+        continue
+    stream.write(command + "\n")
     stream.flush()
-    stream.readline()
+    while "event" in json.loads(stream.readline()): pass   # wait for the reply: QEMU drops queued commands on disconnect
 PYTHON
 }
 
@@ -344,8 +375,9 @@ if [ "$disks_ready" -eq 1 ]; then
     for image in ext4 fat32; do cp --sparse=always "$work_directory/$image.img" "$work_directory/ubsan-$image.img"; done
 fi
 if [ "$disks_ready" -eq 1 ]; then
-    boot_until "$work_directory/abi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
+    boot_until "$work_directory/abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
         -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M \
+        -netdev user,id=network0,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
 fi
@@ -356,6 +388,10 @@ if [ "$scheduler_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M \
         -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
+    write_expected_lines "$work_directory/drm_stress.expected" "${drm_stress_checks[@]}"
+    boot_until "$work_directory/drm_stress.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/drm_stress.expected" -- \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M -vga virtio \
+        -drive file="$work_directory/drm_stress.img",if=none,id=drm_stress0,format=raw -device ide-hd,drive=drm_stress0,bus=ide.0 &
 fi
 filesystem_disks_ready=0
 if wait "$filesystem_disks_process"; then filesystem_disks_ready=1; fi
@@ -377,12 +413,17 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 &
 fi
 
+# Step 2 bounces the e1000 link over QMP once DHCP has a lease: the client must re-request it (INIT-REBOOT).
+qmp_when_ready "$work_directory/bios.log" "$work_directory/bios-qmp.socket" "[DHCP] eth0 (e1000): IP=" \
+    '{"execute": "set_link", "arguments": {"name": "network0", "up": false}}' 2 \
+    '{"execute": "set_link", "arguments": {"name": "network0", "up": true}}' &
 if [ "$stack_self_test_available" -eq 1 ]; then
     timeout "$STACK_SELF_TEST_TIMEOUT_SECONDS" qemu-system-x86_64 -machine pc -cpu "$PROTECTED_CPU" -m 512M -nic none \
         -cdrom ocarina-stack-self-test.iso -display none -no-reboot -serial file:"$work_directory/stack.log" >/dev/null 2>&1 &
 fi
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
-    -machine pc -cdrom ocarina.iso -m 512M -net nic,model=e1000 -net user &
+    -machine pc -cdrom ocarina.iso -m 512M -qmp unix:"$work_directory/bios-qmp.socket",server,nowait \
+    -netdev user,id=network0 -device e1000,netdev=network0 &
 boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/uefi.expected" -- \
     -machine q35 -cpu "$PROTECTED_CPU" -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
 boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/hardware.expected" -- \
@@ -397,7 +438,8 @@ boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directo
     -audiodev none,id=audio0 -device intel-hda -device hda-duplex,audiodev=audio0 &
 # Step 11: every interrupt-driven driver at once; the USB disk and tablet are unplugged over QMP after the ALSA test.
 for disk in nvme sata virtio; do truncate -s 64M "$work_directory/interrupts_$disk.img"; done
-unplug_when_ready "$work_directory/interrupts.log" "$work_directory/qmp.socket" "[alsa-test] all checks passed" usbdisk usbtablet &
+qmp_when_ready "$work_directory/interrupts.log" "$work_directory/qmp.socket" "[alsa-test] all checks passed" \
+    '{"execute": "device_del", "arguments": {"id": "usbdisk"}}' '{"execute": "device_del", "arguments": {"id": "usbtablet"}}' &
 boot_until "$work_directory/interrupts.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/interrupts.expected" -- \
     -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -m 1G -cdrom ocarina.iso -qmp unix:"$work_directory/qmp.socket",server,nowait \
     -device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0,id=usbtablet \
@@ -443,8 +485,9 @@ fi
 ubsan_boots_started=0
 if wait "$ubsan_build_process"; then
     if [ "$disks_ready" -eq 1 ]; then
-        boot_until "$work_directory/ubsan_abi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-            -machine pc -cdrom ubsan/ocarina-ubsan.iso -m 512M -net nic,model=e1000 -net user \
+        boot_until "$work_directory/ubsan_abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
+            -machine pc -cdrom ubsan/ocarina-ubsan.iso -m 512M \
+            -netdev user,id=network0,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
             -drive file="$work_directory/ubsan-ext4.img",if=ide,index=0,format=raw \
             -drive file="$work_directory/ubsan-fat32.img",if=ide,index=1,format=raw &
     fi
@@ -466,6 +509,7 @@ wait
 
 echo "== 2. BIOS boot (e1000 network)"
 report_checks "$work_directory/bios.log" "${bios_checks[@]}"
+expect_line_count "$work_directory/bios.log" "OCARINA-NT-SECURITY-OK" 2 "NT: both wintest processes passed"
 expect_no_crash "$work_directory/bios.log" "no CPU exception"
 
 echo "== 3. UEFI boot (VirtIO-GPU, DRM/KMS)"
@@ -517,6 +561,9 @@ if [ "$scheduler_disk_ready" -eq 1 ]; then
     report_checks "$work_directory/scheduler.log" "${scheduler_checks[@]}"
     grep -ao 'OCARINA-SCHED-[A-Z]*-[A-Z]* .*' "$work_directory/scheduler.log" | sed 's/^/        /'
     expect_no_crash "$work_directory/scheduler.log" "no CPU exception (scheduler)"
+    report_checks "$work_directory/drm_stress.log" "${drm_stress_checks[@]}"
+    grep -ao 'OCARINA-DRM-STRESS-[A-Z]* .*' "$work_directory/drm_stress.log" | sed 's/^/        /'
+    expect_no_crash "$work_directory/drm_stress.log" "no CPU exception (DRM stress)"
 else
     report FAIL "scheduler test disk (see tools/test/make_scheduler_disk.sh)"
     tail -5 "$work_directory/scheduler_disk.log"

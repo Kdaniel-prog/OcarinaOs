@@ -1,4 +1,5 @@
 /* userspace/drm_test/drm_test.c — DRM smoke test: KMS dumb-buffer scanout on card0, virgl context on renderD128 (see docs/drivers/graphics.md). */
+#include <stddef.h>
 #include "syscall.h"
 #include "drm_uapi.h"
 
@@ -19,6 +20,16 @@
 #define BYTES_PER_PIXEL           4
 #define PATTERN_MASK              0xFF
 #define COLOR_DEPTH               24
+#define DRM_PAGE_SIZE             4096
+#define ISOLATION_PATTERN         0x15014700u
+#define MANY_OBJECTS              10000
+#define SMALL_DUMB_SIDE           32
+#define LARGE_DUMB_SIDE           4096    /* 64 MiB: 32 runs of 2 MiB, mapped page by page */
+#define ENOENT                    2
+#define EACCES                    13
+#define EBUSY                     16
+#define EINVAL                    22
+#define EOPNOTSUPP                95
 
 typedef struct {
     uint32_t handle;
@@ -75,7 +86,7 @@ static int dumb_buffer_create(int card, const struct drm_mode_modeinfo *mode, ui
     if (drm_ioctl(card, DRM_IOCTL_MODE_MAP_DUMB, &map)) return fail("MODE_MAP_DUMB");
     buffer->handle = create.handle;
     buffer->size = create.size;
-    buffer->pixels = (uint32_t *)sys_mmap(0, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (int64_t)map.offset);
+    buffer->pixels = (uint32_t *)sys_mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (int64_t)map.offset);
     if ((int64_t)buffer->pixels < 0) return fail("mmap of dumb buffer");
     for (uint32_t row = 0; row < create.height; row++)
         for (uint32_t column = 0; column < create.width; column++)
@@ -167,6 +178,130 @@ static int modeset_test(int card) {
     return 1;
 }
 
+/* Through PRIME the second file gets its own handle to the same object, with the same fake offset (Linux drm_prime.c). */
+static int prime_share_check(int card, int other, uint32_t handle, uint64_t offset) {
+    struct drm_prime_handle export = { handle, DRM_CLOEXEC | DRM_RDWR, -1 };
+    if (drm_ioctl(card, DRM_IOCTL_PRIME_HANDLE_TO_FD, &export)) return fail("PRIME_HANDLE_TO_FD");
+    struct drm_prime_handle import = { 0, 0, export.fd };
+    int64_t result = drm_ioctl(other, DRM_IOCTL_PRIME_FD_TO_HANDLE, &import);
+    sys_close(export.fd);
+    if (result) return fail("PRIME_FD_TO_HANDLE in a second file");
+    struct drm_mode_map_dumb map = { import.handle, 0, 0 };
+    if (drm_ioctl(other, DRM_IOCTL_MODE_MAP_DUMB, &map) || map.offset != offset) return fail("MAP_DUMB of an imported buffer");
+    uint32_t *pixels = (uint32_t *)sys_mmap(NULL, DRM_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, other, (int64_t)offset);
+    if ((int64_t)pixels < 0 || pixels[0] != ISOLATION_PATTERN) return fail("mmap of an imported buffer");
+    sys_munmap(pixels, DRM_PAGE_SIZE);
+    struct drm_gem_close close = { import.handle, 0 };
+    return drm_ioctl(other, DRM_IOCTL_GEM_CLOSE, &close) == 0 ? 1 : fail("GEM_CLOSE of an imported buffer");
+}
+
+/* Each open file is its own DRM client (GFX-1, REV-4): a second one can neither map nor name the first one's buffer. */
+static int foreign_access_check(int card, int other, uint32_t handle, uint64_t offset) {
+    struct drm_mode_map_dumb map = { handle, 0, 0 };
+    if (drm_ioctl(other, DRM_IOCTL_MODE_MAP_DUMB, &map) != -ENOENT) return fail("MAP_DUMB of a foreign handle is not ENOENT");
+    if ((int64_t)sys_mmap(NULL, DRM_PAGE_SIZE, PROT_READ, MAP_SHARED, other, (int64_t)offset) != -EACCES)
+        return fail("mmap of a foreign buffer is not EACCES");
+    struct drm_gem_close close = { handle, 0 };
+    if (drm_ioctl(other, DRM_IOCTL_GEM_CLOSE, &close) != -EINVAL) return fail("GEM_CLOSE of a foreign handle is not EINVAL");
+    return prime_share_check(card, other, handle, offset);
+}
+
+/* GFX-1: only the master modesets, and master moves only after its holder drops it (Linux drm_auth.c). */
+static int master_check(int card, int other) {
+    struct drm_mode_crtc crtc;
+    mem_set(&crtc, 0, sizeof(crtc));
+    if (drm_ioctl(other, DRM_IOCTL_MODE_SETCRTC, &crtc) != -EACCES) return fail("SETCRTC from a non-master is not EACCES");
+    if (drm_ioctl(other, DRM_IOCTL_SET_MASTER, NULL) != -EBUSY) return fail("SET_MASTER while another file is master is not EBUSY");
+    if (drm_ioctl(card, DRM_IOCTL_DROP_MASTER, NULL) || drm_ioctl(other, DRM_IOCTL_SET_MASTER, NULL) ||
+        drm_ioctl(other, DRM_IOCTL_DROP_MASTER, NULL) || drm_ioctl(card, DRM_IOCTL_SET_MASTER, NULL))
+        return fail("DRM master hand-over");
+    serial_log("[drm-test] only the DRM master modesets, master moves after DROP_MASTER\n");
+    return 1;
+}
+
+/* GFX-1: the master authenticates a GET_MAGIC token once (Linux drm_authmagic); leases are not supported. */
+static int authentication_check(int card, int other) {
+    struct drm_auth auth = { 0 };
+    if (drm_ioctl(other, DRM_IOCTL_GET_MAGIC, &auth) || !auth.magic) return fail("GET_MAGIC");
+    if (drm_ioctl(other, DRM_IOCTL_AUTH_MAGIC, &auth) != -EACCES) return fail("AUTH_MAGIC from a non-master is not EACCES");
+    if (drm_ioctl(card, DRM_IOCTL_AUTH_MAGIC, &auth)) return fail("AUTH_MAGIC");
+    if (drm_ioctl(card, DRM_IOCTL_AUTH_MAGIC, &auth) != -EINVAL) return fail("AUTH_MAGIC of a used token is not EINVAL");
+    struct drm_mode_create_lease lease;
+    mem_set(&lease, 0, sizeof(lease));
+    if (drm_ioctl(card, DRM_IOCTL_MODE_CREATE_LEASE, &lease) != -EOPNOTSUPP) return fail("CREATE_LEASE is not EOPNOTSUPP");
+    serial_log("[drm-test] the master authenticates a GET_MAGIC token once, leases are refused\n");
+    return 1;
+}
+
+static int isolation_check(int card) {
+    struct drm_mode_create_dumb create;
+    mem_set(&create, 0, sizeof(create));
+    create.width = create.height = TEXTURE_SIZE;
+    create.bpp = BYTES_PER_PIXEL * 8;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_CREATE_DUMB, &create)) return fail("MODE_CREATE_DUMB (isolation)");
+    struct drm_mode_map_dumb map = { create.handle, 0, 0 };
+    uint32_t *pixels = drm_ioctl(card, DRM_IOCTL_MODE_MAP_DUMB, &map) ? (uint32_t *)-1
+        : (uint32_t *)sys_mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (int64_t)map.offset);
+    int other = (int)sys_open("/dev/dri/card0", O_RDWR);
+    int passed = (int64_t)pixels >= 0 && other >= 0;
+    if (passed) {
+        pixels[0] = ISOLATION_PATTERN;
+        passed = foreign_access_check(card, other, create.handle, map.offset) && master_check(card, other) &&
+                 authentication_check(card, other);
+    } else {
+        fail("map or second open (isolation)");
+    }
+    if ((int64_t)pixels >= 0) sys_munmap(pixels, create.size);
+    if (other >= 0) sys_close(other);
+    struct drm_mode_destroy_dumb destroy = { create.handle };
+    drm_ioctl(card, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+    if (passed) serial_log("[drm-test] a second client cannot map or close the first one's buffer, PRIME shares it\n");
+    return passed;
+}
+
+static int dumb_create(int card, uint32_t side, struct drm_mode_create_dumb *create) {
+    mem_set(create, 0, sizeof(*create));
+    create->width = create->height = side;
+    create->bpp = BYTES_PER_PIXEL * 8;
+    return drm_ioctl(card, DRM_IOCTL_MODE_CREATE_DUMB, create) == 0;
+}
+
+/* REV-23: handle tables grow with use; closing the file frees every object at once. */
+static int many_objects_check(void) {
+    int card = (int)sys_open("/dev/dri/card0", O_RDWR);
+    if (card < 0) return fail("open card0 (many objects)");
+    struct drm_mode_create_dumb create;
+    uint32_t created = 0;
+    while (created < MANY_OBJECTS && dumb_create(card, SMALL_DUMB_SIDE, &create)) created++;
+    sys_close(card);
+    if (created < MANY_OBJECTS) return fail("10000 buffer objects in one file");
+    log_number("[drm-test] ", created, " buffer objects in one file, released on close\n");
+    return 1;
+}
+
+/* A buffer larger than one 2 MiB run: first, middle and last pages written through one mapping and read back. */
+static int large_buffer_check(int card) {
+    struct drm_mode_create_dumb create;
+    if (!dumb_create(card, LARGE_DUMB_SIDE, &create)) return fail("MODE_CREATE_DUMB (64 MiB)");
+    struct drm_mode_map_dumb map = { create.handle, 0, 0 };
+    uint32_t *pixels = drm_ioctl(card, DRM_IOCTL_MODE_MAP_DUMB, &map) ? (uint32_t *)-1
+        : (uint32_t *)sys_mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (int64_t)map.offset);
+    int passed = (int64_t)pixels >= 0;
+    uint64_t last = create.size / BYTES_PER_PIXEL - 1;
+    if (passed) {
+        pixels[0] = ISOLATION_PATTERN;
+        pixels[last / 2] = ISOLATION_PATTERN + 1;
+        pixels[last] = ISOLATION_PATTERN + 2;
+        passed = pixels[0] == ISOLATION_PATTERN && pixels[last / 2] == ISOLATION_PATTERN + 1 && pixels[last] == ISOLATION_PATTERN + 2;
+        sys_munmap(pixels, create.size);
+    }
+    struct drm_mode_destroy_dumb destroy = { create.handle };
+    drm_ioctl(card, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+    if (!passed) return fail("64 MiB buffer mapped across its runs");
+    serial_log("[drm-test] 64 MiB buffer in scatter-gather runs mapped and written\n");
+    return 1;
+}
+
 static int parameter_get(int render, uint64_t parameter, int *value) {
     struct drm_virtgpu_getparam request = { parameter, (uint64_t)value };
     return drm_ioctl(render, DRM_IOCTL_VIRTGPU_GETPARAM, &request) == 0;
@@ -245,7 +380,8 @@ void drm_test_main(void) {
         serial_log("[drm-test] no /dev/dri/card0, skipped\n");
         return;
     }
-    int passed = version_check(card) && modeset_test(card);
+    int passed = version_check(card) && modeset_test(card) && isolation_check(card) && large_buffer_check(card) &&
+                 many_objects_check();
     sys_close(card);
     if (passed && render_test()) serial_log("[drm-test] all checks passed\n");
 }

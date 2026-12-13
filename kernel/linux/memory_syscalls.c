@@ -7,6 +7,11 @@
 
 static uint64_t page_up(uint64_t value) { return (value + PAGE_MASK) & ~PAGE_MASK; }
 
+/* Like Linux drm_gem_mmap_obj and dma_buf_mmap_internal: the mapping must fit inside the buffer. */
+static int buffer_range_valid(const vnode_t *vn, uint64_t offset, uint64_t length) {
+    return offset < vn->size && page_up(length) <= vn->size - offset;
+}
+
 /* Maps request.vnode (the caller holds a reference) at request.file_offset as a device, shared or private region. */
 static int64_t file_map(address_space_t *space, region_request_t request, uint64_t map_type) {
     vnode_t *vn = request.vnode;
@@ -66,14 +71,18 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
     if ((file->status_flags & O_ACCMODE) == O_WRONLY) return -EACCES;
     request.write_denied = map_type != MAP_PRIVATE && (file->status_flags & O_ACCMODE) != O_RDWR;
     if (request.write_denied && (protection & PROT_WRITE)) return -EACCES;
+    /* GEM objects and dma-bufs have no private copy: Linux drm_gem_shmem_mmap refuses copy-on-write mappings. */
+    int device_memory = vn->ops && (vn->ops->mmap_redirect || (vn->ops->page && !vn->ops->read));
+    if (device_memory && map_type == MAP_PRIVATE) return -EINVAL;
     if (vn->ops && vn->ops->mmap_redirect) {
-        if (!(vn = vn->ops->mmap_redirect(vn, &offset))) return -EINVAL;
+        int error = -EINVAL;
+        if (!(vn = vn->ops->mmap_redirect(file, &offset, &error))) return error;
     } else {
         vnode_retain(vn);
     }
     request.vnode       = vn;
     request.file_offset = offset;
-    int64_t mapped = file_map(space, request, map_type);
+    int64_t mapped = device_memory && !buffer_range_valid(vn, offset, length) ? -EINVAL : file_map(space, request, map_type);
     vnode_release(vn);
     return mapped;
 }

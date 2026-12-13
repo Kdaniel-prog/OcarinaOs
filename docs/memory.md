@@ -102,14 +102,15 @@ grows with demand (up to free RAM) and costs nothing it does not use. Slab pages
 - **Locking.** One spinlock per cache (`spinlock_acquire_save`), taken before the PMM lock; counters are atomic.
 - Network packets do not use the heap: drivers receive into their DMA rings and the stack works on static frames.
 - **No fixed object pools** for AF_UNIX sockets (endpoint from the 1008-byte class + a one-page receive ring, on a list
-  for path lookup) and `/dev/shm` objects: they are allocated per object. The Windows handle table is still one
-  global array (moves to per-process tables with SEC-4).
+  for path lookup) and `/dev/shm` objects: they are allocated per object. NT handle tables are per process, allocated
+  on the first open and grown by doubling (see [security.md](security.md#nt-and-mach-personalities-sec-4)).
 
 ## User memory: copy-on-write and the page cache
 
 User address spaces live in `kernel/linux/address_space.c`; pages are mapped on the first fault (demand paging). Two
-software bits in each PTE say what the mapping owns: `PTE_OWNED_PAGE` (the PTE holds one PMM reference, dropped on
-unmap) and `PTE_COPY_ON_WRITE` (the page is shared read-only; a write gets a private copy).
+software bits in each PTE say what the mapping owns: `VMM_OWNED_PAGE` (the PTE holds one PMM reference, dropped on
+unmap) and `PTE_COPY_ON_WRITE` (the page is shared read-only; a write gets a private copy). The PE and Mach-O loaders
+map their pages owned too, so `vmm_release_user_pagemap` frees the user half of any personality's page map.
 
 - **fork** shares every private page: one more reference, both PTEs read-only + copy-on-write, one TLB flush. A
   write fault copies the page, unless the faulting space holds the only reference, then the PTE just becomes writable.

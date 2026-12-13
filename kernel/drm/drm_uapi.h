@@ -19,6 +19,7 @@
     (((uint32_t)(direction) << DRM_IOCTL_DIRECTION_SHIFT) | ((uint32_t)(size) << DRM_IOCTL_SIZE_SHIFT) | \
      ((uint32_t)DRM_IOCTL_BASE << DRM_IOCTL_TYPE_SHIFT) | (uint32_t)(number))
 #define DRM_IO(number)          DRM_IOC(0, number, 0)
+#define DRM_IOR(number, type)   DRM_IOC(DRM_IOCTL_DIRECTION_READ, number, sizeof(type))
 #define DRM_IOW(number, type)   DRM_IOC(DRM_IOCTL_DIRECTION_WRITE, number, sizeof(type))
 #define DRM_IOWR(number, type)  DRM_IOC(DRM_IOCTL_DIRECTION_WRITE | DRM_IOCTL_DIRECTION_READ, number, sizeof(type))
 
@@ -39,6 +40,11 @@ struct drm_gem_close { uint32_t handle; uint32_t pad; };
 struct drm_get_cap { uint64_t capability; uint64_t value; };
 struct drm_set_client_cap { uint64_t capability; uint64_t value; };
 struct drm_prime_handle { uint32_t handle; uint32_t flags; int32_t fd; };
+struct drm_auth { uint32_t magic; };
+struct drm_mode_create_lease { uint64_t object_ids; uint32_t object_count; uint32_t flags; uint32_t lessee_id; uint32_t fd; };
+struct drm_mode_list_lessees { uint32_t count_lessees; uint32_t pad; uint64_t lessees_ptr; };
+struct drm_mode_get_lease { uint32_t count_objects; uint32_t pad; uint64_t objects_ptr; };
+struct drm_mode_revoke_lease { uint32_t lessee_id; };
 
 struct drm_event { uint32_t type; uint32_t length; };
 struct drm_event_vblank {
@@ -318,14 +324,20 @@ struct drm_virtgpu_context_init { uint32_t num_params; uint32_t pad; uint64_t ct
 
 /* ioctl numbers */
 #define DRM_IOCTL_VERSION              DRM_IOWR(0x00, struct drm_version)
+#define DRM_IOCTL_GET_MAGIC            DRM_IOR(0x02, struct drm_auth)
 #define DRM_IOCTL_GEM_CLOSE            DRM_IOW(0x09, struct drm_gem_close)
 #define DRM_IOCTL_GET_CAP              DRM_IOWR(0x0c, struct drm_get_cap)
 #define DRM_IOCTL_SET_CLIENT_CAP       DRM_IOW(0x0d, struct drm_set_client_cap)
+#define DRM_IOCTL_AUTH_MAGIC           DRM_IOW(0x11, struct drm_auth)
 #define DRM_IOCTL_SET_MASTER           DRM_IO(0x1e)
 #define DRM_IOCTL_DROP_MASTER          DRM_IO(0x1f)
 #define DRM_IOCTL_PRIME_HANDLE_TO_FD   DRM_IOWR(0x2d, struct drm_prime_handle)
 #define DRM_IOCTL_PRIME_FD_TO_HANDLE   DRM_IOWR(0x2e, struct drm_prime_handle)
 #define DRM_IOCTL_MODE_GETRESOURCES    DRM_IOWR(0xA0, struct drm_mode_card_res)
+#define DRM_IOCTL_MODE_CREATE_LEASE    DRM_IOWR(0xC6, struct drm_mode_create_lease)
+#define DRM_IOCTL_MODE_LIST_LESSEES    DRM_IOWR(0xC7, struct drm_mode_list_lessees)
+#define DRM_IOCTL_MODE_GET_LEASE       DRM_IOWR(0xC8, struct drm_mode_get_lease)
+#define DRM_IOCTL_MODE_REVOKE_LEASE    DRM_IOWR(0xC9, struct drm_mode_revoke_lease)
 #define DRM_IOCTL_MODE_GETCRTC         DRM_IOWR(0xA1, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_SETCRTC         DRM_IOWR(0xA2, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_GETENCODER      DRM_IOWR(0xA6, struct drm_mode_get_encoder)

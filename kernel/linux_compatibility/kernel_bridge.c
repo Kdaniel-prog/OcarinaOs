@@ -14,18 +14,9 @@
 #include "../net/core/network_interface.h"
 
 #define PAGE_BYTES            4096ULL
-#define DRIVER_THREAD_LIMIT   16
 #define PCI_OFFSET_COMMAND_REGISTER   0x04
 #define PCI_COMMAND_INTX_DISABLE      0x0400
 #define LINUX_INTERRUPT_SLOTS         64   /* PCI_MAXIMUM_DEVICES in hal/bus/pci.c */
-
-typedef struct {
-    thread_t     *thread;
-    void        (*entry)(void *argument);
-    void         *argument;
-} driver_thread_t;
-
-static driver_thread_t driver_threads[DRIVER_THREAD_LIMIT];
 
 void *linux_compatibility_heap_allocate(unsigned long size) {
     return heap_allocate(size, MEMORY_TAG_LINUX_COMPATIBILITY);
@@ -104,37 +95,33 @@ long linux_compatibility_realtime_offset_nanoseconds(void) {
     return system_timer_realtime_offset();
 }
 
-static driver_thread_t *driver_thread_find(const thread_t *thread) {
-    for (int slot = 0; slot < DRIVER_THREAD_LIMIT; slot++)
-        if (driver_threads[slot].thread == thread) return &driver_threads[slot];
-    return (driver_thread_t *)0;
-}
+/* Implemented by the shim (scheduling.c); weak, because the default kernel links the bridge without the shim. */
+#pragma weak linux_compatibility_task_main
+void linux_compatibility_task_main(void *task);
 
 static void driver_thread_trampoline(void) {
-    driver_thread_t *self = driver_thread_find(sched_current());
-    self->entry(self->argument);
-    self->thread = (thread_t *)0;
-    thread_exit();
+    linux_compatibility_task_main(sched_current()->linux_compatibility_task);
+    thread_exit();   // the kernel services thread frees the thread and its process
 }
 
-void *linux_compatibility_thread_start(void (*entry)(void *argument), void *argument) {
-    driver_thread_t *slot = driver_thread_find((thread_t *)0);
-    if (!slot) return (void *)0;
+/* The thread runs linux_compatibility_task_main(task); there is no limit on the number of threads. */
+void *linux_compatibility_thread_start(void *task) {
     process_t *process = process_create(PERSONALITY_KERNEL);
-    if (!process) return (void *)0;
-    thread_t *thread = thread_create(process, driver_thread_trampoline);
-    if (!thread) return (void *)0;
-    slot->thread       = thread;
-    slot->entry        = entry;
-    slot->argument     = argument;
+    thread_t *thread = process ? thread_create(process, driver_thread_trampoline) : (thread_t *)0;
+    if (!thread) {
+        if (process) process_release(process);
+        return (void *)0;
+    }
+    thread->linux_compatibility_task = task;
     sched_add_thread(thread);
     return thread;
 }
 
-void *linux_compatibility_thread_argument(void) {
-    driver_thread_t *self = driver_thread_find(sched_current());
-    return self ? self->argument : (void *)0;
-}
+void *linux_compatibility_thread_current(void) { return sched_current(); }
+
+void *linux_compatibility_thread_task(void) { return sched_current()->linux_compatibility_task; }
+
+void linux_compatibility_thread_set_task(void *task) { sched_current()->linux_compatibility_task = task; }
 
 /* Callers re-check their condition: the scheduler may return early, and a wake before the block is kept (docs/scheduler.md). */
 void linux_compatibility_thread_block(unsigned long wake_tick) {
@@ -277,16 +264,21 @@ static const network_driver_operations_t linux_network_operations = {
 };
 
 void *linux_compatibility_network_register(const unsigned char *mac_address, void *netdev) {
-    return network_interface_register("linux", mac_address, &linux_network_operations, netdev);
+    network_interface_t *interface = network_interface_register("linux", mac_address, &linux_network_operations, netdev);
+    if (interface) interface->interrupt_driven = 1;   // frames and link changes are pushed, never polled
+    return interface;
 }
+
+void linux_compatibility_network_link_changed(void) { network_request_service(); }
 
 /* kernel/net has no interface removal; the interface stays registered but loses its netdev and its link. */
 void linux_compatibility_network_unregister(void *interface) {
     network_interface_t *network_interface = interface;
     network_interface->driver_context = (void *)0;
-    network_interface_refresh_link(network_interface);
+    linux_compatibility_network_link_changed();
 }
 
 void linux_compatibility_network_receive(void *interface, const void *frame, unsigned int length) {
-    network_interface_receive(interface, frame, (uint16_t)length);
+    // A Linux driver may hand over a frame while the stack is still transmitting (mac80211_hwsim does): defer it.
+    network_interface_receive_deferred(interface, frame, length);
 }

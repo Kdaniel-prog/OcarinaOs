@@ -17,7 +17,7 @@ Kernel code never dereferences a user pointer. Every read or write of user memor
 | `user_compare_exchange_uint32(user_address, &expected, desired)` | `lock cmpxchg` on an aligned user word; `expected` receives the old value; 0, or `-EFAULT` (robust futexes) |
 | `user_range_valid(address, length)` | 1 if the range is non-NULL and lies below `USER_SPACE_END`; touches nothing (Linux `access_ok`) |
 
-The NT and Mach personalities use the same helpers (SEC-4 ports the rest of those personalities onto them).
+The NT and Mach personalities use the same helpers (see [NT and Mach personalities](#nt-and-mach-personalities-sec-4)).
 Linux syscall helpers built on top: `linux_copy_path_from_user` (`-EFAULT`, `-ENAMETOOLONG`, `-ENOENT` for an empty
 path) and `linux_resolve_path(dirfd, user_path, out)` in `kernel/linux/task.c`.
 
@@ -74,7 +74,34 @@ User input must never make the kernel fault. The cases and what Linux does, whic
 
 `signal_force` follows Linux `force_sig_info`: a forced signal that is blocked or ignored gets the default action, so
 a SIGSEGV raised while the SIGSEGV handler runs, or a handler address that is itself bad, ends the process instead of
-looping. The NT and Mach personalities return to user mode without this check yet (SEC-4).
+looping. The NT and Mach personalities have no signals: `syscall_handle` runs the same check after their calls and
+ends the process instead (`process_exit_current`, status 139).
+
+## NT and Mach personalities (SEC-4)
+The NT personality only runs small PE tools (Windows games use Wine on the Linux ABI, see
+[architecture.md](architecture.md)), so it stays small; what exists follows these rules:
+- **Every pointer goes through the helpers.** `NtWriteFile`, `NtReadFile` and BSD `write` check the whole range with
+  `user_range_valid` first, so a kernel address fails before any byte moves: `STATUS_ACCESS_VIOLATION`, or `EFAULT`
+  for BSD. `NtCreateFile` closes the new handle again when it cannot store it.
+- **Per-process handle tables** (`kernel/windows/handle.c`): a growable array with a free list, O(1) insert, lookup and
+  close, amortized O(1) growth by doubling. Handle values are `(slot + 1) * 4`, as in NT; the table is allocated on
+  the first open and capped at 4096 handles. An entry holds an `open_file_t`, the same open file description as Linux,
+  and `NtCreateFile` opens regular files only (devices and pipes block on Linux wait queues).
+- **One process teardown** (`process_release` in `kernel/sched/process.c`) for every personality: the personality's
+  release hook (NT: close every handle), then `vmm_release_user_pagemap` frees every page the page map owns
+  (`VMM_OWNED_PAGE`), the page tables and the PML4, then the PCB. Linux reaches it from `process_put` after its own
+  address space is gone; kernel, NT and Mach processes when the reaper frees their last thread.
+- **Exit**: NT and Mach processes are single-threaded. `NtTerminateProcess`, BSD `exit`, a user-mode CPU exception
+  and a bad register state on syscall return all end in `process_exit_current`, which logs
+  `[PROC] pid N exited with status S`; the reaper then releases the process.
+- **Unknown calls fail.** An unknown NT service returns `STATUS_INVALID_SYSTEM_SERVICE` (Windows `KiSystemService`).
+  An unknown BSD call returns `ENOSYS`; an unknown Mach trap returns `KERN_INVALID_ARGUMENT`, the result of XNU's
+  `kern_invalid` (XNU on x86-64 raises `EXC_SYSCALL` instead, but there are no exception ports). BSD errors use the
+  XNU convention: positive errno in RAX with the carry flag set. `mach_msg` returns `MACH_SEND_INVALID_DEST`, since
+  there are no ports.
+- **Loaders**: every PE section and Mach-O segment must lie inside user space, load commands and the section table
+  must lie inside the file, and the entry point must be a user address, so an image can never map pages into the
+  kernel half of its page map.
 
 ## Kernel page tables (SEC-3)
 - **Limine base revision 3** (`hal/platform/limine_requests.c`; `kmain` stops if the bootloader does not honour it):
@@ -175,6 +202,13 @@ The bootstrap CPU prints what it enabled, for example `[CPU] SMEP SMAP UMIP on`,
   non-canonical TLS in `clone` and `arch_prctl`, `EINVAL` for `CLONE_NEWUSER`, `clone3` with `CLONE_NEWNS` and with a
   signal in `flags`, `EPERM` for `MAP_FIXED` at 0, `ENOMEM` for `MAP_FIXED` on the last canonical page, success at
   64 KiB, and that an ELF with a non-canonical entry point is rejected.
+- `OCARINA-NT-SECURITY-OK` (step 2, printed by both of the two `wintest.exe` processes): a write from a kernel
+  pointer, a read into one and an `NtCreateFile` that stores the handle at one fail with `STATUS_ACCESS_VIOLATION`;
+  handle 4 is invalid before the first open even though the other process holds its own handle 4 open; the first open
+  gets handle 4 and reads `MZ`; service 0xFFF returns `STATUS_INVALID_SYSTEM_SERVICE`. The handle stays open at exit.
+  `OCARINA-MACH-SECURITY-OK` (`mactest`): a write from a kernel pointer gets `EFAULT` with the carry flag, BSD call 500
+  `ENOSYS`, Mach trap -100 `KERN_INVALID_ARGUMENT`. `OCARINA-FOREIGN-TEARDOWN-OK`: after the last NT or Mach process
+  is freed, no page and no heap byte is charged to `MEMORY_TAG_WINDOWS` or `MEMORY_TAG_MACOS`.
 - `OCARINA-WX-OK` (steps 2 and 3): the page-table self-test above. `OCARINA-RANDOM-KAT-OK` (step 2): the
   ChaCha20/BLAKE2s known-answer test.
 - `OCARINA-ABI-RANDOM-OK` (step 6): 64 KiB from `/dev/urandom` pass a chi-square test (255 degrees of freedom, limit

@@ -25,25 +25,44 @@
 #define EINVAL          22
 #define EMFILE          24
 #define ENOTTY          25
+#define ENOSPC          28
 #define ESPIPE          29
 #define EPIPE           32
+#define EDOM            33
 #define ERANGE          34
 #define EDEADLK         35
 #define ENAMETOOLONG    36
 #define ENOLCK          37
 #define ENOSYS          38
 #define ELOOP           40
+#define ENONET          64
+#define EPROTO          71
 #define EOVERFLOW       75
 #define EBADFD          77
 #define ENOTSOCK        88
+#define EDESTADDRREQ    89
+#define EMSGSIZE        90
+#define EPROTOTYPE      91
+#define ENOPROTOOPT     92
 #define EPROTONOSUPPORT 93
+#define ESOCKTNOSUPPORT 94
+#define EOPNOTSUPP      95
 #define EAFNOSUPPORT    97
 #define EADDRINUSE      98
+#define EADDRNOTAVAIL   99
+#define ENETDOWN       100
+#define ENETUNREACH    101
+#define ECONNABORTED   103
+#define ECONNRESET     104
+#define ENOBUFS        105
 #define ETOOMANYREFS   109
 #define EISCONN        106
 #define ENOTCONN       107
 #define ETIMEDOUT      110
 #define ECONNREFUSED   111
+#define EHOSTDOWN      112
+#define EHOSTUNREACH   113
+#define EALREADY       114
 #define EINPROGRESS    115
 #define ERESTARTSYS    512   /* kernel internal: restart if the handler has SA_RESTART */
 
@@ -147,6 +166,20 @@ struct linux_dirent64 {
 /* ── time ── */
 struct timespec { int64_t tv_sec; int64_t tv_nsec; };
 struct timeval  { int64_t tv_sec; int64_t tv_usec; };
+struct timezone { int32_t tz_minuteswest; int32_t tz_dsttime; };
+/* struct __kernel_timex (adjtimex, clock_adjtime): 208 bytes. */
+struct timex {
+    uint32_t modes; int32_t padding0;
+    int64_t  offset, freq, maxerror, esterror;
+    int32_t  status; int32_t padding1;
+    int64_t  constant, precision, tolerance;
+    struct timeval time;
+    int64_t  tick, ppsfreq, jitter;
+    int32_t  shift; int32_t padding2;
+    int64_t  stabil, jitcnt, calcnt, errcnt, stbcnt;
+    int32_t  tai;
+    int32_t  padding3[11];
+};
 struct itimerspec { struct timespec it_interval; struct timespec it_value; };
 #define CLOCK_REALTIME           0
 #define CLOCK_MONOTONIC          1
@@ -164,6 +197,7 @@ struct pollfd { int32_t fd; int16_t events; int16_t revents; };
 #define POLLNVAL   0x0020
 #define POLLRDNORM 0x0040
 #define POLLWRNORM 0x0100
+#define POLLRDHUP  0x2000
 #define FD_SETSIZE 1024
 struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define EPOLL_CTL_ADD 1
@@ -171,6 +205,8 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define EPOLL_CTL_MOD 3
 #define EPOLLET      (1U << 31)
 #define EPOLLONESHOT (1U << 30)
+#define EPOLLWAKEUP  (1U << 29)
+#define EPOLLEXCLUSIVE (1U << 28)
 
 /* ── signals (asm/signal.h, asm-generic/siginfo.h) ── */
 #define SIGQUIT    3
@@ -365,25 +401,59 @@ struct winsize { uint16_t ws_row, ws_col, ws_xpixel, ws_ypixel; };
 struct termios { uint32_t c_iflag, c_oflag, c_cflag, c_lflag; uint8_t c_line; uint8_t c_cc[19]; };
 
 /* ── sockets ── */
-#define AF_UNIX   1
-#define AF_INET   2
+#define AF_UNSPEC  0
+#define AF_UNIX    1
+#define AF_INET    2
+#define AF_NETLINK 16
 #define SOCK_STREAM    1
 #define SOCK_DGRAM     2
+#define SOCK_RAW       3
 #define SOCK_TYPE_MASK 0xF
 #define SOCK_NONBLOCK  O_NONBLOCK
 #define SOCK_CLOEXEC   O_CLOEXEC
 #define SOL_SOCKET 1
 #define SCM_RIGHTS 1
-#define SO_TYPE    3
+#define SO_DEBUG       1
+#define SO_REUSEADDR   2
+#define SO_TYPE        3
+#define SO_ERROR       4
+#define SO_DONTROUTE   5
+#define SO_BROADCAST   6
+#define SO_SNDBUF      7
+#define SO_RCVBUF      8
+#define SO_KEEPALIVE   9
+#define SO_OOBINLINE   10
+#define SO_LINGER      13
+#define SO_REUSEPORT   15
+#define SO_PASSCRED    16
+#define SO_PEERCRED    17
+#define SO_RCVLOWAT    18
+#define SO_SNDLOWAT    19
+#define SO_RCVTIMEO    20
+#define SO_SNDTIMEO    21
+#define SO_BINDTODEVICE 25
+#define SO_TIMESTAMP   29
+#define SO_ACCEPTCONN  30
+#define SO_SNDBUFFORCE 32
+#define SO_RCVBUFFORCE 33
+#define SO_PROTOCOL    38
+#define SO_DOMAIN      39
 #define SHUT_RD   0
 #define SHUT_WR   1
 #define SHUT_RDWR 2
+#define MSG_OOB           0x1
 #define MSG_PEEK          0x2
 #define MSG_CTRUNC        0x8
+#define MSG_TRUNC         0x20
 #define MSG_DONTWAIT      0x40
+#define MSG_EOR           0x80
+#define MSG_WAITALL       0x100
 #define MSG_NOSIGNAL      0x4000
+#define MSG_MORE          0x8000
+#define MSG_WAITFORONE    0x10000
 #define MSG_CMSG_CLOEXEC  0x40000000
 struct iovec { uint64_t iov_base; uint64_t iov_len; };
+struct linger { int32_t l_onoff; int32_t l_linger; };
 struct msghdr {
     uint64_t msg_name;
     uint32_t msg_namelen;
@@ -395,6 +465,7 @@ struct msghdr {
     int32_t  msg_flags;
     uint32_t __pad2;
 };
+struct mmsghdr { struct msghdr msg_hdr; uint32_t msg_len; uint32_t __pad; };
 struct cmsghdr { uint64_t cmsg_len; int32_t cmsg_level; int32_t cmsg_type; };
 #define CMSG_ALIGN(length) (((length) + 7) & ~7ULL)
 struct sockaddr_un { uint16_t sun_family; char sun_path[108]; };

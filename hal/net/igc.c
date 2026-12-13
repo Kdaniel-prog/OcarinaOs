@@ -1,6 +1,6 @@
 /* hal/net/igc.c — Intel I225/I226 2.5G Ethernet (Linux igc register layout), advanced descriptors, interrupt driven; untested (see docs/drivers/network.md). */
 #include "network_driver.h"
-#include "../../kernel/net/core/net.h"
+#include "core/net.h"
 #include "network_interface.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
@@ -70,7 +70,7 @@
 #define IGC_QUIESCE_MICROSECONDS      10000
 #define IGC_TIMEOUT_MICROSECONDS      100000
 #define IGC_MEMORY_SIZE               (IGC_DESCRIPTOR_AREA_SIZE + 2 * IGC_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE)
-#define IGC_INTERRUPTS_ENABLED        0x000000D4u   /* link change, receive descriptor minimum, receive overrun, receive timer */
+#define IGC_INTERRUPTS_ENABLED        0x000000D5u   /* transmit written back, link change, receive descriptor minimum, overrun, timer */
 
 /* Advanced descriptors: the driver writes the read format, the NIC overwrites it with the write-back format. */
 typedef struct __attribute__((packed)) {
