@@ -1,12 +1,20 @@
 /* Scheduler, SMP and timer test (glibc -static, run inside OcarinaOs by make test step 10); see docs/scheduler.md. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -24,6 +32,28 @@
 #define LATEST_PLAUSIBLE_TIME    4102444800L   /* 2100-01-01 */
 #define NANOSECONDS_PER_SECOND   1000000000L
 #define WORK_BETWEEN_CHECKS      200000
+#define EXEC_CHILD_STATUS        42
+#define STORM_ROUNDS             200
+#define STORM_WARM_UP_ROUNDS     8
+#define STORM_MEASURED_TRIES     3
+#define STORM_CHILD_THREADS      3
+#define AVAILABLE_TOLERANCE_KB   256
+#define HEAP_TOLERANCE_BYTES     16384
+#define SETTLE_STEP_NANOSECONDS  200000000L
+#define SETTLE_STEPS             25
+#define TEXT_CAPACITY            8192
+#define SHOOTDOWN_PAGES          16
+#define PAGES_PER_STORM_THREAD   8
+#define PAGE_BYTES               4096
+#define FAILED_OPERATION         0xDEADBEEFu
+#define SHOOTDOWN_ROUNDS         2000
+#define PING_PONG_ROUNDS         5000
+#define STRESS_LIMIT_SECONDS     60
+#define FUTEX_ROUNDS             20000
+#define FUTEX_SETTLE_NANOSECONDS 100000000L
+#define REQUEUE_WAITERS          3
+#define SIGN_EXTENDED_MINUS_ONE  0xFFF
+#define SHIFT_PAST_31            35
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-SCHED-%s-%s %s\n", area, passed ? "OK" : "FAIL", detail);
@@ -175,11 +205,297 @@ static void test_realtime(void) {
     report("REALTIME", wall.tv_sec > EARLIEST_PLAUSIBLE_TIME && wall.tv_sec < LATEST_PLAUSIBLE_TIME, detail);
 }
 
-int main(void) {
+/* ── Thread, zombie and address-space teardown on 4 CPUs (REV-3) ──────── */
+
+static char self_path[PATH_MAX];
+
+static void *storm_thread_main(void *argument) {
+    (void)argument;
+    for (;;) { busy_work(); sched_yield(); }
+    return NULL;
+}
+
+/* A multithreaded child that leaves by exit_group from a thread or by execve while its threads run. */
+static void storm_child(int round) {
+    pthread_t threads[STORM_CHILD_THREADS];
+    for (int index = 0; index < STORM_CHILD_THREADS; index++) pthread_create(&threads[index], NULL, storm_thread_main, NULL);
+    sched_yield();
+    if (round % 2) {
+        char *arguments[] = { self_path, "exec-child", NULL };
+        execv(self_path, arguments);
+        _exit(1);
+    }
+    _exit(EXEC_CHILD_STATUS);
+}
+
+static int storm_round(int round) {
+    pid_t child = fork();
+    if (child == 0) storm_child(round);
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == EXEC_CHILD_STATUS;
+}
+
+struct storm_worker {
+    pthread_t thread;
+    int first_round, round_count, failures;
+};
+
+static void *storm_worker_main(void *argument) {
+    struct storm_worker *worker = argument;
+    for (int round = 0; round < worker->round_count; round++)
+        if (!storm_round(worker->first_round + round)) worker->failures++;
+    return NULL;
+}
+
+/* Four threads fork at once, so children die and exec on every CPU while others are created. */
+static int storm(int rounds) {
+    struct storm_worker workers[WORKER_COUNT];
+    for (int index = 0; index < WORKER_COUNT; index++) {
+        workers[index] = (struct storm_worker){ .first_round = index, .round_count = rounds / WORKER_COUNT };
+        pthread_create(&workers[index].thread, NULL, storm_worker_main, &workers[index]);
+    }
+    int failures = 0;
+    for (int index = 0; index < WORKER_COUNT; index++) {
+        pthread_join(workers[index].thread, NULL);
+        failures += workers[index].failures;
+    }
+    return failures;
+}
+
+static size_t read_text(const char *path, char *text, size_t capacity) {
+    int file = open(path, O_RDONLY | O_CLOEXEC);
+    size_t length = 0;
+    ssize_t count;
+    if (file < 0) { text[0] = '\0'; return 0; }
+    while (length + 1 < capacity && (count = read(file, text + length, capacity - 1 - length)) > 0) length += (size_t)count;
+    close(file);
+    text[length] = '\0';
+    return length;
+}
+
+struct memory_reading { long available_kilobytes, heap_bytes; };
+
+static struct memory_reading memory_read(void) {
+    static char text[TEXT_CAPACITY];
+    struct memory_reading reading = { -1, -1 };
+    read_text("/proc/meminfo", text, sizeof(text));
+    char *line = strstr(text, "MemAvailable:");
+    if (line) reading.available_kilobytes = strtol(line + strlen("MemAvailable:"), NULL, 10);
+    read_text("/proc/memory_tags", text, sizeof(text));
+    line = strstr(text, "\ntotal");
+    long pages;
+    if (line && sscanf(line + strlen("\ntotal"), "%ld %ld", &pages, &reading.heap_bytes) != 2) reading.heap_bytes = -1;
+    return reading;
+}
+
+/* The reaper frees dead threads after the switch away: wait until the counters stop moving. */
+static struct memory_reading memory_read_settled(void) {
+    struct memory_reading previous = memory_read();
+    for (int step = 0; step < SETTLE_STEPS; step++) {
+        struct timespec pause = { 0, SETTLE_STEP_NANOSECONDS };
+        nanosleep(&pause, NULL);
+        struct memory_reading current = memory_read();
+        if (current.available_kilobytes == previous.available_kilobytes && current.heap_bytes == previous.heap_bytes) break;
+        previous = current;
+    }
+    return previous;
+}
+
+static atomic_int exec_race_ready;
+
+static void *exec_race_main(void *argument) {
+    (void)argument;
+    atomic_fetch_add(&exec_race_ready, 1);
+    while (atomic_load(&exec_race_ready) < 2) {}
+    char *arguments[] = { self_path, "exec-child", NULL };
+    execv(self_path, arguments);
+    return NULL;
+}
+
+/* Two threads call execve at the same moment: one wins, the other fails or dies, nobody spins (B18). */
+static int exec_race(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        pthread_t threads[2];
+        for (int index = 0; index < 2; index++) pthread_create(&threads[index], NULL, exec_race_main, NULL);
+        for (int index = 0; index < 2; index++) pthread_join(threads[index], NULL);
+        _exit(1);
+    }
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == EXEC_CHILD_STATUS;
+}
+
+static void test_teardown(void) {
+    if (readlink("/proc/self/exe", self_path, sizeof(self_path) - 1) <= 0) { report("TEARDOWN", 0, "readlink /proc/self/exe"); return; }
+    int failures = storm(STORM_WARM_UP_ROUNDS);
+    int races = 0;
+    for (int race = 0; race < WORKER_COUNT; race++) races += exec_race();
+    struct memory_reading before = { 0 }, after = { 0 };
+    int steady = 0;
+    for (int attempt = 0; attempt < STORM_MEASURED_TRIES && !steady && !failures; attempt++) {
+        before = memory_read_settled();
+        failures += storm(STORM_ROUNDS);
+        after = memory_read_settled();
+        steady = before.available_kilobytes >= 0 && before.heap_bytes >= 0 &&
+                 before.available_kilobytes - after.available_kilobytes <= AVAILABLE_TOLERANCE_KB &&
+                 after.heap_bytes - before.heap_bytes <= HEAP_TOLERANCE_BYTES;
+    }
+    char detail[160];
+    snprintf(detail, sizeof(detail), "%d forks, %d failed, exec race %d/%d, MemAvailable %ld -> %ld kB, heap %ld -> %ld bytes",
+             STORM_ROUNDS, failures, races, WORKER_COUNT, before.available_kilobytes, after.available_kilobytes,
+             before.heap_bytes, after.heap_bytes);
+    report("TEARDOWN", !failures && races == WORKER_COUNT && steady, detail);
+}
+
+/* ── TLB shootdown storm while wake-ups fly between CPUs (REV-17) ─────── */
+
+static volatile uint8_t *shootdown_pages;
+static atomic_int shootdown_errors;
+
+/* Each storm thread owns its pages, so every increment must land: a lost IPI or stale TLB entry shows up. */
+static void *mprotect_storm_main(void *argument) {
+    int first_page = (int)(intptr_t)argument * PAGES_PER_STORM_THREAD;
+    for (int round = 0; round < SHOOTDOWN_ROUNDS; round++) {
+        volatile uint8_t *page = shootdown_pages + (first_page + round % PAGES_PER_STORM_THREAD) * PAGE_BYTES;
+        if (mprotect((void *)page, PAGE_BYTES, PROT_READ) < 0) atomic_fetch_add(&shootdown_errors, 1);
+        uint8_t seen = page[0];
+        if (mprotect((void *)page, PAGE_BYTES, PROT_READ | PROT_WRITE) < 0) atomic_fetch_add(&shootdown_errors, 1);
+        page[0] = (uint8_t)(seen + 1);
+    }
+    return NULL;
+}
+
+static int ping_pong_pipes[2][2];
+
+static void *ping_pong_main(void *argument) {
+    int side = (int)(intptr_t)argument;
+    char byte = 'p';
+    for (int round = 0; round < PING_PONG_ROUNDS; round++) {
+        if (side == 0 && write(ping_pong_pipes[0][1], &byte, 1) != 1) atomic_fetch_add(&shootdown_errors, 1);
+        if (read(ping_pong_pipes[1 - side][0], &byte, 1) != 1) atomic_fetch_add(&shootdown_errors, 1);
+        if (side == 1 && write(ping_pong_pipes[1][1], &byte, 1) != 1) atomic_fetch_add(&shootdown_errors, 1);
+    }
+    return NULL;
+}
+
+static int join_before(pthread_t thread, const struct timespec *deadline) { return pthread_timedjoin_np(thread, NULL, deadline) == 0; }
+
+static void test_shootdown(void) {
+    shootdown_pages = mmap(NULL, SHOOTDOWN_PAGES * PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (shootdown_pages == MAP_FAILED || pipe(ping_pong_pipes[0]) < 0 || pipe(ping_pong_pipes[1]) < 0) {
+        report("SHOOTDOWN", 0, "setup");
+        return;
+    }
+    pthread_t threads[WORKER_COUNT];
+    for (int index = 0; index < 2; index++) pthread_create(&threads[index], NULL, mprotect_storm_main, (void *)(intptr_t)index);
+    for (int index = 0; index < 2; index++) pthread_create(&threads[2 + index], NULL, ping_pong_main, (void *)(intptr_t)index);
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += STRESS_LIMIT_SECONDS;
+    int finished = 0;
+    for (int index = 0; index < WORKER_COUNT; index++) finished += join_before(threads[index], &deadline);
+    int lost_writes = 0;
+    for (int page = 0; page < SHOOTDOWN_PAGES; page++)
+        lost_writes += shootdown_pages[page * PAGE_BYTES] != (uint8_t)(SHOOTDOWN_ROUNDS / PAGES_PER_STORM_THREAD);
+    char detail[128];
+    snprintf(detail, sizeof(detail), "%d mprotect pairs, %d wake-up round trips, %d/%d threads done, errors %d, pages wrong %d",
+             2 * SHOOTDOWN_ROUNDS, PING_PONG_ROUNDS, finished, WORKER_COUNT, atomic_load(&shootdown_errors), lost_writes);
+    report("SHOOTDOWN", finished == WORKER_COUNT && !atomic_load(&shootdown_errors) && !lost_writes, detail);
+}
+
+/* ── futex: atomic FUTEX_WAKE_OP, its encoding, and requeue counts (REV-11) ── */
+
+static long futex_call(uint32_t *word, int operation, uint32_t value, uintptr_t count_or_timeout, uint32_t *second, uint32_t third) {
+    return syscall(SYS_futex, word, operation, value, count_or_timeout, second, third);
+}
+
+static uint32_t wake_op_counter, wake_op_other;
+
+static void *wake_op_main(void *argument) {
+    (void)argument;
+    for (int round = 0; round < FUTEX_ROUNDS; round++)
+        futex_call(&wake_op_other, FUTEX_WAKE_OP_PRIVATE, 1, 1, &wake_op_counter, FUTEX_OP(FUTEX_OP_ADD, 1, FUTEX_OP_CMP_EQ, 0));
+    return NULL;
+}
+
+static uint32_t encoded_result(uint32_t encoded_operation, uint32_t start) {
+    uint32_t word = start, other = 0;
+    long result = futex_call(&other, FUTEX_WAKE_OP_PRIVATE, 1, 1, &word, encoded_operation);
+    return result < 0 ? FAILED_OPERATION : word;
+}
+
+static int encoding_checks(void) {
+    uint32_t word = 0, other = 0;
+    int unknown_operation = futex_call(&other, FUTEX_WAKE_OP_PRIVATE, 1, 1, &word, (6u << 28)) < 0 && errno == ENOSYS;
+    int unknown_comparison = futex_call(&other, FUTEX_WAKE_OP_PRIVATE, 1, 1, &word, (7u << 24)) < 0 && errno == ENOSYS;
+    return encoded_result(FUTEX_OP(FUTEX_OP_SET, SIGN_EXTENDED_MINUS_ONE, FUTEX_OP_CMP_EQ, 0), 0) == UINT32_MAX &&
+           encoded_result(FUTEX_OP((FUTEX_OP_SET | FUTEX_OP_OPARG_SHIFT), 31, FUTEX_OP_CMP_EQ, 0), 0) == 0x80000000u &&
+           encoded_result(FUTEX_OP((FUTEX_OP_SET | FUTEX_OP_OPARG_SHIFT), SHIFT_PAST_31, FUTEX_OP_CMP_EQ, 0), 0) == 8 &&
+           encoded_result(FUTEX_OP(FUTEX_OP_ANDN, 1, FUTEX_OP_CMP_EQ, 0), 3) == 2 && unknown_operation && unknown_comparison;
+}
+
+static uint32_t requeue_word, requeue_target;
+static atomic_int requeue_woken;
+
+static void *requeue_waiter_main(void *argument) {
+    uint32_t *word = argument;
+    if (futex_call(word, FUTEX_WAIT_PRIVATE, 0, 0, NULL, 0) == 0) atomic_fetch_add(&requeue_woken, 1);
+    return NULL;
+}
+
+static void settle(void) {
+    struct timespec pause = { 0, FUTEX_SETTLE_NANOSECONDS };
+    nanosleep(&pause, NULL);
+}
+
+/* A waiter on the second word sees whether the comparison of the old value held (sign-extended compare argument). */
+static int comparison_check(void) {
+    uint32_t word = 0, other = 0;
+    pthread_t waiter;
+    pthread_create(&waiter, NULL, requeue_waiter_main, &word);
+    settle();
+    long not_held = futex_call(&other, FUTEX_WAKE_OP_PRIVATE, 1, 1, &word, FUTEX_OP(FUTEX_OP_SET, SIGN_EXTENDED_MINUS_ONE, FUTEX_OP_CMP_NE, 0));
+    long held = futex_call(&other, FUTEX_WAKE_OP_PRIVATE, 1, 1, &word, FUTEX_OP(FUTEX_OP_ADD, 0, FUTEX_OP_CMP_EQ, SIGN_EXTENDED_MINUS_ONE));
+    if (held != 1) futex_call(&word, FUTEX_WAKE_PRIVATE, 1, 0, NULL, 0);
+    pthread_join(waiter, NULL);
+    return not_held == 0 && held == 1;
+}
+
+static int requeue_checks(void) {
+    pthread_t waiters[REQUEUE_WAITERS];
+    atomic_store(&requeue_woken, 0);
+    for (int index = 0; index < REQUEUE_WAITERS; index++) pthread_create(&waiters[index], NULL, requeue_waiter_main, &requeue_word);
+    settle();
+    int stale = futex_call(&requeue_word, FUTEX_CMP_REQUEUE_PRIVATE, 1, 1, &requeue_target, 1) < 0 && errno == EAGAIN;
+    int negative = futex_call(&requeue_word, FUTEX_CMP_REQUEUE_PRIVATE, 1, (uintptr_t)-1, &requeue_target, 0) < 0 && errno == EINVAL;
+    long moved = futex_call(&requeue_word, FUTEX_CMP_REQUEUE_PRIVATE, 1, 1, &requeue_target, 0);
+    settle();
+    long on_target = futex_call(&requeue_target, FUTEX_WAKE_PRIVATE, REQUEUE_WAITERS, 0, NULL, 0);
+    long left = futex_call(&requeue_word, FUTEX_WAKE_PRIVATE, REQUEUE_WAITERS, 0, NULL, 0);
+    for (int index = 0; index < REQUEUE_WAITERS; index++) pthread_join(waiters[index], NULL);
+    return stale && negative && moved == 2 && on_target == 1 && left == 1 && atomic_load(&requeue_woken) == REQUEUE_WAITERS;
+}
+
+static void test_futex(void) {
+    pthread_t threads[WORKER_COUNT];
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&threads[index], NULL, wake_op_main, NULL);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(threads[index], NULL);
+    int encoding = encoding_checks(), comparison = comparison_check(), requeue = requeue_checks();
+    char detail[128];
+    snprintf(detail, sizeof(detail), "WAKE_OP counter %u of %d, encoding %s, comparison %s, requeue %s", wake_op_counter,
+             WORKER_COUNT * FUTEX_ROUNDS, encoding ? "ok" : "wrong", comparison ? "ok" : "wrong", requeue ? "ok" : "wrong");
+    report("FUTEX", wake_op_counter == (uint32_t)(WORKER_COUNT * FUTEX_ROUNDS) && encoding && comparison && requeue, detail);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_parallel();
     test_affinity();
     test_nice();
     test_sleep();
     test_realtime();
+    test_teardown();
+    test_shootdown();
+    test_futex();
     return 0;
 }

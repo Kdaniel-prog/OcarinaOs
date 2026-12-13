@@ -17,7 +17,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `exec.c`, `elf_loader.c/h` | execve: `#!` scripts, ELF64 static and `PT_INTERP` (dynamic loader) images, the initial stack with argv/envp/auxv |
 | `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise. |
 | `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
-| `futex.c` | FUTEX_WAIT/WAKE/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared), robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec |
+| `futex.c` | FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared) on 256 hashed buckets, robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec |
 | `fd.c/h` | Open file objects (shared by `dup` and `fork`), fd tables with `FD_CLOEXEC`, `file_wait_ready` |
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
 | `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c` | 16 KiB pipes; AF_UNIX stream sockets with `SCM_RIGHTS`; AF_INET via the kernel TCP/IP stack |
@@ -31,7 +31,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | Area | Syscalls | Status |
 |------|----------|--------|
 | Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT; SYSVSEM, PTRACE, UNTRACED, DETACHED and IO are accepted; namespace, pidfd and cgroup flags fail with `EINVAL`), clone3, set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
-| Futex | futex: WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, with and without FUTEX_PRIVATE_FLAG | done; no PI futexes |
+| Futex | futex: WAIT, WAKE, WAKE_OP, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, with and without FUTEX_PRIVATE_FLAG | done; no PI futexes |
 | Processes | fork, vfork, execve, execveat, personality (ADDR_NO_RANDOMIZE), wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME), getrusage | done |
 | Scheduling | sched_yield, sched_setaffinity, sched_getaffinity (real 64-CPU masks), getcpu, getpriority, setpriority (nice per thread, EEVDF weights) | done; no SCHED_FIFO/SCHED_RR |
 | Credentials | getuid/getgid/geteuid/getegid, setuid/setgid/setreuid/setregid/setresuid/setresgid, getresuid/getresgid, getgroups | single user: values are stored, nothing is checked |
@@ -61,7 +61,10 @@ Private file mappings (ELF segments, shared libraries) map whole file pages read
 `vnode_ops.read_page`: the boot-module page for glibc in `/lib`, the ramfs page, or the page cache for ext4/FAT, so
 every process shares one copy until it writes (see [memory.md](memory.md#user-memory-copy-on-write-and-the-page-cache)).
 Futex waiters on private memory are keyed by (address space, virtual address), because copy-on-write moves the page;
-on shared memory by physical address. `CLONE_THREAD` puts the thread in the caller's thread group: `getpid`
+on shared memory by physical address. A key hashes (Fibonacci hashing) to one of 256 buckets, each a FIFO list with its
+own spinlock; requeue takes both bucket locks in address order. `FUTEX_WAKE_OP` changes the second word with a
+`lock cmpxchg` loop on user memory and decodes its argument like Linux: 12-bit operand and comparison argument
+sign-extended, an `OPARG_SHIFT` shift above 31 masked to 5 bits, an unknown operation or comparison `-ENOSYS`. `CLONE_THREAD` puts the thread in the caller's thread group: `getpid`
 returns the group leader's pid, and `exit_group` or a fatal signal ends every thread. A new kernel thread starts in
 `thread_entry_trampoline` like every other thread. The child's `trap_frame_t` sits just below its kernel stack top, and
 `linux_thread_start` returns to user mode through it. The FS base (TLS) and the FXSAVE area are saved and restored per
@@ -75,12 +78,27 @@ to `clear_child_tid` and futex-wakes it. Both fields are cleared first, and a fa
 address cannot crash the kernel or reach the next image. Then the process becomes a zombie, orphaned children are detached (zombies among them are freed; there is no init reaper yet), and the parent gets
 SIGCHLD and is woken in `wait4`.
 
+Lifetime (SMP-safe, see [scheduler.md](scheduler.md#thread-teardown)): a dying thread only marks itself dead and
+switches away; the CPU that switched away hands it to the reaper, which frees its kernel stack and `linux_thread_t`.
+A `linux_process_t` holds one reference for its zombie (dropped by `wait4`/`waitid` or an ignoring parent) and one per
+thread not yet freed; the address space goes with the last freed thread, because only then has no CPU its page map
+loaded. A multithreaded `execve` first kills the other threads and waits (killable) until the reaper has freed them; a
+second `execve` meanwhile, or a pending fatal signal, gives `-EAGAIN` (Linux `de_thread`). `clone` fails with `-EINTR`
+once the caller is being killed, and a `vfork` parent's wait is killable.
+
 ## Signals
-Each process has 64 `sigaction` slots. Each thread has a mask, a pending set and one `siginfo` per signal (the
-process has a shared pending set too). A signal sent twice before delivery is delivered once, real-time signals too. Signals go out on the way back to user mode, after a syscall or an exception. The kernel
+Each process has 64 `sigaction` slots. Each thread has a mask and a pending set (the process has a shared pending set
+too). A standard signal sent twice before delivery is delivered once; every real-time signal (`SIGRTMIN` and up) is
+queued with its `siginfo` and `si_value` (`rt_sigqueueinfo`, `rt_tgsigqueueinfo`), at most 1024 per process; past that
+a `kill` still sets the bit without data and a `sigqueue` gets `-EAGAIN`. Fault signals are dequeued first, then the
+lowest number. A signal is dropped as ignored only if the target does not block it (the leader thread's mask for a
+process signal); `sigtimedwait` keeps the old mask in `real_blocked`, so a blocked default-ignored SIGCHLD still reaches
+it. A fault signal raised while blocked or ignored resets the handler to `SIG_DFL` and kills (Linux `force_sig`).
+Timespecs saturate at `KTIME_MAX`, so `sleep infinity` sleeps. Signals go out on the way back to user mode, after a syscall or an exception. The kernel
 builds an `rt_sigframe` (return address = `sa_restorer`, `siginfo_t`, `ucontext_t` with the FXSAVE state) on the user
 stack or the alternate stack. A blocked syscall returns `-EINTR`. It is restarted when the handler has `SA_RESTART` and
-the call returned `-ERESTARTSYS`. CPU faults in user mode become SIGSEGV (`SEGV_MAPERR`/`SEGV_ACCERR`), SIGBUS, SIGFPE,
+the call returned `-ERESTARTSYS` on the syscall path (`frame->vector` holds the syscall number, Linux `orig_ax`;
+`rt_sigreturn` sets it to -1, so a restored `-ERESTARTSYS` is never restarted). CPU faults in user mode become SIGSEGV (`SEGV_MAPERR`/`SEGV_ACCERR`), SIGBUS, SIGFPE,
 SIGILL or SIGTRAP through `idt_set_exception_hook`.
 
 ## Memory

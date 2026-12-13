@@ -58,8 +58,10 @@ Details and rules for new syscalls: [security.md](security.md).
 Threads run on every CPU (per-CPU EEVDF run queues, idle stealing, reschedule and TLB shootdown IPIs). There is no
 periodic tick: each CPU's LAPIC timer is one-shot and programmed for the next timer event or slice end. Kernel code
 runs under one sleeping kernel lock, dropped on every return to user mode; interrupt handlers use spinlocks only.
-**Lock order** (outer to inner): kernel lock → driver/subsystem spinlocks → wait queue lock → run queue locks (pairs by
-address) → timer queue lock → leaf locks. Details, complexity and limits: [scheduler.md](scheduler.md).
+**Lock order** (outer to inner): kernel lock → driver/subsystem spinlocks (futex buckets: pairs by address) → wait queue
+lock → run queue locks (pairs by address) → timer queue lock → leaf locks. A dead thread is freed only after the CPU
+that ran it has switched away (the reaper frees it; the address space goes with the last thread of a process).
+Details, complexity and limits: [scheduler.md](scheduler.md).
 
 ### Ocarina Game Layer (our "Proton")
 Wine runs Windows programs natively. It is not an emulator and not a virtual machine: it translates Win32 calls into
