@@ -288,10 +288,8 @@ struct clone_args {
 #define P_ALL  0
 #define P_PID  1
 #define P_PGID 2
-#define ARCH_SET_GS 0x1001
 #define ARCH_SET_FS 0x1002
 #define ARCH_GET_FS 0x1003
-#define ARCH_GET_GS 0x1004
 #define FUTEX_WAIT          0
 #define FUTEX_WAKE          1
 #define FUTEX_REQUEUE       3

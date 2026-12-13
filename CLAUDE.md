@@ -56,7 +56,7 @@ and `[setup] framebuffer mapped, entering render loop`.
 | Path | What |
 |------|------|
 | `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test` and `alsa_test`, found by name) |
-| `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input (PS/2, evdev registry `input/evdev.c`), usb (xHCI, HID parser, mass storage), storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA, virtio-snd, ALSA `/dev/snd`), net (Ethernet drivers, Wi-Fi detection), image decoders. Support matrix: [docs/hardware.md](docs/hardware.md) |
+| `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input (PS/2, evdev registry `input/evdev.c`), usb (xHCI, HID parser, mass storage), storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA, virtio-snd, ALSA `/dev/snd`), net (Ethernet drivers, Wi-Fi detection). Support matrix: [docs/hardware.md](docs/hardware.md) |
 | `kernel/core/main.c` | `kmain` init sequence |
 | `kernel/mm`, `kernel/sched` | PMM/VMM/heap; SMP EEVDF scheduler with per-CPU run queues, tickless timers, kernel lock ([docs/scheduler.md](docs/scheduler.md)) |
 | `kernel/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX ([docs/linux-abi.md](docs/linux-abi.md)) |

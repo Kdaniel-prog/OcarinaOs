@@ -11,7 +11,6 @@
  * USAGE:
  *   font_atlas_init()         — call once after fb_init()
  *   font_atlas_draw_str(x,y,s,fg,bg,size_px)
- *   font_atlas_str_w(s, size_px)    — pixel width of string
  *
  * Alpha blending formula (per channel):
  *   out = (fg * alpha + bg * (255 - alpha)) / 255
@@ -35,13 +34,3 @@ int  font_atlas_init(int size_px);
  */
 int  font_atlas_draw_str(int x, int y, const char *s,
                          uint32_t fg, uint32_t bg, int size_px);
-
-/*
- * font_atlas_str_w — pixel width of string s at the given size.
- */
-int  font_atlas_str_w(const char *s, int size_px);
-
-/*
- * font_atlas_glyph_h — pixel height (ascender + descender) at given size.
- */
-int  font_atlas_glyph_h(int size_px);

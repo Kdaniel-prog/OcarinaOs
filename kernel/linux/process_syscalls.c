@@ -241,8 +241,6 @@ static int64_t sys_arch_prctl(uint64_t code, uint64_t address) {
         if (!user_range_valid(address, sizeof(uint64_t))) return -EFAULT;
         *(uint64_t *)address = sched_current()->fs_base;
         return 0;
-    case ARCH_SET_GS:
-    case ARCH_GET_GS:
         return -EINVAL;
     default:
         return -EINVAL;
