@@ -70,4 +70,8 @@ Known findings (real undefined behaviour, not fixed yet):
 
 `FUZZ_SECONDS=600 make fuzz-ext4` runs one target longer. The seed corpus is built once into `.tmp/fuzz/seeds` by `tools/fuzz/make_seeds.sh`: the first 1 MiB of every partition image that `tools/test/make_filesystem_disks.sh` builds (ext4 with and without a journal, error flag, bad block size and bad directory entry, FAT16 with a short FAT and with a cyclic chain, exFAT, NTFS) and small GPT and MBR disks made with the same tools. The working corpus is `.tmp/fuzz/corpus/<target>`; a crash input lands in `.tmp/fuzz/artifacts/<target>/`. Copy a small minimized one (`<binary> -minimize_crash=1 <input>`) to `tools/fuzz/crashes/`.
 
+Known crashes (not fixed yet; `make fuzz-ntfs` finds the first one within a minute and fails until it is fixed):
+- `kernel/vfs/ntfs.c:921` `boot_sector_parse`: the sectors-per-cluster byte 0x81 to 0xC0 gives `1ULL << (256 - encoded)` with an exponent of 64 or more, which is undefined behaviour. Input: `tools/fuzz/crashes/ntfs-sectors-per-cluster-shift` (513 bytes; `.tmp/fuzz/ntfs <file>` reproduces it after `make fuzz-ntfs`). The same line is in the cppcheck baseline (`shiftTooManyBits`).
+- No crash in the partition scanner, ext4, FAT or exFAT after 7 minutes each (805 thousand executions for the partition scanner, 505 thousand for FAT, 529 thousand for exFAT, 70 thousand for ext4).
+
 Host-side limits: the harness never writes, renames or unlinks, so the write paths are not fuzzed yet; there is one sector size (512 bytes); network input and ioctls have no target.
