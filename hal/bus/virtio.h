@@ -7,6 +7,7 @@
 #define VIRTIO_PCI_VENDOR           0x1AF4
 #define VIRTQUEUE_DESCRIPTOR_NEXT   1
 #define VIRTQUEUE_DESCRIPTOR_WRITE  2
+#define VIRTQUEUE_DESCRIPTOR_INDIRECT 4   /* the buffer is a table of descriptors (VIRTIO_RING_F_INDIRECT_DESC) */
 
 typedef struct {
     volatile uint8_t    *common;

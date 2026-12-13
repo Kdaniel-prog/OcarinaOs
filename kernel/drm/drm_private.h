@@ -81,7 +81,9 @@ void drm_file_put(drm_file_t *file);
 int  drm_event_space_available(const drm_file_t *file);
 void drm_event_queue(drm_file_t *file, const struct drm_event_vblank *event);
 
-/* drm_gem.c: buffer objects, handles, mmap offsets, PRIME */
+/* drm_gem.c: buffer objects, handles, mmap offsets, PRIME; scatter-gather page runs (not zeroed) for objects and staging */
+int  drm_memory_runs_allocate(virtio_gpu_memory_runs_t *memory, uint64_t page_count);
+void drm_memory_runs_free(virtio_gpu_memory_runs_t *memory);
 int64_t gem_object_create(drm_file_t *owner, uint64_t size, int with_guest_memory, gem_object_t **created);
 void gem_object_reference(gem_object_t *object);
 void gem_object_release(gem_object_t *object);

@@ -1,7 +1,6 @@
 /* kernel/drm/drm_virtgpu.c — virtio-gpu driver ioctls (Linux virtgpu_drm.h) used by Mesa's virgl and venus drivers. See docs/drivers/graphics.md */
 #include "drm_private.h"
 #include "display/virtio_gpu.h"
-#include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "mm/heap.h"
 #include "mm/user_memory.h"
@@ -47,19 +46,30 @@ static int64_t signalled_fence_ioctl(vnode_t *vnode, uint64_t request, uint64_t 
 
 static vnode_ops_t signalled_fence_operations = { .poll = signalled_fence_poll, .ioctl = signalled_fence_ioctl };
 
-/* Copies a command stream into its own contiguous pages: submissions sleep, so a shared buffer could be overwritten. */
-static int64_t commands_submit(drm_file_t *file, int ring_index, uint64_t commands, uint32_t size, uint64_t *fence_id) {
-    if (size > EXECBUFFER_SIZE_MAX) return -EINVAL;
-    uint64_t page_count = size ? (size + DRM_PAGE_SIZE - 1) / DRM_PAGE_SIZE : 1;
-    void *staging = pmm_alloc_contiguous(page_count);
-    if (!staging) return -ENOMEM;
-    if (copy_from_user(phys_to_virt((uint64_t)staging), commands, size) < 0) {
-        pmm_free_contiguous(staging, page_count);
-        return -EFAULT;
+/* Copies size bytes from userspace into the staging runs, run by run. */
+static int64_t staging_fill(const virtio_gpu_memory_runs_t *staging, uint64_t user_commands, uint32_t size) {
+    uint64_t offset = 0;
+    for (uint32_t index = 0; index < staging->run_count && offset < size; index++) {
+        const virtio_gpu_memory_run_t *run = virtio_gpu_memory_run(staging, index);
+        uint64_t length = run->page_count * DRM_PAGE_SIZE < size - offset ? run->page_count * DRM_PAGE_SIZE : size - offset;
+        if (copy_from_user(phys_to_virt(run->physical_address), user_commands + offset, length) < 0) return -EFAULT;
+        offset += length;
     }
-    int submitted = virtio_gpu_submit_3d(file->context_id, ring_index, (uint64_t)staging, size, fence_id);
-    pmm_free_contiguous(staging, page_count);
-    return submitted ? 0 : -EIO;
+    return 0;
+}
+
+/* Stages the stream in scatter-gather runs (no large contiguous block): submissions sleep, so user memory could change. */
+static int64_t commands_submit(drm_file_t *file, virtio_gpu_submission_t *submission, uint64_t user_commands, uint64_t *fence_id) {
+    if (submission->size > EXECBUFFER_SIZE_MAX) return -EINVAL;
+    virtio_gpu_memory_runs_t staging = { 0 };
+    if (submission->size && !drm_memory_runs_allocate(&staging, (submission->size + DRM_PAGE_SIZE - 1) / DRM_PAGE_SIZE))
+        return -ENOMEM;
+    int64_t result = staging_fill(&staging, user_commands, submission->size);
+    submission->context_id = file->context_id;
+    submission->commands = &staging;
+    if (!result && !virtio_gpu_submit_3d(submission, fence_id)) result = -EIO;
+    drm_memory_runs_free(&staging);
+    return result;
 }
 
 static uint64_t supported_capset_mask(void) {
@@ -294,12 +304,12 @@ int64_t virtgpu_transfer_from_host(drm_file_t *file, void *data) {
     return transfer_3d(file, (const struct drm_virtgpu_3d_transfer_to_host *)data, 0);
 }
 
-/* A buffer is busy while a fence it was used with is unsignalled; with synchronous submission that never lasts. */
+/* A buffer is busy while the command carrying its last fence is still in flight on another thread. */
 int64_t virtgpu_wait(drm_file_t *file, void *data) {
     struct drm_virtgpu_3d_wait *wait = data;
     gem_object_t *object = gem_object_lookup(file, wait->handle);
     if (!object) return -ENOENT;
-    int64_t result = object->last_fence_id > virtio_gpu_completed_fence() ? -EBUSY : 0;
+    int64_t result = virtio_gpu_fence_signalled(object->last_fence_id) ? 0 : -EBUSY;
     gem_object_release(object);
     return result;
 }
@@ -345,9 +355,12 @@ int64_t virtgpu_execbuffer(drm_file_t *file, void *data) {
     int64_t result = execbuffer_flags_check(file, execbuffer);
     if (!result) result = execbuffer_handles_copy(file, execbuffer, &handles);
     if (!result) result = context_ensure(file);
-    int ring_index = (execbuffer->flags & VIRTGPU_EXECBUF_RING_IDX) ? (int)execbuffer->ring_idx : -1;
+    virtio_gpu_submission_t submission = {
+        .ring_index = (execbuffer->flags & VIRTGPU_EXECBUF_RING_IDX) ? (int)execbuffer->ring_idx : -1,
+        .size = execbuffer->size,
+    };
     uint64_t fence_id = 0;
-    if (!result) result = commands_submit(file, ring_index, execbuffer->command, execbuffer->size, &fence_id);
+    if (!result) result = commands_submit(file, &submission, execbuffer->command, &fence_id);
     if (!result) execbuffer_objects_fence(file, handles, execbuffer->num_bo_handles, fence_id);
     kfree(handles);
     if (result) return result;
@@ -418,7 +431,8 @@ int64_t virtgpu_resource_create_blob(drm_file_t *file, void *data) {
     int64_t result = blob_verify(create, &guest_memory, &host3d);
     if (result) return result;
     if (virtio_gpu_has_virgl() && (result = context_ensure(file))) return result;
-    if (create->cmd_size && (result = commands_submit(file, -1, create->cmd, create->cmd_size, NULL))) return result;
+    virtio_gpu_submission_t submission = { .ring_index = -1, .size = create->cmd_size };
+    if (create->cmd_size && (result = commands_submit(file, &submission, create->cmd, NULL))) return result;
     gem_object_t *object;
     if ((result = gem_object_create(file, create->size, guest_memory, &object))) return result;
     uint32_t resource_id = object->resource_id;

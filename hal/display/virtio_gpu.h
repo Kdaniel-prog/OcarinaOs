@@ -6,6 +6,7 @@
 #define VIRTIO_GPU_FIRMWARE_RESOURCE_ID 1   /* resource backed by the firmware (GOP) framebuffer */
 #define VIRTIO_GPU_FIRST_FREE_RESOURCE_ID 16
 #define VIRTIO_GPU_MAX_CAPSETS 8
+#define VIRTIO_GPU_CHAIN_MAX 1024           /* descriptors per command, QEMU's VIRTQUEUE_MAX_SIZE */
 
 /* Pixel formats (virtio spec 5.7.6.8) */
 #define VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM 2
@@ -44,11 +45,20 @@ typedef struct {
     uint64_t first_page;
 } virtio_gpu_memory_run_t;
 
-/* Guest memory of a resource as scatter-gather runs, in order (one virtio memory entry each). */
+#define VIRTIO_GPU_PAGE_SIZE      4096
+#define VIRTIO_GPU_RUNS_PER_CHUNK (VIRTIO_GPU_PAGE_SIZE / sizeof(virtio_gpu_memory_run_t))
+
+/* Guest memory as scatter-gather runs in order (one virtio memory entry each), kept in page-sized chunks like a Linux
+   sg_table, so even a fragmented system needs no large contiguous block to describe a big buffer. */
 typedef struct {
-    virtio_gpu_memory_run_t *runs;
+    virtio_gpu_memory_run_t **chunks;
     uint32_t run_count;
+    uint32_t chunk_capacity;
 } virtio_gpu_memory_runs_t;
+
+static inline virtio_gpu_memory_run_t *virtio_gpu_memory_run(const virtio_gpu_memory_runs_t *memory, uint32_t index) {
+    return &memory->chunks[index / VIRTIO_GPU_RUNS_PER_CHUNK][index % VIRTIO_GPU_RUNS_PER_CHUNK];
+}
 
 /* Arguments of RESOURCE_CREATE_BLOB; guest_memory is empty for host-only blobs. */
 typedef struct {
@@ -70,7 +80,8 @@ void virtio_gpu_display(virtio_gpu_display_t *display);
 int  virtio_gpu_capset_count(void);
 int  virtio_gpu_capset_info(int index, virtio_gpu_capset_t *capset);
 int  virtio_gpu_capset_read(uint32_t capset_id, uint32_t version, void *destination, uint32_t size);
-uint64_t virtio_gpu_completed_fence(void);
+/* 1 once the command carrying fence_id has been answered by the device. */
+int  virtio_gpu_fence_signalled(uint64_t fence_id);
 
 /* Resources (2D and 3D). */
 uint32_t virtio_gpu_resource_id_allocate(void);
@@ -89,8 +100,15 @@ int virtio_gpu_context_attach_resource(uint32_t context_id, uint32_t resource_id
 int virtio_gpu_context_detach_resource(uint32_t context_id, uint32_t resource_id);
 int virtio_gpu_transfer_to_host_3d(const virtio_gpu_transfer_3d_t *transfer, uint64_t *fence_id);
 int virtio_gpu_transfer_from_host_3d(const virtio_gpu_transfer_3d_t *transfer, uint64_t *fence_id);
-int virtio_gpu_submit_3d(uint32_t context_id, int ring_index, uint64_t commands_physical, uint32_t size,
-                         uint64_t *fence_id);
+/* Arguments of SUBMIT_3D: the command stream lies in commands (size bytes, from its first page on). */
+typedef struct {
+    uint32_t context_id;
+    int      ring_index;              /* < 0: the context's default ring */
+    const virtio_gpu_memory_runs_t *commands;
+    uint32_t size;
+} virtio_gpu_submission_t;
+
+int virtio_gpu_submit_3d(const virtio_gpu_submission_t *submission, uint64_t *fence_id);
 
 /* Blob resources (VIRTIO_GPU_F_RESOURCE_BLOB); map_blob places a host blob at offset in the host-visible region. */
 int virtio_gpu_resource_create_blob(uint32_t resource_id, const virtio_gpu_blob_t *blob);
