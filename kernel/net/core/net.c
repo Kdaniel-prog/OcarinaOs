@@ -403,13 +403,12 @@ static void network_thread(void) {
     for (;;) {
         __atomic_store_n(&network_work_pending, 0, __ATOMIC_RELEASE);
         int budget_exhausted;
-        int received = network_interface_poll_all(&budget_exhausted);
+        network_interface_poll_all(&budget_exhausted);
         link_self_test_tick();
         if (!bound_interface) net_bind_interface();
         else dhcp_tick();
         tcp_tick((uint32_t)(tick_count - tcp_last_tick));
         tcp_last_tick = tick_count;
-        if (received) kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
         if (budget_exhausted) {
             // More frames are waiting: let other threads run, then poll again.
             sched_yield();

@@ -173,6 +173,8 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define EPOLL_CTL_MOD 3
 #define EPOLLET      (1U << 31)
 #define EPOLLONESHOT (1U << 30)
+#define EPOLLWAKEUP  (1U << 29)
+#define EPOLLEXCLUSIVE (1U << 28)
 
 /* ── signals (asm/signal.h, asm-generic/siginfo.h) ── */
 #define SIGQUIT    3
@@ -344,6 +346,11 @@ struct sysinfo {
 #define MREMAP_MAYMOVE 1
 #define MREMAP_FIXED   2
 #define MADV_DONTNEED  4
+#define CLOSE_RANGE_UNSHARE 2
+#define CLOSE_RANGE_CLOEXEC 4
+#define MS_ASYNC       1
+#define MS_INVALIDATE  2
+#define MS_SYNC        4
 
 /* ── terminal ioctls (asm-generic/ioctls.h, termbits.h) ── */
 #define TCGETS     0x5401

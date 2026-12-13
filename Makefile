@@ -133,6 +133,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/windows/nt_syscall.c \
             kernel/windows/nt_syscalls.c \
             kernel/vfs/vfs.c \
+            kernel/vfs/dentry.c \
             kernel/vfs/ramfs.c \
             kernel/vfs/devfs.c \
             kernel/vfs/procfs.c \

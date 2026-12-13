@@ -747,6 +747,7 @@ static vnode_t *node_get(ntfs_filesystem_t *filesystem, uint64_t record_number, 
         .size              = size,
         .inode_number      = record_number,
         .modification_time = modification_time,
+        .flags             = is_directory ? VNODE_FLAG_CASE_INSENSITIVE : 0,
         .ops               = &ntfs_ops,
         .private           = node,
         .mount             = mount,
@@ -809,7 +810,10 @@ static int ntfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
     if (result >= 0) {
         vnode_t *child = node_get(filesystem, (uint64_t)result, name, dir->mount);
         result = child ? 0 : VFS_ERROR_IO;
-        if (child) *out = child;
+        if (child) {
+            vnode_retain(child);
+            *out = child;
+        }
     }
     sleep_lock_release(&filesystem->lock);
     return (int)result;
@@ -897,8 +901,23 @@ static int ntfs_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *e
     return result;
 }
 
+/* Nodes are rebuilt from the MFT on the next lookup, so an unreferenced one just leaves the cache. */
+static void ntfs_release(vnode_t *vn) {
+    ntfs_node_t *node = vn->private;
+    ntfs_filesystem_t *filesystem = node->filesystem;
+    sleep_lock_acquire(&filesystem->lock);
+    if (vnode_release_finish(vn)) {
+        ntfs_node_t **link = &filesystem->cache[vn->inode_number % VNODE_CACHE_BUCKETS];
+        while (*link != node) link = &(*link)->cache_next;
+        *link = node->cache_next;
+        page_cache_invalidate(vn, 0, UINT64_MAX);
+        kfree(node);
+    }
+    sleep_lock_release(&filesystem->lock);
+}
+
 static vnode_ops_t ntfs_ops = {
-    .read = ntfs_read, .write = ntfs_write, .lookup = ntfs_lookup, .readdir = ntfs_readdir, .truncate = ntfs_truncate,
+    .release = ntfs_release, .read = ntfs_read, .write = ntfs_write, .lookup = ntfs_lookup, .readdir = ntfs_readdir, .truncate = ntfs_truncate,
     .read_page = page_cache_read_page,
 };
 

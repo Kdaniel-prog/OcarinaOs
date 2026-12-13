@@ -6,7 +6,6 @@
 #include "vfs/sysfs.h"
 #include "mm/heap.h"
 #include "mm/user_memory.h"
-#include "core/kernel_services.h"
 #include "linux/fd.h"
 #include "linux/task.h"
 #include "platform/serial.h"
@@ -98,7 +97,9 @@ static drm_file_t *drm_file_create(int render_node) {
 }
 
 void drm_file_put(drm_file_t *file) {
-    if (--file->reference_count == 0) kfree(file);
+    if (--file->reference_count) return;
+    linux_wait_queue_destroy(&file->event_queue);
+    kfree(file);
 }
 
 /* Last close: like Linux drm_file_free, framebuffers, handles and the context go; objects others hold stay alive. */
@@ -118,7 +119,7 @@ int drm_event_space_available(const drm_file_t *file) { return file->event_count
 void drm_event_queue(drm_file_t *file, const struct drm_event_vblank *event) {
     file->events[(file->event_head + file->event_count) % DRM_EVENT_QUEUE_SIZE] = *event;
     file->event_count++;
-    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
+    linux_wait_queue_wake(&file->event_queue, POLLIN);
 }
 
 /* ── Core ioctls ────────────────────────────────────────────────────────── */
@@ -323,19 +324,24 @@ static int64_t drm_file_read(open_file_t *open_file, void *buffer, uint64_t leng
     return (int64_t)copied;
 }
 
-static int drm_file_poll(open_file_t *open_file) {
+static int drm_file_poll(open_file_t *open_file, poll_table_t *table) {
     drm_file_t *file = open_file->private_data;
+    poll_wait(table, &file->event_queue);
     return POLLOUT | (file->event_count ? POLLIN : 0);
 }
 
-static void drm_file_release(open_file_t *open_file) { drm_file_deactivate(open_file->private_data); }
+/* The DRM state goes first, then the node reference the open file holds. */
+static void drm_file_release(open_file_t *open_file) {
+    drm_file_deactivate(open_file->private_data);
+    vnode_file_release(open_file);
+}
 
 static const file_operations_t drm_file_operations = {
     .read = drm_file_read, .poll = drm_file_poll, .ioctl = drm_file_ioctl, .release = drm_file_release,
 };
 
 /* Every open() gets its own DRM state, as in Linux drm_open; the first primary-node file becomes master (drm_master_open). */
-static int drm_node_file_open(vnode_t *vnode, open_file_t *open_file) {
+static int drm_node_open(vnode_t *vnode, open_file_t *open_file) {
     drm_file_t *file = drm_file_create((uintptr_t)vnode->private == DRM_NODE_RENDER);
     if (!file) return -ENOMEM;
     if (!file->render_node && !current_master) master_set(file);
@@ -349,7 +355,7 @@ static vnode_t *drm_node_mmap_redirect(open_file_t *open_file, uint64_t *offset,
 }
 
 static vnode_ops_t drm_node_operations = {
-    .file_open     = drm_node_file_open,
+    .open          = drm_node_open,
     .mmap_redirect = drm_node_mmap_redirect,
 };
 

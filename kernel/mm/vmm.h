@@ -9,6 +9,7 @@
 #define VMM_PRESENT   (1ULL << 0)
 #define VMM_WRITABLE  (1ULL << 1)
 #define VMM_USER      (1ULL << 2)
+#define VMM_DIRTY     (1ULL << 6)    /* set by the CPU on a write through the PTE */
 #define VMM_WRITE_THROUGH (1ULL << 3)
 #define VMM_CACHE_DISABLE (1ULL << 4)
 #define VMM_HUGE      (1ULL << 7)    /* 2 MiB (PD) or 1 GiB (PDPT) leaf */

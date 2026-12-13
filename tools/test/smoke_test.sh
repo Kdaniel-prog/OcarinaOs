@@ -91,6 +91,10 @@ abi_checks=(
     "OCARINA-ABI-COW-OK|Linux ABI: copy-on-write fork, private file mappings"
     "OCARINA-ABI-TIME-OK|Linux ABI: clock_gettime, nanosleep"
     "OCARINA-ABI-LOCKS-OK|Linux ABI: flock, POSIX and OFD locks"
+    "OCARINA-ABI-DURABILITY-OK|Linux ABI: fsync, msync of shared file mappings, unlink and rename while open"
+    "OCARINA-ABI-DESCRIPTORS-OK|Linux ABI: close during a blocking read, pread/pwrite, close_range, atomic pipe writes"
+    "OCARINA-ABI-EPOLL-OK|Linux ABI: epoll loops, edge-triggered wake-ups, epoll set outliving its creator"
+    "OCARINA-ABI-PATHS-OK|Linux ABI: dot names, symlinks and .., rename rules, removed open directory"
     "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
     "OCARINA-ABI-HARDENING-OK|Linux ABI: hostile registers, TLS, clone flags, mmap at 0, bad ELF entry"
     "OCARINA-ABI-RANDOM-OK|Linux ABI: /dev/urandom chi-square, getrandom, AT_RANDOM differs after exec"
@@ -491,6 +495,7 @@ fi
 echo "== 6. Linux ABI + filesystems (ext4 + FAT32 IDE disks, busybox, glibc ABI test)"
 if [ "$disks_ready" -eq 1 ]; then
     report_checks "$work_directory/abi.log" "${abi_checks[@]}"
+    grep -a 'OCARINA-ABI-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
     expect_no_crash "$work_directory/abi.log" "no CPU exception (Linux ABI)"
 else
     report FAIL "test disk images (see tools/test/make_linux_disks.sh)"

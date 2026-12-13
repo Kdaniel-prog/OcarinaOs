@@ -7,6 +7,7 @@
 #include "drm_uapi.h"
 #include "display/virtio_gpu.h"
 #include "linux/linux_uapi.h"
+#include "linux/wait.h"
 
 #define DRM_FILE_OBJECT_MAX   65536            /* objects one open file may create, and handles it may hold */
 #define DRM_OBJECT_SIZE_MAX   0xFFFFF000ULL    /* virtio memory entries carry 32-bit lengths */
@@ -67,6 +68,7 @@ struct drm_file {
     struct drm_event_vblank events[DRM_EVENT_QUEUE_SIZE];
     uint32_t event_head;
     uint32_t event_count;
+    linux_wait_queue_t event_queue;   /* woken when an event is queued */
 };
 
 /* drm.c: helpers, files, events */

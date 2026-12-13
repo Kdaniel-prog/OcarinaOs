@@ -64,10 +64,9 @@ static uint32_t string_length(const char *string) {
 }
 
 static vnode_t *directory_ensure(vnode_t *parent, const char *name) {
-    vnode_t *existing = NULL;
     if (!parent) return NULL;
-    if (parent->ops->lookup(parent, name, &existing) == 0) return existing;
-    return ramfs_mkdir(parent, name);
+    vnode_t *existing = ramfs_child(parent, name);
+    return existing ? existing : ramfs_mkdir(parent, name);
 }
 
 static int attribute_add(vnode_t *directory, const char *name, const char *contents) {
@@ -88,7 +87,7 @@ static int hex_attribute_add(vnode_t *directory, const char *name, uint64_t valu
 }
 
 static int link_add(vnode_t *directory, const char *name, const char *target) {
-    return directory && directory->ops->symlink(directory, name, target) == 0;
+    return directory && ramfs_create_symlink(directory, name, target) == 0;
 }
 
 static vnode_t *bus_directory(const char *bus_name, const char *child_name) {

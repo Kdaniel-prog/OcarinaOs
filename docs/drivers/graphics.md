@@ -45,8 +45,9 @@ The cursor queue is not used. A DRM cursor (`DRM_IOCTL_MODE_CURSOR` or a cursor 
 
 ## DRM device nodes (`kernel/drm`)
 `devfs_init` creates `/dev/dri/card0` (primary) and `/dev/dri/renderD128` (render) when the VirtIO-GPU driver is active.
-Both share one vnode op table. Its `file_open` operation (called by `open_file_from_vnode` for every `open()`, not for
-`O_PATH`) gives the open file its own `drm_file` and DRM file operations, like Linux `drm_open`. Render nodes reject
+Both share one vnode op table. Its `open` operation (called once per open file description, not for `O_PATH`) gives
+the open file its own `drm_file` and DRM file operations, like Linux `drm_open`; their release frees the `drm_file`
+state and then calls `vnode_file_release`. Page-flip events wake the file's own wait queue, which `poll` registers. Render nodes reject
 non-render ioctls with `-EACCES`, as Linux does.
 The ioctl path copies arguments like Linux `drm_ioctl`: it matches the ioctl by number, copies in/out the size encoded
 in the user's request and zero-fills the rest. Older and newer struct sizes (for example the 32/40/64-byte
@@ -101,7 +102,9 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
   `mmap_redirect` with the open file: an unknown offset is `EINVAL`, an object the file holds no handle to is `EACCES`
   (Linux `drm_vma_node_is_allowed`). Otherwise the object's dma-buf vnode comes back with a reference that lasts until
   the new region holds its own. Like Linux's `drm_gem_vm_open`, a mapping keeps the object (and its host-visible
-  range) alive until `munmap`. Guest pages also carry page references ([../linux-abi.md](../linux-abi.md)).
+  range) alive until `munmap`. The dma-buf vnode holds one GEM reference while anything references it (open files,
+  mappings) and drops it in its `release` operation. Each mapped guest page also gets a page reference, which the
+  unmap drops ([../linux-abi.md](../linux-abi.md)).
 - **Sharing between files** goes only through PRIME: `PRIME_HANDLE_TO_FD` exports the object's dma-buf node, and
   `PRIME_FD_TO_HANDLE` gives the importing file its own handle (the same one again if it already holds the object).
   There is no flink (`GEM_OPEN`), so there are no global names.

@@ -77,19 +77,16 @@ int linux_resolve_path(int dirfd, uint64_t user_path, char *out) {
     int copied = linux_copy_path_from_user(path, user_path);
     if (copied < 0) return copied;
     linux_process_t *process = linux_current_process();
-    const char *base = "/";
-    if (path[0] != '/') {
-        if (dirfd == AT_FDCWD) {
-            base = process->current_directory;
-        } else {
-            open_file_t *directory = fd_get(process->files, dirfd);
-            if (!directory) return -EBADF;
-            if (!directory->path) return -ENOTDIR;
-            if (directory->type != VFS_TYPE_DIR) return -ENOTDIR;
-            base = directory->path;
-        }
-    }
-    return vfs_path_join(base, path, out);
+    if (path[0] == '/' || dirfd == AT_FDCWD) return vfs_path_append(process->current_directory, path, out);
+    open_file_t *directory = fd_get(process->files, dirfd);
+    if (!directory) return -EBADF;
+    if (!directory->dentry || directory->type != VFS_TYPE_DIR) return -ENOTDIR;
+    char *base = kmalloc(VFS_PATH_MAX);
+    if (!base) return -ENOMEM;
+    int result = open_file_path(directory, base, VFS_PATH_MAX);
+    if (result == 0) result = vfs_path_append(base, path, out);
+    kfree(base);
+    return result;
 }
 
 /* ── Creation ────────────────────────────────────────────────────────── */
@@ -251,7 +248,6 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
     process->zombie      = 1;
     linux_release_vfork_parent(process);
     notify_parent(process);
-    linux_io_notify();
 }
 
 /* Linux mm_release at exit and exec: robust locks get OWNER_DIED, clear_child_tid is zeroed if anyone shares the memory. */

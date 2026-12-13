@@ -12,18 +12,19 @@ static id_table_t objects = ID_TABLE_INITIALIZER(1);
 
 static uint64_t dma_buf_page(vnode_t *vnode, uint64_t page_index);
 
-/* Every open file and mapping of the dma-buf node holds a GEM reference (vfs_retain calls open). */
-static int dma_buf_open(vnode_t *vnode, int flags) {
-    (void)flags;
-    gem_object_reference((gem_object_t *)vnode->private);
-    return 0;
+/* While anything references the dma-buf node (open files, mappings) it holds one GEM reference, like Linux's dma-buf file. */
+static void dma_buf_release(vnode_t *vnode) {
+    if (vnode_release_finish(vnode)) gem_object_release((gem_object_t *)vnode->private);
 }
 
-static void dma_buf_close(vnode_t *vnode) { gem_object_release((gem_object_t *)vnode->private); }
+static vnode_ops_t dma_buf_operations = { .release = dma_buf_release, .page = dma_buf_page };
 
-static vnode_ops_t dma_buf_operations = {
-    .open = dma_buf_open, .close = dma_buf_close, .page = dma_buf_page,
-};
+/* A new reference to the object's dma-buf node; the first one takes the node's GEM reference. */
+static vnode_t *dma_buf_reference(gem_object_t *object) {
+    if (object->dma_buf.reference_count == 0) gem_object_reference(object);
+    vnode_retain(&object->dma_buf);
+    return &object->dma_buf;
+}
 
 /* Binary search over the runs, which are sorted by first_page. */
 static const virtio_gpu_memory_run_t *memory_run_find(const virtio_gpu_memory_runs_t *memory, uint64_t page_index) {
@@ -38,13 +39,14 @@ static const virtio_gpu_memory_run_t *memory_run_find(const virtio_gpu_memory_ru
     return NULL;
 }
 
-/* Physical page behind page_index for shared mappings; the mapping holds the object, so the page stays valid. */
+/* Page behind page_index with a reference for the mapping, which drops it at unmap; host-visible memory is not PMM-managed. */
 static uint64_t dma_buf_page(vnode_t *vnode, uint64_t page_index) {
     gem_object_t *object = (gem_object_t *)vnode->private;
     if (page_index >= object->size / DRM_PAGE_SIZE) return 0;
     if (object->host_visible) return object->host_visible_address + page_index * DRM_PAGE_SIZE;
     const virtio_gpu_memory_run_t *run = memory_run_find(&object->guest_memory, page_index);
-    return run ? run->physical_address + (page_index - run->first_page) * DRM_PAGE_SIZE : 0;
+    uint64_t physical = run ? run->physical_address + (page_index - run->first_page) * DRM_PAGE_SIZE : 0;
+    return physical && pmm_page_reference(physical) ? physical : 0;
 }
 
 /* ── Objects ────────────────────────────────────────────────────────────── */
@@ -244,8 +246,7 @@ vnode_t *drm_gem_mmap_redirect(drm_file_t *file, uint64_t *offset, int *error) {
     if (!object) { *error = -EINVAL; return NULL; }
     if (!handle_link_find(object, file)) { *error = -EACCES; return NULL; }
     *offset -= gem_object_map_offset(object);
-    vfs_retain(&object->dma_buf);
-    return &object->dma_buf;
+    return dma_buf_reference(object);
 }
 
 /* ── PRIME: dma-buf file descriptors ────────────────────────────────────── */
@@ -255,7 +256,9 @@ int64_t drm_prime_handle_to_fd(drm_file_t *file, void *data) {
     if (arguments->flags & ~(uint32_t)(DRM_CLOEXEC | DRM_RDWR)) return -EINVAL;
     gem_object_t *object = gem_object_lookup(file, arguments->handle);
     if (!object) return -ENOENT;
-    int64_t file_descriptor = drm_file_descriptor_install(&object->dma_buf, arguments->flags);
+    vnode_t *dma_buf = dma_buf_reference(object);
+    int64_t file_descriptor = drm_file_descriptor_install(dma_buf, arguments->flags);
+    vnode_release(dma_buf);
     gem_object_release(object);
     if (file_descriptor < 0) return file_descriptor;
     arguments->fd = (int32_t)file_descriptor;

@@ -42,8 +42,9 @@ static int unix_peer_finished(const unix_sock_t *socket) {
     return socket->state == SOCK_ST_DISCONNECTED || (socket->peer && socket->peer->write_shutdown);
 }
 
-static int unix_poll(open_file_t *file) {
+static int unix_poll(open_file_t *file, poll_table_t *table) {
     unix_sock_t *socket = file->private_data;
+    poll_wait(table, &socket->queue);
     if (socket->state == SOCK_ST_LISTENING) return socket->aq_head != socket->aq_tail ? POLLIN : 0;
     if (socket->state == SOCK_ST_UNBOUND) return POLLOUT | POLLHUP;
     int ready = 0;
@@ -52,12 +53,6 @@ static int unix_poll(open_file_t *file) {
     if (socket->peer && ring_free(socket->peer)) ready |= POLLOUT;
     if (socket->state == SOCK_ST_DISCONNECTED) ready |= POLLERR;
     return ready;
-}
-
-/* The in-kernel Wayland server never notifies, so sockets talking to it are re-polled every tick. */
-static uint64_t unix_next_event(open_file_t *file) {
-    unix_sock_t *socket = file->private_data;
-    return (socket->peer && !socket->peer->has_file) ? tick_count + 1 : 0;
 }
 
 static int64_t unix_receive(open_file_t *file, void *buffer, uint64_t count, int peek) {
@@ -69,7 +64,6 @@ static int64_t unix_receive(open_file_t *file, void *buffer, uint64_t count, int
     if (count > UNIX_BUF_SZ) count = UNIX_BUF_SZ;
     int64_t received = peek ? (int64_t)ring_peek(socket, buffer, (uint32_t)count)
                             : unix_rx_pop(socket, buffer, (uint32_t)count);
-    if (received && !peek) linux_io_notify();
     return received;
 }
 
@@ -92,7 +86,6 @@ static int64_t unix_send(open_file_t *file, const void *buffer, uint64_t count, 
         uint64_t chunk = count - sent;
         if (chunk > UNIX_BUF_SZ) chunk = UNIX_BUF_SZ;
         sent += (uint64_t)unix_rx_push(socket->peer, source + sent, (uint32_t)chunk);
-        linux_io_notify();
     }
     return (int64_t)sent;
 }
@@ -110,21 +103,25 @@ static void unix_release(open_file_t *file) {
     if (socket->peer) {
         socket->peer->state = SOCK_ST_DISCONNECTED;
         socket->peer->peer  = NULL;
+        unix_sock_wake(socket->peer, POLLIN | POLLHUP | POLLERR);
     }
     if (socket->state == SOCK_ST_LISTENING) {
         while (socket->aq_head != socket->aq_tail) {
             unix_sock_t *pending = socket->accept_q[socket->aq_head];
             socket->aq_head = (socket->aq_head + 1) % UNIX_ACCEPT_Q;
-            if (pending->peer) { pending->peer->state = SOCK_ST_DISCONNECTED; pending->peer->peer = NULL; }
+            if (pending->peer) {
+                pending->peer->state = SOCK_ST_DISCONNECTED;
+                pending->peer->peer  = NULL;
+                unix_sock_wake(pending->peer, POLLIN | POLLHUP | POLLERR);
+            }
             unix_sock_free(pending);
         }
     }
     unix_sock_free(socket);
-    linux_io_notify();
 }
 
 static const file_operations_t unix_operations = {
-    .read = unix_read, .write = unix_write, .poll = unix_poll, .next_event_tick = unix_next_event,
+    .read = unix_read, .write = unix_write, .poll = unix_poll,
     .ioctl = unix_ioctl, .release = unix_release,
 };
 
@@ -138,8 +135,9 @@ static open_file_t *unix_file_create(unix_sock_t *socket, uint32_t status_flags)
 
 /* ── AF_INET sockets on the kernel TCP stack ─────────────────────────── */
 
-static int inet_poll(open_file_t *file) {
+static int inet_poll(open_file_t *file, poll_table_t *table) {
     net_sock_t *socket = file->private_data;
+    poll_wait(table, &socket->queue);
     if (!socket->pcb) return POLLOUT;
     int ready = 0;
     if (tcp_rx_available(socket->pcb) > 0) ready |= POLLIN;
@@ -163,9 +161,25 @@ static int64_t inet_write(open_file_t *file, const void *buffer, uint64_t count)
     return sent >= 0 ? sent : -EAGAIN;
 }
 
+/* Network thread: the connection got data, a new connection or a state change. */
+static void inet_notify(void *context) {
+    linux_wait_queue_wake(&((net_sock_t *)context)->queue, LINUX_WAKE_ALL);
+}
+
+static void inet_attach(net_sock_t *socket, struct tcp_pcb *pcb) {
+    socket->pcb = pcb;
+    if (pcb) tcp_set_notify(pcb, inet_notify, socket);
+}
+
+static void inet_detach(net_sock_t *socket) {
+    tcp_set_notify(socket->pcb, NULL, NULL);
+    tcp_close(socket->pcb);
+    socket->pcb = NULL;
+}
+
 static void inet_release(open_file_t *file) {
     net_sock_t *socket = file->private_data;
-    if (socket->pcb) tcp_close(socket->pcb);
+    if (socket->pcb) inet_detach(socket);
     net_sock_free(socket);
 }
 
@@ -355,7 +369,7 @@ static int64_t sys_listen(int64_t fd, int64_t backlog) {
     if (file->operations == &inet_operations) {
         net_sock_t *socket = file->private_data;
         if (!socket->bind_port) return -EINVAL;
-        socket->pcb = tcp_listen(socket->bind_port);
+        inet_attach(socket, tcp_listen(socket->bind_port));
         return socket->pcb ? 0 : -ENOMEM;
     }
     unix_sock_t *socket = file->private_data;
@@ -369,17 +383,16 @@ static int64_t inet_connect(open_file_t *file, const socket_address_t *address, 
     if (socket->pcb && tcp_established(socket->pcb)) return -EISCONN;
     if (length < sizeof(struct sockaddr_in)) return -EINVAL;
     if (address->family != AF_INET) return -EAFNOSUPPORT;
-    socket->pcb = tcp_connect(address->inet.sin_addr, byte_swap_16(address->inet.sin_port));
+    inet_attach(socket, tcp_connect(address->inet.sin_addr, byte_swap_16(address->inet.sin_port)));
     if (!socket->pcb) return -ECONNREFUSED;
-    if (file->status_flags & O_NONBLOCK) return -EINPROGRESS;
+    if (file_nonblocking(file)) return -EINPROGRESS;
     uint64_t deadline = tick_count + CONNECT_TIMEOUT_TICKS;
     while (!tcp_established(socket->pcb)) {
         if (tick_count >= deadline) {
-            tcp_close(socket->pcb);
-            socket->pcb = NULL;
+            inet_detach(socket);
             return -ETIMEDOUT;
         }
-        if (linux_io_wait(deadline) == WAIT_INTERRUPTED) return -EINTR;
+        if (linux_wait_queue_sleep(&socket->queue, deadline) == WAIT_INTERRUPTED) return -EINTR;
     }
     return 0;
 }
@@ -410,7 +423,7 @@ static int64_t sys_connect(int64_t fd, uint64_t user_address, uint64_t length) {
     string_copy(server->path, path, UNIX_PATH_MAX);
     listener->accept_q[listener->aq_tail] = server;
     listener->aq_tail = next;
-    linux_io_notify();
+    unix_sock_wake(listener, POLLIN);
     return 0;
 }
 
@@ -426,12 +439,12 @@ static int64_t sys_accept4(int64_t fd, uint64_t user_address, uint64_t user_leng
         if (!listener->pcb) return -EINVAL;
         struct tcp_pcb *connection;
         while (!(connection = tcp_accept(listener->pcb))) {
-            if (file->status_flags & O_NONBLOCK) return -EAGAIN;
-            if (linux_io_wait(0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
+            if (file_nonblocking(file)) return -EAGAIN;
+            if (linux_wait_queue_sleep(&listener->queue, 0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
         }
         net_sock_t *socket = net_sock_alloc(SOCK_STREAM);
         if (!socket) { tcp_close(connection); return -ENOMEM; }
-        socket->pcb = connection;
+        inet_attach(socket, connection);
         accepted = inet_file_create(socket, (uint32_t)flags & O_NONBLOCK);
         if (!accepted) { inet_release(&(open_file_t){ .private_data = socket }); return -ENOMEM; }
     } else {
@@ -508,15 +521,16 @@ static uint64_t vector_copy(vector_cursor_t *cursor, uint8_t *buffer, uint64_t l
 
 /* Runs one socket transfer on a kernel buffer with MSG_DONTWAIT applied to this call only. */
 static int64_t socket_transfer(open_file_t *file, void *buffer, uint64_t length, uint64_t flags, int sending) {
-    uint32_t saved = file->status_flags;
-    if (flags & MSG_DONTWAIT) file->status_flags |= O_NONBLOCK;
+    linux_thread_t *thread = linux_current_thread();
+    int saved = thread->call_nonblocking;
+    thread->call_nonblocking = saved || (flags & MSG_DONTWAIT) != 0;
     int64_t result;
     if (file->operations == &unix_operations)
         result = sending ? unix_send(file, buffer, length, (flags & MSG_NOSIGNAL) != 0)
                          : unix_receive(file, buffer, length, (flags & MSG_PEEK) != 0);
     else
         result = sending ? inet_write(file, buffer, length) : inet_read(file, buffer, length);
-    file->status_flags = saved;
+    thread->call_nonblocking = saved;
     return result;
 }
 
@@ -619,7 +633,6 @@ static int64_t socket_receive(open_file_t *file, vector_cursor_t *cursor, uint64
         uint64_t copied = vector_copy(cursor, bounce, (uint64_t)result, 1, &fault);
         if (consume_after_copy && copied) {
             unix_rx_pop(unix_socket, bounce, (uint32_t)copied);
-            linux_io_notify();
         }
         received += (int64_t)copied;
         if (fault) { if (!received) received = -EFAULT; break; }
@@ -788,13 +801,14 @@ static int64_t sys_shutdown(int64_t fd, uint64_t how) {
     if (how > SHUT_RDWR) return -EINVAL;
     if (file->operations == &inet_operations) {
         net_sock_t *socket = file->private_data;
-        if (socket->pcb && how != SHUT_RD) { tcp_close(socket->pcb); socket->pcb = NULL; }
+        if (socket->pcb && how != SHUT_RD) inet_detach(socket);
         return 0;
     }
     unix_sock_t *socket = file->private_data;
     if (socket->state != SOCK_ST_CONNECTED && socket->state != SOCK_ST_DISCONNECTED) return -ENOTCONN;
     if (how != SHUT_RD) socket->write_shutdown = 1;
-    linux_io_notify();
+    if (socket->peer) unix_sock_wake(socket->peer, POLLIN | POLLHUP);
+    unix_sock_wake(socket, LINUX_WAKE_ALL);
     return 0;
 }
 

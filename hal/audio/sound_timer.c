@@ -5,6 +5,7 @@
 #include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/core/kernel_services.h"
+#include "../../kernel/linux/wait.h"
 #include "../../kernel/linux/linux_uapi.h"
 #include <stddef.h>
 
@@ -44,6 +45,7 @@ typedef struct {
 } sound_timer_t;
 
 static sound_timer_t timer;
+static linux_wait_queue_t timer_queue;   /* readers poll it; timer callbacks defer the wake-up */
 static wait_queue_t timer_wait_queue = WAIT_QUEUE_INITIALIZER;
 static volatile int timer_changed;
 static int timer_thread_started;
@@ -77,14 +79,14 @@ static void timer_fire(uint32_t ticks) {
         if (timer.filter & (1u << SNDRV_TIMER_EVENT_TICK)) queue_append(SNDRV_TIMER_EVENT_TICK, ticks);
     }
 wake:
-    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
+    linux_wait_queue_wake_deferred(&timer_queue, POLLIN);
 }
 
 /* TREAD clients that asked for them get START/STOP/CONTINUE/PAUSE records too. */
 static void timer_control_event(int32_t event) {
     if (!timer.timestamp_read || !(timer.filter & (1u << event))) return;
     queue_append(event, (uint32_t)timer.resolution);
-    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
+    linux_wait_queue_wake_deferred(&timer_queue, POLLIN);
 }
 
 static int timer_condition(void *context) {
@@ -292,14 +294,15 @@ static int64_t timer_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_
     return (int64_t)copied;
 }
 
-static int timer_poll(vnode_t *vnode, int events) {
+static int timer_poll(vnode_t *vnode, int events, poll_table_t *table) {
     (void)vnode; (void)events;
+    poll_wait(table, &timer_queue);
     return timer.queue_used ? POLLIN | POLLRDNORM : 0;
 }
 
 /* One client at a time: device files have no per-open state yet (see docs/drivers/audio.md). */
-static int timer_open(vnode_t *vnode, int flags) {
-    (void)vnode; (void)flags;
+static int timer_open(vnode_t *vnode, struct open_file *file) {
+    (void)vnode; (void)file;
     if (timer.open) return -EBUSY;
     sound_bytes_zero(&timer, sizeof(timer));
     timer.open = 1;
@@ -307,8 +310,8 @@ static int timer_open(vnode_t *vnode, int flags) {
     return 0;
 }
 
-static void timer_close(vnode_t *vnode) {
-    (void)vnode;
+static void timer_close(vnode_t *vnode, struct open_file *file) {
+    (void)vnode; (void)file;
     timer.running = 0;
     timer.open = 0;
     if (timer_thread_started) timer_thread_notify();
