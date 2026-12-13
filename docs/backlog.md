@@ -163,7 +163,7 @@ code (ENT-10): signed builds and LTS updates, the management server, support, an
 | PUB-2 | Nobody adds code without review | Branch protection on `main`: pull requests only, at least one approving review from the owner (CODEOWNERS), `make test` and `make analyze` in GitHub Actions (KVM runners) must pass, no force-push; DCO sign-off (or a CLA if dual licensing is wanted, owner decides); CONTRIBUTING.md with the code rules | A direct push and an unreviewed PR are both rejected | CI on every PR | PUB-1 | S |
 | PUB-3 | Press launch | Launch when there is a story: the desktop on our own kernel running a Windows game on a real PC. Press kit: website, 2-minute demo video, screenshots of the mockup-faithful desktop, a one-page fact sheet (own kernel, Windows + Linux games, privacy alerts, elder-friendly, free for personal use, cheap Business edition, made in Hungary). Targets: Phoronix, LWN, The Register, Ars Technica, OSnews, Hacker News; Hungarian: HWSW, Prohardver, Telex | Articles published; the download and the issue tracker handle the traffic | — | PUB-2, U4 demo on real hardware (GPU-2) | M |
 
-## Kernel gaps found 2026-12-13 (not tracked before)
+## Kernel gaps found 2026-12-13 (not tracked before; all approved by the owner)
 Compared with what Linux 6.x and Windows 11 kernels offer. Order follows the gaming-first priority (roadmap "Priority").
 
 | ID | Feature | Implementation requirements | Acceptance criteria | Automated tests | Depends on | Size |
