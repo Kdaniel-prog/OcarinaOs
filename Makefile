@@ -260,7 +260,7 @@ ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
 USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS))
 DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
 
-.PHONY: all clean iso iso-stack-self-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
+.PHONY: all clean iso run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
@@ -448,14 +448,14 @@ $(UBSAN_ISO): $(KERNEL)
 	$(call iso_create,$(UBSAN_STAGE),$@)
 	@echo "[ISO] $@ ready."
 
-# After make iso: the same tree with the kernel command line ocarina.self_test=stack (smoke step 15, docs/security.md).
-STACK_SELF_TEST_ISO := ocarina-stack-self-test.iso
+# After make iso: the same tree with the kernel command line ocarina.self_test=<name> (docs/testing.md steps 15 and 17).
+SELF_TEST_ISOS := ocarina-stack-self-test.iso ocarina-faults-self-test.iso
 
-iso-stack-self-test:
-	rm -rf iso-stack-self-test && cp -r iso iso-stack-self-test
-	sed -i 's|^\( *\)path: boot():/kernel/ocarina.elf|&\n\1cmdline: ocarina.self_test=stack|' iso-stack-self-test/boot/limine/limine.conf
-	$(call iso_create,iso-stack-self-test,$(STACK_SELF_TEST_ISO))
-	rm -rf iso-stack-self-test
+iso-%-self-test:
+	rm -rf $@ && cp -r iso $@
+	sed -i 's|^\( *\)path: boot():/kernel/ocarina.elf|&\n\1cmdline: ocarina.self_test=$*|' $@/boot/limine/limine.conf
+	$(call iso_create,$@,ocarina-$*-self-test.iso)
+	rm -rf $@
 
 # ── Disk image ────────────────────────────────────────────────────────────────
 
@@ -543,7 +543,7 @@ test:
 	flock $(HOME)/.ocarina-test.lock bash tools/test/smoke_test.sh
 
 clean:
-	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(STACK_SELF_TEST_ISO) \
+	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(SELF_TEST_ISOS) \
 	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
