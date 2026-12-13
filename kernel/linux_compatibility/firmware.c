@@ -8,6 +8,7 @@
 #include <linux/workqueue.h>
 #include <linux/errno.h>
 #include "kernel_bridge.h"
+#include "internal.h"
 
 #define FIRMWARE_DIRECTORY "/lib/firmware/"
 
@@ -26,10 +27,13 @@ static int firmware_load(struct firmware *firmware, const char *name)
     if (!path)
         return -ENOMEM;
     long size = linux_compatibility_file_size(path);
+    linux_compatibility_current_refresh();   // the VFS may sleep and let another Linux thread run
     if (size >= 0) {
         void *data = vmalloc(size ? size : 1);
         error = -ENOMEM;
-        if (data && linux_compatibility_file_read(path, data, size)) {
+        bool read = data && linux_compatibility_file_read(path, data, size);
+        linux_compatibility_current_refresh();
+        if (read) {
             firmware->data = data;
             firmware->size = size;
             error = 0;

@@ -47,6 +47,7 @@ typedef struct thread {
     struct thread  *process_next;    // next thread of the same process
     struct thread  *identifier_next; // thread-ID hash chain (process.c)
     struct linux_thread *linux_thread; // Linux personality state, NULL for other personalities
+    void           *linux_compatibility_task; // Linux driver shim: the task_struct this thread runs Linux code as
 
     // Initial user-space entry point – used once on first dispatch, then zeroed.
     uint64_t        user_rip;

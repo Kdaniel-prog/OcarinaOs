@@ -83,6 +83,10 @@ int64_t system_timer_realtime_offset(void) {
     return realtime_offset;
 }
 
+void system_timer_set_realtime_offset(int64_t offset) {
+    realtime_offset = offset;
+}
+
 void system_timer_update_ticks(uint64_t now) {
     uint64_t floor = clock_floor;
     while (now > floor && !__atomic_compare_exchange_n(&clock_floor, &floor, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }

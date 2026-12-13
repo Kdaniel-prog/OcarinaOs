@@ -1,22 +1,45 @@
-/* kernel/linux_compatibility/timer.c — timer_list, delays and the event thread that runs timers, interrupts, tasklets and RCU callbacks. */
+/* kernel/linux_compatibility/timer.c — timer_list in an expiry-ordered tree, delays, and the event thread that runs timers, hrtimers, tasklets and RCU callbacks. */
 #include <linux/timer.h>
 #include <linux/delay.h>
 #include <linux/sched.h>
 #include <linux/list.h>
+#include <linux/slab.h>
+#include <linux/timerqueue.h>
 #include <linux/bug.h>
 #include "kernel_bridge.h"
 #include "internal.h"
 
 #define UDELAY_MULTIPLIER 0x10c7   /* asm-generic/delay.h: 2**32 / 1000000, rounded up */
 
-static HLIST_HEAD(pending_timers);
+/* A pending timer_list owns one node in a tree ordered by expiry; entry.next points to it, entry.pprev marks "pending". */
+struct timer_node {
+    struct timerqueue_node node;
+    struct timer_list     *timer;
+};
+
+static struct timerqueue_head pending_timers = { .rb_root = RB_ROOT_CACHED };
 static struct task_struct *event_task;
+
+static struct timer_node *timer_node_of(const struct timer_list *timer)
+{
+    return (struct timer_node *)timer->entry.next;
+}
+
+static void timer_unlink(struct timer_list *timer)
+{
+    struct timer_node *node = timer_node_of(timer);
+    timerqueue_del(&pending_timers, &node->node);
+    kfree(node);
+    timer->entry.next = NULL;
+    timer->entry.pprev = NULL;
+}
 
 void timer_init_key(struct timer_list *timer, void (*callback)(struct timer_list *timer), unsigned int flags,
                     const char *name, struct lock_class_key *key)
 {
     (void)name;
     (void)key;
+    timer->entry.next = NULL;
     timer->entry.pprev = NULL;
     timer->function = callback;
     timer->flags = flags;
@@ -26,9 +49,21 @@ void timer_init_key(struct timer_list *timer, void (*callback)(struct timer_list
 int mod_timer(struct timer_list *timer, unsigned long expires)
 {
     int was_pending = timer_pending(timer);
+    struct timer_node *node = was_pending ? timer_node_of(timer) : kmalloc(sizeof(*node), GFP_ATOMIC);
+    if (!node) {
+        WARN_ONCE(1, "timer %ps dropped: out of memory\n", timer->function);
+        return 0;
+    }
+    if (was_pending)
+        timerqueue_del(&pending_timers, &node->node);
+    else
+        timerqueue_init(&node->node);
     timer->expires = expires;
-    if (!was_pending)
-        hlist_add_head(&timer->entry, &pending_timers);
+    node->timer = timer;
+    node->node.expires = (ktime_t)expires;
+    timerqueue_add(&pending_timers, &node->node);
+    timer->entry.next = (struct hlist_node *)node;
+    timer->entry.pprev = &timer->entry.next;
     linux_compatibility_event_thread_wake();
     return was_pending;
 }
@@ -47,11 +82,11 @@ int timer_delete(struct timer_list *timer)
 {
     int was_pending = timer_pending(timer);
     if (was_pending)
-        hlist_del_init(&timer->entry);
+        timer_unlink(timer);
     return was_pending;
 }
 
-/* Callbacks run on the event thread under the kernel lock, so none is mid-flight while the caller runs. */
+/* Callbacks run on the event thread under the kernel lock and never sleep, so none is mid-flight while the caller runs. */
 int timer_delete_sync(struct timer_list *timer)
 {
     return timer_delete(timer);
@@ -66,24 +101,19 @@ int timer_shutdown_sync(struct timer_list *timer)
 
 static struct timer_list *timer_take_expired(void)
 {
-    struct timer_list *timer;
-    hlist_for_each_entry(timer, &pending_timers, entry) {
-        if (time_after_eq(jiffies, timer->expires)) {
-            hlist_del_init(&timer->entry);
-            return timer;
-        }
-    }
-    return NULL;
+    struct timerqueue_node *earliest = timerqueue_getnext(&pending_timers);
+    if (!earliest || time_before(jiffies, (unsigned long)earliest->expires))
+        return NULL;
+    struct timer_list *timer = container_of(earliest, struct timer_node, node)->timer;
+    timer_unlink(timer);
+    return timer;
 }
 
 /* Tick at which the event thread must run next: the earliest timer or hrtimer, 0 when none is queued. */
 static unsigned long next_event_tick(void)
 {
-    struct timer_list *timer;
-    unsigned long next = 0;
-    hlist_for_each_entry(timer, &pending_timers, entry)
-        if (!next || time_before(timer->expires, next))
-            next = timer->expires;
+    struct timerqueue_node *earliest = timerqueue_getnext(&pending_timers);
+    unsigned long next = earliest ? (unsigned long)earliest->expires : 0;
     unsigned long hrtimer_tick = linux_compatibility_hrtimers_next_tick();
     if (hrtimer_tick && (!next || time_before(hrtimer_tick, next)))
         next = hrtimer_tick;
@@ -98,13 +128,11 @@ static void event_thread_main(void *argument)
         while ((timer = timer_take_expired()))
             if (timer->function)
                 timer->function(timer);
-        linux_compatibility_interrupts_run();
         linux_compatibility_hrtimers_run();
         linux_compatibility_tasklets_run();
         linux_compatibility_rcu_callbacks_run();
-        __set_current_state(TASK_INTERRUPTIBLE);
-        if (linux_compatibility_interrupts_pending() || linux_compatibility_rcu_callbacks_pending() ||
-            linux_compatibility_tasklets_pending()) {
+        linux_compatibility_set_current_state(TASK_INTERRUPTIBLE);
+        if (linux_compatibility_rcu_callbacks_pending() || linux_compatibility_tasklets_pending()) {
             __set_current_state(TASK_RUNNING);
             continue;
         }
@@ -117,10 +145,10 @@ static void event_thread_main(void *argument)
     }
 }
 
-void linux_compatibility_event_thread_start(void)
+bool linux_compatibility_event_thread_start(void)
 {
     event_task = linux_compatibility_task_start(event_thread_main, NULL, "linux-events");
-    BUG_ON(!event_task);
+    return event_task != NULL;
 }
 
 void linux_compatibility_event_thread_wake(void)

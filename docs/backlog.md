@@ -42,7 +42,7 @@ Phases: [roadmap.md](roadmap.md). Hardware matrix: [hardware.md](hardware.md).
 | ID | Ticket | Depends on |
 |----|--------|------------|
 | H7-2 🟡 Partly done 2026-12-12 (worktree-agent-a9e46c402c50eef18): the shim moved to Linux 6.18 LTS and builds against upstream headers. Remaining: DRM core + TTM + GEM and the GPU drivers (next agent) | **Linux compatibility stage 2:** move to Linux 6.18 LTS, then DRM core + TTM + GEM, then `amdgpu`, `i915`/`xe`, NVIDIA open kernel modules ([plan](drivers/linux-driver-compatibility.md)) | Q2, S7 |
-| H7-3 🟡 Partly done 2026-12-12 (worktree-agent-a9e46c402c50eef18): cfg80211, mac80211 and `mac80211_hwsim` run unmodified on the shim, two radios register and their netdevs join `kernel/net` (smoke step 14); Linux drivers get real interrupts. Remaining: `AF_NETLINK` sockets + rtnetlink for `iw`/`wpa_supplicant`/`hostapd`, the WPA2 association test, `regulatory.db`, GCMP, linking `iwlwifi`/`rtw88`/`rtw89`/`mt76` (see the plan's tickets 3.2, 3.5, 3.6) | **Linux compatibility stage 3:** `mac80211`/`cfg80211`, `mac80211_hwsim` test in QEMU, then `iwlwifi`, `rtw88`/`rtw89`, `mt76`; WPA through `wpa_supplicant` | H5-2 |
+| H7-3 🟡 Partly done 2026-12-12 (worktree-agent-a9e46c402c50eef18): cfg80211, mac80211 and `mac80211_hwsim` run unmodified on the shim, two radios register and their netdevs join `kernel/net` (smoke step 14); Linux drivers get real interrupts. Remaining: generic netlink from the `AF_NETLINK` core (NET-5) to nl80211 for `iw`/`wpa_supplicant`/`hostapd`, the WPA2 association test, `regulatory.db`, GCMP, linking `iwlwifi`/`rtw88`/`rtw89`/`mt76` (see the plan's tickets 3.2, 3.5, 3.6) | **Linux compatibility stage 3:** `mac80211`/`cfg80211`, `mac80211_hwsim` test in QEMU, then `iwlwifi`, `rtw88`/`rtw89`, `mt76`; WPA through `wpa_supplicant` | H5-2 |
 | H6-2 ✅ Done 2026-12-13 (worktree-agent-ae7ea7304af18dc8b, Venus run on QEMU 11.1 + virglrenderer 1.3): blob resources, the host-visible region, `mmap` of host blobs held until `munmap`, `SYNC_IOC_MERGE`, `/sys` + `st_rdev` discovery; unmodified Mesa draws an OpenGL ES triangle through virgl and a Vulkan triangle through Venus (smoke step 13) | **Venus (Vulkan) + blob resources + Mesa** built and running a Vulkan triangle in QEMU | Q2 |
 | H5-2 ✅ Done 2026-12-12 (worktree-agent-a4b16f223529a0b93) | **Filesystems:** partition tables (GPT/MBR), NVMe probing for mount, ext4 write with journal, exFAT, NTFS read (Windows game libraries) | — |
 | H5-3 | **Linux ABI gaps:** vfork/clone3, process groups and sessions, sigaltstack, signalfd, inotify, statfs, FIFOs, an init process (PID 1) | Q2 |
@@ -59,7 +59,7 @@ Ticket details are in the audit sections below.
 | E1 | Kernel hardening | SEC-1, SEC-2 (first: S1 already landed with the scheduler track, see the audit risk), SEC-3, SEC-5, SEC-6, SEC-7 |
 | E1 | Diagnostics and logging | BOOT-1, BOOT-2, REL-2, REL-3 |
 | E1 ✅ Done 2026-12-13 (worktree-agent-a298c513c46ee65de) | VFS core | refactor into open file / inode / dentry with reference counts (audit risk 2), then the rest of FS-4 (FS-1 and FS-3 done in worktree-agent-a4b16f223529a0b93) |
-| E1 | Network rewrite | NET-1, NET-2, NET-3, NET-4, NET-5 (netlink core shared with the Wi-Fi track) |
+| E1 🟡 | Network rewrite | NET-1 ✅, NET-2 ✅, NET-3 ✅, NET-4 🟡, NET-5 🟡 (netlink route core done; generic netlink to the Wi-Fi shim open) |
 | E2 ✅ Done 2026-12-13 (worktree-agent-a03bcbc9e8b9c0ced) | Safe user memory | SEC-4 (NT and Mach on the SEC-2 helpers) |
 | E2 | Device discovery | PWR-3 driver model, COMPAT-2 (`/sys`, device numbers, uevents; plan for unmodified udevd), COMPAT-1 `/proc`, INP-1 evdev core |
 | E2 | Users and processes | PROC-1 init, SEC-8, SEC-9, PROC-2, PROC-3, PROC-4, PROC-5 |
@@ -103,7 +103,7 @@ track after the SMP track; REV-18, REV-24 → shim and audio track; REV-19 → d
 | REV-15 | DMA addressing limits | B42: 32-bit DMA devices get memory above 4 GiB | PMM DMA32 zone (and ISA-low if needed); `dma_allocate` with an address limit; AHCI S64A, HDA 64OK, xHCI AC64, rtl8139/r8169 honour it; shim `dma_alloc_attrs` uses the device's coherent mask | Every DMA buffer fits its device's mask | Smoke boot with `-m 6G` and a self-test that checks every driver's buffers are below the mask | — | S |
 | REV-16 | Kernel `ioremap` and `iounmap` | 1 GiB bump window, never unmapped, 4 KiB pages, halts when full; real GPU BARs will fill it | Range allocator over a larger kernel window; `iounmap`; 2 MiB pages when aligned; uncached by default, write-combining for framebuffers (PAT); failure returns NULL instead of halting; delete the copied hex printers in `vmm.c` | Mapping and unmapping a 2 GiB BAR 100× works | Self-test in the test build | SEC-3 | M |
 | REV-17 ✅ Done 2026-12-13 (worktree-agent-a5c0f06b38ade9464): ICR writes with interrupts off, `timer_event_cancel` waits for a running callback (del_timer_sync), exclusive waiters and FIFO sleep-lock hand-off, one TSC microsecond delay for `poll.h` and the shim; smoke step 10 `SHOOTDOWN` (mprotect storm while threads wake each other through pipes, not a NIC flood) | IPI, timer and wait-queue primitives | B19: misdirected IPI hangs a shootdown; B50: timer cancel does not wait for a running callback; sleep locks wake every waiter | `local_apic_send_ipi` with interrupts disabled (or x2APIC); `timer_event_cancel_sync` that waits for a running callback; exclusive waiters and `wake_one`; sleep-lock hand-off; one TSC-based microsecond delay replacing port-0x80 loops in `poll.h` and the shim | No IPI is lost under a shootdown + wake-up stress; a sleep-lock release wakes one waiter | Smoke step: 4 CPUs, mprotect storm while a NIC interrupt floods wake-ups | — | S |
-| REV-18 | Linux shim threading correctness | B38-B41: lost interrupt wake-ups, wrong `current`, no-op `synchronize_irq`, panic at 16 threads | Growable thread table and errors instead of `BUG_ON`; one thread per interrupt and a real `synchronize_irq`; `set_current_state` with barriers; `current` set on every entry and after sleeping bridge calls; debug `BUG` when blocking inside RCU or spinlock sections; shim timers on `kernel/sched/timer.c` | `mac80211_hwsim` passes with 64 workqueues; `free_irq` during an interrupt storm is safe | Shim self-test in the test build; smoke step 14 still passes | — (before H7-2 GPU drivers) | M |
+| REV-18 ✅ Done 2026-12-13 (worktree-agent-a67fbc12505a44171): shim threads without a limit in one process, freed when they end; workqueue errors instead of `BUG_ON`; one `irq` thread per line with a real `synchronize_irq`; `wake_up_process` always wakes plus barrier state setting; `current` refreshed on every entry and after sleeping VFS calls; "scheduling while atomic" warning; `timer_list` in an ordered `timerqueue`; two boot self-tests in smoke step 7 | Linux shim threading correctness | B38-B41: lost interrupt wake-ups, wrong `current`, no-op `synchronize_irq`, panic at 16 threads | Growable thread table and errors instead of `BUG_ON`; one thread per interrupt and a real `synchronize_irq`; `set_current_state` with barriers; `current` set on every entry and after sleeping bridge calls; debug `BUG` when blocking inside RCU or spinlock sections; shim timers on `kernel/sched/timer.c` | `mac80211_hwsim` passes with 64 workqueues; `free_irq` during an interrupt storm is safe | Shim self-test in the test build; smoke step 14 still passes | — (before H7-2 GPU drivers) | M |
 | REV-19 🟡 Partly done 2026-12-13 (worktree-agent-ac69590e3f8d1a6a3): `hal/image`, `psf`, `font_data.h`, the render-target stack, ellipse/gradient/shadow primitives, the unused cursor API, `font_atlas_str_w`/`glyph_h` and the dead-code lines are deleted. Remaining: `boot_flow.c` splash and modal (`gfx_fill_rect`, `font_atlas_draw_str`, `gfx_cursor_hide/show`) and the `mouse.c` cursor (`gfx_cursor_init/move`) still draw from the kernel until U1; abbreviations, one-line comments and helper dedupe are untouched | Delete dead and misplaced kernel code | `hal/image` is never called; kernel GUI code in `boot_flow.c`, `mouse.c`, `gfx.c`, `psf.c`, `font_atlas.c`; abbreviations and multi-line comments in `vmm.c`, `devfs.c`, `procfs.c`, `kbd*` | Delete `hal/image`; move the boot screen and cursor drawing to userspace (or drop them) so `hal/display` keeps only mode-setting; rename `kbd*`; one-line comments; dedupe helpers (rename commit first, as the skill says) | `make test` passes, `hal/image` gone, no `gfx_*` calls from `kernel/` | Build ratchet; grep checks for `gfx_` in `kernel/` and `hal/input` | — (coordinate with U1) | M |
 | REV-20 | FAT and exFAT behaviour and speed | B31: stale bytes after extend; O(n²) chain walks; up to 999999 scans per create; double writes | Zero the gap on extend; per-node cluster cache; hashed 8.3 aliases; zero only directory clusters; exFAT in-memory bitmap with word scans; NTFS runlist and index-root cache | Reading a 1 GiB FAT file is linear in time; extending shows zeros | Timed read in the smoke step; ABI test for extend | REV-9 | M |
 | REV-21 | ext4 speed | Linear directories, the first insert destroys the htree, reread descriptors, a commit per 128 KiB, vnode caches that never shrink | htree lookup and insert; in-memory group descriptors with buddy-style allocation; jbd2-style group commit thread that sleeps when idle; resizable vnode hash with LRU eviction; `crc32` instruction for CRC32C | Creating 100000 files in one directory stays O(log n) per file; a 1 GiB write makes at most a few dozen commits | Timed smoke step; host `e2fsck` | REV-8 | L |
@@ -398,7 +398,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
 - **Automated tests:** an `OCARINA-ABI-DURABILITY` area, plus a smoke step that kills QEMU after `fsync` and checks the FAT image on the host with `fsck.vfat -n` and `mtype`.
 - **Dependencies:** Q2 (vnode refcount for orphans).
 
-#### NET-1 Harden IPv4 input; add ICMP, loopback and a non-blocking ARP cache  [Critical]  Complexity: M
+#### NET-1 ✅ Done 2026-12-13 (worktree-agent-a67fbc12505a44171) — Harden IPv4 input; add ICMP, loopback and a non-blocking ARP cache  [Critical]  Complexity: M
 - **Why it matters:**
   - `ip4_rx` never checks `ntohs(ip->len) <= len` (`kernel/net/core/net.c:219-230`). A remote host can make the stack read up to 64 KiB past the 2 KiB receive buffer. That data flows into UDP or TCP payloads, so kernel memory leaks to the network.
   - The DHCP option parser reads past the end of the packet (`net.c:324-331`).
@@ -422,7 +422,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
   - busybox `ping -c1 10.0.2.2` in smoke step 6 with `-netdev user`.
 - **Dependencies:** none. S7 later replaces polling with receive interrupts.
 
-#### NET-2 UDP sockets  [Critical]  Complexity: M
+#### NET-2 ✅ Done 2026-12-13 (worktree-agent-a67fbc12505a44171) — UDP sockets  [Critical]  Complexity: M
 - **Why it matters:**
   - `socket(AF_INET, SOCK_DGRAM)` is accepted (`kernel/linux/socket_syscalls.c:204`) but has no data path:
     - `inet_write` requires an established TCP connection (`socket_syscalls.c:156`).
@@ -443,7 +443,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
   - `-netdev user` DNS at 10.0.2.3 resolving `10.0.2.2.in-addr.arpa`, which is optional.
 - **Dependencies:** NET-1 (loopback, ICMP).
 
-#### NET-3 Rewrite TCP correctly per RFC 9293  [Critical]  Complexity: XL
+#### NET-3 ✅ Done 2026-12-13 (worktree-agent-a67fbc12505a44171) — Rewrite TCP correctly per RFC 9293  [Critical]  Complexity: XL
 - **Why it matters:** the current TCP cannot carry data reliably.
   - **Sending is broken.**
     - Sequence numbers are compared with ring-buffer indices: `p->snd_nxt < p->tx_head` with `snd_nxt = ISS + 1` and `tx_head` starting at 0 (`kernel/net/tcp/tcp.c:166,224,404`). For almost every ISS nothing is ever sent.
@@ -480,7 +480,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
 - **Automated tests:** `smoke_test.sh` starts a host Python TCP sink/echo, reached through `-netdev user,guestfwd=` or at 10.0.2.2. The `OCARINA-ABI-TCP` area runs the transfers, loopback client and server, half-close and a nonblocking connect to a refused port (`ECONNREFUSED` through `SO_ERROR`).
 - **Dependencies:** NET-1. Should land with S3 (timers) and S7 (receive interrupts), but can run on the tick.
 
-#### NET-4 DHCP per RFC 2131, per-interface configuration, routing table, and DNS/NTP configuration  [Critical]  Complexity: M
+#### NET-4 🟡 Partly done 2026-12-13 (worktree-agent-a67fbc12505a44171): client state machine, options, routes, resolv.conf, timesyncd drop-in, clock syscalls, scripted self-test, QMP `set_link` INIT-REBOOT check; remaining: DHCPRELEASE at shutdown (needs the PWR-2 shutdown path), a real PLL/FLL in adjtimex — DHCP per RFC 2131, per-interface configuration, routing table, and DNS/NTP configuration  [Critical]  Complexity: M
 - **Why it matters:**
   - The DHCP transaction id is fixed at `0xDEADBEEF` (`net.c:300`).
   - The REQUEST has no server identifier, option 54 (`net.c:338-345`).
@@ -505,7 +505,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
   - `set_link` through the QEMU monitor.
 - **Dependencies:** NET-2 (UDP), S3 (timers, preferred).
 
-#### NET-5 `AF_NETLINK` (route and uevent) and the `SIOCGIF*` ioctls  [Critical]  Complexity: L
+#### NET-5 🟡 Partly done 2026-12-13 (worktree-agent-a67fbc12505a44171): `SIOCGIF*`/`SIOCSIF*` ioctls, `/proc/net/route`, the `AF_NETLINK` socket core (`kernel/linux/netlink_socket.c`), `NETLINK_ROUTE` link/address/route dumps and link/address notifications, `NETLINK_KOBJECT_UEVENT` sockets, `OCARINA-NET-NETLINK` in step 6; remaining: a uevent producer (COMPAT-2), generic netlink to the shim registry (nl80211) and the shim `dev_open`, `iw dev` in step 14, `RTM_NEW*`/`RTM_DEL*` requests (`ip addr add`), one ifindex space shared with the shim and shim interface unregister, DHCPRELEASE (waits for PWR-2) — `AF_NETLINK` (route and uevent) and the `SIOCGIF*` ioctls  [Critical]  Complexity: L
 - **Why it matters:**
   - Every family except `AF_UNIX` and `AF_INET` returns `EAFNOSUPPORT` (`socket_syscalls.c:212`).
   - AF_INET sockets have no ioctl (`socket_syscalls.c:167-170`), so `SIOCGIFCONF`, `SIOCGIFINDEX` and `SIOCGIFADDR` return `ENOTTY`.
@@ -516,7 +516,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
   - `NETLINK_KOBJECT_UEVENT` broadcast.
   - `SIOCGIFCONF`, `SIOCGIFFLAGS`, `SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFHWADDR` and `SIOCGIFMTU`.
 - **Acceptance criteria:** `getifaddrs` lists `lo` and `eth0` with their addresses. busybox `ip addr` and `ip route` print the configuration.
-- **Automated tests:** `OCARINA-ABI-NETLINK` covering `getifaddrs`, `if_nametoindex("lo") == 1`, and an `RTM_NEWADDR` notification received after DHCP.
+- **Automated tests:** `OCARINA-NET-NETLINK` (step 6) covers `getifaddrs`, `if_nameindex` (`lo` = 1), and an `RTM_NEWADDR` notification received after DHCP.
 - **Dependencies:** NET-1 (`lo`), NET-4 (per-interface configuration).
 
 #### GFX-1 DRM state per open file, plus DRM master and seat rules  [Critical] ✅ Done 2026-12-13 (worktree-agent-a4b5adee3e75c780a): state per open file, release on close and exit, Linux master rules, GET_MAGIC/AUTH_MAGIC, lease ioctls EOPNOTSUPP; seat switching (logind) belongs to the session manager

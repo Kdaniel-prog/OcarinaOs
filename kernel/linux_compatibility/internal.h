@@ -6,7 +6,12 @@
 
 void linux_compatibility_memory_initialize(void);
 struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument), void *argument, const char *name);
-void linux_compatibility_event_thread_start(void);
+void linux_compatibility_task_main(void *argument);
+/* Sets "current" to the calling thread's task; call on every entry into Linux code and after bridge calls that sleep. */
+struct task_struct *linux_compatibility_current_refresh(void);
+/* set_current_state with a real memory barrier, for sleepers that check a condition another CPU sets. */
+void linux_compatibility_set_current_state(unsigned int state);
+bool linux_compatibility_event_thread_start(void);
 void linux_compatibility_event_thread_wake(void);
 bool linux_compatibility_rcu_callbacks_pending(void);
 void linux_compatibility_rcu_callbacks_run(void);
@@ -15,9 +20,10 @@ unsigned long linux_compatibility_hrtimers_next_tick(void);
 bool linux_compatibility_tasklets_pending(void);
 void linux_compatibility_tasklets_run(void);
 void linux_compatibility_network_initialize(void);
-bool linux_compatibility_interrupts_pending(void);
-void linux_compatibility_interrupts_run(void);
 int  linux_compatibility_pci_index_of_irq(unsigned int irq);
-void linux_compatibility_workqueues_initialize(void);
+bool linux_compatibility_workqueues_initialize(void);
+/* Boot self-tests (docs/drivers/linux-driver-compatibility.md, "Self-tests"); true when they pass. */
+bool linux_compatibility_workqueue_self_test(void);
+bool linux_compatibility_interrupt_self_test(void);
 int  linux_compatibility_pci_discover(void);
 bool linux_compatibility_driver_attach(struct device *device, struct device_driver *driver);

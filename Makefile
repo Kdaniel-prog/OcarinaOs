@@ -26,7 +26,7 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra $(DEPENDENCY_FLAGS) \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel \
            -Ikernel -Ihal -Ihal/bus -Ihal/cpu -Ihal/display -Ihal/input -Ihal/audio -Ihal/net -Ihal/storage -Ihal/platform \
-           -Iinclude -Ikernel/net -Ikernel/net/core -Ikernel/net/tcp -Ikernel/net/socket -Ikernel/wayland
+           -Iinclude -Ikernel/net -Ikernel/net/core -Ikernel/wayland
 
 LD      := x86_64-linux-gnu-ld
 LDFLAGS := -T kernel/linker.ld -nostdlib -static
@@ -122,6 +122,10 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/signal.c \
             kernel/linux/umip.c \
             kernel/linux/socket_syscalls.c \
+            kernel/linux/inet_socket.c \
+            kernel/linux/netlink_socket.c \
+            kernel/linux/tcp_socket.c \
+            kernel/linux/network_ioctl.c \
             kernel/linux/system_syscalls.c \
             kernel/linux/task.c \
             kernel/linux/time.c \
@@ -154,8 +158,17 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/boot/boot_flow.c \
             kernel/net/core/net.c \
             kernel/net/core/network_interface.c \
+            kernel/net/core/network_random.c \
+            kernel/net/core/network_timer.c \
+            kernel/net/core/packet.c \
+            kernel/net/core/neighbour.c \
+            kernel/net/core/ipv4.c \
+            kernel/net/core/icmp.c \
+            kernel/net/core/raw.c \
+            kernel/net/core/route.c \
+            kernel/net/core/dhcp.c \
+            kernel/net/udp/udp.c \
             kernel/net/tcp/tcp.c \
-            kernel/net/socket/socket.c \
             hal/net/e1000.c \
             hal/net/virtio_net.c \
             hal/net/rtl8139.c \
