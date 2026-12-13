@@ -23,7 +23,7 @@ void syscall_handle(trap_frame_t *frame) {
     if (number < SYSCALL_MAX && syscall_table[number])
         result = syscall_table[number](frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8, frame->r9);
     frame->rax = (uint64_t)result;
-    linux_return_to_user(frame);
+    linux_return_from_syscall(frame);
 }
 
 /* The syscall MSRs are set per CPU by cpu_initialize_current (hal/cpu/cpu.c). */

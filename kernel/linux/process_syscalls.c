@@ -39,14 +39,15 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
 static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
     if ((flags & CLONE_THREAD) && (!(flags & CLONE_SIGHAND) || !(flags & CLONE_VM))) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
-    linux_reap_exited_tasks();
     linux_process_t *parent = linux_current_process();
     linux_thread_t *self = linux_current_thread();
+    // A thread that exit_group or execve has killed must not add threads they would miss (Linux copy_process).
+    if (self->killed || parent->group_exiting) return -EINTR;
     linux_process_t *target = parent;
     if (!(flags & CLONE_THREAD)) {
         target = linux_process_create((flags & CLONE_PARENT) && parent->parent ? parent->parent : parent);
         if (!target) return -ENOMEM;
-        if (setup_child_process(parent, target, flags) < 0) { linux_process_free(target); return -ENOMEM; }
+        if (setup_child_process(parent, target, flags) < 0) { linux_process_release(target); return -ENOMEM; }
     }
 
     trap_frame_t frame = *linux_current_frame();
@@ -54,7 +55,7 @@ static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uin
     if (stack) frame.rsp = stack;
     linux_thread_t *child = linux_thread_create(target, &frame);
     if (!child) {
-        if (target != parent) linux_process_free(target);
+        if (target != parent) linux_process_release(target);
         return -ENOMEM;
     }
     thread_t *thread = child->thread;
@@ -70,9 +71,8 @@ static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uin
         address_space_write(target->address_space, child_tid, &tid, sizeof(tid));
 
     sched_add_thread(thread);
-    if (flags & CLONE_VFORK) {
-        while (!target->vfork_done) linux_wait_queue_sleep_uninterruptible(&target->vfork_waiters);
-    }
+    while ((flags & CLONE_VFORK) && !target->vfork_done)
+        if (linux_wait_queue_sleep_killable(&target->vfork_waiters) == WAIT_INTERRUPTED) break;
     return tid;
 }
 
@@ -164,8 +164,7 @@ static int64_t sys_wait4(int64_t pid, uint64_t status_address, uint64_t options,
     if (status_address) *(int32_t *)status_address = child->wait_status;
     if (usage_address && user_range_valid(usage_address, sizeof(struct rusage)))
         memory_set((void *)usage_address, 0, sizeof(struct rusage));
-    linux_process_free(child);
-    linux_reap_exited_tasks();
+    linux_process_release(child);
     return child_pid;
 }
 
@@ -189,7 +188,7 @@ static int64_t sys_waitid(uint64_t id_type, int64_t id, uint64_t information_add
             information->fields.child.si_status = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF);
         }
     }
-    if (child && !(options & WNOWAIT)) linux_process_free(child);
+    if (child && !(options & WNOWAIT)) linux_process_release(child);
     return 0;
 }
 

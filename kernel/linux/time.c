@@ -10,6 +10,7 @@
 #define CLOCK_PROCESS_CPUTIME_ID    2
 #define CLOCK_THREAD_CPUTIME_ID     3
 #define CLOCK_MONOTONIC_COARSE      6
+#define KTIME_MAX                   ((uint64_t)INT64_MAX)   /* Linux: times past ~292 years saturate here */
 
 uint64_t linux_monotonic_nanoseconds(void) { return system_timer_nanoseconds(); }
 
@@ -19,9 +20,19 @@ static int64_t realtime_nanoseconds(void) {
 
 int64_t linux_realtime_seconds(void) { return realtime_nanoseconds() / (int64_t)NANOSECONDS_PER_SECOND; }
 
+int linux_timespec_valid(const struct timespec *time) {
+    return time->tv_sec >= 0 && time->tv_nsec >= 0 && (uint64_t)time->tv_nsec < NANOSECONDS_PER_SECOND;
+}
+
+/* Linux timespec64_to_ktime: saturates, so "sleep infinity" sleeps instead of wrapping to an expired time. */
 static uint64_t timespec_to_nanoseconds(const struct timespec *time) {
     if (time->tv_sec < 0) return 0;
+    if ((uint64_t)time->tv_sec >= KTIME_MAX / NANOSECONDS_PER_SECOND) return KTIME_MAX;
     return (uint64_t)time->tv_sec * NANOSECONDS_PER_SECOND + (uint64_t)time->tv_nsec;
+}
+
+static uint64_t add_saturated(uint64_t now, uint64_t duration) {
+    return duration >= KTIME_MAX - now ? KTIME_MAX : now + duration;
 }
 
 static void nanoseconds_to_timespec(uint64_t nanoseconds, struct timespec *destination) {
@@ -39,7 +50,7 @@ uint64_t linux_timespec_to_ticks(const struct timespec *duration) {
 
 /* Monotonic deadline in nanoseconds; an absolute CLOCK_REALTIME time is moved onto the monotonic clock. */
 static uint64_t deadline_nanoseconds(const struct timespec *time, int clock, int absolute) {
-    if (!absolute) return system_timer_nanoseconds() + timespec_to_nanoseconds(time);
+    if (!absolute) return add_saturated(system_timer_nanoseconds(), timespec_to_nanoseconds(time));
     int64_t deadline = (int64_t)timespec_to_nanoseconds(time);
     if (clock == CLOCK_REALTIME) deadline -= system_timer_realtime_offset();
     return deadline > 0 ? (uint64_t)deadline : 1;
@@ -118,14 +129,10 @@ static int64_t sleep_until(uint64_t deadline, uint64_t remaining_address) {
     }
 }
 
-static int timespec_valid(const struct timespec *time) {
-    return time->tv_sec >= 0 && time->tv_nsec >= 0 && (uint64_t)time->tv_nsec < NANOSECONDS_PER_SECOND;
-}
-
 static int64_t sys_nanosleep(uint64_t request_address, uint64_t remaining_address) {
     if (!user_range_valid(request_address, sizeof(struct timespec))) return -EFAULT;
     const struct timespec *request = (const struct timespec *)request_address;
-    if (!timespec_valid(request)) return -EINVAL;
+    if (!linux_timespec_valid(request)) return -EINVAL;
     return sleep_until(deadline_nanoseconds(request, CLOCK_MONOTONIC, 0), remaining_address);
 }
 
@@ -133,7 +140,7 @@ static int64_t sys_clock_nanosleep(uint64_t clock, uint64_t flags, uint64_t requ
     if (!clock_valid(clock)) return -EINVAL;
     if (!user_range_valid(request_address, sizeof(struct timespec))) return -EFAULT;
     const struct timespec *request = (const struct timespec *)request_address;
-    if (!timespec_valid(request)) return -EINVAL;
+    if (!linux_timespec_valid(request)) return -EINVAL;
     int absolute = (flags & TIMER_ABSTIME) != 0;
     return sleep_until(deadline_nanoseconds(request, (int)clock, absolute), absolute ? 0 : remaining_address);
 }

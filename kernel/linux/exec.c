@@ -91,20 +91,33 @@ static void release_fpu_and_tls(void) {
     msr_write(MSR_FS_BASE, 0);
 }
 
-/* execve in a multi-threaded process: every other thread exits first. */
-static void stop_other_threads(linux_process_t *process) {
-    thread_t *self = sched_current();
-    for (;;) {
-        int others = 0;
-        for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
-            if (thread == self || thread->state == THREAD_DEAD) continue;
-            others = 1;
-            thread->linux_thread->killed = 1;
-            if (thread->linux_thread->sleeping) sched_wake(thread);
-        }
-        if (!others) return;
-        sched_yield();
+static void kill_other_threads(linux_process_t *process, thread_t *self) {
+    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
+        if (thread == self || thread->state == THREAD_DEAD) continue;
+        thread->linux_thread->killed = 1;
+        if (thread->linux_thread->sleeping) sched_wake(thread);
     }
+}
+
+/* execve in a multi-threaded process (Linux de_thread): the others are killed, then freed by the reaper; a second exec fails. */
+static int stop_other_threads(linux_process_t *process) {
+    linux_thread_t *self = linux_current_thread();
+    if (process->exec_in_progress || signal_fatal_pending(self)) return -EAGAIN;
+    process->exec_in_progress = 1;
+    kill_other_threads(process, self->thread);
+    int result = 0;
+    while (process->process->threads != self->thread || self->thread->process_next) {
+        if (linux_wait_queue_sleep_killable(&process->thread_released) == WAIT_INTERRUPTED) { result = -EAGAIN; break; }
+    }
+    process->exec_in_progress = 0;
+    return result;
+}
+
+static int64_t exec_fail(exec_request_t *request, address_space_t *space, pagemap_t *pagemap, int64_t result) {
+    if (space) address_space_release(space);
+    else if (pagemap) pmm_free(pagemap);
+    exec_request_free(request);
+    return result;
 }
 
 static void set_command_name(linux_process_t *process, const char *path) {
@@ -167,16 +180,14 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
         stack_pointer = elf_build_stack(space, request->argv, envp, &main_image, interpreter_base, request->path);
         if (stack_pointer < 0) result = stack_pointer;
     }
-    if (result < 0) {
-        if (space) address_space_release(space);
-        else if (pagemap) pmm_free(pagemap);
-        exec_request_free(request);
-        return result;
+    if (result < 0) return exec_fail(request, space, pagemap, result);
+    int is_current = process == linux_current_process();
+    if (is_current) {
+        result = stop_other_threads(process);
+        if (result < 0) return exec_fail(request, space, pagemap, result);
     }
 
     /* Point of no return: the old image is discarded. */
-    int is_current = process == linux_current_process();
-    if (is_current) stop_other_threads(process);
     space->brk_start = space->brk_end = main_image.image_end;
     if (process->files) fd_table_close_on_exec(process->files);
     signal_reset_on_exec(process);

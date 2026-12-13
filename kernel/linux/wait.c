@@ -46,10 +46,14 @@ int linux_wait_queue_sleep(linux_wait_queue_t *queue, uint64_t deadline_tick) {
     return entry->woken ? WAIT_WOKEN : result;
 }
 
-void linux_wait_queue_sleep_uninterruptible(linux_wait_queue_t *queue) {
+int linux_wait_queue_sleep_killable(linux_wait_queue_t *queue) {
+    linux_thread_t *self = linux_current_thread();
     linux_wait_entry_t *entry = queue_current_thread(queue);
-    while (!entry->woken) sched_block_current(0);
+    self->sleeping = 1;
+    if (!signal_fatal_pending(self)) sched_block_current(0);
+    self->sleeping = 0;
     dequeue_entry(queue, entry);
+    return signal_fatal_pending(self) ? WAIT_INTERRUPTED : WAIT_WOKEN;
 }
 
 void linux_wait_queue_wake_all(linux_wait_queue_t *queue) {

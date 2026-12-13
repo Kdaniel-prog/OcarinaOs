@@ -38,7 +38,7 @@ typedef struct thread {
     uint8_t        *fpu_state;       // 512-byte FXSAVE area at the bottom of the kernel stack
     uint64_t        fs_base;         // user FS base (TLS), loaded on every switch
     struct process *process;
-    struct thread  *wait_next;       // wait-queue link while THREAD_BLOCKED
+    struct thread  *finished_next;   // finished-thread list, after the last switch away (sched.c)
     struct thread  *process_next;    // next thread of the same process
     struct thread  *identifier_next; // thread-ID hash chain (process.c)
     struct linux_thread *linux_thread; // Linux personality state, NULL for other personalities
@@ -72,7 +72,6 @@ typedef struct thread {
 
 typedef struct process {
     uint64_t        pid;
-    volatile int    zombie;          // set by thread_exit()
     int             exit_code;
     personality_t   personality;
     pagemap_t      *pagemap;
@@ -101,7 +100,9 @@ process_t *process_create(personality_t personality);
 void       process_destroy(process_t *process);  // frees the PCB (not the pagemap); its threads are already gone
 thread_t  *thread_create(process_t *proc, void (*entry)(void));
 void       thread_destroy(thread_t *thread);   // frees the TCB and kernel stack of a dead thread
-void       thread_exit(void);
+/* Frees a finished non-Linux thread; the last thread of a kernel process frees the process and its page map. */
+void       thread_release_finished(thread_t *thread);
+void       thread_exit(void) __attribute__((noreturn));
 /* Hashed lookups, O(1) on average; the caller checks state and personality. */
 process_t *process_find_by_id(uint64_t pid);
 thread_t  *thread_find_by_id(uint64_t tid);

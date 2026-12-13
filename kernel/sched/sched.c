@@ -10,7 +10,6 @@
 #include "cpu/local_apic.h"
 #include "cpu/msr.h"
 #include "../../kernel/mm/vmm.h"
-#include "../../kernel/mm/pmm.h"
 #include <stddef.h>
 
 #define NICE_0_WEIGHT                  1024
@@ -50,6 +49,8 @@ static run_queue_t run_queues[SMP_MAXIMUM_CPUS];
 static thread_t    idle_threads[SMP_MAXIMUM_CPUS];   // each CPU's boot context
 static process_t   idle_process;
 static volatile uint64_t scheduler_cpu_mask;          // CPUs that run threads
+static thread_t *finished_threads;                    // dead threads that have left every CPU, for the reaper
+static void (*thread_finished_hook)(void);
 static int  (*user_return_pending)(thread_t *thread);
 static void (*user_return_work)(trap_frame_t *frame);
 
@@ -309,8 +310,21 @@ uint64_t sched_thread_runtime(const thread_t *thread) {
     return runtime;
 }
 
-int sched_thread_finished(const thread_t *thread) {
-    return thread->state == THREAD_DEAD && !__atomic_load_n(&thread->on_cpu, __ATOMIC_ACQUIRE);
+thread_t *sched_take_finished_threads(void) {
+    return __atomic_exchange_n(&finished_threads, NULL, __ATOMIC_ACQUIRE);
+}
+
+void sched_set_thread_finished_hook(void (*hook)(void)) {
+    __atomic_store_n(&thread_finished_hook, hook, __ATOMIC_RELEASE);
+}
+
+/* Lock-free push; the reaper takes the whole list at once, so there is no ABA problem. */
+static void thread_finished(thread_t *thread) {
+    thread_t *head = __atomic_load_n(&finished_threads, __ATOMIC_RELAXED);
+    do thread->finished_next = head;
+    while (!__atomic_compare_exchange_n(&finished_threads, &head, thread, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    void (*hook)(void) = __atomic_load_n(&thread_finished_hook, __ATOMIC_ACQUIRE);
+    if (hook) hook();
 }
 
 static uint64_t scheduler_deadline(run_queue_t *queue, uint64_t now) {
@@ -342,14 +356,16 @@ static void put_previous(run_queue_t *queue, thread_t *previous, uint32_t cpu, u
     previous->migrate_after_switch = 1;
 }
 
-/* Runs on the incoming thread right after context_switch, with the run queue lock taken by the outgoing one. */
+/* Runs on the incoming thread after context_switch, holding the outgoing one's run queue lock; a dead outgoing thread goes to the reaper (Linux finish_task_switch). */
 static void finish_switch(run_queue_t *queue) {
     thread_t *previous = queue->previous;
     int migrate = previous->migrate_after_switch;
+    int dead = previous->state == THREAD_DEAD;
     previous->migrate_after_switch = 0;
     __atomic_store_n(&previous->on_cpu, 0, __ATOMIC_RELEASE);
     spinlock_release(&queue->lock);
     if (migrate) place_thread(previous);
+    if (dead) thread_finished(previous);
 }
 
 static void switch_to(run_queue_t *queue, per_cpu_t *cpu, thread_t *previous, thread_t *next, uint64_t now) {
@@ -598,21 +614,38 @@ void scheduler_return_to_user(void) {
 
 // ── Wait queues ───────────────────────────────────────────────────────────────
 
-static void wait_queue_unlink(wait_queue_t *queue, thread_t *thread) {
-    thread_t **link = &queue->head;
-    while (*link && *link != thread) link = &(*link)->wait_next;
-    if (*link) *link = thread->wait_next;
-    thread->wait_next = NULL;
+/* Exclusive waiters go to the tail, the others to the head (Linux add_wait_queue_exclusive / add_wait_queue). */
+static void entry_link(wait_queue_t *queue, wait_queue_entry_t *entry) {
+    entry->queued = 1;
+    if (entry->exclusive) {
+        entry->next = NULL;
+        entry->previous = queue->tail;
+        if (queue->tail) queue->tail->next = entry; else queue->head = entry;
+        queue->tail = entry;
+        return;
+    }
+    entry->previous = NULL;
+    entry->next = queue->head;
+    if (queue->head) queue->head->previous = entry; else queue->tail = entry;
+    queue->head = entry;
 }
 
-int wait_queue_wait_timeout(wait_queue_t *queue, int (*condition)(void *context), void *context, uint64_t deadline_tick) {
+static void entry_unlink(wait_queue_t *queue, wait_queue_entry_t *entry) {
+    if (!entry->queued) return;
+    if (entry->previous) entry->previous->next = entry->next; else queue->head = entry->next;
+    if (entry->next) entry->next->previous = entry->previous; else queue->tail = entry->previous;
+    entry->queued = 0;
+}
+
+/* The entry lives on the waiter's stack; wakers touch it only under the queue lock, which the waiter takes before it returns. */
+static int wait_until(wait_queue_t *queue, wait_queue_entry_t *entry, uint64_t deadline) {
     thread_t *self = sched_current();
-    uint64_t deadline = deadline_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK;
+    entry->thread = self;
     for (;;) {
         uint64_t flags = spinlock_acquire_save(&queue->lock);
-        wait_queue_unlink(queue, self);
-        int satisfied = condition(context);
+        int satisfied = entry->granted || entry->condition(entry->context);
         if (satisfied || (deadline && system_timer_nanoseconds() >= deadline)) {
+            entry_unlink(queue, entry);
             spinlock_release_restore(&queue->lock, flags);
             return satisfied;
         }
@@ -622,8 +655,7 @@ int wait_queue_wait_timeout(wait_queue_t *queue, int (*condition)(void *context)
             interrupts_restore(flags);
             continue;
         }
-        self->wait_next = queue->head;
-        queue->head = self;
+        if (!entry->queued) entry_link(queue, entry);
         self->state = THREAD_BLOCKED;
         spinlock_release(&queue->lock);
         if (deadline) timer_event_arm(&self->sleep_timer, deadline);
@@ -633,8 +665,18 @@ int wait_queue_wait_timeout(wait_queue_t *queue, int (*condition)(void *context)
     }
 }
 
+int wait_queue_wait_timeout(wait_queue_t *queue, int (*condition)(void *context), void *context, uint64_t deadline_tick) {
+    wait_queue_entry_t entry = { .condition = condition, .context = context };
+    return wait_until(queue, &entry, deadline_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK);
+}
+
 void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context) {
     wait_queue_wait_timeout(queue, condition, context, 0);
+}
+
+void wait_queue_wait_exclusive(wait_queue_t *queue, int (*condition)(void *context), void *context) {
+    wait_queue_entry_t entry = { .condition = condition, .context = context, .exclusive = 1 };
+    wait_until(queue, &entry, 0);
 }
 
 void sched_sleep_until(uint64_t deadline_tick) {
@@ -642,16 +684,27 @@ void sched_sleep_until(uint64_t deadline_tick) {
     while (system_timer_nanoseconds() < deadline) sched_block_current(deadline);
 }
 
-/* Wakes under the queue lock, so a woken thread cannot re-queue itself while the list is walked. */
+/* Wakes under the queue lock, so a woken waiter cannot return (and free its entry) while the list is walked. */
 void wait_queue_wake_all(wait_queue_t *queue) {
     uint64_t flags = spinlock_acquire_save(&queue->lock);
-    thread_t *thread = queue->head;
-    queue->head = NULL;
-    while (thread) {
-        thread_t *following = thread->wait_next;
-        thread->wait_next = NULL;
-        sched_wake(thread);
-        thread = following;
+    while (queue->head) {
+        wait_queue_entry_t *entry = queue->head;
+        entry_unlink(queue, entry);
+        sched_wake(entry->thread);
+    }
+    spinlock_release_restore(&queue->lock, flags);
+}
+
+void wait_queue_hand_off(wait_queue_t *queue, void (*no_waiter)(void *context), void *context) {
+    uint64_t flags = spinlock_acquire_save(&queue->lock);
+    wait_queue_entry_t *entry = queue->head;
+    while (entry && !entry->exclusive) entry = entry->next;
+    if (entry) {
+        entry_unlink(queue, entry);
+        entry->granted = 1;
+        sched_wake(entry->thread);
+    } else {
+        no_waiter(context);
     }
     spinlock_release_restore(&queue->lock, flags);
 }
@@ -702,6 +755,7 @@ void sched_idle(void) {
 // ── Self-test and initialization ────────────────────────────────────────────────────────
 
 static volatile int self_test_interrupts_enabled;
+static volatile int self_test_done;
 
 static int interrupts_enabled(void) {
     uint64_t flags;
@@ -715,6 +769,7 @@ static void self_test_thread_main(void) {
         sched_block_current(0);
         if (!interrupts_enabled()) self_test_interrupts_enabled = 0;
     }
+    self_test_done = 1;
 }
 
 void sched_self_test(void) {
@@ -729,16 +784,13 @@ void sched_self_test(void) {
     sched_set_affinity(thread, 1ULL << sched_current_cpu());
     sched_add_thread(thread);
     int kept_own_flag = 1;
-    while (!sched_thread_finished(thread)) {
+    while (!self_test_done) {
         __asm__ volatile("cli");
         sched_wake(thread);
         sched_yield();
         if (interrupts_enabled()) kept_own_flag = 0;
         __asm__ volatile("sti");
     }
-    thread_destroy(thread);
-    pmm_free((void *)process->pagemap);
-    process_destroy(process);
     serial_puts(self_test_interrupts_enabled && kept_own_flag
         ? "[SCHED] self-test: interrupt flag kept per thread across context switches\n"
         : "[SCHED] self-test FAILED: interrupt flag leaked across a context switch\n");

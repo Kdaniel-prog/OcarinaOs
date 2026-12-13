@@ -71,12 +71,7 @@ static int64_t sys_NtTerminateProcess(uint64_t handle, uint64_t exit_status,
 
     serial_puts("[NT] NtTerminateProcess: process exiting.\n");
 
-    thread_t *t = sched_current();
-    if (t) t->state = THREAD_DEAD;
-
-    sched_yield();
-    // sched_yield() does not return once the thread is dead.
-    for (;;) __asm__ volatile ("hlt");
+    thread_exit();
 }
 
 // ── NtCreateFile (syscall 0x0055) ─────────────────────────────────────────────
