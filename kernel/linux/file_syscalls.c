@@ -72,7 +72,11 @@ static int64_t file_read(open_file_t *file, uint64_t user_buffer, uint64_t count
         uint64_t chunk = count - (uint64_t)total < capacity ? count - (uint64_t)total : capacity;
         int64_t result = file->operations->read(file, bounce, chunk);
         if (result < 0) { if (!total) total = result; break; }
-        if (copy_to_user(user_buffer + (uint64_t)total, bounce, (uint64_t)result) < 0) { if (!total) total = -EFAULT; break; }
+        if (copy_to_user(user_buffer + (uint64_t)total, bounce, (uint64_t)result) < 0) {
+            if (file_repeats_transfer(file)) file->position -= (uint64_t)result;   /* undelivered bytes stay unread */
+            if (!total) total = -EFAULT;
+            break;
+        }
         total += result;
         if ((uint64_t)result < chunk || !file_repeats_transfer(file)) break;
     } while ((uint64_t)total < count);
