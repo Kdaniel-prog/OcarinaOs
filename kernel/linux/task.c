@@ -2,7 +2,6 @@
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/mm/heap.h"
-#include "../../kernel/mm/pmm.h"
 #include <stddef.h>
 
 #define DEFAULT_UMASK 022
@@ -95,7 +94,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
     process_t *process = process_create(PERSONALITY_LINUX);
     if (!process) return NULL;
     linux_process_t *linux = kmalloc(sizeof(linux_process_t));
-    if (!linux) { pmm_free(process->pagemap); process_destroy(process); return NULL; }
+    if (!linux) { process_release(process); return NULL; }
     memory_set(linux, 0, sizeof(linux_process_t));
     linux->process = process;
     linux->reference_count = 1;
@@ -183,7 +182,7 @@ static void process_put(linux_process_t *process) {
     if (process->files) fd_table_release(process->files);
     release_address_space(process);
     if (process->signal_handlers) signal_handlers_release(process->signal_handlers);
-    process_destroy(process->process);
+    process_release(process->process);
     kfree(process);
 }
 

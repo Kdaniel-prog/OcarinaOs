@@ -4,6 +4,9 @@
 #include "../../kernel/sched/process.h"
 #include "../../kernel/linux/task.h"
 #include "../../kernel/wayland/wayland.h"
+#include "../../kernel/mm/pmm.h"
+#include "../../kernel/mm/heap.h"
+#include "platform/serial.h"
 #include "audio/sound_card.h"
 
 static volatile uint32_t pending_services = 0;
@@ -26,13 +29,22 @@ static int services_pending(void *context) {
     return pending_services != 0;
 }
 
+/* NT and Mach processes are single-threaded: once the last one is freed, nothing may stay charged to them (SEC-4). */
+static void report_foreign_teardown(void) {
+    uint64_t left = pmm_tag_pages(MEMORY_TAG_WINDOWS) + pmm_tag_pages(MEMORY_TAG_MACOS) +
+                    heap_tag_bytes(MEMORY_TAG_WINDOWS) + heap_tag_bytes(MEMORY_TAG_MACOS);
+    if (!left) serial_puts("OCARINA-FOREIGN-TEARDOWN-OK\n");
+}
+
 /* The reaper: runs under the kernel lock, after each thread's last switch away (docs/scheduler.md, "Thread teardown"). */
 static void release_finished_threads(void) {
     thread_t *thread = sched_take_finished_threads();
     while (thread) {
         thread_t *following = thread->finished_next;
-        if (thread->process->personality == PERSONALITY_LINUX) linux_thread_release(thread);
+        personality_t personality = thread->process->personality;
+        if (personality == PERSONALITY_LINUX) linux_thread_release(thread);
         else thread_release_finished(thread);
+        if (personality == PERSONALITY_WINDOWS || personality == PERSONALITY_MACOS) report_foreign_teardown();
         thread = following;
     }
 }

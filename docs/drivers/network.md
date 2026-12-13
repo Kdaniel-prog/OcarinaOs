@@ -1,65 +1,54 @@
 # Network drivers and the network interface layer
 
-Phase H4. Status as of 2026-12-12.
+Phase H4. Status as of 2026-12-13.
 
 ## Layers
 ```
-kernel/net/core/net.c                 ARP, IPv4, UDP, DHCP, link self-test   (tcp.c, socket.c on top)
-        │  network_interface_send / network_interface_poll / receive handler
-kernel/net/core/network_interface.c   interface table: name, MAC, link, driver callbacks
+kernel/net/...                        protocol stack: see ../network-stack.md
+        │  network_interface_transmit / poll / receive handler
+kernel/net/core/network_interface.c   interface table: lo + drivers, name, MAC, link, IPv4 address, statistics
         │  network_driver_operations_t { send, poll, read_link }
 hal/net/<driver>.c                    one file per NIC family, all on hal/bus/pci + network_driver.c helpers
 ```
 
 ### Interface layer (`kernel/net/core/network_interface.h`)
-- A driver calls `network_interface_register(driver_name, mac_address, operations, driver_context)` once per NIC it
-  initialized. Interfaces are named `eth0`, `eth1`, … in probe order. The table holds at most 8 interfaces and is static.
+- `lo` is registered first (ifindex 1, 127.0.0.1/8, MTU 65536). A driver calls
+  `network_interface_register(driver_name, mac_address, operations, driver_context)` once per NIC; interfaces are named
+  `eth0`, `eth1`, … in probe order (ifindex 2 onwards). The table is static and holds at most 9 interfaces.
 - `operations->send(interface, frame, length)` queues one Ethernet frame without FCS. It never blocks: when the transmit
-  ring is full it returns -1 and the frame is dropped (TCP retransmits).
+  ring is full it returns -1. The interface layer then keeps the frame, in order, in the interface's transmit backlog
+  (at most 256 frames) and retries from the network thread when the driver's transmit-done interrupt reports freed
+  slots (`TXDW` on e1000/e1000e/igc, `TOK`/`TER` on RTL8139 and r8169, the virtio used-ring interrupt). Nothing is
+  retried on a timer.
 - `operations->poll(interface, budget)` hands at most `budget` (16) received frames to `network_interface_receive()`,
   which passes them to the stack's receive handler. The receive buffer is only valid during the call.
-- `operations->read_link(interface, link)` fills `network_link_t` (up, full duplex, speed in Mbit/s, 0 = unknown) from
-  hardware registers. `network_interface_refresh_link()` stores it in `interface->link`.
-- A `polling` flag per interface stops re-entry when the stack sends a frame (and waits for an ARP reply) from inside a
-  receive callback.
-
-This is the replacement for the old `hal/net/lan.c`, which had its own copy of e1000 and RTL8139 probing.
-Its tray-facing API (`lan_get_adapter`, `lan_status`, `lan_get_ip`, …) had no callers left (the only user was the
-never-built `kernel/net/tcp/tcpip.c`), so both were deleted. The same information is now
-`network_interface_count()` / `network_interface_at()` (name, MAC, `link`) plus the stack's `g_my_ip`. The tray lives in
-userspace, so it will read this through a Linux-compatible interface (`/sys/class/net/*` and the `SIOCGIF*` ioctls)
-once the shell needs it.
-
-### Stack binding (single interface for now)
-`net.c` has one IPv4 configuration (`g_my_ip`, `g_my_mask`, `g_my_gw`). It binds to the **first interface whose link
-is up** (`network_interface_first_with_link()`), retrying once per second until one appears, then starts DHCP on it.
-IPv4 frames from other interfaces are ignored; their ARP frames are only used by the link self-test.
-Later work: per-interface IPv4 configuration, a routing table that picks the interface per destination, link-down
-handling (rebind + new DHCP lease), and IPv6.
+- `operations->read_link(interface, link)` fills `network_link_t` (up, full duplex, speed in Mbit/s, 0 = unknown).
+  `network_interface_refresh_links()` stores it and reports link changes to the stack (DHCP INIT-REBOOT, neighbour flush).
+- Each interface has Linux `IFF_*` flags (`IFF_UP` set by `SIOCSIFFLAGS`, `IFF_RUNNING` = up with carrier), an MTU,
+  one IPv4 address with prefix and the `rtnl_link_stats`-style counters.
+- Frames for `lo` and frames from the Linux driver shim are copied to a deferred queue, so no send recurses into the
+  receive path and receive runs only in the network thread or at the end of a socket syscall.
 
 ### Interrupts and the network thread (S7)
 Every NIC driver attaches its interrupt with `pci_attach_interrupt` (`pci_attach_interrupt_without_msix` for igc,
-`virtio_transport_attach_interrupt` for virtio-net), unmasks its receive and link causes and sets
+`virtio_transport_attach_interrupt` for virtio-net), unmasks its receive, link and transmit-done causes and sets
 `interrupt_driven` on its interface. The handler reads and acknowledges the cause register (`ICR`, `ISR`,
 `IntrStatus`, the virtio ISR on INTx) and calls `network_request_service()`, which is interrupt-safe and wakes the
 network thread (`kernel/net/core/net.c`).
 
-The network thread polls every interface with a budget of `NETWORK_INTERFACE_POLL_BUDGET` frames, runs ARP, DHCP and
-TCP timers, then sleeps until the next interrupt or the earliest stack deadline (`network_next_deadline`: DHCP retry, link
-self-test, bind retry, TCP retransmit). When the budget runs out it yields and polls again. An interface without an
-interrupt makes the thread wake once per tick. Socket syscalls never poll: each AF_INET socket sets a TCP notify hook
-(`tcp_set_notify`), and the network thread runs it after data, a new connection or a state change, which wakes only
-that socket's wait queue. TCP queues outgoing data and calls `network_request_service()` too.
-
-With nothing to do, the network costs no wakeups (see [../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
+The network thread polls every interface with a budget of `NETWORK_INTERFACE_POLL_BUDGET` frames, processes deferred
+frames, runs the stack timers, then sleeps until the next interrupt or the earliest timer
+([../network-stack.md](../network-stack.md#network-thread-and-timers)). When the budget runs out it yields and polls
+again. An interface without an interrupt makes the thread wake once per tick. Socket syscalls never poll: every UDP,
+raw and TCP object points to its socket's wait queue, and the stack wakes only that queue when the socket becomes
+readable, writable or fails (`network_socket_wakeup`). With nothing to do, the network costs no wakeups (see
+[../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
 r8169 and igc have no QEMU model, so their interrupt paths are untested.
 
-### Boot self-test
-At boot every interface sends an ARP request for 10.0.2.2 (the QEMU user-network gateway) with sender address 0.0.0.0,
-up to 5 times, one second apart. The first reply prints `[NET] eth1 (rtl8139): ARP reply from 10.0.2.2`; after 5
-attempts it prints `no ARP reply from 10.0.2.2`. This proves that each NIC really transmits and receives, and
-`make test` checks it for virtio-net, RTL8139 and e1000e (see [../testing.md](../testing.md)). On a real network the
-probe is harmless and simply gets no reply.
+### Boot checks
+Every Ethernet interface starts DHCP at boot; in QEMU's user network the lease line
+`[DHCP] eth1 (rtl8139): IP=10.0.2.15/24 gateway 10.0.2.2 lease 86400 s` proves that the NIC transmits and receives,
+and `make test` checks it for e1000, virtio-net, RTL8139 and e1000e (see [../testing.md](../testing.md)).
 
 ## Shared driver helpers (`hal/net/network_driver.c`)
 `network_drivers_probe_all()` is the probe list (called from `kmain`). Helpers: `network_probe_devices()` (exact
@@ -110,8 +99,9 @@ Intel Management Engine (ME/AMT). What the driver does and what it does not do y
 ### virtio-net
 Uses the shared modern virtio-pci transport `hal/bus/virtio.c` (also used by virtio-blk): the vendor capability walk
 maps the common, notify and device-config regions, `virtio_transport_negotiate` does the status handshake, `virtio_transport_setup_queue`
-builds a split virtqueue. The receive queue interrupts (MSI-X or INTx); the transmit queue has its interrupts suppressed
-and is reclaimed on the next send. Features negotiated: `VERSION_1`, `MAC`, `STATUS` (link state). Queue 0 receives,
+builds a split virtqueue. The receive queue interrupts (MSI-X or INTx). The transmit queue is reclaimed on each send
+with its interrupts suppressed; only when the ring is full does the driver allow its interrupt
+(`virtio_transport_queue_allow_interrupts`), so the used-ring interrupt wakes the backlog flush. Features negotiated: `VERSION_1`, `MAC`, `STATUS` (link state). Queue 0 receives,
 queue 1 transmits, 32 entries each, one 2 KB buffer per descriptor with the 12-byte `virtio_net_hdr` in front.
 The legacy (I/O port) transport is not supported: QEMU's transitional device offers both, and modern-only devices
 (`disable-legacy=on`, ID 1041) work the same way.
@@ -132,7 +122,7 @@ autonegotiation state, which BIOS/UEFI normally leaves it in.
 ### Intel I225/I226 (untested)
 Written from the public Linux `igc` register layout. Device reset (`CTRL.DEV_RST`), NVM auto-read wait, queue 0 with
 advanced one-buffer descriptors (`SRRCTL.DESCTYPE` = 1, 2 KB buffers), transmit write-back threshold 0 so every
-descriptor with RS reports DONE immediately, so transmit slots free up without a transmit interrupt. Not implemented: PHY access (the internal GPY PHY
+descriptor with RS reports DONE immediately and raises `TXDW`, which wakes the transmit backlog. Not implemented: PHY access (the internal GPY PHY
 autonegotiates on its own), EEE, flow control, the I225 stepping workarounds.
 
 ### Wi-Fi
@@ -143,5 +133,6 @@ driver compatibility layer (phase H7): the Linux-compat ISO runs upstream cfg802
   by the shim's bridge, driver name `linux`, and gets the next `eth<N>` name. Frames go through the normal
   `send`/`network_interface_receive` path, so ARP, IPv4, DHCP and TCP need no Wi-Fi-specific code.
 - The interface reports link up only when the netdev is running and associated (carrier on). Nothing can bring it up
-  or associate yet: that needs `AF_NETLINK` for `wpa_supplicant` (ticket 3.2 in the compatibility plan).
+  or associate yet: `AF_NETLINK` route sockets exist, but generic netlink does not reach the shim's nl80211 yet
+  (ticket 3.2 in the compatibility plan).
 - Real drivers (`iwlwifi`, `rtw88`/`rtw89`, `mt76`) are ticket 3.6.

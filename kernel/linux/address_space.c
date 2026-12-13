@@ -7,9 +7,8 @@
 #include "cpu/tlb.h"
 #include <stddef.h>
 
-#define PTE_OWNED_PAGE      (1ULL << 9)    /* available bit: the PTE holds a page reference, dropped on unmap */
 #define PTE_COPY_ON_WRITE   (1ULL << 10)   /* available bit: private page shared read-only, a write copies it */
-#define PTE_SOFTWARE_BITS   (PTE_OWNED_PAGE | PTE_COPY_ON_WRITE)
+#define PTE_SOFTWARE_BITS   (VMM_OWNED_PAGE | PTE_COPY_ON_WRITE)
 
 static slab_cache_t region_cache = SLAB_CACHE(memory_region_t);
 
@@ -141,7 +140,7 @@ static void unmap_region(address_space_t *space, const memory_region_t *region) 
         uint64_t *pte = vmm_get_pte(space->pagemap, address, 0);
         if (!pte || !(*pte & VMM_PRESENT)) continue;
         if (writes_back) dirty_bit_transfer(region, pte, address);
-        if (*pte & PTE_OWNED_PAGE) pmm_free((void *)(*pte & VMM_ADDRESS_MASK));
+        if (*pte & VMM_OWNED_PAGE) pmm_free((void *)(*pte & VMM_ADDRESS_MASK));
         *pte = 0;
         flush_page(space, address);
     }
@@ -293,7 +292,7 @@ static int region_fill_page(memory_region_t *region, uint64_t page_address, int 
                             uint64_t *software_bits) {
     uint64_t offset = page_address - region->start;
     vnode_ops_t *operations = region->vnode ? region->vnode->ops : NULL;
-    *software_bits = PTE_OWNED_PAGE;
+    *software_bits = VMM_OWNED_PAGE;
     if (region->kind == REGION_DEVICE) {
         *physical_out = region->device_physical + offset;
         if (!pmm_page_reference(*physical_out)) *software_bits = 0;
@@ -311,7 +310,7 @@ static int region_fill_page(memory_region_t *region, uint64_t page_address, int 
         uint64_t physical = operations->read_page(region->vnode, file_position / USER_PAGE_SIZE);
         if (physical) {
             *physical_out = physical;
-            *software_bits = PTE_COPY_ON_WRITE | (pmm_page_references(physical) ? PTE_OWNED_PAGE : 0);
+            *software_bits = PTE_COPY_ON_WRITE | (pmm_page_references(physical) ? VMM_OWNED_PAGE : 0);
             return 0;
         }
     }
@@ -335,15 +334,15 @@ static int map_region_page(address_space_t *space, memory_region_t *region, uint
 /* Gives the space its own copy of a copy-on-write page, or just makes it writable when no one else holds it. */
 static int copy_on_write_break(address_space_t *space, uint64_t *pte, uint64_t page_address, uint32_t protection) {
     uint64_t physical = *pte & VMM_ADDRESS_MASK;
-    if (!(*pte & PTE_OWNED_PAGE) || pmm_page_references(physical) > 1) {
+    if (!(*pte & VMM_OWNED_PAGE) || pmm_page_references(physical) > 1) {
         uint64_t copy;
         void *page = new_page(&copy);
         if (!page) return -ENOMEM;
         memory_copy(page, phys_to_virt(physical), USER_PAGE_SIZE);
-        if (*pte & PTE_OWNED_PAGE) pmm_free((void *)physical);
+        if (*pte & VMM_OWNED_PAGE) pmm_free((void *)physical);
         physical = copy;
     }
-    *pte = physical | PTE_OWNED_PAGE | protection_to_pte_flags(protection);
+    *pte = physical | VMM_OWNED_PAGE | protection_to_pte_flags(protection);
     flush_page(space, page_address);
     return 0;
 }
@@ -418,7 +417,7 @@ address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_
             uint64_t *pte = vmm_get_pte(source->pagemap, address, 0);
             if (!pte || !(*pte & VMM_PRESENT)) continue;
             uint64_t physical = *pte & VMM_ADDRESS_MASK;
-            if (*pte & PTE_OWNED_PAGE) pmm_page_reference(physical);
+            if (*pte & VMM_OWNED_PAGE) pmm_page_reference(physical);
             if (region->kind == REGION_ANONYMOUS || region->kind == REGION_FILE_PRIVATE)
                 *pte = (*pte | PTE_COPY_ON_WRITE) & ~VMM_WRITABLE;
             vmm_map_page(target_pagemap, address, physical, *pte & ~VMM_ADDRESS_MASK);
@@ -426,23 +425,6 @@ address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_
     }
     flush_all(source);
     return copy;
-}
-
-static void free_page_tables(pagemap_t *pagemap) {
-    uint64_t *pml4 = phys_to_virt((uint64_t)pagemap);
-    for (int pml4_index = 0; pml4_index < 256; pml4_index++) {
-        if (!(pml4[pml4_index] & VMM_PRESENT)) continue;
-        uint64_t *pdpt = phys_to_virt(pml4[pml4_index] & VMM_ADDRESS_MASK);
-        for (int pdpt_index = 0; pdpt_index < 512; pdpt_index++) {
-            if (!(pdpt[pdpt_index] & VMM_PRESENT)) continue;
-            uint64_t *pd = phys_to_virt(pdpt[pdpt_index] & VMM_ADDRESS_MASK);
-            for (int pd_index = 0; pd_index < 512; pd_index++)
-                if (pd[pd_index] & VMM_PRESENT) pmm_free((void *)(pd[pd_index] & VMM_ADDRESS_MASK));
-            pmm_free((void *)(pdpt[pdpt_index] & VMM_ADDRESS_MASK));
-        }
-        pmm_free((void *)(pml4[pml4_index] & VMM_ADDRESS_MASK));
-    }
-    pmm_free((void *)pagemap);
 }
 
 void address_space_release(address_space_t *space) {
@@ -453,6 +435,6 @@ void address_space_release(address_space_t *space) {
         unmap_region(space, region);
         region_free(region);
     }
-    free_page_tables(space->pagemap);
+    vmm_release_user_pagemap(space->pagemap);
     kfree(space);
 }

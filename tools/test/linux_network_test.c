@@ -1,0 +1,542 @@
+/* Network smoke test (glibc -static, run inside OcarinaOs by make test step 6); see docs/testing.md. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <net/if.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/ip.h>
+#include <netinet/ip_icmp.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/timex.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DHCP_WAIT_SECONDS      20
+#define RESOLVER_PATH          "/etc/resolv.conf"
+#define FILE_TEXT_LIMIT        1024
+#define PING_IDENTIFIER        0x4f43
+#define PING_TIMEOUT_MS        3000
+#define DATAGRAM_SIZE          512
+#define DATAGRAM_BATCH         3
+#define DNS_PORT               53
+#define DNS_ANSWER_ADDRESS     "192.0.2.53"
+#define DNS_PACKET_LIMIT       512
+#define LOOPBACK_TRANSFER      (4 * 1024 * 1024)
+#define LOSSY_TRANSFER         (1024 * 1024)
+#define HOST_TRANSFER          (64 * 1024 * 1024)
+#define HOST_ECHO_ADDRESS      "10.0.2.100"
+#define HOST_ECHO_PORT         7
+#define DROP_PERCENT_PATH      "/proc/sys/net/ipv4/tcp_ocarina_debug_drop_percent"
+#define CHUNK_SIZE             16384
+#define REFUSED_PORT           9
+#define NETLINK_BUFFER         8192
+#define NETLINK_WAIT_MS        15000
+
+static void report(const char *area, int passed, const char *detail) {
+    printf("OCARINA-NET-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
+    fflush(stdout);
+}
+
+static struct sockaddr_in address_of(const char *text, int port) {
+    struct sockaddr_in address = { .sin_family = AF_INET, .sin_port = htons(port) };
+    inet_pton(AF_INET, text, &address.sin_addr);
+    return address;
+}
+
+static int bound_port(int socket_descriptor) {
+    struct sockaddr_in address;
+    socklen_t length = sizeof(address);
+    if (getsockname(socket_descriptor, (struct sockaddr *)&address, &length) != 0) return -1;
+    return ntohs(address.sin_port);
+}
+
+static int read_text(const char *path, char *text, size_t capacity) {
+    int descriptor = open(path, O_RDONLY);
+    if (descriptor < 0) return -1;
+    ssize_t length = read(descriptor, text, capacity - 1);
+    close(descriptor);
+    text[length > 0 ? length : 0] = 0;
+    return (int)length;
+}
+
+static int write_text(const char *path, const char *text) {
+    int descriptor = open(path, O_WRONLY | O_TRUNC);
+    if (descriptor < 0) return -1;
+    ssize_t written = write(descriptor, text, strlen(text));
+    close(descriptor);
+    return written == (ssize_t)strlen(text) ? 0 : -1;
+}
+
+/* ── DHCP lease: resolver configuration and interface address ─────────── */
+
+static int lease_configured(void) {
+    char text[FILE_TEXT_LIMIT];
+    if (read_text(RESOLVER_PATH, text, sizeof(text)) <= 0) return 0;
+    return strstr(text, "nameserver 10.0.2.3") && strstr(text, "search ocarina.test");
+}
+
+static int default_route_present(void) {
+    char text[FILE_TEXT_LIMIT * 4];
+    if (read_text("/proc/net/route", text, sizeof(text)) <= 0) return 0;
+    return strstr(text, "eth0\t00000000\t0202000A\t0003\t0\t0\t100\t00000000") != NULL;
+}
+
+static void test_dhcp(void) {
+    for (int second = 0; second < DHCP_WAIT_SECONDS && !lease_configured(); second++) sleep(1);
+    if (!lease_configured()) report("DHCP", 0, RESOLVER_PATH " lacks the DHCP name server or search domain");
+    else report("DHCP", default_route_present(), "/proc/net/route lacks the DHCP default route through 10.0.2.2");
+}
+
+static int interface_ioctl(int socket_descriptor, unsigned long request, const char *name, struct ifreq *request_data) {
+    memset(request_data, 0, sizeof(*request_data));
+    strncpy(request_data->ifr_name, name, IFNAMSIZ - 1);
+    return ioctl(socket_descriptor, request, request_data);
+}
+
+static const char *interface_ioctl_failure(int socket_descriptor) {
+    struct ifreq request;
+    if (interface_ioctl(socket_descriptor, SIOCGIFINDEX, "lo", &request) != 0 || request.ifr_ifindex != 1) return "lo is not index 1";
+    if (interface_ioctl(socket_descriptor, SIOCGIFADDR, "eth0", &request) != 0) return "SIOCGIFADDR eth0";
+    struct sockaddr_in *address = (struct sockaddr_in *)&request.ifr_addr;
+    if (address->sin_addr.s_addr != inet_addr("10.0.2.15")) return "eth0 address is not 10.0.2.15";
+    if (interface_ioctl(socket_descriptor, SIOCGIFNETMASK, "eth0", &request) != 0 ||
+        address->sin_addr.s_addr != inet_addr("255.255.255.0")) return "eth0 netmask";
+    if (interface_ioctl(socket_descriptor, SIOCGIFFLAGS, "eth0", &request) != 0 ||
+        (request.ifr_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) return "eth0 flags";
+    if (interface_ioctl(socket_descriptor, SIOCGIFHWADDR, "eth0", &request) != 0 ||
+        (unsigned char)request.ifr_hwaddr.sa_data[0] != 0x52) return "eth0 hardware address";
+    if (interface_ioctl(socket_descriptor, SIOCGIFADDR, "nosuch0", &request) == 0 || errno != ENODEV) return "unknown interface";
+    struct ifreq entries[8];
+    struct ifconf list = { .ifc_len = sizeof(entries), .ifc_req = entries };
+    if (ioctl(socket_descriptor, SIOCGIFCONF, &list) != 0 || list.ifc_len != 2 * (int)sizeof(struct ifreq)) return "SIOCGIFCONF";
+    if (if_nametoindex("eth0") != 2) return "if_nametoindex(eth0)";
+    return NULL;
+}
+
+static void test_interface_ioctls(void) {
+    int socket_descriptor = socket(AF_INET, SOCK_DGRAM, 0);
+    const char *failure = interface_ioctl_failure(socket_descriptor);
+    close(socket_descriptor);
+    report("IOCTL", failure == NULL, failure);
+}
+
+/* ── ICMP echo over a raw socket ──────────────────────────────────────── */
+
+static uint16_t internet_checksum(const void *data, size_t length) {
+    const uint8_t *bytes = data;
+    uint32_t sum = 0;
+    for (size_t index = 0; index + 1 < length; index += 2) sum += (uint32_t)(bytes[index] << 8 | bytes[index + 1]);
+    if (length & 1) sum += (uint32_t)bytes[length - 1] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return htons((uint16_t)~sum);
+}
+
+static int ping(const char *destination_text, int sequence) {
+    int socket_descriptor = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    if (socket_descriptor < 0) return 0;
+    struct icmphdr request = { .type = ICMP_ECHO };
+    request.un.echo.id = htons(PING_IDENTIFIER);
+    request.un.echo.sequence = htons(sequence);
+    request.checksum = internet_checksum(&request, sizeof(request));
+    struct sockaddr_in destination = address_of(destination_text, 0);
+    int replied = 0;
+    if (sendto(socket_descriptor, &request, sizeof(request), 0, (struct sockaddr *)&destination, sizeof(destination)) > 0) {
+        struct pollfd waiter = { .fd = socket_descriptor, .events = POLLIN };
+        uint8_t packet[DATAGRAM_SIZE];
+        while (!replied && poll(&waiter, 1, PING_TIMEOUT_MS) == 1) {
+            ssize_t length = recv(socket_descriptor, packet, sizeof(packet), 0);
+            struct ip *header = (struct ip *)packet;
+            if (length < (ssize_t)sizeof(struct ip) || length < header->ip_hl * 4 + (ssize_t)sizeof(struct icmphdr)) break;
+            struct icmphdr *reply = (struct icmphdr *)(packet + header->ip_hl * 4);
+            replied = reply->type == ICMP_ECHOREPLY && reply->un.echo.id == htons(PING_IDENTIFIER) &&
+                      reply->un.echo.sequence == htons(sequence);
+        }
+    }
+    close(socket_descriptor);
+    return replied;
+}
+
+static void test_icmp(void) {
+    int datagram_ping = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    int unprivileged_denied = datagram_ping < 0 && errno == EACCES;
+    if (datagram_ping >= 0) close(datagram_ping);
+    if (!ping("127.0.0.1", 1)) report("ICMP", 0, "no echo reply from 127.0.0.1");
+    else if (!ping("10.0.2.2", 2)) report("ICMP", 0, "no echo reply from the gateway 10.0.2.2");
+    else report("ICMP", unprivileged_denied, "SOCK_DGRAM ICMP is not EACCES under the default ping_group_range");
+}
+
+/* ── UDP datagrams on the loopback interface ──────────────────────────── */
+
+static int udp_socket_on_loopback(void) {
+    int socket_descriptor = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in address = address_of("127.0.0.1", 0);
+    if (bind(socket_descriptor, (struct sockaddr *)&address, sizeof(address)) != 0) return -1;
+    return socket_descriptor;
+}
+
+static const char *udp_exchange_failure(int sender, int receiver) {
+    struct sockaddr_in destination = address_of("127.0.0.1", bound_port(receiver));
+    char message[] = "ocarina-datagram", buffer[DATAGRAM_SIZE];
+    if (recv(receiver, buffer, sizeof(buffer), MSG_DONTWAIT) != -1 || errno != EAGAIN) return "MSG_DONTWAIT on an empty socket";
+    if (sendto(sender, message, sizeof(message), 0, (struct sockaddr *)&destination, sizeof(destination)) != sizeof(message)) return "sendto";
+    int pending = 0;
+    if (ioctl(receiver, FIONREAD, &pending) != 0 || pending != sizeof(message)) return "FIONREAD";
+    if (recv(receiver, buffer, sizeof(buffer), MSG_PEEK) != sizeof(message)) return "MSG_PEEK";
+    if (recv(receiver, buffer, 4, MSG_TRUNC) != sizeof(message)) return "MSG_TRUNC length";
+    struct sockaddr_in source;
+    socklen_t source_length = sizeof(source);
+    sendto(sender, message, sizeof(message), 0, (struct sockaddr *)&destination, sizeof(destination));
+    ssize_t received = recvfrom(receiver, buffer, sizeof(buffer), 0, (struct sockaddr *)&source, &source_length);
+    if (received != sizeof(message) || memcmp(buffer, message, sizeof(message)) != 0) return "datagram content";
+    if (source_length != sizeof(source) || ntohs(source.sin_port) != bound_port(sender)) return "source address";
+    return NULL;
+}
+
+static const char *udp_batch_failure(int sender, int receiver) {
+    struct sockaddr_in destination = address_of("127.0.0.1", bound_port(receiver));
+    char payloads[DATAGRAM_BATCH][DATAGRAM_SIZE];
+    struct iovec vectors[DATAGRAM_BATCH];
+    struct mmsghdr messages[DATAGRAM_BATCH];
+    memset(messages, 0, sizeof(messages));
+    for (int index = 0; index < DATAGRAM_BATCH; index++) {
+        snprintf(payloads[index], DATAGRAM_SIZE, "batch-%d", index);
+        vectors[index] = (struct iovec){ payloads[index], strlen(payloads[index]) + 1 };
+        messages[index].msg_hdr = (struct msghdr){ .msg_name = &destination, .msg_namelen = sizeof(destination),
+                                                   .msg_iov = &vectors[index], .msg_iovlen = 1 };
+    }
+    if (sendmmsg(sender, messages, DATAGRAM_BATCH, 0) != DATAGRAM_BATCH) return "sendmmsg";
+    memset(payloads, 0, sizeof(payloads));
+    for (int index = 0; index < DATAGRAM_BATCH; index++) {
+        vectors[index].iov_len = DATAGRAM_SIZE;
+        messages[index].msg_hdr = (struct msghdr){ .msg_iov = &vectors[index], .msg_iovlen = 1 };
+    }
+    if (recvmmsg(receiver, messages, DATAGRAM_BATCH, MSG_WAITFORONE, NULL) != DATAGRAM_BATCH) return "recvmmsg";
+    if (strcmp(payloads[2], "batch-2") != 0 || messages[2].msg_len != sizeof("batch-2")) return "recvmmsg content";
+    return NULL;
+}
+
+static const char *udp_refused_failure(void) {
+    int socket_descriptor = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in closed = address_of("127.0.0.1", REFUSED_PORT);
+    char byte = 1;
+    const char *failure = NULL;
+    if (connect(socket_descriptor, (struct sockaddr *)&closed, sizeof(closed)) != 0) failure = "connect";
+    else if (send(socket_descriptor, &byte, 1, 0) != 1) failure = "send to a closed port";
+    else {
+        struct pollfd waiter = { .fd = socket_descriptor, .events = POLLIN };
+        poll(&waiter, 1, PING_TIMEOUT_MS);
+        if (recv(socket_descriptor, &byte, 1, MSG_DONTWAIT) != -1 || errno != ECONNREFUSED) failure = "no ECONNREFUSED from ICMP port unreachable";
+    }
+    close(socket_descriptor);
+    return failure;
+}
+
+static void test_udp(void) {
+    int sender = udp_socket_on_loopback(), receiver = udp_socket_on_loopback();
+    const char *failure = sender < 0 || receiver < 0 ? "bind 127.0.0.1" : udp_exchange_failure(sender, receiver);
+    if (!failure) failure = udp_batch_failure(sender, receiver);
+    if (!failure) failure = udp_refused_failure();
+    close(sender);
+    close(receiver);
+    report("UDP", failure == NULL, failure);
+}
+
+/* ── DNS: glibc's resolver asks a responder on 127.0.0.1:53 ───────────── */
+
+static void answer_one_query(int server) {
+    uint8_t packet[DNS_PACKET_LIMIT];
+    struct sockaddr_in client;
+    socklen_t client_length = sizeof(client);
+    ssize_t length = recvfrom(server, packet, sizeof(packet) - 16, 0, (struct sockaddr *)&client, &client_length);
+    ssize_t question_end = 12;
+    while (question_end < length && packet[question_end] != 0) question_end += packet[question_end] + 1;
+    question_end += 5;
+    if (length < 12 || question_end > length) return;
+    int answers = packet[question_end - 4] == 0 && packet[question_end - 3] == 1;
+    memset(packet + 6, 0, 6);
+    packet[2] = 0x81;
+    packet[3] = 0x80;
+    packet[7] = (uint8_t)answers;
+    uint8_t answer[16] = { 0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4 };
+    inet_pton(AF_INET, DNS_ANSWER_ADDRESS, answer + 12);
+    memcpy(packet + question_end, answer, sizeof(answer));
+    sendto(server, packet, question_end + (answers ? sizeof(answer) : 0), 0, (struct sockaddr *)&client, client_length);
+}
+
+static void test_dns(void) {
+    char saved[FILE_TEXT_LIMIT];
+    read_text(RESOLVER_PATH, saved, sizeof(saved));
+    int server = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in address = address_of("127.0.0.1", DNS_PORT);
+    if (bind(server, (struct sockaddr *)&address, sizeof(address)) != 0) { report("DNS", 0, "bind 127.0.0.1:53"); return; }
+    pid_t responder = fork();
+    if (responder == 0) { for (;;) answer_one_query(server); }
+    write_text(RESOLVER_PATH, "nameserver 127.0.0.1\noptions attempts:1 timeout:2\n");
+    struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *result = NULL;
+    int status = getaddrinfo("test.invalid", "80", &hints, &result);
+    int resolved = status == 0 && ((struct sockaddr_in *)result->ai_addr)->sin_addr.s_addr == inet_addr(DNS_ANSWER_ADDRESS);
+    if (result) freeaddrinfo(result);
+    kill(responder, SIGKILL);
+    waitpid(responder, NULL, 0);
+    close(server);
+    write_text(RESOLVER_PATH, saved);
+    report("DNS", resolved, gai_strerror(status));
+}
+
+/* ── TCP: loopback transfers, loss recovery, half-close, refusal, host echo ── */
+
+typedef struct {
+    int socket_descriptor;
+    size_t length;
+    uint64_t hash;
+} transfer_t;
+
+static uint64_t hash_bytes(uint64_t hash, const uint8_t *bytes, size_t length) {
+    for (size_t index = 0; index < length; index++) hash = (hash ^ bytes[index]) * 0x100000001B3ULL;
+    return hash;
+}
+
+static void pattern_chunk(uint8_t *chunk, size_t offset, size_t length) {
+    for (size_t index = 0; index < length; index++) chunk[index] = (uint8_t)((offset + index) * 2654435761U >> 13);
+}
+
+static void *send_pattern(void *argument) {
+    transfer_t *transfer = argument;
+    uint8_t chunk[CHUNK_SIZE];
+    transfer->hash = 0xCBF29CE484222325ULL;
+    for (size_t offset = 0; offset < transfer->length;) {
+        size_t length = transfer->length - offset < CHUNK_SIZE ? transfer->length - offset : CHUNK_SIZE;
+        pattern_chunk(chunk, offset, length);
+        ssize_t written = send(transfer->socket_descriptor, chunk, length, MSG_NOSIGNAL);
+        if (written <= 0) return NULL;
+        transfer->hash = hash_bytes(transfer->hash, chunk, (size_t)written);
+        offset += (size_t)written;
+    }
+    shutdown(transfer->socket_descriptor, SHUT_WR);
+    return NULL;
+}
+
+static size_t receive_all(int socket_descriptor, uint64_t *hash) {
+    uint8_t chunk[CHUNK_SIZE];
+    size_t total = 0;
+    ssize_t length;
+    *hash = 0xCBF29CE484222325ULL;
+    while ((length = recv(socket_descriptor, chunk, sizeof(chunk), 0)) > 0) {
+        *hash = hash_bytes(*hash, chunk, (size_t)length);
+        total += (size_t)length;
+    }
+    return length == 0 ? total : 0;
+}
+
+static int connected_pair(int *client, int *server) {
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in address = address_of("127.0.0.1", 0);
+    socklen_t length = sizeof(address);
+    if (bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(listener, 4) != 0) return -1;
+    getsockname(listener, (struct sockaddr *)&address, &length);
+    *client = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (connect(*client, (struct sockaddr *)&address, sizeof(address)) != 0) return -1;
+    *server = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+    close(listener);
+    return *server >= 0 ? 0 : -1;
+}
+
+static int transfer_matches(int sender, int receiver, size_t length) {
+    transfer_t transfer = { sender, length, 0 };
+    pthread_t thread;
+    pthread_create(&thread, NULL, send_pattern, &transfer);
+    uint64_t received_hash;
+    size_t received = receive_all(receiver, &received_hash);
+    pthread_join(thread, NULL);
+    return received == length && received_hash == transfer.hash;
+}
+
+static const char *loopback_transfer_failure(size_t length) {
+    int client, server;
+    if (connected_pair(&client, &server) != 0) return "loopback connect/accept";
+    const char *failure = transfer_matches(client, server, length) ? NULL : "client to server transfer";
+    if (!failure && !transfer_matches(server, client, length)) failure = "half-closed server to client transfer";
+    close(client);
+    close(server);
+    return failure;
+}
+
+static const char *refused_connect_failure(void) {
+    int socket_descriptor = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in closed = address_of("127.0.0.1", REFUSED_PORT);
+    const char *failure = NULL;
+    if (connect(socket_descriptor, (struct sockaddr *)&closed, sizeof(closed)) == 0 || errno != EINPROGRESS) failure = "nonblocking connect is not EINPROGRESS";
+    else {
+        struct pollfd waiter = { .fd = socket_descriptor, .events = POLLOUT };
+        int error = 0;
+        socklen_t length = sizeof(error);
+        if (poll(&waiter, 1, PING_TIMEOUT_MS) != 1) failure = "poll after a refused connect";
+        else if (getsockopt(socket_descriptor, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error != ECONNREFUSED) failure = "SO_ERROR is not ECONNREFUSED";
+    }
+    close(socket_descriptor);
+    return failure;
+}
+
+static const char *host_echo_failure(void) {
+    int socket_descriptor = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in echo = address_of(HOST_ECHO_ADDRESS, HOST_ECHO_PORT);
+    if (connect(socket_descriptor, (struct sockaddr *)&echo, sizeof(echo)) != 0) { close(socket_descriptor); return "connect to the host echo service"; }
+    int matches = transfer_matches(socket_descriptor, socket_descriptor, HOST_TRANSFER);
+    close(socket_descriptor);
+    return matches ? NULL : "64 MiB echo through the host differs";
+}
+
+static void test_tcp(void) {
+    const char *failure = loopback_transfer_failure(LOOPBACK_TRANSFER);
+    if (!failure) {
+        write_text(DROP_PERCENT_PATH, "5");
+        failure = loopback_transfer_failure(LOSSY_TRANSFER);
+        write_text(DROP_PERCENT_PATH, "0");
+        if (failure) failure = "transfer with 5% segment loss";
+    }
+    if (!failure) failure = refused_connect_failure();
+    if (!failure) failure = host_echo_failure();
+    report("TCP", failure == NULL, failure);
+}
+
+/* ── Clock setting for NTP clients: clock_settime, settimeofday, adjtimex, clock_adjtime ── */
+
+#define CLOCK_STEP_SECONDS 1000
+
+static const char *clock_step_failure(void) {
+    struct timespec before, stepped, after;
+    clock_gettime(CLOCK_REALTIME, &before);
+    struct timespec target = { before.tv_sec + CLOCK_STEP_SECONDS, before.tv_nsec };
+    if (clock_settime(CLOCK_REALTIME, &target) != 0) return "clock_settime";
+    clock_gettime(CLOCK_REALTIME, &stepped);
+    target.tv_sec -= CLOCK_STEP_SECONDS;
+    clock_settime(CLOCK_REALTIME, &target);
+    clock_gettime(CLOCK_REALTIME, &after);
+    if (stepped.tv_sec - before.tv_sec < CLOCK_STEP_SECONDS || stepped.tv_sec - before.tv_sec > CLOCK_STEP_SECONDS + 1) return "clock_settime did not step";
+    if (after.tv_sec - before.tv_sec > 1 || after.tv_sec < before.tv_sec) return "clock_settime did not step back";
+    if (clock_settime(CLOCK_MONOTONIC, &target) != -1 || errno != EINVAL) return "clock_settime(CLOCK_MONOTONIC) is not EINVAL";
+    struct timeval invalid = { before.tv_sec, 1000000 };
+    if (settimeofday(&invalid, NULL) != -1 || errno != EINVAL) return "settimeofday with tv_usec 1000000 is not EINVAL";
+    return NULL;
+}
+
+static const char *clock_adjust_failure(void) {
+    struct timex state = { .modes = 0 };
+    if (adjtimex(&state) != TIME_ERROR || !(state.status & STA_UNSYNC)) return "adjtimex: an unsynchronized clock is not TIME_ERROR";
+    struct timespec before, after;
+    clock_gettime(CLOCK_REALTIME, &before);
+    struct timex step = { .modes = ADJ_SETOFFSET | ADJ_NANO, .time = { 5, 0 } };
+    if (adjtimex(&step) < 0) return "ADJ_SETOFFSET";
+    clock_gettime(CLOCK_REALTIME, &after);
+    struct timex back = { .modes = ADJ_SETOFFSET | ADJ_NANO, .time = { -5, 0 } };
+    adjtimex(&back);
+    if (after.tv_sec - before.tv_sec < 5 || after.tv_sec - before.tv_sec > 6) return "ADJ_SETOFFSET did not step 5 s";
+    struct timex slew = { .modes = ADJ_OFFSET_SINGLESHOT, .offset = 2000 }, read_back = { .modes = ADJ_OFFSET_SS_READ };
+    if (adjtimex(&slew) < 0 || adjtimex(&read_back) < 0 || read_back.offset <= 0 || read_back.offset > 2000) return "adjtime slew";
+    struct timex cancel = { .modes = ADJ_OFFSET_SINGLESHOT, .offset = 0 };
+    adjtimex(&cancel);
+    struct timex bad_tick = { .modes = ADJ_TICK, .tick = 20000 };
+    if (adjtimex(&bad_tick) != -1 || errno != EINVAL) return "ADJ_TICK out of range is not EINVAL";
+    if (clock_adjtime(CLOCK_MONOTONIC, &state) != -1 || errno != EOPNOTSUPP) return "clock_adjtime(CLOCK_MONOTONIC) is not EOPNOTSUPP";
+    return NULL;
+}
+
+static void test_clock(void) {
+    const char *failure = clock_step_failure();
+    if (!failure) failure = clock_adjust_failure();
+    report("CLOCK", failure == NULL, failure);
+}
+
+static int address_listed(struct ifaddrs *list, const char *name, const char *address) {
+    for (struct ifaddrs *entry = list; entry; entry = entry->ifa_next) {
+        if (!entry->ifa_addr || entry->ifa_addr->sa_family != AF_INET || strcmp(entry->ifa_name, name) != 0) continue;
+        char text[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &((struct sockaddr_in *)entry->ifa_addr)->sin_addr, text, sizeof(text));
+        if (strcmp(text, address) == 0) return 1;
+    }
+    return 0;
+}
+
+/* glibc getifaddrs and if_nameindex both read RTM_GETLINK and RTM_GETADDR dumps. */
+static const char *netlink_dump_failure(void) {
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) return "getifaddrs failed";
+    int listed = address_listed(list, "lo", "127.0.0.1") && address_listed(list, "eth0", "10.0.2.15");
+    freeifaddrs(list);
+    if (!listed) return "getifaddrs lacks lo 127.0.0.1 or eth0 10.0.2.15";
+    struct if_nameindex *names = if_nameindex();
+    if (!names) return "if_nameindex failed";
+    int indexed = names[0].if_index == 1 && strcmp(names[0].if_name, "lo") == 0 && names[1].if_name && names[1].if_index == 2;
+    if_freenameindex(names);
+    return indexed ? NULL : "if_nameindex does not list lo as 1 and eth0 as 2";
+}
+
+static int set_interface_up(int socket_descriptor, const char *name, int up) {
+    struct ifreq request;
+    if (interface_ioctl(socket_descriptor, SIOCGIFFLAGS, name, &request) != 0) return -1;
+    request.ifr_flags = up ? (request.ifr_flags | IFF_UP) : (request.ifr_flags & ~IFF_UP);
+    return ioctl(socket_descriptor, SIOCSIFFLAGS, &request);
+}
+
+/* Reads notifications until an RTM_NEWADDR for the interface index arrives or the wait ends. */
+static int address_notification_seen(int netlink, int index) {
+    static char buffer[NETLINK_BUFFER];
+    struct pollfd wait = { netlink, POLLIN, 0 };
+    while (poll(&wait, 1, NETLINK_WAIT_MS) == 1) {
+        ssize_t length = recv(netlink, buffer, sizeof(buffer), 0);
+        if (length <= 0) return 0;
+        for (struct nlmsghdr *header = (struct nlmsghdr *)buffer; NLMSG_OK(header, length); header = NLMSG_NEXT(header, length)) {
+            struct ifaddrmsg *address = NLMSG_DATA(header);
+            if (header->nlmsg_type == RTM_NEWADDR && (int)address->ifa_index == index) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Taking eth0 down and up restarts DHCP, which announces the address again on RTMGRP_IPV4_IFADDR. */
+static const char *netlink_notification_failure(void) {
+    int netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    struct sockaddr_nl local = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR };
+    if (netlink < 0 || bind(netlink, (struct sockaddr *)&local, sizeof(local)) != 0) return "AF_NETLINK socket or bind";
+    int control = socket(AF_INET, SOCK_DGRAM, 0);
+    int flapped = set_interface_up(control, "eth0", 0) == 0 && set_interface_up(control, "eth0", 1) == 0;
+    int seen = flapped && address_notification_seen(netlink, 2);
+    close(control);
+    close(netlink);
+    if (!flapped) return "SIOCSIFFLAGS down and up on eth0";
+    return seen ? NULL : "no RTM_NEWADDR for eth0 after it came back up";
+}
+
+static void test_netlink(void) {
+    const char *failure = netlink_dump_failure();
+    if (!failure) failure = netlink_notification_failure();
+    report("NETLINK", failure == NULL, failure);
+}
+
+int main(void) {
+    test_dhcp();
+    test_interface_ioctls();
+    test_icmp();
+    test_udp();
+    test_dns();
+    test_tcp();
+    test_clock();
+    test_netlink();
+    return 0;
+}

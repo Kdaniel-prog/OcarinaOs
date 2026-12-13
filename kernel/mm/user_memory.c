@@ -1,5 +1,7 @@
 /* kernel/mm/user_memory.c — range checks in front of the fault-tolerant copies in hal/cpu/user_copy.asm. */
 #include "user_memory.h"
+#include "cpu/gdt.h"
+#include "cpu/trap_frame.h"
 
 #define ERRNO_FAULT 14
 
@@ -10,6 +12,11 @@ int      user_compare_exchange_bytes4(uint32_t *word, uint32_t *expected, uint32
 
 int user_range_valid(uint64_t address, uint64_t length) {
     return address != 0 && address + length >= address && address + length <= USER_SPACE_END;
+}
+
+/* IRETQ to a non-canonical RIP faults in ring 0 after SWAPGS, so callers end the program instead. */
+int user_register_state_valid(const trap_frame_t *frame) {
+    return frame->rip < USER_SPACE_END && frame->cs == (GDT_USER_CS | 3) && frame->ss == (GDT_USER_SS | 3);
 }
 
 int copy_from_user(void *destination, uint64_t user_source, uint64_t length) {

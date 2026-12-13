@@ -3,7 +3,7 @@
 #include "network_interface.h"
 #include "bus/virtio.h"
 #include "../../kernel/mm/heap.h"
-#include "../../kernel/net/core/net.h"
+#include "core/net.h"
 #include <stddef.h>
 
 #define VIRTIO_NET_TRANSITIONAL_DEVICE_ID  0x1000
@@ -37,12 +37,24 @@ static void virtio_net_reclaim_transmitted(virtio_net_device_t *device) {
         if (descriptor_index < device->transmit_queue.size) device->transmit_busy[descriptor_index] = 0;
 }
 
+/* A full ring asks for a used-buffer interrupt, so the stack's transmit backlog moves on without polling. */
+static int virtio_net_transmit_slot_free(virtio_net_device_t *device) {
+    virtio_net_reclaim_transmitted(device);
+    if (device->transmit_busy[device->transmit_next]) {
+        virtio_transport_queue_allow_interrupts(&device->transmit_queue);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);   // the flag must be visible before the used ring is read again
+        virtio_net_reclaim_transmitted(device);
+        if (device->transmit_busy[device->transmit_next]) return 0;
+    }
+    virtio_transport_queue_suppress_interrupts(&device->transmit_queue);
+    return 1;
+}
+
 static int virtio_net_send(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
     virtio_net_device_t *device = interface->driver_context;
     virtqueue_t *queue = &device->transmit_queue;
-    virtio_net_reclaim_transmitted(device);
+    if (!virtio_net_transmit_slot_free(device)) return -1;
     uint16_t descriptor_index = device->transmit_next;
-    if (device->transmit_busy[descriptor_index]) return -1;
     uint8_t *buffer = device->transmit_buffers + (uint32_t)descriptor_index * NETWORK_BUFFER_SIZE;
     for (int offset = 0; offset < VIRTIO_NET_HEADER_LENGTH; offset++) buffer[offset] = 0;
     queue->descriptors[descriptor_index].length = VIRTIO_NET_HEADER_LENGTH + network_copy_frame(buffer + VIRTIO_NET_HEADER_LENGTH, frame, length);
