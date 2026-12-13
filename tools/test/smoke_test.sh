@@ -463,7 +463,7 @@ if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ] && grep -qF "[Oc
     if [ "$venus_available" -eq 1 ]; then
         report_checks "$work_directory/mesa.log" "${mesa_venus_checks[@]}"
     else
-        echo "  SKIP Venus: host QEMU cannot run -device $VENUS_DEVICE (needs QEMU 9.2+ and /dev/udmabuf, see docs/testing.md)"
+        echo "  SKIP Venus: host QEMU cannot run -device $VENUS_DEVICE (needs QEMU 9.2+ and virglrenderer with Venus and its render server, see docs/testing.md)"
     fi
     expect_no_crash "$work_directory/mesa.log" "no CPU exception (Mesa)"
 elif [ "$mesa_disk_ready" -ne 1 ]; then

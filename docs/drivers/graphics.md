@@ -70,8 +70,8 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 | `VIRTGPU_EXECBUFFER` | 🟡 | `FENCE_FD_OUT` returns an always-signalled fence fd (`SYNC_IOC_MERGE` of two gives another one); `FENCE_FD_IN` accepts only those; `RING_IDX` checked against `NUM_RINGS`; each submission is copied to its own contiguous pages (up to 1 MiB); no syncobjs |
 | `VIRTGPU_WAIT` | ✅ | never busy, because submission is synchronous |
 | `VIRTGPU_TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST` | ✅ | fenced 3D transfers; 2D transfer without virgl, like Linux |
-| `VIRTGPU_CONTEXT_INIT` | 🟡 | capset id, ring count accepted; ring polling and debug name ignored. Untested: QEMU 8.2's `virtio-vga-gl` does not offer `F_CONTEXT_INIT` |
-| `VIRTGPU_RESOURCE_CREATE_BLOB` | 🟡 | `BLOB_MEM_GUEST`, `HOST3D`, `HOST3D_GUEST`; flags `USE_MAPPABLE`, `USE_SHAREABLE` (`USE_CROSS_DEVICE` → `-EINVAL`); the optional command stream is submitted first, as in Linux. Untested: QEMU 8.2 offers no blob feature without `/dev/udmabuf` |
+| `VIRTGPU_CONTEXT_INIT` | 🟡 | capset id, ring count accepted; ring polling and debug name ignored. Venus contexts (capset 4) run in step 13 |
+| `VIRTGPU_RESOURCE_CREATE_BLOB` | 🟡 | `BLOB_MEM_GUEST`, `HOST3D`, `HOST3D_GUEST`; flags `USE_MAPPABLE`, `USE_SHAREABLE` (`USE_CROSS_DEVICE` → `-EINVAL`); the optional command stream is submitted first, as in Linux. Venus (`HOST3D`) runs in step 13 |
 | `MODE_GETPLANERESOURCES`, `GETPLANE`, `SETPLANE`, `ATOMIC`, `GETPROPERTY`, `OBJ_GETPROPERTIES`, `GETFB`, `CURSOR`, `WAIT_VBLANK`, syncobj ioctls | ❌ | next steps for a real compositor |
 
 ### Objects and clients
@@ -105,12 +105,13 @@ libdrm finds the GPU without udev: `drmGetNodeTypeFromFd` checks `st_rdev`, and 
   `GET_CAPS` (capset 2, virgl2), creates resources with `RESOURCE_CREATE` and sends Gallium command streams with
   `EXECBUFFER`. It synchronises with `WAIT` and fence fds. Step 13 runs unmodified Ubuntu 24.04 Mesa (25.x) through
   glvnd and EGL surfaceless: `GL_RENDERER: virgl (...)`, and a triangle read back with `glReadPixels`.
-- **venus (Vulkan), blocked on the host:** the guest side is in place (`CONTEXT_INIT` with capset 4,
-  `RESOURCE_CREATE_BLOB`, host-visible memory and `RESOURCE_MAP_BLOB`, `mmap` of host blobs). QEMU needs
-  `-device virtio-vga-gl,blob=true,hostmem=...,venus=true`: the `venus` property arrived in QEMU 9.2, and blob
-  resources need `/dev/udmabuf` on the host. The WSL2 test host has QEMU 8.2.2 and its kernel has no `udmabuf`, so
-  the Vulkan half of step 13 prints `SKIP` there and runs by itself on a capable host. This is the path to DXVK/VKD3D
-  games.
+- **venus (Vulkan):** `CONTEXT_INIT` with capset 4, `RESOURCE_CREATE_BLOB`, host-visible memory and
+  `RESOURCE_MAP_BLOB`, `mmap` of host blobs. Step 13 runs unmodified Mesa's Venus ICD and reads back a Vulkan
+  triangle (`Virtio-GPU Venus (llvmpipe ...)` on the WSL2 host). The host needs QEMU 9.2+ with `venus=true` and virglrenderer 1.0+ built with Venus and its render server (`virgl_render_server`); `/dev/udmabuf`
+  is not needed while virgl is on. The WSL2 test host runs QEMU 11.1 and virglrenderer 1.3 built from source into
+  `/usr/local` (Ubuntu 24.04 ships QEMU 8.2 and a virglrenderer without the render server). A fence-only
+  `SUBMIT_3D` (size 0) sends no data descriptor, as Linux does: QEMU rejects zero-sized buffers. This is the path to
+  DXVK/VKD3D games.
 
 ## Testing
 `make test` step 5 ([../testing.md](../testing.md)) runs `userspace/drm_test` (started at boot from the `drm_test`

@@ -810,8 +810,13 @@ int virtio_gpu_submit_3d(uint32_t context_id, int ring_index, uint64_t commands_
         { commands_physical, size, 0 },
         { response_physical, sizeof(virtio_gpu_ctrl_hdr_t), 1 },
     };
+    int chain_length = 3;
+    if (size == 0) {    /* fence-only submit: like Linux, send no data buffer, since QEMU rejects zero-sized descriptors */
+        chain[1] = chain[2];
+        chain_length = 2;
+    }
     uint64_t submitted_fence = command->hdr.fence_id;
-    int result = command_execute_chain(chain, 3, VIRTIO_GPU_RESP_OK_NODATA);
+    int result = command_execute_chain(chain, chain_length, VIRTIO_GPU_RESP_OK_NODATA);
     if (result) completed_fence_id = submitted_fence;
     return command_end(result);
 }
