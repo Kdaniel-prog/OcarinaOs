@@ -175,7 +175,10 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
 
     /* Point of no return: the old image is discarded. */
     int is_current = process == linux_current_process();
-    if (is_current) stop_other_threads(process);
+    if (is_current) {
+        stop_other_threads(process);
+        linux_thread_release_user_memory(linux_current_thread());
+    }
     space->brk_start = space->brk_end = main_image.image_end + space->layout.brk_gap;
     if (process->files) fd_table_close_on_exec(process->files);
     signal_reset_on_exec(process);

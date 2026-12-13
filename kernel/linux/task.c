@@ -274,14 +274,22 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
     linux_io_notify();
 }
 
+/* Linux mm_release at exit and exec: robust locks get OWNER_DIED, clear_child_tid is zeroed if anyone shares the memory. */
+void linux_thread_release_user_memory(linux_thread_t *thread) {
+    linux_process_t *process = thread->process;
+    uint64_t clear_child_tid = thread->clear_child_tid;
+    thread->clear_child_tid = 0;
+    if (!process->address_space) return;
+    futex_release_robust_list(thread, (int32_t)thread->thread->tid);
+    if (!clear_child_tid || (process->live_threads <= 1 && process->address_space->reference_count <= 1)) return;
+    if (put_user((int32_t)0, clear_child_tid) == 0) futex_wake_address(clear_child_tid, 1);
+}
+
 void linux_thread_exit(int32_t wait_status) {
     linux_reap_exited_tasks();
     linux_thread_t *self = linux_current_thread();
     linux_process_t *process = self->process;
-    if (self->clear_child_tid && process->address_space) {
-        put_user((int32_t)0, self->clear_child_tid);
-        futex_wake_address(self->clear_child_tid, 1);
-    }
+    linux_thread_release_user_memory(self);
     if (--process->live_threads == 0)
         process_finish(process, process->group_exiting ? process->group_exit_status : wait_status);
     thread_exit();

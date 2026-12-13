@@ -17,7 +17,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `exec.c`, `elf_loader.c/h` | execve: `#!` scripts, ELF64 static and `PT_INTERP` (dynamic loader) images, the initial stack with argv/envp/auxv |
 | `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise. |
 | `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
-| `futex.c` | FUTEX_WAIT/WAKE/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared), robust list cleanup on exit |
+| `futex.c` | FUTEX_WAIT/WAKE/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared), robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec |
 | `fd.c/h` | Open file objects (shared by `dup` and `fork`), fd tables with `FD_CLOEXEC`, `file_wait_ready` |
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
 | `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c` | 16 KiB pipes; AF_UNIX stream sockets with `SCM_RIGHTS`; AF_INET via the kernel TCP/IP stack |
@@ -68,8 +68,11 @@ returns the group leader's pid, and `exit_group` or a fatal signal ends every th
 thread in `switch_to` (`kernel/sched/sched.c`).
 
 `execve` reads the file from the VFS and replaces the address space. It closes `FD_CLOEXEC` descriptors, resets
-handled signals to default and wakes a `vfork` parent. On exit, a thread clears and futex-wakes `clear_child_tid` and
-walks its robust list. Then the process becomes a zombie, orphaned children are detached (zombies among them are freed; there is no init reaper yet), and the parent gets
+handled signals to default and wakes a `vfork` parent. At exit and at exec a thread does what Linux's `mm_release` does
+(`linux_thread_release_user_memory`): it walks its robust list (at most 2048 entries) and marks every lock word it still
+owns with `FUTEX_OWNER_DIED`, waking one waiter; then, if another thread or a `vfork` parent shares the memory, it writes 0
+to `clear_child_tid` and futex-wakes it. Both fields are cleared first, and a fault on either write is skipped, so a bad
+address cannot crash the kernel or reach the next image. Then the process becomes a zombie, orphaned children are detached (zombies among them are freed; there is no init reaper yet), and the parent gets
 SIGCHLD and is woken in `wait4`.
 
 ## Signals

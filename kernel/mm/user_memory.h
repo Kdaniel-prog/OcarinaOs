@@ -13,6 +13,8 @@ int     copy_to_user(uint64_t user_destination, const void *source, uint64_t len
 int     clear_user(uint64_t user_destination, uint64_t length);
 /* Copies a NUL-terminated string: its length, capacity when no NUL fits (destination not terminated), or -EFAULT. */
 int64_t copy_string_from_user(char *destination, uint64_t user_source, uint64_t capacity);
+/* Atomic compare-and-exchange of an aligned user word; *expected receives the old value. 0 or -EFAULT. */
+int     user_compare_exchange_uint32(uint64_t user_address, uint32_t *expected, uint32_t desired);
 
 /* One object of a fixed size, for example get_user(value, address) or put_user((uint32_t)0, address). */
 #define get_user(variable, user_address) copy_from_user(&(variable), (uint64_t)(user_address), sizeof(variable))

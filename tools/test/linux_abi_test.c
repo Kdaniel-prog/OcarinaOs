@@ -61,6 +61,13 @@
 #define UMIP_DUMMY_MACHINE_STATUS 0x80050033UL
 #define RANDOM_SAMPLE_BYTES      65536
 #define RANDOM_CHI_SQUARE_LIMIT  400.0
+#define UNMAPPED_LOW_ADDRESS     0x1000UL
+#define EXIT_DETAIL_LENGTH       96
+#define EXIT_THREAD_WAIT_NANOSECONDS 50000000L
+#define ROBUST_HOLD_NANOSECONDS  100000000L
+#define IOVEC_RACE_ROUNDS        2000
+#define IOVEC_DETAIL_LENGTH      96
+#define IOV_MAX_COUNT            1024
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -842,6 +849,144 @@ static void test_aslr(void) {
     report("ASLR", aslr_checks(), aslr_detail);
 }
 
+/* ── Exit and exec forget the thread's user-memory hooks (REV-1) ──────── */
+
+static char exit_detail[EXIT_DETAIL_LENGTH];
+
+static int child_exit_status(pid_t child) {
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static void *exit_with_bad_tid(void *read_only_page) {
+    syscall(SYS_set_tid_address, read_only_page);
+    syscall(SYS_exit, 0);
+    return NULL;
+}
+
+/* A thread exiting with a read-only clear_child_tid makes the kernel's write fault; the process carries on. */
+static int bad_tid_child(void) {
+    void *read_only = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    pthread_t thread;
+    if (read_only == MAP_FAILED || pthread_create(&thread, NULL, exit_with_bad_tid, read_only) != 0) return 1;
+    struct timespec wait = { 0, EXIT_THREAD_WAIT_NANOSECONDS };
+    nanosleep(&wait, NULL);
+    return 0;
+}
+
+/* The child dies holding a robust mutex while the parent sleeps in pthread_mutex_lock. */
+static int robust_mutex_check(void) {
+    pthread_mutex_t *mutex = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pthread_mutexattr_t attributes;
+    int ends[2];
+    if (mutex == MAP_FAILED || pipe(ends) < 0) return 0;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    pthread_mutex_init(mutex, &attributes);
+    pid_t child = fork();
+    if (child == 0) {
+        pthread_mutex_lock(mutex);
+        if (write(ends[1], "L", 1) != 1) _exit(1);
+        struct timespec hold = { 0, ROBUST_HOLD_NANOSECONDS };
+        nanosleep(&hold, NULL);
+        _exit(0);
+    }
+    char byte;
+    int locked = read(ends[0], &byte, 1) == 1;
+    int result = locked ? pthread_mutex_lock(mutex) : -1;
+    if (result == EOWNERDEAD) {
+        pthread_mutex_consistent(mutex);
+        pthread_mutex_unlock(mutex);
+    }
+    close(ends[0]);
+    close(ends[1]);
+    child_exit_status(child);
+    munmap(mutex, PAGE_SIZE);
+    return result == EOWNERDEAD;
+}
+
+static int exit_checks(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        syscall(SYS_set_tid_address, UNMAPPED_LOW_ADDRESS);
+        _exit(0);
+    }
+    if (child_exit_status(child) != 0) return snprintf(exit_detail, sizeof(exit_detail), "unmapped tid address"), 0;
+    child = fork();
+    if (child == 0) _exit(bad_tid_child());
+    if (child_exit_status(child) != 0) return snprintf(exit_detail, sizeof(exit_detail), "read-only tid address"), 0;
+    if (!robust_mutex_check()) return snprintf(exit_detail, sizeof(exit_detail), "robust mutex owner death"), 0;
+    return 1;
+}
+
+static void test_exit(void) {
+    report("EXIT", exit_checks(), exit_detail);
+}
+
+/* ── iovec, msghdr and cmsg are read from user memory once (REV-2) ──── */
+
+static char iovec_detail[IOVEC_DETAIL_LENGTH];
+static struct iovec racing_vector;
+static volatile int racing;
+
+static void *flip_vector_base(void *buffer) {
+    while (racing) {
+        racing_vector.iov_base = (void *)KERNEL_ADDRESS;
+        racing_vector.iov_base = buffer;
+    }
+    return NULL;
+}
+
+/* Each readv sees either the good or the kernel base: a full read or EFAULT, nothing else. */
+static int iovec_race_check(int file) {
+    static char buffer[PAGE_SIZE];
+    racing_vector = (struct iovec){ .iov_base = buffer, .iov_len = sizeof(buffer) };
+    racing = 1;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, flip_vector_base, buffer) != 0) return 0;
+    int passed = 1;
+    for (int round = 0; passed && round < IOVEC_RACE_ROUNDS; round++) {
+        ssize_t result = preadv(file, &racing_vector, 1, 0);
+        passed = result == (ssize_t)sizeof(buffer) || (result < 0 && errno == EFAULT);
+    }
+    racing = 0;
+    pthread_join(thread, NULL);
+    return passed;
+}
+
+static int iovec_checks(void) {
+    char self[PATH_MAX] = {0};
+    int file = readlink("/proc/self/exe", self, sizeof(self) - 1) > 0 ? open(self, O_RDONLY) : -1;
+    if (file < 0) return snprintf(iovec_detail, sizeof(iovec_detail), "setup"), 0;
+    int raced = iovec_race_check(file);
+    struct iovec vector = { .iov_base = iovec_detail, .iov_len = 1 };
+    errno = 0;
+    int too_many = syscall(SYS_readv, file, &vector, IOV_MAX_COUNT + 1) < 0 && errno == EINVAL;   /* checked before the array is read */
+    close(file);
+    if (!raced) return snprintf(iovec_detail, sizeof(iovec_detail), "racing iov_base gave a short read"), 0;
+    if (!too_many) return snprintf(iovec_detail, sizeof(iovec_detail), "readv above IOV_MAX"), 0;
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) < 0) return snprintf(iovec_detail, sizeof(iovec_detail), "socketpair"), 0;
+    struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1UL << 60 };
+    errno = 0;
+    int message_size = sendmsg(sockets[0], &message, 0) < 0 && errno == EMSGSIZE;
+    union { struct cmsghdr header; char space[CMSG_SPACE(sizeof(int))]; } control = { 0 };
+    control.header = (struct cmsghdr){ .cmsg_len = sizeof(control.space) * 2, .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS };
+    message = (struct msghdr){ .msg_iov = &vector, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control.space) };
+    errno = 0;
+    int control_length = sendmsg(sockets[0], &message, 0) < 0 && errno == EINVAL;
+    close(sockets[0]);
+    close(sockets[1]);
+    if (!message_size) return snprintf(iovec_detail, sizeof(iovec_detail), "msg_iovlen 2^60 is not EMSGSIZE"), 0;
+    if (!control_length) return snprintf(iovec_detail, sizeof(iovec_detail), "oversized cmsg_len is not EINVAL"), 0;
+    return 1;
+}
+
+static void test_iovec(void) {
+    report("IOVEC", iovec_checks(), iovec_detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     if (argc > 1 && strcmp(argv[1], "at-random-child") == 0)
@@ -858,5 +1003,7 @@ int main(int argc, char **argv) {
     test_hardening();
     test_random();
     test_aslr();
+    test_exit();
+    test_iovec();
     return 0;
 }

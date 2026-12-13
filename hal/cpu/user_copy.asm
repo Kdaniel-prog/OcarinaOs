@@ -8,6 +8,7 @@ section .text
 global user_copy_bytes
 global user_clear_bytes
 global user_copy_string
+global user_compare_exchange_bytes4
 extern user_access_smap_enabled
 
 ; Records "a fault at %1 continues at %2"; exception_table_initialize sorts the entries at boot.
@@ -86,5 +87,22 @@ user_copy_string:
     mov rax, -1
     ret
 exception_table_entry user_copy_string.load, user_copy_string.fault
+
+; int user_compare_exchange_bytes4(uint32_t *word, uint32_t *expected, uint32_t desired):
+; lock cmpxchg; *expected receives the old value; 0, or -1 on a fault.
+user_compare_exchange_bytes4:
+    mov eax, [rsi]
+    user_access_begin
+.exchange:
+    lock cmpxchg [rdi], edx
+    user_access_end
+    mov [rsi], eax
+    xor eax, eax
+    ret
+.fault:
+    user_access_end
+    mov eax, -1
+    ret
+exception_table_entry user_compare_exchange_bytes4.exchange, user_compare_exchange_bytes4.fault
 
 section .note.GNU-stack noalloc noexec nowrite progbits

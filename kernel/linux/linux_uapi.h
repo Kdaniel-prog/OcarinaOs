@@ -306,6 +306,10 @@ struct clone_args {
 #define FUTEX_WAKE_BITSET  10
 #define FUTEX_CLOCK_REALTIME 256
 #define FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFU
+#define FUTEX_WAITERS       0x80000000U
+#define FUTEX_OWNER_DIED    0x40000000U
+#define FUTEX_TID_MASK      0x3FFFFFFFU
+#define ROBUST_LIST_LIMIT   2048
 struct rlimit { uint64_t rlim_cur; uint64_t rlim_max; };
 #define RLIM_INFINITY (~0ULL)
 #define RLIMIT_STACK  3

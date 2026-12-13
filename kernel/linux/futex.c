@@ -169,6 +169,57 @@ static int64_t sys_futex(uint64_t address, uint64_t operation, uint64_t value,
     }
 }
 
+/* Linux handle_futex_death: a lock word still owned by the dying thread gets OWNER_DIED and wakes one waiter. */
+static int robust_futex_release(uint64_t address, int32_t tid, int priority_inheritance, int pending) {
+    uint32_t value;
+    if ((address & (sizeof(uint32_t) - 1)) || get_user(value, address) < 0) return -EFAULT;
+    if (pending && !priority_inheritance && !value) {
+        futex_wake_address(address, 1);
+        return 0;
+    }
+    while ((value & FUTEX_TID_MASK) == (uint32_t)tid) {
+        uint32_t observed = value;
+        if (user_compare_exchange_uint32(address, &observed, (value & FUTEX_WAITERS) | FUTEX_OWNER_DIED) < 0) return -EFAULT;
+        if (observed == value) {
+            if (!priority_inheritance && (value & FUTEX_WAITERS)) futex_wake_address(address, 1);
+            return 0;
+        }
+        value = observed;
+    }
+    return 0;
+}
+
+/* An entry's low bit marks a priority-inheritance lock (Linux fetch_robust_entry). */
+static int robust_entry_fetch(uint64_t user_address, uint64_t *entry, int *priority_inheritance) {
+    uint64_t value;
+    if (get_user(value, user_address) < 0) return -EFAULT;
+    *entry = value & ~1ULL;
+    *priority_inheritance = value & 1;
+    return 0;
+}
+
+/* Linux exit_robust_list: runs at exit and exec while the thread's address space is still mapped. */
+void futex_release_robust_list(linux_thread_t *thread, int32_t tid) {
+    uint64_t head = thread->robust_list_head;
+    thread->robust_list_head = 0;
+    uint64_t entry, pending;
+    int64_t futex_offset;
+    int priority_inheritance, pending_priority_inheritance;
+    if (!head || robust_entry_fetch(head, &entry, &priority_inheritance) < 0 ||
+        get_user(futex_offset, head + sizeof(uint64_t)) < 0 ||
+        robust_entry_fetch(head + 2 * sizeof(uint64_t), &pending, &pending_priority_inheritance) < 0) return;
+    for (int limit = ROBUST_LIST_LIMIT; entry != head && limit > 0; limit--) {
+        uint64_t next;
+        int next_priority_inheritance;
+        int fetched = robust_entry_fetch(entry, &next, &next_priority_inheritance);
+        if (entry != pending && robust_futex_release(entry + (uint64_t)futex_offset, tid, priority_inheritance, 0) < 0) return;
+        if (fetched < 0) return;
+        entry = next;
+        priority_inheritance = next_priority_inheritance;
+    }
+    if (pending) robust_futex_release(pending + (uint64_t)futex_offset, tid, pending_priority_inheritance, 1);
+}
+
 static int64_t sys_set_robust_list(uint64_t head, uint64_t length) {
     if (length != 3 * sizeof(uint64_t)) return -EINVAL;
     linux_current_thread()->robust_list_head = head;

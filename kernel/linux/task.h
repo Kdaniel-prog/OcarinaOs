@@ -125,8 +125,10 @@ void             signal_handlers_release(signal_handlers_t *handlers);
 void             linux_return_to_user(trap_frame_t *frame);
 void             linux_signal_initialize(void);   /* installs the exception hook */
 
-/* Futex wake used by thread exit (futex.c) */
+/* Futex helpers used by thread exit and exec (futex.c) */
 int              futex_wake_address(uint64_t user_address, int count);
+void             futex_release_robust_list(linux_thread_t *thread, int32_t tid);
+void             linux_thread_release_user_memory(linux_thread_t *thread);
 
 /* Time (time.c) */
 uint64_t         linux_monotonic_nanoseconds(void);

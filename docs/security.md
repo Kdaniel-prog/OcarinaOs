@@ -14,6 +14,7 @@ Kernel code never dereferences a user pointer. Every read or write of user memor
 | `clear_user(user_destination, length)` | 0, or `-EFAULT` |
 | `copy_string_from_user(kernel_destination, user_source, capacity)` | string length; `capacity` when no NUL fits (the copy is then not terminated); or `-EFAULT` |
 | `get_user(variable, user_address)`, `put_user(value, user_address)` | one object of the variable's size, same results as the copies |
+| `user_compare_exchange_uint32(user_address, &expected, desired)` | `lock cmpxchg` on an aligned user word; `expected` receives the old value; 0, or `-EFAULT` (robust futexes) |
 | `user_range_valid(address, length)` | 1 if the range is non-NULL and lies below `USER_SPACE_END`; touches nothing (Linux `access_ok`) |
 
 The NT and Mach personalities use the same helpers (SEC-4 ports the rest of those personalities onto them).
@@ -35,7 +36,7 @@ path) and `linux_resolve_path(dirfd, user_path, out)` in `kernel/linux/task.c`.
    exception table (`hal/cpu/exception_table.c`) and resumes at the fixup, which returns the bytes not copied. The
    C wrapper turns that into `-EFAULT`. A kernel fault with no table entry is a kernel bug and halts as before.
 
-The table is sorted once at boot (insertion sort, three entries today) and searched with a binary search, so the lookup
+The table is sorted once at boot (insertion sort, four entries today) and searched with a binary search, so the lookup
 stays O(log n) as helpers are added.
 
 ### Rules for syscall code
@@ -53,6 +54,11 @@ stays O(log n) as helpers are added.
   structure in and out around the handler, like Linux `drm_ioctl`.
 - `execve` copies argv and envp into one kernel buffer before the old image is torn down, so a bad pointer returns
   `-EFAULT` to the caller instead of killing it.
+- iovec arrays are limited to 1024 entries (`IOV_MAX`; `readv` family `EINVAL`, `sendmsg`/`recvmsg` `EMSGSIZE`) and the
+  length sum is capped at `MAX_RW_COUNT`, so it cannot overflow. A control message whose `cmsg_len` runs past
+  `msg_controllen` is `EINVAL`, and every `SCM_RIGHTS` descriptor is checked before any is queued (REV-2).
+- Writes the kernel makes on its own behalf (`clear_child_tid`, robust futex words at exit and exec) ignore a fault:
+  the field is cleared first, so a bad address is never written twice (REV-1).
 
 ## Register state and address limits (SEC-1)
 User input must never make the kernel fault. The cases and what Linux does, which the kernel copies:
@@ -152,6 +158,12 @@ The bootstrap CPU prints what it enabled, for example `[CPU] SMEP SMAP UMIP on`,
 - `OCARINA-ABI-ASLR-OK` (step 6): `tools/test/aslr_probe.c`, a dynamic PIE that uses the ISO's glibc, prints its
   executable, loader (`AT_BASE`), stack, `sbrk(0)` and mmap addresses. Two runs must differ in all five; two runs under
   `personality(ADDR_NO_RANDOMIZE)` must match.
+- `OCARINA-ABI-EXIT-OK` (step 6): forked children exit with an unmapped `clear_child_tid` and from a thread with a
+  read-only one and must exit normally; a child dies holding a process-shared robust mutex while the parent sleeps in
+  `pthread_mutex_lock`, which must return `EOWNERDEAD`.
+- `OCARINA-ABI-IOVEC-OK` (step 6): a second thread flips `iov_base` between a buffer and a kernel address during 2000
+  `preadv` calls, each of which must return the full count or `EFAULT`; `readv` with 1025 entries is `EINVAL`,
+  `sendmsg` with `msg_iovlen = 2^60` is `EMSGSIZE` and a `cmsg_len` past the control buffer is `EINVAL`.
 - Steps 3, 6, 9, 10, 11 and 12 boot with `-cpu qemu64,+smep,+smap,+umip,+rdrand,+rdseed`, so any kernel access to user memory outside
   the helpers halts with `[EXCEPTION]` and fails the step. Steps 2 and 4 keep the default CPU to cover the path without
   SMAP. Step 6 also greps `[CPU] SMEP SMAP UMIP on`.
