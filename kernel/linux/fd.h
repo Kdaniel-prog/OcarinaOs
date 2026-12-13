@@ -64,3 +64,5 @@ fd_table_t  *fd_table_current(void);
 int          fd_close(fd_table_t *table, int fd);
 /* Blocks until poll reports one of events (or an error/hangup); -EAGAIN for O_NONBLOCK, -ERESTARTSYS on a signal. */
 int          file_wait_ready(open_file_t *file, int events);
+/* O_NONBLOCK on the file, or MSG_DONTWAIT on the current call (Linux passes it per call, not in f_flags). */
+int          file_nonblocking(const open_file_t *file);

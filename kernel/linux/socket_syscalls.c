@@ -372,7 +372,7 @@ static int64_t inet_connect(open_file_t *file, const socket_address_t *address, 
     if (address->family != AF_INET) return -EAFNOSUPPORT;
     socket->pcb = tcp_connect(address->inet.sin_addr, byte_swap_16(address->inet.sin_port));
     if (!socket->pcb) return -ECONNREFUSED;
-    if (file->status_flags & O_NONBLOCK) return -EINPROGRESS;
+    if (file_nonblocking(file)) return -EINPROGRESS;
     uint64_t deadline = tick_count + CONNECT_TIMEOUT_TICKS;
     while (!tcp_established(socket->pcb)) {
         if (tick_count >= deadline) {
@@ -427,7 +427,7 @@ static int64_t sys_accept4(int64_t fd, uint64_t user_address, uint64_t user_leng
         if (!listener->pcb) return -EINVAL;
         struct tcp_pcb *connection;
         while (!(connection = tcp_accept(listener->pcb))) {
-            if (file->status_flags & O_NONBLOCK) return -EAGAIN;
+            if (file_nonblocking(file)) return -EAGAIN;
             if (linux_io_wait(0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
         }
         net_sock_t *socket = net_sock_alloc(SOCK_STREAM);
@@ -509,15 +509,16 @@ static uint64_t vector_copy(vector_cursor_t *cursor, uint8_t *buffer, uint64_t l
 
 /* Runs one socket transfer on a kernel buffer with MSG_DONTWAIT applied to this call only. */
 static int64_t socket_transfer(open_file_t *file, void *buffer, uint64_t length, uint64_t flags, int sending) {
-    uint32_t saved = file->status_flags;
-    if (flags & MSG_DONTWAIT) file->status_flags |= O_NONBLOCK;
+    linux_thread_t *thread = linux_current_thread();
+    int saved = thread->call_nonblocking;
+    thread->call_nonblocking = saved || (flags & MSG_DONTWAIT) != 0;
     int64_t result;
     if (file->operations == &unix_operations)
         result = sending ? unix_send(file, buffer, length, (flags & MSG_NOSIGNAL) != 0)
                          : unix_receive(file, buffer, length, (flags & MSG_PEEK) != 0);
     else
         result = sending ? inet_write(file, buffer, length) : inet_read(file, buffer, length);
-    file->status_flags = saved;
+    thread->call_nonblocking = saved;
     return result;
 }
 

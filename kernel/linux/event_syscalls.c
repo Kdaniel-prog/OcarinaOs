@@ -49,7 +49,7 @@ static int64_t eventfd_write(open_file_t *file, const void *buffer, uint64_t cou
     uint64_t value = *(const uint64_t *)buffer;
     if (value > EVENTFD_MAXIMUM) return -EINVAL;
     while (EVENTFD_MAXIMUM - event->counter < value) {
-        if (file->status_flags & O_NONBLOCK) return -EAGAIN;
+        if (file_nonblocking(file)) return -EAGAIN;
         if (linux_io_wait(0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
     }
     event->counter += value;

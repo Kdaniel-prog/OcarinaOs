@@ -251,11 +251,16 @@ int fd_close(fd_table_t *table, int fd) {
     return 0;
 }
 
+int file_nonblocking(const open_file_t *file) {
+    linux_thread_t *thread = linux_current_thread();
+    return (file->status_flags & O_NONBLOCK) || (thread && thread->call_nonblocking);
+}
+
 int file_wait_ready(open_file_t *file, int events) {
     for (;;) {
         int ready = file->operations->poll ? file->operations->poll(file) : events;
         if (ready & (events | POLLERR | POLLHUP)) return 0;
-        if (file->status_flags & O_NONBLOCK) return -EAGAIN;
+        if (file_nonblocking(file)) return -EAGAIN;
         uint64_t deadline = file->operations->next_event_tick ? file->operations->next_event_tick(file) : 0;
         if (linux_io_wait(deadline) == WAIT_INTERRUPTED) return -ERESTARTSYS;
     }
