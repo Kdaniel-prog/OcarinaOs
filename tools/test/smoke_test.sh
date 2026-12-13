@@ -166,6 +166,14 @@ expect_period_interrupts() {  # expect_period_interrupts <log> <test name>
     if grep -qE 'pcmC0D0p: stopped after [1-9][0-9]* period interrupts' "$1"; then report PASS "$2"; else report FAIL "$2"; fi
 }
 
+# Every [UBSAN] site in the logs must be in tools/test/ubsan_known.txt (kind and file, without the line); a new site fails.
+check_ubsan() {           # check_ubsan <logs...>
+    local found="$work_directory/ubsan.found" unknown
+    cat "$@" 2>/dev/null | tr -d '\r' | grep -ao '^\[UBSAN\] .*' | sed -E 's/^\[UBSAN\] //; s/:[0-9]+$//' | sort -u >"$found"
+    unknown=$(comm -23 "$found" <(sort -u tools/test/ubsan_known.txt))
+    if [ -z "$unknown" ]; then report PASS "no new UBSAN site ($(wc -l <"$found") known sites hit, see tools/test/ubsan_known.txt)"; else report FAIL "new UBSAN sites"; printf '        %s\n' "$unknown"; fi
+}
+
 # unplug_when_ready <log> <QMP socket> <ready line> <device id>...: once the line is logged, removes the devices over QMP.
 unplug_when_ready() {
     local log="$1" socket="$2" ready="$3"; shift 3
@@ -246,6 +254,9 @@ else
     grep 'warning:' "$work_directory/build.log" | grep -v 'Clock skew' | head -20
 fi
 
+make -j"$(nproc)" ubsan-iso >"$work_directory/ubsan_build.log" 2>&1 &   # UBSAN kernel, built while the other steps start (step 15)
+ubsan_build_process=$!
+
 linux_compatibility_available=0
 if [ -f third_party/linux/source/.fetched ]; then
     if make -j"$(nproc)" linux-compatibility-iso >"$work_directory/linux_build.log" 2>&1; then
@@ -291,6 +302,9 @@ if [ "$memory_disk_ready" -eq 1 ]; then
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
 if [ "$disks_ready" -eq 1 ]; then
+    for image in ext4 fat32; do cp --sparse=always "$work_directory/$image.img" "$work_directory/ubsan-$image.img"; done
+fi
+if [ "$disks_ready" -eq 1 ]; then
     boot_until "$work_directory/abi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
         -machine pc -cdrom ocarina.iso -m 512M \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
@@ -307,6 +321,9 @@ fi
 filesystem_disks_ready=0
 if wait "$filesystem_disks_process"; then filesystem_disks_ready=1; fi
 echo "OCARINA-FILESYSTEM-TEST-DONE" >"$work_directory/filesystem.expected"
+if [ "$filesystem_disks_ready" -eq 1 ]; then
+    for image in sda nvme vda vdb; do cp --sparse=always "$work_directory/filesystem-$image.img" "$work_directory/ubsan-filesystem-$image.img"; done
+fi
 if [ "$filesystem_disks_ready" -eq 1 ]; then
     boot_until "$work_directory/filesystem.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
         -machine q35 -smp 2 -cdrom ocarina.iso -m 512M -nic none \
@@ -374,6 +391,28 @@ if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ]; then
     SDL_VIDEODRIVER=offscreen boot_until "$work_directory/mesa.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/mesa.expected" -- \
         -machine q35 -bios "$FIRMWARE" -cdrom ocarina.iso -m 2G -vga none -device "$mesa_gpu_device" -display sdl,gl=on \
         -drive file="$work_directory/mesa.img",if=none,id=mesa0,format=raw -device ide-hd,drive=mesa0,bus=ide.0 &
+fi
+ubsan_boots_started=0
+if wait "$ubsan_build_process"; then
+    if [ "$disks_ready" -eq 1 ]; then
+        boot_until "$work_directory/ubsan_abi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
+            -machine pc -cdrom ubsan/ocarina-ubsan.iso -m 512M -net nic,model=e1000 -net user \
+            -drive file="$work_directory/ubsan-ext4.img",if=ide,index=0,format=raw \
+            -drive file="$work_directory/ubsan-fat32.img",if=ide,index=1,format=raw &
+    fi
+    if [ "$filesystem_disks_ready" -eq 1 ]; then
+        boot_until "$work_directory/ubsan_filesystem.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
+            -machine q35 -smp 4 -cdrom ubsan/ocarina-ubsan.iso -m 1G \
+            -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
+            -netdev user,id=network0 -device virtio-net-pci,netdev=network0 \
+            -netdev user,id=network1 -device rtl8139,netdev=network1 \
+            -audiodev none,id=audio0 -device intel-hda -device hda-duplex,audiodev=audio0 \
+            -drive file="$work_directory/ubsan-filesystem-sda.img",if=none,id=filesystem0,format=raw -device ide-hd,drive=filesystem0,bus=ide.0 \
+            -drive file="$work_directory/ubsan-filesystem-nvme.img",if=none,id=filesystem1,format=raw -device nvme,serial=ocarinafs,drive=filesystem1 \
+            -drive file="$work_directory/ubsan-filesystem-vda.img",if=none,id=filesystem2,format=raw -device virtio-blk-pci,drive=filesystem2 \
+            -drive file="$work_directory/ubsan-filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 &
+    fi
+    ubsan_boots_started=1
 fi
 wait
 
@@ -479,6 +518,18 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
     expect_no_crash "$work_directory/wifi.log" "no CPU exception or panic (Wi-Fi)"
 else
     echo "  SKIP Wi-Fi (run make linux-compatibility-fetch first)"
+fi
+
+echo "== 15. UBSAN kernel (every Linux ABI and filesystem test and the main drivers, undefined behaviour reported once per site)"
+if [ "$ubsan_boots_started" -eq 1 ]; then
+    expect_line "$work_directory/ubsan_abi.log" "OCARINA-BUSYBOX-OK" "UBSAN kernel: Linux ABI test, ext4, FAT32 and busybox ran to the end"
+    expect_line "$work_directory/ubsan_filesystem.log" "OCARINA-FILESYSTEM-TEST-DONE" "UBSAN kernel: filesystem test finished"
+    expect_no_crash "$work_directory/ubsan_abi.log" "no CPU exception (UBSAN, Linux ABI)"
+    expect_no_crash "$work_directory/ubsan_filesystem.log" "no CPU exception (UBSAN, filesystems)"
+    check_ubsan "$work_directory/ubsan_abi.log" "$work_directory/ubsan_filesystem.log"
+else
+    report FAIL "UBSAN kernel build (make ubsan-iso)"
+    tail -5 "$work_directory/ubsan_build.log"
 fi
 
 echo
