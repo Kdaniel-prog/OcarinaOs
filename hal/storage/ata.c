@@ -30,6 +30,7 @@
 #define ATA_LBA28_LIMIT          (1u << 28)
 #define ATA_PIO_MAXIMUM_SECTORS  255
 #define ATA_TIMEOUT_MICROSECONDS 1000000
+#define ATA_RESET_TIMEOUT_MILLISECONDS 31000   /* ATA spec: a drive may stay busy up to 31 s after a reset */
 #define ATA_FLUSH_TIMEOUT_MILLISECONDS 30000   /* Linux's command timeout: the drive may write back its whole cache */
 
 #define ATA_IDENTIFY_MODEL_FIRST_WORD      27
@@ -164,6 +165,8 @@ void ata_initialize(void) {
     ata_settle();
     port_write8(ATA_PORT_CONTROL, 0);
     ata_settle();
+    /* QEMU ends the reset later on its main loop and drops commands sent before; an empty channel floats at 0xFF. */
+    SLEEP_UNTIL(ata_status() == ATA_STATUS_FLOATING_BUS || !(ata_status() & ATA_STATUS_BUSY), ATA_RESET_TIMEOUT_MILLISECONDS);
     for (int drive_index = 0; drive_index < ATA_DRIVES_PER_CHANNEL; drive_index++) {
         ata_drive_t *drive = &ata_drives[drive_index];
         drive->select_bits = drive_index ? ATA_SELECT_SLAVE : 0;
