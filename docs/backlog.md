@@ -75,12 +75,14 @@ COMPAT-5, COMPAT-6) follow after E4, or earlier when a U-phase needs them (COMPA
 Steam's runtime).
 
 ## Code review 2026-12-13 (REV tickets)
+**Feature freeze (owner, 2026-12-13): no new features until every REV ticket below is done.** Only the review fixes, the
+network rewrite (it replaces code the review rated risky) and the automated-check tooling run; other tracks resume after.
 Findings, evidence and file:line references: [review/2026-12-13-code-review.md](review/2026-12-13-code-review.md); its
 "Extensions to existing tickets" section adds points to Q2, Q5, S6, GFX-1, REL-2, REL-3/SEC-7, NET-1..NET-5 and the VFS core refactor.
 Assignment: REV-1, REV-2 → E1 kernel hardening; REV-5, REV-6, REV-7, REV-22 → E1 VFS core; network lessons → E1 network
-rewrite; REV-3, REV-11, REV-12, REV-17 → process and SMP correctness track; REV-8, REV-9, REV-10, REV-20, REV-21 →
-filesystem fixes track; REV-4, REV-23 → E2 graphics ABI; REV-13..REV-16 → E2 address-space track; REV-18 → before E4
-GPU drivers; REV-19 → small cleanup (cheap model); REV-24 → can wait.
+rewrite; REV-3, REV-11, REV-12, REV-17 → process and SMP correctness track; REV-8, REV-10 → filesystem and block fixes track, then
+REV-9, REV-20, REV-21 once the VFS core refactor is merged; REV-4, REV-23 → DRM fixes track; REV-13..REV-16 → address-space
+track after the SMP track; REV-18, REV-24 → shim and audio track; REV-19 → dead-code cleanup (cheap model).
 
 | ID | Feature | Why it matters (evidence) | Implementation requirements | Acceptance criteria | Automated tests | Depends on | Size |
 |----|---------|---------------------------|-----------------------------|---------------------|-----------------|------------|------|
