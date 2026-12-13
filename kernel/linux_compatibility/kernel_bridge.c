@@ -14,19 +14,10 @@
 #include "../net/core/network_interface.h"
 
 #define PAGE_BYTES            4096ULL
-#define DRIVER_THREAD_LIMIT   16
 #define DIAGNOSTIC_PORT       0x80   /* a write stalls the bus for about one microsecond */
 #define PCI_OFFSET_COMMAND_REGISTER   0x04
 #define PCI_COMMAND_INTX_DISABLE      0x0400
 #define LINUX_INTERRUPT_SLOTS         64   /* PCI_MAXIMUM_DEVICES in hal/bus/pci.c */
-
-typedef struct {
-    thread_t     *thread;
-    void        (*entry)(void *argument);
-    void         *argument;
-} driver_thread_t;
-
-static driver_thread_t driver_threads[DRIVER_THREAD_LIMIT];
 
 void *linux_compatibility_heap_allocate(unsigned long size) {
     return heap_allocate(size, MEMORY_TAG_LINUX_COMPATIBILITY);
@@ -96,37 +87,48 @@ long linux_compatibility_realtime_offset_nanoseconds(void) {
     return system_timer_realtime_offset();
 }
 
-static driver_thread_t *driver_thread_find(const thread_t *thread) {
-    for (int slot = 0; slot < DRIVER_THREAD_LIMIT; slot++)
-        if (driver_threads[slot].thread == thread) return &driver_threads[slot];
-    return (driver_thread_t *)0;
+/* Implemented by the shim (scheduling.c); weak, because the default kernel links the bridge without the shim. */
+#pragma weak linux_compatibility_task_main
+void linux_compatibility_task_main(void *task);
+
+static process_t *driver_process;      // one kernel process holds every shim thread
+static thread_t  *exited_threads;      // finished shim threads waiting to be freed, linked through wait_next
+
+/* Frees the shim threads that have left the CPU for good; called whenever a shim thread starts or exits. */
+static void driver_threads_reap(void) {
+    for (thread_t **link = &exited_threads; *link;) {
+        thread_t *thread = *link;
+        if (!sched_thread_finished(thread)) { link = &thread->wait_next; continue; }
+        *link = thread->wait_next;
+        thread_destroy(thread);
+    }
 }
 
 static void driver_thread_trampoline(void) {
-    driver_thread_t *self = driver_thread_find(sched_current());
-    self->entry(self->argument);
-    self->thread = (thread_t *)0;
+    thread_t *self = sched_current();
+    linux_compatibility_task_main(self->linux_compatibility_task);
+    driver_threads_reap();
+    self->wait_next = exited_threads;
+    exited_threads = self;
     thread_exit();
 }
 
-void *linux_compatibility_thread_start(void (*entry)(void *argument), void *argument) {
-    driver_thread_t *slot = driver_thread_find((thread_t *)0);
-    if (!slot) return (void *)0;
-    process_t *process = process_create(PERSONALITY_KERNEL);
-    if (!process) return (void *)0;
-    thread_t *thread = thread_create(process, driver_thread_trampoline);
+/* The thread runs linux_compatibility_task_main(task); there is no limit on the number of threads. */
+void *linux_compatibility_thread_start(void *task) {
+    driver_threads_reap();
+    if (!driver_process) driver_process = process_create(PERSONALITY_KERNEL);
+    thread_t *thread = driver_process ? thread_create(driver_process, driver_thread_trampoline) : (thread_t *)0;
     if (!thread) return (void *)0;
-    slot->thread       = thread;
-    slot->entry        = entry;
-    slot->argument     = argument;
+    thread->linux_compatibility_task = task;
     sched_add_thread(thread);
     return thread;
 }
 
-void *linux_compatibility_thread_argument(void) {
-    driver_thread_t *self = driver_thread_find(sched_current());
-    return self ? self->argument : (void *)0;
-}
+void *linux_compatibility_thread_current(void) { return sched_current(); }
+
+void *linux_compatibility_thread_task(void) { return sched_current()->linux_compatibility_task; }
+
+void linux_compatibility_thread_set_task(void *task) { sched_current()->linux_compatibility_task = task; }
 
 /* Callers re-check their condition: the scheduler may return early, and a wake before the block is kept (docs/scheduler.md). */
 void linux_compatibility_thread_block(unsigned long wake_tick) {

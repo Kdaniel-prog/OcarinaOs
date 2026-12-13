@@ -45,6 +45,17 @@ after `make linux-compatibility-fetch`).
 - That holds on the SMP kernel because Linux code runs only in kernel threads, and kernel code runs under the
   **kernel lock** and is not preemptible ([scheduler.md](../scheduler.md)). A Linux thread gives the lock up only when
   it blocks or yields, and sets `current_task` again when it runs.
+- Every kernel thread that runs Linux code has a `task_struct`: shim threads get theirs when they start, and a kernel
+  thread that calls in (the network thread transmitting on a Wi-Fi netdev) gets one on its first call. The bridge
+  keeps it in `thread_t.linux_compatibility_task`; `linux_compatibility_current_refresh()` sets `current` from it on
+  every entry point and after bridge calls that may sleep (VFS reads for firmware).
+- Shim threads share one kernel process and have no fixed limit; a thread that ends is freed the next time a shim
+  thread starts or ends. Blocking with a non-zero preempt count (inside a spinlock, RCU read section or with bottom
+  halves off) prints `BUG: scheduling while atomic` once.
+- `wake_up_process` always wakes the thread, even when its state already reads `TASK_RUNNING`: on another CPU the
+  sleeper's state store may not be visible yet, and the scheduler's wake permit makes the extra wake harmless. The
+  shim's own sleepers set their state with `linux_compatibility_set_current_state`, which adds the full barrier that
+  `set_current_state` lacks with `CONFIG_SMP=n`.
 - So "check a condition, then sleep" cannot race with a waker, and mutexes, rwsems, completions and wait queues need
   no extra locking. A wake that arrives before the thread blocks is kept by the scheduler's wake permit.
 - Sleeps with a timeout (`schedule_timeout`, `msleep`, the `linux-events` thread waiting for the next `timer_list`)
@@ -97,10 +108,11 @@ after `make linux-compatibility-fetch`).
 - `kmain` calls `linux_compatibility_initialize()` (`module.c`). It sets up the allocator and starts a `linux-init`
   thread, which:
   1. initializes the radix tree / xarray node cache and the system workqueues;
-  2. builds `struct pci_dev`s for the delegated PCI devices;
-  3. sets up the one network namespace (`init_net`);
-  4. starts the `linux-events` thread (interrupt handlers, timers, hrtimers, tasklets, RCU callbacks);
-  5. runs the initcalls in level order, 0 to 7.
+  2. starts the `linux-events` thread (timers, hrtimers, tasklets, RCU callbacks);
+  3. runs the boot self-tests (see "Self-tests");
+  4. sets up the one network namespace (`init_net`);
+  5. builds `struct pci_dev`s for the delegated PCI devices;
+  6. runs the initcalls in level order, 0 to 7.
 - On the Linux-compat ISO the initcalls are: cfg80211 (registers nl80211), mac80211, `mac80211_hwsim` (two radios),
   virtio-pci and virtio-rng.
 - `driver_register` and `device_add` match drivers to devices through the bus `match` and `probe` callbacks, as the
@@ -128,7 +140,7 @@ after `make linux-compatibility-fetch`).
 | `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler, under the kernel lock | `wait_event` is upstream's macro; the shim implements `prepare_to_wait_event`, `__wake_up` and the sleeping locks. |
 | `spinlock_t`, `rwlock_t` | upstream `CONFIG_SMP=n` versions | They only disable preemption/interrupts; the kernel lock gives the mutual exclusion. |
 | RCU | `CONFIG_TINY_RCU`; `call_rcu` callbacks run on `linux-events` | Readers never sleep and no other Linux code runs while one is inside a read-side section, so `synchronize_rcu()` returns at once. |
-| `jiffies`, `HZ`, `msleep`, `schedule_timeout`, `timer_list` | `tick_count` (10 ms units, derived from the system clock) | Timers run on the `linux-events` thread. |
+| `jiffies`, `HZ`, `msleep`, `schedule_timeout`, `timer_list` | `tick_count` (10 ms units, derived from the system clock) | A pending timer owns a node in an expiry-ordered `timerqueue` (O(log n) add and delete, O(1) earliest); `linux-events` runs the expired ones and sleeps until the earliest with one kernel timer event (`kernel/sched/timer.c`). Callbacks run on the `linux-events` thread. |
 | `hrtimer`, `ktime_get*` | upstream `lib/timerqueue.c` on `linux-events`; `system_timer_nanoseconds` | Callbacks run at tick resolution (10 ms), enough for beacons (102.4 ms). Boot time = monotonic time; real time adds the CMOS offset. |
 | tasklets | queue run on `linux-events` | A tasklet scheduled while disabled is dropped. |
 | raw notifier chains | `notifier.c` | Priority-ordered, locked by their users (rtnl). |
@@ -139,7 +151,7 @@ after `make linux-compatibility-fetch`).
 | generic netlink | `netlink.c`: family registry | Families get ids from 19 (`GENL_START_ALLOC`) and multicast group offsets; messages are dropped until `AF_NETLINK` sockets exist. |
 | `crypto_aead` `ccm(aes)`, `crypto_shash` `cmac(aes)` | `crypto.c` on upstream `lib/crypto/aes.c` | CCMP and BIP-CMAC. GCMP, GMAC and FILS return `-ENOENT`, so mac80211 refuses those ciphers. |
 | `nla_*`, `rhashtable`, `rbtree`, `ctype`, ratelimit, `gcd`, `crc32`, ARC4 | upstream `lib/` files | `lib/crc/crc32table.h` is generated by `prepare.sh` with the host program `gen_crc32table`. |
-| `workqueue_struct`, `queue_work`, `delayed_work` | one worker thread per queue, started lazily | Ordered and unbound queues share the same model. |
+| `workqueue_struct`, `queue_work`, `delayed_work` | one worker thread per queue, started lazily | Ordered and unbound queues share the same model. A queue whose worker cannot start hands its work to `system_wq`; `destroy_workqueue` lets the worker finish and exit. |
 | `xarray`, `idr`, `ida`, scatterlists, bitmaps | upstream `lib/` files | Built unmodified. |
 | `request_firmware` | VFS `vfs_open("/lib/firmware/<name>")` | See "Firmware". |
 | `printk`, `dev_*`, `pr_*`, `netdev_*` | COM1 serial, prefix `[linux] ` | `%pV`, `%pM` and `%p` are supported. `KERN_*` levels are removed. `sscanf` knows `%d %u %x %n`. |
@@ -151,11 +163,23 @@ after `make linux-compatibility-fetch`).
   `pci_attach_interrupt_without_msix`: MSI if the device has it, else INTx through the IOAPIC.
   MSI-X is never chosen, because the Linux driver (built with `CONFIG_PCI_MSI=n`) does not program its vectors.
 - The handler needs the kernel lock, so it cannot run in interrupt context. The bridge's interrupt routine only marks
-  the line pending and wakes `linux-events`, which runs the handler and the threaded handler.
+  the line pending and wakes the line's own `irq` thread, which runs the handler and the threaded handler. A threaded
+  handler that sleeps therefore stalls no timer, tasklet or other interrupt line.
+- `free_irq` and `disable_irq` wait for the handler pass that is running (`synchronize_irq`). `free_irq` first marks
+  the action removed, so no later pass calls it, then waits, then unlinks it; a storm on the line cannot delay it.
+  The last `free_irq` of a line detaches the PCI interrupt and ends its thread.
 - A level-triggered INTx would fire again at once, so the bridge sets the device's *Interrupt Disable* command bit
   until the handler has run (the trick VFIO uses for INTx). MSI is edge-triggered and needs no masking.
-- `linux-events` blocks when nothing is pending: no polling, no periodic wakeups.
+- The `irq` threads and `linux-events` block when nothing is pending: no polling, no periodic wakeups.
 - Smoke step 7 checks `(1af4:1005) interrupt: INTx` (virtio has MSI-X only, so it falls back to INTx).
+
+### Self-tests
+The `linux-init` thread runs two checks before the initcalls; smoke step 7 expects both lines:
+- 64 workqueues, each with its own live worker thread, run and flush one work item each, then are destroyed
+  (`[linux] self-test: 64 workqueues ran their work on 64 worker threads`).
+- A storm thread keeps signalling a simulated line shared by a sleeping threaded handler and a plain one; `free_irq`
+  of the sleeping one, called while it sleeps, must return only after it finished, it must never run again, and the
+  other handler must keep running (`[linux] self-test: free_irq during an interrupt storm waited for the sleeping handler`).
 
 ### Firmware
 - `request_firmware(name)` reads `/lib/firmware/<name>` through the VFS. This is the same path and name scheme as Linux,
@@ -263,7 +287,7 @@ Each ticket lists what it needs, what to build, and how it is checked.
 
 ### Stage 1b: platform integration (after H1, H3, H5 are merged)
 - [x] 1.3 **Real interrupts.** Done 2026-12-12: `request_irq` attaches MSI or INTx through `pci_attach_interrupt`,
-  handlers run on `linux-events`, and the per-tick polling is gone (see "Interrupts").
+  handlers run on per-line `irq` threads, and the per-tick polling is gone (see "Interrupts").
   - Still open: MSI-X with several vectors (`CONFIG_PCI_MSI=y`, `pci_alloc_irq_vectors`, `pci_irq_vector`) for
     iwlwifi's per-queue interrupts.
 - [ ] 1.4 **Firmware files.**

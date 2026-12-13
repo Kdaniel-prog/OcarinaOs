@@ -35,8 +35,12 @@ void          linux_compatibility_random_bytes(void *buffer, unsigned long lengt
 void          linux_compatibility_random_add_hardware(const void *data, unsigned long length);
 long          linux_compatibility_realtime_offset_nanoseconds(void);
 
-void         *linux_compatibility_thread_start(void (*entry)(void *argument), void *argument);
-void         *linux_compatibility_thread_argument(void);
+/* Starts a kernel thread that runs linux_compatibility_task_main(task) (scheduling.c); NULL when out of memory. */
+void         *linux_compatibility_thread_start(void *task);
+void         *linux_compatibility_thread_current(void);
+/* The Linux task the calling thread runs as, NULL for a kernel thread that never entered Linux code. */
+void         *linux_compatibility_thread_task(void);
+void          linux_compatibility_thread_set_task(void *task);
 /* Sleeps until woken or until tick wake_tick (0 = none); the kernel lock is dropped meanwhile, so other Linux code runs. */
 void          linux_compatibility_thread_block(unsigned long wake_tick);
 void          linux_compatibility_thread_wake(void *thread);

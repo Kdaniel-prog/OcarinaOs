@@ -433,6 +433,8 @@ int netif_receive_skb(struct sk_buff *skb)
 int linux_compatibility_network_transmit(void *netdev, const void *frame, unsigned int length)
 {
     struct net_device *dev = netdev;
+    if (!linux_compatibility_current_refresh())
+        return -ENOMEM;
     if (length < ETH_HLEN || !netif_running(dev))
         return -ENETDOWN;
     struct sk_buff *skb = netdev_alloc_skb(dev, LL_RESERVED_SPACE(dev) + length);
@@ -451,6 +453,7 @@ int linux_compatibility_network_transmit(void *netdev, const void *frame, unsign
 int linux_compatibility_network_link_up(void *netdev)
 {
     struct net_device *dev = netdev;
+    linux_compatibility_current_refresh();
     return netif_running(dev) && netif_carrier_ok(dev);
 }
 
