@@ -180,6 +180,19 @@ stack_checks=(
     "[EXCEPTION] kernel stack overflow|guard page: a kernel stack overflow is reported instead of a triple fault"
     "OCARINA-STACK-GUARD-OK|guard page: the overflow ran into the self-test thread's guard page"
 )
+# ocarina.self_test=faults: NVMe drops one command, USB storage sends one bad command block; both must recover and read on.
+fault_checks=(
+    "[NVMe] fault self-test: an I/O command is not announced to the controller|NVMe fault: one I/O command never reaches the controller"
+    "[NVMe] command timed out, resetting the controller|NVMe: the lost command times out and the controller is reset"
+    "[NVMe] controller reset done, queues rebuilt|NVMe: the reset controller gets its queues back"
+    "[NVMe] sector 0: OCARINA-TEST-DISK-fault-nvme|NVMe: the command retried after the reset reads the disk"
+    "[USB] fault self-test: sending a command block with a bad signature|USB storage fault: a bad command block stalls the device"
+    "[USB] mass storage: Bulk-Only reset recovery done, retrying the command|USB storage: Bulk-Only reset recovery"
+    "[USB-storage] sector 0: OCARINA-TEST-DISK-fault-usb|USB storage: the command retried after the reset reads the disk"
+    "[ALSA] card 1: HDA Intel, playback|ALSA: the second HDA controller is card 1"
+    "[alsa-test] card 1: mixer and playback|ALSA raw-ioctl test reaches card 1"
+    "[alsa-test] all checks passed|ALSA raw-ioctl test on both HDA cards"
+)
 VENUS_DEVICE="virtio-vga-gl,blob=true,hostmem=1G,venus=true"
 
 write_expected_lines() {  # write_expected_lines <file> <checks...>
@@ -193,8 +206,12 @@ report_checks() {         # report_checks <log> <checks...>
     for check in "$@"; do expect_line "$log" "${check%%|*}" "${check#*|}"; done
 }
 
-expect_period_interrupts() {  # expect_period_interrupts <log> <test name>
-    if grep -qE 'pcmC0D0p: stopped after [1-9][0-9]* period interrupts' "$1"; then report PASS "$2"; else report FAIL "$2"; fi
+expect_pattern() {        # expect_pattern <log> <extended regular expression> <test name>
+    if grep -qE -- "$2" "$1" 2>/dev/null; then report PASS "$3"; else report FAIL "$3"; fi
+}
+
+expect_period_interrupts() {  # expect_period_interrupts <log> <PCM node> <test name>
+    expect_pattern "$1" "$2: stopped after [1-9][0-9]* period interrupts" "$3"
 }
 
 # Every [UBSAN] site in the logs must be in tools/test/ubsan_known.txt (kind and file, without the line); a new site fails.
@@ -308,10 +325,12 @@ if [ -f third_party/linux/source/.fetched ]; then
 fi
 stack_self_test_available=0
 if make iso-stack-self-test >"$work_directory/stack_build.log" 2>&1; then stack_self_test_available=1; fi
+faults_self_test_available=0
+if make iso-faults-self-test >"$work_directory/faults_build.log" 2>&1; then faults_self_test_available=1; fi
 virgl_available=0
 if [ -f "$FIRMWARE" ] && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-vga-gl"'; then virgl_available=1; fi
 
-for disk in nvme sata virtio usb; do
+for disk in nvme sata virtio usb fault-nvme fault-usb; do
     truncate -s 64M "$work_directory/$disk.img"
     printf 'OCARINA-TEST-DISK-%s' "$disk" | dd of="$work_directory/$disk.img" conv=notrunc status=none
 done
@@ -376,6 +395,17 @@ fi
 if [ "$stack_self_test_available" -eq 1 ]; then
     timeout "$STACK_SELF_TEST_TIMEOUT_SECONDS" qemu-system-x86_64 -machine pc -cpu "$PROTECTED_CPU" -m 512M -nic none \
         -cdrom ocarina-stack-self-test.iso -display none -no-reboot -serial file:"$work_directory/stack.log" >/dev/null 2>&1 &
+fi
+# Step 17: injected faults on NVMe and USB storage, and a second HDA controller without MSI, so its INTx comes from ACPI _PRT.
+if [ "$faults_self_test_available" -eq 1 ]; then
+    write_expected_lines "$work_directory/faults.expected" "${fault_checks[@]}"
+    boot_until "$work_directory/faults.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/faults.expected" -- \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -m 1G -cdrom ocarina-faults-self-test.iso -nic none \
+        -device qemu-xhci,id=xhci \
+        -drive file="$work_directory/fault-usb.img",if=none,id=faultusb,format=raw -device usb-storage,bus=xhci.0,drive=faultusb \
+        -drive file="$work_directory/fault-nvme.img",if=none,id=faultnvme,format=raw -device nvme,serial=ocarinafault,drive=faultnvme \
+        -audiodev none,id=audio0 -device intel-hda,id=hda0 -device hda-duplex,audiodev=audio0,bus=hda0.0 \
+        -device ich9-intel-hda,msi=off,id=hda1 -device hda-output,audiodev=audio0,bus=hda1.0 &
 fi
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
     -machine pc -cdrom ocarina.iso -m 512M -net nic,model=e1000 -net user &
@@ -520,11 +550,11 @@ fi
 
 echo "== 11. Interrupt-driven drivers, USB, ALSA"
 report_checks "$work_directory/interrupts.log" "${interrupt_checks[@]}"
-expect_period_interrupts "$work_directory/interrupts.log" "HD Audio: playback driven by period interrupts"
+expect_period_interrupts "$work_directory/interrupts.log" pcmC0D0p "HD Audio: playback driven by period interrupts"
 expect_no_crash "$work_directory/interrupts.log" "no CPU exception (interrupts, USB unplug)"
 if [ "$virtio_sound_available" -eq 1 ]; then
     report_checks "$work_directory/virtio_sound.log" "${virtio_sound_checks[@]}"
-    expect_period_interrupts "$work_directory/virtio_sound.log" "virtio-snd: playback driven by period interrupts"
+    expect_period_interrupts "$work_directory/virtio_sound.log" pcmC0D0p "virtio-snd: playback driven by period interrupts"
     expect_no_crash "$work_directory/virtio_sound.log" "no CPU exception (virtio-snd)"
 else
     echo "  SKIP virtio-snd: this QEMU has no virtio-sound-pci"
@@ -583,6 +613,19 @@ if [ "$ubsan_boots_started" -eq 1 ]; then
 else
     report FAIL "UBSAN kernel build (make ubsan-iso)"
     tail -5 "$work_directory/ubsan_build.log"
+fi
+
+echo "== 17. Fault recovery (ocarina.self_test=faults: NVMe timeout, USB Bulk-Only reset, ACPI _PRT INTx, two HDA controllers)"
+if [ "$faults_self_test_available" -eq 1 ]; then
+    report_checks "$work_directory/faults.log" "${fault_checks[@]}"
+    expect_pattern "$work_directory/faults.log" '\(8086:293e\) interrupt: INTx vector [0-9]+ GSI [0-9]+ \(ACPI _PRT, level' \
+        "PCI: the MSI-less HDA controller's INTx line comes from the ACPI _PRT table"
+    expect_period_interrupts "$work_directory/faults.log" pcmC0D0p "HD Audio: card 0 plays on period interrupts"
+    expect_period_interrupts "$work_directory/faults.log" pcmC1D0p "HD Audio: card 1 (second controller, INTx) plays on period interrupts"
+    expect_no_crash "$work_directory/faults.log" "no CPU exception (fault recovery)"
+else
+    report FAIL "fault self-test ISO build"
+    tail -5 "$work_directory/faults_build.log"
 fi
 
 echo
