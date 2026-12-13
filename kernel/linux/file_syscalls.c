@@ -143,10 +143,6 @@ static int64_t sys_write(int64_t fd, uint64_t buffer, uint64_t count) {
     return result;
 }
 
-static int seekable(const open_file_t *file) {
-    return file->vnode && file->vnode->type != VFS_TYPE_FIFO && file->vnode->type != VFS_TYPE_SOCK;
-}
-
 /* Copies and checks the whole iovec array before any transfer, as Linux's import_iovec does. */
 static int64_t vector_import(uint64_t vector_address, uint64_t count, struct iovec *vector) {
     if (copy_from_user(vector, vector_address, count * sizeof(struct iovec)) < 0) return -EFAULT;
@@ -172,7 +168,7 @@ static int64_t file_vector_transfer(open_file_t *file, const vector_request_t *r
     if (allowed < 0) return allowed;
     if (request->count > IOV_MAX) return -EINVAL;
     if (!request->count) return 0;
-    if (request->offset >= 0 && !seekable(file)) return -ESPIPE;
+    if (request->offset >= 0 && !open_file_seekable(file)) return -ESPIPE;
     struct iovec *vector = kmalloc(request->count * sizeof(struct iovec));
     if (!vector) return -ENOMEM;
     int64_t total = vector_import(request->vector_address, request->count, vector);
@@ -214,7 +210,7 @@ static int64_t positional_transfer(int64_t fd, const struct iovec *segment, int6
     if (offset < 0) return -EINVAL;
     open_file_t *file = current_file_reference(fd);
     if (!file) return -EBADF;
-    int64_t result = !seekable(file) ? -ESPIPE
+    int64_t result = !open_file_seekable(file) ? -ESPIPE
                    : writing ? file_write(file, segment->iov_base, segment->iov_len, offset)
                              : file_read(file, segment->iov_base, segment->iov_len, offset);
     open_file_release(file);

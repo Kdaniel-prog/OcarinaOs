@@ -228,7 +228,7 @@ int64_t socket_wait(open_file_t *file, int (*ready)(open_file_t *file), int flag
     uint64_t timeout = sending ? socket->send_timeout_ticks : socket->receive_timeout_ticks;
     uint64_t deadline = timeout ? tick_count + timeout : 0;
     if (ready(file)) return 0;
-    if ((file->status_flags & O_NONBLOCK) || (flags & MSG_DONTWAIT)) return -EAGAIN;
+    if (file_nonblocking(file) || (flags & MSG_DONTWAIT)) return -EAGAIN;
     poll_set_t set;
     poll_set_initialize(&set);
     int64_t result = 0;

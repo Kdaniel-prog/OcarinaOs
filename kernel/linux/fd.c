@@ -252,6 +252,10 @@ int fd_close(fd_table_t *table, int fd) {
     return 0;
 }
 
+int open_file_seekable(const open_file_t *file) {
+    return file->vnode && file->vnode->type != VFS_TYPE_FIFO && file->vnode->type != VFS_TYPE_SOCK;
+}
+
 int file_nonblocking(const open_file_t *file) {
     linux_thread_t *thread = linux_current_thread();
     return (file->status_flags & O_NONBLOCK) || (thread && thread->call_nonblocking);

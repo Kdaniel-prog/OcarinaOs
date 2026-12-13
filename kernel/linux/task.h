@@ -105,7 +105,7 @@ typedef struct linux_thread {
     uint64_t              robust_list_head;
     int                   sleeping;                /* in linux_sleep(): signals wake it */
     int                   killed;                  /* exit at the next return to user mode */
-    int                   call_nonblocking;        /* MSG_DONTWAIT of the running socket call, never stored in the file */
+    int                   call_nonblocking;        /* io_uring's first try: file_nonblocking() is 1, never stored in the file */
     linux_wait_entry_t    wait_entry;              /* used while sleeping on a linux_wait_queue_t */
     futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT */
 } linux_thread_t;
@@ -148,6 +148,10 @@ void             signal_force(linux_thread_t *thread, int signal, const signal_i
 void             signal_reset_on_exec(linux_process_t *process);
 signal_handlers_t *signal_handlers_copy(const signal_handlers_t *source);
 void             signal_handlers_release(signal_handlers_t *handlers);
+/* poll_syscalls.c: the sigmask of ppoll, pselect6, epoll_pwait and io_uring_enter for one wait (0 or -EINVAL/-EFAULT). */
+int              signal_mask_apply_temporary(uint64_t mask_address, uint64_t mask_size);
+/* Restores the caller's mask unless result is -EINTR (then the handler runs with the temporary one). */
+void             signal_mask_finish_temporary(int64_t result);
 void             linux_return_to_user(trap_frame_t *frame);
 /* The same after a syscall: -ERESTARTSYS restarts it or becomes EINTR (the syscall number in frame->vector is the marker). */
 void             linux_return_from_syscall(trap_frame_t *frame);
@@ -178,6 +182,7 @@ void linux_register_socket_syscalls(syscall_fn_t *table);
 void linux_register_event_syscalls(syscall_fn_t *table);
 void linux_register_system_syscalls(syscall_fn_t *table);
 void linux_register_scheduler_syscalls(syscall_fn_t *table);
+void linux_register_io_uring_syscalls(syscall_fn_t *table);
 
 /* User memory goes through copy_from_user/copy_to_user (kernel/mm/user_memory.h, see docs/security.md). */
 void memory_copy(void *destination, const void *source, uint64_t length);
