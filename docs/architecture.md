@@ -92,6 +92,11 @@ It installs `.deb` packages from Debian repositories (an `ar` + `tar` archive wi
 The OOBE wizard offers essentials: Google Chrome (the official `.deb` from Google), Steam, a media player and an office suite.
 The Store app in the shell is a graphical front end for it.
 
+**File formats (owner decision, 2026-12-13): no format of our own.** Programs are Linux ELF files, recognised by
+their magic bytes and the execute bit, not by an extension. Windows `.exe` files run through the Game Layer. Packages
+are `.deb` and Flatpak (AppImage runs as a plain ELF). Start menu and desktop shortcuts are freedesktop `.desktop` files.
+Shared libraries are `.so`. File Explorer shows the name and icon from the `.desktop` file and the type "Application".
+
 ### Chrome bring-up checklist (the Linux ABI test target)
 `clone`/threads, `futex`, `epoll`, `eventfd`, `memfd_create`, `mmap(MAP_SHARED)` on memfd, `/dev/shm`, `socketpair`,
 `sendmsg` with `SCM_RIGHTS` (fd passing), `/proc/self/*`, fontconfig, Wayland compositor, software GL (SwiftShader).
