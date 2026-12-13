@@ -59,7 +59,7 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input (PS/2, evdev registry `input/evdev.c`), usb (xHCI, HID parser, mass storage), storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA, virtio-snd, ALSA `/dev/snd`), net (Ethernet drivers, Wi-Fi detection). Support matrix: [docs/hardware.md](docs/hardware.md) |
 | `kernel/core/main.c` | `kmain` init sequence; `stack_protector.c` (canary, stack self-test) |
 | `kernel/mm`, `kernel/sched` | PMM/VMM/heap, guarded kernel stacks, user-memory helpers ([docs/security.md](docs/security.md)); SMP EEVDF scheduler with per-CPU run queues, tickless timers, kernel lock ([docs/scheduler.md](docs/scheduler.md)) |
-| `kernel/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX ([docs/linux-abi.md](docs/linux-abi.md)) |
+| `kernel/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX, AF_INET socket families (`inet_socket.c`, `tcp_socket.c`), interface ioctls ([docs/linux-abi.md](docs/linux-abi.md)) |
 | `kernel/windows` | PE64 loader + NT syscalls, handles |
 | `kernel/macos` | Mach-O loader + BSD/Mach traps |
 | `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs, sysfs (`/sys` device discovery), ext4 (read/write, journal), FAT16/32, exFAT, NTFS (read-only), refcounted vnodes and dentry cache, page cache with `msync` write-back, `/dev` block nodes, disk and partition auto-mount at `/mnt/<device>` ([docs/filesystems.md](docs/filesystems.md)) |
@@ -67,7 +67,7 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `kernel/lib` | small shared helpers: CRC32 and CRC32C, sleeping locks, ChaCha20/BLAKE2s random generator (`random.c`), the one `memset` |
 | `kernel/drm` | Linux DRM ABI on `/dev/dri/card0` + `renderD128`: KMS, GEM, virtio-gpu ioctls ([docs/drivers/graphics.md](docs/drivers/graphics.md)) |
 | `kernel/linux_compatibility` | Linux driver shim (LinuxKPI-style, built against upstream Linux 6.18 headers, only `kernel_bridge.c` sees kernel headers; runs virtio-rng and the cfg80211/mac80211 Wi-Fi stack); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |
-| `kernel/net` | network interface layer, ARP/IPv4/UDP/DHCP, TCP, AF_INET sockets ([docs/drivers/network.md](docs/drivers/network.md)) |
+| `kernel/net` | network stack: `core/` (interfaces incl. `lo`, timers, ARP neighbour cache, IPv4, ICMP, raw, routing, DHCP), `udp/`, `tcp/` (RFC 9293); the AF_INET socket families live in `kernel/linux` ([docs/network-stack.md](docs/network-stack.md), drivers in [docs/drivers/network.md](docs/drivers/network.md)) |
 | `kernel/wayland` | in-kernel Wayland server: migration leftover, move it to the userspace compositor (U1) and then delete it |
 | `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `alsa_test/` (ALSA smoke test), `libc/syscall.h` |
 | `tools/` | host tools (bakefont, limine binaries), `test/smoke_test.sh` |

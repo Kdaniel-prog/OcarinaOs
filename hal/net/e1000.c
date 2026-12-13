@@ -2,7 +2,7 @@
 #include "e1000.h"
 #include "network_interface.h"
 #include "../../kernel/mm/heap.h"
-#include "../../kernel/net/core/net.h"
+#include "core/net.h"
 #include <stddef.h>
 
 #define E1000_TIPG           0x0410
@@ -44,13 +44,15 @@
 #define E1000_TRANSMIT_DESCRIPTOR_COUNT 32
 #define E1000_DESCRIPTOR_AREA_SIZE      4096
 
+#define E1000_INTERRUPT_TRANSMIT_DONE        (1u << 0)   /* frees ring slots for the stack's transmit backlog */
 #define E1000_INTERRUPT_LINK_CHANGE          (1u << 2)
 #define E1000_INTERRUPT_RECEIVE_LOW          (1u << 4)
 #define E1000_INTERRUPT_RECEIVE_OVERRUN      (1u << 6)
 #define E1000_INTERRUPT_RECEIVE_TIMER        (1u << 7)
 #define E1000_INTERRUPT_RECEIVE_QUEUE_0      (1u << 20)   /* 82574 MSI-X causes */
+#define E1000_INTERRUPT_TRANSMIT_QUEUE_0     (1u << 22)
 #define E1000_INTERRUPT_OTHER                (1u << 24)
-#define E1000_INTERRUPTS_ENABLED             (E1000_INTERRUPT_LINK_CHANGE | E1000_INTERRUPT_RECEIVE_LOW | \
+#define E1000_INTERRUPTS_ENABLED             (E1000_INTERRUPT_TRANSMIT_DONE | E1000_INTERRUPT_LINK_CHANGE | E1000_INTERRUPT_RECEIVE_LOW | \
                                               E1000_INTERRUPT_RECEIVE_OVERRUN | E1000_INTERRUPT_RECEIVE_TIMER)
 #define E1000_IVAR_ALL_CAUSES_ON_VECTOR_0    0x00088888u  /* receive 0/1, transmit 0/1 and other: valid, vector 0 */
 
@@ -90,7 +92,7 @@ static int e1000_enable_interrupts(e1000_device_t *device) {
     if (mode == PCI_INTERRUPT_MSIX) {
         // Only the 82574 has MSI-X; its causes reach a vector only through IVAR.
         e1000_write(device, E1000_IVAR, E1000_IVAR_ALL_CAUSES_ON_VECTOR_0);
-        causes |= E1000_INTERRUPT_RECEIVE_QUEUE_0 | E1000_INTERRUPT_OTHER;
+        causes |= E1000_INTERRUPT_RECEIVE_QUEUE_0 | E1000_INTERRUPT_TRANSMIT_QUEUE_0 | E1000_INTERRUPT_OTHER;
     }
     e1000_write(device, E1000_IMS, causes);
     return mode != PCI_INTERRUPT_NONE;

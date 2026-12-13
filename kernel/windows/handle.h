@@ -1,49 +1,30 @@
+/* kernel/windows/handle.h — per-process NT handle table: growable array with a free list, O(1) (see docs/security.md). */
 #pragma once
 #include <stdint.h>
+#include "../../kernel/linux/fd.h"
+#include "../../kernel/sched/process.h"
 
-// ── Predefined handle values (match Windows conventions) ─────────────────────
-// GetCurrentProcess() / GetCurrentThread() return these pseudo-handles.
-// Cast via (uint32_t) to match the zero-extended value from user code that uses
-// "mov r10, -1" (32-bit imm, zero-extended to 64-bit).
+// Pseudo-handles are 32-bit values, zero-extended by "mov r10d, imm32"; no table slot ever has these values.
+#define NT_CURRENT_PROCESS ((uint64_t)(uint32_t)(-1))
+#define NT_STDOUT_HANDLE   ((uint64_t)(uint32_t)(-11))
+#define NT_STDERR_HANDLE   ((uint64_t)(uint32_t)(-12))
 
-#define NT_CURRENT_PROCESS ((uint64_t)(uint32_t)(-1))   // 0x00000000FFFFFFFF
-#define NT_CURRENT_THREAD  ((uint64_t)(uint32_t)(-2))   // 0x00000000FFFFFFFE
-
-// GetStdHandle() predefined values
-#define NT_STDIN_HANDLE    ((uint64_t)(uint32_t)(-10))  // 0x00000000FFFFFFF6
-#define NT_STDOUT_HANDLE   ((uint64_t)(uint32_t)(-11))  // 0x00000000FFFFFFF5
-#define NT_STDERR_HANDLE   ((uint64_t)(uint32_t)(-12))  // 0x00000000FFFFFFF4
-
-// ── Handle entry ──────────────────────────────────────────────────────────────
-
-typedef enum {
-    HANDLE_TYPE_NONE    = 0,
-    HANDLE_TYPE_SERIAL,     // maps to serial console (stdin/stdout/stderr)
-    HANDLE_TYPE_PROCESS,    // kernel process_t pointer
-    HANDLE_TYPE_THREAD,     // kernel thread_t pointer
-} handle_type_t;
-
-typedef struct {
-    handle_type_t type;
-    uint32_t      flags;
-    void         *object;   // pointer to underlying kernel object (if any)
+typedef struct handle_entry {
+    open_file_t *file;          // NULL while the slot is on the free list
+    uint32_t     next_free;     // free slot: index of the next free slot
 } handle_entry_t;
 
-// ── Handle table ─────────────────────────────────────────────────────────────
-// Index 0 is always invalid (HANDLE 0 = invalid in NT).
-
-#define HANDLE_TABLE_MAX 64
-
-typedef struct {
-    handle_entry_t entries[HANDLE_TABLE_MAX];
+typedef struct handle_table {
+    handle_entry_t *entries;
+    uint32_t        capacity;
+    uint32_t        first_free;  // HANDLE_TABLE_NO_FREE_SLOT when every slot is used
 } handle_table_t;
 
-// Allocate and initialize a new handle table.
-// Pre-populates handles for stdin/stdout/stderr (via serial).
-handle_table_t *handle_table_create(void);
-
-// Resolve a user HANDLE value.
-// Returns NULL for predefined pseudo-handles or invalid handles.
-// Predefined pseudo-handles (NT_STDIN/STDOUT/STDERR/CURRENT_PROCESS) are
-// recognized directly by NT syscall implementations without table lookup.
-handle_entry_t *handle_table_get(handle_table_t *ht, uint64_t handle);
+/* Installs file in the calling process's table and takes over its reference: the handle, or 0 (caller keeps it). */
+uint64_t     handle_insert(open_file_t *file);
+/* The open file behind a handle of the calling process, or NULL. */
+open_file_t *handle_lookup(uint64_t handle);
+/* 0, or -1 for a handle that is not open in the calling process. */
+int          handle_close(uint64_t handle);
+/* Closes every handle of a finished process: the NT personality's process release hook. */
+void         handle_table_release(process_t *process);

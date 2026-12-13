@@ -40,13 +40,43 @@ static struct shim_task *shim_task_of(struct task_struct *task)
     return container_of(task, struct shim_task, task);
 }
 
-static void task_trampoline(void *argument)
+/* Entry of every shim thread (called by the bridge's thread trampoline). */
+void linux_compatibility_task_main(void *argument)
 {
     struct shim_task *shim = argument;
     this_cpu_write(current_task, &shim->task);
     shim->entry(shim->argument);
     this_cpu_write(current_task, NULL);
+    linux_compatibility_thread_set_task(NULL);
     kfree(shim);
+}
+
+/* A kernel thread that calls into Linux code (the network thread transmitting) gets a task of its own on first entry. */
+static struct task_struct *foreign_task_adopt(void)
+{
+    struct shim_task *shim = kzalloc(sizeof(*shim), GFP_ATOMIC);
+    if (!shim)
+        return NULL;
+    shim->task.__state = TASK_RUNNING;
+    shim->kernel_thread = linux_compatibility_thread_current();
+    strscpy(shim->task.comm, "kernel", sizeof(shim->task.comm));
+    linux_compatibility_thread_set_task(&shim->task);
+    return &shim->task;
+}
+
+struct task_struct *linux_compatibility_current_refresh(void)
+{
+    struct task_struct *task = linux_compatibility_thread_task();
+    if (!task)
+        task = foreign_task_adopt();
+    this_cpu_write(current_task, task);
+    return task;
+}
+
+void linux_compatibility_set_current_state(unsigned int state)
+{
+    WRITE_ONCE(current->__state, state);
+    mb();   // CONFIG_SMP=n makes smp_store_mb a compiler barrier, but the waker may run on another CPU
 }
 
 struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument), void *argument, const char *name)
@@ -58,7 +88,7 @@ struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument)
     shim->entry = entry;
     shim->argument = argument;
     strscpy(shim->task.comm, name, sizeof(shim->task.comm));
-    shim->kernel_thread = linux_compatibility_thread_start(task_trampoline, shim);
+    shim->kernel_thread = linux_compatibility_thread_start(shim);
     if (!shim->kernel_thread) {
         kfree(shim);
         return NULL;
@@ -69,16 +99,15 @@ struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument)
 /* Gives up the kernel lock until woken or until wake_tick (0 = none); "current" is ours again afterwards. */
 static void task_block(unsigned long wake_tick)
 {
-    struct task_struct *self = current;
+    WARN_ONCE(preempt_count(), "BUG: scheduling while atomic: %s/0x%08x\n", current->comm, preempt_count());
     linux_compatibility_thread_block(wake_tick);
-    this_cpu_write(current_task, self);
+    linux_compatibility_current_refresh();
 }
 
 static void task_yield(void)
 {
-    struct task_struct *self = current;
     linux_compatibility_thread_yield();
-    this_cpu_write(current_task, self);
+    linux_compatibility_current_refresh();
 }
 
 void schedule(void)
@@ -117,13 +146,13 @@ long schedule_timeout_interruptible(long timeout)
     return schedule_timeout(timeout);
 }
 
+/* Always wakes the thread: a sleeper may still look RUNNING to another CPU, and the scheduler keeps the wake permit. */
 int wake_up_process(struct task_struct *task)
 {
-    if (READ_ONCE(task->__state) == TASK_RUNNING)
-        return 0;
+    int was_sleeping = READ_ONCE(task->__state) != TASK_RUNNING;
     WRITE_ONCE(task->__state, TASK_RUNNING);
     linux_compatibility_thread_wake(shim_task_of(task)->kernel_thread);
-    return 1;
+    return was_sleeping;
 }
 
 /* Softirqs run in their own threads here, so re-enabling bottom halves has nothing to run. */
@@ -189,7 +218,7 @@ static bool shim_wait(struct list_head *waiters, bool (*try_take)(void *object),
         if (timeout == 0)
             return false;
         list_add_tail(&waiter.entry, waiters);
-        __set_current_state(TASK_UNINTERRUPTIBLE);
+        linux_compatibility_set_current_state(TASK_UNINTERRUPTIBLE);
         timeout = schedule_timeout(timeout);
         list_del(&waiter.entry);
     }

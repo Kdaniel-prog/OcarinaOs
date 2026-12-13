@@ -2,9 +2,12 @@
 #define _GNU_SOURCE
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +18,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "drm_thread_stress.h"
 
 #define ITERATIONS                  200
 #define WARM_UP_ITERATIONS          2
@@ -33,6 +37,7 @@
 #define DUMB_BITS_PER_PIXEL         32
 #define EXEC_CHILD_STATUS           3
 #define TEXT_CAPACITY               4096
+#define STRESS_ROUNDS               2
 
 typedef struct {
     long available_kilobytes;
@@ -137,6 +142,31 @@ static void exercise_descriptors(void) {
     check(file >= 0 && read(file, reply, sizeof(reply)) == sizeof(reply) && close(file) == 0, "open + read + close");
 }
 
+/* A TCP connection on 127.0.0.1 aborted with SO_LINGER {1, 0} (no TIME_WAIT left behind), and a UDP datagram. */
+static void exercise_network(void) {
+    char message[MESSAGE_BYTES] = "leak", reply[MESSAGE_BYTES];
+    struct sockaddr_in address = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t length = sizeof(address);
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    check(listener >= 0 && bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0 && listen(listener, 1) == 0 &&
+          getsockname(listener, (struct sockaddr *)&address, &length) == 0, "TCP listen");
+    int client = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    check(connect(client, (struct sockaddr *)&address, sizeof(address)) == 0, "TCP connect");
+    int server = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+    struct linger abort_on_close = { 1, 0 };
+    check(server >= 0 && write(client, message, sizeof(message)) == sizeof(message) &&
+          read(server, reply, sizeof(reply)) == sizeof(reply) &&
+          setsockopt(client, SOL_SOCKET, SO_LINGER, &abort_on_close, sizeof(abort_on_close)) == 0, "TCP transfer");
+    check(close(client) == 0 && close(server) == 0 && close(listener) == 0, "TCP close");
+    int datagram = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    address.sin_port = 0;
+    length = sizeof(address);
+    check(datagram >= 0 && bind(datagram, (struct sockaddr *)&address, sizeof(address)) == 0 &&
+          getsockname(datagram, (struct sockaddr *)&address, &length) == 0 &&
+          sendto(datagram, message, sizeof(message), 0, (struct sockaddr *)&address, sizeof(address)) == sizeof(message) &&
+          recv(datagram, reply, sizeof(reply), 0) == sizeof(reply) && close(datagram) == 0, "UDP loopback");
+}
+
 static void exercise_mappings(void) {
     char *anonymous = mmap(NULL, ANONYMOUS_PAGES * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(anonymous != MAP_FAILED, "anonymous mmap");
@@ -159,6 +189,16 @@ static void exercise_mappings(void) {
     if (memory_file >= 0) close(memory_file);
 }
 
+/* A process that opens the card itself is another DRM client: the parent's fake offset is EACCES for it (Linux drm_gem_mmap). */
+static int foreign_mmap_refused(uint64_t offset) {
+    int card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (card < 0) return 0;
+    void *mapping = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_SHARED, card, (off_t)offset);
+    int refused = mapping == MAP_FAILED && errno == EACCES;
+    close(card);
+    return refused;
+}
+
 /* Dumb buffer: map through the card, export as dma-buf, map that, share it with a child, then free everything. */
 static void exercise_drm(int card) {
     struct drm_mode_create_dumb create = { .width = DUMB_WIDTH, .height = DUMB_HEIGHT, .bpp = DUMB_BITS_PER_PIXEL };
@@ -173,10 +213,10 @@ static void exercise_drm(int card) {
         char *buffer = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, prime.fd, 0);
         check(buffer != MAP_FAILED, "dma-buf mmap");
         pid_t child = fork();
-        if (child == 0) _exit(buffer != MAP_FAILED && buffer[0] == 1 ? 0 : 1);
+        if (child == 0) _exit(buffer != MAP_FAILED && buffer[0] == 1 && foreign_mmap_refused(map.offset) ? 0 : 1);
         int status = 0;
         check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-              "dma-buf shared with a child");
+              "dma-buf shared with a child, card offset refused to the child's own DRM file");
         if (buffer != MAP_FAILED) munmap(buffer, create.size);
         close(prime.fd);
     } else {
@@ -189,9 +229,13 @@ static void exercise_drm(int card) {
 static void exercise(int card) {
     exercise_processes();
     exercise_descriptors();
+    exercise_network();
     exercise_locks();
     exercise_mappings();
-    if (card >= 0) exercise_drm(card);
+    if (card >= 0) {
+        exercise_drm(card);
+        check(drm_thread_stress(card, STRESS_ROUNDS) == 0, "DRM thread stress");
+    }
 }
 
 int main(int argc, char **argv) {

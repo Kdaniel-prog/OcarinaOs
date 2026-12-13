@@ -777,7 +777,7 @@ void sched_self_test(void) {
     thread_t *thread = process ? thread_create(process, self_test_thread_main) : NULL;
     if (!thread) {
         serial_puts("[SCHED] self-test: no memory\n");
-        if (process) process_destroy(process);
+        if (process) process_release(process);
         return;
     }
     self_test_interrupts_enabled = 1;

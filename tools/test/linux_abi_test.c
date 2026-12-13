@@ -52,6 +52,11 @@
 #define CLOSE_DELAY_NANOSECONDS  50000000L
 #define CLOSE_RANGE_BAD_FLAG     1
 #define RESULT_TIMEOUT_MS        5000
+#define EPOLL_WATCHED_FILES      1000
+#define EPOLL_WATCH_BATCH        200      /* eventfds per holder process, under the 256-descriptor limit */
+#define EPOLL_TIMED_WAITS        2000
+#define EPOLL_TIMING_ROUNDS      3
+#define EPOLL_SCALING_LIMIT      3        /* 1000 watched files may cost at most 3 times one watched file */
 #define KERNEL_ADDRESS           0xFFFFFFFF80000000UL
 #define NON_CANONICAL_ADDRESS    0x0000800000000000UL
 #define LAST_CANONICAL_PAGE      0x00007FFFFFFFF000UL
@@ -865,6 +870,106 @@ static const char *check_epoll_edge(void) {
     return !first || !drained ? "first edge" : !quiet ? "edge reported twice" : second ? NULL : "edge after a drain lost";
 }
 
+/* Every write is a new edge, even before the reader drained the pipe (Linux pipe_write with epoll users). */
+static const char *check_epoll_edge_without_drain(void) {
+    int ends[2], epoll = epoll_create1(0);
+    struct epoll_event interest = { .events = EPOLLIN | EPOLLET }, ready;
+    if (pipe2(ends, O_NONBLOCK) != 0 || epoll_ctl(epoll, EPOLL_CTL_ADD, ends[0], &interest) != 0) return "setup";
+    int first = write(ends[1], "1", 1) == 1 && epoll_wait(epoll, &ready, 1, 1000) == 1;
+    int quiet = epoll_wait(epoll, &ready, 1, 0) == 0;
+    int again = write(ends[1], "2", 1) == 1 && epoll_wait(epoll, &ready, 1, 1000) == 1;
+    close(ends[0]);
+    close(ends[1]);
+    close(epoll);
+    return first && quiet && again ? NULL : "edge-triggered pipe: a write before the drain gave no new edge";
+}
+
+static const char *check_epoll_oneshot(void) {
+    int epoll = epoll_create1(0), event = eventfd(0, EFD_NONBLOCK);
+    struct epoll_event interest = { .events = EPOLLIN | EPOLLONESHOT }, ready;
+    uint64_t one = 1;
+    if (epoll_ctl(epoll, EPOLL_CTL_ADD, event, &interest) != 0) return "setup";
+    int first = write(event, &one, sizeof(one)) == sizeof(one) && epoll_wait(epoll, &ready, 1, 1000) == 1;
+    int silent = write(event, &one, sizeof(one)) == sizeof(one) && epoll_wait(epoll, &ready, 1, 0) == 0;
+    int rearmed = epoll_ctl(epoll, EPOLL_CTL_MOD, event, &interest) == 0 && epoll_wait(epoll, &ready, 1, 0) == 1;
+    close(event);
+    close(epoll);
+    return first && silent && rearmed ? NULL : "EPOLLONESHOT did not fire once and re-arm with EPOLL_CTL_MOD";
+}
+
+/* Two instances watch one eventfd with EPOLLEXCLUSIVE: a write wakes exactly one of them. */
+static const char *check_epoll_exclusive(void) {
+    int first = epoll_create1(0), second = epoll_create1(0), event = eventfd(0, EFD_NONBLOCK);
+    struct epoll_event interest = { .events = EPOLLIN | EPOLLEXCLUSIVE }, ready;
+    uint64_t one = 1;
+    int added = epoll_ctl(first, EPOLL_CTL_ADD, event, &interest) == 0 && epoll_ctl(second, EPOLL_CTL_ADD, event, &interest) == 0;
+    int modify_refused = epoll_ctl(first, EPOLL_CTL_MOD, event, &interest) == -1 && errno == EINVAL;
+    int woken = write(event, &one, sizeof(one)) == sizeof(one) ? epoll_wait(first, &ready, 1, 0) + epoll_wait(second, &ready, 1, 0) : -1;
+    close(event);
+    close(first);
+    close(second);
+    return !added ? "EPOLLEXCLUSIVE add" : !modify_refused ? "EPOLL_CTL_MOD of an exclusive interest" :
+           woken == 1 ? NULL : "EPOLLEXCLUSIVE woke both instances";
+}
+
+static double monotonic_seconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+/* Fastest of a few rounds of level-triggered epoll_wait calls that each find the one ready file. */
+static double epoll_wait_seconds(int epoll) {
+    double best = -1;
+    struct epoll_event ready;
+    for (int round = 0; round < EPOLL_TIMING_ROUNDS; round++) {
+        double start = monotonic_seconds();
+        for (int index = 0; index < EPOLL_TIMED_WAITS; index++)
+            if (epoll_wait(epoll, &ready, 1, 0) != 1) return -1;
+        double elapsed = monotonic_seconds() - start;
+        if (best < 0 || elapsed < best) best = elapsed;
+    }
+    return best;
+}
+
+/* Adds a batch of eventfds to epoll and forks a process that keeps them open until hold_read reports EOF. */
+static pid_t watch_batch(int epoll, int hold_read, int hold_write) {
+    int files[EPOLL_WATCH_BATCH];
+    struct epoll_event interest = { .events = EPOLLIN };
+    for (int index = 0; index < EPOLL_WATCH_BATCH; index++)
+        if ((files[index] = eventfd(0, 0)) < 0 || epoll_ctl(epoll, EPOLL_CTL_ADD, files[index], &interest) != 0) return -1;
+    pid_t holder = fork();
+    if (holder == 0) {
+        char byte;
+        close(hold_write);
+        while (read(hold_read, &byte, 1) > 0) {}
+        _exit(0);
+    }
+    for (int index = 0; index < EPOLL_WATCH_BATCH; index++) close(files[index]);
+    return holder;
+}
+
+/* 1000 watched files with one ready: epoll_wait must cost about what it costs with one watched file. */
+static const char *check_epoll_scaling(void) {
+    int hold[2], many = epoll_create1(0), one = epoll_create1(0), ready_file = eventfd(1, 0);
+    struct epoll_event interest = { .events = EPOLLIN };
+    if (pipe(hold) != 0 || epoll_ctl(many, EPOLL_CTL_ADD, ready_file, &interest) != 0 ||
+        epoll_ctl(one, EPOLL_CTL_ADD, ready_file, &interest) != 0) return "setup";
+    pid_t holders[EPOLL_WATCHED_FILES / EPOLL_WATCH_BATCH];
+    int batches = 0;
+    while (batches < EPOLL_WATCHED_FILES / EPOLL_WATCH_BATCH && (holders[batches] = watch_batch(many, hold[0], hold[1])) > 0) batches++;
+    double many_seconds = epoll_wait_seconds(many), one_seconds = epoll_wait_seconds(one);
+    close(hold[1]);
+    for (int index = 0; index < batches; index++) waitpid(holders[index], NULL, 0);
+    close(hold[0]);
+    close(ready_file);
+    close(many);
+    close(one);
+    if (batches < EPOLL_WATCHED_FILES / EPOLL_WATCH_BATCH) return "watching 1000 files";
+    if (many_seconds < 0 || one_seconds < 0) return "epoll_wait missed the ready file";
+    return many_seconds <= EPOLL_SCALING_LIMIT * one_seconds ? NULL : "epoll_wait scans every watched file";
+}
+
 /* The grandchild uses an epoll set whose creator (its parent) has exited and freed its descriptor table. */
 static void epoll_orphan_grandchild(int epoll, int data_write, int sync_read, int result_write) {
     char byte;
@@ -900,6 +1005,10 @@ static void test_epoll(void) {
     const char *failure = check_epoll_loop();
     if (!failure) failure = check_epoll_edge();
     if (!failure) failure = check_epoll_after_creator_exit();
+    if (!failure) failure = check_epoll_edge_without_drain();
+    if (!failure) failure = check_epoll_oneshot();
+    if (!failure) failure = check_epoll_exclusive();
+    if (!failure) failure = check_epoll_scaling();
     report("EPOLL", !failure, failure);
 }
 
