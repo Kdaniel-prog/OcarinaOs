@@ -407,26 +407,69 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .more-button .icon { width: 20px; height: 20px; }
 .more-button.pressed { background: var(--surface-card-hover); }
 
-/* Settings → Privacy: permission matrix */
+/* Settings → Privacy: per-app permissions, each answer Allow / Ask / Never (see "Per app, like macOS" in docs/ui-design.md) */
 .permission-table { width: 100%; border-collapse: separate; border-spacing: 0 2px; }
-.permission-table th { font-weight: 500; font-size: 12.8px; color: var(--text-secondary); padding: 0 6px 8px; text-align: center; }
-.permission-table th .icon { width: 24px; height: 24px; margin: 0 auto 4px; }
-.permission-table th:first-child { text-align: left; padding-left: 14px; }
+.permission-table th { font-weight: 500; font-size: 12.8px; color: var(--text-secondary); padding: 0 4px 6px; text-align: center; }
+.permission-table th:first-child { text-align: left; padding-left: 14px; vertical-align: bottom; }
+.permission-column { position: relative; min-height: 60px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; border-radius: 6px; border: 1px solid transparent; }
+.permission-column .icon { width: 24px; height: 24px; }
+.permission-column span { display: flex; align-items: center; gap: 4px; }
+.permission-column.hover { background: var(--surface-card-hover); border-color: var(--stroke-subtle); color: var(--text-primary); }
 .permission-table td { background: var(--surface-card); height: 54px; text-align: center; }
 .permission-table td:first-child { border-radius: 6px 0 0 6px; text-align: left; padding-left: 14px; }
-.permission-table td:last-child { border-radius: 0 6px 6px 0; }
-.permission-table .toggle { display: inline-block; vertical-align: middle; }
-.permission-table td.permission-legend { background: none; height: 44px; color: var(--text-secondary); font-size: 12.8px; }
+.permission-table td:last-child { border-radius: 0 6px 6px 0; width: 44px; }
+.permission-table tr.defaults td { background: var(--surface-sunken); border-top: 1px dashed var(--stroke-control); border-bottom: 1px dashed var(--stroke-control); }
+.permission-table tr.defaults td:first-child { border-left: 1px dashed var(--stroke-control); }
+.permission-table tr.defaults td:last-child { border-right: 1px dashed var(--stroke-control); }
+.permission-table tr.defaults + tr td { border-top: 8px solid transparent; background-clip: padding-box; }
+.permission-table td.permission-legend { background: none; height: 40px; text-align: left; padding-left: 14px; color: var(--text-secondary); font-size: 12.8px; }
 .permission-table .not-requested { color: var(--text-tertiary); font-size: 12.8px; }
+.row-chevron { width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; }
 .permission-app { display: flex; align-items: center; gap: 12px; }
 .permission-app .icon { width: 28px; height: 28px; }
 .permission-app small { display: block; margin-top: 2px; }
+.permission-app small.muted { font-size: 12.8px; }
+/* One answer in the overview table: a 44 px chip with a glyph and a word, so it never relies on colour alone. */
+.permission-state { height: 44px; min-width: 88px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 10px; border-radius: 8px; vertical-align: middle; font-size: 13px; font-weight: 600; }
+.permission-state .icon { width: 16px; height: 16px; }
+.allow { --state-background: rgba(108, 203, 95, 0.16); --state-text: #9be28f; }
+.ask { --state-background: rgba(255, 255, 255, 0.09); --state-text: var(--text-primary); }
+.never { --state-background: rgba(255, 99, 115, 0.15); --state-text: var(--danger); }
+.permission-state, .permission-choice span.selected { background: var(--state-background); color: var(--state-text); }
+.allow img.icon { filter: invert(77%) sepia(30%) saturate(700%) hue-rotate(60deg); }
+.never img.icon { filter: invert(72%) sepia(40%) saturate(900%) hue-rotate(300deg) brightness(105%); }
+/* Allow / Ask / Never picker for one app and one permission (and for the defaults): 44 px segments. */
+.permission-choice { display: inline-flex; flex: none; padding: 3px; gap: 3px; border-radius: 8px; background: var(--surface-sunken); border: 1px solid var(--stroke-subtle); }
+.permission-choice span { height: 44px; min-width: 96px; padding: 0 12px; display: flex; align-items: center; justify-content: center; gap: 6px; border-radius: 6px; color: var(--text-secondary); white-space: nowrap; }
+.permission-choice span .icon { width: 16px; height: 16px; opacity: 0.8; }
+.permission-choice span.selected { font-weight: 600; box-shadow: inset 0 0 0 1px currentColor; }
+.permission-choice span.selected .icon { opacity: 1; }
+.in-use { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 13px; font-size: 12.8px; font-weight: 600;
+  background: rgba(108, 203, 95, 0.18); color: #9be28f; box-shadow: 0 0 0 1px rgba(108, 203, 95, 0.45), 0 0 14px rgba(108, 203, 95, 0.3); }
+.in-use .icon { width: 14px; height: 14px; filter: invert(77%) sepia(30%) saturate(700%) hue-rotate(60deg); }
+.privacy-bottom { display: grid; grid-template-columns: 1.4fr 1fr; gap: 12px; }
+.blocked-title { color: var(--danger); }
+.button.tall { height: 44px; }
+
+/* Settings → Privacy → one permission (every app that asked) and one app (every permission) */
+.permission-list .card { min-height: 66px; gap: 14px; padding: 8px 8px 8px 18px; }
+.permission-list .card > .icon { width: 32px; height: 32px; }
+.permission-list .card.using { background: rgba(108, 203, 95, 0.07); border-color: rgba(108, 203, 95, 0.4); }
+.permission-list .card-text b { display: flex; align-items: center; gap: 10px; }
+.permission-list .card-text b .personality { font-weight: 400; }
+.settings-content p.hint { color: var(--text-secondary); margin-top: 14px; }
+.last-used { width: 220px; flex: none; color: var(--text-secondary); font-size: 12.8px; }
+.app-header { display: flex; align-items: center; gap: 18px; padding: 16px 20px; margin-bottom: 18px; border-radius: 8px; background: var(--surface-card); border: 1px solid rgba(255,255,255,0.04); }
+.app-header > .icon { width: 56px; height: 56px; }
+.app-header b { display: flex; align-items: center; gap: 12px; font-size: 22px; font-weight: 600; }
+.app-header b .personality { font-weight: 400; }
+.app-header small { display: block; color: var(--text-secondary); font-size: 13px; margin-top: 4px; }
 .activity-item { display: flex; gap: 12px; padding: 10px 0; border-top: 1px solid var(--stroke-subtle); }
 .activity-item:first-of-type { border-top: none; }
 .activity-item .icon { width: 28px; height: 28px; }
 .activity-item b { font-weight: 500; }
 .activity-item small { display: block; color: var(--text-secondary); font-size: 12.8px; margin-top: 2px; }
-.activity-item.blocked b { color: var(--danger); }
+.activity-item.using b { color: #9be28f; }
 
 /* Task Manager */
 .task-manager { left: 116px; top: 22px; width: 1396px; height: 782px; }
@@ -930,8 +973,11 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .download-parts i { width: 10px; height: 10px; border-radius: 50%; }
 
 /* Setup → Privacy defaults: one plain question per card, and a sample of the permission prompt apps show. */
-.privacy-choices .card { min-height: 88px; gap: 18px; padding: 12px 20px; }
-.privacy-choices .card > .icon { width: 28px; height: 28px; }
+.privacy-choices .card { min-height: 80px; gap: 18px; padding: 12px 20px; }
+.privacy-choices .card > .icon, .privacy-choices .card.stacked .card-heading > .icon { width: 28px; height: 28px; }
+.privacy-choices .card.stacked { gap: 10px; padding: 12px 20px 14px; }
+.privacy-choices .card.stacked .card-heading { gap: 18px; }
+.privacy-choices .permission-choice { align-self: flex-start; margin-left: 46px; }
 .privacy-choices .card-text b { font-size: 16px; font-weight: 600; }
 .privacy-choices .card-text small { font-size: 14px; line-height: 1.45; margin-top: 4px; }
 .privacy-side { display: flex; flex-direction: column; gap: 12px; }
@@ -940,8 +986,11 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .permission-prompt-sample > .icon { width: 56px; height: 56px; }
 .permission-prompt-sample b { font-size: 17px; font-weight: 600; line-height: 1.35; }
 .permission-prompt-sample p { color: var(--text-secondary); line-height: 1.5; }
-.permission-prompt-sample .prompt-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: 100%; margin-top: 6px; }
+.permission-prompt-sample .prompt-actions { display: grid; gap: 8px; width: 100%; margin-top: 6px; }
 .permission-prompt-sample .button { height: 44px; font-size: 15px; border-radius: 6px; }
+.permission-prompt-sample small { color: var(--text-secondary); font-size: 13px; }
+.privacy-defaults-note { display: flex; align-items: center; gap: 12px; margin-top: 12px; padding: 10px 16px; border-radius: 8px; font-size: 15px; background: var(--accent-tint); border: 1px solid rgba(76,194,255,0.35); }
+.privacy-defaults-note .icon { width: 20px; height: 20px; }
 
 /* Setup → Summary: every earlier choice with a Change link, and the planned disk changes on top. */
 .disk-plan { padding: 12px 8px 14px 18px; border-radius: 10px; background: linear-gradient(160deg, rgba(76,194,255,0.12), rgba(76,194,255,0.04)); border: 1px solid rgba(76,194,255,0.4); }
