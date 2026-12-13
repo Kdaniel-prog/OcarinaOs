@@ -5,6 +5,7 @@
 #include "../../kernel/linux/task.h"
 #include "../../kernel/wayland/wayland.h"
 #include "audio/sound_card.h"
+#include "platform/acpi_interpreter.h"
 
 static volatile uint32_t pending_services = 0;
 static wait_queue_t services_wait_queue = WAIT_QUEUE_INITIALIZER;
@@ -47,6 +48,7 @@ static void kernel_services_thread(void) {
         wait_queue_wait(&services_wait_queue, services_pending, NULL);
         uint32_t services = __atomic_exchange_n(&pending_services, 0, __ATOMIC_SEQ_CST);
         if (services & KERNEL_SERVICE_REAP) release_finished_threads();
+        if (services & KERNEL_SERVICE_ACPI) acpi_interpreter_run_work();
         if (services & KERNEL_SERVICE_SOUND) {
             sound_service();
             services |= KERNEL_SERVICE_IO_NOTIFY;

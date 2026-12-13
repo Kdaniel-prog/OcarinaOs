@@ -68,6 +68,8 @@ uint64_t vmm_map_mmio(uint64_t phys, uint64_t size);
 
 /* Maps firmware tables (ACPI) that base revision 3 leaves out of the HHDM, read-only and NX; returns the HHDM address. */
 void *vmm_map_firmware_memory(uint64_t phys, uint64_t size);
+/* Same, writable, for AML: RAM stays cacheable, anything else (device registers) is uncached; the mapping is permanent. */
+void *vmm_map_firmware_region(uint64_t phys, uint64_t size);
 /* New pagemap with the kernel half plus an identity map of [0, limit) in 2 MiB pages, for UEFI runtime calls. */
 pagemap_t *vmm_new_identity_pagemap(uint64_t limit);
 /* Boot self-test: no lower-half entries, no user bit and no writable+executable page in the kernel half (OCARINA-WX-OK). */
