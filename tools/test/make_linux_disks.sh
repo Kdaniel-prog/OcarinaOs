@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the step-6 test disks in <directory>: ext4.img (busybox, ABI test, autostart) and fat32.img, and the step-14 wifi.img (iw, hostapd, wpa_supplicant). See docs/testing.md.
+# Builds in <directory> the step-6 disks ext4.img (busybox, ABI test, autostart) and fat32.img, the step-14 wifi.img (iw, hostapd, wpa_supplicant) and the step-15 panic.img. See docs/testing.md.
 set -eu
 cd "$(dirname "$0")/../.."
 directory=$1
@@ -42,6 +42,14 @@ busybox sh -c 'echo OCARINA-BUSYBOX-OK; ls /'
 EOF
 chmod +x "$disk_root/ocarina-autostart"
 /usr/sbin/mkfs.ext4 -q -F -d "$disk_root" "$directory/ext4.img" 64M >/dev/null
+
+panic_root="$directory/panic-root"
+mkdir -p "$panic_root/bin"
+cp "$disk_root/bin/busybox" "$panic_root/bin/busybox"
+ln -s busybox "$panic_root/bin/sh"
+printf '#!/mnt/sda/bin/sh\necho c >/proc/sysrq-trigger\n' >"$panic_root/ocarina-autostart"
+chmod +x "$panic_root/ocarina-autostart"
+/usr/sbin/mkfs.ext4 -q -F -d "$panic_root" "$directory/panic.img" 16M >/dev/null
 
 printf 'OCARINA-FAT32-READ-OK\n' >"$directory/fat-message.txt"
 "$(find "$tools_root" -name mkfs.fat -type f | head -1)" -F 32 -C "$directory/fat32.img" 65536 >/dev/null

@@ -7,7 +7,7 @@ through the firmware. Both follow the Linux code they are named after: `fs/pstor
 
 | File | Contents |
 |------|----------|
-| `kernel/core/panic.c` | `kernel_panic(reason)`: the one panic path |
+| `kernel/core/panic.c` | `kernel_panic(format, ...)`: the one panic path (registers, call trace, panic screen: [logging.md](logging.md)) |
 | `kernel/core/kernel_log.c` | 16 KiB ring of the latest console output, read newest first in whole lines |
 | `kernel/core/command_line.c` | `key=value` words of the kernel command line (`panic=`, `ramoops.*`, `ocarina.self_test=`) |
 | `kernel/vfs/pstore.c` | the panic dump (Linux `pstore_dump`) and the `/sys/fs/pstore` directory |
@@ -20,16 +20,16 @@ through the firmware. Both follow the Linux code they are named after: `fs/pstor
 
 ## Panic
 
-`kernel_panic(reason)` replaces the old `cli; hlt` paths: fatal CPU exceptions (`Fatal exception`, `Kernel stack
+`kernel_panic(format, ...)` replaces the old `cli; hlt` paths: fatal CPU exceptions (`Fatal exception`, `Kernel stack
 overflow`), the stack protector, heap corruption with `HEAP_DEBUG`, `panic()` in the Linux driver shim and sysrq `c`.
 It runs once; a second panic on any CPU halts that CPU at once.
 
-1. Interrupts off, then `Kernel panic - not syncing: <reason>` (Linux's text, one trailing newline dropped).
+1. Interrupts off, then `[PANIC] Kernel panic - not syncing: <reason>` on the panic console, with the task, registers and call trace ([logging.md](logging.md)).
 2. `smp_stop_other_cpus`: an NMI to every other online CPU (`local_apic_send_nmi`). The NMI handler sees the stop
    request and parks its CPU in `cli; hlt` without returning, so NMIs stay blocked. The panicking CPU waits at most
    100 ms for the answers (like Linux's `smp_send_stop`), then drops the others from `per_cpu_online_mask`.
-3. `pstore_dump_panic` writes the log (below).
-4. `---[ end Kernel panic - not syncing: <reason> ]---`.
+3. `---[ end Kernel panic - not syncing: <reason> ]---`.
+4. `pstore_dump_panic` writes the log (below); the panic console text is part of it.
 5. The `panic=N` command-line option, as in Linux: `0` (default) halts, `N < 0` resets at once, `N > 0` prints
    `Rebooting in N seconds..`, waits and resets (`acpi_reset`: FADT reset register, then the 8042).
 
@@ -106,8 +106,8 @@ At boot `pstore_initialize` picks **efi_pstore** when the firmware's variable se
 
 ### /proc/sysrq-trigger
 
-Mode 0200, write-only, as in Linux. Writing `c` prints `sysrq: Trigger a crash` and panics with
-`sysrq triggered crash`; any other key prints the help line `sysrq: HELP : crash(c)`. Other SysRq keys and the
+Mode 0200, write-only, as in Linux. Writing `c` prints `sysrq: Trigger a crash` and dereferences NULL in kernel mode, which panics with
+`Fatal exception #PF Page Fault: kernel NULL pointer dereference`; any other key prints the help line `sysrq: HELP : crash(c)`. Other SysRq keys and the
 keyboard combination are not implemented.
 
 ## kexec

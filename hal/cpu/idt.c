@@ -8,6 +8,7 @@
 #include "mm/kernel_stack.h"
 #include "lib/random.h"
 #include "platform/serial.h"
+#include "core/panic.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -46,36 +47,10 @@ typedef struct {
 static interrupt_registration_t interrupt_registrations[IDT_ENTRIES];
 static spinlock_t interrupt_registration_lock = SPINLOCK_INITIALIZER;
 
-// ── Exception names ───────────────────────────────────────────────────────────
-
-static const char *exc_names[32] = {
-    "#DE Divide-by-Zero",       "#DB Debug",
-    "NMI",                      "#BP Breakpoint",
-    "#OF Overflow",             "#BR Bound Range",
-    "#UD Invalid Opcode",       "#NM Device Not Available",
-    "#DF Double Fault",         "Coprocessor Segment Overrun",
-    "#TS Invalid TSS",          "#NP Segment Not Present",
-    "#SS Stack-Segment Fault",  "#GP General Protection Fault",
-    "#PF Page Fault",           "Reserved-15",
-    "#MF x87 FP Exception",     "#AC Alignment Check",
-    "#MC Machine Check",        "#XM SIMD FP Exception",
-    "#VE Virtualization",       "#CP Control Protection",
-    "Res-22","Res-23","Res-24","Res-25","Res-26","Res-27","Res-28","Res-29",
-    "#SX Security Exception",   "Reserved-31"
-};
-
 static exception_hook_t exception_hook;
 
 void idt_set_exception_hook(exception_hook_t hook) {
     exception_hook = hook;
-}
-
-static void serial_hex64(uint64_t value) {
-    static const char hex[] = "0123456789ABCDEF";
-    char digits[17];
-    for (int digit = 15; digit >= 0; digit--) { digits[digit] = hex[value & 0xF]; value >>= 4; }
-    digits[16] = '\0';
-    serial_puts(digits);
 }
 
 /* A kernel #PF in a guard page, or the #DF it turns into when RSP itself is there (CR2 keeps the address). */
@@ -84,7 +59,7 @@ static void report_stack_overflow(const trap_frame_t *frame, uint64_t fault_addr
                    !TRAP_FRAME_USER_MODE(frame) && kernel_stack_guard_hit(fault_address);
     if (!overflow) return;
     serial_puts("\n[EXCEPTION] kernel stack overflow  cr2=0x");
-    serial_hex64(fault_address);
+    serial_put_hex(fault_address, 16);
     serial_puts("\n");
     if (kernel_stack_overflow_expected) serial_puts("OCARINA-STACK-GUARD-OK\n");
     kernel_panic("Kernel stack overflow");
@@ -92,22 +67,11 @@ static void report_stack_overflow(const trap_frame_t *frame, uint64_t fault_addr
 
 // Called from isr_common in hal/cpu/irq.asm with CR2 read at entry; returns only when the exception was resolved.
 void exception_dispatch(trap_frame_t *frame, uint64_t fault_address) {
-    if (frame->vector == EXCEPTION_NMI && smp_stop_requested()) smp_stopped_cpu_halt();
     report_stack_overflow(frame, fault_address);
-    int fatal = frame->vector == EXCEPTION_NMI || frame->vector == EXCEPTION_DOUBLE_FAULT ||
-                frame->vector == EXCEPTION_MACHINE_CHECK;
+    int fatal = frame->vector == EXCEPTION_DOUBLE_FAULT || frame->vector == EXCEPTION_MACHINE_CHECK;
     if (!fatal && exception_hook && exception_hook(frame, fault_address)) return;
     if (!fatal && !TRAP_FRAME_USER_MODE(frame) && exception_table_fixup(frame)) return;
-
-    serial_puts("\n[EXCEPTION] ");
-    if (frame->vector < 32) serial_puts(exc_names[frame->vector]);
-    serial_puts("  vec=0x");  serial_hex64(frame->vector);
-    serial_puts("  err=0x");  serial_hex64(frame->error_code);
-    serial_puts("  rip=0x");  serial_hex64(frame->rip);
-    serial_puts("  cs=0x");   serial_hex64(frame->cs);
-    if (frame->vector == EXCEPTION_PAGE_FAULT) { serial_puts("  cr2=0x"); serial_hex64(fault_address); }
-    serial_puts("\n");
-    kernel_panic("Fatal exception");
+    kernel_panic_exception(frame, fault_address);
 }
 
 // ── Gate setup ────────────────────────────────────────────────────────────────
@@ -169,7 +133,7 @@ void interrupt_dispatch(trap_frame_t *frame) {
 // ── Init ──────────────────────────────────────────────────────────────────────
 
 extern void isr_stub_0(void);  extern void isr_stub_1(void);
-extern void isr_stub_2(void);  extern void isr_stub_3(void);
+extern void nmi_entry(void);   extern void isr_stub_3(void);
 extern void isr_stub_4(void);  extern void isr_stub_5(void);
 extern void isr_stub_6(void);  extern void isr_stub_7(void);
 extern void isr_stub_8(void);  extern void isr_stub_9(void);
@@ -186,7 +150,7 @@ extern void isr_stub_28(void); extern void isr_stub_29(void);
 extern void isr_stub_30(void); extern void isr_stub_31(void);
 
 static void *isr_stubs[32] = {
-    isr_stub_0,  isr_stub_1,  isr_stub_2,  isr_stub_3,
+    isr_stub_0,  isr_stub_1,  nmi_entry,   isr_stub_3,
     isr_stub_4,  isr_stub_5,  isr_stub_6,  isr_stub_7,
     isr_stub_8,  isr_stub_9,  isr_stub_10, isr_stub_11,
     isr_stub_12, isr_stub_13, isr_stub_14, isr_stub_15,

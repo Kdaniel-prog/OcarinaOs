@@ -13,7 +13,7 @@
 
 #define PSTORE_DIRECTORY   "/sys/fs/pstore"
 #define MARKER_PATH        "/mnt/sda/crash-capture-marker"   /* written before the crash: a second empty boot is a failure */
-#define PANIC_TEXT         "Kernel panic - not syncing: sysrq triggered crash"
+#define PANIC_TEXT         "Kernel panic - not syncing: Fatal exception #PF Page Fault: kernel NULL pointer dereference"
 #define RECORD_LIMIT       64
 #define RECORD_BYTES_LIMIT 16384
 #define DESTINATION        0x1000000UL

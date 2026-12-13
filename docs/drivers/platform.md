@@ -64,7 +64,8 @@ interrupt-line register), and ACPI events (power button, lid, battery, embedded 
 ## Interrupt vectors
 | Vector | Use |
 |--------|-----|
-| 0-31 | CPU exceptions (`exception_handler` prints and calls `kernel_panic`); an NMI during a panic or kexec parks the CPU ([crash-capture.md](../crash-capture.md#panic)) |
+| 0-31 | CPU exceptions: personality hooks first (page faults, signals), then a kernel fault panics ([logging.md](../logging.md)) |
+| 2 | NMI: own entry `nmi_entry`; a panic or kexec parks the other CPUs with it ([logging.md](../logging.md#nmi), [crash-capture.md](../crash-capture.md#panic)) |
 | 32-47 | ISA IRQ n on vector 32 + n, through the IOAPIC (PIT 32, keyboard 33, mouse 44) |
 | 48-239 | dynamic: `idt_allocate_vector()` (MSI/MSI-X, PCI INTx lines, the ACPI SCI) |
 | 0xF0 | LAPIC timer, one-shot (timer events, slice end) |

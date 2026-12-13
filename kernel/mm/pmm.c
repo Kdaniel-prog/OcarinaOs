@@ -1,6 +1,7 @@
 /* kernel/mm/pmm.c — binary buddy allocator for physical pages, with reference counts and accounting tags (see docs/memory.md). */
 #include "pmm.h"
 #include "platform/serial.h"
+#include "core/panic.h"
 #include "cpu/spinlock.h"
 
 #define PAGE_SIZE      4096ULL
@@ -171,8 +172,7 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
     uint64_t metadata_pages = (frame_count * sizeof(page_frame_t) + PAGE_SIZE - 1) / PAGE_SIZE;
     uint64_t metadata_first = frame_table_location(memmap, metadata_pages);
     if (!metadata_first) {
-        serial_puts("[PMM] PANIC: no usable region for the page frame table\n");
-        for (;;) __asm__ volatile ("hlt");
+        kernel_panic("no usable memory region for the page frame table");
     }
     frames = (page_frame_t *)(hhdm_offset + metadata_first * PAGE_SIZE);
     for (uint64_t page = 0; page < frame_count; page++) frames[page] = (page_frame_t){ .flags = FRAME_RESERVED };

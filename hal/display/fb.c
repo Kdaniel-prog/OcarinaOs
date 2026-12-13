@@ -232,6 +232,14 @@ void fb_clear(void) {
     cur_y = TOP_MARGIN;
 }
 
+void fb_console_takeover(uint32_t foreground, uint32_t background) {
+    fb_char_hook = NULL;
+    fb_color_hook = NULL;
+    fb_silent = 0;
+    fb_set_color(foreground, background);
+    fb_clear();
+}
+
 void fb_set_silent    (int s)                           { fb_silent     = s; }
 void fb_set_char_hook (void (*fn)(char c))              { fb_char_hook  = fn; }
 void fb_set_color_hook(void (*fn)(uint32_t fg, uint32_t bg)) { fb_color_hook = fn; }

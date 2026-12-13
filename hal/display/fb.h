@@ -19,6 +19,9 @@ void fb_puts(const char *s);
 /* Change foreground / background colour (0x00RRGGBB, XRGB). */
 void fb_set_color(uint32_t fg, uint32_t bg);
 
+/* Panic and recovery console: drop the hooks, unmute, clear the screen in background. */
+void fb_console_takeover(uint32_t foreground, uint32_t background);
+
 /* Fill screen with current background colour and reset cursor. */
 void fb_clear(void);
 

@@ -24,7 +24,7 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra $(DEPENDENCY_FLAGS) \
            -ffreestanding -fstack-protector-strong -mstack-protector-guard=global -ftrivial-auto-var-init=zero \
            -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
-           -mcmodel=kernel \
+           -mcmodel=kernel -fno-omit-frame-pointer \
            -Ikernel -Ihal -Ihal/bus -Ihal/cpu -Ihal/display -Ihal/input -Ihal/audio -Ihal/net -Ihal/storage -Ihal/platform \
            -Iinclude -Ikernel/net -Ikernel/net/core -Ikernel/wayland \
            -Ithird_party/uacpi/include -DUACPI_USE_BUILTIN_STRING
@@ -39,6 +39,7 @@ NASMFLAGS := -f elf64
 
 C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_protector.c \
             kernel/core/command_line.c kernel/core/kernel_log.c kernel/core/panic.c kernel/core/kexec.c \
+            kernel/core/kernel_symbols.c \
             hal/platform/serial.c \
             hal/display/fb.c \
             hal/display/gfx.c \
@@ -76,6 +77,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/cpu/tlb.c \
             hal/cpu/idt.c \
             hal/cpu/exception_table.c \
+            hal/cpu/nmi.c \
             hal/platform/pit.c \
             hal/cpu/gdt.c \
             hal/net/wifi.c \
@@ -104,6 +106,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/lib/range_tree.c \
             kernel/lib/text.c \
             kernel/lib/unicode.c \
+            kernel/lib/format.c \
             kernel/mm/dma.c \
             kernel/mm/reclaim.c kernel/mm/overcommit.c kernel/mm/pressure.c \
             kernel/mm/swap.c kernel/mm/swap_disk.c kernel/mm/zram.c kernel/lib/lz4.c \
@@ -233,7 +236,7 @@ LINUX_COMPATIBILITY_OBJECTS := $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge.o
 # Linux code needs GNU C and Linux's own code-generation flags (the rest is in upstream/upstream.mk).
 LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \
                                    -fno-pic -fno-pie \
-           -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel \
+           -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel -fno-omit-frame-pointer \
            -fno-strict-aliasing -fno-common -fno-delete-null-pointer-checks -fno-strict-overflow \
            -fno-tree-loop-distribute-patterns -D__KERNEL__ $(DEPENDENCY_FLAGS)
 
@@ -400,9 +403,9 @@ userspace/alsa_test/alsa_test.o: userspace/alsa_test/alsa_test.c
 
 # ── Kernel ────────────────────────────────────────────────────────────────────
 
-$(KERNEL): $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY) kernel/linker.ld
+$(KERNEL): $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY) kernel/linker.ld tools/link_kernel.sh
 	@mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -o $@ $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY)
+	bash tools/link_kernel.sh $@ $(LDFLAGS) $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY)
 	@echo "[LD] Kernel linked: $@"
 
 $(LINUX_COMPATIBILITY_LIBRARY): $(LINUX_COMPATIBILITY_OBJECTS)

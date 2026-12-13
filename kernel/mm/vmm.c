@@ -7,6 +7,7 @@
 #include "cpu/tlb.h"
 #include "platform/limine_requests.h"
 #include "../lib/range_tree.h"
+#include "core/panic.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -33,11 +34,10 @@ static uint64_t *table_allocate(void) {
 }
 
 /* Boot and user page tables: running out of memory here is fatal. */
-static uint64_t *table_allocate_or_halt(void) {
+static uint64_t *table_allocate_or_panic(void) {
     uint64_t *table = table_allocate();
     if (table) return table;
-    serial_puts("[VMM] FATAL: OOM allocating page table!\n");
-    for (;;) __asm__ volatile ("hlt");
+    kernel_panic("out of memory for a page table");
 }
 
 // ── Page table index extraction ───────────────────────────────────────────────
@@ -53,7 +53,7 @@ static uint64_t *get_or_create(uint64_t *table, uint64_t idx, uint64_t flags) {
     if (table[idx] & VMM_PRESENT) {
         return phys_to_virt(table[idx] & VMM_ADDRESS_MASK);
     }
-    uint64_t *child = table_allocate_or_halt();
+    uint64_t *child = table_allocate_or_panic();
     table[idx] = virt_to_phys(child) | VMM_PRESENT | flags;
     return child;
 }
@@ -102,7 +102,7 @@ void vmm_unmap_page(pagemap_t *pml4_phys, uint64_t virt) {
 }
 
 pagemap_t *vmm_new_pagemap(void) {
-    uint64_t *pml4 = table_allocate_or_halt();
+    uint64_t *pml4 = table_allocate_or_panic();
 
     // Copy kernel higher-half entries from kernel pagemap
     if (kernel_pagemap) {
@@ -367,7 +367,7 @@ void vmm_init(uint64_t hhdm_offset) {
     uint64_t *limine_pml4 = phys_to_virt(cr3 & VMM_ADDRESS_MASK);
 
     // Kernel PML4: only the higher half (no lower-half identity map); everything except the kernel image is never executed.
-    uint64_t *pml4 = table_allocate_or_halt();
+    uint64_t *pml4 = table_allocate_or_panic();
     for (uint64_t index = VMM_HIGHER_HALF_FIRST_ENTRY; index < VMM_ENTRIES_PER_TABLE; index++) {
         pml4[index] = limine_pml4[index] & ~VMM_USER;
         if (!(pml4[index] & VMM_PRESENT)) continue;

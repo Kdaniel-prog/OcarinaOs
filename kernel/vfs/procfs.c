@@ -97,11 +97,7 @@ static vnode_ops_t drop_percent_ops = { .read = drop_percent_read, .write = drop
 
 static int64_t sysrq_trigger_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
     (void)vnode; (void)offset;
-    if (length && ((const char *)buffer)[0] == 'c') {
-        serial_puts("sysrq: Trigger a crash\n");
-        kernel_panic("sysrq triggered crash");
-    }
-    if (length) serial_puts("sysrq: HELP : crash(c)\n");
+    if (length) sysrq_handle(*(const char *)buffer);
     return (int64_t)length;
 }
 

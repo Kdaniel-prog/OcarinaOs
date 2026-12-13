@@ -78,7 +78,7 @@ void linux_compatibility_serial_write(const char *text) {
 }
 
 void linux_compatibility_panic(const char *reason) {
-    kernel_panic(reason);
+    kernel_panic("%s", reason);
 }
 
 void linux_compatibility_delay_microseconds(unsigned long microseconds) {

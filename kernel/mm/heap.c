@@ -4,6 +4,7 @@
 #include "pmm.h"
 #include "vmm.h"
 #include "platform/serial.h"
+#include "core/panic.h"
 
 #define PAGE_SIZE            4096u
 #define SLAB_MAGIC           0x51AB51ABu
@@ -34,12 +35,12 @@ static uint64_t heap_pages;
 static uint64_t tag_bytes[MEMORY_TAG_COUNT];
 
 static void heap_report_corruption(const char *problem, const void *pointer) {
-    serial_puts(HEAP_DEBUG ? "[HEAP] PANIC: " : "[HEAP] error: ");
+    if (HEAP_DEBUG) kernel_panic("heap: %s at %p", problem, pointer);
+    serial_puts("[HEAP] error: ");
     serial_puts(problem);
     serial_puts(" at 0x");
     serial_put_hex((uint64_t)(uintptr_t)pointer, 16);
     serial_puts("\n");
-    if (HEAP_DEBUG) kernel_panic("kernel heap corrupted");
 }
 
 static void fill(uint8_t *bytes, uint8_t value, uint64_t length) {

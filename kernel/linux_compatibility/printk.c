@@ -53,9 +53,6 @@ void panic(const char *format, ...)
     va_start(arguments, format);
     vscnprintf(line, sizeof(line), format, arguments);
     va_end(arguments);
-    linux_compatibility_serial_write(LOG_PREFIX "PANIC: ");
-    linux_compatibility_serial_write(line);
-    linux_compatibility_serial_write("\n");
     linux_compatibility_panic(line);
 }
 
