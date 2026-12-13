@@ -84,7 +84,9 @@ Slow state changes that raise no interrupt (controller reset, port spin-up, BIOS
 for short register handshakes and for code that runs before the scheduler.
 
 DMA memory comes from `dma_allocate` (`kernel/mm/dma.c`): zeroed, physically contiguous pages reached through the
-HHDM. Descriptor writes are ordered before the doorbell with `dma_memory_barrier`.
+HHDM. Descriptor writes are ordered before the doorbell with `dma_memory_barrier`. Never hand a stack buffer to a
+device or to `virt_to_phys`: kernel stacks live outside the HHDM ([../security.md](../security.md#kernel-stacks-sec-7)).
+`block_read` and `block_write` accept any kernel buffer, stack included, because they copy through the bounce buffer.
 
 ## ATA PIO (`hal/storage/ata.c`)
 Primary legacy IDE channel (ports 0x1F0/0x3F6), master and slave, 28-bit LBA, 512-byte sectors, at most 255

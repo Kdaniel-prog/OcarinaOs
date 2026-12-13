@@ -172,7 +172,9 @@ Layouts follow Microsoft's "exFAT file system specification".
 Layouts follow the Linux-NTFS project's documentation and ntfs-3g's `layout.h`. Meant for Windows game libraries on
 a dual-boot disk.
 
-- Boot sector geometry checks, MFT mapped through its own runlist, update-sequence fixups on every multi-sector
+- Boot sector geometry checks (a sectors-per-cluster byte n above 0x80 means 2^(256 - n) sectors; like Linux ntfs3
+  only 0xF4 to 0xFF, at most 4096 sectors, are accepted, so a crafted byte cannot cause an oversized shift), MFT mapped
+  through its own runlist, update-sequence fixups on every multi-sector
   record, `$ATTRIBUTE_LIST` with extension records, resident and non-resident `$DATA` (runlists, sparse runs, bytes
   past the initialized size read as zeros).
 - Directories: `$INDEX_ROOT` plus `$INDEX_ALLOCATION` B+ trees, searched with `$UpCase` collation (case-insensitive

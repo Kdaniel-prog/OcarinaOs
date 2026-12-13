@@ -1,0 +1,2 @@
+misaligned access at hal/platform/acpi.c
+misaligned access at kernel/net/core/net.c
