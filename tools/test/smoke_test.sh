@@ -440,6 +440,7 @@ fi
 echo "== 6. Linux ABI + filesystems (ext4 + FAT32 IDE disks, busybox, glibc ABI test)"
 if [ "$disks_ready" -eq 1 ]; then
     report_checks "$work_directory/abi.log" "${abi_checks[@]}"
+    grep -a 'OCARINA-ABI-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
     expect_no_crash "$work_directory/abi.log" "no CPU exception (Linux ABI)"
 else
     report FAIL "test disk images (see tools/test/make_linux_disks.sh)"

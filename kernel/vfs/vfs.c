@@ -148,10 +148,11 @@ static int walk(const char *path, int follow_final, dentry_t **out, char *last_n
             target[target_length] = '\0';
             int rest_length = string_length(rest);
             if (target_length + 1 + rest_length >= VFS_PATH_MAX) { result = VFS_ERROR_NAME_TOO_LONG; break; }
-            /* New work string = target + "/" + rest; rest lives inside work, so move it first. */
-            for (int index = rest_length; index >= 0; index--) work[target_length + 1 + index] = rest[index];
-            for (int index = 0; index < target_length; index++) work[index] = target[index];
-            work[target_length] = '/';
+            /* New work string = target + "/" + rest, built in target first because rest lives inside work. */
+            target[target_length] = '/';
+            for (int index = 0; index <= rest_length; index++) target[target_length + 1 + index] = rest[index];
+            for (int index = 0; index <= target_length + rest_length; index++) work[index] = target[index];
+            work[target_length + 1 + rest_length] = '\0';
             if (target[0] == '/') {
                 dentry_retain(root_dentry);
                 dentry_release(current);
