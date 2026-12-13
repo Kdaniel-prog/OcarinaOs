@@ -796,7 +796,7 @@ static const char *check_dot_names(const char *root) {
     struct stat status;
     snprintf(directory, sizeof(directory), "%s/dots", root);
     snprintf(file, sizeof(file), "%s/dots-file", root);
-    if (mkdir(directory, 0755) != 0 || close(open(file, O_CREAT | O_WRONLY, 0644)) != 0) return "setup";
+    if (mkdir(directory, 0755) != 0 || close(open(file, O_CREAT | O_WRONLY, 0644)) != 0) return "setup of dots";
     snprintf(path, sizeof(path), "%s/.", directory);
     const char *failure = fails_with(rmdir(path), EINVAL) && fails_with(unlink(path), EISDIR) ? NULL : "rmdir or unlink of \"d/.\"";
     snprintf(path, sizeof(path), "%s/..", directory);
@@ -815,7 +815,7 @@ static const char *check_rename_rules(const char *root) {
     snprintf(inner, sizeof(inner), "%s/outer/inner", root);
     snprintf(file, sizeof(file), "%s/plain", root);
     if (mkdir(directory, 0755) != 0 || mkdir(inner, 0755) != 0 || close(open(file, O_CREAT | O_WRONLY, 0644)) != 0)
-        return "setup";
+        return "setup of outer/inner and plain";
     const char *failure = fails_with(rename(directory, inner), EINVAL) ? NULL : "rename into its own subtree";
     if (!failure && !fails_with(rename(inner, file), ENOTDIR)) failure = "rename of a directory over a file";
     if (!failure && !fails_with(rename(file, inner), EISDIR)) failure = "rename of a file over a directory";
@@ -828,7 +828,7 @@ static const char *check_rename_rules(const char *root) {
 static const char *check_removed_directory(const char *root) {
     char directory[PATH_MAX], buffer[256];
     snprintf(directory, sizeof(directory), "%s/removed", root);
-    if (mkdir(directory, 0755) != 0) return "setup";
+    if (mkdir(directory, 0755) != 0) return "setup of removed";
     int fd = open(directory, O_RDONLY | O_DIRECTORY);
     struct stat status;
     int removed = fd >= 0 && rmdir(directory) == 0;
