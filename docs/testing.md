@@ -1,7 +1,7 @@
 # Testing
 
 **Run `make test` at the end of every task.** A task is not done until it prints `ALL TESTS PASSED`.
-The script is `tools/test/smoke_test.sh` (helpers in `tools/test/boot_helpers.sh`). The build runs with `make -j`, then every QEMU boot runs in parallel and stops as soon as its last expected line appears, so the suite takes about 50 seconds. It leaves no files behind (it uses `mktemp` + `trap`). Step 6 caches downloaded packages in `~/.cache/ocarina-os`.
+The script is `tools/test/smoke_test.sh` (helpers in `tools/test/boot_helpers.sh`). The build runs with `make -j`, then every QEMU boot runs in parallel and stops as soon as its last expected line appears, so the suite takes about 50 seconds. It leaves no files behind (it uses `mktemp` + `trap`). Step 6 caches downloaded packages in `~/.cache/ocarina-os`. `make test` takes the lock `~/.ocarina-test.lock` (`flock`), so runs from several worktrees queue up one after another instead of overloading the host and timing out.
 
 From Windows:
 ```bash
