@@ -5,6 +5,7 @@ cd "$(dirname "$0")/../.."
 source tools/test/boot_helpers.sh
 
 WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never raise it
+FILESYSTEM_TIMEOUT_SECONDS=900   # step 12 also times a 1 GiB FAT read, 100000 ext4 creates and a 1 GiB ext4 write
 BOOT_TIMEOUT_SECONDS=180 # upper bound only (headroom for a loaded host); a healthy boot stops after its last expected line
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
 STACK_SELF_TEST_TIMEOUT_SECONDS=60   # the guest halts after its self-test, so QEMU always runs until this timeout
@@ -160,6 +161,8 @@ filesystem_checks=(
     "OCARINA-FAT-RENAME-UNLINK-OK|FAT: rename over an existing file, unlink while open"
     "OCARINA-FAT-UNICODE-NAME-OK|FAT: a UTF-8 long name (Café.txt) round-trips as UTF-16"
     "OCARINA-FAT-LARGE-READ-OK|FAT32: reading a 1 GiB file stays linear in time"
+    "OCARINA-EXT4-MANY-FILES-OK|ext4: creating 100000 files in one directory stays fast (htree)"
+    "OCARINA-EXT4-LARGE-WRITE-OK|ext4: a 1 GiB write takes at most a few dozen journal commits"
     "[FAT] vdb1: FAT too small for the cluster count, rejected|FAT: a FAT too small for the volume is rejected"
     "[ext2] vdb3: using the backup superblock, mounted read-only|ext4: bad primary superblock, backup used read-only"
     "OCARINA-CORRUPTED-VOLUMES-OK|corrupted FAT and ext4 volumes: EIO and read-only, no hang"
@@ -241,6 +244,7 @@ check_filesystem_images() {  # check_filesystem_images <directory>
     name="host e2fsck: whole-disk ext4 (sda)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sda.img"
     name="host e2fsck: lazy mkfs.ext4 volume after fill and delete (sdb)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sdb.img"
     name="host e2fsck: ext4 written on a 4Kn disk (nvme1n1)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-4kn.img"
+    name="host e2fsck: ext4 with a 100000-entry htree and a 1 GiB file (vdd)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-vdd.img"
     extract filesystem-nvme.img 2048 32768
     name="host e2fsck: ext4 after journal replay (nvme0n1p1)" passes /usr/sbin/e2fsck -fn "$partition"
     extract filesystem-nvme.img 34816 32768
@@ -369,7 +373,7 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
     for image in sda nvme vda vdb; do cp --sparse=always "$work_directory/filesystem-$image.img" "$work_directory/ubsan-filesystem-$image.img"; done
 fi
 if [ "$filesystem_disks_ready" -eq 1 ]; then
-    boot_until "$work_directory/filesystem.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
+    boot_until "$work_directory/filesystem.log" "$FILESYSTEM_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina.iso -m 512M -nic none \
         -drive file="$work_directory/filesystem-sda.img",if=none,id=filesystem0,format=raw -device ide-hd,drive=filesystem0,bus=ide.0 \
         -drive file="$work_directory/filesystem-sdb.img",if=none,id=filesystem4,format=raw -device ide-hd,drive=filesystem4,bus=ide.1 \
@@ -380,7 +384,8 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -device nvme,serial=ocarina64k,drive=filesystem6,logical_block_size=65536,physical_block_size=65536 \
         -drive file="$work_directory/filesystem-vda.img",if=none,id=filesystem2,format=raw -device virtio-blk-pci,drive=filesystem2 \
         -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 \
-        -drive file="$work_directory/filesystem-vdc.img",if=none,id=filesystem7,format=raw -device virtio-blk-pci,drive=filesystem7 &
+        -drive file="$work_directory/filesystem-vdc.img",if=none,id=filesystem7,format=raw -device virtio-blk-pci,drive=filesystem7 \
+        -drive file="$work_directory/filesystem-vdd.img",if=none,id=filesystem8,format=raw -device virtio-blk-pci,drive=filesystem8 &
 fi
 
 if [ "$stack_self_test_available" -eq 1 ]; then

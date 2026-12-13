@@ -38,6 +38,14 @@
 #define FAT_SAMPLE_BYTES      (128ULL << 20)
 #define LINEAR_FACTOR         4                      /* the last sample may take this many times the first one */
 #define LINEAR_SLACK_MS       1000
+#define MANY_FILES_PATH       "/mnt/vdd/many"
+#define MANY_FILES            100000
+#define MANY_FILES_SAMPLE     10000                  /* creates timed at the start and at the end */
+#define EXT4_LARGE_PATH       "/mnt/vdd/large.bin"
+#define EXT4_LARGE_BYTES      (1ULL << 30)
+#define EXT4_WRITE_CHUNK_BYTES (1024 * 1024)
+#define EXT4_COMMIT_LIMIT     48                     /* "a few dozen" journal commits for the whole 1 GiB */
+#define JOURNAL_INFO_PATH     "/proc/fs/jbd2/vdd-8/info"
 
 static void report(const char *name, int passed, const char *detail) {
     if (passed) printf("OCARINA-%s-OK\n", name);
@@ -386,6 +394,52 @@ static void test_fat_large_read(void) {
     report("FAT-LARGE-READ", passed, "the 1 GiB file was not read back, or its end read much slower than its start");
 }
 
+/* ── ext4 speed: a 100000-entry htree directory and the commits of a 1 GiB write ── */
+
+static void test_ext4_many_files(void) {
+    char path[LINE_MAXIMUM];
+    int passed = mkdir(MANY_FILES_PATH, 0755) == 0;
+    long long sample_start = monotonic_milliseconds(), first_sample_ms = -1;
+    for (int number = 0; number < MANY_FILES && passed; number++) {
+        if (number == MANY_FILES - MANY_FILES_SAMPLE) sample_start = monotonic_milliseconds();
+        snprintf(path, sizeof(path), MANY_FILES_PATH "/file-%06d", number);
+        int descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        passed = descriptor >= 0 && close(descriptor) == 0;
+        if (number + 1 == MANY_FILES_SAMPLE) first_sample_ms = monotonic_milliseconds() - sample_start;
+    }
+    long long last_sample_ms = monotonic_milliseconds() - sample_start;
+    snprintf(path, sizeof(path), MANY_FILES_PATH "/file-%06d", MANY_FILES / 2);
+    passed &= access(path, F_OK) == 0;
+    snprintf(path, sizeof(path), MANY_FILES_PATH "/file-%06d", MANY_FILES);
+    passed &= access(path, F_OK) != 0 && errno == ENOENT;
+    printf("[filesystem-test] ext4 100000 files: first 10000 %lld ms, last 10000 %lld ms\n", first_sample_ms, last_sample_ms);
+    passed &= first_sample_ms >= 0 && last_sample_ms <= first_sample_ms * LINEAR_FACTOR + LINEAR_SLACK_MS;
+    report("EXT4-MANY-FILES", passed, "creating 100000 files in one directory failed or slowed down as it grew");
+}
+
+static long journal_commits(void) {
+    char text[LINE_MAXIMUM] = {0};
+    return read_file(JOURNAL_INFO_PATH, text, sizeof(text) - 1) > 0 ? strtol(text, NULL, 10) : -1;
+}
+
+static void test_ext4_large_write(void) {
+    static unsigned char chunk[EXT4_WRITE_CHUNK_BYTES], tail[EXT4_WRITE_CHUNK_BYTES];
+    long before = journal_commits();
+    int descriptor = open(EXT4_LARGE_PATH, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    unsigned long long total = 0;
+    fill_pattern(chunk, sizeof(chunk), 17);
+    while (descriptor >= 0 && total < EXT4_LARGE_BYTES && write(descriptor, chunk, sizeof(chunk)) == (ssize_t)sizeof(chunk))
+        total += sizeof(chunk);
+    int passed = descriptor >= 0 && total == EXT4_LARGE_BYTES && fsync(descriptor) == 0 &&
+                 pread(descriptor, tail, sizeof(tail), (off_t)(EXT4_LARGE_BYTES - sizeof(tail))) == (ssize_t)sizeof(tail) &&
+                 memcmp(tail, chunk, sizeof(tail)) == 0;
+    if (descriptor >= 0) close(descriptor);
+    long commits = journal_commits() - before;
+    printf("[filesystem-test] ext4 1 GiB write: %llu bytes, %ld journal commits\n", total, commits);
+    passed &= before >= 0 && commits <= EXT4_COMMIT_LIMIT;
+    report("EXT4-LARGE-WRITE", passed, "the 1 GiB file was not written back, or it took more than a few dozen journal commits");
+}
+
 /* Runs one test and logs its duration, so speed regressions show up in the step-12 log. */
 static void timed(const char *name, void (*test)(void)) {
     long long started = monotonic_milliseconds();
@@ -401,6 +455,7 @@ int main(int argument_count, char **arguments) {
         { "ext4 file size", test_ext4_file_size }, { "4Kn", test_4kn }, { "exFAT", test_exfat },
         { "exFAT mapping", test_exfat_read_into_mapping }, { "NTFS", test_ntfs }, { "FAT rename", test_fat_rename },
         { "FAT Unicode name", test_fat_unicode_name }, { "FAT 1 GiB read", test_fat_large_read },
+        { "ext4 100000 files", test_ext4_many_files }, { "ext4 1 GiB write", test_ext4_large_write },
         { "corrupted volumes", test_corrupted_volumes },
     };
     for (size_t index = 0; index < sizeof(tests) / sizeof(tests[0]); index++) timed(tests[index].name, tests[index].test);

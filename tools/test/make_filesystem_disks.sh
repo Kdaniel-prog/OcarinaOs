@@ -145,4 +145,8 @@ truncate -s $((1024 * 1024 * 1024 - 16)) "$work/large.bin"
 printf 'OCARINA-FAT-END\n' >>"$work/large.bin"
 MTOOLS_SKIP_CHECK=1 "$(tool mtools)" -c mcopy -i "$directory/filesystem-vdc.img" "$work/large.bin" ::large.bin
 fallocate --dig-holes "$directory/filesystem-vdc.img"
+
+# vdd: empty ext4 with room for 100000 files in one directory and a 1 GiB file; the guest times both (REV-21).
+truncate -s 1300M "$directory/filesystem-vdd.img"
+/usr/sbin/mkfs.ext4 -q -F -N 120000 "$directory/filesystem-vdd.img"
 rm -rf "$work"

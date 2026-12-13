@@ -5,7 +5,7 @@
 
 #define VFS_PATH_MAX    1024
 #define VFS_NAME_MAX    255
-#define VFS_MOUNT_MAX   16
+#define VFS_MOUNT_MAX   32
 
 /* File type bits, same values as Linux S_IF* */
 #define VFS_TYPE_MASK   0xF000

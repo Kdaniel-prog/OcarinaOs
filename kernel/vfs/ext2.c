@@ -34,6 +34,7 @@
 #define DIRECTORY_DEPTH_LIMIT        4096
 #define TRANSACTION_TARGET_BYTES     (1024 * 1024)  /* a transaction this large commits when its operation ends */
 #define TRANSACTION_HARD_FACTOR      4          /* one operation may grow it to this many times the target */
+#define METADATA_CACHE_BYTES         (2 * 1024 * 1024)  /* committed metadata blocks kept for reads */
 #define COMMIT_INTERVAL_TICKS        500        /* 5 s of 10 ms ticks, the jbd2 default commit interval */
 #define DATA_RUN_MAXIMUM_BLOCKS      64
 #define WRITE_PIECE_BYTES            (128 * 1024)
@@ -74,6 +75,7 @@
 #define ENCODED_MAXIMUM_RECORD       65535
 
 #define COMPATIBLE_HAS_JOURNAL       0x0004
+#define COMPATIBLE_DIR_INDEX         0x0020
 #define COMPATIBLE_SPARSE_SUPER2     0x0200
 #define INCOMPATIBLE_FILETYPE        0x0002
 #define INCOMPATIBLE_RECOVER         0x0004
@@ -115,10 +117,14 @@
 #define SUPERBLOCK_RESERVED_DESCRIPTOR_BLOCKS 0xCE
 #define SUPERBLOCK_JOURNAL_INODE     0xE0
 #define SUPERBLOCK_LAST_ORPHAN       0xE8
+#define SUPERBLOCK_HASH_SEED         0xEC
+#define SUPERBLOCK_DEFAULT_HASH_VERSION 0xFC
 #define SUPERBLOCK_DESCRIPTOR_SIZE   0xFE
 #define SUPERBLOCK_BLOCK_COUNT_HIGH  0x150
 #define SUPERBLOCK_FREE_BLOCKS_HIGH  0x158
 #define SUPERBLOCK_WANT_EXTRA_ISIZE  0x15E
+#define SUPERBLOCK_FLAGS             0x160
+#define SUPERBLOCK_FLAG_UNSIGNED_HASH 0x2
 #define SUPERBLOCK_CHECKSUM_TYPE     0x175
 #define SUPERBLOCK_BACKUP_GROUPS     0x24C
 #define SUPERBLOCK_CHECKSUM_SEED     0x270
@@ -236,6 +242,13 @@
 
 #define NO_PREVIOUS_ENTRY            0xFFFFFFFFu
 
+/* A committed metadata block kept for reads, on an LRU list. */
+typedef struct cached_block {
+    node_hash_link_t     hash_link;      /* key: block number */
+    struct cached_block *older, *newer;
+    uint8_t              data[];
+} cached_block_t;
+
 /* A metadata block of the running transaction; see docs/filesystems.md, "ext4 transactions". */
 typedef struct transaction_block {
     node_hash_link_t          hash_link;          /* key: block number */
@@ -280,6 +293,9 @@ typedef struct ext2_filesystem {
     uint64_t            descriptor_table_block;
     uint32_t            compatible_features;
     uint32_t            incompatible_features;
+    uint32_t            hash_seed[4];           /* s_hash_seed for the htree name hash */
+    uint32_t            default_hash_version;
+    uint32_t            hash_unsigned;          /* HASH_UNSIGNED_OFFSET when names hash as unsigned characters */
     uint32_t            read_only_features;
     uint32_t            descriptor_blocks;      /* s_gdb_count */
     uint32_t            reserved_descriptor_blocks;
@@ -296,6 +312,9 @@ typedef struct ext2_filesystem {
     int                 transaction_freed;      /* the running transaction freed blocks */
     uint8_t            *scratch;                /* one block for short reads that copy out at once */
     uint8_t            *descriptors;            /* the committed group descriptor table */
+    node_hash_t         cache;                  /* cached_block_t by block number */
+    cached_block_t     *cache_newest, *cache_oldest;
+    uint32_t            cache_count;
     node_hash_t         transaction;            /* transaction_block_t by block number */
     transaction_block_t *transaction_blocks;
     transaction_block_t *operation_blocks;
@@ -411,6 +430,82 @@ static int range_valid(const ext2_filesystem_t *filesystem, uint64_t block, uint
     return block_valid(filesystem, block) && count <= filesystem->block_count - block;
 }
 
+/* ── Metadata cache: committed blocks, least recently used dropped first ── */
+
+static void cache_unlink(ext2_filesystem_t *filesystem, cached_block_t *entry) {
+    if (entry->older) entry->older->newer = entry->newer; else filesystem->cache_oldest = entry->newer;
+    if (entry->newer) entry->newer->older = entry->older; else filesystem->cache_newest = entry->older;
+}
+
+static void cache_push_newest(ext2_filesystem_t *filesystem, cached_block_t *entry) {
+    entry->older = filesystem->cache_newest;
+    entry->newer = NULL;
+    if (filesystem->cache_newest) filesystem->cache_newest->newer = entry; else filesystem->cache_oldest = entry;
+    filesystem->cache_newest = entry;
+}
+
+static cached_block_t *cache_find(ext2_filesystem_t *filesystem, uint64_t block) {
+    node_hash_link_t *link = node_hash_find(&filesystem->cache, block);
+    if (!link) return NULL;
+    cached_block_t *entry = (cached_block_t *)((uint8_t *)link - offsetof(cached_block_t, hash_link));
+    cache_unlink(filesystem, entry);
+    cache_push_newest(filesystem, entry);
+    return entry;
+}
+
+/* Remembers the on-disk contents of a block; when the cache is full the oldest entry is reused. */
+static void cache_store(ext2_filesystem_t *filesystem, uint64_t block, const uint8_t *data) {
+    cached_block_t *entry = cache_find(filesystem, block);
+    if (!entry && filesystem->cache_count >= METADATA_CACHE_BYTES / filesystem->block_size) {
+        entry = filesystem->cache_oldest;
+        cache_unlink(filesystem, entry);
+        node_hash_remove(&filesystem->cache, &entry->hash_link);
+        node_hash_insert(&filesystem->cache, &entry->hash_link, block);
+        cache_push_newest(filesystem, entry);
+    } else if (!entry) {
+        if (!(entry = kmalloc(sizeof(cached_block_t) + filesystem->block_size))) return;
+        node_hash_insert(&filesystem->cache, &entry->hash_link, block);
+        cache_push_newest(filesystem, entry);
+        filesystem->cache_count++;
+    }
+    memory_copy(entry->data, data, filesystem->block_size);
+}
+
+static void cache_drop(ext2_filesystem_t *filesystem, cached_block_t *entry) {
+    cache_unlink(filesystem, entry);
+    node_hash_remove(&filesystem->cache, &entry->hash_link);
+    filesystem->cache_count--;
+    kfree(entry);
+}
+
+/* Freed blocks may come back as file data written past the cache, so they leave it. */
+static void cache_drop_range(ext2_filesystem_t *filesystem, uint64_t first, uint64_t count) {
+    if (count > filesystem->cache_count) {
+        for (cached_block_t *entry = filesystem->cache_oldest, *newer; entry; entry = newer) {
+            newer = entry->newer;
+            if (entry->hash_link.key >= first && entry->hash_link.key - first < count) cache_drop(filesystem, entry);
+        }
+        return;
+    }
+    for (uint64_t block = first; block - first < count; block++) {
+        node_hash_link_t *link = node_hash_find(&filesystem->cache, block);
+        if (link) cache_drop(filesystem, (cached_block_t *)((uint8_t *)link - offsetof(cached_block_t, hash_link)));
+    }
+}
+
+static void cache_clear(ext2_filesystem_t *filesystem) {
+    while (filesystem->cache_oldest) cache_drop(filesystem, filesystem->cache_oldest);
+}
+
+/* Reads a block as committed: from the cache, else from the device into the cache. */
+static int committed_read(ext2_filesystem_t *filesystem, uint64_t block, uint8_t *buffer) {
+    cached_block_t *entry = cache_find(filesystem, block);
+    if (entry) { memory_copy(buffer, entry->data, filesystem->block_size); return 0; }
+    if (device_read_blocks(filesystem, block, 1, buffer) < 0) return VFS_ERROR_IO;
+    cache_store(filesystem, block, buffer);
+    return 0;
+}
+
 /* ── Metadata transaction ────────────────────────────────────────────── */
 
 static transaction_block_t *transaction_find(const ext2_filesystem_t *filesystem, uint64_t block) {
@@ -428,7 +523,7 @@ static const uint8_t *transaction_data(const ext2_filesystem_t *filesystem, uint
 static int metadata_read(ext2_filesystem_t *filesystem, uint64_t block, uint8_t *buffer) {
     const uint8_t *data = transaction_data(filesystem, block);
     if (data) { memory_copy(buffer, data, filesystem->block_size); return 0; }
-    return device_read_blocks(filesystem, block, 1, buffer);
+    return committed_read(filesystem, block, buffer);
 }
 
 /* The first change by an operation saves the old contents, so a failure undoes only that operation. */
@@ -468,7 +563,7 @@ static int metadata_pin(ext2_filesystem_t *filesystem, uint64_t block, int fresh
         return filesystem->transaction_count >= filesystem->transaction_limit ? VFS_ERROR_NO_SPACE : VFS_ERROR_NO_MEMORY;
     if (entry->absent) {
         if (fresh) memory_zero(entry->data, filesystem->block_size);
-        else if (device_read_blocks(filesystem, block, 1, entry->data) < 0) return VFS_ERROR_IO;
+        else if (committed_read(filesystem, block, entry->data) < 0) return VFS_ERROR_IO;
         entry->absent = 0;
     } else if (fresh) {
         memory_zero(entry->data, filesystem->block_size);
@@ -588,6 +683,7 @@ static int superblock_write_recover_flag(ext2_filesystem_t *filesystem, int reco
     if (result == 0) {
         superblock_apply_recover(filesystem, block + filesystem->superblock_offset, recovering);
         result = device_write_blocks(filesystem, filesystem->superblock_block, 1, block);
+        if (result == 0) cache_store(filesystem, filesystem->superblock_block, block);
     }
     kfree(block);
     transaction_block_t *entry = transaction_find(filesystem, filesystem->superblock_block);
@@ -1165,6 +1261,7 @@ static int blocks_allocate(ext2_filesystem_t *filesystem, uint64_t goal, uint64_
 static int blocks_free(ext2_filesystem_t *filesystem, uint64_t first, uint64_t count) {
     if (count && !range_valid(filesystem, first, count)) return filesystem_corrupt(filesystem, "freeing blocks outside the volume");
     if (transaction_forget_range(filesystem, first, count) < 0) return VFS_ERROR_NO_MEMORY;
+    cache_drop_range(filesystem, first, count);
     filesystem->transaction_freed = 1;
     while (count) {
         uint32_t group = (uint32_t)((first - filesystem->first_data_block) / filesystem->blocks_per_group);
@@ -1752,6 +1849,127 @@ static int64_t symlink_read(ext2_node_t *node, char *buffer, uint64_t size) {
     return file_read(node, (uint8_t *)buffer, 0, length);
 }
 
+/* ── htree name hashes (Linux fs/ext4/hash.c: legacy, half MD4 and TEA, signed or unsigned characters) ── */
+
+#define HASH_LEGACY                  0
+#define HASH_HALF_MD4                1
+#define HASH_TEA                     2
+#define HASH_UNSIGNED_OFFSET         3          /* versions 3 to 5: the same hashes over unsigned characters */
+#define HASH_VERSIONS                6
+#define HASH_HALF_MD4_CHUNK          32
+#define HASH_TEA_CHUNK               16
+#define HASH_TEA_ROUNDS              16
+#define HASH_TEA_DELTA               0x9E3779B9u
+#define HASH_ROUND2_CONSTANT         0x5A827999u
+#define HASH_ROUND3_CONSTANT         0x6ED9EBA1u
+#define HASH_LEGACY_SEED0            0x12A3FE2Du
+#define HASH_LEGACY_SEED1            0x37ABE8F9u
+#define HASH_LEGACY_MULTIPLIER       7152373
+#define HTREE_END_OF_FILE_HASH       0x7FFFFFFFu
+
+typedef struct hash_input {
+    const uint8_t *name;
+    int32_t        length;                      /* bytes left from name on */
+    int            unsigned_characters;
+} hash_input_t;
+
+static int hash_character(const hash_input_t *input, int32_t index) {
+    return input->unsigned_characters ? input->name[index] : (signed char)input->name[index];
+}
+
+/* Linux str2hashbuf: packs up to count words of the name, padded with its remaining length. */
+static void hash_words(const hash_input_t *input, uint32_t *words, int count) {
+    uint32_t pad = (uint32_t)input->length | ((uint32_t)input->length << 8);
+    pad |= pad << 16;
+    uint32_t value = pad;
+    int32_t length = input->length < count * 4 ? input->length : count * 4;
+    for (int32_t index = 0; index < length; index++) {
+        value = (uint32_t)hash_character(input, index) + (value << 8);
+        if (index % 4 == 3) { *words++ = value; value = pad; count--; }
+    }
+    if (--count >= 0) *words++ = value;
+    while (--count >= 0) *words++ = pad;
+}
+
+static uint32_t rotate_left(uint32_t value, int shift) { return (value << shift) | (value >> (32 - shift)); }
+
+#define HASH_F(x, y, z) ((z) ^ ((x) & ((y) ^ (z))))
+#define HASH_G(x, y, z) (((x) & (y)) + (((x) ^ (y)) & (z)))
+#define HASH_H(x, y, z) ((x) ^ (y) ^ (z))
+#define HASH_ROUND(f, a, b, c, d, x, s) ((a) = rotate_left((a) + f((b), (c), (d)) + (x), (s)))
+
+static void half_md4_transform(uint32_t state[4], const uint32_t in[8]) {
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    HASH_ROUND(HASH_F, a, b, c, d, in[0], 3);  HASH_ROUND(HASH_F, d, a, b, c, in[1], 7);
+    HASH_ROUND(HASH_F, c, d, a, b, in[2], 11); HASH_ROUND(HASH_F, b, c, d, a, in[3], 19);
+    HASH_ROUND(HASH_F, a, b, c, d, in[4], 3);  HASH_ROUND(HASH_F, d, a, b, c, in[5], 7);
+    HASH_ROUND(HASH_F, c, d, a, b, in[6], 11); HASH_ROUND(HASH_F, b, c, d, a, in[7], 19);
+    HASH_ROUND(HASH_G, a, b, c, d, in[1] + HASH_ROUND2_CONSTANT, 3);  HASH_ROUND(HASH_G, d, a, b, c, in[3] + HASH_ROUND2_CONSTANT, 5);
+    HASH_ROUND(HASH_G, c, d, a, b, in[5] + HASH_ROUND2_CONSTANT, 9);  HASH_ROUND(HASH_G, b, c, d, a, in[7] + HASH_ROUND2_CONSTANT, 13);
+    HASH_ROUND(HASH_G, a, b, c, d, in[0] + HASH_ROUND2_CONSTANT, 3);  HASH_ROUND(HASH_G, d, a, b, c, in[2] + HASH_ROUND2_CONSTANT, 5);
+    HASH_ROUND(HASH_G, c, d, a, b, in[4] + HASH_ROUND2_CONSTANT, 9);  HASH_ROUND(HASH_G, b, c, d, a, in[6] + HASH_ROUND2_CONSTANT, 13);
+    HASH_ROUND(HASH_H, a, b, c, d, in[3] + HASH_ROUND3_CONSTANT, 3);  HASH_ROUND(HASH_H, d, a, b, c, in[7] + HASH_ROUND3_CONSTANT, 9);
+    HASH_ROUND(HASH_H, c, d, a, b, in[2] + HASH_ROUND3_CONSTANT, 11); HASH_ROUND(HASH_H, b, c, d, a, in[6] + HASH_ROUND3_CONSTANT, 15);
+    HASH_ROUND(HASH_H, a, b, c, d, in[1] + HASH_ROUND3_CONSTANT, 3);  HASH_ROUND(HASH_H, d, a, b, c, in[5] + HASH_ROUND3_CONSTANT, 9);
+    HASH_ROUND(HASH_H, c, d, a, b, in[0] + HASH_ROUND3_CONSTANT, 11); HASH_ROUND(HASH_H, b, c, d, a, in[4] + HASH_ROUND3_CONSTANT, 15);
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+}
+
+static void tea_transform(uint32_t state[4], const uint32_t in[4]) {
+    uint32_t sum = 0, b0 = state[0], b1 = state[1];
+    for (int round = 0; round < HASH_TEA_ROUNDS; round++) {
+        sum += HASH_TEA_DELTA;
+        b0 += ((b1 << 4) + in[0]) ^ (b1 + sum) ^ ((b1 >> 5) + in[1]);
+        b1 += ((b0 << 4) + in[2]) ^ (b0 + sum) ^ ((b0 >> 5) + in[3]);
+    }
+    state[0] += b0;
+    state[1] += b1;
+}
+
+static uint32_t hash_legacy(const hash_input_t *input) {
+    uint32_t hash0 = HASH_LEGACY_SEED0, hash1 = HASH_LEGACY_SEED1;
+    for (int32_t index = 0; index < input->length; index++) {
+        uint32_t hash = hash1 + (hash0 ^ (uint32_t)(hash_character(input, index) * HASH_LEGACY_MULTIPLIER));
+        if (hash & 0x80000000u) hash -= 0x7FFFFFFFu;
+        hash1 = hash0;
+        hash0 = hash;
+    }
+    return hash0 << 1;
+}
+
+/* The major hash of a name for an htree of the given version (ext4fs_dirhash). */
+static uint32_t htree_hash(const ext2_filesystem_t *filesystem, uint32_t version, const char *name, uint32_t length) {
+    static const uint32_t default_seed[4] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u };
+    uint32_t state[4], words[HASH_HALF_MD4_CHUNK / 4], hash;
+    int seeded = filesystem->hash_seed[0] | filesystem->hash_seed[1] | filesystem->hash_seed[2] | filesystem->hash_seed[3];
+    memory_copy(state, seeded ? filesystem->hash_seed : default_seed, sizeof(state));
+    hash_input_t input = { (const uint8_t *)name, (int32_t)length, version >= HASH_UNSIGNED_OFFSET };
+    switch (version % HASH_UNSIGNED_OFFSET) {
+    case HASH_LEGACY:
+        hash = hash_legacy(&input);
+        break;
+    case HASH_HALF_MD4:
+        for (; input.length > 0; input.name += HASH_HALF_MD4_CHUNK, input.length -= HASH_HALF_MD4_CHUNK) {
+            hash_words(&input, words, HASH_HALF_MD4_CHUNK / 4);
+            half_md4_transform(state, words);
+        }
+        hash = state[1];
+        break;
+    default:
+        for (; input.length > 0; input.name += HASH_TEA_CHUNK, input.length -= HASH_TEA_CHUNK) {
+            hash_words(&input, words, HASH_TEA_CHUNK / 4);
+            tea_transform(state, words);
+        }
+        hash = state[0];
+        break;
+    }
+    hash &= ~1u;
+    return hash == HTREE_END_OF_FILE_HASH << 1 ? (HTREE_END_OF_FILE_HASH - 1) << 1 : hash;
+}
+
 /* ── Directories ─────────────────────────────────────────────────────── */
 
 static uint32_t record_length(const ext2_filesystem_t *filesystem, const uint8_t *entry) {
@@ -1794,11 +2012,85 @@ static void directory_tail_initialize(const ext2_filesystem_t *filesystem, uint8
     tail[DIRECTORY_ENTRY_FILE_TYPE] = DIRECTORY_TAIL_FILE_TYPE;
 }
 
+/* ── htree directory index (Linux fs/ext4/namei.c dx_*); see docs/filesystems.md, "ext4 directories" ── */
+
+#define HTREE_ROOT_INFO              24         /* dx_root_info after the "." and ".." entries */
+#define HTREE_INFO_HASH_VERSION      28
+#define HTREE_INFO_LENGTH            29
+#define HTREE_INFO_LEVELS            30
+#define HTREE_INFO_BYTES             8
+#define HTREE_ROOT_ENTRIES           32
+#define HTREE_NODE_ENTRIES           8
+#define HTREE_ENTRY_SIZE             8
+#define HTREE_TAIL_SIZE              8
+#define HTREE_LEVELS_MAXIMUM         3          /* with largedir; two levels without */
+#define HTREE_BLOCK_MASK             0x0FFFFFFFu
+#define HTREE_UNUSABLE               2          /* an index this driver cannot follow: use the entries linearly */
+#define HTREE_RESTRUCTURE_LIMIT      (2 * HTREE_LEVELS_MAXIMUM)
+
+typedef struct htree_frame {
+    uint8_t *block;           /* copy of the index block */
+    uint64_t physical;
+    uint32_t entries;         /* offset of the count/limit header, which is entry 0 */
+    uint32_t position;        /* the entry followed down */
+} htree_frame_t;
+
+typedef struct htree_path {
+    htree_frame_t frames[HTREE_LEVELS_MAXIMUM];
+    uint32_t      levels;
+    uint32_t      hash;
+    uint32_t      version;
+    uint64_t      leaf;       /* logical block the deepest entry points at */
+} htree_path_t;
+
+typedef struct new_entry {
+    const char *name;
+    uint32_t    name_length;
+    uint32_t    inode_number;
+    uint16_t    type;
+} new_entry_t;
+
+static uint32_t htree_limit(const ext2_filesystem_t *filesystem, uint32_t entries) {
+    return (filesystem->block_size - entries - (filesystem->metadata_checksums ? HTREE_TAIL_SIZE : 0)) / HTREE_ENTRY_SIZE;
+}
+
+static uint32_t frame_count(const htree_frame_t *frame) { return little_endian_read16(frame->block, frame->entries + 2); }
+static uint32_t frame_limit(const htree_frame_t *frame) { return little_endian_read16(frame->block, frame->entries); }
+static uint32_t entry_hash(const uint8_t *block, uint32_t entries, uint32_t index) {
+    return index ? little_endian_read32(block, entries + index * HTREE_ENTRY_SIZE) : 0;
+}
+static uint32_t entry_child(const uint8_t *block, uint32_t entries, uint32_t index) {
+    return little_endian_read32(block, entries + index * HTREE_ENTRY_SIZE + 4) & HTREE_BLOCK_MASK;
+}
+
+/* Offset of the count/limit header of an htree index block, 0 for an entry block (Linux get_dx_countlimit). */
+static uint32_t htree_count_offset(const ext2_filesystem_t *filesystem, const uint8_t *block) {
+    uint32_t length = record_length(filesystem, block);
+    if (length == filesystem->block_size && block[DIRECTORY_ENTRY_NAME_LENGTH] == 0) return HTREE_NODE_ENTRIES;
+    if (length != DIRECTORY_ENTRY_MINIMUM || record_length(filesystem, block + DIRECTORY_ENTRY_MINIMUM) != filesystem->block_size - DIRECTORY_ENTRY_MINIMUM)
+        return 0;
+    return !little_endian_read32(block, HTREE_ROOT_INFO) && block[HTREE_INFO_LENGTH] == HTREE_INFO_BYTES ? HTREE_ROOT_ENTRIES : 0;
+}
+
+/* Linux ext4_dx_csum: the header and used entries, then the tail's reserved word and a zero checksum. */
+static void htree_checksum_update(const ext2_node_t *directory, uint8_t *block, uint32_t entries) {
+    uint32_t limit = little_endian_read16(block, entries), count = little_endian_read16(block, entries + 2);
+    uint32_t tail = entries + limit * HTREE_ENTRY_SIZE;
+    if (count > limit || tail + HTREE_TAIL_SIZE > directory->filesystem->block_size) return;
+    uint32_t checksum = crc32c_update(directory->checksum_seed, block, entries + count * HTREE_ENTRY_SIZE);
+    checksum = crc32c_update(checksum, block + tail, 4);
+    checksum = crc32c_update(checksum, zero_padding, 4);
+    little_endian_write32(block, tail + 4, checksum);
+}
+
+
+/* Seals a directory block: an htree index block gets the dx checksum, an entry block the one in its tail. */
 static void directory_block_checksum_update(const ext2_node_t *directory, uint8_t *block) {
     const ext2_filesystem_t *filesystem = directory->filesystem;
-    uint32_t tail = filesystem->block_size - DIRECTORY_TAIL_SIZE;
-    if (!filesystem->metadata_checksums || !entry_is_tail(block + tail)) return;
-    little_endian_write32(block, tail + DIRECTORY_TAIL_CHECKSUM, crc32c_update(directory->checksum_seed, block, tail));
+    uint32_t tail = filesystem->block_size - DIRECTORY_TAIL_SIZE, entries = htree_count_offset(filesystem, block);
+    if (!filesystem->metadata_checksums) return;
+    if (entries) htree_checksum_update(directory, block, entries);
+    else if (entry_is_tail(block + tail)) little_endian_write32(block, tail + DIRECTORY_TAIL_CHECKSUM, crc32c_update(directory->checksum_seed, block, tail));
 }
 
 static uint8_t entry_file_type(const ext2_filesystem_t *filesystem, uint16_t type) {
@@ -1834,28 +2126,139 @@ static int directory_block_load(ext2_node_t *directory, uint64_t logical, uint8_
     return metadata_read(directory->filesystem, mapping.physical, buffer);
 }
 
-static int directory_find(ext2_node_t *directory, const char *name, directory_position_t *position) {
+static void htree_path_release(htree_path_t *path) {
+    for (uint32_t level = 0; level < HTREE_LEVELS_MAXIMUM; level++) {
+        kfree(path->frames[level].block);
+        path->frames[level].block = NULL;
+    }
+}
+
+static int htree_frame_load(ext2_node_t *directory, htree_frame_t *frame, uint64_t logical) {
+    if (logical >= directory_block_count(directory)) return HTREE_UNUSABLE;
+    if (!frame->block && !(frame->block = kmalloc(directory->filesystem->block_size))) return VFS_ERROR_NO_MEMORY;
+    return directory_block_load(directory, logical, frame->block, &frame->physical);
+}
+
+/* Index of the last entry whose hash is at most hash (entry 0 covers everything below entry 1). */
+static uint32_t htree_frame_search(const htree_frame_t *frame, uint32_t hash) {
+    uint32_t low = 1, high = frame_count(frame);
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2;
+        if (entry_hash(frame->block, frame->entries, middle) <= hash) low = middle + 1;
+        else high = middle;
+    }
+    return low - 1;
+}
+
+static int htree_frame_valid(const ext2_filesystem_t *filesystem, const htree_frame_t *frame) {
+    uint32_t count = frame_count(frame);
+    return frame_limit(frame) == htree_limit(filesystem, frame->entries) && count && count <= frame_limit(frame);
+}
+
+/* Reads the root, picks the hash version and follows the index down to the leaf for hash (Linux dx_probe). */
+static int htree_probe(ext2_node_t *directory, const char *name, uint32_t name_length, htree_path_t *path) {
     ext2_filesystem_t *filesystem = directory->filesystem;
-    uint32_t name_length = (uint32_t)string_length(name);
-    uint8_t *block = kmalloc(filesystem->block_size);
-    if (!block) return VFS_ERROR_NO_MEMORY;
-    int result = VFS_ERROR_NOT_FOUND;
-    for (uint64_t logical = 0; logical < directory_block_count(directory) && result == VFS_ERROR_NOT_FOUND; logical++) {
-        uint64_t physical;
-        int loaded = directory_block_load(directory, logical, block, &physical);
-        if (loaded < 0) { result = loaded; break; }
-        uint32_t previous = NO_PREVIOUS_ENTRY;
-        for (uint32_t offset = 0; offset < filesystem->block_size; offset += record_length(filesystem, block + offset)) {
-            if (!entry_valid(filesystem, block, offset)) { result = filesystem_corrupt(filesystem, "bad directory entry"); break; }
-            uint8_t *entry = block + offset;
-            if (little_endian_read32(entry, 0) && entry[DIRECTORY_ENTRY_NAME_LENGTH] == name_length &&
-                memory_equal(entry + DIRECTORY_ENTRY_HEADER, name, name_length)) {
-                *position = (directory_position_t){ physical, offset, previous, little_endian_read32(entry, 0) };
-                result = 0;
-                break;
-            }
-            previous = offset;
+    htree_frame_t *root = &path->frames[0];
+    int result = htree_frame_load(directory, root, 0);
+    if (result != 0) return result;
+    root->entries = HTREE_ROOT_ENTRIES;
+    uint32_t version = root->block[HTREE_INFO_HASH_VERSION], maximum = (filesystem->incompatible_features & INCOMPATIBLE_LARGEDIR) ? 3 : 2;
+    if (version <= HASH_TEA) version += filesystem->hash_unsigned;
+    path->levels = (uint32_t)root->block[HTREE_INFO_LEVELS] + 1;
+    if (htree_count_offset(filesystem, root->block) != HTREE_ROOT_ENTRIES || version >= HASH_VERSIONS || path->levels > maximum ||
+        !htree_frame_valid(filesystem, root)) return HTREE_UNUSABLE;
+    path->version = version;
+    path->hash = htree_hash(filesystem, version, name, name_length);
+    for (uint32_t level = 0;; level++) {
+        htree_frame_t *frame = &path->frames[level];
+        frame->position = htree_frame_search(frame, path->hash);
+        uint32_t child = entry_child(frame->block, frame->entries, frame->position);
+        if (level + 1 == path->levels) {
+            path->leaf = child;
+            return child && child < directory_block_count(directory) ? 0 : HTREE_UNUSABLE;
         }
+        htree_frame_t *next = &path->frames[level + 1];
+        if ((result = htree_frame_load(directory, next, child)) != 0) return result;
+        next->entries = HTREE_NODE_ENTRIES;
+        if (htree_count_offset(filesystem, next->block) != HTREE_NODE_ENTRIES || !htree_frame_valid(filesystem, next)) return HTREE_UNUSABLE;
+    }
+}
+
+/* Steps to the next leaf when it continues the same hash (a collision split across leaves); 0 when it does not. */
+static int htree_next_leaf(ext2_node_t *directory, htree_path_t *path) {
+    int32_t level = (int32_t)path->levels - 1;
+    while (level >= 0 && path->frames[level].position + 1 >= frame_count(&path->frames[level])) level--;
+    if (level < 0) return 0;
+    htree_frame_t *frame = &path->frames[level];
+    frame->position++;
+    if ((entry_hash(frame->block, frame->entries, frame->position) & ~1u) != path->hash) return 0;
+    for (; (uint32_t)level + 1 < path->levels; level++) {
+        htree_frame_t *next = &path->frames[level + 1];
+        int result = htree_frame_load(directory, next, entry_child(path->frames[level].block, path->frames[level].entries,
+                                                                    path->frames[level].position));
+        if (result != 0) return result < 0 ? result : 0;
+        if (!htree_frame_valid(directory->filesystem, next)) return 0;
+        next->position = 0;
+    }
+    frame = &path->frames[path->levels - 1];
+    path->leaf = entry_child(frame->block, frame->entries, frame->position);
+    return path->leaf < directory_block_count(directory);
+}
+
+/* Pins an index block of the path for a change; htree_frame_store seals it and refreshes the path's copy. */
+static int htree_frame_modify(ext2_node_t *directory, const htree_frame_t *frame, uint8_t **data) {
+    return metadata_modify(directory->filesystem, frame->physical, data);
+}
+
+static void htree_frame_store(ext2_node_t *directory, htree_frame_t *frame, uint8_t *data) {
+    directory_block_checksum_update(directory, data);
+    memory_copy(frame->block, data, directory->filesystem->block_size);
+}
+
+/* Searches one entry block for name: 0 with its position, VFS_ERROR_NOT_FOUND, or an error. */
+static int directory_block_search(ext2_filesystem_t *filesystem, const uint8_t *block, const char *name, directory_position_t *position) {
+    uint32_t name_length = (uint32_t)string_length(name), previous = NO_PREVIOUS_ENTRY;
+    for (uint32_t offset = 0; offset < filesystem->block_size; offset += record_length(filesystem, block + offset)) {
+        if (!entry_valid(filesystem, block, offset)) return filesystem_corrupt(filesystem, "bad directory entry");
+        const uint8_t *entry = block + offset;
+        if (little_endian_read32(entry, 0) && entry[DIRECTORY_ENTRY_NAME_LENGTH] == name_length &&
+            memory_equal(entry + DIRECTORY_ENTRY_HEADER, name, name_length)) {
+            position->offset = offset;
+            position->previous_offset = previous;
+            position->inode_number = little_endian_read32(entry, 0);
+            return 0;
+        }
+        previous = offset;
+    }
+    return VFS_ERROR_NOT_FOUND;
+}
+
+/* Reads only the leaves the name's hash points at (Linux ext4_dx_find_entry); HTREE_UNUSABLE when the index is not usable. */
+static int htree_find(ext2_node_t *directory, const char *name, uint8_t *block, directory_position_t *position) {
+    htree_path_t path = {0};
+    int result = htree_probe(directory, name, (uint32_t)string_length(name), &path);
+    while (result == 0) {
+        if ((result = directory_block_load(directory, path.leaf, block, &position->physical)) < 0) break;
+        if ((result = directory_block_search(directory->filesystem, block, name, position)) != VFS_ERROR_NOT_FOUND) break;
+        int next = htree_next_leaf(directory, &path);
+        result = next < 0 ? next : next ? 0 : VFS_ERROR_NOT_FOUND;
+    }
+    htree_path_release(&path);
+    return result;
+}
+
+/* "." and ".." are always in the first block, as on Linux; other names go through the htree when there is one. */
+static int directory_find(ext2_node_t *directory, const char *name, directory_position_t *position) {
+    uint8_t *block = kmalloc(directory->filesystem->block_size);
+    if (!block) return VFS_ERROR_NO_MEMORY;
+    int dot = is_dot_name(name), result = HTREE_UNUSABLE;
+    if ((directory->flags & INODE_FLAG_INDEX) && !dot) result = htree_find(directory, name, block, position);
+    if (result == HTREE_UNUSABLE) {
+        uint64_t blocks = dot && directory_block_count(directory) ? 1 : directory_block_count(directory);
+        result = VFS_ERROR_NOT_FOUND;
+        for (uint64_t logical = 0; logical < blocks && result == VFS_ERROR_NOT_FOUND; logical++)
+            if ((result = directory_block_load(directory, logical, block, &position->physical)) == 0)
+                result = directory_block_search(directory->filesystem, block, name, position);
     }
     kfree(block);
     return result;
@@ -1947,54 +2350,336 @@ static int directory_grow(ext2_node_t *directory, uint64_t goal, uint64_t *physi
     return 0;
 }
 
-static int directory_add(ext2_node_t *directory, const char *name, uint32_t inode_number, uint16_t type) {
+typedef struct htree_entry {
+    uint32_t hash;
+    uint32_t child;
+} htree_entry_t;
+
+static void htree_entry_insert(uint8_t *block, uint32_t entries, uint32_t after, htree_entry_t entry) {
+    uint32_t count = little_endian_read16(block, entries + 2), at = entries + (after + 1) * HTREE_ENTRY_SIZE;
+    memory_move(block + at + HTREE_ENTRY_SIZE, block + at, (uint64_t)(count - after - 1) * HTREE_ENTRY_SIZE);
+    little_endian_write32(block, at, entry.hash);
+    little_endian_write32(block, at + 4, entry.child);
+    little_endian_write16(block, entries + 2, count + 1);
+}
+
+/* Appends an index block holding count entries copied from source (entry 0 first). */
+static int htree_node_append(ext2_node_t *directory, const uint8_t *source, uint32_t count, uint64_t *logical) {
     ext2_filesystem_t *filesystem = directory->filesystem;
-    uint32_t name_length = (uint32_t)string_length(name), needed = entry_size(name_length), block_size = filesystem->block_size;
-    if (!(directory->flags & INODE_FLAG_EXTENTS)) return VFS_ERROR_READ_ONLY;
-    int result = (directory->flags & INODE_FLAG_INDEX) ? directory_convert_linear(directory) : 0;
-    uint8_t *block = result == 0 ? kmalloc(block_size) : NULL;
+    uint64_t physical;
+    uint8_t *node = NULL;
+    *logical = directory_block_count(directory);
+    int result = directory_grow(directory, 0, &physical);
+    if (result == 0) result = metadata_modify(filesystem, physical, &node);
     if (result < 0) return result;
-    if (!block) return VFS_ERROR_NO_MEMORY;
-    uint64_t physical = 0;
-    uint32_t found_offset = 0, used = 0;
-    int found = 0;
-    for (uint64_t logical = 0; logical < directory_block_count(directory) && !found && result == 0; logical++) {
-        if ((result = directory_block_load(directory, logical, block, &physical)) < 0) break;
-        for (uint32_t offset = 0; offset < block_size; offset += record_length(filesystem, block + offset)) {
-            if (!entry_valid(filesystem, block, offset)) { result = filesystem_corrupt(filesystem, "bad directory entry"); break; }
-            uint8_t *entry = block + offset;
-            if (entry_is_tail(entry)) break;
-            uint32_t entry_used = little_endian_read32(entry, 0) ? entry_size(entry[DIRECTORY_ENTRY_NAME_LENGTH]) : 0;
-            if (record_length(filesystem, entry) - entry_used >= needed) {
-                found = 1;
-                found_offset = offset;
-                used = entry_used;
-                break;
-            }
-        }
-    }
-    kfree(block);
-    if (result < 0) return result;
-    if (!found) {
-        if ((result = directory_grow(directory, physical ? physical + 1 : 0, &physical)) < 0) return result;
-        found_offset = 0;
-        used = 0;
-    }
+    memory_zero(node, filesystem->block_size);
+    record_length_set(node, filesystem->block_size);
+    memory_copy(node + HTREE_NODE_ENTRIES, source, (uint64_t)count * HTREE_ENTRY_SIZE);
+    little_endian_write16(node, HTREE_NODE_ENTRIES, htree_limit(filesystem, HTREE_NODE_ENTRIES));
+    little_endian_write16(node, HTREE_NODE_ENTRIES + 2, count);
+    directory_block_checksum_update(directory, node);
+    return 0;
+}
+
+/* A full root moves its entries into a new index block below it. */
+static int htree_add_level(ext2_node_t *directory, htree_path_t *path) {
+    ext2_filesystem_t *filesystem = directory->filesystem;
+    htree_frame_t *root = &path->frames[0];
+    if (path->levels == ((filesystem->incompatible_features & INCOMPATIBLE_LARGEDIR) ? HTREE_LEVELS_MAXIMUM : HTREE_LEVELS_MAXIMUM - 1))
+        return VFS_ERROR_NO_SPACE;
     uint8_t *data = NULL;
-    if ((result = metadata_modify(filesystem, physical, &data)) < 0) return result;
-    uint8_t *entry = data + found_offset;
-    uint32_t length = record_length(filesystem, entry);
+    uint64_t logical;
+    int result = htree_node_append(directory, root->block + root->entries, frame_count(root), &logical);
+    if (result == 0) result = htree_frame_modify(directory, root, &data);
+    if (result < 0) return result;
+    little_endian_write16(data, root->entries + 2, 1);
+    little_endian_write32(data, root->entries + 4, (uint32_t)logical);
+    data[HTREE_INFO_LEVELS]++;
+    htree_frame_store(directory, root, data);
+    return 0;
+}
+
+/* A full index block below the root gives its upper half to a new block, entered in the parent. */
+static int htree_split_index(ext2_node_t *directory, htree_path_t *path, uint32_t level) {
+    htree_frame_t *frame = &path->frames[level], *parent = &path->frames[level - 1];
+    uint32_t count = frame_count(frame), half = count / 2, hash = entry_hash(frame->block, frame->entries, half);
+    uint8_t *data = NULL, *parent_data = NULL;
+    uint64_t logical;
+    int result = htree_node_append(directory, frame->block + frame->entries + half * HTREE_ENTRY_SIZE, count - half, &logical);
+    if (result == 0) result = htree_frame_modify(directory, frame, &data);
+    if (result == 0) result = htree_frame_modify(directory, parent, &parent_data);
+    if (result < 0) return result;
+    little_endian_write16(data, frame->entries + 2, half);
+    htree_frame_store(directory, frame, data);
+    htree_entry_insert(parent_data, parent->entries, parent->position, (htree_entry_t){ hash, (uint32_t)logical });
+    htree_frame_store(directory, parent, parent_data);
+    return 0;
+}
+
+/* Makes room for one more entry in the deepest index block, then probes again (Linux ext4_dx_add_entry). */
+static int htree_make_room(ext2_node_t *directory, const new_entry_t *entry, htree_path_t *path) {
+    for (int attempt = 0; attempt < HTREE_RESTRUCTURE_LIMIT; attempt++) {
+        int result = htree_probe(directory, entry->name, entry->name_length, path);
+        if (result != 0) return result;
+        uint32_t level = path->levels - 1;
+        if (frame_count(&path->frames[level]) < frame_limit(&path->frames[level])) return 0;
+        while (level > 0 && frame_count(&path->frames[level - 1]) == frame_limit(&path->frames[level - 1])) level--;
+        result = level ? htree_split_index(directory, path, level) : htree_add_level(directory, path);
+        if (result < 0) return result;
+    }
+    return filesystem_corrupt(directory->filesystem, "htree index does not settle");
+}
+
+typedef struct htree_map {
+    uint32_t hash;
+    uint16_t offset;
+    uint16_t size;
+} htree_map_t;
+
+static void htree_map_sift(htree_map_t *map, uint32_t root, uint32_t count) {
+    for (uint32_t child = 2 * root + 1; child < count; root = child, child = 2 * root + 1) {
+        if (child + 1 < count && map[child + 1].hash > map[child].hash) child++;
+        if (map[root].hash >= map[child].hash) return;
+        htree_map_t swap = map[root];
+        map[root] = map[child];
+        map[child] = swap;
+    }
+}
+
+/* Heap sort by hash: O(n log n) with no extra memory. */
+static void htree_map_sort(htree_map_t *map, uint32_t count) {
+    for (uint32_t index = count / 2; index-- > 0;) htree_map_sift(map, index, count);
+    for (uint32_t end = count; end-- > 1;) {
+        htree_map_t swap = map[0];
+        map[0] = map[end];
+        map[end] = swap;
+        htree_map_sift(map, 0, end);
+    }
+}
+
+/* The live entries of an entry block; NULL on corruption or no memory (count is 0 then). */
+static htree_map_t *htree_map_build(ext2_node_t *directory, const uint8_t *block, uint32_t version, uint32_t *count) {
+    ext2_filesystem_t *filesystem = directory->filesystem;
+    htree_map_t *map = kmalloc((filesystem->block_size / DIRECTORY_ENTRY_MINIMUM) * sizeof(htree_map_t));
+    *count = 0;
+    for (uint32_t offset = 0; map && offset < filesystem->block_size; offset += record_length(filesystem, block + offset)) {
+        if (!entry_valid(filesystem, block, offset)) {
+            filesystem_corrupt(filesystem, "bad directory entry");
+            kfree(map);
+            *count = 0;
+            return NULL;
+        }
+        const uint8_t *record = block + offset;
+        if (!little_endian_read32(record, 0)) continue;
+        uint32_t name_length = record[DIRECTORY_ENTRY_NAME_LENGTH];
+        map[(*count)++] = (htree_map_t){ htree_hash(filesystem, version, (const char *)record + DIRECTORY_ENTRY_HEADER, name_length),
+                                         (uint16_t)offset, (uint16_t)entry_size(name_length) };
+    }
+    return map;
+}
+
+typedef struct htree_entries {
+    const uint8_t     *source;   /* the entry block before the change */
+    const htree_map_t *map;
+    uint32_t           first;
+    uint32_t           end;
+} htree_entries_t;
+
+/* Packs the mapped entries into an entry block; the last record reaches the checksum tail. */
+static void htree_leaf_fill(const ext2_node_t *directory, uint8_t *block, const htree_entries_t *entries) {
+    const ext2_filesystem_t *filesystem = directory->filesystem;
+    uint32_t end = filesystem->block_size - directory_tail_size(filesystem), offset = 0, last = 0;
+    memory_zero(block, filesystem->block_size);
+    for (uint32_t index = entries->first; index < entries->end; index++) {
+        const htree_map_t *entry = &entries->map[index];
+        memory_copy(block + offset, entries->source + entry->offset, entry->size);
+        record_length_set(block + offset, entry->size);
+        last = offset;
+        offset += entry->size;
+    }
+    record_length_set(block + last, end - last);
+    directory_tail_initialize(filesystem, block);
+    directory_block_checksum_update(directory, block);
+}
+
+typedef struct htree_leaf {
+    uint8_t *copy;            /* the full leaf before the split */
+    uint64_t physical;        /* after the split: the half the new name belongs in */
+} htree_leaf_t;
+
+/* Splits a full leaf by hash at half its size into a new leaf entered in the deepest index block (Linux do_split). */
+static int htree_split_leaf(ext2_node_t *directory, htree_path_t *path, htree_leaf_t *leaf) {
+    ext2_filesystem_t *filesystem = directory->filesystem;
+    uint32_t count, moved = 0;
+    htree_map_t *map = htree_map_build(directory, leaf->copy, path->version, &count);
+    if (!map) return filesystem->corrupt ? VFS_ERROR_IO : VFS_ERROR_NO_MEMORY;
+    if (count < 2) { kfree(map); return VFS_ERROR_NO_SPACE; }
+    htree_map_sort(map, count);
+    uint32_t split = count;
+    while (split > 1 && moved + map[split - 1].size <= filesystem->block_size / 2) moved += map[--split].size;
+    if (split == count) split = count - 1;
+    uint32_t hash = map[split].hash | (map[split].hash == map[split - 1].hash);
+    htree_frame_t *frame = &path->frames[path->levels - 1];
+    uint64_t logical = directory_block_count(directory), physical;
+    uint8_t *low = NULL, *high = NULL, *index = NULL;
+    int result = directory_grow(directory, leaf->physical + 1, &physical);
+    if (result == 0) result = metadata_modify(filesystem, leaf->physical, &low);
+    if (result == 0) result = metadata_modify(filesystem, physical, &high);
+    if (result == 0) result = htree_frame_modify(directory, frame, &index);
+    if (result == 0) {
+        htree_leaf_fill(directory, low, &(htree_entries_t){ leaf->copy, map, 0, split });
+        htree_leaf_fill(directory, high, &(htree_entries_t){ leaf->copy, map, split, count });
+        htree_entry_insert(index, frame->entries, frame->position, (htree_entry_t){ hash, (uint32_t)logical });
+        htree_frame_store(directory, frame, index);
+        if (path->hash >= (hash & ~1u)) leaf->physical = physical;
+    }
+    kfree(map);
+    return result;
+}
+
+/* Finds a record with room for needed more bytes: 1 with its offset, 0 when the block is full. */
+static int directory_block_room(ext2_filesystem_t *filesystem, const uint8_t *block, uint32_t needed, uint32_t *found) {
+    for (uint32_t offset = 0; offset < filesystem->block_size; offset += record_length(filesystem, block + offset)) {
+        if (!entry_valid(filesystem, block, offset)) return filesystem_corrupt(filesystem, "bad directory entry");
+        const uint8_t *entry = block + offset;
+        if (entry_is_tail(entry)) break;
+        uint32_t used = little_endian_read32(entry, 0) ? entry_size(entry[DIRECTORY_ENTRY_NAME_LENGTH]) : 0;
+        if (record_length(filesystem, entry) - used >= needed) { *found = offset; return 1; }
+    }
+    return 0;
+}
+
+/* Writes the entry into the free part of the record at offset. */
+static int directory_entry_write(ext2_node_t *directory, uint64_t physical, uint32_t offset, const new_entry_t *entry) {
+    ext2_filesystem_t *filesystem = directory->filesystem;
+    uint8_t *data = NULL;
+    int result = metadata_modify(filesystem, physical, &data);
+    if (result < 0) return result;
+    uint8_t *record = data + offset;
+    uint32_t length = record_length(filesystem, record);
+    uint32_t used = little_endian_read32(record, 0) ? entry_size(record[DIRECTORY_ENTRY_NAME_LENGTH]) : 0;
     if (used) {
-        record_length_set(entry, used);
-        entry += used;
+        record_length_set(record, used);
+        record += used;
         length -= used;
     }
-    little_endian_write32(entry, 0, inode_number);
-    record_length_set(entry, length);
-    entry[DIRECTORY_ENTRY_NAME_LENGTH] = (uint8_t)name_length;
-    entry[DIRECTORY_ENTRY_FILE_TYPE] = entry_file_type(filesystem, type);
-    memory_copy(entry + DIRECTORY_ENTRY_HEADER, name, name_length);
+    little_endian_write32(record, 0, entry->inode_number);
+    record_length_set(record, length);
+    record[DIRECTORY_ENTRY_NAME_LENGTH] = (uint8_t)entry->name_length;
+    record[DIRECTORY_ENTRY_FILE_TYPE] = entry_file_type(filesystem, entry->type);
+    memory_copy(record + DIRECTORY_ENTRY_HEADER, entry->name, entry->name_length);
     directory_block_checksum_update(directory, data);
+    return 0;
+}
+
+static int htree_add(ext2_node_t *directory, const new_entry_t *entry) {
+    ext2_filesystem_t *filesystem = directory->filesystem;
+    uint32_t needed = entry_size(entry->name_length), offset = 0;
+    htree_path_t path = {0};
+    htree_leaf_t leaf = { kmalloc(filesystem->block_size), 0 };
+    int result = leaf.copy ? htree_probe(directory, entry->name, entry->name_length, &path) : VFS_ERROR_NO_MEMORY;
+    if (result == 0) result = directory_block_load(directory, path.leaf, leaf.copy, &leaf.physical);
+    if (result == 0 && (result = directory_block_room(filesystem, leaf.copy, needed, &offset)) == 0) {
+        if ((result = htree_make_room(directory, entry, &path)) == 0) result = htree_split_leaf(directory, &path, &leaf);
+        if (result == 0) result = metadata_read(filesystem, leaf.physical, leaf.copy);
+        if (result == 0) result = directory_block_room(filesystem, leaf.copy, needed, &offset);
+        if (result == 0) result = VFS_ERROR_NO_SPACE;
+    }
+    if (result == 1) result = directory_entry_write(directory, leaf.physical, offset, entry);
+    htree_path_release(&path);
+    kfree(leaf.copy);
+    return result;
+}
+
+static int htree_wanted(const ext2_filesystem_t *filesystem) {
+    return (filesystem->compatible_features & COMPATIBLE_DIR_INDEX) && filesystem->default_hash_version <= HASH_TEA;
+}
+
+/* A full one-block directory becomes an htree (Linux make_indexed_dir): its entries move to leaf block 1. */
+static int htree_create(ext2_node_t *directory) {
+    ext2_filesystem_t *filesystem = directory->filesystem;
+    uint32_t block_size = filesystem->block_size, count = 0;
+    uint64_t root_physical, leaf_physical;
+    uint8_t *copy = kmalloc(block_size), *root = NULL, *leaf = NULL;
+    if (!copy) return VFS_ERROR_NO_MEMORY;
+    int result = directory_block_load(directory, 0, copy, &root_physical);
+    uint32_t dot_length = result == 0 ? record_length(filesystem, copy) : 0;
+    if (result == 0 && (!entry_valid(filesystem, copy, 0) || !entry_valid(filesystem, copy, dot_length) ||
+                        copy[dot_length + DIRECTORY_ENTRY_NAME_LENGTH] != 2))
+        result = filesystem_corrupt(filesystem, "bad directory start");
+    uint32_t parent = result == 0 ? little_endian_read32(copy, dot_length) : 0;
+    htree_map_t *map = NULL;
+    if (result == 0) {
+        uint32_t rest = dot_length + record_length(filesystem, copy + dot_length);
+        map = htree_map_build(directory, copy, HASH_LEGACY, &count);
+        if (!map) result = filesystem->corrupt ? VFS_ERROR_IO : VFS_ERROR_NO_MEMORY;
+        uint32_t first = 0;
+        while (first < count && map[first].offset < rest) first++;
+        if (result == 0 && (result = directory_grow(directory, root_physical + 1, &leaf_physical)) == 0 &&
+            (result = metadata_modify(filesystem, leaf_physical, &leaf)) == 0)
+            htree_leaf_fill(directory, leaf, &(htree_entries_t){ copy, map, first, count });
+    }
+    if (result == 0) result = metadata_modify(filesystem, root_physical, &root);
+    if (result == 0) {
+        memory_zero(root, block_size);
+        uint8_t type = entry_file_type(filesystem, VFS_TYPE_DIR);
+        little_endian_write32(root, 0, (uint32_t)directory->vnode.inode_number);
+        record_length_set(root, DIRECTORY_ENTRY_MINIMUM);
+        root[DIRECTORY_ENTRY_NAME_LENGTH] = 1;
+        root[DIRECTORY_ENTRY_FILE_TYPE] = type;
+        root[DIRECTORY_ENTRY_HEADER] = '.';
+        uint8_t *dot_dot = root + DIRECTORY_ENTRY_MINIMUM;
+        little_endian_write32(dot_dot, 0, parent);
+        record_length_set(dot_dot, block_size - DIRECTORY_ENTRY_MINIMUM);
+        dot_dot[DIRECTORY_ENTRY_NAME_LENGTH] = 2;
+        dot_dot[DIRECTORY_ENTRY_FILE_TYPE] = type;
+        dot_dot[DIRECTORY_ENTRY_HEADER] = '.';
+        dot_dot[DIRECTORY_ENTRY_HEADER + 1] = '.';
+        root[HTREE_INFO_HASH_VERSION] = (uint8_t)filesystem->default_hash_version;
+        root[HTREE_INFO_LENGTH] = HTREE_INFO_BYTES;
+        little_endian_write16(root, HTREE_ROOT_ENTRIES, htree_limit(filesystem, HTREE_ROOT_ENTRIES));
+        little_endian_write16(root, HTREE_ROOT_ENTRIES + 2, 1);
+        little_endian_write32(root, HTREE_ROOT_ENTRIES + 4, 1);
+        directory_block_checksum_update(directory, root);
+        directory->flags |= INODE_FLAG_INDEX;
+    }
+    kfree(map);
+    kfree(copy);
+    return result;
+}
+
+static int directory_linear_add(ext2_node_t *directory, const new_entry_t *entry) {
+    ext2_filesystem_t *filesystem = directory->filesystem;
+    uint8_t *block = kmalloc(filesystem->block_size);
+    if (!block) return VFS_ERROR_NO_MEMORY;
+    uint64_t physical = 0;
+    uint32_t offset = 0;
+    int result = 0;
+    for (uint64_t logical = 0; logical < directory_block_count(directory) && result == 0; logical++)
+        if ((result = directory_block_load(directory, logical, block, &physical)) == 0)
+            result = directory_block_room(filesystem, block, entry_size(entry->name_length), &offset);
+    kfree(block);
+    if (result < 0) return result;
+    if (result == 1) return directory_entry_write(directory, physical, offset, entry);
+    if (directory_block_count(directory) == 1 && htree_wanted(filesystem)) {
+        if ((result = htree_create(directory)) < 0) return result;
+        result = htree_add(directory, entry);
+        return result == HTREE_UNUSABLE ? filesystem_corrupt(filesystem, "new htree unusable") : result;
+    }
+    if ((result = directory_grow(directory, physical ? physical + 1 : 0, &physical)) < 0) return result;
+    return directory_entry_write(directory, physical, 0, entry);
+}
+
+static int directory_add(ext2_node_t *directory, const char *name, uint32_t inode_number, uint16_t type) {
+    if (!(directory->flags & INODE_FLAG_EXTENTS)) return VFS_ERROR_READ_ONLY;
+    const new_entry_t entry = { name, (uint32_t)string_length(name), inode_number, type };
+    int result = HTREE_UNUSABLE;
+    if (directory->flags & INODE_FLAG_INDEX) {
+        result = htree_add(directory, &entry);
+        if (result == HTREE_UNUSABLE && (result = directory_convert_linear(directory)) == 0) result = HTREE_UNUSABLE;
+    }
+    if (result == HTREE_UNUSABLE) result = directory_linear_add(directory, &entry);
+    if (result < 0) return result;
     directory->vnode.modification_time = current_time();
     return inode_store(directory);
 }
@@ -2564,6 +3249,7 @@ static int transaction_commit(ext2_filesystem_t *filesystem) {
     for (transaction_block_t *entry = filesystem->transaction_blocks; entry && result == 0; entry = entry->next) {
         if (entry->absent) continue;
         result = device_write_blocks(filesystem, entry->hash_link.key, 1, entry->data);
+        if (result == 0) cache_store(filesystem, entry->hash_link.key, entry->data);
         descriptors_committed(filesystem, entry);
     }
     if (result == 0 && filesystem->journal && journal_must_empty(filesystem)) result = journal_empty(filesystem);
@@ -3109,6 +3795,8 @@ static void filesystem_destroy(ext2_filesystem_t *filesystem) {
     node_hash_destroy(nodes);
     transaction_discard(filesystem);
     node_hash_destroy(&filesystem->transaction);
+    cache_clear(filesystem);
+    node_hash_destroy(&filesystem->cache);
     kfree(filesystem->descriptors);
     kfree(filesystem->journal_superblock);
     kfree(filesystem->scratch);
@@ -3141,6 +3829,9 @@ static void filesystem_read_geometry(ext2_filesystem_t *filesystem, const uint8_
     filesystem->block_units       = block_size / INODE_BLOCK_UNIT;
     filesystem->compatible_features = little_endian_read32(superblock, SUPERBLOCK_COMPATIBLE);
     filesystem->incompatible_features = little_endian_read32(superblock, SUPERBLOCK_INCOMPATIBLE);
+    for (uint32_t word = 0; word < 4; word++) filesystem->hash_seed[word] = little_endian_read32(superblock, SUPERBLOCK_HASH_SEED + word * 4);
+    filesystem->default_hash_version = superblock[SUPERBLOCK_DEFAULT_HASH_VERSION];
+    filesystem->hash_unsigned = (little_endian_read32(superblock, SUPERBLOCK_FLAGS) & SUPERBLOCK_FLAG_UNSIGNED_HASH) ? HASH_UNSIGNED_OFFSET : 0;
     filesystem->read_only_features = little_endian_read32(superblock, SUPERBLOCK_READ_ONLY_COMPATIBLE);
     filesystem->block_count       = little_endian_read32(superblock, SUPERBLOCK_BLOCK_COUNT_LOW);
     if (filesystem->incompatible_features & INCOMPATIBLE_64BIT)
@@ -3188,6 +3879,7 @@ static int filesystem_start_writing(ext2_filesystem_t *filesystem, const uint8_t
         result = journal_open(filesystem, little_endian_read32(superblock, SUPERBLOCK_JOURNAL_INODE));
         if (result == 0)
             result = journal_recover(filesystem, (little_endian_read32(superblock, SUPERBLOCK_INCOMPATIBLE) & INCOMPATIBLE_RECOVER) != 0);
+        cache_clear(filesystem);
         if (result == 0) result = descriptors_load(filesystem);
         if (result < 0) return result;
         node_reload(root);
@@ -3225,7 +3917,8 @@ vnode_t *ext2_mount(block_device_t *device) {
     ext2_node_t *root = NULL;
     filesystem->scratch = kmalloc(filesystem->block_size);
     int result = filesystem->scratch && node_hash_initialize(&filesystem->nodes) == 0 &&
-                 node_hash_initialize(&filesystem->transaction) == 0 ? descriptors_load(filesystem) : VFS_ERROR_NO_MEMORY;
+                 node_hash_initialize(&filesystem->transaction) == 0 && node_hash_initialize(&filesystem->cache) == 0
+                 ? descriptors_load(filesystem) : VFS_ERROR_NO_MEMORY;
     if (result == 0) result = node_get(filesystem, ROOT_INODE, NULL, &root);
     if (result == 0 && (root->vnode.type != VFS_TYPE_DIR || !root->vnode.link_count))
         result = filesystem_corrupt(filesystem, "root is not a linked directory");
