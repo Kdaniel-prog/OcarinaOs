@@ -27,10 +27,10 @@ hal/display/virtio_gpu.c   PCI transport, control queue, 2D + virgl 3D commands
 - **Boot:** queries capsets (virgl only), the display info of scanout 0 and the EDID physical size. Then it creates
   resource 1, backs it with the firmware (GOP) framebuffer and scans it out. The resource is `pitch / 4` pixels wide,
   so host strides match the guest pitch.
-- **Commands:** `RESOURCE_CREATE_2D/3D`, `RESOURCE_ATTACH_BACKING` (one contiguous entry), `RESOURCE_UNREF`,
+- **Commands:** `RESOURCE_CREATE_2D/3D`, `RESOURCE_ATTACH_BACKING` (one entry per run, the entry table in its own descriptor as in Linux), `RESOURCE_UNREF`,
   `SET_SCANOUT`, `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`, `GET_CAPSET_INFO`, `GET_CAPSET`, `GET_EDID`,
   `CTX_CREATE/DESTROY`, `CTX_ATTACH/DETACH_RESOURCE`, `TRANSFER_TO_HOST_3D`, `TRANSFER_FROM_HOST_3D`, `SUBMIT_3D`,
-  `RESOURCE_CREATE_BLOB` (one guest memory entry), `RESOURCE_MAP_BLOB`, `RESOURCE_UNMAP_BLOB`.
+  `RESOURCE_CREATE_BLOB` (guest memory entries like attach), `RESOURCE_MAP_BLOB`, `RESOURCE_UNMAP_BLOB`.
 - **Completion:** the control queue gets MSI-X table entry 0 through `pci_attach_interrupt`. A command sleeps on a
   wait queue until the interrupt reports a used-ring entry (`[VGPU] control queue completes through MSI-X`). One
   command is in flight at a time: the kernel lock is dropped while a command sleeps ([../scheduler.md](../scheduler.md)),
@@ -86,7 +86,8 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
   context's resources, so no detach commands are sent) and the boot framebuffer comes back if the CRTC was left
   disabled (Linux fbdev restore). The small struct itself stays until the objects it created are gone, because they
   are charged to it.
-- **GEM objects** are physically contiguous, zeroed guest pages plus one host resource, with a reference count:
+- **GEM objects** are zeroed guest pages in scatter-gather runs of up to 2 MiB (halved when memory is fragmented)
+  plus one host resource; `mmap` maps them page by page, only `MAP_SHARED` and never past the object's size (`EINVAL`), with a reference count:
   every handle, framebuffer, dma-buf file, mapping and running ioctl holds one. Host blobs (`BLOB_MEM_HOST3D`) have no
   guest pages; a mappable one gets a range in the host-visible region from `kernel/lib/range_allocator.c` (holes in an
   augmented AVL tree, lowest fit in O(log n), like `drm_mm`), and `RESOURCE_MAP_BLOB` places it there before the
@@ -176,6 +177,6 @@ Untested: the legacy transport, `RING_IDX`, `TRANSFER_FROM_HOST`, EDID sizes.
 - No DRM master rules: every file may modeset (GFX-1).
 - No per-command timeout or device reset once commands sleep on the interrupt (GFX-3).
 - One scanout, no hardware cursor, no gamma, no vblank counter beyond page-flip events.
-- Buffer objects and command streams need physically contiguous memory (scatter-gather backing: REV-23).
+- Execbuffer command streams are still copied to contiguous pages (up to 1 MiB).
 - The DRM core still calls virtio-gpu directly; a `drm_device` with a driver operations table is open (REV-23).
 - `/sys` holds only the GPU's entries; the rest of COMPAT-2 (other devices, uevents) is open.
