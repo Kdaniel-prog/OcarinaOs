@@ -130,5 +130,5 @@ offered, which drops the write callback), sets up queue 0 with up to 16 entries 
 from the device configuration. Each request is a three-descriptor chain: header, data, status byte. A flush
 (`VIRTIO_BLK_F_FLUSH`, negotiated when offered) has no data descriptor.
 
-The transport (capability walk, status handshake, split virtqueue) lives in `hal/bus/virtio.c`, shared with virtio-net.
-`hal/display/virtio_gpu.c` still has its own copy (with a legacy fallback) and should move onto it too.
+The transport (capability walk, status handshake, split virtqueue) lives in `hal/bus/virtio.c`, shared with virtio-net,
+virtio-snd and virtio-gpu.

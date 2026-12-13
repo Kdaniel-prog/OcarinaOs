@@ -125,6 +125,7 @@ scheduler_checks=(
 )
 drm_stress_checks=(
     "OCARINA-DRM-STRESS-OK|DRM: 4 threads on 4 CPUs race GEM_CLOSE, mmap and buffer churn on one file"
+    "OCARINA-DRM-FRAGMENTED-OK|DRM: a 512 MiB texture allocates, maps and keeps its contents on fragmented memory"
 )
 interrupt_checks=(
     "(1b36:0010) interrupt: MSI-X|NVMe: MSI-X"
@@ -340,7 +341,7 @@ if wait "$memory_disk_process"; then memory_disk_ready=1; fi
 echo "OCARINA-LEAK-TEST-" >"$work_directory/leak.expected"   # stops on OK or FAIL
 if [ "$memory_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/leak.log" "$LEAK_TIMEOUT_SECONDS" "$work_directory/leak.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M -nic none -vga virtio \
+        -machine pc -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M -nic none -vga virtio \
         -drive file="$work_directory/memory.img",if=ide,index=0,format=raw &
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
@@ -362,7 +363,7 @@ if [ "$scheduler_disk_ready" -eq 1 ]; then
         -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
     write_expected_lines "$work_directory/drm_stress.expected" "${drm_stress_checks[@]}"
     boot_until "$work_directory/drm_stress.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/drm_stress.expected" -- \
-        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M -vga virtio \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 2G -vga none -device virtio-vga,max_hostmem=4G \
         -drive file="$work_directory/drm_stress.img",if=none,id=drm_stress0,format=raw -device ide-hd,drive=drm_stress0,bus=ide.0 &
 fi
 filesystem_disks_ready=0
@@ -526,7 +527,7 @@ if [ "$scheduler_disk_ready" -eq 1 ]; then
     grep -ao 'OCARINA-SCHED-[A-Z]*-[A-Z]* .*' "$work_directory/scheduler.log" | sed 's/^/        /'
     expect_no_crash "$work_directory/scheduler.log" "no CPU exception (scheduler)"
     report_checks "$work_directory/drm_stress.log" "${drm_stress_checks[@]}"
-    grep -ao 'OCARINA-DRM-STRESS-[A-Z]* .*' "$work_directory/drm_stress.log" | sed 's/^/        /'
+    grep -ao 'OCARINA-DRM-[A-Z]*-[A-Z]* .*' "$work_directory/drm_stress.log" | sed 's/^/        /'
     expect_no_crash "$work_directory/drm_stress.log" "no CPU exception (DRM stress)"
 else
     report FAIL "scheduler test disk (see tools/test/make_scheduler_disk.sh)"

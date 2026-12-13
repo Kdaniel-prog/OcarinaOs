@@ -100,8 +100,7 @@ r12-r15, saves the stack pointer, loads CR3 only if it changes, and pops the sam
 thread resumes with its own interrupt flag; new threads start with interrupts off and enable them in `sched_thread_start`. At boot,
 `sched_self_test()` switches between two threads with different interrupt flags and prints
 `[SCHED] self-test: interrupt flag kept per thread across context switches`. The old virtio-gpu workaround for the
-leaked flag is gone. virtio-gpu commands now sleep on the queue interrupt, so the driver keeps one command in flight
-with its own sleep lock (see below).
+leaked flag is gone. virtio-gpu commands now sleep on the queue interrupt, with up to 16 commands in flight (see below).
 
 ## TLB shootdown (`hal/cpu/tlb.c`)
 `tlb_shootdown_page(pagemap, address)` flushes the page locally if the page map is active, then sends vector 0xF2 to
@@ -188,8 +187,8 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
 - Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
   buffers have their own sleeping locks (`kernel/lib/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
-  volume lock, never the other way round). The dentry cache relies on the kernel lock and restarts its scans after anything that may sleep; the page cache uses a spinlock. virtio-gpu commands sleep on MSI-X
-  too; the command page has a sleep lock (`command_lock` in `hal/display/virtio_gpu.c`, innermost, taken by DRM
-  ioctls and never held across another lock). DRM takes its own sleep locks outside it (per-file `context_lock`,
-  device `mode_lock`) and reference-counts GEM objects across every sleep ([drivers/graphics.md](drivers/graphics.md)).
+  volume lock, never the other way round). The dentry cache relies on the kernel lock and restarts its scans after anything that may sleep; the page cache uses a spinlock. virtio-gpu commands sleep on the
+  queue interrupt too; each has its own command slot, so they need no lock of their own (the kernel lock guards the
+  free slots and the ring). DRM takes its own sleep locks (per-file `context_lock`, device `mode_lock`) and
+  reference-counts GEM objects across every sleep ([drivers/graphics.md](drivers/graphics.md)).
 - Serial output from several CPUs can interleave (interrupt and exception paths print without the kernel lock).

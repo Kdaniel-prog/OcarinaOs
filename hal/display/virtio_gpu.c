@@ -1,5 +1,4 @@
-/* hal/display/virtio_gpu.c — VirtIO-GPU driver on the shared virtio-pci transport: control queue with several commands
-   in flight, 2D and virgl 3D commands. See docs/drivers/graphics.md */
+/* hal/display/virtio_gpu.c — VirtIO-GPU driver: control queue with several commands in flight, 2D and virgl 3D commands. See docs/drivers/graphics.md */
 #include "virtio_gpu.h"
 #include "fb.h"
 #include "platform/serial.h"
@@ -8,7 +7,6 @@
 #include "bus/virtio.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
-#include "mm/heap.h"
 #include "sched/sched.h"
 #include <stdint.h>
 #include <stddef.h>

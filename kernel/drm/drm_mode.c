@@ -416,11 +416,11 @@ int64_t drm_mode_rmfb(drm_file_t *file, void *data) {
 
 /* ── Dumb buffers ───────────────────────────────────────────────────────── */
 
+/* Like Linux drm_mode_create_dumb, only the pitch and size limit the dimensions (textures may exceed the scanout limit). */
 int64_t drm_mode_create_dumb(drm_file_t *file, void *data) {
     struct drm_mode_create_dumb *dumb = data;
     if (!dumb->width || !dumb->height || !dumb->bpp || dumb->flags) return -EINVAL;
-    if (dumb->bpp != BITS_PER_PIXEL || dumb->width > DRM_DIMENSION_MAX || dumb->height > DRM_DIMENSION_MAX)
-        return -EINVAL;
+    if (dumb->bpp != BITS_PER_PIXEL || dumb->width > UINT32_MAX / DRM_BYTES_PER_PIXEL) return -EINVAL;
     uint32_t pitch = dumb->width * DRM_BYTES_PER_PIXEL;
     gem_object_t *object;
     int64_t result = gem_object_create(file, (uint64_t)pitch * dumb->height, 1, &object);
