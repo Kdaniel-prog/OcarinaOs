@@ -116,6 +116,8 @@ int network_interface_process_deferred(void) {
     return processed;
 }
 
+static void network_interface_flush_transmit(network_interface_t *interface);
+
 int network_interface_transmit(network_interface_t *interface, network_packet_t *packet) {
     if (!network_interface_is_running(interface) || packet->length > interface->mtu + ETHERNET_HEADER_LENGTH) {
         interface->statistics.transmit_dropped++;
@@ -131,10 +133,43 @@ int network_interface_transmit(network_interface_t *interface, network_packet_t 
         network_request_service();
         return 0;
     }
-    int result = interface->operations->send(interface, packet->data, (uint16_t)packet->length);
-    if (result < 0) interface->statistics.transmit_errors++;
-    network_packet_free(packet);
-    return result < 0 ? -1 : 0;
+    // Frames keep their order: a frame waits behind an existing backlog, and a full ring queues it instead of dropping it.
+    if (interface->transmit_backlog.count) network_interface_flush_transmit(interface);
+    if (!interface->transmit_backlog.count && interface->operations->send(interface, packet->data, (uint16_t)packet->length) == 0) {
+        network_packet_free(packet);
+        return 0;
+    }
+    if (interface->transmit_backlog.count >= NETWORK_TRANSMIT_BACKLOG_MAXIMUM) {
+        interface->statistics.transmit_dropped++;
+        network_packet_free(packet);
+        return -1;
+    }
+    network_packet_queue_append(&interface->transmit_backlog, packet);
+    return 0;
+}
+
+static void network_interface_flush_transmit(network_interface_t *interface) {
+    network_packet_t *packet;
+    while ((packet = interface->transmit_backlog.head)) {
+        if (interface->operations->send(interface, packet->data, (uint16_t)packet->length) < 0) return;
+        network_packet_free(network_packet_queue_take(&interface->transmit_backlog));
+    }
+}
+
+int network_interface_flush_transmit_all(void) {
+    int waiting = 0;
+    for (int position = 0; position < interfaces_registered; position++) {
+        network_interface_t *interface = &interfaces[position];
+        if (!interface->transmit_backlog.count) continue;
+        if (!network_interface_is_running(interface)) {
+            interface->statistics.transmit_dropped += interface->transmit_backlog.count;
+            network_packet_queue_free_all(&interface->transmit_backlog);
+            continue;
+        }
+        network_interface_flush_transmit(interface);
+        if (interface->transmit_backlog.count) waiting = 1;
+    }
+    return waiting;
 }
 
 /* The polling flag stops re-entry when a driver's receive path ends in a send that polls again. */

@@ -16,7 +16,9 @@ hal/net/<driver>.c                    one file per NIC family, all on hal/bus/pc
   `network_interface_register(driver_name, mac_address, operations, driver_context)` once per NIC; interfaces are named
   `eth0`, `eth1`, … in probe order (ifindex 2 onwards). The table is static and holds at most 9 interfaces.
 - `operations->send(interface, frame, length)` queues one Ethernet frame without FCS. It never blocks: when the transmit
-  ring is full it returns -1 and the frame is dropped (TCP retransmits).
+  ring is full it returns -1. The interface layer then keeps the frame, in order, in the interface's transmit backlog
+  (at most 256 frames) and retries from the network thread: e1000 raises a transmit-done interrupt for that, other
+  drivers are retried on the next tick while frames wait.
 - `operations->poll(interface, budget)` hands at most `budget` (16) received frames to `network_interface_receive()`,
   which passes them to the stack's receive handler. The receive buffer is only valid during the call.
 - `operations->read_link(interface, link)` fills `network_link_t` (up, full duplex, speed in Mbit/s, 0 = unknown).

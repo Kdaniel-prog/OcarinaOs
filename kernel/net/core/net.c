@@ -56,13 +56,16 @@ static int network_work_is_pending(void *context) {
     return network_work_pending != 0;
 }
 
+static int transmit_waiting;   /* a driver ring was full: retry on the next tick unless its interrupt comes first */
+
 /* The earliest stack timer as a tick deadline (0 = none); an interface without interrupts needs the next tick. */
 static uint64_t network_next_deadline(void) {
     uint64_t deadline = 0;
     uint64_t timer_deadline = network_timers_next_deadline();
     if (timer_deadline) deadline = (timer_deadline * 1000000ULL + SYSTEM_TIMER_NANOSECONDS_PER_TICK - 1) / SYSTEM_TIMER_NANOSECONDS_PER_TICK;
     for (int position = 0; position < network_interface_count(); position++)
-        if (!network_interface_at(position)->interrupt_driven && (!deadline || tick_count + 1 < deadline)) deadline = tick_count + 1;
+        if ((transmit_waiting || !network_interface_at(position)->interrupt_driven) && (!deadline || tick_count + 1 < deadline))
+            deadline = tick_count + 1;
     return deadline;
 }
 
@@ -71,6 +74,7 @@ static void network_thread(void) {
         __atomic_store_n(&network_work_pending, 0, __ATOMIC_RELEASE);
         int budget_exhausted;
         network_interface_poll_all(&budget_exhausted);
+        transmit_waiting = network_interface_flush_transmit_all();
         network_interface_process_deferred();
         network_interface_refresh_links();
         network_timers_run(network_milliseconds());

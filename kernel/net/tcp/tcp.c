@@ -487,7 +487,7 @@ static void tcp_output(tcp_connection_t *connection) {
 
 static void connection_timer_expired_retransmit(network_timer_t *timer) {
     tcp_connection_t *connection = NETWORK_CONTAINER(timer, tcp_connection_t, retransmit_timer);
-    if (connection->send_unacknowledged == connection->send_next && connection->state != TCP_SYN_SENT &&
+    if (connection->send_unacknowledged == connection->send_maximum && connection->state != TCP_SYN_SENT &&
         connection->state != TCP_SYN_RECEIVED) return;
     connection->retries++;
     connection->retransmission_timeout = minimum(connection->retransmission_timeout * 2, TCP_RTO_MAXIMUM);
@@ -507,16 +507,17 @@ static void connection_timer_expired_retransmit(network_timer_t *timer) {
         return;
     }
     // RFC 5681 3.1: after a timeout restart from one segment and resend everything from SND.UNA (go-back-N).
-    uint32_t in_flight = connection->send_next - connection->send_unacknowledged;
+    uint32_t in_flight = connection->send_maximum - connection->send_unacknowledged;
     connection->slow_start_threshold = maximum(in_flight / 2, 2u * connection->send_mss);
     connection->congestion_window = connection->send_mss;
     connection->in_recovery = 0;
     connection->duplicate_acks = 0;
     connection->send_next = connection->send_unacknowledged;
     if (connection->fin_sent && sequence_less_equal(connection->send_next, connection->fin_sequence)) connection->fin_sent = 0;
-    if (!connection->send_window) connection->send_window = 1;   // let one segment probe the window
+    // A zero window is probed by the persist timer (with SND.UNA - 1, as Linux): pushing SND.NXT into a closed
+    // window would put every later ACK outside the peer's window, and the peer would ignore them.
     tcp_output(connection);
-    arm_retransmit(connection);
+    if (connection->send_next != connection->send_unacknowledged) arm_retransmit(connection);
 }
 
 static void connection_timer_expired_persist(network_timer_t *timer) {

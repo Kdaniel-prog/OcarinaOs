@@ -59,7 +59,7 @@ Ticket details are in the audit sections below.
 | E1 | Kernel hardening | SEC-1, SEC-2 (first: S1 already landed with the scheduler track, see the audit risk), SEC-3, SEC-5, SEC-6, SEC-7 |
 | E1 | Diagnostics and logging | BOOT-1, BOOT-2, REL-2, REL-3 |
 | E1 | VFS core | refactor into open file / inode / dentry with reference counts (audit risk 2), then the rest of FS-4 (FS-1 and FS-3 done in worktree-agent-a4b16f223529a0b93) |
-| E1 | Network rewrite | NET-1, NET-2, NET-3, NET-4, NET-5 (netlink core shared with the Wi-Fi track) |
+| E1 🟡 | Network rewrite | NET-1 ✅, NET-2 ✅, NET-3 ✅, NET-4 🟡, NET-5 🟡 (netlink core shared with the Wi-Fi track) |
 | E2 | Safe user memory | SEC-4 (NT and Mach on the SEC-2 helpers) |
 | E2 | Device discovery | PWR-3 driver model, COMPAT-2 (`/sys`, device numbers, uevents; plan for unmodified udevd), COMPAT-1 `/proc`, INP-1 evdev core |
 | E2 | Users and processes | PROC-1 init, SEC-8, SEC-9, PROC-2, PROC-3, PROC-4, PROC-5 |
@@ -347,7 +347,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
 - **Automated tests:** an `OCARINA-ABI-DURABILITY` area, plus a smoke step that kills QEMU after `fsync` and checks the FAT image on the host with `fsck.vfat -n` and `mtype`.
 - **Dependencies:** Q2 (vnode refcount for orphans).
 
-#### NET-1 Harden IPv4 input; add ICMP, loopback and a non-blocking ARP cache  [Critical]  Complexity: M
+#### NET-1 ✅ Done 2026-12-13 (worktree-agent-a67fbc12505a44171) — Harden IPv4 input; add ICMP, loopback and a non-blocking ARP cache  [Critical]  Complexity: M
 - **Why it matters:**
   - `ip4_rx` never checks `ntohs(ip->len) <= len` (`kernel/net/core/net.c:219-230`). A remote host can make the stack read up to 64 KiB past the 2 KiB receive buffer. That data flows into UDP or TCP payloads, so kernel memory leaks to the network.
   - The DHCP option parser reads past the end of the packet (`net.c:324-331`).
@@ -371,7 +371,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
   - busybox `ping -c1 10.0.2.2` in smoke step 6 with `-netdev user`.
 - **Dependencies:** none. S7 later replaces polling with receive interrupts.
 
-#### NET-2 UDP sockets  [Critical]  Complexity: M
+#### NET-2 ✅ Done 2026-12-13 (worktree-agent-a67fbc12505a44171) — UDP sockets  [Critical]  Complexity: M
 - **Why it matters:**
   - `socket(AF_INET, SOCK_DGRAM)` is accepted (`kernel/linux/socket_syscalls.c:204`) but has no data path:
     - `inet_write` requires an established TCP connection (`socket_syscalls.c:156`).
@@ -392,7 +392,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
   - `-netdev user` DNS at 10.0.2.3 resolving `10.0.2.2.in-addr.arpa`, which is optional.
 - **Dependencies:** NET-1 (loopback, ICMP).
 
-#### NET-3 Rewrite TCP correctly per RFC 9293  [Critical]  Complexity: XL
+#### NET-3 ✅ Done 2026-12-13 (worktree-agent-a67fbc12505a44171) — Rewrite TCP correctly per RFC 9293  [Critical]  Complexity: XL
 - **Why it matters:** the current TCP cannot carry data reliably.
   - **Sending is broken.**
     - Sequence numbers are compared with ring-buffer indices: `p->snd_nxt < p->tx_head` with `snd_nxt = ISS + 1` and `tx_head` starting at 0 (`kernel/net/tcp/tcp.c:166,224,404`). For almost every ISS nothing is ever sent.
@@ -429,7 +429,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
 - **Automated tests:** `smoke_test.sh` starts a host Python TCP sink/echo, reached through `-netdev user,guestfwd=` or at 10.0.2.2. The `OCARINA-ABI-TCP` area runs the transfers, loopback client and server, half-close and a nonblocking connect to a refused port (`ECONNREFUSED` through `SO_ERROR`).
 - **Dependencies:** NET-1. Should land with S3 (timers) and S7 (receive interrupts), but can run on the tick.
 
-#### NET-4 DHCP per RFC 2131, per-interface configuration, routing table, and DNS/NTP configuration  [Critical]  Complexity: M
+#### NET-4 🟡 Partly done 2026-12-13 (worktree-agent-a67fbc12505a44171): client state machine, options, routes, resolv.conf, timesyncd drop-in, clock syscalls, scripted self-test, QMP `set_link` INIT-REBOOT check; remaining: DHCPRELEASE at shutdown (needs the PWR-2 shutdown path), a real PLL/FLL in adjtimex — DHCP per RFC 2131, per-interface configuration, routing table, and DNS/NTP configuration  [Critical]  Complexity: M
 - **Why it matters:**
   - The DHCP transaction id is fixed at `0xDEADBEEF` (`net.c:300`).
   - The REQUEST has no server identifier, option 54 (`net.c:338-345`).
@@ -454,7 +454,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
   - `set_link` through the QEMU monitor.
 - **Dependencies:** NET-2 (UDP), S3 (timers, preferred).
 
-#### NET-5 `AF_NETLINK` (route and uevent) and the `SIOCGIF*` ioctls  [Critical]  Complexity: L
+#### NET-5 🟡 Partly done 2026-12-13 (worktree-agent-a67fbc12505a44171): `SIOCGIF*`/`SIOCSIF*` ioctls, `/proc/net/route`; remaining: the `AF_NETLINK` socket core, `NETLINK_ROUTE` dumps and notifications, `NETLINK_KOBJECT_UEVENT`, generic netlink to the shim registry (nl80211), `OCARINA-ABI-NETLINK` — `AF_NETLINK` (route and uevent) and the `SIOCGIF*` ioctls  [Critical]  Complexity: L
 - **Why it matters:**
   - Every family except `AF_UNIX` and `AF_INET` returns `EAFNOSUPPORT` (`socket_syscalls.c:212`).
   - AF_INET sockets have no ioctl (`socket_syscalls.c:167-170`), so `SIOCGIFCONF`, `SIOCGIFINDEX` and `SIOCGIFADDR` return `ENOTTY`.

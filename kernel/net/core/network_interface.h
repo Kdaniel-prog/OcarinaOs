@@ -10,6 +10,7 @@
 #define ETHERNET_MTU                   1500
 #define LOOPBACK_MTU                   65536
 #define NETWORK_INTERFACE_POLL_BUDGET  16
+#define NETWORK_TRANSMIT_BACKLOG_MAXIMUM 256   /* frames held while the driver ring is full */
 
 /* Linux interface flags (linux/if.h) and hardware types (linux/if_arp.h). */
 #define IFF_UP         0x1
@@ -74,6 +75,7 @@ struct network_interface {
     int                                has_address;
     network_address_t                  ipv4;
     network_statistics_t               statistics;
+    network_packet_queue_t             transmit_backlog;   /* frames the full driver ring refused, sent first */
     struct dhcp_client                *dhcp;          /* allocated when DHCP first runs on the interface */
 };
 
@@ -94,6 +96,8 @@ int  network_interface_process_deferred(void);
 int  network_interface_transmit(network_interface_t *interface, network_packet_t *packet);
 /* Both return how many frames were received; budget_exhausted reports an interface that may hold more. */
 int  network_interface_poll_all(int *budget_exhausted);
+/* Retries every interface's transmit backlog; returns 1 while some frames are still waiting. */
+int  network_interface_flush_transmit_all(void);
 /* Re-reads every link; a change calls network_interface_changed(). */
 void network_interface_refresh_links(void);
 
