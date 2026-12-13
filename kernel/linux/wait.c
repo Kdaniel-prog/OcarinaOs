@@ -64,7 +64,12 @@ void linux_wait_queue_wake_all(linux_wait_queue_t *queue) {
 }
 
 int linux_io_wait(uint64_t deadline_tick) { return linux_wait_queue_sleep(&io_queue, deadline_tick); }
+static uint64_t io_sequence;
+
+uint64_t linux_io_sequence(void) { return io_sequence; }
+
 void linux_io_notify(void) {
+    io_sequence++;
     linux_wait_queue_wake_all(&io_queue);
     kernel_services_request(KERNEL_SERVICE_WAYLAND);   // the in-kernel Wayland server reads Unix sockets
 }

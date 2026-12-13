@@ -130,19 +130,21 @@ static int load_image(exec_request_t *request, address_space_t *space, elf_image
         vnode_t *file = NULL;
         int result = vfs_lookup(request->path, &file);
         if (result < 0) return result;
-        if (file->type != VFS_TYPE_REG) return file->type == VFS_TYPE_DIR ? -EISDIR : -EACCES;
         char line[SHEBANG_LINE_MAX];
-        int64_t length = vfs_read(file, line, 0, sizeof(line) - 1);
-        if (length < 2) return -ENOEXEC;
-        line[length] = '\0';
-        if (line[0] == '#' && line[1] == '!') {
+        int64_t length = file->type != VFS_TYPE_REG ? 0 : vfs_read(file, line, 0, sizeof(line) - 1);
+        int is_script = length >= 2 && line[0] == '#' && line[1] == '!';
+        if (file->type != VFS_TYPE_REG) result = file->type == VFS_TYPE_DIR ? -EISDIR : -EACCES;
+        else if (length < 2) result = -ENOEXEC;
+        else if (!is_script) result = elf_load(space, file, space->layout.executable_base, main_image);
+        vnode_release(file);
+        if (result < 0) return result;
+        if (is_script) {
             if (depth > 0) return -ELOOP;   /* the interpreter of a script must be an ELF file */
+            line[length] = '\0';
             result = apply_shebang(request, line);
             if (result < 0) return result;
             continue;
         }
-        result = elf_load(space, file, space->layout.executable_base, main_image);
-        if (result < 0) return result;
         *entry = main_image->entry;
         *interpreter_base = 0;
         if (main_image->interpreter[0]) {
@@ -151,6 +153,7 @@ static int load_image(exec_request_t *request, address_space_t *space, elf_image
             if (result < 0) return result;
             elf_image_t interpreter_image;
             result = elf_load(space, interpreter, space->layout.mmap_top, &interpreter_image);
+            vnode_release(interpreter);
             if (result < 0) return result;
             *entry = interpreter_image.entry;
             *interpreter_base = interpreter_image.load_base;

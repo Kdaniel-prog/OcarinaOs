@@ -10,7 +10,7 @@
    map directly; positive values map through this table).            */
 typedef struct {
     int         in_use;
-    vnode_t    *vnode;      /* backing VFS node          */
+    vnode_t    *vnode;      /* backing VFS node, referenced */
     uint64_t    offset;     /* current file position     */
     int         flags;      /* VFS_O_* open flags        */
 } ipc_file_t;

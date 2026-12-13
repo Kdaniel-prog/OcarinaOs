@@ -49,7 +49,7 @@ static int64_t eventfd_write(open_file_t *file, const void *buffer, uint64_t cou
     uint64_t value = *(const uint64_t *)buffer;
     if (value > EVENTFD_MAXIMUM) return -EINVAL;
     while (EVENTFD_MAXIMUM - event->counter < value) {
-        if (file->status_flags & O_NONBLOCK) return -EAGAIN;
+        if (file_nonblocking(file)) return -EAGAIN;
         if (linux_io_wait(0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
     }
     event->counter += value;
@@ -201,6 +201,7 @@ static int64_t sys_memfd_create(uint64_t name_address, uint64_t flags) {
     if (!vn) return -ENOMEM;
     open_file_t *file;
     int result = open_file_from_vnode(vn, path, O_RDWR, &file);
+    vnode_release(vn);
     if (result < 0) return result;
     return fd_install(linux_current_process()->files, file, 0, (flags & MFD_CLOEXEC) != 0);
 }

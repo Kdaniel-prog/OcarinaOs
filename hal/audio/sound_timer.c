@@ -298,8 +298,8 @@ static int timer_poll(vnode_t *vnode, int events) {
 }
 
 /* One client at a time: device files have no per-open state yet (see docs/drivers/audio.md). */
-static int timer_open(vnode_t *vnode, int flags) {
-    (void)vnode; (void)flags;
+static int timer_open(vnode_t *vnode, struct open_file *file) {
+    (void)vnode; (void)file;
     if (timer.open) return -EBUSY;
     sound_bytes_zero(&timer, sizeof(timer));
     timer.open = 1;
@@ -307,8 +307,8 @@ static int timer_open(vnode_t *vnode, int flags) {
     return 0;
 }
 
-static void timer_close(vnode_t *vnode) {
-    (void)vnode;
+static void timer_close(vnode_t *vnode, struct open_file *file) {
+    (void)vnode; (void)file;
     timer.running = 0;
     timer.open = 0;
     if (timer_thread_started) timer_thread_notify();

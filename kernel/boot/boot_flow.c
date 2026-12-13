@@ -17,6 +17,7 @@
 #include "assets/images/title_text.h"
 #include "sched/sched.h"
 #include "platform/system_timer.h"
+#include "vfs/vfs.h"
 #include <stdint.h>
 
 
@@ -213,6 +214,16 @@ static int itodec(int v, char *buf) {
     buf[i]='\0'; return i;
 }
 
+/* The keyboard interrupt only raises the request; the reboot runs in this thread, where filesystems can sync. */
+static volatile int firmware_setup_requested;
+
+static void firmware_setup_request(void) { firmware_setup_requested = 1; }
+
+static void reboot_to_firmware_setup(void) {
+    vfs_sync_all();
+    firmware_enter_setup();
+}
+
 static void bios_wait_countdown(int secs) {
     gfx_cursor_hide();
 
@@ -262,8 +273,9 @@ static void bios_wait_countdown(int secs) {
 
         if (pf_inb(0x64)&0x01) {
             uint8_t sc=pf_inb(0x60);
-            if (sc==0x3C||sc==0x53) firmware_enter_setup();
+            if (sc==0x3C||sc==0x53) firmware_setup_requested = 1;
         }
+        if (firmware_setup_requested) reboot_to_firmware_setup();
         sched_block_current(system_timer_nanoseconds() + SYSTEM_TIMER_NANOSECONDS_PER_TICK);
     }
 
@@ -274,7 +286,7 @@ static void bios_wait_countdown(int secs) {
  * boot_flow_run — entry point called from kmain
  * ════════════════════════════════════════════════════════════════════════════ */
 void boot_flow_run(void) {
-    kbd_f2_callback = firmware_enter_setup;
+    kbd_f2_callback = firmware_setup_request;
 
     /* Splash was already drawn by boot_splash_init() + boot_splash_step()
      * in kmain while each subsystem was initialised.  Just wait for the

@@ -82,6 +82,13 @@ lock → run queue locks (pairs by address) → timer queue lock → leaf locks.
 that ran it has switched away (the reaper frees it; the address space goes with the last thread of a process).
 Details, complexity and limits: [scheduler.md](scheduler.md).
 
+### Files: inodes, dentries, open files
+The VFS copies Linux's object model: a reference-counted inode (`vnode_t`) per file, a dentry per name (the dentry
+cache, with negative entries), and an open file description (`open_file_t`) shared by `dup` and `fork`. Every
+personality (Linux, NT, Mach) and every filesystem goes through these objects, so unlink-while-open, rename,
+per-open driver state (DRM, ALSA, evdev) and file locks behave the same everywhere. Details:
+[filesystems.md](filesystems.md#vfs).
+
 ### Ocarina Game Layer (our "Proton")
 Wine runs Windows programs natively. It is not an emulator and not a virtual machine: it translates Win32 calls into
 POSIX/Linux calls. Valve's Proton = Wine + DXVK (D3D9/10/11 → Vulkan) + VKD3D-Proton (D3D12 → Vulkan).

@@ -19,13 +19,13 @@
 
 /* Open flags (subset of Linux O_* used internally) */
 #define VFS_O_RDONLY    0
-#define VFS_O_WRONLY    1
 #define VFS_O_RDWR      2
 
 /* Negative return codes use Linux errno values */
 #define VFS_ERROR_NOT_FOUND      (-2)
 #define VFS_ERROR_IO             (-5)
 #define VFS_ERROR_BAD_FILE       (-9)
+#define VFS_ERROR_BUSY           (-16)
 #define VFS_ERROR_NO_MEMORY      (-12)
 #define VFS_ERROR_EXISTS         (-17)
 #define VFS_ERROR_CROSS_DEVICE   (-18)
@@ -42,6 +42,8 @@
 
 struct vnode;
 struct mount;
+struct dentry;
+struct open_file;
 
 /* Device numbers as Linux new_encode_dev packs them: minor bits 0-7, major bits 8-19, upper minor bits 20-31. */
 #define VFS_DEVICE_MINOR_LOW_MASK   0xFFu
@@ -63,16 +65,20 @@ typedef struct vfs_directory_entry {
     char     name[VFS_NAME_MAX + 1];
 } vfs_directory_entry_t;
 
-/* Operations a filesystem implements; NULL entries mean "not supported". */
+/* Operations a filesystem or device implements; NULL entries mean "not supported". See docs/filesystems.md. */
 typedef struct vnode_ops {
-    int     (*open) (struct vnode *vn, int flags);
-    void    (*close)(struct vnode *vn);
+    /* Called once per new open file description, and when the last descriptor and mapping of it are gone. */
+    int     (*open) (struct vnode *vnode, struct open_file *file);
+    void    (*close)(struct vnode *vnode, struct open_file *file);
+    /* Last reference dropped (once per drop to zero): evict the in-memory node, free it on disk when unlinked. */
+    void    (*release)(struct vnode *vnode);
     int64_t (*read) (struct vnode *vn, void *buffer, uint64_t offset, uint64_t length);
     int64_t (*write)(struct vnode *vn, const void *buffer, uint64_t offset, uint64_t length);
+    /* *out gets a new reference. */
     int     (*lookup)(struct vnode *dir, const char *name, struct vnode **out);
     /* Physical address behind file offset `offset` and the bytes mappable from there, for MAP_SHARED (0 = none). */
     uint64_t (*mmap_phys)(struct vnode *vn, uint64_t offset, uint64_t *size_out);
-    /* Nodes that select an object by mmap offset (DRM GEM): the object's own vnode, *offset made relative to it. */
+    /* Nodes that select an object by mmap offset (DRM GEM): a new reference to the object's vnode, *offset made relative. */
     struct vnode *(*mmap_redirect)(struct vnode *vn, uint64_t *offset);
     /* Ready mask (POLLIN=0x001, POLLOUT=0x004) for device nodes. */
     int      (*poll)(struct vnode *vn, int events);
@@ -80,14 +86,14 @@ typedef struct vnode_ops {
     int64_t  (*ioctl)(struct vnode *vn, uint64_t request, uint64_t argument);
     /* Next entry at *cursor; returns 1 with *entry filled, 0 at the end, <0 on error. */
     int      (*readdir)(struct vnode *dir, uint64_t *cursor, vfs_directory_entry_t *entry);
-    /* Create a node of type (mode & VFS_TYPE_MASK): regular file, directory or FIFO. */
+    /* Create a node of type (mode & VFS_TYPE_MASK): regular file, directory or FIFO; *out gets a new reference. */
     int      (*create)(struct vnode *dir, const char *name, uint32_t mode, struct vnode **out);
     int      (*unlink)(struct vnode *dir, const char *name, int remove_directory);
     int      (*rename)(struct vnode *old_dir, const char *old_name, struct vnode *new_dir, const char *new_name);
     int      (*symlink)(struct vnode *dir, const char *name, const char *target);
     int64_t  (*readlink)(struct vnode *vn, char *buffer, uint64_t size);
     int      (*truncate)(struct vnode *vn, uint64_t size);
-    /* Physical page backing page_index of the file for shared mappings (allocates; 0 = unsupported). */
+    /* Page backing page_index for MAP_SHARED, with a reference for the caller (0 = out of memory). */
     uint64_t (*page)(struct vnode *vn, uint64_t page_index);
     /* Page shared read-only by private mappings: referenced if PMM-managed, else permanent (docs/memory.md). */
     uint64_t (*read_page)(struct vnode *vnode, uint64_t page_index);
@@ -95,8 +101,13 @@ typedef struct vnode_ops {
     int      (*sync)(struct vnode *vn);
 } vnode_ops_t;
 
-/* Abstract file-system node */
+#define VNODE_FLAG_CASE_INSENSITIVE  0x1    /* directory matches names without case: no negative dentries */
+#define VNODE_FLAG_RELEASE_PENDING   0x2    /* release operation running; see vnode_release_finish */
+
+/* In-memory inode: one per filesystem object, freed by its filesystem after the last vnode_release. */
 typedef struct vnode {
+    uint32_t        reference_count;    /* dentries, open files, mappings and kernel users */
+    uint16_t        flags;          /* VNODE_FLAG_* */
     uint16_t        type;           /* VFS_TYPE_* */
     uint16_t        permissions;    /* rwx bits (07777), 0 = filesystem default */
     uint32_t        link_count;
@@ -108,41 +119,54 @@ typedef struct vnode {
     vnode_ops_t    *ops;
     void           *private;        /* filesystem-private data */
     struct mount   *mount;          /* filesystem mount this vnode belongs to (NULL = boot ramfs) */
+    struct dentry  *aliases;        /* dentries naming this vnode */
+    void           *page_tree;      /* page_cache.c: radix tree of this vnode's cached pages */
+    struct cached_page *dirty_pages;    /* page_cache.c: this vnode's pages a mapping wrote */
+    uint8_t         page_tree_height;   /* 0: page_tree is the page at index 0 itself */
 } vnode_t;
 
 typedef struct mount {
-    char        path[VFS_PATH_MAX]; /* mount point, e.g. "/mnt/ata0" */
-    vnode_t    *covered;            /* directory hidden by the mount (NULL for "/") */
-    vnode_t    *root;               /* root vnode of this filesystem */
-    uint32_t    device_number;
+    char            path[VFS_PATH_MAX]; /* mount point, e.g. "/mnt/ata0" */
+    struct dentry  *covered;            /* directory hidden by the mount (NULL for "/"), referenced */
+    struct dentry  *root;               /* root dentry of this filesystem, referenced */
+    uint32_t        device_number;
 } mount_t;
 
 void     vfs_init(void);
+/* Mounts the filesystem whose root vnode is root (the mount takes over the caller's reference). */
 int      vfs_mount(const char *path, vnode_t *root);
 int      vfs_mount_count(void);
 const mount_t *vfs_mount_at(int index);
 
-/* Path resolution; paths are absolute. */
+void     vnode_retain(vnode_t *vnode);
+void     vnode_release(vnode_t *vnode);
+/* For release operations after taking their lock: clears the pending flag; 1 if nobody took a new reference meanwhile. */
+int      vnode_release_finish(vnode_t *vnode);
+/* Referenced, or a release operation is waiting for the volume lock: the filesystem must not free it yet. */
+static inline int vnode_in_use(const vnode_t *vnode) {
+    return vnode->reference_count || (vnode->flags & VNODE_FLAG_RELEASE_PENDING);
+}
+
+/* Path resolution; paths are absolute and results carry a new reference (vnode_release / dentry_release). */
 int      vfs_lookup(const char *path, vnode_t **out);              /* follows symlinks */
 int      vfs_lookup_no_follow(const char *path, vnode_t **out);    /* keeps a final symlink */
-/* Resolves all but the last component: *directory and the last name (VFS_NAME_MAX + 1 bytes). */
-int      vfs_lookup_parent(const char *path, vnode_t **directory, char *last_name);
+int      vfs_lookup_dentry(const char *path, int follow_final, struct dentry **out);
 uint32_t vfs_device_number(const vnode_t *vn);
 
-int      vfs_open (const char *path, int flags, vnode_t **out);
-void     vfs_close(vnode_t *vn);
-void     vfs_retain(vnode_t *vn);   /* extra reference released by vfs_close (open files, mappings) */
 int64_t  vfs_read (vnode_t *vn, void *buffer, uint64_t offset, uint64_t length);
 int64_t  vfs_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length);
 int      vfs_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *entry);
-int      vfs_create(const char *path, uint32_t mode, vnode_t **out);
+/* Creates path; *out (may be NULL) gets the new dentry with a reference. */
+int      vfs_create(const char *path, uint32_t mode, struct dentry **out);
 int      vfs_unlink(const char *path, int remove_directory);
 int      vfs_rename(const char *old_path, const char *new_path);
 int      vfs_symlink(const char *target, const char *path);
 int64_t  vfs_readlink(vnode_t *vn, char *buffer, uint64_t size);
 int      vfs_truncate(vnode_t *vnode, uint64_t size);
 int      vfs_sync(vnode_t *vn);     /* fsync, fdatasync and syncfs */
-int      vfs_sync_all(void);        /* sync: every mounted filesystem */
+int      vfs_sync_all(void);        /* sync, shutdown and reboot: every mounted filesystem */
 
+/* base + "/" + path (path alone when absolute), left for the walk to resolve "." and ".." after symlinks (Linux namei). */
+int      vfs_path_append(const char *base, const char *path, char *out);
 /* Absolute canonical form of path relative to base (both NUL-terminated); returns 0 or -ENAMETOOLONG. */
 int      vfs_path_join(const char *base, const char *path, char *out);

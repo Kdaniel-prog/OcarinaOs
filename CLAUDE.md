@@ -62,7 +62,7 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `kernel/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX ([docs/linux-abi.md](docs/linux-abi.md)) |
 | `kernel/windows` | PE64 loader + NT syscalls, handles |
 | `kernel/macos` | Mach-O loader + BSD/Mach traps |
-| `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs, sysfs (`/sys` device discovery), ext4 (read/write, journal), FAT16/32, exFAT, NTFS (read-only), name cache, `/dev` block nodes, disk and partition auto-mount at `/mnt/<device>` ([docs/filesystems.md](docs/filesystems.md)) |
+| `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs, sysfs (`/sys` device discovery), ext4 (read/write, journal), FAT16/32, exFAT, NTFS (read-only), refcounted vnodes and dentry cache, page cache with `msync` write-back, `/dev` block nodes, disk and partition auto-mount at `/mnt/<device>` ([docs/filesystems.md](docs/filesystems.md)) |
 | `kernel/block` | block device registry, sector I/O and flush shared by every disk driver, MBR/GPT partitions ([docs/drivers/storage.md](docs/drivers/storage.md)) |
 | `kernel/lib` | small shared helpers: CRC32 and CRC32C, sleeping locks, ChaCha20/BLAKE2s random generator (`random.c`), the one `memset` |
 | `kernel/drm` | Linux DRM ABI on `/dev/dri/card0` + `renderD128`: KMS, GEM, virtio-gpu ioctls ([docs/drivers/graphics.md](docs/drivers/graphics.md)) |

@@ -71,7 +71,6 @@ typedef struct {
 struct evdev_device {
     vnode_t      *vnode;
     int           number;
-    int           open_count;
     int           gone;
     char          name[EVDEV_NAME_LENGTH];
     input_id_t    id;
@@ -172,17 +171,14 @@ static void evdev_free(evdev_device_t *device) {
     kfree(device);
 }
 
-static int evdev_open(vnode_t *vnode, int flags) {
-    (void)flags;
-    evdev_device_t *device = vnode->private;
-    if (device->gone) return -ENODEV;
-    device->open_count++;
-    return 0;
+static int evdev_open(vnode_t *vnode, struct open_file *file) {
+    (void)file;
+    return ((evdev_device_t *)vnode->private)->gone ? -ENODEV : 0;
 }
 
-static void evdev_close(vnode_t *vnode) {
-    evdev_device_t *device = vnode->private;
-    if (--device->open_count == 0 && device->gone) evdev_free(device);
+/* After unplug the node is unlinked; open files and dentries keep the device until the last reference. */
+static void evdev_release(vnode_t *vnode) {
+    if (vnode_release_finish(vnode) && vnode->link_count == 0) evdev_free(vnode->private);
 }
 
 /* Never blocks: readers poll() first, as libevdev and the compositor do. */
@@ -265,7 +261,7 @@ static int64_t evdev_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) 
 }
 
 static vnode_ops_t evdev_operations = {
-    .open = evdev_open, .close = evdev_close, .read = evdev_read, .poll = evdev_poll, .ioctl = evdev_ioctl,
+    .open = evdev_open, .release = evdev_release, .read = evdev_read, .poll = evdev_poll, .ioctl = evdev_ioctl,
 };
 
 static void node_name(char name[12], int number) {
@@ -307,6 +303,7 @@ int evdev_register(evdev_device_t *device) {
     char name[12];
     node_name(name, number);
     device->vnode = ramfs_create_node(input_directory, name, VFS_TYPE_CHR, &evdev_operations, device);
+    vnode_release(input_directory);
     if (!device->vnode) { kfree(device); return -1; }
     device->number = number;
     numbers_in_use |= 1u << number;
@@ -318,11 +315,10 @@ void evdev_unregister(evdev_device_t *device) {
     if (!device->vnode) { kfree(device); return; }   /* never registered */
     char path[24] = "/dev/input/";
     node_name(path + 11, device->number);
-    vfs_unlink(path, 0);
     device->gone = 1;
     kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
     serial_puts("[evdev] ");
     serial_puts(path);
     serial_puts(" removed\n");
-    if (device->open_count == 0) evdev_free(device);
+    vfs_unlink(path, 0);   /* the device is freed with the node's last reference, maybe right here */
 }

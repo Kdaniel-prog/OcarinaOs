@@ -15,12 +15,12 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `task.c/h` | `linux_process_t` (pid, pgid, sid, credentials, fd table, address space, signal actions, children) and `linux_thread_t` (tid, signal mask, clear_child_tid, robust list, wait entry, futex waiter). `linux_spawn` starts a program from a VFS path. |
 | `process_syscalls.c` | clone/clone3/fork/vfork, execve/execveat, exit/exit_group, wait4/waitid, ids, pgid/sessions, arch_prctl, set_tid_address, prctl |
 | `exec.c`, `elf_loader.c/h` | execve: `#!` scripts, ELF64 static and `PT_INTERP` (dynamic loader) images, the initial stack with argv/envp/auxv |
-| `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise. |
+| `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise/msync. |
 | `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
 | `futex.c` | FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared) on 256 hashed buckets, robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec |
-| `fd.c/h` | Open file objects (shared by `dup` and `fork`), fd tables with `FD_CLOEXEC`, `file_wait_ready` |
+| `fd.c/h` | Open file descriptions (`open_file_t`, Linux `struct file`: vnode and dentry references, offset, flags; shared by `dup`, `fork` and `SCM_RIGHTS`), fd tables with `FD_CLOEXEC`, `fd_get_reference` for syscalls that sleep, `file_wait_ready` |
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
-| `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c` | 16 KiB pipes; AF_UNIX stream sockets with `SCM_RIGHTS`; AF_INET via the kernel TCP/IP stack |
+| `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c` | 16 KiB pipes (writes up to `PIPE_BUF` = 4096 bytes are atomic; the write end polls writable with 4096 bytes free, as on Linux); AF_UNIX stream sockets with `SCM_RIGHTS`; AF_INET via the kernel TCP/IP stack |
 | `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create |
 | `time.c`, `system_syscalls.c` | clocks, nanosleep; uname, sysinfo, rlimits, getrandom (ChaCha20 generator, [security.md](security.md#random-numbers-sec-5)) |
 | `umip.c` | SGDT/SIDT/SMSW emulation under UMIP, like Linux |
@@ -36,10 +36,10 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | Scheduling | sched_yield, sched_setaffinity, sched_getaffinity (real 64-CPU masks), getcpu, getpriority, setpriority (nice per thread, EEVDF weights) | done; no SCHED_FIFO/SCHED_RR |
 | Credentials | getuid/getgid/geteuid/getegid, setuid/setgid/setreuid/setregid/setresuid/setresgid, getresuid/getresgid, getgroups | single user: values are stored, nothing is checked |
 | Signals | rt_sigaction (SA_SIGINFO, SA_RESTART, SA_NODEFER, SA_RESETHAND, SA_ONSTACK, SA_RESTORER), rt_sigprocmask, rt_sigpending, rt_sigtimedwait, rt_sigsuspend, rt_sigreturn, sigaltstack, kill (pid, 0, -1, -pgid) | done; SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGTRAP from CPU faults; SIGCHLD on child exit |
-| Memory | mmap (anonymous, file, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_PRIVATE, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_GROWSDOWN; other flags are ignored), munmap, mprotect, mremap, brk, madvise (MADV_DONTNEED zeroes), mlock/munlock (accepted) | done; copy-on-write fork, private file pages shared through the page cache |
-| Files | read, write, pread64, pwrite64, readv, writev, preadv, pwritev, open, openat, creat, close, close_range, lseek, stat, fstat, lstat, newfstatat, statx, access, faccessat, faccessat2, getdents64, truncate, ftruncate, mkdir(at), rmdir, unlink(at), rename(at/at2), symlink(at), readlink(at), chdir, fchdir, getcwd, utimensat, sync, syncfs, fsync, fdatasync, ioctl (TCGETS, TIOCGWINSZ, FIONBIO, FIOCLEX, FIONCLEX, FIONREAD), chmod/fchmod/fchmodat, chown/lchown/fchownat | done; `stat`/`statx` report `st_rdev` for device nodes (DRM 226:0 and 226:128); modes and owners are kept in memory only, nothing checks them; the sync calls write the filesystem back and flush the disk cache ([filesystems.md](filesystems.md#durability-and-corrupt-disks)) |
+| Memory | mmap (anonymous, file, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_PRIVATE, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_GROWSDOWN; other flags are ignored), munmap, mprotect, mremap, brk, madvise (MADV_DONTNEED zeroes), msync (MS_SYNC, MS_ASYNC, MS_INVALIDATE), mlock/munlock (accepted) | done; copy-on-write fork, private file pages shared through the page cache, shared disk-file mappings written back by msync and fsync |
+| Files | read, write, pread64, pwrite64, readv, writev, preadv, pwritev, open, openat, creat, close, close_range (`CLOSE_RANGE_CLOEXEC`, `CLOSE_RANGE_UNSHARE`), lseek, stat, fstat, lstat, newfstatat, statx, access, faccessat, faccessat2, getdents64, truncate, ftruncate, mkdir(at), rmdir, unlink(at), rename(at/at2), symlink(at), readlink(at), chdir, fchdir, getcwd, utimensat, sync, syncfs, fsync, fdatasync, ioctl (TCGETS, TIOCGWINSZ, FIONBIO, FIOCLEX, FIONCLEX, FIONREAD), chmod/fchmod/fchmodat, chown/lchown/fchownat | done; `pread`/`pwrite`/`preadv`/`pwritev` never move the shared file offset (`pwrite` appends on `O_APPEND` files, as on Linux); paths keep `..` until the walk has resolved the symlinks before it, and the cwd is stored as the canonical name of its dentry; a last component of `.` or `..` gives the Linux errors (`rmdir`: EINVAL/ENOTEMPTY, `unlink`: EISDIR, create: EEXIST, rename: EBUSY); `rename` refuses a directory into its own subtree (EINVAL) and mismatched types (ENOTDIR/EISDIR); `stat`/`statx` report `st_rdev` for device nodes (DRM 226:0 and 226:128); modes and owners are kept in memory only, nothing checks them; the sync calls write the filesystem back and flush the disk cache ([filesystems.md](filesystems.md#durability-and-corrupt-disks)) |
 | Descriptors | dup, dup2, dup3, fcntl (F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_GETLK, F_SETLK, F_SETLKW, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW), flock, pipe, pipe2 | done; locks see [File locks](#file-locks) |
-| Events | poll, ppoll, select, pselect6, epoll_create(1), epoll_ctl, epoll_wait, epoll_pwait, epoll_pwait2, eventfd, eventfd2 (EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC), timerfd_create/settime/gettime (TFD_TIMER_ABSTIME), memfd_create | done; level-triggered epoll, EPOLLET and EPOLLONESHOT are accepted |
+| Events | poll, ppoll, select, pselect6, epoll_create(1), epoll_ctl, epoll_wait, epoll_pwait, epoll_pwait2, eventfd, eventfd2 (EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC), timerfd_create/settime/gettime (TFD_TIMER_ABSTIME), memfd_create | done; an epoll interest belongs to the open file and goes away with its last release (Linux `eventpoll_release`); nesting loops and more than 4 levels give `ELOOP`; EPOLLET reports a ready file again only after new I/O (a global I/O sequence, so an unrelated event can repeat an edge); EPOLLONESHOT. All waiters still share one I/O wait queue (REV-6) |
 | Sockets | socket, socketpair, bind, listen, accept, accept4, connect, sendto, recvfrom, sendmsg, recvmsg (SCM_RIGHTS, MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_PEEK), shutdown, getsockname, getpeername, setsockopt, getsockopt | AF_UNIX stream done; AF_INET TCP/UDP through the kernel stack; AF_NETLINK not yet (`socket` fails with `EAFNOSUPPORT`; needed by `iw`/`wpa_supplicant`, see [Wi-Fi](drivers/linux-driver-compatibility.md#networking-and-wi-fi)) |
 | Time | clock_gettime (MONOTONIC, REALTIME, BOOTTIME, *_RAW, *_COARSE, PROCESS/THREAD_CPUTIME_ID), clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time | done; nanosecond clocks, sleeps wake within about 0.3 ms; no vDSO |
 | System | uname, sysinfo, getrlimit, setrlimit, prlimit64, getrandom | done |
@@ -105,7 +105,10 @@ SIGILL or SIGTRAP through `idt_set_exception_hook`.
 `address_space_t` keeps a sorted list of regions (start, end, protection, flags, backing vnode and offset). Pages are
 mapped on first touch by `address_space_handle_fault`. File mappings read from the vnode on fault. `MAP_SHARED` file
 mappings of mappable vnodes (memfd, `/dev/shm`, `/dev/fb0`) map the backing pages themselves, so writes show up in the
-file. `brk` grows a dedicated heap region.
+file. `MAP_SHARED` mappings of ext4, FAT and exFAT files map page cache pages; `munmap`, exit and `msync` pass the
+CPU's dirty bits to the page cache, and `msync(MS_SYNC)`, `fsync` and `sync` write those pages to the disk
+([filesystems.md](filesystems.md#durability-and-corrupt-disks)). A region holds a vnode reference, so a mapped file
+stays alive after `close` and `unlink`. `brk` grows a dedicated heap region.
 
 **Layout and ASLR (SEC-6).** Every `execve` picks a new layout (`address_space_choose_layout`) with the same entropy
 as Linux x86-64:
@@ -135,7 +138,9 @@ timeouts still count in 10 ms ticks.
   `WAIT_TIMED_OUT`. Futexes, `wait4` and vfork use their own queues.
 - File readiness (pipes, sockets, eventfd, timerfd, epoll) uses one global queue: `linux_io_wait(deadline)` and
   `linux_io_notify()`. Waiters re-check their condition after every notify. `file_wait_ready(file, events)` turns this
-  into blocking read/write with `O_NONBLOCK` (`-EAGAIN`) and signal (`-ERESTARTSYS`) handling. Timers (timerfd,
+  into blocking read/write with `O_NONBLOCK` (`-EAGAIN`) and signal (`-ERESTARTSYS`) handling. `MSG_DONTWAIT`
+  sets `call_nonblocking` on the calling thread for that one call (`file_nonblocking`), so it never changes the
+  shared open file another thread may be blocked on. Timers (timerfd,
   sockets whose peer lives in the kernel, the TCP/IP stack) have no notify source yet, so those waiters also wake on
   the next tick that matters.
 

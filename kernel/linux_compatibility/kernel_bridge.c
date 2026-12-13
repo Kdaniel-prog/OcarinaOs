@@ -225,17 +225,17 @@ int linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pc
 
 long linux_compatibility_file_size(const char *path) {
     vnode_t *file;
-    if (vfs_open(path, VFS_O_RDONLY, &file) != 0) return -1;
+    if (vfs_lookup(path, &file) != 0) return -1;
     int64_t size = file->size;
-    vfs_close(file);
+    vnode_release(file);
     return size;
 }
 
 int linux_compatibility_file_read(const char *path, void *buffer, unsigned long size) {
     vnode_t *file;
-    if (vfs_open(path, VFS_O_RDONLY, &file) != 0) return 0;
+    if (vfs_lookup(path, &file) != 0) return 0;
     int64_t bytes_read = vfs_read(file, buffer, 0, size);
-    vfs_close(file);
+    vnode_release(file);
     return bytes_read == (int64_t)size;
 }
 

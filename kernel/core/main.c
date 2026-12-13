@@ -322,7 +322,10 @@ void __attribute__((no_stack_protector)) kmain(void) {
     linux_start("/boot/hello");
     /* A disk can carry a boot script (used by make test, see docs/filesystems.md). */
     vnode_t *autostart;
-    if (vfs_lookup(AUTOSTART_PATH, &autostart) == 0) linux_start(AUTOSTART_PATH);
+    if (vfs_lookup(AUTOSTART_PATH, &autostart) == 0) {
+        vnode_release(autostart);
+        linux_start(AUTOSTART_PATH);
+    }
     /* 1: wintest.exe (Windows PE) */
     if ((m = get_module(1))) windows_exec(m->address, (size_t)m->size);
     /* 2: mactest (Mach-O) */

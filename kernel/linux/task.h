@@ -105,6 +105,7 @@ typedef struct linux_thread {
     uint64_t              robust_list_head;
     int                   sleeping;                /* in linux_sleep(): signals wake it */
     int                   killed;                  /* exit at the next return to user mode */
+    int                   call_nonblocking;        /* MSG_DONTWAIT of the running socket call, never stored in the file */
     linux_wait_entry_t    wait_entry;              /* used while sleeping on a linux_wait_queue_t */
     futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT */
 } linux_thread_t;

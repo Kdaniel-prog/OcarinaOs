@@ -106,11 +106,11 @@ static int64_t sys_NtCreateFile(uint64_t handle_ptr, uint64_t access,
     int flags = VFS_O_RDONLY;
     if (access & 0x40000000) flags = VFS_O_RDWR;   /* GENERIC_WRITE bit */
 
-    int r = vfs_open(path, flags, &vn);
+    int r = vfs_lookup(path, &vn);
     if (r < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
 
     int idx = ipc_alloc(vn, flags);
-    if (idx < 0) return STATUS_NOT_IMPLEMENTED;
+    if (idx < 0) { vnode_release(vn); return STATUS_NOT_IMPLEMENTED; }
 
     int64_t h = ipc_fd_to_handle(idx);
     if (handle_ptr && put_user(h, handle_ptr) < 0) return STATUS_ACCESS_VIOLATION;
@@ -160,7 +160,7 @@ static int64_t sys_NtClose(uint64_t handle, uint64_t _a2, uint64_t _a3,
     int fd = ipc_handle_to_fd((int64_t)handle);
     if (fd >= 0) {
         ipc_file_t *f = ipc_get(fd);
-        if (f) { vfs_close(f->vnode); ipc_free(fd); }
+        if (f) { vnode_release(f->vnode); ipc_free(fd); }
     }
     return STATUS_SUCCESS;
 }

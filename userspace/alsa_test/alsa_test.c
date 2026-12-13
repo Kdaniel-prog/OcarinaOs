@@ -15,6 +15,7 @@
 #define TIMER_TICKS            2
 #define POLL_TIMEOUT_MILLISECONDS 2000
 #define ELEMENT_SPACE          8
+#define ERROR_BUSY             16       /* EBUSY */
 #define BOUNDARY_LIMIT         0x7FFFFFFFFFFFFFFFull
 #define TLV_HEADER_WORDS       2
 
@@ -177,6 +178,12 @@ static int pcm_play(int pcm) {
 static int pcm_test(void) {
     int pcm = (int)sys_open("/dev/snd/pcmC0D0p", O_RDWR);
     if (pcm < 0) return fail("open /dev/snd/pcmC0D0p");
+    int64_t second = sys_open("/dev/snd/pcmC0D0p", O_RDWR);   /* busy: must fail and leave the first stream alone */
+    if (second != -ERROR_BUSY) {
+        if (second >= 0) sys_close((int)second);
+        sys_close(pcm);
+        return fail("second open of a busy PCM is not EBUSY");
+    }
     int32_t version = 0;
     struct snd_pcm_info info;
     uint64_t buffer_frames = 0;

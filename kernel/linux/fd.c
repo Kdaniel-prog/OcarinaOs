@@ -1,5 +1,6 @@
 #include "fd.h"
 #include "file_lock.h"
+#include "../../kernel/vfs/dentry.h"
 #include "task.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
@@ -25,8 +26,9 @@ void open_file_retain(open_file_t *file) { file->reference_count++; }
 void open_file_release(open_file_t *file) {
     if (--file->reference_count > 0) return;
     file_lock_release_description_locks(file);
+    if (file->epoll_watchers) epoll_forget_file(file);
     if (file->operations && file->operations->release) file->operations->release(file);
-    kfree(file->path);
+    kfree(file->anonymous_name);
     kfree(file);
 }
 
@@ -103,22 +105,56 @@ static int64_t vnode_file_ioctl(open_file_t *file, uint64_t request, uint64_t ar
     vnode_t *vn = file->vnode;
     return (vn->ops && vn->ops->ioctl) ? vn->ops->ioctl(vn, request, argument) : -ENOTTY;
 }
-static void vnode_file_release(open_file_t *file) { vfs_close(file->vnode); }
+static void vnode_file_release(open_file_t *file) {
+    vnode_t *vnode = file->vnode;
+    if (vnode->ops && vnode->ops->close && !(file->status_flags & O_PATH)) vnode->ops->close(vnode, file);
+    dentry_release(file->dentry);
+    vnode_release(vnode);
+}
 
 static const file_operations_t vnode_file_operations = {
     .read = vnode_file_read, .write = vnode_file_write, .poll = vnode_file_poll,
     .ioctl = vnode_file_ioctl, .release = vnode_file_release,
 };
 
-int open_file_from_vnode(vnode_t *vn, const char *path, uint32_t status_flags, open_file_t **out) {
-    char *path_copy = kmalloc(string_length(path) + 1);
-    open_file_t *file = open_file_create(&vnode_file_operations, status_flags, vn->type);
-    if (!path_copy || !file) { kfree(path_copy); kfree(file); return -ENOMEM; }
-    string_copy(path_copy, path, string_length(path) + 1);
-    vfs_retain(vn);
-    file->vnode = vn;
-    file->path  = path_copy;
+/* New open file description on vnode; the driver's open runs here and its error goes back to the caller. */
+static int open_file_attach(vnode_t *vnode, uint32_t status_flags, open_file_t **out) {
+    open_file_t *file = open_file_create(&vnode_file_operations, status_flags, vnode->type);
+    if (!file) return -ENOMEM;
+    if (vnode->ops && vnode->ops->open && !(status_flags & O_PATH)) {   /* O_PATH opens never reach the driver */
+        int result = vnode->ops->open(vnode, file);
+        if (result < 0) { kfree(file); return result; }
+    }
+    vnode_retain(vnode);
+    file->vnode = vnode;
     *out = file;
+    return 0;
+}
+
+int open_file_from_dentry(dentry_t *dentry, uint32_t status_flags, open_file_t **out) {
+    int result = open_file_attach(dentry->vnode, status_flags, out);
+    if (result == 0) {
+        dentry_retain(dentry);
+        (*out)->dentry = dentry;
+    }
+    return result;
+}
+
+int open_file_from_vnode(vnode_t *vnode, const char *name, uint32_t status_flags, open_file_t **out) {
+    char *copy = kmalloc(string_length(name) + 1);
+    if (!copy) return -ENOMEM;
+    string_copy(copy, name, string_length(name) + 1);
+    int result = open_file_attach(vnode, status_flags, out);
+    if (result < 0) kfree(copy);
+    else (*out)->anonymous_name = copy;
+    return result;
+}
+
+int open_file_path(const open_file_t *file, char *buffer, uint64_t size) {
+    if (file->dentry) return dentry_path(file->dentry, buffer, size);
+    if (!file->anonymous_name) return -ENOENT;
+    if (string_length(file->anonymous_name) + 1 > size) return -ENAMETOOLONG;
+    string_copy(buffer, file->anonymous_name, size);
     return 0;
 }
 
@@ -200,6 +236,12 @@ open_file_t *fd_get(fd_table_t *table, int fd) {
     return table->files[fd];
 }
 
+open_file_t *fd_get_reference(fd_table_t *table, int fd) {
+    open_file_t *file = fd_get(table, fd);
+    if (file) open_file_retain(file);
+    return file;
+}
+
 int fd_close(fd_table_t *table, int fd) {
     open_file_t *file = fd_get(table, fd);
     if (!file) return -EBADF;
@@ -209,11 +251,16 @@ int fd_close(fd_table_t *table, int fd) {
     return 0;
 }
 
+int file_nonblocking(const open_file_t *file) {
+    linux_thread_t *thread = linux_current_thread();
+    return (file->status_flags & O_NONBLOCK) || (thread && thread->call_nonblocking);
+}
+
 int file_wait_ready(open_file_t *file, int events) {
     for (;;) {
         int ready = file->operations->poll ? file->operations->poll(file) : events;
         if (ready & (events | POLLERR | POLLHUP)) return 0;
-        if (file->status_flags & O_NONBLOCK) return -EAGAIN;
+        if (file_nonblocking(file)) return -EAGAIN;
         uint64_t deadline = file->operations->next_event_tick ? file->operations->next_event_tick(file) : 0;
         if (linux_io_wait(deadline) == WAIT_INTERRUPTED) return -ERESTARTSYS;
     }
