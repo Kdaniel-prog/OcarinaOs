@@ -239,10 +239,9 @@ void kmain(void) {
     (void)tmp_dir;
     if (etc_dir) {
         ramfs_create_file(etc_dir, "hostname", "ocarina\n", 8);
+        /* /etc/resolv.conf comes from the DHCP lease (kernel/net/core/dhcp.c). */
         ramfs_create_file(etc_dir, "hosts",
-            "127.0.0.1 localhost\n::1 localhost\n10.0.2.15 ocarina\n", 52);
-        ramfs_create_file(etc_dir, "resolv.conf",
-            "nameserver 10.0.2.3\n", 20);
+            "127.0.0.1 localhost\n127.0.1.1 ocarina\n::1 localhost\n", 52);
         ramfs_create_file(etc_dir, "nsswitch.conf",
             "hosts: files dns\npasswd: files\ngroup: files\n", 45);
         ramfs_create_file(etc_dir, "ld.so.conf",
