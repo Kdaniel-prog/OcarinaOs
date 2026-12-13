@@ -5,8 +5,8 @@
 *.elf
 /iso/
 /ocarina.iso
-/ocarina-stack-self-test.iso
-/iso-stack-self-test/
+/ocarina-*-self-test.iso
+/iso-*-self-test/
 /disk.img
 /userspace/hello
 /userspace/mactest
