@@ -222,7 +222,7 @@ stream.readline()
 for command in [{"execute": "qmp_capabilities"}] + [{"execute": "device_del", "arguments": {"id": name}} for name in sys.argv[2:]]:
     stream.write(json.dumps(command) + "\n")
     stream.flush()
-    stream.readline()
+    while "event" in json.loads(stream.readline()): pass   # wait for the reply: QEMU drops queued commands on disconnect
 PYTHON
 }
 
