@@ -22,6 +22,8 @@
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/lib/random.h"
+#include "../../kernel/mm/kernel_stack.h"
+#include "stack_protector.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/sched/process.h"
 #include "../../kernel/linux/syscall.h"
@@ -152,7 +154,7 @@ static void post_splash_launch(void) {
 
 
 /* ── Kernel entry point ─────────────────────────────────────────────────── */
-void kmain(void) {
+void __attribute__((no_stack_protector)) kmain(void) {
     serial_init();
     fb_set_silent(1);
 
@@ -166,6 +168,7 @@ void kmain(void) {
 
     pmm_init(limine_memmap_request.response, limine_hhdm_request.response->offset);
     vmm_init(limine_hhdm_request.response->offset);
+    kernel_stack_initialize();
     cpu_initialize_current(0);
     idt_initialize();
     exception_table_initialize();
@@ -178,6 +181,7 @@ void kmain(void) {
     io_apic_initialize();
     system_timer_initialize();
     random_initialize();
+    stack_protector_initialize();
     tlb_initialize();
     sched_init();
     smp_initialize(sched_idle);
@@ -308,6 +312,7 @@ void kmain(void) {
 
     vmm_check_kernel_mappings();
     serial_puts("[OcarinaOs] All subsystems ready.\n");
+    stack_self_test_start();
     boot_splash_step(100, "Starting userspace...");
 
     /* ── Launch userspace modules ───────────────────────────────────── */

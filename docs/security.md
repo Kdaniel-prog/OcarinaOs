@@ -119,6 +119,31 @@ Each `execve` randomizes the PIE base, the mmap area and dynamic loader, the sta
 brk start, with Linux's entropy. The table and the `ADDR_NO_RANDOMIZE` opt-out are in
 [linux-abi.md](linux-abi.md#memory). Static non-PIE programs keep their code at the link address, as on Linux.
 
+## Kernel stacks (SEC-7)
+- **Guard pages**: every thread's 16 KiB kernel stack comes from `kernel/mm/kernel_stack.c`, a range of its own at
+  `0xFFFFFE0000000000` (PML4 entry 508, reserved before the first page map copies the kernel half). Each 32 KiB slot is
+  16 KiB of unmapped guard pages below 16 KiB of stack, built from single pages (no contiguous allocation). The FXSAVE
+  area moved from the bottom of the stack into `thread_t`. Stack addresses are not in the HHDM, so `virt_to_phys` on a
+  stack buffer is wrong; DMA uses `dma.c` buffers. Freed slots wait in a 32-entry quarantine, and one
+  `tlb_shootdown_kernel` makes them reusable, so no CPU keeps a stale entry for a slot's new pages. The bootstrap
+  CPU's boot stack and the application processors' start stacks stay in the HHDM: Limine's page tables, live when an AP
+  starts, do not map the stack range.
+- **IST stacks**: #DF, NMI and #MC switch to per-CPU stacks of their own (IST 1-3, guarded slots too), so they work
+  when RSP is in a guard page or, for NMI and #MC, still a user value. A kernel #PF in a guard page, or the #DF it
+  becomes when RSP itself is there (CR2 keeps the address), prints `[EXCEPTION] kernel stack overflow  cr2=…` and
+  halts instead of triple-faulting. NMI, #DF and #MC are fatal: they never take the kernel lock (B49), never run the
+  personality hook and halt.
+- **Stack protector**: the kernel and the Linux shim build with `-fstack-protector-strong
+  -mstack-protector-guard=global`. `kernel/core/stack_protector.c` seeds `__stack_chk_guard` from the random generator
+  in `kmain` (marked `no_stack_protector`, it is the only function live at that moment) before any other thread
+  exists; `__stack_chk_fail` prints `[EXCEPTION] stack protector: kernel stack corrupted, return address …` and halts.
+  The ticket asked for a per-CPU canary; one global value is used because threads migrate between CPUs in the middle
+  of a function, and a per-thread canary at `%gs:` (Linux's way) would be wrong in early boot and in NMIs before
+  `swapgs`.
+- **Zeroed locals**: `-ftrivial-auto-var-init=zero` zeroes every automatic variable, so no stale stack data leaks to
+  user space through padding or a short copy. GCC emits `memset` calls for large locals; `kernel/lib/memory.c` has
+  the one `memset` (`rep stosb`) shared by the kernel and the Linux shim.
+
 ## CPU protection bits
 `cpu_enable_features` (`hal/cpu/cpu.c`) sets, on every CPU, whatever CPUID leaf 7 reports:
 - **SMEP** (CR4 bit 20): the kernel faults instead of executing a user page.
@@ -164,6 +189,10 @@ The bootstrap CPU prints what it enabled, for example `[CPU] SMEP SMAP UMIP on`,
 - `OCARINA-ABI-IOVEC-OK` (step 6): a second thread flips `iov_base` between a buffer and a kernel address during 2000
   `preadv` calls, each of which must return the full count or `EFAULT`; `readv` with 1025 entries is `EINVAL`,
   `sendmsg` with `msg_iovlen = 2^60` is `EMSGSIZE` and a `cmsg_len` past the control buffer is `EINVAL`.
+- Step 15 (`OCARINA-STACK-GUARD-OK`): `make iso-stack-self-test` builds the same ISO with the kernel command line
+  `ocarina.self_test=stack`. After `All subsystems ready` a kernel thread overruns a protected array (the step expects
+  `[EXCEPTION] stack protector`), then `__stack_chk_fail` recurses with 512-byte frames until the guard page: the #DF
+  on its IST stack prints `[EXCEPTION] kernel stack overflow` and `OCARINA-STACK-GUARD-OK`.
 - Steps 3, 6, 9, 10, 11 and 12 boot with `-cpu qemu64,+smep,+smap,+umip,+rdrand,+rdseed`, so any kernel access to user memory outside
   the helpers halts with `[EXCEPTION]` and fails the step. Steps 2 and 4 keep the default CPU to cover the path without
   SMAP. Step 6 also greps `[CPU] SMEP SMAP UMIP on`.

@@ -47,7 +47,7 @@ ISA-compatible routing (see below).
 Every device vector enters `interrupt_common` (`hal/cpu/irq.asm`). The stub does `swapgs` when it interrupted ring 3,
 saves a full `trap_frame_t` and calls `interrupt_dispatch(frame)`. That function runs the registered handler and
 then sends the LAPIC EOI. A handler has the type `void handler(void *context)`. It runs with interrupts disabled on the
-interrupted thread's kernel stack (4 KiB), so it must be short, must not block and must not allocate. To hand work to a
+interrupted thread's kernel stack (16 KiB, with a guard page below), so it must be short, must not block and must not allocate. To hand work to a
 thread, wake a wait queue. On the way back to ring 3 the stub lets the scheduler switch threads and deliver signals.
 
 ISA devices call `idt_register_handler(IDT_VECTOR_LEGACY_IRQ_BASE + irq, handler, context)`, then

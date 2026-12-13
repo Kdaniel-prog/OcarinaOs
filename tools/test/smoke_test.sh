@@ -7,6 +7,7 @@ source tools/test/boot_helpers.sh
 WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never raise it
 BOOT_TIMEOUT_SECONDS=180 # upper bound only (headroom for a loaded host); a healthy boot stops after its last expected line
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
+STACK_SELF_TEST_TIMEOUT_SECONDS=60   # the guest halts after its self-test, so QEMU always runs until this timeout
 FIRMWARE=/usr/share/ovmf/OVMF.fd
 PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED
 work_directory=$(mktemp -d)
@@ -161,6 +162,11 @@ mesa_venus_checks=(
     "[vulkan-test] device: Virtio-GPU Venus|Vulkan: Mesa Venus finds the virtio-gpu device"
     "[vulkan-test] triangle rendered and read back correctly|Vulkan: triangle drawn through Venus, pixel read back"
 )
+stack_checks=(
+    "[EXCEPTION] stack protector: kernel stack corrupted|stack protector: a corrupted canary is caught"
+    "[EXCEPTION] kernel stack overflow|guard page: a kernel stack overflow is reported instead of a triple fault"
+    "OCARINA-STACK-GUARD-OK|guard page: the overflow ran into the self-test thread's guard page"
+)
 VENUS_DEVICE="virtio-vga-gl,blob=true,hostmem=1G,venus=true"
 
 write_expected_lines() {  # write_expected_lines <file> <checks...>
@@ -274,6 +280,8 @@ if [ -f third_party/linux/source/.fetched ]; then
         grep -E 'error' "$work_directory/linux_build.log" | head -20
     fi
 fi
+stack_self_test_available=0
+if make iso-stack-self-test >"$work_directory/stack_build.log" 2>&1; then stack_self_test_available=1; fi
 virgl_available=0
 if [ -f "$FIRMWARE" ] && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-vga-gl"'; then virgl_available=1; fi
 
@@ -328,6 +336,10 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 &
 fi
 
+if [ "$stack_self_test_available" -eq 1 ]; then
+    timeout "$STACK_SELF_TEST_TIMEOUT_SECONDS" qemu-system-x86_64 -machine pc -cpu "$PROTECTED_CPU" -m 512M -nic none \
+        -cdrom ocarina-stack-self-test.iso -display none -no-reboot -serial file:"$work_directory/stack.log" >/dev/null 2>&1 &
+fi
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
     -machine pc -cdrom ocarina.iso -m 512M -net nic,model=e1000 -net user &
 boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/uefi.expected" -- \
@@ -491,6 +503,14 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
     expect_no_crash "$work_directory/wifi.log" "no CPU exception or panic (Wi-Fi)"
 else
     echo "  SKIP Wi-Fi (run make linux-compatibility-fetch first)"
+fi
+
+echo "== 15. Kernel stack protection (ocarina.self_test=stack: canary, guard page, IST double-fault stack)"
+if [ "$stack_self_test_available" -eq 1 ]; then
+    report_checks "$work_directory/stack.log" "${stack_checks[@]}"
+else
+    report FAIL "stack self-test ISO build"
+    tail -5 "$work_directory/stack_build.log"
 fi
 
 echo

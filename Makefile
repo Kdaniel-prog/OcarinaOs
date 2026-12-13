@@ -11,7 +11,8 @@ KERNEL_DEBUG_HEAP ?= 0
 
 CFLAGS  := -std=c11 -O2 -Wall -Wextra \
            -DSCREEN_W=$(SCREEN_W) -DSCREEN_H=$(SCREEN_H) -DHEAP_DEBUG=$(KERNEL_DEBUG_HEAP) \
-           -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+           -ffreestanding -fstack-protector-strong -mstack-protector-guard=global -ftrivial-auto-var-init=zero \
+           -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel \
            -Ikernel -Ihal -Ihal/bus -Ihal/cpu -Ihal/display -Ihal/input -Ihal/audio -Ihal/net -Ihal/storage -Ihal/platform \
@@ -25,7 +26,7 @@ NASMFLAGS := -f elf64
 
 # ── Kernel sources ────────────────────────────────────────────────────────────
 
-C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
+C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_protector.c \
             hal/platform/serial.c \
             hal/display/fb.c \
             hal/display/gfx.c \
@@ -82,9 +83,11 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/lib/chacha20.c \
             kernel/lib/blake2s.c \
             kernel/lib/random.c \
+            kernel/lib/memory.c \
             kernel/mm/dma.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
+            kernel/mm/kernel_stack.c \
             kernel/mm/user_memory.c \
             kernel/sched/sched.c \
             kernel/sched/process.c \
@@ -174,7 +177,8 @@ LINUX_COMPATIBILITY_LIBRARY   := $(LINUX_COMPATIBILITY_DIRECTORY)/linux_compatib
 LINUX_COMPATIBILITY_OBJECTS := $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge.o
 
 # Linux code needs GNU C and Linux's own code-generation flags (the rest is in upstream/upstream.mk).
-LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \
+                                   -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel \
            -fno-strict-aliasing -fno-common -fno-delete-null-pointer-checks -fno-strict-overflow \
            -fno-tree-loop-distribute-patterns -D__KERNEL__ -MMD -MP
@@ -238,7 +242,7 @@ ALSA_TEST_OBJS := userspace/alsa_test/start.o \
                   userspace/alsa_test/alsa_test.o
 ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
 
-.PHONY: all clean iso run run-uefi run-uefi-3d userspace disk test
+.PHONY: all clean iso iso-stack-self-test run run-uefi run-uefi-3d userspace disk test
 
 all: $(KERNEL) userspace
 
@@ -409,6 +413,15 @@ iso: $(KERNEL) userspace
 	$(call iso_create,iso,$(ISO))
 	@echo "[ISO] $(ISO) ready."
 
+# After make iso: the same tree with the kernel command line ocarina.self_test=stack (smoke step 15, docs/security.md).
+STACK_SELF_TEST_ISO := ocarina-stack-self-test.iso
+
+iso-stack-self-test:
+	rm -rf iso-stack-self-test && cp -r iso iso-stack-self-test
+	sed -i 's|^\( *\)path: boot():/kernel/ocarina.elf|&\n\1cmdline: ocarina.self_test=stack|' iso-stack-self-test/boot/limine/limine.conf
+	$(call iso_create,iso-stack-self-test,$(STACK_SELF_TEST_ISO))
+	rm -rf iso-stack-self-test
+
 # ── Disk image ────────────────────────────────────────────────────────────────
 
 DISK_IMG := disk.img
@@ -474,7 +487,7 @@ test:
 	bash tools/test/smoke_test.sh
 
 clean:
-	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO) \
+	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO) $(STACK_SELF_TEST_ISO) \
 	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
