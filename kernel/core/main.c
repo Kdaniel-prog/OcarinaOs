@@ -28,6 +28,7 @@
 #include "../../kernel/sched/process.h"
 #include "../../kernel/linux/syscall.h"
 #include "../../kernel/linux/task.h"
+#include "../../kernel/linux/cgroup.h"
 #include "../../kernel/windows/pe_loader.h"
 #include "../../kernel/windows/nt_syscall.h"
 #include "../../kernel/vfs/vfs.h"
@@ -200,6 +201,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     vnode_t *sys_dir  = ramfs_mkdir(ramfs_root(), "sys");  sysfs_initialize(sys_dir);   /* before devfs: DRM adds its devices */
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);
+    cgroup_initialize();   /* after /sys and /proc: mounts /sys/fs/cgroup, adds /proc/self/cgroup */
     vnode_t *run_dir  = ramfs_mkdir(ramfs_root(), "run");
     if (run_dir) ramfs_mkdir(run_dir, "ocarina");
     boot_splash_step(52, "Device and proc filesystems...");

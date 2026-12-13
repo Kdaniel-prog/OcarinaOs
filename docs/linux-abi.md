@@ -18,6 +18,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise/msync. |
 | `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
 | `futex.c` | FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared) on 256 hashed buckets, `futex_waitv`, robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec; `futex.h` holds the internals shared with `futex_priority_inheritance.c` (LOCK_PI/LOCK_PI2/TRYLOCK_PI/UNLOCK_PI/WAIT_REQUEUE_PI/CMP_REQUEUE_PI) |
+| `cgroup.c/h`, `cgroup_filesystem.c`, `cgroup_controllers.c`, `cgroup_internal.h` | cgroup v2: the hierarchy and membership, the cgroup2 filesystem at `/sys/fs/cgroup` and `/proc/self/cgroup`, the cpu and pids controllers ([cgroup v2](#cgroup-v2)) |
 | `ntsync.c/h` | `/dev/ntsync` (char 10:125), Wine's NT synchronization objects ([ntsync](#ntsync)) |
 | `fd.c/h` | Open file descriptions (`open_file_t`, Linux `struct file`: vnode and dentry references, offset, flags; shared by `dup`, `fork` and `SCM_RIGHTS`), growable fd tables with `FD_CLOEXEC` ([Descriptor table](#descriptor-table)), `fd_get_reference` for syscalls that sleep, `file_wait_ready` |
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
@@ -32,7 +33,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 ## Syscall coverage
 | Area | Syscalls | Status |
 |------|----------|--------|
-| Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT; SYSVSEM, PTRACE, UNTRACED, DETACHED and IO are accepted; namespace, pidfd and cgroup flags fail with `EINVAL`), clone3, set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
+| Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT; SYSVSEM, PTRACE, UNTRACED, DETACHED and IO are accepted; namespace and pidfd flags fail with `EINVAL`), clone3 (also `CLONE_INTO_CGROUP`; `set_tid` gives `EPERM`), set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
 | Futex | futex: WAIT, WAKE, WAKE_OP, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, LOCK_PI, LOCK_PI2, TRYLOCK_PI, UNLOCK_PI, WAIT_REQUEUE_PI, CMP_REQUEUE_PI, with and without FUTEX_PRIVATE_FLAG; futex_waitv (449) | done; PI futexes hand the lock over but do not boost priority yet (S2) |
 | Processes | fork, vfork, execve, execveat, personality (ADDR_NO_RANDOMIZE), wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME), getrusage | done |
 | Scheduling | sched_yield, sched_setaffinity, sched_getaffinity (real 64-CPU masks), getcpu, getpriority, setpriority (nice per thread, EEVDF weights) | done; no SCHED_FIFO/SCHED_RR |
@@ -134,6 +135,44 @@ per-wait marker instead of a scan), a satisfied wait reports success even if a s
 same time, and a signal otherwise gives `ERESTARTSYS`. Test: `OCARINA-ABI-NTSYNC-OK` (the cases of the Linux
 selftest `tools/testing/selftests/drivers/ntsync`: object states, wait-any and wait-all, wake-ups from other
 threads, alerts, closing objects during a wait).
+
+## cgroup v2
+The unified hierarchy (Linux `Documentation/admin-guide/cgroup-v2.rst`) is mounted at `/sys/fs/cgroup`, and
+`/proc/self/cgroup` reads `0::/path`, as on a cgroup2-only Linux. The interface follows what systemd needs (the list
+in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cpu.max`, `cpu.weight`, `pids.max`).
+- **Tree:** a `cgroup_t` per directory. Children are found by name in an AVL tree and listed in readdir order from an
+  `id_table` (the readdir cursor is the child id, so a listing survives a concurrent `mkdir` or `rmdir`). Interface files
+  get a vnode on lookup that holds a cgroup reference. A cgroup lives while it is linked, has children, processes, or
+  open files; after `rmdir` it counts as a dying descendant until then.
+- **Core files:** `cgroup.procs` (write a pid, a thread id of the group, or 0 for the writer: the whole process moves),
+  `cgroup.threads` (moving a single thread to another cgroup is `EOPNOTSUPP`: there are no threaded cgroups),
+  `cgroup.controllers`, `cgroup.subtree_control` (`+name`/`-name`; an unknown name is `EINVAL`, a controller the parent
+  does not offer `ENOENT`, enabling it in a non-root cgroup with processes or disabling it while a child still enables
+  it `EBUSY`), `cgroup.events` (`populated`, `frozen 0`), `cgroup.type` (`domain`; `threaded` is `EOPNOTSUPP`),
+  `cgroup.max.descendants`, `cgroup.max.depth` (`mkdir` gives `EAGAIN` past them), `cgroup.stat`, `cgroup.kill`
+  (`1` sends `SIGKILL` to the subtree, other numbers are `ERANGE`) and `cpu.stat`. The root has no `cgroup.type`,
+  `cgroup.events`, `cgroup.kill` or controller files. Writing a read-only file, or reading `cgroup.kill`, fails the
+  `open` with `EACCES` (kernfs).
+- **Membership:** a process is on its cgroup's list from creation until it becomes a zombie; `rmdir` fails with
+  `EBUSY` while live processes or child cgroups remain. A new process starts in the caller's cgroup, or, with clone3
+  `CLONE_INTO_CGROUP` (88-byte `clone_args`), in the cgroup whose directory descriptor it names (`EBADF` for any other
+  descriptor, `EBUSY` for a cgroup that enables controllers below it, `EOPNOTSUPP` with `CLONE_THREAD` into another
+  cgroup). Migration moves the process's threads to the new CPU group at once.
+- **Controllers** (`cgroup_controller_t`: name, files, `enable`, `disable`, `can_fork`) appear in a child once the
+  parent's `cgroup.subtree_control` enables them. A memory controller plugs in as one more table entry with its own
+  state in `cgroup_t` (MEM tickets).
+  - **cpu:** `cpu.weight` (1..10000, `ERANGE` outside), `cpu.weight.nice` and `cpu.max` (`$MAX $PERIOD` in
+    microseconds, period 1 ms..1 s, quota at least 1 ms) feed the scheduler's CPU groups ([scheduler.md](scheduler.md#cpu-groups)).
+    `cpu.stat` reports `usage_usec` for every cgroup (user and system time are not told apart: all of it is
+    `user_usec`) and, with the controller, `nr_periods`, `nr_throttled` and `throttled_usec`.
+  - **pids:** every thread is charged to its process's cgroup and all ancestors (`pids.current`, `pids.peak`); `fork`
+    and `clone` fail with `EAGAIN` where `pids.max` is reached, counted in `pids.events`. A thread stops counting when
+    it exits; a process's last thread counts until the zombie is reaped, as in Linux.
+- **Gaps:** no `statfs` (`CGROUP2_SUPER_MAGIC`) and no `/proc/self/mountinfo` entry, no change notification on
+  `cgroup.events`, no `cgroup.freeze`, no pressure (PSI) files, no io, memory, cpuset or threaded cgroups, no cgroup
+  namespaces or delegation checks, no `rename` (backlog CGROUP-2).
+Test: `OCARINA-ABI-CGROUP-OK` (hierarchy and errors, `cpu.weight`/`cpu.max` with a throttled child, `pids.max` refusing a
+fork, `cgroup.kill`, `CLONE_INTO_CGROUP`); the leak test makes and removes a cgroup every iteration.
 
 ## Signals
 Each process has 64 `sigaction` slots. Each thread has a mask and a pending set (the process has a shared pending set

@@ -71,6 +71,11 @@ typedef struct linux_process {
     uint32_t                umask;
     uint32_t                execution_domain;   /* Linux personality(2) value, kept across fork and exec */
     uint32_t                uid, gid;
+    struct cgroup          *cgroup;            /* referenced for the process's lifetime (cgroup.c) */
+    struct linux_process   *cgroup_previous;   /* the cgroup's member list, from creation until the process is a zombie */
+    struct linux_process   *cgroup_next;
+    uint32_t                cgroup_tasks;      /* threads charged to the cgroup (pids.current) and not yet freed */
+    int                     cgroup_member;     /* on that member list */
     struct rlimit           resource_limits[RLIMIT_COUNT];   /* inherited on fork; only RLIMIT_NOFILE is enforced (PROC-3) */
     char                    command_name[16];
     char                    current_directory[VFS_PATH_MAX];

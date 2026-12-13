@@ -176,6 +176,8 @@ Compared with what Linux 6.x and Windows 11 kernels offer. Order follows the gam
 | GAP-6 | Thunderbolt / USB4 | USB4 router discovery, PCIe tunnelling, security levels with user approval | A Thunderbolt dock works after approval | Bare-metal | GAP-1 | L |
 | GAP-7 | Kernel crash capture and live update | pstore (EFI variables) for the last kernel log, kexec for fast reboot and crash kernel; livepatch later for LTS (Business) | A kernel panic log survives the reboot | QEMU forced panic, log read back | BOOT-2 | M |
 | GAP-8 | More filesystems | Btrfs (snapshots for DESK-2 restore points) or XFS; read-write NTFS (ntfs3 through the shim or own) for dual boot | Restore points use Btrfs snapshots; NTFS files writable | Step 12 extensions | REV-9 | XL |
+| CGROUP-1 | Hierarchical CPU groups | A scheduling entity per group per CPU (Linux `sched_entity` with `my_q`), so a group's share is its `cpu.weight` whatever its thread count; today `thread_weight` only scales thread weights (docs/scheduler.md, "CPU groups") | Two groups of weight 100, one with 1 thread and one with 8 busy threads, share a CPU 1:1 | A step-6 area measuring both groups' `cpu.stat` usage | cgroup v2 core | M |
+| CGROUP-2 | cgroup v2 for systemd | `statfs` with `CGROUP2_SUPER_MAGIC` and a `cgroup2` line in `/proc/self/mountinfo`, `cgroup.events` change notification (poll `POLLPRI` and inotify), `cgroup.freeze`, PSI `*.pressure` files, the io controller, cgroup namespaces, delegation checks, `rename` | systemd in a container boots with cgroup2 as PID 1 and tracks unit cgroups | Extend `OCARINA-ABI-CGROUP` | cgroup v2 core, D2 | L |
 | TEST-1 | Smoke test always ends a stuck QEMU | `boot_until` sends SIGTERM on timeout, then waits forever: a Venus QEMU stuck in a futex wait ignored it and held the test lock for 4 hours (2026-12-13). Escalate to SIGKILL after 10 s, and report the step as FAIL | A hung QEMU never blocks the lock longer than its timeout + 10 s | Test with a QEMU that ignores SIGTERM | — | S |
 
 ## Business use and NIS2 (owner, 2026-12-12; roadmap U9)
@@ -690,7 +692,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
 - **Automated tests:** new areas `OCARINA-ABI-SYSV` (shm shared across fork, semaphore operation), `-TIMERS` (`setitimer` delivers `SIGALRM`, `timer_create` with `SIGEV_THREAD_ID`), `-SCHED`, `-LINK` (hard link count) and `-PTY` (`openpty`, write to master, read from slave in raw mode).
 - **Dependencies:** S3 (precise timers, preferred).
 
-#### COMPAT-4 Gaming synchronisation: `futex_waitv`, `/dev/ntsync`, priority-inheritance futexes, growable fd table  [Critical]  Complexity: M
+#### COMPAT-4 Gaming synchronisation: `futex_waitv`, `/dev/ntsync`, priority-inheritance futexes, growable fd table  [Critical]  Complexity: M  ✅ Done 2026-12-13 (worktree-agent-a8961074dc03885cc): tests `OCARINA-ABI-FD-LIMIT`, `-FUTEX-WAITV`, `-PI-FUTEX`, `-NTSYNC`, plus a leak-test scenario; priority boosting waits for S2
 - **Why it matters:**
   - `futex_waitv` (449) is missing and there are no priority-inheritance futexes (`docs/linux-abi.md`, futex row). Proton's fsync needs `futex_waitv`, and PipeWire and glibc `PTHREAD_PRIO_INHERIT` mutexes need priority inheritance.
   - The fd table is a fixed `FD_MAX = 256` (`kernel/linux/fd.h:6`) and `RLIMIT_NOFILE` is pinned to it (`kernel/linux/system_syscalls.c:75`). Proton's esync needs a limit of at least 524288.

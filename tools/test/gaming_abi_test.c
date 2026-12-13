@@ -1,4 +1,4 @@
-/* Gaming kernel ABI test (glibc -static, run inside OcarinaOs by make test step 6): descriptor limits, futex_waitv, PI futexes, /dev/ntsync; see docs/testing.md. */
+/* Gaming kernel ABI test (glibc -static, run inside OcarinaOs by make test step 6): descriptor limits, futex_waitv, PI futexes, /dev/ntsync, cgroup v2; see docs/testing.md. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -9,13 +9,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <signal.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "ntsync_uapi.h"
 
 #define MANY_DESCRIPTORS       100000
 #define RAISED_SOFT_LIMIT      131072
@@ -39,6 +43,14 @@
 #define WOKEN_MILLISECONDS     2000
 #define NANOSECONDS_PER_MILLISECOND 1000000L
 #define DEAD_BEEF              0xdeadbeef
+#define CGROUP_ROOT            "/sys/fs/cgroup"
+#define CGROUP_TEST            CGROUP_ROOT "/ocarina-test"
+#define CGROUP_TEST_LINE       "0::/ocarina-test\n"
+#define CLONE_INTO_CGROUP      0x200000000ULL
+#define CLONE_ARGS_SIZE_VER0   64
+#define TEXT_CAPACITY          256
+#define SPIN_NANOSECONDS       300000000L
+#define THROTTLED_USAGE_LIMIT_MICROSECONDS 180000   /* cpu.max 10 % of 300 ms, plus a 10 ms tick of overrun per period */
 
 static char detail[DETAIL_LENGTH];
 
@@ -310,34 +322,15 @@ static void test_priority_inheritance(void) {
 
 /* ── /dev/ntsync: the cases of Linux tools/testing/selftests/drivers/ntsync ── */
 
-/* UAPI (include/uapi/linux/ntsync.h); the host headers may predate Linux 6.14. */
-struct ntsync_sem_args { uint32_t count, max; };
-struct ntsync_mutex_args { uint32_t owner, count; };
-struct ntsync_event_args { uint32_t manual, signaled; };
-struct ntsync_wait_args { uint64_t timeout, objs; uint32_t count, index, flags, owner, alert, pad; };
-#define NTSYNC_IOC_CREATE_SEM   _IOW('N', 0x80, struct ntsync_sem_args)
-#define NTSYNC_IOC_SEM_RELEASE  _IOWR('N', 0x81, uint32_t)
-#define NTSYNC_IOC_WAIT_ANY     _IOWR('N', 0x82, struct ntsync_wait_args)
-#define NTSYNC_IOC_WAIT_ALL     _IOWR('N', 0x83, struct ntsync_wait_args)
-#define NTSYNC_IOC_CREATE_MUTEX _IOW('N', 0x84, struct ntsync_mutex_args)
-#define NTSYNC_IOC_MUTEX_UNLOCK _IOWR('N', 0x85, struct ntsync_mutex_args)
-#define NTSYNC_IOC_MUTEX_KILL   _IOW('N', 0x86, uint32_t)
-#define NTSYNC_IOC_CREATE_EVENT _IOW('N', 0x87, struct ntsync_event_args)
-#define NTSYNC_IOC_EVENT_SET    _IOR('N', 0x88, uint32_t)
-#define NTSYNC_IOC_EVENT_RESET  _IOR('N', 0x89, uint32_t)
-#define NTSYNC_IOC_EVENT_PULSE  _IOR('N', 0x8a, uint32_t)
-#define NTSYNC_IOC_SEM_READ     _IOR('N', 0x8b, struct ntsync_sem_args)
-#define NTSYNC_IOC_MUTEX_READ   _IOR('N', 0x8c, struct ntsync_mutex_args)
-#define NTSYNC_IOC_EVENT_READ   _IOR('N', 0x8d, struct ntsync_event_args)
 
-static int ntsync_device, ntsync_alert, ntsync_ok;
+static int ntsync_device, ntsync_alert, checks_passed;
 
 /* Records the first failed check (with its line) and keeps going, like the selftest's EXPECT_*. */
 #define EXPECT(condition) expect_line((condition), __LINE__)
 static void expect_line(int condition, int line) {
-    if (condition || !ntsync_ok) return;
-    ntsync_ok = 0;
-    snprintf(detail, sizeof(detail), "ntsync check at gaming_abi_test.c:%d (errno %d)", line, errno);
+    if (condition || !checks_passed) return;
+    checks_passed = 0;
+    snprintf(detail, sizeof(detail), "check at gaming_abi_test.c:%d (errno %d)", line, errno);
 }
 
 static int fails(int result, int error) { return result == -1 && errno == error; }
@@ -672,7 +665,7 @@ static void ntsync_alerts(void) {
 }
 
 static void test_ntsync(void) {
-    ntsync_ok = 1;
+    checks_passed = 1;
     ntsync_device = open("/dev/ntsync", O_CLOEXEC | O_RDONLY);
     if (ntsync_device < 0) { report("NTSYNC", failed("open /dev/ntsync")); return; }
     ntsync_semaphore_state();
@@ -685,7 +678,170 @@ static void test_ntsync(void) {
     ntsync_wake_all();
     ntsync_alerts();
     close(ntsync_device);
-    report("NTSYNC", ntsync_ok);
+    report("NTSYNC", checks_passed);
+}
+
+/* ── cgroup v2: the unified hierarchy at /sys/fs/cgroup (cgroup-v2.rst, systemd's and the runtimes' reads) ── */
+
+struct clone_args_version_2 { uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup; };
+
+static int text_is(const char *path, const char *expected) {
+    char text[TEXT_CAPACITY];
+    int descriptor = open(path, O_RDONLY | O_CLOEXEC);
+    if (descriptor < 0) return 0;
+    ssize_t length = read(descriptor, text, sizeof(text) - 1);
+    close(descriptor);
+    if (length < 0) return 0;
+    text[length] = '\0';
+    return strcmp(text, expected) == 0;
+}
+
+/* 0, or -errno of the open or the write. */
+static int text_write(const char *path, const char *text) {
+    int descriptor = open(path, O_WRONLY | O_CLOEXEC);
+    if (descriptor < 0) return -errno;
+    ssize_t written = write(descriptor, text, strlen(text));
+    int error = errno;
+    close(descriptor);
+    return written < 0 ? -error : 0;
+}
+
+/* The value after "key " in a flat-keyed file, or -1. */
+static long long keyed_value(const char *path, const char *key) {
+    char text[TEXT_CAPACITY * 2];
+    int descriptor = open(path, O_RDONLY | O_CLOEXEC);
+    if (descriptor < 0) return -1;
+    ssize_t length = read(descriptor, text, sizeof(text) - 1);
+    close(descriptor);
+    if (length < 0) return -1;
+    text[length] = '\0';
+    size_t key_length = strlen(key);
+    for (char *line = text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL)
+        if (strncmp(line, key, key_length) == 0 && line[key_length] == ' ') return atoll(line + key_length + 1);
+    return -1;
+}
+
+static int directory_lists(const char *path, const char *name) {
+    DIR *directory = opendir(path);
+    if (!directory) return 0;
+    int found = 0;
+    for (struct dirent *entry; !found && (entry = readdir(directory)); ) found = strcmp(entry->d_name, name) == 0;
+    closedir(directory);
+    return found;
+}
+
+static void cgroup_hierarchy_cases(void) {
+    EXPECT(text_is("/proc/self/cgroup", "0::/\n"));
+    EXPECT(text_is(CGROUP_ROOT "/cgroup.controllers", "cpu pids\n"));
+    EXPECT(access(CGROUP_ROOT "/cgroup.type", F_OK) == -1 && errno == ENOENT);
+    EXPECT(text_write(CGROUP_ROOT "/cgroup.subtree_control", "+cpu +pids") == 0);
+    EXPECT(text_is(CGROUP_ROOT "/cgroup.subtree_control", "cpu pids\n"));
+    EXPECT(text_write(CGROUP_ROOT "/cgroup.subtree_control", "+nonexistent") == -EINVAL);
+    EXPECT(mkdir(CGROUP_TEST, 0755) == 0);
+    EXPECT(mkdir(CGROUP_TEST, 0755) == -1 && errno == EEXIST);
+    EXPECT(mkdir(CGROUP_TEST "/cgroup.procs", 0755) == -1 && errno == EEXIST);
+    EXPECT(text_is(CGROUP_TEST "/cgroup.controllers", "cpu pids\n") && text_is(CGROUP_TEST "/cgroup.type", "domain\n"));
+    EXPECT(text_is(CGROUP_TEST "/cgroup.events", "populated 0\nfrozen 0\n") && text_is(CGROUP_TEST "/cgroup.procs", ""));
+    EXPECT(directory_lists(CGROUP_TEST, "cpu.weight") && directory_lists(CGROUP_TEST, "pids.max") && directory_lists(CGROUP_ROOT, "ocarina-test"));
+    EXPECT(text_write(CGROUP_TEST "/cgroup.threads", "0") == -EOPNOTSUPP);
+    EXPECT(text_write(CGROUP_TEST "/cgroup.controllers", "cpu") == -EACCES);
+    EXPECT(mkdir(CGROUP_TEST "/nested", 0755) == 0 && text_is(CGROUP_TEST "/nested/cgroup.controllers", "\n"));
+    EXPECT(keyed_value(CGROUP_TEST "/cgroup.stat", "nr_descendants") == 1);
+    EXPECT(rmdir(CGROUP_TEST) == -1 && errno == EBUSY);
+    EXPECT(rmdir(CGROUP_TEST "/nested") == 0 && keyed_value(CGROUP_TEST "/cgroup.stat", "nr_descendants") == 0);
+}
+
+static void cgroup_cpu_cases(void) {
+    EXPECT(text_is(CGROUP_TEST "/cpu.weight", "100\n") && text_is(CGROUP_TEST "/cpu.max", "max 100000\n"));
+    EXPECT(text_write(CGROUP_TEST "/cpu.weight", "50") == 0 && text_is(CGROUP_TEST "/cpu.weight", "50\n"));
+    EXPECT(text_write(CGROUP_TEST "/cpu.weight", "0") == -ERANGE && text_write(CGROUP_TEST "/cpu.weight", "10001") == -ERANGE);
+    EXPECT(text_write(CGROUP_TEST "/cpu.weight.nice", "-5") == 0 && text_is(CGROUP_TEST "/cpu.weight", "305\n"));
+    EXPECT(text_is(CGROUP_TEST "/cpu.weight.nice", "-5\n") && text_write(CGROUP_TEST "/cpu.weight", "100") == 0);
+    EXPECT(text_write(CGROUP_TEST "/cpu.max", "50000 200000") == 0 && text_is(CGROUP_TEST "/cpu.max", "50000 200000\n"));
+    EXPECT(text_write(CGROUP_TEST "/cpu.max", "500") == -EINVAL && text_write(CGROUP_TEST "/cpu.max", "max") == 0);
+    EXPECT(text_is(CGROUP_TEST "/cpu.max", "max 200000\n") && text_write(CGROUP_TEST "/cpu.max", "10000 100000") == 0);
+}
+
+static void spin_for(long nanoseconds) {
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    do clock_gettime(CLOCK_MONOTONIC, &now);
+    while ((now.tv_sec - start.tv_sec) * NANOSECONDS_PER_SECOND + (now.tv_nsec - start.tv_nsec) < nanoseconds);
+}
+
+/* A child spinning in a cgroup limited to 10 % of a CPU gets throttled. */
+static void cgroup_throttle_case(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        if (text_write(CGROUP_TEST "/cgroup.procs", "0") < 0) _exit(1);
+        spin_for(SPIN_NANOSECONDS);
+        _exit(0);
+    }
+    EXPECT(child_exit_code(child) == 0);
+    long long usage = keyed_value(CGROUP_TEST "/cpu.stat", "usage_usec");
+    EXPECT(usage > 0 && usage < THROTTLED_USAGE_LIMIT_MICROSECONDS && keyed_value(CGROUP_TEST "/cpu.stat", "nr_throttled") >= 1);
+    EXPECT(text_write(CGROUP_TEST "/cpu.max", "max 100000") == 0);
+}
+
+/* The child joins, hits pids.max and reports over the pipe; the parent checks membership, then cgroup.kill ends it. */
+static void cgroup_member_child(int report_pipe, int hold_pipe) {
+    int joined = text_write(CGROUP_TEST "/cgroup.procs", "0") == 0 && text_is("/proc/self/cgroup", CGROUP_TEST_LINE);
+    int limited = text_write(CGROUP_TEST "/pids.max", "1") == 0 && text_is(CGROUP_TEST "/pids.current", "1\n");
+    pid_t refused = fork();
+    if (refused == 0) _exit(0);
+    char verdict = joined && limited && refused == -1 && errno == EAGAIN ? 'Y' : 'N';
+    if (write(report_pipe, &verdict, 1) != 1) _exit(1);
+    char ignored;
+    if (read(hold_pipe, &ignored, 1) < 0) _exit(1);
+    _exit(0);
+}
+
+static void cgroup_member_cases(void) {
+    int report_pipe[2], hold_pipe[2];
+    if (pipe2(report_pipe, O_CLOEXEC) < 0 || pipe2(hold_pipe, O_CLOEXEC) < 0) { EXPECT(0); return; }
+    pid_t child = fork();
+    if (child == 0) cgroup_member_child(report_pipe[1], hold_pipe[0]);
+    char verdict = 0, expected_procs[32];
+    EXPECT(read(report_pipe[0], &verdict, 1) == 1 && verdict == 'Y');
+    snprintf(expected_procs, sizeof(expected_procs), "%d\n", (int)child);
+    EXPECT(text_is(CGROUP_TEST "/cgroup.procs", expected_procs) && text_is(CGROUP_TEST "/cgroup.events", "populated 1\nfrozen 0\n"));
+    EXPECT(keyed_value(CGROUP_TEST "/pids.events", "max") == 1 && text_is(CGROUP_TEST "/pids.peak", "1\n"));
+    EXPECT(text_write(CGROUP_TEST "/cgroup.subtree_control", "+pids") == -EBUSY);   /* no internal processes */
+    EXPECT(rmdir(CGROUP_TEST) == -1 && errno == EBUSY);
+    EXPECT(text_write(CGROUP_TEST "/pids.max", "max") == 0 && text_write(CGROUP_TEST "/cgroup.kill", "2") == -ERANGE);
+    EXPECT(text_write(CGROUP_TEST "/cgroup.kill", "1") == 0);
+    int status = 0;
+    EXPECT(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    EXPECT(text_is(CGROUP_TEST "/cgroup.events", "populated 0\nfrozen 0\n") && text_is(CGROUP_TEST "/pids.current", "0\n"));
+    close(report_pipe[0]); close(report_pipe[1]); close(hold_pipe[0]); close(hold_pipe[1]);
+}
+
+/* clone3 CLONE_INTO_CGROUP starts the child in the cgroup the descriptor names. */
+static void cgroup_clone_into_cases(void) {
+    int directory = open(CGROUP_TEST, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int not_cgroup = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
+    struct clone_args_version_2 arguments = { .flags = CLONE_INTO_CGROUP, .exit_signal = SIGCHLD, .cgroup = (uint64_t)directory };
+    EXPECT(syscall(SYS_clone3, &arguments, CLONE_ARGS_SIZE_VER0) == -1 && errno == EINVAL);
+    arguments.cgroup = (uint64_t)not_cgroup;
+    EXPECT(syscall(SYS_clone3, &arguments, sizeof(arguments)) == -1 && errno == EBADF);
+    arguments.cgroup = (uint64_t)directory;
+    long child = syscall(SYS_clone3, &arguments, sizeof(arguments));
+    if (child == 0) _exit(text_is("/proc/self/cgroup", CGROUP_TEST_LINE) ? 0 : 1);
+    EXPECT(child > 0 && child_exit_code((pid_t)child) == 0);
+    close(directory);
+    close(not_cgroup);
+}
+
+static void test_cgroup(void) {
+    checks_passed = 1;
+    cgroup_hierarchy_cases();
+    cgroup_cpu_cases();
+    cgroup_throttle_case();
+    cgroup_member_cases();
+    cgroup_clone_into_cases();
+    EXPECT(rmdir(CGROUP_TEST) == 0 && !directory_lists(CGROUP_ROOT, "ocarina-test"));
+    EXPECT(text_write(CGROUP_ROOT "/cgroup.subtree_control", "-cpu -pids") == 0 && text_is(CGROUP_ROOT "/cgroup.subtree_control", "\n"));
+    report("CGROUP", checks_passed);
 }
 
 int main(void) {
@@ -693,5 +849,6 @@ int main(void) {
     test_futex_waitv();
     test_priority_inheritance();
     test_ntsync();
+    test_cgroup();
     return 0;
 }

@@ -4,13 +4,18 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/heap.h"
 #include "elf_loader.h"
+#include "cgroup.h"
 #include <stddef.h>
 
 #define CLONE_ARGUMENTS_SIZE_VERSION_0 64
+#define CLONE_ARGUMENTS_SIZE_VERSION_2 88
+#define MAX_PID_NS_LEVEL               32
+#define LEGACY_CLONE_FLAGS             0xFFFFFFFFULL   /* clone(2) takes the lower 32 bits only */
 #define CLONE_ARGUMENTS_SIZE_MAXIMUM   4096   /* PAGE_SIZE: larger sizes fail with E2BIG */
 #define CLONE_SUPPORTED_FLAGS (CSIGNAL | CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_PTRACE | CLONE_VFORK | \
                                CLONE_PARENT | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | \
-                               CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_UNTRACED | CLONE_CHILD_SETTID | CLONE_IO)
+                               CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_UNTRACED | CLONE_CHILD_SETTID | CLONE_IO | \
+                               CLONE_INTO_CGROUP)
 #define RUSAGE_SELF     0
 #define RUSAGE_CHILDREN (-1)
 #define RUSAGE_THREAD   1
@@ -45,8 +50,29 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
     return 0;
 }
 
-static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
-    if (flags & ~CLONE_SUPPORTED_FLAGS) return -EINVAL;   /* namespaces, pidfd, cgroups: a Linux built without them */
+/* Linux kernel_clone_args: what clone, clone3, fork and vfork ask for. */
+typedef struct clone_request {
+    uint64_t flags;         /* with the exit signal in CSIGNAL */
+    uint64_t stack, parent_tid, child_tid, tls;
+    int      cgroup;        /* CLONE_INTO_CGROUP: descriptor of the cgroup directory */
+} clone_request_t;
+
+/* The new process starts in the caller's cgroup, or in the one CLONE_INTO_CGROUP names. */
+static linux_process_t *child_process_create(linux_process_t *parent, const clone_request_t *request, int64_t *error) {
+    uint64_t flags = request->flags;
+    linux_process_t *target = linux_process_create((flags & CLONE_PARENT) && parent->parent ? parent->parent : parent);
+    if (!target) { *error = -ENOMEM; return NULL; }
+    cgroup_process_create(target, parent);
+    *error = (flags & CLONE_INTO_CGROUP) ? cgroup_process_clone_into(target, request->cgroup, 0) : 0;
+    if (*error == 0 && setup_child_process(parent, target, flags) < 0) *error = -ENOMEM;
+    if (*error == 0) return target;
+    linux_process_release(target);
+    return NULL;
+}
+
+static int64_t do_clone(const clone_request_t *request) {
+    uint64_t flags = request->flags, stack = request->stack, tls = request->tls;
+    if (flags & ~CLONE_SUPPORTED_FLAGS) return -EINVAL;   /* namespaces and pidfds: a Linux built without them */
     if ((flags & CLONE_SETTLS) && tls >= USER_SPACE_END) return -EPERM;
     if ((flags & CLONE_THREAD) && (!(flags & CLONE_SIGHAND) || !(flags & CLONE_VM))) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
@@ -55,10 +81,15 @@ static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uin
     // A thread that exit_group or execve has killed must not add threads they would miss (Linux copy_process).
     if (self->killed || parent->group_exiting) return -EINTR;
     linux_process_t *target = parent;
-    if (!(flags & CLONE_THREAD)) {
-        target = linux_process_create((flags & CLONE_PARENT) && parent->parent ? parent->parent : parent);
-        if (!target) return -ENOMEM;
-        if (setup_child_process(parent, target, flags) < 0) { linux_process_release(target); return -ENOMEM; }
+    int64_t error = 0;
+    if ((flags & (CLONE_THREAD | CLONE_INTO_CGROUP)) == (CLONE_THREAD | CLONE_INTO_CGROUP))
+        error = cgroup_process_clone_into(parent, request->cgroup, 1);
+    else if (!(flags & CLONE_THREAD) && !(target = child_process_create(parent, request, &error)))
+        return error;
+    if (error < 0) return error;
+    if ((error = cgroup_task_charge(target)) < 0) {
+        if (target != parent) linux_process_release(target);
+        return error;
     }
 
     trap_frame_t frame = *linux_current_frame();
@@ -66,6 +97,7 @@ static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uin
     if (stack) frame.rsp = stack;
     linux_thread_t *child = linux_thread_create(target, &frame);
     if (!child) {
+        cgroup_task_uncharge(target);
         if (target != parent) linux_process_release(target);
         return -ENOMEM;
     }
@@ -76,10 +108,10 @@ static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uin
     child->alternate_stack = (flags & CLONE_VM) && !(flags & CLONE_VFORK) ? (stack_t){ .ss_flags = SS_DISABLE }
                                                                          : self->alternate_stack;
     int32_t tid = (int32_t)thread->tid;
-    if (flags & CLONE_CHILD_CLEARTID) child->clear_child_tid = child_tid;
-    if (flags & CLONE_PARENT_SETTID) put_user(tid, parent_tid);   /* Linux ignores a fault here too */
-    if ((flags & CLONE_CHILD_SETTID) && user_range_valid(child_tid, sizeof(int32_t)))
-        address_space_write(target->address_space, child_tid, &tid, sizeof(tid));
+    if (flags & CLONE_CHILD_CLEARTID) child->clear_child_tid = request->child_tid;
+    if (flags & CLONE_PARENT_SETTID) put_user(tid, request->parent_tid);   /* Linux ignores a fault here too */
+    if ((flags & CLONE_CHILD_SETTID) && user_range_valid(request->child_tid, sizeof(int32_t)))
+        address_space_write(target->address_space, request->child_tid, &tid, sizeof(tid));
 
     sched_add_thread(thread);
     while ((flags & CLONE_VFORK) && !target->vfork_done)
@@ -88,7 +120,8 @@ static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uin
 }
 
 static int64_t sys_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
-    return do_clone(flags, stack, parent_tid, child_tid, tls);
+    clone_request_t request = { .flags = flags & LEGACY_CLONE_FLAGS, .stack = stack, .parent_tid = parent_tid, .child_tid = child_tid, .tls = tls };
+    return do_clone(&request);
 }
 
 /* Bytes past the kernel's struct clone_args must be zero (Linux copy_struct_from_user). */
@@ -116,13 +149,25 @@ static int64_t sys_clone3(uint64_t arguments_address, uint64_t size) {
     }
     if ((arguments.exit_signal & ~(uint64_t)CSIGNAL) || arguments.exit_signal > LINUX_SIGNAL_COUNT) return -EINVAL;
     if (arguments.flags & (CLONE_DETACHED | CSIGNAL)) return -EINVAL;   /* clone3 takes the signal in exit_signal */
-    uint64_t stack = arguments.stack ? arguments.stack + arguments.stack_size : 0;
-    return do_clone(arguments.flags | arguments.exit_signal, stack,
-                    arguments.parent_tid, arguments.child_tid, arguments.tls);
+    if ((arguments.flags & CLONE_INTO_CGROUP) && (arguments.cgroup > INT32_MAX || size < CLONE_ARGUMENTS_SIZE_VERSION_2)) return -EINVAL;
+    if (arguments.set_tid_size > MAX_PID_NS_LEVEL || !arguments.set_tid != !arguments.set_tid_size) return -EINVAL;
+    if (arguments.set_tid_size) return -EPERM;   /* choosing pids needs CAP_CHECKPOINT_RESTORE, which nobody has here */
+    clone_request_t request = {
+        .flags = arguments.flags | arguments.exit_signal, .stack = arguments.stack ? arguments.stack + arguments.stack_size : 0,
+        .parent_tid = arguments.parent_tid, .child_tid = arguments.child_tid, .tls = arguments.tls, .cgroup = (int)arguments.cgroup,
+    };
+    return do_clone(&request);
 }
 
-static int64_t sys_fork(void)  { return do_clone(SIGCHLD, 0, 0, 0, 0); }
-static int64_t sys_vfork(void) { return do_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0); }
+static int64_t sys_fork(void) {
+    clone_request_t request = { .flags = SIGCHLD };
+    return do_clone(&request);
+}
+
+static int64_t sys_vfork(void) {
+    clone_request_t request = { .flags = CLONE_VM | CLONE_VFORK | SIGCHLD };
+    return do_clone(&request);
+}
 
 /* argv and envp copied into the kernel before exec discards the old image: strings back to back, then the arrays. */
 typedef struct exec_arguments {

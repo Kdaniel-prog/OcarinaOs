@@ -1,4 +1,5 @@
 #include "task.h"
+#include "cgroup.h"
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/mm/heap.h"
@@ -144,6 +145,7 @@ linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t
     linux->process = process;
     linux->alternate_stack.ss_flags = SS_DISABLE;
     thread->linux_thread = linux;
+    cgroup_thread_attach(process, thread);
 
     /* Kernel stack: the user trap frame at the top, the scheduler's start frame right below it. */
     trap_frame_t *saved = (trap_frame_t *)(thread->kernel_stack - sizeof(trap_frame_t));
@@ -184,11 +186,13 @@ static void process_put(linux_process_t *process) {
     if (process->files) fd_table_release(process->files);
     release_address_space(process);
     if (process->signal_handlers) signal_handlers_release(process->signal_handlers);
+    cgroup_process_release(process);
     process_release(process->process);
     kfree(process);
 }
 
 void linux_process_release(linux_process_t *process) {
+    cgroup_process_reap(process);
     unlink_child(process);
     table_unlink(process);
     process_put(process);
@@ -247,6 +251,7 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
     process->first_child = NULL;
     process->wait_status = wait_status;
     process->zombie      = 1;
+    cgroup_process_exit(process);
     linux_release_vfork_parent(process);
     notify_parent(process);
 }
@@ -269,6 +274,8 @@ void linux_thread_exit(int32_t wait_status) {
     linux_thread_release_user_memory(self);
     if (--process->live_threads == 0)
         process_finish(process, process->group_exiting ? process->group_exit_status : wait_status);
+    else
+        cgroup_task_uncharge(process);   /* the last thread counts until the zombie is reaped, as in Linux */
     thread_exit();
     __builtin_unreachable();
 }
@@ -295,6 +302,7 @@ int linux_spawn(const char *path, const char *const *argv, const char *const *en
     process->files           = fd_table_create();
     process->signal_handlers = signal_handlers_copy(NULL);
     process->address_space   = address_space_create(process->process->pagemap);
+    cgroup_process_create(process, NULL);
     if (!process->files || !process->signal_handlers || !process->address_space) {
         linux_process_release(process);
         return -ENOMEM;
@@ -311,8 +319,9 @@ int linux_spawn(const char *path, const char *const *argv, const char *const *en
         linux_process_release(process);
         return (int)result;
     }
+    if (cgroup_task_charge(process) < 0) { linux_process_release(process); return -EAGAIN; }
     linux_thread_t *thread = linux_thread_create(process, &frame);
-    if (!thread) { linux_process_release(process); return -ENOMEM; }
+    if (!thread) { cgroup_task_uncharge(process); linux_process_release(process); return -ENOMEM; }
     sched_add_thread(thread->thread);
     return linux_pid(process);
 }

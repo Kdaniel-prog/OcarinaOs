@@ -329,10 +329,12 @@ struct ucontext {
 #define CLONE_UNTRACED       0x00800000
 #define CLONE_CHILD_SETTID   0x01000000
 #define CLONE_IO             0x80000000ULL
+#define CLONE_INTO_CGROUP    0x200000000ULL
 #define ADDR_NO_RANDOMIZE    0x0040000
 #define PERSONALITY_QUERY    0xFFFFFFFFU
 struct clone_args {
     uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls;
+    uint64_t set_tid, set_tid_size, cgroup;   /* CLONE_ARGS_SIZE_VER1 (80 bytes) and VER2 (88) */
 };
 #define WNOHANG    0x00000001
 #define WUNTRACED  0x00000002
