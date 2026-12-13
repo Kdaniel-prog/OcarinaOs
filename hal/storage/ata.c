@@ -30,6 +30,7 @@
 #define ATA_LBA28_LIMIT          (1u << 28)
 #define ATA_PIO_MAXIMUM_SECTORS  255
 #define ATA_TIMEOUT_MICROSECONDS 1000000
+#define ATA_FLUSH_TIMEOUT_MILLISECONDS 30000   /* Linux's command timeout: the drive may write back its whole cache */
 
 #define ATA_IDENTIFY_MODEL_FIRST_WORD      27
 #define ATA_IDENTIFY_LBA28_WORD            60
@@ -133,7 +134,8 @@ static int ata_flush(block_device_t *device) {
     ata_settle();
     port_write8(ATA_PORT_COMMAND, ATA_COMMAND_FLUSH_CACHE);
     ata_settle();
-    return ata_wait_not_busy() && !(ata_status() & ATA_STATUS_ERROR) ? 0 : -1;
+    int idle = SLEEP_UNTIL(!(ata_status() & ATA_STATUS_BUSY), ATA_FLUSH_TIMEOUT_MILLISECONDS);
+    return idle && !(ata_status() & ATA_STATUS_ERROR) ? 0 : -1;
 }
 
 /* Returns 1 and fills identity when an ATA (not ATAPI) disk answers IDENTIFY. */
