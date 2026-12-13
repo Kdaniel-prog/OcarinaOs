@@ -59,15 +59,16 @@ static int64_t staging_fill(const page_runs_t *staging, uint64_t user_commands, 
 }
 
 /* Stages the stream in scatter-gather runs (no large contiguous block): submissions sleep, so user memory could change. */
-static int64_t commands_submit(drm_file_t *file, virtio_gpu_submission_t *submission, uint64_t user_commands, uint64_t *fence_id) {
+static int64_t commands_submit(drm_file_t *file, const virtio_gpu_submission_t *submission, uint64_t user_commands, uint64_t *fence_id) {
     if (submission->size > EXECBUFFER_SIZE_MAX) return -EINVAL;
     page_runs_t staging = { 0 };
     if (submission->size && !page_runs_allocate(&staging, (submission->size + DRM_PAGE_SIZE - 1) / DRM_PAGE_SIZE, MEMORY_TAG))
         return -ENOMEM;
     int64_t result = staging_fill(&staging, user_commands, submission->size);
-    submission->context_id = file->context_id;
-    submission->commands = &staging;
-    if (!result && !virtio_gpu_submit_3d(submission, fence_id)) result = -EIO;
+    virtio_gpu_submission_t staged = *submission;
+    staged.context_id = file->context_id;
+    staged.commands = &staging;
+    if (!result && !virtio_gpu_submit_3d(&staged, fence_id)) result = -EIO;
     page_runs_free(&staging);
     return result;
 }
