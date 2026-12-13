@@ -75,10 +75,11 @@ when they are kernel work (most are shared with gaming: namespaces and cgroup v2
 containers, netlink, the NVIDIA open modules for CUDA). Testing targets OcarinaOs Desktop; the Server edition gets only a
 headless boot check until its own phase. Order:
 1. Finish the REV review tickets (freeze).
-2. Gaming-critical kernel ABI: COMPAT-4 (`futex_waitv`, `/dev/ntsync`), SEC-12 namespaces, cgroup v2, NET-5 netlink, MEM-1..MEM-5.
-3. Real GPUs: GPU-5 fallback, GPU-0 lab, GPU-1 upstream DRM core, GPU-2 `amdgpu`, then GPU-3 and GPU-4.
+2. Gaming-critical kernel ABI: COMPAT-4 (`futex_waitv`, `/dev/ntsync`), SEC-12 namespaces, cgroup v2, NET-5 netlink, MEM-1..MEM-7.
+3. The other kernel work: SEC-8/9 credentials and permissions, PWR tickets, GAP-1..GAP-8.
 4. INST-1 installer with a persistent root on disk.
-5. UI phases after H1–H7: U1 shell, U2 apps, U3 Steam and Linux games, U4 Windows games.
+5. Real GPUs last (owner, 2026-12-13): GPU-5 fallback, GPU-0 lab, GPU-1 upstream DRM core, GPU-2 `amdgpu`, then GPU-3 and GPU-4.
+6. UI phases after H1–H7: U1 shell, U2 apps, U3 Steam and Linux games, U4 Windows games.
 
 ## Kernel and distributions (owner, 2026-12-13)
 See [architecture.md](architecture.md#kernel-and-distributions-owner-2026-12-13). Steps, after the review freeze:
