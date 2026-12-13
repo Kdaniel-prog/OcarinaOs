@@ -6,7 +6,9 @@
 #include "cpu/spinlock.h"
 
 #define PAGE_SIZE              4096ULL
-#define HASH_BUCKETS           1024      /* power of two */
+#define BUCKETS_MINIMUM        1024      /* power of two */
+#define BUCKETS_MAXIMUM        65536
+#define PAGES_PER_BUCKET       16        /* sized from RAM: about one bucket per 16 pages */
 #define RECLAIM_BATCH          32
 #define LOW_WATERMARK_DIVISOR  64        /* keep 1/64 of RAM free for allocators that cannot reclaim */
 #define LOW_WATERMARK_MINIMUM  256
@@ -23,6 +25,8 @@ typedef struct cached_page {
     struct cached_page *older;
     struct cached_page *dirty_next;
     struct cached_page *dirty_previous;
+    struct cached_page *vnode_next;     /* the vnode's own list, so invalidation visits only its pages */
+    struct cached_page *vnode_previous;
 } cached_page_t;
 
 typedef struct dirty_page {
@@ -32,7 +36,8 @@ typedef struct dirty_page {
 } dirty_page_t;
 
 static slab_cache_t   entry_cache = SLAB_CACHE(cached_page_t);
-static cached_page_t *buckets[HASH_BUCKETS];
+static cached_page_t **buckets;         /* allocated with the first cached page */
+static uint64_t        bucket_mask;
 static cached_page_t *newest, *oldest;
 static cached_page_t *dirty_list;
 static uint64_t       cached_count;
@@ -42,10 +47,11 @@ static spinlock_t     cache_lock = SPINLOCK_INITIALIZER;
 
 static cached_page_t **bucket_of(const vnode_t *vnode, uint64_t page_index) {
     uint64_t key = ((uint64_t)(uintptr_t)vnode >> 6) * 0x9E3779B97F4A7C15ULL ^ page_index * 0xC2B2AE3D27D4EB4FULL;
-    return &buckets[(key >> 32) & (HASH_BUCKETS - 1)];
+    return &buckets[(key >> 32) & bucket_mask];
 }
 
 static cached_page_t *lookup(const vnode_t *vnode, uint64_t page_index) {
+    if (!buckets) return NULL;
     for (cached_page_t *entry = *bucket_of(vnode, page_index); entry; entry = entry->hash_next)
         if (entry->vnode == vnode && entry->page_index == page_index) return entry;
     return NULL;
@@ -66,10 +72,28 @@ static void lru_push_newest(cached_page_t *entry) {
     newest = entry;
 }
 
+static int buckets_allocate(void) {
+    uint64_t count = BUCKETS_MINIMUM;
+    while (count < BUCKETS_MAXIMUM && count * PAGES_PER_BUCKET < pmm_total_pages()) count *= 2;
+    cached_page_t **table = kmalloc(count * sizeof(cached_page_t *));
+    if (!table) return -1;
+    for (uint64_t index = 0; index < count; index++) table[index] = NULL;
+    uint64_t flags = spinlock_acquire_save(&cache_lock);
+    int lost_race = buckets != NULL;
+    if (!lost_race) { buckets = table; bucket_mask = count - 1; }
+    spinlock_release_restore(&cache_lock, flags);
+    if (lost_race) kfree(table);
+    return 0;
+}
+
 static void entry_insert(cached_page_t *entry) {
     cached_page_t **bucket = bucket_of(entry->vnode, entry->page_index);
     entry->hash_next = *bucket;
     *bucket = entry;
+    entry->vnode_previous = NULL;
+    entry->vnode_next = entry->vnode->cached_pages;
+    if (entry->vnode_next) entry->vnode_next->vnode_previous = entry;
+    entry->vnode->cached_pages = entry;
     lru_push_newest(entry);
     cached_count++;
 }
@@ -95,6 +119,9 @@ static void entry_remove(cached_page_t *entry) {
     cached_page_t **link = bucket_of(entry->vnode, entry->page_index);
     while (*link != entry) link = &(*link)->hash_next;
     *link = entry->hash_next;
+    if (entry->vnode_previous) entry->vnode_previous->vnode_next = entry->vnode_next;
+    else entry->vnode->cached_pages = entry->vnode_next;
+    if (entry->vnode_next) entry->vnode_next->vnode_previous = entry->vnode_previous;
     lru_unlink(entry);
     cached_count--;
     if (entry->shared) shared_count--;
@@ -114,6 +141,7 @@ static void entry_mark_shared(cached_page_t *entry, int shared) {
 
 /* Lookups touch the entry (LRU); the disk read runs without the lock, so a second reader may race and lose. */
 static uint64_t cached_page(vnode_t *vnode, uint64_t page_index, int shared) {
+    if (!buckets && buckets_allocate() < 0) return 0;
     uint64_t flags = spinlock_acquire_save(&cache_lock);
     cached_page_t *entry = lookup(vnode, page_index);
     if (entry) {
@@ -161,10 +189,19 @@ uint64_t page_cache_read_page(vnode_t *vnode, uint64_t page_index)   { return ca
 uint64_t page_cache_shared_page(vnode_t *vnode, uint64_t page_index) { return cached_page(vnode, page_index, 1); }
 
 /* Copies between buffer and the cached pages of a range, outside the lock; shared_only skips pages no mapping changed. */
-static void cached_range_visit(vnode_t *vnode, uint64_t offset, uint8_t *buffer, uint64_t length, int shared_only,
-                               int to_cache) {
+typedef struct range_copy {
+    vnode_t  *vnode;
+    uint64_t  offset;
+    uint8_t  *buffer;
+    uint64_t  length;
+} range_copy_t;
+
+static void cached_range_visit(const range_copy_t *range, int shared_only, int to_cache) {
+    vnode_t *vnode = range->vnode;
+    uint8_t *buffer = range->buffer;
+    uint64_t length = range->length;
     for (uint64_t done = 0; done < length; ) {
-        uint64_t position = offset + done, in_page = position % PAGE_SIZE;
+        uint64_t position = range->offset + done, in_page = position % PAGE_SIZE;
         uint64_t chunk = PAGE_SIZE - in_page < length - done ? PAGE_SIZE - in_page : length - done;
         uint64_t flags = spinlock_acquire_save(&cache_lock);
         cached_page_t *entry = lookup(vnode, position / PAGE_SIZE);
@@ -184,11 +221,13 @@ static void cached_range_visit(vnode_t *vnode, uint64_t offset, uint8_t *buffer,
 }
 
 void page_cache_write_through(vnode_t *vnode, uint64_t offset, const void *buffer, uint64_t length) {
-    if (__atomic_load_n(&cached_count, __ATOMIC_RELAXED)) cached_range_visit(vnode, offset, (uint8_t *)buffer, length, 0, 1);
+    range_copy_t range = { vnode, offset, (uint8_t *)buffer, length };
+    if (__atomic_load_n(&cached_count, __ATOMIC_RELAXED)) cached_range_visit(&range, 0, 1);
 }
 
 void page_cache_read_shared(vnode_t *vnode, uint64_t offset, void *buffer, uint64_t length) {
-    if (__atomic_load_n(&shared_count, __ATOMIC_RELAXED)) cached_range_visit(vnode, offset, buffer, length, 1, 0);
+    range_copy_t range = { vnode, offset, buffer, length };
+    if (__atomic_load_n(&shared_count, __ATOMIC_RELAXED)) cached_range_visit(&range, 1, 0);
 }
 
 void page_cache_mark_dirty(vnode_t *vnode, uint64_t page_index) {
@@ -237,17 +276,25 @@ int page_cache_write_back(vnode_t *vnode) {
     return result;
 }
 
+/* Walks only the vnode's own cached pages, so dropping a large file costs O(its cached pages). */
 void page_cache_invalidate(vnode_t *vnode, uint64_t offset, uint64_t length) {
-    if (!length || !__atomic_load_n(&cached_count, __ATOMIC_RELAXED)) return;
+    if (!length || !vnode->cached_pages) return;
+    uint64_t first = offset / PAGE_SIZE;
     uint64_t last = offset + length - 1 < offset ? UINT64_MAX / PAGE_SIZE : (offset + length - 1) / PAGE_SIZE;
-    for (uint64_t page_index = offset / PAGE_SIZE; page_index <= last; page_index++) {
-        uint64_t flags = spinlock_acquire_save(&cache_lock);
-        cached_page_t *entry = lookup(vnode, page_index);
-        if (entry) entry_remove(entry);
-        uint64_t remaining = cached_count;
-        spinlock_release_restore(&cache_lock, flags);
-        if (entry) entry_free(entry);
-        if (!remaining) return;
+    cached_page_t *victims = NULL;
+    uint64_t flags = spinlock_acquire_save(&cache_lock);
+    for (cached_page_t *entry = vnode->cached_pages, *next; entry; entry = next) {
+        next = entry->vnode_next;
+        if (entry->page_index < first || entry->page_index > last) continue;
+        entry_remove(entry);
+        entry->hash_next = victims;
+        victims = entry;
+    }
+    spinlock_release_restore(&cache_lock, flags);
+    while (victims) {
+        cached_page_t *next = victims->hash_next;
+        entry_free(victims);
+        victims = next;
     }
 }
 

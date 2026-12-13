@@ -119,6 +119,7 @@ typedef struct vnode {
     void           *private;        /* filesystem-private data */
     struct mount   *mount;          /* filesystem mount this vnode belongs to (NULL = boot ramfs) */
     struct dentry  *aliases;        /* dentries naming this vnode */
+    struct cached_page *cached_pages; /* page_cache.c: this vnode's pages in the page cache */
 } vnode_t;
 
 typedef struct mount {
@@ -162,5 +163,7 @@ int      vfs_truncate(vnode_t *vnode, uint64_t size);
 int      vfs_sync(vnode_t *vn);     /* fsync, fdatasync and syncfs */
 int      vfs_sync_all(void);        /* sync, shutdown and reboot: every mounted filesystem */
 
+/* base + "/" + path (path alone when absolute), left for the walk to resolve "." and ".." after symlinks (Linux namei). */
+int      vfs_path_append(const char *base, const char *path, char *out);
 /* Absolute canonical form of path relative to base (both NUL-terminated); returns 0 or -ENAMETOOLONG. */
 int      vfs_path_join(const char *base, const char *path, char *out);

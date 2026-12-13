@@ -1816,7 +1816,7 @@ static int orphan_remove(ext2_node_t *node) {
 
 static int node_destroy(ext2_node_t *node) {
     ext2_filesystem_t *filesystem = node->filesystem;
-    page_cache_invalidate(&node->vnode, 0, node->vnode.size);
+    page_cache_invalidate(&node->vnode, 0, UINT64_MAX);
     int result = node_blocks_release(node);
     if (result == 0 && node->orphan) result = orphan_remove(node);
     if (result < 0) return result;
@@ -1832,7 +1832,7 @@ static int node_destroy(ext2_node_t *node) {
 /* With no references left: an unlinked inode is freed on disk (it sat on the orphan list), a linked one leaves memory. */
 static int node_evict(ext2_node_t *node) {
     if (!node->vnode.link_count && !node->filesystem->read_only) return node_destroy(node);
-    page_cache_invalidate(&node->vnode, 0, node->vnode.size);
+    page_cache_invalidate(&node->vnode, 0, UINT64_MAX);
     node_forget(node);
     return 0;
 }

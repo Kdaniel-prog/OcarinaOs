@@ -1050,7 +1050,7 @@ static int64_t directory_find_free(exfat_node_t *directory, uint32_t entry_count
 
 /* Drops an unreferenced node from memory, and the clusters of an unlinked one; *parent is the caller's to release. */
 static int node_evict(exfat_node_t *node, exfat_node_t **parent) {
-    page_cache_invalidate(&node->vnode, 0, node->vnode.size);
+    page_cache_invalidate(&node->vnode, 0, UINT64_MAX);
     int result = node->unlinked ? node_free_from(node, 0) : 0;
     if (!node->unlinked) node_cache_remove(node);
     *parent = node->parent;

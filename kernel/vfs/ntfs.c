@@ -909,7 +909,7 @@ static void ntfs_release(vnode_t *vn) {
         ntfs_node_t **link = &filesystem->cache[vn->inode_number % VNODE_CACHE_BUCKETS];
         while (*link != node) link = &(*link)->cache_next;
         *link = node->cache_next;
-        page_cache_invalidate(vn, 0, vn->size);
+        page_cache_invalidate(vn, 0, UINT64_MAX);
         kfree(node);
     }
     sleep_lock_release(&filesystem->lock);

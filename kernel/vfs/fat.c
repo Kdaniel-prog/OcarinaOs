@@ -478,7 +478,7 @@ static vnode_t *node_for_entry(fat_node_t *directory, const directory_entry_t *e
 
 /* Drops an unreferenced node, and its clusters once deleted; *parent is the caller's to release outside the lock. */
 static int node_evict(fat_node_t *node, fat_node_t **parent) {
-    page_cache_invalidate(&node->vnode, 0, node->vnode.size);
+    page_cache_invalidate(&node->vnode, 0, UINT64_MAX);
     int result = node->deleted ? free_chain(node->filesystem, node->first_cluster) : 0;
     if (!node->deleted) node_cache_remove(node);
     *parent = node->parent;
