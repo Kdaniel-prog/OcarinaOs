@@ -418,9 +418,9 @@ static void *wake_op_main(void *argument) {
     return NULL;
 }
 
-static uint32_t encoded_result(int operation, int argument, int comparison, int compare_argument, uint32_t start) {
+static uint32_t encoded_result(uint32_t encoded_operation, uint32_t start) {
     uint32_t word = start, other = 0;
-    long result = futex_call(&other, FUTEX_WAKE_OP_PRIVATE, 1, 1, &word, FUTEX_OP(operation, argument, comparison, compare_argument));
+    long result = futex_call(&other, FUTEX_WAKE_OP_PRIVATE, 1, 1, &word, encoded_operation);
     return result < 0 ? FAILED_OPERATION : word;
 }
 
@@ -428,10 +428,10 @@ static int encoding_checks(void) {
     uint32_t word = 0, other = 0;
     int unknown_operation = futex_call(&other, FUTEX_WAKE_OP_PRIVATE, 1, 1, &word, (6u << 28)) < 0 && errno == ENOSYS;
     int unknown_comparison = futex_call(&other, FUTEX_WAKE_OP_PRIVATE, 1, 1, &word, (7u << 24)) < 0 && errno == ENOSYS;
-    return encoded_result(FUTEX_OP_SET, SIGN_EXTENDED_MINUS_ONE, FUTEX_OP_CMP_EQ, 0, 0) == UINT32_MAX &&
-           encoded_result(FUTEX_OP_SET | FUTEX_OP_OPARG_SHIFT, 31, FUTEX_OP_CMP_EQ, 0, 0) == 0x80000000u &&
-           encoded_result(FUTEX_OP_SET | FUTEX_OP_OPARG_SHIFT, SHIFT_PAST_31, FUTEX_OP_CMP_EQ, 0, 0) == 8 &&
-           encoded_result(FUTEX_OP_ANDN, 1, FUTEX_OP_CMP_EQ, 0, 3) == 2 && unknown_operation && unknown_comparison;
+    return encoded_result(FUTEX_OP(FUTEX_OP_SET, SIGN_EXTENDED_MINUS_ONE, FUTEX_OP_CMP_EQ, 0), 0) == UINT32_MAX &&
+           encoded_result(FUTEX_OP((FUTEX_OP_SET | FUTEX_OP_OPARG_SHIFT), 31, FUTEX_OP_CMP_EQ, 0), 0) == 0x80000000u &&
+           encoded_result(FUTEX_OP((FUTEX_OP_SET | FUTEX_OP_OPARG_SHIFT), SHIFT_PAST_31, FUTEX_OP_CMP_EQ, 0), 0) == 8 &&
+           encoded_result(FUTEX_OP(FUTEX_OP_ANDN, 1, FUTEX_OP_CMP_EQ, 0), 3) == 2 && unknown_operation && unknown_comparison;
 }
 
 static uint32_t requeue_word, requeue_target;
