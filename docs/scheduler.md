@@ -174,6 +174,7 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
   volume lock, never the other way round). The VFS name cache uses a spinlock. virtio-gpu commands sleep on MSI-X
   too; the command page has a sleep lock (`command_lock` in `hal/display/virtio_gpu.c`, innermost, taken by DRM
-  ioctls and never held across another lock).
+  ioctls and never held across another lock). DRM takes its own sleep locks outside it (per-file `context_lock`,
+  device `mode_lock`) and reference-counts GEM objects across every sleep ([drivers/graphics.md](drivers/graphics.md)).
 - Serial output from several CPUs can interleave (interrupt and exception paths print without the kernel lock).
 - Kernel threads that exit (`boot_flow`) are not reaped.
