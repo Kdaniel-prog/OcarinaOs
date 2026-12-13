@@ -2,8 +2,6 @@ hal/cpu/idt.c|symbol 'exception_dispatch' was not declared. Should it be static?
 hal/cpu/idt.c|symbol 'interrupt_dispatch' was not declared. Should it be static?
 hal/cpu/msr.h|cast truncates bits from constant value (10000800000000 becomes 0)
 hal/display/fb.c|no newline at end of file
-hal/display/gfx.c|no newline at end of file
-hal/display/psf.c|no newline at end of file
 hal/input/kbd.c|cast truncates bits from constant value (ffffff7f becomes 7f)
 hal/input/kbd.h|no newline at end of file
 hal/input/kbd_layout.c|no newline at end of file
@@ -16,7 +14,9 @@ include/assets/images/logo_data.h|symbol 'logo_w' was not declared. Should it be
 include/assets/images/title_text.h|symbol 'title_text_h' was not declared. Should it be static?
 include/assets/images/title_text.h|symbol 'title_text_pixels' was not declared. Should it be static?
 include/assets/images/title_text.h|symbol 'title_text_w' was not declared. Should it be static?
-kernel/mm/vmm.c|no newline at end of file
+kernel/core/stack_protector.c|symbol '__stack_chk_fail' was not declared. Should it be static?
+kernel/core/stack_protector.c|symbol '__stack_chk_guard' was not declared. Should it be static?
+kernel/linux/umip.c|cast truncates bits from constant value (80050033 becomes 33)
 kernel/mm/vmm.h|no newline at end of file
 kernel/net/core/net.c|symbol 'udp_register' was not declared. Should it be static?
 kernel/net/core/net.h|cast truncates bits from constant value (80008 becomes 8)
