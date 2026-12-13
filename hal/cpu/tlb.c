@@ -69,4 +69,5 @@ static void shootdown(uint64_t pagemap, uint64_t start, uint64_t end) {
 
 void tlb_shootdown_range(uint64_t pagemap, uint64_t start, uint64_t end) { shootdown(pagemap, start, end); }
 void tlb_shootdown_all(uint64_t pagemap) { shootdown(pagemap, 0, UINT64_MAX); }
+void tlb_shootdown_kernel_range(uint64_t start, uint64_t end) { shootdown(EVERY_PAGEMAP, start, end); }
 void tlb_shootdown_kernel(void) { shootdown(EVERY_PAGEMAP, 0, UINT64_MAX); }

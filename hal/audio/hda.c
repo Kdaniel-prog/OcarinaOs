@@ -686,6 +686,7 @@ void hda_initialize(void) {
     if (!device || !pci_read_bar(device, 0, &bar) || bar.is_io_space) return;
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     hda_registers = (volatile uint8_t *)vmm_map_mmio(bar.address, bar.size);
+    if (!hda_registers) return;
     hda_card.dma_limit = (hda_read16(HDA_GLOBAL_CAPABILITIES) & HDA_GLOBAL_CAPABILITIES_64_BIT) ? DMA_LIMIT_64_BIT : DMA_LIMIT_32_BIT;
     if (!hda_reset_controller() || !hda_setup_rings()) {
         serial_puts("[HDA] controller reset failed\n");

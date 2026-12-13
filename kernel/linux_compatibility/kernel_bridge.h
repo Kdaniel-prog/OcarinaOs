@@ -28,7 +28,9 @@ void          linux_compatibility_pages_free(void *address, unsigned long page_c
 void         *linux_compatibility_dma_pages_allocate(unsigned long page_count, unsigned long long address_limit);
 unsigned long linux_compatibility_direct_map_offset(void);
 unsigned long linux_compatibility_kernel_physical_base(void);
-void         *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size);
+/* Uncached, or write-combining when write_combining != 0; NULL when the window or memory is exhausted. */
+void         *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size, int write_combining);
+void          linux_compatibility_unmap_mmio(volatile void *address);
 
 void          linux_compatibility_serial_write(const char *text);
 void          linux_compatibility_delay_microseconds(unsigned long microseconds);

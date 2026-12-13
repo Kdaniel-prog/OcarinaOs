@@ -29,6 +29,7 @@ bios_checks=(
 uefi_checks=(
     "[VGPU] VirtIO-GPU ready.|VirtIO-GPU driver"
     "OCARINA-WX-OK|kernel page tables: W^X self-test (UEFI)"
+    "OCARINA-IOREMAP-OK|ioremap: a 2 GiB write-combining BAR mapped and unmapped 100 times with 2 MiB pages, no page table leaked"
     "[comp] listening on|compositor started (UEFI)"
     "[DRM] /dev/dri/card0 and /dev/dri/renderD128 registered|DRM device nodes"
     "[drm-test] page flip event received|KMS: dumb buffer scanout + page flip"

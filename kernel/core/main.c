@@ -312,6 +312,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     else serial_puts("[linux] driver compatibility layer: no Linux drivers built in\n");
 
     dma_self_test();
+    vmm_mmio_self_test();
     vmm_check_kernel_mappings();
     serial_puts("[OcarinaOs] All subsystems ready.\n");
     stack_self_test_start();

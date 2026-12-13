@@ -357,6 +357,7 @@ static void ahci_initialize_controller(const pci_device_t *device) {
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     ahci_controller_t *controller = &ahci_controllers[ahci_controllers_used];
     volatile uint8_t *abar = (volatile uint8_t *)vmm_map_mmio(abar_location.address, abar_location.size);
+    if (!abar) return;
     uint64_t dma_limit = (ahci_read(abar, AHCI_HBA_CAPABILITIES) & AHCI_CAPABILITIES_64_BIT) ? DMA_LIMIT_64_BIT : DMA_LIMIT_32_BIT;
     *controller = (ahci_controller_t){ .abar = abar, .dma_limit = dma_limit };
     if (!ahci_reset_controller(abar)) {

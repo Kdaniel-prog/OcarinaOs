@@ -71,8 +71,12 @@ unsigned long linux_compatibility_kernel_physical_base(void) {
     return entry ? (*entry & VMM_ADDRESS_MASK) : 0;
 }
 
-void *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size) {
-    return (void *)vmm_map_mmio(physical_address, size);
+void *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size, int write_combining) {
+    return write_combining ? vmm_map_mmio_write_combining(physical_address, size) : vmm_map_mmio(physical_address, size);
+}
+
+void linux_compatibility_unmap_mmio(volatile void *address) {
+    vmm_unmap_mmio(address);
 }
 
 void linux_compatibility_serial_write(const char *text) {

@@ -605,6 +605,7 @@ static int controller_start(xhci_controller_t *controller, const pci_device_t *d
     if (!pci_read_bar(device, 0, &bar) || bar.is_io_space) return -1;
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     volatile uint8_t *base = (volatile uint8_t *)vmm_map_mmio(bar.address, bar.size);
+    if (!base) return -1;
     controller->capability_registers = base;
     controller->operational_registers = base + (register_read32(base, XHCI_CAPABILITY_LENGTH) & 0xFF);
     controller->interrupter_registers = base + (register_read32(base, XHCI_CAPABILITY_RUNTIME) & ~0x1Fu) + XHCI_RUNTIME_INTERRUPTER0;

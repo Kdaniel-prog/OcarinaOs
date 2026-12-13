@@ -388,6 +388,7 @@ static void nvme_initialize_controller(const pci_device_t *device) {
     nvme_controller_t *controller = &nvme_controllers[nvme_controllers_used];
     *controller = (nvme_controller_t){ .pci_device = device, .index = nvme_controllers_used++ };
     controller->registers = (volatile uint8_t *)vmm_map_mmio(bar.address, bar.size);
+    if (!controller->registers) { nvme_controllers_used--; return; }
     controller->interrupt_mode = pci_attach_interrupt(device, nvme_interrupt, controller);
     if (!dma_allocate(1, DMA_LIMIT_64_BIT, &controller->identify_page) || !dma_allocate(1, DMA_LIMIT_64_BIT, &controller->prp_list_page)) {
         nvme_release_controller(controller);

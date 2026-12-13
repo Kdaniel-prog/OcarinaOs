@@ -360,11 +360,19 @@ void acpi_power_off(void) {
         port_write16(pm1b_control_port, (uint16_t)((sleep_type_s5_b << PM1_CONTROL_SLEEP_TYPE_SHIFT) | PM1_CONTROL_SLEEP_ENABLE));
 }
 
+/* Mapped only for the write: if the reset does not happen, the window range is given back. */
+static void acpi_reset_register_write(uint64_t physical_address, uint8_t value) {
+    volatile uint8_t *reset = vmm_map_mmio(physical_address, 1);
+    if (!reset) return;
+    *reset = value;
+    vmm_unmap_mmio(reset);
+}
+
 void acpi_reset(void) {
     if (has_reset_register && reset_register.address_space == GAS_SPACE_SYSTEM_IO)
         port_write8((uint16_t)reset_register.address, reset_value);
     if (has_reset_register && reset_register.address_space == GAS_SPACE_SYSTEM_MEMORY)
-        *(volatile uint8_t *)vmm_map_mmio(reset_register.address, 1) = reset_value;
+        acpi_reset_register_write(reset_register.address, reset_value);
     port_write8(KEYBOARD_CONTROLLER_COMMAND_PORT, KEYBOARD_CONTROLLER_PULSE_RESET);
     for (;;) __asm__ volatile("cli; hlt");
 }

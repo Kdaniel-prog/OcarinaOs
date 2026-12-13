@@ -76,6 +76,7 @@ static volatile uint32_t *pci_ecam_register(uint8_t bus, uint8_t device, uint8_t
     if (!ecam_bus_windows[bus]) {
         uint64_t bus_physical_address = ecam_physical_address + ((uint64_t)(bus - ecam_start_bus) << ECAM_BUS_SHIFT);
         ecam_bus_windows[bus] = (volatile uint8_t *)vmm_map_mmio(bus_physical_address, ECAM_BUS_WINDOW_SIZE);
+        if (!ecam_bus_windows[bus]) return NULL;   /* the caller falls back to port I/O */
     }
     uint32_t function_offset = ((uint32_t)device << ECAM_DEVICE_SHIFT) | ((uint32_t)function << ECAM_FUNCTION_SHIFT);
     return (volatile uint32_t *)(ecam_bus_windows[bus] + function_offset + (offset & 0xFFC));

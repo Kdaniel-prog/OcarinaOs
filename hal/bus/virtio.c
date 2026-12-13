@@ -73,6 +73,7 @@ int virtio_transport_map_regions(const pci_device_t *pci_device, virtio_device_t
         uint32_t region_offset = pci_configuration_read32(pci_device, (uint8_t)(capability + VIRTIO_CAPABILITY_REGION_OFFSET));
         uint32_t region_length = pci_configuration_read32(pci_device, (uint8_t)(capability + VIRTIO_CAPABILITY_LENGTH_OFFSET));
         volatile uint8_t *region = (volatile uint8_t *)vmm_map_mmio(bars[bar_index].address + region_offset, region_length);
+        if (!region) continue;
         if (type == VIRTIO_CAPABILITY_COMMON && !device->common) device->common = region;
         if (type == VIRTIO_CAPABILITY_DEVICE && !device->device_configuration) device->device_configuration = region;
         if (type == VIRTIO_CAPABILITY_ISR && !device->isr_status) device->isr_status = region;
