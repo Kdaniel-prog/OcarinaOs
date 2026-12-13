@@ -115,6 +115,8 @@ track after the SMP track; REV-18, REV-24 → shim and audio track; REV-19 → d
 U1 desktop shell → U2 apps and Chrome → U3 Linux games → U4 Windows games (Wine + DXVK + VKD3D-Proton) →
 U5 trust → U6 everyday features → U7 permissions + malware protection → U8 editions.
 
+**MACAPP-1 (owner, 2026-12-13, after U4):** macOS command-line programs through Darling as a package, in userspace on the Linux ABI (its `darlingserver` emulates Mach IPC, so no kernel code). GUI apps and games stay limited: Darling's Cocoa/AppKit is incomplete and there is no Metal. Fix our Linux ABI where Darling fails, never add Mach code back to the kernel (REPO-2).
+
 ### Privacy alerts (owner, 2026-12-13; roadmap U7)
 | ID | Feature | Implementation requirements | Acceptance criteria | Automated tests | Depends on | Size |
 |----|---------|-----------------------------|---------------------|-----------------|------------|------|
