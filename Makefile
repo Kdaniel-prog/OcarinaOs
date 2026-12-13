@@ -143,6 +143,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/vfs/exfat.c \
             kernel/vfs/ntfs.c \
             kernel/vfs/node_hash.c \
+            kernel/vfs/cluster_cache.c \
             kernel/vfs/page_cache.c \
             kernel/clipboard/clipboard.c \
             kernel/ipc/ipc_bridge.c \

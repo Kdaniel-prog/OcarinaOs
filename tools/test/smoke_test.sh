@@ -90,6 +90,7 @@ abi_checks=(
     "OCARINA-ABI-DESCRIPTORS-OK|Linux ABI: close during a blocking read, pread/pwrite, close_range, atomic pipe writes"
     "OCARINA-ABI-EPOLL-OK|Linux ABI: epoll loops, edge-triggered wake-ups, epoll set outliving its creator"
     "OCARINA-ABI-PATHS-OK|Linux ABI: dot names, symlinks and .., rename rules, removed open directory"
+    "OCARINA-ABI-EXTEND-ZEROS-OK|Linux ABI: growing a file by ftruncate or pwrite past the end reads zeros (ext4, FAT32, ramfs)"
     "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
     "OCARINA-ABI-HARDENING-OK|Linux ABI: hostile registers, TLS, clone flags, mmap at 0, bad ELF entry"
     "OCARINA-ABI-RANDOM-OK|Linux ABI: /dev/urandom chi-square, getrandom, AT_RANDOM differs after exec"
@@ -158,6 +159,7 @@ filesystem_checks=(
     "OCARINA-NTFS-LARGE-FILE-OK|NTFS: non-resident file"
     "OCARINA-FAT-RENAME-UNLINK-OK|FAT: rename over an existing file, unlink while open"
     "OCARINA-FAT-UNICODE-NAME-OK|FAT: a UTF-8 long name (Café.txt) round-trips as UTF-16"
+    "OCARINA-FAT-LARGE-READ-OK|FAT32: reading a 1 GiB file stays linear in time"
     "[FAT] vdb1: FAT too small for the cluster count, rejected|FAT: a FAT too small for the volume is rejected"
     "[ext2] vdb3: using the backup superblock, mounted read-only|ext4: bad primary superblock, backup used read-only"
     "OCARINA-CORRUPTED-VOLUMES-OK|corrupted FAT and ext4 volumes: EIO and read-only, no hang"
@@ -377,7 +379,8 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -drive file="$work_directory/filesystem-64k.img",if=none,id=filesystem6,format=raw \
         -device nvme,serial=ocarina64k,drive=filesystem6,logical_block_size=65536,physical_block_size=65536 \
         -drive file="$work_directory/filesystem-vda.img",if=none,id=filesystem2,format=raw -device virtio-blk-pci,drive=filesystem2 \
-        -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 &
+        -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 \
+        -drive file="$work_directory/filesystem-vdc.img",if=none,id=filesystem7,format=raw -device virtio-blk-pci,drive=filesystem7 &
 fi
 
 if [ "$stack_self_test_available" -eq 1 ]; then
@@ -541,6 +544,7 @@ echo "== 12. Filesystems (q35: GPT on NVMe, MBR on virtio-blk, ext4 on AHCI; ext
 if [ "$filesystem_disks_ready" -eq 1 ]; then
     report_checks "$work_directory/filesystem.log" "${filesystem_checks[@]}"
     grep -ao 'OCARINA-[A-Z0-9-]*-FAIL.*' "$work_directory/filesystem.log" | sed 's/^/        /'
+    grep -ao '\[filesystem-test\].*' "$work_directory/filesystem.log" | tr -d '\r' | sed 's/^/        /'
     expect_no_crash "$work_directory/filesystem.log" "no CPU exception (filesystems)"
     check_filesystem_images "$work_directory"
 else

@@ -1,4 +1,4 @@
-/* Filesystem smoke test (glibc -static, autostart of make test step 12): partitions, ext4 write + journal + fill, exFAT, NTFS, 4Kn. */
+/* Filesystem smoke test (glibc -static, autostart of make test step 12): partitions, ext4 write + journal + fill, exFAT, NTFS, FAT, 4Kn. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -31,6 +31,13 @@
 #define MAPPED_FILE_BYTES     (64 * 1024)
 #define UNICODE_NAME          "Caf\xc3\xa9.txt"
 #define UNICODE_TEXT          "caf\xc3\xa9\n"
+#define FAT_LARGE_PATH        "/mnt/vdc/large.bin"
+#define FAT_LARGE_BYTES       (1ULL << 30)
+#define FAT_LARGE_END         "OCARINA-FAT-END\n"
+#define FAT_READ_CHUNK_BYTES  (1024 * 1024)
+#define FAT_SAMPLE_BYTES      (128ULL << 20)
+#define LINEAR_FACTOR         4                      /* the last sample may take this many times the first one */
+#define LINEAR_SLACK_MS       1000
 
 static void report(const char *name, int passed, const char *detail) {
     if (passed) printf("OCARINA-%s-OK\n", name);
@@ -356,6 +363,29 @@ static long long monotonic_milliseconds(void) {
     return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
+/* Reads a 1 GiB FAT32 file: the last 128 MiB may not take much longer than the first, so no read walks the chain from its start. */
+static void test_fat_large_read(void) {
+    static unsigned char buffer[FAT_READ_CHUNK_BYTES];
+    int descriptor = open(FAT_LARGE_PATH, O_RDONLY);
+    unsigned long long total = 0;
+    long long started = monotonic_milliseconds(), first_sample_ms = -1, last_sample_start = -1;
+    ssize_t count = descriptor >= 0 ? 1 : -1;
+    while (count > 0 && (count = read(descriptor, buffer, sizeof(buffer))) > 0) {
+        total += (unsigned long long)count;
+        if (first_sample_ms < 0 && total >= FAT_SAMPLE_BYTES) first_sample_ms = monotonic_milliseconds() - started;
+        if (last_sample_start < 0 && total >= FAT_LARGE_BYTES - FAT_SAMPLE_BYTES) last_sample_start = monotonic_milliseconds();
+    }
+    long long last_sample_ms = last_sample_start < 0 ? -1 : monotonic_milliseconds() - last_sample_start;
+    char tail[sizeof(FAT_LARGE_END) - 1];
+    int passed = count == 0 && total == FAT_LARGE_BYTES && first_sample_ms >= 0 && last_sample_ms >= 0 &&
+                 pread(descriptor, tail, sizeof(tail), (off_t)(FAT_LARGE_BYTES - sizeof(tail))) == (ssize_t)sizeof(tail) &&
+                 memcmp(tail, FAT_LARGE_END, sizeof(tail)) == 0;
+    if (descriptor >= 0) close(descriptor);
+    printf("[filesystem-test] FAT 1 GiB read: first 128 MiB %lld ms, last 128 MiB %lld ms\n", first_sample_ms, last_sample_ms);
+    passed &= last_sample_ms <= first_sample_ms * LINEAR_FACTOR + LINEAR_SLACK_MS;
+    report("FAT-LARGE-READ", passed, "the 1 GiB file was not read back, or its end read much slower than its start");
+}
+
 /* Runs one test and logs its duration, so speed regressions show up in the step-12 log. */
 static void timed(const char *name, void (*test)(void)) {
     long long started = monotonic_milliseconds();
@@ -370,7 +400,8 @@ int main(int argument_count, char **arguments) {
         { "partitions", test_partitions }, { "ext4", test_ext4 }, { "ext4 fill", test_ext4_fill },
         { "ext4 file size", test_ext4_file_size }, { "4Kn", test_4kn }, { "exFAT", test_exfat },
         { "exFAT mapping", test_exfat_read_into_mapping }, { "NTFS", test_ntfs }, { "FAT rename", test_fat_rename },
-        { "FAT Unicode name", test_fat_unicode_name }, { "corrupted volumes", test_corrupted_volumes },
+        { "FAT Unicode name", test_fat_unicode_name }, { "FAT 1 GiB read", test_fat_large_read },
+        { "corrupted volumes", test_corrupted_volumes },
     };
     for (size_t index = 0; index < sizeof(tests) / sizeof(tests[0]); index++) timed(tests[index].name, tests[index].test);
     sync();

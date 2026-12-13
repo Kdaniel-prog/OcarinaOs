@@ -80,6 +80,9 @@
 #define SIGCHLD_WAIT_SECONDS     5
 #define RECURSIVE_FAULT_ALARM_SECONDS 5
 #define ERESTARTSYS_VALUE        512
+#define EXTEND_FILE_BYTES        (64 * 1024)
+#define EXTEND_KEPT_BYTES        10
+#define EXTEND_WRITE_AT          40000
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -994,6 +997,41 @@ static void test_paths(void) {
     report("PATHS", !failure, detail);
 }
 
+/* ── Extending a file: the gap reads as zeros, never as old disk contents (FAT B31) ── */
+
+static int all_zero(const unsigned char *bytes, size_t length) {
+    for (size_t index = 0; index < length; index++) if (bytes[index]) return 0;
+    return 1;
+}
+
+/* Fills a file, shrinks it, then grows it by ftruncate and by pwrite past the end. */
+static int check_extend_zeros(const char *path) {
+    static unsigned char buffer[EXTEND_FILE_BYTES];
+    memset(buffer, 0xA5, sizeof(buffer));
+    int descriptor = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int passed = descriptor >= 0 && write(descriptor, buffer, sizeof(buffer)) == (ssize_t)sizeof(buffer);
+    passed &= ftruncate(descriptor, EXTEND_KEPT_BYTES) == 0 && ftruncate(descriptor, EXTEND_FILE_BYTES) == 0;
+    passed &= pread(descriptor, buffer, sizeof(buffer), 0) == (ssize_t)sizeof(buffer) &&
+              buffer[0] == 0xA5 && all_zero(buffer + EXTEND_KEPT_BYTES, sizeof(buffer) - EXTEND_KEPT_BYTES);
+    memset(buffer, 0xA5, sizeof(buffer));
+    passed &= ftruncate(descriptor, 0) == 0 && write(descriptor, buffer, sizeof(buffer)) == (ssize_t)sizeof(buffer);
+    passed &= ftruncate(descriptor, EXTEND_KEPT_BYTES) == 0 && pwrite(descriptor, "x", 1, EXTEND_WRITE_AT) == 1;
+    passed &= pread(descriptor, buffer, EXTEND_WRITE_AT + 1, 0) == EXTEND_WRITE_AT + 1 && buffer[EXTEND_WRITE_AT] == 'x' &&
+              all_zero(buffer + EXTEND_KEPT_BYTES, EXTEND_WRITE_AT - EXTEND_KEPT_BYTES);
+    if (descriptor >= 0) close(descriptor);
+    return passed && unlink(path) == 0;
+}
+
+static void test_extend_zeros(void) {
+    static const struct { const char *name; const char *path; } files[] = {
+        { "ext4", "/mnt/sda/extend-test" }, { "FAT32", "/mnt/sdb/extend-test" }, { "ramfs", "/tmp/extend-test" },
+    };
+    const char *failed = NULL;
+    for (unsigned index = 0; index < sizeof(files) / sizeof(files[0]) && !failed; index++)
+        if (!check_extend_zeros(files[index].path)) failed = files[index].name;
+    report("EXTEND-ZEROS", !failed, failed ? failed : "");
+}
+
 /* ── Bad user pointers: every call returns EFAULT, nothing crashes (SEC-2) ── */
 
 static char bad_pointer_detail[BAD_POINTER_DETAIL_LENGTH];
@@ -1464,6 +1502,7 @@ int main(int argc, char **argv) {
     test_descriptors();
     test_epoll();
     test_paths();
+    test_extend_zeros();
     test_bad_pointers();
     test_hardening();
     test_random();
