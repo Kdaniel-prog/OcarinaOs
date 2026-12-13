@@ -8,7 +8,7 @@ WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never 
 BOOT_TIMEOUT_SECONDS=180 # upper bound only (headroom for a loaded host); a healthy boot stops after its last expected line
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
 FIRMWARE=/usr/share/ovmf/OVMF.fd
-PROTECTED_CPU=qemu64,+smep,+smap,+umip   # boots with it catch any kernel access to user memory outside the copy helpers
+PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED
 work_directory=$(mktemp -d)
 trap 'rm -rf "$work_directory"' EXIT
 started_at=$SECONDS
@@ -17,6 +17,7 @@ started_at=$SECONDS
 bios_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization"
     "OCARINA-WX-OK|kernel page tables: no lower half, no user bit, no writable+executable page"
+    "OCARINA-RANDOM-KAT-OK|ChaCha20 (RFC 8439) and BLAKE2s (RFC 7693) known-answer tests"
     "Hello from Linux userspace!|Linux personality (ELF)"
     "Hello from Windows userspace!|Windows personality (PE)"
     "Hello from macOS userspace!|macOS personality (Mach-O)"
@@ -85,6 +86,9 @@ abi_checks=(
     "OCARINA-ABI-LOCKS-OK|Linux ABI: flock, POSIX and OFD locks"
     "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
     "OCARINA-ABI-HARDENING-OK|Linux ABI: hostile registers, TLS, clone flags, mmap at 0, bad ELF entry"
+    "OCARINA-ABI-RANDOM-OK|Linux ABI: /dev/urandom chi-square, getrandom, AT_RANDOM differs after exec"
+    "OCARINA-ABI-ASLR-OK|Linux ABI: five bases differ per exec, ADDR_NO_RANDOMIZE fixes them"
+    "[RANDOM] generator seeded with 256 bits of entropy|random generator seeded from RDSEED"
     "[CPU] SMEP SMAP UMIP on|CPU: SMEP, SMAP and UMIP enabled"
     "OCARINA-EXT4-SYMLINK-OK|ext4: read through a symlink"
     "OCARINA-FAT32-READ-OK|FAT32: read a long-name file"

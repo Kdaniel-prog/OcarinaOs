@@ -304,6 +304,14 @@ static int64_t sys_set_tid_address(uint64_t address) {
     return (int64_t)sched_current()->tid;
 }
 
+/* 0xFFFFFFFF only queries; only ADDR_NO_RANDOMIZE has an effect (the next exec gets the fixed layout). */
+static int64_t sys_personality(uint64_t persona) {
+    linux_process_t *process = linux_current_process();
+    uint32_t previous = process->execution_domain;
+    if ((uint32_t)persona != PERSONALITY_QUERY) process->execution_domain = (uint32_t)persona;
+    return previous;
+}
+
 static int64_t sys_arch_prctl(uint64_t code, uint64_t address) {
     switch (code) {
     case ARCH_SET_FS:
@@ -406,6 +414,7 @@ void linux_register_process_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 120, sys_getresgid);
     SYSCALL(table, 121, sys_getpgid);
     SYSCALL(table, 124, sys_getsid);
+    SYSCALL(table, 135, sys_personality);
     SYSCALL(table, 157, sys_prctl);
     SYSCALL(table, 158, sys_arch_prctl);
     SYSCALL(table, 186, sys_gettid);

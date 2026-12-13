@@ -22,7 +22,8 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
 | `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c` | 16 KiB pipes; AF_UNIX stream sockets with `SCM_RIGHTS`; AF_INET via the kernel TCP/IP stack |
 | `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create |
-| `time.c`, `system_syscalls.c` | clocks, nanosleep; uname, sysinfo, rlimits, getrandom |
+| `time.c`, `system_syscalls.c` | clocks, nanosleep; uname, sysinfo, rlimits, getrandom (ChaCha20 generator, [security.md](security.md#random-numbers-sec-5)) |
+| `umip.c` | SGDT/SIDT/SMSW emulation under UMIP, like Linux |
 | `scheduler_syscalls.c` | sched_yield, affinity, getcpu, nice; the signal check for interrupt returns ([scheduler.md](scheduler.md)) |
 | `wait.c/h` | The block and wake primitive (see Blocking) |
 
@@ -31,7 +32,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 |------|----------|--------|
 | Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT; SYSVSEM, PTRACE, UNTRACED, DETACHED and IO are accepted; namespace, pidfd and cgroup flags fail with `EINVAL`), clone3, set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
 | Futex | futex: WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, with and without FUTEX_PRIVATE_FLAG | done; no PI futexes |
-| Processes | fork, vfork, execve, execveat, wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME), getrusage | done |
+| Processes | fork, vfork, execve, execveat, personality (ADDR_NO_RANDOMIZE), wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME), getrusage | done |
 | Scheduling | sched_yield, sched_setaffinity, sched_getaffinity (real 64-CPU masks), getcpu, getpriority, setpriority (nice per thread, EEVDF weights) | done; no SCHED_FIFO/SCHED_RR |
 | Credentials | getuid/getgid/geteuid/getegid, setuid/setgid/setreuid/setregid/setresuid/setresgid, getresuid/getresgid, getgroups | single user: values are stored, nothing is checked |
 | Signals | rt_sigaction (SA_SIGINFO, SA_RESTART, SA_NODEFER, SA_RESETHAND, SA_ONSTACK, SA_RESTORER), rt_sigprocmask, rt_sigpending, rt_sigtimedwait, rt_sigsuspend, rt_sigreturn, sigaltstack, kill (pid, 0, -1, -pgid) | done; SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGTRAP from CPU faults; SIGCHLD on child exit |
@@ -85,6 +86,22 @@ mapped on first touch by `address_space_handle_fault`. File mappings read from t
 mappings of mappable vnodes (memfd, `/dev/shm`, `/dev/fb0`) map the backing pages themselves, so writes show up in the
 file. `brk` grows a dedicated heap region.
 
+**Layout and ASLR (SEC-6).** Every `execve` picks a new layout (`address_space_choose_layout`) with the same entropy
+as Linux x86-64:
+
+| Region | Fixed layout (`ADDR_NO_RANDOMIZE`) | Random part |
+|--------|------------------------------------|-------------|
+| PIE executable | `0x555555554000` (Linux `ELF_ET_DYN_BASE`) | + 28 bits of pages (up to 1 TiB), Linux `arch_mmap_rnd` |
+| mmap area (top-down) | below `0x7F0000000000` | − 28 bits of pages |
+| dynamic loader (`PT_INTERP`) | at the mmap top, just above the mmap area | moves with the mmap top |
+| initial stack | ends at `0x7FFFFFFFF000` | − 22 bits of pages (up to 16 GiB, `STACK_RND_MASK`), then a 16-byte-aligned gap below 8 KiB (`arch_align_stack`) |
+| brk heap | right after the image | + 18 bits of pages (up to 1 GiB, Linux 6.9+ `arch_randomize_brk`) |
+
+Non-PIE (`ET_EXEC`) images stay at their link address. The bits come from the kernel random generator
+([security.md](security.md#random-numbers-sec-5)). `personality(2)` (syscall 135) stores the value per process,
+inherited by `fork` and kept across `execve`; only `ADDR_NO_RANDOMIZE` has an effect (Wine's preloader and
+`setarch -R` use it). The base is page-aligned only: segments with `p_align` above 4 KiB are not aligned further.
+
 ## Blocking
 `wait.c` is the one block/wake primitive of the personality. It sits on two scheduler calls:
 `sched_block_current(deadline)` blocks the current thread until `sched_wake(thread)` or until the deadline in
@@ -133,6 +150,5 @@ Code: `kernel/linux/file_lock.c`. `fcntl` record locks (`F_GETLK`/`F_SETLK`/`F_S
   from the CMOS clock. There is no vDSO, so `clock_gettime` is a syscall and takes the kernel lock.
 - AF_INET sockets and kernel-side AF_UNIX peers (the in-kernel Wayland server) are re-polled every tick.
 - No FIFOs (`mknod`, `mkfifo`), no `statfs`, no `inotify`, no `signalfd`, no ptrace, no namespaces.
-- `getrandom` uses xorshift seeded from the TSC. It is not cryptographic.
 - Threads run on all CPUs, but kernel code runs under one kernel lock, so syscalls are serialized
   ([scheduler.md](scheduler.md)).

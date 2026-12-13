@@ -51,6 +51,7 @@ typedef struct linux_process {
     linux_wait_queue_t            child_events;      /* wait4 sleepers */
     linux_wait_queue_t            vfork_waiters;
     uint32_t                umask;
+    uint32_t                execution_domain;   /* Linux personality(2) value, kept across fork and exec */
     uint32_t                uid, gid;
     char                    command_name[16];
     char                    current_directory[VFS_PATH_MAX];

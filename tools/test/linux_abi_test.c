@@ -14,8 +14,11 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/auxv.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/personality.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -47,6 +50,17 @@
 #define LAST_CANONICAL_PAGE      0x00007FFFFFFFF000UL
 #define BAD_POINTER_DETAIL_LENGTH 96
 #define MMAP_MINIMUM_ADDRESS     0x10000UL
+#define AT_RANDOM_BYTES          16
+#define ASLR_BASE_COUNT          5
+#define ASLR_LINE_LENGTH         128
+#define ASLR_PROBE_PATH          "/mnt/sda/bin/aslr_probe"
+#define PERSONALITY_QUERY        0xFFFFFFFFUL
+#define CPUID_UMIP               (1U << 2)
+#define UMIP_DUMMY_GDT_BASE      0xFFFFFFFFFFFE0000UL
+#define UMIP_DUMMY_IDT_BASE      0xFFFFFFFFFFFF0000UL
+#define UMIP_DUMMY_MACHINE_STATUS 0x80050033UL
+#define RANDOM_SAMPLE_BYTES      65536
+#define RANDOM_CHI_SQUARE_LIMIT  400.0
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -624,9 +638,21 @@ static void attack_signal_handler(void) {
     raise(SIGUSR2);
 }
 
-static void attack_read_descriptor_table(void) {
-    struct __attribute__((packed)) { unsigned short limit; unsigned long base; } table;
-    __asm__ volatile ("sidt %0" : "=m"(table));
+static void attack_store_task_register(void) {
+    unsigned short selector;
+    __asm__ volatile ("str %0" : "=m"(selector));
+}
+
+/* With UMIP, Linux emulates SGDT/SIDT/SMSW with dummy values (Wine games use them) and STR raises SIGSEGV. */
+static int umip_behaves_like_linux(void) {
+    unsigned int eax = 7, ebx, ecx = 0, edx;
+    __asm__ volatile ("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    if (!(ecx & CPUID_UMIP)) return 1;
+    struct __attribute__((packed)) { unsigned short limit; unsigned long base; } global = { 1, 0 }, interrupt = { 1, 0 };
+    unsigned long machine_status = 0;
+    __asm__ volatile ("sgdt %0\n\tsidt %1\n\tsmsw %2" : "=m"(global), "=m"(interrupt), "=r"(machine_status));
+    return global.base == UMIP_DUMMY_GDT_BASE && global.limit == 0 && interrupt.base == UMIP_DUMMY_IDT_BASE &&
+           interrupt.limit == 0 && machine_status == UMIP_DUMMY_MACHINE_STATUS && child_gets_sigsegv(attack_store_task_register);
 }
 
 /* syscall() result that may be a child of a successful clone: that child leaves at once. */
@@ -668,7 +694,7 @@ static int exec_bad_entry_rejected(void) {
 static int hardening_checks(void) {
     if (!child_gets_sigsegv(attack_sigreturn)) return hardening_failed("rt_sigreturn to a non-canonical RIP");
     if (!child_gets_sigsegv(attack_signal_handler)) return hardening_failed("non-canonical signal handler");
-    if (!child_gets_sigsegv(attack_read_descriptor_table)) return hardening_failed("sidt in user mode (UMIP)");
+    if (!umip_behaves_like_linux()) return hardening_failed("UMIP: sgdt/sidt/smsw emulation or str SIGSEGV");
     if (!expect_errno(clone_result(syscall(SYS_clone, CLONE_SETTLS | SIGCHLD, 0, 0, 0, NON_CANONICAL_ADDRESS)), EPERM))
         return hardening_failed("clone CLONE_SETTLS with a non-canonical TLS");
     if (!expect_errno(syscall(SYS_arch_prctl, ARCH_SET_FS, NON_CANONICAL_ADDRESS), EPERM))
@@ -697,8 +723,129 @@ static void test_hardening(void) {
     report("HARDENING", hardening_checks(), hardening_detail);
 }
 
+/* ── Kernel random generator: /dev/urandom, getrandom, AT_RANDOM (SEC-5) ── */
+
+static char random_detail[BAD_POINTER_DETAIL_LENGTH];
+
+static int random_failed(const char *what) {
+    snprintf(random_detail, sizeof(random_detail), "%s", what);
+    return 0;
+}
+
+/* Chi-square of byte counts over 255 degrees of freedom: mean 255; a uniform source exceeds 400 with p < 1e-7. */
+static int bytes_look_uniform(const unsigned char *bytes, size_t length) {
+    double counts[256] = { 0 }, expected = (double)length / 256, chi_square = 0;
+    for (size_t index = 0; index < length; index++) counts[bytes[index]]++;
+    for (int value = 0; value < 256; value++) chi_square += (counts[value] - expected) * (counts[value] - expected) / expected;
+    return chi_square < RANDOM_CHI_SQUARE_LIMIT;
+}
+
+/* The exec'd child writes its own AT_RANDOM bytes to the pipe; they must differ from the parent's. */
+static int at_random_differs_after_exec(const char *self) {
+    int ends[2];
+    if (pipe(ends) != 0) return 0;
+    pid_t child = fork();
+    if (child == 0) {
+        dup2(ends[1], STDOUT_FILENO);
+        char *const arguments[] = { (char *)self, "at-random-child", NULL };
+        execve(self, arguments, environ);
+        _exit(1);
+    }
+    close(ends[1]);
+    unsigned char child_bytes[AT_RANDOM_BYTES];
+    ssize_t received = read(ends[0], child_bytes, sizeof(child_bytes));
+    close(ends[0]);
+    waitpid(child, NULL, 0);
+    return received == AT_RANDOM_BYTES && memcmp(child_bytes, (const void *)getauxval(AT_RANDOM), AT_RANDOM_BYTES) != 0;
+}
+
+static int random_checks(void) {
+    static unsigned char bytes[RANDOM_SAMPLE_BYTES];
+    int device = open("/dev/urandom", O_RDONLY);
+    ssize_t received = device >= 0 ? read(device, bytes, sizeof(bytes)) : -1;
+    if (device >= 0) close(device);
+    if (received != (ssize_t)sizeof(bytes)) return random_failed("read /dev/urandom");
+    if (!bytes_look_uniform(bytes, sizeof(bytes))) return random_failed("/dev/urandom bytes fail the chi-square test");
+    device = open("/dev/random", O_RDONLY);
+    received = device >= 0 ? read(device, bytes, AT_RANDOM_BYTES) : -1;
+    if (device >= 0) close(device);
+    if (received != AT_RANDOM_BYTES) return random_failed("read /dev/random");
+    if (syscall(SYS_getrandom, bytes, AT_RANDOM_BYTES, 0) != AT_RANDOM_BYTES) return random_failed("blocking getrandom");
+    if (syscall(SYS_getrandom, bytes, AT_RANDOM_BYTES, GRND_NONBLOCK) != AT_RANDOM_BYTES)
+        return random_failed("getrandom GRND_NONBLOCK after seeding");
+    if (!expect_errno(syscall(SYS_getrandom, bytes, AT_RANDOM_BYTES, GRND_RANDOM | GRND_INSECURE), EINVAL))
+        return random_failed("getrandom GRND_RANDOM | GRND_INSECURE");
+    char self[PATH_MAX] = {0};
+    if (readlink("/proc/self/exe", self, sizeof(self) - 1) <= 0) return random_failed("readlink /proc/self/exe");
+    if (!at_random_differs_after_exec(self)) return random_failed("AT_RANDOM equal in parent and exec'd child");
+    return 1;
+}
+
+static void test_random(void) {
+    report("RANDOM", random_checks(), random_detail);
+}
+
+/* ── User-space ASLR: two execs differ in all five bases, ADDR_NO_RANDOMIZE makes them equal (SEC-6) ── */
+
+static char aslr_detail[BAD_POINTER_DETAIL_LENGTH];
+
+/* Runs the dynamic probe and reads its executable, loader, stack, heap and mmap addresses. */
+static int probe_layout(unsigned long addresses[ASLR_BASE_COUNT], int no_randomize) {
+    int ends[2];
+    if (pipe(ends) != 0) return 0;
+    pid_t child = fork();
+    if (child == 0) {
+        dup2(ends[1], STDOUT_FILENO);
+        if (no_randomize) personality(ADDR_NO_RANDOMIZE);
+        char *const arguments[] = { ASLR_PROBE_PATH, NULL };
+        execve(ASLR_PROBE_PATH, arguments, environ);
+        _exit(1);
+    }
+    close(ends[1]);
+    char text[ASLR_LINE_LENGTH] = {0};
+    ssize_t received = read(ends[0], text, sizeof(text) - 1);
+    close(ends[0]);
+    waitpid(child, NULL, 0);
+    return received > 0 && sscanf(text, "%lx %lx %lx %lx %lx", &addresses[0], &addresses[1], &addresses[2], &addresses[3],
+                                  &addresses[4]) == ASLR_BASE_COUNT;
+}
+
+static int aslr_checks(void) {
+    static const char *const names[ASLR_BASE_COUNT] = { "executable", "dynamic loader", "stack", "brk", "mmap" };
+    unsigned long first[ASLR_BASE_COUNT], second[ASLR_BASE_COUNT];
+    if (!probe_layout(first, 0) || !probe_layout(second, 0)) {
+        snprintf(aslr_detail, sizeof(aslr_detail), "running %s failed", ASLR_PROBE_PATH);
+        return 0;
+    }
+    for (int base = 0; base < ASLR_BASE_COUNT; base++) {
+        if (first[base] != second[base]) continue;
+        snprintf(aslr_detail, sizeof(aslr_detail), "%s base %lx did not change", names[base], first[base]);
+        return 0;
+    }
+    if (!probe_layout(first, 1) || !probe_layout(second, 1)) {
+        snprintf(aslr_detail, sizeof(aslr_detail), "probe with ADDR_NO_RANDOMIZE failed");
+        return 0;
+    }
+    for (int base = 0; base < ASLR_BASE_COUNT; base++) {
+        if (first[base] == second[base]) continue;
+        snprintf(aslr_detail, sizeof(aslr_detail), "%s base changed under ADDR_NO_RANDOMIZE", names[base]);
+        return 0;
+    }
+    if (personality(PERSONALITY_QUERY) != 0) {
+        snprintf(aslr_detail, sizeof(aslr_detail), "personality query is not 0");
+        return 0;
+    }
+    return 1;
+}
+
+static void test_aslr(void) {
+    report("ASLR", aslr_checks(), aslr_detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
+    if (argc > 1 && strcmp(argv[1], "at-random-child") == 0)
+        return write(STDOUT_FILENO, (const void *)getauxval(AT_RANDOM), AT_RANDOM_BYTES) == AT_RANDOM_BYTES ? 0 : 1;
     test_threads();
     test_process();
     test_signals();
@@ -709,5 +856,7 @@ int main(int argc, char **argv) {
     test_locks();
     test_bad_pointers();
     test_hardening();
+    test_random();
+    test_aslr();
     return 0;
 }

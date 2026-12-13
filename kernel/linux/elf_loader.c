@@ -6,8 +6,8 @@
 #include <stddef.h>
 
 #define PROGRAM_HEADER_LIMIT   64
-#define STACK_INITIAL_SIZE     (128ULL * 1024)
-_Static_assert(ELF_STACK_STRING_LIMIT <= STACK_INITIAL_SIZE / 2, "the strings must leave room for the pointers");
+#define STACK_INITIAL_SIZE     (160ULL * 1024)
+_Static_assert(ELF_STACK_STRING_LIMIT + LAYOUT_STACK_GAP_LIMIT <= STACK_INITIAL_SIZE / 2, "the strings must leave room for the pointers");
 #define AUXV_ENTRY_COUNT       18
 #define RANDOM_BYTES           16
 #define CPUID_FEATURES_LEAF    1
@@ -157,7 +157,7 @@ static uint64_t cpu_feature_bits(void) {
 int64_t elf_build_stack(address_space_t *space, const char *const *argv, const char *const *envp,
                         const elf_image_t *main_image, uint64_t interpreter_base, const char *executable_path) {
     region_request_t request = {
-        .address = USER_STACK_TOP - STACK_INITIAL_SIZE, .length = STACK_INITIAL_SIZE, .fixed = 1,
+        .address = space->layout.stack_top - STACK_INITIAL_SIZE, .length = STACK_INITIAL_SIZE, .fixed = 1,
         .protection = PROT_READ | PROT_WRITE, .kind = REGION_ANONYMOUS, .grows_down = 1,
     };
     int64_t mapped = address_space_map(space, &request);
@@ -169,7 +169,7 @@ int64_t elf_build_stack(address_space_t *space, const char *const *argv, const c
     int environment_count = count_strings(envp, &string_bytes);
     if (argument_count < 0 || environment_count < 0 || string_bytes > ELF_STACK_STRING_LIMIT) return -E2BIG;
 
-    uint64_t cursor = USER_STACK_TOP - sizeof(uint64_t) - string_bytes;
+    uint64_t cursor = space->layout.stack_top - space->layout.stack_gap - sizeof(uint64_t) - string_bytes;
     uint64_t strings_start = cursor;
     uint64_t execfn_address = cursor;
     if (address_space_write(space, cursor, executable_path, string_length(executable_path) + 1) < 0) return -EFAULT;

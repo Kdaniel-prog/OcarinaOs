@@ -7,8 +7,6 @@
 #include "../../kernel/mm/pmm.h"
 #include <stddef.h>
 
-#define PIE_LOAD_BASE          0x0000555555554000ULL
-#define INTERPRETER_LOAD_BASE  0x00007FD000000000ULL
 #define SHEBANG_LINE_MAX       256
 #define SHEBANG_EXTRA_ARGUMENTS 3
 #define RFLAGS_DEFAULT         0x202
@@ -130,7 +128,7 @@ static int load_image(exec_request_t *request, address_space_t *space, elf_image
             if (result < 0) return result;
             continue;
         }
-        result = elf_load(space, file, PIE_LOAD_BASE, main_image);
+        result = elf_load(space, file, space->layout.executable_base, main_image);
         if (result < 0) return result;
         *entry = main_image->entry;
         *interpreter_base = 0;
@@ -139,7 +137,7 @@ static int load_image(exec_request_t *request, address_space_t *space, elf_image
             result = vfs_lookup(main_image->interpreter, &interpreter);
             if (result < 0) return result;
             elf_image_t interpreter_image;
-            result = elf_load(space, interpreter, INTERPRETER_LOAD_BASE, &interpreter_image);
+            result = elf_load(space, interpreter, space->layout.mmap_top, &interpreter_image);
             if (result < 0) return result;
             *entry = interpreter_image.entry;
             *interpreter_base = interpreter_image.load_base;
@@ -158,6 +156,7 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
     pagemap_t *pagemap = vmm_new_pagemap();
     address_space_t *space = pagemap ? address_space_create(pagemap) : NULL;
     if (!space) result = -ENOMEM;
+    else address_space_choose_layout(space, !(process->execution_domain & ADDR_NO_RANDOMIZE));
 
     elf_image_t main_image;
     uint64_t entry = 0, interpreter_base = 0;
@@ -177,7 +176,7 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
     /* Point of no return: the old image is discarded. */
     int is_current = process == linux_current_process();
     if (is_current) stop_other_threads(process);
-    space->brk_start = space->brk_end = main_image.image_end;
+    space->brk_start = space->brk_end = main_image.image_end + space->layout.brk_gap;
     if (process->files) fd_table_close_on_exec(process->files);
     signal_reset_on_exec(process);
     address_space_t *old_space = process->address_space;
