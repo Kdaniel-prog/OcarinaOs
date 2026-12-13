@@ -2,9 +2,8 @@
 ;
 ; Assembled with: nasm -f bin -o wintest.exe wintest.asm
 ;
-; This binary calls two NT syscalls directly (no ntdll, no imports):
-;   NtWriteFile (0x0008)      — write a message to the serial console
-;   NtTerminateProcess (0x2C) — exit cleanly
+; This binary calls NtWriteFile (0x0008) directly (no ntdll, no imports) to write a message to the serial console,
+; then writes to address 0: the kernel must kill only this process and keep running (see docs/logging.md).
 ;
 ; NT x64 syscall calling convention:
 ;   rax = syscall number
@@ -23,7 +22,6 @@
 ;   In 64-bit code "mov r10d, 0xFFFFFFF5" zero-extends to 0x00000000FFFFFFF5.
 ;   The kernel defines NT_STDOUT_HANDLE = (uint64_t)(uint32_t)(-11) = same value.
 ;
-; GetCurrentProcess() = (HANDLE)(-1) → 0x00000000FFFFFFFF after zero-extension.
 
 bits 64
 
@@ -116,16 +114,9 @@ _start:
     mov eax, 0x0008                 ; NtWriteFile syscall number (Windows 10)
     syscall
 
-    ; NtTerminateProcess — exit with status 0.
-    ;   r10 = ProcessHandle (-1 = current process, zero-extended)
-    ;   rdx = ExitStatus (0 = success)
-    mov r10d, 0xFFFFFFFF            ; GetCurrentProcess() = -1, zero-extended
-    xor edx, edx                    ; ExitStatus = 0
-    mov eax, 0x002C                 ; NtTerminateProcess syscall number (Windows 10)
-    syscall
-
-    ; Should never reach here
-    ud2
+    ; User-mode page fault: the kernel logs "[fault] Windows process N killed" and ends the process.
+    xor eax, eax
+    mov dword [rax], 1
 
 msg:
     db "Hello from Windows userspace!", 13, 10

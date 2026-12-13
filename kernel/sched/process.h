@@ -5,6 +5,10 @@
 #include "balanced_tree.h"
 #include "timer.h"
 
+/* Kernel stack: 16 KiB, the bottom 512 bytes hold the thread's FXSAVE area. */
+#define KERNEL_STACK_PAGES 4
+#define KERNEL_STACK_SIZE  (KERNEL_STACK_PAGES * 4096ULL)
+
 // ── Personality ───────────────────────────────────────────────────────────────
 
 typedef enum {

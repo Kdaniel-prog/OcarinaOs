@@ -129,7 +129,7 @@ $(LINUX_UPSTREAM_COMBINED): $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS) $(LI
 linux-compatibility-iso: iso $(LINUX_UPSTREAM_COMBINED)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT)/iso
 	cp -r iso $(LINUX_UPSTREAM_OUTPUT)/iso
-	$(LD) $(LDFLAGS) --defsym=jiffies=tick_count --defsym=jiffies_64=tick_count \
-		-o $(LINUX_UPSTREAM_OUTPUT)/iso/kernel/ocarina.elf $(OBJS) $(LINUX_UPSTREAM_COMBINED) $(LINUX_COMPATIBILITY_LIBRARY)
+	bash tools/link_kernel.sh $(LINUX_UPSTREAM_OUTPUT)/iso/kernel/ocarina.elf $(LDFLAGS) \
+		--defsym=jiffies=tick_count --defsym=jiffies_64=tick_count $(OBJS) $(LINUX_UPSTREAM_COMBINED) $(LINUX_COMPATIBILITY_LIBRARY)
 	$(call iso_create,$(LINUX_UPSTREAM_OUTPUT)/iso,$(LINUX_UPSTREAM_ISO))
 	@echo "[ISO] $(LINUX_UPSTREAM_ISO) ready."

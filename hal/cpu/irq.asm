@@ -92,7 +92,6 @@ isr_stub_%1:
 
 isr_noerr 0     ; #DE  Divide by Zero
 isr_noerr 1     ; #DB  Debug
-isr_noerr 2     ; NMI
 isr_noerr 3     ; #BP  Breakpoint
 isr_noerr 4     ; #OF  Overflow
 isr_noerr 5     ; #BR  Bound Range
@@ -155,5 +154,62 @@ isr_common:
     mov rsi, rbx
     call exception_dispatch         ; returns only if the fault was resolved
     jmp trap_return
+
+; ── NMI (vector 2) ────────────────────────────────────────────────────────────
+; It may hit between swapgs and a stack switch, so it trusts MSR_GS_BASE, not CS, and never reschedules (docs/logging.md).
+MSR_GS_BASE equ 0xC0000101
+extern nmi_dispatch             ; void nmi_dispatch(trap_frame_t *frame)
+
+global nmi_entry
+nmi_entry:
+    push qword 0                ; error code
+    push qword 2                ; vector
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    cld
+    xor ebx, ebx                ; rbx = 1 when this entry swapped GS (callee-saved across the call)
+    mov ecx, MSR_GS_BASE
+    rdmsr
+    test edx, edx
+    js .kernel_gs
+    swapgs
+    mov ebx, 1
+.kernel_gs:
+    mov rdi, rsp
+    call nmi_dispatch
+    test ebx, ebx
+    jz .restore
+    swapgs
+.restore:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16                 ; vector and error code
+    iretq
 
 section .note.GNU-stack noalloc noexec nowrite progbits

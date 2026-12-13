@@ -13,7 +13,7 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra \
            -DSCREEN_W=$(SCREEN_W) -DSCREEN_H=$(SCREEN_H) -DHEAP_DEBUG=$(KERNEL_DEBUG_HEAP) \
            -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
-           -mcmodel=kernel \
+           -mcmodel=kernel -fno-omit-frame-pointer \
            -Ikernel -Ihal -Ihal/bus -Ihal/cpu -Ihal/display -Ihal/input -Ihal/audio -Ihal/net -Ihal/storage -Ihal/platform \
            -Iinclude -Ihal/image -Ikernel/net -Ikernel/net/core -Ikernel/net/tcp -Ikernel/net/socket -Ikernel/wayland
 
@@ -26,6 +26,8 @@ NASMFLAGS := -f elf64
 # ── Kernel sources ────────────────────────────────────────────────────────────
 
 C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
+            kernel/core/panic.c \
+            kernel/core/kernel_symbols.c \
             hal/platform/serial.c \
             hal/display/fb.c \
             hal/display/gfx.c \
@@ -60,6 +62,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             hal/cpu/smp.c \
             hal/cpu/tlb.c \
             hal/cpu/idt.c \
+            hal/cpu/nmi.c \
             hal/platform/pit.c \
             hal/cpu/gdt.c \
             hal/net/wifi.c \
@@ -78,6 +81,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/block/block.c \
             kernel/block/partition.c \
             kernel/lib/crc32.c \
+            kernel/lib/format.c \
             kernel/mm/dma.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
@@ -168,7 +172,7 @@ LINUX_COMPATIBILITY_OBJECTS := $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge.o
 
 # Linux code needs GNU C and Linux's own code-generation flags (the rest is in upstream/upstream.mk).
 LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
-           -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel \
+           -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel -fno-omit-frame-pointer \
            -fno-strict-aliasing -fno-common -fno-delete-null-pointer-checks -fno-strict-overflow \
            -fno-tree-loop-distribute-patterns -D__KERNEL__ -MMD -MP
 
@@ -323,9 +327,9 @@ userspace/alsa_test/alsa_test.o: userspace/alsa_test/alsa_test.c hal/audio/alsa_
 
 # ── Kernel ────────────────────────────────────────────────────────────────────
 
-$(KERNEL): $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY) kernel/linker.ld
+$(KERNEL): $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY) kernel/linker.ld tools/link_kernel.sh
 	@mkdir -p iso/kernel
-	$(LD) $(LDFLAGS) -o $@ $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY)
+	bash tools/link_kernel.sh $@ $(LDFLAGS) $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY)
 	@echo "[LD] Kernel linked: $@"
 
 $(LINUX_COMPATIBILITY_LIBRARY): $(LINUX_COMPATIBILITY_OBJECTS)

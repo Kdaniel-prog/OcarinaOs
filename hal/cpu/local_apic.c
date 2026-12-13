@@ -28,6 +28,8 @@
 #define LOCAL_APIC_LVT_DELIVERY_NMI    0x400
 #define LOCAL_APIC_TIMER_TSC_DEADLINE  0x40000
 #define LOCAL_APIC_DELIVERY_PENDING    0x1000
+#define LOCAL_APIC_ICR_LEVEL_ASSERT    0x4000
+#define LOCAL_APIC_ICR_ALL_EXCLUDING_SELF 0xC0000
 #define LOCAL_APIC_DESTINATION_SHIFT   24
 #define MSR_TSC_DEADLINE               0x6E0
 #define LOCAL_APIC_TIMER_DIVIDE_BY_16  0x3
@@ -90,6 +92,13 @@ void local_apic_send_ipi(uint32_t destination_apic_id, uint8_t vector) {
     while (local_apic_read(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW) & LOCAL_APIC_DELIVERY_PENDING) __asm__ volatile("pause");
     local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_HIGH, destination_apic_id << LOCAL_APIC_DESTINATION_SHIFT);
     local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW, vector);
+}
+
+void local_apic_send_nmi_to_others(void) {
+    if (!local_apic_registers) return;
+    while (local_apic_read(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW) & LOCAL_APIC_DELIVERY_PENDING) __asm__ volatile("pause");
+    local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW,
+                     LOCAL_APIC_ICR_ALL_EXCLUDING_SELF | LOCAL_APIC_ICR_LEVEL_ASSERT | LOCAL_APIC_LVT_DELIVERY_NMI);
 }
 
 void local_apic_timer_start_counting(void) {

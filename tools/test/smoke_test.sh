@@ -17,6 +17,7 @@ bios_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization"
     "Hello from Linux userspace!|Linux personality (ELF)"
     "Hello from Windows userspace!|Windows personality (PE)"
+    "[fault] Windows process|faulting PE process killed alone (the boot goes on)"
     "Hello from macOS userspace!|macOS personality (Mach-O)"
     "[DHCP] IP=|Ethernet: DHCP lease"
     "[comp] listening on|compositor started"
@@ -139,6 +140,32 @@ filesystem_checks=(
     "[ext2] vdb3: using the backup superblock, mounted read-only|ext4: bad primary superblock, backup used read-only"
     "OCARINA-CORRUPTED-VOLUMES-OK|corrupted FAT and ext4 volumes: EIO and read-only, no hang"
 )
+panic_checks=(
+    "sysrq: Trigger a crash|/proc/sysrq-trigger accepts 'c'"
+    "[PANIC] Kernel panic - not syncing: Fatal exception #PF Page Fault: kernel NULL pointer dereference|kernel NULL dereference panics"
+    "CPU: |panic names the CPU, process and thread"
+    "RIP: 0008:|panic prints the trap frame"
+    "CR0: |panic prints the control registers"
+    "Call trace:|panic prints a call trace"
+    "] sysrq_trigger_write+0x|call trace resolves function names (embedded symbol table)"
+    "---[ end Kernel panic|panic report complete"
+)
+PANIC_BACKGROUND_COLOR="43 0 0"   # PANIC_BACKGROUND_COLOR in kernel/core/panic.c, as red green blue
+
+# expect_panic_screen <PPM screendump> <test name>: the top-left pixel has the panic colour and text was drawn.
+expect_panic_screen() {
+    if python3 - "$1" "$PANIC_BACKGROUND_COLOR" <<'PYTHON'
+import sys
+data = open(sys.argv[1], "rb").read()
+fields = data.split(maxsplit=4)
+width, height, pixels = int(fields[1]), int(fields[2]), fields[4]
+background = bytes(int(value) for value in sys.argv[2].split())
+white = sum(1 for offset in range(0, width * height * 3, 3) if pixels[offset:offset + 3] == b"\xff\xff\xff")
+sys.exit(0 if fields[0] == b"P6" and pixels[0:3] == background and white > 100 else 1)
+PYTHON
+    then report PASS "$2"; else report FAIL "$2"; fi
+}
+
 mesa_gl_checks=(
     "[VGPU] control queue completes through MSI-X|virtio-gpu: commands sleep until the MSI-X interrupt"
     ", host-visible memory|virtio-gpu: host-visible shared memory region found (hostmem)"
@@ -291,6 +318,9 @@ if [ "$memory_disk_ready" -eq 1 ]; then
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
 if [ "$disks_ready" -eq 1 ]; then
+    boot_until_panic_screen "$work_directory/panic.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/panic.ppm" -- \
+        -machine pc -smp 2 -cdrom ocarina.iso -m 512M -nic none \
+        -drive file="$work_directory/panic.img",if=ide,index=0,format=raw &
     boot_until "$work_directory/abi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
         -machine pc -cdrom ocarina.iso -m 512M \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
@@ -479,6 +509,14 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
     expect_no_crash "$work_directory/wifi.log" "no CPU exception or panic (Wi-Fi)"
 else
     echo "  SKIP Wi-Fi (run make linux-compatibility-fetch first)"
+fi
+
+echo "== 15. Kernel panic diagnostics (sysrq crash: registers, call trace, panic screen)"
+if [ "$disks_ready" -eq 1 ]; then
+    report_checks "$work_directory/panic.log" "${panic_checks[@]}"
+    expect_panic_screen "$work_directory/panic.ppm" "panic report drawn on the framebuffer"
+else
+    report FAIL "panic test disk (see tools/test/make_linux_disks.sh)"
 fi
 
 echo

@@ -29,6 +29,8 @@ unsigned long linux_compatibility_kernel_physical_base(void);
 void         *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size);
 
 void          linux_compatibility_serial_write(const char *text);
+/* Linux panic() and BUG(): the OcarinaOs kernel panic with registers and a call trace. */
+void          linux_compatibility_panic(const char *reason) __attribute__((noreturn));
 void          linux_compatibility_delay_microseconds(unsigned long microseconds);
 unsigned long linux_compatibility_monotonic_nanoseconds(void);
 long          linux_compatibility_realtime_offset_nanoseconds(void);

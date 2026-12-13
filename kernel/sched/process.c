@@ -13,9 +13,6 @@
 static uint64_t next_task_id = 1;
 static slab_cache_t thread_cache = SLAB_CACHE(thread_t);
 
-/* Kernel stack: 16 KiB, the bottom 512 bytes hold the thread's FXSAVE area. */
-#define KERNEL_STACK_PAGES        4
-#define KERNEL_STACK_SIZE         (KERNEL_STACK_PAGES * 4096ULL)
 #define FPU_STATE_SIZE            512
 #define FPU_CONTROL_WORD_DEFAULT  0x037F   /* x87 FCW after FNINIT */
 #define MXCSR_DEFAULT             0x1F80   /* all SSE exceptions masked */

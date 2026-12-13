@@ -39,3 +39,36 @@ boot_until() {
     wait "$qemu_process" 2>/dev/null
     return 0
 }
+
+# boot_until_panic_screen <log> <timeout seconds> <screen file> -- <qemu arguments...>
+# Waits for the end of a kernel panic report, saves the screen over QMP (PPM), then stops QEMU.
+boot_until_panic_screen() {
+    local log="$1" timeout_seconds="$2" screen="$3"
+    shift 4
+    local socket="$log.qmp"
+    : >"$log"
+    qemu-system-x86_64 "$@" -display none -no-reboot -serial file:"$log" -qmp unix:"$socket",server,nowait >"$log.qemu" 2>&1 &
+    local qemu_process=$!
+    local deadline=$((SECONDS + timeout_seconds))
+    until grep -qF -- "---[ end Kernel panic" "$log" 2>/dev/null; do
+        if ! kill -0 "$qemu_process" 2>/dev/null || [ "$SECONDS" -ge "$deadline" ]; then break; fi
+        sleep "$POLL_INTERVAL_SECONDS"
+    done
+    if grep -qF -- "---[ end Kernel panic" "$log" 2>/dev/null; then
+        python3 - "$socket" "$screen" <<'PYTHON'
+import json, socket, sys
+connection = socket.socket(socket.AF_UNIX)
+connection.connect(sys.argv[1])
+stream = connection.makefile("rw")
+stream.readline()
+for command in [{"execute": "qmp_capabilities"}, {"execute": "screendump", "arguments": {"filename": sys.argv[2]}}]:
+    stream.write(json.dumps(command) + "\n")
+    stream.flush()
+    stream.readline()
+PYTHON
+    fi
+    kill "$qemu_process" 2>/dev/null
+    wait "$qemu_process" 2>/dev/null
+    rm -f "$socket"
+    return 0
+}

@@ -29,6 +29,18 @@ void serial_putc(char c) {
     fb_putc(c);   /* also render to screen if framebuffer is active */
 }
 
+/* Panic path: polled, takes no lock, and does not mirror to the framebuffer (the panic console draws there itself). */
+void serial_panic_write(const char *text) {
+    for (; *text; text++) {
+        if (*text == '\n') {
+            while ((inb(COM1 + 5) & 0x20) == 0);
+            outb(COM1, '\r');
+        }
+        while ((inb(COM1 + 5) & 0x20) == 0);
+        outb(COM1, (uint8_t)*text);
+    }
+}
+
 void serial_puts(const char *s) {
     while (*s) {
         if (*s == '\n') serial_putc('\r');

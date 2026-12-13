@@ -35,7 +35,8 @@ ISA-compatible routing (see below).
 ## Interrupt vectors
 | Vector | Use |
 |--------|-----|
-| 0-31 | CPU exceptions (`exception_handler` prints and halts) |
+| 0-31 | CPU exceptions: personality hooks first (page faults, signals), then a fatal user fault ends the thread and a kernel fault panics ([logging.md](../logging.md)) |
+| 2 | NMI: own entry `nmi_entry`, panic stop of the other CPUs ([logging.md](../logging.md#nmi)) |
 | 32-47 | ISA IRQ n on vector 32 + n, through the IOAPIC (PIT 32, keyboard 33, mouse 44) |
 | 48-239 | dynamic: `idt_allocate_vector()` (MSI/MSI-X) |
 | 0xF0 | LAPIC timer, one-shot (timer events, slice end) |
@@ -46,7 +47,7 @@ ISA-compatible routing (see below).
 Every device vector enters `interrupt_common` (`hal/cpu/irq.asm`). The stub does `swapgs` when it interrupted ring 3,
 saves a full `trap_frame_t` and calls `interrupt_dispatch(frame)`. That function runs the registered handler and
 then sends the LAPIC EOI. A handler has the type `void handler(void *context)`. It runs with interrupts disabled on the
-interrupted thread's kernel stack (4 KiB), so it must be short, must not block and must not allocate. To hand work to a
+interrupted thread's kernel stack (16 KiB, the bottom 512 bytes are its FXSAVE area), so it must be short, must not block and must not allocate. To hand work to a
 thread, wake a wait queue. On the way back to ring 3 the stub lets the scheduler switch threads and deliver signals.
 
 ISA devices call `idt_register_handler(IDT_VECTOR_LEGACY_IRQ_BASE + irq, handler, context)`, then

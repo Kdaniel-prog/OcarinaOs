@@ -38,6 +38,7 @@
 #include "../../kernel/macos/mach_syscall.h"
 #include "../../kernel/boot/boot_flow.h"
 #include "kernel_services.h"
+#include "panic.h"
 #include "../../kernel/wayland/wayland.h"
 #include "../../kernel/net/core/net.h"
 #include "net/network_driver.h"
@@ -155,10 +156,8 @@ void kmain(void) {
     fb_set_silent(1);
 
     /* ── Hardware init ──────────────────────────────────────────────── */
-    if (!limine_memmap_request.response)
-        { serial_puts("[PMM] FATAL: no memmap\n"); for (;;) __asm__("hlt"); }
-    if (!limine_hhdm_request.response)
-        { serial_puts("[VMM] FATAL: no HHDM\n");   for (;;) __asm__("hlt"); }
+    if (!limine_memmap_request.response) kernel_panic("no memory map from the bootloader");
+    if (!limine_hhdm_request.response) kernel_panic("no higher-half direct map from the bootloader");
 
     pmm_init(limine_memmap_request.response, limine_hhdm_request.response->offset);
     vmm_init(limine_hhdm_request.response->offset);
@@ -167,8 +166,7 @@ void kmain(void) {
     heap_init();
 
     /* ── Interrupt controllers and system tick (ACPI MADT → LAPIC + IOAPIC) ── */
-    if (!acpi_initialize())
-        { serial_puts("[ACPI] FATAL: no MADT, interrupts cannot be routed\n"); for (;;) __asm__("hlt"); }
+    if (!acpi_initialize()) kernel_panic("no ACPI MADT, interrupts cannot be routed");
     local_apic_initialize_bootstrap(acpi_platform()->local_apic_physical_address);
     io_apic_initialize();
     system_timer_initialize();

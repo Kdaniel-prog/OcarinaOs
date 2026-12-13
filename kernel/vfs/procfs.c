@@ -4,6 +4,7 @@
 #include "ramfs.h"
 #include "serial.h"
 #include "mm/memory_report.h"
+#include "core/panic.h"
 
 #define GENERATED_FILE_CAPACITY 1024
 
@@ -78,17 +79,34 @@ static int64_t memory_tags_read(vnode_t *vnode, void *buffer, uint64_t offset, u
 static vnode_ops_t meminfo_ops     = { .read = meminfo_read };
 static vnode_ops_t memory_tags_ops = { .read = memory_tags_read };
 
+/* ── /proc/sysrq-trigger: the first byte written is the command, as in Linux ── */
+
+static int64_t sysrq_trigger_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
+    (void)vnode; (void)offset;
+    if (length) sysrq_handle(*(const char *)buffer);
+    return (int64_t)length;
+}
+
+/* Shells open it with O_TRUNC ("echo c > /proc/sysrq-trigger"), which must succeed. */
+static int sysrq_trigger_truncate(vnode_t *vnode, uint64_t size) {
+    (void)vnode; (void)size;
+    return 0;
+}
+
+static vnode_ops_t sysrq_trigger_ops = { .write = sysrq_trigger_write, .truncate = sysrq_trigger_truncate };
+
 /* ── Public init ─────────────────────────────────────────────────── */
 
 void procfs_init(vnode_t *proc_dir) {
     ramfs_create_node(proc_dir, "version", VFS_TYPE_REG, &version_ops, NULL);
     ramfs_create_node(proc_dir, "meminfo", VFS_TYPE_REG, &meminfo_ops, NULL);
     ramfs_create_node(proc_dir, "memory_tags", VFS_TYPE_REG, &memory_tags_ops, NULL);
+    ramfs_create_node(proc_dir, "sysrq-trigger", VFS_TYPE_REG, &sysrq_trigger_ops, NULL);
 
     /* /proc/self sub-directory */
     vnode_t *self_dir = ramfs_mkdir(proc_dir, "self");
     if (self_dir)
         ramfs_create_node(self_dir, "status", VFS_TYPE_REG, &status_ops, NULL);
 
-    serial_puts("[VFS] procfs: /proc/version /proc/meminfo /proc/memory_tags /proc/self/status registered.\n");
+    serial_puts("[VFS] procfs: /proc/version /proc/meminfo /proc/memory_tags /proc/sysrq-trigger /proc/self/status registered.\n");
 }

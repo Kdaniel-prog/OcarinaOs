@@ -18,6 +18,7 @@
 #define MXCSR_VALID_BITS     0xFFFF
 #define USER_RFLAGS_MASK     0x254DD5   /* CF PF AF ZF SF TF DF OF AC ID: what sigreturn may restore */
 #define RFLAGS_DEFAULT       0x202
+#define NULL_PAGE_END        4096       /* never mapped: a kernel access below it is a NULL dereference */
 #define RFLAGS_TRAP          0x100
 #define RFLAGS_DIRECTION     0x400
 #define SYSCALL_INSTRUCTION_LENGTH 2
@@ -293,6 +294,7 @@ static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
                                          (frame->error_code & PAGE_FAULT_INSTRUCTION) != 0)
             : SEGV_MAPERR;
         if (result == 0) return 1;
+        if (!TRAP_FRAME_USER_MODE(frame) && address < NULL_PAGE_END) return 0;   /* kernel NULL dereference: panic */
         if (!TRAP_FRAME_USER_MODE(frame)) {
             report_fatal_signal(process, SIGSEGV);
             linux_group_exit(WAIT_STATUS_SIGNALED(SIGSEGV));

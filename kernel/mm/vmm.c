@@ -1,6 +1,7 @@
 #include "vmm.h"
 #include "pmm.h"
 #include "platform/serial.h"
+#include "core/panic.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -21,8 +22,7 @@ uint64_t virt_to_phys(void *virt) {
 static uint64_t *alloc_table(void) {
     uint64_t phys = (uint64_t)pmm_alloc();
     if (!phys) {
-        serial_puts("[VMM] FATAL: OOM allocating page table!\n");
-        for (;;) __asm__ volatile ("hlt");
+        kernel_panic("out of memory for a page table");
     }
     uint64_t *tbl = phys_to_virt(phys);
     for (int i = 0; i < 512; i++) tbl[i] = 0;
@@ -123,8 +123,7 @@ uint64_t vmm_map_mmio(uint64_t phys, uint64_t size) {
     uint64_t map_size   = (page_offset + size + 0xFFF) & ~0xFFFULL;
 
     if (mmio_virt_bump + map_size > MMIO_VIRT_END) {
-        serial_puts("[VMM] FATAL: MMIO virtual window exhausted!\n");
-        for (;;) __asm__ volatile ("hlt");
+        kernel_panic("MMIO virtual window exhausted");
     }
 
     uint64_t virt_base = mmio_virt_bump;

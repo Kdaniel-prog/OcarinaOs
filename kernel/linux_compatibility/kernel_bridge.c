@@ -4,6 +4,7 @@
 #include "cpu/port_io.h"
 #include "platform/system_timer.h"
 #include "platform/serial.h"
+#include "../core/panic.h"
 #include "../mm/pmm.h"
 #include "../mm/heap.h"
 #include "../mm/vmm.h"
@@ -72,6 +73,10 @@ void *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long
 
 void linux_compatibility_serial_write(const char *text) {
     serial_puts(text);
+}
+
+void linux_compatibility_panic(const char *reason) {
+    kernel_panic("%s", reason);
 }
 
 void linux_compatibility_delay_microseconds(unsigned long microseconds) {
