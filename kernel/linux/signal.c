@@ -456,7 +456,6 @@ static int64_t sys_rt_sigtimedwait(uint64_t set_address, uint64_t information_ad
             }
             return signal;
         }
-        if (timeout_address && !deadline) { thread->blocked_signals = saved; return -EAGAIN; }
         int result = linux_sleep(deadline);
         if (result == WAIT_TIMED_OUT) { thread->blocked_signals = saved; return -EAGAIN; }
         if (result == WAIT_INTERRUPTED && !((thread->pending_signals | thread->process->shared_pending) & set)) {

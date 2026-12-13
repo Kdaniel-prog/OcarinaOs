@@ -55,7 +55,7 @@ static int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline, in
     futex_waiter_t *waiter = &linux_current_thread()->futex_waiter;
     *waiter = (futex_waiter_t){ .key = key, .bitset = bitset, .woken = 0, .thread = sched_current(), .next = waiters };
     waiters = waiter;
-    int result = (has_timeout && !deadline) ? WAIT_TIMED_OUT : linux_sleep(deadline);
+    int result = linux_sleep(deadline);
     futex_waiter_t **link = &waiters;
     while (*link && *link != waiter) link = &(*link)->next;
     if (*link) *link = waiter->next;

@@ -16,7 +16,7 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel \
            -Ikernel -Ihal -Ihal/bus -Ihal/cpu -Ihal/display -Ihal/input -Ihal/audio -Ihal/net -Ihal/storage -Ihal/platform \
-           -Iinclude -Ihal/image -Ikernel/net -Ikernel/net/core -Ikernel/net/tcp -Ikernel/net/socket -Ikernel/wayland
+           -Iinclude -Ikernel/net -Ikernel/net/core -Ikernel/net/tcp -Ikernel/net/socket -Ikernel/wayland
 
 LD      := x86_64-linux-gnu-ld
 LDFLAGS := -T kernel/linker.ld -nostdlib -static
@@ -37,7 +37,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/drm/drm.c \
             kernel/drm/drm_mode.c \
             kernel/drm/drm_virtgpu.c \
-            hal/display/psf.c \
             hal/display/font_atlas.c \
             hal/input/kbd.c \
             hal/input/kbd_layout.c \
@@ -151,17 +150,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/net/e1000e.c \
             hal/net/igc.c \
             hal/net/r8169.c \
-            kernel/wayland/wayland.c \
-            hal/image/image.c \
-            hal/image/img_bmp.c \
-            hal/image/img_tga.c \
-            hal/image/img_qoi.c \
-            hal/image/img_ppm.c \
-            hal/image/img_ico.c \
-            hal/image/img_png.c \
-            hal/image/img_gif.c \
-            hal/image/img_jpg.c \
-            hal/image/img_svg.c
+            kernel/wayland/wayland.c
 
 ASM_SRCS := kernel/sched/context_switch.asm \
             hal/cpu/irq.asm \
@@ -358,7 +347,6 @@ hal/net/%.o:                    MEMORY_TAG := MEMORY_TAG_NETWORK
 kernel/drm/%.o:                 MEMORY_TAG := MEMORY_TAG_GRAPHICS
 kernel/wayland/%.o:             MEMORY_TAG := MEMORY_TAG_GRAPHICS
 hal/display/%.o:                MEMORY_TAG := MEMORY_TAG_GRAPHICS
-hal/image/%.o:                  MEMORY_TAG := MEMORY_TAG_GRAPHICS
 hal/audio/%.o hal/bus/%.o hal/cpu/%.o hal/input/%.o hal/platform/%.o hal/storage/%.o hal/usb/%.o: MEMORY_TAG := MEMORY_TAG_DRIVERS
 kernel/linux_compatibility/%.o: MEMORY_TAG := MEMORY_TAG_LINUX_COMPATIBILITY
 
@@ -483,8 +471,9 @@ run-uefi-3d: iso $(DISK_IMG)
 include $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
 
 # Smoke tests: clean build + BIOS boot + UEFI boot (see docs/testing.md).
+# One test run at a time per host: parallel worktrees would overload the CPUs and make QEMU timeouts flaky.
 test:
-	bash tools/test/smoke_test.sh
+	flock $(HOME)/.ocarina-test.lock bash tools/test/smoke_test.sh
 
 clean:
 	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO) $(STACK_SELF_TEST_ISO) \

@@ -320,9 +320,6 @@ static int64_t sys_arch_prctl(uint64_t code, uint64_t address) {
         return 0;
     case ARCH_GET_FS:
         return put_user(sched_current()->fs_base, address);
-    case ARCH_SET_GS:
-    case ARCH_GET_GS:
-        return -EINVAL;
     default:
         return -EINVAL;
     }

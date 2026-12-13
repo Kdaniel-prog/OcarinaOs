@@ -17,7 +17,6 @@
 
 #include "font_atlas.h"
 #include "fb.h"
-#include "gfx.h"
 #include <stdint.h>
 
 /* ── Baked atlases ──────────────────────────────────────────────────────── */
@@ -55,43 +54,6 @@ int font_atlas_init(int size_px)
     return 0;
 }
 
-int font_atlas_glyph_h(int size_px)
-{
-    if (!g_ready) return 16;
-    if (size_px <= 17) {
-        int s = atlas_scale(size_px, F14_PX_SIZE);
-        return F14_LINE_H * s;
-    } else {
-        int s = atlas_scale(size_px, F22_PX_SIZE);
-        return F22_LINE_H * s;
-    }
-}
-
-int font_atlas_str_w(const char *str, int size_px)
-{
-    if (!str || !g_ready) return 0;
-    int total = 0;
-
-    if (size_px <= 17) {
-        int s = atlas_scale(size_px, F14_PX_SIZE);
-        while (*str) {
-            unsigned char c = (unsigned char)*str++;
-            if (c < 0x20 || c > 0x7E) c = '?';
-            const f14_glyph_t *g = f14_find(c);
-            if (g) total += g->adv * s;
-        }
-    } else {
-        int s = atlas_scale(size_px, F22_PX_SIZE);
-        while (*str) {
-            unsigned char c = (unsigned char)*str++;
-            if (c < 0x20 || c > 0x7E) c = '?';
-            const f22_glyph_t *g = f22_find(c);
-            if (g) total += g->adv * s;
-        }
-    }
-    return total;
-}
-
 /* ── Core draw routine ──────────────────────────────────────────────────── */
 
 /*
@@ -103,20 +65,11 @@ int font_atlas_draw_str(int x, int y, const char *str,
 {
     if (!str || !g_ready) return x;
 
-    /* Use the active render target so text lands on the same surface as
-     * gfx_fill_rect() etc.  When no target is pushed this returns the
-     * raw framebuffer — identical to the old behaviour.               */
-    uint32_t *fb    = gfx_rt_pixels();
-    int       pitch = gfx_rt_stride();
-    int       ox    = gfx_rt_ox();
-    int       oy    = gfx_rt_oy();
-    int       sw    = gfx_rt_w();
-    int       sh    = gfx_rt_h();
+    uint32_t *fb    = (uint32_t *)fb_get_base();
+    int       pitch = (int)fb_get_width();
+    int       sw    = (int)fb_get_width();
+    int       sh    = (int)fb_get_height();
     if (!fb || sw == 0 || sh == 0) return x;
-
-    /* Convert screen-space starting coordinates to render-target-local */
-    x -= ox;
-    y -= oy;
 
     int transparent = (bg == 0xFF000000u);
 
@@ -194,5 +147,5 @@ int font_atlas_draw_str(int x, int y, const char *str,
 
 #undef DRAW_LOOP
 
-    return cx + ox;   /* convert back to screen-space X */
+    return cx;
 }
