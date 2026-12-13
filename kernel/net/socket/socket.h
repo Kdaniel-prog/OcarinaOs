@@ -4,6 +4,7 @@
  */
 #pragma once
 #include <stdint.h>
+#include "../../linux/wait.h"
 
 struct tcp_pcb;
 
@@ -13,6 +14,7 @@ typedef struct net_sock {
     int             nonblock;   /* O_NONBLOCK set? */
     uint16_t        bind_port;  /* set by bind(), used by listen() */
     uint32_t        bind_ip;    /* set by bind() */
+    linux_wait_queue_t queue;   /* woken by the TCP notify hook */
 } net_sock_t;
 
 net_sock_t *net_sock_alloc(int sock_type);

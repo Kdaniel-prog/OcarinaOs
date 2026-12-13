@@ -11,6 +11,7 @@
 #include "mm/heap.h"
 #include "lib/random.h"
 #include "sched/sched.h"
+#include "linux/wait.h"
 #include <stdint.h>
 
 #define POLLIN  0x001
@@ -186,8 +187,8 @@ static uint64_t fb0_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) 
     return virt_to_phys(base) + offset;
 }
 
-static int fb0_poll(vnode_t *vn, int events) {
-    (void)vn;
+static int fb0_poll(vnode_t *vn, int events, poll_table_t *table) {
+    (void)vn; (void)table;
     int r = 0;
     if (events & POLLIN)  r |= POLLIN;
     if (events & POLLOUT) r |= POLLOUT;
@@ -227,6 +228,7 @@ static volatile uint32_t g_kbd_head = 0, g_kbd_tail = 0;
 
 static volatile input_event_t g_mouse_ring[INPUT_RING];
 static volatile uint32_t g_mouse_head = 0, g_mouse_tail = 0;
+static linux_wait_queue_t keyboard_queue, mouse_queue;   /* woken through the services thread */
 
 void devfs_kbd_push(uint16_t type, uint16_t code, int32_t value) {
     uint32_t next = (g_kbd_tail + 1) % INPUT_RING;
@@ -237,7 +239,8 @@ void devfs_kbd_push(uint16_t type, uint16_t code, int32_t value) {
     g_kbd_ring[g_kbd_tail].code      = code;
     g_kbd_ring[g_kbd_tail].value     = value;
     g_kbd_tail = next;
-    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY | KERNEL_SERVICE_WAYLAND);
+    linux_wait_queue_wake_deferred(&keyboard_queue, POLLIN);
+    kernel_services_request(KERNEL_SERVICE_WAYLAND);
 }
 
 void devfs_mouse_push(uint16_t type, uint16_t code, int32_t value) {
@@ -249,7 +252,8 @@ void devfs_mouse_push(uint16_t type, uint16_t code, int32_t value) {
     g_mouse_ring[g_mouse_tail].code      = code;
     g_mouse_ring[g_mouse_tail].value     = value;
     g_mouse_tail = next;
-    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY | KERNEL_SERVICE_WAYLAND);
+    linux_wait_queue_wake_deferred(&mouse_queue, POLLIN);
+    kernel_services_request(KERNEL_SERVICE_WAYLAND);
 }
 
 static int64_t evdev_read(volatile input_event_t *ring,
@@ -276,14 +280,16 @@ static int64_t event1_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) {
     return evdev_read(g_mouse_ring, &g_mouse_head, &g_mouse_tail, buf, len);
 }
 
-static int event0_poll(vnode_t *vn, int events) {
+static int event0_poll(vnode_t *vn, int events, poll_table_t *table) {
     (void)vn;
+    poll_wait(table, &keyboard_queue);
     if ((events & POLLIN) && g_kbd_head != g_kbd_tail) return POLLIN;
     return 0;
 }
 
-static int event1_poll(vnode_t *vn, int events) {
+static int event1_poll(vnode_t *vn, int events, poll_table_t *table) {
     (void)vn;
+    poll_wait(table, &mouse_queue);
     if ((events & POLLIN) && g_mouse_head != g_mouse_tail) return POLLIN;
     return 0;
 }

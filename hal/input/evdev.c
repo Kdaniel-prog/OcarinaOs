@@ -5,8 +5,8 @@
 #include "vfs/vfs.h"
 #include "vfs/ramfs.h"
 #include "mm/heap.h"
-#include "core/kernel_services.h"
 #include "linux/linux_uapi.h"
+#include "linux/wait.h"
 #include "mm/user_memory.h"
 #include <stddef.h>
 
@@ -72,6 +72,7 @@ struct evdev_device {
     vnode_t      *vnode;
     int           number;
     int           gone;
+    linux_wait_queue_t queue;   /* readers poll it; interrupt handlers defer the wake-up */
     char          name[EVDEV_NAME_LENGTH];
     input_id_t    id;
     uint32_t      event_types;
@@ -162,11 +163,12 @@ void evdev_emit(evdev_device_t *device, uint16_t type, uint16_t code, int32_t va
         if (axis) axis->info.value = value;
     }
     ring_push(device, type, code, value);
-    if (type == EV_SYN) kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
+    if (type == EV_SYN) linux_wait_queue_wake_deferred(&device->queue, POLLIN);
 }
 
 static void evdev_free(evdev_device_t *device) {
     numbers_in_use &= ~(1u << device->number);
+    linux_wait_queue_destroy(&device->queue);
     kfree(device->vnode);
     kfree(device);
 }
@@ -197,8 +199,9 @@ static int64_t evdev_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_
     return (int64_t)copied;
 }
 
-static int evdev_poll(vnode_t *vnode, int events) {
+static int evdev_poll(vnode_t *vnode, int events, poll_table_t *table) {
     evdev_device_t *device = vnode->private;
+    poll_wait(table, &device->queue);
     if (device->gone) return POLLERR | POLLHUP;
     return (events & POLLIN) && device->ring_head != device->ring_tail ? POLLIN : 0;
 }
@@ -316,7 +319,7 @@ void evdev_unregister(evdev_device_t *device) {
     char path[24] = "/dev/input/";
     node_name(path + 11, device->number);
     device->gone = 1;
-    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
+    linux_wait_queue_wake_deferred(&device->queue, POLLERR | POLLHUP);
     serial_puts("[evdev] ");
     serial_puts(path);
     serial_puts(" removed\n");

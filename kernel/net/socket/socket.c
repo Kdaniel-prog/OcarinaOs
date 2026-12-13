@@ -14,6 +14,7 @@ net_sock_t *net_sock_alloc(int sock_type) {
     s->nonblock   = 0;
     s->bind_port  = 0;
     s->bind_ip    = 0;
+    s->queue      = (linux_wait_queue_t){ 0 };
     return s;
 }
 

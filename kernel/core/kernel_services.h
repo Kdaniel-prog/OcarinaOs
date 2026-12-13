@@ -2,7 +2,7 @@
 #pragma once
 #include <stdint.h>
 
-#define KERNEL_SERVICE_IO_NOTIFY  (1u << 0)   /* wake Linux I/O waiters (poll, read) on behalf of an interrupt handler */
+#define KERNEL_SERVICE_IO_NOTIFY  (1u << 0)   /* wake the wait queues interrupt handlers deferred (linux_wait_queue_wake_deferred) */
 #define KERNEL_SERVICE_WAYLAND    (1u << 1)   /* a Unix socket or input changed: let the in-kernel Wayland server look */
 #define KERNEL_SERVICE_SOUND      (1u << 2)   /* a sound card interrupt: update PCM pointers, then wake pollers */
 #define KERNEL_SERVICE_REAP       (1u << 3)   /* free threads that exited and have left every CPU */

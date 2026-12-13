@@ -34,6 +34,9 @@ int  tcp_established(struct tcp_pcb *p);
 /* 1 if PCB is in any non-closed, non-failed state. */
 int  tcp_connected(struct tcp_pcb *p);
 
+/* notify(context) runs in the network thread after data, a new connection or a state change. */
+void tcp_set_notify(struct tcp_pcb *p, void (*notify)(void *context), void *context);
+
 /* Initiate graceful close (FIN). */
 void tcp_close(struct tcp_pcb *p);
 

@@ -1,17 +1,19 @@
 #pragma once
 #include <stdint.h>
 #include "../../kernel/vfs/vfs.h"
+#include "wait.h"
 /* Open file descriptions (shared by dup/fork) and per-process descriptor tables. */
 
 #define FD_MAX 256
 
 struct open_file;
+struct epoll_interest;
 
 typedef struct file_operations {
     int64_t  (*read)(struct open_file *file, void *buffer, uint64_t count);
     int64_t  (*write)(struct open_file *file, const void *buffer, uint64_t count);
-    int      (*poll)(struct open_file *file);             /* current POLLIN/POLLOUT/POLLHUP/POLLERR mask */
-    uint64_t (*next_event_tick)(struct open_file *file);  /* tick when readiness may change without a notify, 0 = never */
+    /* Current POLLIN/POLLOUT/POLLHUP/POLLERR mask; registers the wait queues that announce changes in table. */
+    int      (*poll)(struct open_file *file, poll_table_t *table);
     int64_t  (*ioctl)(struct open_file *file, uint64_t request, uint64_t argument);
     void     (*release)(struct open_file *file);
 } file_operations_t;
@@ -27,7 +29,7 @@ typedef struct open_file {
     struct dentry           *dentry;         /* name the file was opened by, referenced; NULL for anonymous files */
     char                    *anonymous_name; /* /proc/self/fd text of files without a dentry ("/dmabuf:", "/memfd:x") */
     void                    *private_data;
-    uint32_t                 epoll_watchers;  /* epoll interests on this file, removed at its last release */
+    struct epoll_interest   *epoll_interests; /* epoll interests watching this file, removed at its last release */
 } open_file_t;
 
 typedef struct fd_table {
@@ -62,6 +64,42 @@ open_file_t *fd_get_reference(fd_table_t *table, int fd);
 /* Descriptor table of the calling Linux process, NULL from kernel threads and other personalities. */
 fd_table_t  *fd_table_current(void);
 int          fd_close(fd_table_t *table, int fd);
+#define POLL_SET_INLINE_ENTRIES 4
+#define POLL_CHUNK_ENTRIES      32
+
+/* One entry on a polled file's wait queue; it holds a reference to that file. */
+typedef struct poll_entry {
+    linux_wait_entry_t  wait;
+    linux_wait_queue_t *queue;
+    open_file_t        *file;
+    struct poll_set    *set;
+} poll_entry_t;
+
+typedef struct poll_chunk {
+    struct poll_chunk *next;
+    uint32_t           used;
+    poll_entry_t       entries[POLL_CHUNK_ENTRIES];
+} poll_chunk_t;
+
+/* poll, select and blocking I/O: the queues the polled files registered, all waking the calling thread. */
+typedef struct poll_set {
+    poll_table_t  table;
+    open_file_t  *registering;      /* the file whose poll operation runs now */
+    int           woken;
+    int           error;            /* -ENOMEM when an entry could not be allocated */
+    uint32_t      inline_used;
+    poll_entry_t  inline_entries[POLL_SET_INLINE_ENTRIES];
+    poll_chunk_t *chunks;
+} poll_set_t;
+
+void poll_set_initialize(poll_set_t *set);
+/* The file's ready mask; register = 1 on the first pass adds entries on its wait queues (Linux poll_wait). */
+int  poll_set_file(poll_set_t *set, open_file_t *file, int register_queues);
+/* Sleeps until a registered queue wakes, a signal or deadline_tick (0 = none); returns WAIT_*. */
+int  poll_set_sleep(poll_set_t *set, uint64_t deadline_tick);
+void poll_set_finish(poll_set_t *set);
+/* The ready mask without registering (epoll scans, read paths). */
+int  file_poll(open_file_t *file);
 /* Blocks until poll reports one of events (or an error/hangup); -EAGAIN for O_NONBLOCK, -ERESTARTSYS on a signal. */
 int          file_wait_ready(open_file_t *file, int events);
 /* O_NONBLOCK on the file, or MSG_DONTWAIT on the current call (Linux passes it per call, not in f_flags). */
