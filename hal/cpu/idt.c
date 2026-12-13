@@ -2,6 +2,7 @@
 #include "local_apic.h"
 #include "spinlock.h"
 #include "exception_table.h"
+#include "lib/random.h"
 #include "platform/serial.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -127,6 +128,7 @@ int idt_allocate_vector(interrupt_handler_t handler, void *context) {
 void interrupt_dispatch(trap_frame_t *frame) {
     uint64_t vector = frame->vector;
     if (vector == IDT_VECTOR_SPURIOUS) return;
+    random_add_interrupt_entropy(vector);
     interrupt_registration_t *registration = &interrupt_registrations[vector];
     if (registration->handler) registration->handler(registration->context);
     local_apic_end_of_interrupt();

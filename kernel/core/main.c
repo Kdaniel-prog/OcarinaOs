@@ -21,6 +21,7 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/mm/heap.h"
+#include "../../kernel/lib/random.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/sched/process.h"
 #include "../../kernel/linux/syscall.h"
@@ -176,6 +177,7 @@ void kmain(void) {
     local_apic_initialize_bootstrap(acpi_platform()->local_apic_physical_address);
     io_apic_initialize();
     system_timer_initialize();
+    random_initialize();
     tlb_initialize();
     sched_init();
     smp_initialize(sched_idle);

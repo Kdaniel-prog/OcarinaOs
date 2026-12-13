@@ -79,6 +79,9 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/block/block.c \
             kernel/block/partition.c \
             kernel/lib/crc32.c \
+            kernel/lib/chacha20.c \
+            kernel/lib/blake2s.c \
+            kernel/lib/random.c \
             kernel/mm/dma.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
@@ -102,6 +105,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/linux/poll_syscalls.c \
             kernel/linux/process_syscalls.c \
             kernel/linux/signal.c \
+            kernel/linux/umip.c \
             kernel/linux/socket_syscalls.c \
             kernel/linux/system_syscalls.c \
             kernel/linux/task.c \

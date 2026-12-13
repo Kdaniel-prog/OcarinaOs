@@ -1,6 +1,7 @@
 #include "task.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/vfs/devfs.h"
+#include "../../kernel/lib/random.h"
 #include <stddef.h>
 
 extern volatile uint64_t tick_count;
@@ -13,7 +14,7 @@ extern volatile uint64_t tick_count;
 #define GRND_RANDOM       2
 #define GRND_INSECURE     4
 #define SHM_NAME_MAX      64
-#define RANDOM_BLOCK_WORDS 8
+#define RANDOM_CHUNK_BYTES 256
 #define MAXIMUM_TRANSFER_BYTES 0x7FFFF000ULL   /* Linux MAX_RW_COUNT */
 
 static const char *const system_name = "Linux";
@@ -47,33 +48,24 @@ static int64_t sys_sysinfo(uint64_t address) {
     return copy_to_user(address, &information, sizeof(information));
 }
 
-/* Not cryptographic: xorshift seeded from the time-stamp counter (no hardware RNG driver yet). */
-static uint64_t random_state;
-
-static uint64_t next_random(void) {
-    if (!random_state) {
-        uint32_t low, high;
-        __asm__ volatile ("rdtsc" : "=a"(low), "=d"(high));
-        random_state = ((uint64_t)high << 32 | low) | 1;
-    }
-    random_state ^= random_state << 13;
-    random_state ^= random_state >> 7;
-    random_state ^= random_state << 17;
-    return random_state;
-}
-
-/* Like Linux get_random_bytes_user: a fault after some bytes returns the count copied so far. */
+/* Linux getrandom: blocks until the generator is seeded unless GRND_NONBLOCK (EAGAIN) or GRND_INSECURE; a fault after some bytes returns the count so far. */
 static int64_t sys_getrandom(uint64_t buffer, uint64_t length, uint64_t flags) {
     if (flags & ~(uint64_t)(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE)) return -EINVAL;
     if ((flags & (GRND_INSECURE | GRND_RANDOM)) == (GRND_INSECURE | GRND_RANDOM)) return -EINVAL;
+    while (!(flags & GRND_INSECURE) && !random_is_seeded()) {
+        if (flags & GRND_NONBLOCK) return -EAGAIN;
+        if (random_collect_timer_entropy(linux_sleep_until) == WAIT_INTERRUPTED) return -ERESTARTSYS;
+    }
     if (length > MAXIMUM_TRANSFER_BYTES) length = MAXIMUM_TRANSFER_BYTES;
     if (length && !user_range_valid(buffer, length)) return -EFAULT;
     uint64_t copied = 0;
     while (copied < length) {
-        uint64_t block[RANDOM_BLOCK_WORDS];
-        for (int index = 0; index < RANDOM_BLOCK_WORDS; index++) block[index] = next_random();
+        uint8_t block[RANDOM_CHUNK_BYTES];
         uint64_t chunk = length - copied < sizeof(block) ? length - copied : sizeof(block);
-        if (copy_to_user(buffer + copied, block, chunk) < 0) return copied ? (int64_t)copied : -EFAULT;
+        random_bytes(block, chunk);
+        int fault = copy_to_user(buffer + copied, block, chunk);
+        memory_set(block, 0, sizeof(block));
+        if (fault < 0) return copied ? (int64_t)copied : -EFAULT;
         copied += chunk;
     }
     return (int64_t)copied;

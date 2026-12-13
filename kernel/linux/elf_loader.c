@@ -1,4 +1,5 @@
 #include "elf_loader.h"
+#include "../../kernel/lib/random.h"
 #include "elf.h"
 #include "task.h"
 #include "../../kernel/mm/heap.h"
@@ -191,11 +192,7 @@ int64_t elf_build_stack(address_space_t *space, const char *const *argv, const c
 
     uint64_t random_address = (strings_start - RANDOM_BYTES) & ~15ULL;
     uint8_t random[RANDOM_BYTES];
-    uint64_t seed = linux_monotonic_nanoseconds() ^ (uint64_t)random_address;
-    for (int index = 0; index < RANDOM_BYTES; index++) {
-        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-        random[index] = (uint8_t)(seed >> 56);
-    }
+    random_bytes(random, sizeof(random));   /* glibc's stack canary and pointer guard */
     if (address_space_write(space, random_address, random, sizeof(random)) < 0) return -EFAULT;
 
     uint64_t word_count = 1 + (uint64_t)argument_count + 1 + (uint64_t)environment_count + 1 + AUXV_ENTRY_COUNT * 2;
