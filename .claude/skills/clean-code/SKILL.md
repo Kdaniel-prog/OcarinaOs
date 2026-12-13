@@ -82,6 +82,11 @@ Always pick the best known algorithm and data structure for the job, and check t
 - **Agents:** give small, well-defined jobs (docs, mockups, test logs, narrow reviews, tooling) to a cheaper model
   (Sonnet or Haiku). Keep kernel code, concurrency, memory management and security-sensitive parsing on the strongest
   model. Every agent's work is checked: `make test`, the automated checks, then a review before merge.
+- **Agent token budget (owner, 2026-12-13):** stay inside your ticket. Read only the files you change and the
+  functions you call (`grep -n` first, then `Read` with offset and limit); never read whole large files, the whole
+  `docs/` tree or unrelated subsystems. Read test logs with `grep` for `FAIL`/`PASS` lines, not whole. Run `make test`
+  once at the end and after a real fix, not after every edit; build with `make` while you iterate. Keep reports short:
+  commits, ticket status, test result, risks.
 
 ## 7. Finish checklist (run before saying a task is done)
 1. `make test` prints `ALL TESTS PASSED` (build with 0 warnings, all QEMU boot steps).
