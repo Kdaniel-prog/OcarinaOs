@@ -41,6 +41,8 @@ typedef struct {
 
 /* Linux dev->master: the one primary-node file allowed to modeset. */
 static drm_file_t *current_master;
+/* Linux master->magic_map: GET_MAGIC tokens waiting for AUTH_MAGIC. */
+static id_table_t magic_map = ID_TABLE_INITIALIZER(1);
 
 /* ── Small helpers ──────────────────────────────────────────────────────── */
 
@@ -103,6 +105,7 @@ void drm_file_put(drm_file_t *file) {
 static void drm_file_deactivate(drm_file_t *file) {
     if (--file->active_count) return;
     if (current_master == file) current_master = NULL;
+    if (file->magic) id_table_remove(&magic_map, file->magic);
     drm_mode_file_release(file);
     drm_handles_release(file);
     virtgpu_file_release(file);
@@ -183,6 +186,29 @@ static int64_t master_permission_check(const drm_file_t *file) {
     return file->was_master && file->opener_process_id == linux_pid(process) ? 0 : -EACCES;
 }
 
+/* Like Linux drm_getmagic: one token per file, kept until the file closes. */
+static int64_t drm_get_magic(drm_file_t *file, void *data) {
+    struct drm_auth *auth = data;
+    if (!file->magic && !id_table_allocate(&magic_map, file, &file->magic)) return -ENOMEM;
+    auth->magic = file->magic;
+    return 0;
+}
+
+/* Like Linux drm_authmagic: the token is used up; nothing here is gated on authentication (DRI2 era). */
+static int64_t drm_auth_magic(drm_file_t *file, void *data) {
+    (void)file;
+    const struct drm_auth *auth = data;
+    if (!auth->magic || !id_table_find(&magic_map, auth->magic)) return -EINVAL;
+    id_table_replace(&magic_map, auth->magic, NULL);
+    return 0;
+}
+
+/* DRM leases are not supported; clients such as wlroots treat EOPNOTSUPP as "no leases". */
+static int64_t drm_lease_unsupported(drm_file_t *file, void *data) {
+    (void)file; (void)data;
+    return -EOPNOTSUPP;
+}
+
 static int64_t drm_set_master(drm_file_t *file, void *data) {
     (void)data;
     int64_t result = master_permission_check(file);
@@ -203,6 +229,8 @@ static int64_t drm_drop_master(drm_file_t *file, void *data) {
 
 static const drm_ioctl_descriptor_t ioctl_table[] = {
     { DRM_IOCTL_VERSION,              drm_version,                DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_GET_MAGIC,            drm_get_magic,              0 },
+    { DRM_IOCTL_AUTH_MAGIC,           drm_auth_magic,             DRM_IOCTL_MASTER },
     { DRM_IOCTL_GEM_CLOSE,            drm_gem_close,              DRM_IOCTL_RENDER_ALLOW },
     { DRM_IOCTL_GET_CAP,              drm_get_cap,                DRM_IOCTL_RENDER_ALLOW },
     { DRM_IOCTL_SET_CLIENT_CAP,       drm_set_client_cap,         0 },
@@ -211,6 +239,10 @@ static const drm_ioctl_descriptor_t ioctl_table[] = {
     { DRM_IOCTL_PRIME_HANDLE_TO_FD,   drm_prime_handle_to_fd,     DRM_IOCTL_RENDER_ALLOW },
     { DRM_IOCTL_PRIME_FD_TO_HANDLE,   drm_prime_fd_to_handle,     DRM_IOCTL_RENDER_ALLOW },
     { DRM_IOCTL_MODE_GETRESOURCES,    drm_mode_getresources,      0 },
+    { DRM_IOCTL_MODE_CREATE_LEASE,    drm_lease_unsupported,      DRM_IOCTL_MASTER },
+    { DRM_IOCTL_MODE_LIST_LESSEES,    drm_lease_unsupported,      DRM_IOCTL_MASTER },
+    { DRM_IOCTL_MODE_GET_LEASE,       drm_lease_unsupported,      0 },
+    { DRM_IOCTL_MODE_REVOKE_LEASE,    drm_lease_unsupported,      DRM_IOCTL_MASTER },
     { DRM_IOCTL_MODE_GETCRTC,         drm_mode_getcrtc,           0 },
     { DRM_IOCTL_MODE_SETCRTC,         drm_mode_setcrtc,           DRM_IOCTL_MASTER },
     { DRM_IOCTL_MODE_GETENCODER,      drm_mode_getencoder,        0 },

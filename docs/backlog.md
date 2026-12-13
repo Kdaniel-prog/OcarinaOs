@@ -481,7 +481,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
 - **Automated tests:** `OCARINA-ABI-NETLINK` covering `getifaddrs`, `if_nametoindex("lo") == 1`, and an `RTM_NEWADDR` notification received after DHCP.
 - **Dependencies:** NET-1 (`lo`), NET-4 (per-interface configuration).
 
-#### GFX-1 DRM state per open file, plus DRM master and seat rules  [Critical] 🟡 Partly done 2026-12-13 (worktree-agent-a4b5adee3e75c780a): state per open file and release on close/exit done (REV-4); remaining: DRM master and seat rules, SETCRTC from a non-master returns EACCES  Complexity: M
+#### GFX-1 DRM state per open file, plus DRM master and seat rules  [Critical] ✅ Done 2026-12-13 (worktree-agent-a4b5adee3e75c780a): state per open file, release on close and exit, Linux master rules, GET_MAGIC/AUTH_MAGIC, lease ioctls EOPNOTSUPP; seat switching (logind) belongs to the session manager
 - **Why it matters:**
   - DRM client state is kept per process, not per open file (`kernel/drm/drm.c:68-97`, `docs/drivers/graphics.md:72-76`). A process that opens `card0` and `renderD128` gets one GEM handle namespace. A `GEM_CLOSE` through one file then closes the other's handle, which Mesa and GBM do not expect.
   - `SET_MASTER` and `DROP_MASTER` always succeed (`drm.c:329-330`), so any process, including a game, can modeset over the compositor.

@@ -59,6 +59,8 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 | `GET_CAP` | ✅ | dumb buffers, PRIME import/export, monotonic timestamps, 64×64 cursor size; no async flip, modifiers or syncobj |
 | `SET_CLIENT_CAP` | 🟡 | stereo 3D and aspect ratio accepted. `ATOMIC` → `-EOPNOTSUPP`, `UNIVERSAL_PLANES` → `-EINVAL` until planes exist |
 | `SET_MASTER`, `DROP_MASTER` | ✅ | Linux `drm_auth.c` rules: the first `card0` file is master; `SET_MASTER` is `-EBUSY` while another file is master; both need root or a file that was master before, opened by the same process (`-EACCES`); `DROP_MASTER` by a non-master is `-EINVAL`; closing the master's file frees the role. `SETCRTC`, `PAGE_FLIP` and `DIRTYFB` from a non-master return `-EACCES` |
+| `GET_MAGIC`, `AUTH_MAGIC` | ✅ | one token per `card0` file; only the master authenticates it, once (`-EINVAL` after). No ioctl is gated on authentication |
+| `MODE_CREATE_LEASE`, `LIST_LESSEES`, `GET_LEASE`, `REVOKE_LEASE` | ❌ | `-EOPNOTSUPP` (master-only ones `-EACCES` for others) |
 | `GEM_CLOSE` | ✅ | |
 | `PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE` | 🟡 | dma-buf fd is a mappable vnode. Exported objects are pinned (see limits) |
 | `MODE_GETRESOURCES`, `GETCONNECTOR`, `GETENCODER`, `GETCRTC` | ✅ | CRTC 1, encoder 2, connector 3 (`VIRTUAL`); framebuffer ids start at 16 |

@@ -35,6 +35,7 @@ uefi_checks=(
     "[drm-test] KMS test passed, console restored|KMS: CRTC restored"
     "[drm-test] a second client cannot map or close the first one's buffer, PRIME shares it|DRM: handles and mmap offsets per open file, PRIME across files"
     "[drm-test] only the DRM master modesets, master moves after DROP_MASTER|DRM master: SETCRTC from a non-master is EACCES, SET_MASTER is EBUSY"
+    "[drm-test] the master authenticates a GET_MAGIC token once, leases are refused|DRM: GET_MAGIC and AUTH_MAGIC as in Linux, leases EOPNOTSUPP"
     "[drm-test] 64 MiB buffer in scatter-gather runs mapped and written|DRM: 64 MiB buffer object backed by scatter-gather runs"
     "[drm-test] 10000 buffer objects in one file, released on close|DRM: 10000 buffer objects in one file"
 )

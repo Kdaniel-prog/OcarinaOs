@@ -54,6 +54,7 @@ struct drm_file {
     int      render_node;
     int      was_master;             /* Linux was_master: the opener may take master back without root */
     int32_t  opener_process_id;
+    uint32_t magic;                  /* Linux file_priv->magic from GET_MAGIC, 0 = none */
     id_table_t handles;              /* GEM handle -> gem_object_t */
     uint32_t object_count;           /* objects it created that still exist */
     uint64_t memory_bytes;           /* guest memory of those objects */

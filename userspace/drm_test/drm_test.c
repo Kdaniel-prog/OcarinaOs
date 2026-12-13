@@ -28,6 +28,7 @@
 #define EACCES                    13
 #define EBUSY                     16
 #define EINVAL                    22
+#define EOPNOTSUPP                95
 
 typedef struct {
     uint32_t handle;
@@ -217,6 +218,20 @@ static int master_check(int card, int other) {
     return 1;
 }
 
+/* GFX-1: the master authenticates a GET_MAGIC token once (Linux drm_authmagic); leases are not supported. */
+static int authentication_check(int card, int other) {
+    struct drm_auth auth = { 0 };
+    if (drm_ioctl(other, DRM_IOCTL_GET_MAGIC, &auth) || !auth.magic) return fail("GET_MAGIC");
+    if (drm_ioctl(other, DRM_IOCTL_AUTH_MAGIC, &auth) != -EACCES) return fail("AUTH_MAGIC from a non-master is not EACCES");
+    if (drm_ioctl(card, DRM_IOCTL_AUTH_MAGIC, &auth)) return fail("AUTH_MAGIC");
+    if (drm_ioctl(card, DRM_IOCTL_AUTH_MAGIC, &auth) != -EINVAL) return fail("AUTH_MAGIC of a used token is not EINVAL");
+    struct drm_mode_create_lease lease;
+    mem_set(&lease, 0, sizeof(lease));
+    if (drm_ioctl(card, DRM_IOCTL_MODE_CREATE_LEASE, &lease) != -EOPNOTSUPP) return fail("CREATE_LEASE is not EOPNOTSUPP");
+    serial_log("[drm-test] the master authenticates a GET_MAGIC token once, leases are refused\n");
+    return 1;
+}
+
 static int isolation_check(int card) {
     struct drm_mode_create_dumb create;
     mem_set(&create, 0, sizeof(create));
@@ -230,7 +245,8 @@ static int isolation_check(int card) {
     int passed = (int64_t)pixels >= 0 && other >= 0;
     if (passed) {
         pixels[0] = ISOLATION_PATTERN;
-        passed = foreign_access_check(card, other, create.handle, map.offset) && master_check(card, other);
+        passed = foreign_access_check(card, other, create.handle, map.offset) && master_check(card, other) &&
+                 authentication_check(card, other);
     } else {
         fail("map or second open (isolation)");
     }
