@@ -131,7 +131,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/windows/pe_loader.c \
             kernel/windows/handle.c \
             kernel/windows/nt_syscall.c \
-            kernel/windows/nt_syscalls.c \
             kernel/vfs/vfs.c \
             kernel/vfs/dentry.c \
             kernel/vfs/ramfs.c \
@@ -146,7 +145,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/vfs/ntfs.c \
             kernel/vfs/page_cache.c \
             kernel/clipboard/clipboard.c \
-            kernel/ipc/ipc_bridge.c \
             kernel/security/caps.c \
             kernel/security/perm.c \
             kernel/macos/macho_loader.c \

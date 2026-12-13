@@ -1,5 +1,6 @@
 #include "vmm.h"
 #include "pmm.h"
+#include "../lib/memory.h"
 #include "platform/serial.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -105,6 +106,53 @@ pagemap_t *vmm_new_pagemap(void) {
 
 void vmm_switch_pagemap(pagemap_t *pml4_phys) {
     __asm__ volatile ("mov %0, %%cr3" :: "r"((uint64_t)pml4_phys) : "memory");
+}
+
+// ── User page maps of new images and their teardown ──────────────────────────
+
+int vmm_map_zeroed_pages(pagemap_t *pagemap, const vmm_page_range_t *range) {
+    for (uint64_t index = 0; index < range->page_count; index++) {
+        uint64_t *entry = vmm_get_pte(pagemap, range->start + index * VMM_PAGE_SIZE, 1);
+        if (*entry & VMM_PRESENT) continue;
+        void *page = pmm_allocate_page(range->tag);
+        if (!page) return -1;
+        memset(phys_to_virt((uint64_t)page), 0, VMM_PAGE_SIZE);
+        *entry = (uint64_t)page | VMM_PRESENT | VMM_OWNED_PAGE | range->flags;
+    }
+    return 0;
+}
+
+int vmm_copy_to_pagemap(pagemap_t *pagemap, uint64_t address, const void *source, uint64_t length) {
+    const uint8_t *bytes = source;
+    while (length) {
+        uint64_t *entry = vmm_get_pte(pagemap, address, 0);
+        if (!entry || !(*entry & VMM_PRESENT)) return -1;
+        uint64_t offset = address & (VMM_PAGE_SIZE - 1);
+        uint64_t chunk = VMM_PAGE_SIZE - offset < length ? VMM_PAGE_SIZE - offset : length;
+        uint8_t *destination = (uint8_t *)phys_to_virt(*entry & VMM_ADDRESS_MASK) + offset;
+        for (uint64_t byte = 0; byte < chunk; byte++) destination[byte] = bytes[byte];
+        bytes += chunk;
+        address += chunk;
+        length -= chunk;
+    }
+    return 0;
+}
+
+/* Level 4 is the PML4 (user half only), level 1 a page table whose owned pages go too. */
+static void release_user_table(uint64_t table_physical, int level) {
+    uint64_t *table = phys_to_virt(table_physical);
+    int entry_count = level == 4 ? VMM_HIGHER_HALF_FIRST_ENTRY : VMM_ENTRIES_PER_TABLE;
+    for (int index = 0; index < entry_count; index++) {
+        uint64_t entry = table[index];
+        if (!(entry & VMM_PRESENT)) continue;
+        if (level > 1) release_user_table(entry & VMM_ADDRESS_MASK, level - 1);
+        else if (entry & VMM_OWNED_PAGE) pmm_free((void *)(entry & VMM_ADDRESS_MASK));
+    }
+    pmm_free((void *)table_physical);
+}
+
+void vmm_release_user_pagemap(pagemap_t *pagemap) {
+    release_user_table((uint64_t)pagemap, 4);
 }
 
 // ── MMIO mapping ─────────────────────────────────────────────────────────────

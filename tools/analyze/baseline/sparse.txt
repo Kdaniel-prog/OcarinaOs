@@ -17,7 +17,6 @@ include/assets/images/title_text.h|symbol 'title_text_w' was not declared. Shoul
 kernel/core/stack_protector.c|symbol '__stack_chk_fail' was not declared. Should it be static?
 kernel/core/stack_protector.c|symbol '__stack_chk_guard' was not declared. Should it be static?
 kernel/linux/umip.c|cast truncates bits from constant value (80050033 becomes 33)
-kernel/mm/vmm.h|no newline at end of file
 kernel/net/core/net.c|symbol 'udp_register' was not declared. Should it be static?
 kernel/net/core/net.h|cast truncates bits from constant value (80008 becomes 8)
 kernel/net/core/net.h|cast truncates bits from constant value (800080 becomes 80)

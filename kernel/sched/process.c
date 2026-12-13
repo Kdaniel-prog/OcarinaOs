@@ -2,7 +2,6 @@
 #include "process.h"
 #include "sched.h"
 #include "../mm/vmm.h"
-#include "../mm/pmm.h"
 #include "../mm/heap.h"
 #include "../mm/kernel_stack.h"
 #include "cpu/spinlock.h"
@@ -22,6 +21,7 @@ static slab_cache_t thread_cache = SLAB_CACHE(thread_t);
 static process_t *process_buckets[IDENTIFIER_BUCKETS];
 static thread_t  *thread_buckets[IDENTIFIER_BUCKETS];
 static spinlock_t identifier_lock = SPINLOCK_INITIALIZER;
+static void (*release_hooks[PERSONALITY_COUNT])(process_t *process);
 
 static uint64_t identifier_bucket(uint64_t identifier) { return identifier & (IDENTIFIER_BUCKETS - 1); }
 
@@ -56,13 +56,31 @@ process_t *process_create(personality_t personality) {
     return process;
 }
 
-void process_destroy(process_t *process) {
+void process_set_release_hook(personality_t personality, void (*hook)(process_t *process)) {
+    release_hooks[personality] = hook;
+}
+
+/* A Linux process has already released its address space and points at the kernel page map then. */
+void process_release(process_t *process) {
+    if (release_hooks[process->personality]) release_hooks[process->personality](process);
+    if (process->pagemap != kernel_pagemap) vmm_release_user_pagemap(process->pagemap);
     uint64_t flags = spinlock_acquire_save(&identifier_lock);
     process_t **link = &process_buckets[identifier_bucket(process->pid)];
     while (*link && *link != process) link = &(*link)->identifier_next;
     if (*link) *link = process->identifier_next;
     spinlock_release_restore(&identifier_lock, flags);
     kfree(process);
+}
+
+void process_exit_current(int exit_code) {
+    process_t *process = sched_current()->process;
+    process->exit_code = exit_code;
+    serial_puts("[PROC] pid ");
+    serial_put_decimal(process->pid);
+    serial_puts(" exited with status 0x");
+    serial_put_hex((uint32_t)exit_code, 8);
+    serial_puts("\n");
+    thread_exit();
 }
 
 process_t *process_find_by_id(uint64_t pid) {
@@ -134,9 +152,7 @@ void thread_destroy(thread_t *thread) {
 void thread_release_finished(thread_t *thread) {
     process_t *process = thread->process;
     thread_destroy(thread);
-    if (process->threads || process->personality != PERSONALITY_KERNEL) return;
-    pmm_free(process->pagemap);
-    process_destroy(process);
+    if (!process->threads) process_release(process);
 }
 
 /* The CPU that switches away from the dead thread hands it to the reaper (docs/scheduler.md, "Thread teardown"). */

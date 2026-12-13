@@ -1,6 +1,6 @@
 # Filesystems (phase H5)
 
-All files go through the VFS in `kernel/vfs/`. Linux, NT and Mach syscalls and the IPC bridge use the same vnodes.
+All files go through the VFS in `kernel/vfs/`. Linux and NT syscalls use the same vnodes and open file descriptions.
 Disk filesystems sit on the block layer (`block_device_find`, `block_read`, `block_write`, see
 [drivers/storage.md](drivers/storage.md)).
 
