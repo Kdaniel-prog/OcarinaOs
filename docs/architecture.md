@@ -101,8 +101,13 @@ Two kinds exist:
   - Secure Boot with a signed kernel;
   - TPM 2.0 measured boot and remote attestation;
   - signed kernel modules only;
-  - a documented integrity API that a vendor can build an OcarinaOs client on.
-  Until a vendor supports OcarinaOs, these games run only on Windows (dual boot).
+  - a documented integrity API that a vendor can build an OcarinaOs client on;
+  - extra rights for such a client (for example reading other processes' memory to spot cheats) only through an
+    explicit, per-app "Anti-cheat" permission that the user grants in Privacy & permissions, never by weakening the
+    kernel protections (SEC-2 and the other hardening tickets are what make the platform trustworthy to vendors);
+  - the same rule as for every app (owner, 2026-12-13): if the client tries to collect anything it was not granted
+    (screenshots, input, files, passwords), it is blocked and the user is notified (privacy alerts, PRIV-1).
+  Until a vendor supports OcarinaOs, these games run only on Windows (dual boot, see the setup Disk page).
 
 ## License
 GPL-2.0-only, like Linux (owner decision, 2026-12-12; see `LICENSE`). Linux kernel drivers (GPLv2-only) can be linked into
