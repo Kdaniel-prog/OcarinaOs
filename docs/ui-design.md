@@ -84,6 +84,15 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
 - Text uses anti-aliased glyph atlases (grayscale AA, gamma-correct), cached per size.
 - Scale with the display: 100/125/150/200% scaling. Lay everything out in logical pixels.
 
+## Interaction completeness (owner, 2026-12-13)
+No shell part is done until every input on it works. Each component's doc row or ticket carries an interaction table, and review checks it:
+- **States:** default, hover, pressed, focused (visible focus ring), selected, disabled, each drawn as in the mockups.
+- **Mouse:** left click, double click where Windows has one, right click (the component's context menu, or deliberately nothing), middle click where it makes sense (close a tab or taskbar window), drag and drop, scroll wheel, tooltips on hover after 500 ms.
+- **Keyboard:** Tab and Shift+Tab order, arrow keys inside lists and menus, Enter and Space activate, Esc closes, the Menu key and Shift+F10 open the context menu, the Windows-style shortcuts listed in the menus.
+- **Touch and pen:** tap, long press = right click, swipe where Windows has one.
+- **Menus:** every entry shown does its job. No placeholder or dead entries; an entry that cannot work yet is not shown.
+- **Tests:** a UI test injects input through evdev/QMP for each row of the table and compares screenshots with the mockups in `docs/design/`.
+
 ## Accessibility: friendly for older users (owner, 2026-12-12)
 - **Bigger by default:** the setup wizard asks for the text and icon size: Standard, Large (default, 125%) or Extra large
   (150%). The setting scales fonts, icons, the taskbar height and hit targets together. Minimum hit target 44×44 logical px:

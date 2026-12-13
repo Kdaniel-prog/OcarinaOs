@@ -548,9 +548,9 @@ fuzz-smoke:
 	bash tools/fuzz/fuzz.sh smoke $(FUZZ_SECONDS)
 
 # Smoke tests: clean build + BIOS boot + UEFI boot (see docs/testing.md).
-# One test run at a time per host: parallel worktrees would overload the CPUs and make QEMU timeouts flaky.
+# The script takes one of OCARINA_TEST_SLOTS run slots (default 2) so parallel worktrees do not overload the host (docs/testing.md).
 test:
-	flock $(HOME)/.ocarina-test.lock bash tools/test/smoke_test.sh
+	bash tools/test/smoke_test.sh
 
 clean:
 	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO) $(STACK_SELF_TEST_ISO) \
