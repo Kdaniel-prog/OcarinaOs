@@ -29,7 +29,7 @@ void raw_socket_destroy(raw_socket_t *socket) {
 int raw_socket_send(raw_socket_t *socket, network_packet_t *packet, ip4_t destination, const ipv4_send_options_t *options) {
     if (!destination) destination = socket->remote_address;
     if (!destination) { network_packet_free(packet); return -EDESTADDRREQ; }
-    if (!socket->header_included) return ipv4_send(packet, socket->local_address, destination, socket->protocol, options);
+    if (!socket->header_included) return ipv4_send(packet, &(ipv4_flow_t){ socket->local_address, destination, socket->protocol }, options);
     if (packet->length < IPV4_HEADER_LENGTH) { network_packet_free(packet); return -EINVAL; }
     // IP_HDRINCL: the caller built the header; send the payload with its addresses and protocol.
     const ipv4_header_t *header = (const ipv4_header_t *)packet->data;
@@ -38,7 +38,7 @@ int raw_socket_send(raw_socket_t *socket, network_packet_t *packet, ip4_t destin
     ip4_t source = header->source, header_destination = header->destination;
     uint8_t protocol = header->protocol;
     network_packet_pull(packet, header_length);
-    return ipv4_send(packet, source, header_destination, protocol, options);
+    return ipv4_send(packet, &(ipv4_flow_t){ source, header_destination, protocol }, options);
 }
 
 int raw_receive(const ipv4_receive_information_t *information, const uint8_t *payload, uint32_t length) {

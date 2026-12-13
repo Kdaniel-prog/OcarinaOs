@@ -71,7 +71,7 @@ struct network_interface {
     const network_driver_operations_t *operations;
     void                              *driver_context;
     int                                polling;
-    int                                interrupt_driven;   /* 0 = the network thread polls it every tick */
+    int                                interrupt_driven;   /* interrupts for received frames, link changes and freed transmit slots; 0 = polled every tick */
     int                                has_address;
     network_address_t                  ipv4;
     network_statistics_t               statistics;
@@ -96,8 +96,8 @@ int  network_interface_process_deferred(void);
 int  network_interface_transmit(network_interface_t *interface, network_packet_t *packet);
 /* Both return how many frames were received; budget_exhausted reports an interface that may hold more. */
 int  network_interface_poll_all(int *budget_exhausted);
-/* Retries every interface's transmit backlog; returns 1 while some frames are still waiting. */
-int  network_interface_flush_transmit_all(void);
+/* Retries every interface's transmit backlog; drivers interrupt when ring slots free up (see interrupt_driven). */
+void network_interface_flush_transmit_all(void);
 /* Re-reads every link; a change calls network_interface_changed(). */
 void network_interface_refresh_links(void);
 
@@ -105,9 +105,17 @@ uint32_t network_interface_flags(const network_interface_t *interface);   /* Lin
 int  network_interface_is_running(const network_interface_t *interface);  /* administratively up with carrier */
 int  network_interface_set_up(network_interface_t *interface, int up);
 int  network_interface_set_mtu(network_interface_t *interface, uint32_t mtu);
-/* Sets the one IPv4 address with its subnet route; lifetimes in seconds, 0 = forever. */
-void network_interface_set_address(network_interface_t *interface, ip4_t address, uint8_t prefix_length, uint32_t flags,
-                                   uint32_t valid_lifetime, uint32_t preferred_lifetime);
+/* An address to set; lifetimes in seconds, 0 = forever. */
+typedef struct {
+    ip4_t    address;
+    uint8_t  prefix_length;
+    uint32_t flags;   /* IFA_F_* */
+    uint32_t valid_lifetime;
+    uint32_t preferred_lifetime;
+} network_address_request_t;
+
+/* Sets the one IPv4 address with its subnet route. */
+void network_interface_set_address(network_interface_t *interface, const network_address_request_t *request);
 void network_interface_clear_address(network_interface_t *interface);
 
 int  network_interface_count(void);

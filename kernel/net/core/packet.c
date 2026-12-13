@@ -52,9 +52,9 @@ uint16_t checksum_finish(uint32_t sum) {
     return (uint16_t)~sum;
 }
 
-uint16_t transport_checksum(ip4_t source, ip4_t destination, uint8_t protocol, const void *segment, uint32_t length) {
+uint16_t transport_checksum(const ipv4_flow_t *flow, const void *segment, uint32_t length) {
     struct __attribute__((packed)) { ip4_t source, destination; uint8_t zero, protocol; uint16_t length; } pseudo_header = {
-        source, destination, 0, protocol, htons((uint16_t)length)
+        flow->source, flow->destination, 0, flow->protocol, htons((uint16_t)length)
     };
     return checksum_finish(checksum_accumulate(checksum_accumulate(0, &pseudo_header, sizeof(pseudo_header)), segment, length));
 }

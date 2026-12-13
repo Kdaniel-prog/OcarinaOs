@@ -162,7 +162,7 @@ static int64_t tcp_socket_send(open_file_t *file, socket_message_t *message, int
     }
     uint64_t length = socket_message_length(message), total = 0;
     while (total < length) {
-        int64_t sent = tcp_send(connection, gather, message, total, length - total);
+        int64_t sent = tcp_send(connection, &(tcp_buffer_t){ gather, message, total, length - total });
         if (sent < 0) {
             if (total) return (int64_t)total;
             if (sent == -EPIPE && !(flags & MSG_NOSIGNAL)) {
@@ -191,7 +191,7 @@ static int64_t tcp_socket_receive(open_file_t *file, socket_message_t *message, 
     for (;;) {
         int64_t waited = socket_wait(file, ready_readable, total ? flags | MSG_DONTWAIT : flags, 0);
         if (waited < 0) return total ? (int64_t)total : waited;
-        uint64_t copied = tcp_receive_data(connection, scatter, message, total, length - total, (flags & MSG_PEEK) != 0);
+        uint64_t copied = tcp_receive_data(connection, &(tcp_buffer_t){ scatter, message, total, length - total }, (flags & MSG_PEEK) != 0);
         total += copied;
         if (!copied) {
             if (total) return (int64_t)total;

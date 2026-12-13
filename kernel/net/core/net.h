@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-static inline uint16_t htons(uint16_t value) { return (uint16_t)((value >> 8) | (value << 8)); }
+static inline uint16_t htons(uint16_t value) { return (uint16_t)(((value & 0xFF) << 8) | (value >> 8)); }
 static inline uint16_t ntohs(uint16_t value) { return htons(value); }
 static inline uint32_t htonl(uint32_t value) {
     return (value >> 24) | ((value >> 8) & 0xFF00) | ((value & 0xFF00) << 8) | (value << 24);
@@ -88,7 +88,9 @@ static inline uint16_t internet_checksum(const void *data, uint32_t length) {
     return checksum_finish(checksum_accumulate(0, data, length));
 }
 /* UDP and TCP checksum over the IPv4 pseudo-header and the segment. */
-uint16_t transport_checksum(ip4_t source, ip4_t destination, uint8_t protocol, const void *segment, uint32_t length);
+/* The addresses and protocol of one IPv4 datagram (what the TCP/UDP pseudo header covers). */
+typedef struct { ip4_t source; ip4_t destination; uint8_t protocol; } ipv4_flow_t;
+uint16_t transport_checksum(const ipv4_flow_t *flow, const void *segment, uint32_t length);
 
 /* Byte copy and fill; defined once in kernel/linux/task.c for the whole kernel. */
 void memory_copy(void *destination, const void *source, uint64_t length);

@@ -128,13 +128,13 @@ static int ring_reserve(tcp_ring_t *ring, uint32_t extra) {
 }
 
 /* Copies between the ring (at logical offset) and a caller buffer, in at most two contiguous pieces. */
-static uint64_t ring_transfer(tcp_ring_t *ring, uint32_t offset, uint32_t length, tcp_copy_t copy, void *context,
-                              uint64_t context_offset) {
+/* Copies length bytes between the ring (at logical offset) and the buffer, in at most two contiguous pieces. */
+static uint64_t ring_transfer(tcp_ring_t *ring, uint32_t offset, uint32_t length, const tcp_buffer_t *buffer) {
     uint64_t done = 0;
     while (done < length) {
         uint32_t position = (ring->start + offset + (uint32_t)done) % ring->capacity;
         uint32_t piece = minimum(length - (uint32_t)done, ring->capacity - position);
-        uint64_t copied = copy(context, context_offset + done, ring->data + position, piece);
+        uint64_t copied = buffer->copy(buffer->context, buffer->offset + done, ring->data + position, piece);
         done += copied;
         if (copied < piece) break;
     }
@@ -155,7 +155,7 @@ static int ring_append(tcp_ring_t *ring, const uint8_t *data, uint32_t length) {
     if (ring_reserve(ring, length) < 0) return -1;
     uint32_t offset = ring->length;
     ring->length += length;
-    ring_transfer(ring, offset, length, copy_from_kernel, (void *)data, 0);
+    ring_transfer(ring, offset, length, &(tcp_buffer_t){ copy_from_kernel, (void *)data, 0, length });
     return 0;
 }
 
@@ -365,8 +365,17 @@ static ipv4_send_options_t send_options(const tcp_connection_t *connection) {
     return options;
 }
 
-/* Sends one segment; data comes from the send queue at queue_offset. */
-static void send_segment(tcp_connection_t *connection, uint32_t sequence, uint8_t flags, uint32_t queue_offset, uint32_t length) {
+/* One outgoing segment; its data comes from the send queue at queue_offset. */
+typedef struct {
+    uint32_t sequence;
+    uint8_t  flags;
+    uint32_t queue_offset;
+    uint32_t length;
+} tcp_segment_t;
+
+static void send_segment(tcp_connection_t *connection, const tcp_segment_t *segment) {
+    uint32_t sequence = segment->sequence, queue_offset = segment->queue_offset, length = segment->length;
+    uint8_t flags = segment->flags;
     int with_mss = (flags & TCP_FLAG_SYN) != 0;
     uint32_t header_length = TCP_HEADER_LENGTH + (with_mss ? 4 : 0);
     network_packet_t *packet = network_packet_allocate(NETWORK_PACKET_HEADROOM, header_length + length);
@@ -387,23 +396,23 @@ static void send_segment(tcp_connection_t *connection, uint32_t sequence, uint8_
         uint8_t *option = packet->data + TCP_HEADER_LENGTH;
         option[0] = TCP_OPTION_MSS; option[1] = 4; option[2] = (uint8_t)(mss >> 8); option[3] = (uint8_t)mss;
     }
-    if (length) ring_transfer(&connection->send_queue, queue_offset, length, copy_to_kernel, packet->data + header_length, 0);
-    header->checksum = transport_checksum(connection->local_address, connection->remote_address, IP_PROTOCOL_TCP, packet->data,
-                                          packet->length);
+    if (length) ring_transfer(&connection->send_queue, queue_offset, length,
+                              &(tcp_buffer_t){ copy_to_kernel, packet->data + header_length, 0, length });
+    header->checksum = transport_checksum(&(ipv4_flow_t){ connection->local_address, connection->remote_address, IP_PROTOCOL_TCP }, packet->data, packet->length);
     if (flags & TCP_FLAG_ACK) connection->advertised_window = window;
     uint32_t end = sequence + length + ((flags & TCP_FLAG_SYN) ? 1 : 0) + ((flags & TCP_FLAG_FIN) ? 1 : 0);
     if (sequence_less(connection->send_maximum, end)) connection->send_maximum = end;
     ipv4_send_options_t options = send_options(connection);
-    ipv4_send(packet, connection->local_address, connection->remote_address, IP_PROTOCOL_TCP, &options);
+    ipv4_send(packet, &(ipv4_flow_t){ connection->local_address, connection->remote_address, IP_PROTOCOL_TCP }, &options);
 }
 
 static void send_ack(tcp_connection_t *connection) {
-    send_segment(connection, connection->send_next, TCP_FLAG_ACK, 0, 0);
+    send_segment(connection, &(tcp_segment_t){ connection->send_next, TCP_FLAG_ACK, 0, 0 });
 }
 
 static void send_syn(tcp_connection_t *connection) {
     uint8_t flags = connection->state == TCP_SYN_RECEIVED ? (TCP_FLAG_SYN | TCP_FLAG_ACK) : TCP_FLAG_SYN;
-    send_segment(connection, connection->initial_send_sequence, flags, 0, 0);
+    send_segment(connection, &(tcp_segment_t){ connection->initial_send_sequence, flags, 0, 0 });
 }
 
 /* RST for a segment no connection wants (RFC 9293 3.10.7.1). */
@@ -423,12 +432,12 @@ static void send_reset_reply(const ipv4_receive_information_t *information, cons
         reply->acknowledgment = htonl(ntohl(header->sequence) + segment_length);
         reply->flags = TCP_FLAG_RST | TCP_FLAG_ACK;
     }
-    reply->checksum = transport_checksum(information->destination, information->source, IP_PROTOCOL_TCP, reply, TCP_HEADER_LENGTH);
-    ipv4_send(packet, information->destination, information->source, IP_PROTOCOL_TCP, NULL);
+    reply->checksum = transport_checksum(&(ipv4_flow_t){ information->destination, information->source, IP_PROTOCOL_TCP }, reply, TCP_HEADER_LENGTH);
+    ipv4_send(packet, &(ipv4_flow_t){ information->destination, information->source, IP_PROTOCOL_TCP }, NULL);
 }
 
 static void send_reset(tcp_connection_t *connection) {
-    send_segment(connection, connection->send_next, TCP_FLAG_RST | TCP_FLAG_ACK, 0, 0);
+    send_segment(connection, &(tcp_segment_t){ connection->send_next, TCP_FLAG_RST | TCP_FLAG_ACK, 0, 0 });
 }
 
 static void arm_retransmit(tcp_connection_t *connection) {
@@ -456,7 +465,7 @@ static void tcp_output(tcp_connection_t *connection) {
         if (length < connection->send_mss && in_flight && (!connection->settings.no_delay || connection->settings.cork) &&
             !(last_piece && connection->fin_requested)) break;
         if (length < connection->send_mss && connection->settings.cork && !connection->fin_requested) break;
-        send_segment(connection, connection->send_next, TCP_FLAG_ACK | (last_piece ? TCP_FLAG_PSH : 0), offset, length);
+        send_segment(connection, &(tcp_segment_t){ connection->send_next, TCP_FLAG_ACK | (last_piece ? TCP_FLAG_PSH : 0), offset, length });
         if (!connection->rtt_measuring) {
             connection->rtt_measuring = 1;
             connection->rtt_sequence = connection->send_next;
@@ -467,7 +476,7 @@ static void tcp_output(tcp_connection_t *connection) {
     }
     if (connection->fin_requested && !connection->fin_sent && connection->send_next == data_end) {
         connection->fin_sequence = connection->send_next;
-        send_segment(connection, connection->send_next, TCP_FLAG_FIN | TCP_FLAG_ACK, 0, 0);
+        send_segment(connection, &(tcp_segment_t){ connection->send_next, TCP_FLAG_FIN | TCP_FLAG_ACK, 0, 0 });
         connection->send_next++;
         connection->fin_sent = 1;
         if (connection->state == TCP_ESTABLISHED) connection->state = TCP_FIN_WAIT_1;
@@ -523,7 +532,7 @@ static void connection_timer_expired_retransmit(network_timer_t *timer) {
 static void connection_timer_expired_persist(network_timer_t *timer) {
     tcp_connection_t *connection = NETWORK_CONTAINER(timer, tcp_connection_t, persist_timer);
     if (connection->send_window || !may_send_data(connection->state)) return;
-    send_segment(connection, connection->send_unacknowledged - 1, TCP_FLAG_ACK, 0, 0);
+    send_segment(connection, &(tcp_segment_t){ connection->send_unacknowledged - 1, TCP_FLAG_ACK, 0, 0 });
     connection->persist_backoff = minimum(connection->persist_backoff * 2, TCP_RTO_MAXIMUM);
     network_timer_arm_in(&connection->persist_timer, connection->persist_backoff);
 }
@@ -546,7 +555,7 @@ static void connection_timer_expired_keepalive(network_timer_t *timer) {
         connection_fail(connection, ETIMEDOUT);
         return;
     }
-    send_segment(connection, connection->send_unacknowledged - 1, TCP_FLAG_ACK, 0, 0);
+    send_segment(connection, &(tcp_segment_t){ connection->send_unacknowledged - 1, TCP_FLAG_ACK, 0, 0 });
     connection->keepalive_probes_sent++;
     network_timer_arm_in(timer, (uint64_t)connection->settings.keepalive_interval_seconds * 1000);
 }
@@ -685,19 +694,19 @@ tcp_connection_t *tcp_accept(tcp_connection_t *listener) {
     return child;
 }
 
-int64_t tcp_send(tcp_connection_t *connection, tcp_copy_t copy, void *context, uint64_t offset, uint64_t length) {
+int64_t tcp_send(tcp_connection_t *connection, const tcp_buffer_t *buffer) {
     if (connection->error) return -tcp_take_error(connection);
     if (connection->fin_requested) return -EPIPE;
     if (connection->state == TCP_SYN_SENT || connection->state == TCP_SYN_RECEIVED) return 0;
     if (connection->state != TCP_ESTABLISHED && connection->state != TCP_CLOSE_WAIT)
         return connection->was_connected ? -EPIPE : -ENOTCONN;
     uint32_t space = ring_space(&connection->send_queue);
-    uint32_t taken = (uint32_t)minimum(clamp_length(length), space);
+    uint32_t taken = (uint32_t)minimum(clamp_length(buffer->length), space);
     if (!taken) return 0;
     if (ring_reserve(&connection->send_queue, taken) < 0) return -ENOBUFS;
     uint32_t start = connection->send_queue.length;
     connection->send_queue.length += taken;
-    uint64_t copied = ring_transfer(&connection->send_queue, start, taken, copy, context, offset);
+    uint64_t copied = ring_transfer(&connection->send_queue, start, taken, buffer);
     if (copied < taken) {
         connection->send_queue.length = start + (uint32_t)copied;
         if (!copied) return -EFAULT;
@@ -706,11 +715,11 @@ int64_t tcp_send(tcp_connection_t *connection, tcp_copy_t copy, void *context, u
     return (int64_t)copied;
 }
 
-uint64_t tcp_receive_data(tcp_connection_t *connection, tcp_copy_t copy, void *context, uint64_t offset, uint64_t length, int peek) {
+uint64_t tcp_receive_data(tcp_connection_t *connection, const tcp_buffer_t *buffer, int peek) {
     tcp_ring_t *queue = &connection->receive_queue;
-    uint32_t wanted = (uint32_t)minimum(clamp_length(length), queue->length);
+    uint32_t wanted = (uint32_t)minimum(clamp_length(buffer->length), queue->length);
     if (!wanted) return 0;
-    uint64_t copied = ring_transfer(queue, 0, wanted, copy, context, offset);
+    uint64_t copied = ring_transfer(queue, 0, wanted, buffer);
     if (peek) return copied;
     uint32_t before = receive_window(connection);
     ring_consume(queue, (uint32_t)copied);
@@ -1067,8 +1076,7 @@ static void congestion_on_new_ack(tcp_connection_t *connection, uint32_t acknowl
             connection->congestion_window = connection->slow_start_threshold;
         } else {
             // RFC 6582 partial acknowledgment: resend the next hole and deflate the window.
-            send_segment(connection, connection->send_unacknowledged, TCP_FLAG_ACK, 0,
-                         minimum(mss, connection->send_queue.length));
+            send_segment(connection, &(tcp_segment_t){ connection->send_unacknowledged, TCP_FLAG_ACK, 0, minimum(mss, connection->send_queue.length) });
             connection->congestion_window = connection->congestion_window > acknowledged ? connection->congestion_window - acknowledged + mss : mss;
         }
     } else if (connection->congestion_window < connection->slow_start_threshold) {
@@ -1090,7 +1098,7 @@ static void congestion_on_duplicate_ack(tcp_connection_t *connection) {
         connection->recovery_point = connection->send_next;
         connection->in_recovery = 1;
         connection->rtt_measuring = 0;
-        send_segment(connection, connection->send_unacknowledged, TCP_FLAG_ACK, 0, minimum(mss, connection->send_queue.length));
+        send_segment(connection, &(tcp_segment_t){ connection->send_unacknowledged, TCP_FLAG_ACK, 0, minimum(mss, connection->send_queue.length) });
     } else if (connection->in_recovery) {
         connection->congestion_window += mss;
         tcp_output(connection);
@@ -1215,7 +1223,7 @@ void tcp_receive(const ipv4_receive_information_t *information, const uint8_t *b
     uint32_t header_length = (uint32_t)(header->data_offset >> 4) * 4;
     if (header_length < TCP_HEADER_LENGTH || header_length > length) { ipv4_drops.bad_transport++; return; }
     if (information->interface->hardware_type != ARPHRD_LOOPBACK &&
-        transport_checksum(information->source, information->destination, IP_PROTOCOL_TCP, bytes, length) != 0) {
+        transport_checksum(&(ipv4_flow_t){ information->source, information->destination, IP_PROTOCOL_TCP }, bytes, length) != 0) {
         ipv4_drops.bad_transport++;
         return;
     }

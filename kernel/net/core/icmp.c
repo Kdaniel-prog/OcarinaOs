@@ -14,19 +14,24 @@ static const struct { uint8_t error; uint8_t fatal; } unreachable_errors[] = {
     { EHOSTUNREACH, 0 }, { EHOSTUNREACH, 1 }, { EHOSTUNREACH, 1 }, { EHOSTUNREACH, 1 },
 };
 
-static void icmp_send(ip4_t source, ip4_t destination, uint8_t type, uint8_t code, uint16_t identifier, uint16_t sequence,
-                      const uint8_t *body, uint32_t body_length) {
-    network_packet_t *packet = network_packet_allocate(NETWORK_PACKET_HEADROOM, sizeof(icmp_header_t) + body_length);
+/* One outgoing ICMP message; the header checksum is filled in. */
+typedef struct {
+    ip4_t          source;
+    ip4_t          destination;
+    icmp_header_t  header;
+    const uint8_t *body;
+    uint32_t       body_length;
+} icmp_message_t;
+
+static void icmp_send(const icmp_message_t *message) {
+    network_packet_t *packet = network_packet_allocate(NETWORK_PACKET_HEADROOM, sizeof(icmp_header_t) + message->body_length);
     if (!packet) return;
     icmp_header_t *header = (icmp_header_t *)packet->data;
-    header->type = type;
-    header->code = code;
+    *header = message->header;
     header->checksum = 0;
-    header->identifier = identifier;
-    header->sequence = sequence;
-    memory_copy(packet->data + sizeof(icmp_header_t), body, body_length);
+    memory_copy(packet->data + sizeof(icmp_header_t), message->body, message->body_length);
     header->checksum = internet_checksum(packet->data, packet->length);
-    ipv4_send(packet, source, destination, IP_PROTOCOL_ICMP, NULL);
+    ipv4_send(packet, &(ipv4_flow_t){ message->source, message->destination, IP_PROTOCOL_ICMP }, NULL);
 }
 
 void icmp_send_error(const ipv4_receive_information_t *information, uint8_t type, uint8_t code, uint16_t next_hop_mtu) {
@@ -40,11 +45,17 @@ void icmp_send_error(const ipv4_receive_information_t *information, uint8_t type
     }
     uint32_t quoted = information->datagram_length < ICMP_ERROR_QUOTE_MAXIMUM ? information->datagram_length : ICMP_ERROR_QUOTE_MAXIMUM;
     ip4_t source = ipv4_address_is_local(information->destination) ? information->destination : IP4_ANY;
-    icmp_send(source, information->source, type, code, 0, htons(next_hop_mtu), information->header, quoted);
+    icmp_message_t message = {
+        .source = source, .destination = information->source,
+        .header = { .type = type, .code = code, .sequence = htons(next_hop_mtu) }, .body = information->header, .body_length = quoted,
+    };
+    icmp_send(&message);
 }
 
 /* An error about one of our datagrams: find the transport endpoint from the quoted header and tell it. */
-static void icmp_error_receive(uint8_t type, uint8_t code, uint16_t next_hop_mtu, const uint8_t *quote, uint32_t length) {
+static void icmp_error_receive(const icmp_header_t *header, const uint8_t *quote, uint32_t length) {
+    uint8_t type = header->type, code = header->code;
+    uint16_t next_hop_mtu = ntohs(header->sequence);   // RFC 1191 puts the next-hop MTU in the low half of the unused word
     if (length < IPV4_HEADER_LENGTH) return;
     const ipv4_header_t *inner = (const ipv4_header_t *)quote;
     uint32_t inner_header_length = (uint32_t)(inner->version_and_length & 0xF) * 4;
@@ -80,14 +91,19 @@ void icmp_receive(const ipv4_receive_information_t *information, const uint8_t *
     switch (header->type) {
     case ICMP_ECHO_REQUEST:
         // Broadcast echo requests are ignored, as with Linux icmp_echo_ignore_broadcasts=1.
-        if (!information->broadcast)
-            icmp_send(information->destination, information->source, ICMP_ECHO_REPLY, 0, header->identifier, header->sequence,
-                      body, body_length);
+        if (!information->broadcast) {
+            icmp_message_t reply = {
+                .source = information->destination, .destination = information->source,
+                .header = { .type = ICMP_ECHO_REPLY, .identifier = header->identifier, .sequence = header->sequence },
+                .body = body, .body_length = body_length,
+            };
+            icmp_send(&reply);
+        }
         break;
     case ICMP_DESTINATION_UNREACHABLE:
     case ICMP_TIME_EXCEEDED:
     case ICMP_PARAMETER_PROBLEM:
-        icmp_error_receive(header->type, header->code, ntohs(header->sequence), body, body_length);
+        icmp_error_receive(header, body, body_length);
         break;
     default:
         break;

@@ -13,6 +13,13 @@ typedef struct tcp_connection tcp_connection_t;
 
 /* Copies length bytes between a caller buffer (at offset) and kernel memory; returns the bytes copied. */
 typedef uint64_t (*tcp_copy_t)(void *context, uint64_t offset, void *kernel_memory, uint64_t length);
+/* A caller buffer: copy moves bytes between ring memory and context, starting at offset. */
+typedef struct {
+    tcp_copy_t copy;
+    void      *context;
+    uint64_t   offset;
+    uint64_t   length;
+} tcp_buffer_t;
 
 /* Per-connection settings taken from socket options. */
 typedef struct {
@@ -41,9 +48,9 @@ int  tcp_listen(tcp_connection_t *connection, int backlog);
 /* The next established connection, with a reference for the caller, or NULL. */
 tcp_connection_t *tcp_accept(tcp_connection_t *listener);
 /* Queues up to length bytes; returns the bytes taken (0 = send queue full) or a negative errno. */
-int64_t tcp_send(tcp_connection_t *connection, tcp_copy_t copy, void *context, uint64_t offset, uint64_t length);
+int64_t tcp_send(tcp_connection_t *connection, const tcp_buffer_t *buffer);
 /* Copies up to length received bytes out; returns the bytes copied (0 = none or end of stream). */
-uint64_t tcp_receive_data(tcp_connection_t *connection, tcp_copy_t copy, void *context, uint64_t offset, uint64_t length, int peek);
+uint64_t tcp_receive_data(tcp_connection_t *connection, const tcp_buffer_t *buffer, int peek);
 int  tcp_shutdown(tcp_connection_t *connection, int read, int write);
 /* The application closed the socket: FIN (or RST when unread data or SO_LINGER 0), then the connection lives on alone. */
 void tcp_close(tcp_connection_t *connection);

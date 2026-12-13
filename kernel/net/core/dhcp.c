@@ -195,7 +195,7 @@ static void apply_lease(dhcp_client_t *client, const dhcp_lease_t *lease) {
     client->lease = *lease;
     client->has_lease = 1;
     client->lease_expires = now + (uint64_t)lease->lease_time * 1000;
-    network_interface_set_address(interface, lease->address, lease->prefix_length, 0, lease->lease_time, lease->lease_time);
+    network_interface_set_address(interface, &(network_address_request_t){ lease->address, lease->prefix_length, 0, lease->lease_time, lease->lease_time });
     if (lease->mtu >= 576) network_interface_set_mtu(interface, lease->mtu);
     route_remove_by_protocol(interface, RTPROT_DHCP);
     // RFC 3442: classless static routes replace the router option.
@@ -339,11 +339,17 @@ static void dhcp_receive(udp_socket_t *socket, const network_packet_t *packet) {
     }
 }
 
-static uint32_t put_option(uint8_t *options, uint32_t offset, uint8_t code, const void *value, uint8_t length) {
-    options[offset] = code;
-    options[offset + 1] = length;
-    memory_copy(options + offset + 2, value, length);
-    return offset + 2 + length;
+/* Appends DHCP options (code, length, value) at offset. */
+typedef struct {
+    uint8_t *options;
+    uint32_t offset;
+} option_writer_t;
+
+static void put_option(option_writer_t *writer, uint8_t code, const void *value, uint8_t length) {
+    writer->options[writer->offset] = code;
+    writer->options[writer->offset + 1] = length;
+    memory_copy(writer->options + writer->offset + 2, value, length);
+    writer->offset += 2u + length;
 }
 
 static void dhcp_send(dhcp_client_t *client, uint8_t type) {
@@ -371,21 +377,24 @@ static void dhcp_send(dhcp_client_t *client, uint8_t type) {
         OPTION_LEASE_TIME, OPTION_SERVER_IDENTIFIER, OPTION_RENEWAL_TIME, OPTION_REBINDING_TIME, OPTION_CLASSLESS_ROUTES,
     };
     uint8_t maximum_size[2] = { (uint8_t)(ETHERNET_MTU >> 8), (uint8_t)(ETHERNET_MTU & 0xFF) };
-    uint32_t offset = put_option(message->options, 0, OPTION_MESSAGE_TYPE, &type, 1);
-    offset = put_option(message->options, offset, OPTION_CLIENT_IDENTIFIER, client_identifier, sizeof(client_identifier));
+    option_writer_t writer = { message->options, 0 };
+    put_option(&writer, OPTION_MESSAGE_TYPE, &type, 1);
+    put_option(&writer, OPTION_CLIENT_IDENTIFIER, client_identifier, sizeof(client_identifier));
     if (type == DHCP_REQUEST && client->state == DHCP_STATE_REQUESTING) {
-        offset = put_option(message->options, offset, OPTION_REQUESTED_ADDRESS, &client->offer.address, 4);
-        offset = put_option(message->options, offset, OPTION_SERVER_IDENTIFIER, &client->offer.server, 4);
+        put_option(&writer, OPTION_REQUESTED_ADDRESS, &client->offer.address, 4);
+        put_option(&writer, OPTION_SERVER_IDENTIFIER, &client->offer.server, 4);
     } else if (type == DHCP_REQUEST && client->state == DHCP_STATE_REBOOTING) {
-        offset = put_option(message->options, offset, OPTION_REQUESTED_ADDRESS, &client->lease.address, 4);
+        put_option(&writer, OPTION_REQUESTED_ADDRESS, &client->lease.address, 4);
     }
-    offset = put_option(message->options, offset, OPTION_PARAMETER_LIST, parameters, sizeof(parameters));
-    offset = put_option(message->options, offset, OPTION_MAXIMUM_SIZE, maximum_size, 2);
-    offset = put_option(message->options, offset, OPTION_HOST_NAME, "ocarina", 7);
-    message->options[offset] = OPTION_END;
+    put_option(&writer, OPTION_PARAMETER_LIST, parameters, sizeof(parameters));
+    put_option(&writer, OPTION_MAXIMUM_SIZE, maximum_size, 2);
+    put_option(&writer, OPTION_HOST_NAME, "ocarina", 7);
+    message->options[writer.offset] = OPTION_END;
     if (client->observer) client->observer(client, message);
     ipv4_send_options_t send_options = { .interface = interface };
-    udp_socket_send(client->socket, packet, unicast ? client->lease.server : IP4_BROADCAST, DHCP_SERVER_PORT, &send_options);
+    packet->destination_address = unicast ? client->lease.server : IP4_BROADCAST;
+    packet->destination_port = DHCP_SERVER_PORT;
+    udp_socket_send(client->socket, packet, &send_options);
 }
 
 static void retransmit_expired(network_timer_t *timer) {
@@ -551,13 +560,14 @@ static void self_test_reply(uint8_t type) {
     message->magic_cookie = htonl(DHCP_MAGIC_COOKIE);
     ip4_t server = IP4(192, 0, 2, 254), mask = IP4(255, 255, 255, 0);
     uint8_t lease[4] = { 0, 0, 0, SELF_TEST_LEASE_SECONDS }, renewal[4] = { 0, 0, 0, 2 }, rebinding[4] = { 0, 0, 0, 3 };
-    uint32_t offset = put_option(message->options, 0, OPTION_MESSAGE_TYPE, &type, 1);
-    offset = put_option(message->options, offset, OPTION_SERVER_IDENTIFIER, &server, 4);
-    offset = put_option(message->options, offset, OPTION_SUBNET_MASK, &mask, 4);
-    offset = put_option(message->options, offset, OPTION_LEASE_TIME, lease, 4);
-    offset = put_option(message->options, offset, OPTION_RENEWAL_TIME, renewal, 4);
-    offset = put_option(message->options, offset, OPTION_REBINDING_TIME, rebinding, 4);
-    message->options[offset] = OPTION_END;
+    option_writer_t writer = { message->options, 0 };
+    put_option(&writer, OPTION_MESSAGE_TYPE, &type, 1);
+    put_option(&writer, OPTION_SERVER_IDENTIFIER, &server, 4);
+    put_option(&writer, OPTION_SUBNET_MASK, &mask, 4);
+    put_option(&writer, OPTION_LEASE_TIME, lease, 4);
+    put_option(&writer, OPTION_RENEWAL_TIME, renewal, 4);
+    put_option(&writer, OPTION_REBINDING_TIME, rebinding, 4);
+    message->options[writer.offset] = OPTION_END;
     uint32_t udp_length = UDP_HEADER_LENGTH + sizeof(dhcp_message_t);
     ((uint16_t *)udp)[0] = htons(DHCP_SERVER_PORT);
     ((uint16_t *)udp)[1] = htons(DHCP_CLIENT_PORT);

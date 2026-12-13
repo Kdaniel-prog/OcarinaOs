@@ -2,7 +2,7 @@
 #include "e1000.h"
 #include "network_interface.h"
 #include "../../kernel/mm/heap.h"
-#include "../../kernel/net/core/net.h"
+#include "core/net.h"
 #include <stddef.h>
 
 #define E1000_TIPG           0x0410

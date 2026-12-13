@@ -98,8 +98,9 @@ int udp_socket_connect(udp_socket_t *socket, ip4_t address, uint16_t port) {
     return 0;
 }
 
-int udp_socket_send(udp_socket_t *socket, network_packet_t *packet, ip4_t destination, uint16_t port,
-                    const ipv4_send_options_t *options) {
+int udp_socket_send(udp_socket_t *socket, network_packet_t *packet, const ipv4_send_options_t *options) {
+    ip4_t destination = packet->destination_address;
+    uint16_t port = packet->destination_port;
     if (!port) {
         if (!socket->remote_port) { network_packet_free(packet); return -EDESTADDRREQ; }
         destination = socket->remote_address;
@@ -127,9 +128,9 @@ int udp_socket_send(udp_socket_t *socket, network_packet_t *packet, ip4_t destin
     header->destination_port = htons(port);
     header->length = htons((uint16_t)packet->length);
     header->checksum = 0;
-    uint16_t checksum = transport_checksum(source, destination, IP_PROTOCOL_UDP, packet->data, packet->length);
+    uint16_t checksum = transport_checksum(&(ipv4_flow_t){ source, destination, IP_PROTOCOL_UDP }, packet->data, packet->length);
     header->checksum = checksum ? checksum : 0xFFFF;   // RFC 768: a computed zero is sent as all ones
-    return ipv4_send(packet, source, destination, IP_PROTOCOL_UDP, &send_options);
+    return ipv4_send(packet, &(ipv4_flow_t){ source, destination, IP_PROTOCOL_UDP }, &send_options);
 }
 
 network_packet_t *udp_socket_take(udp_socket_t *socket) {
@@ -155,8 +156,12 @@ static int match_score(const udp_socket_t *socket, const ipv4_receive_informatio
     return score;
 }
 
-static void enqueue(udp_socket_t *socket, const ipv4_receive_information_t *information, uint16_t source_port,
-                    uint16_t destination_port, const uint8_t *payload, uint32_t length) {
+/* Queues one datagram (header and payload, length bytes) on the socket. */
+static void enqueue(udp_socket_t *socket, const ipv4_receive_information_t *information, const uint8_t *segment, uint32_t length) {
+    const udp_header_t *header = (const udp_header_t *)segment;
+    uint16_t source_port = ntohs(header->source_port), destination_port = ntohs(header->destination_port);
+    const uint8_t *payload = segment + UDP_HEADER_LENGTH;
+    length -= UDP_HEADER_LENGTH;
     if (!socket->kernel_receive && socket->receive_buffer_used + length + UDP_DATAGRAM_OVERHEAD > socket->receive_buffer_limit) {
         socket->drops++;   // a full receive buffer drops the datagram, as Linux does
         return;
@@ -185,13 +190,11 @@ void udp_receive(const ipv4_receive_information_t *information, const uint8_t *s
     uint32_t udp_length = ntohs(header->length);
     if (udp_length < UDP_HEADER_LENGTH || udp_length > length) { ipv4_drops.bad_transport++; return; }
     if (header->checksum && information->interface->hardware_type != ARPHRD_LOOPBACK &&
-        transport_checksum(information->source, information->destination, IP_PROTOCOL_UDP, segment, udp_length) != 0) {
+        transport_checksum(&(ipv4_flow_t){ information->source, information->destination, IP_PROTOCOL_UDP }, segment, udp_length) != 0) {
         ipv4_drops.bad_transport++;
         return;
     }
     uint16_t source_port = ntohs(header->source_port), destination_port = ntohs(header->destination_port);
-    const uint8_t *payload = segment + UDP_HEADER_LENGTH;
-    uint32_t payload_length = udp_length - UDP_HEADER_LENGTH;
     udp_socket_t *best = NULL;
     int best_score = 0, delivered = 0;
     for (udp_socket_t *socket = *bucket_of(destination_port); socket; socket = socket->next) {
@@ -199,14 +202,14 @@ void udp_receive(const ipv4_receive_information_t *information, const uint8_t *s
         int score = match_score(socket, information, source_port);
         if (!score) continue;
         if (information->broadcast) {
-            enqueue(socket, information, source_port, destination_port, payload, payload_length);
+            enqueue(socket, information, segment, udp_length);
             delivered++;
         } else if (score > best_score) {
             best = socket;
             best_score = score;
         }
     }
-    if (best) enqueue(best, information, source_port, destination_port, payload, payload_length);
+    if (best) enqueue(best, information, segment, udp_length);
     else if (!delivered && !information->broadcast) icmp_send_error(information, ICMP_DESTINATION_UNREACHABLE, ICMP_PORT_UNREACHABLE, 0);
 }
 

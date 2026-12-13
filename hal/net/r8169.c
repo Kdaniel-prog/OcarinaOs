@@ -1,6 +1,6 @@
 /* hal/net/r8169.c — Realtek RTL8111/8168 and RTL8125 (Linux r8169 register layout), interrupt driven; untested (see docs/drivers/network.md). */
 #include "network_driver.h"
-#include "../../kernel/net/core/net.h"
+#include "core/net.h"
 #include "network_interface.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
@@ -59,7 +59,7 @@
 #define R8169_DESCRIPTOR_AREA_SIZE    4096
 #define R8169_RESET_TIMEOUT_MICROSECONDS 10000
 #define R8169_MEMORY_SIZE             (R8169_DESCRIPTOR_AREA_SIZE + 2 * R8169_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE)
-#define R8169_INTERRUPTS_ENABLED      0x0073u   /* receive OK and error, no receive descriptor, link change, FIFO overflow */
+#define R8169_INTERRUPTS_ENABLED      0x007Fu   /* receive and transmit OK and error, no receive descriptor, link change, FIFO overflow */
 
 typedef struct __attribute__((packed)) {
     uint32_t options1;

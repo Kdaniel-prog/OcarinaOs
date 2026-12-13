@@ -51,7 +51,7 @@ static void loopback_initialize(void) {
     loopback->link.full_duplex = 1;
     loopback->interrupt_driven = 1;
     interfaces_registered = 1;
-    network_interface_set_address(loopback, IP4_LOOPBACK, 8, IFA_F_PERMANENT, 0, 0);
+    network_interface_set_address(loopback, &(network_address_request_t){ IP4_LOOPBACK, 8, IFA_F_PERMANENT, 0, 0 });
     loopback->ipv4.scope = RT_SCOPE_HOST;
 }
 
@@ -156,8 +156,7 @@ static void network_interface_flush_transmit(network_interface_t *interface) {
     }
 }
 
-int network_interface_flush_transmit_all(void) {
-    int waiting = 0;
+void network_interface_flush_transmit_all(void) {
     for (int position = 0; position < interfaces_registered; position++) {
         network_interface_t *interface = &interfaces[position];
         if (!interface->transmit_backlog.count) continue;
@@ -167,9 +166,7 @@ int network_interface_flush_transmit_all(void) {
             continue;
         }
         network_interface_flush_transmit(interface);
-        if (interface->transmit_backlog.count) waiting = 1;
     }
-    return waiting;
 }
 
 /* The polling flag stops re-entry when a driver's receive path ends in a send that polls again. */
@@ -239,8 +236,9 @@ static uint64_t lifetime_deadline(uint64_t now, uint32_t lifetime_seconds) {
     return lifetime_seconds ? now + (uint64_t)lifetime_seconds * 1000 : 0;
 }
 
-void network_interface_set_address(network_interface_t *interface, ip4_t address, uint8_t prefix_length, uint32_t flags,
-                                   uint32_t valid_lifetime, uint32_t preferred_lifetime) {
+void network_interface_set_address(network_interface_t *interface, const network_address_request_t *request) {
+    ip4_t address = request->address;
+    uint8_t prefix_length = request->prefix_length;
     uint64_t now = network_milliseconds();
     int same = interface->has_address && interface->ipv4.address == address && interface->ipv4.prefix_length == prefix_length;
     if (interface->has_address && !same) network_interface_clear_address(interface);
@@ -250,9 +248,9 @@ void network_interface_set_address(network_interface_t *interface, ip4_t address
     ipv4->prefix_length = prefix_length;
     ipv4->broadcast = prefix_length < 31 ? (address | ~ip4_prefix_mask(prefix_length)) : 0;
     ipv4->scope = 0;
-    ipv4->flags = flags;
-    ipv4->valid_until = lifetime_deadline(now, valid_lifetime);
-    ipv4->preferred_until = lifetime_deadline(now, preferred_lifetime);
+    ipv4->flags = request->flags;
+    ipv4->valid_until = lifetime_deadline(now, request->valid_lifetime);
+    ipv4->preferred_until = lifetime_deadline(now, request->preferred_lifetime);
     ipv4->updated = now;
     interface->has_address = 1;
     if (!same) route_add_interface_routes(interface);

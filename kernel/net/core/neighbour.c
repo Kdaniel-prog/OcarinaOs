@@ -65,8 +65,14 @@ static void neighbour_delete(neighbour_t *entry) {
     neighbour_count--;
 }
 
+static ip4_t interface_address(const network_interface_t *interface) {
+    return interface->has_address ? interface->ipv4.address : IP4_ANY;
+}
+
+/* Linux arp_send: requests carry an all-zero target hardware address, replies go to the asking host. */
 static void arp_send(network_interface_t *interface, uint16_t operation, const uint8_t destination_mac[MAC_ADDRESS_LENGTH],
-                     ip4_t sender_ip, const uint8_t target_mac[MAC_ADDRESS_LENGTH], ip4_t target_ip) {
+                     ip4_t target_ip) {
+    const uint8_t *target_mac = operation == ARP_OPERATION_REPLY ? destination_mac : unknown_mac;
     network_packet_t *packet = network_packet_allocate(0, ETHERNET_HEADER_LENGTH + sizeof(arp_packet_t));
     if (!packet) return;
     ethernet_header_t *ethernet = (ethernet_header_t *)packet->data;
@@ -80,14 +86,10 @@ static void arp_send(network_interface_t *interface, uint16_t operation, const u
     arp->protocol_length = sizeof(ip4_t);
     arp->operation = htons(operation);
     memory_copy(arp->sender_mac, interface->mac_address, MAC_ADDRESS_LENGTH);
-    arp->sender_ip = sender_ip;
+    arp->sender_ip = interface_address(interface);
     memory_copy(arp->target_mac, target_mac, MAC_ADDRESS_LENGTH);
     arp->target_ip = target_ip;
     network_interface_transmit(interface, packet);
-}
-
-static ip4_t interface_address(const network_interface_t *interface) {
-    return interface->has_address ? interface->ipv4.address : IP4_ANY;
 }
 
 static void send_with_mac(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH], network_packet_t *packet) {
@@ -100,7 +102,7 @@ static void send_with_mac(network_interface_t *interface, const uint8_t mac_addr
 
 static void neighbour_probe(neighbour_t *entry, network_interface_t *interface) {
     const uint8_t *destination = entry->state == NEIGHBOUR_INCOMPLETE ? broadcast_mac : entry->mac_address;
-    arp_send(interface, ARP_OPERATION_REQUEST, destination, interface_address(interface), unknown_mac, entry->address);
+    arp_send(interface, ARP_OPERATION_REQUEST, destination, entry->address);
     entry->probes++;
     network_timer_arm_in(&entry->timer, NEIGHBOUR_RETRANSMIT_TIME);
 }
@@ -195,12 +197,12 @@ void neighbour_arp_receive(network_interface_t *interface, const uint8_t *frame,
                           operation == ARP_OPERATION_REPLY || unchanged ? NEIGHBOUR_REACHABLE : NEIGHBOUR_STALE);
     }
     if (operation == ARP_OPERATION_REQUEST && for_us)
-        arp_send(interface, ARP_OPERATION_REPLY, arp->sender_mac, interface->ipv4.address, arp->sender_mac, arp->sender_ip);
+        arp_send(interface, ARP_OPERATION_REPLY, arp->sender_mac, arp->sender_ip);
 }
 
 void neighbour_announce(network_interface_t *interface) {
     if (interface->hardware_type == ARPHRD_ETHER && interface->has_address && network_interface_is_running(interface))
-        arp_send(interface, ARP_OPERATION_REQUEST, broadcast_mac, interface->ipv4.address, unknown_mac, interface->ipv4.address);
+        arp_send(interface, ARP_OPERATION_REQUEST, broadcast_mac, interface->ipv4.address);
 }
 
 void neighbour_flush_interface(network_interface_t *interface) {

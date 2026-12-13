@@ -236,7 +236,9 @@ static int64_t datagram_send(open_file_t *file, socket_message_t *message, int f
         result = raw_socket_send(socket->raw, packet, destination, &options);
     } else {
         apply_udp_options(socket);
-        result = udp_socket_send(socket->udp, packet, destination, port, &options);
+        packet->destination_address = destination;
+        packet->destination_port = port;
+        result = udp_socket_send(socket->udp, packet, &options);
     }
     return result < 0 ? result : (int64_t)length;
 }

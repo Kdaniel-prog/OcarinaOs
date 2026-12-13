@@ -407,7 +407,13 @@ int __dev_queue_xmit(struct sk_buff *skb, struct net_device *subordinate)
     }
     if (operations->ndo_select_queue)
         skb_set_queue_mapping(skb, operations->ndo_select_queue(dev, skb, NULL));
-    return operations->ndo_start_xmit(skb, dev);
+    netdev_tx_t result = operations->ndo_start_xmit(skb, dev);
+    if (result == NETDEV_TX_BUSY) {
+        // A device without a qdisc that asks to requeue loses the frame, as in Linux __dev_queue_xmit.
+        kfree_skb(skb);
+        return -ENETDOWN;
+    }
+    return result;
 }
 
 /* Received frames go to the OcarinaOs network stack with their Ethernet header, which eth_type_trans() pulled. */
@@ -438,7 +444,8 @@ int linux_compatibility_network_transmit(void *netdev, const void *frame, unsign
     skb_set_network_header(skb, ETH_HLEN);
     skb->protocol = eth_hdr(skb)->h_proto;
     skb->dev = dev;
-    return dev_queue_xmit(skb) == NETDEV_TX_OK ? 0 : -EIO;
+    dev_queue_xmit(skb);   // the skb is consumed either way; drops are the device's to count
+    return 0;
 }
 
 int linux_compatibility_network_link_up(void *netdev)

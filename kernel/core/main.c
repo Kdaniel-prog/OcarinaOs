@@ -43,7 +43,7 @@
 #include "../../kernel/boot/boot_flow.h"
 #include "kernel_services.h"
 #include "../../kernel/wayland/wayland.h"
-#include "../../kernel/net/core/net.h"
+#include "core/net.h"
 #include "net/network_driver.h"
 #include "storage/ata.h"
 #include "storage/ahci.h"

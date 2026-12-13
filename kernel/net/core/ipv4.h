@@ -41,7 +41,7 @@ typedef struct {
 
 void ipv4_receive(network_interface_t *interface, const uint8_t *datagram, uint32_t length);
 /* Takes a payload packet with NETWORK_PACKET_HEADROOM; source 0 = the route's preferred source. 0 or a negative errno. */
-int  ipv4_send(network_packet_t *packet, ip4_t source, ip4_t destination, uint8_t protocol, const ipv4_send_options_t *options);
+int  ipv4_send(network_packet_t *packet, const ipv4_flow_t *flow, const ipv4_send_options_t *options);
 /* The source address and path MTU (mtu may be NULL) a datagram to destination would use; 0 or a negative errno. */
 int  ipv4_route_source(ip4_t destination, network_interface_t *interface, ip4_t *source, uint32_t *mtu);
 int  ipv4_address_is_local(ip4_t address);

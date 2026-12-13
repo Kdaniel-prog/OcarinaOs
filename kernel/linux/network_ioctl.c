@@ -67,12 +67,67 @@ static int64_t interface_configuration(uint64_t argument) {
     return put_user(used, argument + offsetof(struct interface_configuration, length));
 }
 
+/* SIOCSIF*: root only, as Linux requires CAP_NET_ADMIN. */
+static int64_t interface_request_set(network_interface_t *interface, uint64_t request_number, const struct interface_request *request) {
+    if (linux_current_process()->uid != 0) return -EPERM;
+    switch (request_number) {
+    case SIOCSIFFLAGS:
+        return network_interface_set_up(interface, (request->flags & IFF_UP) != 0) < 0 ? -EINVAL : 0;
+    case SIOCSIFMTU:
+        return network_interface_set_mtu(interface, (uint32_t)request->integer) < 0 ? -EINVAL : 0;
+    case SIOCSIFADDR: {
+        ip4_t address = request->address.sin_addr;
+        if (request->address.sin_family != AF_INET) return -EINVAL;
+        if (!address) { network_interface_clear_address(interface); return 0; }
+        // Linux resets the netmask to the address class when the address changes.
+        network_interface_set_address(interface, &(network_address_request_t){ address, classful_prefix(address), 0x80, 0, 0 });
+        return 0;
+    }
+    default: {   // SIOCSIFNETMASK
+        if (!interface->has_address) return -EADDRNOTAVAIL;
+        uint32_t mask = ntohl(request->address.sin_addr), prefix = 0;
+        while (prefix < 32 && (mask & (0x80000000u >> prefix))) prefix++;
+        if (prefix < 32 && (mask << prefix)) return -EINVAL;
+        network_interface_set_address(interface,
+            &(network_address_request_t){ interface->ipv4.address, (uint8_t)prefix, interface->ipv4.flags, 0, 0 });
+        return 0;
+    }
+    }
+}
+
+/* SIOCGIF*: fills in the request for the caller. */
+static int64_t interface_request_get(network_interface_t *interface, uint64_t request_number, struct interface_request *request) {
+    switch (request_number) {
+    case SIOCGIFNAME:    memory_copy(request->name, interface->name, NETWORK_INTERFACE_NAME_LENGTH); return 0;
+    case SIOCGIFINDEX:   request->integer = interface->index; return 0;
+    case SIOCGIFFLAGS:   request->flags = (int16_t)network_interface_flags(interface); return 0;
+    case SIOCGIFMTU:     request->integer = (int32_t)interface->mtu; return 0;
+    case SIOCGIFMETRIC:  request->integer = 0; return 0;
+    case SIOCGIFTXQLEN:  request->integer = TRANSMIT_QUEUE_LENGTH; return 0;
+    case SIOCGIFHWADDR:
+        memory_set(&request->hardware_address, 0, sizeof(request->hardware_address));
+        request->hardware_address.family = interface->hardware_type;
+        if (interface->hardware_type == ARPHRD_ETHER) memory_copy(request->hardware_address.data, interface->mac_address, MAC_ADDRESS_LENGTH);
+        return 0;
+    default:             // SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFBRDADDR
+        if (!interface->has_address) return -EADDRNOTAVAIL;
+        write_address(request, request_number == SIOCGIFADDR ? interface->ipv4.address
+                               : request_number == SIOCGIFNETMASK ? ip4_prefix_mask(interface->ipv4.prefix_length)
+                               : interface->ipv4.broadcast);
+        return 0;
+    }
+}
+
 int64_t network_interface_ioctl(uint64_t request_number, uint64_t argument) {
+    int setting;
     switch (request_number) {
     case SIOCGIFCONF: return interface_configuration(argument);
-    case SIOCGIFNAME: case SIOCGIFFLAGS: case SIOCSIFFLAGS: case SIOCGIFADDR: case SIOCSIFADDR: case SIOCGIFBRDADDR:
-    case SIOCGIFNETMASK: case SIOCSIFNETMASK: case SIOCGIFMETRIC: case SIOCGIFMTU: case SIOCSIFMTU: case SIOCGIFHWADDR:
-    case SIOCGIFINDEX: case SIOCGIFTXQLEN:
+    case SIOCGIFNAME: case SIOCGIFFLAGS: case SIOCGIFADDR: case SIOCGIFBRDADDR: case SIOCGIFNETMASK: case SIOCGIFMETRIC:
+    case SIOCGIFMTU: case SIOCGIFHWADDR: case SIOCGIFINDEX: case SIOCGIFTXQLEN:
+        setting = 0;
+        break;
+    case SIOCSIFFLAGS: case SIOCSIFADDR: case SIOCSIFNETMASK: case SIOCSIFMTU:
+        setting = 1;
         break;
     default:
         return -ENOTTY;
@@ -83,48 +138,7 @@ int64_t network_interface_ioctl(uint64_t request_number, uint64_t argument) {
     network_interface_t *interface = request_number == SIOCGIFNAME ? network_interface_find(request.integer)
                                                                    : network_interface_find_by_name(request.name);
     if (!interface) return -ENODEV;
-    int setting = request_number == SIOCSIFFLAGS || request_number == SIOCSIFADDR || request_number == SIOCSIFNETMASK ||
-                  request_number == SIOCSIFMTU;
-    if (setting && linux_current_process()->uid != 0) return -EPERM;
-    switch (request_number) {
-    case SIOCGIFNAME:    memory_copy(request.name, interface->name, NETWORK_INTERFACE_NAME_LENGTH); break;
-    case SIOCGIFINDEX:   request.integer = interface->index; break;
-    case SIOCGIFFLAGS:   request.flags = (int16_t)network_interface_flags(interface); break;
-    case SIOCGIFMTU:     request.integer = (int32_t)interface->mtu; break;
-    case SIOCGIFMETRIC:  request.integer = 0; break;
-    case SIOCGIFTXQLEN:  request.integer = TRANSMIT_QUEUE_LENGTH; break;
-    case SIOCGIFHWADDR:
-        memory_set(&request.hardware_address, 0, sizeof(request.hardware_address));
-        request.hardware_address.family = interface->hardware_type;
-        if (interface->hardware_type == ARPHRD_ETHER) memory_copy(request.hardware_address.data, interface->mac_address, MAC_ADDRESS_LENGTH);
-        break;
-    case SIOCGIFADDR:
-    case SIOCGIFNETMASK:
-    case SIOCGIFBRDADDR:
-        if (!interface->has_address) return -EADDRNOTAVAIL;
-        write_address(&request, request_number == SIOCGIFADDR ? interface->ipv4.address
-                                : request_number == SIOCGIFNETMASK ? ip4_prefix_mask(interface->ipv4.prefix_length)
-                                : interface->ipv4.broadcast);
-        break;
-    case SIOCSIFFLAGS:
-        if (network_interface_set_up(interface, (request.flags & IFF_UP) != 0) < 0) return -EINVAL;
-        return 0;
-    case SIOCSIFMTU:
-        return network_interface_set_mtu(interface, (uint32_t)request.integer) < 0 ? -EINVAL : 0;
-    case SIOCSIFADDR:
-        if (request.address.sin_family != AF_INET) return -EINVAL;
-        if (!request.address.sin_addr) { network_interface_clear_address(interface); return 0; }
-        // Linux resets the netmask to the address class when the address changes.
-        network_interface_set_address(interface, request.address.sin_addr, classful_prefix(request.address.sin_addr), 0x80, 0, 0);
-        return 0;
-    case SIOCSIFNETMASK: {
-        if (!interface->has_address) return -EADDRNOTAVAIL;
-        uint32_t mask = ntohl(request.address.sin_addr), prefix = 0;
-        while (prefix < 32 && (mask & (0x80000000u >> prefix))) prefix++;
-        if (prefix < 32 && (mask << prefix)) return -EINVAL;
-        network_interface_set_address(interface, interface->ipv4.address, (uint8_t)prefix, interface->ipv4.flags, 0, 0);
-        return 0;
-    }
-    }
-    return copy_to_user(argument, &request, sizeof(request));
+    if (setting) return interface_request_set(interface, request_number, &request);
+    int64_t result = interface_request_get(interface, request_number, &request);
+    return result < 0 ? result : copy_to_user(argument, &request, sizeof(request));
 }

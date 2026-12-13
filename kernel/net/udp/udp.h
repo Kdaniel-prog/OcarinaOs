@@ -38,9 +38,8 @@ void          udp_socket_destroy(udp_socket_t *socket);
 int           udp_socket_bind(udp_socket_t *socket, ip4_t address, uint16_t port);
 /* address 0 and port 0 disconnect; 0 or a negative errno. */
 int           udp_socket_connect(udp_socket_t *socket, ip4_t address, uint16_t port);
-/* Takes the payload packet; destination 0 = the connected peer. 0 or a negative errno. */
-int           udp_socket_send(udp_socket_t *socket, network_packet_t *packet, ip4_t destination, uint16_t port,
-                              const ipv4_send_options_t *options);
+/* Takes the payload packet, sent to its destination_address and destination_port (port 0 = the connected peer). 0 or a negative errno. */
+int           udp_socket_send(udp_socket_t *socket, network_packet_t *packet, const ipv4_send_options_t *options);
 /* The next datagram, or NULL; the caller frees it (or peeks without taking). */
 network_packet_t *udp_socket_take(udp_socket_t *socket);
 
