@@ -1,13 +1,19 @@
-/* Gaming kernel ABI test (glibc -static, run inside OcarinaOs by make test step 6): descriptor limits; see docs/testing.md. */
+/* Gaming kernel ABI test (glibc -static, run inside OcarinaOs by make test step 6): descriptor limits, futex_waitv; see docs/testing.md. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MANY_DESCRIPTORS       100000
@@ -16,6 +22,13 @@
 #define LINUX_NR_OPEN          1048576
 #define SMALL_SOFT_LIMIT       64
 #define DETAIL_LENGTH          128
+#define WAITV_THREADS          64
+#define WAITV_WORDS            8
+#define WAITV_WOKEN_WORD       5
+#define TIMEOUT_SECONDS        5
+#define SHORT_TIMEOUT_NANOSECONDS 20000000L
+#define SETTLE_NANOSECONDS     100000000L
+#define NANOSECONDS_PER_SECOND 1000000000L
 
 static char detail[DETAIL_LENGTH];
 
@@ -90,7 +103,85 @@ static void test_descriptor_limits(void) {
     report("FD-LIMIT", descriptor_limits_hold() && descriptors_grow());
 }
 
+/* ── futex_waitv: 64 threads each wait on 8 words, one word wakes them all ── */
+
+static uint32_t waitv_words[WAITV_WORDS];
+static int waitv_ready;
+
+static struct timespec absolute_time(clockid_t clock, long nanoseconds) {
+    struct timespec now;
+    clock_gettime(clock, &now);
+    now.tv_nsec += nanoseconds % NANOSECONDS_PER_SECOND;
+    now.tv_sec += nanoseconds / NANOSECONDS_PER_SECOND + now.tv_nsec / NANOSECONDS_PER_SECOND;
+    now.tv_nsec %= NANOSECONDS_PER_SECOND;
+    return now;
+}
+
+static long futex_waitv_call(struct futex_waitv *waiters, unsigned count, const struct timespec *timeout, clockid_t clock) {
+    return syscall(SYS_futex_waitv, waiters, count, 0, timeout, clock);
+}
+
+static void waitv_vector(struct futex_waitv *waiters, uint32_t *words, unsigned count) {
+    for (unsigned index = 0; index < count; index++)
+        waiters[index] = (struct futex_waitv){ .val = 0, .uaddr = (uintptr_t)&words[index], .flags = FUTEX_32 | FUTEX_PRIVATE_FLAG };
+}
+
+/* Returns the woken index, or the index of the changed word when the wake came before the wait (EAGAIN). */
+static void *waitv_thread(void *argument) {
+    (void)argument;
+    struct futex_waitv waiters[WAITV_WORDS];
+    waitv_vector(waiters, waitv_words, WAITV_WORDS);
+    struct timespec timeout = absolute_time(CLOCK_MONOTONIC, TIMEOUT_SECONDS * NANOSECONDS_PER_SECOND);
+    __atomic_add_fetch(&waitv_ready, 1, __ATOMIC_SEQ_CST);
+    long result = futex_waitv_call(waiters, WAITV_WORDS, &timeout, CLOCK_MONOTONIC);
+    if (result < 0 && errno == EAGAIN) result = __atomic_load_n(&waitv_words[WAITV_WOKEN_WORD], __ATOMIC_SEQ_CST) ? WAITV_WOKEN_WORD : -1;
+    return (void *)result;
+}
+
+static int waitv_errors_match(void) {
+    uint32_t words[2] = { 0, 1 };
+    struct futex_waitv waiters[FUTEX_WAITV_MAX + 1];
+    waitv_vector(waiters, words, 2);
+    struct timespec expired = absolute_time(CLOCK_MONOTONIC, SHORT_TIMEOUT_NANOSECONDS);
+    if (futex_waitv_call(waiters, 2, &expired, CLOCK_MONOTONIC) != -1 || errno != EAGAIN) return failed("a changed word is not EAGAIN");
+    words[1] = 0;
+    if (futex_waitv_call(waiters, 2, &expired, CLOCK_MONOTONIC) != -1 || errno != ETIMEDOUT) return failed("no ETIMEDOUT (monotonic)");
+    struct timespec wall = absolute_time(CLOCK_REALTIME, SHORT_TIMEOUT_NANOSECONDS);
+    if (futex_waitv_call(waiters, 2, &wall, CLOCK_REALTIME) != -1 || errno != ETIMEDOUT) return failed("no ETIMEDOUT (realtime)");
+    if (futex_waitv_call(waiters, 2, &wall, CLOCK_BOOTTIME) != -1 || errno != EINVAL) return failed("CLOCK_BOOTTIME accepted");
+    if (futex_waitv_call(waiters, 0, &wall, CLOCK_MONOTONIC) != -1 || errno != EINVAL) return failed("zero waiters accepted");
+    if (futex_waitv_call(waiters, FUTEX_WAITV_MAX + 1, &wall, CLOCK_MONOTONIC) != -1 || errno != EINVAL) return failed("129 waiters accepted");
+    waiters[1].flags = FUTEX_PRIVATE_FLAG;
+    if (futex_waitv_call(waiters, 2, &wall, CLOCK_MONOTONIC) != -1 || errno != EINVAL) return failed("an 8-bit futex accepted");
+    waiters[1].flags = FUTEX_32;
+    waiters[1].uaddr += 1;
+    if (futex_waitv_call(waiters, 2, &wall, CLOCK_MONOTONIC) != -1 || errno != EINVAL) return failed("a misaligned word accepted");
+    return 1;
+}
+
+static int waitv_wakes_threads(void) {
+    pthread_t threads[WAITV_THREADS];
+    for (int index = 0; index < WAITV_THREADS; index++)
+        if (pthread_create(&threads[index], NULL, waitv_thread, NULL) != 0) return failed("pthread_create");
+    while (__atomic_load_n(&waitv_ready, __ATOMIC_SEQ_CST) < WAITV_THREADS) sched_yield();
+    nanosleep(&(struct timespec){ 0, SETTLE_NANOSECONDS }, NULL);
+    __atomic_store_n(&waitv_words[WAITV_WOKEN_WORD], 1, __ATOMIC_SEQ_CST);
+    long woken = syscall(SYS_futex, &waitv_words[WAITV_WOKEN_WORD], FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    int passed = woken > 0 || failed("FUTEX_WAKE woke no futex_waitv waiter");
+    for (int index = 0; index < WAITV_THREADS; index++) {
+        void *result;
+        pthread_join(threads[index], &result);
+        if (passed && (long)result != WAITV_WOKEN_WORD) passed = failed("a thread did not return the woken index");
+    }
+    return passed;
+}
+
+static void test_futex_waitv(void) {
+    report("FUTEX-WAITV", waitv_errors_match() && waitv_wakes_threads());
+}
+
 int main(void) {
     test_descriptor_limits();
+    test_futex_waitv();
     return 0;
 }

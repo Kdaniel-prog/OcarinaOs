@@ -83,9 +83,10 @@ typedef struct futex_key {
     uint64_t    address;
 } futex_key_t;
 
-/* A thread blocked in futex(FUTEX_WAIT); lives in its linux_thread_t, linked into one hash bucket (futex.c). */
+/* A thread blocked on one futex word, linked into one hash bucket (futex.c): embedded for FUTEX_WAIT, an array for futex_waitv. */
 typedef struct futex_waiter {
     futex_key_t          key;
+    uint64_t             user_address;        /* futex_waitv: the word to re-read before queueing */
     uint32_t             bitset;
     volatile int         woken;
     thread_t            *thread;
@@ -150,7 +151,7 @@ void             signal_reset_on_exec(linux_process_t *process);
 signal_handlers_t *signal_handlers_copy(const signal_handlers_t *source);
 void             signal_handlers_release(signal_handlers_t *handlers);
 void             linux_return_to_user(trap_frame_t *frame);
-/* The same after a syscall: -ERESTARTSYS restarts it or becomes EINTR (the syscall number in frame->vector is the marker). */
+/* The same after a syscall: -ERESTARTSYS restarts it or becomes EINTR, -ERESTARTNOINTR always restarts (frame->vector holds the syscall number). */
 void             linux_return_from_syscall(trap_frame_t *frame);
 void             linux_signal_initialize(void);   /* installs the exception hook */
 
@@ -169,6 +170,8 @@ int64_t          linux_realtime_seconds(void);
 int              linux_timespec_valid(const struct timespec *time);
 uint64_t         linux_timespec_to_ticks(const struct timespec *duration);
 uint64_t         linux_deadline_from_timespec(const struct timespec *time, int clock, int absolute);
+/* The same deadline in monotonic nanoseconds, for linux_sleep_until (never 0, so it always means a deadline). */
+uint64_t         linux_deadline_nanoseconds(const struct timespec *time, int clock, int absolute);
 
 /* Syscall registration, one function per topic file */
 void linux_register_file_syscalls(syscall_fn_t *table);

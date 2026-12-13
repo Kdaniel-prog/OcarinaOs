@@ -66,6 +66,7 @@
 #define EINPROGRESS    115
 #define EOWNERDEAD     130
 #define ERESTARTSYS    512   /* kernel internal: restart if the handler has SA_RESTART */
+#define ERESTARTNOINTR 513   /* kernel internal: always restart after the handler */
 
 /* ── open / fcntl (asm-generic/fcntl.h) ── */
 #define O_ACCMODE      0x00000003
@@ -340,14 +341,28 @@ struct clone_args {
 #define FUTEX_REQUEUE       3
 #define FUTEX_CMP_REQUEUE   4
 #define FUTEX_WAKE_OP       5
+#define FUTEX_LOCK_PI       6
+#define FUTEX_UNLOCK_PI     7
+#define FUTEX_TRYLOCK_PI    8
 #define FUTEX_WAIT_BITSET   9
 #define FUTEX_WAKE_BITSET  10
+#define FUTEX_WAIT_REQUEUE_PI 11
+#define FUTEX_CMP_REQUEUE_PI  12
+#define FUTEX_LOCK_PI2      13
 #define FUTEX_CLOCK_REALTIME 256
 #define FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFU
 #define FUTEX_WAITERS       0x80000000U
 #define FUTEX_OWNER_DIED    0x40000000U
 #define FUTEX_TID_MASK      0x3FFFFFFFU
 #define ROBUST_LIST_LIMIT   2048
+#define FUTEX2_SIZE_U32     0x02
+#define FUTEX2_SIZE_MASK    0x03
+#define FUTEX2_NUMA         0x04
+#define FUTEX2_MPOL         0x08
+#define FUTEX2_PRIVATE      128
+#define FUTEX2_VALID_MASK   (FUTEX2_SIZE_MASK | FUTEX2_NUMA | FUTEX2_MPOL | FUTEX2_PRIVATE)
+#define FUTEX_WAITV_MAX     128
+struct futex_waitv { uint64_t value; uint64_t address; uint32_t flags; uint32_t reserved; };
 struct rlimit { uint64_t rlim_cur; uint64_t rlim_max; };
 #define RLIM_INFINITY (~0ULL)
 #define RLIMIT_STACK  3

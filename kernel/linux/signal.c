@@ -331,6 +331,10 @@ static void report_fatal_signal(linux_process_t *process, int signal) {
     serial_puts("\n");
 }
 
+#define RESTART_NONE            0
+#define RESTART_WITH_SA_RESTART 1   /* -ERESTARTSYS */
+#define RESTART_ALWAYS          2   /* -ERESTARTNOINTR: restarted even without SA_RESTART */
+
 static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int from_syscall) {
     linux_process_t *process = thread->process;
     for (;;) {
@@ -347,9 +351,9 @@ static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int fro
             linux_group_exit(WAIT_STATUS_SIGNALED(signal) | (default_dumps_core(signal) ? WAIT_STATUS_CORE : 0));
         }
         if (from_syscall) {
-            if (action->sa_flags & SA_RESTART) restart_syscall(frame);
+            if ((action->sa_flags & SA_RESTART) || from_syscall == RESTART_ALWAYS) restart_syscall(frame);
             else frame->rax = (uint64_t)-EINTR;
-            from_syscall = 0;
+            from_syscall = RESTART_NONE;
         }
         uint64_t frame_mask = thread->restore_saved_mask ? thread->saved_blocked_signals : thread->blocked_signals;
         thread->restore_saved_mask = 0;
@@ -378,16 +382,19 @@ static void return_to_user(trap_frame_t *frame, int from_syscall) {
     for (;;) {
         deliver_signals(thread, frame, from_syscall);
         if (user_register_state_valid(frame)) return;
-        from_syscall = 0;
+        from_syscall = RESTART_NONE;
         signal_information_t information = { .code = SI_KERNEL };
         signal_force(thread, SIGSEGV, &information);
     }
 }
 
-void linux_return_to_user(trap_frame_t *frame) { return_to_user(frame, 0); }
+void linux_return_to_user(trap_frame_t *frame) { return_to_user(frame, RESTART_NONE); }
 
 void linux_return_from_syscall(trap_frame_t *frame) {
-    return_to_user(frame, frame->vector != SYSCALL_NUMBER_NONE && frame->rax == (uint64_t)-ERESTARTSYS);
+    int restart = RESTART_NONE;
+    if (frame->vector != SYSCALL_NUMBER_NONE && frame->rax == (uint64_t)-ERESTARTSYS) restart = RESTART_WITH_SA_RESTART;
+    if (frame->vector != SYSCALL_NUMBER_NONE && frame->rax == (uint64_t)-ERESTARTNOINTR) restart = RESTART_ALWAYS;
+    return_to_user(frame, restart);
 }
 
 /* ── CPU exceptions → signals ────────────────────────────────────────── */

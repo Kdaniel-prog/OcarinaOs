@@ -106,6 +106,7 @@ abi_checks=(
     "OCARINA-ABI-EPOLL-OK|Linux ABI: epoll loops, edge-triggered wake-ups, epoll set outliving its creator"
     "OCARINA-ABI-PATHS-OK|Linux ABI: dot names, symlinks and .., rename rules, removed open directory"
     "OCARINA-ABI-FD-LIMIT-OK|Linux ABI: RLIMIT_NOFILE, 100,000 eventfds in a growing descriptor table"
+    "OCARINA-ABI-FUTEX-WAITV-OK|Linux ABI: futex_waitv errors, 64 threads waiting on 8 words each"
     "OCARINA-NET-DHCP-OK|network: DHCP writes resolv.conf (name server, search domain) and the default route"
     "OCARINA-NET-IOCTL-OK|network: SIOCGIF* ioctls, if_nametoindex"
     "OCARINA-NET-ICMP-OK|network: raw-socket ping to 127.0.0.1 and the gateway"

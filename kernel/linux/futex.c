@@ -1,6 +1,7 @@
 #include "task.h"
 #include "cpu/spinlock.h"
 #include "../../kernel/sched/sched.h"
+#include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
 /* Waiters hang in hashed buckets keyed like Linux futex_hash; private words by (address space, address). See docs/linux-abi.md. */
@@ -310,6 +311,91 @@ static int64_t sys_futex(uint64_t address, uint64_t operation, uint64_t value,
     }
 }
 
+/* ── futex_waitv (Linux 5.16): one thread waits on up to 128 words; see docs/linux-abi.md ("futex_waitv"). ── */
+
+/* Linux futex_parse_waitv: only 32-bit words; NUMA and MPOL hints are accepted (one node). */
+static int waitv_parse(futex_waiter_t *waiters, uint32_t *expected, uint64_t user_vector, uint32_t count) {
+    for (uint32_t index = 0; index < count; index++) {
+        struct futex_waitv entry;
+        if (copy_from_user(&entry, user_vector + index * sizeof(entry), sizeof(entry)) < 0) return -EFAULT;
+        if ((entry.flags & ~FUTEX2_VALID_MASK) || entry.reserved) return -EINVAL;
+        if ((entry.flags & FUTEX2_SIZE_MASK) != FUTEX2_SIZE_U32 || (entry.value >> 32)) return -EINVAL;
+        int result = address_check(entry.address);
+        if (result < 0) return result;
+        futex_key_t key = futex_key(entry.address);
+        if (!key.address) return -EFAULT;
+        waiters[index] = (futex_waiter_t){ .key = key, .bitset = FUTEX_BITSET_MATCH_ANY, .thread = sched_current(),
+                                           .user_address = entry.address };
+        expected[index] = (uint32_t)entry.value;
+    }
+    return 0;
+}
+
+/* Index of a woken waiter after every waiter has left its bucket, or -1 (Linux futex_unqueue_multiple). */
+static int waitv_unqueue(futex_waiter_t *waiters, uint32_t count) {
+    int woken = -1;
+    for (uint32_t index = 0; index < count; index++) {
+        waiter_unqueue(&waiters[index]);
+        if (waiters[index].woken) woken = (int)index;
+    }
+    return woken;
+}
+
+#define WAITV_ALL_QUEUED INT32_MIN
+
+/* Linux futex_wait_multiple_setup: queue each word whose value still matches; a mismatch undoes the queueing. */
+static int waitv_queue(futex_waiter_t *waiters, const uint32_t *expected, uint32_t count) {
+    for (uint32_t index = 0; index < count; index++) {
+        uint32_t current;
+        int fault = get_user(current, waiters[index].user_address);
+        if (!fault && current == expected[index]) {
+            futex_bucket_t *bucket = bucket_of(waiters[index].key);
+            spinlock_acquire(&bucket->lock);
+            bucket_append(bucket, &waiters[index]);
+            spinlock_release(&bucket->lock);
+            continue;
+        }
+        int woken = waitv_unqueue(waiters, index);
+        if (woken >= 0) return woken;
+        return fault ? -EFAULT : -EAGAIN;
+    }
+    return WAITV_ALL_QUEUED;
+}
+
+static int waitv_any_woken(const futex_waiter_t *waiters, uint32_t count) {
+    for (uint32_t index = 0; index < count; index++) if (waiters[index].woken) return 1;
+    return 0;
+}
+
+static int64_t waitv_sleep(futex_waiter_t *waiters, const uint32_t *expected, uint32_t count, uint64_t deadline) {
+    int woken = waitv_queue(waiters, expected, count);
+    if (woken != WAITV_ALL_QUEUED) return woken;
+    int result = WAIT_WOKEN;
+    while (result == WAIT_WOKEN && !waitv_any_woken(waiters, count)) result = linux_sleep_until(deadline);
+    woken = waitv_unqueue(waiters, count);
+    if (woken >= 0) return woken;
+    return result == WAIT_TIMED_OUT ? -ETIMEDOUT : -ERESTARTSYS;
+}
+
+static int64_t sys_futex_waitv(uint64_t vector, uint64_t count, uint64_t flags, uint64_t timeout_address, int64_t clock) {
+    if (flags || !count || count > FUTEX_WAITV_MAX || !vector) return -EINVAL;
+    uint64_t deadline = 0;
+    if (timeout_address) {
+        if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC) return -EINVAL;
+        struct timespec timeout;
+        if (copy_from_user(&timeout, timeout_address, sizeof(timeout)) < 0) return -EFAULT;
+        if (!linux_timespec_valid(&timeout)) return -EINVAL;
+        deadline = linux_deadline_nanoseconds(&timeout, (int)clock, 1);
+    }
+    futex_waiter_t *waiters = kmalloc(count * (sizeof(futex_waiter_t) + sizeof(uint32_t)));
+    if (!waiters) return -ENOMEM;
+    uint32_t *expected = (uint32_t *)(waiters + count);
+    int64_t result = waitv_parse(waiters, expected, vector, (uint32_t)count);
+    if (result == 0) result = waitv_sleep(waiters, expected, (uint32_t)count, deadline);
+    kfree(waiters);
+    return result;
+}
+
 /* Linux handle_futex_death: a lock word still owned by the dying thread gets OWNER_DIED and wakes one waiter. */
 static int robust_futex_release(uint64_t address, int32_t tid, int priority_inheritance, int pending) {
     uint32_t value;
@@ -378,4 +464,5 @@ void linux_register_futex_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 202, sys_futex);
     SYSCALL(table, 273, sys_set_robust_list);
     SYSCALL(table, 274, sys_get_robust_list);
+    SYSCALL(table, 449, sys_futex_waitv);
 }
