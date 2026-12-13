@@ -72,6 +72,7 @@ typedef struct vnode_ops {
     void    (*close)(struct vnode *vnode, struct open_file *file);
     /* Last reference dropped (once per drop to zero): evict the in-memory node, free it on disk when unlinked. */
     void    (*release)(struct vnode *vnode);
+    /* buffer is always kernel memory; the syscall layer copies user memory outside every filesystem lock. */
     int64_t (*read) (struct vnode *vn, void *buffer, uint64_t offset, uint64_t length);
     int64_t (*write)(struct vnode *vn, const void *buffer, uint64_t offset, uint64_t length);
     /* *out gets a new reference. */

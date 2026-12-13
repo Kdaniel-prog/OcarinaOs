@@ -1,6 +1,7 @@
 #include "procfs.h"
 #include "version.h"
 #include "ramfs.h"
+#include "lib/memory.h"
 #include "serial.h"
 #include "mm/memory_report.h"
 
@@ -60,7 +61,7 @@ static int64_t generated_read(text_generator_t generate, void *buffer, uint64_t 
     uint64_t total = generate(text, sizeof(text));
     if (offset >= total) return 0;
     if (length > total - offset) length = total - offset;
-    for (uint64_t index = 0; index < length; index++) ((char *)buffer)[index] = text[offset + index];
+    memory_copy(buffer, text + offset, length);
     return (int64_t)length;
 }
 

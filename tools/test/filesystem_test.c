@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -26,6 +27,9 @@
 #define SPARSE_CHUNK_BYTES    4096
 #define EXT4_1K_MAXIMUM_BYTES (4294967295ULL * 1024)  /* Linux ext4_max_size for 1 KiB blocks with huge_file */
 #define SECTOR_4KN_TEXT       "OCARINA-4KN-OK\n"
+#define MAPPED_FILE_BYTES     (64 * 1024)
+#define UNICODE_NAME          "Caf\xc3\xa9.txt"
+#define UNICODE_TEXT          "caf\xc3\xa9\n"
 
 static void report(const char *name, int passed, const char *detail) {
     if (passed) printf("OCARINA-%s-OK\n", name);
@@ -252,6 +256,40 @@ static void test_ntfs(void) {
     free(expected);
 }
 
+/* read() into a not-yet-faulted mapping of another file on the same exFAT volume: the fault re-enters the filesystem. */
+static void test_exfat_read_into_mapping(void) {
+    static const char *const mapped_path = "/mnt/nvme0n1p2/mapped.bin";
+    unsigned char *expected = malloc(MAPPED_FILE_BYTES);
+    int passed = expected != NULL && read_file("/mnt/nvme0n1p2/Saved Games/SLOT-1.sav", expected, MAPPED_FILE_BYTES) == MAPPED_FILE_BYTES;
+    int descriptor = open(mapped_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    passed &= descriptor >= 0 && ftruncate(descriptor, MAPPED_FILE_BYTES) == 0;
+    unsigned char *mapping = passed ? mmap(NULL, MAPPED_FILE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE, descriptor, 0) : MAP_FAILED;
+    passed &= mapping != MAP_FAILED;
+    int source = open("/mnt/nvme0n1p2/Saved Games/SLOT-1.sav", O_RDONLY);
+    passed &= source >= 0 && mapping != MAP_FAILED && read(source, mapping, MAPPED_FILE_BYTES) == MAPPED_FILE_BYTES &&
+              memcmp(mapping, expected, MAPPED_FILE_BYTES) == 0;
+    if (source >= 0) close(source);
+    if (mapping != MAP_FAILED) munmap(mapping, MAPPED_FILE_BYTES);
+    if (descriptor >= 0) close(descriptor);
+    passed &= unlink(mapped_path) == 0;
+    free(expected);
+    report("EXFAT-MMAP-READ", passed, "read() into a mapping of a file on the same exFAT volume");
+}
+
+/* A UTF-8 name is stored as UTF-16 long-name entries: found again by name, listed once, and refused a second time. */
+static void test_fat_unicode_name(void) {
+    int passed = write_file("/mnt/vda1/" UNICODE_NAME, UNICODE_TEXT, sizeof(UNICODE_TEXT) - 1) &&
+                 file_equals("/mnt/vda1/" UNICODE_NAME, UNICODE_TEXT, sizeof(UNICODE_TEXT) - 1);
+    int duplicate = open("/mnt/vda1/" UNICODE_NAME, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    passed &= duplicate < 0 && errno == EEXIST;
+    if (duplicate >= 0) close(duplicate);
+    int listed = 0;
+    DIR *directory = opendir("/mnt/vda1");
+    for (struct dirent *entry; directory && (entry = readdir(directory));) if (strcmp(entry->d_name, UNICODE_NAME) == 0) listed++;
+    if (directory) closedir(directory);
+    report("FAT-UNICODE-NAME", passed && listed == 1, "a non-ASCII long name did not round-trip");
+}
+
 static void test_fat_rename(void) {
     int passed = write_file("/mnt/vda1/save.tmp", "version 2\n", 10) && write_file("/mnt/vda1/save.dat", "version 1\n", 10) &&
                  rename("/mnt/vda1/save.tmp", "/mnt/vda1/save.dat") == 0 && file_equals("/mnt/vda1/save.dat", "version 2\n", 10) &&
@@ -319,8 +357,10 @@ int main(int argument_count, char **arguments) {
     test_ext4_file_size();
     test_4kn();
     test_exfat();
+    test_exfat_read_into_mapping();
     test_ntfs();
     test_fat_rename();
+    test_fat_unicode_name();
     test_corrupted_volumes();
     sync();
     /* Only fsync protects this file: make test kills QEMU right after DONE and finds it on the host. */

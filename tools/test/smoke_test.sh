@@ -152,10 +152,12 @@ filesystem_checks=(
     "OCARINA-EXT4-WRITE-OK|ext4: write, append, truncate, mkdir, rename, unlink, htree directory"
     "OCARINA-EXT4-ERRORS-READ-ONLY-OK|ext4: a volume with the error flag is read-only"
     "OCARINA-EXFAT-WRITE-OK|exFAT: write, case-insensitive rename, unlink"
+    "OCARINA-EXFAT-MMAP-READ-OK|exFAT: read() into a not-yet-faulted mapping on the same volume completes"
     "OCARINA-NTFS-READ-OK|NTFS: resident file"
     "OCARINA-NTFS-DIRECTORY-OK|NTFS: index listing, read-only"
     "OCARINA-NTFS-LARGE-FILE-OK|NTFS: non-resident file"
     "OCARINA-FAT-RENAME-UNLINK-OK|FAT: rename over an existing file, unlink while open"
+    "OCARINA-FAT-UNICODE-NAME-OK|FAT: a UTF-8 long name (Café.txt) round-trips as UTF-16"
     "[FAT] vdb1: FAT too small for the cluster count, rejected|FAT: a FAT too small for the volume is rejected"
     "[ext2] vdb3: using the backup superblock, mounted read-only|ext4: bad primary superblock, backup used read-only"
     "OCARINA-CORRUPTED-VOLUMES-OK|corrupted FAT and ext4 volumes: EIO and read-only, no hang"
@@ -247,6 +249,11 @@ check_filesystem_images() {  # check_filesystem_images <directory>
         report PASS "fsynced FAT file survives a QEMU kill"
     else
         report FAIL "fsynced FAT file survives a QEMU kill"
+    fi
+    if [ "$(LC_ALL=C.UTF-8 MTOOLS_SKIP_CHECK=1 "$(tool mtools)" -c mtype -i "$partition" "::Café.txt" 2>/dev/null)" = "café" ]; then
+        report PASS "host mtools reads the guest's UTF-16 long name Café.txt"
+    else
+        report FAIL "host mtools reads the guest's UTF-16 long name Café.txt"
     fi
     rm -f "$partition"
     unset LD_LIBRARY_PATH

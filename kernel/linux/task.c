@@ -11,17 +11,6 @@ static linux_process_t *process_table;   /* doubly linked: O(1) unlink when a pr
 
 /* ── Small helpers shared by the Linux personality ───────────────────── */
 
-void memory_copy(void *destination, const void *source, uint64_t length) {
-    uint8_t *to = destination;
-    const uint8_t *from = source;
-    for (uint64_t index = 0; index < length; index++) to[index] = from[index];
-}
-
-void memory_set(void *destination, uint8_t value, uint64_t length) {
-    uint8_t *to = destination;
-    for (uint64_t index = 0; index < length; index++) to[index] = value;
-}
-
 uint64_t string_length(const char *text) {
     uint64_t length = 0;
     while (text[length]) length++;

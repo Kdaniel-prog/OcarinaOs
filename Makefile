@@ -93,6 +93,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/lib/blake2s.c \
             kernel/lib/random.c \
             kernel/lib/memory.c \
+            kernel/lib/unicode.c \
             kernel/mm/dma.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \

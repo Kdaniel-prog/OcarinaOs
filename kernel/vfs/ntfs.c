@@ -1,5 +1,8 @@
 #include "ntfs.h"
+#include "lib/byte_order.h"
+#include "lib/memory.h"
 #include "lib/sleep_lock.h"
+#include "lib/unicode.h"
 #include "platform/serial.h"
 #include "mm/heap.h"
 #include "page_cache.h"
@@ -133,14 +136,6 @@
 #define NAME_UNITS_MAXIMUM             255
 
 #define UPCASE_ENTRIES                 65536
-#define UNICODE_REPLACEMENT            0xFFFD
-#define SURROGATE_HIGH_FIRST           0xD800
-#define SURROGATE_LOW_FIRST            0xDC00
-#define SURROGATE_LAST                 0xDFFF
-#define SURROGATE_BASE                 0x10000
-#define SURROGATE_BITS                 10
-#define SURROGATE_MASK                 0x3FF
-#define UNICODE_MAXIMUM                0x10FFFF
 #define VNODE_CACHE_BUCKETS            64
 #define DIRECTORY_PERMISSIONS          0555
 #define FILE_PERMISSIONS               0444
@@ -198,25 +193,6 @@ static const uint16_t index_name[] = { '$', 'I', '3', '0' };
 
 static vnode_ops_t ntfs_ops;
 
-static uint16_t read16(const uint8_t *data, uint32_t offset) { return (uint16_t)(data[offset] | data[offset + 1] << 8); }
-static uint32_t read32(const uint8_t *data, uint32_t offset) { return read16(data, offset) | (uint32_t)read16(data, offset + 2) << 16; }
-static uint64_t read64(const uint8_t *data, uint32_t offset) { return read32(data, offset) | (uint64_t)read32(data, offset + 4) << 32; }
-
-static void copy_bytes(void *destination, const void *source, uint64_t length) {
-    uint8_t *to = destination;
-    const uint8_t *from = source;
-    for (uint64_t index = 0; index < length; index++) to[index] = from[index];
-}
-
-static void zero_bytes(void *destination, uint64_t length) {
-    uint8_t *to = destination;
-    for (uint64_t index = 0; index < length; index++) to[index] = 0;
-}
-
-static int bytes_equal(const uint8_t *data, const char *text, uint32_t length) {
-    for (uint32_t index = 0; index < length; index++) if (data[index] != (uint8_t)text[index]) return 0;
-    return 1;
-}
 
 static int is_power_of_two(uint64_t value) { return value && !(value & (value - 1)); }
 
@@ -229,16 +205,16 @@ static uint32_t log2_of(uint64_t value) {
 /* ── Multi-sector records (update sequence fixups) ───────────────────── */
 
 static int fixup_apply(uint8_t *record, uint32_t size, const char *magic) {
-    if (!bytes_equal(record, magic, 4)) return VFS_ERROR_IO;
-    uint32_t update_offset = read16(record, MULTI_SECTOR_UPDATE_OFFSET);
-    uint32_t update_count = read16(record, MULTI_SECTOR_UPDATE_COUNT);
+    if (!memory_equal(record, magic, 4)) return VFS_ERROR_IO;
+    uint32_t update_offset = little_endian_read16(record, MULTI_SECTOR_UPDATE_OFFSET);
+    uint32_t update_count = little_endian_read16(record, MULTI_SECTOR_UPDATE_COUNT);
     if (update_count != size / FIXUP_STRIDE + 1 || update_offset < MULTI_SECTOR_HEADER_MINIMUM || update_offset % 2 ||
         update_offset + update_count * 2 > size)
         return VFS_ERROR_IO;
-    uint16_t sequence = read16(record, update_offset);
+    uint16_t sequence = little_endian_read16(record, update_offset);
     for (uint32_t stride = 1; stride < update_count; stride++) {
         uint32_t position = stride * FIXUP_STRIDE - 2;
-        if (read16(record, position) != sequence) return VFS_ERROR_IO;
+        if (little_endian_read16(record, position) != sequence) return VFS_ERROR_IO;
         record[position] = record[update_offset + stride * 2];
         record[position + 1] = record[update_offset + stride * 2 + 1];
     }
@@ -259,7 +235,7 @@ static int stream_append_run(ntfs_stream_t *stream, uint64_t lcn, uint64_t lengt
         if (capacity > STREAM_RUNS_MAXIMUM) return VFS_ERROR_IO;
         ntfs_run_t *runs = kmalloc(capacity * sizeof(ntfs_run_t));
         if (!runs) return VFS_ERROR_NO_MEMORY;
-        copy_bytes(runs, stream->runs, stream->run_count * sizeof(ntfs_run_t));
+        memory_copy(runs, stream->runs, stream->run_count * sizeof(ntfs_run_t));
         kfree(stream->runs);
         stream->runs = runs;
         stream->run_capacity = capacity;
@@ -279,7 +255,7 @@ static uint64_t run_field(const uint8_t *field, uint32_t size, int is_signed) {
 
 static int stream_decode_runlist(ntfs_filesystem_t *filesystem, ntfs_stream_t *stream, const uint8_t *attribute,
                                  uint32_t attribute_length) {
-    uint32_t position = read16(attribute, ATTRIBUTE_RUNLIST_OFFSET);
+    uint32_t position = little_endian_read16(attribute, ATTRIBUTE_RUNLIST_OFFSET);
     uint64_t lcn = 0;
     while (position < attribute_length && attribute[position]) {
         uint32_t length_size = attribute[position] & RUN_HEADER_LENGTH_MASK;
@@ -302,24 +278,24 @@ static int stream_decode_runlist(ntfs_filesystem_t *filesystem, ntfs_stream_t *s
 }
 
 static int stream_add_attribute(ntfs_filesystem_t *filesystem, ntfs_stream_t *stream, const uint8_t *attribute) {
-    uint32_t attribute_length = read32(attribute, ATTRIBUTE_LENGTH);
+    uint32_t attribute_length = little_endian_read32(attribute, ATTRIBUTE_LENGTH);
     if (!attribute[ATTRIBUTE_NON_RESIDENT]) {
         if (stream->found) return VFS_ERROR_IO;
-        uint32_t value_length = read32(attribute, ATTRIBUTE_VALUE_LENGTH);
+        uint32_t value_length = little_endian_read32(attribute, ATTRIBUTE_VALUE_LENGTH);
         stream->resident_data = kmalloc(value_length ? value_length : 1);
         if (!stream->resident_data) return VFS_ERROR_NO_MEMORY;
-        copy_bytes(stream->resident_data, attribute + read16(attribute, ATTRIBUTE_VALUE_OFFSET), value_length);
+        memory_copy(stream->resident_data, attribute + little_endian_read16(attribute, ATTRIBUTE_VALUE_OFFSET), value_length);
         stream->found = stream->resident = 1;
         stream->data_size = stream->initialized_size = value_length;
-        stream->flags = read16(attribute, ATTRIBUTE_FLAGS);
+        stream->flags = little_endian_read16(attribute, ATTRIBUTE_FLAGS);
         return 0;
     }
-    if (stream->resident || read64(attribute, ATTRIBUTE_LOWEST_VCN) != stream->mapped_clusters) return VFS_ERROR_IO;
+    if (stream->resident || little_endian_read64(attribute, ATTRIBUTE_LOWEST_VCN) != stream->mapped_clusters) return VFS_ERROR_IO;
     if (!stream->found) {
         stream->found = 1;
-        stream->data_size = read64(attribute, ATTRIBUTE_DATA_SIZE);
-        stream->initialized_size = read64(attribute, ATTRIBUTE_INITIALIZED_SIZE);
-        stream->flags = read16(attribute, ATTRIBUTE_FLAGS);
+        stream->data_size = little_endian_read64(attribute, ATTRIBUTE_DATA_SIZE);
+        stream->initialized_size = little_endian_read64(attribute, ATTRIBUTE_INITIALIZED_SIZE);
+        stream->flags = little_endian_read16(attribute, ATTRIBUTE_FLAGS);
         if (stream->initialized_size > stream->data_size) stream->initialized_size = stream->data_size;
     }
     return stream_decode_runlist(filesystem, stream, attribute, attribute_length);
@@ -341,7 +317,7 @@ static const ntfs_run_t *stream_find_run(const ntfs_stream_t *stream, uint64_t v
 static int stream_read_bytes(ntfs_filesystem_t *filesystem, const ntfs_stream_t *stream, uint64_t offset, uint64_t length,
                              void *destination) {
     if (offset > stream->data_size || length > stream->data_size - offset) return VFS_ERROR_IO;
-    if (stream->resident) { copy_bytes(destination, stream->resident_data + offset, length); return 0; }
+    if (stream->resident) { memory_copy(destination, stream->resident_data + offset, length); return 0; }
     block_device_t *device = filesystem->device;
     uint32_t sector_size = device->sector_size;
     uint8_t *sector = NULL;
@@ -349,14 +325,14 @@ static int stream_read_bytes(ntfs_filesystem_t *filesystem, const ntfs_stream_t 
     int result = 0;
     while (length) {
         uint64_t chunk = length;
-        if (offset >= stream->initialized_size) { zero_bytes(output, chunk); break; }
+        if (offset >= stream->initialized_size) { memory_zero(output, chunk); break; }
         if (chunk > stream->initialized_size - offset) chunk = stream->initialized_size - offset;
         const ntfs_run_t *run = stream_find_run(stream, offset >> filesystem->cluster_shift);
         if (!run) { result = VFS_ERROR_IO; break; }
         uint64_t run_end = (run->vcn + run->length) << filesystem->cluster_shift;
         if (chunk > run_end - offset) chunk = run_end - offset;
         if (run->sparse) {
-            zero_bytes(output, chunk);
+            memory_zero(output, chunk);
         } else {
             uint64_t byte_address = (run->lcn << filesystem->cluster_shift) + (offset - (run->vcn << filesystem->cluster_shift));
             uint64_t in_sector = byte_address % sector_size;
@@ -369,7 +345,7 @@ static int stream_read_bytes(ntfs_filesystem_t *filesystem, const ntfs_stream_t 
                 if (!sector && !(sector = kmalloc(sector_size))) { result = VFS_ERROR_NO_MEMORY; break; }
                 if (block_read(device, byte_address / sector_size, 1, sector) < 0) { result = VFS_ERROR_IO; break; }
                 if (chunk > sector_size - in_sector) chunk = sector_size - in_sector;
-                copy_bytes(output, sector + in_sector, chunk);
+                memory_copy(output, sector + in_sector, chunk);
             }
         }
         output += chunk;
@@ -387,9 +363,9 @@ static int record_read(ntfs_filesystem_t *filesystem, uint64_t record_number, ui
     if (record_number >= filesystem->mft.data_size / size) return VFS_ERROR_IO;
     if (stream_read_bytes(filesystem, &filesystem->mft, record_number * size, size, record) < 0) return VFS_ERROR_IO;
     if (fixup_apply(record, size, RECORD_MAGIC) < 0) return VFS_ERROR_IO;
-    uint32_t first_attribute = read16(record, RECORD_FIRST_ATTRIBUTE);
-    uint32_t bytes_in_use = read32(record, RECORD_BYTES_IN_USE);
-    if (!(read16(record, RECORD_FLAGS) & RECORD_FLAG_IN_USE) || bytes_in_use > size ||
+    uint32_t first_attribute = little_endian_read16(record, RECORD_FIRST_ATTRIBUTE);
+    uint32_t bytes_in_use = little_endian_read32(record, RECORD_BYTES_IN_USE);
+    if (!(little_endian_read16(record, RECORD_FLAGS) & RECORD_FLAG_IN_USE) || bytes_in_use > size ||
         first_attribute < RECORD_HEADER_MINIMUM || first_attribute >= bytes_in_use || first_attribute % ATTRIBUTE_ALIGNMENT)
         return VFS_ERROR_IO;
     return 0;
@@ -397,16 +373,16 @@ static int record_read(ntfs_filesystem_t *filesystem, uint64_t record_number, ui
 
 /* Returns the next well-formed attribute at *offset and advances it; NULL at the end marker or on corruption. */
 static const uint8_t *attribute_next(const uint8_t *record, uint32_t *offset) {
-    uint32_t bytes_in_use = read32(record, RECORD_BYTES_IN_USE);
+    uint32_t bytes_in_use = little_endian_read32(record, RECORD_BYTES_IN_USE);
     uint32_t position = *offset;
-    if (position + ATTRIBUTE_LENGTH + 4 > bytes_in_use || read32(record, position + ATTRIBUTE_TYPE) == ATTRIBUTE_END) return NULL;
+    if (position + ATTRIBUTE_LENGTH + 4 > bytes_in_use || little_endian_read32(record, position + ATTRIBUTE_TYPE) == ATTRIBUTE_END) return NULL;
     const uint8_t *attribute = record + position;
-    uint32_t length = read32(attribute, ATTRIBUTE_LENGTH);
+    uint32_t length = little_endian_read32(attribute, ATTRIBUTE_LENGTH);
     if (length < ATTRIBUTE_RESIDENT_HEADER || length % ATTRIBUTE_ALIGNMENT || length > bytes_in_use - position) return NULL;
-    if (read16(attribute, ATTRIBUTE_NAME_OFFSET) + attribute[ATTRIBUTE_NAME_LENGTH] * 2u > length) return NULL;
+    if (little_endian_read16(attribute, ATTRIBUTE_NAME_OFFSET) + attribute[ATTRIBUTE_NAME_LENGTH] * 2u > length) return NULL;
     if (attribute[ATTRIBUTE_NON_RESIDENT]) {
-        if (length < ATTRIBUTE_NON_RESIDENT_HEADER || read16(attribute, ATTRIBUTE_RUNLIST_OFFSET) >= length) return NULL;
-    } else if ((uint64_t)read16(attribute, ATTRIBUTE_VALUE_OFFSET) + read32(attribute, ATTRIBUTE_VALUE_LENGTH) > length) {
+        if (length < ATTRIBUTE_NON_RESIDENT_HEADER || little_endian_read16(attribute, ATTRIBUTE_RUNLIST_OFFSET) >= length) return NULL;
+    } else if ((uint64_t)little_endian_read16(attribute, ATTRIBUTE_VALUE_OFFSET) + little_endian_read32(attribute, ATTRIBUTE_VALUE_LENGTH) > length) {
         return NULL;
     }
     *offset = position + length;
@@ -415,17 +391,17 @@ static const uint8_t *attribute_next(const uint8_t *record, uint32_t *offset) {
 
 static int names_identical(const uint8_t *units, uint32_t count, const uint16_t *name, uint32_t name_length) {
     if (count != name_length) return 0;
-    for (uint32_t index = 0; index < count; index++) if (read16(units, index * 2) != name[index]) return 0;
+    for (uint32_t index = 0; index < count; index++) if (little_endian_read16(units, index * 2) != name[index]) return 0;
     return 1;
 }
 
 static int attribute_matches(const uint8_t *attribute, uint32_t type, const uint16_t *name, uint32_t name_length) {
-    return read32(attribute, ATTRIBUTE_TYPE) == type &&
-           names_identical(attribute + read16(attribute, ATTRIBUTE_NAME_OFFSET), attribute[ATTRIBUTE_NAME_LENGTH], name, name_length);
+    return little_endian_read32(attribute, ATTRIBUTE_TYPE) == type &&
+           names_identical(attribute + little_endian_read16(attribute, ATTRIBUTE_NAME_OFFSET), attribute[ATTRIBUTE_NAME_LENGTH], name, name_length);
 }
 
 static const uint8_t *record_find_attribute(const uint8_t *record, uint32_t type, const uint16_t *name, uint32_t name_length) {
-    uint32_t offset = read16(record, RECORD_FIRST_ATTRIBUTE);
+    uint32_t offset = little_endian_read16(record, RECORD_FIRST_ATTRIBUTE);
     for (const uint8_t *attribute; (attribute = attribute_next(record, &offset));)
         if (attribute_matches(attribute, type, name, name_length)) return attribute;
     return NULL;
@@ -456,26 +432,26 @@ static int stream_load_from_list(ntfs_filesystem_t *filesystem, uint64_t base_nu
     uint32_t extents = 0;
     for (uint32_t position = 0; position + LIST_ENTRY_MINIMUM <= list_length && result == 0;) {
         const uint8_t *entry = list + position;
-        uint32_t entry_length = read16(entry, LIST_ENTRY_LENGTH);
+        uint32_t entry_length = little_endian_read16(entry, LIST_ENTRY_LENGTH);
         if (entry_length < LIST_ENTRY_MINIMUM || entry_length % ATTRIBUTE_ALIGNMENT || entry_length > list_length - position ||
             entry[LIST_ENTRY_NAME_OFFSET] + entry[LIST_ENTRY_NAME_LENGTH] * 2u > entry_length) { result = VFS_ERROR_IO; break; }
         position += entry_length;
-        if (read32(entry, LIST_ENTRY_TYPE) != type ||
+        if (little_endian_read32(entry, LIST_ENTRY_TYPE) != type ||
             !names_identical(entry + entry[LIST_ENTRY_NAME_OFFSET], entry[LIST_ENTRY_NAME_LENGTH], name, name_length))
             continue;
         if (++extents > STREAM_EXTENTS_MAXIMUM) { result = VFS_ERROR_IO; break; }
-        uint64_t record_number = read64(entry, LIST_ENTRY_REFERENCE) & REFERENCE_RECORD_MASK;
+        uint64_t record_number = little_endian_read64(entry, LIST_ENTRY_REFERENCE) & REFERENCE_RECORD_MASK;
         const uint8_t *record = base_record;
         if (record_number != base_number) {
             if (record_read(filesystem, record_number, extension) < 0 ||
-                (read64(extension, RECORD_BASE_REFERENCE) & REFERENCE_RECORD_MASK) != base_number) { result = VFS_ERROR_IO; break; }
+                (little_endian_read64(extension, RECORD_BASE_REFERENCE) & REFERENCE_RECORD_MASK) != base_number) { result = VFS_ERROR_IO; break; }
             record = extension;
         }
         const uint8_t *attribute = NULL;
-        uint32_t offset = read16(record, RECORD_FIRST_ATTRIBUTE);
+        uint32_t offset = little_endian_read16(record, RECORD_FIRST_ATTRIBUTE);
         for (const uint8_t *candidate; (candidate = attribute_next(record, &offset));)
             if (attribute_matches(candidate, type, name, name_length) &&
-                read16(candidate, ATTRIBUTE_INSTANCE) == read16(entry, LIST_ENTRY_INSTANCE)) { attribute = candidate; break; }
+                little_endian_read16(candidate, ATTRIBUTE_INSTANCE) == little_endian_read16(entry, LIST_ENTRY_INSTANCE)) { attribute = candidate; break; }
         result = attribute ? stream_add_attribute(filesystem, stream, attribute) : VFS_ERROR_IO;
     }
     kfree(extension);
@@ -497,7 +473,7 @@ static int stream_load(ntfs_filesystem_t *filesystem, uint64_t record_number, ui
                       : VFS_ERROR_IO;
         kfree(list);
     } else if (result == 0) {
-        uint32_t offset = read16(record, RECORD_FIRST_ATTRIBUTE);
+        uint32_t offset = little_endian_read16(record, RECORD_FIRST_ATTRIBUTE);
         for (const uint8_t *attribute; result == 0 && (attribute = attribute_next(record, &offset));)
             if (attribute_matches(attribute, type, name, name_length)) result = stream_add_attribute(filesystem, stream, attribute);
     }
@@ -521,68 +497,17 @@ static int names_compare(const ntfs_filesystem_t *filesystem, const uint16_t *na
                          const uint8_t *units, uint32_t count) {
     uint32_t shorter = name_length < count ? name_length : count;
     for (uint32_t index = 0; index < shorter; index++) {
-        uint16_t left = upcase(filesystem, name[index]), right = upcase(filesystem, read16(units, index * 2));
+        uint16_t left = upcase(filesystem, name[index]), right = upcase(filesystem, little_endian_read16(units, index * 2));
         if (left != right) return left < right ? -1 : 1;
     }
     return (int)name_length - (int)count;
 }
 
-/* Returns the UTF-16 unit count, or -1 for invalid UTF-8 or a name over 255 units. */
-static int utf8_to_utf16(const char *text, uint16_t *units) {
-    const uint8_t *bytes = (const uint8_t *)text;
-    int count = 0;
-    while (*bytes) {
-        uint32_t code_point, extra;
-        if (*bytes < 0x80) { code_point = *bytes; extra = 0; }
-        else if ((*bytes & 0xE0) == 0xC0) { code_point = *bytes & 0x1F; extra = 1; }
-        else if ((*bytes & 0xF0) == 0xE0) { code_point = *bytes & 0x0F; extra = 2; }
-        else if ((*bytes & 0xF8) == 0xF0) { code_point = *bytes & 0x07; extra = 3; }
-        else return -1;
-        bytes++;
-        for (uint32_t index = 0; index < extra; index++, bytes++) {
-            if ((*bytes & 0xC0) != 0x80) return -1;
-            code_point = code_point << 6 | (*bytes & 0x3F);
-        }
-        if (code_point > UNICODE_MAXIMUM || (code_point >= SURROGATE_HIGH_FIRST && code_point <= SURROGATE_LAST)) return -1;
-        if (code_point >= SURROGATE_BASE) {
-            if (count + 2 > NAME_UNITS_MAXIMUM) return -1;
-            code_point -= SURROGATE_BASE;
-            units[count++] = (uint16_t)(SURROGATE_HIGH_FIRST + (code_point >> SURROGATE_BITS));
-            units[count++] = (uint16_t)(SURROGATE_LOW_FIRST + (code_point & SURROGATE_MASK));
-        } else {
-            if (count + 1 > NAME_UNITS_MAXIMUM) return -1;
-            units[count++] = (uint16_t)code_point;
-        }
-    }
-    return count;
-}
-
-/* Writes a NUL-terminated UTF-8 name; returns 0, or -1 when it would exceed VFS_NAME_MAX bytes. */
-static int utf16_to_utf8(const uint8_t *units, uint32_t count, char *text) {
-    uint32_t length = 0;
-    for (uint32_t index = 0; index < count; index++) {
-        uint32_t code_point = read16(units, index * 2);
-        if (code_point >= SURROGATE_HIGH_FIRST && code_point < SURROGATE_LOW_FIRST && index + 1 < count &&
-            read16(units, (index + 1) * 2) >= SURROGATE_LOW_FIRST && read16(units, (index + 1) * 2) <= SURROGATE_LAST) {
-            code_point = SURROGATE_BASE + ((code_point - SURROGATE_HIGH_FIRST) << SURROGATE_BITS) +
-                         (read16(units, (index + 1) * 2) - SURROGATE_LOW_FIRST);
-            index++;
-        } else if (code_point >= SURROGATE_HIGH_FIRST && code_point <= SURROGATE_LAST) {
-            code_point = UNICODE_REPLACEMENT;
-        }
-        uint32_t size = code_point < 0x80 ? 1 : code_point < 0x800 ? 2 : code_point < SURROGATE_BASE ? 3 : 4;
-        if (length + size > VFS_NAME_MAX) return -1;
-        if (size == 1) { text[length++] = (char)code_point; continue; }
-        static const uint8_t lead_bits[] = { 0, 0, 0xC0, 0xE0, 0xF0 };
-        for (uint32_t byte = size - 1; byte > 0; byte--) {
-            text[length + byte] = (char)(0x80 | (code_point & 0x3F));
-            code_point >>= 6;
-        }
-        text[length] = (char)(lead_bits[size] | code_point);
-        length += size;
-    }
-    text[length] = '\0';
-    return 0;
+/* Writes the NUL-terminated UTF-8 form of count little-endian UTF-16 units; returns -1 when it exceeds VFS_NAME_MAX bytes. */
+static int name_to_utf8(const uint8_t *raw_units, uint32_t count, char *text) {
+    uint16_t units[NAME_UNITS_MAXIMUM];
+    for (uint32_t index = 0; index < count; index++) units[index] = little_endian_read16(raw_units, index * sizeof(uint16_t));
+    return unicode_utf16_to_utf8(units, count, text, VFS_NAME_MAX + 1) < 0 ? -1 : 0;
 }
 
 /* ── Directory indexes ($INDEX_ROOT + $INDEX_ALLOCATION B+ tree) ─────── */
@@ -598,8 +523,8 @@ static int directory_open(ntfs_filesystem_t *filesystem, uint64_t record_number,
     int result = stream_load(filesystem, record_number, TYPE_INDEX_ROOT, index_name, INDEX_NAME_LENGTH, &root);
     if (result < 0) return result == VFS_ERROR_NOT_FOUND ? VFS_ERROR_IO : result;
     if (!root.resident || root.data_size < INDEX_ROOT_HEADER + INDEX_HEADER_SIZE ||
-        read32(root.resident_data, INDEX_ROOT_INDEXED_TYPE) != TYPE_FILE_NAME ||
-        read32(root.resident_data, INDEX_ROOT_COLLATION) != COLLATION_FILE_NAME) {
+        little_endian_read32(root.resident_data, INDEX_ROOT_INDEXED_TYPE) != TYPE_FILE_NAME ||
+        little_endian_read32(root.resident_data, INDEX_ROOT_COLLATION) != COLLATION_FILE_NAME) {
         stream_free(&root);
         return VFS_ERROR_IO;
     }
@@ -607,7 +532,7 @@ static int directory_open(ntfs_filesystem_t *filesystem, uint64_t record_number,
     directory->root_length = (uint32_t)root.data_size;
     root.resident_data = NULL;
     stream_free(&root);
-    directory->block_size = read32(directory->root_value, INDEX_ROOT_BLOCK_SIZE);
+    directory->block_size = little_endian_read32(directory->root_value, INDEX_ROOT_BLOCK_SIZE);
     if (!is_power_of_two(directory->block_size) || directory->block_size < RECORD_SIZE_MINIMUM ||
         directory->block_size > RECORD_SIZE_MAXIMUM) {
         directory_close(directory);
@@ -625,17 +550,17 @@ static int directory_read_block(ntfs_filesystem_t *filesystem, const ntfs_direct
     uint64_t offset = vcn << directory->vcn_shift;
     if (offset + directory->block_size > directory->allocation.data_size) return VFS_ERROR_IO;
     if (stream_read_bytes(filesystem, &directory->allocation, offset, directory->block_size, block) < 0 ||
-        fixup_apply(block, directory->block_size, INDEX_BLOCK_MAGIC) < 0 || read64(block, INDEX_BLOCK_VCN) != vcn)
+        fixup_apply(block, directory->block_size, INDEX_BLOCK_MAGIC) < 0 || little_endian_read64(block, INDEX_BLOCK_VCN) != vcn)
         return VFS_ERROR_IO;
     return 0;
 }
 
 /* Validates the index header at header (available bytes follow it); returns the entries' start and end offsets. */
 static int index_header_bounds(const uint8_t *header, uint32_t available, uint32_t *first_entry, uint32_t *end) {
-    *first_entry = read32(header, INDEX_HEADER_ENTRIES_OFFSET);
-    *end = read32(header, INDEX_HEADER_INDEX_LENGTH);
+    *first_entry = little_endian_read32(header, INDEX_HEADER_ENTRIES_OFFSET);
+    *end = little_endian_read32(header, INDEX_HEADER_INDEX_LENGTH);
     if (*first_entry < INDEX_HEADER_SIZE || *first_entry % ATTRIBUTE_ALIGNMENT || *end > available || *first_entry >= *end ||
-        *end > read32(header, INDEX_HEADER_ALLOCATED_SIZE))
+        *end > little_endian_read32(header, INDEX_HEADER_ALLOCATED_SIZE))
         return VFS_ERROR_IO;
     return 0;
 }
@@ -644,9 +569,9 @@ static int index_header_bounds(const uint8_t *header, uint32_t available, uint32
 static uint32_t index_entry_check(const uint8_t *header, uint32_t offset, uint32_t end) {
     if (offset + INDEX_ENTRY_KEY > end) return 0;
     const uint8_t *entry = header + offset;
-    uint32_t length = read16(entry, INDEX_ENTRY_LENGTH);
-    uint32_t flags = read16(entry, INDEX_ENTRY_FLAGS);
-    uint32_t key_length = read16(entry, INDEX_ENTRY_KEY_LENGTH);
+    uint32_t length = little_endian_read16(entry, INDEX_ENTRY_LENGTH);
+    uint32_t flags = little_endian_read16(entry, INDEX_ENTRY_FLAGS);
+    uint32_t key_length = little_endian_read16(entry, INDEX_ENTRY_KEY_LENGTH);
     uint32_t subnode_bytes = (flags & INDEX_ENTRY_FLAG_SUBNODE) ? INDEX_SUBNODE_VCN_SIZE : 0;
     if (length < INDEX_ENTRY_KEY + subnode_bytes || length % ATTRIBUTE_ALIGNMENT || length > end - offset) return 0;
     if (flags & INDEX_ENTRY_FLAG_LAST) return length;
@@ -657,7 +582,7 @@ static uint32_t index_entry_check(const uint8_t *header, uint32_t offset, uint32
 }
 
 static uint64_t index_entry_subnode(const uint8_t *entry) {
-    return read64(entry, read16(entry, INDEX_ENTRY_LENGTH) - INDEX_SUBNODE_VCN_SIZE);
+    return little_endian_read64(entry, little_endian_read16(entry, INDEX_ENTRY_LENGTH) - INDEX_SUBNODE_VCN_SIZE);
 }
 
 /* Descends the B+ tree for name; returns the MFT record number or a negative error. */
@@ -673,12 +598,12 @@ static int64_t directory_find(ntfs_filesystem_t *filesystem, const ntfs_director
         const uint8_t *descend = NULL;
         for (; (length = index_entry_check(header, offset, end)); offset += length) {
             const uint8_t *entry = header + offset;
-            uint32_t flags = read16(entry, INDEX_ENTRY_FLAGS);
+            uint32_t flags = little_endian_read16(entry, INDEX_ENTRY_FLAGS);
             int order = 1;
             if (!(flags & INDEX_ENTRY_FLAG_LAST)) {
                 const uint8_t *key = entry + INDEX_ENTRY_KEY;
                 order = names_compare(filesystem, name, name_length, key + FILE_NAME_CHARACTERS, key[FILE_NAME_LENGTH]);
-                if (order == 0) { result = (int64_t)(read64(entry, INDEX_ENTRY_REFERENCE) & REFERENCE_RECORD_MASK); goto finished; }
+                if (order == 0) { result = (int64_t)(little_endian_read64(entry, INDEX_ENTRY_REFERENCE) & REFERENCE_RECORD_MASK); goto finished; }
             }
             if (order < 0 || (flags & INDEX_ENTRY_FLAG_LAST)) {
                 if (flags & INDEX_ENTRY_FLAG_SUBNODE) descend = entry;
@@ -710,19 +635,19 @@ static vnode_t *node_get(ntfs_filesystem_t *filesystem, uint64_t record_number, 
         if (node->vnode.inode_number == record_number) return &node->vnode;
     uint8_t *record = kmalloc(filesystem->record_size);
     if (!record) return NULL;
-    if (record_read(filesystem, record_number, record) < 0 || (read64(record, RECORD_BASE_REFERENCE) & REFERENCE_RECORD_MASK)) {
+    if (record_read(filesystem, record_number, record) < 0 || (little_endian_read64(record, RECORD_BASE_REFERENCE) & REFERENCE_RECORD_MASK)) {
         kfree(record);
         return NULL;
     }
-    int is_directory = read16(record, RECORD_FLAGS) & RECORD_FLAG_DIRECTORY;
-    uint32_t link_count = read16(record, RECORD_LINK_COUNT);
+    int is_directory = little_endian_read16(record, RECORD_FLAGS) & RECORD_FLAG_DIRECTORY;
+    uint32_t link_count = little_endian_read16(record, RECORD_LINK_COUNT);
     int64_t modification_time = 0;
     int unsupported = 0;
     const uint8_t *standard = record_find_attribute(record, TYPE_STANDARD_INFORMATION, NULL, 0);
-    if (standard && !standard[ATTRIBUTE_NON_RESIDENT] && read32(standard, ATTRIBUTE_VALUE_LENGTH) >= STANDARD_MINIMUM_LENGTH) {
-        const uint8_t *value = standard + read16(standard, ATTRIBUTE_VALUE_OFFSET);
-        modification_time = nt_time_to_unix(read64(value, STANDARD_MODIFICATION_TIME));
-        unsupported = (read32(value, STANDARD_FILE_ATTRIBUTES) & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED)) != 0;
+    if (standard && !standard[ATTRIBUTE_NON_RESIDENT] && little_endian_read32(standard, ATTRIBUTE_VALUE_LENGTH) >= STANDARD_MINIMUM_LENGTH) {
+        const uint8_t *value = standard + little_endian_read16(standard, ATTRIBUTE_VALUE_OFFSET);
+        modification_time = nt_time_to_unix(little_endian_read64(value, STANDARD_MODIFICATION_TIME));
+        unsupported = (little_endian_read32(value, STANDARD_FILE_ATTRIBUTES) & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED)) != 0;
     }
     kfree(record);
     uint64_t size = 0;
@@ -798,7 +723,7 @@ static int ntfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
     ntfs_node_t *node = dir->private;
     ntfs_filesystem_t *filesystem = node->filesystem;
     uint16_t units[NAME_UNITS_MAXIMUM];
-    int unit_count = utf8_to_utf16(name, units);
+    int unit_count = unicode_utf8_to_utf16(name, units, NAME_UNITS_MAXIMUM);
     if (unit_count <= 0) return VFS_ERROR_NOT_FOUND;
     sleep_lock_acquire(&filesystem->lock);
     ntfs_directory_t directory;
@@ -823,7 +748,7 @@ static int ntfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
 static int index_entry_visible(const uint8_t *key, int in_root) {
     if (key[FILE_NAME_NAMESPACE] == FILE_NAME_NAMESPACE_DOS) return 0;
     if (!in_root || !key[FILE_NAME_LENGTH]) return 1;
-    uint16_t first = read16(key, FILE_NAME_CHARACTERS);
+    uint16_t first = little_endian_read16(key, FILE_NAME_CHARACTERS);
     return first != '$' && !(first == '.' && key[FILE_NAME_LENGTH] == 1);
 }
 
@@ -868,13 +793,13 @@ static int directory_next_entry(ntfs_filesystem_t *filesystem, uint64_t record_n
         if (index_header_bounds(header, available, &offset, &end) < 0) { result = VFS_ERROR_IO; break; }
         for (; (length = index_entry_check(header, offset, end)); offset += length) {
             const uint8_t *entry = header + offset;
-            if (read16(entry, INDEX_ENTRY_FLAGS) & INDEX_ENTRY_FLAG_LAST) break;
+            if (little_endian_read16(entry, INDEX_ENTRY_FLAGS) & INDEX_ENTRY_FLAG_LAST) break;
             const uint8_t *key = entry + INDEX_ENTRY_KEY;
             if (offset < resume_offset || !index_entry_visible(key, record_number == ROOT_RECORD_NUMBER) ||
-                utf16_to_utf8(key + FILE_NAME_CHARACTERS, key[FILE_NAME_LENGTH], out->name) < 0)
+                name_to_utf8(key + FILE_NAME_CHARACTERS, key[FILE_NAME_LENGTH], out->name) < 0)
                 continue;
-            out->inode_number = read64(entry, INDEX_ENTRY_REFERENCE) & REFERENCE_RECORD_MASK;
-            out->type = (read32(key, FILE_NAME_ATTRIBUTES) & FILE_ATTRIBUTE_DIRECTORY_INDEX) ? VFS_TYPE_DIR : VFS_TYPE_REG;
+            out->inode_number = little_endian_read64(entry, INDEX_ENTRY_REFERENCE) & REFERENCE_RECORD_MASK;
+            out->type = (little_endian_read32(key, FILE_NAME_ATTRIBUTES) & FILE_ATTRIBUTE_DIRECTORY_INDEX) ? VFS_TYPE_DIR : VFS_TYPE_REG;
             *cursor = node_number << 32 | (offset + length);
             result = 1;
             break;
@@ -941,9 +866,9 @@ static uint64_t sectors_per_cluster_from_boot(uint8_t encoded) {
 /* Fills the volume geometry from the boot sector; returns 0 or -1 when any field is out of range. */
 static int boot_sector_parse(ntfs_filesystem_t *filesystem, const uint8_t *boot, uint64_t *mft_lcn) {
     block_device_t *device = filesystem->device;
-    if (read16(boot, BOOT_SIGNATURE_OFFSET) != BOOT_SIGNATURE || !bytes_equal(boot + BOOT_OEM_OFFSET, BOOT_OEM, BOOT_OEM_LENGTH))
+    if (little_endian_read16(boot, BOOT_SIGNATURE_OFFSET) != BOOT_SIGNATURE || !memory_equal(boot + BOOT_OEM_OFFSET, BOOT_OEM, BOOT_OEM_LENGTH))
         return -1;
-    uint32_t bytes_per_sector = read16(boot, BOOT_BYTES_PER_SECTOR);
+    uint32_t bytes_per_sector = little_endian_read16(boot, BOOT_BYTES_PER_SECTOR);
     uint64_t sectors_per_cluster = sectors_per_cluster_from_boot(boot[BOOT_SECTORS_PER_CLUSTER]);
     if (!is_power_of_two(bytes_per_sector) || bytes_per_sector < BYTES_PER_SECTOR_MINIMUM || bytes_per_sector > BYTES_PER_SECTOR_MAXIMUM ||
         !is_power_of_two(sectors_per_cluster) || sectors_per_cluster * bytes_per_sector > CLUSTER_SIZE_MAXIMUM)
@@ -951,12 +876,12 @@ static int boot_sector_parse(ntfs_filesystem_t *filesystem, const uint8_t *boot,
     filesystem->cluster_size = (uint32_t)(sectors_per_cluster * bytes_per_sector);
     filesystem->cluster_shift = log2_of(filesystem->cluster_size);
     if (filesystem->cluster_size % device->sector_size) return -1;
-    uint64_t total_sectors = read64(boot, BOOT_TOTAL_SECTORS);
+    uint64_t total_sectors = little_endian_read64(boot, BOOT_TOTAL_SECTORS);
     uint64_t device_bytes = device->sector_count * device->sector_size;
     if (total_sectors > device_bytes / bytes_per_sector) return -1;
     filesystem->total_clusters = total_sectors * bytes_per_sector / filesystem->cluster_size;
     filesystem->record_size = record_size_from_boot(boot[BOOT_CLUSTERS_PER_MFT_RECORD], filesystem->cluster_size);
-    *mft_lcn = read64(boot, BOOT_MFT_LCN);
+    *mft_lcn = little_endian_read64(boot, BOOT_MFT_LCN);
     if (!filesystem->record_size || !record_size_from_boot(boot[BOOT_CLUSTERS_PER_INDEX_RECORD], filesystem->cluster_size) ||
         *mft_lcn >= filesystem->total_clusters)
         return -1;
