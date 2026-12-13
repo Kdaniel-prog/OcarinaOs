@@ -297,15 +297,23 @@ struct ucontext {
 /* ── process ── */
 #define CSIGNAL              0x000000FF
 #define CLONE_VM             0x00000100
+#define CLONE_FS             0x00000200
 #define CLONE_FILES          0x00000400
 #define CLONE_SIGHAND        0x00000800
+#define CLONE_PTRACE         0x00002000
 #define CLONE_VFORK          0x00004000
 #define CLONE_PARENT         0x00008000
 #define CLONE_THREAD         0x00010000
+#define CLONE_SYSVSEM        0x00040000
 #define CLONE_SETTLS         0x00080000
 #define CLONE_PARENT_SETTID  0x00100000
 #define CLONE_CHILD_CLEARTID 0x00200000
+#define CLONE_DETACHED       0x00400000
+#define CLONE_UNTRACED       0x00800000
 #define CLONE_CHILD_SETTID   0x01000000
+#define CLONE_IO             0x80000000ULL
+#define ADDR_NO_RANDOMIZE    0x0040000
+#define PERSONALITY_QUERY    0xFFFFFFFFU
 struct clone_args {
     uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls;
 };
@@ -318,10 +326,8 @@ struct clone_args {
 #define P_ALL  0
 #define P_PID  1
 #define P_PGID 2
-#define ARCH_SET_GS 0x1001
 #define ARCH_SET_FS 0x1002
 #define ARCH_GET_FS 0x1003
-#define ARCH_GET_GS 0x1004
 #define FUTEX_WAIT          0
 #define FUTEX_WAKE          1
 #define FUTEX_REQUEUE       3
@@ -331,6 +337,10 @@ struct clone_args {
 #define FUTEX_WAKE_BITSET  10
 #define FUTEX_CLOCK_REALTIME 256
 #define FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFU
+#define FUTEX_WAITERS       0x80000000U
+#define FUTEX_OWNER_DIED    0x40000000U
+#define FUTEX_TID_MASK      0x3FFFFFFFU
+#define ROBUST_LIST_LIMIT   2048
 struct rlimit { uint64_t rlim_cur; uint64_t rlim_max; };
 #define RLIM_INFINITY (~0ULL)
 #define RLIMIT_STACK  3

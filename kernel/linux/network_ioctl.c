@@ -1,6 +1,7 @@
 /* kernel/linux/network_ioctl.c — SIOCGIF* and SIOCSIF* interface ioctls on any socket (see docs/linux-abi.md, "Sockets"). */
 #include "socket.h"
 #include "core/network_interface.h"
+#include <stddef.h>
 
 /* linux/sockios.h */
 #define SIOCGIFNAME    0x8910
@@ -47,9 +48,8 @@ static uint8_t classful_prefix(ip4_t address) {
 }
 
 static int64_t interface_configuration(uint64_t argument) {
-    if (!user_range_valid(argument, sizeof(struct interface_configuration))) return -EFAULT;
     struct interface_configuration configuration;
-    memory_copy(&configuration, (const void *)argument, sizeof(configuration));
+    if (copy_from_user(&configuration, argument, sizeof(configuration)) < 0) return -EFAULT;
     int32_t used = 0;
     for (int position = 0; position < network_interface_count(); position++) {
         network_interface_t *interface = network_interface_at(position);
@@ -60,13 +60,11 @@ static int64_t interface_configuration(uint64_t argument) {
             memory_set(&request, 0, sizeof(request));
             memory_copy(request.name, interface->name, NETWORK_INTERFACE_NAME_LENGTH);
             write_address(&request, interface->ipv4.address);
-            if (!user_range_valid(configuration.buffer + (uint64_t)used, sizeof(request))) return -EFAULT;
-            memory_copy((void *)(configuration.buffer + (uint64_t)used), &request, sizeof(request));
+            if (copy_to_user(configuration.buffer + (uint64_t)used, &request, sizeof(request)) < 0) return -EFAULT;
         }
         used += (int32_t)sizeof(struct interface_request);
     }
-    ((struct interface_configuration *)argument)->length = used;
-    return 0;
+    return put_user(used, argument + offsetof(struct interface_configuration, length));
 }
 
 int64_t network_interface_ioctl(uint64_t request_number, uint64_t argument) {
@@ -79,9 +77,8 @@ int64_t network_interface_ioctl(uint64_t request_number, uint64_t argument) {
     default:
         return -ENOTTY;
     }
-    if (!user_range_valid(argument, sizeof(struct interface_request))) return -EFAULT;
     struct interface_request request;
-    memory_copy(&request, (const void *)argument, sizeof(request));
+    if (copy_from_user(&request, argument, sizeof(request)) < 0) return -EFAULT;
     request.name[NETWORK_INTERFACE_NAME_LENGTH - 1] = '\0';
     network_interface_t *interface = request_number == SIOCGIFNAME ? network_interface_find(request.integer)
                                                                    : network_interface_find_by_name(request.name);
@@ -129,6 +126,5 @@ int64_t network_interface_ioctl(uint64_t request_number, uint64_t argument) {
         return 0;
     }
     }
-    memory_copy((void *)argument, &request, sizeof(request));
-    return 0;
+    return copy_to_user(argument, &request, sizeof(request));
 }

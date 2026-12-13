@@ -31,6 +31,8 @@ void         *linux_compatibility_map_mmio(unsigned long physical_address, unsig
 void          linux_compatibility_serial_write(const char *text);
 void          linux_compatibility_delay_microseconds(unsigned long microseconds);
 unsigned long linux_compatibility_monotonic_nanoseconds(void);
+void          linux_compatibility_random_bytes(void *buffer, unsigned long length);
+void          linux_compatibility_random_add_hardware(const void *data, unsigned long length);
 long          linux_compatibility_realtime_offset_nanoseconds(void);
 
 void         *linux_compatibility_thread_start(void (*entry)(void *argument), void *argument);

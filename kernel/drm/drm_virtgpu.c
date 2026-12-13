@@ -3,6 +3,8 @@
 #include "display/virtio_gpu.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
+#include "mm/heap.h"
+#include "mm/user_memory.h"
 
 #define PIPE_TEXTURE_2D            2
 #define VIRTGPU_MAX_RINGS          64
@@ -24,15 +26,15 @@ static int signalled_fence_poll(vnode_t *vnode, int events) {
 static int64_t signalled_fence_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
     (void)vnode;
     if (request != SYNC_IOC_MERGE) return -EINVAL;
-    if (!drm_user_range_valid(argument, sizeof(struct sync_merge_data))) return -EFAULT;
-    struct sync_merge_data *merge = (struct sync_merge_data *)argument;
-    if (merge->flags || merge->pad) return -EINVAL;
-    vnode_t *other = drm_file_descriptor_vnode(merge->fd2);
+    struct sync_merge_data merge;
+    if (copy_from_user(&merge, argument, sizeof(merge)) < 0) return -EFAULT;
+    if (merge.flags || merge.pad) return -EINVAL;
+    vnode_t *other = drm_file_descriptor_vnode(merge.fd2);
     if (!other || other->ops != &signalled_fence_operations) return -ENOENT;
     int64_t file_descriptor = drm_file_descriptor_install(&signalled_fence, DRM_CLOEXEC);
     if (file_descriptor < 0) return file_descriptor;
-    merge->fence = (int32_t)file_descriptor;
-    return 0;
+    merge.fence = (int32_t)file_descriptor;
+    return copy_to_user(argument, &merge, sizeof(merge));
 }
 
 static vnode_ops_t signalled_fence_operations = { .poll = signalled_fence_poll, .ioctl = signalled_fence_ioctl };
@@ -40,11 +42,13 @@ static vnode_ops_t signalled_fence_operations = { .poll = signalled_fence_poll, 
 /* Copies a command stream into its own contiguous pages: submissions sleep, so a shared buffer could be overwritten. */
 static int64_t commands_submit(drm_client_t *client, int ring_index, uint64_t commands, uint32_t size, uint64_t *fence_id) {
     if (size > EXECBUFFER_SIZE_MAX) return -EINVAL;
-    if (size && !drm_user_range_valid(commands, size)) return -EFAULT;
     uint64_t page_count = size ? (size + DRM_PAGE_SIZE - 1) / DRM_PAGE_SIZE : 1;
     void *staging = pmm_alloc_contiguous(page_count);
     if (!staging) return -ENOMEM;
-    drm_copy(phys_to_virt((uint64_t)staging), (const void *)commands, size);
+    if (copy_from_user(phys_to_virt((uint64_t)staging), commands, size) < 0) {
+        pmm_free_contiguous(staging, page_count);
+        return -EFAULT;
+    }
     int submitted = virtio_gpu_submit_3d(client->context_id, ring_index, (uint64_t)staging, size, fence_id);
     pmm_free_contiguous(staging, page_count);
     return submitted ? 0 : -EIO;
@@ -77,9 +81,7 @@ int64_t virtgpu_getparam(drm_client_t *client, void *data) {
     case VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs: value = (int)supported_capset_mask(); break;
     default:                                 return -EINVAL;
     }
-    if (!drm_user_range_valid(parameter->value, sizeof(int))) return -EFAULT;
-    *(int *)parameter->value = value;
-    return 0;
+    return put_user(value, parameter->value);
 }
 
 int64_t virtgpu_get_caps(drm_client_t *client, void *data) {
@@ -93,21 +95,25 @@ int64_t virtgpu_get_caps(drm_client_t *client, void *data) {
         index++;
     if (index == virtio_gpu_capset_count()) return -EINVAL;
     uint32_t size = request->size < capset.max_size ? request->size : capset.max_size;
-    if (!drm_user_range_valid(request->addr, size)) return -EFAULT;
-    return virtio_gpu_capset_read(capset.id, request->cap_set_ver, (void *)request->addr, size) ? 0 : -EIO;
+    void *capabilities = kmalloc(size);
+    if (!capabilities) return -ENOMEM;
+    int64_t result = virtio_gpu_capset_read(capset.id, request->cap_set_ver, capabilities, size) ? 0 : -EIO;
+    if (!result) result = copy_to_user(request->addr, capabilities, size);
+    kfree(capabilities);
+    return result;
 }
 
 int64_t virtgpu_context_init(drm_client_t *client, void *data) {
     struct drm_virtgpu_context_init *init = data;
     if (!virtio_gpu_has_context_init()) return -EINVAL;
     if (client->context_created || client->context_initialized) return -EEXIST;
-    uint64_t length = (uint64_t)init->num_params * sizeof(struct drm_virtgpu_context_set_param);
-    if (init->num_params && !drm_user_range_valid(init->ctx_set_params, length)) return -EFAULT;
-    const struct drm_virtgpu_context_set_param *parameters = (const struct drm_virtgpu_context_set_param *)init->ctx_set_params;
     uint32_t capset_id = 0, ring_count = 0;
     for (uint32_t index = 0; index < init->num_params; index++) {
-        uint64_t value = parameters[index].value;
-        switch (parameters[index].param) {
+        struct drm_virtgpu_context_set_param parameter;
+        if (copy_from_user(&parameter, init->ctx_set_params + (uint64_t)index * sizeof(parameter), sizeof(parameter)) < 0)
+            return -EFAULT;
+        uint64_t value = parameter.value;
+        switch (parameter.param) {
         case VIRTGPU_CONTEXT_PARAM_CAPSET_ID:
             if (capset_id || value >= CAPSET_ID_LIMIT || !(supported_capset_mask() & (1ULL << value))) return -EINVAL;
             capset_id = (uint32_t)value;
@@ -221,12 +227,17 @@ int64_t virtgpu_wait(drm_client_t *client, void *data) {
     return object->last_fence_id > virtio_gpu_completed_fence() ? -EBUSY : 0;
 }
 
-static int64_t execbuffer_objects_check(drm_client_t *client, const struct drm_virtgpu_execbuffer *execbuffer) {
+/* Copies the buffer-object handles once (they are used again after the submission sleeps) and checks each one. */
+static int64_t execbuffer_handles_copy(drm_client_t *client, const struct drm_virtgpu_execbuffer *execbuffer,
+                                       uint32_t **handles) {
+    *handles = NULL;
     if (!execbuffer->num_bo_handles) return 0;
-    if (!drm_user_range_valid(execbuffer->bo_handles, (uint64_t)execbuffer->num_bo_handles * sizeof(uint32_t))) return -EFAULT;
-    const uint32_t *handles = (const uint32_t *)execbuffer->bo_handles;
+    uint64_t length = (uint64_t)execbuffer->num_bo_handles * sizeof(uint32_t);
+    *handles = kmalloc(length);
+    if (!*handles) return -ENOMEM;
+    if (copy_from_user(*handles, execbuffer->bo_handles, length) < 0) return -EFAULT;
     for (uint32_t index = 0; index < execbuffer->num_bo_handles; index++)
-        if (!drm_handle_lookup(client, handles[index])) return -ENOENT;
+        if (!drm_handle_lookup(client, (*handles)[index])) return -ENOENT;
     return 0;
 }
 
@@ -244,17 +255,17 @@ int64_t virtgpu_execbuffer(drm_client_t *client, void *data) {
         vnode_t *fence = drm_file_descriptor_vnode(execbuffer->fence_fd);
         if (!fence || fence->ops != &signalled_fence_operations) return -EINVAL;
     }
-    int64_t result = execbuffer_objects_check(client, execbuffer);
+    uint32_t *handles;
+    int64_t result = execbuffer_handles_copy(client, execbuffer, &handles);
     if (!result) result = drm_context_ensure(client);
-    if (result) return result;
     uint64_t fence_id;
-    result = commands_submit(client, ring_index, execbuffer->command, execbuffer->size, &fence_id);
-    if (result) return result;
-    const uint32_t *handles = (const uint32_t *)execbuffer->bo_handles;
-    for (uint32_t index = 0; index < execbuffer->num_bo_handles; index++) {
+    if (!result) result = commands_submit(client, ring_index, execbuffer->command, execbuffer->size, &fence_id);
+    for (uint32_t index = 0; !result && index < execbuffer->num_bo_handles; index++) {
         gem_object_t *object = drm_handle_lookup(client, handles[index]);   /* the handle may be gone after the sleep */
         if (object) object->last_fence_id = fence_id;
     }
+    kfree(handles);
+    if (result) return result;
     if (execbuffer->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) {
         int64_t file_descriptor = drm_file_descriptor_install(&signalled_fence, DRM_CLOEXEC);
         if (file_descriptor < 0) return file_descriptor;

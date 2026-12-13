@@ -56,15 +56,15 @@ and `[setup] framebuffer mapped, entering render loop`.
 | Path | What |
 |------|------|
 | `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test` and `alsa_test`, found by name) |
-| `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input (PS/2, evdev registry `input/evdev.c`), usb (xHCI, HID parser, mass storage), storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA, virtio-snd, ALSA `/dev/snd`), net (Ethernet drivers, Wi-Fi detection), image decoders. Support matrix: [docs/hardware.md](docs/hardware.md) |
-| `kernel/core/main.c` | `kmain` init sequence |
-| `kernel/mm`, `kernel/sched` | PMM/VMM/heap; SMP EEVDF scheduler with per-CPU run queues, tickless timers, kernel lock ([docs/scheduler.md](docs/scheduler.md)) |
+| `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input (PS/2, evdev registry `input/evdev.c`), usb (xHCI, HID parser, mass storage), storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA, virtio-snd, ALSA `/dev/snd`), net (Ethernet drivers, Wi-Fi detection). Support matrix: [docs/hardware.md](docs/hardware.md) |
+| `kernel/core/main.c` | `kmain` init sequence; `stack_protector.c` (canary, stack self-test) |
+| `kernel/mm`, `kernel/sched` | PMM/VMM/heap, guarded kernel stacks, user-memory helpers ([docs/security.md](docs/security.md)); SMP EEVDF scheduler with per-CPU run queues, tickless timers, kernel lock ([docs/scheduler.md](docs/scheduler.md)) |
 | `kernel/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX, AF_INET socket families (`inet_socket.c`, `tcp_socket.c`), interface ioctls ([docs/linux-abi.md](docs/linux-abi.md)) |
 | `kernel/windows` | PE64 loader + NT syscalls, handles |
 | `kernel/macos` | Mach-O loader + BSD/Mach traps |
 | `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs, sysfs (`/sys` device discovery), ext4 (read/write, journal), FAT16/32, exFAT, NTFS (read-only), name cache, `/dev` block nodes, disk and partition auto-mount at `/mnt/<device>` ([docs/filesystems.md](docs/filesystems.md)) |
 | `kernel/block` | block device registry, sector I/O and flush shared by every disk driver, MBR/GPT partitions ([docs/drivers/storage.md](docs/drivers/storage.md)) |
-| `kernel/lib` | small shared helpers: CRC32 and CRC32C, sleeping locks |
+| `kernel/lib` | small shared helpers: CRC32 and CRC32C, sleeping locks, ChaCha20/BLAKE2s random generator (`random.c`), the one `memset` |
 | `kernel/drm` | Linux DRM ABI on `/dev/dri/card0` + `renderD128`: KMS, GEM, virtio-gpu ioctls ([docs/drivers/graphics.md](docs/drivers/graphics.md)) |
 | `kernel/linux_compatibility` | Linux driver shim (LinuxKPI-style, built against upstream Linux 6.18 headers, only `kernel_bridge.c` sees kernel headers; runs virtio-rng and the cfg80211/mac80211 Wi-Fi stack); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |
 | `kernel/net` | network stack: `core/` (interfaces incl. `lo`, timers, ARP neighbour cache, IPv4, ICMP, raw, routing, DHCP), `udp/`, `tcp/` (RFC 9293); the AF_INET socket families live in `kernel/linux` ([docs/network-stack.md](docs/network-stack.md), drivers in [docs/drivers/network.md](docs/drivers/network.md)) |
@@ -76,6 +76,10 @@ GUI architecture: the kernel only exposes devices (`/dev/fb0`, evdev, shm, AF_UN
 (compositor + client apps over `/run/ocarina/compositor.sock`). Never add new GUI code to the kernel.
 
 ## Known pitfalls
+- User memory only through `kernel/mm/user_memory.h` (`copy_from_user`, `put_user`, …): SMAP faults on any other access ([docs/security.md](docs/security.md)).
+- Kernel stacks live outside the HHDM (guard pages, `kernel/mm/kernel_stack.c`): never `virt_to_phys` a stack buffer or DMA from it.
+- The kernel builds with `-fstack-protector-strong -mstack-protector-guard=global` and `-ftrivial-auto-var-init=zero`; code that runs before `stack_protector_initialize()` must not return through a protected frame.
+- Limine base revision 3: no lower-half identity map, the HHDM covers only RAM-like memory; map ACPI and firmware tables with `vmm_map_firmware_memory`.
 - PTE address mask must be `& 0x000FFFFFFFFFF000ULL` (NX bit is not part of the address).
 - Set EFER.NXE before any NX mapping. First ring-3 entry uses IRETQ, not SYSRETQ.
 - GS base: `MSR_GS_BASE=&per_cpu_data`, `MSR_KERNEL_GS_BASE=0`, `swapgs` on entry/exit.

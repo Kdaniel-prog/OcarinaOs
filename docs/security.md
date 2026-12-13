@@ -1,0 +1,198 @@
+# Kernel security hardening
+
+This page describes how the kernel protects itself from user programs: safe access to user memory, CPU protection bits,
+and the related tests. Tickets: SEC-1 to SEC-7 in [backlog.md](backlog.md).
+
+## User memory (SEC-2)
+Kernel code never dereferences a user pointer. Every read or write of user memory goes through the helpers in
+`kernel/mm/user_memory.h`:
+
+| Function | Returns |
+|----------|---------|
+| `copy_from_user(kernel_destination, user_source, length)` | 0, or `-EFAULT` |
+| `copy_to_user(user_destination, kernel_source, length)` | 0, or `-EFAULT` |
+| `clear_user(user_destination, length)` | 0, or `-EFAULT` |
+| `copy_string_from_user(kernel_destination, user_source, capacity)` | string length; `capacity` when no NUL fits (the copy is then not terminated); or `-EFAULT` |
+| `get_user(variable, user_address)`, `put_user(value, user_address)` | one object of the variable's size, same results as the copies |
+| `user_compare_exchange_uint32(user_address, &expected, desired)` | `lock cmpxchg` on an aligned user word; `expected` receives the old value; 0, or `-EFAULT` (robust futexes) |
+| `user_range_valid(address, length)` | 1 if the range is non-NULL and lies below `USER_SPACE_END`; touches nothing (Linux `access_ok`) |
+
+The NT and Mach personalities use the same helpers (SEC-4 ports the rest of those personalities onto them).
+Linux syscall helpers built on top: `linux_copy_path_from_user` (`-EFAULT`, `-ENAMETOOLONG`, `-ENOENT` for an empty
+path) and `linux_resolve_path(dirfd, user_path, out)` in `kernel/linux/task.c`.
+
+### How a fault becomes `-EFAULT`
+1. `kernel/mm/user_memory.c` rejects ranges that wrap or reach `USER_SPACE_END` (`0x7FFFFFFFF000`, Linux's
+   `TASK_SIZE_MAX`: the last canonical page is never user memory, so kernel and non-canonical addresses never reach the
+   copy).
+2. The copy itself runs in `hal/cpu/user_copy.asm` (`rep movsb`, `rep stosb`, a byte loop for strings). Each
+   instruction that may touch user memory has an entry in the `.exception_table` section: (faulting instruction,
+   fixup address).
+3. A page fault in kernel mode first goes to the Linux exception hook (`kernel/linux/signal.c`). For an address below
+   `USER_SPACE_END` it runs the normal demand-paging and copy-on-write handler, so a helper can touch pages that are not
+   mapped yet. The hook refuses instruction fetches (SMEP) and, with SMAP on, any access while `RFLAGS.AC` is clear,
+   which means outside a helper.
+4. If the hook cannot resolve the fault, `exception_dispatch` (`hal/cpu/idt.c`) looks the faulting RIP up in the
+   exception table (`hal/cpu/exception_table.c`) and resumes at the fixup, which returns the bytes not copied. The
+   C wrapper turns that into `-EFAULT`. A kernel fault with no table entry is a kernel bug and halts as before.
+
+The table is sorted once at boot (insertion sort, four entries today) and searched with a binary search, so the lookup
+stays O(log n) as helpers are added.
+
+### Rules for syscall code
+- Copy each user structure **once** into a kernel local, then validate and use the copy. Never read the same user
+  memory twice: another thread on another CPU can change it in between (time-of-check to time-of-use).
+- Arrays (iovecs, poll fds, `SCM_RIGHTS`, execve argv/envp, DRM handle lists) are copied into kernel memory once,
+  on the stack when small, otherwise on the heap with a fixed bound, and freed on every path.
+- Results are built in a kernel local and copied out once. Follow Linux's order: most calls do the work first and
+  report `-EFAULT` when the final copy-out fails (`wait4` reaps the child, `pipe2` closes both descriptors).
+- File and device `read`/`write` operations only ever see kernel buffers. `read`, `write`, `readv`, `writev`,
+  `pread64`, `pwrite64`, `preadv`, `pwritev` bounce through a buffer of up to 64 KiB (256 bytes or less on the
+  stack). Regular files and block devices loop over chunks; pipes, sockets and character devices take one chunk, where
+  a short count is legal. A fault after some bytes moved returns the bytes so far, as Linux does.
+- `ioctl` arguments stay raw user addresses: every ioctl handler uses the helpers. The DRM layer copies the ioctl
+  structure in and out around the handler, like Linux `drm_ioctl`.
+- `execve` copies argv and envp into one kernel buffer before the old image is torn down, so a bad pointer returns
+  `-EFAULT` to the caller instead of killing it.
+- iovec arrays are limited to 1024 entries (`IOV_MAX`; `readv` family `EINVAL`, `sendmsg`/`recvmsg` `EMSGSIZE`) and the
+  length sum is capped at `MAX_RW_COUNT`, so it cannot overflow. A control message whose `cmsg_len` runs past
+  `msg_controllen` is `EINVAL`, and every `SCM_RIGHTS` descriptor is checked before any is queued (REV-2).
+- Writes the kernel makes on its own behalf (`clear_child_tid`, robust futex words at exit and exec) ignore a fault:
+  the field is cleared first, so a bad address is never written twice (REV-1).
+
+## Register state and address limits (SEC-1)
+User input must never make the kernel fault. The cases and what Linux does, which the kernel copies:
+
+| Input | Result |
+|-------|--------|
+| A return to user mode with RIP at or above `USER_SPACE_END` (`rt_sigreturn`, a signal handler address), or wrong CS/SS | `linux_return_to_user` checks `user_register_state_valid()` last and forces SIGSEGV instead of running `iretq`, which would fault in ring 0 after `swapgs`. Linux reaches the same SIGSEGV through its bad-IRET fixup |
+| `CLONE_SETTLS` or `arch_prctl(ARCH_SET_FS)` with a TLS base at or above `USER_SPACE_END` | `-EPERM` (Linux `do_arch_prctl_64`), so `wrmsr` never sees a non-canonical value |
+| ELF entry point (the interpreter's when there is one) at or above `USER_SPACE_END` | `-EINVAL` (Linux `BAD_ADDR`). Linux reports it after the point of no return and the process dies with SIGSEGV; OcarinaOs checks before the old image is dropped, so `execve` returns the error |
+| `MAP_FIXED` below `USER_MMAP_MINIMUM_ADDRESS` (64 KiB, Linux `vm.mmap_min_addr`) | `-EPERM`; a hint below it is ignored. Page 0 stays unmapped, so a kernel NULL dereference can never reach user data. Linux lets `CAP_SYS_RAWIO` map lower; there are no capabilities yet (SEC-8) |
+| `MAP_FIXED` reaching past `USER_SPACE_END` | `-ENOMEM` |
+| `clone` flags OcarinaOs does not implement (namespaces, `CLONE_PIDFD`, `CLONE_NEWTIME`, `CLONE_CLEAR_SIGHAND`, `CLONE_INTO_CGROUP`) | `-EINVAL`, what a Linux kernel built without those features returns. `clone3` also rejects a signal or `CLONE_DETACHED` in `flags` |
+
+`signal_force` follows Linux `force_sig_info`: a forced signal that is blocked or ignored gets the default action, so
+a SIGSEGV raised while the SIGSEGV handler runs, or a handler address that is itself bad, ends the process instead of
+looping. The NT and Mach personalities return to user mode without this check yet (SEC-4).
+
+## Kernel page tables (SEC-3)
+- **Limine base revision 3** (`hal/platform/limine_requests.c`; `kmain` stops if the bootloader does not honour it):
+  no lower-half identity map, and the HHDM covers only usable RAM, bootloader-reclaimable memory, the kernel and
+  modules, and framebuffers. Firmware tables are mapped on demand with `vmm_map_firmware_memory` (read-only, NX); ACPI
+  uses it for the RSDP (a physical address in revision 3) and every table.
+- `vmm_init` copies only the higher half of Limine's PML4 into the kernel page map, sets NX on every higher-half PML4
+  entry except the kernel image's, and clears the user bit Limine puts on its higher-half tables. New higher-half
+  tables never get the user bit (`table_flags_for`), and every PTE address is masked with `VMM_ADDRESS_MASK`.
+- MMIO from `vmm_map_mmio` is NX and uncacheable (PCD + PWT select PAT entry 3, UC in Limine's PAT layout).
+- UEFI runtime services are called with physical pointers (no `SetVirtualAddressMap` yet), so `firmware_enter_setup`
+  switches to a throwaway page map with the kernel half plus a 2 MiB-page identity map of the first 4 GiB and every
+  memory-map region (`vmm_new_identity_pagemap`). BOOT-3 replaces this with a proper EFI page map.
+- **Self-test** `vmm_check_kernel_mappings` (end of `kmain`) walks the kernel page map: no lower-half entry, no user
+  bit and no writable + executable leaf anywhere in the kernel half. It prints `OCARINA-WX-OK` or one line per
+  violation. There are no documented exceptions today: Limine maps the kernel text R-X, rodata R and data RW-NX.
+
+## Random numbers (SEC-5)
+`kernel/lib/random.c` follows the design of Linux `drivers/char/random.c` (5.17+):
+- **Input pool**: a BLAKE2s-256 hash (`kernel/lib/blake2s.c`, RFC 7693) that absorbs every input with a credited
+  number of entropy bits. Sources: RDSEED (or RDRAND) at boot and at every reseed, 256 bits credited when the CPU
+  gives four 64-bit words; every device interrupt (`interrupt_dispatch` mixes the cycle counter and vector into a
+  per-CPU fast pool with one SipHash round and credits 1 bit per 64 interrupts); hardware RNGs (virtio-rng through
+  the Linux driver shim, full credit like Linux hwrng quality 1000); timer jitter while a reader waits; writes to
+  `/dev/random` or `/dev/urandom` (no credit).
+- **Generator**: a ChaCha20 key (`kernel/lib/chacha20.c`, RFC 8439). Once 256 bits are credited the key is derived
+  as BLAKE2s(old key, pool digest) and the generator counts as seeded (`[RANDOM] generator seeded with 256 bits of
+  entropy`); after that it reseeds at most once a minute when used. Every request takes one ChaCha20 block: the first
+  32 bytes replace the key (fast key erasure, so earlier output cannot be recovered from a later key), the other 32
+  key the request's own stream. Cost: one block per 64 output bytes; idle cost is zero (no thread, no timer).
+- **API**: `random_bytes()`, `random_u64()`, `random_is_seeded()`, `random_add_entropy()`. The Linux shim's
+  `get_random_*` use it too.
+- **User interface** (Linux semantics): `getrandom` blocks until seeded (each wait collects 1 ms of timer jitter and
+  can be interrupted by a signal), `GRND_NONBLOCK` returns `EAGAIN` before seeding, `GRND_INSECURE` never waits,
+  `GRND_RANDOM | GRND_INSECURE` is `EINVAL`. `/dev/urandom` (1:9) never blocks, `/dev/random` (1:8) waits until
+  seeded, as on Linux 5.18+. `AT_RANDOM` (glibc's stack canary and pointer guard) comes from `random_bytes`.
+- **Self-test**: `OCARINA-RANDOM-KAT-OK` at boot checks the RFC 8439 section 2.3.2 ChaCha20 block and the RFC 7693
+  BLAKE2s-256 digest of "abc".
+
+## Address-space layout randomization (SEC-6)
+Each `execve` randomizes the PIE base, the mmap area and dynamic loader, the stack (pages plus a sub-page gap) and the
+brk start, with Linux's entropy. The table and the `ADDR_NO_RANDOMIZE` opt-out are in
+[linux-abi.md](linux-abi.md#memory). Static non-PIE programs keep their code at the link address, as on Linux.
+
+## Kernel stacks (SEC-7)
+- **Guard pages**: every thread's 16 KiB kernel stack comes from `kernel/mm/kernel_stack.c`, a range of its own at
+  `0xFFFFFE0000000000` (PML4 entry 508, reserved before the first page map copies the kernel half). Each 32 KiB slot is
+  16 KiB of unmapped guard pages below 16 KiB of stack, built from single pages (no contiguous allocation). The FXSAVE
+  area moved from the bottom of the stack into `thread_t`. Stack addresses are not in the HHDM, so `virt_to_phys` on a
+  stack buffer is wrong; DMA uses `dma.c` buffers. Freed slots wait in a 32-entry quarantine, and one
+  `tlb_shootdown_kernel` makes them reusable, so no CPU keeps a stale entry for a slot's new pages. The bootstrap
+  CPU's boot stack and the application processors' start stacks stay in the HHDM: Limine's page tables, live when an AP
+  starts, do not map the stack range.
+- **IST stacks**: #DF, NMI and #MC switch to per-CPU stacks of their own (IST 1-3, guarded slots too), so they work
+  when RSP is in a guard page or, for NMI and #MC, still a user value. A kernel #PF in a guard page, or the #DF it
+  becomes when RSP itself is there (CR2 keeps the address), prints `[EXCEPTION] kernel stack overflow  cr2=…` and
+  halts instead of triple-faulting. NMI, #DF and #MC are fatal: they never take the kernel lock (B49), never run the
+  personality hook and halt.
+- **Stack protector**: the kernel and the Linux shim build with `-fstack-protector-strong
+  -mstack-protector-guard=global`. `kernel/core/stack_protector.c` seeds `__stack_chk_guard` from the random generator
+  in `kmain` (marked `no_stack_protector`, it is the only function live at that moment) before any other thread
+  exists; `__stack_chk_fail` prints `[EXCEPTION] stack protector: kernel stack corrupted, return address …` and halts.
+  The ticket asked for a per-CPU canary; one global value is used because threads migrate between CPUs in the middle
+  of a function, and a per-thread canary at `%gs:` (Linux's way) would be wrong in early boot and in NMIs before
+  `swapgs`.
+- **Zeroed locals**: `-ftrivial-auto-var-init=zero` zeroes every automatic variable, so no stale stack data leaks to
+  user space through padding or a short copy. GCC emits `memset` calls for large locals; `kernel/lib/memory.c` has
+  the one `memset` (`rep stosb`) shared by the kernel and the Linux shim.
+
+## CPU protection bits
+`cpu_enable_features` (`hal/cpu/cpu.c`) sets, on every CPU, whatever CPUID leaf 7 reports:
+- **SMEP** (CR4 bit 20): the kernel faults instead of executing a user page.
+- **SMAP** (CR4 bit 21): the kernel faults on any user page unless `RFLAGS.AC` is set. Only the helpers in
+  `user_copy.asm` set it (`stac` ... `clac`). Interrupt and exception entries run `clac`, and `SYSCALL` clears AC through
+  `MSR_FMASK`, so no handler inherits an open window from user mode or from an interrupted helper. On CPUs without
+  SMAP, `stac`/`clac` would raise `#UD`, so they run only when `user_access_smap_enabled` is set.
+- **UMIP** (CR4 bit 11): `sgdt`, `sidt`, `sldt`, `smsw` and `str` fault in user mode, so user programs cannot read
+  kernel table addresses. Like Linux 5.4+ (`arch/x86/kernel/umip.c`), `kernel/linux/umip.c` emulates `sgdt`, `sidt`
+  and `smsw` for the faulting process: the table bases read `0xFFFFFFFFFFFE0000` (GDT) and `0xFFFFFFFFFFFF0000`
+  (IDT) with limit 0, and `smsw` reads `0x80050033`. 64-bit Windows games under Wine execute these instructions and
+  would crash otherwise. `sldt` and `str` are not emulated and raise SIGSEGV, as on Linux. The decoder handles
+  prefixes, REX, ModRM, SIB, RIP-relative and FS/GS-relative operands. (The SEC-3 ticket asked for SIGSEGV on `sidt`;
+  Linux's behaviour wins.)
+- **CR0.WP**: the kernel honours read-only pages, so a kernel write to a copy-on-write page takes the fault and copies.
+
+The bootstrap CPU prints what it enabled, for example `[CPU] SMEP SMAP UMIP on`, or
+`[CPU] no SMEP, SMAP or UMIP on this CPU`.
+
+## Tests
+- `OCARINA-ABI-USER-MEMORY-OK` (`tools/test/linux_abi_test.c`, step 6): `read`, `uname`, `rt_sigprocmask`,
+  `clock_gettime`, `write`, `sendmsg` (bad header and bad payload) and `execve` (bad path, and a bad argv string in a
+  forked child that must survive) with unmapped, read-only, `PROT_NONE`, kernel, non-canonical and last-canonical-page
+  pointers all return `EFAULT`; a write from a read-only page still works.
+- `OCARINA-ABI-HARDENING-OK` (step 6): forked children `rt_sigreturn` to a non-canonical RIP and install a
+  non-canonical signal handler; each must die from SIGSEGV. With UMIP, `sgdt`/`sidt`/`smsw` must return Linux's dummy
+  values and `str` must raise SIGSEGV. The parent checks `EPERM` for a
+  non-canonical TLS in `clone` and `arch_prctl`, `EINVAL` for `CLONE_NEWUSER`, `clone3` with `CLONE_NEWNS` and with a
+  signal in `flags`, `EPERM` for `MAP_FIXED` at 0, `ENOMEM` for `MAP_FIXED` on the last canonical page, success at
+  64 KiB, and that an ELF with a non-canonical entry point is rejected.
+- `OCARINA-WX-OK` (steps 2 and 3): the page-table self-test above. `OCARINA-RANDOM-KAT-OK` (step 2): the
+  ChaCha20/BLAKE2s known-answer test.
+- `OCARINA-ABI-RANDOM-OK` (step 6): 64 KiB from `/dev/urandom` pass a chi-square test (255 degrees of freedom, limit
+  400), `/dev/random` and blocking and `GRND_NONBLOCK` `getrandom` return data, `GRND_RANDOM | GRND_INSECURE` fails
+  with `EINVAL`, and an exec'd child sees different `AT_RANDOM` bytes. Step 6 boots with RDRAND/RDSEED and also
+  greps `[RANDOM] generator seeded`.
+- `OCARINA-ABI-ASLR-OK` (step 6): `tools/test/aslr_probe.c`, a dynamic PIE that uses the ISO's glibc, prints its
+  executable, loader (`AT_BASE`), stack, `sbrk(0)` and mmap addresses. Two runs must differ in all five; two runs under
+  `personality(ADDR_NO_RANDOMIZE)` must match.
+- `OCARINA-ABI-EXIT-OK` (step 6): forked children exit with an unmapped `clear_child_tid` and from a thread with a
+  read-only one and must exit normally; a child dies holding a process-shared robust mutex while the parent sleeps in
+  `pthread_mutex_lock`, which must return `EOWNERDEAD`.
+- `OCARINA-ABI-IOVEC-OK` (step 6): a second thread flips `iov_base` between a buffer and a kernel address during 2000
+  `preadv` calls, each of which must return the full count or `EFAULT`; `readv` with 1025 entries is `EINVAL`,
+  `sendmsg` with `msg_iovlen = 2^60` is `EMSGSIZE` and a `cmsg_len` past the control buffer is `EINVAL`.
+- Step 15 (`OCARINA-STACK-GUARD-OK`): `make iso-stack-self-test` builds the same ISO with the kernel command line
+  `ocarina.self_test=stack`. After `All subsystems ready` a kernel thread overruns a protected array (the step expects
+  `[EXCEPTION] stack protector`), then `__stack_chk_fail` recurses with 512-byte frames until the guard page: the #DF
+  on its IST stack prints `[EXCEPTION] kernel stack overflow` and `OCARINA-STACK-GUARD-OK`.
+- Steps 3, 6, 9, 10, 11 and 12 boot with `-cpu qemu64,+smep,+smap,+umip,+rdrand,+rdseed`, so any kernel access to user memory outside
+  the helpers halts with `[EXCEPTION]` and fails the step. Steps 2 and 4 keep the default CPU to cover the path without
+  SMAP. Step 6 also greps `[CPU] SMEP SMAP UMIP on`.

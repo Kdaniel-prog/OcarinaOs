@@ -93,23 +93,23 @@ static uint64_t scatter(void *context, uint64_t offset, void *kernel_memory, uin
     return socket_message_scatter(context, offset, kernel_memory, length);
 }
 
-static int64_t tcp_socket_bind(open_file_t *file, const uint8_t *address, uint32_t length) {
+static int64_t tcp_socket_bind(open_file_t *file, const socket_address_t *address) {
     tcp_socket_t *socket = file->private_data;
     ip4_t ip;
     uint16_t port;
     int unspecified;
-    int64_t result = inet_address_parse(address, length, &ip, &port, &unspecified);
+    int64_t result = inet_address_parse(address, &ip, &port, &unspecified);
     if (result < 0) return result;
     synchronize_settings(socket);
     return tcp_bind(socket->connection, ip, port);
 }
 
-static int64_t tcp_socket_connect(open_file_t *file, const uint8_t *address, uint32_t length) {
+static int64_t tcp_socket_connect(open_file_t *file, const socket_address_t *address) {
     tcp_socket_t *socket = file->private_data;
     ip4_t ip;
     uint16_t port;
     int unspecified;
-    int64_t result = inet_address_parse(address, length, &ip, &port, &unspecified);
+    int64_t result = inet_address_parse(address, &ip, &port, &unspecified);
     if (result < 0) return result;
     if (unspecified) return tcp_state(socket->connection) == TCP_CLOSED ? 0 : -EISCONN;
     if (tcp_state(socket->connection) == TCP_CLOSED && tcp_error(socket->connection))
@@ -132,8 +132,7 @@ static int64_t tcp_socket_listen(open_file_t *file, int backlog) {
     return tcp_listen(socket->connection, backlog);
 }
 
-static int64_t tcp_socket_accept(open_file_t *file, uint32_t status_flags, open_file_t **accepted, uint8_t *address,
-                                 uint32_t *address_length) {
+static int64_t tcp_socket_accept(open_file_t *file, uint32_t status_flags, open_file_t **accepted, socket_address_t *peer) {
     tcp_socket_t *listener = file->private_data;
     if (tcp_state(listener->connection) != TCP_LISTEN) return -EINVAL;
     int64_t result = socket_wait(file, ready_accept, 0, 0);
@@ -149,7 +148,7 @@ static int64_t tcp_socket_accept(open_file_t *file, uint32_t status_flags, open_
     ip4_t remote;
     uint16_t port;
     tcp_remote_address(connection, &remote, &port);
-    inet_address_write(address, address_length, remote, port);
+    inet_address_write(peer, remote, port);
     return 0;
 }
 
@@ -196,6 +195,7 @@ static int64_t tcp_socket_receive(open_file_t *file, socket_message_t *message, 
         total += copied;
         if (!copied) {
             if (total) return (int64_t)total;
+            if (tcp_readable_bytes(connection)) return -EFAULT;
             return tcp_error(connection) ? -tcp_take_error(connection) : 0;
         }
         if (total == length || !(flags & MSG_WAITALL) || (flags & MSG_PEEK)) return (int64_t)total;
@@ -210,7 +210,7 @@ static int64_t tcp_socket_shutdown(open_file_t *file, int how) {
     return tcp_shutdown(socket->connection, how != SHUT_WR, how != SHUT_RD);
 }
 
-static int64_t tcp_socket_name(open_file_t *file, uint8_t *address, uint32_t *length, int peer) {
+static int64_t tcp_socket_name(open_file_t *file, socket_address_t *address, int peer) {
     tcp_socket_t *socket = file->private_data;
     ip4_t ip;
     uint16_t port;
@@ -221,29 +221,29 @@ static int64_t tcp_socket_name(open_file_t *file, uint8_t *address, uint32_t *le
     } else {
         tcp_local_address(socket->connection, &ip, &port);
     }
-    inet_address_write(address, length, ip, port);
+    inet_address_write(address, ip, port);
     return 0;
 }
 
-static int64_t tcp_socket_set_option(open_file_t *file, int level, int option, const uint8_t *value, uint32_t length) {
+static int64_t tcp_socket_set_option(open_file_t *file, const socket_option_t *option) {
     tcp_socket_t *socket = file->private_data;
     tcp_settings_t *settings = tcp_connection_settings(socket->connection);
-    if (level == SOL_SOCKET && option == SO_LINGER) {
+    if (option->level == SOL_SOCKET && option->name == SO_LINGER) {
         struct linger linger;
-        if (length < sizeof(linger)) return -EINVAL;
-        memory_copy(&linger, value, sizeof(linger));
+        if (option->length < sizeof(linger)) return -EINVAL;
+        memory_copy(&linger, option->value, sizeof(linger));
         settings->linger_abort = linger.l_onoff && !linger.l_linger;
         return 0;
     }
-    if (level != SOL_TCP) {
-        int64_t result = inet_options_set(&socket->options, level, option, value, length);
+    if (option->level != SOL_TCP) {
+        int64_t result = inet_options_set(&socket->options, option);
         if (result == 0) synchronize_settings(socket);
         return result;
     }
     int integer;
-    int64_t result = inet_option_integer(value, length, &integer);
+    int64_t result = socket_option_integer(option, &integer);
     if (result < 0) return result;
-    switch (option) {
+    switch (option->name) {
     case TCP_NODELAY:  settings->no_delay = integer != 0; break;
     case TCP_CORK:     settings->cork = integer != 0; break;
     case TCP_QUICKACK: break;   // every segment is acknowledged at once, which is quick-ACK mode
@@ -254,7 +254,7 @@ static int64_t tcp_socket_set_option(open_file_t *file, int level, int option, c
     case TCP_KEEPIDLE:
     case TCP_KEEPINTVL:
         if (integer < 1 || integer > 32767) return -EINVAL;
-        if (option == TCP_KEEPIDLE) settings->keepalive_idle_seconds = (uint32_t)integer;
+        if (option->name == TCP_KEEPIDLE) settings->keepalive_idle_seconds = (uint32_t)integer;
         else settings->keepalive_interval_seconds = (uint32_t)integer;
         break;
     case TCP_KEEPCNT:
@@ -268,33 +268,33 @@ static int64_t tcp_socket_set_option(open_file_t *file, int level, int option, c
     return 0;
 }
 
-static int64_t tcp_socket_get_option(open_file_t *file, int level, int option, uint8_t *value, uint32_t *length) {
+static int64_t tcp_socket_get_option(open_file_t *file, socket_option_t *option) {
     tcp_socket_t *socket = file->private_data;
     tcp_connection_t *connection = socket->connection;
     tcp_settings_t *settings = tcp_connection_settings(connection);
-    if (level == SOL_SOCKET) {
-        switch (option) {
-        case SO_ERROR:      return inet_option_put_integer(value, length, tcp_take_error(connection));
-        case SO_ACCEPTCONN: return inet_option_put_integer(value, length, tcp_state(connection) == TCP_LISTEN);
+    if (option->level == SOL_SOCKET) {
+        switch (option->name) {
+        case SO_ERROR:      return socket_option_put_integer(option, tcp_take_error(connection));
+        case SO_ACCEPTCONN: return socket_option_put_integer(option, tcp_state(connection) == TCP_LISTEN);
         case SO_LINGER: {
             struct linger linger = { settings->linger_abort, 0 };
-            if (*length < sizeof(linger)) return -EINVAL;
-            memory_copy(value, &linger, sizeof(linger));
-            *length = sizeof(linger);
+            if (option->length < sizeof(linger)) return -EINVAL;
+            memory_copy(option->value, &linger, sizeof(linger));
+            option->length = sizeof(linger);
             return 0;
         }
         default: break;
         }
     }
-    if (level != SOL_TCP) return inet_options_get(&socket->options, level, option, value, length);
-    switch (option) {
-    case TCP_NODELAY:   return inet_option_put_integer(value, length, settings->no_delay);
-    case TCP_CORK:      return inet_option_put_integer(value, length, settings->cork);
-    case TCP_QUICKACK:  return inet_option_put_integer(value, length, 1);
-    case TCP_MAXSEG:    return inet_option_put_integer(value, length, (int)tcp_maximum_segment_size(connection));
-    case TCP_KEEPIDLE:  return inet_option_put_integer(value, length, (int)settings->keepalive_idle_seconds);
-    case TCP_KEEPINTVL: return inet_option_put_integer(value, length, (int)settings->keepalive_interval_seconds);
-    case TCP_KEEPCNT:   return inet_option_put_integer(value, length, (int)settings->keepalive_probes);
+    if (option->level != SOL_TCP) return inet_options_get(&socket->options, option);
+    switch (option->name) {
+    case TCP_NODELAY:   return socket_option_put_integer(option, settings->no_delay);
+    case TCP_CORK:      return socket_option_put_integer(option, settings->cork);
+    case TCP_QUICKACK:  return socket_option_put_integer(option, 1);
+    case TCP_MAXSEG:    return socket_option_put_integer(option, (int)tcp_maximum_segment_size(connection));
+    case TCP_KEEPIDLE:  return socket_option_put_integer(option, (int)settings->keepalive_idle_seconds);
+    case TCP_KEEPINTVL: return socket_option_put_integer(option, (int)settings->keepalive_interval_seconds);
+    case TCP_KEEPCNT:   return socket_option_put_integer(option, (int)settings->keepalive_probes);
     default:            return -ENOPROTOOPT;
     }
 }
@@ -303,9 +303,7 @@ static int64_t tcp_socket_ioctl(open_file_t *file, uint64_t request, uint64_t ar
     tcp_socket_t *socket = file->private_data;
     if (request == FIONREAD) {
         if (tcp_state(socket->connection) == TCP_LISTEN) return -EINVAL;
-        if (!user_range_valid(argument, sizeof(int32_t))) return -EFAULT;
-        *(int32_t *)argument = (int32_t)tcp_readable_bytes(socket->connection);
-        return 0;
+        return put_user((int32_t)tcp_readable_bytes(socket->connection), argument);
     }
     return network_interface_ioctl(request, argument);
 }

@@ -38,25 +38,25 @@ static int64_t control_card_info(const sound_card_t *card, uint64_t argument) {
     sound_text_copy(info.name, card->name, sizeof(info.name));
     sound_text_copy(info.longname, card->long_name, sizeof(info.longname));
     sound_text_copy(info.mixername, card->mixer_name, sizeof(info.mixername));
-    return sound_copy_to_user(argument, &info, sizeof(info));
+    return copy_to_user(argument, &info, sizeof(info));
 }
 
 static int64_t control_element_list(const sound_card_t *card, uint64_t argument) {
     struct snd_ctl_elem_list list;
-    if (sound_copy_from_user(&list, argument, sizeof(list))) return -EFAULT;
+    if (copy_from_user(&list, argument, sizeof(list))) return -EFAULT;
     list.count = (uint32_t)card->control_count;
     list.used = 0;
     for (uint32_t index = list.offset; index < list.count && list.used < list.space; index++, list.used++) {
         struct snd_ctl_elem_id id;
         element_id_fill(card, (int)index, &id);
-        if (sound_copy_to_user(list.pids + list.used * sizeof(id), &id, sizeof(id))) return -EFAULT;
+        if (copy_to_user(list.pids + list.used * sizeof(id), &id, sizeof(id))) return -EFAULT;
     }
-    return sound_copy_to_user(argument, &list, sizeof(list));
+    return copy_to_user(argument, &list, sizeof(list));
 }
 
 static int64_t control_element_info(const sound_card_t *card, uint64_t argument) {
     struct snd_ctl_elem_info info;
-    if (sound_copy_from_user(&info, argument, sizeof(info))) return -EFAULT;
+    if (copy_from_user(&info, argument, sizeof(info))) return -EFAULT;
     int index = element_find(card, &info.id);
     if (index < 0) return -ENOENT;
     const sound_control_t *control = &card->controls[index];
@@ -68,12 +68,12 @@ static int64_t control_element_info(const sound_card_t *card, uint64_t argument)
     info.owner = -1;
     info.value.integer.max = control->is_switch ? 1 : control->maximum;
     info.value.integer.step = control->is_switch ? 0 : 1;
-    return sound_copy_to_user(argument, &info, sizeof(info));
+    return copy_to_user(argument, &info, sizeof(info));
 }
 
 static int64_t control_element_value(sound_card_t *card, uint64_t argument, int write) {
     static struct snd_ctl_elem_value value;    /* 1224 bytes; ioctls run under the kernel lock */
-    if (sound_copy_from_user(&value, argument, sizeof(value))) return -EFAULT;
+    if (copy_from_user(&value, argument, sizeof(value))) return -EFAULT;
     int index = element_find(card, &value.id);
     if (index < 0) return -ENOENT;
     sound_control_t *control = &card->controls[index];
@@ -89,23 +89,23 @@ static int64_t control_element_value(sound_card_t *card, uint64_t argument, int 
     element_id_fill(card, index, &value.id);
     sound_bytes_zero(&value.value, sizeof(value.value));
     value.value.integer[0] = control->value;
-    return sound_copy_to_user(argument, &value, sizeof(value));
+    return copy_to_user(argument, &value, sizeof(value));
 }
 
 static int64_t control_tlv_read(const sound_card_t *card, uint64_t argument) {
     struct snd_ctl_tlv header;
-    if (sound_copy_from_user(&header, argument, sizeof(header))) return -EFAULT;
+    if (copy_from_user(&header, argument, sizeof(header))) return -EFAULT;
     if (!header.numid || header.numid > (uint32_t)card->control_count) return -ENOENT;
     const sound_control_t *control = &card->controls[header.numid - 1];
     if (control->is_switch) return -ENXIO;
     uint32_t tlv[CONTROL_TLV_WORDS] = { SNDRV_CTL_TLVT_DB_SCALE, 2 * sizeof(uint32_t), (uint32_t)control->decibel_minimum,
                                         (uint32_t)control->decibel_step };
     if (header.length < sizeof(tlv)) return -ENOMEM;
-    return sound_copy_to_user(argument + sizeof(header), tlv, sizeof(tlv));
+    return copy_to_user(argument + sizeof(header), tlv, sizeof(tlv));
 }
 
 static int64_t write_integer(uint64_t argument, int32_t value) {
-    return sound_copy_to_user(argument, &value, sizeof(value));
+    return copy_to_user(argument, &value, sizeof(value));
 }
 
 static int64_t control_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
@@ -119,9 +119,9 @@ static int64_t control_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument
     case SNDRV_CTL_IOCTL_ELEM_READ:        return control_element_value(card, argument, 0);
     case SNDRV_CTL_IOCTL_ELEM_WRITE:       return control_element_value(card, argument, 1);
     case SNDRV_CTL_IOCTL_TLV_READ:         return control_tlv_read(card, argument);
-    case SNDRV_CTL_IOCTL_SUBSCRIBE_EVENTS: return sound_copy_from_user(&device, argument, sizeof(device)) ? -EFAULT : 0;
+    case SNDRV_CTL_IOCTL_SUBSCRIBE_EVENTS: return copy_from_user(&device, argument, sizeof(device)) ? -EFAULT : 0;
     case SNDRV_CTL_IOCTL_PCM_NEXT_DEVICE:
-        if (sound_copy_from_user(&device, argument, sizeof(device))) return -EFAULT;
+        if (copy_from_user(&device, argument, sizeof(device))) return -EFAULT;
         return write_integer(argument, device < 0 ? 0 : CONTROL_NO_DEVICE);
     case SNDRV_CTL_IOCTL_PCM_INFO:         return sound_pcm_card_info(card, argument);
     case SNDRV_CTL_IOCTL_PCM_PREFER_SUBDEVICE: return 0;

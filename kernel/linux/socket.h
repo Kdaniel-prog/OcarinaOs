@@ -4,31 +4,51 @@
 #include "task.h"
 
 #define SOCKET_ADDRESS_MAXIMUM 128   /* sizeof(struct sockaddr_storage) */
+#define SOCKET_OPTION_MAXIMUM  256   /* longest option value the families take */
 
-/* One sendmsg/recvmsg call with kernel copies of the address and the iovec array; iov_base values are checked user pointers. */
+/* A socket address in kernel memory and its length in bytes. */
+typedef struct socket_address {
+    union {
+        uint16_t           family;
+        struct sockaddr_in inet;
+        struct sockaddr_un local;
+        uint8_t            bytes[SOCKET_ADDRESS_MAXIMUM];
+    };
+    uint32_t length;
+} socket_address_t;
+
+/* One send or receive; the iovecs point to checked user memory unless kernel_buffers is set (read and write bounce). */
 typedef struct socket_message {
     const struct iovec *vectors;
     uint64_t            vector_count;
-    uint8_t             address[SOCKET_ADDRESS_MAXIMUM];   /* send: destination; receive: source */
-    uint32_t            address_length;                    /* send: 0 = none; receive: set by the family */
-    uint64_t            control;                           /* receive: user buffer for ancillary data */
+    int                 kernel_buffers;
+    socket_address_t    address;            /* send: destination, length 0 = none; receive: source, set by the family */
+    uint64_t            control;            /* receive: user buffer for ancillary data */
     uint64_t            control_capacity;
-    uint64_t            control_length;                    /* receive: bytes of ancillary data written */
-    int32_t             flags;                             /* receive: MSG_TRUNC, MSG_CTRUNC for msg_flags */
+    uint64_t            control_length;     /* receive: bytes of ancillary data written */
+    int32_t             flags;              /* receive: MSG_TRUNC, MSG_CTRUNC for msg_flags */
 } socket_message_t;
 
-/* NULL entries make the syscall fail with EOPNOTSUPP. Addresses and option values are kernel copies. */
+/* One setsockopt or getsockopt call with a kernel copy of the value; get_option shrinks length to the bytes written. */
+typedef struct socket_option {
+    int      level;
+    int      name;
+    uint32_t length;
+    uint8_t  value[SOCKET_OPTION_MAXIMUM];
+} socket_option_t;
+
+/* NULL entries make the syscall fail with EOPNOTSUPP. */
 typedef struct socket_family_operations {
-    int64_t (*bind)(open_file_t *file, const uint8_t *address, uint32_t length);
-    int64_t (*connect)(open_file_t *file, const uint8_t *address, uint32_t length);
+    int64_t (*bind)(open_file_t *file, const socket_address_t *address);
+    int64_t (*connect)(open_file_t *file, const socket_address_t *address);
     int64_t (*listen)(open_file_t *file, int backlog);
-    int64_t (*accept)(open_file_t *file, uint32_t status_flags, open_file_t **accepted, uint8_t *address, uint32_t *address_length);
+    int64_t (*accept)(open_file_t *file, uint32_t status_flags, open_file_t **accepted, socket_address_t *peer);
     int64_t (*send)(open_file_t *file, socket_message_t *message, int flags);
     int64_t (*receive)(open_file_t *file, socket_message_t *message, int flags);
     int64_t (*shutdown)(open_file_t *file, int how);
-    int64_t (*name)(open_file_t *file, uint8_t *address, uint32_t *length, int peer);
-    int64_t (*set_option)(open_file_t *file, int level, int option, const uint8_t *value, uint32_t length);
-    int64_t (*get_option)(open_file_t *file, int level, int option, uint8_t *value, uint32_t *length);
+    int64_t (*name)(open_file_t *file, socket_address_t *address, int peer);
+    int64_t (*set_option)(open_file_t *file, const socket_option_t *option);
+    int64_t (*get_option)(open_file_t *file, socket_option_t *option);
 } socket_family_operations_t;
 
 /* First member of every non-Unix socket's private data. */
@@ -44,11 +64,14 @@ open_file_t *socket_file_create(const file_operations_t *operations, socket_comm
 int64_t  socket_file_read(open_file_t *file, void *buffer, uint64_t count);
 int64_t  socket_file_write(open_file_t *file, const void *buffer, uint64_t count);
 uint64_t socket_message_length(const socket_message_t *message);
-/* Copy between kernel memory and the message's user buffers at a byte offset; return the bytes copied. */
+/* Copy between kernel memory and the message's buffers at a byte offset; return the bytes copied (fewer on a fault). */
 uint64_t socket_message_gather(const socket_message_t *message, uint64_t offset, void *destination, uint64_t length);
 uint64_t socket_message_scatter(socket_message_t *message, uint64_t offset, const void *source, uint64_t length);
-/* Appends one control message (cmsghdr + data) to the receive buffer; sets MSG_CTRUNC when it does not fit. */
-void     socket_message_put_control(socket_message_t *message, int level, int type, const void *data, uint32_t length);
+/* Appends one control message (a cmsghdr followed by cmsg_len - sizeof(cmsghdr) data bytes); MSG_CTRUNC when it does not fit. */
+void     socket_message_put_control(socket_message_t *message, const struct cmsghdr *control);
+/* Reads an int option value (Linux accepts any length >= 4, and a single byte for some IP options) or writes one back. */
+int64_t  socket_option_integer(const socket_option_t *option, int *result);
+int64_t  socket_option_put_integer(socket_option_t *option, int integer);
 /* Blocks until ready(file) is non-zero: -EAGAIN when nonblocking (or MSG_DONTWAIT) or at SO_RCVTIMEO/SO_SNDTIMEO, -ERESTARTSYS or -EINTR on a signal. */
 int64_t  socket_wait(open_file_t *file, int (*ready)(open_file_t *file), int flags, int sending);
 /* SIOCGIF* and SIOCSIF* on any socket (network_ioctl.c); -ENOTTY for other requests. */

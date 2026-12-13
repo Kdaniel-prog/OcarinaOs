@@ -8,6 +8,7 @@
 #include "platform/limine_requests.h"
 #include "platform/acpi.h"
 #include "cpu/idt.h"
+#include "cpu/exception_table.h"
 #include "cpu/local_apic.h"
 #include "cpu/smp.h"
 #include "cpu/cpu.h"
@@ -20,6 +21,9 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/mm/heap.h"
+#include "../../kernel/lib/random.h"
+#include "../../kernel/mm/kernel_stack.h"
+#include "stack_protector.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/sched/process.h"
 #include "../../kernel/linux/syscall.h"
@@ -150,7 +154,7 @@ static void post_splash_launch(void) {
 
 
 /* ── Kernel entry point ─────────────────────────────────────────────────── */
-void kmain(void) {
+void __attribute__((no_stack_protector)) kmain(void) {
     serial_init();
     fb_set_silent(1);
 
@@ -159,11 +163,15 @@ void kmain(void) {
         { serial_puts("[PMM] FATAL: no memmap\n"); for (;;) __asm__("hlt"); }
     if (!limine_hhdm_request.response)
         { serial_puts("[VMM] FATAL: no HHDM\n");   for (;;) __asm__("hlt"); }
+    if (!LIMINE_BASE_REVISION_SUPPORTED)
+        { serial_puts("[BOOT] FATAL: the bootloader does not support Limine base revision 3\n"); for (;;) __asm__("hlt"); }
 
     pmm_init(limine_memmap_request.response, limine_hhdm_request.response->offset);
     vmm_init(limine_hhdm_request.response->offset);
+    kernel_stack_initialize();
     cpu_initialize_current(0);
     idt_initialize();
+    exception_table_initialize();
     heap_init();
 
     /* ── Interrupt controllers and system tick (ACPI MADT → LAPIC + IOAPIC) ── */
@@ -172,6 +180,8 @@ void kmain(void) {
     local_apic_initialize_bootstrap(acpi_platform()->local_apic_physical_address);
     io_apic_initialize();
     system_timer_initialize();
+    random_initialize();
+    stack_protector_initialize();
     tlb_initialize();
     sched_init();
     smp_initialize(sched_idle);
@@ -299,7 +309,9 @@ void kmain(void) {
     if (linux_compatibility_initialize) linux_compatibility_initialize();
     else serial_puts("[linux] driver compatibility layer: no Linux drivers built in\n");
 
+    vmm_check_kernel_mappings();
     serial_puts("[OcarinaOs] All subsystems ready.\n");
+    stack_self_test_start();
     boot_splash_step(100, "Starting userspace...");
 
     /* ── Launch userspace modules ───────────────────────────────────── */

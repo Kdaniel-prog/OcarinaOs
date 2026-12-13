@@ -4,8 +4,21 @@ section .text
 
 TRAP_FRAME_DEVICE_INTERRUPT equ -1     ; error_code of device interrupt frames (syscalls use 0)
 TRAP_FRAME_CS_OFFSET        equ 144    ; 15 registers, vector, error_code, RIP, then CS
+TRAP_FRAME_VECTOR_OFFSET    equ 120
+EXCEPTION_NMI               equ 2
+EXCEPTION_DOUBLE_FAULT      equ 8
+EXCEPTION_MACHINE_CHECK     equ 18
 
 extern trap_return
+extern user_access_smap_enabled
+
+; Handlers never inherit RFLAGS.AC (user mode or a user-copy helper may have set it), so SMAP stays enforced.
+%macro user_access_close 0
+    test byte [rel user_access_smap_enabled], 1
+    jz %%done
+    clac
+%%done:
+%endmacro
 
 ; ── Device interrupts (vectors 32-255) ─────────────────────────────────────────
 ; Each stub pushes the marker and its vector. A full frame lets the way back to user mode deliver signals and reschedule.
@@ -47,6 +60,7 @@ interrupt_common:
     push r14
     push r15
     cld
+    user_access_close
     mov rdi, rsp
     call interrupt_dispatch     ; void interrupt_dispatch(trap_frame_t *frame)
     test qword [rsp + TRAP_FRAME_CS_OFFSET], 3
@@ -146,9 +160,17 @@ isr_common:
     push r14
     push r15
     cld
+    user_access_close
     mov rbx, cr2                    ; read before anything can block: another thread's fault would overwrite CR2
     test qword [rsp + TRAP_FRAME_CS_OFFSET], 3
     jz .dispatch
+    mov rax, [rsp + TRAP_FRAME_VECTOR_OFFSET]
+    cmp rax, EXCEPTION_NMI          ; NMI, #DF and #MC are fatal and never sleep on the kernel lock
+    je .dispatch
+    cmp rax, EXCEPTION_DOUBLE_FAULT
+    je .dispatch
+    cmp rax, EXCEPTION_MACHINE_CHECK
+    je .dispatch
     call kernel_lock_acquire        ; user-mode faults run personality code (page faults, signals)
 .dispatch:
     mov rdi, rsp

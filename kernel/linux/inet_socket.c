@@ -24,19 +24,6 @@ void inet_options_initialize(inet_options_t *options, uint32_t receive_buffer, u
     options->send_buffer = send_buffer;
 }
 
-int64_t inet_option_integer(const uint8_t *value, uint32_t length, int *result) {
-    if (length >= sizeof(int32_t)) { memory_copy(result, value, sizeof(int32_t)); return 0; }
-    if (length == 1) { *result = value[0]; return 0; }
-    return -EINVAL;
-}
-
-int64_t inet_option_put_integer(uint8_t *value, uint32_t *length, int integer) {
-    if (*length < sizeof(int32_t)) return -EINVAL;
-    memory_copy(value, &integer, sizeof(int32_t));
-    *length = sizeof(int32_t);
-    return 0;
-}
-
 static uint32_t clamp_buffer(int requested, int forced) {
     uint32_t value = requested < 0 ? 0 : (uint32_t)requested;
     if (!forced && value > SOCKET_MAXIMUM_BUFFER) value = SOCKET_MAXIMUM_BUFFER;
@@ -54,11 +41,11 @@ static uint32_t flag_for_option(int option) {
     }
 }
 
-int64_t inet_options_set(inet_options_t *options, int level, int option, const uint8_t *value, uint32_t length) {
-    if (level == SOL_SOCKET && option == SO_BINDTODEVICE) {
+int64_t inet_options_set(inet_options_t *options, const socket_option_t *option) {
+    if (option->level == SOL_SOCKET && option->name == SO_BINDTODEVICE) {
         char name[NETWORK_INTERFACE_NAME_LENGTH] = { 0 };
-        uint32_t copied = length < sizeof(name) - 1 ? length : sizeof(name) - 1;
-        memory_copy(name, value, copied);
+        uint32_t copied = option->length < sizeof(name) - 1 ? option->length : sizeof(name) - 1;
+        memory_copy(name, option->value, copied);
         if (!name[0]) { options->bound_interface_index = 0; return 0; }
         network_interface_t *interface = network_interface_find_by_name(name);
         if (!interface) return -ENODEV;
@@ -66,29 +53,29 @@ int64_t inet_options_set(inet_options_t *options, int level, int option, const u
         return 0;
     }
     int integer;
-    int64_t result = inet_option_integer(value, length, &integer);
-    if (level == SOL_SOCKET) {
-        uint32_t flag = flag_for_option(option);
+    int64_t result = socket_option_integer(option, &integer);
+    if (option->level == SOL_SOCKET) {
+        uint32_t flag = flag_for_option(option->name);
         if (flag) {
             if (result < 0) return result;
             if (integer) options->socket_options |= flag; else options->socket_options &= ~flag;
             return 0;
         }
-        if (option == SO_RCVBUF || option == SO_RCVBUFFORCE) {
+        if (option->name == SO_RCVBUF || option->name == SO_RCVBUFFORCE) {
             if (result < 0) return result;
-            options->receive_buffer = clamp_buffer(integer, option == SO_RCVBUFFORCE);
+            options->receive_buffer = clamp_buffer(integer, option->name == SO_RCVBUFFORCE);
             return 0;
         }
-        if (option == SO_SNDBUF || option == SO_SNDBUFFORCE) {
+        if (option->name == SO_SNDBUF || option->name == SO_SNDBUFFORCE) {
             if (result < 0) return result;
-            options->send_buffer = clamp_buffer(integer, option == SO_SNDBUFFORCE);
+            options->send_buffer = clamp_buffer(integer, option->name == SO_SNDBUFFORCE);
             return 0;
         }
         return -ENOPROTOOPT;
     }
-    if (level != SOL_IP) return -ENOPROTOOPT;
+    if (option->level != SOL_IP) return -ENOPROTOOPT;
     if (result < 0) return result;
-    switch (option) {
+    switch (option->name) {
     case IP_TTL:
         if (integer == -1) integer = 0;
         if (integer < 0 || integer > 255) return -EINVAL;
@@ -105,55 +92,50 @@ int64_t inet_options_set(inet_options_t *options, int level, int option, const u
     }
 }
 
-int64_t inet_options_get(const inet_options_t *options, int level, int option, uint8_t *value, uint32_t *length) {
-    if (level == SOL_SOCKET) {
-        uint32_t flag = flag_for_option(option);
-        if (flag) return inet_option_put_integer(value, length, (options->socket_options & flag) != 0);
-        if (option == SO_RCVBUF) return inet_option_put_integer(value, length, (int)options->receive_buffer);
-        if (option == SO_SNDBUF) return inet_option_put_integer(value, length, (int)options->send_buffer);
-        if (option == SO_BINDTODEVICE) {
+int64_t inet_options_get(const inet_options_t *options, socket_option_t *option) {
+    if (option->level == SOL_SOCKET) {
+        uint32_t flag = flag_for_option(option->name);
+        if (flag) return socket_option_put_integer(option, (options->socket_options & flag) != 0);
+        if (option->name == SO_RCVBUF) return socket_option_put_integer(option, (int)options->receive_buffer);
+        if (option->name == SO_SNDBUF) return socket_option_put_integer(option, (int)options->send_buffer);
+        if (option->name == SO_BINDTODEVICE) {
             network_interface_t *interface = network_interface_find(options->bound_interface_index);
             const char *name = interface ? interface->name : "";
             uint32_t name_length = 0;
             while (name[name_length]) name_length++;
-            if (*length < name_length + 1) return -EINVAL;
-            memory_copy(value, name, name_length + 1);
-            *length = name_length + 1;
+            if (option->length < name_length + 1) return -EINVAL;
+            memory_copy(option->value, name, name_length + 1);
+            option->length = name_length + 1;
             return 0;
         }
         return -ENOPROTOOPT;
     }
-    if (level != SOL_IP) return -ENOPROTOOPT;
-    switch (option) {
-    case IP_TTL:          return inet_option_put_integer(value, length, options->time_to_live ? options->time_to_live : 64);
-    case IP_TOS:          return inet_option_put_integer(value, length, options->type_of_service);
-    case IP_PKTINFO:      return inet_option_put_integer(value, length, options->packet_information);
-    case IP_RECVERR:      return inet_option_put_integer(value, length, options->receive_errors);
-    case IP_MTU_DISCOVER: return inet_option_put_integer(value, length, options->path_mtu_discovery);
+    if (option->level != SOL_IP) return -ENOPROTOOPT;
+    switch (option->name) {
+    case IP_TTL:          return socket_option_put_integer(option, options->time_to_live ? options->time_to_live : 64);
+    case IP_TOS:          return socket_option_put_integer(option, options->type_of_service);
+    case IP_PKTINFO:      return socket_option_put_integer(option, options->packet_information);
+    case IP_RECVERR:      return socket_option_put_integer(option, options->receive_errors);
+    case IP_MTU_DISCOVER: return socket_option_put_integer(option, options->path_mtu_discovery);
     default:              return -ENOPROTOOPT;
     }
 }
 
-int64_t inet_address_parse(const uint8_t *address, uint32_t length, ip4_t *ip, uint16_t *port, int *unspecified) {
-    struct sockaddr_in parsed;
+int64_t inet_address_parse(const socket_address_t *address, ip4_t *ip, uint16_t *port, int *unspecified) {
     *unspecified = 0;
-    if (length >= sizeof(uint16_t)) {
-        uint16_t family;
-        memory_copy(&family, address, sizeof(family));
-        if (family == AF_UNSPEC) { *unspecified = 1; *ip = 0; *port = 0; return 0; }
-        if (family != AF_INET) return -EAFNOSUPPORT;
+    if (address->length >= sizeof(uint16_t)) {
+        if (address->family == AF_UNSPEC) { *unspecified = 1; *ip = 0; *port = 0; return 0; }
+        if (address->family != AF_INET) return -EAFNOSUPPORT;
     }
-    if (length < sizeof(struct sockaddr_in)) return -EINVAL;
-    memory_copy(&parsed, address, sizeof(parsed));
-    *ip = parsed.sin_addr;
-    *port = ntohs(parsed.sin_port);
+    if (address->length < sizeof(struct sockaddr_in)) return -EINVAL;
+    *ip = address->inet.sin_addr;
+    *port = ntohs(address->inet.sin_port);
     return 0;
 }
 
-void inet_address_write(uint8_t *address, uint32_t *length, ip4_t ip, uint16_t port) {
-    struct sockaddr_in written = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr = ip };
-    memory_copy(address, &written, sizeof(written));
-    *length = sizeof(written);
+void inet_address_write(socket_address_t *address, ip4_t ip, uint16_t port) {
+    address->inet = (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = htons(port), .sin_addr = ip };
+    address->length = sizeof(struct sockaddr_in);
 }
 
 /* ── Datagram sockets: UDP and raw ───────────────────────────────────── */
@@ -197,12 +179,12 @@ static int datagram_poll(open_file_t *file) {
     return ready;
 }
 
-static int64_t datagram_bind(open_file_t *file, const uint8_t *address, uint32_t length) {
+static int64_t datagram_bind(open_file_t *file, const socket_address_t *address) {
     datagram_socket_t *socket = file->private_data;
     ip4_t ip;
     uint16_t port;
     int unspecified;
-    int64_t result = inet_address_parse(address, length, &ip, &port, &unspecified);
+    int64_t result = inet_address_parse(address, &ip, &port, &unspecified);
     if (result < 0) return result;
     if (socket->raw) {
         if (ip && !ipv4_address_is_local(ip)) return -EADDRNOTAVAIL;
@@ -213,12 +195,12 @@ static int64_t datagram_bind(open_file_t *file, const uint8_t *address, uint32_t
     return udp_socket_bind(socket->udp, ip, port);
 }
 
-static int64_t datagram_connect(open_file_t *file, const uint8_t *address, uint32_t length) {
+static int64_t datagram_connect(open_file_t *file, const socket_address_t *address) {
     datagram_socket_t *socket = file->private_data;
     ip4_t ip;
     uint16_t port;
     int unspecified;
-    int64_t result = inet_address_parse(address, length, &ip, &port, &unspecified);
+    int64_t result = inet_address_parse(address, &ip, &port, &unspecified);
     if (result < 0) return result;
     if (socket->raw) { socket->raw->remote_address = ip; return 0; }
     apply_udp_options(socket);
@@ -231,9 +213,9 @@ static int64_t datagram_send(open_file_t *file, socket_message_t *message, int f
     datagram_socket_t *socket = file->private_data;
     ip4_t destination = 0;
     uint16_t port = 0;
-    if (message->address_length) {
+    if (message->address.length) {
         int unspecified;
-        int64_t result = inet_address_parse(message->address, message->address_length, &destination, &port, &unspecified);
+        int64_t result = inet_address_parse(&message->address, &destination, &port, &unspecified);
         if (result < 0) return result;
         if (unspecified) destination = 0, port = 0;
         if (socket->udp && destination && !port) return -EINVAL;
@@ -247,7 +229,7 @@ static int64_t datagram_send(open_file_t *file, socket_message_t *message, int f
     if (length > UDP_MAXIMUM_PAYLOAD + (socket->raw ? UDP_HEADER_LENGTH : 0)) return -EMSGSIZE;
     network_packet_t *packet = network_packet_allocate(NETWORK_PACKET_HEADROOM, (uint32_t)length);
     if (!packet) return -ENOBUFS;
-    socket_message_gather(message, 0, packet->data, length);
+    if (socket_message_gather(message, 0, packet->data, length) < length) { network_packet_free(packet); return -EFAULT; }
     ipv4_send_options_t options = send_options_of(socket);
     int result;
     if (socket->raw) {
@@ -272,19 +254,24 @@ static int64_t datagram_receive(open_file_t *file, socket_message_t *message, in
     network_packet_t *packet = queue->head;
     if (!packet) return 0;   // shut down for reading
     uint64_t capacity = socket_message_length(message);
-    uint64_t copied = socket_message_scatter(message, 0, packet->data, packet->length < capacity ? packet->length : capacity);
+    uint64_t wanted = packet->length < capacity ? packet->length : capacity;
+    uint64_t copied = socket_message_scatter(message, 0, packet->data, wanted);
     if (copied < packet->length) message->flags |= MSG_TRUNC;
-    inet_address_write(message->address, &message->address_length, packet->source_address, packet->source_port);
+    inet_address_write(&message->address, packet->source_address, packet->source_port);
     if (socket->options.packet_information) {
         network_interface_t *interface = network_interface_find(packet->interface_index);
-        struct in_pktinfo information = {
-            .ipi_ifindex = packet->interface_index,
-            .ipi_spec_dst = interface && interface->has_address ? interface->ipv4.address : packet->destination_address,
-            .ipi_addr = packet->destination_address,
+        struct { struct cmsghdr header; struct in_pktinfo information; } control = {
+            .header = { .cmsg_len = sizeof(struct cmsghdr) + sizeof(struct in_pktinfo), .cmsg_level = SOL_IP, .cmsg_type = IP_PKTINFO },
+            .information = {
+                .ipi_ifindex = packet->interface_index,
+                .ipi_spec_dst = interface && interface->has_address ? interface->ipv4.address : packet->destination_address,
+                .ipi_addr = packet->destination_address,
+            },
         };
-        socket_message_put_control(message, SOL_IP, IP_PKTINFO, &information, sizeof(information));
+        socket_message_put_control(message, &control.header);
     }
     int64_t result = (flags & MSG_TRUNC) ? (int64_t)packet->length : (int64_t)copied;
+    if (copied < wanted) result = -EFAULT;   // Linux drops the datagram as well
     if (!(flags & MSG_PEEK)) {
         network_packet_t *taken = socket->udp ? udp_socket_take(socket->udp) : network_packet_queue_take(queue);
         network_packet_free(taken);
@@ -299,73 +286,71 @@ static int64_t datagram_shutdown(open_file_t *file, int how) {
     return socket->udp && !socket->udp->remote_port ? -ENOTCONN : 0;
 }
 
-static int64_t datagram_name(open_file_t *file, uint8_t *address, uint32_t *length, int peer) {
+static int64_t datagram_name(open_file_t *file, socket_address_t *address, int peer) {
     datagram_socket_t *socket = file->private_data;
     if (socket->raw) {
         if (peer && !socket->raw->remote_address) return -ENOTCONN;
-        inet_address_write(address, length, peer ? socket->raw->remote_address : socket->raw->local_address, 0);
+        inet_address_write(address, peer ? socket->raw->remote_address : socket->raw->local_address, 0);
         return 0;
     }
     if (peer && !socket->udp->remote_port) return -ENOTCONN;
-    if (peer) inet_address_write(address, length, socket->udp->remote_address, socket->udp->remote_port);
-    else inet_address_write(address, length, socket->udp->local_address, socket->udp->local_port);
+    if (peer) inet_address_write(address, socket->udp->remote_address, socket->udp->remote_port);
+    else inet_address_write(address, socket->udp->local_address, socket->udp->local_port);
     return 0;
 }
 
-static int64_t datagram_set_option(open_file_t *file, int level, int option, const uint8_t *value, uint32_t length) {
+static int64_t datagram_set_option(open_file_t *file, const socket_option_t *option) {
     datagram_socket_t *socket = file->private_data;
-    if (socket->raw && level == SOL_IP && option == IP_HDRINCL) {
+    if (socket->raw && option->level == SOL_IP && option->name == IP_HDRINCL) {
         int integer;
-        int64_t result = inet_option_integer(value, length, &integer);
+        int64_t result = socket_option_integer(option, &integer);
         if (result < 0) return result;
         socket->raw->header_included = integer != 0;
         return 0;
     }
-    if (socket->raw && level == SOL_RAW && option == ICMP_FILTER) {
+    if (socket->raw && option->level == SOL_RAW && option->name == ICMP_FILTER) {
         if (socket->raw->protocol != IPPROTO_ICMP) return -EOPNOTSUPP;
-        if (length < sizeof(uint32_t)) return -EINVAL;
-        memory_copy(&socket->raw->icmp_filter, value, sizeof(uint32_t));
+        if (option->length < sizeof(uint32_t)) return -EINVAL;
+        memory_copy(&socket->raw->icmp_filter, option->value, sizeof(uint32_t));
         return 0;
     }
-    int64_t result = inet_options_set(&socket->options, level, option, value, length);
+    int64_t result = inet_options_set(&socket->options, option);
     if (result == 0 && socket->udp) apply_udp_options(socket);
     if (result == 0 && socket->raw) socket->raw->receive_buffer_limit = socket->options.receive_buffer;
     return result;
 }
 
-static int64_t datagram_get_option(open_file_t *file, int level, int option, uint8_t *value, uint32_t *length) {
+static int64_t datagram_get_option(open_file_t *file, socket_option_t *option) {
     datagram_socket_t *socket = file->private_data;
-    if (level == SOL_SOCKET && option == SO_ERROR) {
+    if (option->level == SOL_SOCKET && option->name == SO_ERROR) {
         int error = datagram_pending_error(socket);
         if (socket->udp) socket->udp->pending_error = 0;
-        return inet_option_put_integer(value, length, error);
+        return socket_option_put_integer(option, error);
     }
-    if (socket->raw && level == SOL_IP && option == IP_HDRINCL)
-        return inet_option_put_integer(value, length, socket->raw->header_included);
-    if (socket->raw && level == SOL_RAW && option == ICMP_FILTER) {
-        if (*length < sizeof(uint32_t)) return -EINVAL;
-        memory_copy(value, &socket->raw->icmp_filter, sizeof(uint32_t));
-        *length = sizeof(uint32_t);
+    if (socket->raw && option->level == SOL_IP && option->name == IP_HDRINCL)
+        return socket_option_put_integer(option, socket->raw->header_included);
+    if (socket->raw && option->level == SOL_RAW && option->name == ICMP_FILTER) {
+        if (option->length < sizeof(uint32_t)) return -EINVAL;
+        memory_copy(option->value, &socket->raw->icmp_filter, sizeof(uint32_t));
+        option->length = sizeof(uint32_t);
         return 0;
     }
-    if (socket->udp && level == SOL_IP && option == IP_MTU) {
+    if (socket->udp && option->level == SOL_IP && option->name == IP_MTU) {
         if (!socket->udp->remote_port) return -ENOTCONN;
         ip4_t source;
         uint32_t mtu;
         if (ipv4_route_source(socket->udp->remote_address, NULL, &source, &mtu) < 0) return -ENOTCONN;
-        return inet_option_put_integer(value, length, (int)mtu);
+        return socket_option_put_integer(option, (int)mtu);
     }
-    return inet_options_get(&socket->options, level, option, value, length);
+    return inet_options_get(&socket->options, option);
 }
 
 static int64_t datagram_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
     datagram_socket_t *socket = file->private_data;
     if (request == FIONREAD) {
         // Linux reports the size of the next datagram, not the whole queue.
-        if (!user_range_valid(argument, sizeof(int32_t))) return -EFAULT;
         network_packet_t *next = receive_queue_of(socket)->head;
-        *(int32_t *)argument = next ? (int32_t)next->length : 0;
-        return 0;
+        return put_user(next ? (int32_t)next->length : 0, argument);
     }
     return network_interface_ioctl(request, argument);
 }

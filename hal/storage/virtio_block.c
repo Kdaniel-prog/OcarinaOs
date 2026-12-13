@@ -4,7 +4,6 @@
 #include "bus/virtio.h"
 #include "mm/dma.h"
 #include "platform/serial.h"
-#include "platform/system_timer.h"
 #include "../../kernel/sched/sched.h"
 #include <stddef.h>
 
@@ -23,7 +22,6 @@
 #define VIRTIO_BLOCK_STATUS_PENDING       0xFF
 #define VIRTIO_BLOCK_SECTOR_SIZE          512
 #define VIRTIO_BLOCK_DEVICE_MAXIMUM       4
-#define VIRTIO_REQUEST_TIMEOUT_TICKS      (5 * SYSTEM_TIMER_TICKS_PER_SECOND)
 
 typedef struct {
     uint32_t type;
@@ -36,6 +34,7 @@ typedef struct {
     virtqueue_t     queue;
     dma_buffer_t    request_page;          /* request header, then the status byte */
     wait_queue_t    completion_wait_queue;
+    int             failed;                /* a request timed out: the device was reset and stays offline */
 } virtio_block_device_t;
 
 static virtio_block_device_t virtio_block_devices[VIRTIO_BLOCK_DEVICE_MAXIMUM];
@@ -57,6 +56,13 @@ static int virtio_block_request_completed(void *context) {
     return virtio_transport_queue_has_used(&((virtio_block_device_t *)context)->queue);
 }
 
+/* After a completed reset the device no longer uses the queue or the buffers (virtio 1.2 section 2.4); the disk stays offline. */
+static int virtio_block_abandon(virtio_block_device_t *device) {
+    serial_puts("[virtio-blk] request timed out, device reset and taken offline\n");
+    device->failed = 1;
+    return virtio_transport_reset(&device->transport) ? -1 : BLOCK_TRANSFER_DEVICE_STUCK;
+}
+
 /* Queues a three-descriptor request (header, data, status) and sleeps until the used-ring interrupt. */
 static int virtio_block_request(block_device_t *block_device, uint64_t first_sector, uint32_t sector_count,
                                 uint64_t buffer_physical_address, uint32_t request_type) {
@@ -66,6 +72,7 @@ static int virtio_block_request(block_device_t *block_device, uint64_t first_sec
     virtio_block_request_header_t *header = (virtio_block_request_header_t *)request_bytes;
     volatile uint8_t *status = request_bytes + VIRTIO_REQUEST_STATUS_OFFSET;
     uint64_t request_physical = device->request_page.physical_address;
+    if (device->failed) return -1;
 
     header->type = request_type;
     header->reserved = 0;
@@ -81,9 +88,9 @@ static int virtio_block_request(block_device_t *block_device, uint64_t first_sec
     virtio_transport_queue_notify(queue);
 
     uint32_t descriptor_index, length;
-    if (!wait_queue_wait_timeout(&device->completion_wait_queue, virtio_block_request_completed, device,
-                                 tick_count + VIRTIO_REQUEST_TIMEOUT_TICKS)) return -1;
-    virtio_transport_queue_next_used(queue, &descriptor_index, &length);
+    if (!block_command_wait(&device->completion_wait_queue, virtio_block_request_completed, device, 0) ||
+        !virtio_transport_queue_next_used(queue, &descriptor_index, &length) || descriptor_index != 0)
+        return virtio_block_abandon(device);
     return *status == VIRTIO_BLOCK_STATUS_OK ? 0 : -1;
 }
 

@@ -9,8 +9,17 @@
 #define VMM_PRESENT   (1ULL << 0)
 #define VMM_WRITABLE  (1ULL << 1)
 #define VMM_USER      (1ULL << 2)
+#define VMM_WRITE_THROUGH (1ULL << 3)
+#define VMM_CACHE_DISABLE (1ULL << 4)
+#define VMM_HUGE      (1ULL << 7)    /* 2 MiB (PD) or 1 GiB (PDPT) leaf */
 #define VMM_NX        (1ULL << 63)
 #define VMM_ADDRESS_MASK 0x000FFFFFFFFFF000ULL   /* physical address bits of a PTE */
+#define VMM_PAGE_SIZE          0x1000ULL
+#define VMM_LARGE_PAGE_SIZE    0x200000ULL
+#define VMM_ENTRIES_PER_TABLE  512
+#define VMM_HIGHER_HALF_FIRST_ENTRY 256
+#define VMM_USER_HALF_END      0x0000800000000000ULL
+#define VMM_SIGN_EXTENSION     0xFFFF000000000000ULL   /* bits 48-63 of every higher-half address */
 
 /* ── Virtual address space layout ───────────────────────────────────────── */
 #define KERNEL_BASE   0xFFFFFFFF80000000ULL   /* kernel -2 GB               */
@@ -55,6 +64,13 @@ uint64_t  *vmm_get_pte(pagemap_t *pml4, uint64_t virt, int create);
  * process (higher-half entries are shared via vmm_new_pagemap).
  */
 uint64_t vmm_map_mmio(uint64_t phys, uint64_t size);
+
+/* Maps firmware tables (ACPI) that base revision 3 leaves out of the HHDM, read-only and NX; returns the HHDM address. */
+void *vmm_map_firmware_memory(uint64_t phys, uint64_t size);
+/* New pagemap with the kernel half plus an identity map of [0, limit) in 2 MiB pages, for UEFI runtime calls. */
+pagemap_t *vmm_new_identity_pagemap(uint64_t limit);
+/* Boot self-test: no lower-half entries, no user bit and no writable+executable page in the kernel half (OCARINA-WX-OK). */
+void vmm_check_kernel_mappings(void);
 
 /* ── Kernel pagemap (set during vmm_init) ────────────────────────────────── */
 extern pagemap_t *kernel_pagemap;

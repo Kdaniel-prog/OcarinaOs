@@ -17,22 +17,23 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `exec.c`, `elf_loader.c/h` | execve: `#!` scripts, ELF64 static and `PT_INTERP` (dynamic loader) images, the initial stack with argv/envp/auxv |
 | `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise. |
 | `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
-| `futex.c` | FUTEX_WAIT/WAKE/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared), robust list cleanup on exit |
+| `futex.c` | FUTEX_WAIT/WAKE/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared), robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec |
 | `fd.c/h` | Open file objects (shared by `dup` and `fork`), fd tables with `FD_CLOEXEC`, `file_wait_ready` |
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
 | `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c`, `socket.h` | 16 KiB pipes; AF_UNIX stream sockets with `SCM_RIGHTS`; generic socket syscalls that dispatch to a socket family ([Sockets](#sockets)) |
 | `inet_socket.c/h`, `tcp_socket.c`, `network_ioctl.c` | AF_INET families (UDP and raw, TCP) over `kernel/net`, `SIOCGIF*`/`SIOCSIF*` ioctls ([network-stack.md](network-stack.md)) |
 | `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create |
-| `time.c`, `system_syscalls.c` | clocks, nanosleep, clock setting and NTP adjustment; uname, sysinfo, rlimits, getrandom |
+| `time.c`, `system_syscalls.c` | clocks, nanosleep, clock setting and NTP adjustment; uname, sysinfo, rlimits, getrandom (ChaCha20 generator, [security.md](security.md#random-numbers-sec-5)) |
+| `umip.c` | SGDT/SIDT/SMSW emulation under UMIP, like Linux |
 | `scheduler_syscalls.c` | sched_yield, affinity, getcpu, nice; the signal check for interrupt returns ([scheduler.md](scheduler.md)) |
 | `wait.c/h` | The block and wake primitive (see Blocking) |
 
 ## Syscall coverage
 | Area | Syscalls | Status |
 |------|----------|--------|
-| Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT), clone3, set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
+| Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT; SYSVSEM, PTRACE, UNTRACED, DETACHED and IO are accepted; namespace, pidfd and cgroup flags fail with `EINVAL`), clone3, set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
 | Futex | futex: WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, with and without FUTEX_PRIVATE_FLAG | done; no PI futexes |
-| Processes | fork, vfork, execve, execveat, wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME), getrusage | done |
+| Processes | fork, vfork, execve, execveat, personality (ADDR_NO_RANDOMIZE), wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME), getrusage | done |
 | Scheduling | sched_yield, sched_setaffinity, sched_getaffinity (real 64-CPU masks), getcpu, getpriority, setpriority (nice per thread, EEVDF weights) | done; no SCHED_FIFO/SCHED_RR |
 | Credentials | getuid/getgid/geteuid/getegid, setuid/setgid/setreuid/setregid/setresuid/setresgid, getresuid/getresgid, getgroups | single user: values are stored, nothing is checked |
 | Signals | rt_sigaction (SA_SIGINFO, SA_RESTART, SA_NODEFER, SA_RESETHAND, SA_ONSTACK, SA_RESTORER), rt_sigprocmask, rt_sigpending, rt_sigtimedwait, rt_sigsuspend, rt_sigreturn, sigaltstack, kill (pid, 0, -1, -pgid) | done; SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGTRAP from CPU faults; SIGCHLD on child exit |
@@ -46,6 +47,11 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | OcarinaOs | 400 `shm_create` | private extension for the compositor's shared buffers |
 
 Unknown syscall numbers return `-ENOSYS`.
+
+**User memory and hostile input.** Syscalls touch user memory only through `copy_from_user`, `copy_to_user` and
+friends, which return `-EFAULT` for bad pointers, and every return to user mode checks the register state. The
+address-space limit is `USER_SPACE_END = 0x7FFFFFFFF000` and `MAP_FIXED` below 64 KiB fails with `EPERM`. See
+[security.md](security.md).
 
 ## Threads and processes
 `clone` with `CLONE_VM` shares the address space. Without it, the child gets a copy (`address_space_clone`): private
@@ -63,8 +69,11 @@ returns the group leader's pid, and `exit_group` or a fatal signal ends every th
 thread in `switch_to` (`kernel/sched/sched.c`).
 
 `execve` reads the file from the VFS and replaces the address space. It closes `FD_CLOEXEC` descriptors, resets
-handled signals to default and wakes a `vfork` parent. On exit, a thread clears and futex-wakes `clear_child_tid` and
-walks its robust list. Then the process becomes a zombie, orphaned children are detached (zombies among them are freed; there is no init reaper yet), and the parent gets
+handled signals to default and wakes a `vfork` parent. At exit and at exec a thread does what Linux's `mm_release` does
+(`linux_thread_release_user_memory`): it walks its robust list (at most 2048 entries) and marks every lock word it still
+owns with `FUTEX_OWNER_DIED`, waking one waiter; then, if another thread or a `vfork` parent shares the memory, it writes 0
+to `clear_child_tid` and futex-wakes it. Both fields are cleared first, and a fault on either write is skipped, so a bad
+address cannot crash the kernel or reach the next image. Then the process becomes a zombie, orphaned children are detached (zombies among them are freed; there is no init reaper yet), and the parent gets
 SIGCHLD and is woken in `wait4`.
 
 ## Signals
@@ -80,6 +89,22 @@ SIGILL or SIGTRAP through `idt_set_exception_hook`.
 mapped on first touch by `address_space_handle_fault`. File mappings read from the vnode on fault. `MAP_SHARED` file
 mappings of mappable vnodes (memfd, `/dev/shm`, `/dev/fb0`) map the backing pages themselves, so writes show up in the
 file. `brk` grows a dedicated heap region.
+
+**Layout and ASLR (SEC-6).** Every `execve` picks a new layout (`address_space_choose_layout`) with the same entropy
+as Linux x86-64:
+
+| Region | Fixed layout (`ADDR_NO_RANDOMIZE`) | Random part |
+|--------|------------------------------------|-------------|
+| PIE executable | `0x555555554000` (Linux `ELF_ET_DYN_BASE`) | + 28 bits of pages (up to 1 TiB), Linux `arch_mmap_rnd` |
+| mmap area (top-down) | below `0x7F0000000000` | − 28 bits of pages |
+| dynamic loader (`PT_INTERP`) | at the mmap top, just above the mmap area | moves with the mmap top |
+| initial stack | ends at `0x7FFFFFFFF000` | − 22 bits of pages (up to 16 GiB, `STACK_RND_MASK`), then a 16-byte-aligned gap below 8 KiB (`arch_align_stack`) |
+| brk heap | right after the image | + 18 bits of pages (up to 1 GiB, Linux 6.9+ `arch_randomize_brk`) |
+
+Non-PIE (`ET_EXEC`) images stay at their link address. The bits come from the kernel random generator
+([security.md](security.md#random-numbers-sec-5)). `personality(2)` (syscall 135) stores the value per process,
+inherited by `fork` and kept across `execve`; only `ADDR_NO_RANDOMIZE` has an effect (Wine's preloader and
+`setarch -R` use it). The base is page-aligned only: segments with `p_align` above 4 KiB are not aligned further.
 
 ## Blocking
 `wait.c` is the one block/wake primitive of the personality. It sits on two scheduler calls:
@@ -148,7 +173,5 @@ use the 40-byte `struct ifreq`: `SIOCGIFNAME`, `SIOCGIFCONF`, `SIOCGIFFLAGS`, `S
   from the CMOS clock. There is no vDSO, so `clock_gettime` is a syscall and takes the kernel lock.
 - Kernel-side AF_UNIX peers (the in-kernel Wayland server) are re-polled every tick.
 - No FIFOs (`mknod`, `mkfifo`), no `statfs`, no `inotify`, no `signalfd`, no ptrace, no namespaces.
-- `getrandom` uses xorshift seeded from the TSC. It is not cryptographic.
 - Threads run on all CPUs, but kernel code runs under one kernel lock, so syscalls are serialized
-  ([scheduler.md](scheduler.md)). User structures are read in place, sometimes twice (SEC-2); another thread on another
-  CPU can change them in between.
+  ([scheduler.md](scheduler.md)).

@@ -9,6 +9,8 @@
 #include "mm/pmm.h"
 #include "core/kernel_services.h"
 #include "mm/heap.h"
+#include "lib/random.h"
+#include "sched/sched.h"
 #include <stdint.h>
 
 #define POLLIN  0x001
@@ -30,6 +32,42 @@ static vnode_ops_t null_ops = {
     .read  = null_read,
     .write = null_write,
 };
+
+/* ── /dev/random, /dev/urandom (Linux 5.18+: both read the same generator, /dev/random waits until it is seeded) ── */
+#define RANDOM_DEVICE_MAJOR        1
+#define RANDOM_DEVICE_MINOR        8
+#define URANDOM_DEVICE_MINOR       9
+
+static int random_device_sleep(uint64_t deadline) {
+    sched_block_current(deadline);
+    return 0;
+}
+
+static int64_t urandom_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
+    (void)vnode; (void)offset;
+    random_bytes(buffer, length);
+    return (int64_t)length;
+}
+
+static int64_t random_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
+    while (!random_is_seeded()) random_collect_timer_entropy(random_device_sleep);
+    return urandom_read(vnode, buffer, offset, length);
+}
+
+/* Written data is mixed in without entropy credit, as on Linux. */
+static int64_t random_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
+    (void)vnode; (void)offset;
+    random_add_entropy(buffer, length, 0);
+    return (int64_t)length;
+}
+
+static vnode_ops_t random_operations  = { .read = random_read,  .write = random_write };
+static vnode_ops_t urandom_operations = { .read = urandom_read, .write = random_write };
+
+static void random_device_create(vnode_t *directory, const char *name, vnode_ops_t *operations, uint32_t minor) {
+    vnode_t *node = ramfs_create_node(directory, name, VFS_TYPE_CHR, operations, NULL);
+    if (node) node->represented_device = vfs_device_encode(RANDOM_DEVICE_MAJOR, minor);
+}
 
 /* ── /dev/zero ───────────────────────────────────────────────────── */
 
@@ -311,6 +349,8 @@ void devfs_init(vnode_t *dev_dir) {
     clipboard_init();
     ramfs_create_node(dev_dir, "null",      VFS_TYPE_CHR, &null_ops,      NULL);
     ramfs_create_node(dev_dir, "zero",      VFS_TYPE_CHR, &zero_ops,      NULL);
+    random_device_create(dev_dir, "random", &random_operations, RANDOM_DEVICE_MINOR);
+    random_device_create(dev_dir, "urandom", &urandom_operations, URANDOM_DEVICE_MINOR);
     ramfs_create_node(dev_dir, "serial",    VFS_TYPE_CHR, &serial_ops,    NULL);
     ramfs_create_node(dev_dir, "clipboard", VFS_TYPE_CHR, &clipboard_ops, NULL);
     ramfs_create_node(dev_dir, "fb0",       VFS_TYPE_CHR, &fb0_ops,       NULL);

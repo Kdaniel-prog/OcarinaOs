@@ -44,13 +44,10 @@ typedef struct {
 
 void    inet_options_initialize(inet_options_t *options, uint32_t receive_buffer, uint32_t send_buffer);
 /* SOL_SOCKET and SOL_IP options common to all AF_INET sockets; -ENOPROTOOPT when the option is not one of them. */
-int64_t inet_options_set(inet_options_t *options, int level, int option, const uint8_t *value, uint32_t length);
-int64_t inet_options_get(const inet_options_t *options, int level, int option, uint8_t *value, uint32_t *length);
+int64_t inet_options_set(inet_options_t *options, const socket_option_t *option);
+int64_t inet_options_get(const inet_options_t *options, socket_option_t *option);
 /* Parses a sockaddr_in; AF_UNSPEC is reported as *unspecified (connect uses it to disconnect). */
-int64_t inet_address_parse(const uint8_t *address, uint32_t length, ip4_t *ip, uint16_t *port, int *unspecified);
-void    inet_address_write(uint8_t *address, uint32_t *length, ip4_t ip, uint16_t port);
-/* Copies a user-visible int option value (Linux accepts any length >= 4, and a single byte for some IP options). */
-int64_t inet_option_integer(const uint8_t *value, uint32_t length, int *result);
-int64_t inet_option_put_integer(uint8_t *value, uint32_t *length, int integer);
+int64_t inet_address_parse(const socket_address_t *address, ip4_t *ip, uint16_t *port, int *unspecified);
+void    inet_address_write(socket_address_t *address, ip4_t ip, uint16_t port);
 
 int tcp_socket_create(uint32_t status_flags, open_file_t **file);

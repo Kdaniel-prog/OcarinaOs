@@ -8,8 +8,12 @@
 #include <stddef.h>
 
 #define SOCKET_ADDRESS_FAMILY_SIZE sizeof(uint16_t)
-#define IOV_MAXIMUM                1024   /* UIO_MAXIOV */
-#define IOV_ON_STACK               8
+#define SOCKET_CONTROL_MAXIMUM   (128 * 1024)     /* Linux optmem_max default: larger control data gets ENOBUFS */
+#define SOCKET_BOUNCE_SIZE       4096             /* AF_UNIX payload moves between user memory and the ring in chunks of this size */
+#define SOCKET_SMALL_VECTOR_COUNT 8               /* Linux UIO_FASTIOV: shorter iovec arrays stay on the stack */
+#define UIO_MAXIOV               1024
+#define SCM_MAX_FD               253
+#define MAX_RW_COUNT             0x7FFFF000ULL    /* Linux caps one transfer at INT_MAX rounded down to a page */
 
 /* ── AF_UNIX stream sockets ──────────────────────────────────────────── */
 
@@ -90,9 +94,7 @@ static int64_t unix_write(open_file_t *file, const void *buffer, uint64_t count)
 
 static int64_t unix_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
     if (request != FIONREAD) return -ENOTTY;
-    if (!user_range_valid(argument, sizeof(int32_t))) return -EFAULT;
-    *(int32_t *)argument = (int32_t)ring_used(file->private_data);
-    return 0;
+    return put_user((int32_t)ring_used(file->private_data), argument);
 }
 
 static void unix_release(open_file_t *file) {
@@ -143,48 +145,85 @@ open_file_t *socket_file_create(const file_operations_t *operations, socket_comm
     return file;
 }
 
+int64_t socket_option_integer(const socket_option_t *option, int *result) {
+    if (option->length >= sizeof(int32_t)) { memory_copy(result, option->value, sizeof(int32_t)); return 0; }
+    if (option->length == 1) { *result = option->value[0]; return 0; }
+    return -EINVAL;
+}
+
+int64_t socket_option_put_integer(socket_option_t *option, int integer) {
+    if (option->length < sizeof(int32_t)) return -EINVAL;
+    memory_copy(option->value, &integer, sizeof(int32_t));
+    option->length = sizeof(int32_t);
+    return 0;
+}
+
+/* ── Payload: iovecs ─────────────────────────────────────────────────── */
+
+typedef struct {
+    const struct iovec *vectors;
+    uint64_t            count;
+    uint64_t            index;            /* current iovec */
+    uint64_t            offset;           /* bytes of it already moved */
+    int                 kernel_buffers;   /* iov_base points to kernel memory */
+    int                 fault;            /* the last vector_copy stopped at a user page that faulted */
+} vector_cursor_t;
+
+/* Moves up to length bytes between buffer and the iovecs; stops before the piece that faults. */
+static uint64_t vector_copy(vector_cursor_t *cursor, uint8_t *buffer, uint64_t length, int to_vectors) {
+    uint64_t done = 0;
+    cursor->fault = 0;
+    while (done < length && cursor->index < cursor->count) {
+        const struct iovec *vector = &cursor->vectors[cursor->index];
+        uint64_t piece = vector->iov_len - cursor->offset;
+        if (piece > length - done) piece = length - done;
+        uint64_t address = vector->iov_base + cursor->offset;
+        if (cursor->kernel_buffers) {
+            if (to_vectors) memory_copy((void *)address, buffer + done, piece);
+            else memory_copy(buffer + done, (const void *)address, piece);
+        } else if ((to_vectors ? copy_to_user(address, buffer + done, piece) : copy_from_user(buffer + done, address, piece)) < 0) {
+            cursor->fault = 1;
+            break;
+        }
+        done += piece;
+        cursor->offset += piece;
+        if (cursor->offset == vector->iov_len) { cursor->index++; cursor->offset = 0; }
+    }
+    return done;
+}
+
 uint64_t socket_message_length(const socket_message_t *message) {
     uint64_t total = 0;
     for (uint64_t index = 0; index < message->vector_count; index++) total += message->vectors[index].iov_len;
     return total;
 }
 
-/* Walks the iovecs from byte offset; to_user selects the copy direction. */
-static uint64_t socket_message_copy(const socket_message_t *message, uint64_t offset, uint8_t *kernel_memory, uint64_t length,
-                                    int to_user) {
-    uint64_t done = 0;
-    for (uint64_t index = 0; index < message->vector_count && done < length; index++) {
-        const struct iovec *vector = &message->vectors[index];
-        if (offset >= vector->iov_len) { offset -= vector->iov_len; continue; }
-        uint64_t piece = vector->iov_len - offset;
-        if (piece > length - done) piece = length - done;
-        uint8_t *user = (uint8_t *)(vector->iov_base + offset);
-        if (to_user) memory_copy(user, kernel_memory + done, piece);
-        else memory_copy(kernel_memory + done, user, piece);
-        done += piece;
-        offset = 0;
-    }
-    return done;
+static vector_cursor_t message_cursor(const socket_message_t *message, uint64_t offset) {
+    vector_cursor_t cursor = { .vectors = message->vectors, .count = message->vector_count, .kernel_buffers = message->kernel_buffers };
+    while (cursor.index < cursor.count && offset >= cursor.vectors[cursor.index].iov_len) offset -= cursor.vectors[cursor.index++].iov_len;
+    cursor.offset = offset;
+    return cursor;
 }
 
 uint64_t socket_message_gather(const socket_message_t *message, uint64_t offset, void *destination, uint64_t length) {
-    return socket_message_copy(message, offset, destination, length, 0);
+    vector_cursor_t cursor = message_cursor(message, offset);
+    return vector_copy(&cursor, destination, length, 0);
 }
 
 uint64_t socket_message_scatter(socket_message_t *message, uint64_t offset, const void *source, uint64_t length) {
-    return socket_message_copy(message, offset, (uint8_t *)source, length, 1);
+    vector_cursor_t cursor = message_cursor(message, offset);
+    return vector_copy(&cursor, (uint8_t *)source, length, 1);
 }
 
-void socket_message_put_control(socket_message_t *message, int level, int type, const void *data, uint32_t length) {
-    uint64_t needed = sizeof(struct cmsghdr) + length;
-    if (!message->control || message->control_capacity < message->control_length + needed) { message->flags |= MSG_CTRUNC; return; }
-    struct cmsghdr header = { .cmsg_len = needed, .cmsg_level = level, .cmsg_type = type };
-    uint8_t *destination = (uint8_t *)(message->control + message->control_length);
-    memory_copy(destination, &header, sizeof(header));
-    memory_copy(destination + sizeof(header), data, length);
-    uint64_t aligned = CMSG_ALIGN(needed);
-    message->control_length += aligned < message->control_capacity - message->control_length ? aligned
-                                                                                               : message->control_capacity - message->control_length;
+void socket_message_put_control(socket_message_t *message, const struct cmsghdr *control) {
+    uint64_t room = message->control_capacity - message->control_length;
+    if (!message->control || room < control->cmsg_len ||
+        copy_to_user(message->control + message->control_length, control, control->cmsg_len) < 0) {
+        message->flags |= MSG_CTRUNC;
+        return;
+    }
+    uint64_t aligned = CMSG_ALIGN(control->cmsg_len);
+    message->control_length += aligned < room ? aligned : room;
 }
 
 int64_t socket_wait(open_file_t *file, int (*ready)(open_file_t *file), int flags, int sending) {
@@ -200,15 +239,16 @@ int64_t socket_wait(open_file_t *file, int (*ready)(open_file_t *file), int flag
     }
 }
 
+/* read and write already bounced the payload into kernel memory (file_syscalls.c). */
 int64_t socket_file_read(open_file_t *file, void *buffer, uint64_t count) {
     struct iovec vector = { (uint64_t)buffer, count };
-    socket_message_t message = { .vectors = &vector, .vector_count = 1 };
+    socket_message_t message = { .vectors = &vector, .vector_count = 1, .kernel_buffers = 1 };
     return family_of(file)->receive(file, &message, 0);
 }
 
 int64_t socket_file_write(open_file_t *file, const void *buffer, uint64_t count) {
     struct iovec vector = { (uint64_t)buffer, count };
-    socket_message_t message = { .vectors = &vector, .vector_count = 1 };
+    socket_message_t message = { .vectors = &vector, .vector_count = 1, .kernel_buffers = 1 };
     return deliver_looped_back_frames(family_of(file)->send(file, &message, 0));
 }
 
@@ -225,23 +265,12 @@ static int install_socket(open_file_t *file, uint64_t type) {
     return fd_install(linux_current_process()->files, file, 0, (type & SOCK_CLOEXEC) != 0);
 }
 
-static int64_t copy_address_in(uint64_t address, uint64_t length, uint8_t *buffer) {
-    if (length > SOCKET_ADDRESS_MAXIMUM) return -EINVAL;
-    if (length && !user_range_valid(address, length)) return -EFAULT;
-    memory_copy(buffer, (const void *)address, length);
-    return 0;
-}
-
-/* move_addr_to_user: copies at most the caller's capacity and reports the real length. */
-static int64_t copy_address_out(uint64_t address, uint64_t length_address, const uint8_t *buffer, uint32_t length) {
-    if (!address || !length_address) return 0;
-    if (!user_range_valid(length_address, sizeof(int32_t))) return -EFAULT;
-    int32_t capacity = *(int32_t *)length_address;
-    if (capacity < 0) return -EINVAL;
-    uint32_t copied = (uint32_t)capacity < length ? (uint32_t)capacity : length;
-    if (copied && !user_range_valid(address, copied)) return -EFAULT;
-    memory_copy((void *)address, buffer, copied);
-    *(int32_t *)length_address = (int32_t)length;
+static int unix_socket_create(int type, uint32_t status_flags, open_file_t **file) {
+    if (type != SOCK_STREAM) return -EPROTONOSUPPORT;
+    unix_sock_t *socket = unix_sock_alloc();
+    if (!socket) return -ENOMEM;
+    *file = unix_file_create(socket, status_flags);
+    if (!*file) { unix_sock_free(socket); return -ENOMEM; }
     return 0;
 }
 
@@ -252,16 +281,9 @@ static int64_t sys_socket(uint64_t domain, uint64_t type, uint64_t protocol) {
     open_file_t *file = NULL;
     int result;
     switch (domain) {
-    case AF_UNIX: {
-        if (kind != SOCK_STREAM) return -EPROTONOSUPPORT;
-        unix_sock_t *socket = unix_sock_alloc();
-        if (!socket) return -ENOMEM;
-        file = unix_file_create(socket, status);
-        if (!file) { unix_sock_free(socket); return -ENOMEM; }
-        return install_socket(file, type);
-    }
-    case AF_INET:    result = inet_socket_create(kind, (int)protocol, status, &file); break;
-    default:         return -EAFNOSUPPORT;
+    case AF_UNIX: result = unix_socket_create(kind, status, &file); break;
+    case AF_INET: result = inet_socket_create(kind, (int)protocol, status, &file); break;
+    default:      return -EAFNOSUPPORT;
     }
     if (result < 0) return result;
     return install_socket(file, type);
@@ -271,7 +293,6 @@ static int64_t sys_socketpair(uint64_t domain, uint64_t type, uint64_t protocol,
     (void)protocol;
     if (domain != AF_UNIX) return domain == AF_INET ? -EOPNOTSUPP : -EAFNOSUPPORT;
     if ((type & SOCK_TYPE_MASK) != SOCK_STREAM) return -EPROTONOSUPPORT;
-    if (!user_range_valid(pair_address, 2 * sizeof(int32_t))) return -EFAULT;
     unix_sock_t *first = unix_sock_alloc();
     unix_sock_t *second = unix_sock_alloc();
     open_file_t *first_file = first ? unix_file_create(first, (uint32_t)type & O_NONBLOCK) : NULL;
@@ -284,24 +305,59 @@ static int64_t sys_socketpair(uint64_t domain, uint64_t type, uint64_t protocol,
     first->state = second->state = SOCK_ST_CONNECTED;
     first->peer = second;
     second->peer = first;
+    fd_table_t *files = linux_current_process()->files;
     int first_fd = install_socket(first_file, type);
     if (first_fd < 0) { open_file_release(second_file); return first_fd; }
     int second_fd = install_socket(second_file, type);
-    if (second_fd < 0) { fd_close(linux_current_process()->files, first_fd); return second_fd; }
-    ((int32_t *)pair_address)[0] = first_fd;
-    ((int32_t *)pair_address)[1] = second_fd;
+    if (second_fd < 0) { fd_close(files, first_fd); return second_fd; }
+    int32_t pair[2] = { first_fd, second_fd };
+    if (copy_to_user(pair_address, pair, sizeof(pair)) < 0) {
+        fd_close(files, first_fd);
+        fd_close(files, second_fd);
+        return -EFAULT;
+    }
+    return 0;
+}
+
+/* ── Socket addresses (Linux move_addr_to_kernel / move_addr_to_user) ── */
+
+static int socket_address_from_user(socket_address_t *address, uint64_t user_address, uint64_t length) {
+    if ((uint32_t)length > SOCKET_ADDRESS_MAXIMUM) return -EINVAL;   /* addrlen is an int: negative values are huge here */
+    address->length = (uint32_t)length;
+    return copy_from_user(address->bytes, user_address, address->length);
+}
+
+/* Copies at most the caller's capacity, then reports the full length; NULL stands for an empty address. */
+static int socket_address_to_user(const socket_address_t *address, uint64_t user_address, uint64_t user_length_address) {
+    int32_t capacity;
+    if (get_user(capacity, user_length_address) < 0) return -EFAULT;
+    int32_t length = address ? (int32_t)address->length : 0;
+    if (capacity > length) capacity = length;
+    if (capacity < 0) return -EINVAL;
+    if (capacity && copy_to_user(user_address, address->bytes, (uint64_t)capacity) < 0) return -EFAULT;
+    return put_user(length, user_length_address);
+}
+
+/* The socket's own address, or its peer's (Linux getname). */
+static int64_t socket_address_build(open_file_t *file, int peer, socket_address_t *address) {
+    memory_set(address, 0, sizeof(*address));
+    if (is_family_socket(file)) return family_of(file)->name ? family_of(file)->name(file, address, peer) : -EOPNOTSUPP;
+    unix_sock_t *socket = file->private_data;
+    if (peer && !socket->peer) return -ENOTCONN;
+    const char *path = peer ? socket->peer->path : socket->path;
+    address->local.sun_family = AF_UNIX;
+    string_copy(address->local.sun_path, path, sizeof(address->local.sun_path));
+    address->length = (uint32_t)(SOCKET_ADDRESS_FAMILY_SIZE + (path[0] ? string_length(path) + 1 : 0));
     return 0;
 }
 
 /* Socket path in the kernel namespace: absolute file path, or "@name" for the abstract namespace. */
-static int unix_address_path(uint64_t address, uint64_t length, char *path) {
-    if (length <= SOCKET_ADDRESS_FAMILY_SIZE || length > sizeof(struct sockaddr_un)) return -EINVAL;
-    if (!user_range_valid(address, length)) return -EFAULT;
-    const struct sockaddr_un *unix_address = (const struct sockaddr_un *)address;
-    if (unix_address->sun_family != AF_UNIX) return -EINVAL;
-    uint64_t path_length = length - SOCKET_ADDRESS_FAMILY_SIZE;
-    char name[sizeof(unix_address->sun_path) + 1];
-    memory_copy(name, unix_address->sun_path, path_length);
+static int unix_address_path(const socket_address_t *address, char *path) {
+    if (address->length <= SOCKET_ADDRESS_FAMILY_SIZE || address->length > sizeof(struct sockaddr_un)) return -EINVAL;
+    if (address->local.sun_family != AF_UNIX) return -EINVAL;
+    uint64_t path_length = address->length - SOCKET_ADDRESS_FAMILY_SIZE;
+    char name[sizeof(address->local.sun_path) + 1];
+    memory_copy(name, address->local.sun_path, path_length);
     name[path_length] = '\0';
     if (name[0] == '\0') {
         path[0] = '@';
@@ -317,20 +373,18 @@ static int unix_address_path(uint64_t address, uint64_t length, char *path) {
     return 0;
 }
 
-static int64_t sys_bind(int64_t fd, uint64_t address, uint64_t length) {
+static int64_t sys_bind(int64_t fd, uint64_t user_address, uint64_t length) {
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
-    if (is_family_socket(file)) {
-        uint8_t buffer[SOCKET_ADDRESS_MAXIMUM];
-        int64_t result = copy_address_in(address, length, buffer);
-        if (result < 0) return result;
-        return family_of(file)->bind ? family_of(file)->bind(file, buffer, (uint32_t)length) : -EOPNOTSUPP;
-    }
+    socket_address_t address;
+    int result = socket_address_from_user(&address, user_address, length);
+    if (result < 0) return result;
+    if (is_family_socket(file)) return family_of(file)->bind ? family_of(file)->bind(file, &address) : -EOPNOTSUPP;
     unix_sock_t *socket = file->private_data;
     if (socket->state != SOCK_ST_UNBOUND || socket->path[0]) return -EINVAL;
     char path[UNIX_PATH_MAX + 1];
-    int result = unix_address_path(address, length, path);
+    result = unix_address_path(&address, path);
     if (result < 0) return result;
     if (unix_sock_find(path)) return -EADDRINUSE;
     string_copy(socket->path, path, UNIX_PATH_MAX);
@@ -348,22 +402,12 @@ static int64_t sys_listen(int64_t fd, int64_t backlog) {
     return 0;
 }
 
-static int64_t sys_connect(int64_t fd, uint64_t address, uint64_t length) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    if (!file) return error;
-    if (is_family_socket(file)) {
-        uint8_t buffer[SOCKET_ADDRESS_MAXIMUM];
-        int64_t result = copy_address_in(address, length, buffer);
-        if (result < 0) return result;
-        if (!family_of(file)->connect) return -EOPNOTSUPP;
-        return deliver_looped_back_frames(family_of(file)->connect(file, buffer, (uint32_t)length));
-    }
+static int64_t unix_connect(open_file_t *file, const socket_address_t *address) {
     unix_sock_t *client = file->private_data;
     if (client->state == SOCK_ST_CONNECTED) return -EISCONN;
     if (client->state != SOCK_ST_UNBOUND) return -EINVAL;
     char path[UNIX_PATH_MAX + 1];
-    int result = unix_address_path(address, length, path);
+    int result = unix_address_path(address, path);
     if (result < 0) return result;
     unix_sock_t *listener = unix_sock_find(path);
     if (!listener) return -ECONNREFUSED;
@@ -381,32 +425,50 @@ static int64_t sys_connect(int64_t fd, uint64_t address, uint64_t length) {
     return 0;
 }
 
-static int64_t sys_accept4(int64_t fd, uint64_t address, uint64_t length_address, uint64_t flags) {
+static int64_t sys_connect(int64_t fd, uint64_t user_address, uint64_t length) {
+    int64_t error = 0;
+    open_file_t *file = socket_file(fd, &error);
+    if (!file) return error;
+    socket_address_t address;
+    int result = socket_address_from_user(&address, user_address, length);
+    if (result < 0) return result;
+    if (!is_family_socket(file)) return unix_connect(file, &address);
+    if (!family_of(file)->connect) return -EOPNOTSUPP;
+    return deliver_looped_back_frames(family_of(file)->connect(file, &address));
+}
+
+static int64_t unix_accept(open_file_t *file, uint32_t status_flags, open_file_t **accepted, socket_address_t *peer) {
+    unix_sock_t *listener = file->private_data;
+    if (listener->state != SOCK_ST_LISTENING) return -EINVAL;
+    int result = file_wait_ready(file, POLLIN);
+    if (result < 0) return result;
+    unix_sock_t *server = listener->accept_q[listener->aq_head];
+    listener->aq_head = (listener->aq_head + 1) % UNIX_ACCEPT_Q;
+    *accepted = unix_file_create(server, status_flags);
+    if (!*accepted) { unix_release(&(open_file_t){ .private_data = server }); return -ENOMEM; }
+    int64_t built = socket_address_build(*accepted, 1, peer);
+    if (built < 0) open_file_release(*accepted);
+    return built;
+}
+
+/* Like Linux, a fault writing the peer address drops the new connection and returns -EFAULT. */
+static int64_t sys_accept4(int64_t fd, uint64_t user_address, uint64_t user_length_address, uint64_t flags) {
     if (flags & ~(uint64_t)(SOCK_CLOEXEC | SOCK_NONBLOCK)) return -EINVAL;
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
     open_file_t *accepted;
-    uint8_t peer_address[SOCKET_ADDRESS_MAXIMUM];
-    uint32_t peer_length = SOCKET_ADDRESS_FAMILY_SIZE;
-    if (is_family_socket(file)) {
-        if (!family_of(file)->accept) return -EOPNOTSUPP;
-        int64_t result = family_of(file)->accept(file, (uint32_t)flags & O_NONBLOCK, &accepted, peer_address, &peer_length);
-        if (result < 0) return result;
-    } else {
-        unix_sock_t *listener = file->private_data;
-        if (listener->state != SOCK_ST_LISTENING) return -EINVAL;
-        int result = file_wait_ready(file, POLLIN);
-        if (result < 0) return result;
-        unix_sock_t *server = listener->accept_q[listener->aq_head];
-        listener->aq_head = (listener->aq_head + 1) % UNIX_ACCEPT_Q;
-        accepted = unix_file_create(server, (uint32_t)flags & O_NONBLOCK);
-        if (!accepted) { unix_release(&(open_file_t){ .private_data = server }); return -ENOMEM; }
-        uint16_t family = AF_UNIX;
-        memory_copy(peer_address, &family, sizeof(family));
+    socket_address_t peer = { .length = 0 };
+    uint32_t status = (uint32_t)flags & O_NONBLOCK;
+    int64_t result;
+    if (!is_family_socket(file)) result = unix_accept(file, status, &accepted, &peer);
+    else if (family_of(file)->accept) result = family_of(file)->accept(file, status, &accepted, &peer);
+    else result = -EOPNOTSUPP;
+    if (result < 0) return result;
+    if (user_address) {
+        result = socket_address_to_user(&peer, user_address, user_length_address);
+        if (result < 0) { open_file_release(accepted); return result; }
     }
-    int64_t result = copy_address_out(address, length_address, peer_address, peer_length);
-    if (result < 0) { open_file_release(accepted); return result; }
     return install_socket(accepted, flags);
 }
 
@@ -414,187 +476,336 @@ static int64_t sys_accept(int64_t fd, uint64_t address, uint64_t length_address)
     return sys_accept4(fd, address, length_address, 0);
 }
 
-/* Runs one Unix socket transfer with MSG_DONTWAIT applied to this call only. */
-static int64_t unix_transfer(open_file_t *file, void *buffer, uint64_t length, uint64_t flags, int sending) {
+/* ── One send or receive call ────────────────────────────────────────── */
+
+typedef struct {
+    open_file_t    *file;
+    uint64_t        user_header;   /* the caller's msghdr; 0 for sendto and recvfrom */
+    struct msghdr   header;        /* kernel copy; sendto fills in only the name */
+    vector_cursor_t cursor;
+    uint64_t        total;         /* payload bytes over all iovecs */
+    uint64_t        flags;
+} message_call_t;
+
+/* Linux import_iovec: one copy of the array, EINVAL for a negative length, EFAULT for a range outside user space. */
+static int vector_import(message_call_t *call, struct iovec *small_vectors) {
+    uint64_t count = call->header.msg_iovlen;
+    struct iovec *vectors = small_vectors;
+    if (count > SOCKET_SMALL_VECTOR_COUNT) {
+        vectors = kmalloc(count * sizeof(struct iovec));
+        if (!vectors) return -ENOMEM;
+    }
+    int result = copy_from_user(vectors, call->header.msg_iov, count * sizeof(struct iovec));
+    call->total = 0;
+    for (uint64_t index = 0; result == 0 && index < count; index++) {
+        struct iovec *vector = &vectors[index];
+        if ((int64_t)vector->iov_len < 0) { result = -EINVAL; break; }
+        if (vector->iov_len && !user_range_valid(vector->iov_base, vector->iov_len)) { result = -EFAULT; break; }
+        if (vector->iov_len > MAX_RW_COUNT - call->total) vector->iov_len = MAX_RW_COUNT - call->total;
+        call->total += vector->iov_len;
+    }
+    if (result < 0) {
+        if (vectors != small_vectors) kfree(vectors);
+        return result;
+    }
+    call->cursor = (vector_cursor_t){ .vectors = vectors, .count = count };
+    return 0;
+}
+
+/* Linux __copy_msghdr: one copy of the header, then the iovec array once. */
+static int message_import(message_call_t *call, struct iovec *small_vectors) {
+    struct msghdr *header = &call->header;
+    if (copy_from_user(header, call->user_header, sizeof(*header)) < 0) return -EFAULT;
+    if (!header->msg_name) header->msg_namelen = 0;
+    if ((int32_t)header->msg_namelen < 0) return -EINVAL;
+    if (header->msg_namelen > SOCKET_ADDRESS_MAXIMUM) header->msg_namelen = SOCKET_ADDRESS_MAXIMUM;
+    if (header->msg_iovlen > UIO_MAXIOV) return -EMSGSIZE;
+    return vector_import(call, small_vectors);
+}
+
+/* AF_UNIX transfers with MSG_DONTWAIT applied to this call only. */
+static int64_t unix_send_chunk(open_file_t *file, const void *buffer, uint64_t length, uint64_t flags) {
     uint32_t saved = file->status_flags;
     if (flags & MSG_DONTWAIT) file->status_flags |= O_NONBLOCK;
-    int64_t result = sending ? unix_send(file, buffer, length, (flags & MSG_NOSIGNAL) != 0)
-                             : unix_receive(file, buffer, length, (flags & MSG_PEEK) != 0);
+    int64_t result = unix_send(file, buffer, length, (flags & MSG_NOSIGNAL) != 0);
     file->status_flags = saved;
     return result;
 }
 
-static int64_t sys_sendto(int64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t address, uint64_t address_length) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    if (!file) return error;
-    if (length && !user_range_valid(buffer, length)) return -EFAULT;
-    if (!is_family_socket(file)) return unix_transfer(file, (void *)buffer, length, flags, 1);
-    struct iovec vector = { buffer, length };
-    socket_message_t message = { .vectors = &vector, .vector_count = 1 };
-    if (address) {
-        int64_t result = copy_address_in(address, address_length, message.address);
-        if (result < 0) return result;
-        message.address_length = (uint32_t)address_length;
-    }
-    return deliver_looped_back_frames(family_of(file)->send(file, &message, (int)flags));
+static int64_t unix_receive_chunk(open_file_t *file, void *buffer, uint64_t length, uint64_t flags) {
+    uint32_t saved = file->status_flags;
+    if (flags & MSG_DONTWAIT) file->status_flags |= O_NONBLOCK;
+    int64_t result = unix_receive(file, buffer, length, (flags & MSG_PEEK) != 0);
+    file->status_flags = saved;
+    return result;
 }
 
-static int64_t sys_recvfrom(int64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t address,
-                            uint64_t length_address) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    if (!file) return error;
-    if (length && !user_range_valid(buffer, length)) return -EFAULT;
-    if (!is_family_socket(file)) {
-        if (address && length_address && user_range_valid(length_address, sizeof(uint32_t))) *(uint32_t *)length_address = 0;
-        return unix_transfer(file, (void *)buffer, length, flags, 0);
-    }
-    struct iovec vector = { buffer, length };
-    socket_message_t message = { .vectors = &vector, .vector_count = 1 };
-    int64_t received = family_of(file)->receive(file, &message, (int)flags);
-    if (received < 0) return received;
-    int64_t result = copy_address_out(address, length_address, message.address, message.address_length);
-    return result < 0 ? result : received;
+/* SCM_RIGHTS files collected from one message; each holds a reference until it is queued or dropped. */
+typedef struct {
+    open_file_t *files[UNIX_PASSED_FILES_MAX];
+    uint64_t     count;
+} socket_rights_t;
+
+static void rights_release(socket_rights_t *rights) {
+    while (rights->count) open_file_release(rights->files[--rights->count]);
 }
 
-/* SCM_RIGHTS: the files travel to the peer; mappable ones also go to the in-kernel Wayland server queue. */
-static int64_t send_rights(unix_sock_t *socket, const struct msghdr *message) {
-    if (!message->msg_control || message->msg_controllen < sizeof(struct cmsghdr)) return 0;
-    if (!user_range_valid(message->msg_control, message->msg_controllen)) return -EFAULT;
+/* Parses the kernel copy of the control data (Linux __scm_send): -EINVAL for a bad header, -EBADF for a bad fd. */
+static int rights_collect(const uint8_t *control, uint64_t length, socket_rights_t *rights) {
     uint64_t offset = 0;
-    while (offset + sizeof(struct cmsghdr) <= message->msg_controllen) {
-        const struct cmsghdr *header = (const struct cmsghdr *)(message->msg_control + offset);
-        if (header->cmsg_len < sizeof(struct cmsghdr) || offset + header->cmsg_len > message->msg_controllen) return -EINVAL;
-        if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS) {
-            if (!socket->peer) return -ENOTCONN;
-            const int32_t *fds = (const int32_t *)(header + 1);
-            uint64_t count = (header->cmsg_len - sizeof(struct cmsghdr)) / sizeof(int32_t);
+    while (offset + sizeof(struct cmsghdr) <= length) {
+        struct cmsghdr header;
+        memory_copy(&header, control + offset, sizeof(header));
+        if (header.cmsg_len < sizeof(struct cmsghdr) || header.cmsg_len > length - offset) return -EINVAL;
+        if (header.cmsg_level == SOL_SOCKET && header.cmsg_type == SCM_RIGHTS) {
+            uint64_t count = (header.cmsg_len - sizeof(struct cmsghdr)) / sizeof(int32_t);
+            if (count > SCM_MAX_FD) return -EINVAL;
             for (uint64_t index = 0; index < count; index++) {
-                open_file_t *passed = fd_get(linux_current_process()->files, fds[index]);
+                int32_t fd;
+                memory_copy(&fd, control + offset + sizeof(struct cmsghdr) + index * sizeof(int32_t), sizeof(fd));
+                open_file_t *passed = fd_get(linux_current_process()->files, fd);
                 if (!passed) return -EBADF;
-                unix_sock_t *peer = socket->peer;
-                if (peer->passed_count == UNIX_PASSED_FILES_MAX) return -ETOOMANYREFS;
+                if (rights->count == UNIX_PASSED_FILES_MAX) return -ETOOMANYREFS;
                 open_file_retain(passed);
-                peer->passed_files[(peer->passed_head + peer->passed_count) % UNIX_PASSED_FILES_MAX] = passed;
-                peer->passed_count++;
-                vnode_t *vn = passed->vnode;
-                uint64_t size = 0;
-                uint64_t physical = (vn && vn->ops && vn->ops->mmap_phys) ? vn->ops->mmap_phys(vn, 0, &size) : 0;
-                if (physical) unix_fd_push(peer, phys_to_virt(physical), size);
+                rights->files[rights->count++] = passed;
             }
         }
-        offset += CMSG_ALIGN(header->cmsg_len);
+        offset += CMSG_ALIGN(header.cmsg_len);
     }
     return 0;
 }
 
-static int64_t receive_rights(unix_sock_t *socket, struct msghdr *message, uint64_t flags) {
+/* Queues the files on the peer; mappable ones also go to the in-kernel Wayland server queue. */
+static int rights_commit(unix_sock_t *socket, socket_rights_t *rights) {
+    if (!rights->count) return 0;
+    unix_sock_t *peer = socket->peer;
+    if (!peer) return -ENOTCONN;
+    if (peer->passed_count + rights->count > UNIX_PASSED_FILES_MAX) return -ETOOMANYREFS;
+    for (uint64_t index = 0; index < rights->count; index++) {
+        open_file_t *passed = rights->files[index];
+        peer->passed_files[(peer->passed_head + peer->passed_count) % UNIX_PASSED_FILES_MAX] = passed;
+        peer->passed_count++;
+        vnode_t *vn = passed->vnode;
+        uint64_t size = 0;
+        uint64_t physical = (vn && vn->ops && vn->ops->mmap_phys) ? vn->ops->mmap_phys(vn, 0, &size) : 0;
+        if (physical) unix_fd_push(peer, phys_to_virt(physical), size);
+    }
+    rights->count = 0;
+    return 0;
+}
+
+/* AF_UNIX: sends the iovec payload in bounce-buffer chunks; the rights go out once the first chunk was copied in. */
+static int64_t unix_send_payload(message_call_t *call, socket_rights_t *rights) {
+    uint64_t bounce_size = call->total < SOCKET_BOUNCE_SIZE ? call->total : SOCKET_BOUNCE_SIZE;
+    uint8_t *bounce = bounce_size ? kmalloc(bounce_size) : NULL;
+    if (bounce_size && !bounce) return -ENOMEM;
+    int64_t sent = 0;
+    int rights_pending = 1;
+    for (;;) {
+        uint64_t filled = vector_copy(&call->cursor, bounce, bounce_size, 0);
+        int fault = call->cursor.fault;
+        if (fault && !filled) { if (!sent) sent = -EFAULT; break; }
+        if (rights_pending) {
+            int result = rights_commit(call->file->private_data, rights);
+            if (result < 0) { sent = result; break; }
+        }
+        rights_pending = 0;
+        if (!filled) break;
+        int64_t result = unix_send_chunk(call->file, bounce, filled, call->flags);
+        if (result < 0) { if (!sent) sent = result; break; }
+        sent += result;
+        if ((uint64_t)result < filled || fault) break;
+    }
+    kfree(bounce);
+    return sent;
+}
+
+/* AF_UNIX: receives into the bounce buffer and copies out; data is peeked first and only consumed once copied. */
+static int64_t unix_receive_payload(message_call_t *call) {
+    uint64_t total = call->total, flags = call->flags;
+    uint64_t bounce_size = total < SOCKET_BOUNCE_SIZE ? total : SOCKET_BOUNCE_SIZE;
+    uint8_t *bounce = bounce_size ? kmalloc(bounce_size) : NULL;
+    if (bounce_size && !bounce) return -ENOMEM;
+    unix_sock_t *socket = call->file->private_data;
+    int consume_after_copy = !(flags & MSG_PEEK);
+    int64_t received = 0;
+    do {
+        uint64_t wanted = total - (uint64_t)received;
+        if (wanted > bounce_size) wanted = bounce_size;
+        uint64_t chunk_flags = (received ? flags | MSG_DONTWAIT : flags) | MSG_PEEK;
+        int64_t result = unix_receive_chunk(call->file, bounce, wanted, chunk_flags);
+        if (result <= 0) { if (!received) received = result; break; }
+        uint64_t copied = vector_copy(&call->cursor, bounce, (uint64_t)result, 1);
+        if (consume_after_copy && copied) {
+            unix_rx_pop(socket, bounce, (uint32_t)copied);
+            linux_io_notify();
+        }
+        received += (int64_t)copied;
+        if (call->cursor.fault) { if (!received) received = -EFAULT; break; }
+        if ((uint64_t)result < wanted) break;
+    } while ((uint64_t)received < total && consume_after_copy);
+    kfree(bounce);
+    return received;
+}
+
+/* Linux ____sys_sendmsg: control data over optmem_max gets ENOBUFS, and it is copied in once. */
+static int control_import(const struct msghdr *header, uint8_t **control) {
+    *control = NULL;
+    if (header->msg_controllen > SOCKET_CONTROL_MAXIMUM) return -ENOBUFS;
+    if (!header->msg_controllen) return 0;
+    *control = kmalloc(header->msg_controllen);
+    if (!*control) return -ENOBUFS;
+    if (copy_from_user(*control, header->msg_control, header->msg_controllen) < 0) {
+        kfree(*control);
+        *control = NULL;
+        return -EFAULT;
+    }
+    return 0;
+}
+
+/* Linux rejects a destination address on a stream socket: EISCONN when connected, else EOPNOTSUPP. */
+static int stream_destination_check(open_file_t *file, uint64_t name_length) {
+    if (!name_length) return 0;
+    return ((unix_sock_t *)file->private_data)->state == SOCK_ST_CONNECTED ? -EISCONN : -EOPNOTSUPP;
+}
+
+/* Socket families copy the payload straight from the user iovecs; they take no control data yet. */
+static int64_t family_send(message_call_t *call, const socket_address_t *destination) {
+    socket_message_t message = { .vectors = call->cursor.vectors, .vector_count = call->cursor.count, .address = *destination };
+    return deliver_looped_back_frames(family_of(call->file)->send(call->file, &message, (int)call->flags));
+}
+
+static int64_t send_message(message_call_t *call) {
+    socket_address_t destination = { .length = 0 };
+    int64_t result = 0;
+    if (call->header.msg_namelen) result = socket_address_from_user(&destination, call->header.msg_name, call->header.msg_namelen);
+    uint8_t *control = NULL;
+    if (result == 0) result = control_import(&call->header, &control);
+    if (result < 0) return result;
+    if (is_family_socket(call->file)) {
+        kfree(control);
+        return family_send(call, &destination);
+    }
+    socket_rights_t rights = { .count = 0 };
+    result = rights_collect(control, call->header.msg_controllen, &rights);
+    kfree(control);
+    if (result == 0) result = stream_destination_check(call->file, call->header.msg_namelen);
+    if (result == 0) result = unix_send_payload(call, &rights);
+    rights_release(&rights);
+    return result;
+}
+
+/* The payload of one receive; message returns the source address, the control length and msg_flags. */
+static int64_t receive_payload(message_call_t *call, socket_message_t *message) {
+    memory_set(message, 0, sizeof(*message));
+    if (!is_family_socket(call->file)) return unix_receive_payload(call);
+    message->vectors = call->cursor.vectors;
+    message->vector_count = call->cursor.count;
+    message->control = call->header.msg_control;
+    message->control_capacity = call->header.msg_control ? call->header.msg_controllen : 0;
+    return family_of(call->file)->receive(call->file, message, (int)call->flags);
+}
+
+/* Builds the SCM_RIGHTS message in kernel memory; if it cannot be copied out the new descriptors are closed again. */
+static void receive_rights(unix_sock_t *socket, struct msghdr *message, uint64_t flags) {
     uint64_t capacity = message->msg_control ? message->msg_controllen : 0;
     message->msg_controllen = 0;
-    if (!socket->passed_count) return 0;
-    if (capacity < sizeof(struct cmsghdr) + sizeof(int32_t)) { message->msg_flags |= MSG_CTRUNC; return 0; }
-    if (!user_range_valid(message->msg_control, capacity)) return -EFAULT;
-    struct cmsghdr *header = (struct cmsghdr *)message->msg_control;
-    int32_t *fds = (int32_t *)(header + 1);
+    if (!socket->passed_count) return;
+    if (capacity < sizeof(struct cmsghdr) + sizeof(int32_t)) { message->msg_flags |= MSG_CTRUNC; return; }
+    struct {
+        struct cmsghdr header;
+        int32_t        fds[UNIX_PASSED_FILES_MAX];
+    } control;
     uint64_t fit = (capacity - sizeof(struct cmsghdr)) / sizeof(int32_t);
     uint64_t delivered = 0;
+    fd_table_t *files = linux_current_process()->files;
     while (socket->passed_count) {
         open_file_t *passed = socket->passed_files[socket->passed_head];
         socket->passed_head = (socket->passed_head + 1) % UNIX_PASSED_FILES_MAX;
         socket->passed_count--;
         if (delivered == fit) { open_file_release(passed); message->msg_flags |= MSG_CTRUNC; continue; }
-        int fd = fd_install(linux_current_process()->files, passed, 0, (flags & MSG_CMSG_CLOEXEC) != 0);
+        int fd = fd_install(files, passed, 0, (flags & MSG_CMSG_CLOEXEC) != 0);
         if (fd < 0) { message->msg_flags |= MSG_CTRUNC; continue; }
-        fds[delivered++] = fd;
+        control.fds[delivered++] = fd;
     }
-    header->cmsg_len   = sizeof(struct cmsghdr) + delivered * sizeof(int32_t);
-    header->cmsg_level = SOL_SOCKET;
-    header->cmsg_type  = SCM_RIGHTS;
-    message->msg_controllen = CMSG_ALIGN(header->cmsg_len);
-    return 0;
+    if (!delivered) return;
+    control.header.cmsg_len   = sizeof(struct cmsghdr) + delivered * sizeof(int32_t);
+    control.header.cmsg_level = SOL_SOCKET;
+    control.header.cmsg_type  = SCM_RIGHTS;
+    if (copy_to_user(message->msg_control, &control, control.header.cmsg_len) < 0) {
+        for (uint64_t index = 0; index < delivered; index++) fd_close(files, control.fds[index]);
+        message->msg_flags |= MSG_CTRUNC;
+        return;
+    }
+    uint64_t used = CMSG_ALIGN(control.header.cmsg_len);
+    message->msg_controllen = used < capacity ? used : capacity;
 }
 
-/* sendmsg/recvmsg on a Unix socket: the iovecs go through the stream one by one (SCM_RIGHTS travels alongside). */
-static int64_t unix_message_transfer(open_file_t *file, struct msghdr *message, const struct iovec *vector, uint64_t flags, int sending) {
-    unix_sock_t *socket = file->private_data;
-    if (sending) {
-        int64_t result = send_rights(socket, message);
-        if (result < 0) return result;
+static int64_t receive_message(message_call_t *call) {
+    socket_message_t message;
+    int64_t received = receive_payload(call, &message);
+    if (received < 0) return received;
+    struct msghdr *header = &call->header;
+    if (is_family_socket(call->file)) {
+        header->msg_flags = message.flags;
+        header->msg_controllen = message.control_length;
+    } else {
+        header->msg_flags = 0;
+        receive_rights(call->file->private_data, header, call->flags);
     }
-    int64_t total = 0;
-    for (uint64_t index = 0; index < message->msg_iovlen; index++) {
-        if (!vector[index].iov_len) continue;
-        int64_t result = unix_transfer(file, (void *)vector[index].iov_base, vector[index].iov_len, total ? flags | MSG_DONTWAIT : flags,
-                                       sending);
-        if (result < 0) { if (!total) return result; break; }
-        total += result;
-        if ((uint64_t)result < vector[index].iov_len) break;
-    }
-    if (!sending) {
-        message->msg_flags = 0;
-        message->msg_namelen = 0;
-        int64_t result = receive_rights(socket, message, flags);
-        if (result < 0) return result;
-    }
-    return total;
+    if (header->msg_name &&
+        socket_address_to_user(&message.address, header->msg_name, call->user_header + offsetof(struct msghdr, msg_namelen)) < 0)
+        return -EFAULT;
+    if (put_user(header->msg_flags, call->user_header + offsetof(struct msghdr, msg_flags)) < 0 ||
+        put_user(header->msg_controllen, call->user_header + offsetof(struct msghdr, msg_controllen)) < 0)
+        return -EFAULT;
+    return received;
 }
 
-/* One sendmsg or recvmsg: the msghdr and the iovec array are copied in, the results written back. */
-static int64_t message_transfer(open_file_t *file, uint64_t message_address, uint64_t flags, int sending) {
-    if (!user_range_valid(message_address, sizeof(struct msghdr))) return -EFAULT;
-    struct msghdr *user_message = (struct msghdr *)message_address;
-    struct msghdr message;
-    memory_copy(&message, user_message, sizeof(message));
-    if (message.msg_iovlen > IOV_MAXIMUM) return -EMSGSIZE;
-    struct iovec stack_vectors[IOV_ON_STACK];
-    struct iovec *vectors = stack_vectors;
-    if (message.msg_iovlen > IOV_ON_STACK) {
-        vectors = kmalloc(message.msg_iovlen * sizeof(struct iovec));
-        if (!vectors) return -ENOMEM;
+/* ── send / receive syscalls ─────────────────────────────────────────── */
+
+static int64_t sys_sendto(int64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t user_address,
+                          uint64_t address_length) {
+    if (length > MAX_RW_COUNT) length = MAX_RW_COUNT;
+    if (length && !user_range_valid(buffer, length)) return -EFAULT;
+    int64_t error = 0;
+    open_file_t *file = socket_file(fd, &error);
+    if (!file) return error;
+    struct iovec vector = { .iov_base = buffer, .iov_len = length };
+    message_call_t call = { .file = file, .cursor = { .vectors = &vector, .count = 1 }, .total = length, .flags = flags };
+    if (user_address) {
+        if ((uint32_t)address_length > SOCKET_ADDRESS_MAXIMUM) return -EINVAL;
+        call.header.msg_name = user_address;
+        call.header.msg_namelen = (uint32_t)address_length;
     }
-    int64_t result = 0;
-    if (message.msg_iovlen && !user_range_valid(message.msg_iov, message.msg_iovlen * sizeof(struct iovec))) result = -EFAULT;
-    else memory_copy(vectors, (const void *)message.msg_iov, message.msg_iovlen * sizeof(struct iovec));
-    for (uint64_t index = 0; result == 0 && index < message.msg_iovlen; index++)
-        if (vectors[index].iov_len && !user_range_valid(vectors[index].iov_base, vectors[index].iov_len)) result = -EFAULT;
-    if (result < 0) goto done;
-    if (!is_family_socket(file)) {
-        result = unix_message_transfer(file, &message, vectors, flags, sending);
-        if (!sending && result >= 0) {
-            user_message->msg_flags = message.msg_flags;
-            user_message->msg_namelen = 0;
-            user_message->msg_controllen = message.msg_controllen;
-        }
-        goto done;
+    return send_message(&call);
+}
+
+static int64_t sys_recvfrom(int64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t user_address,
+                            uint64_t user_length_address) {
+    if (length > MAX_RW_COUNT) length = MAX_RW_COUNT;
+    if (length && !user_range_valid(buffer, length)) return -EFAULT;
+    int64_t error = 0;
+    open_file_t *file = socket_file(fd, &error);
+    if (!file) return error;
+    struct iovec vector = { .iov_base = buffer, .iov_len = length };
+    message_call_t call = { .file = file, .cursor = { .vectors = &vector, .count = 1 }, .total = length, .flags = flags };
+    socket_message_t message;
+    int64_t received = receive_payload(&call, &message);
+    if (received >= 0 && user_address) {
+        int result = socket_address_to_user(&message.address, user_address, user_length_address);
+        if (result < 0) return result;
     }
-    socket_message_t socket_message = { .vectors = vectors, .vector_count = message.msg_iovlen };
-    if (sending) {
-        if (message.msg_name && message.msg_namelen) {
-            result = copy_address_in(message.msg_name, message.msg_namelen, socket_message.address);
-            if (result < 0) goto done;
-            socket_message.address_length = message.msg_namelen;
-        }
-        result = deliver_looped_back_frames(family_of(file)->send(file, &socket_message, (int)flags));
-        goto done;
-    }
-    if (message.msg_control && message.msg_controllen) {
-        if (!user_range_valid(message.msg_control, message.msg_controllen)) { result = -EFAULT; goto done; }
-        socket_message.control = message.msg_control;
-        socket_message.control_capacity = message.msg_controllen;
-    }
-    result = family_of(file)->receive(file, &socket_message, (int)flags);
-    if (result < 0) goto done;
-    if (message.msg_name) {
-        uint32_t copied = message.msg_namelen < socket_message.address_length ? message.msg_namelen : socket_message.address_length;
-        if (copied && !user_range_valid(message.msg_name, copied)) { result = -EFAULT; goto done; }
-        memory_copy((void *)message.msg_name, socket_message.address, copied);
-        user_message->msg_namelen = socket_message.address_length;
-    }
-    user_message->msg_controllen = socket_message.control_length;
-    user_message->msg_flags = socket_message.flags;
-done:
-    if (vectors != stack_vectors) kfree(vectors);
+    return received;
+}
+
+static int64_t message_transfer(open_file_t *file, uint64_t user_header, uint64_t flags, int sending) {
+    message_call_t call = { .file = file, .user_header = user_header, .flags = flags };
+    struct iovec small_vectors[SOCKET_SMALL_VECTOR_COUNT];
+    int64_t result = message_import(&call, small_vectors);
+    if (result < 0) return result;
+    result = sending ? send_message(&call) : receive_message(&call);
+    if (call.cursor.vectors != small_vectors) kfree((void *)call.cursor.vectors);
     return result;
 }
 
@@ -610,45 +821,48 @@ static int64_t sys_recvmsg(int64_t fd, uint64_t message, uint64_t flags) {
     return file ? message_transfer(file, message, flags, 0) : error;
 }
 
-/* sendmmsg/recvmmsg: one message_transfer per entry; an error after the first message ends the batch quietly, as on Linux. */
-static int64_t multiple_message_transfer(int64_t fd, uint64_t vector, uint64_t count, uint64_t flags, uint64_t timeout_address,
-                                         int sending) {
+/* One sendmmsg or recvmmsg call. */
+typedef struct {
+    uint64_t messages;   /* user struct mmsghdr array */
+    uint64_t count;
+    uint64_t flags;
+    uint64_t deadline;   /* recvmmsg timeout in system timer nanoseconds, 0 = none */
+} message_batch_t;
+
+/* One message_transfer per entry; an error after the first message ends the batch quietly, as on Linux. */
+static int64_t message_batch_transfer(int64_t fd, message_batch_t *batch, int sending) {
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
-    if (count > IOV_MAXIMUM) count = IOV_MAXIMUM;
-    if (count && !user_range_valid(vector, count * sizeof(struct mmsghdr))) return -EFAULT;
-    uint64_t deadline = 0;
-    if (timeout_address) {
-        if (!user_range_valid(timeout_address, sizeof(struct timespec))) return -EFAULT;
-        struct timespec timeout;
-        memory_copy(&timeout, (const void *)timeout_address, sizeof(timeout));
-        if (timeout.tv_sec < 0 || timeout.tv_nsec < 0 || timeout.tv_nsec >= 1000000000) return -EINVAL;
-        deadline = system_timer_nanoseconds() + (uint64_t)timeout.tv_sec * 1000000000ULL + (uint64_t)timeout.tv_nsec;
-    }
-    struct mmsghdr *messages = (struct mmsghdr *)vector;
+    if (batch->count > UIO_MAXIOV) batch->count = UIO_MAXIOV;
     uint64_t done = 0;
-    while (done < count) {
-        uint64_t entry_flags = flags & ~(uint64_t)MSG_WAITFORONE;
-        if (!sending && (flags & MSG_WAITFORONE) && done) entry_flags |= MSG_DONTWAIT;
-        int64_t result = message_transfer(file, (uint64_t)&messages[done].msg_hdr, entry_flags, sending);
-        if (result < 0) {
-            if (!done) return result;
-            break;
-        }
-        messages[done].msg_len = (uint32_t)result;
+    while (done < batch->count) {
+        uint64_t entry = batch->messages + done * sizeof(struct mmsghdr);
+        uint64_t entry_flags = batch->flags & ~(uint64_t)MSG_WAITFORONE;
+        if (!sending && (batch->flags & MSG_WAITFORONE) && done) entry_flags |= MSG_DONTWAIT;
+        int64_t result = message_transfer(file, entry + offsetof(struct mmsghdr, msg_hdr), entry_flags, sending);
+        if (result >= 0 && put_user((uint32_t)result, entry + offsetof(struct mmsghdr, msg_len)) < 0) result = -EFAULT;
+        if (result < 0) return done ? (int64_t)done : result;
         done++;
-        if (deadline && system_timer_nanoseconds() >= deadline) break;
+        if (batch->deadline && system_timer_nanoseconds() >= batch->deadline) break;
     }
     return (int64_t)done;
 }
 
-static int64_t sys_sendmmsg(int64_t fd, uint64_t vector, uint64_t count, uint64_t flags) {
-    return multiple_message_transfer(fd, vector, count, flags, 0, 1);
+static int64_t sys_sendmmsg(int64_t fd, uint64_t messages, uint64_t count, uint64_t flags) {
+    message_batch_t batch = { .messages = messages, .count = count, .flags = flags };
+    return message_batch_transfer(fd, &batch, 1);
 }
 
-static int64_t sys_recvmmsg(int64_t fd, uint64_t vector, uint64_t count, uint64_t flags, uint64_t timeout) {
-    return multiple_message_transfer(fd, vector, count, flags, timeout, 0);
+static int64_t sys_recvmmsg(int64_t fd, uint64_t messages, uint64_t count, uint64_t flags, uint64_t timeout_address) {
+    message_batch_t batch = { .messages = messages, .count = count, .flags = flags };
+    if (timeout_address) {
+        struct timespec timeout;
+        if (copy_from_user(&timeout, timeout_address, sizeof(timeout)) < 0) return -EFAULT;
+        if (timeout.tv_sec < 0 || timeout.tv_nsec < 0 || timeout.tv_nsec >= 1000000000) return -EINVAL;
+        batch.deadline = system_timer_nanoseconds() + (uint64_t)timeout.tv_sec * 1000000000ULL + (uint64_t)timeout.tv_nsec;
+    }
+    return message_batch_transfer(fd, &batch, 0);
 }
 
 static int64_t sys_shutdown(int64_t fd, uint64_t how) {
@@ -667,115 +881,102 @@ static int64_t sys_shutdown(int64_t fd, uint64_t how) {
     return 0;
 }
 
-static int64_t write_socket_address(open_file_t *file, uint64_t address, uint64_t length_address, int peer) {
-    uint8_t buffer[SOCKET_ADDRESS_MAXIMUM];
-    uint32_t length = 0;
-    if (is_family_socket(file)) {
-        if (!family_of(file)->name) return -EOPNOTSUPP;
-        int64_t result = family_of(file)->name(file, buffer, &length, peer);
-        if (result < 0) return result;
-    } else {
-        unix_sock_t *socket = file->private_data;
-        if (peer && !socket->peer) return -ENOTCONN;
-        const char *path = peer ? socket->peer->path : socket->path;
-        struct sockaddr_un unix_address = { .sun_family = AF_UNIX };
-        string_copy(unix_address.sun_path, path, sizeof(unix_address.sun_path));
-        length = (uint32_t)(SOCKET_ADDRESS_FAMILY_SIZE + (path[0] ? string_length(path) + 1 : 0));
-        memory_copy(buffer, &unix_address, length);
-    }
-    if (!length_address) return -EFAULT;
-    if (!address) return -EFAULT;
-    return copy_address_out(address, length_address, buffer, length);
-}
-
-static int64_t sys_getsockname(int64_t fd, uint64_t address, uint64_t length_address) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    return file ? write_socket_address(file, address, length_address, 0) : error;
-}
-
-static int64_t sys_getpeername(int64_t fd, uint64_t address, uint64_t length_address) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    return file ? write_socket_address(file, address, length_address, 1) : error;
-}
-
-#define SOCKET_OPTION_MAXIMUM 256
-
-static int64_t sys_setsockopt(int64_t fd, uint64_t level, uint64_t option, uint64_t value_address, uint64_t length) {
+static int64_t socket_name_to_user(int64_t fd, uint64_t user_address, uint64_t user_length_address, int peer) {
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
-    if ((int32_t)length < 0) return -EINVAL;
-    if (!is_family_socket(file)) return 0;   // AF_UNIX options are accepted and have no effect yet
-    uint8_t value[SOCKET_OPTION_MAXIMUM];
-    uint32_t copied = length < sizeof(value) ? (uint32_t)length : sizeof(value);
-    if (copied && !user_range_valid(value_address, copied)) return -EFAULT;
-    memory_copy(value, (const void *)value_address, copied);
+    socket_address_t address;
+    int64_t result = socket_address_build(file, peer, &address);
+    if (result < 0) return result;
+    return socket_address_to_user(&address, user_address, user_length_address);
+}
+
+static int64_t sys_getsockname(int64_t fd, uint64_t address, uint64_t length_address) {
+    return socket_name_to_user(fd, address, length_address, 0);
+}
+
+static int64_t sys_getpeername(int64_t fd, uint64_t address, uint64_t length_address) {
+    return socket_name_to_user(fd, address, length_address, 1);
+}
+
+/* ── Socket options ──────────────────────────────────────────────────── */
+
+static int is_timeout_option(const socket_option_t *option) {
+    return option->level == SOL_SOCKET && (option->name == SO_RCVTIMEO || option->name == SO_SNDTIMEO);
+}
+
+static int64_t family_set_option(open_file_t *file, const socket_option_t *option) {
     socket_common_t *socket = file->private_data;
-    if (level == SOL_SOCKET && (option == SO_RCVTIMEO || option == SO_SNDTIMEO)) {
+    if (is_timeout_option(option)) {
         struct timeval timeout;
-        if (copied < sizeof(timeout)) return -EINVAL;
-        memory_copy(&timeout, value, sizeof(timeout));
+        if (option->length < sizeof(timeout)) return -EINVAL;
+        memory_copy(&timeout, option->value, sizeof(timeout));
         if (timeout.tv_usec < 0 || timeout.tv_usec >= 1000000) return -EDOM;
         uint64_t ticks = 0;
         if (timeout.tv_sec > 0 || timeout.tv_usec > 0) {
             uint64_t nanoseconds = (uint64_t)(timeout.tv_sec < 0 ? 0 : timeout.tv_sec) * 1000000000ULL + (uint64_t)timeout.tv_usec * 1000;
             ticks = (nanoseconds + SYSTEM_TIMER_NANOSECONDS_PER_TICK - 1) / SYSTEM_TIMER_NANOSECONDS_PER_TICK;
         }
-        if (option == SO_RCVTIMEO) socket->receive_timeout_ticks = ticks; else socket->send_timeout_ticks = ticks;
+        if (option->name == SO_RCVTIMEO) socket->receive_timeout_ticks = ticks; else socket->send_timeout_ticks = ticks;
         return 0;
     }
-    if (level == SOL_SOCKET && (option == SO_TYPE || option == SO_DOMAIN || option == SO_PROTOCOL || option == SO_ERROR ||
-                                option == SO_ACCEPTCONN)) return -ENOPROTOOPT;
-    return socket->family->set_option ? socket->family->set_option(file, (int)level, (int)option, value, copied) : -ENOPROTOOPT;
+    if (option->level == SOL_SOCKET && (option->name == SO_TYPE || option->name == SO_DOMAIN || option->name == SO_PROTOCOL ||
+                                        option->name == SO_ERROR || option->name == SO_ACCEPTCONN)) return -ENOPROTOOPT;
+    return socket->family->set_option ? socket->family->set_option(file, option) : -ENOPROTOOPT;
 }
 
-static int64_t sys_getsockopt(int64_t fd, uint64_t level, uint64_t option, uint64_t value_address, uint64_t length_address) {
+static int64_t sys_setsockopt(int64_t fd, uint64_t level, uint64_t name, uint64_t value_address, uint64_t length) {
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
-    if (!user_range_valid(length_address, sizeof(int32_t))) return -EFAULT;
-    int32_t capacity = *(int32_t *)length_address;
-    if (capacity < 0) return -EINVAL;
-    uint8_t value[SOCKET_OPTION_MAXIMUM];
-    uint32_t length = (uint32_t)capacity < sizeof(value) ? (uint32_t)capacity : sizeof(value);
-    int64_t result;
-    int32_t integer = 0;
-    if (!is_family_socket(file)) {
-        if (length < sizeof(int32_t)) return -EINVAL;
-        if (level == SOL_SOCKET && option == SO_TYPE) integer = SOCK_STREAM;
-        if (level == SOL_SOCKET && option == SO_DOMAIN) integer = AF_UNIX;
-        memory_copy(value, &integer, sizeof(integer));
-        length = sizeof(integer);
-        result = 0;
-    } else {
-        socket_common_t *socket = file->private_data;
-        int generic = level == SOL_SOCKET && (option == SO_TYPE || option == SO_DOMAIN || option == SO_PROTOCOL);
-        if (level == SOL_SOCKET && (option == SO_RCVTIMEO || option == SO_SNDTIMEO)) {
-            uint64_t ticks = option == SO_RCVTIMEO ? socket->receive_timeout_ticks : socket->send_timeout_ticks;
-            uint64_t microseconds = ticks * (SYSTEM_TIMER_NANOSECONDS_PER_TICK / 1000);
-            struct timeval timeout = { (int64_t)(microseconds / 1000000), (int64_t)(microseconds % 1000000) };
-            if (length < sizeof(timeout)) return -EINVAL;
-            memory_copy(value, &timeout, sizeof(timeout));
-            length = sizeof(timeout);
-            result = 0;
-        } else if (generic) {
-            if (length < sizeof(int32_t)) return -EINVAL;
-            integer = option == SO_TYPE ? socket->type : option == SO_DOMAIN ? socket->domain : socket->protocol;
-            memory_copy(value, &integer, sizeof(integer));
-            length = sizeof(integer);
-            result = 0;
-        } else {
-            result = socket->family->get_option ? socket->family->get_option(file, (int)level, (int)option, value, &length)
-                                                : -ENOPROTOOPT;
-        }
-    }
-    if (result < 0) return result;
-    if (length && !user_range_valid(value_address, length)) return -EFAULT;
-    memory_copy((void *)value_address, value, length);
-    *(int32_t *)length_address = (int32_t)length;
+    if ((int32_t)length < 0) return -EINVAL;
+    if (!is_family_socket(file)) return 0;   // AF_UNIX options are accepted and have no effect yet
+    socket_option_t option = { .level = (int)level, .name = (int)name };
+    option.length = (uint32_t)length < sizeof(option.value) ? (uint32_t)length : sizeof(option.value);
+    if (copy_from_user(option.value, value_address, option.length) < 0) return -EFAULT;
+    return family_set_option(file, &option);
+}
+
+/* AF_UNIX reports its type and domain, other options read as 0; a short buffer gets a truncated value, as on Linux. */
+static int64_t unix_get_option(socket_option_t *option) {
+    int32_t value = 0;
+    if (option->level == SOL_SOCKET && option->name == SO_TYPE) value = SOCK_STREAM;
+    if (option->level == SOL_SOCKET && option->name == SO_DOMAIN) value = AF_UNIX;
+    if (option->length > sizeof(value)) option->length = sizeof(value);
+    memory_copy(option->value, &value, option->length);
     return 0;
+}
+
+static int64_t family_get_option(open_file_t *file, socket_option_t *option) {
+    socket_common_t *socket = file->private_data;
+    if (is_timeout_option(option)) {
+        uint64_t ticks = option->name == SO_RCVTIMEO ? socket->receive_timeout_ticks : socket->send_timeout_ticks;
+        uint64_t microseconds = ticks * (SYSTEM_TIMER_NANOSECONDS_PER_TICK / 1000);
+        struct timeval timeout = { (int64_t)(microseconds / 1000000), (int64_t)(microseconds % 1000000) };
+        if (option->length < sizeof(timeout)) return -EINVAL;
+        memory_copy(option->value, &timeout, sizeof(timeout));
+        option->length = sizeof(timeout);
+        return 0;
+    }
+    if (option->level == SOL_SOCKET && option->name == SO_TYPE) return socket_option_put_integer(option, socket->type);
+    if (option->level == SOL_SOCKET && option->name == SO_DOMAIN) return socket_option_put_integer(option, socket->domain);
+    if (option->level == SOL_SOCKET && option->name == SO_PROTOCOL) return socket_option_put_integer(option, socket->protocol);
+    return socket->family->get_option ? socket->family->get_option(file, option) : -ENOPROTOOPT;
+}
+
+static int64_t sys_getsockopt(int64_t fd, uint64_t level, uint64_t name, uint64_t value_address, uint64_t length_address) {
+    int64_t error = 0;
+    open_file_t *file = socket_file(fd, &error);
+    if (!file) return error;
+    int32_t capacity;
+    if (get_user(capacity, length_address) < 0) return -EFAULT;
+    if (capacity < 0) return -EINVAL;
+    socket_option_t option = { .level = (int)level, .name = (int)name };
+    option.length = (uint32_t)capacity < sizeof(option.value) ? (uint32_t)capacity : sizeof(option.value);
+    int64_t result = is_family_socket(file) ? family_get_option(file, &option) : unix_get_option(&option);
+    if (result < 0) return result;
+    if (copy_to_user(value_address, option.value, option.length) < 0) return -EFAULT;
+    return put_user((int32_t)option.length, length_address);
 }
 
 void linux_register_socket_syscalls(syscall_fn_t *table) {

@@ -136,33 +136,30 @@ static int timespec_valid(const struct timespec *time) {
 
 static int64_t sys_clock_gettime(uint64_t clock, uint64_t time_address) {
     if (!clock_valid(clock)) return -EINVAL;
-    if (!user_range_valid(time_address, sizeof(struct timespec))) return -EFAULT;
-    fill_timespec((struct timespec *)time_address, (int)clock);
-    return 0;
+    struct timespec now;
+    fill_timespec(&now, (int)clock);
+    return copy_to_user(time_address, &now, sizeof(now));
 }
 
 static int64_t sys_clock_getres(uint64_t clock, uint64_t resolution_address) {
     if (!clock_valid(clock)) return -EINVAL;
     if (!resolution_address) return 0;
-    if (!user_range_valid(resolution_address, sizeof(struct timespec))) return -EFAULT;
     int coarse = clock == CLOCK_REALTIME_COARSE || clock == CLOCK_MONOTONIC_COARSE;
-    nanoseconds_to_timespec(coarse ? SYSTEM_TIMER_NANOSECONDS_PER_TICK : HIGH_RESOLUTION_NANOSECONDS,
-                            (struct timespec *)resolution_address);
-    return 0;
+    struct timespec resolution;
+    nanoseconds_to_timespec(coarse ? SYSTEM_TIMER_NANOSECONDS_PER_TICK : HIGH_RESOLUTION_NANOSECONDS, &resolution);
+    return copy_to_user(resolution_address, &resolution, sizeof(resolution));
 }
 
 static int64_t sys_gettimeofday(uint64_t time_address, uint64_t timezone_address) {
     if (time_address) {
-        if (!user_range_valid(time_address, sizeof(struct timeval))) return -EFAULT;
         uint64_t now = (uint64_t)realtime_nanoseconds();
-        struct timeval *destination = (struct timeval *)time_address;
-        destination->tv_sec  = (int64_t)(now / NANOSECONDS_PER_SECOND);
-        destination->tv_usec = (int64_t)(now % NANOSECONDS_PER_SECOND / NANOSECONDS_PER_MICROSECOND);
+        struct timeval value = {
+            .tv_sec  = (int64_t)(now / NANOSECONDS_PER_SECOND),
+            .tv_usec = (int64_t)(now % NANOSECONDS_PER_SECOND / NANOSECONDS_PER_MICROSECOND),
+        };
+        if (copy_to_user(time_address, &value, sizeof(value)) < 0) return -EFAULT;
     }
-    if (timezone_address) {
-        if (!user_range_valid(timezone_address, sizeof(struct timezone))) return -EFAULT;
-        *(struct timezone *)timezone_address = system_timezone;
-    }
+    if (timezone_address && copy_to_user(timezone_address, &system_timezone, sizeof(system_timezone)) < 0) return -EFAULT;
     return 0;
 }
 
@@ -176,8 +173,8 @@ static void set_realtime(int64_t unix_nanoseconds) {
 static int may_set_time(void) { return linux_current_process()->uid == 0; }   // CAP_SYS_TIME
 
 static int64_t sys_clock_settime(uint64_t clock, uint64_t time_address) {
-    if (!user_range_valid(time_address, sizeof(struct timespec))) return -EFAULT;
-    struct timespec time = *(const struct timespec *)time_address;
+    struct timespec time;
+    if (copy_from_user(&time, time_address, sizeof(time)) < 0) return -EFAULT;
     if (!clock_valid(clock)) return -EINVAL;
     if (clock != CLOCK_REALTIME) return -EINVAL;
     if (!timespec_valid(&time)) return -EINVAL;
@@ -190,14 +187,12 @@ static int64_t sys_settimeofday(uint64_t time_address, uint64_t timezone_address
     struct timeval time = { 0, 0 };
     struct timezone zone = { 0, 0 };
     if (time_address) {
-        if (!user_range_valid(time_address, sizeof(struct timeval))) return -EFAULT;
-        time = *(const struct timeval *)time_address;
+        if (copy_from_user(&time, time_address, sizeof(time)) < 0) return -EFAULT;
         if (time.tv_usec < 0 || (uint64_t)time.tv_usec >= NANOSECONDS_PER_SECOND / NANOSECONDS_PER_MICROSECOND || time.tv_sec < 0)
             return -EINVAL;
     }
     if (timezone_address) {
-        if (!user_range_valid(timezone_address, sizeof(struct timezone))) return -EFAULT;
-        zone = *(const struct timezone *)timezone_address;
+        if (copy_from_user(&zone, timezone_address, sizeof(zone)) < 0) return -EFAULT;
         if (zone.tz_minuteswest < -15 * 60 || zone.tz_minuteswest > 15 * 60) return -EINVAL;
     }
     if (!may_set_time()) return -EPERM;
@@ -272,15 +267,15 @@ static void timex_report(struct timex *request) {
 static int64_t sys_clock_adjtime(uint64_t clock, uint64_t timex_address) {
     if (!clock_valid(clock)) return -EINVAL;
     if (clock != CLOCK_REALTIME) return -EOPNOTSUPP;
-    if (!user_range_valid(timex_address, sizeof(struct timex))) return -EFAULT;
-    struct timex request = *(const struct timex *)timex_address;
+    struct timex request;
+    if (copy_from_user(&request, timex_address, sizeof(request)) < 0) return -EFAULT;
     int64_t result = timex_validate(&request);
     if (result < 0) return result;
     realtime_offset();
     if (request.modes & ADJ_ADJTIME) timex_adjust_once(&request);
     else timex_apply(&request);
     timex_report(&request);
-    *(struct timex *)timex_address = request;
+    if (copy_to_user(timex_address, &request, sizeof(request)) < 0) return -EFAULT;
     return (clock_state.status & (STA_UNSYNC | STA_CLOCKERR)) ? TIME_ERROR : TIME_OK;
 }
 
@@ -288,10 +283,7 @@ static int64_t sys_adjtimex(uint64_t timex_address) { return sys_clock_adjtime(C
 
 static int64_t sys_time(uint64_t time_address) {
     int64_t now = linux_realtime_seconds();
-    if (time_address) {
-        if (!user_range_valid(time_address, sizeof(int64_t))) return -EFAULT;
-        *(int64_t *)time_address = now;
-    }
+    if (time_address && put_user(now, time_address) < 0) return -EFAULT;
     return now;
 }
 
@@ -300,28 +292,31 @@ static int64_t sleep_until(uint64_t deadline, uint64_t remaining_address) {
         int result = linux_sleep_until(deadline);
         if (result == WAIT_TIMED_OUT) return 0;
         if (result != WAIT_INTERRUPTED) continue;
-        if (remaining_address && user_range_valid(remaining_address, sizeof(struct timespec))) {
+        if (remaining_address) {
             uint64_t now = system_timer_nanoseconds();
-            nanoseconds_to_timespec(deadline > now ? deadline - now : 0, (struct timespec *)remaining_address);
+            struct timespec remaining;
+            nanoseconds_to_timespec(deadline > now ? deadline - now : 0, &remaining);
+            /* Linux nanosleep_copyout: a remaining time that cannot be stored turns EINTR into EFAULT. */
+            if (copy_to_user(remaining_address, &remaining, sizeof(remaining)) < 0) return -EFAULT;
         }
         return -EINTR;
     }
 }
 
 static int64_t sys_nanosleep(uint64_t request_address, uint64_t remaining_address) {
-    if (!user_range_valid(request_address, sizeof(struct timespec))) return -EFAULT;
-    const struct timespec *request = (const struct timespec *)request_address;
-    if (!timespec_valid(request)) return -EINVAL;
-    return sleep_until(deadline_nanoseconds(request, CLOCK_MONOTONIC, 0), remaining_address);
+    struct timespec request;
+    if (copy_from_user(&request, request_address, sizeof(request)) < 0) return -EFAULT;
+    if (!timespec_valid(&request)) return -EINVAL;
+    return sleep_until(deadline_nanoseconds(&request, CLOCK_MONOTONIC, 0), remaining_address);
 }
 
 static int64_t sys_clock_nanosleep(uint64_t clock, uint64_t flags, uint64_t request_address, uint64_t remaining_address) {
     if (!clock_valid(clock)) return -EINVAL;
-    if (!user_range_valid(request_address, sizeof(struct timespec))) return -EFAULT;
-    const struct timespec *request = (const struct timespec *)request_address;
-    if (!timespec_valid(request)) return -EINVAL;
+    struct timespec request;
+    if (copy_from_user(&request, request_address, sizeof(request)) < 0) return -EFAULT;
+    if (!timespec_valid(&request)) return -EINVAL;
     int absolute = (flags & TIMER_ABSTIME) != 0;
-    return sleep_until(deadline_nanoseconds(request, (int)clock, absolute), absolute ? 0 : remaining_address);
+    return sleep_until(deadline_nanoseconds(&request, (int)clock, absolute), absolute ? 0 : remaining_address);
 }
 
 void linux_register_time_syscalls(syscall_fn_t *table) {
