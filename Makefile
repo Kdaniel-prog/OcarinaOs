@@ -9,6 +9,13 @@ SCREEN_H ?= 720
 # Heap debugging (red zones, poison on free, halt on double free): make KERNEL_DEBUG_HEAP=1, see docs/memory.md
 KERNEL_DEBUG_HEAP ?= 0
 
+# Undefined-behaviour sanitizer (kernel/lib/ubsan.c, docs/testing.md "UBSAN"): make ubsan-iso builds ubsan/ocarina-ubsan.iso.
+UBSAN           ?= 0
+UBSAN_DIRECTORY := ubsan
+UBSAN_STAGE     := $(UBSAN_DIRECTORY)/stage
+UBSAN_ISO       := $(UBSAN_DIRECTORY)/ocarina-ubsan.iso
+UBSAN_FLAGS     := -fsanitize=undefined -fno-sanitize=vptr
+
 CFLAGS  := -std=c11 -O2 -Wall -Wextra \
            -DSCREEN_W=$(SCREEN_W) -DSCREEN_H=$(SCREEN_H) -DHEAP_DEBUG=$(KERNEL_DEBUG_HEAP) \
            -ffreestanding -fstack-protector-strong -mstack-protector-guard=global -ftrivial-auto-var-init=zero \
@@ -184,11 +191,19 @@ LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fstack-protect
            -fno-strict-aliasing -fno-common -fno-delete-null-pointer-checks -fno-strict-overflow \
            -fno-tree-loop-distribute-patterns -D__KERNEL__ -MMD -MP
 
-C_OBJS   := $(C_SRCS:.c=.o)
+ifeq ($(UBSAN),1)
+C_SRCS         += kernel/lib/ubsan.c
+C_OBJECT_SUFFIX := .ubsan.o
+KERNEL         := $(UBSAN_STAGE)/kernel/ocarina.elf
+else
+C_OBJECT_SUFFIX := .o
+KERNEL         := iso/kernel/ocarina.elf
+endif
+
+C_OBJS   := $(C_SRCS:.c=$(C_OBJECT_SUFFIX))
 ASM_OBJS := $(ASM_SRCS:.asm=.o)
 OBJS     := $(C_OBJS) $(ASM_OBJS)
 
-KERNEL     := iso/kernel/ocarina.elf
 ISO        := ocarina.iso
 LIMINE_DIR := tools/limine
 
@@ -243,7 +258,7 @@ ALSA_TEST_OBJS := userspace/alsa_test/start.o \
                   userspace/alsa_test/alsa_test.o
 ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
 
-.PHONY: all clean iso iso-stack-self-test run run-uefi run-uefi-3d userspace disk test
+.PHONY: all clean iso iso-stack-self-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
@@ -336,7 +351,7 @@ userspace/alsa_test/alsa_test.o: userspace/alsa_test/alsa_test.c hal/audio/alsa_
 # ── Kernel ────────────────────────────────────────────────────────────────────
 
 $(KERNEL): $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY) kernel/linker.ld
-	@mkdir -p iso/kernel
+	@mkdir -p $(dir $@)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY)
 	@echo "[LD] Kernel linked: $@"
 
@@ -365,6 +380,13 @@ kernel/linux_compatibility/%.o: MEMORY_TAG := MEMORY_TAG_LINUX_COMPATIBILITY
 %.o: %.c
 	$(CC) $(CFLAGS) -DMEMORY_TAG=$(MEMORY_TAG) -c $< -o $@
 	@echo "[CC] $<"
+
+# UBSAN objects get their own suffix, so the sanitized and the normal build never mix; the runtime itself is not instrumented.
+%.ubsan.o: %.c
+	$(CC) $(CFLAGS) $(UBSAN_FLAGS) -DMEMORY_TAG=$(MEMORY_TAG) -c $< -o $@
+	@echo "[CC] $< (UBSAN)"
+
+kernel/lib/ubsan.ubsan.o: UBSAN_FLAGS :=
 
 %.o: %.asm
 	$(NASM) $(NASMFLAGS) $< -o $@
@@ -412,6 +434,15 @@ iso: $(KERNEL) userspace
 	cp $(LIMINE_DIR)/limine-uefi-cd.bin iso/boot/limine/
 	$(call iso_create,iso,$(ISO))
 	@echo "[ISO] $(ISO) ready."
+
+# ISO with the UBSAN kernel: the staged files of `make iso` plus the sanitized kernel (run make iso first).
+ubsan-iso:
+	$(MAKE) UBSAN=1 $(UBSAN_ISO)
+
+$(UBSAN_ISO): $(KERNEL)
+	cp -r iso/boot iso/lib iso/userspace $(UBSAN_STAGE)/
+	$(call iso_create,$(UBSAN_STAGE),$@)
+	@echo "[ISO] $@ ready."
 
 # After make iso: the same tree with the kernel command line ocarina.self_test=stack (smoke step 15, docs/security.md).
 STACK_SELF_TEST_ISO := ocarina-stack-self-test.iso
@@ -482,6 +513,26 @@ run-uefi-3d: iso $(DISK_IMG)
 
 include $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
 
+# Static analysis with a 0-new-warnings ratchet (docs/testing.md, "Static analysis"): make analyze, make analyze-update rewrites the baselines.
+ANALYZE_COMMAND = python3 tools/analyze/analyze.py --kernel-sources $(C_SRCS) kernel/lib/ubsan.c \
+    --kernel-flags "$(CFLAGS) -DMEMORY_TAG=MEMORY_TAG_KERNEL" \
+    --user-flags "$(UCFLAGS) -Iuserspace/setup -Iuserspace/terminal -Ikernel/drm -Ihal/audio"
+
+analyze:
+	@$(ANALYZE_COMMAND)
+
+analyze-update:
+	@$(ANALYZE_COMMAND) --update
+
+# Fuzzing of the partition and filesystem parsers with libFuzzer + ASan + UBSan (docs/testing.md, "Fuzzing"): make fuzz-ext4 FUZZ_SECONDS=300.
+FUZZ_SECONDS ?= 30
+
+fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs:
+	bash tools/fuzz/fuzz.sh $(patsubst fuzz-%,%,$@) $(FUZZ_SECONDS)
+
+fuzz-smoke:
+	bash tools/fuzz/fuzz.sh smoke $(FUZZ_SECONDS)
+
 # Smoke tests: clean build + BIOS boot + UEFI boot (see docs/testing.md).
 # One test run at a time per host: parallel worktrees would overload the CPUs and make QEMU timeouts flaky.
 test:
@@ -495,4 +546,5 @@ clean:
 	      $(TERM_OBJS) $(TERM_ELF) \
 	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) \
 	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_LIBRARY)
-	rm -rf $(LINUX_UPSTREAM_OUTPUT)
+	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY)
+	rm -f $(C_SRCS:.c=.ubsan.o) kernel/lib/ubsan.ubsan.o

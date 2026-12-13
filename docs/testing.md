@@ -33,6 +33,7 @@ wsl.exe -e bash -c "cd /mnt/b/codes/OcarinaOs && make test"
 | 13. Vulkan (Venus) + OpenGL (virgl) through Mesa (QEMU `q35`, OVMF, 2 GiB, `virtio-vga-gl,hostmem=256M`, `-display sdl,gl=on`, Mesa disk on IDE 0) | `[VGPU] control queue completes through MSI-X`, `, host-visible memory`, `GL_RENDERER: virgl`, `[gles-test] triangle rendered and read back correctly`, no exception. On a host whose QEMU accepts `virtio-vga-gl,blob=true,hostmem=1G,venus=true` (probed at start) that device is used instead and `[vulkan-test] device: Virtio-GPU Venus` plus `[vulkan-test] triangle rendered and read back correctly` are required too | unmodified Ubuntu Mesa (glvnd, EGL surfaceless, `libgallium`, the Venus ICD) finds the GPU through `st_rdev` and `/sys` and renders on the host GPU ([drivers/graphics.md](drivers/graphics.md#mesa)). `tools/test/make_mesa_disk.sh` builds the disk while the kernel compiles: it downloads the Mesa runtime closure with `apt-get download` (cached like step 6), compiles `tools/test/mesa_gles_test.c` and `mesa_vulkan_test.c` (shaders with `glslangValidator`) and adds an autostart. Venus needs QEMU 9.2+ and virglrenderer with Venus and its render server; Ubuntu 24.04 ships neither, so the WSL2 host runs QEMU 11.1 and virglrenderer 1.3 built from source into `/usr/local` ([drivers/graphics.md](drivers/graphics.md#mesa)); elsewhere the Vulkan half prints `SKIP`. Same `SKIP` rule as step 5 for the whole step |
 | 15. Kernel stack protection (QEMU `pc`, protected CPU, `ocarina-stack-self-test.iso`) | `[EXCEPTION] stack protector: kernel stack corrupted`, `[EXCEPTION] kernel stack overflow`, `OCARINA-STACK-GUARD-OK` | `make iso-stack-self-test` repacks the ISO with the kernel command line `ocarina.self_test=stack`; a kernel thread corrupts a stack canary, then overflows its stack into the guard page, and the #DF on its IST stack reports it ([security.md](security.md#kernel-stacks-sec-7)). The guest halts on purpose, so this step does not check for exceptions; QEMU runs for 60 s in parallel with the other boots |
 | 14. Wi-Fi (QEMU `q35`, no NIC, Linux-compat ISO) | `genetlink: family nl80211 registered`, `family MAC80211_HWSIM registered`, `ieee80211 phy0`/`phy1` select `minstrel_ht`, `net wlan0`/`wlan1: registered`, `(linux) MAC=02:00:00:00:01:00`; no exception | upstream cfg80211, mac80211 and `mac80211_hwsim` run on the shim: two simulated radios register and their station interfaces join the OcarinaOs network stack ([details](drivers/linux-driver-compatibility.md#networking-and-wi-fi)). Same ISO and `SKIP` rule as step 7; the build step also compiles iwlwifi, rtw88, rtw89 and mt76 (`make linux-compatibility-wifi-drivers`, not linked). hostapd/wpa_supplicant association is not tested yet (needs `AF_NETLINK`, ticket 3.2) |
+| 16. UBSAN kernel (QEMU `pc` with the step-6 disks, and QEMU `q35`, 4 CPUs, xHCI, virtio-net, RTL8139, HD Audio with the step-12 disks; both boot the `make ubsan-iso` ISO) | the step-6 program runs to `OCARINA-BUSYBOX-OK`, the step-12 test ends with `OCARINA-FILESYSTEM-TEST-DONE`, no exception, and every `[UBSAN]` site is listed in `tools/test/ubsan_known.txt` | the kernel built with `-fsanitize=undefined` meets no new undefined behaviour in the Linux ABI, the filesystems, the network and the main drivers ([UBSAN](#ubsan)) |
 
 ## Rules
 - Keep the suite **small**. Add a check only when a new subsystem reaches "works". Use one `expect_line` per milestone.
@@ -42,3 +43,43 @@ wsl.exe -e bash -c "cd /mnt/b/codes/OcarinaOs && make test"
   ([security.md](security.md)); steps 2 and 4 keep the default CPU, which has neither (seeding then comes from
   interrupts and timer jitter).
 - When a test fails, fix the code, not the test. Change a test only when a log message changed on purpose.
+
+## Static analysis
+`make analyze` (about 2 minutes, not part of `make test`) runs four checks over the kernel (`C_SRCS` plus `kernel/lib/ubsan.c`) and `userspace/`, and fails when any of them has a finding that is not in its baseline in `tools/analyze/baseline/`. Like `WARNING_LIMIT`, the baseline only shrinks: fix a finding, then run `make analyze-update` to drop it from the file. Never add a new finding to the baseline.
+
+| Check | Tool and options | Baseline line |
+|-------|------------------|---------------|
+| `gcc-analyzer` | GCC 13 `-fanalyzer` with the kernel (or userspace) compiler flags: leaks, double free, use after free, NULL dereference, uninitialized values | `file\|function\|-Wanalyzer-...\|message` |
+| `cppcheck` | `--enable=warning,performance,portability`, one configuration, suppressions only in `tools/analyze/cppcheck_suppressions.txt` (one reason per entry) | `file\|id\|message` |
+| `sparse` | `cgcc -no-compile` (Sparse 0.6.4 with GCC's predefined macros): address spaces, NULL as `0`, truncating casts, symbols that should be `static` | `file\|message` |
+| `function-shape` | `tools/analyze/function_shape.py`: more than 4 parameters (CLAUDE.md rule 11) or more than 60 lines. Exempt: `sys_*`, `Nt*`, `Zw*`, `bsd_*`, `mach_*` handlers (external ABI), `kernel/linux_compatibility/` and `third_party/` | `file\|function\|parameters` or `\|lines` |
+
+Baseline lines carry no line numbers, so edits elsewhere in a file do not disturb them; a repeated line counts once per occurrence. `python3 tools/analyze/function_shape.py <files>` prints the sizes (`kernel/vfs/ntfs.c stream_load: 6 parameters`).
+
+**Sparse and user memory.** The SEC-2 helpers in `kernel/mm/user_memory.h` take user addresses as `uint64_t`, so Sparse's `__user` address-space annotation cannot be attached without retyping every syscall argument; the `__user` macro was not added. User memory is protected by the helpers being the only access path (docs/security.md).
+
+## UBSAN
+`make ubsan-iso` (after `make iso`) builds the kernel with `-fsanitize=undefined -fno-sanitize=vptr` (`UBSAN=1` selects it for any target; objects are `*.ubsan.o`, so the normal build is never mixed in) and writes `ubsan/ocarina-ubsan.iso` (ignored by git). The runtime `kernel/lib/ubsan.c` prints `[UBSAN] <kind> at <file>:<line>` on the serial port once per site and lets the kernel go on; the one site flag lives in the compiler's own location record, like Linux `lib/ubsan.c`. `__builtin_unreachable` halts the CPU. The runtime itself is not instrumented, and neither are the Linux compatibility objects (they are not rebuilt for it).
+
+Step 16 boots that ISO twice (the step-6 and step-12 disks, copied first because the tests write to them) and compares the sites with `tools/test/ubsan_known.txt`: one `<kind> at <file>` line per site, without the line number. A site that is not listed fails the step; a listed site that no longer fires is only a hint to delete the line. Do not add lines for new code: fix the bug.
+
+Known findings (real undefined behaviour, not fixed yet):
+- `hal/platform/acpi.c:217-218`: the MADT interrupt-override fields are read through `uint32_t *` and `uint16_t *` casts of unaligned addresses (misaligned access).
+- `kernel/net/core/net.c:315-339`: the DHCP reply is parsed through casts such as `*(uint32_t *)(data + 4)` (misaligned access).
+
+## Fuzzing
+`tools/fuzz/` holds libFuzzer targets (clang 18, with AddressSanitizer and UndefinedBehaviorSanitizer; `-fno-sanitize-recover`, so any report is a crash) that compile the real kernel sources on the host: `kernel/block/block.c`, `kernel/block/partition.c`, `kernel/lib/crc32.c` and one of `kernel/vfs/{ext2,fat,exfat,ntfs}.c`. `host_kernel.c` and `host_memory.c` replace the few kernel services they call (heap, DMA memory, wait queues, serial, page cache); the heap frees everything between inputs, because mounts are never unmounted. `memory_disk.c` is a block device whose sectors are the fuzzer input; the filesystem targets pad it with zeros to 32 MiB, so a seed can be just the start (the metadata) of a volume.
+
+| Command | Target |
+|---------|--------|
+| `make fuzz-partition` | the input is a whole disk: MBR, extended partitions, GPT with the backup header; every partition found is read at both ends |
+| `make fuzz-ext4`, `fuzz-fat`, `fuzz-exfat`, `fuzz-ntfs` | the input is a whole disk: mount it, then walk the tree (depth 4, 64 entries), look up and read every file (64 KiB) and read every symlink |
+| `make fuzz-smoke` | all five in parallel for `FUZZ_SECONDS` (default 30) each; about 1.5 minutes including the clang builds, plus about 4 minutes the first time, for the seed images. Not part of `make test`: a crash would fail every task until fixed |
+
+`FUZZ_SECONDS=600 make fuzz-ext4` runs one target longer. The seed corpus is built once into `.tmp/fuzz/seeds` by `tools/fuzz/make_seeds.sh`: the first 1 MiB of every partition image that `tools/test/make_filesystem_disks.sh` builds (ext4 with and without a journal, error flag, bad block size and bad directory entry, FAT16 with a short FAT and with a cyclic chain, exFAT, NTFS) and small GPT and MBR disks made with the same tools. The working corpus is `.tmp/fuzz/corpus/<target>`; a crash input lands in `.tmp/fuzz/artifacts/<target>/`. Copy a small minimized one (`<binary> -minimize_crash=1 <input>`) to `tools/fuzz/crashes/`.
+
+Known crashes (not fixed yet; `make fuzz-ntfs` finds the first one within a minute and fails until it is fixed):
+- `kernel/vfs/ntfs.c:921` `boot_sector_parse`: the sectors-per-cluster byte 0x81 to 0xC0 gives `1ULL << (256 - encoded)` with an exponent of 64 or more, which is undefined behaviour. Input: `tools/fuzz/crashes/ntfs-sectors-per-cluster-shift` (513 bytes; `.tmp/fuzz/ntfs <file>` reproduces it after `make fuzz-ntfs`). The same line is in the cppcheck baseline (`shiftTooManyBits`).
+- No crash in the partition scanner, ext4, FAT or exFAT after 7 minutes each (805 thousand executions for the partition scanner, 505 thousand for FAT, 529 thousand for exFAT, 70 thousand for ext4).
+
+Host-side limits: the harness never writes, renames or unlinks, so the write paths are not fuzzed yet; there is one sector size (512 bytes); network input and ioctls have no target.

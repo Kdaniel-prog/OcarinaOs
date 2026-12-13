@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Function shape check: more than 4 parameters or more than 60 lines (CLAUDE.md rule 11, docs/testing.md)."""
+
+import re
+import sys
+
+MAXIMUM_PARAMETERS = 4
+MAXIMUM_LINES = 60
+EXEMPT_PREFIXES = ("sys_", "Nt", "Zw", "bsd_", "mach_")
+EXEMPT_DIRECTORIES = ("kernel/linux_compatibility/", "third_party/")
+TOKENS = re.compile(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|^[ \t]*#(?:\\\n|[^\n])*', re.DOTALL | re.MULTILINE)
+ATTRIBUTE_SUFFIX = re.compile(r"\s*__attribute__\s*\(\(.*\)\)\s*$", re.DOTALL)
+
+
+def blank_out(match):
+    return re.sub(r"[^\n]", " ", match.group(0))
+
+
+def split_parameters(text):
+    parameters, depth, current = [], 0, ""
+    for character in text:
+        depth += character in "(["
+        depth -= character in ")]"
+        if character == "," and depth == 0:
+            parameters.append(current)
+            current = ""
+        else:
+            current += character
+    parameters.append(current)
+    return [parameter for parameter in (item.strip() for item in parameters) if parameter and parameter != "void"]
+
+
+def parse_header(header):
+    """Returns (name, parameter count) when the text before a top-level brace is a function head."""
+    header = ATTRIBUTE_SUFFIX.sub("", header.strip())
+    if not header.endswith(")") or "=" in re.sub(r"\(.*\)", "", header, flags=re.DOTALL):
+        return None
+    depth = 0
+    for index in range(len(header) - 1, -1, -1):
+        depth += header[index] == ")"
+        depth -= header[index] == "("
+        if depth == 0:
+            name = re.search(r"([A-Za-z_]\w*)\s*$", header[:index])
+            if name and name.group(1) not in ("if", "while", "for", "switch", "sizeof"):
+                return name.group(1), len(split_parameters(header[index + 1:-1]))
+            return None
+    return None
+
+
+def functions(text):
+    """Yields (name, parameter count, line count) for every function definition in C source text."""
+    text = TOKENS.sub(blank_out, text)
+    header_start, index = 0, 0
+    while index < len(text):
+        character = text[index]
+        if character == "{":
+            header = text[header_start:index]
+            end, nesting = index, 0
+            while end < len(text):
+                nesting += text[end] == "{"
+                nesting -= text[end] == "}"
+                if nesting == 0:
+                    break
+                end += 1
+            head = parse_header(header)
+            if head:
+                first_line = text.count("\n", 0, header_start + len(header) - len(header.lstrip())) + 1
+                yield head[0], head[1], text.count("\n", 0, end) + 2 - first_line
+            index = end
+            header_start = end + 1
+        elif character == ";":
+            header_start = index + 1
+        index += 1
+
+
+def violations(sources):
+    """Yields (path, function, kind, size) for every function over a limit that is not an external ABI signature."""
+    for path in sources:
+        if path.startswith(EXEMPT_DIRECTORIES):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            for name, parameters, lines in functions(stream.read()):
+                if name.startswith(EXEMPT_PREFIXES):
+                    continue
+                if parameters > MAXIMUM_PARAMETERS:
+                    yield path, name, "parameters", parameters
+                if lines > MAXIMUM_LINES:
+                    yield path, name, "lines", lines
+
+
+def findings(sources):
+    return ["%s|%s|%s" % (path, name, kind) for path, name, kind, _ in violations(sources)]
+
+
+if __name__ == "__main__":
+    for path, name, kind, size in sorted(violations(sys.argv[1:])):
+        print("%s %s: %d %s" % (path, name, size, kind))
