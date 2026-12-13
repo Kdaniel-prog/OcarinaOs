@@ -1,6 +1,7 @@
-/* hal/usb/usb_storage.c — USB mass storage: Bulk-Only Transport with SCSI READ(10)/WRITE(10)/SYNCHRONIZE CACHE(10), registered as a kernel/block disk. */
+/* hal/usb/usb_storage.c — USB mass storage: Bulk-Only Transport with reset recovery, SCSI READ(10)/WRITE(10)/SYNCHRONIZE CACHE(10), registered as a kernel/block disk. */
 #include "usb_storage.h"
 #include "block/block.h"
+#include "platform/limine_requests.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
 
@@ -13,6 +14,9 @@
 #define COMMAND_STATUS_SIZE          13
 #define COMMAND_STATUS_OFFSET        64
 #define COMMAND_FLAG_DATA_IN         0x80
+#define COMMAND_STATUS_PHASE_ERROR   2
+#define COMMAND_TRANSPORT_ERROR      (-2)          /* the device lost Bulk-Only sync: reset recovery needed */
+#define BULK_ONLY_MASS_STORAGE_RESET 0xFF
 #define SCSI_TEST_UNIT_READY         0x00
 #define SCSI_READ_CAPACITY_10        0x25
 #define SCSI_READ_10                 0x28
@@ -47,9 +51,19 @@ typedef struct __attribute__((packed)) {
 } command_status_wrapper_t;
 
 typedef struct {
+    const uint8_t *command;
+    uint8_t  command_length;
+    uint8_t  data_in;
+    uint32_t data_length;
+    uint64_t data_physical;
+} scsi_request_t;
+
+typedef struct {
     usb_device_t *device;
+    uint8_t  interface_number;
     uint8_t  bulk_in;
     uint8_t  bulk_out;
+    uint8_t  corrupt_next_command;   /* fault self-test: the next command block gets a bad signature */
     uint32_t next_tag;
     uint8_t *command_page;       /* command block at 0, command status at COMMAND_STATUS_OFFSET, small replies after */
     uint64_t command_page_physical;
@@ -99,35 +113,66 @@ static int data_phase(usb_storage_device_t *storage, uint8_t endpoint_address, u
     return 0;
 }
 
-static int scsi_command(usb_storage_device_t *storage, const uint8_t *command, uint8_t command_length,
-                        uint64_t data_physical, uint32_t data_length, int data_in) {
+static void command_block_build(usb_storage_device_t *storage, const scsi_request_t *request) {
     command_block_wrapper_t *block = (command_block_wrapper_t *)storage->command_page;
     uint8_t *raw_block = storage->command_page;
     for (int offset = 0; offset < COMMAND_BLOCK_SIZE; offset++) raw_block[offset] = 0;
     block->signature = COMMAND_BLOCK_SIGNATURE;
     block->tag = ++storage->next_tag;
-    block->data_transfer_length = data_length;
-    block->flags = data_in ? COMMAND_FLAG_DATA_IN : 0;
-    block->command_length = command_length;
-    usb_memory_copy(block->command, command, command_length);
+    block->data_transfer_length = request->data_length;
+    block->flags = request->data_in ? COMMAND_FLAG_DATA_IN : 0;
+    block->command_length = request->command_length;
+    usb_memory_copy(block->command, request->command, request->command_length);
+    if (storage->corrupt_next_command) {
+        storage->corrupt_next_command = 0;
+        block->signature = ~COMMAND_BLOCK_SIGNATURE;
+        serial_puts("[USB] fault self-test: sending a command block with a bad signature\n");
+    }
+}
 
-    if (bulk_transfer(storage, storage->bulk_out, storage->command_page_physical, COMMAND_BLOCK_SIZE) != COMMAND_BLOCK_SIZE) return -1;
+static int scsi_command_once(usb_storage_device_t *storage, const scsi_request_t *request) {
+    command_block_build(storage, request);
+    if (bulk_transfer(storage, storage->bulk_out, storage->command_page_physical, COMMAND_BLOCK_SIZE) != COMMAND_BLOCK_SIZE)
+        return COMMAND_TRANSPORT_ERROR;
     // A failed data phase still ends with the CSW (Bulk-Only 6.7.2), unless the transfer could not be stopped at all.
-    if (data_length && data_phase(storage, data_in ? storage->bulk_in : storage->bulk_out, data_physical, data_length) == XHCI_TRANSFER_STUCK)
+    uint8_t data_endpoint = request->data_in ? storage->bulk_in : storage->bulk_out;
+    if (request->data_length && data_phase(storage, data_endpoint, request->data_physical, request->data_length) == XHCI_TRANSFER_STUCK)
         return BLOCK_TRANSFER_DEVICE_STUCK;
     if (bulk_transfer(storage, storage->bulk_in, storage->command_page_physical + COMMAND_STATUS_OFFSET, COMMAND_STATUS_SIZE)
-        != COMMAND_STATUS_SIZE) return -1;
+        != COMMAND_STATUS_SIZE) return COMMAND_TRANSPORT_ERROR;
+    const command_block_wrapper_t *block = (const command_block_wrapper_t *)storage->command_page;
     const command_status_wrapper_t *status = (const command_status_wrapper_t *)(storage->command_page + COMMAND_STATUS_OFFSET);
+    if (status->signature != COMMAND_STATUS_SIGNATURE || status->tag != block->tag || status->status == COMMAND_STATUS_PHASE_ERROR)
+        return COMMAND_TRANSPORT_ERROR;
     // A residue means a short transfer: the bounce buffer would hand back stale bytes.
-    if (status->signature != COMMAND_STATUS_SIGNATURE || status->tag != block->tag || status->status != 0 || status->data_residue)
+    return status->status == 0 && !status->data_residue ? 0 : -1;
+}
+
+/* Bulk-Only 5.3.4: Mass Storage Reset, then clear both bulk halts; the device waits for a new command block. */
+static int reset_recovery(usb_storage_device_t *storage) {
+    if (usb_control_transfer(storage->device, USB_REQUEST_TYPE_CLASS | USB_REQUEST_RECIPIENT_INTERFACE,
+                             BULK_ONLY_MASS_STORAGE_RESET, 0, storage->interface_number, 0) < 0) {
+        serial_puts("[USB] mass storage: Bulk-Only reset failed\n");
         return -1;
+    }
+    endpoint_halt_clear(storage, storage->bulk_in);
+    endpoint_halt_clear(storage, storage->bulk_out);
+    serial_puts("[USB] mass storage: Bulk-Only reset recovery done, retrying the command\n");
     return 0;
+}
+
+static int scsi_command(usb_storage_device_t *storage, const scsi_request_t *request) {
+    int result = scsi_command_once(storage, request);
+    if (result != COMMAND_TRANSPORT_ERROR) return result;
+    if (reset_recovery(storage) != 0) return -1;
+    result = scsi_command_once(storage, request);
+    return result == COMMAND_TRANSPORT_ERROR ? -1 : result;
 }
 
 static int unit_wait_ready(usb_storage_device_t *storage) {
     const uint8_t command[SCSI_COMMAND_LENGTH_6] = { SCSI_TEST_UNIT_READY };
     for (int attempt = 0; attempt < STORAGE_READY_ATTEMPTS; attempt++) {
-        if (scsi_command(storage, command, sizeof(command), 0, 0, 1) == 0) return 0;
+        if (scsi_command(storage, &(scsi_request_t){ .command = command, .command_length = sizeof(command) }) == 0) return 0;
         xhci_sleep_ticks(STORAGE_READY_RETRY_TICKS);
     }
     return -1;
@@ -135,8 +180,9 @@ static int unit_wait_ready(usb_storage_device_t *storage) {
 
 static int capacity_read(usb_storage_device_t *storage) {
     const uint8_t command[SCSI_COMMAND_LENGTH_10] = { SCSI_READ_CAPACITY_10 };
-    if (scsi_command(storage, command, sizeof(command), storage->command_page_physical + REPLY_OFFSET, READ_CAPACITY_LENGTH, 1) != 0)
-        return -1;
+    scsi_request_t request = { .command = command, .command_length = sizeof(command), .data_in = 1,
+                               .data_length = READ_CAPACITY_LENGTH, .data_physical = storage->command_page_physical + REPLY_OFFSET };
+    if (scsi_command(storage, &request) != 0) return -1;
     storage->sector_count = (uint64_t)big_endian_read32(storage->command_page + REPLY_OFFSET) + 1;
     storage->sector_size = big_endian_read32(storage->command_page + REPLY_OFFSET + 4);
     return storage->sector_size ? 0 : -1;
@@ -151,7 +197,9 @@ static int storage_transfer(block_device_t *block_device, uint64_t first_sector,
     big_endian_write32(&command[2], (uint32_t)first_sector);
     command[7] = (uint8_t)(sector_count >> 8);
     command[8] = (uint8_t)sector_count;
-    return scsi_command(storage, command, sizeof(command), buffer_physical_address, sector_count * storage->sector_size, !is_write);
+    scsi_request_t request = { .command = command, .command_length = sizeof(command), .data_in = (uint8_t)!is_write,
+                               .data_length = sector_count * storage->sector_size, .data_physical = buffer_physical_address };
+    return scsi_command(storage, &request);
 }
 
 static int storage_read(block_device_t *block_device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
@@ -167,7 +215,7 @@ static int storage_flush(block_device_t *block_device) {
     usb_storage_device_t *storage = block_device->driver_data;
     if (!storage) return -1;
     const uint8_t command[SCSI_COMMAND_LENGTH_10] = { SCSI_SYNCHRONIZE_CACHE_10 };
-    scsi_command(storage, command, sizeof(command), 0, 0, 0);
+    scsi_command(storage, &(scsi_request_t){ .command = command, .command_length = sizeof(command) });
     return 0;
 }
 
@@ -195,6 +243,7 @@ static void *storage_probe(usb_device_t *device, const usb_interface_t *interfac
     uint8_t *bytes = (uint8_t *)storage;
     for (size_t offset = 0; offset < sizeof(*storage); offset++) bytes[offset] = 0;
     storage->device = device;
+    storage->interface_number = interface->descriptor.interface_number;
     storage->bulk_in = bulk_in->endpoint_address;
     storage->bulk_out = bulk_out->endpoint_address;
     storage->command_page = xhci_dma_allocate(1, &storage->command_page_physical);
@@ -205,6 +254,7 @@ static void *storage_probe(usb_device_t *device, const usb_interface_t *interfac
         return NULL;
     }
     storage_devices[free_index] = storage;
+    storage->corrupt_next_command = (uint8_t)kernel_command_line_equals(KERNEL_COMMAND_LINE_FAULTS_SELF_TEST);
     block_device_t description = {
         .driver_name = "USB-storage",
         .sector_size = storage->sector_size,
