@@ -5,6 +5,7 @@
 
 #define SOCKET_ADDRESS_MAXIMUM 128   /* sizeof(struct sockaddr_storage) */
 #define SOCKET_OPTION_MAXIMUM  256   /* longest option value the families take */
+#define TRANSMIT_QUEUE_LENGTH  1000  /* Linux default txqueuelen, reported for every interface */
 
 /* A socket address in kernel memory and its length in bytes. */
 typedef struct socket_address {
@@ -79,3 +80,4 @@ int64_t  network_interface_ioctl(uint64_t request, uint64_t argument);
 
 /* Family constructors: 0 and *file, or a negative errno. */
 int inet_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
+int netlink_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);

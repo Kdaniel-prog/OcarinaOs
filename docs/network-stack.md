@@ -9,6 +9,7 @@ kernel/linux/socket_syscalls.c   socket(), bind(), sendmsg(), ... generic dispat
 kernel/linux/inet_socket.c       AF_INET datagram family (UDP, raw), shared SOL_SOCKET/SOL_IP options
 kernel/linux/tcp_socket.c        AF_INET stream family (TCP options, poll, blocking rules)
 kernel/linux/network_ioctl.c     SIOCGIF* / SIOCSIF* interface ioctls
+kernel/linux/netlink_socket.c    AF_NETLINK: rtnetlink dumps and notifications, uevent and generic sockets
 kernel/net/tcp/tcp.c             TCP (RFC 9293) state machine, timers, congestion control
 kernel/net/udp/udp.c             UDP port table, datagram queues
 kernel/net/core/raw.c            raw IPv4 sockets (ping)
@@ -83,6 +84,14 @@ Boot log: `[DHCP] eth0 (e1000): IP=10.0.2.15/24 gateway 10.0.2.2 lease 86400 s`;
 
 The boot self-test runs the client against a scripted server on a private interface (4 s lease, T1 2 s, T2 3 s) and
 prints `[DHCP] self-test: unicast renewal at T1, renewed, lease expired`.
+
+## Netlink
+`netlink_socket.c` answers `NETLINK_ROUTE` requests straight from the interface list and the routing table, so
+glibc `getifaddrs`, `if_nameindex` and `ip` see the same data as the `SIOCGIF*` ioctls. The first netlink socket
+registers a change observer (`network_interface_set_change_observer`); every link or address change then becomes an
+`RTM_NEWLINK`, `RTM_NEWADDR` or `RTM_DELADDR` message for the sockets in that group. With no listener the observer
+returns at once. Each socket keeps a datagram queue limited by `SO_RCVBUF`; ABI details are in
+[linux-abi.md](linux-abi.md#sockets).
 
 ## Randomness
 `network_random.c` keys SipHash-2-4 with a secret from RDRAND (TSC when absent). It hashes the TCP and UDP tables and

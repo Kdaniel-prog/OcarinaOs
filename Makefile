@@ -117,6 +117,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/umip.c \
             kernel/linux/socket_syscalls.c \
             kernel/linux/inet_socket.c \
+            kernel/linux/netlink_socket.c \
             kernel/linux/tcp_socket.c \
             kernel/linux/network_ioctl.c \
             kernel/linux/system_syscalls.c \

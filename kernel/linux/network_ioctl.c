@@ -19,7 +19,6 @@
 #define SIOCGIFHWADDR  0x8927
 #define SIOCGIFINDEX   0x8933
 #define SIOCGIFTXQLEN  0x8942
-#define TRANSMIT_QUEUE_LENGTH 1000
 
 struct interface_request {
     char name[NETWORK_INTERFACE_NAME_LENGTH];

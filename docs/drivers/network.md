@@ -17,8 +17,9 @@ hal/net/<driver>.c                    one file per NIC family, all on hal/bus/pc
   `eth0`, `eth1`, … in probe order (ifindex 2 onwards). The table is static and holds at most 9 interfaces.
 - `operations->send(interface, frame, length)` queues one Ethernet frame without FCS. It never blocks: when the transmit
   ring is full it returns -1. The interface layer then keeps the frame, in order, in the interface's transmit backlog
-  (at most 256 frames) and retries from the network thread: e1000 raises a transmit-done interrupt for that, other
-  drivers are retried on the next tick while frames wait.
+  (at most 256 frames) and retries from the network thread when the driver's transmit-done interrupt reports freed
+  slots (`TXDW` on e1000/e1000e/igc, `TOK`/`TER` on RTL8139 and r8169, the virtio used-ring interrupt). Nothing is
+  retried on a timer.
 - `operations->poll(interface, budget)` hands at most `budget` (16) received frames to `network_interface_receive()`,
   which passes them to the stack's receive handler. The receive buffer is only valid during the call.
 - `operations->read_link(interface, link)` fills `network_link_t` (up, full duplex, speed in Mbit/s, 0 = unknown).
@@ -30,7 +31,7 @@ hal/net/<driver>.c                    one file per NIC family, all on hal/bus/pc
 
 ### Interrupts and the network thread (S7)
 Every NIC driver attaches its interrupt with `pci_attach_interrupt` (`pci_attach_interrupt_without_msix` for igc,
-`virtio_transport_attach_interrupt` for virtio-net), unmasks its receive and link causes and sets
+`virtio_transport_attach_interrupt` for virtio-net), unmasks its receive, link and transmit-done causes and sets
 `interrupt_driven` on its interface. The handler reads and acknowledges the cause register (`ICR`, `ISR`,
 `IntrStatus`, the virtio ISR on INTx) and calls `network_request_service()`, which is interrupt-safe and wakes the
 network thread (`kernel/net/core/net.c`).
@@ -96,8 +97,9 @@ Intel Management Engine (ME/AMT). What the driver does and what it does not do y
 ### virtio-net
 Uses the shared modern virtio-pci transport `hal/bus/virtio.c` (also used by virtio-blk): the vendor capability walk
 maps the common, notify and device-config regions, `virtio_transport_negotiate` does the status handshake, `virtio_transport_setup_queue`
-builds a split virtqueue. The receive queue interrupts (MSI-X or INTx); the transmit queue has its interrupts suppressed
-and is reclaimed on the next send. Features negotiated: `VERSION_1`, `MAC`, `STATUS` (link state). Queue 0 receives,
+builds a split virtqueue. The receive queue interrupts (MSI-X or INTx). The transmit queue is reclaimed on each send
+with its interrupts suppressed; only when the ring is full does the driver allow its interrupt
+(`virtio_transport_queue_allow_interrupts`), so the used-ring interrupt wakes the backlog flush. Features negotiated: `VERSION_1`, `MAC`, `STATUS` (link state). Queue 0 receives,
 queue 1 transmits, 32 entries each, one 2 KB buffer per descriptor with the 12-byte `virtio_net_hdr` in front.
 The legacy (I/O port) transport is not supported: QEMU's transitional device offers both, and modern-only devices
 (`disable-legacy=on`, ID 1041) work the same way.
@@ -118,7 +120,7 @@ autonegotiation state, which BIOS/UEFI normally leaves it in.
 ### Intel I225/I226 (untested)
 Written from the public Linux `igc` register layout. Device reset (`CTRL.DEV_RST`), NVM auto-read wait, queue 0 with
 advanced one-buffer descriptors (`SRRCTL.DESCTYPE` = 1, 2 KB buffers), transmit write-back threshold 0 so every
-descriptor with RS reports DONE immediately, so transmit slots free up without a transmit interrupt. Not implemented: PHY access (the internal GPY PHY
+descriptor with RS reports DONE immediately and raises `TXDW`, which wakes the transmit backlog. Not implemented: PHY access (the internal GPY PHY
 autonegotiates on its own), EEE, flow control, the I225 stepping workarounds.
 
 ### Wi-Fi
@@ -129,5 +131,6 @@ driver compatibility layer (phase H7): the Linux-compat ISO runs upstream cfg802
   by the shim's bridge, driver name `linux`, and gets the next `eth<N>` name. Frames go through the normal
   `send`/`network_interface_receive` path, so ARP, IPv4, DHCP and TCP need no Wi-Fi-specific code.
 - The interface reports link up only when the netdev is running and associated (carrier on). Nothing can bring it up
-  or associate yet: that needs `AF_NETLINK` for `wpa_supplicant` (ticket 3.2 in the compatibility plan).
+  or associate yet: `AF_NETLINK` route sockets exist, but generic netlink does not reach the shim's nl80211 yet
+  (ticket 3.2 in the compatibility plan).
 - Real drivers (`iwlwifi`, `rtw88`/`rtw89`, `mt76`) are ticket 3.6.

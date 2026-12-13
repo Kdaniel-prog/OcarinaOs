@@ -26,7 +26,12 @@ static void receive_frame(network_interface_t *interface, const uint8_t *frame, 
     }
 }
 
+static network_change_observer_t change_observer;
+
+void network_interface_set_change_observer(network_change_observer_t observer) { change_observer = observer; }
+
 void network_interface_changed(network_interface_t *interface, network_change_t change) {
+    if (change_observer) change_observer(interface, change);
     switch (change) {
     case NETWORK_CHANGE_LINK:
         if (!network_interface_is_running(interface)) neighbour_flush_interface(interface);

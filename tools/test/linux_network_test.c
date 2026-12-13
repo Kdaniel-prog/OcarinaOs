@@ -3,6 +3,9 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -42,6 +45,8 @@
 #define DROP_PERCENT_PATH      "/proc/sys/net/ipv4/tcp_ocarina_debug_drop_percent"
 #define CHUNK_SIZE             16384
 #define REFUSED_PORT           9
+#define NETLINK_BUFFER         8192
+#define NETLINK_WAIT_MS        15000
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-NET-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -462,6 +467,72 @@ static void test_clock(void) {
     report("CLOCK", failure == NULL, failure);
 }
 
+static int address_listed(struct ifaddrs *list, const char *name, const char *address) {
+    for (struct ifaddrs *entry = list; entry; entry = entry->ifa_next) {
+        if (!entry->ifa_addr || entry->ifa_addr->sa_family != AF_INET || strcmp(entry->ifa_name, name) != 0) continue;
+        char text[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &((struct sockaddr_in *)entry->ifa_addr)->sin_addr, text, sizeof(text));
+        if (strcmp(text, address) == 0) return 1;
+    }
+    return 0;
+}
+
+/* glibc getifaddrs and if_nameindex both read RTM_GETLINK and RTM_GETADDR dumps. */
+static const char *netlink_dump_failure(void) {
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) return "getifaddrs failed";
+    int listed = address_listed(list, "lo", "127.0.0.1") && address_listed(list, "eth0", "10.0.2.15");
+    freeifaddrs(list);
+    if (!listed) return "getifaddrs lacks lo 127.0.0.1 or eth0 10.0.2.15";
+    struct if_nameindex *names = if_nameindex();
+    if (!names) return "if_nameindex failed";
+    int indexed = names[0].if_index == 1 && strcmp(names[0].if_name, "lo") == 0 && names[1].if_name && names[1].if_index == 2;
+    if_freenameindex(names);
+    return indexed ? NULL : "if_nameindex does not list lo as 1 and eth0 as 2";
+}
+
+static int set_interface_up(int socket_descriptor, const char *name, int up) {
+    struct ifreq request;
+    if (interface_ioctl(socket_descriptor, SIOCGIFFLAGS, name, &request) != 0) return -1;
+    request.ifr_flags = up ? (request.ifr_flags | IFF_UP) : (request.ifr_flags & ~IFF_UP);
+    return interface_ioctl(socket_descriptor, SIOCSIFFLAGS, name, &request);
+}
+
+/* Reads notifications until an RTM_NEWADDR for the interface index arrives or the wait ends. */
+static int address_notification_seen(int netlink, int index) {
+    static char buffer[NETLINK_BUFFER];
+    struct pollfd wait = { netlink, POLLIN, 0 };
+    while (poll(&wait, 1, NETLINK_WAIT_MS) == 1) {
+        ssize_t length = recv(netlink, buffer, sizeof(buffer), 0);
+        if (length <= 0) return 0;
+        for (struct nlmsghdr *header = (struct nlmsghdr *)buffer; NLMSG_OK(header, length); header = NLMSG_NEXT(header, length)) {
+            struct ifaddrmsg *address = NLMSG_DATA(header);
+            if (header->nlmsg_type == RTM_NEWADDR && (int)address->ifa_index == index) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Taking eth0 down and up restarts DHCP, which announces the address again on RTMGRP_IPV4_IFADDR. */
+static const char *netlink_notification_failure(void) {
+    int netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    struct sockaddr_nl local = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR };
+    if (netlink < 0 || bind(netlink, (struct sockaddr *)&local, sizeof(local)) != 0) return "AF_NETLINK socket or bind";
+    int control = socket(AF_INET, SOCK_DGRAM, 0);
+    int flapped = set_interface_up(control, "eth0", 0) == 0 && set_interface_up(control, "eth0", 1) == 0;
+    int seen = flapped && address_notification_seen(netlink, 2);
+    close(control);
+    close(netlink);
+    if (!flapped) return "SIOCSIFFLAGS down and up on eth0";
+    return seen ? NULL : "no RTM_NEWADDR for eth0 after it came back up";
+}
+
+static void test_netlink(void) {
+    const char *failure = netlink_dump_failure();
+    if (!failure) failure = netlink_notification_failure();
+    report("NETLINK", failure == NULL, failure);
+}
+
 int main(void) {
     test_dhcp();
     test_interface_ioctls();
@@ -470,5 +541,6 @@ int main(void) {
     test_dns();
     test_tcp();
     test_clock();
+    test_netlink();
     return 0;
 }

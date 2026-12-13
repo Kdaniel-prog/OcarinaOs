@@ -132,3 +132,6 @@ typedef enum {
     NETWORK_CHANGE_ADDRESS_REMOVED,
 } network_change_t;
 void network_interface_changed(network_interface_t *interface, network_change_t change);
+/* One extra listener for every change (the netlink sockets); NULL removes it. */
+typedef void (*network_change_observer_t)(network_interface_t *interface, network_change_t change);
+void network_interface_set_change_observer(network_change_observer_t observer);

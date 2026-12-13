@@ -42,7 +42,7 @@ Phases: [roadmap.md](roadmap.md). Hardware matrix: [hardware.md](hardware.md).
 | ID | Ticket | Depends on |
 |----|--------|------------|
 | H7-2 🟡 Partly done 2026-12-12 (worktree-agent-a9e46c402c50eef18): the shim moved to Linux 6.18 LTS and builds against upstream headers. Remaining: DRM core + TTM + GEM and the GPU drivers (next agent) | **Linux compatibility stage 2:** move to Linux 6.18 LTS, then DRM core + TTM + GEM, then `amdgpu`, `i915`/`xe`, NVIDIA open kernel modules ([plan](drivers/linux-driver-compatibility.md)) | Q2, S7 |
-| H7-3 🟡 Partly done 2026-12-12 (worktree-agent-a9e46c402c50eef18): cfg80211, mac80211 and `mac80211_hwsim` run unmodified on the shim, two radios register and their netdevs join `kernel/net` (smoke step 14); Linux drivers get real interrupts. Remaining: `AF_NETLINK` sockets + rtnetlink for `iw`/`wpa_supplicant`/`hostapd`, the WPA2 association test, `regulatory.db`, GCMP, linking `iwlwifi`/`rtw88`/`rtw89`/`mt76` (see the plan's tickets 3.2, 3.5, 3.6) | **Linux compatibility stage 3:** `mac80211`/`cfg80211`, `mac80211_hwsim` test in QEMU, then `iwlwifi`, `rtw88`/`rtw89`, `mt76`; WPA through `wpa_supplicant` | H5-2 |
+| H7-3 🟡 Partly done 2026-12-12 (worktree-agent-a9e46c402c50eef18): cfg80211, mac80211 and `mac80211_hwsim` run unmodified on the shim, two radios register and their netdevs join `kernel/net` (smoke step 14); Linux drivers get real interrupts. Remaining: generic netlink from the `AF_NETLINK` core (NET-5) to nl80211 for `iw`/`wpa_supplicant`/`hostapd`, the WPA2 association test, `regulatory.db`, GCMP, linking `iwlwifi`/`rtw88`/`rtw89`/`mt76` (see the plan's tickets 3.2, 3.5, 3.6) | **Linux compatibility stage 3:** `mac80211`/`cfg80211`, `mac80211_hwsim` test in QEMU, then `iwlwifi`, `rtw88`/`rtw89`, `mt76`; WPA through `wpa_supplicant` | H5-2 |
 | H6-2 ✅ Done 2026-12-13 (worktree-agent-ae7ea7304af18dc8b, Venus run on QEMU 11.1 + virglrenderer 1.3): blob resources, the host-visible region, `mmap` of host blobs held until `munmap`, `SYNC_IOC_MERGE`, `/sys` + `st_rdev` discovery; unmodified Mesa draws an OpenGL ES triangle through virgl and a Vulkan triangle through Venus (smoke step 13) | **Venus (Vulkan) + blob resources + Mesa** built and running a Vulkan triangle in QEMU | Q2 |
 | H5-2 ✅ Done 2026-12-12 (worktree-agent-a4b16f223529a0b93) | **Filesystems:** partition tables (GPT/MBR), NVMe probing for mount, ext4 write with journal, exFAT, NTFS read (Windows game libraries) | — |
 | H5-3 | **Linux ABI gaps:** vfork/clone3, process groups and sessions, sigaltstack, signalfd, inotify, statfs, FIFOs, an init process (PID 1) | Q2 |
@@ -59,7 +59,7 @@ Ticket details are in the audit sections below.
 | E1 | Kernel hardening | SEC-1, SEC-2 (first: S1 already landed with the scheduler track, see the audit risk), SEC-3, SEC-5, SEC-6, SEC-7 |
 | E1 | Diagnostics and logging | BOOT-1, BOOT-2, REL-2, REL-3 |
 | E1 | VFS core | refactor into open file / inode / dentry with reference counts (audit risk 2), then the rest of FS-4 (FS-1 and FS-3 done in worktree-agent-a4b16f223529a0b93) |
-| E1 🟡 | Network rewrite | NET-1 ✅, NET-2 ✅, NET-3 ✅, NET-4 🟡, NET-5 🟡 (netlink core shared with the Wi-Fi track) |
+| E1 🟡 | Network rewrite | NET-1 ✅, NET-2 ✅, NET-3 ✅, NET-4 🟡, NET-5 🟡 (netlink route core done; generic netlink to the Wi-Fi shim open) |
 | E2 | Safe user memory | SEC-4 (NT and Mach on the SEC-2 helpers) |
 | E2 | Device discovery | PWR-3 driver model, COMPAT-2 (`/sys`, device numbers, uevents; plan for unmodified udevd), COMPAT-1 `/proc`, INP-1 evdev core |
 | E2 | Users and processes | PROC-1 init, SEC-8, SEC-9, PROC-2, PROC-3, PROC-4, PROC-5 |
@@ -467,7 +467,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
   - `set_link` through the QEMU monitor.
 - **Dependencies:** NET-2 (UDP), S3 (timers, preferred).
 
-#### NET-5 🟡 Partly done 2026-12-13 (worktree-agent-a67fbc12505a44171): `SIOCGIF*`/`SIOCSIF*` ioctls, `/proc/net/route`; remaining: the `AF_NETLINK` socket core, `NETLINK_ROUTE` dumps and notifications, `NETLINK_KOBJECT_UEVENT`, generic netlink to the shim registry (nl80211), `OCARINA-ABI-NETLINK` — `AF_NETLINK` (route and uevent) and the `SIOCGIF*` ioctls  [Critical]  Complexity: L
+#### NET-5 🟡 Partly done 2026-12-13 (worktree-agent-a67fbc12505a44171): `SIOCGIF*`/`SIOCSIF*` ioctls, `/proc/net/route`, the `AF_NETLINK` socket core (`kernel/linux/netlink_socket.c`), `NETLINK_ROUTE` link/address/route dumps and link/address notifications, `NETLINK_KOBJECT_UEVENT` sockets, `OCARINA-NET-NETLINK` in step 6; remaining: a uevent producer (COMPAT-2), generic netlink to the shim registry (nl80211) and the shim `dev_open`, `iw dev` in step 14, `RTM_NEW*`/`RTM_DEL*` requests (`ip addr add`), one ifindex space shared with the shim and shim interface unregister, DHCPRELEASE (waits for PWR-2) — `AF_NETLINK` (route and uevent) and the `SIOCGIF*` ioctls  [Critical]  Complexity: L
 - **Why it matters:**
   - Every family except `AF_UNIX` and `AF_INET` returns `EAFNOSUPPORT` (`socket_syscalls.c:212`).
   - AF_INET sockets have no ioctl (`socket_syscalls.c:167-170`), so `SIOCGIFCONF`, `SIOCGIFINDEX` and `SIOCGIFADDR` return `ENOTTY`.
@@ -478,7 +478,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
   - `NETLINK_KOBJECT_UEVENT` broadcast.
   - `SIOCGIFCONF`, `SIOCGIFFLAGS`, `SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFHWADDR` and `SIOCGIFMTU`.
 - **Acceptance criteria:** `getifaddrs` lists `lo` and `eth0` with their addresses. busybox `ip addr` and `ip route` print the configuration.
-- **Automated tests:** `OCARINA-ABI-NETLINK` covering `getifaddrs`, `if_nametoindex("lo") == 1`, and an `RTM_NEWADDR` notification received after DHCP.
+- **Automated tests:** `OCARINA-NET-NETLINK` (step 6) covers `getifaddrs`, `if_nameindex` (`lo` = 1), and an `RTM_NEWADDR` notification received after DHCP.
 - **Dependencies:** NET-1 (`lo`), NET-4 (per-interface configuration).
 
 #### GFX-1 DRM state per open file, plus DRM master and seat rules  [Critical]  Complexity: M
