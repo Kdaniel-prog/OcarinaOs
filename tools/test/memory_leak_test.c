@@ -2,9 +2,11 @@
 #define _GNU_SOURCE
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "drm_thread_stress.h"
 
 #define ITERATIONS                  200
 #define WARM_UP_ITERATIONS          2
@@ -33,6 +36,7 @@
 #define DUMB_BITS_PER_PIXEL         32
 #define EXEC_CHILD_STATUS           3
 #define TEXT_CAPACITY               4096
+#define STRESS_ROUNDS               2
 
 typedef struct {
     long available_kilobytes;
@@ -159,6 +163,16 @@ static void exercise_mappings(void) {
     if (memory_file >= 0) close(memory_file);
 }
 
+/* A process that opens the card itself is another DRM client: the parent's fake offset is EACCES for it (Linux drm_gem_mmap). */
+static int foreign_mmap_refused(uint64_t offset) {
+    int card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (card < 0) return 0;
+    void *mapping = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_SHARED, card, (off_t)offset);
+    int refused = mapping == MAP_FAILED && errno == EACCES;
+    close(card);
+    return refused;
+}
+
 /* Dumb buffer: map through the card, export as dma-buf, map that, share it with a child, then free everything. */
 static void exercise_drm(int card) {
     struct drm_mode_create_dumb create = { .width = DUMB_WIDTH, .height = DUMB_HEIGHT, .bpp = DUMB_BITS_PER_PIXEL };
@@ -173,10 +187,10 @@ static void exercise_drm(int card) {
         char *buffer = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, prime.fd, 0);
         check(buffer != MAP_FAILED, "dma-buf mmap");
         pid_t child = fork();
-        if (child == 0) _exit(buffer != MAP_FAILED && buffer[0] == 1 ? 0 : 1);
+        if (child == 0) _exit(buffer != MAP_FAILED && buffer[0] == 1 && foreign_mmap_refused(map.offset) ? 0 : 1);
         int status = 0;
         check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-              "dma-buf shared with a child");
+              "dma-buf shared with a child, card offset refused to the child's own DRM file");
         if (buffer != MAP_FAILED) munmap(buffer, create.size);
         close(prime.fd);
     } else {
@@ -191,7 +205,10 @@ static void exercise(int card) {
     exercise_descriptors();
     exercise_locks();
     exercise_mappings();
-    if (card >= 0) exercise_drm(card);
+    if (card >= 0) {
+        exercise_drm(card);
+        check(drm_thread_stress(card, STRESS_ROUNDS) == 0, "DRM thread stress");
+    }
 }
 
 int main(int argc, char **argv) {

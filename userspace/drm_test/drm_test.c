@@ -19,6 +19,11 @@
 #define BYTES_PER_PIXEL           4
 #define PATTERN_MASK              0xFF
 #define COLOR_DEPTH               24
+#define DRM_PAGE_SIZE             4096
+#define ISOLATION_PATTERN         0x15014700u
+#define ENOENT                    2
+#define EACCES                    13
+#define EINVAL                    22
 
 typedef struct {
     uint32_t handle;
@@ -167,6 +172,59 @@ static int modeset_test(int card) {
     return 1;
 }
 
+/* Through PRIME the second file gets its own handle to the same object, with the same fake offset (Linux drm_prime.c). */
+static int prime_share_check(int card, int other, uint32_t handle, uint64_t offset) {
+    struct drm_prime_handle export = { handle, DRM_CLOEXEC | DRM_RDWR, -1 };
+    if (drm_ioctl(card, DRM_IOCTL_PRIME_HANDLE_TO_FD, &export)) return fail("PRIME_HANDLE_TO_FD");
+    struct drm_prime_handle import = { 0, 0, export.fd };
+    int64_t result = drm_ioctl(other, DRM_IOCTL_PRIME_FD_TO_HANDLE, &import);
+    sys_close(export.fd);
+    if (result) return fail("PRIME_FD_TO_HANDLE in a second file");
+    struct drm_mode_map_dumb map = { import.handle, 0, 0 };
+    if (drm_ioctl(other, DRM_IOCTL_MODE_MAP_DUMB, &map) || map.offset != offset) return fail("MAP_DUMB of an imported buffer");
+    uint32_t *pixels = (uint32_t *)sys_mmap(0, DRM_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, other, (int64_t)offset);
+    if ((int64_t)pixels < 0 || pixels[0] != ISOLATION_PATTERN) return fail("mmap of an imported buffer");
+    sys_munmap(pixels, DRM_PAGE_SIZE);
+    struct drm_gem_close close = { import.handle, 0 };
+    return drm_ioctl(other, DRM_IOCTL_GEM_CLOSE, &close) == 0 ? 1 : fail("GEM_CLOSE of an imported buffer");
+}
+
+/* Each open file is its own DRM client (GFX-1, REV-4): a second one can neither map nor name the first one's buffer. */
+static int foreign_access_check(int card, int other, uint32_t handle, uint64_t offset) {
+    struct drm_mode_map_dumb map = { handle, 0, 0 };
+    if (drm_ioctl(other, DRM_IOCTL_MODE_MAP_DUMB, &map) != -ENOENT) return fail("MAP_DUMB of a foreign handle is not ENOENT");
+    if ((int64_t)sys_mmap(0, DRM_PAGE_SIZE, PROT_READ, MAP_SHARED, other, (int64_t)offset) != -EACCES)
+        return fail("mmap of a foreign buffer is not EACCES");
+    struct drm_gem_close close = { handle, 0 };
+    if (drm_ioctl(other, DRM_IOCTL_GEM_CLOSE, &close) != -EINVAL) return fail("GEM_CLOSE of a foreign handle is not EINVAL");
+    return prime_share_check(card, other, handle, offset);
+}
+
+static int isolation_check(int card) {
+    struct drm_mode_create_dumb create;
+    mem_set(&create, 0, sizeof(create));
+    create.width = create.height = TEXTURE_SIZE;
+    create.bpp = BYTES_PER_PIXEL * 8;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_CREATE_DUMB, &create)) return fail("MODE_CREATE_DUMB (isolation)");
+    struct drm_mode_map_dumb map = { create.handle, 0, 0 };
+    uint32_t *pixels = drm_ioctl(card, DRM_IOCTL_MODE_MAP_DUMB, &map) ? (uint32_t *)-1
+        : (uint32_t *)sys_mmap(0, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (int64_t)map.offset);
+    int other = (int)sys_open("/dev/dri/card0", O_RDWR);
+    int passed = (int64_t)pixels >= 0 && other >= 0;
+    if (passed) {
+        pixels[0] = ISOLATION_PATTERN;
+        passed = foreign_access_check(card, other, create.handle, map.offset);
+    } else {
+        fail("map or second open (isolation)");
+    }
+    if ((int64_t)pixels >= 0) sys_munmap(pixels, create.size);
+    if (other >= 0) sys_close(other);
+    struct drm_mode_destroy_dumb destroy = { create.handle };
+    drm_ioctl(card, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+    if (passed) serial_log("[drm-test] a second client cannot map or close the first one's buffer, PRIME shares it\n");
+    return passed;
+}
+
 static int parameter_get(int render, uint64_t parameter, int *value) {
     struct drm_virtgpu_getparam request = { parameter, (uint64_t)value };
     return drm_ioctl(render, DRM_IOCTL_VIRTGPU_GETPARAM, &request) == 0;
@@ -245,7 +303,7 @@ void drm_test_main(void) {
         serial_log("[drm-test] no /dev/dri/card0, skipped\n");
         return;
     }
-    int passed = version_check(card) && modeset_test(card);
+    int passed = version_check(card) && modeset_test(card) && isolation_check(card);
     sys_close(card);
     if (passed && render_test()) serial_log("[drm-test] all checks passed\n");
 }

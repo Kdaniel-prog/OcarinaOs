@@ -1,6 +1,7 @@
 /* Scheduler, SMP and timer test (glibc -static, run inside OcarinaOs by make test step 10); see docs/scheduler.md. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -9,6 +10,7 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include "drm_thread_stress.h"
 
 #define WORKER_COUNT             4
 #define PARALLEL_NANOSECONDS     300000000L
@@ -24,6 +26,7 @@
 #define LATEST_PLAUSIBLE_TIME    4102444800L   /* 2100-01-01 */
 #define NANOSECONDS_PER_SECOND   1000000000L
 #define WORK_BETWEEN_CHECKS      200000
+#define DRM_STRESS_ROUNDS        100
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-SCHED-%s-%s %s\n", area, passed ? "OK" : "FAIL", detail);
@@ -175,11 +178,23 @@ static void test_realtime(void) {
     report("REALTIME", wall.tv_sec > EARLIEST_PLAUSIBLE_TIME && wall.tv_sec < LATEST_PLAUSIBLE_TIME, detail);
 }
 
+/* Runs last so the timing tests above are not disturbed; the step-10 boot has a virtio-gpu (REV-4). */
+static void test_drm_threads(void) {
+    int card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (card < 0) { report("DRM", 0, "no /dev/dri/card0"); return; }
+    int failures = drm_thread_stress(card, DRM_STRESS_ROUNDS);
+    close(card);
+    char detail[64];
+    snprintf(detail, sizeof(detail), "%d threads, %d rounds, %d failed checks", DRM_STRESS_THREADS, DRM_STRESS_ROUNDS, failures);
+    report("DRM", failures == 0, detail);
+}
+
 int main(void) {
     test_parallel();
     test_affinity();
     test_nice();
     test_sleep();
     test_realtime();
+    test_drm_threads();
     return 0;
 }
