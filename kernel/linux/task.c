@@ -79,14 +79,14 @@ int linux_resolve_path(int dirfd, const char *path, char *out) {
     if (!path[0]) return -ENOENT;
     if (string_length(path) >= VFS_PATH_MAX) return -ENAMETOOLONG;
     linux_process_t *process = linux_current_process();
-    if (path[0] == '/' || dirfd == AT_FDCWD) return vfs_path_join(path[0] == '/' ? "/" : process->current_directory, path, out);
+    if (path[0] == '/' || dirfd == AT_FDCWD) return vfs_path_append(process->current_directory, path, out);
     open_file_t *directory = fd_get(process->files, dirfd);
     if (!directory) return -EBADF;
     if (!directory->dentry || directory->type != VFS_TYPE_DIR) return -ENOTDIR;
     char *base = kmalloc(VFS_PATH_MAX);
     if (!base) return -ENOMEM;
     int result = open_file_path(directory, base, VFS_PATH_MAX);
-    if (result == 0) result = vfs_path_join(base, path, out);
+    if (result == 0) result = vfs_path_append(base, path, out);
     kfree(base);
     return result;
 }

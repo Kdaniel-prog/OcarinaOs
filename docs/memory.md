@@ -81,7 +81,7 @@ unmap) and `PTE_COPY_ON_WRITE` (the page is shared read-only; a write gets a pri
   read-only and copy-on-write: boot modules (glibc in `/lib`, no reference needed, they live forever), ramfs pages, or
   the page cache for ext4 and FAT. So each library page exists once however many processes map it. The partial last
   page of a segment (file data followed by zeroed `.bss`) is still a private copy.
-- **Page cache** (`kernel/vfs/page_cache.c`): a 1024-bucket hash of (vnode, page index) → page, plus an LRU list.
+- **Page cache** (`kernel/vfs/page_cache.c`): a hash of (vnode, page index) → page, sized from RAM on first use (one bucket per 16 pages, 1024 to 65536 buckets), an LRU list, and a list of each vnode's pages, so invalidating a file visits only its own cached pages.
   `page_cache_read_page` returns the page with a reference for the mapping; a miss reads the page with `vfs_read`
   outside the lock. `vfs_write` copies the written bytes into cached pages, so private mappings that have not copied
   a page yet see the new data (as on Linux); `vfs_truncate` drops the pages past the new end. A filesystem drops a

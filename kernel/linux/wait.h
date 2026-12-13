@@ -30,3 +30,5 @@ void linux_wait_queue_sleep_uninterruptible(linux_wait_queue_t *queue);
 /* One queue for every I/O readiness change (pipes, sockets, eventfd, epoll); waiters re-check their condition. */
 int  linux_io_wait(uint64_t deadline_tick);
 void linux_io_notify(void);
+/* Counts linux_io_notify calls; EPOLLET reports a ready file again only after new I/O. */
+uint64_t linux_io_sequence(void);

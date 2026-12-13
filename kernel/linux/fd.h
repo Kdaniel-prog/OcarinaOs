@@ -27,6 +27,7 @@ typedef struct open_file {
     struct dentry           *dentry;         /* name the file was opened by, referenced; NULL for anonymous files */
     char                    *anonymous_name; /* /proc/self/fd text of files without a dentry ("/dmabuf:", "/memfd:x") */
     void                    *private_data;
+    uint32_t                 epoll_watchers;  /* epoll interests on this file, removed at its last release */
 } open_file_t;
 
 typedef struct fd_table {
@@ -48,6 +49,8 @@ int          open_file_path(const open_file_t *file, char *buffer, uint64_t size
 fd_table_t  *fd_table_create(void);              /* descriptors 0, 1 and 2 on the console */
 fd_table_t  *fd_table_copy(fd_table_t *source);
 void         fd_table_release(fd_table_t *table);
+/* poll_syscalls.c: drops every epoll interest on a file that is being freed (Linux eventpoll_release). */
+void         epoll_forget_file(open_file_t *file);
 void         fd_table_close_on_exec(fd_table_t *table);
 /* Installs file at the lowest free descriptor >= minimum_fd and takes over the caller's reference. */
 int          fd_install(fd_table_t *table, open_file_t *file, int minimum_fd, int close_on_exec);

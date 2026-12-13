@@ -26,6 +26,7 @@ void open_file_retain(open_file_t *file) { file->reference_count++; }
 void open_file_release(open_file_t *file) {
     if (--file->reference_count > 0) return;
     file_lock_release_description_locks(file);
+    if (file->epoll_watchers) epoll_forget_file(file);
     if (file->operations && file->operations->release) file->operations->release(file);
     kfree(file->anonymous_name);
     kfree(file);
@@ -111,7 +112,7 @@ static int64_t vnode_file_ioctl(open_file_t *file, uint64_t request, uint64_t ar
 }
 static void vnode_file_release(open_file_t *file) {
     vnode_t *vnode = file->vnode;
-    if (vnode->ops && vnode->ops->close) vnode->ops->close(vnode, file);
+    if (vnode->ops && vnode->ops->close && !(file->status_flags & O_PATH)) vnode->ops->close(vnode, file);
     dentry_release(file->dentry);
     vnode_release(vnode);
 }
@@ -121,32 +122,37 @@ static const file_operations_t vnode_file_operations = {
     .ioctl = vnode_file_ioctl, .release = vnode_file_release,
 };
 
-static int open_file_attach(vnode_t *vnode, dentry_t *dentry, char *anonymous_name, uint32_t status_flags,
-                            open_file_t **out) {
+/* New open file description on vnode; the driver's open runs here and its error goes back to the caller. */
+static int open_file_attach(vnode_t *vnode, uint32_t status_flags, open_file_t **out) {
     open_file_t *file = open_file_create(&vnode_file_operations, status_flags, vnode->type);
-    if (!file) { kfree(anonymous_name); return -ENOMEM; }
-    file->anonymous_name = anonymous_name;
-    if (vnode->ops && vnode->ops->open) {
+    if (!file) return -ENOMEM;
+    if (vnode->ops && vnode->ops->open && !(status_flags & O_PATH)) {   /* O_PATH opens never reach the driver */
         int result = vnode->ops->open(vnode, file);
-        if (result < 0) { kfree(anonymous_name); kfree(file); return result; }
+        if (result < 0) { kfree(file); return result; }
     }
     vnode_retain(vnode);
-    if (dentry) dentry_retain(dentry);
-    file->vnode  = vnode;
-    file->dentry = dentry;
+    file->vnode = vnode;
     *out = file;
     return 0;
 }
 
 int open_file_from_dentry(dentry_t *dentry, uint32_t status_flags, open_file_t **out) {
-    return open_file_attach(dentry->vnode, dentry, NULL, status_flags, out);
+    int result = open_file_attach(dentry->vnode, status_flags, out);
+    if (result == 0) {
+        dentry_retain(dentry);
+        (*out)->dentry = dentry;
+    }
+    return result;
 }
 
 int open_file_from_vnode(vnode_t *vnode, const char *name, uint32_t status_flags, open_file_t **out) {
     char *copy = kmalloc(string_length(name) + 1);
     if (!copy) return -ENOMEM;
     string_copy(copy, name, string_length(name) + 1);
-    return open_file_attach(vnode, NULL, copy, status_flags, out);
+    int result = open_file_attach(vnode, status_flags, out);
+    if (result < 0) kfree(copy);
+    else (*out)->anonymous_name = copy;
+    return result;
 }
 
 int open_file_path(const open_file_t *file, char *buffer, uint64_t size) {

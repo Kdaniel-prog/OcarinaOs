@@ -22,7 +22,7 @@ static int pipe_read_poll(open_file_t *file) {
 static int pipe_write_poll(open_file_t *file) {
     pipe_t *pipe = file->private_data;
     if (!pipe->readers) return POLLERR;
-    return pipe->count < PIPE_CAPACITY ? POLLOUT : 0;
+    return PIPE_CAPACITY - pipe->count >= PIPE_BUF ? POLLOUT : 0;   /* room for an atomic write, as on Linux */
 }
 
 static int64_t pipe_read(open_file_t *file, void *buffer, uint64_t count) {

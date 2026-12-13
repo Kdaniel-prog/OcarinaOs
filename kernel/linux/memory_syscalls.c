@@ -7,17 +7,15 @@
 
 static uint64_t page_up(uint64_t value) { return (value + PAGE_MASK) & ~PAGE_MASK; }
 
-/* Maps vn (the caller holds a reference) as a device, shared or private file region. */
-static int64_t file_map(address_space_t *space, region_request_t request, vnode_t *vn, uint64_t offset,
-                        uint64_t length, uint64_t map_type) {
-    request.vnode       = vn;
-    request.file_offset = offset;
+/* Maps request.vnode (the caller holds a reference) at request.file_offset as a device, shared or private region. */
+static int64_t file_map(address_space_t *space, region_request_t request, uint64_t map_type) {
+    vnode_t *vn = request.vnode;
+    uint64_t offset = request.file_offset;
     if (vn->ops && vn->ops->mmap_phys) {
         uint64_t mappable_size = 0;
         uint64_t physical = vn->ops->mmap_phys(vn, offset, &mappable_size);
         if (!physical) return -EINVAL;
-        if (length > mappable_size) length = mappable_size;
-        request.length          = length;
+        if (request.length > mappable_size) request.length = mappable_size;
         request.kind            = REGION_DEVICE;
         request.device_physical = physical;
         return address_space_map(space, &request);
@@ -73,7 +71,9 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
     } else {
         vnode_retain(vn);
     }
-    int64_t mapped = file_map(space, request, vn, offset, length, map_type);
+    request.vnode       = vn;
+    request.file_offset = offset;
+    int64_t mapped = file_map(space, request, map_type);
     vnode_release(vn);
     return mapped;
 }

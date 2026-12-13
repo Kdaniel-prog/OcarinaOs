@@ -11,6 +11,7 @@ extern volatile uint64_t tick_count;
 #define SELECT_EXCEPT_EVENTS        POLLPRI
 #define BITS_PER_WORD               64
 #define EPOLL_MAX_EVENTS            (1 << 16)
+#define EPOLL_MAX_NESTS             4
 #define EPOLL_CLOEXEC               O_CLOEXEC
 
 static int file_ready_mask(open_file_t *file) {
@@ -181,31 +182,34 @@ static int64_t sys_pselect6(int64_t count, uint64_t read_set, uint64_t write_set
 
 typedef struct epoll_interest {
     int                     fd;
-    open_file_t            *file;           /* not referenced: entries of closed descriptors are dropped lazily */
+    open_file_t            *file;           /* not referenced: the last release of the file removes the interest */
     uint32_t                events;
     uint64_t                data;
-    int                     last_ready;     /* for EPOLLET: bits already reported */
+    uint64_t                reported_sequence;   /* EPOLLET: I/O sequence of the last report */
     int                     disabled;       /* EPOLLONESHOT fired */
     struct epoll_interest  *next;
 } epoll_interest_t;
 
 typedef struct epoll_instance {
-    fd_table_t       *owner_files;
-    epoll_interest_t *interests;
+    epoll_interest_t       *interests;
+    struct epoll_instance  *next;           /* every instance, for epoll_forget_file */
 } epoll_instance_t;
 
-static int interest_alive(epoll_instance_t *instance, epoll_interest_t *interest) {
-    return fd_get(instance->owner_files, interest->fd) == interest->file;
+static epoll_instance_t *instances;
+
+static void interest_free(epoll_interest_t *interest) {
+    interest->file->epoll_watchers--;
+    kfree(interest);
 }
 
-static void drop_dead_interests(epoll_instance_t *instance) {
-    epoll_interest_t **link = &instance->interests;
-    while (*link) {
-        epoll_interest_t *interest = *link;
-        if (interest_alive(instance, interest)) { link = &interest->next; continue; }
-        *link = interest->next;
-        kfree(interest);
-    }
+void epoll_forget_file(open_file_t *file) {
+    for (epoll_instance_t *instance = instances; instance && file->epoll_watchers; instance = instance->next)
+        for (epoll_interest_t **link = &instance->interests; *link; ) {
+            epoll_interest_t *interest = *link;
+            if (interest->file != file) { link = &interest->next; continue; }
+            *link = interest->next;
+            interest_free(interest);
+        }
 }
 
 /* Ready events of one interest, honouring EPOLLET and EPOLLONESHOT; consume = report them now. */
@@ -213,10 +217,10 @@ static uint32_t interest_events(epoll_interest_t *interest, int consume) {
     if (interest->disabled) return 0;
     int mask = file_ready_mask(interest->file);
     uint32_t reported = (uint32_t)mask & (interest->events | POLLERR | POLLHUP);
-    if (interest->events & EPOLLET) {
-        uint32_t fresh = reported & ~(uint32_t)interest->last_ready;
-        if (consume) interest->last_ready = (int)reported;
-        reported = fresh;
+    if (interest->events & EPOLLET) {   /* edge: ready, and some I/O happened since the last report */
+        uint64_t sequence = linux_io_sequence();
+        if (sequence == interest->reported_sequence) reported = 0;
+        else if (consume && reported) interest->reported_sequence = sequence;
     }
     if (consume && reported && (interest->events & EPOLLONESHOT)) interest->disabled = 1;
     return reported;
@@ -224,7 +228,6 @@ static uint32_t interest_events(epoll_interest_t *interest, int consume) {
 
 static int epoll_file_poll(open_file_t *file) {
     epoll_instance_t *instance = file->private_data;
-    drop_dead_interests(instance);
     for (epoll_interest_t *interest = instance->interests; interest; interest = interest->next)
         if (interest_events(interest, 0)) return POLLIN;
     return 0;
@@ -234,16 +237,19 @@ static uint64_t epoll_file_next_event(open_file_t *file) {
     epoll_instance_t *instance = file->private_data;
     uint64_t wake_tick = 0;
     for (epoll_interest_t *interest = instance->interests; interest; interest = interest->next)
-        if (interest_alive(instance, interest)) wake_tick = earliest_tick(wake_tick, file_next_event(interest->file));
+        wake_tick = earliest_tick(wake_tick, file_next_event(interest->file));
     return wake_tick;
 }
 
 static void epoll_file_release(open_file_t *file) {
     epoll_instance_t *instance = file->private_data;
+    epoll_instance_t **link = &instances;
+    while (*link != instance) link = &(*link)->next;
+    *link = instance->next;
     while (instance->interests) {
         epoll_interest_t *interest = instance->interests;
         instance->interests = interest->next;
-        kfree(interest);
+        interest_free(interest);
     }
     kfree(instance);
 }
@@ -257,60 +263,72 @@ static int64_t sys_epoll_create1(uint64_t flags) {
     epoll_instance_t *instance = kmalloc(sizeof(epoll_instance_t));
     open_file_t *file = open_file_create(&epoll_operations, O_RDWR, 0);
     if (!instance || !file) { kfree(instance); kfree(file); return -ENOMEM; }
-    instance->owner_files = linux_current_process()->files;
-    instance->interests   = NULL;
-    file->private_data    = instance;
+    instance->interests = NULL;
+    instance->next      = instances;
+    instances           = instance;
+    file->private_data  = instance;
     return fd_install(linux_current_process()->files, file, 0, (flags & EPOLL_CLOEXEC) != 0);
 }
 
 static int64_t sys_epoll_create(int64_t size) { return size <= 0 ? -EINVAL : sys_epoll_create1(0); }
 
-static epoll_instance_t *epoll_from_fd(int64_t fd, int64_t *error) {
-    open_file_t *file = fd_get(linux_current_process()->files, (int)fd);
+/* The epoll file behind fd with a reference (epoll_wait sleeps), or NULL with *error set. */
+static open_file_t *epoll_file_from_fd(int64_t fd, int64_t *error) {
+    open_file_t *file = fd_get_reference(linux_current_process()->files, (int)fd);
     if (!file) { *error = -EBADF; return NULL; }
-    if (file->operations != &epoll_operations) { *error = -EINVAL; return NULL; }
-    return file->private_data;
+    if (file->operations == &epoll_operations) return file;
+    open_file_release(file);
+    *error = -EINVAL;
+    return NULL;
 }
 
-static int64_t sys_epoll_ctl(int64_t epoll_fd, uint64_t operation, int64_t fd, uint64_t event_address) {
-    int64_t error = 0;
-    epoll_instance_t *instance = epoll_from_fd(epoll_fd, &error);
-    if (!instance) return error;
-    open_file_t *target = fd_get(linux_current_process()->files, (int)fd);
+/* Linux ep_loop_check: adding target must not close a cycle or nest more than EPOLL_MAX_NESTS levels. */
+static int epoll_nesting_too_deep(const epoll_instance_t *target, const epoll_instance_t *instance, int depth) {
+    if (target == instance || depth > EPOLL_MAX_NESTS) return 1;
+    for (const epoll_interest_t *interest = target->interests; interest; interest = interest->next)
+        if (interest->file->operations == &epoll_operations &&
+            epoll_nesting_too_deep(interest->file->private_data, instance, depth + 1))
+            return 1;
+    return 0;
+}
+
+static int interest_add(epoll_instance_t *instance, int fd, open_file_t *target, const struct epoll_event *event) {
+    if (target->operations == &epoll_operations && epoll_nesting_too_deep(target->private_data, instance, 1))
+        return -ELOOP;
+    epoll_interest_t *interest = kmalloc(sizeof(epoll_interest_t));
+    if (!interest) return -ENOMEM;
+    *interest = (epoll_interest_t){ .fd = fd, .file = target, .events = event->events, .data = event->data,
+                                    .reported_sequence = linux_io_sequence() - 1, .next = instance->interests };
+    instance->interests = interest;
+    target->epoll_watchers++;
+    linux_io_notify();
+    return 0;
+}
+
+static int64_t epoll_control(epoll_instance_t *instance, uint64_t operation, int fd, uint64_t event_address) {
+    open_file_t *target = fd_get(linux_current_process()->files, fd);
     if (!target) return -EBADF;
-    if (target->operations == &epoll_operations && target->private_data == instance) return -EINVAL;
-    drop_dead_interests(instance);
+    if (target->private_data == instance) return -EINVAL;
     epoll_interest_t **link = &instance->interests;
-    while (*link && (*link)->fd != fd) link = &(*link)->next;
+    while (*link && ((*link)->fd != fd || (*link)->file != target)) link = &(*link)->next;
     if (operation != EPOLL_CTL_DEL && !user_range_valid(event_address, sizeof(struct epoll_event))) return -EFAULT;
     const struct epoll_event *event = (const struct epoll_event *)event_address;
     switch (operation) {
-    case EPOLL_CTL_ADD: {
-        if (*link) return -EEXIST;
-        epoll_interest_t *interest = kmalloc(sizeof(epoll_interest_t));
-        if (!interest) return -ENOMEM;
-        memory_set(interest, 0, sizeof(*interest));
-        interest->fd     = (int)fd;
-        interest->file   = target;
-        interest->events = event->events;
-        interest->data   = event->data;
-        *link = interest;
-        linux_io_notify();
-        return 0;
-    }
+    case EPOLL_CTL_ADD:
+        return *link ? -EEXIST : interest_add(instance, fd, target, event);
     case EPOLL_CTL_MOD:
         if (!*link) return -ENOENT;
-        (*link)->events     = event->events;
-        (*link)->data       = event->data;
-        (*link)->disabled   = 0;
-        (*link)->last_ready = 0;
+        (*link)->events            = event->events;
+        (*link)->data              = event->data;
+        (*link)->disabled          = 0;
+        (*link)->reported_sequence = linux_io_sequence() - 1;
         linux_io_notify();
         return 0;
     case EPOLL_CTL_DEL: {
         if (!*link) return -ENOENT;
         epoll_interest_t *interest = *link;
         *link = interest->next;
-        kfree(interest);
+        interest_free(interest);
         return 0;
     }
     default:
@@ -318,15 +336,17 @@ static int64_t sys_epoll_ctl(int64_t epoll_fd, uint64_t operation, int64_t fd, u
     }
 }
 
-static int64_t epoll_wait_until(int64_t epoll_fd, uint64_t events_address, int64_t maximum, uint64_t deadline) {
+static int64_t sys_epoll_ctl(int64_t epoll_fd, uint64_t operation, int64_t fd, uint64_t event_address) {
     int64_t error = 0;
-    epoll_instance_t *instance = epoll_from_fd(epoll_fd, &error);
-    if (!instance) return error;
-    if (maximum <= 0 || maximum > EPOLL_MAX_EVENTS) return -EINVAL;
-    if (!user_range_valid(events_address, (uint64_t)maximum * sizeof(struct epoll_event))) return -EFAULT;
-    struct epoll_event *events = (struct epoll_event *)events_address;
+    open_file_t *file = epoll_file_from_fd(epoll_fd, &error);
+    if (!file) return error;
+    int64_t result = epoll_control(file->private_data, operation, (int)fd, event_address);
+    open_file_release(file);
+    return result;
+}
+
+static int64_t epoll_collect(epoll_instance_t *instance, struct epoll_event *events, int64_t maximum, uint64_t deadline) {
     for (;;) {
-        drop_dead_interests(instance);
         int64_t ready = 0;
         uint64_t wake_tick = deadline;
         for (epoll_interest_t *interest = instance->interests; interest && ready < maximum; interest = interest->next) {
@@ -340,6 +360,17 @@ static int64_t epoll_wait_until(int64_t epoll_fd, uint64_t events_address, int64
         if (deadline && tick_count >= deadline) return 0;
         if (linux_io_wait(wake_tick) == WAIT_INTERRUPTED) return -EINTR;
     }
+}
+
+static int64_t epoll_wait_until(int64_t epoll_fd, uint64_t events_address, int64_t maximum, uint64_t deadline) {
+    if (maximum <= 0 || maximum > EPOLL_MAX_EVENTS) return -EINVAL;
+    if (!user_range_valid(events_address, (uint64_t)maximum * sizeof(struct epoll_event))) return -EFAULT;
+    int64_t error = 0;
+    open_file_t *file = epoll_file_from_fd(epoll_fd, &error);
+    if (!file) return error;
+    int64_t ready = epoll_collect(file->private_data, (struct epoll_event *)events_address, maximum, deadline);
+    open_file_release(file);
+    return ready;
 }
 
 static uint64_t epoll_deadline(int64_t timeout) {

@@ -26,7 +26,10 @@ The VFS follows Linux's split into three reference-counted objects ([architectur
   point whose parent is the mount point's parent, so `..` and path names work across mounts. `unlink`, `rmdir` and
   `rename` of a mount point give `EBUSY`; `rename` across mounts gives `EXDEV`.
 - **Path walk** (`vfs_lookup`, `vfs_lookup_no_follow`, `vfs_lookup_dentry`): `.`, `..`, symlinks (at most 40 per
-  walk, then `VFS_ERROR_LOOP`) and mount points, over the dentry cache.
+  walk, then `VFS_ERROR_LOOP`) and mount points, over the dentry cache. `..` follows the dentry parent, so it is
+  resolved after the symlinks before it (Linux namei); the Linux personality appends paths to the cwd or dirfd name
+  without folding `..` (`vfs_path_append`). `unlink`, `rmdir`, `rename` and the create calls reject `.` and `..` as
+  the last component with Linux's errors, and `rename` refuses a directory into its own subtree.
 - `vfs_sync`, `vfs_sync_all`: `fsync`, `fdatasync`, `syncfs` and `msync(MS_SYNC)` write the file's dirty mapped pages
   and call its `sync` operation; `sync` does that for every mount. Each filesystem writes its metadata back, then
   `block_flush` drains the drive's write cache.

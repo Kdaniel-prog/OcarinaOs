@@ -1,6 +1,7 @@
 /* Linux ABI smoke test (glibc -static, run inside OcarinaOs by make test step 6); see docs/linux-abi.md. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <linux/close_range.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
@@ -38,6 +39,11 @@
 #define DEADLOCK_CHILD_DETECTED  2
 #define LOCK_DETAIL_LENGTH       128
 #define DURABILITY_PAGES         2
+#define ATOMIC_RECORD_SIZE       4096   /* PIPE_BUF */
+#define ATOMIC_RECORDS           16
+#define CLOSE_DELAY_NANOSECONDS  50000000L
+#define CLOSE_RANGE_BAD_FLAG     1
+#define RESULT_TIMEOUT_MS        5000
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -595,6 +601,255 @@ static void test_durability(void) {
     report("DURABILITY", !failure, detail);
 }
 
+/* ── Descriptors: references across blocking calls, positional I/O, close_range, atomic pipe writes ── */
+
+static int blocked_pipe;
+
+static void *blocked_reader(void *argument) {
+    char byte = 0;
+    (void)argument;
+    return (void *)(long)(read(blocked_pipe, &byte, 1) == 1 && byte == 'z');
+}
+
+static const char *check_close_while_reading(void) {
+    int ends[2];
+    pthread_t reader;
+    void *result = NULL;
+    if (pipe(ends) != 0) return "pipe";
+    blocked_pipe = ends[0];
+    if (pthread_create(&reader, NULL, blocked_reader, NULL) != 0) return "pthread_create";
+    struct timespec delay = { 0, CLOSE_DELAY_NANOSECONDS };
+    nanosleep(&delay, NULL);
+    close(ends[0]);   /* Linux: the blocked read keeps its file and still gets the data */
+    int written = write(ends[1], "z", 1) == 1;
+    pthread_join(reader, &result);
+    close(ends[1]);
+    return written && result ? NULL : "close during a blocking read";
+}
+
+static const char *check_positional_io(void) {
+    int fd = open("/tmp/positional", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int ends[2];
+    char buffer[4] = { 0 };
+    if (fd < 0 || pipe(ends) != 0) return "open";
+    int moved = write(fd, "abcdef", 6) != 6 || pwrite(fd, "XY", 2, 1) != 2 || lseek(fd, 0, SEEK_CUR) != 6 ||
+                pread(fd, buffer, 3, 0) != 3 || memcmp(buffer, "aXY", 3) != 0 || lseek(fd, 0, SEEK_CUR) != 6;
+    int seek_error = pread(ends[0], buffer, 1, 0) == -1 && errno == ESPIPE;
+    close(fd);
+    close(ends[0]);
+    close(ends[1]);
+    unlink("/tmp/positional");
+    return moved ? "pread/pwrite moved the file offset" : seek_error ? NULL : "pread on a pipe";
+}
+
+static const char *check_close_range(void) {
+    int fd = dup(1);
+    if (fd < 0) return "dup";
+    int flagged = syscall(SYS_close_range, fd, fd, CLOSE_RANGE_CLOEXEC) == 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC);
+    int rejected = syscall(SYS_close_range, fd, fd, CLOSE_RANGE_BAD_FLAG) == -1 && errno == EINVAL;
+    int closed = syscall(SYS_close_range, fd, fd, 0) == 0 && fcntl(fd, F_GETFD) == -1;
+    return !flagged ? "CLOSE_RANGE_CLOEXEC" : !rejected ? "close_range with a bad flag" : closed ? NULL : "close_range";
+}
+
+static void write_records(int fd, char fill) {
+    char record[ATOMIC_RECORD_SIZE];
+    memset(record, fill, sizeof(record));
+    for (int index = 0; index < ATOMIC_RECORDS; index++)
+        if (write(fd, record, sizeof(record)) != (ssize_t)sizeof(record)) _exit(1);
+    _exit(0);
+}
+
+static const char *check_atomic_pipe_writes(void) {
+    int ends[2];
+    if (pipe(ends) != 0) return "pipe";
+    pid_t writers[2];
+    for (int index = 0; index < 2; index++)
+        if ((writers[index] = fork()) == 0) { close(ends[0]); write_records(ends[1], (char)('a' + index)); }
+    close(ends[1]);
+    static char record[ATOMIC_RECORD_SIZE];
+    int records = 0, mixed = 0;
+    for (;;) {
+        size_t filled = 0;
+        ssize_t got = 1;
+        while (filled < sizeof(record) && (got = read(ends[0], record + filled, sizeof(record) - filled)) > 0) filled += (size_t)got;
+        if (filled < sizeof(record)) break;
+        for (size_t offset = 1; offset < sizeof(record); offset++) mixed |= record[offset] != record[0];
+        records++;
+    }
+    close(ends[0]);
+    for (int index = 0; index < 2; index++) waitpid(writers[index], NULL, 0);
+    return mixed ? "two writers' PIPE_BUF records interleaved" : records == 2 * ATOMIC_RECORDS ? NULL : "records lost";
+}
+
+static void test_descriptors(void) {
+    signal(SIGCHLD, SIG_DFL);
+    mkdir("/tmp", 0777);
+    const char *failure = check_close_while_reading();
+    if (!failure) failure = check_positional_io();
+    if (!failure) failure = check_close_range();
+    if (!failure) failure = check_atomic_pipe_writes();
+    report("DESCRIPTORS", !failure, failure);
+}
+
+/* ── epoll: nesting loops, edge-triggered wake-ups, an instance outliving its creator ── */
+
+static const char *check_epoll_loop(void) {
+    int first = epoll_create1(0), second = epoll_create1(0);
+    struct epoll_event interest = { .events = EPOLLIN };
+    int added = epoll_ctl(first, EPOLL_CTL_ADD, second, &interest) == 0;
+    int looped = epoll_ctl(second, EPOLL_CTL_ADD, first, &interest) == -1 && errno == ELOOP;
+    close(first);
+    close(second);
+    return added && looped ? NULL : "an epoll loop was not refused with ELOOP";
+}
+
+static const char *check_epoll_edge(void) {
+    int ends[2], epoll = epoll_create1(0);
+    struct epoll_event interest = { .events = EPOLLIN | EPOLLET }, ready;
+    char buffer[8];
+    if (pipe2(ends, O_NONBLOCK) != 0 || epoll_ctl(epoll, EPOLL_CTL_ADD, ends[0], &interest) != 0) return "setup";
+    int first = write(ends[1], "1", 1) == 1 && epoll_wait(epoll, &ready, 1, 1000) == 1;
+    int drained = read(ends[0], buffer, sizeof(buffer)) == 1 && read(ends[0], buffer, sizeof(buffer)) == -1;
+    int quiet = epoll_wait(epoll, &ready, 1, 0) == 0;
+    int second = write(ends[1], "2", 1) == 1 && epoll_wait(epoll, &ready, 1, 1000) == 1;
+    close(ends[0]);
+    close(ends[1]);
+    close(epoll);
+    return !first || !drained ? "first edge" : !quiet ? "edge reported twice" : second ? NULL : "edge after a drain lost";
+}
+
+/* The grandchild uses an epoll set whose creator (its parent) has exited and freed its descriptor table. */
+static void epoll_orphan_grandchild(int epoll, int data_write, int sync_read, int result_write) {
+    char byte;
+    while (read(sync_read, &byte, 1) > 0) {}
+    struct epoll_event ready;
+    int ok = write(data_write, "d", 1) == 1 && epoll_wait(epoll, &ready, 1, 1000) == 1;
+    if (write(result_write, ok ? "y" : "n", 1) != 1) _exit(1);
+    _exit(0);
+}
+
+static const char *check_epoll_after_creator_exit(void) {
+    int result[2];
+    if (pipe(result) != 0) return "pipe";
+    pid_t child = fork();
+    if (child == 0) {
+        int data[2], sync_pipe[2], epoll = epoll_create1(0);
+        struct epoll_event interest = { .events = EPOLLIN };
+        if (pipe(data) != 0 || pipe(sync_pipe) != 0 || epoll_ctl(epoll, EPOLL_CTL_ADD, data[0], &interest) != 0) _exit(1);
+        if (fork() == 0) { close(sync_pipe[1]); epoll_orphan_grandchild(epoll, data[1], sync_pipe[0], result[1]); }
+        _exit(0);
+    }
+    close(result[1]);
+    waitpid(child, NULL, 0);
+    struct pollfd entry = { .fd = result[0], .events = POLLIN };
+    char answer = 0;
+    int got = poll(&entry, 1, RESULT_TIMEOUT_MS) == 1 && read(result[0], &answer, 1) == 1;
+    close(result[0]);
+    return got && answer == 'y' ? NULL : "epoll set used after its creator exited";
+}
+
+static void test_epoll(void) {
+    signal(SIGCHLD, SIG_DFL);
+    const char *failure = check_epoll_loop();
+    if (!failure) failure = check_epoll_edge();
+    if (!failure) failure = check_epoll_after_creator_exit();
+    report("EPOLL", !failure, failure);
+}
+
+/* ── Paths: ".", ".." and symlinks resolved like Linux namei, rename rules, removed directories ── */
+
+static int fails_with(int result, int error) { return result == -1 && errno == error; }
+
+static const char *check_dot_names(const char *root) {
+    char directory[PATH_MAX], path[PATH_MAX], file[PATH_MAX];
+    struct stat status;
+    snprintf(directory, sizeof(directory), "%s/dots", root);
+    snprintf(file, sizeof(file), "%s/dots-file", root);
+    if (mkdir(directory, 0755) != 0 || close(open(file, O_CREAT | O_WRONLY, 0644)) != 0) return "setup";
+    snprintf(path, sizeof(path), "%s/.", directory);
+    const char *failure = fails_with(rmdir(path), EINVAL) && fails_with(unlink(path), EISDIR) ? NULL : "rmdir or unlink of \"d/.\"";
+    snprintf(path, sizeof(path), "%s/..", directory);
+    if (!failure && !fails_with(rmdir(path), ENOTEMPTY)) failure = "rmdir of \"d/..\"";
+    snprintf(path, sizeof(path), "%s/..", file);
+    if (!failure && !fails_with(stat(path, &status), ENOTDIR)) failure = "\"file/..\" is not ENOTDIR";
+    if (!failure && stat(directory, &status) != 0) failure = "a dot name removed the directory";
+    unlink(file);
+    rmdir(directory);
+    return failure;
+}
+
+static const char *check_rename_rules(const char *root) {
+    char directory[PATH_MAX], inner[PATH_MAX], file[PATH_MAX];
+    snprintf(directory, sizeof(directory), "%s/outer", root);
+    snprintf(inner, sizeof(inner), "%s/outer/inner", root);
+    snprintf(file, sizeof(file), "%s/plain", root);
+    if (mkdir(directory, 0755) != 0 || mkdir(inner, 0755) != 0 || close(open(file, O_CREAT | O_WRONLY, 0644)) != 0)
+        return "setup";
+    const char *failure = fails_with(rename(directory, inner), EINVAL) ? NULL : "rename into its own subtree";
+    if (!failure && !fails_with(rename(inner, file), ENOTDIR)) failure = "rename of a directory over a file";
+    if (!failure && !fails_with(rename(file, inner), EISDIR)) failure = "rename of a file over a directory";
+    unlink(file);
+    rmdir(inner);
+    rmdir(directory);
+    return failure;
+}
+
+static const char *check_removed_directory(const char *root) {
+    char directory[PATH_MAX], buffer[256];
+    snprintf(directory, sizeof(directory), "%s/removed", root);
+    if (mkdir(directory, 0755) != 0) return "setup";
+    int fd = open(directory, O_RDONLY | O_DIRECTORY);
+    struct stat status;
+    int removed = fd >= 0 && rmdir(directory) == 0;
+    int usable = removed && fstat(fd, &status) == 0 && S_ISDIR(status.st_mode) &&
+                 syscall(SYS_getdents64, fd, buffer, sizeof(buffer)) >= 0;
+    if (fd >= 0) close(fd);
+    return usable ? NULL : "an open directory removed by rmdir";
+}
+
+static const char *check_symlink_dot_dot(const char *root) {
+    char path[PATH_MAX], cwd[PATH_MAX], expected[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/real", root);
+    mkdir(path, 0755);
+    snprintf(path, sizeof(path), "%s/real/sub", root);
+    mkdir(path, 0755);
+    snprintf(path, sizeof(path), "%s/real/target", root);
+    close(open(path, O_CREAT | O_WRONLY, 0644));
+    snprintf(path, sizeof(path), "%s/link", root);
+    if (symlink("real/sub", path) != 0) return "symlink";
+    snprintf(path, sizeof(path), "%s/link/../target", root);
+    const char *failure = access(path, F_OK) == 0 ? NULL : "\"..\" after a symlink resolved textually";
+    snprintf(path, sizeof(path), "%s/link", root);
+    snprintf(expected, sizeof(expected), "%s/real/sub", root);
+    if (!failure && (chdir(path) != 0 || !getcwd(cwd, sizeof(cwd)) || strcmp(cwd, expected) != 0))
+        failure = "getcwd after chdir through a symlink";
+    if (chdir("/") != 0 && !failure) failure = "chdir /";
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/real/target", root);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/real/sub", root);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/real", root);
+    rmdir(path);
+    return failure;
+}
+
+static void test_paths(void) {
+    static const struct { const char *name; const char *root; int symlinks; } roots[] = {
+        { "ext4", "/mnt/sda", 1 }, { "FAT32", "/mnt/sdb", 0 }, { "ramfs", "/tmp", 1 },
+    };
+    static char detail[LOCK_DETAIL_LENGTH];
+    const char *failure = NULL;
+    for (unsigned index = 0; index < sizeof(roots) / sizeof(roots[0]) && !failure; index++) {
+        failure = check_dot_names(roots[index].root);
+        if (!failure) failure = check_rename_rules(roots[index].root);
+        if (!failure) failure = check_removed_directory(roots[index].root);
+        if (!failure && roots[index].symlinks) failure = check_symlink_dot_dot(roots[index].root);
+        if (failure) snprintf(detail, sizeof(detail), "%s: %s", roots[index].name, failure);
+    }
+    report("PATHS", !failure, detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_threads();
@@ -606,5 +861,8 @@ int main(int argc, char **argv) {
     test_time();
     test_locks();
     test_durability();
+    test_descriptors();
+    test_epoll();
+    test_paths();
     return 0;
 }
