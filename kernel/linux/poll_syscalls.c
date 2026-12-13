@@ -15,9 +15,7 @@ extern volatile uint64_t tick_count;
 #define EPOLL_MAX_NESTS             4
 #define EPOLL_EXCLUSIVE_ALLOWED     (POLLIN | POLLOUT | POLLERR | POLLHUP | EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE)
 #define EPOLL_CLOEXEC               O_CLOEXEC
-#define POLL_DESCRIPTORS_MAXIMUM    (FD_MAX * 4)   /* stands in for RLIMIT_NOFILE */
 #define POLL_STACK_DESCRIPTORS      16             /* typical poll sets stay on the stack, larger ones use the heap */
-#define SELECT_SET_WORDS            (FD_MAX / BITS_PER_WORD)
 
 static uint64_t deadline_from_milliseconds(int64_t milliseconds) {
     if (milliseconds < 0) return 0;
@@ -91,7 +89,7 @@ static int64_t do_poll(struct pollfd *descriptors, uint64_t count, uint64_t dead
 
 /* Like Linux do_sys_poll: one copy in, and every revents is written back, even after -EINTR. */
 static int64_t poll_with_deadline(uint64_t descriptors_address, uint64_t count, uint64_t deadline) {
-    if (count > POLL_DESCRIPTORS_MAXIMUM) return -EINVAL;
+    if (count > fd_open_limit()) return -EINVAL;
     struct pollfd stack_descriptors[POLL_STACK_DESCRIPTORS];
     struct pollfd *descriptors = stack_descriptors;
     if (count > POLL_STACK_DESCRIPTORS) {
@@ -131,19 +129,10 @@ static int64_t sys_ppoll(uint64_t descriptors, uint64_t count, uint64_t timeout_
 static int bit_test(const uint64_t *set, int index) { return set && (set[index / BITS_PER_WORD] >> (index % BITS_PER_WORD)) & 1; }
 static void bit_set(uint64_t *set, int index)       { set[index / BITS_PER_WORD] |= 1ULL << (index % BITS_PER_WORD); }
 
-/* Linux core_sys_select: count is clamped to the descriptor table size, each set is copied in and out once. */
-static int64_t do_select(int count, const uint64_t set_addresses[3], uint64_t deadline) {
-    if (count < 0) return -EINVAL;
-    if (count > FD_MAX) count = FD_MAX;
-    uint64_t set_bytes = (uint64_t)((count + BITS_PER_WORD - 1) / BITS_PER_WORD) * sizeof(uint64_t);
-    uint64_t set_storage[3][SELECT_SET_WORDS];
-    uint64_t *sets[3];
+/* The poll part of select: the bits of sets become pollfd entries and the ready ones are written back. */
+static int64_t select_sets(int count, uint64_t *sets[3], const uint64_t set_addresses[3], uint64_t deadline) {
     static const int events[3] = { SELECT_READ_EVENTS, SELECT_WRITE_EVENTS, SELECT_EXCEPT_EVENTS };
-    for (int kind = 0; kind < 3; kind++) {
-        sets[kind] = set_addresses[kind] ? set_storage[kind] : NULL;
-        if (sets[kind] && copy_from_user(sets[kind], set_addresses[kind], set_bytes) < 0) return -EFAULT;
-    }
-
+    uint64_t set_bytes = (uint64_t)((count + BITS_PER_WORD - 1) / BITS_PER_WORD) * sizeof(uint64_t);
     struct pollfd *descriptors = kmalloc((uint64_t)(count ? count : 1) * sizeof(struct pollfd));
     if (!descriptors) return -ENOMEM;
     uint64_t used = 0;
@@ -170,6 +159,24 @@ static int64_t do_select(int count, const uint64_t set_addresses[3], uint64_t de
             if (sets[kind] && copy_to_user(set_addresses[kind], sets[kind], set_bytes) < 0) result = -EFAULT;
     }
     kfree(descriptors);
+    return result;
+}
+
+/* Linux core_sys_select: count is clamped to the descriptor table size, each set is copied in and out once. */
+static int64_t do_select(int count, const uint64_t set_addresses[3], uint64_t deadline) {
+    if (count < 0) return -EINVAL;
+    fd_table_t *table = linux_current_process()->files;
+    if ((uint32_t)count > table->capacity) count = (int)table->capacity;
+    uint64_t set_bytes = (uint64_t)((count + BITS_PER_WORD - 1) / BITS_PER_WORD) * sizeof(uint64_t);
+    uint64_t *set_storage = kmalloc(3 * set_bytes + sizeof(uint64_t));
+    if (!set_storage) return -ENOMEM;
+    uint64_t *sets[3];
+    for (int kind = 0; kind < 3; kind++) {
+        sets[kind] = set_addresses[kind] ? set_storage + kind * (set_bytes / sizeof(uint64_t)) : NULL;
+        if (sets[kind] && copy_from_user(sets[kind], set_addresses[kind], set_bytes) < 0) { kfree(set_storage); return -EFAULT; }
+    }
+    int64_t result = select_sets(count, sets, set_addresses, deadline);
+    kfree(set_storage);
     return result;
 }
 

@@ -71,6 +71,7 @@ typedef struct linux_process {
     uint32_t                umask;
     uint32_t                execution_domain;   /* Linux personality(2) value, kept across fork and exec */
     uint32_t                uid, gid;
+    struct rlimit           resource_limits[RLIMIT_COUNT];   /* inherited on fork; only RLIMIT_NOFILE is enforced (PROC-3) */
     char                    command_name[16];
     char                    current_directory[VFS_PATH_MAX];
     char                    executable_path[VFS_PATH_MAX];
@@ -157,6 +158,9 @@ void             linux_signal_initialize(void);   /* installs the exception hook
 int              futex_wake_address(uint64_t user_address, int count);
 void             futex_release_robust_list(linux_thread_t *thread, int32_t tid);
 void             linux_thread_release_user_memory(linux_thread_t *thread);
+
+/* RLIMIT_* defaults of the first process; later ones inherit their parent's (system_syscalls.c). */
+void             linux_resource_limits_default(struct rlimit *limits);
 
 /* Time (time.c) */
 uint64_t         linux_monotonic_nanoseconds(void);

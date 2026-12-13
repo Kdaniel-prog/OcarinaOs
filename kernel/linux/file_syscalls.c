@@ -296,10 +296,10 @@ static int64_t sys_close_range(uint64_t first, uint64_t last, uint64_t flags) {
     if (first > last || (flags & ~(uint64_t)(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC))) return -EINVAL;
     if ((flags & CLOSE_RANGE_UNSHARE) && files_unshare() < 0) return -ENOMEM;
     fd_table_t *table = current_files();
-    for (uint64_t fd = first; fd <= last && fd < FD_MAX; fd++) {
-        if (!table->files[fd]) continue;
-        if (flags & CLOSE_RANGE_CLOEXEC) table->close_on_exec[fd] = 1;
-        else fd_close(table, (int)fd);
+    if (first > INT32_MAX) return 0;
+    for (int fd = fd_next_open(table, (int)first); fd >= 0 && (uint64_t)fd <= last; fd = fd_next_open(table, fd + 1)) {
+        if (flags & CLOSE_RANGE_CLOEXEC) fd_close_on_exec_set(table, fd, 1);
+        else fd_close(table, fd);
     }
     return 0;
 }
@@ -334,11 +334,11 @@ static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
     switch (command) {
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
-        if (argument >= FD_MAX) return -EINVAL;
+        if (argument >= fd_open_limit()) return -EINVAL;
         open_file_retain(file);
         return fd_install(table, file, (int)argument, command == F_DUPFD_CLOEXEC);
-    case F_GETFD: return table->close_on_exec[fd] ? FD_CLOEXEC : 0;
-    case F_SETFD: table->close_on_exec[fd] = (argument & FD_CLOEXEC) != 0; return 0;
+    case F_GETFD: return fd_close_on_exec_get(table, (int)fd) ? FD_CLOEXEC : 0;
+    case F_SETFD: fd_close_on_exec_set(table, (int)fd, (argument & FD_CLOEXEC) != 0); return 0;
     case F_GETFL: return file->status_flags;
     case F_SETFL:
         file->status_flags = (file->status_flags & ~(uint32_t)(O_APPEND | O_NONBLOCK)) |
@@ -357,8 +357,8 @@ static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
     open_file_t *file = fd_get(table, (int)fd);
     if (!file) return -EBADF;
     switch (request) {
-    case FIOCLEX:  table->close_on_exec[fd] = 1; return 0;
-    case FIONCLEX: table->close_on_exec[fd] = 0; return 0;
+    case FIOCLEX:  fd_close_on_exec_set(table, (int)fd, 1); return 0;
+    case FIONCLEX: fd_close_on_exec_set(table, (int)fd, 0); return 0;
     case FIONBIO: {
         int32_t nonblocking;
         if (get_user(nonblocking, argument) < 0) return -EFAULT;

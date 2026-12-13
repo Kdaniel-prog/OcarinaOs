@@ -109,6 +109,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         linux->execution_domain = parent->execution_domain;
         linux->uid            = parent->uid;
         linux->gid            = parent->gid;
+        memory_copy(linux->resource_limits, parent->resource_limits, sizeof(linux->resource_limits));
         memory_copy(linux->command_name, parent->command_name, sizeof(linux->command_name));
         string_copy(linux->current_directory, parent->current_directory, VFS_PATH_MAX);
         string_copy(linux->executable_path, parent->executable_path, VFS_PATH_MAX);
@@ -116,6 +117,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         linux->process_group  = linux_pid(linux);
         linux->session        = linux_pid(linux);
         linux->umask          = DEFAULT_UMASK;
+        linux_resource_limits_default(linux->resource_limits);
         string_copy(linux->current_directory, "/", VFS_PATH_MAX);
     }
     linux->next_in_table = process_table;

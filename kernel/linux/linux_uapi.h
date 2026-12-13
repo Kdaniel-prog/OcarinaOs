@@ -64,6 +64,7 @@
 #define EHOSTUNREACH   113
 #define EALREADY       114
 #define EINPROGRESS    115
+#define EOWNERDEAD     130
 #define ERESTARTSYS    512   /* kernel internal: restart if the handler has SA_RESTART */
 
 /* ── open / fcntl (asm-generic/fcntl.h) ── */
@@ -351,6 +352,7 @@ struct rlimit { uint64_t rlim_cur; uint64_t rlim_max; };
 #define RLIM_INFINITY (~0ULL)
 #define RLIMIT_STACK  3
 #define RLIMIT_NOFILE 7
+#define RLIMIT_COUNT  16   /* RLIM_NLIMITS */
 struct rusage { struct timeval ru_utime, ru_stime; int64_t ru_other[14]; };
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
 struct sysinfo {
