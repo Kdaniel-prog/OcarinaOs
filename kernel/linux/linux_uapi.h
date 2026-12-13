@@ -37,6 +37,7 @@
 #define EBADFD          77
 #define ENOTSOCK        88
 #define EPROTONOSUPPORT 93
+#define EOPNOTSUPP      95
 #define EAFNOSUPPORT    97
 #define EADDRINUSE      98
 #define ETOOMANYREFS   109

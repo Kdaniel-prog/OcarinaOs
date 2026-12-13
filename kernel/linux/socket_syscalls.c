@@ -21,7 +21,6 @@ extern volatile uint64_t tick_count;
 #define AF_UNSPEC                0
 #define INADDR_ANY               0
 #define EMSGSIZE                 90
-#define EOPNOTSUPP               95
 #define ENOBUFS                  105
 
 /* ── AF_UNIX stream sockets ──────────────────────────────────────────── */

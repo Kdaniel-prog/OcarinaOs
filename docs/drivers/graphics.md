@@ -58,7 +58,7 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 | `VERSION` | ✅ | `virtio_gpu` 0.1.0, desc `virtio GPU`, like Linux |
 | `GET_CAP` | ✅ | dumb buffers, PRIME import/export, monotonic timestamps, 64×64 cursor size; no async flip, modifiers or syncobj |
 | `SET_CLIENT_CAP` | 🟡 | stereo 3D and aspect ratio accepted. `ATOMIC` → `-EOPNOTSUPP`, `UNIVERSAL_PLANES` → `-EINVAL` until planes exist |
-| `SET_MASTER`, `DROP_MASTER` | ✅ | always succeed (single seat) |
+| `SET_MASTER`, `DROP_MASTER` | ✅ | Linux `drm_auth.c` rules: the first `card0` file is master; `SET_MASTER` is `-EBUSY` while another file is master; both need root or a file that was master before, opened by the same process (`-EACCES`); `DROP_MASTER` by a non-master is `-EINVAL`; closing the master's file frees the role. `SETCRTC`, `PAGE_FLIP` and `DIRTYFB` from a non-master return `-EACCES` |
 | `GEM_CLOSE` | ✅ | |
 | `PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE` | 🟡 | dma-buf fd is a mappable vnode. Exported objects are pinned (see limits) |
 | `MODE_GETRESOURCES`, `GETCONNECTOR`, `GETENCODER`, `GETCRTC` | ✅ | CRTC 1, encoder 2, connector 3 (`VIRTUAL`); framebuffer ids start at 16 |
@@ -166,15 +166,16 @@ the host-visible region, Mesa's virgl driver chosen through `/sys` discovery, an
 (`tools/test/mesa_gles_test.c`). With a Venus-capable QEMU it boots `blob=true,hostmem=1G,venus=true` instead and
 also requires `tools/test/mesa_vulkan_test.c` to find `Virtio-GPU Venus` and read back its triangle.
 
-Step 9 (the leak test, 4 CPUs, `-vga virtio`) races 4 threads on one DRM file: two `GEM_CLOSE` the same handle
-(exactly one succeeds, the other gets `EINVAL`) while two `mmap` it (success, `EINVAL` or `EACCES`), and each creates,
-maps, exports and destroys its own buffers. A forked child that opens `card0` itself gets `EACCES` for the parent's
-offset. Memory must return to its baseline afterwards.
+`tools/test/drm_thread_stress.h` races 4 threads on one DRM file: two `GEM_CLOSE` the same handle (exactly one
+succeeds, the other gets `EINVAL`) while two `mmap` it (success, `EINVAL` or `EACCES`), and each creates, maps,
+exports and destroys its own buffers. Step 10 runs it for 100 rounds on 4 CPUs in its own boot
+(`tools/test/drm_stress_test.c`, `-vga virtio`); step 9 runs it on 1 CPU, where a forked child that opens `card0`
+itself also gets `EACCES` for the parent's offset and memory must return to its baseline afterwards.
 
 Untested: the legacy transport, `RING_IDX`, `TRANSFER_FROM_HOST`, EDID sizes.
 
 ## Limits
-- No DRM master rules: every file may modeset (GFX-1).
+- One seat: no logind-style seat switching or master revocation on VT switch (GFX-1).
 - No per-command timeout or device reset once commands sleep on the interrupt (GFX-3).
 - One scanout, no hardware cursor, no gamma, no vblank counter beyond page-flip events.
 - Execbuffer command streams are still copied to contiguous pages (up to 1 MiB).

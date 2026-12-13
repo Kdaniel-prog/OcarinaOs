@@ -8,6 +8,7 @@
 #include "mm/user_memory.h"
 #include "core/kernel_services.h"
 #include "linux/fd.h"
+#include "linux/task.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
 #include <stddef.h>
@@ -27,13 +28,19 @@
 #define DRM_IOCTL_BUFFER_SIZE   256
 #define DRM_CURSOR_SIZE         64
 #define NANOSECONDS_PER_MICROSECOND 1000
+#define DRM_IOCTL_RENDER_ALLOW  1      /* Linux DRM_RENDER_ALLOW */
+#define DRM_IOCTL_MASTER        2      /* Linux DRM_MASTER: only the current master may call it */
+#define ROOT_USER_ID            0
 
 typedef int64_t (*drm_ioctl_handler_t)(drm_file_t *file, void *data);
 typedef struct {
     uint32_t request;
     drm_ioctl_handler_t handler;
-    int render_allowed;
+    uint32_t flags;
 } drm_ioctl_descriptor_t;
+
+/* Linux dev->master: the one primary-node file allowed to modeset. */
+static drm_file_t *current_master;
 
 /* ── Small helpers ──────────────────────────────────────────────────────── */
 
@@ -48,12 +55,6 @@ void drm_zero(void *destination, uint64_t length) {
 
 /* CLOCK_MONOTONIC, the clock DRM_CAP_TIMESTAMP_MONOTONIC promises for event timestamps. */
 uint64_t drm_monotonic_microseconds(void) { return system_timer_nanoseconds() / NANOSECONDS_PER_MICROSECOND; }
-
-static uint64_t string_length(const char *text) {
-    uint64_t length = 0;
-    while (text[length]) length++;
-    return length;
-}
 
 /* ── File descriptors for PRIME buffers and fences ──────────────────────── */
 
@@ -74,6 +75,11 @@ vnode_t *drm_file_descriptor_vnode(int32_t file_descriptor) {
 
 /* ── Open files (Linux drm_file) ────────────────────────────────────────── */
 
+static void master_set(drm_file_t *file) {
+    current_master = file;
+    file->was_master = 1;
+}
+
 static drm_file_t *drm_file_create(int render_node) {
     drm_file_t *file = kmalloc(sizeof(drm_file_t));
     if (!file) return NULL;
@@ -81,6 +87,8 @@ static drm_file_t *drm_file_create(int render_node) {
     file->reference_count = 1;
     file->active_count = 1;
     file->render_node = render_node;
+    linux_process_t *process = linux_current_process();
+    file->opener_process_id = process ? linux_pid(process) : 0;
     file->handles = (id_table_t)ID_TABLE_INITIALIZER(1);
     file->context_lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
     if (virtgpu_file_open(file)) { kfree(file); return NULL; }
@@ -94,6 +102,7 @@ void drm_file_put(drm_file_t *file) {
 /* Last close: like Linux drm_file_free, framebuffers, handles and the context go; objects others hold stay alive. */
 static void drm_file_deactivate(drm_file_t *file) {
     if (--file->active_count) return;
+    if (current_master == file) current_master = NULL;
     drm_mode_file_release(file);
     drm_handles_release(file);
     virtgpu_file_release(file);
@@ -167,45 +176,64 @@ static int64_t drm_set_client_cap(drm_file_t *file, void *data) {
     }
 }
 
-/* Single-seat system: every client may be master (GFX-1 adds the Linux master rules). */
-static int64_t drm_master_change(drm_file_t *file, void *data) {
-    (void)file; (void)data;
+/* Like Linux drm_master_check_perm: root, or the opener of a file that was master before. */
+static int64_t master_permission_check(const drm_file_t *file) {
+    linux_process_t *process = linux_current_process();
+    if (!process || process->uid == ROOT_USER_ID) return 0;
+    return file->was_master && file->opener_process_id == linux_pid(process) ? 0 : -EACCES;
+}
+
+static int64_t drm_set_master(drm_file_t *file, void *data) {
+    (void)data;
+    int64_t result = master_permission_check(file);
+    if (result || current_master == file) return result;
+    if (current_master) return -EBUSY;
+    master_set(file);
+    return 0;
+}
+
+static int64_t drm_drop_master(drm_file_t *file, void *data) {
+    (void)data;
+    int64_t result = master_permission_check(file);
+    if (result) return result;
+    if (current_master != file) return -EINVAL;
+    current_master = NULL;
     return 0;
 }
 
 static const drm_ioctl_descriptor_t ioctl_table[] = {
-    { DRM_IOCTL_VERSION,              drm_version,                1 },
-    { DRM_IOCTL_GEM_CLOSE,            drm_gem_close,              1 },
-    { DRM_IOCTL_GET_CAP,              drm_get_cap,                1 },
+    { DRM_IOCTL_VERSION,              drm_version,                DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_GEM_CLOSE,            drm_gem_close,              DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_GET_CAP,              drm_get_cap,                DRM_IOCTL_RENDER_ALLOW },
     { DRM_IOCTL_SET_CLIENT_CAP,       drm_set_client_cap,         0 },
-    { DRM_IOCTL_SET_MASTER,           drm_master_change,          0 },
-    { DRM_IOCTL_DROP_MASTER,          drm_master_change,          0 },
-    { DRM_IOCTL_PRIME_HANDLE_TO_FD,   drm_prime_handle_to_fd,     1 },
-    { DRM_IOCTL_PRIME_FD_TO_HANDLE,   drm_prime_fd_to_handle,     1 },
+    { DRM_IOCTL_SET_MASTER,           drm_set_master,             0 },
+    { DRM_IOCTL_DROP_MASTER,          drm_drop_master,            0 },
+    { DRM_IOCTL_PRIME_HANDLE_TO_FD,   drm_prime_handle_to_fd,     DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_PRIME_FD_TO_HANDLE,   drm_prime_fd_to_handle,     DRM_IOCTL_RENDER_ALLOW },
     { DRM_IOCTL_MODE_GETRESOURCES,    drm_mode_getresources,      0 },
     { DRM_IOCTL_MODE_GETCRTC,         drm_mode_getcrtc,           0 },
-    { DRM_IOCTL_MODE_SETCRTC,         drm_mode_setcrtc,           0 },
+    { DRM_IOCTL_MODE_SETCRTC,         drm_mode_setcrtc,           DRM_IOCTL_MASTER },
     { DRM_IOCTL_MODE_GETENCODER,      drm_mode_getencoder,        0 },
     { DRM_IOCTL_MODE_GETCONNECTOR,    drm_mode_getconnector,      0 },
     { DRM_IOCTL_MODE_ADDFB,           drm_mode_addfb,             0 },
     { DRM_IOCTL_MODE_RMFB,            drm_mode_rmfb,              0 },
-    { DRM_IOCTL_MODE_PAGE_FLIP,       drm_mode_page_flip,         0 },
-    { DRM_IOCTL_MODE_DIRTYFB,         drm_mode_dirtyfb,           0 },
+    { DRM_IOCTL_MODE_PAGE_FLIP,       drm_mode_page_flip,         DRM_IOCTL_MASTER },
+    { DRM_IOCTL_MODE_DIRTYFB,         drm_mode_dirtyfb,           DRM_IOCTL_MASTER },
     { DRM_IOCTL_MODE_CREATE_DUMB,     drm_mode_create_dumb,       0 },
     { DRM_IOCTL_MODE_MAP_DUMB,        drm_mode_map_dumb,          0 },
     { DRM_IOCTL_MODE_DESTROY_DUMB,    drm_mode_destroy_dumb,      0 },
     { DRM_IOCTL_MODE_ADDFB2,          drm_mode_addfb2,            0 },
-    { DRM_IOCTL_VIRTGPU_MAP,                virtgpu_map,                1 },
-    { DRM_IOCTL_VIRTGPU_EXECBUFFER,         virtgpu_execbuffer,         1 },
-    { DRM_IOCTL_VIRTGPU_GETPARAM,           virtgpu_getparam,           1 },
-    { DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,    virtgpu_resource_create,    1 },
-    { DRM_IOCTL_VIRTGPU_RESOURCE_INFO,      virtgpu_resource_info,      1 },
-    { DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, virtgpu_transfer_from_host, 1 },
-    { DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,   virtgpu_transfer_to_host,   1 },
-    { DRM_IOCTL_VIRTGPU_WAIT,               virtgpu_wait,               1 },
-    { DRM_IOCTL_VIRTGPU_GET_CAPS,           virtgpu_get_caps,           1 },
-    { DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, virtgpu_resource_create_blob, 1 },
-    { DRM_IOCTL_VIRTGPU_CONTEXT_INIT,       virtgpu_context_init,       1 },
+    { DRM_IOCTL_VIRTGPU_MAP,                virtgpu_map,                DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_VIRTGPU_EXECBUFFER,         virtgpu_execbuffer,         DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_VIRTGPU_GETPARAM,           virtgpu_getparam,           DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,    virtgpu_resource_create,    DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_VIRTGPU_RESOURCE_INFO,      virtgpu_resource_info,      DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, virtgpu_transfer_from_host, DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,   virtgpu_transfer_to_host,   DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_VIRTGPU_WAIT,               virtgpu_wait,               DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_VIRTGPU_GET_CAPS,           virtgpu_get_caps,           DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, virtgpu_resource_create_blob, DRM_IOCTL_RENDER_ALLOW },
+    { DRM_IOCTL_VIRTGPU_CONTEXT_INIT,       virtgpu_context_init,       DRM_IOCTL_RENDER_ALLOW },
 };
 
 /* Matches by number like Linux drm_ioctl, so older and newer struct sizes both work. */
@@ -237,7 +265,8 @@ static int64_t drm_file_ioctl(open_file_t *open_file, uint64_t request, uint64_t
     drm_file_t *file = open_file->private_data;
     const drm_ioctl_descriptor_t *descriptor = ioctl_find(DRM_IOCTL_NR((uint32_t)request));
     if (!descriptor) return -EINVAL;
-    if (file->render_node && !descriptor->render_allowed) return -EACCES;
+    if (file->render_node && !(descriptor->flags & DRM_IOCTL_RENDER_ALLOW)) return -EACCES;
+    if ((descriptor->flags & DRM_IOCTL_MASTER) && current_master != file) return -EACCES;   /* Linux drm_ioctl_permit */
     file->active_count++;
     int64_t result = ioctl_run(file, descriptor, (uint32_t)request, argument);
     drm_file_deactivate(file);
@@ -273,10 +302,11 @@ static const file_operations_t drm_file_operations = {
     .read = drm_file_read, .poll = drm_file_poll, .ioctl = drm_file_ioctl, .release = drm_file_release,
 };
 
-/* Every open() gets its own DRM state, as in Linux drm_open; dup() and fork() share it. */
+/* Every open() gets its own DRM state, as in Linux drm_open; the first primary-node file becomes master (drm_master_open). */
 static int drm_node_file_open(vnode_t *vnode, open_file_t *open_file) {
     drm_file_t *file = drm_file_create((uintptr_t)vnode->private == DRM_NODE_RENDER);
     if (!file) return -ENOMEM;
+    if (!file->render_node && !current_master) master_set(file);
     open_file->operations = &drm_file_operations;
     open_file->private_data = file;
     return 0;

@@ -6,20 +6,7 @@
 #include "lib/sleep_lock.h"
 #include "drm_uapi.h"
 #include "display/virtio_gpu.h"
-
-/* Linux errno values */
-#define ENOENT      2
-#define EIO         5
-#define EBADF       9
-#define ENOMEM      12
-#define EACCES      13
-#define EFAULT      14
-#define EBUSY       16
-#define EEXIST      17
-#define EINVAL      22
-#define ENOSPC      28
-#define ENOSYS      38
-#define EOPNOTSUPP  95
+#include "linux/linux_uapi.h"
 
 #define DRM_FILE_OBJECT_MAX   65536            /* objects one open file may create, and handles it may hold */
 #define DRM_OBJECT_SIZE_MAX   0xFFFFF000ULL    /* virtio memory entries carry 32-bit lengths */
@@ -30,8 +17,6 @@
 #define DRM_DIMENSION_MIN     32
 #define DRM_DIMENSION_MAX     8192
 #define MICROSECONDS_PER_SECOND 1000000ULL
-#define POLLIN                0x001
-#define POLLOUT               0x004
 
 typedef struct drm_file drm_file_t;
 
@@ -67,6 +52,8 @@ struct drm_file {
     uint32_t reference_count;        /* 1 while active, plus one per object it created */
     uint32_t active_count;           /* the open file plus each running ioctl; at 0 handles and context go away */
     int      render_node;
+    int      was_master;             /* Linux was_master: the opener may take master back without root */
+    int32_t  opener_process_id;
     id_table_t handles;              /* GEM handle -> gem_object_t */
     uint32_t object_count;           /* objects it created that still exist */
     uint64_t memory_bytes;           /* guest memory of those objects */

@@ -26,6 +26,7 @@
 #define LARGE_DUMB_SIDE           4096    /* 64 MiB: 32 runs of 2 MiB, mapped page by page */
 #define ENOENT                    2
 #define EACCES                    13
+#define EBUSY                     16
 #define EINVAL                    22
 
 typedef struct {
@@ -203,6 +204,19 @@ static int foreign_access_check(int card, int other, uint32_t handle, uint64_t o
     return prime_share_check(card, other, handle, offset);
 }
 
+/* GFX-1: only the master modesets, and master moves only after its holder drops it (Linux drm_auth.c). */
+static int master_check(int card, int other) {
+    struct drm_mode_crtc crtc;
+    mem_set(&crtc, 0, sizeof(crtc));
+    if (drm_ioctl(other, DRM_IOCTL_MODE_SETCRTC, &crtc) != -EACCES) return fail("SETCRTC from a non-master is not EACCES");
+    if (drm_ioctl(other, DRM_IOCTL_SET_MASTER, 0) != -EBUSY) return fail("SET_MASTER while another file is master is not EBUSY");
+    if (drm_ioctl(card, DRM_IOCTL_DROP_MASTER, 0) || drm_ioctl(other, DRM_IOCTL_SET_MASTER, 0) ||
+        drm_ioctl(other, DRM_IOCTL_DROP_MASTER, 0) || drm_ioctl(card, DRM_IOCTL_SET_MASTER, 0))
+        return fail("DRM master hand-over");
+    serial_log("[drm-test] only the DRM master modesets, master moves after DROP_MASTER\n");
+    return 1;
+}
+
 static int isolation_check(int card) {
     struct drm_mode_create_dumb create;
     mem_set(&create, 0, sizeof(create));
@@ -216,7 +230,7 @@ static int isolation_check(int card) {
     int passed = (int64_t)pixels >= 0 && other >= 0;
     if (passed) {
         pixels[0] = ISOLATION_PATTERN;
-        passed = foreign_access_check(card, other, create.handle, map.offset);
+        passed = foreign_access_check(card, other, create.handle, map.offset) && master_check(card, other);
     } else {
         fail("map or second open (isolation)");
     }
