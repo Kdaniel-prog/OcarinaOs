@@ -29,6 +29,8 @@ uefi_checks=(
     "[drm-test] page flip event received|KMS: dumb buffer scanout + page flip"
     "[drm-test] KMS test passed, console restored|KMS: CRTC restored"
     "[drm-test] a second client cannot map or close the first one's buffer, PRIME shares it|DRM: handles and mmap offsets per open file, PRIME across files"
+    "[drm-test] 64 MiB buffer in scatter-gather runs mapped and written|DRM: 64 MiB buffer object backed by scatter-gather runs"
+    "[drm-test] 10000 buffer objects in one file, released on close|DRM: 10000 buffer objects in one file"
 )
 hardware_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization (q35)"
