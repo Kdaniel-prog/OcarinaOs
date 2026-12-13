@@ -27,14 +27,15 @@ expect_no_crash() {       # expect_no_crash <log> <test name>
 # Takes one of SLOT_COUNT run slots (docs/testing.md "Parallel runs"); the descriptor stays open, so the slot is held until this shell and its children exit.
 acquire_test_slot() {
     local slot descriptor
-    while true; do
-        for ((slot = 0; slot < SLOT_COUNT; slot++)); do
-            exec {descriptor}>"$HOME/.ocarina-test-slot-$slot.lock"
-            if flock -n "$descriptor"; then echo "Test slot $((slot + 1)) of $SLOT_COUNT"; return 0; fi
-            exec {descriptor}>&-
-        done
-        sleep 2
+    for ((slot = 0; slot < SLOT_COUNT; slot++)); do
+        exec {descriptor}>"$HOME/.ocarina-test-slot-$slot.lock"
+        if flock -n "$descriptor"; then echo "Test slot $((slot + 1)) of $SLOT_COUNT"; return 0; fi
+        exec {descriptor}>&-
     done
+    slot=$((BASHPID % SLOT_COUNT))   # all busy: block on one slot, no polling
+    exec {descriptor}>"$HOME/.ocarina-test-slot-$slot.lock"
+    flock "$descriptor"
+    echo "Test slot $((slot + 1)) of $SLOT_COUNT"
 }
 
 # stop_process <pid> <log>: SIGTERM, then SIGKILL after the grace time; a forced kill leaves <log>.stuck for report_stuck_processes.
