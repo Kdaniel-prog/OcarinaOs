@@ -2939,7 +2939,8 @@ vnode_t *ext2_mount(block_device_t *device) {
     filesystem->scratch = kmalloc(filesystem->block_size);
     int result = filesystem->scratch && node_hash_initialize(&filesystem->nodes) == 0
                ? node_get(filesystem, ROOT_INODE, NULL, &root) : VFS_ERROR_NO_MEMORY;
-    if (result == 0 && root->vnode.type != VFS_TYPE_DIR) result = filesystem_corrupt(filesystem, "root is not a directory");
+    if (result == 0 && (root->vnode.type != VFS_TYPE_DIR || !root->vnode.link_count))
+        result = filesystem_corrupt(filesystem, "root is not a linked directory");
     if (result == 0 && !filesystem->read_only && filesystem_start_writing(filesystem, superblock) < 0) {
         transaction_abort(filesystem);
         filesystem->read_only = 1;
