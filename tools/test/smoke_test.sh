@@ -27,7 +27,7 @@ bios_checks=(
     "OCARINA-MACH-SECURITY-OK|Mach: kernel pointers rejected, unknown BSD call and Mach trap fail"
     "OCARINA-FOREIGN-TEARDOWN-OK|NT and Mach exit frees image, stack and handle table"
     "[net] self-test malformed frames dropped (10 of 10)|IPv4/ARP input drops malformed frames"
-    "[DHCP] self-test: unicast renewal at T1, renewed, lease expired|DHCP renewal and expiry (scripted server)"
+    "[DHCP] self-test: unicast renewal at T1, renewed, lease expired, released|DHCP renewal, expiry and DHCPRELEASE (scripted server)"
     "[DHCP] eth0 (e1000): IP=10.0.2.15/24 gateway 10.0.2.2|e1000: DHCP lease"
     "[DHCP] eth0 (e1000): INIT-REBOOT, requesting 10.0.2.15|DHCP: link bounce (QMP set_link) re-requests the lease"
     "[DHCP] eth0 (e1000): confirmed, IP=10.0.2.15/24|DHCP: lease confirmed after INIT-REBOOT"
@@ -90,6 +90,9 @@ wifi_checks=(
     "[linux] net wlan0: registered|station interface wlan0"
     "[linux] net wlan1: registered|station interface wlan1"
     "(linux) MAC=02:00:00:00:01:00|wlan1 is an interface of the OcarinaOs network stack"
+    "OCARINA-WIFI-LINK-UP-OK|busybox ip link set wlan0 up opens the netdev (dev_open)"
+    "Interface wlan0|iw dev lists wlan0 over nl80211 (generic netlink)"
+    "Interface wlan1|iw dev lists wlan1 over nl80211 (generic netlink)"
 )
 abi_checks=(
     "OCARINA-ABI-THREADS-OK|Linux ABI: threads, futex, TLS"
@@ -111,9 +114,10 @@ abi_checks=(
     "OCARINA-NET-UDP-OK|network: UDP loopback, MSG_PEEK/TRUNC, sendmmsg/recvmmsg, ECONNREFUSED"
     "OCARINA-NET-DNS-OK|network: glibc getaddrinfo through a local DNS responder"
     "OCARINA-NET-TCP-OK|network: TCP loopback, 5% loss, half-close, refused connect, 64 MiB host echo"
-    "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex, clock_adjtime"
-    "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps (getifaddrs, if_nameindex) and RTM_NEWADDR notifications"
+    "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex frequency and PLL, clock_adjtime"
+    "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps, RTM_NEW/DEL ADDR and ROUTE, RTM_NEWLINK, RTM_NEWADDR notifications"
     "OCARINA-BUSYBOX-PING-OK|network: busybox ping 10.0.2.2"
+    "OCARINA-BUSYBOX-IP-ROUTE-OK|network: busybox ip route add and del over rtnetlink"
     "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
     "OCARINA-ABI-HARDENING-OK|Linux ABI: hostile registers, TLS, clone flags, mmap at 0, bad ELF entry"
     "OCARINA-ABI-RANDOM-OK|Linux ABI: /dev/urandom chi-square, getrandom, AT_RANDOM differs after exec"
@@ -460,7 +464,8 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
     boot_until "$work_directory/linux.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux.expected" -- \
         -machine q35 -m 512M -cdrom third_party/linux/build/ocarina-linux-compatibility.iso -device virtio-rng-pci &
     boot_until "$work_directory/wifi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wifi.expected" -- \
-        -machine q35 -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso &
+        -machine q35 -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
+        -drive file="$work_directory/wifi.img",if=none,id=wifi0,format=raw -device ide-hd,drive=wifi0,bus=ide.0 &
 fi
 wait "$venus_probe_process"
 if [ $? -eq 124 ]; then venus_available=1; fi   # still running when timeout stopped it: QEMU accepted the device

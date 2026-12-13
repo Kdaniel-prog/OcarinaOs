@@ -1,15 +1,20 @@
 /* kernel/net/core/network_interface.c — interface registry, loopback, transmit/receive dispatch and link state (see docs/drivers/network.md). */
 #include "network_interface.h"
 #include "route.h"
+#include "dhcp.h"
+#include "linux/linux_uapi.h"
 #include "platform/serial.h"
+#include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
-#define LOOPBACK_POSITION 0
 #define IFA_F_PERMANENT   0x80
 #define RT_SCOPE_HOST     254
+#define LOOPBACK_INDEX    1
 
-static network_interface_t interfaces[NETWORK_INTERFACE_MAXIMUM];
+static network_interface_t loopback_interface;
+static network_interface_t *interfaces[NETWORK_INTERFACE_MAXIMUM];   /* sorted by index; lo first */
 static int interfaces_registered = 0;
+static int next_index = LOOPBACK_INDEX + 1;   /* Linux hands out ifindexes in increasing order and does not reuse them soon */
 static int ethernet_names_used = 0;
 static network_receive_handler_t receive_handler = NULL;
 static network_packet_queue_t deferred_frames;   /* each packet's interface_index says where it arrived */
@@ -30,9 +35,10 @@ static void serial_put_link(const network_link_t *link) {
     serial_puts(link->full_duplex ? ", full duplex\n" : ", half duplex\n");
 }
 
+/* prefix followed by number (none when negative), cut to fit IFNAMSIZ. */
 static void copy_name(char *destination, const char *prefix, int number) {
-    int length = 0;
-    for (; prefix[length]; length++) destination[length] = prefix[length];
+    int digits = number < 0 ? 0 : number < 10 ? 1 : 2, length = 0;
+    for (; length < NETWORK_INTERFACE_NAME_LENGTH - 1 - digits && prefix[length]; length++) destination[length] = prefix[length];
     if (number >= 10) destination[length++] = (char)('0' + number / 10);
     if (number >= 0) destination[length++] = (char)('0' + number % 10);
     destination[length] = '\0';
@@ -40,8 +46,8 @@ static void copy_name(char *destination, const char *prefix, int number) {
 
 /* The loopback interface always holds position 0 and ifindex 1, as on Linux. */
 static void loopback_initialize(void) {
-    network_interface_t *loopback = &interfaces[LOOPBACK_POSITION];
-    loopback->index = 1;
+    network_interface_t *loopback = &loopback_interface;
+    loopback->index = LOOPBACK_INDEX;
     copy_name(loopback->name, "lo", -1);
     loopback->driver_name = "loopback";
     loopback->hardware_type = ARPHRD_LOOPBACK;
@@ -50,6 +56,7 @@ static void loopback_initialize(void) {
     loopback->link.up = 1;
     loopback->link.full_duplex = 1;
     loopback->interrupt_driven = 1;
+    interfaces[0] = loopback;
     interfaces_registered = 1;
     network_interface_set_address(loopback, &(network_address_request_t){ IP4_LOOPBACK, 8, IFA_F_PERMANENT, 0, 0 });
     loopback->ipv4.scope = RT_SCOPE_HOST;
@@ -57,33 +64,71 @@ static void loopback_initialize(void) {
 
 network_interface_t *network_interface_loopback(void) {
     if (!interfaces_registered) loopback_initialize();
-    return &interfaces[LOOPBACK_POSITION];
+    return &loopback_interface;
+}
+
+int network_interface_allocate_index(void) {
+    network_interface_loopback();
+    return next_index < INT32_MAX ? next_index++ : -1;
+}
+
+network_interface_t *network_interface_add(const network_interface_description_t *description) {
+    if (interfaces_registered >= NETWORK_INTERFACE_MAXIMUM) {
+        serial_puts("[NET] interface table full, ignoring "); serial_puts(description->driver_name); serial_puts("\n");
+        return NULL;
+    }
+    network_interface_t *interface = kmalloc(sizeof(network_interface_t));
+    if (!interface) return NULL;
+    memory_set(interface, 0, sizeof(network_interface_t));
+    interface->index = network_interface_allocate_index();
+    if (interface->index < 0) { kfree(interface); return NULL; }
+    interfaces[interfaces_registered++] = interface;   // the newest index is the largest, so the table stays sorted
+    if (description->name) copy_name(interface->name, description->name, -1);
+    else copy_name(interface->name, "eth", ethernet_names_used++);
+    interface->driver_name = description->driver_name;
+    memory_copy(interface->mac_address, description->mac_address, MAC_ADDRESS_LENGTH);
+    interface->hardware_type = ARPHRD_ETHER;
+    interface->mtu = ETHERNET_MTU;
+    interface->administrative_flags = IFF_UP | IFF_BROADCAST | IFF_MULTICAST;
+    interface->operations = description->operations;
+    interface->driver_context = description->driver_context;
+    interface->operations->read_link(interface, &interface->link);
+
+    serial_puts("[NET] "); serial_puts(interface->name); serial_puts(" ("); serial_puts(interface->driver_name);
+    serial_puts(") MAC="); serial_put_mac_address(interface->mac_address);
+    serial_put_link(&interface->link);
+    return interface;
 }
 
 network_interface_t *network_interface_register(const char *driver_name, const uint8_t mac_address[MAC_ADDRESS_LENGTH],
                                                 const network_driver_operations_t *operations, void *driver_context) {
-    network_interface_loopback();
-    if (interfaces_registered >= NETWORK_INTERFACE_MAXIMUM) {
-        serial_puts("[NET] interface table full, ignoring "); serial_puts(driver_name); serial_puts("\n");
-        return NULL;
-    }
-    network_interface_t *interface = &interfaces[interfaces_registered];
-    interface->index = interfaces_registered + 1;
-    interfaces_registered++;
-    copy_name(interface->name, "eth", ethernet_names_used++);
-    interface->driver_name = driver_name;
-    for (int byte_index = 0; byte_index < MAC_ADDRESS_LENGTH; byte_index++) interface->mac_address[byte_index] = mac_address[byte_index];
-    interface->hardware_type = ARPHRD_ETHER;
-    interface->mtu = ETHERNET_MTU;
-    interface->administrative_flags = IFF_UP | IFF_BROADCAST | IFF_MULTICAST;
-    interface->operations = operations;
-    interface->driver_context = driver_context;
-    operations->read_link(interface, &interface->link);
+    network_interface_description_t description = { driver_name, NULL, mac_address, operations, driver_context };
+    return network_interface_add(&description);
+}
 
-    serial_puts("[NET] "); serial_puts(interface->name); serial_puts(" ("); serial_puts(driver_name);
-    serial_puts(") MAC="); serial_put_mac_address(interface->mac_address);
-    serial_put_link(&interface->link);
-    return interface;
+static int position_of(int index) {
+    int low = 0, high = interfaces_registered - 1;
+    while (low <= high) {
+        int middle = low + (high - low) / 2;
+        if (interfaces[middle]->index == index) return middle;
+        if (interfaces[middle]->index < index) low = middle + 1; else high = middle - 1;
+    }
+    return -1;
+}
+
+void network_interface_unregister(network_interface_t *interface) {
+    int position = position_of(interface->index);
+    if (position <= 0) return;   // not registered, or the loopback interface
+    serial_puts("[NET] "); serial_puts(interface->name); serial_puts(" removed\n");
+    if (interface->administrative_flags & IFF_UP) network_interface_set_administrative_up(interface, 0);
+    network_interface_clear_address(interface);
+    route_remove_interface_routes(interface);
+    dhcp_interface_removed(interface);
+    network_packet_queue_free_all(&interface->transmit_backlog);
+    network_interface_changed(interface, NETWORK_CHANGE_REMOVED);
+    for (; position + 1 < interfaces_registered; position++) interfaces[position] = interfaces[position + 1];
+    interfaces_registered--;
+    kfree(interface);
 }
 
 void network_interface_set_receive_handler(network_receive_handler_t handler) { receive_handler = handler; }
@@ -158,7 +203,7 @@ static void network_interface_flush_transmit(network_interface_t *interface) {
 
 void network_interface_flush_transmit_all(void) {
     for (int position = 0; position < interfaces_registered; position++) {
-        network_interface_t *interface = &interfaces[position];
+        network_interface_t *interface = interfaces[position];
         if (!interface->transmit_backlog.count) continue;
         if (!network_interface_is_running(interface)) {
             interface->statistics.transmit_dropped += interface->transmit_backlog.count;
@@ -182,7 +227,7 @@ int network_interface_poll_all(int *budget_exhausted) {
     int received = 0;
     *budget_exhausted = 0;
     for (int position = 0; position < interfaces_registered; position++) {
-        int handled = network_interface_poll(&interfaces[position]);
+        int handled = network_interface_poll(interfaces[position]);
         if (handled == NETWORK_INTERFACE_POLL_BUDGET) *budget_exhausted = 1;
         received += handled;
     }
@@ -191,7 +236,7 @@ int network_interface_poll_all(int *budget_exhausted) {
 
 void network_interface_refresh_links(void) {
     for (int position = 0; position < interfaces_registered; position++) {
-        network_interface_t *interface = &interfaces[position];
+        network_interface_t *interface = interfaces[position];
         if (!interface->operations) continue;
         int was_up = interface->link.up;
         interface->operations->read_link(interface, &interface->link);
@@ -214,13 +259,20 @@ int network_interface_is_running(const network_interface_t *interface) {
     return (interface->administrative_flags & IFF_UP) && interface->link.up;
 }
 
-int network_interface_set_up(network_interface_t *interface, int up) {
-    if (interface->hardware_type == ARPHRD_LOOPBACK && !up) return -1;
+void network_interface_set_administrative_up(network_interface_t *interface, int up) {
     uint32_t flags = up ? interface->administrative_flags | IFF_UP : interface->administrative_flags & ~IFF_UP;
-    if (flags == interface->administrative_flags) return 0;
+    if (flags == interface->administrative_flags) return;
     interface->administrative_flags = flags;
     serial_puts("[NET] "); serial_puts(interface->name); serial_puts(up ? ": set up\n" : ": set down\n");
     network_interface_changed(interface, NETWORK_CHANGE_LINK);
+}
+
+int network_interface_set_up(network_interface_t *interface, int up) {
+    if (interface->hardware_type == ARPHRD_LOOPBACK && !up) return -EINVAL;
+    if (((interface->administrative_flags & IFF_UP) != 0) == (up != 0)) return 0;
+    // A device that opens itself reports the result through network_interface_set_administrative_up.
+    if (interface->operations && interface->operations->set_up) return interface->operations->set_up(interface, up);
+    network_interface_set_administrative_up(interface, up);
     return 0;
 }
 
@@ -267,23 +319,26 @@ void network_interface_clear_address(network_interface_t *interface) {
 int network_interface_count(void) { return interfaces_registered; }
 
 network_interface_t *network_interface_at(int position) {
-    return (position >= 0 && position < interfaces_registered) ? &interfaces[position] : NULL;
+    return (position >= 0 && position < interfaces_registered) ? interfaces[position] : NULL;
 }
 
-network_interface_t *network_interface_find(int index) { return network_interface_at(index - 1); }
+network_interface_t *network_interface_find(int index) {
+    int position = position_of(index);
+    return position < 0 ? NULL : interfaces[position];
+}
 
 network_interface_t *network_interface_find_by_name(const char *name) {
     for (int position = 0; position < interfaces_registered; position++) {
-        const char *candidate = interfaces[position].name;
+        const char *candidate = interfaces[position]->name;
         int character = 0;
         while (candidate[character] && candidate[character] == name[character]) character++;
-        if (!candidate[character] && !name[character]) return &interfaces[position];
+        if (!candidate[character] && !name[character]) return interfaces[position];
     }
     return NULL;
 }
 
 network_interface_t *network_interface_find_by_address(ip4_t address) {
     for (int position = 0; position < interfaces_registered; position++)
-        if (interfaces[position].has_address && interfaces[position].ipv4.address == address) return &interfaces[position];
+        if (interfaces[position]->has_address && interfaces[position]->ipv4.address == address) return interfaces[position];
     return NULL;
 }

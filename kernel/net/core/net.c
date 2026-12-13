@@ -43,6 +43,8 @@ void network_interface_changed(network_interface_t *interface, network_change_t 
     case NETWORK_CHANGE_ADDRESS_REMOVED:
         neighbour_flush_interface(interface);
         break;
+    case NETWORK_CHANGE_REMOVED:
+        break;
     }
 }
 
@@ -171,6 +173,11 @@ static void network_self_test(void) {
     if (dropped == total && !self_test_transmissions) serial_puts("[net] self-test malformed frames dropped (");
     else serial_puts("[net] self-test FAILED: malformed frames dropped (");
     serial_put_decimal((uint64_t)dropped); serial_puts(" of "); serial_put_decimal((uint64_t)total); serial_puts(")\n");
+}
+
+void network_shutdown(void) {
+    for (int position = 0; position < network_interface_count(); position++) dhcp_interface_release(network_interface_at(position));
+    network_interface_flush_transmit_all();
 }
 
 void net_init(void) {
