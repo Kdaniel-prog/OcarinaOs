@@ -120,7 +120,7 @@ void virtgpu_object_close(drm_file_t *file, gem_object_t *object) {
 void virtgpu_object_free(gem_object_t *object) {
     if (object->host_visible) {
         virtio_gpu_resource_unmap_blob(object->resource_id);
-        if (!range_free(&host_visible_ranges, object->physical_address, object->size))
+        if (!range_free(&host_visible_ranges, object->host_visible_address, object->size))
             serial_puts("[DRM] host-visible range lost: out of memory\n");
     }
     if (object->host_resource_created) virtio_gpu_resource_unref(object->resource_id);
@@ -364,7 +364,7 @@ static int host_visible_map(gem_object_t *object) {
         if (!range_free(&host_visible_ranges, start, object->size)) serial_puts("[DRM] host-visible range lost: out of memory\n");
         return 0;
     }
-    object->physical_address = start;
+    object->host_visible_address = start;
     object->host_visible = 1;
     return 1;
 }
@@ -391,7 +391,6 @@ static int64_t blob_verify(const struct drm_virtgpu_resource_create_blob *create
 /* The blob is created on the host and mapped before it gets a handle, so no other thread can close it half-built. */
 static void blob_host_create(drm_file_t *file, gem_object_t *object, const struct drm_virtgpu_resource_create_blob *create) {
     int host3d = create->blob_mem != VIRTGPU_BLOB_MEM_GUEST;
-    int guest_memory = create->blob_mem != VIRTGPU_BLOB_MEM_HOST3D;
     object->blob_mem = create->blob_mem;
     object->blob_flags = create->blob_flags;
     object->is_3d = host3d;
@@ -401,8 +400,7 @@ static void blob_host_create(drm_file_t *file, gem_object_t *object, const struc
         .blob_flags = create->blob_flags,
         .blob_id = create->blob_id,
         .size = create->size,
-        .guest_physical = object->physical_address,
-        .guest_length = guest_memory ? (uint32_t)object->size : 0,
+        .guest_memory = object->guest_memory,
     };
     object->host_resource_created = virtio_gpu_resource_create_blob(object->resource_id, &blob);
 }

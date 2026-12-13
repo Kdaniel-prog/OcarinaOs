@@ -21,6 +21,9 @@
 #define COLOR_DEPTH               24
 #define DRM_PAGE_SIZE             4096
 #define ISOLATION_PATTERN         0x15014700u
+#define MANY_OBJECTS              10000
+#define SMALL_DUMB_SIDE           32
+#define LARGE_DUMB_SIDE           4096    /* 64 MiB: 32 runs of 2 MiB, mapped page by page */
 #define ENOENT                    2
 #define EACCES                    13
 #define EINVAL                    22
@@ -225,6 +228,49 @@ static int isolation_check(int card) {
     return passed;
 }
 
+static int dumb_create(int card, uint32_t side, struct drm_mode_create_dumb *create) {
+    mem_set(create, 0, sizeof(*create));
+    create->width = create->height = side;
+    create->bpp = BYTES_PER_PIXEL * 8;
+    return drm_ioctl(card, DRM_IOCTL_MODE_CREATE_DUMB, create) == 0;
+}
+
+/* REV-23: handle tables grow with use; closing the file frees every object at once. */
+static int many_objects_check(void) {
+    int card = (int)sys_open("/dev/dri/card0", O_RDWR);
+    if (card < 0) return fail("open card0 (many objects)");
+    struct drm_mode_create_dumb create;
+    uint32_t created = 0;
+    while (created < MANY_OBJECTS && dumb_create(card, SMALL_DUMB_SIDE, &create)) created++;
+    sys_close(card);
+    if (created < MANY_OBJECTS) return fail("10000 buffer objects in one file");
+    log_number("[drm-test] ", created, " buffer objects in one file, released on close\n");
+    return 1;
+}
+
+/* A buffer larger than one 2 MiB run: first, middle and last pages written through one mapping and read back. */
+static int large_buffer_check(int card) {
+    struct drm_mode_create_dumb create;
+    if (!dumb_create(card, LARGE_DUMB_SIDE, &create)) return fail("MODE_CREATE_DUMB (64 MiB)");
+    struct drm_mode_map_dumb map = { create.handle, 0, 0 };
+    uint32_t *pixels = drm_ioctl(card, DRM_IOCTL_MODE_MAP_DUMB, &map) ? (uint32_t *)-1
+        : (uint32_t *)sys_mmap(0, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (int64_t)map.offset);
+    int passed = (int64_t)pixels >= 0;
+    uint64_t last = create.size / BYTES_PER_PIXEL - 1;
+    if (passed) {
+        pixels[0] = ISOLATION_PATTERN;
+        pixels[last / 2] = ISOLATION_PATTERN + 1;
+        pixels[last] = ISOLATION_PATTERN + 2;
+        passed = pixels[0] == ISOLATION_PATTERN && pixels[last / 2] == ISOLATION_PATTERN + 1 && pixels[last] == ISOLATION_PATTERN + 2;
+        sys_munmap(pixels, create.size);
+    }
+    struct drm_mode_destroy_dumb destroy = { create.handle };
+    drm_ioctl(card, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+    if (!passed) return fail("64 MiB buffer mapped across its runs");
+    serial_log("[drm-test] 64 MiB buffer in scatter-gather runs mapped and written\n");
+    return 1;
+}
+
 static int parameter_get(int render, uint64_t parameter, int *value) {
     struct drm_virtgpu_getparam request = { parameter, (uint64_t)value };
     return drm_ioctl(render, DRM_IOCTL_VIRTGPU_GETPARAM, &request) == 0;
@@ -303,7 +349,8 @@ void drm_test_main(void) {
         serial_log("[drm-test] no /dev/dri/card0, skipped\n");
         return;
     }
-    int passed = version_check(card) && modeset_test(card) && isolation_check(card);
+    int passed = version_check(card) && modeset_test(card) && isolation_check(card) && large_buffer_check(card) &&
+                 many_objects_check();
     sys_close(card);
     if (passed && render_test()) serial_log("[drm-test] all checks passed\n");
 }

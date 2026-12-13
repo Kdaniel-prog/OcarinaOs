@@ -41,15 +41,13 @@ int drm_user_range_valid(uint64_t address, uint64_t length) {
     return address && address + length >= address && address + length <= USER_SPACE_END;
 }
 
+/* rep movsb / rep stosb: fast strings (ERMS) without SSE, which kernel code may not use. */
 void drm_copy(void *destination, const void *source, uint64_t length) {
-    uint8_t *to = (uint8_t *)destination;
-    const uint8_t *from = (const uint8_t *)source;
-    for (uint64_t index = 0; index < length; index++) to[index] = from[index];
+    __asm__ volatile("rep movsb" : "+D"(destination), "+S"(source), "+c"(length) : : "memory");
 }
 
 void drm_zero(void *destination, uint64_t length) {
-    uint8_t *bytes = (uint8_t *)destination;
-    for (uint64_t index = 0; index < length; index++) bytes[index] = 0;
+    __asm__ volatile("rep stosb" : "+D"(destination), "+c"(length) : "a"(0) : "memory");
 }
 
 /* CLOCK_MONOTONIC, the clock DRM_CAP_TIMESTAMP_MONOTONIC promises for event timestamps. */

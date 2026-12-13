@@ -5,6 +5,7 @@
 #include "lib/id_table.h"
 #include "lib/sleep_lock.h"
 #include "drm_uapi.h"
+#include "display/virtio_gpu.h"
 
 /* Linux errno values */
 #define ENOENT      2
@@ -48,7 +49,8 @@ typedef struct gem_object {
     uint32_t reference_count;        /* handles, framebuffers, dma-buf files and mappings, running ioctls */
     drm_file_t *owner;               /* creator, charged for the object until it is freed */
     gem_handle_link_t *handles;      /* every file handle that names the object */
-    uint64_t physical_address;       /* guest pages, or the blob's place in the host-visible region; 0: not mappable */
+    virtio_gpu_memory_runs_t guest_memory;   /* guest pages in contiguous runs (scatter-gather); empty for host blobs */
+    uint64_t host_visible_address;   /* where a mapped host blob sits in the host-visible region */
     uint64_t size;
     uint64_t last_fence_id;
     uint32_t pitch;                  /* 0: layout owned by the host (3D resource) */

@@ -18,6 +18,11 @@ static int64_t device_map(address_space_t *space, region_request_t *request) {
     return address_space_map(space, request);
 }
 
+/* Like Linux drm_gem_mmap_obj and dma_buf_mmap_internal: the mapping must fit inside the buffer. */
+static int buffer_range_valid(const vnode_t *vn, uint64_t offset, uint64_t length) {
+    return offset < vn->size && page_up(length) <= vn->size - offset;
+}
+
 /* The node picks an object by offset (DRM GEM) and holds it until the new region has its own reference. */
 static int64_t redirected_map(address_space_t *space, region_request_t *request, open_file_t *file, uint64_t offset) {
     int error = -EINVAL;
@@ -25,7 +30,10 @@ static int64_t redirected_map(address_space_t *space, region_request_t *request,
     if (!vn) return error;
     request->vnode       = vn;
     request->file_offset = offset;
-    int64_t result = vn->ops && vn->ops->mmap_phys ? device_map(space, request) : -ENODEV;
+    request->kind        = REGION_FILE_SHARED;
+    int64_t result = -ENODEV;
+    if (!buffer_range_valid(vn, offset, request->length)) result = -EINVAL;
+    else if (vn->ops && vn->ops->page) result = address_space_map(space, request);
     vfs_close(vn);
     return result;
 }
@@ -65,7 +73,11 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
     if ((file->status_flags & O_ACCMODE) == O_WRONLY) return -EACCES;
     if (map_type != MAP_PRIVATE && (protection & PROT_WRITE) && (file->status_flags & O_ACCMODE) != O_RDWR)
         return -EACCES;
+    /* GEM objects and dma-bufs have no private copy: Linux drm_gem_shmem_mmap refuses copy-on-write mappings. */
+    int device_memory = vn->ops && (vn->ops->mmap_redirect || (vn->ops->page && !vn->ops->read));
+    if (device_memory && map_type == MAP_PRIVATE) return -EINVAL;
     if (vn->ops && vn->ops->mmap_redirect) return redirected_map(space, &request, file, offset);
+    if (device_memory && !buffer_range_valid(vn, offset, length)) return -EINVAL;
     request.vnode       = vn;
     request.file_offset = offset;
     if (vn->ops && vn->ops->mmap_phys) return device_map(space, &request);

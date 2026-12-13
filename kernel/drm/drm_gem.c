@@ -5,10 +5,12 @@
 #include "mm/vmm.h"
 #include "mm/heap.h"
 
+#define DRM_RUN_PAGES_MAX  512    /* 2 MiB runs: few virtio memory entries, no large contiguous allocation */
+
 /* Every object by id, for mmap offsets; an object leaves it in the same step its last reference goes. */
 static id_table_t objects = ID_TABLE_INITIALIZER(1);
 
-static uint64_t dma_buf_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t *size);
+static uint64_t dma_buf_page(vnode_t *vnode, uint64_t page_index);
 
 /* Every open file and mapping of the dma-buf node holds a GEM reference (vfs_retain calls open). */
 static int dma_buf_open(vnode_t *vnode, int flags) {
@@ -20,21 +22,76 @@ static int dma_buf_open(vnode_t *vnode, int flags) {
 static void dma_buf_close(vnode_t *vnode) { gem_object_release((gem_object_t *)vnode->private); }
 
 static vnode_ops_t dma_buf_operations = {
-    .open = dma_buf_open, .close = dma_buf_close, .mmap_phys = dma_buf_mmap_physical,
+    .open = dma_buf_open, .close = dma_buf_close, .page = dma_buf_page,
 };
 
-static uint64_t dma_buf_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t *size) {
+/* Binary search over the runs, which are sorted by first_page. */
+static const virtio_gpu_memory_run_t *memory_run_find(const virtio_gpu_memory_runs_t *memory, uint64_t page_index) {
+    uint32_t low = 0, high = memory->run_count;
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2;
+        const virtio_gpu_memory_run_t *run = &memory->runs[middle];
+        if (page_index < run->first_page) high = middle;
+        else if (page_index >= run->first_page + run->page_count) low = middle + 1;
+        else return run;
+    }
+    return NULL;
+}
+
+/* Physical page behind page_index for shared mappings; the mapping holds the object, so the page stays valid. */
+static uint64_t dma_buf_page(vnode_t *vnode, uint64_t page_index) {
     gem_object_t *object = (gem_object_t *)vnode->private;
-    if (offset >= object->size || !object->physical_address) return 0;
-    *size = object->size - offset;
-    return object->physical_address + offset;
+    if (page_index >= object->size / DRM_PAGE_SIZE) return 0;
+    if (object->host_visible) return object->host_visible_address + page_index * DRM_PAGE_SIZE;
+    const virtio_gpu_memory_run_t *run = memory_run_find(&object->guest_memory, page_index);
+    return run ? run->physical_address + (page_index - run->first_page) * DRM_PAGE_SIZE : 0;
 }
 
 /* ── Objects ────────────────────────────────────────────────────────────── */
 
 static uint64_t file_memory_limit(void) { return pmm_total_pages() * DRM_PAGE_SIZE / 2; }
 
-static int has_guest_memory(const gem_object_t *object) { return object->physical_address && !object->host_visible; }
+static int has_guest_memory(const gem_object_t *object) { return object->guest_memory.run_count != 0; }
+
+static void guest_memory_free(virtio_gpu_memory_runs_t *memory) {
+    for (uint32_t index = 0; index < memory->run_count; index++)
+        pmm_free_contiguous((void *)memory->runs[index].physical_address, memory->runs[index].page_count);
+    kfree(memory->runs);
+    memory->runs = NULL;
+    memory->run_count = 0;
+}
+
+static int runs_grow(virtio_gpu_memory_runs_t *memory, uint32_t *capacity) {
+    virtio_gpu_memory_run_t *runs = kmalloc((uint64_t)*capacity * 2 * sizeof(virtio_gpu_memory_run_t));
+    if (!runs) return 0;
+    drm_copy(runs, memory->runs, memory->run_count * sizeof(virtio_gpu_memory_run_t));
+    kfree(memory->runs);
+    memory->runs = runs;
+    *capacity *= 2;
+    return 1;
+}
+
+/* Zeroed pages in runs of up to 2 MiB; when memory is fragmented the runs get smaller instead of failing (sg_table). */
+static int guest_memory_allocate(virtio_gpu_memory_runs_t *memory, uint64_t page_count) {
+    uint64_t run_limit = page_count < DRM_RUN_PAGES_MAX ? page_count : DRM_RUN_PAGES_MAX;
+    uint32_t capacity = (uint32_t)((page_count + run_limit - 1) / run_limit);
+    memory->run_count = 0;
+    if (!(memory->runs = kmalloc((uint64_t)capacity * sizeof(virtio_gpu_memory_run_t)))) return 0;
+    for (uint64_t first_page = 0; first_page < page_count;) {
+        uint64_t pages = page_count - first_page < run_limit ? page_count - first_page : run_limit;
+        void *physical = pmm_alloc_contiguous(pages);
+        if (!physical && run_limit > 1) { run_limit /= 2; continue; }
+        if (!physical || (memory->run_count == capacity && !runs_grow(memory, &capacity))) {
+            if (physical) pmm_free_contiguous(physical, pages);
+            guest_memory_free(memory);
+            return 0;
+        }
+        drm_zero(phys_to_virt((uint64_t)physical), pages * DRM_PAGE_SIZE);
+        memory->runs[memory->run_count++] = (virtio_gpu_memory_run_t){ (uint64_t)physical, pages, first_page };
+        first_page += pages;
+    }
+    return 1;
+}
 
 static void owner_uncharge(gem_object_t *object) {
     drm_file_t *owner = object->owner;
@@ -64,16 +121,12 @@ int64_t gem_object_create(drm_file_t *owner, uint64_t size, int with_guest_memor
     uint64_t guest_bytes = with_guest_memory ? page_count * DRM_PAGE_SIZE : 0;
     if (owner->object_count >= DRM_FILE_OBJECT_MAX) return -ENOSPC;
     if (owner->memory_bytes + guest_bytes > file_memory_limit()) return -ENOMEM;
-    void *pages = NULL;
-    if (with_guest_memory && !(pages = pmm_alloc_contiguous(page_count))) return -ENOMEM;
     gem_object_t *object = object_allocate(page_count * DRM_PAGE_SIZE);
-    if (!object) {
-        if (pages) pmm_free_contiguous(pages, page_count);
+    if (!object) return -ENOMEM;
+    if (with_guest_memory && !guest_memory_allocate(&object->guest_memory, page_count)) {
+        id_table_remove(&objects, object->id);
+        kfree(object);
         return -ENOMEM;
-    }
-    if (pages) {
-        drm_zero(phys_to_virt((uint64_t)pages), guest_bytes);
-        object->physical_address = (uint64_t)pages;
     }
     object->owner = owner;
     owner->object_count++;
@@ -91,9 +144,8 @@ void gem_object_release(gem_object_t *object) {
     if (--object->reference_count) return;
     id_table_remove(&objects, object->id);
     virtgpu_object_free(object);
-    if (has_guest_memory(object))
-        pmm_free_contiguous((void *)object->physical_address, object->size / DRM_PAGE_SIZE);
     owner_uncharge(object);
+    guest_memory_free(&object->guest_memory);
     kfree(object);
 }
 
@@ -104,7 +156,7 @@ int64_t gem_object_publish(drm_file_t *file, gem_object_t *object, uint32_t *han
     int64_t result = -EIO;
     /* Blobs receive their guest pages in RESOURCE_CREATE_BLOB itself. */
     if (object->host_resource_created && (object->blob_mem ||
-        virtio_gpu_resource_attach_backing(object->resource_id, object->physical_address, (uint32_t)object->size)))
+        virtio_gpu_resource_attach_backing(object->resource_id, &object->guest_memory)))
         result = drm_handle_create(file, object, handle);
     gem_object_release(object);
     return result;
