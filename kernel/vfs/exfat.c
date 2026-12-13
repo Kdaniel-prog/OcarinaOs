@@ -4,6 +4,7 @@
 #include "lib/memory.h"
 #include "lib/sleep_lock.h"
 #include "lib/unicode.h"
+#include "node_hash.h"
 #include "page_cache.h"
 #include "linux/task.h"
 #include "mm/heap.h"
@@ -134,7 +135,6 @@
 /* Names */
 #define FIRST_PRINTABLE_CHARACTER      0x20
 
-#define VNODE_CACHE_BUCKETS            64
 #define INODE_CLUSTER_SHIFT            32
 #define FIRST_ENTRY_INODE              2
 #define ROOT_INODE                     1
@@ -178,7 +178,7 @@ typedef struct exfat_filesystem {
     metadata_slot_t     slots[SLOT_TOTAL];
     uint8_t            *data_sector;             /* partial-sector file and directory I/O */
     uint8_t            *directory_sector;        /* directory iterator */
-    struct exfat_node  *cache[VNODE_CACHE_BUCKETS];
+    node_hash_t         nodes;                   /* exfat_node_t by location inode number */
 } exfat_filesystem_t;
 
 typedef struct exfat_node {
@@ -193,7 +193,7 @@ typedef struct exfat_node {
     uint64_t            entry_offset;            /* byte offset of the File entry in the parent */
     uint32_t            entry_count;
     int                 unlinked;                /* entry set deleted; clusters stay until the last reference goes */
-    struct exfat_node  *cache_next;
+    node_hash_link_t    hash_link;
 } exfat_node_t;
 
 typedef struct entry_set {
@@ -835,20 +835,13 @@ static void stream_store(uint8_t *stream, const exfat_node_t *node) {
 
 /* ── Vnodes ──────────────────────────────────────────────────────────── */
 
-static uint32_t cache_bucket(const exfat_node_t *parent, uint64_t entry_offset) {
-    return (uint32_t)(((uintptr_t)parent / sizeof(void *)) ^ (entry_offset / ENTRY_SIZE)) % VNODE_CACHE_BUCKETS;
-}
-
+/* Nodes are hashed by location inode number, which is unique among the live entry sets of the volume. */
 static void node_cache_insert(exfat_node_t *node) {
-    uint32_t bucket = cache_bucket(node->parent, node->entry_offset);
-    node->cache_next = node->filesystem->cache[bucket];
-    node->filesystem->cache[bucket] = node;
+    node_hash_insert(&node->filesystem->nodes, &node->hash_link, node->vnode.inode_number);
 }
 
 static void node_cache_remove(exfat_node_t *node) {
-    exfat_node_t **link = &node->filesystem->cache[cache_bucket(node->parent, node->entry_offset)];
-    while (*link && *link != node) link = &(*link)->cache_next;
-    if (*link) *link = node->cache_next;
+    node_hash_remove(&node->filesystem->nodes, &node->hash_link);
 }
 
 static uint64_t node_inode_number(const exfat_node_t *directory, uint64_t entry_offset) {
@@ -871,8 +864,8 @@ static void node_place(exfat_node_t *node, exfat_node_t *directory, const entry_
 /* Returns the cached or new node for a set; *error is VFS_ERROR_IO when the stream extension is inconsistent. */
 static exfat_node_t *node_for_set(exfat_node_t *directory, const entry_set_t *set, int *error) {
     exfat_filesystem_t *filesystem = directory->filesystem;
-    for (exfat_node_t *node = filesystem->cache[cache_bucket(directory, set->offset)]; node; node = node->cache_next)
-        if (node->parent == directory && node->entry_offset == set->offset) return node;
+    node_hash_link_t *cached = node_hash_find(&filesystem->nodes, node_inode_number(directory, set->offset));
+    if (cached) return (exfat_node_t *)((uint8_t *)cached - offsetof(exfat_node_t, hash_link));
     const uint8_t *file_entry = set->raw, *stream = set->raw + ENTRY_SIZE;
     uint16_t attributes = little_endian_read16(file_entry, FILE_ATTRIBUTES);
     uint64_t data_length = little_endian_read64(stream, STREAM_DATA_LENGTH), valid_data_length = little_endian_read64(stream, STREAM_VALID_DATA_LENGTH);
@@ -1359,6 +1352,7 @@ static void filesystem_destroy(exfat_filesystem_t *filesystem) {
     for (int slot = 0; slot < SLOT_TOTAL; slot++) kfree(filesystem->slots[slot].data);
     kfree(filesystem->data_sector);
     kfree(filesystem->directory_sector);
+    node_hash_destroy(&filesystem->nodes);
     kfree(filesystem);
 }
 
@@ -1526,7 +1520,7 @@ vnode_t *exfat_mount(block_device_t *device) {
     root->first_cluster = root_cluster;
     uint8_t bitmap_entry[ENTRY_SIZE], upcase_entry[ENTRY_SIZE];
     int valid = geometry && filesystem->slots[SLOT_FAT].data && filesystem->slots[SLOT_BITMAP].data && filesystem->data_sector &&
-                filesystem->directory_sector && root_measure(root) == 0 &&
+                filesystem->directory_sector && node_hash_initialize(&filesystem->nodes) == 0 && root_measure(root) == 0 &&
                 root_find_metadata(root, active_fat, bitmap_entry, upcase_entry) == 0 &&
                 bitmap_load(filesystem, bitmap_entry) == 0 && upcase_load(filesystem, upcase_entry) == 0;
     if (!valid) {

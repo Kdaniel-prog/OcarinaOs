@@ -6,6 +6,7 @@
 #include "lib/sleep_lock.h"
 #include "linux/task.h"
 #include "mm/heap.h"
+#include "node_hash.h"
 #include "page_cache.h"
 #include "platform/serial.h"
 #include <stddef.h>
@@ -27,7 +28,6 @@
 #define DEFAULT_EXTRA_INODE_SIZE     32
 #define LINK_COUNT_MAXIMUM           65000
 #define DIRECTORY_DEPTH_LIMIT        4096
-#define VNODE_CACHE_BUCKETS          64
 #define TRANSACTION_MAXIMUM_BLOCKS   256
 #define DATA_RUN_MAXIMUM_BLOCKS      64
 #define WRITE_PIECE_BYTES            (128 * 1024)
@@ -290,7 +290,7 @@ typedef struct ext2_filesystem {
     int                 journal_in_use;         /* the on-disk journal superblock points at logged transactions */
     uint32_t            journal_checksum_seed;
     uint32_t            journal_tag_size;
-    struct ext2_node   *cache[VNODE_CACHE_BUCKETS];
+    node_hash_t         nodes;      /* ext2_node_t by inode number, only referenced or in-operation nodes */
 } ext2_filesystem_t;
 
 typedef struct ext2_node {
@@ -304,7 +304,7 @@ typedef struct ext2_node {
     uint64_t           block_total;             /* i_blocks */
     uint64_t           extended_attribute_block;
     uint8_t            block_map[INODE_BLOCK_BYTES];   /* i_block: block pointers, extent tree root or symlink text */
-    struct ext2_node  *cache_next;
+    node_hash_link_t   hash_link;
 } ext2_node_t;
 
 typedef struct directory_position {
@@ -681,17 +681,16 @@ static ext2_node_t *node_from_inode(ext2_filesystem_t *filesystem, uint32_t inod
     return node;
 }
 
+static ext2_node_t *node_from_link(node_hash_link_t *link) {
+    return link ? (ext2_node_t *)((uint8_t *)link - offsetof(ext2_node_t, hash_link)) : NULL;
+}
+
 static void node_cache_insert(ext2_node_t *node) {
-    ext2_filesystem_t *filesystem = node->filesystem;
-    uint32_t bucket = (uint32_t)(node->vnode.inode_number % VNODE_CACHE_BUCKETS);
-    node->cache_next = filesystem->cache[bucket];
-    filesystem->cache[bucket] = node;
+    node_hash_insert(&node->filesystem->nodes, &node->hash_link, node->vnode.inode_number);
 }
 
 static ext2_node_t *node_cached(const ext2_filesystem_t *filesystem, uint32_t inode_number) {
-    for (ext2_node_t *node = filesystem->cache[inode_number % VNODE_CACHE_BUCKETS]; node; node = node->cache_next)
-        if (node->vnode.inode_number == inode_number) return node;
-    return NULL;
+    return node_from_link(node_hash_find(&filesystem->nodes, inode_number));
 }
 
 static int node_get(ext2_filesystem_t *filesystem, uint32_t inode_number, struct mount *mount, ext2_node_t **out) {
@@ -730,9 +729,7 @@ static ext2_node_t *node_cache_fresh(ext2_filesystem_t *filesystem, uint32_t ino
 }
 
 static void node_forget(ext2_node_t *node) {
-    ext2_node_t **link = &node->filesystem->cache[node->vnode.inode_number % VNODE_CACHE_BUCKETS];
-    while (*link && *link != node) link = &(*link)->cache_next;
-    if (*link) *link = node->cache_next;
+    node_hash_remove(&node->filesystem->nodes, &node->hash_link);
     kfree(node);
 }
 
@@ -1950,12 +1947,12 @@ static int orphan_remove(ext2_node_t *node) {
         superblock_checksum_update(filesystem, superblock);
         return 0;
     }
-    for (uint32_t bucket = 0; bucket < VNODE_CACHE_BUCKETS; bucket++)
-        for (ext2_node_t *other = filesystem->cache[bucket]; other; other = other->cache_next)
-            if (other->orphan && other->deletion_time == node->vnode.inode_number) {
-                other->deletion_time = node->deletion_time;
-                return inode_store(other);
-            }
+    uint32_t head = little_endian_read32(superblock, SUPERBLOCK_LAST_ORPHAN);
+    for (ext2_node_t *other; head && (other = node_cached(filesystem, head)) && other->orphan; head = other->deletion_time)
+        if (other->deletion_time == node->vnode.inode_number) {
+            other->deletion_time = node->deletion_time;
+            return inode_store(other);
+        }
     return 0;
 }
 
@@ -2593,13 +2590,17 @@ static void orphans_mark(ext2_filesystem_t *filesystem) {
 
 /* After a failed operation its transaction is dropped and every node it touched is read back from disk. */
 static void nodes_reload_touched(ext2_filesystem_t *filesystem) {
-    for (uint32_t bucket = 0; bucket < VNODE_CACHE_BUCKETS; bucket++)
-        for (ext2_node_t *node = filesystem->cache[bucket]; node; node = node->cache_next)
+    node_hash_t *nodes = &filesystem->nodes;
+    for (uint32_t bucket = 0; bucket < nodes->bucket_count; bucket++)
+        for (node_hash_link_t *link = nodes->buckets[bucket]; link; link = link->next) {
+            ext2_node_t *node = node_from_link(link);
             if (node->touched_operation == filesystem->operation_sequence && node != filesystem->journal) node_reload(node);
+        }
     orphans_mark(filesystem);
-    for (uint32_t bucket = 0; bucket < VNODE_CACHE_BUCKETS; bucket++)
-        for (ext2_node_t *node = filesystem->cache[bucket], *following; node; node = following) {
-            following = node->cache_next;
+    for (uint32_t bucket = 0; bucket < nodes->bucket_count; bucket++)
+        for (node_hash_link_t *link = nodes->buckets[bucket], *following; link; link = following) {
+            following = link->next;
+            ext2_node_t *node = node_from_link(link);
             if (node->touched_operation == filesystem->operation_sequence && !node->vnode.link_count &&
                 !vnode_in_use(&node->vnode) && !node->orphan) node_forget(node);
         }
@@ -2818,11 +2819,13 @@ static uint64_t superblock_backup_find(block_device_t *device, uint8_t *superblo
 }
 
 static void filesystem_destroy(ext2_filesystem_t *filesystem) {
-    for (uint32_t bucket = 0; bucket < VNODE_CACHE_BUCKETS; bucket++)
-        for (ext2_node_t *node = filesystem->cache[bucket], *following; node; node = following) {
-            following = node->cache_next;
-            kfree(node);
+    node_hash_t *nodes = &filesystem->nodes;
+    for (uint32_t bucket = 0; bucket < nodes->bucket_count; bucket++)
+        for (node_hash_link_t *link = nodes->buckets[bucket], *following; link; link = following) {
+            following = link->next;
+            kfree(node_from_link(link));
         }
+    node_hash_destroy(nodes);
     transaction_discard(filesystem);
     kfree(filesystem->journal_superblock);
     kfree(filesystem->scratch);
@@ -2934,7 +2937,8 @@ vnode_t *ext2_mount(block_device_t *device) {
     if (read_only && read_only[0]) log_device(device, read_only);
     ext2_node_t *root = NULL;
     filesystem->scratch = kmalloc(filesystem->block_size);
-    int result = filesystem->scratch ? node_get(filesystem, ROOT_INODE, NULL, &root) : VFS_ERROR_NO_MEMORY;
+    int result = filesystem->scratch && node_hash_initialize(&filesystem->nodes) == 0
+               ? node_get(filesystem, ROOT_INODE, NULL, &root) : VFS_ERROR_NO_MEMORY;
     if (result == 0 && root->vnode.type != VFS_TYPE_DIR) result = filesystem_corrupt(filesystem, "root is not a directory");
     if (result == 0 && !filesystem->read_only && filesystem_start_writing(filesystem, superblock) < 0) {
         transaction_abort(filesystem);

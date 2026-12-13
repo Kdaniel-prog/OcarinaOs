@@ -5,6 +5,7 @@
 #include "lib/unicode.h"
 #include "platform/serial.h"
 #include "mm/heap.h"
+#include "node_hash.h"
 #include "page_cache.h"
 #include <stddef.h>
 
@@ -136,7 +137,6 @@
 #define NAME_UNITS_MAXIMUM             255
 
 #define UPCASE_ENTRIES                 65536
-#define VNODE_CACHE_BUCKETS            64
 #define DIRECTORY_PERMISSIONS          0555
 #define FILE_PERMISSIONS               0444
 
@@ -170,15 +170,8 @@ typedef struct ntfs_filesystem {
     ntfs_stream_t      mft;
     uint16_t          *upcase;             /* $UpCase table, NULL = ASCII case folding */
     sleep_lock_t       lock;
-    struct ntfs_node  *cache[VNODE_CACHE_BUCKETS];
+    node_hash_t        nodes;              /* ntfs_node_t by MFT record number */
 } ntfs_filesystem_t;
-
-typedef struct ntfs_node {
-    vnode_t            vnode;
-    ntfs_filesystem_t *filesystem;
-    int                unsupported;        /* compressed or encrypted: reads fail with EIO */
-    struct ntfs_node  *cache_next;
-} ntfs_node_t;
 
 typedef struct ntfs_directory {
     uint8_t      *root_value;
@@ -186,7 +179,22 @@ typedef struct ntfs_directory {
     uint32_t      block_size;
     uint32_t      vcn_shift;
     ntfs_stream_t allocation;
+    uint8_t      *bitmap;                  /* $BITMAP of $I30: which index blocks are in use */
+    uint64_t      bitmap_length;
+    uint8_t      *block;                   /* the last index block read, valid when block_vcn matches */
+    uint64_t      block_vcn;
 } ntfs_directory_t;
+
+/* The volume is read-only, so a node keeps its parsed runlist or index root until its last reference goes. */
+typedef struct ntfs_node {
+    vnode_t            vnode;
+    ntfs_filesystem_t *filesystem;
+    int                unsupported;        /* compressed or encrypted: reads fail with EIO */
+    int                directory_loaded;   /* directory holds the parsed index attributes */
+    ntfs_stream_t      data;               /* files: $DATA (found = 0 when the file has none) */
+    ntfs_directory_t   directory;          /* directories: $INDEX_ROOT, $INDEX_ALLOCATION and $BITMAP */
+    node_hash_link_t   hash_link;
+} ntfs_node_t;
 
 static const uint16_t index_name[] = { '$', 'I', '3', '0' };
 #define INDEX_NAME_LENGTH (sizeof(index_name) / sizeof(index_name[0]))
@@ -515,6 +523,24 @@ static int name_to_utf8(const uint8_t *raw_units, uint32_t count, char *text) {
 static void directory_close(ntfs_directory_t *directory) {
     kfree(directory->root_value);
     stream_free(&directory->allocation);
+    kfree(directory->bitmap);
+    kfree(directory->block);
+    *directory = (ntfs_directory_t){0};
+}
+
+/* A missing or unreadable $BITMAP leaves the index blocks unlisted (readdir shows the root entries only). */
+static void directory_bitmap_load(ntfs_filesystem_t *filesystem, uint64_t record_number, ntfs_directory_t *directory) {
+    ntfs_stream_t bitmap_stream;
+    if (stream_load(filesystem, record_number, TYPE_BITMAP, index_name, INDEX_NAME_LENGTH, &bitmap_stream) < 0) return;
+    uint8_t *bitmap = bitmap_stream.data_size && bitmap_stream.data_size <= INDEX_BITMAP_MAXIMUM_BYTES
+                    ? kmalloc(bitmap_stream.data_size) : NULL;
+    if (bitmap && stream_read_bytes(filesystem, &bitmap_stream, 0, bitmap_stream.data_size, bitmap) == 0) {
+        directory->bitmap = bitmap;
+        directory->bitmap_length = bitmap_stream.data_size;
+    } else {
+        kfree(bitmap);
+    }
+    stream_free(&bitmap_stream);
 }
 
 static int directory_open(ntfs_filesystem_t *filesystem, uint64_t record_number, ntfs_directory_t *directory) {
@@ -541,18 +567,24 @@ static int directory_open(ntfs_filesystem_t *filesystem, uint64_t record_number,
     directory->vcn_shift = directory->block_size >= filesystem->cluster_size ? filesystem->cluster_shift : INDEX_VCN_SHIFT_SMALL_BLOCKS;
     result = stream_load(filesystem, record_number, TYPE_INDEX_ALLOCATION, index_name, INDEX_NAME_LENGTH, &directory->allocation);
     if (result < 0 && result != VFS_ERROR_NOT_FOUND) { directory_close(directory); return result; }
+    if (directory->allocation.found) directory_bitmap_load(filesystem, record_number, directory);
     return 0;
 }
 
-/* Reads the index block at vcn of $INDEX_ALLOCATION into block and checks its fixups and VCN. */
-static int directory_read_block(ntfs_filesystem_t *filesystem, const ntfs_directory_t *directory, uint64_t vcn, uint8_t *block) {
-    if (!directory->allocation.found || vcn > (directory->allocation.data_size >> directory->vcn_shift)) return VFS_ERROR_IO;
+/* Returns the index block at vcn of $INDEX_ALLOCATION with its fixups applied; the last block read stays cached. */
+static const uint8_t *directory_block(ntfs_filesystem_t *filesystem, ntfs_directory_t *directory, uint64_t vcn) {
+    if (directory->block && directory->block_vcn == vcn) return directory->block;
+    if (!directory->allocation.found || vcn > (directory->allocation.data_size >> directory->vcn_shift)) return NULL;
     uint64_t offset = vcn << directory->vcn_shift;
-    if (offset + directory->block_size > directory->allocation.data_size) return VFS_ERROR_IO;
-    if (stream_read_bytes(filesystem, &directory->allocation, offset, directory->block_size, block) < 0 ||
-        fixup_apply(block, directory->block_size, INDEX_BLOCK_MAGIC) < 0 || little_endian_read64(block, INDEX_BLOCK_VCN) != vcn)
-        return VFS_ERROR_IO;
-    return 0;
+    if (offset + directory->block_size > directory->allocation.data_size) return NULL;
+    if (!directory->block && !(directory->block = kmalloc(directory->block_size))) return NULL;
+    directory->block_vcn = UINT64_MAX;
+    if (stream_read_bytes(filesystem, &directory->allocation, offset, directory->block_size, directory->block) < 0 ||
+        fixup_apply(directory->block, directory->block_size, INDEX_BLOCK_MAGIC) < 0 ||
+        little_endian_read64(directory->block, INDEX_BLOCK_VCN) != vcn)
+        return NULL;
+    directory->block_vcn = vcn;
+    return directory->block;
 }
 
 /* Validates the index header at header (available bytes follow it); returns the entries' start and end offsets. */
@@ -586,9 +618,8 @@ static uint64_t index_entry_subnode(const uint8_t *entry) {
 }
 
 /* Descends the B+ tree for name; returns the MFT record number or a negative error. */
-static int64_t directory_find(ntfs_filesystem_t *filesystem, const ntfs_directory_t *directory, const uint16_t *name,
+static int64_t directory_find(ntfs_filesystem_t *filesystem, ntfs_directory_t *directory, const uint16_t *name,
                               uint32_t name_length) {
-    uint8_t *block = NULL;
     const uint8_t *header = directory->root_value + INDEX_ROOT_HEADER;
     uint32_t available = directory->root_length - INDEX_ROOT_HEADER;
     int64_t result = VFS_ERROR_NOT_FOUND;
@@ -603,7 +634,7 @@ static int64_t directory_find(ntfs_filesystem_t *filesystem, const ntfs_director
             if (!(flags & INDEX_ENTRY_FLAG_LAST)) {
                 const uint8_t *key = entry + INDEX_ENTRY_KEY;
                 order = names_compare(filesystem, name, name_length, key + FILE_NAME_CHARACTERS, key[FILE_NAME_LENGTH]);
-                if (order == 0) { result = (int64_t)(little_endian_read64(entry, INDEX_ENTRY_REFERENCE) & REFERENCE_RECORD_MASK); goto finished; }
+                if (order == 0) return (int64_t)(little_endian_read64(entry, INDEX_ENTRY_REFERENCE) & REFERENCE_RECORD_MASK);
             }
             if (order < 0 || (flags & INDEX_ENTRY_FLAG_LAST)) {
                 if (flags & INDEX_ENTRY_FLAG_SUBNODE) descend = entry;
@@ -612,13 +643,11 @@ static int64_t directory_find(ntfs_filesystem_t *filesystem, const ntfs_director
         }
         if (!length) { result = VFS_ERROR_IO; break; }
         if (!descend) break;
-        if (!block && !(block = kmalloc(directory->block_size))) { result = VFS_ERROR_NO_MEMORY; break; }
-        if (directory_read_block(filesystem, directory, index_entry_subnode(descend), block) < 0) { result = VFS_ERROR_IO; break; }
+        const uint8_t *block = directory_block(filesystem, directory, index_entry_subnode(descend));
+        if (!block) { result = VFS_ERROR_IO; break; }
         header = block + INDEX_BLOCK_HEADER;
         available = directory->block_size - INDEX_BLOCK_HEADER;
     }
-finished:
-    kfree(block);
     return result;
 }
 
@@ -627,49 +656,56 @@ finished:
 static int64_t nt_time_to_unix(uint64_t nt_time) {
     return (int64_t)(nt_time / NT_TICKS_PER_SECOND) - NT_TO_UNIX_EPOCH_SECONDS;
 }
+/* Standard information of a base record: modification time and whether the file is compressed or encrypted. */
+static void record_standard_information(const uint8_t *record, int64_t *modification_time, int *unsupported) {
+    const uint8_t *standard = record_find_attribute(record, TYPE_STANDARD_INFORMATION, NULL, 0);
+    if (!standard || standard[ATTRIBUTE_NON_RESIDENT] ||
+        little_endian_read32(standard, ATTRIBUTE_VALUE_LENGTH) < STANDARD_MINIMUM_LENGTH) return;
+    const uint8_t *value = standard + little_endian_read16(standard, ATTRIBUTE_VALUE_OFFSET);
+    *modification_time = nt_time_to_unix(little_endian_read64(value, STANDARD_MODIFICATION_TIME));
+    *unsupported = (little_endian_read32(value, STANDARD_FILE_ATTRIBUTES) & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED)) != 0;
+}
 
-/* Builds the vnode of a base MFT record; name (UTF-8) is only used for the unsupported-file message. */
+static ntfs_node_t *node_from_link(node_hash_link_t *link) {
+    return (ntfs_node_t *)((uint8_t *)link - offsetof(ntfs_node_t, hash_link));
+}
+
+static void node_free(ntfs_node_t *node) {
+    stream_free(&node->data);
+    directory_close(&node->directory);
+    kfree(node);
+}
+
+/* Builds the vnode of a base MFT record and keeps a file's runlist; name (UTF-8) is only used for the unsupported-file message. */
 static vnode_t *node_get(ntfs_filesystem_t *filesystem, uint64_t record_number, const char *name, struct mount *mount) {
-    uint32_t bucket = (uint32_t)(record_number % VNODE_CACHE_BUCKETS);
-    for (ntfs_node_t *node = filesystem->cache[bucket]; node; node = node->cache_next)
-        if (node->vnode.inode_number == record_number) return &node->vnode;
+    node_hash_link_t *cached = node_hash_find(&filesystem->nodes, record_number);
+    if (cached) return &node_from_link(cached)->vnode;
+    ntfs_node_t *node = kmalloc(sizeof(ntfs_node_t));
     uint8_t *record = kmalloc(filesystem->record_size);
-    if (!record) return NULL;
-    if (record_read(filesystem, record_number, record) < 0 || (little_endian_read64(record, RECORD_BASE_REFERENCE) & REFERENCE_RECORD_MASK)) {
+    if (!node || !record || record_read(filesystem, record_number, record) < 0 ||
+        (little_endian_read64(record, RECORD_BASE_REFERENCE) & REFERENCE_RECORD_MASK)) {
+        kfree(node);
         kfree(record);
         return NULL;
     }
+    *node = (ntfs_node_t){0};
     int is_directory = little_endian_read16(record, RECORD_FLAGS) & RECORD_FLAG_DIRECTORY;
     uint32_t link_count = little_endian_read16(record, RECORD_LINK_COUNT);
     int64_t modification_time = 0;
-    int unsupported = 0;
-    const uint8_t *standard = record_find_attribute(record, TYPE_STANDARD_INFORMATION, NULL, 0);
-    if (standard && !standard[ATTRIBUTE_NON_RESIDENT] && little_endian_read32(standard, ATTRIBUTE_VALUE_LENGTH) >= STANDARD_MINIMUM_LENGTH) {
-        const uint8_t *value = standard + little_endian_read16(standard, ATTRIBUTE_VALUE_OFFSET);
-        modification_time = nt_time_to_unix(little_endian_read64(value, STANDARD_MODIFICATION_TIME));
-        unsupported = (little_endian_read32(value, STANDARD_FILE_ATTRIBUTES) & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED)) != 0;
-    }
+    record_standard_information(record, &modification_time, &node->unsupported);
     kfree(record);
-    uint64_t size = 0;
-    if (!is_directory) {
-        ntfs_stream_t data;
-        int result = stream_load(filesystem, record_number, TYPE_DATA, NULL, 0, &data);
-        if (result < 0 && result != VFS_ERROR_NOT_FOUND) return NULL;
-        if (result == 0) {
-            size = data.data_size;
-            if (data.flags & (ATTRIBUTE_FLAG_COMPRESSED | ATTRIBUTE_FLAG_ENCRYPTED)) unsupported = 1;
-            stream_free(&data);
-        }
+    if (is_directory) {
+        node->unsupported = 0;   /* a compressed directory only sets the default for new files */
     } else {
-        unsupported = 0;   /* a compressed directory only sets the default for new files */
+        int result = stream_load(filesystem, record_number, TYPE_DATA, NULL, 0, &node->data);
+        if (result < 0 && result != VFS_ERROR_NOT_FOUND) { kfree(node); return NULL; }
+        if (node->data.flags & (ATTRIBUTE_FLAG_COMPRESSED | ATTRIBUTE_FLAG_ENCRYPTED)) node->unsupported = 1;
     }
-    ntfs_node_t *node = kmalloc(sizeof(ntfs_node_t));
-    if (!node) return NULL;
     node->vnode = (vnode_t){
         .type              = is_directory ? VFS_TYPE_DIR : VFS_TYPE_REG,
         .permissions       = is_directory ? DIRECTORY_PERMISSIONS : FILE_PERMISSIONS,
         .link_count        = link_count,
-        .size              = size,
+        .size              = node->data.data_size,
         .inode_number      = record_number,
         .modification_time = modification_time,
         .flags             = is_directory ? VNODE_FLAG_CASE_INSENSITIVE : 0,
@@ -677,11 +713,9 @@ static vnode_t *node_get(ntfs_filesystem_t *filesystem, uint64_t record_number, 
         .private           = node,
         .mount             = mount,
     };
-    node->filesystem  = filesystem;
-    node->unsupported = unsupported;
-    node->cache_next  = filesystem->cache[bucket];
-    filesystem->cache[bucket] = node;
-    if (unsupported && name) {
+    node->filesystem = filesystem;
+    node_hash_insert(&filesystem->nodes, &node->hash_link, record_number);
+    if (node->unsupported && name) {
         serial_puts("[NTFS] ");
         serial_puts(name);
         serial_puts(": compressed and encrypted files are not supported\n");
@@ -693,18 +727,10 @@ static int64_t ntfs_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t le
     ntfs_node_t *node = vn->private;
     ntfs_filesystem_t *filesystem = node->filesystem;
     if (node->unsupported) return VFS_ERROR_IO;
+    if (!node->data.found || offset >= node->data.data_size) return 0;
+    if (length > node->data.data_size - offset) length = node->data.data_size - offset;
     sleep_lock_acquire(&filesystem->lock);
-    ntfs_stream_t data;
-    int64_t result = stream_load(filesystem, vn->inode_number, TYPE_DATA, NULL, 0, &data);
-    if (result == VFS_ERROR_NOT_FOUND) {
-        result = 0;
-    } else if (result == 0) {
-        if (offset < data.data_size) {
-            if (length > data.data_size - offset) length = data.data_size - offset;
-            result = stream_read_bytes(filesystem, &data, offset, length, buffer) < 0 ? VFS_ERROR_IO : (int64_t)length;
-        }
-        stream_free(&data);
-    }
+    int64_t result = stream_read_bytes(filesystem, &node->data, offset, length, buffer) < 0 ? VFS_ERROR_IO : (int64_t)length;
     sleep_lock_release(&filesystem->lock);
     return result;
 }
@@ -719,6 +745,14 @@ static int ntfs_truncate(vnode_t *vn, uint64_t size) {
     return VFS_ERROR_READ_ONLY;
 }
 
+/* Parses the directory's index attributes on first use; they stay with the node. */
+static int node_directory(ntfs_node_t *node) {
+    if (node->directory_loaded) return 0;
+    int result = directory_open(node->filesystem, node->vnode.inode_number, &node->directory);
+    node->directory_loaded = result == 0;
+    return result;
+}
+
 static int ntfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
     ntfs_node_t *node = dir->private;
     ntfs_filesystem_t *filesystem = node->filesystem;
@@ -726,12 +760,8 @@ static int ntfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
     int unit_count = unicode_utf8_to_utf16(name, units, NAME_UNITS_MAXIMUM);
     if (unit_count <= 0) return VFS_ERROR_NOT_FOUND;
     sleep_lock_acquire(&filesystem->lock);
-    ntfs_directory_t directory;
-    int64_t result = directory_open(filesystem, dir->inode_number, &directory);
-    if (result == 0) {
-        result = directory_find(filesystem, &directory, units, (uint32_t)unit_count);
-        directory_close(&directory);
-    }
+    int64_t result = node_directory(node);
+    if (result == 0) result = directory_find(filesystem, &node->directory, units, (uint32_t)unit_count);
     if (result >= 0) {
         vnode_t *child = node_get(filesystem, (uint64_t)result, name, dir->mount);
         result = child ? 0 : VFS_ERROR_IO;
@@ -752,91 +782,70 @@ static int index_entry_visible(const uint8_t *key, int in_root) {
     return first != '$' && !(first == '.' && key[FILE_NAME_LENGTH] == 1);
 }
 
-static uint8_t *directory_bitmap_read(ntfs_filesystem_t *filesystem, uint64_t record_number, uint64_t *bitmap_length) {
-    ntfs_stream_t bitmap_stream;
-    uint8_t *bitmap = NULL;
-    *bitmap_length = 0;
-    if (stream_load(filesystem, record_number, TYPE_BITMAP, index_name, INDEX_NAME_LENGTH, &bitmap_stream) < 0) return NULL;
-    if (bitmap_stream.data_size && bitmap_stream.data_size <= INDEX_BITMAP_MAXIMUM_BYTES &&
-        (bitmap = kmalloc(bitmap_stream.data_size))) {
-        if (stream_read_bytes(filesystem, &bitmap_stream, 0, bitmap_stream.data_size, bitmap) < 0) { kfree(bitmap); bitmap = NULL; }
-        else *bitmap_length = bitmap_stream.data_size;
+/* The entries of index node number (0 = $INDEX_ROOT, n = index block n - 1); NULL for an unused block or on errors. */
+static const uint8_t *index_node_header(ntfs_node_t *node, uint64_t node_number, uint32_t *available, int *error) {
+    ntfs_directory_t *directory = &node->directory;
+    *error = 0;
+    if (!node_number) {
+        *available = directory->root_length - INDEX_ROOT_HEADER;
+        return directory->root_value + INDEX_ROOT_HEADER;
     }
-    stream_free(&bitmap_stream);
-    return bitmap;
+    uint64_t block_number = node_number - 1;
+    if (block_number / 8 >= directory->bitmap_length || !(directory->bitmap[block_number / 8] & (1u << (block_number % 8)))) return NULL;
+    const uint8_t *block = directory_block(node->filesystem, directory, (block_number * directory->block_size) >> directory->vcn_shift);
+    if (!block) { *error = VFS_ERROR_IO; return NULL; }
+    *available = directory->block_size - INDEX_BLOCK_HEADER;
+    return block + INDEX_BLOCK_HEADER;
 }
 
 /* Cursor: index node in the high 32 bits (0 = $INDEX_ROOT, n = index block n - 1), next entry offset in the low 32. */
-static int directory_next_entry(ntfs_filesystem_t *filesystem, uint64_t record_number, const ntfs_directory_t *directory,
-                                uint64_t *cursor, vfs_directory_entry_t *out) {
-    uint64_t bitmap_length = 0;
-    uint8_t *bitmap = directory->allocation.found ? directory_bitmap_read(filesystem, record_number, &bitmap_length) : NULL;
+static int directory_next_entry(ntfs_node_t *node, uint64_t *cursor, vfs_directory_entry_t *out) {
+    const ntfs_directory_t *directory = &node->directory;
     uint64_t block_count = directory->allocation.found ? directory->allocation.data_size / directory->block_size : 0;
-    uint8_t *block = block_count ? kmalloc(directory->block_size) : NULL;
-    int result = (block_count && !block) ? VFS_ERROR_NO_MEMORY : 0;
+    int in_root = node->vnode.inode_number == ROOT_RECORD_NUMBER, result = 0;
     uint64_t node_number = *cursor >> 32;
     uint32_t resume_offset = (uint32_t)*cursor;
     for (; result == 0 && node_number <= block_count; node_number++, resume_offset = 0) {
-        const uint8_t *header = directory->root_value + INDEX_ROOT_HEADER;
-        uint32_t available = directory->root_length - INDEX_ROOT_HEADER;
-        if (node_number) {
-            uint64_t block_number = node_number - 1;
-            if (block_number / 8 >= bitmap_length || !(bitmap[block_number / 8] & (1u << (block_number % 8)))) continue;
-            if (directory_read_block(filesystem, directory, (block_number * directory->block_size) >> directory->vcn_shift, block) < 0) {
-                result = VFS_ERROR_IO;
-                break;
-            }
-            header = block + INDEX_BLOCK_HEADER;
-            available = directory->block_size - INDEX_BLOCK_HEADER;
-        }
-        uint32_t offset, end, length;
+        uint32_t available, offset, end, length;
+        const uint8_t *header = index_node_header(node, node_number, &available, &result);
+        if (!header) continue;
         if (index_header_bounds(header, available, &offset, &end) < 0) { result = VFS_ERROR_IO; break; }
         for (; (length = index_entry_check(header, offset, end)); offset += length) {
             const uint8_t *entry = header + offset;
             if (little_endian_read16(entry, INDEX_ENTRY_FLAGS) & INDEX_ENTRY_FLAG_LAST) break;
             const uint8_t *key = entry + INDEX_ENTRY_KEY;
-            if (offset < resume_offset || !index_entry_visible(key, record_number == ROOT_RECORD_NUMBER) ||
+            if (offset < resume_offset || !index_entry_visible(key, in_root) ||
                 name_to_utf8(key + FILE_NAME_CHARACTERS, key[FILE_NAME_LENGTH], out->name) < 0)
                 continue;
             out->inode_number = little_endian_read64(entry, INDEX_ENTRY_REFERENCE) & REFERENCE_RECORD_MASK;
             out->type = (little_endian_read32(key, FILE_NAME_ATTRIBUTES) & FILE_ATTRIBUTE_DIRECTORY_INDEX) ? VFS_TYPE_DIR : VFS_TYPE_REG;
             *cursor = node_number << 32 | (offset + length);
-            result = 1;
-            break;
+            return 1;
         }
-        if (result == 1) break;
         if (!length) result = VFS_ERROR_IO;
     }
     if (result == 0) *cursor = (block_count + 1) << 32;
-    kfree(block);
-    kfree(bitmap);
     return result;
 }
 
 static int ntfs_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *entry) {
-    ntfs_filesystem_t *filesystem = ((ntfs_node_t *)dir->private)->filesystem;
-    sleep_lock_acquire(&filesystem->lock);
-    ntfs_directory_t directory;
-    int result = directory_open(filesystem, dir->inode_number, &directory);
-    if (result == 0) {
-        result = directory_next_entry(filesystem, dir->inode_number, &directory, cursor, entry);
-        directory_close(&directory);
-    }
-    sleep_lock_release(&filesystem->lock);
+    ntfs_node_t *node = dir->private;
+    sleep_lock_acquire(&node->filesystem->lock);
+    int result = node_directory(node);
+    if (result == 0) result = directory_next_entry(node, cursor, entry);
+    sleep_lock_release(&node->filesystem->lock);
     return result;
 }
 
-/* Nodes are rebuilt from the MFT on the next lookup, so an unreferenced one just leaves the cache. */
+/* Nodes are rebuilt from the MFT on the next lookup, so an unreferenced one leaves the cache with its parsed attributes. */
 static void ntfs_release(vnode_t *vn) {
     ntfs_node_t *node = vn->private;
     ntfs_filesystem_t *filesystem = node->filesystem;
     sleep_lock_acquire(&filesystem->lock);
     if (vnode_release_finish(vn)) {
-        ntfs_node_t **link = &filesystem->cache[vn->inode_number % VNODE_CACHE_BUCKETS];
-        while (*link != node) link = &(*link)->cache_next;
-        *link = node->cache_next;
+        node_hash_remove(&filesystem->nodes, &node->hash_link);
         page_cache_invalidate(vn, 0, UINT64_MAX);
-        kfree(node);
+        node_free(node);
     }
     sleep_lock_release(&filesystem->lock);
 }
@@ -925,11 +934,12 @@ static void upcase_load(ntfs_filesystem_t *filesystem) {
 }
 
 static void filesystem_destroy(ntfs_filesystem_t *filesystem) {
-    for (int bucket = 0; bucket < VNODE_CACHE_BUCKETS; bucket++)
-        for (ntfs_node_t *node = filesystem->cache[bucket], *following; node; node = following) {
-            following = node->cache_next;
-            kfree(node);
+    for (uint32_t bucket = 0; bucket < filesystem->nodes.bucket_count; bucket++)
+        for (node_hash_link_t *link = filesystem->nodes.buckets[bucket], *following; link; link = following) {
+            following = link->next;
+            node_free(node_from_link(link));
         }
+    node_hash_destroy(&filesystem->nodes);
     stream_free(&filesystem->mft);
     kfree(filesystem->upcase);
     kfree(filesystem);
@@ -947,7 +957,7 @@ vnode_t *ntfs_mount(block_device_t *device) {
     kfree(boot);
     if (!valid) { kfree(filesystem); return NULL; }
     vnode_t *root = NULL;
-    if (mft_load(filesystem, mft_lcn) == 0) {
+    if (node_hash_initialize(&filesystem->nodes) == 0 && mft_load(filesystem, mft_lcn) == 0) {
         upcase_load(filesystem);
         root = node_get(filesystem, ROOT_RECORD_NUMBER, NULL, NULL);
     }

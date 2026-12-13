@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -349,19 +350,29 @@ static int write_ntfs_pattern(const char *path) {
     return failed;
 }
 
+static long long monotonic_milliseconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* Runs one test and logs its duration, so speed regressions show up in the step-12 log. */
+static void timed(const char *name, void (*test)(void)) {
+    long long started = monotonic_milliseconds();
+    test();
+    printf("[filesystem-test] %s took %lld ms\n", name, monotonic_milliseconds() - started);
+    fflush(stdout);
+}
+
 int main(int argument_count, char **arguments) {
     if (argument_count == 3 && strcmp(arguments[1], "--write-pattern") == 0) return write_ntfs_pattern(arguments[2]);
-    test_partitions();
-    test_ext4();
-    test_ext4_fill();
-    test_ext4_file_size();
-    test_4kn();
-    test_exfat();
-    test_exfat_read_into_mapping();
-    test_ntfs();
-    test_fat_rename();
-    test_fat_unicode_name();
-    test_corrupted_volumes();
+    static const struct { const char *name; void (*test)(void); } tests[] = {
+        { "partitions", test_partitions }, { "ext4", test_ext4 }, { "ext4 fill", test_ext4_fill },
+        { "ext4 file size", test_ext4_file_size }, { "4Kn", test_4kn }, { "exFAT", test_exfat },
+        { "exFAT mapping", test_exfat_read_into_mapping }, { "NTFS", test_ntfs }, { "FAT rename", test_fat_rename },
+        { "FAT Unicode name", test_fat_unicode_name }, { "corrupted volumes", test_corrupted_volumes },
+    };
+    for (size_t index = 0; index < sizeof(tests) / sizeof(tests[0]); index++) timed(tests[index].name, tests[index].test);
     sync();
     /* Only fsync protects this file: make test kills QEMU right after DONE and finds it on the host. */
     write_file("/mnt/vda1/durable.txt", DURABLE_TEXT, sizeof(DURABLE_TEXT) - 1);

@@ -6,6 +6,7 @@
 #include "lib/unicode.h"
 #include "platform/serial.h"
 #include "mm/heap.h"
+#include "node_hash.h"
 #include "page_cache.h"
 #include <stddef.h>
 
@@ -46,7 +47,6 @@
 #define CASE_LOWER_BASE         0x08
 #define CASE_LOWER_EXTENSION    0x10
 #define ALIAS_SUFFIX_MAX        999999
-#define VNODE_CACHE_BUCKETS     64
 #define NO_BUFFERED_SECTOR      UINT32_MAX
 
 /* BIOS parameter block offsets */
@@ -103,7 +103,7 @@ typedef struct fat_filesystem {
     uint8_t          *sector_buffer;            /* one FAT sector */
     uint32_t          buffered_sector;          /* FAT sector held in sector_buffer */
     sleep_lock_t      lock;                     /* every vnode operation holds it */
-    struct fat_node  *cache[VNODE_CACHE_BUCKETS];
+    node_hash_t       nodes;                    /* fat_node_t by location inode number */
 } fat_filesystem_t;
 
 typedef struct fat_node {
@@ -114,7 +114,7 @@ typedef struct fat_node {
     uint64_t          entry_offset;           /* byte offset of the short entry in the parent */
     uint64_t          first_entry_offset;     /* first long-name entry, == entry_offset without one */
     int               deleted;                /* name removed; clusters freed with the last reference */
-    struct fat_node  *cache_next;
+    node_hash_link_t  hash_link;
 } fat_node_t;
 
 static vnode_ops_t fat_ops;
@@ -421,31 +421,24 @@ static uint32_t entry_cluster(const uint8_t *raw) {
 
 /* ── Vnodes ──────────────────────────────────────────────────────────── */
 
-static fat_node_t **cache_bucket(fat_node_t *directory, uint64_t entry_offset) {
-    return &directory->filesystem->cache[(entry_offset / ENTRY_SIZE + directory->first_cluster) % VNODE_CACHE_BUCKETS];
-}
-
-static void node_cache_insert(fat_node_t *node) {
-    fat_node_t **bucket = cache_bucket(node->parent, node->entry_offset);
-    node->cache_next = *bucket;
-    *bucket = node;
-}
-
-static void node_cache_remove(fat_node_t *node) {
-    fat_node_t **link = cache_bucket(node->parent, node->entry_offset);
-    while (*link && *link != node) link = &(*link)->cache_next;
-    if (*link) *link = node->cache_next;
-}
-
 /* Stable while the entry stays put, and the same number readdir reports. */
 static uint64_t location_inode_number(const fat_node_t *directory, uint64_t entry_offset) {
     return (uint64_t)directory->first_cluster << INODE_CLUSTER_SHIFT | (entry_offset / ENTRY_SIZE + FIRST_ENTRY_INODE);
 }
 
+/* Nodes are hashed by location inode number, which is unique among the live names of the volume. */
+static void node_cache_insert(fat_node_t *node) {
+    node_hash_insert(&node->filesystem->nodes, &node->hash_link, node->vnode.inode_number);
+}
+
+static void node_cache_remove(fat_node_t *node) {
+    node_hash_remove(&node->filesystem->nodes, &node->hash_link);
+}
+
 static vnode_t *node_for_entry(fat_node_t *directory, const directory_entry_t *entry) {
     fat_filesystem_t *filesystem = directory->filesystem;
-    for (fat_node_t *node = *cache_bucket(directory, entry->entry_offset); node; node = node->cache_next)
-        if (node->parent == directory && node->entry_offset == entry->entry_offset) return &node->vnode;
+    node_hash_link_t *cached = node_hash_find(&filesystem->nodes, location_inode_number(directory, entry->entry_offset));
+    if (cached) return &((fat_node_t *)((uint8_t *)cached - offsetof(fat_node_t, hash_link)))->vnode;
     fat_node_t *node = kmalloc(sizeof(fat_node_t));
     if (!node) return NULL;
     int is_directory = entry->raw[ENTRY_ATTRIBUTES] & ATTRIBUTE_DIRECTORY;
@@ -813,6 +806,7 @@ static int rename_locked(fat_node_t *old_directory, const char *old_name, fat_no
     }
     child->entry_offset = created.entry_offset;
     child->first_entry_offset = created.first_entry_offset;
+    child->vnode.inode_number = location_inode_number(new_directory, created.entry_offset);
     node_cache_insert(child);
     return 0;
 }
@@ -1007,6 +1001,7 @@ vnode_t *fat_mount(block_device_t *device) {
     uint32_t volume_state = 0;
     if (!problem && (!filesystem->sector_buffer || fat_get(filesystem, VOLUME_STATE_CLUSTER, &volume_state) < 0))
         problem = ": unreadable FAT, rejected\n";
+    if (!problem && node_hash_initialize(&filesystem->nodes) < 0) problem = ": out of memory, rejected\n";
     if (problem) {
         volume_log(filesystem, problem);
         kfree(filesystem->sector_buffer);
