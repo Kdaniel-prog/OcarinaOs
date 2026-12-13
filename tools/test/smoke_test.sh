@@ -80,6 +80,7 @@ abi_checks=(
     "OCARINA-ABI-COW-OK|Linux ABI: copy-on-write fork, private file mappings"
     "OCARINA-ABI-TIME-OK|Linux ABI: clock_gettime, nanosleep"
     "OCARINA-ABI-LOCKS-OK|Linux ABI: flock, POSIX and OFD locks"
+    "OCARINA-ABI-DURABILITY-OK|Linux ABI: fsync, msync of shared file mappings, unlink and rename while open"
     "OCARINA-EXT4-SYMLINK-OK|ext4: read through a symlink"
     "OCARINA-FAT32-READ-OK|FAT32: read a long-name file"
     "OCARINA-FAT-WRITE-OK|FAT32: write and read back"

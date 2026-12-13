@@ -37,6 +37,7 @@
 #define DEADLOCK_CHILD_LOCKED    1
 #define DEADLOCK_CHILD_DETECTED  2
 #define LOCK_DETAIL_LENGTH       128
+#define DURABILITY_PAGES         2
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -503,6 +504,97 @@ static void test_locks(void) {
     report("LOCKS", !failure, detail);
 }
 
+/* ── Durability: fsync, msync of shared file mappings, open files across unlink and rename ── */
+
+static int read_matches(int fd, off_t offset, const char *expected, size_t length) {
+    char buffer[64];
+    return length <= sizeof(buffer) && pread(fd, buffer, length, offset) == (ssize_t)length &&
+           memcmp(buffer, expected, length) == 0;
+}
+
+static const char *check_fsync(const char *path) {
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return "open";
+    int synced = write(fd, "durable", 7) == 7 && fsync(fd) == 0 && fdatasync(fd) == 0;
+    close(fd);
+    sync();
+    fd = open(path, O_RDONLY);
+    int read_back = fd >= 0 && read_matches(fd, 0, "durable", 7);
+    if (fd >= 0) close(fd);
+    return !synced ? "fsync or fdatasync" : read_back ? NULL : "data lost after fsync and reopen";
+}
+
+static const char *check_shared_mapping(const char *path) {
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || ftruncate(fd, DURABILITY_PAGES * PAGE_SIZE) != 0) return "create";
+    char *map = mmap(NULL, DURABILITY_PAGES * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) { close(fd); return "mmap MAP_SHARED"; }
+    memcpy(map + PAGE_SIZE + 8, "mapped", 6);
+    const char *failure = read_matches(fd, PAGE_SIZE + 8, "mapped", 6) ? NULL : "read does not see a mapped write";
+    if (!failure && (pwrite(fd, "written", 7, 16) != 7 || memcmp(map + 16, "written", 7) != 0))
+        failure = "the mapping does not see write()";
+    if (!failure && msync(map, DURABILITY_PAGES * PAGE_SIZE, MS_SYNC) != 0) failure = "msync MS_SYNC";
+    if (!failure && (msync(map + 1, PAGE_SIZE, MS_SYNC) != -1 || errno != EINVAL)) failure = "unaligned msync";
+    if (!failure && (msync(map, PAGE_SIZE, MS_SYNC | MS_ASYNC) != -1 || errno != EINVAL)) failure = "msync flags";
+    memcpy(map + 32, "unmapped", 8);
+    munmap(map, DURABILITY_PAGES * PAGE_SIZE);
+    if (!failure && (msync(map, PAGE_SIZE, MS_ASYNC) != -1 || errno != ENOMEM)) failure = "msync of an unmapped range";
+    if (!failure && fsync(fd) != 0) failure = "fsync after munmap";
+    close(fd);
+    fd = open(path, O_RDONLY);
+    if (!failure && (fd < 0 || !read_matches(fd, PAGE_SIZE + 8, "mapped", 6) || !read_matches(fd, 16, "written", 7) ||
+                     !read_matches(fd, 32, "unmapped", 8)))
+        failure = "mapped data lost after reopen";
+    if (fd >= 0) close(fd);
+    return failure;
+}
+
+static int fd_path_is(int fd, const char *expected) {
+    char link[64], target[PATH_MAX];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t length = readlink(link, target, sizeof(target) - 1);
+    if (length < 0) return 0;
+    target[length] = 0;
+    return strcmp(target, expected) == 0;
+}
+
+static const char *check_open_file_lifetime(const char *path, const char *renamed) {
+    char deleted[PATH_MAX];
+    snprintf(deleted, sizeof(deleted), "%s (deleted)", renamed);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    if (fd < 0) return "open";
+    int duplicate = dup(fd);
+    struct stat status;
+    const char *failure = write(fd, "first", 5) == 5 && write(duplicate, "second", 6) == 6 &&
+                          lseek(duplicate, 0, SEEK_CUR) == 11 ? NULL : "O_APPEND or the offset shared by dup";
+    if (!failure && (rename(path, renamed) != 0 || !fd_path_is(fd, renamed))) failure = "rename keeps the open file";
+    if (!failure && (unlink(renamed) != 0 || !read_matches(fd, 0, "firstsecond", 11))) failure = "unlink while open";
+    if (!failure && (fstat(fd, &status) != 0 || status.st_nlink != 0)) failure = "link count of an unlinked file";
+    if (!failure && !fd_path_is(duplicate, deleted)) failure = "/proc/self/fd name of an unlinked file";
+    if (!failure && (access(renamed, F_OK) == 0 || errno != ENOENT)) failure = "unlinked name still found";
+    close(duplicate);
+    close(fd);
+    return failure;
+}
+
+static void test_durability(void) {
+    static const struct { const char *name; const char *path; const char *renamed; } files[] = {
+        { "ext4", "/mnt/sda/durable", "/mnt/sda/durable-renamed" },
+        { "FAT32", "/mnt/sdb/durable", "/mnt/sdb/renamed" },
+        { "ramfs", "/tmp/durable", "/tmp/durable-renamed" },
+    };
+    static char detail[LOCK_DETAIL_LENGTH];
+    const char *failure = NULL;
+    for (unsigned index = 0; index < sizeof(files) / sizeof(files[0]) && !failure; index++) {
+        failure = check_fsync(files[index].path);
+        if (!failure) failure = check_shared_mapping(files[index].path);
+        unlink(files[index].path);
+        if (!failure) failure = check_open_file_lifetime(files[index].path, files[index].renamed);
+        if (failure) snprintf(detail, sizeof(detail), "%s: %s", files[index].name, failure);
+    }
+    report("DURABILITY", !failure, detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_threads();
@@ -513,5 +605,6 @@ int main(int argc, char **argv) {
     test_copy_on_write();
     test_time();
     test_locks();
+    test_durability();
     return 0;
 }

@@ -294,7 +294,7 @@ static void fill_stat_from_vnode(struct stat *status, const vnode_t *vn) {
     status->st_dev     = vfs_device_number(vn);
     status->st_rdev    = vn->represented_device;
     status->st_ino     = vn->inode_number ? vn->inode_number : (uint64_t)vn;
-    status->st_nlink   = vn->link_count ? vn->link_count : 1;
+    status->st_nlink   = vn->link_count;   /* 0 for unlinked and anonymous files, as on Linux */
     status->st_mode    = vn->type | (vn->permissions ? vn->permissions : default_permissions(vn->type));
     status->st_uid     = vn->uid;
     status->st_gid     = vn->gid;
