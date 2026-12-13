@@ -5,6 +5,7 @@
 #include "mm/dma.h"
 #include "mm/heap.h"
 #include "platform/serial.h"
+#include "platform/system_timer.h"
 #include <stddef.h>
 
 #define BLOCK_DEVICE_MAXIMUM        64
@@ -14,6 +15,9 @@
 #define BLOCK_TEST_SIGNATURE        "OCARINA-TEST-DISK-"
 #define BLOCK_TEST_SECTOR           1
 #define BLOCK_TEST_PATTERN_SEED     0x5Au
+#define BLOCK_SECTOR_SIZE_MINIMUM   512
+#define BLOCK_SECTOR_SIZE_MAXIMUM   4096
+#define BLOCK_COMMAND_TIMEOUT_TICKS (5 * SYSTEM_TIMER_TICKS_PER_SECOND)
 
 /* Slots never move, so filesystems may keep device pointers; a freed slot (empty name) is reused. */
 static block_device_t block_devices[BLOCK_DEVICE_MAXIMUM];
@@ -61,6 +65,15 @@ void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const ch
     }
 }
 
+int block_command_wait(wait_queue_t *queue, int (*condition)(void *context), void *context, int polled) {
+    uint64_t deadline = tick_count + BLOCK_COMMAND_TIMEOUT_TICKS;
+    while (!condition(context)) {
+        if (tick_count >= deadline) return 0;
+        wait_queue_wait_timeout(queue, condition, context, polled ? tick_count + 1 : deadline);
+    }
+    return 1;
+}
+
 static int block_transfer_locked(block_device_t *device, block_transfer_function_t transfer, uint64_t first_sector,
                                  uint32_t sector_count, uint8_t *position, int is_write) {
     if (!block_bounce_buffer.virtual_address && !dma_allocate(BLOCK_BOUNCE_PAGES, &block_bounce_buffer)) return -1;
@@ -71,7 +84,10 @@ static int block_transfer_locked(block_device_t *device, block_transfer_function
         uint32_t chunk = sector_count < chunk_limit ? sector_count : chunk_limit;
         uint64_t chunk_bytes = (uint64_t)chunk * device->sector_size;
         if (is_write) block_copy_bytes(block_bounce_buffer.virtual_address, position, chunk_bytes);
-        if (transfer(device, first_sector, chunk, block_bounce_buffer.physical_address) != 0) return -1;
+        int result = transfer(device, first_sector, chunk, block_bounce_buffer.physical_address);
+        // A stuck device may still write the bounce buffer, so it is abandoned (never reused) and the next transfer gets a new one.
+        if (result == BLOCK_TRANSFER_DEVICE_STUCK) block_bounce_buffer = (dma_buffer_t){ 0 };
+        if (result != 0) return -1;
         if (!is_write) block_copy_bytes(position, block_bounce_buffer.virtual_address, chunk_bytes);
         position += chunk_bytes;
         first_sector += chunk;
@@ -233,7 +249,20 @@ int block_partitions_rescan(block_device_t *disk) {
     return block_partitions_scan(disk);
 }
 
+/* Like Linux blk_validate_block_size: anything else would divide by zero or make the bounce-buffer loop never progress. */
+static int block_sector_size_valid(uint32_t sector_size) {
+    return sector_size >= BLOCK_SECTOR_SIZE_MINIMUM && sector_size <= BLOCK_SECTOR_SIZE_MAXIMUM && !(sector_size & (sector_size - 1));
+}
+
 block_device_t *block_device_register(const block_device_t *description) {
+    if (!block_sector_size_valid(description->sector_size)) {
+        serial_puts("[block] ");
+        serial_puts(description->name);
+        serial_puts(": sector size ");
+        serial_put_decimal(description->sector_size);
+        serial_puts(" not supported, rejected\n");
+        return NULL;
+    }
     block_device_t *device = block_device_insert(description);
     if (!device) return NULL;
     block_log_prefix(device);

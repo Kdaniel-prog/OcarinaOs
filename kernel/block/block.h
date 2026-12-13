@@ -1,12 +1,16 @@
 /* kernel/block/block.h — block device registry and sector I/O shared by all disk drivers (see docs/drivers/storage.md). */
 #pragma once
 #include <stdint.h>
+#include "sched/sched.h"
 
 #define BLOCK_DEVICE_NAME_LENGTH 16
 
 typedef struct block_device block_device_t;
 
-/* Drivers transfer sector_count sectors to or from a physically contiguous DMA buffer. */
+/* A driver returns this when a command timed out and could not be aborted, so the device may still use the buffer. */
+#define BLOCK_TRANSFER_DEVICE_STUCK (-2)
+
+/* Drivers transfer sector_count sectors to or from a physically contiguous DMA buffer: 0, -1 or BLOCK_TRANSFER_DEVICE_STUCK. */
 typedef int (*block_transfer_function_t)(block_device_t *device, uint64_t first_sector,
                                          uint32_t sector_count, uint64_t buffer_physical_address);
 /* Makes every completed write durable (drains the device's volatile write cache). */
@@ -29,7 +33,7 @@ struct block_device {
     int                       mounted;                        /* a filesystem uses it, so no partition rescan */
 };
 
-/* Copies the description into the registry, reads sector 0 as a boot self-test and scans a disk for partitions. */
+/* Copies the description into the registry, self-tests sector 0 and scans partitions; NULL unless the sector size is 512, 1024, 2048 or 4096. */
 block_device_t *block_device_register(const block_device_t *description);
 /* Hot-unplug: waits for the transfer in flight, then frees the slots of the disk and its partitions; later I/O through old pointers fails. */
 void block_device_unregister(block_device_t *device);
@@ -46,6 +50,9 @@ void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const ch
 int block_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, void *buffer);
 int block_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, const void *buffer);
 int block_flush(block_device_t *device);
+
+/* Drivers' submit-and-wait: sleeps until condition(context), at most 5 s; polled re-checks every tick (no interrupt). 0 = timed out. */
+int block_command_wait(wait_queue_t *queue, int (*condition)(void *context), void *context, int polled);
 
 /* Reads the MBR or GPT of a whole disk and registers one device per partition; returns the partition count. */
 int block_partitions_scan(block_device_t *disk);

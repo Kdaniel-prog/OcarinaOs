@@ -426,7 +426,8 @@ static int64_t pcm_transfer(sound_pcm_t *pcm, uint64_t argument) {
     if (sound_copy_from_user(&transfer, argument, sizeof(transfer))) return -EFAULT;
     int allowed = pcm_transfer_allowed(pcm);
     if (allowed) return allowed;
-    if (!user_range_valid(transfer.buf, transfer.frames * SOUND_FRAME_BYTES)) return -EFAULT;
+    if (transfer.frames > UINT64_MAX / SOUND_FRAME_BYTES || !user_range_valid(transfer.buf, transfer.frames * SOUND_FRAME_BYTES))
+        return -EFAULT;
     int is_playback = pcm->direction == SOUND_DIRECTION_PLAYBACK;
     if (!is_playback && pcm->state == SNDRV_PCM_STATE_PREPARED && transfer.frames >= pcm->start_threshold) pcm_start(pcm);
     uint64_t done = 0;
