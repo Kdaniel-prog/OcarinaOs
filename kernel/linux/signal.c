@@ -331,11 +331,6 @@ static void report_fatal_signal(linux_process_t *process, int signal) {
     serial_puts("\n");
 }
 
-/* IRETQ to a non-canonical RIP faults in ring 0 after SWAPGS, so such a state becomes SIGSEGV instead (SEC-1). */
-static int user_register_state_valid(const trap_frame_t *frame) {
-    return frame->rip < USER_SPACE_END && frame->cs == (GDT_USER_CS | 3) && frame->ss == (GDT_USER_SS | 3);
-}
-
 static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int from_syscall) {
     linux_process_t *process = thread->process;
     for (;;) {
@@ -422,6 +417,8 @@ static int kernel_fault_on_user_memory(linux_process_t *process, const trap_fram
 
 static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
     linux_thread_t *thread = linux_current_thread();
+    // NT and Mach have no signals or exception ports: a user-mode CPU exception ends their process (SEC-4).
+    if (!thread && TRAP_FRAME_USER_MODE(frame)) process_exit_current(PROCESS_EXIT_STATUS_FAULT);
     if (!thread) return 0;
     if (!TRAP_FRAME_USER_MODE(frame)) return kernel_fault_on_user_memory(thread->process, frame, fault_address);
     signal_information_t information = { 0 };

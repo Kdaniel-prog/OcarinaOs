@@ -71,7 +71,6 @@ kernel/linux/socket_syscalls.c|socket_send|parameters
 kernel/linux/socket_syscalls.c|socket_transfer|parameters
 kernel/linux/socket_syscalls.c|vector_copy|parameters
 kernel/linux/socket_syscalls.c|vector_import|parameters
-kernel/macos/macho_loader.c|macho_load|lines
 kernel/mm/vmm.c|check_subtree|parameters
 kernel/net/core/net.c|arp_send|parameters
 kernel/net/core/net.c|udp_send|parameters
@@ -123,8 +122,6 @@ kernel/wayland/wayland.c|handle_xdg_surface|parameters
 kernel/wayland/wayland.c|handle_xdg_toplevel|parameters
 kernel/wayland/wayland.c|handle_xdg_wm_base|parameters
 kernel/wayland/wayland.c|input_tick|lines
-kernel/windows/nt_syscall.c|nt_dispatch|parameters
-kernel/windows/pe_loader.c|pe_load|lines
 userspace/compositor/compositor.c|compositor_main|lines
 userspace/compositor/compositor.c|fb_fill_rect|parameters
 userspace/compositor/compositor.c|handle_create_window|lines

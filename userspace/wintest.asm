@@ -1,29 +1,4 @@
-; wintest.asm — Minimal PE32+ (64-bit) test executable for OcarinaOs.
-;
-; Assembled with: nasm -f bin -o wintest.exe wintest.asm
-;
-; This binary calls two NT syscalls directly (no ntdll, no imports):
-;   NtWriteFile (0x0008)      — write a message to the serial console
-;   NtTerminateProcess (0x2C) — exit cleanly
-;
-; NT x64 syscall calling convention:
-;   rax = syscall number
-;   r10 = arg1  (caller puts arg1 in rcx, ntdll stub moves it: "mov r10, rcx")
-;   rdx = arg2
-;   r8  = arg3
-;   r9  = arg4
-;   syscall instruction
-;
-; OcarinaOs Phase-4 simplified NtWriteFile mapping (kernel side):
-;   NT arg1 (r10) = FileHandle
-;   NT arg2 (rdx) = Buffer virtual address
-;   NT arg3 (r8)  = Length in bytes
-;
-; STD_OUTPUT_HANDLE = (DWORD)(-11) = 0xFFFFFFF5
-;   In 64-bit code "mov r10d, 0xFFFFFFF5" zero-extends to 0x00000000FFFFFFF5.
-;   The kernel defines NT_STDOUT_HANDLE = (uint64_t)(uint32_t)(-11) = same value.
-;
-; GetCurrentProcess() = (HANDLE)(-1) → 0x00000000FFFFFFFF after zero-extension.
+; wintest.asm — PE32+ boot test of the NT personality, no imports (nasm -f bin); checks listed in docs/security.md.
 
 bits 64
 
@@ -72,7 +47,7 @@ opt_start:
     dw 0, 0                         ; MajorImageVersion, Minor
     dw 6, 0                         ; MajorSubsystemVersion, Minor
     dd 0                            ; Win32VersionValue (must be 0)
-    dd (IMAGE_BASE + 0x600) - IMAGE_BASE  ; SizeOfImage (generous fixed value = 0x600)
+    dd (code_padded_end - IMAGE_BASE) ; SizeOfImage
     dd FILE_ALIGN                   ; SizeOfHeaders (= one FILE_ALIGN block)
     dd 0                            ; CheckSum
     dw 3                            ; Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI
@@ -90,7 +65,7 @@ opt_end:
     db ".text", 0, 0, 0             ; Name (8 bytes, zero-padded)
     dd (code_end - code_start)      ; VirtualSize (exact)
     dd (code_start - IMAGE_BASE)    ; VirtualAddress (RVA = FILE_ALIGN = 0x200)
-    dd FILE_ALIGN                   ; SizeOfRawData (one file-aligned block)
+    dd (code_padded_end - code_start) ; SizeOfRawData (file-aligned)
     dd (code_start - IMAGE_BASE)    ; PointerToRawData (= RVA, since SECT_ALIGN=FILE_ALIGN)
     dd 0                            ; PointerToRelocations
     dd 0                            ; PointerToLinenumbers
@@ -102,36 +77,132 @@ opt_end:
     times (FILE_ALIGN - ($ - dos_start)) db 0
 
 ; ── .text section (file offset FILE_ALIGN = 0x200, VA = IMAGE_BASE + 0x200) ──
+%define NT_READ_FILE           0x0006
+%define NT_WRITE_FILE          0x0008
+%define NT_CLOSE               0x000F
+%define NT_TERMINATE_PROCESS   0x002C
+%define NT_CREATE_FILE         0x0055
+%define NT_UNKNOWN_SERVICE     0x0FFF
+%define STATUS_SUCCESS                0
+%define STATUS_ACCESS_VIOLATION       0xC0000005
+%define STATUS_INVALID_HANDLE         0xC0000008
+%define STATUS_INVALID_SYSTEM_SERVICE 0xC000001C
+%define STD_OUTPUT_HANDLE      0xFFFFFFF5   ; (DWORD)-11, zero-extended by "mov r10d"
+%define CURRENT_PROCESS        0xFFFFFFFF   ; (HANDLE)-1
+%define FIRST_HANDLE           4            ; every process numbers its own handles from 4
+%define KERNEL_POINTER         -0x80000000  ; 0xFFFFFFFF80000000, the kernel image
+%define HANDLE_SLOT            0            ; [rsp]: handle written by NtCreateFile
+%define READ_SLOT              8            ; [rsp + 8]: bytes read by NtReadFile
+
+; check <status>, <step>: a different status ends the process with the step number as exit status
+%macro check 2
+    mov r12d, %2
+    cmp eax, %1
+    jne failed
+%endmacro
+
+%macro write_console 2
+    mov r10d, STD_OUTPUT_HANDLE
+    lea rdx, [rel %1]
+    mov r8d, %2
+    xor r9d, r9d
+    mov eax, NT_WRITE_FILE
+    syscall
+%endmacro
+
 code_start:
 _start:
-    ; NtWriteFile — write message to stdout.
-    ; OcarinaOs Phase-4 simplified calling convention:
-    ;   r10 = FileHandle (NT arg1)
-    ;   rdx = Buffer VA  (NT arg2, remapped from rdx in nt_dispatch)
-    ;   r8  = Length     (NT arg3, remapped from r8  in nt_dispatch)
-    mov r10d, 0xFFFFFFF5            ; STD_OUTPUT_HANDLE (-11, zero-extended)
-    lea rdx, [rel msg]              ; buffer: RIP-relative address of msg label
-    mov r8d, msg_len                ; length in bytes
-    xor r9d, r9d                    ; arg4 = 0
-    mov eax, 0x0008                 ; NtWriteFile syscall number (Windows 10)
-    syscall
+    sub rsp, 16
+    write_console hello, hello_length
+    check STATUS_SUCCESS, 1
 
-    ; NtTerminateProcess — exit with status 0.
-    ;   r10 = ProcessHandle (-1 = current process, zero-extended)
-    ;   rdx = ExitStatus (0 = success)
-    mov r10d, 0xFFFFFFFF            ; GetCurrentProcess() = -1, zero-extended
-    xor edx, edx                    ; ExitStatus = 0
-    mov eax, 0x002C                 ; NtTerminateProcess syscall number (Windows 10)
+    ; kernel memory never reaches the console
+    mov r10d, STD_OUTPUT_HANDLE
+    mov rdx, KERNEL_POINTER
+    mov r8d, 16
+    xor r9d, r9d
+    mov eax, NT_WRITE_FILE
     syscall
+    check STATUS_ACCESS_VIOLATION, 2
 
-    ; Should never reach here
+    ; a new process owns no handle, even while the other wintest holds its first one open
+    mov r10d, FIRST_HANDLE
+    lea rdx, [rsp + READ_SLOT]
+    mov r8d, 2
+    xor r9d, r9d
+    mov eax, NT_READ_FILE
+    syscall
+    check STATUS_INVALID_HANDLE, 3
+    mov r10d, FIRST_HANDLE
+    mov eax, NT_CLOSE
+    syscall
+    check STATUS_INVALID_HANDLE, 4
+
+    ; the kernel never writes a handle to a kernel address, and the failed open leaks no handle
+    mov r10, KERNEL_POINTER
+    xor edx, edx
+    lea r8, [rel image_path]
+    xor r9d, r9d
+    mov eax, NT_CREATE_FILE
+    syscall
+    check STATUS_ACCESS_VIOLATION, 5
+
+    lea r10, [rsp + HANDLE_SLOT]
+    xor edx, edx
+    lea r8, [rel image_path]
+    xor r9d, r9d
+    mov eax, NT_CREATE_FILE
+    syscall
+    check STATUS_SUCCESS, 6
+    mov r12d, 7
+    cmp qword [rsp + HANDLE_SLOT], FIRST_HANDLE
+    jne failed
+
+    mov r10, [rsp + HANDLE_SLOT]
+    lea rdx, [rsp + READ_SLOT]
+    mov r8d, 2
+    xor r9d, r9d
+    mov eax, NT_READ_FILE
+    syscall
+    check STATUS_SUCCESS, 8
+    mov r12d, 9
+    cmp word [rsp + READ_SLOT], 'MZ'
+    jne failed
+
+    ; a read into kernel memory fails before any byte is copied
+    mov r10, [rsp + HANDLE_SLOT]
+    mov rdx, KERNEL_POINTER
+    mov r8d, 2
+    xor r9d, r9d
+    mov eax, NT_READ_FILE
+    syscall
+    check STATUS_ACCESS_VIOLATION, 10
+
+    mov eax, NT_UNKNOWN_SERVICE
+    syscall
+    check STATUS_INVALID_SYSTEM_SERVICE, 11
+
+    write_console passed, passed_length
+    ; the handle stays open: process teardown closes it
+    xor r12d, r12d
+failed:
+    mov r10d, CURRENT_PROCESS
+    mov edx, r12d
+    mov eax, NT_TERMINATE_PROCESS
+    syscall
     ud2
 
-msg:
+hello:
     db "Hello from Windows userspace!", 13, 10
-msg_len equ ($ - msg)
+hello_length equ ($ - hello)
+passed:
+    db "OCARINA-NT-SECURITY-OK", 10
+passed_length equ ($ - passed)
+image_path:
+    db "/boot/wintest", 0
 
 code_end:
 
     ; Pad .text to FILE_ALIGN boundary
     times (FILE_ALIGN - (($ - code_start) % FILE_ALIGN)) % FILE_ALIGN db 0
+code_padded_end:

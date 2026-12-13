@@ -13,6 +13,10 @@ expect_line() {           # expect_line <log> <fixed string> <test name>
     if grep -qF -- "$2" "$1" 2>/dev/null; then report PASS "$3"; else report FAIL "$3"; fi
 }
 
+expect_line_count() {     # expect_line_count <log> <fixed string> <minimum count> <test name>
+    if [ "$(grep -cF -- "$2" "$1" 2>/dev/null)" -ge "$3" ]; then report PASS "$4"; else report FAIL "$4"; fi
+}
+
 expect_no_crash() {       # expect_no_crash <log> <test name>
     if grep -qE '\[EXCEPTION\]|PANIC' "$1" 2>/dev/null; then report FAIL "$2"; else report PASS "$2"; fi
 }

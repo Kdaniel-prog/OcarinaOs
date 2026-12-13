@@ -18,6 +18,7 @@ editing a header rebuilds every kernel, shim and userspace object that includes 
 | 1. Build | warning count ≤ `WARNING_LIMIT` | no new warnings, which often point to dead code |
 | 2. BIOS boot (QEMU `pc`, e1000) | `All subsystems ready` | kernel init |
 | | `Hello from Linux/Windows/macOS userspace!` | all three personalities run user programs |
+| | `OCARINA-NT-SECURITY-OK` (from both `wintest.exe` processes), `OCARINA-MACH-SECURITY-OK`, `OCARINA-FOREIGN-TEARDOWN-OK` | NT/Mach: per-process handles, kernel pointers rejected, unknown calls fail, exit frees all their memory ([security.md](security.md#tests)) |
 | | `[DHCP] IP=` | Ethernet driver + TCP/IP stack + scheduler fairness |
 | | `[comp] listening`, `[setup] framebuffer mapped` | userspace compositor + GUI client |
 | | no `[EXCEPTION]` / `PANIC` | no CPU fault |

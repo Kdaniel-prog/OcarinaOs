@@ -22,6 +22,9 @@ bios_checks=(
     "Hello from Linux userspace!|Linux personality (ELF)"
     "Hello from Windows userspace!|Windows personality (PE)"
     "Hello from macOS userspace!|macOS personality (Mach-O)"
+    "OCARINA-NT-SECURITY-OK|NT: own handle table per process, kernel pointers rejected, unknown service fails"
+    "OCARINA-MACH-SECURITY-OK|Mach: kernel pointers rejected, unknown BSD call and Mach trap fail"
+    "OCARINA-FOREIGN-TEARDOWN-OK|NT and Mach exit frees image, stack and handle table"
     "[DHCP] IP=|Ethernet: DHCP lease"
     "[comp] listening on|compositor started"
     "[setup] framebuffer mapped|setup wizard rendering"
@@ -462,6 +465,7 @@ wait
 
 echo "== 2. BIOS boot (e1000 network)"
 report_checks "$work_directory/bios.log" "${bios_checks[@]}"
+expect_line_count "$work_directory/bios.log" "OCARINA-NT-SECURITY-OK" 2 "NT: both wintest processes passed"
 expect_no_crash "$work_directory/bios.log" "no CPU exception"
 
 echo "== 3. UEFI boot (VirtIO-GPU, DRM/KMS)"

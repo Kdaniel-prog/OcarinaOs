@@ -7,6 +7,9 @@
 
 /* 1 if [address, address + length) is a non-NULL range inside user space; touches nothing. */
 int     user_range_valid(uint64_t address, uint64_t length);
+/* 1 if IRETQ can return to the frame: user CS and SS, RIP inside user space. Checked last on every return (SEC-1). */
+struct trap_frame;
+int     user_register_state_valid(const struct trap_frame *frame);
 /* The copies return 0, or -EFAULT (-14) when any byte is outside user space or unmapped. */
 int     copy_from_user(void *destination, uint64_t user_source, uint64_t length);
 int     copy_to_user(uint64_t user_destination, const void *source, uint64_t length);
