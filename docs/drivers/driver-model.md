@@ -13,8 +13,10 @@ that `/sys` reads the same as on Linux, which is what libdrm, libinput, udev and
   interface, block device, network interface), so no extra allocation. Reference counted: `device_add` takes one for
   the tree, each child holds one on its parent, `release` frees the containing object.
 - **`bus_type_t`**: `match` (returns the driver's ID entry), `uevent`, bus power callbacks, common attributes.
-- **`device_driver_t`**: name, bus, ID table, `probe` (0 binds, `-ENODEV` lets the next driver try), `remove`,
-  `power` (`suspend`/`resume`, the Linux `dev_pm_ops` subset in use).
+- **`device_driver_t`**: name, bus, ID table, `probe` (0 binds, `-ENODEV` lets the next driver try, any other `-errno` is
+  logged as `[device] <name>: driver <driver> failed to attach (-N)` and the next driver tries), `remove`, `shutdown`,
+  `power` (`suspend`/`resume`, the Linux `dev_pm_ops` subset in use). The state a driver needs later (suspend, resume,
+  shutdown) goes in `device->driver_data`.
 - **`device_class_t`**: `drm`, `net`, `block`, `sound`, `mem`, `input`. A class device gets `/sys/class/<class>/<name>`,
   `subsystem` and `device` links, and with a device number `dev` plus `/sys/dev/{char,block}/M:m`. The class's
   `node_directory` (`dri`, `snd`, `input`) prefixes DEVNAME, as Linux's class `devnode` does.
@@ -43,7 +45,7 @@ interfaces, disks) hang below it, as Linux drivers pass `&pdev->dev` as the pare
 | `pci` | every enumerated function, below `pci0000:<bus>` or its bridge | `pci_device_id_t`: vendor, device (`PCI_ANY_ID`), masked class |
 | `virtio` | `virtioN` added by the `virtio-pci` driver below each virtio PCI function it serves | virtio device ID (net 1, block 2, GPU 16, sound 25) |
 | `usb` | `<bus>-<ports>` devices below `usbN` (the xHCI root hub), `<device>:<configuration>.<interface>` interfaces | interface class; the four class drivers keep their `probe(usb_device, interface)` |
-| `acpi` | namespace devices with a `_HID`, below `LNXSYSTM:00`, named `<HID>:<instance>` | `_HID` strings (no driver yet: PWR-7) |
+| `acpi` | namespace devices with a `_HID`, thermal zones (`LNXTHERM`) and display outputs with `_BCL` and `_BCM` (`LNXVIDEO`), below `LNXSYSTM:00`, named `<HID>:<instance>` | `_HID` strings; drivers `battery` (`PNP0C0A`), `ac` (`ACPI0003`), `thermal` (`LNXTHERM`), `video` (`LNXVIDEO`) |
 
 The `virtio-pci` driver only claims the device types OcarinaOs drives itself, so virtio-rng stays free for the
 Linux driver shim. The ATA PIO driver probes the legacy ISA ports and has no bus device; its disks sit under
@@ -62,15 +64,40 @@ unmodified udevd: [architecture.md](../architecture.md#devices-driver-model-sys-
 `device_power_debug_cycle()` suspends every device in reverse registration order (children before parents) and resumes
 them in registration order, like Linux's `dpm_list`. Per device: the driver's `suspend`, then the bus's; resume runs
 the other way round. The PCI bus saves the 64-byte header, MSI and the MSI-X table, puts the function in **D3hot only
-when its driver has `resume`** (others keep power and state), and restores in Linux `pci_restore_state` order
-(header from the top down, command last, after waiting 10 ms out of D3hot). No driver implements `resume` yet.
+when its driver has `resume`** (others keep power and state; the log shows `[PM] <function> entered D3hot`), and
+restores in Linux `pci_restore_state` order (header from the top down, command last, after waiting 10 ms out of D3hot).
+
+Drivers with `suspend` and `resume` (the controller loses its state, so resume programs everything again from the
+memory the driver kept): e1000, e1000e (shared core `e1000_quiesce`/`e1000_restore`), igc, r8169, RTL8139 (the NICs reset,
+program their rings and station address, unmask interrupts), AHCI (ports stopped, HBA reset, links brought up and
+engines started again) and NVMe (normal shutdown, then the admin and I/O queues rebuilt as after a timeout). The
+virtio devices, xHCI, HDA and the other drivers have no `resume` yet, so their functions keep D0.
 
 `/sys/power/pm_test` takes Linux's levels (`none core processors platform devices freezer`); with `devices`,
-`echo mem > /sys/power/state` runs the device cycle and returns, as Linux's PM test does. Real sleep states are PWR-6.
-Boot test: step 6 runs the cycle, then reads a sector of `/dev/sda` and pings the gateway
-(`OCARINA-DEVICE-POWER-CYCLE-OK`).
+`echo mem > /sys/power/state` syncs the filesystems, flushes the disks, holds the block I/O lock (so no transfer reaches a
+suspended disk), runs the device cycle and returns, as Linux's PM test does. Real sleep states are PWR-6.
+Boot tests: step 6 runs the cycle with the e1000, then reads a sector of `/dev/sda` and pings the gateway
+(`OCARINA-DEVICE-POWER-CYCLE-OK`); step 20 runs it on q35 and reads a sector from the AHCI disk and an NVMe disk and pings
+through the e1000e and RTL8139 (`OCARINA-DEVICE-POWER-{AHCI,NVME,E1000E,RTL8139}-OK`).
+
+## Shutdown
+`device_shutdown_all()` (called by `system_power_down` after the filesystems synced and the disks flushed, and before
+`kexec`) walks the devices children first. A bound driver's `shutdown` stops its hardware (NIC reset or receive and transmit
+off, AHCI ports stopped, NVMe controller shut down, xHCI halted and reset, HDA in reset), then the bus's `shutdown` runs: PCI
+clears Bus Master Enable, so no function writes to memory afterwards. The log line `[device] shutdown hooks ran for N devices`
+precedes ACPI S5 (step 20 checks it). Virtio devices and drivers without a hook are covered by the PCI bus-master clear.
+
+## ACPI devices
+The battery, AC adapter, thermal zone and video output drivers bind to the `acpi` bus devices of their namespace nodes
+(`/sys/bus/acpi/drivers/{battery,ac,thermal,video}`). The power_supply class devices send Linux's uevent variables
+(`POWER_SUPPLY_NAME`, `TYPE`, `STATUS`, `PRESENT`, `TECHNOLOGY`, `CAPACITY`, `CAPACITY_LEVEL`, `ONLINE`), and a `change`
+uevent whenever the percent or state of a battery or the AC state changes (what UPower listens for). The video driver
+makes `/sys/class/backlight/acpi_videoN` (`brightness` as an index into the `_BCL` levels, `actual_brightness` from `_BQC`,
+`max_brightness`, `type` firmware), sends `KEY_BRIGHTNESSUP`/`KEY_BRIGHTNESSDOWN` on Notify 0x86/0x87 from a "Video Bus"
+evdev device and writes the last level again on resume.
 
 ## Not done yet
-- Driver `shutdown` hooks (PWR-2), runtime PM, the shim's `dev_pm_ops` mapping for Linux drivers, driver `resume`
-  implementations.
-- Probes of the converted drivers report success even when their attach fails (their attach functions return void).
+- Runtime PM (no driver idles its device by itself), the shim's `dev_pm_ops` mapping for Linux drivers (the shim has its
+  own device model and does not bind `device_t` yet; needs the fetched `third_party/linux` to build).
+- `resume` for virtio (the transport needs a restore-queue call), xHCI, HDA, USB class drivers and the display drivers;
+  a block and network quiesce for a real sleep state (PWR-6).

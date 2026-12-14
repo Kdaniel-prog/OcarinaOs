@@ -63,6 +63,15 @@ Every Ethernet interface starts DHCP at boot; in QEMU's user network the lease l
 `[DHCP] eth1 (rtl8139): IP=10.0.2.15/24 gateway 10.0.2.2 lease 86400 s` proves that the NIC transmits and receives,
 and `make test` checks it for e1000, virtio-net, RTL8139 and e1000e (see [../testing.md](../testing.md)).
 
+## Power (driver model hooks)
+e1000, e1000e, igc, r8169 and RTL8139 have `suspend`, `resume` and `shutdown` ([driver-model.md](driver-model.md#power)):
+suspend and shutdown stop receive, transmit and interrupts (igc and r8169 reset the chip), resume resets the chip again
+(e1000e with its software flag and driver-loaded handshake), writes the station address back (a changed MAC survives)
+and programs the same descriptor memory again. Frames sent while suspended are lost; the NIC reads as absent
+(all-ones registers) until resume. virtio-net has no `resume` yet (its function keeps D0); shutdown stops its DMA
+through the PCI bus-master clear. QEMU runs e1000, e1000e and RTL8139 through the cycle (step 20); igc and r8169 are
+compiled and reviewed only (QEMU 11.1 has no `igc` or RTL8168 model here), so they stay NOT VERIFIED.
+
 ## Shared driver helpers (`hal/net/network_driver.c`)
 `network_drivers_probe_all()` registers the drivers with the driver model (called from `kmain`); each has a PCI ID
 table (virtio-net matches virtio ID 1 on the virtio bus) and its interface appears in `/sys/class/net`
