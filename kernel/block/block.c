@@ -125,6 +125,17 @@ int block_flush(block_device_t *device) {
     return result;
 }
 
+/* Takes the I/O lock for good, so no transfer can reach a disk after its shutdown (Linux device_shutdown). */
+void block_shutdown_all(void) {
+    sleep_lock_acquire(&block_bounce_lock);
+    for (int index = 0; index < block_devices_registered; index++) {
+        block_device_t *device = &block_devices[index];
+        if (!device->name[0] || device->parent) continue;
+        if (device->flush) device->flush(device);
+        if (device->shutdown) device->shutdown(device);
+    }
+}
+
 static void block_log_prefix(const block_device_t *device) {
     serial_puts("[");
     serial_puts(device->driver_name);

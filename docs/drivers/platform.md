@@ -23,12 +23,10 @@ The RSDP comes from the Limine RSDP request. The parser uses the XSDT when the R
 the RSDT, and it checks every checksum. `acpi_platform()` returns what it found:
 - **MADT**: LAPIC address (with the 64-bit override entry), enabled CPUs (xAPIC and x2APIC entries), IOAPICs, and
   interrupt source overrides (ISA IRQ → GSI, polarity, trigger).
-- **FADT**: PM1a/PM1b control ports, SMI command port, reset register. `acpi_power_off()` enters S5. `acpi_reset()`
-  writes the reset register, then pulses the 8042 reset line.
 - **MCFG**: ECAM regions. **HPET**: base address; `hal/platform/hpet.c` runs its main counter, the clock source when
   the TSC is not invariant.
 
-The S5 sleep type still comes from a byte scan of the DSDT for the `\_S5` package (PWR-2 moves it to the interpreter).
+The FADT (power management registers, reset register, button flags) is read by uACPI, not by this parser.
 
 ### AML interpreter (uACPI, `hal/platform/acpi_interpreter.c`)
 [uACPI](https://github.com/uACPI/uACPI) 7.0.0 (MIT) is vendored unchanged in `third_party/uacpi/` and built with the
@@ -90,6 +88,33 @@ first IRQ descriptor of `_PRS` is narrowed to the possible IRQ with the lowest p
 and cascade never, serial/parallel/RTC rarely, mouse/FPU/IDE seldom, 9-11 preferred, plus one share per link and for
 the SCI) and written with `_SRS`, then `_CRS` is read again: `[ACPI] interrupt link enabled through _SRS on IRQ n`.
 SeaBIOS and OVMF enable every link on QEMU, so this path runs on real machines only.
+
+## Shutdown and reboot (`kernel/core/system_power.c`, `hal/platform/acpi_power.c`)
+`reboot(2)` (syscall 169) follows Linux `kernel/reboot.c`: `EPERM` unless uid 0 (CAP_SYS_BOOT), `EINVAL` for a wrong
+magic pair (`0xfee1dead` and one of the four dates), then the command: `RESTART`, `RESTART2` (the string must be
+readable), `HALT`, `POWER_OFF`; `CAD_ON`/`CAD_OFF` return 0, `SW_SUSPEND` is `ENOSYS` (no hibernation yet, GAP-3),
+anything else `EINVAL`. Like Linux the syscall itself neither signals processes nor unmounts: init or busybox does
+that and calls `sync()` first.
+
+`system_power_down(action)` is the kernel half (Linux `kernel_power_off`/`kernel_restart`), run once, in thread context:
+1. Move to CPU 0 (Linux `migrate_to_reboot_cpu`), log `[POWER] powering off` / `restarting` / `halting`.
+2. `vfs_sync_all()`: dirty pages, every filesystem's sync (journal commit, FAT clean flag) and the disk cache flushes.
+3. `block_shutdown_all()`: flushes every disk, calls its `shutdown` hook (NVMe: normal shutdown through `CC.SHN`,
+   waiting up to 5 s for `CSTS.SHST`; the status is re-read once per tick because NVMe gives no interrupt for it), then
+   keeps the block I/O lock so nothing reaches a disk again (Linux `device_shutdown`).
+4. Power-off only: `uacpi_prepare_for_sleep_state(S5)` runs `_PTS(5)` and reads `\_S5` through the interpreter.
+5. `smp_stop_other_cpus()`: an IPI halts the other CPUs, which leave the online mask (Linux `stop_other_cpus`).
+6. The machine, in Linux's x86 order. Power-off: ACPI S5 (`uacpi_enter_sleep_state`, `[ACPI] entering S5 (power
+   off)`), then EFI `ResetSystem(EfiResetShutdown)`, then halt. Restart: the FADT reset register (`uacpi_reboot`: I/O,
+   memory or PCI configuration space), the 8042 reset pulse, EFI `ResetSystem(EfiResetCold)`, then a triple fault.
+   Restart to firmware setup (F2 in the boot countdown) first sets `OsIndications` `BOOT_TO_FW_UI`.
+
+Power button: the press goes to its evdev node (`KEY_POWER`) for the desktop to act on. If no open file reads that
+node, the kernel falls back like Linux `orderly_poweroff`: a kernel thread sends SIGTERM to every process, waits 1 s
+(busybox init's grace time), sends SIGKILL, then runs `system_power_down(SYSTEM_POWER_OFF)`.
+
+Not done yet: shutdown hooks for network cards and other DMA devices (they come with the driver model, PWR-3), and
+the DHCPRELEASE the network stack wants to send before power-off (NET-4 has no hook for it yet).
 
 ## Interrupt vectors
 | Vector | Use |
@@ -216,7 +241,9 @@ or device interrupts at all ([../scheduler.md](../scheduler.md#measured-qemu-q35
 Step 10 tests the scheduler, SMP and timers ([../testing.md](../testing.md)). Step 17 adds a second HDA controller
 with MSI turned off on q35 and checks that its INTx line comes from `_PRT` and that it plays. Steps 2 and 3 cover the
 same code paths on `pc` (port I/O PCI, one CPU) and UEFI. These were checked by hand and are not in the suite: PS/2
-keyboard and mouse IRQs through the IOAPIC (keys and mouse moves sent from the QEMU monitor), `acpi_power_off` on `pc`
-and q35 (QEMU exits), and a wait-queue wake-up from the keyboard IRQ.
-Step 18 boots q35 with a QMP socket and sends `system_powerdown` once the compositor listens: the fixed power button
-must reach the ACPI thread (`[ACPI] power button pressed`).
+keyboard and mouse IRQs through the IOAPIC (keys and mouse moves sent from the QEMU monitor), busybox `reboot -f` on
+`pc`, q35 and UEFI (QEMU with `-no-reboot` exits after `[POWER] restarting`), the power button on UEFI and with 4 CPUs,
+and a wait-queue wake-up from the keyboard IRQ.
+Step 6 ends with busybox `poweroff -f`: `[POWER] powering off`, `[ACPI] entering S5`, then the host checks that the
+FAT32 image has its clean flag and passes `fsck.fat -n`. Step 18 boots q35 with a QMP socket and sends
+`system_powerdown` once the compositor listens: nobody reads the power button, so the kernel fallback powers off.

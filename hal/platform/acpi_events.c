@@ -2,6 +2,7 @@
 #include "acpi_interpreter.h"
 #include "serial.h"
 #include "input/evdev.h"
+#include "../../kernel/core/system_power.h"
 #include <uacpi/acpi.h>
 #include <uacpi/event.h>
 #include <uacpi/notify.h>
@@ -46,6 +47,7 @@ static void button_press(acpi_button_t *button) {
     evdev_emit(button->input, EV_SYN, SYN_REPORT, 0);
     evdev_emit(button->input, EV_KEY, button->key, 0);
     evdev_emit(button->input, EV_SYN, SYN_REPORT, 0);
+    if (button == &power_button && !evdev_has_readers(button->input)) system_power_key_fallback();
 }
 
 static void button_press_work(void *context) {

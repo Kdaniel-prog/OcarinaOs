@@ -20,5 +20,7 @@ void evdev_set_axis(evdev_device_t *device, uint16_t code, int32_t minimum, int3
 int  evdev_register(evdev_device_t *device);
 /* Thread context only. EV_SYN wakes readers. */
 void evdev_emit(evdev_device_t *device, uint16_t type, uint16_t code, int32_t value);
+/* Some open file reads the device (the power button's kernel fallback asks). */
+int  evdev_has_readers(const evdev_device_t *device);
 /* Removes the node (or frees a device that was never registered); the memory goes when the last open file closes. */
 void evdev_unregister(evdev_device_t *device);

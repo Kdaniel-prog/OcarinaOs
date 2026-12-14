@@ -2,6 +2,7 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/vfs/devfs.h"
 #include "../../kernel/lib/random.h"
+#include "../../kernel/core/system_power.h"
 #include <stddef.h>
 
 extern volatile uint64_t tick_count;
@@ -16,6 +17,20 @@ extern volatile uint64_t tick_count;
 #define SHM_NAME_MAX      64
 #define RANDOM_CHUNK_BYTES 256
 #define MAXIMUM_TRANSFER_BYTES 0x7FFFF000ULL   /* Linux MAX_RW_COUNT */
+/* include/uapi/linux/reboot.h */
+#define LINUX_REBOOT_MAGIC1         0xfee1deadu
+#define LINUX_REBOOT_MAGIC2         672274793u
+#define LINUX_REBOOT_MAGIC2A        85072278u
+#define LINUX_REBOOT_MAGIC2B        369367448u
+#define LINUX_REBOOT_MAGIC2C        537993216u
+#define LINUX_REBOOT_CMD_RESTART    0x01234567u
+#define LINUX_REBOOT_CMD_HALT       0xCDEF0123u
+#define LINUX_REBOOT_CMD_CAD_ON     0x89ABCDEFu
+#define LINUX_REBOOT_CMD_CAD_OFF    0x00000000u
+#define LINUX_REBOOT_CMD_POWER_OFF  0x4321FEDCu
+#define LINUX_REBOOT_CMD_RESTART2   0xA1B2C3D4u
+#define LINUX_REBOOT_CMD_SW_SUSPEND 0xD000FCE2u
+#define REBOOT_COMMAND_LENGTH       256
 
 static const char *const system_name = "Linux";
 static const char *const node_name   = "ocarina";
@@ -111,11 +126,37 @@ static int64_t sys_shm_create(uint64_t name_address, uint64_t size) {
     return fd_install(linux_current_process()->files, file, 0, 0);
 }
 
+static int reboot_magic_valid(uint32_t magic1, uint32_t magic2) {
+    return magic1 == LINUX_REBOOT_MAGIC1 && (magic2 == LINUX_REBOOT_MAGIC2 || magic2 == LINUX_REBOOT_MAGIC2A ||
+                                             magic2 == LINUX_REBOOT_MAGIC2B || magic2 == LINUX_REBOOT_MAGIC2C);
+}
+
+/* Linux kernel/reboot.c order: CAP_SYS_BOOT (EPERM), magic (EINVAL), command; nothing kills processes or syncs first. */
+static int64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t command, uint64_t argument) {
+    if (linux_current_process()->uid != 0) return -EPERM;
+    if (!reboot_magic_valid((uint32_t)magic1, (uint32_t)magic2)) return -EINVAL;
+    char restart_command[REBOOT_COMMAND_LENGTH];
+    switch ((uint32_t)command) {
+    case LINUX_REBOOT_CMD_RESTART:   system_power_down(SYSTEM_POWER_RESTART);
+    case LINUX_REBOOT_CMD_HALT:      system_power_down(SYSTEM_POWER_HALT);
+    case LINUX_REBOOT_CMD_POWER_OFF: system_power_down(SYSTEM_POWER_OFF);
+    case LINUX_REBOOT_CMD_RESTART2:
+        // The command string goes to the firmware on some architectures; x86 only checks that it is readable.
+        if (copy_string_from_user(restart_command, argument, sizeof(restart_command) - 1) < 0) return -EFAULT;
+        system_power_down(SYSTEM_POWER_RESTART);
+    case LINUX_REBOOT_CMD_CAD_ON:
+    case LINUX_REBOOT_CMD_CAD_OFF:   return 0;   // no Ctrl-Alt-Del handling exists to switch
+    case LINUX_REBOOT_CMD_SW_SUSPEND: return -ENOSYS;   // a kernel without CONFIG_HIBERNATION (GAP-3)
+    default:                         return -EINVAL;
+    }
+}
+
 void linux_register_system_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 63,  sys_uname);
     SYSCALL(table, 97,  sys_getrlimit);
     SYSCALL(table, 99,  sys_sysinfo);
     SYSCALL(table, 160, sys_setrlimit);
+    SYSCALL(table, 169, sys_reboot);
     SYSCALL(table, 302, sys_prlimit64);
     SYSCALL(table, 318, sys_getrandom);
     SYSCALL(table, 400, sys_shm_create);

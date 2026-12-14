@@ -8,6 +8,7 @@
 #include "platform/limine_requests.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
+#include "cpu/poll.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include <stddef.h>
@@ -86,4 +87,23 @@ void smp_initialize(void (*idle)(void)) {
     serial_puts("[SMP] ");
     serial_put_decimal(online_cpu_count());
     serial_puts(" CPUs online, threads run on all of them\n");
+}
+
+#define STOP_TIMEOUT_MILLISECONDS 1000   /* Linux native_stop_other_cpus waits one second */
+
+/* Leaving the online mask keeps TLB shootdowns from waiting for a halted CPU. */
+static void stop_this_cpu(void *context) {
+    (void)context;
+    __atomic_and_fetch(&per_cpu_online_mask, ~(1ULL << per_cpu_current()->index), __ATOMIC_SEQ_CST);
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
+void smp_stop_other_cpus(void) {
+    uint64_t self = 1ULL << per_cpu_current()->index;
+    if (per_cpu_online_mask == self) return;
+    int vector = idt_allocate_vector(stop_this_cpu, NULL);
+    if (vector < 0) return;
+    for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++)
+        if ((per_cpu_online_mask & ~self) & (1ULL << cpu)) local_apic_send_ipi(per_cpu_blocks[cpu].local_apic_id, (uint8_t)vector);
+    if (!SLEEP_UNTIL(per_cpu_online_mask == self, STOP_TIMEOUT_MILLISECONDS)) serial_puts("[SMP] some CPUs did not stop\n");
 }

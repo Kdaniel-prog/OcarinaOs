@@ -37,7 +37,7 @@ NASMFLAGS := -f elf64
 
 # ── Kernel sources ────────────────────────────────────────────────────────────
 
-C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_protector.c \
+C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_protector.c kernel/core/system_power.c \
             hal/platform/serial.c \
             hal/display/fb.c \
             hal/display/gfx.c \
@@ -67,6 +67,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/platform/acpi_pci_routing.c \
             hal/platform/acpi_embedded_controller.c \
             hal/platform/acpi_events.c \
+            hal/platform/acpi_power.c \
             hal/platform/io_apic.c \
             hal/platform/system_timer.c \
             hal/platform/hpet.c \

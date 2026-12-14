@@ -22,3 +22,9 @@ int  acpi_interpreter_ready(void);
 void acpi_work_schedule(acpi_work_t *work);
 /* Finds the ECDT or PNP0C09 controller and installs its address space and GPE handlers; before namespace initialization. */
 void acpi_embedded_controller_initialize(void);
+/* Runs _PTS(5) and reads \_S5 through the interpreter; 0 when S5 cannot be entered. Thread context, before other CPUs stop. */
+int  acpi_power_off_prepare(void);
+/* Enters S5 after acpi_power_off_prepare; returns only on failure. */
+void acpi_power_off(void);
+/* Writes the FADT reset register (I/O, memory or PCI configuration space); returns when there is none or it failed. */
+void acpi_reset(void);

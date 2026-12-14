@@ -72,6 +72,7 @@ struct evdev_device {
     vnode_t      *vnode;
     int           number;
     int           gone;
+    uint32_t      open_files;
     linux_wait_queue_t queue;   /* readers poll it; interrupt handlers defer the wake-up */
     char          name[EVDEV_NAME_LENGTH];
     input_id_t    id;
@@ -175,8 +176,18 @@ static void evdev_free(evdev_device_t *device) {
 
 static int evdev_open(vnode_t *vnode, struct open_file *file) {
     (void)file;
-    return ((evdev_device_t *)vnode->private)->gone ? -ENODEV : 0;
+    evdev_device_t *device = vnode->private;
+    if (device->gone) return -ENODEV;
+    __atomic_add_fetch(&device->open_files, 1, __ATOMIC_RELAXED);
+    return 0;
 }
+
+static void evdev_close(vnode_t *vnode, struct open_file *file) {
+    (void)file;
+    __atomic_sub_fetch(&((evdev_device_t *)vnode->private)->open_files, 1, __ATOMIC_RELAXED);
+}
+
+int evdev_has_readers(const evdev_device_t *device) { return __atomic_load_n(&device->open_files, __ATOMIC_RELAXED) != 0; }
 
 /* After unplug the node is unlinked; open files and dentries keep the device until the last reference. */
 static void evdev_release(vnode_t *vnode) {
@@ -264,7 +275,7 @@ static int64_t evdev_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) 
 }
 
 static vnode_ops_t evdev_operations = {
-    .open = evdev_open, .release = evdev_release, .read = evdev_read, .poll = evdev_poll, .ioctl = evdev_ioctl,
+    .open = evdev_open, .close = evdev_close, .release = evdev_release, .read = evdev_read, .poll = evdev_poll, .ioctl = evdev_ioctl,
 };
 
 static void node_name(char name[12], int number) {

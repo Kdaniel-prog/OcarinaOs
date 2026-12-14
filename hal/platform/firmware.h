@@ -1,8 +1,7 @@
+/* hal/platform/firmware.h — UEFI runtime services used at shutdown: OsIndications and ResetSystem (BOOT-3 rewrites them). */
 #pragma once
 
-/* Boot to UEFI firmware setup (BIOS) on next reset.
- * Falls back to a cold reboot if no EFI runtime is available. */
-void firmware_enter_setup(void);
-
-/* Power off the machine (ACPI S5 / EFI shutdown). */
-void firmware_shutdown(void);
+/* Final shutdown stage only (it switches to the firmware page map): sets OsIndications BOOT_TO_FW_UI; 0 without EFI. */
+int  firmware_request_setup(void);
+/* EFI ResetSystem with shutdown or a cold reset; returns only without EFI runtime services. */
+void firmware_reset(int power_off);

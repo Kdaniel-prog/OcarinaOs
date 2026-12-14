@@ -216,6 +216,7 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define SIGBUS     7
 #define SIGFPE     8
 #define SIGKILL    9
+#define SIGTERM   15
 #define SIGSEGV   11
 #define SIGPIPE   13
 #define SIGCHLD   17

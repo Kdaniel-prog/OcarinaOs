@@ -622,6 +622,12 @@ static int64_t sys_kill(int64_t pid, uint64_t signal) {
     return found ? 0 : -ESRCH;
 }
 
+void signal_send_all_processes(int signal) {
+    signal_information_t information = { .code = SI_KERNEL };
+    for (linux_process_t *target = linux_process_table(); target; target = target->next_in_table)
+        if (!target->zombie) signal_send_process(target, signal, &information);
+}
+
 static int64_t send_to_thread(int64_t group, int64_t tid, uint64_t signal, const signal_information_t *information) {
     if (tid <= 0 || (signal && !signal_valid(signal))) return -EINVAL;
     linux_thread_t *target = linux_thread_find((int32_t)tid);

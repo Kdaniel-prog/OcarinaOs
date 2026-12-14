@@ -144,6 +144,8 @@ int              signal_send_thread(linux_thread_t *thread, int signal, const si
 int              signal_send_process(linux_process_t *process, int signal, const signal_information_t *information);
 /* Frees the queued real-time instances (thread or process teardown). */
 void             signal_pending_clear(signal_pending_t *pending, linux_process_t *process);
+/* Shutdown fallback: sends signal to every live process, as from the kernel (SI_KERNEL). */
+void             signal_send_all_processes(int signal);
 void             signal_force(linux_thread_t *thread, int signal, const signal_information_t *information);
 void             signal_reset_on_exec(linux_process_t *process);
 signal_handlers_t *signal_handlers_copy(const signal_handlers_t *source);

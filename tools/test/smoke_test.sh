@@ -129,6 +129,8 @@ abi_checks=(
     "OCARINA-FAT32-READ-OK|FAT32: read a long-name file"
     "OCARINA-FAT-WRITE-OK|FAT32: write and read back"
     "OCARINA-BUSYBOX-OK|busybox sh runs"
+    "[POWER] powering off|reboot(2): busybox poweroff -f starts the orderly power-off"
+    "[ACPI] entering S5 (power off)|power-off: _PTS(5) and S5 through uACPI"
 )
 leak_checks=(
     "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, TCP and UDP on loopback, mmap, files, file locks, DRM buffers, threads racing on one DRM file"
@@ -223,10 +225,12 @@ fault_checks=(
     "[alsa-test] card 1: mixer and playback|ALSA raw-ioctl test reaches card 1"
     "[alsa-test] all checks passed|ALSA raw-ioctl test on both HDA cards"
 )
-# Step 18: QMP system_powerdown once the compositor runs; QEMU q35 raises the ACPI fixed power button event.
+# Step 18: QMP system_powerdown once the compositor runs; QEMU q35 raises the ACPI fixed power button, nobody reads it, so the kernel powers off.
 power_checks=(
     "[ACPI] events enabled, power button on /dev/input|ACPI: GPEs finalized, fixed power button is an evdev device"
     "[ACPI] power button pressed|ACPI: QMP system_powerdown raises the power button event"
+    "[POWER] no program reads the power button: shutting down|power button: kernel fallback when no program reads the key"
+    "[ACPI] entering S5 (power off)|power button: SIGTERM, SIGKILL, sync, then ACPI S5"
 )
 VENUS_DEVICE="virtio-vga-gl,blob=true,hostmem=1G,venus=true"
 
@@ -306,6 +310,18 @@ check_filesystem_images() {  # check_filesystem_images <directory>
     fi
     rm -f "$partition"
     unset LD_LIBRARY_PATH
+}
+
+# FAT32 FAT[1] bit 27 is the clean-shutdown flag (fatgen103); the driver sets it when it syncs, so poweroff must leave it set.
+fat32_clean() {           # fat32_clean <image>
+    python3 - "$1" <<'PYTHON'
+import struct, sys
+with open(sys.argv[1], "rb") as image:
+    boot = image.read(512)
+    sector_size, reserved = struct.unpack_from("<HxH", boot, 11)
+    image.seek(sector_size * reserved + 4)
+    sys.exit(0 if struct.unpack("<I", image.read(4))[0] & 0x08000000 else 1)
+PYTHON
 }
 
 # The step-6 disks (glibc test program, busybox, ext4 + FAT32 images) build while the kernel compiles.
@@ -572,6 +588,12 @@ if [ "$disks_ready" -eq 1 ]; then
     report_checks "$work_directory/abi.log" "${abi_checks[@]}"
     grep -a 'OCARINA-ABI-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
     expect_no_crash "$work_directory/abi.log" "no CPU exception (Linux ABI)"
+    if fat32_clean "$work_directory/fat32.img"; then report PASS "FAT32 clean flag set after poweroff -f"; else report FAIL "FAT32 clean flag set after poweroff -f"; fi
+    if "$(find "$work_directory/tools" -name fsck.fat -type f | head -1)" -n "$work_directory/fat32.img" >/dev/null 2>&1; then
+        report PASS "host fsck.fat: FAT32 volume clean after poweroff -f"
+    else
+        report FAIL "host fsck.fat: FAT32 volume clean after poweroff -f"
+    fi
 else
     report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
     tail -5 "$work_directory/disks.log"
@@ -688,7 +710,7 @@ else
     tail -5 "$work_directory/faults_build.log"
 fi
 
-echo "== 18. ACPI events (q35: uACPI fixed power button through QMP system_powerdown)"
+echo "== 18. ACPI power button and power-off (q35: QMP system_powerdown)"
 report_checks "$work_directory/power.log" "${power_checks[@]}"
 expect_no_crash "$work_directory/power.log" "no CPU exception (ACPI events)"
 

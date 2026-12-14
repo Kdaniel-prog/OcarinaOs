@@ -12,12 +12,11 @@
 #include "display/font_atlas.h"
 #include "platform/serial.h"
 #include "input/kbd.h"
-#include "platform/firmware.h"
+#include "../core/system_power.h"
 #include "assets/images/logo_data.h"
 #include "assets/images/title_text.h"
 #include "sched/sched.h"
 #include "platform/system_timer.h"
-#include "vfs/vfs.h"
 #include <stdint.h>
 
 
@@ -220,8 +219,7 @@ static volatile int firmware_setup_requested;
 static void firmware_setup_request(void) { firmware_setup_requested = 1; }
 
 static void reboot_to_firmware_setup(void) {
-    vfs_sync_all();
-    firmware_enter_setup();
+    system_power_down(SYSTEM_POWER_RESTART_TO_FIRMWARE_SETUP);
 }
 
 static void bios_wait_countdown(int secs) {
