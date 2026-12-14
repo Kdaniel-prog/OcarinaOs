@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include "net.h"
 
-#define NETWORK_INTERFACE_MAXIMUM      9        /* lo + 8 devices */
+#define NETWORK_INTERFACE_MAXIMUM      32       /* lo + 31 devices */
 #define NETWORK_INTERFACE_NAME_LENGTH  16
 #define ETHERNET_MINIMUM_FRAME_LENGTH  60
 #define ETHERNET_MAXIMUM_FRAME_LENGTH  1514
@@ -35,6 +35,7 @@ typedef struct {
     int  (*send)(network_interface_t *interface, const uint8_t *frame, uint16_t length);
     int  (*poll)(network_interface_t *interface, int budget);
     void (*read_link)(network_interface_t *interface, network_link_t *link);
+    int  (*set_up)(network_interface_t *interface, int up);   /* optional: the device opens or closes itself; may sleep */
 } network_driver_operations_t;
 
 /* Counters in the order of Linux struct rtnl_link_stats64 (the first eight fields). */
@@ -59,7 +60,7 @@ typedef struct {
 struct dhcp_client;
 
 struct network_interface {
-    int                                index;         /* Linux ifindex: lo = 1, devices from 2 */
+    int                                index;         /* Linux ifindex: lo = 1, then one increasing space shared with the Linux driver shim */
     char                               name[NETWORK_INTERFACE_NAME_LENGTH];
     const char                        *driver_name;
     uint8_t                            mac_address[MAC_ADDRESS_LENGTH];
@@ -81,8 +82,22 @@ struct network_interface {
 
 typedef void (*network_receive_handler_t)(network_interface_t *interface, const uint8_t *frame, uint32_t length);
 
+/* What a driver registers; name NULL takes the next eth<N>. */
+typedef struct {
+    const char                        *driver_name;
+    const char                        *name;
+    const uint8_t                     *mac_address;
+    const network_driver_operations_t *operations;
+    void                              *driver_context;
+} network_interface_description_t;
+
+network_interface_t *network_interface_add(const network_interface_description_t *description);
 network_interface_t *network_interface_register(const char *driver_name, const uint8_t mac_address[MAC_ADDRESS_LENGTH],
                                                 const network_driver_operations_t *operations, void *driver_context);
+/* Removes a device interface: address, routes, DHCP client and queued frames go, RTM_DELLINK is announced, the memory is freed. */
+void network_interface_unregister(network_interface_t *interface);
+/* The next free Linux ifindex, for devices that are not interfaces of this stack (Linux radiotap monitors); -1 when exhausted. */
+int  network_interface_allocate_index(void);
 network_interface_t *network_interface_loopback(void);
 void network_interface_set_receive_handler(network_receive_handler_t handler);
 /* Driver context: the frame is only valid during the call. */
@@ -103,7 +118,10 @@ void network_interface_refresh_links(void);
 
 uint32_t network_interface_flags(const network_interface_t *interface);   /* Linux IFF_* as reported to userspace */
 int  network_interface_is_running(const network_interface_t *interface);  /* administratively up with carrier */
+/* 0 or a negative errno; a driver set_up() may sleep and remove the interface, so callers must not use it afterwards. */
 int  network_interface_set_up(network_interface_t *interface, int up);
+/* The device itself went up or down (Linux dev_open, dev_close): records IFF_UP and announces the change. */
+void network_interface_set_administrative_up(network_interface_t *interface, int up);
 int  network_interface_set_mtu(network_interface_t *interface, uint32_t mtu);
 /* An address to set; lifetimes in seconds, 0 = forever. */
 typedef struct {
@@ -130,6 +148,7 @@ typedef enum {
     NETWORK_CHANGE_LINK,
     NETWORK_CHANGE_ADDRESS_ADDED,
     NETWORK_CHANGE_ADDRESS_REMOVED,
+    NETWORK_CHANGE_REMOVED,
 } network_change_t;
 void network_interface_changed(network_interface_t *interface, network_change_t change);
 /* One extra listener for every change (the netlink sockets); NULL removes it. */

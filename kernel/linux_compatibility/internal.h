@@ -9,6 +9,9 @@ struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument)
 void linux_compatibility_task_main(void *argument);
 /* Sets "current" to the calling thread's task; call on every entry into Linux code and after bridge calls that sleep. */
 struct task_struct *linux_compatibility_current_refresh(void);
+/* Brackets a call from OcarinaOs into Linux code; a thread without a task gets one until the matching leave. NULL when out of memory. */
+struct task_struct *linux_compatibility_call_enter(void);
+void linux_compatibility_call_leave(struct task_struct *task);
 /* set_current_state with a real memory barrier, for sleepers that check a condition another CPU sets. */
 void linux_compatibility_set_current_state(unsigned int state);
 bool linux_compatibility_event_thread_start(void);

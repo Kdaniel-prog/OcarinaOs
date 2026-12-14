@@ -5,6 +5,7 @@
 #include "../../kernel/vfs/vfs.h"
 #include "../../kernel/block/block.h"
 #include "../../kernel/linux/task.h"
+#include "../../kernel/net/core/net.h"
 #include "platform/acpi_interpreter.h"
 #include "platform/firmware.h"
 #include "platform/serial.h"
@@ -75,6 +76,7 @@ void system_power_down(system_power_action_t action) {
         for (;;) sched_block_current(0);   // another thread already runs the shutdown
     move_to_reboot_cpu();
     serial_puts(action_messages[action]);
+    network_shutdown();
     if (vfs_sync_all() < 0) serial_puts("[POWER] a filesystem failed to sync\n");
     block_shutdown_all();
     if (action == SYSTEM_POWER_OFF && !acpi_power_off_prepare()) serial_puts("[POWER] no ACPI S5\n");

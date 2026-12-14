@@ -98,13 +98,15 @@ that and calls `sync()` first.
 
 `system_power_down(action)` is the kernel half (Linux `kernel_power_off`/`kernel_restart`), run once, in thread context:
 1. Move to CPU 0 (Linux `migrate_to_reboot_cpu`), log `[POWER] powering off` / `restarting` / `halting`.
-2. `vfs_sync_all()`: dirty pages, every filesystem's sync (journal commit, FAT clean flag) and the disk cache flushes.
-3. `block_shutdown_all()`: flushes every disk, calls its `shutdown` hook (NVMe: normal shutdown through `CC.SHN`,
+2. `network_shutdown()`: a DHCPRELEASE for every bound lease (RFC 2131 4.4.6), then the NIC transmit queues
+   drain.
+3. `vfs_sync_all()`: dirty pages, every filesystem's sync (journal commit, FAT clean flag) and the disk cache flushes.
+4. `block_shutdown_all()`: flushes every disk, calls its `shutdown` hook (NVMe: normal shutdown through `CC.SHN`,
    waiting up to 5 s for `CSTS.SHST`; the status is re-read once per tick because NVMe gives no interrupt for it), then
    keeps the block I/O lock so nothing reaches a disk again (Linux `device_shutdown`).
-4. Power-off only: `uacpi_prepare_for_sleep_state(S5)` runs `_PTS(5)` and reads `\_S5` through the interpreter.
-5. `smp_stop_other_cpus()`: an IPI halts the other CPUs, which leave the online mask (Linux `stop_other_cpus`).
-6. The machine, in Linux's x86 order. Power-off: ACPI S5 (`uacpi_enter_sleep_state`, `[ACPI] entering S5 (power
+5. Power-off only: `uacpi_prepare_for_sleep_state(S5)` runs `_PTS(5)` and reads `\_S5` through the interpreter.
+6. `smp_stop_other_cpus()`: an IPI halts the other CPUs, which leave the online mask (Linux `stop_other_cpus`).
+7. The machine, in Linux's x86 order. Power-off: ACPI S5 (`uacpi_enter_sleep_state`, `[ACPI] entering S5 (power
    off)`), then EFI `ResetSystem(EfiResetShutdown)`, then halt. Restart: the FADT reset register (`uacpi_reboot`: I/O,
    memory or PCI configuration space), the 8042 reset pulse, EFI `ResetSystem(EfiResetCold)`, then a triple fault.
    Restart to firmware setup (F2 in the boot countdown) first sets `OsIndications` `BOOT_TO_FW_UI`.

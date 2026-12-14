@@ -111,6 +111,7 @@ uint32_t network_random(void);
 
 /* Stack entry points (net.c). */
 void net_init(void);   /* after the NIC drivers registered their interfaces; starts the network thread */
+void network_shutdown(void);   /* before a reboot or power-off: DHCP leases are released (RFC 2131 4.4.6) */
 /* Interrupt-safe: wakes the network thread (NIC interrupts, queued frames, armed timers). */
 void network_request_service(void);
 /* A socket became readable, writable or failed: wakes its waiters (queue NULL = no socket); kernel lock held. */
