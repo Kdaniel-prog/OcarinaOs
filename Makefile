@@ -89,7 +89,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/cpu/smp.c \
             hal/cpu/tlb.c \
             hal/cpu/idt.c \
-            hal/cpu/nmi.c \
+            hal/cpu/nmi.c hal/cpu/machine_check.c \
             hal/cpu/exception_table.c \
             hal/platform/pit.c \
             hal/cpu/gdt.c \
@@ -197,7 +197,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/vfs/cluster_cache.c \
             kernel/vfs/page_cache.c \
             kernel/vfs/pstore.c \
-            kernel/vfs/pstore_efi.c \
+            kernel/vfs/pstore_efi.c kernel/vfs/pstore_erst.c \
             kernel/vfs/pstore_ram.c \
             kernel/clipboard/clipboard.c \
             kernel/macos/macho_loader.c \

@@ -23,17 +23,15 @@
 #define KILL_GRACE_TICKS                 10       /* killed threads leave the kernel before the sync */
 
 static const char *const linux_messages[] = {
-    [SYSTEM_POWER_OFF]                       = "reboot: Power down\n",
-    [SYSTEM_POWER_RESTART]                   = "reboot: Restarting system\n",
-    [SYSTEM_POWER_HALT]                      = "reboot: System halted\n",
-    [SYSTEM_POWER_RESTART_TO_FIRMWARE_SETUP] = "reboot: Restarting system\n",
+    [SYSTEM_POWER_OFF]     = "reboot: Power down\n",
+    [SYSTEM_POWER_RESTART] = "reboot: Restarting system\n",
+    [SYSTEM_POWER_HALT]    = "reboot: System halted\n",
 };
 
 static const char *const action_messages[] = {
-    [SYSTEM_POWER_OFF]                       = "[POWER] powering off\n",
-    [SYSTEM_POWER_RESTART]                   = "[POWER] restarting\n",
-    [SYSTEM_POWER_HALT]                      = "[POWER] halting\n",
-    [SYSTEM_POWER_RESTART_TO_FIRMWARE_SETUP] = "[POWER] restarting to firmware setup\n",
+    [SYSTEM_POWER_OFF]     = "[POWER] powering off\n",
+    [SYSTEM_POWER_RESTART] = "[POWER] restarting\n",
+    [SYSTEM_POWER_HALT]    = "[POWER] halting\n",
 };
 
 static uint32_t shutdown_started;
@@ -66,11 +64,6 @@ void system_power_reset_machine(void) {
     triple_fault();
 }
 
-static void machine_restart(int firmware_setup) {
-    if (firmware_setup && !firmware_request_setup()) serial_puts("[POWER] no EFI runtime: plain restart\n");
-    system_power_reset_machine();
-}
-
 /* ACPI S5 first as Linux does on x86, EFI ResetSystem only when ACPI cannot power off. */
 static void machine_power_off(void) {
     acpi_power_off();
@@ -96,8 +89,7 @@ void system_power_down(system_power_action_t action) {
     smp_stop_other_cpus();
     __asm__ volatile("cli");
     if (action == SYSTEM_POWER_OFF) machine_power_off();
-    if (action == SYSTEM_POWER_RESTART || action == SYSTEM_POWER_RESTART_TO_FIRMWARE_SETUP)
-        machine_restart(action == SYSTEM_POWER_RESTART_TO_FIRMWARE_SETUP);
+    if (action == SYSTEM_POWER_RESTART) system_power_reset_machine();
     serial_puts("[POWER] system halted\n");
     halt_forever();
 }

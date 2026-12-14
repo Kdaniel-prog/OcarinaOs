@@ -8,10 +8,11 @@ through the firmware. Both follow the Linux code they are named after: `fs/pstor
 | File | Contents |
 |------|----------|
 | `kernel/core/panic.c` | `kernel_panic(format, ...)`: the one panic path (registers, call trace, panic screen: [logging.md](logging.md)) |
-| `kernel/core/kernel_log.c` | 16 KiB ring of the latest console output, read newest first in whole lines |
-| `kernel/core/command_line.c` | `key=value` words of the kernel command line (`panic=`, `ramoops.*`, `ocarina.self_test=`) |
+| `kernel/core/log.c` | the kernel log ring ([logging.md](logging.md)); `log_dump_read_backward` hands the newest whole records to pstore |
+| `kernel/core/boot_parameters.c` | the kernel command line (`panic=`, `ramoops.*`, `ocarina.self_test=`, [boot.md](boot.md)) |
 | `kernel/vfs/pstore.c` | the panic dump (Linux `pstore_dump`) and the `/sys/fs/pstore` directory |
 | `kernel/vfs/pstore_efi.c` | `efi_pstore` backend: one UEFI variable per dump part |
+| `kernel/vfs/pstore_erst.c` | `erst` backend: the ACPI Error Record Serialization Table, one CPER record per dump part |
 | `kernel/vfs/pstore_ram.c` | `ramoops` backend: dump zones in RAM that a warm reset keeps |
 | `hal/platform/firmware.c` | UEFI variable services: `GetVariable`, `GetNextVariableName`, `SetVariable` |
 | `kernel/core/kexec.c`, `kexec_relocate.asm` | the loaded image, its identity page map and the copy-and-jump code |
@@ -36,13 +37,12 @@ It runs once; a second panic on any CPU halts that CPU at once.
 The waits in steps 2 and 5 poll the clock: the machine is going down and nothing else can run. They are the only
 polling loops on this path.
 
-## Console log ring
+## Log text for the dump
 
-`serial_putc` also appends every character (carriage returns dropped) to a 16 KiB static ring with one atomic
-counter, so any CPU and any context can log without a lock. The panic dump reads it backwards with
-`kernel_log_read_backward`: each call returns the newest whole lines before the previous chunk that fit the buffer,
-like Linux's `kmsg_dump_get_buffer`; a line longer than the buffer is cut. 16 KiB holds Linux's default
-`kmsg_bytes` (10 KiB). The full kernel log with levels, `/dev/kmsg` and `dmesg` is REL-2.
+The dump reads the kernel log ring of REL-2 ([logging.md](logging.md)): the panic report itself is stored in it at level 0
+(`log_store_from_nmi`, no lock wait). `log_dump_read_backward` returns the newest whole records before the previous
+chunk that fit the buffer, formatted as `[seconds.microseconds] text` lines, like Linux's `kmsg_dump_get_buffer`; a line
+longer than the buffer is cut. The panic path takes no lock: it walks the ring that the other, stopped CPUs left.
 
 ## pstore
 
@@ -55,8 +55,8 @@ used up. `count` is the dump number of this boot (1 for the first panic). Record
 
 ### Backend choice
 
-At boot `pstore_initialize` picks **efi_pstore** when the firmware's variable services answer, otherwise
-**ramoops** when its region is usable, otherwise none (`[pstore] no persistent storage backend`). It logs
+At boot `pstore_initialize` picks **erst** when the firmware has an ERST table that works, then **efi_pstore** when the
+firmware's variable services answer, otherwise **ramoops** when its region is usable, otherwise none (`[pstore] no persistent storage backend`). It logs
 `[pstore] Registered <backend> as persistent store backend` and, when the last boot left records,
 `[pstore] previous boot crashed: N record(s) in /sys/fs/pstore`.
 
@@ -75,6 +75,34 @@ At boot `pstore_initialize` picks **efi_pstore** when the firmware's variable se
   address space up to the highest memory map entry (at least 4 GiB), plus two pages.
 - Erasing writes the variable with size 0. BOOT-3 replaces the physical-mode calls with `SetVirtualAddressMap` and
   adds `efivarfs`.
+
+### erst (ACPI ERST)
+
+Linux `drivers/acpi/apei/erst.c` and `erst-pstore.c`. The table (found with `acpi_static_table_find`, before the AML
+interpreter runs) lists instructions per action; `pstore_erst.c` interprets them like Linux's `__apei_exec_run`: read and
+write register (memory and I/O ports, `bit_offset`, mask, preserve flag), the variables, add and subtract, stall,
+stall-while-true, skip-next-if-true, goto, move data.
+
+- **Boot**: the memory pages the registers live in are mapped once, so a panic never maps memory; `GET_ERROR_RANGE`,
+  `GET_ERROR_LENGTH`, `GET_ERROR_ATTRIBUTES` and `EXECUTE_TIMINGS` give the error log address range, which is mapped
+  as one region (QEMU: BAR 1 of `acpi-erst`, 8 KiB). A range flagged NVRAM is not supported (Linux does not support it
+  either); the backend then declines and efi_pstore or ramoops follows. Records come from `GET_RECORD_ID` (stops at the
+  invalid ID or when the IDs wrap) and `BEGIN_READ`, `SET_RECORD_OFFSET`, `SET_RECORD_ID`, `EXECUTE_OPERATION`.
+- **Record**: a Common Platform Error Record (UEFI appendix N) exactly as Linux writes it: 128-byte header (signature
+  `CPER`, creator `75a574e3-5052-4b29-8a8e-be2c6490b89d`, notification type MCE, severity fatal, timestamp, record ID),
+  a 72-byte section descriptor of type `c197e04e-d545-4a70-9c17-a5549419eb12` (dmesg; the `...fac6` compressed type
+  shows as `.enc.z`) and the text. Only records with the pstore creator ID are listed, so the firmware's own error
+  records stay alone. Files are `/sys/fs/pstore/dmesg-erst-<record id>`; the ID starts at the wall-clock seconds
+  shifted left by 32 and counts up (Linux `cper_next_record_id`), so a Linux kernel reads them and the IDs never repeat
+  over reboots.
+- **Write**: copy the record into the error range, then `BEGIN_WRITE` (optional), `SET_RECORD_OFFSET` 0,
+  `EXECUTE_OPERATION`, `CHECK_BUSY_STATUS` until it clears, `GET_COMMAND_STATUS`, `END` (optional); the status maps to
+  an errno as in Linux. A lock held by an interrupted erase makes the panic write fail with `-EBUSY` instead of waiting.
+  The wait for the busy flag is the firmware handshake: it polls for at most 1 ms (more when the range is flagged slow,
+  by `EXECUTE_TIMINGS`) and is one of the few polling loops on the panic path.
+- **Erase** (`unlink`): `BEGIN_CLEAR`, `SET_RECORD_ID`, `EXECUTE_OPERATION`, the same wait and status.
+- QEMU: `-object memory-backend-file,id=erst,share=on,mem-path=<file>,size=0x10000 -device acpi-erst,memdev=erst`; the
+  file keeps the records between runs. Real hardware: the ERST of servers and some laptops; not verified here.
 
 ### ramoops (BIOS, or no EFI variables)
 
@@ -179,8 +207,9 @@ Linux's purgatory (kexec-tools) expects.
 
 ## Tests
 
-Smoke step 18 ([testing.md](testing.md)) boots `ocarina-crash-test.iso` (`panic=-1`) twice per firmware: BIOS with
-ramoops and 2 CPUs, UEFI with a writable copy of `OVMF_VARS_4M.fd` and 2 CPUs. The test program panics through sysrq,
+Smoke step 18 ([testing.md](testing.md)) boots `ocarina-crash-test.iso` (`panic=-1`) three times: BIOS with
+ramoops and 2 CPUs, UEFI with a writable copy of `OVMF_VARS_4M.fd` and 2 CPUs, and BIOS with an `acpi-erst` device backed by a
+file (the record is `dmesg-erst-<id>`). The test program panics through sysrq,
 reads and removes the record after the reboot, checks the errno table above, then loads a 23-byte payload at 16 MiB
 and reboots into it; the payload writes `OCARINA-KEXEC-OK` to COM1.
 
@@ -192,6 +221,6 @@ and reboots into it; the payload writes `OCARINA-KEXEC-OK` to COM1.
   purgatory, but that is untested. Ticket GAP-9.
 - **Crash kernel**: `crashkernel=` reservation, `KEXEC_ON_CRASH` images loaded straight into it, the panic jumping into
   it, and `/proc/vmcore` in the crash kernel. Ticket GAP-9.
-- **ACPI ERST** as a third pstore backend, and the `console`, `ftrace` and `pmsg` record types: REL-5.
+- The `console`, `ftrace` and `pmsg` pstore record types, ERST NVRAM ranges and ERST on real hardware: REL-5.
 - **Livepatch** (LTS, Business edition): ticket GAP-10.
 - `/sys/kernel/kexec_loaded` and the other kexec sysfs files.

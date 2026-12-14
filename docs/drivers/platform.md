@@ -134,7 +134,6 @@ that and calls `sync()` first.
 7. The machine, in Linux's x86 order. Power-off: ACPI S5 (`uacpi_enter_sleep_state`, `[ACPI] entering S5 (power
    off)`), then EFI `ResetSystem(EfiResetShutdown)`, then halt. Restart: the FADT reset register (`uacpi_reboot`: I/O,
    memory or PCI configuration space), the 8042 reset pulse, EFI `ResetSystem(EfiResetCold)`, then a triple fault.
-   Restart to firmware setup (F2 in the boot countdown) first sets `OsIndications` `BOOT_TO_FW_UI`.
 
 Power button: the press goes to its evdev node (`KEY_POWER`) for the desktop to act on. If no open file reads that
 node, the kernel falls back like Linux `orderly_poweroff`: a kernel thread sends SIGTERM to every process, waits 1 s

@@ -197,7 +197,8 @@ void pstore_initialize(vnode_t *sys_directory) {
     vnode_t *root = filesystems ? ramfs_create_node(filesystems, "pstore", VFS_TYPE_DIR, &directory_ops, NULL) : NULL;
     if (!root) return;
     root->permissions = PSTORE_ROOT_PERMISSIONS;
-    backend = pstore_efi_initialize();
+    backend = pstore_erst_initialize();
+    if (!backend) backend = pstore_efi_initialize();
     if (!backend) backend = pstore_ram_initialize();
     if (!backend) {
         serial_puts("[pstore] no persistent storage backend: panic logs are not kept\n");

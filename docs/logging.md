@@ -125,6 +125,17 @@ so it reads `MSR_GS_BASE` to decide whether to `swapgs` (kernel per-CPU blocks a
 the kernel lock and returns with `IRETQ`, not through `trap_return`. `nmi_dispatch()` parks the CPU when `smp_stop_requested()` (panic or kexec) and otherwise logs `[NMI] unknown NMI` with `log_store_from_nmi`. NMIs never become signals. NMI, `#DF`
 and `#MC` run on their own IST stacks ([security.md](security.md#kernel-stacks-sec-7)); `#DF` and `#MC` always panic.
 
+## Machine check
+`machine_check_initialize()` (`hal/cpu/machine_check.c`, called by `cpu_initialize_current` on every CPU) reads `MCG_CAP`,
+enables every error-reporting bank (`MCi_CTL` all ones), logs and clears the errors an earlier boot or the firmware left
+in the banks (`[MCE] CPU n bank b: earlier error, status ... address ... misc ...`) and sets `CR4.MCE`; the bootstrap CPU
+logs `[MCE] N banks, machine-check exception on`. Without it a machine check shuts the CPU down silently. `#MC` (vector
+18) runs on its own IST stack and is always fatal: `kernel_panic_exception` prints the registers, `MCG_STATUS` and every
+bank whose `MCi_STATUS` is valid (`[MCE] bank b: status ... address ... misc ...`), then the usual panic sequence follows
+(pstore dump, `panic=N`). Not done: CMCI and polling for corrected errors, error decoding, and recovery from an
+uncorrected error in user mode (the whole machine panics, which is also what Linux does when the error is in kernel
+context or `MCG_STATUS.RIPV` is clear).
+
 ## sysrq
 `/proc/sysrq-trigger` takes the first byte written, like Linux. Only `c` is implemented: it writes to address 0 in
 kernel mode, which must end in a panic with a call trace. Step 19 of `make test` uses it; step 18 reads the same panic back from pstore.

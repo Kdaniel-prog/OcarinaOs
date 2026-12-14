@@ -225,3 +225,5 @@ int acpi_initialize(void) {
 }
 
 const acpi_platform_t *acpi_platform(void) { return &platform; }
+
+const void *acpi_static_table_find(const char *signature) { return rsdp ? acpi_find_table(signature) : NULL; }

@@ -6,6 +6,7 @@
 #include "lib/format.h"
 #include "cpu/smp.h"
 #include "cpu/per_cpu.h"
+#include "cpu/machine_check.h"
 #include "display/fb.h"
 #include "core/system_power.h"
 #include "platform/serial.h"
@@ -22,6 +23,7 @@
 #define PANIC_TEXT_COLOR         0xFFFFFF
 #define PANIC_BACKGROUND_COLOR   0x2B0000      /* docs/testing.md: the panic boot checks this colour on screen */
 #define EXCEPTION_PAGE_FAULT     14
+#define EXCEPTION_MACHINE_CHECK  18
 #define NULL_PAGE_END            4096
 #define MICROSECONDS_PER_SECOND  1000000u
 
@@ -125,6 +127,17 @@ static void panic_print_control_registers(void) {
     panic_print("CR0: %016lx CR2: %016lx CR3: %016lx CR4: %016lx\n", read_cr0(), read_cr2(), read_cr3(), read_cr4());
 }
 
+/* The banks that hold an error: what the CPU knows about a machine check. */
+static void panic_print_machine_check(void) {
+    panic_print("MCG_STATUS: %016lx\n", machine_check_global_status());
+    for (uint32_t bank = 0; bank < machine_check_bank_count(); bank++) {
+        uint64_t status, address, misc;
+        machine_check_bank_read(bank, &status, &address, &misc);
+        if (status & MACHINE_CHECK_STATUS_VALID)
+            panic_print("[MCE] bank %u: status %016lx address %016lx misc %016lx\n", bank, status, address, misc);
+    }
+}
+
 /* Highest address the frame-pointer walk may read: the thread's stack top, or a fixed span above the first frame. */
 static uint64_t backtrace_stack_limit(uint64_t frame_pointer) {
     thread_t *thread = current_thread_or_null();
@@ -213,6 +226,7 @@ void kernel_panic_exception(const trap_frame_t *frame, uint64_t fault_address) {
         format_text(reason, sizeof(reason), "Fatal exception %s", exception_name(frame->vector));
     panic_begin(reason);
     panic_print_registers(frame);
+    if (frame->vector == EXCEPTION_MACHINE_CHECK) panic_print_machine_check();
     panic_print_control_registers();
     if (TRAP_FRAME_USER_MODE(frame)) panic_write("Call trace: (user mode)\n");
     else panic_print_backtrace(frame->rip, frame->rbp);
