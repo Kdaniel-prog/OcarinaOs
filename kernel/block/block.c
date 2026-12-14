@@ -16,6 +16,7 @@
 #define BLOCK_TEST_SIGNATURE        "OCARINA-TEST-DISK-"
 #define BLOCK_TEST_SECTOR           1
 #define BLOCK_TEST_PATTERN_SEED     0x5Au
+#define BLOCK_DISCARD_TEST_BYTES    65536u    /* written, discarded and read back zero, from byte 64 KiB on */
 #define BLOCK_SECTOR_SIZE_MINIMUM   512
 #define BLOCK_SECTOR_SIZE_MAXIMUM   4096
 #define BLOCK_COMMAND_TIMEOUT_TICKS (5 * SYSTEM_TIMER_TICKS_PER_SECOND)
@@ -121,6 +122,27 @@ int block_flush(block_device_t *device) {
     return result;
 }
 
+int block_discard(block_device_t *device, uint64_t first_sector, uint64_t sector_count) {
+    if (!device) return -1;
+    sleep_lock_acquire(&block_bounce_lock);
+    block_device_t *disk = device;
+    if (device->parent) disk = device->parent;
+    int result = disk->discard ? -1 : BLOCK_DISCARD_UNSUPPORTED;
+    if (disk->discard && first_sector <= device->sector_count && sector_count <= device->sector_count - first_sector) {
+        uint64_t limit = disk->maximum_discard_sectors ? disk->maximum_discard_sectors : sector_count;
+        uint64_t start = first_sector + (device->parent ? device->parent_first_sector : 0);
+        result = 0;
+        while (sector_count && result == 0) {
+            uint64_t chunk = sector_count < limit ? sector_count : limit;
+            result = disk->discard(disk, start, chunk);
+            start += chunk;
+            sector_count -= chunk;
+        }
+    }
+    sleep_lock_release(&block_bounce_lock);
+    return result;
+}
+
 /* Takes the I/O lock for good, so no transfer can reach a disk after its shutdown (Linux device_shutdown). */
 void block_shutdown_all(void) {
     sleep_lock_acquire(&block_bounce_lock);
@@ -151,6 +173,21 @@ static void block_verify_write(block_device_t *device, uint8_t *sector) {
     serial_puts(verified ? "sector 1 write verified\n" : "sector 1 write check FAILED\n");
 }
 
+/* Fills a range with a pattern, discards it and expects zeros: QEMU unmaps the range of a drive with discard=unmap. */
+static void block_verify_discard(block_device_t *device) {
+    uint32_t sector_count = BLOCK_DISCARD_TEST_BYTES / device->sector_size;
+    uint64_t first_sector = BLOCK_DISCARD_TEST_BYTES / device->sector_size;
+    uint8_t *range = kmalloc(BLOCK_DISCARD_TEST_BYTES);
+    block_log_prefix(device);
+    if (!device->discard || !range) { serial_puts(range ? "discard not supported\n" : "discard check out of memory\n"); kfree(range); return; }
+    memory_set(range, BLOCK_TEST_PATTERN_SEED, BLOCK_DISCARD_TEST_BYTES);
+    int verified = block_write(device, first_sector, sector_count, range) == 0 && block_discard(device, first_sector, sector_count) == 0 &&
+                   block_read(device, first_sector, sector_count, range) == 0;
+    for (uint32_t byte_index = 0; verified && byte_index < BLOCK_DISCARD_TEST_BYTES; byte_index++) verified = range[byte_index] == 0;
+    serial_puts(verified ? "discard verified\n" : "discard check FAILED\n");
+    kfree(range);
+}
+
 /* Reads sector 0 and prints its leading printable text, which proves a real DMA read. */
 static void block_self_test(block_device_t *device) {
     uint8_t *sector = (uint8_t *)kmalloc(device->sector_size);
@@ -172,7 +209,7 @@ static void block_self_test(block_device_t *device) {
     serial_puts("sector 0: ");
     serial_puts(signature);
     serial_puts("\n");
-    if (block_starts_with(signature, BLOCK_TEST_SIGNATURE)) block_verify_write(device, sector);
+    if (block_starts_with(signature, BLOCK_TEST_SIGNATURE)) { block_verify_write(device, sector); block_verify_discard(device); }
     kfree(sector);
 }
 

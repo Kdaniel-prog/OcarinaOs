@@ -16,6 +16,8 @@ typedef int (*block_transfer_function_t)(block_device_t *device, uint64_t first_
                                          uint32_t sector_count, uint64_t buffer_physical_address);
 /* Makes every completed write durable (drains the device's volatile write cache). */
 typedef int (*block_flush_function_t)(block_device_t *device);
+/* Tells the device that sector_count sectors from first_sector hold no data anymore (TRIM, Deallocate, virtio discard). */
+typedef int (*block_discard_function_t)(block_device_t *device, uint64_t first_sector, uint64_t sector_count);
 /* Power-off: puts the device in a safe state (NVMe CC.SHN); no command follows. */
 typedef void (*block_shutdown_function_t)(block_device_t *device);
 
@@ -28,6 +30,8 @@ struct block_device {
     block_transfer_function_t read;
     block_transfer_function_t write;
     block_flush_function_t    flush;                          /* NULL = no volatile write cache */
+    block_discard_function_t  discard;                        /* NULL = the device cannot discard */
+    uint64_t                  maximum_discard_sectors;        /* per discard call; 0 = unlimited */
     block_shutdown_function_t shutdown;                       /* NULL = nothing to do at power-off */
     void                     *driver_data;
     block_device_t           *parent;                         /* whole disk of a partition, NULL for a disk */
@@ -59,6 +63,9 @@ void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const ch
 int block_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, void *buffer);
 int block_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, const void *buffer);
 int block_flush(block_device_t *device);
+/* Discards a sector range (the whole disk or a partition) in calls of the driver's size; -1 on error, BLOCK_DISCARD_UNSUPPORTED without a driver function. */
+#define BLOCK_DISCARD_UNSUPPORTED (-2)
+int block_discard(block_device_t *device, uint64_t first_sector, uint64_t sector_count);
 /* Power-off and reboot: flushes and shuts down every disk, then refuses all further I/O. */
 void block_shutdown_all(void);
 

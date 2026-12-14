@@ -9,6 +9,7 @@
 
 #define VIRTIO_BLOCK_FEATURE_READ_ONLY    (1u << 5)
 #define VIRTIO_BLOCK_FEATURE_FLUSH        (1u << 9)
+#define VIRTIO_BLOCK_FEATURE_DISCARD      (1u << 13)
 
 #define VIRTQUEUE_ENTRIES                 16
 #define VIRTIO_REQUEST_STATUS_OFFSET      16
@@ -16,6 +17,9 @@
 #define VIRTIO_BLOCK_REQUEST_IN           0
 #define VIRTIO_BLOCK_REQUEST_OUT          1
 #define VIRTIO_BLOCK_REQUEST_FLUSH        4
+#define VIRTIO_BLOCK_REQUEST_DISCARD      11
+#define VIRTIO_DISCARD_SEGMENT_OFFSET     32   /* after the status byte in the request page */
+#define VIRTIO_CONFIG_MAXIMUM_DISCARD_SECTORS 36   /* u32 in the device configuration space */
 #define VIRTIO_BLOCK_STATUS_OK            0
 #define VIRTIO_BLOCK_STATUS_PENDING       0xFF
 #define VIRTIO_BLOCK_SECTOR_SIZE          512
@@ -61,6 +65,24 @@ static int virtio_block_abandon(virtio_block_device_t *device) {
     return virtio_transport_reset(&device->transport) ? -1 : BLOCK_TRANSFER_DEVICE_STUCK;
 }
 
+typedef struct {
+    uint64_t sector;
+    uint32_t sector_count;
+    uint32_t flags;
+} virtio_block_discard_segment_t;
+
+/* Makes the chain starting at descriptor 0 available and sleeps until the used-ring interrupt; 0 when the device reports success. */
+static int virtio_block_submit(virtio_block_device_t *device, volatile uint8_t *status) {
+    virtqueue_t *queue = &device->queue;
+    virtio_transport_queue_make_available(queue, 0);
+    virtio_transport_queue_notify(queue);
+    uint32_t descriptor_index, length;
+    if (!block_command_wait(&device->completion_wait_queue, virtio_block_request_completed, device, 0) ||
+        !virtio_transport_queue_next_used(queue, &descriptor_index, &length) || descriptor_index != 0)
+        return virtio_block_abandon(device);
+    return *status == VIRTIO_BLOCK_STATUS_OK ? 0 : -1;
+}
+
 /* Queues a three-descriptor request (header, data, status) and sleeps until the used-ring interrupt. */
 static int virtio_block_request(block_device_t *block_device, uint64_t first_sector, uint32_t sector_count,
                                 uint64_t buffer_physical_address, uint32_t request_type) {
@@ -82,14 +104,7 @@ static int virtio_block_request(block_device_t *block_device, uint64_t first_sec
     if (sector_count)
         virtio_block_set_descriptor(&queue->descriptors[1], buffer_physical_address, sector_count * VIRTIO_BLOCK_SECTOR_SIZE, data_flags, 2);
     virtio_block_set_descriptor(&queue->descriptors[status_index], request_physical + VIRTIO_REQUEST_STATUS_OFFSET, 1, VIRTQUEUE_DESCRIPTOR_WRITE, 0);
-    virtio_transport_queue_make_available(queue, 0);
-    virtio_transport_queue_notify(queue);
-
-    uint32_t descriptor_index, length;
-    if (!block_command_wait(&device->completion_wait_queue, virtio_block_request_completed, device, 0) ||
-        !virtio_transport_queue_next_used(queue, &descriptor_index, &length) || descriptor_index != 0)
-        return virtio_block_abandon(device);
-    return *status == VIRTIO_BLOCK_STATUS_OK ? 0 : -1;
+    return virtio_block_submit(device, status);
 }
 
 static int virtio_block_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
@@ -104,8 +119,27 @@ static int virtio_block_flush(block_device_t *device) {
     return virtio_block_request(device, 0, 0, 0, VIRTIO_BLOCK_REQUEST_FLUSH);
 }
 
+/* One discard segment: header, the segment (device-readable), status. */
+static int virtio_block_discard(block_device_t *block_device, uint64_t first_sector, uint64_t sector_count) {
+    virtio_block_device_t *device = (virtio_block_device_t *)block_device->driver_data;
+    virtqueue_t *queue = &device->queue;
+    uint8_t *request_bytes = (uint8_t *)device->request_page.virtual_address;
+    virtio_block_request_header_t *header = (virtio_block_request_header_t *)request_bytes;
+    virtio_block_discard_segment_t *segment = (virtio_block_discard_segment_t *)(request_bytes + VIRTIO_DISCARD_SEGMENT_OFFSET);
+    volatile uint8_t *status = request_bytes + VIRTIO_REQUEST_STATUS_OFFSET;
+    uint64_t request_physical = device->request_page.physical_address;
+    if (device->failed) return -1;
+    *header = (virtio_block_request_header_t){ .type = VIRTIO_BLOCK_REQUEST_DISCARD };
+    *segment = (virtio_block_discard_segment_t){ .sector = first_sector, .sector_count = (uint32_t)sector_count };
+    *status = VIRTIO_BLOCK_STATUS_PENDING;
+    virtio_block_set_descriptor(&queue->descriptors[0], request_physical, sizeof(*header), VIRTQUEUE_DESCRIPTOR_NEXT, 1);
+    virtio_block_set_descriptor(&queue->descriptors[1], request_physical + VIRTIO_DISCARD_SEGMENT_OFFSET, sizeof(*segment), VIRTQUEUE_DESCRIPTOR_NEXT, 2);
+    virtio_block_set_descriptor(&queue->descriptors[2], request_physical + VIRTIO_REQUEST_STATUS_OFFSET, 1, VIRTQUEUE_DESCRIPTOR_WRITE, 0);
+    return virtio_block_submit(device, status);
+}
+
 static int virtio_block_setup(const pci_device_t *pci_device, virtio_block_device_t *device, int64_t *features) {
-    *features = virtio_transport_negotiate(&device->transport, VIRTIO_BLOCK_FEATURE_READ_ONLY | VIRTIO_BLOCK_FEATURE_FLUSH);
+    *features = virtio_transport_negotiate(&device->transport, VIRTIO_BLOCK_FEATURE_READ_ONLY | VIRTIO_BLOCK_FEATURE_FLUSH | VIRTIO_BLOCK_FEATURE_DISCARD);
     if (*features < 0 || !virtio_transport_attach_interrupt(pci_device, &device->transport, virtio_block_interrupt, device)) return 0;
     if (!dma_allocate(1, DMA_LIMIT_64_BIT, &device->request_page)) return 0;
     if (virtio_transport_setup_queue(&device->transport, 0, VIRTQUEUE_ENTRIES, &device->queue)) return 1;
@@ -138,6 +172,8 @@ static void virtio_block_initialize_device(const pci_device_t *pci_device) {
         .read = virtio_block_read,
         .write = (features & VIRTIO_BLOCK_FEATURE_READ_ONLY) ? NULL : virtio_block_write,
         .flush = (features & VIRTIO_BLOCK_FEATURE_FLUSH) ? virtio_block_flush : NULL,
+        .discard = (features & VIRTIO_BLOCK_FEATURE_DISCARD) && !(features & VIRTIO_BLOCK_FEATURE_READ_ONLY) ? virtio_block_discard : NULL,
+        .maximum_discard_sectors = *(volatile uint32_t *)(device->transport.device_configuration + VIRTIO_CONFIG_MAXIMUM_DISCARD_SECTORS),
         .driver_data = device,
     };
     block_device_name_with_letter(description.name, "vd");

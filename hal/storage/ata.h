@@ -8,6 +8,8 @@
 #define ATA_COMMAND_WRITE_DMA_EXT  0x35
 #define ATA_COMMAND_IDENTIFY       0xEC
 #define ATA_COMMAND_FLUSH_CACHE    0xE7
+#define ATA_COMMAND_DATA_SET_MANAGEMENT 0x06
+#define ATA_FEATURE_TRIM           0x01
 #define ATA_COMMAND_FLUSH_CACHE_EXT 0xEA
 
 #define ATA_SECTOR_SIZE            512
@@ -18,6 +20,7 @@ typedef struct {
     char     model[ATA_MODEL_LENGTH + 1];
     uint64_t sector_count;          /* LBA48 count when supported, else the LBA28 count */
     uint32_t sector_size;
+    int      trim_supported;        /* IDENTIFY word 169 bit 0: DATA SET MANAGEMENT with TRIM */
 } ata_identity_t;
 
 void ata_identify_parse(const uint16_t *identify_words, ata_identity_t *identity);
