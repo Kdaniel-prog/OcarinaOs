@@ -243,6 +243,8 @@ The default rules make the host deny inbound traffic and allow replies. Input, w
 4. ICMPv6 types 130-137 (MLD and neighbour discovery, RFC 4890 4.4.1): accept.
 5. DHCP answers (UDP 67 to 68): accept.
 6. DHCPv6 answers (UDP 547 to 546): accept.
+7. DHCP requests (UDP 68 to 67) and DHCPv6 requests (UDP 546 to 547): accept, so a DHCP server on the host (busybox `udhcpd` on a Wi-Fi access point, step 14) hears its clients. Nothing is exposed unless a socket is bound to the server port.
+8. ICMPv4 echo requests: accept, as the ufw defaults do (the Wi-Fi test pings from `wlan1` to the address of `wlan0` over the air).
 
 Forward has policy drop. Ingress and output have policy accept.
 

@@ -1,5 +1,6 @@
 /* kernel/net/core/firewall.c — packet filter chains evaluated in order, first match wins, with ct state from conntrack (see docs/network-stack.md, "Packet filter"). */
 #include "firewall.h"
+#include "icmp.h"
 #include "icmpv6.h"
 #include "linux/linux_uapi.h"
 #include "../../kernel/mm/heap.h"
@@ -200,12 +201,12 @@ static firewall_rule_t any_rule(uint8_t verdict) {
     return rule;
 }
 
-static void append_udp_answer(uint8_t family, uint16_t server_port, uint16_t client_port) {
+static void append_udp_ports(uint8_t family, uint16_t source_port, uint16_t destination_port) {
     firewall_rule_t rule = any_rule(FIREWALL_ACCEPT);
     rule.family = family;
     rule.protocol = IP_PROTOCOL_UDP;
-    rule.source_port_minimum = rule.source_port_maximum = server_port;
-    rule.destination_port_minimum = rule.destination_port_maximum = client_port;
+    rule.source_port_minimum = rule.source_port_maximum = source_port;
+    rule.destination_port_minimum = rule.destination_port_maximum = destination_port;
     firewall_rule_insert(FIREWALL_LOCAL_IN, &rule, FIREWALL_RULE_LIMIT);
 }
 
@@ -226,6 +227,13 @@ void firewall_initialize(void) {
     rule.destination_port_minimum = ICMPV6_MLD_QUERY;
     rule.destination_port_maximum = ICMPV6_REDIRECT;
     firewall_rule_insert(FIREWALL_LOCAL_IN, &rule, FIREWALL_RULE_LIMIT);
-    append_udp_answer(AF_INET, DHCP_SERVER_PORT, DHCP_CLIENT_PORT);
-    append_udp_answer(AF_INET6, DHCPV6_SERVER_PORT, DHCPV6_CLIENT_PORT);
+    rule = any_rule(FIREWALL_ACCEPT);   // like ufw: a host answers ping
+    rule.family = AF_INET;
+    rule.protocol = IP_PROTOCOL_ICMP;
+    rule.destination_port_minimum = rule.destination_port_maximum = ICMP_ECHO_REQUEST;
+    firewall_rule_insert(FIREWALL_LOCAL_IN, &rule, FIREWALL_RULE_LIMIT);
+    append_udp_ports(AF_INET, DHCP_SERVER_PORT, DHCP_CLIENT_PORT);    // a server's answer, before any state exists
+    append_udp_ports(AF_INET6, DHCPV6_SERVER_PORT, DHCPV6_CLIENT_PORT);
+    append_udp_ports(AF_INET, DHCP_CLIENT_PORT, DHCP_SERVER_PORT);    // a client's request reaches a DHCP server on this host (udhcpd on a Wi-Fi AP)
+    append_udp_ports(AF_INET6, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT);
 }
