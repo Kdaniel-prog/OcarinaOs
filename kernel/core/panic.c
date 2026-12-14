@@ -7,7 +7,7 @@
 #include "cpu/msr.h"
 #include "cpu/per_cpu.h"
 #include "display/fb.h"
-#include "platform/acpi_interpreter.h"
+#include "core/system_power.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
 #include "vfs/pstore.h"
@@ -180,7 +180,7 @@ static void __attribute__((noreturn)) reboot_after(int64_t timeout_seconds) {
         panic_print("Rebooting in %ld seconds..\n", timeout_seconds);
         for (int64_t second = 0; second < timeout_seconds; second++) system_timer_delay_microseconds(MICROSECONDS_PER_SECOND);
     }
-    acpi_reset();
+    system_power_reset_machine();
     halt_this_cpu();
 }
 

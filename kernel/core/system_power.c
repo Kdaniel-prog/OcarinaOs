@@ -59,12 +59,16 @@ static void triple_fault(void) {
 }
 
 /* Linux order on x86: ACPI reset register, keyboard controller, EFI ResetSystem, triple fault. */
-static void machine_restart(int firmware_setup) {
-    if (firmware_setup && !firmware_request_setup()) serial_puts("[POWER] no EFI runtime: plain restart\n");
+void system_power_reset_machine(void) {
     acpi_reset();
     keyboard_controller_reset();
     firmware_reset(0);
     triple_fault();
+}
+
+static void machine_restart(int firmware_setup) {
+    if (firmware_setup && !firmware_request_setup()) serial_puts("[POWER] no EFI runtime: plain restart\n");
+    system_power_reset_machine();
 }
 
 /* ACPI S5 first as Linux does on x86, EFI ResetSystem only when ACPI cannot power off. */

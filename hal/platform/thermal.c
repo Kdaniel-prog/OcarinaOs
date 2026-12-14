@@ -9,8 +9,8 @@
 #include "sched/timer.h"
 #include "device/device.h"
 #include "vfs/sysfs.h"
-#include "vfs/vfs.h"
 #include "../../kernel/core/kernel_services.h"
+#include "../../kernel/core/system_power.h"
 #include <uacpi/notify.h>
 #include <uacpi/uacpi.h>
 
@@ -228,15 +228,14 @@ static void zone_passive(thermal_zone_t *zone) {
     serial_puts("\n");
 }
 
-/* Linux orderly_poweroff: flush the filesystems, then S5. */
+/* Linux orderly_poweroff: the shared shutdown path stops the processes, syncs and enters S5. */
 static void zone_critical(const thermal_zone_t *zone) {
     zone_log(zone, "critical temperature ");
     put_temperature(zone->temperature);
     serial_puts(" reached (trip ");
     put_temperature(zone->critical);
     serial_puts("), powering off\n");
-    vfs_sync_all();
-    acpi_power_off();
+    system_power_orderly_off("critical temperature");
 }
 
 static void zone_schedule_poll(thermal_zone_t *zone, uint64_t now) {

@@ -36,6 +36,7 @@
 #define BST_FIELDS                   4
 #define ATTRIBUTE_SHIFT              8
 #define ATTRIBUTE_MASK               0xFFu
+#define ATTRIBUTE_PRESENT_KEY        (1ull << 40)   /* keeps battery 0's first attribute from being a NULL object */
 
 /* _BIF field order (ACPI 6.5 section 10.2.2.1); _BIX inserts cycle count and timing fields after design_low. */
 enum { INFORMATION_POWER_UNIT, INFORMATION_DESIGN_CAPACITY, INFORMATION_FULL_CHARGE, INFORMATION_TECHNOLOGY,
@@ -216,7 +217,7 @@ static int64_t battery_number_attribute(const acpi_battery_t *battery, battery_a
 
 /* object packs the battery index and the attribute. */
 static int battery_attribute_show(void *object, text_t *text) {
-    uintptr_t key = (uintptr_t)object;
+    uintptr_t key = (uintptr_t)object & ~ATTRIBUTE_PRESENT_KEY;
     acpi_battery_t *battery = &batteries[key >> ATTRIBUTE_SHIFT];
     battery_attribute_t attribute = (battery_attribute_t)(key & ATTRIBUTE_MASK);
     sleep_lock_acquire(&battery->lock);
@@ -257,7 +258,7 @@ static void battery_attributes_create(acpi_battery_t *battery) {
     int unit = battery->information[INFORMATION_POWER_UNIT] == POWER_UNIT_CURRENT;
     uintptr_t index = (uintptr_t)(battery - batteries);
     for (int attribute = 0; attribute < ATTRIBUTE_COUNT; attribute++)
-        sysfs_attribute_add(directory, &battery_attributes[unit][attribute], (void *)((index << ATTRIBUTE_SHIFT) | (uintptr_t)attribute),
+        sysfs_attribute_add(directory, &battery_attributes[unit][attribute], (void *)((index << ATTRIBUTE_SHIFT) | (uintptr_t)attribute | ATTRIBUTE_PRESENT_KEY),
                             &battery->device.bindings);
     battery->attributes_created = 1;
 }

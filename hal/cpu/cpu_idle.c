@@ -35,6 +35,7 @@
 #define COUNTER_KEY_CPU_SHIFT          16
 #define COUNTER_KEY_STATE_SHIFT        8
 #define COUNTER_KEY_FIELD_MASK         0xFFu
+#define COUNTER_KEY_PRESENT            (1ull << 40)   /* keeps the key of CPU 0, state 0, usage from being a NULL object */
 
 typedef struct {
     uint64_t usage;
@@ -177,7 +178,7 @@ void cpu_idle_enter(uint64_t next_event) {
 
 /* object packs CPU, state and attribute into one key. */
 static int counter_show(void *object, text_t *text) {
-    uintptr_t key = (uintptr_t)object;
+    uintptr_t key = (uintptr_t)object & ~COUNTER_KEY_PRESENT;
     const cpu_idle_counters_t *counters = &cpus[key >> COUNTER_KEY_CPU_SHIFT].counters[(key >> COUNTER_KEY_STATE_SHIFT) & COUNTER_KEY_FIELD_MASK];
     text_append_decimal(text, (key & COUNTER_KEY_FIELD_MASK) == ATTRIBUTE_USAGE ? counters->usage : counters->time_nanoseconds / NANOSECONDS_PER_MICROSECOND);
     text_append(text, "\n");
@@ -199,8 +200,8 @@ static void state_directory_add(vnode_t *cpuidle, uint32_t cpu, int index) {
     sysfs_number_file_add(directory, "latency", state->exit_latency_microseconds);
     sysfs_number_file_add(directory, "residency", target_residency_nanoseconds(state) / NANOSECONDS_PER_MICROSECOND);
     uintptr_t key = ((uintptr_t)cpu << COUNTER_KEY_CPU_SHIFT) | ((uintptr_t)index << COUNTER_KEY_STATE_SHIFT);
-    sysfs_attribute_add(directory, &usage_attribute, (void *)(key | ATTRIBUTE_USAGE), &counter_bindings);
-    sysfs_attribute_add(directory, &time_attribute, (void *)(key | ATTRIBUTE_TIME), &counter_bindings);
+    sysfs_attribute_add(directory, &usage_attribute, (void *)(key | ATTRIBUTE_USAGE | COUNTER_KEY_PRESENT), &counter_bindings);
+    sysfs_attribute_add(directory, &time_attribute, (void *)(key | ATTRIBUTE_TIME | COUNTER_KEY_PRESENT), &counter_bindings);
 }
 
 void cpu_idle_sysfs_initialize(void) {

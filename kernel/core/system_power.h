@@ -12,3 +12,5 @@ typedef enum {
 void system_power_down(system_power_action_t action) __attribute__((noreturn));
 /* Linux orderly_poweroff: SIGTERM, then SIGKILL to every process and power-off, in a kernel thread; reason is a static string. */
 void system_power_orderly_off(const char *reason);
+/* The restart sequence without any shutdown work (panic=N): ACPI reset register, keyboard controller, EFI, triple fault. */
+void system_power_reset_machine(void);
