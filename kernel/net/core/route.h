@@ -37,7 +37,11 @@ typedef struct {
 int  route_lookup(ip4_t destination, route_result_t *result);
 /* Adds or replaces the route with the same destination, prefix and metric; 0 or a negative errno. */
 int  route_add(const route_t *route);
-int  route_remove(ip4_t destination, uint8_t prefix_length, uint32_t metric, int interface_index);
+/* The route with this destination, prefix and metric, NULL if none. */
+const route_t *route_find(ip4_t destination, uint8_t prefix_length, uint32_t metric);
+/* Removes the first route with the pattern's destination and prefix whose metric (UINT32_MAX = any), gateway and
+   interface (0 = any) match; 0 or -ESRCH. */
+int  route_remove(const route_t *pattern);
 void route_add_interface_routes(network_interface_t *interface);
 void route_remove_interface_routes(network_interface_t *interface);
 /* Removes every route of the interface with the given protocol (DHCP lease loss). */

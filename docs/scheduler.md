@@ -194,5 +194,8 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
   volume lock, never the other way round). The dentry cache relies on the kernel lock and restarts its scans after anything that may sleep; the page cache uses a spinlock. virtio-gpu commands sleep on the
   queue interrupt too; each has its own command slot, so they need no lock of their own (the kernel lock guards the
   free slots and the ring). DRM takes its own sleep locks (per-file `context_lock`, device `mode_lock`) and
-  reference-counts GEM objects across every sleep ([drivers/graphics.md](drivers/graphics.md)).
+  reference-counts GEM objects across every sleep ([drivers/graphics.md](drivers/graphics.md))..
+  Each ALSA card has a sleep lock (`sound_card_t.lock`, taken by its ioctls, poll, open, close and service pass,
+  dropped while a PCM call waits for a period), and each HDA controller one for its verbs (innermost, taken inside the
+  card lock) ([drivers/audio.md](drivers/audio.md)).
 - Serial output from several CPUs can interleave (interrupt and exception paths print without the kernel lock).

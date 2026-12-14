@@ -5,6 +5,7 @@
 #include "cpu/poll.h"
 #include "mm/dma.h"
 #include "mm/vmm.h"
+#include "platform/limine_requests.h"
 #include "platform/serial.h"
 #include "sched/sched.h"
 #include <stddef.h>
@@ -66,6 +67,7 @@
 #define NVME_COMPLETION_STATUS_SHIFT  17
 #define NVME_COMPLETION_IDENTIFIER_MASK 0xFFFFu
 #define NVME_STATUS_TIMED_OUT         (-1)
+#define NVME_IO_ATTEMPTS              2             /* a command cancelled by a controller reset is retried once */
 #define NVME_SECTOR_SHIFT_MINIMUM     9
 #define NVME_SECTOR_SHIFT_MAXIMUM     31
 
@@ -107,6 +109,7 @@ typedef struct {
     int                  index;
     int                  volatile_write_cache;   /* Identify Controller VWC: Flush is needed for durability */
     int                  failed;                 /* the reset failed: every later command fails at once */
+    int                  drop_next_io_command;   /* fault self-test: the next I/O command never reaches the controller */
 } nvme_controller_t;
 
 typedef struct {
@@ -171,12 +174,17 @@ static void nvme_interrupt(void *context) {
 /* Submits one command and sleeps until the completion with its identifier; returns the NVMe status (0 = success) or NVME_STATUS_TIMED_OUT. */
 static int nvme_execute(nvme_controller_t *controller, nvme_queue_t *queue, nvme_submission_entry_t *command) {
     uint16_t identifier = queue->submission_tail;
-    command->command_dword0 |= (uint32_t)identifier << 16;
+    command->command_dword0 = (command->command_dword0 & NVME_COMPLETION_IDENTIFIER_MASK) | (uint32_t)identifier << 16;
     ((nvme_submission_entry_t *)queue->submission.virtual_address)[queue->submission_tail] = *command;
     queue->submission_tail = (uint16_t)((queue->submission_tail + 1) % NVME_QUEUE_ENTRIES);
     if (controller->interrupt_mode != PCI_INTERRUPT_MSIX) nvme_write32(controller, NVME_REGISTER_INTERRUPT_MASK_CLEAR, NVME_INTERRUPT_VECTOR_ZERO);
     dma_memory_barrier();
-    *queue->submission_doorbell = queue->submission_tail;
+    if (queue == &controller->io_queue && controller->drop_next_io_command) {
+        controller->drop_next_io_command = 0;
+        serial_puts("[NVMe] fault self-test: an I/O command is not announced to the controller\n");
+    } else {
+        *queue->submission_doorbell = queue->submission_tail;
+    }
 
     // Completions with another identifier are stale; a full queue of them counts as a timeout.
     for (uint32_t completion = 0; completion < NVME_QUEUE_ENTRIES; completion++) {
@@ -193,12 +201,15 @@ static int nvme_execute(nvme_controller_t *controller, nvme_queue_t *queue, nvme
 
 static int nvme_recover(nvme_controller_t *controller);
 
-/* A timed-out command is cancelled by a controller reset before its buffer can be reused. */
+/* A timed-out command is cancelled by a controller reset before its buffer can be reused, then retried like Linux nvme_retry_req. */
 static int nvme_execute_io(nvme_controller_t *controller, nvme_submission_entry_t *command) {
-    if (controller->failed) return -1;
-    int status = nvme_execute(controller, &controller->io_queue, command);
-    if (status == NVME_STATUS_TIMED_OUT) return nvme_recover(controller);
-    return status == 0 ? 0 : -1;
+    for (int attempt = 0; attempt < NVME_IO_ATTEMPTS && !controller->failed; attempt++) {
+        int status = nvme_execute(controller, &controller->io_queue, command);
+        if (status != NVME_STATUS_TIMED_OUT) return status == 0 ? 0 : -1;
+        int recovery = nvme_recover(controller);
+        if (recovery != 0) return recovery;
+    }
+    return -1;
 }
 
 static int nvme_identify(nvme_controller_t *controller, uint32_t structure, uint32_t namespace_id) {
@@ -300,7 +311,10 @@ static int nvme_recover(nvme_controller_t *controller) {
     serial_puts("[NVMe] command timed out, resetting the controller\n");
     int recovered = nvme_reset(controller);
     if (recovered && !nvme_create_io_queues(controller)) recovered = 0;
-    if (recovered) return -1;
+    if (recovered) {
+        serial_puts("[NVMe] controller reset done, queues rebuilt\n");
+        return 0;
+    }
     controller->failed = 1;
     serial_puts("[NVMe] controller reset failed, controller disabled\n");
     return (nvme_read32(controller, NVME_REGISTER_STATUS) & NVME_STATUS_READY) ? BLOCK_TRANSFER_DEVICE_STUCK : -1;
@@ -404,6 +418,7 @@ static void nvme_initialize_controller(const pci_device_t *device) {
         return;
     }
     nvme_log_model(controller);
+    controller->drop_next_io_command = controller->index == 0 && kernel_command_line_equals(KERNEL_COMMAND_LINE_FAULTS_SELF_TEST);
     const uint8_t *identify = (const uint8_t *)controller->identify_page.virtual_address;
     uint32_t transfer_size_shift = identify[NVME_CONTROLLER_TRANSFER_SIZE_OFFSET];
     uint32_t namespace_count = *(const uint32_t *)(identify + NVME_CONTROLLER_NAMESPACES_OFFSET);

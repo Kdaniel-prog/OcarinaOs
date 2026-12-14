@@ -92,18 +92,24 @@ void io_apic_initialize(void) {
     serial_puts("[APIC] IOAPIC routing active, 8259 PIC masked\n");
 }
 
-/* ISA IRQs are edge-triggered and active-high unless the MADT overrides them. */
-static uint32_t legacy_irq_to_global_interrupt(uint8_t irq, uint32_t *redirection_flags) {
+int io_apic_override_line(uint8_t irq, io_apic_line_t *line) {
     const acpi_platform_t *platform = acpi_platform();
-    *redirection_flags = 0;
     for (int index = 0; index < platform->override_count; index++) {
         const acpi_interrupt_override_t *override = &platform->overrides[index];
         if (override->source_irq != irq) continue;
-        if ((override->flags & ACPI_POLARITY_MASK) == ACPI_POLARITY_ACTIVE_LOW) *redirection_flags |= IO_APIC_REDIRECTION_ACTIVE_LOW;
-        if ((override->flags & ACPI_TRIGGER_MASK) == ACPI_TRIGGER_LEVEL) *redirection_flags |= IO_APIC_REDIRECTION_LEVEL;
-        return override->global_interrupt;
+        line->active_low = (override->flags & ACPI_POLARITY_MASK) == ACPI_POLARITY_ACTIVE_LOW;
+        line->level_triggered = (override->flags & ACPI_TRIGGER_MASK) == ACPI_TRIGGER_LEVEL;
+        line->global_interrupt = override->global_interrupt;
+        return 1;
     }
-    return irq;
+    return 0;
+}
+
+/* ISA IRQs are edge-triggered and active-high unless the MADT overrides them. */
+io_apic_line_t io_apic_legacy_line(uint8_t irq) {
+    io_apic_line_t line = { .global_interrupt = irq };
+    io_apic_override_line(irq, &line);
+    return line;
 }
 
 static const io_apic_t *io_apic_for_global_interrupt(uint32_t global_interrupt) {
@@ -115,26 +121,36 @@ static const io_apic_t *io_apic_for_global_interrupt(uint32_t global_interrupt) 
     return 0;
 }
 
-static void io_apic_program_legacy_irq(uint8_t irq, uint32_t low_bits) {
-    uint32_t redirection_flags;
-    uint32_t global_interrupt = legacy_irq_to_global_interrupt(irq, &redirection_flags);
-    const io_apic_t *io_apic = io_apic_for_global_interrupt(global_interrupt);
+static void io_apic_program_line(const io_apic_line_t *line, uint32_t low_bits) {
+    const io_apic_t *io_apic = io_apic_for_global_interrupt(line->global_interrupt);
     if (!io_apic) {
-        serial_puts("[APIC] no IOAPIC input for IRQ ");
-        serial_put_decimal(irq);
+        serial_puts("[APIC] no IOAPIC input for GSI ");
+        serial_put_decimal(line->global_interrupt);
         serial_puts("\n");
         return;
     }
+    if (line->active_low) low_bits |= IO_APIC_REDIRECTION_ACTIVE_LOW;
+    if (line->level_triggered) low_bits |= IO_APIC_REDIRECTION_LEVEL;
     uint64_t flags = spinlock_acquire_save(&io_apic_lock);
-    io_apic_set_entry(io_apic, global_interrupt - io_apic->global_interrupt_base, low_bits | redirection_flags,
+    io_apic_set_entry(io_apic, line->global_interrupt - io_apic->global_interrupt_base, low_bits,
                       local_apic_bootstrap_id() << IO_APIC_DESTINATION_SHIFT);
     spinlock_release_restore(&io_apic_lock, flags);
 }
 
+void io_apic_route_line(const io_apic_line_t *line, uint8_t vector) {
+    io_apic_program_line(line, vector);
+}
+
+void io_apic_mask_line(const io_apic_line_t *line) {
+    io_apic_program_line(line, IO_APIC_REDIRECTION_MASKED);
+}
+
 void io_apic_route_legacy_irq(uint8_t irq, uint8_t vector) {
-    io_apic_program_legacy_irq(irq, vector);
+    io_apic_line_t line = io_apic_legacy_line(irq);
+    io_apic_route_line(&line, vector);
 }
 
 void io_apic_mask_legacy_irq(uint8_t irq) {
-    io_apic_program_legacy_irq(irq, IO_APIC_REDIRECTION_MASKED);
+    io_apic_line_t line = io_apic_legacy_line(irq);
+    io_apic_mask_line(&line);
 }

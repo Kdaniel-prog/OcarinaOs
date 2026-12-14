@@ -83,6 +83,17 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
 - Blur is computed once per wallpaper change for static backgrounds (cached), not every frame. This keeps idle CPU near 0.
 - Text uses anti-aliased glyph atlases (grayscale AA, gamma-correct), cached per size.
 - Scale with the display: 100/125/150/200% scaling. Lay everything out in logical pixels.
+- **Cursor and dragging never leave trails (owner, 2026-12-14):** the pointer is a KMS cursor plane (GFX-2), so it moves without redrawing anything. A dragged window is moved by the compositor and composited in one page flip per vblank, and the damage of both the old and new rectangles is repainted. A UI test drags a window and a desktop icon across the screen and checks that no pixels of the old position remain.
+- **Several monitors (GFX-4):** each output has its own scale and refresh rate, the cursor and windows cross between them without trails, and Settings → Display arranges them.
+
+## Interaction completeness (owner, 2026-12-13)
+No shell part is done until every input on it works. Each component's doc row or ticket carries an interaction table, and review checks it:
+- **States:** default, hover, pressed, focused (visible focus ring), selected, disabled, each drawn as in the mockups.
+- **Mouse:** left click, double click where Windows has one, right click (the component's context menu, or deliberately nothing), middle click where it makes sense (close a tab or taskbar window), drag and drop, scroll wheel, tooltips on hover after 500 ms.
+- **Keyboard:** Tab and Shift+Tab order, arrow keys inside lists and menus, Enter and Space activate, Esc closes, the Menu key and Shift+F10 open the context menu, the Windows-style shortcuts listed in the menus.
+- **Touch and pen:** tap, long press = right click, swipe where Windows has one.
+- **Menus:** every entry shown does its job. No placeholder or dead entries; an entry that cannot work yet is not shown.
+- **Tests:** a UI test injects input through evdev/QMP for each row of the table and compares screenshots with the mockups in `docs/design/`.
 
 ## Accessibility: friendly for older users (owner, 2026-12-12)
 - **Bigger by default:** the setup wizard asks for the text and icon size: Standard, Large (default, 125%) or Extra large

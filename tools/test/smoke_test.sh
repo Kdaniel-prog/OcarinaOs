@@ -30,7 +30,7 @@ bios_checks=(
     "OCARINA-MACH-SECURITY-OK|Mach: kernel pointers rejected, unknown BSD call and Mach trap fail"
     "OCARINA-FOREIGN-TEARDOWN-OK|NT and Mach exit frees image, stack and handle table"
     "[net] self-test malformed frames dropped (10 of 10)|IPv4/ARP input drops malformed frames"
-    "[DHCP] self-test: unicast renewal at T1, renewed, lease expired|DHCP renewal and expiry (scripted server)"
+    "[DHCP] self-test: unicast renewal at T1, renewed, lease expired, released|DHCP renewal, expiry and DHCPRELEASE (scripted server)"
     "[DHCP] eth0 (e1000): IP=10.0.2.15/24 gateway 10.0.2.2|e1000: DHCP lease"
     "[DHCP] eth0 (e1000): INIT-REBOOT, requesting 10.0.2.15|DHCP: link bounce (QMP set_link) re-requests the lease"
     "[DHCP] eth0 (e1000): confirmed, IP=10.0.2.15/24|DHCP: lease confirmed after INIT-REBOOT"
@@ -93,6 +93,9 @@ wifi_checks=(
     "[linux] net wlan0: registered|station interface wlan0"
     "[linux] net wlan1: registered|station interface wlan1"
     "(linux) MAC=02:00:00:00:01:00|wlan1 is an interface of the OcarinaOs network stack"
+    "OCARINA-WIFI-LINK-UP-OK|busybox ip link set wlan0 up opens the netdev (dev_open)"
+    "Interface wlan0|iw dev lists wlan0 over nl80211 (generic netlink)"
+    "Interface wlan1|iw dev lists wlan1 over nl80211 (generic netlink)"
 )
 abi_checks=(
     "OCARINA-ABI-THREADS-OK|Linux ABI: threads, futex, TLS"
@@ -114,9 +117,10 @@ abi_checks=(
     "OCARINA-NET-UDP-OK|network: UDP loopback, MSG_PEEK/TRUNC, sendmmsg/recvmmsg, ECONNREFUSED"
     "OCARINA-NET-DNS-OK|network: glibc getaddrinfo through a local DNS responder"
     "OCARINA-NET-TCP-OK|network: TCP loopback, 5% loss, half-close, refused connect, 64 MiB host echo"
-    "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex, clock_adjtime"
-    "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps (getifaddrs, if_nameindex) and RTM_NEWADDR notifications"
+    "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex frequency and PLL, clock_adjtime"
+    "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps, RTM_NEW/DEL ADDR and ROUTE, RTM_NEWLINK, RTM_NEWADDR notifications"
     "OCARINA-BUSYBOX-PING-OK|network: busybox ping 10.0.2.2"
+    "OCARINA-BUSYBOX-IP-ROUTE-OK|network: busybox ip route add and del over rtnetlink"
     "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
     "OCARINA-ABI-HARDENING-OK|Linux ABI: hostile registers, TLS, clone flags, mmap at 0, bad ELF entry"
     "OCARINA-ABI-RANDOM-OK|Linux ABI: /dev/urandom chi-square, getrandom, AT_RANDOM differs after exec"
@@ -211,6 +215,19 @@ stack_checks=(
     "[EXCEPTION] kernel stack overflow|guard page: a kernel stack overflow is reported instead of a triple fault"
     "OCARINA-STACK-GUARD-OK|guard page: the overflow ran into the self-test thread's guard page"
 )
+# ocarina.self_test=faults: NVMe drops one command, USB storage sends one bad command block; both must recover and read on.
+fault_checks=(
+    "[NVMe] fault self-test: an I/O command is not announced to the controller|NVMe fault: one I/O command never reaches the controller"
+    "[NVMe] command timed out, resetting the controller|NVMe: the lost command times out and the controller is reset"
+    "[NVMe] controller reset done, queues rebuilt|NVMe: the reset controller gets its queues back"
+    "[NVMe] sector 0: OCARINA-TEST-DISK-fault-nvme|NVMe: the command retried after the reset reads the disk"
+    "[USB] fault self-test: sending a command block with a bad signature|USB storage fault: a bad command block stalls the device"
+    "[USB] mass storage: Bulk-Only reset recovery done, retrying the command|USB storage: Bulk-Only reset recovery"
+    "[USB-storage] sector 0: OCARINA-TEST-DISK-fault-usb|USB storage: the command retried after the reset reads the disk"
+    "[ALSA] card 1: HDA Intel, playback|ALSA: the second HDA controller is card 1"
+    "[alsa-test] card 1: mixer and playback|ALSA raw-ioctl test reaches card 1"
+    "[alsa-test] all checks passed|ALSA raw-ioctl test on both HDA cards"
+)
 VENUS_DEVICE="virtio-vga-gl,blob=true,hostmem=1G,venus=true"
 
 write_expected_lines() {  # write_expected_lines <file> <checks...>
@@ -224,8 +241,12 @@ report_checks() {         # report_checks <log> <checks...>
     for check in "$@"; do expect_line "$log" "${check%%|*}" "${check#*|}"; done
 }
 
-expect_period_interrupts() {  # expect_period_interrupts <log> <test name>
-    if grep -qE 'pcmC0D0p: stopped after [1-9][0-9]* period interrupts' "$1"; then report PASS "$2"; else report FAIL "$2"; fi
+expect_pattern() {        # expect_pattern <log> <extended regular expression> <test name>
+    if grep -qE -- "$2" "$1" 2>/dev/null; then report PASS "$3"; else report FAIL "$3"; fi
+}
+
+expect_period_interrupts() {  # expect_period_interrupts <log> <PCM node> <test name>
+    expect_pattern "$1" "$2: stopped after [1-9][0-9]* period interrupts" "$3"
 }
 
 # Every [UBSAN] site in the logs must be in tools/test/ubsan_known.txt (kind and file, without the line); a new site fails.
@@ -300,8 +321,12 @@ filesystem_disks_process=$!
 run_bounded "$work_directory/mesa_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_mesa_disk.sh "$work_directory" >"$work_directory/mesa_disk.log" 2>&1 &
 mesa_disk_process=$!
 venus_available=0
-SDL_VIDEODRIVER=offscreen run_bounded "$work_directory/venus_probe" 5 qemu-system-x86_64 -machine q35 -nodefaults -S -display sdl,gl=on \
-    -device "$VENUS_DEVICE" >"$work_directory/venus_probe.log" 2>&1 &
+(   # host OpenGL hangs when two QEMUs open it at once, so the probe shares the GPU boots' exclusive lock
+    exec {probe_lock}>"$EXCLUSIVE_LOCK"
+    flock "$probe_lock"
+    SDL_VIDEODRIVER=offscreen run_bounded "$work_directory/venus_probe" 5 qemu-system-x86_64 -machine q35 -nodefaults -S -display sdl,gl=on \
+        -device "$VENUS_DEVICE" >"$work_directory/venus_probe.log" 2>&1
+) &
 venus_probe_process=$!
 
 echo "== 1. Build"
@@ -343,10 +368,12 @@ if [ -f third_party/linux/source/.fetched ]; then
 fi
 stack_self_test_available=0
 if make iso-stack-self-test >"$work_directory/stack_build.log" 2>&1; then stack_self_test_available=1; fi
+faults_self_test_available=0
+if make iso-faults-self-test >"$work_directory/faults_build.log" 2>&1; then faults_self_test_available=1; fi
 virgl_available=0
 if [ -f "$FIRMWARE" ] && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-vga-gl"'; then virgl_available=1; fi
 
-for disk in nvme sata virtio usb; do
+for disk in nvme sata virtio usb fault-nvme fault-usb; do
     truncate -s 64M "$work_directory/$disk.img"
     printf 'OCARINA-TEST-DISK-%s' "$disk" | dd of="$work_directory/$disk.img" conv=notrunc status=none
 done
@@ -421,6 +448,17 @@ if [ "$stack_self_test_available" -eq 1 ]; then
     run_bounded "$work_directory/stack" "$STACK_SELF_TEST_TIMEOUT_SECONDS" qemu-system-x86_64 -machine pc -cpu "$PROTECTED_CPU" -m 512M -nic none \
         -cdrom ocarina-stack-self-test.iso -display none -no-reboot -serial file:"$work_directory/stack.log" >/dev/null 2>&1 &
 fi
+# Step 17: injected faults on NVMe and USB storage, and a second HDA controller without MSI, so its INTx comes from ACPI _PRT.
+if [ "$faults_self_test_available" -eq 1 ]; then
+    write_expected_lines "$work_directory/faults.expected" "${fault_checks[@]}"
+    boot_until "$work_directory/faults.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/faults.expected" -- \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -m 1G -cdrom ocarina-faults-self-test.iso -nic none \
+        -device qemu-xhci,id=xhci \
+        -drive file="$work_directory/fault-usb.img",if=none,id=faultusb,format=raw -device usb-storage,bus=xhci.0,drive=faultusb \
+        -drive file="$work_directory/fault-nvme.img",if=none,id=faultnvme,format=raw -device nvme,serial=ocarinafault,drive=faultnvme \
+        -audiodev none,id=audio0 -device intel-hda,id=hda0 -device hda-duplex,audiodev=audio0,bus=hda0.0 \
+        -device ich9-intel-hda,msi=off,id=hda1 -device hda-output,audiodev=audio0,bus=hda1.0 &
+fi
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
     -machine pc -cdrom ocarina.iso -m 512M -qmp unix:"$work_directory/bios-qmp.socket",server,nowait \
     -netdev user,id=network0 -device e1000,netdev=network0 &
@@ -464,7 +502,8 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
     boot_until "$work_directory/linux.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux.expected" -- \
         -machine q35 -m 512M -cdrom third_party/linux/build/ocarina-linux-compatibility.iso -device virtio-rng-pci &
     boot_until "$work_directory/wifi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wifi.expected" -- \
-        -machine q35 -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso &
+        -machine q35 -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
+        -drive file="$work_directory/wifi.img",if=none,id=wifi0,format=raw -device ide-hd,drive=wifi0,bus=ide.0 &
 fi
 wait "$venus_probe_process"
 probe_status=$?
@@ -572,11 +611,11 @@ fi
 
 echo "== 11. Interrupt-driven drivers, USB, ALSA"
 report_checks "$work_directory/interrupts.log" "${interrupt_checks[@]}"
-expect_period_interrupts "$work_directory/interrupts.log" "HD Audio: playback driven by period interrupts"
+expect_period_interrupts "$work_directory/interrupts.log" pcmC0D0p "HD Audio: playback driven by period interrupts"
 expect_no_crash "$work_directory/interrupts.log" "no CPU exception (interrupts, USB unplug)"
 if [ "$virtio_sound_available" -eq 1 ]; then
     report_checks "$work_directory/virtio_sound.log" "${virtio_sound_checks[@]}"
-    expect_period_interrupts "$work_directory/virtio_sound.log" "virtio-snd: playback driven by period interrupts"
+    expect_period_interrupts "$work_directory/virtio_sound.log" pcmC0D0p "virtio-snd: playback driven by period interrupts"
     expect_no_crash "$work_directory/virtio_sound.log" "no CPU exception (virtio-snd)"
 else
     echo "  SKIP virtio-snd: this QEMU has no virtio-sound-pci"
@@ -635,6 +674,19 @@ if [ "$ubsan_boots_started" -eq 1 ]; then
 else
     report FAIL "UBSAN kernel build (make ubsan-iso)"
     tail -5 "$work_directory/ubsan_build.log"
+fi
+
+echo "== 17. Fault recovery (ocarina.self_test=faults: NVMe timeout, USB Bulk-Only reset, ACPI _PRT INTx, two HDA controllers)"
+if [ "$faults_self_test_available" -eq 1 ]; then
+    report_checks "$work_directory/faults.log" "${fault_checks[@]}"
+    expect_pattern "$work_directory/faults.log" '\(8086:293e\) interrupt: INTx vector [0-9]+ GSI [0-9]+ \(ACPI _PRT, level' \
+        "PCI: the MSI-less HDA controller's INTx line comes from the ACPI _PRT table"
+    expect_period_interrupts "$work_directory/faults.log" pcmC0D0p "HD Audio: card 0 plays on period interrupts"
+    expect_period_interrupts "$work_directory/faults.log" pcmC1D0p "HD Audio: card 1 (second controller, INTx) plays on period interrupts"
+    expect_no_crash "$work_directory/faults.log" "no CPU exception (fault recovery)"
+else
+    report FAIL "fault self-test ISO build"
+    tail -5 "$work_directory/faults_build.log"
 fi
 
 echo

@@ -9,11 +9,11 @@ Phase H8. Code: `hal/audio/`. Status matrix: [../hardware.md](../hardware.md).
 | `sound_pcm.c` | `/dev/snd/pcmC<n>D0p` and `pcmC<n>D0c`: the PCM ioctl ABI, mmap, poll, hardware pointer |
 | `sound_control.c` | `/dev/snd/controlC<n>`: card info, mixer elements, dB TLV |
 | `sound_timer.c` | `/dev/snd/timer`: the ALSA timer interface (system timer and PCM period timers) |
-| `hda.c` | Intel High Definition Audio controller and codec |
+| `hda.c` | Intel High Definition Audio: every controller and codec, one card per codec |
 | `virtio_sound.c` | virtio-snd (virtio 1.2 section 5.14) |
 
 `sound_initialize()` (from `kmain`) probes HDA, then virtio-snd. Each card that registers logs, for example,
-`[ALSA] card 0: HDA Intel, playback, capture, 4 mixer controls`.
+`[ALSA] card 0: HDA Intel, playback, capture, 4 mixer controls`. Up to 4 cards (`SOUND_CARD_MAXIMUM`) register.
 
 ## Driver interface (`sound_card.h`)
 A driver fills a `sound_card_t` (names, rates, `can_pause`, `has_direction[]`, mixer controls) and calls
@@ -32,6 +32,14 @@ The interrupt handler calls `sound_period_elapsed(card, direction)` per finished
 `sound_service()`. That runs the driver service hooks, updates each running stream's hardware pointer and handles
 XRUN and the end of DRAIN, then wakes poll and `read` waiters. **Only period interrupts drive the streams.** No timer
 polls the position.
+
+**Card lock.** Driver calls may sleep (HDA verbs wait for the RIRB interrupt, virtio-snd control requests wait for the
+device), and the kernel lock is dropped while a thread sleeps. So every card has a `sleep_lock_t lock`. Each PCM ioctl,
+poll, open and close, each control ioctl and each `sound_service` pass on that card holds it. `WRITEI`/`READI` and
+`DRAIN` drop it while they wait for a period (the services thread needs it to move the pointer) and check the state
+again afterwards. Stop and pause set the new state before they call the driver, so nothing that runs while the driver
+sleeps sees a stream that claims to be running. Lock order: kernel lock, card lock, then the HDA controller lock.
+Ioctl buffers are on the stack or, for the 1224-byte `snd_ctl_elem_value`, on the heap; none is static.
 
 ## PCM (`sound_pcm.c`)
 Ioctls (Linux ABI, protocol 2.0.15): `PVERSION`, `INFO`, `USER_PVERSION`, `TSTAMP`, `TTSTAMP`, `HW_REFINE`,
@@ -74,24 +82,32 @@ and poll never reports input.
 - One client at a time (`-EBUSY`).
 
 ## Intel HDA (`hda.c`)
-1. Finds the first PCI class 04/03 device, maps BAR0 and enables memory space and bus mastering. It resets the
-   controller (`GCTL.CRST`) and waits for a codec in `STATESTS`.
-2. CORB and RIRB share one DMA page. The interrupt comes from `pci_attach_interrupt` (MSI on QEMU's `intel-hda`).
-   `INTCTL` gets `GIE` and `CIE`, and `RIRBCTL` raises an interrupt per response, so `hda_command` sleeps on a wait
-   queue until the response arrives. Without an interrupt it falls back to `POLL_UNTIL`.
-3. Widget graph walk: the audio function group, every widget's capabilities, pin configuration, amplifier
-   capabilities and connection list. A depth-first search (at most 6 nodes) finds the paths from output pins to a DAC
-   and from an ADC to input pins. The first path of each direction is enabled: power D0, connection selects, pin
-   control, EAPD.
-4. Streams: the first input stream descriptor for capture (tag 2) and the first output one for playback (tag 1).
+State lives in two structures, both allocated at probe: `hda_controller_t` (registers, CORB/RIRB, the verb wait queue,
+a sleep lock, its codecs) and `hda_codec_t` (address, widgets, paths, two streams and the `sound_card_t` built on them).
+1. Every PCI class 04/03 device (up to 4 controllers): map BAR0, enable memory space and bus mastering, reset the
+   controller (`GCTL.CRST`) and wait for codecs in `STATESTS`. Every codec bit is probed (up to 15 per controller).
+2. CORB and RIRB share one DMA page per controller. The interrupt comes from `pci_attach_interrupt` (MSI on QEMU's
+   `intel-hda`, INTx through ACPI `_PRT` when MSI is off). `INTCTL` gets `GIE` and `CIE`, and `RIRBCTL` raises an
+   interrupt per response, so `hda_command` sleeps on the controller's wait queue until the response arrives. Without
+   an interrupt it falls back to `POLL_UNTIL`. The controller lock serializes verbs and `INTCTL` updates of all its codecs.
+3. Widget graph walk per codec: the audio function group (a codec without one, such as a modem, is dropped), every
+   widget's capabilities, pin configuration, amplifier capabilities and connection list. A depth-first search (at most
+   6 nodes) finds the paths from output pins to a DAC and from an ADC to input pins. A path is digital when its pin is
+   HDMI or DisplayPort capable or a digital (S/PDIF) widget. Each direction uses its first analog path, else its first
+   digital one: power D0, connection selects, pin control, EAPD.
+4. Cards: one per codec with paths. All controllers and codecs are probed first, then the codecs with an analog output
+   register, then the codecs whose outputs are all digital (`HDA Intel HDMI`). So on a PC with a discrete GPU, whose
+   HDMI codec sits on its own HDA controller, card 0 is still the analog jack.
+5. Streams: codec slot k of a controller takes input stream descriptor k for capture (tag 2 + 2k) and output
+   descriptor k for playback (tag 1 + 2k); a codec past the descriptor count gets no stream in that direction.
    `stream_prepare` builds one BDL entry per period, each with interrupt-on-completion, and sets the stream's `SIE`
    bit in `INTCTL`. The format is 16-bit stereo at 48 kHz (`0x0011`) or 44.1 kHz (base-rate bit 14). It goes to
-   `SDnFMT` and to the converter. The interrupt handler acknowledges `RIRBSTS` and each stream's `SDnSTS`, and every
-   buffer-completion bit counts as one period.
-5. Mixer controls: `Master Playback Volume`/`Switch` and `Capture Volume`/`Switch`. A volume is the gain on the
+   `SDnFMT` and to the converter. The interrupt handler acknowledges `RIRBSTS` and the `SDnSTS` of every codec's
+   streams on that controller, and every buffer-completion bit counts as one period.
+6. Mixer controls: `Master Playback Volume`/`Switch` and `Capture Volume`/`Switch`. A volume is the gain on the
    amplifier closest to the converter, in amplifier steps. Its dB scale comes from the amplifier capabilities (offset,
    step count, step size in 0.25 dB). Every other amplifier on the path sits at 0 dB, unmuted.
-6. Boot self-test: each direction runs on silence until `LPIB` advances (`[HDA] playback DMA running, position=N`,
+7. Boot self-test: each direction of each card runs on silence until `LPIB` advances (`[HDA] playback DMA running, position=N`,
    then the same for `capture DMA`).
 
 ## virtio-snd (`virtio_sound.c`)
@@ -108,15 +124,20 @@ Device 1AF4:1059 on the shared modern transport (`hal/bus/virtio.c`), with MSI-X
 - The device interrupt only wakes the services thread. The `service` hook then collects used messages, advances the
   position and counts one period per completed period-sized message.
 
-## Proof (`make test` step 11)
-`userspace/alsa_test` (module `alsa_test`, started after `drm_test`) uses raw ioctls only:
+## Proof (`make test` steps 11 and 17)
+`userspace/alsa_test` (module `alsa_test`, started after `drm_test`) uses raw ioctls only. For every card
+(`controlC0`, `controlC1`, ... until one is missing) it logs `[alsa-test] card N: mixer and playback`, then:
 
 - control: lists the elements, then writes `Master Playback Volume` and reads it back, and reads its dB TLV;
-- playback: refines and sets parameters, writes 24576 frames with `WRITEI`, drains, and checks `hw_ptr`;
-- timer: selects the system timer, starts it and reads a tick event after poll.
+- playback: refines and sets parameters, writes 24576 frames with `WRITEI`, drains, and checks `hw_ptr` (a card
+  without a playback stream is skipped).
 
-It ends with `[alsa-test] all checks passed`. The kernel log shows the period interrupts behind it. Step 11 runs it on
-HDA and, when QEMU has `virtio-sound-pci`, on virtio-snd ([../testing.md](../testing.md)).
+Then the timer: it selects the system timer, starts it and reads a tick event after poll. It ends with
+`[alsa-test] all checks passed`. The kernel log shows the period interrupts behind each card
+(`pcmC1D0p: stopped after 24 period interrupts`). Step 11 runs it on HDA and, when QEMU has `virtio-sound-pci`, on
+virtio-snd. Step 17 runs it on two HDA controllers, the second one (`ich9-intel-hda`, MSI off) on an INTx line from
+ACPI `_PRT` ([../testing.md](../testing.md)). Two codecs on one controller (`hda-duplex` at address 0 and `hda-output`
+at 1) were checked by hand and give two cards that both play.
 
 ## Remaining gap
 - `/proc/asound` (cards, devices, pcm info) and `/sys/class/sound` (COMPAT-1, COMPAT-2). alsa-lib works without them
@@ -126,6 +147,8 @@ HDA and, when QEMU has `virtio-sound-pci`, on virtio-snd ([../testing.md](../tes
 - `O_NONBLOCK` on PCM (`WRITEI`/`READI` always block), non-interleaved access (`WRITEN`/`READN`), `LINK`/`UNLINK`.
 - More formats (S24, S32, float), more than 2 channels, rates other than 44.1/48 kHz, more than one PCM device per
   card.
-- HDA: more than one codec, jack detection (unsolicited responses), HDMI/DisplayPort audio, codec-specific fixups
-  (Linux `patch_realtek.c` and friends).
+- HDA: jack detection (unsolicited responses), HDMI/DisplayPort audio setup (ELD, infoframes, channel mapping: the
+  HDMI card registers and its stream runs, but monitors may stay silent), codec-specific fixups (Linux
+  `patch_realtek.c` and friends). The analog-first card order has not been checked on a real PC with a discrete GPU yet
+  (QEMU has no HDMI codec).
 - virtio-snd: the event queue, channel maps, jacks.
