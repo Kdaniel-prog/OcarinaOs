@@ -324,7 +324,7 @@ static int chain_reserve(command_slot_t *slot, uint64_t entry_count) {
     if (entry_count <= SLOT_TABLE_ENTRIES) return 1;
     if (entry_count > VIRTIO_GPU_CHAIN_MAX) return 0;
     uint64_t page_count = page_count_for_bytes(entry_count * sizeof(virtqueue_descriptor_t));
-    if (!dma_allocate(page_count, &slot->long_table)) return 0;
+    if (!dma_allocate(page_count, DMA_LIMIT_64_BIT, &slot->long_table)) return 0;
     slot->long_table_pages = page_count;
     slot->table = (volatile virtqueue_descriptor_t *)slot->long_table.virtual_address;
     return 1;
