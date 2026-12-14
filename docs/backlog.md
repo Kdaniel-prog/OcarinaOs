@@ -729,7 +729,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
 - **Automated tests:** `make_linux_disks.sh` builds a "needs recovery" image. `linux_abi_test` checks that the file created in the journaled transaction exists.
 - **Dependencies:** FS-1.
 
-#### NET-6 TCP throughput: window scaling, SACK, timestamps, congestion control  [Can wait]  Complexity: L
+#### NET-6 TCP throughput: window scaling, SACK, timestamps, congestion control  [Can wait]  Complexity: L ✅ Done 2026-12-14 (worktree-agent-ae06b0ae40cb37e14): RFC 7323 window scaling (shift 7 for 6 MiB) and timestamps with PAWS, RFC 2018 SACK with out-of-order data kept in the receive ring, RFC 6675 recovery with all NextSeg rules, NewReno for non-SACK peers, CUBIC (RFC 9438) by default, RFC 7661 cwnd validation, receive and send buffer auto-tuning as Linux, `TCP_INFO`. Loopback under QEMU without KVM: about 30 MiB/s, and 1% loss costs less than 2× (test floor 10 MiB/s, limit 3×). The 500 Mbit/s guest-to-host goal needs KVM; under TCG the 64 MiB slirp echo prints its rate ([network-stack.md](network-stack.md#tcp))
 - **Why it matters:** with no window scaling, the window caps at 64 KiB, which limits a connection to about 6 Mbit/s at 80 ms round-trip time. That makes downloading Steam games impractical. There is no congestion control at all (no `cwnd`), so the stack is unfair to other traffic and collapses under loss.
 - **Implementation requirements:**
   - RFC 7323 window scaling and timestamps, RFC 2018 SACK with RFC 6675 loss recovery, and RFC 5681 slow start and congestion avoidance with NewReno (RFC 6582) first, then CUBIC (RFC 9438) as the default.
@@ -740,7 +740,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
 - **Automated tests:** a timed 256 MiB transfer in the NET-3 harness that prints throughput. The test fails below a floor, and checks `getsockopt(TCP_INFO)` fields.
 - **Dependencies:** NET-3.
 
-#### NET-7 IPv6  [Can wait]  Complexity: L
+#### NET-7 IPv6  [Can wait]  Complexity: L  ✅ Done 2026-12-14 (worktree-agent-ae06b0ae40cb37e14): IPv6 input/output, ICMPv6, NDP, MLDv2 minimum, SLAAC with RFC 7217 stable and RFC 8981 temporary addresses, DAD, RFC 6724 source selection, dual-stack `AF_INET6` with `IPV6_V6ONLY`, DHCPv6 (stateful and stateless), RDNSS and DHCPv6 name servers in `resolv.conf`, rtnetlink IPv6 addresses and routes, `/proc/net/if_inet6`, `/proc/net/ipv6_route`, `OCARINA-NET-IPV6` (see network-stack.md)
 - **Why it matters:** there is no IPv6 anywhere, and `AF_INET6` returns `EAFNOSUPPORT` (`socket_syscalls.c:212`). Many networks are IPv6-first, and Chrome and Steam use it when it is available.
 - **Implementation requirements:**
   - IPv6 input and output with extension-header walking, ICMPv6, NDP (RFC 4861) on the NET-1 neighbour cache, and SLAAC (RFC 4862) with RFC 7217 stable privacy addresses.
@@ -752,7 +752,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
 - **Automated tests:** an `OCARINA-ABI-IPV6` area that runs the loopback echo and checks `getifaddrs` for a global address from slirp's `fec0::/64` prefix.
 - **Dependencies:** NET-1, NET-2, NET-3, NET-5.
 
-#### NET-8 Packet filter and per-application network isolation  [Can wait]  Complexity: M
+#### NET-8 Packet filter and per-application network isolation  [Can wait]  Complexity: M ✅ Done 2026-12-14 (worktree-agent-ae06b0ae40cb37e14): chains at ingress, local in, forward and local out, compiled to a port index; conntrack with a keyed 5-tuple hash, TCP progress and Linux timeouts; the default denies inbound and allows established, loopback, ND/MLD and DHCP answers; the `ocarina_fw` generic netlink rule API (nftables compatibility weighed and documented); the `PR_OCARINA_SET_NO_NETWORK` process tag gives `EACCES`; `OCARINA-ABI-FIREWALL` ([network-stack.md](network-stack.md#packet-filter))
 - **Why it matters:** there is no packet filter at all. The network permission prompts in U7 and the server edition both need one.
 - **Implementation requirements:**
   - Hook points: ingress, local in, local out and forward.

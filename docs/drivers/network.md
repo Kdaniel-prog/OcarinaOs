@@ -26,6 +26,19 @@ hal/net/<driver>.c                    one file per NIC family, all on hal/bus/pc
   `network_interface_refresh_links()` stores it and reports link changes to the stack (DHCP INIT-REBOOT, neighbour flush).
 - Each interface has Linux `IFF_*` flags (`IFF_UP` set by `SIOCSIFFLAGS`, `IFF_RUNNING` = up with carrier), an MTU,
   one IPv4 address with prefix and the `rtnl_link_stats`-style counters.
+- Every driver receives all multicast frames (e1000/e1000e `RCTL.MPE`, igc `RCTL.MPE`, RTL8139 and r8169 `MAR0-7` all
+  ones plus accept-multicast, virtio-net's default promiscuous receive mode), which IPv6 neighbour discovery and MLD need.
+- `operations->set_mac_address(interface, mac)` (optional) programs a new station address.
+  `network_interface_set_mac_address` (`SIOCSIFHWADDR`, `RTM_NEWLINK` `IFLA_ADDRESS`) refuses multicast and zero
+  addresses with `EADDRNOTAVAIL` and drivers without the operation with `EOPNOTSUPP`, works while the link is up as
+  on these Linux drivers, flushes the neighbour cache, sends a gratuitous ARP and makes the IPv6 addresses again
+  (`NETDEV_CHANGEADDR`). The burned-in address stays in `permanent_mac_address` (`IFLA_PERM_ADDRESS`). Per-network
+  random or stable addresses are a policy of userspace, as on Linux: NetworkManager's `cloned-mac-address=random/stable`
+  and wpa_supplicant's `mac_addr=1/2` compute the address and set it through these two calls. Registers per driver:
+  e1000/e1000e/igc receive address 0 (`RAL0`, `RAH0` with Address Valid), RTL8139 `IDR0-5` and r8169 `MAC0/MAC4` with
+  `Cfg9346` unlocked, virtio-net `VIRTIO_NET_CTRL_MAC_ADDR_SET` on the control queue (needs `CTRL_VQ` and
+  `CTRL_MAC_ADDR`, else `EOPNOTSUPP` as Linux; the command is not waited for, a second one while the first is
+  outstanding gets `EBUSY`).
 - Frames for `lo` and frames from the Linux driver shim are copied to a deferred queue, so no send recurses into the
   receive path and receive runs only in the network thread or at the end of a socket syscall.
 
@@ -101,7 +114,7 @@ Uses the shared modern virtio-pci transport `hal/bus/virtio.c` (also used by vir
 maps the common, notify and device-config regions, `virtio_transport_negotiate` does the status handshake, `virtio_transport_setup_queue`
 builds a split virtqueue. The receive queue interrupts (MSI-X or INTx). The transmit queue is reclaimed on each send
 with its interrupts suppressed; only when the ring is full does the driver allow its interrupt
-(`virtio_transport_queue_allow_interrupts`), so the used-ring interrupt wakes the backlog flush. Features negotiated: `VERSION_1`, `MAC`, `STATUS` (link state). Queue 0 receives,
+(`virtio_transport_queue_allow_interrupts`), so the used-ring interrupt wakes the backlog flush. Features negotiated: `VERSION_1`, `MAC`, `STATUS` (link state), `CTRL_VQ` and `CTRL_MAC_ADDR` (queue 2, MAC changes). Queue 0 receives,
 queue 1 transmits, 32 entries each, one 2 KB buffer per descriptor with the 12-byte `virtio_net_hdr` in front.
 The legacy (I/O port) transport is not supported: QEMU's transitional device offers both, and modern-only devices
 (`disable-legacy=on`, ID 1041) work the same way.

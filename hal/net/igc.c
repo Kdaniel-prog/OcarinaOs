@@ -42,6 +42,7 @@
 #define IGC_RAH_ADDRESS_VALID         (1u << 31)
 
 #define IGC_RCTL_ENABLE               (1u << 1)
+#define IGC_RCTL_MULTICAST_PROMISCUOUS (1u << 4)    /* every multicast frame: IPv6 neighbour discovery and MLD */
 #define IGC_RCTL_BROADCAST_ACCEPT     (1u << 15)
 #define IGC_RCTL_STRIP_CRC            (1u << 26)
 #define IGC_TCTL_ENABLE               (1u << 1)
@@ -148,8 +149,17 @@ static void igc_read_link(network_interface_t *interface, network_link_t *link) 
     else link->speed_megabits_per_second = (status & IGC_STATUS_SPEED_100) ? 100 : 10;
 }
 
+/* Receive address 0 is the station address (Linux igc_rar_set: low half first, Address Valid last). */
+static int igc_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    igc_device_t *device = interface->driver_context;
+    network_mac_registers_t registers = network_mac_registers(mac_address);
+    igc_write(device, IGC_RAL0, registers.low);
+    igc_write(device, IGC_RAH0, registers.high | IGC_RAH_ADDRESS_VALID);
+    return 0;
+}
+
 static const network_driver_operations_t igc_operations = {
-    .send = igc_send, .poll = igc_poll, .read_link = igc_read_link,
+    .send = igc_send, .poll = igc_poll, .read_link = igc_read_link, .set_mac_address = igc_set_mac_address,
 };
 
 static void igc_disable_interrupts(igc_device_t *device) {
@@ -229,7 +239,7 @@ static void igc_start(igc_device_t *device) {
     dma_memory_barrier();
     igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_TAIL, IGC_DESCRIPTOR_COUNT - 1);
     igc_write(device, IGC_TCTL, IGC_TCTL_ENABLE | IGC_TCTL_PAD_SHORT_PACKETS | IGC_TCTL_COLLISION_THRESHOLD | IGC_TCTL_RETRANSMIT_LATE_COLLISION);
-    igc_write(device, IGC_RCTL, IGC_RCTL_ENABLE | IGC_RCTL_BROADCAST_ACCEPT | IGC_RCTL_STRIP_CRC);
+    igc_write(device, IGC_RCTL, IGC_RCTL_ENABLE | IGC_RCTL_MULTICAST_PROMISCUOUS | IGC_RCTL_BROADCAST_ACCEPT | IGC_RCTL_STRIP_CRC);
 }
 
 static void igc_release(igc_device_t *device) {

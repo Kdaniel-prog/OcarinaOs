@@ -6,6 +6,7 @@
 #include "mm/memory_report.h"
 #include "tcp/tcp.h"
 #include "route.h"
+#include "network_procfs.h"
 
 #define GENERATED_FILE_CAPACITY 1024
 
@@ -211,6 +212,7 @@ void procfs_init(vnode_t *proc_dir) {
     if (ipv4_dir) ramfs_create_node(ipv4_dir, "tcp_ocarina_debug_drop_percent", VFS_TYPE_REG, &drop_percent_ops, NULL);
     vnode_t *proc_network_dir = ramfs_mkdir(proc_dir, "net");
     if (proc_network_dir) ramfs_create_node(proc_network_dir, "route", VFS_TYPE_REG, &route_ops, NULL);
+    network_procfs_register(proc_network_dir, network_dir);
 
     /* /proc/self sub-directory */
     vnode_t *self_dir = ramfs_mkdir(proc_dir, "self");

@@ -71,6 +71,7 @@ typedef struct linux_process {
     linux_wait_queue_t      thread_released;   /* the reaper freed one of the threads (execve waits here) */
     uint32_t                umask;
     uint32_t                execution_domain;   /* Linux personality(2) value, kept across fork and exec */
+    int                     no_network;         /* PR_OCARINA_SET_NO_NETWORK: inherited, kept across exec, never cleared */
     uint32_t                uid, gid;
     struct cgroup          *cgroup;            /* referenced for the process's lifetime (cgroup.c) */
     struct linux_process   *cgroup_previous;   /* the cgroup's member list, from creation until the process is a zombie */

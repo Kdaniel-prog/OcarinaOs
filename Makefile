@@ -132,7 +132,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/umip.c \
             kernel/linux/socket_syscalls.c \
             kernel/linux/inet_socket.c \
-            kernel/linux/netlink_socket.c kernel/linux/generic_netlink.c \
+            kernel/linux/netlink_socket.c kernel/linux/rtnetlink_ipv6.c kernel/linux/generic_netlink.c kernel/linux/firewall_netlink.c \
             kernel/linux/tcp_socket.c \
             kernel/linux/network_ioctl.c \
             kernel/linux/system_syscalls.c \
@@ -178,8 +178,22 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/net/core/raw.c \
             kernel/net/core/route.c \
             kernel/net/core/dhcp.c \
+            kernel/net/core/reassembly.c \
+            kernel/net/core/ip.c \
+            kernel/net/core/ipv6.c \
+            kernel/net/core/icmpv6.c \
+            kernel/net/core/ndp.c \
+            kernel/net/core/addrconf.c \
+            kernel/net/core/ipv6_route.c \
+            kernel/net/core/resolver.c \
+            kernel/net/core/dhcpv6.c \
+            kernel/net/core/network_procfs.c \
+            kernel/net/core/conntrack.c \
+            kernel/net/core/firewall.c \
             kernel/net/udp/udp.c \
             kernel/net/tcp/tcp.c \
+            kernel/net/tcp/tcp_cubic.c \
+            kernel/net/tcp/tcp_ranges.c \
             hal/net/e1000.c \
             hal/net/virtio_net.c \
             hal/net/rtl8139.c \

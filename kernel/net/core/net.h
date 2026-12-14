@@ -18,6 +18,9 @@ typedef uint32_t ip4_t;   /* network byte order */
 #define IP4_BROADCAST  0xFFFFFFFFu
 #define IP4_LOOPBACK   IP4(127, 0, 0, 1)
 
+/* An IPv6 address, or an IPv4 address mapped into ::ffff:0:0/96 (RFC 4291 2.5.5.2); network byte order. */
+typedef union { uint8_t bytes[16]; uint16_t halves[8]; uint32_t words[4]; uint64_t quads[2]; } ip6_t;
+
 static inline int ip4_is_loopback(ip4_t address)  { return (ntohl(address) >> 24) == 127; }
 static inline int ip4_is_multicast(ip4_t address) { return (ntohl(address) >> 28) == 0xE; }
 static inline ip4_t ip4_prefix_mask(uint8_t prefix_length) {
@@ -26,6 +29,7 @@ static inline ip4_t ip4_prefix_mask(uint8_t prefix_length) {
 
 #define ETHERNET_TYPE_IP4   0x0800
 #define ETHERNET_TYPE_ARP   0x0806
+#define ETHERNET_TYPE_IP6   0x86DD
 #define ETHERNET_HEADER_LENGTH 14
 #define MAC_ADDRESS_LENGTH  6
 
@@ -38,8 +42,34 @@ typedef struct __attribute__((packed)) {
 #define IP_PROTOCOL_ICMP  1
 #define IP_PROTOCOL_TCP   6
 #define IP_PROTOCOL_UDP   17
+#define IP_PROTOCOL_ICMPV6 58
 
-/* Room in front of every transmitted payload for the Ethernet and IPv4 headers (with options) and TCP header. */
+static inline int ip6_equal(const ip6_t *first, const ip6_t *second) {
+    return first->quads[0] == second->quads[0] && first->quads[1] == second->quads[1];
+}
+static inline ip6_t ip6_unspecified(void) { return (ip6_t){ .quads = { 0, 0 } }; }
+static inline ip6_t ip6_loopback(void) { return (ip6_t){ .bytes = { [15] = 1 } }; }
+static inline int ip6_is_unspecified(const ip6_t *address) { return !address->quads[0] && !address->quads[1]; }
+static inline int ip6_is_v4_mapped(const ip6_t *address) {
+    return !address->quads[0] && address->words[2] == htonl(0xFFFF);
+}
+static inline ip6_t ip6_from_ip4(ip4_t address) { return (ip6_t){ .words = { 0, 0, htonl(0xFFFF), address } }; }
+static inline ip4_t ip6_to_ip4(const ip6_t *address) { return address->words[3]; }
+/* The wildcard: :: or the mapped IPv4 0.0.0.0. */
+static inline int ip6_is_any(const ip6_t *address) {
+    return ip6_is_unspecified(address) || (ip6_is_v4_mapped(address) && !address->words[3]);
+}
+static inline int ip6_is_loopback(const ip6_t *address) { return !address->quads[0] && address->words[2] == 0 && address->words[3] == htonl(1); }
+static inline int ip6_is_multicast(const ip6_t *address) { return address->bytes[0] == 0xFF; }
+static inline int ip6_is_link_local(const ip6_t *address) { return address->bytes[0] == 0xFE && (address->bytes[1] & 0xC0) == 0x80; }
+/* The first prefix_length bits of both addresses are equal. */
+static inline int ip6_prefix_equal(const ip6_t *first, const ip6_t *second, uint8_t prefix_length) {
+    uint32_t whole_bytes = prefix_length / 8, bits = prefix_length % 8;
+    for (uint32_t index = 0; index < whole_bytes; index++) if (first->bytes[index] != second->bytes[index]) return 0;
+    return !bits || !((first->bytes[whole_bytes] ^ second->bytes[whole_bytes]) & (0xFF00 >> bits));
+}
+
+/* Room in front of every transmitted payload for the Ethernet, IP (IPv4 options or an IPv6 fragment header) and TCP headers. */
 #define NETWORK_PACKET_HEADROOM 128
 
 /* One frame or datagram; protocols push headers in front of data and receive queues keep the metadata. */
@@ -48,10 +78,15 @@ typedef struct network_packet {
     uint8_t  *data;
     uint32_t  length;
     uint32_t  capacity;
-    ip4_t     source_address;
-    ip4_t     destination_address;
-    uint16_t  source_port;
-    uint16_t  destination_port;
+    union {
+        struct {
+            ip6_t     source_address;        // IPv4 addresses mapped
+            ip6_t     destination_address;
+            uint16_t  source_port;
+            uint16_t  destination_port;
+        };
+        struct { uint32_t netlink_sender_port, netlink_group; };
+    };
     int32_t   interface_index;
     uint32_t  sequence;          // TCP: sequence number of data[0]
     uint8_t   storage[];
@@ -88,10 +123,22 @@ uint16_t checksum_finish(uint32_t sum);
 static inline uint16_t internet_checksum(const void *data, uint32_t length) {
     return checksum_finish(checksum_accumulate(0, data, length));
 }
-/* UDP and TCP checksum over the IPv4 pseudo-header and the segment. */
 /* The addresses and protocol of one IPv4 datagram (what the TCP/UDP pseudo header covers). */
 typedef struct { ip4_t source; ip4_t destination; uint8_t protocol; } ipv4_flow_t;
-uint16_t transport_checksum(const ipv4_flow_t *flow, const void *segment, uint32_t length);
+/* The addresses and protocol of one datagram of either IP version (IPv4 addresses mapped). */
+typedef struct { ip6_t source; ip6_t destination; uint8_t protocol; } ip_flow_t;
+/* UDP, TCP and ICMPv6 checksum over the IPv4 or IPv6 pseudo-header (RFC 8200 8.1) and the segment. */
+uint16_t transport_checksum(const ip_flow_t *flow, const void *segment, uint32_t length);
+
+/* Per-datagram send options of either IP version. */
+struct network_interface;
+typedef struct {
+    uint8_t                   hop_limit;        /* IPv4 TTL or IPv6 hop limit, 0 = default */
+    uint8_t                   traffic_class;    /* IPv4 type of service or IPv6 traffic class */
+    int                       dont_fragment;
+    int                       unspecified_source;  /* IPv6 duplicate address detection and early router solicitations send from :: */
+    struct network_interface *interface;        /* send out of this interface (DHCP, SO_BINDTODEVICE), NULL = route */
+} ip_send_options_t;
 
 static inline int memory_compare(const void *first, const void *second, uint32_t length) {
     const uint8_t *first_bytes = first, *second_bytes = second;

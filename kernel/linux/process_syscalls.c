@@ -21,6 +21,8 @@
 #define RUSAGE_THREAD   1
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
+#define PR_OCARINA_SET_NO_NETWORK 0x4F430001   // OcarinaOs: "OC" prefix, as Yama's PR_SET_PTRACER uses "Ya"
+#define PR_OCARINA_GET_NO_NETWORK 0x4F430002
 #define COMMAND_NAME_LENGTH 16
 #define MSR_FS_BASE 0xC0000100
 
@@ -417,6 +419,12 @@ static int64_t sys_prctl(uint64_t option, uint64_t argument) {
         return 0;
     }
     if (option == PR_GET_NAME) return copy_to_user(argument, self->command_name, COMMAND_NAME_LENGTH);
+    if (option == PR_OCARINA_SET_NO_NETWORK) {   // like PR_SET_NO_NEW_PRIVS: the only value is 1, and it cannot be undone
+        if (argument != 1) return -EINVAL;
+        self->no_network = 1;
+        return 0;
+    }
+    if (option == PR_OCARINA_GET_NO_NETWORK) return self->no_network;
     return -EINVAL;
 }
 
