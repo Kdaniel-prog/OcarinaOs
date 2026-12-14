@@ -8,7 +8,7 @@ config=$2
 variable=$3
 shift 3
 for directory in "$@"; do
-    printed=$(make --no-print-directory -s -f - <<MAKEFILE
+    printed=$(env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL make --no-print-directory -s -f - <<MAKEFILE   # no "Entering directory" lines from a parent make
 include $config
 src := $source_directory/$directory
 obj := $directory
