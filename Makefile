@@ -148,6 +148,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/syscall.c \
             kernel/linux/address_space.c \
             kernel/linux/event_syscalls.c \
+            kernel/linux/filesystem_syscalls.c \
             kernel/linux/exec.c \
             kernel/linux/file_syscalls.c \
             kernel/linux/futex.c \

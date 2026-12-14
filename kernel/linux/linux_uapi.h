@@ -25,6 +25,7 @@
 #define EINVAL          22
 #define EMFILE          24
 #define ENOTTY          25
+#define EFBIG           27
 #define ENOSPC          28
 #define ESPIPE          29
 #define EROFS           30
@@ -146,6 +147,18 @@ struct stat {
     uint64_t st_ctime_nsec;
     int64_t  __unused[3];
 };
+
+struct statfs {
+    int64_t  f_type, f_bsize;
+    uint64_t f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+    int32_t  f_fsid[2];
+    int64_t  f_namelen, f_frsize, f_flags, f_spare[4];
+};
+#define ST_RDONLY 1
+#define ANONYMOUS_INODE_FILESYSTEM_MAGIC 0x09041934   /* f_type of pipes, sockets, eventfds: files with no volume */
+#define FALLOC_FL_KEEP_SIZE      0x01
+#define FALLOC_FL_PUNCH_HOLE     0x02
+#define FALLOC_FL_ZERO_RANGE     0x10
 
 struct statx_timestamp { int64_t tv_sec; uint32_t tv_nsec; int32_t __reserved; };
 struct statx {

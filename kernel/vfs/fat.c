@@ -80,6 +80,7 @@
 #define FSINFO_NEXT_FREE        492
 #define FSINFO_TRAIL            508
 #define FREE_COUNT_UNKNOWN      0xFFFFFFFF
+#define FAT_MAGIC               0x4D44      /* Linux f_type of msdos and vfat */
 
 /* Directory entry offsets */
 #define ENTRY_ATTRIBUTES        11
@@ -1134,8 +1135,33 @@ static int fat_sync(vnode_t *vn) {
     return result;
 }
 
+/* Free clusters: the FSInfo count, else one pass over the FAT whose result the allocator keeps current. */
+static int free_clusters_count(fat_filesystem_t *filesystem) {
+    if (filesystem->free_count != FREE_COUNT_UNKNOWN) return 0;
+    uint32_t free_clusters = 0;
+    for (uint32_t cluster = FIRST_DATA_CLUSTER; cluster < filesystem->cluster_count + FIRST_DATA_CLUSTER; cluster++) {
+        uint32_t value;
+        if (fat_get(filesystem, cluster, &value) < 0) return VFS_ERROR_IO;
+        free_clusters += value == 0;
+    }
+    filesystem->free_count = free_clusters;
+    return 0;
+}
+
+static int fat_statistics(vnode_t *vn, vfs_statistics_t *out) {
+    fat_filesystem_t *filesystem = ((fat_node_t *)vn->private)->filesystem;
+    sleep_lock_acquire(&filesystem->lock);
+    int result = free_clusters_count(filesystem);
+    if (result == 0)
+        *out = (vfs_statistics_t){ .magic = FAT_MAGIC, .block_size = filesystem->cluster_bytes, .blocks = filesystem->cluster_count,
+                                   .free_blocks = filesystem->free_count, .available_blocks = filesystem->free_count,
+                                   .name_length_max = VFS_NAME_MAX, .read_only = filesystem->read_only };
+    sleep_lock_release(&filesystem->lock);
+    return result;
+}
+
 static vnode_ops_t fat_ops = {
-    .release = fat_release, .read = fat_read, .write = fat_write, .lookup = fat_lookup,
+    .statistics = fat_statistics, .release = fat_release, .read = fat_read, .write = fat_write, .lookup = fat_lookup,
     .readdir = fat_readdir, .create = fat_create, .unlink = fat_unlink, .rename = fat_rename, .truncate = fat_truncate,
     .sync = fat_sync, .page = page_cache_shared_page, .read_page = page_cache_read_page,
 };

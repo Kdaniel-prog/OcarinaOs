@@ -399,6 +399,115 @@ static int64_t sys_pipe2(uint64_t fds_address, uint64_t flags) {
 
 static int64_t sys_pipe(uint64_t fds_address) { return sys_pipe2(fds_address, 0); }
 
+/* ── sendfile, copy_file_range ───────────────────────────────────────── */
+
+/* One transfer between two files through a kernel buffer; a negative offset uses and advances the file position. */
+typedef struct copy_request {
+    open_file_t *input, *output;
+    int64_t      input_offset, output_offset;
+    uint64_t     count;
+} copy_request_t;
+
+/* The bytes of a short write go back to the input, so the next call sends them again (Linux splice). */
+static void input_rewind(open_file_t *input, int64_t *offset, uint64_t length) {
+    if (*offset >= 0) *offset -= (int64_t)length;
+    else if (open_file_seekable(input)) input->position -= length;
+}
+
+static int64_t file_copy(copy_request_t *request) {
+    uint64_t capacity;
+    uint8_t small_buffer[SMALL_TRANSFER_MAX];
+    uint8_t *bounce = bounce_allocate(request->count, small_buffer, &capacity);
+    if (!bounce) return -ENOMEM;
+    int64_t total = 0;
+    while ((uint64_t)total < request->count) {
+        uint64_t chunk = request->count - (uint64_t)total < capacity ? request->count - (uint64_t)total : capacity;
+        int64_t read = chunk_read(request->input, bounce, chunk, &request->input_offset);
+        if (read <= 0) { if (!total) total = read; break; }
+        int64_t written = 0;
+        while (written < read) {
+            int64_t result = chunk_write(request->output, bounce + written, (uint64_t)(read - written), &request->output_offset);
+            if (result <= 0) { if (!total && !written) total = result ? result : -EIO; break; }
+            written += result;
+            if (request->output->type != VFS_TYPE_REG) break;
+        }
+        total += written;
+        if (written < read) { input_rewind(request->input, &request->input_offset, (uint64_t)(read - written)); break; }
+    }
+    bounce_free(bounce, small_buffer);
+    return total;
+}
+
+/* The offset the caller keeps in user memory: read before the transfer, written back after it. */
+static int offset_load(uint64_t address, int64_t *offset) {
+    *offset = -1;
+    if (!address) return 0;
+    if (get_user(*offset, address) < 0) return -EFAULT;
+    return *offset < 0 ? -EINVAL : 0;
+}
+
+static int64_t offset_store(uint64_t address, int64_t offset, int64_t result) {
+    if (address && result >= 0 && put_user(offset, address) < 0) return -EFAULT;
+    return result;
+}
+
+static int64_t sys_sendfile(int64_t output_fd, int64_t input_fd, uint64_t offset_address, uint64_t count) {
+    open_file_t *input = current_file_reference(input_fd);
+    open_file_t *output = current_file_reference(output_fd);
+    int64_t result = !input || !output ? -EBADF : 0;
+    copy_request_t request = { .input = input, .output = output, .count = count < MAX_RW_COUNT ? count : MAX_RW_COUNT };
+    if (result == 0) result = file_read_allowed(input) < 0 || file_write_allowed(output) < 0 ? -EBADF : 0;
+    if (result == 0 && input->type != VFS_TYPE_REG && input->type != VFS_TYPE_BLK) result = -EINVAL;
+    if (result == 0) result = offset_load(offset_address, &request.input_offset);
+    request.output_offset = -1;
+    if (result == 0) result = file_copy(&request);
+    if (result >= 0) result = offset_store(offset_address, request.input_offset, result);
+    if (input) open_file_release(input);
+    if (output) open_file_release(output);
+    return result;
+}
+
+static int copy_range_overlaps(const copy_request_t *request) {
+    if (request->input->vnode != request->output->vnode) return 0;
+    uint64_t input_start = request->input_offset < 0 ? request->input->position : (uint64_t)request->input_offset;
+    uint64_t output_start = request->output_offset < 0 ? request->output->position : (uint64_t)request->output_offset;
+    return input_start < output_start + request->count && output_start < input_start + request->count;
+}
+
+static int64_t copy_range_validate(const copy_request_t *request, uint64_t flags) {
+    if (flags) return -EINVAL;
+    if (file_read_allowed(request->input) < 0 || file_write_allowed(request->output) < 0) return -EBADF;
+    if (request->output->status_flags & O_APPEND) return -EBADF;
+    if (request->input->type != VFS_TYPE_REG || request->output->type != VFS_TYPE_REG) return -EINVAL;
+    return copy_range_overlaps(request) ? -EINVAL : 0;
+}
+
+typedef struct copy_range_arguments {
+    int64_t  input_fd, output_fd;
+    uint64_t input_offset_address, output_offset_address;
+} copy_range_arguments_t;
+
+static int64_t copy_range_run(const copy_range_arguments_t *arguments, uint64_t count, uint64_t flags) {
+    open_file_t *input = current_file_reference(arguments->input_fd);
+    open_file_t *output = current_file_reference(arguments->output_fd);
+    copy_request_t request = { .input = input, .output = output, .count = count < MAX_RW_COUNT ? count : MAX_RW_COUNT };
+    int64_t result = !input || !output ? -EBADF : 0;
+    if (result == 0) result = offset_load(arguments->input_offset_address, &request.input_offset);
+    if (result == 0) result = offset_load(arguments->output_offset_address, &request.output_offset);
+    if (result == 0) result = copy_range_validate(&request, flags);
+    if (result == 0) result = file_copy(&request);
+    if (result >= 0) result = offset_store(arguments->input_offset_address, request.input_offset, result);
+    if (result >= 0) result = offset_store(arguments->output_offset_address, request.output_offset, result);
+    if (input) open_file_release(input);
+    if (output) open_file_release(output);
+    return result;
+}
+
+static int64_t sys_copy_file_range(int64_t input_fd, uint64_t input_offset, int64_t output_fd, uint64_t output_offset,
+                                   uint64_t count, uint64_t flags) {
+    return copy_range_run(&(copy_range_arguments_t){ input_fd, output_fd, input_offset, output_offset }, count, flags);
+}
+
 /* ── stat family ─────────────────────────────────────────────────────── */
 
 static void fill_stat_from_vnode(struct stat *status, const vnode_t *vn) {
@@ -838,6 +947,7 @@ void linux_register_file_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 75,  sys_fsync);                 /* fdatasync */
     SYSCALL(table, 76,  sys_truncate);
     SYSCALL(table, 77,  sys_ftruncate);
+    SYSCALL(table, 40,  sys_sendfile);
     SYSCALL(table, 79,  sys_getcwd);
     SYSCALL(table, 80,  sys_chdir);
     SYSCALL(table, 81,  sys_fchdir);
@@ -872,6 +982,7 @@ void linux_register_file_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 295, sys_preadv);
     SYSCALL(table, 296, sys_pwritev);
     SYSCALL(table, 316, sys_renameat2);
+    SYSCALL(table, 326, sys_copy_file_range);
     SYSCALL(table, 332, sys_statx);
     SYSCALL(table, 436, sys_close_range);
     SYSCALL(table, 439, sys_faccessat2);

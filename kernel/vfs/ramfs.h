@@ -4,6 +4,8 @@
 
 void      ramfs_init(void);
 vnode_t  *ramfs_root(void);
+/* statfs numbers of the boot ramfs: memory is its only limit. */
+int       ramfs_statistics(vnode_t *vnode, vfs_statistics_t *out);
 
 vnode_t  *ramfs_mkdir(vnode_t *parent_dir, const char *name);
 

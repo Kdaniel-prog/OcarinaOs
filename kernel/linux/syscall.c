@@ -42,6 +42,7 @@ void linux_syscall_init(void) {
     linux_register_poll_syscalls(syscall_table);
     linux_register_socket_syscalls(syscall_table);
     linux_register_event_syscalls(syscall_table);
+    linux_register_filesystem_syscalls(syscall_table);
     linux_register_system_syscalls(syscall_table);
     linux_register_reboot_syscalls(syscall_table);
     linux_register_scheduler_syscalls(syscall_table);

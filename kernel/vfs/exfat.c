@@ -1,5 +1,6 @@
 /* kernel/vfs/exfat.c — exFAT read and write; layouts follow Microsoft's "exFAT file system specification" (2019). */
 #include "exfat.h"
+#include "lib/bit_count.h"
 #include "lib/byte_order.h"
 #include "lib/memory.h"
 #include "lib/sleep_lock.h"
@@ -54,6 +55,7 @@
 #define FIRST_CLUSTER                  2
 #define BITS_PER_BYTE                  8
 #define BITS_PER_WORD                  64
+#define EXFAT_MAGIC                    0x2011BAB0   /* Linux f_type of exfat */
 #define MAXIMUM_DIRECTORY_BYTES        (256ull * 1024 * 1024)
 #define ZERO_CHUNK_BYTES               4096u
 
@@ -1304,8 +1306,22 @@ static int exfat_sync(vnode_t *vn) {
     return result;
 }
 
+static int exfat_statistics(vnode_t *vn, vfs_statistics_t *out) {
+    exfat_filesystem_t *filesystem = ((exfat_node_t *)vn->private)->filesystem;
+    sleep_lock_acquire(&filesystem->lock);
+    uint32_t count = filesystem->cluster_count, used = 0;
+    for (uint32_t word = 0; word < count / BITS_PER_WORD; word++) used += bit_count(filesystem->bitmap[word]);
+    if (count % BITS_PER_WORD)
+        used += bit_count(filesystem->bitmap[count / BITS_PER_WORD] & ((1ULL << (count % BITS_PER_WORD)) - 1));
+    *out = (vfs_statistics_t){ .magic = EXFAT_MAGIC, .block_size = filesystem->cluster_bytes, .blocks = count,
+                               .free_blocks = count - used, .available_blocks = count - used,
+                               .name_length_max = VFS_NAME_MAX, .read_only = filesystem->read_only };
+    sleep_lock_release(&filesystem->lock);
+    return 0;
+}
+
 static vnode_ops_t exfat_ops = {
-    .release = exfat_release, .read = exfat_read, .write = exfat_write, .lookup = exfat_lookup,
+    .statistics = exfat_statistics, .release = exfat_release, .read = exfat_read, .write = exfat_write, .lookup = exfat_lookup,
     .readdir = exfat_readdir, .create = exfat_create, .unlink = exfat_unlink, .rename = exfat_rename,
     .truncate = exfat_truncate, .sync = exfat_sync, .page = page_cache_shared_page, .read_page = page_cache_read_page,
 };

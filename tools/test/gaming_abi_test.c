@@ -12,7 +12,10 @@
 #include <dirent.h>
 #include <signal.h>
 #include <sys/eventfd.h>
+#include <linux/falloc.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -887,11 +890,184 @@ static void test_cgroup(void) {
     report("CGROUP", checks_passed);
 }
 
+/* â”€â”€ Volume numbers and file transfers: statfs, sendfile, copy_file_range, fallocate â”€â”€ */
+
+#define VOLUME_TEST_BYTES      (1 << 20)
+#define TRANSFER_BYTES         100000
+#define COPY_SKIP_BYTES        1000
+#define COPY_BYTES             50000
+#define COPY_OUTPUT_OFFSET     7
+#define ANONYMOUS_FILESYSTEM_MAGIC 0x09041934
+#define FALLOCATE_BYTES        (64 * 1024)
+#define PATH_CAPACITY          96
+#define PATTERN_CHUNK_BYTES    4096
+
+static const struct { const char *directory; long magic; } volumes[] = {
+    { "/mnt/sda", 0xEF53 }, { "/mnt/sdb", 0x4D44 }, { "/tmp", 0x858458F6L },
+};
+
+static int file_create(const char *path, size_t length, int pattern_seed) {
+    int descriptor = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (descriptor < 0) return -1;
+    char chunk[PATTERN_CHUNK_BYTES];
+    for (size_t written = 0; written < length; written += sizeof(chunk)) {
+        size_t count = length - written < sizeof(chunk) ? length - written : sizeof(chunk);
+        for (size_t index = 0; index < count; index++) chunk[index] = (char)((written + index) * 7 + (size_t)pattern_seed);
+        if (write(descriptor, chunk, count) != (ssize_t)count) { close(descriptor); return -1; }
+    }
+    return descriptor;
+}
+
+/* The bytes at [offset, offset + length) of descriptor equal the pattern file_create wrote at source_offset. */
+static int pattern_matches(int descriptor, off_t offset, size_t length, size_t source_offset) {
+    char buffer[DETAIL_LENGTH];
+    for (size_t done = 0; done < length; done += sizeof(buffer)) {
+        size_t count = length - done < sizeof(buffer) ? length - done : sizeof(buffer);
+        if (pread(descriptor, buffer, count, offset + (off_t)done) != (ssize_t)count) return 0;
+        for (size_t index = 0; index < count; index++)
+            if (buffer[index] != (char)((source_offset + done + index) * 7)) return 0;
+    }
+    return 1;
+}
+
+static int volume_numbers_valid(const struct statfs *volume, long magic) {
+    return volume->f_type == magic && volume->f_bsize > 0 && volume->f_blocks > 0 && volume->f_bfree <= volume->f_blocks &&
+           volume->f_bavail <= volume->f_bfree && volume->f_namelen >= 255;
+}
+
+/* statfs and fstatfs agree, and the free count of a writable volume drops by what a new file holds. */
+static void statfs_cases(const char *directory, long magic) {
+    char path[PATH_CAPACITY];
+    snprintf(path, sizeof(path), "%s/statfs-probe", directory);
+    struct statfs before, after, by_descriptor;
+    EXPECT(statfs(directory, &before) == 0 && volume_numbers_valid(&before, magic));
+    int descriptor = file_create(path, VOLUME_TEST_BYTES, 0);
+    EXPECT(descriptor >= 0 && fsync(descriptor) == 0);
+    EXPECT(descriptor >= 0 && fstatfs(descriptor, &by_descriptor) == 0 && by_descriptor.f_type == magic);
+    EXPECT(statfs(directory, &after) == 0 && after.f_bfree + (uint64_t)VOLUME_TEST_BYTES / (uint64_t)after.f_bsize / 2 <= before.f_bfree);
+    if (descriptor >= 0) close(descriptor);
+    unlink(path);
+    errno = 0;
+    EXPECT(statfs("/nonexistent-volume", &after) == -1 && errno == ENOENT);
+}
+
+static void anonymous_statfs_cases(void) {
+    int pipe_ends[2];
+    struct statfs volume;
+    EXPECT(pipe(pipe_ends) == 0 && fstatfs(pipe_ends[0], &volume) == 0 && volume.f_type == ANONYMOUS_FILESYSTEM_MAGIC);
+    EXPECT(fstatfs(-1, &volume) == -1 && errno == EBADF);
+    EXPECT(statfs((const char *)1, &volume) == -1 && errno == EFAULT);
+    close(pipe_ends[0]);
+    close(pipe_ends[1]);
+}
+
+static void sendfile_cases(const char *directory) {
+    char source_path[PATH_CAPACITY], target_path[PATH_CAPACITY];
+    snprintf(source_path, sizeof(source_path), "%s/sendfile-source", directory);
+    snprintf(target_path, sizeof(target_path), "%s/sendfile-target", directory);
+    int source = file_create(source_path, TRANSFER_BYTES, 0);
+    int target = open(target_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    off_t offset = COPY_SKIP_BYTES;
+    EXPECT(source >= 0 && target >= 0 && lseek(source, 0, SEEK_SET) == 0);
+    EXPECT(sendfile(target, source, &offset, COPY_BYTES) == COPY_BYTES && offset == COPY_SKIP_BYTES + COPY_BYTES);
+    EXPECT(lseek(source, 0, SEEK_CUR) == 0 && pattern_matches(target, 0, COPY_BYTES, COPY_SKIP_BYTES));
+    EXPECT(sendfile(target, source, NULL, TRANSFER_BYTES) == TRANSFER_BYTES && lseek(source, 0, SEEK_CUR) == TRANSFER_BYTES);
+    EXPECT(sendfile(target, source, NULL, 10) == 0);
+    off_t negative = -1;
+    EXPECT(sendfile(target, source, &negative, 10) == -1 && errno == EINVAL);
+    int read_only = open(target_path, O_RDONLY);
+    EXPECT(sendfile(read_only, source, NULL, 10) == -1 && errno == EBADF);
+    int pipe_ends[2];
+    EXPECT(pipe(pipe_ends) == 0 && sendfile(target, pipe_ends[0], NULL, 10) == -1 && errno == EINVAL);
+    offset = 0;
+    EXPECT(sendfile(pipe_ends[1], source, &offset, 4096) == 4096 && offset == 4096);
+    close(pipe_ends[0]);
+    close(pipe_ends[1]);
+    close(read_only);
+    close(source);
+    close(target);
+    unlink(source_path);
+    unlink(target_path);
+}
+
+static void copy_range_cases(const char *directory) {
+    char source_path[PATH_CAPACITY], target_path[PATH_CAPACITY];
+    snprintf(source_path, sizeof(source_path), "%s/copy-source", directory);
+    snprintf(target_path, sizeof(target_path), "%s/copy-target", directory);
+    int source = file_create(source_path, TRANSFER_BYTES, 0);
+    int target = open(target_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    loff_t input_offset = COPY_SKIP_BYTES, output_offset = COPY_OUTPUT_OFFSET;
+    EXPECT(source >= 0 && target >= 0);
+    EXPECT(copy_file_range(source, &input_offset, target, &output_offset, COPY_BYTES, 0) == COPY_BYTES);
+    EXPECT(input_offset == COPY_SKIP_BYTES + COPY_BYTES && output_offset == COPY_OUTPUT_OFFSET + COPY_BYTES);
+    EXPECT(pattern_matches(target, COPY_OUTPUT_OFFSET, COPY_BYTES, COPY_SKIP_BYTES));
+    EXPECT(lseek(source, 0, SEEK_CUR) == TRANSFER_BYTES && lseek(target, 0, SEEK_CUR) == 0);
+    EXPECT(copy_file_range(source, NULL, target, NULL, 10, 1) == -1 && errno == EINVAL);
+    loff_t overlapping_input = 0, overlapping_output = 10;
+    EXPECT(copy_file_range(source, &overlapping_input, source, &overlapping_output, 100, 0) == -1 && errno == EINVAL);
+    int appending = open(target_path, O_WRONLY | O_APPEND);
+    EXPECT(copy_file_range(source, NULL, appending, NULL, 10, 0) == -1 && errno == EBADF);
+    int pipe_ends[2];
+    EXPECT(pipe(pipe_ends) == 0 && copy_file_range(source, NULL, pipe_ends[1], NULL, 10, 0) == -1 && errno == EINVAL);
+    close(pipe_ends[0]);
+    close(pipe_ends[1]);
+    close(appending);
+    close(source);
+    close(target);
+    unlink(source_path);
+    unlink(target_path);
+}
+
+static int file_size(int descriptor) {
+    struct stat status;
+    return fstat(descriptor, &status) == 0 ? (int)status.st_size : -1;
+}
+
+static void fallocate_cases(const char *directory) {
+    char path[PATH_CAPACITY];
+    snprintf(path, sizeof(path), "%s/fallocate-probe", directory);
+    int descriptor = file_create(path, FALLOCATE_BYTES, 0);
+    EXPECT(descriptor >= 0 && fallocate(descriptor, 0, FALLOCATE_BYTES, FALLOCATE_BYTES) == 0 && file_size(descriptor) == 2 * FALLOCATE_BYTES);
+    EXPECT(fallocate(descriptor, FALLOC_FL_KEEP_SIZE, 0, 4 * FALLOCATE_BYTES) == 0 && file_size(descriptor) == 2 * FALLOCATE_BYTES);
+    EXPECT(fallocate(descriptor, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 4096, 8192) == 0 && file_size(descriptor) == 2 * FALLOCATE_BYTES);
+    char hole[8192], zeros[8192] = { 0 };
+    EXPECT(pread(descriptor, hole, sizeof(hole), 4096) == (ssize_t)sizeof(hole) && memcmp(hole, zeros, sizeof(hole)) == 0);
+    EXPECT(pattern_matches(descriptor, 0, 4096, 0) && pattern_matches(descriptor, 12288, 4096, 12288));
+    EXPECT(fallocate(descriptor, FALLOC_FL_PUNCH_HOLE, 0, 4096) == -1 && errno == EOPNOTSUPP);
+    EXPECT(fallocate(descriptor, 0, 0, 0) == -1 && errno == EINVAL);
+    EXPECT(fallocate(descriptor, 0, -1, 10) == -1 && errno == EINVAL);
+    int read_only = open(path, O_RDONLY);
+    EXPECT(fallocate(read_only, 0, 0, 10) == -1 && errno == EBADF);
+    int pipe_ends[2];
+    EXPECT(pipe(pipe_ends) == 0 && fallocate(pipe_ends[1], 0, 0, 10) == -1 && errno == ESPIPE);
+    EXPECT(posix_fadvise(descriptor, 0, 0, POSIX_FADV_SEQUENTIAL) == 0 && posix_fadvise(descriptor, 0, 0, 99) == EINVAL);
+    EXPECT(posix_fadvise(pipe_ends[0], 0, 0, POSIX_FADV_NORMAL) == ESPIPE && readahead(descriptor, 0, 4096) == 0);
+    EXPECT(sync_file_range(descriptor, 0, 0, SYNC_FILE_RANGE_WRITE) == 0 && sync_file_range(descriptor, 0, 0, 8) == -1 && errno == EINVAL);
+    close(pipe_ends[0]);
+    close(pipe_ends[1]);
+    close(read_only);
+    close(descriptor);
+    unlink(path);
+}
+
+static void test_filesystem_calls(void) {
+    checks_passed = 1;
+    for (unsigned index = 0; index < sizeof(volumes) / sizeof(volumes[0]); index++) {
+        statfs_cases(volumes[index].directory, volumes[index].magic);
+        sendfile_cases(volumes[index].directory);
+        copy_range_cases(volumes[index].directory);
+        fallocate_cases(volumes[index].directory);
+    }
+    anonymous_statfs_cases();
+    report("FILESYSTEM", checks_passed);
+}
+
 int main(void) {
     test_descriptor_limits();
     test_futex_waitv();
     test_priority_inheritance();
     test_ntsync();
     test_cgroup();
+    test_filesystem_calls();
     return 0;
 }

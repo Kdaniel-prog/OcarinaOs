@@ -80,6 +80,16 @@ typedef struct vfs_attributes {
     uint32_t uid, gid;
 } vfs_attributes_t;
 
+/* Volume numbers of statfs: sizes are counts of block_size bytes. */
+typedef struct vfs_statistics {
+    uint32_t magic;             /* Linux f_type */
+    uint32_t block_size;
+    uint64_t blocks, free_blocks, available_blocks;
+    uint64_t files, free_files;
+    uint32_t name_length_max;
+    uint32_t read_only;
+} vfs_statistics_t;
+
 /* Operations a filesystem or device implements; NULL entries mean "not supported". See docs/filesystems.md. */
 typedef struct vnode_ops {
     /* Called once per new open file description, and when the last descriptor and mapping of it are gone. */
@@ -117,6 +127,8 @@ typedef struct vnode_ops {
     int      (*sync)(struct vnode *vn);
     /* Stores new mode bits and owner in the vnode and on disk; NULL keeps them in memory (boot ramfs) or refuses them. */
     int      (*set_attributes)(struct vnode *vnode, const vfs_attributes_t *attributes);
+    /* Sizes and free space of the volume vnode lives on; set on every table of a volume filesystem. */
+    int      (*statistics)(struct vnode *vnode, vfs_statistics_t *out);
 } vnode_ops_t;
 
 #define VNODE_FLAG_CASE_INSENSITIVE  0x1    /* directory matches names without case: no negative dentries */
@@ -198,6 +210,8 @@ int64_t  vfs_readlink(vnode_t *vn, char *buffer, uint64_t size);
 int      vfs_truncate(vnode_t *vnode, uint64_t size);
 int      vfs_sync(vnode_t *vn);     /* fsync, fdatasync and syncfs */
 int      vfs_sync_all(void);        /* sync, shutdown and reboot: every mounted filesystem */
+/* statfs: the volume of vnode; nodes of the boot ramfs without their own operation report the ramfs. */
+int      vfs_statistics(vnode_t *vnode, vfs_statistics_t *out);
 
 /* base + "/" + path (path alone when absolute), left for the walk to resolve "." and ".." after symlinks (Linux namei). */
 int      vfs_path_append(const char *base, const char *path, char *out);
