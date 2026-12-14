@@ -211,7 +211,9 @@ static void entry_fill(vfs_directory_entry_t *entry, const char *name, uint16_t 
 static int directory_readdir(vnode_t *directory, uint64_t *cursor, vfs_directory_entry_t *entry) {
     cgroup_t *cgroup = directory->private;
     if (*cursor < READDIR_FIRST_FILE) {
-        entry_fill(entry, *cursor ? ".." : ".", VFS_TYPE_DIR, directory->inode_number);
+        entry->name[0] = '.'; entry->name[1] = *cursor ? '.' : '\0'; entry->name[2] = '\0';
+        entry->type = VFS_TYPE_DIR;
+        entry->inode_number = directory->inode_number;
         (*cursor)++;
         return 1;
     }
