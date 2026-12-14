@@ -36,6 +36,7 @@
 #define ENOLCK          37
 #define ENOSYS          38
 #define ELOOP           40
+#define ETIME           62
 #define ENONET          64
 #define EPROTO          71
 #define EOVERFLOW       75
@@ -66,6 +67,7 @@
 #define EALREADY       114
 #define EINPROGRESS    115
 #define EOWNERDEAD     130
+#define ECANCELED      125
 #define ERESTARTSYS    512   /* kernel internal: restart if the handler has SA_RESTART */
 #define ERESTARTNOINTR 513   /* kernel internal: always restart after the handler */
 

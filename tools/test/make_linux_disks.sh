@@ -23,6 +23,7 @@ for applet in sh ls cat echo ping ip; do ln -s busybox "$disk_root/bin/$applet";
 gcc -static -O2 -pthread -o "$disk_root/bin/linux_abi_test" tools/test/linux_abi_test.c
 gcc -static -O2 -pthread -o "$disk_root/bin/linux_network_test" tools/test/linux_network_test.c
 gcc -static -O2 -pthread -o "$disk_root/bin/gaming_abi_test" tools/test/gaming_abi_test.c
+gcc -static -O2 -pthread -o "$disk_root/bin/io_uring_test" tools/test/io_uring_test.c
 gcc -O2 -fPIE -pie -o "$disk_root/bin/aslr_probe" tools/test/aslr_probe.c   # dynamic: needs the ISO's glibc and ld.so
 printf 'OCARINA-EXT4-SYMLINK-OK\n' >"$disk_root/message.txt"
 ln -s message.txt "$disk_root/link-to-message"
@@ -31,6 +32,7 @@ cat >"$disk_root/ocarina-autostart" <<'EOF'
 export PATH=/mnt/sda/bin
 linux_abi_test
 gaming_abi_test
+io_uring_test
 linux_network_test
 ping -c 1 -q 10.0.2.2 >/dev/null && echo OCARINA-BUSYBOX-PING-OK
 ip route add 192.0.2.0/24 via 10.0.2.2 && ip route del 192.0.2.0/24 && echo OCARINA-BUSYBOX-IP-ROUTE-OK
