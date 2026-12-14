@@ -5,22 +5,12 @@
 # FAT32 disk with a 1 GiB file.
 set -eu
 cd "$(dirname "$0")/../.."
+source tools/test/package_cache.sh
 directory=$1
-package_cache="${XDG_CACHE_HOME:-$HOME/.cache}/ocarina-os/packages"
 tools_root="$directory/filesystem-tools"
 work="$directory/filesystem-work"
-mkdir -p "$package_cache" "$tools_root" "$work"
-
-# Downloads go to a private directory and are renamed into the cache, so a parallel make_linux_disks.sh never sees half a file.
-download_directory=$(mktemp -d "$package_cache/.download-XXXXXX")
-for package in dosfstools exfatprogs mtools ntfs-3g libntfs-3g89t64; do
-    if ! ls "$package_cache/${package}_"*.deb >/dev/null 2>&1; then
-        (cd "$download_directory" && apt-get download "$package" >/dev/null)
-        mv -n "$download_directory/${package}_"*.deb "$package_cache/"
-    fi
-    for archive in "$package_cache/${package}_"*.deb; do dpkg-deb -x "$archive" "$tools_root"; done
-done
-rm -rf "$download_directory"
+mkdir -p "$tools_root" "$work"
+extract_packages "$tools_root" dosfstools exfatprogs mtools ntfs-3g libntfs-3g89t64
 tool() { find "$tools_root" -name "$1" -type f | head -1; }
 export LD_LIBRARY_PATH="$tools_root/lib/x86_64-linux-gnu:$tools_root/usr/lib/x86_64-linux-gnu"
 sector_bytes=512

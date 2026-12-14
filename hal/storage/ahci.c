@@ -69,6 +69,8 @@
 #define AHCI_FIS_OFFSET               1024
 #define AHCI_COMMAND_TABLE_OFFSET     2048
 #define AHCI_IDENTIFY_OFFSET          3072
+#define AHCI_TRIM_RANGES              (ATA_SECTOR_SIZE / sizeof(uint64_t))
+#define AHCI_TRIM_RANGE_SECTORS       65535ULL   /* the 16-bit length field of one range */
 #define AHCI_PORT_MEMORY_BYTES        4096          /* the one DMA page of a port */
 #define AHCI_FIS_TYPE_HOST_TO_DEVICE  0x27
 #define AHCI_FIS_COMMAND_BIT          0x80
@@ -198,10 +200,21 @@ static int ahci_command_failed(ahci_port_t *port) {
            (ahci_read(port->registers, AHCI_PORT_TASK_FILE) & AHCI_TASK_FILE_ERROR);
 }
 
+typedef struct {
+    uint8_t  command, features;
+    uint64_t first_sector;
+    uint32_t sector_count;
+    uint64_t buffer_physical_address;
+    uint32_t byte_count;
+    int      is_write;
+} ahci_request_t;
+
 /* Issues one command in slot 0 with a single PRDT entry and sleeps until the completion interrupt. */
-static int ahci_issue(ahci_port_t *port, uint8_t command, uint64_t first_sector, uint32_t sector_count,
-                      uint64_t buffer_physical_address, uint32_t byte_count, int is_write) {
+static int ahci_issue(ahci_port_t *port, const ahci_request_t *request) {
     volatile uint8_t *registers = port->registers;
+    uint64_t first_sector = request->first_sector, buffer_physical_address = request->buffer_physical_address;
+    uint32_t sector_count = request->sector_count, byte_count = request->byte_count;
+    int is_write = request->is_write;
     if (port->failed || !SLEEP_UNTIL(ahci_port_idle(registers), AHCI_PORT_TIMEOUT_MILLISECONDS)) return -1;
 
     ahci_command_header_t *header = (ahci_command_header_t *)port->memory.virtual_address;
@@ -217,7 +230,8 @@ static int ahci_issue(ahci_port_t *port, uint8_t command, uint64_t first_sector,
     uint8_t *fis = table->command_fis;
     fis[0] = AHCI_FIS_TYPE_HOST_TO_DEVICE;
     fis[1] = AHCI_FIS_COMMAND_BIT;
-    fis[2] = command;
+    fis[2] = request->command;
+    fis[3] = request->features;
     fis[7] = AHCI_FIS_DEVICE_LBA;
     for (int lba_byte = 0; lba_byte < 3; lba_byte++) {
         fis[4 + lba_byte] = (uint8_t)(first_sector >> (8 * lba_byte));
@@ -243,8 +257,11 @@ static int ahci_issue(ahci_port_t *port, uint8_t command, uint64_t first_sector,
 
 static int ahci_transfer(block_device_t *device, uint64_t first_sector, uint32_t sector_count,
                          uint64_t buffer_physical_address, int is_write) {
-    return ahci_issue((ahci_port_t *)device->driver_data, is_write ? ATA_COMMAND_WRITE_DMA_EXT : ATA_COMMAND_READ_DMA_EXT,
-                      first_sector, sector_count, buffer_physical_address, sector_count * device->sector_size, is_write);
+    ahci_request_t request = { .command = is_write ? ATA_COMMAND_WRITE_DMA_EXT : ATA_COMMAND_READ_DMA_EXT,
+                               .first_sector = first_sector, .sector_count = sector_count,
+                               .buffer_physical_address = buffer_physical_address,
+                               .byte_count = sector_count * device->sector_size, .is_write = is_write };
+    return ahci_issue((ahci_port_t *)device->driver_data, &request);
 }
 
 static int ahci_read_sectors(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
@@ -256,7 +273,23 @@ static int ahci_write_sectors(block_device_t *device, uint64_t first_sector, uin
 }
 
 static int ahci_flush(block_device_t *device) {
-    return ahci_issue((ahci_port_t *)device->driver_data, ATA_COMMAND_FLUSH_CACHE_EXT, 0, 0, 0, 0, 0);
+    return ahci_issue((ahci_port_t *)device->driver_data, &(ahci_request_t){ .command = ATA_COMMAND_FLUSH_CACHE_EXT });
+}
+
+/* DATA SET MANAGEMENT with TRIM: one 512-byte block of 8-byte ranges (48-bit start, 16-bit length), in the IDENTIFY buffer. */
+static int ahci_discard(block_device_t *device, uint64_t first_sector, uint64_t sector_count) {
+    ahci_port_t *port = (ahci_port_t *)device->driver_data;
+    uint64_t *ranges = (uint64_t *)((uint8_t *)port->memory.virtual_address + AHCI_IDENTIFY_OFFSET);
+    for (uint32_t index = 0; index < AHCI_TRIM_RANGES; index++) {
+        uint64_t length = sector_count < AHCI_TRIM_RANGE_SECTORS ? sector_count : AHCI_TRIM_RANGE_SECTORS;
+        ranges[index] = length ? (length << 48) | first_sector : 0;
+        first_sector += length;
+        sector_count -= length;
+    }
+    ahci_request_t request = { .command = ATA_COMMAND_DATA_SET_MANAGEMENT, .features = ATA_FEATURE_TRIM, .sector_count = 1,
+                               .buffer_physical_address = port->memory.physical_address + AHCI_IDENTIFY_OFFSET,
+                               .byte_count = ATA_SECTOR_SIZE, .is_write = 1 };
+    return ahci_issue(port, &request);
 }
 
 static int ahci_port_stop(volatile uint8_t *port) {
@@ -284,7 +317,8 @@ static int ahci_port_attach_memory(ahci_port_t *port) {
 
 static void ahci_port_register_disk(ahci_port_t *port, int port_number) {
     uint64_t identify_physical = port->memory.physical_address + AHCI_IDENTIFY_OFFSET;
-    if (ahci_issue(port, ATA_COMMAND_IDENTIFY, 0, 0, identify_physical, ATA_SECTOR_SIZE, 0) != 0) {
+    ahci_request_t identify = { .command = ATA_COMMAND_IDENTIFY, .buffer_physical_address = identify_physical, .byte_count = ATA_SECTOR_SIZE };
+    if (ahci_issue(port, &identify) != 0) {
         serial_puts("[AHCI] IDENTIFY failed\n");
         return;
     }
@@ -302,6 +336,8 @@ static void ahci_port_register_disk(ahci_port_t *port, int port_number) {
         .read = ahci_read_sectors,
         .write = ahci_write_sectors,
         .flush = ahci_flush,
+        .discard = identity.trim_supported ? ahci_discard : NULL,
+        .maximum_discard_sectors = (uint64_t)AHCI_TRIM_RANGES * AHCI_TRIM_RANGE_SECTORS,
         .driver_data = port,
     };
     block_device_name_with_letter(description.name, "sd");

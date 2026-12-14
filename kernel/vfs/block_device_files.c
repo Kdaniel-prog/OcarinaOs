@@ -12,6 +12,7 @@
 #define BLOCK_IOCTL_LOGICAL_SECTOR_SIZE 0x1268   /* BLKSSZGET */
 #define BLOCK_IOCTL_PHYSICAL_SECTOR_SIZE 0x127B  /* BLKPBSZGET */
 #define BLOCK_IOCTL_SIZE_IN_BYTES       0x80081272 /* BLKGETSIZE64 */
+#define BLOCK_IOCTL_DISCARD             0x1277   /* BLKDISCARD: {start, length} in bytes */
 #define LINUX_SECTOR_SIZE               512
 #define ERRNO_BUSY                      16
 #define ERRNO_NOT_TERMINAL              25
@@ -97,6 +98,18 @@ static int64_t reread_partitions(block_device_t *disk) {
     return 0;
 }
 
+/* BLKDISCARD: the byte range must be sector aligned and inside the device, as in Linux blk_ioctl_discard. */
+static int64_t discard_range(block_device_t *device, uint64_t argument) {
+    uint64_t range[2];
+    if (copy_from_user(range, argument, sizeof(range)) < 0) return -EFAULT;
+    uint64_t size = device->sector_count * device->sector_size;
+    if (range[0] % device->sector_size || range[1] % device->sector_size || !range[1]) return -EINVAL;
+    if (range[0] > size || range[1] > size - range[0]) return -EINVAL;
+    int result = block_discard(device, range[0] / device->sector_size, range[1] / device->sector_size);
+    if (result == BLOCK_DISCARD_UNSUPPORTED) return -EOPNOTSUPP;
+    return result < 0 ? VFS_ERROR_IO : 0;
+}
+
 static int64_t block_device_file_ioctl(vnode_t *vn, uint64_t request, uint64_t argument) {
     block_device_t *device = vn->private;
     switch (request) {
@@ -109,6 +122,8 @@ static int64_t block_device_file_ioctl(vnode_t *vn, uint64_t request, uint64_t a
         return put_user((uint32_t)device->sector_size, argument);
     case BLOCK_IOCTL_FLUSH_BUFFERS:
         return block_flush(device) < 0 ? VFS_ERROR_IO : 0;
+    case BLOCK_IOCTL_DISCARD:
+        return discard_range(device, argument);
     case BLOCK_IOCTL_REREAD_PARTITIONS:
         return reread_partitions(device);
     default:

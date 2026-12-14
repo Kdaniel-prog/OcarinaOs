@@ -47,7 +47,7 @@ page cache (`page_cache.c`) for ext4, FAT, exFAT and NTFS
 
 | Filesystem | Where | Contents |
 |------------|-------|----------|
-| ramfs (`ramfs.c`) | `/` | In-memory tree. Limine modules show up as read-only files without a copy, placed by their command line: `<name>` in `/boot`, `lib:<name>` in `/lib/x86_64-linux-gnu` (`ld:<name>` also in `/lib64`), `firmware:<name>` in `/lib/firmware`. Also anonymous files for `memfd_create` and shared anonymous mappings. |
+| ramfs (`ramfs.c`) | `/` | In-memory tree. Limine modules show up as read-only files without a copy, placed by their command line: `<name>` in `/boot`, `lib:<name>` in `/lib/x86_64-linux-gnu` (`ld:<name>` also in `/lib64`), `firmware:<name>` in `/lib/firmware`. Also anonymous files for `memfd_create` and shared anonymous mappings, and the `S_IFSOCK` files AF_UNIX `bind` creates. |
 | devfs (`devfs.c`) | `/dev` | `null`, `zero`, `random`, `urandom` ([security.md](security.md#random-numbers-sec-5)), `serial`, `clipboard`, `fb0`, `input/event{0,1}`, `shm`. Drivers add their own nodes: `input/event2+` per HID device ([drivers/input.md](drivers/input.md)), `snd/*` ([drivers/audio.md](drivers/audio.md)), `dri/*`, and block devices (below) |
 | procfs (`procfs.c`) | `/proc` | `version`, `meminfo`, `memory_tags` ([memory.md](memory.md)), `sysrq-trigger` (key `c` only, [crash-capture.md](crash-capture.md)), `self/status`. The Linux personality answers `/proc/self/{exe,cwd,fd/N}` links itself. |
 | sysfs (`sysfs.c`) | `/sys` | Linux device tree subset for device discovery; see [sysfs](#sysfs). |
@@ -280,3 +280,14 @@ a dual-boot disk.
 | NTFS write, compressed files | not planned before the game layer needs them |
 | Flush at shutdown | PWR-2 adds `reboot(2)` and power-off; they must call `vfs_sync_all()` first |
 | Writeback flusher | a kernel thread that writes dirty mapped pages on a timer (the ext4 journal already commits on one) |
+
+## Volume statistics and space calls
+`statfs` and `fstatfs` fill `struct statfs` from `vfs_statistics` (`vnode_ops.statistics`, set on every vnode table of a
+volume filesystem): ext4 reads the superblock counts as the running transaction left them and subtracts the blocks
+reserved for root from `f_bavail`, FAT counts free clusters (the FSInfo value, else one pass over the FAT whose result
+the allocator keeps current), exFAT counts the zero bits of the allocation bitmap, NTFS reports the size and no free
+space (read-only), ramfs and the nodes of the boot tree report RAM (`f_type` = `RAMFS_MAGIC`). Descriptors without a volume
+(pipes, sockets, eventfd) report the anonymous inode filesystem. `sendfile` and `copy_file_range` move data through a
+64 KiB kernel buffer (no splice or reflink; a short write returns the unsent bytes to the input). `fallocate` grows the
+file size and zeroes holes (`PUNCH_HOLE | KEEP_SIZE`, `ZERO_RANGE`) but reserves no space, so a later write can still fail
+with `ENOSPC`; `posix_fadvise`, `readahead` and `sync_file_range` check their arguments, the last one syncs the file.

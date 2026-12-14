@@ -11,5 +11,7 @@ struct linux_process;
 void    linux_out_of_memory_initialize(void);
 /* The task code calls this when a process's address space is gone, so a waiting allocation retries. */
 void    linux_out_of_memory_address_space_released(struct linux_process *process);
+/* Victims chosen since boot: oom_kill of /proc/vmstat. */
+uint64_t linux_out_of_memory_kill_count(void);
 /* /proc/<pid>/oom_score: 0..2000, 0 for processes that are never chosen. */
 int64_t linux_out_of_memory_score(struct linux_process *process);

@@ -15,7 +15,7 @@
 #define CLONE_SUPPORTED_FLAGS (CSIGNAL | CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_PTRACE | CLONE_VFORK | \
                                CLONE_PARENT | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | \
                                CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_UNTRACED | CLONE_CHILD_SETTID | CLONE_IO | \
-                               CLONE_INTO_CGROUP | CLONE_NEWCGROUP)
+                               CLONE_INTO_CGROUP | CLONE_NEWCGROUP | CLONE_CLEAR_SIGHAND)
 #define RUSAGE_SELF     0
 #define RUSAGE_CHILDREN (-1)
 #define RUSAGE_THREAD   1
@@ -26,11 +26,16 @@
 #define PR_SET_CHILD_SUBREAPER 36
 #define PR_GET_CHILD_SUBREAPER 37
 #define COMMAND_NAME_LENGTH 16
-#define MSR_FS_BASE 0xC0000100
 
 static void write_fs_base(uint64_t value) {
     sched_current()->fs_base = value;
     msr_write(MSR_FS_BASE, value);
+}
+
+/* Inside the kernel the user GS base sits in MSR_KERNEL_GS_BASE; swapgs puts it back on return. */
+static void write_gs_base(uint64_t value) {
+    sched_current()->gs_base = value;
+    msr_write(MSR_KERNEL_GS_BASE, value);
 }
 
 /* ── clone / fork / vfork ────────────────────────────────────────────── */
@@ -50,6 +55,7 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
     if (flags & CLONE_SIGHAND) { child->signal_handlers = parent->signal_handlers; child->signal_handlers->reference_count++; }
     else child->signal_handlers = signal_handlers_copy(parent->signal_handlers);
     if (!child->files || !child->signal_handlers) return -ENOMEM;
+    if (flags & CLONE_CLEAR_SIGHAND) signal_reset_on_exec(child);
     child->exit_signal = (int)(flags & CSIGNAL);
     return 0;
 }
@@ -81,6 +87,7 @@ static int64_t do_clone(const clone_request_t *request) {
     if ((flags & CLONE_SETTLS) && tls >= USER_SPACE_END) return -EPERM;
     if ((flags & CLONE_THREAD) && (!(flags & CLONE_SIGHAND) || !(flags & CLONE_VM))) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
+    if ((flags & CLONE_SIGHAND) && (flags & CLONE_CLEAR_SIGHAND)) return -EINVAL;
     linux_process_t *parent = linux_current_process();
     if ((flags & CLONE_PARENT) && parent == linux_init_process()) return -EINVAL;   /* init has no parent to share */
     linux_thread_t *self = linux_current_thread();
@@ -110,6 +117,7 @@ static int64_t do_clone(const clone_request_t *request) {
     thread_t *thread = child->thread;
     __asm__ volatile ("fxsave (%0)" :: "r"(thread->fpu_state) : "memory");
     thread->fs_base = (flags & CLONE_SETTLS) ? tls : sched_current()->fs_base;
+    thread->gs_base = sched_current()->gs_base;
     child->blocked_signals = self->blocked_signals;
     child->no_new_privileges = self->no_new_privileges;
     child->alternate_stack = (flags & CLONE_VM) && !(flags & CLONE_VFORK) ? (stack_t){ .ss_flags = SS_DISABLE }
@@ -126,6 +134,7 @@ static int64_t do_clone(const clone_request_t *request) {
     return tid;
 }
 
+/* Legacy clone takes the low 32 flag bits only (Linux lower_32_bits): CLONE_CLEAR_SIGHAND is clone3-only. */
 static int64_t sys_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
     clone_request_t request = { .flags = flags & LEGACY_CLONE_FLAGS, .stack = stack, .parent_tid = parent_tid, .child_tid = child_tid, .tls = tls };
     return do_clone(&request);
@@ -345,8 +354,14 @@ static int64_t sys_arch_prctl(uint64_t code, uint64_t address) {
         if (address >= USER_SPACE_END) return -EPERM;
         write_fs_base(address);
         return 0;
+    case ARCH_SET_GS:
+        if (address >= USER_SPACE_END) return -EPERM;
+        write_gs_base(address);
+        return 0;
     case ARCH_GET_FS:
         return put_user(sched_current()->fs_base, address);
+    case ARCH_GET_GS:
+        return put_user(sched_current()->gs_base, address);
     default:
         return -EINVAL;
     }

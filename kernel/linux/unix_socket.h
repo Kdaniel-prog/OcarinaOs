@@ -28,10 +28,19 @@ typedef enum {
 
 #define UNIX_PASSED_FILES_MAX 16
 struct open_file;
+struct vnode;
+
+typedef struct {
+    struct open_file *file;
+    uint64_t          message_start;    /* stream position of the first byte of the message that carried it */
+    uint64_t          message_end;      /* stream position just past that message */
+} unix_passed_file_t;
 
 typedef struct unix_sock {
     sock_state_t  state;
     char          path[UNIX_PATH_MAX];  /* bound path (listeners) */
+    struct vnode *bound_vnode;          /* socket file created by bind (referenced), NULL for abstract names */
+    struct unix_sock *bound_next;       /* chain in the socket-file hash table (unix_socket.c) */
 
     /* RX ring — data sent TO this endpoint */
     uint8_t      *rx_buf;               /* one page, UNIX_BUF_SZ bytes */
@@ -48,9 +57,11 @@ typedef struct unix_sock {
     unix_pending_fd_t pending_fds[UNIX_PENDING_FDS];
     int               pd_head, pd_tail;
 
-    /* Open files received with SCM_RIGHTS, handed to the next recvmsg */
-    struct open_file *passed_files[UNIX_PASSED_FILES_MAX];
+    /* Open files received with SCM_RIGHTS, each tied to the message that carried it */
+    unix_passed_file_t passed[UNIX_PASSED_FILES_MAX];
     int               passed_head, passed_count;
+    uint64_t          queued_total;     /* stream position of rx_tail: bytes ever pushed */
+    uint64_t          received_total;   /* stream position of rx_head: bytes ever popped */
     int               has_file;         /* wrapped in an open file (0 = kernel-side endpoint) */
     struct ucred      peer_credentials; /* SO_PEERCRED: the peer at connect, the owner itself once listening */
     int               has_peer_credentials;
@@ -66,8 +77,12 @@ typedef struct unix_sock {
 unix_sock_t *unix_sock_alloc(void);
 void         unix_sock_free(unix_sock_t *socket);
 
-/* Find a listening socket by path (NULL if not found) */
+/* Listening socket without a socket file (abstract name, kernel-side listener) by path; NULL if none. */
 unix_sock_t *unix_sock_find(const char *path);
+/* Binds socket to its socket file: takes over the caller's vnode reference. */
+void         unix_sock_bind_file(unix_sock_t *socket, struct vnode *vnode);
+/* Listening socket bound to the socket file vnode; NULL if none. */
+unix_sock_t *unix_sock_find_bound(const struct vnode *vnode);
 
 /* Push / pop a pending fd transfer.  Returns 1 on success, 0 on queue full/empty. */
 static inline int unix_fd_push(unix_sock_t *s, uint8_t *kvirt, uint64_t size) {
@@ -90,6 +105,15 @@ static inline int unix_fd_pop(unix_sock_t *s, uint8_t **kvirt_out, uint64_t *siz
     s->pd_head = (s->pd_head + 1) % UNIX_PENDING_FDS;
     return 1;
 }
+
+/* Bytes a receive may take: it ends with the first message that carries files, like a Linux skb with SCM_RIGHTS. */
+uint32_t unix_receive_limit(const unix_sock_t *socket, uint32_t length);
+/* Files of the first queued message if a read up to stream position read_end reached it, else 0. */
+int      unix_passed_ready(const unix_sock_t *socket, uint64_t read_end);
+/* Dequeues the oldest passed file; the caller owns its reference. */
+struct open_file *unix_passed_take(unix_sock_t *socket);
+/* Closes the files of the first message once a read consumed it without taking them (no control buffer). */
+void     unix_passed_discard(unix_sock_t *socket);
 
 /* Wakes the endpoint's waiters; a kernel-side endpoint (no open file) asks the in-kernel Wayland server to look. */
 void unix_sock_wake(unix_sock_t *socket, int events);

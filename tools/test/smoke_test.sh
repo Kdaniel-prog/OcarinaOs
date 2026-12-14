@@ -70,6 +70,9 @@ hardware_checks=(
     "[AHCI] sector 0: OCARINA-TEST-DISK-sata|AHCI: SATA disk read"
     "[NVMe] sector 0: OCARINA-TEST-DISK-nvme|NVMe: disk read"
     "[virtio-blk] sector 0: OCARINA-TEST-DISK-virtio|virtio-blk: disk read"
+    "[AHCI] discard verified|AHCI: TRIM (DATA SET MANAGEMENT) zeroes the discarded range"
+    "[NVMe] discard verified|NVMe: Dataset Management deallocate zeroes the discarded range"
+    "[virtio-blk] discard verified|virtio-blk: discard request zeroes the range"
     "[HDA] codec 0 vendor=|HD Audio: codec found"
     "[HDA] playback DMA running|HD Audio: playback DMA"
     "[HDA] capture DMA running|HD Audio: capture DMA"
@@ -139,6 +142,7 @@ abi_checks=(
     "OCARINA-ABI-PI-FUTEX-OK|Linux ABI: PI futex lock, trylock, timeout and hand-off, requeue PI, PTHREAD_PRIO_INHERIT and robust owner death"
     "OCARINA-ABI-NTSYNC-OK|Linux ABI: /dev/ntsync semaphores, mutexes, events, WAIT_ANY/WAIT_ALL and alerts (Linux selftest cases)"
     "OCARINA-ABI-CGROUP-OK|Linux ABI: cgroup v2 at /sys/fs/cgroup: hierarchy, cpu.weight/cpu.max throttling, pids.max, cgroup.kill, CLONE_INTO_CGROUP"
+    "OCARINA-ABI-FILESYSTEM-OK|Linux ABI: statfs and fstatfs on ext4, FAT32 and ramfs, sendfile, copy_file_range, fallocate, posix_fadvise"
     "OCARINA-ABI-IO-URING-OK|Linux ABI: io_uring rings, file/pipe/socket operations, poll, timeouts, CQ overflow"
     "OCARINA-NET-DHCP-OK|network: DHCP writes resolv.conf (name server, search domain) and the default route"
     "OCARINA-NET-IOCTL-OK|network: SIOCGIF* ioctls, if_nametoindex"
@@ -165,6 +169,7 @@ abi_checks=(
     "OCARINA-ABI-MADVISE-OK|Linux ABI: malloc_trim lowers VmRSS, MADV_FREE keeps data without pressure, mlock in VmLck, RLIMIT_MEMLOCK"
     "OCARINA-ABI-ADDRESS-SPACE-OK|address space: a 1 TiB reservation adds under 1 ms to fork + exit, mmap among 10000 regions stays O(log n)"
     "OCARINA-ABI-SYSFS-OK|Linux ABI: device numbers, /sys tree, NETLINK_KOBJECT_UEVENT"
+    "OCARINA-ABI-WINE-OK|Linux ABI: GS base, AF_UNIX socket files, SCM_RIGHTS message boundary, CLONE_CLEAR_SIGHAND"
     "[RANDOM] generator seeded with 256 bits of entropy|random generator seeded from RDSEED"
     "[CPU] SMEP SMAP UMIP on|CPU: SMEP, SMAP and UMIP enabled"
     "OCARINA-EXT4-SYMLINK-OK|ext4: read through a symlink"
@@ -460,6 +465,9 @@ acpi_tables_process=$!
 # The step-13 Mesa disk builds in parallel too, and so does the probe for a host QEMU that can run Venus.
 run_bounded "$work_directory/mesa_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_mesa_disk.sh "$work_directory" >"$work_directory/mesa_disk.log" 2>&1 &
 mesa_disk_process=$!
+# The step-18 Wine disk (unmodified Ubuntu Wine 9, hello.exe built with mingw-w64) builds in parallel too.
+run_bounded "$work_directory/wine_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_wine_disk.sh "$work_directory" >"$work_directory/wine_disk.log" 2>&1 &
+wine_disk_process=$!
 venus_available=0
 (   # host OpenGL hangs when two QEMUs open it at once, so the probe shares the GPU boots' exclusive lock
     exec {probe_lock}>"$EXCLUSIVE_LOCK"
@@ -477,7 +485,7 @@ if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_dire
 else
     report FAIL "kernel + userspace + ISO build"
     grep -E 'error' "$work_directory/build.log" | head -20
-    kill "$disks_process" "$memory_disk_process" "$scheduler_disk_process" "$filesystem_disks_process" "$acpi_tables_process" 2>/dev/null
+    kill "$disks_process" "$memory_disk_process" "$scheduler_disk_process" "$filesystem_disks_process" "$acpi_tables_process" "$wine_disk_process" 2>/dev/null
     exit 1
 fi
 warning_count=$(grep 'warning:' "$work_directory/build.log" | grep -vc 'Clock skew')   # drvfs timestamps run slightly ahead of the WSL clock
@@ -647,9 +655,9 @@ boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/u
 boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/hardware.expected" -- \
     -machine q35 -smp 4 -m 6G -cdrom ocarina.iso "${cppc_table[@]}" \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
-    -drive file="$work_directory/nvme.img",if=none,id=nvme0,format=raw -device nvme,serial=ocarina0,drive=nvme0 \
-    -drive file="$work_directory/sata.img",if=none,id=sata0,format=raw -device ide-hd,drive=sata0,bus=ide.0 \
-    -drive file="$work_directory/virtio.img",if=none,id=virtio0,format=raw -device virtio-blk-pci,drive=virtio0 \
+    -drive file="$work_directory/nvme.img",if=none,id=nvme0,format=raw,discard=unmap -device nvme,serial=ocarina0,drive=nvme0 \
+    -drive file="$work_directory/sata.img",if=none,id=sata0,format=raw,discard=unmap -device ide-hd,drive=sata0,bus=ide.0 \
+    -drive file="$work_directory/virtio.img",if=none,id=virtio0,format=raw,discard=unmap -device virtio-blk-pci,drive=virtio0 \
     -netdev user,id=network0 -device virtio-net-pci,netdev=network0 \
     -netdev user,id=network1 -device rtl8139,netdev=network1 \
     -netdev user,id=network2 -device e1000e,netdev=network2 \
@@ -708,6 +716,14 @@ if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 SDL_VIDEODRIVER=offscreen boot_until "$work_directory/mesa.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/mesa.expected" -- \
         -machine q35 -bios "$FIRMWARE" -cdrom ocarina-test.iso -m 2G -vga none -device "$mesa_gpu_device" -display sdl,gl=on \
         -drive file="$work_directory/mesa.img",if=none,id=mesa0,format=raw -device ide-hd,drive=mesa0,bus=ide.0 &
+fi
+wine_disk_ready=0
+if wait "$wine_disk_process"; then wine_disk_ready=1; fi
+echo "OCARINA-WINE-HELLO-OK" >"$work_directory/wine.expected"
+if [ "$wine_disk_ready" -eq 1 ]; then
+    boot_until "$work_directory/wine.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wine.expected" -- \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina-test.iso -m 1G -nic none \
+        -drive file="$work_directory/wine.img",if=ide,index=0,format=raw &
 fi
 ubsan_boots_started=0
 if wait "$ubsan_build_process"; then
@@ -928,6 +944,15 @@ if [ "$acpi_tables_ready" -eq 1 ]; then
 else
     report FAIL "ACPI test tables (see tools/test/make_acpi_tables.sh)"
     tail -5 "$work_directory/acpi_tables.log"
+fi
+
+echo "== 22. Windows program through unmodified Wine (wine64 runs a mingw-w64 console hello.exe)"
+if [ "$wine_disk_ready" -eq 1 ]; then
+    expect_line "$work_directory/wine.log" "OCARINA-WINE-HELLO-OK" "Wine: wineserver starts, ntdll and kernel32 load, hello.exe writes to the console"
+    expect_no_crash "$work_directory/wine.log" "no CPU exception (Wine)"
+else
+    report FAIL "Wine test disk (see tools/test/make_wine_disk.sh)"
+    tail -5 "$work_directory/wine_disk.log"
 fi
 
 echo

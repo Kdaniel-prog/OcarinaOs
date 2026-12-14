@@ -2,11 +2,11 @@
 # Builds the step-13 Mesa disk <directory>/mesa.img: unmodified Ubuntu Mesa (virgl GL, Venus Vulkan), the GLES and Vulkan tests, autostart. See docs/testing.md.
 set -eu
 cd "$(dirname "$0")/../.."
+source tools/test/package_cache.sh
 directory=$1
-package_cache="${XDG_CACHE_HOME:-$HOME/.cache}/ocarina-os/packages"
 extract_root="$directory/mesa-packages"
 disk_root="$directory/mesa-root"
-mkdir -p "$package_cache" "$extract_root" "$disk_root/bin" "$disk_root/lib" "$disk_root/share"
+mkdir -p "$extract_root" "$disk_root/bin" "$disk_root/lib" "$disk_root/share"
 
 # Runtime closure of libEGL/libGLESv2 (glvnd) + libEGL_mesa + libgallium and of libvulkan + the Venus ICD; glibc and zlib come from the ISO.
 runtime_packages=(
@@ -18,12 +18,7 @@ runtime_packages=(
 )
 build_packages=(libegl-dev libgles-dev libgl-dev libvulkan-dev glslang-tools dash)
 
-for package in "${runtime_packages[@]}" "${build_packages[@]}"; do
-    if ! ls "$package_cache/${package}_"*.deb >/dev/null 2>&1; then
-        (cd "$package_cache" && apt-get download "$package" >/dev/null)
-    fi
-    for archive in "$package_cache/${package}_"*.deb; do dpkg-deb -x "$archive" "$extract_root"; done
-done
+extract_packages "$extract_root" "${runtime_packages[@]}" "${build_packages[@]}"
 
 for library_directory in "$extract_root/lib/x86_64-linux-gnu" "$extract_root/usr/lib/x86_64-linux-gnu"; do
     [ -d "$library_directory" ] && find "$library_directory" -maxdepth 1 -name '*.so*' -exec cp -a {} "$disk_root/lib/" \;

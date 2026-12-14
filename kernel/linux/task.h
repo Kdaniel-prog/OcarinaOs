@@ -223,6 +223,7 @@ void linux_register_time_syscalls(syscall_fn_t *table);
 void linux_register_poll_syscalls(syscall_fn_t *table);
 void linux_register_socket_syscalls(syscall_fn_t *table);
 void linux_register_event_syscalls(syscall_fn_t *table);
+void linux_register_filesystem_syscalls(syscall_fn_t *table);
 void linux_register_system_syscalls(syscall_fn_t *table);
 void linux_register_reboot_syscalls(syscall_fn_t *table);
 void linux_register_scheduler_syscalls(syscall_fn_t *table);

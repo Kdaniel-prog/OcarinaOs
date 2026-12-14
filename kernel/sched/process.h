@@ -61,6 +61,7 @@ typedef struct thread {
     uint64_t        saved_stack_pointer; // context_switch keeps RFLAGS and callee-saved registers below it
     uint8_t        *kernel_stack;    // points to TOP of the kernel stack (kernel/mm/kernel_stack.c)
     uint64_t        fs_base;         // user FS base (TLS), loaded on every switch
+    uint64_t        gs_base;         // user GS base (Wine keeps the TEB there), in MSR_KERNEL_GS_BASE while in the kernel
     struct process *process;
     struct thread  *finished_next;   // finished-thread list, after the last switch away (sched.c)
     struct thread  *process_next;    // next thread of the same process

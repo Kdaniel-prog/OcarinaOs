@@ -33,6 +33,8 @@
 #define ATA_RESET_TIMEOUT_MILLISECONDS 31000   /* ATA spec: a drive may stay busy up to 31 s after a reset */
 #define ATA_FLUSH_TIMEOUT_MILLISECONDS 30000   /* Linux's command timeout: the drive may write back its whole cache */
 
+#define ATA_IDENTIFY_DATA_SET_MANAGEMENT_WORD 169
+#define ATA_IDENTIFY_TRIM_SUPPORTED        0x0001
 #define ATA_IDENTIFY_MODEL_FIRST_WORD      27
 #define ATA_IDENTIFY_LBA28_WORD            60
 #define ATA_IDENTIFY_FEATURES_WORD         83
@@ -57,6 +59,7 @@ void ata_identify_parse(const uint16_t *identify_words, ata_identity_t *identity
         identity->model[character_pair * 2 + 1] = (char)word;
     }
     identity->model[ATA_MODEL_LENGTH] = '\0';
+    identity->trim_supported = (identify_words[ATA_IDENTIFY_DATA_SET_MANAGEMENT_WORD] & ATA_IDENTIFY_TRIM_SUPPORTED) != 0;
     for (int index = ATA_MODEL_LENGTH - 1; index >= 0 && identity->model[index] == ' '; index--) identity->model[index] = '\0';
 
     identity->sector_count = ((uint32_t)identify_words[ATA_IDENTIFY_LBA28_WORD + 1] << 16) | identify_words[ATA_IDENTIFY_LBA28_WORD];

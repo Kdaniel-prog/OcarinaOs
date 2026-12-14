@@ -15,7 +15,6 @@
 #define MXCSR_DEFAULT          0x1F80
 #define FXSAVE_MXCSR_OFFSET    24
 #define FXSAVE_SIZE            512
-#define MSR_FS_BASE            0xC0000100
 #define MODE_SET_USER_ID       04000
 #define MODE_SET_GROUP_ID      02000
 #define MODE_GROUP_EXECUTE     00010
@@ -90,12 +89,14 @@ static int apply_shebang(exec_request_t *request, const char *line) {
 static void release_fpu_and_tls(void) {
     thread_t *thread = sched_current();
     thread->fs_base = 0;
+    thread->gs_base = 0;
     uint8_t *state = thread->fpu_state;
     memory_set(state, 0, FXSAVE_SIZE);
     *(uint16_t *)state = FPU_CONTROL_WORD_DEFAULT;
     *(uint32_t *)(state + FXSAVE_MXCSR_OFFSET) = MXCSR_DEFAULT;
     __asm__ volatile ("fxrstor (%0)" :: "r"(state) : "memory");
     msr_write(MSR_FS_BASE, 0);
+    msr_write(MSR_KERNEL_GS_BASE, 0);
 }
 
 static void kill_other_threads(linux_process_t *process, thread_t *self) {

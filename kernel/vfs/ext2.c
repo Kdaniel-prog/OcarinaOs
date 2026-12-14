@@ -104,6 +104,7 @@
 /* Superblock field offsets */
 #define SUPERBLOCK_INODE_COUNT       0x00
 #define SUPERBLOCK_BLOCK_COUNT_LOW   0x04
+#define SUPERBLOCK_RESERVED_BLOCKS_LOW 0x08
 #define SUPERBLOCK_FREE_BLOCKS_LOW   0x0C
 #define SUPERBLOCK_FREE_INODES       0x10
 #define SUPERBLOCK_FIRST_DATA_BLOCK  0x14
@@ -126,7 +127,9 @@
 #define SUPERBLOCK_DEFAULT_HASH_VERSION 0xFC
 #define SUPERBLOCK_DESCRIPTOR_SIZE   0xFE
 #define SUPERBLOCK_BLOCK_COUNT_HIGH  0x150
+#define SUPERBLOCK_RESERVED_BLOCKS_HIGH 0x154
 #define SUPERBLOCK_FREE_BLOCKS_HIGH  0x158
+#define EXT4_MAGIC                   0xEF53   /* Linux f_type of ext2, ext3 and ext4 */
 #define SUPERBLOCK_WANT_EXTRA_ISIZE  0x15E
 #define SUPERBLOCK_FLAGS             0x160
 #define SUPERBLOCK_FLAG_UNSIGNED_HASH 0x2
@@ -3731,8 +3734,29 @@ static int ext2_sync(vnode_t *vnode) {
     return (int)operation_end(filesystem, result);
 }
 
+/* Block counts of the superblock as the running transaction left them; blocks reserved for root are not available. */
+static int ext2_statistics(vnode_t *vnode, vfs_statistics_t *out) {
+    ext2_filesystem_t *filesystem = operation_begin(vnode);
+    uint8_t *block = kmalloc(filesystem->block_size);
+    int result = block ? metadata_read(filesystem, filesystem->superblock_block, block) : VFS_ERROR_NO_MEMORY;
+    if (result == 0) {
+        const uint8_t *superblock = block + filesystem->superblock_offset;
+        int wide = (filesystem->incompatible_features & INCOMPATIBLE_64BIT) != 0;
+        uint64_t free_blocks = little_endian_read32(superblock, SUPERBLOCK_FREE_BLOCKS_LOW);
+        uint64_t reserved = little_endian_read32(superblock, SUPERBLOCK_RESERVED_BLOCKS_LOW);
+        if (wide) free_blocks |= (uint64_t)little_endian_read32(superblock, SUPERBLOCK_FREE_BLOCKS_HIGH) << 32;
+        if (wide) reserved |= (uint64_t)little_endian_read32(superblock, SUPERBLOCK_RESERVED_BLOCKS_HIGH) << 32;
+        *out = (vfs_statistics_t){ .magic = EXT4_MAGIC, .block_size = filesystem->block_size, .blocks = filesystem->block_count,
+                                   .free_blocks = free_blocks, .available_blocks = free_blocks > reserved ? free_blocks - reserved : 0,
+                                   .files = filesystem->inode_count, .free_files = little_endian_read32(superblock, SUPERBLOCK_FREE_INODES),
+                                   .name_length_max = VFS_NAME_MAX, .read_only = filesystem->read_only };
+    }
+    kfree(block);
+    return (int)operation_end(filesystem, result);
+}
+
 static vnode_ops_t ext2_ops = {
-    .release = ext2_release, .read = ext2_read, .write = ext2_write, .lookup = ext2_lookup,
+    .statistics = ext2_statistics, .release = ext2_release, .read = ext2_read, .write = ext2_write, .lookup = ext2_lookup,
     .readdir = ext2_readdir, .create = ext2_create, .unlink = ext2_unlink, .rename = ext2_rename,
     .symlink = ext2_symlink, .readlink = ext2_readlink, .truncate = ext2_truncate, .sync = ext2_sync,
     .set_attributes = ext2_set_attributes,

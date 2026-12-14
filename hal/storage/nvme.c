@@ -45,6 +45,9 @@
 #define NVME_IO_FLUSH                        0x00
 #define NVME_IO_WRITE                        0x01
 #define NVME_IO_READ                         0x02
+#define NVME_IO_DATASET_MANAGEMENT           0x09
+#define NVME_DATASET_ATTRIBUTE_DEALLOCATE    (1u << 2)
+#define NVME_DISCARD_SECTORS_MAXIMUM         0x100000u   /* one range per command: 512 MiB of 512-byte sectors */
 #define NVME_IDENTIFY_NAMESPACE              0x00
 #define NVME_IDENTIFY_CONTROLLER             0x01
 #define NVME_QUEUE_PHYSICALLY_CONTIGUOUS     1u
@@ -57,6 +60,8 @@
 #define NVME_CONTROLLER_NAMESPACES_OFFSET    516
 #define NVME_CONTROLLER_WRITE_CACHE_OFFSET   525
 #define NVME_CONTROLLER_WRITE_CACHE_PRESENT  0x01
+#define NVME_CONTROLLER_ONCS_OFFSET          520
+#define NVME_CONTROLLER_ONCS_DATASET_MANAGEMENT (1u << 2)
 #define NVME_NAMESPACE_FORMAT_OFFSET         26
 #define NVME_NAMESPACE_FORMATS_OFFSET        128
 #define NVME_FORMAT_INDEX_MASK               0x0F
@@ -113,6 +118,7 @@ typedef struct {
     wait_queue_t         completion_wait_queue;
     int                  index;
     int                  volatile_write_cache;   /* Identify Controller VWC: Flush is needed for durability */
+    int                  discard_supported;      /* Identify Controller ONCS: Dataset Management */
     int                  failed;                 /* the reset failed: every later command fails at once */
     int                  shut_down;              /* CC.SHN done at power-off: no command reaches it again */
     int                  drop_next_io_command;   /* fault self-test: the next I/O command never reaches the controller */
@@ -266,6 +272,26 @@ static int nvme_write_sectors(block_device_t *device, uint64_t first_sector, uin
     return nvme_transfer(device, first_sector, sector_count, buffer_physical_address, NVME_IO_WRITE);
 }
 
+typedef struct {
+    uint32_t context_attributes;
+    uint32_t block_count;
+    uint64_t first_block;
+} nvme_dataset_range_t;
+
+/* Dataset Management with the Deallocate attribute and one range; the PRP list page is free under the block lock. */
+static int nvme_discard(block_device_t *device, uint64_t first_sector, uint64_t sector_count) {
+    nvme_namespace_t *namespace_entry = (nvme_namespace_t *)device->driver_data;
+    nvme_controller_t *controller = namespace_entry->controller;
+    *(nvme_dataset_range_t *)controller->prp_list_page.virtual_address =
+        (nvme_dataset_range_t){ .block_count = (uint32_t)sector_count, .first_block = first_sector };
+    nvme_submission_entry_t command = {0};
+    command.command_dword0 = NVME_IO_DATASET_MANAGEMENT;
+    command.namespace_id = namespace_entry->id;
+    command.data_pointer[0] = controller->prp_list_page.physical_address;
+    command.command_specific[1] = NVME_DATASET_ATTRIBUTE_DEALLOCATE;   /* dword 10 holds the range count minus 1 = 0 */
+    return nvme_execute_io(controller, &command);
+}
+
 static int nvme_flush(block_device_t *device) {
     nvme_namespace_t *namespace_entry = (nvme_namespace_t *)device->driver_data;
     nvme_submission_entry_t command = {0};
@@ -383,6 +409,8 @@ static void nvme_register_namespace(nvme_controller_t *controller, uint32_t name
         .read = nvme_read_sectors,
         .write = nvme_write_sectors,
         .flush = controller->volatile_write_cache ? nvme_flush : NULL,
+        .discard = controller->discard_supported ? nvme_discard : NULL,
+        .maximum_discard_sectors = NVME_DISCARD_SECTORS_MAXIMUM,
         .shutdown = nvme_shutdown,
         .driver_data = namespace_entry,
     };
@@ -444,6 +472,7 @@ static void nvme_initialize_controller(const pci_device_t *device) {
     uint32_t transfer_size_shift = identify[NVME_CONTROLLER_TRANSFER_SIZE_OFFSET];
     uint32_t namespace_count = *(const uint32_t *)(identify + NVME_CONTROLLER_NAMESPACES_OFFSET);
     controller->volatile_write_cache = identify[NVME_CONTROLLER_WRITE_CACHE_OFFSET] & NVME_CONTROLLER_WRITE_CACHE_PRESENT;
+    controller->discard_supported = (*(const uint16_t *)(identify + NVME_CONTROLLER_ONCS_OFFSET) & NVME_CONTROLLER_ONCS_DATASET_MANAGEMENT) != 0;
     uint32_t maximum_transfer_bytes = NVME_PAGE_SIZE * (NVME_PAGE_SIZE / sizeof(uint64_t));
     if (transfer_size_shift && (NVME_PAGE_SIZE << transfer_size_shift) < maximum_transfer_bytes)
         maximum_transfer_bytes = NVME_PAGE_SIZE << transfer_size_shift;

@@ -15,6 +15,7 @@
 #define BYTES_PER_KILOBYTE  1024
 
 static int32_t      victim_pid;
+static uint64_t     kill_count;
 
 static uint64_t total_pages(void) { return pmm_total_pages() + swap_total_pages(); }
 static wait_queue_t victim_wait = WAIT_QUEUE_INITIALIZER;
@@ -63,6 +64,7 @@ static int victim_choose(void) {
     if (!victim) return 0;
     victim_report(victim, &victim_usage);
     victim_pid = linux_pid(victim);
+    kill_count++;
     signal_information_t information = { .code = SI_KERNEL };
     signal_send_process(victim, SIGKILL, &information);
     return 1;
@@ -90,6 +92,8 @@ void linux_out_of_memory_address_space_released(linux_process_t *process) {
     victim_pid = 0;
     wait_queue_wake_all(&victim_wait);
 }
+
+uint64_t linux_out_of_memory_kill_count(void) { return kill_count; }
 
 void linux_out_of_memory_initialize(void) {
     reclaim_set_out_of_memory_handler(linux_out_of_memory);

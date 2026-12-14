@@ -30,6 +30,7 @@
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <ucontext.h>
@@ -90,6 +91,9 @@
 #define SIGCHLD_WAIT_SECONDS     5
 #define RECURSIVE_FAULT_ALARM_SECONDS 5
 #define ERESTARTSYS_VALUE        512
+#define WINE_DETAIL_LENGTH       96
+#define WINE_SOCKET_PATH         "/tmp/ocarina-abi-wine.sock"
+#define WINE_GS_MARKER           0x6F636172696E61UL
 #define MAPPING_DETAIL_LENGTH    96
 #define FRAMEBUFFER_TEST_PAGES   3
 #define FRAMEBUFFER_ATTEMPTS     3
@@ -1625,6 +1629,114 @@ static void test_iovec(void) {
     report("IOVEC", iovec_checks(), iovec_detail);
 }
 
+/* ── What unmodified Wine needs: GS base, socket files, SCM_RIGHTS per message, CLONE_CLEAR_SIGHAND ── */
+
+static char wine_detail[WINE_DETAIL_LENGTH];
+
+static int wine_failed(const char *what) {
+    snprintf(wine_detail, sizeof(wine_detail), "%s (errno %d)", what, errno);
+    return 0;
+}
+
+static unsigned long gs_word(void) {
+    unsigned long value;
+    __asm__ volatile ("mov %%gs:0, %0" : "=r"(value));
+    return value;
+}
+
+/* Wine keeps the TEB in GS: the base must stick across a switch, reach a fork child and read back. */
+static int gs_base_checks(void) {
+    static unsigned long marker = WINE_GS_MARKER;
+    unsigned long base = 0;
+    if (syscall(SYS_arch_prctl, ARCH_SET_GS, &marker) != 0) return wine_failed("ARCH_SET_GS");
+    sched_yield();
+    if (syscall(SYS_arch_prctl, ARCH_GET_GS, &base) != 0 || base != (unsigned long)&marker) return wine_failed("ARCH_GET_GS");
+    if (gs_word() != WINE_GS_MARKER) return wine_failed("%gs:0 after ARCH_SET_GS");
+    pid_t child = fork();
+    if (child == 0) _exit(gs_word() == WINE_GS_MARKER ? 0 : 1);
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status))
+        return wine_failed("GS base in a fork child");
+    if (!expect_errno(syscall(SYS_arch_prctl, ARCH_SET_GS, NON_CANONICAL_ADDRESS), EPERM))
+        return wine_failed("ARCH_SET_GS non-canonical");
+    return syscall(SYS_arch_prctl, ARCH_SET_GS, 0) == 0 ? 1 : wine_failed("ARCH_SET_GS 0");
+}
+
+/* wineserver binds its socket in the prefix's server directory and clients connect by path. */
+static int socket_file_checks(void) {
+    struct sockaddr_un address = { .sun_family = AF_UNIX, .sun_path = WINE_SOCKET_PATH };
+    unlink(WINE_SOCKET_PATH);
+    int server = socket(AF_UNIX, SOCK_STREAM, 0), second = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (bind(server, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(server, 1) != 0) return wine_failed("bind");
+    struct stat status;
+    if (stat(WINE_SOCKET_PATH, &status) != 0 || !S_ISSOCK(status.st_mode)) return wine_failed("bind left no S_IFSOCK file");
+    if (!expect_errno(bind(second, (struct sockaddr *)&address, sizeof(address)), EADDRINUSE)) return wine_failed("second bind");
+    if (connect(second, (struct sockaddr *)&address, sizeof(address)) != 0) return wine_failed("connect by path");
+    int accepted = accept(server, NULL, NULL);
+    close(second);
+    close(server);
+    if (accepted < 0) return wine_failed("accept");
+    close(accepted);
+    int late = socket(AF_UNIX, SOCK_STREAM, 0);
+    int refused = expect_errno(connect(late, (struct sockaddr *)&address, sizeof(address)), ECONNREFUSED);
+    close(late);
+    if (!refused) return wine_failed("connect to a closed listener's file");
+    return unlink(WINE_SOCKET_PATH) == 0 ? 1 : wine_failed("unlink the socket file");
+}
+
+/* A receive stops after the message that carries files and gets them; the next message comes without any. */
+static int rights_boundary_checks(void) {
+    int sockets[2], pipe_ends[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0 || pipe(pipe_ends) != 0) return wine_failed("socketpair or pipe");
+    int sent = send_descriptor(sockets[0], pipe_ends[0]) && write(sockets[0], "GH", 2) == 2;
+    char bytes[4] = {0};
+    char control[CMSG_SPACE(sizeof(int))] = {0};
+    struct iovec vector = { bytes, sizeof(bytes) };
+    struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control) };
+    ssize_t first = sent ? recvmsg(sockets[1], &message, MSG_CMSG_CLOEXEC) : -1;
+    struct cmsghdr *header = first == 1 ? CMSG_FIRSTHDR(&message) : NULL;
+    int ok = header && header->cmsg_type == SCM_RIGHTS && bytes[0] == 'F';
+    if (ok) {
+        int received;
+        memcpy(&received, CMSG_DATA(header), sizeof(int));
+        close(received);
+        message.msg_controllen = sizeof(control);
+        ok = recvmsg(sockets[1], &message, 0) == 2 && bytes[0] == 'G' && message.msg_controllen == 0;
+    }
+    close(sockets[0]);
+    close(sockets[1]);
+    close(pipe_ends[0]);
+    close(pipe_ends[1]);
+    return ok ? 1 : wine_failed("SCM_RIGHTS message boundary");
+}
+
+static void ignore_signal(int signal) { (void)signal; }
+
+/* Wine starts wineserver through posix_spawn, which glibc runs as clone3 with CLONE_CLEAR_SIGHAND. */
+static int clear_signal_handlers_checks(void) {
+    struct sigaction action = { .sa_handler = ignore_signal }, previous;
+    sigaction(SIGUSR1, &action, &previous);
+    struct clone_args arguments = { .flags = CLONE_CLEAR_SIGHAND, .exit_signal = SIGCHLD };
+    long child = syscall(SYS_clone3, &arguments, sizeof(arguments));
+    if (child == 0) {
+        struct sigaction current;
+        sigaction(SIGUSR1, NULL, &current);
+        _exit(current.sa_handler == SIG_DFL ? 0 : 1);
+    }
+    int status = 0;
+    int ok = child > 0 && waitpid((pid_t)child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    struct clone_args shared = { .flags = CLONE_CLEAR_SIGHAND | CLONE_SIGHAND | CLONE_VM, .exit_signal = SIGCHLD };
+    int rejected = expect_errno(clone_result(syscall(SYS_clone3, &shared, sizeof(shared))), EINVAL);
+    sigaction(SIGUSR1, &previous, NULL);
+    if (!ok) return wine_failed("clone3 CLONE_CLEAR_SIGHAND child kept a handler");
+    return rejected ? 1 : wine_failed("CLONE_CLEAR_SIGHAND with CLONE_SIGHAND");
+}
+
+static void test_wine(void) {
+    report("WINE", gs_base_checks() && socket_file_checks() && rights_boundary_checks() && clear_signal_handlers_checks(),
+           wine_detail);
+}
+
 /* ── madvise across regions, split device mappings, mremap, hint wrap, kernel writes, VM_MAYWRITE ── */
 
 static char mapping_detail[MAPPING_DETAIL_LENGTH];
@@ -2136,6 +2248,7 @@ int main(int argc, char **argv) {
     test_aslr();
     test_exit();
     test_iovec();
+    test_wine();
     test_mapping();
     test_address_space();
     test_stack();

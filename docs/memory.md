@@ -197,7 +197,7 @@ MEM-4, like Linux:
   wait: it returns to user mode and dies by the pending SIGKILL. `/proc/self/oom_score` (0..2000) and
   `/proc/self/oom_score_adj` (-1000..1000; lowering it needs root, Linux `CAP_SYS_RESOURCE`) are per process and
   inherited by fork. The kernel starts the compositor and the setup wizard with -1000, so an app launcher must
-  give the apps it starts 0 again. The desktop notification that names the killed app is MEM-8.
+  give the apps it starts 0 again. `/proc/vmstat` counts the victims (`oom_kill`, as Linux); the desktop notification that names the killed app and the cgroup `memory.events` counter are MEM-8 (they need the compositor and a memory controller).
 - **Pressure stall information** (`kernel/mm/pressure.c`): direct reclaim and waiting for an OOM victim are memory
   stalls. *some* is time with at least one stalled thread, *full* time in which no other thread was running or ready
   (sampled when a stall starts or ends). `/proc/pressure/memory` shows `avg10`, `avg60`, `avg300` (Linux decay
@@ -233,7 +233,7 @@ MEM-5, the Linux design and on-disk format (`kernel/mm/swap.c`, `zram.c`, `swap_
   bad-page list, which is never used), so a Linux swap partition works. The device is marked in use. Every page is
   encrypted with ChaCha20 under a key made at boot from the kernel random generator; the nonce is a write counter
   stored per slot, so no keystream is reused (no authentication, like dm-crypt plain mode). Discard (TRIM) of freed
-  slots is MEM-10; swap files are MEM-6. Only root may call `swapon`/`swapoff`; `SWAP_FLAG_PREFER` sets the priority.
+  slots is MEM-10 (the block layer part is done, see [drivers/storage.md](drivers/storage.md); `SWAP_FLAG_DISCARD` is not); swap files are MEM-6. Only root may call `swapon`/`swapoff`; `SWAP_FLAG_PREFER` sets the priority.
 - **swapoff** stops allocation from the area, swaps its pages back in process by process (holding each address
   space across the sleeps) and frees the area once no entry and no write in flight refers to it (up to 4 passes,
   else `EBUSY` and the area is active again).

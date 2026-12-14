@@ -2,21 +2,16 @@
 # Builds in <directory> the step-6 disks ext4.img (busybox, ABI test, autostart) and fat32.img, the step-14 wifi.img (iw, hostapd, wpa_supplicant) and the step-15 panic.img. See docs/testing.md.
 set -eu
 cd "$(dirname "$0")/../.."
+source tools/test/package_cache.sh
 directory=$1
-package_cache="${XDG_CACHE_HOME:-$HOME/.cache}/ocarina-os/packages"
 tools_root="$directory/tools"
 disk_root="$directory/ext4-root"
-mkdir -p "$package_cache" "$tools_root" "$disk_root/bin"
+mkdir -p "$tools_root" "$disk_root/bin"
 
-# iw, hostapd, wpa_supplicantand their libraries are unmodified Ubuntu packages; glibc comes from the ISO. Fetched here, never committed.
-for package in busybox-static dosfstools mtools iw libnl-3-200 libnl-genl-3-200 libnl-route-3-200 \
-               hostapd wpasupplicant libssl3t64 libpcsclite1 libdbus-1-3 libsystemd0 libcap2 libgcrypt20 liblz4-1 \
-               liblzma5 libzstd1 libgpg-error0; do
-    if ! ls "$package_cache/${package}_"*.deb >/dev/null 2>&1; then
-        (cd "$package_cache" && apt-get download "$package" >/dev/null)
-    fi
-    for archive in "$package_cache/${package}_"*.deb; do dpkg-deb -x "$archive" "$tools_root"; done
-done
+# iw, hostapd, wpa_supplicant and their libraries are unmodified Ubuntu packages; glibc comes from the ISO. Fetched here, never committed.
+extract_packages "$tools_root" busybox-static dosfstools mtools iw libnl-3-200 libnl-genl-3-200 libnl-route-3-200 \
+    hostapd wpasupplicant libssl3t64 libpcsclite1 libdbus-1-3 libsystemd0 libcap2 libgcrypt20 liblz4-1 \
+    liblzma5 libzstd1 libgpg-error0
 
 cp "$(find "$tools_root" -name busybox -type f | head -1)" "$disk_root/bin/busybox"
 for applet in sh ls cat echo ping ip kill; do ln -s busybox "$disk_root/bin/$applet"; done

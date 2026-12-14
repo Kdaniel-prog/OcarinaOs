@@ -126,6 +126,7 @@ static void runaway_allocate(void) {
 static void test_out_of_memory(void) {
     char detail[256] = "", overcommit[160] = "";
     int overcommit_ok = overcommit_modes_work(overcommit, sizeof(overcommit));
+    long kills_before = proc_kilobytes("/proc/vmstat", "oom_kill ");
     int pressure = open("/proc/pressure/memory", O_RDWR);
     int trigger = pressure >= 0 && write(pressure, "some 1 500000", 13) == 13;
     pid_t child = fork();
@@ -133,13 +134,14 @@ static void test_out_of_memory(void) {
     int status = 0;
     int waited = child > 0 && waitpid(child, &status, 0) == child;
     int killed = waited && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+    int counted = kills_before >= 0 && proc_kilobytes("/proc/vmstat", "oom_kill ") == kills_before + 1;
     struct pollfd poller = { .fd = pressure, .events = POLLPRI };
     int stalled = trigger && poll(&poller, 1, 0) == 1 && (poller.revents & POLLPRI);
     if (pressure >= 0) close(pressure);
-    snprintf(detail, sizeof(detail), "%s; child %s (status 0x%x), PSI trigger %s", overcommit,
-             killed ? "killed by SIGKILL" : "not killed", status, stalled ? "fired" : "silent");
+    snprintf(detail, sizeof(detail), "%s; child %s (status 0x%x), PSI trigger %s, vmstat oom_kill %s", overcommit,
+             killed ? "killed by SIGKILL" : "not killed", status, stalled ? "fired" : "silent", counted ? "counted" : "not counted");
     printf("[pressure] %s\n", detail);
-    report("ABI-OOM", overcommit_ok && killed && stalled, detail);
+    report("ABI-OOM", overcommit_ok && killed && stalled && counted, detail);
 }
 
 /* "Used" column of an area in /proc/swaps, or -1 when it is not listed. */

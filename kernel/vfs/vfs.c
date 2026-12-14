@@ -2,6 +2,7 @@
 #include "serial.h"
 #include "mm/heap.h"
 #include "page_cache.h"
+#include "ramfs.h"
 #include <stddef.h>
 
 #define SYMLINK_FOLLOW_MAX      40
@@ -487,6 +488,11 @@ int vfs_truncate(vnode_t *vnode, uint64_t size) {
     if (result == 0 && size < old_size && vnode->ops->read_page == page_cache_read_page)
         page_cache_invalidate(vnode, size, old_size - size);
     return result;
+}
+
+int vfs_statistics(vnode_t *vnode, vfs_statistics_t *out) {
+    if (vnode->ops && vnode->ops->statistics) return vnode->ops->statistics(vnode, out);
+    return vnode->mount ? VFS_ERROR_NOT_SUPPORTED : ramfs_statistics(vnode, out);
 }
 
 int vfs_sync(vnode_t *vn) {

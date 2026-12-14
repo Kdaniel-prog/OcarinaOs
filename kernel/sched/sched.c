@@ -580,6 +580,7 @@ static void switch_to(run_queue_t *queue, per_cpu_t *cpu, thread_t *previous, th
     __asm__ volatile ("fxsave (%0)" :: "r"(previous->fpu_state) : "memory");
     __asm__ volatile ("fxrstor (%0)" :: "r"(next->fpu_state) : "memory");
     msr_write(MSR_FS_BASE, next->fs_base);
+    msr_write(MSR_KERNEL_GS_BASE, next->gs_base);
     uint64_t pagemap = (uint64_t)next->process->pagemap;
     __atomic_store_n(&cpu->active_pagemap, pagemap, __ATOMIC_SEQ_CST);
     timer_program_current_cpu(scheduler_deadline(queue, now));

@@ -7,6 +7,7 @@
 #include <stddef.h>
 
 #define RAMFS_PAGE_SIZE 4096ULL
+#define RAMFS_MAGIC     0x858458F6   /* Linux f_type of ramfs */
 #define DEFAULT_DIRECTORY_PERMISSIONS 0755
 #define DEFAULT_FILE_PERMISSIONS      0644
 #define DEFAULT_DEVICE_PERMISSIONS    0666
@@ -38,7 +39,7 @@ typedef struct ramfs_node {
     } content;
 } ramfs_node_t;
 
-static vnode_ops_t directory_ops, file_ops, symlink_ops, bigfile_ops;
+static vnode_ops_t directory_ops, file_ops, symlink_ops, bigfile_ops, socket_ops;
 static ramfs_entry_t **name_buckets, **cookie_buckets;
 static uint64_t        entry_bucket_mask;
 static ramfs_node_t *root_node;
@@ -313,6 +314,8 @@ static vnode_t *node_create_for_mode(uint32_t mode) {
         if (node) node->vnode.link_count = 2;
     } else if (type == VFS_TYPE_REG || type == 0) {
         node = node_allocate(VFS_TYPE_REG, permissions ? permissions : DEFAULT_FILE_PERMISSIONS, &file_ops);
+    } else if (type == VFS_TYPE_SOCK) {
+        node = node_allocate(VFS_TYPE_SOCK, permissions, &socket_ops);
     }
     return node ? &node->vnode : NULL;
 }
@@ -405,16 +408,24 @@ static int64_t bigfile_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t
     return (int64_t)length;
 }
 
+int ramfs_statistics(vnode_t *vnode, vfs_statistics_t *out) {
+    (void)vnode;
+    *out = (vfs_statistics_t){ .magic = RAMFS_MAGIC, .block_size = RAMFS_PAGE_SIZE, .blocks = pmm_total_pages(),
+                               .free_blocks = pmm_free_pages(), .available_blocks = pmm_free_pages(), .name_length_max = VFS_NAME_MAX };
+    return 0;
+}
+
 static vnode_ops_t directory_ops = {
-    .release = node_release, .lookup = directory_lookup, .readdir = directory_readdir, .create = directory_create,
+    .statistics = ramfs_statistics, .release = node_release, .lookup = directory_lookup, .readdir = directory_readdir, .create = directory_create,
     .unlink = directory_unlink, .rename = directory_rename, .symlink = directory_symlink,
 };
 static vnode_ops_t file_ops = {
-    .release = node_release, .read = file_read, .write = file_write,
+    .statistics = ramfs_statistics, .release = node_release, .read = file_read, .write = file_write,
     .truncate = file_truncate, .page = file_mapped_page, .read_page = file_mapped_page,
 };
-static vnode_ops_t symlink_ops = { .release = node_release, .readlink = symlink_readlink };
-static vnode_ops_t bigfile_ops = { .release = node_release, .read = bigfile_read, .read_page = bigfile_read_page };
+static vnode_ops_t symlink_ops = { .statistics = ramfs_statistics, .release = node_release, .readlink = symlink_readlink };
+static vnode_ops_t socket_ops  = { .statistics = ramfs_statistics, .release = node_release };   /* AF_UNIX bind() target */
+static vnode_ops_t bigfile_ops = { .statistics = ramfs_statistics, .release = node_release, .read = bigfile_read, .read_page = bigfile_read_page };
 
 /* ── Public API ──────────────────────────────────────────────────────── */
 

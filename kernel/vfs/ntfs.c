@@ -36,6 +36,7 @@
 #define MULTI_SECTOR_UPDATE_COUNT      6
 #define MULTI_SECTOR_HEADER_MINIMUM    8
 
+#define NTFS_MAGIC                     0x5346544E   /* Linux f_type of ntfs3 */
 #define RECORD_MAGIC                   "FILE"
 #define RECORD_LINK_COUNT              18
 #define RECORD_FIRST_ATTRIBUTE         20
@@ -850,8 +851,16 @@ static void ntfs_release(vnode_t *vn) {
     sleep_lock_release(&filesystem->lock);
 }
 
+/* Read-only volume: the free space is not counted. */
+static int ntfs_statistics(vnode_t *vn, vfs_statistics_t *out) {
+    ntfs_filesystem_t *filesystem = ((ntfs_node_t *)vn->private)->filesystem;
+    *out = (vfs_statistics_t){ .magic = NTFS_MAGIC, .block_size = filesystem->cluster_size, .blocks = filesystem->total_clusters,
+                               .name_length_max = VFS_NAME_MAX, .read_only = 1 };
+    return 0;
+}
+
 static vnode_ops_t ntfs_ops = {
-    .release = ntfs_release, .read = ntfs_read, .write = ntfs_write, .lookup = ntfs_lookup, .readdir = ntfs_readdir, .truncate = ntfs_truncate,
+    .statistics = ntfs_statistics, .release = ntfs_release, .read = ntfs_read, .write = ntfs_write, .lookup = ntfs_lookup, .readdir = ntfs_readdir, .truncate = ntfs_truncate,
     .read_page = page_cache_read_page,
 };
 

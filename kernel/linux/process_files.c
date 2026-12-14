@@ -151,6 +151,22 @@ static int64_t oom_score_adjust_write(vnode_t *vnode, const void *buffer, uint64
 
 static vnode_ops_t oom_score_operations = { .read = oom_score_read };
 
+/* ── /proc/vmstat: the counters of memory events (Linux one "name value" line each) ── */
+
+static uint64_t vmstat_text(text_t *text) {
+    text_append(text, "oom_kill ");
+    text_append_decimal(text, linux_out_of_memory_kill_count());
+    text_append_character(text, '\n');
+    return text->length;
+}
+
+static int64_t vmstat_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
+    (void)vnode;
+    return generated_read(vmstat_text, buffer, offset, length);
+}
+
+static vnode_ops_t vmstat_operations = { .read = vmstat_read };
+
 /* ── /proc/swaps ── */
 
 static uint64_t swaps_text(text_t *text) { return swap_format_areas(text); }
@@ -222,6 +238,7 @@ void linux_process_files_initialize(vnode_t *proc_directory) {
         ramfs_create_node(self_directory, "oom_score_adj", VFS_TYPE_REG, &oom_score_adjust_operations, NULL);
     }
     ramfs_create_node(proc_directory, "swaps", VFS_TYPE_REG, &swaps_operations, NULL);
+    ramfs_create_node(proc_directory, "vmstat", VFS_TYPE_REG, &vmstat_operations, NULL);
     vnode_t *pressure_directory = ramfs_mkdir(proc_directory, "pressure");
     if (pressure_directory) ramfs_create_node(pressure_directory, "memory", VFS_TYPE_REG, &pressure_node_operations, NULL);
     pressure_set_trigger_notify(pressure_notify);

@@ -1,5 +1,6 @@
 #include "task.h"
 #include "unix_socket.h"
+#include "../../kernel/vfs/dentry.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/mm/vmm.h"
 #include "socket.h"
@@ -17,6 +18,50 @@
 #define MAX_RW_COUNT             0x7FFFF000ULL    /* Linux caps one transfer at INT_MAX rounded down to a page */
 
 /* ── AF_UNIX stream sockets ──────────────────────────────────────────── */
+
+/* SCM_RIGHTS files collected from one message (each holds a reference until it is queued or dropped) and SCM_CREDENTIALS. */
+typedef struct {
+    open_file_t *files[UNIX_PASSED_FILES_MAX];
+    uint64_t     count;
+    struct ucred credentials;
+    int          has_credentials;
+} socket_rights_t;
+
+/* One AF_UNIX send; rights (may be NULL) go out with the first byte and belong to message_length bytes. */
+typedef struct {
+    const uint8_t   *data;
+    uint64_t         length;
+    int              no_signal;
+    socket_rights_t *rights;
+    uint64_t         message_length;
+} unix_send_request_t;
+
+/* The caller as SO_PEERCRED (effective IDs) or as the default SCM_CREDENTIALS (real IDs) report it. */
+static struct ucred current_ucred(int effective) {
+    const credentials_t *credentials = current_credentials();
+    return (struct ucred){ .pid = linux_pid(linux_current_process()),
+                           .uid = effective ? credentials->euid : credentials->uid,
+                           .gid = effective ? credentials->egid : credentials->gid };
+}
+
+/* Records the sender's credentials and queues the files on the peer at its stream position; mappable ones also go to the Wayland server queue. */
+static int rights_commit(unix_sock_t *peer, socket_rights_t *rights, uint64_t message_length) {
+    peer->sender_credentials = rights && rights->has_credentials ? rights->credentials : current_ucred(0);
+    if (!rights || !rights->count) return 0;
+    if (peer->passed_count + rights->count > UNIX_PASSED_FILES_MAX) return -ETOOMANYREFS;
+    for (uint64_t index = 0; index < rights->count; index++) {
+        open_file_t *passed = rights->files[index];
+        unix_passed_file_t *slot = &peer->passed[(peer->passed_head + peer->passed_count) % UNIX_PASSED_FILES_MAX];
+        *slot = (unix_passed_file_t){ passed, peer->queued_total, peer->queued_total + message_length };
+        peer->passed_count++;
+        vnode_t *vn = passed->vnode;
+        uint64_t size = 0;
+        uint64_t physical = (vn && vn->ops && vn->ops->mmap_phys) ? vn->ops->mmap_phys(vn, 0, &size) : 0;
+        if (physical) unix_fd_push(peer, phys_to_virt(physical), size);
+    }
+    rights->count = 0;
+    return 0;
+}
 
 static uint32_t ring_used(const unix_sock_t *socket) {
     return (socket->rx_tail + UNIX_BUF_SZ - socket->rx_head) % UNIX_BUF_SZ;
@@ -55,19 +100,19 @@ static int64_t unix_receive(open_file_t *file, void *buffer, uint64_t count, int
     int result = file_wait_ready(file, POLLIN);
     if (result < 0) return result;
     if (count > UNIX_BUF_SZ) count = UNIX_BUF_SZ;
+    count = unix_receive_limit(socket, (uint32_t)count);
     int64_t received = peek ? (int64_t)ring_peek(socket, buffer, (uint32_t)count)
                             : unix_rx_pop(socket, buffer, (uint32_t)count);
     return received;
 }
 
-static int64_t unix_send(open_file_t *file, const void *buffer, uint64_t count, int no_signal) {
+static int64_t unix_send(open_file_t *file, unix_send_request_t *request) {
     unix_sock_t *socket = file->private_data;
-    const uint8_t *source = buffer;
     uint64_t sent = 0;
     if (socket->state != SOCK_ST_CONNECTED && socket->state != SOCK_ST_DISCONNECTED) return -ENOTCONN;
-    while (sent < count) {
+    while (sent < request->length) {
         if (!socket->peer || socket->write_shutdown) {
-            if (!no_signal) {
+            if (!request->no_signal) {
                 signal_information_t information = { .code = SI_USER, .sender_pid = linux_pid(linux_current_process()) };
                 signal_send_thread(linux_current_thread(), SIGPIPE, &information);
             }
@@ -76,26 +121,25 @@ static int64_t unix_send(open_file_t *file, const void *buffer, uint64_t count, 
         int result = file_wait_ready(file, POLLOUT);
         if (result < 0) return sent ? (int64_t)sent : result;
         if (!socket->peer) continue;
-        uint64_t chunk = count - sent;
+        result = rights_commit(socket->peer, request->rights, request->message_length);
+        if (result < 0) return sent ? (int64_t)sent : result;
+        uint64_t chunk = request->length - sent;
         if (chunk > UNIX_BUF_SZ) chunk = UNIX_BUF_SZ;
-        sent += (uint64_t)unix_rx_push(socket->peer, source + sent, (uint32_t)chunk);
+        sent += (uint64_t)unix_rx_push(socket->peer, request->data + sent, (uint32_t)chunk);
     }
     return (int64_t)sent;
 }
 
-static int64_t unix_read(open_file_t *file, void *buffer, uint64_t count)         { return unix_receive(file, buffer, count, 0); }
-/* The caller as SO_PEERCRED (effective IDs) or as the default SCM_CREDENTIALS (real IDs) report it. */
-static struct ucred current_ucred(int effective) {
-    const credentials_t *credentials = current_credentials();
-    return (struct ucred){ .pid = linux_pid(linux_current_process()),
-                           .uid = effective ? credentials->euid : credentials->uid,
-                           .gid = effective ? credentials->egid : credentials->gid };
+/* read() has no control buffer: files passed with the bytes it consumed are closed, as in Linux. */
+static int64_t unix_read(open_file_t *file, void *buffer, uint64_t count) {
+    int64_t received = unix_receive(file, buffer, count, 0);
+    unix_passed_discard(file->private_data);
+    return received;
 }
 
 static int64_t unix_write(open_file_t *file, const void *buffer, uint64_t count) {
-    unix_sock_t *peer = ((unix_sock_t *)file->private_data)->peer;
-    if (peer) peer->sender_credentials = current_ucred(0);
-    return unix_send(file, buffer, count, 0);
+    unix_send_request_t request = { .data = buffer, .length = count };
+    return unix_send(file, &request);
 }
 
 static int64_t unix_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
@@ -408,6 +452,33 @@ static int unix_address_path(const socket_address_t *address, char *path) {
     return 0;
 }
 
+/* bind() on a file path creates a socket file there, like Linux mknod(S_IFSOCK); an existing name is EADDRINUSE. */
+static int unix_create_socket_file(unix_sock_t *socket, const char *path) {
+    dentry_t *dentry = NULL;
+    int result = vfs_create(path, VFS_TYPE_SOCK | (0777 & ~linux_current_process()->umask), &dentry);
+    if (result == -EEXIST) return -EADDRINUSE;
+    if (result == VFS_ERROR_NOT_SUPPORTED) return -EPERM;
+    if (result < 0) return result;
+    vnode_retain(dentry->vnode);
+    unix_sock_bind_file(socket, dentry->vnode);
+    dentry_release(dentry);
+    return 0;
+}
+
+/* connect() target: the listener on the socket file at path, or a listener with an abstract or kernel-side name. */
+static int unix_find_listener(const char *path, unix_sock_t **listener) {
+    vnode_t *node = NULL;
+    int result = path[0] == '@' ? -ENOENT : vfs_lookup(path, &node);
+    if (result == 0) {
+        *listener = node->type == VFS_TYPE_SOCK ? unix_sock_find_bound(node) : NULL;
+        vnode_release(node);
+        return *listener ? 0 : -ECONNREFUSED;
+    }
+    *listener = unix_sock_find(path);
+    if (*listener) return 0;
+    return path[0] == '@' ? -ECONNREFUSED : result;
+}
+
 static int64_t sys_bind(int64_t fd, uint64_t user_address, uint64_t length) {
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
@@ -421,7 +492,11 @@ static int64_t sys_bind(int64_t fd, uint64_t user_address, uint64_t length) {
     char path[UNIX_PATH_MAX + 1];
     result = unix_address_path(&address, path);
     if (result < 0) return result;
-    if (unix_sock_find(path)) return -EADDRINUSE;
+    if (path[0] == '@' && unix_sock_find(path)) return -EADDRINUSE;
+    if (path[0] != '@') {
+        result = unix_create_socket_file(socket, path);
+        if (result < 0) return result;
+    }
     string_copy(socket->path, path, UNIX_PATH_MAX);
     return 0;
 }
@@ -445,8 +520,9 @@ static int64_t unix_connect(open_file_t *file, const socket_address_t *address) 
     char path[UNIX_PATH_MAX + 1];
     int result = unix_address_path(address, path);
     if (result < 0) return result;
-    unix_sock_t *listener = unix_sock_find(path);
-    if (!listener) return -ECONNREFUSED;
+    unix_sock_t *listener = NULL;
+    result = unix_find_listener(path, &listener);
+    if (result < 0) return result;
     int next = (listener->aq_tail + 1) % UNIX_ACCEPT_Q;
     if (next == listener->aq_head) return -EAGAIN;
     unix_sock_t *server = unix_sock_alloc();
@@ -563,10 +639,11 @@ static int message_import(message_call_t *call, struct iovec *small_vectors) {
 }
 
 /* AF_UNIX transfers with MSG_DONTWAIT applied to this call only. */
-static int64_t unix_send_chunk(open_file_t *file, const void *buffer, uint64_t length, uint64_t flags) {
+static int64_t unix_send_chunk(open_file_t *file, unix_send_request_t *request, uint64_t flags) {
     uint32_t saved = file->status_flags;
     if (flags & MSG_DONTWAIT) file->status_flags |= O_NONBLOCK;
-    int64_t result = unix_send(file, buffer, length, (flags & MSG_NOSIGNAL) != 0);
+    request->no_signal = (flags & MSG_NOSIGNAL) != 0;
+    int64_t result = unix_send(file, request);
     file->status_flags = saved;
     return result;
 }
@@ -578,14 +655,6 @@ static int64_t unix_receive_chunk(open_file_t *file, void *buffer, uint64_t leng
     file->status_flags = saved;
     return result;
 }
-
-/* SCM_RIGHTS files collected from one message (each holds a reference until it is queued or dropped) and SCM_CREDENTIALS. */
-typedef struct {
-    open_file_t *files[UNIX_PASSED_FILES_MAX];
-    uint64_t     count;
-    struct ucred credentials;
-    int          has_credentials;
-} socket_rights_t;
 
 static void rights_release(socket_rights_t *rights) {
     while (rights->count) open_file_release(rights->files[--rights->count]);
@@ -636,44 +705,19 @@ static int rights_collect(const uint8_t *control, uint64_t length, socket_rights
     return 0;
 }
 
-/* Queues the files on the peer; mappable ones also go to the in-kernel Wayland server queue. */
-static int rights_commit(unix_sock_t *socket, socket_rights_t *rights) {
-    unix_sock_t *peer = socket->peer;
-    if (peer) peer->sender_credentials = rights->has_credentials ? rights->credentials : current_ucred(0);
-    if (!rights->count) return 0;
-    if (!peer) return -ENOTCONN;
-    if (peer->passed_count + rights->count > UNIX_PASSED_FILES_MAX) return -ETOOMANYREFS;
-    for (uint64_t index = 0; index < rights->count; index++) {
-        open_file_t *passed = rights->files[index];
-        peer->passed_files[(peer->passed_head + peer->passed_count) % UNIX_PASSED_FILES_MAX] = passed;
-        peer->passed_count++;
-        vnode_t *vn = passed->vnode;
-        uint64_t size = 0;
-        uint64_t physical = (vn && vn->ops && vn->ops->mmap_phys) ? vn->ops->mmap_phys(vn, 0, &size) : 0;
-        if (physical) unix_fd_push(peer, phys_to_virt(physical), size);
-    }
-    rights->count = 0;
-    return 0;
-}
-
-/* AF_UNIX: sends the iovec payload in bounce-buffer chunks; the rights go out once the first chunk was copied in. */
+/* AF_UNIX: sends the iovec payload in bounce-buffer chunks; the rights go out with the first byte (none for 0 bytes). */
 static int64_t unix_send_payload(message_call_t *call, socket_rights_t *rights) {
     uint64_t bounce_size = call->total < SOCKET_BOUNCE_SIZE ? call->total : SOCKET_BOUNCE_SIZE;
     uint8_t *bounce = bounce_size ? kmalloc(bounce_size) : NULL;
     if (bounce_size && !bounce) return -ENOMEM;
     int64_t sent = 0;
-    int rights_pending = 1;
     for (;;) {
         uint64_t filled = vector_copy(&call->cursor, bounce, bounce_size, 0);
         int fault = call->cursor.fault;
         if (fault && !filled) { if (!sent) sent = -EFAULT; break; }
-        if (rights_pending) {
-            int result = rights_commit(call->file->private_data, rights);
-            if (result < 0) { sent = result; break; }
-        }
-        rights_pending = 0;
         if (!filled) break;
-        int64_t result = unix_send_chunk(call->file, bounce, filled, call->flags);
+        unix_send_request_t request = { .data = bounce, .length = filled, .rights = rights, .message_length = call->total };
+        int64_t result = unix_send_chunk(call->file, &request, call->flags);
         if (result < 0) { if (!sent) sent = result; break; }
         sent += result;
         if ((uint64_t)result < filled || fault) break;
@@ -769,11 +813,17 @@ static int64_t receive_payload(message_call_t *call, socket_message_t *message) 
 }
 
 /* Builds the SCM_RIGHTS message in kernel memory; if it cannot be copied out the new descriptors are closed again. */
-static void receive_rights(unix_sock_t *socket, struct msghdr *message, uint64_t flags) {
+static void receive_rights(unix_sock_t *socket, struct msghdr *message, uint64_t flags, uint64_t read_end) {
     uint64_t capacity = message->msg_control ? message->msg_controllen : 0;
     message->msg_controllen = 0;
-    if (!socket->passed_count) return;
-    if (capacity < sizeof(struct cmsghdr) + sizeof(int32_t)) { message->msg_flags |= MSG_CTRUNC; return; }
+    int ready = unix_passed_ready(socket, read_end);
+    if (!ready) return;
+    int peek = (flags & MSG_PEEK) != 0;
+    if (capacity < sizeof(struct cmsghdr) + sizeof(int32_t)) {
+        if (!peek) unix_passed_discard(socket);
+        message->msg_flags |= MSG_CTRUNC;
+        return;
+    }
     struct {
         struct cmsghdr header;
         int32_t        fds[UNIX_PASSED_FILES_MAX];
@@ -781,10 +831,10 @@ static void receive_rights(unix_sock_t *socket, struct msghdr *message, uint64_t
     uint64_t fit = (capacity - sizeof(struct cmsghdr)) / sizeof(int32_t);
     uint64_t delivered = 0;
     fd_table_t *files = linux_current_process()->files;
-    while (socket->passed_count) {
-        open_file_t *passed = socket->passed_files[socket->passed_head];
-        socket->passed_head = (socket->passed_head + 1) % UNIX_PASSED_FILES_MAX;
-        socket->passed_count--;
+    for (int index = 0; index < ready; index++) {
+        open_file_t *passed = peek ? socket->passed[(socket->passed_head + index) % UNIX_PASSED_FILES_MAX].file
+                                   : unix_passed_take(socket);
+        if (peek) open_file_retain(passed);   /* MSG_PEEK installs new descriptors and leaves the files queued */
         if (delivered == fit) { open_file_release(passed); message->msg_flags |= MSG_CTRUNC; continue; }
         int fd = fd_install(files, passed, 0, (flags & MSG_CMSG_CLOEXEC) != 0);
         if (fd < 0) { message->msg_flags |= MSG_CTRUNC; continue; }
@@ -816,12 +866,12 @@ static uint64_t receive_credentials(const unix_sock_t *socket, struct msghdr *me
     return used < capacity ? used : capacity;
 }
 
-static void receive_control(unix_sock_t *socket, struct msghdr *header, uint64_t flags) {
+static void receive_control(unix_sock_t *socket, struct msghdr *header, uint64_t flags, uint64_t read_end) {
     header->msg_flags = 0;
     uint64_t used = socket->pass_credentials ? receive_credentials(socket, header) : 0;
     struct msghdr rest = *header;
     if (used) { rest.msg_control += used; rest.msg_controllen -= used; }
-    receive_rights(socket, &rest, flags);
+    receive_rights(socket, &rest, flags, read_end);
     header->msg_flags |= rest.msg_flags;
     header->msg_controllen = used + rest.msg_controllen;
 }
@@ -835,7 +885,9 @@ static int64_t receive_message(message_call_t *call) {
         header->msg_flags = message.flags;
         header->msg_controllen = message.control_length;
     } else {
-        receive_control(call->file->private_data, header, call->flags);
+        unix_sock_t *socket = call->file->private_data;
+        uint64_t read_end = socket->received_total + ((call->flags & MSG_PEEK) ? (uint64_t)received : 0);
+        receive_control(socket, header, call->flags, read_end);
     }
     if (header->msg_name &&
         socket_address_to_user(&message.address, header->msg_name, call->user_header + offsetof(struct msghdr, msg_namelen)) < 0)
