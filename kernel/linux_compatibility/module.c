@@ -20,6 +20,7 @@ extern initcall_entry_t __initcall0_start[], __initcall1_start[], __initcall2_st
 /* Module parameters keep their compiled-in defaults: nothing parses a Linux kernel command line. */
 const struct kernel_param_ops param_ops_bool;
 const struct kernel_param_ops param_ops_int;
+const struct kernel_param_ops param_ops_uint;
 const struct kernel_param_ops param_ops_charp;
 
 struct uts_namespace init_uts_ns = {

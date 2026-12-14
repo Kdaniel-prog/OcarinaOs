@@ -405,6 +405,7 @@ struct termios { uint32_t c_iflag, c_oflag, c_cflag, c_lflag; uint8_t c_line; ui
 #define AF_UNIX    1
 #define AF_INET    2
 #define AF_NETLINK 16
+#define AF_PACKET  17
 #define SOCK_STREAM    1
 #define SOCK_DGRAM     2
 #define SOCK_RAW       3

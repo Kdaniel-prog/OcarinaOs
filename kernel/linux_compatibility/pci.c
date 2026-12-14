@@ -2,6 +2,8 @@
 #include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/errno.h>
+#include <linux/bitfield.h>
+#include <linux/delay.h>
 #include "kernel_bridge.h"
 #include "internal.h"
 
@@ -9,6 +11,7 @@
 #define PCI_BAR_PREFETCHABLE  0x08
 #define PCI_CAPABILITY_LIST_LIMIT 48   /* drivers/pci/pci.h PCI_FIND_CAP_TTL: guards against looped lists */
 #define PCI_IRQ_BASE              32   /* Linux interrupt number of delegated PCI device 0; 0 means none */
+#define PCI_D3HOT_DELAY_MILLISECONDS 10   /* PCI PM 1.2 recovery time around D3hot (drivers/pci/pci.h PCI_PM_D3HOT_WAIT) */
 
 /* What the shim keeps next to each delegated struct pci_dev. */
 struct shim_pci_device {
@@ -27,6 +30,10 @@ static int ocarina_index(const struct pci_dev *pdev)
 static const struct pci_device_id delegated_devices[] = {
     { PCI_DEVICE(PCI_VENDOR_ID_REDHAT_QUMRANET, 0x1005) },  /* virtio-rng, transitional */
     { PCI_DEVICE(PCI_VENDOR_ID_REDHAT_QUMRANET, 0x1044) },  /* virtio-rng, modern */
+    { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0xc822) },          /* rtw88: RTL8822CE */
+    { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0xc82f) },          /* rtw88: RTL8822CE */
+    { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0x8852) },          /* rtw89: RTL8852AE */
+    { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0xa85a) },          /* rtw89: RTL8852AE */
     { 0 }
 };
 
@@ -84,6 +91,7 @@ int __pci_register_driver(struct pci_driver *driver, struct module *owner, const
     driver->driver.bus = &pci_bus_type;
     driver->driver.owner = owner;
     driver->driver.mod_name = module_name;
+    pr_info("pci: driver %s registered\n", driver->name);
     return driver_register(&driver->driver);
 }
 
@@ -348,6 +356,9 @@ static void pci_device_create(int index)
     pdev->pm_cap = pci_find_capability(pdev, PCI_CAP_ID_PM);
     pdev->msi_cap = pci_find_capability(pdev, PCI_CAP_ID_MSI);
     pdev->msix_cap = pci_find_capability(pdev, PCI_CAP_ID_MSIX);
+    pdev->pcie_cap = pci_find_capability(pdev, PCI_CAP_ID_EXP);
+    if (pdev->pcie_cap)
+        pci_read_config_word(pdev, pdev->pcie_cap + PCI_EXP_FLAGS, &pdev->pcie_flags_reg);
     pdev->dma_mask = DMA_BIT_MASK(32);
     pdev->dev.dma_mask = &pdev->dma_mask;
     pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
@@ -385,4 +396,62 @@ int linux_compatibility_pci_index_of_irq(unsigned int irq)
 {
     int index = (int)irq - PCI_IRQ_BASE;
     return irq >= PCI_IRQ_BASE && index < linux_compatibility_pci_device_count() ? index : -1;
+}
+
+/* Capability version 2 implements every register; version 1 ends after the link registers (endpoints have no others). */
+static bool pcie_register_implemented(struct pci_dev *pdev, int position)
+{
+    return pci_is_pcie(pdev) && ((pcie_caps_reg(pdev) & PCI_EXP_FLAGS_VERS) > 1 || position < PCI_EXP_SLTCAP);
+}
+
+int pcie_capability_read_word(struct pci_dev *pdev, int position, u16 *value)
+{
+    *value = 0;
+    if (position & 1)
+        return PCIBIOS_BAD_REGISTER_NUMBER;
+    if (!pcie_register_implemented(pdev, position))
+        return 0;   // unimplemented registers read as zero, as drivers/pci/access.c reports them
+    return pci_read_config_word(pdev, pci_pcie_cap(pdev) + position, value);
+}
+
+int pcie_capability_clear_and_set_word_unlocked(struct pci_dev *pdev, int position, u16 clear, u16 set)
+{
+    u16 value;
+    int error = pcie_capability_read_word(pdev, position, &value);
+    if (error || !pcie_register_implemented(pdev, position))
+        return error;
+    return pci_write_config_word(pdev, pci_pcie_cap(pdev) + position, (value & ~clear) | set);
+}
+
+/* D0 to D3hot through the PM capability; D3cold needs ACPI power resources and is treated as D3hot. */
+int pci_set_power_state(struct pci_dev *pdev, pci_power_t state)
+{
+    u16 control;
+    if (state > PCI_D3hot)
+        state = PCI_D3hot;
+    if (!pdev->pm_cap)
+        return state == PCI_D0 ? 0 : -EIO;
+    if (pdev->current_state == state)
+        return 0;
+    pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &control);
+    control = (control & ~PCI_PM_CTRL_STATE_MASK) | (__force u16)state;
+    pci_write_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, control);
+    if (state == PCI_D3hot || pdev->current_state == PCI_D3hot)
+        msleep(PCI_D3HOT_DELAY_MILLISECONDS);
+    pdev->current_state = state;
+    return 0;
+}
+
+int pci_enable_wake(struct pci_dev *pdev, pci_power_t state, bool enable)
+{
+    u16 capabilities, control;
+    if (!pdev->pm_cap)
+        return enable ? -EINVAL : 0;
+    pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_PMC, &capabilities);
+    if (enable && !(FIELD_GET(PCI_PM_CAP_PME_MASK, capabilities) & BIT((__force int)state)))
+        return -EINVAL;
+    pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &control);
+    control = enable ? control | PCI_PM_CTRL_PME_ENABLE : control & ~PCI_PM_CTRL_PME_ENABLE;
+    pci_write_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, control | PCI_PM_CTRL_PME_STATUS);   // the status bit is write-1-to-clear
+    return 0;
 }

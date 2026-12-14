@@ -1,4 +1,4 @@
-/* kernel/linux/socket.h — socket families (AF_INET, AF_NETLINK) behind the socket syscalls (see docs/linux-abi.md, "Sockets"). */
+/* kernel/linux/socket.h — socket families (AF_INET, AF_NETLINK, AF_PACKET) behind the socket syscalls (see docs/linux-abi.md, "Sockets"). */
 #pragma once
 #include <stdint.h>
 #include "task.h"
@@ -82,3 +82,4 @@ int64_t  network_interface_ioctl(uint64_t request, uint64_t argument);
 /* Family constructors: 0 and *file, or a negative errno. */
 int inet_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
 int netlink_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
+int packet_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);

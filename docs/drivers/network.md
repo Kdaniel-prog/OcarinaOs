@@ -134,5 +134,8 @@ driver compatibility layer (phase H7): the Linux-compat ISO runs upstream cfg802
   `send`/`network_interface_receive` path, so ARP, IPv4, DHCP and TCP need no Wi-Fi-specific code.
 - The interface starts down; `ip link set wlan0 up` (`SIOCSIFFLAGS` or `RTM_NEWLINK`) runs the netdev's `dev_open`.
   It reports link up only when the netdev is running and associated (carrier on). `iw` reaches nl80211 over generic
-  netlink; association through `wpa_supplicant` is not tested yet (ticket 3.5 in the compatibility plan).
+  netlink. Unmodified `hostapd` and `wpa_supplicant` associate two `mac80211_hwsim` radios with WPA2-PSK (CCMP) and
+  WPA3-SAE (GCMP, management frame protection); EAPOL frames go over nl80211 (control port), the l2_packet and DHCP
+  server sockets are AF_PACKET sockets ([linux-abi.md](../linux-abi.md#sockets)). The kernel DHCP client leases over
+  the encrypted link (smoke step 14).
 - Real drivers (`iwlwifi`, `rtw88`/`rtw89`, `mt76`) are ticket 3.6.

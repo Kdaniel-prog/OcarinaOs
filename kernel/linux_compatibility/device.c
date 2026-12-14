@@ -6,6 +6,7 @@
 #include <linux/string.h>
 #include <linux/sprintf.h>
 #include <linux/list.h>
+#include <linux/interrupt.h>
 #include <linux/errno.h>
 #include "internal.h"
 
@@ -426,4 +427,63 @@ static void devres_release_all(struct device *dev)
             node->action(node->action_data);
         kfree(node);
     }
+}
+
+void *devm_kmemdup(struct device *dev, const void *source, size_t length, gfp_t flags)
+{
+    void *copy = devm_kmalloc(dev, length, flags);
+    if (copy)
+        memcpy(copy, source, length);
+    return copy;
+}
+
+struct devm_irq {
+    unsigned int irq;
+    void        *dev_id;
+};
+
+static void devm_irq_release(void *data)
+{
+    struct devm_irq *request = data;
+    free_irq(request->irq, request->dev_id);
+    kfree(request);
+}
+
+int devm_request_threaded_irq(struct device *dev, unsigned int irq, irq_handler_t handler, irq_handler_t thread_fn,
+                              unsigned long irqflags, const char *devname, void *dev_id)
+{
+    struct devm_irq *request = kmalloc(sizeof(*request), GFP_KERNEL);
+    if (!request)
+        return -ENOMEM;
+    int error = request_threaded_irq(irq, handler, thread_fn, irqflags, devname, dev_id);
+    if (error) {
+        kfree(request);
+        return error;
+    }
+    request->irq = irq;
+    request->dev_id = dev_id;
+    error = __devm_add_action(dev, devm_irq_release, request, devname);
+    if (error)
+        devm_irq_release(request);
+    return error;
+}
+
+void devm_free_irq(struct device *dev, unsigned int irq, void *dev_id)
+{
+    struct devres_node *node, *found = NULL;
+    unsigned long irq_flags;
+    spin_lock_irqsave(&dev->devres_lock, irq_flags);
+    list_for_each_entry(node, &dev->devres_head, entry) {
+        struct devm_irq *request = node->action_data;
+        if (node->action == devm_irq_release && request->irq == irq && request->dev_id == dev_id) {
+            list_del(&node->entry);
+            found = node;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&dev->devres_lock, irq_flags);
+    if (WARN_ON(!found))
+        return;
+    devm_irq_release(found->action_data);
+    kfree(found);
 }

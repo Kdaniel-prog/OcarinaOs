@@ -313,8 +313,10 @@ void kmem_cache_free(struct kmem_cache *cache, void *object)
 void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved, gfp_t flags)
 {
     (void)reserved;
-    WARN_ON_ONCE(align > ARCH_KMALLOC_MINALIGN * 2);
-    return (void __percpu *)kzalloc(size, flags);
+    if (align <= ARCH_KMALLOC_MINALIGN * 2)
+        return (void __percpu *)kzalloc(size, flags);
+    WARN_ON_ONCE(align > PAGE_SIZE);
+    return (void __percpu *)kzalloc(max_t(size_t, size, SMALL_OBJECT_LIMIT + 1), flags);   // a page block, freed by kfree()
 }
 
 void free_percpu(void __percpu *pointer)

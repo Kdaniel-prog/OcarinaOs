@@ -96,6 +96,15 @@ wifi_checks=(
     "OCARINA-WIFI-LINK-UP-OK|busybox ip link set wlan0 up opens the netdev (dev_open)"
     "Interface wlan0|iw dev lists wlan0 over nl80211 (generic netlink)"
     "Interface wlan1|iw dev lists wlan1 over nl80211 (generic netlink)"
+    "[linux] pci: driver rtw88_8822ce registered|rtw88 (RTL8822CE) is linked and registers its PCI driver"
+    "[linux] pci: driver rtw89_8852ae registered|rtw89 (RTL8852AE) is linked and registers its PCI driver"
+    "country DE: DFS-ETSI|iw reg set DE works: cfg80211 loaded regulatory.db through request_firmware"
+    "wlan0: AP-ENABLED|hostapd starts a WPA2-PSK access point on wlan0"
+    "[PTK=CCMP GTK=CCMP]|wpa_supplicant on wlan1: WPA2-PSK 4-way handshake with CCMP"
+    "[DHCP] wlan1 (linux): IP=192.168.77.|the kernel DHCP client on wlan1 leases from udhcpd over the encrypted link (AF_PACKET reply)"
+    "OCARINA-WIFI-wpa2-PING-OK|ping and ARP across the WPA2 link"
+    "[PTK=GCMP GTK=GCMP]|wpa_supplicant on wlan1: WPA3-SAE (PMF) with GCMP"
+    "OCARINA-WIFI-wpa3-PING-OK|ping and ARP across the WPA3 link"
 )
 abi_checks=(
     "OCARINA-ABI-THREADS-OK|Linux ABI: threads, futex, TLS"
@@ -355,9 +364,9 @@ if [ -f third_party/linux/source/.fetched ]; then
         report PASS "Linux 6.18 virtio drivers and Wi-Fi stack build against the shim"
         linux_compatibility_available=1
         if make -j"$(nproc)" linux-compatibility-wifi-drivers >"$work_directory/wifi_drivers.log" 2>&1; then
-            report PASS "iwlwifi, rtw88, rtw89 and mt76 build against the shim (not linked yet)"
+            report PASS "iwlwifi and mt76 build against the shim (not linked: they need a real struct page)"
         else
-            report FAIL "iwlwifi, rtw88, rtw89 and mt76 build against the shim (not linked yet)"
+            report FAIL "iwlwifi and mt76 build against the shim (not linked: they need a real struct page)"
             grep -E 'error' "$work_directory/wifi_drivers.log" | head -20
         fi
     else
@@ -501,7 +510,7 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
     boot_until "$work_directory/linux.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux.expected" -- \
         -machine q35 -m 512M -cdrom third_party/linux/build/ocarina-linux-compatibility.iso -device virtio-rng-pci &
     boot_until "$work_directory/wifi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wifi.expected" -- \
-        -machine q35 -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
+        -machine q35 -cpu "$PROTECTED_CPU" -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
         -drive file="$work_directory/wifi.img",if=none,id=wifi0,format=raw -device ide-hd,drive=wifi0,bus=ide.0 &
 fi
 wait "$venus_probe_process"

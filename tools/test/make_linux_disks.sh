@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the step-6 test disks in <directory>: ext4.img (busybox, ABI test, autostart) and fat32.img, and the step-14 wifi.img (iw). See docs/testing.md.
+# Builds the step-6 test disks in <directory>: ext4.img (busybox, ABI test, autostart) and fat32.img, and the step-14 wifi.img (iw, hostapd, wpa_supplicant). See docs/testing.md.
 set -eu
 cd "$(dirname "$0")/../.."
 directory=$1
@@ -8,8 +8,10 @@ tools_root="$directory/tools"
 disk_root="$directory/ext4-root"
 mkdir -p "$package_cache" "$tools_root" "$disk_root/bin"
 
-# iw and libnl are unmodified Ubuntu packages; glibc comes from the ISO. Fetched here, never committed.
-for package in busybox-static dosfstools mtools iw libnl-3-200 libnl-genl-3-200; do
+# iw, hostapd, wpa_supplicant and their libraries are unmodified Ubuntu packages; glibc comes from the ISO. Fetched here, never committed.
+for package in busybox-static dosfstools mtools iw libnl-3-200 libnl-genl-3-200 libnl-route-3-200 \
+               hostapd wpasupplicant libssl3t64 libpcsclite1 libdbus-1-3 libsystemd0 libcap2 libgcrypt20 liblz4-1 \
+               liblzma5 libzstd1 libgpg-error0; do
     if ! ls "$package_cache/${package}_"*.deb >/dev/null 2>&1; then
         (cd "$package_cache" && apt-get download "$package" >/dev/null)
     fi
@@ -44,13 +46,38 @@ printf 'OCARINA-FAT32-READ-OK\n' >"$directory/fat-message.txt"
 MTOOLS_SKIP_CHECK=1 "$(find "$tools_root" -name mcopy | head -1)" -i "$directory/fat32.img" \
     "$directory/fat-message.txt" "::/Long File Name.txt"
 
-# Step 14: busybox brings wlan0 up (SIOCSIFFLAGS, so dev_open in the shim) and iw lists the hwsim interfaces over nl80211.
+# Step 14: busybox brings wlan0 up, iw lists the hwsim interfaces, then hostapd on wlan0 and wpa_supplicant on wlan1
+# associate with WPA2-PSK (CCMP) and WPA3-SAE (GCMP); the kernel's DHCP client leases from udhcpd and pings across.
 wifi_root="$directory/wifi-root"
-mkdir -p "$wifi_root/bin" "$wifi_root/lib"
+mkdir -p "$wifi_root/bin" "$wifi_root/lib" "$wifi_root/etc"
 cp "$disk_root/bin/busybox" "$wifi_root/bin/busybox"
-for applet in sh ip sleep; do ln -s busybox "$wifi_root/bin/$applet"; done
-cp "$(find "$tools_root" -name iw -type f | head -1)" "$wifi_root/bin/iw"
-find "$tools_root" -name 'libnl-*.so.*' -exec cp -a {} "$wifi_root/lib/" \;
+for applet in sh ip sleep kill grep ping udhcpd; do ln -s busybox "$wifi_root/bin/$applet"; done
+for program in iw hostapd wpa_supplicant; do cp "$(find "$tools_root" -name "$program" -type f | head -1)" "$wifi_root/bin/"; done
+find "$tools_root" -path '*x86_64-linux-gnu*' -name '*.so.*' ! -type d -exec cp -a {} "$wifi_root/lib/" \;
+for security in wpa2 wpa3; do
+    cat >"$wifi_root/etc/hostapd-$security.conf" <<HOSTAPD
+interface=wlan0
+driver=nl80211
+ssid=ocarina-$security
+hw_mode=g
+channel=1
+wpa=2
+wpa_passphrase=ocarina-wifi-test
+sae_password=ocarina-wifi-test
+HOSTAPD
+    cat >"$wifi_root/etc/wpa_supplicant-$security.conf" <<SUPPLICANT
+network={
+    ssid="ocarina-$security"
+    psk="ocarina-wifi-test"
+    sae_password="ocarina-wifi-test"
+SUPPLICANT
+done
+printf 'wpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\n' >>"$wifi_root/etc/hostapd-wpa2.conf"
+printf 'wpa_key_mgmt=SAE\nrsn_pairwise=GCMP\nieee80211w=2\n' >>"$wifi_root/etc/hostapd-wpa3.conf"
+printf '    key_mgmt=WPA-PSK\n    pairwise=CCMP\n}\n' >>"$wifi_root/etc/wpa_supplicant-wpa2.conf"
+printf '    key_mgmt=SAE\n    pairwise=GCMP\n    group=GCMP\n    ieee80211w=2\n}\n' >>"$wifi_root/etc/wpa_supplicant-wpa3.conf"
+printf 'interface wlan0\nstart 192.168.77.100\nend 192.168.77.110\nlease_file /tmp/udhcpd.leases\noption subnet 255.255.255.0\n' \
+    >"$wifi_root/etc/udhcpd.conf"
 cat >"$wifi_root/ocarina-autostart" <<'EOF'
 #!/mnt/sda/bin/sh
 export PATH=/mnt/sda/bin LD_LIBRARY_PATH=/mnt/sda/lib
@@ -60,6 +87,26 @@ for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do   # the sh
 done
 ip link set wlan0 up && echo OCARINA-WIFI-LINK-UP-OK
 iw dev
+iw reg set DE && sleep 1 && iw reg get   # a country other than 00 needs regulatory.db
+associate() {   # $1 = wpa2 or wpa3: AP on wlan0, station on wlan1, DHCP lease, ping
+    hostapd /mnt/sda/etc/hostapd-$1.conf &
+    access_point=$!
+    sleep 3
+    ip addr add 192.168.77.1/24 dev wlan0 2>/dev/null   # kept from the first round, as on Linux
+    [ -n "$dhcp_server" ] || { : >/tmp/udhcpd.leases; udhcpd -f /mnt/sda/etc/udhcpd.conf & dhcp_server=$!; }
+    wpa_supplicant -i wlan1 -c /mnt/sda/etc/wpa_supplicant-$1.conf &
+    station=$!
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+        iw dev wlan1 link | grep -q "Connected to" && ip -4 addr show wlan1 | grep -q 192.168.77. && break   # the wpa3 round keeps the lease
+        sleep 1
+    done
+    # -I wlan1 sends the request and ARP over the air (the reply is local); one echo, since busybox needs alarm() for more (COMPAT-3).
+    ping -c 1 -I wlan1 192.168.77.1 && echo "OCARINA-WIFI-$1-PING-OK"
+    kill $station $access_point
+    sleep 2
+}
+associate wpa2
+associate wpa3
 EOF
 chmod +x "$wifi_root/ocarina-autostart"
-/usr/sbin/mkfs.ext4 -q -F -d "$wifi_root" "$directory/wifi.img" 16M >/dev/null
+/usr/sbin/mkfs.ext4 -q -F -d "$wifi_root" "$directory/wifi.img" 64M >/dev/null
