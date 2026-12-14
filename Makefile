@@ -441,6 +441,9 @@ userspace/init/start.o: userspace/init/start.asm
 	@echo "[ASM] $<"
 
 userspace/init/init.o: userspace/init/init.c
+	$(CC) $(UCFLAGS) -c $< -o $@
+	@echo "[CC] $<"
+
 $(UEVENT_TEST_ELF): $(UEVENT_TEST_OBJS)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $(UEVENT_TEST_OBJS) -o $@
 	@echo "[LD] $@"
