@@ -8,8 +8,6 @@ extern volatile uint64_t tick_count;
 
 #define TICKS_PER_SECOND  100
 #define PAGE_BYTES        4096
-#define DEFAULT_STACK_LIMIT (8ULL * 1024 * 1024)
-#define RLIMIT_COUNT      16
 #define GRND_NONBLOCK     1
 #define GRND_RANDOM       2
 #define GRND_INSECURE     4
@@ -71,23 +69,29 @@ static int64_t sys_getrandom(uint64_t buffer, uint64_t length, uint64_t flags) {
     return (int64_t)copied;
 }
 
-static void resource_limit(uint64_t resource, struct rlimit *limit) {
-    limit->rlim_cur = limit->rlim_max = RLIM_INFINITY;
-    if (resource == RLIMIT_NOFILE) limit->rlim_cur = limit->rlim_max = FD_MAX;
-    if (resource == RLIMIT_STACK) limit->rlim_cur = DEFAULT_STACK_LIMIT;
+/* Linux do_prlimit: only root raises a hard limit; descriptors stop at the table size (nr_open). */
+static int resource_limit_allowed(const linux_process_t *process, uint64_t resource, const struct rlimit *requested) {
+    if (requested->rlim_cur > requested->rlim_max) return -EINVAL;
+    if (resource == RLIMIT_NOFILE && requested->rlim_max > FD_MAX) return -EPERM;
+    if (requested->rlim_max > process->resource_limits[resource].rlim_max && linux_current_process()->uid != 0) return -EPERM;
+    return 0;
 }
 
-/* Linux order: copy the new limit (EFAULT), find the process (ESRCH), check it (EINVAL), store the old one. New limits are not enforced yet (PROC-3). */
+/* Linux order: copy the new limit (EFAULT), find the process (ESRCH), check it (EINVAL, EPERM), store the old one. */
 static int64_t sys_prlimit64(int64_t pid, uint64_t resource, uint64_t new_limit, uint64_t old_limit) {
     struct rlimit requested;
     if (new_limit && copy_from_user(&requested, new_limit, sizeof(requested)) < 0) return -EFAULT;
-    if (pid && !linux_process_find((int32_t)pid)) return -ESRCH;
-    if (resource >= RLIMIT_COUNT) return -EINVAL;
-    if (new_limit && requested.rlim_cur > requested.rlim_max) return -EINVAL;
-    if (!old_limit) return 0;
-    struct rlimit previous;
-    resource_limit(resource, &previous);
-    return copy_to_user(old_limit, &previous, sizeof(previous));
+    linux_process_t *process = pid ? linux_process_find((int32_t)pid) : linux_current_process();
+    if (!process) return -ESRCH;
+    if (resource >= RLIM_NLIMITS) return -EINVAL;
+    int allowed = new_limit ? resource_limit_allowed(process, resource, &requested) : 0;
+    if (allowed < 0) return allowed;
+    struct rlimit previous = process->resource_limits[resource];
+    if (new_limit) {
+        process->resource_limits[resource] = requested;
+        linux_process_apply_memory_limits(process);
+    }
+    return old_limit ? copy_to_user(old_limit, &previous, sizeof(previous)) : 0;
 }
 
 static int64_t sys_getrlimit(uint64_t resource, uint64_t limit) { return sys_prlimit64(0, resource, 0, limit); }

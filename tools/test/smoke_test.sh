@@ -126,6 +126,7 @@ abi_checks=(
     "OCARINA-ABI-EXIT-OK|Linux ABI: bad clear_child_tid at exit, robust mutex owner death"
     "OCARINA-ABI-IOVEC-OK|Linux ABI: iovec, msghdr and cmsg read once, IOV_MAX and cmsg_len limits"
     "OCARINA-ABI-MAPPING-OK|Linux ABI: MADV_DONTNEED across regions, split /dev/fb0 mappings, mremap moves pages, mmap hint wrap, protected kernel writes, VM_MAYWRITE"
+    "OCARINA-ABI-STACK-OK|Linux ABI: stack grows to RLIMIT_STACK, overflow SIGSEGV on the alternate stack, guard gap, RLIMIT_AS and RLIMIT_DATA"
     "OCARINA-ABI-ADDRESS-SPACE-OK|address space: a 1 TiB reservation adds under 1 ms to fork + exit, mmap among 10000 regions stays O(log n)"
     "[RANDOM] generator seeded with 256 bits of entropy|random generator seeded from RDSEED"
     "[CPU] SMEP SMAP UMIP on|CPU: SMEP, SMAP and UMIP enabled"

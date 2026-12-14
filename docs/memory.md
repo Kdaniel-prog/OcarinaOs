@@ -177,6 +177,18 @@ mappings cannot grow (Linux `VM_DONTEXPAND`).
 obeys `PROT_WRITE`. A shared mapping of a file opened without write access is marked `write_denied` (Linux without
 `VM_MAYWRITE`), and `mprotect(PROT_WRITE)` on it fails with `EACCES`.
 
+## Limits
+
+Each Linux process keeps its 16 rlimits (`prlimit64`, inherited by fork, kept across execve; raising a hard limit
+needs uid 0). The memory ones are copied into the address space (`address_space_limits_t`) whenever they change.
+The space keeps `total_bytes` (Linux `total_vm`) and `data_bytes` (`data_vm`: private writable mappings that are not
+stacks) exact, because every tree change goes through `region_link`, `region_unlink` and `region_set_bounds`.
+- `RLIMIT_AS`: mmap, mremap growth and stack growth fail with `ENOMEM` (a `MAP_FIXED` replacement does not count the
+  replaced bytes twice).
+- `RLIMIT_DATA`: the same for data mappings, `brk`, and `mprotect` that makes a private mapping writable.
+- `RLIMIT_STACK`: the size a grows-down region may reach on a fault; `RLIM_INFINITY` is allowed.
+- `RLIMIT_MEMLOCK`: see `mlock` below.
+
 ## Accounting
 
 Every page and every heap allocation is charged to a **subsystem tag** (`memory_tag_t`): kernel, memory, scheduler,
@@ -234,8 +246,9 @@ From low to high addresses, every base randomized by ASLR (SEC-6):
    **thread stacks** (glibc maps each with a guard page, 8 MiB default from `RLIMIT_STACK`).
 5. **Main stack:** at the top, grows down on fault up to `RLIMIT_STACK` (8 MiB default, `ulimit -s` changes it,
    `unlimited` allowed). A **stack guard gap** of 256 pages (1 MiB, Linux `stack_guard_gap`) keeps other mappings
-   away from it, so a stack overflow is a SIGSEGV, not a silent write into a library. Today the limit is the fixed
-   `USER_STACK_SIZE` and there is no gap.
+   away from it, so a stack overflow is a SIGSEGV, not a silent write into a library. Done (MEM-1): the region tree
+   keeps `guard_below` bytes under every grows-down region out of the gap search, an mmap hint inside the gap is
+   not used (`MAP_FIXED` still is), and the stack does not grow within the gap of an accessible mapping below it.
 6. **vDSO / vvar:** fast `clock_gettime` without a syscall.
 
 The kernel does not manage the user heap: it gives pages with `brk`/`mmap` and takes them back with `munmap`,

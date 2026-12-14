@@ -111,6 +111,7 @@ address_space_t *address_space_create(pagemap_t *pagemap) {
     space->reference_count = 1;
     space->pagemap = pagemap;
     range_tree_initialize(&space->regions, 0);
+    space->limits = (address_space_limits_t){ RLIM_INFINITY, RLIM_INFINITY, RLIM_INFINITY, RLIM_INFINITY };
     address_space_choose_layout(space, 0);
     return space;
 }
@@ -135,6 +136,48 @@ memory_region_t *address_space_find(address_space_t *space, uint64_t address) {
     return region_of(range_tree_find(&space->regions, address));
 }
 
+/* ── Accounting: every change to the tree goes through these, so total_bytes and data_bytes stay exact ── */
+
+static uint64_t region_length(const memory_region_t *region) { return region->range.end - region->range.start; }
+
+/* Linux is_data_mapping: private and writable, not a stack. */
+static int region_is_data(const memory_region_t *region) {
+    return (region->kind == REGION_ANONYMOUS || region->kind == REGION_FILE_PRIVATE) &&
+           (region->protection & PROT_WRITE) && !region->grows_down;
+}
+
+static void region_account(address_space_t *space, const memory_region_t *region, int add) {
+    uint64_t length = region_length(region);
+    space->total_bytes += add ? length : 0 - length;
+    if (region_is_data(region)) space->data_bytes += add ? length : 0 - length;
+}
+
+static void region_link(address_space_t *space, memory_region_t *region) {
+    range_tree_insert(&space->regions, &region->range);
+    region_account(space, region, 1);
+}
+
+static void region_unlink(address_space_t *space, memory_region_t *region) {
+    region_account(space, region, 0);
+    range_tree_remove(&space->regions, &region->range);
+}
+
+static void region_set_bounds(address_space_t *space, memory_region_t *region, uint64_t start, uint64_t end) {
+    region_account(space, region, 0);
+    range_tree_resize(&space->regions, &region->range, start, end);
+    region_account(space, region, 1);
+}
+
+static int within_limit(uint64_t used, uint64_t added, uint64_t limit) {
+    return limit == RLIM_INFINITY || (added <= limit && used <= limit - added);
+}
+
+/* RLIMIT_AS and RLIMIT_DATA for added bytes of a mapping with these rights (Linux may_expand_vm). */
+static int limits_allow(const address_space_t *space, const memory_region_t *shape, uint64_t added) {
+    if (!within_limit(space->total_bytes, added, space->limits.total)) return 0;
+    return !region_is_data(shape) || within_limit(space->data_bytes, added, space->limits.data);
+}
+
 static memory_region_t *region_duplicate(const memory_region_t *source) {
     memory_region_t *copy = slab_allocate(&region_cache);
     if (!copy) return NULL;
@@ -156,8 +199,8 @@ static int region_split(address_space_t *space, memory_region_t *region, uint64_
     if (!upper) return -ENOMEM;
     backing_advance(upper, address - region->range.start);
     upper->range.start = address;
-    range_tree_resize(&space->regions, &region->range, region->range.start, address);
-    range_tree_insert(&space->regions, &upper->range);
+    region_set_bounds(space, region, region->range.start, address);
+    region_link(space, upper);
     return 0;
 }
 
@@ -202,8 +245,9 @@ static void regions_merge(address_space_t *space, uint64_t start, uint64_t end) 
             region = next;
             continue;
         }
-        range_tree_remove(&space->regions, &next->range);
-        range_tree_resize(&space->regions, &region->range, region->range.start, next->range.end);
+        uint64_t end = next->range.end;
+        region_unlink(space, next);
+        region_set_bounds(space, region, region->range.start, end);
         region_free(next);   /* region keeps a reference to the same vnode, so this is not the last one */
     }
 }
@@ -288,7 +332,7 @@ int address_space_unmap(address_space_t *space, uint64_t start, uint64_t length)
         if (region->range.end > end && region_split(space, region, end) < 0) { result = -ENOMEM; break; }
         memory_region_t *next = region_next(region);
         region_zap(&gather, region, region->range.start, region->range.end);
-        range_tree_remove(&space->regions, &region->range);
+        region_unlink(space, region);
         removed_push(&removed, region);
         region = next;
     }
@@ -354,6 +398,21 @@ static int range_is_free(address_space_t *space, uint64_t start, uint64_t end) {
     return !region || region->range.start >= end;
 }
 
+/* A hint must also stay out of the guard gap below a stack (Linux vm_start_gap). */
+static int hint_is_free(address_space_t *space, uint64_t start, uint64_t end) {
+    memory_region_t *region = region_first_ending_above(space, start);
+    return !region || (region->range.start >= end && region->range.start - end >= region->range.guard_below);
+}
+
+/* Bytes of [start, end) that are mapped now: a MAP_FIXED replacement does not count them twice. */
+static uint64_t mapped_bytes(address_space_t *space, uint64_t start, uint64_t end) {
+    uint64_t total = 0;
+    for (memory_region_t *region = region_first_ending_above(space, start); region && region->range.start < end;
+         region = region_next(region))
+        total += minimum(end, region->range.end) - maximum(start, region->range.start);
+    return total;
+}
+
 /* Highest free gap below the layout's mmap top that fits length (top-down like Linux), O(log n). */
 static uint64_t find_free_range(address_space_t *space, uint64_t length) {
     range_gap_request_t request = {
@@ -376,6 +435,7 @@ static memory_region_t *region_from_request(const region_request_t *request, uin
         .grows_down      = request->grows_down != 0,
         .write_denied    = request->write_denied != 0,
     };
+    if (region->grows_down) region->range.guard_below = USER_STACK_GUARD_GAP;
     if (region->vnode) vnode_retain(region->vnode);
     return region;
 }
@@ -384,36 +444,44 @@ int64_t address_space_map(address_space_t *space, const region_request_t *reques
     uint64_t length = page_up(request->length);
     if (!length) return -EINVAL;
     uint64_t start = page_down(request->address);
+    memory_region_t shape = { .protection = request->protection, .kind = request->kind, .grows_down = request->grows_down != 0 };
     if (request->fixed) {
         if (start != request->address) return -EINVAL;
         if (!range_is_user(start, length)) return -ENOMEM;
         if (start < USER_MMAP_MINIMUM_ADDRESS) return -EPERM;
+        if (!limits_allow(space, &shape, length - mapped_bytes(space, start, start + length))) return -ENOMEM;
         if (!range_is_free(space, start, start + length)) {
             if (request->no_replace) return -EEXIST;
             int result = address_space_unmap(space, start, length);
             if (result < 0) return result;
         }
+    } else if (!limits_allow(space, &shape, length)) {
+        return -ENOMEM;
     } else if (start < USER_MMAP_MINIMUM_ADDRESS || !range_is_user(start, length) ||
-               !range_is_free(space, start, start + length)) {
+               !hint_is_free(space, start, start + length)) {
         start = find_free_range(space, length);
         if (!start) return -ENOMEM;
     }
     memory_region_t *region = region_from_request(request, start, length);
     if (!region) return -ENOMEM;
-    range_tree_insert(&space->regions, &region->range);
+    region_link(space, region);
     regions_merge(space, start, start + length);
     return (int64_t)start;
 }
 
-/* mprotect needs [start, end) fully mapped, and PROT_WRITE only where the mapping may become writable. */
+/* mprotect needs [start, end) fully mapped, PROT_WRITE only where the mapping may become writable, and RLIMIT_DATA room. */
 static int protection_allowed(address_space_t *space, uint64_t start, uint64_t end, uint32_t protection) {
-    uint64_t covered = start;
+    uint64_t covered = start, new_data = 0;
     for (memory_region_t *region = region_first_ending_above(space, start); covered < end; region = region_next(region)) {
         if (!region || region->range.start > covered) return -ENOMEM;
         if ((protection & PROT_WRITE) && region->write_denied) return -EACCES;
+        memory_region_t changed = *region;
+        changed.protection = protection;
+        if (region_is_data(&changed) && !region_is_data(region))
+            new_data += minimum(end, region->range.end) - maximum(start, region->range.start);
         covered = region->range.end;
     }
-    return 0;
+    return within_limit(space->data_bytes, new_data, space->limits.data) ? 0 : -ENOMEM;
 }
 
 int address_space_protect(address_space_t *space, uint64_t start, uint64_t length, uint32_t protection) {
@@ -432,7 +500,9 @@ int address_space_protect(address_space_t *space, uint64_t start, uint64_t lengt
             continue;
         }
         if (region->range.end > end && region_split(space, region, end) < 0) { result = -ENOMEM; break; }
+        region_account(space, region, 0);
         region->protection = protection;
+        region_account(space, region, 1);
         region_walk_t context = { .gather = &gather, .region = region };
         region_walk(&context, region->range.start, region->range.end, protect_visit);
         region = region_next(region);
@@ -478,10 +548,10 @@ static int64_t region_move(address_space_t *space, const remap_request_t *remap,
     vmm_walk_range(&(page_table_walk_t){ .pagemap = space->pagemap, .start = remap->old_address, .end = old_end,
                                          .visit = move_visit, .context = &move });
     gather_flush(&gather);
-    range_tree_remove(&space->regions, &region->range);
+    region_unlink(space, region);
     region->range.start = destination;
     region->range.end = destination + remap->new_length;
-    range_tree_insert(&space->regions, &region->range);
+    region_link(space, region);
     regions_merge(space, destination, destination + remap->new_length);
     return (int64_t)destination;
 }
@@ -495,7 +565,11 @@ static int64_t region_copy(address_space_t *space, const remap_request_t *remap,
     backing_advance(copy, remap->old_address - source->range.start);
     copy->range.start = destination;
     copy->range.end = destination + remap->new_length;
-    range_tree_insert(&space->regions, &copy->range);
+    if (!limits_allow(space, copy, remap->new_length)) {
+        region_free(copy);
+        return -ENOMEM;
+    }
+    region_link(space, copy);
     regions_merge(space, destination, destination + remap->new_length);
     return (int64_t)destination;
 }
@@ -531,7 +605,7 @@ static int64_t remap_copy(address_space_t *space, remap_request_t *remap, const 
 static int grow_in_place(address_space_t *space, memory_region_t *region, uint64_t new_end) {
     if (!range_is_free(space, region->range.end, new_end)) return 0;
     uint64_t start = region->range.start;
-    range_tree_resize(&space->regions, &region->range, start, new_end);
+    region_set_bounds(space, region, start, new_end);
     regions_merge(space, start, new_end);
     return 1;
 }
@@ -545,6 +619,8 @@ int64_t address_space_remap(address_space_t *space, const remap_request_t *reque
     if (!region || remap.old_length > region->range.end - remap.old_address) return -EFAULT;
     if (!remap.old_length) return remap.may_move ? remap_copy(space, &remap, region) : -EINVAL;
     if (region->kind == REGION_DEVICE && remap.new_length > remap.old_length) return -EFAULT;   /* Linux VM_DONTEXPAND */
+    if (remap.new_length > remap.old_length && !limits_allow(space, region, remap.new_length - remap.old_length))
+        return -ENOMEM;
     if (remap.fixed) return remap_fixed(space, &remap);
     uint64_t old_end = remap.old_address + remap.old_length;
     if (remap.new_length <= remap.old_length) {
@@ -624,10 +700,18 @@ static int copy_on_write_break(address_space_t *space, uint64_t *pte, uint64_t p
     return 0;
 }
 
+/* Linux expand_downwards: within RLIMIT_STACK and RLIMIT_AS, and never into the guard gap above an accessible mapping. */
 static memory_region_t *grow_stack_region(address_space_t *space, uint64_t address) {
     memory_region_t *region = region_first_ending_above(space, address);
-    if (!region || !region->grows_down || region->range.end - page_down(address) > USER_STACK_SIZE) return NULL;
-    range_tree_resize(&space->regions, &region->range, page_down(address), region->range.end);
+    uint64_t new_start = page_down(address);
+    if (!region || !region->grows_down || new_start < USER_MMAP_MINIMUM_ADDRESS) return NULL;
+    if (!within_limit(0, region->range.end - new_start, space->limits.stack)) return NULL;
+    if (!limits_allow(space, region, region->range.start - new_start)) return NULL;
+    memory_region_t *below = region_of(region->range.previous);
+    if (below && (below->protection & (PROT_READ | PROT_WRITE | PROT_EXEC)) &&
+        below->range.end + USER_STACK_GUARD_GAP > new_start)
+        return NULL;
+    region_set_bounds(space, region, new_start, region->range.end);
     return region;
 }
 
@@ -692,6 +776,7 @@ address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_
     copy->brk_start = source->brk_start;
     copy->brk_end   = source->brk_end;
     copy->layout    = source->layout;
+    copy->limits    = source->limits;
     for (memory_region_t *region = region_of(source->regions.first); region; region = region_next(region)) {
         memory_region_t *duplicate = region_duplicate(region);
         if (!duplicate) {
@@ -699,7 +784,7 @@ address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_
             address_space_release(copy);
             return NULL;
         }
-        range_tree_insert(&copy->regions, &duplicate->range);
+        region_link(copy, duplicate);
         clone_walk_t clone = { .region = region, .target = target_pagemap };
         vmm_walk_range(&(page_table_walk_t){ .pagemap = source->pagemap, .start = region->range.start,
                                              .end = region->range.end, .visit = clone_visit, .context = &clone });

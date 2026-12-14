@@ -6,7 +6,8 @@ typedef struct range_node {
     balanced_tree_node_t tree_node;
     struct range_node   *previous, *next;   /* address order */
     uint64_t             start, end;        /* [start, end) */
-    uint64_t             gap_below;         /* free bytes between the previous range (or the floor) and start */
+    uint64_t             guard_below;       /* bytes below start that a gap search never hands out (stack guard gap) */
+    uint64_t             gap_below;         /* free bytes between the previous range (or the floor) and start - guard_below */
     uint64_t             largest_gap;       /* largest gap_below in this subtree */
 } range_node_t;
 

@@ -8,7 +8,7 @@
 
 #define USER_PAGE_SIZE      4096ULL
 #define USER_STACK_TOP      0x00007FFFFFFFF000ULL
-#define USER_STACK_SIZE     (8ULL * 1024 * 1024)
+#define USER_STACK_GUARD_GAP (256ULL * USER_PAGE_SIZE)   /* Linux stack_guard_gap: mmap never fills it */
 #define USER_MMAP_TOP       0x00007F0000000000ULL
 #define USER_MMAP_BOTTOM    0x0000000010000000ULL
 #define USER_EXECUTABLE_BASE 0x0000555555554000ULL   /* Linux ELF_ET_DYN_BASE: two thirds of the address space */
@@ -46,12 +46,23 @@ typedef struct address_space_layout {
     uint64_t brk_gap;            /* page-aligned gap between the image end and the heap start, below 1 GiB */
 } address_space_layout_t;
 
+/* Byte limits from the owner's rlimits (RLIM_INFINITY = none); see docs/memory.md ("Limits"). */
+typedef struct address_space_limits {
+    uint64_t stack;              /* RLIMIT_STACK: size of a grows-down region */
+    uint64_t data;               /* RLIMIT_DATA: private writable mappings that are not stacks */
+    uint64_t total;              /* RLIMIT_AS: every mapping */
+    uint64_t locked;             /* RLIMIT_MEMLOCK: mlock'ed mappings */
+} address_space_limits_t;
+
 typedef struct address_space {
     int                    reference_count;
     pagemap_t             *pagemap;
     range_tree_t           regions;       /* memory_region_t by address, largest free gap per subtree */
     uint64_t               brk_start, brk_end;
     address_space_layout_t layout;
+    address_space_limits_t limits;
+    uint64_t               total_bytes;   /* Linux total_vm */
+    uint64_t               data_bytes;    /* Linux data_vm */
 } address_space_t;
 
 typedef struct region_request {

@@ -71,6 +71,7 @@ typedef struct linux_process {
     uint32_t                umask;
     uint32_t                execution_domain;   /* Linux personality(2) value, kept across fork and exec */
     uint32_t                uid, gid;
+    struct rlimit           resource_limits[RLIM_NLIMITS];   /* inherited by fork, kept across execve */
     char                    command_name[16];
     char                    current_directory[VFS_PATH_MAX];
     char                    executable_path[VFS_PATH_MAX];
@@ -116,6 +117,8 @@ trap_frame_t    *linux_current_frame(void);
 linux_process_t *linux_process_find(int32_t pid);
 linux_thread_t  *linux_thread_find(int32_t tid);
 linux_process_t *linux_process_table(void);
+/* Hands the memory limits (RLIMIT_STACK, DATA, AS, MEMLOCK) of process to its address space. */
+void             linux_process_apply_memory_limits(linux_process_t *process);
 int32_t          linux_pid(const linux_process_t *process);
 
 /* Process creation and teardown (task.c) */

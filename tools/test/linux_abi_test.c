@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -97,6 +98,14 @@
 #define REGION_COUNT             10000
 #define MAP_TIMING_OPERATIONS    1000
 #define MAP_SCALING_LIMIT        4
+#define STACK_LIMIT_BYTES        (16UL << 20)
+#define STACK_DEEP_BYTES         (12UL << 20)
+#define STACK_RUNAWAY_BYTES      (1UL << 30)
+#define STACK_OVERFLOW_STATUS    9
+#define LIMIT_TOTAL_BYTES        (512UL << 20)
+#define LIMIT_DATA_BYTES         (32UL << 20)
+#define LIMIT_PROBE_BYTES        (64UL << 20)
+#define GUARD_GAP_BYTES          (256UL * PAGE_SIZE)
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -1791,6 +1800,97 @@ static void test_address_space(void) {
     report("ADDRESS-SPACE", reservation_cost < RESERVATION_FORK_LIMIT_NANOSECONDS && scales, address_space_detail);
 }
 
+/* ── Stack limit, guard gap, RLIMIT_AS and RLIMIT_DATA (MEM-1) ── */
+
+static char stack_detail[MAPPING_DETAIL_LENGTH];
+
+static int stack_failed(const char *what) {
+    snprintf(stack_detail, sizeof(stack_detail), "%s", what);
+    return 0;
+}
+
+/* Uses depth bytes of stack, one 4 KiB frame per call. */
+static __attribute__((noinline)) int stack_touch(unsigned long depth) {
+    volatile char frame[PAGE_SIZE];
+    frame[0] = (char)depth;
+    return depth <= sizeof(frame) ? frame[0] : stack_touch(depth - sizeof(frame)) + frame[0];
+}
+
+static void overflow_handler(int signal) {
+    (void)signal;
+    _exit(STACK_OVERFLOW_STATUS);
+}
+
+/* Runs body in a child: its exit status, or -1 when it was killed. */
+static int child_status(int (*body)(void)) {
+    pid_t child = fork();
+    if (child == 0) _exit(body());
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int stack_grows_to_limit(void) {
+    struct rlimit limit = { STACK_LIMIT_BYTES, RLIM_INFINITY };
+    if (setrlimit(RLIMIT_STACK, &limit) != 0) return 1;
+    return stack_touch(STACK_DEEP_BYTES) == 0x7F ? 2 : 0;   /* the sum keeps the calls from becoming a loop */
+}
+
+/* Deep recursion past the 8 MiB default: SIGSEGV, handled on the alternate signal stack. */
+static int stack_overflow_signals(void) {
+    static char alternate[4 * PAGE_SIZE];
+    stack_t stack = { .ss_sp = alternate, .ss_size = sizeof(alternate) };
+    struct sigaction action = { .sa_handler = overflow_handler, .sa_flags = SA_ONSTACK };
+    if (sigaltstack(&stack, NULL) != 0 || sigaction(SIGSEGV, &action, NULL) != 0) return 1;
+    stack_touch(STACK_RUNAWAY_BYTES);
+    return 2;
+}
+
+static int memory_limits_enforced(void) {
+    struct rlimit total = { LIMIT_TOTAL_BYTES, LIMIT_TOTAL_BYTES };
+    if (setrlimit(RLIMIT_AS, &total) != 0) return 1;
+    void *large = mmap(NULL, 2 * LIMIT_TOTAL_BYTES, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (large != MAP_FAILED || errno != ENOMEM) return 2;
+    struct rlimit data = { LIMIT_DATA_BYTES, LIMIT_DATA_BYTES };
+    if (setrlimit(RLIMIT_DATA, &data) != 0) return 3;
+    if (sbrk(LIMIT_PROBE_BYTES) != (void *)-1) return 4;
+    void *writable = mmap(NULL, LIMIT_PROBE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (writable != MAP_FAILED || errno != ENOMEM) return 5;
+    void *readable = mmap(NULL, LIMIT_PROBE_BYTES, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return readable == MAP_FAILED ? 6 : 0;
+}
+
+/* A hint inside the guard gap below a MAP_GROWSDOWN mapping is not used; MAP_FIXED there still works. */
+static int guard_gap_kept(void) {
+    char *probe = mmap(NULL, LIMIT_PROBE_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (probe == MAP_FAILED) return stack_failed("probe mmap");
+    munmap(probe, LIMIT_PROBE_BYTES);
+    char *stack = probe + LIMIT_PROBE_BYTES / 2;
+    char *mapped = mmap(stack, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_GROWSDOWN, -1, 0);
+    char *hint = stack - 2 * PAGE_SIZE;
+    char *placed = mmap(hint, PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int kept = mapped == stack && placed != MAP_FAILED && (placed + PAGE_SIZE <= stack - GUARD_GAP_BYTES || placed > stack);
+    char *fixed = mmap(hint, PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    kept &= fixed == hint;
+    if (placed != MAP_FAILED) munmap(placed, PAGE_SIZE);
+    if (fixed != MAP_FAILED) munmap(fixed, PAGE_SIZE);
+    munmap(stack, PAGE_SIZE);
+    return kept ? 1 : stack_failed("an mmap hint landed in the stack guard gap");
+}
+
+static void test_stack(void) {
+    int grown = child_status(stack_grows_to_limit), overflow = child_status(stack_overflow_signals);
+    int limits = child_status(memory_limits_enforced);
+    int passed = guard_gap_kept();
+    if (grown != 0) passed = stack_failed("ulimit -s 16384 did not give a 12 MiB stack");
+    else if (overflow != STACK_OVERFLOW_STATUS) passed = stack_failed("stack overflow did not raise SIGSEGV on the alternate stack");
+    else if (limits != 0) {
+        snprintf(stack_detail, sizeof(stack_detail), "RLIMIT_AS or RLIMIT_DATA not enforced (step %d)", limits);
+        passed = 0;
+    }
+    report("STACK", passed, stack_detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     if (argc > 1 && strcmp(argv[1], "at-random-child") == 0)
@@ -1816,5 +1916,6 @@ int main(int argc, char **argv) {
     test_iovec();
     test_mapping();
     test_address_space();
+    test_stack();
     return 0;
 }

@@ -348,9 +348,13 @@ struct clone_args {
 #define FUTEX_TID_MASK      0x3FFFFFFFU
 #define ROBUST_LIST_LIMIT   2048
 struct rlimit { uint64_t rlim_cur; uint64_t rlim_max; };
-#define RLIM_INFINITY (~0ULL)
-#define RLIMIT_STACK  3
-#define RLIMIT_NOFILE 7
+#define RLIM_INFINITY  (~0ULL)
+#define RLIMIT_DATA    2
+#define RLIMIT_STACK   3
+#define RLIMIT_NOFILE  7
+#define RLIMIT_MEMLOCK 8
+#define RLIMIT_AS      9
+#define RLIM_NLIMITS   16
 struct rusage { struct timeval ru_utime, ru_stime; int64_t ru_other[14]; };
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
 struct sysinfo {

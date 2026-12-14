@@ -25,10 +25,16 @@ static uint64_t previous_end(const range_tree_t *tree, const range_node_t *node)
     return node->previous ? node->previous->end : tree->floor;
 }
 
+/* The usable free bytes below node: its guard is never part of a gap. */
+static uint64_t gap_of(const range_tree_t *tree, const range_node_t *node) {
+    uint64_t free_bytes = node->start - previous_end(tree, node);
+    return free_bytes > node->guard_below ? free_bytes - node->guard_below : 0;
+}
+
 /* Recomputes the gap below node (NULL: nothing to do) and the largest gaps on its path. */
 static void gap_refresh(range_tree_t *tree, range_node_t *node) {
     if (!node) return;
-    node->gap_below = node->start - previous_end(tree, node);
+    node->gap_below = gap_of(tree, node);
     balanced_tree_update_path(&tree->tree, &node->tree_node);
 }
 
@@ -64,7 +70,7 @@ void range_tree_insert(range_tree_t *tree, range_node_t *node) {
     node->next = next;
     if (previous) previous->next = node; else tree->first = node;
     if (next) next->previous = node; else tree->last = node;
-    node->gap_below = node->start - previous_end(tree, node);
+    node->gap_below = gap_of(tree, node);
     balanced_tree_insert(&tree->tree, &node->tree_node);
     gap_refresh(tree, next);
 }
@@ -98,7 +104,8 @@ static uint64_t gap_search(const range_tree_t *tree, const balanced_tree_node_t 
     if (!node || node->largest_gap < request->length) return 0;
     uint64_t found = 0;
     if (node->end < request->highest) found = gap_search(tree, tree_node->right, request);
-    if (!found) found = gap_candidate(request, previous_end(tree, node), node->start);
+    if (!found && node->start - previous_end(tree, node) > node->guard_below)
+        found = gap_candidate(request, previous_end(tree, node), node->start - node->guard_below);
     if (!found && node->start > request->lowest) found = gap_search(tree, tree_node->left, request);
     return found;
 }
