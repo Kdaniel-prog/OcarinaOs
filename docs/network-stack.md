@@ -15,6 +15,9 @@ kernel/linux/generic_netlink.c   NETLINK_GENERIC family registry and the nlctrl 
 kernel/net/tcp/tcp.c             TCP (RFC 9293) state machine, timers, options, SACK recovery
 kernel/net/tcp/tcp_cubic.c       CUBIC congestion avoidance (RFC 9438)
 kernel/net/tcp/tcp_ranges.c      sequence range sets: out-of-order data and the SACK scoreboard
+kernel/net/core/firewall.c       packet filter chains at ingress, local in, forward and local out
+kernel/net/core/conntrack.c      connection tracking (5-tuple hash, TCP progress, Linux timeouts)
+kernel/linux/firewall_netlink.c  ocarina_fw generic netlink family: rules and policies
 kernel/net/udp/udp.c             UDP port table, datagram queues
 kernel/net/core/ip.c             the IP layer as transports see it: either version, IPv4 addresses mapped
 kernel/net/core/raw.c            raw IPv4 and IPv6 sockets (ping, ping6)
@@ -200,6 +203,68 @@ address. The family byte picks the handler: `AF_INET6` requests go to `rtnetlink
 `NETLINK_GENERIC` requests go to `generic_netlink.c`. It answers the `nlctrl` controller itself and hands every other
 family's requests to the family's receive callback; the Linux driver shim registers `nl80211` and `MAC80211_HWSIM`
 there ([drivers/linux-driver-compatibility.md](drivers/linux-driver-compatibility.md#networking-and-wi-fi)).
+
+## Packet filter
+`firewall.c` keeps one chain per hook. Each chain is a list of rules in order, with a policy for packets no rule takes:
+- **ingress:** every IPv4 or IPv6 datagram an interface receives. It runs before the "is it for us" check; an IPv4
+  fragment after the first has no ports.
+- **local in:** a datagram for this host, after reassembly and before the transports and raw sockets.
+- **forward:** a datagram for another host. The stack is a host, not a router, so this chain only counts such packets
+  before they are dropped.
+- **local out:** every datagram `ipv4_send`/`ipv6_send` sends, once the route and source address are known. A drop
+  fails the send with `EPERM`, as Linux `NF_DROP` on output does.
+
+A rule matches on family, protocol, interface, source and destination prefixes, source and destination port ranges (for
+ICMP and ICMPv6 the destination range is the message type), and nftables `ct state` bits. The verdict is accept or drop,
+and the first matching rule wins. Each rule counts its packets and bytes, and so does each policy. A chain holds at most
+256 rules and is compiled after every change: rules for one protocol and one destination port go into an array sorted
+by (protocol, port) and found by binary search, and the other rules form a general list. A packet walks the general list
+merged in rule order with the exact rules for its own port, so a long list of per-port rules costs `O(log n)`.
+
+Connection tracking (`conntrack.c`) runs at local in and local out. It keys the 5-tuple (addresses, ports, protocol; an
+ICMP echo uses its identifier as both ports) with the boot-secret SipHash into 512 buckets. Each entry has one node per
+direction, so a reply finds the same entry. Up to 8192 entries come from a slab cache; a packet is tracked only after a
+chain accepted it, so dropped inbound traffic cannot fill the table. States as nftables reports them:
+- **new:** the first direction only.
+- **established:** a reply has been seen.
+- **related:** an ICMP or ICMPv6 error that quotes a tracked datagram.
+- **invalid:** an unmatched echo reply or error.
+- **untracked:** neighbour discovery, MLD and other ICMP information messages.
+
+TCP progress is a set of seen events (SYN, SYN-ACK, the ACK, FIN each way, RST), so a loopback packet checked at both
+hooks counts once. Timeouts are Linux's: TCP SYN-SENT 120 s, SYN-RECEIVED 60 s, established 5 days, closing 120 s, after
+RST 10 s; UDP 30 s, or 120 s once answered; ICMP 30 s; other protocols 600 s. Each entry has one timer, armed only when
+its deadline moves earlier: traffic just moves the expiry, and an expired timer sleeps again until the real expiry.
+
+The default rules make the host deny inbound traffic and allow replies. Input, with policy drop:
+1. ct state established or related: accept.
+2. ct state invalid: drop.
+3. Interface `lo`: accept.
+4. ICMPv6 types 130-137 (MLD and neighbour discovery, RFC 4890 4.4.1): accept.
+5. DHCP answers (UDP 67 to 68): accept.
+6. DHCPv6 answers (UDP 547 to 546): accept.
+
+Forward has policy drop. Ingress and output have policy accept.
+
+The rule API is the `ocarina_fw` generic netlink family (`kernel/linux/firewall_netlink.c`, registered when the first
+`NETLINK_GENERIC` socket opens). Its commands:
+- `GET`: a dump, flow-controlled like every netlink dump. Each chain sends one `SET_POLICY` message, then a `NEW_RULE`
+  message per rule with its handle and counters.
+- `NEW_RULE`: takes an optional `POSITION`.
+- `DELETE_RULE`: by handle.
+- `SET_POLICY`.
+
+Changes need `CAP_NET_ADMIN` (uid 0); the attribute numbers are in the source. nftables compatibility was weighed and
+left out. The `nft` tool and libnftnl expect the nf_tables netlink ABI in full: batched transactions with generation ids,
+the expression virtual machine (payload, meta, cmp, bitwise, ct, immediate, counter, lookup), sets, maps and objects,
+and dumps libnftnl can parse back. That is far beyond this rule model, and a partial copy would break `nft` in
+confusing ways. A future nf_tables layer can compile into the same chains.
+
+"No network" process tag: `prctl(PR_OCARINA_SET_NO_NETWORK = 0x4F430001, 1)` marks the process for good. Like
+`PR_SET_NO_NEW_PRIVS`, it is inherited by children, kept across `execve`, and cannot be cleared.
+`PR_OCARINA_GET_NO_NETWORK` (0x4F430002) reads it. A tagged process gets `EACCES` from `connect` and from
+`sendto`/`sendmsg` with an address on any `AF_INET`/`AF_INET6` socket, loopback included (Landlock's error). This is the
+hook for per-application permission prompts (U7).
 
 ## Randomness
 `network_random.c` keys SipHash-2-4 with a secret from RDRAND (TSC when absent). It hashes the TCP and UDP tables and

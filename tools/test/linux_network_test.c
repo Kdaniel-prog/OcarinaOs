@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <linux/genetlink.h>
 #include <linux/if_ether.h>
 #include <linux/netlink.h>
 #include <net/if_arp.h>
@@ -23,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -1034,6 +1036,201 @@ static void test_mac(void) {
     report("MAC", failure == NULL, failure);
 }
 
+/* ── Packet filter (ocarina_fw generic netlink family) and the "no network" process tag ── */
+
+#define FIREWALL_FAMILY_NAME        "ocarina_fw"
+#define FIREWALL_COMMAND_GET        1
+#define FIREWALL_COMMAND_NEW_RULE   2
+#define FIREWALL_COMMAND_DELETE_RULE 3
+#define FIREWALL_COMMAND_SET_POLICY 4
+#define FIREWALL_ATTRIBUTE_HOOK     1
+#define FIREWALL_ATTRIBUTE_POLICY   2
+#define FIREWALL_ATTRIBUTE_HANDLE   3
+#define FIREWALL_ATTRIBUTE_POSITION 4
+#define FIREWALL_ATTRIBUTE_INTERFACE 7
+#define FIREWALL_ATTRIBUTE_VERDICT  15
+#define FIREWALL_HOOKS              4
+#define FIREWALL_LOCAL_IN           1
+#define FIREWALL_ACCEPT             1
+#define LOOPBACK_INDEX              1
+#define BLOCKED_WAIT_MS             1500
+#define PR_OCARINA_SET_NO_NETWORK   0x4F430001
+#define PR_OCARINA_GET_NO_NETWORK   0x4F430002
+
+typedef struct {
+    int      policies[FIREWALL_HOOKS];
+    uint32_t loopback_handle, loopback_position;
+} firewall_view_t;
+
+static void *generic_begin(netlink_request_t *request, uint16_t family, uint8_t command, uint16_t flags) {
+    struct genlmsghdr *header = request_begin(request, family, flags, GENL_HDRLEN);
+    header->cmd = command;
+    header->version = 1;
+    return header;
+}
+
+static uint32_t attribute_u32(const struct nlattr *attribute) {
+    uint32_t value;
+    memcpy(&value, (const char *)attribute + NLA_HDRLEN, sizeof(value));
+    return value;
+}
+
+/* Calls visit for every attribute after the generic header of message. */
+static void each_attribute(struct nlmsghdr *message, void (*visit)(const struct nlattr *, void *), void *context) {
+    int remaining = (int)message->nlmsg_len - NLMSG_HDRLEN - GENL_HDRLEN;
+    const struct nlattr *attribute = (const struct nlattr *)((char *)NLMSG_DATA(message) + GENL_HDRLEN);
+    while (remaining >= NLA_HDRLEN && attribute->nla_len >= NLA_HDRLEN && attribute->nla_len <= remaining) {
+        visit(attribute, context);
+        remaining -= NLA_ALIGN(attribute->nla_len);
+        attribute = (const struct nlattr *)((const char *)attribute + NLA_ALIGN(attribute->nla_len));
+    }
+}
+
+static void read_family_id(const struct nlattr *attribute, void *context) {
+    if ((attribute->nla_type & NLA_TYPE_MASK) == CTRL_ATTR_FAMILY_ID) memcpy(context, (const char *)attribute + NLA_HDRLEN, sizeof(uint16_t));
+}
+
+static uint16_t firewall_family(int netlink) {
+    static char buffer[NETLINK_BUFFER];
+    netlink_request_t request;
+    generic_begin(&request, GENL_ID_CTRL, CTRL_CMD_GETFAMILY, 0);
+    attribute_add(&request, CTRL_ATTR_FAMILY_NAME, FIREWALL_FAMILY_NAME, sizeof(FIREWALL_FAMILY_NAME));
+    request.header.nlmsg_flags = NLM_F_REQUEST;
+    if (send(netlink, &request, request.header.nlmsg_len, 0) < 0) return 0;
+    ssize_t length = recv(netlink, buffer, sizeof(buffer), 0);
+    uint16_t family = 0;
+    struct nlmsghdr *header = (struct nlmsghdr *)buffer;
+    if (length > 0 && NLMSG_OK(header, length) && header->nlmsg_type == GENL_ID_CTRL) each_attribute(header, read_family_id, &family);
+    return family;
+}
+
+typedef struct { uint32_t hook, policy, handle, interface; int has_policy; } firewall_entry_t;
+
+static void read_entry(const struct nlattr *attribute, void *context) {
+    firewall_entry_t *entry = context;
+    switch (attribute->nla_type & NLA_TYPE_MASK) {
+    case FIREWALL_ATTRIBUTE_HOOK:      entry->hook = attribute_u32(attribute); break;
+    case FIREWALL_ATTRIBUTE_POLICY:    entry->policy = attribute_u32(attribute); entry->has_policy = 1; break;
+    case FIREWALL_ATTRIBUTE_HANDLE:    entry->handle = attribute_u32(attribute); break;
+    case FIREWALL_ATTRIBUTE_INTERFACE: entry->interface = attribute_u32(attribute); break;
+    default: break;
+    }
+}
+
+/* Dumps every chain: the policies and the handle and position of the "accept loopback" input rule. */
+static int firewall_dump(int netlink, uint16_t family, firewall_view_t *view) {
+    static char buffer[NETLINK_BUFFER];
+    netlink_request_t request;
+    generic_begin(&request, family, FIREWALL_COMMAND_GET, NLM_F_DUMP);
+    request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    if (send(netlink, &request, request.header.nlmsg_len, 0) < 0) return -1;
+    uint32_t input_rules = 0;
+    memset(view, 0xFF, sizeof(*view));
+    for (;;) {
+        ssize_t length = recv(netlink, buffer, sizeof(buffer), 0);
+        if (length <= 0) return -1;
+        for (struct nlmsghdr *header = (struct nlmsghdr *)buffer; NLMSG_OK(header, length); header = NLMSG_NEXT(header, length)) {
+            if (header->nlmsg_type == NLMSG_DONE) return 0;
+            if (header->nlmsg_type != family) return -1;
+            firewall_entry_t entry = { 0 };
+            each_attribute(header, read_entry, &entry);
+            if (entry.has_policy && entry.hook < FIREWALL_HOOKS) { view->policies[entry.hook] = (int)entry.policy; continue; }
+            if (entry.hook != FIREWALL_LOCAL_IN) continue;
+            if (entry.interface == LOOPBACK_INDEX) { view->loopback_handle = entry.handle; view->loopback_position = input_rules; }
+            input_rules++;
+        }
+    }
+}
+
+static int loopback_rule_request(int netlink, uint16_t family, const firewall_view_t *view, int add) {
+    netlink_request_t request;
+    uint32_t hook = FIREWALL_LOCAL_IN, verdict = FIREWALL_ACCEPT, interface = LOOPBACK_INDEX;
+    generic_begin(&request, family, add ? FIREWALL_COMMAND_NEW_RULE : FIREWALL_COMMAND_DELETE_RULE, 0);
+    attribute_add(&request, FIREWALL_ATTRIBUTE_HOOK, &hook, sizeof(hook));
+    if (!add) {
+        attribute_add(&request, FIREWALL_ATTRIBUTE_HANDLE, &view->loopback_handle, sizeof(view->loopback_handle));
+        return netlink_acknowledged(netlink, &request);
+    }
+    attribute_add(&request, FIREWALL_ATTRIBUTE_POSITION, &view->loopback_position, sizeof(view->loopback_position));
+    attribute_add(&request, FIREWALL_ATTRIBUTE_INTERFACE, &interface, sizeof(interface));
+    attribute_add(&request, FIREWALL_ATTRIBUTE_VERDICT, &verdict, sizeof(verdict));
+    return netlink_acknowledged(netlink, &request);
+}
+
+/* A new loopback connection must not complete; returns the pending socket (closed by the caller). */
+static int blocked_connect(uint16_t port) {
+    int socket_descriptor = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in address = address_of("127.0.0.1", port);
+    connect(socket_descriptor, (struct sockaddr *)&address, sizeof(address));
+    struct pollfd waiter = { .fd = socket_descriptor, .events = POLLOUT };
+    if (poll(&waiter, 1, BLOCKED_WAIT_MS) != 0) { close(socket_descriptor); return -1; }
+    return socket_descriptor;
+}
+
+/* With the loopback rule gone, the default policy denies new inbound connections but keeps established ones. */
+static const char *default_deny_failure(int netlink, uint16_t family, const firewall_view_t *view) {
+    int client, server, listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = address_of("127.0.0.1", 0);
+    socklen_t length = sizeof(address);
+    if (connected_pair(&client, &server) != 0) return "loopback pair before the rule change";
+    bind(listener, (struct sockaddr *)&address, sizeof(address));
+    listen(listener, 4);
+    getsockname(listener, (struct sockaddr *)&address, &length);
+    const char *failure = NULL;
+    char byte = 'f';
+    if (loopback_rule_request(netlink, family, view, 0) != 0) failure = "deleting the loopback rule";
+    int pending = failure ? -1 : blocked_connect(ntohs(address.sin_port));
+    if (!failure && pending < 0) failure = "a new inbound connection passed the default deny policy";
+    else if (!failure && (send(client, &byte, 1, 0) != 1 || recv(server, &byte, 1, 0) != 1)) failure = "an established connection was blocked";
+    if (loopback_rule_request(netlink, family, view, 1) != 0 && !failure) failure = "restoring the loopback rule";
+    int fresh = socket(AF_INET, SOCK_STREAM, 0);
+    if (!failure && connect(fresh, (struct sockaddr *)&address, sizeof(address)) != 0) failure = "connect after restoring the loopback rule";
+    close(fresh); close(pending); close(listener); close(client); close(server);
+    return failure;
+}
+
+/* In a child: the tag is one-way and makes connect and sendto fail with EACCES. */
+static int no_network_child(void) {
+    if (prctl(PR_OCARINA_SET_NO_NETWORK, 0, 0, 0, 0) != -1 || errno != EINVAL) return 1;
+    if (prctl(PR_OCARINA_SET_NO_NETWORK, 1, 0, 0, 0) != 0 || prctl(PR_OCARINA_GET_NO_NETWORK, 0, 0, 0, 0) != 1) return 2;
+    int stream = socket(AF_INET, SOCK_STREAM, 0), datagram = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in address = address_of("127.0.0.1", REFUSED_PORT);
+    struct sockaddr_in6 address6 = { .sin6_family = AF_INET6, .sin6_port = htons(DNS_PORT), .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+    if (connect(stream, (struct sockaddr *)&address, sizeof(address)) != -1 || errno != EACCES) return 3;
+    if (sendto(datagram, "x", 1, 0, (struct sockaddr *)&address6, sizeof(address6)) != -1 || errno != EACCES) return 4;
+    return 0;
+}
+
+static const char *no_network_failure(void) {
+    pid_t child = fork();
+    if (child == 0) _exit(no_network_child());
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child) return "fork for the no-network tag";
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return "the no-network tag did not block connect and sendto with EACCES";
+    return prctl(PR_OCARINA_GET_NO_NETWORK, 0, 0, 0, 0) == 0 ? NULL : "the no-network tag leaked to the parent";
+}
+
+static void test_firewall(void) {
+    int netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
+    uint16_t family = netlink < 0 ? 0 : firewall_family(netlink);
+    firewall_view_t view;
+    const char *failure = NULL;
+    if (!family) failure = "no ocarina_fw generic netlink family";
+    else if (firewall_dump(netlink, family, &view) != 0) failure = "dumping the firewall chains";
+    else if (view.policies[0] != 1 || view.policies[1] != 0 || view.policies[2] != 0 || view.policies[3] != 1) {
+        static char detail[80];
+        snprintf(detail, sizeof(detail), "default policies are %d %d %d %d, not 1 0 0 1",
+                 view.policies[0], view.policies[1], view.policies[2], view.policies[3]);
+        failure = detail;
+    }
+    else if (view.loopback_handle == UINT32_MAX) failure = "no input rule accepting loopback";
+    if (!failure) failure = default_deny_failure(netlink, family, &view);
+    if (!failure) failure = no_network_failure();
+    close(netlink);
+    printf("OCARINA-ABI-FIREWALL-%s%s%s\n", failure ? "FAIL" : "OK", failure ? ": " : "", failure ? failure : "");
+    fflush(stdout);
+}
+
 int main(void) {
     test_dhcp();
     test_interface_ioctls();
@@ -1045,5 +1242,6 @@ int main(void) {
     test_ipv6();
     test_netlink();
     test_mac();
+    test_firewall();
     return 0;
 }

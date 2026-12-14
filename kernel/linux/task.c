@@ -105,6 +105,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         linux->session        = parent->session;
         linux->umask          = parent->umask;
         linux->execution_domain = parent->execution_domain;
+        linux->no_network     = parent->no_network;
         linux->uid            = parent->uid;
         linux->gid            = parent->gid;
         memory_copy(linux->command_name, parent->command_name, sizeof(linux->command_name));

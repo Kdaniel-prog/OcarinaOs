@@ -2,6 +2,7 @@
 #include "inet_socket.h"
 #include "rtnetlink.h"
 #include "generic_netlink.h"
+#include "firewall_netlink.h"
 #include "core/network_interface.h"
 #include "core/route.h"
 #include "../../kernel/mm/heap.h"
@@ -885,6 +886,7 @@ int netlink_socket_create(int type, int protocol, uint32_t status_flags, open_fi
     inet_options_initialize(&socket->socket_options, 0, NETLINK_BUFFER_DEFAULT, NETLINK_BUFFER_DEFAULT);
     network_interface_set_change_observer(interface_changed);
     ipv6_set_address_observer(ipv6_address_changed);
+    if (protocol == NETLINK_GENERIC) firewall_netlink_register();
     *file = socket_file_create(&netlink_operations, &socket->common, status_flags);
     if (!*file) { kfree(socket); return -ENOMEM; }
     return 0;

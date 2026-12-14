@@ -70,6 +70,7 @@ typedef struct linux_process {
     linux_wait_queue_t      thread_released;   /* the reaper freed one of the threads (execve waits here) */
     uint32_t                umask;
     uint32_t                execution_domain;   /* Linux personality(2) value, kept across fork and exec */
+    int                     no_network;         /* PR_OCARINA_SET_NO_NETWORK: inherited, kept across exec, never cleared */
     uint32_t                uid, gid;
     char                    command_name[16];
     char                    current_directory[VFS_PATH_MAX];

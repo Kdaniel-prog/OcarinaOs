@@ -5,6 +5,7 @@
 #include "route.h"
 #include "neighbour.h"
 #include "reassembly.h"
+#include "firewall.h"
 #include "ip.h"
 #include "udp/udp.h"
 #include "tcp/tcp.h"
@@ -40,7 +41,14 @@ static ip_receive_information_t transport_information(const ipv4_receive_informa
     };
 }
 
+static int filter_received(firewall_hook_t hook, const ipv4_receive_information_t *information, const uint8_t *payload, uint32_t length) {
+    firewall_packet_t packet = { information->interface, ip6_from_ip4(information->source), ip6_from_ip4(information->destination),
+                                 information->protocol, payload, length };
+    return firewall_filter(hook, &packet) == FIREWALL_ACCEPT;
+}
+
 static void deliver(const ipv4_receive_information_t *information, const uint8_t *payload, uint32_t length) {
+    if (!filter_received(FIREWALL_LOCAL_IN, information, payload, length)) return;
     ip_receive_information_t transport = transport_information(information);
     switch (information->protocol) {
     case IP_PROTOCOL_ICMP: raw_receive(&transport, payload, length); icmp_receive(information, payload, length); break;
@@ -95,12 +103,15 @@ void ipv4_receive(network_interface_t *interface, const uint8_t *datagram, uint3
         .interface = interface, .source = header->source, .destination = header->destination, .protocol = header->protocol,
         .header = datagram, .header_length = header_length, .datagram_length = total_length,
     };
-    if (!destination_accepted(interface, header->destination, header->protocol, &information.broadcast)) {
-        ipv4_drops.not_for_us++; return;
-    }
     const uint8_t *payload = datagram + header_length;
     uint32_t payload_length = total_length - header_length;
     uint16_t fragment = ntohs(header->fragment);
+    const uint8_t *transport = fragment & FRAGMENT_OFFSET_MASK ? NULL : payload;
+    if (!filter_received(FIREWALL_INGRESS, &information, transport, payload_length)) return;
+    if (!destination_accepted(interface, header->destination, header->protocol, &information.broadcast)) {
+        filter_received(FIREWALL_FORWARD, &information, transport, payload_length);   // a host does not route: the chain only counts
+        ipv4_drops.not_for_us++; return;
+    }
     if (!(fragment & (FRAGMENT_MORE | FRAGMENT_OFFSET_MASK))) { deliver(&information, payload, payload_length); return; }
     uint32_t offset = (uint32_t)(fragment & FRAGMENT_OFFSET_MASK) * 8;
     int more = (fragment & FRAGMENT_MORE) != 0;
@@ -151,6 +162,12 @@ static void push_header(network_packet_t *packet, const ipv4_header_t *template,
     header->checksum = internet_checksum(header, IPV4_HEADER_LENGTH);
 }
 
+static int filter_sent(network_interface_t *interface, const ipv4_header_t *template, const network_packet_t *packet) {
+    firewall_packet_t filtered = { interface, ip6_from_ip4(template->source), ip6_from_ip4(template->destination), template->protocol,
+                                   packet->data, packet->length };
+    return firewall_filter(FIREWALL_LOCAL_OUT, &filtered) == FIREWALL_ACCEPT;
+}
+
 int ipv4_send(network_packet_t *packet, const ipv4_flow_t *flow, const ip_send_options_t *options) {
     ip4_t destination = flow->destination;
     route_result_t route;
@@ -173,6 +190,7 @@ int ipv4_send(network_packet_t *packet, const ipv4_flow_t *flow, const ip_send_o
         .time_to_live = options && options->hop_limit ? options->hop_limit : IPV4_DEFAULT_TTL,
         .protocol = flow->protocol, .source = flow->source ? flow->source : route.source, .destination = destination,
     };
+    if (!filter_sent(route.interface, &template, packet)) { network_packet_free(packet); return -EPERM; }   // NF_DROP on output
     uint32_t mtu = path_mtu(destination, route.interface);
     int dont_fragment = options && options->dont_fragment;
     if (packet->length + IPV4_HEADER_LENGTH <= mtu) {

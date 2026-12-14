@@ -122,6 +122,7 @@ abi_checks=(
     "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps, RTM_NEW/DEL ADDR and ROUTE, RTM_NEWLINK, RTM_NEWADDR notifications"
     "OCARINA-NET-IPV6-OK|network: IPv6 ping ::1 and the slirp router, UDP/TCP over ::1, dual stack and IPV6_V6ONLY, SLAAC fec0::/64 in getifaddrs, rtnetlink IPv6 addresses and routes"
     "OCARINA-NET-MAC-OK|network: SIOCSIFHWADDR to a random locally administered MAC, IFLA_PERM_ADDRESS, ping through the new MAC, RTM_NEWLINK IFLA_ADDRESS restore"
+    "OCARINA-ABI-FIREWALL-OK|packet filter: default policies, a new inbound connection denied while an established one passes, the no-network tag gives EACCES"
     "OCARINA-BUSYBOX-PING-OK|network: busybox ping 10.0.2.2"
     "OCARINA-BUSYBOX-IP-ROUTE-OK|network: busybox ip route add and del over rtnetlink"
     "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"

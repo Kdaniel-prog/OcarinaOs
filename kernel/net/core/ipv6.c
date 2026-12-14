@@ -8,6 +8,7 @@
 #include "route.h"
 #include "neighbour.h"
 #include "reassembly.h"
+#include "firewall.h"
 #include "udp/udp.h"
 #include "tcp/tcp.h"
 #include "linux/linux_uapi.h"
@@ -79,9 +80,19 @@ static int options_acceptable(const ipv6_receive_information_t *information, con
     return 1;
 }
 
+/* The filter sees ports only when the walk has reached a transport header. */
+static int filter_received(firewall_hook_t hook, const ipv6_receive_information_t *information, const header_walk_t *walk) {
+    uint8_t next = walk->next_header;
+    int transport = next == IP_PROTOCOL_TCP || next == IP_PROTOCOL_UDP || next == IP_PROTOCOL_ICMPV6;
+    firewall_packet_t packet = { information->interface, information->source, information->destination, next,
+                                 transport ? walk->bytes + walk->offset : NULL, walk->length - walk->offset };
+    return firewall_filter(hook, &packet) == FIREWALL_ACCEPT;
+}
+
 static void deliver(ipv6_receive_information_t *information, const header_walk_t *walk) {
     const uint8_t *payload = walk->bytes + walk->offset;
     uint32_t length = walk->length - walk->offset;
+    if (!filter_received(FIREWALL_LOCAL_IN, information, walk)) return;
     information->protocol = walk->next_header;
     information->protocol_offset = walk->base + walk->offset;
     ip_receive_information_t transport = {
@@ -192,9 +203,13 @@ void ipv6_receive(network_interface_t *interface, const uint8_t *datagram, uint3
         .interface = interface, .source = source, .destination = destination, .hop_limit = header->hop_limit,
         .header = datagram, .datagram_length = IPV6_HEADER_LENGTH + payload_length,
     };
-    if (!destination_accepted(interface, &destination, &information.multicast)) { ipv6_drops.not_for_us++; return; }
     header_walk_t walk = { datagram, IPV6_HEADER_LENGTH + payload_length, IPV6_HEADER_LENGTH, 0, header->next_header,
                            (uint32_t)__builtin_offsetof(ipv6_header_t, next_header) };
+    if (!filter_received(FIREWALL_INGRESS, &information, &walk)) return;
+    if (!destination_accepted(interface, &destination, &information.multicast)) {
+        filter_received(FIREWALL_FORWARD, &information, &walk);   // a host does not route: the chain only counts
+        ipv6_drops.not_for_us++; return;
+    }
     walk_datagram(&information, &walk);
 }
 
@@ -283,6 +298,8 @@ int ipv6_send(network_packet_t *packet, const ip_flow_t *flow, const ip_send_opt
         .next_header = flow->protocol, .hop_limit = hop_limit_for(route.interface, &flow->destination, options),
         .source = source, .destination = flow->destination,
     };
+    firewall_packet_t filtered = { route.interface, source, flow->destination, flow->protocol, packet->data, packet->length };
+    if (firewall_filter(FIREWALL_LOCAL_OUT, &filtered) != FIREWALL_ACCEPT) { network_packet_free(packet); return -EPERM; }   // NF_DROP on output
     uint32_t mtu = route.interface->hardware_type == ARPHRD_LOOPBACK ? route.interface->mtu : link_mtu(route.interface, &flow->destination);
     if (packet->length + IPV6_HEADER_LENGTH <= mtu) {
         push_header(packet, &template, flow->protocol);

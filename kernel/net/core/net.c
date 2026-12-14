@@ -7,6 +7,7 @@
 #include "dhcp.h"
 #include "ipv6.h"
 #include "addrconf.h"
+#include "firewall.h"
 #include "dhcpv6.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
@@ -193,7 +194,8 @@ void net_init(void) {
     network_interface_loopback();
     network_interface_set_receive_handler(receive_frame);
     addrconf_initialize();
-    network_self_test();
+    network_self_test();   // the IP and transport checks, before the default rules would drop the test frames
+    firewall_initialize();
     dhcp_self_test_start();
     dhcpv6_self_test_start();
     for (int position = 0; position < network_interface_count(); position++) {

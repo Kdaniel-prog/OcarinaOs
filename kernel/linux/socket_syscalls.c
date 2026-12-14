@@ -130,6 +130,12 @@ static open_file_t *unix_file_create(unix_sock_t *socket, uint32_t status_flags)
 static int is_family_socket(const open_file_t *file) { return file->operations->read == socket_file_read; }
 static const socket_family_operations_t *family_of(open_file_t *file) { return ((socket_common_t *)file->private_data)->family; }
 
+/* A process tagged "no network" (PR_OCARINA_SET_NO_NETWORK) reaches no IP peer, loopback included. */
+static int network_denied(open_file_t *file) {
+    int domain = ((socket_common_t *)file->private_data)->domain;
+    return linux_current_process()->no_network && (domain == AF_INET || domain == AF_INET6);
+}
+
 /* Looped-back frames reach their receivers before the syscall returns, as Linux's softirq does. */
 static int64_t deliver_looped_back_frames(int64_t result) {
     network_interface_process_deferred();
@@ -442,6 +448,7 @@ static int64_t sys_connect(int64_t fd, uint64_t user_address, uint64_t length) {
     if (result < 0) return result;
     if (!is_family_socket(file)) return unix_connect(file, &address);
     if (!family_of(file)->connect) return -EOPNOTSUPP;
+    if (network_denied(file)) return -EACCES;
     return deliver_looped_back_frames(family_of(file)->connect(file, &address));
 }
 
@@ -678,6 +685,7 @@ static int stream_destination_check(open_file_t *file, uint64_t name_length) {
 
 /* Socket families copy the payload straight from the user iovecs; they take no control data yet. */
 static int64_t family_send(message_call_t *call, const socket_address_t *destination) {
+    if (destination->length && network_denied(call->file)) return -EACCES;
     socket_message_t message = { .vectors = call->cursor.vectors, .vector_count = call->cursor.count, .address = *destination };
     return deliver_looped_back_frames(family_of(call->file)->send(call->file, &message, (int)call->flags));
 }

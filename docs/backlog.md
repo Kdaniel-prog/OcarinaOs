@@ -750,7 +750,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
 - **Automated tests:** an `OCARINA-ABI-IPV6` area that runs the loopback echo and checks `getifaddrs` for a global address from slirp's `fec0::/64` prefix.
 - **Dependencies:** NET-1, NET-2, NET-3, NET-5.
 
-#### NET-8 Packet filter and per-application network isolation  [Can wait]  Complexity: M
+#### NET-8 Packet filter and per-application network isolation  [Can wait]  Complexity: M ✅ Done 2026-12-14 (worktree-agent-ae06b0ae40cb37e14): chains at ingress, local in, forward and local out, compiled to a port index; conntrack with a keyed 5-tuple hash, TCP progress and Linux timeouts; the default denies inbound and allows established, loopback, ND/MLD and DHCP answers; the `ocarina_fw` generic netlink rule API (nftables compatibility weighed and documented); the `PR_OCARINA_SET_NO_NETWORK` process tag gives `EACCES`; `OCARINA-ABI-FIREWALL` ([network-stack.md](network-stack.md#packet-filter))
 - **Why it matters:** there is no packet filter at all. The network permission prompts in U7 and the server edition both need one.
 - **Implementation requirements:**
   - Hook points: ingress, local in, local out and forward.
