@@ -316,8 +316,12 @@ filesystem_disks_process=$!
 run_bounded "$work_directory/mesa_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_mesa_disk.sh "$work_directory" >"$work_directory/mesa_disk.log" 2>&1 &
 mesa_disk_process=$!
 venus_available=0
-SDL_VIDEODRIVER=offscreen run_bounded "$work_directory/venus_probe" 5 qemu-system-x86_64 -machine q35 -nodefaults -S -display sdl,gl=on \
-    -device "$VENUS_DEVICE" >"$work_directory/venus_probe.log" 2>&1 &
+(   # host OpenGL hangs when two QEMUs open it at once, so the probe shares the GPU boots' exclusive lock
+    exec {probe_lock}>"$EXCLUSIVE_LOCK"
+    flock "$probe_lock"
+    SDL_VIDEODRIVER=offscreen run_bounded "$work_directory/venus_probe" 5 qemu-system-x86_64 -machine q35 -nodefaults -S -display sdl,gl=on \
+        -device "$VENUS_DEVICE" >"$work_directory/venus_probe.log" 2>&1
+) &
 venus_probe_process=$!
 
 echo "== 1. Build"
