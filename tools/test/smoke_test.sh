@@ -231,9 +231,16 @@ fault_checks=(
     "[alsa-test] card 1: mixer and playback|ALSA raw-ioctl test reaches card 1"
     "[alsa-test] all checks passed|ALSA raw-ioctl test on both HDA cards"
 )
-# Step 18: QMP system_powerdown once the compositor runs; QEMU q35 raises the ACPI fixed power button, nobody reads it, so the kernel powers off.
+# Step 18: a test SSDT adds a battery, AC, lid and C2; once a script printed them from /sys, QMP system_powerdown raises the
+# ACPI fixed power button, nobody reads it, so the kernel powers off.
 power_checks=(
     "[ACPI] events enabled, power button on /dev/input|ACPI: GPEs finalized, fixed power button is an evdev device"
+    "[ACPI] AC adapter offline|AC adapter: _PSR read"
+    "[ACPI] battery BAT0: 75%, Discharging|battery: _BIX and _BST read"
+    "[ACPI] lid open|lid: _LID reported as SW_LID"
+    "[IDLE] states: C1 (ACPI HLT), C2 (ACPI IOPORT 0x614)|idle driver: _CST from the SSDT, I/O C2 with ARAT"
+    "OCARINA-POWER-SUPPLY BAT0 capacity=75 status=Discharging energy_now=36000000 AC online=0|/sys/class/power_supply in Linux units"
+    "OCARINA-CPUIDLE state1=C2|/sys/devices/system/cpu/cpu0/cpuidle lists the C2 state"
     "[ACPI] power button pressed|ACPI: QMP system_powerdown raises the power button event"
     "[POWER] no program reads the power button: shutting down|power button: kernel fallback when no program reads the key"
     "[ACPI] entering S5 (power off)|power button: SIGTERM, SIGKILL, sync, then ACPI S5"
@@ -512,9 +519,13 @@ boot_until "$work_directory/interrupts.log" "$BOOT_TIMEOUT_SECONDS" "$work_direc
     -netdev user,id=network1 -device rtl8139,netdev=network1 \
     -netdev user,id=network2 -device e1000e,netdev=network2 \
     -audiodev none,id=audio0 -device intel-hda -device hda-duplex,audiodev=audio0 &
-qmp_when_ready "$work_directory/power.log" "$work_directory/power-qmp.socket" "[comp] listening on" '{"execute": "system_powerdown"}' &
-boot_until "$work_directory/power.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/power.expected" -- \
-    -machine q35 -cpu "$PROTECTED_CPU" -m 512M -cdrom ocarina.iso -nic none -qmp unix:"$work_directory/power-qmp.socket",server,nowait &
+if [ "$disks_ready" -eq 1 ]; then
+    qmp_when_ready "$work_directory/power.log" "$work_directory/power-qmp.socket" "OCARINA-CPUIDLE" '{"execute": "system_powerdown"}' &
+    boot_until "$work_directory/power.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/power.expected" -- \
+        -machine q35 -cpu "$PROTECTED_CPU,+arat" -m 512M -cdrom ocarina.iso -nic none -qmp unix:"$work_directory/power-qmp.socket",server,nowait \
+        -acpitable file="$work_directory/acpi_test_table.aml" \
+        -drive file="$work_directory/power.img",if=none,id=powerdisk,format=raw -device ide-hd,drive=powerdisk,bus=ide.0 &
+fi
 if [ "$virtio_sound_available" -eq 1 ]; then
     boot_until "$work_directory/virtio_sound.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/virtio_sound.expected" -- \
         -machine q35 -m 512M -cdrom ocarina.iso -audiodev none,id=audio0 -device virtio-sound-pci,audiodev=audio0 &
@@ -722,8 +733,12 @@ else
 fi
 
 echo "== 18. ACPI power button and power-off (q35: QMP system_powerdown)"
-report_checks "$work_directory/power.log" "${power_checks[@]}"
-expect_no_crash "$work_directory/power.log" "no CPU exception (ACPI events)"
+if [ "$disks_ready" -eq 1 ]; then
+    report_checks "$work_directory/power.log" "${power_checks[@]}"
+    expect_no_crash "$work_directory/power.log" "no CPU exception (ACPI events)"
+else
+    report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
+fi
 
 echo
 report_stuck_processes "$work_directory"

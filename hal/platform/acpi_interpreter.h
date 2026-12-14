@@ -12,8 +12,10 @@ typedef struct acpi_work {
 
 /* Loads the DSDT and SSDTs, starts the embedded controller, selects the IOAPIC model (\_PIC(1)), runs _STA/_INI; after pci_initialize(). */
 void acpi_interpreter_initialize(void);
-/* Buttons and GPEs: needs /dev/input (after devfs_init); enables the GPEs that have AML handlers. */
+/* Buttons, lid, batteries, AC and GPEs: needs /dev/input and /sys (after devfs_init); enables the GPEs that have AML handlers. */
 void acpi_events_initialize(void);
+/* Batteries and AC adapters in /sys/class/power_supply, kept current by Notify and a re-read while discharging. */
+void acpi_power_supply_initialize(void);
 /* Fills line with the IOAPIC input of the device's INTx pin from the _PRT tables; returns 0 when ACPI does not describe it. */
 int  acpi_pci_interrupt_line(const pci_device_t *device, io_apic_line_t *line);
 

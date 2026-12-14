@@ -7,6 +7,7 @@
 #include "platform/serial.h"
 #include "platform/system_timer.h"
 #include "vfs/ramfs.h"
+#include "vfs/sysfs.h"
 #include "mm/heap.h"
 #include <uacpi/acpi.h>
 #include <uacpi/tables.h>
@@ -28,7 +29,7 @@
 #define PREDICTION_MARGIN              2      /* an idle period may run twice the recent average before the timer wins */
 #define NANOSECONDS_PER_MICROSECOND    1000ull
 #define SYSFS_DIRECTORY_PERMISSIONS    0755
-#define ATTRIBUTE_TEXT_LENGTH          24
+#define SYSFS_NUMBER_LINE_SIZE          24
 #define ACPI_STATE_C1                  1
 #define ACPI_STATE_C2                  2
 #define COUNTER_KEY_CPU_SHIFT          16
@@ -174,29 +175,13 @@ void cpu_idle_enter(uint64_t next_event) {
 
 /* ── sysfs: Linux's cpuidle layout ───────────────────────────────────────── */
 
-static uint64_t decimal_text(char *text, uint64_t value) {
-    char digits[ATTRIBUTE_TEXT_LENGTH];
-    uint64_t count = 0, length = 0;
-    do { digits[count++] = (char)('0' + value % 10); value /= 10; } while (value);
-    while (count) text[length++] = digits[--count];
-    text[length++] = '\n';
-    return length;
-}
-
-static int64_t text_read(const char *text, uint64_t text_length, void *buffer, uint64_t offset, uint64_t length) {
-    if (offset >= text_length) return 0;
-    if (length > text_length - offset) length = text_length - offset;
-    for (uint64_t index = 0; index < length; index++) ((char *)buffer)[index] = text[offset + index];
-    return (int64_t)length;
-}
-
 /* private packs CPU, state and attribute into one key. */
 static int64_t counter_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
     uintptr_t key = (uintptr_t)vnode->private;
     const cpu_idle_counters_t *counters = &cpus[key >> COUNTER_KEY_CPU_SHIFT].counters[(key >> COUNTER_KEY_STATE_SHIFT) & COUNTER_KEY_FIELD_MASK];
     uint64_t value = (key & COUNTER_KEY_FIELD_MASK) == ATTRIBUTE_USAGE ? counters->usage : counters->time_nanoseconds / NANOSECONDS_PER_MICROSECOND;
-    char text[ATTRIBUTE_TEXT_LENGTH];
-    return text_read(text, decimal_text(text, value), buffer, offset, length);
+    char text[SYSFS_NUMBER_LINE_SIZE];
+    return sysfs_text_read(text, sysfs_decimal_line(text, (int64_t)value), buffer, offset, length);
 }
 
 static vnode_ops_t counter_operations = { .read = counter_read };
@@ -216,8 +201,8 @@ static void text_attribute_add(vnode_t *directory, const char *name, const char 
 }
 
 static void number_attribute_add(vnode_t *directory, const char *name, uint64_t value) {
-    char text[ATTRIBUTE_TEXT_LENGTH];
-    ramfs_create_file(directory, name, text, (uint32_t)decimal_text(text, value));
+    char text[SYSFS_NUMBER_LINE_SIZE];
+    ramfs_create_file(directory, name, text, sysfs_decimal_line(text, (int64_t)value));
 }
 
 static void state_directory_add(vnode_t *cpuidle, uint32_t cpu, int index) {
@@ -239,8 +224,8 @@ static void cpu_name(char *name, uint32_t cpu) {
     const char prefix[] = "cpu";
     uint32_t length = 0;
     while (prefix[length]) { name[length] = prefix[length]; length++; }
-    char text[ATTRIBUTE_TEXT_LENGTH];
-    uint64_t digits = decimal_text(text, cpu) - 1;
+    char text[SYSFS_NUMBER_LINE_SIZE];
+    uint64_t digits = sysfs_decimal_line(text, cpu) - 1;
     for (uint64_t index = 0; index < digits; index++) name[length++] = text[index];
     name[length] = '\0';
 }
@@ -257,7 +242,7 @@ void cpu_idle_sysfs_initialize(void) {
     }
     for (uint32_t cpu = 0; cpu < cpu_count; cpu++) {
         if (!(per_cpu_online_mask & (1ull << cpu))) continue;
-        char name[ATTRIBUTE_TEXT_LENGTH];
+        char name[SYSFS_NUMBER_LINE_SIZE];
         cpu_name(name, cpu);
         vnode_t *cpuidle = directory_ensure(directory_ensure(cpu_root, name), "cpuidle");
         for (int index = 0; cpuidle && index < state_count; index++) state_directory_add(cpuidle, cpu, index);

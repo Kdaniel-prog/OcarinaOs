@@ -10,5 +10,5 @@ typedef enum {
 
 /* Thread context: syncs filesystems, shuts the disks down, stops the other CPUs, then acts on the machine; never returns. */
 void system_power_down(system_power_action_t action) __attribute__((noreturn));
-/* Nobody reads the power button: SIGTERM, then SIGKILL to every process and power-off, in a kernel thread. */
-void system_power_key_fallback(void);
+/* Linux orderly_poweroff: SIGTERM, then SIGKILL to every process and power-off, in a kernel thread; reason is a static string. */
+void system_power_orderly_off(const char *reason);

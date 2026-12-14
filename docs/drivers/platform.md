@@ -53,13 +53,36 @@ embedded controller, `uacpi_set_interrupt_model(IOAPIC)` (runs `\_PIC(1)`), then
 objects on q35 and 349 on `pc`. Nothing polls, so the interpreter costs no CPU while idle. If it fails, the kernel logs
 `[ACPI] AML interpreter unavailable (...), PCI INTx uses the firmware interrupt lines` and keeps going.
 
-### Buttons (`hal/platform/acpi_events.c`)
+### Buttons and lid (`hal/platform/acpi_events.c`)
 Like Linux `drivers/acpi/button.c`, each button is an evdev device (`BUS_HOST`, product 1 for power, 3 for sleep)
 that reports `KEY_POWER` or `KEY_SLEEP` press and release. A fixed button (the FADT `PWR_BUTTON`/`SLP_BUTTON` flag is
 clear) comes through a uACPI fixed-event handler: the SCI handler only queues the press, the ACPI thread emits it.
 Control-method buttons (`PNP0C0C`, `PNP0C0E`) report through `Notify(0x80)`. QEMU's `system_powerdown` raises the
 fixed power button on `pc` and q35: `[ACPI] power button pressed`. The power button takes `/dev/input/event2`, so USB
 input devices start at `event3`.
+
+The lid (`PNP0C0D`) is a "Lid Switch" evdev device (product 5) with the `EV_SW` switch `SW_LID` (1 = closed). Like
+Linux it evaluates `_LID` at boot and on every `Notify(0x80)` and reports the state, so a missed close and open pair
+still ends right; `EVIOCGSW` returns the current state. What a closed lid does (suspend, PWR-6) is the desktop's choice.
+
+### Batteries and AC adapters (`hal/platform/acpi_power_supply.c`)
+Follows Linux `drivers/acpi/battery.c` and `ac.c`, with the same `/sys/class/power_supply` ABI that UPower reads:
+- **AC adapter** (`ACPI0003`): `_PSR` at boot and on `Notify(0x80)`; `type` = `Mains`, `online`. An AC event also
+  re-reads every battery, because the charge state changes with it.
+- **Battery** (`PNP0C0A`): `_STA` bit 4 says present; `_BIX` (else `_BIF`) gives the units, capacities, voltage,
+  cycle count and strings; `_BST` the state, rate, remaining charge and voltage. `Notify(0x80)` re-reads `_BST`,
+  `0x81` also the information. `_BTP` is set to the design warning level, so the firmware notifies below it. While
+  the battery discharges, a timer re-reads it every 60 s (firmware does not notify every change); on AC no timer runs.
+- **Files**: `type`, `status` (Linux order: discharging, charging, charge limiting, full, else "Not charging"),
+  `present`, `technology` (from the battery type string), `cycle_count`, `voltage_min_design`, `voltage_now`,
+  `energy_full_design`, `energy_full`, `energy_now`, `power_now` (mWh units) or the `charge_*` and `current_now`
+  names (mAh units), `capacity` (percent of the last full charge, rounded), `capacity_level`, `model_name`,
+  `manufacturer`, `serial_number`. Values are in micro units; an unknown value reads as `ENODEV`, like Linux. The
+  device directory is `/sys/devices/LNXSYSTM:00/LNXSYBUS:00/PNP0C0A:<n>/power_supply/<name>`, the name is the ACPI
+  object name without trailing `_` (`BAT0`, `AC`), linked from `/sys/class/power_supply/`.
+- **Critical battery**: when a discharging battery reaches its design low level or `_BST` flags it critical, the
+  kernel runs the orderly power-off (`[POWER] battery critically low: shutting down`); Linux leaves this to UPower.
+- Not done yet: change events for userspace (uevents, COMPAT-2), charge thresholds, `_BMC`/`_BMD` calibration.
 
 ### Embedded controller (`hal/platform/acpi_embedded_controller.c`)
 The controller comes from the ECDT (boot-time description, ACPI 6.5 section 5.2.16) or else the first `PNP0C09` device
@@ -249,4 +272,7 @@ keyboard and mouse IRQs through the IOAPIC (keys and mouse moves sent from the Q
 and a wait-queue wake-up from the keyboard IRQ.
 Step 6 ends with busybox `poweroff -f`: `[POWER] powering off`, `[ACPI] entering S5`, then the host checks that the
 FAT32 image has its clean flag and passes `fsck.fat -n`. Step 18 boots q35 with a QMP socket and sends
-`system_powerdown` once the compositor listens: nobody reads the power button, so the kernel fallback powers off.
+`system_powerdown` once its script ran: nobody reads the power button, so the kernel fallback powers off. Its test
+SSDT (`tools/test/acpi_test_table.asl`, compiled with `iasl`, loaded with `-acpitable`) adds a discharging battery
+at 75 %, an offline AC adapter, an open lid and a `_CST` with an I/O C2; the boot checks the kernel lines and the
+script prints `/sys/class/power_supply` and `cpuidle` values.

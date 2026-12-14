@@ -9,7 +9,7 @@ Status matrix: [../hardware.md](../hardware.md).
   INP-1 replaces this with one real evdev node per device.
 - **Every other HID device (`/dev/input/event2` to `event31`)**: gamepads, joysticks, wheels, tablets, pens. Each
   device gets its own node from `evdev.c`, with the capabilities that its report descriptor declares. The ACPI power
-  and sleep buttons (`KEY_POWER`, `KEY_SLEEP`) register first, so on QEMU the power button is `event2`
+  and sleep buttons (`KEY_POWER`, `KEY_SLEEP`) and the lid switch (`EV_SW` `SW_LID`) register first, so on QEMU the power button is `event2`
   ([platform.md](platform.md#buttons-halplatformacpi_eventsc)).
 
 ## evdev nodes (`hal/input/evdev.c`)
@@ -29,7 +29,7 @@ evdev_unregister(device);                            /* hot-unplug */
 - `read` never blocks (`-EAGAIN` when empty). Readers poll first, as libevdev and the compositor do. Poll reports
   `POLLIN`. `EV_SYN` asks the kernel services thread to wake pollers.
 - Ioctls: `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME`, `EVIOCGPHYS` and `EVIOCGUNIQ` (`-ENOENT`), `EVIOCGPROP`,
-  `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW`, `EVIOCGBIT` for every type, `EVIOCGABS` with real absinfo
+  `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW` (switch state, `EV_SW`), `EVIOCGBIT` for every type, `EVIOCGABS` with real absinfo
   (value, minimum, maximum, fuzz, flat), and `EVIOCGRAB` and `EVIOCSCLOCKID` (accepted, no effect).
 - Unplug unlinks the node and marks the device gone. Open descriptors then get `-ENODEV` from read and
   `POLLERR | POLLHUP` from poll. The memory is freed when the last descriptor closes.

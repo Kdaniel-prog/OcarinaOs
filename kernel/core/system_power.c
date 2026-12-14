@@ -30,7 +30,8 @@ static const char *const action_messages[] = {
 };
 
 static uint32_t shutdown_started;
-static uint32_t power_key_fallback_started;
+static uint32_t orderly_power_off_started;
+static const char *orderly_power_off_reason;
 
 __attribute__((noreturn)) static void halt_forever(void) {
     for (;;) __asm__ volatile("cli; hlt");
@@ -89,8 +90,10 @@ void system_power_down(system_power_action_t action) {
     halt_forever();
 }
 
-static void power_key_shutdown_thread(void) {
-    serial_puts("[POWER] no program reads the power button: shutting down\n");
+static void orderly_power_off_thread(void) {
+    serial_puts("[POWER] ");
+    serial_puts(orderly_power_off_reason);
+    serial_puts(": shutting down\n");
     signal_send_all_processes(SIGTERM);
     sched_sleep_until(tick_count + TERMINATE_GRACE_TICKS);
     signal_send_all_processes(SIGKILL);
@@ -98,6 +101,8 @@ static void power_key_shutdown_thread(void) {
     system_power_down(SYSTEM_POWER_OFF);
 }
 
-void system_power_key_fallback(void) {
-    if (!__atomic_exchange_n(&power_key_fallback_started, 1, __ATOMIC_ACQ_REL)) kernel_thread_start(power_key_shutdown_thread);
+void system_power_orderly_off(const char *reason) {
+    if (__atomic_exchange_n(&orderly_power_off_started, 1, __ATOMIC_ACQ_REL)) return;
+    orderly_power_off_reason = reason;
+    kernel_thread_start(orderly_power_off_thread);
 }

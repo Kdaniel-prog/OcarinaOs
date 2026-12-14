@@ -96,6 +96,10 @@ Files are read-only text written once when a device registers; links are ramfs s
 - `sysfs_child_device_add`: a child device on another bus (`virtio0` on `virtio`).
 - `sysfs_character_device_add`: `<device>/<class>/<name>` with `dev` (`major:minor`) and `uevent` (`MAJOR`, `MINOR`,
   `DEVNAME`), linked from `/sys/class/<class>/<name>` and `/sys/dev/char/<major>:<minor>`.
+- `sysfs_class_directory_add`: `/sys/devices/<path>/<class>/<name>` with its `subsystem` link and the
+  `/sys/class/<class>/<name>` link, for class devices without a device node (`power_supply`). Attributes whose value
+  changes use a read op with `sysfs_decimal_line` and `sysfs_text_read`, like the `cpuidle` counters in
+  `/sys/devices/system/cpu` ([drivers/platform.md](drivers/platform.md#batteries-and-ac-adapters-halplatformacpi_power_supplyc)).
 
 Only the virtio-gpu registers today. Other devices, `/sys/block`, CPU topology and uevent broadcasts are COMPAT-2.
 

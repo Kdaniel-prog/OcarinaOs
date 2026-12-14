@@ -234,3 +234,40 @@ int sysfs_character_device_add(const sysfs_device_t *device, const char *class_n
            link_add(directory_ensure(directory_ensure(sys_root, "class"), class_name), name, node_path) &&
            link_add(directory_ensure(directory_ensure(sys_root, "dev"), "char"), device_number, node_path);
 }
+
+vnode_t *sysfs_class_directory_add(const char *device_path, const char *class_name, const char *name) {
+    vnode_t *directory = directory_ensure(sys_root, "devices");
+    char component[SYSFS_PATH_MAX];
+    for (const char *cursor = device_path; *cursor && directory;) {
+        uint32_t length = 0;
+        while (*cursor && *cursor != '/' && length + 1 < SYSFS_PATH_MAX) component[length++] = *cursor++;
+        component[length] = '\0';
+        if (*cursor == '/') cursor++;
+        if (length) directory = directory_ensure(directory, component);
+    }
+    vnode_t *node = ramfs_mkdir(directory_ensure(directory, class_name), name);
+    if (!node) return NULL;
+    char device_directory[SYSFS_PATH_MAX], class_path[SYSFS_PATH_MAX], node_path[SYSFS_PATH_MAX];
+    path_join(device_directory, "/sys/devices", device_path);
+    path_join(class_path, device_directory, class_name);
+    path_join(node_path, class_path, name);
+    path_join(class_path, "/sys/class", class_name);
+    if (!link_add(node, "subsystem", class_path) ||
+        !link_add(directory_ensure(directory_ensure(sys_root, "class"), class_name), name, node_path)) return NULL;
+    return node;
+}
+
+uint32_t sysfs_decimal_line(char *text, int64_t value) {
+    text_t line = { text, 0, SYSFS_NUMBER_LINE_SIZE };
+    if (value < 0) text_append(&line, "-");
+    text_append_decimal(&line, value < 0 ? (uint64_t)0 - (uint64_t)value : (uint64_t)value);
+    text_append(&line, "\n");
+    return line.length;
+}
+
+int64_t sysfs_text_read(const char *text, uint64_t text_length, void *buffer, uint64_t offset, uint64_t length) {
+    if (offset >= text_length) return 0;
+    if (length > text_length - offset) length = text_length - offset;
+    for (uint64_t index = 0; index < length; index++) ((char *)buffer)[index] = text[offset + index];
+    return (int64_t)length;
+}

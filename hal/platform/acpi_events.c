@@ -1,4 +1,4 @@
-/* hal/platform/acpi_events.c — ACPI fixed events, GPEs and the power and sleep buttons as evdev keys (see docs/drivers/platform.md). */
+/* hal/platform/acpi_events.c — ACPI fixed events, GPEs, the power and sleep buttons and the lid as evdev devices (see docs/drivers/platform.md). */
 #include "acpi_interpreter.h"
 #include "serial.h"
 #include "input/evdev.h"
@@ -12,9 +12,11 @@
 
 #define KEY_POWER                    116
 #define KEY_SLEEP                    142
+#define SW_LID                       0x00     /* value 1 = closed */
 #define BUS_HOST                     0x19
 #define ACPI_BUTTON_TYPE_POWER       0x01     /* Linux drivers/acpi/button.c: the input product id */
 #define ACPI_BUTTON_TYPE_SLEEP       0x03
+#define ACPI_BUTTON_TYPE_LID         0x05
 #define ACPI_BUTTON_NOTIFY_STATUS    0x80     /* ACPI 6.5 section 4.8.2.2.1: the button was pressed */
 
 typedef struct {
@@ -47,7 +49,7 @@ static void button_press(acpi_button_t *button) {
     evdev_emit(button->input, EV_SYN, SYN_REPORT, 0);
     evdev_emit(button->input, EV_KEY, button->key, 0);
     evdev_emit(button->input, EV_SYN, SYN_REPORT, 0);
-    if (button == &power_button && !evdev_has_readers(button->input)) system_power_key_fallback();
+    if (button == &power_button && !evdev_has_readers(button->input)) system_power_orderly_off("no program reads the power button");
 }
 
 static void button_press_work(void *context) {
@@ -84,6 +86,35 @@ static uacpi_iteration_decision method_button_found(void *user, uacpi_namespace_
     return UACPI_ITERATION_DECISION_CONTINUE;
 }
 
+static evdev_device_t *lid_input;
+
+/* Linux button.c reports _LID on every notify, so a missed close/open pair still ends in the right state. */
+static void lid_report(uacpi_namespace_node *node) {
+    uacpi_u64 open;
+    if (uacpi_eval_simple_integer(node, "_LID", &open) != UACPI_STATUS_OK) return;
+    serial_puts(open ? "[ACPI] lid open\n" : "[ACPI] lid closed\n");
+    evdev_emit(lid_input, EV_SW, SW_LID, !open);
+    evdev_emit(lid_input, EV_SYN, SYN_REPORT, 0);
+}
+
+static uacpi_status lid_notify(uacpi_handle context, uacpi_namespace_node *node, uacpi_u64 value) {
+    (void)context;
+    if (value == ACPI_BUTTON_NOTIFY_STATUS) lid_report(node);
+    return UACPI_STATUS_OK;
+}
+
+static uacpi_iteration_decision lid_found(void *user, uacpi_namespace_node *node, uacpi_u32 depth) {
+    (void)user; (void)depth;
+    evdev_device_t *input = evdev_create("Lid Switch", BUS_HOST, 0, ACPI_BUTTON_TYPE_LID);
+    if (!input) return UACPI_ITERATION_DECISION_BREAK;
+    evdev_set_capability(input, EV_SW, SW_LID);
+    if (evdev_register(input) < 0) return UACPI_ITERATION_DECISION_BREAK;
+    lid_input = input;
+    uacpi_install_notify_handler(node, lid_notify, NULL);
+    lid_report(node);
+    return UACPI_ITERATION_DECISION_BREAK;   // one lid, as on every laptop
+}
+
 /* FADT flags PWR_BUTTON and SLP_BUTTON mean "control-method button" (ACPI 6.5 table 5.10); clear means a fixed button. */
 static void buttons_initialize(void) {
     struct acpi_fadt *fadt;
@@ -92,11 +123,13 @@ static void buttons_initialize(void) {
     if (!(flags & ACPI_SLP_BUTTON)) fixed_button_install(&sleep_button, UACPI_FIXED_EVENT_SLEEP_BUTTON);
     uacpi_find_devices("PNP0C0C", method_button_found, &power_button);
     uacpi_find_devices("PNP0C0E", method_button_found, &sleep_button);
+    uacpi_find_devices("PNP0C0D", lid_found, NULL);
 }
 
 void acpi_events_initialize(void) {
     if (!acpi_interpreter_ready()) return;
     buttons_initialize();
+    acpi_power_supply_initialize();
     // GPEs with an _Lxx/_Exx method start now; nothing is polled, so idle costs nothing.
     if (uacpi_finalize_gpe_initialization() != UACPI_STATUS_OK) serial_puts("[ACPI] GPE initialization failed\n");
     serial_puts(power_button.input ? "[ACPI] events enabled, power button on /dev/input\n" : "[ACPI] events enabled, no power button\n");

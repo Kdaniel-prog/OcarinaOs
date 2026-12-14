@@ -23,3 +23,11 @@ int sysfs_child_device_add(const sysfs_device_t *parent, const char *name, const
 /* <device>/<class>/<name> with dev and uevent, plus the /sys/dev/char/<major>:<minor> and /sys/class/<class>/<name> links. */
 int sysfs_character_device_add(const sysfs_device_t *device, const char *class_name, const char *name,
                                const char *device_node_name, uint32_t major, uint32_t minor);
+
+/* /sys/devices/<device_path>/<class>/<name> with its subsystem link and the /sys/class/<class>/<name> link; NULL on failure. */
+vnode_t *sysfs_class_directory_add(const char *device_path, const char *class_name, const char *name);
+
+/* Helpers for attributes whose read op formats a live value. */
+uint32_t sysfs_decimal_line(char *text, int64_t value);   // "value\n", text holds SYSFS_NUMBER_LINE_SIZE bytes
+int64_t  sysfs_text_read(const char *text, uint64_t text_length, void *buffer, uint64_t offset, uint64_t length);
+#define SYSFS_NUMBER_LINE_SIZE 24

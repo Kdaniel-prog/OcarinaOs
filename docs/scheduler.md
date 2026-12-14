@@ -164,7 +164,7 @@ menu governor's correction for device interrupts that end idle early). The deepe
 
 **Statistics** in Linux's layout: `/sys/devices/system/cpu/cpuN/cpuidle/stateK/{name,desc,latency,residency,usage,time}`
 (time in microseconds, usage and time read live) and `/sys/devices/system/cpu/cpuidle/{current_driver,current_governor_ro}`
-(`acpi_idle`, `menu`). QEMU has no `_CST` and TCG no MWAIT, so it shows `C1 (ACPI HLT)`. Not done
+(`acpi_idle`, `menu`). QEMU has no `_CST` and TCG no MWAIT, so it shows `C1 (ACPI HLT)`; the step-18 test SSDT adds an I/O C2. Not done
 yet: Intel per-model tables (`intel_idle`, for firmware without `_CST`), `_LPI`, HPET broadcast, package C-state
 residency counters.
 
