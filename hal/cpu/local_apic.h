@@ -21,3 +21,7 @@ uint32_t local_apic_timer_elapsed_counts(void);
 void     local_apic_timer_set_one_shot(uint8_t vector, int tsc_deadline_mode);
 void     local_apic_timer_arm_counts(uint32_t counts);
 void     local_apic_timer_arm_tsc_deadline(uint64_t tsc_value);
+
+/* The calling CPU's LVT thermal sensor entry (Intel SDM vol. 3 section 11.5.1): firmware's setting, then the throttle interrupt. */
+uint32_t local_apic_thermal_entry(void);
+void     local_apic_set_thermal_entry(uint32_t entry);

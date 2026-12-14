@@ -65,6 +65,11 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/platform/acpi.c \
             hal/platform/acpi_interpreter.c \
             hal/platform/acpi_pci_routing.c \
+            hal/platform/acpi_processor.c \
+            hal/platform/cpu_frequency.c \
+            hal/platform/cpu_frequency_drivers.c \
+            hal/platform/thermal.c \
+            hal/cpu/thermal_throttle.c \
             hal/platform/io_apic.c \
             hal/platform/system_timer.c \
             hal/platform/hpet.c \
@@ -108,6 +113,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/sched/process.c \
             kernel/sched/balanced_tree.c \
             kernel/sched/timer.c \
+            kernel/sched/utilization.c \
             kernel/sched/kernel_lock.c \
             kernel/linux/elf_loader.c \
             kernel/linux/fd.c \

@@ -97,7 +97,11 @@ Files are read-only text written once when a device registers; links are ramfs s
 - `sysfs_character_device_add`: `<device>/<class>/<name>` with `dev` (`major:minor`) and `uevent` (`MAJOR`, `MINOR`,
   `DEVNAME`), linked from `/sys/class/<class>/<name>` and `/sys/dev/char/<major>:<minor>`.
 
-Only the virtio-gpu registers today. Other devices, `/sys/block`, CPU topology and uevent broadcasts are COMPAT-2.
+- `sysfs_attribute_add`: a file generated on every read by a `show` callback, writable when it has a `store`
+  callback (shells' `O_TRUNC` is ignored). `sysfs_directory` creates a `/sys` path with its parents. cpufreq and the
+  thermal zones use them ([drivers/platform.md](drivers/platform.md#cpu-frequency-and-thermal)).
+
+Only the virtio-gpu registers devices today. Other devices, `/sys/block`, CPU topology and uevent broadcasts are COMPAT-2.
 
 ## Block devices and partitions
 `disk_mount_all()` (`disk_mount.c`) runs once after the storage drivers start. It first creates `/dev/<name>` block

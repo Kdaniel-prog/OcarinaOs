@@ -1,6 +1,7 @@
 /* kernel/vfs/sysfs.c — /sys as a ramfs tree with Linux paths and attribute formats. See docs/filesystems.md (sysfs). */
 #include "sysfs.h"
 #include "ramfs.h"
+#include "mm/heap.h"
 #include <stddef.h>
 
 #define SYSFS_ATTRIBUTE_SIZE        256
@@ -233,4 +234,98 @@ int sysfs_character_device_add(const sysfs_device_t *device, const char *class_n
            link_add(node, "device", device->path) && link_add(node, "subsystem", class_path) &&
            link_add(directory_ensure(directory_ensure(sys_root, "class"), class_name), name, node_path) &&
            link_add(directory_ensure(directory_ensure(sys_root, "dev"), "char"), device_number, node_path);
+}
+
+/* ── Generated attributes (cpufreq, thermal) ───────────────────────────── */
+
+#define SYSFS_WRITABLE_PERMISSIONS 0644
+#define SYSFS_ROOT_PREFIX_LENGTH   5   /* "/sys/" */
+#define ERROR_INVALID_ARGUMENT     (-22)
+
+typedef struct {
+    const sysfs_attribute_operations_t *operations;
+    void                               *object;
+} generated_attribute_t;
+
+static int64_t generated_attribute_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
+    const generated_attribute_t *attribute = vnode->private;
+    char text[SYSFS_ATTRIBUTE_SIZE];
+    uint64_t total = attribute->operations->show(attribute->object, text, sizeof(text));
+    if (offset >= total) return 0;
+    if (length > total - offset) length = total - offset;
+    for (uint64_t index = 0; index < length; index++) ((char *)buffer)[index] = text[offset + index];
+    return (int64_t)length;
+}
+
+static int64_t generated_attribute_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
+    const generated_attribute_t *attribute = vnode->private;
+    if (offset || length >= SYSFS_ATTRIBUTE_SIZE) return ERROR_INVALID_ARGUMENT;
+    char text[SYSFS_ATTRIBUTE_SIZE];
+    for (uint64_t index = 0; index < length; index++) text[index] = ((const char *)buffer)[index];
+    text[length] = '\0';
+    return attribute->operations->store(attribute->object, text, length);
+}
+
+/* Shells open with O_TRUNC; an attribute ignores it, as on Linux. */
+static int generated_attribute_truncate(vnode_t *vnode, uint64_t size) { (void)vnode; (void)size; return 0; }
+
+static vnode_ops_t generated_attribute_vnode_operations = {
+    .read = generated_attribute_read, .write = generated_attribute_write, .truncate = generated_attribute_truncate,
+};
+
+vnode_t *sysfs_directory(const char *path) {
+    vnode_t *directory = sys_root;
+    const char *component = path + SYSFS_ROOT_PREFIX_LENGTH;
+    while (*component && directory) {
+        char name[VFS_NAME_MAX + 1];
+        uint32_t length = 0;
+        while (component[length] && component[length] != '/' && length < VFS_NAME_MAX) { name[length] = component[length]; length++; }
+        name[length] = '\0';
+        directory = directory_ensure(directory, name);
+        component += length;
+        if (*component == '/') component++;
+    }
+    return directory;
+}
+
+int sysfs_attribute_add(vnode_t *directory, const char *name, const sysfs_attribute_operations_t *operations, void *object) {
+    generated_attribute_t *attribute = directory ? kmalloc(sizeof(generated_attribute_t)) : NULL;
+    if (!attribute) return 0;
+    *attribute = (generated_attribute_t){ operations, object };
+    vnode_t *file = ramfs_create_node(directory, name, VFS_TYPE_REG, &generated_attribute_vnode_operations, attribute);
+    if (!file) { kfree(attribute); return 0; }
+    file->permissions = operations->store ? SYSFS_WRITABLE_PERMISSIONS : SYSFS_FILE_PERMISSIONS;
+    return 1;
+}
+
+int sysfs_link_add(vnode_t *directory, const char *name, const char *target) { return link_add(directory, name, target); }
+
+uint64_t sysfs_show_decimal(char *buffer, uint64_t capacity, uint64_t value) {
+    text_t text = { buffer, 0, (uint32_t)capacity };
+    text_append_decimal(&text, value);
+    text_append(&text, "\n");
+    return text.length;
+}
+
+uint64_t sysfs_show_text(char *buffer, uint64_t capacity, const char *string) {
+    text_t text = { buffer, 0, (uint32_t)capacity };
+    text_append(&text, string);
+    text_append(&text, "\n");
+    return text.length;
+}
+
+int sysfs_parse_decimal(const char *text, uint64_t *value) {
+    uint64_t result = 0;
+    const char *digit = text;
+    for (; *digit >= '0' && *digit <= '9'; digit++) result = result * DECIMAL_BASE + (uint64_t)(*digit - '0');
+    if (digit == text || (*digit && !(*digit == '\n' && !digit[1]))) return 0;
+    *value = result;
+    return 1;
+}
+
+void sysfs_numbered_path(char *path, const char *prefix, uint32_t number, const char *suffix) {
+    text_t text = { path, 0, SYSFS_PATH_MAX };
+    text_append(&text, prefix);
+    text_append_decimal(&text, number);
+    text_append(&text, suffix);
 }

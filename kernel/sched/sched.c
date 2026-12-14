@@ -2,6 +2,7 @@
 #include "sched.h"
 #include "kernel_lock.h"
 #include "timer.h"
+#include "utilization.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
 #include "cpu/per_cpu.h"
@@ -43,6 +44,7 @@ typedef struct {
     uint64_t        next_tick;           // housekeeping tick while busy
     uint64_t        slice_end;           // monotonic time at which current's slice runs out
     volatile uint32_t in_idle_loop;      // this CPU has reached sched_idle
+    utilization_t   utilization;         // busy share of this CPU, input of the frequency governor
 } run_queue_t;
 
 static run_queue_t run_queues[SMP_MAXIMUM_CPUS];
@@ -53,6 +55,7 @@ static thread_t *finished_threads;                    // dead threads that have 
 static void (*thread_finished_hook)(void);
 static int  (*user_return_pending)(thread_t *thread);
 static void (*user_return_work)(trap_frame_t *frame);
+static void (*utilization_hook)(uint32_t cpu, uint32_t utilization, uint64_t now);
 
 extern void thread_entry_trampoline(void);
 
@@ -238,6 +241,19 @@ static void request_reschedule(uint32_t cpu_index) {
     local_apic_send_ipi(cpu->local_apic_id, IDT_VECTOR_RESCHEDULE);
 }
 
+void sched_request_reschedule(uint32_t cpu) { request_reschedule(cpu); }
+
+/* Scheduler event on queue's CPU (queue lock held): account the last span and tell the frequency governor. */
+static void utilization_event(run_queue_t *queue, uint32_t cpu, uint64_t now, int busy) {
+    utilization_update(&queue->utilization, now, busy);
+    void (*hook)(uint32_t, uint32_t, uint64_t) = __atomic_load_n(&utilization_hook, __ATOMIC_ACQUIRE);
+    if (hook) hook(cpu, queue->utilization.average, now);
+}
+
+void sched_set_utilization_hook(void (*hook)(uint32_t cpu, uint32_t utilization, uint64_t now)) {
+    __atomic_store_n(&utilization_hook, hook, __ATOMIC_RELEASE);
+}
+
 /* Wake-up preemption: an eligible thread with an earlier virtual deadline takes the CPU (low latency for interactive threads). */
 static void check_preempt(const run_queue_t *queue, const thread_t *woken, uint32_t cpu) {
     const thread_t *current = queue->current;
@@ -403,6 +419,7 @@ static void schedule(void) {
     cpu->reschedule_requested = 0;
     uint64_t now = system_timer_nanoseconds();
     system_timer_update_ticks(now);
+    utilization_event(queue, cpu->index, now, previous != queue->idle_thread);
     if (previous != queue->idle_thread) put_previous(queue, previous, cpu->index, now);
     thread_t *next = pick_eligible(queue);
     if (next) ready_remove(queue, next);
@@ -580,6 +597,7 @@ uint64_t sched_timer_tick(uint64_t now) {
     int busy = queue->current != queue->idle_thread;
     if (busy && (account_current(queue, now) || now >= queue->slice_end) && waiting)
         cpu->reschedule_requested = 1;
+    if (busy) utilization_event(queue, cpu->index, now, 1);
     uint64_t deadline = scheduler_deadline(queue, now);
     spinlock_release(&queue->lock);
     // An idle CPU runs its own woken threads; only a busy one asks an idle CPU to steal.

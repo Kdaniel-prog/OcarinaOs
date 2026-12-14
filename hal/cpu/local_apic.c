@@ -16,6 +16,7 @@
 #define LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW  0x300
 #define LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_HIGH 0x310
 #define LOCAL_APIC_REGISTER_LVT_TIMER  0x320
+#define LOCAL_APIC_REGISTER_LVT_THERMAL 0x330
 #define LOCAL_APIC_REGISTER_LVT_LINT0  0x350
 #define LOCAL_APIC_REGISTER_LVT_LINT1  0x360
 #define LOCAL_APIC_REGISTER_LVT_ERROR  0x370
@@ -119,3 +120,7 @@ void local_apic_timer_arm_counts(uint32_t counts) {
 void local_apic_timer_arm_tsc_deadline(uint64_t tsc_value) {
     msr_write(MSR_TSC_DEADLINE, tsc_value);
 }
+
+uint32_t local_apic_thermal_entry(void) { return local_apic_read(LOCAL_APIC_REGISTER_LVT_THERMAL); }
+
+void local_apic_set_thermal_entry(uint32_t entry) { local_apic_write(LOCAL_APIC_REGISTER_LVT_THERMAL, entry); }

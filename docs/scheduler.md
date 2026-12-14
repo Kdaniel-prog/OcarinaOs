@@ -60,6 +60,17 @@ subtrees with no eligible thread.
 | idle steal | O(CPUs) to find the busiest queue, O(n) worst case to find a thread allowed on the thief |
 | PID/TID lookup | O(1) average (256-bucket hashes in `process.c`) |
 
+### Utilization and the frequency governor (`kernel/sched/utilization.c`)
+Each run queue tracks how busy its CPU is, like Linux PELT: time is cut into 1024 µs periods, each period weighs
+`y = 0.5^(1/32)` of the next one, so the average (0..1024) halves after 32 ms of idle and reaches 1024 under constant load.
+`utilization_update` closes the unfinished period and all whole periods since the last event in O(1): whole half-lives
+are shifts, the rest is a 32-entry table of `y^n`. The scheduler updates it at every `schedule()` (accounting the span
+before the switch as busy or idle) and at the busy CPU's 10 ms housekeeping tick, then calls the hook installed with
+`sched_set_utilization_hook` (Linux `cpufreq_update_util`) on that CPU, with the run queue locked and interrupts off.
+The cpufreq governor ([drivers/platform.md](drivers/platform.md#cpu-frequency-and-thermal)) is that hook, so frequency
+changes happen only on scheduler events: an idle CPU has no tick and makes no decision. `sched_request_reschedule(cpu)`
+lets other code ask a CPU for one scheduler event (cpufreq uses it for per-CPU setup and new limits).
+
 ### CPU choice and load balancing
 - A woken thread goes back to its previous CPU if that CPU is idle, otherwise to any idle CPU it may use, otherwise to
   the allowed CPU with the fewest runnable threads. A remote CPU gets a reschedule IPI (vector 0xF1).
@@ -186,6 +197,8 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
   and the merge (docs/linux-abi.md) is part of the Linux ABI track.
 - `timerfd`, `poll`, `epoll_wait`, `futex` timeouts still round to 10 ms ticks; only sleeps use the timer queues.
 - No periodic balancing between busy CPUs, no NUMA or SMT awareness, no `SCHED_FIFO`/`SCHED_RR`, no cgroups.
+- Utilization is not frequency-invariant (no APERF/MPERF scaling) and is per CPU, not per task: a thread that migrates
+  does not carry its history, so the new CPU ramps up over a few tens of milliseconds.
 - Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
   buffers have their own sleeping locks (`kernel/lib/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a

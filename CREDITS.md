@@ -25,6 +25,7 @@ the row when they leave. The *About* page in Settings will show this list (phase
 | [BusyBox](https://busybox.net), [dosfstools](https://github.com/dosfstools/dosfstools), [mtools](https://www.gnu.org/software/mtools/) | Test disks in `make test` (Ubuntu packages) | their authors | GPL-2.0 / GPL-3.0 / GPL-3.0 |
 | [Mesa](https://mesa3d.org), [libglvnd](https://gitlab.freedesktop.org/glvnd/libglvnd), [Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader), [LLVM](https://llvm.org), [glslang](https://github.com/KhronosGroup/glslang), [dash](http://gondor.apana.org.au/~herbert/dash/), with their Ubuntu runtime dependencies | Step-13 Mesa test disk in `make test` (Ubuntu packages) | their authors | MIT / MIT-style / Apache-2.0 / Apache-2.0 with LLVM exception / BSD-3-Clause and others / BSD-3-Clause |
 | [cppcheck](https://cppcheck.sourceforge.io), [Sparse](https://sparse.docs.kernel.org), [Clang and libFuzzer](https://llvm.org) | `make analyze` and `make fuzz-*` (Ubuntu packages) | Daniel Marjamaki and contributors; Linus Torvalds, Josh Triplett and contributors; LLVM contributors | GPL-3.0-or-later / MIT / Apache-2.0 with LLVM exception |
+| [ACPICA](https://www.acpica.org) `iasl` (Ubuntu `acpica-tools`) | Compiling the `make test` ACPI test tables | Intel Corporation and ACPICA contributors | BSD-3-Clause / GPL-2.0 (dual) |
 | [QEMU](https://www.qemu.org), [OVMF](https://github.com/tianocore/edk2) | Running the smoke tests | QEMU and TianoCore contributors | GPL-2.0 / BSD-2-Clause-Patent |
 
 ## Design documents (`docs/design/`, not shipped)

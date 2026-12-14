@@ -7,6 +7,7 @@
 #define KERNEL_SERVICE_SOUND      (1u << 2)   /* a sound card interrupt: update PCM pointers, then wake pollers */
 #define KERNEL_SERVICE_REAP       (1u << 3)   /* free threads that exited and have left every CPU */
 #define KERNEL_SERVICE_ACPI       (1u << 4)   /* AML work deferred by the ACPI interpreter (GPE and Notify handlers) */
+#define KERNEL_SERVICE_THERMAL    (1u << 5)   /* a thermal zone's _TZP or passive sampling period ran out */
 
 /* Starts entry as a kernel thread in its own kernel-personality process. */
 void kernel_thread_start(void (*entry)(void));
