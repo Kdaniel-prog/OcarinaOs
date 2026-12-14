@@ -4,7 +4,7 @@
 #include "io_uring.h"
 #include "io_uring_uapi.h"
 #include "../../kernel/sched/timer.h"
-#include "../../kernel/sched/balanced_tree.h"
+#include "../../kernel/lib/balanced_tree.h"
 #include "../../kernel/sched/sched.h"
 
 #define REQUEST_ARMED         INT64_MIN            /* an operation's issue or retry: waiting, no completion yet */
@@ -145,6 +145,7 @@ typedef struct io_uring_operation {
     uint8_t   needs_file, uses_ioprio, buffer_select;
     uint32_t  poll_events;                    /* what an operation that would block waits for */
     int     (*prepare)(io_uring_request_t *request);
+    int64_t (*attempt)(io_uring_request_t *request);   /* one try of an operation that may wait (see io_uring_operations.c) */
     int64_t (*issue)(io_uring_request_t *request);
     int64_t (*retry)(io_uring_request_t *request);
 } io_uring_operation_t;

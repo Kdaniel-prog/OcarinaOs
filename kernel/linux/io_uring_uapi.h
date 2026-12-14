@@ -1,5 +1,5 @@
 #pragma once
-/* io_uring UAPI (include/uapi/linux/io_uring.h, Linux 6.8): the subset kernel/linux/io_uring*.c implements. */
+/* io_uring UAPI (include/uapi/linux/io_uring.h, Linux 6.18): the subset kernel/linux/io_uring*.c implements. */
 #include <stdint.h>
 
 /* Submission queue entry: 64 bytes, unions reduced to the members the supported operations read. */
@@ -180,6 +180,7 @@ struct io_uring_file_index_range {
 #define IORING_ASYNC_CANCEL_USERDATA  (1U << 4)
 #define IORING_ASYNC_CANCEL_OP        (1U << 5)
 #define IORING_RECVSEND_POLL_FIRST    (1U << 0)
+#define IORING_RECV_MULTISHOT         (1U << 1)
 #define IORING_ACCEPT_MULTISHOT       (1U << 0)
 
 /* cqe->flags */

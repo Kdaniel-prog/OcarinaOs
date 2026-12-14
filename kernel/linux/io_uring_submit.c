@@ -203,6 +203,7 @@ void io_uring_request_complete(io_uring_request_t *request, int64_t result) {
     if (result == -ERESTARTSYS) result = -EINTR;   /* a CQE cannot restart its operation */
     io_uring_ring_t *ring = request->ring;
     io_uring_request_t *guard = request->link_timeout;
+    if (request->link_target) request->link_target->link_timeout = NULL;
     if (guard) {
         request->link_timeout = NULL;
         guard->link_target    = NULL;
@@ -238,7 +239,7 @@ static int request_file_assign(io_uring_request_t *request) {
     int32_t fd = request->entry.fd;
     open_file_t *file = (request->entry.flags & IOSQE_FIXED_FILE) ? io_uring_fixed_file(request->ring, (uint32_t)fd)
                                                                   : fd_get(fd_table_current(), fd);
-    if (!file) return -EBADF;
+    if (!file || (io_uring_is_ring_file(file) && file->private_data == request->ring)) return -EBADF;   /* a ring waiting on itself never ends */
     open_file_retain(file);
     request->file = file;
     return 0;
@@ -252,7 +253,12 @@ static void request_issue(io_uring_request_t *request) {
     if (operation->needs_file && request_file_assign(request) < 0) { io_uring_request_complete(request, -EBADF); return; }
     int64_t result = operation->issue(request);
     if (result != REQUEST_ARMED) { io_uring_request_complete(request, result); return; }
-    if (request->link_timeout) io_uring_operations[IORING_OP_LINK_TIMEOUT].issue(request->link_timeout);
+    io_uring_request_set_cancelable(request);
+    io_uring_request_t *guard = request->link_timeout;
+    if (!guard) return;
+    guard->issued = 1;
+    result = io_uring_operations[IORING_OP_LINK_TIMEOUT].issue(guard);
+    if (result != REQUEST_ARMED) io_uring_request_complete(guard, result);
 }
 
 static void defer_append(io_uring_ring_t *ring, io_uring_request_t *request) {
@@ -350,6 +356,7 @@ int64_t io_uring_submit(io_uring_ring_t *ring, uint32_t count) {
     if (available > ring->submission_entry_count) available = ring->submission_entry_count;
     if (count > available) count = available;
     uint32_t submitted = 0, mask = ring->submission_entry_count - 1;
+    int exhausted = 0;
     chain_t chain = { 0 };
     ring->submitting = 1;
     while (submitted < count) {
@@ -357,7 +364,7 @@ int64_t io_uring_submit(io_uring_ring_t *ring, uint32_t count) {
         uint32_t index = ring->submission_array ? __atomic_load_n(&ring->submission_array[slot], __ATOMIC_RELAXED) : slot;
         if (index >= ring->submission_entry_count) { ring->submission_head++; ring->shared->submission_dropped++; break; }
         io_uring_request_t *request = request_allocate(ring, task, &ring->submission_entries[index]);
-        if (!request) break;
+        if (!request) { exhausted = 1; break; }
         ring->submission_head++;
         submitted++;
         if (request_submit(ring, &chain, request) && !(ring->setup_flags & IORING_SETUP_SUBMIT_ALL)) break;
@@ -365,7 +372,7 @@ int64_t io_uring_submit(io_uring_ring_t *ring, uint32_t count) {
     if (chain.head) chain_queue(ring, chain.head);
     ring->submitting = 0;
     __atomic_store_n(&ring->shared->submission_head, ring->submission_head, __ATOMIC_RELEASE);
-    return submitted || !count ? submitted : -EAGAIN;
+    return submitted || !exhausted ? (int64_t)submitted : -EAGAIN;
 }
 
 /* ── Async cancel (Linux io_async_cancel, io_cancel_req_match) ───────── */
