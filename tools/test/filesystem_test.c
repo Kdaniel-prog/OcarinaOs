@@ -327,9 +327,9 @@ static void test_fat_rename(void) {
 
 /* ── Corrupted volumes (FS-1): rejected or read-only, never a hang ───── */
 
-/* mkdir reaches the filesystem without a lookup of the new name, which a corrupted directory would fail with EIO first. */
+/* Like Linux's may_create, mkdir looks the new name up first, which a corrupted directory fails with EIO. */
 static int refuses_writes(const char *path) {
-    return mkdir(path, 0755) < 0 && errno == EROFS;
+    return mkdir(path, 0755) < 0 && (errno == EROFS || errno == EIO);
 }
 
 /* Reads until the end; returns 1 when the last read failed with EIO. */

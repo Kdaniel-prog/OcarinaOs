@@ -137,6 +137,7 @@ $(LINUX_REGULATORY_DATABASE):
 linux-compatibility-iso: iso $(LINUX_UPSTREAM_COMBINED) $(LINUX_REGULATORY_DATABASE)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT)/iso
 	cp -r iso $(LINUX_UPSTREAM_OUTPUT)/iso
+	$(call iso_add_test_service,$(LINUX_UPSTREAM_OUTPUT)/iso)
 	mkdir -p $(LINUX_UPSTREAM_OUTPUT)/iso/lib/firmware
 	cp $(LINUX_REGULATORY_DATABASE) $(LINUX_UPSTREAM_OUTPUT)/iso/lib/firmware/
 	printf '    module_path: boot():/lib/firmware/regulatory.db\n    module_cmdline: firmware:regulatory.db\n' \
