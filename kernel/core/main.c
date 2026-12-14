@@ -10,6 +10,8 @@
 #include "platform/limine_requests.h"
 #include "platform/acpi.h"
 #include "platform/acpi_interpreter.h"
+#include "cpu/cpu_idle.h"
+#include "cpu/cpu_frequency.h"
 #include "cpu/idt.h"
 #include "cpu/exception_table.h"
 #include "cpu/local_apic.h"
@@ -271,6 +273,10 @@ void __attribute__((no_stack_protector)) kmain(void) {
     virtio_bus_initialize();
     acpi_interpreter_initialize();   /* before any driver: INTx routing needs the _PRT tables */
     acpi_bus_initialize();
+    cpu_idle_initialize();           /* C-states come from _CST */
+    cpu_frequency_initialize();
+    cpu_idle_sysfs_initialize();
+    cpu_frequency_sysfs_initialize();
     virtio_gpu_init();   /* no-op if no virtio-gpu device */
     boot_splash_step(10, "Detecting graphics adapter...");
 
@@ -293,6 +299,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     boot_splash_step(46, "Mounting virtual filesystem...");
 
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
+    acpi_events_initialize();   /* the buttons are evdev nodes */
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);
     linux_process_files_initialize(proc_dir);
     cgroup_initialize();   /* after /sys and /proc: mounts /sys/fs/cgroup, adds /proc/self/cgroup */

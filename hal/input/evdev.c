@@ -21,6 +21,7 @@
 #define EVDEV_RING_EVENTS      64
 #define EVDEV_AXIS_MAXIMUM     16
 #define EVDEV_KEY_BYTES        96      /* KEY_MAX 0x2FF */
+#define EVDEV_SWITCH_COUNT     32      /* SW_MAX 0x10 fits */
 #define EVDEV_VERSION          0x010001
 #define SYN_DROPPED            3
 #define NANOSECONDS_PER_SECOND      1000000000ull
@@ -77,12 +78,15 @@ struct evdev_device {
     vnode_t      *vnode;
     int           number;
     int           gone;
+    uint32_t      open_files;
     linux_wait_queue_t queue;   /* readers poll it; interrupt handlers defer the wake-up */
     char          name[EVDEV_NAME_LENGTH];
     input_id_t    id;
     uint32_t      event_types;
     uint8_t       keys[EVDEV_KEY_BYTES];
     uint8_t       key_state[EVDEV_KEY_BYTES];
+    uint32_t      switches;
+    uint32_t      switch_state;
     uint16_t      relative_axes;
     uint64_t      absolute_axes;
     evdev_axis_t  axes[EVDEV_AXIS_MAXIMUM];
@@ -122,6 +126,7 @@ evdev_device_t *evdev_create(const char *name, uint16_t bus_type, uint16_t vendo
 void evdev_set_capability(evdev_device_t *device, uint16_t type, uint16_t code) {
     device->event_types |= 1u << type;
     if (type == EV_KEY && code < EVDEV_KEY_BYTES * 8) bit_set(device->keys, code);
+    if (type == EV_SW && code < EVDEV_SWITCH_COUNT) device->switches |= 1u << code;
     if (type == EV_REL && code < 16) device->relative_axes |= (uint16_t)(1u << code);
     if (type == EV_ABS && code < 64) device->absolute_axes |= 1ull << code;
 }
@@ -165,6 +170,10 @@ void evdev_emit(evdev_device_t *device, uint16_t type, uint16_t code, int32_t va
         if (value) bit_set(device->key_state, code);
         else device->key_state[code / 8] &= (uint8_t)~(1u << (code % 8));
     }
+    if (type == EV_SW && code < EVDEV_SWITCH_COUNT) {
+        if (value) device->switch_state |= 1u << code;
+        else device->switch_state &= ~(1u << code);
+    }
     if (type == EV_ABS) {
         evdev_axis_t *axis = axis_find(device, code);
         if (axis) axis->info.value = value;
@@ -182,8 +191,18 @@ static void evdev_free(evdev_device_t *device) {
 
 static int evdev_open(vnode_t *vnode, struct open_file *file) {
     (void)file;
-    return ((evdev_device_t *)vnode->private)->gone ? -ENODEV : 0;
+    evdev_device_t *device = vnode->private;
+    if (device->gone) return -ENODEV;
+    __atomic_add_fetch(&device->open_files, 1, __ATOMIC_RELAXED);
+    return 0;
 }
+
+static void evdev_close(vnode_t *vnode, struct open_file *file) {
+    (void)file;
+    __atomic_sub_fetch(&((evdev_device_t *)vnode->private)->open_files, 1, __ATOMIC_RELAXED);
+}
+
+int evdev_has_readers(const evdev_device_t *device) { return __atomic_load_n(&device->open_files, __ATOMIC_RELAXED) != 0; }
 
 /* After unplug the node is unlinked; open files and dentries keep the device until the last reference. */
 static void evdev_release(vnode_t *vnode) {
@@ -228,6 +247,7 @@ static int64_t evdev_bits(evdev_device_t *device, uint8_t type, uint64_t argumen
     case EV_KEY: return reply(argument, capacity, device->keys, sizeof(device->keys));
     case EV_REL: bits = device->relative_axes; return reply(argument, capacity, &bits, sizeof(uint16_t));
     case EV_ABS: return reply(argument, capacity, &device->absolute_axes, sizeof(uint64_t));
+    case EV_SW:  return reply(argument, capacity, &device->switches, sizeof(device->switches));
     default:     return reply(argument, capacity, none, sizeof(none));
     }
 }
@@ -261,8 +281,8 @@ static int64_t evdev_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) 
     case EVDEV_GET_UNIQUE:       return -ENOENT;
     case EVDEV_GET_PROPERTIES:
     case EVDEV_GET_LED_STATE:
-    case EVDEV_GET_SOUND_STATE:
-    case EVDEV_GET_SWITCH_STATE: return reply(argument, size, empty, sizeof(empty));
+    case EVDEV_GET_SOUND_STATE:  return reply(argument, size, empty, sizeof(empty));
+    case EVDEV_GET_SWITCH_STATE: return reply(argument, size, &device->switch_state, sizeof(device->switch_state));
     case EVDEV_GET_KEY_STATE:    return reply(argument, size, device->key_state, sizeof(device->key_state));
     case EVDEV_GRAB:
     case EVDEV_SET_CLOCK:        return 0;
@@ -271,7 +291,7 @@ static int64_t evdev_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) 
 }
 
 static vnode_ops_t evdev_operations = {
-    .open = evdev_open, .release = evdev_release, .read = evdev_read, .poll = evdev_poll, .ioctl = evdev_ioctl,
+    .open = evdev_open, .close = evdev_close, .release = evdev_release, .read = evdev_read, .poll = evdev_poll, .ioctl = evdev_ioctl,
 };
 
 static void node_name(char name[12], int number) {

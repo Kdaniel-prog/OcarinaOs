@@ -10,14 +10,16 @@
 
 #define ACPI_STACK_DEPTH     64
 #define ACPI_HID_LENGTH      16
+#define NODE_BUCKETS         64      /* namespace nodes to devices */
 #define HID_BUCKETS          64      /* distinct _HID values: one instance counter each */
 #define FNV_OFFSET_BASIS     0xCBF29CE484222325ull
 #define FNV_PRIME            0x100000001B3ull
 
-typedef struct {
+typedef struct acpi_device {
     device_t              device;
     uacpi_namespace_node *node;
     char                  hid[ACPI_HID_LENGTH];
+    struct acpi_device   *node_next;   /* chain in node_buckets */
 } acpi_device_t;
 
 typedef struct hid_counter {
@@ -32,6 +34,7 @@ typedef struct {
 } acpi_walk_t;
 
 static hid_counter_t *hid_buckets[HID_BUCKETS];
+static acpi_device_t *node_buckets[NODE_BUCKETS];
 static device_t       system_root;   /* LNXSYSTM:00, the namespace root */
 
 static const acpi_device_t *acpi_device_of(const device_t *device) { return (const acpi_device_t *)device; }
@@ -124,10 +127,19 @@ static device_t *acpi_device_add(uacpi_namespace_node *node, device_t *parent) {
         device->device.parent = parent;
         device->device.bus = &acpi_bus_type;
         device->device.attributes = acpi_attributes;
+        acpi_device_t **bucket = &node_buckets[((uintptr_t)node >> 4) % NODE_BUCKETS];
+        device->node_next = *bucket;
+        *bucket = device;
         device_add(&device->device);
     }
     uacpi_free_id_string(hid);
     return device ? &device->device : NULL;
+}
+
+device_t *acpi_bus_device(uacpi_namespace_node *node) {
+    for (acpi_device_t *device = node_buckets[((uintptr_t)node >> 4) % NODE_BUCKETS]; device; device = device->node_next)
+        if (device->node == node) return &device->device;
+    return NULL;
 }
 
 static uacpi_iteration_decision descend(void *user, uacpi_namespace_node *node, uacpi_u32 depth) {

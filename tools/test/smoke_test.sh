@@ -61,6 +61,8 @@ hardware_checks=(
     "[ACPI] MADT: 4 CPUs|ACPI: MADT lists 4 CPUs"
     "[APIC] IOAPIC routing active|IOAPIC replaces the 8259 PIC"
     "[TIMER] tickless: no periodic tick on idle CPUs|one-shot LAPIC timer, no periodic tick when idle"
+    "[IDLE] states: C1 (ACPI HLT)|idle driver: ACPI C-states, HLT when there is no _CST"
+    "[CPUFREQ] no HWP/CPPC|CPU frequency: without HWP or CPPC the firmware keeps the clock"
     "[PCI] ECAM configuration access|PCIe ECAM configuration access (MCFG)"
     "[SMP] 4 CPUs online|SMP: all 4 CPUs started"
     "[xHCI] controller ready|xHCI host controller"
@@ -173,6 +175,9 @@ abi_checks=(
     "OCARINA-ABI-CREDENTIALS-OK|credentials: setuid(1000) cannot regain root or signal root, saved IDs, KEEPCAPS, capget/capset, no_new_privs, bounding set, set-user-ID exec and AT_SECURE"
     "OCARINA-ABI-PERMISSIONS-OK|permissions: file modes on ramfs and ext4, sticky /tmp, chmod/chown rules, access with real IDs, device node groups, read-only mappings, SO_PEERCRED and SCM_CREDENTIALS"
     "reboot: Power down|init: SIGTERM stops every process, syncs and powers off"
+    "[POWER] powering off|init: SIGTERM runs the orderly power-off"
+    "[DHCP] eth0 (e1000): released 10.0.2.15|power-off: DHCPRELEASE hands the lease back (RFC 2131 4.4.6)"
+    "[ACPI] entering S5 (power off)|power-off: _PTS(5) and S5 through uACPI"
 )
 pressure_checks=(
     "OCARINA-RECLAIM-RESIDENT-OK|reclaim: reading a file twice the RAM through mmap keeps a program's 32 MiB resident (256 MiB guest)"
@@ -217,7 +222,7 @@ interrupt_checks=(
     "[alsa-test] timer:|ALSA timer: system timer tick read after poll"
     "[alsa-test] all checks passed|ALSA raw-ioctl test (HDA)"
     "[USB-storage] sdb removed|USB hot-unplug: block device unregistered"
-    "[evdev] /dev/input/event2 removed|USB hot-unplug: evdev node removed"
+    "[evdev] /dev/input/event3 removed|USB hot-unplug: evdev node removed (event2 is the ACPI power button)"
     "[uevent-test] received remove@/devices/pci0000:00/|USB hot-unplug: remove uevent over NETLINK_KOBJECT_UEVENT"
 )
 virtio_sound_checks=(
@@ -314,6 +319,21 @@ crash_checks=(
 )
 crash_bios_checks=("OCARINA-PSTORE-READ-OK dmesg-ramoops-|BIOS: the panic log survives the warm reboot in ramoops, read from /sys/fs/pstore" "${crash_checks[@]}")
 crash_uefi_checks=("OCARINA-PSTORE-READ-OK dmesg-efi_pstore-|UEFI: the panic log survives the reboot in EFI variables, read from /sys/fs/pstore" "${crash_checks[@]}")
+
+# Step 20: a test SSDT adds a battery, AC, lid and C2; once a script printed them from /sys, QMP system_powerdown raises the
+# ACPI fixed power button, nobody reads it, so the kernel powers off.
+power_checks=(
+    "[ACPI] events enabled, power button on /dev/input|ACPI: GPEs finalized, fixed power button is an evdev device"
+    "[ACPI] AC adapter offline|AC adapter: _PSR read"
+    "[ACPI] battery BAT0: 75%, Discharging|battery: _BIX and _BST read"
+    "[ACPI] lid open|lid: _LID reported as SW_LID"
+    "[IDLE] states: C1 (ACPI HLT), C2 (ACPI IOPORT 0x614)|idle driver: _CST from the SSDT, I/O C2 with ARAT"
+    "OCARINA-POWER-SUPPLY BAT0 capacity=75 status=Discharging energy_now=36000000 AC online=0|/sys/class/power_supply in Linux units"
+    "OCARINA-CPUIDLE state1=C2|/sys/devices/system/cpu/cpu0/cpuidle lists the C2 state"
+    "[ACPI] power button pressed|ACPI: QMP system_powerdown raises the power button event"
+    "[POWER] no program reads the power button: shutting down|power button: kernel fallback when no program reads the key"
+    "[ACPI] entering S5 (power off)|power button: SIGTERM, SIGKILL, sync, then ACPI S5"
+)
 VENUS_DEVICE="virtio-vga-gl,blob=true,hostmem=1G,venus=true"
 
 write_expected_lines() {  # write_expected_lines <file> <checks...>
@@ -400,6 +420,18 @@ check_filesystem_images() {  # check_filesystem_images <directory>
     unset LD_LIBRARY_PATH
 }
 
+# FAT32 FAT[1] bit 27 is the clean-shutdown flag (fatgen103); the driver sets it when it syncs, so poweroff must leave it set.
+fat32_clean() {           # fat32_clean <image>
+    python3 - "$1" <<'PYTHON'
+import struct, sys
+with open(sys.argv[1], "rb") as image:
+    boot = image.read(512)
+    sector_size, reserved = struct.unpack_from("<HxH", boot, 11)
+    image.seek(sector_size * reserved + 4)
+    sys.exit(0 if struct.unpack("<I", image.read(4))[0] & 0x08000000 else 1)
+PYTHON
+}
+
 # The step-6 disks (glibc test program, busybox, ext4 + FAT32 images) build while the kernel compiles.
 run_bounded "$work_directory/disks" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_linux_disks.sh "$work_directory" >"$work_directory/disks.log" 2>&1 &
 disks_process=$!
@@ -478,6 +510,7 @@ write_expected_lines "$work_directory/linux.expected" "${linux_compatibility_che
 write_expected_lines "$work_directory/wifi.expected" "${wifi_checks[@]}"
 write_expected_lines "$work_directory/interrupts.expected" "${interrupt_checks[@]}"
 write_expected_lines "$work_directory/virtio_sound.expected" "${virtio_sound_checks[@]}"
+write_expected_lines "$work_directory/power.expected" "${power_checks[@]}"
 virtio_sound_available=0
 if qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-sound-pci"'; then virtio_sound_available=1; fi
 disks_ready=0
@@ -610,6 +643,13 @@ boot_until "$work_directory/interrupts.log" "$BOOT_TIMEOUT_SECONDS" "$work_direc
     -netdev user,id=network1 -device rtl8139,netdev=network1 \
     -netdev user,id=network2 -device e1000e,netdev=network2 \
     -audiodev none,id=audio0 -device intel-hda -device hda-duplex,audiodev=audio0 &
+if [ "$disks_ready" -eq 1 ]; then
+    qmp_when_ready "$work_directory/power.log" "$work_directory/power-qmp.socket" "OCARINA-CPUIDLE" '{"execute": "system_powerdown"}' &
+    boot_until "$work_directory/power.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/power.expected" -- \
+        -machine q35 -cpu "$PROTECTED_CPU,+arat" -m 512M -cdrom ocarina-test.iso -nic none -qmp unix:"$work_directory/power-qmp.socket",server,nowait \
+        -acpitable file="$work_directory/acpi_test_table.aml" \
+        -drive file="$work_directory/power.img",if=none,id=powerdisk,format=raw -device ide-hd,drive=powerdisk,bus=ide.0 &
+fi
 if [ "$virtio_sound_available" -eq 1 ]; then
     boot_until "$work_directory/virtio_sound.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/virtio_sound.expected" -- \
         -machine q35 -m 512M -cdrom ocarina.iso -audiodev none,id=audio0 -device virtio-sound-pci,audiodev=audio0 &
@@ -694,6 +734,12 @@ if [ "$disks_ready" -eq 1 ]; then
     report_checks "$work_directory/abi.log" "${abi_checks[@]}"
     grep -a -E 'OCARINA-(ABI|NET)-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
     expect_no_crash "$work_directory/abi.log" "no CPU exception (Linux ABI)"
+    if fat32_clean "$work_directory/fat32.img"; then report PASS "FAT32 clean flag set after poweroff -f"; else report FAIL "FAT32 clean flag set after poweroff -f"; fi
+    if "$(find "$work_directory/tools" -name fsck.fat -type f | head -1)" -n "$work_directory/fat32.img" >/dev/null 2>&1; then
+        report PASS "host fsck.fat: FAT32 volume clean after poweroff -f"
+    else
+        report FAIL "host fsck.fat: FAT32 volume clean after poweroff -f"
+    fi
 else
     report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
     tail -5 "$work_directory/disks.log"
@@ -838,6 +884,14 @@ if [ "$disks_ready" -eq 1 ]; then
     expect_panic_screen "$work_directory/panic.ppm" "panic report drawn on the framebuffer"
 else
     report FAIL "panic test disk (see tools/test/make_linux_disks.sh)"
+fi
+
+echo "== 20. ACPI power button and power-off (q35: QMP system_powerdown)"
+if [ "$disks_ready" -eq 1 ]; then
+    report_checks "$work_directory/power.log" "${power_checks[@]}"
+    expect_no_crash "$work_directory/power.log" "no CPU exception (ACPI events)"
+else
+    report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
 fi
 
 echo

@@ -8,10 +8,10 @@ tools_root="$directory/tools"
 disk_root="$directory/ext4-root"
 mkdir -p "$package_cache" "$tools_root" "$disk_root/bin"
 
-# iw, hostapd, wpa_supplicant and their libraries are unmodified Ubuntu packages; glibc comes from the ISO. Fetched here, never committed.
+# iw, hostapd, wpa_supplicant, iasl (acpica-tools) and their libraries are unmodified Ubuntu packages; glibc comes from the ISO. Fetched here, never committed.
 for package in busybox-static dosfstools mtools iw libnl-3-200 libnl-genl-3-200 libnl-route-3-200 \
                hostapd wpasupplicant libssl3t64 libpcsclite1 libdbus-1-3 libsystemd0 libcap2 libgcrypt20 liblz4-1 \
-               liblzma5 libzstd1 libgpg-error0; do
+               liblzma5 libzstd1 libgpg-error0 acpica-tools; do
     if ! ls "$package_cache/${package}_"*.deb >/dev/null 2>&1; then
         (cd "$package_cache" && apt-get download "$package" >/dev/null)
     fi
@@ -127,3 +127,20 @@ associate wpa3
 EOF
 chmod +x "$wifi_root/ocarina-autostart"
 /usr/sbin/mkfs.ext4 -q -F -d "$wifi_root" "$directory/wifi.img" 64M >/dev/null
+
+# Step 20: the test SSDT gives q35 a battery, an AC adapter, a lid and a C2 state; the script reads them from /sys.
+"$(find "$tools_root" -name iasl -type f | head -1)" -p "$directory/acpi_test_table" tools/test/acpi_test_table.asl >/dev/null
+power_root="$directory/power-root"
+mkdir -p "$power_root/bin"
+cp "$disk_root/bin/busybox" "$power_root/bin/busybox"
+for applet in sh cat echo sleep; do ln -s busybox "$power_root/bin/$applet"; done
+cat >"$power_root/ocarina-autostart" <<'EOF'
+#!/mnt/sda/bin/sh
+export PATH=/mnt/sda/bin
+supply=/sys/class/power_supply
+echo "OCARINA-POWER-SUPPLY BAT0 capacity=$(cat $supply/BAT0/capacity) status=$(cat $supply/BAT0/status) energy_now=$(cat $supply/BAT0/energy_now) AC online=$(cat $supply/AC/online)"
+echo "OCARINA-CPUIDLE state1=$(cat /sys/devices/system/cpu/cpu0/cpuidle/state1/name)"
+exec sleep 600
+EOF
+chmod +x "$power_root/ocarina-autostart"
+/usr/sbin/mkfs.ext4 -q -F -d "$power_root" "$directory/power.img" 8M >/dev/null

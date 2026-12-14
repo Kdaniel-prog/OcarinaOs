@@ -1,13 +1,23 @@
 /* hal/platform/acpi_pci_routing.c — PCI INTx pin to IOAPIC input through the ACPI _PRT tables and interrupt link devices (see docs/drivers/platform.md). */
 #include "acpi_interpreter.h"
+#include <uacpi/acpi.h>
 #include <uacpi/namespace.h>
 #include <uacpi/resources.h>
+#include <uacpi/tables.h>
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
+#include "serial.h"
 #include <stddef.h>
 
 #define PCI_INTX_PIN_COUNT      4
 #define ACPI_ADDRESS_SLOT_SHIFT 16
+#define ACPI_ISA_IRQ_COUNT      16
+#define LINK_IRQ_LIMIT          256      /* link devices name ISA IRQs or low GSIs; higher ones are never chosen */
+/* Linux drivers/acpi/pci_link.c penalties: the link takes the possible IRQ with the lowest one. */
+#define PIRQ_PENALTY_PCI_USING  (16u * 16 * 16)
+#define PIRQ_PENALTY_ISA_TYPICAL (16u * 16 * 16 * 16 * 16)
+#define PIRQ_PENALTY_ISA_USED   (16u * 16 * 16 * 16 * 16 * 16)
+#define PIRQ_PENALTY_ISA_ALWAYS (16u * 16 * 16 * 16 * 16 * 16 * 16)
 
 static const uacpi_char *const pci_root_bridge_identifiers[] = { "PNP0A03", "PNP0A08", UACPI_NULL };
 
@@ -15,6 +25,15 @@ typedef struct {
     uint64_t              wanted;     /* _BBN of a host bridge, or _ADR of a device */
     uacpi_namespace_node *found;
 } acpi_node_search_t;
+
+static const uint32_t isa_irq_penalty[ACPI_ISA_IRQ_COUNT] = {
+    PIRQ_PENALTY_ISA_ALWAYS, PIRQ_PENALTY_ISA_ALWAYS, PIRQ_PENALTY_ISA_ALWAYS,     // timer, keyboard, cascade
+    PIRQ_PENALTY_ISA_TYPICAL, PIRQ_PENALTY_ISA_TYPICAL, PIRQ_PENALTY_ISA_TYPICAL,  // serial, serial, sound
+    PIRQ_PENALTY_ISA_TYPICAL, PIRQ_PENALTY_ISA_TYPICAL, PIRQ_PENALTY_ISA_TYPICAL,  // floppy, parallel, RTC
+    0, 0, 0,                                                                       // the usual PCI IRQs
+    PIRQ_PENALTY_ISA_USED, PIRQ_PENALTY_ISA_USED, PIRQ_PENALTY_ISA_USED, PIRQ_PENALTY_ISA_USED,   // mouse, FPU, IDE
+};
+static uint8_t link_irq_users[LINK_IRQ_LIMIT];
 
 typedef struct {
     uint32_t        descriptor_index;  /* the _PRT source index: which interrupt descriptor of the link device */
@@ -82,6 +101,52 @@ static uacpi_iteration_decision link_resource_match(void *user, uacpi_resource *
     return UACPI_ITERATION_DECISION_BREAK;
 }
 
+/* The SCI shares its line with PCI, so Linux counts it as one more user. */
+static uint32_t link_irq_penalty(uint32_t irq) {
+    struct acpi_fadt *fadt;
+    uint32_t sci_users = uacpi_table_fadt(&fadt) == UACPI_STATUS_OK && fadt->sci_int == irq;
+    return (irq < ACPI_ISA_IRQ_COUNT ? isa_irq_penalty[irq] : 0) + (link_irq_users[irq] + sci_users) * PIRQ_PENALTY_PCI_USING;
+}
+
+static uacpi_iteration_decision possible_resource_match(void *user, uacpi_resource *resource) {
+    uacpi_resource **found = user;
+    if (resource->type != UACPI_RESOURCE_TYPE_IRQ && resource->type != UACPI_RESOURCE_TYPE_EXTENDED_IRQ) return UACPI_ITERATION_DECISION_CONTINUE;
+    *found = resource;
+    return UACPI_ITERATION_DECISION_BREAK;
+}
+
+/* Lowest penalty wins, ties go to the later entry, as in Linux acpi_pci_link_allocate. */
+static int link_irq_choose(uacpi_resource *resource) {
+    int is_irq = resource->type == UACPI_RESOURCE_TYPE_IRQ;
+    uint32_t count = is_irq ? resource->irq.num_irqs : resource->extended_irq.num_irqs;
+    int chosen = -1;
+    for (uint32_t index = count; index-- > 0;) {
+        uint32_t irq = is_irq ? resource->irq.irqs[index] : resource->extended_irq.irqs[index];
+        if (irq < LINK_IRQ_LIMIT && (chosen < 0 || link_irq_penalty(irq) < link_irq_penalty((uint32_t)chosen))) chosen = (int)irq;
+    }
+    if (chosen < 0) return -1;
+    if (is_irq) { resource->irq.num_irqs = 1; resource->irq.irqs[0] = (uint8_t)chosen; }
+    else { resource->extended_irq.num_irqs = 1; resource->extended_irq.irqs[0] = (uint32_t)chosen; resource->extended_irq.source.length = 0; }
+    return chosen;
+}
+
+/* A link the firmware left disabled gets one IRQ from _PRS through _SRS (Linux acpi_pci_link_set). */
+static void link_enable(uacpi_namespace_node *link) {
+    uacpi_resources *possible;
+    if (uacpi_get_possible_resources(link, &possible) != UACPI_STATUS_OK) return;
+    uacpi_resource *descriptor = NULL;
+    uacpi_for_each_resource(possible, possible_resource_match, &descriptor);
+    int irq = descriptor ? link_irq_choose(descriptor) : -1;
+    uacpi_resources setting = { descriptor ? descriptor->length : 0, descriptor };
+    if (irq >= 0 && uacpi_set_resources(link, &setting) == UACPI_STATUS_OK) {
+        link_irq_users[irq]++;
+        serial_puts("[ACPI] interrupt link enabled through _SRS on IRQ ");
+        serial_put_decimal((uint64_t)irq);
+        serial_puts("\n");
+    }
+    uacpi_free_resources(possible);
+}
+
 /* A _PRT entry names either a GSI wired straight to the IOAPIC or an interrupt link device with the current setting in _CRS. */
 static int routing_entry_line(const uacpi_pci_routing_table_entry *entry, io_apic_line_t *line) {
     if (!entry->source) {
@@ -89,6 +154,10 @@ static int routing_entry_line(const uacpi_pci_routing_table_entry *entry, io_api
         return 1;
     }
     link_search_t search = { entry->index, line, 0 };
+    uacpi_for_each_device_resource(entry->source, "_CRS", link_resource_match, &search);
+    if (search.found) return 1;
+    link_enable(entry->source);
+    search = (link_search_t){ entry->index, line, 0 };
     uacpi_for_each_device_resource(entry->source, "_CRS", link_resource_match, &search);
     return search.found;
 }

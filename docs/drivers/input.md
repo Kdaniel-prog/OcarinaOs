@@ -8,7 +8,9 @@ Status matrix: [../hardware.md](../hardware.md).
   `keyboard_process_scancode()` and `mouse_process_motion()`, and devfs serves both nodes ([../filesystems.md](../filesystems.md)).
   INP-1 replaces this with one real evdev node per device.
 - **Every other HID device (`/dev/input/event2` to `event31`)**: gamepads, joysticks, wheels, tablets, pens. Each
-  device gets its own node from `evdev.c`, with the capabilities that its report descriptor declares.
+  device gets its own node from `evdev.c`, with the capabilities that its report descriptor declares. The ACPI power
+  and sleep buttons (`KEY_POWER`, `KEY_SLEEP`) and the lid switch (`EV_SW` `SW_LID`) register first, so on QEMU the power button is `event2`
+  ([platform.md](platform.md#buttons-halplatformacpi_eventsc)).
 
 ## evdev nodes (`hal/input/evdev.c`)
 A driver builds a device and then registers it:
@@ -27,12 +29,12 @@ evdev_unregister(device);                            /* hot-unplug */
 - `read` never blocks (`-EAGAIN` when empty). Readers poll first, as libevdev and the compositor do. Poll reports
   `POLLIN`. `EV_SYN` asks the kernel services thread to wake pollers.
 - Ioctls: `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME`, `EVIOCGPHYS` and `EVIOCGUNIQ` (`-ENOENT`), `EVIOCGPROP`,
-  `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW`, `EVIOCGBIT` for every type, `EVIOCGABS` with real absinfo
+  `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW` (switch state, `EV_SW`), `EVIOCGBIT` for every type, `EVIOCGABS` with real absinfo
   (value, minimum, maximum, fuzz, flat), and `EVIOCGRAB` and `EVIOCSCLOCKID` (accepted, no effect).
 - Unplug unlinks the node and marks the device gone. Open descriptors then get `-ENODEV` from read and
   `POLLERR | POLLHUP` from poll. The memory is freed when the last descriptor closes.
 - Registration logs the axes and the key count, for example
-  `[evdev] /dev/input/event2: USB HID 0627:0001 abs 0=0..32767, 1=0..32767, 3 keys`.
+  `[evdev] /dev/input/event3: USB HID 0627:0001 abs 0=0..32767, 1=0..32767, 3 keys`.
 - The node is `13:64+N`. sysfs follows Linux: `<USB interface>/input/inputN` (class `input`: `name`, `phys`, `uniq`,
   `properties`, `id/{bustype,vendor,product,version}`, `capabilities/{ev,key,rel,abs}` as `input_print_bitmap`
   prints them, uevent `PRODUCT`, `NAME`, `PROP`, `EV`, `KEY`, `REL`, `ABS`) with the child `eventN` (`dev`,

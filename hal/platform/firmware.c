@@ -1,8 +1,6 @@
 #include "firmware.h"
 #include "serial.h"
-#include "display/fb.h"
 #include "limine_requests.h"
-#include "acpi.h"
 #include "cpu/spinlock.h"
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/linux/linux_uapi.h"
@@ -84,7 +82,7 @@ static CHAR16 os_indications_name[] = {
     'O','s','I','n','d','i','c','a','t','i','o','n','s', 0
 };
 
-#define EFI_RESET_WARM      1
+#define EFI_RESET_COLD      0
 #define EFI_RESET_SHUTDOWN  2
 
 #define EFI_OS_INDICATIONS_BOOT_TO_FW_UI         0x0000000000000004ULL
@@ -207,41 +205,20 @@ int firmware_variable_next_name(uint16_t *name, uint64_t name_capacity, firmware
     return status_to_error(status);
 }
 
-void firmware_enter_setup(void) {
+int firmware_request_setup(void) {
     EFI_RUNTIME_SERVICES *runtime_services = get_runtime_services();
-
-    if (runtime_services && runtime_services->SetVariable && runtime_services->ResetSystem) {
-        /* Ask firmware to boot to setup UI on next reset */
-        uint64_t flags = EFI_OS_INDICATIONS_BOOT_TO_FW_UI;
-        runtime_services->SetVariable(
-            os_indications_name,
-            &efi_global_var_guid,
-            FIRMWARE_VARIABLE_NON_VOLATILE |
-            FIRMWARE_VARIABLE_BOOTSERVICE_ACCESS |
-            FIRMWARE_VARIABLE_RUNTIME_ACCESS,
-            sizeof(flags),
-            &flags
-        );
-        serial_puts("[FW] OsIndications set — rebooting to firmware setup...\n");
-        runtime_services->ResetSystem(EFI_RESET_WARM, 0, 0, (void*)0);
-    }
-
-    serial_puts("[FW] No EFI runtime, rebooting through ACPI.\n");
-    fb_set_color(FB_COL_YELLOW, FB_COL_BG);
-    fb_puts(" Rebooting (no UEFI runtime available)...\n");
-    fb_set_color(FB_COL_FG, FB_COL_BG);
-    acpi_reset();
+    if (!runtime_services || !runtime_services->SetVariable) return 0;
+    uint64_t flags = EFI_OS_INDICATIONS_BOOT_TO_FW_UI;
+    EFI_STATUS status = runtime_services->SetVariable(os_indications_name, &efi_global_var_guid,
+        FIRMWARE_VARIABLE_NON_VOLATILE | FIRMWARE_VARIABLE_BOOTSERVICE_ACCESS | FIRMWARE_VARIABLE_RUNTIME_ACCESS, sizeof(flags), &flags);
+    if (status != EFI_SUCCESS) return 0;
+    serial_puts("[FW] OsIndications set: the firmware opens its setup screen on the next boot\n");
+    return 1;
 }
 
-void firmware_shutdown(void) {
+void firmware_reset(int power_off) {
     EFI_RUNTIME_SERVICES *runtime_services = get_runtime_services();
-
-    if (runtime_services && runtime_services->ResetSystem) {
-        serial_puts("[FW] EFI shutdown.\n");
-        runtime_services->ResetSystem(EFI_RESET_SHUTDOWN, 0, 0, (void*)0);
-    }
-
-    acpi_power_off();
-    serial_puts("[FW] power-off failed, halting.\n");
-    for (;;) __asm__ volatile ("cli; hlt");
+    if (!runtime_services || !runtime_services->ResetSystem) return;
+    serial_puts(power_off ? "[FW] EFI ResetSystem: shutdown\n" : "[FW] EFI ResetSystem: cold reset\n");
+    runtime_services->ResetSystem(power_off ? EFI_RESET_SHUTDOWN : EFI_RESET_COLD, 0, 0, (void*)0);
 }

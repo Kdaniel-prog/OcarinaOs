@@ -8,6 +8,7 @@
 #include "platform/limine_requests.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
+#include "cpu/poll.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include <stddef.h>

@@ -33,6 +33,11 @@
 #define NVME_CONFIGURATION_COMPLETION_SIZE   (4u << 20)    /* 2^4 = 16-byte completion entries */
 #define NVME_STATUS_READY                    (1u << 0)
 #define NVME_STATUS_FATAL                    (1u << 1)
+#define NVME_CONFIGURATION_SHUTDOWN_MASK     (3u << 14)
+#define NVME_CONFIGURATION_SHUTDOWN_NORMAL   (1u << 14)
+#define NVME_STATUS_SHUTDOWN_MASK            (3u << 2)
+#define NVME_STATUS_SHUTDOWN_COMPLETE        (2u << 2)
+#define NVME_SHUTDOWN_TIMEOUT_MILLISECONDS   5000u        /* Linux nvme shutdown_timeout */
 
 #define NVME_ADMIN_CREATE_SUBMISSION_QUEUE   0x01
 #define NVME_ADMIN_CREATE_COMPLETION_QUEUE   0x05
@@ -109,6 +114,7 @@ typedef struct {
     int                  index;
     int                  volatile_write_cache;   /* Identify Controller VWC: Flush is needed for durability */
     int                  failed;                 /* the reset failed: every later command fails at once */
+    int                  shut_down;              /* CC.SHN done at power-off: no command reaches it again */
     int                  drop_next_io_command;   /* fault self-test: the next I/O command never reaches the controller */
 } nvme_controller_t;
 
@@ -268,6 +274,19 @@ static int nvme_flush(block_device_t *device) {
     return nvme_execute_io(namespace_entry->controller, &command);
 }
 
+/* NVMe 2.0 section 3.6.2: a normal shutdown lets the drive save its mapping tables; namespaces share the controller. */
+static void nvme_shutdown(block_device_t *device) {
+    nvme_controller_t *controller = ((nvme_namespace_t *)device->driver_data)->controller;
+    if (controller->shut_down || controller->failed) return;
+    controller->shut_down = 1;
+    uint32_t configuration = nvme_read32(controller, NVME_REGISTER_CONFIGURATION) & ~NVME_CONFIGURATION_SHUTDOWN_MASK;
+    nvme_write32(controller, NVME_REGISTER_CONFIGURATION, configuration | NVME_CONFIGURATION_SHUTDOWN_NORMAL);
+    // The specification gives no interrupt for shutdown completion, so the status register is re-read once per tick.
+    if (!SLEEP_UNTIL((nvme_read32(controller, NVME_REGISTER_STATUS) & NVME_STATUS_SHUTDOWN_MASK) == NVME_STATUS_SHUTDOWN_COMPLETE,
+                     NVME_SHUTDOWN_TIMEOUT_MILLISECONDS))
+        serial_puts("[NVMe] shutdown did not complete in 5 s\n");
+}
+
 static int nvme_create_io_queues(nvme_controller_t *controller) {
     nvme_submission_entry_t command = {0};
     uint32_t size_and_id = ((uint32_t)(NVME_QUEUE_ENTRIES - 1) << 16) | NVME_IO_QUEUE_ID;
@@ -364,6 +383,7 @@ static void nvme_register_namespace(nvme_controller_t *controller, uint32_t name
         .read = nvme_read_sectors,
         .write = nvme_write_sectors,
         .flush = controller->volatile_write_cache ? nvme_flush : NULL,
+        .shutdown = nvme_shutdown,
         .driver_data = namespace_entry,
     };
     int length = 0;

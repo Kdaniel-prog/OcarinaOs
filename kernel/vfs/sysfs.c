@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #define SYSFS_PAGE_SIZE 4096   /* Linux sysfs: one page per attribute value */
+#define FIXED_FILE_SIZE 128    /* longest fixed-content attribute line */
 #define ENODEV 19
 
 struct sysfs_binding {
@@ -128,4 +129,20 @@ int sysfs_link_add(vnode_t *directory, const char *directory_path, const char *n
 
 void sysfs_remove(vnode_t *parent, const char *name) {
     if (parent) ramfs_remove(parent, name);
+}
+
+int sysfs_text_file_add(vnode_t *directory, const char *name, const char *value) {
+    char line[FIXED_FILE_SIZE];
+    text_t text = TEXT_INITIALIZER(line);
+    text_append(&text, value);
+    text_append(&text, "\n");
+    return directory && ramfs_create_file(directory, name, line, text.length) != NULL;
+}
+
+int sysfs_number_file_add(vnode_t *directory, const char *name, uint64_t value) {
+    char line[FIXED_FILE_SIZE];
+    text_t text = TEXT_INITIALIZER(line);
+    text_append_decimal(&text, value);
+    text_append(&text, "\n");
+    return directory && ramfs_create_file(directory, name, line, text.length) != NULL;
 }

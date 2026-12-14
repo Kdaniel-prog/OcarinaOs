@@ -1,4 +1,4 @@
-/* hal/platform/acpi.h — ACPI static tables: MADT, FADT, MCFG, HPET; power off and reset (see docs/drivers/platform.md). */
+/* hal/platform/acpi.h — ACPI static tables: MADT, MCFG, HPET (see docs/drivers/platform.md). */
 #pragma once
 #include <stdint.h>
 
@@ -46,8 +46,3 @@ typedef struct {
 /* Parse the tables once at boot; returns 0 if no usable RSDP/MADT was found. */
 int acpi_initialize(void);
 const acpi_platform_t *acpi_platform(void);
-
-/* Enter S5 through the FADT PM1 control registers; returns only on failure. */
-void acpi_power_off(void);
-/* Reset through the FADT reset register, then the 8042 reset line; never returns. */
-void acpi_reset(void);

@@ -7,7 +7,7 @@
 #include "cpu/msr.h"
 #include "cpu/per_cpu.h"
 #include "display/fb.h"
-#include "platform/acpi.h"
+#include "platform/acpi_interpreter.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
 #include "vfs/pstore.h"

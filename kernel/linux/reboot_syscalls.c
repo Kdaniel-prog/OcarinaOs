@@ -1,10 +1,8 @@
 /* kernel/linux/reboot_syscalls.c — reboot(2) and kexec_load(2) with Linux's checks and errno values (see docs/crash-capture.md). */
 #include "task.h"
 #include "core/kexec.h"
-#include "platform/acpi.h"
-#include "platform/firmware.h"
+#include "core/system_power.h"
 #include "platform/serial.h"
-#include "vfs/vfs.h"
 #include "mm/user_memory.h"
 #include <stddef.h>
 
@@ -19,6 +17,7 @@
 #define LINUX_REBOOT_CMD_CAD_OFF    0x00000000u
 #define LINUX_REBOOT_CMD_POWER_OFF  0x4321FEDCu
 #define LINUX_REBOOT_CMD_RESTART2   0xA1B2C3D4u
+#define LINUX_REBOOT_CMD_SW_SUSPEND 0xD000FCE2u
 #define LINUX_REBOOT_CMD_KEXEC      0x45584543u
 #define RESTART2_ARGUMENT_BYTES     256
 
@@ -31,11 +30,6 @@
 #define KEXEC_ARCH_X86_64           (62u << 16)
 
 static int caller_may_boot(void) { return capable(CAP_SYS_BOOT); }
-
-static void __attribute__((noreturn)) machine_halt(void) {
-    serial_puts("reboot: System halted\n");
-    for (;;) __asm__ volatile("cli; hlt");
-}
 
 static int64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t command, uint64_t argument) {
     if (!caller_may_boot()) return -EPERM;
@@ -52,25 +46,18 @@ static int64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t command, ui
     case LINUX_REBOOT_CMD_RESTART2:
         restart_argument[sizeof(restart_argument) - 1] = '\0';
         if (copy_string_from_user(restart_argument, argument, sizeof(restart_argument) - 1) < 0) return -EFAULT;
-        vfs_sync_all();
         serial_puts("reboot: Restarting system with command '");
         serial_puts(restart_argument);
         serial_puts("'\n");
-        acpi_reset();
-        return 0;
+        system_power_down(SYSTEM_POWER_RESTART);
     case LINUX_REBOOT_CMD_RESTART:
-        vfs_sync_all();   /* device_shutdown flushes the disk caches */
-        serial_puts("reboot: Restarting system\n");
-        acpi_reset();
-        return 0;
+        system_power_down(SYSTEM_POWER_RESTART);
     case LINUX_REBOOT_CMD_HALT:
-        vfs_sync_all();
-        machine_halt();
+        system_power_down(SYSTEM_POWER_HALT);
     case LINUX_REBOOT_CMD_POWER_OFF:
-        vfs_sync_all();
-        serial_puts("reboot: Power down\n");
-        firmware_shutdown();
-        return 0;
+        system_power_down(SYSTEM_POWER_OFF);
+    case LINUX_REBOOT_CMD_SW_SUSPEND:
+        return -ENOSYS;   /* a kernel without CONFIG_HIBERNATION */
     case LINUX_REBOOT_CMD_KEXEC:
         if (!kexec_image_loaded()) return -EINVAL;
         kexec_reboot();

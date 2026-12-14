@@ -3,9 +3,6 @@
 #include "../../kernel/vfs/devfs.h"
 #include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/lib/random.h"
-#include "platform/firmware.h"
-#include "platform/acpi.h"
-#include "platform/serial.h"
 #include <stddef.h>
 
 extern volatile uint64_t tick_count;

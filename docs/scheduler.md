@@ -157,9 +157,54 @@ The interrupt runs the expired events (callbacks outside the lock), then program
 An idle CPU programs only its next timer event and halts. Sleeps (`nanosleep`, `clock_nanosleep`, `linux_sleep_until`)
 arm the thread's own `sleep_timer`, so they wake within the timer interrupt latency instead of the next 10 ms tick.
 
-**ARAT**: `CPUID.06H:EAX[2]` says whether the LAPIC timer keeps running in deep C-states. The kernel only uses `hlt`
-(C1), where the LAPIC timer always runs. Without ARAT, deeper C-states would need the HPET as a broadcast timer; the
-boot line reports which case applies.
+**ARAT**: `CPUID.06H:EAX[2]` says whether the LAPIC timer keeps running in deep C-states. Without ARAT the timer
+stops from C2 on (Linux `lapic_timer_check_state`), so the idle driver drops those states; an HPET broadcast timer
+would bring them back (not done yet). The boot line reports which case applies.
+
+### Idle states (`hal/cpu/cpu_idle.c`, `hal/platform/acpi_processor.c`)
+Like Linux `acpi_idle`, the states come from ACPI:
+- At boot every processor object (`Processor` or `ACPI0007`) gets the OS capabilities through `_OSC` (processor UUID
+  `4077A616-...`), else `_PDC`: Linux's `arch_acpi_set_proc_cap_bits` (SMP C-states, FFH C1 and C2/C3 when MWAIT
+  exists, EST and HWP bits for PWR-5), so the firmware hands out its MWAIT states.
+- `_CST` of the first processor lists the states. A Fixed Hardware register with the Intel native class
+  (bit width 1, bit offset 2) is MWAIT with the hint in the address, kept only if CPUID leaf 5 lists that sub-state.
+  A C1 of another kind is `hlt`. A C2 in system I/O is entered by reading the port, then the PM timer (Linux
+  `acpi_idle_do_entry`); I/O C3 needs bus-master arbitration control (pre-2008 chipsets) and is skipped. Without
+  `_CST`, or without a C1 in it, C1 is `hlt` ("ACPI HLT"). States without ARAT stop at C1 (above).
+- MWAIT monitors the CPU's `reschedule_requested` word, so a wake-up store ends the wait without an interrupt. With
+  the interrupt break-event extension (`CPUID.05H:ECX[1]`) MWAIT waits with interrupts off, as Linux does.
+
+**Governor**: `sched_idle()` passes the deadline `timer_program_current_cpu()` just set. The predicted idle time is
+the time to that event, cut to twice the CPU's moving average of recent idle periods (1/8 weight for the newest, the
+menu governor's correction for device interrupts that end idle early). The deepest state whose target residency
+(2 x exit latency, Linux's `latency_factor`) fits is entered; the scan is over at most 8 states.
+
+**Statistics** in Linux's layout: `/sys/devices/system/cpu/cpuN/cpuidle/stateK/{name,desc,latency,residency,usage,time}`
+(time in microseconds, usage and time read live) and `/sys/devices/system/cpu/cpuidle/{current_driver,current_governor_ro}`
+(`acpi_idle`, `menu`). QEMU has no `_CST` and TCG no MWAIT, so it shows `C1 (ACPI HLT)`; the step-18 test SSDT adds an I/O C2. Not done
+yet: Intel per-model tables (`intel_idle`, for firmware without `_CST`), `_LPI`, HPET broadcast, package C-state
+residency counters.
+
+### CPU frequency (`hal/cpu/cpu_frequency.c`)
+Like Linux `intel_pstate` and `amd-pstate-epp` in active mode, the hardware picks the clock and the kernel only sets
+limits and an energy preference, so there is no governor tick:
+- **Intel HWP** (`CPUID.06H:EAX[7]`): `IA32_PM_ENABLE` on every CPU, then `IA32_HWP_REQUEST` with minimum = the
+  maximum efficiency ratio (`MSR_PLATFORM_INFO`, Linux's minimum P-state), maximum = the highest performance from
+  `IA32_HWP_CAPABILITIES` (turbo included), desired 0 (autonomous) and the energy preference when `CPUID.06H:EAX[10]`.
+- **AMD CPPC** (`CPUID.80000008H:EBX[27]`): `MSR_AMD_CPPC_ENABLE`, then `MSR_AMD_CPPC_REQ` with the lowest and highest
+  performance from `MSR_AMD_CPPC_CAP1` and the energy preference.
+- **Energy preference** follows the power source like power-profiles-daemon's balanced profile:
+  `balance_performance` (0x80) on AC, `balance_power` (Intel 0xC0, AMD 0xBF) on battery. The AC adapter driver calls
+  `cpu_frequency_power_source_changed()`; the MSRs are per CPU, so the calling thread visits each CPU by affinity.
+- **sysfs**: `/sys/devices/system/cpu/cpufreq/policyN/` with `scaling_driver`, `scaling_governor` (`powersave`),
+  `scaling_available_governors`, `affected_cpus`, `related_cpus`, `energy_performance_preference` and
+  `energy_performance_available_preferences`, plus `cpuinfo_min_freq`, `cpuinfo_max_freq`, `scaling_min_freq`,
+  `scaling_max_freq` and `base_frequency` in kHz (ratio x 100 MHz) on non-hybrid Intel CPUs; `cpuN/cpufreq` links to
+  its policy.
+- Without HWP or CPPC (QEMU, older CPUs) the boot logs `[CPUFREQ] no HWP/CPPC` and the firmware keeps the clock.
+- Not done yet: the `_PSS`/`_PCT` fallback (acpi-cpufreq needs a utilization governor such as schedutil), shared-memory
+  CPPC through `_CPC` (Zen 2 without the MSRs), hybrid Intel frequency scaling, `scaling_cur_freq` (APERF/MPERF),
+  writable policy files for power-profiles-daemon, thermal limits (GAP-4).
 
 ### Measured (QEMU q35, 4 CPUs, TCG)
 - Before: a 100 Hz periodic LAPIC tick on the bootstrap CPU, always on; APs were never used.

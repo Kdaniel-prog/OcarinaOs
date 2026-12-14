@@ -23,12 +23,10 @@ The RSDP comes from the Limine RSDP request. The parser uses the XSDT when the R
 the RSDT, and it checks every checksum. `acpi_platform()` returns what it found:
 - **MADT**: LAPIC address (with the 64-bit override entry), enabled CPUs (xAPIC and x2APIC entries), IOAPICs, and
   interrupt source overrides (ISA IRQ → GSI, polarity, trigger).
-- **FADT**: PM1a/PM1b control ports, SMI command port, reset register. `acpi_power_off()` enters S5. `acpi_reset()`
-  writes the reset register, then pulses the 8042 reset line.
 - **MCFG**: ECAM regions. **HPET**: base address; `hal/platform/hpet.c` runs its main counter, the clock source when
   the TSC is not invariant.
 
-The S5 sleep type still comes from a byte scan of the DSDT for the `\_S5` package (PWR-2 moves it to the interpreter).
+The FADT (power management registers, reset register, button flags) is read by uACPI, not by this parser.
 
 ### AML interpreter (uACPI, `hal/platform/acpi_interpreter.c`)
 [uACPI](https://github.com/uACPI/uACPI) 7.0.0 (MIT) is vendored unchanged in `third_party/uacpi/` and built with the
@@ -41,13 +39,63 @@ functions on kernel primitives:
 - Mutexes and events: a semaphore is a unit counter plus a `wait_queue_t`; taking a unit is the wait condition, so it
   runs under the queue lock and can't miss a signal. Spinlocks are `spinlock_t` with interrupts saved.
 - The SCI handler goes on a vector from `idt_allocate_vector`, level-triggered and active-low unless the MADT overrides
-  it. GPE and Notify work is queued (a spinlock FIFO) and runs in the kernel services thread (`KERNEL_SERVICE_ACPI`).
+  it. GPE methods, Notify handlers and button presses are queued (`acpi_work_schedule`, a spinlock FIFO) and run in
+  the ACPI work thread, pinned to the bootstrap CPU as uACPI asks for GPE methods (SMI firmware bugs). AML may sleep
+  or wait for the embedded controller there without holding up the kernel services thread.
 - Sleep and stall use the scheduler's timed sleep and the system timer delay.
+- `_OSI`: uACPI answers every Windows version up to "Windows 2022", like Windows 11; the feature strings Linux enables
+  ("Module Device", "Processor Device", "3.0 _SCP Extensions", "Processor Aggregator Device") are turned on too.
 
-Boot order: `uacpi_initialize`, `uacpi_namespace_load`, `uacpi_set_interrupt_model(IOAPIC)` (runs `\_PIC(1)`), then
-`uacpi_namespace_initialize`. QEMU loads 260 objects on q35 and 349 on `pc`. No GPE is enabled and nothing polls, so
-the interpreter costs no CPU while idle. If it fails, the kernel logs
+Boot order: `uacpi_initialize`, the work thread, `uacpi_namespace_load` (also installs the SCI and the GPE blocks), the
+embedded controller, `uacpi_set_interrupt_model(IOAPIC)` (runs `\_PIC(1)`), then `uacpi_namespace_initialize`
+(`_STA`, `_INI`, `_REG`). After devfs, `acpi_events_initialize()` adds the buttons and calls
+`uacpi_finalize_gpe_initialization`, which enables every GPE with an `_Lxx`/`_Exx` method (QEMU: 2). QEMU loads 260
+objects on q35 and 349 on `pc`. Nothing polls, so the interpreter costs no CPU while idle. If it fails, the kernel logs
 `[ACPI] AML interpreter unavailable (...), PCI INTx uses the firmware interrupt lines` and keeps going.
+
+### Buttons and lid (`hal/platform/acpi_events.c`)
+Like Linux `drivers/acpi/button.c`, each button is an evdev device (`BUS_HOST`, product 1 for power, 3 for sleep)
+that reports `KEY_POWER` or `KEY_SLEEP` press and release. A fixed button (the FADT `PWR_BUTTON`/`SLP_BUTTON` flag is
+clear) comes through a uACPI fixed-event handler: the SCI handler only queues the press, the ACPI thread emits it.
+Control-method buttons (`PNP0C0C`, `PNP0C0E`) report through `Notify(0x80)`. QEMU's `system_powerdown` raises the
+fixed power button on `pc` and q35: `[ACPI] power button pressed`. The power button takes `/dev/input/event2`, so USB
+input devices start at `event3`.
+
+The lid (`PNP0C0D`) is a "Lid Switch" evdev device (product 5) with the `EV_SW` switch `SW_LID` (1 = closed). Like
+Linux it evaluates `_LID` at boot and on every `Notify(0x80)` and reports the state, so a missed close and open pair
+still ends right; `EVIOCGSW` returns the current state. What a closed lid does (suspend, PWR-6) is the desktop's choice.
+
+### Batteries and AC adapters (`hal/platform/acpi_power_supply.c`)
+Follows Linux `drivers/acpi/battery.c` and `ac.c`, with the same `/sys/class/power_supply` ABI that UPower reads:
+- **AC adapter** (`ACPI0003`): `_PSR` at boot and on `Notify(0x80)`; `type` = `Mains`, `online`. An AC event also
+  re-reads every battery, because the charge state changes with it.
+- **Battery** (`PNP0C0A`): `_STA` bit 4 says present; `_BIX` (else `_BIF`) gives the units, capacities, voltage,
+  cycle count and strings; `_BST` the state, rate, remaining charge and voltage. `Notify(0x80)` re-reads `_BST`,
+  `0x81` also the information. `_BTP` is set to the design warning level, so the firmware notifies below it. While
+  the battery discharges, a timer re-reads it every 60 s (firmware does not notify every change); on AC no timer runs.
+- **Files**: `type`, `status` (Linux order: discharging, charging, charge limiting, full, else "Not charging"),
+  `present`, `technology` (from the battery type string), `cycle_count`, `voltage_min_design`, `voltage_now`,
+  `energy_full_design`, `energy_full`, `energy_now`, `power_now` (mWh units) or the `charge_*` and `current_now`
+  names (mAh units), `capacity` (percent of the last full charge, rounded), `capacity_level`, `model_name`,
+  `manufacturer`, `serial_number`. Values are in micro units; an unknown value reads as `ENODEV`, like Linux. The
+  device directory is `/sys/devices/LNXSYSTM:00/LNXSYBUS:00/PNP0C0A:<n>/power_supply/<name>`, the name is the ACPI
+  object name without trailing `_` (`BAT0`, `AC`), linked from `/sys/class/power_supply/`.
+- **Critical battery**: when a discharging battery reaches its design low level or `_BST` flags it critical, the
+  kernel runs the orderly power-off (`[POWER] battery critically low: shutting down`); Linux leaves this to UPower.
+- Not done yet: change events for userspace (uevents, COMPAT-2), charge thresholds, `_BMC`/`_BMD` calibration.
+
+### Embedded controller (`hal/platform/acpi_embedded_controller.c`)
+The controller comes from the ECDT (boot-time description, ACPI 6.5 section 5.2.16) or else the first `PNP0C09` device
+with two I/O ports in `_CRS` (data, then command/status) and an integer `_GPE`, as in Linux `drivers/acpi/ec.c`. It
+gets the EC address space handler before namespace initialization, so `_REG` and `_INI` can already use it.
+- Transactions (read 0x80, write 0x81, query 0x84) run one at a time under a sleeping lock and block on a wait queue
+  until IBF clears or OBF sets. The GPE wakes the queue on each status change; a one-tick timeout covers controllers
+  that raise no interrupt for it (Linux polls too). A transaction gives up after 500 ms. Fields wider than a byte take
+  one transaction per byte.
+- `SCI_EVT` in the status register queues the query work on the ACPI thread: it sends query commands and runs the
+  returned `_Qxx` method under the controller until the query value is 0 (at most 32 per event). `_GLK` makes the
+  query take the ACPI global lock, which the firmware also uses.
+- QEMU has no embedded controller; this path needs a real laptop (PWR-7 battery and lid events go through it).
 
 ### INTx routing from `_PRT` (`hal/platform/acpi_pci_routing.c`)
 `acpi_pci_interrupt_line(device, &line)` follows Linux `acpi_pci_irq_lookup`. It finds the namespace node of the
@@ -58,8 +106,40 @@ GSI, trigger and polarity from the link's `_CRS` (IRQ or Extended IRQ descriptor
 bridge level, done once per INTx device at attach time, never on an interrupt. QEMU q35 routes `GSIA`-`GSIH` to GSI
 16-23 (level, active-high); `pc` routes `LNKA`-`LNKD` to IRQ 5, 10 and 11.
 
-Not done yet: `_SRS` for link devices that the firmware left disabled (such a device falls back to the firmware
-interrupt-line register), and ACPI events (power button, lid, battery, embedded controller), which are PWR-1.
+A link device that the firmware left disabled (no IRQ in `_CRS`) is enabled like Linux `acpi_pci_link_allocate`: the
+first IRQ descriptor of `_PRS` is narrowed to the possible IRQ with the lowest penalty (Linux's table: timer, keyboard
+and cascade never, serial/parallel/RTC rarely, mouse/FPU/IDE seldom, 9-11 preferred, plus one share per link and for
+the SCI) and written with `_SRS`, then `_CRS` is read again: `[ACPI] interrupt link enabled through _SRS on IRQ n`.
+SeaBIOS and OVMF enable every link on QEMU, so this path runs on real machines only.
+
+## Shutdown and reboot (`kernel/core/system_power.c`, `hal/platform/acpi_power.c`)
+`reboot(2)` (syscall 169) follows Linux `kernel/reboot.c`: `EPERM` unless uid 0 (CAP_SYS_BOOT), `EINVAL` for a wrong
+magic pair (`0xfee1dead` and one of the four dates), then the command: `RESTART`, `RESTART2` (the string must be
+readable), `HALT`, `POWER_OFF`; `CAD_ON`/`CAD_OFF` return 0, `SW_SUSPEND` is `ENOSYS` (no hibernation yet, GAP-3),
+anything else `EINVAL`. Like Linux the syscall itself neither signals processes nor unmounts: init or busybox does
+that and calls `sync()` first.
+
+`system_power_down(action)` is the kernel half (Linux `kernel_power_off`/`kernel_restart`), run once, in thread context:
+1. Move to CPU 0 (Linux `migrate_to_reboot_cpu`), log `[POWER] powering off` / `restarting` / `halting`.
+2. `network_shutdown()`: a DHCPRELEASE for every bound lease (RFC 2131 4.4.6), then the NIC transmit queues
+   drain.
+3. `vfs_sync_all()`: dirty pages, every filesystem's sync (journal commit, FAT clean flag) and the disk cache flushes.
+4. `block_shutdown_all()`: flushes every disk, calls its `shutdown` hook (NVMe: normal shutdown through `CC.SHN`,
+   waiting up to 5 s for `CSTS.SHST`; the status is re-read once per tick because NVMe gives no interrupt for it), then
+   keeps the block I/O lock so nothing reaches a disk again (Linux `device_shutdown`).
+5. Power-off only: `uacpi_prepare_for_sleep_state(S5)` runs `_PTS(5)` and reads `\_S5` through the interpreter.
+6. `smp_stop_other_cpus()`: an IPI halts the other CPUs, which leave the online mask (Linux `stop_other_cpus`).
+7. The machine, in Linux's x86 order. Power-off: ACPI S5 (`uacpi_enter_sleep_state`, `[ACPI] entering S5 (power
+   off)`), then EFI `ResetSystem(EfiResetShutdown)`, then halt. Restart: the FADT reset register (`uacpi_reboot`: I/O,
+   memory or PCI configuration space), the 8042 reset pulse, EFI `ResetSystem(EfiResetCold)`, then a triple fault.
+   Restart to firmware setup (F2 in the boot countdown) first sets `OsIndications` `BOOT_TO_FW_UI`.
+
+Power button: the press goes to its evdev node (`KEY_POWER`) for the desktop to act on. If no open file reads that
+node, the kernel falls back like Linux `orderly_poweroff`: a kernel thread sends SIGTERM to every process, waits 1 s
+(busybox init's grace time), sends SIGKILL, then runs `system_power_down(SYSTEM_POWER_OFF)`.
+
+Not done yet: shutdown hooks for network cards and other DMA devices (they come with the driver model, PWR-3), and
+the DHCPRELEASE the network stack wants to send before power-off (NET-4 has no hook for it yet).
 
 ## Interrupt vectors
 | Vector | Use |
@@ -145,7 +225,7 @@ Interrupt handlers cannot take the kernel lock, so they cannot wake Linux poll a
 `kernel_services_request(flags)` is interrupt-safe: it ORs the flags into a pending mask and wakes the thread, which
 otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` wakes the wait queues that interrupt handlers and timer callbacks deferred
 (`linux_wait_queue_wake_deferred`: evdev, devfs input, the ALSA timer, timerfd), `KERNEL_SERVICE_SOUND` runs
-`sound_service()` (PCM pointers, then each stream's queue), `KERNEL_SERVICE_ACPI` runs the AML work that uACPI queued,
+`sound_service()` (PCM pointers, then each stream's queue),
 and `KERNEL_SERVICE_WAYLAND` runs one pass of the in-kernel Wayland leftover. Nothing in it
 polls on a timer.
 
@@ -176,10 +256,11 @@ wait_queue_wake_all(&keyboard_wait_queue);                             /* thread
 block can't be lost. If the idle context (kmain) calls it, it sleeps in `hlt` instead. `kbd_getc` is the first user.
 
 ## Idle
-Every CPU ends in `sched_idle()`. If a thread is ready, or another CPU's queue has one it may steal, it switches to it.
-Otherwise it programs only its next timer event (no periodic tick) and does `sti; hlt`. The `sti` shadow means a
-wake-up interrupt can't arrive between the check and the `hlt`. With the GUI disabled, an idle system takes no timer
-or device interrupts at all ([../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
+Every CPU ends in `sched_idle()`. A ready thread, or one the CPU's queue can steal, is switched to. Otherwise the CPU
+programs only its next timer event (no periodic tick) and enters the idle state the governor picks, with interrupts
+off until the state itself enables them (`sti; hlt`, MWAIT or an I/O C-state), so a wake-up interrupt can't slip in
+between the check and the wait. States, governor and `/sys` statistics: [../scheduler.md](../scheduler.md#idle-states-halcpucpu_idlec-halplatformacpi_processorc).
+With the GUI off an idle system takes no timer or device interrupts at all ([../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
 
 ## Tests
 `make test` step 4 (q35, `-smp 4`) checks `[ACPI] MADT: 4 CPUs`, `[APIC] IOAPIC routing active`,
@@ -187,5 +268,12 @@ or device interrupts at all ([../scheduler.md](../scheduler.md#measured-qemu-q35
 Step 10 tests the scheduler, SMP and timers ([../testing.md](../testing.md)). Step 17 adds a second HDA controller
 with MSI turned off on q35 and checks that its INTx line comes from `_PRT` and that it plays. Steps 2 and 3 cover the
 same code paths on `pc` (port I/O PCI, one CPU) and UEFI. These were checked by hand and are not in the suite: PS/2
-keyboard and mouse IRQs through the IOAPIC (keys and mouse moves sent from the QEMU monitor), `acpi_power_off` on `pc`
-and q35 (QEMU exits), and a wait-queue wake-up from the keyboard IRQ.
+keyboard and mouse IRQs through the IOAPIC (keys and mouse moves sent from the QEMU monitor), busybox `reboot -f` on
+`pc`, q35 and UEFI (QEMU with `-no-reboot` exits after `[POWER] restarting`), the power button on UEFI and with 4 CPUs,
+and a wait-queue wake-up from the keyboard IRQ.
+Step 6 ends with busybox `poweroff -f`: `[POWER] powering off`, `[ACPI] entering S5`, then the host checks that the
+FAT32 image has its clean flag and passes `fsck.fat -n`. Step 18 boots q35 with a QMP socket and sends
+`system_powerdown` once its script ran: nobody reads the power button, so the kernel fallback powers off. Its test
+SSDT (`tools/test/acpi_test_table.asl`, compiled with `iasl`, loaded with `-acpitable`) adds a discharging battery
+at 75 %, an offline AC adapter, an open lid and a `_CST` with an I/O C2; the boot checks the kernel lines and the
+script prints `/sys/class/power_supply` and `cpuidle` values.

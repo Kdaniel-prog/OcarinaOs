@@ -33,3 +33,6 @@ void     sysfs_bindings_detach(sysfs_binding_t **bindings);
 int      sysfs_link_add(vnode_t *directory, const char *directory_path, const char *name, const char *target);
 /* Removes parent/name and everything below it. */
 void     sysfs_remove(vnode_t *parent, const char *name);
+/* Fixed-content attribute files: the value and a newline, copied once. */
+int      sysfs_text_file_add(vnode_t *directory, const char *name, const char *value);
+int      sysfs_number_file_add(vnode_t *directory, const char *name, uint64_t value);

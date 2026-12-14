@@ -34,12 +34,13 @@ static uint64_t earliest_deadline(timer_queue_t *queue) {
     return deadline;
 }
 
-void timer_program_current_cpu(uint64_t scheduler_deadline) {
+uint64_t timer_program_current_cpu(uint64_t scheduler_deadline) {
     timer_queue_t *queue = &timer_queues[per_cpu_current()->index];
     queue->scheduler_deadline = scheduler_deadline;
     uint64_t deadline = earliest_deadline(queue);
     if (!deadline || (scheduler_deadline && scheduler_deadline < deadline)) deadline = scheduler_deadline;
     system_timer_set_event(deadline);
+    return deadline;
 }
 
 /* Pops one expired timer at a time, so a callback can arm timers on this queue again. */

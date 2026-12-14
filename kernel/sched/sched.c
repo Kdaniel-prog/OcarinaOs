@@ -9,6 +9,7 @@
 #include "cpu/idt.h"
 #include "cpu/local_apic.h"
 #include "cpu/msr.h"
+#include "cpu/cpu_idle.h"
 #include "../../kernel/mm/vmm.h"
 #include <stddef.h>
 
@@ -838,8 +839,8 @@ void sched_idle(void) {
         }
         // No periodic tick while idle: only the earliest timer event may wake this CPU.
         cpu->idle = 1;
-        timer_program_current_cpu(0);
-        if (!cpu->reschedule_requested && !queue->ready_count) __asm__ volatile("sti; hlt; cli");
+        uint64_t next_event = timer_program_current_cpu(0);
+        if (!cpu->reschedule_requested && !queue->ready_count) cpu_idle_enter(next_event);
         cpu->idle = 0;
         system_timer_update_ticks(system_timer_nanoseconds());
     }
