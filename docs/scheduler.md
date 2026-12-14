@@ -168,6 +168,27 @@ menu governor's correction for device interrupts that end idle early). The deepe
 yet: Intel per-model tables (`intel_idle`, for firmware without `_CST`), `_LPI`, HPET broadcast, package C-state
 residency counters.
 
+### CPU frequency (`hal/cpu/cpu_frequency.c`)
+Like Linux `intel_pstate` and `amd-pstate-epp` in active mode, the hardware picks the clock and the kernel only sets
+limits and an energy preference, so there is no governor tick:
+- **Intel HWP** (`CPUID.06H:EAX[7]`): `IA32_PM_ENABLE` on every CPU, then `IA32_HWP_REQUEST` with minimum = the
+  maximum efficiency ratio (`MSR_PLATFORM_INFO`, Linux's minimum P-state), maximum = the highest performance from
+  `IA32_HWP_CAPABILITIES` (turbo included), desired 0 (autonomous) and the energy preference when `CPUID.06H:EAX[10]`.
+- **AMD CPPC** (`CPUID.80000008H:EBX[27]`): `MSR_AMD_CPPC_ENABLE`, then `MSR_AMD_CPPC_REQ` with the lowest and highest
+  performance from `MSR_AMD_CPPC_CAP1` and the energy preference.
+- **Energy preference** follows the power source like power-profiles-daemon's balanced profile:
+  `balance_performance` (0x80) on AC, `balance_power` (Intel 0xC0, AMD 0xBF) on battery. The AC adapter driver calls
+  `cpu_frequency_power_source_changed()`; the MSRs are per CPU, so the calling thread visits each CPU by affinity.
+- **sysfs**: `/sys/devices/system/cpu/cpufreq/policyN/` with `scaling_driver`, `scaling_governor` (`powersave`),
+  `scaling_available_governors`, `affected_cpus`, `related_cpus`, `energy_performance_preference` and
+  `energy_performance_available_preferences`, plus `cpuinfo_min_freq`, `cpuinfo_max_freq`, `scaling_min_freq`,
+  `scaling_max_freq` and `base_frequency` in kHz (ratio x 100 MHz) on non-hybrid Intel CPUs; `cpuN/cpufreq` links to
+  its policy.
+- Without HWP or CPPC (QEMU, older CPUs) the boot logs `[CPUFREQ] no HWP/CPPC` and the firmware keeps the clock.
+- Not done yet: the `_PSS`/`_PCT` fallback (acpi-cpufreq needs a utilization governor such as schedutil), shared-memory
+  CPPC through `_CPC` (Zen 2 without the MSRs), hybrid Intel frequency scaling, `scaling_cur_freq` (APERF/MPERF),
+  writable policy files for power-profiles-daemon, thermal limits (GAP-4).
+
 ### Measured (QEMU q35, 4 CPUs, TCG)
 - Before: a 100 Hz periodic LAPIC tick on the bootstrap CPU, always on; APs were never used.
 - After, with interrupt-driven drivers and the event-driven kernel services thread (S7), step-4 machine (NVMe, SATA,

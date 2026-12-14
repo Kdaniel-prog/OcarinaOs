@@ -2,6 +2,7 @@
 #include "acpi_interpreter.h"
 #include "serial.h"
 #include "system_timer.h"
+#include "cpu/cpu_frequency.h"
 #include "../../kernel/core/system_power.h"
 #include "../../kernel/linux/linux_uapi.h"
 #include "../../kernel/lib/sleep_lock.h"
@@ -382,6 +383,7 @@ static void adapter_update(acpi_adapter_t *adapter) {
     if (uacpi_eval_simple_integer(adapter->node, "_PSR", &online) != UACPI_STATUS_OK) return;
     __atomic_store_n(&adapter->online, online != 0, __ATOMIC_RELEASE);
     serial_puts(online ? "[ACPI] AC adapter online\n" : "[ACPI] AC adapter offline\n");
+    cpu_frequency_power_source_changed(!online);
 }
 
 /* Linux's battery driver re-reads every battery on an AC event: the charge state changes with it. */

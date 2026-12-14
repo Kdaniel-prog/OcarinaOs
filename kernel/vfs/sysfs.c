@@ -63,7 +63,7 @@ static uint32_t string_length(const char *string) {
     return length;
 }
 
-static vnode_t *directory_ensure(vnode_t *parent, const char *name) {
+vnode_t *sysfs_directory_ensure(vnode_t *parent, const char *name) {
     if (!parent) return NULL;
     vnode_t *existing = ramfs_child(parent, name);
     return existing ? existing : ramfs_mkdir(parent, name);
@@ -91,7 +91,7 @@ static int link_add(vnode_t *directory, const char *name, const char *target) {
 }
 
 static vnode_t *bus_directory(const char *bus_name, const char *child_name) {
-    return directory_ensure(directory_ensure(directory_ensure(sys_root, "bus"), bus_name), child_name);
+    return sysfs_directory_ensure(sysfs_directory_ensure(sysfs_directory_ensure(sys_root, "bus"), bus_name), child_name);
 }
 
 static void path_join(char *destination, const char *base, const char *name) {
@@ -107,7 +107,7 @@ static int bus_links_add(const sysfs_device_t *device, const char *device_name, 
     path_join(path, "/sys/bus", bus_name);
     if (!link_add(device->directory, "subsystem", path)) return 0;
     vnode_t *drivers = bus_directory(bus_name, "drivers");
-    if (!directory_ensure(drivers, driver_name)) return 0;
+    if (!sysfs_directory_ensure(drivers, driver_name)) return 0;
     char driver_path[SYSFS_PATH_MAX];
     path_join(driver_path, path, "drivers");
     path_join(path, driver_path, driver_name);
@@ -116,9 +116,9 @@ static int bus_links_add(const sysfs_device_t *device, const char *device_name, 
 
 void sysfs_initialize(vnode_t *sys_directory) {
     sys_root = sys_directory;
-    directory_ensure(directory_ensure(sys_root, "devices"), PCI_ROOT_DIRECTORY);
-    directory_ensure(directory_ensure(sys_root, "dev"), "char");
-    directory_ensure(sys_root, "class");
+    sysfs_directory_ensure(sysfs_directory_ensure(sys_root, "devices"), PCI_ROOT_DIRECTORY);
+    sysfs_directory_ensure(sysfs_directory_ensure(sys_root, "dev"), "char");
+    sysfs_directory_ensure(sys_root, "class");
 }
 
 static void pci_slot_name(const pci_device_t *device, char *name, uint32_t capacity) {
@@ -172,7 +172,7 @@ static int pci_uevent_add(vnode_t *directory, const pci_device_t *device, const 
 int sysfs_pci_device_add(const pci_device_t *device, const char *driver_name, sysfs_device_t *added) {
     char slot[SYSFS_PATH_MAX];
     pci_slot_name(device, slot, sizeof(slot));
-    vnode_t *root = directory_ensure(directory_ensure(sys_root, "devices"), PCI_ROOT_DIRECTORY);
+    vnode_t *root = sysfs_directory_ensure(sysfs_directory_ensure(sys_root, "devices"), PCI_ROOT_DIRECTORY);
     added->directory = root ? ramfs_mkdir(root, slot) : NULL;
     if (!added->directory) return 0;
     path_join(added->path, "/sys/devices/" PCI_ROOT_DIRECTORY, slot);
@@ -204,7 +204,7 @@ int sysfs_child_device_add(const sysfs_device_t *parent, const char *name, const
 
 int sysfs_character_device_add(const sysfs_device_t *device, const char *class_name, const char *name,
                                const char *device_node_name, uint32_t major, uint32_t minor) {
-    vnode_t *node = ramfs_mkdir(directory_ensure(device->directory, class_name), name);
+    vnode_t *node = ramfs_mkdir(sysfs_directory_ensure(device->directory, class_name), name);
     if (!node) return 0;
     char node_path[SYSFS_PATH_MAX], class_path[SYSFS_PATH_MAX];
     path_join(class_path, device->path, class_name);
@@ -231,21 +231,21 @@ int sysfs_character_device_add(const sysfs_device_t *device, const char *class_n
     path_join(class_path, "/sys/class", class_name);
     return attribute_add(node, "dev", device_number_line) && attribute_add(node, "uevent", uevent) &&
            link_add(node, "device", device->path) && link_add(node, "subsystem", class_path) &&
-           link_add(directory_ensure(directory_ensure(sys_root, "class"), class_name), name, node_path) &&
-           link_add(directory_ensure(directory_ensure(sys_root, "dev"), "char"), device_number, node_path);
+           link_add(sysfs_directory_ensure(sysfs_directory_ensure(sys_root, "class"), class_name), name, node_path) &&
+           link_add(sysfs_directory_ensure(sysfs_directory_ensure(sys_root, "dev"), "char"), device_number, node_path);
 }
 
 vnode_t *sysfs_class_directory_add(const char *device_path, const char *class_name, const char *name) {
-    vnode_t *directory = directory_ensure(sys_root, "devices");
+    vnode_t *directory = sysfs_directory_ensure(sys_root, "devices");
     char component[SYSFS_PATH_MAX];
     for (const char *cursor = device_path; *cursor && directory;) {
         uint32_t length = 0;
         while (*cursor && *cursor != '/' && length + 1 < SYSFS_PATH_MAX) component[length++] = *cursor++;
         component[length] = '\0';
         if (*cursor == '/') cursor++;
-        if (length) directory = directory_ensure(directory, component);
+        if (length) directory = sysfs_directory_ensure(directory, component);
     }
-    vnode_t *node = ramfs_mkdir(directory_ensure(directory, class_name), name);
+    vnode_t *node = ramfs_mkdir(sysfs_directory_ensure(directory, class_name), name);
     if (!node) return NULL;
     char device_directory[SYSFS_PATH_MAX], class_path[SYSFS_PATH_MAX], node_path[SYSFS_PATH_MAX];
     path_join(device_directory, "/sys/devices", device_path);
@@ -253,7 +253,7 @@ vnode_t *sysfs_class_directory_add(const char *device_path, const char *class_na
     path_join(node_path, class_path, name);
     path_join(class_path, "/sys/class", class_name);
     if (!link_add(node, "subsystem", class_path) ||
-        !link_add(directory_ensure(directory_ensure(sys_root, "class"), class_name), name, node_path)) return NULL;
+        !link_add(sysfs_directory_ensure(sysfs_directory_ensure(sys_root, "class"), class_name), name, node_path)) return NULL;
     return node;
 }
 
@@ -270,4 +270,14 @@ int64_t sysfs_text_read(const char *text, uint64_t text_length, void *buffer, ui
     if (length > text_length - offset) length = text_length - offset;
     for (uint64_t index = 0; index < length; index++) ((char *)buffer)[index] = text[offset + index];
     return (int64_t)length;
+}
+
+vnode_t *sysfs_system_cpu_directory(void) {
+    return sysfs_directory_ensure(sysfs_directory_ensure(sysfs_directory_ensure(sys_root, "devices"), "system"), "cpu");
+}
+
+void sysfs_numbered_name(char *name, const char *prefix, uint32_t number) {
+    text_t text = { name, 0, SYSFS_NUMBER_LINE_SIZE };
+    text_append(&text, prefix);
+    text_append_decimal(&text, number);
 }

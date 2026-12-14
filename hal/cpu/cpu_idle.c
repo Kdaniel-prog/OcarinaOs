@@ -186,12 +186,6 @@ static int64_t counter_read(vnode_t *vnode, void *buffer, uint64_t offset, uint6
 
 static vnode_ops_t counter_operations = { .read = counter_read };
 
-static vnode_t *directory_ensure(vnode_t *parent, const char *name) {
-    if (!parent) return NULL;
-    vnode_t *existing = ramfs_child(parent, name);
-    return existing ? existing : ramfs_mkdir(parent, name);
-}
-
 static void text_attribute_add(vnode_t *directory, const char *name, const char *text) {
     uint32_t length = 0;
     char line[CPU_IDLE_DESCRIPTION_LENGTH + 1];
@@ -208,7 +202,7 @@ static void number_attribute_add(vnode_t *directory, const char *name, uint64_t 
 static void state_directory_add(vnode_t *cpuidle, uint32_t cpu, int index) {
     char name[] = "state0";
     name[sizeof(name) - 2] = (char)('0' + index);
-    vnode_t *directory = directory_ensure(cpuidle, name);
+    vnode_t *directory = sysfs_directory_ensure(cpuidle, name);
     if (!directory) return;
     const cpu_idle_state_t *state = &states[index];
     text_attribute_add(directory, "name", state->name);
@@ -220,22 +214,10 @@ static void state_directory_add(vnode_t *cpuidle, uint32_t cpu, int index) {
     ramfs_create_node(directory, "time", VFS_TYPE_REG, &counter_operations, (void *)(key | ATTRIBUTE_TIME));
 }
 
-static void cpu_name(char *name, uint32_t cpu) {
-    const char prefix[] = "cpu";
-    uint32_t length = 0;
-    while (prefix[length]) { name[length] = prefix[length]; length++; }
-    char text[SYSFS_NUMBER_LINE_SIZE];
-    uint64_t digits = sysfs_decimal_line(text, cpu) - 1;
-    for (uint64_t index = 0; index < digits; index++) name[length++] = text[index];
-    name[length] = '\0';
-}
-
 void cpu_idle_sysfs_initialize(void) {
-    vnode_t *devices;
-    if (!ready || vfs_lookup("/sys/devices", &devices) != 0) return;
-    vnode_t *cpu_root = directory_ensure(directory_ensure(devices, "system"), "cpu");
-    vnode_release(devices);
-    vnode_t *driver = directory_ensure(cpu_root, "cpuidle");
+    if (!ready) return;
+    vnode_t *cpu_root = sysfs_system_cpu_directory();
+    vnode_t *driver = sysfs_directory_ensure(cpu_root, "cpuidle");
     if (driver) {
         text_attribute_add(driver, "current_driver", "acpi_idle");
         text_attribute_add(driver, "current_governor_ro", "menu");
@@ -243,8 +225,8 @@ void cpu_idle_sysfs_initialize(void) {
     for (uint32_t cpu = 0; cpu < cpu_count; cpu++) {
         if (!(per_cpu_online_mask & (1ull << cpu))) continue;
         char name[SYSFS_NUMBER_LINE_SIZE];
-        cpu_name(name, cpu);
-        vnode_t *cpuidle = directory_ensure(directory_ensure(cpu_root, name), "cpuidle");
+        sysfs_numbered_name(name, "cpu", cpu);
+        vnode_t *cpuidle = sysfs_directory_ensure(sysfs_directory_ensure(cpu_root, name), "cpuidle");
         for (int index = 0; cpuidle && index < state_count; index++) state_directory_add(cpuidle, cpu, index);
     }
 }

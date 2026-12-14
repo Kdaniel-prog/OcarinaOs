@@ -27,6 +27,13 @@ int sysfs_character_device_add(const sysfs_device_t *device, const char *class_n
 /* /sys/devices/<device_path>/<class>/<name> with its subsystem link and the /sys/class/<class>/<name> link; NULL on failure. */
 vnode_t *sysfs_class_directory_add(const char *device_path, const char *class_name, const char *name);
 
+/* Child directory of a sysfs directory, created when missing; NULL when parent is NULL or memory runs out. */
+vnode_t *sysfs_directory_ensure(vnode_t *parent, const char *name);
+/* /sys/devices/system/cpu, where cpuidle and cpufreq live. */
+vnode_t *sysfs_system_cpu_directory(void);
+/* "<prefix><number>" (cpu3, policy3); name holds SYSFS_NUMBER_LINE_SIZE bytes. */
+void     sysfs_numbered_name(char *name, const char *prefix, uint32_t number);
+
 /* Helpers for attributes whose read op formats a live value. */
 uint32_t sysfs_decimal_line(char *text, int64_t value);   // "value\n", text holds SYSFS_NUMBER_LINE_SIZE bytes
 int64_t  sysfs_text_read(const char *text, uint64_t text_length, void *buffer, uint64_t offset, uint64_t length);

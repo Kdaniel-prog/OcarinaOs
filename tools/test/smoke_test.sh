@@ -56,6 +56,7 @@ hardware_checks=(
     "[APIC] IOAPIC routing active|IOAPIC replaces the 8259 PIC"
     "[TIMER] tickless: no periodic tick on idle CPUs|one-shot LAPIC timer, no periodic tick when idle"
     "[IDLE] states: C1 (ACPI HLT)|idle driver: ACPI C-states, HLT when there is no _CST"
+    "[CPUFREQ] no HWP/CPPC|CPU frequency: without HWP or CPPC the firmware keeps the clock"
     "[PCI] ECAM configuration access|PCIe ECAM configuration access (MCFG)"
     "[SMP] 4 CPUs online|SMP: all 4 CPUs started"
     "[xHCI] controller ready|xHCI host controller"
