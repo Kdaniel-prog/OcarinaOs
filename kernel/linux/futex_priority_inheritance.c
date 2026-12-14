@@ -121,27 +121,38 @@ static int word_mark_waiters(uint64_t address, uint32_t current) {
 
 /* ── LOCK_PI, LOCK_PI2, TRYLOCK_PI (Linux futex_lock_pi) ── */
 
-/* The PI state the caller must wait on; NULL with *result 0 = taken without waiting, else an errno. */
-static futex_pi_state_t *lock_attempt(uint64_t address, futex_key_t key, int try_only, int *result) {
-    futex_bucket_t *bucket = futex_bucket_of(key);
+/* Who locks: the caller (LOCK_PI) or a requeued waiter (CMP_REQUEUE_PI, which never takes a free word for it). */
+typedef struct lock_request {
+    uint64_t    address;
+    futex_key_t key;
+    uint32_t    tid;
+    uint8_t     try_only;
+    uint8_t     requeue;
+} lock_request_t;
+
+/* The PI state the locker must wait on; NULL with *result 0 = taken without waiting, else an errno. */
+static futex_pi_state_t *lock_attempt(const lock_request_t *request, int *result) {
+    uint64_t address = request->address;
+    futex_bucket_t *bucket = futex_bucket_of(request->key);
     for (;;) {
         uint32_t current;
         if (get_user(current, address) < 0) { *result = -EFAULT; return NULL; }
-        if ((current & FUTEX_TID_MASK) == (uint32_t)current_tid()) { *result = -EDEADLK; return NULL; }
-        futex_pi_state_t *state = state_find(bucket, key);
+        if ((current & FUTEX_TID_MASK) == request->tid) { *result = -EDEADLK; return NULL; }
+        futex_pi_state_t *state = state_find(bucket, request->key);
         if (!state && !(current & FUTEX_TID_MASK)) {
-            *result = word_replace_owned(address, 0, (current & FUTEX_OWNER_DIED) | (uint32_t)current_tid());
+            if (request->requeue) { *result = -EAGAIN; return NULL; }
+            *result = word_replace_owned(address, 0, (current & FUTEX_OWNER_DIED) | request->tid);
             if (*result == -EAGAIN) continue;
             return NULL;
         }
-        if (try_only) { *result = -EAGAIN; return NULL; }
+        if (request->try_only) { *result = -EAGAIN; return NULL; }
         int changed = word_mark_waiters(address, current);
         if (changed < 0) { *result = changed; return NULL; }
         if (changed) continue;
         if (state) { *result = 0; return state; }
         linux_thread_t *owner = linux_thread_find((int32_t)(current & FUTEX_TID_MASK));
         if (!owner) { *result = -ESRCH; return NULL; }
-        state = state_create(bucket, key, owner);
+        state = state_create(bucket, request->key, owner);
         *result = state ? 0 : -ENOMEM;
         return state;
     }
@@ -172,7 +183,8 @@ static int64_t lock(uint64_t address, uint64_t deadline, int try_only) {
     futex_key_t key = futex_key_lookup(address);
     if (!key.address) return -EFAULT;
     int result;
-    futex_pi_state_t *state = lock_attempt(address, key, try_only, &result);
+    lock_request_t request = { .address = address, .key = key, .tid = (uint32_t)current_tid(), .try_only = (uint8_t)try_only };
+    futex_pi_state_t *state = lock_attempt(&request, &result);
     if (!state) return result;
     futex_waiter_t *waiter = &linux_current_thread()->futex_waiter;
     *waiter = (futex_waiter_t){ .key = key, .thread = sched_current() };
@@ -257,7 +269,9 @@ static int requeue_take_for(futex_bucket_t *bucket, futex_waiter_t *waiter, uint
 /* Moves a WAIT_REQUEUE_PI waiter onto the PI word as an ordinary PI waiter. */
 static int requeue_move(futex_bucket_t *bucket, futex_waiter_t *waiter, uint64_t target_address) {
     int result;
-    futex_pi_state_t *state = lock_attempt(target_address, waiter->requeue_target, 0, &result);
+    lock_request_t request = { .address = target_address, .key = waiter->requeue_target, .tid = (uint32_t)waiter_tid(waiter),
+                               .requeue = 1 };
+    futex_pi_state_t *state = lock_attempt(&request, &result);
     if (!state) return result < 0 ? result : -EAGAIN;
     spinlock_acquire(&bucket->lock);
     futex_bucket_remove(bucket, waiter);
