@@ -7,6 +7,11 @@
 #include "drm/drm.h"
 #include "mm/vmm.h"
 #include "mm/pmm.h"
+#include "core/kernel_services.h"
+#include "mm/heap.h"
+#include "lib/random.h"
+#include "sched/sched.h"
+#include "linux/wait.h"
 #include <stdint.h>
 
 #define POLLIN  0x001
@@ -28,6 +33,42 @@ static vnode_ops_t null_ops = {
     .read  = null_read,
     .write = null_write,
 };
+
+/* ── /dev/random, /dev/urandom (Linux 5.18+: both read the same generator, /dev/random waits until it is seeded) ── */
+#define RANDOM_DEVICE_MAJOR        1
+#define RANDOM_DEVICE_MINOR        8
+#define URANDOM_DEVICE_MINOR       9
+
+static int random_device_sleep(uint64_t deadline) {
+    sched_block_current(deadline);
+    return 0;
+}
+
+static int64_t urandom_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
+    (void)vnode; (void)offset;
+    random_bytes(buffer, length);
+    return (int64_t)length;
+}
+
+static int64_t random_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
+    while (!random_is_seeded()) random_collect_timer_entropy(random_device_sleep);
+    return urandom_read(vnode, buffer, offset, length);
+}
+
+/* Written data is mixed in without entropy credit, as on Linux. */
+static int64_t random_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
+    (void)vnode; (void)offset;
+    random_add_entropy(buffer, length, 0);
+    return (int64_t)length;
+}
+
+static vnode_ops_t random_operations  = { .read = random_read,  .write = random_write };
+static vnode_ops_t urandom_operations = { .read = urandom_read, .write = random_write };
+
+static void random_device_create(vnode_t *directory, const char *name, vnode_ops_t *operations, uint32_t minor) {
+    vnode_t *node = ramfs_create_node(directory, name, VFS_TYPE_CHR, operations, NULL);
+    if (node) node->represented_device = vfs_device_encode(RANDOM_DEVICE_MAJOR, minor);
+}
 
 /* ── /dev/zero ───────────────────────────────────────────────────── */
 
@@ -146,8 +187,8 @@ static uint64_t fb0_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) 
     return virt_to_phys(base) + offset;
 }
 
-static int fb0_poll(vnode_t *vn, int events) {
-    (void)vn;
+static int fb0_poll(vnode_t *vn, int events, poll_table_t *table) {
+    (void)vn; (void)table;
     int r = 0;
     if (events & POLLIN)  r |= POLLIN;
     if (events & POLLOUT) r |= POLLOUT;
@@ -187,6 +228,7 @@ static volatile uint32_t g_kbd_head = 0, g_kbd_tail = 0;
 
 static volatile input_event_t g_mouse_ring[INPUT_RING];
 static volatile uint32_t g_mouse_head = 0, g_mouse_tail = 0;
+static linux_wait_queue_t keyboard_queue, mouse_queue;   /* woken through the services thread */
 
 void devfs_kbd_push(uint16_t type, uint16_t code, int32_t value) {
     uint32_t next = (g_kbd_tail + 1) % INPUT_RING;
@@ -197,6 +239,8 @@ void devfs_kbd_push(uint16_t type, uint16_t code, int32_t value) {
     g_kbd_ring[g_kbd_tail].code      = code;
     g_kbd_ring[g_kbd_tail].value     = value;
     g_kbd_tail = next;
+    linux_wait_queue_wake_deferred(&keyboard_queue, POLLIN);
+    kernel_services_request(KERNEL_SERVICE_WAYLAND);
 }
 
 void devfs_mouse_push(uint16_t type, uint16_t code, int32_t value) {
@@ -208,6 +252,8 @@ void devfs_mouse_push(uint16_t type, uint16_t code, int32_t value) {
     g_mouse_ring[g_mouse_tail].code      = code;
     g_mouse_ring[g_mouse_tail].value     = value;
     g_mouse_tail = next;
+    linux_wait_queue_wake_deferred(&mouse_queue, POLLIN);
+    kernel_services_request(KERNEL_SERVICE_WAYLAND);
 }
 
 static int64_t evdev_read(volatile input_event_t *ring,
@@ -234,14 +280,16 @@ static int64_t event1_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) {
     return evdev_read(g_mouse_ring, &g_mouse_head, &g_mouse_tail, buf, len);
 }
 
-static int event0_poll(vnode_t *vn, int events) {
+static int event0_poll(vnode_t *vn, int events, poll_table_t *table) {
     (void)vn;
+    poll_wait(table, &keyboard_queue);
     if ((events & POLLIN) && g_kbd_head != g_kbd_tail) return POLLIN;
     return 0;
 }
 
-static int event1_poll(vnode_t *vn, int events) {
+static int event1_poll(vnode_t *vn, int events, poll_table_t *table) {
     (void)vn;
+    poll_wait(table, &mouse_queue);
     if ((events & POLLIN) && g_mouse_head != g_mouse_tail) return POLLIN;
     return 0;
 }
@@ -255,17 +303,15 @@ static vnode_ops_t event1_ops = { .read = event1_read, .write = null_write, .pol
  * get a writable view of the same physical memory.
  * ──────────────────────────────────────────────────────────────────── */
 
-#define SHM_MAX      16
-#define SHM_NAME_MAX 64
+#define SHM_NAME_MAX  64
+#define SHM_PAGE_SIZE 4096
 
 typedef struct {
     char     name[SHM_NAME_MAX];
     uint64_t phys_base;
     uint64_t size;
-    int      in_use;
 } shm_obj_t;
 
-static shm_obj_t  g_shm_objs[SHM_MAX];
 static vnode_t   *g_shm_dir = (void*)0;
 
 static uint64_t shm_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) {
@@ -275,7 +321,17 @@ static uint64_t shm_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) 
     return obj->phys_base + offset;
 }
 
+/* unlink /dev/shm/<name>: the pages go with the last open file or mapping. */
+static void shm_release(vnode_t *vn) {
+    if (!vnode_release_finish(vn) || vn->link_count) return;
+    shm_obj_t *object = vn->private;
+    pmm_free_contiguous((void *)object->phys_base, object->size / SHM_PAGE_SIZE);
+    kfree(object);
+    kfree(vn);
+}
+
 static vnode_ops_t shm_ops = {
+    .release   = shm_release,
     .read      = null_read,
     .write     = null_write,
     .mmap_phys = shm_mmap_phys,
@@ -284,32 +340,23 @@ static vnode_ops_t shm_ops = {
 vnode_t *devfs_shm_create(const char *name, uint64_t size) {
     if (!name || !size || !g_shm_dir) return (void*)0;
 
-    /* Find a free slot */
-    shm_obj_t *obj = (void*)0;
-    for (int i = 0; i < SHM_MAX; i++) {
-        if (!g_shm_objs[i].in_use) { obj = &g_shm_objs[i]; break; }
-    }
-    if (!obj) { serial_puts("[SHM] pool exhausted\n"); return (void*)0; }
+    shm_obj_t *object = kmalloc(sizeof(shm_obj_t));
+    uint64_t page_count = (size + SHM_PAGE_SIZE - 1) / SHM_PAGE_SIZE;
+    void *physical = object ? pmm_alloc_contiguous(page_count) : (void*)0;
+    if (!physical) { kfree(object); serial_puts("[SHM] out of memory\n"); return (void*)0; }
 
-    uint64_t n_pages = (size + 4095) / 4096;
-    void *phys = pmm_alloc_contiguous(n_pages);
-    if (!phys) { serial_puts("[SHM] OOM\n"); return (void*)0; }
+    uint8_t *bytes = (uint8_t *)phys_to_virt((uint64_t)physical);
+    for (uint64_t index = 0; index < page_count * SHM_PAGE_SIZE; index++) bytes[index] = 0;
+    object->phys_base = (uint64_t)physical;
+    object->size      = page_count * SHM_PAGE_SIZE;
 
-    /* Zero via HHDM */
-    uint8_t *kva = (uint8_t *)phys_to_virt((uint64_t)phys);
-    for (uint64_t i = 0; i < n_pages * 4096; i++) kva[i] = 0;
+    int length = 0;
+    while (length < SHM_NAME_MAX - 1 && name[length]) { object->name[length] = name[length]; length++; }
+    object->name[length] = '\0';
 
-    obj->in_use    = 1;
-    obj->phys_base = (uint64_t)phys;
-    obj->size      = n_pages * 4096;
-
-    int j = 0;
-    while (j < SHM_NAME_MAX - 1 && name[j]) { obj->name[j] = name[j]; j++; }
-    obj->name[j] = '\0';
-
-    vnode_t *vn = ramfs_create_node(g_shm_dir, obj->name, VFS_TYPE_CHR, &shm_ops, obj);
-    if (!vn) { obj->in_use = 0; return (void*)0; }
-    return vn;
+    vnode_t *vnode = ramfs_create_node(g_shm_dir, object->name, VFS_TYPE_CHR, &shm_ops, object);
+    if (!vnode) { pmm_free_contiguous(physical, page_count); kfree(object); return (void*)0; }
+    return vnode;
 }
 
 /* ── Public init ─────────────────────────────────────────────────── */
@@ -318,6 +365,8 @@ void devfs_init(vnode_t *dev_dir) {
     clipboard_init();
     ramfs_create_node(dev_dir, "null",      VFS_TYPE_CHR, &null_ops,      NULL);
     ramfs_create_node(dev_dir, "zero",      VFS_TYPE_CHR, &zero_ops,      NULL);
+    random_device_create(dev_dir, "random", &random_operations, RANDOM_DEVICE_MINOR);
+    random_device_create(dev_dir, "urandom", &urandom_operations, URANDOM_DEVICE_MINOR);
     ramfs_create_node(dev_dir, "serial",    VFS_TYPE_CHR, &serial_ops,    NULL);
     ramfs_create_node(dev_dir, "clipboard", VFS_TYPE_CHR, &clipboard_ops, NULL);
     ramfs_create_node(dev_dir, "fb0",       VFS_TYPE_CHR, &fb0_ops,       NULL);

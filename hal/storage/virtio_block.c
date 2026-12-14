@@ -1,26 +1,27 @@
-/* hal/storage/virtio_block.c — virtio-blk over the shared modern virtio-pci transport, one polled request queue (see docs/drivers/storage.md). */
+/* hal/storage/virtio_block.c — virtio-blk over the shared modern virtio-pci transport, one interrupt-driven request queue (see docs/drivers/storage.md). */
 #include "virtio_block.h"
 #include "block/block.h"
 #include "bus/virtio.h"
-#include "cpu/poll.h"
 #include "mm/dma.h"
 #include "platform/serial.h"
+#include "../../kernel/sched/sched.h"
 #include <stddef.h>
 
 #define VIRTIO_BLOCK_DEVICE_TRANSITIONAL  0x1001
 #define VIRTIO_BLOCK_DEVICE_MODERN        0x1042
 #define VIRTIO_BLOCK_FEATURE_READ_ONLY    (1u << 5)
+#define VIRTIO_BLOCK_FEATURE_FLUSH        (1u << 9)
 
 #define VIRTQUEUE_ENTRIES                 16
 #define VIRTIO_REQUEST_STATUS_OFFSET      16
 
 #define VIRTIO_BLOCK_REQUEST_IN           0
 #define VIRTIO_BLOCK_REQUEST_OUT          1
+#define VIRTIO_BLOCK_REQUEST_FLUSH        4
 #define VIRTIO_BLOCK_STATUS_OK            0
 #define VIRTIO_BLOCK_STATUS_PENDING       0xFF
 #define VIRTIO_BLOCK_SECTOR_SIZE          512
 #define VIRTIO_BLOCK_DEVICE_MAXIMUM       4
-#define VIRTIO_REQUEST_TIMEOUT_MICROSECONDS 5000000
 
 typedef struct {
     uint32_t type;
@@ -32,6 +33,8 @@ typedef struct {
     virtio_device_t transport;
     virtqueue_t     queue;
     dma_buffer_t    request_page;          /* request header, then the status byte */
+    wait_queue_t    completion_wait_queue;
+    int             failed;                /* a request timed out: the device was reset and stays offline */
 } virtio_block_device_t;
 
 static virtio_block_device_t virtio_block_devices[VIRTIO_BLOCK_DEVICE_MAXIMUM];
@@ -44,7 +47,23 @@ static void virtio_block_set_descriptor(volatile virtqueue_descriptor_t *descrip
     descriptor->next = next;
 }
 
-/* Queues a three-descriptor request (header, data, status) and polls the used ring for its completion. */
+static void virtio_block_interrupt(void *context) {
+    virtio_block_device_t *device = context;
+    wait_queue_wake_all(&device->completion_wait_queue);
+}
+
+static int virtio_block_request_completed(void *context) {
+    return virtio_transport_queue_has_used(&((virtio_block_device_t *)context)->queue);
+}
+
+/* After a completed reset the device no longer uses the queue or the buffers (virtio 1.2 section 2.4); the disk stays offline. */
+static int virtio_block_abandon(virtio_block_device_t *device) {
+    serial_puts("[virtio-blk] request timed out, device reset and taken offline\n");
+    device->failed = 1;
+    return virtio_transport_reset(&device->transport) ? -1 : BLOCK_TRANSFER_DEVICE_STUCK;
+}
+
+/* Queues a three-descriptor request (header, data, status) and sleeps until the used-ring interrupt. */
 static int virtio_block_request(block_device_t *block_device, uint64_t first_sector, uint32_t sector_count,
                                 uint64_t buffer_physical_address, uint32_t request_type) {
     virtio_block_device_t *device = (virtio_block_device_t *)block_device->driver_data;
@@ -53,21 +72,25 @@ static int virtio_block_request(block_device_t *block_device, uint64_t first_sec
     virtio_block_request_header_t *header = (virtio_block_request_header_t *)request_bytes;
     volatile uint8_t *status = request_bytes + VIRTIO_REQUEST_STATUS_OFFSET;
     uint64_t request_physical = device->request_page.physical_address;
+    if (device->failed) return -1;
 
     header->type = request_type;
     header->reserved = 0;
     header->sector = first_sector;
     *status = VIRTIO_BLOCK_STATUS_PENDING;
     uint16_t data_flags = VIRTQUEUE_DESCRIPTOR_NEXT | (request_type == VIRTIO_BLOCK_REQUEST_IN ? VIRTQUEUE_DESCRIPTOR_WRITE : 0);
+    uint16_t status_index = sector_count ? 2 : 1;   /* a flush has no data descriptor */
     virtio_block_set_descriptor(&queue->descriptors[0], request_physical, sizeof(*header), VIRTQUEUE_DESCRIPTOR_NEXT, 1);
-    virtio_block_set_descriptor(&queue->descriptors[1], buffer_physical_address, sector_count * VIRTIO_BLOCK_SECTOR_SIZE, data_flags, 2);
-    virtio_block_set_descriptor(&queue->descriptors[2], request_physical + VIRTIO_REQUEST_STATUS_OFFSET, 1, VIRTQUEUE_DESCRIPTOR_WRITE, 0);
+    if (sector_count)
+        virtio_block_set_descriptor(&queue->descriptors[1], buffer_physical_address, sector_count * VIRTIO_BLOCK_SECTOR_SIZE, data_flags, 2);
+    virtio_block_set_descriptor(&queue->descriptors[status_index], request_physical + VIRTIO_REQUEST_STATUS_OFFSET, 1, VIRTQUEUE_DESCRIPTOR_WRITE, 0);
     virtio_transport_queue_make_available(queue, 0);
     virtio_transport_queue_notify(queue);
 
     uint32_t descriptor_index, length;
-    if (!POLL_UNTIL(virtio_transport_queue_has_used(queue), VIRTIO_REQUEST_TIMEOUT_MICROSECONDS)) return -1;
-    virtio_transport_queue_next_used(queue, &descriptor_index, &length);
+    if (!block_command_wait(&device->completion_wait_queue, virtio_block_request_completed, device, 0) ||
+        !virtio_transport_queue_next_used(queue, &descriptor_index, &length) || descriptor_index != 0)
+        return virtio_block_abandon(device);
     return *status == VIRTIO_BLOCK_STATUS_OK ? 0 : -1;
 }
 
@@ -79,6 +102,19 @@ static int virtio_block_write(block_device_t *device, uint64_t first_sector, uin
     return virtio_block_request(device, first_sector, sector_count, buffer_physical_address, VIRTIO_BLOCK_REQUEST_OUT);
 }
 
+static int virtio_block_flush(block_device_t *device) {
+    return virtio_block_request(device, 0, 0, 0, VIRTIO_BLOCK_REQUEST_FLUSH);
+}
+
+static int virtio_block_setup(const pci_device_t *pci_device, virtio_block_device_t *device, int64_t *features) {
+    *features = virtio_transport_negotiate(&device->transport, VIRTIO_BLOCK_FEATURE_READ_ONLY | VIRTIO_BLOCK_FEATURE_FLUSH);
+    if (*features < 0 || !virtio_transport_attach_interrupt(pci_device, &device->transport, virtio_block_interrupt, device)) return 0;
+    if (!dma_allocate(1, &device->request_page)) return 0;
+    if (virtio_transport_setup_queue(&device->transport, 0, VIRTQUEUE_ENTRIES, &device->queue)) return 1;
+    dma_free(device->request_page.physical_address, 1);
+    return 0;
+}
+
 static void virtio_block_initialize_device(const pci_device_t *pci_device) {
     if (virtio_block_devices_used >= VIRTIO_BLOCK_DEVICE_MAXIMUM) return;
     virtio_block_device_t *device = &virtio_block_devices[virtio_block_devices_used];
@@ -87,10 +123,9 @@ static void virtio_block_initialize_device(const pci_device_t *pci_device) {
         return;
     }
     pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
-    int64_t features = virtio_transport_negotiate(&device->transport, VIRTIO_BLOCK_FEATURE_READ_ONLY);
-    if (features < 0 || !virtio_transport_setup_queue(&device->transport, 0, VIRTQUEUE_ENTRIES, &device->queue) ||
-        !dma_allocate(1, &device->request_page)) {
-        virtio_transport_set_failed(&device->transport);
+    int64_t features;
+    if (!virtio_block_setup(pci_device, device, &features)) {
+        virtio_transport_release(pci_device, &device->transport);
         serial_puts("[virtio-blk] device setup failed\n");
         return;
     }
@@ -104,6 +139,7 @@ static void virtio_block_initialize_device(const pci_device_t *pci_device) {
         .sector_count = capacity[0] | ((uint64_t)capacity[1] << 32),
         .read = virtio_block_read,
         .write = (features & VIRTIO_BLOCK_FEATURE_READ_ONLY) ? NULL : virtio_block_write,
+        .flush = (features & VIRTIO_BLOCK_FEATURE_FLUSH) ? virtio_block_flush : NULL,
         .driver_data = device,
     };
     block_device_name_with_letter(description.name, "vd");

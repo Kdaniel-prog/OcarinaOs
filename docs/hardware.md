@@ -5,19 +5,19 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ writt
 ## Matrix
 | Class | Device | Status | Notes |
 |-------|--------|--------|-------|
-| Platform | x86_64 GDT/TSS (per CPU), IDT, PIT | ✅ | the PIT only calibrates the LAPIC timer; the 8259 PIC is masked |
-| Platform | Local APIC, IOAPIC, LAPIC timer, MSI/MSI-X | ✅ | ISA IRQs go through the IOAPIC with MADT overrides; the LAPIC timer drives the 100 Hz tick. The MSI/MSI-X API was checked by hand, and no driver uses it yet. See [drivers/platform.md](drivers/platform.md) |
-| Platform | ACPI tables (MADT, FADT, MCFG, HPET), power off/reboot | ✅ | no AML interpreter: S5 comes from a DSDT scan; no `_PRT` (so no PCI INTx) and no SCI events |
-| Platform | SMP (multiple cores) | 🟡 | every CPU starts and initializes (q35 `-smp 4`), but threads run on the bootstrap CPU only |
-| Platform | HPET, CMOS RTC | ❌ | the HPET address is parsed only |
+| Platform | x86_64 GDT/TSS (per CPU), IDT, PIT | ✅ | the PIT only calibrates the TSC, HPET and LAPIC timer at boot; the 8259 PIC is masked |
+| Platform | Local APIC, IOAPIC, LAPIC timer, MSI/MSI-X | ✅ | ISA IRQs go through the IOAPIC with MADT overrides; the LAPIC timer is one-shot (TSC-deadline mode when available), with no periodic tick on idle CPUs. Every PCI driver takes MSI-X, MSI or INTx through `pci_attach_interrupt` (`make test` step 11 checks the choice per device). See [drivers/platform.md](drivers/platform.md) |
+| Platform | ACPI tables (MADT, FADT, MCFG, HPET), power off/reboot | ✅ | uACPI 7.0.0 AML interpreter: namespace loaded at boot, PCI INTx routed through `_PRT` and link devices (`make test` step 17). S5 still comes from a DSDT scan; no SCI events (power button, lid, battery) and no `_SRS` yet (PWR-1) |
+| Platform | SMP (multiple cores) | ✅ | threads run on every CPU: per-CPU EEVDF run queues, reschedule and TLB shootdown IPIs, affinity (q35 `-smp 4`, `make test` step 10). Kernel code is serialized by one kernel lock. See [scheduler.md](scheduler.md) |
+| Platform | HPET, CMOS RTC | ✅ | the HPET main counter is the clock source when the TSC is not invariant; the CMOS RTC sets `CLOCK_REALTIME` at boot. No RTC writes, alarms or HPET timers (comparators) yet |
 | Bus | PCI configuration space | ✅ | shared driver `hal/bus/pci`: enumeration through bridges, BARs, capabilities, PCIe ECAM (MCFG) with port I/O fallback, MSI/MSI-X |
-| Bus | virtio-pci (modern, virtio 1.x) | ✅ | shared transport `hal/bus/virtio` used by virtio-blk and virtio-net |
+| Bus | virtio-pci (modern, virtio 1.x) | ✅ | shared transport `hal/bus/virtio` used by virtio-blk, virtio-net and virtio-snd; MSI-X or INTx |
 | Display | Firmware framebuffer (Limine GOP/VBE) | ✅ | |
 | Display | Bochs BGA (QEMU `-vga std`) | ✅ | |
 | Display | VirtIO-GPU 2D (QEMU `-vga virtio`) | ✅ | modern + legacy transport, firmware framebuffer scanout. UEFI needs `virtio-vga`. Bare `virtio-gpu-pci` gives OVMF no framebuffer ([drivers/graphics.md](drivers/graphics.md)) |
 | Display | DRM/KMS `/dev/dri/card0` + `renderD128` | ✅ | Linux DRM ABI: dumb buffers, SETCRTC, ADDFB/ADDFB2, PAGE_FLIP events, DIRTYFB, PRIME, virtgpu ioctls. No atomic, planes or cursor yet |
-| Display | VirtIO-GPU 3D: virgl (OpenGL) | ✅ | CTX_CREATE, fenced SUBMIT_3D, 3D transfers verified with `virtio-vga-gl`; synchronous fences, polled. Mesa not run yet (needs H5 ABI pieces) |
-| Display | VirtIO-GPU 3D: Venus (Vulkan) | ❌ | needs blob resources + host-visible memory |
+| Display | VirtIO-GPU 3D: virgl (OpenGL) | ✅ | unmodified Mesa renders OpenGL ES through virgl (step 13); commands sleep on MSI-X; fences still synchronous |
+| Display | VirtIO-GPU 3D: Venus (Vulkan) | ✅ | Mesa's Venus ICD renders and reads back a Vulkan triangle in step 13; host needs QEMU 9.2+ with `venus=true` and virglrenderer 1.0+ built with Venus and its render server (`virgl_render_server`) |
 | Display | AMD Radeon, NVIDIA GeForce, Intel graphics | ❌ | see "GPU drivers" below |
 | Network | Network interface layer (`kernel/net/core/network_interface`) | ✅ | drivers register send/poll/link callbacks; the stack binds to the first interface with link. Details: [drivers/network.md](drivers/network.md) |
 | Network | Intel e1000 (8254x, QEMU default) | ✅ | DHCP lease verified in tests |
@@ -27,20 +27,20 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ writt
 | Network | Intel I217/I218/I219 (e1000e, PCH) | ⚠️ | written, untested: no ULP/LANPHYPC handling yet, see [drivers/network.md](drivers/network.md) |
 | Network | Realtek RTL8111/8168/8125 (r8169 family) | ⚠️ | written to the Linux r8169 layout, untested (QEMU can't emulate it) |
 | Network | Intel I225/I226 (igc) | ⚠️ | written to the Linux igc layout, untested (QEMU can't emulate it) |
-| Network | Wi-Fi (Intel AX2xx etc.) | 🟡 | detection only; drivers come with the Linux driver compatibility layer (H7) |
+| Network | Wi-Fi (Intel AX2xx etc.) | 🟡 | default kernel: detection only. Linux-compat ISO: upstream cfg80211 + mac80211 run, `mac80211_hwsim` radios register (smoke step 14); `iwlwifi`, `rtw88`, `rtw89`, `mt76` compile but are not linked; no userspace configuration yet (H7, [plan](drivers/linux-driver-compatibility.md#stage-3-wi-fi)) |
 | Network | Bluetooth (HCI over USB) | 🟡 | HCI Reset, Read BD_ADDR, inquiry behind `bt_scan()`. **Untested**: QEMU has no Bluetooth device. No pairing, L2CAP or vendor firmware (Intel/Realtek). See [drivers/usb.md](drivers/usb.md) |
 | Storage | ATA PIO | ✅ | legacy primary IDE channel, 28-bit LBA; checked by hand with an IDE disk, not in `make test` ([drivers/storage.md](drivers/storage.md)) |
-| Storage | Block device layer (`kernel/block`) | ✅ | registry, bounce-buffered sector I/O, boot self-test of sector 0 |
-| Storage | AHCI (SATA) | ✅ | HBA reset, READ/WRITE DMA EXT, polled. No ATAPI, no NCQ |
-| Storage | NVMe | ✅ | admin queues + one I/O queue pair, PRP lists, polled. **The norm on real PCs** |
-| Storage | virtio-blk | ✅ | modern virtio-pci transport, one polled queue |
+| Storage | Block device layer (`kernel/block`) | ✅ | registry, bounce-buffered sector I/O under a sleeping lock, unregister on hot-unplug, boot self-test of sector 0 |
+| Storage | AHCI (SATA) | ✅ | HBA reset, READ/WRITE DMA EXT, interrupt-driven. No ATAPI, no NCQ |
+| Storage | NVMe | ✅ | admin queues + one I/O queue pair, PRP lists, interrupt-driven; a timed-out command resets the controller and is retried (`make test` step 17). **The norm on real PCs** |
+| Storage | virtio-blk | ✅ | modern virtio-pci transport, one interrupt-driven queue |
 | Input | PS/2 keyboard + mouse | ✅ | |
 | Input | USB HID boot keyboard + mouse | ✅ | verified in tests (`usb-kbd`, `usb-mouse`); feeds the PS/2 input path and `/dev/input/event*`. No autorepeat or LEDs yet |
-| Input | USB gamepads, tablets, other report-protocol HID | ❌ | needs a HID report descriptor parser |
-| USB | xHCI host controller, hubs, hotplug | ✅ | polled from `kernel_services_thread` until MSI exists. Hubs and hotplug verified by hand. See [drivers/usb.md](drivers/usb.md) |
-| USB | Mass storage (Bulk-Only + SCSI) | 🟡 | read-only `usb_storage_read_sectors()`, verified by hand with `usb-storage`; not yet hooked into the block layer |
-| Audio | Intel HDA | ✅ | CORB/RIRB, widget graph walk, BDL playback + capture DMA, volume. Polled, no `/dev/snd` yet ([drivers/audio.md](drivers/audio.md)) |
-| Audio | virtio-snd | ❌ | |
+| Input | USB gamepads, joysticks, tablets, other report-protocol HID | ✅ | HID report descriptor parser, one `/dev/input/eventN` per device with EV_ABS absinfo; `usb-tablet` in `make test` step 11, joystick mapping by a boot self-test. Xbox pads (xpad) are INP-2. See [drivers/input.md](drivers/input.md) |
+| USB | xHCI host controller, hubs, hotplug | ✅ | interrupt-driven (MSI-X, 1 ms moderation). Hot-unplug in `make test` step 11; hubs verified by hand. See [drivers/usb.md](drivers/usb.md) |
+| USB | Mass storage (Bulk-Only + SCSI) | ✅ | block device `sdX` with READ(10)/WRITE(10), unregistered on hot-unplug (`make test` step 11), Bulk-Only reset recovery (step 17). No UAS, one LUN, 2 TB limit |
+| Audio | Intel HDA | ✅ | every controller and codec (one card per codec, analog cards before HDMI-only ones), CORB/RIRB, widget graph walk, BDL playback + capture DMA, period interrupts over MSI or INTx, mixer controls. ALSA `/dev/snd` (controlC<n>, pcmC<n>D0p/c, timer); two controllers play in `make test` step 17. HDMI audio setup (ELD, infoframes) is missing ([drivers/audio.md](drivers/audio.md)) |
+| Audio | virtio-snd | ✅ | PCM playback + capture through the same ALSA nodes, MSI-X; `make test` step 11 ([drivers/audio.md](drivers/audio.md)) |
 
 ## Priority order for real hardware
 1. Shared PCI/PCIe driver + APIC/IOAPIC + MSI-X + ACPI. Every other driver depends on these. Done in phase H1, except running threads on all cores.
@@ -63,5 +63,21 @@ OcarinaOs follows the same plan (phase H7; stage 1 works: the shim runs Linux's 
 | AMD | Linux `amdgpu` + AMD firmware | Mesa RADV / radeonsi |
 | Intel | Linux `i915` / `xe` | Mesa ANV / iris |
 | NVIDIA | NVIDIA open kernel modules (Turing and newer) | Mesa NVK, or NVIDIA's proprietary userspace |
+
+### Plan for real GPUs (owner, 2026-12-13)
+No GPU driver means no games on real PCs: the biggest risk of the project. It is removed step by step
+(tickets GPU-0..GPU-5 in [backlog.md](backlog.md#kernel-distributions-and-real-gpus-owner-2026-12-13)):
+1. **Fallback that works now:** the desktop runs on the UEFI framebuffer with Mesa's software renderers (llvmpipe for
+   OpenGL, lavapipe for Vulkan, so DXVK works too, slowly). And OcarinaOs Desktop runs on the Linux kernel (roadmap D1).
+2. **Hardware lab first (GPU-0):** WSL2 cannot pass a GPU through. A Linux PC with an IOMMU and a cheap AMD card boots
+   OcarinaOs in QEMU with VFIO passthrough, so real-GPU tests run automatically; bare-metal USB boots log over the network.
+3. **Upstream DRM core in the shim, tested in QEMU (GPU-1):** run Linux's DRM core, TTM, dma-buf, dma-fence and
+   drm_sched, plus Linux's own `virtio_gpu` driver, through the compatibility layer. This proves the whole DRM surface
+   without real hardware; then each GPU driver only adds its own APIs. One DRM implementation remains afterwards.
+4. **AMD first (GPU-2):** `amdgpu` is open, FreeBSD's drm-kmod already runs it through LinuxKPI, Mesa RADV is the best
+   Vulkan driver for Proton, and most handhelds use AMD. Firmware from linux-firmware (redistributable).
+5. **Intel next (GPU-3):** `i915`/`xe` for laptops, tested on a bare-metal laptop.
+6. **NVIDIA (GPU-4):** the NVIDIA open kernel modules (Turing and newer, MIT/GPL); userspace either NVIDIA's own
+   (a plain Linux program on our ABI) or Mesa NVK.
 
 Until then, 3D runs in QEMU through VirtIO-GPU, which uses the host's GPU.

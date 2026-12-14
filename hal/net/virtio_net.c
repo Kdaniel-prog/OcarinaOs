@@ -1,8 +1,9 @@
-/* hal/net/virtio_net.c — virtio-net over the shared modern virtio-pci transport, polled RX/TX virtqueues (see docs/drivers/network.md). */
+/* hal/net/virtio_net.c — virtio-net over the shared modern virtio-pci transport, interrupt-driven receive queue (see docs/drivers/network.md). */
 #include "network_driver.h"
 #include "network_interface.h"
 #include "bus/virtio.h"
 #include "../../kernel/mm/heap.h"
+#include "core/net.h"
 #include <stddef.h>
 
 #define VIRTIO_NET_TRANSITIONAL_DEVICE_ID  0x1000
@@ -17,7 +18,10 @@
 #define VIRTIO_NET_HEADER_LENGTH           12   /* struct virtio_net_hdr with num_buffers, always present with VERSION_1 */
 
 typedef struct {
+    const pci_device_t *pci_device;
     virtio_device_t transport;
+    dma_buffer_t    receive_memory;
+    dma_buffer_t    transmit_memory;
     int             has_link_status;
     virtqueue_t     receive_queue;
     virtqueue_t     transmit_queue;
@@ -33,12 +37,24 @@ static void virtio_net_reclaim_transmitted(virtio_net_device_t *device) {
         if (descriptor_index < device->transmit_queue.size) device->transmit_busy[descriptor_index] = 0;
 }
 
+/* A full ring asks for a used-buffer interrupt, so the stack's transmit backlog moves on without polling. */
+static int virtio_net_transmit_slot_free(virtio_net_device_t *device) {
+    virtio_net_reclaim_transmitted(device);
+    if (device->transmit_busy[device->transmit_next]) {
+        virtio_transport_queue_allow_interrupts(&device->transmit_queue);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);   // the flag must be visible before the used ring is read again
+        virtio_net_reclaim_transmitted(device);
+        if (device->transmit_busy[device->transmit_next]) return 0;
+    }
+    virtio_transport_queue_suppress_interrupts(&device->transmit_queue);
+    return 1;
+}
+
 static int virtio_net_send(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
     virtio_net_device_t *device = interface->driver_context;
     virtqueue_t *queue = &device->transmit_queue;
-    virtio_net_reclaim_transmitted(device);
+    if (!virtio_net_transmit_slot_free(device)) return -1;
     uint16_t descriptor_index = device->transmit_next;
-    if (device->transmit_busy[descriptor_index]) return -1;
     uint8_t *buffer = device->transmit_buffers + (uint32_t)descriptor_index * NETWORK_BUFFER_SIZE;
     for (int offset = 0; offset < VIRTIO_NET_HEADER_LENGTH; offset++) buffer[offset] = 0;
     queue->descriptors[descriptor_index].length = VIRTIO_NET_HEADER_LENGTH + network_copy_frame(buffer + VIRTIO_NET_HEADER_LENGTH, frame, length);
@@ -79,37 +95,55 @@ static const network_driver_operations_t virtio_net_operations = {
 };
 
 /* Points every descriptor of a queue at its own 2 KB buffer; receive buffers are device-writable. */
-static int virtio_net_attach_buffers(virtqueue_t *queue, uint8_t **buffers, uint16_t descriptor_flags) {
-    dma_buffer_t memory;
-    if (!network_dma_allocate((uint64_t)queue->size * NETWORK_BUFFER_SIZE, NETWORK_DMA_ANY_ADDRESS, &memory)) return 0;
-    *buffers = memory.virtual_address;
+static int virtio_net_attach_buffers(virtqueue_t *queue, dma_buffer_t *memory, uint8_t **buffers, uint16_t descriptor_flags) {
+    if (!network_dma_allocate((uint64_t)queue->size * NETWORK_BUFFER_SIZE, NETWORK_DMA_ANY_ADDRESS, memory)) return 0;
+    *buffers = memory->virtual_address;
     for (uint16_t index = 0; index < queue->size; index++) {
-        queue->descriptors[index].address = memory.physical_address + (uint64_t)index * NETWORK_BUFFER_SIZE;
+        queue->descriptors[index].address = memory->physical_address + (uint64_t)index * NETWORK_BUFFER_SIZE;
         queue->descriptors[index].length = NETWORK_BUFFER_SIZE;
         queue->descriptors[index].flags = descriptor_flags;
     }
     return 1;
 }
 
+static void virtio_net_interrupt(void *context) {
+    (void)context;
+    network_request_service();
+}
+
 static int virtio_net_setup(virtio_net_device_t *device) {
     int64_t features = virtio_transport_negotiate(&device->transport, VIRTIO_NET_FEATURE_MAC | VIRTIO_NET_FEATURE_STATUS);
     if (features < 0 || !(features & VIRTIO_NET_FEATURE_MAC)) return 0;
     device->has_link_status = (features & VIRTIO_NET_FEATURE_STATUS) != 0;
-    if (!virtio_transport_setup_queue(&device->transport, VIRTIO_NET_RECEIVE_QUEUE, VIRTIO_NET_QUEUE_SIZE, &device->receive_queue) ||
+    if (!virtio_transport_attach_interrupt(device->pci_device, &device->transport, virtio_net_interrupt, device) ||
+        !virtio_transport_setup_queue(&device->transport, VIRTIO_NET_RECEIVE_QUEUE, VIRTIO_NET_QUEUE_SIZE, &device->receive_queue) ||
         !virtio_transport_setup_queue(&device->transport, VIRTIO_NET_TRANSMIT_QUEUE, VIRTIO_NET_QUEUE_SIZE, &device->transmit_queue) ||
-        !virtio_net_attach_buffers(&device->receive_queue, &device->receive_buffers, VIRTQUEUE_DESCRIPTOR_WRITE) ||
-        !virtio_net_attach_buffers(&device->transmit_queue, &device->transmit_buffers, 0))
+        !virtio_net_attach_buffers(&device->receive_queue, &device->receive_memory, &device->receive_buffers, VIRTQUEUE_DESCRIPTOR_WRITE) ||
+        !virtio_net_attach_buffers(&device->transmit_queue, &device->transmit_memory, &device->transmit_buffers, 0))
         return 0;
+    virtio_transport_queue_suppress_interrupts(&device->transmit_queue);
     for (uint16_t index = 0; index < device->receive_queue.size; index++) virtio_transport_queue_make_available(&device->receive_queue, index);
     virtio_transport_set_driver_ok(&device->transport);
     virtio_transport_queue_notify(&device->receive_queue);
     return 1;
 }
 
+static void virtio_net_release(virtio_net_device_t *device) {
+    virtio_transport_release(device->pci_device, &device->transport);
+    uint64_t receive_size = (uint64_t)device->receive_queue.size * NETWORK_BUFFER_SIZE;
+    uint64_t transmit_size = (uint64_t)device->transmit_queue.size * NETWORK_BUFFER_SIZE;
+    if (device->receive_memory.physical_address) network_dma_free(&device->receive_memory, receive_size);
+    if (device->transmit_memory.physical_address) network_dma_free(&device->transmit_memory, transmit_size);
+    virtio_transport_free_queue(&device->receive_queue);
+    virtio_transport_free_queue(&device->transmit_queue);
+    kfree(device);
+}
+
 static void virtio_net_attach(const pci_device_t *pci_device) {
     virtio_net_device_t *device = kmalloc(sizeof(virtio_net_device_t));
     if (!device) { network_driver_report_failure("virtio-net", "out of memory"); return; }
     for (size_t offset = 0; offset < sizeof(virtio_net_device_t); offset++) ((uint8_t *)device)[offset] = 0;
+    device->pci_device = pci_device;
     if (!virtio_transport_map_regions(pci_device, &device->transport)) {
         network_driver_report_failure("virtio-net", "no modern virtio-pci capabilities");
         kfree(device);
@@ -117,15 +151,16 @@ static void virtio_net_attach(const pci_device_t *pci_device) {
     }
     pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     if (!virtio_net_setup(device)) {
-        virtio_transport_set_failed(&device->transport);
         network_driver_report_failure("virtio-net", "device setup failed");
-        kfree(device);
+        virtio_net_release(device);
         return;
     }
     uint8_t mac_address[MAC_ADDRESS_LENGTH];
     for (int byte_index = 0; byte_index < MAC_ADDRESS_LENGTH; byte_index++)
         mac_address[byte_index] = mmio_read8(device->transport.device_configuration, (uint32_t)byte_index);
-    network_interface_register("virtio-net", mac_address, &virtio_net_operations, device);
+    network_interface_t *interface = network_interface_register("virtio-net", mac_address, &virtio_net_operations, device);
+    if (!interface) { virtio_net_release(device); return; }
+    interface->interrupt_driven = 1;
 }
 
 void virtio_net_probe(void) {

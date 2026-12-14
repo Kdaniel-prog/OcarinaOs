@@ -1,0 +1,199 @@
+# Scheduler, SMP, timers and locking
+
+This page covers how threads are scheduled on all CPUs, how the kernel serializes its own code, how time is kept
+without a periodic tick, and the lock order. Code: `kernel/sched/` (scheduler, kernel lock, timer queues, balanced
+tree), `hal/cpu/` (per-CPU setup, SMP bring-up, LAPIC, TLB shootdown), `hal/platform/` (clock, PIT, HPET, CMOS RTC).
+
+## Per-CPU state
+Every CPU has a `per_cpu_t` (`hal/cpu/per_cpu.h`) in `per_cpu_blocks[]`, reached through `MSR_GS_BASE` (kernel) and
+`swapgs` on every ring-3 entry and exit. It holds the syscall stack slots, the current thread, the reschedule flag, the
+idle flag and the active page map. `cpu_initialize_current(index)` (`hal/cpu/cpu.c`) does the same setup on the
+bootstrap CPU and on every application processor (AP): EFER.SCE/NXE, CR4.OSFXSR, its own GDT + TSS, the IDT, GS base,
+the syscall MSRs. It also has two empty hooks, one for a microcode update (backlog INST-2) and one for the
+machine-check banks (REL-3). `gdt_set_tss_rsp0(cpu, stack)` updates only that CPU's TSS. Each TSS also gets three
+interrupt stacks (IST 1-3, guarded kernel stacks) for #DF, NMI and #MC, see [security.md](security.md#kernel-stacks-sec-7). The LAPIC LVTs of each CPU
+are set by `local_apic_initialize_application_processor()` and the LAPIC timer by
+`system_timer_initialize_application_processor()`.
+
+APs are started by Limine (`hal/cpu/smp.c`). Each AP runs the per-CPU setup, sets its bit in `per_cpu_online_mask`,
+sends the bootstrap CPU a reschedule IPI and enters `sched_idle()`. The bootstrap CPU waits in `hlt` (woken by those
+IPIs or a 1 s one-shot timer) and prints `[SMP] N CPUs online, threads run on all of them`.
+
+## Kernel lock
+User code runs on all CPUs at once. Kernel code still runs under one **kernel lock** (`kernel/sched/kernel_lock.c`), the
+first step that the Linux, Windows and macOS personalities need, because their tables (fd tables, pipes, sockets, VFS,
+address spaces, `kernel/linux/wait.c`) have no locks of their own (the PMM, the heap's slab caches and the page cache
+have spinlocks).
+- Taken at syscall entry (`syscall.asm`), at a CPU exception from ring 3 (`irq.asm`), when a new thread starts
+  (`sched_thread_start`) and when an interrupt from ring 3 has a signal to deliver (`sched_user_interrupt_return`).
+- Dropped at every return to ring 3 (`trap_return` → `scheduler_return_to_user`, `linux_enter_userspace`).
+- It is a sleeping lock with FIFO hand-off: a waiter blocks, and the releaser makes the first waiter the owner before
+  it wakes it. `schedule()` drops it across a context switch and takes it back afterwards with the same depth.
+- Interrupt handlers never take it. Anything an interrupt handler touches needs a spinlock (see the lock order).
+
+Cost: syscalls are serialized. Programs that call the kernel in a tight loop (for example `clock_gettime` without a
+vDSO) contend on it. Pure user-mode work scales: the step-10 test measures about 3.6 CPUs of work from 4 threads.
+Splitting the lock per subsystem (VFS, memory, sockets) is the next step.
+
+## EEVDF scheduling (`kernel/sched/sched.c`)
+Each CPU has its own run queue. The policy is EEVDF, as in Linux 6.6+:
+- **Weights**: nice -20..19 maps to the Linux `sched_prio_to_weight` table (nice 0 = 1024, each step about 1.25x).
+- **Virtual runtime**: a running thread's `vruntime` grows by `runtime * 1024 / weight`. A thread is **eligible** when
+  its `vruntime` is not ahead of the queue's weighted average `V`. The check is done without division:
+  `(vruntime - zero) * total_weight <= sum((vruntime_i - zero) * weight_i)`.
+- **Virtual deadline** = `vruntime + slice * 1024 / weight`, with a 3 ms base slice. The scheduler runs the eligible
+  thread with the earliest virtual deadline.
+- **Lag**: when a thread blocks, `V - vruntime` is saved (clamped to two slices) and restored on wake-up
+  (`vruntime = V - lag`), so sleeping neither earns unlimited credit nor costs a penalty.
+- **Wake-up preemption**: a woken thread preempts the running one if it is eligible and its deadline is earlier. Short
+  sleepers (interactive programs, input handlers, audio) get low latency this way.
+- `sched_yield` moves the caller's deadline forward by one slice.
+
+Each run queue keeps its ready threads in an AVL tree (`kernel/sched/balanced_tree.c`) ordered by virtual deadline.
+Every node also stores the smallest `vruntime` in its subtree, so the search for the earliest eligible deadline skips
+subtrees with no eligible thread.
+
+| Operation | Cost |
+|-----------|------|
+| enqueue, dequeue, pick next | O(log n), n = ready threads on that CPU |
+| wake-up, `sched_yield`, nice change | O(log n) plus the CPU choice, O(CPUs) |
+| idle steal | O(CPUs) to find the busiest queue, O(n) worst case to find a thread allowed on the thief |
+| PID/TID lookup | O(1) average (256-bucket hashes in `process.c`) |
+
+### CPU choice and load balancing
+- A woken thread goes back to its previous CPU if that CPU is idle, otherwise to any idle CPU it may use, otherwise to
+  the allowed CPU with the fewest runnable threads. A remote CPU gets a reschedule IPI (vector 0xF1).
+- An idle CPU steals one ready thread from the busiest queue before it halts.
+- A busy CPU whose queue has waiting threads kicks one idle CPU at its housekeeping tick.
+- `sched_setaffinity` / `sched_getaffinity` use a real 64-CPU mask (`thread->affinity_mask`). A running thread that
+  loses its CPU migrates at its next switch (`migrate_after_switch`).
+
+There is no periodic rebalancing between busy CPUs yet; wake-up placement and idle stealing cover the common cases.
+
+### Wake-up protocol
+`sched_wake` sets `wakeup_pending` first, then takes the run queue locks. A thread that is still on its way into
+`schedule()` (state already `THREAD_BLOCKED`, `on_cpu` still set) sees the permit and does not sleep, so a wake-up is
+never lost. The run queue lock is held across `context_switch` and released by the incoming thread
+(`finish_switch`), which also clears the outgoing thread's `on_cpu`. A thread is only freed after it is `THREAD_DEAD`
+and off every CPU: see Thread teardown.
+
+### Thread teardown
+A dying thread sets `THREAD_DEAD` and switches away (`thread_exit`). The incoming thread's `finish_switch` clears the
+dead thread's `on_cpu` and then pushes it onto a lock-free finished list (Linux `finish_task_switch`); the kernel
+services thread (`KERNEL_SERVICE_REAP`) frees it under the kernel lock. Every process ends in `process_release`
+(personality hook, user pages and page tables, PCB): kernel, NT and Mach processes with their last freed thread.
+A Linux process is reference-counted (one reference for its zombie, one per thread not yet freed); its address space
+goes with its last freed thread, when no CPU can still have its page map loaded (Linux `mmdrop`). `execve` kills the other threads and waits on
+`thread_released` until they are freed; a second concurrent `execve` gets `-EAGAIN` (Linux `de_thread`).
+
+### Wait queues, timers and IPIs
+Wait-queue entries live on the waiter's stack. Exclusive waiters queue at the tail and `wait_queue_hand_off` wakes
+only the first one with the resource granted, so a sleep-lock release wakes one waiter in FIFO order.
+`timer_event_cancel` also waits for an `expire()` running on another CPU (Linux `del_timer_sync`), so never call it
+from `expire()`. `local_apic_send_ipi` writes the ICR with interrupts off (an interrupt between the two xAPIC writes
+would redirect the IPI). `system_timer_delay_microseconds` is the one short delay (TSC clock after calibration,
+port 0x80 before), used by `poll.h` and the Linux driver shim.
+
+### Preemption and the interrupt flag
+The kernel is not preemptible. A thread is preempted when it returns to ring 3 (syscall or interrupt return), when
+it blocks, and when it yields. `context_switch` (`kernel/sched/context_switch.asm`) pushes RFLAGS, then rbx, rbp and
+r12-r15, saves the stack pointer, loads CR3 only if it changes, and pops the same set from the new stack. So a
+thread resumes with its own interrupt flag; new threads start with interrupts off and enable them in `sched_thread_start`. At boot,
+`sched_self_test()` switches between two threads with different interrupt flags and prints
+`[SCHED] self-test: interrupt flag kept per thread across context switches`. The old virtio-gpu workaround for the
+leaked flag is gone. virtio-gpu commands now sleep on the queue interrupt, so the driver keeps one command in flight
+with its own sleep lock (see below).
+
+## TLB shootdown (`hal/cpu/tlb.c`)
+`tlb_shootdown_page(pagemap, address)` flushes the page locally if the page map is active, then sends vector 0xF2 to
+every other online CPU that is not idle and spins until each has run `invlpg` (only if its CR3 matches). Idle CPUs run
+the kernel page map, so they need no IPI. `tlb_shootdown_kernel()` is for kernel-half changes that every page map
+shares: every other online CPU, idle ones included, reloads CR3 (kernel stacks are mapped without the global bit). It
+runs once per 32 freed kernel stacks. `address_space.c` calls it for `munmap`, `mprotect` and the PTE updates of
+the page-fault handler. The spin is bounded by one IPI round trip. A dying process and `execve` switch to another page
+map before the old one is freed.
+
+## Tickless time
+### Clock source (`hal/platform/system_timer.c`)
+`system_timer_nanoseconds()` is the monotonic clock. At boot the PIT runs at 100 Hz for 10 ticks (100 ms) while the
+kernel reads the TSC, the HPET and the LAPIC timer at each edge, then the PIT is masked for good.
+- Clock source: the TSC if it is invariant (CPUID 0x80000007 EDX bit 8), otherwise the 64-bit HPET main counter
+  (`hal/platform/hpet.c`), otherwise the TSC anyway. Counts convert to nanoseconds with a 32.32 fixed-point factor.
+- `CLOCK_REALTIME` = monotonic + an offset read once from the CMOS RTC (`hal/platform/rtc.c`, BCD and 12-hour formats,
+  read twice until two reads match).
+- `tick_count` (10 ms units) is derived from the clock for older code (`linux_sleep`, poll and futex timeouts).
+- `system_timer_resynchronize()` re-reads the clock base and the RTC offset. Boot uses it; resume from suspend
+  (PWR-6) must call it before threads run again.
+
+Boot prints, for example, `[TIMER] TSC 3401 MHz not invariant, clock source HPET, one-shot LAPIC timer in count mode,
+no ARAT`. QEMU without `-cpu host` does not report an invariant TSC, so the HPET is the clock there.
+
+### One-shot timer and timer queues (`kernel/sched/timer.c`)
+There is no periodic tick. Each CPU's LAPIC timer is one-shot, in TSC-deadline mode when CPUID.1:ECX bit 24 says so,
+otherwise in count mode (32-bit count, re-armed if the deadline is further away). Each CPU has a timer queue (AVL tree
+by deadline, own spinlock). `timer_event_arm()` queues on the calling CPU, `timer_event_cancel()` works from any CPU.
+The interrupt runs the expired events (callbacks outside the lock), then programs the earliest of:
+- the next timer event on this CPU,
+- the end of the running thread's slice,
+- a 10 ms housekeeping tick, only while a thread runs or `kmain` still runs boot code (runtime accounting, `tick_count`).
+
+An idle CPU programs only its next timer event and halts. Sleeps (`nanosleep`, `clock_nanosleep`, `linux_sleep_until`)
+arm the thread's own `sleep_timer`, so they wake within the timer interrupt latency instead of the next 10 ms tick.
+
+**ARAT**: `CPUID.06H:EAX[2]` says whether the LAPIC timer keeps running in deep C-states. The kernel only uses `hlt`
+(C1), where the LAPIC timer always runs. Without ARAT, deeper C-states would need the HPET as a broadcast timer; the
+boot line reports which case applies.
+
+### Measured (QEMU q35, 4 CPUs, TCG)
+- Before: a 100 Hz periodic LAPIC tick on the bootstrap CPU, always on; APs were never used.
+- After, with interrupt-driven drivers and the event-driven kernel services thread (S7), step-4 machine (NVMe, SATA,
+  virtio-blk, three NICs, xHCI keyboard and mouse, HDA), GUI processes disabled: 0 timer interrupts and 0 device
+  interrupts on all 4 CPUs over 60 s of idle. The only wakeups were the injected key presses.
+- Same machine with the GUI on: about 190 timer interrupts, 470 reschedule IPIs and 950 context switches per second.
+  All of it is userspace: the setup wizard renders in a loop (render, commit, `sched_yield`, no blocking wait) and the
+  compositor polls with a 16 ms timeout.
+- `nanosleep(1 ms)`: never early, average 1.22-1.33 ms on a quiet host, single outliers up to 9 ms while `make test`
+  runs all its QEMU boots at once (step-10 bound: median under 2 ms).
+- Nice 0 against nice 10 on one CPU: 7.3-8.6 : 1 (ideal 9.3 : 1).
+
+## Lock order
+Take locks in this order; never the reverse.
+1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
+   Then the filesystem **volume locks** and last the **block bounce-buffer lock** (all sleeping, thread context only).
+2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash).
+3. **Wait queue lock** (`wait_queue_t.lock`).
+4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
+5. **Timer queue lock** (per CPU).
+6. **TLB shootdown lock**, kernel-lock guard (`kernel_lock.c`) and other leaf locks: nothing is taken inside them.
+
+All spinlocks that an interrupt handler takes use `spinlock_acquire_save` (interrupts off). `wait_queue_wake_all` and
+`sched_wake` may be called from interrupt handlers; `wait_queue_wait`, `sched_block_current` and the kernel lock
+may not.
+
+## CPU offline and online (design for suspend PWR-6 and thermal limits)
+Not implemented yet. The plan:
+1. Clear the CPU's bit in `scheduler_cpu_mask`, so `select_cpu` and stealing skip it.
+2. Send it a reschedule IPI; in its idle loop it moves every ready thread and every armed timer event to online CPUs
+   (timers re-armed on the target with the same deadline), then threads pinned only to it get their affinity widened,
+   as Linux does.
+3. It clears its bit in `per_cpu_online_mask` (TLB shootdowns stop targeting it), masks its LAPIC timer and halts with
+   interrupts off (or enters INIT wait).
+4. Online is the AP start path again: `cpu_initialize_current`, the LAPIC and timer setup, then `sched_idle()`.
+For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then the APs come back online.
+
+## Known risks and gaps
+- Linux blocking (`kernel/linux/wait.c`) is still separate from `wait_queue_t`; it is protected by the kernel lock,
+  and the merge (docs/linux-abi.md) is part of the Linux ABI track.
+- `timerfd`, `poll`, `epoll_wait`, `futex` timeouts still round to 10 ms ticks; only sleeps use the timer queues.
+- No periodic balancing between busy CPUs, no NUMA or SMT awareness, no `SCHED_FIFO`/`SCHED_RR`, no cgroups.
+- Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
+  buffers have their own sleeping locks (`kernel/lib/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
+  for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
+  volume lock, never the other way round). The dentry cache relies on the kernel lock and restarts its scans after anything that may sleep; the page cache uses a spinlock. virtio-gpu commands sleep on MSI-X
+  too; the command page has a sleep lock (`command_lock` in `hal/display/virtio_gpu.c`, innermost, taken by DRM
+  ioctls and never held across another lock). DRM takes its own sleep locks outside it (per-file `context_lock`,
+  device `mode_lock`) and reference-counts GEM objects across every sleep ([drivers/graphics.md](drivers/graphics.md)).
+  Each ALSA card has a sleep lock (`sound_card_t.lock`, taken by its ioctls, poll, open, close and service pass,
+  dropped while a PCM call waits for a period), and each HDA controller one for its verbs (innermost, taken inside the
+  card lock) ([drivers/audio.md](drivers/audio.md)).
+- Serial output from several CPUs can interleave (interrupt and exception paths print without the kernel lock).

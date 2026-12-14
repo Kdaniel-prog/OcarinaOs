@@ -1,6 +1,6 @@
 ---
 name: clean-code
-description: OcarinaOs code rules — full names (no abbreviations), no dead code, one-line comments, docs review, no leftover files. Load before writing, editing or reviewing any code in this repo, and run its checklist before finishing a task.
+description: OcarinaOs code rules — full names (no abbreviations), no dead code, one-line comments, small functions with few parameters, the best algorithm and data structure, automated checks, docs review, no leftover files. Load before writing, editing or reviewing any code in this repo, and run its checklist before finishing a task.
 ---
 
 # Clean code rules for OcarinaOs
@@ -55,11 +55,46 @@ Prefix public functions with their subsystem's full name: `virtual_filesystem_op
 - Check every error return. In the kernel, never ignore a failed allocation.
 - Resource budget: no busy-wait or spin-poll loops, block on wait queues instead. Keep static buffers small and allocate
   lazily.
+- **Small functions, few parameters (owner, 2026-12-13).** A function takes **at most 4 parameters**; 5 or more means it
+  does too much or the values belong together: split the function or pass one struct (`const framebuffer_rectangle_t *`).
+  Aim for functions that fit on one screen (about 40 lines) and at most 3 levels of nesting; use early returns.
+  External ABI signatures (syscalls, Linux shim callbacks, NT calls) are exempt because their shape is fixed.
 
-## 5. Finish checklist (run before saying a task is done)
+## 5. Algorithms and data structures (owner, 2026-12-13)
+Always pick the best known algorithm and data structure for the job, and check this in every review.
+- **No linear scan where it can grow.** Lookups by key use a hash table (`O(1)`), ordered data a balanced tree, radix
+  tree or interval tree (`O(log n)`), priority/time order a heap or timer wheel. Linear `O(n)` is fine only for small
+  fixed bounds (write the bound as a named constant). `O(n²)` needs a written reason.
+- **Look it up first:** use what Linux, FreeBSD or the research literature uses for the same problem (EEVDF for
+  scheduling, buddy + slab for memory, radix/xarray for page caches, red-black or maple trees for address spaces,
+  hashed dentry caches, ordered journals, extents instead of block lists). Name the choice and its complexity in the
+  subsystem doc in `docs/`.
+- **Storage and files too:** extent trees and B-trees for on-disk data, content hashes for deduplication, page cache
+  sharing for installed programs and libraries.
+- Think about memory as well as time: bounded caches, lazy allocation, no per-object waste in hot structures.
+- When code you touch uses a weak algorithm, fix it or add a backlog ticket with the better choice.
+
+## 6. Automated checks and agents
+- Let tools find bugs before people do: the compiler warnings, `make analyze` (GCC `-fanalyzer`, cppcheck, Sparse,
+  function shape; baselines in `tools/analyze/baseline/`, `make analyze-update` only after fixing), UBSAN in the smoke test (step 16), the leak test, and `make fuzz-smoke` for parsers of untrusted data (filesystems,
+  partition tables, network input, ioctls). New warnings from any of them count as bugs (0-warning ratchet).
+- Rust code: `cargo clippy -- -D warnings`, `miri` for unsafe code, `cargo fuzz` for parsers.
+- **Agents:** give small, well-defined jobs (docs, mockups, test logs, narrow reviews, tooling) to a cheaper model
+  (Sonnet or Haiku). Keep kernel code, concurrency, memory management and security-sensitive parsing on the strongest
+  model. Every agent's work is checked: `make test`, the automated checks, then a review before merge.
+- **Agent token budget (owner, 2026-12-13):** stay inside your ticket. Read only the files you change and the
+  functions you call (`grep -n` first, then `Read` with offset and limit); never read whole large files, the whole
+  `docs/` tree or unrelated subsystems. Read test logs with `grep` for `FAIL`/`PASS` lines, not whole. Run `make test`
+  once at the end and after a real fix, not after every edit; build with `make` while you iterate. Keep reports short:
+  commits, ticket status, test result, risks.
+
+## 7. Finish checklist (run before saying a task is done)
 1. `make test` prints `ALL TESTS PASSED` (build with 0 warnings, all QEMU boot steps).
-2. Diff review: there are no abbreviated new names, no unused code, and no multi-line comments.
+2. Diff review: there are no abbreviated new names, no unused code, no multi-line comments, no function with more than
+   4 parameters, and no linear scan or quadratic loop where a better algorithm fits (section 5).
+   `make analyze` reports no new warnings once it exists.
 3. Review `docs/`: update every doc your change affects, delete docs that are out of date, and keep `docs/README.md`'s index current.
 4. Delete garbage: temp files, logs, screenshots, test images, scratch scripts and stale worktrees.
    `git status` must show only intended changes.
 5. Mark ticket status in `docs/backlog.md`: check every ticket (wave tables and audit sections) against your work and mark the ones you touched `✅ Done <date> (<branch>)` or `🟡 Partly done <date> (<branch>): <what remains>`.
+6. Update `CREDITS.md` when third-party code, data, fonts, icons, voices or binaries come in or leave (author, license, required attribution).

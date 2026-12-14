@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en" class="text-size-large">
+<head>
+<meta charset="utf-8">
+<title>OcarinaOs Settings mockup</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=block" rel="stylesheet">
+<link href="mockups.css" rel="stylesheet">
+</head>
+<body data-default-route="taskbar">
+<div class="wallpaper"></div>
+<div class="desktop-icons"></div>
+
+<div class="window settings-window">
+  <div class="titlebar"><span class="back"><img class="icon" src="icons/ic_fluent_arrow_left_20_regular.svg" alt=""></span>Settings
+    <div class="window-controls"><span><img class="icon" src="icons/ic_fluent_subtract_16_regular.svg" alt=""></span><span><img class="icon" src="icons/ic_fluent_maximize_16_regular.svg" alt=""></span><span class="close-hover"><img class="icon" src="icons/ic_fluent_dismiss_16_regular.svg" alt=""></span></div>
+  </div>
+  <div class="settings-body">
+    <div class="settings-navigation">
+      <div class="settings-user"><div class="avatar">U</div><div><b>Ocarina User</b><small>Local account · Administrator</small></div></div>
+      <div class="text-field"><img class="icon" src="icons/ic_fluent_search_20_regular.svg" alt="">Find a setting</div>
+      <div class="navigation-item"><img class="icon" src="icons/ic_fluent_home_20_regular.svg" alt="">Home</div>
+      <div class="navigation-item" data-selected-on="display"><img class="icon" src="icons/ic_fluent_desktop_20_regular.svg" alt="">System</div>
+      <div class="navigation-item"><img class="icon" src="icons/ic_fluent_bluetooth_24_regular.svg" alt="">Bluetooth &amp; devices</div>
+      <div class="navigation-item"><img class="icon" src="icons/ic_fluent_wifi_1_24_regular.svg" alt="">Network &amp; internet</div>
+      <div class="navigation-item" data-selected-on="taskbar"><img class="icon" src="icons/ic_fluent_paint_brush_20_regular.svg" alt="">Personalization</div>
+      <div class="navigation-item"><img class="icon" src="icons/ic_fluent_apps_20_regular.svg" alt="">Apps</div>
+      <div class="navigation-item child selected" data-routes="apps">Installed apps</div>
+      <div class="navigation-item child" data-routes="apps">Default apps</div>
+      <div class="navigation-item child" data-routes="apps">Startup</div>
+      <div class="navigation-item"><img class="icon" src="icons/ic_fluent_person_20_regular.svg" alt="">Accounts</div>
+      <div class="navigation-item"><img class="icon" src="icons/ic_fluent_local_language_20_regular.svg" alt="">Time &amp; language</div>
+      <div class="navigation-item"><img class="icon" src="icons/ic_fluent_games_20_regular.svg" alt="">Gaming</div>
+      <div class="navigation-item" data-selected-on="accessibility"><img class="icon" src="icons/ic_fluent_accessibility_20_regular.svg" alt="">Accessibility</div>
+      <div class="navigation-item" data-selected-on="privacy privacy-camera privacy-app-chrome"><img class="icon" src="icons/ic_fluent_shield_lock_24_regular.svg" alt="">Privacy &amp; permissions</div>
+      <div class="navigation-item"><img class="icon" src="icons/ic_fluent_arrow_sync_20_regular.svg" alt="">Update</div>
+    </div>
+
+    <!-- Personalization → Taskbar -->
+    <div class="settings-content" data-routes="taskbar">
+      <h1><span class="crumb">Personalization</span><span class="separator"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span>Taskbar</h1>
+      <div class="taskbar-preview">
+        <div class="wallpaper"></div>
+        <span class="taskbar-preview-label">Live preview</span>
+        <div class="taskbar" data-alignment="left" data-active="settings" data-running="files browser settings" data-badges="store:2"></div>
+      </div>
+      <div class="settings-columns" style="margin-top:16px">
+        <div>
+          <h2>Layout</h2>
+          <div class="card-group">
+            <div class="card"><div class="card-text"><b>Taskbar alignment</b><small>Where Start, search and apps sit</small></div>
+              <div class="segmented"><span class="selected">Left</span><span>Center</span></div></div>
+            <div class="card stacked">
+              <div class="card-heading"><div class="card-text"><b>Search on the taskbar</b></div></div>
+              <div class="segmented"><span class="selected">Search box</span><span>Search icon only</span><span>Hidden</span></div>
+            </div>
+            <div class="card"><div class="card-text"><b>Taskbar size</b><small>Matches <span class="link">text size</span></small></div>
+              <div class="segmented"><span>Standard</span><span class="selected">Large</span><span>Extra large</span></div></div>
+          </div>
+          <h2>Behaviour</h2>
+          <div class="card-group">
+            <div class="card"><div class="card-text"><b>Automatically hide the taskbar</b></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+            <div class="card"><div class="card-text"><b>Show badges on taskbar apps</b><small>Counts for updates and unread messages</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+            <div class="card"><div class="card-text"><b>Show my taskbar on all displays</b></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+          </div>
+        </div>
+        <div>
+          <h2>Taskbar items</h2>
+          <div class="card-group">
+            <div class="card stacked">
+              <div class="card-heading"><div class="card-text"><b>Pinned apps</b><small>Turn an app off to hide it from the taskbar</small></div></div>
+              <div class="choice-grid">
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_window_multiple_24_regular.svg" alt="">Task view<div class="toggle on"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_document_folder_24_color.svg" alt="">Files<div class="toggle on"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_globe_24_color.svg" alt="">Browser<div class="toggle on"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_window_console_20_regular.svg" alt="">Terminal<div class="toggle on"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_building_store_24_color.svg" alt="">Store<div class="toggle on"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_trophy_48_color.svg" alt="">Games<div class="toggle on"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_settings_48_color.svg" alt="">Settings<div class="toggle on"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_mail_48_color.svg" alt="">Mail<div class="toggle"></div></div>
+              </div>
+            </div>
+            <div class="card stacked">
+              <div class="card-heading"><div class="card-text"><b>System tray icons</b><small>Icons next to the clock</small></div></div>
+              <div class="choice-grid">
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt="">Keyboard layout<div class="toggle on"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_network_adapter_16_regular.svg" alt="">Network<div class="toggle on"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_speaker_2_20_regular.svg" alt="">Volume<div class="toggle on"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_battery_10_20_regular.svg" alt="">Battery<div class="toggle"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_alert_24_color.svg" alt="">Notifications<div class="toggle on"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_game_chat_20_color.svg" alt="">Steam<div class="toggle on"></div></div>
+                <div class="choice-chip"><img class="icon" src="icons/ic_fluent_toolbox_32_color.svg" alt="">Game Layer<div class="toggle on"></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Accessibility -->
+    <div class="settings-content" data-routes="accessibility">
+      <h1>Accessibility</h1>
+      <div class="settings-columns">
+        <div>
+          <h2>Vision</h2>
+          <div class="card-group">
+            <div class="card stacked">
+              <div class="card-heading"><img class="icon" src="icons/ic_fluent_text_font_size_24_regular.svg" alt=""><div class="card-text"><b>Text and icon size</b><small>Makes text, icons, the taskbar and buttons bigger together</small></div></div>
+              <div class="text-size-preview">
+                <div class="preview-icons"><img class="icon" src="icons/ic_fluent_document_folder_24_color.svg" alt=""><img class="icon" src="icons/ic_fluent_globe_24_color.svg" alt=""><img class="icon" src="icons/ic_fluent_settings_48_color.svg" alt=""></div>
+                <div><b>Árvíztűrő tükörfúrógép</b><span>Large text is easier to read.</span></div>
+              </div>
+              <div class="segmented wide"><span>Standard<small>100%</small></span><span class="selected">Large<small>125% · default</small></span><span>Extra large<small>150%</small></span></div>
+            </div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_dark_theme_24_regular.svg" alt=""><div class="card-text"><b>High-contrast theme</b><small>Strong colours, thick outlines</small></div><div class="dropdown" style="min-width:150px">None</div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_slide_transition_24_regular.svg" alt=""><div class="card-text"><b>Reduce motion</b><small>No window animations or fades</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_alert_24_regular.svg" alt=""><div class="card-text"><b>Keep notifications on screen</b></div><div class="dropdown" style="min-width:200px">Until I dismiss them</div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt=""><div class="card-text"><b>Keyboard navigation hints</b><small>Show key letters on buttons while Alt is held</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_zoom_in_24_regular.svg" alt=""><div class="card-text"><b>Magnifier</b><small>Zoom in with <span class="keycap">Ctrl</span> + <span class="keycap">Alt</span> + <span class="keycap">+</span></small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+          </div>
+        </div>
+        <div>
+          <h2>Hearing and speech</h2>
+          <div class="card-group">
+            <div class="card stacked">
+              <div class="card-heading"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt=""><div class="card-text"><b>Read aloud</b><small>Reads the focused control and selected text with a natural voice</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+              <div class="inline-row"><span>Shortcut</span><span class="keycap">Ctrl</span>+<span class="keycap">Alt</span>+<span class="keycap">R</span></div>
+              <div class="inline-row" style="align-items:flex-start;flex-direction:column;gap:6px">
+                <span>Voice</span>
+                <div class="voice-list" style="width:100%">
+                  <div class="voice-group-title">Magyar (Hungarian)</div>
+                  <div class="voice selected"><div class="radio on"></div><b>Anna</b><small>Female · medium quality</small></div>
+                  <div class="voice"><div class="radio"></div><b>Berta</b><small>Female · medium quality</small></div>
+                  <div class="voice"><div class="radio"></div><b>Imre</b><small>Male · medium quality</small></div>
+                  <div class="voice-group-title">English</div>
+                  <div class="voice"><div class="radio"></div><b>Amy</b><small>US English · female</small></div>
+                  <div class="voice"><div class="radio"></div><b>Alan</b><small>UK English · male</small></div>
+                </div>
+              </div>
+              <div class="inline-row"><span>Speed</span><div class="speed-row" style="flex:4"><span>Slower</span><div class="slider"><i style="width:45%"></i><b style="left:calc(45% - 10px)"></b></div><span>Faster</span></div><b style="width:44px;text-align:right">1.0×</b></div>
+              <div class="inline-row"><span>Read selected text</span><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+              <div class="inline-row"><span class="muted">“Szia! Ez Anna hangja.”</span><div class="button accent"><img class="icon" src="icons/ic_fluent_play_20_filled.svg" alt="">Test voice</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- System → Display: display 2 is being dragged next to display 1 -->
+    <div class="settings-content" data-routes="display">
+      <h1><span class="crumb">System</span><span class="separator"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span>Display</h1>
+      <div class="settings-columns" style="grid-template-columns: 1.08fr 1fr">
+        <div>
+          <div class="card stacked">
+            <div class="monitor-stage">
+              <div class="monitor-tile" style="left:222px;top:24px;width:208px;height:117px">1<small>2560 × 1440 · main</small></div>
+              <div class="monitor-ghost" style="left:37px;top:37px;width:185px;height:104px"></div>
+              <div class="snap-guide" style="left:222px;top:37px;height:104px"></div>
+              <div class="monitor-tile selected dragging" style="left:18px;top:14px;width:185px;height:104px">2<small>1920 × 1080</small></div>
+              <img class="icon pointer" src="icons/ic_fluent_cursor_24_filled.svg" alt="" style="left:146px;top:40px">
+            </div>
+            <p class="arrangement-hint">Drag the displays to match your desk. The pointer moves between them along the shared edge.</p>
+            <div class="arrangement-actions"><div class="button">Identify</div><div class="dropdown" style="margin-left:auto;min-width:230px">Extend these displays</div></div>
+          </div>
+          <div class="card-group" style="margin-top:12px">
+            <div class="card"><img class="icon" src="icons/ic_fluent_window_multiple_24_regular.svg" alt=""><div class="card-text"><b>Multiple displays</b><small>Display 1 is the main display</small></div>
+              <span class="expander-chevron"><img class="icon" src="icons/ic_fluent_chevron_up_16_regular.svg" alt=""></span></div>
+            <div class="card nested"><div class="checkbox"></div><div class="card-text"><b>Make this my main display</b><small>The taskbar and notifications move to display 2</small></div></div>
+            <div class="card nested"><div class="checkbox on"><img class="icon" src="icons/ic_fluent_checkmark_12_filled.svg" alt=""></div><div class="card-text"><b>Remember window locations based on monitor connection</b></div></div>
+            <div class="card nested"><div class="checkbox on"><img class="icon" src="icons/ic_fluent_checkmark_12_filled.svg" alt=""></div><div class="card-text"><b>Minimize windows when a monitor is disconnected</b></div></div>
+            <div class="card nested"><div class="checkbox on"><img class="icon" src="icons/ic_fluent_checkmark_12_filled.svg" alt=""></div><div class="card-text"><b>Ease cursor movement between displays</b><small>The pointer never sticks on a corner between displays</small></div></div>
+            <div class="card nested"><div class="card-text"><b>Detect other display</b></div><div class="button">Detect</div></div>
+          </div>
+        </div>
+        <div>
+          <h2>Display 2 · Scale and layout</h2>
+          <div class="card-group">
+            <div class="card stacked">
+              <div class="card-heading"><div class="card-text"><b>Scale</b><small>Size of everything on this display</small></div></div>
+              <div class="segmented"><span class="selected">100% (Recommended)</span><span>125%</span><span>150%</span><span>200%</span></div>
+            </div>
+            <div class="card"><div class="card-text"><b>Display resolution</b></div><div class="dropdown" style="min-width:250px">1920 × 1080 (Recommended)</div></div>
+            <div class="card"><div class="card-text"><b>Refresh rate</b><small>Higher is smoother in games</small></div><div class="dropdown" style="min-width:130px">144 Hz</div></div>
+            <div class="card"><div class="card-text"><b>Display orientation</b></div><div class="dropdown" style="min-width:160px">Landscape</div></div>
+          </div>
+          <h2>Brightness and colour</h2>
+          <div class="card-group">
+            <div class="card"><img class="icon" src="icons/ic_fluent_brightness_high_24_regular.svg" alt=""><div class="card-text"><b>Brightness</b></div><div class="slider" style="flex:none;width:180px"><i style="width:72%"></i><b style="left:calc(72% - 10px)"></b></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_weather_moon_24_regular.svg" alt=""><div class="card-text"><b>Night light</b><small>Warmer colours from 21:00 to 07:00</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_hdr_24_regular.svg" alt=""><div class="card-text"><b>Use HDR</b><small>Display 2 supports HDR10: brighter highlights in games and videos</small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Apps → Installed apps -->
+    <div class="settings-content" data-routes="apps">
+      <h1><span class="crumb">Apps</span><span class="separator"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span>Installed apps</h1>
+      <div class="list-toolbar">
+        <div class="text-field"><img class="icon" src="icons/ic_fluent_search_20_regular.svg" alt="">Search apps</div>
+        <span class="label">Show</span>
+        <div class="segmented"><span class="selected">All</span><span>Windows</span><span>Linux</span><span>Native</span></div>
+        <span class="label" style="margin-left:auto">Sort by</span>
+        <div class="dropdown" style="min-width:160px">Name (A–Z)</div>
+      </div>
+      <div class="app-list">
+        <div class="app-row header"><span></span><span class="sorted">Name</span><span>Publisher</span><span>Installed</span><span class="size">Size</span><span>Runs as</span><span></span></div>
+        <div class="app-row"><img class="icon" src="icons/ic_fluent_folder_zip_24_regular.svg" alt=""><span><b>7-Zip 24.08<span class="badge-new">New</span></b><small>From a web download</small></span><span class="muted">Igor Pavlov</span><span class="muted">12/12/2026</span><span class="muted size">5.6 MB</span><span><span class="personality windows">Windows</span></span><span class="more-button"><img class="icon" src="icons/ic_fluent_more_horizontal_20_regular.svg" alt=""></span></div>
+        <div class="app-row"><img class="icon" src="icons/ic_fluent_globe_24_color.svg" alt=""><span><b>Chrome</b><small>131.0</small></span><span class="muted">Google LLC</span><span class="muted">12/11/2026</span><span class="muted size">412 MB</span><span><span class="personality linux">Linux</span></span><span class="more-button"><img class="icon" src="icons/ic_fluent_more_horizontal_20_regular.svg" alt=""></span></div>
+        <div class="app-row"><img class="icon" src="icons/ic_fluent_paint_brush_32_color.svg" alt=""><span><b>GIMP</b><small>2.10.38</small></span><span class="muted">The GIMP Team</span><span class="muted">11/30/2026</span><span class="muted size">388 MB</span><span><span class="personality linux">Linux</span></span><span class="more-button"><img class="icon" src="icons/ic_fluent_more_horizontal_20_regular.svg" alt=""></span></div>
+        <div class="app-row">
+          <img class="icon" src="icons/ic_fluent_code_24_color.svg" alt=""><span><b>Notepad++ 8.7<span class="badge-new">New</span></b><small>From a web download</small></span><span class="muted">Don Ho</span><span class="muted">12/12/2026</span><span class="muted size">14.2 MB</span><span><span class="personality windows">Windows</span></span><span class="more-button pressed"><img class="icon" src="icons/ic_fluent_more_horizontal_20_regular.svg" alt=""></span>
+          <div class="context-menu" style="right:8px;top:52px">
+            <div><img class="icon" src="icons/ic_fluent_wrench_20_regular.svg" alt="">Advanced options</div>
+            <div><img class="icon" src="icons/ic_fluent_edit_20_regular.svg" alt="">Modify</div>
+            <hr>
+            <div class="hover"><img class="icon" src="icons/ic_fluent_delete_20_regular.svg" alt="">Uninstall</div>
+          </div>
+        </div>
+        <div class="app-row"><img class="icon" src="icons/ic_fluent_video_48_color.svg" alt=""><span><b>OBS Studio</b><small>31.0</small></span><span class="muted">OBS Project</span><span class="muted">11/21/2026</span><span class="muted size">296 MB</span><span><span class="personality linux">Linux</span></span><span class="more-button"><img class="icon" src="icons/ic_fluent_more_horizontal_20_regular.svg" alt=""></span></div>
+        <div class="app-row"><img class="icon" src="icons/ic_fluent_toolbox_32_color.svg" alt=""><span><b>Ocarina Game Layer</b><small>Wine 10 · DXVK 2.5</small></span><span class="muted">OcarinaOs</span><span class="muted">12/01/2026</span><span class="muted size">640 MB</span><span><span class="personality native">Native</span></span><span class="more-button"><img class="icon" src="icons/ic_fluent_more_horizontal_20_regular.svg" alt=""></span></div>
+        <div class="app-row"><img class="icon" src="icons/ic_fluent_game_chat_20_color.svg" alt=""><span><b>Steam</b><small>Ocarina Game Layer</small></span><span class="muted">Valve Corporation</span><span class="muted">12/05/2026</span><span class="muted size">1.2 GB</span><span><span class="personality windows">Windows</span></span><span class="more-button"><img class="icon" src="icons/ic_fluent_more_horizontal_20_regular.svg" alt=""></span></div>
+        <div class="app-row"><img class="icon" src="icons/ic_fluent_puzzle_piece_48_color.svg" alt=""><span><b>supertux2</b><small>0.6.3</small></span><span class="muted">SuperTux Team</span><span class="muted">12/11/2026</span><span class="muted size">31.6 MB</span><span><span class="personality linux">Linux</span></span><span class="more-button"><img class="icon" src="icons/ic_fluent_more_horizontal_20_regular.svg" alt=""></span></div>
+        <div class="app-row"><img class="icon" src="icons/ic_fluent_window_console_20_regular.svg" alt=""><span><b>Terminal</b><small>Built in</small></span><span class="muted">OcarinaOs</span><span class="muted">12/01/2026</span><span class="muted size">3.1 MB</span><span><span class="personality native">Native</span></span><span class="more-button"><img class="icon" src="icons/ic_fluent_more_horizontal_20_regular.svg" alt=""></span></div>
+      </div>
+    </div>
+
+    <!-- Privacy & permissions: every app × permission; click a column or an app for its own page -->
+    <div class="settings-content" data-routes="privacy">
+      <h1>Privacy &amp; permissions</h1>
+      <p class="lead">Every app has its own answers. Click a permission or an app to change them one by one.</p>
+      <table class="permission-table">
+        <tr>
+          <th>App</th>
+          <th><div class="permission-column hover"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt=""><span>Camera<img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span><img class="icon pointer" src="icons/ic_fluent_cursor_24_filled.svg" alt="" style="left:62px;top:8px"></div></th>
+          <th><div class="permission-column"><img class="icon" src="icons/ic_fluent_mic_24_regular.svg" alt=""><span>Microphone<img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div></th>
+          <th><div class="permission-column"><img class="icon" src="icons/ic_fluent_folder_24_regular.svg" alt=""><span>Files<img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div></th>
+          <th><div class="permission-column"><img class="icon" src="icons/ic_fluent_screenshot_record_24_regular.svg" alt=""><span>Screen recording<img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div></th>
+          <th><div class="permission-column"><img class="icon" src="icons/ic_fluent_location_24_regular.svg" alt=""><span>Location<img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div></th>
+          <th><div class="permission-column"><img class="icon" src="icons/ic_fluent_globe_24_regular.svg" alt=""><span>Network<img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div></th>
+          <th></th>
+        </tr>
+        <tr class="defaults"><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_apps_24_regular.svg" alt=""><div>Default for new apps<small class="muted">Until an app asks</small></div></div></td>
+          <td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td></td></tr>
+          <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_globe_24_color.svg" alt=""><div>Chrome<small><span class="personality linux">Linux</span></small></div></div></td>
+            <td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
+          <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_video_48_color.svg" alt=""><div>OBS Studio<small><span class="personality linux">Linux</span></small></div></div></td>
+            <td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td class="not-requested">—</td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
+          <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_camera_24_color.svg" alt=""><div>Camera<small><span class="personality native">Native</span></small></div></div></td>
+            <td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td class="not-requested">—</td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td class="not-requested">—</td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
+          <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_people_chat_24_color.svg" alt=""><div>Discord<small><span class="personality windows">Windows</span></small></div></div></td>
+            <td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td class="not-requested">—</td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
+          <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_game_chat_20_color.svg" alt=""><div>Steam<small><span class="personality windows">Windows</span></small></div></div></td>
+            <td class="not-requested">—</td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="permission-state never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></td><td class="not-requested">—</td><td><span class="permission-state allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span></td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
+          <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_code_24_color.svg" alt=""><div>Notepad++<small><span class="personality windows">Windows</span></small></div></div></td>
+            <td class="not-requested">—</td><td class="not-requested">—</td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td class="not-requested">—</td><td class="not-requested">—</td><td><span class="permission-state never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
+          <tr><td><div class="permission-app"><img class="icon" src="icons/ic_fluent_arrow_square_down_32_color.svg" alt=""><div>setup.exe<small><span class="personality windows">Windows</span></small></div></div></td>
+            <td><span class="permission-state never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></td><td class="not-requested">—</td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td class="not-requested">—</td><td class="not-requested">—</td><td><span class="permission-state ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span></td><td><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></td></tr>
+        <tr><td colspan="8" class="permission-legend">— means the app never asked. A change takes effect at once.</td></tr>
+      </table>
+      <div class="privacy-bottom">
+        <div class="card"><img class="icon" src="icons/ic_fluent_dismiss_circle_24_color.svg" alt=""><div class="card-text"><b class="blocked-title">Blocked: invoice.pdf.exe</b><small>It tried to encrypt 412 files in Documents. Yesterday 21:14</small></div><span class="button tall">Recent activity</span></div>
+        <div class="card"><img class="icon" src="icons/ic_fluent_shield_checkmark_24_regular.svg" alt=""><div class="card-text"><b>Malware protection</b><small>Stops apps that act like ransomware</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+      </div>
+    </div>
+    <!-- Privacy & permissions → Camera: the default for new apps and every app that asked -->
+    <div class="settings-content" data-routes="privacy-camera">
+      <h1><span class="crumb">Privacy &amp; permissions</span><span class="separator"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span>Camera</h1>
+      <div class="card"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt=""><div class="card-text"><b>Default for new apps</b><small>Apps that have not asked yet start with this. The apps below keep their own answer.</small></div><div class="permission-choice"><span class="selected ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask every time</span><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Always allow</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+      <h2>5 apps asked to use the camera</h2>
+      <div class="card-group permission-list">
+          <div class="card using"><img class="icon" src="icons/ic_fluent_globe_24_color.svg" alt=""><div class="card-text"><b>Chrome<span class="personality linux">Linux</span></b></div><span class="last-used"><span class="in-use"><img class="icon" src="icons/ic_fluent_camera_16_filled.svg" alt="">In use now</span></span><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+          <div class="card"><img class="icon" src="icons/ic_fluent_video_48_color.svg" alt=""><div class="card-text"><b>OBS Studio<span class="personality linux">Linux</span></b></div><span class="last-used">Last used 2 min ago</span><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+          <div class="card"><img class="icon" src="icons/ic_fluent_camera_24_color.svg" alt=""><div class="card-text"><b>Camera<span class="personality native">Native</span></b></div><span class="last-used">Last used yesterday</span><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+          <div class="card"><img class="icon" src="icons/ic_fluent_people_chat_24_color.svg" alt=""><div class="card-text"><b>Discord<span class="personality windows">Windows</span></b></div><span class="last-used">Last used 3 days ago</span><div class="permission-choice"><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span class="selected ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+          <div class="card"><img class="icon" src="icons/ic_fluent_arrow_square_down_32_color.svg" alt=""><div class="card-text"><b>setup.exe<span class="personality windows">Windows</span></b></div><span class="last-used">Last asked 3 hours ago</span><div class="permission-choice"><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span class="selected never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div><span class="row-chevron"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span></div>
+      </div>
+      <p class="hint">Apps that never asked for the camera are not listed. Click an app to see all its permissions.</p>
+    </div>
+
+    <!-- Privacy & permissions → Chrome: every permission of one app -->
+    <div class="settings-content" data-routes="privacy-app-chrome">
+      <h1><span class="crumb">Privacy &amp; permissions</span><span class="separator"><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></span>Chrome</h1>
+      <div class="app-header"><img class="icon" src="icons/ic_fluent_globe_24_color.svg" alt=""><div><b>Chrome<span class="personality linux">Linux</span></b><small>Google LLC · Version 131.0 · Installed 12/11/2026</small></div></div>
+      <div class="settings-columns" style="grid-template-columns: 1.5fr 1fr">
+        <div>
+          <h2>Permissions</h2>
+          <div class="card-group">
+            <div class="card"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt=""><div class="card-text"><b>Camera</b><small><span class="in-use"><img class="icon" src="icons/ic_fluent_camera_16_filled.svg" alt="">In use now</span></small></div><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_mic_24_regular.svg" alt=""><div class="card-text"><b>Microphone</b><small>Last used 2 min ago</small></div><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_folder_24_regular.svg" alt=""><div class="card-text"><b>Files</b><small>Downloads · 1 hour ago</small></div><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_screenshot_record_24_regular.svg" alt=""><div class="card-text"><b>Screen recording</b><small>Last asked yesterday</small></div><div class="permission-choice"><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span class="selected ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_location_24_regular.svg" alt=""><div class="card-text"><b>Location</b><small>Not allowed · asked Dec 9</small></div><div class="permission-choice"><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span class="selected never"><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_globe_24_regular.svg" alt=""><div class="card-text"><b>Network</b><small>Last used now</small></div><div class="permission-choice"><span class="selected allow"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Allow</span><span><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+          </div>
+        </div>
+        <div>
+          <h2>Recent use</h2>
+          <div class="card stacked" style="gap:4px">
+            <div class="activity-item using"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt=""><div><b>Using the camera now</b><small>Since 14:20</small></div></div>
+            <div class="activity-item"><img class="icon" src="icons/ic_fluent_mic_24_regular.svg" alt=""><div><b>Used the microphone</b><small>2 min ago</small></div></div>
+            <div class="activity-item"><img class="icon" src="icons/ic_fluent_folder_24_regular.svg" alt=""><div><b>Opened files in Downloads</b><small>1 hour ago</small></div></div>
+            <div class="activity-item"><img class="icon" src="icons/ic_fluent_screenshot_record_24_regular.svg" alt=""><div><b>Asked to record the screen</b><small>You chose Allow once · Yesterday 16:02</small></div></div>
+            <div class="activity-item"><img class="icon" src="icons/ic_fluent_location_24_regular.svg" alt=""><div><b>Asked for your location</b><small>You chose Don’t allow · Dec 9</small></div></div>
+          </div>
+          <div class="card stacked" style="margin-top:12px">
+            <div class="card-heading"><img class="icon" src="icons/ic_fluent_arrow_reset_20_regular.svg" alt=""><div class="card-text"><b>Start over</b><small>Chrome forgets every answer above and asks again the next time it needs something.</small></div></div>
+            <div><span class="button tall"><img class="icon" src="icons/ic_fluent_arrow_reset_20_regular.svg" alt="">Reset all permissions</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="taskbar" data-routes="taskbar" data-alignment="left" data-active="settings" data-running="files browser settings" data-badges="store:2"></div>
+<div class="taskbar" data-routes="accessibility display apps privacy privacy-camera privacy-app-chrome" data-active="settings" data-running="files browser settings" data-badges="store:2"></div>
+<script src="shell.js"></script>
+</body>
+</html>

@@ -1,21 +1,29 @@
 /* kernel/block/block.c — block device registry, bounce-buffered sector I/O and the boot disk self-test. */
 #include "block.h"
+#include "partition.h"
+#include "lib/sleep_lock.h"
 #include "mm/dma.h"
 #include "mm/heap.h"
 #include "platform/serial.h"
+#include "platform/system_timer.h"
 #include <stddef.h>
 
-#define BLOCK_DEVICE_MAXIMUM        16
+#define BLOCK_DEVICE_MAXIMUM        64
 #define BLOCK_BOUNCE_PAGES          16
 #define BLOCK_BOUNCE_BYTES          (BLOCK_BOUNCE_PAGES * 4096u)
 #define BLOCK_SIGNATURE_MAXIMUM     40
 #define BLOCK_TEST_SIGNATURE        "OCARINA-TEST-DISK-"
 #define BLOCK_TEST_SECTOR           1
 #define BLOCK_TEST_PATTERN_SEED     0x5Au
+#define BLOCK_SECTOR_SIZE_MINIMUM   512
+#define BLOCK_SECTOR_SIZE_MAXIMUM   4096
+#define BLOCK_COMMAND_TIMEOUT_TICKS (5 * SYSTEM_TIMER_TICKS_PER_SECOND)
 
+/* Slots never move, so filesystems may keep device pointers; a freed slot (empty name) is reused. */
 static block_device_t block_devices[BLOCK_DEVICE_MAXIMUM];
 static int block_devices_registered = 0;
 static dma_buffer_t block_bounce_buffer;
+static sleep_lock_t block_bounce_lock = SLEEP_LOCK_INITIALIZER;   /* drivers sleep mid-transfer */
 
 static void block_copy_bytes(void *destination, const void *source, uint64_t length) {
     uint8_t *destination_bytes = (uint8_t *)destination;
@@ -33,9 +41,17 @@ static int block_starts_with(const char *text, const char *prefix) {
     return 1;
 }
 
+int block_device_count(void) { return block_devices_registered; }
+
+block_device_t *block_device_at(int index) {
+    if (index < 0 || index >= block_devices_registered || !block_devices[index].name[0]) return NULL;
+    return &block_devices[index];
+}
+
 block_device_t *block_device_find(const char *name) {
     for (int device_index = 0; device_index < block_devices_registered; device_index++)
-        if (block_names_equal(block_devices[device_index].name, name)) return &block_devices[device_index];
+        if (block_devices[device_index].name[0] && block_names_equal(block_devices[device_index].name, name))
+            return &block_devices[device_index];
     return NULL;
 }
 
@@ -49,22 +65,29 @@ void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const ch
     }
 }
 
-static int block_transfer(block_device_t *device, uint64_t first_sector, uint32_t sector_count,
-                          void *buffer, int is_write) {
-    if (!device || first_sector > device->sector_count || sector_count > device->sector_count - first_sector) return -1;
-    block_transfer_function_t transfer = is_write ? device->write : device->read;
-    if (!transfer) return -1;
-    if (!block_bounce_buffer.virtual_address && !dma_allocate(BLOCK_BOUNCE_PAGES, &block_bounce_buffer)) return -1;
+int block_command_wait(wait_queue_t *queue, int (*condition)(void *context), void *context, int polled) {
+    uint64_t deadline = tick_count + BLOCK_COMMAND_TIMEOUT_TICKS;
+    while (!condition(context)) {
+        if (tick_count >= deadline) return 0;
+        wait_queue_wait_timeout(queue, condition, context, polled ? tick_count + 1 : deadline);
+    }
+    return 1;
+}
 
+static int block_transfer_locked(block_device_t *device, block_transfer_function_t transfer, uint64_t first_sector,
+                                 uint32_t sector_count, uint8_t *position, int is_write) {
+    if (!block_bounce_buffer.virtual_address && !dma_allocate(BLOCK_BOUNCE_PAGES, &block_bounce_buffer)) return -1;
     uint32_t chunk_limit = BLOCK_BOUNCE_BYTES / device->sector_size;
     if (device->maximum_sectors_per_transfer && device->maximum_sectors_per_transfer < chunk_limit)
         chunk_limit = device->maximum_sectors_per_transfer;
-    uint8_t *position = (uint8_t *)buffer;
     while (sector_count) {
         uint32_t chunk = sector_count < chunk_limit ? sector_count : chunk_limit;
         uint64_t chunk_bytes = (uint64_t)chunk * device->sector_size;
         if (is_write) block_copy_bytes(block_bounce_buffer.virtual_address, position, chunk_bytes);
-        if (transfer(device, first_sector, chunk, block_bounce_buffer.physical_address) != 0) return -1;
+        int result = transfer(device, first_sector, chunk, block_bounce_buffer.physical_address);
+        // A stuck device may still write the bounce buffer, so it is abandoned (never reused) and the next transfer gets a new one.
+        if (result == BLOCK_TRANSFER_DEVICE_STUCK) block_bounce_buffer = (dma_buffer_t){ 0 };
+        if (result != 0) return -1;
         if (!is_write) block_copy_bytes(position, block_bounce_buffer.virtual_address, chunk_bytes);
         position += chunk_bytes;
         first_sector += chunk;
@@ -73,12 +96,33 @@ static int block_transfer(block_device_t *device, uint64_t first_sector, uint32_
     return 0;
 }
 
+static int block_transfer(block_device_t *device, uint64_t first_sector, uint32_t sector_count,
+                          void *buffer, int is_write) {
+    if (!device) return -1;
+    sleep_lock_acquire(&block_bounce_lock);
+    /* Checked under the lock: an unplugged device's slot is zeroed, so its I/O fails here. */
+    block_transfer_function_t transfer = is_write ? device->write : device->read;
+    int result = -1;
+    if (transfer && first_sector <= device->sector_count && sector_count <= device->sector_count - first_sector)
+        result = block_transfer_locked(device, transfer, first_sector, sector_count, (uint8_t *)buffer, is_write);
+    sleep_lock_release(&block_bounce_lock);
+    return result;
+}
+
 int block_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, void *buffer) {
     return block_transfer(device, first_sector, sector_count, buffer, 0);
 }
 
 int block_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, const void *buffer) {
     return block_transfer(device, first_sector, sector_count, (void *)buffer, 1);
+}
+
+int block_flush(block_device_t *device) {
+    sleep_lock_acquire(&block_bounce_lock);
+    while (device && device->parent) device = device->parent;
+    int result = device && device->flush ? device->flush(device) : 0;
+    sleep_lock_release(&block_bounce_lock);
+    return result;
 }
 
 static void block_log_prefix(const block_device_t *device) {
@@ -104,8 +148,9 @@ static void block_verify_write(block_device_t *device, uint8_t *sector) {
 static void block_self_test(block_device_t *device) {
     uint8_t *sector = (uint8_t *)kmalloc(device->sector_size);
     if (!sector) return;
-    block_log_prefix(device);
-    if (block_read(device, 0, 1, sector) != 0) {
+    int read_result = block_read(device, 0, 1, sector);
+    block_log_prefix(device);   // after the read: driver recovery messages come first
+    if (read_result != 0) {
         serial_puts("sector 0 read FAILED\n");
         kfree(sector);
         return;
@@ -124,11 +169,103 @@ static void block_self_test(block_device_t *device) {
     kfree(sector);
 }
 
+/* Slots of unplugged devices (empty name) are reused before the table grows. */
+static block_device_t *block_device_slot_allocate(void) {
+    for (int device_index = 0; device_index < block_devices_registered; device_index++)
+        if (!block_devices[device_index].name[0]) return &block_devices[device_index];
+    return block_devices_registered < BLOCK_DEVICE_MAXIMUM ? &block_devices[block_devices_registered++] : NULL;
+}
+
+static block_device_t *block_device_insert(const block_device_t *description) {
+    if (!description->sector_size || !description->name[0] || block_device_find(description->name)) return NULL;
+    block_device_t *device = block_device_slot_allocate();
+    if (device) *device = *description;
+    return device;
+}
+
+/* Partitions reach the parent's driver with the partition offset added (the caller holds the bounce lock). */
+static int block_partition_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
+    return device->parent->read(device->parent, device->parent_first_sector + first_sector, sector_count, buffer_physical_address);
+}
+
+static int block_partition_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
+    return device->parent->write(device->parent, device->parent_first_sector + first_sector, sector_count, buffer_physical_address);
+}
+
+/* Linux naming: "sda" + "1", but "nvme0n1" + "p1" because the disk name ends in a digit. */
+static void block_partition_name(char name[BLOCK_DEVICE_NAME_LENGTH], const char *disk_name, uint32_t number) {
+    int length = 0;
+    while (disk_name[length] && length < BLOCK_DEVICE_NAME_LENGTH - 1) { name[length] = disk_name[length]; length++; }
+    if (length && disk_name[length - 1] >= '0' && disk_name[length - 1] <= '9' && length < BLOCK_DEVICE_NAME_LENGTH - 1)
+        name[length++] = 'p';
+    char digits[10];
+    int digit_count = 0;
+    do { digits[digit_count++] = (char)('0' + number % 10); number /= 10; } while (number);
+    while (digit_count && length < BLOCK_DEVICE_NAME_LENGTH - 1) name[length++] = digits[--digit_count];
+    name[length] = '\0';
+}
+
+block_device_t *block_partition_register(block_device_t *disk, uint32_t number, uint64_t first_sector, uint64_t sector_count) {
+    if (first_sector >= disk->sector_count || sector_count > disk->sector_count - first_sector || !sector_count) return NULL;
+    block_device_t description = {
+        .driver_name = disk->driver_name,
+        .sector_size = disk->sector_size,
+        .sector_count = sector_count,
+        .maximum_sectors_per_transfer = disk->maximum_sectors_per_transfer,
+        .read = block_partition_read,
+        .write = disk->write ? block_partition_write : NULL,
+        .parent = disk,
+        .parent_first_sector = first_sector,
+        .partition_number = number,
+    };
+    block_partition_name(description.name, disk->name, number);
+    block_device_t *partition = block_device_insert(&description);
+    if (!partition) return NULL;
+    disk->partition_count++;
+    block_log_prefix(partition);
+    serial_puts(partition->name);
+    serial_puts(": partition at sector ");
+    serial_put_decimal(first_sector);
+    serial_puts(", ");
+    serial_put_decimal(sector_count);
+    serial_puts(" sectors\n");
+    return partition;
+}
+
+/* Zeroes the slots of the disk's partitions; the caller holds the bounce lock, so no transfer is in flight. */
+static void block_partitions_remove_locked(block_device_t *disk) {
+    for (int device_index = 0; device_index < block_devices_registered; device_index++)
+        if (block_devices[device_index].name[0] && block_devices[device_index].parent == disk)
+            block_devices[device_index] = (block_device_t){ 0 };
+    disk->partition_count = 0;
+}
+
+int block_partitions_rescan(block_device_t *disk) {
+    for (int device_index = 0; device_index < block_devices_registered; device_index++)
+        if (block_devices[device_index].name[0] && block_devices[device_index].parent == disk && block_devices[device_index].mounted)
+            return -1;
+    sleep_lock_acquire(&block_bounce_lock);
+    block_partitions_remove_locked(disk);
+    sleep_lock_release(&block_bounce_lock);
+    return block_partitions_scan(disk);
+}
+
+/* Like Linux blk_validate_block_size: anything else would divide by zero or make the bounce-buffer loop never progress. */
+static int block_sector_size_valid(uint32_t sector_size) {
+    return sector_size >= BLOCK_SECTOR_SIZE_MINIMUM && sector_size <= BLOCK_SECTOR_SIZE_MAXIMUM && !(sector_size & (sector_size - 1));
+}
+
 block_device_t *block_device_register(const block_device_t *description) {
-    if (block_devices_registered >= BLOCK_DEVICE_MAXIMUM || !description->sector_size || block_device_find(description->name))
+    if (!block_sector_size_valid(description->sector_size)) {
+        serial_puts("[block] ");
+        serial_puts(description->name);
+        serial_puts(": sector size ");
+        serial_put_decimal(description->sector_size);
+        serial_puts(" not supported, rejected\n");
         return NULL;
-    block_device_t *device = &block_devices[block_devices_registered++];
-    *device = *description;
+    }
+    block_device_t *device = block_device_insert(description);
+    if (!device) return NULL;
     block_log_prefix(device);
     serial_puts(device->name);
     serial_puts(": ");
@@ -137,5 +274,16 @@ block_device_t *block_device_register(const block_device_t *description) {
     serial_put_decimal(device->sector_size);
     serial_puts(" bytes\n");
     block_self_test(device);
+    block_partitions_scan(device);
     return device;
+}
+
+void block_device_unregister(block_device_t *device) {
+    sleep_lock_acquire(&block_bounce_lock);
+    block_log_prefix(device);
+    serial_puts(device->name);
+    serial_puts(" removed\n");
+    block_partitions_remove_locked(device);
+    *device = (block_device_t){ 0 };
+    sleep_lock_release(&block_bounce_lock);
 }

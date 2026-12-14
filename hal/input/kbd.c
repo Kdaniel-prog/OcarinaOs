@@ -4,6 +4,7 @@
 #include "kbd_layout.h"
 #include "cpu/idt.h"
 #include "cpu/port_io.h"
+#include "cpu/spinlock.h"
 #include "platform/io_apic.h"
 #include "platform/serial.h"
 #include "platform/firmware.h"
@@ -35,6 +36,8 @@ static volatile uint8_t character_buffer[CHARACTER_BUFFER_SIZE];
 static volatile uint8_t character_head = 0;
 static volatile uint8_t character_tail = 0;
 static wait_queue_t keyboard_wait_queue = WAIT_QUEUE_INITIALIZER;
+/* The PS/2 interrupt (bootstrap CPU) and USB HID (any CPU) both feed the scancode path. */
+static spinlock_t keyboard_lock = SPINLOCK_INITIALIZER;
 
 static void character_buffer_push(uint8_t character) {
     uint8_t next = (character_tail + 1) % CHARACTER_BUFFER_SIZE;
@@ -55,7 +58,7 @@ static void keyboard_process_extended_key(uint8_t key, int released) {
     if (key == 0x5B || key == 0x5C) character_buffer_push(KBD_KEY_WIN);
 }
 
-void keyboard_process_scancode(uint8_t scancode) {
+static void keyboard_handle_scancode(uint8_t scancode) {
     if (scancode == SCANCODE_EXTENDED) {
         extended_prefix_pending = 1;
         return;
@@ -103,6 +106,12 @@ void keyboard_process_scancode(uint8_t scancode) {
 
     char character = kbd_translate(key, shift_held, altgr_held);
     if (character) character_buffer_push((uint8_t)character);
+}
+
+void keyboard_process_scancode(uint8_t scancode) {
+    uint64_t flags = spinlock_acquire_save(&keyboard_lock);
+    keyboard_handle_scancode(scancode);
+    spinlock_release_restore(&keyboard_lock, flags);
 }
 
 static void keyboard_interrupt_handler(void *context) {

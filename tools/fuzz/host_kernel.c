@@ -1,0 +1,29 @@
+/* tools/fuzz/host_kernel.c — the other kernel services the block layer and the filesystems call, on the host (docs/testing.md, "Fuzzing"). */
+#include "linux/task.h"
+#include "sched/sched.h"
+#include "vfs/page_cache.h"
+#include "platform/serial.h"
+
+void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context) {
+    (void)queue;
+    condition(context);
+}
+
+void wait_queue_wake_all(wait_queue_t *queue) { (void)queue; }
+
+int64_t linux_realtime_seconds(void) { return 0; }
+
+void page_cache_invalidate(vnode_t *vnode, uint64_t offset, uint64_t length) { (void)vnode; (void)offset; (void)length; }
+
+void serial_puts(const char *text) { (void)text; }
+void serial_putc(char character) { (void)character; }
+void serial_put_decimal(uint64_t value) { (void)value; }
+void serial_put_hex(uint64_t value, int digit_count) { (void)value; (void)digit_count; }
+
+uint64_t page_cache_read_page(vnode_t *vnode, uint64_t page_index) { (void)vnode; (void)page_index; return 0; }
+
+uint64_t string_length(const char *text) {
+    uint64_t length = 0;
+    while (text[length]) length++;
+    return length;
+}

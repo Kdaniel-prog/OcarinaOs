@@ -115,6 +115,7 @@ static void status_received(void *context, uint8_t completion_code, uint32_t len
         hub->needs_restart = 1;
         return;
     }
+    hub->restart_count = 0;   /* the limit counts consecutive failures, not failures over the hub's lifetime */
     for (uint32_t byte = 0; byte < length && byte < sizeof(uint32_t); byte++)
         hub->pending_ports |= (uint32_t)hub->status_buffer[byte] << (byte * 8);
     hub->pending_ports &= ~1u;

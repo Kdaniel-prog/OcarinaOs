@@ -2,6 +2,7 @@
 #include "local_apic.h"
 #include "msr.h"
 #include "idt.h"
+#include "per_cpu.h"
 #include "spinlock.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/vmm.h"
@@ -12,6 +13,8 @@
 #define LOCAL_APIC_REGISTER_EOI        0x0B0
 #define LOCAL_APIC_REGISTER_SPURIOUS   0x0F0
 #define LOCAL_APIC_REGISTER_ERROR_STATUS 0x280
+#define LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW  0x300
+#define LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_HIGH 0x310
 #define LOCAL_APIC_REGISTER_LVT_TIMER  0x320
 #define LOCAL_APIC_REGISTER_LVT_LINT0  0x350
 #define LOCAL_APIC_REGISTER_LVT_LINT1  0x360
@@ -24,7 +27,10 @@
 #define LOCAL_APIC_SOFTWARE_ENABLE     0x100
 #define LOCAL_APIC_LVT_MASKED          0x10000
 #define LOCAL_APIC_LVT_DELIVERY_NMI    0x400
-#define LOCAL_APIC_TIMER_PERIODIC      0x20000
+#define LOCAL_APIC_TIMER_TSC_DEADLINE  0x40000
+#define LOCAL_APIC_DELIVERY_PENDING    0x1000
+#define LOCAL_APIC_DESTINATION_SHIFT   24
+#define MSR_TSC_DEADLINE               0x6E0
 #define LOCAL_APIC_TIMER_DIVIDE_BY_16  0x3
 #define LOCAL_APIC_TIMER_MAXIMUM_COUNT 0xFFFFFFFFu
 #define MSR_APIC_BASE_ENABLE           (1ULL << 11)
@@ -57,6 +63,7 @@ void local_apic_initialize_bootstrap(uint64_t physical_address) {
     local_apic_registers = (volatile uint32_t *)vmm_map_mmio(physical_address, LOCAL_APIC_REGISTER_WINDOW);
     local_apic_enable_current();
     bootstrap_apic_id = local_apic_id();
+    per_cpu_current()->local_apic_id = bootstrap_apic_id;
     serial_puts("[APIC] bootstrap LAPIC enabled, id ");
     serial_put_decimal(bootstrap_apic_id);
     serial_puts("\n");
@@ -64,6 +71,7 @@ void local_apic_initialize_bootstrap(uint64_t physical_address) {
 
 void local_apic_initialize_application_processor(void) {
     local_apic_enable_current();
+    per_cpu_current()->local_apic_id = local_apic_id();
 }
 
 uint32_t local_apic_id(void) {
@@ -78,23 +86,36 @@ void local_apic_end_of_interrupt(void) {
     local_apic_write(LOCAL_APIC_REGISTER_EOI, 0);
 }
 
-/* Sleeps in hlt between reference ticks, so the reference interrupt must already be routed. */
-uint32_t local_apic_timer_calibrate(volatile uint64_t *reference_counter, uint32_t reference_ticks) {
+/* Interrupts stay off across the two ICR writes: a handler that sends an IPI in between would redirect this one. */
+void local_apic_send_ipi(uint32_t destination_apic_id, uint8_t vector) {
     uint64_t flags = interrupts_save_and_disable();
-    local_apic_write(LOCAL_APIC_REGISTER_TIMER_DIVIDE, LOCAL_APIC_TIMER_DIVIDE_BY_16);
-    uint64_t start_tick = *reference_counter;
-    while (*reference_counter == start_tick) __asm__ volatile("sti; hlt; cli");
-    local_apic_write(LOCAL_APIC_REGISTER_TIMER_INITIAL, LOCAL_APIC_TIMER_MAXIMUM_COUNT);
-    start_tick = *reference_counter;
-    while (*reference_counter - start_tick < reference_ticks) __asm__ volatile("sti; hlt; cli");
-    uint32_t elapsed = LOCAL_APIC_TIMER_MAXIMUM_COUNT - local_apic_read(LOCAL_APIC_REGISTER_TIMER_CURRENT);
-    local_apic_write(LOCAL_APIC_REGISTER_TIMER_INITIAL, 0);
+    while (local_apic_read(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW) & LOCAL_APIC_DELIVERY_PENDING) __asm__ volatile("pause");
+    local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_HIGH, destination_apic_id << LOCAL_APIC_DESTINATION_SHIFT);
+    local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW, vector);
     interrupts_restore(flags);
-    return elapsed / reference_ticks;
 }
 
-void local_apic_timer_start_periodic(uint8_t vector, uint32_t initial_count) {
+void local_apic_timer_start_counting(void) {
     local_apic_write(LOCAL_APIC_REGISTER_TIMER_DIVIDE, LOCAL_APIC_TIMER_DIVIDE_BY_16);
-    local_apic_write(LOCAL_APIC_REGISTER_LVT_TIMER, LOCAL_APIC_TIMER_PERIODIC | vector);
-    local_apic_write(LOCAL_APIC_REGISTER_TIMER_INITIAL, initial_count);
+    local_apic_write(LOCAL_APIC_REGISTER_LVT_TIMER, LOCAL_APIC_LVT_MASKED);
+    local_apic_write(LOCAL_APIC_REGISTER_TIMER_INITIAL, LOCAL_APIC_TIMER_MAXIMUM_COUNT);
+}
+
+uint32_t local_apic_timer_elapsed_counts(void) {
+    return LOCAL_APIC_TIMER_MAXIMUM_COUNT - local_apic_read(LOCAL_APIC_REGISTER_TIMER_CURRENT);
+}
+
+void local_apic_timer_set_one_shot(uint8_t vector, int tsc_deadline_mode) {
+    local_apic_write(LOCAL_APIC_REGISTER_TIMER_INITIAL, 0);
+    local_apic_write(LOCAL_APIC_REGISTER_TIMER_DIVIDE, LOCAL_APIC_TIMER_DIVIDE_BY_16);
+    local_apic_write(LOCAL_APIC_REGISTER_LVT_TIMER, vector | (tsc_deadline_mode ? LOCAL_APIC_TIMER_TSC_DEADLINE : 0));
+}
+
+void local_apic_timer_arm_counts(uint32_t counts) {
+    local_apic_write(LOCAL_APIC_REGISTER_TIMER_INITIAL, counts);
+}
+
+/* In TSC-deadline mode, 0 disarms the timer and a deadline in the past fires at once. */
+void local_apic_timer_arm_tsc_deadline(uint64_t tsc_value) {
+    msr_write(MSR_TSC_DEADLINE, tsc_value);
 }

@@ -1,6 +1,7 @@
 #include "task.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/vfs/ramfs.h"
+#include "../../kernel/sched/timer.h"
 #include <stddef.h>
 
 extern volatile uint64_t tick_count;
@@ -19,12 +20,14 @@ extern volatile uint64_t tick_count;
 /* ── eventfd ─────────────────────────────────────────────────────────── */
 
 typedef struct eventfd {
-    uint64_t counter;
-    int      semaphore;
+    uint64_t           counter;
+    int                semaphore;
+    linux_wait_queue_t queue;
 } eventfd_t;
 
-static int eventfd_poll(open_file_t *file) {
+static int eventfd_poll(open_file_t *file, poll_table_t *table) {
     eventfd_t *event = file->private_data;
+    poll_wait(table, &event->queue);
     int ready = 0;
     if (event->counter) ready |= POLLIN;
     if (event->counter < EVENTFD_MAXIMUM) ready |= POLLOUT;
@@ -39,7 +42,7 @@ static int64_t eventfd_read(open_file_t *file, void *buffer, uint64_t count) {
     uint64_t value = event->semaphore ? 1 : event->counter;
     event->counter -= value;
     *(uint64_t *)buffer = value;
-    linux_io_notify();
+    linux_wait_queue_wake(&event->queue, POLLOUT);
     return sizeof(uint64_t);
 }
 
@@ -49,11 +52,11 @@ static int64_t eventfd_write(open_file_t *file, const void *buffer, uint64_t cou
     uint64_t value = *(const uint64_t *)buffer;
     if (value > EVENTFD_MAXIMUM) return -EINVAL;
     while (EVENTFD_MAXIMUM - event->counter < value) {
-        if (file->status_flags & O_NONBLOCK) return -EAGAIN;
-        if (linux_io_wait(0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
+        if (file_nonblocking(file)) return -EAGAIN;
+        if (linux_wait_queue_sleep(&event->queue, 0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
     }
     event->counter += value;
-    if (value) linux_io_notify();
+    if (value) linux_wait_queue_wake(&event->queue, POLLIN);
     return sizeof(uint64_t);
 }
 
@@ -68,6 +71,7 @@ static int64_t sys_eventfd2(uint64_t initial, uint64_t flags) {
     eventfd_t *event = kmalloc(sizeof(eventfd_t));
     open_file_t *file = open_file_create(&eventfd_operations, O_RDWR | ((uint32_t)flags & EFD_NONBLOCK), 0);
     if (!event || !file) { kfree(event); kfree(file); return -ENOMEM; }
+    memory_set(event, 0, sizeof(*event));
     event->counter   = (uint32_t)initial;
     event->semaphore = (flags & EFD_SEMAPHORE) != 0;
     file->private_data = event;
@@ -79,11 +83,20 @@ static int64_t sys_eventfd(uint64_t initial) { return sys_eventfd2(initial, 0); 
 /* ── timerfd (10 ms tick resolution) ─────────────────────────────────── */
 
 typedef struct timerfd {
-    int      clock;
-    uint64_t expiration_tick;    /* 0 = disarmed */
-    uint64_t interval_ticks;
-    uint64_t expirations;
+    timer_event_t      timer;            /* first member: expire() gets the timerfd */
+    int                clock;
+    uint64_t           expiration_tick;  /* 0 = disarmed */
+    uint64_t           interval_ticks;
+    uint64_t           expirations;
+    linux_wait_queue_t queue;
 } timerfd_t;
+
+/* Interrupt context: readers and pollers are woken by the services thread; periodic timers re-arm. */
+static void timerfd_expire(timer_event_t *event) {
+    timerfd_t *timer = (timerfd_t *)event;
+    linux_wait_queue_wake_deferred(&timer->queue, POLLIN);
+    if (timer->interval_ticks) timer_event_arm(event, event->deadline + timer->interval_ticks * NANOSECONDS_PER_TICK);
+}
 
 static void timerfd_update(timerfd_t *timer) {
     if (!timer->expiration_tick || tick_count < timer->expiration_tick) return;
@@ -97,14 +110,18 @@ static void timerfd_update(timerfd_t *timer) {
     timer->expiration_tick += periods * timer->interval_ticks;
 }
 
-static int timerfd_poll(open_file_t *file) {
+static int timerfd_poll(open_file_t *file, poll_table_t *table) {
     timerfd_t *timer = file->private_data;
+    poll_wait(table, &timer->queue);
     timerfd_update(timer);
     return timer->expirations ? POLLIN : 0;
 }
 
-static uint64_t timerfd_next_event(open_file_t *file) {
-    return ((timerfd_t *)file->private_data)->expiration_tick;
+static void timerfd_release(open_file_t *file) {
+    timerfd_t *timer = file->private_data;
+    timer_event_cancel(&timer->timer);
+    linux_wait_queue_destroy(&timer->queue);
+    kfree(timer);
 }
 
 static int64_t timerfd_read(open_file_t *file, void *buffer, uint64_t count) {
@@ -118,8 +135,7 @@ static int64_t timerfd_read(open_file_t *file, void *buffer, uint64_t count) {
 }
 
 static const file_operations_t timerfd_operations = {
-    .read = timerfd_read, .poll = timerfd_poll, .next_event_tick = timerfd_next_event,
-    .release = private_data_release,
+    .read = timerfd_read, .poll = timerfd_poll, .release = timerfd_release,
 };
 
 static int64_t sys_timerfd_create(uint64_t clock, uint64_t flags) {
@@ -129,6 +145,7 @@ static int64_t sys_timerfd_create(uint64_t clock, uint64_t flags) {
     open_file_t *file = open_file_create(&timerfd_operations, O_RDONLY | ((uint32_t)flags & TFD_NONBLOCK), 0);
     if (!timer || !file) { kfree(timer); kfree(file); return -ENOMEM; }
     memory_set(timer, 0, sizeof(*timer));
+    timer_event_initialize(&timer->timer, timerfd_expire);
     timer->clock = (int)clock;
     file->private_data = timer;
     return fd_install(linux_current_process()->files, file, 0, (flags & TFD_CLOEXEC) != 0);
@@ -153,44 +170,48 @@ static void timerfd_current_value(timerfd_t *timer, struct itimerspec *value) {
     ticks_to_timespec(timer->expiration_tick ? timer->expiration_tick - tick_count : 0, &value->it_value);
 }
 
+static int timespec_valid(const struct timespec *time) {
+    return time->tv_sec >= 0 && time->tv_nsec >= 0 && time->tv_nsec < NANOSECONDS_PER_SECOND;
+}
+
+/* Linux order: copy the new value, check flags and value, find the timer, then write the old value back. */
 static int64_t sys_timerfd_settime(int64_t fd, uint64_t flags, uint64_t new_address, uint64_t old_address) {
+    struct itimerspec value;
+    if (copy_from_user(&value, new_address, sizeof(value)) < 0) return -EFAULT;
+    if ((flags & ~(uint64_t)TFD_TIMER_ABSTIME) || !timespec_valid(&value.it_value) || !timespec_valid(&value.it_interval))
+        return -EINVAL;
     int64_t error = 0;
     timerfd_t *timer = timerfd_from_fd(fd, &error);
     if (!timer) return error;
-    if (flags & ~(uint64_t)TFD_TIMER_ABSTIME) return -EINVAL;
-    if (!user_range_valid(new_address, sizeof(struct itimerspec))) return -EFAULT;
-    if (old_address) {
-        if (!user_range_valid(old_address, sizeof(struct itimerspec))) return -EFAULT;
-        timerfd_current_value(timer, (struct itimerspec *)old_address);
-    }
-    const struct itimerspec *value = (const struct itimerspec *)new_address;
-    if (value->it_value.tv_nsec < 0 || value->it_value.tv_nsec >= NANOSECONDS_PER_SECOND ||
-        value->it_interval.tv_nsec < 0 || value->it_interval.tv_nsec >= NANOSECONDS_PER_SECOND) return -EINVAL;
+    struct itimerspec old_value;
+    timerfd_current_value(timer, &old_value);
+    timer_event_cancel(&timer->timer);
     timer->expirations = 0;
-    timer->interval_ticks = linux_timespec_to_ticks(&value->it_interval);
-    if (!value->it_value.tv_sec && !value->it_value.tv_nsec) timer->expiration_tick = 0;
-    else timer->expiration_tick = linux_deadline_from_timespec(&value->it_value, timer->clock,
+    timer->interval_ticks = linux_timespec_to_ticks(&value.it_interval);
+    if (!value.it_value.tv_sec && !value.it_value.tv_nsec) timer->expiration_tick = 0;
+    else timer->expiration_tick = linux_deadline_from_timespec(&value.it_value, timer->clock,
                                                                (flags & TFD_TIMER_ABSTIME) != 0);
-    linux_io_notify();
-    return 0;
+    if (timer->expiration_tick) timer_event_arm(&timer->timer, timer->expiration_tick * NANOSECONDS_PER_TICK);
+    return old_address ? copy_to_user(old_address, &old_value, sizeof(old_value)) : 0;
 }
 
 static int64_t sys_timerfd_gettime(int64_t fd, uint64_t value_address) {
     int64_t error = 0;
     timerfd_t *timer = timerfd_from_fd(fd, &error);
     if (!timer) return error;
-    if (!user_range_valid(value_address, sizeof(struct itimerspec))) return -EFAULT;
-    timerfd_current_value(timer, (struct itimerspec *)value_address);
-    return 0;
+    struct itimerspec value;
+    timerfd_current_value(timer, &value);
+    return copy_to_user(value_address, &value, sizeof(value));
 }
 
 /* ── memfd_create ────────────────────────────────────────────────────── */
 
 static int64_t sys_memfd_create(uint64_t name_address, uint64_t flags) {
     if (flags & ~(uint64_t)(MFD_CLOEXEC | MFD_ALLOW_SEALING)) return -EINVAL;
-    if (!user_string_valid(name_address)) return -EFAULT;
-    const char *name = (const char *)name_address;
-    if (string_length(name) > MEMFD_NAME_MAX) return -EINVAL;
+    char name[MEMFD_NAME_MAX + 1];
+    int64_t length = copy_string_from_user(name, name_address, sizeof(name));
+    if (length < 0) return -EFAULT;
+    if (length > MEMFD_NAME_MAX) return -EINVAL;
     char path[sizeof(MEMFD_PREFIX) + MEMFD_NAME_MAX];
     string_copy(path, MEMFD_PREFIX, sizeof(path));
     string_copy(path + sizeof(MEMFD_PREFIX) - 1, name, sizeof(path) - sizeof(MEMFD_PREFIX) + 1);
@@ -198,6 +219,7 @@ static int64_t sys_memfd_create(uint64_t name_address, uint64_t flags) {
     if (!vn) return -ENOMEM;
     open_file_t *file;
     int result = open_file_from_vnode(vn, path, O_RDWR, &file);
+    vnode_release(vn);
     if (result < 0) return result;
     return fd_install(linux_current_process()->files, file, 0, (flags & MFD_CLOEXEC) != 0);
 }

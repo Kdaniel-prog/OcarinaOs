@@ -1,0 +1,7 @@
+#pragma once
+#include "vfs.h"
+#include "block/block.h"
+/* Block device nodes in /dev (see docs/filesystems.md). */
+
+/* Creates /dev/<name> for every registered block device that has no node yet. */
+void block_device_files_create(void);

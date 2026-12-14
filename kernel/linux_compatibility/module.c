@@ -1,42 +1,64 @@
-/* kernel/linux_compatibility/module.c — starts the shim and runs the initcalls of the built-in Linux drivers by level. */
+/* kernel/linux_compatibility/module.c — starts the shim and runs the initcalls of the built-in Linux code by level. */
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/sched.h>
+#include <linux/radix-tree.h>
+#include <linux/moduleparam.h>
+#include <linux/utsname.h>
+#include <generated/uapi/linux/version.h>
+#include <generated/utsrelease.h>
 #include "linux_compatibility.h"
 #include "internal.h"
 
 #define INITCALL_LEVEL_COUNT 8
 
-/* Section bounds come from the linker; weak, so a kernel without Linux drivers still links. */
-extern const struct linux_compatibility_initcall __start_linux_compatibility_initcalls[] __attribute__((weak));
-extern const struct linux_compatibility_initcall __stop_linux_compatibility_initcalls[] __attribute__((weak));
+/* Level bounds come from upstream/linux.ld, with the names init/main.c uses. */
+extern initcall_entry_t __initcall0_start[], __initcall1_start[], __initcall2_start[], __initcall3_start[],
+                        __initcall4_start[], __initcall5_start[], __initcall6_start[], __initcall7_start[],
+                        __initcall_end[];
+
+/* Module parameters keep their compiled-in defaults: nothing parses a Linux kernel command line. */
+const struct kernel_param_ops param_ops_bool;
+const struct kernel_param_ops param_ops_int;
+const struct kernel_param_ops param_ops_charp;
+
+struct uts_namespace init_uts_ns = {
+    .name = { .sysname = "Linux", .nodename = "ocarina", .release = UTS_RELEASE, .machine = "x86_64" },
+};
+
+static initcall_entry_t *const initcall_levels[INITCALL_LEVEL_COUNT + 1] = {
+    __initcall0_start, __initcall1_start, __initcall2_start, __initcall3_start,
+    __initcall4_start, __initcall5_start, __initcall6_start, __initcall7_start, __initcall_end,
+};
 
 static void initcalls_run(void *argument)
 {
     (void)argument;
+    radix_tree_init();
+    if (!linux_compatibility_workqueues_initialize() || !linux_compatibility_event_thread_start()) {
+        printk(KERN_ERR "driver compatibility layer: out of memory, Linux drivers stay off\n");
+        return;
+    }
+    printk(KERN_INFO "self-test: %s\n", linux_compatibility_workqueue_self_test()
+           ? "64 workqueues ran their work on 64 worker threads" : "FAILED: 64 workqueues");
+    printk(KERN_INFO "self-test: %s\n", linux_compatibility_interrupt_self_test()
+           ? "free_irq during an interrupt storm waited for the sleeping handler" : "FAILED: free_irq during an interrupt storm");
+    linux_compatibility_network_initialize();
+    int delegated = linux_compatibility_pci_discover();
+    printk(KERN_INFO "driver compatibility layer (Linux %d.%d API): %ld initcalls, %d delegated PCI devices\n",
+           LINUX_VERSION_MAJOR, LINUX_VERSION_PATCHLEVEL, (long)(__initcall_end - __initcall0_start), delegated);
     for (int level = 0; level < INITCALL_LEVEL_COUNT; level++) {
-        for (const struct linux_compatibility_initcall *call = __start_linux_compatibility_initcalls;
-             call < __stop_linux_compatibility_initcalls; call++) {
-            if (call->level != level)
-                continue;
-            int error = call->function();
+        for (initcall_entry_t *call = initcall_levels[level]; call < initcall_levels[level + 1]; call++) {
+            int error = (*call)();
             if (error)
-                printk(KERN_WARNING "initcall %s returned %d\n", call->name, error);
+                printk(KERN_WARNING "initcall %ps returned %d\n", *call, error);
         }
     }
 }
 
 void linux_compatibility_initialize(void)
 {
-    long initcall_count = __stop_linux_compatibility_initcalls - __start_linux_compatibility_initcalls;
-    if (initcall_count == 0) {
-        printk(KERN_INFO "driver compatibility layer: no Linux drivers built in\n");
-        return;
-    }
-    linux_compatibility_workqueues_initialize();
-    int delegated = linux_compatibility_pci_discover();
-    linux_compatibility_event_thread_start();
-    printk(KERN_INFO "driver compatibility layer (Linux 6.12 API): %ld initcalls, %d delegated PCI devices\n",
-           initcall_count, delegated);
-    linux_compatibility_task_start(initcalls_run, NULL, "linux-init");
+    linux_compatibility_memory_initialize();
+    if (!linux_compatibility_task_start(initcalls_run, NULL, "linux-init"))
+        printk(KERN_ERR "driver compatibility layer: cannot start the linux-init thread\n");
 }

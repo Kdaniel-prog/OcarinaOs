@@ -11,7 +11,7 @@
 #define PCI_CAPABILITY_VENDOR     0x09
 #define PCI_CAPABILITY_MSIX       0x11
 
-typedef struct {
+typedef struct pci_device {
     uint8_t  bus;
     uint8_t  device;
     uint8_t  function;
@@ -23,6 +23,7 @@ typedef struct {
     uint8_t  revision;
     uint8_t  interrupt_line;
     uint8_t  interrupt_pin;
+    const struct pci_device *parent_bridge;   /* the PCI-to-PCI bridge in front of this bus, NULL on a root bus */
 } pci_device_t;
 
 typedef struct {
@@ -45,6 +46,7 @@ uint16_t pci_configuration_read16(const pci_device_t *device, uint16_t offset);
 uint8_t  pci_configuration_read8(const pci_device_t *device, uint16_t offset);
 void     pci_configuration_write32(const pci_device_t *device, uint16_t offset, uint32_t value);
 void     pci_configuration_write16(const pci_device_t *device, uint16_t offset, uint16_t value);
+void     pci_configuration_write8(const pci_device_t *device, uint16_t offset, uint8_t value);
 
 void pci_enable(const pci_device_t *device, uint16_t command_bits);
 int  pci_read_bar(const pci_device_t *device, int bar_index, pci_bar_t *bar);
@@ -54,5 +56,16 @@ uint8_t pci_find_capability(const pci_device_t *device, uint8_t capability_id, u
 int      pci_enable_msi(const pci_device_t *device, uint8_t vector);
 int      pci_enable_msix(const pci_device_t *device, uint16_t entry_index, uint8_t vector);
 uint16_t pci_msix_table_size(const pci_device_t *device);   /* 0 = no MSI-X capability */
-/* Allocate a vector, install handler and enable MSI-X entry 0 or else MSI; returns the vector or -1 (no MSI support). */
-int      pci_attach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context);
+typedef enum {
+    PCI_INTERRUPT_NONE,
+    PCI_INTERRUPT_LEGACY,   /* shared INTx line: the IOAPIC input from the ACPI _PRT, else the firmware's ISA line */
+    PCI_INTERRUPT_MSI,
+    PCI_INTERRUPT_MSIX,     /* table entry 0 */
+} pci_interrupt_mode_t;
+
+/* Installs handler on MSI-X entry 0, else MSI, else the legacy INTx line, and logs the choice. */
+pci_interrupt_mode_t pci_attach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context);
+/* For devices whose MSI-X mode needs per-cause routing the driver does not program (MSI, else INTx). */
+pci_interrupt_mode_t pci_attach_interrupt_without_msix(const pci_device_t *device, interrupt_handler_t handler, void *context);
+/* Undoes pci_attach_interrupt on a driver's error or removal path. */
+void pci_detach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context);

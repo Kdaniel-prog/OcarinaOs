@@ -1,8 +1,9 @@
-/* hal/net/rtl8139.c — Realtek RTL8139 driver: receive ring buffer, four transmit buffers, polled (see docs/drivers/network.md). */
+/* hal/net/rtl8139.c — Realtek RTL8139 driver: receive ring buffer, four transmit buffers, interrupt driven (see docs/drivers/network.md). */
 #include "network_driver.h"
 #include "network_interface.h"
 #include "cpu/port_io.h"
 #include "../../kernel/mm/heap.h"
+#include "core/net.h"
 #include <stddef.h>
 
 #define RTL8139_DEVICE_ID        0x8139
@@ -47,9 +48,13 @@
 #define RTL8139_RECEIVE_AREA_SIZE        (RTL8139_RECEIVE_RING_SIZE + RTL8139_READ_POINTER_BIAS + NETWORK_BUFFER_SIZE)
 #define RTL8139_RECEIVE_AREA_ALIGNED     ((RTL8139_RECEIVE_AREA_SIZE + 4095) & ~4095)
 #define RTL8139_RESET_TIMEOUT_MICROSECONDS 100000
+#define RTL8139_MEMORY_SIZE              (RTL8139_RECEIVE_AREA_ALIGNED + RTL8139_TRANSMIT_SLOT_COUNT * NETWORK_BUFFER_SIZE)
+#define RTL8139_INTERRUPTS_ENABLED       0x007F   /* receive and transmit OK and error, ring overflow, link change, FIFO overflow */
 
 typedef struct {
+    const pci_device_t *pci_device;
     uint16_t io_base;
+    uint16_t interrupt_mask;           /* 0 until the interrupt is attached */
     dma_buffer_t memory;
     uint16_t receive_offset;
     uint8_t  transmit_next;
@@ -71,8 +76,8 @@ static int rtl8139_hardware_start(rtl8139_device_t *device) {
         rtl8139_write32(device, (uint16_t)(RTL8139_TRANSMIT_ADDRESS0 + slot * 4),
                         (uint32_t)(device->memory.physical_address + RTL8139_RECEIVE_AREA_ALIGNED + (uint64_t)slot * NETWORK_BUFFER_SIZE));
     rtl8139_write32(device, RTL8139_RECEIVE_BUFFER_START, (uint32_t)device->memory.physical_address);
-    rtl8139_write16(device, RTL8139_INTERRUPT_MASK, 0);
     rtl8139_write16(device, RTL8139_INTERRUPT_STATUS, 0xFFFF);
+    rtl8139_write16(device, RTL8139_INTERRUPT_MASK, device->interrupt_mask);
     rtl8139_write8(device, RTL8139_COMMAND, RTL8139_COMMAND_RECEIVE_ENABLE | RTL8139_COMMAND_TRANSMIT_ENABLE);
     rtl8139_write32(device, RTL8139_RECEIVE_CONFIG, RTL8139_RECEIVE_ACCEPT_PHYSICAL | RTL8139_RECEIVE_ACCEPT_MULTICAST |
                     RTL8139_RECEIVE_ACCEPT_BROADCAST | RTL8139_RECEIVE_WRAP | RTL8139_RECEIVE_DMA_UNLIMITED);
@@ -80,6 +85,14 @@ static int rtl8139_hardware_start(rtl8139_device_t *device) {
     device->receive_offset = 0;
     device->transmit_next = 0;
     return 1;
+}
+
+static void rtl8139_interrupt(void *context) {
+    rtl8139_device_t *device = context;
+    uint16_t causes = rtl8139_read16(device, RTL8139_INTERRUPT_STATUS);
+    if (!causes || causes == 0xFFFF) return;
+    rtl8139_write16(device, RTL8139_INTERRUPT_STATUS, causes);
+    network_request_service();
 }
 
 static int rtl8139_send(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
@@ -127,25 +140,41 @@ static const network_driver_operations_t rtl8139_operations = {
     .send = rtl8139_send, .poll = rtl8139_poll, .read_link = rtl8139_read_link,
 };
 
+static void rtl8139_release(rtl8139_device_t *device) {
+    rtl8139_write16(device, RTL8139_INTERRUPT_MASK, 0);
+    rtl8139_write8(device, RTL8139_COMMAND, 0);
+    pci_detach_interrupt(device->pci_device, rtl8139_interrupt, device);
+    network_dma_free(&device->memory, RTL8139_MEMORY_SIZE);
+    kfree(device);
+}
+
 static void rtl8139_attach(const pci_device_t *pci_device) {
     pci_bar_t bar;
     if (!pci_read_bar(pci_device, 0, &bar) || !bar.is_io_space) { network_driver_report_failure("rtl8139", "no I/O BAR"); return; }
     rtl8139_device_t *device = kmalloc(sizeof(rtl8139_device_t));
     if (!device) { network_driver_report_failure("rtl8139", "out of memory"); return; }
+    device->pci_device = pci_device;
     device->io_base = (uint16_t)bar.address;
-    if (!network_dma_allocate(RTL8139_RECEIVE_AREA_ALIGNED + RTL8139_TRANSMIT_SLOT_COUNT * NETWORK_BUFFER_SIZE,
-                              NETWORK_DMA_BELOW_4_GIGABYTES, &device->memory)) {
+    device->interrupt_mask = 0;
+    if (!network_dma_allocate(RTL8139_MEMORY_SIZE, NETWORK_DMA_BELOW_4_GIGABYTES, &device->memory)) {
         network_driver_report_failure("rtl8139", "out of DMA memory below 4 GB");
         kfree(device);
         return;
     }
     pci_enable(pci_device, PCI_COMMAND_IO_SPACE | PCI_COMMAND_BUS_MASTER);
-    if (!rtl8139_hardware_start(device)) { network_driver_report_failure("rtl8139", "reset timed out"); kfree(device); return; }
+    if (!rtl8139_hardware_start(device)) { network_driver_report_failure("rtl8139", "reset timed out"); rtl8139_release(device); return; }
+    int interrupt_driven = pci_attach_interrupt(pci_device, rtl8139_interrupt, device) != PCI_INTERRUPT_NONE;
+    if (interrupt_driven) {
+        device->interrupt_mask = RTL8139_INTERRUPTS_ENABLED;
+        rtl8139_write16(device, RTL8139_INTERRUPT_MASK, device->interrupt_mask);
+    }
 
     uint8_t mac_address[MAC_ADDRESS_LENGTH];
     for (int byte_index = 0; byte_index < MAC_ADDRESS_LENGTH; byte_index++)
         mac_address[byte_index] = rtl8139_read8(device, (uint16_t)(RTL8139_ID0 + byte_index));
-    network_interface_register("rtl8139", mac_address, &rtl8139_operations, device);
+    network_interface_t *interface = network_interface_register("rtl8139", mac_address, &rtl8139_operations, device);
+    if (!interface) { rtl8139_release(device); return; }
+    interface->interrupt_driven = interrupt_driven;
 }
 
 void rtl8139_probe(void) {

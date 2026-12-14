@@ -1,11 +1,53 @@
 #include "task.h"
 #include "../../kernel/vfs/ramfs.h"
+#include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
 #define PAGE_MASK (USER_PAGE_SIZE - 1)
 #define BRK_LIMIT (1ULL << 30)
 
 static uint64_t page_up(uint64_t value) { return (value + PAGE_MASK) & ~PAGE_MASK; }
+
+/* Like Linux drm_gem_mmap_obj and dma_buf_mmap_internal: the mapping must fit inside the buffer. */
+static int buffer_range_valid(const vnode_t *vn, uint64_t offset, uint64_t length) {
+    return offset < vn->size && page_up(length) <= vn->size - offset;
+}
+
+/* Maps request.vnode (the caller holds a reference) at request.file_offset as a device, shared or private region. */
+static int64_t file_map(address_space_t *space, region_request_t request, uint64_t map_type) {
+    vnode_t *vn = request.vnode;
+    uint64_t offset = request.file_offset;
+    if (vn->ops && vn->ops->mmap_phys) {
+        uint64_t mappable_size = 0;
+        uint64_t physical = vn->ops->mmap_phys(vn, offset, &mappable_size);
+        if (!physical) return -EINVAL;
+        if (request.length > mappable_size) request.length = mappable_size;
+        request.kind            = REGION_DEVICE;
+        request.device_physical = physical;
+        return address_space_map(space, &request);
+    }
+    if (map_type != MAP_PRIVATE && vn->ops && vn->ops->page) {
+        request.kind = REGION_FILE_SHARED;
+    } else {
+        request.kind       = REGION_FILE_PRIVATE;
+        request.file_bytes = vn->size > offset ? vn->size - offset : 0;
+    }
+    return address_space_map(space, &request);
+}
+
+/* Copies user memory to user memory one page at a time through a kernel page; 0 or -ENOMEM/-EFAULT. */
+static int user_memory_move(uint64_t destination, uint64_t source, uint64_t length) {
+    uint8_t *page = kmalloc(USER_PAGE_SIZE);
+    if (!page) return -ENOMEM;
+    int result = 0;
+    for (uint64_t offset = 0; offset < length && result == 0; offset += USER_PAGE_SIZE) {
+        uint64_t chunk = length - offset < USER_PAGE_SIZE ? length - offset : USER_PAGE_SIZE;
+        result = copy_from_user(page, source + offset, chunk);
+        if (result == 0) result = copy_to_user(destination + offset, page, chunk);
+    }
+    kfree(page);
+    return result;
+}
 
 static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, uint64_t flags,
                         int64_t fd, uint64_t offset) {
@@ -29,7 +71,9 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
             if (!backing) return -ENOMEM;
             request.kind  = REGION_FILE_SHARED;
             request.vnode = backing;
-            return address_space_map(space, &request);
+            int64_t mapped = address_space_map(space, &request);
+            vnode_release(backing);
+            return mapped;
         }
         return address_space_map(space, &request);
     }
@@ -42,25 +86,20 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
     if ((file->status_flags & O_ACCMODE) == O_WRONLY) return -EACCES;
     if (map_type != MAP_PRIVATE && (protection & PROT_WRITE) && (file->status_flags & O_ACCMODE) != O_RDWR)
         return -EACCES;
+    /* GEM objects and dma-bufs have no private copy: Linux drm_gem_shmem_mmap refuses copy-on-write mappings. */
+    int device_memory = vn->ops && (vn->ops->mmap_redirect || (vn->ops->page && !vn->ops->read));
+    if (device_memory && map_type == MAP_PRIVATE) return -EINVAL;
+    if (vn->ops && vn->ops->mmap_redirect) {
+        int error = -EINVAL;
+        if (!(vn = vn->ops->mmap_redirect(file, &offset, &error))) return error;
+    } else {
+        vnode_retain(vn);
+    }
     request.vnode       = vn;
     request.file_offset = offset;
-    if (vn->ops && vn->ops->mmap_phys) {
-        uint64_t mappable_size = 0;
-        uint64_t physical = vn->ops->mmap_phys(vn, offset, &mappable_size);
-        if (!physical) return -EINVAL;
-        if (length > mappable_size) length = mappable_size;
-        request.length          = length;
-        request.kind            = REGION_DEVICE;
-        request.device_physical = physical;
-        return address_space_map(space, &request);
-    }
-    if (map_type != MAP_PRIVATE && vn->ops && vn->ops->page) {
-        request.kind = REGION_FILE_SHARED;
-    } else {
-        request.kind       = REGION_FILE_PRIVATE;
-        request.file_bytes = vn->size > offset ? vn->size - offset : 0;
-    }
-    return address_space_map(space, &request);
+    int64_t mapped = device_memory && !buffer_range_valid(vn, offset, length) ? -EINVAL : file_map(space, request, map_type);
+    vnode_release(vn);
+    return mapped;
 }
 
 static int64_t sys_munmap(uint64_t address, uint64_t length) {
@@ -122,7 +161,11 @@ static int64_t sys_mremap(uint64_t old_address, uint64_t old_length, uint64_t ne
     request.protection = region->protection | PROT_READ | PROT_WRITE;
     int64_t new_address = address_space_map(space, &request);
     if (new_address < 0) return new_address;
-    memory_copy((void *)new_address, (const void *)old_address, old_length);
+    int moved = user_memory_move((uint64_t)new_address, old_address, old_length);
+    if (moved < 0) {
+        address_space_unmap(space, (uint64_t)new_address, new_length);
+        return moved;
+    }
     uint32_t protection = region->protection;
     address_space_unmap(space, old_address, old_length);
     address_space_protect(space, (uint64_t)new_address, new_length, protection);
@@ -144,6 +187,17 @@ static int64_t sys_madvise(uint64_t address, uint64_t length, uint64_t advice) {
     return result < 0 ? result : 0;
 }
 
+/* Linux msync(2): MS_ASYNC only records the dirty pages (they go to disk with the next fsync or sync). */
+static int64_t sys_msync(uint64_t address, uint64_t length, uint64_t flags) {
+    if ((address & PAGE_MASK) || (flags & ~(uint64_t)(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) ||
+        ((flags & MS_ASYNC) && (flags & MS_SYNC)))
+        return -EINVAL;
+    uint64_t end = page_up(address + length);
+    if (end < address) return -ENOMEM;
+    if (end == address) return 0;
+    return address_space_sync(linux_current_process()->address_space, address, end, (flags & MS_SYNC) != 0);
+}
+
 static int64_t sys_accept_memory_hint(void) { return 0; }
 
 void linux_register_memory_syscalls(syscall_fn_t *table) {
@@ -152,7 +206,7 @@ void linux_register_memory_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 11,  sys_munmap);
     SYSCALL(table, 12,  sys_brk);
     SYSCALL(table, 25,  sys_mremap);
-    SYSCALL(table, 26,  sys_accept_memory_hint);   /* msync */
+    SYSCALL(table, 26,  sys_msync);
     SYSCALL(table, 28,  sys_madvise);
     SYSCALL(table, 149, sys_accept_memory_hint);   /* mlock */
     SYSCALL(table, 150, sys_accept_memory_hint);   /* munlock */

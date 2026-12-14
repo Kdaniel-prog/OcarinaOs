@@ -5,6 +5,8 @@
 *.elf
 /iso/
 /ocarina.iso
+/ocarina-*-self-test.iso
+/iso-*-self-test/
 /disk.img
 /userspace/hello
 /userspace/mactest
@@ -13,6 +15,7 @@
 /userspace/setup/setup
 /userspace/terminal/terminal
 /userspace/drm_test/drm_test
+/userspace/alsa_test/alsa_test
 
 # Logs
 *.log
@@ -23,3 +26,8 @@
 
 # Linux sources fetched at build time for the driver compatibility layer (never committed)
 /third_party/linux/
+
+# Temporary files (kept on B:, not on the system drive)
+/.tmp/
+/ubsan/
+__pycache__/

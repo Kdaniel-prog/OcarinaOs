@@ -9,10 +9,14 @@
 #define VIRTQUEUE_DESCRIPTOR_WRITE  2
 
 typedef struct {
-    volatile uint8_t *common;
-    volatile uint8_t *notify_base;
-    uint32_t          notify_multiplier;
-    volatile uint8_t *device_configuration;
+    volatile uint8_t    *common;
+    volatile uint8_t    *notify_base;
+    uint32_t             notify_multiplier;
+    volatile uint8_t    *device_configuration;
+    volatile uint8_t    *isr_status;          /* read-to-clear interrupt cause, needed only on a shared INTx line */
+    pci_interrupt_mode_t interrupt_mode;
+    interrupt_handler_t  interrupt_handler;
+    void                *interrupt_context;
 } virtio_device_t;
 
 typedef struct {
@@ -47,16 +51,31 @@ typedef struct {
     uint16_t                         size;
     uint16_t                         queue_index;
     uint16_t                         last_used_index;
+    uint64_t                         memory_physical_address;
+    uint64_t                         memory_page_count;
 } virtqueue_t;
 
-/* Finds and maps the common, notify and device configuration regions; returns 0 for legacy-only devices. */
+#define VIRTQUEUE_AVAILABLE_NO_INTERRUPT 1
+
+/* Finds and maps the common, notify, ISR and device configuration regions; returns 0 for legacy-only devices. */
 int  virtio_transport_map_regions(const pci_device_t *pci_device, virtio_device_t *device);
 /* Reset + status handshake (virtio 1.2 section 3.1.1); VERSION_1 is required. Returns the accepted feature word 0, or -1. */
 int64_t virtio_transport_negotiate(virtio_device_t *device, uint32_t wanted_features);
-/* Sets up queue_index with at most maximum_size entries, interrupts suppressed (polled drivers). */
+/* Call after negotiation and before the queues: MSI-X entry 0 serves every queue, INTx is checked through the ISR. */
+int  virtio_transport_attach_interrupt(const pci_device_t *pci_device, virtio_device_t *device,
+                                       interrupt_handler_t handler, void *context);
+/* Sets up queue_index with at most maximum_size entries; every used buffer raises the attached interrupt. */
 int  virtio_transport_setup_queue(virtio_device_t *device, uint16_t queue_index, uint16_t maximum_size, virtqueue_t *queue);
 void virtio_transport_set_driver_ok(virtio_device_t *device);
+/* Sleeps until a reset completes; returns 0 if the device never reads back status 0 (it may still use its queues and buffers). */
+int  virtio_transport_reset(virtio_device_t *device);
 void virtio_transport_set_failed(virtio_device_t *device);
+/* Error and removal paths: marks the device failed and gives back its interrupt; queues are freed one by one (after the device stopped). */
+void virtio_transport_release(const pci_device_t *pci_device, virtio_device_t *device);
+void virtio_transport_free_queue(virtqueue_t *queue);
+/* For queues whose completions the driver collects lazily (transmit rings). */
+static inline void virtio_transport_queue_suppress_interrupts(virtqueue_t *queue) { queue->available->flags = VIRTQUEUE_AVAILABLE_NO_INTERRUPT; }
+static inline void virtio_transport_queue_allow_interrupts(virtqueue_t *queue) { queue->available->flags = 0; }
 
 void virtio_transport_queue_make_available(virtqueue_t *queue, uint16_t descriptor_index);
 void virtio_transport_queue_notify(virtqueue_t *queue);

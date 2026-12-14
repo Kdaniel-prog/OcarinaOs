@@ -34,6 +34,25 @@ Every correct Linux syscall or Wayland message unlocks thousands of existing pro
 └──────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
+## Kernel and distributions (owner, 2026-12-13)
+Like Linux, the kernel and the systems built on it are separate products:
+
+| Name | What | Contents |
+|------|------|----------|
+| **Ocarina** | The kernel | `kernel/`, `hal/`, the Linux driver compatibility layer, the Linux/NT/Mach ABIs |
+| **OcarinaOs Desktop** | First distribution | Wayland compositor, Windows 11-style shell, setup wizard, Game Layer, package manager |
+| **OcarinaOs Server** | Headless distribution for AI and other servers | No compositor; SSH, containers (namespaces, cgroup v2), GPU compute (CUDA through the NVIDIA open modules, ROCm through `amdgpu`), remote management (ENT) |
+| Later | Tablet, phone, game edition | Game edition: a gamescope session with Steam Big Picture, like SteamOS's Game Mode |
+
+Rules:
+- **A distribution uses only the Linux ABI.** Ocarina-only interfaces (for example `/proc/memory_tags`) are optional
+  extras with a fallback. So **OcarinaOs Desktop and Server also run on the Linux kernel**. That lets them ship on real
+  hardware early, with Linux's GPU and Wi-Fi drivers, and switch to the Ocarina kernel once it passes the hardware tests.
+- **Anyone may build a distribution on Ocarina** (GPL-2.0). Milestone proving the ABI is complete: an unmodified Debian
+  userspace with systemd boots on the Ocarina kernel ([roadmap.md](roadmap.md#kernel-and-distributions-owner-2026-12-13)).
+- One repository, split at the top level into kernel, distributions, tools and docs (ticket REPO-1, done after the open
+  branches are merged).
+
 ## Layer rules (where code goes)
 | Rule | Why |
 |------|-----|
@@ -46,19 +65,55 @@ Every correct Linux syscall or Wayland message unlocks thousands of existing pro
 | Bundle only freely redistributable software. Chrome and Steam are **downloaded from their vendors** on first boot by the package manager. | Licensing |
 
 ## Key subsystems
+### Kernel protection from user programs
+Kernel code never dereferences a user pointer: every personality copies user memory through `copy_from_user`,
+`copy_to_user` and friends (`kernel/mm/user_memory.h`), which turn faults into `-EFAULT` through an exception table.
+SMEP, SMAP and UMIP are on wherever the CPU has them, and every return to user mode checks the register state (in all
+personalities: Linux raises SIGSEGV, NT and Mach end the process).
+Kernel page tables are W^X with no user bit, user address spaces are randomized per exec, and kernel stacks have guard
+pages, IST stacks for #DF/NMI/#MC and a stack-protector canary seeded from the ChaCha20 random generator.
+Details and rules for new syscalls: [security.md](security.md).
+
+### Scheduling, SMP and kernel locking
+Threads run on every CPU (per-CPU EEVDF run queues, idle stealing, reschedule and TLB shootdown IPIs). There is no
+periodic tick: each CPU's LAPIC timer is one-shot and programmed for the next timer event or slice end. Kernel code
+runs under one sleeping kernel lock, dropped on every return to user mode; interrupt handlers use spinlocks only.
+**Lock order** (outer to inner): kernel lock → driver/subsystem spinlocks (futex buckets: pairs by address) → wait queue
+lock → run queue locks (pairs by address) → timer queue lock → leaf locks. A dead thread is freed only after the CPU
+that ran it has switched away (the reaper frees it; the address space goes with the last thread of a process).
+Details, complexity and limits: [scheduler.md](scheduler.md).
+
+### Files: inodes, dentries, open files
+The VFS copies Linux's object model: a reference-counted inode (`vnode_t`) per file, a dentry per name (the dentry
+cache, with negative entries), and an open file description (`open_file_t`) shared by `dup` and `fork`. Every
+personality (Linux, NT, Mach) and every filesystem goes through these objects, so unlink-while-open, rename,
+per-open driver state (DRM, ALSA, evdev) and file locks behave the same everywhere. Details:
+[filesystems.md](filesystems.md#vfs).
+
 ### Ocarina Game Layer (our "Proton")
 Wine runs Windows programs natively. It is not an emulator and not a virtual machine: it translates Win32 calls into
 POSIX/Linux calls. Valve's Proton = Wine + DXVK (D3D9/10/11 → Vulkan) + VKD3D-Proton (D3D12 → Vulkan).
 OcarinaOs ships the same stack as a system component. Double-clicking an `.exe` starts it in a per-app Wine prefix.
 Once Steam for Linux runs, Steam brings its own Proton for Steam games automatically.
 
+**ReactOS (checked 2026-12-12):** its user-mode DLLs are almost all Wine code, so it does not run Windows programs
+better than Wine. What it does give us:
+- its own `ntdll`, `kernel32`, `user32`, `gdi32` and NT kernel. These are GPL-2.0, the same as our kernel, so they are
+  a legal reference, and a code source with credit, for the small native NT personality (`kernel/windows/`);
+- its API tests (`modules/rostests`), which document undocumented NT behaviour.
+
+It does not change the plan: Windows apps go through the Game Layer, and Windows kernel drivers are not a goal
+(Linux drivers come through the shim). The native NT personality (and the low-priority Mach one) stays small and is
+only kept safe: per-process handle tables of `open_file_t`, unknown services fail, user pointers go through the copy
+helpers, and every personality shares one process teardown ([security.md](security.md#nt-and-mach-personalities-sec-4)).
+
 ### Networking
 NIC drivers (`hal/net/`) register with the network interface layer (`kernel/net/core/network_interface`); the stack
 (ARP, IPv4, DHCP, TCP, `AF_INET` stream sockets) sends and receives only through it and binds to the first interface
 with link up. Details and the driver list: [drivers/network.md](drivers/network.md).
-Polling runs in `kernel_services_thread` (`kernel/core/main.c`), a normal round-robin thread. It used to run in the idle
-context and starved whenever a userspace client was busy. Phase H1 added MSI interrupts and wait queues
-([drivers/platform.md](drivers/platform.md)). Phase H4 moves the network polling onto them.
+NIC interrupts wake the network thread (`kernel/net/core/net.c`), which sleeps until the next interrupt or stack
+timer; socket waiters are woken through the kernel services thread (`kernel/core/kernel_services.c`), which only runs
+when an interrupt handler asks for it ([drivers/platform.md](drivers/platform.md#kernel-services-thread-kernelcorekernel_servicesc)).
 Still needed: per-interface IPv4 configuration + routing table, UDP sockets (for a userspace DNS resolver),
 non-blocking sockets + `epoll`, `setsockopt`/`getsockopt`, IPv6, `/sys/class/net` + `SIOCGIF*` for the shell.
 Then a network indicator and Wi-Fi/Ethernet settings in the shell.
@@ -67,6 +122,11 @@ Then a network indicator and Wi-Fi/Ethernet settings in the shell.
 It installs `.deb` packages from Debian repositories (an `ar` + `tar` archive with dependency metadata) into `/usr`.
 The OOBE wizard offers essentials: Google Chrome (the official `.deb` from Google), Steam, a media player and an office suite.
 The Store app in the shell is a graphical front end for it.
+
+**File formats (owner decision, 2026-12-13): no format of our own.** Programs are Linux ELF files, recognised by
+their magic bytes and the execute bit, not by an extension. Windows `.exe` files run through the Game Layer. Packages
+are `.deb` and Flatpak (AppImage runs as a plain ELF). Start menu and desktop shortcuts are freedesktop `.desktop` files.
+Shared libraries are `.so`. File Explorer shows the name and icon from the `.desktop` file and the type "Application".
 
 ### Chrome bring-up checklist (the Linux ABI test target)
 `clone`/threads, `futex`, `epoll`, `eventfd`, `memfd_create`, `mmap(MAP_SHARED)` on memfd, `/dev/shm`, `socketpair`,
@@ -85,8 +145,13 @@ Two kinds exist:
   - Secure Boot with a signed kernel;
   - TPM 2.0 measured boot and remote attestation;
   - signed kernel modules only;
-  - a documented integrity API that a vendor can build an OcarinaOs client on.
-  Until a vendor supports OcarinaOs, these games run only on Windows (dual boot).
+  - a documented integrity API that a vendor can build an OcarinaOs client on;
+  - extra rights for such a client (for example reading other processes' memory to spot cheats) only through an
+    explicit, per-app "Anti-cheat" permission that the user grants in Privacy & permissions, never by weakening the
+    kernel protections (SEC-2 and the other hardening tickets are what make the platform trustworthy to vendors);
+  - the same rule as for every app (owner, 2026-12-13): if the client tries to collect anything it was not granted
+    (screenshots, input, files, passwords), it is blocked and the user is notified (privacy alerts, PRIV-1).
+  Until a vendor supports OcarinaOs, these games run only on Windows (dual boot, see the setup Disk page).
 
 ## License
 GPL-2.0-only, like Linux (owner decision, 2026-12-12; see `LICENSE`). Linux kernel drivers (GPLv2-only) can be linked into

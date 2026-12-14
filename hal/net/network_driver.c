@@ -46,6 +46,10 @@ int network_dma_allocate(uint64_t size, network_dma_limit_t limit, dma_buffer_t 
     return 1;
 }
 
+void network_dma_free(dma_buffer_t *buffer, uint64_t size) {
+    dma_free(buffer->physical_address, (size + PAGE_SIZE - 1) / PAGE_SIZE);
+}
+
 int network_wait_for_bits(volatile uint8_t *registers, uint32_t offset, uint32_t mask, uint32_t expected, uint32_t timeout_microseconds) {
     return POLL_UNTIL((mmio_read32(registers, offset) & mask) == expected, timeout_microseconds);
 }

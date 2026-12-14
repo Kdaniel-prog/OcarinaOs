@@ -3,6 +3,9 @@
 
 failures=0
 POLL_INTERVAL_SECONDS=0.3
+TERMINATE_GRACE_SECONDS=10   # a process that ignores SIGTERM this long is killed with SIGKILL and its step fails
+SLOT_COUNT=${OCARINA_TEST_SLOTS:-2}
+EXCLUSIVE_LOCK=$HOME/.ocarina-test-exclusive.lock
 
 report() {                # report <PASS|FAIL> <name>
     printf '  %-4s %s\n' "$1" "$2"
@@ -13,15 +16,72 @@ expect_line() {           # expect_line <log> <fixed string> <test name>
     if grep -qF -- "$2" "$1" 2>/dev/null; then report PASS "$3"; else report FAIL "$3"; fi
 }
 
+expect_line_count() {     # expect_line_count <log> <fixed string> <minimum count> <test name>
+    if [ "$(grep -cF -- "$2" "$1" 2>/dev/null)" -ge "$3" ]; then report PASS "$4"; else report FAIL "$4"; fi
+}
+
 expect_no_crash() {       # expect_no_crash <log> <test name>
     if grep -qE '\[EXCEPTION\]|PANIC' "$1" 2>/dev/null; then report FAIL "$2"; else report PASS "$2"; fi
 }
 
+# Takes one of SLOT_COUNT run slots (docs/testing.md "Parallel runs"); the descriptor stays open, so the slot is held until this shell and its children exit.
+acquire_test_slot() {
+    local slot descriptor
+    for ((slot = 0; slot < SLOT_COUNT; slot++)); do
+        exec {descriptor}>"$HOME/.ocarina-test-slot-$slot.lock"
+        if flock -n "$descriptor"; then echo "Test slot $((slot + 1)) of $SLOT_COUNT"; return 0; fi
+        exec {descriptor}>&-
+    done
+    slot=$((BASHPID % SLOT_COUNT))   # all busy: block on one slot, no polling
+    exec {descriptor}>"$HOME/.ocarina-test-slot-$slot.lock"
+    flock "$descriptor"
+    echo "Test slot $((slot + 1)) of $SLOT_COUNT"
+}
+
+# stop_process <pid> <log>: SIGTERM, then SIGKILL after the grace time; a forced kill leaves <log>.stuck for report_stuck_processes.
+stop_process() {
+    local process="$1" log="$2" grace_deadline=$((SECONDS + TERMINATE_GRACE_SECONDS))
+    kill "$process" 2>/dev/null
+    while kill -0 "$process" 2>/dev/null; do
+        if [ "$SECONDS" -ge "$grace_deadline" ]; then
+            kill -KILL "$process" 2>/dev/null
+            echo "ignored SIGTERM for $TERMINATE_GRACE_SECONDS s, killed with SIGKILL" >"$log.stuck"
+            break
+        fi
+        sleep "$POLL_INTERVAL_SECONDS"
+    done
+    wait "$process" 2>/dev/null
+}
+
+# run_bounded <log> <timeout seconds> <command...>: runs the command, SIGTERM at the timeout, SIGKILL after the grace time (exit 137 leaves <log>.stuck).
+run_bounded() {
+    local log="$1" timeout_seconds="$2"
+    shift 2
+    timeout --kill-after="$TERMINATE_GRACE_SECONDS" "$timeout_seconds" "$@"
+    local status=$?
+    [ "$status" -ne 137 ] || echo "ignored SIGTERM for $TERMINATE_GRACE_SECONDS s, killed with SIGKILL" >"$log.stuck"
+    return "$status"
+}
+
+# report_stuck_processes <directory>: one FAIL per helper that needed SIGKILL.
+report_stuck_processes() {
+    local marker
+    for marker in "$1"/*.stuck; do
+        [ -e "$marker" ] && report FAIL "$(basename "${marker%.stuck}"): $(cat "$marker")"
+    done
+}
+
 # boot_until <log> <timeout seconds> <expected lines file> -- <qemu arguments...>
 # Runs QEMU with serial output to <log>; stops when every line of the expected file is in the log, on a CPU exception, or at the timeout.
+# With EXCLUSIVE=1 it first waits for the host-wide exclusive lock (GPU and scheduler timing boots).
 boot_until() {
     local log="$1" timeout_seconds="$2" expected_file="$3"
     shift 4
+    if [ -n "${EXCLUSIVE-}" ]; then
+        local lock_descriptor
+        exec {lock_descriptor}>"$EXCLUSIVE_LOCK"
+        flock "$lock_descriptor"
+    fi
     : >"$log"
     [[ " $* " == *" -display "* ]] || set -- "$@" -display none   # headless unless the caller picked a display (virgl needs sdl,gl=on)
     qemu-system-x86_64 "$@" -no-reboot -serial file:"$log" >"$log.qemu" 2>&1 &
@@ -35,7 +95,6 @@ boot_until() {
         fi
         break
     done
-    kill "$qemu_process" 2>/dev/null
-    wait "$qemu_process" 2>/dev/null
+    stop_process "$qemu_process" "$log"
     return 0
 }

@@ -21,7 +21,21 @@ typedef struct signal_information {
     uint32_t sender_uid;
     int32_t  status;
     uint64_t address;
+    uint64_t value;          /* si_value of sigqueue */
 } signal_information_t;
+
+typedef struct queued_signal {
+    int                   signal;
+    signal_information_t  information;
+    struct queued_signal *next;
+} queued_signal_t;
+
+/* One instance per standard signal, every instance of a real-time signal in FIFO order (docs/linux-abi.md, "Signals"). */
+typedef struct signal_pending {
+    uint64_t              mask;
+    signal_information_t  information[LINUX_SIGNAL_COUNT];
+    queued_signal_t      *queue_head, *queue_tail;
+} signal_pending_t;
 
 typedef struct signal_handlers {
     int                     reference_count;
@@ -34,6 +48,8 @@ typedef struct linux_process {
     struct linux_process   *first_child;
     struct linux_process   *next_sibling;
     struct linux_process   *next_in_table;
+    struct linux_process   *previous_in_table;
+    int                     reference_count;   /* 1 until reaped (wait4, or nobody waits), +1 per thread not yet freed */
     int32_t                 process_group;
     int32_t                 session;
     int                     zombie;
@@ -43,35 +59,45 @@ typedef struct linux_process {
     int32_t                 group_exit_status;
     int                     live_threads;
     int                     vfork_done;
+    int                     exec_in_progress;  /* a thread is in execve and waits for the others to be freed */
     address_space_t        *address_space;
     fd_table_t             *files;
     signal_handlers_t      *signal_handlers;
-    uint64_t                shared_pending;
-    signal_information_t    shared_information[LINUX_SIGNAL_COUNT];
-    linux_wait_queue_t            child_events;      /* wait4 sleepers */
-    linux_wait_queue_t            vfork_waiters;
+    signal_pending_t        shared_pending;
+    int                     queued_signal_count;   /* real-time instances of the process and its threads */
+    linux_wait_queue_t      child_events;      /* wait4 sleepers */
+    linux_wait_queue_t      vfork_waiters;
+    linux_wait_queue_t      thread_released;   /* the reaper freed one of the threads (execve waits here) */
     uint32_t                umask;
+    uint32_t                execution_domain;   /* Linux personality(2) value, kept across fork and exec */
     uint32_t                uid, gid;
     char                    command_name[16];
     char                    current_directory[VFS_PATH_MAX];
     char                    executable_path[VFS_PATH_MAX];
 } linux_process_t;
 
-/* A thread blocked in futex(FUTEX_WAIT); lives in its linux_thread_t. */
+/* Private memory: (address space, virtual address); shared memory: (NULL, physical address). See docs/linux-abi.md. */
+typedef struct futex_key {
+    const void *space;
+    uint64_t    address;
+} futex_key_t;
+
+/* A thread blocked in futex(FUTEX_WAIT); lives in its linux_thread_t, linked into one hash bucket (futex.c). */
 typedef struct futex_waiter {
-    uint64_t             key;          /* physical address of the futex word */
+    futex_key_t          key;
     uint32_t             bitset;
-    int                  woken;
+    volatile int         woken;
     thread_t            *thread;
-    struct futex_waiter *next;
+    struct futex_bucket *bucket;              /* NULL once woken or unqueued; changes on requeue */
+    struct futex_waiter *previous, *next;
 } futex_waiter_t;
 
 typedef struct linux_thread {
     thread_t             *thread;
     linux_process_t      *process;
     uint64_t              blocked_signals;
-    uint64_t              pending_signals;
-    signal_information_t  pending_information[LINUX_SIGNAL_COUNT];
+    uint64_t              real_blocked_signals;    /* mask saved by rt_sigtimedwait: never ignored (Linux real_blocked) */
+    signal_pending_t      pending;
     uint64_t              saved_blocked_signals;   /* restored after the handler (sigsuspend, ppoll) */
     int                   restore_saved_mask;
     stack_t               alternate_stack;
@@ -79,6 +105,7 @@ typedef struct linux_thread {
     uint64_t              robust_list_head;
     int                   sleeping;                /* in linux_sleep(): signals wake it */
     int                   killed;                  /* exit at the next return to user mode */
+    int                   call_nonblocking;        /* MSG_DONTWAIT of the running socket call, never stored in the file */
     linux_wait_entry_t    wait_entry;              /* used while sleeping on a linux_wait_queue_t */
     futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT */
 } linux_thread_t;
@@ -94,8 +121,10 @@ int32_t          linux_pid(const linux_process_t *process);
 /* Process creation and teardown (task.c) */
 linux_process_t *linux_process_create(linux_process_t *parent);
 linux_thread_t  *linux_thread_create(linux_process_t *process, const trap_frame_t *frame);
-void             linux_process_free(linux_process_t *process);
-void             linux_free_dead_processes(void);
+/* Drops the reaped reference (wait4, a failed fork); the memory goes once the last thread is freed too. */
+void             linux_process_release(linux_process_t *process);
+/* The reaper's part of thread exit, after the thread's last switch away (docs/linux-abi.md, "Threads and processes"). */
+void             linux_thread_release(thread_t *thread);
 void             linux_thread_exit(int32_t wait_status) __attribute__((noreturn));
 void             linux_group_exit(int32_t wait_status) __attribute__((noreturn));
 void             linux_release_vfork_parent(linux_process_t *process);
@@ -108,24 +137,34 @@ int64_t          linux_exec(linux_process_t *process, const char *path, const ch
 
 /* Signals (signal.c) */
 int              signal_deliverable(linux_thread_t *thread);
-void             signal_send_thread(linux_thread_t *thread, int signal, const signal_information_t *information);
-void             signal_send_process(linux_process_t *process, int signal, const signal_information_t *information);
+/* The thread is going to die: killed by exit_group or execve, or SIGKILL is pending (Linux fatal_signal_pending). */
+int              signal_fatal_pending(linux_thread_t *thread);
+/* 0, or -EAGAIN when a sigqueue-style real-time signal finds the queue full. */
+int              signal_send_thread(linux_thread_t *thread, int signal, const signal_information_t *information);
+int              signal_send_process(linux_process_t *process, int signal, const signal_information_t *information);
+/* Frees the queued real-time instances (thread or process teardown). */
+void             signal_pending_clear(signal_pending_t *pending, linux_process_t *process);
 void             signal_force(linux_thread_t *thread, int signal, const signal_information_t *information);
 void             signal_reset_on_exec(linux_process_t *process);
 signal_handlers_t *signal_handlers_copy(const signal_handlers_t *source);
 void             signal_handlers_release(signal_handlers_t *handlers);
 void             linux_return_to_user(trap_frame_t *frame);
+/* The same after a syscall: -ERESTARTSYS restarts it or becomes EINTR (the syscall number in frame->vector is the marker). */
+void             linux_return_from_syscall(trap_frame_t *frame);
 void             linux_signal_initialize(void);   /* installs the exception hook */
 
-/* Futex wake used by thread exit (futex.c) */
+/* Futex helpers used by thread exit and exec (futex.c) */
 int              futex_wake_address(uint64_t user_address, int count);
+void             futex_release_robust_list(linux_thread_t *thread, int32_t tid);
+void             linux_thread_release_user_memory(linux_thread_t *thread);
 
 /* Time (time.c) */
 uint64_t         linux_monotonic_nanoseconds(void);
 int64_t          linux_realtime_seconds(void);
+/* tv_sec >= 0 and 0 <= tv_nsec < 10^9 (Linux timespec64_valid). */
+int              linux_timespec_valid(const struct timespec *time);
 uint64_t         linux_timespec_to_ticks(const struct timespec *duration);
 uint64_t         linux_deadline_from_timespec(const struct timespec *time, int clock, int absolute);
-void             linux_time_initialize(void);
 
 /* Syscall registration, one function per topic file */
 void linux_register_file_syscalls(syscall_fn_t *table);
@@ -138,13 +177,14 @@ void linux_register_poll_syscalls(syscall_fn_t *table);
 void linux_register_socket_syscalls(syscall_fn_t *table);
 void linux_register_event_syscalls(syscall_fn_t *table);
 void linux_register_system_syscalls(syscall_fn_t *table);
+void linux_register_scheduler_syscalls(syscall_fn_t *table);
 
-/* User memory helpers: user pointers are dereferenced directly, faults are resolved by the page-fault hook. */
-int  user_range_valid(uint64_t address, uint64_t length);
-int  user_string_valid(uint64_t address);
+/* User memory goes through copy_from_user/copy_to_user (kernel/mm/user_memory.h, see docs/security.md). */
 void memory_copy(void *destination, const void *source, uint64_t length);
 void memory_set(void *destination, uint8_t value, uint64_t length);
 uint64_t string_length(const char *text);
 void string_copy(char *destination, const char *source, uint64_t capacity);
-/* Absolute path for dirfd + path (AT_FDCWD = current directory); 0 or a negative errno. */
-int  linux_resolve_path(int dirfd, const char *path, char *out);
+/* Copies a user path into a VFS_PATH_MAX buffer: 0, -EFAULT, -ENAMETOOLONG or -ENOENT (empty path). */
+int  linux_copy_path_from_user(char *destination, uint64_t user_path);
+/* Absolute path for dirfd + user path (AT_FDCWD = current directory); 0 or a negative errno. */
+int  linux_resolve_path(int dirfd, uint64_t user_path, char *out);

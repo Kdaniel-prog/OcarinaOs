@@ -9,20 +9,24 @@ typedef struct pipe {
     uint64_t  count;       /* bytes stored */
     int       readers;
     int       writers;
+    linux_wait_queue_t readers_queue;   /* data arrived or the last writer left */
+    linux_wait_queue_t writers_queue;   /* room freed or the last reader left */
 } pipe_t;
 
-static int pipe_read_poll(open_file_t *file) {
+static int pipe_read_poll(open_file_t *file, poll_table_t *table) {
     pipe_t *pipe = file->private_data;
+    poll_wait(table, &pipe->readers_queue);
     int ready = 0;
     if (pipe->count) ready |= POLLIN;
     if (!pipe->writers) ready |= POLLHUP;
     return ready;
 }
 
-static int pipe_write_poll(open_file_t *file) {
+static int pipe_write_poll(open_file_t *file, poll_table_t *table) {
     pipe_t *pipe = file->private_data;
+    poll_wait(table, &pipe->writers_queue);
     if (!pipe->readers) return POLLERR;
-    return pipe->count < PIPE_CAPACITY ? POLLOUT : 0;
+    return PIPE_CAPACITY - pipe->count >= PIPE_BUF ? POLLOUT : 0;   /* room for an atomic write, as on Linux */
 }
 
 static int64_t pipe_read(open_file_t *file, void *buffer, uint64_t count) {
@@ -37,7 +41,7 @@ static int64_t pipe_read(open_file_t *file, void *buffer, uint64_t count) {
         pipe->head = (pipe->head + 1) % PIPE_CAPACITY;
         pipe->count--;
     }
-    if (done) linux_io_notify();
+    if (done) linux_wait_queue_wake(&pipe->writers_queue, POLLOUT);
     return (int64_t)done;
 }
 
@@ -58,7 +62,7 @@ static int64_t pipe_write(open_file_t *file, const void *buffer, uint64_t count)
             pipe->buffer[(pipe->head + pipe->count) % PIPE_CAPACITY] = source[done++];
             pipe->count++;
         }
-        linux_io_notify();
+        linux_wait_queue_wake(&pipe->readers_queue, POLLIN);
     }
     return (int64_t)done;
 }
@@ -66,20 +70,26 @@ static int64_t pipe_write(open_file_t *file, const void *buffer, uint64_t count)
 static int64_t pipe_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
     pipe_t *pipe = file->private_data;
     if (request != FIONREAD) return -ENOTTY;
-    if (!user_range_valid(argument, sizeof(int32_t))) return -EFAULT;
-    *(int32_t *)argument = (int32_t)pipe->count;
-    return 0;
+    return put_user((int32_t)pipe->count, argument);
 }
 
 static void pipe_free_if_unused(pipe_t *pipe) {
-    linux_io_notify();
     if (pipe->readers || pipe->writers) return;
     kfree(pipe->buffer);
     kfree(pipe);
 }
 
-static void pipe_read_release(open_file_t *file)  { pipe_t *pipe = file->private_data; pipe->readers--; pipe_free_if_unused(pipe); }
-static void pipe_write_release(open_file_t *file) { pipe_t *pipe = file->private_data; pipe->writers--; pipe_free_if_unused(pipe); }
+static void pipe_read_release(open_file_t *file) {
+    pipe_t *pipe = file->private_data;
+    if (!--pipe->readers) linux_wait_queue_wake(&pipe->writers_queue, POLLERR);
+    pipe_free_if_unused(pipe);
+}
+
+static void pipe_write_release(open_file_t *file) {
+    pipe_t *pipe = file->private_data;
+    if (!--pipe->writers) linux_wait_queue_wake(&pipe->readers_queue, POLLHUP);
+    pipe_free_if_unused(pipe);
+}
 
 static const file_operations_t pipe_read_operations = {
     .read = pipe_read, .poll = pipe_read_poll, .ioctl = pipe_ioctl, .release = pipe_read_release,

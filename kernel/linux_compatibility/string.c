@@ -2,6 +2,7 @@
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/errno.h>
+#include <linux/overflow.h>
 
 void *memcpy(void *destination, const void *source, size_t count)
 {
@@ -20,14 +21,6 @@ void *memmove(void *destination, const void *source, size_t count)
         return memcpy(destination, source, count);
     while (count--)
         to[count] = from[count];
-    return destination;
-}
-
-void *memset(void *destination, int value, size_t count)
-{
-    unsigned char *to = destination;
-    while (count--)
-        *to++ = (unsigned char)value;
     return destination;
 }
 
@@ -136,7 +129,7 @@ char *strstr(const char *text, const char *pattern)
     return pattern_length ? NULL : (char *)text;
 }
 
-ssize_t strscpy(char *destination, const char *source, size_t count)
+ssize_t sized_strscpy(char *destination, const char *source, size_t count)
 {
     size_t length;
     if (count == 0)
@@ -164,12 +157,18 @@ bool sysfs_streq(const char *first, const char *second)
     return *first == '\n' && !first[1] && !*second;
 }
 
-void *kmemdup(const void *source, size_t length, gfp_t flags)
+void *kmemdup_noprof(const void *source, size_t length, gfp_t flags)
 {
     void *copy = kmalloc(length, flags);
     if (copy)
         memcpy(copy, source, length);
     return copy;
+}
+
+void *kmemdup_array(const void *source, size_t count, size_t element_size, gfp_t flags)
+{
+    size_t length;
+    return check_mul_overflow(count, element_size, &length) ? NULL : kmemdup(source, length, flags);
 }
 
 char *kstrndup(const char *text, size_t limit, gfp_t flags)

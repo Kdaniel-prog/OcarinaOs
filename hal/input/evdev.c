@@ -1,0 +1,327 @@
+/* hal/input/evdev.c — per-device /dev/input/eventN nodes with the Linux evdev ABI (see docs/drivers/input.md). */
+#include "evdev.h"
+#include "platform/serial.h"
+#include "platform/system_timer.h"
+#include "vfs/vfs.h"
+#include "vfs/ramfs.h"
+#include "mm/heap.h"
+#include "linux/linux_uapi.h"
+#include "linux/wait.h"
+#include "mm/user_memory.h"
+#include <stddef.h>
+
+#define EVDEV_FIRST_NUMBER     2
+#define EVDEV_LAST_NUMBER      31
+#define EVDEV_NAME_LENGTH      64
+#define EVDEV_RING_EVENTS      64
+#define EVDEV_AXIS_MAXIMUM     16
+#define EVDEV_KEY_BYTES        96      /* KEY_MAX 0x2FF */
+#define EVDEV_VERSION          0x010001
+#define SYN_DROPPED            3
+#define NANOSECONDS_PER_SECOND      1000000000ull
+#define NANOSECONDS_PER_MICROSECOND 1000ull
+
+#define EVDEV_IOCTL_TYPE       'E'
+#define EVDEV_GET_VERSION      0x01
+#define EVDEV_GET_ID           0x02
+#define EVDEV_GET_NAME         0x06
+#define EVDEV_GET_PHYSICAL     0x07
+#define EVDEV_GET_UNIQUE       0x08
+#define EVDEV_GET_PROPERTIES   0x09
+#define EVDEV_GET_KEY_STATE    0x18
+#define EVDEV_GET_LED_STATE    0x19
+#define EVDEV_GET_SOUND_STATE  0x1A
+#define EVDEV_GET_SWITCH_STATE 0x1B
+#define EVDEV_GET_BITS_FIRST   0x20
+#define EVDEV_GET_BITS_LAST    0x3F
+#define EVDEV_GET_AXIS_FIRST   0x40
+#define EVDEV_GET_AXIS_LAST    0x7F
+#define EVDEV_GRAB             0x90
+#define EVDEV_SET_CLOCK        0xA0
+
+typedef struct {
+    uint64_t seconds;
+    uint64_t microseconds;
+    uint16_t type;
+    uint16_t code;
+    int32_t  value;
+} input_event_t;
+
+typedef struct {
+    uint16_t bus_type;
+    uint16_t vendor;
+    uint16_t product;
+    uint16_t version;
+} input_id_t;
+
+typedef struct {
+    int32_t value;
+    int32_t minimum;
+    int32_t maximum;
+    int32_t fuzz;
+    int32_t flat;
+    int32_t resolution;
+} input_absinfo_t;
+
+typedef struct {
+    uint16_t        code;
+    input_absinfo_t info;
+} evdev_axis_t;
+
+struct evdev_device {
+    vnode_t      *vnode;
+    int           number;
+    int           gone;
+    linux_wait_queue_t queue;   /* readers poll it; interrupt handlers defer the wake-up */
+    char          name[EVDEV_NAME_LENGTH];
+    input_id_t    id;
+    uint32_t      event_types;
+    uint8_t       keys[EVDEV_KEY_BYTES];
+    uint8_t       key_state[EVDEV_KEY_BYTES];
+    uint16_t      relative_axes;
+    uint64_t      absolute_axes;
+    evdev_axis_t  axes[EVDEV_AXIS_MAXIMUM];
+    int           axis_count;
+    input_event_t ring[EVDEV_RING_EVENTS];
+    uint32_t      ring_head;
+    uint32_t      ring_tail;
+};
+
+static uint32_t numbers_in_use;
+
+static void bytes_copy(void *destination, const void *source, uint64_t length) {
+    uint8_t *to = destination;
+    const uint8_t *from = source;
+    while (length--) *to++ = *from++;
+}
+
+static void bytes_zero(void *destination, uint64_t length) {
+    uint8_t *to = destination;
+    while (length--) *to++ = 0;
+}
+
+static void bit_set(uint8_t *bits, uint16_t bit) { bits[bit / 8] |= (uint8_t)(1u << (bit % 8)); }
+
+evdev_device_t *evdev_create(const char *name, uint16_t bus_type, uint16_t vendor, uint16_t product) {
+    evdev_device_t *device = kmalloc(sizeof(evdev_device_t));
+    if (!device) return NULL;
+    bytes_zero(device, sizeof(*device));
+    for (int index = 0; name[index] && index < EVDEV_NAME_LENGTH - 1; index++) device->name[index] = name[index];
+    device->id = (input_id_t){ bus_type, vendor, product, 1 };
+    device->event_types = 1u << EV_SYN;
+    return device;
+}
+
+void evdev_set_capability(evdev_device_t *device, uint16_t type, uint16_t code) {
+    device->event_types |= 1u << type;
+    if (type == EV_KEY && code < EVDEV_KEY_BYTES * 8) bit_set(device->keys, code);
+    if (type == EV_REL && code < 16) device->relative_axes |= (uint16_t)(1u << code);
+    if (type == EV_ABS && code < 64) device->absolute_axes |= 1ull << code;
+}
+
+static evdev_axis_t *axis_find(evdev_device_t *device, uint16_t code) {
+    for (int index = 0; index < device->axis_count; index++)
+        if (device->axes[index].code == code) return &device->axes[index];
+    return NULL;
+}
+
+void evdev_set_axis(evdev_device_t *device, uint16_t code, int32_t minimum, int32_t maximum, int32_t fuzz, int32_t flat) {
+    evdev_axis_t *axis = axis_find(device, code);
+    if (!axis) {
+        if (device->axis_count == EVDEV_AXIS_MAXIMUM) return;
+        axis = &device->axes[device->axis_count++];
+    }
+    axis->code = code;
+    axis->info = (input_absinfo_t){ 0, minimum, maximum, fuzz, flat, 0 };
+    evdev_set_capability(device, EV_ABS, code);
+}
+
+static void ring_push(evdev_device_t *device, uint16_t type, uint16_t code, int32_t value) {
+    uint32_t next = (device->ring_tail + 1) % EVDEV_RING_EVENTS;
+    if (next == device->ring_head) {
+        // Linux semantics: drop what is queued and tell the reader with SYN_DROPPED.
+        device->ring_head = device->ring_tail;
+        type = EV_SYN;
+        code = SYN_DROPPED;
+        value = 0;
+        next = (device->ring_tail + 1) % EVDEV_RING_EVENTS;
+    }
+    uint64_t now = system_timer_nanoseconds();
+    device->ring[device->ring_tail] = (input_event_t){
+        now / NANOSECONDS_PER_SECOND, (now % NANOSECONDS_PER_SECOND) / NANOSECONDS_PER_MICROSECOND, type, code, value };
+    device->ring_tail = next;
+}
+
+void evdev_emit(evdev_device_t *device, uint16_t type, uint16_t code, int32_t value) {
+    if (device->gone) return;
+    if (type == EV_KEY && code < EVDEV_KEY_BYTES * 8) {
+        if (value) bit_set(device->key_state, code);
+        else device->key_state[code / 8] &= (uint8_t)~(1u << (code % 8));
+    }
+    if (type == EV_ABS) {
+        evdev_axis_t *axis = axis_find(device, code);
+        if (axis) axis->info.value = value;
+    }
+    ring_push(device, type, code, value);
+    if (type == EV_SYN) linux_wait_queue_wake_deferred(&device->queue, POLLIN);
+}
+
+static void evdev_free(evdev_device_t *device) {
+    numbers_in_use &= ~(1u << device->number);
+    linux_wait_queue_destroy(&device->queue);
+    kfree(device->vnode);
+    kfree(device);
+}
+
+static int evdev_open(vnode_t *vnode, struct open_file *file) {
+    (void)file;
+    return ((evdev_device_t *)vnode->private)->gone ? -ENODEV : 0;
+}
+
+/* After unplug the node is unlinked; open files and dentries keep the device until the last reference. */
+static void evdev_release(vnode_t *vnode) {
+    if (vnode_release_finish(vnode) && vnode->link_count == 0) evdev_free(vnode->private);
+}
+
+/* Never blocks: readers poll() first, as libevdev and the compositor do. */
+static int64_t evdev_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
+    (void)offset;
+    evdev_device_t *device = vnode->private;
+    if (device->gone) return -ENODEV;
+    if (length < sizeof(input_event_t)) return -EINVAL;
+    if (device->ring_head == device->ring_tail) return -EAGAIN;
+    uint64_t copied = 0;
+    while (device->ring_head != device->ring_tail && copied + sizeof(input_event_t) <= length) {
+        bytes_copy((uint8_t *)buffer + copied, &device->ring[device->ring_head], sizeof(input_event_t));
+        device->ring_head = (device->ring_head + 1) % EVDEV_RING_EVENTS;
+        copied += sizeof(input_event_t);
+    }
+    return (int64_t)copied;
+}
+
+static int evdev_poll(vnode_t *vnode, int events, poll_table_t *table) {
+    evdev_device_t *device = vnode->private;
+    poll_wait(table, &device->queue);
+    if (device->gone) return POLLERR | POLLHUP;
+    return (events & POLLIN) && device->ring_head != device->ring_tail ? POLLIN : 0;
+}
+
+/* Copies a bitmap or string reply, truncated to the caller's buffer; returns the bytes copied. */
+static int64_t reply(uint64_t argument, uint64_t capacity, const void *data, uint64_t length) {
+    if (length > capacity) length = capacity;
+    if (copy_to_user(argument, data, length) < 0) return -EFAULT;
+    return (int64_t)length;
+}
+
+static int64_t evdev_bits(evdev_device_t *device, uint8_t type, uint64_t argument, uint64_t capacity) {
+    static const uint8_t none[1] = { 0 };
+    uint64_t bits = 0;
+    switch (type) {
+    case 0:      bits = device->event_types; return reply(argument, capacity, &bits, sizeof(uint32_t));
+    case EV_KEY: return reply(argument, capacity, device->keys, sizeof(device->keys));
+    case EV_REL: bits = device->relative_axes; return reply(argument, capacity, &bits, sizeof(uint16_t));
+    case EV_ABS: return reply(argument, capacity, &device->absolute_axes, sizeof(uint64_t));
+    default:     return reply(argument, capacity, none, sizeof(none));
+    }
+}
+
+static int64_t evdev_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
+    evdev_device_t *device = vnode->private;
+    if (device->gone) return -ENODEV;
+    if (((request >> 8) & 0xFF) != EVDEV_IOCTL_TYPE) return -ENOTTY;
+    uint8_t number = (uint8_t)request;
+    uint64_t size = (request >> 16) & 0x3FFF;
+    static const uint8_t empty[EVDEV_KEY_BYTES];
+    if (number >= EVDEV_GET_BITS_FIRST && number <= EVDEV_GET_BITS_LAST)
+        return evdev_bits(device, (uint8_t)(number - EVDEV_GET_BITS_FIRST), argument, size);
+    if (number >= EVDEV_GET_AXIS_FIRST && number <= EVDEV_GET_AXIS_LAST) {
+        evdev_axis_t *axis = axis_find(device, (uint16_t)(number - EVDEV_GET_AXIS_FIRST));
+        if (!axis) return -EINVAL;
+        return reply(argument, size, &axis->info, sizeof(input_absinfo_t)) < 0 ? -EFAULT : 0;
+    }
+    switch (number) {
+    case EVDEV_GET_VERSION: {
+        int32_t version = EVDEV_VERSION;
+        return reply(argument, size, &version, sizeof(version)) < 0 ? -EFAULT : 0;
+    }
+    case EVDEV_GET_ID:           return reply(argument, size, &device->id, sizeof(device->id)) < 0 ? -EFAULT : 0;
+    case EVDEV_GET_NAME: {
+        uint64_t length = 0;
+        while (device->name[length]) length++;
+        return reply(argument, size, device->name, length + 1);
+    }
+    case EVDEV_GET_PHYSICAL:
+    case EVDEV_GET_UNIQUE:       return -ENOENT;
+    case EVDEV_GET_PROPERTIES:
+    case EVDEV_GET_LED_STATE:
+    case EVDEV_GET_SOUND_STATE:
+    case EVDEV_GET_SWITCH_STATE: return reply(argument, size, empty, sizeof(empty));
+    case EVDEV_GET_KEY_STATE:    return reply(argument, size, device->key_state, sizeof(device->key_state));
+    case EVDEV_GRAB:
+    case EVDEV_SET_CLOCK:        return 0;
+    default:                     return -EINVAL;
+    }
+}
+
+static vnode_ops_t evdev_operations = {
+    .open = evdev_open, .release = evdev_release, .read = evdev_read, .poll = evdev_poll, .ioctl = evdev_ioctl,
+};
+
+static void node_name(char name[12], int number) {
+    const char *prefix = "event";
+    int length = 0;
+    while (prefix[length]) { name[length] = prefix[length]; length++; }
+    if (number >= 10) name[length++] = (char)('0' + number / 10);
+    name[length++] = (char)('0' + number % 10);
+    name[length] = '\0';
+}
+
+static void log_device(const evdev_device_t *device, const char *node) {
+    serial_puts("[evdev] /dev/input/");
+    serial_puts(node);
+    serial_puts(": ");
+    serial_puts(device->name);
+    for (int index = 0; index < device->axis_count; index++) {
+        serial_puts(index ? ", " : " abs ");
+        serial_put_decimal(device->axes[index].code);
+        serial_puts("=");
+        if (device->axes[index].info.minimum < 0) serial_puts("-");
+        int32_t minimum = device->axes[index].info.minimum;
+        serial_put_decimal((uint64_t)(minimum < 0 ? -(int64_t)minimum : minimum));
+        serial_puts("..");
+        serial_put_decimal((uint64_t)device->axes[index].info.maximum);
+    }
+    int key_count = 0;
+    for (int bit = 0; bit < EVDEV_KEY_BYTES * 8; bit++) key_count += (device->keys[bit / 8] >> (bit % 8)) & 1;
+    serial_puts(", ");
+    serial_put_decimal((uint64_t)key_count);
+    serial_puts(" keys\n");
+}
+
+int evdev_register(evdev_device_t *device) {
+    vnode_t *input_directory;
+    int number = EVDEV_FIRST_NUMBER;
+    while (number <= EVDEV_LAST_NUMBER && (numbers_in_use & (1u << number))) number++;
+    if (number > EVDEV_LAST_NUMBER || vfs_lookup("/dev/input", &input_directory) != 0) { kfree(device); return -1; }
+    char name[12];
+    node_name(name, number);
+    device->vnode = ramfs_create_node(input_directory, name, VFS_TYPE_CHR, &evdev_operations, device);
+    vnode_release(input_directory);
+    if (!device->vnode) { kfree(device); return -1; }
+    device->number = number;
+    numbers_in_use |= 1u << number;
+    log_device(device, name);
+    return 0;
+}
+
+void evdev_unregister(evdev_device_t *device) {
+    if (!device->vnode) { kfree(device); return; }   /* never registered */
+    char path[24] = "/dev/input/";
+    node_name(path + 11, device->number);
+    device->gone = 1;
+    linux_wait_queue_wake_deferred(&device->queue, POLLERR | POLLHUP);
+    serial_puts("[evdev] ");
+    serial_puts(path);
+    serial_puts(" removed\n");
+    vfs_unlink(path, 0);   /* the device is freed with the node's last reference, maybe right here */
+}

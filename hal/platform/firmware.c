@@ -3,7 +3,10 @@
 #include "display/fb.h"
 #include "limine_requests.h"
 #include "acpi.h"
+#include "../../kernel/mm/vmm.h"
 #include <stdint.h>
+
+#define FIRMWARE_IDENTITY_MINIMUM 0x100000000ULL   /* the first 4 GiB, like Limine's old identity map */
 
 /* ── Minimal EFI type definitions ────────────────────────────────────────── */
 
@@ -88,11 +91,24 @@ static CHAR16 os_indications_name[] = {
 
 /* ── Helpers ─────────────────────────────────────────────────────────────── */
 
+/* End of the highest memory map entry (at least 4 GiB), rounded up to a 2 MiB page. */
+static uint64_t firmware_identity_map_limit(void) {
+    uint64_t limit = FIRMWARE_IDENTITY_MINIMUM;
+    struct limine_memmap_response *memmap = limine_memmap_request.response;
+    for (uint64_t index = 0; memmap && index < memmap->entry_count; index++) {
+        uint64_t end = memmap->entries[index]->base + memmap->entries[index]->length;
+        if (end > limit) limit = end;
+    }
+    return (limit + VMM_LARGE_PAGE_SIZE - 1) & ~(VMM_LARGE_PAGE_SIZE - 1);
+}
+
+/* UEFI runtime code uses physical addresses (no SetVirtualAddressMap), so calls run on an identity map (BOOT-3 replaces this). */
 static EFI_RUNTIME_SERVICES *get_runtime_services(void) {
     struct limine_efi_system_table_response *resp =
         limine_efi_st_request.response;
     if (!resp || !resp->address) return (EFI_RUNTIME_SERVICES*)0;
-    EFI_SYSTEM_TABLE *st = (EFI_SYSTEM_TABLE *)resp->address;
+    vmm_switch_pagemap(vmm_new_identity_pagemap(firmware_identity_map_limit()));
+    EFI_SYSTEM_TABLE *st = (EFI_SYSTEM_TABLE *)resp->address;   /* physical in base revision 3 */
     return st->RuntimeServices;
 }
 

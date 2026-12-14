@@ -19,11 +19,22 @@ Load the **`clean-code` skill** before writing or reviewing code, and run its fi
    if needed (`/* see docs/vfs.md */`).
 3. **Review `docs/` after every task**: update every doc the change touches, and remove docs that are out of date.
 4. **Leave no garbage:** delete temp files, logs, screenshots, test images and scratch scripts before finishing.
-   Use the session scratchpad for temporary files.
+   Put temporary files in the gitignored project folder `.tmp/` or in WSL `~`/`/tmp` (on drive B:), never on drive C:.
 5. **Resource budget:** no busy-wait or spin-poll loops in the kernel or the compositor (block on wait queues, `hlt` when idle).
    Allocate lazily, share pages, keep static buffers small. Think about idle RAM and idle CPU use for every feature.
 6. Everything in English: code, comments, kernel messages, docs, README. (The owner chats in Hungarian.)
 7. Git commits: the owner's identity only, no `Co-Authored-By` or "Generated with" lines (see the `git-commits` skill).
+8. **Look it up before solving it the hard way.** When a problem is hard (a hardware quirk, an ABI detail, a build error),
+   search the web first (Stack Overflow, mailing lists, Linux/Mesa/Wine sources and bug trackers). Someone has usually hit it.
+9. **UI (owner, 2026-12-12):** it must look like the mockups in `docs/design/`. Never draw icons yourself: use ready-made
+   icon sets with a CC0 or MIT licence (Fluent UI System Icons first). Make it friendly for older users: large text and icons by default, and text read aloud.
+   See [docs/ui-design.md](docs/ui-design.md).
+10. **Credits:** every third-party component (code, fonts, icons, voices, binaries) gets a row in [CREDITS.md](CREDITS.md)
+    with author, license and any required attribution. Keep it current.
+11. **Algorithms and small functions (owner, 2026-12-13):** always use the best known algorithm and data structure
+    (hash tables, trees, heaps instead of linear scans that can grow; `O(log n)`/`O(1)` where possible) and check it in
+    every review. A function takes at most 4 parameters; more means split it or pass a struct. Use the automated checks
+    (`make analyze`, UBSAN, fuzzers, leak test) and give small jobs to cheaper agent models. See the `clean-code` skill.
 
 ## Build & test (WSL2 Ubuntu, from Windows via `wsl.exe`)
 **`make test` must print `ALL TESTS PASSED` at the end of every task** ([docs/testing.md](docs/testing.md)).
@@ -35,7 +46,7 @@ wsl.exe -e bash -c "cd /mnt/b/codes/OcarinaOs && timeout 25 qemu-system-x86_64 -
 make run        # BIOS + BGA, QEMU window
 make run-uefi   # UEFI + virtio-vga (needs ovmf)
 ```
-Toolchain: `x86_64-linux-gnu-gcc`, `x86_64-linux-gnu-ld`, `nasm -f elf64`, `xorriso`, `qemu-system-x86_64`.
+Toolchain: `x86_64-linux-gnu-gcc`, `x86_64-linux-gnu-ld`, `nasm -f elf64`, `xorriso`, `qemu-system-x86_64` (QEMU 11.1 + virglrenderer 1.3 from source in `/usr/local` on the WSL2 host, for Venus; see docs/testing.md).
 Skills: `/build`, `/test`, `/run`, `/status`, plus `clean-code` and `os-architecture` (loaded automatically by context).
 
 A good boot prints `Hello from Linux/Windows/macOS userspace!`, then `[comp] listening on /run/ocarina/compositor.sock`
@@ -44,26 +55,31 @@ and `[setup] framebuffer mapped, entering render loop`.
 ## Layout
 | Path | What |
 |------|------|
-| `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test`, found by name) |
-| `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input, storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA), net (Ethernet drivers, Wi-Fi detection), image decoders. Support matrix: [docs/hardware.md](docs/hardware.md) |
-| `kernel/core/main.c` | `kmain` init sequence |
-| `kernel/mm`, `kernel/sched` | PMM/VMM/heap, round-robin scheduler |
-| `kernel/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX ([docs/linux-abi.md](docs/linux-abi.md)) |
+| `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test` and `alsa_test`, found by name) |
+| `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input (PS/2, evdev registry `input/evdev.c`), usb (xHCI, HID parser, mass storage), storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA, virtio-snd, ALSA `/dev/snd`), net (Ethernet drivers, Wi-Fi detection). Support matrix: [docs/hardware.md](docs/hardware.md) |
+| `kernel/core/main.c` | `kmain` init sequence; `stack_protector.c` (canary, stack self-test) |
+| `kernel/mm`, `kernel/sched` | PMM/VMM/heap, guarded kernel stacks, user-memory helpers ([docs/security.md](docs/security.md)); SMP EEVDF scheduler with per-CPU run queues, tickless timers, kernel lock ([docs/scheduler.md](docs/scheduler.md)) |
+| `kernel/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX, AF_INET socket families (`inet_socket.c`, `tcp_socket.c`), interface ioctls ([docs/linux-abi.md](docs/linux-abi.md)) |
 | `kernel/windows` | PE64 loader + NT syscalls, handles |
 | `kernel/macos` | Mach-O loader + BSD/Mach traps |
-| `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs, ext2/3/4 (read-only), FAT16/32, disk auto-mount at `/mnt/<disk>` ([docs/filesystems.md](docs/filesystems.md)) |
-| `kernel/block` | block device registry and sector I/O shared by every disk driver ([docs/drivers/storage.md](docs/drivers/storage.md)) |
+| `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs, sysfs (`/sys` device discovery), ext4 (read/write, journal), FAT16/32, exFAT, NTFS (read-only), refcounted vnodes and dentry cache, page cache with `msync` write-back, `/dev` block nodes, disk and partition auto-mount at `/mnt/<device>` ([docs/filesystems.md](docs/filesystems.md)) |
+| `kernel/block` | block device registry, sector I/O and flush shared by every disk driver, MBR/GPT partitions ([docs/drivers/storage.md](docs/drivers/storage.md)) |
+| `kernel/lib` | small shared helpers: CRC32 and CRC32C, sleeping locks, ChaCha20/BLAKE2s random generator (`random.c`), the one `memset` |
 | `kernel/drm` | Linux DRM ABI on `/dev/dri/card0` + `renderD128`: KMS, GEM, virtio-gpu ioctls ([docs/drivers/graphics.md](docs/drivers/graphics.md)) |
-| `kernel/linux_compatibility` | Linux driver shim (LinuxKPI-style, own `include/linux/` headers, only `kernel_bridge.c` sees kernel headers); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |
-| `kernel/net` | network interface layer, ARP/IPv4/UDP/DHCP, TCP, AF_INET sockets ([docs/drivers/network.md](docs/drivers/network.md)) |
+| `kernel/linux_compatibility` | Linux driver shim (LinuxKPI-style, built against upstream Linux 6.18 headers, only `kernel_bridge.c` sees kernel headers; runs virtio-rng and the cfg80211/mac80211 Wi-Fi stack); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |
+| `kernel/net` | network stack: `core/` (interfaces incl. `lo`, timers, ARP neighbour cache, IPv4, ICMP, raw, routing, DHCP), `udp/`, `tcp/` (RFC 9293); the AF_INET socket families live in `kernel/linux` ([docs/network-stack.md](docs/network-stack.md), drivers in [docs/drivers/network.md](docs/drivers/network.md)) |
 | `kernel/wayland` | in-kernel Wayland server: migration leftover, move it to the userspace compositor (U1) and then delete it |
-| `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `libc/syscall.h` |
+| `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `alsa_test/` (ALSA smoke test), `libc/syscall.h` |
 | `tools/` | host tools (bakefont, limine binaries), `test/smoke_test.sh` |
 
 GUI architecture: the kernel only exposes devices (`/dev/fb0`, evdev, shm, AF_UNIX). All drawing happens in userspace
 (compositor + client apps over `/run/ocarina/compositor.sock`). Never add new GUI code to the kernel.
 
 ## Known pitfalls
+- User memory only through `kernel/mm/user_memory.h` (`copy_from_user`, `put_user`, …): SMAP faults on any other access ([docs/security.md](docs/security.md)).
+- Kernel stacks live outside the HHDM (guard pages, `kernel/mm/kernel_stack.c`): never `virt_to_phys` a stack buffer or DMA from it.
+- The kernel builds with `-fstack-protector-strong -mstack-protector-guard=global` and `-ftrivial-auto-var-init=zero`; code that runs before `stack_protector_initialize()` must not return through a protected frame.
+- Limine base revision 3: no lower-half identity map, the HHDM covers only RAM-like memory; map ACPI and firmware tables with `vmm_map_firmware_memory`.
 - PTE address mask must be `& 0x000FFFFFFFFFF000ULL` (NX bit is not part of the address).
 - Set EFER.NXE before any NX mapping. First ring-3 entry uses IRETQ, not SYSRETQ.
 - GS base: `MSR_GS_BASE=&per_cpu_data`, `MSR_KERNEL_GS_BASE=0`, `swapgs` on entry/exit.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the step-8 test disk <directory>/wine.img: ext4 with busybox, a minimal Wine 9 tree and hello.exe. See docs/windows-compatibility.md.
+# Builds the step-18 test disk <directory>/wine.img: ext4 with busybox, a minimal unmodified Wine 9 tree and hello.exe. See docs/testing.md.
 set -eu
 cd "$(dirname "$0")/../.."
 source tools/test/package_cache.sh
@@ -29,7 +29,8 @@ wine_files=(
 )
 mkdir -p "$tools_root" "$disk_root/bin"
 
-fetch_packages busybox-static wine64 wine64-preloader libwine libunwind8 liblzma5
+fetch_packages wine64 wine64-preloader libwine
+extract_packages "$tools_root" busybox-static libunwind8 liblzma5
 if ! command -v x86_64-w64-mingw32-gcc >/dev/null; then
     extract_packages "$tools_root" gcc-mingw-w64-x86-64-win32 gcc-mingw-w64-x86-64-win32-runtime gcc-mingw-w64-base \
         binutils-mingw-w64-x86-64 mingw-w64-x86-64-dev mingw-w64-common
@@ -37,9 +38,6 @@ if ! command -v x86_64-w64-mingw32-gcc >/dev/null; then
     ln -sf x86_64-w64-mingw32-gcc-win32 "$tools_root/usr/bin/x86_64-w64-mingw32-gcc"
 fi
 
-for package in busybox-static libunwind8 liblzma5; do
-    dpkg-deb --fsys-tarfile "$(package_archive "$package")" | tar -x -C "$tools_root"
-done
 for package in wine64 wine64-preloader libwine; do
     dpkg-deb --fsys-tarfile "$(package_archive "$package")" | tar -x -C "$disk_root" --wildcards "${wine_files[@]/#/./}" 2>/dev/null || true
 done

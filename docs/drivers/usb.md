@@ -7,31 +7,26 @@ Bluetooth.
 | File | Role |
 |------|------|
 | `hal/usb/xhci.c/h` | xHCI host controller: rings, slots, root ports, transfers |
-| `hal/usb/usb.c/h` | USB core: enumeration, configuration, class driver dispatch, hotplug, `usb_poll()` |
-| `hal/usb/usb_hid.c/h` | HID boot protocol keyboards and mice |
+| `hal/usb/usb.c/h` | USB core: enumeration, configuration, class driver dispatch, hotplug, the USB thread |
+| `hal/usb/usb_hid.c/h` | HID: boot protocol keyboards and mice, report protocol devices (gamepads, tablets) |
+| `hal/usb/hid_report.c/h` | HID report descriptor parser and evdev mapping ([input.md](input.md)) |
 | `hal/usb/usb_hub.c/h` | USB 2 and USB 3 hubs |
-| `hal/usb/usb_storage.c/h` | Mass storage: Bulk-Only Transport + SCSI, read-only |
+| `hal/usb/usb_storage.c/h` | Mass storage: Bulk-Only Transport + SCSI, read and write, on `kernel/block` |
 | `hal/net/bluetooth.c/h` | Bluetooth HCI over USB behind the `bt_*` API |
 
-## Polling model (until MSI exists)
+## Interrupts and the USB thread
+`usb_initialize()` starts the USB thread, which finds every xHCI controller (PCI class 0C/03/30), starts it and then
+loops: process the event rings, attach or detach devices on root port changes, run each class driver's `poll` hook
+(hub port changes, restarting endpoints after errors), then sleep in `xhci_wait_for_work()`.
 
-There is no interrupt infrastructure yet, so the controller runs with interrupts off and `usb_poll()` is called
-from `kernel_services_thread` (`kernel/core/main.c`) on every loop:
+The controller interrupts through `pci_attach_interrupt` (MSI-X, MSI or INTx) with `IMAN.IE` and `USBCMD.INTE` set
+and an interrupt moderation of 1 ms (`IMOD`, at most 1000 interrupts per second). The handler only acknowledges
+`IMAN.IP` and `USBSTS.EINT` and wakes `event_wait_queue`. Whoever waits next processes the event ring: the USB
+thread, or a thread in `xhci_wait_for_flag()` (enumeration, synchronous transfers, commands), which sleeps on the
+same queue with its timeout as the deadline. Transfer callbacks run from event processing and never wait. A
+controller without any interrupt sets `polling_needed`, and then every waiter wakes once per tick instead.
 
-1. The first call finds every xHCI controller (PCI class 0C/03/30) and starts it. Doing this in the thread rather
-   than in `kmain` matters: interrupts are on there, so `tick_count` advances and every wait has a real timeout.
-2. Every call drains up to 64 event TRBs per controller. When nothing happened, that is a single memory read.
-3. Root port changes (from Port Status Change events) attach or detach devices.
-4. Each class driver's `poll` hook does deferred work: hub port changes, restarting endpoints after errors.
-
-Enumeration and synchronous transfers wait with `xhci_wait_for_flag()`, which processes events and calls
-`sched_yield()` between checks, with timeouts in 10 ms ticks. Hotplug therefore pauses the services loop (network
-polling) for the few tens of milliseconds a device needs to enumerate.
-
-**Switching to MSI/MSI-X** (phase H1) is small: enable the interrupter (`IMAN.IE`, `USBCMD.INTE`), point the
-MSI-X vector at a handler that calls `xhci_process_all_events()`, and replace the yield loop in
-`xhci_wait_for_flag()` with a wait queue that the handler wakes. Transfer callbacks already run from event
-processing and never wait, so they can run in the interrupt bottom half unchanged.
+An idle bus causes no wakeups: a HID device that sends nothing completes no transfer, so the controller stays quiet.
 
 ## xHCI driver
 
@@ -52,6 +47,12 @@ segment, then set `Run/Stop` and power the ports.
 - **Errors:** a stall or transaction error halts the endpoint. Synchronous callers recover it at once (Reset
   Endpoint + Set TR Dequeue Pointer). Asynchronous users (HID, hubs, Bluetooth) flag it in the callback and call
   `xhci_endpoint_recover()` from their `poll` hook, giving up after 3 attempts.
+- **Timeouts:** command completions are matched to their command TRB, so a late completion is not taken for the
+  next command. A command that times out is aborted (`CRCR.CA`, then wait until the ring stops). A synchronous
+  transfer that times out stops its endpoint (Stop Endpoint, then Set TR Dequeue Pointer past the TRB) before the
+  caller gets its buffer back. If the endpoint cannot be stopped the caller gets `XHCI_TRANSFER_STUCK` and keeps
+  the buffer away from reuse. Freeing a slot completes its pending transfers with "device gone".
+- **Descriptors:** `bMaxPacketSize0` must be 512 on SuperSpeed and a power of two from 8 to 64 otherwise.
 - **Root ports:** USB 3 ports enable themselves after link training. USB 2 ports get a port reset. The speed comes
   from `PORTSC`.
 
@@ -71,8 +72,8 @@ calls each driver's `disconnect`.
 
 ## HID: keyboards and mice
 
-Boot protocol only (interface subclass 1, protocol 1 keyboard or 2 mouse): `SET_PROTOCOL(boot)`, `SET_IDLE(0)`,
-then the interrupt IN endpoint is polled by the controller.
+Boot keyboards and mice (interface subclass 1, protocol 1 or 2) keep the boot protocol: `SET_PROTOCOL(boot)`,
+`SET_IDLE(0)`, then the interrupt IN endpoint is polled by the controller.
 
 - **Keyboard:** each 8-byte report lists the keys held. The driver turns differences into scancode set 1
   bytes (0xE0 prefix for extended keys) and feeds `keyboard_process_scancode()` in `hal/input/kbd.c`, the same path
@@ -81,10 +82,18 @@ then the interrupt IN endpoint is polled by the controller.
   (cursor, callbacks, `/dev/input/event1`).
 - The PS/2 IRQ handlers share these paths, so USB input runs with interrupts disabled for the call.
 
-Missing: key autorepeat (`EV_REP`), keyboard LEDs (Caps Lock via `SET_REPORT`), the wheel, and report protocol
-devices. Report protocol needs a HID report descriptor parser, which also unlocks gamepads, absolute pointers
-(QEMU `usb-tablet`) and multimedia keys. The evdev key codes are the set 1 codes the PS/2 driver already pushes;
-extended keys share codes with their keypad twins, the same limitation PS/2 has today.
+Missing for boot devices: key autorepeat (`EV_REP`), keyboard LEDs (Caps Lock via `SET_REPORT`) and the wheel. The
+evdev key codes are the set 1 codes the PS/2 driver already pushes; extended keys share codes with their keypad twins,
+the same limitation PS/2 has today. Replacing this path with real evdev nodes is ticket INP-1.
+
+## HID: report protocol devices (gamepads, joysticks, tablets)
+Every other HID interface (gamepads, joysticks, wheels, absolute pointers such as QEMU `usb-tablet`, pens) goes
+through its report descriptor. Probe reads the HID class descriptor's report-descriptor length (stored in
+`usb_interface_t.hid_report_descriptor_length` during configuration parsing), fetches the descriptor with
+`GET_DESCRIPTOR(0x22)`, parses it with `hid_report_parse()` and creates its own evdev node named
+`USB HID vvvv:pppp` with the mapped keys and EV_ABS axes (range, fuzz, flat). Each interrupt IN report goes through
+`hid_report_decode()` and `evdev_emit()`. Disconnect unregisters the node. Details and the mapping table:
+[input.md](input.md). Vendor drivers such as xpad (Xbox controllers, not HID class) are ticket INP-2.
 
 ## Hubs
 
@@ -96,26 +105,32 @@ connected ports, then `usb_device_attach()` with the hub as parent. Up to 8 hubs
 ## Mass storage
 
 Interface class 8, subclass 6 (SCSI), protocol 0x50 (Bulk-Only Transport). Probe runs TEST UNIT READY (with
-retries), READ CAPACITY(10), and reads sector 0 to prove the path. It logs the printable start of that sector.
+retries) and READ CAPACITY(10), then registers a block device `sdX` with the block layer (`kernel/block`, see
+[storage.md](storage.md)). The block layer's boot check reads sector 0 and writes back sector 1
+(`[USB-storage] sdb: 131072 sectors`, `sector 0: ...`, `sector 1 write verified`), and the disk auto-mounts like
+any other.
 
-API for the block layer (`kernel/block/`, phase H3):
+Reads and writes use READ(10) and WRITE(10) through the block layer's DMA bounce buffer, at most 0xFFFF sectors per
+command (the block layer splits larger requests). Requests are serialized by the block layer. `block_flush` sends
+SYNCHRONIZE CACHE(10); a device without a write cache may reject it, and that counts as success (no REQUEST SENSE yet).
+A command whose status wrapper reports a residue (less data moved than asked) fails, and a stuck transfer is
+returned to the block layer as `BLOCK_TRANSFER_DEVICE_STUCK`.
 
-```c
-int usb_storage_geometry(int device_index, uint64_t *sector_count, uint32_t *sector_size);
-int usb_storage_read_sectors(int device_index, uint64_t first_sector, uint32_t sector_count, void *buffer);
-```
+**Reset recovery (Bulk-Only 5.3.4):** when the device loses Bulk-Only sync (the command block is stalled or not
+taken, the status wrapper does not arrive, has a bad signature or tag, or reports a phase error), the driver sends the
+class request Bulk-Only Mass Storage Reset (`0xFF` to the interface), clears the halt on both bulk endpoints and
+retries the command once (`[USB] mass storage: Bulk-Only reset recovery done, retrying the command`). A failed
+command (status 1, for example TEST UNIT READY on a unit that is not ready) is not a transport error and gets no reset.
+With the kernel command line `ocarina.self_test=faults` the first command after probe gets a command block with a bad
+signature, which QEMU's `usb-storage` stalls, so the recovery path runs on every `make test`.
 
-To hook it in, register one block device per index from 0 to `USB_STORAGE_MAXIMUM_DEVICES - 1` for which
-`usb_storage_geometry()` returns 0, with a read callback that calls `usb_storage_read_sectors()`. Rules:
+**Hot-unplug:** disconnect calls `block_device_unregister()`, which waits for the request in flight, clears the slot
+(later I/O on it fails) and lets the slot be reused, then the driver frees its DMA page and state.
 
-- Call it from thread context only: it waits and yields. Callers must be serialized; the block layer's request
-  queue is the natural place.
-- The buffer can be any kernel memory. Data goes through a 64 KB DMA bounce buffer per device.
-- Hot-unplug empties the index, and calls then return -1. When block devices become hotpluggable, the probe and
-  disconnect functions are where to register and unregister them.
-
-Missing: writes (WRITE(10)), READ CAPACITY(16) and READ(16) for disks over 2 TB, more than one LUN, UAS (USB
-Attached SCSI), and the Bulk-Only reset recovery after repeated failures.
+Missing: READ CAPACITY(16) and READ(16)/WRITE(16) for disks over 2 TB, more than one LUN, UAS (USB Attached SCSI),
+a USB port reset when the Bulk-Only reset itself fails, resetting the host side data toggle after `CLEAR_FEATURE` on an
+endpoint that did not stall (Linux `usb_reset_endpoint`; QEMU does not model toggles), and unmounting a file system
+whose disk was pulled (the mount stays, and its I/O fails).
 
 ## Bluetooth (HCI over USB)
 
@@ -141,7 +156,11 @@ Out of scope for now:
 ## Testing
 
 `make test` step 4 boots q35 with `qemu-xhci`, `usb-kbd` and `usb-mouse` and expects `[xHCI] controller ready`,
-`[USB] HID keyboard ready` and `[USB] HID mouse ready`. Hubs, mass storage and hotplug were checked by hand with:
+`[USB] HID keyboard ready` and `[USB] HID mouse ready`. Step 11 adds `usb-storage` and `usb-tablet`: the block
+layer's sector 0 read and sector 1 write on `sdb`, the tablet's evdev node with its two absolute axes, the HID parser
+self-test, and a QMP `device_del` of both that must log their removal ([../testing.md](../testing.md)). Step 17
+forces the Bulk-Only reset recovery (above) and checks that the retried read returns the disk's signature. Hubs were
+checked by hand with:
 
 ```bash
 qemu-system-x86_64 -machine q35 -m 1G -cdrom ocarina.iso -serial stdio -monitor telnet::4444,server,nowait \

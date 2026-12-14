@@ -1,16 +1,30 @@
 /*
  * vmm.h — OcarinaOs Virtual Memory Manager
  */
-#pragma once
+/* An include guard, not #pragma once: Sparse sees this header under several relative paths. */
+#ifndef OCARINA_VMM_H
+#define OCARINA_VMM_H
 #include <stdint.h>
 #include <stddef.h>
+#include "memory_tag.h"
 
 /* ── x86_64 page table entry flags ──────────────────────────────────────── */
 #define VMM_PRESENT   (1ULL << 0)
 #define VMM_WRITABLE  (1ULL << 1)
 #define VMM_USER      (1ULL << 2)
+#define VMM_DIRTY     (1ULL << 6)    /* set by the CPU on a write through the PTE */
+#define VMM_WRITE_THROUGH (1ULL << 3)
+#define VMM_CACHE_DISABLE (1ULL << 4)
+#define VMM_HUGE      (1ULL << 7)    /* 2 MiB (PD) or 1 GiB (PDPT) leaf */
+#define VMM_OWNED_PAGE (1ULL << 9)   /* available bit: the PTE holds a page reference, dropped on unmap */
 #define VMM_NX        (1ULL << 63)
 #define VMM_ADDRESS_MASK 0x000FFFFFFFFFF000ULL   /* physical address bits of a PTE */
+#define VMM_PAGE_SIZE          0x1000ULL
+#define VMM_LARGE_PAGE_SIZE    0x200000ULL
+#define VMM_ENTRIES_PER_TABLE  512
+#define VMM_HIGHER_HALF_FIRST_ENTRY 256
+#define VMM_USER_HALF_END      0x0000800000000000ULL
+#define VMM_SIGN_EXTENSION     0xFFFF000000000000ULL   /* bits 48-63 of every higher-half address */
 
 /* ── Virtual address space layout ───────────────────────────────────────── */
 #define KERNEL_BASE   0xFFFFFFFF80000000ULL   /* kernel -2 GB               */
@@ -44,6 +58,20 @@ void       vmm_switch_pagemap(pagemap_t *pml4);
 /* Returns a pointer to the last-level PTE for virt, creating tables if create != 0 (NULL if absent). */
 uint64_t  *vmm_get_pte(pagemap_t *pml4, uint64_t virt, int create);
 
+/* Zeroed pages a loader maps for a new image or stack, owned by the page map and charged to tag. */
+typedef struct vmm_page_range {
+    uint64_t     start;        /* page aligned, inside user space (the caller checks) */
+    uint64_t     page_count;
+    uint64_t     flags;        /* VMM_USER, VMM_WRITABLE, VMM_NX */
+    memory_tag_t tag;
+} vmm_page_range_t;
+/* 0, or -1 when memory runs out (pages mapped so far stay owned). Mapped pages are kept: sections may share a page. */
+int        vmm_map_zeroed_pages(pagemap_t *pagemap, const vmm_page_range_t *range);
+/* Copies kernel bytes into pages mapped in another page map; -1 when a page is missing. */
+int        vmm_copy_to_pagemap(pagemap_t *pagemap, uint64_t address, const void *source, uint64_t length);
+/* Frees the user half (owned pages and page tables) and the PML4; the page map must not be loaded on any CPU. */
+void       vmm_release_user_pagemap(pagemap_t *pagemap);
+
 /*
  * vmm_map_mmio — map a physical MMIO region into the kernel MMIO window.
  *
@@ -56,5 +84,16 @@ uint64_t  *vmm_get_pte(pagemap_t *pml4, uint64_t virt, int create);
  */
 uint64_t vmm_map_mmio(uint64_t phys, uint64_t size);
 
+/* Maps firmware tables (ACPI) that base revision 3 leaves out of the HHDM, read-only and NX; returns the HHDM address. */
+void *vmm_map_firmware_memory(uint64_t phys, uint64_t size);
+/* Same, writable, for AML: RAM stays cacheable, anything else (device registers) is uncached; the mapping is permanent. */
+void *vmm_map_firmware_region(uint64_t phys, uint64_t size);
+/* New pagemap with the kernel half plus an identity map of [0, limit) in 2 MiB pages, for UEFI runtime calls. */
+pagemap_t *vmm_new_identity_pagemap(uint64_t limit);
+/* Boot self-test: no lower-half entries, no user bit and no writable+executable page in the kernel half (OCARINA-WX-OK). */
+void vmm_check_kernel_mappings(void);
+
 /* ── Kernel pagemap (set during vmm_init) ────────────────────────────────── */
 extern pagemap_t *kernel_pagemap;
+
+#endif

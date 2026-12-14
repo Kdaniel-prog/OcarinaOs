@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="en" class="text-size-large">
+<head>
+<meta charset="utf-8">
+<title>OcarinaOs Setup mockup</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=block" rel="stylesheet">
+<link href="mockups.css" rel="stylesheet">
+</head>
+<body data-default-route="welcome">
+<div class="wallpaper"></div>
+
+<div class="window setup-window">
+  <div class="setup-sidebar">
+    <div class="setup-brand"><span class="ocarina-logo"></span><div><b>OcarinaOs Setup</b><small>Version 1.0</small></div></div>
+    <div class="setup-steps"></div>
+    <div class="setup-sidebar-footer">
+      <div><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt=""><span class="keycap">Ctrl+Alt+R</span>reads any page aloud</div>
+      <div><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt="">Move with <span class="keycap">Tab</span> and <span class="keycap">Enter</span></div>
+    </div>
+  </div>
+
+  <div class="setup-main">
+    <!-- 1. Welcome and language -->
+    <div class="setup-page" data-routes="welcome">
+      <div class="setup-body welcome">
+        <div class="welcome-hero">
+          <span class="ocarina-logo"></span>
+          <h1>Welcome to OcarinaOs</h1>
+          <div class="welcome-greetings"><span>Üdvözöljük!</span><span>Welcome!</span><span>Willkommen!</span><span>Bienvenue!</span></div>
+          <p>Let's set up your computer. First, choose the language you want to use. You can change it later in Settings.</p>
+          <div class="read-aloud-card">
+            <div class="read-aloud-icon"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt=""></div>
+            <div><b>Read this page aloud</b><small>Press <span class="keycap">Space</span> now, or <span class="keycap">Ctrl</span>+<span class="keycap">Alt</span>+<span class="keycap">R</span> on any page. Setup can be finished with the keyboard alone.</small></div>
+          </div>
+        </div>
+        <div class="choice-list">
+          <div class="text-field"><img class="icon" src="icons/ic_fluent_search_20_regular.svg" alt="">Search languages</div>
+          <div class="choice-row selected"><img class="icon" src="icons/ic_fluent_local_language_24_regular.svg" alt=""><b>Magyar</b><div class="end">Hungarian<img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt=""></div></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_local_language_24_regular.svg" alt=""><b>English (United States)</b><div class="end">English</div></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_local_language_24_regular.svg" alt=""><b>English (United Kingdom)</b><div class="end">English</div></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_local_language_24_regular.svg" alt=""><b>Deutsch</b><div class="end">German</div></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_local_language_24_regular.svg" alt=""><b>Français</b><div class="end">French</div></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_local_language_24_regular.svg" alt=""><b>Español</b><div class="end">Spanish</div></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_local_language_24_regular.svg" alt=""><b>Polski</b><div class="end">Polish</div></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_local_language_24_regular.svg" alt=""><b>Română</b><div class="end">Romanian</div></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_local_language_24_regular.svg" alt=""><b>Slovenčina</b><div class="end">Slovak</div></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_globe_24_regular.svg" alt="">Time, date and keyboard follow the language; the next pages let you change them.</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- Shared heading of every page after the welcome page -->
+    <div class="setup-heading" data-routes="accessibility keyboard timezone datetime network edition disk disk-erase disk-manual disk-format account privacy apps summary">
+      <div><div class="setup-eyebrow"></div><h1 class="setup-title"></h1><p class="setup-lead"></p></div>
+      <div class="read-aloud-control"><span class="read-aloud-shortcut"><span class="keycap">Ctrl</span>+<span class="keycap">Alt</span>+<span class="keycap">R</span></span><div class="read-aloud-button" role="button" aria-label="Read aloud" title="Read aloud"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt=""></div></div>
+    </div>
+
+    <!-- 2. Text size and read aloud -->
+    <div class="setup-page" data-routes="accessibility" data-title="Make it easy to see and hear" data-lead="Choose how big text and icons are, and whether OcarinaOs reads the screen aloud.">
+      <div class="setup-body setup-columns">
+        <div>
+          <div class="setup-label"><img class="icon" src="icons/ic_fluent_text_font_size_24_regular.svg" alt="" style="width:22px;height:22px">Text and icon size</div>
+          <div class="size-options">
+            <div class="size-option"><span class="radio"></span><span class="sample" style="font-size:28px">Aa</span><b>Standard</b><small>100%</small></div>
+            <div class="size-option selected"><span class="radio on"></span><span class="sample" style="font-size:36px">Aa</span><b>Large</b><small>125% · recommended</small></div>
+            <div class="size-option"><span class="radio"></span><span class="sample" style="font-size:44px">Aa</span><b>Extra large</b><small>150%</small></div>
+          </div>
+          <div class="size-preview">
+            <div class="wallpaper"></div>
+            <span class="size-preview-label">Live preview · Large</span>
+            <div class="size-preview-window">
+              <div class="preview-icons"><img class="icon" src="icons/ic_fluent_document_folder_24_color.svg" alt=""><img class="icon" src="icons/ic_fluent_globe_24_color.svg" alt=""><img class="icon" src="icons/ic_fluent_settings_48_color.svg" alt=""></div>
+              <div><b>Árvíztűrő tükörfúrógép</b><span>Large text is easier to read.</span></div>
+            </div>
+            <div class="size-preview-taskbar"><span class="ocarina-logo"></span><img class="icon" src="icons/ic_fluent_document_folder_24_color.svg" alt=""><img class="icon" src="icons/ic_fluent_globe_24_color.svg" alt=""><img class="icon" src="icons/ic_fluent_trophy_48_color.svg" alt=""><img class="icon" src="icons/ic_fluent_settings_48_color.svg" alt=""><span class="clock">14:32<br>12/12/2026</span></div>
+          </div>
+          <div class="setup-hint"><img class="icon" src="icons/ic_fluent_info_20_regular.svg" alt="">This page already uses the size you pick. Change it any time in Settings → Accessibility.</div>
+        </div>
+        <div><div class="voice-card">
+          <div class="voice-card-header"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt=""><div class="card-text"><b>Read aloud</b><small>Reads buttons, menus and selected text with a natural voice</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+          <div class="voice-group-title">Voice · Magyar</div>
+          <div class="voice-list">
+            <div class="voice selected"><span class="radio on"></span><b>Anna</b><small>Female · calm</small><span class="play"><img class="icon" src="icons/ic_fluent_play_20_filled.svg" alt=""></span></div>
+            <div class="voice"><span class="radio"></span><b>Berta</b><small>Female · bright</small><span class="play"><img class="icon" src="icons/ic_fluent_play_20_filled.svg" alt=""></span></div>
+            <div class="voice"><span class="radio"></span><b>Imre</b><small>Male · deep</small><span class="play"><img class="icon" src="icons/ic_fluent_play_20_filled.svg" alt=""></span></div>
+          </div>
+          <div class="inline-row speed-row"><span>Speed</span><span>Slower</span><div class="slider"><i style="width:45%"></i><b style="left:calc(45% - 10px)"></b></div><span>Faster</span><b>1.0×</b></div>
+          <div class="inline-row"><span class="muted">“Szia! Ez Anna hangja.”</span><span class="button accent"><img class="icon" src="icons/ic_fluent_play_20_filled.svg" alt="">Test voice</span></div>
+        </div>
+        <div class="card-group" style="margin-top:12px">
+            <div class="card"><img class="icon" src="icons/ic_fluent_dark_theme_24_regular.svg" alt=""><div class="card-text"><b>High-contrast theme</b><small>Strong colours, thick outlines</small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_slide_transition_24_regular.svg" alt=""><div class="card-text"><b>Reduce motion</b><small>No window animations or fades</small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+        </div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- 3. Keyboard layout -->
+    <div class="setup-page" data-routes="keyboard" data-title="Choose your keyboard layout" data-lead="Pick the layout printed on your keys, then type a few letters to check it.">
+      <div class="setup-body setup-columns" style="grid-template-columns: 440px 1fr">
+        <div class="choice-list">
+          <div class="text-field"><img class="icon" src="icons/ic_fluent_search_20_regular.svg" alt="">Search layouts</div>
+          <div class="choice-row selected"><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt=""><b>Hungarian</b><div class="end">QWERTZ<img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt=""></div></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt=""><b>Hungarian (101 keys, QWERTY)</b></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt=""><b>English (US)</b></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt=""><b>English (UK)</b></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt=""><b>German</b><div class="end">QWERTZ</div></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt=""><b>French</b><div class="end">AZERTY</div></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt=""><b>Romanian (standard)</b></div>
+          <div class="choice-row"><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt=""><b>Slovak</b><div class="end">QWERTZ</div></div>
+        </div>
+        <div>
+          <div class="setup-label">Type here to test</div>
+          <div class="text-field focused test-field">Árvíztűrő tükörfúrógép<span class="text-caret" style="margin-left:-6px"></span></div>
+          <div class="keyboard-drawing">
+            <div class="keyboard-row"><span>0</span><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span><span>9</span><span class="special">ö</span><span class="special">ü</span><span class="special">ó</span><span class="wide">⌫</span></div>
+            <div class="keyboard-row"><span class="wide">Tab</span><span>Q</span><span>W</span><span>E</span><span>R</span><span>T</span><span class="special">Z</span><span>U</span><span>I</span><span>O</span><span class="pressed">P</span><span class="special">ő</span><span class="special">ú</span></div>
+            <div class="keyboard-row"><span class="wide">Caps</span><span>A</span><span>S</span><span>D</span><span>F</span><span>G</span><span>H</span><span>J</span><span>K</span><span>L</span><span class="special">é</span><span class="special">á</span><span class="special">ű</span><span class="wide">Enter</span></div>
+            <div class="keyboard-row"><span class="wide">Shift</span><span class="special">í</span><span class="special">Y</span><span>X</span><span>C</span><span>V</span><span>B</span><span>N</span><span>M</span><span>,</span><span>.</span><span>-</span><span class="wide">Shift</span></div>
+            <div class="keyboard-row"><span class="wide">Ctrl</span><span class="wide">Alt</span><span class="space"></span><span class="wide">AltGr</span><span class="wide">Ctrl</span></div>
+          </div>
+          <div class="keyboard-legend"><span><i></i>Keys that differ from English (US)</span><span><i class="pressed"></i>Last key pressed</span></div>
+          <div class="setup-hint" style="margin-top:14px"><img class="icon" src="icons/ic_fluent_add_20_regular.svg" alt=""><span class="link">Add a second layout</span> · switch layouts with <span class="keycap">Win</span>+<span class="keycap">Space</span></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- 4. Region and time zone -->
+    <div class="setup-page" data-routes="timezone" data-title="Select your time zone" data-lead="Click your city on the map, or search for it.">
+      <div class="setup-body">
+        <div class="timezone-toolbar">
+          <div class="text-field"><img class="icon" src="icons/ic_fluent_search_20_regular.svg" alt="">Search for a city or country</div>
+          <div class="detected-chip"><img class="icon" src="icons/ic_fluent_location_24_regular.svg" alt="">Detected from your network<span class="link">Change</span></div>
+        </div>
+        <div class="timezone-map">
+          <img src="world-timezones.svg#cet" alt="World map with time zones">
+          <div class="map-zoom"><span><img class="icon" src="icons/ic_fluent_add_20_regular.svg" alt=""></span><span><img class="icon" src="icons/ic_fluent_subtract_16_regular.svg" alt=""></span></div>
+          <span class="map-pin-ring" style="left:55.29%;top:25.67%"></span>
+          <img class="map-pin" src="icons/ic_fluent_location_24_filled.svg" alt="" style="left:55.29%;top:25.67%">
+          <div class="map-tooltip" style="left:calc(55.29% + 26px);top:calc(25.67% - 58px)"><b>Budapest, Hungary</b><span><em>CET</em>(UTC+01:00) · <img class="icon" src="icons/ic_fluent_clock_24_regular.svg" alt="" style="width:16px;height:16px"><span class="clock-time">14:32</span></span></div>
+          <div class="timezone-ruler"></div>
+        </div>
+        <div class="timezone-pickers">
+          <label>Region<span class="dropdown" style="min-width:220px">Europe</span></label>
+          <label>City<span class="dropdown" style="min-width:260px">Budapest</span></label>
+          <label>Time zone<span class="dropdown" style="min-width:330px">Central European Time (UTC+01:00)</span></label>
+          <div class="timezone-now"><b>14:32</b><small>Saturday, 12 December 2026</small></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_info_20_regular.svg" alt="">Summer time (CEST, UTC+02:00) switches automatically.</span><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- 5. Date and time -->
+    <div class="setup-page" data-routes="datetime" data-title="Check the date and time" data-lead="OcarinaOs keeps the clock right by itself while you are online.">
+      <div class="setup-body setup-columns">
+        <div>
+          <div class="big-clock"><b>14:32<small>:05</small></b><span><strong>Saturday, 12 December 2026</strong>Budapest · CET (UTC+01:00)</span></div>
+          <div class="card-group">
+            <div class="card"><img class="icon" src="icons/ic_fluent_arrow_sync_20_regular.svg" alt=""><div class="card-text"><b>Set time automatically</b><small>Synced from the internet a moment ago</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_globe_location_24_regular.svg" alt=""><div class="card-text"><b>Set time zone automatically</b><small>Uses your network location</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_clock_24_regular.svg" alt=""><div class="card-text"><b>Clock format</b><small>From your region</small></div><div class="segmented"><span class="selected">24-hour · 14:32</span><span>12-hour · 2:32 PM</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_calendar_ltr_24_regular.svg" alt=""><div class="card-text"><b>Date format</b><small>Hungary: year first, week starts on Monday</small></div><div class="dropdown" style="min-width:190px">2026. 12. 12.</div></div>
+          </div>
+        </div>
+        <div class="manual-time">
+          <div class="setup-label"><img class="icon" src="icons/ic_fluent_calendar_ltr_24_regular.svg" alt="" style="width:22px;height:22px">Set the date and time manually</div>
+          <div class="manual-time-notice"><img class="icon" src="icons/ic_fluent_info_20_regular.svg" alt="">Turn off “Set time automatically” to change these.</div>
+          <div class="disabled-area">
+            <div class="calendar-header">December 2026<span><img class="icon" src="icons/ic_fluent_chevron_up_16_regular.svg" alt=""><img class="icon" src="icons/ic_fluent_chevron_down_16_regular.svg" alt=""></span></div>
+            <div class="calendar-grid"></div>
+            <div class="time-fields"><span class="text-field">14</span><b>:</b><span class="text-field">32</span><span class="muted" style="margin-left:8px">hour : minute (24-hour)</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- 6. Network -->
+    <div class="setup-page" data-routes="network" data-title="Connect to the internet" data-lead="Setup uses it to set the clock and download your apps. You can also skip this.">
+      <div class="setup-body setup-columns" style="grid-template-columns: 1fr 380px">
+        <div>
+          <div class="connection-card"><img class="icon" src="icons/ic_fluent_plug_connected_24_regular.svg" alt=""><div><b>Ethernet</b><small>Wired network · 1 Gbit/s</small></div><span class="status-dot">Connected, internet</span></div>
+          <div class="setup-label">Wi-Fi networks <small>5 found</small></div>
+          <div class="choice-list">
+            <div class="choice-row selected wifi-expanded">
+              <div class="wifi-title"><img class="icon" src="icons/ic_fluent_wifi_1_24_regular.svg" alt=""><b>Otthon-5G</b><div class="end"><img class="icon" src="icons/ic_fluent_lock_closed_20_regular.svg" alt="" style="width:18px;height:18px">Secured · excellent signal</div></div>
+              <div class="wifi-password"><div class="text-field focused">Network password<img class="icon" src="icons/ic_fluent_eye_20_regular.svg" alt="" style="margin-left:auto"></div><span class="button accent">Connect</span></div>
+            </div>
+            <div class="choice-row"><img class="icon" src="icons/ic_fluent_wifi_2_24_regular.svg" alt=""><b>DIGI-24A7F1</b><div class="end"><img class="icon" src="icons/ic_fluent_lock_closed_20_regular.svg" alt="" style="width:18px;height:18px">Secured · good</div></div>
+            <div class="choice-row"><img class="icon" src="icons/ic_fluent_wifi_2_24_regular.svg" alt=""><b>Telekom-Fon</b><div class="end">Open · good</div></div>
+            <div class="choice-row"><img class="icon" src="icons/ic_fluent_wifi_3_24_regular.svg" alt=""><b>Szomszéd</b><div class="end"><img class="icon" src="icons/ic_fluent_lock_closed_20_regular.svg" alt="" style="width:18px;height:18px">Secured · fair</div></div>
+            <div class="choice-row"><img class="icon" src="icons/ic_fluent_wifi_4_24_regular.svg" alt=""><b>Kávézó vendég</b><div class="end">Open · weak</div></div>
+            <div class="choice-row"><img class="icon" src="icons/ic_fluent_add_20_regular.svg" alt=""><span class="link">Connect to a hidden network</span></div>
+          </div>
+        </div>
+        <div class="network-side">
+          <div class="info-card"><img class="icon" src="icons/ic_fluent_shield_checkmark_24_regular.svg" alt=""><div><b>You are already online</b><p>The cable connection works, so you can just press Next. Connect to Wi-Fi too if this computer will move around.</p></div></div>
+          <div class="info-card"><img class="icon" src="icons/ic_fluent_wifi_lock_24_regular.svg" alt=""><div><b>Where is the password?</b><p>It is usually printed on a sticker on the bottom or the back of your router.</p></div></div>
+          <div class="info-card"><img class="icon" src="icons/ic_fluent_router_24_regular.svg" alt=""><div><b>No internet?</b><p>Skip this page. The clock comes from the computer, and you can install apps later from Store.</p></div></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="button left">Skip for now</span><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- 7. Personal or work use -->
+    <div class="setup-page" data-routes="edition" data-title="How will you use this computer?" data-lead="This decides who can change settings and install apps. You can switch later without reinstalling.">
+      <div class="setup-body">
+        <div class="option-cards" style="grid-template-columns: 1fr 1fr">
+          <div class="option-card selected"><span class="radio on"></span>
+            <img class="icon option-icon" src="icons/ic_fluent_home_24_color.svg" alt="">
+            <h2>For personal use <span class="pill">Free · recommended</span></h2>
+            <p>For you and your family at home.</p>
+            <ul>
+              <li><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">One administrator account: you</li>
+              <li><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Install any app or game from Store or the web</li>
+              <li><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Add family members later as standard users</li>
+              <li><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">No roles, policies or licence key</li>
+            </ul>
+            <div class="option-footer"><img class="icon" src="icons/ic_fluent_info_20_regular.svg" alt="">Free forever, with every feature for home use</div>
+          </div>
+          <div class="option-card"><span class="radio"></span>
+            <img class="icon option-icon" src="icons/ic_fluent_building_multiple_24_color.svg" alt="">
+            <h2>For work or organisation <span class="pill business">Business edition</span></h2>
+            <p>For companies, schools and offices with an IT administrator.</p>
+            <ul>
+              <li><img class="icon" src="icons/ic_fluent_people_24_regular.svg" alt="">Roles: administrators and standard users</li>
+              <li><img class="icon" src="icons/ic_fluent_shield_lock_24_regular.svg" alt="">Only administrators install apps</li>
+              <li><img class="icon" src="icons/ic_fluent_server_24_regular.svg" alt="">Join a directory (Active Directory, LDAP)</li>
+              <li><img class="icon" src="icons/ic_fluent_lock_closed_20_regular.svg" alt="">Disk encryption on by default</li>
+            </ul>
+            <div class="option-footer"><img class="icon" src="icons/ic_fluent_key_24_regular.svg" alt="">Next step asks for your organisation's licence or directory server</div>
+          </div>
+        </div>
+        <div class="edition-shared"><span class="edition-shared-title">Both include</span>
+          <span><img class="icon" src="icons/ic_fluent_games_20_regular.svg" alt="">Windows and Linux games</span>
+          <span><img class="icon" src="icons/ic_fluent_shield_checkmark_24_regular.svg" alt="">Malware protection</span>
+          <span><img class="icon" src="icons/ic_fluent_arrow_sync_20_regular.svg" alt="">Free updates</span>
+          <span><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt="">Read aloud</span>
+        </div>
+        <div class="setup-hint" style="margin-top:16px"><img class="icon" src="icons/ic_fluent_settings_20_regular.svg" alt="">Change it later in Settings → System → Edition.</div>
+      </div>
+      <div class="setup-footer"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- 8. Disk: pick the disk, then how to install on it. #disk: beside Windows (the default), #disk-erase: "Erase this disk" chosen -->
+    <div class="setup-page" data-routes="disk disk-erase" data-title="Where should OcarinaOs go?" data-lead="Choose a disk, then how to use it. Nothing changes until you press Install on the summary page.">
+      <div class="setup-body">
+        <div class="setup-label">Disk <small>3 found</small></div>
+        <div class="disk-cards">
+          <div class="disk-card selected"><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt=""><div><b>Samsung 990 PRO</b><small>1 TB · NVMe</small><span class="disk-contents">Windows 11 · 410 GB used</span></div><span class="radio on"></span></div>
+          <div class="disk-card"><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt=""><div><b>WD Blue</b><small>2 TB · SATA</small><span class="disk-contents">Data, NTFS · “Games”</span></div><span class="radio"></span></div>
+          <div class="disk-card unavailable" aria-disabled="true"><img class="icon" src="icons/ic_fluent_usb_stick_24_regular.svg" alt=""><div><b>SanDisk Ultra USB stick</b><small>32 GB · USB</small><span class="disk-contents">Setup is running from it</span></div></div>
+        </div>
+        <div class="setup-hint disk-reassurance"><img class="icon" src="icons/ic_fluent_shield_checkmark_24_regular.svg" alt="">Your other disks will not be changed.</div>
+        <div class="setup-label">How should OcarinaOs use the Samsung 990 PRO?</div>
+        <div class="method-cards">
+          <div class="method-card" data-selected-on="disk"><span class="radio"></span><img class="icon" src="icons/ic_fluent_split_vertical_24_regular.svg" alt=""><div><b>Install beside Windows 11 <span class="pill">Recommended</span></b><small>Keeps Windows and all your files</small></div></div>
+          <div class="method-card" data-selected-on="disk-erase"><span class="radio"></span><img class="icon" src="icons/ic_fluent_delete_20_regular.svg" alt=""><div><b>Erase this disk</b><small>Deletes everything on it</small></div></div>
+          <div class="method-card advanced"><img class="icon" src="icons/ic_fluent_wrench_20_regular.svg" alt=""><div><b>Manual partitioning <span class="pill">Advanced</span></b><small>Create, resize and format partitions</small></div><img class="icon" src="icons/ic_fluent_chevron_right_16_regular.svg" alt=""></div>
+        </div>
+        <div class="method-detail" data-routes="disk">
+          <div class="partition-preview">
+            <span>Now</span>
+            <div class="partition-bar"><div class="esp" style="flex:0 0 44px">EFI</div><div class="ntfs" style="flex:930;--used:44%">Windows 11 (C:) · NTFS<small>930 GB · 410 GB used</small></div><div class="recovery" style="flex:0 0 88px">Recovery<small>1 GB</small></div></div>
+            <span>After</span>
+            <div class="partition-bar"><div class="esp" style="flex:0 0 44px">EFI</div><div class="ntfs" style="flex:600;--used:68%">Windows 11 (C:) · NTFS<small>600 GB · 190 GB free</small></div><span class="split-handle" role="slider" aria-label="Space for Windows 11" aria-valuenow="600"></span><div class="ocarina" style="flex:330">OcarinaOs · ext4<small>330 GB · new</small></div><div class="recovery" style="flex:0 0 88px">Recovery<small>1 GB</small></div></div>
+          </div>
+          <div class="split-sizes">
+            <label>Windows 11 keeps<span class="text-field filled">600</span>GB</label>
+            <label>OcarinaOs gets<span class="text-field filled">330</span>GB</label>
+            <span class="setup-hint">Drag the handle or type a size. Windows needs at least 430 GB, OcarinaOs at least 40 GB.</span>
+          </div>
+          <div class="method-notes">
+            <span><img class="icon" src="icons/ic_fluent_power_24_regular.svg" alt="">When the computer starts, a menu lets you choose Windows 11 or OcarinaOs.</span>
+            <span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">The existing EFI partition is reused, not erased.</span>
+          </div>
+        </div>
+        <div class="method-detail" data-routes="disk-erase">
+          <div class="partition-preview">
+            <span>Now</span>
+            <div class="partition-bar erased"><div class="esp" style="flex:0 0 44px">EFI</div><div class="ntfs" style="flex:930;--used:44%">Windows 11 (C:) · NTFS<small>930 GB · 410 GB used</small></div><div class="recovery" style="flex:0 0 88px">Recovery<small>1 GB</small></div></div>
+            <span>After</span>
+            <div class="partition-bar"><div class="esp" style="flex:0 0 120px">EFI · FAT32<small>1 GB</small></div><div class="ocarina" style="flex:1">OcarinaOs · ext4<small>930 GB · system, apps and your files</small></div></div>
+          </div>
+          <div class="erase-confirmation"><img class="icon" src="icons/ic_fluent_warning_24_color.svg" alt="">
+            <div><b>This will erase all data on the Samsung 990 PRO (1 TB)</b><small>Windows 11 and 410 GB of files on this disk will be deleted. This cannot be undone.</small></div>
+            <label><span class="checkbox"></span>I understand, erase this disk</label>
+          </div>
+        </div>
+      </div>
+      <div class="setup-footer" data-routes="disk"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+      <div class="setup-footer" data-routes="disk-erase"><span class="note"><img class="icon" src="icons/ic_fluent_info_20_regular.svg" alt="">Tick “I understand, erase this disk” to continue.</span><span class="button">Back</span><span class="button accent disabled" aria-disabled="true">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- 8b. Disk → Manual partitioning: the partition editor on disk 1 (#disk-manual), with the Format dialog open (#disk-format) -->
+    <div class="setup-page" data-routes="disk-manual disk-format" data-title="Manual partitioning" data-lead="For experts. Plan the partitions yourself. Nothing is written until you press Install on the summary page.">
+      <div class="setup-body">
+        <div class="partition-toolbar">
+          <div class="segmented disk-tabs"><span class="selected"><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt="">Samsung 990 PRO · 1 TB</span><span><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt="">WD Blue · 2 TB</span></div>
+          <div class="partition-actions">
+            <span class="button"><img class="icon" src="icons/ic_fluent_add_20_regular.svg" alt="">New</span>
+            <span class="button"><img class="icon" src="icons/ic_fluent_delete_20_regular.svg" alt="">Delete</span>
+            <span class="button"><img class="icon" src="icons/ic_fluent_resize_20_regular.svg" alt="">Resize</span>
+            <span class="button" data-selected-on="disk-format"><img class="icon" src="icons/ic_fluent_eraser_20_regular.svg" alt="">Format</span>
+            <span class="button"><img class="icon" src="icons/ic_fluent_table_add_20_regular.svg" alt="">New partition table</span>
+          </div>
+        </div>
+        <div class="partition-bar"><div class="esp" style="flex:0 0 44px">EFI</div><div class="msr" style="flex:0 0 14px"></div><div class="ntfs selected" style="flex:930;--used:44%">Windows 11 (C:) · NTFS<small>930 GB · 410 GB used</small></div><div class="recovery" style="flex:0 0 88px">Recovery<small>1 GB</small></div></div>
+        <table class="partition-table">
+          <thead><tr><th>Partition</th><th>File system</th><th>Size</th><th>Used</th><th>Mount point</th><th>Label</th></tr></thead>
+          <tbody>
+            <tr><td><div class="partition-name"><span class="partition-swatch esp"></span><span>EFI system partition<small>nvme0n1p1</small></span></div></td><td>FAT32</td><td>100 MB</td><td>32 MB</td><td class="mount-missing">Not set</td><td>SYSTEM</td></tr>
+            <tr><td><div class="partition-name"><span class="partition-swatch msr"></span><span>Microsoft reserved<small>nvme0n1p2</small></span></div></td><td class="muted">None</td><td>16 MB</td><td class="muted">–</td><td class="muted">–</td><td class="muted">–</td></tr>
+            <tr class="selected"><td><div class="partition-name"><span class="partition-swatch ntfs"></span><span>Windows 11 (C:)<small>nvme0n1p3</small></span></div></td><td>NTFS</td><td>930 GB</td><td>410 GB</td><td class="muted">–</td><td>Windows</td></tr>
+            <tr><td><div class="partition-name"><span class="partition-swatch recovery"></span><span>Windows recovery<small>nvme0n1p4</small></span></div></td><td>NTFS</td><td>1 GB</td><td>520 MB</td><td class="muted">–</td><td>Recovery</td></tr>
+          </tbody>
+        </table>
+        <div class="partition-warning"><img class="icon" src="icons/ic_fluent_warning_24_color.svg" alt="">
+          <div><b>Not ready to install yet</b><small>Create a root partition ( / ) of at least 40 GB, and set the EFI system partition’s mount point to /boot/efi.</small></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="button">Back</span><span class="button accent disabled" aria-disabled="true">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+      <div class="setup-dialog-scrim" data-routes="disk-format">
+        <div class="setup-dialog" role="dialog" aria-label="Format Windows 11 (C:)">
+          <div class="setup-dialog-header"><img class="icon" src="icons/ic_fluent_eraser_20_regular.svg" alt=""><div><b>Format Windows 11 (C:)</b><small>nvme0n1p3 · NTFS · 930 GB on the Samsung 990 PRO</small></div><span class="dialog-close" role="button" aria-label="Close"><img class="icon" src="icons/ic_fluent_dismiss_16_regular.svg" alt=""></span></div>
+          <div class="setup-dialog-body">
+            <div class="field"><span>File system</span><div class="dropdown open">ext4</div>
+              <div class="dropdown-list" role="listbox">
+                <span class="selected" role="option">ext4<small>Linux, best for OcarinaOs</small></span>
+                <span role="option">FAT32<small>EFI partition, small USB sticks</small></span>
+                <span role="option">exFAT<small>Large USB drives, any computer</small></span>
+                <span role="option">NTFS<small>Shared with Windows</small></span>
+                <span role="option">swap<small>Extra memory for OcarinaOs</small></span>
+              </div>
+            </div>
+            <div class="format-side">
+              <label class="field"><span>Label</span><span class="text-field focused">OcarinaOs<span class="text-caret" style="margin-left:-8px"></span></span><span class="setup-hint" style="margin:0">The name shown in File Explorer</span></label>
+              <div class="erase-confirmation"><img class="icon" src="icons/ic_fluent_warning_24_color.svg" alt="">
+                <div><b>Deletes Windows 11 and 410 GB of files</b><small>Windows will no longer start. This cannot be undone.</small></div>
+              </div>
+            </div>
+          </div>
+          <div class="setup-dialog-footer"><span class="button">Cancel</span><span class="button danger"><img class="icon" src="icons/ic_fluent_eraser_20_regular.svg" alt="">Format C:</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 9. Account -->
+    <div class="setup-page" data-routes="account" data-title="Create your account" data-lead="You sign in with this account. It is also the administrator of this computer.">
+      <div class="setup-body setup-columns" style="grid-template-columns: 1fr 360px">
+        <div class="account-form">
+          <div class="field-row">
+            <label class="field"><span>Your name</span><span class="text-field filled">Kovács Anna</span></label>
+            <label class="field"><span>User name</span><span class="text-field filled">anna</span><span class="setup-hint" style="margin:0">Your home folder: /home/anna</span></label>
+          </div>
+          <div class="field-row">
+            <label class="field"><span>Password</span><span class="text-field focused"><span class="password-dots">●●●●●●●●●●●●</span><img class="icon" src="icons/ic_fluent_eye_20_regular.svg" alt=""></span>
+              <span class="strength-meter"><i class="on"></i><i class="on"></i><i class="on"></i><i></i><span>Strong</span></span></label>
+            <label class="field"><span>Repeat password</span><span class="text-field filled"><span class="password-dots">●●●●●●●●●●●●</span><img class="icon" src="icons/ic_fluent_eye_20_regular.svg" alt=""></span>
+              <span class="setup-hint match-hint" style="margin:0"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Passwords match</span></label>
+          </div>
+          <div class="setup-hint" style="margin:0"><img class="icon" src="icons/ic_fluent_lightbulb_24_color.svg" alt="" style="filter:none">A short sentence you can remember, like “Kedden mindig süt a nap”, makes a strong password.</div>
+          <div class="card-group" style="margin-top:6px">
+            <div class="card"><img class="icon" src="icons/ic_fluent_person_circle_24_regular.svg" alt=""><div class="card-text"><b>Sign in automatically</b><small>Skip the password when this computer starts. Only for a computer nobody else uses.</small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_key_24_regular.svg" alt=""><div class="card-text"><b>Password hint</b><small>Shown after a wrong password</small></div><span class="text-field" style="width:260px">Optional</span></div>
+          </div>
+        </div>
+        <div class="picture-chooser">
+          <div class="setup-label" style="align-self:flex-start">Account picture</div>
+          <div class="picture-current">KA</div>
+          <div class="picture-grid">
+            <span class="initials">KA</span>
+            <span class="tint-a"><img class="icon" src="icons/ic_fluent_planet_24_color.svg" alt=""></span>
+            <span class="tint-b"><img class="icon" src="icons/ic_fluent_star_24_color.svg" alt=""></span>
+            <span class="tint-c"><img class="icon" src="icons/ic_fluent_animal_paw_print_24_color.svg" alt=""></span>
+            <span class="tint-d"><img class="icon" src="icons/ic_fluent_food_24_color.svg" alt=""></span>
+            <span class="tint-a"><img class="icon" src="icons/ic_fluent_paint_brush_24_color.svg" alt=""></span>
+            <span class="tint-b"><img class="icon" src="icons/ic_fluent_book_open_24_color.svg" alt=""></span>
+            <span class="tint-c"><img class="icon" src="icons/ic_fluent_video_24_color.svg" alt=""></span>
+          </div>
+          <div class="picture-actions"><span class="button"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt="">Take a photo</span><span class="button"><img class="icon" src="icons/ic_fluent_image_20_regular.svg" alt="">Choose a file</span></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- 10. Privacy defaults -->
+    <div class="setup-page" data-routes="privacy" data-title="Choose what apps may use" data-lead="We picked safe answers for you. Apps always ask before they use your camera, microphone or files.">
+      <div class="setup-body setup-columns" style="grid-template-columns: 1fr 400px">
+        <div>
+          <div class="card-group privacy-choices">
+            <div class="card stacked"><div class="card-heading"><img class="icon" src="icons/ic_fluent_camera_24_regular.svg" alt=""><div class="card-text"><b>Can apps use the camera?</b><small>Each time an app wants to turn on the camera, you are asked first.</small></div></div><div class="permission-choice"><span class="selected ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask every time</span><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Always allow</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card stacked"><div class="card-heading"><img class="icon" src="icons/ic_fluent_mic_24_regular.svg" alt=""><div class="card-text"><b>Can apps use the microphone?</b><small>Each time an app wants to listen, you are asked first.</small></div></div><div class="permission-choice"><span class="selected ask"><img class="icon" src="icons/ic_fluent_question_circle_20_regular.svg" alt="">Ask every time</span><span><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Always allow</span><span><img class="icon" src="icons/ic_fluent_prohibited_20_regular.svg" alt="">Never</span></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_location_24_regular.svg" alt=""><div class="card-text"><b>Can apps see where you are?</b><small>Turn this on if you use maps or the weather. Apps still ask first.</small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_shield_task_24_regular.svg" alt=""><div class="card-text"><b>Ask me before apps open my files</b><small>A window like the one on the right asks before an app opens your files, records the screen or reads your contacts.</small></div><div class="toggle-with-label"><span>On</span><div class="toggle on"></div></div></div>
+            <div class="card"><img class="icon" src="icons/ic_fluent_data_usage_24_regular.svg" alt=""><div class="card-text"><b>Send error reports to the OcarinaOs team?</b><small>They help us fix problems. Nothing is sent unless you turn this on.</small></div><div class="toggle-with-label"><span>Off</span><div class="toggle"></div></div></div>
+          </div>
+          <p class="privacy-defaults-note"><img class="icon" src="icons/ic_fluent_settings_20_regular.svg" alt="">These are the defaults for all apps. Later, set each app in Settings → Privacy &amp; permissions.</p>
+        </div>
+        <div class="privacy-side">
+          <div class="setup-label">This is how an app asks</div>
+          <div class="permission-prompt-sample">
+            <img class="icon" src="icons/ic_fluent_video_48_color.svg" alt="">
+            <b>“Video calls” wants to use your camera</b>
+            <p>It needs the camera to show you to the person you are calling.</p>
+            <div class="prompt-actions"><span class="button accent">Allow once</span><span class="button">Always allow</span><span class="button">Don’t allow</span></div>
+            <small>Your answer counts for this app only.</small>
+          </div>
+          <div class="info-card"><img class="icon" src="icons/ic_fluent_lock_shield_48_color.svg" alt=""><div><b>No ads, no selling</b><p>OcarinaOs shows no ads and never sells what you do on this computer.</p></div></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- 11. Apps -->
+    <div class="setup-page" data-routes="apps" data-title="Install your essentials" data-lead="Tick the apps you want. They download while OcarinaOs installs. Find more later in Store.">
+      <div class="setup-body">
+        <div class="app-cards">
+          <div class="app-card checked"><img class="icon" src="icons/ic_fluent_globe_24_color.svg" alt=""><div><b>Google Chrome</b><p>Web browser</p><div class="app-card-meta"><span class="personality linux">Linux</span>112 MB</div></div><span class="checkbox on"><img class="icon" src="icons/ic_fluent_checkmark_16_filled.svg" alt=""></span></div>
+          <div class="app-card checked"><img class="icon" src="icons/ic_fluent_game_chat_20_color.svg" alt=""><div><b>Steam</b><p>Game store and launcher</p><div class="app-card-meta"><span class="personality linux">Linux</span>310 MB</div></div><span class="checkbox on"><img class="icon" src="icons/ic_fluent_checkmark_16_filled.svg" alt=""></span></div>
+          <div class="app-card checked"><img class="icon" src="icons/ic_fluent_video_24_color.svg" alt=""><div><b>VLC media player</b><p>Plays almost any video and music file</p><div class="app-card-meta"><span class="personality linux">Linux</span>48 MB</div></div><span class="checkbox on"><img class="icon" src="icons/ic_fluent_checkmark_16_filled.svg" alt=""></span></div>
+          <div class="app-card"><img class="icon" src="icons/ic_fluent_document_text_24_color.svg" alt=""><div><b>LibreOffice</b><p>Documents, spreadsheets and presentations; opens Word and Excel files</p><div class="app-card-meta"><span class="personality linux">Linux</span>390 MB</div></div><span class="checkbox"></span></div>
+          <div class="app-card checked"><img class="icon" src="icons/ic_fluent_toolbox_32_color.svg" alt=""><div><b>Ocarina Game Layer</b><p>Runs Windows games and apps (Wine, DXVK). Part of the system</p><div class="app-card-meta"><span class="personality native">Native</span><img class="icon" src="icons/ic_fluent_lock_closed_16_regular.svg" alt="" style="width:14px;height:14px">Always on</div></div><span class="checkbox locked"><img class="icon" src="icons/ic_fluent_checkmark_16_filled.svg" alt="" style="width:14px;height:14px;filter:none"></span></div>
+          <div class="app-card" style="border-style:dashed;align-items:center;justify-content:center;color:var(--text-secondary)"><img class="icon" src="icons/ic_fluent_building_store_24_color.svg" alt="" style="width:36px;height:36px"><div style="flex:none"><b style="color:var(--text-primary)">More in Store</b>Games, office, creative apps</div></div>
+        </div>
+        <div class="download-summary"><img class="icon" src="icons/ic_fluent_arrow_download_20_regular.svg" alt="">
+          <div><b>Download 470 MB</b><small>3 apps · about 2 minutes on your connection · 1.3 GB on disk</small></div>
+          <div class="download-parts"><span><i style="background:#4cc2ff"></i>Chrome 112 MB</span><span><i style="background:#8c52ff"></i>Steam 310 MB</span><span><i style="background:#00c8aa"></i>VLC 48 MB</span></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="button">Back</span><span class="button accent">Next<img class="icon" src="icons/ic_fluent_arrow_right_24_regular.svg" alt=""></span></div>
+    </div>
+
+    <!-- 12. Summary -->
+    <div class="setup-page" data-routes="summary" data-title="Check your choices" data-lead="Nothing on this computer has changed yet. Press Install when everything looks right.">
+      <div class="setup-body">
+        <div class="disk-plan">
+          <div class="disk-plan-header"><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt=""><div><small>Disk</small><b>Samsung 990 PRO (1 TB), beside Windows 11</b></div><span class="link" role="link" aria-label="Change disk">Change</span></div>
+          <div class="disk-plan-changes">
+            <div><img class="icon" src="icons/ic_fluent_resize_20_regular.svg" alt=""><span><b>Shrink Windows 11 (C:)</b><small>930 GB → 600 GB · files kept</small></span></div>
+            <div><img class="icon" src="icons/ic_fluent_add_20_regular.svg" alt=""><span><b>Create OcarinaOs ( / )</b><small>New ext4 partition · 330 GB</small></span></div>
+            <div><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt=""><span><b>Reuse the EFI partition</b><small>Not formatted · boot menu offers both</small></span></div>
+          </div>
+          <div class="disk-plan-footer"><img class="icon" src="icons/ic_fluent_shield_checkmark_24_regular.svg" alt="">Nothing is erased. The WD Blue (“Games”) and the USB stick are not changed.</div>
+        </div>
+        <div class="summary-list">
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_local_language_24_regular.svg" alt=""><div><small>Language</small><b>Magyar (Hungarian)</b></div><span class="link" role="link" aria-label="Change language">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_text_font_size_24_regular.svg" alt=""><div><small>Text size and voice</small><b>Large (125%) · read aloud on, voice Anna</b></div><span class="link" role="link" aria-label="Change text size and voice">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_keyboard_24_regular.svg" alt=""><div><small>Keyboard</small><b>Hungarian (QWERTZ)</b></div><span class="link" role="link" aria-label="Change keyboard">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_globe_location_24_regular.svg" alt=""><div><small>Time zone</small><b>Budapest · Central European Time (UTC+01:00)</b></div><span class="link" role="link" aria-label="Change time zone">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_clock_24_regular.svg" alt=""><div><small>Date and time</small><b>Set automatically · 24-hour clock</b></div><span class="link" role="link" aria-label="Change date and time">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_plug_connected_24_regular.svg" alt=""><div><small>Network</small><b>Ethernet, connected to the internet</b></div><span class="link" role="link" aria-label="Change network">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_home_20_regular.svg" alt=""><div><small>Use</small><b>For personal use (free)</b></div><span class="link" role="link" aria-label="Change use">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_person_circle_24_regular.svg" alt=""><div><small>Account</small><b>Kovács Anna (anna) · administrator</b></div><span class="link" role="link" aria-label="Change account">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_shield_task_24_regular.svg" alt=""><div><small>Privacy</small><b>Apps ask first · location and error reports off</b></div><span class="link" role="link" aria-label="Change privacy">Change</span></div>
+          <div class="summary-row"><img class="icon" src="icons/ic_fluent_apps_24_regular.svg" alt=""><div><small>Apps</small><b>Chrome, Steam, VLC · 470 MB download</b></div><span class="link" role="link" aria-label="Change apps">Change</span></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_power_24_regular.svg" alt="">Installing takes about 10 minutes. Keep the computer plugged in.</span><span class="button">Back</span><span class="button accent"><img class="icon" src="icons/ic_fluent_arrow_download_20_regular.svg" alt="">Install</span></div>
+    </div>
+
+    <!-- 13. Progress -->
+    <div class="setup-page" data-routes="progress">
+      <div class="setup-body progress-page">
+        <span class="ocarina-logo"></span>
+        <h2>Installing OcarinaOs</h2>
+        <p>This takes about 8 more minutes. You can leave the computer alone.</p>
+        <div class="progress-block">
+          <div class="progress-status"><span>Installing apps: VLC media player (3 of 3)</span><b>62%</b></div>
+          <div class="progress-bar"><i style="width:62%"></i></div>
+          <div class="progress-steps">
+            <span class="done"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Preparing the disk</span>
+            <span class="done"><img class="icon" src="icons/ic_fluent_checkmark_20_regular.svg" alt="">Copying the system</span>
+            <span class="current"><i></i>Installing apps</span>
+            <span><i></i>Setting up your account</span>
+            <span><i></i>Finishing</span>
+          </div>
+        </div>
+        <div class="tip-card"><img class="icon" src="icons/ic_fluent_lightbulb_24_color.svg" alt="">
+          <div><b>Did you know?</b><p>Windows games run right away: open the <b style="display:inline">.exe</b> and the Ocarina Game Layer starts it for you. Press <span class="keycap">Ctrl</span>+<span class="keycap">Alt</span>+<span class="keycap">R</span> to hear any selected text.</p></div>
+        </div>
+      </div>
+      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_power_24_regular.svg" alt="">Keep the computer plugged in. Do not turn it off.</span><div class="read-aloud-control" style="margin-left:auto"><span class="read-aloud-shortcut"><span class="keycap">Ctrl</span>+<span class="keycap">Alt</span>+<span class="keycap">R</span></span><div class="read-aloud-button" role="button" aria-label="Read aloud" title="Read aloud"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt=""></div></div></div>
+    </div>
+
+    <!-- 14. Done -->
+    <div class="setup-page" data-routes="done">
+      <div class="setup-body progress-page">
+        <img class="icon done-icon" src="icons/ic_fluent_checkmark_circle_48_color.svg" alt="">
+        <h2>All done, Anna!</h2>
+        <p>OcarinaOs is installed. Remove the USB stick and restart. When the computer starts, choose OcarinaOs or Windows 11.</p>
+        <div class="done-summary">
+          <div><img class="icon" src="icons/ic_fluent_hard_drive_24_regular.svg" alt=""><span>Samsung 990 PRO<small>Beside Windows 11 · 330 GB</small></span></div>
+          <div><img class="icon" src="icons/ic_fluent_person_24_color.svg" alt=""><span>Kovács Anna<small>Administrator · personal use</small></span></div>
+          <div><img class="icon" src="icons/ic_fluent_apps_24_regular.svg" alt=""><span>3 apps installed<small>Chrome, Steam, VLC</small></span></div>
+        </div>
+        <div class="done-actions"><span class="button accent"><img class="icon" src="icons/ic_fluent_arrow_clockwise_20_regular.svg" alt="">Restart now</span><span class="button">Restart later</span></div>
+      </div>
+      <div class="setup-footer"><span class="note"><img class="icon" src="icons/ic_fluent_info_20_regular.svg" alt="">Every choice can be changed later in Settings.</span><div class="read-aloud-control" style="margin-left:auto"><span class="read-aloud-shortcut"><span class="keycap">Ctrl</span>+<span class="keycap">Alt</span>+<span class="keycap">R</span></span><div class="read-aloud-button" role="button" aria-label="Read aloud" title="Read aloud"><img class="icon" src="icons/ic_fluent_read_aloud_24_regular.svg" alt=""></div></div></div>
+    </div>
+  </div>
+</div>
+
+<script src="shell.js"></script>
+<script>
+// Setup wizard: step list, page heading, time zone ruler and calendar for the current route.
+const SETUP_STEPS = [
+  ["welcome", "Language"], ["accessibility", "Text size and voice"], ["keyboard", "Keyboard"], ["timezone", "Time zone"],
+  ["datetime", "Date and time"], ["network", "Network"], ["edition", "Personal or work"], ["disk", "Disk"], ["account", "Account"],
+  ["privacy", "Privacy"], ["apps", "Apps"], ["summary", "Summary"], ["progress", "Install"], ["done", "Done"],
+];
+const route = document.body.dataset.route;
+const stepOfRoute = route.replace(/-.*/, "");
+const currentStep = SETUP_STEPS.findIndex(([stepRoute]) => stepRoute === stepOfRoute);
+const tick = `<img class="icon" src="icons/ic_fluent_checkmark_16_filled.svg" alt="">`;
+document.querySelector(".setup-steps").innerHTML = SETUP_STEPS.map(([, label], index) => {
+  const state = index < currentStep ? "done" : index === currentStep ? "current" : "";
+  return `<div class="setup-step ${state}"><i>${index < currentStep ? tick : index + 1}</i>${label}</div>`;
+}).join("");
+
+const page = document.querySelector(`.setup-page[data-routes~="${route}"]`);
+if (page.dataset.title) {
+  document.querySelector(".setup-eyebrow").textContent = `Step ${currentStep + 1} of ${SETUP_STEPS.length}`;
+  document.querySelector(".setup-title").textContent = page.dataset.title;
+  document.querySelector(".setup-lead").textContent = page.dataset.lead;
+}
+
+const ruler = document.querySelector(".timezone-ruler");
+for (let offset = -11; offset <= 11; offset++) {
+  const label = offset === 0 ? "UTC" : (offset > 0 ? "+" : "−") + Math.abs(offset);
+  ruler.insertAdjacentHTML("beforeend", `<span class="${offset === 1 ? "selected" : ""}" style="left:${(offset * 15 + 180) / 3.6}%">${label}</span>`);
+}
+
+const weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((day) => `<span class="weekday">${day}</span>`);
+const days = Array.from({ length: 31 }, (_, index) => `<span class="${index === 11 ? "today" : ""}">${index + 1}</span>`);
+document.querySelector(".calendar-grid").innerHTML = weekdays.join("") + "<span></span>" + days.join("");
+</script>
+</body>
+</html>

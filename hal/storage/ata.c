@@ -30,6 +30,8 @@
 #define ATA_LBA28_LIMIT          (1u << 28)
 #define ATA_PIO_MAXIMUM_SECTORS  255
 #define ATA_TIMEOUT_MICROSECONDS 1000000
+#define ATA_RESET_TIMEOUT_MILLISECONDS 31000   /* ATA spec: a drive may stay busy up to 31 s after a reset */
+#define ATA_FLUSH_TIMEOUT_MILLISECONDS 30000   /* Linux's command timeout: the drive may write back its whole cache */
 
 #define ATA_IDENTIFY_MODEL_FIRST_WORD      27
 #define ATA_IDENTIFY_LBA28_WORD            60
@@ -127,6 +129,16 @@ static int ata_write(block_device_t *device, uint64_t first_sector, uint32_t sec
     return ata_wait_not_busy() ? 0 : -1;
 }
 
+static int ata_flush(block_device_t *device) {
+    if (!ata_wait_not_busy()) return -1;
+    port_write8(ATA_PORT_DRIVE_SELECT, (uint8_t)(ATA_SELECT_LBA | ((const ata_drive_t *)device->driver_data)->select_bits));
+    ata_settle();
+    port_write8(ATA_PORT_COMMAND, ATA_COMMAND_FLUSH_CACHE);
+    ata_settle();
+    int idle = SLEEP_UNTIL(!(ata_status() & ATA_STATUS_BUSY), ATA_FLUSH_TIMEOUT_MILLISECONDS);
+    return idle && !(ata_status() & ATA_STATUS_ERROR) ? 0 : -1;
+}
+
 /* Returns 1 and fills identity when an ATA (not ATAPI) disk answers IDENTIFY. */
 static int ata_identify(const ata_drive_t *drive, ata_identity_t *identity) {
     port_write8(ATA_PORT_DRIVE_SELECT, (uint8_t)(ATA_SELECT_IDENTIFY | drive->select_bits));
@@ -153,6 +165,8 @@ void ata_initialize(void) {
     ata_settle();
     port_write8(ATA_PORT_CONTROL, 0);
     ata_settle();
+    /* QEMU ends the reset later on its main loop and drops commands sent before; an empty channel floats at 0xFF. */
+    SLEEP_UNTIL(ata_status() == ATA_STATUS_FLOATING_BUS || !(ata_status() & ATA_STATUS_BUSY), ATA_RESET_TIMEOUT_MILLISECONDS);
     for (int drive_index = 0; drive_index < ATA_DRIVES_PER_CHANNEL; drive_index++) {
         ata_drive_t *drive = &ata_drives[drive_index];
         drive->select_bits = drive_index ? ATA_SELECT_SLAVE : 0;
@@ -168,6 +182,7 @@ void ata_initialize(void) {
             .maximum_sectors_per_transfer = ATA_PIO_MAXIMUM_SECTORS,
             .read = ata_read,
             .write = ata_write,
+            .flush = ata_flush,
             .driver_data = drive,
         };
         block_device_name_with_letter(description.name, "sd");
