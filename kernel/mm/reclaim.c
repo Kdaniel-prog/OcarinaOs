@@ -1,0 +1,130 @@
+/* kernel/mm/reclaim.c — watermarks, a reclaim thread that sleeps on a wait queue, direct reclaim (see docs/memory.md). */
+#include "reclaim.h"
+#include "pmm.h"
+#include "vfs/page_cache.h"
+#include "sched/sched.h"
+#include "platform/serial.h"
+#include "../core/kernel_services.h"
+#include "pressure.h"
+#include "swap.h"
+
+#define KILOBYTES_PER_PAGE             4
+#define MINIMUM_FREE_KILOBYTES_LOWEST  128        /* Linux min_free_kbytes bounds */
+#define MINIMUM_FREE_KILOBYTES_HIGHEST 262144
+#define WATERMARK_SCALE_FACTOR         10         /* Linux watermark_scale_factor: 0.1 % of RAM between watermarks */
+#define WATERMARK_SCALE_DIVISOR        10000
+#define RECLAIM_BATCH                  32         /* Linux SWAP_CLUSTER_MAX */
+#define CACHE_TRIM_BATCHES             4          /* this many batches of inactive file pages: reclaim only those */
+#define SCAN_BUDGET_FACTOR             16         /* present PTEs looked at per page wanted */
+#define SWAPPINESS_TOTAL               200
+#define RECLAIM_FAILURES_MAXIMUM       16         /* Linux MAX_RECLAIM_RETRIES for kswapd */
+#define DIRECT_RECLAIM_ATTEMPTS        4
+#define OUT_OF_MEMORY_ATTEMPTS         4          /* victims killed for one allocation before it fails */
+
+int64_t reclaim_swappiness = 60;
+
+static uint64_t     watermark_minimum, watermark_low, watermark_high;
+static wait_queue_t reclaim_wait = WAIT_QUEUE_INITIALIZER;
+static volatile int reclaim_requested;
+static volatile int reclaim_failures;           /* futile passes in a row; the thread gives up until direct reclaim works */
+static void       (*address_space_scanner)(reclaim_scan_t *scan);
+static int        (*out_of_memory_handler)(void);
+
+static uint64_t square_root(uint64_t value) {
+    uint64_t root = value, next = (value + 1) / 2;
+    while (next < root) {
+        root = next;
+        next = (root + value / root) / 2;
+    }
+    return root;
+}
+
+/* Linux: min_free_kbytes = sqrt(16 * RAM in kB); low and high are 0.1 % of RAM (at least min / 4) apart above it. */
+static void watermarks_compute(void) {
+    uint64_t minimum_kilobytes = square_root(pmm_total_pages() * KILOBYTES_PER_PAGE * 16);
+    if (minimum_kilobytes < MINIMUM_FREE_KILOBYTES_LOWEST) minimum_kilobytes = MINIMUM_FREE_KILOBYTES_LOWEST;
+    if (minimum_kilobytes > MINIMUM_FREE_KILOBYTES_HIGHEST) minimum_kilobytes = MINIMUM_FREE_KILOBYTES_HIGHEST;
+    watermark_minimum = minimum_kilobytes / KILOBYTES_PER_PAGE;
+    uint64_t step = pmm_total_pages() * WATERMARK_SCALE_FACTOR / WATERMARK_SCALE_DIVISOR;
+    if (step < watermark_minimum / 4) step = watermark_minimum / 4;
+    watermark_low = watermark_minimum + step;
+    watermark_high = watermark_low + step;
+}
+
+void reclaim_set_scanner(void (*scanner)(reclaim_scan_t *scan)) { address_space_scanner = scanner; }
+
+void reclaim_set_out_of_memory_handler(int (*handler)(void)) { out_of_memory_handler = handler; }
+
+int reclaim_memory_low(void) { return pmm_free_pages() < watermark_low; }
+
+/* Cold pages of user page tables: lazily freed and (with swap) anonymous pages are freed, file pages unmapped. */
+static uint64_t address_space_reclaim(uint64_t target, int swap) {
+    if (!address_space_scanner || !target) return 0;
+    reclaim_scan_t scan = { .target = target, .budget = target * SCAN_BUDGET_FACTOR, .swap = swap };
+    address_space_scanner(&scan);
+    return scan.freed + page_cache_reclaim(scan.unmapped);
+}
+
+/* Linux get_scan_count: file and anonymous pages in the ratio (200 - swappiness) : swappiness, but a large inactive
+   file list is trimmed alone (cache_trim_mode), so one big file read does not push running programs out. */
+static uint64_t reclaim_batch(void) {
+    uint64_t anonymous_target = RECLAIM_BATCH * (uint64_t)reclaim_swappiness / SWAPPINESS_TOTAL;
+    if (page_cache_inactive_pages() >= RECLAIM_BATCH * CACHE_TRIM_BATCHES) anonymous_target = 0;
+    uint64_t freed = page_cache_reclaim(RECLAIM_BATCH - anonymous_target);
+    return freed + address_space_reclaim(RECLAIM_BATCH - freed, swap_space_available());
+}
+
+static int reclaim_needed(void *context) {
+    (void)context;
+    return reclaim_requested && pmm_free_pages() < watermark_high;
+}
+
+/* Sleeps until an allocation finds free memory below low, then reclaims up to high (Linux kswapd). */
+static void reclaim_thread(void) {
+    for (;;) {
+        wait_queue_wait(&reclaim_wait, reclaim_needed, NULL);
+        uint64_t freed = 0;
+        while (pmm_free_pages() < watermark_high && (freed = reclaim_batch())) reclaim_failures = 0;
+        if (!freed && pmm_free_pages() < watermark_high) reclaim_failures++;
+        reclaim_requested = 0;
+    }
+}
+
+static void reclaim_wake(void) {
+    if (reclaim_requested || reclaim_failures >= RECLAIM_FAILURES_MAXIMUM) return;
+    reclaim_requested = 1;
+    wait_queue_wake_all(&reclaim_wait);
+}
+
+/* The allocating thread reclaims itself; that time counts as a memory stall (PSI). */
+static uint64_t direct_reclaim(void) {
+    pressure_stall_begin();
+    uint64_t freed = reclaim_batch();
+    pressure_stall_end();
+    if (freed) reclaim_failures = 0;
+    return freed;
+}
+
+void *page_allocate_reclaiming(memory_tag_t tag) {
+    uint64_t free_pages = pmm_free_pages();
+    if (free_pages < watermark_low) reclaim_wake();
+    if (free_pages < watermark_minimum) direct_reclaim();
+    void *page = pmm_allocate_page(tag);
+    for (int attempt = 0; !page && attempt < DIRECT_RECLAIM_ATTEMPTS && direct_reclaim(); attempt++)
+        page = pmm_allocate_page(tag);
+    for (int attempt = 0; !page && attempt < OUT_OF_MEMORY_ATTEMPTS && out_of_memory_handler && out_of_memory_handler(); attempt++)
+        page = pmm_allocate_page(tag);
+    return page;
+}
+
+void reclaim_initialize(void) {
+    watermarks_compute();
+    serial_puts("[MEM] watermarks: min ");
+    serial_put_decimal(watermark_minimum * KILOBYTES_PER_PAGE);
+    serial_puts(" kB, low ");
+    serial_put_decimal(watermark_low * KILOBYTES_PER_PAGE);
+    serial_puts(" kB, high ");
+    serial_put_decimal(watermark_high * KILOBYTES_PER_PAGE);
+    serial_puts(" kB\n");
+    kernel_thread_start(reclaim_thread);
+}

@@ -6,11 +6,13 @@
 #define KERNEL_SERVICE_WAYLAND    (1u << 1)   /* a Unix socket or input changed: let the in-kernel Wayland server look */
 #define KERNEL_SERVICE_SOUND      (1u << 2)   /* a sound card interrupt: update PCM pointers, then wake pollers */
 #define KERNEL_SERVICE_REAP       (1u << 3)   /* free threads that exited and have left every CPU */
-#define KERNEL_SERVICE_ACPI       (1u << 4)   /* AML work deferred by the ACPI interpreter (GPE and Notify handlers) */
+#define KERNEL_SERVICE_THERMAL    (1u << 4)   /* a thermal zone's _TZP or passive sampling period ran out */
 #define KERNEL_SERVICE_LOG_SCREEN (1u << 5)   /* new kernel log records for the recovery screen */
 
-/* Starts entry as a kernel thread in its own kernel-personality process. */
-void kernel_thread_start(void (*entry)(void));
+struct thread;
+
+/* Starts entry as a kernel thread in its own kernel-personality process; NULL when out of memory. */
+struct thread *kernel_thread_start(void (*entry)(void));
 
 void kernel_services_start(void);
 /* Interrupt-safe: records the requested services and wakes the service thread. */

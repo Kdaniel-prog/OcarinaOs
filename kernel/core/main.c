@@ -1,4 +1,6 @@
 #include "bus/pci.h"
+#include "bus/virtio.h"
+#include "platform/acpi_bus.h"
 #include <stdint.h>
 #include <stddef.h>
 #include "platform/serial.h"
@@ -8,6 +10,9 @@
 #include "platform/limine_requests.h"
 #include "platform/acpi.h"
 #include "platform/acpi_interpreter.h"
+#include "cpu/cpu_idle.h"
+#include "platform/cpu_frequency.h"
+#include "platform/thermal.h"
 #include "cpu/idt.h"
 #include "cpu/exception_table.h"
 #include "cpu/local_apic.h"
@@ -22,6 +27,7 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/mm/heap.h"
+#include "../../kernel/mm/dma.h"
 #include "../../kernel/lib/random.h"
 #include "../../kernel/mm/kernel_stack.h"
 #include "stack_protector.h"
@@ -29,13 +35,20 @@
 #include "../../kernel/sched/process.h"
 #include "../../kernel/linux/syscall.h"
 #include "../../kernel/linux/task.h"
+#include "../../kernel/linux/cgroup.h"
 #include "../../kernel/windows/pe_loader.h"
 #include "../../kernel/windows/nt_syscall.h"
 #include "../../kernel/vfs/vfs.h"
 #include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/vfs/devfs.h"
 #include "../../kernel/vfs/procfs.h"
+#include "../../kernel/linux/process_files.h"
+#include "../../kernel/linux/memory_reclaim.h"
+#include "../../kernel/linux/out_of_memory.h"
+#include "../../kernel/mm/zram.h"
+#include "../../kernel/mm/reclaim.h"
 #include "../../kernel/vfs/sysfs.h"
+#include "../../kernel/vfs/pstore.h"
 #include "../../kernel/vfs/disk_mount.h"
 #include "../../kernel/macos/macho_loader.h"
 #include "../../kernel/boot/boot_flow.h"
@@ -53,15 +66,8 @@
 #include "audio/sound_card.h"
 #include "../../kernel/linux_compatibility/linux_compatibility.h"
 
-#define AUTOSTART_PATH "/mnt/sda/ocarina-autostart"   /* Linux program or script run at boot when present */
-#define RECOVERY_SHELL_PATH "/boot/sh"                  /* busybox, a module of the recovery entry only (docs/boot.md) */
-
-/* Starts a Linux program (Limine modules live in /boot, see below) with the default environment. */
-static void linux_start(const char *path) {
-    static const char *const environment[] = { "XDG_RUNTIME_DIR=/tmp", "HOME=/", "PATH=/usr/bin:/bin", (void*)0 };
-    const char *const arguments[] = { path, (void*)0 };
-    linux_spawn(path, arguments, environment);
-}
+#define INIT_DEFAULT_PATH   "/sbin/init"
+#define RECOVERY_SHELL_PATH "/boot/sh"   /* busybox, a module of the recovery entry only (docs/boot.md) */
 
 /* ── NT and Mach processes: image, stack and one thread ─────────────────── */
 #define FOREIGN_STACK_PAGES        8
@@ -121,43 +127,92 @@ static struct limine_file *get_module(uint64_t idx) {
     return limine_module_request.response->modules[idx];
 }
 
+/* Where each Limine module goes, chosen by its command-line prefix (see docs/filesystems.md). */
+typedef struct {
+    vnode_t *boot;       /* "<name>" -> /boot/<name> */
+    vnode_t *library;    /* "lib:<name>" and "ld:<name>" -> /lib/x86_64-linux-gnu/<name> */
+    vnode_t *loader;     /* "ld:<name>" also -> /lib64/<name> */
+    vnode_t *firmware;   /* "firmware:<name>" -> /lib/firmware/<name> */
+} module_directories_t;
 
-/* Test programs first, then the desktop; init= replaces all of them, recovery starts a shell on the screen (docs/boot.md). */
-static void userspace_launch(void) {
-    if (boot_parameters.recovery) {
-        const char *shell = boot_parameters.init_path ? boot_parameters.init_path : RECOVERY_SHELL_PATH;
-        console_attach_screen_and_keyboard();
-        serial_puts("[BOOT] recovery shell: "); serial_puts(shell); serial_puts("\n");
-        linux_start(shell);
+/* The module name after prefix, or NULL when the command line does not start with it. */
+static const char *module_name_after_prefix(const char *command_line, const char *prefix) {
+    while (*prefix) if (*command_line++ != *prefix++) return NULL;
+    return command_line;
+}
+
+/* Module command line "/a/b/c": a read-only ramfs file at that absolute path, directories created on the way. */
+static void module_install_at_path(const char *path, const struct limine_file *module) {
+    vnode_t *directory = ramfs_root();
+    char component[VFS_NAME_MAX + 1];
+    while (directory && *path) {
+        while (*path == '/') path++;
+        size_t length = 0;
+        while (path[length] && path[length] != '/' && length < VFS_NAME_MAX) { component[length] = path[length]; length++; }
+        component[length] = '\0';
+        path += length;
+        if (!*path) { ramfs_create_bigfile(directory, component, module->address, (uint64_t)module->size); return; }
+        vnode_t *child = ramfs_child(directory, component);
+        directory = child ? child : ramfs_mkdir(directory, component);
+    }
+}
+
+static void boot_module_install(const module_directories_t *directories, const struct limine_file *module) {
+    const char *command_line = module->cmdline;
+    const char *name;
+    if (command_line[0] == '/') {
+        module_install_at_path(command_line, module);
         return;
     }
-    if (boot_parameters.init_path) {
-        serial_puts("[BOOT] init: "); serial_puts(boot_parameters.init_path); serial_puts("\n");
-        linux_start(boot_parameters.init_path);
+    if ((name = module_name_after_prefix(command_line, "firmware:"))) {
+        if (directories->firmware) ramfs_create_bigfile(directories->firmware, name, module->address, module->size);
+        serial_puts("[VFS] firmware: /lib/firmware/"); serial_puts(name); serial_puts("\n");
         return;
     }
+    const char *loader_name = module_name_after_prefix(command_line, "ld:");
+    name = loader_name ? loader_name : module_name_after_prefix(command_line, "lib:");
+    if (!name) {
+        if (directories->boot) ramfs_create_bigfile(directories->boot, command_line, module->address, module->size);
+        return;
+    }
+    if (directories->library) ramfs_create_bigfile(directories->library, name, module->address, module->size);
+    if (loader_name && directories->loader) ramfs_create_bigfile(directories->loader, name, module->address, module->size);
+    serial_puts("[VFS] lib: /lib/x86_64-linux-gnu/"); serial_puts(name); serial_puts("\n");
+}
+
+static void boot_modules_install(const module_directories_t *directories) {
+    if (!limine_module_request.response) return;
+    for (uint64_t index = 0; index < limine_module_request.response->module_count; index++) {
+        const struct limine_file *module = limine_module_request.response->modules[index];
+        if (module && module->cmdline) boot_module_install(directories, module);
+    }
+}
+
+/* The NT and Mach demo modules: execve has no PE or Mach-O loader, so the kernel starts them (docs/init.md). */
+static void foreign_modules_start(void) {
     struct limine_file *module;
-    linux_start("/boot/hello");
-    /* A disk can carry a boot script (used by make test, see docs/filesystems.md). */
-    vnode_t *autostart;
-    if (vfs_lookup(AUTOSTART_PATH, &autostart) == 0) {
-        vnode_release(autostart);
-        linux_start(AUTOSTART_PATH);
-    }
     /* wintest.exe twice: the boot test checks that handles never cross processes. */
     if ((module = get_module(1))) {
         foreign_process_start(&windows_personality, module);
         foreign_process_start(&windows_personality, module);
     }
     if ((module = get_module(2))) foreign_process_start(&macos_personality, module);
-    /* DRM/KMS + virgl and ALSA smoke tests (see docs/drivers/graphics.md, docs/drivers/audio.md) */
-    linux_start("/boot/drm_test");
-    linux_start("/boot/alsa_test");
-    serial_puts("[OcarinaOs] Starting compositor.\n");
-    linux_start("/boot/compositor");
-    linux_start("/boot/setup");
 }
 
+/* PID 1 starts every Linux program (docs/init.md); init= replaces it, recovery makes a shell on the screen PID 1 (docs/boot.md). */
+static void userspace_launch(void) {
+    const char *program = boot_parameters.init_path;
+    if (boot_parameters.recovery) {
+        if (!program) program = RECOVERY_SHELL_PATH;
+        console_attach_screen_and_keyboard();
+    } else if (!program) {
+        program = INIT_DEFAULT_PATH;
+        foreign_modules_start();
+    }
+    serial_puts("[OcarinaOs] Starting "); serial_puts(program); serial_puts("\n");
+    int result = linux_start_init(program);
+    if (result < 0) kernel_panic("cannot start init: error %d", -result);
+}
 
 /* ── Kernel entry point ─────────────────────────────────────────────────── */
 void __attribute__((no_stack_protector)) kmain(void) {
@@ -170,9 +225,11 @@ void __attribute__((no_stack_protector)) kmain(void) {
     if (!limine_hhdm_request.response) kernel_panic("no higher-half direct map from the bootloader");
     if (!LIMINE_BASE_REVISION_SUPPORTED) kernel_panic("the bootloader does not support Limine base revision 3");
 
+    pstore_reserve_memory();
     pmm_init(limine_memmap_request.response, limine_hhdm_request.response->offset);
     vmm_init(limine_hhdm_request.response->offset);
     kernel_stack_initialize();
+    if (linux_compatibility_initialize) linux_compatibility_vmemmap_reserve();
     cpu_initialize_current(0);
     idt_initialize();
     exception_table_initialize();
@@ -204,8 +261,22 @@ void __attribute__((no_stack_protector)) kmain(void) {
     boot_splash_init();
     boot_splash_step(5, "Initializing display...");
 
+    /* ── VFS and /sys first: every device enumerated from here on appears in the driver model ── */
+    ramfs_init();
+    vfs_init();
+    vfs_mount("/", ramfs_root());
+    vnode_t *sys_dir  = ramfs_mkdir(ramfs_root(), "sys");  sysfs_initialize(sys_dir);
+    pstore_initialize(sys_dir);
+    device_power_initialize();
+    device_uevent_initialize();
+    cpu_devices_initialize();
+
     pci_initialize();
+    virtio_bus_initialize();
     acpi_interpreter_initialize();   /* before any driver: INTx routing needs the _PRT tables */
+    acpi_bus_initialize();
+    cpu_idle_initialize();           /* C-states come from _CST */
+    cpu_idle_sysfs_initialize();
     if (boot_parameters.mode_setting_disabled) serial_puts("[GPU] nomodeset: no GPU driver, the firmware framebuffer stays\n");
     else virtio_gpu_init();   /* no-op if no virtio-gpu device */
     boot_splash_step(10, "Detecting graphics adapter...");
@@ -226,17 +297,14 @@ void __attribute__((no_stack_protector)) kmain(void) {
     nt_syscall_init();
     boot_splash_step(40, "Windows PE personality...");
 
-    /* ── VFS ────────────────────────────────────────────────────────── */
-    ramfs_init();
-    vfs_init();
-    vfs_mount("/", ramfs_root());
     boot_splash_step(46, "Mounting virtual filesystem...");
 
-    vnode_t *sys_dir  = ramfs_mkdir(ramfs_root(), "sys");  sysfs_initialize(sys_dir);   /* before devfs: DRM adds its devices */
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
+    acpi_events_initialize();   /* the buttons are evdev nodes */
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);
-    vnode_t *run_dir  = ramfs_mkdir(ramfs_root(), "run");
-    if (run_dir) ramfs_mkdir(run_dir, "ocarina");
+    linux_process_files_initialize(proc_dir);
+    cgroup_initialize();   /* after /sys and /proc: mounts /sys/fs/cgroup, adds /proc/self/cgroup */
+    ramfs_mkdir(ramfs_root(), "run");   /* init creates /run/ocarina */
     boot_splash_step(52, "Device and proc filesystems...");
 
     /* ── Standard filesystem layout ─────────────────────────────── */
@@ -266,27 +334,11 @@ void __attribute__((no_stack_protector)) kmain(void) {
     }
     boot_splash_step(58, "File system layout...");
 
-    /* Modules: cmdline "<name>" → /boot/<name>, "lib:<name>" → /lib/x86_64-linux-gnu/
-     *                       cmdline "ld:<name>"  → same + /lib64/ (for ld.so) */
-    if (limine_module_request.response) {
-        uint64_t nmod = limine_module_request.response->module_count;
-        for (uint64_t i = 0; i < nmod; i++) {
-            struct limine_file *lm = limine_module_request.response->modules[i];
-            if (!lm || !lm->cmdline) continue;
-            const char *cmd = lm->cmdline;
-            int is_lib = (cmd[0]=='l' && cmd[1]=='i' && cmd[2]=='b' && cmd[3]==':');
-            int is_ld  = (cmd[0]=='l' && cmd[1]=='d'  && cmd[2]==':');
-            if (!is_lib && !is_ld) {
-                if (boot_dir) ramfs_create_bigfile(boot_dir, cmd, lm->address, (uint64_t)lm->size);
-                continue;
-            }
-            const char *fname = is_lib ? cmd + 4 : cmd + 3;
-            if (lib_gnu)   ramfs_create_bigfile(lib_gnu,   fname, lm->address, (uint64_t)lm->size);
-            if (is_ld && lib64_dir)
-                           ramfs_create_bigfile(lib64_dir, fname, lm->address, (uint64_t)lm->size);
-            serial_puts("[VFS] lib: /lib/x86_64-linux-gnu/"); serial_puts(fname); serial_puts("\n");
-        }
-    }
+    module_directories_t module_directories = {
+        .boot = boot_dir, .library = lib_gnu, .loader = lib64_dir,
+        .firmware = lib_dir ? ramfs_mkdir(lib_dir, "firmware") : NULL,
+    };
+    boot_modules_install(&module_directories);
     boot_splash_step(66, "Loading shared libraries...");
 
     /* Storage and audio drivers sleep on their completion interrupts (see docs/drivers/storage.md). */
@@ -296,6 +348,9 @@ void __attribute__((no_stack_protector)) kmain(void) {
     virtio_block_initialize();
     sound_initialize();
     disk_mount_all();
+    cpu_frequency_initialize();   /* after /sys exists and the CPUs are up */
+    cpu_frequency_self_test();
+    thermal_initialize();         /* after cpufreq: passive cooling clamps it; after the mounts: _CRT flushes them */
     boot_splash_step(80, "Storage and audio...");
 
     /* ── Networking ─────────────────────────────────────────────────── */
@@ -311,6 +366,8 @@ void __attribute__((no_stack_protector)) kmain(void) {
     else if (linux_compatibility_initialize) linux_compatibility_initialize();
     else serial_puts("[linux] driver compatibility layer: no Linux drivers built in\n");
 
+    dma_self_test();
+    vmm_mmio_self_test();
     vmm_check_kernel_mappings();
     serial_puts("[OcarinaOs] All subsystems ready.\n");
     stack_self_test_start();
@@ -318,6 +375,10 @@ void __attribute__((no_stack_protector)) kmain(void) {
 
     userspace_launch();
     kernel_services_start();
+    reclaim_initialize();
+    linux_memory_reclaim_initialize();
+    linux_out_of_memory_initialize();
+    zram_initialize();
     usb_initialize();
 
     sched_idle();

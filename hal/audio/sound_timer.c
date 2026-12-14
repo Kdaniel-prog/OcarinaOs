@@ -321,6 +321,6 @@ static vnode_ops_t timer_operations = {
     .open = timer_open, .close = timer_close, .read = timer_read, .poll = timer_poll, .ioctl = timer_ioctl,
 };
 
-int sound_timer_create(void *directory) {
-    return ramfs_create_node(directory, "timer", VFS_TYPE_CHR, &timer_operations, NULL) ? 0 : -1;
+int sound_timer_create(void *directory, device_t *device) {
+    return sound_node_create(&(sound_node_t){ directory, "timer", &timer_operations, NULL, device, NULL, SOUND_MINOR_TIMER });
 }

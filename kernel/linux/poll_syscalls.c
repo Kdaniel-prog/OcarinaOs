@@ -1,6 +1,6 @@
 #include "task.h"
 #include "../../kernel/mm/heap.h"
-#include "../../kernel/sched/balanced_tree.h"
+#include "../../kernel/lib/balanced_tree.h"
 #include <stddef.h>
 
 extern volatile uint64_t tick_count;
@@ -15,9 +15,7 @@ extern volatile uint64_t tick_count;
 #define EPOLL_MAX_NESTS             4
 #define EPOLL_EXCLUSIVE_ALLOWED     (POLLIN | POLLOUT | POLLERR | POLLHUP | EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE)
 #define EPOLL_CLOEXEC               O_CLOEXEC
-#define POLL_DESCRIPTORS_MAXIMUM    (FD_MAX * 4)   /* stands in for RLIMIT_NOFILE */
 #define POLL_STACK_DESCRIPTORS      16             /* typical poll sets stay on the stack, larger ones use the heap */
-#define SELECT_SET_WORDS            (FD_MAX / BITS_PER_WORD)
 
 static uint64_t deadline_from_milliseconds(int64_t milliseconds) {
     if (milliseconds < 0) return 0;
@@ -39,7 +37,7 @@ static int deadline_from_user_timespec(uint64_t timeout_address, uint64_t *deadl
 }
 
 /* Applies a temporary signal mask for ppoll/pselect/epoll_pwait; the original is restored after the handler. */
-static int apply_temporary_mask(uint64_t mask_address, uint64_t mask_size) {
+int signal_mask_apply_temporary(uint64_t mask_address, uint64_t mask_size) {
     if (!mask_address) return 0;
     if (mask_size != sizeof(uint64_t)) return -EINVAL;
     uint64_t mask;
@@ -52,7 +50,7 @@ static int apply_temporary_mask(uint64_t mask_address, uint64_t mask_size) {
 }
 
 /* Keeps the temporary mask only when a signal is about to be delivered. */
-static void finish_temporary_mask(int64_t result) {
+void signal_mask_finish_temporary(int64_t result) {
     linux_thread_t *self = linux_current_thread();
     if (!self->restore_saved_mask || result == -EINTR) return;
     self->blocked_signals    = self->saved_blocked_signals;
@@ -91,7 +89,7 @@ static int64_t do_poll(struct pollfd *descriptors, uint64_t count, uint64_t dead
 
 /* Like Linux do_sys_poll: one copy in, and every revents is written back, even after -EINTR. */
 static int64_t poll_with_deadline(uint64_t descriptors_address, uint64_t count, uint64_t deadline) {
-    if (count > POLL_DESCRIPTORS_MAXIMUM) return -EINVAL;
+    if (count > fd_open_limit()) return -EINVAL;
     struct pollfd stack_descriptors[POLL_STACK_DESCRIPTORS];
     struct pollfd *descriptors = stack_descriptors;
     if (count > POLL_STACK_DESCRIPTORS) {
@@ -119,10 +117,10 @@ static int64_t sys_ppoll(uint64_t descriptors, uint64_t count, uint64_t timeout_
     uint64_t deadline;
     int result = deadline_from_user_timespec(timeout_address, &deadline);
     if (result < 0) return result;
-    result = apply_temporary_mask(mask, mask_size);
+    result = signal_mask_apply_temporary(mask, mask_size);
     if (result < 0) return result;
     int64_t ready = poll_with_deadline(descriptors, count, deadline);
-    finish_temporary_mask(ready);
+    signal_mask_finish_temporary(ready);
     return ready;
 }
 
@@ -131,19 +129,10 @@ static int64_t sys_ppoll(uint64_t descriptors, uint64_t count, uint64_t timeout_
 static int bit_test(const uint64_t *set, int index) { return set && (set[index / BITS_PER_WORD] >> (index % BITS_PER_WORD)) & 1; }
 static void bit_set(uint64_t *set, int index)       { set[index / BITS_PER_WORD] |= 1ULL << (index % BITS_PER_WORD); }
 
-/* Linux core_sys_select: count is clamped to the descriptor table size, each set is copied in and out once. */
-static int64_t do_select(int count, const uint64_t set_addresses[3], uint64_t deadline) {
-    if (count < 0) return -EINVAL;
-    if (count > FD_MAX) count = FD_MAX;
-    uint64_t set_bytes = (uint64_t)((count + BITS_PER_WORD - 1) / BITS_PER_WORD) * sizeof(uint64_t);
-    uint64_t set_storage[3][SELECT_SET_WORDS];
-    uint64_t *sets[3];
+/* The poll part of select: the bits of sets become pollfd entries and the ready ones are written back. */
+static int64_t select_sets(int count, uint64_t *sets[3], const uint64_t set_addresses[3], uint64_t deadline) {
     static const int events[3] = { SELECT_READ_EVENTS, SELECT_WRITE_EVENTS, SELECT_EXCEPT_EVENTS };
-    for (int kind = 0; kind < 3; kind++) {
-        sets[kind] = set_addresses[kind] ? set_storage[kind] : NULL;
-        if (sets[kind] && copy_from_user(sets[kind], set_addresses[kind], set_bytes) < 0) return -EFAULT;
-    }
-
+    uint64_t set_bytes = (uint64_t)((count + BITS_PER_WORD - 1) / BITS_PER_WORD) * sizeof(uint64_t);
     struct pollfd *descriptors = kmalloc((uint64_t)(count ? count : 1) * sizeof(struct pollfd));
     if (!descriptors) return -ENOMEM;
     uint64_t used = 0;
@@ -173,6 +162,24 @@ static int64_t do_select(int count, const uint64_t set_addresses[3], uint64_t de
     return result;
 }
 
+/* Linux core_sys_select: count is clamped to the descriptor table size, each set is copied in and out once. */
+static int64_t do_select(int count, const uint64_t set_addresses[3], uint64_t deadline) {
+    if (count < 0) return -EINVAL;
+    fd_table_t *table = linux_current_process()->files;
+    if ((uint32_t)count > table->capacity) count = (int)table->capacity;
+    uint64_t set_bytes = (uint64_t)((count + BITS_PER_WORD - 1) / BITS_PER_WORD) * sizeof(uint64_t);
+    uint64_t *set_storage = kmalloc(3 * set_bytes + sizeof(uint64_t));
+    if (!set_storage) return -ENOMEM;
+    uint64_t *sets[3];
+    for (int kind = 0; kind < 3; kind++) {
+        sets[kind] = set_addresses[kind] ? set_storage + kind * (set_bytes / sizeof(uint64_t)) : NULL;
+        if (sets[kind] && copy_from_user(sets[kind], set_addresses[kind], set_bytes) < 0) { kfree(set_storage); return -EFAULT; }
+    }
+    int64_t result = select_sets(count, sets, set_addresses, deadline);
+    kfree(set_storage);
+    return result;
+}
+
 static int64_t sys_select(int64_t count, uint64_t read_set, uint64_t write_set, uint64_t except_set,
                           uint64_t timeout_address) {
     uint64_t deadline = 0;
@@ -194,11 +201,11 @@ static int64_t sys_pselect6(int64_t count, uint64_t read_set, uint64_t write_set
     uint64_t deadline;
     int result = deadline_from_user_timespec(timeout_address, &deadline);
     if (result < 0) return result;
-    result = apply_temporary_mask(mask_pair[0], mask_pair[1]);
+    result = signal_mask_apply_temporary(mask_pair[0], mask_pair[1]);
     if (result < 0) return result;
     const uint64_t set_addresses[3] = { read_set, write_set, except_set };
     int64_t ready = do_select((int)count, set_addresses, deadline);
-    finish_temporary_mask(ready);
+    signal_mask_finish_temporary(ready);
     return ready;
 }
 
@@ -499,10 +506,10 @@ static int64_t sys_epoll_wait(int64_t epoll_fd, uint64_t events, int64_t maximum
 
 static int64_t sys_epoll_pwait(int64_t epoll_fd, uint64_t events, int64_t maximum, int64_t timeout,
                                uint64_t mask, uint64_t mask_size) {
-    int result = apply_temporary_mask(mask, mask_size);
+    int result = signal_mask_apply_temporary(mask, mask_size);
     if (result < 0) return result;
     int64_t ready = epoll_wait_until(epoll_fd, events, maximum, epoll_deadline(timeout));
-    finish_temporary_mask(ready);
+    signal_mask_finish_temporary(ready);
     return ready;
 }
 
@@ -511,10 +518,10 @@ static int64_t sys_epoll_pwait2(int64_t epoll_fd, uint64_t events, int64_t maxim
     uint64_t deadline;
     int result = deadline_from_user_timespec(timeout_address, &deadline);
     if (result < 0) return result;
-    result = apply_temporary_mask(mask, mask_size);
+    result = signal_mask_apply_temporary(mask, mask_size);
     if (result < 0) return result;
     int64_t ready = epoll_wait_until(epoll_fd, events, maximum, deadline);
-    finish_temporary_mask(ready);
+    signal_mask_finish_temporary(ready);
     return ready;
 }
 

@@ -37,7 +37,7 @@ void __attribute__((noreturn)) __stack_chk_fail(void) {
         kernel_stack_overflow_expected = 1;
         overflow_stack(&start, 0);
     }
-    kernel_panic("stack protector: kernel stack corrupted");
+    kernel_panic("stack-protector: Kernel stack is corrupted");
 }
 
 /* Writes past a protected array, so its return runs __stack_chk_fail. */

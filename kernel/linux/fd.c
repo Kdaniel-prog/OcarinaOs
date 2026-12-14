@@ -170,6 +170,8 @@ int open_file_path(const open_file_t *file, char *buffer, uint64_t size) {
 
 /* ── Descriptor tables ───────────────────────────────────────────────── */
 
+#define BITS_PER_WORD 64
+
 /* Every close of a descriptor drops the process's POSIX locks on that inode (Linux semantics). */
 static void descriptor_release(fd_table_t *table, open_file_t *file) {
     file_lock_release_process_locks(file, table);
@@ -181,68 +183,179 @@ fd_table_t *fd_table_current(void) {
     return process ? process->files : NULL;
 }
 
-static fd_table_t *fd_table_allocate(void) {
+uint64_t fd_open_limit(void) {
+    linux_process_t *process = linux_current_process();
+    return process ? process->resource_limits[RLIMIT_NOFILE].rlim_cur : FD_TABLE_OPEN_MAXIMUM;
+}
+
+static uint32_t words_for(uint32_t bits) { return (bits + BITS_PER_WORD - 1) / BITS_PER_WORD; }
+
+/* Slots and the three bitmaps share one zeroed block, so growing is one allocation and one free. */
+static int storage_allocate(fd_table_t *table, uint32_t capacity) {
+    uint32_t words = words_for(capacity), full_words = words_for(words);
+    uint64_t bytes = (uint64_t)capacity * sizeof(open_file_t *) + (2ULL * words + full_words) * sizeof(uint64_t);
+    uint8_t *block = kmalloc(bytes);
+    if (!block) return -ENOMEM;
+    memory_set(block, 0, bytes);
+    table->capacity           = capacity;
+    table->files              = (open_file_t **)block;
+    table->open_bits          = (uint64_t *)(block + (uint64_t)capacity * sizeof(open_file_t *));
+    table->close_on_exec_bits = table->open_bits + words;
+    table->full_words         = table->close_on_exec_bits + words;
+    return 0;
+}
+
+static void slot_mark(fd_table_t *table, int fd, int in_use) {
+    uint32_t word = (uint32_t)fd / BITS_PER_WORD;
+    uint64_t bit = 1ULL << (fd % BITS_PER_WORD);
+    if (in_use) table->open_bits[word] |= bit; else table->open_bits[word] &= ~bit;
+    uint64_t full_bit = 1ULL << (word % BITS_PER_WORD);
+    if (table->open_bits[word] == ~0ULL) table->full_words[word / BITS_PER_WORD] |= full_bit;
+    else table->full_words[word / BITS_PER_WORD] &= ~full_bit;
+}
+
+static void slot_fill(fd_table_t *table, int fd, open_file_t *file, int close_on_exec) {
+    table->files[fd] = file;
+    slot_mark(table, fd, 1);
+    fd_close_on_exec_set(table, fd, close_on_exec);
+}
+
+static void slot_clear(fd_table_t *table, int fd) {
+    table->files[fd] = NULL;
+    slot_mark(table, fd, 0);
+    fd_close_on_exec_set(table, fd, 0);
+}
+
+/* Moves every open descriptor into a new block of capacity slots (all of them must fit). */
+static int table_resize(fd_table_t *table, uint32_t capacity) {
+    fd_table_t resized;
+    if (storage_allocate(&resized, capacity) < 0) return -ENOMEM;
+    for (int fd = fd_next_open(table, 0); fd >= 0; fd = fd_next_open(table, fd + 1))
+        slot_fill(&resized, fd, table->files[fd], fd_close_on_exec_get(table, fd));
+    kfree(table->files);
+    table->capacity           = resized.capacity;
+    table->files              = resized.files;
+    table->open_bits          = resized.open_bits;
+    table->close_on_exec_bits = resized.close_on_exec_bits;
+    table->full_words         = resized.full_words;
+    return 0;
+}
+
+static uint32_t capacity_for(uint64_t descriptors) {
+    uint32_t capacity = FD_TABLE_INITIAL_CAPACITY;
+    while (capacity < descriptors) capacity *= 2;
+    return capacity;
+}
+
+/* Linux expand_files: doubles until fd fits; callers have checked fd against RLIMIT_NOFILE (<= nr_open). */
+static int table_expand(fd_table_t *table, int fd) {
+    if ((uint32_t)fd < table->capacity) return 0;
+    uint32_t capacity = capacity_for((uint64_t)fd + 1);
+    return table_resize(table, capacity < table->capacity * 2 ? table->capacity * 2 : capacity);
+}
+
+int fd_next_open(const fd_table_t *table, int fd) {
+    if (fd < 0) fd = 0;
+    for (uint32_t word = (uint32_t)fd / BITS_PER_WORD; word < words_for(table->capacity); word++) {
+        uint64_t bits = table->open_bits[word];
+        if (word == (uint32_t)fd / BITS_PER_WORD) bits &= ~0ULL << (fd % BITS_PER_WORD);
+        if (bits) return (int)(word * BITS_PER_WORD + (uint32_t)__builtin_ctzll(bits));
+    }
+    return -1;
+}
+
+/* Lowest free descriptor >= minimum (Linux find_next_fd): full_words skips 64 full bitmap words per test. */
+static uint64_t next_free(const fd_table_t *table, uint64_t minimum) {
+    uint32_t words = words_for(table->capacity), word = (uint32_t)(minimum / BITS_PER_WORD);
+    if (word >= words) return minimum;
+    uint64_t free_bits = ~table->open_bits[word] & (~0ULL << (minimum % BITS_PER_WORD));
+    if (free_bits) return (uint64_t)word * BITS_PER_WORD + (uint32_t)__builtin_ctzll(free_bits);
+    for (word++; word < words; ) {
+        uint64_t not_full = ~table->full_words[word / BITS_PER_WORD] & (~0ULL << (word % BITS_PER_WORD));
+        if (!not_full) { word = (word / BITS_PER_WORD + 1) * BITS_PER_WORD; continue; }
+        word = word / BITS_PER_WORD * BITS_PER_WORD + (uint32_t)__builtin_ctzll(not_full);
+        if (word >= words) break;
+        return (uint64_t)word * BITS_PER_WORD + (uint32_t)__builtin_ctzll(~table->open_bits[word]);
+    }
+    return table->capacity;
+}
+
+int fd_close_on_exec_get(const fd_table_t *table, int fd) {
+    return (table->close_on_exec_bits[fd / BITS_PER_WORD] >> (fd % BITS_PER_WORD)) & 1;
+}
+
+void fd_close_on_exec_set(fd_table_t *table, int fd, int close_on_exec) {
+    uint64_t bit = 1ULL << (fd % BITS_PER_WORD);
+    if (close_on_exec) table->close_on_exec_bits[fd / BITS_PER_WORD] |= bit;
+    else table->close_on_exec_bits[fd / BITS_PER_WORD] &= ~bit;
+}
+
+static fd_table_t *fd_table_allocate(uint32_t capacity) {
     fd_table_t *table = kmalloc(sizeof(fd_table_t));
     if (!table) return NULL;
-    memory_set(table, 0, sizeof(fd_table_t));
     table->reference_count = 1;
+    if (storage_allocate(table, capacity) < 0) { kfree(table); return NULL; }
     return table;
 }
 
 fd_table_t *fd_table_create(void) {
-    fd_table_t *table = fd_table_allocate();
+    fd_table_t *table = fd_table_allocate(FD_TABLE_INITIAL_CAPACITY);
     if (!table) return NULL;
     open_file_t *console = open_file_create(&console_operations, O_RDWR, VFS_TYPE_CHR);
-    if (!console) { kfree(table); return NULL; }
-    for (int fd = 0; fd < 3; fd++) { table->files[fd] = console; open_file_retain(console); }
+    if (!console) { fd_table_release(table); return NULL; }
+    for (int fd = 0; fd < 3; fd++) { slot_fill(table, fd, console, 0); open_file_retain(console); }
     open_file_release(console);
     return table;
 }
 
+/* The copy is sized for the highest open descriptor, so a table that once grew large shrinks on fork. */
 fd_table_t *fd_table_copy(fd_table_t *source) {
-    fd_table_t *table = fd_table_allocate();
+    int highest = -1;
+    for (int fd = fd_next_open(source, 0); fd >= 0; fd = fd_next_open(source, fd + 1)) highest = fd;
+    fd_table_t *table = fd_table_allocate(capacity_for((uint64_t)highest + 1));
     if (!table) return NULL;
-    for (int fd = 0; fd < FD_MAX; fd++) {
-        table->files[fd] = source->files[fd];
-        table->close_on_exec[fd] = source->close_on_exec[fd];
-        if (table->files[fd]) open_file_retain(table->files[fd]);
+    for (int fd = fd_next_open(source, 0); fd >= 0; fd = fd_next_open(source, fd + 1)) {
+        slot_fill(table, fd, source->files[fd], fd_close_on_exec_get(source, fd));
+        open_file_retain(source->files[fd]);
     }
     return table;
 }
 
 void fd_table_release(fd_table_t *table) {
     if (--table->reference_count > 0) return;
-    for (int fd = 0; fd < FD_MAX; fd++) if (table->files[fd]) descriptor_release(table, table->files[fd]);
+    for (int fd = fd_next_open(table, 0); fd >= 0; fd = fd_next_open(table, fd + 1))
+        descriptor_release(table, table->files[fd]);
+    kfree(table->files);
     kfree(table);
 }
 
 void fd_table_close_on_exec(fd_table_t *table) {
-    for (int fd = 0; fd < FD_MAX; fd++) if (table->close_on_exec[fd]) fd_close(table, fd);
+    for (int fd = fd_next_open(table, 0); fd >= 0; fd = fd_next_open(table, fd + 1))
+        if (fd_close_on_exec_get(table, fd)) fd_close(table, fd);
 }
 
 int fd_install(fd_table_t *table, open_file_t *file, int minimum_fd, int close_on_exec) {
-    for (int fd = minimum_fd < 0 ? 0 : minimum_fd; fd < FD_MAX; fd++) {
-        if (table->files[fd]) continue;
-        table->files[fd] = file;
-        table->close_on_exec[fd] = (uint8_t)(close_on_exec != 0);
-        return fd;
+    uint64_t fd = next_free(table, minimum_fd < 0 ? 0 : (uint64_t)minimum_fd);
+    if (fd >= fd_open_limit() || table_expand(table, (int)fd) < 0) {
+        open_file_release(file);
+        return fd >= fd_open_limit() ? -EMFILE : -ENOMEM;
     }
-    open_file_release(file);
-    return -EMFILE;
+    slot_fill(table, (int)fd, file, close_on_exec != 0);
+    return (int)fd;
 }
 
 int fd_install_at(fd_table_t *table, int fd, open_file_t *file, int close_on_exec) {
-    if (fd < 0 || fd >= FD_MAX) return -EBADF;
+    if (fd < 0 || (uint64_t)fd >= fd_open_limit()) return -EBADF;
+    if (table_expand(table, fd) < 0) return -ENOMEM;
     open_file_retain(file);
     open_file_t *previous = table->files[fd];
-    table->files[fd] = file;
-    table->close_on_exec[fd] = (uint8_t)(close_on_exec != 0);
+    slot_fill(table, fd, file, close_on_exec != 0);
     if (previous) descriptor_release(table, previous);
     return fd;
 }
 
 open_file_t *fd_get(fd_table_t *table, int fd) {
-    if (!table || fd < 0 || fd >= FD_MAX) return NULL;
+    if (!table || fd < 0 || (uint32_t)fd >= table->capacity) return NULL;
     return table->files[fd];
 }
 
@@ -255,10 +368,13 @@ open_file_t *fd_get_reference(fd_table_t *table, int fd) {
 int fd_close(fd_table_t *table, int fd) {
     open_file_t *file = fd_get(table, fd);
     if (!file) return -EBADF;
-    table->files[fd] = NULL;
-    table->close_on_exec[fd] = 0;
+    slot_clear(table, fd);
     descriptor_release(table, file);
     return 0;
+}
+
+int open_file_seekable(const open_file_t *file) {
+    return file->vnode && file->vnode->type != VFS_TYPE_FIFO && file->vnode->type != VFS_TYPE_SOCK;
 }
 
 int file_nonblocking(const open_file_t *file) {

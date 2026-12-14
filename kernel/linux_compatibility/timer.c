@@ -1,4 +1,5 @@
-/* kernel/linux_compatibility/timer.c — timer_list in an expiry-ordered tree, delays, and the event thread that runs timers, hrtimers, tasklets and RCU callbacks. */
+/* kernel/linux_compatibility/timer.c — timer_list in an expiry-ordered tree, delays, and the event thread that runs timers, hrtimers, tasklets, NAPI polls and RCU callbacks. */
+#include <linux/bottom_half.h>
 #include <linux/timer.h>
 #include <linux/delay.h>
 #include <linux/sched.h>
@@ -125,14 +126,18 @@ static void event_thread_main(void *argument)
     (void)argument;
     for (;;) {
         struct timer_list *timer;
+        local_bh_disable();   // these callbacks run in softirq context under Linux
         while ((timer = timer_take_expired()))
             if (timer->function)
                 timer->function(timer);
         linux_compatibility_hrtimers_run();
         linux_compatibility_tasklets_run();
+        linux_compatibility_napi_run();
         linux_compatibility_rcu_callbacks_run();
+        local_bh_enable();
         linux_compatibility_set_current_state(TASK_INTERRUPTIBLE);
-        if (linux_compatibility_rcu_callbacks_pending() || linux_compatibility_tasklets_pending()) {
+        if (linux_compatibility_rcu_callbacks_pending() || linux_compatibility_tasklets_pending() ||
+            linux_compatibility_napi_pending()) {
             __set_current_state(TASK_RUNNING);
             continue;
         }

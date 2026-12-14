@@ -1,11 +1,14 @@
 #include "procfs.h"
 #include "version.h"
 #include "ramfs.h"
+#include "lib/memory.h"
 #include "serial.h"
 #include "mm/memory_report.h"
 #include "core/panic.h"
 #include "tcp/tcp.h"
 #include "route.h"
+#include "network_procfs.h"
+#include "core/panic.h"
 
 #define GENERATED_FILE_CAPACITY 1024
 
@@ -31,29 +34,6 @@ static int64_t version_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) 
 
 static vnode_ops_t version_ops = { .read = version_read };
 
-/* ── /proc/self/status (minimal stub) ───────────────────────────── */
-
-static const char status_data[] =
-    "Name:\tocarina\n"
-    "State:\tR (running)\n"
-    "Pid:\t1\n"
-    "PPid:\t0\n"
-    "VmSize:\t0 kB\n";
-
-static int64_t status_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) {
-    (void)vn;
-    const uint8_t *src = (const uint8_t *)status_data;
-    uint64_t total = sizeof(status_data) - 1;
-    if (off >= total) return 0;
-    uint64_t avail = total - off;
-    if (len > avail) len = avail;
-    uint8_t *dst = (uint8_t *)buf;
-    for (uint64_t i = 0; i < len; i++) dst[i] = src[off + i];
-    return (int64_t)len;
-}
-
-static vnode_ops_t status_ops = { .read = status_read };
-
 /* ── /proc/meminfo and /proc/memory_tags, generated on every read ───── */
 
 typedef uint64_t (*text_generator_t)(char *buffer, uint64_t capacity);
@@ -63,7 +43,7 @@ static int64_t generated_read(text_generator_t generate, void *buffer, uint64_t 
     uint64_t total = generate(text, sizeof(text));
     if (offset >= total) return 0;
     if (length > total - offset) length = total - offset;
-    for (uint64_t index = 0; index < length; index++) ((char *)buffer)[index] = text[offset + index];
+    memory_copy(buffer, text + offset, length);
     return (int64_t)length;
 }
 
@@ -80,18 +60,6 @@ static int64_t memory_tags_read(vnode_t *vnode, void *buffer, uint64_t offset, u
 static vnode_ops_t meminfo_ops     = { .read = meminfo_read };
 static vnode_ops_t memory_tags_ops = { .read = memory_tags_read };
 
-/* ── /proc/sysrq-trigger: the first byte written is the command, as in Linux ── */
-
-static int64_t sysrq_trigger_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
-    (void)vnode; (void)offset;
-    if (length) sysrq_handle(*(const char *)buffer);
-    return (int64_t)length;
-}
-
-/* Shells open control files with O_TRUNC ("echo c > /proc/sysrq-trigger"); it is ignored, as on Linux. */
-static int control_file_truncate(vnode_t *vnode, uint64_t size) { (void)vnode; (void)size; return 0; }
-
-static vnode_ops_t sysrq_trigger_ops = { .write = sysrq_trigger_write, .truncate = control_file_truncate };
 /* ── /proc/sys/net/ipv4/tcp_ocarina_debug_drop_percent: TCP drops this share of received segments (tests) ── */
 
 static uint64_t drop_percent_text(char *buffer, uint64_t capacity) {
@@ -119,7 +87,22 @@ static int64_t drop_percent_write(vnode_t *vnode, const void *buffer, uint64_t o
     return (int64_t)length;
 }
 
-static vnode_ops_t drop_percent_ops = { .read = drop_percent_read, .write = drop_percent_write, .truncate = control_file_truncate };
+/* Shells open with O_TRUNC; sysctls and sysrq-trigger ignore it, as on Linux. */
+static int truncate_ignored(vnode_t *vnode, uint64_t size) { (void)vnode; (void)size; return 0; }
+
+static vnode_ops_t drop_percent_ops = { .read = drop_percent_read, .write = drop_percent_write, .truncate = truncate_ignored };
+
+/* ── /proc/sysrq-trigger: the crash key of Linux's magic SysRq, used by the crash-capture test (docs/crash-capture.md) ── */
+
+#define SYSRQ_TRIGGER_PERMISSIONS 0200
+
+static int64_t sysrq_trigger_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
+    (void)vnode; (void)offset;
+    if (length) sysrq_handle(*(const char *)buffer);
+    return (int64_t)length;
+}
+
+static vnode_ops_t sysrq_trigger_ops = { .write = sysrq_trigger_write, .truncate = truncate_ignored };
 
 /* ── /proc/net/route: the main IPv4 routing table in Linux's fixed 128-byte lines (busybox route, netstat -r) ── */
 
@@ -189,22 +172,43 @@ static vnode_ops_t route_ops = { .read = route_read };
 
 /* ── Public init ─────────────────────────────────────────────────── */
 
+static vnode_t *proc_root;
+
+vnode_t *procfs_create_file(const char *directory, const char *name, vnode_ops_t *ops, void *private_data) {
+    vnode_t *parent = proc_root;
+    char component[VFS_NAME_MAX + 1];
+    while (parent && *directory) {
+        uint32_t length = 0;
+        while (directory[length] && directory[length] != '/' && length < VFS_NAME_MAX) {
+            component[length] = directory[length];
+            length++;
+        }
+        component[length] = '\0';
+        directory += length;
+        if (*directory == '/') directory++;
+        vnode_t *child = ramfs_child(parent, component);
+        parent = child ? child : ramfs_mkdir(parent, component);
+    }
+    return parent ? ramfs_create_node(parent, name, VFS_TYPE_REG, ops, private_data) : NULL;
+}
+
 void procfs_init(vnode_t *proc_dir) {
+    proc_root = proc_dir;
     ramfs_create_node(proc_dir, "version", VFS_TYPE_REG, &version_ops, NULL);
     ramfs_create_node(proc_dir, "meminfo", VFS_TYPE_REG, &meminfo_ops, NULL);
     ramfs_create_node(proc_dir, "memory_tags", VFS_TYPE_REG, &memory_tags_ops, NULL);
-    ramfs_create_node(proc_dir, "sysrq-trigger", VFS_TYPE_REG, &sysrq_trigger_ops, NULL);
+    vnode_t *sysrq_trigger = ramfs_create_node(proc_dir, "sysrq-trigger", VFS_TYPE_REG, &sysrq_trigger_ops, NULL);
+    if (sysrq_trigger) sysrq_trigger->permissions = SYSRQ_TRIGGER_PERMISSIONS;
     vnode_t *system_dir = ramfs_mkdir(proc_dir, "sys");
     vnode_t *network_dir = system_dir ? ramfs_mkdir(system_dir, "net") : NULL;
     vnode_t *ipv4_dir = network_dir ? ramfs_mkdir(network_dir, "ipv4") : NULL;
     if (ipv4_dir) ramfs_create_node(ipv4_dir, "tcp_ocarina_debug_drop_percent", VFS_TYPE_REG, &drop_percent_ops, NULL);
     vnode_t *proc_network_dir = ramfs_mkdir(proc_dir, "net");
     if (proc_network_dir) ramfs_create_node(proc_network_dir, "route", VFS_TYPE_REG, &route_ops, NULL);
+    network_procfs_register(proc_network_dir, network_dir);
 
     /* /proc/self sub-directory */
-    vnode_t *self_dir = ramfs_mkdir(proc_dir, "self");
-    if (self_dir)
-        ramfs_create_node(self_dir, "status", VFS_TYPE_REG, &status_ops, NULL);
+    ramfs_mkdir(proc_dir, "self");   /* the Linux personality adds its files (kernel/linux/process_files.c) */
 
     serial_puts("[VFS] procfs: /proc/version /proc/meminfo /proc/memory_tags /proc/sysrq-trigger /proc/self/status registered.\n");
 }

@@ -140,8 +140,10 @@ ACPI `_PRT` ([../testing.md](../testing.md)). Two codecs on one controller (`hda
 at 1) were checked by hand and give two cards that both play.
 
 ## Remaining gap
-- `/proc/asound` (cards, devices, pcm info) and `/sys/class/sound` (COMPAT-1, COMPAT-2). alsa-lib works without them
-  through `/dev/snd`, but udev rules, PipeWire's device discovery and `aplay -l` read them.
+- `/proc/asound` (cards, devices, pcm info, COMPAT-1). alsa-lib works without it through `/dev/snd`, but `aplay -l`
+  and some PipeWire paths read it. `/sys/class/sound` exists: `cardN` below the controller's PCI (or virtio) device
+  with `controlCN`, `pcmCNDMp/c` and the global `timer` as class devices with Linux's static minors (see
+  [driver-model.md](driver-model.md#objects)).
 - Per-open state: one opener per PCM stream and per timer, and control events are never delivered (needed by
   mixers that follow volume changes).
 - `O_NONBLOCK` on PCM (`WRITEI`/`READI` always block), non-interleaved access (`WRITEN`/`READN`), `LINK`/`UNLINK`.

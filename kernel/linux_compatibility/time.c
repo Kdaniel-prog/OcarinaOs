@@ -5,6 +5,7 @@
 #include <linux/timerqueue.h>
 #include <linux/jiffies.h>
 #include <linux/timer.h>
+#include <linux/math64.h>
 #include "kernel_bridge.h"
 #include "internal.h"
 
@@ -27,6 +28,24 @@ ktime_t ktime_get_with_offset(enum tk_offsets offset)
     if (offset == TK_OFFS_BOOT)
         return ktime_get();
     return ktime_get() + linux_compatibility_realtime_offset_nanoseconds();
+}
+
+/* Coarse clocks tick with jiffies. */
+ktime_t ktime_get_coarse_with_offset(enum tk_offsets offset)
+{
+    return ktime_get_with_offset(offset) / TICK_NSEC * TICK_NSEC;
+}
+
+struct timespec64 ns_to_timespec64(const s64 nanoseconds)
+{
+    s32 remainder;
+    struct timespec64 result = { .tv_sec = div_s64_rem(nanoseconds, NSEC_PER_SEC, &remainder) };
+    if (remainder < 0) {
+        remainder += NSEC_PER_SEC;
+        result.tv_sec--;
+    }
+    result.tv_nsec = remainder;
+    return result;
 }
 
 ktime_t ktime_add_safe(const ktime_t first, const ktime_t second)
@@ -129,6 +148,11 @@ unsigned long linux_compatibility_hrtimers_next_tick(void)
         return 0;
     ktime_t remaining = node->expires - ktime_get();
     return jiffies + (remaining > 0 ? DIV_ROUND_UP_ULL((u64)remaining, TICK_NSEC) : 0);
+}
+
+unsigned int jiffies_to_usecs(const unsigned long ticks)
+{
+    return ticks * (USEC_PER_SEC / HZ);
 }
 
 unsigned int jiffies_to_msecs(const unsigned long ticks)

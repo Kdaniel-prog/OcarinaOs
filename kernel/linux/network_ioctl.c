@@ -16,6 +16,7 @@
 #define SIOCGIFMETRIC  0x891D
 #define SIOCGIFMTU     0x8921
 #define SIOCSIFMTU     0x8922
+#define SIOCSIFHWADDR  0x8924
 #define SIOCGIFHWADDR  0x8927
 #define SIOCGIFINDEX   0x8933
 #define SIOCGIFTXQLEN  0x8942
@@ -68,12 +69,15 @@ static int64_t interface_configuration(uint64_t argument) {
 
 /* SIOCSIF*: root only, as Linux requires CAP_NET_ADMIN. */
 static int64_t interface_request_set(network_interface_t *interface, uint64_t request_number, const struct interface_request *request) {
-    if (linux_current_process()->uid != 0) return -EPERM;
+    if (!capable(CAP_NET_ADMIN)) return -EPERM;
     switch (request_number) {
     case SIOCSIFFLAGS:
-        return network_interface_set_up(interface, (request->flags & IFF_UP) != 0) < 0 ? -EINVAL : 0;
+        return network_interface_set_up(interface, (request->flags & IFF_UP) != 0);
     case SIOCSIFMTU:
         return network_interface_set_mtu(interface, (uint32_t)request->integer) < 0 ? -EINVAL : 0;
+    case SIOCSIFHWADDR:   // Linux dev_set_mac_address_user: sa_family must match the device type
+        if (request->hardware_address.family != interface->hardware_type) return -EINVAL;
+        return network_interface_set_mac_address(interface, request->hardware_address.data);
     case SIOCSIFADDR: {
         ip4_t address = request->address.sin_addr;
         if (request->address.sin_family != AF_INET) return -EINVAL;
@@ -125,7 +129,7 @@ int64_t network_interface_ioctl(uint64_t request_number, uint64_t argument) {
     case SIOCGIFMTU: case SIOCGIFHWADDR: case SIOCGIFINDEX: case SIOCGIFTXQLEN:
         setting = 0;
         break;
-    case SIOCSIFFLAGS: case SIOCSIFADDR: case SIOCSIFNETMASK: case SIOCSIFMTU:
+    case SIOCSIFFLAGS: case SIOCSIFADDR: case SIOCSIFNETMASK: case SIOCSIFMTU: case SIOCSIFHWADDR:
         setting = 1;
         break;
     default:

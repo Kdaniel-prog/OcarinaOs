@@ -62,15 +62,16 @@ MADT, no page-table memory, the MMIO window, the page frame table, heap corrupti
 `panic()` and `BUG()`) calls it. The sequence:
 1. Interrupts off. The first CPU to panic claims it with a compare-and-swap. A second CPU that panics at the same
    time stops; a panic inside the panic (a nested fault, for example in the backtrace) prints one line and stops.
-2. An NMI to every other CPU (`local_apic_send_nmi_to_others`): their NMI handler sees the panic and halts them with
-   interrupts off, so nothing keeps drawing or logging.
+2. `smp_stop_other_cpus()` sends an NMI to every other CPU: their NMI handler parks them with interrupts off, so
+   nothing keeps drawing or logging (the same stop `kexec` uses).
 3. `log_panic_flush()` sends what the serial transmit ring holds and every console record not shown yet, polled and
    without the log lock, so the messages before the crash reach the serial port.
 4. The panic console takes over: polled serial output that takes no lock (`serial_panic_write`), and the framebuffer
    text console forced on (`fb_console_takeover`: hooks dropped, screen cleared to dark red `0x2B0000`, white text).
    Laptops have no serial port, so the screen is the main output on real hardware. Every report line also goes into
    the kernel log at level 0 (`log_store_from_nmi`), so a crash dump of the ring holds the report.
-5. The report, then the CPU halts for good:
+5. The report; then `pstore_dump_panic()` saves the kernel log ([crash-capture.md](crash-capture.md)); then the CPU
+   reboots after `panic=N` seconds (`panic=-1` at once) or halts for good:
 
 ```
 [PANIC] Kernel panic - not syncing: Fatal exception #PF Page Fault: kernel NULL pointer dereference, address 0000000000000000
@@ -121,17 +122,15 @@ panic unless it is demand paging inside a user-copy helper or the helper's excep
 ## NMI
 Vector 2 has its own entry (`nmi_entry`): an NMI can arrive between `swapgs` and the stack switch of a kernel entry,
 so it reads `MSR_GS_BASE` to decide whether to `swapgs` (kernel per-CPU blocks are higher-half addresses), never takes
-the kernel lock and returns with `IRETQ`, not through `trap_return`. `nmi_dispatch()` stops the CPU when a panic is in
-progress and otherwise logs `[NMI] unknown NMI` with `log_store_from_nmi`. NMIs never become signals. NMI, `#DF`
+the kernel lock and returns with `IRETQ`, not through `trap_return`. `nmi_dispatch()` parks the CPU when `smp_stop_requested()` (panic or kexec) and otherwise logs `[NMI] unknown NMI` with `log_store_from_nmi`. NMIs never become signals. NMI, `#DF`
 and `#MC` run on their own IST stacks ([security.md](security.md#kernel-stacks-sec-7)); `#DF` and `#MC` always panic.
 
 ## sysrq
 `/proc/sysrq-trigger` takes the first byte written, like Linux. Only `c` is implemented: it writes to address 0 in
-kernel mode, which must end in a panic with a call trace. Step 18 of `make test` uses it.
+kernel mode, which must end in a panic with a call trace. Step 19 of `make test` uses it; step 18 reads the same panic back from pstore.
 
 ## Limits
 - With virtio-gpu (UEFI test boots) the panic text goes to the firmware framebuffer, which is no longer scanned out,
   so only serial shows it there. A polled virtio-gpu flush for the panic path is still missing.
-- `panic=N` reboots after a panic ([boot.md](boot.md)); there is no persistent crash log yet (REL-5, GAP-7: pstore
-  can dump the kernel log ring at the end of `panic_end`).
+- `panic=N` reboots after a panic ([boot.md](boot.md)); `pstore_dump_panic` saves the log ring ([crash-capture.md](crash-capture.md)).
 - The screen console has no scrollback and no cursor addressing; full-screen programs (`vi`) do not work on it.

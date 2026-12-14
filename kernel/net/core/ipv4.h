@@ -32,16 +32,9 @@ typedef struct {
     uint32_t             datagram_length;  /* header + payload */
 } ipv4_receive_information_t;
 
-typedef struct {
-    uint8_t              time_to_live;     /* 0 = IPV4_DEFAULT_TTL */
-    uint8_t              type_of_service;
-    int                  dont_fragment;
-    network_interface_t *interface;        /* send out of this interface (DHCP, SO_BINDTODEVICE), NULL = route */
-} ipv4_send_options_t;
-
 void ipv4_receive(network_interface_t *interface, const uint8_t *datagram, uint32_t length);
 /* Takes a payload packet with NETWORK_PACKET_HEADROOM; source 0 = the route's preferred source. 0 or a negative errno. */
-int  ipv4_send(network_packet_t *packet, const ipv4_flow_t *flow, const ipv4_send_options_t *options);
+int  ipv4_send(network_packet_t *packet, const ipv4_flow_t *flow, const ip_send_options_t *options);
 /* The source address and path MTU (mtu may be NULL) a datagram to destination would use; 0 or a negative errno. */
 int  ipv4_route_source(ip4_t destination, network_interface_t *interface, ip4_t *source, uint32_t *mtu);
 int  ipv4_address_is_local(ip4_t address);

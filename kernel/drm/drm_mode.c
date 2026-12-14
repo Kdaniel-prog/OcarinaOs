@@ -1,6 +1,5 @@
-/* kernel/drm/drm_mode.c — KMS: one CRTC, encoder and connector on virtio-gpu scanout 0, dumb buffers, framebuffers. See docs/drivers/graphics.md */
+/* kernel/drm/drm_mode.c — KMS: one CRTC, encoder and connector on the driver's first scanout, dumb buffers, framebuffers. See docs/drivers/graphics.md */
 #include "drm_private.h"
-#include "display/virtio_gpu.h"
 #include "display/fb.h"
 #include "mm/heap.h"
 #include "mm/user_memory.h"
@@ -12,8 +11,6 @@
 #define DRM_CONNECTOR_COUNT       1
 #define DRM_FIRST_FRAMEBUFFER_ID  16
 #define DRM_MODE_MAX              2
-#define DRM_CONNECTOR_COUNT       1
-#define DRM_SCANOUT_ID            0
 #define DRM_CRTC_MASK             1
 #define DRM_ENCODER_MASK          1
 #define DRM_KEEP_CURRENT_FRAMEBUFFER 0xFFFFFFFFu
@@ -30,15 +27,6 @@
 #define MODE_VERTICAL_SYNC_END     8
 #define MODE_VERTICAL_BLANKING     23
 #define HERTZ_PER_KILOHERTZ        1000
-
-typedef struct {
-    uint32_t id;
-    drm_file_t *owner;            /* NULL for the firmware framebuffer */
-    gem_object_t *object;         /* NULL for the firmware framebuffer */
-    uint32_t resource_id;
-    uint32_t width, height, pitch, pixel_format;
-    int host_owns_contents;       /* virgl resource: flush only, no guest-to-host copy */
-} drm_framebuffer_t;
 
 /* Framebuffer id -> drm_framebuffer_t; the boot framebuffer gets the first id and is never removed. */
 static id_table_t framebuffers = ID_TABLE_INITIALIZER(DRM_FIRST_FRAMEBUFFER_ID);
@@ -91,16 +79,13 @@ static void mode_build(struct drm_mode_modeinfo *mode, uint32_t width, uint32_t 
 
 static drm_framebuffer_t *framebuffer_find(uint32_t id) { return id_table_find(&framebuffers, id); }
 
-static int64_t framebuffer_flush(const drm_framebuffer_t *framebuffer, const virtio_gpu_rectangle_t *rectangle) {
-    uint64_t offset = (uint64_t)rectangle->y * framebuffer->pitch + (uint64_t)rectangle->x * DRM_BYTES_PER_PIXEL;
-    if (!framebuffer->host_owns_contents && !virtio_gpu_transfer_to_host_2d(framebuffer->resource_id, rectangle, offset))
-        return -EIO;
-    return virtio_gpu_resource_flush(framebuffer->resource_id, rectangle) ? 0 : -EIO;
+static int64_t framebuffer_flush(const drm_framebuffer_t *framebuffer, const drm_rectangle_t *rectangle) {
+    return drm_device.driver->framebuffer_flush(framebuffer, rectangle) ? 0 : -EIO;
 }
 
 static int64_t scanout_set(const drm_framebuffer_t *framebuffer, uint32_t x, uint32_t y, const struct drm_mode_modeinfo *mode) {
-    virtio_gpu_rectangle_t visible = { x, y, mode->hdisplay, mode->vdisplay };
-    if (!virtio_gpu_set_scanout(DRM_SCANOUT_ID, framebuffer->resource_id, &visible)) return -EIO;
+    drm_rectangle_t visible = { x, y, mode->hdisplay, mode->vdisplay };
+    if (!drm_device.driver->scanout_set(framebuffer->resource_id, &visible)) return -EIO;
     crtc.enabled = 1;
     crtc.framebuffer_id = framebuffer->id;
     crtc.x = x;
@@ -110,9 +95,9 @@ static int64_t scanout_set(const drm_framebuffer_t *framebuffer, uint32_t x, uin
 }
 
 static int64_t scanout_disable(void) {
-    virtio_gpu_rectangle_t none = { 0, 0, 0, 0 };
+    drm_rectangle_t none = { 0, 0, 0, 0 };
     crtc.enabled = 0;
-    return virtio_gpu_set_scanout(DRM_SCANOUT_ID, 0, &none) ? 0 : -EIO;
+    return drm_device.driver->scanout_set(0, &none) ? 0 : -EIO;
 }
 
 static int viewport_fits(const drm_framebuffer_t *framebuffer, uint32_t x, uint32_t y, const struct drm_mode_modeinfo *mode) {
@@ -141,8 +126,8 @@ void drm_mode_file_release(drm_file_t *file) {
 }
 
 void drm_mode_initialize(void) {
-    virtio_gpu_display_t display;
-    virtio_gpu_display(&display);
+    drm_display_t display;
+    drm_device.driver->display(&display);
     width_millimeters = display.width_millimeters;
     height_millimeters = display.height_millimeters;
     uint32_t firmware_width = (uint32_t)fb_get_width();
@@ -154,7 +139,7 @@ void drm_mode_initialize(void) {
     }
     drm_framebuffer_t *firmware = &firmware_framebuffer;
     if (!id_table_allocate(&framebuffers, firmware, &firmware->id)) return;
-    firmware->resource_id = VIRTIO_GPU_FIRMWARE_RESOURCE_ID;
+    firmware->resource_id = drm_device.driver->firmware_resource_id;
     firmware->width = firmware_width;
     firmware->height = firmware_height;
     firmware->pitch = (uint32_t)fb_get_pitch();
@@ -324,7 +309,7 @@ int64_t drm_mode_page_flip(drm_file_t *file, void *data) {
 static int64_t clips_flush(const drm_framebuffer_t *framebuffer, const struct drm_mode_fb_dirty_cmd *dirty,
                            const struct drm_clip_rect *clips, int copy_pairs) {
     if (!dirty->num_clips) {
-        virtio_gpu_rectangle_t whole = { 0, 0, framebuffer->width, framebuffer->height };
+        drm_rectangle_t whole = { 0, 0, framebuffer->width, framebuffer->height };
         return framebuffer_flush(framebuffer, &whole);
     }
     for (uint32_t index = (uint32_t)copy_pairs; index < dirty->num_clips; index += 1u + (uint32_t)copy_pairs) {
@@ -332,7 +317,7 @@ static int64_t clips_flush(const drm_framebuffer_t *framebuffer, const struct dr
         uint32_t right = clip.x2 < framebuffer->width ? clip.x2 : framebuffer->width;
         uint32_t bottom = clip.y2 < framebuffer->height ? clip.y2 : framebuffer->height;
         if (clip.x1 >= right || clip.y1 >= bottom) continue;
-        virtio_gpu_rectangle_t damage = { clip.x1, clip.y1, right - clip.x1, bottom - clip.y1 };
+        drm_rectangle_t damage = { clip.x1, clip.y1, right - clip.x1, bottom - clip.y1 };
         int64_t result = framebuffer_flush(framebuffer, &damage);
         if (result) return result;
     }
@@ -431,19 +416,18 @@ int64_t drm_mode_rmfb(drm_file_t *file, void *data) {
 
 /* ── Dumb buffers ───────────────────────────────────────────────────────── */
 
+/* Like Linux drm_mode_create_dumb, only the pitch and size limit the dimensions (textures may exceed the scanout limit). */
 int64_t drm_mode_create_dumb(drm_file_t *file, void *data) {
     struct drm_mode_create_dumb *dumb = data;
     if (!dumb->width || !dumb->height || !dumb->bpp || dumb->flags) return -EINVAL;
-    if (dumb->bpp != BITS_PER_PIXEL || dumb->width > DRM_DIMENSION_MAX || dumb->height > DRM_DIMENSION_MAX)
-        return -EINVAL;
+    if (dumb->bpp != BITS_PER_PIXEL || dumb->width > UINT32_MAX / DRM_BYTES_PER_PIXEL) return -EINVAL;
     uint32_t pitch = dumb->width * DRM_BYTES_PER_PIXEL;
     gem_object_t *object;
     int64_t result = gem_object_create(file, (uint64_t)pitch * dumb->height, 1, &object);
     if (result) return result;
     object->pitch = pitch;
     uint64_t size = object->size;
-    object->host_resource_created =
-        virtio_gpu_resource_create_2d(object->resource_id, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, dumb->width, dumb->height);
+    object->host_resource_created = drm_device.driver->dumb_create(object, dumb->width, dumb->height);
     result = gem_object_publish(file, object, &dumb->handle);
     if (result) return result;
     dumb->pitch = pitch;

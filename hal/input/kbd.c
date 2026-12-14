@@ -7,7 +7,6 @@
 #include "cpu/spinlock.h"
 #include "platform/io_apic.h"
 #include "platform/serial.h"
-#include "platform/firmware.h"
 #include "vfs/devfs.h"
 #include "../../kernel/sched/sched.h"
 #include <stdint.h>

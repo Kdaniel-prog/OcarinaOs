@@ -64,8 +64,9 @@ which is true for QEMU and practically every real xHCI controller.
 `usb_device_attach()`: compute the route string and transaction translator (low/full-speed devices behind a
 high-speed hub), Enable Slot and Address Device, read the first 8 bytes of the device descriptor to learn the
 endpoint 0 packet size (Evaluate Context when it differs), read the device descriptor and the full configuration
-descriptor, parse interfaces (alternate setting 0) and endpoints, Set Configuration, then offer each interface to
-the class drivers in `class_drivers[]` by interface class. A driver's `probe` returns its state or NULL.
+descriptor, parse interfaces (alternate setting 0) and endpoints, Set Configuration, then add the device and its
+interfaces to the `usb` bus of the driver model (`usb_bus.c`, [driver-model.md](driver-model.md)), which offers each
+interface to the class drivers by interface class. A driver's `probe` returns its state or NULL.
 
 `usb_device_detach()` removes children first, then disables the slot (so no callback can fire any more), then
 calls each driver's `disconnect`.

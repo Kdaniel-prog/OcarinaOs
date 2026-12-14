@@ -6,6 +6,7 @@ POLL_INTERVAL_SECONDS=0.3
 TERMINATE_GRACE_SECONDS=10   # a process that ignores SIGTERM this long is killed with SIGKILL and its step fails
 SLOT_COUNT=${OCARINA_TEST_SLOTS:-2}
 EXCLUSIVE_LOCK=$HOME/.ocarina-test-exclusive.lock
+CRASH_PATTERN='\[EXCEPTION\]|PANIC|Kernel panic'   # a CPU exception, a Linux-shim panic or a kernel panic
 
 report() {                # report <PASS|FAIL> <name>
     printf '  %-4s %s\n' "$1" "$2"
@@ -21,7 +22,7 @@ expect_line_count() {     # expect_line_count <log> <fixed string> <minimum coun
 }
 
 expect_no_crash() {       # expect_no_crash <log> <test name>
-    if grep -qE '\[EXCEPTION\]|PANIC' "$1" 2>/dev/null; then report FAIL "$2"; else report PASS "$2"; fi
+    if grep -qE "$CRASH_PATTERN" "$1" 2>/dev/null; then report FAIL "$2"; else report PASS "$2"; fi
 }
 
 # Takes one of SLOT_COUNT run slots (docs/testing.md "Parallel runs"); the descriptor stays open, so the slot is held until this shell and its children exit.
@@ -74,6 +75,7 @@ report_stuck_processes() {
 # boot_until <log> <timeout seconds> <expected lines file> -- <qemu arguments...>
 # Runs QEMU with serial output to <log>; stops when every line of the expected file is in the log, on a CPU exception, or at the timeout.
 # With EXCLUSIVE=1 it first waits for the host-wide exclusive lock (GPU and scheduler timing boots).
+# With EXPECT_PANIC=1 a panic does not end the boot and the guest reboots in the same QEMU (crash capture, step 18).
 boot_until() {
     local log="$1" timeout_seconds="$2" expected_file="$3"
     shift 4
@@ -84,11 +86,13 @@ boot_until() {
     fi
     : >"$log"
     [[ " $* " == *" -display "* ]] || set -- "$@" -display none   # headless unless the caller picked a display (virgl needs sdl,gl=on)
-    qemu-system-x86_64 "$@" -no-reboot -serial file:"$log" >"$log.qemu" 2>&1 &
+    local stop_pattern=$CRASH_PATTERN
+    if [ -n "${EXPECT_PANIC-}" ]; then stop_pattern='\[EXCEPTION\]'; else set -- "$@" -no-reboot; fi
+    qemu-system-x86_64 "$@" -serial file:"$log" >"$log.qemu" 2>&1 &
     local qemu_process=$!
     local deadline=$((SECONDS + timeout_seconds))
     while kill -0 "$qemu_process" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
-        if grep -qE '\[EXCEPTION\]|PANIC' "$log"; then break; fi
+        if grep -qE "$stop_pattern" "$log"; then break; fi
         if grep -qvxFf <(grep -oFf "$expected_file" "$log" | sort -u) "$expected_file"; then
             sleep "$POLL_INTERVAL_SECONDS"
             continue

@@ -61,3 +61,12 @@ void     log_screen_enable(void);
 void     log_screen_flush(void);
 /* Panic: prints every console record not shown yet, polled and without the log lock. */
 void     log_panic_flush(void);
+
+/* A pstore dump reads the log newest first, like Linux's kmsg_dump_get_buffer; panic context only, no locks. */
+typedef struct {
+    uint64_t end_sequence;   /* records from here on were returned already */
+} log_dump_iterator_t;
+
+void     log_dump_rewind(log_dump_iterator_t *iterator);
+/* Copies the newest whole records before the iterator that fit in capacity as "[seconds.microseconds] text" lines, oldest first; returns their length, 0 when done. */
+uint64_t log_dump_read_backward(log_dump_iterator_t *iterator, char *buffer, uint64_t capacity);

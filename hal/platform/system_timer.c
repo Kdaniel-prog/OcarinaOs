@@ -1,4 +1,5 @@
 /* hal/platform/system_timer.c — clock source, calibration and per-CPU one-shot timer events; see docs/scheduler.md. */
+#include "cpu/cpuid.h"
 #include "system_timer.h"
 #include "pit.h"
 #include "hpet.h"
@@ -21,6 +22,7 @@
 #define LOCAL_APIC_MAXIMUM_COUNTS     0xFFFFFFFFULL
 #define CPUID_FEATURES                0x1
 #define CPUID_POWER_MANAGEMENT        0x6
+#define CPUID_EXTENDED_BASE           0x80000000
 #define CPUID_EXTENDED_POWER          0x80000007
 #define CPUID_ECX_TSC_DEADLINE        (1u << 24)
 #define CPUID_EAX_ALWAYS_RUNNING_APIC_TIMER (1u << 2)
@@ -48,17 +50,6 @@ static inline uint64_t read_tsc(void) {
     uint32_t low, high;
     __asm__ volatile("rdtsc" : "=a"(low), "=d"(high));
     return ((uint64_t)high << 32) | low;
-}
-
-static void cpuid(uint32_t leaf, uint32_t *eax, uint32_t *ecx, uint32_t *edx) {
-    uint32_t ebx;
-    __asm__ volatile("cpuid" : "=a"(*eax), "=b"(ebx), "=c"(*ecx), "=d"(*edx) : "a"(leaf), "c"(0));
-}
-
-static uint32_t cpuid_maximum_leaf(uint32_t base) {
-    uint32_t eax, ecx, edx;
-    cpuid(base, &eax, &ecx, &edx);
-    return eax;
 }
 
 static uint64_t fixed_point_multiply(uint64_t value, uint64_t factor) {
@@ -189,19 +180,11 @@ static void report_timer_setup(const calibration_t *calibration, int invariant_t
 }
 
 void system_timer_initialize(void) {
-    uint32_t eax, ecx, edx;
-    cpuid(CPUID_FEATURES, &eax, &ecx, &edx);
-    int tsc_deadline_supported = (ecx & CPUID_ECX_TSC_DEADLINE) != 0;
-    int always_running_apic_timer = 0;
-    if (cpuid_maximum_leaf(0) >= CPUID_POWER_MANAGEMENT) {
-        cpuid(CPUID_POWER_MANAGEMENT, &eax, &ecx, &edx);
-        always_running_apic_timer = (eax & CPUID_EAX_ALWAYS_RUNNING_APIC_TIMER) != 0;
-    }
-    int invariant_tsc = 0;
-    if (cpuid_maximum_leaf(0x80000000) >= CPUID_EXTENDED_POWER) {
-        cpuid(CPUID_EXTENDED_POWER, &eax, &ecx, &edx);
-        invariant_tsc = (edx & CPUID_EDX_INVARIANT_TSC) != 0;
-    }
+    int tsc_deadline_supported = (cpuid_query(CPUID_FEATURES, 0).ecx & CPUID_ECX_TSC_DEADLINE) != 0;
+    int always_running_apic_timer = cpuid_maximum_leaf(0) >= CPUID_POWER_MANAGEMENT &&
+                                    (cpuid_query(CPUID_POWER_MANAGEMENT, 0).eax & CPUID_EAX_ALWAYS_RUNNING_APIC_TIMER);
+    int invariant_tsc = cpuid_maximum_leaf(CPUID_EXTENDED_BASE) >= CPUID_EXTENDED_POWER &&
+                        (cpuid_query(CPUID_EXTENDED_POWER, 0).edx & CPUID_EDX_INVARIANT_TSC);
     int hpet_available = hpet_initialize();
     calibration_t calibration = calibrate(hpet_available);
 

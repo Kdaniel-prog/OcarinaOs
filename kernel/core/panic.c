@@ -1,19 +1,18 @@
 /* kernel/core/panic.c — kernel panics and fatal user faults (see docs/logging.md). */
 #include "panic.h"
 #include "kernel_symbols.h"
-#include "log.h"
 #include "boot_parameters.h"
+#include "log.h"
 #include "lib/format.h"
-#include "cpu/local_apic.h"
+#include "cpu/smp.h"
 #include "cpu/per_cpu.h"
 #include "display/fb.h"
-#include "mm/kernel_stack.h"
-#include "platform/acpi.h"
+#include "core/system_power.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
+#include "vfs/pstore.h"
 #include "sched/process.h"
 #include <stdarg.h>
-#include <stddef.h>
 
 #define PANIC_NO_CPU             0xFFFFFFFFu
 #define PANIC_LINE_SIZE          256
@@ -24,7 +23,7 @@
 #define PANIC_BACKGROUND_COLOR   0x2B0000      /* docs/testing.md: the panic boot checks this colour on screen */
 #define EXCEPTION_PAGE_FAULT     14
 #define NULL_PAGE_END            4096
-#define NANOSECONDS_PER_SECOND   1000000000ULL
+#define MICROSECONDS_PER_SECOND  1000000u
 
 static volatile uint32_t panic_cpu = PANIC_NO_CPU;
 static char panic_line[PANIC_LINE_SIZE];   /* only the panicking CPU writes it */
@@ -44,18 +43,16 @@ const char *exception_name(uint64_t vector) {
     return vector < 32 ? exception_names[vector] : "device interrupt";
 }
 
-int panic_in_progress(void) { return panic_cpu != PANIC_NO_CPU; }
-
-void panic_stop_this_cpu(void) {
+static void __attribute__((noreturn)) halt_this_cpu(void) {
     for (;;) __asm__ volatile("cli; hlt");
 }
 
-/* ── Panic console: polled serial plus the framebuffer, no locks; the report also goes into the kernel log ── */
+/* ── Panic console: polled serial plus the framebuffer, no locks ─────── */
 
 static void panic_write(const char *text) {
     serial_panic_write(text);
     fb_puts(text);
-    log_store_from_nmi(LOG_EMERGENCY, text[0] == '\n' ? text + 1 : text);
+    log_store_from_nmi(LOG_EMERGENCY, text[0] == '\n' ? text + 1 : text);   /* the report reaches pstore through the log */
 }
 
 static void panic_print(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -159,36 +156,36 @@ static void panic_begin(const char *reason) {
     uint32_t cpu = current_cpu_index();
     uint32_t expected = PANIC_NO_CPU;
     if (!__atomic_compare_exchange_n(&panic_cpu, &expected, cpu, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-        if (expected != cpu) panic_stop_this_cpu();
+        if (expected != cpu) halt_this_cpu();
         serial_panic_write("\n[PANIC] nested panic: ");
         serial_panic_write(reason);
         serial_panic_write("\n");
-        panic_stop_this_cpu();
+        halt_this_cpu();
     }
-    local_apic_send_nmi_to_others();
+    if (per_cpu_from_msr()) smp_stop_other_cpus();
     log_panic_flush();
     fb_console_takeover(PANIC_TEXT_COLOR, PANIC_BACKGROUND_COLOR);
     panic_print("\n[PANIC] Kernel panic - not syncing: %s\n", reason);
     panic_print_task();
 }
 
-/* panic=N: interrupts stay off after a panic, so the wait polls the clock (see docs/boot.md). */
-static void panic_reboot_if_requested(void) {
-    int64_t seconds = boot_parameters.panic_reboot_seconds;
-    if (seconds == 0) return;
-    if (seconds > 0 && system_timer_ready()) {
-        panic_print("Rebooting in %ld seconds..\n", seconds);
-        uint64_t deadline = system_timer_nanoseconds() + (uint64_t)seconds * NANOSECONDS_PER_SECOND;
-        while (system_timer_nanoseconds() < deadline) __asm__ volatile("pause");
+/* The machine is dead: waiting out panic=N on the clock is the only way left, as in Linux. */
+static void __attribute__((noreturn)) reboot_after(int64_t timeout_seconds) {
+    if (timeout_seconds > 0) {
+        panic_print("Rebooting in %ld seconds..\n", timeout_seconds);
+        for (int64_t second = 0; second < timeout_seconds; second++) system_timer_delay_microseconds(MICROSECONDS_PER_SECOND);
     }
-    acpi_reset();
+    system_power_reset_machine();
+    halt_this_cpu();
 }
 
 static void panic_end(const char *reason) __attribute__((noreturn));
 static void panic_end(const char *reason) {
     panic_print("---[ end Kernel panic - not syncing: %s ]---\n", reason);
-    panic_reboot_if_requested();
-    panic_stop_this_cpu();
+    pstore_dump_panic();
+    int64_t timeout_seconds = boot_parameters.panic_reboot_seconds;
+    if (timeout_seconds != 0) reboot_after(timeout_seconds);
+    halt_this_cpu();
 }
 
 void kernel_panic(const char *format, ...) {
@@ -232,7 +229,10 @@ void user_fault_terminate(const trap_frame_t *frame, uint64_t fault_address) {
 }
 
 void sysrq_handle(char key) {
-    if (key != 'c') return;
+    if (key != 'c') {
+        serial_puts("sysrq: HELP : crash(c)\n");
+        return;
+    }
     serial_puts("sysrq: Trigger a crash\n");
     volatile uint64_t null_address = 0;
     __asm__ volatile("movl $1, (%0)" :: "r"(null_address) : "memory");

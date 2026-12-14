@@ -16,27 +16,40 @@
 #define E1000E_CONFIGURATION_TIMEOUT_MICROSECONDS 50000
 
 /* Discrete PCIe controllers: the PHY is on the same chip and an EEPROM/flash holds the MAC address. */
-static const uint16_t e1000e_discrete_device_ids[] = {
-    0x10D3,   /* 82574L (QEMU -device e1000e) */
-    0x10F6,   /* 82574LA */
-    0x150C,   /* 82583V */
-};
-
-/* MACs integrated into the chipset (PCH) with an external I217/I218/I219 PHY; IDs from Linux e1000e hw.h. */
-static const uint16_t e1000e_chipset_device_ids[] = {
-    0x153A, 0x153B,                                   /* I217-LM/V, Lynx Point */
-    0x155A, 0x1559, 0x15A0, 0x15A1, 0x15A2, 0x15A3,   /* I218, Lynx Point LP / Wildcat Point */
-    0x156F, 0x1570, 0x15B7, 0x15B8, 0x15B9,           /* I219 LM/V 1-3, Sunrise Point / Lewisburg */
-    0x15D7, 0x15D8, 0x15E3, 0x15D6,                   /* I219 LM/V 4-5, Sunrise Point */
-    0x15BD, 0x15BE, 0x15BB, 0x15BC,                   /* I219 LM/V 6-7, Cannon Point */
-    0x15DF, 0x15E0, 0x15E1, 0x15E2,                   /* I219 LM/V 8-9, Ice Point */
-    0x0D4E, 0x0D4F, 0x0D4C, 0x0D4D, 0x0D53, 0x0D55,   /* I219 LM/V 10-12, Comet Point */
-    0x15FB, 0x15FC, 0x15F9, 0x15FA, 0x15F4, 0x15F5,   /* I219 LM/V 13-15, Tiger Point */
-    0x1A1E, 0x1A1F, 0x1A1C, 0x1A1D,                   /* I219 LM/V 16-17, Alder Point */
-    0x0DC7, 0x0DC8, 0x0DC5, 0x0DC6,                   /* I219 LM/V 22-23, Raptor Point */
-    0x550A, 0x550B, 0x550C, 0x550D,                   /* I219 LM/V 18-19, Meteor Point / Alder Point */
-    0x550E, 0x550F, 0x5510, 0x5511,                   /* I219 LM/V 20-21, Lunar Point */
-    0x57A0, 0x57A1,                                   /* I219 LM/V 24, Arrow Lake */
+#define E1000E_DISCRETE(device_id) PCI_DEVICE_ENTRY_DATA(PCI_VENDOR_INTEL, device_id, 0)
+#define E1000E_CHIPSET(device_id)  PCI_DEVICE_ENTRY_DATA(PCI_VENDOR_INTEL, device_id, 1)
+static const pci_device_id_t e1000e_identifiers[] = {
+    E1000E_DISCRETE(0x10D3),   /* 82574L (QEMU -device e1000e) */
+    E1000E_DISCRETE(0x10F6),   /* 82574LA */
+    E1000E_DISCRETE(0x150C),   /* 82583V */
+    /* MACs integrated into the chipset (PCH) with an external I217/I218/I219 PHY; IDs from Linux e1000e hw.h. */
+    /* I217-LM/V, Lynx Point */
+    E1000E_CHIPSET(0x153A), E1000E_CHIPSET(0x153B),
+    /* I218, Lynx Point LP / Wildcat Point */
+    E1000E_CHIPSET(0x155A), E1000E_CHIPSET(0x1559), E1000E_CHIPSET(0x15A0), E1000E_CHIPSET(0x15A1), E1000E_CHIPSET(0x15A2), E1000E_CHIPSET(0x15A3),
+    /* I219 LM/V 1-3, Sunrise Point / Lewisburg */
+    E1000E_CHIPSET(0x156F), E1000E_CHIPSET(0x1570), E1000E_CHIPSET(0x15B7), E1000E_CHIPSET(0x15B8), E1000E_CHIPSET(0x15B9),
+    /* I219 LM/V 4-5, Sunrise Point */
+    E1000E_CHIPSET(0x15D7), E1000E_CHIPSET(0x15D8), E1000E_CHIPSET(0x15E3), E1000E_CHIPSET(0x15D6),
+    /* I219 LM/V 6-7, Cannon Point */
+    E1000E_CHIPSET(0x15BD), E1000E_CHIPSET(0x15BE), E1000E_CHIPSET(0x15BB), E1000E_CHIPSET(0x15BC),
+    /* I219 LM/V 8-9, Ice Point */
+    E1000E_CHIPSET(0x15DF), E1000E_CHIPSET(0x15E0), E1000E_CHIPSET(0x15E1), E1000E_CHIPSET(0x15E2),
+    /* I219 LM/V 10-12, Comet Point */
+    E1000E_CHIPSET(0x0D4E), E1000E_CHIPSET(0x0D4F), E1000E_CHIPSET(0x0D4C), E1000E_CHIPSET(0x0D4D), E1000E_CHIPSET(0x0D53), E1000E_CHIPSET(0x0D55),
+    /* I219 LM/V 13-15, Tiger Point */
+    E1000E_CHIPSET(0x15FB), E1000E_CHIPSET(0x15FC), E1000E_CHIPSET(0x15F9), E1000E_CHIPSET(0x15FA), E1000E_CHIPSET(0x15F4), E1000E_CHIPSET(0x15F5),
+    /* I219 LM/V 16-17, Alder Point */
+    E1000E_CHIPSET(0x1A1E), E1000E_CHIPSET(0x1A1F), E1000E_CHIPSET(0x1A1C), E1000E_CHIPSET(0x1A1D),
+    /* I219 LM/V 22-23, Raptor Point */
+    E1000E_CHIPSET(0x0DC7), E1000E_CHIPSET(0x0DC8), E1000E_CHIPSET(0x0DC5), E1000E_CHIPSET(0x0DC6),
+    /* I219 LM/V 18-19, Meteor Point / Alder Point */
+    E1000E_CHIPSET(0x550A), E1000E_CHIPSET(0x550B), E1000E_CHIPSET(0x550C), E1000E_CHIPSET(0x550D),
+    /* I219 LM/V 20-21, Lunar Point */
+    E1000E_CHIPSET(0x550E), E1000E_CHIPSET(0x550F), E1000E_CHIPSET(0x5510), E1000E_CHIPSET(0x5511),
+    /* I219 LM/V 24, Arrow Lake */
+    E1000E_CHIPSET(0x57A0), E1000E_CHIPSET(0x57A1),
+    PCI_TABLE_END,
 };
 
 /* The chipset's management engine shares the MAC and PHY; this semaphore keeps it out while we reset. */
@@ -101,12 +114,11 @@ static void e1000e_attach(const pci_device_t *pci_device, int chipset_integrated
     if (!e1000_start(device, "e1000e")) kfree(device);
 }
 
-static void e1000e_attach_discrete(const pci_device_t *pci_device) { e1000e_attach(pci_device, 0); }
-static void e1000e_attach_chipset(const pci_device_t *pci_device)  { e1000e_attach(pci_device, 1); }
-
-void e1000e_probe(void) {
-    network_probe_devices(PCI_VENDOR_INTEL, e1000e_discrete_device_ids,
-                          sizeof(e1000e_discrete_device_ids) / sizeof(e1000e_discrete_device_ids[0]), e1000e_attach_discrete);
-    network_probe_devices(PCI_VENDOR_INTEL, e1000e_chipset_device_ids,
-                          sizeof(e1000e_chipset_device_ids) / sizeof(e1000e_chipset_device_ids[0]), e1000e_attach_chipset);
+static int e1000e_probe(device_t *device) {
+    e1000e_attach(pci_device_of(device), (int)pci_match_of(device)->driver_data);
+    return 0;
 }
+
+static device_driver_t e1000e_driver = { .name = "e1000e", .bus = &pci_bus_type, .identifiers = e1000e_identifiers, .probe = e1000e_probe };
+
+void e1000e_driver_register(void) { driver_register(&e1000e_driver); }

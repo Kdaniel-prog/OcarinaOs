@@ -27,6 +27,7 @@
 #define E1000_STATUS_SPEED_MASK       3u
 
 #define E1000_RCTL_EN                 (1u << 1)
+#define E1000_RCTL_MPE                (1u << 4)     /* every multicast frame: IPv6 neighbour discovery and MLD */
 #define E1000_RCTL_BAM                (1u << 15)
 #define E1000_RCTL_SECRC              (1u << 26)
 #define E1000_TCTL_EN                 (1u << 1)
@@ -158,8 +159,17 @@ static void e1000_read_link(network_interface_t *interface, network_link_t *link
     link->speed_megabits_per_second = e1000_speeds_megabits[(status >> E1000_STATUS_SPEED_SHIFT) & E1000_STATUS_SPEED_MASK];
 }
 
+/* Receive address 0 is the station address; Linux e1000_rar_set writes the low half first and sets Address Valid last. */
+static int e1000_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    e1000_device_t *device = interface->driver_context;
+    network_mac_registers_t registers = network_mac_registers(mac_address);
+    e1000_write(device, E1000_RAL0, registers.low);
+    e1000_write(device, E1000_RAH0, registers.high | E1000_RAH_ADDRESS_VALID);
+    return 0;
+}
+
 static const network_driver_operations_t e1000_operations = {
-    .send = e1000_send, .poll = e1000_poll, .read_link = e1000_read_link,
+    .send = e1000_send, .poll = e1000_poll, .read_link = e1000_read_link, .set_mac_address = e1000_set_mac_address,
 };
 
 static void e1000_setup_receive_ring(e1000_device_t *device, uint64_t descriptors_physical, uint64_t buffers_physical) {
@@ -195,7 +205,7 @@ int e1000_start(e1000_device_t *device, const char *driver_name) {
     uint32_t transmit_buffers_size = E1000_TRANSMIT_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
     uint64_t memory_size = E1000_DESCRIPTOR_AREA_SIZE + receive_buffers_size + transmit_buffers_size;
     dma_buffer_t memory;
-    if (!network_dma_allocate(memory_size, NETWORK_DMA_ANY_ADDRESS, &memory)) {
+    if (!network_dma_allocate(memory_size, DMA_LIMIT_64_BIT, &memory)) {
         network_driver_report_failure(driver_name, "out of DMA memory");
         return 0;
     }
@@ -214,7 +224,7 @@ int e1000_start(e1000_device_t *device, const char *driver_name) {
 
     e1000_write(device, E1000_TIPG, E1000_TIPG_IEEE_COPPER);
     e1000_write(device, E1000_TCTL, E1000_TCTL_EN | E1000_TCTL_PSP | E1000_TCTL_COLLISION_THRESHOLD | E1000_TCTL_COLLISION_DISTANCE);
-    e1000_write(device, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_SECRC);
+    e1000_write(device, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_MPE | E1000_RCTL_BAM | E1000_RCTL_SECRC);
     int interrupt_driven = e1000_enable_interrupts(device);
     network_interface_t *interface = network_interface_register(driver_name, mac_address, &e1000_operations, device);
     if (!interface) {
@@ -230,16 +240,18 @@ int e1000_start(e1000_device_t *device, const char *driver_name) {
 }
 
 /* 8254x parts with the classic register set; QEMU emulates 0x100E (default), 0x100F (e1000-82545em) and 0x100C (e1000-82544gc). */
-static const uint16_t e1000_device_ids[] = {
-    0x100C,   /* 82544GC copper */
-    0x100E,   /* 82540EM desktop */
-    0x100F,   /* 82545EM copper */
-    0x1010,   /* 82546EB copper, dual port */
-    0x1015,   /* 82540EM LOM */
-    0x1016,   /* 82540EP LOM */
-    0x1017,   /* 82540EP */
-    0x101E,   /* 82540EP mobile */
-    0x1026,   /* 82545GM copper */
+#define E1000_DEVICE(device_id) PCI_DEVICE_ENTRY(PCI_VENDOR_INTEL, device_id)
+static const pci_device_id_t e1000_identifiers[] = {
+    E1000_DEVICE(0x100C),   /* 82544GC copper */
+    E1000_DEVICE(0x100E),   /* 82540EM desktop */
+    E1000_DEVICE(0x100F),   /* 82545EM copper */
+    E1000_DEVICE(0x1010),   /* 82546EB copper, dual port */
+    E1000_DEVICE(0x1015),   /* 82540EM LOM */
+    E1000_DEVICE(0x1016),   /* 82540EP LOM */
+    E1000_DEVICE(0x1017),   /* 82540EP */
+    E1000_DEVICE(0x101E),   /* 82540EP mobile */
+    E1000_DEVICE(0x1026),   /* 82545GM copper */
+    PCI_TABLE_END,
 };
 
 static void e1000_attach(const pci_device_t *pci_device) {
@@ -263,6 +275,11 @@ static void e1000_attach(const pci_device_t *pci_device) {
     if (!e1000_start(device, "e1000")) kfree(device);
 }
 
-void e1000_probe(void) {
-    network_probe_devices(PCI_VENDOR_INTEL, e1000_device_ids, sizeof(e1000_device_ids) / sizeof(e1000_device_ids[0]), e1000_attach);
+static int e1000_probe(device_t *device) {
+    e1000_attach(pci_device_of(device));
+    return 0;
 }
+
+static device_driver_t e1000_driver = { .name = "e1000", .bus = &pci_bus_type, .identifiers = e1000_identifiers, .probe = e1000_probe };
+
+void e1000_driver_register(void) { driver_register(&e1000_driver); }

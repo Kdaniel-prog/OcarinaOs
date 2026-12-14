@@ -7,6 +7,10 @@
 /ocarina.iso
 /ocarina-*-self-test.iso
 /iso-*-self-test/
+/ocarina-crash-test.iso
+/iso-crash-test/
+/ocarina-test.iso
+/iso-test/
 /disk.img
 /userspace/hello
 /userspace/mactest
@@ -16,6 +20,8 @@
 /userspace/terminal/terminal
 /userspace/drm_test/drm_test
 /userspace/alsa_test/alsa_test
+/userspace/init/init
+/userspace/uevent_test/uevent_test
 
 # Logs
 *.log

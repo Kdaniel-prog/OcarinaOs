@@ -1,4 +1,4 @@
-/* kernel/linux/tcp_socket.c — AF_INET SOCK_STREAM sockets on kernel/net/tcp (see docs/linux-abi.md, "Sockets"). */
+/* kernel/linux/tcp_socket.c — AF_INET and AF_INET6 SOCK_STREAM sockets on kernel/net/tcp (see docs/linux-abi.md, "Sockets"). */
 #include "inet_socket.h"
 #include "tcp/tcp.h"
 #include "../../kernel/mm/heap.h"
@@ -9,9 +9,11 @@
 #define TCP_KEEPIDLE       4
 #define TCP_KEEPINTVL      5
 #define TCP_KEEPCNT        6
+#define TCP_INFO           11
 #define TCP_QUICKACK       12
 #define TCP_DEFAULT_BUFFER 131072
 #define SOMAXCONN          4096
+_Static_assert(sizeof(struct tcp_info) <= SOCKET_OPTION_MAXIMUM, "TCP_INFO must fit a socket option");
 
 typedef struct {
     socket_common_t   common;
@@ -36,8 +38,9 @@ static void synchronize_settings(tcp_socket_t *socket) {
     tcp_settings_t *settings = tcp_connection_settings(socket->connection);
     settings->receive_buffer = socket->options.receive_buffer;
     settings->send_buffer = socket->options.send_buffer;
-    settings->time_to_live = socket->options.time_to_live;
-    settings->type_of_service = socket->options.type_of_service;
+    settings->time_to_live = socket->options.ipv6 ? socket->options.hop_limit : socket->options.time_to_live;
+    settings->type_of_service = socket->options.ipv6 ? socket->options.traffic_class : socket->options.type_of_service;
+    settings->v6only = socket->options.v6only;
     settings->keepalive = (socket->options.socket_options & INET_OPTION_KEEPALIVE) != 0;
     settings->reuse_address = (socket->options.socket_options & INET_OPTION_REUSE_ADDRESS) != 0;
     settings->reuse_port = (socket->options.socket_options & INET_OPTION_REUSE_PORT) != 0;
@@ -81,7 +84,7 @@ static int tcp_poll(open_file_t *file, poll_table_t *table) {
     if (receive_finished) mask |= POLLIN | POLLRDNORM | POLLRDHUP;
     if (connecting(connection)) return mask;
     if (tcp_readable_bytes(connection)) mask |= POLLIN | POLLRDNORM;
-    if (tcp_send_shut_down(connection) || tcp_send_space(connection) >= (int)(socket->options.send_buffer / 3))
+    if (tcp_send_shut_down(connection) || tcp_send_space(connection) >= (int)(tcp_send_buffer(connection) / 3))
         mask |= POLLOUT | POLLWRNORM;
     return mask;
 }
@@ -96,29 +99,33 @@ static uint64_t scatter(void *context, uint64_t offset, void *kernel_memory, uin
 
 static int64_t tcp_socket_bind(open_file_t *file, const socket_address_t *address) {
     tcp_socket_t *socket = file->private_data;
-    ip4_t ip;
-    uint16_t port;
-    int unspecified;
-    int64_t result = inet_address_parse(address, &ip, &port, &unspecified);
+    inet_endpoint_t endpoint;
+    int64_t result = inet_address_parse(address, &socket->options, &endpoint);
     if (result < 0) return result;
+    if (endpoint.unspecified) return -EAFNOSUPPORT;
     synchronize_settings(socket);
-    return tcp_bind(socket->connection, ip, port);
+    result = tcp_bind(socket->connection, &endpoint.address, endpoint.port);
+    if (result == 0) socket->options.bound = 1;
+    return result;
 }
 
 static int64_t tcp_socket_connect(open_file_t *file, const socket_address_t *address) {
     tcp_socket_t *socket = file->private_data;
-    ip4_t ip;
-    uint16_t port;
-    int unspecified;
-    int64_t result = inet_address_parse(address, &ip, &port, &unspecified);
+    inet_endpoint_t endpoint;
+    int64_t result = inet_address_parse(address, &socket->options, &endpoint);
     if (result < 0) return result;
-    if (unspecified) return tcp_state(socket->connection) == TCP_CLOSED ? 0 : -EISCONN;
+    if (endpoint.unspecified) return tcp_state(socket->connection) == TCP_CLOSED ? 0 : -EISCONN;
     if (tcp_state(socket->connection) == TCP_CLOSED && tcp_error(socket->connection))
         return -tcp_take_error(socket->connection);   // a nonblocking connect that failed meanwhile
     if (tcp_state(socket->connection) == TCP_LISTEN) return -EISCONN;
     synchronize_settings(socket);
-    result = tcp_connect(socket->connection, ip, port);
+    if (endpoint.scope_id && !socket->options.bound_interface_index) {
+        if (!network_interface_find((int)endpoint.scope_id)) return -ENODEV;
+        tcp_connection_settings(socket->connection)->bound_interface_index = (int)endpoint.scope_id;
+    }
+    result = tcp_connect(socket->connection, &endpoint.address, endpoint.port);
     if (result < 0) return result;
+    socket->options.bound = 1;
     result = socket_wait(file, ready_connected, 0, 1);
     if (result == -EAGAIN) return -EINPROGRESS;
     if (result < 0) return result;
@@ -130,7 +137,9 @@ static int64_t tcp_socket_listen(open_file_t *file, int backlog) {
     tcp_socket_t *socket = file->private_data;
     synchronize_settings(socket);
     if (backlog > SOMAXCONN || backlog < 0) backlog = SOMAXCONN;
-    return tcp_listen(socket->connection, backlog);
+    int64_t result = tcp_listen(socket->connection, backlog);
+    if (result == 0) socket->options.bound = 1;
+    return result;
 }
 
 static int64_t tcp_socket_accept(open_file_t *file, uint32_t status_flags, open_file_t **accepted, socket_address_t *peer) {
@@ -148,10 +157,9 @@ static int64_t tcp_socket_accept(open_file_t *file, uint32_t status_flags, open_
     *accepted = socket_file_create(&tcp_operations, &socket->common, status_flags);
     if (!*accepted) { tcp_close(connection); tcp_connection_release(connection); kfree(socket); return -ENOMEM; }
     tcp_set_wait_queue(connection, &socket->common.queue);
-    ip4_t remote;
-    uint16_t port;
-    tcp_remote_address(connection, &remote, &port);
-    inet_address_write(peer, remote, port);
+    inet_endpoint_t remote = { .scope_id = (uint32_t)tcp_connection_settings(connection)->bound_interface_index };
+    tcp_remote_address(connection, &remote.address, &remote.port);
+    inet_address_write(peer, &socket->options, &remote);
     return 0;
 }
 
@@ -215,16 +223,15 @@ static int64_t tcp_socket_shutdown(open_file_t *file, int how) {
 
 static int64_t tcp_socket_name(open_file_t *file, socket_address_t *address, int peer) {
     tcp_socket_t *socket = file->private_data;
-    ip4_t ip;
-    uint16_t port;
+    inet_endpoint_t endpoint = { .scope_id = (uint32_t)tcp_connection_settings(socket->connection)->bound_interface_index };
     if (peer) {
         tcp_state_t state = tcp_state(socket->connection);
         if (state == TCP_CLOSED || state == TCP_LISTEN || state == TCP_SYN_SENT) return -ENOTCONN;
-        tcp_remote_address(socket->connection, &ip, &port);
+        tcp_remote_address(socket->connection, &endpoint.address, &endpoint.port);
     } else {
-        tcp_local_address(socket->connection, &ip, &port);
+        tcp_local_address(socket->connection, &endpoint.address, &endpoint.port);
     }
-    inet_address_write(address, ip, port);
+    inet_address_write(address, &socket->options, &endpoint);
     return 0;
 }
 
@@ -240,6 +247,11 @@ static int64_t tcp_socket_set_option(open_file_t *file, const socket_option_t *o
     }
     if (option->level != SOL_TCP) {
         int64_t result = inet_options_set(&socket->options, option);
+        if (result == 0 && option->level == SOL_SOCKET) {
+            // Linux SOCK_RCVBUF_LOCK / SOCK_SNDBUF_LOCK: a sized buffer is no longer auto-tuned.
+            if (option->name == SO_RCVBUF || option->name == SO_RCVBUFFORCE) settings->receive_buffer_locked = 1;
+            if (option->name == SO_SNDBUF || option->name == SO_SNDBUFFORCE) settings->send_buffer_locked = 1;
+        }
         if (result == 0) synchronize_settings(socket);
         return result;
     }
@@ -279,6 +291,8 @@ static int64_t tcp_socket_get_option(open_file_t *file, socket_option_t *option)
         switch (option->name) {
         case SO_ERROR:      return socket_option_put_integer(option, tcp_take_error(connection));
         case SO_ACCEPTCONN: return socket_option_put_integer(option, tcp_state(connection) == TCP_LISTEN);
+        case SO_RCVBUF:     return socket_option_put_integer(option, (int)tcp_receive_buffer(connection));
+        case SO_SNDBUF:     return socket_option_put_integer(option, (int)tcp_send_buffer(connection));
         case SO_LINGER: {
             struct linger linger = { settings->linger_abort, 0 };
             if (option->length < sizeof(linger)) return -EINVAL;
@@ -298,6 +312,13 @@ static int64_t tcp_socket_get_option(open_file_t *file, socket_option_t *option)
     case TCP_KEEPIDLE:  return socket_option_put_integer(option, (int)settings->keepalive_idle_seconds);
     case TCP_KEEPINTVL: return socket_option_put_integer(option, (int)settings->keepalive_interval_seconds);
     case TCP_KEEPCNT:   return socket_option_put_integer(option, (int)settings->keepalive_probes);
+    case TCP_INFO: {
+        struct tcp_info info;
+        tcp_get_info(connection, &info);
+        if (option->length > sizeof(info)) option->length = sizeof(info);
+        memory_copy(option->value, &info, option->length);
+        return 0;
+    }
     default:            return -ENOPROTOOPT;
     }
 }
@@ -330,17 +351,17 @@ static const file_operations_t tcp_operations = {
     .release = tcp_socket_release,
 };
 
-int tcp_socket_create(uint32_t status_flags, open_file_t **file) {
+int tcp_socket_create(int ipv6, uint32_t status_flags, open_file_t **file) {
     tcp_socket_t *socket = kmalloc(sizeof(tcp_socket_t));
     if (!socket) return -ENOMEM;
     memory_set(socket, 0, sizeof(tcp_socket_t));
     socket->common.family = &tcp_family;
-    socket->common.domain = AF_INET;
+    socket->common.domain = ipv6 ? AF_INET6 : AF_INET;
     socket->common.type = SOCK_STREAM;
     socket->common.protocol = IPPROTO_TCP;
-    inet_options_initialize(&socket->options, TCP_DEFAULT_BUFFER, TCP_DEFAULT_BUFFER);
+    inet_options_initialize(&socket->options, ipv6, TCP_DEFAULT_BUFFER, TCP_DEFAULT_BUFFER);
     tcp_settings_t settings = {
-        .receive_buffer = TCP_DEFAULT_BUFFER, .send_buffer = TCP_DEFAULT_BUFFER,
+        .receive_buffer = TCP_DEFAULT_BUFFER, .send_buffer = TCP_DEFAULT_BUFFER, .ipv6 = ipv6,
         .keepalive_idle_seconds = 7200, .keepalive_interval_seconds = 75, .keepalive_probes = 9,
     };
     socket->connection = tcp_connection_create(&settings);

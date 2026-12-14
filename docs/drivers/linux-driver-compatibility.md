@@ -46,7 +46,8 @@ after `make linux-compatibility-fetch`).
   **kernel lock** and is not preemptible ([scheduler.md](../scheduler.md)). A Linux thread gives the lock up only when
   it blocks or yields, and sets `current_task` again when it runs.
 - Every kernel thread that runs Linux code has a `task_struct`: shim threads get theirs when they start, and a kernel
-  thread that calls in (the network thread transmitting on a Wi-Fi netdev) gets one on its first call. The bridge
+  thread that calls in (the network thread transmitting on a Wi-Fi netdev) gets one on its first call, and a user
+  thread gets a temporary one for the length of the call (`linux_compatibility_call_enter`). The bridge
   keeps it in `thread_t.linux_compatibility_task`; `linux_compatibility_current_refresh()` sets `current` from it on
   every entry point and after bridge calls that may sleep (VFS reads for firmware).
 - Shim threads have no fixed limit; each is a kernel process of its own, which the kernel services thread frees when
@@ -108,7 +109,7 @@ after `make linux-compatibility-fetch`).
 - `kmain` calls `linux_compatibility_initialize()` (`module.c`). It sets up the allocator and starts a `linux-init`
   thread, which:
   1. initializes the radix tree / xarray node cache and the system workqueues;
-  2. starts the `linux-events` thread (timers, hrtimers, tasklets, RCU callbacks);
+  2. starts the `linux-events` thread (timers, hrtimers, tasklets, NAPI polls, RCU callbacks, all with bottom halves disabled as in softirq context; `dev_queue_xmit` disables them too);
   3. runs the boot self-tests (see "Self-tests");
   4. sets up the one network namespace (`init_net`);
   5. builds `struct pci_dev`s for the delegated PCI devices;
@@ -120,7 +121,7 @@ after `make linux-compatibility-fetch`).
 
 ### Delegation table
 - Only PCI devices listed in `delegated_devices[]` (`pci.c`) become visible to Linux drivers. Today these are virtio-rng
-  `1af4:1005` and `1af4:1044`.
+  `1af4:1005` and `1af4:1044`, RTL8822CE `10ec:c822`/`10ec:c82f` (rtw88) and RTL8852AE `10ec:8852`/`10ec:a85a` (rtw89).
 - Without the table, upstream `virtio_pci` would claim virtio-net, virtio-blk and virtio-gpu, which have native
   OcarinaOs drivers.
 - A native driver and a Linux driver never share a device.
@@ -131,9 +132,9 @@ after `make linux-compatibility-fetch`).
 |-----------|--------------------|-------|
 | `kmalloc`, `kzalloc`, `krealloc`, `kmem_cache_*` (the 6.18 `*_noprof` entry points) | kernel slab heap (`heap_allocate`, tag `MEMORY_TAG_LINUX_COMPATIBILITY`) up to 2000 bytes with a 16-byte size header; larger requests are PMM blocks (`pmm_allocate_block`) | Memory is physically contiguous and DMA-capable, as in Linux, and shows up in the per-subsystem accounting ([memory.md](../memory.md)). `page_offset_base` and `phys_base` are set from the kernel's HHDM and load address, so `__pa`/`__va` work. |
 | `vmalloc`, `vzalloc`, `kvmalloc` | same as `kmalloc` | Physically contiguous. A real vmap comes when a driver needs huge buffers. |
-| `alloc_pages`, `__free_pages`, `page_address`, `struct page` | `pmm_alloc_contiguous` | `struct page *` is the upstream vmemmap arithmetic (`vmemmap_base + pfn`). It is never dereferenced. Stage 2 (TTM) needs a real `struct page` array. |
-| `dma_alloc_coherent`, `dma_set_mask_and_coherent` | PMM pages, zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
-| `ioremap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). `iounmap` keeps the mapping, because the VMM has no unmap for MMIO. |
+| `alloc_pages`, `__free_pages`, `page_address`, `struct page`, `get_page`/`put_page`, `page_pool_*`, `page_frag_*` | `pmm_allocate_block_below` (tag `MEMORY_TAG_LINUX_PAGES`) plus the vmemmap mapping in `kernel_bridge.c` | Real `struct page` objects in a lazily backed `vmemmap`; the Linux `_refcount` owns the frame ("Pages, vmemmap and page pools" below). |
+| `dma_alloc_coherent`, `dma_set_mask_and_coherent` | `dma_allocate` under the device's `coherent_dma_mask` (PMM DMA32 zone for 32-bit masks), zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
+| `ioremap`, `ioremap_wc`, `iounmap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio`, `vmm_map_mmio_write_combining`, `vmm_unmap_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). Uncached or write-combining (PAT), 2 MiB pages where aligned, NULL when the window is full ([memory.md](../memory.md#dma-buffers-and-device-memory)). |
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `hal/bus/pci` | Legacy config space only. Extended capabilities (≥ 0x100) report "absent" until H1 brings ECAM. |
 | `pci_alloc_irq_vectors`, `request_irq` | `pci_attach_interrupt_without_msix` (MSI, else INTx) | `CONFIG_PCI_MSI=n`, so drivers ask for INTx; `pdev->irq` is `32 + device index`. See "Interrupts". |
 | `task_struct`, `kthread`-style tasks, `current`, `schedule`, `wake_up_process` | `process_create(PERSONALITY_KERNEL)` + `thread_create` (every kernel stack is 16 KiB with a guard page below, as Linux drivers expect; never DMA from a stack buffer) | A per-thread table in the bridge maps the scheduler thread to its `task_struct`. |
@@ -145,11 +146,11 @@ after `make linux-compatibility-fetch`).
 | tasklets | queue run on `linux-events` | A tasklet scheduled while disabled is dropped. |
 | raw notifier chains | `notifier.c` | Priority-ordered, locked by their users (rtnl). |
 | `udelay`, `ndelay` (`__udelay`, `__const_udelay`, `__ndelay`) | port `0x80` writes (about 1 µs each) | Short delays only, as in Linux. |
-| `get_random_bytes`, `get_random_u*` | xorshift seeded from the TSC | Not cryptographic. Must be fed by a hardware RNG before WPA keys are generated (stage 3). |
+| `get_random_bytes`, `get_random_u*` | the kernel ChaCha20 generator (`kernel/lib/random.c`) through the bridge | Cryptographic once the kernel pool is seeded. |
 | `sk_buff` | `skbuff.c`: linear buffers only | Clones share data through `dataref`; page fragments are copied into the linear part. No GSO, no checksum offload. |
 | `net_device`, rtnl, netdev notifiers, `init_net` | `netdevice.c` | One network namespace. Ethernet-framed netdevs become OcarinaOs network interfaces (see "Networking and Wi-Fi"). |
-| generic netlink | `netlink.c`: family registry | Families get ids from 19 (`GENL_START_ALLOC`) and multicast group offsets; messages are dropped until `AF_NETLINK` sockets exist. |
-| `crypto_aead` `ccm(aes)`, `crypto_shash` `cmac(aes)` | `crypto.c` on upstream `lib/crypto/aes.c` | CCMP and BIP-CMAC. GCMP, GMAC and FILS return `-ENOENT`, so mac80211 refuses those ciphers. |
+| generic netlink | `netlink.c`: families on the kernel's `NETLINK_GENERIC` registry | `genl_register_family` hands the family's name, operations (with nlctrl's `GENL_CMD_CAP_*` flags) and multicast groups to `kernel/linux/generic_netlink.c`, which assigns the id (from 19) and group offset. Requests run as `genl_family_rcv_msg`: policy parse (liberal with `GENL_DONT_VALIDATE_*`), `GENL_ADMIN_PERM` check, `pre_doit`/`doit`/`post_doit`, or `start`/`dumpit`/`done` driven by the reader draining its socket; `genl_mutex` for families without `parallel_ops`. `netlink_unicast`, `genlmsg_multicast_allns` and `genl_notify` deliver to the kernel's sockets; `NETLINK_URELEASE` reaches the netlink notifier chain. |
+| `crypto_aead` `ccm(aes)` and `gcm(aes)`, `crypto_shash` `cmac(aes)` | `crypto.c` on upstream `lib/crypto/aes.c`, `aesgcm.c` and `gf128mul.c` | CCMP, GCMP (128 and 256), BIP-CMAC and BIP-GMAC; each AEAD dispatches through its `aead_alg` callbacks, as the crypto API does. FILS (`ctr(aes)` skcipher) returns `-ENOENT`, so mac80211 refuses FILS. |
 | `nla_*`, `rhashtable`, `rbtree`, `ctype`, ratelimit, `gcd`, `crc32`, ARC4 | upstream `lib/` files | `lib/crc/crc32table.h` is generated by `prepare.sh` with the host program `gen_crc32table`. |
 | `workqueue_struct`, `queue_work`, `delayed_work` | one worker thread per queue, started lazily | Ordered and unbound queues share the same model. A queue whose worker cannot start hands its work to `system_wq`; `destroy_workqueue` lets the worker finish and exit. |
 | `xarray`, `idr`, `ida`, scatterlists, bitmaps | upstream `lib/` files | Built unmodified. |
@@ -173,20 +174,62 @@ after `make linux-compatibility-fetch`).
 - The `irq` threads and `linux-events` block when nothing is pending: no polling, no periodic wakeups.
 - Smoke step 7 checks `(1af4:1005) interrupt: INTx` (virtio has MSI-X only, so it falls back to INTx).
 
+### Pages, vmemmap and page pools
+Linux inlines (`page_to_pfn`, `pfn_to_page`, `page_address`, `page_ref_*`, `compound_head`, the `page->pp` fields) run unchanged on our frames.
+- **Layout.** `SPARSEMEM_VMEMMAP` makes `pfn_to_page(pfn)` the address `vmemmap_base + pfn * sizeof(struct page)`
+  (56 bytes with this configuration, checked at build time). `vmemmap_base` is `0xFFFFEA0000000000` (PML4 entry 468, the Linux default) and
+  `page_offset_base` is the HHDM, so `page_address` and `virt_to_page` are plain arithmetic. The range is only
+  *reserved* at boot (`linux_compatibility_vmemmap_reserve`: the top-level entry, so every page map shares it, and only
+  when the shim is linked).
+- **Lazy backing.** A vmemmap page is mapped (zero-filled, NX) only when the shim hands out a frame it covers: every
+  `kmalloc` block, coherent DMA buffer and page-API allocation goes through `kernel_bridge.c`, which maps the covering
+  vmemmap pages first. One backing page holds 73 `struct page`, so it covers about 292 KiB of RAM and costs 4 KiB (1.4%) at
+  worst, and nothing for untouched memory. Backing pages are kept: they are bounded by the RAM the shim ever handed
+  out, divided by 64. Small `kmalloc` objects live in kernel-heap slabs the shim does not cover; `virt_to_page` of one is
+  arithmetic only and must not be dereferenced (no Linux code in the build does).
+- **Ownership.** Frames from `alloc_pages`, `get_free_pages`, `alloc_pages_exact`, page pools and page fragments are
+  PMM blocks tagged `MEMORY_TAG_LINUX_PAGES` (visible in `/proc/memory_tags`). Their struct page is reset at allocation
+  and the head's `_refcount` is 1; tail pages of an allocation point at the head through `compound_head`, so
+  `put_page` on any of them acts on the head. The Linux refcount is the only count: `__folio_put` (reached when
+  `put_page` drops it to zero) returns the block to the PMM, whose own reference stays 1 for the block's whole life.
+  The block length comes from the PMM block header, so there is no second record of the order. `__GFP_DMA`/`__GFP_DMA32`
+  select the PMM DMA32 zone. `__folio_put` ignores frames of another tag (the owner frees those).
+- **Page fragments.** `page_frag_alloc` follows Linux's page-count bias: one order-0 page per cache, `_refcount` raised
+  once by the bias, every fragment taking one count from it; `page_frag_free` drops one count of the head page.
+- **Page pools.** `page_pool.c` implements `page_pool_create`, `page_pool_destroy`, `page_pool_alloc_pages` and
+  `_netmems`, `page_pool_alloc_frag` and `_netmem` (the `frag_page`/`frag_users`/`frag_offset` scheme of
+  `net/core/page_pool.c`), `page_pool_put_unrefed_page` and `_netmem`, `page_pool_put_netmem_bulk`,
+  `page_pool_update_nid` and `page_pool_enable/disable_direct_recycling`. The pool's own `alloc.cache` array
+  (at most `pool_size`, 128 entries) is the free list: a recycled page is pushed, an allocation pops, so both are O(1)
+  and there is no scan. A page returns to the cache only while the pool is its sole owner (`_refcount == 1`);
+  otherwise, or when the cache is full, it is released (`put_page`). With `PP_FLAG_DMA_MAP` the page is mapped once
+  at allocation (`page->dma_addr`), synced for the device when `PP_FLAG_DMA_SYNC_DEV` is set, and unmapped when it
+  leaves the pool. `page_pool_destroy` empties the cache; a pool with pages still in flight is freed by the last
+  release (`pages_state_hold_cnt` against `pages_state_release_cnt`), so there is no polling work item.
+- **sk_buff.** `build_skb`, `napi_build_skb` and `__build_skb` set `head_frag`; releasing the head goes to the
+  page pool for a recycled pool page (`pp_recycle`) and to `page_frag_free` otherwise.
+  `skb_add_rx_frag` still copies the fragment into the linear part, then drops its page reference the same way.
+
 ### Self-tests
-The `linux-init` thread runs two checks before the initcalls; smoke step 7 expects both lines:
+The `linux-init` thread runs three checks before the initcalls; smoke step 7 expects all three lines:
 - 64 workqueues, each with its own live worker thread, run and flush one work item each, then are destroyed
   (`[linux] self-test: 64 workqueues ran their work on 64 worker threads`).
 - A storm thread keeps signalling a simulated line shared by a sleeping threaded handler and a plain one; `free_irq`
   of the sleeping one, called while it sleeps, must return only after it finished, it must never run again, and the
   other handler must keep running (`[linux] self-test: free_irq during an interrupt storm waited for the sleeping handler`).
+- `page_self_test` (`page.c`): the vmemmap backing grows by at most the pages a fresh 64-page block needs, and is kept
+  when the block is freed and allocated again; fragment refcounts balance to zero and free the page; a page pool (DMA-mapped, 3 slots) allocates, recycles
+  into its cache, releases a page that another owner still holds, hands out fragments of one page, and is destroyed
+  with one page still in flight, which the last release frees; the block count of the `linux_pages` tag returns to its
+  start (`[linux] self-test: page pool, fragments and lazy vmemmap backing`).
 
 ### Firmware
 - `request_firmware(name)` reads `/lib/firmware/<name>` through the VFS. This is the same path and name scheme as Linux,
   so `linux-firmware` files can be used unchanged.
 - `request_firmware_nowait` runs the load on `system_wq`.
-- Today the VFS root is a ramfs filled from Limine modules, so files exist only if they are packed into the ISO.
-- Firmware loads from disk once H5 brings ext4/FAT. Until then, ticket 1.4 packs firmware files as Limine modules.
+- The VFS root is a ramfs filled from Limine modules: a module whose command line is `firmware:<name>` becomes
+  `/lib/firmware/<name>` (`kernel/core/main.c`). The Linux-compat ISO packs `regulatory.db` this way.
+- Loading from the root disk comes with the H5 root filesystem.
 - `linux-firmware` has its own per-file licenses. Like the kernel source, it is fetched at build time, only the files
   a driver needs, and is never committed.
 
@@ -197,25 +240,35 @@ The `linux-init` thread runs two checks before the initcalls; smoke step 7 expec
 - At boot `mac80211_hwsim` creates two radios (`phy0`, `phy1`) with station interfaces `wlan0` and `wlan1`, plus the
   `hwsim0` radiotap monitor.
 - **Bridge to `kernel/net`.** `register_netdevice` registers every `ARPHRD_ETHER` netdev as an OcarinaOs network
-  interface (`linux_compatibility_network_register`, driver name `linux`), so `wlan0` and `wlan1` appear as further
-  `eth<N>` interfaces next to the native NICs. No `kernel/net` change was needed: the bridge uses `network_interface_register`.
+  interface under its own name (`linux_compatibility_network_register`, driver name `linux`), so `wlan0` and `wlan1`
+  appear next to the native NICs. The netdev's ifindex is the interface's: kernel and shim interfaces share one index
+  space, and other netdevs (the `hwsim0` monitor) take an index from the same counter. A by-index xarray serves
+  `__dev_get_by_index`. `register_netdevice` sends `NETDEV_POST_INIT` (cfg80211 sets `wdev->netdev` there) before
+  `NETDEV_REGISTER`.
+  - Up and down: a new netdev starts down. `SIOCSIFFLAGS` or `RTM_NEWLINK` with `IFF_UP` calls the interface's
+    `set_up`, which runs `dev_open` or `dev_close` under rtnl (`linux_compatibility_network_open`, by ifindex, since
+    the netdev may be gone after a sleep). `dev_open` follows Linux `__dev_open`: `NETDEV_PRE_UP`, `ndo_validate_addr`,
+    `ndo_open`, `IFF_UP`, `ndo_set_rx_mode`, `NETDEV_UP`; the new state goes back to `kernel/net`.
   - Send: the interface's `send` builds an `sk_buff` and calls `dev_queue_xmit` (`linux_compatibility_network_transmit`).
   - Receive: `netif_receive_skb` copies the frame, with the Ethernet header that `eth_type_trans` pulled, into
     `network_interface_receive_deferred`; the network thread processes it later, so `kernel/net` never runs inside
     mac80211's RCU section or on `linux-events`, and a hwsim frame delivered during a send cannot re-enter the stack.
   - Link: up when the netdev is running and has carrier. Carrier changes, `dev_close` and unregister call
     `linux_compatibility_network_link_changed()`, which wakes the network thread to refresh the link (DHCP starts on
-    link up). The interface is marked interrupt-driven, so it costs no per-tick polling. On unregister the interface
-    stays (kernel/net has no removal) but loses its netdev and its link.
-- **Regulatory database.** cfg80211 asks for `/lib/firmware/regulatory.db`; it is not packed yet, so cfg80211 logs
-  `failed to load regulatory.db` and uses the world domain (`00`).
-- **Not done yet (ticket 3.2):** `AF_NETLINK` sockets in the Linux personality. Generic netlink families register in the
-  shim (`nl80211` id 19, `MAC80211_HWSIM` id 20), but no userspace socket reaches them, so `iw`, `wpa_supplicant` and
-  `hostapd` cannot run yet and nothing brings `wlan0` up. The planned shape: `kernel/linux/netlink_socket.c` implements
-  the socket (bind, sendmsg/recvmsg, multicast membership, `NETLINK_EXT_ACK`), hands requests to a shim entry point that
-  runs the family's `doit`/`dumpit` under the kernel lock, and replaces `netlink_unicast`/`genlmsg_multicast_allns` in
-  `netlink.c` with delivery to those sockets. rtnetlink (`RTM_NEWLINK`, `SIOCSIFFLAGS`) is needed too, to bring the
-  interface up.
+    link up). The interface is marked interrupt-driven, so it costs no per-tick polling. Unregistering the netdev
+    removes the interface (`network_interface_unregister`: address, routes, DHCP client, queued frames, `RTM_DELLINK`).
+- **Regulatory database.** cfg80211 loads `/lib/firmware/regulatory.db` through `request_firmware`; the Linux-compat ISO
+  packs it from the Ubuntu `wireless-regdb` package, fetched at build time. Unsigned use is allowed
+  (`CONFIG_CFG80211_REQUIRE_SIGNED_REGDB=n`); `iw reg set DE` checks it in smoke step 14.
+- **Generic netlink to userspace.** `nl80211` (id 19) and `MAC80211_HWSIM` (id 20) are reached from `NETLINK_GENERIC`
+  sockets (`kernel/linux/netlink_socket.c`, [linux-abi.md](../linux-abi.md#sockets)); `iw dev` lists `wlan0` and
+  `wlan1` in smoke step 14. A user thread that calls into the shim (a netlink request, `SIOCSIFFLAGS`, a transmit) gets
+  a temporary `task_struct` for the call (`linux_compatibility_call_enter`/`_leave`); one spare is kept, so it costs no
+  allocation per call.
+- **Association.** Unmodified Ubuntu `hostapd` and `wpa_supplicant` associate the two radios (WPA2-PSK with CCMP, WPA3-SAE
+  with GCMP and PMF). Both use nl80211 control-port frames for EAPOL, so no EAPOL passes through the netdev; their
+  AF_PACKET l2_packet socket and busybox `udhcpd` use `kernel/linux/packet_socket.c`. A netdev that asks for per-CPU
+  statistics (`pcpu_stat_type`, as mac80211 does) gets them in `register_netdevice`, as `net/core/dev.c` does.
 
 ## Proof: why virtio-rng, not bochs DRM
 - **virtio-rng exercises the whole stage-1 surface with little code:**
@@ -254,10 +307,13 @@ make test                         # smoke steps 7 (virtio-rng) and 14 (Wi-Fi) bo
     - `[PCI] 00:03.0 (1af4:1005) interrupt: INTx`
 - **Smoke step 14** boots the same ISO with no NIC (`-nic none`) and checks that cfg80211 and `mac80211_hwsim` register
   their netlink families, that `phy0`/`phy1` select `minstrel_ht`, that `wlan0`/`wlan1` register, and that `wlan1`
-  became an OcarinaOs interface (`(linux) MAC=02:00:00:00:01:00`). It is skipped like step 7.
-- **Wi-Fi driver build check:** `make linux-compatibility-wifi-drivers` compiles iwlwifi, rtw88, rtw89 and mt76.
-  `upstream/kbuild_objects.sh` reads their Kbuild Makefiles with `upstream/linux.config` to list the files, so a new
-  chip only needs its `CONFIG_` option.
+  became an OcarinaOs interface (`(linux) MAC=02:00:00:00:01:00`). Its test disk then sets the country (`regulatory.db`),
+  starts `hostapd` and `wpa_supplicant` for a WPA2-PSK and a WPA3-SAE round, and pings across after the DHCP lease
+  ([testing.md](../testing.md)). It is skipped like step 7.
+- **Real Wi-Fi drivers:** `upstream/kbuild_objects.sh` reads their Kbuild Makefiles with `upstream/linux.config` and
+  writes `third_party/linux/build/wifi_drivers.mk`: the file list and each file's `KBUILD_MODNAME` (its composite object,
+  such as `rtw88_8822ce` or `iwlmvm`), so a new chip only needs its `CONFIG_` option. all four are linked into
+  the ISO as well (rtw88, rtw89, iwlwifi, mt76), see ticket 3.6.
 - **Adding an upstream driver:**
   1. Add its directory to `LINUX_UPSTREAM_SPARSE_PATHS`.
   2. Add its `.c` files to `LINUX_UPSTREAM_SOURCES`.
@@ -290,12 +346,12 @@ Each ticket lists what it needs, what to build, and how it is checked.
   handlers run on per-line `irq` threads, and the per-tick polling is gone (see "Interrupts").
   - Still open: MSI-X with several vectors (`CONFIG_PCI_MSI=y`, `pci_alloc_irq_vectors`, `pci_irq_vector`) for
     iwlwifi's per-queue interrupts.
-- [ ] 1.4 **Firmware files.**
+- [ ] 1.4 **Firmware files.** Partly done 2026-12-14: Limine modules named `firmware:<name>` appear as `/lib/firmware/<name>`, and `regulatory.db` loads that way (smoke step 14). Open: the `linux-firmware` files of the real drivers (ticket 3.6).
   - Fetch the needed `linux-firmware` files at build time.
   - Interim: pack them as Limine modules under `/lib/firmware`. Final: load from the H5 root filesystem.
   - Check: a test driver loads a named file with `request_firmware`.
 - [ ] 1.5 **Shared helpers from H3.**
-  - Back the bridge's coherent DMA with `kernel/mm/dma.c` (`dma_allocate`, `dma_memory_barrier`).
+  - Back the bridge's coherent DMA with `kernel/mm/dma.c` (`dma_allocate`, `dma_memory_barrier`). Done with REV-15.
   - Back `udelay` with `poll_delay_microseconds` (`hal/cpu/poll.h`).
   - Back the H1 wait queue with `thread_block`/`thread_wake`.
 - [ ] 1.6 **PCIe ECAM.** Needs H1 MCFG.
@@ -313,7 +369,7 @@ framebuffer.
   - `drivers/gpu/drm/ttm`.
 - [ ] 2.2 **Shim API for that infrastructure:**
   - Locking and data structures: `ww_mutex`, `rbtree` + interval tree, `rhashtable`, real `struct page` array.
-  - Memory: `vmap`/`vunmap`, PAT write-combining (`ioremap_wc`, `set_memory_wc`/`uc`, `pgprot_writecombine`),
+  - Memory: `vmap`/`vunmap`, PAT write-combining for pages and user mappings (`set_memory_wc`/`uc`, `pgprot_writecombine`),
     `dma_map_sg`/`sg_table`, `shmem_file_setup` for GEM.
   - Threads and time: `kthread_*`, `hrtimer` on the LAPIC timer, `pm_runtime` stubs.
   - Interfaces: `debugfs` stubs, `i2c_adapter` for DDC, backlight and hwmon registration.
@@ -335,22 +391,31 @@ framebuffer.
 - [x] 3.1 **Networking surface in the shim.** Done 2026-12-12: linear `sk_buff`, `net_device`, rtnl, notifiers, one
   network namespace, and the bridge to the `kernel/net` interface layer. Still open: NAPI, page-fragment `sk_buff`s,
   `rfkill` (needed by real drivers).
-- [ ] 3.2 **netlink to userspace.** Partly done 2026-12-12: the generic netlink family registry exists. Open:
-  `AF_NETLINK` sockets in `kernel/linux/`, the nlctrl family, `doit`/`dumpit` dispatch, rtnetlink (see "Networking and
-  Wi-Fi").
-- [x] 3.3 **Crypto.** Done 2026-12-12 for CCMP and BIP-CMAC: a minimal crypto API (`crypto.c`) on upstream
-  `lib/crypto` AES. Open: GCMP/GMAC (`gcm(aes)`), which needs upstream `crypto/gcm.c` or a `lib/crypto/aesgcm.c` wrapper.
-- [x] 3.4 **Upstream cfg80211 and mac80211.** Done 2026-12-12: built unmodified and linked. Open: pack `regulatory.db`.
-- [ ] 3.5 **`mac80211_hwsim`, the QEMU test vehicle.** Partly done 2026-12-12.
+- [x] 3.2 **netlink to userspace.** Done 2026-12-13: `AF_NETLINK` sockets, nlctrl, `doit`/`dumpit` dispatch into the
+  shim, rtnetlink requests, `dev_open`, one shared ifindex space (see "Networking and Wi-Fi").
+- [x] 3.3 **Crypto.** Done 2026-12-12 for CCMP and BIP-CMAC, 2026-12-14 for GCMP and BIP-GMAC: a minimal crypto API (`crypto.c`) on upstream
+  `lib/crypto` AES and AES-GCM. FILS (`ctr(aes)`) is not provided.
+- [x] 3.4 **Upstream cfg80211 and mac80211.** Done 2026-12-12: built unmodified and linked. `regulatory.db` is packed into the ISO since 2026-12-14.
+- [x] 3.5 **`mac80211_hwsim`, the QEMU test vehicle.** Done 2026-12-14.
   - Check 1 (in kernel): two radios register and their station interfaces join the OcarinaOs network stack (smoke
-    step 14). A scan needs a userspace trigger (ticket 3.2).
-  - Check 2: hostapd (WPA2-PSK) on `phy0`, wpa_supplicant on `phy1`, DHCP and ping across. Needs ticket 3.2.
-- [ ] 3.6 **Real drivers on real hardware.** Partly done 2026-12-12: `iwlwifi` + `iwlmvm` (Intel 7000 to AX210/BE
-  through mvm), `rtw88` (8822CE), `rtw89` (8852AE) and `mt76` (MT7921E) build unmodified against the shim: 146 files,
-  `make linux-compatibility-wifi-drivers`, checked by the smoke test's build step. They are not linked yet: 79 symbols are missing,
-  mainly NAPI and page pools, `kthread_*`, `dma_pool_*`, managed PCI (`pcim_*`), `pci_get_device`/PM/reset,
-  `devm_request_threaded_irq`, `seq_file`, `sort`/`bsearch`. Then each driver needs its PCI IDs in
-  `delegated_devices[]`, its firmware (ticket 1.4) and, for iwlwifi, MSI-X with several vectors (ticket 1.3).
+    step 14), `ip link set wlan0 up` opens it and `iw dev` lists both over nl80211.
+  - Check 2: done 2026-12-14. `hostapd` on `wlan0` (`phy0`), `wpa_supplicant` on `wlan1` (`phy1`): WPA2-PSK with CCMP, then WPA3-SAE with management frame protection and GCMP; busybox `udhcpd` leases to the kernel DHCP client and `ping -I wlan1` crosses the link (smoke step 14).
+- [ ] 3.6 **Real drivers on real hardware.** Partly done 2026-12-14 (QEMU has none of these chips).
+  - `rtw88` (RTL8822CE) and `rtw89` (RTL8852AE) are **linked** into the Linux-compat ISO, their PCI IDs are in
+    `delegated_devices[]`, and their PCI drivers register at boot (`[linux] pci: driver rtw88_8822ce registered`,
+    `rtw89_8852ae`, smoke step 14). The shim gained what they call: NAPI (`napi.c`, polls on `linux-events`),
+    `alloc_netdev_dummy`, devres IRQs, PCIe capability access, PCI power states and wake, `netif_device_attach`/
+    `detach`, upstream `lib/sort.c` and `lib/bcd.c`. Neither driver reference-counts pages: received frames are
+    copied into new skbs.
+  - `iwlwifi` + `iwlmvm` (Intel 7000 to AX210) and `mt76` (MT7921E) are **linked** too since 2026-12-14 (part b); their PCI
+    drivers register at boot (`[linux] pci: driver iwlwifi registered`, `mt7921e`, smoke step 14). Part a added `kthread.c`,
+    `seq_file.c`, `dma_pool_*`, `dmam_*`, `dma_map_sg_attrs`, PCI hot remove and rescan, `pci_reset_function`,
+    `pci_assign_resource`, `pcim_iomap*`, `kobject_uevent_env`, `dump_stack`, `devm_kasprintf` and about 40 more symbols.
+    Part b added the real `struct page` (see "Pages, vmemmap and page pools"): lazily backed vmemmap, `get_page`/`put_page`,
+    `page_frag_*`, `page_pool_*`, `build_skb` and `napi_build_skb`. Intel adapters are delegated by class (0x0280 from
+    vendor 8086; iwlwifi's own ID table picks the chip), MT7921E/MT7922/MT7920 by device ID. QEMU has no Intel or MediaTek
+    Wi-Fi device, so both are **linked, untested on real hardware**.
+  - Every driver needs its firmware (ticket 1.4); iwlwifi also needs MSI-X with several vectors (ticket 1.3).
 
 ### Real-hardware test procedure (ticket 3.6)
 1. `make linux-compatibility-fetch && make linux-compatibility-iso`; write
@@ -366,9 +431,7 @@ framebuffer.
 
 ## Known limitations
 - Linux drivers get one interrupt per device (MSI or INTx); MSI-X with several vectors is ticket 1.3's open part.
-- No `AF_NETLINK` sockets yet, so Wi-Fi cannot be configured from userspace (ticket 3.2).
-- `vmalloc` is physically contiguous. `struct page` is a handle, not a structure.
-- `get_random_*` is not cryptographic yet.
+- `vmalloc` is physically contiguous. `struct page` exists for frames the shim hands out (see "Pages, vmemmap and page pools"), not for small `kmalloc` objects. `skb_add_rx_frag` copies the fragment.
 - DMA is identity-mapped. Masks below 32 bits are refused. There is no IOMMU and no bounce buffering.
 - `iounmap` leaves the mapping in place.
 - Each workqueue has one worker. sysfs and uevents are accepted and dropped.

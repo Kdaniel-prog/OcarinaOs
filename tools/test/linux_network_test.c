@@ -4,12 +4,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <linux/genetlink.h>
+#include <linux/if_ether.h>
 #include <linux/netlink.h>
+#include <net/if_arp.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <netinet/icmp6.h>
 #include <netinet/ip_icmp.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -20,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/timex.h>
@@ -44,9 +50,26 @@
 #define HOST_ECHO_PORT         7
 #define DROP_PERCENT_PATH      "/proc/sys/net/ipv4/tcp_ocarina_debug_drop_percent"
 #define CHUNK_SIZE             16384
+#define THROUGHPUT_TRANSFER    (256u * 1024 * 1024)
+#define THROUGHPUT_CHUNK       65536
+#define THROUGHPUT_FLOOR       10.0     /* MiB/s over loopback: about a third of QEMU without KVM, which runs two boots at once */
+#define LOSS_SLOWDOWN_LIMIT    3.0
+#define DEFAULT_TCP_BUFFER     131072
+#define LOOPBACK_WINDOW_SHIFT  7        /* Linux: ilog2(tcp_rmem[2] = 6 MiB) - 15 */
 #define REFUSED_PORT           9
 #define NETLINK_BUFFER         8192
 #define NETLINK_WAIT_MS        15000
+#define NETLINK_PAYLOAD        128
+#define ETH0_INDEX             2
+#define ETH0_PREFIX_LENGTH     24
+#define DHCP_ROUTE_METRIC      100
+#define TEST_NETWORK           "192.0.2.0"   /* RFC 5737 TEST-NET-1 */
+#define TEST_NETWORK6          "2001:db8::"  /* RFC 3849 documentation prefix */
+#define DISCIPLINE_PPM         500
+#define DISCIPLINE_WAIT_NS     500000000L
+#define DISCIPLINE_GAIN_MINIMUM_NS 150000      /* 500 ppm of 500 ms is 250 us */
+#define DISCIPLINE_GAIN_MAXIMUM_NS 350000
+#define PLL_OFFSET_US          1000
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-NET-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -397,9 +420,87 @@ static const char *host_echo_failure(void) {
     int socket_descriptor = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in echo = address_of(HOST_ECHO_ADDRESS, HOST_ECHO_PORT);
     if (connect(socket_descriptor, (struct sockaddr *)&echo, sizeof(echo)) != 0) { close(socket_descriptor); return "connect to the host echo service"; }
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
     int matches = transfer_matches(socket_descriptor, socket_descriptor, HOST_TRANSFER);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    double seconds = (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
+    printf("[tcp] 64 MiB echoed through the host (slirp): %.1f MiB/s each way\n", seconds > 0 ? 64.0 / seconds : 0.0);
     close(socket_descriptor);
     return matches ? NULL : "64 MiB echo through the host differs";
+}
+
+static const char *tcp_info_failure(void) {
+    int client, server;
+    if (connected_pair(&client, &server) != 0) return "loopback connect for TCP_INFO";
+    struct tcp_info info;
+    socklen_t length = sizeof(info);
+    char byte = 'x';
+    const char *failure = NULL;
+    if (send(client, &byte, 1, 0) != 1 || recv(server, &byte, 1, 0) != 1) failure = "one byte before TCP_INFO";
+    else if (getsockopt(client, IPPROTO_TCP, TCP_INFO, &info, &length) != 0 || length != sizeof(info)) failure = "getsockopt TCP_INFO";
+    else if (info.tcpi_state != TCP_ESTABLISHED) failure = "TCP_INFO state is not ESTABLISHED";
+    else if ((info.tcpi_options & (TCPI_OPT_TIMESTAMPS | TCPI_OPT_SACK | TCPI_OPT_WSCALE)) != (TCPI_OPT_TIMESTAMPS | TCPI_OPT_SACK | TCPI_OPT_WSCALE))
+        failure = "timestamps, SACK and window scaling not negotiated";
+    else if (info.tcpi_snd_wscale != LOOPBACK_WINDOW_SHIFT || info.tcpi_rcv_wscale != LOOPBACK_WINDOW_SHIFT) failure = "window scale is not 7";
+    else if (!info.tcpi_snd_mss || info.tcpi_snd_cwnd < 2 || !info.tcpi_rtt || !info.tcpi_rto) failure = "TCP_INFO MSS, cwnd or RTT empty";
+    close(client);
+    close(server);
+    return failure;
+}
+
+typedef struct { int socket_descriptor; size_t length; } stream_t;
+
+static void *send_stream(void *argument) {
+    static uint8_t chunk[THROUGHPUT_CHUNK];
+    stream_t *stream = argument;
+    size_t sent = 0;
+    while (sent < stream->length) {
+        size_t piece = stream->length - sent < sizeof(chunk) ? stream->length - sent : sizeof(chunk);
+        ssize_t written = send(stream->socket_descriptor, chunk, piece, MSG_NOSIGNAL);
+        if (written <= 0) break;
+        sent += (size_t)written;
+    }
+    shutdown(stream->socket_descriptor, SHUT_WR);
+    return NULL;
+}
+
+/* MiB/s of one timed loopback transfer (0 on failure); receive_buffer gets the receiver's SO_RCVBUF at the end. */
+static double timed_transfer(size_t length, int *receive_buffer) {
+    static uint8_t buffer[THROUGHPUT_CHUNK];
+    int client, server;
+    if (connected_pair(&client, &server) != 0) return 0;
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    stream_t stream = { client, length };
+    pthread_t thread;
+    pthread_create(&thread, NULL, send_stream, &stream);
+    size_t received = 0;
+    ssize_t piece;
+    while ((piece = recv(server, buffer, sizeof(buffer), 0)) > 0) received += (size_t)piece;
+    pthread_join(thread, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    socklen_t option_length = sizeof(*receive_buffer);
+    getsockopt(server, SOL_SOCKET, SO_RCVBUF, receive_buffer, &option_length);
+    close(client);
+    close(server);
+    double seconds = (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
+    return received == length && seconds > 0 ? (double)length / 1048576.0 / seconds : 0;
+}
+
+static const char *throughput_failure(void) {
+    int receive_buffer = 0, lossy_buffer = 0;
+    double clean = timed_transfer(THROUGHPUT_TRANSFER, &receive_buffer);
+    write_text(DROP_PERCENT_PATH, "1");
+    double lossy = timed_transfer(THROUGHPUT_TRANSFER, &lossy_buffer);
+    write_text(DROP_PERCENT_PATH, "0");
+    printf("[tcp] 256 MiB over loopback: %.1f MiB/s, %.1f MiB/s with 1%% loss, receive buffer grew to %d\n", clean, lossy, receive_buffer);
+    if (clean == 0) return "256 MiB loopback transfer";
+    if (clean < THROUGHPUT_FLOOR) return "loopback throughput below the floor";
+    if (receive_buffer <= DEFAULT_TCP_BUFFER) return "receive buffer was not auto-tuned";
+    if (lossy == 0) return "256 MiB transfer with 1% loss";
+    if (lossy * LOSS_SLOWDOWN_LIMIT < clean) return "1% loss slows the transfer more than 3 times";
+    return NULL;
 }
 
 static void test_tcp(void) {
@@ -410,6 +511,8 @@ static void test_tcp(void) {
         write_text(DROP_PERCENT_PATH, "0");
         if (failure) failure = "transfer with 5% segment loss";
     }
+    if (!failure) failure = tcp_info_failure();
+    if (!failure) failure = throughput_failure();
     if (!failure) failure = refused_connect_failure();
     if (!failure) failure = host_echo_failure();
     report("TCP", failure == NULL, failure);
@@ -457,9 +560,45 @@ static const char *clock_adjust_failure(void) {
     return NULL;
 }
 
+/* How far CLOCK_REALTIME is ahead of CLOCK_MONOTONIC, in nanoseconds. */
+static long long realtime_lead(void) {
+    struct timespec real, monotonic;
+    clock_gettime(CLOCK_REALTIME, &real);
+    clock_gettime(CLOCK_MONOTONIC, &monotonic);
+    return (real.tv_sec - monotonic.tv_sec) * 1000000000LL + real.tv_nsec - monotonic.tv_nsec;
+}
+
+/* A 1000 us offset under STA_PLL is slewed off as phase >> (SHIFT_PLL + constant) per second, so it shrinks but stays. */
+static const char *clock_phase_lock_failure(void) {
+    struct timex lock = { .modes = ADJ_STATUS | ADJ_OFFSET, .status = STA_PLL, .offset = PLL_OFFSET_US }, read_back = { .modes = 0 };
+    if (adjtimex(&lock) < 0) return "ADJ_STATUS STA_PLL with ADJ_OFFSET";
+    sleep(1);
+    adjtimex(&read_back);
+    struct timex clear = { .modes = ADJ_OFFSET, .offset = 0 }, unlock = { .modes = ADJ_STATUS | ADJ_FREQUENCY, .status = 0, .freq = 0 };
+    adjtimex(&clear);
+    adjtimex(&unlock);
+    if (!(read_back.status & STA_PLL)) return "STA_PLL does not read back";
+    return read_back.offset > 0 && read_back.offset < PLL_OFFSET_US ? NULL : "the STA_PLL offset did not decay after 1 s";
+}
+
+/* ADJ_FREQUENCY makes CLOCK_REALTIME run faster than CLOCK_MONOTONIC by that many parts per million. */
+static const char *clock_discipline_failure(void) {
+    struct timex fast = { .modes = ADJ_FREQUENCY, .freq = DISCIPLINE_PPM << 16 }, normal = { .modes = ADJ_FREQUENCY, .freq = 0 };
+    long long before = realtime_lead();
+    if (adjtimex(&fast) < 0) return "ADJ_FREQUENCY";
+    struct timespec wait = { 0, DISCIPLINE_WAIT_NS };
+    nanosleep(&wait, NULL);
+    long long gained = realtime_lead() - before;
+    adjtimex(&normal);
+    if (fast.freq != DISCIPLINE_PPM << 16) return "ADJ_FREQUENCY does not read back";
+    if (gained < DISCIPLINE_GAIN_MINIMUM_NS || gained > DISCIPLINE_GAIN_MAXIMUM_NS) return "500 ppm did not gain about 250 us in 500 ms";
+    return clock_phase_lock_failure();
+}
+
 static void test_clock(void) {
     const char *failure = clock_step_failure();
     if (!failure) failure = clock_adjust_failure();
+    if (!failure) failure = clock_discipline_failure();
     report("CLOCK", failure == NULL, failure);
 }
 
@@ -494,6 +633,116 @@ static int set_interface_up(int socket_descriptor, const char *name, int up) {
     return ioctl(socket_descriptor, SIOCSIFFLAGS, &request);
 }
 
+/* ── rtnetlink requests: RTM_NEWADDR/DELADDR, RTM_NEWROUTE/DELROUTE, RTM_NEWLINK ── */
+
+typedef struct {
+    struct nlmsghdr header;
+    char            payload[NETLINK_PAYLOAD];
+} netlink_request_t;
+
+static void *request_begin(netlink_request_t *request, uint16_t type, uint16_t flags, size_t body_length) {
+    memset(request, 0, sizeof(*request));
+    request->header.nlmsg_len = NLMSG_LENGTH(body_length);
+    request->header.nlmsg_type = type;
+    request->header.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | flags;
+    return NLMSG_DATA(&request->header);
+}
+
+static void attribute_add(netlink_request_t *request, uint16_t type, const void *data, size_t length) {
+    struct rtattr *attribute = (struct rtattr *)((char *)&request->header + NLMSG_ALIGN(request->header.nlmsg_len));
+    attribute->rta_type = type;
+    attribute->rta_len = RTA_LENGTH(length);
+    memcpy(RTA_DATA(attribute), data, length);
+    request->header.nlmsg_len = NLMSG_ALIGN(request->header.nlmsg_len) + RTA_ALIGN(attribute->rta_len);
+}
+
+/* Sends the request and returns the error of its NLMSG_ERROR acknowledgement: 0 or a negative errno. */
+static int netlink_acknowledged(int netlink, netlink_request_t *request) {
+    static char buffer[NETLINK_BUFFER];
+    static uint32_t sequence;
+    request->header.nlmsg_seq = ++sequence;
+    if (send(netlink, request, request->header.nlmsg_len, 0) < 0) return -errno;
+    for (;;) {
+        ssize_t length = recv(netlink, buffer, sizeof(buffer), 0);
+        if (length <= 0) return -EIO;
+        for (struct nlmsghdr *header = (struct nlmsghdr *)buffer; NLMSG_OK(header, length); header = NLMSG_NEXT(header, length))
+            if (header->nlmsg_type == NLMSG_ERROR && header->nlmsg_seq == sequence) return ((struct nlmsgerr *)NLMSG_DATA(header))->error;
+    }
+}
+
+static int address_request(int netlink, uint16_t type, uint16_t flags, const char *address_text) {
+    netlink_request_t request;
+    struct ifaddrmsg *message = request_begin(&request, type, flags, sizeof(*message));
+    *message = (struct ifaddrmsg){ .ifa_family = AF_INET, .ifa_prefixlen = ETH0_PREFIX_LENGTH, .ifa_index = ETH0_INDEX };
+    struct in_addr address = { inet_addr(address_text) };
+    attribute_add(&request, IFA_LOCAL, &address, sizeof(address));
+    attribute_add(&request, IFA_ADDRESS, &address, sizeof(address));
+    return netlink_acknowledged(netlink, &request);
+}
+
+typedef struct {
+    uint16_t    type;
+    uint16_t    flags;
+    const char *destination;
+    uint8_t     prefix_length;
+} route_change_t;
+
+/* A route on eth0 through the QEMU gateway with the DHCP metric. */
+static int route_request(int netlink, const route_change_t *change) {
+    netlink_request_t request;
+    struct rtmsg *message = request_begin(&request, change->type, change->flags, sizeof(*message));
+    *message = (struct rtmsg){ .rtm_family = AF_INET, .rtm_dst_len = change->prefix_length, .rtm_table = RT_TABLE_MAIN,
+                               .rtm_protocol = RTPROT_BOOT, .rtm_scope = RT_SCOPE_UNIVERSE, .rtm_type = RTN_UNICAST };
+    struct in_addr destination = { inet_addr(change->destination) }, gateway = { inet_addr("10.0.2.2") };
+    uint32_t interface_index = ETH0_INDEX, metric = DHCP_ROUTE_METRIC;
+    if (change->prefix_length) attribute_add(&request, RTA_DST, &destination, sizeof(destination));
+    attribute_add(&request, RTA_GATEWAY, &gateway, sizeof(gateway));
+    attribute_add(&request, RTA_OIF, &interface_index, sizeof(interface_index));
+    attribute_add(&request, RTA_PRIORITY, &metric, sizeof(metric));
+    return netlink_acknowledged(netlink, &request);
+}
+
+static int link_request(int netlink, int up) {
+    netlink_request_t request;
+    struct ifinfomsg *message = request_begin(&request, RTM_NEWLINK, 0, sizeof(*message));
+    *message = (struct ifinfomsg){ .ifi_family = AF_UNSPEC, .ifi_index = ETH0_INDEX, .ifi_flags = up ? IFF_UP : 0, .ifi_change = IFF_UP };
+    return netlink_acknowledged(netlink, &request);
+}
+
+/* Removing eth0's address drops its routes as in Linux, so the default route is put back by RTM_NEWROUTE. */
+static const char *netlink_address_failure(int netlink) {
+    if (address_request(netlink, RTM_DELADDR, 0, "10.0.2.15") != 0) return "RTM_DELADDR eth0 10.0.2.15";
+    if (address_request(netlink, RTM_DELADDR, 0, "10.0.2.15") != -EADDRNOTAVAIL) return "a second RTM_DELADDR is not EADDRNOTAVAIL";
+    if (address_request(netlink, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, "10.0.2.15") != 0) return "RTM_NEWADDR eth0 10.0.2.15";
+    if (address_request(netlink, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, "10.0.2.15") != -EEXIST) return "a second RTM_NEWADDR is not EEXIST";
+    if (address_request(netlink, RTM_NEWADDR, NLM_F_CREATE, "10.0.2.99") != -EBUSY) return "a second IPv4 address is not EBUSY";
+    route_change_t default_route = { RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, "0.0.0.0", 0 };
+    if (route_request(netlink, &default_route) != 0 || !default_route_present()) return "RTM_NEWROUTE default via 10.0.2.2";
+    default_route.flags = NLM_F_CREATE | NLM_F_EXCL;
+    return route_request(netlink, &default_route) == -EEXIST ? NULL : "an existing route with NLM_F_EXCL is not EEXIST";
+}
+
+static const char *netlink_route_failure(int netlink) {
+    route_change_t test_route = { RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, TEST_NETWORK, 24 };
+    if (route_request(netlink, &test_route) != 0) return "RTM_NEWROUTE 192.0.2.0/24";
+    char text[FILE_TEXT_LIMIT * 4];
+    int listed = read_text("/proc/net/route", text, sizeof(text)) > 0 && strstr(text, "eth0\t000200C0\t0202000A") != NULL;
+    test_route.type = RTM_DELROUTE;
+    test_route.flags = 0;
+    if (route_request(netlink, &test_route) != 0) return "RTM_DELROUTE 192.0.2.0/24";
+    if (!listed) return "/proc/net/route lacks the RTM_NEWROUTE route";
+    return route_request(netlink, &test_route) == -ESRCH ? NULL : "a second RTM_DELROUTE is not ESRCH";
+}
+
+static const char *netlink_request_failure(void) {
+    int netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (netlink < 0) return "AF_NETLINK socket";
+    const char *failure = netlink_address_failure(netlink);
+    if (!failure) failure = netlink_route_failure(netlink);
+    close(netlink);
+    return failure;
+}
+
 /* Reads notifications until an RTM_NEWADDR for the interface index arrives or the wait ends. */
 static int address_notification_seen(int netlink, int index) {
     static char buffer[NETLINK_BUFFER];
@@ -509,24 +758,477 @@ static int address_notification_seen(int netlink, int index) {
     return 0;
 }
 
-/* Taking eth0 down and up restarts DHCP, which announces the address again on RTMGRP_IPV4_IFADDR. */
+static int interface_is_up(int socket_descriptor, const char *name) {
+    struct ifreq request;
+    return interface_ioctl(socket_descriptor, SIOCGIFFLAGS, name, &request) == 0 && (request.ifr_flags & IFF_UP);
+}
+
+/* Taking eth0 down (RTM_NEWLINK) and up (SIOCSIFFLAGS) restarts DHCP, which announces the address on RTMGRP_IPV4_IFADDR. */
 static const char *netlink_notification_failure(void) {
     int netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     struct sockaddr_nl local = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR };
     if (netlink < 0 || bind(netlink, (struct sockaddr *)&local, sizeof(local)) != 0) return "AF_NETLINK socket or bind";
     int control = socket(AF_INET, SOCK_DGRAM, 0);
-    int flapped = set_interface_up(control, "eth0", 0) == 0 && set_interface_up(control, "eth0", 1) == 0;
-    int seen = flapped && address_notification_seen(netlink, 2);
+    int down = link_request(netlink, 0) == 0 && !interface_is_up(control, "eth0");
+    int up = down && set_interface_up(control, "eth0", 1) == 0;
+    int seen = up && address_notification_seen(netlink, ETH0_INDEX);
     close(control);
     close(netlink);
-    if (!flapped) return "SIOCSIFFLAGS down and up on eth0";
+    if (!down) return "RTM_NEWLINK did not take eth0 down";
+    if (!up) return "SIOCSIFFLAGS up on eth0";
     return seen ? NULL : "no RTM_NEWADDR for eth0 after it came back up";
+}
+
+/* ── IPv6: ICMPv6, UDP and TCP over ::1, dual stack, SLAAC, rtnetlink ── */
+
+static struct sockaddr_in6 address6_of(const char *text, int port) {
+    struct sockaddr_in6 address = { .sin6_family = AF_INET6, .sin6_port = htons(port) };
+    inet_pton(AF_INET6, text, &address.sin6_addr);
+    return address;
+}
+
+/* A raw ICMPv6 socket: the kernel fills the checksum (RFC 3542 3.1) and also hands back our own echo request on ::1. */
+static int ping6(const char *destination_text, int sequence) {
+    int socket_descriptor = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+    if (socket_descriptor < 0) return 0;
+    struct icmp6_hdr request = { .icmp6_type = ICMP6_ECHO_REQUEST };
+    request.icmp6_id = htons(PING_IDENTIFIER);
+    request.icmp6_seq = htons(sequence);
+    struct sockaddr_in6 destination = address6_of(destination_text, 0);
+    int replied = 0;
+    if (sendto(socket_descriptor, &request, sizeof(request), 0, (struct sockaddr *)&destination, sizeof(destination)) > 0) {
+        struct pollfd waiter = { .fd = socket_descriptor, .events = POLLIN };
+        struct icmp6_hdr reply;
+        while (!replied && poll(&waiter, 1, PING_TIMEOUT_MS) == 1) {
+            if (recv(socket_descriptor, &reply, sizeof(reply), 0) < (ssize_t)sizeof(reply)) break;
+            replied = reply.icmp6_type == ICMP6_ECHO_REPLY && reply.icmp6_id == htons(PING_IDENTIFIER) && reply.icmp6_seq == htons(sequence);
+        }
+    }
+    close(socket_descriptor);
+    return replied;
+}
+
+static const char *udp6_failure(void) {
+    int receiver = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0), sender = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in6 address = address6_of("::1", 0), source;
+    socklen_t length = sizeof(address);
+    if (bind(receiver, (struct sockaddr *)&address, sizeof(address)) != 0) return "UDP bind [::1]:0";
+    getsockname(receiver, (struct sockaddr *)&address, &length);
+    const char message[] = "ocarina ipv6";
+    char received[sizeof(message)] = { 0 };
+    length = sizeof(source);
+    int sent = sendto(sender, message, sizeof(message), 0, (struct sockaddr *)&address, sizeof(address)) == sizeof(message);
+    int echoed = sent && recvfrom(receiver, received, sizeof(received), 0, (struct sockaddr *)&source, &length) == sizeof(message);
+    close(receiver);
+    close(sender);
+    if (!echoed || memcmp(received, message, sizeof(message)) != 0) return "UDP datagram over ::1 lost or changed";
+    return source.sin6_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&source.sin6_addr) ? NULL : "UDP source is not [::1]";
+}
+
+static const char *tcp6_failure(void) {
+    int listener = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0), client = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in6 address = address6_of("::", 0), peer;
+    socklen_t length = sizeof(address);
+    if (bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(listener, 1) != 0) return "TCP listen on [::]";
+    getsockname(listener, (struct sockaddr *)&address, &length);
+    address.sin6_addr = in6addr_loopback;
+    if (connect(client, (struct sockaddr *)&address, sizeof(address)) != 0) return "TCP connect [::1]";
+    length = sizeof(peer);
+    int server = accept4(listener, (struct sockaddr *)&peer, &length, SOCK_CLOEXEC);
+    char received[4] = { 0 };
+    int echoed = server >= 0 && send(client, "ping", 4, 0) == 4 && recv(server, received, 4, MSG_WAITALL) == 4;
+    close(server);
+    close(client);
+    close(listener);
+    if (!echoed || memcmp(received, "ping", 4) != 0) return "TCP stream over ::1 lost or changed";
+    return peer.sin6_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&peer.sin6_addr) ? NULL : "accepted peer is not [::1]";
+}
+
+/* An IPv6 socket on [::] takes IPv4 as ::ffff:a.b.c.d and holds the IPv4 port; IPV6_V6ONLY leaves the port to IPv4. */
+static const char *dual_stack_failure(void) {
+    int dual = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0), sender = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in6 address = address6_of("::", 0), source;
+    socklen_t length = sizeof(address);
+    if (bind(dual, (struct sockaddr *)&address, sizeof(address)) != 0) return "UDP bind [::]:0";
+    getsockname(dual, (struct sockaddr *)&address, &length);
+    struct sockaddr_in target = address_of("127.0.0.1", ntohs(address.sin6_port));
+    char byte = 0;
+    length = sizeof(source);
+    int received = sendto(sender, "x", 1, 0, (struct sockaddr *)&target, sizeof(target)) == 1 &&
+                   recvfrom(dual, &byte, 1, 0, (struct sockaddr *)&source, &length) == 1;
+    struct in6_addr mapped;
+    inet_pton(AF_INET6, "::ffff:127.0.0.1", &mapped);
+    close(sender);
+    sender = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int conflict = bind(sender, (struct sockaddr *)&target, sizeof(target)) != 0 && errno == EADDRINUSE;
+    close(sender);
+    close(dual);
+    if (!received || memcmp(&source.sin6_addr, &mapped, sizeof(mapped)) != 0) return "IPv4 datagram to a dual-stack socket is not from ::ffff:127.0.0.1";
+    if (!conflict) return "IPv4 bind on a dual-stack socket's port is not EADDRINUSE";
+    int only = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0), on = 1;
+    sender = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    address = address6_of("::", 0);
+    length = sizeof(address);
+    setsockopt(only, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on));
+    if (bind(only, (struct sockaddr *)&address, sizeof(address)) != 0) return "IPV6_V6ONLY bind [::]:0";
+    getsockname(only, (struct sockaddr *)&address, &length);
+    target.sin_port = address.sin6_port;
+    int shared = bind(sender, (struct sockaddr *)&target, sizeof(target)) == 0;
+    int locked = setsockopt(only, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on)) != 0 && errno == EINVAL;
+    close(sender);
+    close(only);
+    if (!shared) return "IPv4 bind on an IPV6_V6ONLY socket's port failed";
+    return locked ? NULL : "IPV6_V6ONLY on a bound socket is not EINVAL";
+}
+
+/* RFC 4862 SLAAC from the slirp router advertisement for fec0::/64 (router solicitation, DAD, RFC 7217 identifier). */
+static int slaac_address_listed(void) {
+    for (int second = 0; second < DHCP_WAIT_SECONDS; second++) {
+        struct ifaddrs *list = NULL;
+        int found = 0;
+        if (getifaddrs(&list) == 0)
+            for (struct ifaddrs *entry = list; entry && !found; entry = entry->ifa_next) {
+                if (!entry->ifa_addr || entry->ifa_addr->sa_family != AF_INET6 || strcmp(entry->ifa_name, "eth0") != 0) continue;
+                const uint8_t *bytes = ((struct sockaddr_in6 *)entry->ifa_addr)->sin6_addr.s6_addr;
+                found = bytes[0] == 0xFE && bytes[1] == 0xC0 && !memcmp(bytes + 2, "\0\0\0\0\0\0", 6);
+            }
+        freeifaddrs(list);
+        if (found) return 1;
+        sleep(1);
+    }
+    return 0;
+}
+
+static int address6_request(int netlink, uint16_t type, uint16_t flags) {
+    netlink_request_t request;
+    struct ifaddrmsg *message = request_begin(&request, type, flags, sizeof(*message));
+    *message = (struct ifaddrmsg){ .ifa_family = AF_INET6, .ifa_prefixlen = 64, .ifa_index = ETH0_INDEX };
+    struct in6_addr address;
+    uint32_t address_flags = IFA_F_NODAD;
+    inet_pton(AF_INET6, TEST_NETWORK6 "1", &address);
+    attribute_add(&request, IFA_LOCAL, &address, sizeof(address));
+    attribute_add(&request, IFA_FLAGS, &address_flags, sizeof(address_flags));
+    return netlink_acknowledged(netlink, &request);
+}
+
+static int route6_request(int netlink, uint16_t type, uint16_t flags) {
+    netlink_request_t request;
+    struct rtmsg *message = request_begin(&request, type, flags, sizeof(*message));
+    *message = (struct rtmsg){ .rtm_family = AF_INET6, .rtm_dst_len = 48, .rtm_table = RT_TABLE_MAIN, .rtm_protocol = RTPROT_BOOT,
+                               .rtm_scope = RT_SCOPE_UNIVERSE, .rtm_type = RTN_UNICAST };
+    struct in6_addr destination, gateway;
+    uint32_t interface_index = ETH0_INDEX;
+    inet_pton(AF_INET6, "2001:db8:1::", &destination);
+    inet_pton(AF_INET6, "fe80::2", &gateway);
+    attribute_add(&request, RTA_DST, &destination, sizeof(destination));
+    attribute_add(&request, RTA_GATEWAY, &gateway, sizeof(gateway));
+    attribute_add(&request, RTA_OIF, &interface_index, sizeof(interface_index));
+    return netlink_acknowledged(netlink, &request);
+}
+
+static const char *netlink6_failure(void) {
+    int netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (netlink < 0) return "AF_NETLINK socket";
+    char text[FILE_TEXT_LIMIT * 8];
+    const char *failure = NULL;
+    if (address6_request(netlink, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL) != 0) failure = "RTM_NEWADDR 2001:db8::1/64";
+    else if (address6_request(netlink, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL) != -EEXIST) failure = "a second IPv6 RTM_NEWADDR is not EEXIST";
+    else if (read_text("/proc/net/if_inet6", text, sizeof(text)) <= 0 || !strstr(text, "20010db8000000000000000000000001 02 40 00"))
+        failure = "/proc/net/if_inet6 lacks 2001:db8::1/64 on eth0";
+    else if (route6_request(netlink, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL) != 0) failure = "RTM_NEWROUTE 2001:db8:1::/48 via fe80::2";
+    else if (read_text("/proc/net/ipv6_route", text, sizeof(text)) <= 0 || !strstr(text, "20010db8000100000000000000000000 30"))
+        failure = "/proc/net/ipv6_route lacks 2001:db8:1::/48";
+    else if (route6_request(netlink, RTM_DELROUTE, 0) != 0 || route6_request(netlink, RTM_DELROUTE, 0) != -ESRCH)
+        failure = "RTM_DELROUTE 2001:db8:1::/48 twice is not 0, then ESRCH";
+    else if (address6_request(netlink, RTM_DELADDR, 0) != 0 || address6_request(netlink, RTM_DELADDR, 0) != -EADDRNOTAVAIL)
+        failure = "RTM_DELADDR 2001:db8::1 twice is not 0, then EADDRNOTAVAIL";
+    close(netlink);
+    return failure;
+}
+
+static void test_ipv6(void) {
+    const char *failure = NULL;
+    int unprivileged = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+    if (unprivileged >= 0) { close(unprivileged); failure = "SOCK_DGRAM ICMPv6 is not EACCES"; }
+    else if (!ping6("::1", 1)) failure = "no echo reply from ::1";
+    if (!failure) failure = udp6_failure();
+    if (!failure) failure = tcp6_failure();
+    if (!failure) failure = dual_stack_failure();
+    if (!failure && !slaac_address_listed()) failure = "getifaddrs lacks a SLAAC fec0::/64 address on eth0";
+    if (!failure && !ping6("fec0::2", 2)) failure = "no echo reply from the slirp router fec0::2";
+    if (!failure) failure = netlink6_failure();
+    report("IPV6", failure == NULL, failure);
 }
 
 static void test_netlink(void) {
     const char *failure = netlink_dump_failure();
+    if (!failure) failure = netlink_request_failure();
     if (!failure) failure = netlink_notification_failure();
     report("NETLINK", failure == NULL, failure);
+}
+
+/* ── MAC address: SIOCSIFHWADDR, RTM_NEWLINK IFLA_ADDRESS, IFLA_PERM_ADDRESS ── */
+
+static int hardware_address(int control, struct ifreq *request, const uint8_t *set) {
+    memset(request, 0, sizeof(*request));
+    strncpy(request->ifr_name, "eth0", IFNAMSIZ - 1);
+    if (!set) return ioctl(control, SIOCGIFHWADDR, request);
+    request->ifr_hwaddr.sa_family = ARPHRD_ETHER;
+    memcpy(request->ifr_hwaddr.sa_data, set, ETH_ALEN);
+    return ioctl(control, SIOCSIFHWADDR, request) == 0 ? 0 : -errno;
+}
+
+/* RTM_GETLINK for eth0: copies IFLA_PERM_ADDRESS out; 0 when present. */
+static int permanent_address(int netlink, uint8_t *permanent) {
+    static char buffer[NETLINK_BUFFER];
+    netlink_request_t request;
+    struct ifinfomsg *message = request_begin(&request, RTM_GETLINK, 0, sizeof(*message));
+    *message = (struct ifinfomsg){ .ifi_family = AF_UNSPEC, .ifi_index = ETH0_INDEX };
+    request.header.nlmsg_flags = NLM_F_REQUEST;
+    if (send(netlink, &request, request.header.nlmsg_len, 0) < 0) return -1;
+    ssize_t length = recv(netlink, buffer, sizeof(buffer), 0);
+    for (struct nlmsghdr *header = (struct nlmsghdr *)buffer; length > 0 && NLMSG_OK(header, length); header = NLMSG_NEXT(header, length)) {
+        if (header->nlmsg_type != RTM_NEWLINK) continue;
+        int attributes_length = (int)IFLA_PAYLOAD(header);
+        for (struct rtattr *attribute = IFLA_RTA(NLMSG_DATA(header)); RTA_OK(attribute, attributes_length); attribute = RTA_NEXT(attribute, attributes_length))
+            if (attribute->rta_type == IFLA_PERM_ADDRESS && RTA_PAYLOAD(attribute) == ETH_ALEN) { memcpy(permanent, RTA_DATA(attribute), ETH_ALEN); return 0; }
+    }
+    return -1;
+}
+
+static int link_address_request(int netlink, const uint8_t *address) {
+    netlink_request_t request;
+    struct ifinfomsg *message = request_begin(&request, RTM_NEWLINK, 0, sizeof(*message));
+    *message = (struct ifinfomsg){ .ifi_family = AF_UNSPEC, .ifi_index = ETH0_INDEX };
+    attribute_add(&request, IFLA_ADDRESS, address, ETH_ALEN);
+    return netlink_acknowledged(netlink, &request);
+}
+
+/* A random locally administered unicast address, as NetworkManager's cloned-mac-address=random makes one. */
+static void random_address(uint8_t *address) {
+    if (getrandom(address, ETH_ALEN, 0) != ETH_ALEN) memset(address, 0x5A, ETH_ALEN);
+    address[0] = (uint8_t)((address[0] & ~1) | 2);
+}
+
+static const char *mac_failure(int control, int netlink) {
+    struct ifreq request;
+    uint8_t original[ETH_ALEN], cloned[ETH_ALEN], permanent[ETH_ALEN], multicast[ETH_ALEN] = { 0x03, 0, 0, 0, 0, 1 };
+    if (hardware_address(control, &request, NULL) != 0) return "SIOCGIFHWADDR eth0";
+    memcpy(original, request.ifr_hwaddr.sa_data, ETH_ALEN);
+    random_address(cloned);
+    if (hardware_address(control, &request, multicast) != -EADDRNOTAVAIL) return "a multicast SIOCSIFHWADDR is not EADDRNOTAVAIL";
+    if (hardware_address(control, &request, cloned) != 0) return "SIOCSIFHWADDR eth0 to a random address";
+    if (hardware_address(control, &request, NULL) != 0 || memcmp(request.ifr_hwaddr.sa_data, cloned, ETH_ALEN) != 0)
+        return "SIOCGIFHWADDR does not report the new address";
+    if (permanent_address(netlink, permanent) != 0 || memcmp(permanent, original, ETH_ALEN) != 0) return "IFLA_PERM_ADDRESS is not the burned-in address";
+    if (!ping("10.0.2.2", 3)) return "no echo reply from the gateway with the new address";
+    if (link_address_request(netlink, original) != 0) return "RTM_NEWLINK IFLA_ADDRESS back to the burned-in address";
+    if (hardware_address(control, &request, NULL) != 0 || memcmp(request.ifr_hwaddr.sa_data, original, ETH_ALEN) != 0)
+        return "RTM_NEWLINK did not restore the address";
+    return ping("10.0.2.2", 4) ? NULL : "no echo reply from the gateway after the restore";
+}
+
+static void test_mac(void) {
+    int control = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    const char *failure = control < 0 || netlink < 0 ? "sockets" : mac_failure(control, netlink);
+    close(control);
+    close(netlink);
+    report("MAC", failure == NULL, failure);
+}
+
+/* ── Packet filter (ocarina_fw generic netlink family) and the "no network" process tag ── */
+
+#define FIREWALL_FAMILY_NAME        "ocarina_fw"
+#define FIREWALL_COMMAND_GET        1
+#define FIREWALL_COMMAND_NEW_RULE   2
+#define FIREWALL_COMMAND_DELETE_RULE 3
+#define FIREWALL_COMMAND_SET_POLICY 4
+#define FIREWALL_ATTRIBUTE_HOOK     1
+#define FIREWALL_ATTRIBUTE_POLICY   2
+#define FIREWALL_ATTRIBUTE_HANDLE   3
+#define FIREWALL_ATTRIBUTE_POSITION 4
+#define FIREWALL_ATTRIBUTE_INTERFACE 7
+#define FIREWALL_ATTRIBUTE_VERDICT  15
+#define FIREWALL_HOOKS              4
+#define FIREWALL_LOCAL_IN           1
+#define FIREWALL_ACCEPT             1
+#define LOOPBACK_INDEX              1
+#define BLOCKED_WAIT_MS             1500
+#define PR_OCARINA_SET_NO_NETWORK   0x4F430001
+#define PR_OCARINA_GET_NO_NETWORK   0x4F430002
+
+typedef struct {
+    int      policies[FIREWALL_HOOKS];
+    uint32_t loopback_handle, loopback_position;
+} firewall_view_t;
+
+static void *generic_begin(netlink_request_t *request, uint16_t family, uint8_t command, uint16_t flags) {
+    struct genlmsghdr *header = request_begin(request, family, flags, GENL_HDRLEN);
+    header->cmd = command;
+    header->version = 1;
+    return header;
+}
+
+static uint32_t attribute_u32(const struct nlattr *attribute) {
+    uint32_t value;
+    memcpy(&value, (const char *)attribute + NLA_HDRLEN, sizeof(value));
+    return value;
+}
+
+/* Calls visit for every attribute after the generic header of message. */
+static void each_attribute(struct nlmsghdr *message, void (*visit)(const struct nlattr *, void *), void *context) {
+    int remaining = (int)message->nlmsg_len - NLMSG_HDRLEN - GENL_HDRLEN;
+    const struct nlattr *attribute = (const struct nlattr *)((char *)NLMSG_DATA(message) + GENL_HDRLEN);
+    while (remaining >= NLA_HDRLEN && attribute->nla_len >= NLA_HDRLEN && attribute->nla_len <= remaining) {
+        visit(attribute, context);
+        remaining -= NLA_ALIGN(attribute->nla_len);
+        attribute = (const struct nlattr *)((const char *)attribute + NLA_ALIGN(attribute->nla_len));
+    }
+}
+
+static void read_family_id(const struct nlattr *attribute, void *context) {
+    if ((attribute->nla_type & NLA_TYPE_MASK) == CTRL_ATTR_FAMILY_ID) memcpy(context, (const char *)attribute + NLA_HDRLEN, sizeof(uint16_t));
+}
+
+static uint16_t firewall_family(int netlink) {
+    static char buffer[NETLINK_BUFFER];
+    netlink_request_t request;
+    generic_begin(&request, GENL_ID_CTRL, CTRL_CMD_GETFAMILY, 0);
+    attribute_add(&request, CTRL_ATTR_FAMILY_NAME, FIREWALL_FAMILY_NAME, sizeof(FIREWALL_FAMILY_NAME));
+    request.header.nlmsg_flags = NLM_F_REQUEST;
+    if (send(netlink, &request, request.header.nlmsg_len, 0) < 0) return 0;
+    ssize_t length = recv(netlink, buffer, sizeof(buffer), 0);
+    uint16_t family = 0;
+    struct nlmsghdr *header = (struct nlmsghdr *)buffer;
+    if (length > 0 && NLMSG_OK(header, length) && header->nlmsg_type == GENL_ID_CTRL) each_attribute(header, read_family_id, &family);
+    return family;
+}
+
+typedef struct { uint32_t hook, policy, handle, interface; int has_policy; } firewall_entry_t;
+
+static void read_entry(const struct nlattr *attribute, void *context) {
+    firewall_entry_t *entry = context;
+    switch (attribute->nla_type & NLA_TYPE_MASK) {
+    case FIREWALL_ATTRIBUTE_HOOK:      entry->hook = attribute_u32(attribute); break;
+    case FIREWALL_ATTRIBUTE_POLICY:    entry->policy = attribute_u32(attribute); entry->has_policy = 1; break;
+    case FIREWALL_ATTRIBUTE_HANDLE:    entry->handle = attribute_u32(attribute); break;
+    case FIREWALL_ATTRIBUTE_INTERFACE: entry->interface = attribute_u32(attribute); break;
+    default: break;
+    }
+}
+
+/* Dumps every chain: the policies and the handle and position of the "accept loopback" input rule. */
+static int firewall_dump(int netlink, uint16_t family, firewall_view_t *view) {
+    static char buffer[NETLINK_BUFFER];
+    netlink_request_t request;
+    generic_begin(&request, family, FIREWALL_COMMAND_GET, NLM_F_DUMP);
+    request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    if (send(netlink, &request, request.header.nlmsg_len, 0) < 0) return -1;
+    uint32_t input_rules = 0;
+    memset(view, 0xFF, sizeof(*view));
+    for (;;) {
+        ssize_t length = recv(netlink, buffer, sizeof(buffer), 0);
+        if (length <= 0) return -1;
+        for (struct nlmsghdr *header = (struct nlmsghdr *)buffer; NLMSG_OK(header, length); header = NLMSG_NEXT(header, length)) {
+            if (header->nlmsg_type == NLMSG_DONE) return 0;
+            if (header->nlmsg_type != family) return -1;
+            firewall_entry_t entry = { 0 };
+            each_attribute(header, read_entry, &entry);
+            if (entry.has_policy && entry.hook < FIREWALL_HOOKS) { view->policies[entry.hook] = (int)entry.policy; continue; }
+            if (entry.hook != FIREWALL_LOCAL_IN) continue;
+            if (entry.interface == LOOPBACK_INDEX) { view->loopback_handle = entry.handle; view->loopback_position = input_rules; }
+            input_rules++;
+        }
+    }
+}
+
+static int loopback_rule_request(int netlink, uint16_t family, const firewall_view_t *view, int add) {
+    netlink_request_t request;
+    uint32_t hook = FIREWALL_LOCAL_IN, verdict = FIREWALL_ACCEPT, interface = LOOPBACK_INDEX;
+    generic_begin(&request, family, add ? FIREWALL_COMMAND_NEW_RULE : FIREWALL_COMMAND_DELETE_RULE, 0);
+    attribute_add(&request, FIREWALL_ATTRIBUTE_HOOK, &hook, sizeof(hook));
+    if (!add) {
+        attribute_add(&request, FIREWALL_ATTRIBUTE_HANDLE, &view->loopback_handle, sizeof(view->loopback_handle));
+        return netlink_acknowledged(netlink, &request);
+    }
+    attribute_add(&request, FIREWALL_ATTRIBUTE_POSITION, &view->loopback_position, sizeof(view->loopback_position));
+    attribute_add(&request, FIREWALL_ATTRIBUTE_INTERFACE, &interface, sizeof(interface));
+    attribute_add(&request, FIREWALL_ATTRIBUTE_VERDICT, &verdict, sizeof(verdict));
+    return netlink_acknowledged(netlink, &request);
+}
+
+/* A new loopback connection must not complete; returns the pending socket (closed by the caller). */
+static int blocked_connect(uint16_t port) {
+    int socket_descriptor = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in address = address_of("127.0.0.1", port);
+    connect(socket_descriptor, (struct sockaddr *)&address, sizeof(address));
+    struct pollfd waiter = { .fd = socket_descriptor, .events = POLLOUT };
+    if (poll(&waiter, 1, BLOCKED_WAIT_MS) != 0) { close(socket_descriptor); return -1; }
+    return socket_descriptor;
+}
+
+/* With the loopback rule gone, the default policy denies new inbound connections but keeps established ones. */
+static const char *default_deny_failure(int netlink, uint16_t family, const firewall_view_t *view) {
+    int client, server, listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = address_of("127.0.0.1", 0);
+    socklen_t length = sizeof(address);
+    if (connected_pair(&client, &server) != 0) return "loopback pair before the rule change";
+    bind(listener, (struct sockaddr *)&address, sizeof(address));
+    listen(listener, 4);
+    getsockname(listener, (struct sockaddr *)&address, &length);
+    const char *failure = NULL;
+    char byte = 'f';
+    if (loopback_rule_request(netlink, family, view, 0) != 0) failure = "deleting the loopback rule";
+    int pending = failure ? -1 : blocked_connect(ntohs(address.sin_port));
+    if (!failure && pending < 0) failure = "a new inbound connection passed the default deny policy";
+    else if (!failure && (send(client, &byte, 1, 0) != 1 || recv(server, &byte, 1, 0) != 1)) failure = "an established connection was blocked";
+    if (loopback_rule_request(netlink, family, view, 1) != 0 && !failure) failure = "restoring the loopback rule";
+    int fresh = socket(AF_INET, SOCK_STREAM, 0);
+    if (!failure && connect(fresh, (struct sockaddr *)&address, sizeof(address)) != 0) failure = "connect after restoring the loopback rule";
+    close(fresh); close(pending); close(listener); close(client); close(server);
+    return failure;
+}
+
+/* In a child: the tag is one-way and makes connect and sendto fail with EACCES. */
+static int no_network_child(void) {
+    if (prctl(PR_OCARINA_SET_NO_NETWORK, 0, 0, 0, 0) != -1 || errno != EINVAL) return 1;
+    if (prctl(PR_OCARINA_SET_NO_NETWORK, 1, 0, 0, 0) != 0 || prctl(PR_OCARINA_GET_NO_NETWORK, 0, 0, 0, 0) != 1) return 2;
+    int stream = socket(AF_INET, SOCK_STREAM, 0), datagram = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in address = address_of("127.0.0.1", REFUSED_PORT);
+    struct sockaddr_in6 address6 = { .sin6_family = AF_INET6, .sin6_port = htons(DNS_PORT), .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+    if (connect(stream, (struct sockaddr *)&address, sizeof(address)) != -1 || errno != EACCES) return 3;
+    if (sendto(datagram, "x", 1, 0, (struct sockaddr *)&address6, sizeof(address6)) != -1 || errno != EACCES) return 4;
+    return 0;
+}
+
+static const char *no_network_failure(void) {
+    pid_t child = fork();
+    if (child == 0) _exit(no_network_child());
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child) return "fork for the no-network tag";
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return "the no-network tag did not block connect and sendto with EACCES";
+    return prctl(PR_OCARINA_GET_NO_NETWORK, 0, 0, 0, 0) == 0 ? NULL : "the no-network tag leaked to the parent";
+}
+
+static void test_firewall(void) {
+    int netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
+    uint16_t family = netlink < 0 ? 0 : firewall_family(netlink);
+    firewall_view_t view;
+    const char *failure = NULL;
+    if (!family) failure = "no ocarina_fw generic netlink family";
+    else if (firewall_dump(netlink, family, &view) != 0) failure = "dumping the firewall chains";
+    else if (view.policies[0] != 1 || view.policies[1] != 0 || view.policies[2] != 0 || view.policies[3] != 1) {
+        static char detail[80];
+        snprintf(detail, sizeof(detail), "default policies are %d %d %d %d, not 1 0 0 1",
+                 view.policies[0], view.policies[1], view.policies[2], view.policies[3]);
+        failure = detail;
+    }
+    else if (view.loopback_handle == UINT32_MAX) failure = "no input rule accepting loopback";
+    if (!failure) failure = default_deny_failure(netlink, family, &view);
+    if (!failure) failure = no_network_failure();
+    close(netlink);
+    printf("OCARINA-ABI-FIREWALL-%s%s%s\n", failure ? "FAIL" : "OK", failure ? ": " : "", failure ? failure : "");
+    fflush(stdout);
 }
 
 int main(void) {
@@ -537,6 +1239,9 @@ int main(void) {
     test_dns();
     test_tcp();
     test_clock();
+    test_ipv6();
     test_netlink();
+    test_mac();
+    test_firewall();
     return 0;
 }

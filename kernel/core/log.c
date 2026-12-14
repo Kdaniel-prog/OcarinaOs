@@ -13,6 +13,9 @@
 
 #define LOG_RECORD_ALIGNMENT 8
 #define LOG_LINE_SIZE        256            /* per-CPU assembly buffer of serial_puts lines */
+#define DUMP_PREFIX_SIZE     48             /* "[seconds.microseconds] " and the newline */
+#define NANOSECONDS_PER_MICROSECOND 1000
+#define MICROSECONDS_PER_SECOND     1000000
 
 typedef struct {
     char     text[LOG_LINE_SIZE];
@@ -236,4 +239,39 @@ void log_panic_flush(void) {
         serial_panic_write(text);
         serial_panic_write("\n");
     }
+}
+
+/* ── Panic dump for pstore ───────────────────────────────────────────── */
+
+static char dump_text[LOG_TEXT_MAXIMUM + 1];
+static char dump_line[LOG_TEXT_MAXIMUM + DUMP_PREFIX_SIZE];
+
+/* The next record before end_sequence as "[    1.234567] text\n" in dump_line; returns its length, 0 at the end. */
+static uint64_t dump_next_line(log_reader_t *reader, uint64_t end_sequence) {
+    log_record_t record;
+    if (reader->sequence >= end_sequence || read_locked(reader, &record, dump_text) != LOG_READ_DONE) return 0;
+    uint64_t microseconds = record.timestamp / NANOSECONDS_PER_MICROSECOND;
+    uint64_t length = format_text(dump_line, DUMP_PREFIX_SIZE, "[%5lu.%06lu] ", microseconds / MICROSECONDS_PER_SECOND,
+                                  microseconds % MICROSECONDS_PER_SECOND);
+    for (uint64_t index = 0; index < record.text_length; index++) dump_line[length++] = dump_text[index];
+    dump_line[length++] = '\n';
+    return length;
+}
+
+void log_dump_rewind(log_dump_iterator_t *iterator) { iterator->end_sequence = next_sequence; }
+
+uint64_t log_dump_read_backward(log_dump_iterator_t *iterator, char *buffer, uint64_t capacity) {
+    log_reader_t reader = { first_sequence, first_offset };
+    uint64_t total = 0, length;
+    while ((length = dump_next_line(&reader, iterator->end_sequence))) total += length;
+    reader = (log_reader_t){ first_sequence, first_offset };
+    while (total > capacity && reader.sequence + 1 < iterator->end_sequence) total -= dump_next_line(&reader, iterator->end_sequence);
+    uint64_t start_sequence = reader.sequence, written = 0;
+    while (written < capacity && (length = dump_next_line(&reader, iterator->end_sequence))) {
+        if (length > capacity - written) length = capacity - written;
+        for (uint64_t index = 0; index < length; index++) buffer[written + index] = dump_line[index];
+        written += length;
+    }
+    if (written) iterator->end_sequence = start_sequence;
+    return written;
 }

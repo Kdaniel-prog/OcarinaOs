@@ -207,7 +207,7 @@ static void *hid_probe(usb_device_t *device, const usb_interface_t *interface) {
     hid->protocol = boot ? descriptor->interface_protocol : HID_PROTOCOL_REPORT;
     hid->endpoint_address = endpoint->endpoint_address;
     hid->report_length = endpoint->max_packet_size & 0x7FF;
-    hid->report = xhci_dma_allocate(1, &hid->report_physical);
+    hid->report = xhci_dma_allocate(device->controller, 1, &hid->report_physical);
     if (!hid->report) { kfree(hid); return NULL; }
 
     uint8_t request_type = USB_REQUEST_TYPE_CLASS | USB_REQUEST_RECIPIENT_INTERFACE;

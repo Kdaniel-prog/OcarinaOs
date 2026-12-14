@@ -20,7 +20,7 @@ are up: there is no countdown, no kernel-drawn menu and no boot thread left runn
 
 ## Recovery
 `recovery` starts no test programs and no desktop. The kernel attaches the system console to the screen and the
-keyboard ([logging.md](logging.md#recovery-console)), prints `[BOOT] recovery shell: /boot/sh` and starts the shell
+keyboard ([logging.md](logging.md#recovery-console)), prints `[OcarinaOs] Starting /boot/sh` and starts the shell
 given by `init=`, or `/boot/sh`. busybox runs its applets (`ls`, `cat`, `mount`, ...) by executing itself through
 `/proc/self/exe`. `nomodeset` keeps the firmware framebuffer, which the text console draws on (with virtio-gpu the
 firmware framebuffer is no longer shown). Disks are mounted at `/mnt/<device>` as in every boot.

@@ -37,17 +37,15 @@ NASMFLAGS := -f elf64
 
 # ── Kernel sources ────────────────────────────────────────────────────────────
 
-C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_protector.c \
-            kernel/core/panic.c \
-            kernel/core/boot_parameters.c \
+C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_protector.c kernel/core/system_power.c \
+            kernel/core/boot_parameters.c kernel/core/log.c kernel/core/console.c kernel/core/panic.c kernel/core/kexec.c \
             kernel/core/kernel_symbols.c \
-            kernel/core/log.c \
-            kernel/core/console.c \
             hal/platform/serial.c \
             hal/display/fb.c \
             hal/display/gfx.c \
             hal/display/bga.c \
             hal/bus/pci.c \
+            hal/bus/pci_bus.c \
             hal/bus/virtio.c \
             hal/display/virtio_gpu.c \
             kernel/drm/drm.c \
@@ -60,6 +58,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/input/mouse.c \
             hal/usb/xhci.c \
             hal/usb/usb.c \
+            hal/usb/usb_bus.c \
             hal/usb/usb_hid.c \
             hal/usb/usb_hub.c \
             hal/usb/usb_storage.c \
@@ -70,6 +69,17 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/platform/acpi.c \
             hal/platform/acpi_interpreter.c \
             hal/platform/acpi_pci_routing.c \
+            hal/platform/acpi_bus.c \
+            hal/platform/acpi_embedded_controller.c \
+            hal/platform/acpi_events.c \
+            hal/platform/acpi_power_supply.c \
+            hal/platform/acpi_power.c \
+            hal/platform/acpi_processor.c \
+            hal/cpu/cpu_idle.c \
+            hal/platform/cpu_frequency.c \
+            hal/platform/cpu_frequency_drivers.c \
+            hal/platform/thermal.c \
+            hal/cpu/thermal_throttle.c \
             hal/platform/io_apic.c \
             hal/platform/system_timer.c \
             hal/platform/hpet.c \
@@ -98,6 +108,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/storage/virtio_block.c \
             kernel/block/block.c \
             kernel/block/partition.c \
+            kernel/block/block_sysfs.c \
             kernel/lib/crc32.c \
             kernel/lib/format.c \
             kernel/lib/id_table.c \
@@ -105,19 +116,33 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/lib/chacha20.c \
             kernel/lib/blake2s.c \
             kernel/lib/random.c \
+            kernel/lib/text.c \
+            kernel/device/device.c \
+            kernel/device/power.c \
+            kernel/device/uevent.c \
+            kernel/device/cpu.c \
             kernel/lib/memory.c \
+            kernel/lib/balanced_tree.c \
+            kernel/lib/range_tree.c \
+            kernel/lib/unicode.c \
             kernel/mm/dma.c \
+            kernel/mm/reclaim.c kernel/mm/overcommit.c kernel/mm/pressure.c \
+            kernel/mm/swap.c kernel/mm/swap_disk.c kernel/mm/zram.c kernel/lib/lz4.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
             kernel/mm/kernel_stack.c \
             kernel/mm/user_memory.c \
+            kernel/mm/page_runs.c \
             kernel/sched/sched.c \
+            kernel/sched/pressure_group.c \
             kernel/sched/process.c \
-            kernel/sched/balanced_tree.c \
             kernel/sched/timer.c \
+            kernel/sched/utilization.c \
             kernel/sched/kernel_lock.c \
             kernel/linux/elf_loader.c \
             kernel/linux/fd.c \
+            kernel/linux/process_files.c \
+            kernel/linux/memory_reclaim.c kernel/linux/out_of_memory.c \
             kernel/linux/file_lock.c \
             kernel/linux/pipe.c \
             kernel/linux/syscall.c \
@@ -126,18 +151,28 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/exec.c \
             kernel/linux/file_syscalls.c \
             kernel/linux/futex.c \
+            kernel/linux/futex_priority_inheritance.c \
+            kernel/linux/ntsync.c \
+            kernel/linux/cgroup.c \
+            kernel/linux/cgroup_filesystem.c \
+            kernel/linux/cgroup_controllers.c \
+            kernel/linux/io_uring.c \
             kernel/linux/memory_syscalls.c \
             kernel/linux/poll_syscalls.c \
             kernel/linux/process_syscalls.c \
+            kernel/linux/credentials.c \
+            kernel/linux/credential_syscalls.c \
+            kernel/linux/file_permissions.c \
             kernel/linux/signal.c \
             kernel/linux/umip.c \
             kernel/linux/socket_syscalls.c \
             kernel/linux/inet_socket.c \
-            kernel/linux/netlink_socket.c \
+            kernel/linux/netlink_socket.c kernel/linux/rtnetlink_ipv6.c kernel/linux/generic_netlink.c kernel/linux/firewall_netlink.c kernel/linux/packet_socket.c \
             kernel/linux/tcp_socket.c \
             kernel/linux/network_ioctl.c \
             kernel/linux/system_syscalls.c \
             kernel/linux/kmsg.c \
+            kernel/linux/reboot_syscalls.c \
             kernel/linux/task.c \
             kernel/linux/time.c \
             kernel/linux/scheduler_syscalls.c \
@@ -158,10 +193,13 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/vfs/fat.c \
             kernel/vfs/exfat.c \
             kernel/vfs/ntfs.c \
+            kernel/vfs/node_hash.c \
+            kernel/vfs/cluster_cache.c \
             kernel/vfs/page_cache.c \
+            kernel/vfs/pstore.c \
+            kernel/vfs/pstore_efi.c \
+            kernel/vfs/pstore_ram.c \
             kernel/clipboard/clipboard.c \
-            kernel/security/caps.c \
-            kernel/security/perm.c \
             kernel/macos/macho_loader.c \
             kernel/macos/mach_syscall.c \
             kernel/mm/heap.c \
@@ -169,6 +207,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/boot/boot_flow.c \
             kernel/net/core/net.c \
             kernel/net/core/network_interface.c \
+            kernel/net/core/network_device.c \
             kernel/net/core/network_random.c \
             kernel/net/core/network_timer.c \
             kernel/net/core/packet.c \
@@ -178,8 +217,22 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/net/core/raw.c \
             kernel/net/core/route.c \
             kernel/net/core/dhcp.c \
+            kernel/net/core/reassembly.c \
+            kernel/net/core/ip.c \
+            kernel/net/core/ipv6.c \
+            kernel/net/core/icmpv6.c \
+            kernel/net/core/ndp.c \
+            kernel/net/core/addrconf.c \
+            kernel/net/core/ipv6_route.c \
+            kernel/net/core/resolver.c \
+            kernel/net/core/dhcpv6.c \
+            kernel/net/core/network_procfs.c \
+            kernel/net/core/conntrack.c \
+            kernel/net/core/firewall.c \
             kernel/net/udp/udp.c \
             kernel/net/tcp/tcp.c \
+            kernel/net/tcp/tcp_cubic.c \
+            kernel/net/tcp/tcp_ranges.c \
             hal/net/e1000.c \
             hal/net/virtio_net.c \
             hal/net/rtl8139.c \
@@ -192,6 +245,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
 UACPI_SOURCES := $(wildcard third_party/uacpi/source/*.c)
 
 ASM_SRCS := kernel/sched/context_switch.asm \
+            kernel/core/kexec_relocate.asm \
             hal/cpu/irq.asm \
             hal/cpu/smp_entry.asm \
             hal/cpu/syscall.asm \
@@ -278,15 +332,22 @@ DRM_TEST_ELF  := userspace/drm_test/drm_test
 ALSA_TEST_OBJS := userspace/alsa_test/start.o \
                   userspace/alsa_test/alsa_test.o
 ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
+INIT_OBJS := userspace/init/start.o \
+             userspace/init/init.o
+INIT_ELF  := userspace/init/init
 
-USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS))
+UEVENT_TEST_OBJS := userspace/uevent_test/start.o \
+                    userspace/uevent_test/uevent_test.o
+UEVENT_TEST_ELF  := userspace/uevent_test/uevent_test
+
+USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS) $(UEVENT_TEST_OBJS))
 DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
 
-.PHONY: all clean iso boot-entry-iso run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
+.PHONY: all clean iso iso-test iso-crash-test boot-entry-iso run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
-userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF) $(ALSA_TEST_ELF)
+userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF) $(ALSA_TEST_ELF) $(INIT_ELF) $(UEVENT_TEST_ELF)
 
 $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
@@ -372,6 +433,30 @@ userspace/alsa_test/alsa_test.o: userspace/alsa_test/alsa_test.c
 	$(CC) $(UCFLAGS) -Ihal/audio -c $< -o $@
 	@echo "[CC] $<"
 
+$(INIT_ELF): $(INIT_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(INIT_OBJS) -o $@
+	@echo "[LD] $@"
+
+userspace/init/start.o: userspace/init/start.asm
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+userspace/init/init.o: userspace/init/init.c
+	$(CC) $(UCFLAGS) -c $< -o $@
+	@echo "[CC] $<"
+
+$(UEVENT_TEST_ELF): $(UEVENT_TEST_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(UEVENT_TEST_OBJS) -o $@
+	@echo "[LD] $@"
+
+userspace/uevent_test/start.o: userspace/uevent_test/start.asm
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+userspace/uevent_test/uevent_test.o: userspace/uevent_test/uevent_test.c
+	$(CC) $(UCFLAGS) -c $< -o $@
+	@echo "[CC] $<"
+
 # ── Kernel ────────────────────────────────────────────────────────────────────
 
 $(KERNEL): $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY) kernel/linker.ld tools/link_kernel.sh
@@ -447,6 +532,9 @@ iso: $(KERNEL) userspace
 	cp $(DRM_TEST_ELF)     iso/userspace/drm_test
 	cp $(ALSA_TEST_ELF)    iso/userspace/alsa_test
 	bash tools/fetch_busybox.sh iso/userspace/busybox
+	cp $(INIT_ELF)         iso/userspace/init
+	rm -rf iso/services && cp -r boot/services iso/services
+	cp $(UEVENT_TEST_ELF)  iso/userspace/uevent_test
 	@echo "[LIBS] Copying glibc libraries..."
 	@for lib in $(GLIBC_LIBS); do \
 		if [ -f "$(GLIBC_SRC)/$$lib" ]; then \
@@ -470,23 +558,64 @@ boot-entry-iso:
 	$(call iso_create,$(OUTPUT).tree,$(OUTPUT))
 	rm -rf $(OUTPUT).tree
 
-# ISO with the UBSAN kernel: the staged files of `make iso` plus the sanitized kernel (run make iso first).
+# $(call iso_add_module,<staging tree>,<path in the tree>,<module command line>): one more module of the first (normal) boot entry.
+define iso_add_module
+	sed -i '0,\|module_cmdline: /etc/ocarina/services/uevent_test|s||&\n    module_path: boot():$(2)\n    module_cmdline: $(3)|' $(1)/boot/limine/limine.conf
+endef
+
+# iso_add_test_service <directory>: the test-only boot entry also runs the disk's ocarina-autostart (docs/testing.md).
+define iso_add_test_service
+	cp tools/test/autostart.service $(1)/services/autostart
+	$(call iso_add_module,$(1),/services/autostart,/etc/ocarina/services/autostart)
+endef
+
+# After make iso: the same tree with the autostart service, booted by the make test steps that bring a test disk.
+TEST_ISO := ocarina-test.iso
+
+iso-test:
+	rm -rf iso-test && cp -r iso iso-test
+	$(call iso_add_test_service,iso-test)
+	$(call iso_create,iso-test,$(TEST_ISO))
+	rm -rf iso-test
+
+# ISO with the UBSAN kernel: the staged files of `make iso` plus the sanitized kernel and the autostart service (run make iso first).
 ubsan-iso:
 	$(MAKE) UBSAN=1 $(UBSAN_ISO)
 
 $(UBSAN_ISO): $(KERNEL)
-	cp -r iso/boot iso/lib iso/userspace $(UBSAN_STAGE)/
+	cp -r iso/boot iso/lib iso/userspace iso/services $(UBSAN_STAGE)/
+	$(call iso_add_test_service,$(UBSAN_STAGE))
 	$(call iso_create,$(UBSAN_STAGE),$@)
 	@echo "[ISO] $@ ready."
+
+# $(call iso_set_command_line,<staging tree>,<kernel command line>): the first (normal) boot entry boots with that command line.
+define iso_set_command_line
+	sed -i '0,\|^ *path: boot():/kernel/ocarina.elf|s||&\n    cmdline: $(2)|' $(1)/boot/limine/limine.conf
+endef
+
+# $(call iso_with_command_line,<staging tree>,<iso>,<kernel command line>): the make iso tree booting with that command line.
+define iso_with_command_line
+	rm -rf $(1) && cp -r iso $(1)
+	$(call iso_set_command_line,$(1),$(3))
+	$(call iso_create,$(1),$(2))
+	rm -rf $(1)
+endef
 
 # After make iso: the same tree with the kernel command line ocarina.self_test=<name> (docs/testing.md steps 15 and 17).
 SELF_TEST_ISOS := ocarina-stack-self-test.iso ocarina-faults-self-test.iso
 
 iso-%-self-test:
-	rm -rf $@ && cp -r iso $@
-	sed -i '0,\|path: boot():/kernel/ocarina.elf|s|^\( *\)path: boot():/kernel/ocarina.elf|&\n\1cmdline: ocarina.self_test=$*|' $@/boot/limine/limine.conf
-	$(call iso_create,$@,ocarina-$*-self-test.iso)
-	rm -rf $@
+	$(call iso_with_command_line,$@,ocarina-$*-self-test.iso,ocarina.self_test=$*)
+
+# After make iso: panic=-1 reboots right after a panic (smoke step 18, docs/crash-capture.md).
+CRASH_TEST_ISO := ocarina-crash-test.iso
+
+iso-crash-test:
+	rm -rf iso-crash-test && cp -r iso iso-crash-test
+	$(call iso_add_test_service,iso-crash-test)
+	$(call iso_set_command_line,iso-crash-test,panic=-1)
+	$(call iso_create,iso-crash-test,$(CRASH_TEST_ISO))
+	rm -rf iso-crash-test
 
 # ── Disk image ────────────────────────────────────────────────────────────────
 
@@ -574,12 +703,12 @@ test:
 	bash tools/test/smoke_test.sh
 
 clean:
-	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(SELF_TEST_ISOS) \
+	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(TEST_ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) \
 	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
 	      $(TERM_OBJS) $(TERM_ELF) \
-	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) \
+	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) $(UEVENT_TEST_OBJS) $(UEVENT_TEST_ELF) \
 	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY)
 	rm -f $(C_SRCS:.c=.ubsan.o) $(C_SRCS:.c=.ubsan.d) $(UACPI_SOURCES:.c=.ubsan.o) $(UACPI_SOURCES:.c=.ubsan.d) \

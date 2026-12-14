@@ -1,4 +1,4 @@
-/* kernel/linux_compatibility/memory.c — kmalloc size classes, page allocation, vmalloc and slab caches (see docs/drivers/linux-driver-compatibility.md). */
+/* kernel/linux_compatibility/memory.c — kmalloc size classes, vmalloc and slab caches (see docs/drivers/linux-driver-compatibility.md). */
 #include <linux/slab.h>
 #include <linux/gfp.h>
 #include <linux/mm.h>
@@ -12,12 +12,10 @@
 /* Small objects carry their size in front, so ksize and krealloc work on the kernel heap (see docs/drivers/linux-driver-compatibility.md). */
 #define SMALL_OBJECT_HEADER     16
 #define SMALL_OBJECT_LIMIT      (2016 - SMALL_OBJECT_HEADER)   /* kernel heap slab limit (docs/memory.md) */
-/* Linux's default; struct page pointers are arithmetic handles until a driver needs a real page array. */
-#define VMEMMAP_DEFAULT_BASE    0xffffea0000000000UL
 
 unsigned long page_offset_base;
 unsigned long phys_base;
-unsigned long vmemmap_base = VMEMMAP_DEFAULT_BASE;
+unsigned long vmemmap_base;
 kmem_buckets kmalloc_caches[NR_KMALLOC_TYPES];
 
 struct kmem_cache {
@@ -30,6 +28,7 @@ void linux_compatibility_memory_initialize(void)
 {
     page_offset_base = linux_compatibility_direct_map_offset();
     phys_base = linux_compatibility_kernel_physical_base();
+    vmemmap_base = linux_compatibility_vmemmap_base();
 }
 
 static void *small_allocate(size_t size)
@@ -99,6 +98,14 @@ void *__kvmalloc_node_noprof(size_t size, unsigned long align, gfp_t flags, int 
     (void)align;
     (void)node;
     return __kmalloc_noprof(size, flags);
+}
+
+void *kvmemdup(const void *source, size_t length, gfp_t flags)
+{
+    void *copy = kvmalloc(length, flags);
+    if (copy)
+        memcpy(copy, source, length);
+    return copy;
 }
 
 void kfree(const void *pointer)
@@ -226,51 +233,6 @@ void vfree(const void *address)
     kfree(address);
 }
 
-unsigned long get_free_pages_noprof(gfp_t flags, unsigned int order)
-{
-    void *address = linux_compatibility_pages_allocate(1UL << order);
-    if (address && (flags & __GFP_ZERO))
-        memset(address, 0, PAGE_SIZE << order);
-    return (unsigned long)address;
-}
-
-unsigned long get_zeroed_page_noprof(gfp_t flags)
-{
-    return get_free_pages_noprof(flags | __GFP_ZERO, 0);
-}
-
-struct page *__alloc_pages_noprof(gfp_t flags, unsigned int order, int preferred_node, nodemask_t *nodes)
-{
-    (void)preferred_node;
-    (void)nodes;
-    unsigned long address = get_free_pages_noprof(flags, order);
-    return address ? virt_to_page(address) : NULL;
-}
-
-void __free_pages(struct page *page, unsigned int order)
-{
-    linux_compatibility_pages_free(page_address(page), 1UL << order);
-}
-
-void free_pages(unsigned long address, unsigned int order)
-{
-    if (address)
-        linux_compatibility_pages_free((void *)address, 1UL << order);
-}
-
-void *alloc_pages_exact_noprof(size_t size, gfp_t flags)
-{
-    void *address = linux_compatibility_pages_allocate(PAGE_ALIGN(size) >> PAGE_SHIFT);
-    if (address && (flags & __GFP_ZERO))
-        memset(address, 0, PAGE_ALIGN(size));
-    return address;
-}
-
-void free_pages_exact(void *address, size_t size)
-{
-    linux_compatibility_pages_free(address, PAGE_ALIGN(size) >> PAGE_SHIFT);
-}
-
 struct kmem_cache *__kmem_cache_create_args(const char *name, unsigned int object_size, struct kmem_cache_args *arguments,
                                             slab_flags_t flags)
 {
@@ -313,8 +275,10 @@ void kmem_cache_free(struct kmem_cache *cache, void *object)
 void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved, gfp_t flags)
 {
     (void)reserved;
-    WARN_ON_ONCE(align > ARCH_KMALLOC_MINALIGN * 2);
-    return (void __percpu *)kzalloc(size, flags);
+    if (align <= ARCH_KMALLOC_MINALIGN * 2)
+        return (void __percpu *)kzalloc(size, flags);
+    WARN_ON_ONCE(align > PAGE_SIZE);
+    return (void __percpu *)kzalloc(max_t(size_t, size, SMALL_OBJECT_LIMIT + 1), flags);   // a page block, freed by kfree()
 }
 
 void free_percpu(void __percpu *pointer)

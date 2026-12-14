@@ -3,6 +3,8 @@
 #include "spinlock.h"
 #include "exception_table.h"
 #include "gdt.h"
+#include "smp.h"
+#include "core/panic.h"
 #include "mm/kernel_stack.h"
 #include "lib/random.h"
 #include "platform/serial.h"
@@ -60,6 +62,7 @@ static void report_stack_overflow(const trap_frame_t *frame, uint64_t fault_addr
     serial_put_hex(fault_address, 16);
     serial_puts("\n");
     if (kernel_stack_overflow_expected) serial_puts("OCARINA-STACK-GUARD-OK\n");
+    kernel_panic("Kernel stack overflow");
 }
 
 // Called from isr_common in hal/cpu/irq.asm with CR2 read at entry; returns only when the exception was resolved.

@@ -2,10 +2,13 @@
 #define _GNU_SOURCE
 #include <asm/prctl.h>
 #include <elf.h>
+#include <dirent.h>
 #include <errno.h>
 #include <linux/close_range.h>
+#include <linux/netlink.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <malloc.h>
 #include <linux/sched.h>
 #include <poll.h>
 #include <pthread.h>
@@ -20,8 +23,10 @@
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
@@ -85,6 +90,35 @@
 #define SIGCHLD_WAIT_SECONDS     5
 #define RECURSIVE_FAULT_ALARM_SECONDS 5
 #define ERESTARTSYS_VALUE        512
+#define MAPPING_DETAIL_LENGTH    96
+#define FRAMEBUFFER_TEST_PAGES   3
+#define FRAMEBUFFER_ATTEMPTS     3
+#define FRAMEBUFFER_MARKER       0x4F434152494E4100UL
+#define MREMAP_MARKER            42
+#define HIGH_HINT_ADDRESS        0xFFFFFFFFFFFFF000UL
+#define RESERVATION_BYTES        (1UL << 40)
+#define RESERVATION_FORK_LIMIT_NANOSECONDS 1000000L
+#define TIMING_RUNS              5
+#define REGION_COUNT             10000
+#define MAP_TIMING_OPERATIONS    1000
+#define MAP_SCALING_LIMIT        4
+#define STACK_LIMIT_BYTES        (16UL << 20)
+#define STACK_DEEP_BYTES         (12UL << 20)
+#define STACK_RUNAWAY_BYTES      (1UL << 30)
+#define STACK_OVERFLOW_STATUS    9
+#define LIMIT_TOTAL_BYTES        (512UL << 20)
+#define LIMIT_DATA_BYTES         (32UL << 20)
+#define LIMIT_PROBE_BYTES        (64UL << 20)
+#define GUARD_GAP_BYTES          (256UL * PAGE_SIZE)
+#define TRIM_BLOCK_BYTES         (16UL << 10)
+#define TRIM_BLOCK_COUNT         4096           /* 64 MiB from brk: below glibc's mmap threshold */
+#define TRIM_RELEASED_KILOBYTES  (48UL << 10)
+#define LOCK_BYTES               (1UL << 20)
+#define LOCK_LIMIT_BYTES         (64UL << 10)
+#define UNPRIVILEGED_USER        1000
+#define EXTEND_FILE_BYTES        (64 * 1024)
+#define EXTEND_KEPT_BYTES        10
+#define EXTEND_WRITE_AT          40000
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -1103,6 +1137,41 @@ static void test_paths(void) {
     report("PATHS", !failure, detail);
 }
 
+/* ── Extending a file: the gap reads as zeros, never as old disk contents (FAT B31) ── */
+
+static int all_zero(const unsigned char *bytes, size_t length) {
+    for (size_t index = 0; index < length; index++) if (bytes[index]) return 0;
+    return 1;
+}
+
+/* Fills a file, shrinks it, then grows it by ftruncate and by pwrite past the end. */
+static int check_extend_zeros(const char *path) {
+    static unsigned char buffer[EXTEND_FILE_BYTES];
+    memset(buffer, 0xA5, sizeof(buffer));
+    int descriptor = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int passed = descriptor >= 0 && write(descriptor, buffer, sizeof(buffer)) == (ssize_t)sizeof(buffer);
+    passed &= ftruncate(descriptor, EXTEND_KEPT_BYTES) == 0 && ftruncate(descriptor, EXTEND_FILE_BYTES) == 0;
+    passed &= pread(descriptor, buffer, sizeof(buffer), 0) == (ssize_t)sizeof(buffer) &&
+              buffer[0] == 0xA5 && all_zero(buffer + EXTEND_KEPT_BYTES, sizeof(buffer) - EXTEND_KEPT_BYTES);
+    memset(buffer, 0xA5, sizeof(buffer));
+    passed &= ftruncate(descriptor, 0) == 0 && write(descriptor, buffer, sizeof(buffer)) == (ssize_t)sizeof(buffer);
+    passed &= ftruncate(descriptor, EXTEND_KEPT_BYTES) == 0 && pwrite(descriptor, "x", 1, EXTEND_WRITE_AT) == 1;
+    passed &= pread(descriptor, buffer, EXTEND_WRITE_AT + 1, 0) == EXTEND_WRITE_AT + 1 && buffer[EXTEND_WRITE_AT] == 'x' &&
+              all_zero(buffer + EXTEND_KEPT_BYTES, EXTEND_WRITE_AT - EXTEND_KEPT_BYTES);
+    if (descriptor >= 0) close(descriptor);
+    return passed && unlink(path) == 0;
+}
+
+static void test_extend_zeros(void) {
+    static const struct { const char *name; const char *path; } files[] = {
+        { "ext4", "/mnt/sda/extend-test" }, { "FAT32", "/mnt/sdb/extend-test" }, { "ramfs", "/tmp/extend-test" },
+    };
+    const char *failed = NULL;
+    for (unsigned index = 0; index < sizeof(files) / sizeof(files[0]) && !failed; index++)
+        if (!check_extend_zeros(files[index].path)) failed = files[index].name;
+    report("EXTEND-ZEROS", !failed, failed ? failed : "");
+}
+
 /* ── Bad user pointers: every call returns EFAULT, nothing crashes (SEC-2) ── */
 
 static char bad_pointer_detail[BAD_POINTER_DETAIL_LENGTH];
@@ -1556,6 +1625,493 @@ static void test_iovec(void) {
     report("IOVEC", iovec_checks(), iovec_detail);
 }
 
+/* ── madvise across regions, split device mappings, mremap, hint wrap, kernel writes, VM_MAYWRITE ── */
+
+static char mapping_detail[MAPPING_DETAIL_LENGTH];
+
+static int mapping_failed(const char *what) {
+    snprintf(mapping_detail, sizeof(mapping_detail), "%s", what);
+    return 0;
+}
+
+static int open_self(void) {
+    char self[PATH_MAX] = {0};
+    return readlink("/proc/self/exe", self, sizeof(self) - 1) > 0 ? open(self, O_RDONLY | O_CLOEXEC) : -1;
+}
+
+/* jemalloc's calloc trusts MADV_DONTNEED to zero private pages, even across a region boundary. */
+static int dontneed_crosses_regions(void) {
+    char *area = mmap(NULL, 4 * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (area == MAP_FAILED) return mapping_failed("mmap");
+    memset(area, 1, 4 * PAGE_SIZE);
+    int zeroed = mprotect(area + 2 * PAGE_SIZE, 2 * PAGE_SIZE, PROT_READ) == 0 &&
+                 madvise(area, 4 * PAGE_SIZE, MADV_DONTNEED) == 0;
+    for (int index = 0; zeroed && index < 4 * PAGE_SIZE; index++) zeroed = area[index] == 0;
+    munmap(area, 4 * PAGE_SIZE);
+    if (!zeroed) return mapping_failed("MADV_DONTNEED across two regions left data");
+    int file = open_self();
+    char *image = file >= 0 ? mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, file, 0) : MAP_FAILED;
+    int restored = image != MAP_FAILED && (image[0] = 'X', madvise(image, PAGE_SIZE, MADV_DONTNEED) == 0) &&
+                   image[0] == 0177;
+    if (image != MAP_FAILED) munmap(image, PAGE_SIZE);
+    if (file >= 0) close(file);
+    return restored ? 1 : mapping_failed("MADV_DONTNEED on a private file mapping kept the private copy");
+}
+
+/* A marker written through view shows up through reference when both map the same device page. */
+static int same_device_page(volatile uint64_t *view, volatile uint64_t *reference, uint64_t marker) {
+    for (int attempt = 0; attempt < FRAMEBUFFER_ATTEMPTS; attempt++) {   /* the compositor may draw over the marker */
+        uint64_t saved = *reference;
+        *view = marker + (uint64_t)attempt;
+        int same = *reference == marker + (uint64_t)attempt;
+        *reference = saved;
+        if (same) return 1;
+    }
+    return 0;
+}
+
+static int framebuffer_pages_match(char *view, char *reference, int first_page, int page_count) {
+    int passed = 1;
+    for (int page = 0; passed && page < page_count; page++)
+        passed = same_device_page((volatile uint64_t *)(view + page * PAGE_SIZE),
+                                  (volatile uint64_t *)(reference + (first_page + page) * PAGE_SIZE),
+                                  FRAMEBUFFER_MARKER + (uint64_t)(first_page + page) * FRAMEBUFFER_ATTEMPTS);
+    return passed;
+}
+
+/* After a partial munmap and an mremap, the rest of a /dev/fb0 mapping still shows its own pixels. */
+static int framebuffer_split_keeps_pages(void) {
+    int framebuffer = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+    if (framebuffer < 0) return mapping_failed("open /dev/fb0");
+    size_t length = FRAMEBUFFER_TEST_PAGES * PAGE_SIZE;
+    char *reference = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, framebuffer, 0);
+    char *view = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, framebuffer, 0);
+    char *target = mmap(NULL, 2 * PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int split = reference != MAP_FAILED && view != MAP_FAILED && target != MAP_FAILED && munmap(view, PAGE_SIZE) == 0 &&
+                framebuffer_pages_match(view + PAGE_SIZE, reference, 1, FRAMEBUFFER_TEST_PAGES - 1);
+    int moved = split && mremap(view + PAGE_SIZE, 2 * PAGE_SIZE, 2 * PAGE_SIZE, MREMAP_MAYMOVE | MREMAP_FIXED, target) == target &&
+                framebuffer_pages_match(target, reference, 1, 2);
+    if (reference != MAP_FAILED) munmap(reference, length);
+    if (view != MAP_FAILED) munmap(view, length);
+    if (target != MAP_FAILED) munmap(target, 2 * PAGE_SIZE);
+    close(framebuffer);
+    if (!split) return mapping_failed("a partly unmapped /dev/fb0 mapping shows the wrong pages");
+    return moved ? 1 : mapping_failed("mremap of a /dev/fb0 mapping lost its pages");
+}
+
+/* Growing past a neighbour moves the mapping; a memfd mapping stays shared with the file. */
+static int mremap_keeps_shared_mapping(void) {
+    int memory_file = memfd_create("abi-mremap", MFD_CLOEXEC);
+    char *view = memory_file >= 0 && ftruncate(memory_file, 2 * PAGE_SIZE) == 0
+        ? mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, memory_file, 0) : MAP_FAILED;
+    if (view == MAP_FAILED) return mapping_failed("memfd mmap");
+    char *blocker = mmap(view + PAGE_SIZE, PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    char *moved = mremap(view, PAGE_SIZE, 2 * PAGE_SIZE, MREMAP_MAYMOVE);
+    char text = 0;
+    int passed = moved != MAP_FAILED && moved != view && (moved[PAGE_SIZE] = 's', pread(memory_file, &text, 1, PAGE_SIZE) == 1) &&
+                 text == 's';
+    munmap(moved != MAP_FAILED ? moved : view, moved != MAP_FAILED ? 2 * PAGE_SIZE : PAGE_SIZE);
+    if (blocker != MAP_FAILED) munmap(blocker, PAGE_SIZE);
+    close(memory_file);
+    return passed ? 1 : mapping_failed("mremap turned a shared memfd mapping into a private copy");
+}
+
+/* A PROT_NONE mapping moves with its pages (no copy through user access), and MREMAP_FIXED lands where asked. */
+static int mremap_moves_pages(void) {
+    char *area = mmap(NULL, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (area == MAP_FAILED) return mapping_failed("mmap");
+    area[PAGE_SIZE] = MREMAP_MARKER;
+    char *blocker = mmap(area + 2 * PAGE_SIZE, PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    char *moved = mprotect(area, 2 * PAGE_SIZE, PROT_NONE) == 0
+        ? mremap(area, 2 * PAGE_SIZE, 4 * PAGE_SIZE, MREMAP_MAYMOVE) : MAP_FAILED;
+    int passed = moved != MAP_FAILED && mprotect(moved, 2 * PAGE_SIZE, PROT_READ) == 0 && moved[PAGE_SIZE] == MREMAP_MARKER;
+    char *target = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int fixed = passed && target != MAP_FAILED &&
+                mremap(moved + PAGE_SIZE, PAGE_SIZE, PAGE_SIZE, MREMAP_MAYMOVE | MREMAP_FIXED, target) == target &&
+                target[0] == MREMAP_MARKER && msync(moved + PAGE_SIZE, PAGE_SIZE, MS_ASYNC) == -1 && errno == ENOMEM;
+    if (moved != MAP_FAILED) munmap(moved, 4 * PAGE_SIZE);
+    if (target != MAP_FAILED) munmap(target, PAGE_SIZE);
+    if (blocker != MAP_FAILED) munmap(blocker, PAGE_SIZE);
+    if (!passed) return mapping_failed("mremap of a PROT_NONE mapping lost its pages");
+    return fixed ? 1 : mapping_failed("MREMAP_FIXED");
+}
+
+static int high_hint_stays_in_user_space(void) {
+    char *mapped = mmap((void *)HIGH_HINT_ADDRESS, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int passed = mapped != MAP_FAILED && (uintptr_t)mapped < NON_CANONICAL_ADDRESS;
+    if (mapped != MAP_FAILED) munmap(mapped, 2 * PAGE_SIZE);
+    return passed ? 1 : mapping_failed("an mmap hint near 2^64 left user space");
+}
+
+/* The kernel's CLONE_CHILD_SETTID store obeys the page protection like a user store would. */
+static int child_tid_obeys_protection(void) {
+    int memory_file = memfd_create("abi-settid", MFD_CLOEXEC);
+    volatile int *word = memory_file >= 0 && ftruncate(memory_file, PAGE_SIZE) == 0
+        ? mmap(NULL, PAGE_SIZE, PROT_READ, MAP_SHARED, memory_file, 0) : MAP_FAILED;
+    if (word == MAP_FAILED) return mapping_failed("memfd mmap");
+    long child = syscall(SYS_clone, CLONE_CHILD_SETTID | SIGCHLD, 0, NULL, word, 0);
+    if (child == 0) _exit(0);
+    int status = 0;
+    int passed = child > 0 && waitpid((pid_t)child, &status, 0) == child && *word == 0;
+    munmap((void *)word, PAGE_SIZE);
+    close(memory_file);
+    return passed ? 1 : mapping_failed("CLONE_CHILD_SETTID wrote into a read-only shared page");
+}
+
+static int read_only_file_stays_read_only(void) {
+    int file = open_self();
+    char *view = file >= 0 ? mmap(NULL, PAGE_SIZE, PROT_READ, MAP_SHARED, file, 0) : MAP_FAILED;
+    int denied = view != MAP_FAILED && mprotect(view, PAGE_SIZE, PROT_READ | PROT_WRITE) == -1 && errno == EACCES;
+    if (view != MAP_FAILED) munmap(view, PAGE_SIZE);
+    if (file >= 0) close(file);
+    return denied ? 1 : mapping_failed("mprotect(PROT_WRITE) on a shared mapping of an O_RDONLY file");
+}
+
+static void test_mapping(void) {
+    report("MAPPING", dontneed_crosses_regions() && framebuffer_split_keeps_pages() && mremap_keeps_shared_mapping() &&
+                      mremap_moves_pages() && high_hint_stays_in_user_space() && child_tid_obeys_protection() &&
+                      read_only_file_stays_read_only(), mapping_detail);
+}
+
+/* ── Address-space scaling: fork with a 1 TiB reservation, mmap among 10000 regions ── */
+
+static char address_space_detail[MAPPING_DETAIL_LENGTH];
+
+static long fork_exit_nanoseconds(void) {
+    long best = LONG_MAX;
+    for (int run = 0; run < TIMING_RUNS; run++) {
+        struct timespec start;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        pid_t child = fork();
+        if (child == 0) _exit(0);
+        if (child < 0 || waitpid(child, NULL, 0) != child) return LONG_MAX;
+        long elapsed = nanoseconds_since(&start);
+        if (elapsed < best) best = elapsed;
+    }
+    return best;
+}
+
+/* Fastest of a few runs: the cost of one mmap + munmap of a page. */
+static long map_unmap_nanoseconds(void) {
+    long best = LONG_MAX;
+    for (int run = 0; run < TIMING_RUNS; run++) {
+        struct timespec start;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (int operation = 0; operation < MAP_TIMING_OPERATIONS; operation++) {
+            void *page = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (page == MAP_FAILED || munmap(page, PAGE_SIZE) != 0) return LONG_MAX;
+        }
+        long elapsed = nanoseconds_since(&start) / MAP_TIMING_OPERATIONS;
+        if (elapsed < best) best = elapsed;
+    }
+    return best;
+}
+
+/* Extra fork + exit time caused by a Wine-style 1 TiB PROT_NONE reservation with one committed page. */
+static long reservation_fork_cost(void) {
+    long plain = fork_exit_nanoseconds();
+    char *reservation = mmap(NULL, RESERVATION_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (reservation == MAP_FAILED) return LONG_MAX;
+    char *committed = reservation + RESERVATION_BYTES / 2;
+    long reserved = mprotect(committed, PAGE_SIZE, PROT_READ | PROT_WRITE) == 0 && (committed[0] = 1)
+        ? fork_exit_nanoseconds() : LONG_MAX;
+    munmap(reservation, RESERVATION_BYTES);
+    printf("[abi-test] fork + exit: %ld us, with a 1 TiB reservation: %ld us\n", plain / 1000, reserved / 1000);
+    return reserved == LONG_MAX || plain == LONG_MAX ? LONG_MAX : reserved - plain;
+}
+
+/* mmap + munmap among 10000 regions costs about the same as among a few (O(log n), not O(n)). */
+static int mapping_scales(void) {
+    long few = map_unmap_nanoseconds();
+    void **regions = malloc(REGION_COUNT * sizeof(void *));
+    int count = 0;
+    while (regions && count < REGION_COUNT &&   /* alternate protections keep neighbours from merging */
+           (regions[count] = mmap(NULL, PAGE_SIZE, count % 2 ? PROT_READ : PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED)
+        count++;
+    long many = count == REGION_COUNT ? map_unmap_nanoseconds() : LONG_MAX;
+    for (int index = 0; index < count; index++) munmap(regions[index], PAGE_SIZE);
+    free(regions);
+    printf("[abi-test] mmap + munmap: %ld ns among few regions, %ld ns among %d\n", few, many, REGION_COUNT);
+    return few != LONG_MAX && many != LONG_MAX && many <= few * MAP_SCALING_LIMIT;
+}
+
+static void test_address_space(void) {
+    long reservation_cost = reservation_fork_cost();
+    int scales = mapping_scales();
+    if (reservation_cost >= RESERVATION_FORK_LIMIT_NANOSECONDS)
+        snprintf(address_space_detail, sizeof(address_space_detail), "a 1 TiB reservation adds %ld us to fork + exit",
+                 reservation_cost == LONG_MAX ? -1L : reservation_cost / 1000);
+    else if (!scales)
+        snprintf(address_space_detail, sizeof(address_space_detail), "mmap among 10000 regions is more than %dx slower",
+                 MAP_SCALING_LIMIT);
+    report("ADDRESS-SPACE", reservation_cost < RESERVATION_FORK_LIMIT_NANOSECONDS && scales, address_space_detail);
+}
+
+/* ── Stack limit, guard gap, RLIMIT_AS and RLIMIT_DATA (MEM-1) ── */
+
+static char stack_detail[MAPPING_DETAIL_LENGTH];
+
+static int stack_failed(const char *what) {
+    snprintf(stack_detail, sizeof(stack_detail), "%s", what);
+    return 0;
+}
+
+/* Uses depth bytes of stack, one 4 KiB frame per call. */
+static __attribute__((noinline)) int stack_touch(unsigned long depth) {
+    volatile char frame[PAGE_SIZE];
+    frame[0] = (char)depth;
+    return depth <= sizeof(frame) ? frame[0] : stack_touch(depth - sizeof(frame)) + frame[0];
+}
+
+static void overflow_handler(int signal) {
+    (void)signal;
+    _exit(STACK_OVERFLOW_STATUS);
+}
+
+/* Runs body in a child: its exit status, or -1 when it was killed. */
+static int child_status(int (*body)(void)) {
+    pid_t child = fork();
+    if (child == 0) _exit(body());
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int stack_grows_to_limit(void) {
+    struct rlimit limit = { STACK_LIMIT_BYTES, RLIM_INFINITY };
+    if (setrlimit(RLIMIT_STACK, &limit) != 0) return 1;
+    return stack_touch(STACK_DEEP_BYTES) == 0x7F ? 2 : 0;   /* the sum keeps the calls from becoming a loop */
+}
+
+/* Deep recursion past the 8 MiB default: SIGSEGV, handled on the alternate signal stack. */
+static int stack_overflow_signals(void) {
+    static char alternate[4 * PAGE_SIZE];
+    stack_t stack = { .ss_sp = alternate, .ss_size = sizeof(alternate) };
+    struct sigaction action = { .sa_handler = overflow_handler, .sa_flags = SA_ONSTACK };
+    if (sigaltstack(&stack, NULL) != 0 || sigaction(SIGSEGV, &action, NULL) != 0) return 1;
+    stack_touch(STACK_RUNAWAY_BYTES);
+    return 2;
+}
+
+static int memory_limits_enforced(void) {
+    struct rlimit total = { LIMIT_TOTAL_BYTES, LIMIT_TOTAL_BYTES };
+    if (setrlimit(RLIMIT_AS, &total) != 0) return 1;
+    void *large = mmap(NULL, 2 * LIMIT_TOTAL_BYTES, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (large != MAP_FAILED || errno != ENOMEM) return 2;
+    struct rlimit data = { LIMIT_DATA_BYTES, LIMIT_DATA_BYTES };
+    if (setrlimit(RLIMIT_DATA, &data) != 0) return 3;
+    if (sbrk(LIMIT_PROBE_BYTES) != (void *)-1) return 4;
+    void *writable = mmap(NULL, LIMIT_PROBE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (writable != MAP_FAILED || errno != ENOMEM) return 5;
+    void *readable = mmap(NULL, LIMIT_PROBE_BYTES, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return readable == MAP_FAILED ? 6 : 0;
+}
+
+/* A hint inside the guard gap below a MAP_GROWSDOWN mapping is not used; MAP_FIXED there still works. */
+static int guard_gap_kept(void) {
+    char *probe = mmap(NULL, LIMIT_PROBE_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (probe == MAP_FAILED) return stack_failed("probe mmap");
+    munmap(probe, LIMIT_PROBE_BYTES);
+    char *stack = probe + LIMIT_PROBE_BYTES / 2;
+    char *mapped = mmap(stack, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_GROWSDOWN, -1, 0);
+    char *hint = stack - 2 * PAGE_SIZE;
+    char *placed = mmap(hint, PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int kept = mapped == stack && placed != MAP_FAILED && (placed + PAGE_SIZE <= stack - GUARD_GAP_BYTES || placed > stack);
+    char *fixed = mmap(hint, PAGE_SIZE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    kept &= fixed == hint;
+    if (placed != MAP_FAILED) munmap(placed, PAGE_SIZE);
+    if (fixed != MAP_FAILED) munmap(fixed, PAGE_SIZE);
+    munmap(stack, PAGE_SIZE);
+    return kept ? 1 : stack_failed("an mmap hint landed in the stack guard gap");
+}
+
+static void test_stack(void) {
+    int grown = child_status(stack_grows_to_limit), overflow = child_status(stack_overflow_signals);
+    int limits = child_status(memory_limits_enforced);
+    int passed = guard_gap_kept();
+    if (grown != 0) passed = stack_failed("ulimit -s 16384 did not give a 12 MiB stack");
+    else if (overflow != STACK_OVERFLOW_STATUS) passed = stack_failed("stack overflow did not raise SIGSEGV on the alternate stack");
+    else if (limits != 0) {
+        snprintf(stack_detail, sizeof(stack_detail), "RLIMIT_AS or RLIMIT_DATA not enforced (step %d)", limits);
+        passed = 0;
+    }
+    report("STACK", passed, stack_detail);
+}
+
+/* ── Heap give-back: malloc_trim, MADV_FREE, mlock (MEM-2) ── */
+
+static char madvise_detail[MAPPING_DETAIL_LENGTH];
+
+static int madvise_failed(const char *what) {
+    snprintf(madvise_detail, sizeof(madvise_detail), "%s", what);
+    return 0;
+}
+
+/* A "Key:   value kB" line of /proc/self/status, or -1. */
+static long status_kilobytes(const char *key) {
+    char text[2048], *line;
+    int file = open("/proc/self/status", O_RDONLY);
+    ssize_t length = file >= 0 ? read(file, text, sizeof(text) - 1) : -1;
+    if (file >= 0) close(file);
+    if (length <= 0) return -1;
+    text[length] = '\0';
+    line = strstr(text, key);
+    return line ? strtol(line + strlen(key), NULL, 10) : -1;
+}
+
+/* glibc malloc_trim gives freed brk memory back (brk shrink and MADV_DONTNEED), so VmRSS falls. */
+static int trim_lowers_resident_set(void) {
+    char **blocks = calloc(TRIM_BLOCK_COUNT, sizeof(char *));
+    if (!blocks) return madvise_failed("calloc");
+    for (int index = 0; index < TRIM_BLOCK_COUNT; index++)
+        if ((blocks[index] = malloc(TRIM_BLOCK_BYTES))) memset(blocks[index], index, TRIM_BLOCK_BYTES);
+    long peak = status_kilobytes("VmRSS:");
+    for (int index = 0; index < TRIM_BLOCK_COUNT; index++) free(blocks[index]);
+    free(blocks);
+    malloc_trim(0);
+    long trimmed = status_kilobytes("VmRSS:");
+    if (peak < 0 || trimmed < 0 || peak - trimmed < (long)TRIM_RELEASED_KILOBYTES) {
+        snprintf(madvise_detail, sizeof(madvise_detail), "malloc_trim: VmRSS %ld kB -> %ld kB", peak, trimmed);
+        return 0;
+    }
+    return 1;
+}
+
+/* Without memory pressure MADV_FREE pages keep their data; a file mapping gets EINVAL. */
+static int lazy_free_keeps_data_without_pressure(void) {
+    unsigned char *memory = mmap(NULL, LOCK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) return madvise_failed("mmap");
+    memset(memory, 0x5A, LOCK_BYTES);
+    int kept = madvise(memory, LOCK_BYTES, MADV_FREE) == 0;
+    for (unsigned long offset = 0; kept && offset < LOCK_BYTES; offset += PAGE_SIZE) kept = memory[offset] == 0x5A;
+    memory[0] = 1;
+    kept &= memory[0] == 1;
+    munmap(memory, LOCK_BYTES);
+    int file = open_self();
+    void *view = file >= 0 ? mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE, file, 0) : MAP_FAILED;
+    int refused = view != MAP_FAILED && madvise(view, PAGE_SIZE, MADV_FREE) == -1 && errno == EINVAL;
+    if (view != MAP_FAILED) munmap(view, PAGE_SIZE);
+    if (file >= 0) close(file);
+    if (!kept) return madvise_failed("MADV_FREE lost data without memory pressure");
+    return refused ? 1 : madvise_failed("MADV_FREE on a file mapping was not EINVAL");
+}
+
+/* An unprivileged child is held to RLIMIT_MEMLOCK. */
+static int lock_limit_child(void) {
+    struct rlimit limit = { LOCK_LIMIT_BYTES, LOCK_LIMIT_BYTES };
+    if (setrlimit(RLIMIT_MEMLOCK, &limit) != 0 || setuid(UNPRIVILEGED_USER) != 0) return 1;
+    void *memory = mmap(NULL, LOCK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) return 2;
+    if (mlock(memory, LOCK_BYTES) != -1 || errno != ENOMEM) return 3;
+    return mlock(memory, LOCK_LIMIT_BYTES) == 0 ? 0 : 4;
+}
+
+static int lock_counts_and_limits(void) {
+    void *memory = mmap(NULL, LOCK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) return madvise_failed("mmap");
+    long before = status_kilobytes("VmLck:");
+    int locked = mlock(memory, LOCK_BYTES) == 0 && status_kilobytes("VmLck:") == before + (long)(LOCK_BYTES >> 10);
+    locked &= munlock(memory, LOCK_BYTES) == 0 && status_kilobytes("VmLck:") == before;
+    locked &= mlockall(MCL_CURRENT | MCL_FUTURE) == 0 && munlockall() == 0 && status_kilobytes("VmLck:") == before;
+    munmap(memory, LOCK_BYTES);
+    if (!locked) return madvise_failed("mlock, munlock or mlockall did not show in VmLck");
+    return child_status(lock_limit_child) == 0 ? 1 : madvise_failed("RLIMIT_MEMLOCK not enforced for an unprivileged user");
+}
+
+static void test_madvise(void) {
+    report("MADVISE", trim_lowers_resident_set() && lazy_free_keeps_data_without_pressure() && lock_counts_and_limits(),
+           madvise_detail);
+}
+
+/* ── Device discovery: device numbers, /sys, uevents (COMPAT-2) ────────── */
+
+#define UEVENT_BUFFER_SIZE   2048
+#define SYSFS_TEXT_SIZE      256
+static char sysfs_detail[128];
+
+static int sysfs_read(const char *path, char *buffer, size_t size) {
+    int file = open(path, O_RDONLY);
+    if (file < 0) return 0;
+    ssize_t length = read(file, buffer, size - 1);
+    close(file);
+    buffer[length > 0 ? length : 0] = '\0';
+    return length > 0;
+}
+
+static int character_device_is(const char *path, unsigned major_number, unsigned minor_number) {
+    struct stat status;
+    return stat(path, &status) == 0 && S_ISCHR(status.st_mode) && major(status.st_rdev) == major_number &&
+           minor(status.st_rdev) == minor_number;
+}
+
+/* Every /sys/bus/pci/devices entry is a link to a directory with a vendor file in 0xVVVV form. */
+static int pci_devices_valid(void) {
+    DIR *directory = opendir("/sys/bus/pci/devices");
+    if (!directory) return 0;
+    int count = 0, valid = 1;
+    for (struct dirent *entry; (entry = readdir(directory));) {
+        if (entry->d_name[0] == '.') continue;
+        char path[PATH_MAX], text[SYSFS_TEXT_SIZE];
+        snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/vendor", entry->d_name);
+        valid = valid && sysfs_read(path, text, sizeof(text)) && strncmp(text, "0x", 2) == 0 && strlen(text) == 7;
+        count++;
+    }
+    closedir(directory);
+    return valid && count > 0;
+}
+
+/* A write of "change" to a uevent file comes back on a NETLINK_KOBJECT_UEVENT socket, laid out like Linux's. */
+static int uevent_round_trip(void) {
+    int socket_file = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    struct sockaddr_nl address = { .nl_family = AF_NETLINK, .nl_groups = 1 };
+    if (socket_file < 0 || bind(socket_file, (struct sockaddr *)&address, sizeof(address)) < 0) return 0;
+    int trigger = open("/sys/class/net/eth0/uevent", O_WRONLY);
+    int written = trigger >= 0 && write(trigger, "change", 6) == 6;
+    if (trigger >= 0) close(trigger);
+    static char message[UEVENT_BUFFER_SIZE];
+    struct pollfd wait = { socket_file, POLLIN, 0 };
+    ssize_t length = written && poll(&wait, 1, RESULT_TIMEOUT_MS) == 1 ? recv(socket_file, message, sizeof(message) - 1, 0) : -1;
+    close(socket_file);
+    if (length <= 0) return 0;
+    message[length] = '\0';
+    int header = strncmp(message, "change@/devices/", 16) == 0, subsystem = 0, interface = 0, sequence = 0;
+    for (char *variable = message + strlen(message) + 1; variable < message + length; variable += strlen(variable) + 1) {
+        subsystem = subsystem || strcmp(variable, "SUBSYSTEM=net") == 0;
+        interface = interface || strcmp(variable, "INTERFACE=eth0") == 0;
+        sequence = sequence || strncmp(variable, "SEQNUM=", 7) == 0;
+    }
+    return header && subsystem && interface && sequence;
+}
+
+static int sysfs_checks(void) {
+    char text[SYSFS_TEXT_SIZE], target[PATH_MAX];
+    if (!character_device_is("/dev/null", 1, 3) || !character_device_is("/dev/urandom", 1, 9))
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "st_rdev of /dev/null or /dev/urandom"), 0;
+    if (!character_device_is("/dev/dri/card0", 226, 0))
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "st_rdev of /dev/dri/card0"), 0;
+    if (!sysfs_read("/sys/dev/char/226:0/device/vendor", text, sizeof(text)) || strcmp(text, "0x1af4\n") != 0)
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/dev/char/226:0/device/vendor"), 0;
+    if (!sysfs_read("/sys/dev/char/1:3/uevent", text, sizeof(text)) || !strstr(text, "DEVNAME=null\n"))
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/dev/char/1:3/uevent"), 0;
+    if (!realpath("/sys/class/net/eth0/device", target) || strncmp(target, "/sys/devices/pci0000:00/", 24) != 0)
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/class/net/eth0/device resolves to %s", target), 0;
+    if (!sysfs_read("/sys/class/net/eth0/address", text, sizeof(text)) || strlen(text) != 18)
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/class/net/eth0/address"), 0;
+    if (!pci_devices_valid()) return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/bus/pci/devices/*/vendor"), 0;
+    if (!sysfs_read("/sys/devices/system/cpu/online", text, sizeof(text)) || text[0] != '0' ||
+        !sysfs_read("/sys/devices/system/cpu/cpu0/topology/core_id", text, sizeof(text)))
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/devices/system/cpu"), 0;
+    if (!sysfs_read("/sys/block/sda/size", text, sizeof(text)) || atoll(text) <= 0)
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/block/sda/size"), 0;
+    if (!uevent_round_trip()) return snprintf(sysfs_detail, sizeof(sysfs_detail), "uevent after writing change"), 0;
+    return 1;
+}
+
+static void test_sysfs(void) {
+    report("SYSFS", sysfs_checks(), sysfs_detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     if (argc > 1 && strcmp(argv[1], "at-random-child") == 0)
@@ -1573,11 +2129,17 @@ int main(int argc, char **argv) {
     test_descriptors();
     test_epoll();
     test_paths();
+    test_extend_zeros();
     test_bad_pointers();
     test_hardening();
     test_random();
     test_aslr();
     test_exit();
     test_iovec();
+    test_mapping();
+    test_address_space();
+    test_stack();
+    test_madvise();
+    test_sysfs();
     return 0;
 }

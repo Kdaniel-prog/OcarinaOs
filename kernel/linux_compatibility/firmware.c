@@ -46,7 +46,7 @@ static int firmware_load(struct firmware *firmware, const char *name)
     return error;
 }
 
-int request_firmware(const struct firmware **firmware_result, const char *name, struct device *dev)
+static int firmware_request(const struct firmware **firmware_result, const char *name, struct device *dev, bool warn)
 {
     struct firmware *firmware = kzalloc(sizeof(*firmware), GFP_KERNEL);
     *firmware_result = NULL;
@@ -54,13 +54,23 @@ int request_firmware(const struct firmware **firmware_result, const char *name, 
         return -ENOMEM;
     int error = firmware_load(firmware, name);
     if (error) {
-        if (dev)
+        if (dev && warn)
             dev_warn(dev, "firmware %s%s: load failed with error %d\n", FIRMWARE_DIRECTORY, name, error);
         kfree(firmware);
         return error;
     }
     *firmware_result = firmware;
     return 0;
+}
+
+int request_firmware(const struct firmware **firmware_result, const char *name, struct device *dev)
+{
+    return firmware_request(firmware_result, name, dev, true);
+}
+
+int firmware_request_nowarn(const struct firmware **firmware_result, const char *name, struct device *dev)
+{
+    return firmware_request(firmware_result, name, dev, false);
 }
 
 void release_firmware(const struct firmware *firmware)

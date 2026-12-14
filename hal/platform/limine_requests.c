@@ -61,4 +61,3 @@ struct limine_smp_request limine_smp_request = {
     .response = NULL,
     .flags = 0
 };
-

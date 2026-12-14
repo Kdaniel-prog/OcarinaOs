@@ -6,10 +6,16 @@
 
 #define SYMLINK_FOLLOW_MAX      40
 #define ROOT_DEVICE_NUMBER      1
+#define DEFAULT_DIRECTORY_PERMISSIONS 0755
+#define DEFAULT_FILE_PERMISSIONS      0644
+#define DEFAULT_DEVICE_PERMISSIONS    0666
+#define DEFAULT_LINK_PERMISSIONS      0777
+#define DEFAULT_OTHER_PERMISSIONS     0600
 
 static mount_t    mount_table[VFS_MOUNT_MAX];
 static int        mount_count = 0;
 static dentry_t  *root_dentry = NULL;
+static const vfs_access_control_t *access_control = NULL;
 
 void vfs_init(void) {
     mount_count = 0;
@@ -44,6 +50,57 @@ void vnode_release(vnode_t *vnode) {
 int vnode_release_finish(vnode_t *vnode) {
     vnode->flags &= (uint16_t)~VNODE_FLAG_RELEASE_PENDING;
     return __atomic_load_n(&vnode->reference_count, __ATOMIC_ACQUIRE) == 0;
+}
+
+/* ── Access control ──────────────────────────────────────────────────── */
+
+void vfs_set_access_control(const vfs_access_control_t *control) { access_control = control; }
+
+int vfs_permission(const vnode_t *vnode, int mask) {
+    return access_control ? access_control->permission(vnode, mask) : 0;
+}
+
+static int may_delete(const vnode_t *directory, const vnode_t *victim) {
+    return access_control ? access_control->may_delete(directory, victim) : 0;
+}
+
+uint32_t vfs_vnode_mode(const vnode_t *vnode) {
+    if (vnode->permissions || (vnode->flags & VNODE_FLAG_MODE_SET)) return vnode->type | vnode->permissions;
+    switch (vnode->type) {
+    case VFS_TYPE_DIR: return VFS_TYPE_DIR | DEFAULT_DIRECTORY_PERMISSIONS;
+    case VFS_TYPE_LNK: return VFS_TYPE_LNK | DEFAULT_LINK_PERMISSIONS;
+    case VFS_TYPE_CHR: return VFS_TYPE_CHR | DEFAULT_DEVICE_PERMISSIONS;
+    case VFS_TYPE_REG: return VFS_TYPE_REG | DEFAULT_FILE_PERMISSIONS;
+    default:           return vnode->type | DEFAULT_OTHER_PERMISSIONS;
+    }
+}
+
+static int attributes_settable(const vnode_t *vnode) {
+    return (vnode->ops && vnode->ops->set_attributes) || !vnode->mount;
+}
+
+int vfs_set_attributes(vnode_t *vnode, const vfs_attributes_t *attributes) {
+    if (vnode->ops && vnode->ops->set_attributes) return vnode->ops->set_attributes(vnode, attributes);
+    if (!attributes_settable(vnode)) return VFS_ERROR_NOT_PERMITTED;
+    vnode->permissions = (uint16_t)(attributes->permissions & VFS_PERMISSION_BITS);
+    vnode->flags |= VNODE_FLAG_MODE_SET;
+    vnode->uid = attributes->uid;
+    vnode->gid = attributes->gid;
+    return 0;
+}
+
+/* Linux inode_init_owner: the caller's fsuid, the fsgid or the group of a set-group-ID directory. */
+static vfs_attributes_t new_node_owner(const vnode_t *directory, uint32_t mode) {
+    vfs_attributes_t owner = { .permissions = mode & VFS_PERMISSION_BITS, .uid = 0, .gid = 0 };
+    if (access_control) access_control->new_owner(directory, mode & VFS_TYPE_MASK, &owner);
+    return owner;
+}
+
+/* Filesystems create nodes owned by root; a different owner is stored where the filesystem keeps owners. */
+static int owner_apply(vnode_t *created, const vfs_attributes_t *owner) {
+    if ((created->uid == owner->uid && created->gid == owner->gid) || !attributes_settable(created)) return 0;
+    vfs_attributes_t attributes = { .permissions = created->permissions, .uid = owner->uid, .gid = owner->gid };
+    return vfs_set_attributes(created, &attributes);
 }
 
 /* ── Path walk over the dentry cache ─────────────────────────────────── */
@@ -122,12 +179,13 @@ static int walk(const char *path, int follow_final, dentry_t **out, char *last_n
         for (int index = 0; index < component_length; index++) name[index] = component[index];
         name[component_length] = '\0';
 
+        vnode_t *directory = current->vnode;
+        if (directory->type != VFS_TYPE_DIR) { result = VFS_ERROR_NOT_DIRECTORY; break; }
+        if ((result = vfs_permission(directory, VFS_MAY_EXEC)) < 0) break;
         if (parent_mode && is_last) {
             string_copy(last_name, name, VFS_NAME_MAX + 1);
             break;
         }
-        vnode_t *directory = current->vnode;
-        if (directory->type != VFS_TYPE_DIR) { result = VFS_ERROR_NOT_DIRECTORY; break; }
         if (component_length == 1 && name[0] == '.') continue;
         if (component_length == 2 && name[0] == '.' && name[1] == '.') {
             dentry_t *parent = current->parent;
@@ -257,24 +315,38 @@ static int walk_parent(const char *path, dentry_t **directory, char *name, paren
     int result = walk(path, 1, directory, name);
     if (result == VFS_ERROR_EXISTS) return special_name_errors[purpose][2];
     if (result < 0) return result;
-    if ((*directory)->vnode->type != VFS_TYPE_DIR) { dentry_release(*directory); return VFS_ERROR_NOT_DIRECTORY; }
     int dots = name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2])) ? (name[1] ? 2 : 1) : 0;
     if (!dots) return 0;
     dentry_release(*directory);
     return special_name_errors[purpose][dots - 1];
 }
 
-/* rename(2) rules the VFS can check from dentries: no directory into its own subtree, matching file types. */
-static int rename_allowed(const dentry_t *source, const dentry_t *new_directory, const dentry_t *target) {
+static int moves_into_itself(const dentry_t *source, const dentry_t *new_directory) {
+    if (source->vnode->type != VFS_TYPE_DIR) return 0;
+    for (const dentry_t *step = new_directory; step; step = step->parent)
+        if (step == source) return 1;
+    return 0;
+}
+
+/* Linux vfs_rename checks: delete the source, delete the target or create in its directory, then matching types. */
+static int rename_permitted(const dentry_t *old_directory, const dentry_t *source, const dentry_t *new_directory,
+                            const dentry_t *target) {
+    if (target && target->vnode == source->vnode) return 0;
+    int result = may_delete(old_directory->vnode, source->vnode);
+    if (result == 0) result = target ? may_delete(new_directory->vnode, target->vnode)
+                                     : vfs_permission(new_directory->vnode, VFS_MAY_WRITE | VFS_MAY_EXEC);
+    if (result < 0 || !target) return result;
     int source_is_directory = source->vnode->type == VFS_TYPE_DIR;
-    if (source_is_directory)
-        for (const dentry_t *step = new_directory; step; step = step->parent)
-            if (step == source) return VFS_ERROR_INVALID;
-    if (!target || target->vnode == source->vnode) return 0;
     int target_is_directory = target->vnode->type == VFS_TYPE_DIR;
     if (source_is_directory && !target_is_directory) return VFS_ERROR_NOT_DIRECTORY;
     if (!source_is_directory && target_is_directory) return VFS_ERROR_IS_DIRECTORY;
     return 0;
+}
+
+/* A directory moved to another parent rewrites its ".." entry (Linux needs write permission on it). */
+static int rename_directory_permitted(const dentry_t *old_directory, const dentry_t *source, const dentry_t *new_directory) {
+    if (source->vnode->type != VFS_TYPE_DIR || old_directory == new_directory) return 0;
+    return vfs_permission(source->vnode, VFS_MAY_WRITE);
 }
 
 /* Forgets a cached (usually negative) entry for name after the filesystem created it. */
@@ -285,27 +357,35 @@ static void drop_cached_child(dentry_t *directory, const char *name) {
     dentry_release(child);
 }
 
+/* Linux may_create order: EEXIST, then a read-only filesystem, then write and search permission on the directory. */
+static int create_permitted(dentry_t *directory, const char *name) {
+    vnode_t *parent = directory->vnode;
+    dentry_t *existing = NULL;
+    int result = parent->ops && parent->ops->lookup ? lookup_child(directory, name, &existing) : VFS_ERROR_NOT_FOUND;
+    dentry_release(existing);
+    if (result == 0) return VFS_ERROR_EXISTS;
+    if (result != VFS_ERROR_NOT_FOUND) return result;
+    if (!parent->ops || !parent->ops->create) return VFS_ERROR_READ_ONLY;
+    return vfs_permission(parent, VFS_MAY_WRITE | VFS_MAY_EXEC);
+}
+
 int vfs_create(const char *path, uint32_t mode, dentry_t **out) {
     dentry_t *directory, *child = NULL;
     char name[VFS_NAME_MAX + 1];
     int result = walk_parent(path, &directory, name, PARENT_FOR_CREATE);
     if (result < 0) return result;
     vnode_t *parent = directory->vnode;
-    child = dentry_cache_find(directory, name);
-    if (!parent->ops || !parent->ops->create) result = VFS_ERROR_READ_ONLY;
-    else if (child && child->vnode) result = VFS_ERROR_EXISTS;
-    else {
-        vnode_t *created = NULL;
-        dentry_release(child);
-        child = NULL;
-        result = parent->ops->create(parent, name, mode, &created);
-        if (result == 0) {
-            drop_cached_child(directory, name);
-            child = dentry_allocate(directory, name, created);
-            if (!child) { vnode_release(created); result = VFS_ERROR_NO_MEMORY; }
-            else dentry_hash(child);
-        }
+    vnode_t *created = NULL;
+    vfs_attributes_t owner = new_node_owner(parent, mode);
+    result = create_permitted(directory, name);
+    if (result == 0) result = parent->ops->create(parent, name, (mode & VFS_TYPE_MASK) | owner.permissions, &created);
+    if (result == 0) {
+        drop_cached_child(directory, name);
+        child = dentry_allocate(directory, name, created);
+        if (!child) { vnode_release(created); result = VFS_ERROR_NO_MEMORY; }
+        else dentry_hash(child);
     }
+    if (result == 0) result = owner_apply(child->vnode, &owner);
     if (result == 0 && out) { *out = child; child = NULL; }
     dentry_release(child);
     dentry_release(directory);
@@ -320,7 +400,8 @@ int vfs_unlink(const char *path, int remove_directory) {
     vnode_t *parent = directory->vnode;
     if (!parent->ops || !parent->ops->unlink) result = VFS_ERROR_READ_ONLY;
     else if ((result = lookup_child(directory, name, &child)) == 0) {
-        result = mount_covering(child->vnode) ? VFS_ERROR_BUSY : parent->ops->unlink(parent, name, remove_directory);
+        result = may_delete(parent, child->vnode);
+        if (result == 0) result = mount_covering(child->vnode) ? VFS_ERROR_BUSY : parent->ops->unlink(parent, name, remove_directory);
         if (result == 0) {
             dentry_generation_advance();
             if (remove_directory) dentry_prune_children(child);
@@ -343,8 +424,10 @@ int vfs_rename(const char *old_path, const char *new_path) {
     else if ((result = lookup_child(old_directory, old_name, &source)) == 0) {
         result = lookup_child(new_directory, new_name, &target);
         if (result == VFS_ERROR_NOT_FOUND) result = 0;
+        if (result == 0 && moves_into_itself(source, new_directory)) result = VFS_ERROR_INVALID;
+        if (result == 0) result = rename_permitted(old_directory, source, new_directory, target);
+        if (result == 0) result = rename_directory_permitted(old_directory, source, new_directory);
         if (result == 0 && (mount_covering(source->vnode) || (target && mount_covering(target->vnode)))) result = VFS_ERROR_BUSY;
-        if (result == 0) result = rename_allowed(source, new_directory, target);
         if (result == 0) result = old_directory->vnode->ops->rename(old_directory->vnode, old_name, new_directory->vnode, new_name);
         if (result == 0) {
             dentry_generation_advance();
@@ -365,13 +448,19 @@ int vfs_rename(const char *old_path, const char *new_path) {
 }
 
 int vfs_symlink(const char *target, const char *path) {
-    dentry_t *directory;
+    dentry_t *directory, *link = NULL;
     char name[VFS_NAME_MAX + 1];
     int result = walk_parent(path, &directory, name, PARENT_FOR_CREATE);
     if (result < 0) return result;
     vnode_t *parent = directory->vnode;
-    result = parent->ops && parent->ops->symlink ? parent->ops->symlink(parent, name, target) : VFS_ERROR_READ_ONLY;
-    if (result == 0) drop_cached_child(directory, name);
+    vfs_attributes_t owner = new_node_owner(parent, VFS_TYPE_LNK | DEFAULT_LINK_PERMISSIONS);
+    result = create_permitted(directory, name);
+    if (result == 0) result = parent->ops->symlink ? parent->ops->symlink(parent, name, target) : VFS_ERROR_NOT_PERMITTED;
+    if (result == 0) {
+        drop_cached_child(directory, name);
+        if (lookup_child(directory, name, &link) == 0) result = owner_apply(link->vnode, &owner);
+    }
+    dentry_release(link);
     dentry_release(directory);
     return result;
 }

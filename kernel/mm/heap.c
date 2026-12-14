@@ -1,5 +1,6 @@
 /* kernel/mm/heap.c — kernel heap: slab caches for small objects, PMM blocks for large ones, tagged per subsystem (see docs/memory.md). */
 #include "heap.h"
+#include "core/panic.h"
 #include "pmm.h"
 #include "vmm.h"
 #include "platform/serial.h"

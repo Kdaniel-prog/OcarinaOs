@@ -1,6 +1,7 @@
 /* kernel/lib/id_table.h — integer ids mapped to pointers, lowest free id first, like Linux idr (see docs/drivers/graphics.md). */
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
 typedef struct id_table_node id_table_node_t;
 
@@ -12,7 +13,7 @@ typedef struct {
     uint32_t first_id;    /* the id handed out first */
 } id_table_t;
 
-#define ID_TABLE_INITIALIZER(first) { 0, 0, 0, (first) }
+#define ID_TABLE_INITIALIZER(first) { NULL, 0, 0, (first) }
 
 /* Takes the lowest free id for entry (NULL reserves it: find returns NULL until replace); 0 when memory is short. */
 int   id_table_allocate(id_table_t *table, void *entry, uint32_t *id);

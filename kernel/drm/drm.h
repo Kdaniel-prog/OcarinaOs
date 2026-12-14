@@ -2,5 +2,5 @@
 #pragma once
 #include "vfs/vfs.h"
 
-/* Creates the nodes under /dev/dri when a supported GPU is active. */
-void drm_create_device_nodes(vnode_t *dri_directory);
+/* Probes the GPU drivers; when one finds its device, creates /dev/dri with card0 and renderD128. */
+void drm_create_device_nodes(vnode_t *dev_directory);

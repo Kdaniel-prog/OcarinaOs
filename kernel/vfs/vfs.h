@@ -5,7 +5,7 @@
 
 #define VFS_PATH_MAX    1024
 #define VFS_NAME_MAX    255
-#define VFS_MOUNT_MAX   16
+#define VFS_MOUNT_MAX   32
 
 /* File type bits, same values as Linux S_IF* */
 #define VFS_TYPE_MASK   0xF000
@@ -22,11 +22,13 @@
 #define VFS_O_RDWR      2
 
 /* Negative return codes use Linux errno values */
+#define VFS_ERROR_NOT_PERMITTED  (-1)
 #define VFS_ERROR_NOT_FOUND      (-2)
 #define VFS_ERROR_IO             (-5)
 #define VFS_ERROR_BAD_FILE       (-9)
 #define VFS_ERROR_BUSY           (-16)
 #define VFS_ERROR_NO_MEMORY      (-12)
+#define VFS_ERROR_ACCESS         (-13)
 #define VFS_ERROR_EXISTS         (-17)
 #define VFS_ERROR_CROSS_DEVICE   (-18)
 #define VFS_ERROR_NOT_DIRECTORY  (-20)
@@ -60,11 +62,23 @@ static inline uint32_t vfs_device_minor(uint32_t device) {
     return (device & VFS_DEVICE_MINOR_LOW_MASK) | ((device >> VFS_DEVICE_MINOR_HIGH_SHIFT) & ~VFS_DEVICE_MINOR_LOW_MASK);
 }
 
+/* Access masks of permission checks, same values as Linux MAY_* */
+#define VFS_MAY_EXEC    1
+#define VFS_MAY_WRITE   2
+#define VFS_MAY_READ    4
+#define VFS_PERMISSION_BITS 07777
+
 typedef struct vfs_directory_entry {
     uint64_t inode_number;
     uint16_t type;                       /* VFS_TYPE_* */
     char     name[VFS_NAME_MAX + 1];
 } vfs_directory_entry_t;
+
+/* Mode bits and owner of a node: chmod, chown and the owner of a new node. */
+typedef struct vfs_attributes {
+    uint32_t permissions;   /* VFS_PERMISSION_BITS */
+    uint32_t uid, gid;
+} vfs_attributes_t;
 
 /* Operations a filesystem or device implements; NULL entries mean "not supported". See docs/filesystems.md. */
 typedef struct vnode_ops {
@@ -73,6 +87,7 @@ typedef struct vnode_ops {
     void    (*close)(struct vnode *vnode, struct open_file *file);
     /* Last reference dropped (once per drop to zero): evict the in-memory node, free it on disk when unlinked. */
     void    (*release)(struct vnode *vnode);
+    /* buffer is always kernel memory; the syscall layer copies user memory outside every filesystem lock. */
     int64_t (*read) (struct vnode *vn, void *buffer, uint64_t offset, uint64_t length);
     int64_t (*write)(struct vnode *vn, const void *buffer, uint64_t offset, uint64_t length);
     /* *out gets a new reference. */
@@ -100,17 +115,20 @@ typedef struct vnode_ops {
     uint64_t (*read_page)(struct vnode *vnode, uint64_t page_index);
     /* Makes everything written to vn's filesystem durable: journal commit plus device cache flush. */
     int      (*sync)(struct vnode *vn);
+    /* Stores new mode bits and owner in the vnode and on disk; NULL keeps them in memory (boot ramfs) or refuses them. */
+    int      (*set_attributes)(struct vnode *vnode, const vfs_attributes_t *attributes);
 } vnode_ops_t;
 
 #define VNODE_FLAG_CASE_INSENSITIVE  0x1    /* directory matches names without case: no negative dentries */
 #define VNODE_FLAG_RELEASE_PENDING   0x2    /* release operation running; see vnode_release_finish */
+#define VNODE_FLAG_MODE_SET          0x4    /* permissions hold the real mode bits, even 0 */
 
 /* In-memory inode: one per filesystem object, freed by its filesystem after the last vnode_release. */
 typedef struct vnode {
     uint32_t        reference_count;    /* dentries, open files, mappings and kernel users */
     uint16_t        flags;          /* VNODE_FLAG_* */
     uint16_t        type;           /* VFS_TYPE_* */
-    uint16_t        permissions;    /* rwx bits (07777), 0 = filesystem default */
+    uint16_t        permissions;    /* rwx bits (07777), 0 without VNODE_FLAG_MODE_SET = filesystem default */
     uint32_t        link_count;
     uint64_t        size;           /* bytes (0 for devices) */
     uint64_t        inode_number;
@@ -132,6 +150,20 @@ typedef struct mount {
     struct dentry  *root;               /* root dentry of this filesystem, referenced */
     uint32_t        device_number;
 } mount_t;
+
+/* Permission policy of the calling personality (docs/security.md, "File permissions"); without one every check passes. */
+typedef struct vfs_access_control {
+    int  (*permission)(const vnode_t *vnode, int mask);                      /* 0 or -EACCES */
+    int  (*may_delete)(const vnode_t *directory, const vnode_t *victim);     /* write + search, sticky bit */
+    void (*new_owner)(const vnode_t *directory, uint32_t type, vfs_attributes_t *attributes); /* uid, gid, mode */
+} vfs_access_control_t;
+
+void     vfs_set_access_control(const vfs_access_control_t *access_control);
+int      vfs_permission(const vnode_t *vnode, int mask);
+/* File type and mode bits as stat reports them, with the defaults for nodes that leave permissions at 0. */
+uint32_t vfs_vnode_mode(const vnode_t *vnode);
+/* chmod and chown after the caller's checks: EPERM where the filesystem keeps a fixed owner and mode (FAT, exFAT, NTFS). */
+int      vfs_set_attributes(vnode_t *vnode, const vfs_attributes_t *attributes);
 
 void     vfs_init(void);
 /* Mounts the filesystem whose root vnode is root (the mount takes over the caller's reference). */

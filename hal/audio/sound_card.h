@@ -4,6 +4,7 @@
 #include "mm/dma.h"
 #include "mm/user_memory.h"
 #include "lib/sleep_lock.h"
+#include "device/device.h"
 
 #define SOUND_CARD_MAXIMUM          4
 #define SOUND_CONTROL_MAXIMUM       8
@@ -65,9 +66,14 @@ struct sound_card {
     int         has_direction[SOUND_DIRECTION_COUNT];
     uint32_t    rates;              /* SOUND_RATE_* */
     int         can_pause;          /* stream_stop + stream_start resume at the same position */
+    uint64_t    dma_limit;          /* highest bus address the card can DMA to (DMA_LIMIT_*) */
     int         control_count;
     sound_control_t controls[SOUND_CONTROL_MAXIMUM];
     void       *streams[SOUND_DIRECTION_COUNT];   /* PCM runtime, owned by sound_pcm.c */
+    device_t   *parent;             /* the controller's device, set by the driver */
+    device_t    device;             /* card<N> in /sys/class/sound */
+    device_t    control_device;
+    device_t    pcm_devices[SOUND_DIRECTION_COUNT];
     sleep_lock_t lock;          /* held by every ioctl, poll, open, close and service pass on this card; dropped while a PCM call waits */
 };
 
@@ -94,6 +100,24 @@ void sound_pcm_service(sound_card_t *card, int direction);
 int  sound_control_create(sound_card_t *card, void *directory);
 /* CTL PCM_INFO: the snd_pcm_info of the card's device 0 stream named in the request. */
 int64_t sound_pcm_card_info(sound_card_t *card, uint64_t argument);
-int  sound_timer_create(void *directory);
+int  sound_timer_create(void *directory, device_t *device);
 /* Called by the PCM code once per period interrupt of a running stream. */
 void sound_timer_pcm_period(sound_card_t *card, int direction, uint64_t period_nanoseconds);
+
+/* One /dev/snd node with its sound class device (Linux static minors: control card*32, playback +16, capture +24, timer 33). */
+typedef struct {
+    void        *directory;
+    const char  *name;
+    vnode_ops_t *operations;
+    void        *private_data;
+    device_t    *device;
+    device_t    *parent;        /* the card device, NULL for the timer */
+    uint32_t     minor;
+} sound_node_t;
+
+#define SOUND_MINORS_PER_CARD   32
+#define SOUND_MINOR_PLAYBACK    16
+#define SOUND_MINOR_CAPTURE     24
+#define SOUND_MINOR_TIMER       33
+
+int sound_node_create(const sound_node_t *node);

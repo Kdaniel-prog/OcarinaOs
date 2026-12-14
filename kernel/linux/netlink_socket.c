@@ -1,13 +1,13 @@
 /* kernel/linux/netlink_socket.c — AF_NETLINK sockets: NETLINK_ROUTE dumps and notifications, uevent and generic netlink sockets (see docs/linux-abi.md, "Netlink"). */
 #include "inet_socket.h"
+#include "rtnetlink.h"
+#include "generic_netlink.h"
+#include "firewall_netlink.h"
 #include "core/network_interface.h"
 #include "core/route.h"
 #include "../../kernel/mm/heap.h"
 
-/* Linux values (linux/netlink.h, linux/rtnetlink.h, linux/if_link.h, linux/if_addr.h, linux/genetlink.h). */
-#define NETLINK_ROUTE           0
-#define NETLINK_KOBJECT_UEVENT  15
-#define NETLINK_GENERIC         16
+/* Linux values (linux/netlink.h). */
 #define SOL_NETLINK             270
 #define NETLINK_ADD_MEMBERSHIP  1
 #define NETLINK_DROP_MEMBERSHIP 2
@@ -19,76 +19,13 @@
 #define NETLINK_CAP_ACK         10
 #define NETLINK_EXT_ACK         11
 #define NETLINK_GET_STRICT_CHK  12
-#define NLMSG_ERROR             2
-#define NLMSG_DONE              3
-#define NLMSG_MIN_TYPE          0x10
-#define NLM_F_REQUEST           0x01
-#define NLM_F_MULTI             0x02
-#define NLM_F_ACK               0x04
-#define NLM_F_DUMP              0x300
-#define NLM_F_CAPPED            0x100
-#define RTM_NEWLINK             16
-#define RTM_GETLINK             18
-#define RTM_NEWADDR             20
-#define RTM_DELADDR             21
-#define RTM_GETADDR             22
-#define RTM_NEWROUTE            24
-#define RTM_GETROUTE            26
-#define RTNLGRP_LINK            1
-#define RTNLGRP_IPV4_IFADDR     5
-#define IFLA_ADDRESS            1
-#define IFLA_BROADCAST          2
-#define IFLA_IFNAME             3
-#define IFLA_MTU                4
-#define IFLA_STATS              7
-#define IFLA_TXQLEN             13
-#define IFLA_OPERSTATE          16
-#define IFLA_LINKMODE           17
-#define IFLA_STATS64            23
-#define IFLA_CARRIER            33
-#define IF_OPER_UNKNOWN         0
-#define IF_OPER_DOWN            2
-#define IF_OPER_UP              6
-#define IFA_ADDRESS             1
-#define IFA_LOCAL               2
-#define IFA_LABEL               3
-#define IFA_BROADCAST           4
-#define IFA_CACHEINFO           6
-#define IFA_FLAGS               8
-#define RTA_DST                 1
-#define RTA_OIF                 4
-#define RTA_GATEWAY             5
-#define RTA_PRIORITY            6
-#define RTA_PREFSRC             7
-#define RTA_TABLE               15
-#define RT_TABLE_MAIN           254
-#define RT_TABLE_LOCAL          255
-#define RT_SCOPE_HOST           254
-#define RTN_UNICAST             1
-#define RTN_LOCAL               2
-#define GENL_ID_CTRL            16
-#define INFINITY_LIFE_TIME      0xFFFFFFFFu
-#define AF_INET6_FAMILY         10
 
-#define NETLINK_GOOD_SIZE       3776     /* Linux NLMSG_GOODSIZE with 4 KiB pages: one reply datagram */
 #define NETLINK_MESSAGE_MAXIMUM 1024     /* longest message built here (a link with both statistics blocks) */
 #define NETLINK_BUFFER_DEFAULT  212992   /* net.core.rmem_default and wmem_default */
 #define NETLINK_GROUP_LIMIT     64
 #define NETLINK_PORT_BUCKETS    64
 #define NETLINK_FIRST_ROVER     (-4096)  /* Linux netlink_autobind: negative port ids for a process's later sockets */
 
-struct sockaddr_nl { uint16_t nl_family; uint16_t nl_pad; uint32_t nl_pid; uint32_t nl_groups; };
-struct nlmsghdr { uint32_t nlmsg_len; uint16_t nlmsg_type; uint16_t nlmsg_flags; uint32_t nlmsg_seq; uint32_t nlmsg_pid; };
-struct nlattr { uint16_t nla_len; uint16_t nla_type; };
-struct ifinfomsg { uint8_t ifi_family; uint8_t pad; uint16_t ifi_type; int32_t ifi_index; uint32_t ifi_flags; uint32_t ifi_change; };
-struct ifaddrmsg { uint8_t ifa_family; uint8_t ifa_prefixlen; uint8_t ifa_flags; uint8_t ifa_scope; uint32_t ifa_index; };
-struct ifa_cacheinfo { uint32_t ifa_prefered; uint32_t ifa_valid; uint32_t cstamp; uint32_t tstamp; };
-struct rtmsg {
-    uint8_t rtm_family, rtm_dst_len, rtm_src_len, rtm_tos, rtm_table, rtm_protocol, rtm_scope, rtm_type;
-    uint32_t rtm_flags;
-};
-
-#define NLMSG_ALIGN(length) (((length) + 3u) & ~3u)
 
 typedef struct netlink_socket {
     socket_common_t        common;
@@ -98,7 +35,9 @@ typedef struct netlink_socket {
     uint32_t               options;          /* bit per NETLINK_* flag option */
     inet_options_t         socket_options;   /* SOL_SOCKET options, shared with AF_INET */
     int                    overrun;          /* a datagram was dropped: the next receive reports ENOBUFS */
-    network_packet_queue_t receive_queue;    /* one datagram per packet; source_address = sender port, destination_address = group */
+    network_packet_queue_t receive_queue;    /* one datagram per packet; netlink_sender_port and netlink_group set */
+    const netlink_dump_operations_t *dump;   /* a dump waiting for room in receive_queue */
+    void                  *dump_context;
     struct netlink_socket *next_in_bucket;
     struct netlink_socket *next_listener;
 } netlink_socket_t;
@@ -160,6 +99,7 @@ static int group_limit(int protocol) { return protocol == NETLINK_KOBJECT_UEVENT
 typedef struct {
     uint32_t sender_port;
     uint32_t group;
+    uint32_t excluded_port;   /* broadcasts skip this socket (the sender), 0 = none */
 } netlink_origin_t;
 
 static int readable(open_file_t *file) {
@@ -168,57 +108,142 @@ static int readable(open_file_t *file) {
 }
 
 /* Queues a copy of the datagram; a full receive buffer drops it and reports ENOBUFS later, as Linux does. */
-static void deliver(netlink_socket_t *socket, const uint8_t *data, uint32_t length, const netlink_origin_t *origin) {
+static int deliver(netlink_socket_t *socket, const uint8_t *data, uint32_t length, const netlink_origin_t *origin) {
     if (socket->receive_queue.bytes + length > socket->socket_options.receive_buffer) {
         if (!(socket->options & (1u << NETLINK_NO_ENOBUFS))) socket->overrun = 1;
         linux_wait_queue_wake(&socket->common.queue, LINUX_WAKE_ALL);
-        return;
+        return -EAGAIN;
     }
     network_packet_t *packet = network_packet_allocate(0, length);
-    if (!packet) { socket->overrun = 1; return; }
+    if (!packet) { socket->overrun = 1; return -EAGAIN; }
     memory_copy(packet->data, data, length);
-    packet->source_address = origin->sender_port;
-    packet->destination_address = origin->group;
+    packet->netlink_sender_port = origin->sender_port;
+    packet->netlink_group = origin->group;
     network_packet_queue_append(&socket->receive_queue, packet);
     linux_wait_queue_wake(&socket->common.queue, LINUX_WAKE_ALL);
+    return 0;
 }
 
-static void broadcast(int protocol, const uint8_t *data, uint32_t length, const netlink_origin_t *origin) {
+/* Every member of the group except the sending port gets a copy; returns how many did. */
+static int broadcast(int protocol, const uint8_t *data, uint32_t length, const netlink_origin_t *origin) {
     uint64_t bit = 1ull << (origin->group - 1);
-    for (netlink_socket_t *socket = listeners; socket; socket = socket->next_listener)
-        if (socket->common.protocol == protocol && (socket->groups & bit)) deliver(socket, data, length, origin);
+    int delivered = 0;
+    for (netlink_socket_t *socket = listeners; socket; socket = socket->next_listener) {
+        if (socket->common.protocol != protocol || !(socket->groups & bit)) continue;
+        if (origin->excluded_port && socket->port_id == origin->excluded_port) continue;
+        deliver(socket, data, length, origin);
+        delivered++;
+    }
+    return delivered;
+}
+
+int netlink_socket_unicast(int protocol, uint32_t port_id, const void *data, uint32_t length) {
+    netlink_socket_t *socket = port_find(protocol, port_id);
+    if (!socket) return -ECONNREFUSED;
+    netlink_origin_t origin = { 0, 0, 0 };
+    return deliver(socket, data, length, &origin);
+}
+
+int netlink_socket_broadcast(int protocol, const netlink_multicast_t *multicast, const void *data, uint32_t length) {
+    if (!multicast->group || multicast->group > NETLINK_GROUP_LIMIT) return 0;
+    netlink_origin_t origin = { 0, multicast->group, multicast->excluded_port };
+    return broadcast(protocol, data, length, &origin);
+}
+
+/* ── Dumps that wait for room in the reader's queue ─────────────────── */
+
+static void dump_end(netlink_socket_t *socket) {
+    const netlink_dump_operations_t *operations = socket->dump;
+    socket->dump = NULL;
+    operations->finish(socket->dump_context);
+}
+
+/* Linux netlink_recvmsg: the next part is made once the queue holds at most half the receive buffer. */
+static void dump_continue(netlink_socket_t *socket) {
+    if (!socket->dump || socket->receive_queue.bytes > socket->socket_options.receive_buffer / 2) return;
+    if (socket->dump->next(socket->dump_context) <= 0) dump_end(socket);
+}
+
+int netlink_socket_dump_start(int protocol, uint32_t port_id, const netlink_dump_operations_t *operations, void *context) {
+    netlink_socket_t *socket = port_find(protocol, port_id);
+    if (!socket) return -ECONNREFUSED;
+    if (socket->dump) return -EBUSY;
+    socket->dump = operations;
+    socket->dump_context = context;
+    dump_continue(socket);
+    return 0;
+}
+
+void netlink_kobject_uevent_broadcast(const void *message, uint32_t length) {
+    netlink_origin_t origin = { 0, NETLINK_KOBJECT_UEVENT_GROUP, 0 };
+    broadcast(NETLINK_KOBJECT_UEVENT, message, length, &origin);
 }
 
 /* ── Message building ────────────────────────────────────────────────── */
 
-typedef struct {
-    uint8_t  bytes[NETLINK_MESSAGE_MAXIMUM];
-    uint32_t length;
-} netlink_message_t;
-
-/* Starts a message with its header and a zeroed family header; returns the family header. */
-static void *message_start(netlink_message_t *message, const struct nlmsghdr *header, uint32_t family_length) {
-    memory_set(message->bytes, 0, sizeof(struct nlmsghdr) + NLMSG_ALIGN(family_length));
+void *netlink_message_start(netlink_message_t *message, const struct nlmsghdr *header, uint32_t family_length) {
+    uint32_t length = sizeof(struct nlmsghdr) + NLMSG_ALIGN(family_length);
+    message->overflow = length > message->capacity;
+    message->length = message->overflow ? 0 : length;
+    if (message->overflow) return NULL;
+    memory_set(message->bytes, 0, length);
     memory_copy(message->bytes, header, sizeof(*header));
-    message->length = sizeof(struct nlmsghdr) + NLMSG_ALIGN(family_length);
     return message->bytes + sizeof(struct nlmsghdr);
 }
 
-static void attribute_put(netlink_message_t *message, uint16_t type, const void *data, uint32_t length) {
+void netlink_attribute_put(netlink_message_t *message, uint16_t type, const void *data, uint32_t length) {
     struct nlattr attribute = { (uint16_t)(sizeof(struct nlattr) + length), type };
     uint32_t total = NLMSG_ALIGN(sizeof(attribute) + length);
+    if (message->overflow || message->length + total > message->capacity) { message->overflow = 1; return; }
     memory_set(message->bytes + message->length, 0, total);
     memory_copy(message->bytes + message->length, &attribute, sizeof(attribute));
-    memory_copy(message->bytes + message->length + sizeof(attribute), data, length);
+    if (length) memory_copy(message->bytes + message->length + sizeof(attribute), data, length);
     message->length += total;
 }
 
-static void attribute_put_u32(netlink_message_t *message, uint16_t type, uint32_t value) { attribute_put(message, type, &value, 4); }
-static void attribute_put_u8(netlink_message_t *message, uint16_t type, uint8_t value) { attribute_put(message, type, &value, 1); }
+void netlink_attribute_put_u32(netlink_message_t *message, uint16_t type, uint32_t value) {
+    netlink_attribute_put(message, type, &value, sizeof(value));
+}
 
-static void message_finish(netlink_message_t *message) {
+static void attribute_put_u8(netlink_message_t *message, uint16_t type, uint8_t value) { netlink_attribute_put(message, type, &value, 1); }
+
+uint32_t netlink_nest_start(netlink_message_t *message, uint16_t type) {
+    uint32_t start = message->length;
+    netlink_attribute_put(message, type, NULL, 0);
+    return start;
+}
+
+void netlink_nest_end(netlink_message_t *message, uint32_t start) {
+    if (message->overflow) return;
+    uint16_t length = (uint16_t)(message->length - start);
+    memory_copy(message->bytes + start, &length, sizeof(length));
+}
+
+void netlink_message_finish(netlink_message_t *message) {
     uint32_t length = message->length;
     memory_copy(message->bytes, &length, sizeof(length));
+}
+
+const struct nlattr *netlink_attribute_find(const struct nlmsghdr *request, uint32_t family_length, uint16_t type) {
+    uint32_t offset = sizeof(struct nlmsghdr) + NLMSG_ALIGN(family_length);
+    while (offset + sizeof(struct nlattr) <= request->nlmsg_len) {
+        const struct nlattr *attribute = (const struct nlattr *)((const uint8_t *)request + offset);
+        if (attribute->nla_len < sizeof(struct nlattr) || offset + attribute->nla_len > request->nlmsg_len) return NULL;
+        if ((attribute->nla_type & NLA_TYPE_MASK) == type) return attribute;
+        offset += NLMSG_ALIGN(attribute->nla_len);
+    }
+    return NULL;
+}
+
+/* A message buffer on the stack, large enough for everything NETLINK_ROUTE builds. */
+typedef struct {
+    uint8_t           bytes[NETLINK_MESSAGE_MAXIMUM];
+    netlink_message_t message;
+} message_storage_t;
+
+static netlink_message_t *message_begin(message_storage_t *storage) {
+    storage->message = (netlink_message_t){ storage->bytes, 0, sizeof(storage->bytes), 0 };
+    return &storage->message;
 }
 
 /* Collects reply messages into datagrams of at most NETLINK_GOOD_SIZE bytes for one socket. */
@@ -230,13 +255,13 @@ typedef struct {
 
 static void reply_flush(netlink_reply_t *reply) {
     if (!reply->length) return;
-    netlink_origin_t origin = { 0, 0 };
+    netlink_origin_t origin = { 0, 0, 0 };
     deliver(reply->socket, reply->datagram, reply->length, &origin);
     reply->length = 0;
 }
 
 static void reply_append(netlink_reply_t *reply, netlink_message_t *message) {
-    message_finish(message);
+    netlink_message_finish(message);
     if (reply->length + message->length > NETLINK_GOOD_SIZE) reply_flush(reply);
     memory_copy(reply->datagram + reply->length, message->bytes, message->length);
     reply->length += message->length;
@@ -248,18 +273,20 @@ static void reply_error(netlink_reply_t *reply, const struct nlmsghdr *request, 
     uint32_t echoed = capped ? sizeof(*request) : request->nlmsg_len;
     if (sizeof(struct nlmsghdr) + sizeof(int32_t) + echoed > NETLINK_MESSAGE_MAXIMUM) { capped = 1; echoed = sizeof(*request); }
     struct nlmsghdr header = { 0, NLMSG_ERROR, capped ? NLM_F_CAPPED : 0, request->nlmsg_seq, reply->socket->port_id };
-    netlink_message_t message;
-    uint8_t *body = message_start(&message, &header, sizeof(int32_t) + echoed);
+    message_storage_t storage;
+    netlink_message_t *message = message_begin(&storage);
+    uint8_t *body = netlink_message_start(message, &header, sizeof(int32_t) + echoed);
     memory_copy(body, &error, sizeof(int32_t));
     memory_copy(body + sizeof(int32_t), request, echoed);
-    reply_append(reply, &message);
+    reply_append(reply, message);
 }
 
 static void reply_done(netlink_reply_t *reply, const struct nlmsghdr *request) {
     struct nlmsghdr header = { 0, NLMSG_DONE, NLM_F_MULTI, request->nlmsg_seq, reply->socket->port_id };
-    netlink_message_t message;
-    message_start(&message, &header, sizeof(int32_t));
-    reply_append(reply, &message);
+    message_storage_t storage;
+    netlink_message_t *message = message_begin(&storage);
+    netlink_message_start(message, &header, sizeof(int32_t));
+    reply_append(reply, message);
 }
 
 /* ── NETLINK_ROUTE messages (Linux rtnl_fill_ifinfo, inet_fill_ifaddr, fib_dump_info) ── */
@@ -276,26 +303,28 @@ static void link_statistics_put(netlink_message_t *message, const network_interf
     values[7] = interface->statistics.transmit_dropped;
     uint32_t narrow[24];           /* struct rtnl_link_stats */
     for (int index = 0; index < 24; index++) narrow[index] = (uint32_t)values[index];
-    attribute_put(message, IFLA_STATS64, values, sizeof(values));
-    attribute_put(message, IFLA_STATS, narrow, sizeof(narrow));
+    netlink_attribute_put(message, IFLA_STATS64, values, sizeof(values));
+    netlink_attribute_put(message, IFLA_STATS, narrow, sizeof(narrow));
 }
 
 static void link_message(netlink_message_t *message, const network_interface_t *interface, const struct nlmsghdr *header) {
-    struct ifinfomsg *information = message_start(message, header, sizeof(struct ifinfomsg));
+    struct ifinfomsg *information = netlink_message_start(message, header, sizeof(struct ifinfomsg));
+    if (!information) return;
     int loopback = interface->hardware_type == ARPHRD_LOOPBACK;
     information->ifi_type = interface->hardware_type;
     information->ifi_index = interface->index;
     information->ifi_flags = network_interface_flags(interface);
-    attribute_put(message, IFLA_IFNAME, interface->name, (uint32_t)string_length(interface->name) + 1);
-    attribute_put_u32(message, IFLA_TXQLEN, TRANSMIT_QUEUE_LENGTH);
+    netlink_attribute_put(message, IFLA_IFNAME, interface->name, (uint32_t)string_length(interface->name) + 1);
+    netlink_attribute_put_u32(message, IFLA_TXQLEN, TRANSMIT_QUEUE_LENGTH);
     attribute_put_u8(message, IFLA_OPERSTATE, loopback ? IF_OPER_UNKNOWN : network_interface_is_running(interface) ? IF_OPER_UP : IF_OPER_DOWN);
     attribute_put_u8(message, IFLA_LINKMODE, 0);
-    attribute_put_u32(message, IFLA_MTU, interface->mtu);
+    netlink_attribute_put_u32(message, IFLA_MTU, interface->mtu);
     attribute_put_u8(message, IFLA_CARRIER, (uint8_t)(interface->link.up != 0));
     static const uint8_t ethernet_broadcast[MAC_ADDRESS_LENGTH] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
     static const uint8_t zero[MAC_ADDRESS_LENGTH];
-    attribute_put(message, IFLA_ADDRESS, interface->mac_address, MAC_ADDRESS_LENGTH);
-    attribute_put(message, IFLA_BROADCAST, loopback ? zero : ethernet_broadcast, MAC_ADDRESS_LENGTH);
+    netlink_attribute_put(message, IFLA_ADDRESS, interface->mac_address, MAC_ADDRESS_LENGTH);
+    if (!loopback) netlink_attribute_put(message, IFLA_PERM_ADDRESS, interface->permanent_mac_address, MAC_ADDRESS_LENGTH);
+    netlink_attribute_put(message, IFLA_BROADCAST, loopback ? zero : ethernet_broadcast, MAC_ADDRESS_LENGTH);
     link_statistics_put(message, interface);
 }
 
@@ -306,27 +335,29 @@ static uint32_t lifetime_left(uint64_t deadline, uint64_t now) {
 
 static void address_message(netlink_message_t *message, const network_interface_t *interface, const struct nlmsghdr *header) {
     const network_address_t *ipv4 = &interface->ipv4;
-    struct ifaddrmsg *information = message_start(message, header, sizeof(struct ifaddrmsg));
+    struct ifaddrmsg *information = netlink_message_start(message, header, sizeof(struct ifaddrmsg));
+    if (!information) return;
     information->ifa_family = AF_INET;
     information->ifa_prefixlen = ipv4->prefix_length;
     information->ifa_flags = (uint8_t)ipv4->flags;
     information->ifa_scope = ipv4->scope;
     information->ifa_index = (uint32_t)interface->index;
-    attribute_put(message, IFA_ADDRESS, &ipv4->address, sizeof(ip4_t));
-    attribute_put(message, IFA_LOCAL, &ipv4->address, sizeof(ip4_t));
-    if (ipv4->broadcast) attribute_put(message, IFA_BROADCAST, &ipv4->broadcast, sizeof(ip4_t));
-    attribute_put(message, IFA_LABEL, interface->name, (uint32_t)string_length(interface->name) + 1);
-    attribute_put_u32(message, IFA_FLAGS, ipv4->flags);
+    netlink_attribute_put(message, IFA_ADDRESS, &ipv4->address, sizeof(ip4_t));
+    netlink_attribute_put(message, IFA_LOCAL, &ipv4->address, sizeof(ip4_t));
+    if (ipv4->broadcast) netlink_attribute_put(message, IFA_BROADCAST, &ipv4->broadcast, sizeof(ip4_t));
+    netlink_attribute_put(message, IFA_LABEL, interface->name, (uint32_t)string_length(interface->name) + 1);
+    netlink_attribute_put_u32(message, IFA_FLAGS, ipv4->flags);
     uint64_t now = network_milliseconds();
     struct ifa_cacheinfo cache = {
         lifetime_left(ipv4->preferred_until, now), lifetime_left(ipv4->valid_until, now),
         (uint32_t)(ipv4->created / 10), (uint32_t)(ipv4->updated / 10),   // hundredths of a second since boot
     };
-    attribute_put(message, IFA_CACHEINFO, &cache, sizeof(cache));
+    netlink_attribute_put(message, IFA_CACHEINFO, &cache, sizeof(cache));
 }
 
 static void route_message(netlink_message_t *message, const route_t *route, const struct nlmsghdr *header) {
-    struct rtmsg *information = message_start(message, header, sizeof(struct rtmsg));
+    struct rtmsg *information = netlink_message_start(message, header, sizeof(struct rtmsg));
+    if (!information) return;
     int local = route->scope == RT_SCOPE_HOST;
     information->rtm_family = AF_INET;
     information->rtm_dst_len = route->prefix_length;
@@ -334,82 +365,268 @@ static void route_message(netlink_message_t *message, const route_t *route, cons
     information->rtm_protocol = route->protocol;
     information->rtm_scope = route->scope;
     information->rtm_type = local ? RTN_LOCAL : RTN_UNICAST;
-    attribute_put_u32(message, RTA_TABLE, information->rtm_table);
-    if (route->prefix_length) attribute_put(message, RTA_DST, &route->destination, sizeof(ip4_t));
-    if (route->metric) attribute_put_u32(message, RTA_PRIORITY, route->metric);
-    if (route->preferred_source) attribute_put(message, RTA_PREFSRC, &route->preferred_source, sizeof(ip4_t));
-    if (route->gateway) attribute_put(message, RTA_GATEWAY, &route->gateway, sizeof(ip4_t));
-    attribute_put_u32(message, RTA_OIF, (uint32_t)route->interface_index);
+    netlink_attribute_put_u32(message, RTA_TABLE, information->rtm_table);
+    if (route->prefix_length) netlink_attribute_put(message, RTA_DST, &route->destination, sizeof(ip4_t));
+    if (route->metric) netlink_attribute_put_u32(message, RTA_PRIORITY, route->metric);
+    if (route->preferred_source) netlink_attribute_put(message, RTA_PREFSRC, &route->preferred_source, sizeof(ip4_t));
+    if (route->gateway) netlink_attribute_put(message, RTA_GATEWAY, &route->gateway, sizeof(ip4_t));
+    netlink_attribute_put_u32(message, RTA_OIF, (uint32_t)route->interface_index);
 }
 
 /* ── NETLINK_ROUTE requests ──────────────────────────────────────────── */
 
-static const struct nlattr *attribute_find(const struct nlmsghdr *request, uint32_t family_length, uint16_t type) {
-    uint32_t offset = sizeof(struct nlmsghdr) + NLMSG_ALIGN(family_length);
-    while (offset + sizeof(struct nlattr) <= request->nlmsg_len) {
-        const struct nlattr *attribute = (const struct nlattr *)((const uint8_t *)request + offset);
-        if (attribute->nla_len < sizeof(struct nlattr) || offset + attribute->nla_len > request->nlmsg_len) return NULL;
-        if ((attribute->nla_type & 0x3FFF) == type) return attribute;
-        offset += NLMSG_ALIGN(attribute->nla_len);
-    }
-    return NULL;
+int netlink_attribute_copy(const netlink_request_view_t *view, uint16_t type, void *value, uint32_t length) {
+    const struct nlattr *attribute = netlink_attribute_find(view->header, view->family_length, type);
+    if (!attribute) return 0;
+    if (attribute->nla_len < sizeof(struct nlattr) + length) return -EINVAL;
+    memory_copy(value, attribute + 1, length);
+    return 1;
+}
+
+static int may_administer(void) { return capable(CAP_NET_ADMIN); }
+
+/* The interface a link request names: ifi_index, else IFLA_IFNAME. */
+static network_interface_t *link_target(const struct nlmsghdr *request) {
+    const struct ifinfomsg *query = (const struct ifinfomsg *)(request + 1);
+    if (query->ifi_index > 0) return network_interface_find(query->ifi_index);
+    const struct nlattr *name = netlink_attribute_find(request, sizeof(struct ifinfomsg), IFLA_IFNAME);
+    if (!name) return NULL;
+    char text[NETWORK_INTERFACE_NAME_LENGTH] = { 0 };
+    uint32_t length = name->nla_len - sizeof(struct nlattr);
+    memory_copy(text, name + 1, length < sizeof(text) - 1 ? length : sizeof(text) - 1);
+    return network_interface_find_by_name(text);
 }
 
 /* RTM_GETLINK without NLM_F_DUMP: one interface by index or IFLA_IFNAME. */
 static int link_get(netlink_reply_t *reply, const struct nlmsghdr *request) {
     if (request->nlmsg_len < sizeof(struct nlmsghdr) + sizeof(struct ifinfomsg)) return -EINVAL;
-    const struct ifinfomsg *query = (const struct ifinfomsg *)(request + 1);
-    network_interface_t *interface = query->ifi_index > 0 ? network_interface_find(query->ifi_index) : NULL;
-    const struct nlattr *name = attribute_find(request, sizeof(struct ifinfomsg), IFLA_IFNAME);
-    if (!interface && name) {
-        char text[NETWORK_INTERFACE_NAME_LENGTH] = { 0 };
-        uint32_t length = name->nla_len - sizeof(struct nlattr);
-        memory_copy(text, name + 1, length < sizeof(text) - 1 ? length : sizeof(text) - 1);
-        interface = network_interface_find_by_name(text);
-    }
+    network_interface_t *interface = link_target(request);
     if (!interface) return -ENODEV;
     struct nlmsghdr header = { 0, RTM_NEWLINK, 0, request->nlmsg_seq, reply->socket->port_id };
-    netlink_message_t message;
-    link_message(&message, interface, &header);
-    reply_append(reply, &message);
+    message_storage_t storage;
+    netlink_message_t *message = message_begin(&storage);
+    link_message(message, interface, &header);
+    reply_append(reply, message);
     return 0;
 }
 
-/* Linux rtnetlink dispatches dumps by family: IPv6 has its own (empty here) handler, every other family dumps IPv4. */
-static int dump_skips_ipv4(const struct nlmsghdr *request) {
-    const uint8_t *family = (const uint8_t *)(request + 1);
-    return request->nlmsg_type != RTM_GETLINK && request->nlmsg_len > sizeof(*request) && *family == AF_INET6_FAMILY;
+/* RTM_NEWLINK on an existing interface (Linux do_setlink): the MAC address, the MTU and the IFF_UP flag; creating links is not supported. */
+static int link_change(const struct nlmsghdr *request) {
+    if (request->nlmsg_len < sizeof(struct nlmsghdr) + sizeof(struct ifinfomsg)) return -EINVAL;
+    const struct ifinfomsg *change = (const struct ifinfomsg *)(request + 1);
+    network_interface_t *interface = link_target(request);
+    if (!interface) return (request->nlmsg_flags & NLM_F_CREATE) ? -EOPNOTSUPP : -ENODEV;
+    if (request->nlmsg_flags & NLM_F_EXCL) return -EEXIST;
+    netlink_request_view_t view = { request, sizeof(struct ifinfomsg) };
+    uint8_t mac_address[MAC_ADDRESS_LENGTH];
+    int has_address = netlink_attribute_copy(&view, IFLA_ADDRESS, mac_address, sizeof(mac_address));
+    if (has_address < 0) return -EINVAL;
+    if (has_address) {
+        int result = network_interface_set_mac_address(interface, mac_address);
+        if (result < 0) return result;
+    }
+    uint32_t mtu;
+    int has_mtu = netlink_attribute_copy(&view, IFLA_MTU, &mtu, sizeof(mtu));
+    if (has_mtu < 0 || (has_mtu && network_interface_set_mtu(interface, mtu) < 0)) return -EINVAL;
+    if (!change->ifi_flags && !change->ifi_change) return 0;
+    // Linux rtnl_dev_combine_flags: ifi_change selects the flags to change, 0 means all of them.
+    uint32_t selected = change->ifi_change ? change->ifi_change : 0xFFFFFFFFu;
+    if (!(selected & IFF_UP)) return 0;
+    return network_interface_set_up(interface, (change->ifi_flags & IFF_UP) != 0);   // may sleep: interface is not used afterwards
+}
+
+/* The family byte of a request (AF_UNSPEC when absent): Linux rtnetlink dispatches by it, AF_UNSPEC dumps every family. */
+static uint8_t request_family(const struct nlmsghdr *request) {
+    return request->nlmsg_len > sizeof(*request) ? *(const uint8_t *)(request + 1) : AF_UNSPEC;
+}
+
+static void address_dump(netlink_reply_t *reply, netlink_message_t *message, struct nlmsghdr *header, uint8_t family) {
+    header->nlmsg_type = RTM_NEWADDR;
+    for (int position = 0; position < network_interface_count(); position++) {
+        network_interface_t *interface = network_interface_at(position);
+        if (family != AF_INET6 && interface->has_address) {
+            address_message(message, interface, header);
+            reply_append(reply, message);
+        }
+        for (int index = 0; family != AF_INET && interface->ipv6 && index < interface->ipv6->address_count; index++) {
+            rtnetlink_ipv6_address_message(message, interface, &interface->ipv6->addresses[index], header);
+            reply_append(reply, message);
+        }
+    }
+}
+
+static void routes_dump(netlink_reply_t *reply, netlink_message_t *message, struct nlmsghdr *header, uint8_t family) {
+    header->nlmsg_type = RTM_NEWROUTE;
+    for (int position = 0; family != AF_INET6 && position < route_count(); position++) {
+        route_message(message, route_at(position), header);
+        reply_append(reply, message);
+    }
+    for (int position = 0; family != AF_INET && position < ipv6_route_count(); position++) {
+        rtnetlink_ipv6_route_message(message, ipv6_route_at(position), header);
+        reply_append(reply, message);
+    }
 }
 
 static void route_dump(netlink_reply_t *reply, const struct nlmsghdr *request) {
-    struct nlmsghdr header = { 0, 0, NLM_F_MULTI, request->nlmsg_seq, reply->socket->port_id };
-    netlink_message_t message;
-    if (dump_skips_ipv4(request)) { reply_done(reply, request); return; }
-    for (int position = 0; position < network_interface_count(); position++) {
-        network_interface_t *interface = network_interface_at(position);
-        if (request->nlmsg_type == RTM_GETLINK) {
-            header.nlmsg_type = RTM_NEWLINK;
-            link_message(&message, interface, &header);
-            reply_append(reply, &message);
-        } else if (request->nlmsg_type == RTM_GETADDR && interface->has_address) {
-            header.nlmsg_type = RTM_NEWADDR;
-            address_message(&message, interface, &header);
-            reply_append(reply, &message);
-        }
-    }
-    if (request->nlmsg_type == RTM_GETROUTE) {
-        header.nlmsg_type = RTM_NEWROUTE;
-        for (int position = 0; position < route_count(); position++) {
-            route_message(&message, route_at(position), &header);
-            reply_append(reply, &message);
-        }
+    struct nlmsghdr header = { 0, RTM_NEWLINK, NLM_F_MULTI, request->nlmsg_seq, reply->socket->port_id };
+    message_storage_t storage;
+    netlink_message_t *message = message_begin(&storage);
+    uint8_t family = request_family(request);
+    if (request->nlmsg_type == RTM_GETADDR) address_dump(reply, message, &header, family);
+    else if (request->nlmsg_type == RTM_GETROUTE) routes_dump(reply, message, &header, family);
+    else for (int position = 0; position < network_interface_count(); position++) {
+        link_message(message, network_interface_at(position), &header);
+        reply_append(reply, message);
     }
     reply_done(reply, request);
+}
+
+/* The parsed body of an RTM_NEWADDR or RTM_DELADDR request. */
+typedef struct {
+    const struct ifaddrmsg *message;
+    ip4_t                   local;
+    int                     has_local;
+    ip4_t                   peer;
+    int                     has_peer;
+} address_request_t;
+
+static int address_request_parse(const struct nlmsghdr *request, address_request_t *parsed) {
+    if (request->nlmsg_len < sizeof(struct nlmsghdr) + sizeof(struct ifaddrmsg)) return -EINVAL;
+    parsed->message = (const struct ifaddrmsg *)(request + 1);
+    if (parsed->message->ifa_family != AF_INET) return -EAFNOSUPPORT;
+    if (parsed->message->ifa_prefixlen > 32) return -EINVAL;
+    netlink_request_view_t view = { request, sizeof(struct ifaddrmsg) };
+    parsed->has_local = netlink_attribute_copy(&view, IFA_LOCAL, &parsed->local, sizeof(ip4_t));
+    parsed->has_peer = netlink_attribute_copy(&view, IFA_ADDRESS, &parsed->peer, sizeof(ip4_t));
+    return parsed->has_local < 0 || parsed->has_peer < 0 ? -EINVAL : 0;
+}
+
+/* Lifetimes and flags of a new address (Linux rtm_to_ifaddr); an infinite valid lifetime makes it permanent. */
+static int address_lifetimes(const struct nlmsghdr *request, const address_request_t *parsed, network_address_request_t *address) {
+    netlink_request_view_t view = { request, sizeof(struct ifaddrmsg) };
+    struct ifa_cacheinfo cache = { INFINITY_LIFE_TIME, INFINITY_LIFE_TIME, 0, 0 };
+    uint32_t flags = parsed->message->ifa_flags;
+    if (netlink_attribute_copy(&view, IFA_CACHEINFO, &cache, sizeof(cache)) < 0 || netlink_attribute_copy(&view, IFA_FLAGS, &flags, sizeof(flags)) < 0)
+        return -EINVAL;
+    if (!cache.ifa_valid || cache.ifa_prefered > cache.ifa_valid) return -EINVAL;
+    address->address = parsed->local;
+    address->prefix_length = parsed->message->ifa_prefixlen;
+    address->flags = cache.ifa_valid == INFINITY_LIFE_TIME ? flags | IFA_F_PERMANENT : flags & ~IFA_F_PERMANENT;
+    address->valid_lifetime = cache.ifa_valid == INFINITY_LIFE_TIME ? 0 : cache.ifa_valid;
+    address->preferred_lifetime = cache.ifa_prefered == INFINITY_LIFE_TIME ? 0 : cache.ifa_prefered;
+    return 0;
+}
+
+/* Linux inet_rtm_newaddr, with one IPv4 address per interface: a different address replaces the old one only with NLM_F_REPLACE. */
+static int address_add(const struct nlmsghdr *request) {
+    address_request_t parsed;
+    int result = address_request_parse(request, &parsed);
+    if (result < 0) return result;
+    if (!parsed.has_local) return -EINVAL;
+    network_interface_t *interface = network_interface_find((int)parsed.message->ifa_index);
+    if (!interface) return -ENODEV;
+    if (parsed.has_peer && parsed.peer != parsed.local) return -EOPNOTSUPP;   // point-to-point peers
+    network_address_request_t address;
+    result = address_lifetimes(request, &parsed, &address);
+    if (result < 0) return result;
+    int same = interface->has_address && interface->ipv4.address == address.address &&
+               interface->ipv4.prefix_length == address.prefix_length;
+    int replace = (request->nlmsg_flags & NLM_F_REPLACE) && !(request->nlmsg_flags & NLM_F_EXCL);
+    if (same && !replace) return -EEXIST;
+    if (!same && interface->has_address && !replace) return -EBUSY;
+    network_interface_set_address(interface, &address);
+    return 0;
+}
+
+/* Linux inet_rtm_deladdr: IFA_LOCAL and IFA_ADDRESS/prefix narrow the match; without them the address goes. */
+static int address_delete(const struct nlmsghdr *request) {
+    address_request_t parsed;
+    int result = address_request_parse(request, &parsed);
+    if (result < 0) return result;
+    network_interface_t *interface = network_interface_find((int)parsed.message->ifa_index);
+    if (!interface) return -ENODEV;
+    const network_address_t *ipv4 = &interface->ipv4;
+    uint32_t mask = ip4_prefix_mask(ipv4->prefix_length);
+    if (!interface->has_address || (parsed.has_local && parsed.local != ipv4->address)) return -EADDRNOTAVAIL;
+    if (parsed.has_peer && (parsed.message->ifa_prefixlen != ipv4->prefix_length || ((parsed.peer ^ ipv4->address) & mask)))
+        return -EADDRNOTAVAIL;
+    network_interface_clear_address(interface);
+    return 0;
+}
+
+/* The interface on whose subnet gateway lies; only `required` is tried when it is given. */
+static network_interface_t *gateway_interface(ip4_t gateway, network_interface_t *required) {
+    for (int position = 0; position < network_interface_count(); position++) {
+        network_interface_t *interface = network_interface_at(position);
+        if (required && interface != required) continue;
+        uint32_t mask = ip4_prefix_mask(interface->ipv4.prefix_length);
+        if (interface->has_address && interface->hardware_type != ARPHRD_LOOPBACK && !((gateway ^ interface->ipv4.address) & mask))
+            return interface;
+    }
+    return NULL;
+}
+
+/* Reads an IPv4 RTM_NEWROUTE/RTM_DELROUTE (Linux rtm_to_fib_config); only the main table and unicast routes exist here. */
+static int route_request_parse(const struct nlmsghdr *request, route_t *pattern) {
+    if (request->nlmsg_len < sizeof(struct nlmsghdr) + sizeof(struct rtmsg)) return -EINVAL;
+    const struct rtmsg *message = (const struct rtmsg *)(request + 1);
+    if (message->rtm_family != AF_INET) return -EAFNOSUPPORT;
+    if (message->rtm_dst_len > 32 || message->rtm_src_len) return -EINVAL;
+    netlink_request_view_t view = { request, sizeof(struct rtmsg) };
+    uint32_t table = message->rtm_table, interface_index = 0;
+    *pattern = (route_t){ .prefix_length = message->rtm_dst_len, .protocol = message->rtm_protocol, .scope = message->rtm_scope,
+                          .metric = UINT32_MAX };
+    int results[] = {
+        netlink_attribute_copy(&view, RTA_TABLE, &table, sizeof(table)),
+        netlink_attribute_copy(&view, RTA_DST, &pattern->destination, sizeof(ip4_t)),
+        netlink_attribute_copy(&view, RTA_GATEWAY, &pattern->gateway, sizeof(ip4_t)),
+        netlink_attribute_copy(&view, RTA_OIF, &interface_index, sizeof(interface_index)),
+        netlink_attribute_copy(&view, RTA_PREFSRC, &pattern->preferred_source, sizeof(ip4_t)),
+        netlink_attribute_copy(&view, RTA_PRIORITY, &pattern->metric, sizeof(pattern->metric)),
+    };
+    for (uint32_t index = 0; index < sizeof(results) / sizeof(results[0]); index++)
+        if (results[index] < 0) return -EINVAL;
+    pattern->interface_index = (int)interface_index;
+    if (pattern->destination & ~ip4_prefix_mask(pattern->prefix_length)) return -EINVAL;
+    if (table != RT_TABLE_UNSPEC && table != RT_TABLE_MAIN) return -EOPNOTSUPP;
+    int unicast = message->rtm_type == RTN_UNICAST || (request->nlmsg_type == RTM_DELROUTE && message->rtm_type == RTN_UNSPEC);
+    return unicast ? 0 : -EOPNOTSUPP;
+}
+
+/* Linux fib_table_insert: NLM_F_EXCL refuses an existing route, NLM_F_REPLACE replaces it, a new one needs NLM_F_CREATE. */
+static int route_add_request(const struct nlmsghdr *request) {
+    route_t route;
+    int result = route_request_parse(request, &route);
+    if (result < 0) return result;
+    if (route.metric == UINT32_MAX) route.metric = 0;
+    network_interface_t *interface = route.interface_index ? network_interface_find(route.interface_index) : NULL;
+    if (route.interface_index && !interface) return -ENODEV;
+    if (route.gateway && !(interface = gateway_interface(route.gateway, interface))) return -ENETUNREACH;
+    if (!interface) return -ENODEV;
+    route.interface_index = interface->index;
+    if (!route.preferred_source && interface->has_address) route.preferred_source = interface->ipv4.address;
+    int exists = route_find(route.destination, route.prefix_length, route.metric) != NULL;
+    if (exists && (request->nlmsg_flags & NLM_F_EXCL)) return -EEXIST;
+    if (exists && !(request->nlmsg_flags & NLM_F_REPLACE)) return -EEXIST;
+    if (!exists && !(request->nlmsg_flags & NLM_F_CREATE)) return -ENOENT;
+    return route_add(&route);
+}
+
+static int route_delete_request(const struct nlmsghdr *request) {
+    route_t pattern;
+    int result = route_request_parse(request, &pattern);
+    return result < 0 ? result : route_remove(&pattern);
+}
+
+static int route_request_changes(uint16_t type) {
+    return type == RTM_NEWLINK || type == RTM_DELLINK || type == RTM_NEWADDR || type == RTM_DELADDR ||
+           type == RTM_NEWROUTE || type == RTM_DELROUTE;
 }
 
 /* Returns 0 (an ACK follows when asked for), 1 when the dump already answered, or a negative errno. */
 static int route_request(netlink_reply_t *reply, const struct nlmsghdr *request) {
     int dump = (request->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP;
+    if (route_request_changes(request->nlmsg_type) && !may_administer()) return -EPERM;
     switch (request->nlmsg_type) {
     case RTM_GETLINK:
         if (!dump) return link_get(reply, request);
@@ -420,14 +637,17 @@ static int route_request(netlink_reply_t *reply, const struct nlmsghdr *request)
         if (!dump) return -EOPNOTSUPP;
         route_dump(reply, request);
         return 1;
-    default:
-        return -EOPNOTSUPP;
+    case RTM_NEWLINK:   return link_change(request);
+    case RTM_NEWADDR:
+    case RTM_DELADDR:
+        if (request_family(request) == AF_INET6) return rtnetlink_ipv6_address_request(request);
+        return request->nlmsg_type == RTM_NEWADDR ? address_add(request) : address_delete(request);
+    case RTM_NEWROUTE:
+    case RTM_DELROUTE:
+        if (request_family(request) == AF_INET6) return rtnetlink_ipv6_route_request(request);
+        return request->nlmsg_type == RTM_NEWROUTE ? route_add_request(request) : route_delete_request(request);
+    default:            return -EOPNOTSUPP;   // RTM_DELLINK too: no interface here can be deleted from userspace
     }
-}
-
-/* Without the Linux driver layer there are no generic netlink families: nlctrl finds none. */
-static int generic_request(const struct nlmsghdr *request) {
-    return request->nlmsg_type == GENL_ID_CTRL ? -ENOENT : -EOPNOTSUPP;
 }
 
 /* Linux netlink_rcv_skb: requests are handled one by one; non-requests and control types only get an ACK. */
@@ -441,9 +661,15 @@ static void kernel_receive(netlink_socket_t *socket, const uint8_t *data, uint32
         if (request->nlmsg_len < sizeof(struct nlmsghdr) || request->nlmsg_len > length - offset) break;
         int result = 0;
         if ((request->nlmsg_flags & NLM_F_REQUEST) && request->nlmsg_type >= NLMSG_MIN_TYPE) {
-            if (socket->common.protocol == NETLINK_ROUTE) result = route_request(&reply, request);
-            else if (socket->common.protocol == NETLINK_GENERIC) result = generic_request(request);
-            else result = -EOPNOTSUPP;
+            if (socket->common.protocol == NETLINK_ROUTE) {
+                result = route_request(&reply, request);
+            } else if (socket->common.protocol == NETLINK_GENERIC) {
+                reply_flush(&reply);   // generic families answer straight into the queue: keep the order
+                netlink_sender_t sender = { socket->port_id, may_administer() };
+                result = generic_netlink_receive(request, &sender);
+            } else {
+                result = -EOPNOTSUPP;
+            }
         }
         if (result < 0 || (result == 0 && (request->nlmsg_flags & NLM_F_ACK))) reply_error(&reply, request, result);
         offset += NLMSG_ALIGN(request->nlmsg_len);
@@ -456,17 +682,31 @@ static void kernel_receive(netlink_socket_t *socket, const uint8_t *data, uint32
 static void interface_changed(network_interface_t *interface, network_change_t change) {
     if (!listeners) return;
     struct nlmsghdr header = { 0, RTM_NEWLINK, 0, 0, 0 };
-    netlink_origin_t origin = { 0, RTNLGRP_LINK };
-    netlink_message_t message;
-    if (change == NETWORK_CHANGE_LINK) {
-        link_message(&message, interface, &header);
+    netlink_origin_t origin = { 0, RTNLGRP_LINK, 0 };
+    message_storage_t storage;
+    netlink_message_t *message = message_begin(&storage);
+    if (change == NETWORK_CHANGE_LINK || change == NETWORK_CHANGE_REMOVED) {
+        if (change == NETWORK_CHANGE_REMOVED) header.nlmsg_type = RTM_DELLINK;
+        link_message(message, interface, &header);
     } else {
         header.nlmsg_type = change == NETWORK_CHANGE_ADDRESS_ADDED ? RTM_NEWADDR : RTM_DELADDR;
         origin.group = RTNLGRP_IPV4_IFADDR;
-        address_message(&message, interface, &header);
+        address_message(message, interface, &header);
     }
-    message_finish(&message);
-    broadcast(NETLINK_ROUTE, message.bytes, message.length, &origin);
+    netlink_message_finish(message);
+    broadcast(NETLINK_ROUTE, message->bytes, message->length, &origin);
+}
+
+/* RTM_NEWADDR and RTM_DELADDR for IPv6 address changes (Linux inet6_ifa_notify). */
+static void ipv6_address_changed(network_interface_t *interface, const ipv6_address_t *address, int added) {
+    if (!listeners) return;
+    struct nlmsghdr header = { 0, added ? RTM_NEWADDR : RTM_DELADDR, 0, 0, 0 };
+    netlink_origin_t origin = { 0, RTNLGRP_IPV6_IFADDR, 0 };
+    message_storage_t storage;
+    netlink_message_t *message = message_begin(&storage);
+    rtnetlink_ipv6_address_message(message, interface, address, &header);
+    netlink_message_finish(message);
+    broadcast(NETLINK_ROUTE, message->bytes, message->length, &origin);
 }
 
 /* ── Socket family operations ────────────────────────────────────────── */
@@ -493,7 +733,7 @@ static int64_t netlink_connect(open_file_t *file, const socket_address_t *addres
     if (address->length < sizeof(requested)) return -EINVAL;
     memory_copy(&requested, address->bytes, sizeof(requested));
     if (requested.nl_family != AF_NETLINK) return -EINVAL;
-    if (requested.nl_groups && linux_current_process()->uid != 0) return -EPERM;
+    if (requested.nl_groups && !capable(CAP_NET_ADMIN)) return -EPERM;
     socket->peer_port_id = requested.nl_pid;
     return port_autobind(socket);
 }
@@ -514,7 +754,7 @@ static int64_t netlink_send(open_file_t *file, socket_message_t *message, int fl
     if (message->address.length) {
         if (message->address.length < sizeof(destination) || message->address.family != AF_NETLINK) return -EINVAL;
         memory_copy(&destination, message->address.bytes, sizeof(destination));
-        if (destination.nl_groups && linux_current_process()->uid != 0) return -EPERM;
+        if (destination.nl_groups && !capable(CAP_NET_ADMIN)) return -EPERM;
     }
     uint64_t length = socket_message_length(message);
     if (length > socket->socket_options.send_buffer - 32) return -EMSGSIZE;
@@ -523,7 +763,7 @@ static int64_t netlink_send(open_file_t *file, socket_message_t *message, int fl
     uint8_t *data = kmalloc(length ? length : 1);
     if (!data) return -ENOBUFS;
     if (socket_message_gather(message, 0, data, length) < length) { kfree(data); return -EFAULT; }
-    netlink_origin_t origin = { socket->port_id, 0 };
+    netlink_origin_t origin = { socket->port_id, 0, socket->port_id };
     if (destination.nl_groups) {
         for (uint32_t group = 1; group <= 32; group++)
             if (destination.nl_groups & (1u << (group - 1))) { origin.group = group; broadcast(socket->common.protocol, data, (uint32_t)length, &origin); }
@@ -549,17 +789,20 @@ static int64_t netlink_receive(open_file_t *file, socket_message_t *message, int
     uint64_t wanted = packet->length < capacity ? packet->length : capacity;
     if (socket_message_scatter(message, 0, packet->data, wanted) < wanted) return -EFAULT;
     if (wanted < packet->length) message->flags |= MSG_TRUNC;
-    struct sockaddr_nl source = { AF_NETLINK, 0, packet->source_address, packet->destination_address };
+    struct sockaddr_nl source = { AF_NETLINK, 0, packet->netlink_sender_port, packet->netlink_group };
     memory_copy(message->address.bytes, &source, sizeof(source));
     message->address.length = sizeof(source);
     if (socket->options & (1u << NETLINK_PKTINFO)) {
         struct { struct cmsghdr header; uint32_t group; } control = {
-            { sizeof(struct cmsghdr) + sizeof(uint32_t), SOL_NETLINK, NETLINK_PKTINFO }, packet->destination_address,
+            { sizeof(struct cmsghdr) + sizeof(uint32_t), SOL_NETLINK, NETLINK_PKTINFO }, packet->netlink_group,
         };
         socket_message_put_control(message, &control.header);
     }
     int64_t result = (flags & MSG_TRUNC) ? (int64_t)packet->length : (int64_t)wanted;
-    if (!(flags & MSG_PEEK)) network_packet_free(network_packet_queue_take(&socket->receive_queue));
+    if (!(flags & MSG_PEEK)) {
+        network_packet_free(network_packet_queue_take(&socket->receive_queue));
+        dump_continue(socket);
+    }
     return result;
 }
 
@@ -618,8 +861,10 @@ static int64_t netlink_ioctl(open_file_t *file, uint64_t request, uint64_t argum
 
 static void netlink_release(open_file_t *file) {
     netlink_socket_t *socket = file->private_data;
+    if (socket->dump) dump_end(socket);
     groups_set(socket, 0);
     if (socket->port_id) port_remove(socket);
+    if (socket->port_id && socket->common.protocol == NETLINK_GENERIC) generic_netlink_socket_released(socket->port_id);
     network_packet_queue_free_all(&socket->receive_queue);
     kfree(socket);
 }
@@ -643,8 +888,10 @@ int netlink_socket_create(int type, int protocol, uint32_t status_flags, open_fi
     socket->common.domain = AF_NETLINK;
     socket->common.type = type;
     socket->common.protocol = protocol;
-    inet_options_initialize(&socket->socket_options, NETLINK_BUFFER_DEFAULT, NETLINK_BUFFER_DEFAULT);
+    inet_options_initialize(&socket->socket_options, 0, NETLINK_BUFFER_DEFAULT, NETLINK_BUFFER_DEFAULT);
     network_interface_set_change_observer(interface_changed);
+    ipv6_set_address_observer(ipv6_address_changed);
+    if (protocol == NETLINK_GENERIC) firewall_netlink_register();
     *file = socket_file_create(&netlink_operations, &socket->common, status_flags);
     if (!*file) { kfree(socket); return -ENOMEM; }
     return 0;

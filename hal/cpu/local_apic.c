@@ -16,6 +16,7 @@
 #define LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW  0x300
 #define LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_HIGH 0x310
 #define LOCAL_APIC_REGISTER_LVT_TIMER  0x320
+#define LOCAL_APIC_REGISTER_LVT_THERMAL 0x330
 #define LOCAL_APIC_REGISTER_LVT_LINT0  0x350
 #define LOCAL_APIC_REGISTER_LVT_LINT1  0x360
 #define LOCAL_APIC_REGISTER_LVT_ERROR  0x370
@@ -27,6 +28,7 @@
 #define LOCAL_APIC_SOFTWARE_ENABLE     0x100
 #define LOCAL_APIC_LVT_MASKED          0x10000
 #define LOCAL_APIC_LVT_DELIVERY_NMI    0x400
+#define LOCAL_APIC_COMMAND_DELIVERY_NMI 0x400   /* ICR delivery mode 100b; the vector field is ignored */
 #define LOCAL_APIC_TIMER_TSC_DEADLINE  0x40000
 #define LOCAL_APIC_DELIVERY_PENDING    0x1000
 #define LOCAL_APIC_ICR_LEVEL_ASSERT    0x4000
@@ -63,6 +65,7 @@ static void local_apic_enable_current(void) {
 
 void local_apic_initialize_bootstrap(uint64_t physical_address) {
     local_apic_registers = (volatile uint32_t *)vmm_map_mmio(physical_address, LOCAL_APIC_REGISTER_WINDOW);
+    if (!local_apic_registers) { serial_puts("[APIC] FATAL: cannot map the local APIC\n"); for (;;) __asm__ volatile("hlt"); }
     local_apic_enable_current();
     bootstrap_apic_id = local_apic_id();
     per_cpu_current()->local_apic_id = bootstrap_apic_id;
@@ -89,19 +92,20 @@ void local_apic_end_of_interrupt(void) {
 }
 
 /* Interrupts stay off across the two ICR writes: a handler that sends an IPI in between would redirect this one. */
-void local_apic_send_ipi(uint32_t destination_apic_id, uint8_t vector) {
+static void send_interrupt_command(uint32_t destination_apic_id, uint32_t command) {
     uint64_t flags = interrupts_save_and_disable();
     while (local_apic_read(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW) & LOCAL_APIC_DELIVERY_PENDING) __asm__ volatile("pause");
     local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_HIGH, destination_apic_id << LOCAL_APIC_DESTINATION_SHIFT);
-    local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW, vector);
+    local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW, command);
     interrupts_restore(flags);
 }
 
-void local_apic_send_nmi_to_others(void) {
-    if (!local_apic_registers) return;
-    while (local_apic_read(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW) & LOCAL_APIC_DELIVERY_PENDING) __asm__ volatile("pause");
-    local_apic_write(LOCAL_APIC_REGISTER_INTERRUPT_COMMAND_LOW,
-                     LOCAL_APIC_ICR_ALL_EXCLUDING_SELF | LOCAL_APIC_ICR_LEVEL_ASSERT | LOCAL_APIC_LVT_DELIVERY_NMI);
+void local_apic_send_ipi(uint32_t destination_apic_id, uint8_t vector) {
+    send_interrupt_command(destination_apic_id, vector);
+}
+
+void local_apic_send_nmi(uint32_t destination_apic_id) {
+    send_interrupt_command(destination_apic_id, LOCAL_APIC_COMMAND_DELIVERY_NMI);
 }
 
 void local_apic_timer_start_counting(void) {
@@ -128,3 +132,7 @@ void local_apic_timer_arm_counts(uint32_t counts) {
 void local_apic_timer_arm_tsc_deadline(uint64_t tsc_value) {
     msr_write(MSR_TSC_DEADLINE, tsc_value);
 }
+
+uint32_t local_apic_thermal_entry(void) { return local_apic_read(LOCAL_APIC_REGISTER_LVT_THERMAL); }
+
+void local_apic_set_thermal_entry(uint32_t entry) { local_apic_write(LOCAL_APIC_REGISTER_LVT_THERMAL, entry); }
