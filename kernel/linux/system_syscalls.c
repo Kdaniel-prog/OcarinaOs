@@ -9,6 +9,7 @@ extern volatile uint64_t tick_count;
 #define TICKS_PER_SECOND  100
 #define PAGE_BYTES        4096
 #define DEFAULT_STACK_LIMIT (8ULL * 1024 * 1024)
+#define DEFAULT_LOCKED_MEMORY_LIMIT (8ULL * 1024 * 1024)   /* Linux MLOCK_LIMIT since 5.16 */
 #define DEFAULT_OPEN_FILES_SOFT 1024     /* Linux INR_OPEN_CUR: select()-safe */
 #define DEFAULT_OPEN_FILES_HARD 524288   /* systemd's default hard limit, what Proton's esync asks for */
 #define GRND_NONBLOCK     1
@@ -73,10 +74,11 @@ static int64_t sys_getrandom(uint64_t buffer, uint64_t length, uint64_t flags) {
 }
 
 void linux_resource_limits_default(struct rlimit *limits) {
-    for (int resource = 0; resource < RLIMIT_COUNT; resource++)
+    for (int resource = 0; resource < RLIM_NLIMITS; resource++)
         limits[resource] = (struct rlimit){ RLIM_INFINITY, RLIM_INFINITY };
     limits[RLIMIT_NOFILE] = (struct rlimit){ DEFAULT_OPEN_FILES_SOFT, DEFAULT_OPEN_FILES_HARD };
     limits[RLIMIT_STACK].rlim_cur = DEFAULT_STACK_LIMIT;
+    limits[RLIMIT_MEMLOCK] = (struct rlimit){ DEFAULT_LOCKED_MEMORY_LIMIT, DEFAULT_LOCKED_MEMORY_LIMIT };
 }
 
 /* Linux do_prlimit checks: soft <= hard, NOFILE hard <= nr_open, a higher hard limit needs CAP_SYS_RESOURCE (uid 0 here). */
@@ -87,19 +89,20 @@ static int64_t resource_limit_check(const linux_process_t *process, uint64_t res
     return 0;
 }
 
-/* Linux order: copy the new limit (EFAULT), find the process (ESRCH), check it (EINVAL, EPERM), store the old one. Only NOFILE is enforced yet (PROC-3). */
+/* Linux order: copy the new limit (EFAULT), find the process (ESRCH), check it (EINVAL, EPERM), store the old one. */
 static int64_t sys_prlimit64(int64_t pid, uint64_t resource, uint64_t new_limit, uint64_t old_limit) {
     struct rlimit requested;
     if (new_limit && copy_from_user(&requested, new_limit, sizeof(requested)) < 0) return -EFAULT;
     linux_process_t *process = pid ? linux_process_find((int32_t)pid) : linux_current_process();
     if (!process) return -ESRCH;
     if (process->uid != linux_current_process()->uid && linux_current_process()->uid != 0) return -EPERM;
-    if (resource >= RLIMIT_COUNT) return -EINVAL;
+    if (resource >= RLIM_NLIMITS) return -EINVAL;
     struct rlimit previous = process->resource_limits[resource];
     if (new_limit) {
         int64_t result = resource_limit_check(process, resource, &requested);
         if (result < 0) return result;
         process->resource_limits[resource] = requested;
+        linux_process_apply_memory_limits(process);
     }
     return old_limit ? copy_to_user(old_limit, &previous, sizeof(previous)) : 0;
 }

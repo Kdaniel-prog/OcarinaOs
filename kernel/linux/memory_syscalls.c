@@ -1,10 +1,17 @@
 #include "task.h"
+#include "memory_reclaim.h"
 #include "../../kernel/vfs/ramfs.h"
-#include "../../kernel/mm/heap.h"
+#include "../../kernel/mm/swap.h"
+#include "../../kernel/mm/swap_disk.h"
 #include <stddef.h>
 
 #define PAGE_MASK (USER_PAGE_SIZE - 1)
 #define BRK_LIMIT (1ULL << 30)
+#define SWAP_FLAG_PREFER        0x8000
+#define SWAP_FLAG_PRIORITY_MASK 0x7FFF
+#define SWAP_FLAG_DISCARD_ALL   0x70000   /* SWAP_FLAG_DISCARD, _ONCE and _PAGES: accepted, discard is MEM-10 */
+#define SWAPOFF_PASSES          4
+#define DEVICE_DIRECTORY        "/dev/"
 
 static uint64_t page_up(uint64_t value) { return (value + PAGE_MASK) & ~PAGE_MASK; }
 
@@ -35,20 +42,6 @@ static int64_t file_map(address_space_t *space, region_request_t request, uint64
     return address_space_map(space, &request);
 }
 
-/* Copies user memory to user memory one page at a time through a kernel page; 0 or -ENOMEM/-EFAULT. */
-static int user_memory_move(uint64_t destination, uint64_t source, uint64_t length) {
-    uint8_t *page = kmalloc(USER_PAGE_SIZE);
-    if (!page) return -ENOMEM;
-    int result = 0;
-    for (uint64_t offset = 0; offset < length && result == 0; offset += USER_PAGE_SIZE) {
-        uint64_t chunk = length - offset < USER_PAGE_SIZE ? length - offset : USER_PAGE_SIZE;
-        result = copy_from_user(page, source + offset, chunk);
-        if (result == 0) result = copy_to_user(destination + offset, page, chunk);
-    }
-    kfree(page);
-    return result;
-}
-
 static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, uint64_t flags,
                         int64_t fd, uint64_t offset) {
     if (!length || (offset & PAGE_MASK)) return -EINVAL;
@@ -64,6 +57,7 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
         .fixed      = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0,
         .no_replace = (flags & MAP_FIXED_NOREPLACE) != 0,
         .grows_down = (flags & MAP_GROWSDOWN) != 0,
+        .no_reserve = (flags & MAP_NORESERVE) != 0,
     };
     if (flags & MAP_ANONYMOUS) {
         if (map_type != MAP_PRIVATE) {
@@ -84,8 +78,8 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
     if (!vn || (file->status_flags & O_PATH)) return -EACCES;
     if (vn->type == VFS_TYPE_DIR) return -ENODEV;
     if ((file->status_flags & O_ACCMODE) == O_WRONLY) return -EACCES;
-    if (map_type != MAP_PRIVATE && (protection & PROT_WRITE) && (file->status_flags & O_ACCMODE) != O_RDWR)
-        return -EACCES;
+    request.write_denied = map_type != MAP_PRIVATE && (file->status_flags & O_ACCMODE) != O_RDWR;
+    if (request.write_denied && (protection & PROT_WRITE)) return -EACCES;
     /* GEM objects and dma-bufs have no private copy: Linux drm_gem_shmem_mmap refuses copy-on-write mappings. */
     int device_memory = vn->ops && (vn->ops->mmap_redirect || (vn->ops->page && !vn->ops->read));
     if (device_memory && map_type == MAP_PRIVATE) return -EINVAL;
@@ -131,60 +125,54 @@ static int64_t sys_brk(uint64_t requested) {
     return (int64_t)requested;
 }
 
-/* Moves or resizes a mapping; growth is done by mapping a new region and copying the old contents. */
-static int64_t sys_mremap(uint64_t old_address, uint64_t old_length, uint64_t new_length, uint64_t flags) {
-    if ((old_address & PAGE_MASK) || !new_length || (flags & ~(uint64_t)(MREMAP_MAYMOVE | MREMAP_FIXED)))
-        return -EINVAL;
-    if (flags & MREMAP_FIXED) return -EINVAL;
-    address_space_t *space = linux_current_process()->address_space;
-    memory_region_t *region = address_space_find(space, old_address);
-    if (!region || region->end < old_address + old_length) return -EFAULT;
-    old_length = page_up(old_length);
-    new_length = page_up(new_length);
-    if (new_length <= old_length) {
-        if (new_length < old_length) address_space_unmap(space, old_address + new_length, old_length - new_length);
-        return (int64_t)old_address;
-    }
-    region_request_t request = {
-        .address = old_address + old_length, .length = new_length - old_length,
-        .protection = region->protection, .kind = REGION_ANONYMOUS, .fixed = 1, .no_replace = 1,
+/* Moves or resizes a mapping with its pages; shared and file mappings stay what they are. */
+static int64_t sys_mremap(uint64_t old_address, uint64_t old_length, uint64_t new_length, uint64_t flags,
+                          uint64_t new_address) {
+    if ((old_address & PAGE_MASK) || (flags & ~(uint64_t)(MREMAP_MAYMOVE | MREMAP_FIXED))) return -EINVAL;
+    if ((flags & MREMAP_FIXED) && !(flags & MREMAP_MAYMOVE)) return -EINVAL;
+    remap_request_t request = {
+        .old_address = old_address, .old_length = old_length, .new_length = new_length, .new_address = new_address,
+        .may_move = (flags & MREMAP_MAYMOVE) != 0, .fixed = (flags & MREMAP_FIXED) != 0,
     };
-    if (region->kind == REGION_ANONYMOUS && region->end == old_address + old_length &&
-        address_space_map(space, &request) >= 0)
-        return (int64_t)old_address;
-    if (!(flags & MREMAP_MAYMOVE)) return -ENOMEM;
-    if (region->kind == REGION_DEVICE) return -EINVAL;
-    request.address    = 0;
-    request.length     = new_length;
-    request.fixed      = 0;
-    request.no_replace = 0;
-    request.protection = region->protection | PROT_READ | PROT_WRITE;
-    int64_t new_address = address_space_map(space, &request);
-    if (new_address < 0) return new_address;
-    int moved = user_memory_move((uint64_t)new_address, old_address, old_length);
-    if (moved < 0) {
-        address_space_unmap(space, (uint64_t)new_address, new_length);
-        return moved;
-    }
-    uint32_t protection = region->protection;
-    address_space_unmap(space, old_address, old_length);
-    address_space_protect(space, (uint64_t)new_address, new_length, protection);
-    return new_address;
+    return address_space_remap(linux_current_process()->address_space, &request);
 }
 
-/* MADV_DONTNEED on private anonymous memory must read back as zeros: drop and re-create the range. */
+/* MADV_DONTNEED drops the pages of every region in the range (private memory reads back as zeros or file data);
+   MADV_FREE lets reclaim take clean private anonymous pages. Other advice is accepted and ignored. */
 static int64_t sys_madvise(uint64_t address, uint64_t length, uint64_t advice) {
     if (address & PAGE_MASK) return -EINVAL;
-    if (advice != MADV_DONTNEED || !length) return 0;
+    uint64_t end = page_up(address + length);
+    if (end < address || (length && end == address)) return -EINVAL;
+    if (end == address) return 0;
     address_space_t *space = linux_current_process()->address_space;
-    memory_region_t *region = address_space_find(space, address);
-    if (!region || region->kind != REGION_ANONYMOUS || region->grows_down || region->end < address + page_up(length)) return 0;
-    region_request_t request = {
-        .address = address, .length = length, .protection = region->protection,
-        .kind = REGION_ANONYMOUS, .fixed = 1,
-    };
-    int64_t result = address_space_map(space, &request);
-    return result < 0 ? result : 0;
+    if (advice == MADV_DONTNEED) return address_space_discard(space, address, end);
+    if (advice == MADV_FREE) return address_space_lazy_free(space, address, end);
+    return 0;
+}
+
+static int64_t lock_range(uint64_t address, uint64_t length, lock_mode_t mode) {
+    uint64_t start = address & ~PAGE_MASK, end = page_up(address + length);
+    if (end < start) return -ENOMEM;
+    return end == start ? 0 : address_space_lock(linux_current_process()->address_space, start, end, mode);
+}
+
+static int64_t sys_mlock(uint64_t address, uint64_t length)   { return lock_range(address, length, LOCK_POPULATE); }
+static int64_t sys_munlock(uint64_t address, uint64_t length) { return lock_range(address, length, LOCK_NONE); }
+
+static int64_t sys_mlock2(uint64_t address, uint64_t length, uint64_t flags) {
+    if (flags & ~(uint64_t)MLOCK_ONFAULT) return -EINVAL;
+    return lock_range(address, length, flags ? LOCK_ON_FAULT : LOCK_POPULATE);
+}
+
+static int64_t sys_mlockall(uint64_t flags) {
+    if (!flags || (flags & ~(uint64_t)(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)) || flags == MCL_ONFAULT) return -EINVAL;
+    lock_mode_t mode = (flags & MCL_ONFAULT) ? LOCK_ON_FAULT : LOCK_POPULATE;
+    return address_space_lock_all(linux_current_process()->address_space, mode, (flags & MCL_CURRENT) != 0,
+                                  (flags & MCL_FUTURE) != 0);
+}
+
+static int64_t sys_munlockall(void) {
+    return address_space_lock_all(linux_current_process()->address_space, LOCK_NONE, 1, 0);
 }
 
 /* Linux msync(2): MS_ASYNC only records the dirty pages (they go to disk with the next fsync or sync). */
@@ -198,7 +186,52 @@ static int64_t sys_msync(uint64_t address, uint64_t length, uint64_t flags) {
     return address_space_sync(linux_current_process()->address_space, address, end, (flags & MS_SYNC) != 0);
 }
 
-static int64_t sys_accept_memory_hint(void) { return 0; }
+
+/* The swap name of a path: /dev/<device> for a block device (as Linux shows it in /proc/swaps), else the path itself. */
+static int swap_name(uint64_t user_path, char *name, block_device_t **device) {
+    int result = linux_resolve_path(AT_FDCWD, user_path, name);
+    if (result < 0) return result;
+    vnode_t *vnode = NULL;
+    result = vfs_lookup(name, &vnode);
+    *device = NULL;
+    if (result < 0) return result;
+    if (vnode->type == VFS_TYPE_BLK) *device = vnode->private;
+    vnode_release(vnode);
+    if (!*device) return -EINVAL;   /* swap files are MEM-6 */
+    string_copy(name, DEVICE_DIRECTORY, VFS_PATH_MAX);
+    string_copy(name + sizeof(DEVICE_DIRECTORY) - 1, (*device)->name, VFS_PATH_MAX - sizeof(DEVICE_DIRECTORY) + 1);
+    return 0;
+}
+
+static int64_t sys_swapon(uint64_t path, uint64_t flags) {
+    if (linux_current_process()->uid != 0) return -EPERM;
+    if (flags & ~(uint64_t)(SWAP_FLAG_PREFER | SWAP_FLAG_PRIORITY_MASK | SWAP_FLAG_DISCARD_ALL)) return -EINVAL;
+    char name[VFS_PATH_MAX];
+    block_device_t *device = NULL;
+    int result = swap_name(path, name, &device);
+    if (result < 0) return result;
+    int32_t priority = (flags & SWAP_FLAG_PREFER) ? (int32_t)(flags & SWAP_FLAG_PRIORITY_MASK) : SWAP_PRIORITY_NONE;
+    result = swap_disk_open(device, name, priority);
+    return result < 0 ? result : 0;
+}
+
+/* Linux try_to_unuse: every page of the area comes back into memory before the area goes. */
+static int64_t sys_swapoff(uint64_t path) {
+    if (linux_current_process()->uid != 0) return -EPERM;
+    char name[VFS_PATH_MAX];
+    block_device_t *device = NULL;
+    int result = swap_name(path, name, &device);
+    if (result < 0 && result != -ENOENT) return result;   /* /dev/zram0 has no device node */
+    swap_area_t *area = swap_area_deactivate(name);
+    if (!area) return -EINVAL;
+    for (int pass = 0; pass < SWAPOFF_PASSES; pass++) {
+        result = linux_swap_in_area(swap_area_index(area));
+        if (result < 0) break;
+        if (swap_area_remove(area) == 0) return 0;
+    }
+    swap_area_reactivate(area);
+    return result < 0 ? result : -EBUSY;
+}
 
 void linux_register_memory_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 9,   sys_mmap);
@@ -208,6 +241,11 @@ void linux_register_memory_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 25,  sys_mremap);
     SYSCALL(table, 26,  sys_msync);
     SYSCALL(table, 28,  sys_madvise);
-    SYSCALL(table, 149, sys_accept_memory_hint);   /* mlock */
-    SYSCALL(table, 150, sys_accept_memory_hint);   /* munlock */
+    SYSCALL(table, 149, sys_mlock);
+    SYSCALL(table, 150, sys_munlock);
+    SYSCALL(table, 151, sys_mlockall);
+    SYSCALL(table, 152, sys_munlockall);
+    SYSCALL(table, 167, sys_swapon);
+    SYSCALL(table, 168, sys_swapoff);
+    SYSCALL(table, 325, sys_mlock2);
 }

@@ -1,4 +1,5 @@
 #include "task.h"
+#include "out_of_memory.h"
 #include "cgroup.h"
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
@@ -80,6 +81,17 @@ int linux_resolve_path(int dirfd, uint64_t user_path, char *out) {
 
 /* ── Creation ────────────────────────────────────────────────────────── */
 
+void linux_process_apply_memory_limits(linux_process_t *process) {
+    if (!process->address_space) return;
+    address_space_limits_t limits = {
+        .stack = process->resource_limits[RLIMIT_STACK].rlim_cur,
+        .data = process->resource_limits[RLIMIT_DATA].rlim_cur,
+        .total = process->resource_limits[RLIMIT_AS].rlim_cur,
+        .locked = process->uid == 0 ? RLIM_INFINITY : process->resource_limits[RLIMIT_MEMLOCK].rlim_cur,   /* CAP_IPC_LOCK */
+    };
+    process->address_space->limits = limits;
+}
+
 linux_process_t *linux_process_create(linux_process_t *parent) {
     process_t *process = process_create(PERSONALITY_LINUX);
     if (!process) return NULL;
@@ -101,6 +113,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         linux->uid            = parent->uid;
         linux->gid            = parent->gid;
         memory_copy(linux->resource_limits, parent->resource_limits, sizeof(linux->resource_limits));
+        linux->oom_score_adjust = parent->oom_score_adjust;
         memory_copy(linux->command_name, parent->command_name, sizeof(linux->command_name));
         string_copy(linux->current_directory, parent->current_directory, VFS_PATH_MAX);
         string_copy(linux->executable_path, parent->executable_path, VFS_PATH_MAX);
@@ -168,6 +181,7 @@ static void release_address_space(linux_process_t *process) {
     address_space_release(process->address_space);
     process->address_space = NULL;
     process->process->pagemap = kernel_pagemap;
+    linux_out_of_memory_address_space_released(process);
 }
 
 static void process_put(linux_process_t *process) {
@@ -292,6 +306,7 @@ int linux_spawn(const char *path, const char *const *argv, const char *const *en
     process->files           = fd_table_create();
     process->signal_handlers = signal_handlers_copy(NULL);
     process->address_space   = address_space_create(process->process->pagemap);
+    linux_process_apply_memory_limits(process);
     cgroup_process_create(process, NULL);
     if (!process->files || !process->signal_handlers || !process->address_space) {
         linux_process_release(process);

@@ -196,6 +196,7 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
     signal_reset_on_exec(process);
     address_space_t *old_space = process->address_space;
     process->address_space = space;
+    linux_process_apply_memory_limits(process);
     process->process->pagemap = pagemap;
     if (is_current) {
         vmm_switch_pagemap(pagemap);

@@ -246,7 +246,7 @@ static void *storage_probe(usb_device_t *device, const usb_interface_t *interfac
     storage->interface_number = interface->descriptor.interface_number;
     storage->bulk_in = bulk_in->endpoint_address;
     storage->bulk_out = bulk_out->endpoint_address;
-    storage->command_page = xhci_dma_allocate(1, &storage->command_page_physical);
+    storage->command_page = xhci_dma_allocate(device->controller, 1, &storage->command_page_physical);
     if (!storage->command_page || usb_endpoint_open(device, bulk_in) != 0 || usb_endpoint_open(device, bulk_out) != 0
         || unit_wait_ready(storage) != 0 || capacity_read(storage) != 0) {
         serial_puts("[USB] mass storage setup failed\n");

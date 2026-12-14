@@ -1,7 +1,7 @@
 /* kernel/lib/range_allocator.h — first-fit allocator of address ranges over a balanced tree of holes, like Linux drm_mm. */
 #pragma once
 #include <stdint.h>
-#include "sched/balanced_tree.h"
+#include "lib/balanced_tree.h"
 
 /* Holes ordered by start, each subtree knowing its largest hole: allocate and free take O(log n) for n holes. */
 typedef struct {

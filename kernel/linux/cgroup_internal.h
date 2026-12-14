@@ -3,7 +3,7 @@
 #include "cgroup.h"
 #include "task.h"
 #include "../../kernel/sched/sched.h"
-#include "../../kernel/sched/balanced_tree.h"
+#include "../../kernel/lib/balanced_tree.h"
 #include "../../kernel/lib/id_table.h"
 
 #define CGROUP_LIMIT_MAXIMUM   UINT64_MAX   /* written and shown as "max" */

@@ -21,6 +21,8 @@ uint32_t pmm_page_references(uint64_t physical);
 /* page_count physically contiguous pages (DMA rings, kernel stacks): base physical address or NULL. */
 void  *pmm_allocate_contiguous(uint64_t page_count, memory_tag_t tag);
 #define pmm_alloc_contiguous(page_count) pmm_allocate_contiguous((page_count), MEMORY_TAG)
+/* Like pmm_allocate_contiguous, but every page lies at or below highest_address (a DMA mask); masks under 32 bits get NULL. */
+void  *pmm_allocate_below(uint64_t page_count, uint64_t highest_address, memory_tag_t tag);
 void   pmm_free_contiguous(void *base, uint64_t page_count);
 /* A contiguous run that remembers its length, so it can be freed from its base address alone (large kmalloc). */
 void    *pmm_allocate_block(uint64_t page_count, memory_tag_t tag);

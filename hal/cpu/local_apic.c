@@ -61,6 +61,7 @@ static void local_apic_enable_current(void) {
 
 void local_apic_initialize_bootstrap(uint64_t physical_address) {
     local_apic_registers = (volatile uint32_t *)vmm_map_mmio(physical_address, LOCAL_APIC_REGISTER_WINDOW);
+    if (!local_apic_registers) { serial_puts("[APIC] FATAL: cannot map the local APIC\n"); for (;;) __asm__ volatile("hlt"); }
     local_apic_enable_current();
     bootstrap_apic_id = local_apic_id();
     per_cpu_current()->local_apic_id = bootstrap_apic_id;

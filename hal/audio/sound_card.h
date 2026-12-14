@@ -65,6 +65,7 @@ struct sound_card {
     int         has_direction[SOUND_DIRECTION_COUNT];
     uint32_t    rates;              /* SOUND_RATE_* */
     int         can_pause;          /* stream_stop + stream_start resume at the same position */
+    uint64_t    dma_limit;          /* highest bus address the card can DMA to (DMA_LIMIT_*) */
     int         control_count;
     sound_control_t controls[SOUND_CONTROL_MAXIMUM];
     void       *streams[SOUND_DIRECTION_COUNT];   /* PCM runtime, owned by sound_pcm.c */

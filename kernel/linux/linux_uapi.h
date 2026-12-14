@@ -375,10 +375,13 @@ struct clone_args {
 #define FUTEX_WAITV_MAX     128
 struct futex_waitv { uint64_t value; uint64_t address; uint32_t flags; uint32_t reserved; };
 struct rlimit { uint64_t rlim_cur; uint64_t rlim_max; };
-#define RLIM_INFINITY (~0ULL)
-#define RLIMIT_STACK  3
-#define RLIMIT_NOFILE 7
-#define RLIMIT_COUNT  16   /* RLIM_NLIMITS */
+#define RLIM_INFINITY  (~0ULL)
+#define RLIMIT_DATA    2
+#define RLIMIT_STACK   3
+#define RLIMIT_NOFILE  7
+#define RLIMIT_MEMLOCK 8
+#define RLIMIT_AS      9
+#define RLIM_NLIMITS   16
 struct rusage { struct timeval ru_utime, ru_stime; int64_t ru_other[14]; };
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
 struct sysinfo {
@@ -402,10 +405,16 @@ struct sysinfo {
 #define MAP_FIXED           0x10
 #define MAP_ANONYMOUS       0x20
 #define MAP_GROWSDOWN       0x0100
+#define MAP_NORESERVE       0x4000
 #define MAP_FIXED_NOREPLACE 0x100000
 #define MREMAP_MAYMOVE 1
 #define MREMAP_FIXED   2
 #define MADV_DONTNEED  4
+#define MADV_FREE      8
+#define MLOCK_ONFAULT  1
+#define MCL_CURRENT    1
+#define MCL_FUTURE     2
+#define MCL_ONFAULT    4
 #define CLOSE_RANGE_UNSHARE 2
 #define CLOSE_RANGE_CLOEXEC 4
 #define MS_ASYNC       1

@@ -1,4 +1,4 @@
-/* kernel/sched/balanced_tree.c — recursive AVL insert and remove; the depth stays below 1.44 log2(n). */
+/* kernel/lib/balanced_tree.c — recursive AVL insert and remove; the depth stays below 1.44 log2(n). */
 #include "balanced_tree.h"
 
 static int32_t node_height(const balanced_tree_node_t *node) {
@@ -90,6 +90,15 @@ balanced_tree_node_t *balanced_tree_first(const balanced_tree_t *tree) {
     balanced_tree_node_t *node = tree->root;
     while (node && node->left) node = node->left;
     return node;
+}
+
+static void update_below(const balanced_tree_t *tree, balanced_tree_node_t *root, const balanced_tree_node_t *node) {
+    if (root != node) update_below(tree, tree->less(node, root) ? root->left : root->right, node);
+    node_refresh(tree, root);
+}
+
+void balanced_tree_update_path(balanced_tree_t *tree, const balanced_tree_node_t *node) {
+    update_below(tree, tree->root, node);
 }
 
 balanced_tree_node_t *balanced_tree_find(const balanced_tree_t *tree, const balanced_tree_node_t *key) {

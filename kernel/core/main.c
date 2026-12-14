@@ -22,6 +22,7 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/mm/heap.h"
+#include "../../kernel/mm/dma.h"
 #include "../../kernel/lib/random.h"
 #include "../../kernel/mm/kernel_stack.h"
 #include "stack_protector.h"
@@ -36,6 +37,11 @@
 #include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/vfs/devfs.h"
 #include "../../kernel/vfs/procfs.h"
+#include "../../kernel/linux/process_files.h"
+#include "../../kernel/linux/memory_reclaim.h"
+#include "../../kernel/linux/out_of_memory.h"
+#include "../../kernel/mm/zram.h"
+#include "../../kernel/mm/reclaim.h"
 #include "../../kernel/vfs/sysfs.h"
 #include "../../kernel/vfs/disk_mount.h"
 #include "../../kernel/macos/macho_loader.h"
@@ -54,10 +60,16 @@
 #define AUTOSTART_PATH "/mnt/sda/ocarina-autostart"   /* Linux program or script run at boot when present */
 
 /* Starts a Linux program (Limine modules live in /boot, see below) with the default environment. */
-static void linux_start(const char *path) {
+static int linux_start(const char *path) {
     static const char *const environment[] = { "XDG_RUNTIME_DIR=/tmp", "HOME=/", "PATH=/usr/bin:/bin", (void*)0 };
     const char *const arguments[] = { path, (void*)0 };
-    linux_spawn(path, arguments, environment);
+    return linux_spawn(path, arguments, environment);
+}
+
+/* The desktop is never chosen by the OOM killer (like OOMScoreAdjust=-1000 for systemd services). */
+static void out_of_memory_protect(int pid) {
+    linux_process_t *process = pid > 0 ? linux_process_find(pid) : (void*)0;
+    if (process) process->oom_score_adjust = OOM_SCORE_ADJUST_MINIMUM;
 }
 
 /* ── NT and Mach processes: image, stack and one thread ─────────────────── */
@@ -162,8 +174,8 @@ static void boot_modules_install(const module_directories_t *directories) {
 /* ── Post-splash launcher (called by boot_flow after the countdown) ─────── */
 static void post_splash_launch(void) {
     serial_puts("[OcarinaOs] Starting compositor.\n");
-    linux_start("/boot/compositor");
-    linux_start("/boot/setup");
+    out_of_memory_protect(linux_start("/boot/compositor"));
+    out_of_memory_protect(linux_start("/boot/setup"));
 }
 
 
@@ -243,6 +255,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     vnode_t *sys_dir  = ramfs_mkdir(ramfs_root(), "sys");  sysfs_initialize(sys_dir);   /* before devfs: DRM adds its devices */
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);
+    linux_process_files_initialize(proc_dir);
     cgroup_initialize();   /* after /sys and /proc: mounts /sys/fs/cgroup, adds /proc/self/cgroup */
     vnode_t *run_dir  = ramfs_mkdir(ramfs_root(), "run");
     if (run_dir) ramfs_mkdir(run_dir, "ocarina");
@@ -303,6 +316,8 @@ void __attribute__((no_stack_protector)) kmain(void) {
     if (linux_compatibility_initialize) linux_compatibility_initialize();
     else serial_puts("[linux] driver compatibility layer: no Linux drivers built in\n");
 
+    dma_self_test();
+    vmm_mmio_self_test();
     vmm_check_kernel_mappings();
     serial_puts("[OcarinaOs] All subsystems ready.\n");
     stack_self_test_start();
@@ -336,6 +351,10 @@ void __attribute__((no_stack_protector)) kmain(void) {
     /* ── Boot splash thread ─────────────────────────────────────────── */
     kernel_thread_start(boot_flow_run);
     kernel_services_start();
+    reclaim_initialize();
+    linux_memory_reclaim_initialize();
+    linux_out_of_memory_initialize();
+    zram_initialize();
     usb_initialize();
 
     sched_idle();

@@ -6,6 +6,7 @@
 #include "../mm/pmm.h"
 #include "../mm/heap.h"
 #include "../mm/vmm.h"
+#include "../mm/dma.h"
 #include "../lib/random.h"
 #include "../sched/sched.h"
 #include "../sched/process.h"
@@ -49,6 +50,11 @@ void linux_compatibility_pages_free(void *address, unsigned long page_count) {
     pmm_free_contiguous((void *)virt_to_phys(address), page_count);
 }
 
+void *linux_compatibility_dma_pages_allocate(unsigned long page_count, unsigned long long address_limit) {
+    dma_buffer_t buffer;
+    return dma_allocate_tagged(page_count, address_limit, &buffer, MEMORY_TAG_LINUX_COMPATIBILITY) ? buffer.virtual_address : (void *)0;
+}
+
 unsigned long linux_compatibility_direct_map_offset(void) {
     return (unsigned long)phys_to_virt(0);
 }
@@ -58,8 +64,12 @@ unsigned long linux_compatibility_kernel_physical_base(void) {
     return entry ? (*entry & VMM_ADDRESS_MASK) : 0;
 }
 
-void *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size) {
-    return (void *)vmm_map_mmio(physical_address, size);
+void *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size, int write_combining) {
+    return write_combining ? vmm_map_mmio_write_combining(physical_address, size) : vmm_map_mmio(physical_address, size);
+}
+
+void linux_compatibility_unmap_mmio(volatile void *address) {
+    vmm_unmap_mmio(address);
 }
 
 void linux_compatibility_serial_write(const char *text) {

@@ -122,7 +122,7 @@ static void path_release(id_table_t *table, id_table_node_t **path, id_table_nod
 void *id_table_remove(id_table_t *table, uint32_t id) {
     if (id < table->first_id) return NULL;
     uint64_t index = id - table->first_id;
-    id_table_node_t *path[LEVELS_MAX];
+    id_table_node_t *path[LEVELS_MAX] = { NULL };   /* leaf_find fills the levels it walks */
     id_table_node_t *leaf = leaf_find(table, index, path);
     uint32_t slot = slot_of(index, 0);
     if (!leaf || !(leaf->used & slot_bit(slot))) return NULL;
@@ -139,29 +139,34 @@ void *id_table_remove(id_table_t *table, uint32_t id) {
     return entry;
 }
 
-/* Depth-first search for the first non-NULL entry at an index >= start below node, whose first index is base. */
-static void *node_next(const id_table_node_t *node, uint32_t level, uint64_t base, uint64_t start, uint64_t *found) {
+/* Search state of id_table_next: the first index wanted, and the index of the entry found. */
+typedef struct {
+    uint64_t start;
+    uint64_t found;
+} next_search_t;
+
+/* Depth-first search for the first non-NULL entry at an index >= search->start below node, whose first index is base. */
+static void *node_next(const id_table_node_t *node, uint32_t level, uint64_t base, next_search_t *search) {
     uint32_t shift = SLOT_BITS * level;
-    uint32_t first_slot = start > base ? (uint32_t)((start - base) >> shift) : 0;
+    uint32_t first_slot = search->start > base ? (uint32_t)((search->start - base) >> shift) : 0;
     for (uint32_t slot = first_slot; slot < SLOT_COUNT; slot++) {
         if (!(node->used & slot_bit(slot))) continue;
         uint64_t slot_base = base + ((uint64_t)slot << shift);
         if (level == 0) {
             if (!node->slots[slot]) continue;
-            *found = slot_base;
+            search->found = slot_base;
             return node->slots[slot];
         }
-        void *entry = node_next(node->slots[slot], level - 1, slot_base, start, found);
+        void *entry = node_next(node->slots[slot], level - 1, slot_base, search);
         if (entry) return entry;
     }
     return NULL;
 }
 
 void *id_table_next(const id_table_t *table, uint32_t *id) {
-    uint64_t start = *id > table->first_id ? *id - table->first_id : 0;
-    if (!table->root || start >= capacity_of(table->levels)) return NULL;
-    uint64_t found;
-    void *entry = node_next(table->root, table->levels - 1, 0, start, &found);
-    if (entry) *id = (uint32_t)found + table->first_id;
+    next_search_t search = { .start = *id > table->first_id ? *id - table->first_id : 0 };
+    if (!table->root || search.start >= capacity_of(table->levels)) return NULL;
+    void *entry = node_next(table->root, table->levels - 1, 0, &search);
+    if (entry) *id = (uint32_t)search.found + table->first_id;
     return entry;
 }

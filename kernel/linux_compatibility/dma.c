@@ -11,19 +11,12 @@ void *dma_alloc_attrs(struct device *dev, size_t size, dma_addr_t *dma_handle, g
 {
     (void)flags;
     (void)attributes;
-    unsigned long page_count = PAGE_ALIGN(size) >> PAGE_SHIFT;
-    void *cpu_address = linux_compatibility_pages_allocate(page_count);
+    /* Without a device Linux assumes 32-bit DMA (the ISA default is narrower, but nothing here needs it). */
+    u64 mask = dev ? dev->coherent_dma_mask : DMA_BIT_MASK(32);
+    void *cpu_address = linux_compatibility_dma_pages_allocate(PAGE_ALIGN(size) >> PAGE_SHIFT, mask);
     if (!cpu_address)
         return NULL;
-    dma_addr_t bus_address = virt_to_phys(cpu_address);
-    if (dev && bus_address + size - 1 > dev->coherent_dma_mask) {
-        dev_warn(dev, "coherent DMA buffer at %llx is above the device mask %llx\n", bus_address,
-                 dev->coherent_dma_mask);
-        linux_compatibility_pages_free(cpu_address, page_count);
-        return NULL;
-    }
-    memset(cpu_address, 0, page_count << PAGE_SHIFT);
-    *dma_handle = bus_address;
+    *dma_handle = virt_to_phys(cpu_address);
     return cpu_address;
 }
 

@@ -9,6 +9,10 @@
 #define FRAME_FREE     0x02        /* first page of a free block of 2^order pages */
 #define FRAME_BLOCK_HEAD 0x04      /* first page of a pmm_allocate_block run */
 #define FRAME_BLOCK_TAIL 0x08      /* later page of that run */
+#define DMA32_PAGE_LIMIT (0x100000000ULL / PAGE_SIZE)   /* first page above the 32-bit DMA zone */
+
+/* Memory zones (Linux ZONE_DMA32 and ZONE_NORMAL); see docs/memory.md. */
+typedef enum { ZONE_DMA32, ZONE_NORMAL, ZONE_COUNT } zone_t;
 
 typedef struct {
     uint32_t reference_count;      /* 0 = free or reserved */
@@ -27,7 +31,7 @@ static spinlock_t    pmm_lock = SPINLOCK_INITIALIZER;
 static page_frame_t *frames;
 static uint64_t      frame_count;
 static uint64_t      hhdm_base;
-static free_block_t *free_lists[ORDER_COUNT];
+static free_block_t *free_lists[ZONE_COUNT][ORDER_COUNT];
 static uint64_t      usable_pages;
 static uint64_t      free_pages;
 static uint64_t      tag_pages[MEMORY_TAG_COUNT];
@@ -35,12 +39,16 @@ static uint64_t      tag_pages[MEMORY_TAG_COUNT];
 static free_block_t *block_of(uint64_t page)  { return (free_block_t *)(hhdm_base + page * PAGE_SIZE); }
 static uint64_t page_of(const free_block_t *block) { return ((uint64_t)block - hhdm_base) / PAGE_SIZE; }
 
+/* A 4 GiB boundary is aligned for every order, so a block and its buddy always share a zone. */
+static zone_t zone_of(uint64_t page) { return page < DMA32_PAGE_LIMIT ? ZONE_DMA32 : ZONE_NORMAL; }
+
 static void free_list_insert(uint64_t page, int order) {
+    free_block_t **head = &free_lists[zone_of(page)][order];
     free_block_t *block = block_of(page);
     block->previous = NULL;
-    block->next = free_lists[order];
+    block->next = *head;
     if (block->next) block->next->previous = block;
-    free_lists[order] = block;
+    *head = block;
     frames[page].flags = FRAME_FREE;
     frames[page].order = (uint8_t)order;
 }
@@ -48,7 +56,7 @@ static void free_list_insert(uint64_t page, int order) {
 static void free_list_remove(uint64_t page, int order) {
     free_block_t *block = block_of(page);
     if (block->previous) block->previous->next = block->next;
-    else free_lists[order] = block->next;
+    else free_lists[zone_of(page)][order] = block->next;
     if (block->next) block->next->previous = block->previous;
     frames[page].flags = 0;
 }
@@ -66,18 +74,27 @@ static void block_free(uint64_t page, int order) {
     free_list_insert(page, order);
 }
 
-/* Takes the smallest free block of at least 2^order pages and splits off the unused halves: O(log n). */
-static int64_t block_allocate(int order) {
+/* Takes the smallest free block of at least 2^order pages in zone and splits off the unused halves: O(log n). */
+static int64_t block_allocate_in_zone(int order, zone_t zone) {
     int found = order;
-    while (found < ORDER_COUNT && !free_lists[found]) found++;
+    while (found < ORDER_COUNT && !free_lists[zone][found]) found++;
     if (found == ORDER_COUNT) return -1;
-    uint64_t page = page_of(free_lists[found]);
+    uint64_t page = page_of(free_lists[zone][found]);
     free_list_remove(page, found);
     while (found > order) {
         found--;
         free_list_insert(page + (1ULL << found), found);
     }
     return (int64_t)page;
+}
+
+/* Highest zone first, so memory below 4 GiB stays free for 32-bit DMA devices as long as possible. */
+static int64_t block_allocate(int order, zone_t highest_zone) {
+    for (int zone = (int)highest_zone; zone >= 0; zone--) {
+        int64_t page = block_allocate_in_zone(order, (zone_t)zone);
+        if (page >= 0) return page;
+    }
+    return -1;
 }
 
 static void pages_take(uint64_t first, uint64_t count, memory_tag_t tag) {
@@ -162,25 +179,35 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
 
 void *pmm_allocate_page(memory_tag_t tag) {
     uint64_t flags = spinlock_acquire_save(&pmm_lock);
-    int64_t page = block_allocate(0);
+    int64_t page = block_allocate(0, ZONE_NORMAL);
     if (page >= 0) pages_take((uint64_t)page, 1, tag);
     spinlock_release_restore(&pmm_lock, flags);
     return page >= 0 ? (void *)(uintptr_t)((uint64_t)page * PAGE_SIZE) : NULL;
 }
 
 /* Every page of the run gets its own reference, so callers may free the pages one by one. */
-void *pmm_allocate_contiguous(uint64_t page_count, memory_tag_t tag) {
+static void *contiguous_allocate(uint64_t page_count, zone_t highest_zone, memory_tag_t tag) {
     if (page_count == 0 || page_count > frame_count) return NULL;
     int order = order_for(page_count);
     if (order >= ORDER_COUNT) return NULL;
     uint64_t flags = spinlock_acquire_save(&pmm_lock);
-    int64_t first = block_allocate(order);
+    int64_t first = block_allocate(order, highest_zone);
     if (first >= 0) {
         for (uint64_t page = (uint64_t)first + page_count; page < (uint64_t)first + (1ULL << order); page++) block_free(page, 0);
         pages_take((uint64_t)first, page_count, tag);
     }
     spinlock_release_restore(&pmm_lock, flags);
     return first >= 0 ? (void *)(uintptr_t)((uint64_t)first * PAGE_SIZE) : NULL;
+}
+
+void *pmm_allocate_contiguous(uint64_t page_count, memory_tag_t tag) {
+    return contiguous_allocate(page_count, ZONE_NORMAL, tag);
+}
+
+void *pmm_allocate_below(uint64_t page_count, uint64_t highest_address, memory_tag_t tag) {
+    if (highest_address >= frame_count * PAGE_SIZE - 1) return contiguous_allocate(page_count, ZONE_NORMAL, tag);
+    if (highest_address >= DMA32_PAGE_LIMIT * PAGE_SIZE - 1) return contiguous_allocate(page_count, ZONE_DMA32, tag);
+    return NULL;
 }
 
 void *pmm_allocate_block(uint64_t page_count, memory_tag_t tag) {

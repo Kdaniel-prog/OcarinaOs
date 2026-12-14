@@ -197,7 +197,7 @@ static void r8169_write_ring_address(r8169_device_t *device, uint32_t offset, ui
 static int r8169_setup_rings(r8169_device_t *device) {
     uint32_t buffers_size = R8169_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
     dma_buffer_t memory;
-    if (!network_dma_allocate(R8169_MEMORY_SIZE, NETWORK_DMA_BELOW_4_GIGABYTES, &memory)) return 0;
+    if (!network_dma_allocate(R8169_MEMORY_SIZE, DMA_LIMIT_32_BIT, &memory)) return 0;
     device->memory = memory;
     uint32_t transmit_descriptors_offset = R8169_DESCRIPTOR_AREA_SIZE / 2;
     device->receive_descriptors = (volatile r8169_descriptor_t *)memory.virtual_address;

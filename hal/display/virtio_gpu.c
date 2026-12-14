@@ -712,7 +712,7 @@ static int command_finish_with_entries(uint32_t length, const virtio_gpu_memory_
     void *table = table_pages ? pmm_alloc_contiguous(table_pages) : NULL;
     if (table_pages && !table) return command_end(0);
     virtio_gpu_mem_entry_t *entries = table ? (virtio_gpu_mem_entry_t *)phys_to_virt((uint64_t)table) : NULL;
-    for (uint32_t index = 0; index < memory->run_count; index++) {
+    for (uint32_t index = 0; entries && index < memory->run_count; index++) {
         entries[index].addr = memory->runs[index].physical_address;
         entries[index].length = (uint32_t)(memory->runs[index].page_count * MEMORY_PAGE_SIZE);
         entries[index].padding = 0;

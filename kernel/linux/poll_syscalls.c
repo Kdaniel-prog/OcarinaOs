@@ -1,6 +1,6 @@
 #include "task.h"
 #include "../../kernel/mm/heap.h"
-#include "../../kernel/sched/balanced_tree.h"
+#include "../../kernel/lib/balanced_tree.h"
 #include <stddef.h>
 
 extern volatile uint64_t tick_count;

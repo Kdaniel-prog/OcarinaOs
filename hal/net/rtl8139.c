@@ -173,7 +173,7 @@ static void rtl8139_attach(const pci_device_t *pci_device) {
     device->pci_device = pci_device;
     device->io_base = (uint16_t)bar.address;
     device->interrupt_mask = 0;
-    if (!network_dma_allocate(RTL8139_MEMORY_SIZE, NETWORK_DMA_BELOW_4_GIGABYTES, &device->memory)) {
+    if (!network_dma_allocate(RTL8139_MEMORY_SIZE, DMA_LIMIT_32_BIT, &device->memory)) {
         network_driver_report_failure("rtl8139", "out of DMA memory below 4 GB");
         kfree(device);
         return;

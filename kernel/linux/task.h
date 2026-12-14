@@ -78,7 +78,8 @@ typedef struct linux_process {
     struct linux_process   *cgroup_next;
     uint32_t                cgroup_tasks;      /* threads charged to the cgroup (pids.current) and not yet freed */
     int                     cgroup_member;     /* on that member list */
-    struct rlimit           resource_limits[RLIMIT_COUNT];   /* inherited on fork; only RLIMIT_NOFILE is enforced (PROC-3) */
+    struct rlimit           resource_limits[RLIM_NLIMITS];   /* inherited by fork, kept across execve */
+    int16_t                 oom_score_adjust;   /* /proc/<pid>/oom_score_adj, inherited by fork */
     char                    command_name[16];
     char                    current_directory[VFS_PATH_MAX];
     char                    executable_path[VFS_PATH_MAX];
@@ -131,6 +132,8 @@ trap_frame_t    *linux_current_frame(void);
 linux_process_t *linux_process_find(int32_t pid);
 linux_thread_t  *linux_thread_find(int32_t tid);
 linux_process_t *linux_process_table(void);
+/* Hands the memory limits (RLIMIT_STACK, DATA, AS, MEMLOCK) of process to its address space. */
+void             linux_process_apply_memory_limits(linux_process_t *process);
 int32_t          linux_pid(const linux_process_t *process);
 
 /* Process creation and teardown (task.c) */

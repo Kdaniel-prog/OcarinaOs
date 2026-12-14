@@ -1,7 +1,7 @@
 /* kernel/net/core/network_timer.h — stack timers ordered in an AVL tree and run by the network thread (see docs/drivers/network.md). */
 #pragma once
 #include <stdint.h>
-#include "sched/balanced_tree.h"
+#include "lib/balanced_tree.h"
 
 typedef struct network_timer {
     balanced_tree_node_t node;

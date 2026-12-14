@@ -50,7 +50,7 @@ Each CPU has its own run queue. The policy is EEVDF, as in Linux 6.6+:
   sleepers (interactive programs, input handlers, audio) get low latency this way.
 - `sched_yield` moves the caller's deadline forward by one slice.
 
-Each run queue keeps its ready threads in an AVL tree (`kernel/sched/balanced_tree.c`) ordered by virtual deadline.
+Each run queue keeps its ready threads in an AVL tree (`kernel/lib/balanced_tree.c`) ordered by virtual deadline.
 Every node also stores the smallest `vruntime` in its subtree, so the search for the earliest eligible deadline skips
 subtrees with no eligible thread.
 
@@ -120,11 +120,14 @@ leaked flag is gone. virtio-gpu commands now sleep on the queue interrupt, so th
 with its own sleep lock (see below).
 
 ## TLB shootdown (`hal/cpu/tlb.c`)
-`tlb_shootdown_page(pagemap, address)` flushes the page locally if the page map is active, then sends vector 0xF2 to
-every other online CPU that is not idle and spins until each has run `invlpg` (only if its CR3 matches). Idle CPUs run
+`tlb_shootdown_range(pagemap, start, end)` flushes the range locally if the page map is active, then sends vector 0xF2 to
+every other online CPU that is not idle and spins until each has flushed (only if its CR3 matches): `invlpg` per page up
+to 33 pages, a CR3 reload above that (Linux `tlb_single_page_flush_ceiling`). Idle CPUs run
 the kernel page map, so they need no IPI. `tlb_shootdown_kernel()` is for kernel-half changes that every page map
 shares: every other online CPU, idle ones included, reloads CR3 (kernel stacks are mapped without the global bit). It
-runs once per 32 freed kernel stacks. `address_space.c` calls it for `munmap`, `mprotect` and the PTE updates of
+runs once per 32 freed kernel stacks; `tlb_shootdown_kernel_range` does the same for one range (`iounmap`).
+`address_space.c` batches its PTE changes and calls `tlb_shootdown_range` once per batch for `munmap`, `mprotect`,
+`madvise`, `msync`, `mremap` and exit, and once per page for
 the page-fault handler. The spin is bounded by one IPI round trip. A dying process and `execve` switch to another page
 map before the old one is freed.
 

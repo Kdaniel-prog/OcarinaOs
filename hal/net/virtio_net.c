@@ -134,7 +134,7 @@ static const network_driver_operations_t virtio_net_operations = {
 
 /* Points every descriptor of a queue at its own 2 KB buffer; receive buffers are device-writable. */
 static int virtio_net_attach_buffers(virtqueue_t *queue, dma_buffer_t *memory, uint8_t **buffers, uint16_t descriptor_flags) {
-    if (!network_dma_allocate((uint64_t)queue->size * NETWORK_BUFFER_SIZE, NETWORK_DMA_ANY_ADDRESS, memory)) return 0;
+    if (!network_dma_allocate((uint64_t)queue->size * NETWORK_BUFFER_SIZE, DMA_LIMIT_64_BIT, memory)) return 0;
     *buffers = memory->virtual_address;
     for (uint16_t index = 0; index < queue->size; index++) {
         queue->descriptors[index].address = memory->physical_address + (uint64_t)index * NETWORK_BUFFER_SIZE;
@@ -151,7 +151,7 @@ static void virtio_net_interrupt(void *context) {
 
 static int virtio_net_setup_control_queue(virtio_net_device_t *device) {
     if (!virtio_transport_setup_queue(&device->transport, VIRTIO_NET_CONTROL_QUEUE, VIRTIO_NET_CONTROL_QUEUE_SIZE, &device->control_queue) ||
-        !network_dma_allocate(NETWORK_BUFFER_SIZE, NETWORK_DMA_ANY_ADDRESS, &device->control_memory))
+        !network_dma_allocate(NETWORK_BUFFER_SIZE, DMA_LIMIT_64_BIT, &device->control_memory))
         return 0;
     virtio_transport_queue_suppress_interrupts(&device->control_queue);
     device->has_control_queue = 1;

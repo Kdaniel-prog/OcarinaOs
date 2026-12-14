@@ -139,8 +139,8 @@ static void nvme_page_zero(void *page) {
 /* A reset reuses the queue pages, emptied so that no stale completion carries the expected phase bit. */
 static int nvme_queue_create(nvme_controller_t *controller, nvme_queue_t *queue, uint16_t queue_id, uint32_t doorbell_stride) {
     // nvme_release_controller frees whatever was allocated when this fails halfway.
-    if ((!queue->submission.physical_address && !dma_allocate(1, &queue->submission)) ||
-        (!queue->completion.physical_address && !dma_allocate(1, &queue->completion))) return 0;
+    if ((!queue->submission.physical_address && !dma_allocate(1, DMA_LIMIT_64_BIT, &queue->submission)) ||
+        (!queue->completion.physical_address && !dma_allocate(1, DMA_LIMIT_64_BIT, &queue->completion))) return 0;
     nvme_page_zero(queue->submission.virtual_address);
     nvme_page_zero(queue->completion.virtual_address);
     volatile uint8_t *doorbells = controller->registers + NVME_REGISTER_DOORBELLS;
@@ -402,8 +402,9 @@ static void nvme_initialize_controller(const pci_device_t *device) {
     nvme_controller_t *controller = &nvme_controllers[nvme_controllers_used];
     *controller = (nvme_controller_t){ .pci_device = device, .index = nvme_controllers_used++ };
     controller->registers = (volatile uint8_t *)vmm_map_mmio(bar.address, bar.size);
+    if (!controller->registers) { nvme_controllers_used--; return; }
     controller->interrupt_mode = pci_attach_interrupt(device, nvme_interrupt, controller);
-    if (!dma_allocate(1, &controller->identify_page) || !dma_allocate(1, &controller->prp_list_page)) {
+    if (!dma_allocate(1, DMA_LIMIT_64_BIT, &controller->identify_page) || !dma_allocate(1, DMA_LIMIT_64_BIT, &controller->prp_list_page)) {
         nvme_release_controller(controller);
         return;
     }

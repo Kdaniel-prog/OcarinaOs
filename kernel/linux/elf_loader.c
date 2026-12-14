@@ -48,14 +48,14 @@ static int load_shared_first_page(address_space_t *space, vnode_t *file, const e
                                   uint64_t address, uint64_t page_end) {
     uint64_t copy_end = address + header->p_filesz < page_end ? address + header->p_filesz : page_end;
     uint8_t buffer[256];
-    for (uint64_t position = address; position < copy_end; position += sizeof(buffer)) {
+    uint32_t protection = address_space_find(space, page_down(address))->protection | segment_protection(header->p_flags);
+    int result = address_space_protect(space, page_down(address), USER_PAGE_SIZE, protection | PROT_WRITE);   /* the write obeys it */
+    for (uint64_t position = address; result == 0 && position < copy_end; position += sizeof(buffer)) {
         uint64_t chunk = copy_end - position < sizeof(buffer) ? copy_end - position : sizeof(buffer);
         if (vfs_read(file, buffer, header->p_offset + (position - address), chunk) != (int64_t)chunk) return -EIO;
         if (address_space_write(space, position, buffer, chunk) < 0) return -EFAULT;
     }
-    memory_region_t *region = address_space_find(space, page_down(address));
-    return address_space_protect(space, page_down(address), USER_PAGE_SIZE,
-                                 region->protection | segment_protection(header->p_flags));
+    return result < 0 ? result : address_space_protect(space, page_down(address), USER_PAGE_SIZE, protection);
 }
 
 static int load_segment(address_space_t *space, vnode_t *file, const elf64_phdr_t *header, uint64_t base) {

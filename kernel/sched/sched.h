@@ -35,6 +35,8 @@ void      sched_set_thread_finished_hook(void (*hook)(void));
 
 uint32_t sched_current_cpu(void);
 uint64_t sched_online_cpu_mask(void);
+/* Threads running or ready on every online CPU, idle threads not counted (memory pressure "full"). */
+uint32_t sched_busy_threads(void);
 /* Returns 0, or -1 when the mask names no online CPU; a running thread moves at its next reschedule. */
 int      sched_set_affinity(thread_t *thread, uint64_t mask);
 void     sched_set_nice(thread_t *thread, int nice);

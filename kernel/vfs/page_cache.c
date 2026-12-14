@@ -1,18 +1,19 @@
-/* kernel/vfs/page_cache.c — page cache for disk file contents: per-file radix trees, LRU reclaim (see docs/memory.md). */
+/* kernel/vfs/page_cache.c — page cache for disk file contents: per-file radix trees, active/inactive LRU (see docs/memory.md). */
 #include "page_cache.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "mm/heap.h"
 #include "cpu/spinlock.h"
+#include "mm/reclaim.h"
 
 #define PAGE_SIZE              4096ULL
 #define TREE_SHIFT             6         /* 64 slots per radix tree node, as in Linux's xarray */
 #define TREE_SLOTS             (1u << TREE_SHIFT)
 #define TREE_HEIGHT_MAXIMUM    11        /* 11 levels of 6 bits cover a 64-bit page index */
-#define RECLAIM_BATCH          32
-#define LOW_WATERMARK_DIVISOR  64        /* keep 1/64 of RAM free for allocators that cannot reclaim */
-#define LOW_WATERMARK_MINIMUM  256
 #define WRITE_BACK_BATCH       16
+#define RECLAIM_SCAN_FACTOR    4         /* inactive entries looked at per page wanted */
+
+typedef enum { LIST_INACTIVE, LIST_ACTIVE, LIST_COUNT } lru_kind_t;
 
 typedef struct cached_page {
     vnode_t            *vnode;
@@ -20,8 +21,9 @@ typedef struct cached_page {
     uint64_t            physical;       /* the cache holds one reference */
     uint8_t             shared;         /* handed to a MAP_SHARED mapping: newer than the disk until written back */
     uint8_t             dirty;          /* a mapping wrote it (PTE dirty bit seen); on both dirty lists */
+    uint8_t             active;         /* lru_kind_t: used again after it was read in */
     struct cached_page *victim_next;    /* batch freed after the lock is dropped */
-    struct cached_page *newer;          /* LRU list */
+    struct cached_page *newer;          /* its LRU list */
     struct cached_page *older;
     struct cached_page *dirty_next;     /* every dirty page, for sync */
     struct cached_page *dirty_previous;
@@ -43,7 +45,13 @@ typedef struct dirty_page {
 
 static slab_cache_t   entry_cache = SLAB_CACHE(cached_page_t);
 static slab_cache_t   node_cache = SLAB_CACHE(tree_node_t);
-static cached_page_t *newest, *oldest;
+/* Linux split LRU for file pages: a page read once stays inactive, a second use makes it active. */
+typedef struct {
+    cached_page_t *newest, *oldest;
+    uint64_t       count;
+} lru_list_t;
+
+static lru_list_t     lru_lists[LIST_COUNT];
 static cached_page_t *dirty_list;
 static uint64_t       cached_count;
 static uint64_t       shared_count;
@@ -150,23 +158,33 @@ static cached_page_t *tree_next(const vnode_t *vnode, uint64_t start) {
 }
 
 static void lru_unlink(cached_page_t *entry) {
+    lru_list_t *list = &lru_lists[entry->active];
     if (entry->newer) entry->newer->older = entry->older;
-    else newest = entry->older;
+    else list->newest = entry->older;
     if (entry->older) entry->older->newer = entry->newer;
-    else oldest = entry->newer;
+    else list->oldest = entry->newer;
+    list->count--;
 }
 
-static void lru_push_newest(cached_page_t *entry) {
+static void lru_push_newest(cached_page_t *entry, lru_kind_t kind) {
+    lru_list_t *list = &lru_lists[kind];
+    entry->active = (uint8_t)kind;
     entry->newer = NULL;
-    entry->older = newest;
-    if (newest) newest->newer = entry;
-    else oldest = entry;
-    newest = entry;
+    entry->older = list->newest;
+    if (list->newest) list->newest->newer = entry;
+    else list->oldest = entry;
+    list->newest = entry;
+    list->count++;
+}
+
+static void lru_move(cached_page_t *entry, lru_kind_t kind) {
+    lru_unlink(entry);
+    lru_push_newest(entry, kind);
 }
 
 static int entry_insert(cached_page_t *entry) {
     if (tree_insert(entry->vnode, entry) < 0) return -1;
-    lru_push_newest(entry);
+    lru_push_newest(entry, LIST_INACTIVE);
     cached_count++;
     return 0;
 }
@@ -220,8 +238,7 @@ static uint64_t cached_page(vnode_t *vnode, uint64_t page_index, int shared) {
     cached_page_t *entry = lookup(vnode, page_index);
     if (entry) {
         pmm_page_reference(entry->physical);
-        lru_unlink(entry);
-        lru_push_newest(entry);
+        lru_move(entry, LIST_ACTIVE);
         entry_mark_shared(entry, shared);
         uint64_t physical = entry->physical;
         spinlock_release_restore(&cache_lock, flags);
@@ -371,14 +388,24 @@ void page_cache_invalidate(vnode_t *vnode, uint64_t offset, uint64_t length) {
     }
 }
 
-/* One pass from the oldest entry; pages a mapping still references (count > 1) or not written back yet stay. */
+/* Keeps the inactive list at least as long as the active one (Linux inactive_is_low), oldest active pages first. */
+static void lists_balance(uint64_t limit) {
+    for (uint64_t moved = 0; moved < limit && lru_lists[LIST_INACTIVE].count < lru_lists[LIST_ACTIVE].count; moved++)
+        lru_move(lru_lists[LIST_ACTIVE].oldest, LIST_INACTIVE);
+}
+
+/* Frees up to page_count inactive pages, oldest first, looking at a bounded number: a page a mapping still references
+   goes back to the active list, a dirty one to the inactive head until it is written back. */
 uint64_t page_cache_reclaim(uint64_t page_count) {
     cached_page_t *victims = NULL;
     uint64_t freed = 0;
     uint64_t flags = spinlock_acquire_save(&cache_lock);
-    for (cached_page_t *entry = oldest, *newer; entry && freed < page_count; entry = newer) {
-        newer = entry->newer;
-        if (entry->dirty || pmm_page_references(entry->physical) > 1) continue;
+    lists_balance(page_count * RECLAIM_SCAN_FACTOR);
+    for (uint64_t scanned = 0; freed < page_count && scanned < page_count * RECLAIM_SCAN_FACTOR; scanned++) {
+        cached_page_t *entry = lru_lists[LIST_INACTIVE].oldest;
+        if (!entry) break;
+        if (pmm_page_references(entry->physical) > 1) { lru_move(entry, LIST_ACTIVE); continue; }
+        if (entry->dirty) { lru_move(entry, LIST_INACTIVE); continue; }
         entry_remove(entry);
         entry->victim_next = victims;
         victims = entry;
@@ -394,15 +421,12 @@ uint64_t page_cache_reclaim(uint64_t page_count) {
 }
 
 uint64_t page_cache_pages(void) { return __atomic_load_n(&cached_count, __ATOMIC_RELAXED); }
+uint64_t page_cache_inactive_pages(void) { return __atomic_load_n(&lru_lists[LIST_INACTIVE].count, __ATOMIC_RELAXED); }
 
-static uint64_t low_watermark(void) {
-    uint64_t pages = pmm_total_pages() / LOW_WATERMARK_DIVISOR;
-    return pages > LOW_WATERMARK_MINIMUM ? pages : LOW_WATERMARK_MINIMUM;
-}
-
-void *page_allocate_reclaiming(memory_tag_t tag) {
-    if (page_cache_pages() && pmm_free_pages() < low_watermark()) page_cache_reclaim(RECLAIM_BATCH);
-    void *page = pmm_allocate_page(tag);
-    if (!page && page_cache_reclaim(RECLAIM_BATCH)) page = pmm_allocate_page(tag);
-    return page;
+int page_cache_holds(const vnode_t *vnode, uint64_t page_index, uint64_t physical) {
+    uint64_t flags = spinlock_acquire_save(&cache_lock);
+    const cached_page_t *entry = lookup(vnode, page_index);
+    int held = entry && entry->physical == physical;
+    spinlock_release_restore(&cache_lock, flags);
+    return held;
 }

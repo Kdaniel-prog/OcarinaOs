@@ -1,0 +1,15 @@
+/* kernel/linux/out_of_memory.h — the OOM killer and oom_score (see docs/memory.md, "Out of memory"). */
+#pragma once
+#include <stdint.h>
+
+struct linux_process;
+
+#define OOM_SCORE_ADJUST_MINIMUM (-1000)   /* never chosen */
+#define OOM_SCORE_ADJUST_MAXIMUM 1000      /* chosen first */
+
+/* Registers the killer with reclaim: it runs when an allocation still fails after direct reclaim. */
+void    linux_out_of_memory_initialize(void);
+/* The task code calls this when a process's address space is gone, so a waiting allocation retries. */
+void    linux_out_of_memory_address_space_released(struct linux_process *process);
+/* /proc/<pid>/oom_score: 0..2000, 0 for processes that are never chosen. */
+int64_t linux_out_of_memory_score(struct linux_process *process);

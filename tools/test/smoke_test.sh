@@ -42,6 +42,7 @@ bios_checks=(
 uefi_checks=(
     "[VGPU] VirtIO-GPU ready.|VirtIO-GPU driver"
     "OCARINA-WX-OK|kernel page tables: W^X self-test (UEFI)"
+    "OCARINA-IOREMAP-OK|ioremap: a 2 GiB write-combining BAR mapped and unmapped 100 times with 2 MiB pages, no page table leaked"
     "[comp] listening on|compositor started (UEFI)"
     "[DRM] /dev/dri/card0 and /dev/dri/renderD128 registered|DRM device nodes"
     "[drm-test] page flip event received|KMS: dumb buffer scanout + page flip"
@@ -71,6 +72,7 @@ hardware_checks=(
     "(virtio-net): IP=10.0.2.15|virtio-net: DHCP lease"
     "(rtl8139): IP=10.0.2.15|RTL8139: DHCP lease"
     "(e1000e): IP=10.0.2.15|e1000e: DHCP lease"
+    "every buffer within its device's DMA limit|DMA: with 6 GiB of RAM every driver buffer fits its device's DMA limit (AHCI S64A, HDA 64OK, xHCI AC64, RTL8139)"
 )
 virgl_checks=(
     "[VGPU] virgl 3D enabled|virgl feature negotiated"
@@ -147,6 +149,10 @@ abi_checks=(
     "OCARINA-ABI-ASLR-OK|Linux ABI: five bases differ per exec, ADDR_NO_RANDOMIZE fixes them"
     "OCARINA-ABI-EXIT-OK|Linux ABI: bad clear_child_tid at exit, robust mutex owner death"
     "OCARINA-ABI-IOVEC-OK|Linux ABI: iovec, msghdr and cmsg read once, IOV_MAX and cmsg_len limits"
+    "OCARINA-ABI-MAPPING-OK|Linux ABI: MADV_DONTNEED across regions, split /dev/fb0 mappings, mremap moves pages, mmap hint wrap, protected kernel writes, VM_MAYWRITE"
+    "OCARINA-ABI-STACK-OK|Linux ABI: stack grows to RLIMIT_STACK, overflow SIGSEGV on the alternate stack, guard gap, RLIMIT_AS and RLIMIT_DATA"
+    "OCARINA-ABI-MADVISE-OK|Linux ABI: malloc_trim lowers VmRSS, MADV_FREE keeps data without pressure, mlock in VmLck, RLIMIT_MEMLOCK"
+    "OCARINA-ABI-ADDRESS-SPACE-OK|address space: a 1 TiB reservation adds under 1 ms to fork + exit, mmap among 10000 regions stays O(log n)"
     "[RANDOM] generator seeded with 256 bits of entropy|random generator seeded from RDSEED"
     "[CPU] SMEP SMAP UMIP on|CPU: SMEP, SMAP and UMIP enabled"
     "OCARINA-EXT4-SYMLINK-OK|ext4: read through a symlink"
@@ -154,8 +160,13 @@ abi_checks=(
     "OCARINA-FAT-WRITE-OK|FAT32: write and read back"
     "OCARINA-BUSYBOX-OK|busybox sh runs"
 )
+pressure_checks=(
+    "OCARINA-RECLAIM-RESIDENT-OK|reclaim: reading a file twice the RAM through mmap keeps a program's 32 MiB resident (256 MiB guest)"
+    "OCARINA-ABI-OOM-OK|out of memory: overcommit modes 0/1/2, the OOM killer ends a runaway allocator with SIGKILL, a PSI trigger fires"
+    "OCARINA-SWAP-OK|swap: zram0 at boot, swapon of a mkswap partition, 384 MiB of data intact in a 256 MiB guest, swapoff brings pages back"
+)
 leak_checks=(
-    "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, TCP and UDP on loopback, mmap, files, file locks, DRM buffers, threads racing on one DRM file"
+    "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, TCP and UDP on loopback, mmap, a 1 TiB reservation with mremap and DONTNEED, files, file locks, DRM buffers, threads racing on one DRM file"
 )
 scheduler_checks=(
     "[SMP] 4 CPUs online|SMP: 4 CPUs schedule threads"
@@ -426,6 +437,11 @@ if [ "$memory_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/leak.log" "$LEAK_TIMEOUT_SECONDS" "$work_directory/leak.expected" -- \
         -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M -nic none -vga virtio \
         -drive file="$work_directory/memory.img",if=ide,index=0,format=raw &
+    echo "OCARINA-PRESSURE-TEST-DONE" >"$work_directory/pressure.expected"
+    boot_until "$work_directory/pressure.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/pressure.expected" -- \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 256M -nic none \
+        -drive file="$work_directory/pressure.img",if=ide,index=0,format=raw \
+        -drive file="$work_directory/swap.img",if=ide,index=1,format=raw &
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
 if [ "$disks_ready" -eq 1 ]; then
@@ -497,7 +513,7 @@ boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/b
 boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/uefi.expected" -- \
     -machine q35 -cpu "$PROTECTED_CPU" -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
 boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/hardware.expected" -- \
-    -machine q35 -smp 4 -m 1G -cdrom ocarina.iso \
+    -machine q35 -smp 4 -m 6G -cdrom ocarina.iso \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
     -drive file="$work_directory/nvme.img",if=none,id=nvme0,format=raw -device nvme,serial=ocarina0,drive=nvme0 \
     -drive file="$work_directory/sata.img",if=none,id=sata0,format=raw -device ide-hd,drive=sata0,bus=ide.0 \
@@ -623,6 +639,9 @@ if [ "$memory_disk_ready" -eq 1 ]; then
     report_checks "$work_directory/leak.log" "${leak_checks[@]}"
     expect_no_crash "$work_directory/leak.log" "no CPU exception (leak test)"
     grep -qF "OCARINA-LEAK-TEST-OK" "$work_directory/leak.log" || grep -E 'leak-test|LEAK' "$work_directory/leak.log" | tail -8
+    report_checks "$work_directory/pressure.log" "${pressure_checks[@]}"
+    expect_no_crash "$work_directory/pressure.log" "no CPU exception (memory pressure test, 256 MiB)"
+    grep -E '\[pressure\]|\[OOM\]|\[SWAP\]' "$work_directory/pressure.log" | tail -10
 else
     report FAIL "leak test disk image (see tools/test/make_memory_disk.sh)"
     tail -5 "$work_directory/memory_disk.log"

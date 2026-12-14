@@ -133,8 +133,8 @@ after `make linux-compatibility-fetch`).
 | `kmalloc`, `kzalloc`, `krealloc`, `kmem_cache_*` (the 6.18 `*_noprof` entry points) | kernel slab heap (`heap_allocate`, tag `MEMORY_TAG_LINUX_COMPATIBILITY`) up to 2000 bytes with a 16-byte size header; larger requests are PMM blocks (`pmm_allocate_block`) | Memory is physically contiguous and DMA-capable, as in Linux, and shows up in the per-subsystem accounting ([memory.md](../memory.md)). `page_offset_base` and `phys_base` are set from the kernel's HHDM and load address, so `__pa`/`__va` work. |
 | `vmalloc`, `vzalloc`, `kvmalloc` | same as `kmalloc` | Physically contiguous. A real vmap comes when a driver needs huge buffers. |
 | `alloc_pages`, `__free_pages`, `page_address`, `struct page` | `pmm_alloc_contiguous` | `struct page *` is the upstream vmemmap arithmetic (`vmemmap_base + pfn`). It is never dereferenced. Stage 2 (TTM) needs a real `struct page` array. |
-| `dma_alloc_coherent`, `dma_set_mask_and_coherent` | PMM pages, zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
-| `ioremap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). `iounmap` keeps the mapping, because the VMM has no unmap for MMIO. |
+| `dma_alloc_coherent`, `dma_set_mask_and_coherent` | `dma_allocate` under the device's `coherent_dma_mask` (PMM DMA32 zone for 32-bit masks), zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
+| `ioremap`, `ioremap_wc`, `iounmap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio`, `vmm_map_mmio_write_combining`, `vmm_unmap_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). Uncached or write-combining (PAT), 2 MiB pages where aligned, NULL when the window is full ([memory.md](../memory.md#dma-buffers-and-device-memory)). |
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `hal/bus/pci` | Legacy config space only. Extended capabilities (≥ 0x100) report "absent" until H1 brings ECAM. |
 | `pci_alloc_irq_vectors`, `request_irq` | `pci_attach_interrupt_without_msix` (MSI, else INTx) | `CONFIG_PCI_MSI=n`, so drivers ask for INTx; `pdev->irq` is `32 + device index`. See "Interrupts". |
 | `task_struct`, `kthread`-style tasks, `current`, `schedule`, `wake_up_process` | `process_create(PERSONALITY_KERNEL)` + `thread_create` (every kernel stack is 16 KiB with a guard page below, as Linux drivers expect; never DMA from a stack buffer) | A per-thread table in the bridge maps the scheduler thread to its `task_struct`. |
@@ -310,7 +310,7 @@ Each ticket lists what it needs, what to build, and how it is checked.
   - Interim: pack them as Limine modules under `/lib/firmware`. Final: load from the H5 root filesystem.
   - Check: a test driver loads a named file with `request_firmware`.
 - [ ] 1.5 **Shared helpers from H3.**
-  - Back the bridge's coherent DMA with `kernel/mm/dma.c` (`dma_allocate`, `dma_memory_barrier`).
+  - Back the bridge's coherent DMA with `kernel/mm/dma.c` (`dma_allocate`, `dma_memory_barrier`). Done with REV-15.
   - Back `udelay` with `poll_delay_microseconds` (`hal/cpu/poll.h`).
   - Back the H1 wait queue with `thread_block`/`thread_wake`.
 - [ ] 1.6 **PCIe ECAM.** Needs H1 MCFG.
@@ -328,7 +328,7 @@ framebuffer.
   - `drivers/gpu/drm/ttm`.
 - [ ] 2.2 **Shim API for that infrastructure:**
   - Locking and data structures: `ww_mutex`, `rbtree` + interval tree, `rhashtable`, real `struct page` array.
-  - Memory: `vmap`/`vunmap`, PAT write-combining (`ioremap_wc`, `set_memory_wc`/`uc`, `pgprot_writecombine`),
+  - Memory: `vmap`/`vunmap`, PAT write-combining for pages and user mappings (`set_memory_wc`/`uc`, `pgprot_writecombine`),
     `dma_map_sg`/`sg_table`, `shmem_file_setup` for GEM.
   - Threads and time: `kthread_*`, `hrtimer` on the LAPIC timer, `pm_runtime` stubs.
   - Interfaces: `debugfs` stubs, `i2c_adapter` for DDC, backlight and hwmon registration.
@@ -377,7 +377,7 @@ framebuffer.
     and rescan (`pci_stop_and_remove_bus_device`, `pci_rescan_bus`, `device_reprobe`; devices are kept by OcarinaOs PCI
     index, so `pci_get_device`/`pci_get_slot` only see devices delegated to Linux drivers), `pci_reset_function` (PCIe
     FLR with the config header restored), `pci_assign_resource` (rewrites a BAR from the resource read at discovery),
-    `pcim_iomap*` (a rescan maps a BAR again and the MMIO window has no unmap, so each reprobe leaks one mapping),
+    `pcim_iomap*` (unmapped with `iounmap` when the device is released),
     `pci_pme_capable`, `kobject_uevent_env` (there is no uevent listener, the event is dropped as in Linux without one),
     `dump_stack` (names the task and the call site; there is no unwinder), `firmware_request_nowarn`, `devm_kasprintf`,
     `kvmemdup`, `ns_to_timespec64`, `ktime_get_coarse_with_offset`, `netdev_rss_key_fill`, `napi_consume_skb`,

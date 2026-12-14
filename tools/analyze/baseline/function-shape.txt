@@ -1,6 +1,3 @@
-hal/audio/hda.c|hda_control_add|parameters
-hal/audio/hda.c|hda_set_amplifier|parameters
-hal/audio/sound_pcm.c|pcm_ioctl|lines
 hal/cpu/gdt.c|gdt_initialize_cpu|lines
 hal/display/fb.c|draw_glyph_col|parameters
 hal/display/fb.c|fb_draw_char_at|parameters
@@ -30,7 +27,6 @@ hal/usb/hid_report.c|self_test_capability|parameters
 hal/usb/hid_report.c|usage_map|parameters
 hal/usb/usb.c|usb_control_transfer|parameters
 hal/usb/usb_hid.c|capability_sink|parameters
-hal/usb/usb_storage.c|scsi_command|parameters
 hal/usb/usb_storage.c|storage_transfer|parameters
 hal/usb/xhci.c|xhci_control_transfer|parameters
 hal/usb/xhci.c|xhci_device_mark_hub|parameters

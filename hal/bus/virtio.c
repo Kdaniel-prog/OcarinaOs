@@ -73,6 +73,7 @@ int virtio_transport_map_regions(const pci_device_t *pci_device, virtio_device_t
         uint32_t region_offset = pci_configuration_read32(pci_device, (uint8_t)(capability + VIRTIO_CAPABILITY_REGION_OFFSET));
         uint32_t region_length = pci_configuration_read32(pci_device, (uint8_t)(capability + VIRTIO_CAPABILITY_LENGTH_OFFSET));
         volatile uint8_t *region = (volatile uint8_t *)vmm_map_mmio(bars[bar_index].address + region_offset, region_length);
+        if (!region) continue;
         if (type == VIRTIO_CAPABILITY_COMMON && !device->common) device->common = region;
         if (type == VIRTIO_CAPABILITY_DEVICE && !device->device_configuration) device->device_configuration = region;
         if (type == VIRTIO_CAPABILITY_ISR && !device->isr_status) device->isr_status = region;
@@ -145,7 +146,7 @@ int virtio_transport_setup_queue(virtio_device_t *device, uint16_t queue_index, 
     uint64_t total_size = used_offset + sizeof(virtqueue_used_t) + (uint64_t)size * sizeof(virtqueue_used_element_t);
     dma_buffer_t memory;
     uint64_t page_count = (total_size + VIRTIO_PAGE_SIZE - 1) / VIRTIO_PAGE_SIZE;
-    if (!dma_allocate(page_count, &memory)) return 0;
+    if (!dma_allocate(page_count, DMA_LIMIT_64_BIT, &memory)) return 0;
 
     uint8_t *base = memory.virtual_address;
     queue->descriptors = (volatile virtqueue_descriptor_t *)base;
