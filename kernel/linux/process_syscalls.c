@@ -263,15 +263,37 @@ static int child_matches(const linux_process_t *self, const linux_process_t *chi
     return 1;
 }
 
-/* Finds a matching zombie child; returns it, NULL when only live children match, or sets *no_children. */
-static linux_process_t *find_zombie_child(linux_process_t *self, int64_t pid, int *no_children) {
-    *no_children = 1;
+typedef enum { WAIT_EVENT_NONE, WAIT_EVENT_EXITED, WAIT_EVENT_STOPPED, WAIT_EVENT_CONTINUED } wait_event_t;
+
+typedef struct child_report {
+    linux_process_t *child;
+    wait_event_t     event;
+} child_report_t;
+
+/* What a wait with options can collect from child: its exit, an unreported stop (WUNTRACED) or continue (WCONTINUED). */
+static wait_event_t child_event(const linux_process_t *child, uint64_t options) {
+    if (child->zombie) return options & WEXITED ? WAIT_EVENT_EXITED : WAIT_EVENT_NONE;
+    if (child->stop_unreported && (options & WUNTRACED)) return WAIT_EVENT_STOPPED;
+    if (child->continue_unreported && (options & WCONTINUED)) return WAIT_EVENT_CONTINUED;
+    return WAIT_EVENT_NONE;
+}
+
+/* The first matching child with something to collect; -ECHILD when none matches, 1 when some match but none is ready. */
+static int find_child_event(linux_process_t *self, int64_t pid, uint64_t options, child_report_t *report) {
+    int matched = 0;
     for (linux_process_t *child = self->first_child; child; child = child->next_sibling) {
         if (!child_matches(self, child, pid)) continue;
-        *no_children = 0;
-        if (child->zombie) return child;
+        matched = 1;
+        wait_event_t event = child_event(child, options);
+        if (event != WAIT_EVENT_NONE) { *report = (child_report_t){ child, event }; return 0; }
     }
-    return NULL;
+    return matched ? 1 : -ECHILD;
+}
+
+/* The wait(2) status word of a stop is signal << 8 | 0x7f, of a continue 0xffff. */
+static int32_t report_status(const child_report_t *report) {
+    if (report->event == WAIT_EVENT_STOPPED) return (report->child->stop_signal << 8) | WAIT_STATUS_STOPPED_MARK;
+    return report->event == WAIT_EVENT_CONTINUED ? WAIT_STATUS_CONTINUED : report->child->wait_status;
 }
 
 /* ── Resource usage ──────────────────────────────────────────────────── */
@@ -301,54 +323,74 @@ static void child_rusage(linux_process_t *child, struct rusage *usage) {
     rusage_fill(usage, &totals, peak > child->children_peak_resident_pages ? peak : child->children_peak_resident_pages);
 }
 
-static int64_t wait_for_child(int64_t pid, uint64_t options, linux_process_t **found) {
+static int64_t wait_for_child(int64_t pid, uint64_t options, child_report_t *report) {
     linux_process_t *self = linux_current_process();
     for (;;) {
-        int no_children;
-        linux_process_t *child = find_zombie_child(self, pid, &no_children);
-        if (child) { *found = child; return 0; }
-        if (no_children) return -ECHILD;
-        if (options & WNOHANG) { *found = NULL; return 0; }
+        int found = find_child_event(self, pid, options, report);
+        if (found <= 0) return found;
+        if (options & WNOHANG) { *report = (child_report_t){ NULL, WAIT_EVENT_NONE }; return 0; }
         if (linux_wait_queue_sleep(&self->child_events, 0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
     }
 }
 
+/* The event is consumed: a zombie is reaped, a stop or continue is not reported again. */
+static void report_consume(const child_report_t *report) {
+    if (report->event == WAIT_EVENT_STOPPED) {
+        report->child->stop_unreported = 0;
+    } else if (report->event == WAIT_EVENT_CONTINUED) {
+        report->child->continue_unreported = 0;
+    } else {
+        accounting_child_reaped(linux_current_process(), report->child);
+        linux_process_release(report->child);
+    }
+}
+
 static int64_t sys_wait4(int32_t pid, uint64_t status_address, uint64_t options, uint64_t usage_address) {
-    if (options & ~(uint64_t)(WNOHANG | WUNTRACED | __WALL | __WCLONE)) return -EINVAL;
-    linux_process_t *child;
-    int64_t result = wait_for_child(pid, options, &child);
-    if (result < 0 || !child) return result;
-    int32_t child_pid = linux_pid(child), status = child->wait_status;
+    if (options & ~(uint64_t)(WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE)) return -EINVAL;
+    child_report_t report;
+    int64_t result = wait_for_child(pid, options | WEXITED, &report);
+    if (result < 0 || !report.child) return result;
+    int32_t child_pid = linux_pid(report.child), status = report_status(&report);
     struct rusage usage;
-    child_rusage(child, &usage);
-    accounting_child_reaped(linux_current_process(), child);
-    linux_process_release(child);
+    child_rusage(report.child, &usage);
+    report_consume(&report);
     /* As in Linux, the child is reaped even when the status or usage cannot be stored. */
     if (status_address && put_user(status, status_address) < 0) return -EFAULT;
     if (usage_address && copy_to_user(usage_address, &usage, sizeof(usage)) < 0) return -EFAULT;
     return child_pid;
 }
 
+static void waitid_information(siginfo_t *information, const child_report_t *report) {
+    int32_t status = report_status(report);
+    information->si_signo = SIGCHLD;
+    information->fields.child.si_pid = linux_pid(report->child);
+    const credentials_t *credentials = report->event == WAIT_EVENT_EXITED ? NULL : linux_process_credentials(report->child);
+    information->fields.child.si_uid = credentials ? credentials->uid : report->child->exit_uid;
+    if (report->event == WAIT_EVENT_STOPPED) {
+        information->si_code = CLD_STOPPED;
+        information->fields.child.si_status = report->child->stop_signal;
+    } else if (report->event == WAIT_EVENT_CONTINUED) {
+        information->si_code = CLD_CONTINUED;
+        information->fields.child.si_status = SIGCONT;
+    } else {
+        information->si_code = (status & 0x7F) ? CLD_KILLED : CLD_EXITED;
+        information->fields.child.si_status = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF);
+    }
+}
+
 static int64_t sys_waitid(uint32_t id_type, int32_t id, uint64_t information_address, uint64_t options) {
-    if (!(options & WEXITED)) return -EINVAL;
+    if (!(options & (WEXITED | WUNTRACED | WCONTINUED)) || (options & ~(uint64_t)(WNOHANG | WEXITED | WUNTRACED | WCONTINUED | WNOWAIT | __WNOTHREAD | __WALL | __WCLONE)))
+        return -EINVAL;
     int64_t pid = id_type == P_ALL ? -1 : id_type == P_PID ? id : id_type == P_PGID ? -id : 0;
     if (id_type > P_PGID) return -EINVAL;
-    linux_process_t *child;
-    int64_t result = wait_for_child(pid, options, &child);
+    child_report_t report;
+    int64_t result = wait_for_child(pid, options, &report);
     if (result < 0) return result;
     siginfo_t information;
     memory_set(&information, 0, sizeof(information));
-    if (child) {
-        int32_t status = child->wait_status;
-        information.si_signo = SIGCHLD;
-        information.si_code  = (status & 0x7F) ? CLD_KILLED : CLD_EXITED;
-        information.fields.child.si_pid    = linux_pid(child);
-        information.fields.child.si_uid    = child->exit_uid;
-        information.fields.child.si_status = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF);
-        if (!(options & WNOWAIT)) {
-            accounting_child_reaped(linux_current_process(), child);
-            linux_process_release(child);
-        }
+    if (report.child) {
+        waitid_information(&information, &report);
+        if (!(options & WNOWAIT)) report_consume(&report);
     }
     return information_address ? copy_to_user(information_address, &information, sizeof(information)) : 0;
 }

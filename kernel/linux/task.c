@@ -311,9 +311,10 @@ static linux_process_t *new_reaper(linux_process_t *process) {
 }
 
 /* Linux reparent_leader: the new parent waits for the child, and an orphan that already exited is reported to it. */
-static void reparent_children(linux_process_t *process) {
+static int reparent_children(linux_process_t *process) {
     linux_process_t *reaper = new_reaper(process);
-    for (linux_process_t *child = process->first_child; child; ) {
+    int count = 0;
+    for (linux_process_t *child = process->first_child; child; count++) {
         linux_process_t *following = child->next_sibling;
         child->parent       = reaper;
         child->next_sibling = reaper->first_child;
@@ -323,6 +324,7 @@ static void reparent_children(linux_process_t *process) {
         child = following;
     }
     process->first_child = NULL;
+    return count;
 }
 
 static void __attribute__((noreturn)) init_exited(int32_t wait_status) {
@@ -337,9 +339,11 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
     if (process == init_process) init_exited(wait_status);
     process->exit_uid = current_credentials()->uid;
     if (process->files) { fd_table_release(process->files); process->files = NULL; }
-    reparent_children(process);
+    int orphan_count = reparent_children(process);
+    linux_process_t *first_orphan = orphan_count ? new_reaper(process)->first_child : NULL;
     process->wait_status = wait_status;
     process->zombie      = 1;
+    signal_process_exited(process, first_orphan, orphan_count);
     cgroup_process_exit(process);
     linux_release_vfork_parent(process);
     notify_parent(process);

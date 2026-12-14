@@ -224,6 +224,8 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define EPOLLEXCLUSIVE (1U << 28)
 
 /* ── signals (asm/signal.h, asm-generic/siginfo.h) ── */
+#define SIGHUP     1
+#define SIGINT     2
 #define SIGQUIT    3
 #define SIGILL     4
 #define SIGTRAP    5
@@ -252,6 +254,7 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define SIG_BLOCK   0
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
+#define SA_NOCLDSTOP 0x00000001
 #define SA_NOCLDWAIT 0x00000002
 #define SA_ONSTACK   0x08000000
 #define SA_RESTART   0x10000000
@@ -268,6 +271,8 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define SEGV_ACCERR 2
 #define CLD_EXITED  1
 #define CLD_KILLED  2
+#define CLD_STOPPED   5
+#define CLD_CONTINUED 6
 #define ILL_ILLOPN  2
 #define FPE_INTDIV  1
 
@@ -343,8 +348,10 @@ struct clone_args {
 };
 #define WNOHANG    0x00000001
 #define WUNTRACED  0x00000002
+#define WCONTINUED 0x00000008
 #define WEXITED    0x00000004
 #define WNOWAIT    0x01000000
+#define __WNOTHREAD 0x20000000
 #define __WALL     0x40000000
 #define __WCLONE   0x80000000
 #define P_ALL  0

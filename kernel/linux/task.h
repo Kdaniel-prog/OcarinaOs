@@ -16,6 +16,8 @@ typedef int64_t (*syscall_fn_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
 /* Syscall handlers take only the arguments they use; the SysV ABI makes the extra registers harmless. */
 #define WAIT_STATUS_EXITED(code)  (((code) & 0xFF) << 8)
 #define WAIT_STATUS_SIGNALED(signal) ((signal) & 0x7F)
+#define WAIT_STATUS_STOPPED_MARK 0x7F      /* low byte of the status of a stopped child; the stop signal is above it */
+#define WAIT_STATUS_CONTINUED    0xFFFF    /* status of a child that continued after a stop */
 #define SYSCALL(table, number, function) ((table)[number] = (syscall_fn_t)(void *)(function))
 
 typedef struct signal_information {
@@ -62,6 +64,11 @@ typedef struct linux_process {
     int32_t                 group_exit_status;
     int                     live_threads;
     int                     vfork_done;
+    int                     stopped;           /* group stop in effect: every thread waits on stop_waiters (Linux SIGNAL_STOP_STOPPED) */
+    int                     stop_signal;       /* the signal that stopped it */
+    int                     stop_unreported;   /* the parent's WUNTRACED wait has not collected the stop yet */
+    int                     continue_unreported;   /* the same for WCONTINUED */
+    linux_wait_queue_t      stop_waiters;
     int                     exec_in_progress;  /* a thread is in execve and waits for the others to be freed */
     int                     child_subreaper;   /* PR_SET_CHILD_SUBREAPER: orphaned descendants are reparented here */
     int                     unkillable;        /* init: signals with the default action are dropped (Linux SIGNAL_UNKILLABLE) */
@@ -192,6 +199,9 @@ int              signal_send_process(linux_process_t *process, int signal, const
 void             signal_pending_clear(signal_pending_t *pending, linux_process_t *process);
 /* Shutdown fallback: sends signal to every live process, as from the kernel (SI_KERNEL). */
 void             signal_send_all_processes(int signal);
+/* A process became a zombie: its stop ends, and its group and its children's groups may have become orphaned
+   (first_orphan heads the list of orphan_count children just reparented). */
+void             signal_process_exited(linux_process_t *process, linux_process_t *first_orphan, int orphan_count);
 void             signal_force(linux_thread_t *thread, int signal, const signal_information_t *information);
 void             signal_reset_on_exec(linux_process_t *process);
 signal_handlers_t *signal_handlers_copy(const signal_handlers_t *source);

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -326,6 +327,117 @@ static int proc_permission_checks(void) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 1 : fail("unprivileged /proc access check %ld failed (status %ld)", WEXITSTATUS(status), status);
 }
 
+/* ── Job control: stop, continue, waiting for both, orphaned process groups ── */
+
+static volatile sig_atomic_t last_child_code, last_child_status;
+
+static void child_state_handler(int signal, siginfo_t *information, void *context) {
+    (void)signal; (void)context;
+    last_child_code = information->si_code;
+    last_child_status = information->si_status;
+}
+
+static void *count_in_thread(void *argument) {
+    volatile unsigned long *counter = argument;
+    for (;;) (*counter)++;
+    return NULL;
+}
+
+/* Counts in two threads until killed, so a stop has to reach a thread that is running on its own. */
+static pid_t start_counting_child(volatile unsigned long *counters) {
+    pid_t child = fork();
+    if (child != 0) return child;
+    pthread_t thread;
+    pthread_create(&thread, NULL, count_in_thread, (void *)&counters[1]);
+    for (;;) counters[0]++;
+}
+
+static int process_state(pid_t pid) {
+    char path[PATH_CAPACITY];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    if (read_file(path) <= 0) return -1;
+    return strrchr(content, ')')[2];
+}
+
+static int stop_and_continue_checks(void) {
+    volatile unsigned long *counters = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    struct sigaction action = { .sa_sigaction = child_state_handler, .sa_flags = SA_SIGINFO | SA_RESTART };
+    sigaction(SIGCHLD, &action, NULL);
+    pid_t child = start_counting_child(counters);
+    usleep(50000);
+    int status;
+    kill(child, SIGSTOP);
+    if (waitpid(child, &status, WUNTRACED) != child || !WIFSTOPPED(status) || WSTOPSIG(status) != SIGSTOP) return fail("waitpid WUNTRACED: status %ld (%ld)", status, 0);
+    siginfo_t information = { 0 };
+    for (int attempt = 0; attempt < 100 && last_child_code != CLD_STOPPED; attempt++) usleep(10000);
+    if (last_child_code != CLD_STOPPED || last_child_status != SIGSTOP) return fail("SIGCHLD code %ld status %ld, expected CLD_STOPPED and SIGSTOP", last_child_code, last_child_status);
+    if (process_state(child) != 'T') return fail("/proc state of a stopped child is %ld, expected T (%ld)", process_state(child), 0);
+    unsigned long frozen[2] = { counters[0], counters[1] };
+    usleep(100000);
+    if (counters[0] != frozen[0] || counters[1] != frozen[1]) return fail("a thread kept running while the process was stopped (%ld, %ld)", (long)(counters[0] - frozen[0]), (long)(counters[1] - frozen[1]));
+    if (waitid(P_PID, (id_t)child, &information, WSTOPPED | WNOHANG) != 0 || information.si_pid != 0) return fail("a stop was reported twice (pid %ld, %ld)", information.si_pid, 0);
+    kill(child, SIGCONT);
+    if (waitpid(child, &status, WCONTINUED) != child || !WIFCONTINUED(status)) return fail("waitpid WCONTINUED: status %ld (%ld)", status, 0);
+    for (int attempt = 0; attempt < 100 && last_child_code != CLD_CONTINUED; attempt++) usleep(10000);
+    if (last_child_code != CLD_CONTINUED) return fail("SIGCHLD code %ld, expected CLD_CONTINUED (%ld)", last_child_code, 0);
+    usleep(100000);
+    if (counters[0] == frozen[0] || counters[1] == frozen[1]) return fail("a thread did not run again after SIGCONT (%ld, %ld)", (long)(counters[0] - frozen[0]), (long)(counters[1] - frozen[1]));
+    kill(child, SIGSTOP);
+    waitpid(child, &status, WUNTRACED);
+    kill(child, SIGKILL);
+    if (waitpid(child, &status, 0) != child || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return fail("SIGKILL of a stopped child: status %ld (%ld)", status, 0);
+    signal(SIGCHLD, SIG_DFL);
+    munmap((void *)counters, PAGE_SIZE);
+    return 1;
+}
+
+static int pipe_text_arrived(int descriptor, char expected) {
+    struct pollfd watch = { .fd = descriptor, .events = POLLIN };
+    char received = 0;
+    return poll(&watch, 1, 3000) == 1 && read(descriptor, &received, 1) == 1 && received == expected;
+}
+
+static void hangup_handler(int signal) { (void)signal; }
+
+static void send_byte(int descriptor, char value) {
+    if (write(descriptor, &value, 1) != 1) _exit(1);
+}
+
+/* A job in its own group below a session leader stops on SIGTSTP; when the leader exits the group is orphaned
+   with a stopped member, so POSIX sends it SIGHUP and SIGCONT. */
+static int orphaned_group_checks(void) {
+    int notify[2], report[2];
+    if (pipe(notify) < 0 || pipe(report) < 0) return fail("pipe failed (%ld)", errno, 0);
+    pid_t leader = fork();
+    if (leader == 0) {
+        setsid();
+        pid_t job = fork();
+        if (job == 0) {
+            setpgid(0, 0);
+            struct sigaction action = { .sa_handler = hangup_handler };
+            sigaction(SIGHUP, &action, NULL);
+            raise(SIGTSTP);
+            send_byte(notify[1], 'C');
+            pause();
+            send_byte(notify[1], 'H');
+            _exit(0);
+        }
+        int status;
+        waitpid(job, &status, WUNTRACED);
+        send_byte(report[1], WIFSTOPPED(status) && WSTOPSIG(status) == SIGTSTP ? 'S' : 'F');
+        _exit(0);
+    }
+    int ok = pipe_text_arrived(report[0], 'S');
+    int status;
+    waitpid(leader, &status, 0);
+    return ok && pipe_text_arrived(notify[0], 'C') && pipe_text_arrived(notify[0], 'H') ? 1
+         : fail("orphaned group: stopped by SIGTSTP %ld, then continued by SIGHUP and SIGCONT (%ld)", ok, 0);
+}
+
+static int job_control_checks(void) {
+    return stop_and_continue_checks() && orphaned_group_checks();
+}
+
 /* ── /proc/stat, /proc/uptime and busybox ps and top ─────────────────── */
 
 static unsigned long long statistic(const char *key) {
@@ -396,5 +508,6 @@ int main(int argc, char **argv) {
     (void)argc;
     report("ACCOUNTING", accounting_checks());
     report("PROC", proc_checks(argv[0]));
+    report("JOBCONTROL", job_control_checks());
     return 0;
 }

@@ -23,6 +23,7 @@
 
 static char state_letter(const process_view_t *view) {
     if (view->process->zombie) return 'Z';
+    if (view->process->stopped) return 'T';
     if (!view->thread) return 'S';
     return view->thread->thread->state == THREAD_RUNNING || view->thread->thread->state == THREAD_READY ? 'R' : 'S';
 }
@@ -30,6 +31,7 @@ static char state_letter(const process_view_t *view) {
 static const char *state_name(char letter) {
     switch (letter) {
     case 'R': return "running";
+    case 'T': return "stopped";
     case 'Z': return "zombie";
     default:  return "sleeping";
     }
