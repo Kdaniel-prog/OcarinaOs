@@ -111,6 +111,8 @@ Files are read-only text written once when a device registers; links are ramfs s
   `DEVNAME`), linked from `/sys/class/<class>/<name>` and `/sys/dev/char/<major>:<minor>`.
 
 Only the virtio-gpu registers today. Other devices, `/sys/block`, CPU topology and uevent broadcasts are COMPAT-2.
+`/sys/fs/cgroup` is a separate mount: the cgroup2 filesystem of `kernel/linux/cgroup_filesystem.c`
+([linux-abi.md](linux-abi.md#cgroup-v2)).
 
 ## Block devices and partitions
 `disk_mount_all()` (`disk_mount.c`) runs once after the storage drivers start. It first creates `/dev/<name>` block
