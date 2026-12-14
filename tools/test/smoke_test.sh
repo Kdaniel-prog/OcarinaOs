@@ -381,7 +381,7 @@ make -j"$(nproc)" ubsan-iso >"$work_directory/ubsan_build.log" 2>&1 &   # UBSAN 
 ubsan_build_process=$!
 
 linux_compatibility_available=0
-if [ -f third_party/linux/source/.fetched ]; then
+if [ -f third_party/linux/source/.fetched ] && make linux-compatibility-fetch >/dev/null; then   # widens the checkout when a merge added Linux files
     if make -j"$(nproc)" linux-compatibility-iso >"$work_directory/linux_build.log" 2>&1; then
         report PASS "Linux 6.18 virtio drivers and Wi-Fi stack build against the shim"
         linux_compatibility_available=1
@@ -603,7 +603,7 @@ fi
 echo "== 6. Linux ABI + filesystems (ext4 + FAT32 IDE disks, busybox, glibc ABI test)"
 if [ "$disks_ready" -eq 1 ]; then
     report_checks "$work_directory/abi.log" "${abi_checks[@]}"
-    grep -a 'OCARINA-ABI-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
+    grep -a -E 'OCARINA-(ABI|NET)-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
     expect_no_crash "$work_directory/abi.log" "no CPU exception (Linux ABI)"
 else
     report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
