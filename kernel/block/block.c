@@ -1,6 +1,7 @@
 /* kernel/block/block.c — block device registry, bounce-buffered sector I/O and the boot disk self-test. */
 #include "block.h"
 #include "partition.h"
+#include "lib/memory.h"
 #include "lib/sleep_lock.h"
 #include "mm/dma.h"
 #include "mm/heap.h"
@@ -24,12 +25,6 @@ static block_device_t block_devices[BLOCK_DEVICE_MAXIMUM];
 static int block_devices_registered = 0;
 static dma_buffer_t block_bounce_buffer;
 static sleep_lock_t block_bounce_lock = SLEEP_LOCK_INITIALIZER;   /* drivers sleep mid-transfer */
-
-static void block_copy_bytes(void *destination, const void *source, uint64_t length) {
-    uint8_t *destination_bytes = (uint8_t *)destination;
-    const uint8_t *source_bytes = (const uint8_t *)source;
-    for (uint64_t byte_index = 0; byte_index < length; byte_index++) destination_bytes[byte_index] = source_bytes[byte_index];
-}
 
 static int block_names_equal(const char *first, const char *second) {
     while (*first && *first == *second) { first++; second++; }
@@ -83,12 +78,12 @@ static int block_transfer_locked(block_device_t *device, block_transfer_function
     while (sector_count) {
         uint32_t chunk = sector_count < chunk_limit ? sector_count : chunk_limit;
         uint64_t chunk_bytes = (uint64_t)chunk * device->sector_size;
-        if (is_write) block_copy_bytes(block_bounce_buffer.virtual_address, position, chunk_bytes);
+        if (is_write) memory_copy(block_bounce_buffer.virtual_address, position, chunk_bytes);
         int result = transfer(device, first_sector, chunk, block_bounce_buffer.physical_address);
         // A stuck device may still write the bounce buffer, so it is abandoned (never reused) and the next transfer gets a new one.
         if (result == BLOCK_TRANSFER_DEVICE_STUCK) block_bounce_buffer = (dma_buffer_t){ 0 };
         if (result != 0) return -1;
-        if (!is_write) block_copy_bytes(position, block_bounce_buffer.virtual_address, chunk_bytes);
+        if (!is_write) memory_copy(position, block_bounce_buffer.virtual_address, chunk_bytes);
         position += chunk_bytes;
         first_sector += chunk;
         sector_count -= chunk;

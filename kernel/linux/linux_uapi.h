@@ -64,7 +64,18 @@
 #define EHOSTUNREACH   113
 #define EALREADY       114
 #define EINPROGRESS    115
+#define EOWNERDEAD     130
 #define ERESTARTSYS    512   /* kernel internal: restart if the handler has SA_RESTART */
+#define ERESTARTNOINTR 513   /* kernel internal: always restart after the handler */
+
+/* ── ioctl numbers (asm-generic/ioctl.h) ── */
+#define LINUX_IOC_WRITE 1U   /* _IOC_WRITE: userspace writes, the kernel reads */
+#define LINUX_IOC_READ  2U   /* _IOC_READ: the kernel writes back */
+#define LINUX_IOC(direction, type, number, size) \
+    (((uint32_t)(direction) << 30) | ((uint32_t)(size) << 16) | ((uint32_t)(type) << 8) | (uint32_t)(number))
+#define LINUX_IOR(type, number, size)  LINUX_IOC(LINUX_IOC_READ, type, number, size)
+#define LINUX_IOW(type, number, size)  LINUX_IOC(LINUX_IOC_WRITE, type, number, size)
+#define LINUX_IOWR(type, number, size) LINUX_IOC(LINUX_IOC_READ | LINUX_IOC_WRITE, type, number, size)
 
 /* ── open / fcntl (asm-generic/fcntl.h) ── */
 #define O_ACCMODE      0x00000003
@@ -318,10 +329,12 @@ struct ucontext {
 #define CLONE_UNTRACED       0x00800000
 #define CLONE_CHILD_SETTID   0x01000000
 #define CLONE_IO             0x80000000ULL
+#define CLONE_INTO_CGROUP    0x200000000ULL
 #define ADDR_NO_RANDOMIZE    0x0040000
 #define PERSONALITY_QUERY    0xFFFFFFFFU
 struct clone_args {
     uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls;
+    uint64_t set_tid, set_tid_size, cgroup;   /* CLONE_ARGS_SIZE_VER1 (80 bytes) and VER2 (88) */
 };
 #define WNOHANG    0x00000001
 #define WUNTRACED  0x00000002
@@ -339,18 +352,33 @@ struct clone_args {
 #define FUTEX_REQUEUE       3
 #define FUTEX_CMP_REQUEUE   4
 #define FUTEX_WAKE_OP       5
+#define FUTEX_LOCK_PI       6
+#define FUTEX_UNLOCK_PI     7
+#define FUTEX_TRYLOCK_PI    8
 #define FUTEX_WAIT_BITSET   9
 #define FUTEX_WAKE_BITSET  10
+#define FUTEX_WAIT_REQUEUE_PI 11
+#define FUTEX_CMP_REQUEUE_PI  12
+#define FUTEX_LOCK_PI2      13
 #define FUTEX_CLOCK_REALTIME 256
 #define FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFU
 #define FUTEX_WAITERS       0x80000000U
 #define FUTEX_OWNER_DIED    0x40000000U
 #define FUTEX_TID_MASK      0x3FFFFFFFU
 #define ROBUST_LIST_LIMIT   2048
+#define FUTEX2_SIZE_U32     0x02
+#define FUTEX2_SIZE_MASK    0x03
+#define FUTEX2_NUMA         0x04
+#define FUTEX2_MPOL         0x08
+#define FUTEX2_PRIVATE      128
+#define FUTEX2_VALID_MASK   (FUTEX2_SIZE_MASK | FUTEX2_NUMA | FUTEX2_MPOL | FUTEX2_PRIVATE)
+#define FUTEX_WAITV_MAX     128
+struct futex_waitv { uint64_t value; uint64_t address; uint32_t flags; uint32_t reserved; };
 struct rlimit { uint64_t rlim_cur; uint64_t rlim_max; };
 #define RLIM_INFINITY (~0ULL)
 #define RLIMIT_STACK  3
 #define RLIMIT_NOFILE 7
+#define RLIMIT_COUNT  16   /* RLIM_NLIMITS */
 struct rusage { struct timeval ru_utime, ru_stime; int64_t ru_other[14]; };
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
 struct sysinfo {
