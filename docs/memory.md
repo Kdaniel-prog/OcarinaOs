@@ -35,7 +35,9 @@ uses every zone, a 32-bit mask only DMA32. No ISA zone (below 16 MiB): no suppor
 
 Every page has an 8-byte `page_frame_t` in a table placed at boot in the first large usable region (about 0.2% of
 RAM): reference count, accounting tag, free-block order and flags (`FRAME_FREE`, `FRAME_RESERVED` for holes and
-non-RAM). Physical page 0 is never handed out, because 0 means "out of memory".
+non-RAM). Physical page 0 is never handed out, because 0 means "out of memory". One range can be kept out before
+`pmm_init` with `pmm_reserve_before_init` (the 64 KiB ramoops region of [crash-capture.md](crash-capture.md)): its pages
+stay `FRAME_RESERVED` and the frame table is placed around it.
 
 **Reference counts.** An allocation returns pages with one reference each; `pmm_free` drops one, and the page goes
 back to the buddy lists when the last reference is gone. `pmm_page_reference(physical)` adds one to an allocated page

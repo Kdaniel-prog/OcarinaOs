@@ -125,6 +125,40 @@ static void range_free(uint64_t first, uint64_t end) {
     }
 }
 
+typedef struct {
+    uint64_t first;
+    uint64_t end;
+} page_range_t;
+
+static page_range_t reserved_range;   /* pages kept from the allocator (pstore's ramoops region) */
+
+void pmm_reserve_before_init(uint64_t base, uint64_t length) {
+    reserved_range = (page_range_t){ base / PAGE_SIZE, (base + length + PAGE_SIZE - 1) / PAGE_SIZE };
+}
+
+/* Frees [first, end) except the holes (the frame table, the reserved range). */
+static void range_free_outside(uint64_t first, uint64_t end, const page_range_t *holes, int hole_count) {
+    if (first >= end) return;
+    if (hole_count == 0) { range_free(first, end); return; }
+    uint64_t hole_first = holes->first > first ? holes->first : first;
+    uint64_t hole_end = holes->end < end ? holes->end : end;
+    if (hole_first >= hole_end) { range_free_outside(first, end, holes + 1, hole_count - 1); return; }
+    range_free_outside(first, hole_first, holes + 1, hole_count - 1);
+    range_free_outside(hole_end, end, holes + 1, hole_count - 1);
+}
+
+/* First page of a usable run of page_count pages that misses the reserved range; 0 when there is none. */
+static uint64_t frame_table_location(struct limine_memmap_response *memmap, uint64_t page_count) {
+    for (uint64_t index = 0; index < memmap->entry_count; index++) {
+        struct limine_memmap_entry *entry = memmap->entries[index];
+        if (entry->type != LIMINE_MEMMAP_USABLE || !entry->base) continue;
+        uint64_t first = (entry->base + PAGE_SIZE - 1) / PAGE_SIZE, end = (entry->base + entry->length) / PAGE_SIZE;
+        if (first < reserved_range.end && first + page_count > reserved_range.first) first = reserved_range.end;
+        if (first + page_count <= end) return first;
+    }
+    return 0;
+}
+
 void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
     hhdm_base = hhdm_offset;
     uint64_t highest = 0;
@@ -135,14 +169,7 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
     }
     frame_count = highest / PAGE_SIZE;
     uint64_t metadata_pages = (frame_count * sizeof(page_frame_t) + PAGE_SIZE - 1) / PAGE_SIZE;
-    uint64_t metadata_first = 0;
-    for (uint64_t index = 0; index < memmap->entry_count; index++) {
-        struct limine_memmap_entry *entry = memmap->entries[index];
-        if (entry->type == LIMINE_MEMMAP_USABLE && entry->base && entry->length >= metadata_pages * PAGE_SIZE) {
-            metadata_first = entry->base / PAGE_SIZE;
-            break;
-        }
-    }
+    uint64_t metadata_first = frame_table_location(memmap, metadata_pages);
     if (!metadata_first) {
         serial_puts("[PMM] PANIC: no usable region for the page frame table\n");
         for (;;) __asm__ volatile ("hlt");
@@ -150,19 +177,17 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
     frames = (page_frame_t *)(hhdm_offset + metadata_first * PAGE_SIZE);
     for (uint64_t page = 0; page < frame_count; page++) frames[page] = (page_frame_t){ .flags = FRAME_RESERVED };
 
+    const page_range_t holes[] = { { metadata_first, metadata_first + metadata_pages }, reserved_range };
     for (uint64_t index = 0; index < memmap->entry_count; index++) {
         struct limine_memmap_entry *entry = memmap->entries[index];
         if (entry->type != LIMINE_MEMMAP_USABLE) continue;
         uint64_t first = (entry->base + PAGE_SIZE - 1) / PAGE_SIZE, end = (entry->base + entry->length) / PAGE_SIZE;
         if (first == 0) first = 1;   /* physical 0 would read as the NULL "out of memory" result */
         for (uint64_t page = first; page < end; page++) frames[page].flags = 0;
-        if (first <= metadata_first && metadata_first < end) {
-            range_free(first, metadata_first);
-            range_free(metadata_first + metadata_pages, end);
-        } else {
-            range_free(first, end);
-        }
+        range_free_outside(first, end, holes, 2);
     }
+    for (uint64_t page = reserved_range.first; page < reserved_range.end && page < frame_count; page++)
+        frames[page].flags = FRAME_RESERVED;
     for (uint64_t page = metadata_first; page < metadata_first + metadata_pages; page++) {
         frames[page].reference_count = 1;
         frames[page].tag = MEMORY_TAG_MEMORY;

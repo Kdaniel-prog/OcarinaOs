@@ -1,7 +1,7 @@
 /* hal/usb/usb_storage.c — USB mass storage: Bulk-Only Transport with reset recovery, SCSI READ(10)/WRITE(10)/SYNCHRONIZE CACHE(10), registered as a kernel/block disk. */
 #include "usb_storage.h"
 #include "block/block.h"
-#include "platform/limine_requests.h"
+#include "core/command_line.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
 
@@ -254,7 +254,7 @@ static void *storage_probe(usb_device_t *device, const usb_interface_t *interfac
         return NULL;
     }
     storage_devices[free_index] = storage;
-    storage->corrupt_next_command = (uint8_t)kernel_command_line_equals(KERNEL_COMMAND_LINE_FAULTS_SELF_TEST);
+    storage->corrupt_next_command = (uint8_t)command_line_has("ocarina.self_test", "faults");
     block_device_t description = {
         .driver_name = "USB-storage",
         .sector_size = storage->sector_size,

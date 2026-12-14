@@ -38,6 +38,7 @@ NASMFLAGS := -f elf64
 # ── Kernel sources ────────────────────────────────────────────────────────────
 
 C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_protector.c \
+            kernel/core/command_line.c kernel/core/kernel_log.c kernel/core/panic.c kernel/core/kexec.c \
             hal/platform/serial.c \
             hal/display/fb.c \
             hal/display/gfx.c \
@@ -142,6 +143,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/tcp_socket.c \
             kernel/linux/network_ioctl.c \
             kernel/linux/system_syscalls.c \
+            kernel/linux/reboot_syscalls.c \
             kernel/linux/task.c \
             kernel/linux/time.c \
             kernel/linux/scheduler_syscalls.c \
@@ -165,6 +167,9 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/vfs/node_hash.c \
             kernel/vfs/cluster_cache.c \
             kernel/vfs/page_cache.c \
+            kernel/vfs/pstore.c \
+            kernel/vfs/pstore_efi.c \
+            kernel/vfs/pstore_ram.c \
             kernel/clipboard/clipboard.c \
             kernel/security/caps.c \
             kernel/security/perm.c \
@@ -212,6 +217,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
 UACPI_SOURCES := $(wildcard third_party/uacpi/source/*.c)
 
 ASM_SRCS := kernel/sched/context_switch.asm \
+            kernel/core/kexec_relocate.asm \
             hal/cpu/irq.asm \
             hal/cpu/smp_entry.asm \
             hal/cpu/syscall.asm \
@@ -302,7 +308,7 @@ ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
 USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS))
 DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
 
-.PHONY: all clean iso run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
+.PHONY: all clean iso iso-crash-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
@@ -490,14 +496,25 @@ $(UBSAN_ISO): $(KERNEL)
 	$(call iso_create,$(UBSAN_STAGE),$@)
 	@echo "[ISO] $@ ready."
 
+# $(call iso_with_command_line,<staging tree>,<iso>,<kernel command line>): the make iso tree booting with that command line.
+define iso_with_command_line
+	rm -rf $(1) && cp -r iso $(1)
+	sed -i 's|^\( *\)path: boot():/kernel/ocarina.elf|&\n\1cmdline: $(3)|' $(1)/boot/limine/limine.conf
+	$(call iso_create,$(1),$(2))
+	rm -rf $(1)
+endef
+
 # After make iso: the same tree with the kernel command line ocarina.self_test=<name> (docs/testing.md steps 15 and 17).
 SELF_TEST_ISOS := ocarina-stack-self-test.iso ocarina-faults-self-test.iso
 
 iso-%-self-test:
-	rm -rf $@ && cp -r iso $@
-	sed -i 's|^\( *\)path: boot():/kernel/ocarina.elf|&\n\1cmdline: ocarina.self_test=$*|' $@/boot/limine/limine.conf
-	$(call iso_create,$@,ocarina-$*-self-test.iso)
-	rm -rf $@
+	$(call iso_with_command_line,$@,ocarina-$*-self-test.iso,ocarina.self_test=$*)
+
+# After make iso: panic=-1 reboots right after a panic (smoke step 18, docs/crash-capture.md).
+CRASH_TEST_ISO := ocarina-crash-test.iso
+
+iso-crash-test:
+	$(call iso_with_command_line,iso-crash-test,$(CRASH_TEST_ISO),panic=-1)
 
 # ── Disk image ────────────────────────────────────────────────────────────────
 
@@ -585,7 +602,7 @@ test:
 	bash tools/test/smoke_test.sh
 
 clean:
-	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(SELF_TEST_ISOS) \
+	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) \
 	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \

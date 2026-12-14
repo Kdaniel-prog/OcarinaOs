@@ -3,6 +3,7 @@
 #include "bus/pci.h"
 #include "platform/system_timer.h"
 #include "platform/serial.h"
+#include "../core/panic.h"
 #include "../mm/pmm.h"
 #include "../mm/heap.h"
 #include "../mm/vmm.h"
@@ -74,6 +75,10 @@ void linux_compatibility_unmap_mmio(volatile void *address) {
 
 void linux_compatibility_serial_write(const char *text) {
     serial_puts(text);
+}
+
+void linux_compatibility_panic(const char *reason) {
+    kernel_panic(reason);
 }
 
 void linux_compatibility_delay_microseconds(unsigned long microseconds) {

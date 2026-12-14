@@ -3,6 +3,8 @@
 #include "spinlock.h"
 #include "exception_table.h"
 #include "gdt.h"
+#include "smp.h"
+#include "core/panic.h"
 #include "mm/kernel_stack.h"
 #include "lib/random.h"
 #include "platform/serial.h"
@@ -76,13 +78,6 @@ static void serial_hex64(uint64_t value) {
     serial_puts(digits);
 }
 
-// Called from isr_common in hal/cpu/irq.asm with CR2 read at entry; returns only when the exception was resolved.
-static void __attribute__((noreturn)) halt_forever(void) {
-    serial_puts("[EXCEPTION] System halted.\n");
-    __asm__ volatile ("cli");
-    for (;;) __asm__ volatile ("hlt");
-}
-
 /* A kernel #PF in a guard page, or the #DF it turns into when RSP itself is there (CR2 keeps the address). */
 static void report_stack_overflow(const trap_frame_t *frame, uint64_t fault_address) {
     int overflow = (frame->vector == EXCEPTION_PAGE_FAULT || frame->vector == EXCEPTION_DOUBLE_FAULT) &&
@@ -92,10 +87,12 @@ static void report_stack_overflow(const trap_frame_t *frame, uint64_t fault_addr
     serial_hex64(fault_address);
     serial_puts("\n");
     if (kernel_stack_overflow_expected) serial_puts("OCARINA-STACK-GUARD-OK\n");
-    halt_forever();
+    kernel_panic("Kernel stack overflow");
 }
 
+// Called from isr_common in hal/cpu/irq.asm with CR2 read at entry; returns only when the exception was resolved.
 void exception_dispatch(trap_frame_t *frame, uint64_t fault_address) {
+    if (frame->vector == EXCEPTION_NMI && smp_stop_requested()) smp_stopped_cpu_halt();
     report_stack_overflow(frame, fault_address);
     int fatal = frame->vector == EXCEPTION_NMI || frame->vector == EXCEPTION_DOUBLE_FAULT ||
                 frame->vector == EXCEPTION_MACHINE_CHECK;
@@ -110,7 +107,7 @@ void exception_dispatch(trap_frame_t *frame, uint64_t fault_address) {
     serial_puts("  cs=0x");   serial_hex64(frame->cs);
     if (frame->vector == EXCEPTION_PAGE_FAULT) { serial_puts("  cr2=0x"); serial_hex64(fault_address); }
     serial_puts("\n");
-    halt_forever();
+    kernel_panic("Fatal exception");
 }
 
 // ── Gate setup ────────────────────────────────────────────────────────────────

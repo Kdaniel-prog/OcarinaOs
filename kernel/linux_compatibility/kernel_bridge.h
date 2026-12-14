@@ -33,6 +33,7 @@ void         *linux_compatibility_map_mmio(unsigned long physical_address, unsig
 void          linux_compatibility_unmap_mmio(volatile void *address);
 
 void          linux_compatibility_serial_write(const char *text);
+void          linux_compatibility_panic(const char *reason) __attribute__((noreturn));
 void          linux_compatibility_delay_microseconds(unsigned long microseconds);
 unsigned long linux_compatibility_monotonic_nanoseconds(void);
 void          linux_compatibility_random_bytes(void *buffer, unsigned long length);

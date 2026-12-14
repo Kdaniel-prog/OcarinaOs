@@ -5,7 +5,7 @@
 #include "cpu/poll.h"
 #include "mm/dma.h"
 #include "mm/vmm.h"
-#include "platform/limine_requests.h"
+#include "core/command_line.h"
 #include "platform/serial.h"
 #include "sched/sched.h"
 #include <stddef.h>
@@ -419,7 +419,7 @@ static void nvme_initialize_controller(const pci_device_t *device) {
         return;
     }
     nvme_log_model(controller);
-    controller->drop_next_io_command = controller->index == 0 && kernel_command_line_equals(KERNEL_COMMAND_LINE_FAULTS_SELF_TEST);
+    controller->drop_next_io_command = controller->index == 0 && command_line_has("ocarina.self_test", "faults");
     const uint8_t *identify = (const uint8_t *)controller->identify_page.virtual_address;
     uint32_t transfer_size_shift = identify[NVME_CONTROLLER_TRANSFER_SIZE_OFFSET];
     uint32_t namespace_count = *(const uint32_t *)(identify + NVME_CONTROLLER_NAMESPACES_OFFSET);

@@ -1,5 +1,6 @@
 /* kernel/mm/heap.c — kernel heap: slab caches for small objects, PMM blocks for large ones, tagged per subsystem (see docs/memory.md). */
 #include "heap.h"
+#include "core/panic.h"
 #include "pmm.h"
 #include "vmm.h"
 #include "platform/serial.h"
@@ -38,7 +39,7 @@ static void heap_report_corruption(const char *problem, const void *pointer) {
     serial_puts(" at 0x");
     serial_put_hex((uint64_t)(uintptr_t)pointer, 16);
     serial_puts("\n");
-    if (HEAP_DEBUG) for (;;) __asm__ volatile ("cli; hlt");
+    if (HEAP_DEBUG) kernel_panic("kernel heap corrupted");
 }
 
 static void fill(uint8_t *bytes, uint8_t value, uint64_t length) {

@@ -202,6 +202,7 @@ void linux_register_poll_syscalls(syscall_fn_t *table);
 void linux_register_socket_syscalls(syscall_fn_t *table);
 void linux_register_event_syscalls(syscall_fn_t *table);
 void linux_register_system_syscalls(syscall_fn_t *table);
+void linux_register_reboot_syscalls(syscall_fn_t *table);
 void linux_register_scheduler_syscalls(syscall_fn_t *table);
 
 /* User memory goes through copy_from_user/copy_to_user (kernel/mm/user_memory.h, see docs/security.md). */

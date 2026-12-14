@@ -13,6 +13,8 @@ STACK_SELF_TEST_TIMEOUT_SECONDS=60   # the guest halts after its self-test, so Q
 QMP_TIMEOUT_SECONDS=60   # a QMP session (link bounce) takes seconds; a stuck socket must not hang the run
 FIRMWARE=/usr/share/ovmf/OVMF.fd
 PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED; x86-64-v2 for the crc32 instruction
+UEFI_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd              # with a writable variables copy: EFI variables survive the reboot (step 18)
+UEFI_VARIABLES_TEMPLATE=/usr/share/OVMF/OVMF_VARS_4M.fd
 DISK_SETUP_TIMEOUT_SECONDS=900   # package downloads and disk builds; a hung one must not block the run
 acquire_test_slot
 work_directory=$(mktemp -d)
@@ -263,6 +265,15 @@ fault_checks=(
     "[alsa-test] card 1: mixer and playback|ALSA raw-ioctl test reaches card 1"
     "[alsa-test] all checks passed|ALSA raw-ioctl test on both HDA cards"
 )
+crash_checks=(
+    "Kernel panic - not syncing: sysrq triggered crash|sysrq c panics the kernel; panic=-1 reboots it in the same QEMU"
+    "OCARINA-PSTORE-ERASE-OK|pstore: unlinking the records erases their stored copies"
+    "OCARINA-KEXEC-ERRNO-OK|kexec_load and reboot: Linux errno values for bad segments, flags and magic"
+    "kexec_core: Starting new kernel|reboot(LINUX_REBOOT_CMD_KEXEC) stops the other CPU and enters the loaded image"
+    "OCARINA-KEXEC-OK|kexec: the new image runs without firmware (it writes to the serial port)"
+)
+crash_bios_checks=("OCARINA-PSTORE-READ-OK dmesg-ramoops-|BIOS: the panic log survives the warm reboot in ramoops, read from /sys/fs/pstore" "${crash_checks[@]}")
+crash_uefi_checks=("OCARINA-PSTORE-READ-OK dmesg-efi_pstore-|UEFI: the panic log survives the reboot in EFI variables, read from /sys/fs/pstore" "${crash_checks[@]}")
 VENUS_DEVICE="virtio-vga-gl,blob=true,hostmem=1G,venus=true"
 
 write_expected_lines() {  # write_expected_lines <file> <checks...>
@@ -358,6 +369,8 @@ run_bounded "$work_directory/scheduler_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash 
 scheduler_disk_process=$!
 run_bounded "$work_directory/filesystem_disks" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_filesystem_disks.sh "$work_directory" >"$work_directory/filesystem_disks.log" 2>&1 &
 filesystem_disks_process=$!
+run_bounded "$work_directory/crash_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_crash_disk.sh "$work_directory" >"$work_directory/crash_disk.log" 2>&1 &
+crash_disk_process=$!
 # The step-13 Mesa disk builds in parallel too, and so does the probe for a host QEMU that can run Venus.
 run_bounded "$work_directory/mesa_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_mesa_disk.sh "$work_directory" >"$work_directory/mesa_disk.log" 2>&1 &
 mesa_disk_process=$!
@@ -411,6 +424,10 @@ stack_self_test_available=0
 if make iso-stack-self-test >"$work_directory/stack_build.log" 2>&1; then stack_self_test_available=1; fi
 faults_self_test_available=0
 if make iso-faults-self-test >"$work_directory/faults_build.log" 2>&1; then faults_self_test_available=1; fi
+crash_test_available=0
+if make iso-crash-test >"$work_directory/crash_build.log" 2>&1; then crash_test_available=1; fi
+uefi_variables_available=0
+if [ -f "$UEFI_CODE" ] && [ -f "$UEFI_VARIABLES_TEMPLATE" ]; then uefi_variables_available=1; fi
 virgl_available=0
 if [ -f "$FIRMWARE" ] && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-vga-gl"'; then virgl_available=1; fi
 
@@ -492,6 +509,24 @@ fi
 qmp_when_ready "$work_directory/bios.log" "$work_directory/bios-qmp.socket" "[DHCP] eth0 (e1000): IP=" \
     '{"execute": "set_link", "arguments": {"name": "network0", "up": false}}' 2 \
     '{"execute": "set_link", "arguments": {"name": "network0", "up": true}}' &
+# Step 18: each boot panics once through sysrq, reboots, reads and removes the pstore record, then boots a payload with kexec.
+crash_disk_ready=0
+if wait "$crash_disk_process"; then crash_disk_ready=1; fi
+if [ "$crash_disk_ready" -eq 1 ] && [ "$crash_test_available" -eq 1 ]; then
+    write_expected_lines "$work_directory/crash_bios.expected" "${crash_bios_checks[@]}"
+    EXPECT_PANIC=1 boot_until "$work_directory/crash_bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/crash_bios.expected" -- \
+        -machine pc -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina-crash-test.iso -m 512M -nic none \
+        -drive file="$work_directory/crash.img",if=ide,index=0,format=raw &
+fi
+if [ "$crash_disk_ready" -eq 1 ] && [ "$crash_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ]; then
+    cp --sparse=always "$work_directory/crash.img" "$work_directory/crash-uefi.img"
+    cp "$UEFI_VARIABLES_TEMPLATE" "$work_directory/uefi-variables.fd"
+    write_expected_lines "$work_directory/crash_uefi.expected" "${crash_uefi_checks[@]}"
+    EXPECT_PANIC=1 boot_until "$work_directory/crash_uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/crash_uefi.expected" -- \
+        -machine q35 -smp 2 -m 512M -nic none -cdrom ocarina-crash-test.iso \
+        -drive if=pflash,format=raw,readonly=on,file="$UEFI_CODE" -drive if=pflash,format=raw,file="$work_directory/uefi-variables.fd" \
+        -drive file="$work_directory/crash-uefi.img",if=none,id=crash0,format=raw -device ide-hd,drive=crash0,bus=ide.0 &
+fi
 if [ "$stack_self_test_available" -eq 1 ]; then
     run_bounded "$work_directory/stack" "$STACK_SELF_TEST_TIMEOUT_SECONDS" qemu-system-x86_64 -machine pc -cpu "$PROTECTED_CPU" -m 512M -nic none \
         -cdrom ocarina-stack-self-test.iso -display none -no-reboot -serial file:"$work_directory/stack.log" >/dev/null 2>&1 &
@@ -739,6 +774,24 @@ if [ "$faults_self_test_available" -eq 1 ]; then
 else
     report FAIL "fault self-test ISO build"
     tail -5 "$work_directory/faults_build.log"
+fi
+
+echo "== 18. Crash capture and kexec (sysrq panic, /sys/fs/pstore after the reboot, kexec_load + reboot(KEXEC))"
+if [ "$crash_disk_ready" -ne 1 ]; then
+    report FAIL "crash test disk (see tools/test/make_crash_disk.sh)"
+    tail -5 "$work_directory/crash_disk.log"
+elif [ "$crash_test_available" -ne 1 ]; then
+    report FAIL "crash test ISO build (make iso-crash-test)"
+    tail -5 "$work_directory/crash_build.log"
+else
+    report_checks "$work_directory/crash_bios.log" "${crash_bios_checks[@]}"
+    grep -a 'OCARINA-CRASH-TEST-FAIL' "$work_directory/crash_bios.log" | sed 's/^/        /'
+    if [ "$uefi_variables_available" -eq 1 ]; then
+        report_checks "$work_directory/crash_uefi.log" "${crash_uefi_checks[@]}"
+        grep -a 'OCARINA-CRASH-TEST-FAIL' "$work_directory/crash_uefi.log" | sed 's/^/        /'
+    else
+        echo "  SKIP UEFI crash capture: no $UEFI_CODE or $UEFI_VARIABLES_TEMPLATE"
+    fi
 fi
 
 echo
