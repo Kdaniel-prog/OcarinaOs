@@ -715,7 +715,7 @@ if wait "$wine_disk_process"; then wine_disk_ready=1; fi
 echo "OCARINA-WINE-HELLO-OK" >"$work_directory/wine.expected"
 if [ "$wine_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/wine.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wine.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 1G -nic none \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina-test.iso -m 1G -nic none \
         -drive file="$work_directory/wine.img",if=ide,index=0,format=raw &
 fi
 ubsan_boots_started=0
