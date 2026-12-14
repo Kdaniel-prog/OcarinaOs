@@ -2,8 +2,10 @@
 #pragma once
 #include <stdint.h>
 #include "mm/dma.h"
+#include "mm/user_memory.h"
+#include "lib/sleep_lock.h"
 
-#define SOUND_CARD_MAXIMUM          2
+#define SOUND_CARD_MAXIMUM          4
 #define SOUND_CONTROL_MAXIMUM       8
 #define SOUND_DIRECTION_PLAYBACK    0
 #define SOUND_DIRECTION_CAPTURE     1
@@ -66,6 +68,7 @@ struct sound_card {
     int         control_count;
     sound_control_t controls[SOUND_CONTROL_MAXIMUM];
     void       *streams[SOUND_DIRECTION_COUNT];   /* PCM runtime, owned by sound_pcm.c */
+    sleep_lock_t lock;          /* held by every ioctl, poll, open, close and service pass on this card; dropped while a PCM call waits */
 };
 
 /* Creates /dev/snd/controlC<n>, pcmC<n>D0p/c (and /dev/snd/timer once); the card must stay allocated. Returns 0 or -1. */
@@ -84,8 +87,6 @@ void sound_bytes_copy(void *destination, const void *source, uint64_t length);
 void sound_bytes_zero(void *destination, uint64_t length);
 void sound_text_copy(uint8_t *destination, const char *source, uint64_t capacity);
 /* Return 0 or -EFAULT. */
-int  sound_copy_from_user(void *destination, uint64_t source, uint64_t length);
-int  sound_copy_to_user(uint64_t destination, const void *source, uint64_t length);
 int  sound_card_count(void);
 sound_card_t *sound_card_at(int index);
 int  sound_pcm_create(sound_card_t *card, int direction, void *directory);

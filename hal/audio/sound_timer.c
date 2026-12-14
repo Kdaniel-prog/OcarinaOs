@@ -5,6 +5,7 @@
 #include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/core/kernel_services.h"
+#include "../../kernel/linux/wait.h"
 #include "../../kernel/linux/linux_uapi.h"
 #include <stddef.h>
 
@@ -44,6 +45,7 @@ typedef struct {
 } sound_timer_t;
 
 static sound_timer_t timer;
+static linux_wait_queue_t timer_queue;   /* readers poll it; timer callbacks defer the wake-up */
 static wait_queue_t timer_wait_queue = WAIT_QUEUE_INITIALIZER;
 static volatile int timer_changed;
 static int timer_thread_started;
@@ -77,14 +79,14 @@ static void timer_fire(uint32_t ticks) {
         if (timer.filter & (1u << SNDRV_TIMER_EVENT_TICK)) queue_append(SNDRV_TIMER_EVENT_TICK, ticks);
     }
 wake:
-    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
+    linux_wait_queue_wake_deferred(&timer_queue, POLLIN);
 }
 
 /* TREAD clients that asked for them get START/STOP/CONTINUE/PAUSE records too. */
 static void timer_control_event(int32_t event) {
     if (!timer.timestamp_read || !(timer.filter & (1u << event))) return;
     queue_append(event, (uint32_t)timer.resolution);
-    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
+    linux_wait_queue_wake_deferred(&timer_queue, POLLIN);
 }
 
 static int timer_condition(void *context) {
@@ -155,7 +157,7 @@ static int timer_list_find(const struct snd_timer_id *wanted) {
 
 static int64_t timer_next_device(uint64_t argument) {
     struct snd_timer_id id;
-    if (sound_copy_from_user(&id, argument, sizeof(id))) return -EFAULT;
+    if (copy_from_user(&id, argument, sizeof(id))) return -EFAULT;
     int position = timer_list_length();
     if (id.dev_class < 0) position = 0;
     else if (timer_list_find(&id) >= 0) position = timer_list_find(&id) + 1;
@@ -163,12 +165,12 @@ static int64_t timer_next_device(uint64_t argument) {
     int direction;
     if (position >= timer_list_length()) id.dev_class = SNDRV_TIMER_CLASS_NONE;
     else timer_list_entry(position, &id, &card, &direction);
-    return sound_copy_to_user(argument, &id, sizeof(id));
+    return copy_to_user(argument, &id, sizeof(id));
 }
 
 static int64_t timer_select(uint64_t argument) {
     struct snd_timer_select select;
-    if (sound_copy_from_user(&select, argument, sizeof(select))) return -EFAULT;
+    if (copy_from_user(&select, argument, sizeof(select))) return -EFAULT;
     int position = timer_list_find(&select.id);
     if (position < 0) return -ENODEV;
     struct snd_timer_id id;
@@ -188,13 +190,13 @@ static int64_t timer_info(uint64_t argument) {
     sound_text_copy(info.id, timer.card ? "PCM" : "system", sizeof(info.id));
     sound_text_copy(info.name, timer.card ? "PCM period timer" : "system timer", sizeof(info.name));
     info.resolution = timer.resolution;
-    return sound_copy_to_user(argument, &info, sizeof(info));
+    return copy_to_user(argument, &info, sizeof(info));
 }
 
 static int64_t timer_params(uint64_t argument) {
     if (timer.source == TIMER_SOURCE_NONE) return -EBADFD;
     struct snd_timer_params params;
-    if (sound_copy_from_user(&params, argument, sizeof(params))) return -EFAULT;
+    if (copy_from_user(&params, argument, sizeof(params))) return -EFAULT;
     if (params.ticks < 1) return -EINVAL;
     if (params.queue_size && (params.queue_size < TIMER_QUEUE_MINIMUM || params.queue_size > TIMER_QUEUE_MAXIMUM)) return -EINVAL;
     timer.flags = params.flags;
@@ -214,7 +216,7 @@ static int64_t timer_status(uint64_t argument) {
     status.resolution = (uint32_t)timer.resolution;
     status.lost = timer.lost;
     status.queue = timer.queue_used;
-    return sound_copy_to_user(argument, &status, sizeof(status));
+    return copy_to_user(argument, &status, sizeof(status));
 }
 
 static int64_t timer_start(int event) {
@@ -247,11 +249,11 @@ static int64_t timer_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) 
     switch ((uint32_t)request) {
     case SNDRV_TIMER_IOCTL_PVERSION:
         value = SNDRV_TIMER_VERSION;
-        return sound_copy_to_user(argument, &value, sizeof(value));
+        return copy_to_user(argument, &value, sizeof(value));
     case SNDRV_TIMER_IOCTL_NEXT_DEVICE: return timer_next_device(argument);
     case SNDRV_TIMER_IOCTL_TREAD_OLD:
     case SNDRV_TIMER_IOCTL_TREAD64:
-        if (sound_copy_from_user(&value, argument, sizeof(value))) return -EFAULT;
+        if (copy_from_user(&value, argument, sizeof(value))) return -EFAULT;
         if (timer.running) return -EBUSY;
         timer.timestamp_read = value != 0;
         timer.queue_used = 0;
@@ -292,14 +294,15 @@ static int64_t timer_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_
     return (int64_t)copied;
 }
 
-static int timer_poll(vnode_t *vnode, int events) {
+static int timer_poll(vnode_t *vnode, int events, poll_table_t *table) {
     (void)vnode; (void)events;
+    poll_wait(table, &timer_queue);
     return timer.queue_used ? POLLIN | POLLRDNORM : 0;
 }
 
 /* One client at a time: device files have no per-open state yet (see docs/drivers/audio.md). */
-static int timer_open(vnode_t *vnode, int flags) {
-    (void)vnode; (void)flags;
+static int timer_open(vnode_t *vnode, struct open_file *file) {
+    (void)vnode; (void)file;
     if (timer.open) return -EBUSY;
     sound_bytes_zero(&timer, sizeof(timer));
     timer.open = 1;
@@ -307,8 +310,8 @@ static int timer_open(vnode_t *vnode, int flags) {
     return 0;
 }
 
-static void timer_close(vnode_t *vnode) {
-    (void)vnode;
+static void timer_close(vnode_t *vnode, struct open_file *file) {
+    (void)vnode; (void)file;
     timer.running = 0;
     timer.open = 0;
     if (timer_thread_started) timer_thread_notify();

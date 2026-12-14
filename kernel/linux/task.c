@@ -2,13 +2,11 @@
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/mm/heap.h"
-#include "../../kernel/mm/pmm.h"
 #include <stddef.h>
 
 #define DEFAULT_UMASK 022
 
-static linux_process_t *process_table;
-static linux_process_t *dead_processes;   /* finished processes nobody will wait for, freed lazily */
+static linux_process_t *process_table;   /* doubly linked: O(1) unlink when a process is reaped */
 
 /* ── Small helpers shared by the Linux personality ───────────────────── */
 
@@ -33,14 +31,6 @@ void string_copy(char *destination, const char *source, uint64_t capacity) {
     uint64_t index = 0;
     while (source[index] && index + 1 < capacity) { destination[index] = source[index]; index++; }
     destination[index] = '\0';
-}
-
-int user_range_valid(uint64_t address, uint64_t length) {
-    return address != 0 && address + length >= address && address + length <= USER_SPACE_END;
-}
-
-int user_string_valid(uint64_t address) {
-    return address != 0 && address < USER_SPACE_END;
 }
 
 linux_thread_t *linux_current_thread(void) {
@@ -74,24 +64,28 @@ linux_thread_t *linux_thread_find(int32_t tid) {
     return thread->linux_thread->process->zombie ? NULL : thread->linux_thread;
 }
 
-int linux_resolve_path(int dirfd, const char *path, char *out) {
-    if (!user_string_valid((uint64_t)path)) return -EFAULT;
-    if (!path[0]) return -ENOENT;
-    if (string_length(path) >= VFS_PATH_MAX) return -ENAMETOOLONG;
+int linux_copy_path_from_user(char *destination, uint64_t user_path) {
+    int64_t length = copy_string_from_user(destination, user_path, VFS_PATH_MAX);
+    if (length < 0) return (int)length;
+    if (length == VFS_PATH_MAX) return -ENAMETOOLONG;
+    return length ? 0 : -ENOENT;
+}
+
+int linux_resolve_path(int dirfd, uint64_t user_path, char *out) {
+    char path[VFS_PATH_MAX];
+    int copied = linux_copy_path_from_user(path, user_path);
+    if (copied < 0) return copied;
     linux_process_t *process = linux_current_process();
-    const char *base = "/";
-    if (path[0] != '/') {
-        if (dirfd == AT_FDCWD) {
-            base = process->current_directory;
-        } else {
-            open_file_t *directory = fd_get(process->files, dirfd);
-            if (!directory) return -EBADF;
-            if (!directory->path) return -ENOTDIR;
-            if (directory->type != VFS_TYPE_DIR) return -ENOTDIR;
-            base = directory->path;
-        }
-    }
-    return vfs_path_join(base, path, out);
+    if (path[0] == '/' || dirfd == AT_FDCWD) return vfs_path_append(process->current_directory, path, out);
+    open_file_t *directory = fd_get(process->files, dirfd);
+    if (!directory) return -EBADF;
+    if (!directory->dentry || directory->type != VFS_TYPE_DIR) return -ENOTDIR;
+    char *base = kmalloc(VFS_PATH_MAX);
+    if (!base) return -ENOMEM;
+    int result = open_file_path(directory, base, VFS_PATH_MAX);
+    if (result == 0) result = vfs_path_append(base, path, out);
+    kfree(base);
+    return result;
 }
 
 /* ── Creation ────────────────────────────────────────────────────────── */
@@ -100,9 +94,10 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
     process_t *process = process_create(PERSONALITY_LINUX);
     if (!process) return NULL;
     linux_process_t *linux = kmalloc(sizeof(linux_process_t));
-    if (!linux) { pmm_free(process->pagemap); process_destroy(process); return NULL; }
+    if (!linux) { process_release(process); return NULL; }
     memory_set(linux, 0, sizeof(linux_process_t));
     linux->process = process;
+    linux->reference_count = 1;
     process->pdata.linux = linux;
     linux->parent = parent;
     if (parent) {
@@ -111,6 +106,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         linux->process_group  = parent->process_group;
         linux->session        = parent->session;
         linux->umask          = parent->umask;
+        linux->execution_domain = parent->execution_domain;
         linux->uid            = parent->uid;
         linux->gid            = parent->gid;
         memory_copy(linux->command_name, parent->command_name, sizeof(linux->command_name));
@@ -123,6 +119,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         string_copy(linux->current_directory, "/", VFS_PATH_MAX);
     }
     linux->next_in_table = process_table;
+    if (process_table) process_table->previous_in_table = linux;
     process_table = linux;
     return linux;
 }
@@ -151,6 +148,7 @@ linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t
     *saved = *frame;
     sched_prepare_thread_context(thread, (uint8_t *)saved, linux_thread_start);
     process->live_threads++;
+    process->reference_count++;
     return linux;
 }
 
@@ -164,62 +162,45 @@ static void unlink_child(linux_process_t *process) {
     process->parent = NULL;
 }
 
-void linux_process_free(linux_process_t *process) {
-    unlink_child(process);
-    linux_process_t **link = &process_table;
-    while (*link && *link != process) link = &(*link)->next_in_table;
-    if (*link) *link = process->next_in_table;
-    process_t *base = process->process;
-    while (base->threads) {
-        thread_t *thread = base->threads;
-        kfree(thread->linux_thread);
-        thread_destroy(thread);
-    }
+static void table_unlink(linux_process_t *process) {
+    if (process->previous_in_table) process->previous_in_table->next_in_table = process->next_in_table;
+    else if (process_table == process) process_table = process->next_in_table;
+    if (process->next_in_table) process->next_in_table->previous_in_table = process->previous_in_table;
+    process->next_in_table = process->previous_in_table = NULL;
+}
+
+static void release_address_space(linux_process_t *process) {
+    if (!process->address_space) return;
+    address_space_release(process->address_space);
+    process->address_space = NULL;
+    process->process->pagemap = kernel_pagemap;
+}
+
+static void process_put(linux_process_t *process) {
+    if (--process->reference_count > 0) return;
+    signal_pending_clear(&process->shared_pending, process);
     if (process->files) fd_table_release(process->files);
-    if (process->address_space) address_space_release(process->address_space);
+    release_address_space(process);
     if (process->signal_handlers) signal_handlers_release(process->signal_handlers);
-    process_destroy(base);
+    process_release(process->process);
     kfree(process);
 }
 
-static int process_fully_stopped(const linux_process_t *process) {
-    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
-        if (!sched_thread_finished(thread)) return 0;
-    return 1;
-}
-
-/* A dead thread that is not running has been switched away from for good (threads run on one CPU). */
-static void free_exited_threads(void) {
-    thread_t *self = sched_current();
-    for (linux_process_t *process = process_table; process; process = process->next_in_table) {
-        thread_t *thread = process->process->threads;
-        while (thread) {
-            thread_t *following = thread->process_next;
-            if (thread->state == THREAD_DEAD && thread != self) {
-                kfree(thread->linux_thread);
-                thread_destroy(thread);
-            }
-            thread = following;
-        }
-    }
-}
-
-void linux_reap_exited_tasks(void) {
-    free_exited_threads();
-    linux_process_t **link = &dead_processes;
-    while (*link) {
-        linux_process_t *process = *link;
-        if (!process_fully_stopped(process)) { link = &process->next_sibling; continue; }
-        *link = process->next_sibling;
-        process->next_sibling = NULL;
-        linux_process_free(process);
-    }
-}
-
-static void mark_dead(linux_process_t *process) {
+void linux_process_release(linux_process_t *process) {
     unlink_child(process);
-    process->next_sibling = dead_processes;
-    dead_processes = process;
+    table_unlink(process);
+    process_put(process);
+}
+
+/* No CPU runs the thread or has its page map loaded any more; the last thread takes the address space with it. */
+void linux_thread_release(thread_t *thread) {
+    linux_process_t *process = thread->linux_thread->process;
+    signal_pending_clear(&thread->linux_thread->pending, process);
+    kfree(thread->linux_thread);
+    thread_destroy(thread);
+    if (!process->process->threads) release_address_space(process);
+    linux_wait_queue_wake_all(&process->thread_released);
+    process_put(process);
 }
 
 void linux_release_vfork_parent(linux_process_t *process) {
@@ -230,11 +211,11 @@ void linux_release_vfork_parent(linux_process_t *process) {
 
 static void notify_parent(linux_process_t *process) {
     linux_process_t *parent = process->parent;
-    if (!parent) { mark_dead(process); return; }
+    if (!parent) { linux_process_release(process); return; }
     struct kernel_sigaction *action = &parent->signal_handlers->actions[SIGCHLD - 1];
     if (process->exit_signal == SIGCHLD &&
         (action->sa_handler == SIG_IGN || (action->sa_flags & SA_NOCLDWAIT))) {
-        mark_dead(process);
+        linux_process_release(process);
         linux_wait_queue_wake_all(&parent->child_events);
         return;
     }
@@ -251,19 +232,14 @@ static void notify_parent(linux_process_t *process) {
     linux_wait_queue_wake_all(&parent->child_events);
 }
 
+/* The address space stays until the reaper frees the last thread: a CPU may still run on it until then. */
 static void process_finish(linux_process_t *process, int32_t wait_status) {
     if (process->files) { fd_table_release(process->files); process->files = NULL; }
-    if (process->address_space) {
-        vmm_switch_pagemap(kernel_pagemap);
-        process->process->pagemap = kernel_pagemap;
-        address_space_release(process->address_space);
-        process->address_space = NULL;
-    }
     for (linux_process_t *child = process->first_child; child; ) {
         linux_process_t *following = child->next_sibling;
         child->parent = NULL;
         child->next_sibling = NULL;
-        if (child->zombie) mark_dead(child);
+        if (child->zombie) linux_process_release(child);
         child = following;
     }
     process->first_child = NULL;
@@ -271,18 +247,23 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
     process->zombie      = 1;
     linux_release_vfork_parent(process);
     notify_parent(process);
-    linux_io_notify();
+}
+
+/* Linux mm_release at exit and exec: robust locks get OWNER_DIED, clear_child_tid is zeroed if anyone shares the memory. */
+void linux_thread_release_user_memory(linux_thread_t *thread) {
+    linux_process_t *process = thread->process;
+    uint64_t clear_child_tid = thread->clear_child_tid;
+    thread->clear_child_tid = 0;
+    if (!process->address_space) return;
+    futex_release_robust_list(thread, (int32_t)thread->thread->tid);
+    if (!clear_child_tid || (process->live_threads <= 1 && process->address_space->reference_count <= 1)) return;
+    if (put_user((int32_t)0, clear_child_tid) == 0) futex_wake_address(clear_child_tid, 1);
 }
 
 void linux_thread_exit(int32_t wait_status) {
-    linux_reap_exited_tasks();
     linux_thread_t *self = linux_current_thread();
     linux_process_t *process = self->process;
-    if (self->clear_child_tid && process->address_space &&
-        user_range_valid(self->clear_child_tid, sizeof(int32_t))) {
-        *(volatile int32_t *)self->clear_child_tid = 0;
-        futex_wake_address(self->clear_child_tid, 1);
-    }
+    linux_thread_release_user_memory(self);
     if (--process->live_threads == 0)
         process_finish(process, process->group_exiting ? process->group_exit_status : wait_status);
     thread_exit();
@@ -306,14 +287,13 @@ void linux_group_exit(int32_t wait_status) {
 }
 
 int linux_spawn(const char *path, const char *const *argv, const char *const *envp) {
-    linux_reap_exited_tasks();
     linux_process_t *process = linux_process_create(NULL);
     if (!process) return -ENOMEM;
     process->files           = fd_table_create();
     process->signal_handlers = signal_handlers_copy(NULL);
     process->address_space   = address_space_create(process->process->pagemap);
     if (!process->files || !process->signal_handlers || !process->address_space) {
-        linux_process_free(process);
+        linux_process_release(process);
         return -ENOMEM;
     }
     trap_frame_t frame;
@@ -325,11 +305,11 @@ int linux_spawn(const char *path, const char *const *argv, const char *const *en
         serial_puts(": error ");
         serial_put_decimal((uint64_t)-result);
         serial_puts("\n");
-        linux_process_free(process);
+        linux_process_release(process);
         return (int)result;
     }
     linux_thread_t *thread = linux_thread_create(process, &frame);
-    if (!thread) { linux_process_free(process); return -ENOMEM; }
+    if (!thread) { linux_process_release(process); return -ENOMEM; }
     sched_add_thread(thread->thread);
     return linux_pid(process);
 }

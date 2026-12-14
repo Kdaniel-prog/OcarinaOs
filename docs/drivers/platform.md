@@ -8,12 +8,14 @@ Scheduling on all CPUs, the kernel lock, tickless timers and the lock order are 
 ## Boot order (`kmain`)
 1. `idt_initialize()`: exception gates 0-31 and one stub per device vector 32-255. `cpu_initialize_current(0)`: GDT,
    TSS, IDT, GS base, EFER, CR4 and the syscall MSRs of the bootstrap CPU (the APs run the same function).
-2. `acpi_initialize()`: needs the HHDM (`vmm_init`). Boot stops if there is no MADT, because interrupts can't be routed.
+2. `acpi_initialize()`: needs `vmm_init`; the RSDP and every table are mapped with `vmm_map_firmware_memory`, because
+   Limine base revision 3 leaves ACPI memory out of the HHDM. Boot stops if there is no MADT, because interrupts can't be routed.
 3. `local_apic_initialize_bootstrap()`, `io_apic_initialize()`: the 8259 PIC is remapped to 0x20-0x2F and fully masked.
 4. `system_timer_initialize()`: the PIT calibrates the TSC, HPET and LAPIC timer, then is masked; the LAPIC timer
    runs one-shot (no periodic tick). `tlb_initialize()`, `sched_init()`.
 5. `smp_initialize(sched_idle)`: starts the application processors (APs), which enter the scheduler.
-6. `pci_initialize()` picks ECAM or port I/O. Drivers then register their interrupts.
+6. `pci_initialize()` picks ECAM or port I/O. `acpi_interpreter_initialize()` loads the AML namespace (below), so the
+   `_PRT` tables are ready before any driver asks for an INTx line. Drivers then register their interrupts.
 7. `kmain` ends in `sched_idle()`.
 
 ## ACPI (`hal/platform/acpi.c`)
@@ -26,11 +28,38 @@ the RSDT, and it checks every checksum. `acpi_platform()` returns what it found:
 - **MCFG**: ECAM regions. **HPET**: base address; `hal/platform/hpet.c` runs its main counter, the clock source when
   the TSC is not invariant.
 
-There is no AML interpreter. The S5 sleep type comes from a byte scan of the DSDT for the `\_S5` package, which is
-the usual approach without AML. Two things need AML later: the PCI `_PRT` (legacy INTx routing in APIC mode) and
-ACPI events (SCI, power button). Drivers prefer MSI-X or MSI. The INTx fallback uses the firmware's interrupt-line
-register and the MADT overrides instead of `_PRT`, which is correct on QEMU and on most PCs that still have the
-ISA-compatible routing (see below).
+The S5 sleep type still comes from a byte scan of the DSDT for the `\_S5` package (PWR-2 moves it to the interpreter).
+
+### AML interpreter (uACPI, `hal/platform/acpi_interpreter.c`)
+[uACPI](https://github.com/uACPI/uACPI) 7.0.0 (MIT) is vendored unchanged in `third_party/uacpi/` and built with the
+kernel flags (`UACPI_SOURCES` in the Makefile; `make analyze` skips it). `acpi_interpreter.c` implements its host
+functions on kernel primitives:
+- Memory: `uacpi_kernel_map` calls `vmm_map_firmware_region`, which maps the missing HHDM pages writable and NX
+  (uncached outside RAM, so operation regions on device registers work). Unmap does nothing: the pages stay at their
+  HHDM address, so no address space leaks. Allocation is `kmalloc`/`kfree`.
+- PCI configuration space through `pci_configuration_read/write8/16/32` (segment 0), I/O ports with `in`/`out`.
+- Mutexes and events: a semaphore is a unit counter plus a `wait_queue_t`; taking a unit is the wait condition, so it
+  runs under the queue lock and can't miss a signal. Spinlocks are `spinlock_t` with interrupts saved.
+- The SCI handler goes on a vector from `idt_allocate_vector`, level-triggered and active-low unless the MADT overrides
+  it. GPE and Notify work is queued (a spinlock FIFO) and runs in the kernel services thread (`KERNEL_SERVICE_ACPI`).
+- Sleep and stall use the scheduler's timed sleep and the system timer delay.
+
+Boot order: `uacpi_initialize`, `uacpi_namespace_load`, `uacpi_set_interrupt_model(IOAPIC)` (runs `\_PIC(1)`), then
+`uacpi_namespace_initialize`. QEMU loads 260 objects on q35 and 349 on `pc`. No GPE is enabled and nothing polls, so
+the interpreter costs no CPU while idle. If it fails, the kernel logs
+`[ACPI] AML interpreter unavailable (...), PCI INTx uses the firmware interrupt lines` and keeps going.
+
+### INTx routing from `_PRT` (`hal/platform/acpi_pci_routing.c`)
+`acpi_pci_interrupt_line(device, &line)` follows Linux `acpi_pci_irq_lookup`. It finds the namespace node of the
+device's bus (host bridges by `PNP0A03`/`PNP0A08` and `_BBN`, bridges by `_ADR = device << 16 | function`) and looks up
+the slot and pin in that bus's `_PRT`. Without an entry it moves up to the parent bridge and swizzles the pin
+(`(pin + device) % 4`). An entry with no source names a GSI (level, active-low). An entry with a link device takes the
+GSI, trigger and polarity from the link's `_CRS` (IRQ or Extended IRQ descriptor). Cost: one `_PRT` evaluation per
+bridge level, done once per INTx device at attach time, never on an interrupt. QEMU q35 routes `GSIA`-`GSIH` to GSI
+16-23 (level, active-high); `pc` routes `LNKA`-`LNKD` to IRQ 5, 10 and 11.
+
+Not done yet: `_SRS` for link devices that the firmware left disabled (such a device falls back to the firmware
+interrupt-line register), and ACPI events (power button, lid, battery, embedded controller), which are PWR-1.
 
 ## Interrupt vectors
 | Vector | Use |
@@ -38,7 +67,7 @@ ISA-compatible routing (see below).
 | 0-31 | CPU exceptions: personality hooks first (page faults, signals), then a fatal user fault ends the thread and a kernel fault panics ([logging.md](../logging.md)) |
 | 2 | NMI: own entry `nmi_entry`, panic stop of the other CPUs ([logging.md](../logging.md#nmi)) |
 | 32-47 | ISA IRQ n on vector 32 + n, through the IOAPIC (PIT 32, keyboard 33, mouse 44) |
-| 48-239 | dynamic: `idt_allocate_vector()` (MSI/MSI-X) |
+| 48-239 | dynamic: `idt_allocate_vector()` (MSI/MSI-X, PCI INTx lines, the ACPI SCI) |
 | 0xF0 | LAPIC timer, one-shot (timer events, slice end) |
 | 0xF1 | reschedule IPI (no handler: the interrupt return reschedules) |
 | 0xF2 | TLB shootdown IPI |
@@ -47,7 +76,7 @@ ISA-compatible routing (see below).
 Every device vector enters `interrupt_common` (`hal/cpu/irq.asm`). The stub does `swapgs` when it interrupted ring 3,
 saves a full `trap_frame_t` and calls `interrupt_dispatch(frame)`. That function runs the registered handler and
 then sends the LAPIC EOI. A handler has the type `void handler(void *context)`. It runs with interrupts disabled on the
-interrupted thread's kernel stack (16 KiB, the bottom 512 bytes are its FXSAVE area), so it must be short, must not block and must not allocate. To hand work to a
+interrupted thread's kernel stack (16 KiB, with a guard page below), so it must be short, must not block and must not allocate. To hand work to a
 thread, wake a wait queue. On the way back to ring 3 the stub lets the scheduler switch threads and deliver signals.
 
 ISA devices call `idt_register_handler(IDT_VECTOR_LEGACY_IRQ_BASE + irq, handler, context)`, then
@@ -95,9 +124,14 @@ masks the function while it writes the entry, then unmasks the entry. Both funct
 q35 with an e1000e (MSI and MSI-X entry 0, raised with the ICS register).
 
 `pci_attach_interrupt` prints `[PCI] 00:08.0 (8086:2668) interrupt: MSI vector 51`. `pci_attach_interrupt_without_msix`
-skips MSI-X for devices whose MSI-X mode needs per-cause routing that the driver does not program (igc). The INTx
-fallback registers up to 4 handlers per ISA line (`legacy_sharers`). The line is shared and level-triggered, so every
-handler checks and acknowledges its own device. `virtio_transport_attach_interrupt` (`hal/bus/virtio.c`) accepts
+skips MSI-X for devices whose MSI-X mode needs per-cause routing that the driver does not program (igc).
+
+The INTx fallback takes the IOAPIC line from `_PRT` first and from the firmware's interrupt-line register (with the
+MADT overrides) second, and logs which one it used:
+`[PCI] 00:04.0 (8086:293e) interrupt: INTx vector 51 GSI 20 (ACPI _PRT, level, active high)`. Each GSI in use has one
+entry in `intx_lines[16]` (an `io_apic_line_t` with trigger and polarity, one vector, up to 4 sharers). The handler is
+installed before the line is unmasked; the last sharer to leave masks the line and frees the vector. The line is shared
+and level-triggered, so every handler checks and acknowledges its own device. `virtio_transport_attach_interrupt` (`hal/bus/virtio.c`) accepts
 MSI-X (every queue on table entry 0, no config-change vector) or INTx (it reads the ISR register), but not plain MSI, which
 virtio does not define.
 
@@ -109,9 +143,10 @@ deadline, so nothing spins.
 ## Kernel services thread (`kernel/core/kernel_services.c`)
 Interrupt handlers cannot take the kernel lock, so they cannot wake Linux poll and read waiters themselves.
 `kernel_services_request(flags)` is interrupt-safe: it ORs the flags into a pending mask and wakes the thread, which
-otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` runs `linux_io_notify()` (poll, `read` and socket
-waiters; evdev, DRM events, the network stack and sound use it), `KERNEL_SERVICE_SOUND` runs `sound_service()` (PCM
-pointers, then IO_NOTIFY) and `KERNEL_SERVICE_WAYLAND` runs one pass of the in-kernel Wayland leftover. Nothing in it
+otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` wakes the wait queues that interrupt handlers and timer callbacks deferred
+(`linux_wait_queue_wake_deferred`: evdev, devfs input, the ALSA timer, timerfd), `KERNEL_SERVICE_SOUND` runs
+`sound_service()` (PCM pointers, then each stream's queue), `KERNEL_SERVICE_ACPI` runs the AML work that uACPI queued,
+and `KERNEL_SERVICE_WAYLAND` runs one pass of the in-kernel Wayland leftover. Nothing in it
 polls on a timer.
 
 ## SMP (`hal/cpu/smp.c`)
@@ -149,7 +184,8 @@ or device interrupts at all ([../scheduler.md](../scheduler.md#measured-qemu-q35
 ## Tests
 `make test` step 4 (q35, `-smp 4`) checks `[ACPI] MADT: 4 CPUs`, `[APIC] IOAPIC routing active`,
 `[TIMER] tickless: no periodic tick on idle CPUs`, `[PCI] ECAM configuration access` and `[SMP] 4 CPUs online`.
-Step 10 tests the scheduler, SMP and timers ([../testing.md](../testing.md)). Steps 2 and 3 cover the
+Step 10 tests the scheduler, SMP and timers ([../testing.md](../testing.md)). Step 17 adds a second HDA controller
+with MSI turned off on q35 and checks that its INTx line comes from `_PRT` and that it plays. Steps 2 and 3 cover the
 same code paths on `pc` (port I/O PCI, one CPU) and UEFI. These were checked by hand and are not in the suite: PS/2
 keyboard and mouse IRQs through the IOAPIC (keys and mouse moves sent from the QEMU monitor), `acpi_power_off` on `pc`
 and q35 (QEMU exits), and a wait-queue wake-up from the keyboard IRQ.

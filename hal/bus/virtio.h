@@ -67,12 +67,15 @@ int  virtio_transport_attach_interrupt(const pci_device_t *pci_device, virtio_de
 /* Sets up queue_index with at most maximum_size entries; every used buffer raises the attached interrupt. */
 int  virtio_transport_setup_queue(virtio_device_t *device, uint16_t queue_index, uint16_t maximum_size, virtqueue_t *queue);
 void virtio_transport_set_driver_ok(virtio_device_t *device);
+/* Sleeps until a reset completes; returns 0 if the device never reads back status 0 (it may still use its queues and buffers). */
+int  virtio_transport_reset(virtio_device_t *device);
 void virtio_transport_set_failed(virtio_device_t *device);
 /* Error and removal paths: marks the device failed and gives back its interrupt; queues are freed one by one (after the device stopped). */
 void virtio_transport_release(const pci_device_t *pci_device, virtio_device_t *device);
 void virtio_transport_free_queue(virtqueue_t *queue);
 /* For queues whose completions the driver collects lazily (transmit rings). */
 static inline void virtio_transport_queue_suppress_interrupts(virtqueue_t *queue) { queue->available->flags = VIRTQUEUE_AVAILABLE_NO_INTERRUPT; }
+static inline void virtio_transport_queue_allow_interrupts(virtqueue_t *queue) { queue->available->flags = 0; }
 
 void virtio_transport_queue_make_available(virtqueue_t *queue, uint16_t descriptor_index);
 void virtio_transport_queue_notify(virtqueue_t *queue);

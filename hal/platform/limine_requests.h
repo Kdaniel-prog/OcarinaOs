@@ -1,6 +1,7 @@
 #pragma once
 #include "limine.h"
 
+extern uint64_t                               limine_base_revision[3];
 extern struct limine_memmap_request           limine_memmap_request;
 extern struct limine_hhdm_request             limine_hhdm_request;
 extern struct limine_module_request           limine_module_request;

@@ -9,21 +9,20 @@
 static syscall_fn_t syscall_table[SYSCALL_MAX];
 
 void syscall_handle(trap_frame_t *frame) {
+    personality_t personality = sched_current()->process->personality;
+    if (personality == PERSONALITY_WINDOWS || personality == PERSONALITY_MACOS) {
+        if (personality == PERSONALITY_WINDOWS) nt_dispatch(frame);
+        else mach_dispatch(frame);
+        // NT and Mach have no signals: a register state IRETQ cannot return to ends the process (SEC-1).
+        if (!user_register_state_valid(frame)) process_exit_current(PROCESS_EXIT_STATUS_FAULT);
+        return;
+    }
     uint64_t number = frame->vector;
-    process_t *process = sched_current()->process;
-    if (process->personality == PERSONALITY_WINDOWS) {
-        frame->rax = (uint64_t)nt_dispatch(number, frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8, frame->r9);
-        return;
-    }
-    if (process->personality == PERSONALITY_MACOS) {
-        frame->rax = (uint64_t)mach_dispatch(number, frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8, frame->r9);
-        return;
-    }
     int64_t result = -ENOSYS;
     if (number < SYSCALL_MAX && syscall_table[number])
         result = syscall_table[number](frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8, frame->r9);
     frame->rax = (uint64_t)result;
-    linux_return_to_user(frame);
+    linux_return_from_syscall(frame);
 }
 
 /* The syscall MSRs are set per CPU by cpu_initialize_current (hal/cpu/cpu.c). */

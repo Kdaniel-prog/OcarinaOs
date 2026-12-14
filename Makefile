@@ -9,13 +9,25 @@ SCREEN_H ?= 720
 # Heap debugging (red zones, poison on free, halt on double free): make KERNEL_DEBUG_HEAP=1, see docs/memory.md
 KERNEL_DEBUG_HEAP ?= 0
 
-CFLAGS  := -std=c11 -O2 -Wall -Wextra \
+# Undefined-behaviour sanitizer (kernel/lib/ubsan.c, docs/testing.md "UBSAN"): make ubsan-iso builds ubsan/ocarina-ubsan.iso.
+UBSAN           ?= 0
+UBSAN_DIRECTORY := ubsan
+UBSAN_STAGE     := $(UBSAN_DIRECTORY)/stage
+UBSAN_ISO       := $(UBSAN_DIRECTORY)/ocarina-ubsan.iso
+UBSAN_FLAGS     := -fsanitize=undefined -fno-sanitize=vptr
+
+# Each object also writes a .d file listing the headers it includes, so editing a header rebuilds its users.
+DEPENDENCY_FLAGS := -MMD -MP
+
+CFLAGS  := -std=c11 -O2 -Wall -Wextra $(DEPENDENCY_FLAGS) \
            -DSCREEN_W=$(SCREEN_W) -DSCREEN_H=$(SCREEN_H) -DHEAP_DEBUG=$(KERNEL_DEBUG_HEAP) \
-           -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+           -ffreestanding -fstack-protector-strong -mstack-protector-guard=global -ftrivial-auto-var-init=zero \
+           -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel -fno-omit-frame-pointer \
            -Ikernel -Ihal -Ihal/bus -Ihal/cpu -Ihal/display -Ihal/input -Ihal/audio -Ihal/net -Ihal/storage -Ihal/platform \
-           -Iinclude -Ihal/image -Ikernel/net -Ikernel/net/core -Ikernel/net/tcp -Ikernel/net/socket -Ikernel/wayland
+           -Iinclude -Ikernel/net -Ikernel/net/core -Ikernel/wayland \
+           -Ithird_party/uacpi/include -DUACPI_USE_BUILTIN_STRING
 
 LD      := x86_64-linux-gnu-ld
 LDFLAGS := -T kernel/linker.ld -nostdlib -static
@@ -25,7 +37,7 @@ NASMFLAGS := -f elf64
 
 # ── Kernel sources ────────────────────────────────────────────────────────────
 
-C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
+C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_protector.c \
             kernel/core/panic.c \
             kernel/core/boot_parameters.c \
             kernel/core/kernel_symbols.c \
@@ -37,9 +49,9 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             hal/bus/virtio.c \
             hal/display/virtio_gpu.c \
             kernel/drm/drm.c \
+            kernel/drm/drm_gem.c \
             kernel/drm/drm_mode.c \
             kernel/drm/drm_virtgpu.c \
-            hal/display/psf.c \
             hal/display/font_atlas.c \
             hal/input/kbd.c \
             hal/input/kbd_layout.c \
@@ -54,6 +66,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             hal/platform/firmware.c \
             hal/platform/limine_requests.c \
             hal/platform/acpi.c \
+            hal/platform/acpi_interpreter.c \
+            hal/platform/acpi_pci_routing.c \
             hal/platform/io_apic.c \
             hal/platform/system_timer.c \
             hal/platform/hpet.c \
@@ -64,6 +78,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             hal/cpu/tlb.c \
             hal/cpu/idt.c \
             hal/cpu/nmi.c \
+            hal/cpu/exception_table.c \
             hal/platform/pit.c \
             hal/cpu/gdt.c \
             hal/net/wifi.c \
@@ -83,9 +98,17 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/block/partition.c \
             kernel/lib/crc32.c \
             kernel/lib/format.c \
+            kernel/lib/id_table.c \
+            kernel/lib/range_allocator.c \
+            kernel/lib/chacha20.c \
+            kernel/lib/blake2s.c \
+            kernel/lib/random.c \
+            kernel/lib/memory.c \
             kernel/mm/dma.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
+            kernel/mm/kernel_stack.c \
+            kernel/mm/user_memory.c \
             kernel/sched/sched.c \
             kernel/sched/process.c \
             kernel/sched/balanced_tree.c \
@@ -105,7 +128,12 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/linux/poll_syscalls.c \
             kernel/linux/process_syscalls.c \
             kernel/linux/signal.c \
+            kernel/linux/umip.c \
             kernel/linux/socket_syscalls.c \
+            kernel/linux/inet_socket.c \
+            kernel/linux/netlink_socket.c \
+            kernel/linux/tcp_socket.c \
+            kernel/linux/network_ioctl.c \
             kernel/linux/system_syscalls.c \
             kernel/linux/task.c \
             kernel/linux/time.c \
@@ -115,8 +143,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/windows/pe_loader.c \
             kernel/windows/handle.c \
             kernel/windows/nt_syscall.c \
-            kernel/windows/nt_syscalls.c \
             kernel/vfs/vfs.c \
+            kernel/vfs/dentry.c \
             kernel/vfs/ramfs.c \
             kernel/vfs/devfs.c \
             kernel/vfs/procfs.c \
@@ -129,7 +157,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/vfs/ntfs.c \
             kernel/vfs/page_cache.c \
             kernel/clipboard/clipboard.c \
-            kernel/ipc/ipc_bridge.c \
             kernel/security/caps.c \
             kernel/security/perm.c \
             kernel/macos/macho_loader.c \
@@ -139,30 +166,33 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c \
             kernel/boot/boot_flow.c \
             kernel/net/core/net.c \
             kernel/net/core/network_interface.c \
+            kernel/net/core/network_random.c \
+            kernel/net/core/network_timer.c \
+            kernel/net/core/packet.c \
+            kernel/net/core/neighbour.c \
+            kernel/net/core/ipv4.c \
+            kernel/net/core/icmp.c \
+            kernel/net/core/raw.c \
+            kernel/net/core/route.c \
+            kernel/net/core/dhcp.c \
+            kernel/net/udp/udp.c \
             kernel/net/tcp/tcp.c \
-            kernel/net/socket/socket.c \
             hal/net/e1000.c \
             hal/net/virtio_net.c \
             hal/net/rtl8139.c \
             hal/net/e1000e.c \
             hal/net/igc.c \
             hal/net/r8169.c \
-            kernel/wayland/wayland.c \
-            hal/image/image.c \
-            hal/image/img_bmp.c \
-            hal/image/img_tga.c \
-            hal/image/img_qoi.c \
-            hal/image/img_ppm.c \
-            hal/image/img_ico.c \
-            hal/image/img_png.c \
-            hal/image/img_gif.c \
-            hal/image/img_jpg.c \
-            hal/image/img_svg.c
+            kernel/wayland/wayland.c
+
+# uACPI 7.0.0 (MIT, vendored unchanged): the AML interpreter behind hal/platform/acpi_interpreter.c (docs/drivers/platform.md).
+UACPI_SOURCES := $(wildcard third_party/uacpi/source/*.c)
 
 ASM_SRCS := kernel/sched/context_switch.asm \
             hal/cpu/irq.asm \
             hal/cpu/smp_entry.asm \
-            hal/cpu/syscall.asm
+            hal/cpu/syscall.asm \
+            hal/cpu/user_copy.asm
 
 # -- Linux driver compatibility layer (phase H7, see docs/drivers/linux-driver-compatibility.md) --
 
@@ -172,16 +202,26 @@ LINUX_COMPATIBILITY_LIBRARY   := $(LINUX_COMPATIBILITY_DIRECTORY)/linux_compatib
 LINUX_COMPATIBILITY_OBJECTS := $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge.o
 
 # Linux code needs GNU C and Linux's own code-generation flags (the rest is in upstream/upstream.mk).
-LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \
+                                   -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel -fno-omit-frame-pointer \
            -fno-strict-aliasing -fno-common -fno-delete-null-pointer-checks -fno-strict-overflow \
-           -fno-tree-loop-distribute-patterns -D__KERNEL__ -MMD -MP
+           -fno-tree-loop-distribute-patterns -D__KERNEL__ $(DEPENDENCY_FLAGS)
 
-C_OBJS   := $(C_SRCS:.c=.o)
+ifeq ($(UBSAN),1)
+C_SRCS         += kernel/lib/ubsan.c
+C_OBJECT_SUFFIX := .ubsan.o
+KERNEL         := $(UBSAN_STAGE)/kernel/ocarina.elf
+else
+C_OBJECT_SUFFIX := .o
+KERNEL         := iso/kernel/ocarina.elf
+endif
+
+C_OBJS   := $(C_SRCS:.c=$(C_OBJECT_SUFFIX))
+UACPI_OBJECTS := $(UACPI_SOURCES:.c=$(C_OBJECT_SUFFIX))
 ASM_OBJS := $(ASM_SRCS:.asm=.o)
-OBJS     := $(C_OBJS) $(ASM_OBJS)
+OBJS     := $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS)
 
-KERNEL     := iso/kernel/ocarina.elf
 ISO        := ocarina.iso
 LIMINE_DIR := tools/limine
 
@@ -199,7 +239,7 @@ USER_MACTEST_BIN := userspace/mactest
 
 # ── Compositor (Phase M3) ───────────────────────────────────────────────────
 # Separate CFLAGS: no kernel-mode restrictions, standard x86-64 user-space model.
-UCFLAGS := -std=c11 -O2 -Wall -Wextra \
+UCFLAGS := -std=c11 -O2 -Wall -Wextra $(DEPENDENCY_FLAGS) \
            -ffreestanding -nostdlib -fno-stack-protector \
            -fno-pic -fno-pie \
            -Iuserspace/libc -Iuserspace/compositor
@@ -236,7 +276,10 @@ ALSA_TEST_OBJS := userspace/alsa_test/start.o \
                   userspace/alsa_test/alsa_test.o
 ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
 
-.PHONY: all clean iso boot-entry-iso run run-uefi run-uefi-3d userspace disk test
+USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS))
+DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
+
+.PHONY: all clean iso boot-entry-iso run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
@@ -310,7 +353,7 @@ userspace/drm_test/start.o: userspace/drm_test/start.asm
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
 
-userspace/drm_test/drm_test.o: userspace/drm_test/drm_test.c kernel/drm/drm_uapi.h
+userspace/drm_test/drm_test.o: userspace/drm_test/drm_test.c
 	$(CC) $(UCFLAGS) -Ikernel/drm -c $< -o $@
 	@echo "[CC] $<"
 
@@ -322,14 +365,14 @@ userspace/alsa_test/start.o: userspace/alsa_test/start.asm
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
 
-userspace/alsa_test/alsa_test.o: userspace/alsa_test/alsa_test.c hal/audio/alsa_uapi.h
+userspace/alsa_test/alsa_test.o: userspace/alsa_test/alsa_test.c
 	$(CC) $(UCFLAGS) -Ihal/audio -c $< -o $@
 	@echo "[CC] $<"
 
 # ── Kernel ────────────────────────────────────────────────────────────────────
 
 $(KERNEL): $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY) kernel/linker.ld tools/link_kernel.sh
-	@mkdir -p iso/kernel
+	@mkdir -p $(dir $@)
 	bash tools/link_kernel.sh $@ $(LDFLAGS) $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY)
 	@echo "[LD] Kernel linked: $@"
 
@@ -352,7 +395,6 @@ hal/net/%.o:                    MEMORY_TAG := MEMORY_TAG_NETWORK
 kernel/drm/%.o:                 MEMORY_TAG := MEMORY_TAG_GRAPHICS
 kernel/wayland/%.o:             MEMORY_TAG := MEMORY_TAG_GRAPHICS
 hal/display/%.o:                MEMORY_TAG := MEMORY_TAG_GRAPHICS
-hal/image/%.o:                  MEMORY_TAG := MEMORY_TAG_GRAPHICS
 hal/audio/%.o hal/bus/%.o hal/cpu/%.o hal/input/%.o hal/platform/%.o hal/storage/%.o hal/usb/%.o: MEMORY_TAG := MEMORY_TAG_DRIVERS
 kernel/linux_compatibility/%.o: MEMORY_TAG := MEMORY_TAG_LINUX_COMPATIBILITY
 
@@ -360,9 +402,18 @@ kernel/linux_compatibility/%.o: MEMORY_TAG := MEMORY_TAG_LINUX_COMPATIBILITY
 	$(CC) $(CFLAGS) -DMEMORY_TAG=$(MEMORY_TAG) -c $< -o $@
 	@echo "[CC] $<"
 
+# UBSAN objects get their own suffix, so the sanitized and the normal build never mix; the runtime itself is not instrumented.
+%.ubsan.o: %.c
+	$(CC) $(CFLAGS) $(UBSAN_FLAGS) -DMEMORY_TAG=$(MEMORY_TAG) -c $< -o $@
+	@echo "[CC] $< (UBSAN)"
+
+kernel/lib/ubsan.ubsan.o: UBSAN_FLAGS :=
+
 %.o: %.asm
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
+
+-include $(DEPENDENCY_FILES)
 
 # ── ISO ───────────────────────────────────────────────────────────────────────
 
@@ -414,6 +465,24 @@ boot-entry-iso:
 	sed -i -e 's/^timeout:.*/timeout: 0/' -e 's/^default_entry:.*/default_entry: $(ENTRY)/' $(OUTPUT).tree/boot/limine/limine.conf
 	$(call iso_create,$(OUTPUT).tree,$(OUTPUT))
 	rm -rf $(OUTPUT).tree
+
+# ISO with the UBSAN kernel: the staged files of `make iso` plus the sanitized kernel (run make iso first).
+ubsan-iso:
+	$(MAKE) UBSAN=1 $(UBSAN_ISO)
+
+$(UBSAN_ISO): $(KERNEL)
+	cp -r iso/boot iso/lib iso/userspace $(UBSAN_STAGE)/
+	$(call iso_create,$(UBSAN_STAGE),$@)
+	@echo "[ISO] $@ ready."
+
+# After make iso: the same tree with the kernel command line ocarina.self_test=<name> (docs/testing.md steps 15 and 17).
+SELF_TEST_ISOS := ocarina-stack-self-test.iso ocarina-faults-self-test.iso
+
+iso-%-self-test:
+	rm -rf $@ && cp -r iso $@
+	sed -i '0,\|path: boot():/kernel/ocarina.elf|s|^\( *\)path: boot():/kernel/ocarina.elf|&\n\1cmdline: ocarina.self_test=$*|' $@/boot/limine/limine.conf
+	$(call iso_create,$@,ocarina-$*-self-test.iso)
+	rm -rf $@
 
 # ── Disk image ────────────────────────────────────────────────────────────────
 
@@ -475,16 +544,39 @@ run-uefi-3d: iso $(DISK_IMG)
 
 include $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
 
+# Static analysis with a 0-new-warnings ratchet (docs/testing.md, "Static analysis"): make analyze, make analyze-update rewrites the baselines.
+ANALYZE_COMMAND = python3 tools/analyze/analyze.py --kernel-sources $(C_SRCS) kernel/lib/ubsan.c \
+    --kernel-flags "$(CFLAGS) -DMEMORY_TAG=MEMORY_TAG_KERNEL" \
+    --user-flags "$(UCFLAGS) -Iuserspace/setup -Iuserspace/terminal -Ikernel/drm -Ihal/audio"
+
+analyze:
+	@$(ANALYZE_COMMAND)
+
+analyze-update:
+	@$(ANALYZE_COMMAND) --update
+
+# Fuzzing of the partition and filesystem parsers with libFuzzer + ASan + UBSan (docs/testing.md, "Fuzzing"): make fuzz-ext4 FUZZ_SECONDS=300.
+FUZZ_SECONDS ?= 30
+
+fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs:
+	bash tools/fuzz/fuzz.sh $(patsubst fuzz-%,%,$@) $(FUZZ_SECONDS)
+
+fuzz-smoke:
+	bash tools/fuzz/fuzz.sh smoke $(FUZZ_SECONDS)
+
 # Smoke tests: clean build + BIOS boot + UEFI boot (see docs/testing.md).
+# The script takes one of OCARINA_TEST_SLOTS run slots (default 2) so parallel worktrees do not overload the host (docs/testing.md).
 test:
 	bash tools/test/smoke_test.sh
 
 clean:
-	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO) \
+	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(SELF_TEST_ISOS) \
 	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
 	      $(TERM_OBJS) $(TERM_ELF) \
 	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) \
-	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_LIBRARY)
-	rm -rf $(LINUX_UPSTREAM_OUTPUT)
+	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES)
+	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY)
+	rm -f $(C_SRCS:.c=.ubsan.o) $(C_SRCS:.c=.ubsan.d) $(UACPI_SOURCES:.c=.ubsan.o) $(UACPI_SOURCES:.c=.ubsan.d) \
+	      kernel/lib/ubsan.ubsan.o kernel/lib/ubsan.ubsan.d

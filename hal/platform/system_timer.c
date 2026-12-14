@@ -8,6 +8,7 @@
 #include "cpu/idt.h"
 #include "cpu/local_apic.h"
 #include "cpu/spinlock.h"
+#include "cpu/port_io.h"
 #include <stddef.h>
 
 #define PIT_IRQ                       0
@@ -24,6 +25,8 @@
 #define CPUID_ECX_TSC_DEADLINE        (1u << 24)
 #define CPUID_EAX_ALWAYS_RUNNING_APIC_TIMER (1u << 2)
 #define CPUID_EDX_INVARIANT_TSC       (1u << 8)
+#define DIAGNOSTIC_PORT               0x80      /* a write stalls the bus for about one microsecond */
+#define NANOSECONDS_PER_MICROSECOND   1000ULL
 
 volatile uint64_t tick_count = 0;
 
@@ -62,6 +65,12 @@ static uint64_t fixed_point_multiply(uint64_t value, uint64_t factor) {
     return (uint64_t)(((unsigned __int128)value * factor) >> FIXED_POINT_SHIFT);
 }
 
+/* base + value * factor, saturated: a far deadline ("sleep infinity") must not wrap into the past. */
+static uint64_t fixed_point_add_saturated(uint64_t base, uint64_t value, uint64_t factor) {
+    unsigned __int128 sum = (((unsigned __int128)value * factor) >> FIXED_POINT_SHIFT) + base;
+    return sum > UINT64_MAX ? UINT64_MAX : (uint64_t)sum;
+}
+
 static uint64_t read_clock_counter(void) {
     return clock_source == CLOCK_SOURCE_TSC ? read_tsc() : hpet_read_counter();
 }
@@ -76,6 +85,10 @@ int system_timer_ready(void) {
 
 int64_t system_timer_realtime_offset(void) {
     return realtime_offset;
+}
+
+void system_timer_set_realtime_offset(int64_t offset) {
+    realtime_offset = offset;
 }
 
 void system_timer_update_ticks(uint64_t now) {
@@ -94,7 +107,7 @@ void system_timer_resynchronize(void) {
 
 void system_timer_set_event(uint64_t deadline) {
     if (tsc_deadline_available) {
-        local_apic_timer_arm_tsc_deadline(deadline ? tsc_at_base + fixed_point_multiply(deadline - nanoseconds_at_base, nanoseconds_to_tsc) : 0);
+        local_apic_timer_arm_tsc_deadline(deadline ? fixed_point_add_saturated(tsc_at_base, deadline - nanoseconds_at_base, nanoseconds_to_tsc) : 0);
         return;
     }
     if (!deadline) { local_apic_timer_arm_counts(0); return; }
@@ -103,6 +116,15 @@ void system_timer_set_event(uint64_t deadline) {
     if (counts == 0) counts = 1;
     if (counts > LOCAL_APIC_MAXIMUM_COUNTS) counts = LOCAL_APIC_MAXIMUM_COUNTS;   /* the handler re-arms the rest */
     local_apic_timer_arm_counts((uint32_t)counts);
+}
+
+void system_timer_delay_microseconds(uint32_t microseconds) {
+    if (!counter_to_nanoseconds) {
+        while (microseconds--) port_write8(DIAGNOSTIC_PORT, 0);
+        return;
+    }
+    uint64_t deadline = system_timer_nanoseconds() + microseconds * NANOSECONDS_PER_MICROSECOND;
+    while (system_timer_nanoseconds() < deadline) __asm__ volatile("pause");
 }
 
 void system_timer_initialize_application_processor(void) {

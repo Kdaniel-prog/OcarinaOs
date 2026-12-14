@@ -6,7 +6,6 @@
 #include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/core/kernel_services.h"
 #include "../../kernel/linux/linux_uapi.h"
-#include "../../kernel/linux/task.h"
 #include <stddef.h>
 
 static sound_card_t *cards[SOUND_CARD_MAXIMUM];
@@ -30,18 +29,6 @@ void sound_text_copy(uint8_t *destination, const char *source, uint64_t capacity
     destination[length] = 0;
 }
 
-int sound_copy_from_user(void *destination, uint64_t source, uint64_t length) {
-    if (!user_range_valid(source, length)) return -EFAULT;
-    sound_bytes_copy(destination, (const void *)source, length);
-    return 0;
-}
-
-int sound_copy_to_user(uint64_t destination, const void *source, uint64_t length) {
-    if (!user_range_valid(destination, length)) return -EFAULT;
-    sound_bytes_copy((void *)destination, source, length);
-    return 0;
-}
-
 int sound_card_count(void) { return registered_cards; }
 
 sound_card_t *sound_card_at(int index) { return (index >= 0 && index < registered_cards) ? cards[index] : NULL; }
@@ -52,9 +39,11 @@ int sound_card_register(sound_card_t *card) {
         vnode_t *device_directory;
         if (vfs_lookup("/dev", &device_directory) != 0) return -1;
         sound_directory = ramfs_mkdir(device_directory, "snd");
+        vnode_release(device_directory);
         if (!sound_directory || sound_timer_create(sound_directory) != 0) return -1;
     }
     card->index = registered_cards;
+    card->lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
     if (sound_control_create(card, sound_directory) != 0) return -1;
     for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++)
         if (card->has_direction[direction] && sound_pcm_create(card, direction, sound_directory) != 0) return -1;
@@ -78,9 +67,11 @@ void sound_card_interrupt(void) {
 void sound_service(void) {
     for (int index = 0; index < registered_cards; index++) {
         sound_card_t *card = cards[index];
+        sleep_lock_acquire(&card->lock);
         if (card->operations->service) card->operations->service(card);
         for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++)
             if (card->streams[direction]) sound_pcm_service(card, direction);
+        sleep_lock_release(&card->lock);
     }
 }
 

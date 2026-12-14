@@ -7,8 +7,6 @@
 #include "../../kernel/mm/pmm.h"
 #include <stddef.h>
 
-#define PIE_LOAD_BASE          0x0000555555554000ULL
-#define INTERPRETER_LOAD_BASE  0x00007FD000000000ULL
 #define SHEBANG_LINE_MAX       256
 #define SHEBANG_EXTRA_ARGUMENTS 3
 #define RFLAGS_DEFAULT         0x202
@@ -91,20 +89,33 @@ static void release_fpu_and_tls(void) {
     msr_write(MSR_FS_BASE, 0);
 }
 
-/* execve in a multi-threaded process: every other thread exits first. */
-static void stop_other_threads(linux_process_t *process) {
-    thread_t *self = sched_current();
-    for (;;) {
-        int others = 0;
-        for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
-            if (thread == self || thread->state == THREAD_DEAD) continue;
-            others = 1;
-            thread->linux_thread->killed = 1;
-            if (thread->linux_thread->sleeping) sched_wake(thread);
-        }
-        if (!others) return;
-        sched_yield();
+static void kill_other_threads(linux_process_t *process, thread_t *self) {
+    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
+        if (thread == self || thread->state == THREAD_DEAD) continue;
+        thread->linux_thread->killed = 1;
+        if (thread->linux_thread->sleeping) sched_wake(thread);
     }
+}
+
+/* execve in a multi-threaded process (Linux de_thread): the others are killed, then freed by the reaper; a second exec fails. */
+static int stop_other_threads(linux_process_t *process) {
+    linux_thread_t *self = linux_current_thread();
+    if (process->exec_in_progress || signal_fatal_pending(self)) return -EAGAIN;
+    process->exec_in_progress = 1;
+    kill_other_threads(process, self->thread);
+    int result = 0;
+    while (process->process->threads != self->thread || self->thread->process_next) {
+        if (linux_wait_queue_sleep_killable(&process->thread_released) == WAIT_INTERRUPTED) { result = -EAGAIN; break; }
+    }
+    process->exec_in_progress = 0;
+    return result;
+}
+
+static int64_t exec_fail(exec_request_t *request, address_space_t *space, pagemap_t *pagemap, int64_t result) {
+    if (space) address_space_release(space);
+    else if (pagemap) pmm_free(pagemap);
+    exec_request_free(request);
+    return result;
 }
 
 static void set_command_name(linux_process_t *process, const char *path) {
@@ -119,19 +130,21 @@ static int load_image(exec_request_t *request, address_space_t *space, elf_image
         vnode_t *file = NULL;
         int result = vfs_lookup(request->path, &file);
         if (result < 0) return result;
-        if (file->type != VFS_TYPE_REG) return file->type == VFS_TYPE_DIR ? -EISDIR : -EACCES;
         char line[SHEBANG_LINE_MAX];
-        int64_t length = vfs_read(file, line, 0, sizeof(line) - 1);
-        if (length < 2) return -ENOEXEC;
-        line[length] = '\0';
-        if (line[0] == '#' && line[1] == '!') {
+        int64_t length = file->type != VFS_TYPE_REG ? 0 : vfs_read(file, line, 0, sizeof(line) - 1);
+        int is_script = length >= 2 && line[0] == '#' && line[1] == '!';
+        if (file->type != VFS_TYPE_REG) result = file->type == VFS_TYPE_DIR ? -EISDIR : -EACCES;
+        else if (length < 2) result = -ENOEXEC;
+        else if (!is_script) result = elf_load(space, file, space->layout.executable_base, main_image);
+        vnode_release(file);
+        if (result < 0) return result;
+        if (is_script) {
             if (depth > 0) return -ELOOP;   /* the interpreter of a script must be an ELF file */
+            line[length] = '\0';
             result = apply_shebang(request, line);
             if (result < 0) return result;
             continue;
         }
-        result = elf_load(space, file, PIE_LOAD_BASE, main_image);
-        if (result < 0) return result;
         *entry = main_image->entry;
         *interpreter_base = 0;
         if (main_image->interpreter[0]) {
@@ -139,12 +152,13 @@ static int load_image(exec_request_t *request, address_space_t *space, elf_image
             result = vfs_lookup(main_image->interpreter, &interpreter);
             if (result < 0) return result;
             elf_image_t interpreter_image;
-            result = elf_load(space, interpreter, INTERPRETER_LOAD_BASE, &interpreter_image);
+            result = elf_load(space, interpreter, space->layout.mmap_top, &interpreter_image);
+            vnode_release(interpreter);
             if (result < 0) return result;
             *entry = interpreter_image.entry;
             *interpreter_base = interpreter_image.load_base;
         }
-        return 0;
+        return *entry < USER_SPACE_END ? 0 : -EINVAL;   /* Linux BAD_ADDR(elf_entry) */
     }
 }
 
@@ -158,6 +172,7 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
     pagemap_t *pagemap = vmm_new_pagemap();
     address_space_t *space = pagemap ? address_space_create(pagemap) : NULL;
     if (!space) result = -ENOMEM;
+    else address_space_choose_layout(space, !(process->execution_domain & ADDR_NO_RANDOMIZE));
 
     elf_image_t main_image;
     uint64_t entry = 0, interpreter_base = 0;
@@ -167,17 +182,16 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
         stack_pointer = elf_build_stack(space, request->argv, envp, &main_image, interpreter_base, request->path);
         if (stack_pointer < 0) result = stack_pointer;
     }
-    if (result < 0) {
-        if (space) address_space_release(space);
-        else if (pagemap) pmm_free(pagemap);
-        exec_request_free(request);
-        return result;
+    if (result < 0) return exec_fail(request, space, pagemap, result);
+    int is_current = process == linux_current_process();
+    if (is_current) {
+        result = stop_other_threads(process);
+        if (result < 0) return exec_fail(request, space, pagemap, result);
     }
 
     /* Point of no return: the old image is discarded. */
-    int is_current = process == linux_current_process();
-    if (is_current) stop_other_threads(process);
-    space->brk_start = space->brk_end = main_image.image_end;
+    if (is_current) linux_thread_release_user_memory(linux_current_thread());
+    space->brk_start = space->brk_end = main_image.image_end + space->layout.brk_gap;
     if (process->files) fd_table_close_on_exec(process->files);
     signal_reset_on_exec(process);
     address_space_t *old_space = process->address_space;

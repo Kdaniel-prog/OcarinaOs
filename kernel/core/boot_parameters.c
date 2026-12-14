@@ -56,6 +56,7 @@ static int parse_assignment(const char *name, const char *value) {
     else if (text_equal(name, "panic")) boot_parameters.panic_reboot_seconds = parse_decimal(value);
     else if (text_equal(name, "init")) boot_parameters.init_path = value;
     else if (text_equal(name, "root")) report_root_device(value);
+    else if (text_equal(name, "ocarina.self_test")) boot_parameters.self_test = value;
     else return 0;
     return 1;
 }
@@ -75,6 +76,10 @@ static void parse_word(char *word) {
     serial_puts("[BOOT] unknown parameter ignored: ");
     serial_puts(word);
     serial_puts("\n");
+}
+
+int boot_parameters_self_test(const char *name) {
+    return boot_parameters.self_test && text_equal(boot_parameters.self_test, name);
 }
 
 void boot_parameters_parse(void) {

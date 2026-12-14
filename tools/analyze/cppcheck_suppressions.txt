@@ -1,0 +1,3 @@
+# One justified suppression per line: "<id>:<file>" preceded by the reason as a comment.
+# cppcheck 2.13 cannot parse a compound literal inside a ternary (a tool limitation, the C is valid).
+internalAstError:kernel/linux/process_syscalls.c

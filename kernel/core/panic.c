@@ -7,6 +7,7 @@
 #include "cpu/msr.h"
 #include "cpu/per_cpu.h"
 #include "display/fb.h"
+#include "mm/kernel_stack.h"
 #include "platform/acpi.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
@@ -233,8 +234,7 @@ void user_fault_terminate(const trap_frame_t *frame, uint64_t fault_address) {
                 process ? personality_name(process->personality) : "unknown", process ? process->pid : 0,
                 exception_name(frame->vector), frame->rip, frame->vector == EXCEPTION_PAGE_FAULT ? fault_address : 0);
     serial_puts(line);
-    thread_exit();
-    __builtin_unreachable();
+    process_exit_current(PROCESS_EXIT_STATUS_FAULT);
 }
 
 void sysrq_handle(char key) {

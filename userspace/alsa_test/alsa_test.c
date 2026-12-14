@@ -1,4 +1,4 @@
-/* userspace/alsa_test/alsa_test.c — ALSA smoke test with raw ioctls: mixer, PCM playback with period interrupts, timer (see docs/drivers/audio.md). */
+/* userspace/alsa_test/alsa_test.c — ALSA smoke test with raw ioctls on every card: mixer, PCM playback with period interrupts, then the timer (see docs/drivers/audio.md). */
 #include "syscall.h"
 #include "alsa_uapi.h"
 
@@ -15,6 +15,10 @@
 #define TIMER_TICKS            2
 #define POLL_TIMEOUT_MILLISECONDS 2000
 #define ELEMENT_SPACE          8
+#define ERROR_NO_ENTRY         2        /* ENOENT */
+#define ERROR_BUSY             16       /* EBUSY */
+#define CARD_MAXIMUM           4        /* the kernel's SOUND_CARD_MAXIMUM */
+#define DEVICE_PATH_LENGTH     24
 #define BOUNDARY_LIMIT         0x7FFFFFFFFFFFFFFFull
 #define TLV_HEADER_WORDS       2
 
@@ -174,9 +178,34 @@ static int pcm_play(int pcm) {
     return 1;
 }
 
-static int pcm_test(void) {
-    int pcm = (int)sys_open("/dev/snd/pcmC0D0p", O_RDWR);
-    if (pcm < 0) return fail("open /dev/snd/pcmC0D0p");
+/* "/dev/snd/" + prefix + card digit + suffix, such as /dev/snd/pcmC1D0p. */
+static const char *device_path(char path[DEVICE_PATH_LENGTH], const char *prefix, int card, const char *suffix) {
+    char *end = path;
+    for (const char *text = "/dev/snd/"; *text; text++) *end++ = *text;
+    for (const char *text = prefix; *text; text++) *end++ = *text;
+    *end++ = (char)('0' + card);
+    for (const char *text = suffix; *text; text++) *end++ = *text;
+    *end = '\0';
+    return path;
+}
+
+static int pcm_test(int card) {
+    char path[DEVICE_PATH_LENGTH];
+    int pcm = (int)sys_open(device_path(path, "pcmC", card, "D0p"), O_RDWR);
+    if (pcm == -ERROR_NO_ENTRY) {
+        log_line("card ", (uint32_t)card, ": no playback stream, PCM skipped");
+        return 1;
+    }
+    if (pcm < 0) {
+        log_line("card ", (uint32_t)card, ": opening the playback PCM FAILED");
+        return 0;
+    }
+    int64_t second = sys_open(path, O_RDWR);   /* busy: must fail and leave the first stream alone */
+    if (second != -ERROR_BUSY) {
+        if (second >= 0) sys_close((int)second);
+        sys_close(pcm);
+        return fail("second open of a busy PCM is not EBUSY");
+    }
     int32_t version = 0;
     struct snd_pcm_info info;
     uint64_t buffer_frames = 0;
@@ -215,13 +244,24 @@ static int timer_test(void) {
     return 1;
 }
 
+static int card_test(int card, int control) {
+    log_line("card ", (uint32_t)card, ": mixer and playback");
+    int passed = control_test(control);
+    sys_close(control);
+    return passed && pcm_test(card);
+}
+
 void alsa_test_main(void) {
-    int control = (int)sys_open("/dev/snd/controlC0", O_RDWR);
-    if (control < 0) {
+    char path[DEVICE_PATH_LENGTH];
+    int cards = 0, passed = 1;
+    for (int card = 0; card < CARD_MAXIMUM; card++, cards++) {
+        int control = (int)sys_open(device_path(path, "controlC", card, ""), O_RDWR);
+        if (control < 0) break;
+        passed = card_test(card, control) && passed;
+    }
+    if (!cards) {
         serial_log("[alsa-test] no /dev/snd/controlC0, skipped\n");
         return;
     }
-    int passed = control_test(control);
-    sys_close(control);
-    if (passed && pcm_test() && timer_test()) serial_log("[alsa-test] all checks passed\n");
+    if (passed && timer_test()) serial_log("[alsa-test] all checks passed\n");
 }

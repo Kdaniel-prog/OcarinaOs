@@ -5,6 +5,8 @@
 *.elf
 /iso/
 /ocarina.iso
+/ocarina-*-self-test.iso
+/iso-*-self-test/
 /disk.img
 /userspace/hello
 /userspace/mactest
@@ -27,3 +29,5 @@
 
 # Temporary files (kept on B:, not on the system drive)
 /.tmp/
+/ubsan/
+__pycache__/

@@ -1,138 +1,120 @@
+/* kernel/macos/mach_syscall.c — BSD calls and Mach traps of the Mach-O test program (see docs/security.md, "NT and Mach personalities"). */
 #include "mach_syscall.h"
 #include "platform/serial.h"
 #include "sched/sched.h"
 #include "sched/process.h"
+#include "mm/user_memory.h"
 #include <stdint.h>
 #include <stddef.h>
 
-/* ── BSD errno ────────────────────────────────────────────────────── */
-#define ENOSYS_BSD  78
-#define EBADF_BSD    9
-#define EINVAL_BSD  22
+#define BSD_EBADF   9
+#define BSD_EFAULT 14
+#define BSD_ENOSYS 78
+#define BSD_WRITE_CHUNK_SIZE 256
+#define RFLAGS_CARRY 0x1   // XNU returns a BSD error as a positive errno in RAX with the carry flag set
 
-/* ── macOS syscall numbers (x86_64, BSD class) ───────────────────── */
-#define SYS_exit        1
-#define SYS_write       4
-#define SYS_read        3
-#define SYS_open        5
-#define SYS_close       6
-#define SYS_getpid     20
+#define BSD_SYS_EXIT    1
+#define BSD_SYS_READ    3
+#define BSD_SYS_WRITE   4
+#define BSD_SYS_OPEN    5
+#define BSD_SYS_CLOSE   6
+#define BSD_SYS_GETPID 20
+#define BSD_STANDARD_INPUT  0
+#define BSD_STANDARD_OUTPUT 1
+#define BSD_STANDARD_ERROR  2
 
-/* ── Mach trap numbers (negative in RAX) ─────────────────────────── */
-#define MACH_TRAP_mach_msg          (-31)
-#define MACH_TRAP_task_self         (-28)
-#define MACH_TRAP_thread_self       (-27)
-#define MACH_TRAP_semaphore_signal  (-33)
+// Mach traps arrive as negative numbers in RAX.
+#define MACH_TRAP_THREAD_SELF 27
+#define MACH_TRAP_TASK_SELF   28
+#define MACH_TRAP_MACH_MSG    31
+#define MACH_TASK_SELF_PORT     1
+#define KERN_INVALID_ARGUMENT   4
+#define MACH_SEND_INVALID_DEST  0x10000003
 
-/* ── BSD syscall implementations ─────────────────────────────────── */
-
-static int64_t bsd_write(uint64_t fd, uint64_t buf_va, uint64_t len,
-                          uint64_t a4, uint64_t a5, uint64_t a6) {
-    (void)a4; (void)a5; (void)a6;
-    /* fd 1 and 2 map to serial (same as Linux personality) */
-    if (fd != 1 && fd != 2) return -EBADF_BSD;
-    const char *p = (const char *)buf_va;
-    for (uint64_t i = 0; i < len; i++) serial_putc(p[i]);
-    return (int64_t)len;
-}
-
-static int64_t bsd_read(uint64_t fd, uint64_t buf_va, uint64_t len,
-                         uint64_t a4, uint64_t a5, uint64_t a6) {
-    (void)fd; (void)buf_va; (void)len; (void)a4; (void)a5; (void)a6;
-    return 0;   /* no keyboard input yet */
-}
-
-static int64_t bsd_exit(uint64_t code, uint64_t a2, uint64_t a3,
-                         uint64_t a4, uint64_t a5, uint64_t a6) {
-    (void)code; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    serial_puts("[Mach] BSD exit: process exiting.\n");
-    thread_t *t = sched_current();
-    if (t) t->state = THREAD_DEAD;
-    sched_yield();
-    for (;;) __asm__ volatile ("hlt");
-    __builtin_unreachable();
-}
-
-static int64_t bsd_getpid(uint64_t a1, uint64_t a2, uint64_t a3,
-                            uint64_t a4, uint64_t a5, uint64_t a6) {
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    thread_t *t = sched_current();
-    return t ? (int64_t)t->process->pid : 1;
-}
-
-static int64_t bsd_open(uint64_t path_va, uint64_t flags, uint64_t mode,
-                         uint64_t a4, uint64_t a5, uint64_t a6) {
-    (void)path_va; (void)flags; (void)mode; (void)a4; (void)a5; (void)a6;
-    return -ENOSYS_BSD;   /* VFS open will be wired in a later step */
-}
-
-static int64_t bsd_close(uint64_t fd, uint64_t a2, uint64_t a3,
-                           uint64_t a4, uint64_t a5, uint64_t a6) {
-    (void)fd; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    return 0;
-}
-
-/* ── Mach trap stubs ─────────────────────────────────────────────── */
-
-static int64_t mach_task_self(uint64_t a1, uint64_t a2, uint64_t a3,
-                               uint64_t a4, uint64_t a5, uint64_t a6) {
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    return 1;   /* TASK_SELF_PORT stub */
-}
-
-static int64_t mach_thread_self(uint64_t a1, uint64_t a2, uint64_t a3,
-                                  uint64_t a4, uint64_t a5, uint64_t a6) {
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    thread_t *t = sched_current();
-    return t ? (int64_t)t->tid : 1;
-}
-
-static int64_t mach_msg_stub(uint64_t a1, uint64_t a2, uint64_t a3,
-                               uint64_t a4, uint64_t a5, uint64_t a6) {
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    return 0;   /* KERN_SUCCESS */
-}
-
-/* ── Dispatch ────────────────────────────────────────────────────── */
-
-typedef int64_t (*mach_fn_t)(uint64_t, uint64_t, uint64_t,
-                              uint64_t, uint64_t, uint64_t);
-
-#define BSD_MAX  512
-#define MACH_TRAP_BASE   32   /* index = (-nr - 1), max 32 traps tracked */
-
-static mach_fn_t bsd_table[BSD_MAX];
-static mach_fn_t mach_trap_table[MACH_TRAP_BASE];
-
-void mach_syscall_init(void) {
-    /* BSD syscalls */
-    bsd_table[SYS_read]   = bsd_read;
-    bsd_table[SYS_write]  = bsd_write;
-    bsd_table[SYS_open]   = bsd_open;
-    bsd_table[SYS_close]  = bsd_close;
-    bsd_table[SYS_exit]   = bsd_exit;
-    bsd_table[SYS_getpid] = bsd_getpid;
-
-    /* Mach traps: index = (-nr - 1) to keep small positive index */
-    mach_trap_table[-MACH_TRAP_task_self   - 1] = mach_task_self;
-    mach_trap_table[-MACH_TRAP_thread_self - 1] = mach_thread_self;
-    mach_trap_table[-MACH_TRAP_mach_msg    - 1] = mach_msg_stub;
-
-    serial_puts("[Mach] Mach/BSD syscall table initialized.\n");
-}
-
-int64_t mach_dispatch(uint64_t nr,
-                       uint64_t a1, uint64_t a2, uint64_t a3,
-                       uint64_t a4, uint64_t a5, uint64_t a6) {
-    if ((int64_t)nr < 0) {
-        /* Mach trap */
-        int idx = (int)(-(int64_t)nr) - 1;
-        if (idx >= 0 && idx < MACH_TRAP_BASE && mach_trap_table[idx])
-            return mach_trap_table[idx](a1, a2, a3, a4, a5, a6);
-        return 0;   /* KERN_SUCCESS stub for unknown traps */
+static int64_t bsd_write(uint64_t descriptor, uint64_t buffer, uint64_t length) {
+    if (descriptor != BSD_STANDARD_OUTPUT && descriptor != BSD_STANDARD_ERROR) return -BSD_EBADF;
+    if (length && !user_range_valid(buffer, length)) return -BSD_EFAULT;
+    char chunk[BSD_WRITE_CHUNK_SIZE];
+    for (uint64_t written = 0; written < length; ) {
+        uint64_t size = length - written < sizeof(chunk) ? length - written : sizeof(chunk);
+        if (copy_from_user(chunk, buffer + written, size) < 0) return written ? (int64_t)written : -BSD_EFAULT;
+        for (uint64_t index = 0; index < size; index++) serial_putc(chunk[index]);
+        written += size;
     }
-    /* BSD syscall */
-    if (nr < BSD_MAX && bsd_table[nr])
-        return bsd_table[nr](a1, a2, a3, a4, a5, a6);
-    return -ENOSYS_BSD;
+    return (int64_t)length;
+}
+
+/* No keyboard input yet: standard input is at end of file. */
+static int64_t bsd_read(uint64_t descriptor) {
+    return descriptor == BSD_STANDARD_INPUT ? 0 : -BSD_EBADF;
+}
+
+static int64_t bsd_exit(uint64_t code) {
+    process_exit_current((int)code);
+}
+
+static int64_t bsd_getpid(void) {
+    return (int64_t)sched_current()->process->pid;
+}
+
+static int64_t bsd_open(void) {
+    return -BSD_ENOSYS;
+}
+
+static int64_t bsd_close(uint64_t descriptor) {
+    return descriptor <= BSD_STANDARD_ERROR ? 0 : -BSD_EBADF;
+}
+
+static int64_t mach_task_self(void) {
+    return MACH_TASK_SELF_PORT;
+}
+
+static int64_t mach_thread_self(void) {
+    return (int64_t)sched_current()->tid;
+}
+
+/* There are no ports to send to yet. */
+static int64_t mach_msg(void) {
+    return MACH_SEND_INVALID_DEST;
+}
+
+typedef int64_t (*mach_call_t)(uint64_t first, uint64_t second, uint64_t third);
+#define MACH_CALL(function) ((mach_call_t)(void *)(function))
+#define TABLE_SIZE(table) (sizeof(table) / sizeof((table)[0]))
+
+static const mach_call_t bsd_calls[] = {
+    [BSD_SYS_EXIT]   = MACH_CALL(bsd_exit),
+    [BSD_SYS_READ]   = MACH_CALL(bsd_read),
+    [BSD_SYS_WRITE]  = MACH_CALL(bsd_write),
+    [BSD_SYS_OPEN]   = MACH_CALL(bsd_open),
+    [BSD_SYS_CLOSE]  = MACH_CALL(bsd_close),
+    [BSD_SYS_GETPID] = MACH_CALL(bsd_getpid),
+};
+
+static const mach_call_t mach_traps[] = {
+    [MACH_TRAP_THREAD_SELF] = MACH_CALL(mach_thread_self),
+    [MACH_TRAP_TASK_SELF]   = MACH_CALL(mach_task_self),
+    [MACH_TRAP_MACH_MSG]    = MACH_CALL(mach_msg),
+};
+
+static void bsd_return(trap_frame_t *frame, int64_t result) {
+    if (result < 0) {
+        frame->rax = (uint64_t)-result;
+        frame->rflags |= RFLAGS_CARRY;
+        return;
+    }
+    frame->rax = (uint64_t)result;
+    frame->rflags &= ~(uint64_t)RFLAGS_CARRY;
+}
+
+/* Unknown traps return kern_invalid's KERN_INVALID_ARGUMENT; unknown BSD calls ENOSYS (docs/security.md). */
+void mach_dispatch(trap_frame_t *frame) {
+    if ((int64_t)frame->vector < 0) {
+        uint64_t trap = 0 - frame->vector;
+        mach_call_t call = trap < TABLE_SIZE(mach_traps) ? mach_traps[trap] : NULL;
+        frame->rax = call ? (uint64_t)call(frame->rdi, frame->rsi, frame->rdx) : KERN_INVALID_ARGUMENT;
+        return;
+    }
+    mach_call_t call = frame->vector < TABLE_SIZE(bsd_calls) ? bsd_calls[frame->vector] : NULL;
+    bsd_return(frame, call ? call(frame->rdi, frame->rsi, frame->rdx) : -BSD_ENOSYS);
 }

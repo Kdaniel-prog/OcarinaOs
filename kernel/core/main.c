@@ -7,7 +7,9 @@
 #include "display/virtio_gpu.h"
 #include "platform/limine_requests.h"
 #include "platform/acpi.h"
+#include "platform/acpi_interpreter.h"
 #include "cpu/idt.h"
+#include "cpu/exception_table.h"
 #include "cpu/local_apic.h"
 #include "cpu/smp.h"
 #include "cpu/cpu.h"
@@ -20,12 +22,14 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/mm/heap.h"
+#include "../../kernel/lib/random.h"
+#include "../../kernel/mm/kernel_stack.h"
+#include "stack_protector.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/sched/process.h"
 #include "../../kernel/linux/syscall.h"
 #include "../../kernel/linux/task.h"
 #include "../../kernel/windows/pe_loader.h"
-#include "../../kernel/windows/handle.h"
 #include "../../kernel/windows/nt_syscall.h"
 #include "../../kernel/vfs/vfs.h"
 #include "../../kernel/vfs/ramfs.h"
@@ -33,15 +37,13 @@
 #include "../../kernel/vfs/procfs.h"
 #include "../../kernel/vfs/sysfs.h"
 #include "../../kernel/vfs/disk_mount.h"
-#include "../../kernel/ipc/ipc_bridge.h"
 #include "../../kernel/macos/macho_loader.h"
-#include "../../kernel/macos/mach_syscall.h"
 #include "../../kernel/boot/boot_flow.h"
 #include "kernel_services.h"
 #include "boot_parameters.h"
 #include "panic.h"
 #include "../../kernel/wayland/wayland.h"
-#include "../../kernel/net/core/net.h"
+#include "core/net.h"
 #include "net/network_driver.h"
 #include "storage/ata.h"
 #include "storage/ahci.h"
@@ -50,52 +52,7 @@
 #include "audio/sound_card.h"
 #include "../../kernel/linux_compatibility/linux_compatibility.h"
 
-static void serial_hex64(uint64_t val) {
-    static const char h[] = "0123456789ABCDEF";
-    char buf[17]; buf[16] = '\0';
-    for (int i = 15; i >= 0; i--) { buf[i] = h[val & 0xF]; val >>= 4; }
-    serial_puts(buf);
-}
-
 #define AUTOSTART_PATH "/mnt/sda/ocarina-autostart"   /* Linux program or script run at boot when present */
-
-/* ── User-space stack layout (shared by all personalities) ─────────────── */
-#define USER_STACK_PAGES 8ULL
-#define USER_STACK_TOP   0x00007FFFFFFFF000ULL
-#define USER_STACK_BASE  (USER_STACK_TOP - USER_STACK_PAGES * 4096ULL)
-
-/* ── Trampolines ────────────────────────────────────────────────────────── */
-static void windows_userspace_trampoline(void) {
-    thread_t  *t    = sched_current();
-    process_t *proc = t->process;
-    vmm_switch_pagemap(proc->pagemap);
-    uint64_t rip = t->user_rip, rsp = t->user_rsp;
-    t->user_rip = 0; t->user_rsp = 0;
-    serial_puts("[PE] entry=0x"); serial_hex64(rip); serial_puts("\n");
-    linux_enter_userspace(rip, rsp, 0x202);
-}
-
-static void macos_userspace_trampoline(void) {
-    thread_t  *t    = sched_current();
-    process_t *proc = t->process;
-    vmm_switch_pagemap(proc->pagemap);
-    uint64_t rip = t->user_rip, rsp = t->user_rsp;
-    t->user_rip = 0; t->user_rsp = 0;
-    serial_puts("[Mach] entry=0x"); serial_hex64(rip); serial_puts("\n");
-    linux_enter_userspace(rip, rsp, 0x202);
-}
-
-/* ── Process launchers ──────────────────────────────────────────────────── */
-static void map_user_stack(pagemap_t *pm) {
-    for (uint64_t i = 0; i < USER_STACK_PAGES; i++) {
-        void *phys = pmm_alloc();
-        if (!phys) return;
-        uint64_t virt = USER_STACK_BASE + i * 4096ULL;
-        vmm_map_page(pm, virt, (uint64_t)phys, VMM_USER | VMM_WRITABLE | VMM_NX);
-        uint64_t *kv = phys_to_virt((uint64_t)phys);
-        for (int j = 0; j < 512; j++) kv[j] = 0;
-    }
-}
 
 /* Starts a Linux program (Limine modules live in /boot, see below) with the default environment. */
 static void linux_start(const char *path) {
@@ -104,35 +61,55 @@ static void linux_start(const char *path) {
     linux_spawn(path, arguments, environment);
 }
 
-static void windows_exec(const void *pe_data, size_t pe_size) {
-    process_t *proc = process_create(PERSONALITY_WINDOWS);
-    if (!proc) return;
-    pe_load_result_t res;
-    if (pe_load(pe_data, pe_size, proc->pagemap, &res) != 0) return;
-    map_user_stack(proc->pagemap);
-    proc->pdata.windows.handle_table = handle_table_create();
-    proc->pdata.windows.image_base   = res.image_base;
-    thread_t *t = thread_create(proc, windows_userspace_trampoline);
-    if (!t) return;
-    t->user_rip = res.entry;
-    t->user_rsp = USER_STACK_TOP - 16ULL;
-    sched_add_thread(t);
-    serial_puts("[PE] Windows ELF queued.\n");
+/* ── NT and Mach processes: image, stack and one thread ─────────────────── */
+#define FOREIGN_STACK_PAGES        8
+#define FOREIGN_STACK_START_OFFSET 16      /* RSP at entry, 16-byte aligned below the stack top */
+#define USER_RFLAGS_INTERRUPTS_ON  0x202
+
+typedef struct foreign_personality {
+    personality_t personality;
+    memory_tag_t  stack_tag;   /* the stack is charged like the image */
+    int         (*load)(const void *data, size_t size, pagemap_t *pagemap, uint64_t *entry);
+} foreign_personality_t;
+
+static const foreign_personality_t windows_personality = { PERSONALITY_WINDOWS, MEMORY_TAG_WINDOWS, pe_load };
+static const foreign_personality_t macos_personality   = { PERSONALITY_MACOS,   MEMORY_TAG_MACOS,   macho_load };
+
+static void foreign_userspace_trampoline(void) {
+    thread_t *thread = sched_current();
+    vmm_switch_pagemap(thread->process->pagemap);
+    uint64_t rip = thread->user_rip, rsp = thread->user_rsp;
+    thread->user_rip = 0;
+    thread->user_rsp = 0;
+    linux_enter_userspace(rip, rsp, USER_RFLAGS_INTERRUPTS_ON);
 }
 
-static void macos_exec(const void *data, size_t size) {
-    process_t *proc = process_create(PERSONALITY_MACOS);
-    if (!proc) return;
-    macho_load_result_t res;
-    if (macho_load(data, size, proc->pagemap, &res) != 0) return;
-    map_user_stack(proc->pagemap);
-    proc->pdata.macos.mmap_next = 0x7F0000000000ULL;
-    thread_t *t = thread_create(proc, macos_userspace_trampoline);
-    if (!t) return;
-    t->user_rip = res.entry;
-    t->user_rsp = USER_STACK_TOP - 16ULL;
-    sched_add_thread(t);
-    serial_puts("[Mach] macOS ELF queued.\n");
+/* The entry point is checked once here: IRETQ to a RIP outside user space would fault in ring 0 (SEC-1). */
+static thread_t *foreign_thread_create(process_t *process, const foreign_personality_t *personality,
+                                       const struct limine_file *module) {
+    uint64_t entry = 0;
+    if (personality->load(module->address, (size_t)module->size, process->pagemap, &entry) < 0) return NULL;
+    if (!user_range_valid(entry, 1)) return NULL;
+    vmm_page_range_t stack = { USER_STACK_TOP - FOREIGN_STACK_PAGES * VMM_PAGE_SIZE, FOREIGN_STACK_PAGES,
+                               VMM_USER | VMM_WRITABLE | VMM_NX, personality->stack_tag };
+    if (vmm_map_zeroed_pages(process->pagemap, &stack) < 0) return NULL;
+    thread_t *thread = thread_create(process, foreign_userspace_trampoline);
+    if (!thread) return NULL;
+    thread->user_rip = entry;
+    thread->user_rsp = USER_STACK_TOP - FOREIGN_STACK_START_OFFSET;
+    return thread;
+}
+
+static void foreign_process_start(const foreign_personality_t *personality, const struct limine_file *module) {
+    process_t *process = process_create(personality->personality);
+    if (!process) return;
+    thread_t *thread = foreign_thread_create(process, personality, module);
+    if (thread) {
+        sched_add_thread(thread);
+        return;
+    }
+    serial_puts("[PROC] PE or Mach-O module not started: bad image or out of memory\n");
+    process_release(process);
 }
 
 /* ── Module helper ──────────────────────────────────────────────────────── */
@@ -154,9 +131,16 @@ static void userspace_launch(void) {
     linux_start("/boot/hello");
     /* A disk can carry a boot script (used by make test, see docs/filesystems.md). */
     vnode_t *autostart;
-    if (vfs_lookup(AUTOSTART_PATH, &autostart) == 0) linux_start(AUTOSTART_PATH);
-    if ((module = get_module(1))) windows_exec(module->address, (size_t)module->size);
-    if ((module = get_module(2))) macos_exec(module->address, (size_t)module->size);
+    if (vfs_lookup(AUTOSTART_PATH, &autostart) == 0) {
+        vnode_release(autostart);
+        linux_start(AUTOSTART_PATH);
+    }
+    /* wintest.exe twice: the boot test checks that handles never cross processes. */
+    if ((module = get_module(1))) {
+        foreign_process_start(&windows_personality, module);
+        foreign_process_start(&windows_personality, module);
+    }
+    if ((module = get_module(2))) foreign_process_start(&macos_personality, module);
     /* DRM/KMS + virgl and ALSA smoke tests (see docs/drivers/graphics.md, docs/drivers/audio.md) */
     linux_start("/boot/drm_test");
     linux_start("/boot/alsa_test");
@@ -167,7 +151,7 @@ static void userspace_launch(void) {
 
 
 /* ── Kernel entry point ─────────────────────────────────────────────────── */
-void kmain(void) {
+void __attribute__((no_stack_protector)) kmain(void) {
     serial_init();
     fb_set_silent(1);
     boot_parameters_parse();
@@ -175,11 +159,14 @@ void kmain(void) {
     /* ── Hardware init ──────────────────────────────────────────────── */
     if (!limine_memmap_request.response) kernel_panic("no memory map from the bootloader");
     if (!limine_hhdm_request.response) kernel_panic("no higher-half direct map from the bootloader");
+    if (!LIMINE_BASE_REVISION_SUPPORTED) kernel_panic("the bootloader does not support Limine base revision 3");
 
     pmm_init(limine_memmap_request.response, limine_hhdm_request.response->offset);
     vmm_init(limine_hhdm_request.response->offset);
+    kernel_stack_initialize();
     cpu_initialize_current(0);
     idt_initialize();
+    exception_table_initialize();
     heap_init();
 
     /* ── Interrupt controllers and system tick (ACPI MADT → LAPIC + IOAPIC) ── */
@@ -187,6 +174,8 @@ void kmain(void) {
     local_apic_initialize_bootstrap(acpi_platform()->local_apic_physical_address);
     io_apic_initialize();
     system_timer_initialize();
+    random_initialize();
+    stack_protector_initialize();
     tlb_initialize();
     sched_init();
     if (boot_parameters.smp_disabled) serial_puts("[SMP] disabled by command line\n");
@@ -206,6 +195,7 @@ void kmain(void) {
     boot_splash_step(5, "Initializing display...");
 
     pci_initialize();
+    acpi_interpreter_initialize();   /* before any driver: INTx routing needs the _PRT tables */
     if (boot_parameters.mode_setting_disabled) serial_puts("[GPU] nomodeset: no GPU driver, the firmware framebuffer stays\n");
     else virtio_gpu_init();   /* no-op if no virtio-gpu device */
     boot_splash_step(10, "Detecting graphics adapter...");
@@ -256,10 +246,9 @@ void kmain(void) {
     (void)tmp_dir;
     if (etc_dir) {
         ramfs_create_file(etc_dir, "hostname", "ocarina\n", 8);
+        /* /etc/resolv.conf comes from the DHCP lease (kernel/net/core/dhcp.c). */
         ramfs_create_file(etc_dir, "hosts",
-            "127.0.0.1 localhost\n::1 localhost\n10.0.2.15 ocarina\n", 52);
-        ramfs_create_file(etc_dir, "resolv.conf",
-            "nameserver 10.0.2.3\n", 20);
+            "127.0.0.1 localhost\n127.0.1.1 ocarina\n::1 localhost\n", 52);
         ramfs_create_file(etc_dir, "nsswitch.conf",
             "hosts: files dns\npasswd: files\ngroup: files\n", 45);
         ramfs_create_file(etc_dir, "ld.so.conf",
@@ -290,12 +279,6 @@ void kmain(void) {
     }
     boot_splash_step(66, "Loading shared libraries...");
 
-    ipc_bridge_init();
-    boot_splash_step(72, "IPC bridge...");
-
-    mach_syscall_init();
-    boot_splash_step(76, "macOS Mach-O personality...");
-
     /* Storage and audio drivers sleep on their completion interrupts (see docs/drivers/storage.md). */
     ata_initialize();
     ahci_initialize();
@@ -318,7 +301,9 @@ void kmain(void) {
     else if (linux_compatibility_initialize) linux_compatibility_initialize();
     else serial_puts("[linux] driver compatibility layer: no Linux drivers built in\n");
 
+    vmm_check_kernel_mappings();
     serial_puts("[OcarinaOs] All subsystems ready.\n");
+    stack_self_test_start();
     boot_splash_step(100, "Starting userspace...");
 
     userspace_launch();

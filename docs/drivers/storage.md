@@ -6,6 +6,8 @@ Phase H3. Code: `kernel/block/`, `hal/storage/`. Status matrix: [../hardware.md]
 Every disk driver fills a `block_device_t` (name, driver name, sector size, sector count, read/write/flush callbacks,
 optional `maximum_sectors_per_transfer`) and calls `block_device_register`. The layer:
 
+- rejects a disk whose sector size is not 512, 1024, 2048 or 4096 bytes (`[block] nvme2n1: sector size 65536 not
+  supported, rejected`), so no file system or bounce-buffer split ever sees an odd size;
 - keeps up to 64 devices (disks and partitions) in slots that never move, finds them by name (`block_device_find`,
   which also rejects duplicate names) and lists them with `block_device_count` / `block_device_at`;
 - names disks like Linux: `sda`, `sdb` (ATA, AHCI and USB mass storage), `nvme0n1` (NVMe controller 0, namespace 1),
@@ -55,18 +57,44 @@ so the bounce buffer, flush and hot-unplug work unchanged. Names follow Linux: `
 ## Interrupts (S7)
 AHCI, NVMe and virtio-blk get their interrupt from `pci_attach_interrupt` or `virtio_transport_attach_interrupt`
 ([platform.md](platform.md#msi-and-msi-x-for-drivers)). Each driver has one place that waits for a completion
-(`ahci_issue`, `nvme_execute`, `virtio_block_request`). It submits the command, then sleeps on the controller's wait
-queue with the command timeout as the deadline. The interrupt handler acknowledges the device (AHCI `IS`/`PxIS`
+(`ahci_issue`, `nvme_execute`, `virtio_block_request`). It submits the command, then calls the shared
+`block_command_wait`, which sleeps on the controller's wait queue with a 5 s deadline. The interrupt handler acknowledges the device (AHCI `IS`/`PxIS`
 collected per port, NVMe masks vector 0 through `INTMS` when it is not on MSI-X, virtio reads nothing on MSI-X and the
 ISR register on INTx) and wakes the queue. Without any interrupt (`PCI_INTERRUPT_NONE`) the waiter re-checks once per
 tick instead.
+
+## Command timeouts
+A command that times out may still be owned by the device, which could later DMA into a buffer that has been
+reused. So a driver never returns from a timeout while the device can still touch the buffer:
+
+- **AHCI:** stops the port's command list (`PxCMD.ST` cleared, wait for `CR` to clear), resets the link with a
+  COMRESET (`PxSCTL.DET`), and starts the port again. A device error (`TFES`) gets the same recovery.
+- **NVMe:** completions are matched by command identifier, and stale ones from an earlier command are skipped. On a
+  timeout the controller is reset (`CC.EN = 0` ends every outstanding command), the I/O queues are created again
+  (`[NVMe] controller reset done, queues rebuilt`), and the command is retried once, like Linux `nvme_retry_req`
+  does for commands a reset cancelled. If the reset fails, the controller is disabled and later commands fail at once.
+  `make test` step 17 boots with `ocarina.self_test=faults`: the driver writes the first I/O command to the queue
+  without ringing the doorbell, so the controller never sees it, the command times out after 5 s, and the retried
+  read after the reset must return the disk's signature.
+- **virtio-blk:** the device is reset (status 0, which stops all queue access) and the disk goes offline.
+- **ATA PIO:** after the soft reset at boot the driver sleeps until the drive leaves BSY (up to 31 s, the ATA limit),
+  because QEMU finishes the reset later and drops an IDENTIFY sent before. Data transfers poll with a 1 s limit. `FLUSH CACHE` sleeps a tick between status checks for up to
+  30 s (Linux's command timeout), because the drive (or QEMU's host `fdatasync`) may write back a large cache.
+- If a device cannot be stopped, the driver returns `BLOCK_TRANSFER_DEVICE_STUCK`. The block layer then leaves the
+  64 KiB bounce buffer to the device and allocates a new one, and the driver fails every later request at once.
+
+USB mass storage does the same through xHCI: a timed-out transfer stops its endpoint and moves the dequeue pointer
+past it before the buffer is released, and a timed-out command aborts the command ring
+([usb.md](usb.md)).
 
 Slow state changes that raise no interrupt (controller reset, port spin-up, BIOS handoff) use `SLEEP_UNTIL` from
 `hal/cpu/poll.h`, which sleeps one tick between checks. `POLL_UNTIL` (port 0x80 delays, about 1 µs each) is left only
 for short register handshakes and for code that runs before the scheduler.
 
 DMA memory comes from `dma_allocate` (`kernel/mm/dma.c`): zeroed, physically contiguous pages reached through the
-HHDM. Descriptor writes are ordered before the doorbell with `dma_memory_barrier`.
+HHDM. Descriptor writes are ordered before the doorbell with `dma_memory_barrier`. Never hand a stack buffer to a
+device or to `virt_to_phys`: kernel stacks live outside the HHDM ([../security.md](../security.md#kernel-stacks-sec-7)).
+`block_read` and `block_write` accept any kernel buffer, stack included, because they copy through the bounce buffer.
 
 ## ATA PIO (`hal/storage/ata.c`)
 Primary legacy IDE channel (ports 0x1F0/0x3F6), master and slave, 28-bit LBA, 512-byte sectors, at most 255
@@ -90,12 +118,14 @@ Not yet: ATAPI (CD-ROM), NCQ, multiple slots, port multipliers, hot plug, 32-bit
    admin queue pair, set `CC` (enable, 64-byte SQ entries, 16-byte CQ entries, 4 KiB pages), wait for `RDY`.
 3. Identify Controller (model, MDTS, namespace count), then Create I/O Completion Queue and Create I/O Submission
    Queue (queue 1, 16 entries, physically contiguous).
-4. Identify Namespace for each namespace up to 8: size and the active LBA format give sector count and size.
+4. Identify Namespace for each namespace up to 8: size and the active LBA format give sector count and size
+   (`LBADS` outside 9..31 is rejected; the block layer then rejects any size other than 512 to 4096).
 5. READ/WRITE use PRP1/PRP2; a transfer longer than two pages uses the controller's PRP list page. The transfer
    limit is the smaller of MDTS and one PRP list page.
 
 Completion: the I/O completion queue is created with interrupts enabled on vector 0. The waiter checks the phase bit
-of the next completion entry after each wake-up, then advances the CQ head doorbell.
+of the next completion entry after each wake-up, skips entries whose command identifier is not the one it waits for,
+then advances the CQ head doorbell. On a shared INTx line the handler acts only when a completion is pending.
 
 ## virtio-blk (`hal/storage/virtio_block.c`)
 Matches 1AF4:1042 (modern) and 1AF4:1001 (transitional, as on QEMU's q35 root bus) and uses only the modern

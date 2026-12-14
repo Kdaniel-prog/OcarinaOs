@@ -7,7 +7,7 @@
 void kernel_panic(const char *format, ...) __attribute__((noreturn, format(printf, 1, 2)));
 /* Same for an unhandled CPU exception, with the full trap frame; fault_address is CR2 for page faults. */
 void kernel_panic_exception(const trap_frame_t *frame, uint64_t fault_address) __attribute__((noreturn));
-/* A ring-3 fault no personality handled: log it and end the thread, the rest of the system keeps running. */
+/* A ring-3 fault no personality handled: log it and end the process, the rest of the system keeps running. */
 void user_fault_terminate(const trap_frame_t *frame, uint64_t fault_address) __attribute__((noreturn));
 
 /* For the NMI handler: another CPU panics and asked this one to stop. */

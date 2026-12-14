@@ -10,6 +10,7 @@ the row when they leave. The *About* page in Settings will show this list (phase
 | [Limine](https://github.com/limine-bootloader/limine) | Bootloader (BIOS + UEFI), `limine.h` boot protocol header | Mintsuki and contributors | BSD-2-Clause |
 | [GNU C Library](https://www.gnu.org/software/libc/) | `libc.so.6`, `ld-linux-x86-64.so.2` boot modules for Linux programs (taken from the Ubuntu packages at build time) | Free Software Foundation and contributors | LGPL-2.1-or-later |
 | Linux ALSA and evdev user-space ABI (`<sound/asound.h>`, `<linux/input.h>` layouts and ioctl numbers), rewritten in `hal/audio/alsa_uapi.h` and `hal/input/evdev.c` | Binary compatibility with alsa-lib, PipeWire, SDL and libevdev | Linus Torvalds and the Linux contributors | GPL-2.0 WITH Linux-syscall-note |
+| [uACPI](https://github.com/uACPI/uACPI) 7.0.0 (vendored unchanged in `third_party/uacpi/`) | AML interpreter: ACPI namespace, PCI `_PRT` interrupt routing | Daniil Tatianin and the uACPI contributors | MIT |
 | UI font atlases `include/assets/fonts/font14.h`, `font22.h` | Kernel and early UI text | **Unknown source font; verify or re-bake from Inter before release** | to be checked |
 
 ## Fetched at build time, never committed
@@ -23,6 +24,7 @@ the row when they leave. The *About* page in Settings will show this list (phase
 | [stb_truetype](https://github.com/nothings/stb) | `tools/bakefont` glyph rasterizer | Sean Barrett | Public domain / MIT |
 | [BusyBox](https://busybox.net), [dosfstools](https://github.com/dosfstools/dosfstools), [mtools](https://www.gnu.org/software/mtools/) | Test disks in `make test` (Ubuntu packages) | their authors | GPL-2.0 / GPL-3.0 / GPL-3.0 |
 | [Mesa](https://mesa3d.org), [libglvnd](https://gitlab.freedesktop.org/glvnd/libglvnd), [Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader), [LLVM](https://llvm.org), [glslang](https://github.com/KhronosGroup/glslang), [dash](http://gondor.apana.org.au/~herbert/dash/), with their Ubuntu runtime dependencies | Step-13 Mesa test disk in `make test` (Ubuntu packages) | their authors | MIT / MIT-style / Apache-2.0 / Apache-2.0 with LLVM exception / BSD-3-Clause and others / BSD-3-Clause |
+| [cppcheck](https://cppcheck.sourceforge.io), [Sparse](https://sparse.docs.kernel.org), [Clang and libFuzzer](https://llvm.org) | `make analyze` and `make fuzz-*` (Ubuntu packages) | Daniel Marjamaki and contributors; Linus Torvalds, Josh Triplett and contributors; LLVM contributors | GPL-3.0-or-later / MIT / Apache-2.0 with LLVM exception |
 | [QEMU](https://www.qemu.org), [OVMF](https://github.com/tianocore/edk2) | Running the smoke tests | QEMU and TianoCore contributors | GPL-2.0 / BSD-2-Clause-Patent |
 
 ## Design documents (`docs/design/`, not shipped)

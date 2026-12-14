@@ -42,6 +42,9 @@ extern volatile uint64_t tick_count;
 #define XHCI_OPERATIONAL_USBCMD      0x00
 #define XHCI_OPERATIONAL_USBSTS      0x04
 #define XHCI_OPERATIONAL_CRCR        0x18
+#define XHCI_CRCR_COMMAND_ABORT      (1u << 2)
+#define XHCI_CRCR_RING_RUNNING       (1u << 3)
+#define XHCI_COMPLETION_DEVICE_GONE  19      /* Context State Error: reported to transfers cut off by a slot teardown */
 #define XHCI_OPERATIONAL_DCBAAP      0x30
 #define XHCI_OPERATIONAL_CONFIG      0x38
 #define XHCI_OPERATIONAL_PORTS       0x400
@@ -100,7 +103,7 @@ extern volatile uint64_t tick_count;
 enum {
     TRB_NORMAL = 1, TRB_SETUP = 2, TRB_DATA = 3, TRB_STATUS = 4, TRB_LINK = 6,
     TRB_ENABLE_SLOT = 9, TRB_DISABLE_SLOT = 10, TRB_ADDRESS_DEVICE = 11, TRB_CONFIGURE_ENDPOINT = 12,
-    TRB_EVALUATE_CONTEXT = 13, TRB_RESET_ENDPOINT = 14, TRB_SET_DEQUEUE_POINTER = 16,
+    TRB_EVALUATE_CONTEXT = 13, TRB_RESET_ENDPOINT = 14, TRB_STOP_ENDPOINT = 15, TRB_SET_DEQUEUE_POINTER = 16,
     TRB_TRANSFER_EVENT = 32, TRB_COMMAND_COMPLETION = 33, TRB_PORT_STATUS_CHANGE = 34,
 };
 
@@ -156,6 +159,8 @@ typedef struct {
     void *callback_context;
     uint64_t pending_trb_physical;
     uint32_t pending_length;
+    uint64_t data_stage_trb_physical;
+    uint32_t data_stage_residual;
 } xhci_endpoint_t;
 
 typedef struct {
@@ -186,6 +191,7 @@ struct xhci_controller {
     int      command_busy;
     uint8_t  command_completion_code;
     uint8_t  command_slot_id;
+    uint64_t command_trb_physical;      /* only the completion that points at this TRB ends the running command */
     int      processing_events;
     pci_interrupt_mode_t interrupt_mode;
     uint32_t port_changes[8];
@@ -310,8 +316,12 @@ static void handle_transfer_event(xhci_controller_t *controller, uint64_t trb_ph
     uint8_t completion_code = (uint8_t)(status >> 24);
     int succeeded = completion_code == XHCI_COMPLETION_SUCCESS || completion_code == XHCI_COMPLETION_SHORT_PACKET;
     /* A success belongs to the TD's last TRB; an error may come from any TRB of the TD. */
+    if (endpoint->callback && completion_code == XHCI_COMPLETION_SHORT_PACKET && trb_physical == endpoint->data_stage_trb_physical) {
+        endpoint->data_stage_residual = status & 0xFFFFFF;   /* a short control data stage still runs its status stage */
+        return;
+    }
     if (!endpoint->callback || (succeeded && trb_physical != endpoint->pending_trb_physical)) return;
-    uint32_t residual = status & 0xFFFFFF;
+    uint32_t residual = (status & 0xFFFFFF) + endpoint->data_stage_residual;
     uint32_t transferred = residual < endpoint->pending_length ? endpoint->pending_length - residual : 0;
     xhci_transfer_callback_t callback = endpoint->callback;
     endpoint->callback = NULL;
@@ -322,6 +332,7 @@ static void handle_event(xhci_controller_t *controller, volatile xhci_trb_t *eve
     uint32_t control = event->control;
     switch (TRB_TYPE_OF(control)) {
     case TRB_COMMAND_COMPLETION:
+        if (event->parameter != controller->command_trb_physical) break;
         controller->command_completion_code = (uint8_t)(event->status >> 24);
         controller->command_slot_id = (uint8_t)(control >> 24);
         controller->command_done = 1;
@@ -416,15 +427,24 @@ static int command_ring_free(void *context) {
     return !((xhci_controller_t *)context)->command_busy;
 }
 
+/* xHCI 1.2 section 4.6.1.2: Command Abort stops the command ring; a late completion of the aborted TRB then matches nothing. */
+static void command_ring_abort(xhci_controller_t *controller) {
+    volatile uint8_t *operational = controller->operational_registers;
+    register_write64(operational, XHCI_OPERATIONAL_CRCR, XHCI_CRCR_COMMAND_ABORT);
+    uint64_t deadline = tick_count + XHCI_TIMEOUT_COMMAND_TICKS;
+    while ((register_read32(operational, XHCI_OPERATIONAL_CRCR) & XHCI_CRCR_RING_RUNNING) && tick_count < deadline) xhci_sleep_ticks(1);
+}
+
 static int command_execute(xhci_controller_t *controller, uint64_t parameter, uint32_t control, uint8_t *slot_id_out) {
     uint64_t deadline = tick_count + XHCI_TIMEOUT_COMMAND_TICKS;
     while (controller->command_busy)
         if (!wait_queue_wait_timeout(&event_wait_queue, command_ring_free, controller, deadline)) return -1;
     controller->command_busy = 1;
     controller->command_done = 0;
-    ring_enqueue(&controller->command_ring, parameter, 0, control);
+    controller->command_trb_physical = ring_enqueue(&controller->command_ring, parameter, 0, control);
     controller->doorbells[0] = 0;
     int result = xhci_wait_for_flag(&controller->command_done, XHCI_TIMEOUT_COMMAND_TICKS);
+    if (result != 0) command_ring_abort(controller);
     controller->command_busy = 0;
     wait_queue_wake_all(&event_wait_queue);
     if (result != 0) {
@@ -441,13 +461,24 @@ static int command_execute(xhci_controller_t *controller, uint64_t parameter, ui
     return 0;
 }
 
-/* A stalled or failed endpoint halts; Reset Endpoint plus a new dequeue pointer makes it usable again. */
-static int endpoint_recover(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_index) {
+static int endpoint_dequeue_skip(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_index) {
     xhci_endpoint_t *endpoint = &controller->slots[slot_id]->endpoints[endpoint_index];
-    if (command_execute(controller, 0, TRB_TYPE(TRB_RESET_ENDPOINT) | TRB_SLOT(slot_id) | TRB_ENDPOINT(endpoint_index), NULL) != 0)
-        return -1;
     return command_execute(controller, ring_dequeue_pointer(&endpoint->ring),
                            TRB_TYPE(TRB_SET_DEQUEUE_POINTER) | TRB_SLOT(slot_id) | TRB_ENDPOINT(endpoint_index), NULL);
+}
+
+/* A stalled or failed endpoint halts; Reset Endpoint plus a new dequeue pointer makes it usable again. */
+static int endpoint_recover(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_index) {
+    if (command_execute(controller, 0, TRB_TYPE(TRB_RESET_ENDPOINT) | TRB_SLOT(slot_id) | TRB_ENDPOINT(endpoint_index), NULL) != 0)
+        return -1;
+    return endpoint_dequeue_skip(controller, slot_id, endpoint_index);
+}
+
+/* Linux xhci_urb_dequeue: Stop Endpoint ends the timed-out TD before its buffer is reused, then the ring skips it. */
+static int endpoint_cancel(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_index) {
+    if (command_execute(controller, 0, TRB_TYPE(TRB_STOP_ENDPOINT) | TRB_SLOT(slot_id) | TRB_ENDPOINT(endpoint_index), NULL) != 0)
+        return endpoint_recover(controller, slot_id, endpoint_index);
+    return endpoint_dequeue_skip(controller, slot_id, endpoint_index);
 }
 
 /* ── Controller bring-up ──────────────────────────────────────────────────── */
@@ -685,7 +716,14 @@ static volatile uint32_t *input_slot_context_from_device(xhci_controller_t *cont
 static void slot_free(xhci_controller_t *controller, uint8_t slot_id) {
     xhci_slot_t *slot = controller->slots[slot_id];
     if (!slot) return;
-    for (int index = 0; index < XHCI_ENDPOINT_COUNT; index++) ring_destroy(&slot->endpoints[index].ring);
+    for (int index = 0; index < XHCI_ENDPOINT_COUNT; index++) {
+        xhci_endpoint_t *endpoint = &slot->endpoints[index];
+        xhci_transfer_callback_t callback = endpoint->callback;
+        endpoint->callback = NULL;
+        // A waiter still sleeping on this endpoint learns of the unplug now instead of touching freed memory later.
+        if (callback) callback(endpoint->callback_context, XHCI_COMPLETION_DEVICE_GONE, 0);
+        ring_destroy(&endpoint->ring);
+    }
     if (slot->device_context) dma_free(slot->device_context_physical, 1);
     if (slot->input_context) dma_free(slot->input_context_physical, 1);
     controller->device_context_base_array[slot_id] = 0;
@@ -814,12 +852,16 @@ static void doorbell_ring(xhci_controller_t *controller, uint8_t slot_id, uint8_
     controller->doorbells[slot_id] = endpoint_index;
 }
 
+/* The slot is looked up again after the sleep: an unplug may have freed it meanwhile. */
 static int completion_wait(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_index,
                            xhci_synchronous_completion_t *completion) {
-    xhci_endpoint_t *endpoint = &controller->slots[slot_id]->endpoints[endpoint_index];
-    if (xhci_wait_for_flag(&completion->done, XHCI_TIMEOUT_TRANSFER_TICKS) != 0) {
-        endpoint->callback = NULL;
-        return -1;
+    int timed_out = xhci_wait_for_flag(&completion->done, XHCI_TIMEOUT_TRANSFER_TICKS) != 0;
+    xhci_slot_t *slot = slot_lookup(controller, slot_id);
+    if (!slot) return -1;
+    if (timed_out) {
+        int cancelled = endpoint_cancel(controller, slot_id, endpoint_index) == 0;
+        slot->endpoints[endpoint_index].callback = NULL;
+        return cancelled ? -1 : XHCI_TRANSFER_STUCK;
     }
     if (completion->completion_code != XHCI_COMPLETION_SUCCESS && completion->completion_code != XHCI_COMPLETION_SHORT_PACKET) {
         endpoint_recover(controller, slot_id, endpoint_index);
@@ -841,16 +883,19 @@ int xhci_control_transfer(xhci_controller_t *controller, uint8_t slot_id, uint8_
     xhci_synchronous_completion_t completion = { 0, 0, 0 };
     endpoint->callback = synchronous_completion_callback;
     endpoint->callback_context = &completion;
-    endpoint->pending_length = 0;
+    endpoint->pending_length = length;
+    endpoint->data_stage_residual = 0;
+    endpoint->data_stage_trb_physical = 0;
     ring_enqueue(&endpoint->ring, setup_packet, TRB_SETUP_LENGTH,
                  TRB_TYPE(TRB_SETUP) | TRB_IMMEDIATE_DATA | (transfer_type << TRB_TRANSFER_TYPE_SHIFT));
     if (length)
-        ring_enqueue(&endpoint->ring, buffer_physical, length, TRB_TYPE(TRB_DATA) | (direction_in ? TRB_DIRECTION_IN : 0));
+        endpoint->data_stage_trb_physical = ring_enqueue(&endpoint->ring, buffer_physical, length, TRB_TYPE(TRB_DATA)
+                                                         | TRB_INTERRUPT_ON_SHORT | (direction_in ? TRB_DIRECTION_IN : 0));
     /* The status stage runs opposite to the data stage, and IN when there is no data stage. */
     endpoint->pending_trb_physical = ring_enqueue(&endpoint->ring, 0, 0, TRB_TYPE(TRB_STATUS) | TRB_INTERRUPT_ON_COMPLETION
                                                   | ((length && direction_in) ? 0 : TRB_DIRECTION_IN));
     doorbell_ring(controller, slot_id, 1);
-    return completion_wait(controller, slot_id, 1, &completion) < 0 ? -1 : length;
+    return completion_wait(controller, slot_id, 1, &completion);
 }
 
 int xhci_transfer_submit(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address,
@@ -863,6 +908,8 @@ int xhci_transfer_submit(xhci_controller_t *controller, uint8_t slot_id, uint8_t
     endpoint->callback = callback;
     endpoint->callback_context = context;
     endpoint->pending_length = length;
+    endpoint->data_stage_trb_physical = 0;
+    endpoint->data_stage_residual = 0;
     endpoint->pending_trb_physical = ring_enqueue(&endpoint->ring, buffer_physical, length,
                                                   TRB_TYPE(TRB_NORMAL) | TRB_INTERRUPT_ON_COMPLETION | TRB_INTERRUPT_ON_SHORT);
     doorbell_ring(controller, slot_id, endpoint_index);

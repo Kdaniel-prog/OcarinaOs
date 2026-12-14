@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds the step-12 test disks in <directory> (docs/testing.md): a whole-disk ext4 with the test program, a GPT disk
-# (ext4 with an unreplayed journal, exFAT, NTFS, ext4 with the error flag), an MBR disk with logical partitions and an
-# MBR disk of deliberately corrupted volumes (FS-1).
+# Builds the step-12 test disks in <directory> (docs/testing.md): a whole-disk ext4 with the test program, a fresh lazy
+# mkfs.ext4 volume to fill, a GPT disk (ext4 with an unreplayed journal, exFAT, NTFS, ext4 with the error flag, ext4 with a
+# crafted extent root), an MBR disk with logical partitions, an MBR disk of corrupted volumes (FS-1) and a 4Kn ext4 disk.
 set -eu
 cd "$(dirname "$0")/../.."
 directory=$1
@@ -33,18 +33,30 @@ read16() {  # read16 <image> <byte offset>
     od -An -tu2 -j"$2" -N2 "$1" | tr -d ' '
 }
 
+# sdb: fresh mkfs.ext4 with lazily initialized groups (BLOCK_UNINIT/INODE_UNINIT): 128 groups of 512 blocks, 16 inodes each.
+/usr/sbin/mkfs.ext4 -q -F -b 1024 -g 512 -N 2048 "$directory/filesystem-sdb.img" 64M
+
 # sda: whole-disk ext4 with the test program as autostart and a directory big enough for an htree index.
 mkdir -p "$work/sda-root/many"
+free_blocks=$(/usr/sbin/dumpe2fs -h "$directory/filesystem-sdb.img" 2>/dev/null | awk '/^Free blocks:/ { print $3 }')
+echo $((free_blocks * 1024)) >"$work/sda-root/sdb-free-bytes.txt"   # the fill test must reach 95 % of it
 gcc -static -O2 -o "$work/sda-root/ocarina-autostart" tools/test/filesystem_test.c
 for number in $(seq -w 1 300); do printf 'entry %s\n' "$number" >"$work/sda-root/many/file-$number.txt"; done
 /usr/sbin/mkfs.ext4 -q -F -d "$work/sda-root" "$directory/filesystem-sda.img" 32M
 /usr/sbin/e2fsck -fyD "$directory/filesystem-sda.img" >/dev/null 2>&1 || [ $? -le 1 ]
 
-# nvme0n1: GPT with four partitions; the primary header is damaged on purpose, so the kernel must use the backup.
+
+# nvme1n1: whole-disk ext4 with 4096-byte blocks, attached as a 4096-byte-sector (4Kn) NVMe namespace.
+mkdir -p "$work/sector-root"
+printf 'OCARINA-4KN-OK\n' >"$work/sector-root/sector4k.txt"
+/usr/sbin/mkfs.ext4 -q -F -b 4096 -d "$work/sector-root" "$directory/filesystem-4kn.img" 16M
+truncate -s 4M "$directory/filesystem-64k.img"   # nvme2n1: 65536-byte sectors, which the block layer must reject
+
+# nvme0n1: GPT with five partitions; the primary header is damaged on purpose, so the kernel must use the backup.
 rm -f "$directory/filesystem-nvme.img" "$directory/filesystem-vda.img" "$directory/filesystem-vdb.img"   # sgdisk refuses to overwrite an old GPT
 truncate -s 64M "$directory/filesystem-nvme.img"
 /usr/sbin/sgdisk -n 1:2048:34815 -t 1:8300 -n 2:34816:67583 -t 2:0700 -n 3:67584:100351 -t 3:0700 \
-    -n 4:100352:116735 -t 4:8300 "$directory/filesystem-nvme.img" >/dev/null
+    -n 4:100352:116735 -t 4:8300 -n 5:116736:124927 -t 5:8300 "$directory/filesystem-nvme.img" >/dev/null
 mkdir -p "$work/replay-root"
 printf 'OCARINA-JOURNAL-REPLAY-NO\n' >"$work/replay-root/replay.txt"
 /usr/sbin/mkfs.ext4 -q -F -d "$work/replay-root" "$work/replay.img" 16M
@@ -68,7 +80,18 @@ place "$directory/filesystem-nvme.img" "$work/ntfs.img" 67584
 /usr/sbin/mkfs.ext4 -q -F "$work/errors.img" 8M
 /usr/sbin/debugfs -w -R 'ssv state 2' "$work/errors.img" >/dev/null 2>&1
 place "$directory/filesystem-nvme.img" "$work/errors.img" 100352
-printf 'X' | dd of="$directory/filesystem-nvme.img" bs=1 seek=$((sector_bytes + 16)) conv=notrunc status=none
+# Partition 5: an unlinked file on the orphan list whose extent root claims 200 entries (4 fit): mount must refuse to write.
+mkdir -p "$work/crafted-root"
+printf 'crafted\n' >"$work/crafted-root/crafted.txt"
+/usr/sbin/mkfs.ext4 -q -F -d "$work/crafted-root" "$work/crafted.img" 4M
+crafted_inode=$(/usr/sbin/debugfs -R 'stat crafted.txt' "$work/crafted.img" 2>/dev/null | awk '/^Inode:/ { print $2; exit }')
+printf 'sif crafted.txt block[0] 0x00C8F30A\nsif crafted.txt links_count 0\nssv last_orphan %s\n' "$crafted_inode" \
+    >"$work/crafted-commands"
+/usr/sbin/debugfs -w -f "$work/crafted-commands" "$work/crafted.img" >/dev/null 2>&1
+place "$directory/filesystem-nvme.img" "$work/crafted.img" 116736
+# Inverting the stored header CRC always breaks it; a fixed byte would be a no-op when the CRC already holds it.
+gpt_header_crc_offset=$((sector_bytes + 16))
+patch16 "$directory/filesystem-nvme.img" $gpt_header_crc_offset $(( $(read16 "$directory/filesystem-nvme.img" $gpt_header_crc_offset) ^ 0xFFFF ))
 
 # vda: MBR with a primary FAT16 partition and an extended partition holding two logical ext2 partitions.
 truncate -s 40M "$directory/filesystem-vda.img"

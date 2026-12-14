@@ -10,7 +10,8 @@ Every CPU has a `per_cpu_t` (`hal/cpu/per_cpu.h`) in `per_cpu_blocks[]`, reached
 idle flag and the active page map. `cpu_initialize_current(index)` (`hal/cpu/cpu.c`) does the same setup on the
 bootstrap CPU and on every application processor (AP): EFER.SCE/NXE, CR4.OSFXSR, its own GDT + TSS, the IDT, GS base,
 the syscall MSRs. It also has two empty hooks, one for a microcode update (backlog INST-2) and one for the
-machine-check banks (REL-3). `gdt_set_tss_rsp0(cpu, stack)` updates only that CPU's TSS. The LAPIC LVTs of each CPU
+machine-check banks (REL-3). `gdt_set_tss_rsp0(cpu, stack)` updates only that CPU's TSS. Each TSS also gets three
+interrupt stacks (IST 1-3, guarded kernel stacks) for #DF, NMI and #MC, see [security.md](security.md#kernel-stacks-sec-7). The LAPIC LVTs of each CPU
 are set by `local_apic_initialize_application_processor()` and the LAPIC timer by
 `system_timer_initialize_application_processor()`.
 
@@ -74,7 +75,24 @@ There is no periodic rebalancing between busy CPUs yet; wake-up placement and id
 `schedule()` (state already `THREAD_BLOCKED`, `on_cpu` still set) sees the permit and does not sleep, so a wake-up is
 never lost. The run queue lock is held across `context_switch` and released by the incoming thread
 (`finish_switch`), which also clears the outgoing thread's `on_cpu`. A thread is only freed after it is `THREAD_DEAD`
-and off every CPU (`sched_thread_finished`).
+and off every CPU: see Thread teardown.
+
+### Thread teardown
+A dying thread sets `THREAD_DEAD` and switches away (`thread_exit`). The incoming thread's `finish_switch` clears the
+dead thread's `on_cpu` and then pushes it onto a lock-free finished list (Linux `finish_task_switch`); the kernel
+services thread (`KERNEL_SERVICE_REAP`) frees it under the kernel lock. Every process ends in `process_release`
+(personality hook, user pages and page tables, PCB): kernel, NT and Mach processes with their last freed thread.
+A Linux process is reference-counted (one reference for its zombie, one per thread not yet freed); its address space
+goes with its last freed thread, when no CPU can still have its page map loaded (Linux `mmdrop`). `execve` kills the other threads and waits on
+`thread_released` until they are freed; a second concurrent `execve` gets `-EAGAIN` (Linux `de_thread`).
+
+### Wait queues, timers and IPIs
+Wait-queue entries live on the waiter's stack. Exclusive waiters queue at the tail and `wait_queue_hand_off` wakes
+only the first one with the resource granted, so a sleep-lock release wakes one waiter in FIFO order.
+`timer_event_cancel` also waits for an `expire()` running on another CPU (Linux `del_timer_sync`), so never call it
+from `expire()`. `local_apic_send_ipi` writes the ICR with interrupts off (an interrupt between the two xAPIC writes
+would redirect the IPI). `system_timer_delay_microseconds` is the one short delay (TSC clock after calibration,
+port 0x80 before), used by `poll.h` and the Linux driver shim.
 
 ### Preemption and the interrupt flag
 The kernel is not preemptible. A thread is preempted when it returns to ring 3 (syscall or interrupt return), when
@@ -89,7 +107,9 @@ with its own sleep lock (see below).
 ## TLB shootdown (`hal/cpu/tlb.c`)
 `tlb_shootdown_page(pagemap, address)` flushes the page locally if the page map is active, then sends vector 0xF2 to
 every other online CPU that is not idle and spins until each has run `invlpg` (only if its CR3 matches). Idle CPUs run
-the kernel page map, so they need no IPI. `address_space.c` calls it for `munmap`, `mprotect` and the PTE updates of
+the kernel page map, so they need no IPI. `tlb_shootdown_kernel()` is for kernel-half changes that every page map
+shares: every other online CPU, idle ones included, reloads CR3 (kernel stacks are mapped without the global bit). It
+runs once per 32 freed kernel stacks. `address_space.c` calls it for `munmap`, `mprotect` and the PTE updates of
 the page-fault handler. The spin is bounded by one IPI round trip. A dying process and `execve` switch to another page
 map before the old one is freed.
 
@@ -162,9 +182,6 @@ Not implemented yet. The plan:
 For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then the APs come back online.
 
 ## Known risks and gaps
-- **SEC-2 (double reads of user memory)**: syscalls read user structures in place, sometimes twice (no
-  `copy_from_user` snapshot). With threads now running on other CPUs during a syscall, another thread can change the
-  structure between the check and the use. Not fixed here; tracked as SEC-2.
 - Linux blocking (`kernel/linux/wait.c`) is still separate from `wait_queue_t`; it is protected by the kernel lock,
   and the merge (docs/linux-abi.md) is part of the Linux ABI track.
 - `timerfd`, `poll`, `epoll_wait`, `futex` timeouts still round to 10 ms ticks; only sleeps use the timer queues.
@@ -172,8 +189,11 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
 - Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
   buffers have their own sleeping locks (`kernel/lib/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
-  volume lock, never the other way round). The VFS name cache uses a spinlock. virtio-gpu commands sleep on MSI-X
+  volume lock, never the other way round). The dentry cache relies on the kernel lock and restarts its scans after anything that may sleep; the page cache uses a spinlock. virtio-gpu commands sleep on MSI-X
   too; the command page has a sleep lock (`command_lock` in `hal/display/virtio_gpu.c`, innermost, taken by DRM
-  ioctls and never held across another lock).
+  ioctls and never held across another lock). DRM takes its own sleep locks outside it (per-file `context_lock`,
+  device `mode_lock`) and reference-counts GEM objects across every sleep ([drivers/graphics.md](drivers/graphics.md)).
+  Each ALSA card has a sleep lock (`sound_card_t.lock`, taken by its ioctls, poll, open, close and service pass,
+  dropped while a PCM call waits for a period), and each HDA controller one for its verbs (innermost, taken inside the
+  card lock) ([drivers/audio.md](drivers/audio.md)).
 - Serial output from several CPUs can interleave (interrupt and exception paths print without the kernel lock).
-- Kernel threads that exit are not reaped.

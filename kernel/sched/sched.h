@@ -28,8 +28,10 @@ void      sched_block_current(uint64_t deadline);
 void      sched_wake(thread_t *thread);
 /* CPU time in nanoseconds, including the running slice when thread is the caller. */
 uint64_t  sched_thread_runtime(const thread_t *thread);
-/* Dead and switched away from, so its stack may be freed. */
-int       sched_thread_finished(const thread_t *thread);
+/* Takes the list of dead threads that have left every CPU (linked by finished_next); the caller frees them. */
+thread_t *sched_take_finished_threads(void);
+/* Called (interrupts off, no lock held) each time a thread joins that list; see docs/scheduler.md ("Thread teardown"). */
+void      sched_set_thread_finished_hook(void (*hook)(void));
 
 uint32_t sched_current_cpu(void);
 uint64_t sched_online_cpu_mask(void);
@@ -45,18 +47,32 @@ void     sched_set_user_return_hooks(int (*pending)(thread_t *thread), void (*wo
 // Assembly context switch (context_switch.asm): saves RFLAGS and callee-saved registers on the old stack.
 extern void context_switch(uint64_t *old_stack_pointer, uint64_t new_stack_pointer, uint64_t new_cr3);
 
-// Wait queues: block until condition(context) is true; drivers wake waiters from interrupt handlers.
+// Wait queues: block until condition(context) is true; drivers wake waiters from interrupt handlers (docs/scheduler.md).
+typedef struct wait_queue_entry {
+    thread_t                *thread;
+    int                    (*condition)(void *context);
+    void                    *context;
+    struct wait_queue_entry *previous, *next;
+    uint32_t                 queued;
+    uint32_t                 exclusive;   // woken one at a time by wait_queue_hand_off (Linux WQ_FLAG_EXCLUSIVE)
+    volatile uint32_t        granted;     // handed the condition by wait_queue_hand_off
+} wait_queue_entry_t;
+
 typedef struct {
-    spinlock_t lock;
-    thread_t  *head;
+    spinlock_t          lock;
+    wait_queue_entry_t *head, *tail;      // other waiters first, exclusive waiters at the tail in FIFO order
 } wait_queue_t;
 
-#define WAIT_QUEUE_INITIALIZER { SPINLOCK_INITIALIZER, NULL }
+#define WAIT_QUEUE_INITIALIZER { SPINLOCK_INITIALIZER, NULL, NULL }
 
 /* condition runs with the queue lock held and interrupts off: keep it a cheap read. */
 void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context);
 /* Same, but gives up once tick_count reaches deadline_tick (0 = never); returns the final condition value. */
 int  wait_queue_wait_timeout(wait_queue_t *queue, int (*condition)(void *context), void *context, uint64_t deadline_tick);
+/* An exclusive waiter: only wait_queue_hand_off wakes it, one waiter per call. */
+void wait_queue_wait_exclusive(wait_queue_t *queue, int (*condition)(void *context), void *context);
 void wait_queue_wake_all(wait_queue_t *queue);
+/* Wakes the first exclusive waiter with its condition granted; with none, runs no_waiter(context) under the queue lock. */
+void wait_queue_hand_off(wait_queue_t *queue, void (*no_waiter)(void *context), void *context);
 /* Sleeps until tick_count reaches deadline_tick; the idle context halts instead of blocking. */
 void sched_sleep_until(uint64_t deadline_tick);

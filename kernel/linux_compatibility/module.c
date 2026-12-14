@@ -35,10 +35,16 @@ static void initcalls_run(void *argument)
 {
     (void)argument;
     radix_tree_init();
-    linux_compatibility_workqueues_initialize();
+    if (!linux_compatibility_workqueues_initialize() || !linux_compatibility_event_thread_start()) {
+        printk(KERN_ERR "driver compatibility layer: out of memory, Linux drivers stay off\n");
+        return;
+    }
+    printk(KERN_INFO "self-test: %s\n", linux_compatibility_workqueue_self_test()
+           ? "64 workqueues ran their work on 64 worker threads" : "FAILED: 64 workqueues");
+    printk(KERN_INFO "self-test: %s\n", linux_compatibility_interrupt_self_test()
+           ? "free_irq during an interrupt storm waited for the sleeping handler" : "FAILED: free_irq during an interrupt storm");
     linux_compatibility_network_initialize();
     int delegated = linux_compatibility_pci_discover();
-    linux_compatibility_event_thread_start();
     printk(KERN_INFO "driver compatibility layer (Linux %d.%d API): %ld initcalls, %d delegated PCI devices\n",
            LINUX_VERSION_MAJOR, LINUX_VERSION_PATCHLEVEL, (long)(__initcall_end - __initcall0_start), delegated);
     for (int level = 0; level < INITCALL_LEVEL_COUNT; level++) {

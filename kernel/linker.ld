@@ -33,6 +33,13 @@ SECTIONS {
 
     . = ALIGN(0x1000);
 
+    /* Written once at boot: exception_table_initialize sorts it (hal/cpu/exception_table.c). */
+    .exception_table : {
+        exception_table_start = .;
+        KEEP(*(.exception_table))
+        exception_table_end = .;
+    } :data
+
     .data : {
         *(.data .data.*)
     } :data

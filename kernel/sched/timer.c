@@ -54,8 +54,10 @@ static void run_expired_timers(timer_queue_t *queue, uint64_t now) {
         }
         balanced_tree_remove(&queue->events, first);
         timer->queue_cpu = TIMER_EVENT_NOT_ARMED;
+        timer->running = 1;
         spinlock_release(&queue->lock);
         timer->expire(timer);
+        __atomic_store_n(&timer->running, 0, __ATOMIC_RELEASE);   // last access: a canceller may free the timer now
     }
 }
 
@@ -70,9 +72,11 @@ static void timer_interrupt(void *context) {
 void timer_event_initialize(timer_event_t *timer, void (*expire)(timer_event_t *timer)) {
     timer->expire = expire;
     timer->queue_cpu = TIMER_EVENT_NOT_ARMED;
+    timer->running = 0;
 }
 
-void timer_event_cancel(timer_event_t *timer) {
+/* Takes the timer out of its queue; a callback that already started keeps running. */
+static void timer_event_dequeue(timer_event_t *timer) {
     uint64_t flags = interrupts_save_and_disable();
     for (;;) {
         int32_t cpu = timer->queue_cpu;
@@ -90,9 +94,17 @@ void timer_event_cancel(timer_event_t *timer) {
     interrupts_restore(flags);
 }
 
+/* The wait is bounded by one callback, which runs with interrupts off and takes no sleeping lock. */
+void timer_event_cancel(timer_event_t *timer) {
+    do {
+        timer_event_dequeue(timer);
+        while (__atomic_load_n(&timer->running, __ATOMIC_ACQUIRE)) __asm__ volatile("pause");
+    } while (timer->queue_cpu != TIMER_EVENT_NOT_ARMED);
+}
+
 void timer_event_arm(timer_event_t *timer, uint64_t deadline) {
     uint64_t flags = interrupts_save_and_disable();
-    timer_event_cancel(timer);
+    timer_event_dequeue(timer);
     uint32_t cpu = per_cpu_current()->index;
     timer_queue_t *queue = &timer_queues[cpu];
     spinlock_acquire(&queue->lock);

@@ -5,10 +5,6 @@
 #include "balanced_tree.h"
 #include "timer.h"
 
-/* Kernel stack: 16 KiB, the bottom 512 bytes hold the thread's FXSAVE area. */
-#define KERNEL_STACK_PAGES 4
-#define KERNEL_STACK_SIZE  (KERNEL_STACK_PAGES * 4096ULL)
-
 // ── Personality ───────────────────────────────────────────────────────────────
 
 typedef enum {
@@ -16,7 +12,12 @@ typedef enum {
     PERSONALITY_LINUX   = 1, // ELF / Linux ABI
     PERSONALITY_WINDOWS = 2, // PE  / NT   ABI
     PERSONALITY_MACOS   = 3, // Mach-O / Mach+BSD ABI
+    PERSONALITY_COUNT
 } personality_t;
+
+#define PROCESS_EXIT_STATUS_FAULT 139   // 128 + SIGSEGV: what a shell reports for a crashed program
+
+#define THREAD_FPU_STATE_SIZE 512   // FXSAVE area
 
 // ── Thread state ──────────────────────────────────────────────────────────────
 
@@ -31,6 +32,7 @@ typedef enum {
 struct process;
 struct linux_process;
 struct linux_thread;
+struct handle_table;
 
 // ── Thread Control Block ──────────────────────────────────────────────────────
 
@@ -38,14 +40,14 @@ typedef struct thread {
     uint64_t        tid;
     volatile thread_state_t state;
     uint64_t        saved_stack_pointer; // context_switch keeps RFLAGS and callee-saved registers below it
-    uint8_t        *kernel_stack;    // points to TOP of the kernel stack
-    uint8_t        *fpu_state;       // 512-byte FXSAVE area at the bottom of the kernel stack
+    uint8_t        *kernel_stack;    // points to TOP of the kernel stack (kernel/mm/kernel_stack.c)
     uint64_t        fs_base;         // user FS base (TLS), loaded on every switch
     struct process *process;
-    struct thread  *wait_next;       // wait-queue link while THREAD_BLOCKED
+    struct thread  *finished_next;   // finished-thread list, after the last switch away (sched.c)
     struct thread  *process_next;    // next thread of the same process
     struct thread  *identifier_next; // thread-ID hash chain (process.c)
     struct linux_thread *linux_thread; // Linux personality state, NULL for other personalities
+    void           *linux_compatibility_task; // Linux driver shim: the task_struct this thread runs Linux code as
 
     // Initial user-space entry point – used once on first dispatch, then zeroed.
     uint64_t        user_rip;
@@ -70,13 +72,13 @@ typedef struct thread {
     timer_event_t   sleep_timer;          // deadline of sched_block_current
     uint32_t        kernel_lock_depth;
     struct thread  *kernel_lock_next;
+    uint8_t         fpu_state[THREAD_FPU_STATE_SIZE] __attribute__((aligned(16)));   // FXSAVE area
 } thread_t;
 
 // ── Process Control Block ─────────────────────────────────────────────────────
 
 typedef struct process {
     uint64_t        pid;
-    volatile int    zombie;          // set by thread_exit()
     int             exit_code;
     personality_t   personality;
     pagemap_t      *pagemap;
@@ -88,24 +90,25 @@ typedef struct process {
     union {
         struct linux_process *linux; // kernel/linux/task.h
         struct {
-            void    *handle_table;   // handle_table_t* – NT HANDLE table
-            void    *token;          // security token (Phase 5)
-            uint64_t image_base;     // loaded PE ImageBase
-            uint32_t exit_status;    // process exit code
+            struct handle_table *handle_table; // kernel/windows/handle.h, created by the first open
         } windows;
-        struct {
-            uint64_t mmap_next;      // anonymous mmap allocator (downward)
-        } macos;
     } pdata;
 } process_t;
 
 // ── API ───────────────────────────────────────────────────────────────────────
 
 process_t *process_create(personality_t personality);
-void       process_destroy(process_t *process);  // frees the PCB (not the pagemap); its threads are already gone
+/* The one process teardown for every personality: release hook, user pages and page tables, PCB. No thread is left. */
+void       process_release(process_t *process);
+/* Personality state that process_release frees first (the NT handle table). */
+void       process_set_release_hook(personality_t personality, void (*hook)(process_t *process));
+/* Ends the calling thread of a single-threaded NT or Mach process; the reaper then releases the process. */
+void       process_exit_current(int exit_code) __attribute__((noreturn));
 thread_t  *thread_create(process_t *proc, void (*entry)(void));
 void       thread_destroy(thread_t *thread);   // frees the TCB and kernel stack of a dead thread
-void       thread_exit(void);
+/* Frees a finished thread of a kernel, NT or Mach process; the last one takes the process along (process_release). */
+void       thread_release_finished(thread_t *thread);
+void       thread_exit(void) __attribute__((noreturn));
 /* Hashed lookups, O(1) on average; the caller checks state and personality. */
 process_t *process_find_by_id(uint64_t pid);
 thread_t  *thread_find_by_id(uint64_t tid);

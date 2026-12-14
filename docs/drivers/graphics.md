@@ -8,7 +8,8 @@ Mesa (virgl Gallium driver, venus Vulkan driver)   compositor / KMS clients
         │ DRM_IOCTL_VIRTGPU_*                            │ DRM_IOCTL_MODE_*
         ▼                                                ▼
 /dev/dri/renderD128 ─────────── kernel/drm ─────────── /dev/dri/card0
-   drm.c         core: nodes, per-process clients, ioctl dispatch, GEM handles, PRIME, events
+   drm.c         core: nodes, one drm_file per open file, ioctl dispatch, events
+   drm_gem.c     GEM objects (reference counted), per-file handles, mmap offsets, PRIME
    drm_mode.c    KMS: one CRTC/encoder/connector on scanout 0, dumb buffers, framebuffers
    drm_virtgpu.c virtio-gpu driver ioctls
         │
@@ -26,10 +27,10 @@ hal/display/virtio_gpu.c   PCI transport, control queue, 2D + virgl 3D commands
 - **Boot:** queries capsets (virgl only), the display info of scanout 0 and the EDID physical size. Then it creates
   resource 1, backs it with the firmware (GOP) framebuffer and scans it out. The resource is `pitch / 4` pixels wide,
   so host strides match the guest pitch.
-- **Commands:** `RESOURCE_CREATE_2D/3D`, `RESOURCE_ATTACH_BACKING` (one contiguous entry), `RESOURCE_UNREF`,
+- **Commands:** `RESOURCE_CREATE_2D/3D`, `RESOURCE_ATTACH_BACKING` (one entry per run, the entry table in its own descriptor as in Linux), `RESOURCE_UNREF`,
   `SET_SCANOUT`, `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`, `GET_CAPSET_INFO`, `GET_CAPSET`, `GET_EDID`,
   `CTX_CREATE/DESTROY`, `CTX_ATTACH/DETACH_RESOURCE`, `TRANSFER_TO_HOST_3D`, `TRANSFER_FROM_HOST_3D`, `SUBMIT_3D`,
-  `RESOURCE_CREATE_BLOB` (one guest memory entry), `RESOURCE_MAP_BLOB`, `RESOURCE_UNMAP_BLOB`.
+  `RESOURCE_CREATE_BLOB` (guest memory entries like attach), `RESOURCE_MAP_BLOB`, `RESOURCE_UNMAP_BLOB`.
 - **Completion:** the control queue gets MSI-X table entry 0 through `pci_attach_interrupt`. A command sleeps on a
   wait queue until the interrupt reports a used-ring entry (`[VGPU] control queue completes through MSI-X`). One
   command is in flight at a time: the kernel lock is dropped while a command sleeps ([../scheduler.md](../scheduler.md)),
@@ -44,7 +45,10 @@ The cursor queue is not used. A DRM cursor (`DRM_IOCTL_MODE_CURSOR` or a cursor 
 
 ## DRM device nodes (`kernel/drm`)
 `devfs_init` creates `/dev/dri/card0` (primary) and `/dev/dri/renderD128` (render) when the VirtIO-GPU driver is active.
-Both share one vnode op table. Render nodes reject non-render ioctls with `-EACCES`, as Linux does.
+Both share one vnode op table. Its `open` operation (called once per open file description, not for `O_PATH`) gives
+the open file its own `drm_file` and DRM file operations, like Linux `drm_open`; their release frees the `drm_file`
+state and then calls `vnode_file_release`. Page-flip events wake the file's own wait queue, which `poll` registers. Render nodes reject
+non-render ioctls with `-EACCES`, as Linux does.
 The ioctl path copies arguments like Linux `drm_ioctl`: it matches the ioctl by number, copies in/out the size encoded
 in the user's request and zero-fills the rest. Older and newer struct sizes (for example the 32/40/64-byte
 `drm_virtgpu_execbuffer`) therefore all work. Struct layouts and numbers live in `kernel/drm/drm_uapi.h`.
@@ -55,7 +59,9 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 | `VERSION` | ✅ | `virtio_gpu` 0.1.0, desc `virtio GPU`, like Linux |
 | `GET_CAP` | ✅ | dumb buffers, PRIME import/export, monotonic timestamps, 64×64 cursor size; no async flip, modifiers or syncobj |
 | `SET_CLIENT_CAP` | 🟡 | stereo 3D and aspect ratio accepted. `ATOMIC` → `-EOPNOTSUPP`, `UNIVERSAL_PLANES` → `-EINVAL` until planes exist |
-| `SET_MASTER`, `DROP_MASTER` | ✅ | always succeed (single seat) |
+| `SET_MASTER`, `DROP_MASTER` | ✅ | Linux `drm_auth.c` rules: the first `card0` file is master; `SET_MASTER` is `-EBUSY` while another file is master; both need root or a file that was master before, opened by the same process (`-EACCES`); `DROP_MASTER` by a non-master is `-EINVAL`; closing the master's file frees the role. `SETCRTC`, `PAGE_FLIP` and `DIRTYFB` from a non-master return `-EACCES` |
+| `GET_MAGIC`, `AUTH_MAGIC` | ✅ | one token per `card0` file; only the master authenticates it, once (`-EINVAL` after). No ioctl is gated on authentication |
+| `MODE_CREATE_LEASE`, `LIST_LESSEES`, `GET_LEASE`, `REVOKE_LEASE` | ❌ | `-EOPNOTSUPP` (master-only ones `-EACCES` for others) |
 | `GEM_CLOSE` | ✅ | |
 | `PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE` | 🟡 | dma-buf fd is a mappable vnode. Exported objects are pinned (see limits) |
 | `MODE_GETRESOURCES`, `GETCONNECTOR`, `GETENCODER`, `GETCRTC` | ✅ | CRTC 1, encoder 2, connector 3 (`VIRTUAL`); framebuffer ids start at 16 |
@@ -74,21 +80,53 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 | `VIRTGPU_RESOURCE_CREATE_BLOB` | 🟡 | `BLOB_MEM_GUEST`, `HOST3D`, `HOST3D_GUEST`; flags `USE_MAPPABLE`, `USE_SHAREABLE` (`USE_CROSS_DEVICE` → `-EINVAL`); the optional command stream is submitted first, as in Linux. Venus (`HOST3D`) runs in step 13 |
 | `MODE_GETPLANERESOURCES`, `GETPLANE`, `SETPLANE`, `ATOMIC`, `GETPROPERTY`, `OBJ_GETPROPERTIES`, `GETFB`, `CURSOR`, `WAIT_VBLANK`, syncobj ioctls | ❌ | next steps for a real compositor |
 
-### Objects and clients
-- **GEM objects** are physically contiguous, zeroed guest pages plus one host resource. Host blobs (`BLOB_MEM_HOST3D`)
-  have no guest pages; a mappable one gets a range in the host-visible region (first fit over the live blobs) and
-  `RESOURCE_MAP_BLOB` places it there. `MAP_DUMB` / `VIRTGPU_MAP` return a fake offset `(slot + 1) << 32`.
-- **Mappings:** `mmap` on the DRM fd goes through the vnode operation `mmap_redirect`, which swaps in the object's own
-  dma-buf vnode and makes the offset relative to it. The memory region then retains that vnode, and its `open`/`close`
-  hold a GEM reference, so like Linux's `drm_gem_vm_open` a mapping keeps the object (and its host-visible range)
-  alive until `munmap`. Guest pages also carry page references ([../linux-abi.md](../linux-abi.md)).
-- **Clients:** Linux keeps DRM state per open file. Our vnodes have no per-open data yet, so state is kept **per
-  process**: GEM handles, the virgl context (id = client slot + 1), queued events and owned framebuffers. A process
-  that opens the device twice shares one client. A client is released when its last DRM fd is closed. Its framebuffers
-  are removed, its handles closed, its context destroyed, and the boot framebuffer is scanned out again if the CRTC was
-  left disabled (like Linux fbdev restore on last close).
+### Objects, files and locking
+Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
+- **One `drm_file` per open file** (`dup` and `fork` share it): its GEM handle table, virgl context, event queue and
+  framebuffers. Two `open()` calls in one process are two clients with separate handle numbers. A running ioctl holds
+  the `drm_file` active, so closing the descriptor in another thread cannot free it mid-call. When the last user goes
+  (`close`, process exit), its framebuffers are removed, its handles dropped, its context destroyed (the host drops the
+  context's resources, so no detach commands are sent) and the boot framebuffer comes back if the CRTC was left
+  disabled (Linux fbdev restore). The small struct itself stays until the objects it created are gone, because they
+  are charged to it.
+- **GEM objects** are zeroed guest pages in scatter-gather runs of up to 2 MiB (halved when memory is fragmented)
+  plus one host resource; `mmap` maps them page by page, only `MAP_SHARED` and never past the object's size (`EINVAL`), with a reference count:
+  every handle, framebuffer, dma-buf file, mapping and running ioctl holds one. Host blobs (`BLOB_MEM_HOST3D`) have no
+  guest pages; a mappable one gets a range in the host-visible region from `kernel/lib/range_allocator.c` (holes in an
+  augmented AVL tree, lowest fit in O(log n), like `drm_mm`), and `RESOURCE_MAP_BLOB` places it there before the
+  object gets a handle. The range is given back after `RESOURCE_UNMAP_BLOB` has completed.
+- **Handles and ids** live in `kernel/lib/id_table.c`, a radix tree of 64-slot nodes that hands out the lowest free id
+  like Linux `idr` (O(log64 n), memory proportional to the ids in use): handles per file; objects, framebuffers
+  (from 16) and virgl context ids (one per file, from 1) per device.
+- **mmap:** `MAP_DUMB` / `VIRTGPU_MAP` return the fake offset `object id << 32`. `mmap` on the DRM fd calls
+  `mmap_redirect` with the open file: an unknown offset is `EINVAL`, an object the file holds no handle to is `EACCES`
+  (Linux `drm_vma_node_is_allowed`). Otherwise the object's dma-buf vnode comes back with a reference that lasts until
+  the new region holds its own. Like Linux's `drm_gem_vm_open`, a mapping keeps the object (and its host-visible
+  range) alive until `munmap`. The dma-buf vnode holds one GEM reference while anything references it (open files,
+  mappings) and drops it in its `release` operation. Each mapped guest page also gets a page reference, which the
+  unmap drops ([../linux-abi.md](../linux-abi.md)).
+- **Sharing between files** goes only through PRIME: `PRIME_HANDLE_TO_FD` exports the object's dma-buf node, and
+  `PRIME_FD_TO_HANDLE` gives the importing file its own handle (the same one again if it already holds the object).
+  There is no flink (`GEM_OPEN`), so there are no global names.
+- **Limits per file:** at most 65536 objects created and 65536 handles held, guest memory up to half of RAM, objects
+  of 1 byte to 4 GiB - 4 KiB (virtio memory entries carry 32-bit lengths). `EXECBUFFER` takes at most 65536 handles,
+  `CONTEXT_INIT` at most 4 parameters and `SETCRTC` at most 1 connector (`-EINVAL`, as Linux).
+- **Sleeping commands:** virtio-gpu commands sleep on MSI-X and drop the kernel lock ([../scheduler.md](../scheduler.md)),
+  so every "look up, sleep, use" goes through a reference, and tables change before a command sleeps:
+  - a new handle is reserved empty while the context attach sleeps (Linux `drm_gem_handle_create_tail`), so nobody
+    can close or use a half-made handle;
+  - `GEM_CLOSE` removes the handle first, so a second close of the same handle fails with `EINVAL`;
+  - an object leaves the object table in the same step its last reference goes, before the host commands of its
+    release sleep, so `mmap` can never bring it back;
+  - the per-file `context_lock` (sleep lock) serialises virgl context creation and `CONTEXT_INIT`;
+  - the device `mode_lock` (sleep lock) covers the CRTC and framebuffers in `SETCRTC`, `PAGE_FLIP`, `DIRTYFB`, `RMFB`
+    and the release of a file, like Linux's modeset locks. Lock order: `mode_lock` or `context_lock`, then the
+    virtio-gpu `command_lock`.
+- **Events:** `read` blocks for a page-flip event unless `O_NONBLOCK`; a buffer too small for one event reads 0, as in
+  Linux. A full event queue (8 events) fails `PAGE_FLIP` with `ENOMEM` instead of losing the event. Timestamps use
+  `CLOCK_MONOTONIC`.
 - **virgl contexts** are created lazily, as in Linux: on the first handle, transfer or submission, or by `CONTEXT_INIT`.
-  Every new handle is attached to the client's context with `CTX_ATTACH_RESOURCE`.
+  Every new handle is attached to the file's context with `CTX_ATTACH_RESOURCE`.
 
 ## Device discovery (libdrm, Mesa)
 libdrm finds the GPU without udev: `drmGetNodeTypeFromFd` checks `st_rdev`, and `drmGetDevices2` walks `/sys`.
@@ -114,14 +152,17 @@ libdrm finds the GPU without udev: `drmGetNodeTypeFromFd` checks `st_rdev`, and 
   DXVK/VKD3D games.
 
 ## Testing
-`make test` step 5 ([../testing.md](../testing.md)) runs `userspace/drm_test` (started at boot from the `drm_test`
+`make test` steps 3 and 5 ([../testing.md](../testing.md)) run `userspace/drm_test` (started at boot from the `drm_test`
 Limine module, found by name so the fixed module indices stay untouched):
 - On `-vga virtio`: `VERSION`, `GETRESOURCES`, `GETCONNECTOR`, `GETENCODER`, `GETCRTC`, two dumb buffers mapped and
   drawn, `ADDFB`, `SETCRTC`, `DIRTYFB`, `PAGE_FLIP` with an event read back through `poll` + `read`, restore of the
-  original CRTC, `RMFB`, `DESTROY_DUMB`.
+  original CRTC, `RMFB`, `DESTROY_DUMB`. Then a second open file of `card0` must get `ENOENT` from `MAP_DUMB`,
+  `EACCES` from `mmap` and `EINVAL` from `GEM_CLOSE` for the first file's buffer, and must see the buffer after a
+  PRIME export and import (same fake offset, same pixels).
 - On `-device virtio-vga-gl -display sdl,gl=on` with `SDL_VIDEODRIVER=offscreen` (headless; works in WSL2 through
   WSLg's GL): `GETPARAM`, `GET_CAPS` (virgl2), `RESOURCE_CREATE` (3D), `EXECBUFFER` with a virgl NOP and an out-fence,
-  `TRANSFER_TO_HOST` (3D), `WAIT`, `GEM_CLOSE`. The kernel logs `[VGPU] virgl 3D enabled` and `[DRM] 3D context 1 created`.
+  `TRANSFER_TO_HOST` (3D), `WAIT`, `GEM_CLOSE`. The kernel logs `[VGPU] virgl 3D enabled` and `[DRM] 3D context 1 created`
+  (the context of the first open file, created with its first dumb buffer).
   `-display egl-headless` does not work in WSL2 (no DRM render node on the host).
 `make run-uefi-3d` opens a window with virgl enabled.
 
@@ -130,13 +171,18 @@ the host-visible region, Mesa's virgl driver chosen through `/sys` discovery, an
 (`tools/test/mesa_gles_test.c`). With a Venus-capable QEMU it boots `blob=true,hostmem=1G,venus=true` instead and
 also requires `tools/test/mesa_vulkan_test.c` to find `Virtio-GPU Venus` and read back its triangle.
 
-Untested: the legacy transport, `CONTEXT_INIT`, `RING_IDX`, blob resources, PRIME export/import,
-`TRANSFER_FROM_HOST`, EDID sizes.
+`tools/test/drm_thread_stress.h` races 4 threads on one DRM file: two `GEM_CLOSE` the same handle (exactly one
+succeeds, the other gets `EINVAL`) while two `mmap` it (success, `EINVAL` or `EACCES`), and each creates, maps,
+exports and destroys its own buffers. Step 10 runs it for 100 rounds on 4 CPUs in its own boot
+(`tools/test/drm_stress_test.c`, `-vga virtio`); step 9 runs it on 1 CPU, where a forked child that opens `card0`
+itself also gets `EACCES` for the parent's offset and memory must return to its baseline afterwards.
+
+Untested: the legacy transport, `RING_IDX`, `TRANSFER_FROM_HOST`, EDID sizes.
 
 ## Limits
-- DRM state is per process, not per open file (GFX-1).
-- `read` on the DRM fd never blocks; call `poll` first, as libdrm users do.
+- One seat: no logind-style seat switching or master revocation on VT switch (GFX-1).
 - No per-command timeout or device reset once commands sleep on the interrupt (GFX-3).
 - One scanout, no hardware cursor, no gamma, no vblank counter beyond page-flip events.
-- Buffer objects and command streams need physically contiguous memory.
+- Execbuffer command streams are still copied to contiguous pages (up to 1 MiB).
+- The DRM core still calls virtio-gpu directly; a `drm_device` with a driver operations table is open (REV-23).
 - `/sys` holds only the GPU's entries; the rest of COMPAT-2 (other devices, uevents) is open.

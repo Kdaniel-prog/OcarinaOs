@@ -1,13 +1,13 @@
 #include "elf_loader.h"
+#include "../../kernel/lib/random.h"
 #include "elf.h"
 #include "task.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
 #define PROGRAM_HEADER_LIMIT   64
-#define STACK_INITIAL_SIZE     (128ULL * 1024)
-#define STACK_STRING_LIMIT     (STACK_INITIAL_SIZE / 2)
-#define ARGUMENT_COUNT_LIMIT   4096
+#define STACK_INITIAL_SIZE     (160ULL * 1024)
+_Static_assert(ELF_STACK_STRING_LIMIT + LAYOUT_STACK_GAP_LIMIT <= STACK_INITIAL_SIZE / 2, "the strings must leave room for the pointers");
 #define AUXV_ENTRY_COUNT       18
 #define RANDOM_BYTES           16
 #define CPUID_FEATURES_LEAF    1
@@ -141,7 +141,7 @@ done:
 static int count_strings(const char *const *strings, uint64_t *total_bytes) {
     int count = 0;
     while (strings && strings[count]) {
-        if (count >= ARGUMENT_COUNT_LIMIT) return -E2BIG;
+        if (count >= ELF_ARGUMENT_COUNT_LIMIT) return -E2BIG;
         *total_bytes += string_length(strings[count]) + 1;
         count++;
     }
@@ -157,7 +157,7 @@ static uint64_t cpu_feature_bits(void) {
 int64_t elf_build_stack(address_space_t *space, const char *const *argv, const char *const *envp,
                         const elf_image_t *main_image, uint64_t interpreter_base, const char *executable_path) {
     region_request_t request = {
-        .address = USER_STACK_TOP - STACK_INITIAL_SIZE, .length = STACK_INITIAL_SIZE, .fixed = 1,
+        .address = space->layout.stack_top - STACK_INITIAL_SIZE, .length = STACK_INITIAL_SIZE, .fixed = 1,
         .protection = PROT_READ | PROT_WRITE, .kind = REGION_ANONYMOUS, .grows_down = 1,
     };
     int64_t mapped = address_space_map(space, &request);
@@ -167,9 +167,9 @@ int64_t elf_build_stack(address_space_t *space, const char *const *argv, const c
     uint64_t string_bytes = string_length(executable_path) + 1 + sizeof(platform);
     int argument_count = count_strings(argv, &string_bytes);
     int environment_count = count_strings(envp, &string_bytes);
-    if (argument_count < 0 || environment_count < 0 || string_bytes > STACK_STRING_LIMIT) return -E2BIG;
+    if (argument_count < 0 || environment_count < 0 || string_bytes > ELF_STACK_STRING_LIMIT) return -E2BIG;
 
-    uint64_t cursor = USER_STACK_TOP - sizeof(uint64_t) - string_bytes;
+    uint64_t cursor = space->layout.stack_top - space->layout.stack_gap - sizeof(uint64_t) - string_bytes;
     uint64_t strings_start = cursor;
     uint64_t execfn_address = cursor;
     if (address_space_write(space, cursor, executable_path, string_length(executable_path) + 1) < 0) return -EFAULT;
@@ -192,11 +192,7 @@ int64_t elf_build_stack(address_space_t *space, const char *const *argv, const c
 
     uint64_t random_address = (strings_start - RANDOM_BYTES) & ~15ULL;
     uint8_t random[RANDOM_BYTES];
-    uint64_t seed = linux_monotonic_nanoseconds() ^ (uint64_t)random_address;
-    for (int index = 0; index < RANDOM_BYTES; index++) {
-        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-        random[index] = (uint8_t)(seed >> 56);
-    }
+    random_bytes(random, sizeof(random));   /* glibc's stack canary and pointer guard */
     if (address_space_write(space, random_address, random, sizeof(random)) < 0) return -EFAULT;
 
     uint64_t word_count = 1 + (uint64_t)argument_count + 1 + (uint64_t)environment_count + 1 + AUXV_ENTRY_COUNT * 2;

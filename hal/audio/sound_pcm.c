@@ -50,6 +50,7 @@ typedef struct {
     volatile uint64_t period_interrupts;
     uint64_t  avail_max;
     uint64_t  trigger_nanoseconds;
+    linux_wait_queue_t queue;        /* woken by the services thread after a period interrupt and on state changes */
 } sound_pcm_t;
 
 /* Closed integer range used while refining; hw_params intervals convert to and from it. */
@@ -77,6 +78,7 @@ static void timespec_set(volatile struct alsa_timespec *timespec, uint64_t nanos
 static void state_set(sound_pcm_t *pcm, int state) {
     pcm->state = state;
     pcm->status->state = state;
+    linux_wait_queue_wake_all(&pcm->queue);
 }
 
 /* Frames the application may write (playback) or read (capture) now. */
@@ -98,18 +100,27 @@ static int pcm_running(const sound_pcm_t *pcm) {
     return pcm->state == SNDRV_PCM_STATE_RUNNING || pcm->state == SNDRV_PCM_STATE_DRAINING;
 }
 
+/* The new state is visible before the driver call, which may sleep. */
 static void pcm_stop(sound_pcm_t *pcm, int new_state) {
-    if (pcm_running(pcm) || pcm->state == SNDRV_PCM_STATE_PAUSED) {
-        pcm->card->operations->stream_stop(pcm->card, pcm->direction);
-        serial_puts("[ALSA] ");
-        serial_puts(pcm->node_name);
-        serial_puts(new_state == SNDRV_PCM_STATE_XRUN ? ": xrun after " : ": stopped after ");
-        serial_put_decimal(__atomic_load_n(&pcm->period_interrupts, __ATOMIC_SEQ_CST) - pcm->interrupts_at_start);
-        serial_puts(" period interrupts, hw_ptr ");
-        serial_put_decimal(pcm->status->hw_ptr);
-        serial_puts("\n");
-    }
+    int was_active = pcm_running(pcm) || pcm->state == SNDRV_PCM_STATE_PAUSED;
     state_set(pcm, new_state);
+    if (!was_active) return;
+    pcm->card->operations->stream_stop(pcm->card, pcm->direction);
+    serial_puts("[ALSA] ");
+    serial_puts(pcm->node_name);
+    serial_puts(new_state == SNDRV_PCM_STATE_XRUN ? ": xrun after " : ": stopped after ");
+    serial_put_decimal(__atomic_load_n(&pcm->period_interrupts, __ATOMIC_SEQ_CST) - pcm->interrupts_at_start);
+    serial_puts(" period interrupts, hw_ptr ");
+    serial_put_decimal(pcm->status->hw_ptr);
+    serial_puts("\n");
+}
+
+/* Waits for the services thread's wake-up without the card lock, which that thread needs to update the pointers. */
+static int pcm_wait(sound_pcm_t *pcm, uint64_t deadline_tick) {
+    sleep_lock_release(&pcm->card->lock);
+    int result = linux_wait_queue_sleep(&pcm->queue, deadline_tick);
+    sleep_lock_acquire(&pcm->card->lock);
+    return result;
 }
 
 /* Linux snd_pcm_update_hw_ptr: position register plus the period interrupt count, so a missed buffer wrap is still counted. */
@@ -139,7 +150,9 @@ void sound_period_elapsed(sound_card_t *card, int direction) {
 }
 
 void sound_pcm_service(sound_card_t *card, int direction) {
-    pcm_update_hardware_pointer(card->streams[direction]);
+    sound_pcm_t *pcm = card->streams[direction];
+    pcm_update_hardware_pointer(pcm);
+    linux_wait_queue_wake_all(&pcm->queue);
 }
 
 static void application_moved(sound_pcm_t *pcm) {
@@ -307,12 +320,12 @@ static void constraints_write(const pcm_constraints_t *constraints, struct snd_p
 
 static int64_t pcm_hw_refine(sound_pcm_t *pcm, uint64_t argument) {
     struct snd_pcm_hw_params params;
-    if (sound_copy_from_user(&params, argument, sizeof(params))) return -EFAULT;
+    if (copy_from_user(&params, argument, sizeof(params))) return -EFAULT;
     pcm_constraints_t constraints;
     constraints_read(&constraints, &params);
     if (constraints_refine(pcm->card, &constraints) != 0) return -EINVAL;
     constraints_write(&constraints, &params, pcm->card);
-    return sound_copy_to_user(argument, &params, sizeof(params));
+    return copy_to_user(argument, &params, sizeof(params));
 }
 
 static void range_fix(pcm_range_t *range, uint64_t value) { range->minimum = range->maximum = value; }
@@ -321,7 +334,7 @@ static void range_fix(pcm_range_t *range, uint64_t value) { range->minimum = ran
 static int64_t pcm_hw_params(sound_pcm_t *pcm, uint64_t argument) {
     if (pcm_running(pcm) || pcm->state == SNDRV_PCM_STATE_PAUSED) return -EBADFD;
     struct snd_pcm_hw_params params;
-    if (sound_copy_from_user(&params, argument, sizeof(params))) return -EFAULT;
+    if (copy_from_user(&params, argument, sizeof(params))) return -EFAULT;
     pcm_constraints_t chosen;
     pcm_constraints_t *choice = &chosen;
     constraints_read(choice, &params);
@@ -349,13 +362,13 @@ static int64_t pcm_hw_params(sound_pcm_t *pcm, uint64_t argument) {
     pcm->control->avail_min = pcm->period_size;
     state_set(pcm, SNDRV_PCM_STATE_SETUP);
     constraints_write(choice, &params, pcm->card);
-    return sound_copy_to_user(argument, &params, sizeof(params));
+    return copy_to_user(argument, &params, sizeof(params));
 }
 
 static int64_t pcm_sw_params(sound_pcm_t *pcm, uint64_t argument) {
     if (pcm->state == SNDRV_PCM_STATE_OPEN) return -EBADFD;
     struct snd_pcm_sw_params params;
-    if (sound_copy_from_user(&params, argument, sizeof(params))) return -EFAULT;
+    if (copy_from_user(&params, argument, sizeof(params))) return -EFAULT;
     if (params.tstamp_mode < 0 || params.tstamp_mode > 1 || params.tstamp_type > SNDRV_PCM_TSTAMP_TYPE_MONOTONIC_RAW ||
         params.avail_min == 0) return -EINVAL;
     pcm->timestamp_type = params.tstamp_type;
@@ -383,12 +396,12 @@ static int64_t pcm_status(sound_pcm_t *pcm, uint64_t argument) {
     status.avail_max = status.avail > pcm->avail_max ? status.avail : pcm->avail_max;
     pcm->avail_max = 0;
     timespec_set(&status.driver_tstamp, pcm_now(pcm));
-    return sound_copy_to_user(argument, &status, sizeof(status));
+    return copy_to_user(argument, &status, sizeof(status));
 }
 
 static int64_t pcm_sync_pointer(sound_pcm_t *pcm, uint64_t argument) {
     struct snd_pcm_sync_ptr sync;
-    if (sound_copy_from_user(&sync, argument, sizeof(sync))) return -EFAULT;
+    if (copy_from_user(&sync, argument, sizeof(sync))) return -EFAULT;
     if (sync.flags & SNDRV_PCM_SYNC_PTR_HWSYNC) pcm_update_hardware_pointer(pcm);
     if (!(sync.flags & SNDRV_PCM_SYNC_PTR_APPL)) {
         if (sync.c.control.appl_ptr != pcm->control->appl_ptr) {
@@ -405,7 +418,7 @@ static int64_t pcm_sync_pointer(sound_pcm_t *pcm, uint64_t argument) {
     sync.s.status.tstamp.tv_sec = pcm->status->tstamp.tv_sec;
     sync.s.status.tstamp.tv_nsec = pcm->status->tstamp.tv_nsec;
     sync.s.status.suspended_state = SNDRV_PCM_STATE_OPEN;
-    return sound_copy_to_user(argument, &sync, sizeof(sync));
+    return copy_to_user(argument, &sync, sizeof(sync));
 }
 
 /* ── Transfers ────────────────────────────────────────────────────────── */
@@ -423,10 +436,9 @@ static int pcm_transfer_allowed(const sound_pcm_t *pcm) {
 /* WRITEI / READI. Blocks while the ring is full (empty) like a blocking ALSA file: device files cannot see O_NONBLOCK yet. */
 static int64_t pcm_transfer(sound_pcm_t *pcm, uint64_t argument) {
     struct snd_xferi transfer;
-    if (sound_copy_from_user(&transfer, argument, sizeof(transfer))) return -EFAULT;
+    if (copy_from_user(&transfer, argument, sizeof(transfer))) return -EFAULT;
     int allowed = pcm_transfer_allowed(pcm);
     if (allowed) return allowed;
-    if (!user_range_valid(transfer.buf, transfer.frames * SOUND_FRAME_BYTES)) return -EFAULT;
     int is_playback = pcm->direction == SOUND_DIRECTION_PLAYBACK;
     if (!is_playback && pcm->state == SNDRV_PCM_STATE_PREPARED && transfer.frames >= pcm->start_threshold) pcm_start(pcm);
     uint64_t done = 0;
@@ -438,7 +450,7 @@ static int64_t pcm_transfer(sound_pcm_t *pcm, uint64_t argument) {
         uint64_t avail = pcm_avail(pcm);
         if (!avail) {
             if (tick_count >= deadline) { error = -EIO; break; }
-            if (linux_io_wait(deadline) == WAIT_INTERRUPTED) { error = -EINTR; break; }
+            if (pcm_wait(pcm, deadline) == WAIT_INTERRUPTED) { error = -EINTR; break; }
             continue;
         }
         deadline = tick_count + PCM_WRITE_TIMEOUT_TICKS;
@@ -447,16 +459,16 @@ static int64_t pcm_transfer(sound_pcm_t *pcm, uint64_t argument) {
         if (chunk > avail) chunk = avail;
         if (chunk > pcm->buffer_size - offset) chunk = pcm->buffer_size - offset;
         uint8_t *ring = (uint8_t *)pcm->buffer.virtual_address + offset * SOUND_FRAME_BYTES;
-        uint8_t *user = (uint8_t *)transfer.buf + done * SOUND_FRAME_BYTES;
-        if (is_playback) sound_bytes_copy(ring, user, chunk * SOUND_FRAME_BYTES);
-        else sound_bytes_copy(user, ring, chunk * SOUND_FRAME_BYTES);
+        uint64_t user = transfer.buf + done * SOUND_FRAME_BYTES;
+        if ((is_playback ? copy_from_user(ring, user, chunk * SOUND_FRAME_BYTES)
+                         : copy_to_user(user, ring, chunk * SOUND_FRAME_BYTES)) < 0) { error = -EFAULT; break; }
         pcm->control->appl_ptr = (pcm->control->appl_ptr + chunk) % pcm->boundary;
         done += chunk;
         application_moved(pcm);
         if (is_playback && pcm->state == SNDRV_PCM_STATE_PREPARED && pcm_hardware_avail(pcm) >= pcm->start_threshold) pcm_start(pcm);
     }
     transfer.result = done ? (int64_t)done : error;
-    if (sound_copy_to_user(argument, &transfer, sizeof(transfer))) return -EFAULT;
+    if (copy_to_user(argument, &transfer, sizeof(transfer))) return -EFAULT;
     return done ? 0 : error;
 }
 
@@ -470,7 +482,7 @@ static int64_t pcm_drain(sound_pcm_t *pcm) {
     while (pcm->state == SNDRV_PCM_STATE_DRAINING) {
         pcm_update_hardware_pointer(pcm);
         if (pcm->state != SNDRV_PCM_STATE_DRAINING) break;
-        if (linux_io_wait(tick_count + PCM_WRITE_TIMEOUT_TICKS) == WAIT_INTERRUPTED) return -EINTR;
+        if (pcm_wait(pcm, tick_count + PCM_WRITE_TIMEOUT_TICKS) == WAIT_INTERRUPTED) return -EINTR;
     }
     return 0;
 }
@@ -478,14 +490,14 @@ static int64_t pcm_drain(sound_pcm_t *pcm) {
 /* REWIND and FORWARD move appl_ptr and write the frames actually moved back through the pointer. */
 static int64_t pcm_move_application(sound_pcm_t *pcm, uint64_t argument, int forward) {
     uint64_t frames;
-    if (sound_copy_from_user(&frames, argument, sizeof(frames))) return -EFAULT;
+    if (copy_from_user(&frames, argument, sizeof(frames))) return -EFAULT;
     if (pcm->state == SNDRV_PCM_STATE_OPEN || pcm->state == SNDRV_PCM_STATE_SETUP) return -EBADFD;
     pcm_update_hardware_pointer(pcm);
     uint64_t limit = forward ? pcm_avail(pcm) : pcm_hardware_avail(pcm);
     if (frames > limit) frames = limit;
     pcm->control->appl_ptr = (pcm->control->appl_ptr + (forward ? frames : pcm->boundary - frames)) % pcm->boundary;
     application_moved(pcm);
-    return sound_copy_to_user(argument, &frames, sizeof(frames));
+    return copy_to_user(argument, &frames, sizeof(frames));
 }
 
 static int64_t pcm_info(sound_pcm_t *pcm, uint64_t argument) {
@@ -498,31 +510,30 @@ static int64_t pcm_info(sound_pcm_t *pcm, uint64_t argument) {
     sound_text_copy(info.subname, "subdevice #0", sizeof(info.subname));
     info.subdevices_count = 1;
     info.subdevices_avail = pcm->open ? 0 : 1;
-    return sound_copy_to_user(argument, &info, sizeof(info));
+    return copy_to_user(argument, &info, sizeof(info));
 }
 
 int64_t sound_pcm_card_info(sound_card_t *card, uint64_t argument) {
     struct snd_pcm_info request;
-    if (sound_copy_from_user(&request, argument, sizeof(request))) return -EFAULT;
+    if (copy_from_user(&request, argument, sizeof(request))) return -EFAULT;
     if (request.device != 0 || request.subdevice != 0 || request.stream < 0 || request.stream >= SOUND_DIRECTION_COUNT) return -ENXIO;
     sound_pcm_t *pcm = card->streams[request.stream];
     return pcm ? pcm_info(pcm, argument) : -ENOENT;
 }
 
 static int64_t write_integer(uint64_t argument, int64_t value, uint64_t size) {
-    return sound_copy_to_user(argument, &value, size);
+    return copy_to_user(argument, &value, size);
 }
 
-static int64_t pcm_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
-    sound_pcm_t *pcm = vnode->private;
+static int64_t pcm_ioctl_locked(sound_pcm_t *pcm, uint64_t request, uint64_t argument) {
     int32_t integer;
     switch ((uint32_t)request) {
     case SNDRV_PCM_IOCTL_PVERSION:      return write_integer(argument, SNDRV_PCM_VERSION, sizeof(int32_t));
     case SNDRV_PCM_IOCTL_INFO:          return pcm_info(pcm, argument);
     case SNDRV_PCM_IOCTL_TSTAMP:        return 0;
-    case SNDRV_PCM_IOCTL_USER_PVERSION: return sound_copy_from_user(&integer, argument, sizeof(integer));
+    case SNDRV_PCM_IOCTL_USER_PVERSION: return copy_from_user(&integer, argument, sizeof(integer));
     case SNDRV_PCM_IOCTL_TTSTAMP:
-        if (sound_copy_from_user(&integer, argument, sizeof(integer))) return -EFAULT;
+        if (copy_from_user(&integer, argument, sizeof(integer))) return -EFAULT;
         if (integer < 0 || integer > SNDRV_PCM_TSTAMP_TYPE_MONOTONIC_RAW) return -EINVAL;
         pcm->timestamp_type = (uint32_t)integer;
         return 0;
@@ -548,13 +559,13 @@ static int64_t pcm_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
                              sizeof(int64_t));
     case SNDRV_PCM_IOCTL_CHANNEL_INFO: {
         struct snd_pcm_channel_info channel;
-        if (sound_copy_from_user(&channel, argument, sizeof(channel))) return -EFAULT;
+        if (copy_from_user(&channel, argument, sizeof(channel))) return -EFAULT;
         if (pcm->state == SNDRV_PCM_STATE_OPEN) return -EBADFD;
         if (channel.channel >= SOUND_CHANNELS) return -EINVAL;
         channel.offset = SNDRV_PCM_MMAP_OFFSET_DATA;
         channel.first = channel.channel * PCM_SAMPLE_BITS;
         channel.step = PCM_FRAME_BITS;
-        return sound_copy_to_user(argument, &channel, sizeof(channel));
+        return copy_to_user(argument, &channel, sizeof(channel));
     }
     case SNDRV_PCM_IOCTL_PREPARE:       return pcm_prepare(pcm);
     case SNDRV_PCM_IOCTL_RESET:
@@ -571,11 +582,11 @@ static int64_t pcm_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
     case SNDRV_PCM_IOCTL_DRAIN:         return pcm_drain(pcm);
     case SNDRV_PCM_IOCTL_PAUSE:
         if (!pcm->card->can_pause) return -ENOSYS;
-        if (sound_copy_from_user(&integer, argument, sizeof(integer))) return -EFAULT;
+        if (copy_from_user(&integer, argument, sizeof(integer))) return -EFAULT;
         if (integer && pcm->state == SNDRV_PCM_STATE_RUNNING) {
             pcm_update_hardware_pointer(pcm);
-            pcm->card->operations->stream_stop(pcm->card, pcm->direction);
             state_set(pcm, SNDRV_PCM_STATE_PAUSED);
+            pcm->card->operations->stream_stop(pcm->card, pcm->direction);
             return 0;
         }
         if (!integer && pcm->state == SNDRV_PCM_STATE_PAUSED) {
@@ -600,10 +611,16 @@ static int64_t pcm_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
     }
 }
 
-/* Linux snd_pcm_poll: ready once avail_min frames can move; error outside the running states. */
-static int pcm_poll(vnode_t *vnode, int events) {
-    (void)events;
+static int64_t pcm_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
     sound_pcm_t *pcm = vnode->private;
+    sleep_lock_acquire(&pcm->card->lock);
+    int64_t result = pcm_ioctl_locked(pcm, request, argument);
+    sleep_lock_release(&pcm->card->lock);
+    return result;
+}
+
+/* Linux snd_pcm_poll: ready once avail_min frames can move; error outside the running states. */
+static int pcm_poll_events(sound_pcm_t *pcm) {
     int ready = pcm->direction == SOUND_DIRECTION_PLAYBACK ? POLLOUT | POLLWRNORM : POLLIN | POLLRDNORM;
     pcm_update_hardware_pointer(pcm);
     switch (pcm->state) {
@@ -613,6 +630,16 @@ static int pcm_poll(vnode_t *vnode, int events) {
     case SNDRV_PCM_STATE_DRAINING: return ready;
     default:                       return ready | POLLERR;
     }
+}
+
+static int pcm_poll(vnode_t *vnode, int events, poll_table_t *table) {
+    (void)events;
+    sound_pcm_t *pcm = vnode->private;
+    poll_wait(table, &pcm->queue);
+    sleep_lock_acquire(&pcm->card->lock);
+    int ready = pcm_poll_events(pcm);
+    sleep_lock_release(&pcm->card->lock);
+    return ready;
 }
 
 static uint64_t pcm_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t *size) {
@@ -632,9 +659,7 @@ static uint64_t pcm_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t *siz
     return pcm->buffer.physical_address + offset;
 }
 
-static int pcm_open(vnode_t *vnode, int flags) {
-    (void)flags;
-    sound_pcm_t *pcm = vnode->private;
+static int pcm_open_locked(sound_pcm_t *pcm) {
     if (pcm->open) return -EBUSY;
     if (!pcm->status_page.virtual_address) {
         if (!dma_allocate(1, &pcm->status_page)) return -ENOMEM;
@@ -654,11 +679,23 @@ static int pcm_open(vnode_t *vnode, int flags) {
     return 0;
 }
 
-static void pcm_close(vnode_t *vnode) {
+static int pcm_open(vnode_t *vnode, struct open_file *file) {
+    (void)file;
     sound_pcm_t *pcm = vnode->private;
+    sleep_lock_acquire(&pcm->card->lock);
+    int result = pcm_open_locked(pcm);
+    sleep_lock_release(&pcm->card->lock);
+    return result;
+}
+
+static void pcm_close(vnode_t *vnode, struct open_file *file) {
+    (void)file;
+    sound_pcm_t *pcm = vnode->private;
+    sleep_lock_acquire(&pcm->card->lock);
     pcm_stop(pcm, SNDRV_PCM_STATE_OPEN);
     if (pcm->card->operations->stream_close) pcm->card->operations->stream_close(pcm->card, pcm->direction);
     pcm->open = 0;
+    sleep_lock_release(&pcm->card->lock);
 }
 
 static vnode_ops_t pcm_operations = {
