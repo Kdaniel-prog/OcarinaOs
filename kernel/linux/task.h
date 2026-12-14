@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "lib/memory.h"
 #include "linux_uapi.h"
 #include "wait.h"
 #include "fd.h"
@@ -72,6 +73,12 @@ typedef struct linux_process {
     uint32_t                execution_domain;   /* Linux personality(2) value, kept across fork and exec */
     int                     no_network;         /* PR_OCARINA_SET_NO_NETWORK: inherited, kept across exec, never cleared */
     uint32_t                uid, gid;
+    struct cgroup          *cgroup;            /* referenced for the process's lifetime (cgroup.c) */
+    struct linux_process   *cgroup_previous;   /* the cgroup's member list, from creation until the process is a zombie */
+    struct linux_process   *cgroup_next;
+    uint32_t                cgroup_tasks;      /* threads charged to the cgroup (pids.current) and not yet freed */
+    int                     cgroup_member;     /* on that member list */
+    struct rlimit           resource_limits[RLIMIT_COUNT];   /* inherited on fork; only RLIMIT_NOFILE is enforced (PROC-3) */
     char                    command_name[16];
     char                    current_directory[VFS_PATH_MAX];
     char                    executable_path[VFS_PATH_MAX];
@@ -83,14 +90,20 @@ typedef struct futex_key {
     uint64_t    address;
 } futex_key_t;
 
-/* A thread blocked in futex(FUTEX_WAIT); lives in its linux_thread_t, linked into one hash bucket (futex.c). */
+/* A thread blocked on one futex word, linked into one hash bucket (futex.c): embedded for FUTEX_WAIT, an array for futex_waitv. */
 typedef struct futex_waiter {
     futex_key_t          key;
+    uint64_t             user_address;        /* futex_waitv: the word to re-read before queueing */
     uint32_t             bitset;
     volatile int         woken;
     thread_t            *thread;
     struct futex_bucket *bucket;              /* NULL once woken or unqueued; changes on requeue */
     struct futex_waiter *previous, *next;
+    struct futex_pi_state *pi_state;          /* queued for a priority-inheritance word (never matched by FUTEX_WAKE) */
+    futex_key_t          requeue_target;      /* FUTEX_WAIT_REQUEUE_PI: the PI word it may be moved to */
+    uint8_t              requeue_priority_inheritance;
+    uint8_t              lock_acquired;       /* CMP_REQUEUE_PI took the PI word for it */
+    uint8_t              fix_owner_word;      /* handed over at the owner's exit: write our TID into the word */
 } futex_waiter_t;
 
 typedef struct linux_thread {
@@ -108,7 +121,8 @@ typedef struct linux_thread {
     int                   killed;                  /* exit at the next return to user mode */
     int                   call_nonblocking;        /* MSG_DONTWAIT of the running socket call, never stored in the file */
     linux_wait_entry_t    wait_entry;              /* used while sleeping on a linux_wait_queue_t */
-    futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT */
+    futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT and the PI futex calls */
+    struct futex_pi_state *pi_states;              /* contended PI words this thread owns, handed over at exit */
 } linux_thread_t;
 
 linux_thread_t  *linux_current_thread(void);
@@ -150,14 +164,19 @@ void             signal_reset_on_exec(linux_process_t *process);
 signal_handlers_t *signal_handlers_copy(const signal_handlers_t *source);
 void             signal_handlers_release(signal_handlers_t *handlers);
 void             linux_return_to_user(trap_frame_t *frame);
-/* The same after a syscall: -ERESTARTSYS restarts it or becomes EINTR (the syscall number in frame->vector is the marker). */
+/* The same after a syscall: -ERESTARTSYS restarts it or becomes EINTR, -ERESTARTNOINTR always restarts (frame->vector holds the syscall number). */
 void             linux_return_from_syscall(trap_frame_t *frame);
 void             linux_signal_initialize(void);   /* installs the exception hook */
 
 /* Futex helpers used by thread exit and exec (futex.c) */
 int              futex_wake_address(uint64_t user_address, int count);
 void             futex_release_robust_list(linux_thread_t *thread, int32_t tid);
+/* Hands every contended PI word the thread owns to its first waiter (Linux exit_pi_state_list). */
+void             futex_release_pi_states(linux_thread_t *thread);
 void             linux_thread_release_user_memory(linux_thread_t *thread);
+
+/* RLIMIT_* defaults of the first process; later ones inherit their parent's (system_syscalls.c). */
+void             linux_resource_limits_default(struct rlimit *limits);
 
 /* Time (time.c) */
 uint64_t         linux_monotonic_nanoseconds(void);
@@ -166,6 +185,8 @@ int64_t          linux_realtime_seconds(void);
 int              linux_timespec_valid(const struct timespec *time);
 uint64_t         linux_timespec_to_ticks(const struct timespec *duration);
 uint64_t         linux_deadline_from_timespec(const struct timespec *time, int clock, int absolute);
+/* The same deadline in monotonic nanoseconds, for linux_sleep_until (never 0, so it always means a deadline). */
+uint64_t         linux_deadline_nanoseconds(const struct timespec *time, int clock, int absolute);
 
 /* Syscall registration, one function per topic file */
 void linux_register_file_syscalls(syscall_fn_t *table);
@@ -181,8 +202,6 @@ void linux_register_system_syscalls(syscall_fn_t *table);
 void linux_register_scheduler_syscalls(syscall_fn_t *table);
 
 /* User memory goes through copy_from_user/copy_to_user (kernel/mm/user_memory.h, see docs/security.md). */
-void memory_copy(void *destination, const void *source, uint64_t length);
-void memory_set(void *destination, uint8_t value, uint64_t length);
 uint64_t string_length(const char *text);
 void string_copy(char *destination, const char *source, uint64_t capacity);
 /* Copies a user path into a VFS_PATH_MAX buffer: 0, -EFAULT, -ENAMETOOLONG or -ENOENT (empty path). */

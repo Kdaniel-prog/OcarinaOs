@@ -17,13 +17,15 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `exec.c`, `elf_loader.c/h` | execve: `#!` scripts, ELF64 static and `PT_INTERP` (dynamic loader) images, the initial stack with argv/envp/auxv |
 | `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise/msync. |
 | `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
-| `futex.c` | FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared) on 256 hashed buckets, robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec |
-| `fd.c/h` | Open file descriptions (`open_file_t`, Linux `struct file`: vnode and dentry references, offset, flags; shared by `dup`, `fork` and `SCM_RIGHTS`), fd tables with `FD_CLOEXEC`, `fd_get_reference` for syscalls that sleep, `file_wait_ready` |
+| `futex.c` | FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared) on 256 hashed buckets, `futex_waitv`, robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec; `futex.h` holds the internals shared with `futex_priority_inheritance.c` (LOCK_PI/LOCK_PI2/TRYLOCK_PI/UNLOCK_PI/WAIT_REQUEUE_PI/CMP_REQUEUE_PI) |
+| `cgroup.c/h`, `cgroup_filesystem.c`, `cgroup_controllers.c`, `cgroup_internal.h` | cgroup v2: the hierarchy and membership, the cgroup2 filesystem at `/sys/fs/cgroup` and `/proc/self/cgroup`, the cpu and pids controllers ([cgroup v2](#cgroup-v2)) |
+| `ntsync.c/h` | `/dev/ntsync` (char 10:125), Wine's NT synchronization objects ([ntsync](#ntsync)) |
+| `fd.c/h` | Open file descriptions (`open_file_t`, Linux `struct file`: vnode and dentry references, offset, flags; shared by `dup`, `fork` and `SCM_RIGHTS`), growable fd tables with `FD_CLOEXEC` ([Descriptor table](#descriptor-table)), `fd_get_reference` for syscalls that sleep, `file_wait_ready` |
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
 | `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c`, `socket.h` | 16 KiB pipes (writes up to `PIPE_BUF` = 4096 bytes are atomic; the write end polls writable with 4096 bytes free, as on Linux); AF_UNIX stream sockets with `SCM_RIGHTS`; generic socket syscalls that dispatch to a socket family ([Sockets](#sockets)) |
 | `inet_socket.c/h`, `tcp_socket.c`, `network_ioctl.c`, `rtnetlink_ipv6.c` | AF_INET and AF_INET6 families (UDP and raw, TCP) over `kernel/net`, `SIOCGIF*`/`SIOCSIF*` ioctls ([network-stack.md](network-stack.md)) |
 | `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create |
-| `time.c`, `system_syscalls.c` | clocks, nanosleep, clock setting and NTP adjustment; uname, sysinfo, rlimits, getrandom (ChaCha20 generator, [security.md](security.md#random-numbers-sec-5)) |
+| `time.c`, `system_syscalls.c` | clocks, nanosleep, clock setting and NTP adjustment; uname, sysinfo, per-process rlimits, getrandom (ChaCha20 generator, [security.md](security.md#random-numbers-sec-5)) |
 | `umip.c` | SGDT/SIDT/SMSW emulation under UMIP, like Linux |
 | `scheduler_syscalls.c` | sched_yield, affinity, getcpu, nice; the signal check for interrupt returns ([scheduler.md](scheduler.md)) |
 | `wait.c/h` | The block and wake primitive (see Blocking) |
@@ -31,8 +33,8 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 ## Syscall coverage
 | Area | Syscalls | Status |
 |------|----------|--------|
-| Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT; SYSVSEM, PTRACE, UNTRACED, DETACHED and IO are accepted; namespace, pidfd and cgroup flags fail with `EINVAL`), clone3, set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
-| Futex | futex: WAIT, WAKE, WAKE_OP, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, with and without FUTEX_PRIVATE_FLAG | done; no PI futexes |
+| Threads | clone (CLONE_VM/FS/FILES/SIGHAND/THREAD/SETTLS/PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/VFORK/PARENT; SYSVSEM, PTRACE, UNTRACED, DETACHED and IO are accepted; namespace and pidfd flags fail with `EINVAL`), clone3 (also `CLONE_INTO_CGROUP`; `set_tid` gives `EPERM`), set_tid_address, gettid, arch_prctl (ARCH_SET_FS/GET_FS), set/get_robust_list, exit, exit_group, tkill, tgkill | done |
+| Futex | futex: WAIT, WAKE, WAKE_OP, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, LOCK_PI, LOCK_PI2, TRYLOCK_PI, UNLOCK_PI, WAIT_REQUEUE_PI, CMP_REQUEUE_PI, with and without FUTEX_PRIVATE_FLAG; futex_waitv (449) | done; PI futexes hand the lock over but do not boost priority yet (S2) |
 | Processes | fork, vfork, execve, execveat, personality (ADDR_NO_RANDOMIZE), wait4, waitid (`__WALL`, `__WCLONE`, WNOHANG, WUNTRACED), getpid, getppid, setpgid, getpgid, getpgrp, setsid, getsid, umask, prctl (PR_SET_NAME/GET_NAME, and OcarinaOs `PR_OCARINA_SET_NO_NETWORK`/`GET_NO_NETWORK`: a process tag that makes IP `connect` and addressed sends fail with `EACCES`, see [network-stack.md](network-stack.md#packet-filter)), getrusage | done |
 | Scheduling | sched_yield, sched_setaffinity, sched_getaffinity (real 64-CPU masks), getcpu, getpriority, setpriority (nice per thread, EEVDF weights) | done; no SCHED_FIFO/SCHED_RR |
 | Credentials | getuid/getgid/geteuid/getegid, setuid/setgid/setreuid/setregid/setresuid/setresgid, getresuid/getresgid, getgroups | single user: values are stored, nothing is checked |
@@ -43,7 +45,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | Events | poll, ppoll, select, pselect6, epoll_create(1), epoll_ctl, epoll_wait, epoll_pwait, epoll_pwait2, eventfd, eventfd2 (EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC), timerfd_create/settime/gettime (TFD_TIMER_ABSTIME), memfd_create | done; an epoll interest belongs to the open file and goes away with its last release (Linux `eventpoll_release`); nesting loops and more than 4 levels give `ELOOP`; EPOLLET reports a ready file again only after new I/O (a global I/O sequence, so an unrelated event can repeat an edge); EPOLLONESHOT. All waiters still share one I/O wait queue (REV-6) |
 | Sockets | socket, socketpair, bind, listen, accept, accept4, connect, sendto, recvfrom, sendmsg, recvmsg, sendmmsg, recvmmsg (MSG_WAITFORONE), shutdown, getsockname, getpeername, setsockopt, getsockopt | AF_UNIX stream done; AF_INET and AF_INET6 `SOCK_STREAM` (TCP), `SOCK_DGRAM` (UDP), `SOCK_RAW` done ([Sockets](#sockets)); AF_NETLINK `NETLINK_ROUTE` and `NETLINK_GENERIC` (`nlctrl`, `nl80211` from the Linux driver shim) done, uevent sockets without a producer (COMPAT-2) ([Sockets](#sockets)) |
 | Time | clock_gettime (MONOTONIC, REALTIME, BOOTTIME, *_RAW, *_COARSE, PROCESS/THREAD_CPUTIME_ID), clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time, clock_settime, settimeofday, adjtimex, clock_adjtime | done; nanosecond clocks, sleeps wake within about 0.3 ms; no vDSO. Setting the clock needs uid 0 (`EPERM` otherwise). adjtimex keeps the NTP fields (status, frequency, errors, time constant, TAI): `ADJ_SETOFFSET` and `clock_settime` step the clock, `ADJ_FREQUENCY` changes its rate (at most 500 ppm), `ADJ_TICK` the second length, `ADJ_OFFSET_SINGLESHOT` slews at 500 ppm. `ADJ_OFFSET` with `STA_PLL` runs Linux's NTP discipline (`kernel/time/ntp.c`): the offset becomes a phase that decays by `phase >> (SHIFT_PLL + time_constant)` each second, the PLL adds `offset * interval` to the frequency, and the FLL (`STA_FLL`, or intervals over 2048 s) adds `offset / interval` (`STA_MODE`); `ADJ_TIMECONST` adds 4 unless `STA_NANO`, and `maxerror` grows 500 µs a second until `STA_UNSYNC`. Corrections are computed in closed form from the last adjtimex call (`kernel/linux/time.c`), so reading the clock costs no per-tick work and loses no precision. A step clears the NTP state as Linux `ntp_clear` does. The CMOS clock is not written back |
-| System | uname, sysinfo, getrlimit, setrlimit, prlimit64, getrandom | done |
+| System | uname, sysinfo, getrlimit, setrlimit, prlimit64, getrandom | done; limits are stored per process and inherited, only `RLIMIT_NOFILE` is enforced yet (PROC-3) |
 | OcarinaOs | 400 `shm_create` | private extension for the compositor's shared buffers |
 
 Unknown syscall numbers return `-ENOSYS`.
@@ -65,7 +67,26 @@ Futex waiters on private memory are keyed by (address space, virtual address), b
 on shared memory by physical address. A key hashes (Fibonacci hashing) to one of 256 buckets, each a FIFO list with its
 own spinlock; requeue takes both bucket locks in address order. `FUTEX_WAKE_OP` changes the second word with a
 `lock cmpxchg` loop on user memory and decodes its argument like Linux: 12-bit operand and comparison argument
-sign-extended, an `OPARG_SHIFT` shift above 31 masked to 5 bits, an unknown operation or comparison `-ENOSYS`. `CLONE_THREAD` puts the thread in the caller's thread group: `getpid`
+sign-extended, an `OPARG_SHIFT` shift above 31 masked to 5 bits, an unknown operation or comparison `-ENOSYS`.
+**futex_waitv** (Proton's fsync) takes up to 128 `struct futex_waitv` entries (32-bit words only; `FUTEX2_NUMA` and
+`FUTEX2_MPOL` are accepted, there is one node). The waiters are one heap array queued in the same buckets, so a
+`FUTEX_WAKE` on any word wakes the thread; it returns the index of a woken word, `EAGAIN` when a word no longer holds
+its value, `ETIMEDOUT` at the absolute `CLOCK_MONOTONIC` or `CLOCK_REALTIME` deadline (nanosecond precision) and
+`ERESTARTSYS` on a signal, like Linux `futex_wait_multiple`.
+
+**Priority-inheritance futexes** (glibc `PTHREAD_PRIO_INHERIT` mutexes, PipeWire). The word holds the owner's TID,
+`FUTEX_WAITERS` and `FUTEX_OWNER_DIED`, as on Linux. A contended word gets a `futex_pi_state_t` (Linux
+`futex_pi_state`) on its bucket and on its owner's `pi_states` list; PI waiters are queued with bitset 0, so
+`FUTEX_WAKE` and `FUTEX_REQUEUE` never touch them. `UNLOCK_PI` writes `FUTEX_WAITERS | new owner` and wakes the longest
+waiter, which then owns the lock (Linux orders by priority; all `SCHED_OTHER` threads have the same one, so FIFO is
+the same order today). When an owner exits or execs, its states go to their first waiters, and the new owner writes
+its own TID into the word, keeping `OWNER_DIED` from the robust list (Linux `exit_pi_state_list`,
+`fixup_pi_state_owner`), so a robust PI mutex returns `EOWNERDEAD`. `LOCK_PI` takes an absolute `CLOCK_REALTIME`
+timeout, `LOCK_PI2` and `WAIT_REQUEUE_PI` `CLOCK_MONOTONIC` unless `FUTEX_CLOCK_REALTIME` (any other PI call with that
+flag is `ENOSYS`); errors are `EDEADLK` (own lock), `EPERM` (unlock by a non-owner), `ESRCH` (owner TID gone),
+`EAGAIN` (`TRYLOCK_PI`), and an interrupted lock wait restarts (`ERESTARTNOINTR`). `CMP_REQUEUE_PI` takes the PI word
+for the first waiter when it is free and moves the others onto it as PI waiters. Priority boosting waits for real-time
+scheduling classes (S2), the only case where Linux boosts. `CLONE_THREAD` puts the thread in the caller's thread group: `getpid`
 returns the group leader's pid, and `exit_group` or a fatal signal ends every thread. A new kernel thread starts in
 `thread_entry_trampoline` like every other thread. The child's `trap_frame_t` sits just below its kernel stack top, and
 `linux_thread_start` returns to user mode through it. The FS base (TLS) and the FXSAVE area are saved and restored per
@@ -86,6 +107,72 @@ thread not yet freed; the address space goes with the last freed thread, because
 loaded. A multithreaded `execve` first kills the other threads and waits (killable) until the reaper has freed them; a
 second `execve` meanwhile, or a pending fatal signal, gives `-EAGAIN` (Linux `de_thread`). `clone` fails with `-EINTR`
 once the caller is being killed, and a `vfork` parent's wait is killable.
+
+## Descriptor table
+`fd_table_t` grows like Linux `fdtable`: one block holds the slots, the open bitmap, the `FD_CLOEXEC` bitmap and a
+second-level bitmap of full words (Linux `full_fds_bits`). A new table has 64 slots (536 bytes); `fd_install` finds
+the lowest free descriptor by skipping full words 64 at a time and doubles the block when the descriptor is past its end.
+`fork` copies only up to the highest open descriptor, so a table that once grew shrinks again in the child.
+Descriptors must stay below the `RLIMIT_NOFILE` soft limit: `open`/`dup`/`eventfd` give `EMFILE`, `dup2`/`dup3` give
+`EBADF`, `F_DUPFD` gives `EINVAL`; `poll` refuses more entries than the limit (`EINVAL`) and `select` is clamped to the
+table size, as on Linux. The defaults are 1024 (soft, safe for `select`) and 524288 (hard, systemd's default, which
+Proton's esync checks for); the hard limit can go up to `nr_open` = 1048576 (`EPERM` above it, and raising it needs
+uid 0). Test: `OCARINA-ABI-FD-LIMIT-OK` (100,000 eventfds, a high `dup2`, `fork` of the grown table).
+
+## ntsync
+`/dev/ntsync` implements the Linux 6.14 UAPI (`include/uapi/linux/ntsync.h`) that Wine 10 and Proton use for NT
+semaphores, mutexes and events. Every `open` makes a device; `NTSYNC_IOC_CREATE_SEM`/`MUTEX`/`EVENT` return an
+`O_CLOEXEC` descriptor for a new object, which keeps its device alive. The object ioctls (`SEM_RELEASE`,
+`MUTEX_UNLOCK`, `MUTEX_KILL`, `EVENT_SET`/`RESET`/`PULSE`, the three `*_READ`) return the previous state and the Linux
+errors (`EINVAL`, `EOVERFLOW`, `EPERM`; a killed mutex reads and is acquired with `EOWNERDEAD`, Windows
+`WAIT_ABANDONED`). `NTSYNC_IOC_WAIT_ANY` and `WAIT_ALL` take up to 64 objects of the same device, an absolute
+`CLOCK_MONOTONIC` timeout (`NTSYNC_WAIT_REALTIME` for `CLOCK_REALTIME`, `UINT64_MAX` for none), an owner for
+mutexes and an optional alert event whose index is `count`. Each object keeps a FIFO list of wait-any entries and one
+of wait-all entries; a state change first tries the wait-all waiters (all objects at once, or nothing), then hands
+the object to wait-any waiters in order, like Linux `try_wake_all_obj` and `try_wake_any_obj`. The big kernel lock
+replaces Linux's per-object and `wait_all_lock` locks. A wait-all names each object once (`EINVAL`, checked with a
+per-wait marker instead of a scan), a satisfied wait reports success even if a signal or the deadline came at the
+same time, and a signal otherwise gives `ERESTARTSYS`. Test: `OCARINA-ABI-NTSYNC-OK` (the cases of the Linux
+selftest `tools/testing/selftests/drivers/ntsync`: object states, wait-any and wait-all, wake-ups from other
+threads, alerts, closing objects during a wait).
+
+## cgroup v2
+The unified hierarchy (Linux `Documentation/admin-guide/cgroup-v2.rst`) is mounted at `/sys/fs/cgroup`, and
+`/proc/self/cgroup` reads `0::/path`, as on a cgroup2-only Linux. The interface follows what systemd needs (the list
+in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cpu.max`, `cpu.weight`, `pids.max`).
+- **Tree:** a `cgroup_t` per directory. Children are found by name in an AVL tree and listed in readdir order from an
+  `id_table` (the readdir cursor is the child id, so a listing survives a concurrent `mkdir` or `rmdir`). Interface files
+  get a vnode on lookup that holds a cgroup reference. A cgroup lives while it is linked, has children, processes, or
+  open files; after `rmdir` it counts as a dying descendant until then.
+- **Core files:** `cgroup.procs` (write a pid, a thread id of the group, or 0 for the writer: the whole process moves),
+  `cgroup.threads` (moving a single thread to another cgroup is `EOPNOTSUPP`: there are no threaded cgroups),
+  `cgroup.controllers`, `cgroup.subtree_control` (`+name`/`-name`; an unknown name is `EINVAL`, a controller the parent
+  does not offer `ENOENT`, enabling it in a non-root cgroup with processes or disabling it while a child still enables
+  it `EBUSY`), `cgroup.events` (`populated`, `frozen 0`), `cgroup.type` (`domain`; `threaded` is `EOPNOTSUPP`),
+  `cgroup.max.descendants`, `cgroup.max.depth` (`mkdir` gives `EAGAIN` past them), `cgroup.stat`, `cgroup.kill`
+  (`1` sends `SIGKILL` to the subtree, other numbers are `ERANGE`) and `cpu.stat`. The root has no `cgroup.type`,
+  `cgroup.events`, `cgroup.kill` or controller files. Writing a read-only file, or reading `cgroup.kill`, fails the
+  `open` with `EACCES` (kernfs).
+- **Membership:** a process is on its cgroup's list from creation until it becomes a zombie; `rmdir` fails with
+  `EBUSY` while live processes or child cgroups remain. A new process starts in the caller's cgroup, or, with clone3
+  `CLONE_INTO_CGROUP` (88-byte `clone_args`), in the cgroup whose directory descriptor it names (`EBADF` for any other
+  descriptor, `EBUSY` for a cgroup that enables controllers below it, `EOPNOTSUPP` with `CLONE_THREAD` into another
+  cgroup). Migration moves the process's threads to the new CPU group at once.
+- **Controllers** (`cgroup_controller_t`: name, files, `enable`, `disable`, `can_fork`) appear in a child once the
+  parent's `cgroup.subtree_control` enables them. A memory controller plugs in as one more table entry with its own
+  state in `cgroup_t` (MEM tickets).
+  - **cpu:** `cpu.weight` (1..10000, `ERANGE` outside), `cpu.weight.nice` and `cpu.max` (`$MAX $PERIOD` in
+    microseconds, period 1 ms..1 s, quota at least 1 ms) feed the scheduler's CPU groups ([scheduler.md](scheduler.md#cpu-groups)).
+    `cpu.stat` reports `usage_usec` for every cgroup (user and system time are not told apart: all of it is
+    `user_usec`) and, with the controller, `nr_periods`, `nr_throttled` and `throttled_usec`.
+  - **pids:** every thread is charged to its process's cgroup and all ancestors (`pids.current`, `pids.peak`); `fork`
+    and `clone` fail with `EAGAIN` where `pids.max` is reached, counted in `pids.events`. A thread stops counting when
+    it exits; a process's last thread counts until the zombie is reaped, as in Linux.
+- **Gaps:** no `statfs` (`CGROUP2_SUPER_MAGIC`) and no `/proc/self/mountinfo` entry, no change notification on
+  `cgroup.events`, no `cgroup.freeze`, no pressure (PSI) files, no io, memory, cpuset or threaded cgroups, no cgroup
+  namespaces or delegation checks, no `rename` (backlog CGROUP-2).
+Test: `OCARINA-ABI-CGROUP-OK` (hierarchy and errors, `cpu.weight`/`cpu.max` with a throttled child, `pids.max` refusing a
+fork, `cgroup.kill`, `CLONE_INTO_CGROUP`); the leak test makes and removes a cgroup every iteration.
 
 ## Signals
 Each process has 64 `sigaction` slots. Each thread has a mask and a pending set (the process has a shared pending set

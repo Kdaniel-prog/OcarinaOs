@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "lib/memory.h"
 
 static inline uint16_t htons(uint16_t value) { return (uint16_t)(((value & 0xFF) << 8) | (value >> 8)); }
 static inline uint16_t ntohs(uint16_t value) { return htons(value); }
@@ -139,9 +140,6 @@ typedef struct {
     struct network_interface *interface;        /* send out of this interface (DHCP, SO_BINDTODEVICE), NULL = route */
 } ip_send_options_t;
 
-/* Byte copy and fill; defined once in kernel/linux/task.c for the whole kernel. */
-void memory_copy(void *destination, const void *source, uint64_t length);
-void memory_set(void *destination, uint8_t value, uint64_t length);
 static inline int memory_compare(const void *first, const void *second, uint32_t length) {
     const uint8_t *first_bytes = first, *second_bytes = second;
     for (uint32_t index = 0; index < length; index++)

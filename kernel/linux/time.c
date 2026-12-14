@@ -197,7 +197,7 @@ uint64_t linux_timespec_to_ticks(const struct timespec *duration) {
 }
 
 /* Monotonic deadline in nanoseconds; an absolute CLOCK_REALTIME time is moved onto the monotonic clock. */
-static uint64_t deadline_nanoseconds(const struct timespec *time, int clock, int absolute) {
+uint64_t linux_deadline_nanoseconds(const struct timespec *time, int clock, int absolute) {
     if (!absolute) return add_saturated(system_timer_nanoseconds(), timespec_to_nanoseconds(time));
     int64_t deadline = (int64_t)timespec_to_nanoseconds(time);
     if (clock == CLOCK_REALTIME) deadline -= realtime_offset(system_timer_nanoseconds());
@@ -206,7 +206,7 @@ static uint64_t deadline_nanoseconds(const struct timespec *time, int clock, int
 
 /* tick_count deadline for the tick-based waits (futex, poll, timerfd); an expired time times out at once. */
 uint64_t linux_deadline_from_timespec(const struct timespec *time, int clock, int absolute) {
-    uint64_t deadline = ticks_rounded_up(deadline_nanoseconds(time, clock, absolute));
+    uint64_t deadline = ticks_rounded_up(linux_deadline_nanoseconds(time, clock, absolute));
     return deadline ? deadline : 1;
 }
 
@@ -446,7 +446,7 @@ static int64_t sys_nanosleep(uint64_t request_address, uint64_t remaining_addres
     struct timespec request;
     if (copy_from_user(&request, request_address, sizeof(request)) < 0) return -EFAULT;
     if (!linux_timespec_valid(&request)) return -EINVAL;
-    return sleep_until(deadline_nanoseconds(&request, CLOCK_MONOTONIC, 0), remaining_address);
+    return sleep_until(linux_deadline_nanoseconds(&request, CLOCK_MONOTONIC, 0), remaining_address);
 }
 
 static int64_t sys_clock_nanosleep(uint64_t clock, uint64_t flags, uint64_t request_address, uint64_t remaining_address) {
@@ -455,7 +455,7 @@ static int64_t sys_clock_nanosleep(uint64_t clock, uint64_t flags, uint64_t requ
     if (copy_from_user(&request, request_address, sizeof(request)) < 0) return -EFAULT;
     if (!linux_timespec_valid(&request)) return -EINVAL;
     int absolute = (flags & TIMER_ABSTIME) != 0;
-    return sleep_until(deadline_nanoseconds(&request, (int)clock, absolute), absolute ? 0 : remaining_address);
+    return sleep_until(linux_deadline_nanoseconds(&request, (int)clock, absolute), absolute ? 0 : remaining_address);
 }
 
 void linux_register_time_syscalls(syscall_fn_t *table) {

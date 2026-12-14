@@ -33,6 +33,7 @@ struct process;
 struct linux_process;
 struct linux_thread;
 struct handle_table;
+struct sched_group;
 
 // ── Thread Control Block ──────────────────────────────────────────────────────
 
@@ -68,6 +69,8 @@ typedef struct thread {
     int64_t         lag;                  // saved when the thread leaves a run queue
     uint64_t        execution_start;      // monotonic time the current run started
     uint64_t        runtime_nanoseconds;  // total CPU time
+    struct sched_group *group;            // CPU group (cgroup cpu controller), NULL for kernel threads
+    uint64_t        throttle_deadline;    // its group ran out of cpu.max quota: sleep until then on the way to user mode
     balanced_tree_node_t run_queue_node;
     timer_event_t   sleep_timer;          // deadline of sched_block_current
     uint32_t        kernel_lock_depth;

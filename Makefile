@@ -99,6 +99,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/lib/blake2s.c \
             kernel/lib/random.c \
             kernel/lib/memory.c \
+            kernel/lib/unicode.c \
             kernel/mm/dma.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
@@ -119,6 +120,11 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/exec.c \
             kernel/linux/file_syscalls.c \
             kernel/linux/futex.c \
+            kernel/linux/futex_priority_inheritance.c \
+            kernel/linux/ntsync.c \
+            kernel/linux/cgroup.c \
+            kernel/linux/cgroup_filesystem.c \
+            kernel/linux/cgroup_controllers.c \
             kernel/linux/memory_syscalls.c \
             kernel/linux/poll_syscalls.c \
             kernel/linux/process_syscalls.c \
@@ -150,6 +156,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/vfs/fat.c \
             kernel/vfs/exfat.c \
             kernel/vfs/ntfs.c \
+            kernel/vfs/node_hash.c \
+            kernel/vfs/cluster_cache.c \
             kernel/vfs/page_cache.c \
             kernel/clipboard/clipboard.c \
             kernel/security/caps.c \

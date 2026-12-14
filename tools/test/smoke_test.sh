@@ -5,13 +5,14 @@ cd "$(dirname "$0")/../.."
 source tools/test/boot_helpers.sh
 
 WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never raise it
-BOOT_TIMEOUT_SECONDS=480 # upper bound only (a loaded host needs it: step 12 takes 160 s alone); a healthy boot stops after its last expected line
+FILESYSTEM_TIMEOUT_SECONDS=900   # step 12 also times a 1 GiB FAT read, 100000 ext4 creates and a 1 GiB ext4 write
+BOOT_TIMEOUT_SECONDS=480 # upper bound only (a loaded host needs it); a healthy boot stops after its last expected line
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
 ABI_TIMEOUT_SECONDS=420  # step 6 echoes 64 MiB through the host over TCG e1000 and times two 256 MiB loopback transfers
 STACK_SELF_TEST_TIMEOUT_SECONDS=60   # the guest halts after its self-test, so QEMU always runs until this timeout
 QMP_TIMEOUT_SECONDS=60   # a QMP session (link bounce) takes seconds; a stuck socket must not hang the run
 FIRMWARE=/usr/share/ovmf/OVMF.fd
-PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED
+PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED; x86-64-v2 for the crc32 instruction
 DISK_SETUP_TIMEOUT_SECONDS=900   # package downloads and disk builds; a hung one must not block the run
 acquire_test_slot
 work_directory=$(mktemp -d)
@@ -112,6 +113,12 @@ abi_checks=(
     "OCARINA-ABI-DESCRIPTORS-OK|Linux ABI: close during a blocking read, pread/pwrite, close_range, atomic pipe writes"
     "OCARINA-ABI-EPOLL-OK|Linux ABI: epoll loops, edge-triggered wake-ups, epoll set outliving its creator"
     "OCARINA-ABI-PATHS-OK|Linux ABI: dot names, symlinks and .., rename rules, removed open directory"
+    "OCARINA-ABI-EXTEND-ZEROS-OK|Linux ABI: growing a file by ftruncate or pwrite past the end reads zeros (ext4, FAT32, ramfs)"
+    "OCARINA-ABI-FD-LIMIT-OK|Linux ABI: RLIMIT_NOFILE, 100,000 eventfds in a growing descriptor table"
+    "OCARINA-ABI-FUTEX-WAITV-OK|Linux ABI: futex_waitv errors, 64 threads waiting on 8 words each"
+    "OCARINA-ABI-PI-FUTEX-OK|Linux ABI: PI futex lock, trylock, timeout and hand-off, requeue PI, PTHREAD_PRIO_INHERIT and robust owner death"
+    "OCARINA-ABI-NTSYNC-OK|Linux ABI: /dev/ntsync semaphores, mutexes, events, WAIT_ANY/WAIT_ALL and alerts (Linux selftest cases)"
+    "OCARINA-ABI-CGROUP-OK|Linux ABI: cgroup v2 at /sys/fs/cgroup: hierarchy, cpu.weight/cpu.max throttling, pids.max, cgroup.kill, CLONE_INTO_CGROUP"
     "OCARINA-NET-DHCP-OK|network: DHCP writes resolv.conf (name server, search domain) and the default route"
     "OCARINA-NET-IOCTL-OK|network: SIOCGIF* ioctls, if_nametoindex"
     "OCARINA-NET-ICMP-OK|network: raw-socket ping to 127.0.0.1 and the gateway"
@@ -190,10 +197,15 @@ filesystem_checks=(
     "OCARINA-EXT4-WRITE-OK|ext4: write, append, truncate, mkdir, rename, unlink, htree directory"
     "OCARINA-EXT4-ERRORS-READ-ONLY-OK|ext4: a volume with the error flag is read-only"
     "OCARINA-EXFAT-WRITE-OK|exFAT: write, case-insensitive rename, unlink"
+    "OCARINA-EXFAT-MMAP-READ-OK|exFAT: read() into a not-yet-faulted mapping on the same volume completes"
     "OCARINA-NTFS-READ-OK|NTFS: resident file"
     "OCARINA-NTFS-DIRECTORY-OK|NTFS: index listing, read-only"
     "OCARINA-NTFS-LARGE-FILE-OK|NTFS: non-resident file"
     "OCARINA-FAT-RENAME-UNLINK-OK|FAT: rename over an existing file, unlink while open"
+    "OCARINA-FAT-UNICODE-NAME-OK|FAT: a UTF-8 long name (Café.txt) round-trips as UTF-16"
+    "OCARINA-FAT-LARGE-READ-OK|FAT32: reading a 1 GiB file stays linear in time"
+    "OCARINA-EXT4-MANY-FILES-OK|ext4: creating 100000 files in one directory stays fast (htree)"
+    "OCARINA-EXT4-LARGE-WRITE-OK|ext4: a 1 GiB write takes at most a few dozen journal commits"
     "[FAT] vdb1: FAT too small for the cluster count, rejected|FAT: a FAT too small for the volume is rejected"
     "[ext2] vdb3: using the backup superblock, mounted read-only|ext4: bad primary superblock, backup used read-only"
     "OCARINA-CORRUPTED-VOLUMES-OK|corrupted FAT and ext4 volumes: EIO and read-only, no hang"
@@ -296,6 +308,7 @@ check_filesystem_images() {  # check_filesystem_images <directory>
     name="host e2fsck: whole-disk ext4 (sda)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sda.img"
     name="host e2fsck: lazy mkfs.ext4 volume after fill and delete (sdb)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sdb.img"
     name="host e2fsck: ext4 written on a 4Kn disk (nvme1n1)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-4kn.img"
+    name="host e2fsck: ext4 with a 100000-entry htree and a 1 GiB file (vdd)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-vdd.img"
     extract filesystem-nvme.img 2048 32768
     name="host e2fsck: ext4 after journal replay (nvme0n1p1)" passes /usr/sbin/e2fsck -fn "$partition"
     extract filesystem-nvme.img 34816 32768
@@ -306,6 +319,11 @@ check_filesystem_images() {  # check_filesystem_images <directory>
         report PASS "fsynced FAT file survives a QEMU kill"
     else
         report FAIL "fsynced FAT file survives a QEMU kill"
+    fi
+    if [ "$(LC_ALL=C.UTF-8 MTOOLS_SKIP_CHECK=1 "$(tool mtools)" -c mtype -i "$partition" "::Café.txt" 2>/dev/null)" = "café" ]; then
+        report PASS "host mtools reads the guest's UTF-16 long name Café.txt"
+    else
+        report FAIL "host mtools reads the guest's UTF-16 long name Café.txt"
     fi
     rm -f "$partition"
     unset LD_LIBRARY_PATH
@@ -430,7 +448,7 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
     for image in sda nvme vda vdb; do cp --sparse=always "$work_directory/filesystem-$image.img" "$work_directory/ubsan-filesystem-$image.img"; done
 fi
 if [ "$filesystem_disks_ready" -eq 1 ]; then
-    boot_until "$work_directory/filesystem.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
+    boot_until "$work_directory/filesystem.log" "$FILESYSTEM_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina.iso -m 512M -nic none \
         -drive file="$work_directory/filesystem-sda.img",if=none,id=filesystem0,format=raw -device ide-hd,drive=filesystem0,bus=ide.0 \
         -drive file="$work_directory/filesystem-sdb.img",if=none,id=filesystem4,format=raw -device ide-hd,drive=filesystem4,bus=ide.1 \
@@ -440,7 +458,9 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -drive file="$work_directory/filesystem-64k.img",if=none,id=filesystem6,format=raw \
         -device nvme,serial=ocarina64k,drive=filesystem6,logical_block_size=65536,physical_block_size=65536 \
         -drive file="$work_directory/filesystem-vda.img",if=none,id=filesystem2,format=raw -device virtio-blk-pci,drive=filesystem2 \
-        -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 &
+        -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 \
+        -drive file="$work_directory/filesystem-vdc.img",if=none,id=filesystem7,format=raw -device virtio-blk-pci,drive=filesystem7 \
+        -drive file="$work_directory/filesystem-vdd.img",if=none,id=filesystem8,format=raw -device virtio-blk-pci,drive=filesystem8 &
 fi
 
 # Step 2 bounces the e1000 link over QMP once DHCP has a lease: the client must re-request it (INIT-REBOOT).
@@ -628,6 +648,7 @@ echo "== 12. Filesystems (q35: GPT on NVMe, MBR on virtio-blk, ext4 on AHCI; ext
 if [ "$filesystem_disks_ready" -eq 1 ]; then
     report_checks "$work_directory/filesystem.log" "${filesystem_checks[@]}"
     grep -ao 'OCARINA-[A-Z0-9-]*-FAIL.*' "$work_directory/filesystem.log" | sed 's/^/        /'
+    grep -ao '\[filesystem-test\].*' "$work_directory/filesystem.log" | tr -d '\r' | sed 's/^/        /'
     expect_no_crash "$work_directory/filesystem.log" "no CPU exception (filesystems)"
     check_filesystem_images "$work_directory"
 else
