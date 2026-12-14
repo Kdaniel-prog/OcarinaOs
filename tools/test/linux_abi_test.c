@@ -6,6 +6,7 @@
 #include <linux/close_range.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <malloc.h>
 #include <linux/sched.h>
 #include <poll.h>
 #include <pthread.h>
@@ -106,6 +107,12 @@
 #define LIMIT_DATA_BYTES         (32UL << 20)
 #define LIMIT_PROBE_BYTES        (64UL << 20)
 #define GUARD_GAP_BYTES          (256UL * PAGE_SIZE)
+#define TRIM_BLOCK_BYTES         (16UL << 10)
+#define TRIM_BLOCK_COUNT         4096           /* 64 MiB from brk: below glibc's mmap threshold */
+#define TRIM_RELEASED_KILOBYTES  (48UL << 10)
+#define LOCK_BYTES               (1UL << 20)
+#define LOCK_LIMIT_BYTES         (64UL << 10)
+#define UNPRIVILEGED_USER        1000
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -1891,6 +1898,91 @@ static void test_stack(void) {
     report("STACK", passed, stack_detail);
 }
 
+/* ── Heap give-back: malloc_trim, MADV_FREE, mlock (MEM-2) ── */
+
+static char madvise_detail[MAPPING_DETAIL_LENGTH];
+
+static int madvise_failed(const char *what) {
+    snprintf(madvise_detail, sizeof(madvise_detail), "%s", what);
+    return 0;
+}
+
+/* A "Key:   value kB" line of /proc/self/status, or -1. */
+static long status_kilobytes(const char *key) {
+    char text[2048], *line;
+    int file = open("/proc/self/status", O_RDONLY);
+    ssize_t length = file >= 0 ? read(file, text, sizeof(text) - 1) : -1;
+    if (file >= 0) close(file);
+    if (length <= 0) return -1;
+    text[length] = '\0';
+    line = strstr(text, key);
+    return line ? strtol(line + strlen(key), NULL, 10) : -1;
+}
+
+/* glibc malloc_trim gives freed brk memory back (brk shrink and MADV_DONTNEED), so VmRSS falls. */
+static int trim_lowers_resident_set(void) {
+    char **blocks = calloc(TRIM_BLOCK_COUNT, sizeof(char *));
+    if (!blocks) return madvise_failed("calloc");
+    for (int index = 0; index < TRIM_BLOCK_COUNT; index++)
+        if ((blocks[index] = malloc(TRIM_BLOCK_BYTES))) memset(blocks[index], index, TRIM_BLOCK_BYTES);
+    long peak = status_kilobytes("VmRSS:");
+    for (int index = 0; index < TRIM_BLOCK_COUNT; index++) free(blocks[index]);
+    free(blocks);
+    malloc_trim(0);
+    long trimmed = status_kilobytes("VmRSS:");
+    if (peak < 0 || trimmed < 0 || peak - trimmed < (long)TRIM_RELEASED_KILOBYTES) {
+        snprintf(madvise_detail, sizeof(madvise_detail), "malloc_trim: VmRSS %ld kB -> %ld kB", peak, trimmed);
+        return 0;
+    }
+    return 1;
+}
+
+/* Without memory pressure MADV_FREE pages keep their data; a file mapping gets EINVAL. */
+static int lazy_free_keeps_data_without_pressure(void) {
+    unsigned char *memory = mmap(NULL, LOCK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) return madvise_failed("mmap");
+    memset(memory, 0x5A, LOCK_BYTES);
+    int kept = madvise(memory, LOCK_BYTES, MADV_FREE) == 0;
+    for (unsigned long offset = 0; kept && offset < LOCK_BYTES; offset += PAGE_SIZE) kept = memory[offset] == 0x5A;
+    memory[0] = 1;
+    kept &= memory[0] == 1;
+    munmap(memory, LOCK_BYTES);
+    int file = open_self();
+    void *view = file >= 0 ? mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE, file, 0) : MAP_FAILED;
+    int refused = view != MAP_FAILED && madvise(view, PAGE_SIZE, MADV_FREE) == -1 && errno == EINVAL;
+    if (view != MAP_FAILED) munmap(view, PAGE_SIZE);
+    if (file >= 0) close(file);
+    if (!kept) return madvise_failed("MADV_FREE lost data without memory pressure");
+    return refused ? 1 : madvise_failed("MADV_FREE on a file mapping was not EINVAL");
+}
+
+/* An unprivileged child is held to RLIMIT_MEMLOCK. */
+static int lock_limit_child(void) {
+    struct rlimit limit = { LOCK_LIMIT_BYTES, LOCK_LIMIT_BYTES };
+    if (setrlimit(RLIMIT_MEMLOCK, &limit) != 0 || setuid(UNPRIVILEGED_USER) != 0) return 1;
+    void *memory = mmap(NULL, LOCK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) return 2;
+    if (mlock(memory, LOCK_BYTES) != -1 || errno != ENOMEM) return 3;
+    return mlock(memory, LOCK_LIMIT_BYTES) == 0 ? 0 : 4;
+}
+
+static int lock_counts_and_limits(void) {
+    void *memory = mmap(NULL, LOCK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) return madvise_failed("mmap");
+    long before = status_kilobytes("VmLck:");
+    int locked = mlock(memory, LOCK_BYTES) == 0 && status_kilobytes("VmLck:") == before + (long)(LOCK_BYTES >> 10);
+    locked &= munlock(memory, LOCK_BYTES) == 0 && status_kilobytes("VmLck:") == before;
+    locked &= mlockall(MCL_CURRENT | MCL_FUTURE) == 0 && munlockall() == 0 && status_kilobytes("VmLck:") == before;
+    munmap(memory, LOCK_BYTES);
+    if (!locked) return madvise_failed("mlock, munlock or mlockall did not show in VmLck");
+    return child_status(lock_limit_child) == 0 ? 1 : madvise_failed("RLIMIT_MEMLOCK not enforced for an unprivileged user");
+}
+
+static void test_madvise(void) {
+    report("MADVISE", trim_lowers_resident_set() && lazy_free_keeps_data_without_pressure() && lock_counts_and_limits(),
+           madvise_detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     if (argc > 1 && strcmp(argv[1], "at-random-child") == 0)
@@ -1917,5 +2009,6 @@ int main(int argc, char **argv) {
     test_mapping();
     test_address_space();
     test_stack();
+    test_madvise();
     return 0;
 }

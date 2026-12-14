@@ -382,6 +382,11 @@ struct sysinfo {
 #define MREMAP_MAYMOVE 1
 #define MREMAP_FIXED   2
 #define MADV_DONTNEED  4
+#define MADV_FREE      8
+#define MLOCK_ONFAULT  1
+#define MCL_CURRENT    1
+#define MCL_FUTURE     2
+#define MCL_ONFAULT    4
 #define CLOSE_RANGE_UNSHARE 2
 #define CLOSE_RANGE_CLOEXEC 4
 #define MS_ASYNC       1

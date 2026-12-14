@@ -187,7 +187,21 @@ stacks) exact, because every tree change goes through `region_link`, `region_unl
   replaced bytes twice).
 - `RLIMIT_DATA`: the same for data mappings, `brk`, and `mprotect` that makes a private mapping writable.
 - `RLIMIT_STACK`: the size a grows-down region may reach on a fault; `RLIM_INFINITY` is allowed.
-- `RLIMIT_MEMLOCK`: see `mlock` below.
+- `RLIMIT_MEMLOCK`: `mlock`, `mlock2` and `mlockall` fail with `ENOMEM` past it and `EPERM` when it is 0; uid 0
+  is exempt (Linux `CAP_IPC_LOCK`).
+
+## Giving memory back
+
+- **`brk` shrink** and **`MADV_DONTNEED`** unmap the pages of every region kind at once (private memory reads back
+  as zeros or file data, shared memory keeps its pages), so glibc `malloc_trim` lowers `VmRSS`.
+- **`MADV_FREE`** (private anonymous, unlocked mappings; `EINVAL` otherwise): pages that only this space holds get
+  their dirty bit cleared and the ignored PTE bit 52 (`PTE_LAZY_FREE`) set. Reclaim frees such a page while it is
+  still clean; a write sets the dirty bit again and the page stays. Without memory pressure nothing happens.
+- **`mlock`** marks regions `locked` (they do not merge with unlocked neighbours) and faults the pages in, with a
+  write for private writable mappings so copy-on-write is resolved; `MLOCK_ONFAULT` and `MCL_ONFAULT` skip that.
+  `mlockall(MCL_FUTURE)` locks new mappings (without faulting them in). Locked pages are never reclaimed. fork does
+  not inherit locks. `/proc/self/status` shows `VmSize`, `VmLck`, `VmRSS` (a page-table walk), `VmData`, `VmPTE` and
+  `VmSwap` (`kernel/linux/process_files.c`).
 
 ## Accounting
 

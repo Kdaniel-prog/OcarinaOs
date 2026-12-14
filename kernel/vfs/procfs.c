@@ -30,29 +30,6 @@ static int64_t version_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) 
 
 static vnode_ops_t version_ops = { .read = version_read };
 
-/* ── /proc/self/status (minimal stub) ───────────────────────────── */
-
-static const char status_data[] =
-    "Name:\tocarina\n"
-    "State:\tR (running)\n"
-    "Pid:\t1\n"
-    "PPid:\t0\n"
-    "VmSize:\t0 kB\n";
-
-static int64_t status_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) {
-    (void)vn;
-    const uint8_t *src = (const uint8_t *)status_data;
-    uint64_t total = sizeof(status_data) - 1;
-    if (off >= total) return 0;
-    uint64_t avail = total - off;
-    if (len > avail) len = avail;
-    uint8_t *dst = (uint8_t *)buf;
-    for (uint64_t i = 0; i < len; i++) dst[i] = src[off + i];
-    return (int64_t)len;
-}
-
-static vnode_ops_t status_ops = { .read = status_read };
-
 /* ── /proc/meminfo and /proc/memory_tags, generated on every read ───── */
 
 typedef uint64_t (*text_generator_t)(char *buffer, uint64_t capacity);
@@ -191,9 +168,7 @@ void procfs_init(vnode_t *proc_dir) {
     if (proc_network_dir) ramfs_create_node(proc_network_dir, "route", VFS_TYPE_REG, &route_ops, NULL);
 
     /* /proc/self sub-directory */
-    vnode_t *self_dir = ramfs_mkdir(proc_dir, "self");
-    if (self_dir)
-        ramfs_create_node(self_dir, "status", VFS_TYPE_REG, &status_ops, NULL);
+    ramfs_mkdir(proc_dir, "self");   /* the Linux personality adds its files (kernel/linux/process_files.c) */
 
-    serial_puts("[VFS] procfs: /proc/version /proc/meminfo /proc/memory_tags /proc/self/status registered.\n");
+    serial_puts("[VFS] procfs: /proc/version /proc/meminfo /proc/memory_tags registered.\n");
 }

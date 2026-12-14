@@ -107,7 +107,7 @@ void linux_process_apply_memory_limits(linux_process_t *process) {
         .stack = process->resource_limits[RLIMIT_STACK].rlim_cur,
         .data = process->resource_limits[RLIMIT_DATA].rlim_cur,
         .total = process->resource_limits[RLIMIT_AS].rlim_cur,
-        .locked = process->resource_limits[RLIMIT_MEMLOCK].rlim_cur,
+        .locked = process->uid == 0 ? RLIM_INFINITY : process->resource_limits[RLIMIT_MEMLOCK].rlim_cur,   /* CAP_IPC_LOCK */
     };
     process->address_space->limits = limits;
 }

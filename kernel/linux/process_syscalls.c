@@ -276,7 +276,11 @@ static int64_t sys_getppid(void) {
 }
 static int64_t sys_getuid(void)  { return linux_current_process()->uid; }
 static int64_t sys_getgid(void)  { return linux_current_process()->gid; }
-static int64_t sys_setuid(uint64_t uid) { linux_current_process()->uid = (uint32_t)uid; return 0; }
+static int64_t sys_setuid(uint64_t uid) {
+    linux_current_process()->uid = (uint32_t)uid;
+    linux_process_apply_memory_limits(linux_current_process());   /* root is not bound by RLIMIT_MEMLOCK */
+    return 0;
+}
 static int64_t sys_setgid(uint64_t gid) { linux_current_process()->gid = (uint32_t)gid; return 0; }
 
 /* Stores real, effective and saved id in that order and stops at the first fault, like Linux. */

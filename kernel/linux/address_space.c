@@ -8,7 +8,9 @@
 #include <stddef.h>
 
 #define PTE_COPY_ON_WRITE   (1ULL << 10)   /* available bit: private page shared read-only, a write copies it */
+#define PTE_LAZY_FREE       (1ULL << 52)   /* ignored bit: MADV_FREE, reclaim may drop the page while it stays clean */
 #define PTE_SOFTWARE_BITS   (VMM_OWNED_PAGE | PTE_COPY_ON_WRITE)
+#define PAGE_TABLE_SPAN     (VMM_ENTRIES_PER_TABLE * USER_PAGE_SIZE)
 #define GATHER_PAGE_BATCH   32             /* pages freed per TLB shootdown; 256 bytes of stack */
 
 static slab_cache_t region_cache = SLAB_CACHE(memory_region_t);
@@ -150,6 +152,7 @@ static void region_account(address_space_t *space, const memory_region_t *region
     uint64_t length = region_length(region);
     space->total_bytes += add ? length : 0 - length;
     if (region_is_data(region)) space->data_bytes += add ? length : 0 - length;
+    if (region->locked) space->locked_bytes += add ? length : 0 - length;
 }
 
 static void region_link(address_space_t *space, memory_region_t *region) {
@@ -227,7 +230,7 @@ static void removed_free(memory_region_t *removed) {
 static int regions_mergeable(const memory_region_t *lower, const memory_region_t *upper) {
     if (lower->range.end != upper->range.start || lower->kind != upper->kind || lower->vnode != upper->vnode ||
         lower->protection != upper->protection || lower->grows_down != upper->grows_down ||
-        lower->write_denied != upper->write_denied)
+        lower->write_denied != upper->write_denied || lower->locked != upper->locked)
         return 0;
     uint64_t length = lower->range.end - lower->range.start;
     if (lower->kind == REGION_ANONYMOUS) return 1;
@@ -356,6 +359,122 @@ int address_space_discard(address_space_t *space, uint64_t start, uint64_t end) 
     return covered < end ? -ENOMEM : result;
 }
 
+/* A clean private page that only this space holds: reclaim may free it until a write sets the dirty bit again. */
+static void lazy_free_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
+    region_walk_t *context = walk->context;
+    uint64_t entry = *pte;
+    if (!(entry & VMM_PRESENT) || !(entry & VMM_OWNED_PAGE) || pmm_page_references(entry & VMM_ADDRESS_MASK) != 1) return;
+    __atomic_fetch_and(pte, ~VMM_DIRTY, __ATOMIC_ACQ_REL);
+    __atomic_fetch_or(pte, PTE_LAZY_FREE, __ATOMIC_ACQ_REL);
+    gather_address(context->gather, address);
+}
+
+/* Linux madvise_free: private anonymous, unlocked mappings only (EINVAL), holes give ENOMEM. */
+int address_space_lazy_free(address_space_t *space, uint64_t start, uint64_t end) {
+    uint64_t covered = start;
+    for (memory_region_t *region = region_first_ending_above(space, start); region && region->range.start < end;
+         region = region_next(region)) {
+        if (region->kind != REGION_ANONYMOUS || region->locked) return -EINVAL;
+        if (region->range.start > covered) return -ENOMEM;
+        covered = region->range.end;
+    }
+    if (covered < end) return -ENOMEM;
+    tlb_gather_t gather;
+    gather_begin(&gather, space);
+    for (memory_region_t *region = region_first_ending_above(space, start); region && region->range.start < end;
+         region = region_next(region)) {
+        region_walk_t context = { .gather = &gather, .region = region };
+        region_walk(&context, maximum(start, region->range.start), minimum(end, region->range.end), lazy_free_visit);
+    }
+    gather_flush(&gather);
+    return 0;
+}
+
+/* ── mlock ───────────────────────────────────────────────────────────── */
+
+/* [start, end) fully mapped and the newly locked bytes within RLIMIT_MEMLOCK (Linux: EPERM when the limit is 0). */
+static int lock_allowed(address_space_t *space, uint64_t start, uint64_t end, lock_mode_t mode) {
+    uint64_t covered = start, added = 0;
+    for (memory_region_t *region = region_first_ending_above(space, start); covered < end; region = region_next(region)) {
+        if (!region || region->range.start > covered) return -ENOMEM;
+        if (!region->locked) added += minimum(end, region->range.end) - maximum(start, region->range.start);
+        covered = region->range.end;
+    }
+    if (mode == LOCK_NONE) return 0;
+    if (!space->limits.locked) return -EPERM;
+    return within_limit(space->locked_bytes, added, space->limits.locked) ? 0 : -ENOMEM;
+}
+
+static void region_set_locked(address_space_t *space, memory_region_t *region, int locked) {
+    region_account(space, region, 0);
+    region->locked = (uint8_t)locked;
+    region_account(space, region, 1);
+}
+
+/* Faults every accessible page in: writes for private writable mappings, so copy-on-write is resolved up front. */
+static void lock_populate(address_space_t *space, uint64_t start, uint64_t end) {
+    for (uint64_t cursor = start; cursor < end; ) {
+        memory_region_t *region = region_first_ending_above(space, cursor);
+        if (!region || region->range.start >= end) return;
+        uint64_t region_end = minimum(end, region->range.end);
+        int write = (region->protection & PROT_WRITE) && region->kind != REGION_FILE_SHARED;
+        int accessible = (region->protection & (PROT_READ | PROT_WRITE | PROT_EXEC)) != 0;
+        for (uint64_t address = maximum(cursor, region->range.start); accessible && address < region_end; address += USER_PAGE_SIZE)
+            address_space_handle_fault(space, address, write, 0);
+        cursor = region_end;   /* faults never change the tree beyond growing a stack downwards */
+    }
+}
+
+int address_space_lock(address_space_t *space, uint64_t start, uint64_t end, lock_mode_t mode) {
+    int result = lock_allowed(space, start, end, mode);
+    if (result < 0) return result;
+    memory_region_t *region = region_first_ending_above(space, start);
+    while (region && region->range.start < end) {
+        if (region->range.start < start) {
+            if (region_split(space, region, start) < 0) return -ENOMEM;
+            region = region_next(region);
+            continue;
+        }
+        if (region->range.end > end && region_split(space, region, end) < 0) return -ENOMEM;
+        region_set_locked(space, region, mode != LOCK_NONE);
+        region = region_next(region);
+    }
+    regions_merge(space, start, end);
+    if (mode == LOCK_POPULATE) lock_populate(space, start, end);
+    return 0;
+}
+
+int address_space_lock_all(address_space_t *space, lock_mode_t mode, int current, int future) {
+    if (mode != LOCK_NONE && !space->limits.locked) return -EPERM;
+    if (mode != LOCK_NONE && current && !within_limit(0, space->total_bytes, space->limits.locked)) return -ENOMEM;
+    space->lock_future = mode != LOCK_NONE && future;
+    if (!current) return 0;
+    for (memory_region_t *region = region_of(space->regions.first); region; region = region_next(region))
+        region_set_locked(space, region, mode != LOCK_NONE);
+    regions_merge(space, 0, USER_SPACE_END);
+    if (mode == LOCK_POPULATE) lock_populate(space, 0, USER_SPACE_END);
+    return 0;
+}
+
+typedef struct {
+    address_space_usage_t *usage;
+    uint64_t               last_table;   /* PAGE_TABLE_SPAN index of the last PTE seen, + 1 */
+} usage_walk_t;
+
+static void usage_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
+    usage_walk_t *context = walk->context;
+    if (*pte & VMM_PRESENT) context->usage->resident_pages++;
+    if (address / PAGE_TABLE_SPAN + 1 != context->last_table) context->usage->page_table_pages++;
+    context->last_table = address / PAGE_TABLE_SPAN + 1;
+}
+
+void address_space_usage(address_space_t *space, address_space_usage_t *usage) {
+    *usage = (address_space_usage_t){ 0 };
+    usage_walk_t context = { .usage = usage, .last_table = 0 };
+    vmm_walk_range(&(page_table_walk_t){ .pagemap = space->pagemap, .start = 0, .end = USER_SPACE_END,
+                                         .visit = usage_visit, .context = &context });
+}
+
 /* msync: the dirty bits of shared file pages go to the page cache; synchronous also writes those files back. */
 int address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int synchronous) {
     tlb_gather_t gather;
@@ -462,8 +581,10 @@ int64_t address_space_map(address_space_t *space, const region_request_t *reques
         start = find_free_range(space, length);
         if (!start) return -ENOMEM;
     }
+    if (space->lock_future && !within_limit(space->locked_bytes, length, space->limits.locked)) return -EAGAIN;
     memory_region_t *region = region_from_request(request, start, length);
     if (!region) return -ENOMEM;
+    region->locked = space->lock_future;
     region_link(space, region);
     regions_merge(space, start, start + length);
     return (int64_t)start;
@@ -784,6 +905,7 @@ address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_
             address_space_release(copy);
             return NULL;
         }
+        duplicate->locked = 0;   /* mlock is not inherited (Linux clears VM_LOCKED in the child) */
         region_link(copy, duplicate);
         clone_walk_t clone = { .region = region, .target = target_pagemap };
         vmm_walk_range(&(page_table_walk_t){ .pagemap = source->pagemap, .start = region->range.start,

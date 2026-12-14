@@ -173,6 +173,8 @@ static void exercise_mappings(void) {
     check(anonymous != MAP_FAILED, "anonymous mmap");
     if (anonymous != MAP_FAILED) {
         for (int page = 0; page < ANONYMOUS_PAGES; page++) anonymous[page * PAGE_SIZE] = (char)page;
+        check(mlock(anonymous, PAGE_SIZE) == 0 && munlock(anonymous, PAGE_SIZE) == 0, "mlock");
+        check(madvise(anonymous, ANONYMOUS_PAGES * PAGE_SIZE, MADV_FREE) == 0, "MADV_FREE");
         check(munmap(anonymous, ANONYMOUS_PAGES * PAGE_SIZE) == 0, "munmap");
     }
     int file = open(self_path, O_RDONLY | O_CLOEXEC);

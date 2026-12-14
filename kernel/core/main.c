@@ -36,6 +36,7 @@
 #include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/vfs/devfs.h"
 #include "../../kernel/vfs/procfs.h"
+#include "../../kernel/linux/process_files.h"
 #include "../../kernel/vfs/sysfs.h"
 #include "../../kernel/vfs/disk_mount.h"
 #include "../../kernel/macos/macho_loader.h"
@@ -203,6 +204,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     vnode_t *sys_dir  = ramfs_mkdir(ramfs_root(), "sys");  sysfs_initialize(sys_dir);   /* before devfs: DRM adds its devices */
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);
+    linux_process_files_initialize(proc_dir);
     vnode_t *run_dir  = ramfs_mkdir(ramfs_root(), "run");
     if (run_dir) ramfs_mkdir(run_dir, "ocarina");
     boot_splash_step(52, "Device and proc filesystems...");

@@ -4,6 +4,7 @@
 #include "heap.h"
 #include "vfs/page_cache.h"
 #include "platform/serial.h"
+#include "lib/text.h"
 
 #define KILOBYTES_PER_PAGE   4
 #define BYTES_PER_KILOBYTE   1024
@@ -11,7 +12,6 @@
 #define MEMINFO_VALUE_WIDTH  8
 #define TAG_NAME_WIDTH       22
 #define TAG_COLUMN_WIDTH     12
-#define DECIMAL_DIGITS_MAX   20
 
 static const char *const tag_names[MEMORY_TAG_COUNT] = {
     [MEMORY_TAG_KERNEL]              = "kernel",
@@ -27,46 +27,9 @@ static const char *const tag_names[MEMORY_TAG_COUNT] = {
     [MEMORY_TAG_LINUX_COMPATIBILITY] = "linux_compatibility",
 };
 
-typedef struct {
-    char    *buffer;
-    uint64_t capacity;
-    uint64_t length;
-} text_t;
-
-static void text_character(text_t *text, char character) {
-    if (text->length < text->capacity) text->buffer[text->length] = character;
-    text->length++;
-}
-
-static void text_string(text_t *text, const char *string) {
-    while (*string) text_character(text, *string++);
-}
-
-static void text_padding(text_t *text, uint64_t written, uint64_t width) {
-    for (; written < width; written++) text_character(text, ' ');
-}
-
-static void text_left(text_t *text, const char *string, uint64_t width) {
-    uint64_t written = 0;
-    while (string[written]) text_character(text, string[written++]);
-    text_padding(text, written, width);
-}
-
-static void text_decimal_right(text_t *text, uint64_t value, uint64_t width) {
-    char digits[DECIMAL_DIGITS_MAX];
-    uint64_t count = 0;
-    do { digits[count++] = (char)('0' + value % 10); value /= 10; } while (value);
-    text_padding(text, count, width);
-    while (count) text_character(text, digits[--count]);
-}
-
-static uint64_t text_finish(text_t *text) {
-    return text->length < text->capacity ? text->length : text->capacity;
-}
-
 static void meminfo_line(text_t *text, const char *key, uint64_t kilobytes) {
     text_left(text, key, MEMINFO_KEY_WIDTH);
-    text_decimal_right(text, kilobytes, MEMINFO_VALUE_WIDTH);
+    text_decimal(text, (int64_t)kilobytes, MEMINFO_VALUE_WIDTH);
     text_string(text, " kB\n");
 }
 
@@ -98,17 +61,17 @@ uint64_t memory_report_meminfo(char *buffer, uint64_t capacity) {
 
 static void tag_line(text_t *text, const char *name, uint64_t pages, uint64_t heap_bytes) {
     text_left(text, name, TAG_NAME_WIDTH);
-    text_decimal_right(text, pages, TAG_COLUMN_WIDTH);
-    text_decimal_right(text, heap_bytes, TAG_COLUMN_WIDTH);
+    text_decimal(text, (int64_t)pages, TAG_COLUMN_WIDTH);
+    text_decimal(text, (int64_t)heap_bytes, TAG_COLUMN_WIDTH);
     text_character(text, '\n');
 }
 
 uint64_t memory_report_tags(char *buffer, uint64_t capacity) {
     text_t text = { buffer, capacity, 0 };
     text_left(&text, "tag", TAG_NAME_WIDTH);
-    text_padding(&text, 0, TAG_COLUMN_WIDTH - sizeof("pages") + 1);
+    text_left(&text, "", TAG_COLUMN_WIDTH - sizeof("pages") + 1);
     text_string(&text, "pages");
-    text_padding(&text, 0, TAG_COLUMN_WIDTH - sizeof("heap_bytes") + 1);
+    text_left(&text, "", TAG_COLUMN_WIDTH - sizeof("heap_bytes") + 1);
     text_string(&text, "heap_bytes\n");
     uint64_t total_pages = 0;
     for (int tag = 0; tag < MEMORY_TAG_COUNT; tag++) {

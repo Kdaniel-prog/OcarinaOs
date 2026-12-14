@@ -128,13 +128,42 @@ static int64_t sys_mremap(uint64_t old_address, uint64_t old_length, uint64_t ne
     return address_space_remap(linux_current_process()->address_space, &request);
 }
 
-/* MADV_DONTNEED drops the pages of every region in the range: private memory reads back as zeros or file data. */
+/* MADV_DONTNEED drops the pages of every region in the range (private memory reads back as zeros or file data);
+   MADV_FREE lets reclaim take clean private anonymous pages. Other advice is accepted and ignored. */
 static int64_t sys_madvise(uint64_t address, uint64_t length, uint64_t advice) {
     if (address & PAGE_MASK) return -EINVAL;
     uint64_t end = page_up(address + length);
     if (end < address || (length && end == address)) return -EINVAL;
-    if (advice != MADV_DONTNEED || end == address) return 0;
-    return address_space_discard(linux_current_process()->address_space, address, end);
+    if (end == address) return 0;
+    address_space_t *space = linux_current_process()->address_space;
+    if (advice == MADV_DONTNEED) return address_space_discard(space, address, end);
+    if (advice == MADV_FREE) return address_space_lazy_free(space, address, end);
+    return 0;
+}
+
+static int64_t lock_range(uint64_t address, uint64_t length, lock_mode_t mode) {
+    uint64_t start = address & ~PAGE_MASK, end = page_up(address + length);
+    if (end < start) return -ENOMEM;
+    return end == start ? 0 : address_space_lock(linux_current_process()->address_space, start, end, mode);
+}
+
+static int64_t sys_mlock(uint64_t address, uint64_t length)   { return lock_range(address, length, LOCK_POPULATE); }
+static int64_t sys_munlock(uint64_t address, uint64_t length) { return lock_range(address, length, LOCK_NONE); }
+
+static int64_t sys_mlock2(uint64_t address, uint64_t length, uint64_t flags) {
+    if (flags & ~(uint64_t)MLOCK_ONFAULT) return -EINVAL;
+    return lock_range(address, length, flags ? LOCK_ON_FAULT : LOCK_POPULATE);
+}
+
+static int64_t sys_mlockall(uint64_t flags) {
+    if (!flags || (flags & ~(uint64_t)(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)) || flags == MCL_ONFAULT) return -EINVAL;
+    lock_mode_t mode = (flags & MCL_ONFAULT) ? LOCK_ON_FAULT : LOCK_POPULATE;
+    return address_space_lock_all(linux_current_process()->address_space, mode, (flags & MCL_CURRENT) != 0,
+                                  (flags & MCL_FUTURE) != 0);
+}
+
+static int64_t sys_munlockall(void) {
+    return address_space_lock_all(linux_current_process()->address_space, LOCK_NONE, 1, 0);
 }
 
 /* Linux msync(2): MS_ASYNC only records the dirty pages (they go to disk with the next fsync or sync). */
@@ -148,7 +177,6 @@ static int64_t sys_msync(uint64_t address, uint64_t length, uint64_t flags) {
     return address_space_sync(linux_current_process()->address_space, address, end, (flags & MS_SYNC) != 0);
 }
 
-static int64_t sys_accept_memory_hint(void) { return 0; }
 
 void linux_register_memory_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 9,   sys_mmap);
@@ -158,6 +186,9 @@ void linux_register_memory_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 25,  sys_mremap);
     SYSCALL(table, 26,  sys_msync);
     SYSCALL(table, 28,  sys_madvise);
-    SYSCALL(table, 149, sys_accept_memory_hint);   /* mlock */
-    SYSCALL(table, 150, sys_accept_memory_hint);   /* munlock */
+    SYSCALL(table, 149, sys_mlock);
+    SYSCALL(table, 150, sys_munlock);
+    SYSCALL(table, 151, sys_mlockall);
+    SYSCALL(table, 152, sys_munlockall);
+    SYSCALL(table, 325, sys_mlock2);
 }

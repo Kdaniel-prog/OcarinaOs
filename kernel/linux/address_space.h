@@ -35,6 +35,7 @@ typedef struct memory_region {
     uint64_t              device_physical;   /* physical address of start (REGION_DEVICE) */
     uint8_t               grows_down;
     uint8_t               write_denied;   /* shared mapping of a file opened without write access (Linux !VM_MAYWRITE) */
+    uint8_t               locked;         /* mlock: resident, never reclaimed (Linux VM_LOCKED) */
 } memory_region_t;
 
 /* Per-exec layout; random like Linux unless the process has ADDR_NO_RANDOMIZE (see docs/linux-abi.md, "Memory"). */
@@ -63,7 +64,18 @@ typedef struct address_space {
     address_space_limits_t limits;
     uint64_t               total_bytes;   /* Linux total_vm */
     uint64_t               data_bytes;    /* Linux data_vm */
+    uint64_t               locked_bytes;  /* Linux locked_vm */
+    uint8_t                lock_future;   /* mlockall(MCL_FUTURE): new mappings are locked */
 } address_space_t;
+
+/* Pages of a space, counted by a page table walk (/proc/self/status, OOM scores). */
+typedef struct address_space_usage {
+    uint64_t resident_pages;
+    uint64_t swapped_pages;
+    uint64_t page_table_pages;
+} address_space_usage_t;
+
+typedef enum { LOCK_NONE, LOCK_ON_FAULT, LOCK_POPULATE } lock_mode_t;
 
 typedef struct region_request {
     uint64_t      address;        /* hint, or the exact address with fixed */
@@ -104,6 +116,13 @@ int     address_space_protect(address_space_t *space, uint64_t start, uint64_t l
 int64_t address_space_remap(address_space_t *space, const remap_request_t *request);
 /* MADV_DONTNEED of [start, end): drops the pages, the next touch refills them from the region's backing. */
 int     address_space_discard(address_space_t *space, uint64_t start, uint64_t end);
+/* MADV_FREE of [start, end): private anonymous pages are freed by reclaim unless they are written again. */
+int     address_space_lazy_free(address_space_t *space, uint64_t start, uint64_t end);
+/* mlock (LOCK_POPULATE also faults the pages in), mlock2(MLOCK_ONFAULT) or munlock (LOCK_NONE) of [start, end). */
+int     address_space_lock(address_space_t *space, uint64_t start, uint64_t end, lock_mode_t mode);
+/* mlockall / munlockall: every current mapping, and with future also the ones made later. */
+int     address_space_lock_all(address_space_t *space, lock_mode_t mode, int current, int future);
+void    address_space_usage(address_space_t *space, address_space_usage_t *usage);
 /* msync of [start, end) (page aligned): 0, -ENOMEM when part of it is unmapped, or a write-back error. */
 int     address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int synchronous);
 /* Resolves a page fault; returns 0, SEGV_MAPERR (no region) or SEGV_ACCERR (protection). */
