@@ -5,7 +5,7 @@
 
 #define VFS_PATH_MAX    1024
 #define VFS_NAME_MAX    255
-#define VFS_MOUNT_MAX   16
+#define VFS_MOUNT_MAX   32
 
 /* File type bits, same values as Linux S_IF* */
 #define VFS_TYPE_MASK   0xF000
@@ -73,6 +73,7 @@ typedef struct vnode_ops {
     void    (*close)(struct vnode *vnode, struct open_file *file);
     /* Last reference dropped (once per drop to zero): evict the in-memory node, free it on disk when unlinked. */
     void    (*release)(struct vnode *vnode);
+    /* buffer is always kernel memory; the syscall layer copies user memory outside every filesystem lock. */
     int64_t (*read) (struct vnode *vn, void *buffer, uint64_t offset, uint64_t length);
     int64_t (*write)(struct vnode *vn, const void *buffer, uint64_t offset, uint64_t length);
     /* *out gets a new reference. */

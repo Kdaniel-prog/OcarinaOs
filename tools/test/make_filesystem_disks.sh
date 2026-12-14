@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the step-12 test disks in <directory> (docs/testing.md): a whole-disk ext4 with the test program, a fresh lazy
 # mkfs.ext4 volume to fill, a GPT disk (ext4 with an unreplayed journal, exFAT, NTFS, ext4 with the error flag, ext4 with a
-# crafted extent root), an MBR disk with logical partitions, an MBR disk of corrupted volumes (FS-1) and a 4Kn ext4 disk.
+# crafted extent root), an MBR disk with logical partitions, an MBR disk of corrupted volumes (FS-1), a 4Kn ext4 disk and a
+# FAT32 disk with a 1 GiB file.
 set -eu
 cd "$(dirname "$0")/../.."
 directory=$1
@@ -136,4 +137,16 @@ root_block=$(/usr/sbin/debugfs -R 'bmap <2> 0' "$work/bad-entry.img" 2>/dev/null
 block_bytes=$(/usr/sbin/dumpe2fs -h "$work/bad-entry.img" 2>/dev/null | awk '/^Block size:/ { print $3 }')
 printf '\310' | dd of="$work/bad-entry.img" bs=1 seek=$((root_block * block_bytes + 24 + 6)) conv=notrunc status=none   # third entry: name_len 200
 place "$directory/filesystem-vdb.img" "$work/bad-entry.img" 51200
+
+# vdc: FAT32 holding one contiguous 1 GiB file (zeros, then an end marker); the guest times reading it (REV-20).
+truncate -s 1100M "$directory/filesystem-vdc.img"
+"$(tool mkfs.fat)" -F 32 "$directory/filesystem-vdc.img" >/dev/null
+truncate -s $((1024 * 1024 * 1024 - 16)) "$work/large.bin"
+printf 'OCARINA-FAT-END\n' >>"$work/large.bin"
+MTOOLS_SKIP_CHECK=1 "$(tool mtools)" -c mcopy -i "$directory/filesystem-vdc.img" "$work/large.bin" ::large.bin
+fallocate --dig-holes "$directory/filesystem-vdc.img"
+
+# vdd: empty ext4 with room for 100000 files in one directory and a 1 GiB file; the guest times both (REV-21).
+truncate -s 1300M "$directory/filesystem-vdd.img"
+/usr/sbin/mkfs.ext4 -q -F -N 120000 "$directory/filesystem-vdd.img"
 rm -rf "$work"

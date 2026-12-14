@@ -1,6 +1,11 @@
 /* kernel/vfs/exfat.c — exFAT read and write; layouts follow Microsoft's "exFAT file system specification" (2019). */
 #include "exfat.h"
+#include "lib/byte_order.h"
+#include "lib/memory.h"
 #include "lib/sleep_lock.h"
+#include "lib/unicode.h"
+#include "cluster_cache.h"
+#include "node_hash.h"
 #include "page_cache.h"
 #include "linux/task.h"
 #include "mm/heap.h"
@@ -48,6 +53,7 @@
 #define FAT_END_OF_CHAIN               0xFFFFFFFFu
 #define FIRST_CLUSTER                  2
 #define BITS_PER_BYTE                  8
+#define BITS_PER_WORD                  64
 #define MAXIMUM_DIRECTORY_BYTES        (256ull * 1024 * 1024)
 #define ZERO_CHUNK_BYTES               4096u
 
@@ -129,20 +135,8 @@
 #define YEARS_PER_ERA                  400
 
 /* Names */
-#define REPLACEMENT_CHARACTER          0xFFFD
-#define SURROGATE_FIRST                0xD800
-#define SURROGATE_HIGH_LAST            0xDBFF
-#define SURROGATE_LOW_FIRST            0xDC00
-#define SURROGATE_LAST                 0xDFFF
-#define SURROGATE_BITS                 10
-#define SURROGATE_LOW_MASK             0x3FF
-#define SUPPLEMENTARY_FIRST            0x10000
-#define UNICODE_LAST                   0x10FFFF
 #define FIRST_PRINTABLE_CHARACTER      0x20
-#define NAME_INVALID                   (-1)
-#define NAME_TOO_LONG                  (-2)
 
-#define VNODE_CACHE_BUCKETS            64
 #define INODE_CLUSTER_SHIFT            32
 #define FIRST_ENTRY_INODE              2
 #define ROOT_INODE                     1
@@ -154,15 +148,13 @@ typedef struct upcase_segment {
     uint32_t table_index;            /* first mapped value in the table, UPCASE_SEGMENT_IDENTITY for an identity run */
 } upcase_segment_t;
 
-/* One cached metadata sector (FAT or allocation bitmap), written back before reuse and at the end of each change. */
+/* The cached FAT sector, written back before another one is loaded and at the end of each change. */
 typedef struct metadata_slot {
     uint8_t *data;
     uint64_t sector;
     int      loaded;
     int      dirty;
 } metadata_slot_t;
-
-enum { SLOT_FAT, SLOT_BITMAP, SLOT_TOTAL };
 
 typedef struct exfat_filesystem {
     block_device_t     *device;
@@ -179,14 +171,16 @@ typedef struct exfat_filesystem {
     int                 volume_dirty;            /* VolumeDirty is set on disk */
     uint8_t            *boot_sector;             /* copy of sector 0, rewritten only to change VolumeFlags */
     uint32_t           *bitmap_clusters;
-    uint32_t            bitmap_cluster_total;
+    uint64_t           *bitmap;                  /* the whole allocation bitmap, searched a 64-bit word at a time */
+    uint64_t           *bitmap_dirty;            /* one bit per bitmap sector changed since the last flush */
+    uint32_t            bitmap_sectors;
     uint16_t           *upcase_table;
     upcase_segment_t   *upcase_segments;
     uint32_t            upcase_segment_total;
-    metadata_slot_t     slots[SLOT_TOTAL];
+    metadata_slot_t     fat_slot;
     uint8_t            *data_sector;             /* partial-sector file and directory I/O */
     uint8_t            *directory_sector;        /* directory iterator */
-    struct exfat_node  *cache[VNODE_CACHE_BUCKETS];
+    node_hash_t         nodes;                   /* exfat_node_t by location inode number */
 } exfat_filesystem_t;
 
 typedef struct exfat_node {
@@ -201,7 +195,8 @@ typedef struct exfat_node {
     uint64_t            entry_offset;            /* byte offset of the File entry in the parent */
     uint32_t            entry_count;
     int                 unlinked;                /* entry set deleted; clusters stay until the last reference goes */
-    struct exfat_node  *cache_next;
+    node_hash_link_t    hash_link;
+    cluster_cache_t     clusters;                /* known runs of a FAT chain */
 } exfat_node_t;
 
 typedef struct entry_set {
@@ -214,42 +209,19 @@ typedef struct entry_set {
     int      name_fits;                          /* the UTF-8 form fits in VFS_NAME_MAX bytes */
 } entry_set_t;
 
-/* Cluster position carried through sequential accesses, so a pass costs one FAT read per cluster. */
-typedef struct cluster_cursor {
-    uint32_t index;
-    uint32_t cluster;                            /* 0 = not positioned yet */
-} cluster_cursor_t;
-
 typedef struct directory_iterator {
     exfat_node_t     *directory;
-    cluster_cursor_t  cursor;
     uint64_t          loaded_offset;
 } directory_iterator_t;
 
+typedef struct transfer {
+    uint8_t *buffer;
+    uint64_t length;
+    int      writing;
+} transfer_t;
+
 static vnode_ops_t exfat_ops;
 
-static uint16_t read16(const uint8_t *data, uint32_t offset) { return (uint16_t)(data[offset] | data[offset + 1] << 8); }
-static uint32_t read32(const uint8_t *data, uint32_t offset) { return read16(data, offset) | (uint32_t)read16(data, offset + 2) << 16; }
-static uint64_t read64(const uint8_t *data, uint32_t offset) { return read32(data, offset) | (uint64_t)read32(data, offset + 4) << 32; }
-static void write16(uint8_t *data, uint32_t offset, uint16_t value) { data[offset] = (uint8_t)value; data[offset + 1] = (uint8_t)(value >> 8); }
-static void write32(uint8_t *data, uint32_t offset, uint32_t value) { write16(data, offset, (uint16_t)value); write16(data, offset + 2, (uint16_t)(value >> 16)); }
-static void write64(uint8_t *data, uint32_t offset, uint64_t value) { write32(data, offset, (uint32_t)value); write32(data, offset + 4, (uint32_t)(value >> 32)); }
-
-static void copy_bytes(void *destination, const void *source, uint64_t length) {
-    uint8_t *to = destination;
-    const uint8_t *from = source;
-    for (uint64_t index = 0; index < length; index++) to[index] = from[index];
-}
-
-static void zero_bytes(void *destination, uint64_t length) {
-    uint8_t *to = destination;
-    for (uint64_t index = 0; index < length; index++) to[index] = 0;
-}
-
-static int bytes_equal(const uint8_t *data, const char *text, uint32_t length) {
-    for (uint32_t index = 0; index < length; index++) if (data[index] != (uint8_t)text[index]) return 0;
-    return 1;
-}
 
 static uint32_t checksum32_add(uint32_t checksum, uint8_t byte) {
     return ((checksum & 1) ? CHECKSUM32_HIGH_BIT : 0) + (checksum >> 1) + byte;
@@ -331,13 +303,13 @@ static int64_t epoch_from_timestamp(uint32_t timestamp, uint8_t ten_milliseconds
 static void file_entry_touch(uint8_t *file_entry, int64_t seconds, int including_creation) {
     uint8_t ten_milliseconds;
     uint32_t timestamp = timestamp_from_epoch(seconds, &ten_milliseconds);
-    write32(file_entry, FILE_MODIFIED_TIMESTAMP, timestamp);
-    write32(file_entry, FILE_ACCESSED_TIMESTAMP, timestamp);
+    little_endian_write32(file_entry, FILE_MODIFIED_TIMESTAMP, timestamp);
+    little_endian_write32(file_entry, FILE_ACCESSED_TIMESTAMP, timestamp);
     file_entry[FILE_MODIFIED_10MS] = ten_milliseconds;
     file_entry[FILE_MODIFIED_UTC_OFFSET] = UTC_OFFSET_VALID;
     file_entry[FILE_ACCESSED_UTC_OFFSET] = UTC_OFFSET_VALID;
     if (!including_creation) return;
-    write32(file_entry, FILE_CREATE_TIMESTAMP, timestamp);
+    little_endian_write32(file_entry, FILE_CREATE_TIMESTAMP, timestamp);
     file_entry[FILE_CREATE_10MS] = ten_milliseconds;
     file_entry[FILE_CREATE_UTC_OFFSET] = UTC_OFFSET_VALID;
 }
@@ -373,119 +345,75 @@ static int names_match(const exfat_filesystem_t *filesystem, const uint16_t *lef
     return 1;
 }
 
-static int character_forbidden(uint32_t code) {
-    return code < FIRST_PRINTABLE_CHARACTER || code == '"' || code == '*' || code == '/' || code == ':' || code == '<' ||
-           code == '>' || code == '?' || code == '\\' || code == '|';
+static int character_forbidden(uint16_t unit) {
+    return unit < FIRST_PRINTABLE_CHARACTER || unit == '"' || unit == '*' || unit == '/' || unit == ':' || unit == '<' ||
+           unit == '>' || unit == '?' || unit == '\\' || unit == '|';
 }
 
-/* Converts a UTF-8 name to UTF-16 units; returns the unit count, NAME_INVALID or NAME_TOO_LONG. */
+/* Converts a UTF-8 name to UTF-16 units; returns the unit count, UNICODE_INVALID or UNICODE_TOO_LONG. */
 static int name_from_utf8(const char *name, uint16_t *units) {
-    const uint8_t *bytes = (const uint8_t *)name;
-    int count = 0;
-    while (*bytes) {
-        uint32_t code, continuation;
-        if (*bytes < 0x80) { code = *bytes; continuation = 0; }
-        else if ((*bytes & 0xE0) == 0xC0) { code = *bytes & 0x1F; continuation = 1; }
-        else if ((*bytes & 0xF0) == 0xE0) { code = *bytes & 0x0F; continuation = 2; }
-        else if ((*bytes & 0xF8) == 0xF0) { code = *bytes & 0x07; continuation = 3; }
-        else return NAME_INVALID;
-        bytes++;
-        for (uint32_t extra = 0; extra < continuation; extra++, bytes++) {
-            if ((*bytes & 0xC0) != 0x80) return NAME_INVALID;
-            code = code << 6 | (*bytes & 0x3F);
-        }
-        static const uint32_t smallest[] = { 0, 0x80, 0x800, SUPPLEMENTARY_FIRST };
-        if (code < smallest[continuation] || code > UNICODE_LAST || (code >= SURROGATE_FIRST && code <= SURROGATE_LAST) ||
-            character_forbidden(code))
-            return NAME_INVALID;
-        if (code >= SUPPLEMENTARY_FIRST) {
-            if (count + 2 > MAXIMUM_NAME_UNITS) return NAME_TOO_LONG;
-            code -= SUPPLEMENTARY_FIRST;
-            units[count++] = (uint16_t)(SURROGATE_FIRST | code >> SURROGATE_BITS);
-            units[count++] = (uint16_t)(SURROGATE_LOW_FIRST | (code & SURROGATE_LOW_MASK));
-        } else {
-            if (count + 1 > MAXIMUM_NAME_UNITS) return NAME_TOO_LONG;
-            units[count++] = (uint16_t)code;
-        }
-    }
-    return count ? count : NAME_INVALID;
+    int count = unicode_utf8_to_utf16(name, units, MAXIMUM_NAME_UNITS);
+    if (count == 0) return UNICODE_INVALID;
+    for (int index = 0; index < count; index++) if (character_forbidden(units[index])) return UNICODE_INVALID;
+    return count;
 }
 
 /* Writes the UTF-8 form of units into name; returns 0 when it does not fit in VFS_NAME_MAX bytes. */
 static int name_to_utf8(const uint16_t *units, uint32_t count, char *name) {
-    uint32_t length = 0;
-    for (uint32_t index = 0; index < count; index++) {
-        uint32_t code = units[index];
-        if (code >= SURROGATE_FIRST && code <= SURROGATE_HIGH_LAST && index + 1 < count &&
-            units[index + 1] >= SURROGATE_LOW_FIRST && units[index + 1] <= SURROGATE_LAST) {
-            code = SUPPLEMENTARY_FIRST + ((code - SURROGATE_FIRST) << SURROGATE_BITS) + (units[index + 1] - SURROGATE_LOW_FIRST);
-            index++;
-        } else if ((code >= SURROGATE_FIRST && code <= SURROGATE_LAST) || code == 0 || code == '/') {
-            code = REPLACEMENT_CHARACTER;
-        }
-        uint8_t encoded[4];
-        uint32_t encoded_length;
-        if (code < 0x80) { encoded[0] = (uint8_t)code; encoded_length = 1; }
-        else if (code < 0x800) { encoded[0] = (uint8_t)(0xC0 | code >> 6); encoded[1] = (uint8_t)(0x80 | (code & 0x3F)); encoded_length = 2; }
-        else if (code < SUPPLEMENTARY_FIRST) {
-            encoded[0] = (uint8_t)(0xE0 | code >> 12); encoded[1] = (uint8_t)(0x80 | (code >> 6 & 0x3F));
-            encoded[2] = (uint8_t)(0x80 | (code & 0x3F)); encoded_length = 3;
-        } else {
-            encoded[0] = (uint8_t)(0xF0 | code >> 18); encoded[1] = (uint8_t)(0x80 | (code >> 12 & 0x3F));
-            encoded[2] = (uint8_t)(0x80 | (code >> 6 & 0x3F)); encoded[3] = (uint8_t)(0x80 | (code & 0x3F)); encoded_length = 4;
-        }
-        if (length + encoded_length > VFS_NAME_MAX) return 0;
-        copy_bytes(name + length, encoded, encoded_length);
-        length += encoded_length;
-    }
-    name[length] = '\0';
-    return 1;
+    return unicode_utf16_to_utf8(units, count, name, VFS_NAME_MAX + 1) >= 0;
 }
 
-/* ── Metadata sectors: FAT and allocation bitmap ─────────────────────── */
+/* ── Metadata: FAT sectors and the allocation bitmap ─────────────────── */
 
-static int metadata_write_back(exfat_filesystem_t *filesystem, metadata_slot_t *slot) {
+static int fat_write_back(exfat_filesystem_t *filesystem) {
+    metadata_slot_t *slot = &filesystem->fat_slot;
     if (!slot->dirty) return 0;
     if (block_write(filesystem->device, slot->sector, 1, slot->data) < 0) return VFS_ERROR_IO;
     slot->dirty = 0;
     return 0;
 }
 
-static int metadata_flush(exfat_filesystem_t *filesystem) {
-    for (int slot = 0; slot < SLOT_TOTAL; slot++) {
-        int result = metadata_write_back(filesystem, &filesystem->slots[slot]);
-        if (result < 0) return result;
-    }
-    return 0;
+/* The disk sector of bitmap sector index; the bitmap is a cluster chain like any file. */
+static uint64_t bitmap_disk_sector(const exfat_filesystem_t *filesystem, uint32_t index) {
+    uint64_t byte_offset = (uint64_t)index << filesystem->sector_shift;
+    return cluster_sector(filesystem, filesystem->bitmap_clusters[byte_offset >> filesystem->cluster_shift]) +
+           ((byte_offset & (filesystem->cluster_bytes - 1)) >> filesystem->sector_shift);
 }
 
-static int metadata_load(exfat_filesystem_t *filesystem, int slot_index, uint64_t sector, uint8_t **data) {
-    metadata_slot_t *slot = &filesystem->slots[slot_index];
+/* Writes the cached FAT sector and every bitmap sector changed since the last flush. */
+static int metadata_flush(exfat_filesystem_t *filesystem) {
+    int result = fat_write_back(filesystem);
+    uint32_t words = (filesystem->bitmap_sectors + BITS_PER_WORD - 1) / BITS_PER_WORD;
+    for (uint32_t word = 0; word < words && result == 0; word++)
+        while (filesystem->bitmap_dirty[word] && result == 0) {
+            uint32_t index = word * BITS_PER_WORD + (uint32_t)__builtin_ctzll(filesystem->bitmap_dirty[word]);
+            const uint8_t *data = (const uint8_t *)filesystem->bitmap + ((uint64_t)index << filesystem->sector_shift);
+            if (block_write(filesystem->device, bitmap_disk_sector(filesystem, index), 1, data) < 0) result = VFS_ERROR_IO;
+            else filesystem->bitmap_dirty[word] &= filesystem->bitmap_dirty[word] - 1;
+        }
+    return result;
+}
+
+static int fat_locate(exfat_filesystem_t *filesystem, uint32_t cluster, uint8_t **entry) {
+    uint64_t byte_offset = (uint64_t)cluster * FAT_ENTRY_SIZE;
+    uint64_t sector = filesystem->fat_sector + (byte_offset >> filesystem->sector_shift);
+    metadata_slot_t *slot = &filesystem->fat_slot;
     if (!slot->loaded || slot->sector != sector) {
-        int result = metadata_write_back(filesystem, slot);
+        int result = fat_write_back(filesystem);
         if (result < 0) return result;
         slot->loaded = 0;
         if (block_read(filesystem->device, sector, 1, slot->data) < 0) return VFS_ERROR_IO;
         slot->sector = sector;
         slot->loaded = 1;
     }
-    *data = slot->data;
-    return 0;
-}
-
-static int fat_locate(exfat_filesystem_t *filesystem, uint32_t cluster, uint8_t **entry) {
-    uint64_t byte_offset = (uint64_t)cluster * FAT_ENTRY_SIZE;
-    uint8_t *sector;
-    int result = metadata_load(filesystem, SLOT_FAT, filesystem->fat_sector + (byte_offset >> filesystem->sector_shift), &sector);
-    if (result < 0) return result;
-    *entry = sector + (byte_offset & (filesystem->sector_size - 1));
+    *entry = slot->data + (byte_offset & (filesystem->sector_size - 1));
     return 0;
 }
 
 static int fat_get(exfat_filesystem_t *filesystem, uint32_t cluster, uint32_t *next) {
     uint8_t *entry;
     int result = fat_locate(filesystem, cluster, &entry);
-    *next = result == 0 ? read32(entry, 0) : FAT_END_OF_CHAIN;
+    *next = result == 0 ? little_endian_read32(entry, 0) : FAT_END_OF_CHAIN;
     return result;
 }
 
@@ -493,52 +421,41 @@ static int fat_set(exfat_filesystem_t *filesystem, uint32_t cluster, uint32_t va
     uint8_t *entry;
     int result = fat_locate(filesystem, cluster, &entry);
     if (result < 0) return result;
-    write32(entry, 0, value);
-    filesystem->slots[SLOT_FAT].dirty = 1;
+    little_endian_write32(entry, 0, value);
+    filesystem->fat_slot.dirty = 1;
     return 0;
 }
 
-static int bitmap_locate(exfat_filesystem_t *filesystem, uint32_t cluster, uint8_t **byte) {
-    uint64_t byte_index = (uint64_t)(cluster - FIRST_CLUSTER) / BITS_PER_BYTE;
-    uint64_t cluster_index = byte_index >> filesystem->cluster_shift;
-    if (cluster_index >= filesystem->bitmap_cluster_total) return VFS_ERROR_IO;
-    uint64_t within_cluster = byte_index & (filesystem->cluster_bytes - 1);
-    uint64_t sector = cluster_sector(filesystem, filesystem->bitmap_clusters[cluster_index]) + (within_cluster >> filesystem->sector_shift);
-    uint8_t *data;
-    int result = metadata_load(filesystem, SLOT_BITMAP, sector, &data);
-    if (result < 0) return result;
-    *byte = data + (within_cluster & (filesystem->sector_size - 1));
-    return 0;
+static int bitmap_allocated(const exfat_filesystem_t *filesystem, uint32_t cluster) {
+    uint32_t index = cluster - FIRST_CLUSTER;
+    return (int)(filesystem->bitmap[index / BITS_PER_WORD] >> (index % BITS_PER_WORD) & 1);
 }
 
-static int bitmap_test(exfat_filesystem_t *filesystem, uint32_t cluster, int *allocated) {
-    uint8_t *byte;
-    int result = bitmap_locate(filesystem, cluster, &byte);
-    *allocated = result == 0 ? (*byte >> ((cluster - FIRST_CLUSTER) % BITS_PER_BYTE)) & 1 : 1;
-    return result;
+static void bitmap_assign(exfat_filesystem_t *filesystem, uint32_t cluster, int allocated) {
+    uint32_t index = cluster - FIRST_CLUSTER;
+    uint64_t mask = 1ULL << (index % BITS_PER_WORD);
+    if (allocated) filesystem->bitmap[index / BITS_PER_WORD] |= mask;
+    else filesystem->bitmap[index / BITS_PER_WORD] &= ~mask;
+    uint32_t sector = (index / BITS_PER_BYTE) >> filesystem->sector_shift;
+    filesystem->bitmap_dirty[sector / BITS_PER_WORD] |= 1ULL << (sector % BITS_PER_WORD);
 }
 
-static int bitmap_assign(exfat_filesystem_t *filesystem, uint32_t cluster, int allocated) {
-    uint8_t *byte;
-    int result = bitmap_locate(filesystem, cluster, &byte);
-    if (result < 0) return result;
-    uint8_t mask = (uint8_t)(1u << ((cluster - FIRST_CLUSTER) % BITS_PER_BYTE));
-    *byte = allocated ? (uint8_t)(*byte | mask) : (uint8_t)(*byte & ~mask);
-    filesystem->slots[SLOT_BITMAP].dirty = 1;
-    return 0;
-}
-
+/* The first free cluster from the allocation hint on, wrapping once, found a 64-bit bitmap word at a time. */
 static int allocate_cluster(exfat_filesystem_t *filesystem, uint32_t *cluster) {
-    for (uint32_t step = 0; step < filesystem->cluster_count; step++) {
-        uint32_t candidate = FIRST_CLUSTER + (uint32_t)(((uint64_t)filesystem->allocation_hint + step) % filesystem->cluster_count);
-        int allocated;
-        int result = bitmap_test(filesystem, candidate, &allocated);
-        if (result < 0) return result;
-        if (allocated) continue;
-        result = bitmap_assign(filesystem, candidate, 1);
-        if (result < 0) return result;
-        filesystem->allocation_hint = candidate - FIRST_CLUSTER + 1;
-        *cluster = candidate;
+    uint32_t count = filesystem->cluster_count, words = (count + BITS_PER_WORD - 1) / BITS_PER_WORD;
+    uint32_t start = filesystem->allocation_hint < count ? filesystem->allocation_hint : 0;
+    uint64_t from_start = ~0ULL << (start % BITS_PER_WORD);
+    for (uint32_t step = 0; step <= words; step++) {
+        uint32_t word = (start / BITS_PER_WORD + step) % words;
+        uint64_t free_bits = ~filesystem->bitmap[word];
+        if (step == 0) free_bits &= from_start;
+        else if (step == words) free_bits &= ~from_start;
+        if (!free_bits) continue;
+        uint32_t index = word * BITS_PER_WORD + (uint32_t)__builtin_ctzll(free_bits);
+        if (index >= count) continue;
+        bitmap_assign(filesystem, index + FIRST_CLUSTER, 1);
+        filesystem->allocation_hint = index + 1;
+        *cluster = index + FIRST_CLUSTER;
         return 0;
     }
     return VFS_ERROR_NO_SPACE;
@@ -548,7 +465,7 @@ static int zero_cluster(exfat_filesystem_t *filesystem, uint32_t cluster) {
     uint32_t chunk_bytes = filesystem->cluster_bytes < ZERO_CHUNK_BYTES ? filesystem->cluster_bytes : ZERO_CHUNK_BYTES;
     uint8_t *zeros = kmalloc(chunk_bytes);
     if (!zeros) return VFS_ERROR_NO_MEMORY;
-    zero_bytes(zeros, chunk_bytes);
+    memory_zero(zeros, chunk_bytes);
     uint32_t chunk_sectors = chunk_bytes >> filesystem->sector_shift;
     uint64_t sector = cluster_sector(filesystem, cluster);
     int result = 0;
@@ -560,28 +477,27 @@ static int zero_cluster(exfat_filesystem_t *filesystem, uint32_t cluster) {
 
 /* ── Cluster chains of a node ────────────────────────────────────────── */
 
-static int cursor_seek(exfat_node_t *node, cluster_cursor_t *cursor, uint32_t wanted) {
+/* The disk cluster of cluster index of the node: direct for a contiguous file, else the run cache and then the FAT. */
+static int node_cluster(exfat_node_t *node, uint32_t index, uint32_t *cluster) {
     exfat_filesystem_t *filesystem = node->filesystem;
-    if (wanted >= node->cluster_total || !cluster_valid(filesystem, node->first_cluster)) return VFS_ERROR_IO;
+    if (index >= node->cluster_total || !cluster_valid(filesystem, node->first_cluster)) return VFS_ERROR_IO;
     if (node->no_fat_chain) {
-        uint64_t cluster = (uint64_t)node->first_cluster + wanted;
-        if (!cluster_valid(filesystem, cluster)) return VFS_ERROR_IO;
-        cursor->index = wanted;
-        cursor->cluster = (uint32_t)cluster;
+        uint64_t direct = (uint64_t)node->first_cluster + index;
+        if (!cluster_valid(filesystem, direct)) return VFS_ERROR_IO;
+        *cluster = (uint32_t)direct;
         return 0;
     }
-    if (!cursor->cluster || cursor->index > wanted) {
-        cursor->index = 0;
-        cursor->cluster = node->first_cluster;
-    }
-    while (cursor->index < wanted) {
+    uint32_t known = 0, current = node->first_cluster;
+    if (!cluster_cache_lookup(&node->clusters, index, &known, &current)) cluster_cache_add(&node->clusters, 0, current);
+    while (known < index) {
         uint32_t next;
-        int result = fat_get(filesystem, cursor->cluster, &next);
+        int result = fat_get(filesystem, current, &next);
         if (result < 0) return result;
         if (!cluster_valid(filesystem, next)) return VFS_ERROR_IO;
-        cursor->cluster = next;
-        cursor->index++;
+        current = next;
+        cluster_cache_add(&node->clusters, ++known, current);
     }
+    *cluster = current;
     return 0;
 }
 
@@ -589,25 +505,21 @@ static int cursor_seek(exfat_node_t *node, cluster_cursor_t *cursor, uint32_t wa
 static int node_free_from(exfat_node_t *node, uint32_t keep) {
     exfat_filesystem_t *filesystem = node->filesystem;
     if (keep >= node->cluster_total) return 0;
-    cluster_cursor_t cursor = {0, 0};
     uint32_t last_kept = 0, cluster = node->first_cluster;
     int result;
     if (keep) {
-        if ((result = cursor_seek(node, &cursor, keep - 1)) < 0) return result;
-        last_kept = cursor.cluster;
+        if ((result = node_cluster(node, keep - 1, &last_kept)) < 0) return result;
         if (node->no_fat_chain) cluster = last_kept + 1;
         else if ((result = fat_get(filesystem, last_kept, &cluster)) < 0) return result;
     }
+    cluster_cache_truncate(&node->clusters, keep);
     for (uint32_t index = keep; index < node->cluster_total; index++) {
         if (index > keep) {
             if (node->no_fat_chain) cluster++;
             else if ((result = fat_get(filesystem, cluster, &cluster)) < 0) return result;
         }
-        int allocated;
-        if (!cluster_valid(filesystem, cluster)) return VFS_ERROR_IO;
-        if ((result = bitmap_test(filesystem, cluster, &allocated)) < 0) return result;
-        if (!allocated) return VFS_ERROR_IO;
-        if ((result = bitmap_assign(filesystem, cluster, 0)) < 0) return result;
+        if (!cluster_valid(filesystem, cluster) || !bitmap_allocated(filesystem, cluster)) return VFS_ERROR_IO;
+        bitmap_assign(filesystem, cluster, 0);
     }
     if (keep && !node->no_fat_chain && (result = fat_set(filesystem, last_kept, FAT_END_OF_CHAIN)) < 0) return result;
     node->cluster_total = keep;
@@ -636,11 +548,7 @@ static int node_extend(exfat_node_t *node, uint64_t wanted_total) {
     int result;
     if (node->no_fat_chain && (result = node_convert_to_fat_chain(node)) < 0) return result;
     uint32_t last = 0;
-    if (node->cluster_total) {
-        cluster_cursor_t cursor = {0, 0};
-        if ((result = cursor_seek(node, &cursor, node->cluster_total - 1)) < 0) return result;
-        last = cursor.cluster;
-    }
+    if (node->cluster_total && (result = node_cluster(node, node->cluster_total - 1, &last)) < 0) return result;
     while (node->cluster_total < wanted_total) {
         uint32_t cluster;
         if ((result = allocate_cluster(filesystem, &cluster)) < 0) return result;
@@ -648,6 +556,7 @@ static int node_extend(exfat_node_t *node, uint64_t wanted_total) {
         if (last) result = fat_set(filesystem, last, cluster);
         else node->first_cluster = cluster;
         if (result < 0) return result;
+        cluster_cache_add(&node->clusters, node->cluster_total, cluster);
         last = cluster;
         node->cluster_total++;
     }
@@ -661,42 +570,47 @@ static int node_reserve(exfat_node_t *node, uint64_t bytes) {
     return result;
 }
 
-/* Moves bytes inside the allocated clusters; partial sectors that start at or after initialized are zero-filled. */
-static int64_t node_transfer(exfat_node_t *node, cluster_cursor_t *cursor, uint64_t offset, void *buffer, uint64_t length,
-                             int writing, uint64_t initialized) {
+/* Bytes of whole sectors from position that lie on contiguous disk clusters, at most remaining. */
+static uint64_t node_contiguous_bytes(exfat_node_t *node, uint64_t position, uint32_t cluster, uint64_t remaining) {
     exfat_filesystem_t *filesystem = node->filesystem;
-    cluster_cursor_t local_cursor = {0, 0};
-    if (!cursor) cursor = &local_cursor;
+    uint32_t index = (uint32_t)(position >> filesystem->cluster_shift);
+    uint64_t length = filesystem->cluster_bytes - (position & (filesystem->cluster_bytes - 1));
+    for (uint32_t following = 1, next; length < remaining; following++, length += filesystem->cluster_bytes)
+        if (node_cluster(node, index + following, &next) < 0 || next != cluster + following) break;
+    return (length < remaining ? length : remaining) >> filesystem->sector_shift << filesystem->sector_shift;
+}
+
+/* Moves the request inside the allocated clusters, one contiguous extent per I/O; partial sectors at or after
+   valid_data_length start as zeros. */
+static int64_t node_transfer(exfat_node_t *node, uint64_t offset, const transfer_t *request) {
+    exfat_filesystem_t *filesystem = node->filesystem;
     uint64_t allocated_bytes = (uint64_t)node->cluster_total << filesystem->cluster_shift;
-    if (offset > allocated_bytes || length > allocated_bytes - offset) return VFS_ERROR_IO;
-    uint8_t *bytes = buffer;
+    if (offset > allocated_bytes || request->length > allocated_bytes - offset) return VFS_ERROR_IO;
+    uint8_t *bytes = request->buffer;
     uint64_t done = 0;
-    while (done < length) {
-        uint64_t position = offset + done;
-        int result = cursor_seek(node, cursor, (uint32_t)(position >> filesystem->cluster_shift));
+    while (done < request->length) {
+        uint64_t position = offset + done, remaining = request->length - done, chunk;
+        uint32_t cluster;
+        int result = node_cluster(node, (uint32_t)(position >> filesystem->cluster_shift), &cluster);
         if (result < 0) return done ? (int64_t)done : result;
-        uint64_t within_cluster = position & (filesystem->cluster_bytes - 1);
-        uint64_t sector = cluster_sector(filesystem, cursor->cluster) + (within_cluster >> filesystem->sector_shift);
+        uint64_t sector = cluster_sector(filesystem, cluster) + ((position & (filesystem->cluster_bytes - 1)) >> filesystem->sector_shift);
         uint64_t within_sector = position & (filesystem->sector_size - 1);
-        uint64_t remaining = length - done;
-        uint64_t chunk;
         if (!within_sector && remaining >= filesystem->sector_size) {
-            uint64_t sectors = (filesystem->cluster_bytes - within_cluster) >> filesystem->sector_shift;
-            if (sectors > remaining >> filesystem->sector_shift) sectors = remaining >> filesystem->sector_shift;
-            result = writing ? block_write(filesystem->device, sector, (uint32_t)sectors, bytes + done)
-                             : block_read(filesystem->device, sector, (uint32_t)sectors, bytes + done);
-            chunk = sectors << filesystem->sector_shift;
+            chunk = node_contiguous_bytes(node, position, cluster, remaining);
+            uint32_t sectors = (uint32_t)(chunk >> filesystem->sector_shift);
+            result = request->writing ? block_write(filesystem->device, sector, sectors, bytes + done)
+                                      : block_read(filesystem->device, sector, sectors, bytes + done);
         } else {
             chunk = filesystem->sector_size - within_sector;
             if (chunk > remaining) chunk = remaining;
             uint8_t *data = filesystem->data_sector;
-            if (!writing || position - within_sector < initialized) result = block_read(filesystem->device, sector, 1, data);
-            else zero_bytes(data, filesystem->sector_size);
-            if (result == 0 && writing) {
-                copy_bytes(data + within_sector, bytes + done, chunk);
+            if (!request->writing || position - within_sector < node->valid_data_length) result = block_read(filesystem->device, sector, 1, data);
+            else memory_zero(data, filesystem->sector_size);
+            if (result == 0 && request->writing) {
+                memory_copy(data + within_sector, bytes + done, chunk);
                 result = block_write(filesystem->device, sector, 1, data);
             } else if (result == 0) {
-                copy_bytes(bytes + done, data + within_sector, chunk);
+                memory_copy(bytes + done, data + within_sector, chunk);
             }
         }
         if (result < 0) return done ? (int64_t)done : VFS_ERROR_IO;
@@ -705,15 +619,23 @@ static int64_t node_transfer(exfat_node_t *node, cluster_cursor_t *cursor, uint6
     return (int64_t)done;
 }
 
+static int64_t node_read(exfat_node_t *node, uint64_t offset, void *buffer, uint64_t length) {
+    return node_transfer(node, offset, &(transfer_t){ buffer, length, 0 });
+}
+
+static int64_t node_write(exfat_node_t *node, uint64_t offset, const void *buffer, uint64_t length) {
+    return node_transfer(node, offset, &(transfer_t){ (uint8_t *)buffer, length, 1 });
+}
+
+/* Zeros [from, to) where from is the valid data length, so stale cluster contents never become file data. */
 static int node_zero_range(exfat_node_t *node, uint64_t from, uint64_t to) {
     uint8_t *zeros = kmalloc(ZERO_CHUNK_BYTES);
     if (!zeros) return VFS_ERROR_NO_MEMORY;
-    zero_bytes(zeros, ZERO_CHUNK_BYTES);
-    cluster_cursor_t cursor = {0, 0};
+    memory_zero(zeros, ZERO_CHUNK_BYTES);
     int result = 0;
     for (uint64_t position = from; position < to && result == 0;) {
         uint64_t chunk = to - position < ZERO_CHUNK_BYTES ? to - position : ZERO_CHUNK_BYTES;
-        int64_t written = node_transfer(node, &cursor, position, zeros, chunk, 1, from);
+        int64_t written = node_write(node, position, zeros, chunk);
         if (written != (int64_t)chunk) result = written < 0 ? (int)written : VFS_ERROR_IO;
         position += chunk;
     }
@@ -724,10 +646,10 @@ static int node_zero_range(exfat_node_t *node, uint64_t from, uint64_t to) {
 /* ── Volume state ────────────────────────────────────────────────────── */
 
 static int volume_flags_write(exfat_filesystem_t *filesystem, uint16_t flags) {
-    uint16_t previous = read16(filesystem->boot_sector, BOOT_VOLUME_FLAGS);
-    write16(filesystem->boot_sector, BOOT_VOLUME_FLAGS, flags);
+    uint16_t previous = little_endian_read16(filesystem->boot_sector, BOOT_VOLUME_FLAGS);
+    little_endian_write16(filesystem->boot_sector, BOOT_VOLUME_FLAGS, flags);
     if (block_write(filesystem->device, 0, 1, filesystem->boot_sector) < 0 || block_flush(filesystem->device) < 0) {
-        write16(filesystem->boot_sector, BOOT_VOLUME_FLAGS, previous);
+        little_endian_write16(filesystem->boot_sector, BOOT_VOLUME_FLAGS, previous);
         return VFS_ERROR_IO;
     }
     return 0;
@@ -737,7 +659,7 @@ static int volume_flags_write(exfat_filesystem_t *filesystem, uint16_t flags) {
 static int change_begin(exfat_filesystem_t *filesystem) {
     if (filesystem->read_only) return VFS_ERROR_READ_ONLY;
     if (filesystem->volume_dirty) return 0;
-    int result = volume_flags_write(filesystem, read16(filesystem->boot_sector, BOOT_VOLUME_FLAGS) | VOLUME_FLAG_DIRTY);
+    int result = volume_flags_write(filesystem, little_endian_read16(filesystem->boot_sector, BOOT_VOLUME_FLAGS) | VOLUME_FLAG_DIRTY);
     if (result == 0) filesystem->volume_dirty = 1;
     return result;
 }
@@ -753,7 +675,6 @@ static uint16_t entry_set_checksum(const uint8_t *raw, uint32_t entry_count) {
 
 static void iterator_start(directory_iterator_t *iterator, exfat_node_t *directory) {
     iterator->directory = directory;
-    iterator->cursor = (cluster_cursor_t){0, 0};
     iterator->loaded_offset = NO_SECTOR_LOADED;
 }
 
@@ -762,8 +683,7 @@ static int iterator_entry(directory_iterator_t *iterator, uint64_t offset, const
     uint64_t sector_offset = offset & ~(uint64_t)(filesystem->sector_size - 1);
     if (iterator->loaded_offset != sector_offset) {
         iterator->loaded_offset = NO_SECTOR_LOADED;
-        int64_t result = node_transfer(iterator->directory, &iterator->cursor, sector_offset, filesystem->directory_sector,
-                                       filesystem->sector_size, 0, 0);
+        int64_t result = node_read(iterator->directory, sector_offset, filesystem->directory_sector, filesystem->sector_size);
         if (result != (int64_t)filesystem->sector_size) return result < 0 ? (int)result : VFS_ERROR_IO;
         iterator->loaded_offset = sector_offset;
     }
@@ -783,9 +703,9 @@ static int entry_set_decode(entry_set_t *set, uint32_t entry_count) {
         if (index < FILE_AND_STREAM_ENTRIES + name_entries ? type != ENTRY_TYPE_NAME : (type & ENTRY_SECONDARY_MASK) != ENTRY_SECONDARY_MASK)
             return 0;
     }
-    if (entry_set_checksum(set->raw, entry_count) != read16(set->raw, FILE_SET_CHECKSUM)) return 0;
+    if (entry_set_checksum(set->raw, entry_count) != little_endian_read16(set->raw, FILE_SET_CHECKSUM)) return 0;
     for (uint32_t unit = 0; unit < name_length; unit++)
-        set->name_units[unit] = read16(set->raw + (FILE_AND_STREAM_ENTRIES + unit / NAME_UNITS_PER_ENTRY) * ENTRY_SIZE,
+        set->name_units[unit] = little_endian_read16(set->raw + (FILE_AND_STREAM_ENTRIES + unit / NAME_UNITS_PER_ENTRY) * ENTRY_SIZE,
                                        NAME_CHARACTERS_OFFSET + (unit % NAME_UNITS_PER_ENTRY) * 2);
     set->name_length = name_length;
     set->entry_count = entry_count;
@@ -804,7 +724,7 @@ static int entry_set_read(directory_iterator_t *iterator, uint64_t offset, entry
     if (offset + (uint64_t)entry_count * ENTRY_SIZE > iterator->directory->vnode.size) return 0;
     for (uint32_t index = 0; index < entry_count; index++) {
         if ((result = iterator_entry(iterator, offset + (uint64_t)index * ENTRY_SIZE, &entry)) < 0) return result;
-        copy_bytes(set->raw + index * ENTRY_SIZE, entry, ENTRY_SIZE);
+        memory_copy(set->raw + index * ENTRY_SIZE, entry, ENTRY_SIZE);
     }
     set->offset = offset;
     return entry_set_decode(set, entry_count);
@@ -813,7 +733,7 @@ static int entry_set_read(directory_iterator_t *iterator, uint64_t offset, entry
 /* Reads a set straight from the directory (no iterator), used when updating an entry that may sit in any sector. */
 static int entry_set_load(exfat_node_t *directory, uint64_t offset, uint32_t entry_count, entry_set_t *set) {
     if (entry_count < FILE_AND_STREAM_ENTRIES + 1 || entry_count > MAXIMUM_SET_ENTRIES) return VFS_ERROR_IO;
-    int64_t result = node_transfer(directory, NULL, offset, set->raw, (uint64_t)entry_count * ENTRY_SIZE, 0, 0);
+    int64_t result = node_read(directory, offset, set->raw, (uint64_t)entry_count * ENTRY_SIZE);
     if (result != (int64_t)entry_count * ENTRY_SIZE) return result < 0 ? (int)result : VFS_ERROR_IO;
     set->offset = offset;
     return entry_set_decode(set, entry_count) ? 0 : VFS_ERROR_IO;
@@ -846,7 +766,7 @@ static int directory_find_set(exfat_node_t *directory, const uint16_t *units, ui
     uint64_t offset = 0;
     int result;
     while ((result = directory_next_set(&iterator, &offset, set)) == 1)
-        if (set->name_length == length && read16(set->raw + ENTRY_SIZE, STREAM_NAME_HASH) == hash &&
+        if (set->name_length == length && little_endian_read16(set->raw + ENTRY_SIZE, STREAM_NAME_HASH) == hash &&
             names_match(filesystem, set->name_units, units, length))
             return 0;
     return result < 0 ? result : VFS_ERROR_NOT_FOUND;
@@ -861,7 +781,7 @@ static int directory_is_empty(exfat_node_t *directory, entry_set_t *scratch) {
 }
 
 static int64_t directory_write(exfat_node_t *directory, uint64_t offset, const void *data, uint64_t length) {
-    int64_t result = node_transfer(directory, NULL, offset, (void *)data, length, 1, directory->vnode.size);
+    int64_t result = node_write(directory, offset, data, length);
     return result == (int64_t)length ? 0 : (result < 0 ? result : VFS_ERROR_IO);
 }
 
@@ -869,7 +789,7 @@ static int64_t directory_write(exfat_node_t *directory, uint64_t offset, const v
 static int entry_set_write(exfat_node_t *directory, entry_set_t *set, int primary_last) {
     int result = metadata_flush(directory->filesystem);
     if (result < 0) return result;
-    write16(set->raw, FILE_SET_CHECKSUM, entry_set_checksum(set->raw, set->entry_count));
+    little_endian_write16(set->raw, FILE_SET_CHECKSUM, entry_set_checksum(set->raw, set->entry_count));
     if (!primary_last) return (int)directory_write(directory, set->offset, set->raw, (uint64_t)set->entry_count * ENTRY_SIZE);
     result = (int)directory_write(directory, set->offset + ENTRY_SIZE, set->raw + ENTRY_SIZE, (uint64_t)(set->entry_count - 1) * ENTRY_SIZE);
     return result < 0 ? result : (int)directory_write(directory, set->offset, set->raw, ENTRY_SIZE);
@@ -880,7 +800,7 @@ static int entry_set_delete(exfat_node_t *directory, uint64_t offset, uint32_t e
     uint8_t raw[MAXIMUM_SET_ENTRIES * ENTRY_SIZE];
     uint64_t bytes = (uint64_t)entry_count * ENTRY_SIZE;
     if (entry_count > MAXIMUM_SET_ENTRIES) return VFS_ERROR_IO;
-    int64_t result = node_transfer(directory, NULL, offset, raw, bytes, 0, 0);
+    int64_t result = node_read(directory, offset, raw, bytes);
     if (result != (int64_t)bytes) return result < 0 ? (int)result : VFS_ERROR_IO;
     for (uint32_t index = 0; index < entry_count; index++) raw[index * ENTRY_SIZE] &= (uint8_t)~ENTRY_IN_USE;
     return (int)directory_write(directory, offset, raw, bytes);
@@ -893,43 +813,36 @@ static void entry_set_name(const exfat_filesystem_t *filesystem, entry_set_t *se
     set->raw[FILE_SECONDARY_COUNT] = (uint8_t)(set->entry_count - 1);
     uint8_t *stream = set->raw + ENTRY_SIZE;
     stream[STREAM_NAME_LENGTH] = (uint8_t)length;
-    write16(stream, STREAM_NAME_HASH, name_hash(filesystem, units, length));
+    little_endian_write16(stream, STREAM_NAME_HASH, name_hash(filesystem, units, length));
     for (uint32_t entry_index = 0; entry_index < name_entries; entry_index++) {
         uint8_t *entry = set->raw + (FILE_AND_STREAM_ENTRIES + entry_index) * ENTRY_SIZE;
-        zero_bytes(entry, ENTRY_SIZE);
+        memory_zero(entry, ENTRY_SIZE);
         entry[0] = ENTRY_TYPE_NAME;
         for (uint32_t unit = 0; unit < NAME_UNITS_PER_ENTRY; unit++) {
             uint32_t position = entry_index * NAME_UNITS_PER_ENTRY + unit;
-            write16(entry, NAME_CHARACTERS_OFFSET + unit * 2, position < length ? units[position] : 0);
+            little_endian_write16(entry, NAME_CHARACTERS_OFFSET + unit * 2, position < length ? units[position] : 0);
         }
     }
-    copy_bytes(set->name_units, units, length * sizeof(uint16_t));
+    memory_copy(set->name_units, units, length * sizeof(uint16_t));
     set->name_length = length;
 }
 
 static void stream_store(uint8_t *stream, const exfat_node_t *node) {
     stream[STREAM_FLAGS] = STREAM_FLAG_ALLOCATION_POSSIBLE | (node->no_fat_chain ? STREAM_FLAG_NO_FAT_CHAIN : 0);
-    write64(stream, STREAM_VALID_DATA_LENGTH, node->valid_data_length);
-    write32(stream, STREAM_FIRST_CLUSTER, node->first_cluster);
-    write64(stream, STREAM_DATA_LENGTH, node->vnode.size);
+    little_endian_write64(stream, STREAM_VALID_DATA_LENGTH, node->valid_data_length);
+    little_endian_write32(stream, STREAM_FIRST_CLUSTER, node->first_cluster);
+    little_endian_write64(stream, STREAM_DATA_LENGTH, node->vnode.size);
 }
 
 /* ── Vnodes ──────────────────────────────────────────────────────────── */
 
-static uint32_t cache_bucket(const exfat_node_t *parent, uint64_t entry_offset) {
-    return (uint32_t)(((uintptr_t)parent / sizeof(void *)) ^ (entry_offset / ENTRY_SIZE)) % VNODE_CACHE_BUCKETS;
-}
-
+/* Nodes are hashed by location inode number, which is unique among the live entry sets of the volume. */
 static void node_cache_insert(exfat_node_t *node) {
-    uint32_t bucket = cache_bucket(node->parent, node->entry_offset);
-    node->cache_next = node->filesystem->cache[bucket];
-    node->filesystem->cache[bucket] = node;
+    node_hash_insert(&node->filesystem->nodes, &node->hash_link, node->vnode.inode_number);
 }
 
 static void node_cache_remove(exfat_node_t *node) {
-    exfat_node_t **link = &node->filesystem->cache[cache_bucket(node->parent, node->entry_offset)];
-    while (*link && *link != node) link = &(*link)->cache_next;
-    if (*link) *link = node->cache_next;
+    node_hash_remove(&node->filesystem->nodes, &node->hash_link);
 }
 
 static uint64_t node_inode_number(const exfat_node_t *directory, uint64_t entry_offset) {
@@ -952,12 +865,12 @@ static void node_place(exfat_node_t *node, exfat_node_t *directory, const entry_
 /* Returns the cached or new node for a set; *error is VFS_ERROR_IO when the stream extension is inconsistent. */
 static exfat_node_t *node_for_set(exfat_node_t *directory, const entry_set_t *set, int *error) {
     exfat_filesystem_t *filesystem = directory->filesystem;
-    for (exfat_node_t *node = filesystem->cache[cache_bucket(directory, set->offset)]; node; node = node->cache_next)
-        if (node->parent == directory && node->entry_offset == set->offset) return node;
+    node_hash_link_t *cached = node_hash_find(&filesystem->nodes, node_inode_number(directory, set->offset));
+    if (cached) return (exfat_node_t *)((uint8_t *)cached - offsetof(exfat_node_t, hash_link));
     const uint8_t *file_entry = set->raw, *stream = set->raw + ENTRY_SIZE;
-    uint16_t attributes = read16(file_entry, FILE_ATTRIBUTES);
-    uint64_t data_length = read64(stream, STREAM_DATA_LENGTH), valid_data_length = read64(stream, STREAM_VALID_DATA_LENGTH);
-    uint32_t first_cluster = read32(stream, STREAM_FIRST_CLUSTER);
+    uint16_t attributes = little_endian_read16(file_entry, FILE_ATTRIBUTES);
+    uint64_t data_length = little_endian_read64(stream, STREAM_DATA_LENGTH), valid_data_length = little_endian_read64(stream, STREAM_VALID_DATA_LENGTH);
+    uint32_t first_cluster = little_endian_read32(stream, STREAM_FIRST_CLUSTER);
     int no_fat_chain = (stream[STREAM_FLAGS] & STREAM_FLAG_NO_FAT_CHAIN) != 0;
     int is_directory = (attributes & ATTRIBUTE_DIRECTORY) != 0;
     *error = VFS_ERROR_IO;
@@ -976,7 +889,7 @@ static exfat_node_t *node_for_set(exfat_node_t *directory, const entry_set_t *se
         .permissions       = is_directory ? 0755 : ((attributes & ATTRIBUTE_READ_ONLY) ? 0444 : 0644),
         .link_count        = 1,
         .size              = data_length,
-        .modification_time = epoch_from_timestamp(read32(file_entry, FILE_MODIFIED_TIMESTAMP), file_entry[FILE_MODIFIED_10MS],
+        .modification_time = epoch_from_timestamp(little_endian_read32(file_entry, FILE_MODIFIED_TIMESTAMP), file_entry[FILE_MODIFIED_10MS],
                                                   file_entry[FILE_MODIFIED_UTC_OFFSET]),
         .flags             = is_directory ? VNODE_FLAG_CASE_INSENSITIVE : 0,
         .ops               = &exfat_ops,
@@ -1001,7 +914,7 @@ static int node_write_entry(exfat_node_t *node) {
     int result = entry_set_load(node->parent, node->entry_offset, node->entry_count, set);
     if (result == 0) {
         stream_store(set->raw + ENTRY_SIZE, node);
-        write16(set->raw, FILE_ATTRIBUTES, node->attributes);
+        little_endian_write16(set->raw, FILE_ATTRIBUTES, node->attributes);
         file_entry_touch(set->raw, node->vnode.modification_time, 0);
         result = entry_set_write(node->parent, set, 0);
     }
@@ -1014,9 +927,9 @@ static int directory_grow(exfat_node_t *directory) {
     if (directory->vnode.size + filesystem->cluster_bytes > MAXIMUM_DIRECTORY_BYTES) return VFS_ERROR_NO_SPACE;
     uint32_t old_total = directory->cluster_total;
     int result = node_extend(directory, (uint64_t)old_total + 1);
-    cluster_cursor_t cursor = {0, 0};
-    if (result == 0) result = cursor_seek(directory, &cursor, old_total);
-    if (result == 0) result = zero_cluster(filesystem, cursor.cluster);
+    uint32_t cluster = 0;
+    if (result == 0) result = node_cluster(directory, old_total, &cluster);
+    if (result == 0) result = zero_cluster(filesystem, cluster);
     if (result < 0) {
         node_free_from(directory, old_total);
         return result;
@@ -1082,9 +995,9 @@ static int64_t exfat_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t l
         if (length > vn->size - offset) length = vn->size - offset;
         uint64_t from_disk = offset < node->valid_data_length ? node->valid_data_length - offset : 0;
         if (from_disk > length) from_disk = length;
-        result = from_disk ? node_transfer(node, NULL, offset, buffer, from_disk, 0, 0) : 0;
+        result = from_disk ? node_read(node, offset, buffer, from_disk) : 0;
         if (result == (int64_t)from_disk) {
-            zero_bytes((uint8_t *)buffer + from_disk, length - from_disk);
+            memory_zero((uint8_t *)buffer + from_disk, length - from_disk);
             result = (int64_t)length;
         }
     }
@@ -1106,7 +1019,7 @@ static int64_t write_locked(exfat_node_t *node, const void *buffer, uint64_t off
         metadata_flush(filesystem);
         return result;
     }
-    int64_t written = node_transfer(node, NULL, offset, (void *)buffer, length, 1, node->valid_data_length);
+    int64_t written = node_write(node, offset, buffer, length);
     if (written > 0) {
         uint64_t end = offset + (uint64_t)written;
         if (end > node->valid_data_length) node->valid_data_length = end;
@@ -1154,7 +1067,7 @@ static int exfat_truncate(vnode_t *vn, uint64_t size) {
 static int lookup_locked(exfat_node_t *directory, const char *name, vnode_t **out) {
     uint16_t units[MAXIMUM_NAME_UNITS];
     int length = name_from_utf8(name, units);
-    if (length < 0) return length == NAME_TOO_LONG ? VFS_ERROR_NAME_TOO_LONG : VFS_ERROR_NOT_FOUND;
+    if (length < 0) return length == UNICODE_TOO_LONG ? VFS_ERROR_NAME_TOO_LONG : VFS_ERROR_NOT_FOUND;
     entry_set_t *set = kmalloc(sizeof(entry_set_t));
     if (!set) return VFS_ERROR_NO_MEMORY;
     int result = directory_find_set(directory, units, (uint32_t)length, set);
@@ -1190,8 +1103,8 @@ static int exfat_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *
         if (!set->name_fits) continue;
         uint64_t offset = *cursor - (uint64_t)set->entry_count * ENTRY_SIZE;
         entry->inode_number = node_inode_number(directory, offset);
-        entry->type = (read16(set->raw, FILE_ATTRIBUTES) & ATTRIBUTE_DIRECTORY) ? VFS_TYPE_DIR : VFS_TYPE_REG;
-        copy_bytes(entry->name, set->name, VFS_NAME_MAX + 1);
+        entry->type = (little_endian_read16(set->raw, FILE_ATTRIBUTES) & ATTRIBUTE_DIRECTORY) ? VFS_TYPE_DIR : VFS_TYPE_REG;
+        memory_copy(entry->name, set->name, VFS_NAME_MAX + 1);
         break;
     }
     sleep_lock_release(&directory->filesystem->lock);
@@ -1203,7 +1116,7 @@ static int create_locked(exfat_node_t *directory, const char *name, uint32_t typ
     exfat_filesystem_t *filesystem = directory->filesystem;
     uint16_t units[MAXIMUM_NAME_UNITS];
     int length = name_from_utf8(name, units);
-    if (length < 0) return length == NAME_TOO_LONG ? VFS_ERROR_NAME_TOO_LONG : VFS_ERROR_INVALID;
+    if (length < 0) return length == UNICODE_TOO_LONG ? VFS_ERROR_NAME_TOO_LONG : VFS_ERROR_INVALID;
     int result = directory_find_set(directory, units, (uint32_t)length, set);
     if (result == 0) return VFS_ERROR_EXISTS;
     if (result != VFS_ERROR_NOT_FOUND) return result;
@@ -1215,9 +1128,9 @@ static int create_locked(exfat_node_t *directory, const char *name, uint32_t typ
         if (result < 0) { node_free_from(&created, 0); return result; }
         created.vnode.size = created.valid_data_length = filesystem->cluster_bytes;
     }
-    zero_bytes(set->raw, sizeof(set->raw));
+    memory_zero(set->raw, sizeof(set->raw));
     set->raw[0] = ENTRY_TYPE_FILE;
-    write16(set->raw, FILE_ATTRIBUTES, created.attributes);
+    little_endian_write16(set->raw, FILE_ATTRIBUTES, created.attributes);
     file_entry_touch(set->raw, linux_realtime_seconds(), 1);
     set->raw[ENTRY_SIZE] = ENTRY_TYPE_STREAM;
     stream_store(set->raw + ENTRY_SIZE, &created);
@@ -1303,7 +1216,7 @@ static int rename_locked(exfat_node_t *old_directory, const char *old_name, exfa
     uint16_t old_units[MAXIMUM_NAME_UNITS], new_units[MAXIMUM_NAME_UNITS];
     int old_length = name_from_utf8(old_name, old_units), new_length = name_from_utf8(new_name, new_units);
     if (old_length < 0) return VFS_ERROR_NOT_FOUND;
-    if (new_length < 0) return new_length == NAME_TOO_LONG ? VFS_ERROR_NAME_TOO_LONG : VFS_ERROR_INVALID;
+    if (new_length < 0) return new_length == UNICODE_TOO_LONG ? VFS_ERROR_NAME_TOO_LONG : VFS_ERROR_INVALID;
     int result = directory_find_set(old_directory, old_units, (uint32_t)old_length, source);
     if (result < 0) return result;
     exfat_node_t *moved = node_for_set(old_directory, source, &result);
@@ -1335,7 +1248,7 @@ static int rename_locked(exfat_node_t *old_directory, const char *old_name, exfa
 
     uint64_t target_offset = replaced ? target->offset : 0;
     uint32_t target_entry_count = replaced ? target->entry_count : 0;
-    copy_bytes(target->raw, source->raw, FILE_AND_STREAM_ENTRIES * ENTRY_SIZE);
+    memory_copy(target->raw, source->raw, FILE_AND_STREAM_ENTRIES * ENTRY_SIZE);
     entry_set_name(filesystem, target, new_units, (uint32_t)new_length);
     if (replaced == moved) {
         if (target->entry_count != source->entry_count) return VFS_ERROR_IO;
@@ -1384,7 +1297,7 @@ static int exfat_sync(vnode_t *vn) {
     int result = metadata_flush(filesystem);
     if (result == 0 && block_flush(filesystem->device) < 0) result = VFS_ERROR_IO;
     if (result == 0 && filesystem->volume_dirty && !filesystem->read_only) {
-        result = volume_flags_write(filesystem, read16(filesystem->boot_sector, BOOT_VOLUME_FLAGS) & ~VOLUME_FLAG_DIRTY);
+        result = volume_flags_write(filesystem, little_endian_read16(filesystem->boot_sector, BOOT_VOLUME_FLAGS) & ~VOLUME_FLAG_DIRTY);
         if (result == 0) filesystem->volume_dirty = 0;
     }
     sleep_lock_release(&filesystem->lock);
@@ -1410,14 +1323,14 @@ static uint32_t boot_region_checksum(const uint8_t *region, uint32_t sector_size
 /* Checks one boot region (sectors 0-11): every field the driver relies on, then the region checksum. */
 static int boot_region_valid(const uint8_t *region, const block_device_t *device, uint32_t sector_shift) {
     if (region[0] != BOOT_JUMP_FIRST || region[1] != BOOT_JUMP_SECOND || region[2] != BOOT_JUMP_THIRD ||
-        !bytes_equal(region + BOOT_NAME_OFFSET, BOOT_NAME, BOOT_NAME_LENGTH) || read16(region, BOOT_SIGNATURE_OFFSET) != BOOT_SIGNATURE)
+        !memory_equal(region + BOOT_NAME_OFFSET, BOOT_NAME, BOOT_NAME_LENGTH) || little_endian_read16(region, BOOT_SIGNATURE_OFFSET) != BOOT_SIGNATURE)
         return 0;
     for (uint32_t index = BOOT_MUST_BE_ZERO_OFFSET; index < BOOT_MUST_BE_ZERO_END; index++) if (region[index]) return 0;
     uint32_t cluster_sector_shift = region[BOOT_SECTORS_PER_CLUSTER_SHIFT], fat_count = region[BOOT_NUMBER_OF_FATS];
-    uint64_t volume_length = read64(region, BOOT_VOLUME_LENGTH);
-    uint64_t fat_offset = read32(region, BOOT_FAT_OFFSET), fat_length = read32(region, BOOT_FAT_LENGTH);
-    uint64_t heap_offset = read32(region, BOOT_CLUSTER_HEAP_OFFSET), cluster_count = read32(region, BOOT_CLUSTER_COUNT);
-    uint64_t root_cluster = read32(region, BOOT_ROOT_CLUSTER);
+    uint64_t volume_length = little_endian_read64(region, BOOT_VOLUME_LENGTH);
+    uint64_t fat_offset = little_endian_read32(region, BOOT_FAT_OFFSET), fat_length = little_endian_read32(region, BOOT_FAT_LENGTH);
+    uint64_t heap_offset = little_endian_read32(region, BOOT_CLUSTER_HEAP_OFFSET), cluster_count = little_endian_read32(region, BOOT_CLUSTER_COUNT);
+    uint64_t root_cluster = little_endian_read32(region, BOOT_ROOT_CLUSTER);
     if (region[BOOT_BYTES_PER_SECTOR_SHIFT] != sector_shift || sector_shift + cluster_sector_shift > MAXIMUM_CLUSTER_SHIFT ||
         (fat_count != 1 && fat_count != 2) || volume_length > device->sector_count || fat_offset < MINIMUM_FAT_OFFSET ||
         !cluster_count || cluster_count > MAXIMUM_CLUSTER_COUNT ||
@@ -1428,7 +1341,7 @@ static int boot_region_valid(const uint8_t *region, const block_device_t *device
     uint32_t checksum = boot_region_checksum(region, 1u << sector_shift);
     const uint8_t *checksum_sector = region + ((uint64_t)BOOT_CHECKSUM_SECTOR << sector_shift);
     for (uint32_t offset = 0; offset < (1u << sector_shift); offset += sizeof(uint32_t))
-        if (read32(checksum_sector, offset) != checksum) return 0;
+        if (little_endian_read32(checksum_sector, offset) != checksum) return 0;
     return 1;
 }
 
@@ -1437,9 +1350,12 @@ static void filesystem_destroy(exfat_filesystem_t *filesystem) {
     kfree(filesystem->bitmap_clusters);
     kfree(filesystem->upcase_table);
     kfree(filesystem->upcase_segments);
-    for (int slot = 0; slot < SLOT_TOTAL; slot++) kfree(filesystem->slots[slot].data);
+    kfree(filesystem->bitmap);
+    kfree(filesystem->bitmap_dirty);
+    kfree(filesystem->fat_slot.data);
     kfree(filesystem->data_sector);
     kfree(filesystem->directory_sector);
+    node_hash_destroy(&filesystem->nodes);
     kfree(filesystem);
 }
 
@@ -1454,31 +1370,41 @@ static int root_find_metadata(exfat_node_t *root, uint32_t active_fat, uint8_t *
         if (result < 0) return result;
         if (entry[0] == ENTRY_TYPE_END) break;
         if (entry[0] == ENTRY_TYPE_BITMAP && !found_bitmap && (entry[BITMAP_FLAGS] & BITMAP_FLAG_SECOND_FAT) == active_fat) {
-            copy_bytes(bitmap_entry, entry, ENTRY_SIZE);
+            memory_copy(bitmap_entry, entry, ENTRY_SIZE);
             found_bitmap = 1;
         } else if (entry[0] == ENTRY_TYPE_UPCASE && !found_upcase) {
-            copy_bytes(upcase_entry, entry, ENTRY_SIZE);
+            memory_copy(upcase_entry, entry, ENTRY_SIZE);
             found_upcase = 1;
         }
     }
     return found_bitmap && found_upcase ? 0 : VFS_ERROR_IO;
 }
 
+/* Reads the whole allocation bitmap into memory; it is written back sector by sector as clusters change. */
 static int bitmap_load(exfat_filesystem_t *filesystem, const uint8_t *entry) {
-    uint64_t length = read64(entry, ALLOCATION_DATA_LENGTH);
-    uint32_t cluster = read32(entry, ALLOCATION_FIRST_CLUSTER);
+    uint64_t length = little_endian_read64(entry, ALLOCATION_DATA_LENGTH);
+    uint32_t cluster = little_endian_read32(entry, ALLOCATION_FIRST_CLUSTER);
     uint64_t clusters = round_up_clusters(filesystem, length);
     if (length < ((uint64_t)filesystem->cluster_count + BITS_PER_BYTE - 1) / BITS_PER_BYTE || clusters > filesystem->cluster_count)
         return VFS_ERROR_IO;
+    uint64_t sectors = (length + filesystem->sector_size - 1) >> filesystem->sector_shift;
+    filesystem->bitmap_sectors = (uint32_t)sectors;
     filesystem->bitmap_clusters = kmalloc(clusters * sizeof(uint32_t));
-    if (!filesystem->bitmap_clusters) return VFS_ERROR_NO_MEMORY;
-    for (uint64_t index = 0; index < clusters; index++) {
+    filesystem->bitmap = kmalloc(sectors << filesystem->sector_shift);
+    uint64_t dirty_bytes = (sectors + BITS_PER_WORD - 1) / BITS_PER_WORD * sizeof(uint64_t);
+    filesystem->bitmap_dirty = kmalloc(dirty_bytes);
+    if (!filesystem->bitmap_clusters || !filesystem->bitmap || !filesystem->bitmap_dirty) return VFS_ERROR_NO_MEMORY;
+    memory_zero(filesystem->bitmap_dirty, dirty_bytes);
+    uint32_t cluster_sectors = filesystem->cluster_bytes >> filesystem->sector_shift;
+    for (uint64_t index = 0, read = 0; index < clusters; index++, read += cluster_sectors) {
         if (!cluster_valid(filesystem, cluster)) return VFS_ERROR_IO;
         filesystem->bitmap_clusters[index] = cluster;
+        uint32_t count = sectors - read < cluster_sectors ? (uint32_t)(sectors - read) : cluster_sectors;
+        if (block_read(filesystem->device, cluster_sector(filesystem, cluster), count, (uint8_t *)filesystem->bitmap + (read << filesystem->sector_shift)) < 0)
+            return VFS_ERROR_IO;
         int result = index + 1 < clusters ? fat_get(filesystem, cluster, &cluster) : 0;
         if (result < 0) return result;
     }
-    filesystem->bitmap_cluster_total = (uint32_t)clusters;
     return 0;
 }
 
@@ -1510,19 +1436,19 @@ static int upcase_build_segments(exfat_filesystem_t *filesystem, uint32_t table_
 }
 
 static int upcase_load(exfat_filesystem_t *filesystem, const uint8_t *entry) {
-    uint64_t length = read64(entry, ALLOCATION_DATA_LENGTH);
+    uint64_t length = little_endian_read64(entry, ALLOCATION_DATA_LENGTH);
     if (length < sizeof(uint16_t) || length > UPCASE_MAXIMUM_BYTES || length % sizeof(uint16_t)) return VFS_ERROR_IO;
-    exfat_node_t table_node = { .filesystem = filesystem, .first_cluster = read32(entry, ALLOCATION_FIRST_CLUSTER),
+    exfat_node_t table_node = { .filesystem = filesystem, .first_cluster = little_endian_read32(entry, ALLOCATION_FIRST_CLUSTER),
                                 .cluster_total = (uint32_t)round_up_clusters(filesystem, length) };
     uint8_t *raw = kmalloc(length);
     if (!raw) return VFS_ERROR_NO_MEMORY;
     filesystem->upcase_table = (uint16_t *)raw;
-    if (node_transfer(&table_node, NULL, 0, raw, length, 0, 0) != (int64_t)length) return VFS_ERROR_IO;
+    if (node_read(&table_node, 0, raw, length) != (int64_t)length) return VFS_ERROR_IO;
     uint32_t checksum = 0;
     for (uint64_t index = 0; index < length; index++) checksum = checksum32_add(checksum, raw[index]);
-    if (checksum != read32(entry, UPCASE_TABLE_CHECKSUM)) return VFS_ERROR_IO;
+    if (checksum != little_endian_read32(entry, UPCASE_TABLE_CHECKSUM)) return VFS_ERROR_IO;
     for (uint64_t index = 0; index < length / sizeof(uint16_t); index++)
-        filesystem->upcase_table[index] = read16(raw, (uint32_t)(index * sizeof(uint16_t)));
+        filesystem->upcase_table[index] = little_endian_read16(raw, (uint32_t)(index * sizeof(uint16_t)));
     return upcase_build_segments(filesystem, (uint32_t)(length / sizeof(uint16_t)));
 }
 
@@ -1558,14 +1484,14 @@ static int filesystem_read_geometry(exfat_filesystem_t *filesystem, block_device
         if (!filesystem->boot_sector) found = 0;
     }
     if (found) {
-        copy_bytes(filesystem->boot_sector, region, filesystem->sector_size);
-        uint16_t flags = read16(region, BOOT_VOLUME_FLAGS);
+        memory_copy(filesystem->boot_sector, region, filesystem->sector_size);
+        uint16_t flags = little_endian_read16(region, BOOT_VOLUME_FLAGS);
         uint32_t active_fat = region[BOOT_NUMBER_OF_FATS] == 2 ? (flags & VOLUME_FLAG_ACTIVE_FAT) : 0;
         filesystem->cluster_shift = filesystem->sector_shift + region[BOOT_SECTORS_PER_CLUSTER_SHIFT];
         filesystem->cluster_bytes = 1u << filesystem->cluster_shift;
-        filesystem->fat_sector = read32(region, BOOT_FAT_OFFSET) + (uint64_t)active_fat * read32(region, BOOT_FAT_LENGTH);
-        filesystem->cluster_heap_sector = read32(region, BOOT_CLUSTER_HEAP_OFFSET);
-        filesystem->cluster_count = read32(region, BOOT_CLUSTER_COUNT);
+        filesystem->fat_sector = little_endian_read32(region, BOOT_FAT_OFFSET) + (uint64_t)active_fat * little_endian_read32(region, BOOT_FAT_LENGTH);
+        filesystem->cluster_heap_sector = little_endian_read32(region, BOOT_CLUSTER_HEAP_OFFSET);
+        filesystem->cluster_count = little_endian_read32(region, BOOT_CLUSTER_COUNT);
         filesystem->volume_dirty = (flags & VOLUME_FLAG_DIRTY) != 0;
         filesystem->read_only = found == 2 || (flags & (VOLUME_FLAG_DIRTY | VOLUME_FLAG_MEDIA_FAILURE)) || !device->write;
     }
@@ -1594,11 +1520,11 @@ vnode_t *exfat_mount(block_device_t *device) {
     int geometry = filesystem_read_geometry(filesystem, device);
     uint32_t root_cluster = 0, active_fat = 0;
     if (geometry) {
-        root_cluster = read32(filesystem->boot_sector, BOOT_ROOT_CLUSTER);
+        root_cluster = little_endian_read32(filesystem->boot_sector, BOOT_ROOT_CLUSTER);
         if (filesystem->boot_sector[BOOT_NUMBER_OF_FATS] == 2)
-            active_fat = read16(filesystem->boot_sector, BOOT_VOLUME_FLAGS) & VOLUME_FLAG_ACTIVE_FAT;
+            active_fat = little_endian_read16(filesystem->boot_sector, BOOT_VOLUME_FLAGS) & VOLUME_FLAG_ACTIVE_FAT;
     }
-    for (int slot = 0; slot < SLOT_TOTAL; slot++) filesystem->slots[slot].data = kmalloc(filesystem->sector_size);
+    filesystem->fat_slot.data = kmalloc(filesystem->sector_size);
     filesystem->data_sector = kmalloc(filesystem->sector_size);
     filesystem->directory_sector = kmalloc(filesystem->sector_size);
     root->vnode = (vnode_t){ .type = VFS_TYPE_DIR, .permissions = 0755, .link_count = 1, .inode_number = ROOT_INODE,
@@ -1606,8 +1532,8 @@ vnode_t *exfat_mount(block_device_t *device) {
     root->filesystem = filesystem;
     root->first_cluster = root_cluster;
     uint8_t bitmap_entry[ENTRY_SIZE], upcase_entry[ENTRY_SIZE];
-    int valid = geometry && filesystem->slots[SLOT_FAT].data && filesystem->slots[SLOT_BITMAP].data && filesystem->data_sector &&
-                filesystem->directory_sector && root_measure(root) == 0 &&
+    int valid = geometry && filesystem->fat_slot.data && filesystem->data_sector &&
+                filesystem->directory_sector && node_hash_initialize(&filesystem->nodes) == 0 && root_measure(root) == 0 &&
                 root_find_metadata(root, active_fat, bitmap_entry, upcase_entry) == 0 &&
                 bitmap_load(filesystem, bitmap_entry) == 0 && upcase_load(filesystem, upcase_entry) == 0;
     if (!valid) {

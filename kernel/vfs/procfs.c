@@ -1,6 +1,7 @@
 #include "procfs.h"
 #include "version.h"
 #include "ramfs.h"
+#include "lib/memory.h"
 #include "serial.h"
 #include "mm/memory_report.h"
 #include "tcp/tcp.h"
@@ -62,7 +63,7 @@ static int64_t generated_read(text_generator_t generate, void *buffer, uint64_t 
     uint64_t total = generate(text, sizeof(text));
     if (offset >= total) return 0;
     if (length > total - offset) length = total - offset;
-    for (uint64_t index = 0; index < length; index++) ((char *)buffer)[index] = text[offset + index];
+    memory_copy(buffer, text + offset, length);
     return (int64_t)length;
 }
 
@@ -179,7 +180,28 @@ static vnode_ops_t route_ops = { .read = route_read };
 
 /* ── Public init ─────────────────────────────────────────────────── */
 
+static vnode_t *proc_root;
+
+vnode_t *procfs_create_file(const char *directory, const char *name, vnode_ops_t *ops, void *private_data) {
+    vnode_t *parent = proc_root;
+    char component[VFS_NAME_MAX + 1];
+    while (parent && *directory) {
+        uint32_t length = 0;
+        while (directory[length] && directory[length] != '/' && length < VFS_NAME_MAX) {
+            component[length] = directory[length];
+            length++;
+        }
+        component[length] = '\0';
+        directory += length;
+        if (*directory == '/') directory++;
+        vnode_t *child = ramfs_child(parent, component);
+        parent = child ? child : ramfs_mkdir(parent, component);
+    }
+    return parent ? ramfs_create_node(parent, name, VFS_TYPE_REG, ops, private_data) : NULL;
+}
+
 void procfs_init(vnode_t *proc_dir) {
+    proc_root = proc_dir;
     ramfs_create_node(proc_dir, "version", VFS_TYPE_REG, &version_ops, NULL);
     ramfs_create_node(proc_dir, "meminfo", VFS_TYPE_REG, &meminfo_ops, NULL);
     ramfs_create_node(proc_dir, "memory_tags", VFS_TYPE_REG, &memory_tags_ops, NULL);

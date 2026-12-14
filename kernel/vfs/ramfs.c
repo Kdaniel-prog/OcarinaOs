@@ -1,5 +1,6 @@
 #include "ramfs.h"
 #include "dentry.h"
+#include "lib/memory.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "mm/heap.h"
@@ -53,19 +54,8 @@ static char *string_duplicate(const char *text) {
     while (text[length]) length++;
     char *copy = kmalloc(length + 1);
     if (!copy) return NULL;
-    for (uint64_t index = 0; index <= length; index++) copy[index] = text[index];
+    memory_copy(copy, text, length + 1);
     return copy;
-}
-
-static void memory_zero(void *destination, uint64_t length) {
-    uint8_t *bytes = destination;
-    for (uint64_t index = 0; index < length; index++) bytes[index] = 0;
-}
-
-static void memory_copy(void *destination, const void *source, uint64_t length) {
-    uint8_t *to = destination;
-    const uint8_t *from = source;
-    for (uint64_t index = 0; index < length; index++) to[index] = from[index];
 }
 
 static ramfs_node_t *node_allocate(uint16_t type, uint16_t permissions, vnode_ops_t *ops) {

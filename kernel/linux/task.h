@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "lib/memory.h"
 #include "linux_uapi.h"
 #include "wait.h"
 #include "fd.h"
@@ -180,8 +181,6 @@ void linux_register_system_syscalls(syscall_fn_t *table);
 void linux_register_scheduler_syscalls(syscall_fn_t *table);
 
 /* User memory goes through copy_from_user/copy_to_user (kernel/mm/user_memory.h, see docs/security.md). */
-void memory_copy(void *destination, const void *source, uint64_t length);
-void memory_set(void *destination, uint8_t value, uint64_t length);
 uint64_t string_length(const char *text);
 void string_copy(char *destination, const char *source, uint64_t capacity);
 /* Copies a user path into a VFS_PATH_MAX buffer: 0, -EFAULT, -ENAMETOOLONG or -ENOENT (empty path). */

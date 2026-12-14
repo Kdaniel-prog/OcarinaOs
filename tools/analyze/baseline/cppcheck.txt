@@ -6,8 +6,6 @@ hal/input/evdev.c|arrayIndexThenCheck|Array index 'index' is used before limits 
 kernel/block/block.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
 kernel/block/block.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
 kernel/linux/poll_syscalls.c|legacyUninitvar|Uninitialized variable: set_storage[kind]
-kernel/vfs/fat.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
-kernel/vfs/ntfs.c|shiftTooManyBits|Shifting 64-bit value by 127 bits is undefined behaviour. See condition at line 921.
 kernel/vfs/ramfs.c|arrayIndexThenCheck|Array index 'index' is used before limits check.
 kernel/vfs/vfs.c|arrayIndexThenCheck|Array index 'index' is used before limits check.
 kernel/wayland/wayland.c|arrayIndexOutOfBoundsCond|Either the condition 'i<108-1' is redundant or the array 'path[15]' is accessed at index 106, which is out of bounds.
