@@ -387,7 +387,13 @@ struct rlimit { uint64_t rlim_cur; uint64_t rlim_max; };
 #define RLIMIT_MEMLOCK 8
 #define RLIMIT_AS      9
 #define RLIM_NLIMITS   16
-struct rusage { struct timeval ru_utime, ru_stime; int64_t ru_other[14]; };
+struct rusage {
+    struct timeval ru_utime, ru_stime;
+    int64_t ru_maxrss, ru_ixrss, ru_idrss, ru_isrss, ru_minflt, ru_majflt, ru_nswap;
+    int64_t ru_inblock, ru_oublock, ru_msgsnd, ru_msgrcv, ru_nsignals, ru_nvcsw, ru_nivcsw;
+};
+struct tms { int64_t tms_utime, tms_stime, tms_cutime, tms_cstime; };
+#define USER_HZ 100   /* clock ticks per second of times(2) and /proc */
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
 struct sysinfo {
     int64_t  uptime;

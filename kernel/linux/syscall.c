@@ -18,6 +18,7 @@ void syscall_handle(trap_frame_t *frame) {
         if (!user_register_state_valid(frame)) process_exit_current(PROCESS_EXIT_STATUS_FAULT);
         return;
     }
+    accounting_kernel_enter(linux_current_thread());
     uint64_t number = frame->vector;
     int64_t result = -ENOSYS;
     if (number < SYSCALL_MAX && syscall_table[number])

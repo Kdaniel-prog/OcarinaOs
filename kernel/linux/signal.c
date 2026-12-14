@@ -383,7 +383,10 @@ static void return_to_user(trap_frame_t *frame, int from_syscall) {
     if (!thread) return;
     for (;;) {
         deliver_signals(thread, frame, from_syscall);
-        if (user_register_state_valid(frame)) return;
+        if (user_register_state_valid(frame)) {
+            accounting_user_return(thread);
+            return;
+        }
         from_syscall = RESTART_NONE;
         signal_information_t information = { .code = SI_KERNEL };
         signal_force(thread, SIGSEGV, &information);
@@ -416,30 +419,38 @@ static int exception_signal(uint64_t vector, int32_t *code) {
 
 /* A kernel-mode page fault on user memory: demand paging or copy-on-write for the user-copy helpers.
    Anything else returns 0, so exception_dispatch takes the helper's fixup (-EFAULT) or halts on a kernel bug. */
-static int kernel_fault_on_user_memory(linux_process_t *process, const trap_frame_t *frame, uint64_t address) {
+static int kernel_fault_on_user_memory(linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
+    linux_process_t *process = thread->process;
     if (frame->vector != EXCEPTION_PAGE_FAULT || address >= USER_SPACE_END || !process->address_space) return 0;
     if (frame->error_code & PAGE_FAULT_INSTRUCTION) return 0;                            /* SMEP */
     if (user_access_smap_enabled && !(frame->rflags & RFLAGS_ALIGNMENT_CHECK)) return 0;   /* SMAP: outside the helpers */
-    return address_space_handle_fault(process->address_space, address,
-                                      (frame->error_code & PAGE_FAULT_WRITE) != 0, 0) == 0;
+    uint64_t swap_ins = process->address_space->swap_in_count;
+    if (address_space_handle_fault(process->address_space, address, (frame->error_code & PAGE_FAULT_WRITE) != 0, 0)) return 0;
+    accounting_fault(thread, process->address_space->swap_in_count - swap_ins);
+    return 1;
 }
 
-static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
+static int handle_exception(trap_frame_t *frame, uint64_t fault_address) {
     linux_thread_t *thread = linux_current_thread();
     // NT and Mach have no signals or exception ports: a user-mode CPU exception ends their process (SEC-4).
     if (!thread && TRAP_FRAME_USER_MODE(frame)) process_exit_current(PROCESS_EXIT_STATUS_FAULT);
     if (!thread) return 0;
-    if (!TRAP_FRAME_USER_MODE(frame)) return kernel_fault_on_user_memory(thread->process, frame, fault_address);
+    if (!TRAP_FRAME_USER_MODE(frame)) return kernel_fault_on_user_memory(thread, frame, fault_address);
     signal_information_t information = { 0 };
     int signal;
     if (frame->vector == EXCEPTION_PAGE_FAULT) {
         linux_process_t *process = thread->process;
+        uint64_t swap_ins = process->address_space ? process->address_space->swap_in_count : 0;
         int result = process->address_space && fault_address < USER_SPACE_END
             ? address_space_handle_fault(process->address_space, fault_address,
                                          (frame->error_code & PAGE_FAULT_WRITE) != 0,
                                          (frame->error_code & PAGE_FAULT_INSTRUCTION) != 0)
             : SEGV_MAPERR;
-        if (result == 0) return 1;
+        if (result == 0) {
+            accounting_fault(thread, process->address_space->swap_in_count - swap_ins);
+            accounting_user_return(thread);
+            return 1;
+        }
         if (signal_fatal_pending(thread)) {   /* the OOM killer's victim: die by SIGKILL, not by the failed fault */
             linux_return_to_user(frame);
             return 1;
@@ -459,6 +470,13 @@ static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
     signal_force(thread, signal, &information);
     linux_return_to_user(frame);
     return 1;
+}
+
+/* A user-mode exception is kernel time of its thread from here to the return. */
+static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
+    linux_thread_t *thread = linux_current_thread();
+    if (thread && TRAP_FRAME_USER_MODE(frame)) accounting_kernel_enter(thread);
+    return handle_exception(frame, fault_address);
 }
 
 void linux_signal_initialize(void) { idt_set_exception_hook(linux_exception_hook); }

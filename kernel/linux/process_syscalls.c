@@ -19,6 +19,9 @@
 #define RUSAGE_SELF     0
 #define RUSAGE_CHILDREN (-1)
 #define RUSAGE_THREAD   1
+#define NANOSECONDS_PER_SECOND      1000000000ULL
+#define NANOSECONDS_PER_MICROSECOND 1000ULL
+#define KILOBYTES_PER_PAGE          4
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
 #define PR_OCARINA_SET_NO_NETWORK 0x4F430001   // OcarinaOs: "OC" prefix, as Yama's PR_SET_PTRACER uses "Ya"
@@ -271,6 +274,33 @@ static linux_process_t *find_zombie_child(linux_process_t *self, int64_t pid, in
     return NULL;
 }
 
+/* ── Resource usage ──────────────────────────────────────────────────── */
+
+static struct timeval timeval_from_nanoseconds(uint64_t nanoseconds) {
+    return (struct timeval){ .tv_sec = (int64_t)(nanoseconds / NANOSECONDS_PER_SECOND),
+                             .tv_usec = (int64_t)(nanoseconds % NANOSECONDS_PER_SECOND / NANOSECONDS_PER_MICROSECOND) };
+}
+
+static void rusage_fill(struct rusage *usage, const accounting_totals_t *totals, uint64_t peak_resident_pages) {
+    memory_set(usage, 0, sizeof(*usage));
+    usage->ru_utime  = timeval_from_nanoseconds(totals->user_nanoseconds);
+    usage->ru_stime  = timeval_from_nanoseconds(totals->system_nanoseconds);
+    usage->ru_maxrss = (int64_t)(peak_resident_pages * KILOBYTES_PER_PAGE);
+    usage->ru_minflt = (int64_t)totals->minor_faults;
+    usage->ru_majflt = (int64_t)totals->major_faults;
+    usage->ru_nvcsw  = (int64_t)totals->voluntary_switches;
+    usage->ru_nivcsw = (int64_t)totals->involuntary_switches;
+}
+
+/* What wait4 reports for a reaped child: its own totals and those of its reaped children. */
+static void child_rusage(linux_process_t *child, struct rusage *usage) {
+    accounting_totals_t totals;
+    accounting_process(child, &totals);
+    accounting_totals_add(&totals, &child->children);
+    uint64_t peak = accounting_peak_resident_pages(child);
+    rusage_fill(usage, &totals, peak > child->children_peak_resident_pages ? peak : child->children_peak_resident_pages);
+}
+
 static int64_t wait_for_child(int64_t pid, uint64_t options, linux_process_t **found) {
     linux_process_t *self = linux_current_process();
     for (;;) {
@@ -289,10 +319,13 @@ static int64_t sys_wait4(int32_t pid, uint64_t status_address, uint64_t options,
     int64_t result = wait_for_child(pid, options, &child);
     if (result < 0 || !child) return result;
     int32_t child_pid = linux_pid(child), status = child->wait_status;
+    struct rusage usage;
+    child_rusage(child, &usage);
+    accounting_child_reaped(linux_current_process(), child);
     linux_process_release(child);
     /* As in Linux, the child is reaped even when the status or usage cannot be stored. */
     if (status_address && put_user(status, status_address) < 0) return -EFAULT;
-    if (usage_address && clear_user(usage_address, sizeof(struct rusage)) < 0) return -EFAULT;
+    if (usage_address && copy_to_user(usage_address, &usage, sizeof(usage)) < 0) return -EFAULT;
     return child_pid;
 }
 
@@ -312,7 +345,10 @@ static int64_t sys_waitid(uint32_t id_type, int32_t id, uint64_t information_add
         information.fields.child.si_pid    = linux_pid(child);
         information.fields.child.si_uid    = child->exit_uid;
         information.fields.child.si_status = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF);
-        if (!(options & WNOWAIT)) linux_process_release(child);
+        if (!(options & WNOWAIT)) {
+            accounting_child_reaped(linux_current_process(), child);
+            linux_process_release(child);
+        }
     }
     return information_address ? copy_to_user(information_address, &information, sizeof(information)) : 0;
 }
@@ -433,7 +469,37 @@ static int64_t sys_prctl(void) {
 
 static int64_t sys_getrusage(int64_t who, uint64_t usage_address) {
     if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD) return -EINVAL;
-    return clear_user(usage_address, sizeof(struct rusage));
+    linux_thread_t *thread = linux_current_thread();
+    linux_process_t *process = thread->process;
+    accounting_totals_t totals;
+    uint64_t peak_resident_pages;
+    if (who == RUSAGE_THREAD) {
+        accounting_thread(thread, &totals);
+        peak_resident_pages = accounting_peak_resident_pages(process);
+    } else if (who == RUSAGE_CHILDREN) {
+        totals = process->children;
+        peak_resident_pages = process->children_peak_resident_pages;
+    } else {
+        accounting_process(process, &totals);
+        peak_resident_pages = accounting_peak_resident_pages(process);
+    }
+    struct rusage usage;
+    rusage_fill(&usage, &totals, peak_resident_pages);
+    return copy_to_user(usage_address, &usage, sizeof(usage));
+}
+
+static int64_t sys_times(uint64_t times_address) {
+    linux_process_t *process = linux_current_process();
+    accounting_totals_t own;
+    accounting_process(process, &own);
+    struct tms times = {
+        .tms_utime  = (int64_t)accounting_clock_ticks(own.user_nanoseconds),
+        .tms_stime  = (int64_t)accounting_clock_ticks(own.system_nanoseconds),
+        .tms_cutime = (int64_t)accounting_clock_ticks(process->children.user_nanoseconds),
+        .tms_cstime = (int64_t)accounting_clock_ticks(process->children.system_nanoseconds),
+    };
+    if (times_address && copy_to_user(times_address, &times, sizeof(times)) < 0) return -EFAULT;
+    return (int64_t)accounting_clock_ticks(linux_monotonic_nanoseconds());
 }
 
 void linux_register_process_syscalls(syscall_fn_t *table) {
@@ -446,6 +512,7 @@ void linux_register_process_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 61,  sys_wait4);
     SYSCALL(table, 95,  sys_umask);
     SYSCALL(table, 98,  sys_getrusage);
+    SYSCALL(table, 100, sys_times);
     SYSCALL(table, 109, sys_setpgid);
     SYSCALL(table, 110, sys_getppid);
     SYSCALL(table, 111, sys_getpgrp);

@@ -6,6 +6,7 @@
 #include "fd.h"
 #include "address_space.h"
 #include "credentials.h"
+#include "accounting.h"
 #include "cpu/trap_frame.h"
 #include "../../kernel/sched/process.h"
 /* Linux processes (thread groups) and threads. See docs/linux-abi.md. */
@@ -84,6 +85,10 @@ typedef struct linux_process {
     int                     cgroup_member;     /* on that member list */
     struct rlimit           resource_limits[RLIM_NLIMITS];   /* inherited by fork, kept across execve */
     int16_t                 oom_score_adjust;   /* /proc/<pid>/oom_score_adj, inherited by fork */
+    accounting_totals_t     exited_threads;     /* threads already freed (accounting.c) */
+    accounting_totals_t     children;           /* children this process reaped, and their own children */
+    uint64_t                peak_resident_pages;           /* past address spaces (execve) */
+    uint64_t                children_peak_resident_pages;  /* the largest peak among reaped children */
     char                    command_name[16];
     char                    current_directory[VFS_PATH_MAX];
     char                    executable_path[VFS_PATH_MAX];
@@ -122,6 +127,7 @@ typedef struct linux_thread {
     stack_t               alternate_stack;
     uint64_t              clear_child_tid;
     uint64_t              robust_list_head;
+    thread_accounting_t   accounting;              /* user and system time, faults (accounting.c) */
     int                   sleeping;                /* in linux_sleep(): signals wake it */
     int                   killed;                  /* exit at the next return to user mode */
     int                   call_nonblocking;        /* MSG_DONTWAIT of the running socket call or the first try of an io_uring operation, never stored in the file */

@@ -29,6 +29,14 @@ void      sched_block_current(uint64_t deadline);
 void      sched_wake(thread_t *thread);
 /* CPU time in nanoseconds, including the running slice when thread is the caller. */
 uint64_t  sched_thread_runtime(const thread_t *thread);
+/* A user-mode run of nanoseconds ended on this CPU: /proc/stat splits busy time into user and system with it. */
+void      sched_charge_user_time(uint64_t nanoseconds);
+typedef struct sched_cpu_statistics {
+    uint64_t busy_nanoseconds;   /* threads ran, idle excluded */
+    uint64_t user_nanoseconds;   /* the part of it in user mode */
+    uint64_t context_switches;
+} sched_cpu_statistics_t;
+void      sched_cpu_statistics(uint32_t cpu, sched_cpu_statistics_t *statistics);
 /* Takes the list of dead threads that have left every CPU (linked by finished_next); the caller frees them. */
 thread_t *sched_take_finished_threads(void);
 /* Called (interrupts off, no lock held) each time a thread joins that list; see docs/scheduler.md ("Thread teardown"). */

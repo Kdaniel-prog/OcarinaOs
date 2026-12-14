@@ -70,6 +70,8 @@ typedef struct address_space {
     uint64_t               locked_bytes;  /* Linux locked_vm */
     uint64_t               committed_bytes;   /* this space's part of Committed_AS */
     uint8_t                lock_future;   /* mlockall(MCL_FUTURE): new mappings are locked */
+    uint64_t               resident_high_water;   /* peak resident pages seen when a large range was released (see address_space_note_high_water) */
+    uint64_t               swap_in_count;   /* faults that read a page back from swap (major faults) */
     uint64_t               reclaim_cursor;   /* the page-table clock of reclaim resumes here */
 } address_space_t;
 
@@ -129,6 +131,8 @@ int     address_space_lock(address_space_t *space, uint64_t start, uint64_t end,
 /* mlockall / munlockall: every current mapping, and with future also the ones made later. */
 int     address_space_lock_all(address_space_t *space, lock_mode_t mode, int current, int future);
 void    address_space_usage(address_space_t *space, address_space_usage_t *usage);
+/* Records the resident size as peak if it is the largest so far; the release paths call it before dropping 1 MiB or more. */
+void    address_space_note_high_water(address_space_t *space);
 /* One step of the reclaim clock over this space's page tables (see docs/memory.md, "Reclaim"). */
 void    address_space_reclaim(address_space_t *space, reclaim_scan_t *scan);
 /* msync of [start, end) (page aligned): 0, -ENOMEM when part of it is unmapped, or a write-back error. */

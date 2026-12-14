@@ -174,6 +174,7 @@ abi_checks=(
     "OCARINA-ABI-INIT-OK|init: orphans reparented to PID 1 and to a subreaper, PID 1 survives SIGKILL, /tmp 1777, reboot magic"
     "[init] restarted compositor|init restarts a killed compositor within 2 s"
     "OCARINA-ABI-CREDENTIALS-OK|credentials: setuid(1000) cannot regain root or signal root, saved IDs, KEEPCAPS, capget/capset, no_new_privs, bounding set, set-user-ID exec and AT_SECURE"
+    "OCARINA-ABI-ACCOUNTING-OK|accounting: getrusage and times split user and system time, wait4 rusage and RUSAGE_CHILDREN, minor faults, peak RSS, context switches"
     "OCARINA-ABI-PERMISSIONS-OK|permissions: file modes on ramfs and ext4, sticky /tmp, chmod/chown rules, access with real IDs, device node groups, read-only mappings, SO_PEERCRED and SCM_CREDENTIALS"
     "reboot: Power down|init: SIGTERM stops every process, syncs and powers off"
     "[POWER] powering off|init: SIGTERM runs the orderly power-off"

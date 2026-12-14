@@ -288,7 +288,10 @@ static void exec_install(linux_process_t *process, exec_plan_t *plan, trap_frame
         release_fpu_and_tls();
         linux_current_thread()->alternate_stack.ss_flags = SS_DISABLE;
     }
-    if (old_space) address_space_release(old_space);
+    if (old_space) {
+        accounting_space_detached(process, old_space);
+        address_space_release(old_space);
+    }
     frame_reset(frame, plan->image.entry, (uint64_t)plan->stack_pointer);
     process->executed = 1;
     string_copy(process->executable_path, plan->request->path, VFS_PATH_MAX);

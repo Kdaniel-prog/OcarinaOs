@@ -83,6 +83,8 @@ typedef struct thread {
     uint32_t        pressure_flags;       // PRESSURE_TASK_* states counted in its groups (pressure.c)
     uint64_t        execution_start;      // monotonic time the current run started
     uint64_t        runtime_nanoseconds;  // total CPU time
+    uint64_t        voluntary_switches;   // switched away because it blocked, yielded or died
+    uint64_t        involuntary_switches; // switched away while still runnable (preempted)
     struct sched_group *group;            // CPU group (cgroup cpu controller), NULL for kernel threads
     uint64_t        throttle_deadline;    // its group ran out of cpu.max quota: sleep until then on the way to user mode
     timer_event_t   sleep_timer;          // deadline of sched_block_current

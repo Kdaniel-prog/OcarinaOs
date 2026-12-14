@@ -212,6 +212,7 @@ static void table_unlink(linux_process_t *process) {
 
 static void release_address_space(linux_process_t *process) {
     if (!process->address_space) return;
+    accounting_space_detached(process, process->address_space);
     address_space_release(process->address_space);
     process->address_space = NULL;
     process->process->pagemap = kernel_pagemap;
@@ -240,6 +241,7 @@ void linux_process_release(linux_process_t *process) {
 void linux_thread_release(thread_t *thread) {
     linux_process_t *process = thread->linux_thread->process;
     signal_pending_clear(&thread->linux_thread->pending, process);
+    accounting_thread_released(process, thread->linux_thread);
     credentials_put(thread->linux_thread->credentials);
     kfree(thread->linux_thread);
     thread_destroy(thread);
