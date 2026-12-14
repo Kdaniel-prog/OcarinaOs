@@ -10,6 +10,7 @@
 #include "cpu/local_apic.h"
 #include "cpu/msr.h"
 #include "../../kernel/mm/vmm.h"
+#include "../mm/heap.h"
 #include <stddef.h>
 
 #define NICE_0_WEIGHT                  1024
@@ -21,7 +22,7 @@
 #define NO_CPU                         SMP_MAXIMUM_CPUS
 #define INITIAL_RFLAGS                 0x2           /* reserved bit 1; interrupts stay off until sched_thread_start */
 #define SELF_TEST_SWITCHES             3
-#define GROUP_WEIGHT_MAXIMUM           (88761ULL * 100)   /* nice -20 in a group of cpu.weight 10000 */
+#define GROUP_WEIGHT_MINIMUM           2                  /* Linux MIN_SHARES */
 #define DEFAULT_PERIOD_NANOSECONDS     100000000ULL       /* cpu.max default period, 100 ms */
 
 /* Linux sched_prio_to_weight: each nice step changes the CPU share by about 10 %. */
@@ -34,11 +35,7 @@ static const uint32_t nice_to_weight[NICE_LEVELS] = {
 
 typedef struct {
     spinlock_t      lock;
-    balanced_tree_t ready;               // runnable threads except current, ordered by virtual deadline
-    uint32_t        ready_count;
-    uint64_t        total_weight;        // ready threads + current when it is runnable
-    int64_t         weighted_vruntime;   // sum of weight * (vruntime - zero_vruntime) over the same threads
-    int64_t         zero_vruntime;       // reference point that keeps the sum small
+    sched_queue_t   root;                // the root group's threads and the other groups' entities
     thread_t       *current;
     thread_t       *idle_thread;
     thread_t       *previous;            // thread switched away from, finished by the incoming one
@@ -58,8 +55,12 @@ static void (*user_return_work)(trap_frame_t *frame);
 
 extern void thread_entry_trampoline(void);
 
-static thread_t *thread_of(const balanced_tree_node_t *node) {
-    return BALANCED_TREE_ENTRY(node, thread_t, run_queue_node);
+static sched_entity_t *entity_of(const balanced_tree_node_t *node) {
+    return BALANCED_TREE_ENTRY(node, sched_entity_t, node);
+}
+
+static thread_t *thread_of(const sched_entity_t *entity) {
+    return BALANCED_TREE_ENTRY(entity, thread_t, entity);
 }
 
 static run_queue_t *current_run_queue(void) {
@@ -68,6 +69,14 @@ static run_queue_t *current_run_queue(void) {
 
 static int is_idle_thread(const thread_t *thread) {
     return thread->process == &idle_process;
+}
+
+/* Runnable threads on the CPU that are not running (racy reads are fine for the load heuristics). */
+static uint32_t waiting_threads(const run_queue_t *queue) {
+    const thread_t *current = queue->current;
+    uint32_t running = current != queue->idle_thread && current->entity.queued;
+    uint32_t count = queue->root.thread_count;
+    return count > running ? count - running : 0;
 }
 
 // ── Virtual time (EEVDF) ──────────────────────────────────────────────────────
@@ -80,100 +89,174 @@ static uint64_t real_from_virtual(int64_t virtual_nanoseconds, uint32_t weight) 
     return virtual_nanoseconds > 0 ? (uint64_t)virtual_nanoseconds * weight / NICE_0_WEIGHT : 0;
 }
 
-static int64_t virtual_slice(const thread_t *thread) {
-    return virtual_from_real(BASE_SLICE_NANOSECONDS, thread->weight);
+static int64_t virtual_slice(const sched_entity_t *entity) {
+    return virtual_from_real(BASE_SLICE_NANOSECONDS, entity->weight);
 }
 
 static int deadline_less(const balanced_tree_node_t *first, const balanced_tree_node_t *second) {
-    const thread_t *first_thread = thread_of(first), *second_thread = thread_of(second);
-    if (first_thread->virtual_deadline != second_thread->virtual_deadline)
-        return first_thread->virtual_deadline < second_thread->virtual_deadline;
-    return first_thread < second_thread;
+    const sched_entity_t *first_entity = entity_of(first), *second_entity = entity_of(second);
+    if (first_entity->virtual_deadline != second_entity->virtual_deadline)
+        return first_entity->virtual_deadline < second_entity->virtual_deadline;
+    return first_entity < second_entity;
 }
 
 static void update_subtree_minimum(balanced_tree_node_t *node) {
-    thread_t *thread = thread_of(node);
-    int64_t minimum = thread->vruntime;
-    if (node->left && thread_of(node->left)->subtree_minimum_vruntime < minimum) minimum = thread_of(node->left)->subtree_minimum_vruntime;
-    if (node->right && thread_of(node->right)->subtree_minimum_vruntime < minimum) minimum = thread_of(node->right)->subtree_minimum_vruntime;
-    thread->subtree_minimum_vruntime = minimum;
+    sched_entity_t *entity = entity_of(node);
+    int64_t minimum = entity->vruntime;
+    if (node->left && entity_of(node->left)->subtree_minimum_vruntime < minimum) minimum = entity_of(node->left)->subtree_minimum_vruntime;
+    if (node->right && entity_of(node->right)->subtree_minimum_vruntime < minimum) minimum = entity_of(node->right)->subtree_minimum_vruntime;
+    entity->subtree_minimum_vruntime = minimum;
+}
+
+static void queue_initialize(sched_queue_t *queue) {
+    *queue = (sched_queue_t){ .ready = { .root = NULL, .less = deadline_less, .update = update_subtree_minimum } };
 }
 
 /* Eligible means lag >= 0: vruntime <= the weighted average V, compared without a division. */
-static int vruntime_eligible(const run_queue_t *queue, int64_t vruntime) {
+static int vruntime_eligible(const sched_queue_t *queue, int64_t vruntime) {
     return (vruntime - queue->zero_vruntime) * (int64_t)queue->total_weight <= queue->weighted_vruntime;
 }
 
-static int64_t average_vruntime(const run_queue_t *queue) {
+static int64_t average_vruntime(const sched_queue_t *queue) {
     if (!queue->total_weight) return queue->zero_vruntime;
     return queue->zero_vruntime + queue->weighted_vruntime / (int64_t)queue->total_weight;
 }
 
-static void account_add(run_queue_t *queue, const thread_t *thread) {
-    queue->total_weight += thread->weight;
-    queue->weighted_vruntime += (int64_t)thread->weight * (thread->vruntime - queue->zero_vruntime);
+static void account_add(sched_queue_t *queue, const sched_entity_t *entity) {
+    queue->total_weight += entity->weight;
+    queue->weighted_vruntime += (int64_t)entity->weight * (entity->vruntime - queue->zero_vruntime);
 }
 
-static void account_remove(run_queue_t *queue, const thread_t *thread) {
-    queue->total_weight -= thread->weight;
-    queue->weighted_vruntime -= (int64_t)thread->weight * (thread->vruntime - queue->zero_vruntime);
+static void account_remove(sched_queue_t *queue, const sched_entity_t *entity) {
+    queue->total_weight -= entity->weight;
+    queue->weighted_vruntime -= (int64_t)entity->weight * (entity->vruntime - queue->zero_vruntime);
 }
 
-static void move_zero_vruntime(run_queue_t *queue) {
-    int64_t minimum = queue->zero_vruntime;
-    int found = 0;
-    thread_t *current = queue->current;
-    if (current != queue->idle_thread && current->state == THREAD_RUNNING) { minimum = current->vruntime; found = 1; }
-    if (queue->ready.root) {
-        int64_t tree_minimum = thread_of(queue->ready.root)->subtree_minimum_vruntime;
-        if (!found || tree_minimum < minimum) minimum = tree_minimum;
-        found = 1;
-    }
-    if (!found) return;
+static void move_zero_vruntime(sched_queue_t *queue) {
+    if (!queue->ready.root) return;
+    int64_t minimum = entity_of(queue->ready.root)->subtree_minimum_vruntime;
     queue->weighted_vruntime -= (minimum - queue->zero_vruntime) * (int64_t)queue->total_weight;
     queue->zero_vruntime = minimum;
 }
 
 /* Lag is kept across sleeps and migrations, clamped so a long sleeper gets no burst of extra CPU. */
-static void save_lag(const run_queue_t *queue, thread_t *thread) {
-    int64_t limit = LAG_LIMIT_SLICES * virtual_slice(thread);
-    int64_t lag = average_vruntime(queue) - thread->vruntime;
-    thread->lag = lag > limit ? limit : (lag < -limit ? -limit : lag);
+static void save_lag(const sched_queue_t *queue, sched_entity_t *entity) {
+    int64_t limit = LAG_LIMIT_SLICES * virtual_slice(entity);
+    int64_t lag = average_vruntime(queue) - entity->vruntime;
+    entity->lag = lag > limit ? limit : (lag < -limit ? -limit : lag);
 }
 
-static void ready_insert(run_queue_t *queue, thread_t *thread) {
-    thread->queued = 1;
-    balanced_tree_insert(&queue->ready, &thread->run_queue_node);
-    queue->ready_count++;
+/* Joins queue: vruntime from the saved lag, a fresh virtual deadline one slice ahead. */
+static void entity_enqueue(sched_queue_t *queue, sched_entity_t *entity) {
+    entity->vruntime = average_vruntime(queue) - entity->lag;
+    entity->virtual_deadline = entity->vruntime + virtual_slice(entity);
+    account_add(queue, entity);
+    entity->queue = queue;
+    entity->queued = 1;
+    balanced_tree_insert(&queue->ready, &entity->node);
+    queue->entity_count++;
 }
 
-static void ready_remove(run_queue_t *queue, thread_t *thread) {
-    balanced_tree_remove(&queue->ready, &thread->run_queue_node);
-    thread->queued = 0;
-    queue->ready_count--;
+static void entity_dequeue(sched_queue_t *queue, sched_entity_t *entity) {
+    save_lag(queue, entity);
+    balanced_tree_remove(&queue->ready, &entity->node);
+    account_remove(queue, entity);
+    entity->queued = 0;
+    queue->entity_count--;
 }
 
-/* Thread joins the queue: vruntime from its saved lag, a fresh virtual deadline one slice ahead. */
+/* Linux reweight_entity: the lag and the rest of the slice keep their real-time length. */
+static void entity_reweight(sched_entity_t *entity, uint32_t weight) {
+    if (entity->weight == weight) return;
+    if (!entity->queued) {
+        entity->lag = entity->lag * (int64_t)entity->weight / (int64_t)weight;
+        entity->weight = weight;
+        return;
+    }
+    sched_queue_t *queue = entity->queue;
+    int64_t average = average_vruntime(queue);
+    balanced_tree_remove(&queue->ready, &entity->node);
+    account_remove(queue, entity);
+    int64_t lag = (average - entity->vruntime) * (int64_t)entity->weight / (int64_t)weight;
+    int64_t remaining = (entity->virtual_deadline - entity->vruntime) * (int64_t)entity->weight / (int64_t)weight;
+    entity->weight = weight;
+    entity->vruntime = average - lag;
+    entity->virtual_deadline = entity->vruntime + remaining;
+    account_add(queue, entity);
+    balanced_tree_insert(&queue->ready, &entity->node);
+}
+
+// ── CPU groups: an entity per group per CPU (Linux group scheduling) ──────────
+
+static sched_queue_t *thread_queue(run_queue_t *run_queue, const thread_t *thread) {
+    const sched_group_t *group = thread->group;
+    uint32_t cpu = (uint32_t)(run_queue - run_queues);
+    if (!group || !group->cpus || cpu >= group->cpu_count) return &run_queue->root;
+    return &group->cpus[cpu].queue;
+}
+
+/* Linux calc_group_shares, with runnable threads standing in for load: the group's weight split across its CPUs. */
+static uint32_t group_cpu_weight(const sched_queue_t *queue) {
+    const sched_group_t *group = queue->group;
+    uint32_t total = __atomic_load_n(&group->runnable_threads, __ATOMIC_RELAXED);
+    uint64_t weight = total && queue->thread_count ? (uint64_t)group->weight * queue->thread_count / total : group->weight;
+    return weight < GROUP_WEIGHT_MINIMUM ? GROUP_WEIGHT_MINIMUM : (uint32_t)weight;
+}
+
+static void group_weights_refresh(sched_queue_t *queue) {
+    for (; queue->entity; queue = queue->parent) entity_reweight(queue->entity, group_cpu_weight(queue));
+}
+
+static void thread_counts_adjust(sched_queue_t *queue, int delta) {
+    for (; queue; queue = queue->parent) {
+        queue->thread_count = (uint32_t)((int)queue->thread_count + delta);
+        if (queue->group) __atomic_fetch_add(&queue->group->runnable_threads, (uint32_t)delta, __ATOMIC_RELAXED);
+    }
+}
+
+/* The thread's pressure states move between task counts in every enclosing group (run queue lock held). */
+static void pressure_flags_set(thread_t *thread, uint32_t flags) {
+    if (flags == thread->pressure_flags || !thread->group) { thread->pressure_flags = flags; return; }
+    uint64_t now = system_timer_nanoseconds();
+    for (sched_group_t *group = thread->group; group; group = group->parent)
+        pressure_group_change(&group->pressure, thread->pressure_flags, flags, now);
+    thread->pressure_flags = flags;
+}
+
+/* The thread joins its group's queue; each group queue that was empty joins its parent in turn. */
+static void thread_enqueue(run_queue_t *run_queue, thread_t *thread) {
+    sched_queue_t *first = thread_queue(run_queue, thread), *queue = first;
+    sched_entity_t *entity = &thread->entity;
+    thread_counts_adjust(first, 1);
+    for (;;) {
+        int group_was_idle = queue->entity_count == 0;
+        entity_enqueue(queue, entity);
+        if (!queue->entity || !group_was_idle) break;
+        entity = queue->entity;
+        queue = queue->parent;
+    }
+    group_weights_refresh(first);
+    pressure_flags_set(thread, thread->pressure_flags | PRESSURE_TASK_RUNNABLE);
+}
+
+static void thread_dequeue(thread_t *thread) {
+    sched_queue_t *first = thread->entity.queue, *queue = first;
+    sched_entity_t *entity = &thread->entity;
+    thread_counts_adjust(first, -1);
+    for (;;) {
+        entity_dequeue(queue, entity);
+        if (!queue->entity || queue->entity_count) break;
+        entity = queue->entity;
+        queue = queue->parent;
+    }
+    group_weights_refresh(first);
+    pressure_flags_set(thread, thread->pressure_flags & ~PRESSURE_TASK_RUNNABLE);
+}
+
+/* A runnable thread that is in no run queue joins one. */
 static void enqueue(run_queue_t *queue, thread_t *thread) {
-    thread->vruntime = average_vruntime(queue) - thread->lag;
-    thread->virtual_deadline = thread->vruntime + virtual_slice(thread);
     thread->state = THREAD_READY;
-    account_add(queue, thread);
-    ready_insert(queue, thread);
-}
-
-static void leave_queue_accounting(run_queue_t *queue, thread_t *thread) {
-    save_lag(queue, thread);
-    account_remove(queue, thread);
-}
-
-/* The nice weight scaled by the weight of every enclosing group (a flat approximation of Linux group entities). */
-static uint32_t thread_weight(const thread_t *thread) {
-    uint64_t weight = nice_to_weight[thread->nice - SCHED_NICE_MINIMUM];
-    for (const sched_group_t *group = thread->group; group; group = group->parent)
-        if (group->weight != NICE_0_WEIGHT) weight = weight * group->weight / NICE_0_WEIGHT;
-    if (weight < 1) return 1;
-    return weight > GROUP_WEIGHT_MAXIMUM ? (uint32_t)GROUP_WEIGHT_MAXIMUM : (uint32_t)weight;
+    thread_enqueue(queue, thread);
 }
 
 /* cpu.max: a group past its quota throttles the thread until the period ends (scheduler_return_to_user). */
@@ -206,7 +289,20 @@ static void group_charge(thread_t *thread, uint64_t delta, uint64_t now) {
     }
 }
 
-/* Charges the running thread; returns 1 when its slice ran out (it then gets the next virtual deadline). */
+/* Charges an entity in its queue and moves it to its new place; returns 1 when its slice ran out. */
+static int entity_charge(sched_entity_t *entity, uint64_t delta) {
+    sched_queue_t *queue = entity->queue;
+    balanced_tree_remove(&queue->ready, &entity->node);
+    int64_t virtual_delta = virtual_from_real(delta, entity->weight);
+    entity->vruntime += virtual_delta;
+    queue->weighted_vruntime += (int64_t)entity->weight * virtual_delta;
+    int expired = entity->vruntime >= entity->virtual_deadline;
+    if (expired) entity->virtual_deadline = entity->vruntime + virtual_slice(entity);
+    balanced_tree_insert(&queue->ready, &entity->node);
+    return expired;
+}
+
+/* Charges the running thread and every group entity above it; returns 1 when a slice on the way ran out. */
 static int account_current(run_queue_t *queue, uint64_t now) {
     thread_t *current = queue->current;
     if (current == queue->idle_thread || now <= current->execution_start) return 0;
@@ -214,25 +310,35 @@ static int account_current(run_queue_t *queue, uint64_t now) {
     current->execution_start = now;
     current->runtime_nanoseconds += delta;
     if (current->group) group_charge(current, delta, now);
-    int64_t virtual_delta = virtual_from_real(delta, current->weight);
-    current->vruntime += virtual_delta;
-    queue->weighted_vruntime += (int64_t)current->weight * virtual_delta;
-    if (current->vruntime < current->virtual_deadline) return 0;
-    current->virtual_deadline = current->vruntime + virtual_slice(current);
-    return 1;
+    if (!current->entity.queued) return 0;
+    int expired = 0;
+    for (sched_entity_t *entity = &current->entity; entity; entity = entity->queue->entity) expired |= entity_charge(entity, delta);
+    return expired;
 }
 
-/* Earliest virtual deadline among eligible threads, O(log n) through the subtree minimum vruntime. */
-static thread_t *pick_eligible(const run_queue_t *queue) {
+/* Earliest virtual deadline among eligible entities, O(log n) through the subtree minimum vruntime. */
+static sched_entity_t *pick_eligible(const sched_queue_t *queue) {
     balanced_tree_node_t *node = queue->ready.root;
     while (node) {
-        if (node->left && vruntime_eligible(queue, thread_of(node->left)->subtree_minimum_vruntime)) { node = node->left; continue; }
-        if (vruntime_eligible(queue, thread_of(node)->vruntime)) return thread_of(node);
+        if (node->left && vruntime_eligible(queue, entity_of(node->left)->subtree_minimum_vruntime)) { node = node->left; continue; }
+        if (vruntime_eligible(queue, entity_of(node)->vruntime)) return entity_of(node);
         node = node->right;
-        if (node && !vruntime_eligible(queue, thread_of(node)->subtree_minimum_vruntime)) break;
+        if (node && !vruntime_eligible(queue, entity_of(node)->subtree_minimum_vruntime)) break;
     }
     balanced_tree_node_t *first = balanced_tree_first(&queue->ready);
-    return first ? thread_of(first) : NULL;
+    return first ? entity_of(first) : NULL;
+}
+
+/* From the root queue down through the picked group entities to a thread (Linux pick_next_entity per level). */
+static thread_t *pick_next(run_queue_t *run_queue) {
+    sched_queue_t *queue = &run_queue->root;
+    for (;;) {
+        move_zero_vruntime(queue);
+        sched_entity_t *entity = pick_eligible(queue);
+        if (!entity) return NULL;
+        if (!entity->owned) return thread_of(entity);
+        queue = entity->owned;
+    }
 }
 
 // ── CPU selection, IPIs, work stealing ────────────────────────────────────────
@@ -251,7 +357,7 @@ static void run_queue_unlock_pair(run_queue_t *first, run_queue_t *second) {
 
 static int cpu_available(uint32_t cpu) {
     const run_queue_t *queue = &run_queues[cpu];
-    return queue->in_idle_loop && queue->current == queue->idle_thread && !queue->ready_count;
+    return queue->in_idle_loop && queue->current == queue->idle_thread && !queue->root.thread_count;
 }
 
 static uint64_t allowed_cpus(const thread_t *thread) {
@@ -259,7 +365,7 @@ static uint64_t allowed_cpus(const thread_t *thread) {
     return allowed ? allowed : scheduler_cpu_mask;
 }
 
-/* Prefer the last CPU when it is idle, then any idle allowed CPU, then the allowed CPU with the fewest ready threads. */
+/* Prefer the last CPU when it is idle, then any idle allowed CPU, then the allowed CPU with the fewest runnable threads. */
 static uint32_t select_cpu(const thread_t *thread, uint32_t previous_cpu) {
     uint64_t allowed = allowed_cpus(thread);
     if ((allowed & (1ULL << previous_cpu)) && cpu_available(previous_cpu)) return previous_cpu;
@@ -267,7 +373,7 @@ static uint32_t select_cpu(const thread_t *thread, uint32_t previous_cpu) {
     for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++) {
         if (!(allowed & (1ULL << cpu))) continue;
         if (cpu_available(cpu)) return cpu;
-        uint32_t load = run_queues[cpu].ready_count + (run_queues[cpu].current != run_queues[cpu].idle_thread);
+        uint32_t load = run_queues[cpu].root.thread_count;
         if (best == NO_CPU || load < best_load || (load == best_load && cpu == previous_cpu)) { best = cpu; best_load = load; }
     }
     return best;
@@ -280,11 +386,24 @@ static void request_reschedule(uint32_t cpu_index) {
     local_apic_send_ipi(cpu->local_apic_id, IDT_VECTOR_RESCHEDULE);
 }
 
-/* Wake-up preemption: an eligible thread with an earlier virtual deadline takes the CPU (low latency for interactive threads). */
+/* Linux find_matching_se: climbs both entities until they sit in the same queue. */
+static void matching_entities(const sched_entity_t **first, const sched_entity_t **second) {
+    while ((*first)->queue->depth > (*second)->queue->depth) *first = (*first)->queue->entity;
+    while ((*second)->queue->depth > (*first)->queue->depth) *second = (*second)->queue->entity;
+    while ((*first)->queue != (*second)->queue) {
+        *first = (*first)->queue->entity;
+        *second = (*second)->queue->entity;
+    }
+}
+
+/* Wake-up preemption: an eligible entity with an earlier virtual deadline takes the CPU (low latency for interactive threads). */
 static void check_preempt(const run_queue_t *queue, const thread_t *woken, uint32_t cpu) {
     const thread_t *current = queue->current;
-    if (current == queue->idle_thread ||
-        (vruntime_eligible(queue, woken->vruntime) && woken->virtual_deadline < current->virtual_deadline))
+    if (current == queue->idle_thread || !current->entity.queued) { request_reschedule(cpu); return; }
+    const sched_entity_t *woken_entity = &woken->entity, *current_entity = &current->entity;
+    matching_entities(&woken_entity, &current_entity);
+    if (vruntime_eligible(woken_entity->queue, woken_entity->vruntime) &&
+        woken_entity->virtual_deadline < current_entity->virtual_deadline)
         request_reschedule(cpu);
 }
 
@@ -299,29 +418,31 @@ static void place_thread(thread_t *thread) {
     spinlock_release_restore(&queue->lock, flags);
 }
 
-/* In-order search: the first ready thread that may run on cpu. */
-static thread_t *find_movable(balanced_tree_node_t *node, uint64_t cpu_bit) {
+/* In-order search through the queue and the group queues below it: the first waiting thread that may run on cpu. */
+static thread_t *find_movable(const balanced_tree_node_t *node, uint64_t cpu_bit) {
     if (!node) return NULL;
     thread_t *found = find_movable(node->left, cpu_bit);
     if (found) return found;
-    if (thread_of(node)->affinity_mask & cpu_bit) return thread_of(node);
-    return find_movable(node->right, cpu_bit);
+    const sched_entity_t *entity = entity_of(node);
+    if (entity->owned) found = find_movable(entity->owned->ready.root, cpu_bit);
+    else if (!thread_of(entity)->on_cpu && (thread_of(entity)->affinity_mask & cpu_bit)) found = thread_of(entity);
+    return found ? found : find_movable(node->right, cpu_bit);
 }
 
-/* An idle CPU takes one ready thread from the busiest run queue; returns 1 if it got one. */
+/* An idle CPU takes one waiting thread from the busiest run queue; returns 1 if it got one. */
 static int steal_thread(uint32_t thief) {
-    uint32_t victim = NO_CPU, most_ready = 0;
+    uint32_t victim = NO_CPU, most_waiting = 0;
     for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++) {
         if (cpu == thief || !(scheduler_cpu_mask & (1ULL << cpu))) continue;
-        if (run_queues[cpu].ready_count > most_ready) { most_ready = run_queues[cpu].ready_count; victim = cpu; }
+        uint32_t waiting = waiting_threads(&run_queues[cpu]);
+        if (waiting > most_waiting) { most_waiting = waiting; victim = cpu; }
     }
     if (victim == NO_CPU) return 0;
     run_queue_t *own = &run_queues[thief], *busiest = &run_queues[victim];
     run_queue_lock_pair(own, busiest);
-    thread_t *stolen = find_movable(busiest->ready.root, 1ULL << thief);
+    thread_t *stolen = find_movable(busiest->root.ready.root, 1ULL << thief);
     if (stolen) {
-        ready_remove(busiest, stolen);
-        leave_queue_accounting(busiest, stolen);
+        thread_dequeue(stolen);
         stolen->cpu = thief;
         enqueue(own, stolen);
     }
@@ -374,11 +495,11 @@ static uint64_t scheduler_deadline(run_queue_t *queue, uint64_t now) {
     if (queue->current == queue->idle_thread && queue->in_idle_loop) return 0;
     if (now >= queue->next_tick) queue->next_tick = now + HOUSEKEEPING_TICK_NANOSECONDS;
     uint64_t deadline = queue->next_tick;
-    if (queue->ready_count && queue->slice_end > now && queue->slice_end < deadline) deadline = queue->slice_end;
+    if (waiting_threads(queue) && queue->slice_end > now && queue->slice_end < deadline) deadline = queue->slice_end;
     return deadline;
 }
 
-/* The outgoing thread goes back to the tree, leaves the CPU (blocked, dead) or is moved after the switch. */
+/* The outgoing thread stays queued, leaves the queues (blocked, dead) or is moved after the switch. */
 static void put_previous(run_queue_t *queue, thread_t *previous, uint32_t cpu, uint64_t now) {
     account_current(queue, now);
     if (previous->state == THREAD_BLOCKED && previous->wakeup_pending) {
@@ -386,16 +507,17 @@ static void put_previous(run_queue_t *queue, thread_t *previous, uint32_t cpu, u
         previous->state = THREAD_RUNNING;
     }
     if (previous->state != THREAD_RUNNING) {
-        leave_queue_accounting(queue, previous);
+        thread_dequeue(previous);
         return;
     }
     previous->state = THREAD_READY;
-    if (previous->affinity_mask & (1ULL << cpu)) {
-        ready_insert(queue, previous);
-        return;
-    }
-    leave_queue_accounting(queue, previous);
+    if (previous->affinity_mask & (1ULL << cpu)) return;
+    thread_dequeue(previous);
     previous->migrate_after_switch = 1;
+}
+
+static uint64_t slice_left(const thread_t *thread) {
+    return real_from_virtual(thread->entity.virtual_deadline - thread->entity.vruntime, thread->entity.weight);
 }
 
 /* Runs on the incoming thread after context_switch, holding the outgoing one's run queue lock; a dead outgoing thread goes to the reaper (Linux finish_task_switch). */
@@ -418,7 +540,9 @@ static void switch_to(run_queue_t *queue, per_cpu_t *cpu, thread_t *previous, th
     next->on_cpu = 1;
     next->cpu = cpu->index;
     next->execution_start = now;
-    queue->slice_end = now + real_from_virtual(next->virtual_deadline - next->vruntime, next->weight);
+    queue->slice_end = now + slice_left(next);
+    pressure_flags_set(previous, previous->pressure_flags & ~PRESSURE_TASK_RUNNING);
+    pressure_flags_set(next, next->pressure_flags | PRESSURE_TASK_RUNNING);
     // Syscall entry and ring-3 interrupts must land on the incoming thread's kernel stack.
     if (next->kernel_stack) {
         cpu->kernel_rsp = (uint64_t)next->kernel_stack;
@@ -446,13 +570,11 @@ static void schedule(void) {
     uint64_t now = system_timer_nanoseconds();
     system_timer_update_ticks(now);
     if (previous != queue->idle_thread) put_previous(queue, previous, cpu->index, now);
-    thread_t *next = pick_eligible(queue);
-    if (next) ready_remove(queue, next);
-    else next = queue->idle_thread;
-    move_zero_vruntime(queue);
+    thread_t *next = pick_next(queue);
+    if (!next) next = queue->idle_thread;
     if (next == previous) {
         previous->state = THREAD_RUNNING;
-        queue->slice_end = now + real_from_virtual(previous->virtual_deadline - previous->vruntime, previous->weight);
+        queue->slice_end = now + slice_left(previous);
         timer_program_current_cpu(scheduler_deadline(queue, now));
         spinlock_release(&queue->lock);
     } else {
@@ -486,14 +608,15 @@ void sched_initialize_thread(thread_t *thread) {
     int inherit = parent && !is_idle_thread(parent);
     thread->nice = inherit ? parent->nice : 0;
     thread->group = NULL;   /* a personality puts its threads into their group (cgroup_thread_attach) */
-    thread->weight = thread_weight(thread);
+    thread->entity = (sched_entity_t){ .weight = sched_nice_weight(thread->nice) };
+    thread->pressure_flags = 0;
     thread->affinity_mask = inherit ? parent->affinity_mask : ALL_CPUS;
     thread->cpu = parent ? parent->cpu : 0;
     timer_event_initialize(&thread->sleep_timer, sleep_timer_expired);
 }
 
 void sched_add_thread(thread_t *thread) {
-    thread->lag = 0;
+    thread->entity.lag = 0;
     place_thread(thread);
 }
 
@@ -504,7 +627,10 @@ void sched_yield(void) {
     thread_t *current = queue->current;
     if (current != queue->idle_thread) {
         account_current(queue, system_timer_nanoseconds());
-        current->virtual_deadline = current->vruntime + virtual_slice(current);
+        sched_entity_t *entity = &current->entity;
+        balanced_tree_remove(&entity->queue->ready, &entity->node);
+        entity->virtual_deadline = entity->vruntime + virtual_slice(entity);
+        balanced_tree_insert(&entity->queue->ready, &entity->node);
     }
     spinlock_release(&queue->lock);
     schedule();
@@ -579,10 +705,9 @@ int sched_set_affinity(thread_t *thread, uint64_t mask) {
     run_queue_t *queue = lock_thread_run_queue(thread);
     thread->affinity_mask = mask;
     uint64_t cpu_bit = 1ULL << thread->cpu;
-    int move = thread->queued && !(mask & cpu_bit);
+    int move = thread->entity.queued && queue->current != thread && !(mask & cpu_bit);
     if (move) {
-        ready_remove(queue, thread);
-        leave_queue_accounting(queue, thread);
+        thread_dequeue(thread);
     } else if (queue->current == thread && !(mask & cpu_bit)) {
         request_reschedule(thread->cpu);
     }
@@ -599,34 +724,91 @@ static int nice_clamp(int nice) {
 
 uint32_t sched_nice_weight(int nice) { return nice_to_weight[nice_clamp(nice) - SCHED_NICE_MINIMUM]; }
 
-/* Re-weighting keeps the virtual lag, as Linux reweight_entity does. */
-static void reweight(thread_t *thread, int nice, sched_group_t *group) {
+void sched_set_nice(thread_t *thread, int nice) {
     uint64_t flags = interrupts_save_and_disable();
     run_queue_t *queue = lock_thread_run_queue(thread);
-    int accounted = thread->queued || (queue->current == thread && thread->state == THREAD_RUNNING);
-    if (thread->queued) ready_remove(queue, thread);
-    if (accounted) leave_queue_accounting(queue, thread);
-    thread->nice = nice;
-    thread->group = group;
-    thread->weight = thread_weight(thread);
-    if (accounted) {
-        thread->vruntime = average_vruntime(queue) - thread->lag;
-        thread->virtual_deadline = thread->vruntime + virtual_slice(thread);
-        account_add(queue, thread);
-    }
-    if (thread->state == THREAD_READY && accounted) ready_insert(queue, thread);
+    if (queue->current == thread) account_current(queue, system_timer_nanoseconds());
+    thread->nice = nice_clamp(nice);
+    entity_reweight(&thread->entity, sched_nice_weight(thread->nice));
     spinlock_release(&queue->lock);
     interrupts_restore(flags);
 }
 
-void sched_set_nice(thread_t *thread, int nice) { reweight(thread, nice_clamp(nice), thread->group); }
+/* The thread leaves its group's queues and pressure counts and joins the new group's. */
+void sched_set_group(thread_t *thread, sched_group_t *group) {
+    uint64_t flags = interrupts_save_and_disable();
+    run_queue_t *queue = lock_thread_run_queue(thread);
+    int running = queue->current == thread, queued = thread->entity.queued;
+    if (running) account_current(queue, system_timer_nanoseconds());
+    if (queued) thread_dequeue(thread);
+    uint32_t pressure_flags = thread->pressure_flags;
+    pressure_flags_set(thread, 0);
+    thread->group = group;
+    pressure_flags_set(thread, pressure_flags);
+    if (queued) thread_enqueue(queue, thread);
+    if (running) request_reschedule(thread->cpu);
+    spinlock_release(&queue->lock);
+    interrupts_restore(flags);
+}
 
-void sched_set_group(thread_t *thread, sched_group_t *group) { reweight(thread, thread->nice, group); }
+static uint32_t highest_cpu_count(void) {
+    return scheduler_cpu_mask ? 64u - (uint32_t)__builtin_clzll(scheduler_cpu_mask) : 1u;
+}
 
-void sched_group_initialize(sched_group_t *group, sched_group_t *parent) {
+/* A child group gets an entity and a queue on every CPU, under its parent's queue there (the root group uses the CPU queues). */
+int sched_group_initialize(sched_group_t *group, sched_group_t *parent) {
     *group = (sched_group_t){ .parent = parent, .weight = NICE_0_WEIGHT, .period_nanoseconds = DEFAULT_PERIOD_NANOSECONDS,
                               .lock = SPINLOCK_INITIALIZER };
+    pressure_group_initialize(&group->pressure, system_timer_nanoseconds());
+    if (!parent) return 0;
+    uint32_t count = parent->cpus ? parent->cpu_count : highest_cpu_count();
+    group->cpus = kmalloc(count * sizeof *group->cpus);
+    if (!group->cpus) return -1;
+    group->cpu_count = count;
+    for (uint32_t cpu = 0; cpu < count; cpu++) {
+        sched_group_cpu_t *slot = &group->cpus[cpu];
+        queue_initialize(&slot->queue);
+        slot->queue.parent = parent->cpus ? &parent->cpus[cpu].queue : &run_queues[cpu].root;
+        slot->queue.depth = slot->queue.parent->depth + 1;
+        slot->queue.entity = &slot->entity;
+        slot->queue.group = group;
+        slot->entity = (sched_entity_t){ .weight = NICE_0_WEIGHT, .owned = &slot->queue };
+    }
+    return 0;
 }
+
+void sched_group_destroy(sched_group_t *group) { kfree(group->cpus); }
+
+void sched_group_set_weight(sched_group_t *group, uint32_t weight) {
+    group->weight = weight;
+    for (uint32_t cpu = 0; cpu < group->cpu_count; cpu++) {
+        run_queue_t *queue = &run_queues[cpu];
+        uint64_t flags = spinlock_acquire_save(&queue->lock);
+        entity_reweight(&group->cpus[cpu].entity, group_cpu_weight(&group->cpus[cpu].queue));
+        spinlock_release_restore(&queue->lock, flags);
+    }
+}
+
+/* The memory agent's reclaim and the block layer mark the current thread stalled around a wait. */
+static void stall_flags_change(uint32_t set, uint32_t clear) {
+    uint64_t flags = interrupts_save_and_disable();
+    thread_t *thread = sched_current();
+    if (!is_idle_thread(thread)) {
+        run_queue_t *queue = current_run_queue();
+        spinlock_acquire(&queue->lock);
+        pressure_flags_set(thread, (thread->pressure_flags | set) & ~clear);
+        spinlock_release(&queue->lock);
+    }
+    interrupts_restore(flags);
+}
+
+static uint32_t stall_flag(pressure_resource_t resource) {
+    return resource == PRESSURE_MEMORY ? PRESSURE_TASK_MEMORY_STALL : PRESSURE_TASK_IO_STALL;
+}
+
+void sched_pressure_stall_begin(pressure_resource_t resource) { stall_flags_change(stall_flag(resource), 0); }
+
+void sched_pressure_stall_end(pressure_resource_t resource) { stall_flags_change(0, stall_flag(resource)); }
 
 void sched_group_set_bandwidth(sched_group_t *group, uint64_t quota_nanoseconds, uint64_t period_nanoseconds) {
     uint64_t flags = interrupts_save_and_disable();
@@ -644,10 +826,11 @@ uint64_t sched_timer_tick(uint64_t now) {
     per_cpu_t *cpu = per_cpu_current();
     run_queue_t *queue = &run_queues[cpu->index];
     spinlock_acquire(&queue->lock);
-    int waiting = queue->ready_count != 0;
+    int waiting = waiting_threads(queue) != 0;
     int busy = queue->current != queue->idle_thread;
     if (busy && (account_current(queue, now) || now >= queue->slice_end) && waiting)
         cpu->reschedule_requested = 1;
+    if (busy && queue->current->entity.queued) group_weights_refresh(queue->current->entity.queue);
     if (busy && queue->current->throttle_deadline) cpu->reschedule_requested = 1;
     uint64_t deadline = scheduler_deadline(queue, now);
     spinlock_release(&queue->lock);
@@ -804,7 +987,7 @@ static void run_queue_prepare_current_cpu(void) {
     idle->on_cpu  = 1;
     timer_event_initialize(&idle->sleep_timer, sleep_timer_expired);
     queue->lock = (spinlock_t)SPINLOCK_INITIALIZER;
-    queue->ready = (balanced_tree_t){ .root = NULL, .less = deadline_less, .update = update_subtree_minimum };
+    queue_initialize(&queue->root);
     queue->idle_thread = idle;
     queue->current = idle;
     cpu->current_thread = idle;
@@ -821,14 +1004,14 @@ void sched_idle(void) {
     for (;;) {
         cpu = per_cpu_current();
         run_queue_t *queue = &run_queues[cpu->index];
-        if (cpu->reschedule_requested || queue->ready_count || steal_thread(cpu->index)) {
+        if (cpu->reschedule_requested || queue->root.thread_count || steal_thread(cpu->index)) {
             schedule();
             continue;
         }
         // No periodic tick while idle: only the earliest timer event may wake this CPU.
         cpu->idle = 1;
         timer_program_current_cpu(0);
-        if (!cpu->reschedule_requested && !queue->ready_count) __asm__ volatile("sti; hlt; cli");
+        if (!cpu->reschedule_requested && !queue->root.thread_count) __asm__ volatile("sti; hlt; cli");
         cpu->idle = 0;
         system_timer_update_ticks(system_timer_nanoseconds());
     }

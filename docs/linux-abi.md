@@ -162,7 +162,8 @@ in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cp
   parent's `cgroup.subtree_control` enables them. A memory controller plugs in as one more table entry with its own
   state in `cgroup_t` (MEM tickets).
   - **cpu:** `cpu.weight` (1..10000, `ERANGE` outside), `cpu.weight.nice` and `cpu.max` (`$MAX $PERIOD` in
-    microseconds, period 1 ms..1 s, quota at least 1 ms) feed the scheduler's CPU groups ([scheduler.md](scheduler.md#cpu-groups)).
+    microseconds, period 1 ms..1 s, quota at least 1 ms) feed the scheduler's CPU groups, which compete as one entity
+    per CPU like Linux group scheduling ([scheduler.md](scheduler.md#cpu-groups)).
     `cpu.stat` reports `usage_usec` for every cgroup (user and system time are not told apart: all of it is
     `user_usec`) and, with the controller, `nr_periods`, `nr_throttled` and `throttled_usec`.
   - **pids:** every thread is charged to its process's cgroup and all ancestors (`pids.current`, `pids.peak`); `fork`
@@ -171,7 +172,8 @@ in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cp
 - **Gaps:** no `statfs` (`CGROUP2_SUPER_MAGIC`) and no `/proc/self/mountinfo` entry, no change notification on
   `cgroup.events`, no `cgroup.freeze`, no pressure (PSI) files, no io, memory, cpuset or threaded cgroups, no cgroup
   namespaces or delegation checks, no `rename` (backlog CGROUP-2).
-Test: `OCARINA-ABI-CGROUP-OK` (hierarchy and errors, `cpu.weight`/`cpu.max` with a throttled child, `pids.max` refusing a
+Test: `OCARINA-ABI-CGROUP-OK` (hierarchy and errors, `cpu.weight`/`cpu.max` with a throttled child, a group with one
+spinner and a group with eight sharing CPU 0 about 1:1 by `cpu.stat`, `pids.max` refusing a
 fork, `cgroup.kill`, `CLONE_INTO_CGROUP`); the leak test makes and removes a cgroup every iteration.
 
 ## Signals

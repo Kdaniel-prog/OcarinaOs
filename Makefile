@@ -105,6 +105,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/mm/kernel_stack.c \
             kernel/mm/user_memory.c \
             kernel/sched/sched.c \
+            kernel/sched/pressure_group.c \
             kernel/sched/process.c \
             kernel/sched/balanced_tree.c \
             kernel/sched/timer.c \
