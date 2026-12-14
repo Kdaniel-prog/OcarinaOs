@@ -4,6 +4,7 @@
 #include "../../kernel/vfs/vfs.h"
 #include "../../kernel/mm/user_memory.h"
 #include "../../kernel/lib/range_tree.h"
+#include "../../kernel/mm/reclaim.h"
 /* Per-process user address space: memory regions + demand paging. See docs/linux-abi.md ("Memory"). */
 
 #define USER_PAGE_SIZE      4096ULL
@@ -66,6 +67,7 @@ typedef struct address_space {
     uint64_t               data_bytes;    /* Linux data_vm */
     uint64_t               locked_bytes;  /* Linux locked_vm */
     uint8_t                lock_future;   /* mlockall(MCL_FUTURE): new mappings are locked */
+    uint64_t               reclaim_cursor;   /* the page-table clock of reclaim resumes here */
 } address_space_t;
 
 /* Pages of a space, counted by a page table walk (/proc/self/status, OOM scores). */
@@ -123,6 +125,8 @@ int     address_space_lock(address_space_t *space, uint64_t start, uint64_t end,
 /* mlockall / munlockall: every current mapping, and with future also the ones made later. */
 int     address_space_lock_all(address_space_t *space, lock_mode_t mode, int current, int future);
 void    address_space_usage(address_space_t *space, address_space_usage_t *usage);
+/* One step of the reclaim clock over this space's page tables (see docs/memory.md, "Reclaim"). */
+void    address_space_reclaim(address_space_t *space, reclaim_scan_t *scan);
 /* msync of [start, end) (page aligned): 0, -ENOMEM when part of it is unmapped, or a write-back error. */
 int     address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int synchronous);
 /* Resolves a page fault; returns 0, SEGV_MAPERR (no region) or SEGV_ACCERR (protection). */

@@ -12,6 +12,7 @@
 #define VMM_PRESENT   (1ULL << 0)
 #define VMM_WRITABLE  (1ULL << 1)
 #define VMM_USER      (1ULL << 2)
+#define VMM_ACCESSED  (1ULL << 5)    /* set by the CPU on any access through the PTE */
 #define VMM_DIRTY     (1ULL << 6)    /* set by the CPU on a write through the PTE */
 #define VMM_WRITE_THROUGH (1ULL << 3)
 #define VMM_CACHE_DISABLE (1ULL << 4)
@@ -93,6 +94,7 @@ typedef struct page_table_walk {
     uint64_t   start, end;    /* page aligned, end <= VMM_USER_HALF_END */
     void     (*visit)(struct page_table_walk *walk, uint64_t *pte, uint64_t address);
     void      *context;
+    int        stopped;       /* a visitor sets it to end the walk early */
 } page_table_walk_t;
 /* Calls walk->visit for every present PTE in the range, skipping absent tables: O(present tables), not O(range). */
 void vmm_walk_range(page_table_walk_t *walk);

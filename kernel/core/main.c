@@ -37,6 +37,8 @@
 #include "../../kernel/vfs/devfs.h"
 #include "../../kernel/vfs/procfs.h"
 #include "../../kernel/linux/process_files.h"
+#include "../../kernel/linux/memory_reclaim.h"
+#include "../../kernel/mm/reclaim.h"
 #include "../../kernel/vfs/sysfs.h"
 #include "../../kernel/vfs/disk_mount.h"
 #include "../../kernel/macos/macho_loader.h"
@@ -315,6 +317,8 @@ void __attribute__((no_stack_protector)) kmain(void) {
     /* ── Boot splash thread ─────────────────────────────────────────── */
     kernel_thread_start(boot_flow_run);
     kernel_services_start();
+    reclaim_initialize();
+    linux_memory_reclaim_initialize();
     usb_initialize();
 
     sched_idle();

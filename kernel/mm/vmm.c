@@ -485,7 +485,7 @@ void vmm_check_kernel_mappings(void) {
 static void walk_table(page_table_walk_t *walk, uint64_t *table, int level, uint64_t base) {
     uint64_t shift = PML4_SHIFT - LEVEL_SHIFT * (uint64_t)level;
     uint64_t first = walk->start > base ? (walk->start - base) >> shift : 0;
-    for (uint64_t index = first; index < VMM_ENTRIES_PER_TABLE; index++) {
+    for (uint64_t index = first; index < VMM_ENTRIES_PER_TABLE && !walk->stopped; index++) {
         uint64_t address = base + (index << shift);
         if (address >= walk->end) return;
         if (!(table[index] & VMM_PRESENT)) continue;

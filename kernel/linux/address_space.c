@@ -4,6 +4,7 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/vfs/page_cache.h"
+#include "../../kernel/mm/reclaim.h"
 #include "cpu/tlb.h"
 #include <stddef.h>
 
@@ -473,6 +474,85 @@ void address_space_usage(address_space_t *space, address_space_usage_t *usage) {
     usage_walk_t context = { .usage = usage, .last_table = 0 };
     vmm_walk_range(&(page_table_walk_t){ .pagemap = space->pagemap, .start = 0, .end = USER_SPACE_END,
                                          .visit = usage_visit, .context = &context });
+}
+
+/* ── Reclaim: a clock over the page tables; the accessed bit gives every page a second chance ── */
+
+typedef struct {
+    address_space_t       *space;
+    tlb_gather_t          *gather;
+    const memory_region_t *region;
+    reclaim_scan_t        *scan;
+} reclaim_walk_t;
+
+/* A file page whose PTE can go: the page cache (or a boot module) still has it, so a fault maps it again. */
+static int file_page_droppable(const memory_region_t *region, uint64_t entry, uint64_t address) {
+    if (region->kind == REGION_FILE_SHARED) return region_writes_back(region);
+    if (region->kind != REGION_FILE_PRIVATE) return 0;
+    if (!(entry & VMM_OWNED_PAGE)) return 1;
+    return (entry & PTE_COPY_ON_WRITE) &&
+           page_cache_holds(region->vnode, region_file_page(region, address), entry & VMM_ADDRESS_MASK);
+}
+
+/* MADV_FREE page still clean: freed; a write since then keeps it as a normal page. */
+static void lazy_free_drop(reclaim_walk_t *context, uint64_t *pte, uint64_t address) {
+    uint64_t entry = __atomic_exchange_n(pte, 0, __ATOMIC_ACQ_REL);
+    if (entry & VMM_DIRTY) {
+        *pte = entry & ~PTE_LAZY_FREE;
+        return;
+    }
+    gather_address(context->gather, address);
+    gather_page(context->gather, entry & VMM_ADDRESS_MASK);
+    context->scan->freed++;
+}
+
+static void file_page_drop(reclaim_walk_t *context, uint64_t *pte, uint64_t address) {
+    uint64_t entry = __atomic_exchange_n(pte, 0, __ATOMIC_ACQ_REL);
+    if ((entry & VMM_DIRTY) && region_writes_back(context->region))
+        page_cache_mark_dirty(context->region->vnode, region_file_page(context->region, address));
+    gather_address(context->gather, address);
+    if (entry & VMM_OWNED_PAGE) gather_page(context->gather, entry & VMM_ADDRESS_MASK);
+    context->scan->unmapped++;
+}
+
+static void reclaim_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
+    reclaim_walk_t *context = walk->context;
+    reclaim_scan_t *scan = context->scan;
+    uint64_t entry = *pte;
+    if (!(entry & VMM_PRESENT)) return;
+    context->space->reclaim_cursor = address + USER_PAGE_SIZE;
+    if (++scan->scanned >= scan->budget || scan->freed + scan->unmapped + 1 >= scan->target) walk->stopped = 1;
+    if (entry & VMM_ACCESSED) {   /* x86 needs no TLB flush to clear the accessed bit (Linux ptep_clear_flush_young) */
+        __atomic_fetch_and(pte, ~VMM_ACCESSED, __ATOMIC_ACQ_REL);
+        return;
+    }
+    const memory_region_t *region = context->region;
+    if (region->kind == REGION_ANONYMOUS) {
+        int exclusive = (entry & VMM_OWNED_PAGE) && pmm_page_references(entry & VMM_ADDRESS_MASK) == 1;
+        if (exclusive && (entry & PTE_LAZY_FREE)) lazy_free_drop(context, pte, address);
+        return;
+    }
+    if (file_page_droppable(region, entry, address)) file_page_drop(context, pte, address);
+}
+
+/* Walks from the cursor to the end of the space and wraps once; locked and device regions are skipped. */
+void address_space_reclaim(address_space_t *space, reclaim_scan_t *scan) {
+    tlb_gather_t gather;
+    gather_begin(&gather, space);
+    uint64_t start = space->reclaim_cursor;
+    for (int pass = 0; pass < 2 && scan->scanned < scan->budget && scan->freed + scan->unmapped < scan->target; pass++) {
+        memory_region_t *region = region_first_ending_above(space, pass ? 0 : start);
+        for (; region && (!pass || region->range.start < start); region = region_next(region)) {
+            if (region->locked || region->kind == REGION_DEVICE) continue;
+            reclaim_walk_t context = { .space = space, .gather = &gather, .region = region, .scan = scan };
+            page_table_walk_t walk = { .pagemap = space->pagemap, .start = maximum(region->range.start, pass ? 0 : start),
+                                       .end = region->range.end, .visit = reclaim_visit, .context = &context };
+            vmm_walk_range(&walk);
+            if (walk.stopped) break;
+        }
+        if (!region) space->reclaim_cursor = 0;
+    }
+    gather_flush(&gather);
 }
 
 /* msync: the dirty bits of shared file pages go to the page cache; synchronous also writes those files back. */

@@ -136,6 +136,9 @@ abi_checks=(
     "OCARINA-FAT-WRITE-OK|FAT32: write and read back"
     "OCARINA-BUSYBOX-OK|busybox sh runs"
 )
+pressure_checks=(
+    "OCARINA-RECLAIM-RESIDENT-OK|reclaim: reading a file twice the RAM through mmap keeps a program's 32 MiB resident (256 MiB guest)"
+)
 leak_checks=(
     "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, TCP and UDP on loopback, mmap, a 1 TiB reservation with mremap and DONTNEED, files, file locks, DRM buffers, threads racing on one DRM file"
 )
@@ -393,6 +396,10 @@ if [ "$memory_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/leak.log" "$LEAK_TIMEOUT_SECONDS" "$work_directory/leak.expected" -- \
         -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M -nic none -vga virtio \
         -drive file="$work_directory/memory.img",if=ide,index=0,format=raw &
+    echo "OCARINA-PRESSURE-TEST-DONE" >"$work_directory/pressure.expected"
+    boot_until "$work_directory/pressure.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/pressure.expected" -- \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 256M -nic none \
+        -drive file="$work_directory/pressure.img",if=ide,index=0,format=raw &
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
 if [ "$disks_ready" -eq 1 ]; then
@@ -587,6 +594,9 @@ if [ "$memory_disk_ready" -eq 1 ]; then
     report_checks "$work_directory/leak.log" "${leak_checks[@]}"
     expect_no_crash "$work_directory/leak.log" "no CPU exception (leak test)"
     grep -qF "OCARINA-LEAK-TEST-OK" "$work_directory/leak.log" || grep -E 'leak-test|LEAK' "$work_directory/leak.log" | tail -8
+    report_checks "$work_directory/pressure.log" "${pressure_checks[@]}"
+    expect_no_crash "$work_directory/pressure.log" "no CPU exception (memory pressure test, 256 MiB)"
+    grep -E '\[pressure\]|\[OOM\]' "$work_directory/pressure.log" | tail -8
 else
     report FAIL "leak test disk image (see tools/test/make_memory_disk.sh)"
     tail -5 "$work_directory/memory_disk.log"

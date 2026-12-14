@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
-#include "../../kernel/mm/vmm.h"
+#include "mm/vmm.h"
 #include "../lib/balanced_tree.h"
 #include "timer.h"
 

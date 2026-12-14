@@ -49,6 +49,8 @@ uint64_t memory_report_meminfo(char *buffer, uint64_t capacity) {
     meminfo_line(&text, "MemAvailable:", free_kilobytes + cached_kilobytes);
     meminfo_line(&text, "Buffers:",      0);
     meminfo_line(&text, "Cached:",       cached_kilobytes);
+    meminfo_line(&text, "Active(file):", (page_cache_pages() - page_cache_inactive_pages()) * KILOBYTES_PER_PAGE);
+    meminfo_line(&text, "Inactive(file):", page_cache_inactive_pages() * KILOBYTES_PER_PAGE);
     meminfo_line(&text, "SwapCached:",   0);
     meminfo_line(&text, "Shmem:",        0);
     meminfo_line(&text, "Slab:",         slab_kilobytes);

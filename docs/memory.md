@@ -123,8 +123,8 @@ map their pages owned too, so `vmm_release_user_pagemap` frees the user half of 
   nodes and a present bitmap per node (like Linux's xarray). A file with only page 0 cached needs no node, and the
   tree shrinks when its upper levels hold only slot 0. Lookup costs O(tree height); truncate and eviction visit only
   the cached pages inside the range (`tree_next` finds the next one by bitmap). Dirty pages sit on a global list for
-  `sync` and on the vnode's own list for `fsync`/`msync`. One global LRU list feeds reclaim; the split
-  active/inactive lists come with the reclaim thread (MEM-3).
+  `sync` and on the vnode's own list for `fsync`/`msync`. Pages sit on an inactive and an active LRU list (see
+  "Reclaim").
   `page_cache_read_page` returns the page with a reference for the mapping; a miss reads the page with `vfs_read`
   outside the lock. `vfs_write` copies the written bytes into cached pages, so private mappings that have not copied
   a page yet see the new data (as on Linux); `vfs_truncate` drops the pages past the new end. A filesystem drops a
@@ -134,12 +134,38 @@ map their pages owned too, so `vmm_release_user_pagemap` frees the user half of 
   cache (`page_cache_mark_dirty`) at `munmap`, exit and `msync`; dirty pages sit on a list and `page_cache_write_back`
   writes them at `msync(MS_SYNC)`, `fsync`, `sync` and when the vnode is freed
   ([filesystems.md](filesystems.md#durability-and-corrupt-disks)).
-- **Reclaim.** A cached page whose reference count is 1 is used by no mapping; dirty pages wait for their write-back. `page_allocate_reclaiming` (every user
-  page allocation) frees up to 32 such pages, oldest first, when free RAM drops under 1/64 of RAM (at least 1 MiB) or
-  an allocation fails. `MemAvailable` = free + cached pages, `Cached` = page-cache pages.
+- `MemAvailable` = free + cached pages, `Cached` = page-cache pages, `Active(file)`/`Inactive(file)` the two lists.
 
 Not done yet (backlog S6): `read`/`write` served from the cache (they still go to the disk and only keep the cache
-current), a metadata buffer cache, readahead, two-list LRU or CLOCK-Pro, and a writeback thread.
+current), a metadata buffer cache, readahead and a writeback thread.
+
+## Reclaim
+
+`kernel/mm/reclaim.c` (MEM-3), like Linux kswapd with direct reclaim:
+- **Watermarks:** *min* = sqrt(16 × RAM in kB) kB (Linux `min_free_kbytes`, 128 kB to 256 MiB), *low* and *high*
+  0.1 % of RAM (at least min/4) apart above it; the boot log prints them (`[MEM] watermarks: …`). One set for all
+  RAM, not per zone.
+- **Reclaim thread:** `page_allocate_reclaiming` (every user and page-cache page) wakes it below *low*; it sleeps on a
+  wait queue otherwise, never polls, and works until *high*. After 16 passes in a row that free nothing it stops
+  answering wake-ups until a direct reclaim frees a page again (Linux `kswapd_failures`). Below *min* the allocating
+  thread reclaims a batch itself, and an allocation that fails retries after up to 4 direct batches.
+- **File pages: split LRU.** A page read in goes to the inactive list; a second use moves it to the active list.
+  Reclaim keeps the inactive list at least as long as the active one and frees from its old end; a page a mapping
+  still uses goes back to the active list, a dirty one waits for write-back. A file read once never displaces pages in
+  use.
+- **Mapped and anonymous pages: a clock over the page tables.** There is no reverse map. The Linux personality's
+  scanner (`kernel/linux/memory_reclaim.c`) walks the address spaces one after another from a cursor
+  (`address_space_reclaim`); the CPU's accessed bit is the second chance: set means used since the last pass (cleared,
+  no TLB flush needed on x86), clear means cold. These two generations are the active/inactive split for anonymous
+  pages, as in MGLRU's page-table walk. Cold `MADV_FREE` pages that are still clean are freed; cold mapped file pages
+  are unmapped (the dirty bit goes to the page cache) so the file LRU can free them; locked and device regions are
+  skipped. Anonymous pages go to swap (MEM-5).
+- **Balance:** a batch of 32 pages is split between file and anonymous pages in the ratio
+  (200 − `vm.swappiness`) : `vm.swappiness` (default 60, `/proc/sys/vm/swappiness`), but while the inactive file list
+  holds 4 batches or more only file pages are taken (Linux `cache_trim_mode`).
+- **cgroup hook:** reclaim is global. The cgroup v2 memory controller (`memory.max`, `memory.high`) is a separate
+  ticket; it plugs in at `page_allocate_reclaiming` (charge the page, reclaim from the group when over `memory.high`)
+  and in the scanner (scan only the group's address spaces).
 
 ## User address spaces: region tree and range operations
 
@@ -271,12 +297,9 @@ first touch, never at `mmap` time.
 
 ### How the system uses RAM
 
-- **Watermarks** per memory zone: *min*, *low*, *high* (Linux `vm.min_free_kbytes` scaling). Below *low* the
-  **reclaim thread** is woken (it sleeps on a wait queue, never polls) and works until *high*. Below *min* the
-  allocating thread reclaims itself; only interrupt handlers and the kernel may dip under *min*.
+- **Watermarks and the reclaim thread:** done, see [Reclaim](#reclaim).
 - **Reclaim order:** clean page-cache pages → dirty file pages after writeback → anonymous pages to zram → anonymous
-  pages to disk swap. Two lists per type (active/inactive, Linux's split LRU; MGLRU later), so a single large file
-  read does not push the game out of RAM. `vm.swappiness` (default 60) balances file against anonymous pages.
+  pages to disk swap, balanced by `vm.swappiness`; see [Reclaim](#reclaim).
 - **Overcommit:** Linux heuristic mode (`vm.overcommit_memory=0`), with commit accounting in `/proc/meminfo`
   (`Committed_AS`, `CommitLimit`) so modes 1 and 2 work too.
 - **OOM killer:** when reclaim fails, kill the process with the highest `oom_score` (RSS + swap + page tables, scaled
