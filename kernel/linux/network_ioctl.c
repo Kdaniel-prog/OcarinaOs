@@ -71,7 +71,7 @@ static int64_t interface_request_set(network_interface_t *interface, uint64_t re
     if (linux_current_process()->uid != 0) return -EPERM;
     switch (request_number) {
     case SIOCSIFFLAGS:
-        return network_interface_set_up(interface, (request->flags & IFF_UP) != 0) < 0 ? -EINVAL : 0;
+        return network_interface_set_up(interface, (request->flags & IFF_UP) != 0);
     case SIOCSIFMTU:
         return network_interface_set_mtu(interface, (uint32_t)request->integer) < 0 ? -EINVAL : 0;
     case SIOCSIFADDR: {

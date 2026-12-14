@@ -22,6 +22,7 @@
 #define DHCP_REQUEST   3
 #define DHCP_ACK       5
 #define DHCP_NAK       6
+#define DHCP_RELEASE   7
 #define OPTION_PAD                 0
 #define OPTION_SUBNET_MASK         1
 #define OPTION_ROUTER              3
@@ -369,8 +370,9 @@ static void dhcp_send(dhcp_client_t *client, uint8_t type) {
     message->seconds = htons((uint16_t)(elapsed > 0xFFFF ? 0xFFFF : elapsed));
     memory_copy(message->client_hardware_address, interface->mac_address, MAC_ADDRESS_LENGTH);
     message->magic_cookie = htonl(DHCP_MAGIC_COOKIE);
-    int unicast = client->state == DHCP_STATE_RENEWING;
-    int has_address = client->state == DHCP_STATE_RENEWING || client->state == DHCP_STATE_REBINDING;
+    int release = type == DHCP_RELEASE;
+    int unicast = client->state == DHCP_STATE_RENEWING || release;
+    int has_address = client->state == DHCP_STATE_RENEWING || client->state == DHCP_STATE_REBINDING || release;
     if (has_address) message->client_address = client->lease.address;
     else message->flags = htons(BOOTP_FLAG_BROADCAST);
     uint8_t client_identifier[1 + MAC_ADDRESS_LENGTH] = { 1 };
@@ -383,15 +385,20 @@ static void dhcp_send(dhcp_client_t *client, uint8_t type) {
     option_writer_t writer = { message->options, 0 };
     put_option(&writer, OPTION_MESSAGE_TYPE, &type, 1);
     put_option(&writer, OPTION_CLIENT_IDENTIFIER, client_identifier, sizeof(client_identifier));
-    if (type == DHCP_REQUEST && client->state == DHCP_STATE_REQUESTING) {
+    if (release) {
+        // RFC 2131 table 5: a DHCPRELEASE carries the server identifier and no other option.
+        put_option(&writer, OPTION_SERVER_IDENTIFIER, &client->lease.server, 4);
+    } else if (type == DHCP_REQUEST && client->state == DHCP_STATE_REQUESTING) {
         put_option(&writer, OPTION_REQUESTED_ADDRESS, &client->offer.address, 4);
         put_option(&writer, OPTION_SERVER_IDENTIFIER, &client->offer.server, 4);
     } else if (type == DHCP_REQUEST && client->state == DHCP_STATE_REBOOTING) {
         put_option(&writer, OPTION_REQUESTED_ADDRESS, &client->lease.address, 4);
     }
-    put_option(&writer, OPTION_PARAMETER_LIST, parameters, sizeof(parameters));
-    put_option(&writer, OPTION_MAXIMUM_SIZE, maximum_size, 2);
-    put_option(&writer, OPTION_HOST_NAME, "ocarina", 7);
+    if (!release) {
+        put_option(&writer, OPTION_PARAMETER_LIST, parameters, sizeof(parameters));
+        put_option(&writer, OPTION_MAXIMUM_SIZE, maximum_size, 2);
+        put_option(&writer, OPTION_HOST_NAME, "ocarina", 7);
+    }
     message->options[writer.offset] = OPTION_END;
     if (client->observer) client->observer(client, message);
     ipv4_send_options_t send_options = { .interface = interface };
@@ -519,17 +526,48 @@ void dhcp_interface_changed(network_interface_t *interface) {
     }
 }
 
+static void dhcp_client_destroy(dhcp_client_t *client) {
+    network_timer_cancel(&client->retransmit_timer);
+    cancel_lease_timers(client);
+    udp_socket_destroy(client->socket);
+    client->interface->dhcp = NULL;
+    kfree(client);
+}
+
+void dhcp_interface_removed(network_interface_t *interface) {
+    if (interface->dhcp) dhcp_client_destroy(interface->dhcp);
+}
+
+/* RFC 2131 4.4.6: hands a bound lease back to its server (unicast DHCPRELEASE) and gives up the address. */
+static void dhcp_release(dhcp_client_t *client) {
+    int bound = client->state == DHCP_STATE_BOUND || client->state == DHCP_STATE_RENEWING || client->state == DHCP_STATE_REBINDING;
+    if (!client->has_lease || !bound) return;
+    client->transaction_id = network_random();
+    client->started = network_milliseconds();
+    dhcp_send(client, DHCP_RELEASE);
+    log_prefix(client); serial_puts("released "); serial_put_ip4(client->lease.address); serial_puts("\n");
+    client->state = DHCP_STATE_STOPPED;
+    network_timer_cancel(&client->retransmit_timer);
+    drop_lease(client);
+}
+
+void dhcp_interface_release(network_interface_t *interface) {
+    if (interface->dhcp) dhcp_release(interface->dhcp);
+}
+
 /* ── Self-test: a private interface and a scripted server (see docs/testing.md) ── */
 
 #define SELF_TEST_INTERFACE_INDEX  1000
 #define SELF_TEST_LEASE_SECONDS    4
 
-typedef enum { SELF_TEST_OFFER, SELF_TEST_ACK, SELF_TEST_RENEW_ACK, SELF_TEST_IGNORE, SELF_TEST_DONE } self_test_step_t;
+typedef enum { SELF_TEST_OFFER, SELF_TEST_ACK, SELF_TEST_RENEW_ACK, SELF_TEST_IGNORE, SELF_TEST_RELEASE, SELF_TEST_DONE } self_test_step_t;
 
 static network_interface_t self_test_interface;
 static network_timer_t self_test_timer;
 static self_test_step_t self_test_step;
 static int self_test_renewed_by_unicast;
+static int self_test_lease_expired;
+static int self_test_released;
 static const uint8_t self_test_server_mac[MAC_ADDRESS_LENGTH] = { 0x02, 0, 0, 0, 0, 0xFE };
 
 static int self_test_send(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
@@ -598,33 +636,47 @@ static void self_test_reply(uint8_t type) {
 }
 
 static void self_test_finish(dhcp_client_t *client) {
-    serial_puts(self_test_renewed_by_unicast ? "[DHCP] self-test: unicast renewal at T1, renewed, lease expired\n"
-                                             : "[DHCP] self-test FAILED: no unicast renewal at T1\n");
-    network_timer_cancel(&client->retransmit_timer);
-    cancel_lease_timers(client);
+    if (!self_test_renewed_by_unicast) serial_puts("[DHCP] self-test FAILED: no unicast renewal at T1\n");
+    else if (!self_test_released) serial_puts("[DHCP] self-test FAILED: no unicast DHCPRELEASE with the server identifier\n");
+    else serial_puts("[DHCP] self-test: unicast renewal at T1, renewed, lease expired, released\n");
     neighbour_flush_interface(&self_test_interface);
-    udp_socket_destroy(client->socket);
-    self_test_interface.dhcp = NULL;
-    kfree(client);
+    dhcp_client_destroy(client);
 }
 
 static void self_test_timer_expired(network_timer_t *timer) {
     (void)timer;
+    dhcp_client_t *client = self_test_interface.dhcp;
     if (self_test_step == SELF_TEST_OFFER) self_test_reply(DHCP_OFFER);
     else if (self_test_step == SELF_TEST_ACK || self_test_step == SELF_TEST_RENEW_ACK) self_test_reply(DHCP_ACK);
-    else if (self_test_step == SELF_TEST_DONE) self_test_finish(self_test_interface.dhcp);
+    else if (self_test_step == SELF_TEST_DONE) self_test_finish(client);
+    if (self_test_step == SELF_TEST_ACK && self_test_lease_expired && client->state == DHCP_STATE_BOUND) {
+        self_test_step = SELF_TEST_RELEASE;
+        dhcp_release(client);
+    }
+}
+
+static const uint8_t *sent_option(const dhcp_message_t *message, uint8_t code) {
+    for (uint32_t offset = 0; offset + 1 < DHCP_OPTIONS_SPACE && message->options[offset] != OPTION_END; offset += 2u + message->options[offset + 1])
+        if (message->options[offset] == code) return &message->options[offset + 2];
+    return NULL;
 }
 
 /* Sees every message the client sends and scripts the server's answer, replying from a timer (never re-entrantly). */
 static void self_test_observe(dhcp_client_t *client, const dhcp_message_t *sent) {
     uint8_t type = sent->options[2];
     if (self_test_step == SELF_TEST_IGNORE && type == DHCP_DISCOVER && !client->has_lease) {
-        // The lease expired and the client started over: the test is complete; clean up outside the send path.
-        self_test_step = SELF_TEST_DONE;
-        network_timer_arm(&self_test_timer, 0);
-        return;
+        // The lease expired and the client started over: lease it again, then release it.
+        self_test_lease_expired = 1;
+        self_test_step = SELF_TEST_OFFER;
     }
-    if (type == DHCP_DISCOVER && self_test_step == SELF_TEST_OFFER) network_timer_arm(&self_test_timer, 0);
+    if (type == DHCP_RELEASE && self_test_step == SELF_TEST_RELEASE) {
+        ip4_t server = IP4(192, 0, 2, 254);
+        const uint8_t *identifier = sent_option(sent, OPTION_SERVER_IDENTIFIER);
+        self_test_released = sent->client_address == IP4(192, 0, 2, 10) && !(ntohs(sent->flags) & BOOTP_FLAG_BROADCAST) &&
+                             identifier && !memory_compare(identifier, &server, 4) && !sent_option(sent, OPTION_PARAMETER_LIST);
+        self_test_step = SELF_TEST_DONE;   // clean up outside the send path
+        network_timer_arm(&self_test_timer, 0);
+    } else if (type == DHCP_DISCOVER && self_test_step == SELF_TEST_OFFER) network_timer_arm(&self_test_timer, 0);
     else if (type == DHCP_REQUEST && self_test_step == SELF_TEST_OFFER) { self_test_step = SELF_TEST_ACK; network_timer_arm(&self_test_timer, 0); }
     else if (type == DHCP_REQUEST && self_test_step == SELF_TEST_ACK && client->state == DHCP_STATE_RENEWING) {
         self_test_renewed_by_unicast = sent->client_address == IP4(192, 0, 2, 10) && !(ntohs(sent->flags) & BOOTP_FLAG_BROADCAST);

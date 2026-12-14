@@ -70,12 +70,21 @@ static void remove_at(int position) {
     routes[position] = routes[--routes_used];
 }
 
-int route_remove(ip4_t destination, uint8_t prefix_length, uint32_t metric, int interface_index) {
+const route_t *route_find(ip4_t destination, uint8_t prefix_length, uint32_t metric) {
+    for (int position = 0; position < routes_used; position++) {
+        const route_t *route = &routes[position];
+        if (route->destination == destination && route->prefix_length == prefix_length && route->metric == metric) return route;
+    }
+    return NULL;
+}
+
+int route_remove(const route_t *pattern) {
     for (int position = 0; position < routes_used; position++) {
         route_t *route = &routes[position];
-        if (route->destination != destination || route->prefix_length != prefix_length) continue;
-        if (metric != UINT32_MAX && route->metric != metric) continue;
-        if (interface_index && route->interface_index != interface_index) continue;
+        if (route->destination != pattern->destination || route->prefix_length != pattern->prefix_length) continue;
+        if (pattern->metric != UINT32_MAX && route->metric != pattern->metric) continue;
+        if (pattern->gateway && route->gateway != pattern->gateway) continue;
+        if (pattern->interface_index && route->interface_index != pattern->interface_index) continue;
         remove_at(position);
         return 0;
     }

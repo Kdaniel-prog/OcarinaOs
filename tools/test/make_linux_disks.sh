@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the step-6 test disks in <directory>: ext4.img (busybox, ABI test, autostart) and fat32.img. See docs/testing.md.
+# Builds the step-6 test disks in <directory>: ext4.img (busybox, ABI test, autostart) and fat32.img, and the step-14 wifi.img (iw). See docs/testing.md.
 set -eu
 cd "$(dirname "$0")/../.."
 directory=$1
@@ -8,7 +8,8 @@ tools_root="$directory/tools"
 disk_root="$directory/ext4-root"
 mkdir -p "$package_cache" "$tools_root" "$disk_root/bin"
 
-for package in busybox-static dosfstools mtools; do
+# iw and libnl are unmodified Ubuntu packages; glibc comes from the ISO. Fetched here, never committed.
+for package in busybox-static dosfstools mtools iw libnl-3-200 libnl-genl-3-200; do
     if ! ls "$package_cache/${package}_"*.deb >/dev/null 2>&1; then
         (cd "$package_cache" && apt-get download "$package" >/dev/null)
     fi
@@ -16,7 +17,7 @@ for package in busybox-static dosfstools mtools; do
 done
 
 cp "$(find "$tools_root" -name busybox -type f | head -1)" "$disk_root/bin/busybox"
-for applet in sh ls cat echo ping; do ln -s busybox "$disk_root/bin/$applet"; done
+for applet in sh ls cat echo ping ip; do ln -s busybox "$disk_root/bin/$applet"; done
 gcc -static -O2 -pthread -o "$disk_root/bin/linux_abi_test" tools/test/linux_abi_test.c
 gcc -static -O2 -pthread -o "$disk_root/bin/linux_network_test" tools/test/linux_network_test.c
 gcc -O2 -fPIE -pie -o "$disk_root/bin/aslr_probe" tools/test/aslr_probe.c   # dynamic: needs the ISO's glibc and ld.so
@@ -28,6 +29,7 @@ export PATH=/mnt/sda/bin
 linux_abi_test
 linux_network_test
 ping -c 1 -q 10.0.2.2 >/dev/null && echo OCARINA-BUSYBOX-PING-OK
+ip route add 192.0.2.0/24 via 10.0.2.2 && ip route del 192.0.2.0/24 && echo OCARINA-BUSYBOX-IP-ROUTE-OK
 cat /mnt/sda/link-to-message
 cat "/mnt/sdb/Long File Name.txt"
 echo OCARINA-FAT-WRITE-OK >/mnt/sdb/written.txt
@@ -41,3 +43,23 @@ printf 'OCARINA-FAT32-READ-OK\n' >"$directory/fat-message.txt"
 "$(find "$tools_root" -name mkfs.fat -type f | head -1)" -F 32 -C "$directory/fat32.img" 65536 >/dev/null
 MTOOLS_SKIP_CHECK=1 "$(find "$tools_root" -name mcopy | head -1)" -i "$directory/fat32.img" \
     "$directory/fat-message.txt" "::/Long File Name.txt"
+
+# Step 14: busybox brings wlan0 up (SIOCSIFFLAGS, so dev_open in the shim) and iw lists the hwsim interfaces over nl80211.
+wifi_root="$directory/wifi-root"
+mkdir -p "$wifi_root/bin" "$wifi_root/lib"
+cp "$disk_root/bin/busybox" "$wifi_root/bin/busybox"
+for applet in sh ip sleep; do ln -s busybox "$wifi_root/bin/$applet"; done
+cp "$(find "$tools_root" -name iw -type f | head -1)" "$wifi_root/bin/iw"
+find "$tools_root" -name 'libnl-*.so.*' -exec cp -a {} "$wifi_root/lib/" \;
+cat >"$wifi_root/ocarina-autostart" <<'EOF'
+#!/mnt/sda/bin/sh
+export PATH=/mnt/sda/bin LD_LIBRARY_PATH=/mnt/sda/lib
+for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do   # the shim probes hwsim after autostart begins
+    ip link show wlan0 >/dev/null 2>&1 && break
+    sleep 1
+done
+ip link set wlan0 up && echo OCARINA-WIFI-LINK-UP-OK
+iw dev
+EOF
+chmod +x "$wifi_root/ocarina-autostart"
+/usr/sbin/mkfs.ext4 -q -F -d "$wifi_root" "$directory/wifi.img" 16M >/dev/null
