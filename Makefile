@@ -182,6 +182,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/net/core/network_procfs.c \
             kernel/net/udp/udp.c \
             kernel/net/tcp/tcp.c \
+            kernel/net/tcp/tcp_cubic.c \
+            kernel/net/tcp/tcp_ranges.c \
             hal/net/e1000.c \
             hal/net/virtio_net.c \
             hal/net/rtl8139.c \

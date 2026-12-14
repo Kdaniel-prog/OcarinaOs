@@ -4,7 +4,7 @@
 #include "task.h"
 
 #define SOCKET_ADDRESS_MAXIMUM 128   /* sizeof(struct sockaddr_storage) */
-#define SOCKET_OPTION_MAXIMUM  256   /* longest option value the families take */
+#define SOCKET_OPTION_MAXIMUM  320   /* longest option value the families take (struct tcp_info) */
 #define TRANSMIT_QUEUE_LENGTH  1000  /* Linux default txqueuelen, reported for every interface */
 
 /* A socket address in kernel memory and its length in bytes. */

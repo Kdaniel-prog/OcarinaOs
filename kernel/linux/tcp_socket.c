@@ -9,9 +9,11 @@
 #define TCP_KEEPIDLE       4
 #define TCP_KEEPINTVL      5
 #define TCP_KEEPCNT        6
+#define TCP_INFO           11
 #define TCP_QUICKACK       12
 #define TCP_DEFAULT_BUFFER 131072
 #define SOMAXCONN          4096
+_Static_assert(sizeof(struct tcp_info) <= SOCKET_OPTION_MAXIMUM, "TCP_INFO must fit a socket option");
 
 typedef struct {
     socket_common_t   common;
@@ -82,7 +84,7 @@ static int tcp_poll(open_file_t *file, poll_table_t *table) {
     if (receive_finished) mask |= POLLIN | POLLRDNORM | POLLRDHUP;
     if (connecting(connection)) return mask;
     if (tcp_readable_bytes(connection)) mask |= POLLIN | POLLRDNORM;
-    if (tcp_send_shut_down(connection) || tcp_send_space(connection) >= (int)(socket->options.send_buffer / 3))
+    if (tcp_send_shut_down(connection) || tcp_send_space(connection) >= (int)(tcp_send_buffer(connection) / 3))
         mask |= POLLOUT | POLLWRNORM;
     return mask;
 }
@@ -245,6 +247,11 @@ static int64_t tcp_socket_set_option(open_file_t *file, const socket_option_t *o
     }
     if (option->level != SOL_TCP) {
         int64_t result = inet_options_set(&socket->options, option);
+        if (result == 0 && option->level == SOL_SOCKET) {
+            // Linux SOCK_RCVBUF_LOCK / SOCK_SNDBUF_LOCK: a sized buffer is no longer auto-tuned.
+            if (option->name == SO_RCVBUF || option->name == SO_RCVBUFFORCE) settings->receive_buffer_locked = 1;
+            if (option->name == SO_SNDBUF || option->name == SO_SNDBUFFORCE) settings->send_buffer_locked = 1;
+        }
         if (result == 0) synchronize_settings(socket);
         return result;
     }
@@ -284,6 +291,8 @@ static int64_t tcp_socket_get_option(open_file_t *file, socket_option_t *option)
         switch (option->name) {
         case SO_ERROR:      return socket_option_put_integer(option, tcp_take_error(connection));
         case SO_ACCEPTCONN: return socket_option_put_integer(option, tcp_state(connection) == TCP_LISTEN);
+        case SO_RCVBUF:     return socket_option_put_integer(option, (int)tcp_receive_buffer(connection));
+        case SO_SNDBUF:     return socket_option_put_integer(option, (int)tcp_send_buffer(connection));
         case SO_LINGER: {
             struct linger linger = { settings->linger_abort, 0 };
             if (option->length < sizeof(linger)) return -EINVAL;
@@ -303,6 +312,13 @@ static int64_t tcp_socket_get_option(open_file_t *file, socket_option_t *option)
     case TCP_KEEPIDLE:  return socket_option_put_integer(option, (int)settings->keepalive_idle_seconds);
     case TCP_KEEPINTVL: return socket_option_put_integer(option, (int)settings->keepalive_interval_seconds);
     case TCP_KEEPCNT:   return socket_option_put_integer(option, (int)settings->keepalive_probes);
+    case TCP_INFO: {
+        struct tcp_info info;
+        tcp_get_info(connection, &info);
+        if (option->length > sizeof(info)) option->length = sizeof(info);
+        memory_copy(option->value, &info, option->length);
+        return 0;
+    }
     default:            return -ENOPROTOOPT;
     }
 }

@@ -48,6 +48,12 @@
 #define HOST_ECHO_PORT         7
 #define DROP_PERCENT_PATH      "/proc/sys/net/ipv4/tcp_ocarina_debug_drop_percent"
 #define CHUNK_SIZE             16384
+#define THROUGHPUT_TRANSFER    (256u * 1024 * 1024)
+#define THROUGHPUT_CHUNK       65536
+#define THROUGHPUT_FLOOR       10.0     /* MiB/s over loopback: about a third of QEMU without KVM, which runs two boots at once */
+#define LOSS_SLOWDOWN_LIMIT    3.0
+#define DEFAULT_TCP_BUFFER     131072
+#define LOOPBACK_WINDOW_SHIFT  7        /* Linux: ilog2(tcp_rmem[2] = 6 MiB) - 15 */
 #define REFUSED_PORT           9
 #define NETLINK_BUFFER         8192
 #define NETLINK_WAIT_MS        15000
@@ -412,9 +418,87 @@ static const char *host_echo_failure(void) {
     int socket_descriptor = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in echo = address_of(HOST_ECHO_ADDRESS, HOST_ECHO_PORT);
     if (connect(socket_descriptor, (struct sockaddr *)&echo, sizeof(echo)) != 0) { close(socket_descriptor); return "connect to the host echo service"; }
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
     int matches = transfer_matches(socket_descriptor, socket_descriptor, HOST_TRANSFER);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    double seconds = (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
+    printf("[tcp] 64 MiB echoed through the host (slirp): %.1f MiB/s each way\n", seconds > 0 ? 64.0 / seconds : 0.0);
     close(socket_descriptor);
     return matches ? NULL : "64 MiB echo through the host differs";
+}
+
+static const char *tcp_info_failure(void) {
+    int client, server;
+    if (connected_pair(&client, &server) != 0) return "loopback connect for TCP_INFO";
+    struct tcp_info info;
+    socklen_t length = sizeof(info);
+    char byte = 'x';
+    const char *failure = NULL;
+    if (send(client, &byte, 1, 0) != 1 || recv(server, &byte, 1, 0) != 1) failure = "one byte before TCP_INFO";
+    else if (getsockopt(client, IPPROTO_TCP, TCP_INFO, &info, &length) != 0 || length != sizeof(info)) failure = "getsockopt TCP_INFO";
+    else if (info.tcpi_state != TCP_ESTABLISHED) failure = "TCP_INFO state is not ESTABLISHED";
+    else if ((info.tcpi_options & (TCPI_OPT_TIMESTAMPS | TCPI_OPT_SACK | TCPI_OPT_WSCALE)) != (TCPI_OPT_TIMESTAMPS | TCPI_OPT_SACK | TCPI_OPT_WSCALE))
+        failure = "timestamps, SACK and window scaling not negotiated";
+    else if (info.tcpi_snd_wscale != LOOPBACK_WINDOW_SHIFT || info.tcpi_rcv_wscale != LOOPBACK_WINDOW_SHIFT) failure = "window scale is not 7";
+    else if (!info.tcpi_snd_mss || info.tcpi_snd_cwnd < 2 || !info.tcpi_rtt || !info.tcpi_rto) failure = "TCP_INFO MSS, cwnd or RTT empty";
+    close(client);
+    close(server);
+    return failure;
+}
+
+typedef struct { int socket_descriptor; size_t length; } stream_t;
+
+static void *send_stream(void *argument) {
+    static uint8_t chunk[THROUGHPUT_CHUNK];
+    stream_t *stream = argument;
+    size_t sent = 0;
+    while (sent < stream->length) {
+        size_t piece = stream->length - sent < sizeof(chunk) ? stream->length - sent : sizeof(chunk);
+        ssize_t written = send(stream->socket_descriptor, chunk, piece, MSG_NOSIGNAL);
+        if (written <= 0) break;
+        sent += (size_t)written;
+    }
+    shutdown(stream->socket_descriptor, SHUT_WR);
+    return NULL;
+}
+
+/* MiB/s of one timed loopback transfer (0 on failure); receive_buffer gets the receiver's SO_RCVBUF at the end. */
+static double timed_transfer(size_t length, int *receive_buffer) {
+    static uint8_t buffer[THROUGHPUT_CHUNK];
+    int client, server;
+    if (connected_pair(&client, &server) != 0) return 0;
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    stream_t stream = { client, length };
+    pthread_t thread;
+    pthread_create(&thread, NULL, send_stream, &stream);
+    size_t received = 0;
+    ssize_t piece;
+    while ((piece = recv(server, buffer, sizeof(buffer), 0)) > 0) received += (size_t)piece;
+    pthread_join(thread, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    socklen_t option_length = sizeof(*receive_buffer);
+    getsockopt(server, SOL_SOCKET, SO_RCVBUF, receive_buffer, &option_length);
+    close(client);
+    close(server);
+    double seconds = (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
+    return received == length && seconds > 0 ? (double)length / 1048576.0 / seconds : 0;
+}
+
+static const char *throughput_failure(void) {
+    int receive_buffer = 0, lossy_buffer = 0;
+    double clean = timed_transfer(THROUGHPUT_TRANSFER, &receive_buffer);
+    write_text(DROP_PERCENT_PATH, "1");
+    double lossy = timed_transfer(THROUGHPUT_TRANSFER, &lossy_buffer);
+    write_text(DROP_PERCENT_PATH, "0");
+    printf("[tcp] 256 MiB over loopback: %.1f MiB/s, %.1f MiB/s with 1%% loss, receive buffer grew to %d\n", clean, lossy, receive_buffer);
+    if (clean == 0) return "256 MiB loopback transfer";
+    if (clean < THROUGHPUT_FLOOR) return "loopback throughput below the floor";
+    if (receive_buffer <= DEFAULT_TCP_BUFFER) return "receive buffer was not auto-tuned";
+    if (lossy == 0) return "256 MiB transfer with 1% loss";
+    if (lossy * LOSS_SLOWDOWN_LIMIT < clean) return "1% loss slows the transfer more than 3 times";
+    return NULL;
 }
 
 static void test_tcp(void) {
@@ -425,6 +509,8 @@ static void test_tcp(void) {
         write_text(DROP_PERCENT_PATH, "0");
         if (failure) failure = "transfer with 5% segment loss";
     }
+    if (!failure) failure = tcp_info_failure();
+    if (!failure) failure = throughput_failure();
     if (!failure) failure = refused_connect_failure();
     if (!failure) failure = host_echo_failure();
     report("TCP", failure == NULL, failure);

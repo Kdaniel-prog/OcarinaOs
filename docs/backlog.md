@@ -727,7 +727,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
 - **Automated tests:** `make_linux_disks.sh` builds a "needs recovery" image. `linux_abi_test` checks that the file created in the journaled transaction exists.
 - **Dependencies:** FS-1.
 
-#### NET-6 TCP throughput: window scaling, SACK, timestamps, congestion control  [Can wait]  Complexity: L
+#### NET-6 TCP throughput: window scaling, SACK, timestamps, congestion control  [Can wait]  Complexity: L ✅ Done 2026-12-14 (worktree-agent-ae06b0ae40cb37e14): RFC 7323 window scaling (shift 7 for 6 MiB) and timestamps with PAWS, RFC 2018 SACK with out-of-order data kept in the receive ring, RFC 6675 recovery with all NextSeg rules, NewReno for non-SACK peers, CUBIC (RFC 9438) by default, RFC 7661 cwnd validation, receive and send buffer auto-tuning as Linux, `TCP_INFO`. Loopback under QEMU without KVM: about 30 MiB/s, and 1% loss costs less than 2× (test floor 10 MiB/s, limit 3×). The 500 Mbit/s guest-to-host goal needs KVM; under TCG the 64 MiB slirp echo prints its rate ([network-stack.md](network-stack.md#tcp))
 - **Why it matters:** with no window scaling, the window caps at 64 KiB, which limits a connection to about 6 Mbit/s at 80 ms round-trip time. That makes downloading Steam games impractical. There is no congestion control at all (no `cwnd`), so the stack is unfair to other traffic and collapses under loss.
 - **Implementation requirements:**
   - RFC 7323 window scaling and timestamps, RFC 2018 SACK with RFC 6675 loss recovery, and RFC 5681 slow start and congestion avoidance with NewReno (RFC 6582) first, then CUBIC (RFC 9438) as the default.

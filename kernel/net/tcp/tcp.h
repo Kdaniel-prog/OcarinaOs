@@ -36,6 +36,7 @@ typedef struct {
     int      linger_abort;     // SO_LINGER with a zero timeout: close sends RST
     int      ipv6;             // AF_INET6 socket
     int      v6only;           // IPV6_V6ONLY
+    int      receive_buffer_locked, send_buffer_locked;   // SO_RCVBUF / SO_SNDBUF set: no auto-tuning
 } tcp_settings_t;
 
 /* A new CLOSED connection holding one reference for its owner (the socket). */
@@ -65,6 +66,10 @@ tcp_state_t tcp_state(const tcp_connection_t *connection);
 uint32_t tcp_readable_bytes(const tcp_connection_t *connection);
 int  tcp_receive_finished(const tcp_connection_t *connection);   // FIN received or read shut down: reads return 0
 int  tcp_send_space(const tcp_connection_t *connection);         // bytes the send queue can take now
+uint32_t tcp_send_buffer(const tcp_connection_t *connection);     // send queue limit, auto-tuned unless locked
+uint32_t tcp_receive_buffer(const tcp_connection_t *connection);  // receive queue limit, auto-tuned unless locked
+struct tcp_info;
+void tcp_get_info(const tcp_connection_t *connection, struct tcp_info *info);
 int  tcp_send_shut_down(const tcp_connection_t *connection);
 int  tcp_accept_pending(const tcp_connection_t *connection);
 int  tcp_error(const tcp_connection_t *connection);              // pending positive errno, 0 = none

@@ -12,7 +12,9 @@ kernel/linux/network_ioctl.c     SIOCGIF* / SIOCSIF* interface ioctls
 kernel/linux/netlink_socket.c    AF_NETLINK: rtnetlink requests, dumps and notifications, uevent and generic sockets
 kernel/linux/rtnetlink_ipv6.c    rtnetlink IPv6 address and route messages and requests
 kernel/linux/generic_netlink.c   NETLINK_GENERIC family registry and the nlctrl controller
-kernel/net/tcp/tcp.c             TCP (RFC 9293) state machine, timers, congestion control
+kernel/net/tcp/tcp.c             TCP (RFC 9293) state machine, timers, options, SACK recovery
+kernel/net/tcp/tcp_cubic.c       CUBIC congestion avoidance (RFC 9438)
+kernel/net/tcp/tcp_ranges.c      sequence range sets: out-of-order data and the SACK scoreboard
 kernel/net/udp/udp.c             UDP port table, datagram queues
 kernel/net/core/ip.c             the IP layer as transports see it: either version, IPv4 addresses mapped
 kernel/net/core/raw.c            raw IPv4 and IPv6 sockets (ping, ping6)
@@ -76,15 +78,34 @@ ones with `IP_RECVERR` (glibc's resolver sets it). There is no error queue: `MSG
 
 ## TCP
 `tcp.c` is a full RFC 9293 implementation:
-- RTO per RFC 6298 (Karn's rule, 200 ms minimum as Linux, 120 s maximum), slow start, congestion avoidance and fast
-  retransmit/recovery (RFC 5681, NewReno partial acks per RFC 6582), initial window 10 segments (RFC 6928).
+- RTO per RFC 6298 (Karn's rule, 200 ms minimum as Linux, 120 s maximum), slow start (RFC 5681), initial window
+  10 segments (RFC 6928). On a timeout cwnd drops to one segment and SND.NXT walks back over unSACKed data.
+- Options negotiated on the SYN as Linux sends them: MSS, SACK permitted, timestamps and window scale. Window scaling
+  (RFC 7323 2) uses the shift that offers `tcp_rmem[2]` (6 MiB, shift 7) unless `SO_RCVBUF` fixed the buffer; the right
+  window edge never moves left. Timestamps (RFC 7323 3-5) use a millisecond clock with a random per-connection offset:
+  RTT samples come from TSecr, PAWS drops old segments (with the 24-day idle rule), and a segment without timestamps on
+  a timestamped connection is dropped (RFC 7323 3.2).
+- SACK (RFC 2018): out-of-order data is written straight into the receive ring at its offset, and a binary-searched set
+  of up to 64 sequence ranges (`tcp_ranges.c`, allocated only while there is a hole) records what arrived. ACKs carry
+  the block of the latest segment first, then the others from the highest down (3 blocks with timestamps, else 4).
+- Loss recovery is RFC 6675 with the same range set as the scoreboard: IsLost, SetPipe and all four NextSeg rules
+  (including the rescue retransmission). Fast recovery waits until everything sent before a timeout is acknowledged
+  (RFC 6675 5.1), and a timeout drops the scoreboard (RFC 2018 8). Peers without SACK get NewReno (RFC 6582).
+- Congestion avoidance is CUBIC (RFC 9438, `tcp_cubic.c`): C = 0.4, beta = 0.7, fast convergence, the Reno-friendly
+  W_est region, and K = 0 after a timeout. It uses integer bytes and milliseconds (the kernel has no FPU) and an integer
+  cube root. cwnd only grows while at least half of it is in use (RFC 7661).
+- Buffer auto-tuning as Linux: the receive buffer grows once per receiver RTT to about twice what the reader took,
+  up to 6 MiB (`tcp_rcv_space_adjust`; the receiver RTT is the time to receive one window). The send buffer follows
+  2 cwnd up to 4 MiB (`tcp_sndbuf_expand`). `SO_RCVBUF`/`SO_SNDBUF` lock a buffer, and getsockopt reports the tuned size.
+- `TCP_INFO` returns the Linux 6.18 `struct tcp_info`: state, CA state, options, window scales, RTO, RTT and variance,
+  MSS values, cwnd, ssthresh, windows, SACKed segments, retransmission and byte or segment counters.
 - RFC 5961 challenge ACKs for in-window RST and SYN, RFC 6528 initial sequence numbers (SipHash of the 4-tuple plus a
-  4 µs clock), MSS option only (window scaling, SACK and timestamps are ticket NET-6).
-- Persist timer, keepalive (`SO_KEEPALIVE`, `TCP_KEEPIDLE/INTVL/CNT`), delayed ACKs, Nagle with `TCP_NODELAY` and
-  `TCP_CORK`, TIME_WAIT of 60 s, orphaned FIN_WAIT_2 timeout of 60 s, `SO_LINGER {1, 0}` abort.
+  4 µs clock).
+- Persist timer, keepalive (`SO_KEEPALIVE`, `TCP_KEEPIDLE/INTVL/CNT`), an ACK for every data segment, Nagle with
+  `TCP_NODELAY` and `TCP_CORK`, TIME_WAIT of 60 s, orphaned FIN_WAIT_2 timeout of 60 s, `SO_LINGER {1, 0}` abort.
 - Closing with unread data sends RST (RFC 9293 3.10.4), as Linux does.
-- Send and receive buffers are byte rings that grow on demand and are freed when empty; out-of-order segments wait in
-  a sorted list. Connections come from a slab cache and live in a 256-bucket 4-tuple hash keyed with the boot secret.
+- Send and receive buffers are byte rings that grow on demand and are freed when empty. Connections come from a slab
+  cache and live in a 256-bucket 4-tuple hash keyed with the boot secret.
 - `/proc/sys/net/ipv4/tcp_ocarina_debug_drop_percent` (0-100) drops that share of received segments, for loss tests.
 
 ## DHCP and name resolution
