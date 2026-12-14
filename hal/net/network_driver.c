@@ -10,20 +10,13 @@
 #define FOUR_GIGABYTES  0x100000000ull
 
 void network_drivers_probe_all(void) {
-    virtio_net_probe();
-    e1000_probe();
-    e1000e_probe();
-    igc_probe();
-    rtl8139_probe();
-    r8169_probe();
+    virtio_net_driver_register();
+    e1000_driver_register();
+    e1000e_driver_register();
+    igc_driver_register();
+    rtl8139_driver_register();
+    r8169_driver_register();
     wifi_detect_adapters();
-}
-
-void network_probe_devices(uint16_t vendor_id, const uint16_t *device_ids, int device_id_count, network_attach_function_t attach) {
-    for (int id_index = 0; id_index < device_id_count; id_index++)
-        for (const pci_device_t *device = pci_find_next_by_ids(vendor_id, device_ids[id_index], NULL); device;
-             device = pci_find_next_by_ids(vendor_id, device_ids[id_index], device))
-            attach(device);
 }
 
 volatile uint8_t *network_map_registers(const pci_device_t *device) {

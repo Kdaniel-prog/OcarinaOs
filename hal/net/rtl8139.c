@@ -177,7 +177,12 @@ static void rtl8139_attach(const pci_device_t *pci_device) {
     interface->interrupt_driven = interrupt_driven;
 }
 
-void rtl8139_probe(void) {
-    static const uint16_t device_ids[] = { RTL8139_DEVICE_ID };
-    network_probe_devices(PCI_VENDOR_REALTEK, device_ids, sizeof(device_ids) / sizeof(device_ids[0]), rtl8139_attach);
+static int rtl8139_probe(device_t *device) {
+    rtl8139_attach(pci_device_of(device));
+    return 0;
 }
+
+static const pci_device_id_t rtl8139_identifiers[] = { PCI_DEVICE_ENTRY(PCI_VENDOR_REALTEK, RTL8139_DEVICE_ID), PCI_TABLE_END };
+static device_driver_t rtl8139_driver = { .name = "8139too", .bus = &pci_bus_type, .identifiers = rtl8139_identifiers, .probe = rtl8139_probe };
+
+void rtl8139_driver_register(void) { driver_register(&rtl8139_driver); }

@@ -27,6 +27,8 @@ cat >"$disk_root/ocarina-autostart" <<'EOF'
 export PATH=/mnt/sda/bin
 linux_abi_test
 linux_network_test
+echo devices >/sys/power/pm_test && echo mem >/sys/power/state && busybox dd if=/dev/sda of=/dev/null bs=512 count=1 2>/dev/null \
+    && ping -c 1 -q 10.0.2.2 >/dev/null && echo OCARINA-DEVICE-POWER-CYCLE-OK
 ping -c 1 -q 10.0.2.2 >/dev/null && echo OCARINA-BUSYBOX-PING-OK
 cat /mnt/sda/link-to-message
 cat "/mnt/sdb/Long File Name.txt"

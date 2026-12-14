@@ -7,6 +7,7 @@
 /* Linux values (linux/netlink.h, linux/rtnetlink.h, linux/if_link.h, linux/if_addr.h, linux/genetlink.h). */
 #define NETLINK_ROUTE           0
 #define NETLINK_KOBJECT_UEVENT  15
+#define NETLINK_KOBJECT_UEVENT_GROUP 1   /* Linux sends kernel uevents to group 1 only */
 #define NETLINK_GENERIC         16
 #define SOL_NETLINK             270
 #define NETLINK_ADD_MEMBERSHIP  1
@@ -187,6 +188,11 @@ static void broadcast(int protocol, const uint8_t *data, uint32_t length, const 
     uint64_t bit = 1ull << (origin->group - 1);
     for (netlink_socket_t *socket = listeners; socket; socket = socket->next_listener)
         if (socket->common.protocol == protocol && (socket->groups & bit)) deliver(socket, data, length, origin);
+}
+
+void netlink_kobject_uevent_broadcast(const void *message, uint32_t length) {
+    netlink_origin_t origin = { 0, NETLINK_KOBJECT_UEVENT_GROUP };
+    broadcast(NETLINK_KOBJECT_UEVENT, message, length, &origin);
 }
 
 /* ── Message building ────────────────────────────────────────────────── */

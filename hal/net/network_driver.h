@@ -18,10 +18,8 @@ static inline void mmio_write32(volatile uint8_t *base, uint32_t offset, uint32_
 static inline void mmio_write16(volatile uint8_t *base, uint32_t offset, uint16_t value) { *(volatile uint16_t *)(base + offset) = value; }
 static inline void mmio_write8(volatile uint8_t *base, uint32_t offset, uint8_t value)   { *(volatile uint8_t *)(base + offset) = value; }
 
-typedef void (*network_attach_function_t)(const pci_device_t *device);
-
+/* Registers every Ethernet driver with the driver model, which binds them to their devices. */
 void network_drivers_probe_all(void);
-void network_probe_devices(uint16_t vendor_id, const uint16_t *device_ids, int device_id_count, network_attach_function_t attach);
 
 volatile uint8_t *network_map_registers(const pci_device_t *device);
 int  network_dma_allocate(uint64_t size, network_dma_limit_t limit, dma_buffer_t *buffer);
@@ -30,10 +28,10 @@ int  network_wait_for_bits(volatile uint8_t *registers, uint32_t offset, uint32_
 uint16_t network_copy_frame(uint8_t *destination, const uint8_t *frame, uint16_t length);
 void network_driver_report_failure(const char *driver_name, const char *reason);
 
-void virtio_net_probe(void);
-void e1000_probe(void);
-void e1000e_probe(void);
-void igc_probe(void);
-void rtl8139_probe(void);
-void r8169_probe(void);
+void virtio_net_driver_register(void);
+void e1000_driver_register(void);
+void e1000e_driver_register(void);
+void igc_driver_register(void);
+void rtl8139_driver_register(void);
+void r8169_driver_register(void);
 void wifi_detect_adapters(void);

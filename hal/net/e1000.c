@@ -230,16 +230,18 @@ int e1000_start(e1000_device_t *device, const char *driver_name) {
 }
 
 /* 8254x parts with the classic register set; QEMU emulates 0x100E (default), 0x100F (e1000-82545em) and 0x100C (e1000-82544gc). */
-static const uint16_t e1000_device_ids[] = {
-    0x100C,   /* 82544GC copper */
-    0x100E,   /* 82540EM desktop */
-    0x100F,   /* 82545EM copper */
-    0x1010,   /* 82546EB copper, dual port */
-    0x1015,   /* 82540EM LOM */
-    0x1016,   /* 82540EP LOM */
-    0x1017,   /* 82540EP */
-    0x101E,   /* 82540EP mobile */
-    0x1026,   /* 82545GM copper */
+#define E1000_DEVICE(device_id) PCI_DEVICE_ENTRY(PCI_VENDOR_INTEL, device_id)
+static const pci_device_id_t e1000_identifiers[] = {
+    E1000_DEVICE(0x100C),   /* 82544GC copper */
+    E1000_DEVICE(0x100E),   /* 82540EM desktop */
+    E1000_DEVICE(0x100F),   /* 82545EM copper */
+    E1000_DEVICE(0x1010),   /* 82546EB copper, dual port */
+    E1000_DEVICE(0x1015),   /* 82540EM LOM */
+    E1000_DEVICE(0x1016),   /* 82540EP LOM */
+    E1000_DEVICE(0x1017),   /* 82540EP */
+    E1000_DEVICE(0x101E),   /* 82540EP mobile */
+    E1000_DEVICE(0x1026),   /* 82545GM copper */
+    PCI_TABLE_END,
 };
 
 static void e1000_attach(const pci_device_t *pci_device) {
@@ -263,6 +265,11 @@ static void e1000_attach(const pci_device_t *pci_device) {
     if (!e1000_start(device, "e1000")) kfree(device);
 }
 
-void e1000_probe(void) {
-    network_probe_devices(PCI_VENDOR_INTEL, e1000_device_ids, sizeof(e1000_device_ids) / sizeof(e1000_device_ids[0]), e1000_attach);
+static int e1000_probe(device_t *device) {
+    e1000_attach(pci_device_of(device));
+    return 0;
 }
+
+static device_driver_t e1000_driver = { .name = "e1000", .bus = &pci_bus_type, .identifiers = e1000_identifiers, .probe = e1000_probe };
+
+void e1000_driver_register(void) { driver_register(&e1000_driver); }

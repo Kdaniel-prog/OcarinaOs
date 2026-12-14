@@ -3,7 +3,7 @@
 #include "drm_private.h"
 #include "display/virtio_gpu.h"
 #include "vfs/ramfs.h"
-#include "vfs/sysfs.h"
+#include "device/device.h"
 #include "mm/heap.h"
 #include "mm/user_memory.h"
 #include "linux/fd.h"
@@ -364,19 +364,26 @@ static void device_node_create(vnode_t *dri_directory, const char *name, uintptr
     if (node) node->represented_device = vfs_device_encode(DRM_MAJOR, minor);
 }
 
+static const device_class_t drm_class = { .name = "drm", .node_directory = "dri" };
+static device_t card_device, render_device;
+
 /* Linux layout: PCI function -> virtio0 -> drm/{card0,renderD128}; libdrm's drmGetDevices2 walks it. */
-static int sysfs_entries_create(void) {
-    sysfs_device_t pci_function, virtio_device;
-    return sysfs_pci_device_add(virtio_gpu_pci_device(), "virtio-pci", &pci_function) &&
-           sysfs_child_device_add(&pci_function, "virtio0", "virtio", DRM_DRIVER_NAME, &virtio_device) &&
-           sysfs_character_device_add(&virtio_device, "drm", "card0", "dri/card0", DRM_MAJOR, DRM_PRIMARY_MINOR) &&
-           sysfs_character_device_add(&virtio_device, "drm", "renderD128", "dri/renderD128", DRM_MAJOR, DRM_RENDER_MINOR);
+static int class_device_add(device_t *device, const char *name, uint32_t minor) {
+    text_t text = TEXT_INITIALIZER(device->name);
+    text_append(&text, name);
+    device->parent = virtio_gpu_device();
+    device->class = &drm_class;
+    device->type_name = "drm_minor";
+    device->device_number = vfs_device_encode(DRM_MAJOR, minor);
+    return device_add(device);
 }
 
 void drm_create_device_nodes(vnode_t *dri_directory) {
     drm_mode_initialize();
     device_node_create(dri_directory, "card0", DRM_NODE_PRIMARY, DRM_PRIMARY_MINOR);
     device_node_create(dri_directory, "renderD128", DRM_NODE_RENDER, DRM_RENDER_MINOR);
-    if (!sysfs_entries_create()) serial_puts("[DRM] could not create the /sys entries\n");
+    if (!class_device_add(&card_device, "card0", DRM_PRIMARY_MINOR) ||
+        !class_device_add(&render_device, "renderD128", DRM_RENDER_MINOR))
+        serial_puts("[DRM] could not create the /sys entries\n");
     serial_puts("[DRM] /dev/dri/card0 and /dev/dri/renderD128 registered (virtio_gpu).\n");
 }

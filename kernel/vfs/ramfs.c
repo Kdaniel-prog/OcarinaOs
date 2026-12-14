@@ -462,6 +462,19 @@ int ramfs_create_symlink(vnode_t *parent_dir, const char *name, const char *targ
     return result;
 }
 
+int ramfs_remove(vnode_t *parent_dir, const char *name) {
+    ramfs_entry_t *entry = entry_find(parent_dir->private, name);
+    if (!entry) return VFS_ERROR_NOT_FOUND;
+    vnode_t *child = entry->vnode;
+    if (child->ops == &directory_ops)
+        while (((ramfs_node_t *)child->private)->content.directory.first)
+            ramfs_remove(child, ((ramfs_node_t *)child->private)->content.directory.first->name);
+    dentry_generation_advance();
+    dentry_invalidate_child(parent_dir, name);
+    entry_remove(parent_dir, entry, 1);
+    return 0;
+}
+
 vnode_t *ramfs_child(vnode_t *parent_dir, const char *name) {
     ramfs_entry_t *entry = entry_find(parent_dir->private, name);
     return entry ? entry->vnode : NULL;

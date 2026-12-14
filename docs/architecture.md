@@ -90,6 +90,14 @@ personality (Linux, NT, Mach) and every filesystem goes through these objects, s
 per-open driver state (DRM, ALSA, evdev) and file locks behave the same everywhere. Details:
 [filesystems.md](filesystems.md#vfs).
 
+### Devices: driver model, /sys and uevents (decision, 2026-12-14)
+Drivers bind to devices through one Linux-style driver model (bus, device, driver, class; probe/remove, hot-plug,
+suspend/resume): [drivers/driver-model.md](drivers/driver-model.md). The kernel exports it the way Linux does: the same
+`/sys` layout, the same device numbers and the same `NETLINK_KOBJECT_UEVENT` messages. **Decision: device discovery in
+userspace runs an unmodified `systemd-udevd`** (with its stock rules, `hwdb` and builtins) instead of a home-grown
+device manager, so libudev, libinput, Mesa, PipeWire, SDL and Steam find devices with no patches. The kernel keeps no
+device-naming policy: it only makes the kernel side byte-compatible.
+
 ### Ocarina Game Layer (our "Proton")
 Wine runs Windows programs natively. It is not an emulator and not a virtual machine: it translates Win32 calls into
 POSIX/Linux calls. Valve's Proton = Wine + DXVK (D3D9/10/11 → Vulkan) + VKD3D-Proton (D3D12 → Vulkan).

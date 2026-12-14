@@ -117,12 +117,14 @@ abi_checks=(
     "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex, clock_adjtime"
     "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps (getifaddrs, if_nameindex) and RTM_NEWADDR notifications"
     "OCARINA-BUSYBOX-PING-OK|network: busybox ping 10.0.2.2"
+    "OCARINA-DEVICE-POWER-CYCLE-OK|driver model: device suspend/resume cycle, then a sector read and a ping"
     "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
     "OCARINA-ABI-HARDENING-OK|Linux ABI: hostile registers, TLS, clone flags, mmap at 0, bad ELF entry"
     "OCARINA-ABI-RANDOM-OK|Linux ABI: /dev/urandom chi-square, getrandom, AT_RANDOM differs after exec"
     "OCARINA-ABI-ASLR-OK|Linux ABI: five bases differ per exec, ADDR_NO_RANDOMIZE fixes them"
     "OCARINA-ABI-EXIT-OK|Linux ABI: bad clear_child_tid at exit, robust mutex owner death"
     "OCARINA-ABI-IOVEC-OK|Linux ABI: iovec, msghdr and cmsg read once, IOV_MAX and cmsg_len limits"
+    "OCARINA-ABI-SYSFS-OK|Linux ABI: device numbers, /sys tree, NETLINK_KOBJECT_UEVENT"
     "[RANDOM] generator seeded with 256 bits of entropy|random generator seeded from RDSEED"
     "[CPU] SMEP SMAP UMIP on|CPU: SMEP, SMAP and UMIP enabled"
     "OCARINA-EXT4-SYMLINK-OK|ext4: read through a symlink"
@@ -168,6 +170,7 @@ interrupt_checks=(
     "[alsa-test] all checks passed|ALSA raw-ioctl test (HDA)"
     "[USB-storage] sdb removed|USB hot-unplug: block device unregistered"
     "[evdev] /dev/input/event2 removed|USB hot-unplug: evdev node removed"
+    "[uevent-test] received remove@/devices/pci0000:00/|USB hot-unplug: remove uevent over NETLINK_KOBJECT_UEVENT"
 )
 virtio_sound_checks=(
     "(1af4:1059) interrupt: MSI-X|virtio-snd: MSI-X"
@@ -394,7 +397,7 @@ if [ "$disks_ready" -eq 1 ]; then
 fi
 if [ "$disks_ready" -eq 1 ]; then
     boot_until "$work_directory/abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M -vga virtio \
         -netdev user,id=network0,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
@@ -516,7 +519,7 @@ ubsan_boots_started=0
 if wait "$ubsan_build_process"; then
     if [ "$disks_ready" -eq 1 ]; then
         boot_until "$work_directory/ubsan_abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-            -machine pc -cdrom ubsan/ocarina-ubsan.iso -m 512M \
+            -machine pc -cdrom ubsan/ocarina-ubsan.iso -m 512M -vga virtio \
             -netdev user,id=network0,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
             -drive file="$work_directory/ubsan-ext4.img",if=ide,index=0,format=raw \
             -drive file="$work_directory/ubsan-fat32.img",if=ide,index=1,format=raw &

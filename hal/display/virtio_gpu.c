@@ -4,14 +4,15 @@
 #include "platform/serial.h"
 #include "cpu/port_io.h"
 #include "bus/pci.h"
+#include "bus/virtio.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "lib/sleep_lock.h"
 #include <stdint.h>
 #include <stddef.h>
 
-#define VIRTIO_PCI_VENDOR_ID      0x1AF4
-#define VIRTIO_GPU_PCI_DEVICE_ID  0x1050
+#define ENODEV 19
+
 #define MEMORY_PAGE_SIZE          4096ULL
 
 /* VirtIO PCI vendor capability (virtio spec 4.1.4) */
@@ -195,7 +196,7 @@ static volatile uint8_t *notify_region;
 static volatile uint8_t *device_configuration;
 static uint32_t notify_offset_multiplier;
 static uint16_t legacy_io_base;
-static const pci_device_t *gpu_device;
+static device_t *gpu_virtio_device;
 static uint64_t host_visible_physical;
 static uint64_t host_visible_size;
 
@@ -595,13 +596,9 @@ static int transport_start(const pci_device_t *device) {
     return 1;
 }
 
-int virtio_gpu_init(void) {
-    if (!fb_get_base()) { serial_puts("[VGPU] No firmware framebuffer to attach.\n"); return 0; }
-    const pci_device_t *device = pci_find_next_by_ids(VIRTIO_PCI_VENDOR_ID, VIRTIO_GPU_PCI_DEVICE_ID, NULL);
-    if (!device) { serial_puts("[VGPU] Not found.\n"); return 0; }
+static int virtio_gpu_start(const pci_device_t *device) {
     pci_enable(device, PCI_COMMAND_IO_SPACE | PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     if (!transport_start(device)) return 0;
-    gpu_device = device;
 
     void *pages = pmm_alloc_contiguous(2);
     if (!pages) { serial_puts("[VGPU] Out of memory.\n"); return 0; }
@@ -628,11 +625,30 @@ int virtio_gpu_init(void) {
     return 1;
 }
 
+/* One display device: a second virtio-gpu stays unbound until DRM supports several GPUs (GFX-5). */
+static int virtio_gpu_probe(device_t *device) {
+    if (gpu_virtio_device) return -ENODEV;
+    if (!virtio_gpu_start(virtio_pci_device_of(device))) return -ENODEV;
+    gpu_virtio_device = device;
+    return 0;
+}
+
+static const virtio_device_id_t virtio_gpu_identifiers[] = { VIRTIO_ID_GPU, 0 };
+static device_driver_t virtio_gpu_driver = {
+    .name = "virtio_gpu", .bus = &virtio_bus_type, .identifiers = virtio_gpu_identifiers, .probe = virtio_gpu_probe,
+};
+
+void virtio_gpu_init(void) {
+    if (!fb_get_base()) { serial_puts("[VGPU] No firmware framebuffer to attach.\n"); return; }
+    driver_register(&virtio_gpu_driver);
+    if (!gpu_virtio_device) serial_puts("[VGPU] Not found.\n");
+}
+
 int virtio_gpu_active(void) { return device_active && !device_failed; }
 int virtio_gpu_has_virgl(void) { return feature_negotiated(VIRTIO_GPU_F_VIRGL); }
 int virtio_gpu_has_context_init(void) { return feature_negotiated(VIRTIO_GPU_F_CONTEXT_INIT); }
 int virtio_gpu_has_resource_blob(void) { return feature_negotiated(VIRTIO_GPU_F_RESOURCE_BLOB); }
-const pci_device_t *virtio_gpu_pci_device(void) { return gpu_device; }
+device_t *virtio_gpu_device(void) { return gpu_virtio_device; }
 
 int virtio_gpu_host_visible_region(uint64_t *physical_address, uint64_t *size) {
     *physical_address = host_visible_physical;

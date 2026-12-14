@@ -33,6 +33,33 @@ int sound_card_count(void) { return registered_cards; }
 
 sound_card_t *sound_card_at(int index) { return (index >= 0 && index < registered_cards) ? cards[index] : NULL; }
 
+#define SOUND_MAJOR 116
+
+static const device_class_t sound_class = { .name = "sound", .node_directory = "snd" };
+static device_t timer_device;
+
+int sound_node_create(const sound_node_t *node) {
+    vnode_t *vnode = ramfs_create_node(node->directory, node->name, VFS_TYPE_CHR, node->operations, node->private_data);
+    if (!vnode) return -1;
+    vnode->represented_device = vfs_device_encode(SOUND_MAJOR, node->minor);
+    text_t name = TEXT_INITIALIZER(node->device->name);
+    text_append(&name, node->name);
+    node->device->parent = node->parent;
+    node->device->class = &sound_class;
+    node->device->device_number = vnode->represented_device;
+    device_add(node->device);
+    return 0;
+}
+
+static int card_device_add(sound_card_t *card) {
+    text_t name = TEXT_INITIALIZER(card->device.name);
+    text_append(&name, "card");
+    text_append_decimal(&name, (uint64_t)card->index);
+    card->device.parent = card->parent;
+    card->device.class = &sound_class;
+    return device_add(&card->device) ? 0 : -1;
+}
+
 int sound_card_register(sound_card_t *card) {
     if (registered_cards == SOUND_CARD_MAXIMUM) return -1;
     if (!sound_directory) {
@@ -40,10 +67,11 @@ int sound_card_register(sound_card_t *card) {
         if (vfs_lookup("/dev", &device_directory) != 0) return -1;
         sound_directory = ramfs_mkdir(device_directory, "snd");
         vnode_release(device_directory);
-        if (!sound_directory || sound_timer_create(sound_directory) != 0) return -1;
+        if (!sound_directory || sound_timer_create(sound_directory, &timer_device) != 0) return -1;
     }
     card->index = registered_cards;
     card->lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
+    if (card_device_add(card) != 0) return -1;
     if (sound_control_create(card, sound_directory) != 0) return -1;
     for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++)
         if (card->has_direction[direction] && sound_pcm_create(card, direction, sound_directory) != 0) return -1;

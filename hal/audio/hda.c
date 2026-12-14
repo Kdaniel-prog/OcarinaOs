@@ -227,6 +227,7 @@ struct hda_controller {
     uint16_t             corb_write_pointer, rirb_read_pointer;
     uint8_t              input_streams, output_streams;
     pci_interrupt_mode_t interrupt_mode;
+    device_t            *device;          /* the PCI function in the driver model, parent of its sound cards */
     wait_queue_t         verb_wait_queue;
     sleep_lock_t         lock;            /* verbs and INTCTL updates: the codec cards of one controller share it */
     int                  codec_count;
@@ -754,6 +755,7 @@ static void hda_card_register(hda_codec_t *codec) {
     card->driver_data = codec;
     card->rates = SOUND_RATE_44100 | SOUND_RATE_48000;
     card->can_pause = 1;
+    card->parent = codec->controller->device;
     for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++) {
         const hda_path_t *path = codec->streams[direction].path;
         if (!path) continue;
@@ -818,6 +820,7 @@ static hda_controller_t *hda_controller_start(const pci_device_t *device, const 
     hda_zero(controller, sizeof(*controller));
     controller->verb_wait_queue = (wait_queue_t)WAIT_QUEUE_INITIALIZER;
     controller->lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
+    controller->device = device->driver_model_device;
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     controller->registers = (volatile uint8_t *)vmm_map_mmio(bar->address, bar->size);
     if (hda_reset_controller(controller) && hda_setup_rings(controller)) return controller;
@@ -853,10 +856,16 @@ static void hda_register_cards(int digital_only) {
 }
 
 /* Every controller and codec first, then analog cards before HDMI-only ones, so card 0 is the jack even beside a GPU. */
+static int hda_probe(device_t *device) {
+    hda_controller_probe(pci_device_of(device));
+    return 0;
+}
+
+static const pci_device_id_t hda_identifiers[] = { PCI_CLASS_ENTRY(HDA_PCI_CLASS_MULTIMEDIA, HDA_PCI_SUBCLASS_AUDIO), PCI_TABLE_END };
+static device_driver_t hda_driver = { .name = "snd_hda_intel", .bus = &pci_bus_type, .identifiers = hda_identifiers, .probe = hda_probe };
+
 void hda_initialize(void) {
-    for (const pci_device_t *device = pci_find_next_by_class(HDA_PCI_CLASS_MULTIMEDIA, HDA_PCI_SUBCLASS_AUDIO, NULL); device;
-         device = pci_find_next_by_class(HDA_PCI_CLASS_MULTIMEDIA, HDA_PCI_SUBCLASS_AUDIO, device))
-        hda_controller_probe(device);
+    driver_register(&hda_driver);
     hda_register_cards(0);
     hda_register_cards(1);
 }

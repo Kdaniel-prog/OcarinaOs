@@ -8,9 +8,14 @@
 #include "linux/linux_uapi.h"
 #include "linux/wait.h"
 #include "mm/user_memory.h"
+#include "device/device.h"
 #include <stddef.h>
 
 #define EVDEV_FIRST_NUMBER     2
+#define INPUT_MAJOR            13
+#define EVDEV_MINOR_BASE       64
+#define HEX_DIGITS_ID          4
+#define HEX_DIGITS_WORD        16
 #define EVDEV_LAST_NUMBER      31
 #define EVDEV_NAME_LENGTH      64
 #define EVDEV_RING_EVENTS      64
@@ -85,6 +90,8 @@ struct evdev_device {
     input_event_t ring[EVDEV_RING_EVENTS];
     uint32_t      ring_head;
     uint32_t      ring_tail;
+    device_t      input_device;   /* /sys/class/input/inputN */
+    device_t      event_device;   /* /sys/class/input/eventN, the node's 13:64+N */
 };
 
 static uint32_t numbers_in_use;
@@ -298,6 +305,143 @@ static void log_device(const evdev_device_t *device, const char *node) {
     serial_puts(" keys\n");
 }
 
+static evdev_device_t *input_of(const void *object) {
+    return (evdev_device_t *)((char *)object - offsetof(evdev_device_t, input_device));
+}
+
+static uint64_t bitmap_word(const uint8_t *bits, int byte_count, int word) {
+    uint64_t value = 0;
+    for (int byte = 7; byte >= 0; byte--) {
+        int index = word * 8 + byte;
+        value = value << 8 | (index < byte_count ? bits[index] : 0);
+    }
+    return value;
+}
+
+/* input_print_bitmap: 64-bit words from the highest non-zero one down, the first without padding. */
+static void bitmap_append(text_t *text, const void *bits, int byte_count) {
+    int word = (byte_count + 7) / 8 - 1;
+    while (word > 0 && !bitmap_word(bits, byte_count, word)) word--;
+    text_append_hex_short(text, bitmap_word(bits, byte_count, word), 0);
+    while (--word >= 0) {
+        text_append(text, " ");
+        text_append_hex(text, bitmap_word(bits, byte_count, word), HEX_DIGITS_WORD, 0);
+    }
+}
+
+static int bitmap_line(text_t *text, const void *bits, int byte_count) {
+    bitmap_append(text, bits, byte_count);
+    text_append(text, "\n");
+    return 0;
+}
+
+static int id_line(text_t *text, uint16_t value) {
+    text_append_hex(text, value, HEX_DIGITS_ID, 0);
+    text_append(text, "\n");
+    return 0;
+}
+
+static int name_show(void *object, text_t *text) {
+    text_append(text, input_of(object)->name);
+    text_append(text, "\n");
+    return 0;
+}
+
+static int empty_show(void *object, text_t *text) { (void)object; text_append(text, "\n"); return 0; }
+static int properties_show(void *object, text_t *text) { (void)object; text_append(text, "0\n"); return 0; }
+static int bus_type_show(void *object, text_t *text) { return id_line(text, input_of(object)->id.bus_type); }
+static int vendor_show(void *object, text_t *text) { return id_line(text, input_of(object)->id.vendor); }
+static int product_show(void *object, text_t *text) { return id_line(text, input_of(object)->id.product); }
+static int version_show(void *object, text_t *text) { return id_line(text, input_of(object)->id.version); }
+
+static int event_types_show(void *object, text_t *text) {
+    const evdev_device_t *device = input_of(object);
+    return bitmap_line(text, &device->event_types, sizeof(device->event_types));
+}
+
+static int keys_show(void *object, text_t *text) { return bitmap_line(text, input_of(object)->keys, EVDEV_KEY_BYTES); }
+
+static int relative_show(void *object, text_t *text) {
+    const evdev_device_t *device = input_of(object);
+    return bitmap_line(text, &device->relative_axes, sizeof(device->relative_axes));
+}
+
+static int absolute_show(void *object, text_t *text) {
+    const evdev_device_t *device = input_of(object);
+    return bitmap_line(text, &device->absolute_axes, sizeof(device->absolute_axes));
+}
+
+static const device_attribute_t name_attribute = { "name", SYSFS_READ_ONLY, name_show, NULL };
+static const device_attribute_t physical_attribute = { "phys", SYSFS_READ_ONLY, empty_show, NULL };
+static const device_attribute_t unique_attribute = { "uniq", SYSFS_READ_ONLY, empty_show, NULL };
+static const device_attribute_t properties_attribute = { "properties", SYSFS_READ_ONLY, properties_show, NULL };
+static const device_attribute_t *const input_attributes[] = {
+    &name_attribute, &physical_attribute, &unique_attribute, &properties_attribute, NULL,
+};
+static const sysfs_attribute_t id_attributes[] = {
+    { "bustype", SYSFS_READ_ONLY, bus_type_show, NULL }, { "vendor", SYSFS_READ_ONLY, vendor_show, NULL },
+    { "product", SYSFS_READ_ONLY, product_show, NULL }, { "version", SYSFS_READ_ONLY, version_show, NULL },
+};
+static const sysfs_attribute_t capability_attributes[] = {
+    { "ev", SYSFS_READ_ONLY, event_types_show, NULL }, { "key", SYSFS_READ_ONLY, keys_show, NULL },
+    { "rel", SYSFS_READ_ONLY, relative_show, NULL }, { "abs", SYSFS_READ_ONLY, absolute_show, NULL },
+};
+
+static void bitmap_variable(text_t *environment, const char *key, const void *bits, int byte_count) {
+    text_append(environment, key);
+    bitmap_append(environment, bits, byte_count);
+    text_append(environment, "\n");
+}
+
+/* input_dev_uevent: what udev's input_id builtin and libinput read. */
+static void input_uevent(const device_t *object, text_t *environment) {
+    if (object->device_number) return;   /* eventN only carries MAJOR, MINOR and DEVNAME */
+    const evdev_device_t *device = input_of(object);
+    text_append(environment, "PRODUCT=");
+    const uint16_t identifiers[] = { device->id.bus_type, device->id.vendor, device->id.product, device->id.version };
+    for (unsigned index = 0; index < 4; index++) {
+        if (index) text_append(environment, "/");
+        text_append_hex_short(environment, identifiers[index], 0);
+    }
+    text_append(environment, "\nNAME=\"");
+    text_append(environment, device->name);
+    text_append(environment, "\"\nPROP=0\n");
+    bitmap_variable(environment, "EV=", &device->event_types, sizeof(device->event_types));
+    if (device->event_types & (1u << EV_KEY)) bitmap_variable(environment, "KEY=", device->keys, EVDEV_KEY_BYTES);
+    if (device->event_types & (1u << EV_REL))
+        bitmap_variable(environment, "REL=", &device->relative_axes, sizeof(device->relative_axes));
+    if (device->event_types & (1u << EV_ABS))
+        bitmap_variable(environment, "ABS=", &device->absolute_axes, sizeof(device->absolute_axes));
+}
+
+static const device_class_t input_class = { .name = "input", .node_directory = "input", .uevent = input_uevent };
+
+static void attribute_directory_add(device_t *device, const char *name, const sysfs_attribute_t *attributes) {
+    vnode_t *directory = sysfs_directory_child(device->sysfs_directory, name);
+    for (unsigned index = 0; index < 4; index++) sysfs_attribute_add(directory, &attributes[index], device, &device->bindings);
+}
+
+/* Linux layout: <bus device>/input/inputN/eventN, eventN being the class device with the node's number. */
+static void class_devices_add(evdev_device_t *device, const char *node) {
+    text_t input_name = TEXT_INITIALIZER(device->input_device.name);
+    text_append(&input_name, "input");
+    text_append_decimal(&input_name, (uint64_t)device->number);
+    device->input_device.parent = device_probing();
+    device->input_device.class = &input_class;
+    device->input_device.attributes = input_attributes;
+    text_t event_name = TEXT_INITIALIZER(device->event_device.name);
+    text_append(&event_name, node);
+    device->event_device.parent = &device->input_device;
+    device->event_device.class = &input_class;
+    device->event_device.device_number = device->vnode->represented_device;
+    if (!device_add(&device->input_device) || !device_add(&device->event_device)) {
+        serial_puts("[evdev] /sys/class/input entries not created\n");
+        return;
+    }
+    attribute_directory_add(&device->input_device, "id", id_attributes);
+    attribute_directory_add(&device->input_device, "capabilities", capability_attributes);
+}
+
 int evdev_register(evdev_device_t *device) {
     vnode_t *input_directory;
     int number = EVDEV_FIRST_NUMBER;
@@ -309,8 +453,10 @@ int evdev_register(evdev_device_t *device) {
     vnode_release(input_directory);
     if (!device->vnode) { kfree(device); return -1; }
     device->number = number;
+    device->vnode->represented_device = vfs_device_encode(INPUT_MAJOR, EVDEV_MINOR_BASE + (uint32_t)number);
     numbers_in_use |= 1u << number;
     log_device(device, name);
+    class_devices_add(device, name);
     return 0;
 }
 
@@ -319,6 +465,7 @@ void evdev_unregister(evdev_device_t *device) {
     char path[24] = "/dev/input/";
     node_name(path + 11, device->number);
     device->gone = 1;
+    device_remove(&device->input_device);
     linux_wait_queue_wake_deferred(&device->queue, POLLERR | POLLHUP);
     serial_puts("[evdev] ");
     serial_puts(path);

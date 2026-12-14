@@ -2,8 +2,10 @@
 #define _GNU_SOURCE
 #include <asm/prctl.h>
 #include <elf.h>
+#include <dirent.h>
 #include <errno.h>
 #include <linux/close_range.h>
+#include <linux/netlink.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/sched.h>
@@ -22,6 +24,7 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
@@ -1556,6 +1559,94 @@ static void test_iovec(void) {
     report("IOVEC", iovec_checks(), iovec_detail);
 }
 
+/* ── Device discovery: device numbers, /sys, uevents (COMPAT-2) ────────── */
+
+#define UEVENT_BUFFER_SIZE   2048
+#define SYSFS_TEXT_SIZE      256
+static char sysfs_detail[128];
+
+static int sysfs_read(const char *path, char *buffer, size_t size) {
+    int file = open(path, O_RDONLY);
+    if (file < 0) return 0;
+    ssize_t length = read(file, buffer, size - 1);
+    close(file);
+    buffer[length > 0 ? length : 0] = '\0';
+    return length > 0;
+}
+
+static int character_device_is(const char *path, unsigned major_number, unsigned minor_number) {
+    struct stat status;
+    return stat(path, &status) == 0 && S_ISCHR(status.st_mode) && major(status.st_rdev) == major_number &&
+           minor(status.st_rdev) == minor_number;
+}
+
+/* Every /sys/bus/pci/devices entry is a link to a directory with a vendor file in 0xVVVV form. */
+static int pci_devices_valid(void) {
+    DIR *directory = opendir("/sys/bus/pci/devices");
+    if (!directory) return 0;
+    int count = 0, valid = 1;
+    for (struct dirent *entry; (entry = readdir(directory));) {
+        if (entry->d_name[0] == '.') continue;
+        char path[PATH_MAX], text[SYSFS_TEXT_SIZE];
+        snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/vendor", entry->d_name);
+        valid = valid && sysfs_read(path, text, sizeof(text)) && strncmp(text, "0x", 2) == 0 && strlen(text) == 7;
+        count++;
+    }
+    closedir(directory);
+    return valid && count > 0;
+}
+
+/* A write of "change" to a uevent file comes back on a NETLINK_KOBJECT_UEVENT socket, laid out like Linux's. */
+static int uevent_round_trip(void) {
+    int socket_file = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    struct sockaddr_nl address = { .nl_family = AF_NETLINK, .nl_groups = 1 };
+    if (socket_file < 0 || bind(socket_file, (struct sockaddr *)&address, sizeof(address)) < 0) return 0;
+    int trigger = open("/sys/class/net/eth0/uevent", O_WRONLY);
+    int written = trigger >= 0 && write(trigger, "change", 6) == 6;
+    if (trigger >= 0) close(trigger);
+    static char message[UEVENT_BUFFER_SIZE];
+    struct pollfd wait = { socket_file, POLLIN, 0 };
+    ssize_t length = written && poll(&wait, 1, RESULT_TIMEOUT_MS) == 1 ? recv(socket_file, message, sizeof(message) - 1, 0) : -1;
+    close(socket_file);
+    if (length <= 0) return 0;
+    message[length] = '\0';
+    int header = strncmp(message, "change@/devices/", 16) == 0, subsystem = 0, interface = 0, sequence = 0;
+    for (char *variable = message + strlen(message) + 1; variable < message + length; variable += strlen(variable) + 1) {
+        subsystem = subsystem || strcmp(variable, "SUBSYSTEM=net") == 0;
+        interface = interface || strcmp(variable, "INTERFACE=eth0") == 0;
+        sequence = sequence || strncmp(variable, "SEQNUM=", 7) == 0;
+    }
+    return header && subsystem && interface && sequence;
+}
+
+static int sysfs_checks(void) {
+    char text[SYSFS_TEXT_SIZE], target[PATH_MAX];
+    if (!character_device_is("/dev/null", 1, 3) || !character_device_is("/dev/urandom", 1, 9))
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "st_rdev of /dev/null or /dev/urandom"), 0;
+    if (!character_device_is("/dev/dri/card0", 226, 0))
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "st_rdev of /dev/dri/card0"), 0;
+    if (!sysfs_read("/sys/dev/char/226:0/device/vendor", text, sizeof(text)) || strcmp(text, "0x1af4\n") != 0)
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/dev/char/226:0/device/vendor"), 0;
+    if (!sysfs_read("/sys/dev/char/1:3/uevent", text, sizeof(text)) || !strstr(text, "DEVNAME=null\n"))
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/dev/char/1:3/uevent"), 0;
+    if (!realpath("/sys/class/net/eth0/device", target) || strncmp(target, "/sys/devices/pci0000:00/", 24) != 0)
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/class/net/eth0/device resolves to %s", target), 0;
+    if (!sysfs_read("/sys/class/net/eth0/address", text, sizeof(text)) || strlen(text) != 18)
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/class/net/eth0/address"), 0;
+    if (!pci_devices_valid()) return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/bus/pci/devices/*/vendor"), 0;
+    if (!sysfs_read("/sys/devices/system/cpu/online", text, sizeof(text)) || text[0] != '0' ||
+        !sysfs_read("/sys/devices/system/cpu/cpu0/topology/core_id", text, sizeof(text)))
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/devices/system/cpu"), 0;
+    if (!sysfs_read("/sys/block/sda/size", text, sizeof(text)) || atoll(text) <= 0)
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/block/sda/size"), 0;
+    if (!uevent_round_trip()) return snprintf(sysfs_detail, sizeof(sysfs_detail), "uevent after writing change"), 0;
+    return 1;
+}
+
+static void test_sysfs(void) {
+    report("SYSFS", sysfs_checks(), sysfs_detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     if (argc > 1 && strcmp(argv[1], "at-random-child") == 0)
@@ -1579,5 +1670,6 @@ int main(int argc, char **argv) {
     test_aslr();
     test_exit();
     test_iovec();
+    test_sysfs();
     return 0;
 }

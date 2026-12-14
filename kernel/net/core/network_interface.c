@@ -53,6 +53,7 @@ static void loopback_initialize(void) {
     interfaces_registered = 1;
     network_interface_set_address(loopback, &(network_address_request_t){ IP4_LOOPBACK, 8, IFA_F_PERMANENT, 0, 0 });
     loopback->ipv4.scope = RT_SCOPE_HOST;
+    network_interface_device_add(loopback);
 }
 
 network_interface_t *network_interface_loopback(void) {
@@ -83,6 +84,7 @@ network_interface_t *network_interface_register(const char *driver_name, const u
     serial_puts("[NET] "); serial_puts(interface->name); serial_puts(" ("); serial_puts(driver_name);
     serial_puts(") MAC="); serial_put_mac_address(interface->mac_address);
     serial_put_link(&interface->link);
+    network_interface_device_add(interface);
     return interface;
 }
 

@@ -82,3 +82,5 @@ int64_t  network_interface_ioctl(uint64_t request, uint64_t argument);
 /* Family constructors: 0 and *file, or a negative errno. */
 int inet_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
 int netlink_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
+/* Kernel uevent (kernel/device/uevent.c) to every NETLINK_KOBJECT_UEVENT socket in group 1. */
+void netlink_kobject_uevent_broadcast(const void *message, uint32_t length);

@@ -58,14 +58,15 @@ typedef struct {
 } virtio_gpu_blob_t;
 
 /* Device setup. All other calls return 1 on success and 0 on failure. */
-int  virtio_gpu_init(void);
+/* Registers the virtio_gpu driver, which takes the first virtio-gpu device. */
+void virtio_gpu_init(void);
 int  virtio_gpu_active(void);
 int  virtio_gpu_has_virgl(void);
 int  virtio_gpu_has_context_init(void);
 int  virtio_gpu_has_resource_blob(void);
 /* Host-visible shared memory region (VIRTIO_GPU_SHM_ID_HOST_VISIBLE): physical base and size; 0 when absent. */
 int  virtio_gpu_host_visible_region(uint64_t *physical_address, uint64_t *size);
-const pci_device_t *virtio_gpu_pci_device(void);
+device_t *virtio_gpu_device(void);   /* its virtioN device, NULL when none */
 void virtio_gpu_display(virtio_gpu_display_t *display);
 int  virtio_gpu_capset_count(void);
 int  virtio_gpu_capset_info(int index, virtio_gpu_capset_t *capset);

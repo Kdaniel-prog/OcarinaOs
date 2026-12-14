@@ -248,12 +248,20 @@ static void r8169_attach(const pci_device_t *pci_device, int is_8125) {
     interface->interrupt_driven = interrupt_driven;
 }
 
-static void r8168_attach(const pci_device_t *pci_device) { r8169_attach(pci_device, 0); }
-static void r8125_attach(const pci_device_t *pci_device) { r8169_attach(pci_device, 1); }
+/* driver_data: 1 for the RTL8125 family. */
+static const pci_device_id_t r8169_identifiers[] = {
+    PCI_DEVICE_ENTRY_DATA(PCI_VENDOR_REALTEK, 0x8168, 0),   /* RTL8111/8168 B to H */
+    PCI_DEVICE_ENTRY_DATA(PCI_VENDOR_REALTEK, 0x8161, 0),   /* RTL8168 LOM variant */
+    PCI_DEVICE_ENTRY_DATA(PCI_VENDOR_REALTEK, 0x8125, 1),   /* RTL8125 2.5G */
+    PCI_DEVICE_ENTRY_DATA(PCI_VENDOR_REALTEK, 0x3000, 1),   /* Killer E3000 (RTL8125 based) */
+    PCI_TABLE_END,
+};
 
-void r8169_probe(void) {
-    static const uint16_t r8168_device_ids[] = { 0x8168, 0x8161 };   /* RTL8111/8168 B to H, RTL8168 LOM variant */
-    static const uint16_t r8125_device_ids[] = { 0x8125, 0x3000 };   /* RTL8125 2.5G, Killer E3000 (RTL8125 based) */
-    network_probe_devices(PCI_VENDOR_REALTEK, r8168_device_ids, sizeof(r8168_device_ids) / sizeof(r8168_device_ids[0]), r8168_attach);
-    network_probe_devices(PCI_VENDOR_REALTEK, r8125_device_ids, sizeof(r8125_device_ids) / sizeof(r8125_device_ids[0]), r8125_attach);
+static int r8169_probe(device_t *device) {
+    r8169_attach(pci_device_of(device), (int)pci_match_of(device)->driver_data);
+    return 0;
 }
+
+static device_driver_t r8169_driver = { .name = "r8169", .bus = &pci_bus_type, .identifiers = r8169_identifiers, .probe = r8169_probe };
+
+void r8169_driver_register(void) { driver_register(&r8169_driver); }

@@ -8,7 +8,8 @@
 #include "../../kernel/sched/sched.h"
 #include <stddef.h>
 
-#define VIRTIO_SOUND_DEVICE_ID          0x1059
+#define ENODEV 19
+#define ENOMEM 12
 #define VIRTIO_SOUND_CONTROL_QUEUE      0
 #define VIRTIO_SOUND_TRANSMIT_QUEUE     2
 #define VIRTIO_SOUND_RECEIVE_QUEUE      3
@@ -305,11 +306,10 @@ static void virtio_sound_release(virtio_sound_device_t *device) {
     kfree(device);
 }
 
-void virtio_sound_initialize(void) {
-    const pci_device_t *pci_device = pci_find_next_by_ids(VIRTIO_PCI_VENDOR, VIRTIO_SOUND_DEVICE_ID, NULL);
-    if (!pci_device) return;
+static int virtio_sound_probe(device_t *virtio_device) {
+    const pci_device_t *pci_device = virtio_pci_device_of(virtio_device);
     virtio_sound_device_t *device = kmalloc(sizeof(virtio_sound_device_t));
-    if (!device) return;
+    if (!device) return -ENOMEM;
     for (size_t offset = 0; offset < sizeof(*device); offset++) ((uint8_t *)device)[offset] = 0;
     device->pci_device = pci_device;
     device->control_wait_queue = (wait_queue_t)WAIT_QUEUE_INITIALIZER;
@@ -317,7 +317,7 @@ void virtio_sound_initialize(void) {
     if (!virtio_transport_map_regions(pci_device, &device->transport) || !virtio_sound_setup(device)) {
         serial_puts("[virtio-snd] device setup failed\n");
         virtio_sound_release(device);
-        return;
+        return -ENODEV;
     }
     device->card.driver = "VirtIO";
     device->card.name = "VirtIO SoundCard";
@@ -325,6 +325,15 @@ void virtio_sound_initialize(void) {
     device->card.mixer_name = "virtio-snd";
     device->card.operations = &virtio_sound_operations;
     device->card.driver_data = device;
+    device->card.parent = virtio_device;
     // Nodes created before a failure keep pointing at the card, so the device stays allocated either way.
     if (sound_card_register(&device->card) != 0) serial_puts("[virtio-snd] /dev/snd registration failed\n");
+    return 0;
 }
+
+static const virtio_device_id_t virtio_sound_identifiers[] = { VIRTIO_ID_SOUND, 0 };
+static device_driver_t virtio_sound_driver = {
+    .name = "virtio_snd", .bus = &virtio_bus_type, .identifiers = virtio_sound_identifiers, .probe = virtio_sound_probe,
+};
+
+void virtio_sound_initialize(void) { driver_register(&virtio_sound_driver); }

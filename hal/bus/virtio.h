@@ -5,6 +5,22 @@
 #include "mm/dma.h"
 
 #define VIRTIO_PCI_VENDOR           0x1AF4
+
+/* Virtio device IDs (virtio 1.2 section 5) that OcarinaOs drives; the virtio bus matches drivers on them. */
+#define VIRTIO_ID_NET     1
+#define VIRTIO_ID_BLOCK   2
+#define VIRTIO_ID_GPU     16
+#define VIRTIO_ID_SOUND   25
+
+/* A virtio driver's ID table: virtio device IDs ending with 0. */
+typedef uint32_t virtio_device_id_t;
+
+extern bus_type_t virtio_bus_type;
+
+/* Registers the virtio bus and the virtio-pci driver, which adds a virtioN device below each virtio PCI function. */
+void virtio_bus_initialize(void);
+/* The PCI function behind a virtioN device. */
+static inline const pci_device_t *virtio_pci_device_of(const device_t *device) { return pci_device_of(device->parent); }
 #define VIRTQUEUE_DESCRIPTOR_NEXT   1
 #define VIRTQUEUE_DESCRIPTOR_WRITE  2
 
