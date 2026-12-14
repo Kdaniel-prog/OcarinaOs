@@ -111,4 +111,6 @@ int       cgroup_parse_limit(const char *string, uint64_t *value);
 extern const cgroup_controller_t cgroup_cpu_controller;
 extern const cgroup_controller_t cgroup_pids_controller;
 void      cgroup_cpu_stat_show(cgroup_t *cgroup, cgroup_text_t *text);
-/* Recomputes the weight of every thread in subtree after a cpu.weight change. */
+void      cgroup_io_pressure_show(cgroup_t *cgroup, cgroup_text_t *text);
+void      cgroup_memory_pressure_show(cgroup_t *cgroup, cgroup_text_t *text);
+void      cgroup_cpu_pressure_show(cgroup_t *cgroup, cgroup_text_t *text);

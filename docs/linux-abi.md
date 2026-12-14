@@ -150,7 +150,10 @@ in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cp
   does not offer `ENOENT`, enabling it in a non-root cgroup with processes or disabling it while a child still enables
   it `EBUSY`), `cgroup.events` (`populated`, `frozen 0`), `cgroup.type` (`domain`; `threaded` is `EOPNOTSUPP`),
   `cgroup.max.descendants`, `cgroup.max.depth` (`mkdir` gives `EAGAIN` past them), `cgroup.stat`, `cgroup.kill`
-  (`1` sends `SIGKILL` to the subtree, other numbers are `ERANGE`) and `cpu.stat`. The root has no `cgroup.type`,
+  (`1` sends `SIGKILL` to the subtree, other numbers are `ERANGE`), `cpu.stat`, and the pressure files `io.pressure`,
+  `memory.pressure` and `cpu.pressure` (Linux PSI format: `some`/`full` lines with `avg10`, `avg60`, `avg300` and
+  `total` in microseconds, from the scheduler's per-group pressure accounting, [scheduler.md](scheduler.md#pressure-psi-kernelschedpressure_groupc);
+  read-only, PSI triggers are CGROUP-3). The root has no `cgroup.type`,
   `cgroup.events`, `cgroup.kill` or controller files. Writing a read-only file, or reading `cgroup.kill`, fails the
   `open` with `EACCES` (kernfs).
 - **Membership:** a process is on its cgroup's list from creation until it becomes a zombie; `rmdir` fails with
@@ -170,7 +173,7 @@ in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cp
     and `clone` fail with `EAGAIN` where `pids.max` is reached, counted in `pids.events`. A thread stops counting when
     it exits; a process's last thread counts until the zombie is reaped, as in Linux.
 - **Gaps:** no `statfs` (`CGROUP2_SUPER_MAGIC`) and no `/proc/self/mountinfo` entry, no change notification on
-  `cgroup.events`, no `cgroup.freeze`, no pressure (PSI) files, no io, memory, cpuset or threaded cgroups, no cgroup
+  `cgroup.events`, no `cgroup.freeze`, no io, memory, cpuset or threaded cgroups, no cgroup
   namespaces or delegation checks, no `rename` (backlog CGROUP-2).
 Test: `OCARINA-ABI-CGROUP-OK` (hierarchy and errors, `cpu.weight`/`cpu.max` with a throttled child, a group with one
 spinner and a group with eight sharing CPU 0 about 1:1 by `cpu.stat`, `pids.max` refusing a

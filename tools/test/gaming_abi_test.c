@@ -725,6 +725,20 @@ static long long keyed_value(const char *path, const char *key) {
     return -1;
 }
 
+/* The "some" total of a pressure file when both lines have the Linux format, or -1. */
+static long long pressure_some_total(const char *path) {
+    char text[TEXT_CAPACITY];
+    int descriptor = open(path, O_RDONLY | O_CLOEXEC);
+    if (descriptor < 0) return -1;
+    ssize_t length = read(descriptor, text, sizeof(text) - 1);
+    close(descriptor);
+    if (length < 0) return -1;
+    text[length] = '\0';
+    char *total = strstr(text, " total=");
+    if (strncmp(text, "some avg10=", 11) != 0 || !strstr(text, " avg60=") || !strstr(text, "\nfull avg10=") || !total) return -1;
+    return atoll(total + 7);
+}
+
 static int directory_lists(const char *path, const char *name) {
     DIR *directory = opendir(path);
     if (!directory) return 0;
@@ -817,6 +831,8 @@ static void cgroup_fairness_case(void) {
     for (int index = 0; index <= FAIR_HEAVY_SPINNERS; index++) EXPECT(child_exit_code(children[index]) == 0);
     long long light = keyed_value(CGROUP_FAIR_LIGHT "/cpu.stat", "usage_usec");
     long long heavy = keyed_value(CGROUP_FAIR_HEAVY "/cpu.stat", "usage_usec");
+    EXPECT(pressure_some_total(CGROUP_FAIR_HEAVY "/cpu.pressure") > 0 && pressure_some_total(CGROUP_ROOT "/cpu.pressure") > 0);
+    EXPECT(pressure_some_total(CGROUP_FAIR_LIGHT "/io.pressure") == 0 && pressure_some_total(CGROUP_FAIR_LIGHT "/memory.pressure") == 0);
     int fair = light > 0 && heavy > 0 && light * 2 > heavy && heavy * 2 > light;
     if (!fair && checks_passed) {
         checks_passed = 0;

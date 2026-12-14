@@ -420,7 +420,7 @@ static int kill_write(cgroup_t *cgroup, char *command) {
     return 0;
 }
 
-/* Linux cgroup_base_files order (without cgroup.freeze and the pressure files). */
+/* Linux cgroup_base_files order, then the pressure files (cgroup_psi_files). */
 const cgroup_file_t cgroup_core_files[] = {
     { "cgroup.type",             CGROUP_FILE_NOT_ON_ROOT, type_show,                type_write },
     { "cgroup.procs",            0,                       procs_show,               procs_write },
@@ -433,6 +433,9 @@ const cgroup_file_t cgroup_core_files[] = {
     { "cgroup.stat",             0,                       stat_show,                NULL },
     { "cgroup.kill",             CGROUP_FILE_NOT_ON_ROOT, NULL,                     kill_write },
     { "cpu.stat",                0,                       cgroup_cpu_stat_show,     NULL },
+    { "io.pressure",             0,                       cgroup_io_pressure_show,  NULL },
+    { "memory.pressure",         0,                       cgroup_memory_pressure_show, NULL },
+    { "cpu.pressure",            0,                       cgroup_cpu_pressure_show, NULL },
 };
 const uint32_t cgroup_core_file_count = sizeof(cgroup_core_files) / sizeof(cgroup_core_files[0]);
 
