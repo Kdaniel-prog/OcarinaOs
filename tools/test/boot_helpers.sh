@@ -75,7 +75,7 @@ report_stuck_processes() {
 # boot_until <log> <timeout seconds> <expected lines file> -- <qemu arguments...>
 # Runs QEMU with serial output to <log>; stops when every line of the expected file is in the log, on a CPU exception, or at the timeout.
 # With EXCLUSIVE=1 it first waits for the host-wide exclusive lock (GPU and scheduler timing boots).
-# With EXPECT_PANIC=1 a panic does not end the boot and the guest reboots in the same QEMU (crash capture, step 17).
+# With EXPECT_PANIC=1 a panic does not end the boot and the guest reboots in the same QEMU (crash capture, step 18).
 boot_until() {
     local log="$1" timeout_seconds="$2" expected_file="$3"
     shift 4

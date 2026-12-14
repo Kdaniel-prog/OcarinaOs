@@ -179,7 +179,7 @@ Linux's purgatory (kexec-tools) expects.
 
 ## Tests
 
-Smoke step 17 ([testing.md](testing.md)) boots `ocarina-crash-test.iso` (`panic=-1`) twice per firmware: BIOS with
+Smoke step 18 ([testing.md](testing.md)) boots `ocarina-crash-test.iso` (`panic=-1`) twice per firmware: BIOS with
 ramoops and 2 CPUs, UEFI with a writable copy of `OVMF_VARS_4M.fd` and 2 CPUs. The test program panics through sysrq,
 reads and removes the record after the reboot, checks the errno table above, then loads a 23-byte payload at 16 MiB
 and reboots into it; the payload writes `OCARINA-KEXEC-OK` to COM1.

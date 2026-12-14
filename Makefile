@@ -26,7 +26,8 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra $(DEPENDENCY_FLAGS) \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel \
            -Ikernel -Ihal -Ihal/bus -Ihal/cpu -Ihal/display -Ihal/input -Ihal/audio -Ihal/net -Ihal/storage -Ihal/platform \
-           -Iinclude -Ikernel/net -Ikernel/net/core -Ikernel/wayland
+           -Iinclude -Ikernel/net -Ikernel/net/core -Ikernel/wayland \
+           -Ithird_party/uacpi/include -DUACPI_USE_BUILTIN_STRING
 
 LD      := x86_64-linux-gnu-ld
 LDFLAGS := -T kernel/linker.ld -nostdlib -static
@@ -63,6 +64,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/platform/firmware.c \
             hal/platform/limine_requests.c \
             hal/platform/acpi.c \
+            hal/platform/acpi_interpreter.c \
+            hal/platform/acpi_pci_routing.c \
             hal/platform/io_apic.c \
             hal/platform/system_timer.c \
             hal/platform/hpet.c \
@@ -182,6 +185,9 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/net/r8169.c \
             kernel/wayland/wayland.c
 
+# uACPI 7.0.0 (MIT, vendored unchanged): the AML interpreter behind hal/platform/acpi_interpreter.c (docs/drivers/platform.md).
+UACPI_SOURCES := $(wildcard third_party/uacpi/source/*.c)
+
 ASM_SRCS := kernel/sched/context_switch.asm \
             kernel/core/kexec_relocate.asm \
             hal/cpu/irq.asm \
@@ -213,8 +219,9 @@ KERNEL         := iso/kernel/ocarina.elf
 endif
 
 C_OBJS   := $(C_SRCS:.c=$(C_OBJECT_SUFFIX))
+UACPI_OBJECTS := $(UACPI_SOURCES:.c=$(C_OBJECT_SUFFIX))
 ASM_OBJS := $(ASM_SRCS:.asm=.o)
-OBJS     := $(C_OBJS) $(ASM_OBJS)
+OBJS     := $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS)
 
 ISO        := ocarina.iso
 LIMINE_DIR := tools/limine
@@ -271,9 +278,9 @@ ALSA_TEST_OBJS := userspace/alsa_test/start.o \
 ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
 
 USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS))
-DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
+DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
 
-.PHONY: all clean iso iso-stack-self-test iso-crash-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
+.PHONY: all clean iso iso-crash-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
@@ -469,13 +476,13 @@ define iso_with_command_line
 	rm -rf $(1)
 endef
 
-# After make iso: ocarina.self_test=stack (smoke step 15, docs/security.md).
-STACK_SELF_TEST_ISO := ocarina-stack-self-test.iso
+# After make iso: the same tree with the kernel command line ocarina.self_test=<name> (docs/testing.md steps 15 and 17).
+SELF_TEST_ISOS := ocarina-stack-self-test.iso ocarina-faults-self-test.iso
 
-iso-stack-self-test:
-	$(call iso_with_command_line,iso-stack-self-test,$(STACK_SELF_TEST_ISO),ocarina.self_test=stack)
+iso-%-self-test:
+	$(call iso_with_command_line,$@,ocarina-$*-self-test.iso,ocarina.self_test=$*)
 
-# After make iso: panic=-1 reboots right after a panic (smoke step 17, docs/crash-capture.md).
+# After make iso: panic=-1 reboots right after a panic (smoke step 18, docs/crash-capture.md).
 CRASH_TEST_ISO := ocarina-crash-test.iso
 
 iso-crash-test:
@@ -567,7 +574,7 @@ test:
 	bash tools/test/smoke_test.sh
 
 clean:
-	rm -f $(C_OBJS) $(ASM_OBJS) $(KERNEL) $(ISO) $(STACK_SELF_TEST_ISO) $(CRASH_TEST_ISO) \
+	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) \
 	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
@@ -575,4 +582,5 @@ clean:
 	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) \
 	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY)
-	rm -f $(C_SRCS:.c=.ubsan.o) $(C_SRCS:.c=.ubsan.d) kernel/lib/ubsan.ubsan.o kernel/lib/ubsan.ubsan.d
+	rm -f $(C_SRCS:.c=.ubsan.o) $(C_SRCS:.c=.ubsan.d) $(UACPI_SOURCES:.c=.ubsan.o) $(UACPI_SOURCES:.c=.ubsan.d) \
+	      kernel/lib/ubsan.ubsan.o kernel/lib/ubsan.ubsan.d

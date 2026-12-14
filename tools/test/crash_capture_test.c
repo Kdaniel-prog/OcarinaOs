@@ -1,4 +1,4 @@
-/* Step 17: a panic log must survive the reboot in /sys/fs/pstore and be removable, then kexec must enter a new image (docs/testing.md). */
+/* Step 18: a panic log must survive the reboot in /sys/fs/pstore and be removable, then kexec must enter a new image (docs/testing.md). */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
