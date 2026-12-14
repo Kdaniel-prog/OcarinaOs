@@ -138,6 +138,10 @@ void address_space_choose_layout(address_space_t *space, int randomize) {
     layout->brk_gap          = (random_u64() & LAYOUT_BRK_RANDOM_MASK) * USER_PAGE_SIZE;
 }
 
+memory_region_t *address_space_next_region(address_space_t *space, uint64_t address) {
+    return region_first_ending_above(space, address);
+}
+
 memory_region_t *address_space_find(address_space_t *space, uint64_t address) {
     return region_of(range_tree_find(&space->regions, address));
 }
@@ -1085,6 +1089,21 @@ int address_space_write(address_space_t *space, uint64_t address, const void *da
         source += chunk; address += chunk; length -= chunk;
     }
     return 0;
+}
+
+uint64_t address_space_read(address_space_t *space, uint64_t address, void *buffer, uint64_t length) {
+    uint8_t *destination = buffer;
+    uint64_t done = 0;
+    while (done < length && address + done < USER_SPACE_END) {
+        uint64_t current = address + done;
+        uint64_t *pte = vmm_get_pte(space->pagemap, page_down(current), 0);
+        if (!pte || !(*pte & VMM_PRESENT)) break;
+        uint64_t in_page = current - page_down(current);
+        uint64_t chunk = minimum(USER_PAGE_SIZE - in_page, length - done);
+        memory_copy(destination + done, (const uint8_t *)phys_to_virt(*pte & VMM_ADDRESS_MASK) + in_page, chunk);
+        done += chunk;
+    }
+    return done;
 }
 
 /* ── fork and teardown ───────────────────────────────────────────────── */

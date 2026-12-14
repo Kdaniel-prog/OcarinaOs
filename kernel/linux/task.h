@@ -85,6 +85,7 @@ typedef struct linux_process {
     int                     cgroup_member;     /* on that member list */
     struct rlimit           resource_limits[RLIM_NLIMITS];   /* inherited by fork, kept across execve */
     int16_t                 oom_score_adjust;   /* /proc/<pid>/oom_score_adj, inherited by fork */
+    uint64_t                start_nanoseconds;  /* monotonic time of creation: field 22 of /proc/<pid>/stat */
     accounting_totals_t     exited_threads;     /* threads already freed (accounting.c) */
     accounting_totals_t     children;           /* children this process reaped, and their own children */
     uint64_t                peak_resident_pages;           /* past address spaces (execve) */
@@ -142,8 +143,14 @@ linux_thread_t  *linux_current_thread(void);
 linux_process_t *linux_current_process(void);
 trap_frame_t    *linux_current_frame(void);
 linux_process_t *linux_process_find(int32_t pid);
+/* The same including zombies, which /proc still lists until their parent reaps them. */
+linux_process_t *linux_process_find_any(int32_t pid);
+/* The process with the smallest PID above pid, zombies included; NULL at the end (readdir of /proc). */
+linux_process_t *linux_process_after(int32_t pid);
 linux_thread_t  *linux_thread_find(int32_t tid);
 linux_process_t *linux_process_table(void);
+/* Processes created since boot, failed forks included. */
+uint64_t         linux_processes_created(void);
 /* Hands the memory limits (RLIMIT_STACK, DATA, AS, MEMLOCK) of process to its address space. */
 void             linux_process_apply_memory_limits(linux_process_t *process);
 int32_t          linux_pid(const linux_process_t *process);

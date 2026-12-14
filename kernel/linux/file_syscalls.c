@@ -11,7 +11,6 @@
 #define BLOCK_SIZE                    4096
 #define STAT_BLOCK_SIZE               512
 #define IOV_MAX                       1024
-#define DECIMAL_DIGITS_MAX            20
 #define RESOLVE_FLAGS_EMPTY           0
 #define TRANSFER_CHUNK_MAX            (64 * 1024)   /* bounds the kernel copy of one read or write; larger requests loop */
 #define SMALL_TRANSFER_MAX            256           /* tiny transfers (eventfd, single bytes) use the stack, not the heap */
@@ -21,16 +20,6 @@ static fd_table_t *current_files(void) { return linux_current_process()->files; 
 static open_file_t *current_file(int64_t fd) { return fd_get(current_files(), (int)fd); }
 /* For calls that can sleep: the description stays alive if another thread closes fd meanwhile. */
 static open_file_t *current_file_reference(int64_t fd) { return fd_get_reference(current_files(), (int)fd); }
-
-static int strings_equal(const char *left, const char *right) {
-    while (*left && *left == *right) { left++; right++; }
-    return *left == *right;
-}
-
-static int string_starts_with(const char *text, const char *prefix) {
-    while (*prefix) if (*text++ != *prefix++) return 0;
-    return 1;
-}
 
 /* ── read / write ────────────────────────────────────────────────────── */
 
@@ -650,7 +639,7 @@ static int64_t sys_symlinkat(uint64_t target_address, int64_t dirfd, uint64_t pa
 
 static int64_t sys_symlink(uint64_t target, uint64_t path) { return sys_symlinkat(target, AT_FDCWD, path); }
 
-/* ── readlink, including the /proc/self links ────────────────────────── */
+/* ── readlink ────────────────────────────────────────────────────────── */
 
 static int64_t copy_link_text(const char *text, uint64_t buffer, uint64_t size) {
     uint64_t length = string_length(text);
@@ -659,43 +648,11 @@ static int64_t copy_link_text(const char *text, uint64_t buffer, uint64_t size) 
     return (int64_t)length;
 }
 
-static int parse_decimal(const char *text, int64_t *value) {
-    int64_t result = 0;
-    int digits = 0;
-    for (; *text >= '0' && *text <= '9' && digits < DECIMAL_DIGITS_MAX; text++, digits++)
-        result = result * 10 + (*text - '0');
-    if (!digits || *text) return -1;
-    *value = result;
-    return 0;
-}
-
-static int64_t process_self_link(const char *path, uint64_t buffer, uint64_t size) {
-    linux_process_t *process = linux_current_process();
-    if (strings_equal(path, "/proc/self/exe")) return copy_link_text(process->executable_path, buffer, size);
-    if (strings_equal(path, "/proc/self/cwd")) return copy_link_text(process->current_directory, buffer, size);
-    int64_t fd;
-    if (string_starts_with(path, "/proc/self/fd/") && parse_decimal(path + 14, &fd) == 0) {
-        open_file_t *file = current_file(fd);
-        if (!file) return -ENOENT;
-        if (!file->dentry && !file->anonymous_name)
-            return copy_link_text(file->type == VFS_TYPE_SOCK ? "socket:[0]" :
-                                  file->type == VFS_TYPE_FIFO ? "pipe:[0]" : "anon_inode:[file]", buffer, size);
-        char *text = kmalloc(VFS_PATH_MAX);
-        if (!text) return -ENOMEM;
-        int64_t result = open_file_path(file, text, VFS_PATH_MAX);
-        if (result == 0) result = copy_link_text(text, buffer, size);
-        kfree(text);
-        return result;
-    }
-    return -ENOENT;
-}
-
 static int64_t sys_readlinkat(int64_t dirfd, uint64_t path_address, uint64_t buffer, uint64_t size) {
     if ((int64_t)size <= 0) return -EINVAL;
     char path[VFS_PATH_MAX];
     int result = linux_resolve_path((int)dirfd, path_address, path);
     if (result < 0) return result;
-    if (string_starts_with(path, "/proc/self/")) return process_self_link(path, buffer, size);
     vnode_t *vn;
     result = vfs_lookup_no_follow(path, &vn);
     if (result < 0) return result;

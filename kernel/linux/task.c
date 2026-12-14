@@ -1,15 +1,19 @@
 #include "task.h"
 #include "out_of_memory.h"
 #include "cgroup.h"
+#include "process_filesystem.h"
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
+#include "platform/system_timer.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
 #define DEFAULT_UMASK 022
 
-static linux_process_t *process_table;   /* doubly linked: O(1) unlink when a process is reaped */
+static linux_process_t *process_table;   /* doubly linked, newest first: O(1) unlink when a process is reaped */
+static linux_process_t *process_table_oldest;   /* its last element: /proc lists processes by ascending PID from here */
 static linux_process_t *init_process;
+static uint64_t processes_created;   /* forks and the first process: "processes" of /proc/stat */
 
 /* ── Small helpers shared by the Linux personality ───────────────────── */
 
@@ -43,6 +47,8 @@ int32_t linux_pid(const linux_process_t *process) { return (int32_t)process->pro
 
 linux_process_t *linux_process_table(void) { return process_table; }
 
+uint64_t linux_processes_created(void) { return processes_created; }
+
 linux_process_t *linux_init_process(void) { return init_process; }
 
 const credentials_t *linux_process_credentials(linux_process_t *process) {
@@ -69,6 +75,19 @@ void linux_credentials_commit(credentials_t *credentials) {
     thread->credentials = credentials;
     credentials_put(old);
     linux_process_apply_memory_limits(thread->process);   /* root is not bound by RLIMIT_MEMLOCK */
+}
+
+linux_process_t *linux_process_find_any(int32_t pid) {
+    process_t *process = pid > 0 ? process_find_by_id((uint64_t)pid) : NULL;
+    return process && process->personality == PERSONALITY_LINUX ? process->pdata.linux : NULL;
+}
+
+linux_process_t *linux_process_after(int32_t pid) {
+    linux_process_t *anchor = linux_process_find_any(pid);
+    if (anchor) return anchor->previous_in_table;
+    linux_process_t *candidate = process_table_oldest;
+    while (candidate && linux_pid(candidate) <= pid) candidate = candidate->previous_in_table;
+    return candidate;
 }
 
 linux_process_t *linux_process_find(int32_t pid) {
@@ -157,8 +176,11 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         linux_resource_limits_default(linux->resource_limits);
         string_copy(linux->current_directory, "/", VFS_PATH_MAX);
     }
+    linux->start_nanoseconds = system_timer_nanoseconds();
+    processes_created++;
     linux->next_in_table = process_table;
     if (process_table) process_table->previous_in_table = linux;
+    else process_table_oldest = linux;
     process_table = linux;
     return linux;
 }
@@ -204,6 +226,7 @@ static void unlink_child(linux_process_t *process) {
 }
 
 static void table_unlink(linux_process_t *process) {
+    if (process == process_table_oldest) process_table_oldest = process->previous_in_table;
     if (process->previous_in_table) process->previous_in_table->next_in_table = process->next_in_table;
     else if (process_table == process) process_table = process->next_in_table;
     if (process->next_in_table) process->next_in_table->previous_in_table = process->previous_in_table;
@@ -231,6 +254,7 @@ static void process_put(linux_process_t *process) {
 }
 
 void linux_process_release(linux_process_t *process) {
+    process_filesystem_process_reaped(process);
     cgroup_process_reap(process);
     unlink_child(process);
     table_unlink(process);

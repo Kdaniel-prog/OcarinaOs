@@ -71,6 +71,8 @@ typedef struct address_space {
     uint64_t               committed_bytes;   /* this space's part of Committed_AS */
     uint8_t                lock_future;   /* mlockall(MCL_FUTURE): new mappings are locked */
     uint64_t               resident_high_water;   /* peak resident pages seen when a large range was released (see address_space_note_high_water) */
+    uint64_t               argument_start, argument_end;         /* argv strings of the startup stack (/proc/<pid>/cmdline) */
+    uint64_t               environment_start, environment_end;   /* envp strings (/proc/<pid>/environ) */
     uint64_t               swap_in_count;   /* faults that read a page back from swap (major faults) */
     uint64_t               reclaim_cursor;   /* the page-table clock of reclaim resumes here */
 } address_space_t;
@@ -141,6 +143,10 @@ int     address_space_sync(address_space_t *space, uint64_t start, uint64_t end,
 int     address_space_handle_fault(address_space_t *space, uint64_t address, int write, int instruction_fetch);
 /* swapoff: brings every page of swap area back into memory; 0 or -ENOMEM. */
 int     address_space_swap_in_area(address_space_t *space, uint32_t area);
+/* Copies the present pages from [address, address + length) of a space that need not be active; returns the bytes read (stops at the first absent page). */
+uint64_t address_space_read(address_space_t *space, uint64_t address, void *buffer, uint64_t length);
 /* Copies into user memory of a space that need not be active (execve stack, fork child); obeys PROT_WRITE. */
 int     address_space_write(address_space_t *space, uint64_t address, const void *data, uint64_t length);
 memory_region_t *address_space_find(address_space_t *space, uint64_t address);
+/* The first region ending above address (so the next one after a region is next_region(space, region->range.end)); NULL at the end. */
+memory_region_t *address_space_next_region(address_space_t *space, uint64_t address);

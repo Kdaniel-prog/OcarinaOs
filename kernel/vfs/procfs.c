@@ -206,8 +206,5 @@ void procfs_init(vnode_t *proc_dir) {
     if (proc_network_dir) ramfs_create_node(proc_network_dir, "route", VFS_TYPE_REG, &route_ops, NULL);
     network_procfs_register(proc_network_dir, network_dir);
 
-    /* /proc/self sub-directory */
-    ramfs_mkdir(proc_dir, "self");   /* the Linux personality adds its files (kernel/linux/process_files.c) */
-
-    serial_puts("[VFS] procfs: /proc/version /proc/meminfo /proc/memory_tags /proc/sysrq-trigger /proc/self/status registered.\n");
+    serial_puts("[VFS] procfs: /proc/version /proc/meminfo /proc/memory_tags /proc/sysrq-trigger registered.\n");
 }

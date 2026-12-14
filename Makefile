@@ -141,7 +141,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/sched/kernel_lock.c \
             kernel/linux/elf_loader.c \
             kernel/linux/fd.c \
-            kernel/linux/process_files.c kernel/linux/accounting.c \
+            kernel/linux/process_files.c kernel/linux/process_filesystem.c kernel/linux/process_information.c kernel/linux/accounting.c kernel/linux/system_statistics.c \
             kernel/linux/memory_reclaim.c kernel/linux/out_of_memory.c \
             kernel/linux/file_lock.c \
             kernel/linux/pipe.c \

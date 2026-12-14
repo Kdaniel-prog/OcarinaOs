@@ -25,7 +25,7 @@ gcc -static -O2 -pthread -o "$disk_root/bin/linux_network_test" tools/test/linux
 gcc -static -O2 -pthread -o "$disk_root/bin/gaming_abi_test" tools/test/gaming_abi_test.c
 gcc -static -O2 -pthread -o "$disk_root/bin/io_uring_test" tools/test/io_uring_test.c
 gcc -static -O2 -o "$disk_root/bin/process_security_test" tools/test/process_security_test.c
-gcc -static -O2 -o "$disk_root/bin/process_abi_test" tools/test/process_abi_test.c
+gcc -static -O2 -pthread -o "$disk_root/bin/process_abi_test" tools/test/process_abi_test.c
 gcc -O2 -fPIE -pie -o "$disk_root/bin/aslr_probe" tools/test/aslr_probe.c   # dynamic: needs the ISO's glibc and ld.so
 printf 'OCARINA-EXT4-SYMLINK-OK\n' >"$disk_root/message.txt"
 ln -s message.txt "$disk_root/link-to-message"

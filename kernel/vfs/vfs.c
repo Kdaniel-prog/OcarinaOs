@@ -113,7 +113,7 @@ static int lookup_child(dentry_t *parent, const char *name, dentry_t **out) {
         uint32_t generation = dentry_generation();
         vnode_t *vnode = NULL;
         int result = directory->ops->lookup(directory, name, &vnode);
-        if (result < 0 && (result != VFS_ERROR_NOT_FOUND || (directory->flags & VNODE_FLAG_CASE_INSENSITIVE))) return result;
+        if (result < 0 && (result != VFS_ERROR_NOT_FOUND || (directory->flags & (VNODE_FLAG_CASE_INSENSITIVE | VNODE_FLAG_UNCACHED_NAMES)))) return result;
         child = dentry_cache_find(parent, name);
         if (child) {
             vnode_release(vnode);
