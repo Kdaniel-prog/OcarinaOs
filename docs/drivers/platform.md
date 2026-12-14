@@ -41,13 +41,40 @@ functions on kernel primitives:
 - Mutexes and events: a semaphore is a unit counter plus a `wait_queue_t`; taking a unit is the wait condition, so it
   runs under the queue lock and can't miss a signal. Spinlocks are `spinlock_t` with interrupts saved.
 - The SCI handler goes on a vector from `idt_allocate_vector`, level-triggered and active-low unless the MADT overrides
-  it. GPE and Notify work is queued (a spinlock FIFO) and runs in the kernel services thread (`KERNEL_SERVICE_ACPI`).
+  it. GPE methods, Notify handlers and button presses are queued (`acpi_work_schedule`, a spinlock FIFO) and run in
+  the ACPI work thread, pinned to the bootstrap CPU as uACPI asks for GPE methods (SMI firmware bugs). AML may sleep
+  or wait for the embedded controller there without holding up the kernel services thread.
 - Sleep and stall use the scheduler's timed sleep and the system timer delay.
+- `_OSI`: uACPI answers every Windows version up to "Windows 2022", like Windows 11; the feature strings Linux enables
+  ("Module Device", "Processor Device", "3.0 _SCP Extensions", "Processor Aggregator Device") are turned on too.
 
-Boot order: `uacpi_initialize`, `uacpi_namespace_load`, `uacpi_set_interrupt_model(IOAPIC)` (runs `\_PIC(1)`), then
-`uacpi_namespace_initialize`. QEMU loads 260 objects on q35 and 349 on `pc`. No GPE is enabled and nothing polls, so
-the interpreter costs no CPU while idle. If it fails, the kernel logs
+Boot order: `uacpi_initialize`, the work thread, `uacpi_namespace_load` (also installs the SCI and the GPE blocks), the
+embedded controller, `uacpi_set_interrupt_model(IOAPIC)` (runs `\_PIC(1)`), then `uacpi_namespace_initialize`
+(`_STA`, `_INI`, `_REG`). After devfs, `acpi_events_initialize()` adds the buttons and calls
+`uacpi_finalize_gpe_initialization`, which enables every GPE with an `_Lxx`/`_Exx` method (QEMU: 2). QEMU loads 260
+objects on q35 and 349 on `pc`. Nothing polls, so the interpreter costs no CPU while idle. If it fails, the kernel logs
 `[ACPI] AML interpreter unavailable (...), PCI INTx uses the firmware interrupt lines` and keeps going.
+
+### Buttons (`hal/platform/acpi_events.c`)
+Like Linux `drivers/acpi/button.c`, each button is an evdev device (`BUS_HOST`, product 1 for power, 3 for sleep)
+that reports `KEY_POWER` or `KEY_SLEEP` press and release. A fixed button (the FADT `PWR_BUTTON`/`SLP_BUTTON` flag is
+clear) comes through a uACPI fixed-event handler: the SCI handler only queues the press, the ACPI thread emits it.
+Control-method buttons (`PNP0C0C`, `PNP0C0E`) report through `Notify(0x80)`. QEMU's `system_powerdown` raises the
+fixed power button on `pc` and q35: `[ACPI] power button pressed`. The power button takes `/dev/input/event2`, so USB
+input devices start at `event3`.
+
+### Embedded controller (`hal/platform/acpi_embedded_controller.c`)
+The controller comes from the ECDT (boot-time description, ACPI 6.5 section 5.2.16) or else the first `PNP0C09` device
+with two I/O ports in `_CRS` (data, then command/status) and an integer `_GPE`, as in Linux `drivers/acpi/ec.c`. It
+gets the EC address space handler before namespace initialization, so `_REG` and `_INI` can already use it.
+- Transactions (read 0x80, write 0x81, query 0x84) run one at a time under a sleeping lock and block on a wait queue
+  until IBF clears or OBF sets. The GPE wakes the queue on each status change; a one-tick timeout covers controllers
+  that raise no interrupt for it (Linux polls too). A transaction gives up after 500 ms. Fields wider than a byte take
+  one transaction per byte.
+- `SCI_EVT` in the status register queues the query work on the ACPI thread: it sends query commands and runs the
+  returned `_Qxx` method under the controller until the query value is 0 (at most 32 per event). `_GLK` makes the
+  query take the ACPI global lock, which the firmware also uses.
+- QEMU has no embedded controller; this path needs a real laptop (PWR-7 battery and lid events go through it).
 
 ### INTx routing from `_PRT` (`hal/platform/acpi_pci_routing.c`)
 `acpi_pci_interrupt_line(device, &line)` follows Linux `acpi_pci_irq_lookup`. It finds the namespace node of the
@@ -58,8 +85,11 @@ GSI, trigger and polarity from the link's `_CRS` (IRQ or Extended IRQ descriptor
 bridge level, done once per INTx device at attach time, never on an interrupt. QEMU q35 routes `GSIA`-`GSIH` to GSI
 16-23 (level, active-high); `pc` routes `LNKA`-`LNKD` to IRQ 5, 10 and 11.
 
-Not done yet: `_SRS` for link devices that the firmware left disabled (such a device falls back to the firmware
-interrupt-line register), and ACPI events (power button, lid, battery, embedded controller), which are PWR-1.
+A link device that the firmware left disabled (no IRQ in `_CRS`) is enabled like Linux `acpi_pci_link_allocate`: the
+first IRQ descriptor of `_PRS` is narrowed to the possible IRQ with the lowest penalty (Linux's table: timer, keyboard
+and cascade never, serial/parallel/RTC rarely, mouse/FPU/IDE seldom, 9-11 preferred, plus one share per link and for
+the SCI) and written with `_SRS`, then `_CRS` is read again: `[ACPI] interrupt link enabled through _SRS on IRQ n`.
+SeaBIOS and OVMF enable every link on QEMU, so this path runs on real machines only.
 
 ## Interrupt vectors
 | Vector | Use |
@@ -144,7 +174,7 @@ Interrupt handlers cannot take the kernel lock, so they cannot wake Linux poll a
 `kernel_services_request(flags)` is interrupt-safe: it ORs the flags into a pending mask and wakes the thread, which
 otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` wakes the wait queues that interrupt handlers and timer callbacks deferred
 (`linux_wait_queue_wake_deferred`: evdev, devfs input, the ALSA timer, timerfd), `KERNEL_SERVICE_SOUND` runs
-`sound_service()` (PCM pointers, then each stream's queue), `KERNEL_SERVICE_ACPI` runs the AML work that uACPI queued,
+`sound_service()` (PCM pointers, then each stream's queue),
 and `KERNEL_SERVICE_WAYLAND` runs one pass of the in-kernel Wayland leftover. Nothing in it
 polls on a timer.
 
@@ -188,3 +218,5 @@ with MSI turned off on q35 and checks that its INTx line comes from `_PRT` and t
 same code paths on `pc` (port I/O PCI, one CPU) and UEFI. These were checked by hand and are not in the suite: PS/2
 keyboard and mouse IRQs through the IOAPIC (keys and mouse moves sent from the QEMU monitor), `acpi_power_off` on `pc`
 and q35 (QEMU exits), and a wait-queue wake-up from the keyboard IRQ.
+Step 18 boots q35 with a QMP socket and sends `system_powerdown` once the compositor listens: the fixed power button
+must reach the ACPI thread (`[ACPI] power button pressed`).

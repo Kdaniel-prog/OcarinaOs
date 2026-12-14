@@ -201,6 +201,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
 
     vnode_t *sys_dir  = ramfs_mkdir(ramfs_root(), "sys");  sysfs_initialize(sys_dir);   /* before devfs: DRM adds its devices */
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
+    acpi_events_initialize();   /* the buttons are evdev nodes */
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);
     vnode_t *run_dir  = ramfs_mkdir(ramfs_root(), "run");
     if (run_dir) ramfs_mkdir(run_dir, "ocarina");

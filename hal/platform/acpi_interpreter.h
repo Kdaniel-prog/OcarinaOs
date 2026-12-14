@@ -1,14 +1,24 @@
-/* hal/platform/acpi_interpreter.h — the uACPI AML interpreter: namespace at boot, _PRT routing of PCI INTx pins (see docs/drivers/platform.md). */
+/* hal/platform/acpi_interpreter.h — the uACPI AML interpreter: namespace, events, embedded controller, _PRT routing (see docs/drivers/platform.md). */
 #pragma once
 #include "io_apic.h"
 #include "bus/pci.h"
 
-/* Loads the DSDT and SSDTs, selects the IOAPIC interrupt model (\_PIC(1)) and runs _STA/_INI; after pci_initialize(). */
+typedef struct acpi_work {
+    struct acpi_work *next;
+    void            (*handler)(void *context);
+    void             *context;
+} acpi_work_t;
+
+/* Loads the DSDT and SSDTs, starts the embedded controller, selects the IOAPIC model (\_PIC(1)), runs _STA/_INI; after pci_initialize(). */
 void acpi_interpreter_initialize(void);
-/* The kernel services thread runs deferred AML work (Notify handlers) here. */
-void acpi_interpreter_run_work(void);
+/* Buttons and GPEs: needs /dev/input (after devfs_init); enables the GPEs that have AML handlers. */
+void acpi_events_initialize(void);
 /* Fills line with the IOAPIC input of the device's INTx pin from the _PRT tables; returns 0 when ACPI does not describe it. */
 int  acpi_pci_interrupt_line(const pci_device_t *device, io_apic_line_t *line);
 
 /* Between the interpreter files: set once the namespace is initialized. */
 int  acpi_interpreter_ready(void);
+/* Interrupt-safe: queues work for the ACPI thread on the bootstrap CPU; the item must not be queued already. */
+void acpi_work_schedule(acpi_work_t *work);
+/* Finds the ECDT or PNP0C09 controller and installs its address space and GPE handlers; before namespace initialization. */
+void acpi_embedded_controller_initialize(void);

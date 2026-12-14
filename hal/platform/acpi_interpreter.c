@@ -11,6 +11,7 @@
 #include "sched/sched.h"
 #include "../../kernel/core/kernel_services.h"
 #include <uacpi/kernel_api.h>
+#include <uacpi/osi.h>
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
 
@@ -18,17 +19,12 @@
 #define ACPI_ISA_IRQ_COUNT       16
 #define ACPI_PORT_LIMIT          0x10000
 #define NANOSECONDS_PER_MILLISECOND 1000000ull
+#define ACPI_BOOTSTRAP_CPU_MASK  1ull
 
 typedef struct {
     uint32_t     units;
     wait_queue_t waiters;
 } acpi_semaphore_t;
-
-typedef struct acpi_work {
-    struct acpi_work  *next;
-    uacpi_work_handler handler;
-    uacpi_handle       context;
-} acpi_work_t;
 
 typedef struct {
     uacpi_interrupt_handler handler;
@@ -43,6 +39,7 @@ static acpi_work_t *work_head, *work_tail;
 static uint32_t work_outstanding;          // scheduled and not finished yet
 static uint32_t interrupts_running;
 static wait_queue_t work_idle_queue = WAIT_QUEUE_INITIALIZER;
+static wait_queue_t work_ready_queue = WAIT_QUEUE_INITIALIZER;
 
 int acpi_interpreter_ready(void) { return interpreter_ready; }
 
@@ -269,34 +266,53 @@ uacpi_handle uacpi_kernel_create_work_item(void) { return kmalloc(sizeof(acpi_wo
 
 void uacpi_kernel_free_work_item(uacpi_handle work_item) { kfree(work_item); }
 
-/* GPE and Notify work runs in the kernel services thread, never in the interrupt handler. */
-void uacpi_kernel_schedule_work(uacpi_work_type type, uacpi_handle work_item, uacpi_work_handler handler, uacpi_handle context) {
-    (void)type;
-    acpi_work_t *work = work_item;
-    *work = (acpi_work_t){ NULL, handler, context };
+void acpi_work_schedule(acpi_work_t *work) {
+    work->next = NULL;
     uint64_t flags = spinlock_acquire_save(&work_lock);
-    if (work_tail) work_tail->next = work; else work_head = work;
+    if (work_tail) work_tail->next = work; else __atomic_store_n(&work_head, work, __ATOMIC_RELEASE);
     work_tail = work;
     work_outstanding++;
     spinlock_release_restore(&work_lock, flags);
-    kernel_services_request(KERNEL_SERVICE_ACPI);
+    wait_queue_wake_all(&work_ready_queue);
 }
 
-void acpi_interpreter_run_work(void) {
+/* Every item runs on the bootstrap CPU, where uACPI wants GPE methods to avoid SMI firmware bugs. */
+void uacpi_kernel_schedule_work(uacpi_work_type type, uacpi_handle work_item, uacpi_work_handler handler, uacpi_handle context) {
+    (void)type;
+    acpi_work_t *work = work_item;
+    work->handler = handler;
+    work->context = context;
+    acpi_work_schedule(work);
+}
+
+static acpi_work_t *work_take(void) {
+    uint64_t flags = spinlock_acquire_save(&work_lock);
+    acpi_work_t *work = work_head;
+    if (work) {
+        __atomic_store_n(&work_head, work->next, __ATOMIC_RELEASE);
+        if (!work_head) work_tail = NULL;
+    }
+    spinlock_release_restore(&work_lock, flags);
+    return work;
+}
+
+static int work_available(void *context) {
+    (void)context;
+    return __atomic_load_n(&work_head, __ATOMIC_ACQUIRE) != NULL;
+}
+
+/* AML may sleep or wait for the embedded controller, so it gets its own thread instead of the kernel services thread. */
+static void acpi_work_thread(void) {
     for (;;) {
-        uint64_t flags = spinlock_acquire_save(&work_lock);
-        acpi_work_t *work = work_head;
-        if (work) {
-            work_head = work->next;
-            if (!work_head) work_tail = NULL;
+        wait_queue_wait(&work_ready_queue, work_available, NULL);
+        acpi_work_t *work;
+        while ((work = work_take())) {
+            // The handler may free or reschedule its item, so nothing reads it afterwards.
+            void (*handler)(void *context) = work->handler;
+            handler(work->context);
+            __atomic_sub_fetch(&work_outstanding, 1, __ATOMIC_ACQ_REL);
+            wait_queue_wake_all(&work_idle_queue);
         }
-        spinlock_release_restore(&work_lock, flags);
-        if (!work) return;
-        // The handler may free or reschedule its item, so nothing reads it afterwards.
-        uacpi_work_handler handler = work->handler;
-        handler(work->context);
-        __atomic_sub_fetch(&work_outstanding, 1, __ATOMIC_ACQ_REL);
-        wait_queue_wake_all(&work_idle_queue);
     }
 }
 
@@ -325,10 +341,31 @@ static uacpi_iteration_decision count_object(void *user, uacpi_namespace_node *n
     return UACPI_ITERATION_DECISION_CONTINUE;
 }
 
+/* Linux answers these _OSI feature strings besides the Windows ones uACPI enables by default (drivers/acpi/osi.c). */
+static void enable_linux_host_interfaces(void) {
+    static const uacpi_host_interface interfaces[] = {
+        UACPI_HOST_INTERFACE_MODULE_DEVICE, UACPI_HOST_INTERFACE_PROCESSOR_DEVICE,
+        UACPI_HOST_INTERFACE_3_0_SCP_EXTENSIONS, UACPI_HOST_INTERFACE_PROCESSOR_AGGREGATOR_DEVICE,
+    };
+    for (uint64_t index = 0; index < sizeof(interfaces) / sizeof(interfaces[0]); index++) uacpi_enable_host_interface(interfaces[index]);
+}
+
+static void start_work_thread(void) {
+    thread_t *thread = kernel_thread_start(acpi_work_thread);
+    if (thread) sched_set_affinity(thread, ACPI_BOOTSTRAP_CPU_MASK);
+}
+
 void acpi_interpreter_initialize(void) {
     uacpi_status status = uacpi_initialize(0);
-    if (status == UACPI_STATUS_OK) status = uacpi_namespace_load();
-    if (status == UACPI_STATUS_OK) status = uacpi_set_interrupt_model(UACPI_INTERRUPT_MODEL_IOAPIC);
+    if (status == UACPI_STATUS_OK) {
+        enable_linux_host_interfaces();
+        start_work_thread();
+        status = uacpi_namespace_load();
+    }
+    if (status == UACPI_STATUS_OK) {
+        acpi_embedded_controller_initialize();   // _INI and _REG may already read the controller
+        status = uacpi_set_interrupt_model(UACPI_INTERRUPT_MODEL_IOAPIC);
+    }
     if (status == UACPI_STATUS_OK) status = uacpi_namespace_initialize();
     if (status != UACPI_STATUS_OK) {
         serial_puts("[ACPI] AML interpreter unavailable (");

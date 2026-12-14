@@ -65,6 +65,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/platform/acpi.c \
             hal/platform/acpi_interpreter.c \
             hal/platform/acpi_pci_routing.c \
+            hal/platform/acpi_embedded_controller.c \
+            hal/platform/acpi_events.c \
             hal/platform/io_apic.c \
             hal/platform/system_timer.c \
             hal/platform/hpet.c \

@@ -167,7 +167,7 @@ interrupt_checks=(
     "[alsa-test] timer:|ALSA timer: system timer tick read after poll"
     "[alsa-test] all checks passed|ALSA raw-ioctl test (HDA)"
     "[USB-storage] sdb removed|USB hot-unplug: block device unregistered"
-    "[evdev] /dev/input/event2 removed|USB hot-unplug: evdev node removed"
+    "[evdev] /dev/input/event3 removed|USB hot-unplug: evdev node removed (event2 is the ACPI power button)"
 )
 virtio_sound_checks=(
     "(1af4:1059) interrupt: MSI-X|virtio-snd: MSI-X"
@@ -222,6 +222,11 @@ fault_checks=(
     "[ALSA] card 1: HDA Intel, playback|ALSA: the second HDA controller is card 1"
     "[alsa-test] card 1: mixer and playback|ALSA raw-ioctl test reaches card 1"
     "[alsa-test] all checks passed|ALSA raw-ioctl test on both HDA cards"
+)
+# Step 18: QMP system_powerdown once the compositor runs; QEMU q35 raises the ACPI fixed power button event.
+power_checks=(
+    "[ACPI] events enabled, power button on /dev/input|ACPI: GPEs finalized, fixed power button is an evdev device"
+    "[ACPI] power button pressed|ACPI: QMP system_powerdown raises the power button event"
 )
 VENUS_DEVICE="virtio-vga-gl,blob=true,hostmem=1G,venus=true"
 
@@ -376,6 +381,7 @@ write_expected_lines "$work_directory/linux.expected" "${linux_compatibility_che
 write_expected_lines "$work_directory/wifi.expected" "${wifi_checks[@]}"
 write_expected_lines "$work_directory/interrupts.expected" "${interrupt_checks[@]}"
 write_expected_lines "$work_directory/virtio_sound.expected" "${virtio_sound_checks[@]}"
+write_expected_lines "$work_directory/power.expected" "${power_checks[@]}"
 virtio_sound_available=0
 if qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-sound-pci"'; then virtio_sound_available=1; fi
 disks_ready=0
@@ -480,6 +486,9 @@ boot_until "$work_directory/interrupts.log" "$BOOT_TIMEOUT_SECONDS" "$work_direc
     -netdev user,id=network1 -device rtl8139,netdev=network1 \
     -netdev user,id=network2 -device e1000e,netdev=network2 \
     -audiodev none,id=audio0 -device intel-hda -device hda-duplex,audiodev=audio0 &
+qmp_when_ready "$work_directory/power.log" "$work_directory/power-qmp.socket" "[comp] listening on" '{"execute": "system_powerdown"}' &
+boot_until "$work_directory/power.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/power.expected" -- \
+    -machine q35 -cpu "$PROTECTED_CPU" -m 512M -cdrom ocarina.iso -nic none -qmp unix:"$work_directory/power-qmp.socket",server,nowait &
 if [ "$virtio_sound_available" -eq 1 ]; then
     boot_until "$work_directory/virtio_sound.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/virtio_sound.expected" -- \
         -machine q35 -m 512M -cdrom ocarina.iso -audiodev none,id=audio0 -device virtio-sound-pci,audiodev=audio0 &
@@ -678,6 +687,10 @@ else
     report FAIL "fault self-test ISO build"
     tail -5 "$work_directory/faults_build.log"
 fi
+
+echo "== 18. ACPI events (q35: uACPI fixed power button through QMP system_powerdown)"
+report_checks "$work_directory/power.log" "${power_checks[@]}"
+expect_no_crash "$work_directory/power.log" "no CPU exception (ACPI events)"
 
 echo
 report_stuck_processes "$work_directory"
