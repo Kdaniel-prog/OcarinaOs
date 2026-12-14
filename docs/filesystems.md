@@ -280,3 +280,14 @@ a dual-boot disk.
 | NTFS write, compressed files | not planned before the game layer needs them |
 | Flush at shutdown | PWR-2 adds `reboot(2)` and power-off; they must call `vfs_sync_all()` first |
 | Writeback flusher | a kernel thread that writes dirty mapped pages on a timer (the ext4 journal already commits on one) |
+
+## Volume statistics and space calls
+`statfs` and `fstatfs` fill `struct statfs` from `vfs_statistics` (`vnode_ops.statistics`, set on every vnode table of a
+volume filesystem): ext4 reads the superblock counts as the running transaction left them and subtracts the blocks
+reserved for root from `f_bavail`, FAT counts free clusters (the FSInfo value, else one pass over the FAT whose result
+the allocator keeps current), exFAT counts the zero bits of the allocation bitmap, NTFS reports the size and no free
+space (read-only), ramfs and the nodes of the boot tree report RAM (`f_type` = `RAMFS_MAGIC`). Descriptors without a volume
+(pipes, sockets, eventfd) report the anonymous inode filesystem. `sendfile` and `copy_file_range` move data through a
+64 KiB kernel buffer (no splice or reflink; a short write returns the unsent bytes to the input). `fallocate` grows the
+file size and zeroes holes (`PUNCH_HOLE | KEEP_SIZE`, `ZERO_RANGE`) but reserves no space, so a later write can still fail
+with `ENOSPC`; `posix_fadvise`, `readahead` and `sync_file_range` check their arguments, the last one syncs the file.

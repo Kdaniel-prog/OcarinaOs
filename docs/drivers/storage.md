@@ -4,7 +4,7 @@ Phase H3. Code: `kernel/block/`, `hal/storage/`. Status matrix: [../hardware.md]
 
 ## Block device layer (`kernel/block/block.c`)
 Every disk driver fills a `block_device_t` (name, driver name, sector size, sector count, read/write/flush callbacks,
-optional `maximum_sectors_per_transfer`) and calls `block_device_register`. The layer:
+optional `maximum_sectors_per_transfer`, optional `discard`) and calls `block_device_register`. The layer:
 
 - rejects a disk whose sector size is not 512, 1024, 2048 or 4096 bytes (`[block] nvme2n1: sector size 65536 not
   supported, rejected`), so no file system or bounce-buffer split ever sees an odd size;
@@ -17,7 +17,15 @@ optional `maximum_sectors_per_transfer`) and calls `block_device_register`. The 
   through one 64 KiB DMA bounce buffer, so driver callbacks always get a physically contiguous, page-aligned buffer;
 - runs a self-test at registration: reads sector 0 and prints its leading printable text
   (`[NVMe] sector 0: OCARINA-TEST-DISK-nvme`). Only when sector 0 starts with `OCARINA-TEST-DISK-` (the `make test`
-  disks) it also writes a pattern to sector 1 and reads it back (`sector 1 write verified`). Real disks never get written.
+  disks) it also writes a pattern to sector 1 and reads it back (`sector 1 write verified`), then fills 64 KiB from byte
+  64 KiB on, discards it and expects zeros (`discard verified`, or `discard not supported`). Real disks never get written;
+- `block_discard` (MEM-10) tells a disk that a sector range holds no data (SSD TRIM, thin-provisioned images). A partition
+  discards through its disk with the partition offset added; the driver's `maximum_discard_sectors` splits long ranges;
+  `BLOCK_DISCARD_UNSUPPORTED` means the driver has no `discard` function. Drivers: AHCI sends DATA SET MANAGEMENT with
+  the TRIM feature (one 512-byte block of up to 64 ranges of 65535 sectors, when IDENTIFY word 169 bit 0 is set), NVMe
+  sends Dataset Management with the Deallocate attribute (one range per command, when ONCS bit 2 is set), virtio-blk
+  sends `VIRTIO_BLK_T_DISCARD` (when `VIRTIO_BLK_F_DISCARD` is negotiated and the disk is writable). The block device
+  nodes accept `BLKDISCARD` (byte range, sector aligned, `EINVAL` outside the device, `EOPNOTSUPP` without driver support);
 
 - serializes all I/O on the shared bounce buffer with a sleeping lock (`kernel/lib/sleep_lock.h`), because
   drivers sleep mid-transfer;
@@ -109,7 +117,7 @@ size) and is shared with AHCI. On q35 there is no legacy IDE channel and the pro
    at one page (command list at 0, received FIS at 1024, one command table at 2048, IDENTIFY buffer at 3072),
    enable FIS receive. The signature then tells ATA (0x00000101) from ATAPI; only ATA disks are started.
 4. Commands use slot 0 and one PRDT entry: IDENTIFY, READ DMA EXT, WRITE DMA EXT (48-bit LBA); FLUSH CACHE EXT
-   has no PRDT entry.
+   has no PRDT entry; DATA SET MANAGEMENT (TRIM) writes its range block into the IDENTIFY buffer, which is free after setup.
 
 Not yet: ATAPI (CD-ROM), NCQ, multiple slots, port multipliers, hot plug.
 
@@ -123,6 +131,7 @@ Not yet: ATAPI (CD-ROM), NCQ, multiple slots, port multipliers, hot plug.
    (`LBADS` outside 9..31 is rejected; the block layer then rejects any size other than 512 to 4096).
 5. READ/WRITE use PRP1/PRP2; a transfer longer than two pages uses the controller's PRP list page. The transfer
    limit is the smaller of MDTS and one PRP list page.
+6. Dataset Management (Deallocate) builds its one range in the PRP list page, which the block lock keeps free.
 
 Completion: the I/O completion queue is created with interrupts enabled on vector 0. The waiter checks the phase bit
 of the next completion entry after each wake-up, skips entries whose command identifier is not the one it waits for,
@@ -134,7 +143,8 @@ transport: walks the vendor-specific capabilities (`pci_find_capability(..., PCI
 the common, notify and device configuration regions. Negotiates `VIRTIO_F_VERSION_1` (plus `VIRTIO_BLK_F_RO` when
 offered, which drops the write callback), sets up queue 0 with up to 16 entries in one page and reads the capacity
 from the device configuration. Each request is a three-descriptor chain: header, data, status byte. A flush
-(`VIRTIO_BLK_F_FLUSH`, negotiated when offered) has no data descriptor.
+(`VIRTIO_BLK_F_FLUSH`, negotiated when offered) has no data descriptor. A discard (`VIRTIO_BLK_F_DISCARD`) is header,
+one 16-byte segment, status; the segment sits in the request page after the status byte.
 
 The transport (capability walk, status handshake, split virtqueue) lives in `hal/bus/virtio.c`, shared with virtio-net,
 virtio-snd and virtio-gpu.
