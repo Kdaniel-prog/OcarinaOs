@@ -95,6 +95,7 @@ typedef struct page_table_walk {
     void     (*visit)(struct page_table_walk *walk, uint64_t *pte, uint64_t address);
     void      *context;
     int        stopped;       /* a visitor sets it to end the walk early */
+    int        non_present;   /* also visit non-zero entries that are not present (swap entries) */
 } page_table_walk_t;
 /* Calls walk->visit for every present PTE in the range, skipping absent tables: O(present tables), not O(range). */
 void vmm_walk_range(page_table_walk_t *walk);

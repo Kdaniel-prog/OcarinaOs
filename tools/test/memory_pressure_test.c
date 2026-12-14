@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/swap.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -19,6 +20,9 @@
 #define WINDOW_BYTES           (16UL << 20)
 #define OVERSIZED_BYTES        (1UL << 30)      /* four times the guest's RAM */
 #define RUNAWAY_LIMIT_BYTES    (2UL << 30)
+#define SWAP_WORKLOAD_BYTES    (384UL << 20)    /* one and a half times the guest's RAM */
+#define SWAP_DEVICE            "/dev/sdb"
+#define WORDS_PER_PAGE         (PAGE_SIZE / sizeof(unsigned long))
 
 static void report(const char *name, int passed, const char *detail) {
     printf("OCARINA-%s-%s%s%s\n", name, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -138,9 +142,65 @@ static void test_out_of_memory(void) {
     report("ABI-OOM", overcommit_ok && killed && stalled, detail);
 }
 
+/* "Used" column of an area in /proc/swaps, or -1 when it is not listed. */
+static long swap_used_kilobytes(const char *name) {
+    char text[2048];
+    int file = open("/proc/swaps", O_RDONLY);
+    ssize_t length = file >= 0 ? read(file, text, sizeof(text) - 1) : -1;
+    if (file >= 0) close(file);
+    if (length <= 0) return -1;
+    text[length] = '\0';
+    char *line = strstr(text, name);
+    long size = -1, used = -1;
+    if (!line || sscanf(line + strlen(name), " %*s %ld %ld", &size, &used) != 2) return -1;
+    return used;
+}
+
+/* Every word of a page holds its index, so swapped pages compress well (zram) and any mix-up shows. */
+static void pattern_write(unsigned long *words, unsigned long first_page, unsigned long pages) {
+    for (unsigned long page = first_page; page < first_page + pages; page++)
+        for (unsigned long word = 0; word < WORDS_PER_PAGE; word++) words[page * WORDS_PER_PAGE + word] = page * 0x9E3779B1UL + word % 4;
+}
+
+static unsigned long pattern_errors(const unsigned long *words, unsigned long first_page, unsigned long pages) {
+    unsigned long errors = 0;
+    for (unsigned long page = first_page; page < first_page + pages; page++)
+        for (unsigned long word = 0; word < WORDS_PER_PAGE; word++) errors += words[page * WORDS_PER_PAGE + word] != page * 0x9E3779B1UL + word % 4;
+    return errors;
+}
+
+/* MEM-5: zram from boot plus a disk partition hold a workload larger than RAM; swapoff brings the disk pages back. */
+static void test_swap(void) {
+    char detail[256] = "";
+    unsigned long pages = SWAP_WORKLOAD_BYTES / PAGE_SIZE, half = pages / 2;
+    long zram_listed = swap_used_kilobytes("/dev/zram0");
+    int swapped_on = swapon(SWAP_DEVICE, 0) == 0;
+    unsigned long *words = mmap(NULL, SWAP_WORKLOAD_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (!swapped_on || words == MAP_FAILED) {
+        snprintf(detail, sizeof(detail), "swapon %s (errno %d), zram0 listed %d, mmap %s", swapped_on ? "ok" : "failed", errno,
+                 zram_listed >= 0, words == MAP_FAILED ? "failed" : "ok");
+        report("SWAP", 0, detail);
+        return;
+    }
+    pattern_write(words, 0, pages);
+    long zram_used = swap_used_kilobytes("/dev/zram0"), disk_used = swap_used_kilobytes(SWAP_DEVICE);
+    unsigned long errors = pattern_errors(words, 0, pages);
+    munmap(words, half * PAGE_SIZE);
+    int swapped_off = swapoff(SWAP_DEVICE) == 0;
+    int swapoff_errno = errno;
+    unsigned long errors_after = pattern_errors(words, half, pages - half);
+    snprintf(detail, sizeof(detail), "zram0 used %ld kB, %s used %ld kB, %lu bad words, swapoff %s (errno %d), %lu bad words after it",
+             zram_used, SWAP_DEVICE, disk_used, errors, swapped_off ? "ok" : "failed", swapped_off ? 0 : swapoff_errno, errors_after);
+    printf("[pressure] %s\n", detail);
+    report("SWAP", zram_listed >= 0 && zram_used > 0 && disk_used > 0 && !errors && swapped_off && !errors_after &&
+                   swap_used_kilobytes(SWAP_DEVICE) < 0, detail);
+    munmap(words + half * WORDS_PER_PAGE, (pages - half) * PAGE_SIZE);
+}
+
 int main(void) {
     test_reclaim_keeps_resident_set();
     test_out_of_memory();
+    test_swap();
     printf("OCARINA-PRESSURE-TEST-DONE\n");
     return 0;
 }

@@ -4,6 +4,7 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/reclaim.h"
 #include "../../kernel/mm/pressure.h"
+#include "../../kernel/mm/swap.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
 #include "sched/sched.h"
@@ -14,21 +15,23 @@
 #define BYTES_PER_KILOBYTE  1024
 
 static int32_t      victim_pid;
+
+static uint64_t total_pages(void) { return pmm_total_pages() + swap_total_pages(); }
 static wait_queue_t victim_wait = WAIT_QUEUE_INITIALIZER;
 
-/* Linux oom_badness: resident, swapped and page-table pages, moved by oom_score_adj per mille of RAM; 0 = never. */
+/* Linux oom_badness: resident, swapped and page-table pages, moved by oom_score_adj per mille of RAM + swap; 0 = never. */
 static uint64_t badness(linux_process_t *process, address_space_usage_t *usage) {
     if (!process->address_space || process->zombie || process->oom_score_adjust == OOM_SCORE_ADJUST_MINIMUM) return 0;
     address_space_usage(process->address_space, usage);
     int64_t points = (int64_t)(usage->resident_pages + usage->swapped_pages + usage->page_table_pages) +
-                     process->oom_score_adjust * (int64_t)pmm_total_pages() / OOM_SCORE_ADJUST_MAXIMUM;
+                     process->oom_score_adjust * (int64_t)total_pages() / OOM_SCORE_ADJUST_MAXIMUM;
     return points > 0 ? (uint64_t)points : 1;
 }
 
 int64_t linux_out_of_memory_score(linux_process_t *process) {
     address_space_usage_t usage;
     uint64_t points = badness(process, &usage);
-    return points ? (int64_t)(OOM_SCORE_SCALE + points * OOM_SCORE_SCALE / pmm_total_pages()) : 0;
+    return points ? (int64_t)(OOM_SCORE_SCALE + points * OOM_SCORE_SCALE / total_pages()) : 0;
 }
 
 static void victim_report(linux_process_t *victim, const address_space_usage_t *usage) {
@@ -40,6 +43,8 @@ static void victim_report(linux_process_t *victim, const address_space_usage_t *
     serial_put_decimal(victim->address_space->total_bytes / BYTES_PER_KILOBYTE);
     serial_puts(" kB, rss ");
     serial_put_decimal(usage->resident_pages * KILOBYTES_PER_PAGE);
+    serial_puts(" kB, swap ");
+    serial_put_decimal(usage->swapped_pages * KILOBYTES_PER_PAGE);
     serial_puts(" kB\n");
 }
 

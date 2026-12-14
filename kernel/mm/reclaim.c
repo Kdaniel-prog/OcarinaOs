@@ -6,6 +6,7 @@
 #include "platform/serial.h"
 #include "../core/kernel_services.h"
 #include "pressure.h"
+#include "swap.h"
 
 #define KILOBYTES_PER_PAGE             4
 #define MINIMUM_FREE_KILOBYTES_LOWEST  128        /* Linux min_free_kbytes bounds */
@@ -54,6 +55,8 @@ void reclaim_set_scanner(void (*scanner)(reclaim_scan_t *scan)) { address_space_
 
 void reclaim_set_out_of_memory_handler(int (*handler)(void)) { out_of_memory_handler = handler; }
 
+int reclaim_memory_low(void) { return pmm_free_pages() < watermark_low; }
+
 /* Cold pages of user page tables: lazily freed and (with swap) anonymous pages are freed, file pages unmapped. */
 static uint64_t address_space_reclaim(uint64_t target, int swap) {
     if (!address_space_scanner || !target) return 0;
@@ -68,7 +71,7 @@ static uint64_t reclaim_batch(void) {
     uint64_t anonymous_target = RECLAIM_BATCH * (uint64_t)reclaim_swappiness / SWAPPINESS_TOTAL;
     if (page_cache_inactive_pages() >= RECLAIM_BATCH * CACHE_TRIM_BATCHES) anonymous_target = 0;
     uint64_t freed = page_cache_reclaim(RECLAIM_BATCH - anonymous_target);
-    return freed + address_space_reclaim(RECLAIM_BATCH - freed, 0);
+    return freed + address_space_reclaim(RECLAIM_BATCH - freed, swap_space_available());
 }
 
 static int reclaim_needed(void *context) {

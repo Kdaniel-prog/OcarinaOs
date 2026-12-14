@@ -6,6 +6,7 @@
 #include "../../kernel/vfs/page_cache.h"
 #include "../../kernel/mm/reclaim.h"
 #include "../../kernel/mm/overcommit.h"
+#include "../../kernel/mm/swap.h"
 #include "cpu/tlb.h"
 #include <stddef.h>
 
@@ -293,6 +294,10 @@ typedef struct {
 static void zap_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
     region_walk_t *context = walk->context;
     uint64_t entry = __atomic_exchange_n(pte, 0, __ATOMIC_ACQ_REL);
+    if (swap_pte_is_entry(entry)) {   /* not present, so no TLB entry to flush */
+        swap_free(swap_entry_from_pte(entry));
+        return;
+    }
     if ((entry & VMM_DIRTY) && region_writes_back(context->region))
         page_cache_mark_dirty(context->region->vnode, region_file_page(context->region, address));
     gather_address(context->gather, address);
@@ -303,7 +308,7 @@ static void zap_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) 
 static void region_zap(tlb_gather_t *gather, const memory_region_t *region, uint64_t start, uint64_t end) {
     region_walk_t context = { .gather = gather, .region = region };
     vmm_walk_range(&(page_table_walk_t){ .pagemap = gather->space->pagemap, .start = start, .end = end,
-                                         .visit = zap_visit, .context = &context });
+                                         .visit = zap_visit, .context = &context, .non_present = 1 });
 }
 
 static void protect_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
@@ -477,6 +482,7 @@ typedef struct {
 static void usage_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
     usage_walk_t *context = walk->context;
     if (*pte & VMM_PRESENT) context->usage->resident_pages++;
+    else if (swap_pte_is_entry(*pte)) context->usage->swapped_pages++;
     if (address / PAGE_TABLE_SPAN + 1 != context->last_table) context->usage->page_table_pages++;
     context->last_table = address / PAGE_TABLE_SPAN + 1;
 }
@@ -485,16 +491,20 @@ void address_space_usage(address_space_t *space, address_space_usage_t *usage) {
     *usage = (address_space_usage_t){ 0 };
     usage_walk_t context = { .usage = usage, .last_table = 0 };
     vmm_walk_range(&(page_table_walk_t){ .pagemap = space->pagemap, .start = 0, .end = USER_SPACE_END,
-                                         .visit = usage_visit, .context = &context });
+                                         .visit = usage_visit, .context = &context, .non_present = 1 });
 }
 
 /* ── Reclaim: a clock over the page tables; the accessed bit gives every page a second chance ── */
+
+#define SWAP_OUT_BATCH 32   /* pages whose PTE became a swap entry, written after one TLB flush */
 
 typedef struct {
     address_space_t       *space;
     tlb_gather_t          *gather;
     const memory_region_t *region;
     reclaim_scan_t        *scan;
+    swap_entry_t           swapped[SWAP_OUT_BATCH];
+    uint32_t               swapped_count;
 } reclaim_walk_t;
 
 /* A file page whose PTE can go: the page cache (or a boot module) still has it, so a fault maps it again. */
@@ -527,13 +537,40 @@ static void file_page_drop(reclaim_walk_t *context, uint64_t *pte, uint64_t addr
     context->scan->unmapped++;
 }
 
+/* Private pages only this PTE holds: anonymous memory and copied pages of private file mappings. */
+static int page_swappable(const memory_region_t *region, uint64_t entry) {
+    if (region->kind != REGION_ANONYMOUS && region->kind != REGION_FILE_PRIVATE) return 0;
+    return (entry & VMM_OWNED_PAGE) && !(entry & PTE_LAZY_FREE) && pmm_page_references(entry & VMM_ADDRESS_MASK) == 1;
+}
+
+/* The swap cache holds the page from now on, so a fault before the write finds it there (Linux add_to_swap). */
+static void page_swap_out(reclaim_walk_t *context, uint64_t *pte, uint64_t address) {
+    swap_entry_t swap = swap_allocate();
+    if (!swap) {
+        context->scan->swap = 0;
+        return;
+    }
+    uint64_t physical = *pte & VMM_ADDRESS_MASK;
+    if (!swap_cache_add(swap, physical)) {
+        swap_free(swap);
+        return;
+    }
+    __atomic_store_n(pte, swap_entry_to_pte(swap), __ATOMIC_RELEASE);
+    gather_address(context->gather, address);
+    gather_page(context->gather, physical);
+    context->swapped[context->swapped_count++] = swap;
+    context->scan->freed++;
+}
+
 static void reclaim_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
     reclaim_walk_t *context = walk->context;
     reclaim_scan_t *scan = context->scan;
     uint64_t entry = *pte;
     if (!(entry & VMM_PRESENT)) return;
     context->space->reclaim_cursor = address + USER_PAGE_SIZE;
-    if (++scan->scanned >= scan->budget || scan->freed + scan->unmapped + 1 >= scan->target) walk->stopped = 1;
+    if (++scan->scanned >= scan->budget || scan->freed + scan->unmapped + 1 >= scan->target ||
+        context->swapped_count + 1 >= SWAP_OUT_BATCH)
+        walk->stopped = 1;
     if (entry & VMM_ACCESSED) {   /* x86 needs no TLB flush to clear the accessed bit (Linux ptep_clear_flush_young) */
         __atomic_fetch_and(pte, ~VMM_ACCESSED, __ATOMIC_ACQ_REL);
         return;
@@ -542,21 +579,30 @@ static void reclaim_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t addre
     if (region->kind == REGION_ANONYMOUS) {
         int exclusive = (entry & VMM_OWNED_PAGE) && pmm_page_references(entry & VMM_ADDRESS_MASK) == 1;
         if (exclusive && (entry & PTE_LAZY_FREE)) lazy_free_drop(context, pte, address);
+        else if (scan->swap && page_swappable(region, entry)) page_swap_out(context, pte, address);
         return;
     }
     if (file_page_droppable(region, entry, address)) file_page_drop(context, pte, address);
+    else if (scan->swap && page_swappable(region, entry)) page_swap_out(context, pte, address);
+}
+
+/* After the flush no CPU can write the pages any more, so their contents go to swap. */
+static void swapped_pages_write(reclaim_walk_t *context) {
+    for (uint32_t index = 0; index < context->swapped_count; index++) swap_write_out(context->swapped[index]);
+    context->swapped_count = 0;
 }
 
 /* Walks from the cursor to the end of the space and wraps once; locked and device regions are skipped. */
 void address_space_reclaim(address_space_t *space, reclaim_scan_t *scan) {
     tlb_gather_t gather;
     gather_begin(&gather, space);
+    reclaim_walk_t context = { .space = space, .gather = &gather, .scan = scan };
     uint64_t start = space->reclaim_cursor;
     for (int pass = 0; pass < 2 && scan->scanned < scan->budget && scan->freed + scan->unmapped < scan->target; pass++) {
         memory_region_t *region = region_first_ending_above(space, pass ? 0 : start);
         for (; region && (!pass || region->range.start < start); region = region_next(region)) {
             if (region->locked || region->kind == REGION_DEVICE) continue;
-            reclaim_walk_t context = { .space = space, .gather = &gather, .region = region, .scan = scan };
+            context.region = region;
             page_table_walk_t walk = { .pagemap = space->pagemap, .start = maximum(region->range.start, pass ? 0 : start),
                                        .end = region->range.end, .visit = reclaim_visit, .context = &context };
             vmm_walk_range(&walk);
@@ -565,6 +611,7 @@ void address_space_reclaim(address_space_t *space, reclaim_scan_t *scan) {
         if (!region) space->reclaim_cursor = 0;
     }
     gather_flush(&gather);
+    swapped_pages_write(&context);
 }
 
 /* msync: the dirty bits of shared file pages go to the page cache; synchronous also writes those files back. */
@@ -742,6 +789,12 @@ typedef struct {
 static void move_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
     move_walk_t *move = walk->context;
     uint64_t entry = __atomic_exchange_n(pte, 0, __ATOMIC_ACQ_REL);
+    if (swap_pte_is_entry(entry)) {
+        uint64_t *target = vmm_get_pte(walk->pagemap, address + move->displacement, 1);
+        if (target) *target = entry;
+        else swap_free(swap_entry_from_pte(entry));
+        return;
+    }
     vmm_map_page(walk->pagemap, address + move->displacement, entry & VMM_ADDRESS_MASK, entry & ~VMM_ADDRESS_MASK);
     gather_address(move->gather, address);
 }
@@ -766,7 +819,7 @@ static int64_t region_move(address_space_t *space, const remap_request_t *remap,
     gather_begin(&gather, space);
     move_walk_t move = { .gather = &gather, .displacement = destination - remap->old_address };
     vmm_walk_range(&(page_table_walk_t){ .pagemap = space->pagemap, .start = remap->old_address, .end = old_end,
-                                         .visit = move_visit, .context = &move });
+                                         .visit = move_visit, .context = &move, .non_present = 1 });
     gather_flush(&gather);
     region_unlink(space, region);
     region->range.start = destination;
@@ -935,6 +988,21 @@ static memory_region_t *grow_stack_region(address_space_t *space, uint64_t addre
     return region;
 }
 
+/* A swapped-out page comes back as a private page of this PTE; swap_in may sleep, so the PTE is looked up again. */
+static int swap_fault(address_space_t *space, const memory_region_t *region, uint64_t page_address, uint64_t swapped) {
+    uint64_t physical = swap_in(swap_entry_from_pte(swapped));
+    uint64_t *pte = vmm_get_pte(space->pagemap, page_address, 0);
+    if (!physical) return pte && *pte != swapped ? 0 : SEGV_MAPERR;   /* another thread swapped it in meanwhile */
+    uint64_t entry = physical | pte_with_protection(VMM_OWNED_PAGE | VMM_DIRTY, region->protection);
+    uint64_t expected = swapped;
+    if (!pte || !__atomic_compare_exchange_n(pte, &expected, entry, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        pmm_free((void *)physical);
+        return 0;
+    }
+    swap_free(swap_entry_from_pte(swapped));
+    return 0;
+}
+
 int address_space_handle_fault(address_space_t *space, uint64_t address, int write, int instruction_fetch) {
     memory_region_t *region = address_space_find(space, address);
     if (!region) region = grow_stack_region(space, address);
@@ -945,6 +1013,7 @@ int address_space_handle_fault(address_space_t *space, uint64_t address, int wri
     if (instruction_fetch && !(protection & PROT_EXEC)) return SEGV_ACCERR;
     uint64_t page_address = page_down(address);
     uint64_t *pte = vmm_get_pte(space->pagemap, page_address, 0);
+    if (pte && swap_pte_is_entry(*pte)) return swap_fault(space, region, page_address, *pte);
     if (pte && (*pte & VMM_PRESENT)) {
         if (write && (*pte & PTE_COPY_ON_WRITE))
             return copy_on_write_break(space, pte, page_address, protection) < 0 ? SEGV_MAPERR : 0;
@@ -953,6 +1022,34 @@ int address_space_handle_fault(address_space_t *space, uint64_t address, int wri
         return 0;
     }
     return map_region_page(space, region, page_address, write) < 0 ? SEGV_MAPERR : 0;
+}
+
+typedef struct {
+    uint32_t area;
+    uint64_t address, pte;
+} swap_find_t;
+
+static void swap_find_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
+    swap_find_t *find = walk->context;
+    if (!swap_pte_is_entry(*pte) || SWAP_ENTRY_AREA(swap_entry_from_pte(*pte)) != find->area) return;
+    find->address = address;
+    find->pte = *pte;
+    walk->stopped = 1;
+}
+
+/* swapoff: finds the next entry of the area, then swaps it in outside the walk, because swap-in may sleep. */
+int address_space_swap_in_area(address_space_t *space, uint32_t area) {
+    for (uint64_t address = 0; address < USER_SPACE_END; address += USER_PAGE_SIZE) {
+        swap_find_t find = { .area = area };
+        page_table_walk_t walk = { .pagemap = space->pagemap, .start = address, .end = USER_SPACE_END,
+                                   .visit = swap_find_visit, .context = &find, .non_present = 1 };
+        vmm_walk_range(&walk);
+        if (!walk.stopped) return 0;
+        address = find.address;
+        memory_region_t *region = address_space_find(space, address);
+        if (!region || swap_fault(space, region, address, find.pte) != 0) return -ENOMEM;
+    }
+    return 0;
 }
 
 /* A page the kernel may write: present and writable, or made so by the fault path, which checks PROT_WRITE. */
@@ -983,6 +1080,13 @@ typedef struct {
 
 static void clone_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
     clone_walk_t *clone = walk->context;
+    if (swap_pte_is_entry(*pte)) {   /* the child refers to the same slot; each side swaps in its own copy */
+        uint64_t *target = vmm_get_pte(clone->target, address, 1);
+        if (!target) return;
+        swap_duplicate(swap_entry_from_pte(*pte));
+        *target = *pte;
+        return;
+    }
     uint64_t physical = *pte & VMM_ADDRESS_MASK;
     if (*pte & VMM_OWNED_PAGE) pmm_page_reference(physical);
     if (clone->region->kind == REGION_ANONYMOUS || clone->region->kind == REGION_FILE_PRIVATE)
@@ -1009,7 +1113,8 @@ address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_
         region_link(copy, duplicate);
         clone_walk_t clone = { .region = region, .target = target_pagemap };
         vmm_walk_range(&(page_table_walk_t){ .pagemap = source->pagemap, .start = region->range.start,
-                                             .end = region->range.end, .visit = clone_visit, .context = &clone });
+                                             .end = region->range.end, .visit = clone_visit, .context = &clone,
+                                             .non_present = 1 });
     }
     flush_all(source);
     return copy;

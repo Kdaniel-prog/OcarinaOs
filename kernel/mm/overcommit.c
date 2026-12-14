@@ -1,6 +1,7 @@
 /* kernel/mm/overcommit.c — commit accounting like Linux: heuristic, always and never modes. */
 #include "overcommit.h"
 #include "pmm.h"
+#include "swap.h"
 
 #define PERCENT 100
 
@@ -10,7 +11,7 @@ int64_t overcommit_ratio = 50;
 static int64_t committed_pages;
 
 uint64_t commit_limit_pages(void) {
-    return pmm_total_pages() * (uint64_t)overcommit_ratio / PERCENT;
+    return swap_total_pages() + pmm_total_pages() * (uint64_t)overcommit_ratio / PERCENT;
 }
 
 uint64_t commit_committed_pages(void) {
@@ -21,7 +22,7 @@ uint64_t commit_committed_pages(void) {
 /* Guess refuses only one request larger than RAM + swap; never keeps Committed_AS under CommitLimit. */
 int commit_allowed(uint64_t pages) {
     if (overcommit_memory == OVERCOMMIT_ALWAYS) return 1;
-    if (overcommit_memory == OVERCOMMIT_GUESS) return pages <= pmm_total_pages();
+    if (overcommit_memory == OVERCOMMIT_GUESS) return pages <= pmm_total_pages() + swap_total_pages();
     return commit_committed_pages() + pages <= commit_limit_pages();
 }
 

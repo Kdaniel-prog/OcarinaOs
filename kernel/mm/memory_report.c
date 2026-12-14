@@ -6,6 +6,7 @@
 #include "platform/serial.h"
 #include "lib/text.h"
 #include "overcommit.h"
+#include "swap.h"
 
 #define KILOBYTES_PER_PAGE   4
 #define BYTES_PER_KILOBYTE   1024
@@ -52,13 +53,13 @@ uint64_t memory_report_meminfo(char *buffer, uint64_t capacity) {
     meminfo_line(&text, "Cached:",       cached_kilobytes);
     meminfo_line(&text, "Active(file):", (page_cache_pages() - page_cache_inactive_pages()) * KILOBYTES_PER_PAGE);
     meminfo_line(&text, "Inactive(file):", page_cache_inactive_pages() * KILOBYTES_PER_PAGE);
-    meminfo_line(&text, "SwapCached:",   0);
+    meminfo_line(&text, "SwapCached:",   swap_cached_pages() * KILOBYTES_PER_PAGE);
     meminfo_line(&text, "Shmem:",        0);
     meminfo_line(&text, "Slab:",         slab_kilobytes);
     meminfo_line(&text, "SReclaimable:", 0);
     meminfo_line(&text, "SUnreclaim:",   slab_kilobytes);
-    meminfo_line(&text, "SwapTotal:",    0);
-    meminfo_line(&text, "SwapFree:",     0);
+    meminfo_line(&text, "SwapTotal:",    swap_total_pages() * KILOBYTES_PER_PAGE);
+    meminfo_line(&text, "SwapFree:",     swap_free_pages() * KILOBYTES_PER_PAGE);
     meminfo_line(&text, "CommitLimit:",  commit_limit_pages() * KILOBYTES_PER_PAGE);
     meminfo_line(&text, "Committed_AS:", commit_committed_pages() * KILOBYTES_PER_PAGE);
     return text_finish(&text);

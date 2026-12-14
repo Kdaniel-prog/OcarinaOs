@@ -1,9 +1,17 @@
 #include "task.h"
+#include "memory_reclaim.h"
 #include "../../kernel/vfs/ramfs.h"
+#include "../../kernel/mm/swap.h"
+#include "../../kernel/mm/swap_disk.h"
 #include <stddef.h>
 
 #define PAGE_MASK (USER_PAGE_SIZE - 1)
 #define BRK_LIMIT (1ULL << 30)
+#define SWAP_FLAG_PREFER        0x8000
+#define SWAP_FLAG_PRIORITY_MASK 0x7FFF
+#define SWAP_FLAG_DISCARD_ALL   0x70000   /* SWAP_FLAG_DISCARD, _ONCE and _PAGES: accepted, discard is MEM-10 */
+#define SWAPOFF_PASSES          4
+#define DEVICE_DIRECTORY        "/dev/"
 
 static uint64_t page_up(uint64_t value) { return (value + PAGE_MASK) & ~PAGE_MASK; }
 
@@ -179,6 +187,52 @@ static int64_t sys_msync(uint64_t address, uint64_t length, uint64_t flags) {
 }
 
 
+/* The swap name of a path: /dev/<device> for a block device (as Linux shows it in /proc/swaps), else the path itself. */
+static int swap_name(uint64_t user_path, char *name, block_device_t **device) {
+    int result = linux_resolve_path(AT_FDCWD, user_path, name);
+    if (result < 0) return result;
+    vnode_t *vnode = NULL;
+    result = vfs_lookup(name, &vnode);
+    *device = NULL;
+    if (result < 0) return result;
+    if (vnode->type == VFS_TYPE_BLK) *device = vnode->private;
+    vnode_release(vnode);
+    if (!*device) return -EINVAL;   /* swap files are MEM-6 */
+    string_copy(name, DEVICE_DIRECTORY, VFS_PATH_MAX);
+    string_copy(name + sizeof(DEVICE_DIRECTORY) - 1, (*device)->name, VFS_PATH_MAX - sizeof(DEVICE_DIRECTORY) + 1);
+    return 0;
+}
+
+static int64_t sys_swapon(uint64_t path, uint64_t flags) {
+    if (linux_current_process()->uid != 0) return -EPERM;
+    if (flags & ~(uint64_t)(SWAP_FLAG_PREFER | SWAP_FLAG_PRIORITY_MASK | SWAP_FLAG_DISCARD_ALL)) return -EINVAL;
+    char name[VFS_PATH_MAX];
+    block_device_t *device = NULL;
+    int result = swap_name(path, name, &device);
+    if (result < 0) return result;
+    int32_t priority = (flags & SWAP_FLAG_PREFER) ? (int32_t)(flags & SWAP_FLAG_PRIORITY_MASK) : SWAP_PRIORITY_NONE;
+    result = swap_disk_open(device, name, priority);
+    return result < 0 ? result : 0;
+}
+
+/* Linux try_to_unuse: every page of the area comes back into memory before the area goes. */
+static int64_t sys_swapoff(uint64_t path) {
+    if (linux_current_process()->uid != 0) return -EPERM;
+    char name[VFS_PATH_MAX];
+    block_device_t *device = NULL;
+    int result = swap_name(path, name, &device);
+    if (result < 0 && result != -ENOENT) return result;   /* /dev/zram0 has no device node */
+    swap_area_t *area = swap_area_deactivate(name);
+    if (!area) return -EINVAL;
+    for (int pass = 0; pass < SWAPOFF_PASSES; pass++) {
+        result = linux_swap_in_area(swap_area_index(area));
+        if (result < 0) break;
+        if (swap_area_remove(area) == 0) return 0;
+    }
+    swap_area_reactivate(area);
+    return result < 0 ? result : -EBUSY;
+}
+
 void linux_register_memory_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 9,   sys_mmap);
     SYSCALL(table, 10,  sys_mprotect);
@@ -191,5 +245,7 @@ void linux_register_memory_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 150, sys_munlock);
     SYSCALL(table, 151, sys_mlockall);
     SYSCALL(table, 152, sys_munlockall);
+    SYSCALL(table, 167, sys_swapon);
+    SYSCALL(table, 168, sys_swapoff);
     SYSCALL(table, 325, sys_mlock2);
 }

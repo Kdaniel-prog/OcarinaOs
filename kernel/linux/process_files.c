@@ -6,6 +6,7 @@
 #include "../../kernel/mm/reclaim.h"
 #include "../../kernel/mm/overcommit.h"
 #include "../../kernel/mm/pressure.h"
+#include "../../kernel/mm/swap.h"
 #include "out_of_memory.h"
 #include "fd.h"
 
@@ -148,6 +149,17 @@ static int64_t oom_score_adjust_write(vnode_t *vnode, const void *buffer, uint64
 }
 
 static vnode_ops_t oom_score_operations = { .read = oom_score_read };
+
+/* ── /proc/swaps ── */
+
+static uint64_t swaps_text(text_t *text) { return swap_format_areas(text); }
+
+static int64_t swaps_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
+    (void)vnode;
+    return generated_read(swaps_text, buffer, offset, length);
+}
+
+static vnode_ops_t swaps_operations = { .read = swaps_read };
 static vnode_ops_t oom_score_adjust_operations = {
     .read = oom_score_adjust_read, .write = oom_score_adjust_write, .truncate = setting_truncate,
 };
@@ -208,6 +220,7 @@ void linux_process_files_initialize(vnode_t *proc_directory) {
         ramfs_create_node(self_directory, "oom_score", VFS_TYPE_REG, &oom_score_operations, NULL);
         ramfs_create_node(self_directory, "oom_score_adj", VFS_TYPE_REG, &oom_score_adjust_operations, NULL);
     }
+    ramfs_create_node(proc_directory, "swaps", VFS_TYPE_REG, &swaps_operations, NULL);
     vnode_t *pressure_directory = ramfs_mkdir(proc_directory, "pressure");
     if (pressure_directory) ramfs_create_node(pressure_directory, "memory", VFS_TYPE_REG, &pressure_node_operations, NULL);
     pressure_set_trigger_notify(pressure_notify);

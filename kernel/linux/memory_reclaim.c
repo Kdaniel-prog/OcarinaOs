@@ -18,6 +18,24 @@ static void linux_address_spaces_scan(reclaim_scan_t *scan) {
     scan_cursor = process ? linux_pid(process) : 0;
 }
 
+/* Swap-in may sleep and the process may exit meanwhile: then the walk starts again from the first process. */
+int linux_swap_in_area(uint32_t area) {
+    for (linux_process_t *process = linux_process_table(); process; ) {
+        int32_t pid = linux_pid(process);
+        address_space_t *space = process->zombie ? NULL : process->address_space;
+        int result = 0;
+        if (space) {
+            space->reference_count++;
+            result = address_space_swap_in_area(space, area);
+            address_space_release(space);
+        }
+        if (result < 0) return result;
+        process = linux_process_find(pid);
+        process = process ? process->next_in_table : linux_process_table();
+    }
+    return 0;
+}
+
 void linux_memory_reclaim_initialize(void) {
     reclaim_set_scanner(linux_address_spaces_scan);
 }

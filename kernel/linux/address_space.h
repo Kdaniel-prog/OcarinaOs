@@ -135,6 +135,8 @@ void    address_space_reclaim(address_space_t *space, reclaim_scan_t *scan);
 int     address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int synchronous);
 /* Resolves a page fault; returns 0, SEGV_MAPERR (no region) or SEGV_ACCERR (protection). */
 int     address_space_handle_fault(address_space_t *space, uint64_t address, int write, int instruction_fetch);
+/* swapoff: brings every page of swap area back into memory; 0 or -ENOMEM. */
+int     address_space_swap_in_area(address_space_t *space, uint32_t area);
 /* Copies into user memory of a space that need not be active (execve stack, fork child); obeys PROT_WRITE. */
 int     address_space_write(address_space_t *space, uint64_t address, const void *data, uint64_t length);
 memory_region_t *address_space_find(address_space_t *space, uint64_t address);

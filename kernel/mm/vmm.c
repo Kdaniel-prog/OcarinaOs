@@ -488,9 +488,12 @@ static void walk_table(page_table_walk_t *walk, uint64_t *table, int level, uint
     for (uint64_t index = first; index < VMM_ENTRIES_PER_TABLE && !walk->stopped; index++) {
         uint64_t address = base + (index << shift);
         if (address >= walk->end) return;
-        if (!(table[index] & VMM_PRESENT)) continue;
-        if (level == LEVEL_COUNT - 1) walk->visit(walk, &table[index], address);
-        else walk_table(walk, phys_to_virt(table[index] & VMM_ADDRESS_MASK), level + 1, address);
+        uint64_t entry = table[index];
+        if (level == LEVEL_COUNT - 1) {
+            if ((entry & VMM_PRESENT) || (entry && walk->non_present)) walk->visit(walk, &table[index], address);
+        } else if (entry & VMM_PRESENT) {
+            walk_table(walk, phys_to_virt(entry & VMM_ADDRESS_MASK), level + 1, address);
+        }
     }
 }
 

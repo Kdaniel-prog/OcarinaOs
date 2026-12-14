@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the step-9 disks in <directory>: memory.img (ext4) whose autostart is the leak test, and pressure.img whose
-# autostart is the memory pressure test with a sparse 512 MiB file. See docs/testing.md.
+# autostart is the memory pressure test with a sparse 512 MiB file, and swap.img, a 512 MiB swap partition made by
+# mkswap. See docs/testing.md.
 set -eu
 cd "$(dirname "$0")/../.."
 directory=$1
@@ -13,3 +14,6 @@ mkdir -p "$pressure_root"
 gcc -static -O2 -o "$pressure_root/ocarina-autostart" tools/test/memory_pressure_test.c
 truncate -s 512M "$pressure_root/pressure.bin"
 /usr/sbin/mkfs.ext4 -q -F -d "$pressure_root" "$directory/pressure.img" 64M >/dev/null
+rm -f "$directory/swap.img"
+truncate -s 512M "$directory/swap.img"
+/usr/sbin/mkswap "$directory/swap.img" >/dev/null

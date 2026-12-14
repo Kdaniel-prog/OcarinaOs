@@ -19,6 +19,8 @@ void     reclaim_initialize(void);
 void     reclaim_set_scanner(void (*scanner)(reclaim_scan_t *scan));
 /* Every user and page-cache page comes from here: wakes the reclaim thread below low, reclaims itself below min. */
 void    *page_allocate_reclaiming(memory_tag_t tag);
+/* Free memory is below the low watermark: optional allocations (readahead) wait. */
+int      reclaim_memory_low(void);
 /* Runs when an allocation still fails after direct reclaim: 1 when memory may have been freed (a process was killed). */
 void     reclaim_set_out_of_memory_handler(int (*handler)(void));
 /* vm.swappiness (0..200): how much anonymous memory reclaim takes compared with file pages. */

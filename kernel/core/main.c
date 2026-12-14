@@ -39,6 +39,7 @@
 #include "../../kernel/linux/process_files.h"
 #include "../../kernel/linux/memory_reclaim.h"
 #include "../../kernel/linux/out_of_memory.h"
+#include "../../kernel/mm/zram.h"
 #include "../../kernel/mm/reclaim.h"
 #include "../../kernel/vfs/sysfs.h"
 #include "../../kernel/vfs/disk_mount.h"
@@ -327,6 +328,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     reclaim_initialize();
     linux_memory_reclaim_initialize();
     linux_out_of_memory_initialize();
+    zram_initialize();
     usb_initialize();
 
     sched_idle();

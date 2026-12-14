@@ -159,7 +159,7 @@ current), a metadata buffer cache, readahead and a writeback thread.
   no TLB flush needed on x86), clear means cold. These two generations are the active/inactive split for anonymous
   pages, as in MGLRU's page-table walk. Cold `MADV_FREE` pages that are still clean are freed; cold mapped file pages
   are unmapped (the dirty bit goes to the page cache) so the file LRU can free them; locked and device regions are
-  skipped. Anonymous pages go to swap (MEM-5).
+  skipped. Cold private pages go to swap (see [Swap](#swap)).
 - **Balance:** a batch of 32 pages is split between file and anonymous pages in the ratio
   (200 − `vm.swappiness`) : `vm.swappiness` (default 60, `/proc/sys/vm/swappiness`), but while the inactive file list
   holds 4 batches or more only file pages are taken (Linux `cache_trim_mode`).
@@ -194,6 +194,43 @@ MEM-4, like Linux:
   in µs. Writing `some|full <threshold µs> <window µs>` (window 500 ms to 10 s) to an open file makes it a trigger:
   `poll` reports `POLLPRI` once the stall grew by the threshold within one window, at most once per window. Triggers
   are checked when a stall ends, not by a timer; at most 32 exist at once.
+
+## Swap
+
+MEM-5, the Linux design and on-disk format (`kernel/mm/swap.c`, `zram.c`, `swap_disk.c`):
+- **Swap entries in PTEs:** a swapped-out page's PTE is not present and holds marker bit 11, the area (bits 1-5, up
+  to 32 areas) and the slot (from bit 12). The page-table walker visits such entries only when a walk asks for them
+  (`non_present`): unmap, `MADV_DONTNEED` and exit free the slot, `mremap` moves the entry, fork gives the child a
+  second reference to the slot, `/proc/self/status` counts them as `VmSwap`. A fault on one swaps the page in as a
+  private page of that PTE (after fork each side gets its own copy) and drops one slot reference.
+- **Swap-out** is part of the page-table clock ([Reclaim](#reclaim)): a cold page that only one PTE holds (private
+  anonymous memory or a copied page of a private file mapping, not locked) gets a slot, goes into the swap cache
+  (one reference) and its PTE becomes the swap entry. After the batch's TLB flush, when no CPU can write the page any
+  more, it is written and leaves the cache, which frees it. A fault before or during the write finds it in the cache:
+  the only reference takes the page, a page under a write is copied. A failed write keeps the page in the cache.
+- **Swap cache:** a hash of entries; besides pages under swap-out it keeps up to 256 clean readahead pages (oldest
+  first out). A disk fault reads the following used slots of the same cluster with it (up to 8 pages, one request),
+  unless free memory is below the low watermark.
+- **Slots:** clusters of 256 slots; each CPU fills its own cluster in order (sequential writes), then takes a partial
+  or free cluster from the area's lists, O(1). Per-slot reference counts (and backend state) exist only for clusters
+  in use. Areas are used by priority, highest first; equal priorities take turns (striping). An area without a
+  priority gets -2, -3, … like Linux.
+- **zram:** `/dev/zram0` is added at boot with half of RAM as its size and priority 100 (systemd zram-generator
+  defaults). Pages are compressed with LZ4 (`kernel/lib/lz4.c`) into heap allocations; a page that does not shrink
+  below 3 KiB is stored as it is. zstd is MEM-9.
+- **Disk swap:** `swapon(2)` takes a block device with a `mkswap` header (`SWAPSPACE2`, version 1, `last_page`, the
+  bad-page list, which is never used), so a Linux swap partition works. The device is marked in use. Every page is
+  encrypted with ChaCha20 under a key made at boot from the kernel random generator; the nonce is a write counter
+  stored per slot, so no keystream is reused (no authentication, like dm-crypt plain mode). Discard (TRIM) of freed
+  slots is MEM-10; swap files are MEM-6. Only root may call `swapon`/`swapoff`; `SWAP_FLAG_PREFER` sets the priority.
+- **swapoff** stops allocation from the area, swaps its pages back in process by process (holding each address
+  space across the sleeps) and frees the area once no entry and no write in flight refers to it (up to 4 passes,
+  else `EBUSY` and the area is active again).
+- **Accounting:** `/proc/swaps` lists the areas; `SwapTotal`, `SwapFree` and `SwapCached` are in `/proc/meminfo`;
+  swap counts in `CommitLimit`, in the heuristic overcommit check and in the OOM badness scale. Waiting for a swap-in
+  read is a memory stall (PSI).
+- **Risk:** a disk area does not survive hot-unplug of its device (its pages are lost); the block layer has no unplug
+  notification for it yet.
 
 ## User address spaces: region tree and range operations
 
@@ -327,7 +364,7 @@ first touch, never at `mmap` time.
 
 - **Watermarks and the reclaim thread:** done, see [Reclaim](#reclaim).
 - **Reclaim order:** clean page-cache pages → dirty file pages after writeback → anonymous pages to zram → anonymous
-  pages to disk swap, balanced by `vm.swappiness`; see [Reclaim](#reclaim).
+  pages to disk swap, balanced by `vm.swappiness`; done, see [Reclaim](#reclaim) and [Swap](#swap).
 - **Overcommit, OOM killer, pressure information:** done, see [Out of memory](#out-of-memory). Planned on top: a
   userspace low-memory service woken by PSI triggers before the OOM killer is needed (like systemd-oomd), and the
   notification naming the closed app (MEM-8).
@@ -338,14 +375,10 @@ first touch, never at `mmap` time.
 
 ### Virtual memory: swap per drive
 
-Swap uses the Linux on-disk format (`SWAPSPACE2` header, `mkswap`, `swapon`/`swapoff` syscalls, `/proc/swaps`), so a
-Linux swap partition of a dual-boot system is recognized.
+The swap core, zram and swap partitions are done ([Swap](#swap)). Still planned:
 
-- **zram first:** a compressed swap device in RAM (lz4; zstd selectable), on by default, size 50% of RAM, priority 100.
-  It costs nothing until pages are swapped, and on a low-RAM machine it roughly doubles what fits.
-- **Disk swap:** swap **partitions** and swap **files** on ext4 (files need a fixed block map; not on FAT, exFAT or
-  NTFS). Each swap area has a **priority**: higher is used first, equal priorities are striped round-robin, which is
-  how several fast drives share the load.
+- **zstd** for zram (MEM-9) and **swap files** on ext4 (MEM-6; files need a fixed block map; not on FAT, exFAT or
+  NTFS).
 - **Per-drive setting** (Windows "Virtual memory" dialog, see [ui-design.md](ui-design.md)): each internal drive gets
   *No swap* / *System managed* / *Custom size* (initial and maximum in MiB) and a priority. The default is
   *System managed* on the system drive and *No swap* elsewhere. Removable USB drives cannot hold swap. Changing it needs
@@ -353,9 +386,5 @@ Linux swap partition of a dual-boot system is recognized.
 - **System managed** = a userspace service creates a swap file (start: min(RAM, 4 GiB)), adds another file when
   `Committed_AS` nears `CommitLimit` or PSI reports swap pressure, and removes the extra files once they are empty. It is
   woken by PSI triggers, never by a timer.
-- **Encrypted:** swap holds secrets (keys, passwords in process memory), so each swap area is encrypted with a random
-  key made at boot (dm-crypt style, XTS-AES). Hibernation (later, PWR) will need a persistent key and swap ≥ RAM.
-- **Kernel side:** a swapped page's PTE holds (swap area, slot) in its non-present bits; a **swap cache** (hash of
-  area+slot → page) lets shared pages be swapped once and read once; slots are allocated in **clusters** of 256 per
-  CPU from a per-area free-cluster list (O(1), sequential writes); neighbouring slots are read ahead on a fault;
-  freed slots on SSDs are discarded (TRIM) in batches.
+- **Hibernation** (later, GAP-3) will need a persistent swap key and swap ≥ RAM.
+- **Discard (TRIM)** of freed slots on SSDs in batches (MEM-10).

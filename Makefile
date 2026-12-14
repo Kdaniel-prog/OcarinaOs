@@ -104,6 +104,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/lib/text.c \
             kernel/mm/dma.c \
             kernel/mm/reclaim.c kernel/mm/overcommit.c kernel/mm/pressure.c \
+            kernel/mm/swap.c kernel/mm/swap_disk.c kernel/mm/zram.c kernel/lib/lz4.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
             kernel/mm/kernel_stack.c \
