@@ -29,7 +29,7 @@ LIST_HEAD(net_namespace_list);
 const struct kobj_ns_type_operations net_ns_type_operations;
 static DEFINE_MUTEX(rtnl_mutex);
 static RAW_NOTIFIER_HEAD(netdevice_chain);
-static int next_interface_index = 1;
+static DEFINE_XARRAY(netdevs_by_index);
 static unsigned int next_pernet_id = FIRST_PERNET_ID;
 
 void linux_compatibility_network_initialize(void)
@@ -199,6 +199,35 @@ int dev_alloc_name(struct net_device *dev, const char *pattern)
     return -ENFILE;
 }
 
+/* The ifindex comes from kernel/net, so kernel and shim interfaces share one index space. */
+static int netdev_index_assign(struct net_device *dev)
+{
+    struct shim_net_device *shim = container_of(dev, struct shim_net_device, device);
+    if (dev->type == ARPHRD_ETHER) {
+        shim->ocarina_interface = linux_compatibility_network_register(dev->dev_addr, dev, dev->name);
+        dev->ifindex = shim->ocarina_interface ? linux_compatibility_network_index(shim->ocarina_interface) : -1;
+    } else {
+        dev->ifindex = linux_compatibility_network_index_allocate();
+    }
+    if (dev->ifindex < 0)
+        return -EBUSY;   // Linux dev_index_reserve when the index space is full
+    int error = xa_err(xa_store(&netdevs_by_index, dev->ifindex, dev, GFP_KERNEL));
+    if (error && shim->ocarina_interface) {
+        linux_compatibility_network_unregister(shim->ocarina_interface);
+        shim->ocarina_interface = NULL;
+    }
+    return error;
+}
+
+static void netdev_index_release(struct net_device *dev)
+{
+    struct shim_net_device *shim = container_of(dev, struct shim_net_device, device);
+    if (shim->ocarina_interface)
+        linux_compatibility_network_unregister(shim->ocarina_interface);
+    shim->ocarina_interface = NULL;
+    xa_erase(&netdevs_by_index, dev->ifindex);
+}
+
 int register_netdevice(struct net_device *dev)
 {
     if (strchr(dev->name, '%')) {
@@ -213,15 +242,61 @@ int register_netdevice(struct net_device *dev)
         if (error)
             return error;
     }
-    dev->ifindex = next_interface_index++;
+    int error = netdev_index_assign(dev);
+    if (!error) {
+        error = notifier_to_errno(call_netdevice_notifiers(NETDEV_POST_INIT, dev));   // cfg80211 sets wdev->netdev here
+        if (error)
+            netdev_index_release(dev);
+    }
+    if (error) {
+        if (dev->netdev_ops->ndo_uninit)
+            dev->netdev_ops->ndo_uninit(dev);
+        return error;
+    }
     set_bit(__LINK_STATE_PRESENT, &dev->state);
     dev->reg_state = NETREG_REGISTERED;
     list_add_tail(&dev->dev_list, &init_net.dev_base_head);
-    if (dev->type == ARPHRD_ETHER)
-        container_of(dev, struct shim_net_device, device)->ocarina_interface =
-            linux_compatibility_network_register(dev->dev_addr, dev);
     call_netdevice_notifiers(NETDEV_REGISTER, dev);
     printk(KERN_INFO "net %s: registered (ifindex %d, %pM)\n", dev->name, dev->ifindex, dev->dev_addr);
+    return 0;
+}
+
+/* kernel/net mirrors IFF_UP, which userspace reads and sets through rtnetlink and SIOCSIFFLAGS. */
+static void netdev_administrative_report(struct net_device *dev)
+{
+    void *interface = container_of(dev, struct shim_net_device, device)->ocarina_interface;
+    if (interface)
+        linux_compatibility_network_set_administrative(interface, !!(dev->flags & IFF_UP));
+    linux_compatibility_network_link_changed();
+}
+
+/* Linux __dev_open without netpoll and qdiscs. */
+int dev_open(struct net_device *dev, struct netlink_ext_ack *extack)
+{
+    const struct net_device_ops *operations = dev->netdev_ops;
+    struct netdev_notifier_info information = { .dev = dev, .extack = extack };
+    ASSERT_RTNL();
+    if (dev->flags & IFF_UP)
+        return 0;
+    if (!netif_device_present(dev))
+        return -ENODEV;
+    int error = notifier_to_errno(raw_notifier_call_chain(&netdevice_chain, NETDEV_PRE_UP, &information));
+    if (error)
+        return error;
+    set_bit(__LINK_STATE_START, &dev->state);
+    if (operations->ndo_validate_addr)
+        error = operations->ndo_validate_addr(dev);
+    if (!error && operations->ndo_open)
+        error = operations->ndo_open(dev);
+    if (error) {
+        clear_bit(__LINK_STATE_START, &dev->state);
+        return error;
+    }
+    dev->flags |= IFF_UP;
+    if (operations->ndo_set_rx_mode)
+        operations->ndo_set_rx_mode(dev);
+    call_netdevice_notifiers(NETDEV_UP, dev);
+    netdev_administrative_report(dev);
     return 0;
 }
 
@@ -235,17 +310,32 @@ void dev_close(struct net_device *dev)
         dev->netdev_ops->ndo_stop(dev);
     dev->flags &= ~IFF_UP;
     call_netdevice_notifiers(NETDEV_DOWN, dev);
-    linux_compatibility_network_link_changed();
+    netdev_administrative_report(dev);
+}
+
+/* Called by the bridge when userspace sets IFF_UP on a shim interface; the device is looked up again, it may be gone. */
+int linux_compatibility_network_open(int interface_index, int up)
+{
+    struct task_struct *task = linux_compatibility_call_enter();
+    if (!task)
+        return -ENOMEM;
+    rtnl_lock();
+    struct net_device *dev = __dev_get_by_index(&init_net, interface_index);
+    int error = dev ? 0 : -ENODEV;
+    if (dev && up)
+        error = dev_open(dev, NULL);
+    else if (dev)
+        dev_close(dev);
+    rtnl_unlock();
+    linux_compatibility_call_leave(task);
+    return error;
 }
 
 static void netdev_unregister_now(struct net_device *dev)
 {
     dev_close(dev);
     call_netdevice_notifiers(NETDEV_UNREGISTER, dev);
-    struct shim_net_device *shim = container_of(dev, struct shim_net_device, device);
-    if (shim->ocarina_interface)
-        linux_compatibility_network_unregister(shim->ocarina_interface);
-    shim->ocarina_interface = NULL;
+    netdev_index_release(dev);
     list_del_init(&dev->dev_list);
     dev->reg_state = NETREG_UNREGISTERED;
     if (dev->netdev_ops->ndo_uninit)
@@ -282,11 +372,8 @@ void unregister_netdev(struct net_device *dev)
 
 struct net_device *__dev_get_by_index(struct net *net, int interface_index)
 {
-    struct net_device *dev;
-    for_each_netdev(net, dev)
-        if (dev->ifindex == interface_index)
-            return dev;
-    return NULL;
+    (void)net;   // init_net is the only namespace
+    return interface_index > 0 ? xa_load(&netdevs_by_index, interface_index) : NULL;
 }
 
 struct net_device *dev_get_by_index(struct net *net, int interface_index)
@@ -433,13 +520,16 @@ int netif_receive_skb(struct sk_buff *skb)
 int linux_compatibility_network_transmit(void *netdev, const void *frame, unsigned int length)
 {
     struct net_device *dev = netdev;
-    if (!linux_compatibility_current_refresh())
-        return -ENOMEM;
     if (length < ETH_HLEN || !netif_running(dev))
         return -ENETDOWN;
-    struct sk_buff *skb = netdev_alloc_skb(dev, LL_RESERVED_SPACE(dev) + length);
-    if (!skb)
+    struct task_struct *task = linux_compatibility_call_enter();
+    if (!task)
         return -ENOMEM;
+    struct sk_buff *skb = netdev_alloc_skb(dev, LL_RESERVED_SPACE(dev) + length);
+    if (!skb) {
+        linux_compatibility_call_leave(task);
+        return -ENOMEM;
+    }
     skb_reserve(skb, LL_RESERVED_SPACE(dev));
     skb_put_data(skb, frame, length);
     skb_reset_mac_header(skb);
@@ -447,13 +537,13 @@ int linux_compatibility_network_transmit(void *netdev, const void *frame, unsign
     skb->protocol = eth_hdr(skb)->h_proto;
     skb->dev = dev;
     dev_queue_xmit(skb);   // the skb is consumed either way; drops are the device's to count
+    linux_compatibility_call_leave(task);
     return 0;
 }
 
 int linux_compatibility_network_link_up(void *netdev)
 {
     struct net_device *dev = netdev;
-    linux_compatibility_current_refresh();
     return netif_running(dev) && netif_carrier_ok(dev);
 }
 

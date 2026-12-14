@@ -18,6 +18,7 @@
 #include "sched/sched.h"
 #include "platform/system_timer.h"
 #include "vfs/vfs.h"
+#include "net/core/net.h"
 #include <stdint.h>
 
 
@@ -221,6 +222,7 @@ static void firmware_setup_request(void) { firmware_setup_requested = 1; }
 
 static void reboot_to_firmware_setup(void) {
     vfs_sync_all();
+    network_shutdown();
     firmware_enter_setup();
 }
 

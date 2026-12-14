@@ -129,10 +129,10 @@ autonegotiates on its own), EEE, flow control, the I225 stepping workarounds.
 `wifi.c` only reports adapters on the serial log of the default kernel. The 802.11 stack comes from Linux through the
 driver compatibility layer (phase H7): the Linux-compat ISO runs upstream cfg80211, mac80211 and `mac80211_hwsim`
 ([linux-driver-compatibility.md](linux-driver-compatibility.md#networking-and-wi-fi)).
-- Every Ethernet-framed Linux netdev (a Wi-Fi station such as `wlan0`) is registered with `network_interface_register`
-  by the shim's bridge, driver name `linux`, and gets the next `eth<N>` name. Frames go through the normal
+- Every Ethernet-framed Linux netdev (a Wi-Fi station such as `wlan0`) is registered with `network_interface_add`
+  by the shim's bridge, driver name `linux`, under the netdev's own name and ifindex. Frames go through the normal
   `send`/`network_interface_receive` path, so ARP, IPv4, DHCP and TCP need no Wi-Fi-specific code.
-- The interface reports link up only when the netdev is running and associated (carrier on). Nothing can bring it up
-  or associate yet: `AF_NETLINK` route sockets exist, but generic netlink does not reach the shim's nl80211 yet
-  (ticket 3.2 in the compatibility plan).
+- The interface starts down; `ip link set wlan0 up` (`SIOCSIFFLAGS` or `RTM_NEWLINK`) runs the netdev's `dev_open`.
+  It reports link up only when the netdev is running and associated (carrier on). `iw` reaches nl80211 over generic
+  netlink; association through `wpa_supplicant` is not tested yet (ticket 3.5 in the compatibility plan).
 - Real drivers (`iwlwifi`, `rtw88`/`rtw89`, `mt76`) are ticket 3.6.
