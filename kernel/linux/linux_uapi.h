@@ -404,6 +404,7 @@ struct termios { uint32_t c_iflag, c_oflag, c_cflag, c_lflag; uint8_t c_line; ui
 #define AF_UNSPEC  0
 #define AF_UNIX    1
 #define AF_INET    2
+#define AF_INET6   10
 #define AF_NETLINK 16
 #define SOCK_STREAM    1
 #define SOCK_DGRAM     2
@@ -470,6 +471,8 @@ struct cmsghdr { uint64_t cmsg_len; int32_t cmsg_level; int32_t cmsg_type; };
 #define CMSG_ALIGN(length) (((length) + 7) & ~7ULL)
 struct sockaddr_un { uint16_t sun_family; char sun_path[108]; };
 struct sockaddr_in { uint16_t sin_family; uint16_t sin_port; uint32_t sin_addr; uint8_t sin_zero[8]; };
+struct sockaddr_in6 { uint16_t sin6_family; uint16_t sin6_port; uint32_t sin6_flowinfo; uint8_t sin6_addr[16]; uint32_t sin6_scope_id; };
+#define SIN6_LEN_RFC2133 24   /* the old sockaddr_in6 without sin6_scope_id, still accepted */
 
 /* ── event file descriptors ── */
 #define EFD_SEMAPHORE      1

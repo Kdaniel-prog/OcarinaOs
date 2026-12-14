@@ -738,7 +738,7 @@ Overlaps with the other audits: FS-2 is covered by SEC-8 + SEC-9 (use FS-2's ext
 - **Automated tests:** a timed 256 MiB transfer in the NET-3 harness that prints throughput. The test fails below a floor, and checks `getsockopt(TCP_INFO)` fields.
 - **Dependencies:** NET-3.
 
-#### NET-7 IPv6  [Can wait]  Complexity: L
+#### NET-7 IPv6  [Can wait]  Complexity: L  ✅ Done 2026-12-14 (worktree-agent-ae06b0ae40cb37e14): IPv6 input/output, ICMPv6, NDP, MLDv2 minimum, SLAAC with RFC 7217 stable and RFC 8981 temporary addresses, DAD, RFC 6724 source selection, dual-stack `AF_INET6` with `IPV6_V6ONLY`, DHCPv6 (stateful and stateless), RDNSS and DHCPv6 name servers in `resolv.conf`, rtnetlink IPv6 addresses and routes, `/proc/net/if_inet6`, `/proc/net/ipv6_route`, `OCARINA-NET-IPV6` (see network-stack.md)
 - **Why it matters:** there is no IPv6 anywhere, and `AF_INET6` returns `EAFNOSUPPORT` (`socket_syscalls.c:212`). Many networks are IPv6-first, and Chrome and Steam use it when it is available.
 - **Implementation requirements:**
   - IPv6 input and output with extension-header walking, ICMPv6, NDP (RFC 4861) on the NET-1 neighbour cache, and SLAAC (RFC 4862) with RFC 7217 stable privacy addresses.

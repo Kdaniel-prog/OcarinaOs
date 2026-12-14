@@ -1,24 +1,35 @@
-# Network stack (IPv4, UDP, TCP, DHCP, sockets)
+# Network stack (IPv4, IPv6, UDP, TCP, DHCP, sockets)
 
-Roadmap track E1 (tickets NET-1 to NET-5 in [backlog.md](backlog.md)). Drivers and the interface layer are in
+Roadmap track E1 (tickets NET-1 to NET-5 and NET-7 in [backlog.md](backlog.md)). Drivers and the interface layer are in
 [drivers/network.md](drivers/network.md); the socket syscalls are listed in [linux-abi.md](linux-abi.md#sockets).
 
 ## Layers
 ```
 kernel/linux/socket_syscalls.c   socket(), bind(), sendmsg(), ... generic dispatch to a socket family
-kernel/linux/inet_socket.c       AF_INET datagram family (UDP, raw), shared SOL_SOCKET/SOL_IP options
-kernel/linux/tcp_socket.c        AF_INET stream family (TCP options, poll, blocking rules)
+kernel/linux/inet_socket.c       AF_INET and AF_INET6 datagram families (UDP, raw), shared SOL_SOCKET/SOL_IP/SOL_IPV6 options
+kernel/linux/tcp_socket.c        AF_INET and AF_INET6 stream families (TCP options, poll, blocking rules)
 kernel/linux/network_ioctl.c     SIOCGIF* / SIOCSIF* interface ioctls
 kernel/linux/netlink_socket.c    AF_NETLINK: rtnetlink requests, dumps and notifications, uevent and generic sockets
+kernel/linux/rtnetlink_ipv6.c    rtnetlink IPv6 address and route messages and requests
 kernel/linux/generic_netlink.c   NETLINK_GENERIC family registry and the nlctrl controller
 kernel/net/tcp/tcp.c             TCP (RFC 9293) state machine, timers, congestion control
 kernel/net/udp/udp.c             UDP port table, datagram queues
-kernel/net/core/raw.c            raw IPv4 sockets (ping)
+kernel/net/core/ip.c             the IP layer as transports see it: either version, IPv4 addresses mapped
+kernel/net/core/raw.c            raw IPv4 and IPv6 sockets (ping, ping6)
 kernel/net/core/icmp.c           echo, errors, error demultiplexing to UDP/TCP
-kernel/net/core/ipv4.c           validation, routing, fragmentation and reassembly
-kernel/net/core/route.c          routing table, path MTU cache
-kernel/net/core/neighbour.c      ARP and the neighbour cache
-kernel/net/core/dhcp.c           DHCP client per interface, resolv.conf
+kernel/net/core/icmpv6.c         ICMPv6 (RFC 4443): echo, rate-limited errors, Packet Too Big
+kernel/net/core/ipv4.c           validation, routing, fragmentation
+kernel/net/core/ipv6.c           extension-header walk, fragmentation, source selection hook
+kernel/net/core/reassembly.c     fragment queues shared by IPv4 and IPv6
+kernel/net/core/route.c          IPv4 routing table, path MTU cache of both versions
+kernel/net/core/ipv6_route.c     IPv6 routing table
+kernel/net/core/neighbour.c      ARP, NDP resolution and the neighbour cache of both versions
+kernel/net/core/ndp.c            neighbour discovery (RFC 4861) and the MLDv2 minimum
+kernel/net/core/addrconf.c       IPv6 addresses: SLAAC, RFC 7217 and RFC 8981 identifiers, DAD, RFC 6724 source selection
+kernel/net/core/dhcp.c           DHCP client per interface
+kernel/net/core/dhcpv6.c         DHCPv6 client per interface (RFC 8415)
+kernel/net/core/resolver.c       /etc/resolv.conf from DHCP, DHCPv6 and router advertisements
+kernel/net/core/network_procfs.c /proc/net/if_inet6, /proc/net/ipv6_route, IPv6 sysctls
 kernel/net/core/net.c            Ethernet input, network thread, link changes
 kernel/net/core/network_interface.c  interfaces (lo + drivers), ifindexes, deferred frame queue
 ```
@@ -80,8 +91,7 @@ ones with `IP_RECVERR` (glibc's resolver sets it). There is no error queue: `MSG
 `dhcp.c` runs the RFC 2131 client per Ethernet interface: INIT, SELECTING, REQUESTING, BOUND, RENEWING (unicast to the
 server at T1), REBINDING (broadcast at T2), INIT-REBOOT after a link bounce. A lost link pauses the lease; an expired
 lease removes the address and routes. Options 1, 3, 6, 15, 26, 42, 51, 54, 58, 59 and 121 are parsed with bounds
-checks. The lease writes `/etc/resolv.conf` (`search` + `nameserver` lines) atomically through a temporary file and
-`rename`, and option 42 goes to `/run/systemd/timesyncd.conf.d/ocarina-dhcp.conf` for an NTP client.
+checks. The lease's name servers and domain go to the resolver, and option 42 goes to `/run/systemd/timesyncd.conf.d/ocarina-dhcp.conf` for an NTP client.
 Boot log: `[DHCP] eth0 (e1000): IP=10.0.2.15/24 gateway 10.0.2.2 lease 86400 s`; after a link bounce
 `INIT-REBOOT, requesting 10.0.2.15` and `confirmed, IP=...`.
 
@@ -93,6 +103,52 @@ ring to drain; a server whose MAC is not in the ARP cache gets no release, since
 
 The boot self-test runs the client against a scripted server on a private interface (4 s lease, T1 2 s, T2 3 s),
 then leases again and releases. It prints `[DHCP] self-test: unicast renewal at T1, renewed, lease expired, released`.
+
+`resolver.c` merges the name servers of every source and interface (DHCP, DHCPv6, RDNSS from router advertisements;
+at most 3 per source and interface, glibc's `MAXNS`) and the search domains into `/etc/resolv.conf`, written atomically
+through a temporary file and `rename`, and only when the text changes. RDNSS lifetimes expire on one timer.
+
+## IPv6
+IPv6 shares the transports with IPv4: UDP, TCP and raw sockets store `ip6_t` addresses and an IPv4 address is the
+mapped `::ffff:a.b.c.d` (RFC 4291 2.5.5.2), so one port table and one connection hash serve both versions. `ip.c`
+sends by the destination's version, decides which versions a socket receives (an `AF_INET6` socket on `::` takes IPv4
+too unless `IPV6_V6ONLY`) and checks bind conflicts with Linux's `inet_bind_conflict` rules.
+- **Input** (`ipv6.c`) walks the extension headers (RFC 8200 4): hop-by-hop options only first, unknown options by
+  their two high type bits, a routing header with segments left gets a parameter problem, fragments go to the
+  reassembly queues shared with IPv4 (an atomic fragment is delivered at once, RFC 6946). Output fragments to the path
+  MTU with a random identification (RFC 7739) and hashes the flow label from the address pair (RFC 6437).
+- **ICMPv6** (`icmpv6.c`) answers echo requests, sends errors under the RFC 4443 2.4(e) rules with a token bucket
+  (10 tokens, one per 100 ms), maps received errors to errno as Linux's `icmpv6_err_convert` and feeds Packet Too Big
+  to the path MTU cache (RFC 8201, floor 1280).
+- **NDP** (`ndp.c`, RFC 4861) resolves next hops through the shared neighbour cache (solicited-node multicast, hop
+  limit 255, SLLAO/TLLAO, the 7.2.5 update rules), answers solicitations and handles router advertisements: hop limit,
+  MTU, retransmit timer, prefix information and RDNSS (RFC 8106; lifetime 0 withdraws). MLDv2 (RFC 3810) is the
+  minimum: unsolicited reports to `ff02::16` with a router-alert hop-by-hop option when an address appears, and
+  reports after a random delay when a query arrives. Every Ethernet driver accepts all multicast frames.
+- **Addresses** (`addrconf.c`): `::1` on `lo`; on every Ethernet link a link-local and, per advertised prefix, an
+  RFC 7217 stable address (BLAKE2s of the secret, prefix, MAC and DAD counter; reserved identifiers skipped, three
+  retries after a duplicate) plus an RFC 8981 temporary address (random identifier, valid 2 days, preferred 1 day minus
+  DESYNC_FACTOR, a successor 5 s before it deprecates; `use_tempaddr` 2 prefers it as Linux does). DAD (RFC 4862 5.4)
+  sends one probe after a random delay of up to 1 s and waits 1 s; the two-hour rule guards valid lifetimes. Source
+  selection follows RFC 6724 rules 1, 2, 3, 6, 7 and 8 with the default policy table. One timer per interface covers
+  DAD, lifetimes, regeneration, router solicitations and MLD reports, so an idle stack costs no wakeups.
+- **Routes** (`ipv6_route.c`): at most 32, longest prefix then lowest metric. Connected prefixes get metric 256,
+  default routers and user routes 1024 as on Linux; router routes expire with the router lifetime (removed lazily
+  when the table is read). Local addresses route through `lo`; link-local destinations need the interface
+  (`sin6_scope_id` or `SO_BINDTODEVICE`).
+- **DHCPv6** (`dhcpv6.c`, RFC 8415) starts when an advertisement sets M (Solicit, Advertise, Request, Reply for one
+  IA_NA address, Renew at T1, Rebind at T2, Release at shutdown) or only O (Information-request, refreshed after
+  option 32). The DUID is DUID-LL from the MAC; retransmissions follow section 15. DNS servers (option 23) and the
+  domain list (option 24) go to the resolver. The boot self-test leases from a scripted server on a private interface,
+  renews at T1 and releases: `[DHCPv6] self-test: leased with a name server, renewed at T1, released`. QEMU's slirp sends neither flag,
+  so the boot test is the only DHCPv6 coverage.
+- **/proc**: `/proc/net/if_inet6` and `/proc/net/ipv6_route` in Linux's format;
+  `/proc/sys/net/ipv6/conf/default/stable_secret` (an IPv6 address; reads fail with `EIO` until one is written, and
+  until then a boot-random secret is used) and `use_tempaddr` (0, 1 or 2).
+- Under QEMU `-netdev user,ipv4=on,ipv6=on` (both flags: naming only `ipv6=on` turns IPv4 off) slirp advertises
+  `fec0::/64` from router `fec0::2` with neither M nor O and no RDNSS option, so its IPv6 name server `fec0::3` is
+  never learned (Linux behaves the same). DHCPv6 name servers are covered by the self-test; RDNSS parsing has no
+  automated test yet.
 
 ## Interfaces
 `network_interface.c` keeps the interfaces in an array of pointers sorted by ifindex, so a lookup by index is a binary
@@ -116,7 +172,9 @@ the observer returns at once. Each socket keeps a datagram queue limited by `SO_
 
 Change requests (`RTM_NEWADDR`/`RTM_DELADDR`, `RTM_NEWROUTE`/`RTM_DELROUTE`, `RTM_NEWLINK` for `IFF_UP` and the MTU)
 need `CAP_NET_ADMIN` (uid 0) and act through the same interface and route calls as DHCP. An interface holds one IPv4
-address.
+address. The family byte picks the handler: `AF_INET6` requests go to `rtnetlink_ipv6.c` (`inet6_rtm_newaddr`,
+`inet6_rtm_newroute` semantics), `AF_UNSPEC` dumps list both families, and IPv6 address changes reach
+`RTNLGRP_IPV6_IFADDR` through the addrconf observer.
 
 `NETLINK_GENERIC` requests go to `generic_netlink.c`. It answers the `nlctrl` controller itself and hands every other
 family's requests to the family's receive callback; the Linux driver shim registers `nl80211` and `MAC80211_HWSIM`
@@ -124,4 +182,5 @@ there ([drivers/linux-driver-compatibility.md](drivers/linux-driver-compatibilit
 
 ## Randomness
 `network_random.c` keys SipHash-2-4 with a secret from RDRAND (TSC when absent). It hashes the TCP and UDP tables and
-makes ISNs, ephemeral ports, IP identifiers and DHCP transaction ids.
+makes ISNs, ephemeral ports, IP identifiers, IPv6 flow labels and DHCP and DHCPv6 transaction ids. RFC 7217 secrets
+and RFC 8981 identifiers come from the kernel generator (`kernel/lib/random.c`).

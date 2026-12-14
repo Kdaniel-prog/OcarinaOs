@@ -31,6 +31,7 @@ bios_checks=(
     "OCARINA-FOREIGN-TEARDOWN-OK|NT and Mach exit frees image, stack and handle table"
     "[net] self-test malformed frames dropped (10 of 10)|IPv4/ARP input drops malformed frames"
     "[DHCP] self-test: unicast renewal at T1, renewed, lease expired, released|DHCP renewal, expiry and DHCPRELEASE (scripted server)"
+    "[DHCPv6] self-test: leased with a name server, renewed at T1, released|DHCPv6 lease with option 23, renewal at T1 and Release (scripted server)"
     "[DHCP] eth0 (e1000): IP=10.0.2.15/24 gateway 10.0.2.2|e1000: DHCP lease"
     "[DHCP] eth0 (e1000): INIT-REBOOT, requesting 10.0.2.15|DHCP: link bounce (QMP set_link) re-requests the lease"
     "[DHCP] eth0 (e1000): confirmed, IP=10.0.2.15/24|DHCP: lease confirmed after INIT-REBOOT"
@@ -119,6 +120,8 @@ abi_checks=(
     "OCARINA-NET-TCP-OK|network: TCP loopback, 5% loss, half-close, refused connect, 64 MiB host echo"
     "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex frequency and PLL, clock_adjtime"
     "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps, RTM_NEW/DEL ADDR and ROUTE, RTM_NEWLINK, RTM_NEWADDR notifications"
+    "OCARINA-NET-IPV6-OK|network: IPv6 ping ::1 and the slirp router, UDP/TCP over ::1, dual stack and IPV6_V6ONLY, SLAAC fec0::/64 in getifaddrs, rtnetlink IPv6 addresses and routes"
+    "OCARINA-NET-MAC-OK|network: SIOCSIFHWADDR to a random locally administered MAC, IFLA_PERM_ADDRESS, ping through the new MAC, RTM_NEWLINK IFLA_ADDRESS restore"
     "OCARINA-BUSYBOX-PING-OK|network: busybox ping 10.0.2.2"
     "OCARINA-BUSYBOX-IP-ROUTE-OK|network: busybox ip route add and del over rtnetlink"
     "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
@@ -403,7 +406,7 @@ fi
 if [ "$disks_ready" -eq 1 ]; then
     boot_until "$work_directory/abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
         -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M \
-        -netdev user,id=network0,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
+        -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
 fi
@@ -526,7 +529,7 @@ if wait "$ubsan_build_process"; then
     if [ "$disks_ready" -eq 1 ]; then
         boot_until "$work_directory/ubsan_abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
             -machine pc -cdrom ubsan/ocarina-ubsan.iso -m 512M \
-            -netdev user,id=network0,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
+            -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
             -drive file="$work_directory/ubsan-ext4.img",if=ide,index=0,format=raw \
             -drive file="$work_directory/ubsan-fat32.img",if=ide,index=1,format=raw &
     fi

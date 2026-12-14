@@ -62,7 +62,7 @@ static void icmp_error_receive(const icmp_header_t *header, const uint8_t *quote
     if (inner_header_length < IPV4_HEADER_LENGTH || length < inner_header_length + 8) return;
     const uint16_t *ports = (const uint16_t *)(quote + inner_header_length);
     icmp_transport_error_t error = {
-        .error = EHOSTUNREACH, .source = inner->source, .destination = inner->destination,
+        .error = EHOSTUNREACH, .source = ip6_from_ip4(inner->source), .destination = ip6_from_ip4(inner->destination),
         .source_port = ntohs(ports[0]), .destination_port = ntohs(ports[1]),
     };
     if (type == ICMP_DESTINATION_UNREACHABLE) {
@@ -73,7 +73,7 @@ static void icmp_error_receive(const icmp_header_t *header, const uint8_t *quote
         if (code == ICMP_FRAGMENTATION_NEEDED) {
             // RFC 1191: a router without the MTU field means "use the next lower plateau"; 576 is a safe one.
             error.path_mtu = next_hop_mtu ? next_hop_mtu : 576;
-            route_learn_path_mtu(inner->destination, error.path_mtu);
+            route_learn_path_mtu(&error.destination, error.path_mtu);
         }
     } else if (type == ICMP_PARAMETER_PROBLEM) {
         error.error = EPROTO;

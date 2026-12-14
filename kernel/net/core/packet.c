@@ -52,9 +52,18 @@ uint16_t checksum_finish(uint32_t sum) {
     return (uint16_t)~sum;
 }
 
-uint16_t transport_checksum(const ipv4_flow_t *flow, const void *segment, uint32_t length) {
-    struct __attribute__((packed)) { ip4_t source, destination; uint8_t zero, protocol; uint16_t length; } pseudo_header = {
-        flow->source, flow->destination, 0, flow->protocol, htons((uint16_t)length)
-    };
-    return checksum_finish(checksum_accumulate(checksum_accumulate(0, &pseudo_header, sizeof(pseudo_header)), segment, length));
+uint16_t transport_checksum(const ip_flow_t *flow, const void *segment, uint32_t length) {
+    uint32_t sum;
+    if (ip6_is_v4_mapped(&flow->destination)) {
+        struct __attribute__((packed)) { ip4_t source, destination; uint8_t zero, protocol; uint16_t length; } pseudo_header = {
+            ip6_to_ip4(&flow->source), ip6_to_ip4(&flow->destination), 0, flow->protocol, htons((uint16_t)length)
+        };
+        sum = checksum_accumulate(0, &pseudo_header, sizeof(pseudo_header));
+    } else {
+        struct __attribute__((packed)) { ip6_t source, destination; uint32_t length; uint8_t zero[3], next_header; } pseudo_header = {
+            flow->source, flow->destination, htonl(length), { 0, 0, 0 }, flow->protocol
+        };
+        sum = checksum_accumulate(0, &pseudo_header, sizeof(pseudo_header));
+    }
+    return checksum_finish(checksum_accumulate(sum, segment, length));
 }

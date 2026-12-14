@@ -36,6 +36,8 @@ typedef struct {
     int  (*poll)(network_interface_t *interface, int budget);
     void (*read_link)(network_interface_t *interface, network_link_t *link);
     int  (*set_up)(network_interface_t *interface, int up);   /* optional: the device opens or closes itself; may sleep */
+    /* Optional: programs a new station address into the receive filter; 0 or a negative errno. */
+    int  (*set_mac_address)(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]);
 } network_driver_operations_t;
 
 /* Counters in the order of Linux struct rtnl_link_stats64 (the first eight fields). */
@@ -58,12 +60,14 @@ typedef struct {
 } network_address_t;
 
 struct dhcp_client;
+struct ipv6_interface;
 
 struct network_interface {
     int                                index;         /* Linux ifindex: lo = 1, then one increasing space shared with the Linux driver shim */
     char                               name[NETWORK_INTERFACE_NAME_LENGTH];
     const char                        *driver_name;
     uint8_t                            mac_address[MAC_ADDRESS_LENGTH];
+    uint8_t                            permanent_mac_address[MAC_ADDRESS_LENGTH];   /* burned in, IFLA_PERM_ADDRESS */
     uint16_t                           hardware_type;
     uint32_t                           mtu;
     uint32_t                           administrative_flags;   /* IFF_UP and the static capability flags */
@@ -78,6 +82,7 @@ struct network_interface {
     network_statistics_t               statistics;
     network_packet_queue_t             transmit_backlog;   /* frames the full driver ring refused, sent first */
     struct dhcp_client                *dhcp;          /* allocated when DHCP first runs on the interface */
+    struct ipv6_interface             *ipv6;          /* IPv6 addresses and autoconfiguration, allocated when the interface first runs */
 };
 
 typedef void (*network_receive_handler_t)(network_interface_t *interface, const uint8_t *frame, uint32_t length);
@@ -96,6 +101,8 @@ network_interface_t *network_interface_register(const char *driver_name, const u
                                                 const network_driver_operations_t *operations, void *driver_context);
 /* Removes a device interface: address, routes, DHCP client and queued frames go, RTM_DELLINK is announced, the memory is freed. */
 void network_interface_unregister(network_interface_t *interface);
+/* SIOCSIFHWADDR and RTM_NEWLINK IFLA_ADDRESS (Linux dev_set_mac_address): 0, -EOPNOTSUPP or -EADDRNOTAVAIL for a multicast or zero address. */
+int  network_interface_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]);
 /* The next free Linux ifindex, for devices that are not interfaces of this stack (Linux radiotap monitors); -1 when exhausted. */
 int  network_interface_allocate_index(void);
 network_interface_t *network_interface_loopback(void);

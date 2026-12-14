@@ -2,6 +2,9 @@
 #include "network_interface.h"
 #include "route.h"
 #include "dhcp.h"
+#include "addrconf.h"
+#include "resolver.h"
+#include "neighbour.h"
 #include "linux/linux_uapi.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
@@ -87,6 +90,7 @@ network_interface_t *network_interface_add(const network_interface_description_t
     else copy_name(interface->name, "eth", ethernet_names_used++);
     interface->driver_name = description->driver_name;
     memory_copy(interface->mac_address, description->mac_address, MAC_ADDRESS_LENGTH);
+    memory_copy(interface->permanent_mac_address, description->mac_address, MAC_ADDRESS_LENGTH);
     interface->hardware_type = ARPHRD_ETHER;
     interface->mtu = ETHERNET_MTU;
     interface->administrative_flags = IFF_UP | IFF_BROADCAST | IFF_MULTICAST;
@@ -124,6 +128,8 @@ void network_interface_unregister(network_interface_t *interface) {
     network_interface_clear_address(interface);
     route_remove_interface_routes(interface);
     dhcp_interface_removed(interface);
+    addrconf_interface_removed(interface);
+    resolver_interface_removed(interface);
     network_packet_queue_free_all(&interface->transmit_backlog);
     network_interface_changed(interface, NETWORK_CHANGE_REMOVED);
     for (; position + 1 < interfaces_registered; position++) interfaces[position] = interfaces[position + 1];
@@ -273,6 +279,23 @@ int network_interface_set_up(network_interface_t *interface, int up) {
     // A device that opens itself reports the result through network_interface_set_administrative_up.
     if (interface->operations && interface->operations->set_up) return interface->operations->set_up(interface, up);
     network_interface_set_administrative_up(interface, up);
+    return 0;
+}
+
+/* Linux NETDEV_CHANGEADDR: neighbours learn the new address (gratuitous ARP), IPv6 makes its MAC-derived addresses again. */
+int network_interface_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    static const uint8_t zero[MAC_ADDRESS_LENGTH];
+    if (interface->hardware_type != ARPHRD_ETHER || !interface->operations->set_mac_address) return -EOPNOTSUPP;
+    if ((mac_address[0] & 1) || !memory_compare(mac_address, zero, MAC_ADDRESS_LENGTH)) return -EADDRNOTAVAIL;   // is_valid_ether_addr
+    if (!memory_compare(mac_address, interface->mac_address, MAC_ADDRESS_LENGTH)) return 0;
+    int result = interface->operations->set_mac_address(interface, mac_address);
+    if (result < 0) return result;
+    memory_copy(interface->mac_address, mac_address, MAC_ADDRESS_LENGTH);
+    serial_puts("[NET] "); serial_puts(interface->name); serial_puts(" MAC="); serial_put_mac_address(mac_address); serial_puts("\n");
+    neighbour_flush_interface(interface);
+    if (interface->has_address) neighbour_announce(interface);
+    addrconf_hardware_address_changed(interface);
+    network_interface_changed(interface, NETWORK_CHANGE_LINK);
     return 0;
 }
 

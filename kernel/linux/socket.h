@@ -1,4 +1,4 @@
-/* kernel/linux/socket.h — socket families (AF_INET, AF_NETLINK) behind the socket syscalls (see docs/linux-abi.md, "Sockets"). */
+/* kernel/linux/socket.h — socket families (AF_INET, AF_INET6, AF_NETLINK) behind the socket syscalls (see docs/linux-abi.md, "Sockets"). */
 #pragma once
 #include <stdint.h>
 #include "task.h"
@@ -12,6 +12,7 @@ typedef struct socket_address {
     union {
         uint16_t           family;
         struct sockaddr_in inet;
+        struct sockaddr_in6 inet6;
         struct sockaddr_un local;
         uint8_t            bytes[SOCKET_ADDRESS_MAXIMUM];
     };
@@ -80,5 +81,7 @@ int64_t  socket_wait(open_file_t *file, int (*ready)(open_file_t *file), int fla
 int64_t  network_interface_ioctl(uint64_t request, uint64_t argument);
 
 /* Family constructors: 0 and *file, or a negative errno. */
-int inet_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
+/* What socket(2) asked for. */
+typedef struct { int domain, type, protocol; uint32_t status_flags; } socket_request_t;
+int inet_socket_create(const socket_request_t *request, open_file_t **file);
 int netlink_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);

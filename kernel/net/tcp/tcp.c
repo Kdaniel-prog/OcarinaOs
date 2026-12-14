@@ -1,7 +1,6 @@
 /* kernel/net/tcp/tcp.c — TCP per RFC 9293 with RFC 6298 RTO, RFC 5681 congestion control, RFC 5961 checks, RFC 6528 ISNs (see docs/drivers/network.md, "TCP"). */
 #include "tcp.h"
 #include "core/network_timer.h"
-#include "core/route.h"
 #include "linux/linux_uapi.h"
 #include "platform/system_timer.h"
 #include "../../kernel/mm/heap.h"
@@ -50,7 +49,7 @@ struct tcp_connection {
     int                     reference_count;
     tcp_state_t             state;
     tcp_settings_t          settings;
-    ip4_t                   local_address, remote_address;
+    ip6_t                   local_address, remote_address;   // IPv4 mapped
     uint16_t                local_port, remote_port;
     struct tcp_connection  *hash_next, *bind_next;
     int                     hashed, bound;
@@ -180,13 +179,20 @@ static void ring_free(tcp_ring_t *ring) {
 
 /* ── Tables ──────────────────────────────────────────────────────────── */
 
-static uint32_t connection_bucket(ip4_t local, uint16_t local_port, ip4_t remote, uint16_t remote_port) {
-    uint32_t tuple[3] = { local, remote, ((uint32_t)local_port << 16) | remote_port };
-    return (uint32_t)network_keyed_hash(tuple, sizeof(tuple)) % TCP_CONNECTION_BUCKETS;
+/* The 4-tuple as hashed for the table and for RFC 6528 initial sequence numbers. */
+typedef struct { ip6_t local, remote; uint32_t ports; } tcp_tuple_t;
+
+static uint64_t tuple_hash(const ip6_t *local, uint16_t local_port, const ip6_t *remote, uint16_t remote_port) {
+    tcp_tuple_t tuple = { *local, *remote, ((uint32_t)local_port << 16) | remote_port };
+    return network_keyed_hash(&tuple, sizeof(tuple));
+}
+
+static uint32_t connection_bucket(const ip6_t *local, uint16_t local_port, const ip6_t *remote, uint16_t remote_port) {
+    return (uint32_t)tuple_hash(local, local_port, remote, remote_port) % TCP_CONNECTION_BUCKETS;
 }
 
 static void hash_insert(tcp_connection_t *connection) {
-    uint32_t bucket = connection_bucket(connection->local_address, connection->local_port, connection->remote_address,
+    uint32_t bucket = connection_bucket(&connection->local_address, connection->local_port, &connection->remote_address,
                                         connection->remote_port);
     connection->hash_next = connection_buckets[bucket];
     connection_buckets[bucket] = connection;
@@ -195,7 +201,7 @@ static void hash_insert(tcp_connection_t *connection) {
 
 static void hash_remove(tcp_connection_t *connection) {
     if (!connection->hashed) return;
-    uint32_t bucket = connection_bucket(connection->local_address, connection->local_port, connection->remote_address,
+    uint32_t bucket = connection_bucket(&connection->local_address, connection->local_port, &connection->remote_address,
                                         connection->remote_port);
     tcp_connection_t **link = &connection_buckets[bucket];
     while (*link != connection) link = &(*link)->hash_next;
@@ -203,11 +209,11 @@ static void hash_remove(tcp_connection_t *connection) {
     connection->hashed = 0;
 }
 
-static tcp_connection_t *hash_find(ip4_t local, uint16_t local_port, ip4_t remote, uint16_t remote_port) {
+static tcp_connection_t *hash_find(const ip6_t *local, uint16_t local_port, const ip6_t *remote, uint16_t remote_port) {
     for (tcp_connection_t *connection = connection_buckets[connection_bucket(local, local_port, remote, remote_port)]; connection;
          connection = connection->hash_next)
         if (connection->local_port == local_port && connection->remote_port == remote_port &&
-            connection->local_address == local && connection->remote_address == remote) return connection;
+            ip6_equal(&connection->local_address, local) && ip6_equal(&connection->remote_address, remote)) return connection;
     return NULL;
 }
 
@@ -227,10 +233,18 @@ static void bind_remove(tcp_connection_t *connection) {
 }
 
 /* Linux bind rules: overlapping addresses conflict unless both set SO_REUSEPORT, or both SO_REUSEADDR and the other is not listening. */
-static int port_conflicts(const tcp_connection_t *connection, ip4_t address, uint16_t port) {
+static int versions_of(const tcp_connection_t *connection, const ip6_t *local) {
+    return ip_socket_versions(local, connection->settings.ipv6, connection->settings.v6only);
+}
+
+static int addresses_overlap(const tcp_connection_t *connection, const ip6_t *address, const tcp_connection_t *other) {
+    return ip_bind_overlaps(&other->local_address, versions_of(other, &other->local_address), address, versions_of(connection, address));
+}
+
+static int port_conflicts(const tcp_connection_t *connection, const ip6_t *address, uint16_t port) {
     for (tcp_connection_t *other = bind_buckets[port % TCP_BIND_BUCKETS]; other; other = other->bind_next) {
         if (other == connection || other->local_port != port) continue;
-        if (other->local_address && address && other->local_address != address) continue;
+        if (!addresses_overlap(connection, address, other)) continue;
         if (other->settings.reuse_port && connection->settings.reuse_port) continue;
         if (other->settings.reuse_address && connection->settings.reuse_address && other->state != TCP_LISTEN) continue;
         return 1;
@@ -238,15 +252,23 @@ static int port_conflicts(const tcp_connection_t *connection, ip4_t address, uin
     return 0;
 }
 
-static tcp_connection_t *listener_find(ip4_t address, uint16_t port, int interface_index) {
-    tcp_connection_t *wildcard = NULL;
+/* The exact listener first, then a wildcard one of the datagram's own family, then a dual-stack one (Linux compute_score). */
+static tcp_connection_t *listener_find(const ip_receive_information_t *information, uint16_t port) {
+    tcp_connection_t *best = NULL;
+    int best_score = 0, version = ip_version_of(&information->destination);
     for (tcp_connection_t *connection = bind_buckets[port % TCP_BIND_BUCKETS]; connection; connection = connection->bind_next) {
         if (connection->state != TCP_LISTEN || connection->local_port != port) continue;
-        if (connection->settings.bound_interface_index && connection->settings.bound_interface_index != interface_index) continue;
-        if (connection->local_address == address) return connection;
-        if (!connection->local_address) wildcard = connection;
+        int bound = connection->settings.bound_interface_index;
+        if (bound && bound != information->interface->index) continue;
+        if (!(versions_of(connection, &connection->local_address) & version)) continue;
+        int score = 1 + (connection->settings.ipv6 == (information->ipv6 != NULL));
+        if (!ip6_is_any(&connection->local_address)) {
+            if (!ip6_equal(&connection->local_address, &information->destination)) continue;
+            score += 4;
+        }
+        if (score > best_score) { best = connection; best_score = score; }
     }
-    return wildcard;
+    return best;
 }
 
 /* ── Lifetime ────────────────────────────────────────────────────────── */
@@ -353,10 +375,10 @@ static uint32_t receive_window(const tcp_connection_t *connection) {
 }
 
 static uint16_t own_mss(const tcp_connection_t *connection) {
-    ip4_t source;
+    ip6_t source;
     uint32_t mtu = ETHERNET_MTU;
-    ipv4_route_source(connection->remote_address, network_interface_find(connection->settings.bound_interface_index), &source, &mtu);
-    uint32_t mss = minimum(mtu - IPV4_HEADER_LENGTH - TCP_HEADER_LENGTH, TCP_MAXIMUM_MSS);
+    ip_route_source(&connection->remote_address, network_interface_find(connection->settings.bound_interface_index), &source, &mtu);
+    uint32_t mss = minimum(mtu - ip_header_length(&connection->remote_address) - TCP_HEADER_LENGTH, TCP_MAXIMUM_MSS);
     if (connection->settings.user_mss && connection->settings.user_mss < mss) mss = connection->settings.user_mss;
     return (uint16_t)mss;
 }
@@ -366,9 +388,9 @@ static void update_send_mss(tcp_connection_t *connection) {
     connection->send_mss = (uint16_t)maximum(mss, 64);
 }
 
-static ipv4_send_options_t send_options(const tcp_connection_t *connection) {
-    ipv4_send_options_t options = {
-        .time_to_live = connection->settings.time_to_live, .type_of_service = connection->settings.type_of_service,
+static ip_send_options_t send_options(const tcp_connection_t *connection) {
+    ip_send_options_t options = {
+        .hop_limit = connection->settings.time_to_live, .traffic_class = connection->settings.type_of_service,
         .dont_fragment = 1, .interface = network_interface_find(connection->settings.bound_interface_index),
     };
     return options;
@@ -407,12 +429,13 @@ static void send_segment(tcp_connection_t *connection, const tcp_segment_t *segm
     }
     if (length) ring_transfer(&connection->send_queue, queue_offset, length,
                               &(tcp_buffer_t){ copy_to_kernel, packet->data + header_length, 0, length });
-    header->checksum = transport_checksum(&(ipv4_flow_t){ connection->local_address, connection->remote_address, IP_PROTOCOL_TCP }, packet->data, packet->length);
+    ip_flow_t flow = { connection->local_address, connection->remote_address, IP_PROTOCOL_TCP };
+    header->checksum = transport_checksum(&flow, packet->data, packet->length);
     if (flags & TCP_FLAG_ACK) connection->advertised_window = window;
     uint32_t end = sequence + length + ((flags & TCP_FLAG_SYN) ? 1 : 0) + ((flags & TCP_FLAG_FIN) ? 1 : 0);
     if (sequence_less(connection->send_maximum, end)) connection->send_maximum = end;
-    ipv4_send_options_t options = send_options(connection);
-    ipv4_send(packet, &(ipv4_flow_t){ connection->local_address, connection->remote_address, IP_PROTOCOL_TCP }, &options);
+    ip_send_options_t options = send_options(connection);
+    ip_send(packet, &flow, &options);
 }
 
 static void send_ack(tcp_connection_t *connection) {
@@ -425,7 +448,7 @@ static void send_syn(tcp_connection_t *connection) {
 }
 
 /* RST for a segment no connection wants (RFC 9293 3.10.7.1). */
-static void send_reset_reply(const ipv4_receive_information_t *information, const tcp_header_t *header, uint32_t segment_length) {
+static void send_reset_reply(const ip_receive_information_t *information, const tcp_header_t *header, uint32_t segment_length) {
     if (header->flags & TCP_FLAG_RST || information->broadcast) return;
     network_packet_t *packet = network_packet_allocate(NETWORK_PACKET_HEADROOM, TCP_HEADER_LENGTH);
     if (!packet) return;
@@ -441,8 +464,9 @@ static void send_reset_reply(const ipv4_receive_information_t *information, cons
         reply->acknowledgment = htonl(ntohl(header->sequence) + segment_length);
         reply->flags = TCP_FLAG_RST | TCP_FLAG_ACK;
     }
-    reply->checksum = transport_checksum(&(ipv4_flow_t){ information->destination, information->source, IP_PROTOCOL_TCP }, reply, TCP_HEADER_LENGTH);
-    ipv4_send(packet, &(ipv4_flow_t){ information->destination, information->source, IP_PROTOCOL_TCP }, NULL);
+    ip_flow_t flow = { information->destination, information->source, IP_PROTOCOL_TCP };
+    reply->checksum = transport_checksum(&flow, reply, TCP_HEADER_LENGTH);
+    ip_send(packet, &flow, NULL);
 }
 
 static void send_reset(tcp_connection_t *connection) {
@@ -589,14 +613,13 @@ static void enter_time_wait(tcp_connection_t *connection) {
 
 static uint32_t initial_sequence_number(const tcp_connection_t *connection) {
     // RFC 6528: a 4-microsecond clock plus a keyed hash of the connection's addresses.
-    uint32_t tuple[3] = { connection->local_address, connection->remote_address,
-                          ((uint32_t)connection->local_port << 16) | connection->remote_port };
-    return (uint32_t)(system_timer_nanoseconds() / 4000) + (uint32_t)network_keyed_hash(tuple, sizeof(tuple));
+    return (uint32_t)(system_timer_nanoseconds() / 4000) +
+           (uint32_t)tuple_hash(&connection->local_address, connection->local_port, &connection->remote_address, connection->remote_port);
 }
 
-int tcp_bind(tcp_connection_t *connection, ip4_t address, uint16_t port) {
+int tcp_bind(tcp_connection_t *connection, const ip6_t *address, uint16_t port) {
     if (connection->bound || connection->state != TCP_CLOSED) return -EINVAL;
-    if (address && !ipv4_address_is_local(address)) return -EADDRNOTAVAIL;
+    if (!ip6_is_any(address) && !ip_address_is_local(address)) return -EADDRNOTAVAIL;
     if (!port) {
         uint32_t range = EPHEMERAL_PORT_LAST - EPHEMERAL_PORT_FIRST + 1, start = network_random() % range;
         for (uint32_t attempt = 0; attempt < range && !port; attempt++) {
@@ -607,19 +630,24 @@ int tcp_bind(tcp_connection_t *connection, ip4_t address, uint16_t port) {
     } else if (port_conflicts(connection, address, port)) {
         return -EADDRINUSE;
     }
-    connection->local_address = address;
+    connection->local_address = *address;
     connection->local_port = port;
     bind_insert(connection);
     return 0;
 }
 
+/* The wildcard of the socket's own kind: :: for IPv6 sockets, the mapped 0.0.0.0 for IPv4 ones. */
+static ip6_t wildcard_of(const tcp_connection_t *connection) {
+    return connection->settings.ipv6 ? ip6_unspecified() : ip6_from_ip4(IP4_ANY);
+}
+
 /* RFC 6056 style: an ephemeral port whose 4-tuple is unused (a bound socket may share it only when the tuple differs). */
-static int pick_connect_port(tcp_connection_t *connection, ip4_t remote, uint16_t remote_port) {
+static int pick_connect_port(tcp_connection_t *connection, const ip6_t *remote, uint16_t remote_port) {
     uint32_t range = EPHEMERAL_PORT_LAST - EPHEMERAL_PORT_FIRST + 1, start = network_random() % range;
     for (uint32_t attempt = 0; attempt < range; attempt++) {
         uint16_t candidate = (uint16_t)(EPHEMERAL_PORT_FIRST + (start + attempt) % range);
-        if (port_conflicts(connection, connection->local_address, candidate)) continue;
-        if (hash_find(connection->local_address, candidate, remote, remote_port)) continue;
+        if (port_conflicts(connection, &connection->local_address, candidate)) continue;
+        if (hash_find(&connection->local_address, candidate, remote, remote_port)) continue;
         connection->local_port = candidate;
         bind_insert(connection);
         return 0;
@@ -639,25 +667,35 @@ static void start_connection(tcp_connection_t *connection) {
     connection->last_received = network_milliseconds();
 }
 
-int tcp_connect(tcp_connection_t *connection, ip4_t address, uint16_t port) {
+/* Linux connects a wildcard to the local host; an IPv6-only socket cannot reach mapped IPv4 peers (tcp_v6_connect). */
+static int connect_destination(const tcp_connection_t *connection, const ip6_t *requested, ip6_t *destination) {
+    *destination = *requested;
+    if (ip6_is_any(requested)) *destination = ip6_is_v4_mapped(requested) ? ip6_from_ip4(IP4_LOOPBACK) : ip6_loopback();
+    if (!(versions_of(connection, &connection->local_address) & ip_version_of(destination))) return -ENETUNREACH;
+    if (ip_address_is_broadcast(destination)) return -ENETUNREACH;
+    return 0;
+}
+
+int tcp_connect(tcp_connection_t *connection, const ip6_t *requested, uint16_t port) {
     if (connection->state == TCP_SYN_SENT || connection->state == TCP_SYN_RECEIVED) return -EALREADY;
     if (connection->state != TCP_CLOSED) return -EISCONN;
     if (connection->was_connected || connection->error) return -EISCONN;
     if (!port) return -ECONNREFUSED;
-    if (address == IP4_ANY) address = IP4_LOOPBACK;   // Linux connects INADDR_ANY to the local host
-    if (ipv4_address_is_broadcast(address) || ip4_is_multicast(address)) return -ENETUNREACH;
-    ip4_t source = connection->local_address;
-    if (!source) {
-        int result = ipv4_route_source(address, network_interface_find(connection->settings.bound_interface_index), &source, NULL);
+    ip6_t address;
+    int result = connect_destination(connection, requested, &address);
+    if (result < 0) return result;
+    ip6_t source = connection->local_address;
+    if (ip6_is_any(&source)) {
+        result = ip_route_source(&address, network_interface_find(connection->settings.bound_interface_index), &source, NULL);
         if (result < 0) return result;
-        if (!source) return -EADDRNOTAVAIL;
+        if (ip6_is_any(&source)) return -EADDRNOTAVAIL;
     }
-    if (connection->bound && hash_find(source, connection->local_port, address, port)) return -EADDRNOTAVAIL;
+    if (connection->bound && hash_find(&source, connection->local_port, &address, port)) return -EADDRNOTAVAIL;
     int was_bound = connection->bound;
-    ip4_t bound_address = connection->local_address;
+    ip6_t bound_address = connection->local_address;
     connection->local_address = source;
     if (!was_bound) {
-        int result = pick_connect_port(connection, address, port);
+        result = pick_connect_port(connection, &address, port);
         if (result < 0) { connection->local_address = bound_address; return result; }
     }
     connection->remote_address = address;
@@ -679,12 +717,13 @@ int tcp_listen(tcp_connection_t *connection, int backlog) {
     if (connection->state == TCP_LISTEN) { connection->backlog = backlog; return 0; }
     if (connection->state != TCP_CLOSED || connection->was_connected) return -EINVAL;
     if (!connection->bound) {
-        int result = tcp_bind(connection, IP4_ANY, 0);
+        ip6_t wildcard = wildcard_of(connection);
+        int result = tcp_bind(connection, &wildcard, 0);
         if (result < 0) return result;
     }
     for (tcp_connection_t *other = bind_buckets[connection->local_port % TCP_BIND_BUCKETS]; other; other = other->bind_next)
         if (other != connection && other->state == TCP_LISTEN && other->local_port == connection->local_port &&
-            (!other->local_address || !connection->local_address || other->local_address == connection->local_address) &&
+            addresses_overlap(connection, &connection->local_address, other) &&
             !(other->settings.reuse_port && connection->settings.reuse_port)) return -EADDRINUSE;
     connection->state = TCP_LISTEN;
     connection->backlog = backlog < 1 ? 1 : backlog;
@@ -834,12 +873,12 @@ int tcp_take_error(tcp_connection_t *connection) {
     return error;
 }
 
-void tcp_local_address(const tcp_connection_t *connection, ip4_t *address, uint16_t *port) {
+void tcp_local_address(const tcp_connection_t *connection, ip6_t *address, uint16_t *port) {
     *address = connection->local_address;
     *port = connection->local_port;
 }
 
-void tcp_remote_address(const tcp_connection_t *connection, ip4_t *address, uint16_t *port) {
+void tcp_remote_address(const tcp_connection_t *connection, ip6_t *address, uint16_t *port) {
     *address = connection->remote_address;
     *port = connection->remote_port;
 }
@@ -900,7 +939,7 @@ static void become_established(tcp_connection_t *connection, const segment_t *se
     connection_wakeup(connection);
 }
 
-static void listen_receive(tcp_connection_t *listener, const ipv4_receive_information_t *information, const tcp_header_t *header,
+static void listen_receive(tcp_connection_t *listener, const ip_receive_information_t *information, const tcp_header_t *header,
                            const segment_t *segment) {
     if (segment->flags & TCP_FLAG_RST) return;
     if (segment->flags & TCP_FLAG_ACK) { send_reset_reply(information, header, segment->length); return; }
@@ -931,7 +970,7 @@ static void listen_receive(tcp_connection_t *listener, const ipv4_receive_inform
     arm_retransmit(child);
 }
 
-static void syn_sent_receive(tcp_connection_t *connection, const ipv4_receive_information_t *information, const tcp_header_t *header,
+static void syn_sent_receive(tcp_connection_t *connection, const ip_receive_information_t *information, const tcp_header_t *header,
                              const segment_t *segment) {
     int has_ack = (segment->flags & TCP_FLAG_ACK) != 0;
     if (has_ack && (sequence_less_equal(segment->acknowledgment, connection->initial_send_sequence) ||
@@ -1171,7 +1210,7 @@ static int process_ack(tcp_connection_t *connection, const segment_t *segment) {
     return 1;
 }
 
-static void connection_receive(tcp_connection_t *connection, const ipv4_receive_information_t *information,
+static void connection_receive(tcp_connection_t *connection, const ip_receive_information_t *information,
                                const tcp_header_t *header, segment_t *segment) {
     connection->last_received = network_milliseconds();
     connection->keepalive_probes_sent = 0;
@@ -1226,17 +1265,17 @@ static void connection_receive(tcp_connection_t *connection, const ipv4_receive_
     tcp_output(connection);
 }
 
-void tcp_receive(const ipv4_receive_information_t *information, const uint8_t *bytes, uint32_t length) {
-    if (length < TCP_HEADER_LENGTH) { ipv4_drops.bad_transport++; return; }
+void tcp_receive(const ip_receive_information_t *information, const uint8_t *bytes, uint32_t length) {
+    if (length < TCP_HEADER_LENGTH) { ip_count_bad_transport(information); return; }
     const tcp_header_t *header = (const tcp_header_t *)bytes;
     uint32_t header_length = (uint32_t)(header->data_offset >> 4) * 4;
-    if (header_length < TCP_HEADER_LENGTH || header_length > length) { ipv4_drops.bad_transport++; return; }
-    if (information->interface->hardware_type != ARPHRD_LOOPBACK &&
-        transport_checksum(&(ipv4_flow_t){ information->source, information->destination, IP_PROTOCOL_TCP }, bytes, length) != 0) {
-        ipv4_drops.bad_transport++;
+    if (header_length < TCP_HEADER_LENGTH || header_length > length) { ip_count_bad_transport(information); return; }
+    ip_flow_t flow = { information->source, information->destination, IP_PROTOCOL_TCP };
+    if (information->interface->hardware_type != ARPHRD_LOOPBACK && transport_checksum(&flow, bytes, length) != 0) {
+        ip_count_bad_transport(information);
         return;
     }
-    if (information->broadcast || ip4_is_multicast(information->destination)) return;
+    if (information->broadcast) return;
     if (tcp_debug_drop_percent && network_random() % 100 < tcp_debug_drop_percent) return;
     segment_t segment = {
         .sequence = ntohl(header->sequence), .acknowledgment = ntohl(header->acknowledgment), .flags = header->flags,
@@ -1245,20 +1284,20 @@ void tcp_receive(const ipv4_receive_information_t *information, const uint8_t *b
     segment.length = segment.data_length + ((segment.flags & TCP_FLAG_SYN) ? 1 : 0) + ((segment.flags & TCP_FLAG_FIN) ? 1 : 0);
     parse_options(&segment, bytes + TCP_HEADER_LENGTH, header_length - TCP_HEADER_LENGTH);
     uint16_t local_port = ntohs(header->destination_port), remote_port = ntohs(header->source_port);
-    tcp_connection_t *connection = hash_find(information->destination, local_port, information->source, remote_port);
+    tcp_connection_t *connection = hash_find(&information->destination, local_port, &information->source, remote_port);
     if (connection) {
         connection->reference_count++;   // the connection may close while its segment is processed
         connection_receive(connection, information, header, &segment);
         connection_put(connection);
         return;
     }
-    tcp_connection_t *listener = listener_find(information->destination, local_port, information->interface->index);
+    tcp_connection_t *listener = listener_find(information, local_port);
     if (listener) listen_receive(listener, information, header, &segment);
     else send_reset_reply(information, header, segment.length);
 }
 
 void tcp_icmp_error(const icmp_transport_error_t *error) {
-    tcp_connection_t *connection = hash_find(error->source, error->source_port, error->destination, error->destination_port);
+    tcp_connection_t *connection = hash_find(&error->source, error->source_port, &error->destination, error->destination_port);
     if (!connection) return;
     if (error->path_mtu) {
         uint32_t old_mss = connection->send_mss;

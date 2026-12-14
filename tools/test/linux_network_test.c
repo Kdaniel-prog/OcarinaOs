@@ -4,12 +4,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <linux/if_ether.h>
 #include <linux/netlink.h>
+#include <net/if_arp.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <netinet/icmp6.h>
 #include <netinet/ip_icmp.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -20,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/timex.h>
@@ -52,6 +56,7 @@
 #define ETH0_PREFIX_LENGTH     24
 #define DHCP_ROUTE_METRIC      100
 #define TEST_NETWORK           "192.0.2.0"   /* RFC 5737 TEST-NET-1 */
+#define TEST_NETWORK6          "2001:db8::"  /* RFC 3849 documentation prefix */
 #define DISCIPLINE_PPM         500
 #define DISCIPLINE_WAIT_NS     500000000L
 #define DISCIPLINE_GAIN_MINIMUM_NS 150000      /* 500 ppm of 500 ms is 250 us */
@@ -686,11 +691,261 @@ static const char *netlink_notification_failure(void) {
     return seen ? NULL : "no RTM_NEWADDR for eth0 after it came back up";
 }
 
+/* ── IPv6: ICMPv6, UDP and TCP over ::1, dual stack, SLAAC, rtnetlink ── */
+
+static struct sockaddr_in6 address6_of(const char *text, int port) {
+    struct sockaddr_in6 address = { .sin6_family = AF_INET6, .sin6_port = htons(port) };
+    inet_pton(AF_INET6, text, &address.sin6_addr);
+    return address;
+}
+
+/* A raw ICMPv6 socket: the kernel fills the checksum (RFC 3542 3.1) and also hands back our own echo request on ::1. */
+static int ping6(const char *destination_text, int sequence) {
+    int socket_descriptor = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+    if (socket_descriptor < 0) return 0;
+    struct icmp6_hdr request = { .icmp6_type = ICMP6_ECHO_REQUEST };
+    request.icmp6_id = htons(PING_IDENTIFIER);
+    request.icmp6_seq = htons(sequence);
+    struct sockaddr_in6 destination = address6_of(destination_text, 0);
+    int replied = 0;
+    if (sendto(socket_descriptor, &request, sizeof(request), 0, (struct sockaddr *)&destination, sizeof(destination)) > 0) {
+        struct pollfd waiter = { .fd = socket_descriptor, .events = POLLIN };
+        struct icmp6_hdr reply;
+        while (!replied && poll(&waiter, 1, PING_TIMEOUT_MS) == 1) {
+            if (recv(socket_descriptor, &reply, sizeof(reply), 0) < (ssize_t)sizeof(reply)) break;
+            replied = reply.icmp6_type == ICMP6_ECHO_REPLY && reply.icmp6_id == htons(PING_IDENTIFIER) && reply.icmp6_seq == htons(sequence);
+        }
+    }
+    close(socket_descriptor);
+    return replied;
+}
+
+static const char *udp6_failure(void) {
+    int receiver = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0), sender = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in6 address = address6_of("::1", 0), source;
+    socklen_t length = sizeof(address);
+    if (bind(receiver, (struct sockaddr *)&address, sizeof(address)) != 0) return "UDP bind [::1]:0";
+    getsockname(receiver, (struct sockaddr *)&address, &length);
+    const char message[] = "ocarina ipv6";
+    char received[sizeof(message)] = { 0 };
+    length = sizeof(source);
+    int sent = sendto(sender, message, sizeof(message), 0, (struct sockaddr *)&address, sizeof(address)) == sizeof(message);
+    int echoed = sent && recvfrom(receiver, received, sizeof(received), 0, (struct sockaddr *)&source, &length) == sizeof(message);
+    close(receiver);
+    close(sender);
+    if (!echoed || memcmp(received, message, sizeof(message)) != 0) return "UDP datagram over ::1 lost or changed";
+    return source.sin6_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&source.sin6_addr) ? NULL : "UDP source is not [::1]";
+}
+
+static const char *tcp6_failure(void) {
+    int listener = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0), client = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in6 address = address6_of("::", 0), peer;
+    socklen_t length = sizeof(address);
+    if (bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(listener, 1) != 0) return "TCP listen on [::]";
+    getsockname(listener, (struct sockaddr *)&address, &length);
+    address.sin6_addr = in6addr_loopback;
+    if (connect(client, (struct sockaddr *)&address, sizeof(address)) != 0) return "TCP connect [::1]";
+    length = sizeof(peer);
+    int server = accept4(listener, (struct sockaddr *)&peer, &length, SOCK_CLOEXEC);
+    char received[4] = { 0 };
+    int echoed = server >= 0 && send(client, "ping", 4, 0) == 4 && recv(server, received, 4, MSG_WAITALL) == 4;
+    close(server);
+    close(client);
+    close(listener);
+    if (!echoed || memcmp(received, "ping", 4) != 0) return "TCP stream over ::1 lost or changed";
+    return peer.sin6_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&peer.sin6_addr) ? NULL : "accepted peer is not [::1]";
+}
+
+/* An IPv6 socket on [::] takes IPv4 as ::ffff:a.b.c.d and holds the IPv4 port; IPV6_V6ONLY leaves the port to IPv4. */
+static const char *dual_stack_failure(void) {
+    int dual = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0), sender = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in6 address = address6_of("::", 0), source;
+    socklen_t length = sizeof(address);
+    if (bind(dual, (struct sockaddr *)&address, sizeof(address)) != 0) return "UDP bind [::]:0";
+    getsockname(dual, (struct sockaddr *)&address, &length);
+    struct sockaddr_in target = address_of("127.0.0.1", ntohs(address.sin6_port));
+    char byte = 0;
+    length = sizeof(source);
+    int received = sendto(sender, "x", 1, 0, (struct sockaddr *)&target, sizeof(target)) == 1 &&
+                   recvfrom(dual, &byte, 1, 0, (struct sockaddr *)&source, &length) == 1;
+    struct in6_addr mapped;
+    inet_pton(AF_INET6, "::ffff:127.0.0.1", &mapped);
+    close(sender);
+    sender = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int conflict = bind(sender, (struct sockaddr *)&target, sizeof(target)) != 0 && errno == EADDRINUSE;
+    close(sender);
+    close(dual);
+    if (!received || memcmp(&source.sin6_addr, &mapped, sizeof(mapped)) != 0) return "IPv4 datagram to a dual-stack socket is not from ::ffff:127.0.0.1";
+    if (!conflict) return "IPv4 bind on a dual-stack socket's port is not EADDRINUSE";
+    int only = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0), on = 1;
+    sender = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    address = address6_of("::", 0);
+    length = sizeof(address);
+    setsockopt(only, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on));
+    if (bind(only, (struct sockaddr *)&address, sizeof(address)) != 0) return "IPV6_V6ONLY bind [::]:0";
+    getsockname(only, (struct sockaddr *)&address, &length);
+    target.sin_port = address.sin6_port;
+    int shared = bind(sender, (struct sockaddr *)&target, sizeof(target)) == 0;
+    int locked = setsockopt(only, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on)) != 0 && errno == EINVAL;
+    close(sender);
+    close(only);
+    if (!shared) return "IPv4 bind on an IPV6_V6ONLY socket's port failed";
+    return locked ? NULL : "IPV6_V6ONLY on a bound socket is not EINVAL";
+}
+
+/* RFC 4862 SLAAC from the slirp router advertisement for fec0::/64 (router solicitation, DAD, RFC 7217 identifier). */
+static int slaac_address_listed(void) {
+    for (int second = 0; second < DHCP_WAIT_SECONDS; second++) {
+        struct ifaddrs *list = NULL;
+        int found = 0;
+        if (getifaddrs(&list) == 0)
+            for (struct ifaddrs *entry = list; entry && !found; entry = entry->ifa_next) {
+                if (!entry->ifa_addr || entry->ifa_addr->sa_family != AF_INET6 || strcmp(entry->ifa_name, "eth0") != 0) continue;
+                const uint8_t *bytes = ((struct sockaddr_in6 *)entry->ifa_addr)->sin6_addr.s6_addr;
+                found = bytes[0] == 0xFE && bytes[1] == 0xC0 && !memcmp(bytes + 2, "\0\0\0\0\0\0", 6);
+            }
+        freeifaddrs(list);
+        if (found) return 1;
+        sleep(1);
+    }
+    return 0;
+}
+
+static int address6_request(int netlink, uint16_t type, uint16_t flags) {
+    netlink_request_t request;
+    struct ifaddrmsg *message = request_begin(&request, type, flags, sizeof(*message));
+    *message = (struct ifaddrmsg){ .ifa_family = AF_INET6, .ifa_prefixlen = 64, .ifa_index = ETH0_INDEX };
+    struct in6_addr address;
+    uint32_t address_flags = IFA_F_NODAD;
+    inet_pton(AF_INET6, TEST_NETWORK6 "1", &address);
+    attribute_add(&request, IFA_LOCAL, &address, sizeof(address));
+    attribute_add(&request, IFA_FLAGS, &address_flags, sizeof(address_flags));
+    return netlink_acknowledged(netlink, &request);
+}
+
+static int route6_request(int netlink, uint16_t type, uint16_t flags) {
+    netlink_request_t request;
+    struct rtmsg *message = request_begin(&request, type, flags, sizeof(*message));
+    *message = (struct rtmsg){ .rtm_family = AF_INET6, .rtm_dst_len = 48, .rtm_table = RT_TABLE_MAIN, .rtm_protocol = RTPROT_BOOT,
+                               .rtm_scope = RT_SCOPE_UNIVERSE, .rtm_type = RTN_UNICAST };
+    struct in6_addr destination, gateway;
+    uint32_t interface_index = ETH0_INDEX;
+    inet_pton(AF_INET6, "2001:db8:1::", &destination);
+    inet_pton(AF_INET6, "fe80::2", &gateway);
+    attribute_add(&request, RTA_DST, &destination, sizeof(destination));
+    attribute_add(&request, RTA_GATEWAY, &gateway, sizeof(gateway));
+    attribute_add(&request, RTA_OIF, &interface_index, sizeof(interface_index));
+    return netlink_acknowledged(netlink, &request);
+}
+
+static const char *netlink6_failure(void) {
+    int netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (netlink < 0) return "AF_NETLINK socket";
+    char text[FILE_TEXT_LIMIT * 8];
+    const char *failure = NULL;
+    if (address6_request(netlink, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL) != 0) failure = "RTM_NEWADDR 2001:db8::1/64";
+    else if (address6_request(netlink, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL) != -EEXIST) failure = "a second IPv6 RTM_NEWADDR is not EEXIST";
+    else if (read_text("/proc/net/if_inet6", text, sizeof(text)) <= 0 || !strstr(text, "20010db8000000000000000000000001 02 40 00"))
+        failure = "/proc/net/if_inet6 lacks 2001:db8::1/64 on eth0";
+    else if (route6_request(netlink, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL) != 0) failure = "RTM_NEWROUTE 2001:db8:1::/48 via fe80::2";
+    else if (read_text("/proc/net/ipv6_route", text, sizeof(text)) <= 0 || !strstr(text, "20010db8000100000000000000000000 30"))
+        failure = "/proc/net/ipv6_route lacks 2001:db8:1::/48";
+    else if (route6_request(netlink, RTM_DELROUTE, 0) != 0 || route6_request(netlink, RTM_DELROUTE, 0) != -ESRCH)
+        failure = "RTM_DELROUTE 2001:db8:1::/48 twice is not 0, then ESRCH";
+    else if (address6_request(netlink, RTM_DELADDR, 0) != 0 || address6_request(netlink, RTM_DELADDR, 0) != -EADDRNOTAVAIL)
+        failure = "RTM_DELADDR 2001:db8::1 twice is not 0, then EADDRNOTAVAIL";
+    close(netlink);
+    return failure;
+}
+
+static void test_ipv6(void) {
+    const char *failure = NULL;
+    int unprivileged = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+    if (unprivileged >= 0) { close(unprivileged); failure = "SOCK_DGRAM ICMPv6 is not EACCES"; }
+    else if (!ping6("::1", 1)) failure = "no echo reply from ::1";
+    if (!failure) failure = udp6_failure();
+    if (!failure) failure = tcp6_failure();
+    if (!failure) failure = dual_stack_failure();
+    if (!failure && !slaac_address_listed()) failure = "getifaddrs lacks a SLAAC fec0::/64 address on eth0";
+    if (!failure && !ping6("fec0::2", 2)) failure = "no echo reply from the slirp router fec0::2";
+    if (!failure) failure = netlink6_failure();
+    report("IPV6", failure == NULL, failure);
+}
+
 static void test_netlink(void) {
     const char *failure = netlink_dump_failure();
     if (!failure) failure = netlink_request_failure();
     if (!failure) failure = netlink_notification_failure();
     report("NETLINK", failure == NULL, failure);
+}
+
+/* ── MAC address: SIOCSIFHWADDR, RTM_NEWLINK IFLA_ADDRESS, IFLA_PERM_ADDRESS ── */
+
+static int hardware_address(int control, struct ifreq *request, const uint8_t *set) {
+    memset(request, 0, sizeof(*request));
+    strncpy(request->ifr_name, "eth0", IFNAMSIZ - 1);
+    if (!set) return ioctl(control, SIOCGIFHWADDR, request);
+    request->ifr_hwaddr.sa_family = ARPHRD_ETHER;
+    memcpy(request->ifr_hwaddr.sa_data, set, ETH_ALEN);
+    return ioctl(control, SIOCSIFHWADDR, request) == 0 ? 0 : -errno;
+}
+
+/* RTM_GETLINK for eth0: copies IFLA_PERM_ADDRESS out; 0 when present. */
+static int permanent_address(int netlink, uint8_t *permanent) {
+    static char buffer[NETLINK_BUFFER];
+    netlink_request_t request;
+    struct ifinfomsg *message = request_begin(&request, RTM_GETLINK, 0, sizeof(*message));
+    *message = (struct ifinfomsg){ .ifi_family = AF_UNSPEC, .ifi_index = ETH0_INDEX };
+    request.header.nlmsg_flags = NLM_F_REQUEST;
+    if (send(netlink, &request, request.header.nlmsg_len, 0) < 0) return -1;
+    ssize_t length = recv(netlink, buffer, sizeof(buffer), 0);
+    for (struct nlmsghdr *header = (struct nlmsghdr *)buffer; length > 0 && NLMSG_OK(header, length); header = NLMSG_NEXT(header, length)) {
+        if (header->nlmsg_type != RTM_NEWLINK) continue;
+        int attributes_length = (int)IFLA_PAYLOAD(header);
+        for (struct rtattr *attribute = IFLA_RTA(NLMSG_DATA(header)); RTA_OK(attribute, attributes_length); attribute = RTA_NEXT(attribute, attributes_length))
+            if (attribute->rta_type == IFLA_PERM_ADDRESS && RTA_PAYLOAD(attribute) == ETH_ALEN) { memcpy(permanent, RTA_DATA(attribute), ETH_ALEN); return 0; }
+    }
+    return -1;
+}
+
+static int link_address_request(int netlink, const uint8_t *address) {
+    netlink_request_t request;
+    struct ifinfomsg *message = request_begin(&request, RTM_NEWLINK, 0, sizeof(*message));
+    *message = (struct ifinfomsg){ .ifi_family = AF_UNSPEC, .ifi_index = ETH0_INDEX };
+    attribute_add(&request, IFLA_ADDRESS, address, ETH_ALEN);
+    return netlink_acknowledged(netlink, &request);
+}
+
+/* A random locally administered unicast address, as NetworkManager's cloned-mac-address=random makes one. */
+static void random_address(uint8_t *address) {
+    if (getrandom(address, ETH_ALEN, 0) != ETH_ALEN) memset(address, 0x5A, ETH_ALEN);
+    address[0] = (uint8_t)((address[0] & ~1) | 2);
+}
+
+static const char *mac_failure(int control, int netlink) {
+    struct ifreq request;
+    uint8_t original[ETH_ALEN], cloned[ETH_ALEN], permanent[ETH_ALEN], multicast[ETH_ALEN] = { 0x03, 0, 0, 0, 0, 1 };
+    if (hardware_address(control, &request, NULL) != 0) return "SIOCGIFHWADDR eth0";
+    memcpy(original, request.ifr_hwaddr.sa_data, ETH_ALEN);
+    random_address(cloned);
+    if (hardware_address(control, &request, multicast) != -EADDRNOTAVAIL) return "a multicast SIOCSIFHWADDR is not EADDRNOTAVAIL";
+    if (hardware_address(control, &request, cloned) != 0) return "SIOCSIFHWADDR eth0 to a random address";
+    if (hardware_address(control, &request, NULL) != 0 || memcmp(request.ifr_hwaddr.sa_data, cloned, ETH_ALEN) != 0)
+        return "SIOCGIFHWADDR does not report the new address";
+    if (permanent_address(netlink, permanent) != 0 || memcmp(permanent, original, ETH_ALEN) != 0) return "IFLA_PERM_ADDRESS is not the burned-in address";
+    if (!ping("10.0.2.2", 3)) return "no echo reply from the gateway with the new address";
+    if (link_address_request(netlink, original) != 0) return "RTM_NEWLINK IFLA_ADDRESS back to the burned-in address";
+    if (hardware_address(control, &request, NULL) != 0 || memcmp(request.ifr_hwaddr.sa_data, original, ETH_ALEN) != 0)
+        return "RTM_NEWLINK did not restore the address";
+    return ping("10.0.2.2", 4) ? NULL : "no echo reply from the gateway after the restore";
+}
+
+static void test_mac(void) {
+    int control = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    const char *failure = control < 0 || netlink < 0 ? "sockets" : mac_failure(control, netlink);
+    close(control);
+    close(netlink);
+    report("MAC", failure == NULL, failure);
 }
 
 int main(void) {
@@ -701,6 +956,8 @@ int main(void) {
     test_dns();
     test_tcp();
     test_clock();
+    test_ipv6();
     test_netlink();
+    test_mac();
     return 0;
 }
