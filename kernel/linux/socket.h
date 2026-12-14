@@ -82,3 +82,21 @@ int64_t  network_interface_ioctl(uint64_t request, uint64_t argument);
 /* Family constructors: 0 and *file, or a negative errno. */
 int inet_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
 int netlink_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
+
+/* socket_syscalls.c: the socket calls on an open file, for io_uring (fixed files have no descriptor); -ENOTSOCK otherwise. */
+typedef struct socket_accept {
+    uint64_t user_address;          /* peer address, 0 = not wanted */
+    uint64_t user_length_address;
+    uint64_t flags;                 /* SOCK_NONBLOCK (SOCK_CLOEXEC is for the descriptor) */
+} socket_accept_t;
+typedef struct socket_transfer {
+    open_file_t *file;
+    uint64_t     buffer;            /* user buffer */
+    uint64_t     length;
+    uint64_t     flags;             /* MSG_* */
+} socket_transfer_t;
+int64_t socket_connect(open_file_t *file, uint64_t user_address, uint64_t length);
+/* *accepted gets the new connection, not yet installed in a descriptor table. */
+int64_t socket_accept(open_file_t *file, const socket_accept_t *request, open_file_t **accepted);
+int64_t socket_send(const socket_transfer_t *transfer);
+int64_t socket_receive(const socket_transfer_t *transfer);

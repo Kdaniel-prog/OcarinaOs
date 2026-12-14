@@ -1,4 +1,5 @@
 #include "task.h"
+#include "io_uring.h"
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/mm/heap.h"
@@ -234,6 +235,7 @@ static void notify_parent(linux_process_t *process) {
 
 /* The address space stays until the reaper frees the last thread: a CPU may still run on it until then. */
 static void process_finish(linux_process_t *process, int32_t wait_status) {
+    io_uring_task_cancel(process);
     if (process->files) { fd_table_release(process->files); process->files = NULL; }
     for (linux_process_t *child = process->first_child; child; ) {
         linux_process_t *following = child->next_sibling;

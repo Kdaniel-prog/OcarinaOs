@@ -1,4 +1,5 @@
 #include "task.h"
+#include "io_uring.h"
 #include "cpu/msr.h"
 #include "elf_loader.h"
 #include "cpu/gdt.h"
@@ -192,6 +193,7 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
     /* Point of no return: the old image is discarded. */
     if (is_current) linux_thread_release_user_memory(linux_current_thread());
     space->brk_start = space->brk_end = main_image.image_end + space->layout.brk_gap;
+    io_uring_task_cancel(process);
     if (process->files) fd_table_close_on_exec(process->files);
     signal_reset_on_exec(process);
     address_space_t *old_space = process->address_space;

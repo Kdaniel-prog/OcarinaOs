@@ -62,6 +62,7 @@ typedef struct linux_process {
     int                     exec_in_progress;  /* a thread is in execve and waits for the others to be freed */
     address_space_t        *address_space;
     fd_table_t             *files;
+    struct io_uring_task   *io_uring_task;     /* io_uring requests it submitted; NULL until the first */
     signal_handlers_t      *signal_handlers;
     signal_pending_t        shared_pending;
     int                     queued_signal_count;   /* real-time instances of the process and its threads */

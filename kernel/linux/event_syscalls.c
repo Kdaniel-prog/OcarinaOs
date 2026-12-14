@@ -66,6 +66,15 @@ static const file_operations_t eventfd_operations = {
     .read = eventfd_read, .write = eventfd_write, .poll = eventfd_poll, .release = private_data_release,
 };
 
+int open_file_is_eventfd(const open_file_t *file) { return file->operations == &eventfd_operations; }
+
+/* Linux eventfd_signal: adds 1 unless the counter is at its maximum. */
+void eventfd_signal(open_file_t *file) {
+    eventfd_t *event = file->private_data;
+    if (event->counter < EVENTFD_MAXIMUM) event->counter++;
+    linux_wait_queue_wake(&event->queue, POLLIN);
+}
+
 static int64_t sys_eventfd2(uint64_t initial, uint64_t flags) {
     if (flags & ~(uint64_t)(EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE)) return -EINVAL;
     eventfd_t *event = kmalloc(sizeof(eventfd_t));

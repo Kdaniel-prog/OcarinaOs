@@ -1,4 +1,5 @@
 #include "task.h"
+#include "io_uring.h"
 #include "cpu/idt.h"
 #include "cpu/gdt.h"
 #include "cpu/cpu.h"
@@ -375,6 +376,7 @@ static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int fro
 static void return_to_user(trap_frame_t *frame, int from_syscall) {
     linux_thread_t *thread = linux_current_thread();
     if (!thread) return;
+    io_uring_task_run(thread->process);
     for (;;) {
         deliver_signals(thread, frame, from_syscall);
         if (user_register_state_valid(frame)) return;
