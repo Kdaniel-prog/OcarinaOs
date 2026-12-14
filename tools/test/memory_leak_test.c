@@ -14,11 +14,13 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "drm_thread_stress.h"
+#include "ntsync_uapi.h"
 
 #define ITERATIONS                  200
 #define WARM_UP_ITERATIONS          2
@@ -39,6 +41,8 @@
 #define EXEC_CHILD_STATUS           3
 #define TEXT_CAPACITY               4096
 #define STRESS_ROUNDS               2
+#define GROWN_DESCRIPTOR            1000   /* below the default soft RLIMIT_NOFILE, past the 64 slots of a new table */
+#define LEAK_TEST_CGROUP            "/sys/fs/cgroup/leak-test"
 
 typedef struct {
     long available_kilobytes;
@@ -248,6 +252,31 @@ static void exercise_drm(int card) {
     check(ioctl(card, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy) == 0, "DRM DESTROY_DUMB");
 }
 
+/* COMPAT-4 and cgroup objects: a grown descriptor table in a child, ntsync objects and a wait, a cgroup made and removed. */
+static void exercise_gaming(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        int file = open(self_path, O_RDONLY | O_CLOEXEC);
+        _exit(file >= 0 && dup2(file, GROWN_DESCRIPTOR) == GROWN_DESCRIPTOR ? 0 : 1);
+    }
+    int status = 0;
+    check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "descriptor table grown in a child");
+    int device = open("/dev/ntsync", O_RDONLY | O_CLOEXEC);
+    struct ntsync_sem_args semaphore_arguments = { .count = 1, .max = 1 };
+    struct ntsync_event_args event_arguments = { .manual = 1 };
+    int objects[2] = { device >= 0 ? ioctl(device, NTSYNC_IOC_CREATE_SEM, &semaphore_arguments) : -1,
+                       device >= 0 ? ioctl(device, NTSYNC_IOC_CREATE_EVENT, &event_arguments) : -1 };
+    struct ntsync_wait_args wait = { .objs = (uintptr_t)objects, .count = 2, .owner = 1 };
+    check(objects[0] >= 0 && objects[1] >= 0 && ioctl(device, NTSYNC_IOC_WAIT_ANY, &wait) == 0 && wait.index == 0,
+          "ntsync semaphore, event and WAIT_ANY");
+    for (int index = 0; index < 2; index++) if (objects[index] >= 0) close(objects[index]);
+    if (device >= 0) close(device);
+    char text[TEXT_CAPACITY];
+    check(mkdir(LEAK_TEST_CGROUP, 0755) == 0 && read_text(LEAK_TEST_CGROUP "/cgroup.events", text, sizeof(text)) > 0 &&
+          rmdir(LEAK_TEST_CGROUP) == 0, "cgroup mkdir, read, rmdir");
+}
+
 static void exercise(int card) {
     exercise_processes();
     exercise_descriptors();
@@ -255,6 +284,7 @@ static void exercise(int card) {
     exercise_locks();
     exercise_mappings();
     exercise_reservation();
+    exercise_gaming();
     if (card >= 0) {
         exercise_drm(card);
         check(drm_thread_stress(card, STRESS_ROUNDS) == 0, "DRM thread stress");

@@ -27,6 +27,7 @@
 #define E1000_STATUS_SPEED_MASK       3u
 
 #define E1000_RCTL_EN                 (1u << 1)
+#define E1000_RCTL_MPE                (1u << 4)     /* every multicast frame: IPv6 neighbour discovery and MLD */
 #define E1000_RCTL_BAM                (1u << 15)
 #define E1000_RCTL_SECRC              (1u << 26)
 #define E1000_TCTL_EN                 (1u << 1)
@@ -158,8 +159,17 @@ static void e1000_read_link(network_interface_t *interface, network_link_t *link
     link->speed_megabits_per_second = e1000_speeds_megabits[(status >> E1000_STATUS_SPEED_SHIFT) & E1000_STATUS_SPEED_MASK];
 }
 
+/* Receive address 0 is the station address; Linux e1000_rar_set writes the low half first and sets Address Valid last. */
+static int e1000_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    e1000_device_t *device = interface->driver_context;
+    network_mac_registers_t registers = network_mac_registers(mac_address);
+    e1000_write(device, E1000_RAL0, registers.low);
+    e1000_write(device, E1000_RAH0, registers.high | E1000_RAH_ADDRESS_VALID);
+    return 0;
+}
+
 static const network_driver_operations_t e1000_operations = {
-    .send = e1000_send, .poll = e1000_poll, .read_link = e1000_read_link,
+    .send = e1000_send, .poll = e1000_poll, .read_link = e1000_read_link, .set_mac_address = e1000_set_mac_address,
 };
 
 static void e1000_setup_receive_ring(e1000_device_t *device, uint64_t descriptors_physical, uint64_t buffers_physical) {
@@ -214,7 +224,7 @@ int e1000_start(e1000_device_t *device, const char *driver_name) {
 
     e1000_write(device, E1000_TIPG, E1000_TIPG_IEEE_COPPER);
     e1000_write(device, E1000_TCTL, E1000_TCTL_EN | E1000_TCTL_PSP | E1000_TCTL_COLLISION_THRESHOLD | E1000_TCTL_COLLISION_DISTANCE);
-    e1000_write(device, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_SECRC);
+    e1000_write(device, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_MPE | E1000_RCTL_BAM | E1000_RCTL_SECRC);
     int interrupt_driven = e1000_enable_interrupts(device);
     network_interface_t *interface = network_interface_register(driver_name, mac_address, &e1000_operations, device);
     if (!interface) {

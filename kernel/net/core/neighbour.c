@@ -1,6 +1,7 @@
-/* kernel/net/core/neighbour.c — ARP (RFC 826) with a neighbour cache in RFC 4861 style states (see docs/drivers/network.md, "Neighbour cache"). */
+/* kernel/net/core/neighbour.c — the neighbour cache of ARP (RFC 826) and NDP (RFC 4861) with RFC 4861 states (see docs/network-stack.md). */
 #include "neighbour.h"
 #include "network_timer.h"
+#include "ndp.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
 
@@ -19,7 +20,7 @@ typedef enum { NEIGHBOUR_INCOMPLETE, NEIGHBOUR_REACHABLE, NEIGHBOUR_STALE, NEIGH
 
 typedef struct neighbour {
     struct neighbour       *next;
-    ip4_t                   address;
+    ip6_t                   address;    // IPv4 mapped: resolved with ARP, else with NDP
     int                     interface_index;
     uint8_t                 mac_address[MAC_ADDRESS_LENGTH];
     neighbour_state_t       state;
@@ -45,16 +46,19 @@ static int neighbour_count;
 static const uint8_t broadcast_mac[MAC_ADDRESS_LENGTH] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 static const uint8_t unknown_mac[MAC_ADDRESS_LENGTH] = { 0 };
 
-static uint32_t bucket_of(ip4_t address) { return (ntohl(address) * 2654435761u) >> 27; }
+static uint32_t bucket_of(const ip6_t *address) {
+    uint32_t folded = address->words[0] ^ address->words[1] ^ address->words[2] ^ address->words[3];
+    return (folded * 2654435761u) >> 27;
+}
 
-static neighbour_t *neighbour_find(network_interface_t *interface, ip4_t address) {
+static neighbour_t *neighbour_find(network_interface_t *interface, const ip6_t *address) {
     for (neighbour_t *entry = buckets[bucket_of(address)]; entry; entry = entry->next)
-        if (entry->address == address && entry->interface_index == interface->index) return entry;
+        if (ip6_equal(&entry->address, address) && entry->interface_index == interface->index) return entry;
     return NULL;
 }
 
 static void neighbour_delete(neighbour_t *entry) {
-    neighbour_t **link = &buckets[bucket_of(entry->address)];
+    neighbour_t **link = &buckets[bucket_of(&entry->address)];
     while (*link != entry) link = &(*link)->next;
     *link = entry->next;
     network_timer_cancel(&entry->timer);
@@ -92,17 +96,26 @@ static void arp_send(network_interface_t *interface, uint16_t operation, const u
     network_interface_transmit(interface, packet);
 }
 
-static void send_with_mac(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH], network_packet_t *packet) {
+static void send_with_mac(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH], network_packet_t *packet,
+                          uint16_t ethernet_type) {
     ethernet_header_t *ethernet = (ethernet_header_t *)network_packet_push(packet, ETHERNET_HEADER_LENGTH);
     memory_copy(ethernet->destination, mac_address, MAC_ADDRESS_LENGTH);
     memory_copy(ethernet->source, interface->mac_address, MAC_ADDRESS_LENGTH);
-    ethernet->type = htons(ETHERNET_TYPE_IP4);
+    ethernet->type = htons(ethernet_type);
     network_interface_transmit(interface, packet);
 }
 
+static uint16_t ethernet_type_of(const neighbour_t *entry) {
+    return ip6_is_v4_mapped(&entry->address) ? ETHERNET_TYPE_IP4 : ETHERNET_TYPE_IP6;
+}
+
+/* ARP asks by broadcast; NDP asks the solicited-node group (RFC 4861 7.2.2), both ask the known MAC when probing. */
 static void neighbour_probe(neighbour_t *entry, network_interface_t *interface) {
-    const uint8_t *destination = entry->state == NEIGHBOUR_INCOMPLETE ? broadcast_mac : entry->mac_address;
-    arp_send(interface, ARP_OPERATION_REQUEST, destination, entry->address);
+    int incomplete = entry->state == NEIGHBOUR_INCOMPLETE;
+    if (ip6_is_v4_mapped(&entry->address))
+        arp_send(interface, ARP_OPERATION_REQUEST, incomplete ? broadcast_mac : entry->mac_address, ip6_to_ip4(&entry->address));
+    else
+        ndp_send_neighbour_solicitation(interface, &entry->address, incomplete ? NULL : entry->mac_address);
     entry->probes++;
     network_timer_arm_in(&entry->timer, NEIGHBOUR_RETRANSMIT_TIME);
 }
@@ -126,12 +139,12 @@ static void neighbour_timer_expired(network_timer_t *timer) {
     }
 }
 
-static neighbour_t *neighbour_create(network_interface_t *interface, ip4_t address) {
+static neighbour_t *neighbour_create(network_interface_t *interface, const ip6_t *address) {
     if (neighbour_count >= NEIGHBOUR_MAXIMUM) return NULL;
     neighbour_t *entry = kmalloc(sizeof(neighbour_t));
     if (!entry) return NULL;
     memory_set(entry, 0, sizeof(neighbour_t));
-    entry->address = address;
+    entry->address = *address;
     entry->interface_index = interface->index;
     network_timer_initialize(&entry->timer, neighbour_timer_expired);
     uint32_t bucket = bucket_of(address);
@@ -148,13 +161,11 @@ static void neighbour_confirm(neighbour_t *entry, network_interface_t *interface
     entry->probes = 0;
     network_timer_arm_in(&entry->timer, state == NEIGHBOUR_REACHABLE ? NEIGHBOUR_REACHABLE_TIME : NEIGHBOUR_STALE_LIFETIME);
     network_packet_t *packet;
-    while ((packet = network_packet_queue_take(&entry->pending))) send_with_mac(interface, entry->mac_address, packet);
+    while ((packet = network_packet_queue_take(&entry->pending))) send_with_mac(interface, entry->mac_address, packet, ethernet_type_of(entry));
 }
 
-void neighbour_output(network_interface_t *interface, ip4_t next_hop, network_packet_t *packet) {
-    int broadcast = next_hop == IP4_BROADCAST ||
-                    (interface->has_address && interface->ipv4.broadcast && next_hop == interface->ipv4.broadcast);
-    if (broadcast || interface->hardware_type == ARPHRD_LOOPBACK) { send_with_mac(interface, broadcast_mac, packet); return; }
+/* Queues the packet until the address resolves (at most NEIGHBOUR_PENDING_MAXIMUM wait), or sends it to the known MAC. */
+static void resolve_and_send(network_interface_t *interface, const ip6_t *next_hop, network_packet_t *packet) {
     neighbour_t *entry = neighbour_find(interface, next_hop);
     if (!entry) {
         entry = neighbour_create(interface, next_hop);
@@ -170,12 +181,53 @@ void neighbour_output(network_interface_t *interface, ip4_t next_hop, network_pa
         network_packet_queue_append(&entry->pending, packet);
         return;
     }
-    send_with_mac(interface, entry->mac_address, packet);
+    send_with_mac(interface, entry->mac_address, packet, ethernet_type_of(entry));
     if (entry->state == NEIGHBOUR_STALE) {
         entry->state = NEIGHBOUR_PROBE;
         entry->probes = 0;
         neighbour_probe(entry, interface);
     }
+}
+
+void neighbour_output_ipv4(network_interface_t *interface, ip4_t next_hop, network_packet_t *packet) {
+    int broadcast = next_hop == IP4_BROADCAST ||
+                    (interface->has_address && interface->ipv4.broadcast && next_hop == interface->ipv4.broadcast);
+    if (broadcast || interface->hardware_type == ARPHRD_LOOPBACK) { send_with_mac(interface, broadcast_mac, packet, ETHERNET_TYPE_IP4); return; }
+    ip6_t mapped = ip6_from_ip4(next_hop);
+    resolve_and_send(interface, &mapped, packet);
+}
+
+void neighbour_output_ipv6(network_interface_t *interface, const ip6_t *next_hop, network_packet_t *packet) {
+    if (interface->hardware_type == ARPHRD_LOOPBACK) { send_with_mac(interface, broadcast_mac, packet, ETHERNET_TYPE_IP6); return; }
+    if (ip6_is_multicast(next_hop)) {
+        // RFC 2464 7: 33:33 followed by the last four bytes of the group.
+        uint8_t group_mac[MAC_ADDRESS_LENGTH] = { 0x33, 0x33, next_hop->bytes[12], next_hop->bytes[13], next_hop->bytes[14], next_hop->bytes[15] };
+        send_with_mac(interface, group_mac, packet, ETHERNET_TYPE_IP6);
+        return;
+    }
+    resolve_and_send(interface, next_hop, packet);
+}
+
+/* RFC 4861 7.2.5 (advertisements) and 7.3.3 (solicitations and router messages carrying a link-layer address). */
+void neighbour_ndp_update(network_interface_t *interface, const ip6_t *address, const uint8_t mac_address[MAC_ADDRESS_LENGTH], uint32_t flags) {
+    neighbour_t *entry = neighbour_find(interface, address);
+    if (!entry) {
+        if (!(flags & NEIGHBOUR_UPDATE_CREATE) || !(entry = neighbour_create(interface, address))) return;
+        neighbour_confirm(entry, interface, mac_address, NEIGHBOUR_STALE);
+        return;
+    }
+    int changed = memory_compare(entry->mac_address, mac_address, MAC_ADDRESS_LENGTH) != 0;
+    int solicited = (flags & NEIGHBOUR_UPDATE_SOLICITED) != 0;
+    if (entry->state == NEIGHBOUR_INCOMPLETE) {
+        neighbour_confirm(entry, interface, mac_address, solicited ? NEIGHBOUR_REACHABLE : NEIGHBOUR_STALE);
+        return;
+    }
+    if (!(flags & (NEIGHBOUR_UPDATE_OVERRIDE | NEIGHBOUR_UPDATE_CREATE)) && changed) {
+        if (entry->state == NEIGHBOUR_REACHABLE) { entry->state = NEIGHBOUR_STALE; network_timer_arm_in(&entry->timer, NEIGHBOUR_STALE_LIFETIME); }
+        return;
+    }
+    if (solicited) neighbour_confirm(entry, interface, mac_address, NEIGHBOUR_REACHABLE);
+    else if (changed) neighbour_confirm(entry, interface, mac_address, NEIGHBOUR_STALE);
 }
 
 static int mac_is_unicast(const uint8_t mac_address[MAC_ADDRESS_LENGTH]) { return !(mac_address[0] & 1); }
@@ -189,8 +241,9 @@ void neighbour_arp_receive(network_interface_t *interface, const uint8_t *frame,
     if (!mac_is_unicast(arp->sender_mac) || arp->sender_ip == IP4_ANY || arp->sender_ip == IP4_BROADCAST ||
         ip4_is_multicast(arp->sender_ip)) return;
     int for_us = interface->has_address && arp->target_ip == interface->ipv4.address;
-    neighbour_t *entry = neighbour_find(interface, arp->sender_ip);
-    if (!entry && for_us) entry = neighbour_create(interface, arp->sender_ip);
+    ip6_t sender = ip6_from_ip4(arp->sender_ip);
+    neighbour_t *entry = neighbour_find(interface, &sender);
+    if (!entry && for_us) entry = neighbour_create(interface, &sender);
     if (entry) {
         int unchanged = entry->state == NEIGHBOUR_REACHABLE && !memory_compare(entry->mac_address, arp->sender_mac, MAC_ADDRESS_LENGTH);
         neighbour_confirm(entry, interface, arp->sender_mac,

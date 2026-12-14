@@ -8,6 +8,10 @@ extern volatile uint64_t tick_count;
 
 #define TICKS_PER_SECOND  100
 #define PAGE_BYTES        4096
+#define DEFAULT_STACK_LIMIT (8ULL * 1024 * 1024)
+#define DEFAULT_LOCKED_MEMORY_LIMIT (8ULL * 1024 * 1024)   /* Linux MLOCK_LIMIT since 5.16 */
+#define DEFAULT_OPEN_FILES_SOFT 1024     /* Linux INR_OPEN_CUR: select()-safe */
+#define DEFAULT_OPEN_FILES_HARD 524288   /* systemd's default hard limit, what Proton's esync asks for */
 #define GRND_NONBLOCK     1
 #define GRND_RANDOM       2
 #define GRND_INSECURE     4
@@ -69,10 +73,18 @@ static int64_t sys_getrandom(uint64_t buffer, uint64_t length, uint64_t flags) {
     return (int64_t)copied;
 }
 
-/* Linux do_prlimit: only root raises a hard limit; descriptors stop at the table size (nr_open). */
-static int resource_limit_allowed(const linux_process_t *process, uint64_t resource, const struct rlimit *requested) {
+void linux_resource_limits_default(struct rlimit *limits) {
+    for (int resource = 0; resource < RLIM_NLIMITS; resource++)
+        limits[resource] = (struct rlimit){ RLIM_INFINITY, RLIM_INFINITY };
+    limits[RLIMIT_NOFILE] = (struct rlimit){ DEFAULT_OPEN_FILES_SOFT, DEFAULT_OPEN_FILES_HARD };
+    limits[RLIMIT_STACK].rlim_cur = DEFAULT_STACK_LIMIT;
+    limits[RLIMIT_MEMLOCK] = (struct rlimit){ DEFAULT_LOCKED_MEMORY_LIMIT, DEFAULT_LOCKED_MEMORY_LIMIT };
+}
+
+/* Linux do_prlimit checks: soft <= hard, NOFILE hard <= nr_open, a higher hard limit needs CAP_SYS_RESOURCE (uid 0 here). */
+static int64_t resource_limit_check(const linux_process_t *process, uint64_t resource, const struct rlimit *requested) {
     if (requested->rlim_cur > requested->rlim_max) return -EINVAL;
-    if (resource == RLIMIT_NOFILE && requested->rlim_max > FD_MAX) return -EPERM;
+    if (resource == RLIMIT_NOFILE && requested->rlim_max > FD_TABLE_OPEN_MAXIMUM) return -EPERM;
     if (requested->rlim_max > process->resource_limits[resource].rlim_max && linux_current_process()->uid != 0) return -EPERM;
     return 0;
 }
@@ -83,11 +95,12 @@ static int64_t sys_prlimit64(int64_t pid, uint64_t resource, uint64_t new_limit,
     if (new_limit && copy_from_user(&requested, new_limit, sizeof(requested)) < 0) return -EFAULT;
     linux_process_t *process = pid ? linux_process_find((int32_t)pid) : linux_current_process();
     if (!process) return -ESRCH;
+    if (process->uid != linux_current_process()->uid && linux_current_process()->uid != 0) return -EPERM;
     if (resource >= RLIM_NLIMITS) return -EINVAL;
-    int allowed = new_limit ? resource_limit_allowed(process, resource, &requested) : 0;
-    if (allowed < 0) return allowed;
     struct rlimit previous = process->resource_limits[resource];
     if (new_limit) {
+        int64_t result = resource_limit_check(process, resource, &requested);
+        if (result < 0) return result;
         process->resource_limits[resource] = requested;
         linux_process_apply_memory_limits(process);
     }

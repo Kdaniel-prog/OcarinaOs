@@ -5,6 +5,10 @@
 #include "neighbour.h"
 #include "ipv4.h"
 #include "dhcp.h"
+#include "ipv6.h"
+#include "addrconf.h"
+#include "firewall.h"
+#include "dhcpv6.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
 #include "../../kernel/sched/sched.h"
@@ -15,14 +19,21 @@ static wait_queue_t network_wait_queue = WAIT_QUEUE_INITIALIZER;
 static volatile uint32_t network_work_pending;
 static uint64_t frames_malformed;
 
+static network_frame_tap_t frame_tap;
+
+void network_set_frame_tap(network_frame_tap_t tap) { frame_tap = tap; }
+
 static void receive_frame(network_interface_t *interface, const uint8_t *frame, uint32_t length) {
     if (length < ETHERNET_HEADER_LENGTH) { frames_malformed++; interface->statistics.receive_errors++; return; }
+    if (frame_tap) frame_tap(interface, frame, length);
     uint16_t type = ntohs(((const ethernet_header_t *)frame)->type);
     if (type == ETHERNET_TYPE_ARP) {
         if (length < ETHERNET_HEADER_LENGTH + 28) { frames_malformed++; interface->statistics.receive_errors++; return; }
         neighbour_arp_receive(interface, frame, length);
     } else if (type == ETHERNET_TYPE_IP4) {
         ipv4_receive(interface, frame + ETHERNET_HEADER_LENGTH, length - ETHERNET_HEADER_LENGTH);
+    } else if (type == ETHERNET_TYPE_IP6) {
+        ipv6_receive(interface, frame + ETHERNET_HEADER_LENGTH, length - ETHERNET_HEADER_LENGTH);
     }
 }
 
@@ -36,12 +47,15 @@ void network_interface_changed(network_interface_t *interface, network_change_t 
     case NETWORK_CHANGE_LINK:
         if (!network_interface_is_running(interface)) neighbour_flush_interface(interface);
         dhcp_interface_changed(interface);
+        addrconf_interface_changed(interface);
         break;
     case NETWORK_CHANGE_ADDRESS_ADDED:
         neighbour_announce(interface);
         break;
     case NETWORK_CHANGE_ADDRESS_REMOVED:
         neighbour_flush_interface(interface);
+        break;
+    case NETWORK_CHANGE_REMOVED:
         break;
     }
 }
@@ -173,11 +187,25 @@ static void network_self_test(void) {
     serial_put_decimal((uint64_t)dropped); serial_puts(" of "); serial_put_decimal((uint64_t)total); serial_puts(")\n");
 }
 
+void network_shutdown(void) {
+    for (int position = 0; position < network_interface_count(); position++) {
+        dhcp_interface_release(network_interface_at(position));
+        dhcpv6_interface_release(network_interface_at(position));
+    }
+    network_interface_flush_transmit_all();
+}
+
 void net_init(void) {
     network_interface_loopback();
     network_interface_set_receive_handler(receive_frame);
-    network_self_test();
+    addrconf_initialize();
+    network_self_test();   // the IP and transport checks, before the default rules would drop the test frames
+    firewall_initialize();
     dhcp_self_test_start();
-    for (int position = 0; position < network_interface_count(); position++) dhcp_interface_changed(network_interface_at(position));
+    dhcpv6_self_test_start();
+    for (int position = 0; position < network_interface_count(); position++) {
+        dhcp_interface_changed(network_interface_at(position));
+        addrconf_interface_changed(network_interface_at(position));
+    }
     kernel_thread_start(network_thread);
 }

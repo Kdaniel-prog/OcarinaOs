@@ -33,6 +33,8 @@
 
 #define R8169_ACCEPT_PHYSICAL        0x02
 #define R8169_ACCEPT_BROADCAST       0x08
+#define R8169_ACCEPT_MULTICAST       0x04
+#define R8169_MULTICAST_HASH         0x08     /* MAR0-7: all ones accepts every multicast group */
 #define R8169_RECEIVE_DMA_UNLIMITED  (7u << 8)
 #define R8168_RECEIVE_128_INTERRUPT  (1u << 15)
 #define R8125_RECEIVE_FETCH_DEFAULT  (8u << 27)
@@ -132,8 +134,21 @@ static void r8169_read_link(network_interface_t *interface, network_link_t *link
                                     : (status & R8169_PHY_10_MEGABITS) ? 10 : 0;
 }
 
+/* Linux __rtl8169_set_mac_address: MAC4 then MAC0, each flushed by a read, while Cfg9346 is unlocked. */
+static int r8169_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    r8169_device_t *device = interface->driver_context;
+    network_mac_registers_t registers = network_mac_registers(mac_address);
+    mmio_write8(device->registers, R8169_CONFIG_LOCK, R8169_CONFIG_UNLOCK);
+    mmio_write32(device->registers, R8169_MAC_ADDRESS0 + 4, registers.high);
+    (void)mmio_read8(device->registers, R8169_CONFIG_LOCK);
+    mmio_write32(device->registers, R8169_MAC_ADDRESS0, registers.low);
+    (void)mmio_read8(device->registers, R8169_CONFIG_LOCK);
+    mmio_write8(device->registers, R8169_CONFIG_LOCK, R8169_CONFIG_LOCKED);
+    return 0;
+}
+
 static const network_driver_operations_t r8169_operations = {
-    .send = r8169_send, .poll = r8169_poll, .read_link = r8169_read_link,
+    .send = r8169_send, .poll = r8169_poll, .read_link = r8169_read_link, .set_mac_address = r8169_set_mac_address,
 };
 
 static void r8169_disable_interrupts(r8169_device_t *device) {
@@ -205,11 +220,13 @@ static int r8169_setup_rings(r8169_device_t *device) {
 }
 
 static void r8169_start(r8169_device_t *device) {
-    uint32_t receive_config = R8169_RECEIVE_DMA_UNLIMITED | R8169_ACCEPT_PHYSICAL | R8169_ACCEPT_BROADCAST;
+    uint32_t receive_config = R8169_RECEIVE_DMA_UNLIMITED | R8169_ACCEPT_PHYSICAL | R8169_ACCEPT_MULTICAST | R8169_ACCEPT_BROADCAST;
     uint32_t transmit_config = R8169_TRANSMIT_DMA_UNLIMITED | R8169_TRANSMIT_GAP_96_BITS;
     if (device->is_8125) { receive_config |= R8125_RECEIVE_FETCH_DEFAULT; transmit_config |= R8125_TRANSMIT_AUTO_FIFO; }
     else receive_config |= R8168_RECEIVE_128_INTERRUPT;
     mmio_write8(device->registers, R8169_COMMAND, R8169_COMMAND_TRANSMIT_ENABLE | R8169_COMMAND_RECEIVE_ENABLE);
+    mmio_write32(device->registers, R8169_MULTICAST_HASH + 4, 0xFFFFFFFFu);   // Linux rtl_set_rx_mode writes the high half first
+    mmio_write32(device->registers, R8169_MULTICAST_HASH, 0xFFFFFFFFu);
     mmio_write32(device->registers, R8169_RECEIVE_CONFIG, receive_config);
     mmio_write32(device->registers, R8169_TRANSMIT_CONFIG, transmit_config);
 }

@@ -130,6 +130,12 @@ static open_file_t *unix_file_create(unix_sock_t *socket, uint32_t status_flags)
 static int is_family_socket(const open_file_t *file) { return file->operations->read == socket_file_read; }
 static const socket_family_operations_t *family_of(open_file_t *file) { return ((socket_common_t *)file->private_data)->family; }
 
+/* A process tagged "no network" (PR_OCARINA_SET_NO_NETWORK) reaches no IP peer, loopback included. */
+static int network_denied(open_file_t *file) {
+    int domain = ((socket_common_t *)file->private_data)->domain;
+    return linux_current_process()->no_network && (domain == AF_INET || domain == AF_INET6);
+}
+
 /* Looped-back frames reach their receivers before the syscall returns, as Linux's softirq does. */
 static int64_t deliver_looped_back_frames(int64_t result) {
     network_interface_process_deferred();
@@ -288,8 +294,10 @@ static int64_t sys_socket(uint64_t domain, uint64_t type, uint64_t protocol) {
     int result;
     switch (domain) {
     case AF_UNIX: result = unix_socket_create(kind, status, &file); break;
-    case AF_INET: result = inet_socket_create(kind, (int)protocol, status, &file); break;
+    case AF_INET:
+    case AF_INET6: result = inet_socket_create(&(socket_request_t){ (int)domain, kind, (int)protocol, status }, &file); break;
     case AF_NETLINK: result = netlink_socket_create(kind, (int)protocol, status, &file); break;
+    case AF_PACKET:  result = packet_socket_create(kind, (int)protocol, status, &file); break;
     default:      return -EAFNOSUPPORT;
     }
     if (result < 0) return result;
@@ -298,7 +306,7 @@ static int64_t sys_socket(uint64_t domain, uint64_t type, uint64_t protocol) {
 
 static int64_t sys_socketpair(uint64_t domain, uint64_t type, uint64_t protocol, uint64_t pair_address) {
     (void)protocol;
-    if (domain != AF_UNIX) return domain == AF_INET || domain == AF_NETLINK ? -EOPNOTSUPP : -EAFNOSUPPORT;
+    if (domain != AF_UNIX) return domain == AF_INET || domain == AF_INET6 || domain == AF_NETLINK || domain == AF_PACKET ? -EOPNOTSUPP : -EAFNOSUPPORT;
     if ((type & SOCK_TYPE_MASK) != SOCK_STREAM) return -EPROTONOSUPPORT;
     unix_sock_t *first = unix_sock_alloc();
     unix_sock_t *second = unix_sock_alloc();
@@ -441,6 +449,7 @@ static int64_t sys_connect(int64_t fd, uint64_t user_address, uint64_t length) {
     if (result < 0) return result;
     if (!is_family_socket(file)) return unix_connect(file, &address);
     if (!family_of(file)->connect) return -EOPNOTSUPP;
+    if (network_denied(file)) return -EACCES;
     return deliver_looped_back_frames(family_of(file)->connect(file, &address));
 }
 
@@ -677,6 +686,7 @@ static int stream_destination_check(open_file_t *file, uint64_t name_length) {
 
 /* Socket families copy the payload straight from the user iovecs; they take no control data yet. */
 static int64_t family_send(message_call_t *call, const socket_address_t *destination) {
+    if (destination->length && network_denied(call->file)) return -EACCES;
     socket_message_t message = { .vectors = call->cursor.vectors, .vector_count = call->cursor.count, .address = *destination };
     return deliver_looped_back_frames(family_of(call->file)->send(call->file, &message, (int)call->flags));
 }

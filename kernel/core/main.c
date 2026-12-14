@@ -30,6 +30,7 @@
 #include "../../kernel/sched/process.h"
 #include "../../kernel/linux/syscall.h"
 #include "../../kernel/linux/task.h"
+#include "../../kernel/linux/cgroup.h"
 #include "../../kernel/windows/pe_loader.h"
 #include "../../kernel/windows/nt_syscall.h"
 #include "../../kernel/vfs/vfs.h"
@@ -129,6 +130,46 @@ static struct limine_file *get_module(uint64_t idx) {
     return limine_module_request.response->modules[idx];
 }
 
+/* Where each Limine module goes, chosen by its command-line prefix (see docs/filesystems.md). */
+typedef struct {
+    vnode_t *boot;       /* "<name>" -> /boot/<name> */
+    vnode_t *library;    /* "lib:<name>" and "ld:<name>" -> /lib/x86_64-linux-gnu/<name> */
+    vnode_t *loader;     /* "ld:<name>" also -> /lib64/<name> */
+    vnode_t *firmware;   /* "firmware:<name>" -> /lib/firmware/<name> */
+} module_directories_t;
+
+/* The module name after prefix, or NULL when the command line does not start with it. */
+static const char *module_name_after_prefix(const char *command_line, const char *prefix) {
+    while (*prefix) if (*command_line++ != *prefix++) return NULL;
+    return command_line;
+}
+
+static void boot_module_install(const module_directories_t *directories, const struct limine_file *module) {
+    const char *command_line = module->cmdline;
+    const char *name;
+    if ((name = module_name_after_prefix(command_line, "firmware:"))) {
+        if (directories->firmware) ramfs_create_bigfile(directories->firmware, name, module->address, module->size);
+        serial_puts("[VFS] firmware: /lib/firmware/"); serial_puts(name); serial_puts("\n");
+        return;
+    }
+    const char *loader_name = module_name_after_prefix(command_line, "ld:");
+    name = loader_name ? loader_name : module_name_after_prefix(command_line, "lib:");
+    if (!name) {
+        if (directories->boot) ramfs_create_bigfile(directories->boot, command_line, module->address, module->size);
+        return;
+    }
+    if (directories->library) ramfs_create_bigfile(directories->library, name, module->address, module->size);
+    if (loader_name && directories->loader) ramfs_create_bigfile(directories->loader, name, module->address, module->size);
+    serial_puts("[VFS] lib: /lib/x86_64-linux-gnu/"); serial_puts(name); serial_puts("\n");
+}
+
+static void boot_modules_install(const module_directories_t *directories) {
+    if (!limine_module_request.response) return;
+    for (uint64_t index = 0; index < limine_module_request.response->module_count; index++) {
+        const struct limine_file *module = limine_module_request.response->modules[index];
+        if (module && module->cmdline) boot_module_install(directories, module);
+    }
+}
 
 /* ── Post-splash launcher (called by boot_flow after the countdown) ─────── */
 static void post_splash_launch(void) {
@@ -215,6 +256,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);
     linux_process_files_initialize(proc_dir);
+    cgroup_initialize();   /* after /sys and /proc: mounts /sys/fs/cgroup, adds /proc/self/cgroup */
     vnode_t *run_dir  = ramfs_mkdir(ramfs_root(), "run");
     if (run_dir) ramfs_mkdir(run_dir, "ocarina");
     boot_splash_step(52, "Device and proc filesystems...");
@@ -246,27 +288,11 @@ void __attribute__((no_stack_protector)) kmain(void) {
     }
     boot_splash_step(58, "File system layout...");
 
-    /* Modules: cmdline "<name>" → /boot/<name>, "lib:<name>" → /lib/x86_64-linux-gnu/
-     *                       cmdline "ld:<name>"  → same + /lib64/ (for ld.so) */
-    if (limine_module_request.response) {
-        uint64_t nmod = limine_module_request.response->module_count;
-        for (uint64_t i = 0; i < nmod; i++) {
-            struct limine_file *lm = limine_module_request.response->modules[i];
-            if (!lm || !lm->cmdline) continue;
-            const char *cmd = lm->cmdline;
-            int is_lib = (cmd[0]=='l' && cmd[1]=='i' && cmd[2]=='b' && cmd[3]==':');
-            int is_ld  = (cmd[0]=='l' && cmd[1]=='d'  && cmd[2]==':');
-            if (!is_lib && !is_ld) {
-                if (boot_dir) ramfs_create_bigfile(boot_dir, cmd, lm->address, (uint64_t)lm->size);
-                continue;
-            }
-            const char *fname = is_lib ? cmd + 4 : cmd + 3;
-            if (lib_gnu)   ramfs_create_bigfile(lib_gnu,   fname, lm->address, (uint64_t)lm->size);
-            if (is_ld && lib64_dir)
-                           ramfs_create_bigfile(lib64_dir, fname, lm->address, (uint64_t)lm->size);
-            serial_puts("[VFS] lib: /lib/x86_64-linux-gnu/"); serial_puts(fname); serial_puts("\n");
-        }
-    }
+    module_directories_t module_directories = {
+        .boot = boot_dir, .library = lib_gnu, .loader = lib64_dir,
+        .firmware = lib_dir ? ramfs_mkdir(lib_dir, "firmware") : NULL,
+    };
+    boot_modules_install(&module_directories);
     boot_splash_step(66, "Loading shared libraries...");
 
     /* Storage and audio drivers sleep on their completion interrupts (see docs/drivers/storage.md). */

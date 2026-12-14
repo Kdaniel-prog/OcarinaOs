@@ -83,6 +83,8 @@ Shadows: windows get a 2-layer soft shadow. The active window has a stronger sha
 - Blur is computed once per wallpaper change for static backgrounds (cached), not every frame. This keeps idle CPU near 0.
 - Text uses anti-aliased glyph atlases (grayscale AA, gamma-correct), cached per size.
 - Scale with the display: 100/125/150/200% scaling. Lay everything out in logical pixels.
+- **Cursor and dragging never leave trails (owner, 2026-12-14):** the pointer is a KMS cursor plane (GFX-2), so it moves without redrawing anything. A dragged window is moved by the compositor and composited in one page flip per vblank, and the damage of both the old and new rectangles is repainted. A UI test drags a window and a desktop icon across the screen and checks that no pixels of the old position remain.
+- **Several monitors (GFX-4):** each output has its own scale and refresh rate, the cursor and windows cross between them without trails, and Settings → Display arranges them.
 
 ## Interaction completeness (owner, 2026-12-13)
 No shell part is done until every input on it works. Each component's doc row or ticket carries an interaction table, and review checks it:

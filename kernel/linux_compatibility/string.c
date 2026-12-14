@@ -42,6 +42,16 @@ void *memchr(const void *source, int value, size_t count)
     return NULL;
 }
 
+/* The first byte that differs from value, or NULL when all count bytes equal it. */
+void *memchr_inv(const void *source, int value, size_t count)
+{
+    const unsigned char *byte = source;
+    for (; count; count--, byte++)
+        if (*byte != (unsigned char)value)
+            return (void *)byte;
+    return NULL;
+}
+
 size_t strlen(const char *text)
 {
     const char *end = text;

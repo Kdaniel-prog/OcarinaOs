@@ -47,6 +47,13 @@ int network_wait_for_bits(volatile uint8_t *registers, uint32_t offset, uint32_t
 }
 
 /* Copies a frame into a DMA buffer and zero-pads it to the Ethernet minimum, since not every NIC pads by itself. */
+network_mac_registers_t network_mac_registers(const uint8_t mac_address[6]) {
+    return (network_mac_registers_t){
+        (uint32_t)mac_address[0] | (uint32_t)mac_address[1] << 8 | (uint32_t)mac_address[2] << 16 | (uint32_t)mac_address[3] << 24,
+        (uint32_t)mac_address[4] | (uint32_t)mac_address[5] << 8,
+    };
+}
+
 uint16_t network_copy_frame(uint8_t *destination, const uint8_t *frame, uint16_t length) {
     uint16_t offset = 0;
     for (; offset < length; offset++) destination[offset] = frame[offset];

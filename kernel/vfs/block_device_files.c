@@ -2,6 +2,7 @@
 #include "block_device_files.h"
 #include "ramfs.h"
 #include "linux/task.h"
+#include "lib/memory.h"
 #include "mm/heap.h"
 #include <stddef.h>
 
@@ -19,12 +20,6 @@
 #define BLOCK_FILE_PERMISSIONS          0660
 
 static vnode_ops_t block_device_file_ops;
-
-static void copy_bytes(void *destination, const void *source, uint64_t length) {
-    uint8_t *to = destination;
-    const uint8_t *from = source;
-    for (uint64_t index = 0; index < length; index++) to[index] = from[index];
-}
 
 /* Moves length bytes at a byte offset, reading whole sectors and writing back the partial ones. */
 static int64_t block_device_file_transfer(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length, int writing) {
@@ -45,10 +40,10 @@ static int64_t block_device_file_transfer(vnode_t *vn, void *buffer, uint64_t of
         if (chunk > length - done) chunk = length - done;
         if ((!writing || chunk != sector_size) && block_read(device, sector_number, 1, sector) < 0) { result = VFS_ERROR_IO; break; }
         if (writing) {
-            copy_bytes(sector + in_sector, (uint8_t *)buffer + done, chunk);
+            memory_copy(sector + in_sector, (uint8_t *)buffer + done, chunk);
             if (block_write(device, sector_number, 1, sector) < 0) { result = VFS_ERROR_IO; break; }
         } else {
-            copy_bytes((uint8_t *)buffer + done, sector + in_sector, chunk);
+            memory_copy((uint8_t *)buffer + done, sector + in_sector, chunk);
         }
         done += chunk;
     }

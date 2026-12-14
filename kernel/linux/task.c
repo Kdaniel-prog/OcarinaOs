@@ -1,28 +1,16 @@
 #include "task.h"
 #include "out_of_memory.h"
+#include "cgroup.h"
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
 #define DEFAULT_UMASK 022
-#define DEFAULT_STACK_LIMIT (8ULL * 1024 * 1024)
-#define DEFAULT_LOCKED_MEMORY_LIMIT (8ULL * 1024 * 1024)   /* Linux MLOCK_LIMIT since 5.16 */
 
 static linux_process_t *process_table;   /* doubly linked: O(1) unlink when a process is reaped */
 
 /* ── Small helpers shared by the Linux personality ───────────────────── */
-
-void memory_copy(void *destination, const void *source, uint64_t length) {
-    uint8_t *to = destination;
-    const uint8_t *from = source;
-    for (uint64_t index = 0; index < length; index++) to[index] = from[index];
-}
-
-void memory_set(void *destination, uint8_t value, uint64_t length) {
-    uint8_t *to = destination;
-    for (uint64_t index = 0; index < length; index++) to[index] = value;
-}
 
 uint64_t string_length(const char *text) {
     uint64_t length = 0;
@@ -93,15 +81,6 @@ int linux_resolve_path(int dirfd, uint64_t user_path, char *out) {
 
 /* ── Creation ────────────────────────────────────────────────────────── */
 
-/* Linux defaults: 8 MiB stack (soft), 8 MiB locked memory, descriptors up to the table size, the rest unlimited. */
-static void resource_limits_default(struct rlimit *limits) {
-    for (int resource = 0; resource < RLIM_NLIMITS; resource++)
-        limits[resource] = (struct rlimit){ RLIM_INFINITY, RLIM_INFINITY };
-    limits[RLIMIT_STACK].rlim_cur = DEFAULT_STACK_LIMIT;
-    limits[RLIMIT_MEMLOCK] = (struct rlimit){ DEFAULT_LOCKED_MEMORY_LIMIT, DEFAULT_LOCKED_MEMORY_LIMIT };
-    limits[RLIMIT_NOFILE] = (struct rlimit){ FD_MAX, FD_MAX };
-}
-
 void linux_process_apply_memory_limits(linux_process_t *process) {
     if (!process->address_space) return;
     address_space_limits_t limits = {
@@ -130,6 +109,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         linux->session        = parent->session;
         linux->umask          = parent->umask;
         linux->execution_domain = parent->execution_domain;
+        linux->no_network     = parent->no_network;
         linux->uid            = parent->uid;
         linux->gid            = parent->gid;
         memory_copy(linux->resource_limits, parent->resource_limits, sizeof(linux->resource_limits));
@@ -141,7 +121,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         linux->process_group  = linux_pid(linux);
         linux->session        = linux_pid(linux);
         linux->umask          = DEFAULT_UMASK;
-        resource_limits_default(linux->resource_limits);
+        linux_resource_limits_default(linux->resource_limits);
         string_copy(linux->current_directory, "/", VFS_PATH_MAX);
     }
     linux->next_in_table = process_table;
@@ -168,6 +148,7 @@ linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t
     linux->process = process;
     linux->alternate_stack.ss_flags = SS_DISABLE;
     thread->linux_thread = linux;
+    cgroup_thread_attach(process, thread);
 
     /* Kernel stack: the user trap frame at the top, the scheduler's start frame right below it. */
     trap_frame_t *saved = (trap_frame_t *)(thread->kernel_stack - sizeof(trap_frame_t));
@@ -209,11 +190,13 @@ static void process_put(linux_process_t *process) {
     if (process->files) fd_table_release(process->files);
     release_address_space(process);
     if (process->signal_handlers) signal_handlers_release(process->signal_handlers);
+    cgroup_process_release(process);
     process_release(process->process);
     kfree(process);
 }
 
 void linux_process_release(linux_process_t *process) {
+    cgroup_process_reap(process);
     unlink_child(process);
     table_unlink(process);
     process_put(process);
@@ -272,6 +255,7 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
     process->first_child = NULL;
     process->wait_status = wait_status;
     process->zombie      = 1;
+    cgroup_process_exit(process);
     linux_release_vfork_parent(process);
     notify_parent(process);
 }
@@ -281,8 +265,9 @@ void linux_thread_release_user_memory(linux_thread_t *thread) {
     linux_process_t *process = thread->process;
     uint64_t clear_child_tid = thread->clear_child_tid;
     thread->clear_child_tid = 0;
+    if (process->address_space) futex_release_robust_list(thread, (int32_t)thread->thread->tid);
+    futex_release_pi_states(thread);
     if (!process->address_space) return;
-    futex_release_robust_list(thread, (int32_t)thread->thread->tid);
     if (!clear_child_tid || (process->live_threads <= 1 && process->address_space->reference_count <= 1)) return;
     if (put_user((int32_t)0, clear_child_tid) == 0) futex_wake_address(clear_child_tid, 1);
 }
@@ -293,6 +278,8 @@ void linux_thread_exit(int32_t wait_status) {
     linux_thread_release_user_memory(self);
     if (--process->live_threads == 0)
         process_finish(process, process->group_exiting ? process->group_exit_status : wait_status);
+    else
+        cgroup_task_uncharge(process);   /* the last thread counts until the zombie is reaped, as in Linux */
     thread_exit();
     __builtin_unreachable();
 }
@@ -320,6 +307,7 @@ int linux_spawn(const char *path, const char *const *argv, const char *const *en
     process->signal_handlers = signal_handlers_copy(NULL);
     process->address_space   = address_space_create(process->process->pagemap);
     linux_process_apply_memory_limits(process);
+    cgroup_process_create(process, NULL);
     if (!process->files || !process->signal_handlers || !process->address_space) {
         linux_process_release(process);
         return -ENOMEM;
@@ -336,8 +324,9 @@ int linux_spawn(const char *path, const char *const *argv, const char *const *en
         linux_process_release(process);
         return (int)result;
     }
+    if (cgroup_task_charge(process) < 0) { linux_process_release(process); return -EAGAIN; }
     linux_thread_t *thread = linux_thread_create(process, &frame);
-    if (!thread) { linux_process_release(process); return -ENOMEM; }
+    if (!thread) { cgroup_task_uncharge(process); linux_process_release(process); return -ENOMEM; }
     sched_add_thread(thread->thread);
     return linux_pid(process);
 }

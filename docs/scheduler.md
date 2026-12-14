@@ -37,7 +37,8 @@ Splitting the lock per subsystem (VFS, memory, sockets) is the next step.
 
 ## EEVDF scheduling (`kernel/sched/sched.c`)
 Each CPU has its own run queue. The policy is EEVDF, as in Linux 6.6+:
-- **Weights**: nice -20..19 maps to the Linux `sched_prio_to_weight` table (nice 0 = 1024, each step about 1.25x).
+- **Weights**: nice -20..19 maps to the Linux `sched_prio_to_weight` table (nice 0 = 1024, each step about 1.25x),
+  scaled by the weight of every enclosing CPU group ([CPU groups](#cpu-groups)).
 - **Virtual runtime**: a running thread's `vruntime` grows by `runtime * 1024 / weight`. A thread is **eligible** when
   its `vruntime` is not ahead of the queue's weighted average `V`. The check is done without division:
   `(vruntime - zero) * total_weight <= sum((vruntime_i - zero) * weight_i)`.
@@ -59,6 +60,20 @@ subtrees with no eligible thread.
 | wake-up, `sched_yield`, nice change | O(log n) plus the CPU choice, O(CPUs) |
 | idle steal | O(CPUs) to find the busiest queue, O(n) worst case to find a thread allowed on the thief |
 | PID/TID lookup | O(1) average (256-bucket hashes in `process.c`) |
+
+### CPU groups
+Each cgroup has a `sched_group_t` (`kernel/sched/sched.h`) linked to its parent's, and every Linux thread points at its
+process's group (kernel threads at none).
+- **Weight:** a thread's weight is its nice weight times `group weight / 1024` for each enclosing group (`thread_weight`,
+  clamped to 1..8,876,100). Linux gives each group its own scheduling entity per CPU, so a group's share does not
+  grow with its thread count; this flat scaling does (backlog CGROUP-1). `sched_set_group` moves a thread or applies
+  a changed weight and keeps the thread's lag, like a nice change.
+- **Bandwidth (`cpu.max`):** `account_current` adds each run to the group and all its ancestors (`usage_nanoseconds`,
+  atomically). A group with a quota also counts the run in its current period under its own spinlock; periods start
+  lazily when the group runs. Once the quota is used up, the thread gets a `throttle_deadline` (the period end), the
+  tick requests a reschedule, and `scheduler_return_to_user` sleeps it with `sched_block_current` until then; other
+  threads of the group stop at their next tick. A thread can overrun by one housekeeping tick (10 ms) per period, and
+  it is throttled only on its way back to user mode, never inside the kernel.
 
 ### CPU choice and load balancing
 - A woken thread goes back to its previous CPU if that CPU is idle, otherwise to any idle CPU it may use, otherwise to
@@ -167,7 +182,8 @@ Take locks in this order; never the reverse.
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
 5. **Timer queue lock** (per CPU).
-6. **TLB shootdown lock**, kernel-lock guard (`kernel_lock.c`) and other leaf locks: nothing is taken inside them.
+6. **TLB shootdown lock**, kernel-lock guard (`kernel_lock.c`), CPU group locks (`sched_group_t.lock`, inside the run
+   queue lock) and other leaf locks: nothing is taken inside them.
 
 All spinlocks that an interrupt handler takes use `spinlock_acquire_save` (interrupts off). `wait_queue_wake_all` and
 `sched_wake` may be called from interrupt handlers; `wait_queue_wait`, `sched_block_current` and the kernel lock
@@ -188,7 +204,8 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
 - Linux blocking (`kernel/linux/wait.c`) is still separate from `wait_queue_t`; it is protected by the kernel lock,
   and the merge (docs/linux-abi.md) is part of the Linux ABI track.
 - `timerfd`, `poll`, `epoll_wait`, `futex` timeouts still round to 10 ms ticks; only sleeps use the timer queues.
-- No periodic balancing between busy CPUs, no NUMA or SMT awareness, no `SCHED_FIFO`/`SCHED_RR`, no cgroups.
+- No periodic balancing between busy CPUs, no NUMA or SMT awareness, no `SCHED_FIFO`/`SCHED_RR`; CPU groups
+  only scale thread weights instead of scheduling groups as entities (CGROUP-1).
 - Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
   buffers have their own sleeping locks (`kernel/lib/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a

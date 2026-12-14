@@ -26,6 +26,9 @@ int  network_dma_allocate(uint64_t size, uint64_t address_limit, dma_buffer_t *b
 void network_dma_free(dma_buffer_t *buffer, uint64_t size);
 int  network_wait_for_bits(volatile uint8_t *registers, uint32_t offset, uint32_t mask, uint32_t expected, uint32_t timeout_microseconds);
 uint16_t network_copy_frame(uint8_t *destination, const uint8_t *frame, uint16_t length);
+/* A MAC address as the little-endian register pair every supported NIC uses: bytes 0-3 and bytes 4-5. */
+typedef struct { uint32_t low, high; } network_mac_registers_t;
+network_mac_registers_t network_mac_registers(const uint8_t mac_address[6]);
 void network_driver_report_failure(const char *driver_name, const char *reason);
 
 void virtio_net_probe(void);

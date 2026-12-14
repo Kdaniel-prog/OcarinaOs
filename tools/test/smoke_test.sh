@@ -5,13 +5,14 @@ cd "$(dirname "$0")/../.."
 source tools/test/boot_helpers.sh
 
 WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never raise it
-BOOT_TIMEOUT_SECONDS=480 # upper bound only (a loaded host needs it: step 12 takes 160 s alone); a healthy boot stops after its last expected line
+FILESYSTEM_TIMEOUT_SECONDS=900   # step 12 also times a 1 GiB FAT read, 100000 ext4 creates and a 1 GiB ext4 write
+BOOT_TIMEOUT_SECONDS=480 # upper bound only (a loaded host needs it); a healthy boot stops after its last expected line
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
-ABI_TIMEOUT_SECONDS=360  # step 6 echoes 64 MiB through the host over TCG e1000 (about 2 minutes)
+ABI_TIMEOUT_SECONDS=420  # step 6 echoes 64 MiB through the host over TCG e1000 and times two 256 MiB loopback transfers
 STACK_SELF_TEST_TIMEOUT_SECONDS=60   # the guest halts after its self-test, so QEMU always runs until this timeout
 QMP_TIMEOUT_SECONDS=60   # a QMP session (link bounce) takes seconds; a stuck socket must not hang the run
 FIRMWARE=/usr/share/ovmf/OVMF.fd
-PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED
+PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED; x86-64-v2 for the crc32 instruction
 DISK_SETUP_TIMEOUT_SECONDS=900   # package downloads and disk builds; a hung one must not block the run
 acquire_test_slot
 work_directory=$(mktemp -d)
@@ -30,7 +31,8 @@ bios_checks=(
     "OCARINA-MACH-SECURITY-OK|Mach: kernel pointers rejected, unknown BSD call and Mach trap fail"
     "OCARINA-FOREIGN-TEARDOWN-OK|NT and Mach exit frees image, stack and handle table"
     "[net] self-test malformed frames dropped (10 of 10)|IPv4/ARP input drops malformed frames"
-    "[DHCP] self-test: unicast renewal at T1, renewed, lease expired|DHCP renewal and expiry (scripted server)"
+    "[DHCP] self-test: unicast renewal at T1, renewed, lease expired, released|DHCP renewal, expiry and DHCPRELEASE (scripted server)"
+    "[DHCPv6] self-test: leased with a name server, renewed at T1, released|DHCPv6 lease with option 23, renewal at T1 and Release (scripted server)"
     "[DHCP] eth0 (e1000): IP=10.0.2.15/24 gateway 10.0.2.2|e1000: DHCP lease"
     "[DHCP] eth0 (e1000): INIT-REBOOT, requesting 10.0.2.15|DHCP: link bounce (QMP set_link) re-requests the lease"
     "[DHCP] eth0 (e1000): confirmed, IP=10.0.2.15/24|DHCP: lease confirmed after INIT-REBOOT"
@@ -95,6 +97,18 @@ wifi_checks=(
     "[linux] net wlan0: registered|station interface wlan0"
     "[linux] net wlan1: registered|station interface wlan1"
     "(linux) MAC=02:00:00:00:01:00|wlan1 is an interface of the OcarinaOs network stack"
+    "OCARINA-WIFI-LINK-UP-OK|busybox ip link set wlan0 up opens the netdev (dev_open)"
+    "Interface wlan0|iw dev lists wlan0 over nl80211 (generic netlink)"
+    "Interface wlan1|iw dev lists wlan1 over nl80211 (generic netlink)"
+    "[linux] pci: driver rtw88_8822ce registered|rtw88 (RTL8822CE) is linked and registers its PCI driver"
+    "[linux] pci: driver rtw89_8852ae registered|rtw89 (RTL8852AE) is linked and registers its PCI driver"
+    "country DE: DFS-ETSI|iw reg set DE works: cfg80211 loaded regulatory.db through request_firmware"
+    "wlan0: AP-ENABLED|hostapd starts a WPA2-PSK access point on wlan0"
+    "[PTK=CCMP GTK=CCMP]|wpa_supplicant on wlan1: WPA2-PSK 4-way handshake with CCMP"
+    "[DHCP] wlan1 (linux): IP=192.168.77.|the kernel DHCP client on wlan1 leases from udhcpd over the encrypted link (AF_PACKET reply)"
+    "OCARINA-WIFI-wpa2-PING-OK|ping and ARP across the WPA2 link"
+    "[PTK=GCMP GTK=GCMP]|wpa_supplicant on wlan1: WPA3-SAE (PMF) with GCMP"
+    "OCARINA-WIFI-wpa3-PING-OK|ping and ARP across the WPA3 link"
 )
 abi_checks=(
     "OCARINA-ABI-THREADS-OK|Linux ABI: threads, futex, TLS"
@@ -110,15 +124,25 @@ abi_checks=(
     "OCARINA-ABI-DESCRIPTORS-OK|Linux ABI: close during a blocking read, pread/pwrite, close_range, atomic pipe writes"
     "OCARINA-ABI-EPOLL-OK|Linux ABI: epoll loops, edge-triggered wake-ups, epoll set outliving its creator"
     "OCARINA-ABI-PATHS-OK|Linux ABI: dot names, symlinks and .., rename rules, removed open directory"
+    "OCARINA-ABI-EXTEND-ZEROS-OK|Linux ABI: growing a file by ftruncate or pwrite past the end reads zeros (ext4, FAT32, ramfs)"
+    "OCARINA-ABI-FD-LIMIT-OK|Linux ABI: RLIMIT_NOFILE, 100,000 eventfds in a growing descriptor table"
+    "OCARINA-ABI-FUTEX-WAITV-OK|Linux ABI: futex_waitv errors, 64 threads waiting on 8 words each"
+    "OCARINA-ABI-PI-FUTEX-OK|Linux ABI: PI futex lock, trylock, timeout and hand-off, requeue PI, PTHREAD_PRIO_INHERIT and robust owner death"
+    "OCARINA-ABI-NTSYNC-OK|Linux ABI: /dev/ntsync semaphores, mutexes, events, WAIT_ANY/WAIT_ALL and alerts (Linux selftest cases)"
+    "OCARINA-ABI-CGROUP-OK|Linux ABI: cgroup v2 at /sys/fs/cgroup: hierarchy, cpu.weight/cpu.max throttling, pids.max, cgroup.kill, CLONE_INTO_CGROUP"
     "OCARINA-NET-DHCP-OK|network: DHCP writes resolv.conf (name server, search domain) and the default route"
     "OCARINA-NET-IOCTL-OK|network: SIOCGIF* ioctls, if_nametoindex"
     "OCARINA-NET-ICMP-OK|network: raw-socket ping to 127.0.0.1 and the gateway"
     "OCARINA-NET-UDP-OK|network: UDP loopback, MSG_PEEK/TRUNC, sendmmsg/recvmmsg, ECONNREFUSED"
     "OCARINA-NET-DNS-OK|network: glibc getaddrinfo through a local DNS responder"
     "OCARINA-NET-TCP-OK|network: TCP loopback, 5% loss, half-close, refused connect, 64 MiB host echo"
-    "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex, clock_adjtime"
-    "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps (getifaddrs, if_nameindex) and RTM_NEWADDR notifications"
+    "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex frequency and PLL, clock_adjtime"
+    "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps, RTM_NEW/DEL ADDR and ROUTE, RTM_NEWLINK, RTM_NEWADDR notifications"
+    "OCARINA-NET-IPV6-OK|network: IPv6 ping ::1 and the slirp router, UDP/TCP over ::1, dual stack and IPV6_V6ONLY, SLAAC fec0::/64 in getifaddrs, rtnetlink IPv6 addresses and routes"
+    "OCARINA-NET-MAC-OK|network: SIOCSIFHWADDR to a random locally administered MAC, IFLA_PERM_ADDRESS, ping through the new MAC, RTM_NEWLINK IFLA_ADDRESS restore"
+    "OCARINA-ABI-FIREWALL-OK|packet filter: default policies, a new inbound connection denied while an established one passes, the no-network tag gives EACCES"
     "OCARINA-BUSYBOX-PING-OK|network: busybox ping 10.0.2.2"
+    "OCARINA-BUSYBOX-IP-ROUTE-OK|network: busybox ip route add and del over rtnetlink"
     "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
     "OCARINA-ABI-HARDENING-OK|Linux ABI: hostile registers, TLS, clone flags, mmap at 0, bad ELF entry"
     "OCARINA-ABI-RANDOM-OK|Linux ABI: /dev/urandom chi-square, getrandom, AT_RANDOM differs after exec"
@@ -193,10 +217,15 @@ filesystem_checks=(
     "OCARINA-EXT4-WRITE-OK|ext4: write, append, truncate, mkdir, rename, unlink, htree directory"
     "OCARINA-EXT4-ERRORS-READ-ONLY-OK|ext4: a volume with the error flag is read-only"
     "OCARINA-EXFAT-WRITE-OK|exFAT: write, case-insensitive rename, unlink"
+    "OCARINA-EXFAT-MMAP-READ-OK|exFAT: read() into a not-yet-faulted mapping on the same volume completes"
     "OCARINA-NTFS-READ-OK|NTFS: resident file"
     "OCARINA-NTFS-DIRECTORY-OK|NTFS: index listing, read-only"
     "OCARINA-NTFS-LARGE-FILE-OK|NTFS: non-resident file"
     "OCARINA-FAT-RENAME-UNLINK-OK|FAT: rename over an existing file, unlink while open"
+    "OCARINA-FAT-UNICODE-NAME-OK|FAT: a UTF-8 long name (Café.txt) round-trips as UTF-16"
+    "OCARINA-FAT-LARGE-READ-OK|FAT32: reading a 1 GiB file stays linear in time"
+    "OCARINA-EXT4-MANY-FILES-OK|ext4: creating 100000 files in one directory stays fast (htree)"
+    "OCARINA-EXT4-LARGE-WRITE-OK|ext4: a 1 GiB write takes at most a few dozen journal commits"
     "[FAT] vdb1: FAT too small for the cluster count, rejected|FAT: a FAT too small for the volume is rejected"
     "[ext2] vdb3: using the backup superblock, mounted read-only|ext4: bad primary superblock, backup used read-only"
     "OCARINA-CORRUPTED-VOLUMES-OK|corrupted FAT and ext4 volumes: EIO and read-only, no hang"
@@ -299,6 +328,7 @@ check_filesystem_images() {  # check_filesystem_images <directory>
     name="host e2fsck: whole-disk ext4 (sda)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sda.img"
     name="host e2fsck: lazy mkfs.ext4 volume after fill and delete (sdb)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sdb.img"
     name="host e2fsck: ext4 written on a 4Kn disk (nvme1n1)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-4kn.img"
+    name="host e2fsck: ext4 with a 100000-entry htree and a 1 GiB file (vdd)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-vdd.img"
     extract filesystem-nvme.img 2048 32768
     name="host e2fsck: ext4 after journal replay (nvme0n1p1)" passes /usr/sbin/e2fsck -fn "$partition"
     extract filesystem-nvme.img 34816 32768
@@ -309,6 +339,11 @@ check_filesystem_images() {  # check_filesystem_images <directory>
         report PASS "fsynced FAT file survives a QEMU kill"
     else
         report FAIL "fsynced FAT file survives a QEMU kill"
+    fi
+    if [ "$(LC_ALL=C.UTF-8 MTOOLS_SKIP_CHECK=1 "$(tool mtools)" -c mtype -i "$partition" "::Café.txt" 2>/dev/null)" = "café" ]; then
+        report PASS "host mtools reads the guest's UTF-16 long name Café.txt"
+    else
+        report FAIL "host mtools reads the guest's UTF-16 long name Café.txt"
     fi
     rm -f "$partition"
     unset LD_LIBRARY_PATH
@@ -327,8 +362,12 @@ filesystem_disks_process=$!
 run_bounded "$work_directory/mesa_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_mesa_disk.sh "$work_directory" >"$work_directory/mesa_disk.log" 2>&1 &
 mesa_disk_process=$!
 venus_available=0
-SDL_VIDEODRIVER=offscreen run_bounded "$work_directory/venus_probe" 5 qemu-system-x86_64 -machine q35 -nodefaults -S -display sdl,gl=on \
-    -device "$VENUS_DEVICE" >"$work_directory/venus_probe.log" 2>&1 &
+(   # host OpenGL hangs when two QEMUs open it at once, so the probe shares the GPU boots' exclusive lock
+    exec {probe_lock}>"$EXCLUSIVE_LOCK"
+    flock "$probe_lock"
+    SDL_VIDEODRIVER=offscreen run_bounded "$work_directory/venus_probe" 5 qemu-system-x86_64 -machine q35 -nodefaults -S -display sdl,gl=on \
+        -device "$VENUS_DEVICE" >"$work_directory/venus_probe.log" 2>&1
+) &
 venus_probe_process=$!
 
 echo "== 1. Build"
@@ -353,14 +392,14 @@ make -j"$(nproc)" ubsan-iso >"$work_directory/ubsan_build.log" 2>&1 &   # UBSAN 
 ubsan_build_process=$!
 
 linux_compatibility_available=0
-if [ -f third_party/linux/source/.fetched ]; then
+if [ -f third_party/linux/source/.fetched ] && make linux-compatibility-fetch >/dev/null; then   # widens the checkout when a merge added Linux files
     if make -j"$(nproc)" linux-compatibility-iso >"$work_directory/linux_build.log" 2>&1; then
         report PASS "Linux 6.18 virtio drivers and Wi-Fi stack build against the shim"
         linux_compatibility_available=1
         if make -j"$(nproc)" linux-compatibility-wifi-drivers >"$work_directory/wifi_drivers.log" 2>&1; then
-            report PASS "iwlwifi, rtw88, rtw89 and mt76 build against the shim (not linked yet)"
+            report PASS "iwlwifi and mt76 build against the shim (not linked: they need a real struct page)"
         else
-            report FAIL "iwlwifi, rtw88, rtw89 and mt76 build against the shim (not linked yet)"
+            report FAIL "iwlwifi and mt76 build against the shim (not linked: they need a real struct page)"
             grep -E 'error' "$work_directory/wifi_drivers.log" | head -20
         fi
     else
@@ -411,7 +450,7 @@ fi
 if [ "$disks_ready" -eq 1 ]; then
     boot_until "$work_directory/abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
         -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M \
-        -netdev user,id=network0,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
+        -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
 fi
@@ -434,7 +473,7 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
     for image in sda nvme vda vdb; do cp --sparse=always "$work_directory/filesystem-$image.img" "$work_directory/ubsan-filesystem-$image.img"; done
 fi
 if [ "$filesystem_disks_ready" -eq 1 ]; then
-    boot_until "$work_directory/filesystem.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
+    boot_until "$work_directory/filesystem.log" "$FILESYSTEM_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina.iso -m 512M -nic none \
         -drive file="$work_directory/filesystem-sda.img",if=none,id=filesystem0,format=raw -device ide-hd,drive=filesystem0,bus=ide.0 \
         -drive file="$work_directory/filesystem-sdb.img",if=none,id=filesystem4,format=raw -device ide-hd,drive=filesystem4,bus=ide.1 \
@@ -444,7 +483,9 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -drive file="$work_directory/filesystem-64k.img",if=none,id=filesystem6,format=raw \
         -device nvme,serial=ocarina64k,drive=filesystem6,logical_block_size=65536,physical_block_size=65536 \
         -drive file="$work_directory/filesystem-vda.img",if=none,id=filesystem2,format=raw -device virtio-blk-pci,drive=filesystem2 \
-        -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 &
+        -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 \
+        -drive file="$work_directory/filesystem-vdc.img",if=none,id=filesystem7,format=raw -device virtio-blk-pci,drive=filesystem7 \
+        -drive file="$work_directory/filesystem-vdd.img",if=none,id=filesystem8,format=raw -device virtio-blk-pci,drive=filesystem8 &
 fi
 
 # Step 2 bounces the e1000 link over QMP once DHCP has a lease: the client must re-request it (INIT-REBOOT).
@@ -509,7 +550,8 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
     boot_until "$work_directory/linux.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux.expected" -- \
         -machine q35 -m 512M -cdrom third_party/linux/build/ocarina-linux-compatibility.iso -device virtio-rng-pci &
     boot_until "$work_directory/wifi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wifi.expected" -- \
-        -machine q35 -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso &
+        -machine q35 -cpu "$PROTECTED_CPU" -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
+        -drive file="$work_directory/wifi.img",if=none,id=wifi0,format=raw -device ide-hd,drive=wifi0,bus=ide.0 &
 fi
 wait "$venus_probe_process"
 probe_status=$?
@@ -533,7 +575,7 @@ if wait "$ubsan_build_process"; then
     if [ "$disks_ready" -eq 1 ]; then
         boot_until "$work_directory/ubsan_abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
             -machine pc -cdrom ubsan/ocarina-ubsan.iso -m 512M \
-            -netdev user,id=network0,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
+            -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
             -drive file="$work_directory/ubsan-ext4.img",if=ide,index=0,format=raw \
             -drive file="$work_directory/ubsan-fat32.img",if=ide,index=1,format=raw &
     fi
@@ -577,7 +619,7 @@ fi
 echo "== 6. Linux ABI + filesystems (ext4 + FAT32 IDE disks, busybox, glibc ABI test)"
 if [ "$disks_ready" -eq 1 ]; then
     report_checks "$work_directory/abi.log" "${abi_checks[@]}"
-    grep -a 'OCARINA-ABI-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
+    grep -a -E 'OCARINA-(ABI|NET)-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
     expect_no_crash "$work_directory/abi.log" "no CPU exception (Linux ABI)"
 else
     report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
@@ -634,6 +676,7 @@ echo "== 12. Filesystems (q35: GPT on NVMe, MBR on virtio-blk, ext4 on AHCI; ext
 if [ "$filesystem_disks_ready" -eq 1 ]; then
     report_checks "$work_directory/filesystem.log" "${filesystem_checks[@]}"
     grep -ao 'OCARINA-[A-Z0-9-]*-FAIL.*' "$work_directory/filesystem.log" | sed 's/^/        /'
+    grep -ao '\[filesystem-test\].*' "$work_directory/filesystem.log" | tr -d '\r' | sed 's/^/        /'
     expect_no_crash "$work_directory/filesystem.log" "no CPU exception (filesystems)"
     check_filesystem_images "$work_directory"
 else

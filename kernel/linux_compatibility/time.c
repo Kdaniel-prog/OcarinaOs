@@ -131,6 +131,11 @@ unsigned long linux_compatibility_hrtimers_next_tick(void)
     return jiffies + (remaining > 0 ? DIV_ROUND_UP_ULL((u64)remaining, TICK_NSEC) : 0);
 }
 
+unsigned int jiffies_to_usecs(const unsigned long ticks)
+{
+    return ticks * (USEC_PER_SEC / HZ);
+}
+
 unsigned int jiffies_to_msecs(const unsigned long ticks)
 {
     return ticks * (MSEC_PER_SEC / HZ);

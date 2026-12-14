@@ -4,17 +4,26 @@
 #include "bus/virtio.h"
 #include "../../kernel/mm/heap.h"
 #include "core/net.h"
+#include "linux/linux_uapi.h"
 #include <stddef.h>
 
 #define VIRTIO_NET_TRANSITIONAL_DEVICE_ID  0x1000
 #define VIRTIO_NET_MODERN_DEVICE_ID        0x1041
 #define VIRTIO_NET_FEATURE_MAC             (1u << 5)
 #define VIRTIO_NET_FEATURE_STATUS          (1u << 16)
+#define VIRTIO_NET_FEATURE_CONTROL_QUEUE   (1u << 17)
+#define VIRTIO_NET_FEATURE_CONTROL_MAC     (1u << 23)   /* VIRTIO_NET_F_CTRL_MAC_ADDR */
 #define VIRTIO_NET_CONFIG_STATUS           6
 #define VIRTIO_NET_STATUS_LINK_UP          1
 #define VIRTIO_NET_QUEUE_SIZE              32
 #define VIRTIO_NET_RECEIVE_QUEUE           0
 #define VIRTIO_NET_TRANSMIT_QUEUE          1
+#define VIRTIO_NET_CONTROL_QUEUE           2    /* without VIRTIO_NET_F_MQ */
+#define VIRTIO_NET_CONTROL_QUEUE_SIZE      2    /* one command: the readable header with the MAC, the writable ack */
+#define VIRTIO_NET_CONTROL_MAC             1    /* VIRTIO_NET_CTRL_MAC */
+#define VIRTIO_NET_CONTROL_MAC_ADDRESS_SET 1    /* VIRTIO_NET_CTRL_MAC_ADDR_SET */
+#define VIRTIO_NET_CONTROL_COMMAND_LENGTH  8    /* struct virtio_net_ctrl_hdr (class, command) and the 6-byte MAC */
+#define VIRTIO_NET_CONTROL_ACK_OFFSET      16
 #define VIRTIO_NET_HEADER_LENGTH           12   /* struct virtio_net_hdr with num_buffers, always present with VERSION_1 */
 
 typedef struct {
@@ -23,6 +32,10 @@ typedef struct {
     dma_buffer_t    receive_memory;
     dma_buffer_t    transmit_memory;
     int             has_link_status;
+    int             has_control_queue;
+    int             control_busy;       /* a command is with the device; its used element has not come back yet */
+    virtqueue_t     control_queue;
+    dma_buffer_t    control_memory;
     virtqueue_t     receive_queue;
     virtqueue_t     transmit_queue;
     uint8_t        *receive_buffers;
@@ -90,8 +103,33 @@ static void virtio_net_read_link(network_interface_t *interface, network_link_t 
     link->speed_megabits_per_second = 0;
 }
 
+/* Virtio 5.1.6.5.2 VIRTIO_NET_CTRL_MAC_ADDR_SET, not waited for (no busy-wait): see docs/drivers/network.md. */
+static int virtio_net_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    virtio_net_device_t *device = interface->driver_context;
+    if (!device->has_control_queue) return -EOPNOTSUPP;   // Linux virtnet_set_mac_address on a VERSION_1 device without the feature
+    uint32_t descriptor_index, length;
+    while (virtio_transport_queue_next_used(&device->control_queue, &descriptor_index, &length)) device->control_busy = 0;
+    if (device->control_busy) return -EBUSY;
+    uint8_t *command = device->control_memory.virtual_address;
+    command[0] = VIRTIO_NET_CONTROL_MAC;
+    command[1] = VIRTIO_NET_CONTROL_MAC_ADDRESS_SET;
+    for (int byte_index = 0; byte_index < MAC_ADDRESS_LENGTH; byte_index++) command[2 + byte_index] = mac_address[byte_index];
+    volatile virtqueue_descriptor_t *descriptors = device->control_queue.descriptors;
+    descriptors[0].address = device->control_memory.physical_address;
+    descriptors[0].length = VIRTIO_NET_CONTROL_COMMAND_LENGTH;
+    descriptors[0].flags = VIRTQUEUE_DESCRIPTOR_NEXT;
+    descriptors[0].next = 1;
+    descriptors[1].address = device->control_memory.physical_address + VIRTIO_NET_CONTROL_ACK_OFFSET;
+    descriptors[1].length = 1;
+    descriptors[1].flags = VIRTQUEUE_DESCRIPTOR_WRITE;
+    device->control_busy = 1;
+    virtio_transport_queue_make_available(&device->control_queue, 0);
+    virtio_transport_queue_notify(&device->control_queue);
+    return 0;
+}
+
 static const network_driver_operations_t virtio_net_operations = {
-    .send = virtio_net_send, .poll = virtio_net_poll, .read_link = virtio_net_read_link,
+    .send = virtio_net_send, .poll = virtio_net_poll, .read_link = virtio_net_read_link, .set_mac_address = virtio_net_set_mac_address,
 };
 
 /* Points every descriptor of a queue at its own 2 KB buffer; receive buffers are device-writable. */
@@ -111,10 +149,22 @@ static void virtio_net_interrupt(void *context) {
     network_request_service();
 }
 
+static int virtio_net_setup_control_queue(virtio_net_device_t *device) {
+    if (!virtio_transport_setup_queue(&device->transport, VIRTIO_NET_CONTROL_QUEUE, VIRTIO_NET_CONTROL_QUEUE_SIZE, &device->control_queue) ||
+        !network_dma_allocate(NETWORK_BUFFER_SIZE, DMA_LIMIT_64_BIT, &device->control_memory))
+        return 0;
+    virtio_transport_queue_suppress_interrupts(&device->control_queue);
+    device->has_control_queue = 1;
+    return 1;
+}
+
 static int virtio_net_setup(virtio_net_device_t *device) {
-    int64_t features = virtio_transport_negotiate(&device->transport, VIRTIO_NET_FEATURE_MAC | VIRTIO_NET_FEATURE_STATUS);
+    int64_t features = virtio_transport_negotiate(&device->transport, VIRTIO_NET_FEATURE_MAC | VIRTIO_NET_FEATURE_STATUS |
+                                                  VIRTIO_NET_FEATURE_CONTROL_QUEUE | VIRTIO_NET_FEATURE_CONTROL_MAC);
     if (features < 0 || !(features & VIRTIO_NET_FEATURE_MAC)) return 0;
     device->has_link_status = (features & VIRTIO_NET_FEATURE_STATUS) != 0;
+    uint32_t control = VIRTIO_NET_FEATURE_CONTROL_QUEUE | VIRTIO_NET_FEATURE_CONTROL_MAC;
+    if ((features & control) == control && !virtio_net_setup_control_queue(device)) return 0;
     if (!virtio_transport_attach_interrupt(device->pci_device, &device->transport, virtio_net_interrupt, device) ||
         !virtio_transport_setup_queue(&device->transport, VIRTIO_NET_RECEIVE_QUEUE, VIRTIO_NET_QUEUE_SIZE, &device->receive_queue) ||
         !virtio_transport_setup_queue(&device->transport, VIRTIO_NET_TRANSMIT_QUEUE, VIRTIO_NET_QUEUE_SIZE, &device->transmit_queue) ||
@@ -134,6 +184,8 @@ static void virtio_net_release(virtio_net_device_t *device) {
     uint64_t transmit_size = (uint64_t)device->transmit_queue.size * NETWORK_BUFFER_SIZE;
     if (device->receive_memory.physical_address) network_dma_free(&device->receive_memory, receive_size);
     if (device->transmit_memory.physical_address) network_dma_free(&device->transmit_memory, transmit_size);
+    if (device->control_memory.physical_address) network_dma_free(&device->control_memory, NETWORK_BUFFER_SIZE);
+    virtio_transport_free_queue(&device->control_queue);
     virtio_transport_free_queue(&device->receive_queue);
     virtio_transport_free_queue(&device->transmit_queue);
     kfree(device);

@@ -40,6 +40,28 @@ uint32_t sched_busy_threads(void);
 /* Returns 0, or -1 when the mask names no online CPU; a running thread moves at its next reschedule. */
 int      sched_set_affinity(thread_t *thread, uint64_t mask);
 void     sched_set_nice(thread_t *thread, int nice);
+/* Linux sched_prio_to_weight for nice (clamped to -20..19). */
+uint32_t sched_nice_weight(int nice);
+
+/* CPU group of a cgroup: weight scaling and cpu.max bandwidth (see docs/scheduler.md, "CPU groups"). */
+typedef struct sched_group {
+    struct sched_group *parent;
+    uint32_t   weight;                  // 1024 = neutral; scales the weights of the group's threads
+    uint32_t   throttled_in_period;
+    uint64_t   quota_nanoseconds;       // cpu.max run time per period, 0 = no limit
+    uint64_t   period_nanoseconds;
+    uint64_t   period_end;              // periods start lazily when the group runs
+    uint64_t   period_usage;
+    uint64_t   usage_nanoseconds;       // all CPU time of the group and its descendants
+    uint64_t   periods, throttled_periods, throttled_nanoseconds;
+    spinlock_t lock;
+} sched_group_t;
+
+void sched_group_initialize(sched_group_t *group, sched_group_t *parent);
+/* quota 0 removes the limit; takes effect from the next period. */
+void sched_group_set_bandwidth(sched_group_t *group, uint64_t quota_nanoseconds, uint64_t period_nanoseconds);
+/* Moves thread into group (or recomputes its weight after the group's weight changed), keeping its lag. */
+void sched_set_group(thread_t *thread, sched_group_t *group);
 
 /* Called by the timer interrupt; returns the next scheduler deadline for this CPU (0 = none, the CPU is idle). */
 uint64_t sched_timer_tick(uint64_t now);

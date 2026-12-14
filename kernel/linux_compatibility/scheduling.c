@@ -27,7 +27,11 @@ struct shim_task {
     void              *kernel_thread;
     void             (*entry)(void *argument);
     void              *argument;
+    bool               temporary;    /* made by linux_compatibility_call_enter for a thread passing through */
+    unsigned int       call_depth;
 };
+
+static struct shim_task *spare_task;   /* the kernel lock serializes every use */
 
 /* A sleeper on a mutex, rwsem or completion; the kernel lock makes check-then-sleep atomic. */
 struct shim_waiter {
@@ -71,6 +75,48 @@ struct task_struct *linux_compatibility_current_refresh(void)
         task = foreign_task_adopt();
     this_cpu_write(current_task, task);
     return task;
+}
+
+/* A temporary task for a thread passing through; the one spare is reused, so a user thread's transmit allocates nothing. */
+static struct task_struct *temporary_task_take(void)
+{
+    struct shim_task *shim = spare_task;
+    if (!shim) {
+        struct task_struct *task = foreign_task_adopt();
+        if (task)
+            shim_task_of(task)->temporary = true;
+        return task;
+    }
+    spare_task = NULL;
+    shim->kernel_thread = linux_compatibility_thread_current();
+    linux_compatibility_thread_set_task(&shim->task);
+    return &shim->task;
+}
+
+struct task_struct *linux_compatibility_call_enter(void)
+{
+    struct task_struct *task = linux_compatibility_thread_task();
+    if (!task)
+        task = temporary_task_take();
+    if (!task)
+        return NULL;
+    shim_task_of(task)->call_depth++;
+    this_cpu_write(current_task, task);
+    return task;
+}
+
+void linux_compatibility_call_leave(struct task_struct *task)
+{
+    struct shim_task *shim = shim_task_of(task);
+    if (--shim->call_depth || !shim->temporary)
+        return;
+    this_cpu_write(current_task, NULL);
+    linux_compatibility_thread_set_task(NULL);
+    shim->task.__state = TASK_RUNNING;
+    if (spare_task)
+        kfree(shim);
+    else
+        spare_task = shim;
 }
 
 void linux_compatibility_set_current_state(unsigned int state)

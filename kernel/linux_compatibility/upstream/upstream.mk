@@ -14,7 +14,7 @@ LINUX_UPSTREAM_SPARSE_PATHS := /COPYING /Makefile /include/ /arch/x86/include/ \
                                /lib/iomap.c /drivers/pci/iomap.c /drivers/pci/pci.h /lib/idr.c /lib/xarray.c /lib/radix-tree.[ch] \
                                /lib/scatterlist.c /lib/refcount.c /lib/find_bit.c /lib/bitmap.c /lib/hweight.c \
                                /lib/nlattr.c /lib/rhashtable.c /lib/rbtree.c /lib/timerqueue.c /lib/ctype.c /lib/ratelimit.c /lib/math/gcd.c \
-                               /lib/crypto/aes.c /lib/crypto/arc4.c /lib/crypto/utils.c /lib/crypto/memneq.c \
+                               /lib/sort.c /lib/bcd.c /lib/crypto/aes.c /lib/crypto/aesgcm.c /lib/crypto/gf128mul.c /lib/crypto/arc4.c /lib/crypto/utils.c /lib/crypto/memneq.c \
                                /lib/crc/crc32-main.c /lib/crc/gen_crc32table.c \
                                /drivers/virtio/ /drivers/char/hw_random/virtio-rng.c \
                                /net/wireless/ /net/mac80211/ /drivers/net/wireless/virtual/mac80211_hwsim.[ch] \
@@ -23,7 +23,7 @@ LINUX_UPSTREAM_SPARSE_PATHS := /COPYING /Makefile /include/ /arch/x86/include/ \
 LINUX_UPSTREAM_SOURCES := lib/iomap.c drivers/pci/iomap.c lib/idr.c lib/xarray.c lib/radix-tree.c \
                           lib/scatterlist.c lib/refcount.c lib/find_bit.c lib/bitmap.c lib/hweight.c \
                           lib/nlattr.c lib/rhashtable.c lib/rbtree.c lib/timerqueue.c lib/ctype.c lib/ratelimit.c lib/math/gcd.c \
-                          lib/crypto/aes.c lib/crypto/arc4.c lib/crypto/utils.c lib/crypto/memneq.c lib/crc/crc32-main.c \
+                          lib/sort.c lib/bcd.c lib/crypto/aes.c lib/crypto/aesgcm.c lib/crypto/gf128mul.c lib/crypto/arc4.c lib/crypto/utils.c lib/crypto/memneq.c lib/crc/crc32-main.c \
                           drivers/virtio/virtio.c drivers/virtio/virtio_anchor.c drivers/virtio/virtio_ring.c \
                           drivers/virtio/virtio_pci_common.c drivers/virtio/virtio_pci_modern.c \
                           drivers/virtio/virtio_pci_modern_dev.c drivers/char/hw_random/virtio-rng.c
@@ -41,7 +41,7 @@ LINUX_UPSTREAM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_UP
 LINUX_UPSTREAM_COMBINED := $(LINUX_UPSTREAM_OUTPUT)/linux.o
 LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/shim/, \
             memory.o string.o format.o printk.o random.o scheduling.o rcu.o timer.o interrupt.o workqueue.o \
-            time.o device.o pci.o io.o dma.o firmware.o hw_random.o notifier.o skbuff.o netdevice.o netlink.o crypto.o \
+            time.o device.o pci.o io.o dma.o firmware.o hw_random.o notifier.o skbuff.o netdevice.o napi.o netlink.o crypto.o \
             module.o)
 
 # Search order of Kbuild's LINUXINCLUDE; the shim's include/ comes first so it can replace single arch headers.
@@ -63,27 +63,32 @@ LINUX_UPSTREAM_CFLAGS  := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wno-pointer-sign 
             -Wno-dangling-pointer -Wno-stringop-truncation -Wno-array-bounds -Wno-alloc-size-larger-than \
             $(addprefix -I,$(LINUX_UPSTREAM_INCLUDE_DIRECTORIES)) $(LINUX_UPSTREAM_FORCED_INCLUDES)
 
-.PHONY: linux-compatibility-fetch linux-compatibility-iso linux-compatibility-wifi-drivers linux-compatibility-wifi-driver-objects
+.PHONY: linux-compatibility-fetch linux-compatibility-iso linux-compatibility-wifi-drivers
 
-# Real Wi-Fi drivers: build check only, not linked yet (ticket 3.6). kbuild_objects.sh reads their Kbuild Makefiles.
-LINUX_WIFI_DRIVER_DIRECTORIES := drivers/net/wireless/intel/iwlwifi drivers/net/wireless/realtek/rtw88 \
-                                 drivers/net/wireless/realtek/rtw89 drivers/net/wireless/mediatek/mt76
-LINUX_WIFI_DRIVER_OBJECTS = $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_WIFI_DRIVER_SOURCES))
-$(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/intel/%.o: LINUX_MODULE_NAME = iwlwifi
+# Real Wi-Fi drivers; kbuild_objects.sh reads their Kbuild Makefiles. rtw88 and rtw89 are linked into the ISO; iwlwifi
+# and mt76 only compile, because they need a real struct page (ticket 3.6).
+LINUX_LINKED_WIFI_DRIVER_DIRECTORIES   := drivers/net/wireless/realtek/rtw88 drivers/net/wireless/realtek/rtw89
+LINUX_COMPILED_WIFI_DRIVER_DIRECTORIES := drivers/net/wireless/intel/iwlwifi drivers/net/wireless/mediatek/mt76
+LINUX_WIFI_DRIVER_LIST := $(LINUX_UPSTREAM_OUTPUT)/wifi_drivers.mk
+ifneq ($(filter linux-compatibility-iso linux-compatibility-wifi-drivers,$(MAKECMDGOALS)),)
+-include $(LINUX_WIFI_DRIVER_LIST)
+endif
+LINUX_LINKED_WIFI_DRIVER_OBJECTS   = $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_LINKED_WIFI_DRIVER_SOURCES))
+LINUX_COMPILED_WIFI_DRIVER_OBJECTS = $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_COMPILED_WIFI_DRIVER_SOURCES))
 $(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/intel/%.o: \
     LINUX_EXTRA_CFLAGS = -I$(LINUX_UPSTREAM_SOURCE)/drivers/net/wireless/intel/iwlwifi
-$(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/realtek/rtw88/%.o: LINUX_MODULE_NAME = rtw88
-$(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/realtek/rtw89/%.o: LINUX_MODULE_NAME = rtw89
-$(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/mediatek/%.o: LINUX_MODULE_NAME = mt76
 $(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/mediatek/%.o: \
     LINUX_EXTRA_CFLAGS = -I$(LINUX_UPSTREAM_SOURCE)/drivers/net/wireless/mediatek/mt76
 
-linux-compatibility-wifi-drivers: $(LINUX_UPSTREAM_PREPARED)
-	$(MAKE) linux-compatibility-wifi-driver-objects LINUX_WIFI_DRIVER_SOURCES="$$(bash \
-		$(LINUX_COMPATIBILITY_DIRECTORY)/upstream/kbuild_objects.sh $(LINUX_UPSTREAM_SOURCE) $(LINUX_UPSTREAM_CONFIG) \
-		$(LINUX_WIFI_DRIVER_DIRECTORIES))"
+$(LINUX_WIFI_DRIVER_LIST): $(addprefix $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/, kbuild_objects.sh linux.config) \
+                           $(LINUX_UPSTREAM_SOURCE)/.fetched
+	@mkdir -p $(dir $@)
+	{ bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/kbuild_objects.sh $(LINUX_UPSTREAM_SOURCE) $(LINUX_UPSTREAM_CONFIG) \
+		LINUX_LINKED_WIFI_DRIVER_SOURCES $(LINUX_LINKED_WIFI_DRIVER_DIRECTORIES); \
+	  bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/kbuild_objects.sh $(LINUX_UPSTREAM_SOURCE) $(LINUX_UPSTREAM_CONFIG) \
+		LINUX_COMPILED_WIFI_DRIVER_SOURCES $(LINUX_COMPILED_WIFI_DRIVER_DIRECTORIES); } >$@
 
-linux-compatibility-wifi-driver-objects: $(LINUX_WIFI_DRIVER_OBJECTS)
+linux-compatibility-wifi-drivers: $(LINUX_COMPILED_WIFI_DRIVER_OBJECTS)
 
 linux-compatibility-fetch:
 	bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/fetch.sh $(LINUX_UPSTREAM_TAG) $(LINUX_UPSTREAM_SOURCE) \
@@ -116,19 +121,32 @@ $(LINUX_UPSTREAM_OUTPUT)/%.o: $(LINUX_UPSTREAM_SOURCE)/%.c $(LINUX_UPSTREAM_PREP
 		-DKBUILD_BASENAME='"$(subst -,_,$(basename $(notdir $<)))"' -DKBUILD_MODFILE='"$(LINUX_MODULE_NAME)"' -c $< -o $@
 	@echo "[CC] $< (Linux $(LINUX_UPSTREAM_TAG))"
 
--include $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d) $(LINUX_WIRELESS_OBJECTS:.o=.d)
+-include $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d) $(LINUX_WIRELESS_OBJECTS:.o=.d) \
+         $(LINUX_LINKED_WIFI_DRIVER_OBJECTS:.o=.d) $(LINUX_COMPILED_WIFI_DRIVER_OBJECTS:.o=.d)
 
 # Shim and upstream objects become one relocatable object whose symbols cannot collide with the kernel's.
-$(LINUX_UPSTREAM_COMBINED): $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS) $(LINUX_WIRELESS_OBJECTS) $(OBJS) \
+$(LINUX_UPSTREAM_COMBINED): $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS) $(LINUX_WIRELESS_OBJECTS) $(LINUX_LINKED_WIFI_DRIVER_OBJECTS) $(OBJS) \
                             $(addprefix $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/, isolate.sh linux.ld)
 	$(LD) -r -T $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/linux.ld -o $@.whole $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS) \
-		$(LINUX_WIRELESS_OBJECTS)
+		$(LINUX_WIRELESS_OBJECTS) $(LINUX_LINKED_WIFI_DRIVER_OBJECTS)
 	bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/isolate.sh $@.whole $@ $(OBJS)
 	rm $@.whole
 
-linux-compatibility-iso: iso $(LINUX_UPSTREAM_COMBINED)
+# cfg80211's regulatory database from the Ubuntu wireless-regdb package (ISC), fetched like the test packages, never committed.
+LINUX_REGULATORY_DATABASE := $(LINUX_UPSTREAM_OUTPUT)/regulatory.db
+$(LINUX_REGULATORY_DATABASE):
+	@mkdir -p $(LINUX_UPSTREAM_OUTPUT)/wireless-regdb
+	cd $(LINUX_UPSTREAM_OUTPUT)/wireless-regdb && apt-get download wireless-regdb >/dev/null
+	dpkg-deb --fsys-tarfile $(LINUX_UPSTREAM_OUTPUT)/wireless-regdb/wireless-regdb_*.deb | tar -xO ./lib/firmware/regulatory.db >$@
+	rm -rf $(LINUX_UPSTREAM_OUTPUT)/wireless-regdb
+
+linux-compatibility-iso: iso $(LINUX_UPSTREAM_COMBINED) $(LINUX_REGULATORY_DATABASE)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT)/iso
 	cp -r iso $(LINUX_UPSTREAM_OUTPUT)/iso
+	mkdir -p $(LINUX_UPSTREAM_OUTPUT)/iso/lib/firmware
+	cp $(LINUX_REGULATORY_DATABASE) $(LINUX_UPSTREAM_OUTPUT)/iso/lib/firmware/
+	printf '    module_path: boot():/lib/firmware/regulatory.db\n    module_cmdline: firmware:regulatory.db\n' \
+		>>$(LINUX_UPSTREAM_OUTPUT)/iso/boot/limine/limine.conf
 	$(LD) $(LDFLAGS) --defsym=jiffies=tick_count --defsym=jiffies_64=tick_count \
 		-o $(LINUX_UPSTREAM_OUTPUT)/iso/kernel/ocarina.elf $(OBJS) $(LINUX_UPSTREAM_COMBINED) $(LINUX_COMPATIBILITY_LIBRARY)
 	$(call iso_create,$(LINUX_UPSTREAM_OUTPUT)/iso,$(LINUX_UPSTREAM_ISO))

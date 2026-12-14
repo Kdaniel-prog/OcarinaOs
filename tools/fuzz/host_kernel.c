@@ -1,7 +1,9 @@
 /* tools/fuzz/host_kernel.c — the other kernel services the block layer and the filesystems call, on the host (docs/testing.md, "Fuzzing"). */
+#include "core/kernel_services.h"
 #include "linux/task.h"
 #include "sched/sched.h"
 #include "vfs/page_cache.h"
+#include "vfs/procfs.h"
 #include "platform/serial.h"
 
 void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context) {
@@ -26,4 +28,51 @@ uint64_t string_length(const char *text) {
     uint64_t length = 0;
     while (text[length]) length++;
     return length;
+}
+
+volatile uint64_t tick_count;
+
+/* One thread on the host: a sleeping lock is always free, so its waits and hand-offs only check the condition. */
+void wait_queue_wait_exclusive(wait_queue_t *queue, int (*condition)(void *context), void *context) {
+    (void)queue;
+    condition(context);
+}
+
+int wait_queue_wait_timeout(wait_queue_t *queue, int (*condition)(void *context), void *context, uint64_t deadline_tick) {
+    (void)queue;
+    (void)deadline_tick;
+    return condition(context);
+}
+
+void wait_queue_hand_off(wait_queue_t *queue, void (*no_waiter)(void *context), void *context) {
+    (void)queue;
+    no_waiter(context);
+}
+
+uint64_t page_cache_shared_page(vnode_t *vnode, uint64_t page_index) { (void)vnode; (void)page_index; return 0; }
+
+void vnode_retain(vnode_t *vnode) { vnode->reference_count++; }
+
+void vnode_release(vnode_t *vnode) {
+    if (!vnode || --vnode->reference_count || !vnode->ops || !vnode->ops->release) return;
+    vnode->flags |= VNODE_FLAG_RELEASE_PENDING;
+    vnode->ops->release(vnode);
+}
+
+int vnode_release_finish(vnode_t *vnode) {
+    vnode->flags &= (uint16_t)~VNODE_FLAG_RELEASE_PENDING;
+    return vnode->reference_count == 0;
+}
+
+/* No threads on the host: ext4 commits only when the fuzzed mount itself commits. */
+void kernel_thread_start(void (*entry)(void)) { (void)entry; }
+
+void sched_sleep_until(uint64_t deadline_tick) { (void)deadline_tick; }
+
+vnode_t *procfs_create_file(const char *directory, const char *name, vnode_ops_t *ops, void *private_data) {
+    (void)directory;
+    (void)name;
+    (void)ops;
+    (void)private_data;
+    return NULL;
 }

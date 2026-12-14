@@ -21,6 +21,8 @@
 #define NO_CPU                         SMP_MAXIMUM_CPUS
 #define INITIAL_RFLAGS                 0x2           /* reserved bit 1; interrupts stay off until sched_thread_start */
 #define SELF_TEST_SWITCHES             3
+#define GROUP_WEIGHT_MAXIMUM           (88761ULL * 100)   /* nice -20 in a group of cpu.weight 10000 */
+#define DEFAULT_PERIOD_NANOSECONDS     100000000ULL       /* cpu.max default period, 100 ms */
 
 /* Linux sched_prio_to_weight: each nice step changes the CPU share by about 10 %. */
 static const uint32_t nice_to_weight[NICE_LEVELS] = {
@@ -165,6 +167,45 @@ static void leave_queue_accounting(run_queue_t *queue, thread_t *thread) {
     account_remove(queue, thread);
 }
 
+/* The nice weight scaled by the weight of every enclosing group (a flat approximation of Linux group entities). */
+static uint32_t thread_weight(const thread_t *thread) {
+    uint64_t weight = nice_to_weight[thread->nice - SCHED_NICE_MINIMUM];
+    for (const sched_group_t *group = thread->group; group; group = group->parent)
+        if (group->weight != NICE_0_WEIGHT) weight = weight * group->weight / NICE_0_WEIGHT;
+    if (weight < 1) return 1;
+    return weight > GROUP_WEIGHT_MAXIMUM ? (uint32_t)GROUP_WEIGHT_MAXIMUM : (uint32_t)weight;
+}
+
+/* cpu.max: a group past its quota throttles the thread until the period ends (scheduler_return_to_user). */
+static void group_charge_bandwidth(sched_group_t *group, thread_t *thread, uint64_t delta, uint64_t now) {
+    spinlock_acquire(&group->lock);
+    if (group->quota_nanoseconds) {
+        if (now >= group->period_end) {
+            group->period_end = now + group->period_nanoseconds;
+            group->period_usage = 0;
+            group->throttled_in_period = 0;
+            group->periods++;
+        }
+        group->period_usage += delta;
+        if (group->period_usage >= group->quota_nanoseconds) {
+            if (!group->throttled_in_period) {
+                group->throttled_in_period = 1;
+                group->throttled_periods++;
+                group->throttled_nanoseconds += group->period_end - now;
+            }
+            if (group->period_end > thread->throttle_deadline) thread->throttle_deadline = group->period_end;
+        }
+    }
+    spinlock_release(&group->lock);
+}
+
+static void group_charge(thread_t *thread, uint64_t delta, uint64_t now) {
+    for (sched_group_t *group = thread->group; group; group = group->parent) {
+        __atomic_fetch_add(&group->usage_nanoseconds, delta, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&group->quota_nanoseconds, __ATOMIC_RELAXED)) group_charge_bandwidth(group, thread, delta, now);
+    }
+}
+
 /* Charges the running thread; returns 1 when its slice ran out (it then gets the next virtual deadline). */
 static int account_current(run_queue_t *queue, uint64_t now) {
     thread_t *current = queue->current;
@@ -172,6 +213,7 @@ static int account_current(run_queue_t *queue, uint64_t now) {
     uint64_t delta = now - current->execution_start;
     current->execution_start = now;
     current->runtime_nanoseconds += delta;
+    if (current->group) group_charge(current, delta, now);
     int64_t virtual_delta = virtual_from_real(delta, current->weight);
     current->vruntime += virtual_delta;
     queue->weighted_vruntime += (int64_t)current->weight * virtual_delta;
@@ -454,7 +496,8 @@ void sched_initialize_thread(thread_t *thread) {
     thread_t *parent = sched_current();
     int inherit = parent && !is_idle_thread(parent);
     thread->nice = inherit ? parent->nice : 0;
-    thread->weight = nice_to_weight[thread->nice - SCHED_NICE_MINIMUM];
+    thread->group = NULL;   /* a personality puts its threads into their group (cgroup_thread_attach) */
+    thread->weight = thread_weight(thread);
     thread->affinity_mask = inherit ? parent->affinity_mask : ALL_CPUS;
     thread->cpu = parent ? parent->cpu : 0;
     timer_event_initialize(&thread->sleep_timer, sleep_timer_expired);
@@ -560,17 +603,23 @@ int sched_set_affinity(thread_t *thread, uint64_t mask) {
     return 0;
 }
 
+static int nice_clamp(int nice) {
+    if (nice < SCHED_NICE_MINIMUM) return SCHED_NICE_MINIMUM;
+    return nice > SCHED_NICE_MAXIMUM ? SCHED_NICE_MAXIMUM : nice;
+}
+
+uint32_t sched_nice_weight(int nice) { return nice_to_weight[nice_clamp(nice) - SCHED_NICE_MINIMUM]; }
+
 /* Re-weighting keeps the virtual lag, as Linux reweight_entity does. */
-void sched_set_nice(thread_t *thread, int nice) {
-    if (nice < SCHED_NICE_MINIMUM) nice = SCHED_NICE_MINIMUM;
-    if (nice > SCHED_NICE_MAXIMUM) nice = SCHED_NICE_MAXIMUM;
+static void reweight(thread_t *thread, int nice, sched_group_t *group) {
     uint64_t flags = interrupts_save_and_disable();
     run_queue_t *queue = lock_thread_run_queue(thread);
     int accounted = thread->queued || (queue->current == thread && thread->state == THREAD_RUNNING);
     if (thread->queued) ready_remove(queue, thread);
     if (accounted) leave_queue_accounting(queue, thread);
     thread->nice = nice;
-    thread->weight = nice_to_weight[nice - SCHED_NICE_MINIMUM];
+    thread->group = group;
+    thread->weight = thread_weight(thread);
     if (accounted) {
         thread->vruntime = average_vruntime(queue) - thread->lag;
         thread->virtual_deadline = thread->vruntime + virtual_slice(thread);
@@ -578,6 +627,25 @@ void sched_set_nice(thread_t *thread, int nice) {
     }
     if (thread->state == THREAD_READY && accounted) ready_insert(queue, thread);
     spinlock_release(&queue->lock);
+    interrupts_restore(flags);
+}
+
+void sched_set_nice(thread_t *thread, int nice) { reweight(thread, nice_clamp(nice), thread->group); }
+
+void sched_set_group(thread_t *thread, sched_group_t *group) { reweight(thread, thread->nice, group); }
+
+void sched_group_initialize(sched_group_t *group, sched_group_t *parent) {
+    *group = (sched_group_t){ .parent = parent, .weight = NICE_0_WEIGHT, .period_nanoseconds = DEFAULT_PERIOD_NANOSECONDS,
+                              .lock = SPINLOCK_INITIALIZER };
+}
+
+void sched_group_set_bandwidth(sched_group_t *group, uint64_t quota_nanoseconds, uint64_t period_nanoseconds) {
+    uint64_t flags = interrupts_save_and_disable();
+    spinlock_acquire(&group->lock);
+    group->period_nanoseconds = period_nanoseconds;
+    group->period_end = 0;
+    __atomic_store_n(&group->quota_nanoseconds, quota_nanoseconds, __ATOMIC_RELAXED);
+    spinlock_release(&group->lock);
     interrupts_restore(flags);
 }
 
@@ -591,6 +659,7 @@ uint64_t sched_timer_tick(uint64_t now) {
     int busy = queue->current != queue->idle_thread;
     if (busy && (account_current(queue, now) || now >= queue->slice_end) && waiting)
         cpu->reschedule_requested = 1;
+    if (busy && queue->current->throttle_deadline) cpu->reschedule_requested = 1;
     uint64_t deadline = scheduler_deadline(queue, now);
     spinlock_release(&queue->lock);
     // An idle CPU runs its own woken threads; only a busy one asks an idle CPU to steal.
@@ -613,12 +682,25 @@ void sched_user_interrupt_return(trap_frame_t *frame) {
     __asm__ volatile("cli");
 }
 
-/* trap_return, for every return to ring 3: drop the kernel lock, then take a requested reschedule. */
+/* Sleeps out a cpu.max throttle; early wake-ups (signals, stale permits) sleep again until the period ends. */
+static void throttle_current(thread_t *thread) {
+    uint64_t deadline = thread->throttle_deadline;
+    thread->throttle_deadline = 0;
+    while (system_timer_nanoseconds() < deadline) sched_block_current(deadline);
+}
+
+/* trap_return, for every return to ring 3: drop the kernel lock, then take a requested reschedule or throttle. */
 void scheduler_return_to_user(void) {
     kernel_lock_release_all();
     __asm__ volatile("cli");
-    while (per_cpu_current()->reschedule_requested) {
-        schedule();
+    for (;;) {
+        while (per_cpu_current()->reschedule_requested) {
+            schedule();
+            __asm__ volatile("cli");
+        }
+        thread_t *current = sched_current();
+        if (!current->throttle_deadline) return;
+        throttle_current(current);
         __asm__ volatile("cli");
     }
 }
