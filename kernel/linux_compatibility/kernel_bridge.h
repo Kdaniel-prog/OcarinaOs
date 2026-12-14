@@ -62,8 +62,14 @@ void          linux_compatibility_pci_interrupt_unmask(int index);
 long          linux_compatibility_file_size(const char *path);
 int           linux_compatibility_file_read(const char *path, void *buffer, unsigned long size);
 
-/* Ethernet-framed Linux netdevs (Wi-Fi stations) become OcarinaOs network interfaces in kernel/net. */
-void         *linux_compatibility_network_register(const unsigned char *mac_address, void *netdev);
+/* Ethernet-framed Linux netdevs (Wi-Fi stations) become OcarinaOs network interfaces in kernel/net, named as the netdev. */
+void         *linux_compatibility_network_register(const unsigned char *mac_address, void *netdev, const char *name);
+/* The interface's ifindex; kernel and shim interfaces share one index space. */
+int           linux_compatibility_network_index(const void *interface);
+/* An ifindex for a netdev that is no kernel/net interface (a radiotap monitor); -1 when exhausted. */
+int           linux_compatibility_network_index_allocate(void);
+/* The netdev opened (1) or closed (0). */
+void          linux_compatibility_network_set_administrative(void *interface, int up);
 void          linux_compatibility_network_unregister(void *interface);
 /* A netdev's carrier or up state changed: the network thread re-reads the link. */
 void          linux_compatibility_network_link_changed(void);
@@ -71,3 +77,52 @@ void          linux_compatibility_network_receive(void *interface, const void *f
 /* Implemented by the shim (netdevice.c), called by the bridge. */
 int           linux_compatibility_network_transmit(void *netdev, const void *frame, unsigned int length);
 int           linux_compatibility_network_link_up(void *netdev);
+/* dev_open (up = 1) or dev_close on the netdev with this ifindex; 0 or a negative errno. May sleep. */
+int           linux_compatibility_network_open(int interface_index, int up);
+
+/* Generic netlink families of the shim, listed by nlctrl and reached from NETLINK_GENERIC sockets. */
+typedef struct {
+    unsigned int command;
+    unsigned int flags;   /* GENL_* operation flags plus GENL_CMD_CAP_DO, _DUMP and _HASPOL */
+} linux_compatibility_generic_operation_t;
+
+typedef struct {
+    const char                                    *name;
+    unsigned int                                   version;
+    unsigned int                                   header_size;
+    unsigned int                                   maximum_attribute;
+    const linux_compatibility_generic_operation_t *operations;
+    unsigned int                                   operation_count;
+    const char *const                             *group_names;
+    unsigned int                                   group_count;
+    void                                          *family;        /* the shim's cookie, handed back with every request */
+    unsigned int                                   id;            /* set by linux_compatibility_generic_register */
+    unsigned int                                   first_group;   /* set by linux_compatibility_generic_register */
+    void                                          *registration;  /* the kernel registry's entry */
+} linux_compatibility_generic_family_t;
+
+/* One request from a NETLINK_GENERIC socket: a complete netlink message with its genlmsghdr. */
+typedef struct {
+    const void   *message;
+    unsigned int  length;
+    unsigned int  port_id;
+    int           privileged;   /* CAP_NET_ADMIN */
+} linux_compatibility_netlink_request_t;
+
+/* The description must stay valid until unregistered; 0 or a negative errno. */
+int           linux_compatibility_generic_register(linux_compatibility_generic_family_t *family);
+void          linux_compatibility_generic_unregister(linux_compatibility_generic_family_t *family);
+/* 0, -ECONNREFUSED (no such socket) or -EAGAIN (its receive buffer is full). */
+int           linux_compatibility_netlink_unicast(unsigned int port_id, const void *data, unsigned int length);
+/* Returns how many sockets got the message. */
+int           linux_compatibility_netlink_broadcast(unsigned int group, unsigned int excluded_port, const void *data,
+                                                    unsigned int length);
+/* Runs the dump as the reader drains its socket (linux_compatibility_generic_dump_next, then _finish); 0, -EBUSY or -ECONNREFUSED. */
+int           linux_compatibility_netlink_dump_start(unsigned int port_id, void *dump);
+/* Implemented by the shim (netlink.c), called by the bridge. */
+int           linux_compatibility_generic_receive(void *family, const linux_compatibility_netlink_request_t *request);
+/* Produces the next part; returns > 0 while more follows. */
+int           linux_compatibility_generic_dump_next(void *dump);
+void          linux_compatibility_generic_dump_finish(void *dump);
+/* NETLINK_URELEASE: a bound NETLINK_GENERIC socket closed. */
+void          linux_compatibility_netlink_released(unsigned int port_id);

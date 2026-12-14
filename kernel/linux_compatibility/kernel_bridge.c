@@ -11,6 +11,8 @@
 #include "../sched/process.h"
 #include "../vfs/vfs.h"
 #include "../net/core/network_interface.h"
+#include "../linux/generic_netlink.h"
+#include "../linux/linux_uapi.h"
 
 #define PAGE_BYTES            4096ULL
 #define PCI_OFFSET_COMMAND_REGISTER   0x04
@@ -226,9 +228,14 @@ int linux_compatibility_file_read(const char *path, void *buffer, unsigned long 
     return bytes_read == (int64_t)size;
 }
 
-/* Weak: the default kernel links the bridge without the shim, and then never registers a Linux netdev. */
+/* Weak: the default kernel links the bridge without the shim, and then never registers a Linux netdev or family. */
 #pragma weak linux_compatibility_network_transmit
 #pragma weak linux_compatibility_network_link_up
+#pragma weak linux_compatibility_network_open
+#pragma weak linux_compatibility_generic_receive
+#pragma weak linux_compatibility_generic_dump_next
+#pragma weak linux_compatibility_generic_dump_finish
+#pragma weak linux_compatibility_netlink_released
 
 static int linux_network_send(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
     return interface->driver_context ? linux_compatibility_network_transmit(interface->driver_context, frame, length) : -1;
@@ -247,28 +254,107 @@ static void linux_network_read_link(network_interface_t *interface, network_link
     link->speed_megabits_per_second = 0;
 }
 
+/* dev_open or dev_close by ifindex: the netdev reports the new state through linux_compatibility_network_set_administrative. */
+static int linux_network_set_up(network_interface_t *interface, int up) {
+    return interface->driver_context ? linux_compatibility_network_open(interface->index, up) : -ENODEV;
+}
+
 static const network_driver_operations_t linux_network_operations = {
     .send      = linux_network_send,
     .poll      = linux_network_poll,
     .read_link = linux_network_read_link,
+    .set_up    = linux_network_set_up,
 };
 
-void *linux_compatibility_network_register(const unsigned char *mac_address, void *netdev) {
-    network_interface_t *interface = network_interface_register("linux", mac_address, &linux_network_operations, netdev);
-    if (interface) interface->interrupt_driven = 1;   // frames and link changes are pushed, never polled
+void *linux_compatibility_network_register(const unsigned char *mac_address, void *netdev, const char *name) {
+    network_interface_description_t description = {
+        .driver_name = "linux", .name = name, .mac_address = mac_address,
+        .operations = &linux_network_operations, .driver_context = netdev,
+    };
+    network_interface_t *interface = network_interface_add(&description);
+    if (!interface) return (void *)0;
+    interface->interrupt_driven = 1;   // frames and link changes are pushed, never polled
+    network_interface_set_administrative_up(interface, 0);   // down until dev_open, as a fresh Linux netdev
     return interface;
+}
+
+int linux_compatibility_network_index(const void *interface) { return ((const network_interface_t *)interface)->index; }
+
+int linux_compatibility_network_index_allocate(void) { return network_interface_allocate_index(); }
+
+void linux_compatibility_network_set_administrative(void *interface, int up) {
+    network_interface_set_administrative_up(interface, up);
 }
 
 void linux_compatibility_network_link_changed(void) { network_request_service(); }
 
-/* kernel/net has no interface removal; the interface stays registered but loses its netdev and its link. */
 void linux_compatibility_network_unregister(void *interface) {
     network_interface_t *network_interface = interface;
-    network_interface->driver_context = (void *)0;
-    linux_compatibility_network_link_changed();
+    network_interface->driver_context = (void *)0;   // the removal below must not call back into the dying netdev
+    network_interface_unregister(network_interface);
 }
 
 void linux_compatibility_network_receive(void *interface, const void *frame, unsigned int length) {
     // A Linux driver may hand over a frame while the stack is still transmitting (mac80211_hwsim does): defer it.
     network_interface_receive_deferred(interface, frame, length);
+}
+
+/* Generic netlink: shim families on the kernel's NETLINK_GENERIC registry. */
+
+_Static_assert(sizeof(linux_compatibility_generic_operation_t) == sizeof(generic_netlink_operation_t),
+               "the shim's operation list is handed to the registry as it is");
+
+static int linux_generic_receive(generic_netlink_family_t *family, const struct nlmsghdr *request,
+                                 const netlink_sender_t *sender) {
+    const linux_compatibility_generic_family_t *description = family->context;
+    linux_compatibility_netlink_request_t shim_request = {
+        .message = request, .length = request->nlmsg_len, .port_id = sender->port_id, .privileged = sender->privileged,
+    };
+    return linux_compatibility_generic_receive(description->family, &shim_request);
+}
+
+static void linux_generic_socket_released(uint32_t port_id) { linux_compatibility_netlink_released(port_id); }
+
+int linux_compatibility_generic_register(linux_compatibility_generic_family_t *description) {
+    generic_netlink_family_t *family = heap_allocate(sizeof(*family), MEMORY_TAG_LINUX_COMPATIBILITY);
+    if (!family) return -ENOMEM;
+    *family = (generic_netlink_family_t){
+        .name = description->name, .version = description->version, .header_size = description->header_size,
+        .maximum_attribute = description->maximum_attribute,
+        .operations = (const generic_netlink_operation_t *)description->operations,
+        .operation_count = description->operation_count, .group_names = description->group_names,
+        .group_count = description->group_count, .receive = linux_generic_receive, .context = description,
+    };
+    int error = generic_netlink_register(family);
+    if (error) { kfree(family); return error; }
+    generic_netlink_set_release_observer(linux_generic_socket_released);
+    description->id = family->id;
+    description->first_group = family->first_group;
+    description->registration = family;
+    return 0;
+}
+
+void linux_compatibility_generic_unregister(linux_compatibility_generic_family_t *description) {
+    generic_netlink_unregister(description->registration);
+    kfree(description->registration);
+    description->registration = (void *)0;
+}
+
+int linux_compatibility_netlink_unicast(unsigned int port_id, const void *data, unsigned int length) {
+    return netlink_socket_unicast(NETLINK_GENERIC, port_id, data, length);
+}
+
+int linux_compatibility_netlink_broadcast(unsigned int group, unsigned int excluded_port, const void *data,
+                                          unsigned int length) {
+    netlink_multicast_t multicast = { group, excluded_port };
+    return netlink_socket_broadcast(NETLINK_GENERIC, &multicast, data, length);
+}
+
+static const netlink_dump_operations_t linux_generic_dump_operations = {
+    .next   = linux_compatibility_generic_dump_next,
+    .finish = linux_compatibility_generic_dump_finish,
+};
+
+int linux_compatibility_netlink_dump_start(unsigned int port_id, void *dump) {
+    return netlink_socket_dump_start(NETLINK_GENERIC, port_id, &linux_generic_dump_operations, dump);
 }
