@@ -149,8 +149,9 @@ static void block_verify_write(block_device_t *device, uint8_t *sector) {
 static void block_self_test(block_device_t *device) {
     uint8_t *sector = (uint8_t *)kmalloc(device->sector_size);
     if (!sector) return;
-    block_log_prefix(device);
-    if (block_read(device, 0, 1, sector) != 0) {
+    int read_result = block_read(device, 0, 1, sector);
+    block_log_prefix(device);   // after the read: driver recovery messages come first
+    if (read_result != 0) {
         serial_puts("sector 0 read FAILED\n");
         kfree(sector);
         return;

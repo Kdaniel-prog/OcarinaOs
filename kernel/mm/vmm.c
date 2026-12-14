@@ -5,6 +5,7 @@
 #include "heap.h"
 #include "cpu/spinlock.h"
 #include "cpu/tlb.h"
+#include "platform/limine_requests.h"
 #include "../lib/range_tree.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -398,6 +399,37 @@ void *vmm_map_firmware_memory(uint64_t phys, uint64_t size) {
     uint64_t first = phys & ~(VMM_PAGE_SIZE - 1);
     for (uint64_t page = first; page < phys + size; page += VMM_PAGE_SIZE)
         if (!hhdm_leaf(page + hhdm_off)) vmm_map_page(kernel_pagemap, page + hhdm_off, page, VMM_PRESENT | VMM_NX);
+    return phys_to_virt(phys);
+}
+
+/* Limine's memory map is sorted by base, so a binary search finds the entry; reserved ranges may be device registers. */
+static int physical_page_is_memory(uint64_t physical_address) {
+    const struct limine_memmap_response *memory_map = limine_memmap_request.response;
+    uint64_t low = 0, high = memory_map->entry_count;
+    while (low < high) {
+        uint64_t middle = low + (high - low) / 2;
+        const struct limine_memmap_entry *entry = memory_map->entries[middle];
+        if (physical_address < entry->base) high = middle;
+        else if (physical_address >= entry->base + entry->length) low = middle + 1;
+        else return entry->type == LIMINE_MEMMAP_USABLE || entry->type == LIMINE_MEMMAP_ACPI_RECLAIMABLE ||
+                    entry->type == LIMINE_MEMMAP_ACPI_NVS || entry->type == LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE ||
+                    entry->type == LIMINE_MEMMAP_KERNEL_AND_MODULES;
+    }
+    return 0;
+}
+
+void *vmm_map_firmware_region(uint64_t phys, uint64_t size) {
+    uint64_t first = phys & ~(VMM_PAGE_SIZE - 1);
+    for (uint64_t page = first; page < phys + size; page += VMM_PAGE_SIZE) {
+        uint64_t *leaf = hhdm_leaf(page + hhdm_off);
+        if (!leaf) {
+            uint64_t cache = physical_page_is_memory(page) ? 0 : VMM_WRITE_THROUGH | VMM_CACHE_DISABLE;
+            vmm_map_page(kernel_pagemap, page + hhdm_off, page, VMM_PRESENT | VMM_WRITABLE | VMM_NX | cache);
+        } else if (!(*leaf & VMM_WRITABLE)) {
+            *leaf |= VMM_WRITABLE;
+            tlb_shootdown_kernel_range(page + hhdm_off, page + hhdm_off + VMM_PAGE_SIZE);
+        }
+    }
     return phys_to_virt(phys);
 }
 

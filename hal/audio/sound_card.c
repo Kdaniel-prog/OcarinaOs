@@ -43,6 +43,7 @@ int sound_card_register(sound_card_t *card) {
         if (!sound_directory || sound_timer_create(sound_directory) != 0) return -1;
     }
     card->index = registered_cards;
+    card->lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
     if (sound_control_create(card, sound_directory) != 0) return -1;
     for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++)
         if (card->has_direction[direction] && sound_pcm_create(card, direction, sound_directory) != 0) return -1;
@@ -66,9 +67,11 @@ void sound_card_interrupt(void) {
 void sound_service(void) {
     for (int index = 0; index < registered_cards; index++) {
         sound_card_t *card = cards[index];
+        sleep_lock_acquire(&card->lock);
         if (card->operations->service) card->operations->service(card);
         for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++)
             if (card->streams[direction]) sound_pcm_service(card, direction);
+        sleep_lock_release(&card->lock);
     }
 }
 

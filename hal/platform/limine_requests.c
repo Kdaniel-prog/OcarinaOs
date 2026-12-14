@@ -61,3 +61,11 @@ struct limine_smp_request limine_smp_request = {
     .response = NULL,
     .flags = 0
 };
+
+int kernel_command_line_equals(const char *expected) {
+    struct limine_kernel_file_response *response = limine_kernel_file_request.response;
+    const char *text = response && response->kernel_file ? response->kernel_file->cmdline : NULL;
+    if (!text) return 0;
+    for (; *text && *text == *expected; text++, expected++) {}
+    return *text == *expected;
+}
