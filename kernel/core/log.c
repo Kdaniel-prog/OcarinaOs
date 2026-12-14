@@ -1,30 +1,35 @@
-/* kernel/core/log.c — the kernel log ring, per-CPU line assembly and the serial console sink (see docs/logging.md). */
+/* kernel/core/log.c — the kernel log ring, per-CPU line assembly and the console sinks (see docs/logging.md). */
 #include "log.h"
+#include "console.h"
 #include "kernel_services.h"
 #include "lib/format.h"
 #include "cpu/per_cpu.h"
 #include "cpu/spinlock.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
+#include "linux/linux_uapi.h"
+#include "linux/wait.h"
 #include <stdarg.h>
 
-#define LOG_BUFFER_SIZE      (128 * 1024)
 #define LOG_RECORD_ALIGNMENT 8
-#define LOG_LINE_SIZE        256        /* per-CPU assembly buffer of serial_puts lines */
-#define LOG_PANIC_LINE_SIZE  (LOG_TEXT_MAXIMUM + 1)
+#define LOG_LINE_SIZE        256            /* per-CPU assembly buffer of serial_puts lines */
 
 typedef struct {
     char     text[LOG_LINE_SIZE];
     uint16_t length;
+    uint8_t  priority;
 } line_buffer_t;
+
+linux_wait_queue_t log_wait_queue;
 
 static uint8_t       ring[LOG_BUFFER_SIZE] __attribute__((aligned(LOG_RECORD_ALIGNMENT)));
 static spinlock_t    log_lock = SPINLOCK_INITIALIZER;
 static uint64_t      first_sequence, first_offset;   /* oldest record */
 static uint64_t      next_sequence, next_offset;     /* where the next record goes */
-static log_reader_t  console_reader;
-static uint32_t      console_level = LOG_DEBUG;      /* Linux's default console_loglevel 7: all but debug */
+static log_reader_t  console_reader, screen_reader;
+static uint32_t      console_level = LOG_CONSOLE_ALL;
 static volatile int  readers_waiting;
+static volatile int  screen_enabled;
 static line_buffer_t line_buffers[SMP_MAXIMUM_CPUS];
 
 static log_record_t *record_at(uint64_t offset) { return (log_record_t *)&ring[offset]; }
@@ -69,13 +74,14 @@ static uint32_t current_cpu(void) {
 }
 
 static void store_locked(uint32_t priority, const char *text, uint64_t length) {
+    if (length && text[length - 1] == '\n') length--;
     if (length > LOG_TEXT_MAXIMUM) length = LOG_TEXT_MAXIMUM;
     uint64_t size = (sizeof(log_record_t) + length + LOG_RECORD_ALIGNMENT - 1) & ~(uint64_t)(LOG_RECORD_ALIGNMENT - 1);
     uint64_t offset = reserve(size);
     log_record_t *record = record_at(offset);
     record->record_size = (uint16_t)size;
     record->text_length = (uint16_t)length;
-    record->level       = (uint8_t)(priority & (LOG_LEVEL_COUNT - 1));
+    record->level       = (uint8_t)(priority & LOG_LEVEL_MASK);
     record->facility    = (uint8_t)(priority >> LOG_FACILITY_SHIFT);
     record->cpu         = (uint16_t)current_cpu();
     record->sequence    = next_sequence;
@@ -86,14 +92,15 @@ static void store_locked(uint32_t priority, const char *text, uint64_t length) {
     next_sequence++;
 }
 
+/* The fence pairs with the one in log_reader_pending: either the reader sees the record or the writer sees the flag. */
 static void notify_readers(void) {
-    if (!readers_waiting) return;
-    readers_waiting = 0;
-    kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (readers_waiting && __atomic_exchange_n(&readers_waiting, 0, __ATOMIC_SEQ_CST))
+        linux_wait_queue_wake_deferred(&log_wait_queue, POLLIN);
+    if (screen_enabled) kernel_services_request(KERNEL_SERVICE_LOG_SCREEN);
 }
 
 void log_store(uint32_t priority, const char *text, uint64_t length) {
-    if (length && text[length - 1] == '\n') length--;
     uint64_t flags = spinlock_acquire_save(&log_lock);
     store_locked(priority, text, length);
     spinlock_release_restore(&log_lock, flags);
@@ -101,30 +108,32 @@ void log_store(uint32_t priority, const char *text, uint64_t length) {
     notify_readers();
 }
 
-void log_store_from_nmi(uint32_t level, const char *text) {
-    if (__atomic_exchange_n(&log_lock.locked, 1, __ATOMIC_ACQUIRE)) return;
+void log_store_from_nmi(uint32_t priority, const char *text) {
+    if (!spinlock_try_acquire(&log_lock)) return;
     uint64_t length = 0;
-    while (text[length] && text[length] != '\n') length++;
-    store_locked(level, text, length);
+    while (text[length]) length++;
+    store_locked(priority, text, length);
     spinlock_release(&log_lock);
 }
 
-void log_write(uint32_t level, const char *format, ...) {
+void log_write(uint32_t priority, const char *format, ...) {
     char text[LOG_LINE_SIZE];
     va_list arguments;
     va_start(arguments, format);
     uint64_t length = format_text_arguments(text, sizeof(text), format, arguments);
     va_end(arguments);
-    log_store(level, text, length);
+    log_store(priority, text, length);
 }
 
-void log_putc(char character) {
-    if (character == '\r') return;
+void log_puts(uint32_t priority, const char *text) {
     uint64_t flags = interrupts_save_and_disable();
     line_buffer_t *line = &line_buffers[current_cpu()];
-    if (character != '\n') line->text[line->length++] = character;
-    if (character == '\n' || line->length == LOG_LINE_SIZE) {
-        log_store(LOG_INFO, line->text, line->length);
+    for (; *text; text++) {
+        if (*text == '\r') continue;
+        if (line->length == 0) line->priority = (uint8_t)priority;
+        if (*text != '\n') line->text[line->length++] = *text;
+        if (*text != '\n' && line->length < LOG_LINE_SIZE) continue;
+        log_store(line->priority, line->text, line->length);
         line->length = 0;
     }
     interrupts_restore(flags);
@@ -170,13 +179,13 @@ int log_read(log_reader_t *reader, log_record_t *record, char *text) {
     return result;
 }
 
-int log_reader_pending(const log_reader_t *reader) {
-    return reader->sequence != __atomic_load_n(&next_sequence, __ATOMIC_ACQUIRE);
+uint64_t log_reader_pending(const log_reader_t *reader, int registered) {
+    if (registered) __atomic_store_n(&readers_waiting, 1, __ATOMIC_SEQ_CST);
+    uint64_t newest = __atomic_load_n(&next_sequence, __ATOMIC_SEQ_CST);
+    return newest - reader->sequence;
 }
 
-void log_wake_readers_on_next_record(void) { readers_waiting = 1; }
-
-/* ── Serial console ──────────────────────────────────────────────────── */
+/* ── Consoles ────────────────────────────────────────────────────────── */
 
 void log_set_console_level(uint32_t level) { console_level = level; }
 
@@ -199,15 +208,32 @@ void log_console_flush(void) {
     spinlock_release_restore(&log_lock, flags);
 }
 
+void log_screen_enable(void) {
+    log_reader_end(&screen_reader);
+    screen_enabled = 1;
+}
+
+/* Kernel services thread: drawing is slow, so it happens here and not where the message was written. */
+void log_screen_flush(void) {
+    static char text[LOG_TEXT_MAXIMUM + 1];
+    log_record_t record;
+    int result;
+    while ((result = log_read(&screen_reader, &record, text)) != LOG_READ_NONE) {
+        if (result == LOG_READ_LOST || record.level >= console_level) continue;
+        text[record.text_length] = '\n';
+        console_screen_write(text, record.text_length + 1);
+    }
+}
+
 void log_panic_flush(void) {
-    static char line[LOG_PANIC_LINE_SIZE];
+    static char text[LOG_TEXT_MAXIMUM + 1];
     serial_panic_drain();
     log_record_t record;
     int result;
-    while ((result = read_locked(&console_reader, &record, line)) != LOG_READ_NONE) {
+    while ((result = read_locked(&console_reader, &record, text)) != LOG_READ_NONE) {
         if (result == LOG_READ_LOST || record.level >= console_level) continue;
-        line[record.text_length] = '\0';
-        serial_panic_write(line);
+        text[record.text_length] = '\0';
+        serial_panic_write(text);
         serial_panic_write("\n");
     }
 }

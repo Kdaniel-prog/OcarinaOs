@@ -8,10 +8,12 @@
 #include "mm/vmm.h"
 #include "mm/pmm.h"
 #include "core/kernel_services.h"
+#include "core/console.h"
 #include "mm/heap.h"
 #include "lib/random.h"
 #include "sched/sched.h"
 #include "linux/wait.h"
+#include "linux/kmsg.h"
 #include <stdint.h>
 
 #define POLLIN  0x001
@@ -89,8 +91,7 @@ static vnode_ops_t zero_ops = {
 static int64_t serial_vfs_write(vnode_t *vn, const void *buf,
                                  uint64_t off, uint64_t len) {
     (void)vn; (void)off;
-    const char *p = (const char *)buf;
-    for (uint64_t i = 0; i < len; i++) serial_putc(p[i]);
+    console_write(buf, len);
     return (int64_t)len;
 }
 
@@ -368,6 +369,7 @@ void devfs_init(vnode_t *dev_dir) {
     random_device_create(dev_dir, "random", &random_operations, RANDOM_DEVICE_MINOR);
     random_device_create(dev_dir, "urandom", &urandom_operations, URANDOM_DEVICE_MINOR);
     ramfs_create_node(dev_dir, "serial",    VFS_TYPE_CHR, &serial_ops,    NULL);
+    kmsg_device_create(dev_dir);
     ramfs_create_node(dev_dir, "clipboard", VFS_TYPE_CHR, &clipboard_ops, NULL);
     ramfs_create_node(dev_dir, "fb0",       VFS_TYPE_CHR, &fb0_ops,       NULL);
 

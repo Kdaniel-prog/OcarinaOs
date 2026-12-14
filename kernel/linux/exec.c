@@ -169,6 +169,8 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
     memory_set(request, 0, sizeof(*request));
     request->argv = argv;
     int64_t result = vfs_path_join(process->current_directory, path, request->path);
+    /* busybox runs its applets by executing itself through this magic link */
+    if (string_equal(request->path, "/proc/self/exe")) string_copy(request->path, process->executable_path, VFS_PATH_MAX);
     pagemap_t *pagemap = vmm_new_pagemap();
     address_space_t *space = pagemap ? address_space_create(pagemap) : NULL;
     if (!space) result = -ENOMEM;

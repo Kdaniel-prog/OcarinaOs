@@ -1,4 +1,4 @@
-/* kernel/linux_compatibility/printk.c — Linux logging, warnings and panics on the OcarinaOs serial console. */
+/* kernel/linux_compatibility/printk.c — Linux logging, warnings and panics in the OcarinaOs kernel log. */
 #include <linux/kernel.h>
 #include <linux/printk.h>
 #include <linux/device.h>
@@ -10,20 +10,23 @@
 #define LOG_LINE_SIZE 512
 #define LOG_PREFIX    "[linux] "
 
-static const char *skip_level(const char *text)
-{
-    while (text[0] == KERN_SOH[0] && text[1])
-        text += 2;
-    return text;
-}
-
+/* KERN_SOH prefixes give the level (Linux's default is warning) or mark a continuation (KERN_CONT). */
 int vprintk(const char *format, va_list arguments)
 {
     char line[LOG_LINE_SIZE];
     int length = vscnprintf(line, sizeof(line), format, arguments);
-    if (!(line[0] == KERN_SOH[0] && line[1] == 'c'))
-        linux_compatibility_serial_write(LOG_PREFIX);
-    linux_compatibility_serial_write(skip_level(line));
+    const char *text = line;
+    unsigned int level = LOGLEVEL_WARNING;
+    int continuation = 0;
+    for (; text[0] == KERN_SOH[0] && text[1]; text += 2) {
+        if (text[1] == 'c')
+            continuation = 1;
+        else if (text[1] >= '0' && text[1] <= '7')
+            level = (unsigned int)(text[1] - '0');
+    }
+    if (!continuation)
+        linux_compatibility_log_write(level, LOG_PREFIX);
+    linux_compatibility_log_write(level, text);
     return length;
 }
 

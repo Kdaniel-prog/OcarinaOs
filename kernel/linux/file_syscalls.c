@@ -24,11 +24,6 @@ static open_file_t *current_file(int64_t fd) { return fd_get(current_files(), (i
 /* For calls that can sleep: the description stays alive if another thread closes fd meanwhile. */
 static open_file_t *current_file_reference(int64_t fd) { return fd_get_reference(current_files(), (int)fd); }
 
-static int strings_equal(const char *left, const char *right) {
-    while (*left && *left == *right) { left++; right++; }
-    return *left == *right;
-}
-
 static int string_starts_with(const char *text, const char *prefix) {
     while (*prefix) if (*text++ != *prefix++) return 0;
     return 1;
@@ -670,8 +665,8 @@ static int parse_decimal(const char *text, int64_t *value) {
 
 static int64_t process_self_link(const char *path, uint64_t buffer, uint64_t size) {
     linux_process_t *process = linux_current_process();
-    if (strings_equal(path, "/proc/self/exe")) return copy_link_text(process->executable_path, buffer, size);
-    if (strings_equal(path, "/proc/self/cwd")) return copy_link_text(process->current_directory, buffer, size);
+    if (string_equal(path, "/proc/self/exe")) return copy_link_text(process->executable_path, buffer, size);
+    if (string_equal(path, "/proc/self/cwd")) return copy_link_text(process->current_directory, buffer, size);
     int64_t fd;
     if (string_starts_with(path, "/proc/self/fd/") && parse_decimal(path + 14, &fd) == 0) {
         open_file_t *file = current_file(fd);

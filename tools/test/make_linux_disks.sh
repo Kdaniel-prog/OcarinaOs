@@ -32,6 +32,10 @@ cat /mnt/sda/link-to-message
 cat "/mnt/sdb/Long File Name.txt"
 echo OCARINA-FAT-WRITE-OK >/mnt/sdb/written.txt
 cat /mnt/sdb/written.txt
+busybox dmesg | busybox grep -qE '^\[ *[0-9]+\.[0-9]{6}\] \[OcarinaOs\] All subsystems ready' && echo OCARINA-DMESG-OK
+busybox head -n 1 /dev/kmsg | busybox grep -qE '^[0-9]+,0,[0-9]+,-;' && echo OCARINA-KMSG-READ-OK
+echo '<5>kmsg write test' >/dev/kmsg
+busybox dmesg -r | busybox grep -q '^<13>\[.*\] kmsg write test$' && echo OCARINA-KMSG-WRITE-OK
 busybox sh -c 'echo OCARINA-BUSYBOX-OK; ls /'
 EOF
 chmod +x "$disk_root/ocarina-autostart"

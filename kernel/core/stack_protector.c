@@ -5,6 +5,7 @@
 #include "sched/process.h"
 #include "sched/sched.h"
 #include "boot_parameters.h"
+#include "panic.h"
 #include "platform/serial.h"
 #include <stdint.h>
 
@@ -19,14 +20,6 @@ void stack_protector_initialize(void) {
     __stack_chk_guard = random_u64();
 }
 
-static void serial_hex64(uint64_t value) {
-    static const char digits[] = "0123456789ABCDEF";
-    char text[17];
-    for (int digit = 15; digit >= 0; digit--, value >>= 4) text[digit] = digits[value & 0xF];
-    text[16] = '\0';
-    serial_puts(text);
-}
-
 /* Recurses with a 512-byte frame until RSP reaches the guard page; the #DF handler reports it. */
 static __attribute__((noinline)) uint64_t overflow_stack(volatile uint8_t *previous, uint64_t depth) {
     volatile uint8_t frame[RECURSION_FRAME_BYTES];
@@ -37,16 +30,14 @@ static __attribute__((noinline)) uint64_t overflow_stack(volatile uint8_t *previ
 
 void __attribute__((noreturn)) __stack_chk_fail(void) {
     serial_puts("\n[EXCEPTION] stack protector: kernel stack corrupted, return address 0x");
-    serial_hex64((uint64_t)__builtin_return_address(0));
+    serial_put_hex((uint64_t)__builtin_return_address(0), 16);
     serial_puts("\n");
     if (self_test_running) {
         volatile uint8_t start = 0;
         kernel_stack_overflow_expected = 1;
         overflow_stack(&start, 0);
     }
-    serial_puts("[EXCEPTION] System halted.\n");
-    __asm__ volatile ("cli");
-    for (;;) __asm__ volatile ("hlt");
+    kernel_panic("stack protector: kernel stack corrupted");
 }
 
 /* Writes past a protected array, so its return runs __stack_chk_fail. */

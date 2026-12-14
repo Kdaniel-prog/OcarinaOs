@@ -154,7 +154,7 @@ after `make linux-compatibility-fetch`).
 | `workqueue_struct`, `queue_work`, `delayed_work` | one worker thread per queue, started lazily | Ordered and unbound queues share the same model. A queue whose worker cannot start hands its work to `system_wq`; `destroy_workqueue` lets the worker finish and exit. |
 | `xarray`, `idr`, `ida`, scatterlists, bitmaps | upstream `lib/` files | Built unmodified. |
 | `request_firmware` | VFS `vfs_lookup("/lib/firmware/<name>")` | See "Firmware". |
-| `printk`, `dev_*`, `pr_*`, `netdev_*` | COM1 serial, prefix `[linux] ` | `%pV`, `%pM` and `%p` are supported. `KERN_*` levels are removed. `sscanf` knows `%d %u %x %n`. |
+| `printk`, `dev_*`, `pr_*`, `netdev_*` | The kernel log ([logging.md](../logging.md#kernel-log)), prefix `[linux] ` | `%pV`, `%pM` and `%p` are supported. `KERN_*` levels become the record level (none: warning), `KERN_CONT` continues the line. `sscanf` knows `%d %u %x %n`. |
 | device model, devres, `kobject`, classes, `device_create`, faux devices, platform drivers | own lists | sysfs attributes are accepted and ignored until there is a `/sys`. Platform drivers are never matched (their one user, `mac80211_hwsim`, binds its devices itself). |
 | module parameters | compiled-in defaults | Nothing parses a Linux command line. |
 

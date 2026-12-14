@@ -130,6 +130,9 @@ abi_checks=(
     "OCARINA-FAT32-READ-OK|FAT32: read a long-name file"
     "OCARINA-FAT-WRITE-OK|FAT32: write and read back"
     "OCARINA-BUSYBOX-OK|busybox sh runs"
+    "OCARINA-DMESG-OK|busybox dmesg (syslog(2)) shows the timestamped boot log"
+    "OCARINA-KMSG-READ-OK|/dev/kmsg returns the first record in the Linux format"
+    "OCARINA-KMSG-WRITE-OK|a /dev/kmsg write lands in the kernel log with the user facility"
 )
 leak_checks=(
     "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, TCP and UDP on loopback, mmap, files, file locks, DRM buffers, threads racing on one DRM file"
@@ -214,6 +217,27 @@ safe_mode_checks=(
     "[setup] framebuffer mapped|setup wizard renders on the firmware framebuffer"
 )
 SAFE_MODE_ENTRY=2   # second entry of boot/limine.conf
+RECOVERY_ENTRY=3    # third entry
+recovery_checks=(
+    "[BOOT] recovery shell: /boot/sh|recovery entry starts the busybox shell on the console"
+    "OcarinaOs version 0.5|a command typed on the PS/2 keyboard runs in the recovery shell"
+)
+
+# recovery_keystrokes <text>: one QMP send-key command per character (letters, digits, space, slash, newline).
+recovery_keystrokes() {
+    local text="$1" index character key
+    for ((index = 0; index < ${#text}; index++)); do
+        character="${text:index:1}"
+        case "$character" in
+            " ") key=spc ;;
+            /) key=slash ;;
+            $'\n') key=ret ;;
+            *) key="$character" ;;
+        esac
+        echo "{\"execute\": \"send-key\", \"arguments\": {\"keys\": [{\"type\": \"qcode\", \"data\": \"$key\"}]}}"
+    done
+}
+
 PANIC_BACKGROUND_COLOR="43 0 0"   # PANIC_BACKGROUND_COLOR in kernel/core/panic.c, as red green blue
 
 # expect_panic_screen <PPM screendump> <test name>: the top-left pixel has the panic colour and text was drawn.
@@ -358,7 +382,8 @@ venus_probe_process=$!
 echo "== 1. Build"
 make clean >/dev/null 2>&1
 if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_directory/build.log" 2>&1 \
-    && make boot-entry-iso ENTRY=$SAFE_MODE_ENTRY OUTPUT="$work_directory/safe.iso" >>"$work_directory/build.log" 2>&1; then
+    && make boot-entry-iso ENTRY=$SAFE_MODE_ENTRY OUTPUT="$work_directory/safe.iso" >>"$work_directory/build.log" 2>&1 \
+    && make boot-entry-iso ENTRY=$RECOVERY_ENTRY OUTPUT="$work_directory/recovery.iso" >>"$work_directory/build.log" 2>&1; then
     report PASS "kernel + userspace + ISO build"
 else
     report FAIL "kernel + userspace + ISO build"
@@ -473,6 +498,12 @@ fi
 write_expected_lines "$work_directory/safe.expected" "${safe_mode_checks[@]}"
 boot_until "$work_directory/safe.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/safe.expected" -- \
     -machine q35 -smp 2 -bios "$FIRMWARE" -cdrom "$work_directory/safe.iso" -m 512M -vga virtio -nic none &
+# Step 20: once the recovery shell runs, the keyboard types a command into it over QMP.
+write_expected_lines "$work_directory/recovery.expected" "${recovery_checks[@]}"
+mapfile -t recovery_commands < <(recovery_keystrokes $'cat /proc/version\n')
+qmp_when_ready "$work_directory/recovery.log" "$work_directory/recovery-qmp.socket" "[BOOT] recovery shell" 2 "${recovery_commands[@]}" &
+boot_until "$work_directory/recovery.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/recovery.expected" -- \
+    -machine pc -cdrom "$work_directory/recovery.iso" -m 512M -nic none -qmp unix:"$work_directory/recovery-qmp.socket",server,nowait &
 # Step 2 bounces the e1000 link over QMP once DHCP has a lease: the client must re-request it (INIT-REBOOT).
 qmp_when_ready "$work_directory/bios.log" "$work_directory/bios-qmp.socket" "[DHCP] eth0 (e1000): IP=" \
     '{"execute": "set_link", "arguments": {"name": "network0", "up": false}}' 2 \
@@ -732,6 +763,10 @@ fi
 echo "== 19. Safe mode boot entry (nosmp nomodeset noshim, UEFI, 2 CPUs)"
 report_checks "$work_directory/safe.log" "${safe_mode_checks[@]}"
 expect_no_crash "$work_directory/safe.log" "no CPU exception (safe mode)"
+
+echo "== 20. Recovery boot entry (busybox shell on the framebuffer console, PS/2 keyboard input)"
+report_checks "$work_directory/recovery.log" "${recovery_checks[@]}"
+expect_no_crash "$work_directory/recovery.log" "no CPU exception (recovery)"
 
 echo
 report_stuck_processes "$work_directory"

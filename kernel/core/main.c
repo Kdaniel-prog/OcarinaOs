@@ -40,6 +40,7 @@
 #include "../../kernel/macos/macho_loader.h"
 #include "../../kernel/boot/boot_flow.h"
 #include "kernel_services.h"
+#include "console.h"
 #include "boot_parameters.h"
 #include "panic.h"
 #include "../../kernel/wayland/wayland.h"
@@ -53,6 +54,7 @@
 #include "../../kernel/linux_compatibility/linux_compatibility.h"
 
 #define AUTOSTART_PATH "/mnt/sda/ocarina-autostart"   /* Linux program or script run at boot when present */
+#define RECOVERY_SHELL_PATH "/boot/sh"                  /* busybox, a module of the recovery entry only (docs/boot.md) */
 
 /* Starts a Linux program (Limine modules live in /boot, see below) with the default environment. */
 static void linux_start(const char *path) {
@@ -120,8 +122,15 @@ static struct limine_file *get_module(uint64_t idx) {
 }
 
 
-/* Test programs first, then the desktop; init= replaces all of them (see docs/boot.md). */
+/* Test programs first, then the desktop; init= replaces all of them, recovery starts a shell on the screen (docs/boot.md). */
 static void userspace_launch(void) {
+    if (boot_parameters.recovery) {
+        const char *shell = boot_parameters.init_path ? boot_parameters.init_path : RECOVERY_SHELL_PATH;
+        console_attach_screen_and_keyboard();
+        serial_puts("[BOOT] recovery shell: "); serial_puts(shell); serial_puts("\n");
+        linux_start(shell);
+        return;
+    }
     if (boot_parameters.init_path) {
         serial_puts("[BOOT] init: "); serial_puts(boot_parameters.init_path); serial_puts("\n");
         linux_start(boot_parameters.init_path);
@@ -173,6 +182,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     if (!acpi_initialize()) kernel_panic("no ACPI MADT, interrupts cannot be routed");
     local_apic_initialize_bootstrap(acpi_platform()->local_apic_physical_address);
     io_apic_initialize();
+    serial_interrupts_enable();
     system_timer_initialize();
     random_initialize();
     stack_protector_initialize();

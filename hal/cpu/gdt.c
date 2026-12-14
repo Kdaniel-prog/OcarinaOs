@@ -1,5 +1,6 @@
 #include "gdt.h"
 #include "smp.h"
+#include "core/panic.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/kernel_stack.h"
 #include <stdint.h>
@@ -111,7 +112,7 @@ void gdt_initialize_cpu(uint32_t cpu_index) {
     tss->iopb = sizeof(tss64_t);   // no IOPB beyond the TSS itself
     for (int slot = 0; slot < GDT_IST_STACK_COUNT; slot++) {
         if (!tss->ist[slot]) tss->ist[slot] = (uint64_t)kernel_stack_allocate();
-        if (!tss->ist[slot]) { serial_puts("[GDT] FATAL: no memory for interrupt stacks\n"); for (;;) __asm__ volatile ("hlt"); }
+        if (!tss->ist[slot]) kernel_panic("no memory for the interrupt stacks");
     }
     uint64_t tss_base  = (uint64_t)tss;
     uint16_t tss_limit = (uint16_t)(sizeof(tss64_t) - 1);

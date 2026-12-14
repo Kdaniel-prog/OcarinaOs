@@ -41,6 +41,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/core/panic.c \
             kernel/core/boot_parameters.c \
             kernel/core/kernel_symbols.c \
+            kernel/core/log.c \
+            kernel/core/console.c \
             hal/platform/serial.c \
             hal/display/fb.c \
             hal/display/gfx.c \
@@ -135,6 +137,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/tcp_socket.c \
             kernel/linux/network_ioctl.c \
             kernel/linux/system_syscalls.c \
+            kernel/linux/kmsg.c \
             kernel/linux/task.c \
             kernel/linux/time.c \
             kernel/linux/scheduler_syscalls.c \
@@ -443,6 +446,7 @@ iso: $(KERNEL) userspace
 	cp $(TERM_ELF)         iso/userspace/terminal
 	cp $(DRM_TEST_ELF)     iso/userspace/drm_test
 	cp $(ALSA_TEST_ELF)    iso/userspace/alsa_test
+	bash tools/fetch_busybox.sh iso/userspace/busybox
 	@echo "[LIBS] Copying glibc libraries..."
 	@for lib in $(GLIBC_LIBS); do \
 		if [ -f "$(GLIBC_SRC)/$$lib" ]; then \

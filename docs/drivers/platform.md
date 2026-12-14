@@ -144,8 +144,9 @@ deadline, so nothing spins.
 Interrupt handlers cannot take the kernel lock, so they cannot wake Linux poll and read waiters themselves.
 `kernel_services_request(flags)` is interrupt-safe: it ORs the flags into a pending mask and wakes the thread, which
 otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` wakes the wait queues that interrupt handlers and timer callbacks deferred
-(`linux_wait_queue_wake_deferred`: evdev, devfs input, the ALSA timer, timerfd), `KERNEL_SERVICE_SOUND` runs
+(`linux_wait_queue_wake_deferred`: evdev, devfs input, the ALSA timer, timerfd, the kernel log, console input), `KERNEL_SERVICE_SOUND` runs
 `sound_service()` (PCM pointers, then each stream's queue), `KERNEL_SERVICE_ACPI` runs the AML work that uACPI queued,
+`KERNEL_SERVICE_LOG_SCREEN` draws new kernel log records on the recovery screen ([logging.md](../logging.md#consoles)),
 and `KERNEL_SERVICE_WAYLAND` runs one pass of the in-kernel Wayland leftover. Nothing in it
 polls on a timer.
 

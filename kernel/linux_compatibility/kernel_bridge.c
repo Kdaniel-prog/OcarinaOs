@@ -2,8 +2,8 @@
 #include "kernel_bridge.h"
 #include "bus/pci.h"
 #include "platform/system_timer.h"
-#include "platform/serial.h"
 #include "../core/panic.h"
+#include "../core/log.h"
 #include "../mm/pmm.h"
 #include "../mm/heap.h"
 #include "../mm/vmm.h"
@@ -61,8 +61,8 @@ void *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long
     return (void *)vmm_map_mmio(physical_address, size);
 }
 
-void linux_compatibility_serial_write(const char *text) {
-    serial_puts(text);
+void linux_compatibility_log_write(unsigned int level, const char *text) {
+    log_puts(level, text);
 }
 
 void linux_compatibility_panic(const char *reason) {

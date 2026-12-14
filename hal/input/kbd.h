@@ -11,6 +11,9 @@ int  kbd_getc(void);    /* sleeps on a wait queue until a key is available   */
 /* Feeds one scancode set 1 byte (0xE0 prefix allowed) from any keyboard source, PS/2 or USB HID. */
 void keyboard_process_scancode(uint8_t scancode);
 
+/* Recovery console: characters go to sink (interrupt context) instead of the kbd_getc buffer. */
+void keyboard_set_character_sink(void (*sink)(char character));
+
 /* Modifier state */
 int kbd_ctrl_held (void);
 int kbd_shift_held(void);

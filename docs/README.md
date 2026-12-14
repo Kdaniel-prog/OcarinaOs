@@ -21,7 +21,8 @@ Review and update this folder after every task.
 | [linux-abi.md](linux-abi.md) | Linux personality: syscall coverage, threads, signals, memory, blocking primitive, known gaps |
 | [filesystems.md](filesystems.md) | VFS (vnodes, dentry cache, open files), ramfs/devfs/procfs, ext4 (read-write, journal), FAT16/32 and exFAT (read-write), NTFS (read-only), partitions and disk mounting, durability, autostart |
 | [testing.md](testing.md) | `make test` smoke tests: what they check, rules; `make analyze` static analysis, the UBSAN kernel, fuzzing |
-| [boot.md](boot.md) | Limine boot entries (normal, safe mode), kernel command line parameters, testing one entry |
+| [boot.md](boot.md) | Limine boot entries (normal, safe mode, recovery), kernel command line parameters, testing one entry |
+| [logging.md](logging.md) | Kernel log ring, serial and screen consoles, `/dev/kmsg` and `syslog(2)`, the system console, kernel panics and fatal faults |
 | [drivers/platform.md](drivers/platform.md) | ACPI, LAPIC/IOAPIC, interrupt vectors, MSI/MSI-X/INTx API for drivers, kernel services thread, ECAM, SMP bring-up, spinlocks, wait queues, idle |
 | [scheduler.md](scheduler.md) | EEVDF scheduler on all CPUs, kernel lock, TLB shootdown, tickless timers and clock, lock order, CPU offline design |
 | [roadmap.md](roadmap.md) | Goal, strategy for running Windows/Linux games, phase plan |

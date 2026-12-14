@@ -3,7 +3,6 @@
 #include <stdint.h>
 
 typedef struct {
-    int         console_log_level;       /* loglevel=N: console prints levels below N; 0 = not given */
     const char *init_path;               /* init=PATH: the only user program started, NULL = the default set */
     int         smp_disabled;            /* nosmp: application processors stay halted */
     int         mode_setting_disabled;   /* nomodeset: no GPU driver, the firmware framebuffer stays */

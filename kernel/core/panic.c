@@ -1,10 +1,10 @@
 /* kernel/core/panic.c — kernel panics and fatal user faults (see docs/logging.md). */
 #include "panic.h"
 #include "kernel_symbols.h"
+#include "log.h"
 #include "boot_parameters.h"
 #include "lib/format.h"
 #include "cpu/local_apic.h"
-#include "cpu/msr.h"
 #include "cpu/per_cpu.h"
 #include "display/fb.h"
 #include "mm/kernel_stack.h"
@@ -13,6 +13,7 @@
 #include "platform/system_timer.h"
 #include "sched/process.h"
 #include <stdarg.h>
+#include <stddef.h>
 
 #define PANIC_NO_CPU             0xFFFFFFFFu
 #define PANIC_LINE_SIZE          256
@@ -22,7 +23,6 @@
 #define PANIC_TEXT_COLOR         0xFFFFFF
 #define PANIC_BACKGROUND_COLOR   0x2B0000      /* docs/testing.md: the panic boot checks this colour on screen */
 #define EXCEPTION_PAGE_FAULT     14
-#define KERNEL_SPACE_START       0xFFFF800000000000ULL
 #define NULL_PAGE_END            4096
 #define NANOSECONDS_PER_SECOND   1000000000ULL
 
@@ -50,11 +50,12 @@ void panic_stop_this_cpu(void) {
     for (;;) __asm__ volatile("cli; hlt");
 }
 
-/* ── Panic console: polled serial plus the framebuffer, no locks ─────── */
+/* ── Panic console: polled serial plus the framebuffer, no locks; the report also goes into the kernel log ── */
 
 static void panic_write(const char *text) {
     serial_panic_write(text);
     fb_puts(text);
+    log_store_from_nmi(LOG_EMERGENCY, text[0] == '\n' ? text + 1 : text);
 }
 
 static void panic_print(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -89,19 +90,13 @@ static const char *personality_name(personality_t personality) {
     }
 }
 
-/* The per-CPU block through MSR_GS_BASE, which is also right in an NMI before swapgs; NULL before the CPU is set up. */
-static per_cpu_t *panic_per_cpu(void) {
-    uint64_t base = msr_read(MSR_GS_BASE);
-    return base >= KERNEL_SPACE_START ? (per_cpu_t *)base : 0;
-}
-
 static thread_t *current_thread_or_null(void) {
-    per_cpu_t *cpu = panic_per_cpu();
-    return cpu ? cpu->current_thread : 0;
+    per_cpu_t *cpu = per_cpu_from_msr();
+    return cpu ? cpu->current_thread : NULL;
 }
 
 static uint32_t current_cpu_index(void) {
-    per_cpu_t *cpu = panic_per_cpu();
+    per_cpu_t *cpu = per_cpu_from_msr();
     return cpu ? cpu->index : 0;
 }
 
@@ -171,6 +166,7 @@ static void panic_begin(const char *reason) {
         panic_stop_this_cpu();
     }
     local_apic_send_nmi_to_others();
+    log_panic_flush();
     fb_console_takeover(PANIC_TEXT_COLOR, PANIC_BACKGROUND_COLOR);
     panic_print("\n[PANIC] Kernel panic - not syncing: %s\n", reason);
     panic_print_task();
@@ -228,12 +224,10 @@ void kernel_panic_exception(const trap_frame_t *frame, uint64_t fault_address) {
 
 void user_fault_terminate(const trap_frame_t *frame, uint64_t fault_address) {
     thread_t *thread = current_thread_or_null();
-    process_t *process = thread ? thread->process : 0;
-    char line[PANIC_LINE_SIZE];
-    format_text(line, sizeof(line), "[fault] %s process %lu killed: %s at rip %lx, address %lx\n",
-                process ? personality_name(process->personality) : "unknown", process ? process->pid : 0,
-                exception_name(frame->vector), frame->rip, frame->vector == EXCEPTION_PAGE_FAULT ? fault_address : 0);
-    serial_puts(line);
+    process_t *process = thread ? thread->process : NULL;
+    log_write(LOG_WARNING, "[fault] %s process %lu killed: %s at rip %lx, address %lx",
+              process ? personality_name(process->personality) : "unknown", process ? process->pid : 0,
+              exception_name(frame->vector), frame->rip, frame->vector == EXCEPTION_PAGE_FAULT ? fault_address : 0);
     process_exit_current(PROCESS_EXIT_STATUS_FAULT);
 }
 

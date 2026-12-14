@@ -2,6 +2,7 @@
 #include "boot_parameters.h"
 #include "platform/limine_requests.h"
 #include "platform/serial.h"
+#include "log.h"
 
 #define COMMAND_LINE_SIZE 512   /* Linux allows 2048 on x86; our entries use a few words */
 
@@ -52,7 +53,7 @@ static void report_root_device(const char *device) {
 
 /* name=value words; returns 0 for an unknown name. */
 static int parse_assignment(const char *name, const char *value) {
-    if (text_equal(name, "loglevel")) boot_parameters.console_log_level = (int)parse_decimal(value);
+    if (text_equal(name, "loglevel")) log_set_console_level((uint32_t)parse_decimal(value));
     else if (text_equal(name, "panic")) boot_parameters.panic_reboot_seconds = parse_decimal(value);
     else if (text_equal(name, "init")) boot_parameters.init_path = value;
     else if (text_equal(name, "root")) report_root_device(value);

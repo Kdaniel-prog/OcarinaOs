@@ -26,6 +26,11 @@ static inline void spinlock_acquire(spinlock_t *lock) {
         while (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED)) __asm__ volatile("pause");
 }
 
+/* NMI and panic paths: 1 if the lock was free and is now held. */
+static inline int spinlock_try_acquire(spinlock_t *lock) {
+    return !__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE);
+}
+
 static inline void spinlock_release(spinlock_t *lock) {
     __atomic_store_n(&lock->locked, 0, __ATOMIC_RELEASE);
 }
