@@ -55,6 +55,13 @@ block_device_t *block_device_at(int index);
 /* Writes prefix plus the first free letter ("sda", "sdb", ...) into name. */
 void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const char *prefix);
 
+/* The cgroup io controller: throttle runs (and may sleep) before a transfer, charge after each successful one; both get the device number of the whole disk. */
+typedef struct {
+    void (*throttle)(uint32_t disk_number, int is_write, uint64_t bytes);
+    void (*charge)(uint32_t disk_number, int is_write, uint64_t bytes);
+} block_accounting_hooks_t;
+void block_set_accounting_hooks(const block_accounting_hooks_t *hooks);
+
 /* Return 0 on success, -1 on a range or device error. */
 int block_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, void *buffer);
 int block_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, const void *buffer);

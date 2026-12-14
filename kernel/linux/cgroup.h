@@ -3,6 +3,8 @@
 #include <stdint.h>
 
 struct linux_process;
+struct linux_thread;
+struct cgroup;
 struct thread;
 
 /* Builds the root cgroup and mounts it at /sys/fs/cgroup; adds /proc/self/cgroup. */
@@ -16,6 +18,14 @@ int  cgroup_process_clone_into(struct linux_process *process, int descriptor, in
 void cgroup_process_exit(struct linux_process *process);
 /* The zombie is reaped (or a failed fork drops it): its last thread stops counting against pids.max. */
 void cgroup_process_reap(struct linux_process *process);
+/* A thread of a process in a frozen cgroup parks here on every return to user mode until the cgroup thaws or the process dies. */
+void cgroup_freeze_park(struct linux_thread *thread);
+/* The thread's cgroup is frozen: its blocking calls end early, so it reaches cgroup_freeze_park. */
+int  cgroup_freeze_pending(const struct linux_thread *thread);
+/* unshare(CLONE_NEWCGROUP): the process's cgroup becomes the root of its cgroup namespace. */
+int  cgroup_namespace_unshare(struct linux_process *process);
+/* The root of the process's cgroup namespace; NULL for the real root. */
+struct cgroup *cgroup_namespace_root(const struct linux_process *process);
 /* The linux_process_t is freed: drops its cgroup reference. */
 void cgroup_process_release(struct linux_process *process);
 

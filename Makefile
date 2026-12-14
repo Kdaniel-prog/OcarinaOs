@@ -153,9 +153,11 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/futex.c \
             kernel/linux/futex_priority_inheritance.c \
             kernel/linux/ntsync.c \
+            kernel/linux/filesystem_information.c \
             kernel/linux/cgroup.c \
             kernel/linux/cgroup_filesystem.c \
             kernel/linux/cgroup_controllers.c \
+            kernel/linux/cgroup_io.c \
             kernel/linux/io_uring.c \
             kernel/linux/memory_syscalls.c \
             kernel/linux/poll_syscalls.c \

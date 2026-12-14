@@ -8,8 +8,10 @@
 
 #define CGROUP_LIMIT_MAXIMUM   UINT64_MAX   /* written and shown as "max" */
 #define CGROUP_FILE_NOT_ON_ROOT 0x1
+#define CGROUP_FILE_NOTIFIES    0x2   /* open files poll POLLPRI when the content changed since they read it (kernfs notify) */
+#define CGROUP_FILE_DELEGATED   0x4   /* owned by the cgroup directory's owner, so a delegatee may write it */
 
-typedef enum { CGROUP_CONTROLLER_CPU, CGROUP_CONTROLLER_PIDS, CGROUP_CONTROLLER_COUNT } cgroup_controller_index_t;
+typedef enum { CGROUP_CONTROLLER_CPU, CGROUP_CONTROLLER_IO, CGROUP_CONTROLLER_PIDS, CGROUP_CONTROLLER_COUNT } cgroup_controller_index_t;
 
 typedef struct cgroup cgroup_t;
 
@@ -44,6 +46,21 @@ typedef struct cgroup_controller {
     int                (*can_fork)(cgroup_t *cgroup);  /* a new task below cgroup; a negative errno refuses it */
 } cgroup_controller_t;
 
+/* io controller: one entry per block device that has a setting or has seen I/O, sorted by device number. */
+typedef struct cgroup_io_entry {
+    uint32_t device;                       /* vfs_device_encode(major, minor) */
+    uint32_t weight;                       /* 0 = the cgroup default */
+    uint64_t maximum[4];                   /* io.max: read and write bytes per second, read and write operations per second */
+    uint64_t next_free[4];                 /* io.max: monotonic nanoseconds when the next request fits each limit */
+    uint64_t bytes_read, bytes_written, operations_read, operations_written;
+} cgroup_io_entry_t;
+
+typedef struct cgroup_io {
+    uint32_t           default_weight;     /* io.weight "default" */
+    uint32_t           entry_count, entry_capacity;
+    cgroup_io_entry_t *entries;
+} cgroup_io_t;
+
 typedef struct cgroup_pids {
     uint64_t maximum;          /* pids.max */
     uint64_t peak;             /* pids.peak */
@@ -70,6 +87,15 @@ struct cgroup {
     int                  removed;            /* rmdir done; freed with the last reference */
     sched_group_t        cpu;                /* cpu.stat always; cpu.weight and cpu.max with the cpu controller */
     cgroup_pids_t        pids;
+    cgroup_io_t          io;
+    linux_wait_queue_t   event_waiters;      /* pollers of cgroup.events */
+    uint64_t             events_generation;  /* counts changes of cgroup.events */
+    linux_wait_queue_t   freeze_waiters;     /* threads parked by cgroup.freeze */
+    uint32_t             freezing;           /* cgroup.freeze set here or in an ancestor: threads park at their next return to user mode */
+    int                  freeze_requested;   /* cgroup.freeze of this cgroup itself */
+    int                  frozen;             /* cgroup.events "frozen": freezing and every live thread below is parked */
+    uint32_t             parked_count;       /* threads parked here and below */
+    uint64_t             zombie_task_count;  /* charged threads of zombies here and below: they never park */
 };
 
 /* Core (cgroup.c) */
@@ -84,6 +110,12 @@ cgroup_t *cgroup_child_find(cgroup_t *parent, const char *name);
 cgroup_t *cgroup_descendant_next(cgroup_t *position, const cgroup_t *subtree);
 int       cgroup_make(cgroup_t *parent, const char *name, cgroup_t **made);
 int       cgroup_remove(cgroup_t *parent, const char *name);
+int       cgroup_rename(cgroup_t *cgroup, const char *name);
+const cgroup_t *cgroup_common_ancestor(const cgroup_t *first, const cgroup_t *second);
+/* Delegation: whether the caller may move process into destination (Linux cgroup_procs_write_permission). */
+int       cgroup_migration_permitted(const linux_process_t *process, const cgroup_t *destination);
+/* Wakes the pollers of cgroup.events: its content changed. */
+void      cgroup_events_changed(cgroup_t *cgroup);
 /* Directory vnode freed: the cgroup goes too once nothing references it. */
 void      cgroup_directory_released(cgroup_t *cgroup);
 
@@ -98,7 +130,8 @@ int       cgroup_file_name_reserved(const char *name);
 void      cgroup_text_append(cgroup_text_t *text, const char *string);
 void      cgroup_text_append_decimal(cgroup_text_t *text, uint64_t value);
 void      cgroup_text_append_limit(cgroup_text_t *text, uint64_t value);
-void      cgroup_text_append_path(cgroup_text_t *text, const cgroup_t *cgroup);
+/* The path of cgroup from the root of the reader's cgroup namespace (base; NULL = the real root), with "/.." for cgroups outside it. */
+void      cgroup_text_append_path(cgroup_text_t *text, const cgroup_t *cgroup, const cgroup_t *base);
 /* strcmp order of two names. */
 int       cgroup_name_compare(const char *left, const char *right);
 /* Splits the next whitespace-separated word off *command, NUL-terminating it in place; "" at the end. */
@@ -110,6 +143,11 @@ int       cgroup_parse_limit(const char *string, uint64_t *value);
 /* Controllers (cgroup_controllers.c) */
 extern const cgroup_controller_t cgroup_cpu_controller;
 extern const cgroup_controller_t cgroup_pids_controller;
+extern const cgroup_controller_t cgroup_io_controller;
+/* Frees the io settings and counters of cgroup. */
+void      cgroup_io_release(cgroup_t *cgroup);
+/* Starts counting block I/O per cgroup. */
+void      cgroup_io_initialize(void);
 void      cgroup_cpu_stat_show(cgroup_t *cgroup, cgroup_text_t *text);
 void      cgroup_io_pressure_show(cgroup_t *cgroup, cgroup_text_t *text);
 void      cgroup_memory_pressure_show(cgroup_t *cgroup, cgroup_text_t *text);

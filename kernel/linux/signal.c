@@ -1,4 +1,5 @@
 #include "task.h"
+#include "cgroup.h"
 #include "cpu/idt.h"
 #include "cpu/gdt.h"
 #include "cpu/cpu.h"
@@ -171,7 +172,7 @@ void signal_reset_on_exec(linux_process_t *process) {
 
 int signal_deliverable(linux_thread_t *thread) {
     uint64_t pending = thread->pending.mask | thread->process->shared_pending.mask;
-    return (pending & ~(thread->blocked_signals & ~UNBLOCKABLE_SIGNALS)) != 0;
+    return (pending & ~(thread->blocked_signals & ~UNBLOCKABLE_SIGNALS)) != 0 || cgroup_freeze_pending(thread);
 }
 
 int signal_fatal_pending(linux_thread_t *thread) {
@@ -382,6 +383,7 @@ static void return_to_user(trap_frame_t *frame, int from_syscall) {
     linux_thread_t *thread = linux_current_thread();
     if (!thread) return;
     for (;;) {
+        cgroup_freeze_park(thread);
         deliver_signals(thread, frame, from_syscall);
         if (user_register_state_valid(frame)) return;
         from_syscall = RESTART_NONE;

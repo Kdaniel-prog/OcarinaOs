@@ -6,6 +6,7 @@
 
 #define SYMLINK_FOLLOW_MAX      40
 #define ROOT_DEVICE_NUMBER      1
+#define RAMFS_MAGIC             0x858458f6u
 #define DEFAULT_DIRECTORY_PERMISSIONS 0755
 #define DEFAULT_FILE_PERMISSIONS      0644
 #define DEFAULT_DEVICE_PERMISSIONS    0666
@@ -262,6 +263,8 @@ int vfs_mount(const char *path, vnode_t *root) {
     mount->covered       = covered;
     mount->root          = root_entry;
     mount->device_number = ROOT_DEVICE_NUMBER + (uint32_t)mount_count;
+    mount->filesystem_type  = "ramfs";
+    mount->filesystem_magic = RAMFS_MAGIC;
     mount_count++;
     root->mount = mount;
     if (!covered) root_dentry = root_entry;
@@ -270,6 +273,11 @@ int vfs_mount(const char *path, vnode_t *root) {
     serial_puts(path);
     serial_puts("\n");
     return 0;
+}
+
+void vfs_mount_describe(vnode_t *root, const char *type, uint32_t magic) {
+    root->mount->filesystem_type  = type;
+    root->mount->filesystem_magic = magic;
 }
 
 int vfs_mount_count(void) { return mount_count; }

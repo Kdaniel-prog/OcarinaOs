@@ -149,6 +149,8 @@ typedef struct mount {
     struct dentry  *covered;            /* directory hidden by the mount (NULL for "/"), referenced */
     struct dentry  *root;               /* root dentry of this filesystem, referenced */
     uint32_t        device_number;
+    const char     *filesystem_type;   /* name in /proc/self/mountinfo, e.g. "ext4" */
+    uint32_t        filesystem_magic;  /* f_type of statfs */
 } mount_t;
 
 /* Permission policy of the calling personality (docs/security.md, "File permissions"); without one every check passes. */
@@ -168,6 +170,8 @@ int      vfs_set_attributes(vnode_t *vnode, const vfs_attributes_t *attributes);
 void     vfs_init(void);
 /* Mounts the filesystem whose root vnode is root (the mount takes over the caller's reference). */
 int      vfs_mount(const char *path, vnode_t *root);
+/* Names the filesystem of the mount whose root is root (default: ramfs); type is a static string. */
+void     vfs_mount_describe(vnode_t *root, const char *type, uint32_t magic);
 int      vfs_mount_count(void);
 const mount_t *vfs_mount_at(int index);
 

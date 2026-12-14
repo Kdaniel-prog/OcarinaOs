@@ -47,6 +47,8 @@ void linux_syscall_init(void) {
     linux_register_scheduler_syscalls(syscall_table);
     linux_register_io_uring_syscalls(syscall_table);
     linux_register_credential_syscalls(syscall_table);
+    linux_register_cgroup_syscalls(syscall_table);
+    linux_register_filesystem_information_syscalls(syscall_table);
     linux_signal_initialize();
 
     serial_puts("[SYSCALL] Linux syscall interface initialized.\n");

@@ -18,7 +18,8 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise/msync. |
 | `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
 | `futex.c` | FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared) on 256 hashed buckets, `futex_waitv`, robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec; `futex.h` holds the internals shared with `futex_priority_inheritance.c` (LOCK_PI/LOCK_PI2/TRYLOCK_PI/UNLOCK_PI/WAIT_REQUEUE_PI/CMP_REQUEUE_PI) |
-| `cgroup.c/h`, `cgroup_filesystem.c`, `cgroup_controllers.c`, `cgroup_internal.h` | cgroup v2: the hierarchy and membership, the cgroup2 filesystem at `/sys/fs/cgroup` and `/proc/self/cgroup`, the cpu and pids controllers ([cgroup v2](#cgroup-v2)) |
+| `cgroup.c/h`, `cgroup_filesystem.c`, `cgroup_controllers.c`, `cgroup_io.c`, `cgroup_internal.h` | cgroup v2: the hierarchy and membership, the cgroup2 filesystem at `/sys/fs/cgroup` and `/proc/self/cgroup`, freezing, delegation, cgroup namespaces, the cpu, io and pids controllers ([cgroup v2](#cgroup-v2)) |
+| `filesystem_information.c/h` | `statfs`, `fstatfs`, `/proc/self/mountinfo` and `/proc/mounts` ([statfs and mounts](#statfs-and-mounts)) |
 | `ntsync.c/h` | `/dev/ntsync` (char 10:125), Wine's NT synchronization objects ([ntsync](#ntsync)) |
 | `fd.c/h` | Open file descriptions (`open_file_t`, Linux `struct file`: vnode and dentry references, offset, flags; shared by `dup`, `fork` and `SCM_RIGHTS`), growable fd tables with `FD_CLOEXEC` ([Descriptor table](#descriptor-table)), `fd_get_reference` for syscalls that sleep, `file_wait_ready` |
 | `file_syscalls.c` | Files and directories over the VFS, `*at` calls, statx, getdents64, `/proc/self/{exe,cwd,fd/N}` links |
@@ -155,14 +156,37 @@ in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cp
   `cgroup.threads` (moving a single thread to another cgroup is `EOPNOTSUPP`: there are no threaded cgroups),
   `cgroup.controllers`, `cgroup.subtree_control` (`+name`/`-name`; an unknown name is `EINVAL`, a controller the parent
   does not offer `ENOENT`, enabling it in a non-root cgroup with processes or disabling it while a child still enables
-  it `EBUSY`), `cgroup.events` (`populated`, `frozen 0`), `cgroup.type` (`domain`; `threaded` is `EOPNOTSUPP`),
+  it `EBUSY`), `cgroup.events` (`populated` and `frozen`), `cgroup.freeze`, `cgroup.type` (`domain`; `threaded` is `EOPNOTSUPP`),
   `cgroup.max.descendants`, `cgroup.max.depth` (`mkdir` gives `EAGAIN` past them), `cgroup.stat`, `cgroup.kill`
   (`1` sends `SIGKILL` to the subtree, other numbers are `ERANGE`), `cpu.stat`, and the pressure files `io.pressure`,
   `memory.pressure` and `cpu.pressure` (Linux PSI format: `some`/`full` lines with `avg10`, `avg60`, `avg300` and
   `total` in microseconds, from the scheduler's per-group pressure accounting, [scheduler.md](scheduler.md#pressure-psi-kernelschedpressure_groupc);
   read-only, PSI triggers are CGROUP-3). The root has no `cgroup.type`,
-  `cgroup.events`, `cgroup.kill` or controller files. Writing a read-only file, or reading `cgroup.kill`, fails the
-  `open` with `EACCES` (kernfs).
+  `cgroup.events`, `cgroup.freeze`, `cgroup.kill` or controller files except `io.stat`. Writing a read-only file, or reading
+  `cgroup.kill`, fails the `open` with `EACCES` (kernfs).
+- **Change notification:** `cgroup.events` keeps a change counter per cgroup and each open file remembers the counter it
+  last read from offset 0. `poll` returns `POLLPRI | POLLERR` once the counter moved, and the change wakes the
+  pollers through a wait queue (`linux_wait_queue_wake_deferred`, so it works under spinlocks). `populated` changes where
+  the count of live processes below leaves or reaches zero, `frozen` as below. inotify does not exist yet (the systemd
+  that uses it for `cgroup.events` needs the INOTIFY ticket; `poll` is what runc and the cgroup docs name too).
+- **Freezing:** `cgroup.freeze` (`0`/`1`, `ERANGE` otherwise) freezes the cgroup and everything below it, also cgroups
+  made later. Every return to user mode parks the thread of a frozen cgroup on a wait queue (`cgroup_freeze_park`, from
+  the same return path that delivers signals); sleeping threads are woken and running ones interrupted, so each reaches
+  its park. A blocking call that ends early this way returns like a signal interrupted it: `ERESTARTSYS` calls restart
+  after the thaw, the others return `EINTR`. `frozen 1` in `cgroup.events` appears once every live thread below is
+  parked (a zombie's thread never parks and is not counted); `cgroup.kill` still kills a frozen group.
+- **Delegation:** the owner of a cgroup directory (the creator's fsuid and fsgid, changed with `chown`) also owns
+  `cgroup.procs`, `cgroup.threads` and `cgroup.subtree_control`; every other file stays root's. `chown` and `chmod` of
+  a cgroup directory work, on those three files only a change to what they already have succeeds (the ownership
+  follows the directory, so no file can drift from it), anything else is `EPERM`. Moving a process
+  (`cgroup.procs`, `CLONE_INTO_CGROUP`) needs, as in Linux `cgroup_procs_write_permission`, root or the process's
+  own uid, and write permission on the directory of the common ancestor of source and destination (`EACCES`); the
+  credentials are the SEC-8 ones of the calling thread.
+- **rename:** a cgroup can be renamed within its parent (`EEXIST` for a taken or interface-file name, `EIO` for
+  another parent, `ENOTDIR` for an interface file, `EPERM` for the root), like kernfs.
+- **Cgroup namespaces:** `unshare(CLONE_NEWCGROUP)` (`CAP_SYS_ADMIN`, other `unshare` flags are `EINVAL`) makes the
+  caller's cgroup the namespace root; children inherit it. `/proc/self/cgroup` shows paths relative to it, with `/..` for
+  cgroups above it. There is no mount namespace, so `/sys/fs/cgroup` keeps showing the whole tree.
 - **Membership:** a process is on its cgroup's list from creation until it becomes a zombie; `rmdir` fails with
   `EBUSY` while live processes or child cgroups remain. A new process starts in the caller's cgroup, or, with clone3
   `CLONE_INTO_CGROUP` (88-byte `clone_args`), in the cgroup whose directory descriptor it names (`EBADF` for any other
@@ -179,12 +203,39 @@ in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cp
   - **pids:** every thread is charged to its process's cgroup and all ancestors (`pids.current`, `pids.peak`); `fork`
     and `clone` fail with `EAGAIN` where `pids.max` is reached, counted in `pids.events`. A thread stops counting when
     it exits; a process's last thread counts until the zombie is reaped, as in Linux.
-- **Gaps:** no `statfs` (`CGROUP2_SUPER_MAGIC`) and no `/proc/self/mountinfo` entry, no change notification on
-  `cgroup.events`, no `cgroup.freeze`, no io, memory, cpuset or threaded cgroups, no cgroup
-  namespaces or delegation checks, no `rename` (backlog CGROUP-2).
+  - **io:** `io.stat` counts, per whole disk (`MAJOR:MINOR`), the bytes and operations that reached the block layer
+    (`rbytes`, `wbytes`, `rios`, `wios`; `dbytes` and `dios` stay 0) for the cgroup and everything below it. The block
+    layer reports each completed transfer to a hook; the I/O is charged to the cgroup of the calling process, and to the
+    root for kernel threads (page-cache write-back is not attributed to the writer). `io.weight` (`default N`, a bare
+    `N`, or `MAJOR:MINOR N`, 1..10000) and `io.max` (`MAJOR:MINOR rbps= wbps= riops= wiops=`, `max` or a number) accept
+    and show only values for existing disks (`ENODEV` otherwise). `io.max` is enforced: before each transfer the block
+    layer asks the controller for a slot. Every limit (`rbps`, `wbps`, `riops`, `wiops`) of the caller's cgroup and each
+    ancestor admits a request every cost/rate seconds on a virtual-time schedule (the first request goes at once), and
+    the caller sleeps in `sched_block_current` until the latest slot, so nothing spins. `io.weight` is **not enforced**:
+    there is no request queue to share by weight, so it is bookkeeping that systemd can read back (`IOWeight=`).
+- **Namespace creation:** `clone` and `unshare` with `CLONE_NEWCGROUP` (`CAP_SYS_ADMIN`, else `EPERM`); `unshare` with
+  any other flag, and `clone` with any other namespace flag, is `EINVAL` as on a Linux built without those namespaces.
+- **Gaps:** no inotify on `cgroup.events` (the inotify syscalls do not exist: `ENOSYS`; poll only), `io.weight` not
+  enforced, `setns` (`ENOSYS`) and `/proc/<pid>/ns/cgroup` (procfs has only `/proc/self`), the mount view of a cgroup
+  namespace (needs the SEC-12 mount namespaces), PSI triggers on the pressure files (CGROUP-3), no memory, cpuset or
+  threaded cgroups (backlog CGROUP-2).
 Test: `OCARINA-ABI-CGROUP-OK` (hierarchy and errors, `cpu.weight`/`cpu.max` with a throttled child, a group with one
 spinner and a group with eight sharing CPU 0 about 1:1 by `cpu.stat`, `pids.max` refusing a
-fork, `cgroup.kill`, `CLONE_INTO_CGROUP`); the leak test makes and removes a cgroup every iteration.
+fork, `cgroup.kill`, `CLONE_INTO_CGROUP`, `statfs` and `mountinfo`, `POLLPRI` on `cgroup.events` for `populated` and
+`frozen`, a counting child that stops and resumes under `cgroup.freeze` and is still killed while frozen, the io files
+and the root `io.stat` after the mount probe, a uid 1000 delegatee that makes and joins a child cgroup and is refused
+everywhere else, `rename`, `unshare` and `clone` with `CLONE_NEWCGROUP`, `io.max riops=2` stretching four disk reads to over 1.4 s (when a disk is present), and the sequence systemd runs for a service: mount check,
+controllers, unit cgroup with limits, join, events, leave, remove); the leak test makes and removes a cgroup every
+iteration.
+
+## statfs and mounts
+`statfs` and `fstatfs` (`filesystem_information.c`) report the filesystem of the mount a vnode belongs to: `f_type` is the
+mount's magic (`vfs_mount_describe` names a mount: ext4 `0xEF53`, exFAT, NTFS, vfat, cgroup2 `0x63677270`, ramfs
+`0x858458f6` by default; a descriptor without a vnode such as a pipe reports the anonymous-inode magic), `f_namelen` is
+255 and `f_flags` carries `ST_NOSUID | ST_NODEV | ST_NOEXEC` for cgroup2. The filesystems keep no free-space counters,
+so `f_blocks`, `f_bfree`, `f_bavail`, `f_files` and `f_ffree` are 0 (`df` shows 0 sizes). `/proc/self/mountinfo` and
+`/proc/mounts` list the mount table in Linux format (`22 22 0:N / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2
+cgroup2 rw`); the source of a disk mount is `none`, as the mount table does not remember the device yet.
 
 ## Signals
 Each process has 64 `sigaction` slots. Each thread has a mask and a pending set (the process has a shared pending set

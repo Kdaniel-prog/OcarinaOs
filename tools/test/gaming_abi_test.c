@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,7 +13,10 @@
 #include <dirent.h>
 #include <signal.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/vfs.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -46,6 +50,13 @@
 #define CGROUP_ROOT            "/sys/fs/cgroup"
 #define CGROUP_TEST            CGROUP_ROOT "/ocarina-test"
 #define CGROUP_TEST_LINE       "0::/ocarina-test\n"
+#define CGROUP2_SUPER_MAGIC 0x63677270
+#define CGROUP_FREEZE CGROUP_TEST "/freeze"
+#define CGROUP_DELEGATED CGROUP_TEST "/delegated"
+#define CLONE_NEWCGROUP_FLAG 0x02000000
+#define DELEGATE_USER 1000
+#define EVENT_WAIT_MILLISECONDS 2000
+#define FREEZE_OBSERVE_NANOSECONDS 200000000L
 #define CGROUP_FAIR_LIGHT      CGROUP_ROOT "/ocarina-fair-light"
 #define CGROUP_FAIR_HEAVY      CGROUP_ROOT "/ocarina-fair-heavy"
 #define FAIR_HEAVY_SPINNERS    8
@@ -750,15 +761,15 @@ static int directory_lists(const char *path, const char *name) {
 
 static void cgroup_hierarchy_cases(void) {
     EXPECT(text_is("/proc/self/cgroup", "0::/\n"));
-    EXPECT(text_is(CGROUP_ROOT "/cgroup.controllers", "cpu pids\n"));
+    EXPECT(text_is(CGROUP_ROOT "/cgroup.controllers", "cpu io pids\n"));
     EXPECT(access(CGROUP_ROOT "/cgroup.type", F_OK) == -1 && errno == ENOENT);
-    EXPECT(text_write(CGROUP_ROOT "/cgroup.subtree_control", "+cpu +pids") == 0);
-    EXPECT(text_is(CGROUP_ROOT "/cgroup.subtree_control", "cpu pids\n"));
+    EXPECT(text_write(CGROUP_ROOT "/cgroup.subtree_control", "+cpu +io +pids") == 0);
+    EXPECT(text_is(CGROUP_ROOT "/cgroup.subtree_control", "cpu io pids\n"));
     EXPECT(text_write(CGROUP_ROOT "/cgroup.subtree_control", "+nonexistent") == -EINVAL);
     EXPECT(mkdir(CGROUP_TEST, 0755) == 0);
     EXPECT(mkdir(CGROUP_TEST, 0755) == -1 && errno == EEXIST);
     EXPECT(mkdir(CGROUP_TEST "/cgroup.procs", 0755) == -1 && errno == EEXIST);
-    EXPECT(text_is(CGROUP_TEST "/cgroup.controllers", "cpu pids\n") && text_is(CGROUP_TEST "/cgroup.type", "domain\n"));
+    EXPECT(text_is(CGROUP_TEST "/cgroup.controllers", "cpu io pids\n") && text_is(CGROUP_TEST "/cgroup.type", "domain\n"));
     EXPECT(text_is(CGROUP_TEST "/cgroup.events", "populated 0\nfrozen 0\n") && text_is(CGROUP_TEST "/cgroup.procs", ""));
     EXPECT(directory_lists(CGROUP_TEST, "cpu.weight") && directory_lists(CGROUP_TEST, "pids.max") && directory_lists(CGROUP_ROOT, "ocarina-test"));
     EXPECT(text_write(CGROUP_TEST "/cgroup.threads", "0") == -EOPNOTSUPP);
@@ -874,6 +885,243 @@ static void cgroup_member_cases(void) {
     close(report_pipe[0]); close(report_pipe[1]); close(hold_pipe[0]); close(hold_pipe[1]);
 }
 
+/* â”€â”€ cgroup v2 for systemd: statfs, mountinfo, change notification, freeze, io, delegation, rename, namespaces â”€â”€ */
+
+static int mountinfo_lists_cgroup2(void) {
+    char text[4096];
+    int descriptor = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
+    if (descriptor < 0) return 0;
+    ssize_t length = read(descriptor, text, sizeof(text) - 1);
+    close(descriptor);
+    if (length < 0) return 0;
+    text[length] = '\0';
+    return strstr(text, " /sys/fs/cgroup ") && strstr(text, " - cgroup2 cgroup2 ");
+}
+
+static void cgroup_filesystem_cases(void) {
+    struct statfs information, root_information;
+    EXPECT(statfs(CGROUP_ROOT, &information) == 0 && information.f_type == CGROUP2_SUPER_MAGIC);
+    int descriptor = open(CGROUP_TEST "/cgroup.procs", O_RDONLY | O_CLOEXEC);
+    EXPECT(descriptor >= 0 && fstatfs(descriptor, &information) == 0 && information.f_type == CGROUP2_SUPER_MAGIC);
+    close(descriptor);
+    EXPECT(statfs("/", &root_information) == 0 && root_information.f_type != CGROUP2_SUPER_MAGIC);
+    EXPECT(mountinfo_lists_cgroup2());
+}
+
+/* The revents of one POLLPRI poll on a cgroup.events descriptor (0 = nothing within the wait). */
+static int events_poll(int descriptor, int milliseconds) {
+    struct pollfd request = { .fd = descriptor, .events = POLLPRI };
+    return poll(&request, 1, milliseconds) == 1 ? request.revents : 0;
+}
+
+/* Reads cgroup.events from offset 0, which marks the change as seen. */
+static int events_read(int descriptor, char *text, size_t capacity) {
+    ssize_t length = lseek(descriptor, 0, SEEK_SET) == 0 ? read(descriptor, text, capacity - 1) : -1;
+    if (length < 0) return 0;
+    text[length] = '\0';
+    return 1;
+}
+
+/* Waits for POLLPRI wake-ups until cgroup.events shows expected (both lines); 0 when it never does. */
+static int events_wait_for(int descriptor, const char *expected) {
+    char text[TEXT_CAPACITY];
+    for (int attempt = 0; attempt < 8; attempt++) {
+        if (events_read(descriptor, text, sizeof(text)) && strcmp(text, expected) == 0) return 1;
+        if (!(events_poll(descriptor, EVENT_WAIT_MILLISECONDS) & POLLPRI)) return 0;
+    }
+    return 0;
+}
+
+static void pause_nanoseconds(long nanoseconds) {
+    struct timespec duration = { 0, nanoseconds };
+    nanosleep(&duration, NULL);
+}
+
+/* Counts in shared memory inside CGROUP_FREEZE until killed. */
+static pid_t counter_child_start(volatile uint64_t *counter) {
+    pid_t child = fork();
+    if (child != 0) return child;
+    if (text_write(CGROUP_FREEZE "/cgroup.procs", "0") < 0) _exit(1);
+    for (;;) (*counter)++;
+}
+
+/* cgroup.events change notification by poll POLLPRI, and cgroup.freeze: the counting child stops, then runs again. */
+static void cgroup_events_freeze_cases(void) {
+    volatile uint64_t *counter = mmap(NULL, sizeof(*counter), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    EXPECT(counter != MAP_FAILED && mkdir(CGROUP_FREEZE, 0755) == 0);
+    if (counter == MAP_FAILED) return;
+    int events = open(CGROUP_FREEZE "/cgroup.events", O_RDONLY | O_CLOEXEC);
+    EXPECT(events >= 0 && events_poll(events, 0) == 0 && text_is(CGROUP_FREEZE "/cgroup.freeze", "0\n"));
+    pid_t child = counter_child_start(counter);
+    EXPECT(events_wait_for(events, "populated 1\nfrozen 0\n"));
+    EXPECT(events_poll(events, 0) == 0);
+    EXPECT(text_write(CGROUP_FREEZE "/cgroup.freeze", "2") == -ERANGE && text_write(CGROUP_FREEZE "/cgroup.freeze", "x") == -EINVAL);
+    EXPECT(text_write(CGROUP_FREEZE "/cgroup.freeze", "1") == 0 && text_is(CGROUP_FREEZE "/cgroup.freeze", "1\n"));
+    EXPECT(events_wait_for(events, "populated 1\nfrozen 1\n"));
+    uint64_t frozen_count = *counter;
+    pause_nanoseconds(FREEZE_OBSERVE_NANOSECONDS);
+    EXPECT(*counter == frozen_count);
+    EXPECT(text_write(CGROUP_FREEZE "/cgroup.freeze", "0") == 0 && events_wait_for(events, "populated 1\nfrozen 0\n"));
+    pause_nanoseconds(FREEZE_OBSERVE_NANOSECONDS);
+    EXPECT(*counter > frozen_count);
+    EXPECT(text_write(CGROUP_FREEZE "/cgroup.freeze", "1") == 0 && events_wait_for(events, "populated 1\nfrozen 1\n"));
+    EXPECT(text_write(CGROUP_FREEZE "/cgroup.kill", "1") == 0);   /* a frozen group is still killed */
+    int status = 0;
+    EXPECT(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    EXPECT(events_wait_for(events, "populated 0\nfrozen 1\n"));
+    EXPECT(text_write(CGROUP_FREEZE "/cgroup.freeze", "0") == 0 && events_wait_for(events, "populated 0\nfrozen 0\n"));
+    close(events);
+    EXPECT(rmdir(CGROUP_FREEZE) == 0);
+    munmap((void *)counter, sizeof(*counter));
+}
+
+/* io.weight and io.max keep what is written for real devices only; io.stat counts the I/O that reached the disk. */
+static void cgroup_io_cases(void) {
+    EXPECT(text_is(CGROUP_TEST "/io.weight", "default 100\n") && text_is(CGROUP_TEST "/io.max", "") && text_is(CGROUP_TEST "/io.stat", ""));
+    EXPECT(text_write(CGROUP_TEST "/io.weight", "default 200") == 0 && text_is(CGROUP_TEST "/io.weight", "default 200\n"));
+    EXPECT(text_write(CGROUP_TEST "/io.weight", "50") == 0 && text_is(CGROUP_TEST "/io.weight", "default 50\n"));
+    EXPECT(text_write(CGROUP_TEST "/io.weight", "0") == -EINVAL && text_write(CGROUP_TEST "/io.weight", "10001") == -EINVAL);
+    EXPECT(text_write(CGROUP_TEST "/io.weight", "default") == 0 && text_is(CGROUP_TEST "/io.weight", "default 100\n"));
+    EXPECT(text_write(CGROUP_TEST "/io.weight", "7:999 100") == -ENODEV && text_write(CGROUP_TEST "/io.max", "7:999 rbps=100") == -ENODEV);
+    EXPECT(text_write(CGROUP_TEST "/io.max", "nonsense") == -EINVAL && text_write(CGROUP_TEST "/io.stat", "x") == -EACCES);
+    DIR *mounts = opendir("/mnt");
+    int has_disk = 0;
+    for (struct dirent *entry; mounts && (entry = readdir(mounts));) has_disk |= entry->d_name[0] != '.';
+    if (mounts) closedir(mounts);
+    char text[TEXT_CAPACITY * 2];
+    int descriptor = open(CGROUP_ROOT "/io.stat", O_RDONLY | O_CLOEXEC);
+    ssize_t length = descriptor >= 0 ? read(descriptor, text, sizeof(text) - 1) : -1;
+    if (descriptor >= 0) close(descriptor);
+    if (length >= 0) text[length] = '\0';
+    EXPECT(length >= 0 && (!has_disk || (length > 0 && strstr(text, " rbytes="))));   /* the mount probe read the disk as root */
+}
+
+/* A delegatee owns its cgroup: it makes children and moves itself, but nobody else, and it cannot reach the parent. */
+static void cgroup_delegatee_child(int report_pipe, int go_pipe) {
+    char ready = setgid(DELEGATE_USER) == 0 && setuid(DELEGATE_USER) == 0 ? 'Y' : 'N', go;
+    if (write(report_pipe, &ready, 1) != 1 || read(go_pipe, &go, 1) != 1) _exit(1);
+    char parent_text[16];
+    snprintf(parent_text, sizeof(parent_text), "%d", (int)getppid());
+    int made = mkdir(CGROUP_DELEGATED "/unit", 0755) == 0;
+    int joined = text_write(CGROUP_DELEGATED "/unit/cgroup.procs", "0") == 0 && text_is("/proc/self/cgroup", "0::/ocarina-test/delegated/unit\n");
+    int others_refused = text_write(CGROUP_DELEGATED "/unit/cgroup.procs", parent_text) == -EACCES;   /* another user's process */
+    int parent_closed = text_write(CGROUP_ROOT "/cgroup.procs", "0") == -EACCES && text_write(CGROUP_DELEGATED "/cgroup.freeze", "1") == -EACCES;
+    int escaped = text_write(CGROUP_TEST "/cgroup.procs", "0") == -EACCES;   /* needs write access to the common ancestor */
+    int reads_stat = access(CGROUP_DELEGATED "/unit/cgroup.stat", R_OK) == 0;
+    _exit(made && joined && others_refused && parent_closed && escaped && reads_stat ? 0 : 1);
+}
+
+static void cgroup_delegation_cases(void) {
+    EXPECT(mkdir(CGROUP_DELEGATED, 0755) == 0);
+    EXPECT(chown(CGROUP_DELEGATED, DELEGATE_USER, DELEGATE_USER) == 0);
+    EXPECT(chown(CGROUP_DELEGATED "/cgroup.procs", DELEGATE_USER, DELEGATE_USER) == 0);
+    EXPECT(chown(CGROUP_DELEGATED "/cgroup.threads", DELEGATE_USER, DELEGATE_USER) == 0);
+    EXPECT(chown(CGROUP_DELEGATED "/cgroup.subtree_control", DELEGATE_USER, DELEGATE_USER) == 0);
+    EXPECT(chown(CGROUP_DELEGATED "/cgroup.freeze", DELEGATE_USER, DELEGATE_USER) == -1 && errno == EPERM);
+    struct stat status;
+    EXPECT(stat(CGROUP_DELEGATED "/cgroup.procs", &status) == 0 && status.st_uid == DELEGATE_USER);
+    int report_pipe[2], go_pipe[2];
+    if (pipe2(report_pipe, O_CLOEXEC) < 0 || pipe2(go_pipe, O_CLOEXEC) < 0) { EXPECT(0); return; }
+    pid_t child = fork();
+    if (child == 0) cgroup_delegatee_child(report_pipe[1], go_pipe[0]);
+    char ready = 0, go = 'g', text[16];
+    snprintf(text, sizeof(text), "%d", (int)child);
+    EXPECT(read(report_pipe[0], &ready, 1) == 1 && ready == 'Y');
+    EXPECT(text_write(CGROUP_DELEGATED "/cgroup.procs", text) == 0);   /* root hands the delegatee its cgroup */
+    EXPECT(write(go_pipe[1], &go, 1) == 1 && child_exit_code(child) == 0);
+    EXPECT(rmdir(CGROUP_DELEGATED "/unit") == 0 && rmdir(CGROUP_DELEGATED) == 0);
+    close(report_pipe[0]); close(report_pipe[1]); close(go_pipe[0]); close(go_pipe[1]);
+}
+
+static void cgroup_rename_cases(void) {
+    EXPECT(mkdir(CGROUP_TEST "/before", 0755) == 0 && mkdir(CGROUP_TEST "/other", 0755) == 0);
+    EXPECT(rename(CGROUP_TEST "/before", CGROUP_TEST "/after") == 0);
+    EXPECT(directory_lists(CGROUP_TEST, "after") && !directory_lists(CGROUP_TEST, "before"));
+    EXPECT(text_is(CGROUP_TEST "/after/cgroup.controllers", "\n"));
+    EXPECT(rename(CGROUP_TEST "/after", CGROUP_TEST "/other/after") == -1 && errno == EIO);   /* a cgroup keeps its parent */
+    EXPECT(rename(CGROUP_TEST "/after", CGROUP_TEST "/other") == -1);
+    EXPECT(rename(CGROUP_TEST "/cgroup.procs", CGROUP_TEST "/renamed") == -1);
+    EXPECT(rmdir(CGROUP_TEST "/after") == 0 && rmdir(CGROUP_TEST "/other") == 0);
+}
+
+/* The device node of the disk that io.stat of the root names first: "MAJOR:MINOR" in text, its /dev path in path. */
+static int io_disk_find(char *path, char *numbers) {
+    char text[TEXT_CAPACITY * 2];
+    int descriptor = open(CGROUP_ROOT "/io.stat", O_RDONLY | O_CLOEXEC);
+    ssize_t length = descriptor >= 0 ? read(descriptor, text, sizeof(text) - 1) : -1;
+    if (descriptor >= 0) close(descriptor);
+    unsigned int major, minor;
+    if (length <= 0 || (text[length] = '\0', sscanf(text, "%u:%u", &major, &minor) != 2)) return 0;
+    snprintf(numbers, 32, "%u:%u", major, minor);
+    DIR *devices = opendir("/dev");
+    for (struct dirent *entry; devices && (entry = readdir(devices));) {
+        struct stat information;
+        snprintf(path, 300, "/dev/%s", entry->d_name);
+        if (stat(path, &information) == 0 && S_ISBLK(information.st_mode) && information.st_rdev == makedev(major, minor)) { closedir(devices); return 1; }
+    }
+    if (devices) closedir(devices);
+    return 0;
+}
+
+/* io.max riops=2 spaces four uncached reads of the disk at least 1.5 s apart in total, by sleeping. */
+static void cgroup_io_throttle_child(const char *path, const char *numbers) {
+    char limit[64];
+    snprintf(limit, sizeof(limit), "%s riops=2", numbers);
+    int ready = text_write(CGROUP_TEST "/io.max", limit) == 0 && text_write(CGROUP_TEST "/cgroup.procs", "0") == 0;
+    int descriptor = open(path, O_RDONLY | O_CLOEXEC);
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    char sector[512];
+    for (int round = 0; descriptor >= 0 && round < 4; round++) ready &= pread(descriptor, sector, sizeof(sector), (off_t)round * 4096) == (ssize_t)sizeof(sector);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    long elapsed_milliseconds = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+    _exit(ready && descriptor >= 0 && elapsed_milliseconds >= 1400 && elapsed_milliseconds < 5000 ? 0 : 1);
+}
+
+static void cgroup_io_throttle_cases(void) {
+    char path[300], numbers[32];
+    if (!io_disk_find(path, numbers)) return;
+    pid_t child = fork();
+    if (child == 0) cgroup_io_throttle_child(path, numbers);
+    EXPECT(child_exit_code(child) == 0);
+}
+
+/* A cgroup namespace shows paths from its own root and "/.." for cgroups above it. */
+static void cgroup_namespace_child(void) {
+    int joined = text_write(CGROUP_TEST "/cgroup.procs", "0") == 0 && text_is("/proc/self/cgroup", CGROUP_TEST_LINE);
+    pid_t cloned = syscall(SYS_clone, SIGCHLD | CLONE_NEWCGROUP_FLAG, 0, 0, 0, 0);   /* the child's cgroup is its namespace root */
+    if (cloned == 0) _exit(text_is("/proc/self/cgroup", "0::/\n") ? 0 : 1);
+    joined &= cloned > 0 && child_exit_code(cloned) == 0;
+    int unshared = syscall(SYS_unshare, CLONE_NEWCGROUP_FLAG) == 0 && text_is("/proc/self/cgroup", "0::/\n");
+    int above = text_write(CGROUP_ROOT "/cgroup.procs", "0") == 0 && text_is("/proc/self/cgroup", "0::/..\n");
+    int invalid = syscall(SYS_unshare, CLONE_NEWCGROUP_FLAG | CLONE_VM) == -1 && errno == EINVAL;
+    _exit(joined && unshared && above && invalid ? 0 : 1);
+}
+
+static void cgroup_namespace_cases(void) {
+    pid_t child = fork();
+    if (child == 0) cgroup_namespace_child();
+    EXPECT(child_exit_code(child) == 0);
+}
+
+/* The files systemd opens for one service: controllers, the unit cgroup with limits, membership, events, stop and remove. */
+static void cgroup_systemd_sequence(void) {
+    struct statfs information;
+    EXPECT(statfs(CGROUP_ROOT, &information) == 0 && information.f_type == CGROUP2_SUPER_MAGIC && mountinfo_lists_cgroup2());
+    EXPECT(text_is("/proc/self/cgroup", "0::/\n") && text_is(CGROUP_ROOT "/cgroup.controllers", "cpu io pids\n"));
+    EXPECT(text_write(CGROUP_TEST "/cgroup.subtree_control", "+cpu +io +pids") == 0);
+    EXPECT(mkdir(CGROUP_TEST "/unit.service", 0755) == 0);
+    EXPECT(text_write(CGROUP_TEST "/unit.service/cpu.weight", "200") == 0 && text_write(CGROUP_TEST "/unit.service/io.weight", "default 300") == 0);
+    EXPECT(text_write(CGROUP_TEST "/unit.service/pids.max", "100") == 0 && text_write(CGROUP_TEST "/unit.service/cgroup.freeze", "0") == 0);
+    int events = open(CGROUP_TEST "/unit.service/cgroup.events", O_RDONLY | O_CLOEXEC);
+    EXPECT(events >= 0 && text_write(CGROUP_TEST "/unit.service/cgroup.procs", "0") == 0);
+    EXPECT(events_wait_for(events, "populated 1\nfrozen 0\n"));
+    EXPECT(text_write(CGROUP_ROOT "/cgroup.procs", "0") == 0 && events_wait_for(events, "populated 0\nfrozen 0\n"));
+    EXPECT(rmdir(CGROUP_TEST "/unit.service") == 0);
+    EXPECT(text_write(CGROUP_TEST "/cgroup.subtree_control", "-cpu -io -pids") == 0);
+    close(events);
+}
+
 /* clone3 CLONE_INTO_CGROUP starts the child in the cgroup the descriptor names. */
 static void cgroup_clone_into_cases(void) {
     int directory = open(CGROUP_TEST, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -898,8 +1146,16 @@ static void test_cgroup(void) {
     cgroup_fairness_case();
     cgroup_member_cases();
     cgroup_clone_into_cases();
+    cgroup_filesystem_cases();
+    cgroup_events_freeze_cases();
+    cgroup_io_cases();
+    cgroup_io_throttle_cases();
+    cgroup_delegation_cases();
+    cgroup_rename_cases();
+    cgroup_namespace_cases();
+    cgroup_systemd_sequence();
     EXPECT(rmdir(CGROUP_TEST) == 0 && !directory_lists(CGROUP_ROOT, "ocarina-test"));
-    EXPECT(text_write(CGROUP_ROOT "/cgroup.subtree_control", "-cpu -pids") == 0 && text_is(CGROUP_ROOT "/cgroup.subtree_control", "\n"));
+    EXPECT(text_write(CGROUP_ROOT "/cgroup.subtree_control", "-cpu -io -pids") == 0 && text_is(CGROUP_ROOT "/cgroup.subtree_control", "\n"));
     report("CGROUP", checks_passed);
 }
 

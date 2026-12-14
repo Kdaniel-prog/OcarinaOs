@@ -15,7 +15,7 @@
 #define CLONE_SUPPORTED_FLAGS (CSIGNAL | CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_PTRACE | CLONE_VFORK | \
                                CLONE_PARENT | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | \
                                CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_UNTRACED | CLONE_CHILD_SETTID | CLONE_IO | \
-                               CLONE_INTO_CGROUP)
+                               CLONE_INTO_CGROUP | CLONE_NEWCGROUP)
 #define RUSAGE_SELF     0
 #define RUSAGE_CHILDREN (-1)
 #define RUSAGE_THREAD   1
@@ -61,13 +61,14 @@ typedef struct clone_request {
     int      cgroup;        /* CLONE_INTO_CGROUP: descriptor of the cgroup directory */
 } clone_request_t;
 
-/* The new process starts in the caller's cgroup, or in the one CLONE_INTO_CGROUP names. */
+/* The new process starts in the caller's cgroup, or in the one CLONE_INTO_CGROUP names; CLONE_NEWCGROUP makes that cgroup its namespace root. */
 static linux_process_t *child_process_create(linux_process_t *parent, const clone_request_t *request, int64_t *error) {
     uint64_t flags = request->flags;
     linux_process_t *target = linux_process_create((flags & CLONE_PARENT) && parent->parent ? parent->parent : parent);
     if (!target) { *error = -ENOMEM; return NULL; }
     cgroup_process_create(target, parent);
     *error = (flags & CLONE_INTO_CGROUP) ? cgroup_process_clone_into(target, request->cgroup, 0) : 0;
+    if (*error == 0 && (flags & CLONE_NEWCGROUP)) *error = cgroup_namespace_unshare(target);
     if (*error == 0 && setup_child_process(parent, target, flags) < 0) *error = -ENOMEM;
     if (*error == 0) return target;
     linux_process_release(target);

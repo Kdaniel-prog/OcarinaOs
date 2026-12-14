@@ -1,10 +1,11 @@
 /* kernel/linux/cgroup.c — cgroup v2 core: the hierarchy, membership, task charges and the cgroup.* files; see docs/linux-abi.md ("cgroup v2"). */
 #include "cgroup_internal.h"
 #include "../../kernel/mm/heap.h"
+#include "credentials.h"
 
 #define ALL_CONTROLLERS ((1u << CGROUP_CONTROLLER_COUNT) - 1)
 
-const cgroup_controller_t *const cgroup_controllers[CGROUP_CONTROLLER_COUNT] = { &cgroup_cpu_controller, &cgroup_pids_controller };
+const cgroup_controller_t *const cgroup_controllers[CGROUP_CONTROLLER_COUNT] = { &cgroup_cpu_controller, &cgroup_io_controller, &cgroup_pids_controller };
 
 static cgroup_t root_cgroup;
 
@@ -50,6 +51,8 @@ static void cgroup_free(cgroup_t *cgroup) {
     cgroup_t *parent = cgroup->parent;
     for (cgroup_t *ancestor = parent; ancestor; ancestor = ancestor->parent) ancestor->dying_descendant_count--;
     sched_group_destroy(&cgroup->cpu);
+    cgroup_io_release(cgroup);
+    linux_wait_queue_destroy(&cgroup->event_waiters);
     kfree(cgroup->name_node.name);
     kfree(cgroup);
     cgroup_put(parent);
@@ -94,6 +97,8 @@ static int name_valid(const char *name) {
     return 1;
 }
 
+static void frozen_refresh(cgroup_t *cgroup);
+
 int cgroup_make(cgroup_t *parent, const char *name, cgroup_t **made) {
     if (parent->removed) return -ENOENT;
     if (!name_valid(name)) return -EINVAL;
@@ -116,7 +121,24 @@ int cgroup_make(cgroup_t *parent, const char *name, cgroup_t **made) {
     for (cgroup_t *ancestor = parent; ancestor; ancestor = ancestor->parent) ancestor->descendant_count++;
     for (uint32_t index = 0; index < CGROUP_CONTROLLER_COUNT; index++)
         if ((cgroup->controllers & (1u << index)) && cgroup_controllers[index]->enable) cgroup_controllers[index]->enable(cgroup);
+    cgroup->freezing = parent->freezing;
+    frozen_refresh(cgroup);
     *made = cgroup;
+    return 0;
+}
+
+/* Linux cgroup_rename: a cgroup keeps its parent and takes a free name. */
+int cgroup_rename(cgroup_t *cgroup, const char *name) {
+    if (!cgroup->parent) return -EPERM;
+    if (cgroup_name_compare(cgroup->name_node.name, name) == 0) return 0;
+    if (!name_valid(name)) return -EINVAL;
+    if (cgroup_child_find(cgroup->parent, name) || cgroup_file_name_reserved(name)) return -EEXIST;
+    char *copy = name_duplicate(name);
+    if (!copy) return -ENOMEM;
+    balanced_tree_remove(&cgroup->parent->children_by_name, &cgroup->name_node.tree_node);
+    kfree(cgroup->name_node.name);
+    cgroup->name_node.name = copy;
+    balanced_tree_insert(&cgroup->parent->children_by_name, &cgroup->name_node.tree_node);
     return 0;
 }
 
@@ -138,15 +160,48 @@ int cgroup_remove(cgroup_t *parent, const char *name) {
 
 /* ── Membership and task charges ─────────────────────────────────────── */
 
+void cgroup_events_changed(cgroup_t *cgroup) {
+    cgroup->events_generation++;
+    linux_wait_queue_wake_deferred(&cgroup->event_waiters, POLLPRI);
+}
+
+/* cgroup.events "populated" changes where a count leaves or reaches zero. */
 static void populated_adjust(cgroup_t *cgroup, int delta) {
-    for (; cgroup; cgroup = cgroup->parent) cgroup->populated_count = (uint32_t)((int)cgroup->populated_count + delta);
+    for (; cgroup; cgroup = cgroup->parent) {
+        int was_populated = cgroup->populated_count != 0;
+        cgroup->populated_count = (uint32_t)((int)cgroup->populated_count + delta);
+        if (was_populated != (cgroup->populated_count != 0)) cgroup_events_changed(cgroup);
+    }
+}
+
+/* Linux cgroup_update_frozen: frozen means freezing with every live thread below parked; each change is an event. */
+static void frozen_refresh_one(cgroup_t *cgroup) {
+    int frozen = cgroup->freezing && cgroup->task_count - cgroup->zombie_task_count == cgroup->parked_count;
+    if (frozen == cgroup->frozen) return;
+    cgroup->frozen = frozen;
+    cgroup_events_changed(cgroup);
+}
+
+static void frozen_refresh(cgroup_t *cgroup) {
+    for (; cgroup; cgroup = cgroup->parent) frozen_refresh_one(cgroup);
 }
 
 static void tasks_adjust(cgroup_t *cgroup, int64_t delta) {
-    for (; cgroup; cgroup = cgroup->parent) {
-        cgroup->task_count = (uint64_t)((int64_t)cgroup->task_count + delta);
-        if (cgroup->task_count > cgroup->pids.peak) cgroup->pids.peak = cgroup->task_count;
+    for (cgroup_t *level = cgroup; level; level = level->parent) {
+        level->task_count = (uint64_t)((int64_t)level->task_count + delta);
+        if (level->task_count > level->pids.peak) level->pids.peak = level->task_count;
     }
+    frozen_refresh(cgroup);
+}
+
+static void zombie_tasks_adjust(cgroup_t *cgroup, int64_t delta) {
+    for (cgroup_t *level = cgroup; level; level = level->parent) level->zombie_task_count = (uint64_t)((int64_t)level->zombie_task_count + delta);
+    frozen_refresh(cgroup);
+}
+
+static void parked_adjust(cgroup_t *cgroup, int delta) {
+    for (cgroup_t *level = cgroup; level; level = level->parent) level->parked_count = (uint32_t)((int)level->parked_count + delta);
+    frozen_refresh(cgroup);
 }
 
 static void member_link(linux_process_t *process, cgroup_t *cgroup) {
@@ -189,6 +244,7 @@ static void process_migrate(linux_process_t *process, cgroup_t *destination) {
     tasks_adjust(destination, process->cgroup_tasks);
     for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
         if (thread->state != THREAD_DEAD) sched_set_group(thread, &destination->cpu);
+    if (source->parked_count) linux_wait_queue_wake_all(&source->freeze_waiters);   /* parked threads re-check their new cgroup */
     cgroup_put(source);
 }
 
@@ -196,6 +252,8 @@ void cgroup_process_create(linux_process_t *process, linux_process_t *parent) {
     cgroup_t *cgroup = parent ? parent->cgroup : &root_cgroup;
     cgroup_get(cgroup);
     process->cgroup = cgroup;
+    process->cgroup_namespace = parent ? parent->cgroup_namespace : NULL;
+    if (process->cgroup_namespace) cgroup_get(process->cgroup_namespace);
     member_link(process, cgroup);
 }
 
@@ -205,16 +263,19 @@ int cgroup_process_clone_into(linux_process_t *process, int descriptor, int same
     if (same_process) return destination == process->cgroup ? 0 : -EOPNOTSUPP;   /* no threaded cgroups */
     int vetted = destination_vet(destination);
     if (vetted < 0) return vetted;
+    if ((vetted = cgroup_migration_permitted(process, destination)) < 0) return vetted;
     process_migrate(process, destination);
     return 0;
 }
 
 void cgroup_process_exit(linux_process_t *process) {
     if (process->cgroup_member) member_unlink(process);
+    zombie_tasks_adjust(process->cgroup, process->cgroup_tasks);
 }
 
 void cgroup_process_reap(linux_process_t *process) {
     if (!process->cgroup || !process->cgroup_tasks) return;
+    if (process->zombie) zombie_tasks_adjust(process->cgroup, -(int64_t)process->cgroup_tasks);
     tasks_adjust(process->cgroup, -(int64_t)process->cgroup_tasks);
     process->cgroup_tasks = 0;
 }
@@ -222,6 +283,8 @@ void cgroup_process_reap(linux_process_t *process) {
 void cgroup_process_release(linux_process_t *process) {
     if (!process->cgroup) return;
     if (process->cgroup_member) member_unlink(process);
+    if (process->cgroup_namespace) cgroup_put(process->cgroup_namespace);
+    process->cgroup_namespace = NULL;
     cgroup_put(process->cgroup);
     process->cgroup = NULL;
 }
@@ -247,6 +310,84 @@ void cgroup_thread_attach(linux_process_t *process, thread_t *thread) {
     sched_set_group(thread, &process->cgroup->cpu);
 }
 
+/* ── cgroup.freeze ───────────────────────────────────────────────────── */
+
+int cgroup_freeze_pending(const linux_thread_t *thread) { return thread->process->cgroup->freezing != 0; }
+
+void cgroup_freeze_park(linux_thread_t *thread) {
+    linux_process_t *process = thread->process;
+    while (process->cgroup->freezing && !signal_fatal_pending(thread)) {
+        cgroup_t *cgroup = process->cgroup;
+        cgroup_get(cgroup);
+        parked_adjust(cgroup, 1);
+        linux_wait_queue_sleep_killable(&cgroup->freeze_waiters);
+        parked_adjust(cgroup, -1);
+        cgroup_put(cgroup);
+    }
+}
+
+/* Sleeping threads end their call early and running ones are interrupted, so every thread reaches its park. */
+static void freeze_kick(const cgroup_t *cgroup) {
+    for (const linux_process_t *process = cgroup->processes; process; process = process->cgroup_next)
+        for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
+            if (thread->state == THREAD_DEAD || !thread->linux_thread) continue;
+            if (thread->linux_thread->sleeping) sched_wake(thread);
+            else if (thread->on_cpu) sched_request_reschedule(thread->cpu);
+        }
+}
+
+/* delta +1 freezes the subtree (a frozen ancestor counts too), -1 thaws it; the walk is pre-order over the subtree only. */
+static void freeze_subtree(cgroup_t *subtree, int delta) {
+    for (cgroup_t *position = subtree; position; position = cgroup_descendant_next(position, subtree)) {
+        position->freezing = (uint32_t)((int)position->freezing + delta);
+        if (delta > 0) freeze_kick(position);
+        else linux_wait_queue_wake_all(&position->freeze_waiters);
+        frozen_refresh_one(position);
+    }
+    frozen_refresh(subtree->parent);
+}
+
+/* ── Delegation and namespaces ───────────────────────────────────────── */
+
+static const credentials_t *process_credentials(const linux_process_t *process) {
+    for (const thread_t *thread = process->process->threads; thread; thread = thread->process_next)
+        if (thread->state != THREAD_DEAD && thread->linux_thread) return thread->linux_thread->credentials;
+    return current_credentials();
+}
+
+const cgroup_t *cgroup_common_ancestor(const cgroup_t *first, const cgroup_t *second) {
+    while (first->depth > second->depth) first = first->parent;
+    while (second->depth > first->depth) second = second->parent;
+    while (first != second) { first = first->parent; second = second->parent; }
+    return first;
+}
+
+/* Linux cgroup_procs_write_permission: root or the owner of the process, and write access to the common ancestor's cgroup.procs. */
+int cgroup_migration_permitted(const linux_process_t *process, const cgroup_t *destination) {
+    const credentials_t *caller = current_credentials(), *owner = process_credentials(process);
+    if (caller->euid != 0 && caller->euid != owner->uid && caller->euid != owner->suid) return -EACCES;
+    const cgroup_t *ancestor = cgroup_common_ancestor(process->cgroup, destination);
+    return vfs_permission(&ancestor->directory, VFS_MAY_WRITE) < 0 ? -EACCES : 0;
+}
+
+cgroup_t *cgroup_namespace_root(const linux_process_t *process) { return process->cgroup_namespace; }
+
+int cgroup_namespace_unshare(linux_process_t *process) {
+    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
+    cgroup_get(process->cgroup);
+    if (process->cgroup_namespace) cgroup_put(process->cgroup_namespace);
+    process->cgroup_namespace = process->cgroup;
+    return 0;
+}
+
+/* Only cgroup namespaces exist; the other namespace kinds are SEC-12. */
+static int64_t sys_unshare(uint64_t flags) {
+    if (flags & ~CLONE_NEWCGROUP) return -EINVAL;
+    return flags ? cgroup_namespace_unshare(linux_current_process()) : 0;
+}
+
+void linux_register_cgroup_syscalls(syscall_fn_t *table) { SYSCALL(table, 272, sys_unshare); }
+
 /* ── cgroup.procs and cgroup.threads ─────────────────────────────────── */
 
 static void procs_show(cgroup_t *cgroup, cgroup_text_t *text) {
@@ -270,9 +411,10 @@ static int procs_write(cgroup_t *cgroup, char *command) {
     uint64_t pid;
     if (cgroup_parse_decimal(command, &pid) < 0) return -EINVAL;
     linux_process_t *process = process_named(pid);
-    if (!process) return -ESRCH;
+    if (!process || process->zombie) return -ESRCH;
     int vetted = destination_vet(cgroup);
     if (vetted < 0) return vetted;
+    if ((vetted = cgroup_migration_permitted(process, cgroup)) < 0) return vetted;
     process_migrate(process, cgroup);
     return 0;
 }
@@ -369,7 +511,21 @@ static int subtree_control_write(cgroup_t *cgroup, char *command) {
 
 static void events_show(cgroup_t *cgroup, cgroup_text_t *text) {
     cgroup_text_append(text, cgroup->populated_count ? "populated 1\n" : "populated 0\n");
-    cgroup_text_append(text, "frozen 0\n");
+    cgroup_text_append(text, cgroup->frozen ? "frozen 1\n" : "frozen 0\n");
+}
+
+static void freeze_show(cgroup_t *cgroup, cgroup_text_t *text) { cgroup_text_append(text, cgroup->freeze_requested ? "1\n" : "0\n"); }
+
+/* Linux cgroup_freeze_write: 0 or 1, anything else ERANGE. */
+static int freeze_write(cgroup_t *cgroup, char *command) {
+    uint64_t value;
+    int parsed = cgroup_parse_decimal(command, &value);
+    if (parsed < 0) return parsed == -ERANGE ? -ERANGE : -EINVAL;
+    if (value > 1) return -ERANGE;
+    if ((int)value == cgroup->freeze_requested) return 0;
+    cgroup->freeze_requested = (int)value;
+    freeze_subtree(cgroup, value ? 1 : -1);
+    return 0;
 }
 
 static void type_show(cgroup_t *cgroup, cgroup_text_t *text) {
@@ -423,14 +579,15 @@ static int kill_write(cgroup_t *cgroup, char *command) {
 /* Linux cgroup_base_files order, then the pressure files (cgroup_psi_files). */
 const cgroup_file_t cgroup_core_files[] = {
     { "cgroup.type",             CGROUP_FILE_NOT_ON_ROOT, type_show,                type_write },
-    { "cgroup.procs",            0,                       procs_show,               procs_write },
-    { "cgroup.threads",          0,                       threads_show,             threads_write },
+    { "cgroup.procs",            CGROUP_FILE_DELEGATED,   procs_show,               procs_write },
+    { "cgroup.threads",          CGROUP_FILE_DELEGATED,   threads_show,             threads_write },
     { "cgroup.controllers",      0,                       controllers_show,         NULL },
-    { "cgroup.subtree_control",  0,                       subtree_control_show,     subtree_control_write },
-    { "cgroup.events",           CGROUP_FILE_NOT_ON_ROOT, events_show,              NULL },
+    { "cgroup.subtree_control",  CGROUP_FILE_DELEGATED,   subtree_control_show,     subtree_control_write },
+    { "cgroup.events",           CGROUP_FILE_NOT_ON_ROOT | CGROUP_FILE_NOTIFIES, events_show, NULL },
     { "cgroup.max.descendants",  0,                       maximum_descendants_show, maximum_descendants_write },
     { "cgroup.max.depth",        0,                       maximum_depth_show,       maximum_depth_write },
     { "cgroup.stat",             0,                       stat_show,                NULL },
+    { "cgroup.freeze",           CGROUP_FILE_NOT_ON_ROOT, freeze_show,              freeze_write },
     { "cgroup.kill",             CGROUP_FILE_NOT_ON_ROOT, NULL,                     kill_write },
     { "cpu.stat",                0,                       cgroup_cpu_stat_show,     NULL },
     { "io.pressure",             0,                       cgroup_io_pressure_show,  NULL },
@@ -442,5 +599,7 @@ const uint32_t cgroup_core_file_count = sizeof(cgroup_core_files) / sizeof(cgrou
 void cgroup_initialize(void) {
     sched_group_initialize(&root_cgroup.cpu, NULL);
     hierarchy_initialize(&root_cgroup, NULL);
+    cgroup_io_release(&root_cgroup);
+    cgroup_io_initialize();
     cgroup_filesystem_initialize(&root_cgroup);
 }
