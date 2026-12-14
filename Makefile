@@ -134,6 +134,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/mm/user_memory.c \
             kernel/mm/page_runs.c \
             kernel/sched/sched.c \
+            kernel/sched/pressure_group.c \
             kernel/sched/process.c \
             kernel/sched/timer.c \
             kernel/sched/utilization.c \

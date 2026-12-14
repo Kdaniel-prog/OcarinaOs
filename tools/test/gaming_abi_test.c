@@ -46,6 +46,10 @@
 #define CGROUP_ROOT            "/sys/fs/cgroup"
 #define CGROUP_TEST            CGROUP_ROOT "/ocarina-test"
 #define CGROUP_TEST_LINE       "0::/ocarina-test\n"
+#define CGROUP_FAIR_LIGHT      CGROUP_ROOT "/ocarina-fair-light"
+#define CGROUP_FAIR_HEAVY      CGROUP_ROOT "/ocarina-fair-heavy"
+#define FAIR_HEAVY_SPINNERS    8
+#define FAIR_SPIN_NANOSECONDS  800000000L
 #define CLONE_INTO_CGROUP      0x200000000ULL
 #define CLONE_ARGS_SIZE_VER0   64
 #define TEXT_CAPACITY          256
@@ -783,6 +787,44 @@ static void cgroup_throttle_case(void) {
     EXPECT(text_write(CGROUP_TEST "/cpu.max", "max 100000") == 0);
 }
 
+static long nanoseconds_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * NANOSECONDS_PER_SECOND + now.tv_nsec;
+}
+
+/* A spinner pinned to CPU 0 in group until the shared end time. */
+static pid_t fair_spinner_start(const char *group, long end) {
+    pid_t child = fork();
+    if (child != 0) return child;
+    cpu_set_t first_cpu;
+    CPU_ZERO(&first_cpu);
+    CPU_SET(0, &first_cpu);
+    char procs[TEXT_CAPACITY];
+    snprintf(procs, sizeof(procs), "%s/cgroup.procs", group);
+    if (sched_setaffinity(0, sizeof(first_cpu), &first_cpu) < 0 || text_write(procs, "0") < 0) _exit(1);
+    spin_for(end - nanoseconds_now());
+    _exit(0);
+}
+
+/* Group scheduling: a group with one spinner and a group with eight get about the same CPU time on one CPU. */
+static void cgroup_fairness_case(void) {
+    EXPECT(mkdir(CGROUP_FAIR_LIGHT, 0755) == 0 && mkdir(CGROUP_FAIR_HEAVY, 0755) == 0);
+    long end = nanoseconds_now() + FAIR_SPIN_NANOSECONDS;
+    pid_t children[FAIR_HEAVY_SPINNERS + 1];
+    children[0] = fair_spinner_start(CGROUP_FAIR_LIGHT, end);
+    for (int index = 1; index <= FAIR_HEAVY_SPINNERS; index++) children[index] = fair_spinner_start(CGROUP_FAIR_HEAVY, end);
+    for (int index = 0; index <= FAIR_HEAVY_SPINNERS; index++) EXPECT(child_exit_code(children[index]) == 0);
+    long long light = keyed_value(CGROUP_FAIR_LIGHT "/cpu.stat", "usage_usec");
+    long long heavy = keyed_value(CGROUP_FAIR_HEAVY "/cpu.stat", "usage_usec");
+    int fair = light > 0 && heavy > 0 && light * 2 > heavy && heavy * 2 > light;
+    if (!fair && checks_passed) {
+        checks_passed = 0;
+        snprintf(detail, sizeof(detail), "group fairness: one spinner %lld us, eight spinners %lld us", light, heavy);
+    }
+    EXPECT(rmdir(CGROUP_FAIR_LIGHT) == 0 && rmdir(CGROUP_FAIR_HEAVY) == 0);
+}
+
 /* The child joins, hits pids.max and reports over the pipe; the parent checks membership, then cgroup.kill ends it. */
 static void cgroup_member_child(int report_pipe, int hold_pipe) {
     int joined = text_write(CGROUP_TEST "/cgroup.procs", "0") == 0 && text_is("/proc/self/cgroup", CGROUP_TEST_LINE);
@@ -837,6 +879,7 @@ static void test_cgroup(void) {
     cgroup_hierarchy_cases();
     cgroup_cpu_cases();
     cgroup_throttle_case();
+    cgroup_fairness_case();
     cgroup_member_cases();
     cgroup_clone_into_cases();
     EXPECT(rmdir(CGROUP_TEST) == 0 && !directory_lists(CGROUP_ROOT, "ocarina-test"));

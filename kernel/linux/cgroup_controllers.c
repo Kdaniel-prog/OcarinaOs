@@ -18,17 +18,8 @@ static uint64_t divide_rounded(uint64_t dividend, uint64_t divisor) { return (di
 
 /* ── cpu ─────────────────────────────────────────────────────────────── */
 
-void cgroup_cpu_reweight(cgroup_t *subtree) {
-    for (cgroup_t *cgroup = subtree; cgroup; cgroup = cgroup_descendant_next(cgroup, subtree))
-        for (linux_process_t *process = cgroup->processes; process; process = process->cgroup_next)
-            for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
-                if (thread->state != THREAD_DEAD) sched_set_group(thread, thread->group);
-}
-
 static void weight_set(cgroup_t *cgroup, uint32_t weight) {
-    if (cgroup->cpu.weight == weight) return;
-    cgroup->cpu.weight = weight;
-    cgroup_cpu_reweight(cgroup);
+    if (cgroup->cpu.weight != weight) sched_group_set_weight(&cgroup->cpu, weight);
 }
 
 /* Linux sched_weight_to_cgroup: 1024 is cpu.weight 100. */

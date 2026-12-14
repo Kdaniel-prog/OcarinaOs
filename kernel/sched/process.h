@@ -38,6 +38,20 @@ struct linux_process;
 struct linux_thread;
 struct handle_table;
 struct sched_group;
+struct sched_queue;
+
+// A thread, or a cgroup's stand-in on one CPU, in the EEVDF tree of its parent queue (Linux sched_entity).
+typedef struct sched_entity {
+    balanced_tree_node_t node;            // in queue->ready while runnable, running included
+    int64_t         vruntime;             // virtual runtime (nanoseconds scaled by NICE_0_WEIGHT / weight)
+    int64_t         virtual_deadline;
+    int64_t         subtree_minimum_vruntime;
+    int64_t         lag;                  // saved when the entity leaves its queue
+    uint32_t        weight;
+    uint32_t        queued;
+    struct sched_queue *queue;            // where it is queued
+    struct sched_queue *owned;            // a group entity's own queue on this CPU; NULL for a thread
+} sched_entity_t;
 
 // ── Thread Control Block ──────────────────────────────────────────────────────
 
@@ -62,20 +76,15 @@ typedef struct thread {
     volatile uint32_t cpu;                // run queue the thread belongs to
     volatile uint32_t on_cpu;             // running or still being switched away from
     volatile uint32_t wakeup_pending;     // a wake-up arrived; the next block returns at once
-    uint32_t        queued;               // in a run queue's ready tree
     uint32_t        migrate_after_switch; // runnable but not allowed on the CPU it ran on
     int32_t         nice;
-    uint32_t        weight;
     uint64_t        affinity_mask;        // bit n = may run on CPU n
-    int64_t         vruntime;             // virtual runtime (nanoseconds scaled by NICE_0_WEIGHT / weight)
-    int64_t         virtual_deadline;
-    int64_t         subtree_minimum_vruntime;
-    int64_t         lag;                  // saved when the thread leaves a run queue
+    sched_entity_t  entity;               // queued while runnable (READY or RUNNING)
+    uint32_t        pressure_flags;       // PRESSURE_TASK_* states counted in its groups (pressure.c)
     uint64_t        execution_start;      // monotonic time the current run started
     uint64_t        runtime_nanoseconds;  // total CPU time
     struct sched_group *group;            // CPU group (cgroup cpu controller), NULL for kernel threads
     uint64_t        throttle_deadline;    // its group ran out of cpu.max quota: sleep until then on the way to user mode
-    balanced_tree_node_t run_queue_node;
     timer_event_t   sleep_timer;          // deadline of sched_block_current
     uint32_t        kernel_lock_depth;
     struct thread  *kernel_lock_next;

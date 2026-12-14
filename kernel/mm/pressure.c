@@ -16,8 +16,6 @@
 #define TRIGGER_MAXIMUM             32
 #define KIND_NAME_LENGTH            4
 
-typedef enum { PRESSURE_SOME, PRESSURE_FULL, PRESSURE_KIND_COUNT } pressure_kind_t;
-
 static const uint64_t decay[AVERAGE_COUNT] = { 1677, 1981, 2034 };   /* Linux EXP_10s, EXP_60s, EXP_300s */
 static const char *const kind_names[PRESSURE_KIND_COUNT] = { "some", "full" };
 static const char *const average_names[AVERAGE_COUNT] = { " avg10=", " avg60=", " avg300=" };
@@ -111,6 +109,7 @@ void pressure_stall_begin(void) {
     if (stalled_threads++ == 0) states[PRESSURE_SOME].since = now;
     full_state_set(now);
     spinlock_release_restore(&pressure_lock, flags);
+    sched_pressure_stall_begin(PRESSURE_MEMORY);   // the thread's cgroup counts the stall too
 }
 
 void pressure_stall_end(void) {
@@ -125,6 +124,7 @@ void pressure_stall_end(void) {
     averages_update(now);
     int fired = triggers_update(now);
     spinlock_release_restore(&pressure_lock, flags);
+    sched_pressure_stall_end(PRESSURE_MEMORY);
     if (fired && trigger_notify) trigger_notify();
 }
 

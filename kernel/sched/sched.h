@@ -3,6 +3,7 @@
 #include "process.h"
 #include "cpu/spinlock.h"
 #include "cpu/trap_frame.h"
+#include "pressure_group.h"
 
 #define SCHED_NICE_MINIMUM (-20)
 #define SCHED_NICE_MAXIMUM 19
@@ -43,25 +44,55 @@ void     sched_set_nice(thread_t *thread, int nice);
 /* Linux sched_prio_to_weight for nice (clamped to -20..19). */
 uint32_t sched_nice_weight(int nice);
 
-/* CPU group of a cgroup: weight scaling and cpu.max bandwidth (see docs/scheduler.md, "CPU groups"). */
+/* EEVDF queue of entities: a CPU's root queue, or one group's queue on one CPU (Linux cfs_rq). */
+typedef struct sched_queue {
+    balanced_tree_t     ready;                // queued entities, the running path included, by virtual deadline
+    uint64_t            total_weight;
+    int64_t             weighted_vruntime;    // sum of weight * (vruntime - zero_vruntime)
+    int64_t             zero_vruntime;
+    uint32_t            entity_count;
+    uint32_t            thread_count;         // runnable threads here and below (Linux h_nr_running)
+    uint32_t            depth;                // 0 for a CPU's root queue
+    struct sched_queue *parent;               // NULL for a root queue
+    sched_entity_t     *entity;               // the group entity standing for this queue in parent
+    struct sched_group *group;
+} sched_queue_t;
+
+typedef struct {
+    sched_entity_t entity;
+    sched_queue_t  queue;
+} sched_group_cpu_t;
+
+/* CPU group of a cgroup: hierarchical EEVDF entities, cpu.max bandwidth and pressure (see docs/scheduler.md, "CPU groups"). */
 typedef struct sched_group {
-    struct sched_group *parent;
-    uint32_t   weight;                  // 1024 = neutral; scales the weights of the group's threads
+    struct sched_group *parent;               // NULL for the root group, whose threads use the CPUs' root queues
+    sched_group_cpu_t  *cpus;                 // per CPU, cpu_count entries; NULL for the root group
+    uint32_t   cpu_count;
+    uint32_t   weight;                        // 1024 = cpu.weight 100; split across CPUs by runnable threads
+    uint32_t   runnable_threads;              // on all CPUs together
     uint32_t   throttled_in_period;
-    uint64_t   quota_nanoseconds;       // cpu.max run time per period, 0 = no limit
+    uint64_t   quota_nanoseconds;             // cpu.max run time per period, 0 = no limit
     uint64_t   period_nanoseconds;
-    uint64_t   period_end;              // periods start lazily when the group runs
+    uint64_t   period_end;                    // periods start lazily when the group runs
     uint64_t   period_usage;
-    uint64_t   usage_nanoseconds;       // all CPU time of the group and its descendants
+    uint64_t   usage_nanoseconds;             // all CPU time of the group and its descendants
     uint64_t   periods, throttled_periods, throttled_nanoseconds;
     spinlock_t lock;
+    pressure_group_t pressure;
 } sched_group_t;
 
-void sched_group_initialize(sched_group_t *group, sched_group_t *parent);
+/* 0, or -1 when the per-CPU queues cannot be allocated (thread context). */
+int  sched_group_initialize(sched_group_t *group, sched_group_t *parent);
+/* No thread may use group any more. */
+void sched_group_destroy(sched_group_t *group);
 /* quota 0 removes the limit; takes effect from the next period. */
 void sched_group_set_bandwidth(sched_group_t *group, uint64_t quota_nanoseconds, uint64_t period_nanoseconds);
-/* Moves thread into group (or recomputes its weight after the group's weight changed), keeping its lag. */
+void sched_group_set_weight(sched_group_t *group, uint32_t weight);
+/* Moves thread into group, keeping its lag. */
 void sched_set_group(thread_t *thread, sched_group_t *group);
+/* The current thread stalls on memory or I/O until the matching end (pressure files; the memory agent's PSI hook). */
+void sched_pressure_stall_begin(pressure_resource_t resource);
+void sched_pressure_stall_end(pressure_resource_t resource);
 
 /* Asks cpu to run the scheduler soon (an IPI unless it is the caller); safe from any context. */
 void     sched_request_reschedule(uint32_t cpu);

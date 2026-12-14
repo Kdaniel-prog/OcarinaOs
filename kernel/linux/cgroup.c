@@ -49,6 +49,7 @@ void cgroup_get(cgroup_t *cgroup) { cgroup->reference_count++; }
 static void cgroup_free(cgroup_t *cgroup) {
     cgroup_t *parent = cgroup->parent;
     for (cgroup_t *ancestor = parent; ancestor; ancestor = ancestor->parent) ancestor->dying_descendant_count--;
+    sched_group_destroy(&cgroup->cpu);
     kfree(cgroup->name_node.name);
     kfree(cgroup);
     cgroup_put(parent);
@@ -70,7 +71,6 @@ static void hierarchy_initialize(cgroup_t *cgroup, cgroup_t *parent) {
     cgroup->controllers = parent ? parent->subtree_control : ALL_CONTROLLERS;
     cgroup->reference_count = 1;
     cgroup->pids.maximum = CGROUP_LIMIT_MAXIMUM;
-    sched_group_initialize(&cgroup->cpu, parent ? &parent->cpu : NULL);
     cgroup_directory_initialize(cgroup);
 }
 
@@ -103,7 +103,12 @@ int cgroup_make(cgroup_t *parent, const char *name, cgroup_t **made) {
     char *copy = name_duplicate(name);
     if (!cgroup || !copy) { kfree(cgroup); kfree(copy); return -ENOMEM; }
     memory_set(cgroup, 0, sizeof(cgroup_t));
-    if (!id_table_allocate(&parent->children_by_id, cgroup, &cgroup->child_id)) { kfree(cgroup); kfree(copy); return -ENOMEM; }
+    if (sched_group_initialize(&cgroup->cpu, &parent->cpu) < 0 || !id_table_allocate(&parent->children_by_id, cgroup, &cgroup->child_id)) {
+        sched_group_destroy(&cgroup->cpu);
+        kfree(cgroup);
+        kfree(copy);
+        return -ENOMEM;
+    }
     cgroup->name_node.name = copy;
     hierarchy_initialize(cgroup, parent);
     cgroup_get(parent);
@@ -432,6 +437,7 @@ const cgroup_file_t cgroup_core_files[] = {
 const uint32_t cgroup_core_file_count = sizeof(cgroup_core_files) / sizeof(cgroup_core_files[0]);
 
 void cgroup_initialize(void) {
+    sched_group_initialize(&root_cgroup.cpu, NULL);
     hierarchy_initialize(&root_cgroup, NULL);
     cgroup_filesystem_initialize(&root_cgroup);
 }

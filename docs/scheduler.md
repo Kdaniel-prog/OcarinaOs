@@ -37,8 +37,8 @@ Splitting the lock per subsystem (VFS, memory, sockets) is the next step.
 
 ## EEVDF scheduling (`kernel/sched/sched.c`)
 Each CPU has its own run queue. The policy is EEVDF, as in Linux 6.6+:
-- **Weights**: nice -20..19 maps to the Linux `sched_prio_to_weight` table (nice 0 = 1024, each step about 1.25x),
-  scaled by the weight of every enclosing CPU group ([CPU groups](#cpu-groups)).
+- **Weights**: nice -20..19 maps to the Linux `sched_prio_to_weight` table (nice 0 = 1024, each step about 1.25x).
+  CPU groups compete as one entity each ([CPU groups](#cpu-groups)).
 - **Virtual runtime**: a running thread's `vruntime` grows by `runtime * 1024 / weight`. A thread is **eligible** when
   its `vruntime` is not ahead of the queue's weighted average `V`. The check is done without division:
   `(vruntime - zero) * total_weight <= sum((vruntime_i - zero) * weight_i)`.
@@ -50,13 +50,14 @@ Each CPU has its own run queue. The policy is EEVDF, as in Linux 6.6+:
   sleepers (interactive programs, input handlers, audio) get low latency this way.
 - `sched_yield` moves the caller's deadline forward by one slice.
 
-Each run queue keeps its ready threads in an AVL tree (`kernel/lib/balanced_tree.c`) ordered by virtual deadline.
-Every node also stores the smallest `vruntime` in its subtree, so the search for the earliest eligible deadline skips
-subtrees with no eligible thread.
+Everything above works on scheduling entities (`sched_entity_t`): a thread, or a CPU group on one CPU. Each queue
+(`sched_queue_t`, Linux `cfs_rq`) keeps its runnable entities, the running one included, in an AVL tree
+(`kernel/lib/balanced_tree.c`) ordered by virtual deadline. Every node also stores the smallest `vruntime` in its
+subtree, so the search for the earliest eligible deadline skips subtrees with no eligible entity.
 
 | Operation | Cost |
 |-----------|------|
-| enqueue, dequeue, pick next | O(log n), n = ready threads on that CPU |
+| enqueue, dequeue, pick next | O(d log n), n = entities per queue on that CPU, d = group depth |
 | wake-up, `sched_yield`, nice change | O(log n) plus the CPU choice, O(CPUs) |
 | idle steal | O(CPUs) to find the busiest queue, O(n) worst case to find a thread allowed on the thief |
 | PID/TID lookup | O(1) average (256-bucket hashes in `process.c`) |
@@ -64,10 +65,18 @@ subtrees with no eligible thread.
 ### CPU groups
 Each cgroup has a `sched_group_t` (`kernel/sched/sched.h`) linked to its parent's, and every Linux thread points at its
 process's group (kernel threads at none).
-- **Weight:** a thread's weight is its nice weight times `group weight / 1024` for each enclosing group (`thread_weight`,
-  clamped to 1..8,876,100). Linux gives each group its own scheduling entity per CPU, so a group's share does not
-  grow with its thread count; this flat scaling does (backlog CGROUP-1). `sched_set_group` moves a thread or applies
-  a changed weight and keeps the thread's lag, like a nice change.
+- **Hierarchy (Linux group scheduling):** a child group has a `sched_group_cpu_t` per CPU: an entity in the parent's
+  queue on that CPU (the CPU's root queue for top-level groups) and the queue of its own threads and child groups. The
+  root group uses the CPU root queues. A group entity is queued exactly while its queue has entities, so enqueue and
+  dequeue walk up until they meet a queue that was already busy. `pick_next` descends from the root queue by EEVDF at
+  each level; `account_current` charges the running thread and every group entity above it; wake-up preemption
+  compares the two entities that share a queue (Linux `find_matching_se`). A group's share therefore does not grow
+  with its thread count.
+- **Weight:** a thread's weight is its nice weight. A group entity's weight on one CPU is the group's `cpu.weight`
+  split by where its runnable threads are (`weight * runnable here / runnable everywhere`, at least 2: Linux
+  `calc_group_shares` with thread counts in place of load), refreshed on enqueue, dequeue and the tick, keeping lag
+  and deadline in real time (Linux `reweight_entity`). `sched_set_group` dequeues a thread, moves its pressure counts
+  and enqueues it in the new group.
 - **Bandwidth (`cpu.max`):** `account_current` adds each run to the group and all its ancestors (`usage_nanoseconds`,
   atomically). A group with a quota also counts the run in its current period under its own spinlock; periods start
   lazily when the group runs. Once the quota is used up, the thread gets a `throttle_deadline` (the period end), the
@@ -85,11 +94,20 @@ before the switch as busy or idle) and at the busy CPU's 10 ms housekeeping tick
 The cpufreq governor ([drivers/platform.md](drivers/platform.md#cpu-frequency-and-thermal)) is that hook, so frequency
 changes happen only on scheduler events: an idle CPU has no tick and makes no decision. `sched_request_reschedule(cpu)`
 lets other code ask a CPU for one scheduler event (cpufreq uses it for per-CPU setup and new limits).
+### Pressure (PSI, `kernel/sched/pressure_group.c`)
+Every `sched_group_t` has a `pressure_group_t`. Each thread has `pressure_flags` (runnable, running, memory stall,
+I/O stall); a change updates the task counts of its group and every ancestor (the root group is the system).
+Enqueue and dequeue set runnable, `switch_to` running, and `sched_pressure_stall_begin/end(resource)` marks a memory
+or I/O wait (the block layer for I/O; memory reclaim calls it for memory). The states follow Linux `test_state`, but
+over the group's tasks on all CPUs together, not per CPU: CPU some = more runnable than running, CPU full =
+runnable and nothing running, memory some = any memory stall, memory full = every running thread stalled, I/O some =
+any I/O stall, I/O full = I/O stall and nothing running. Time in each state is summed (`total`), and the 10 s, 60 s
+and 300 s averages are updated lazily on read in 2 s periods (Linux `calc_avgs`, `EXP_10s`/`EXP_60s`/`EXP_300s`).
 
 ### CPU choice and load balancing
 - A woken thread goes back to its previous CPU if that CPU is idle, otherwise to any idle CPU it may use, otherwise to
   the allowed CPU with the fewest runnable threads. A remote CPU gets a reschedule IPI (vector 0xF1).
-- An idle CPU steals one ready thread from the busiest queue before it halts.
+- An idle CPU steals one waiting thread (searching through the group queues) from the busiest queue before it halts.
 - A busy CPU whose queue has waiting threads kicks one idle CPU at its housekeeping tick.
 - `sched_setaffinity` / `sched_getaffinity` use a real 64-CPU mask (`thread->affinity_mask`). A running thread that
   loses its CPU migrates at its next switch (`migrate_after_switch`).
@@ -220,7 +238,7 @@ Take locks in this order; never the reverse.
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
 5. **Timer queue lock** (per CPU).
-6. **TLB shootdown lock**, kernel-lock guard (`kernel_lock.c`), CPU group locks (`sched_group_t.lock`, inside the run
+6. **TLB shootdown lock**, kernel-lock guard (`kernel_lock.c`), CPU group and pressure locks (`sched_group_t.lock`, `pressure_group_t.lock`, inside the run
    queue lock) and other leaf locks: nothing is taken inside them.
 
 All spinlocks that an interrupt handler takes use `spinlock_acquire_save` (interrupts off). `wait_queue_wake_all` and
@@ -242,8 +260,8 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
 - Linux blocking (`kernel/linux/wait.c`) is still separate from `wait_queue_t`; it is protected by the kernel lock,
   and the merge (docs/linux-abi.md) is part of the Linux ABI track.
 - `timerfd`, `poll`, `epoll_wait`, `futex` timeouts still round to 10 ms ticks; only sleeps use the timer queues.
-- No periodic balancing between busy CPUs, no NUMA or SMT awareness, no `SCHED_FIFO`/`SCHED_RR`; CPU groups
-  only scale thread weights instead of scheduling groups as entities (CGROUP-1).
+- No periodic balancing between busy CPUs, no NUMA or SMT awareness, no `SCHED_FIFO`/`SCHED_RR`. Group entity
+  weights on other CPUs are refreshed only by their own enqueues, dequeues and ticks.
 - Utilization is not frequency-invariant (no APERF/MPERF scaling) and is per CPU, not per task: a thread that migrates
   does not carry its history, so the new CPU ramps up over a few tens of milliseconds.
 - Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
