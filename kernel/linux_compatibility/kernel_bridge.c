@@ -8,6 +8,8 @@
 #include "../mm/vmm.h"
 #include "../mm/dma.h"
 #include "../lib/random.h"
+#include "../lib/memory.h"
+#include "cpu/spinlock.h"
 #include "../sched/sched.h"
 #include "../sched/process.h"
 #include "../vfs/vfs.h"
@@ -28,9 +30,57 @@ void linux_compatibility_heap_free(void *address) {
     kfree(address);
 }
 
+/* Linux's vmemmap: one 64-byte struct page per physical page, mapped one backing page at a time (see docs/memory.md). */
+#define VMEMMAP_BASE            0xFFFFEA0000000000ULL
+#define VMEMMAP_STRUCT_BYTES    56ULL   /* sizeof(struct page); page.c checks it at build time */
+
+static spinlock_t vmemmap_lock = SPINLOCK_INITIALIZER;
+static unsigned long vmemmap_backing_pages;
+
+unsigned long linux_compatibility_vmemmap_base(void) {
+    return VMEMMAP_BASE;
+}
+
+void linux_compatibility_vmemmap_reserve(void) {
+    vmm_get_pte(kernel_pagemap, VMEMMAP_BASE, 1);
+}
+
+unsigned long linux_compatibility_vmemmap_backing_pages(void) {
+    return vmemmap_backing_pages;
+}
+
+unsigned long linux_compatibility_frame_pages(void) {
+    return pmm_tag_pages(MEMORY_TAG_LINUX_PAGES);
+}
+
+/* Maps the zeroed vmemmap pages that cover the page_count pages at address; 0, or -1 when memory runs out. */
+static int vmemmap_back(const void *address, unsigned long page_count) {
+    uint64_t first = virt_to_phys((void *)address) / PAGE_BYTES;
+    int result = 0;
+    uint64_t flags = spinlock_acquire_save(&vmemmap_lock);
+    uint64_t last_backing = ((first + page_count) * VMEMMAP_STRUCT_BYTES - 1) / PAGE_BYTES;
+    for (uint64_t backing = first * VMEMMAP_STRUCT_BYTES / PAGE_BYTES; backing <= last_backing; backing++) {
+        uint64_t *entry = vmm_get_pte(kernel_pagemap, VMEMMAP_BASE + backing * PAGE_BYTES, 1);
+        if (*entry & VMM_PRESENT) continue;
+        void *page = pmm_allocate_page(MEMORY_TAG_LINUX_COMPATIBILITY);
+        if (!page) { result = -1; break; }
+        memset(phys_to_virt((uint64_t)page), 0, PAGE_BYTES);
+        *entry = (uint64_t)page | VMM_PRESENT | VMM_WRITABLE | VMM_NX;
+        vmemmap_backing_pages++;
+    }
+    spinlock_release_restore(&vmemmap_lock, flags);
+    return result;
+}
+
 void *linux_compatibility_block_allocate(unsigned long page_count) {
     void *physical = pmm_allocate_block(page_count, MEMORY_TAG_LINUX_COMPATIBILITY);
-    return physical ? phys_to_virt((uint64_t)physical) : (void *)0;
+    if (!physical) return (void *)0;
+    void *address = phys_to_virt((uint64_t)physical);
+    if (vmemmap_back(address, page_count)) {
+        pmm_free_block((uint64_t)physical);
+        return (void *)0;
+    }
+    return address;
 }
 
 unsigned long linux_compatibility_block_pages(const void *address) {
@@ -41,9 +91,19 @@ void linux_compatibility_block_free(void *address) {
     pmm_free_block(virt_to_phys(address));
 }
 
-void *linux_compatibility_pages_allocate(unsigned long page_count) {
-    void *physical = pmm_allocate_contiguous(page_count, MEMORY_TAG_LINUX_COMPATIBILITY);
-    return physical ? phys_to_virt((uint64_t)physical) : (void *)0;
+void *linux_compatibility_frames_allocate(unsigned long page_count, unsigned long long address_limit) {
+    void *physical = pmm_allocate_block_below(page_count, address_limit, MEMORY_TAG_LINUX_PAGES);
+    if (!physical) return (void *)0;
+    void *address = phys_to_virt((uint64_t)physical);
+    if (vmemmap_back(address, page_count)) {
+        pmm_free_block((uint64_t)physical);
+        return (void *)0;
+    }
+    return address;
+}
+
+unsigned long linux_compatibility_frames_free(void *address) {
+    return pmm_page_tag(virt_to_phys(address)) == MEMORY_TAG_LINUX_PAGES ? pmm_free_block(virt_to_phys(address)) : 0;
 }
 
 void linux_compatibility_pages_free(void *address, unsigned long page_count) {
@@ -52,7 +112,12 @@ void linux_compatibility_pages_free(void *address, unsigned long page_count) {
 
 void *linux_compatibility_dma_pages_allocate(unsigned long page_count, unsigned long long address_limit) {
     dma_buffer_t buffer;
-    return dma_allocate_tagged(page_count, address_limit, &buffer, MEMORY_TAG_LINUX_COMPATIBILITY) ? buffer.virtual_address : (void *)0;
+    if (!dma_allocate_tagged(page_count, address_limit, &buffer, MEMORY_TAG_LINUX_COMPATIBILITY)) return (void *)0;
+    if (vmemmap_back(buffer.virtual_address, page_count)) {
+        dma_free(buffer.physical_address, page_count);
+        return (void *)0;
+    }
+    return buffer.virtual_address;
 }
 
 unsigned long linux_compatibility_direct_map_offset(void) {

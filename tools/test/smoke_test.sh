@@ -84,6 +84,7 @@ linux_compatibility_checks=(
     "[linux] driver compatibility layer (Linux 6.18 API)|shim started with built-in Linux drivers"
     "[linux] self-test: 64 workqueues ran their work on 64 worker threads|shim: 64 workqueues, each with its own worker thread"
     "[linux] self-test: free_irq during an interrupt storm waited for the sleeping handler|shim: free_irq waits for a sleeping threaded handler in an interrupt storm"
+    "[linux] self-test: page pool, fragments and lazy vmemmap backing|shim: page pool recycling and destroy, fragment refcounts and lazily backed vmemmap"
     ": bound to driver virtio-pci|Linux virtio-pci probed the device"
     ": bound to driver virtio_rng|Linux virtio-rng probed the virtio device"
     "(1af4:1005) interrupt: INTx|Linux virtio-pci handler runs on the device interrupt (INTx)"
@@ -102,6 +103,8 @@ wifi_checks=(
     "Interface wlan1|iw dev lists wlan1 over nl80211 (generic netlink)"
     "[linux] pci: driver rtw88_8822ce registered|rtw88 (RTL8822CE) is linked and registers its PCI driver"
     "[linux] pci: driver rtw89_8852ae registered|rtw89 (RTL8852AE) is linked and registers its PCI driver"
+    "[linux] pci: driver iwlwifi registered|iwlwifi (Intel Wi-Fi) is linked and registers its PCI driver"
+    "[linux] pci: driver mt7921e registered|mt76 (MT7921E) is linked and registers its PCI driver"
     "country DE: DFS-ETSI|iw reg set DE works: cfg80211 loaded regulatory.db through request_firmware"
     "wlan0: AP-ENABLED|hostapd starts a WPA2-PSK access point on wlan0"
     "[PTK=CCMP GTK=CCMP]|wpa_supplicant on wlan1: WPA2-PSK 4-way handshake with CCMP"
@@ -394,16 +397,10 @@ ubsan_build_process=$!
 linux_compatibility_available=0
 if [ -f third_party/linux/source/.fetched ] && make linux-compatibility-fetch >/dev/null; then   # widens the checkout when a merge added Linux files
     if make -j"$(nproc)" linux-compatibility-iso >"$work_directory/linux_build.log" 2>&1; then
-        report PASS "Linux 6.18 virtio drivers and Wi-Fi stack build against the shim"
+        report PASS "Linux 6.18 virtio drivers, Wi-Fi stack and Wi-Fi drivers build against the shim"
         linux_compatibility_available=1
-        if make -j"$(nproc)" linux-compatibility-wifi-drivers >"$work_directory/wifi_drivers.log" 2>&1; then
-            report PASS "iwlwifi and mt76 build against the shim (not linked: page_pool_create, page_pool_alloc_frag and napi_build_skb need a real struct page)"
-        else
-            report FAIL "iwlwifi and mt76 build against the shim (not linked: page_pool_create, page_pool_alloc_frag and napi_build_skb need a real struct page)"
-            grep -E 'error' "$work_directory/wifi_drivers.log" | head -20
-        fi
     else
-        report FAIL "Linux 6.18 virtio drivers and Wi-Fi stack build against the shim"
+        report FAIL "Linux 6.18 virtio drivers, Wi-Fi stack and Wi-Fi drivers build against the shim"
         grep -E 'error' "$work_directory/linux_build.log" | head -20
     fi
 fi

@@ -45,6 +45,14 @@ static const struct pci_device_id delegated_devices[] = {
     { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0xc82f) },          /* rtw88: RTL8822CE */
     { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0x8852) },          /* rtw89: RTL8852AE */
     { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0xa85a) },          /* rtw89: RTL8852AE */
+    { PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7961) },         /* mt76: MT7921E */
+    { PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7922) },         /* mt76: MT7922 */
+    { PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x0608) },         /* mt76: MT7921E variant */
+    { PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x0616) },         /* mt76: MT7922 variant */
+    { PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7920) },         /* mt76: MT7920 */
+    /* iwlwifi: every Intel wireless network controller (class 0x0280); its own ID table picks the chips it supports. */
+    { .vendor = PCI_VENDOR_ID_INTEL, .device = PCI_ANY_ID, .subvendor = PCI_ANY_ID, .subdevice = PCI_ANY_ID,
+      .class = PCI_CLASS_NETWORK_OTHER << 8, .class_mask = 0xffff00 },
     { 0 }
 };
 
@@ -395,10 +403,13 @@ static int pci_devices_create_missing(void)
     int created = 0;
     for (int index = 0; index < registered_device_count; index++) {
         struct shim_pci_device probe_identity = { .ocarina_index = index };
+        u32 class_revision;
         if (registered_devices[index])
             continue;
         pci_read_config_word(&probe_identity.pci, PCI_VENDOR_ID, &probe_identity.pci.vendor);
         pci_read_config_word(&probe_identity.pci, PCI_DEVICE_ID, &probe_identity.pci.device);
+        pci_read_config_dword(&probe_identity.pci, PCI_REVISION_ID, &class_revision);
+        probe_identity.pci.class = class_revision >> 8;
         if (!pci_match_id(delegated_devices, &probe_identity.pci))
             continue;
         pci_device_create(index);

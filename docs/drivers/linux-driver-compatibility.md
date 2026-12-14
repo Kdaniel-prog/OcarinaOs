@@ -132,7 +132,7 @@ after `make linux-compatibility-fetch`).
 |-----------|--------------------|-------|
 | `kmalloc`, `kzalloc`, `krealloc`, `kmem_cache_*` (the 6.18 `*_noprof` entry points) | kernel slab heap (`heap_allocate`, tag `MEMORY_TAG_LINUX_COMPATIBILITY`) up to 2000 bytes with a 16-byte size header; larger requests are PMM blocks (`pmm_allocate_block`) | Memory is physically contiguous and DMA-capable, as in Linux, and shows up in the per-subsystem accounting ([memory.md](../memory.md)). `page_offset_base` and `phys_base` are set from the kernel's HHDM and load address, so `__pa`/`__va` work. |
 | `vmalloc`, `vzalloc`, `kvmalloc` | same as `kmalloc` | Physically contiguous. A real vmap comes when a driver needs huge buffers. |
-| `alloc_pages`, `__free_pages`, `page_address`, `struct page` | `pmm_alloc_contiguous` | `struct page *` is the upstream vmemmap arithmetic (`vmemmap_base + pfn`). It is never dereferenced. Stage 2 (TTM) needs a real `struct page` array. |
+| `alloc_pages`, `__free_pages`, `page_address`, `struct page`, `get_page`/`put_page`, `page_pool_*`, `page_frag_*` | `pmm_allocate_block_below` (tag `MEMORY_TAG_LINUX_PAGES`) plus the vmemmap mapping in `kernel_bridge.c` | Real `struct page` objects in a lazily backed `vmemmap`; the Linux `_refcount` owns the frame ("Pages, vmemmap and page pools" below). |
 | `dma_alloc_coherent`, `dma_set_mask_and_coherent` | `dma_allocate` under the device's `coherent_dma_mask` (PMM DMA32 zone for 32-bit masks), zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
 | `ioremap`, `ioremap_wc`, `iounmap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio`, `vmm_map_mmio_write_combining`, `vmm_unmap_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). Uncached or write-combining (PAT), 2 MiB pages where aligned, NULL when the window is full ([memory.md](../memory.md#dma-buffers-and-device-memory)). |
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `hal/bus/pci` | Legacy config space only. Extended capabilities (≥ 0x100) report "absent" until H1 brings ECAM. |
@@ -174,13 +174,54 @@ after `make linux-compatibility-fetch`).
 - The `irq` threads and `linux-events` block when nothing is pending: no polling, no periodic wakeups.
 - Smoke step 7 checks `(1af4:1005) interrupt: INTx` (virtio has MSI-X only, so it falls back to INTx).
 
+### Pages, vmemmap and page pools
+Linux inlines (`page_to_pfn`, `pfn_to_page`, `page_address`, `page_ref_*`, `compound_head`, the `page->pp` fields) run unchanged on our frames.
+- **Layout.** `SPARSEMEM_VMEMMAP` makes `pfn_to_page(pfn)` the address `vmemmap_base + pfn * sizeof(struct page)`
+  (56 bytes with this configuration, checked at build time). `vmemmap_base` is `0xFFFFEA0000000000` (PML4 entry 468, the Linux default) and
+  `page_offset_base` is the HHDM, so `page_address` and `virt_to_page` are plain arithmetic. The range is only
+  *reserved* at boot (`linux_compatibility_vmemmap_reserve`: the top-level entry, so every page map shares it, and only
+  when the shim is linked).
+- **Lazy backing.** A vmemmap page is mapped (zero-filled, NX) only when the shim hands out a frame it covers: every
+  `kmalloc` block, coherent DMA buffer and page-API allocation goes through `kernel_bridge.c`, which maps the covering
+  vmemmap pages first. One backing page holds 73 `struct page`, so it covers about 292 KiB of RAM and costs 4 KiB (1.4%) at
+  worst, and nothing for untouched memory. Backing pages are kept: they are bounded by the RAM the shim ever handed
+  out, divided by 64. Small `kmalloc` objects live in kernel-heap slabs the shim does not cover; `virt_to_page` of one is
+  arithmetic only and must not be dereferenced (no Linux code in the build does).
+- **Ownership.** Frames from `alloc_pages`, `get_free_pages`, `alloc_pages_exact`, page pools and page fragments are
+  PMM blocks tagged `MEMORY_TAG_LINUX_PAGES` (visible in `/proc/memory_tags`). Their struct page is reset at allocation
+  and the head's `_refcount` is 1; tail pages of an allocation point at the head through `compound_head`, so
+  `put_page` on any of them acts on the head. The Linux refcount is the only count: `__folio_put` (reached when
+  `put_page` drops it to zero) returns the block to the PMM, whose own reference stays 1 for the block's whole life.
+  The block length comes from the PMM block header, so there is no second record of the order. `__GFP_DMA`/`__GFP_DMA32`
+  select the PMM DMA32 zone. `__folio_put` ignores frames of another tag (the owner frees those).
+- **Page fragments.** `page_frag_alloc` follows Linux's page-count bias: one order-0 page per cache, `_refcount` raised
+  once by the bias, every fragment taking one count from it; `page_frag_free` drops one count of the head page.
+- **Page pools.** `page_pool.c` implements `page_pool_create`, `page_pool_destroy`, `page_pool_alloc_pages` and
+  `_netmems`, `page_pool_alloc_frag` and `_netmem` (the `frag_page`/`frag_users`/`frag_offset` scheme of
+  `net/core/page_pool.c`), `page_pool_put_unrefed_page` and `_netmem`, `page_pool_put_netmem_bulk`,
+  `page_pool_update_nid` and `page_pool_enable/disable_direct_recycling`. The pool's own `alloc.cache` array
+  (at most `pool_size`, 128 entries) is the free list: a recycled page is pushed, an allocation pops, so both are O(1)
+  and there is no scan. A page returns to the cache only while the pool is its sole owner (`_refcount == 1`);
+  otherwise, or when the cache is full, it is released (`put_page`). With `PP_FLAG_DMA_MAP` the page is mapped once
+  at allocation (`page->dma_addr`), synced for the device when `PP_FLAG_DMA_SYNC_DEV` is set, and unmapped when it
+  leaves the pool. `page_pool_destroy` empties the cache; a pool with pages still in flight is freed by the last
+  release (`pages_state_hold_cnt` against `pages_state_release_cnt`), so there is no polling work item.
+- **sk_buff.** `build_skb`, `napi_build_skb` and `__build_skb` set `head_frag`; releasing the head goes to the
+  page pool for a recycled pool page (`pp_recycle`) and to `page_frag_free` otherwise.
+  `skb_add_rx_frag` still copies the fragment into the linear part, then drops its page reference the same way.
+
 ### Self-tests
-The `linux-init` thread runs two checks before the initcalls; smoke step 7 expects both lines:
+The `linux-init` thread runs three checks before the initcalls; smoke step 7 expects all three lines:
 - 64 workqueues, each with its own live worker thread, run and flush one work item each, then are destroyed
   (`[linux] self-test: 64 workqueues ran their work on 64 worker threads`).
 - A storm thread keeps signalling a simulated line shared by a sleeping threaded handler and a plain one; `free_irq`
   of the sleeping one, called while it sleeps, must return only after it finished, it must never run again, and the
   other handler must keep running (`[linux] self-test: free_irq during an interrupt storm waited for the sleeping handler`).
+- `page_self_test` (`page.c`): the vmemmap backing grows by at most the pages a fresh 64-page block needs, and is kept
+  when the block is freed and allocated again; fragment refcounts balance to zero and free the page; a page pool (DMA-mapped, 3 slots) allocates, recycles
+  into its cache, releases a page that another owner still holds, hands out fragments of one page, and is destroyed
+  with one page still in flight, which the last release frees; the block count of the `linux_pages` tag returns to its
+  start (`[linux] self-test: page pool, fragments and lazy vmemmap backing`).
 
 ### Firmware
 - `request_firmware(name)` reads `/lib/firmware/<name>` through the VFS. This is the same path and name scheme as Linux,
@@ -271,8 +312,8 @@ make test                         # smoke steps 7 (virtio-rng) and 14 (Wi-Fi) bo
   ([testing.md](../testing.md)). It is skipped like step 7.
 - **Real Wi-Fi drivers:** `upstream/kbuild_objects.sh` reads their Kbuild Makefiles with `upstream/linux.config` and
   writes `third_party/linux/build/wifi_drivers.mk`: the file list and each file's `KBUILD_MODNAME` (its composite object,
-  such as `rtw88_8822ce` or `iwlmvm`), so a new chip only needs its `CONFIG_` option. rtw88 and rtw89 are linked into
-  the ISO; `make linux-compatibility-wifi-drivers` compiles iwlwifi and mt76 (smoke build step), see ticket 3.6.
+  such as `rtw88_8822ce` or `iwlmvm`), so a new chip only needs its `CONFIG_` option. all four are linked into
+  the ISO as well (rtw88, rtw89, iwlwifi, mt76), see ticket 3.6.
 - **Adding an upstream driver:**
   1. Add its directory to `LINUX_UPSTREAM_SPARSE_PATHS`.
   2. Add its `.c` files to `LINUX_UPSTREAM_SOURCES`.
@@ -366,27 +407,14 @@ framebuffer.
     `alloc_netdev_dummy`, devres IRQs, PCIe capability access, PCI power states and wake, `netif_device_attach`/
     `detach`, upstream `lib/sort.c` and `lib/bcd.c`. Neither driver reference-counts pages: received frames are
     copied into new skbs.
-  - `iwlwifi` + `iwlmvm` (Intel 7000 to AX210) and `mt76` (MT7921E) still only compile
-    (`make linux-compatibility-wifi-drivers`, smoke build step). Done 2026-12-14 (part a): every symbol they need
-    except three is in the shim. The shim gained `kthread.c` (`kthread_create_on_node`, `kthread_stop`, `kthread_park`,
-    `kthread_unpark`, `kthread_parkme`, `kthread_should_*`; the thread is created asleep and starts at `wake_up_process`;
-    `kthread_stop` needs the thread alive, as in Linux without `get_task_struct`), `sched_set_fifo_low` (EEVDF has no
-    real-time class, so the thread gets nice -20), `seq_file.c` (`seq_printf`, `seq_putc`, `seq_write`, `simple_attr_open`;
-    no debugfs exists, so only the output helpers are real), `dma_pool_*` and `dmam_*` (O(1) blocks with a free list
-    inside each block, coherent pages from `dma_alloc_attrs`, boundary honoured), `dma_map_sg_attrs`, PCI hot remove
-    and rescan (`pci_stop_and_remove_bus_device`, `pci_rescan_bus`, `device_reprobe`; devices are kept by OcarinaOs PCI
-    index, so `pci_get_device`/`pci_get_slot` only see devices delegated to Linux drivers), `pci_reset_function` (PCIe
-    FLR with the config header restored), `pci_assign_resource` (rewrites a BAR from the resource read at discovery),
-    `pcim_iomap*` (unmapped with `iounmap` when the device is released),
-    `pci_pme_capable`, `kobject_uevent_env` (there is no uevent listener, the event is dropped as in Linux without one),
-    `dump_stack` (names the task and the call site; there is no unwinder), `firmware_request_nowarn`, `devm_kasprintf`,
-    `kvmemdup`, `ns_to_timespec64`, `ktime_get_coarse_with_offset`, `netdev_rss_key_fill`, `napi_consume_skb`,
-    `__skb_pad`, `tasklet_init`, and upstream `lib/bsearch.c`, `lib/hexdump.c`, `lib/iomap_copy.c`.
-    **Still missing for part b (they need a real `struct page` with a reference count):** `page_pool_create`,
-    `page_pool_alloc_frag` (mt76 recycles receive pages) and `napi_build_skb` (its head is a page-pool or page-frag
-    buffer, freed with `page_frag_free`). Next step: a lazily populated `vmemmap` for the pages the shim allocates
-    (stage 2.2 "real `struct page` array", shared with the GPU drivers), then page pools, `get_page`/`put_page`
-    and skb fragments on it; after that link both drivers and add their PCI IDs to `delegated_devices[]`.
+  - `iwlwifi` + `iwlmvm` (Intel 7000 to AX210) and `mt76` (MT7921E) are **linked** too since 2026-12-14 (part b); their PCI
+    drivers register at boot (`[linux] pci: driver iwlwifi registered`, `mt7921e`, smoke step 14). Part a added `kthread.c`,
+    `seq_file.c`, `dma_pool_*`, `dmam_*`, `dma_map_sg_attrs`, PCI hot remove and rescan, `pci_reset_function`,
+    `pci_assign_resource`, `pcim_iomap*`, `kobject_uevent_env`, `dump_stack`, `devm_kasprintf` and about 40 more symbols.
+    Part b added the real `struct page` (see "Pages, vmemmap and page pools"): lazily backed vmemmap, `get_page`/`put_page`,
+    `page_frag_*`, `page_pool_*`, `build_skb` and `napi_build_skb`. Intel adapters are delegated by class (0x0280 from
+    vendor 8086; iwlwifi's own ID table picks the chip), MT7921E/MT7922/MT7920 by device ID. QEMU has no Intel or MediaTek
+    Wi-Fi device, so both are **linked, untested on real hardware**.
   - Every driver needs its firmware (ticket 1.4); iwlwifi also needs MSI-X with several vectors (ticket 1.3).
 
 ### Real-hardware test procedure (ticket 3.6)
@@ -403,7 +431,7 @@ framebuffer.
 
 ## Known limitations
 - Linux drivers get one interrupt per device (MSI or INTx); MSI-X with several vectors is ticket 1.3's open part.
-- `vmalloc` is physically contiguous. `struct page` is a handle, not a structure.
+- `vmalloc` is physically contiguous. `struct page` exists for frames the shim hands out (see "Pages, vmemmap and page pools"), not for small `kmalloc` objects. `skb_add_rx_frag` copies the fragment.
 - DMA is identity-mapped. Masks below 32 bits are refused. There is no IOMMU and no bounce buffering.
 - `iounmap` leaves the mapping in place.
 - Each workqueue has one worker. sysfs and uevents are accepted and dropped.

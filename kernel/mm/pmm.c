@@ -210,8 +210,8 @@ void *pmm_allocate_below(uint64_t page_count, uint64_t highest_address, memory_t
     return NULL;
 }
 
-void *pmm_allocate_block(uint64_t page_count, memory_tag_t tag) {
-    void *base = pmm_allocate_contiguous(page_count, tag);
+void *pmm_allocate_block_below(uint64_t page_count, uint64_t highest_address, memory_tag_t tag) {
+    void *base = pmm_allocate_below(page_count, highest_address, tag);
     if (!base) return NULL;
     uint64_t first = (uint64_t)(uintptr_t)base / PAGE_SIZE;
     uint64_t flags = spinlock_acquire_save(&pmm_lock);
@@ -219,6 +219,10 @@ void *pmm_allocate_block(uint64_t page_count, memory_tag_t tag) {
     for (uint64_t page = first + 1; page < first + page_count; page++) frames[page].flags = FRAME_BLOCK_TAIL;
     spinlock_release_restore(&pmm_lock, flags);
     return base;
+}
+
+void *pmm_allocate_block(uint64_t page_count, memory_tag_t tag) {
+    return pmm_allocate_block_below(page_count, UINT64_MAX, tag);
 }
 
 static int block_head(uint64_t page) {
@@ -265,6 +269,11 @@ int pmm_page_reference(uint64_t physical) {
 uint32_t pmm_page_references(uint64_t physical) {
     uint64_t page = physical / PAGE_SIZE;
     return page < frame_count ? __atomic_load_n(&frames[page].reference_count, __ATOMIC_RELAXED) : 0;
+}
+
+memory_tag_t pmm_page_tag(uint64_t physical) {
+    uint64_t page = physical / PAGE_SIZE;
+    return page < frame_count && frames[page].reference_count ? (memory_tag_t)frames[page].tag : MEMORY_TAG_COUNT;
 }
 
 void pmm_free(void *page_address) {

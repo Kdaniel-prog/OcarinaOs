@@ -22,7 +22,14 @@ void          linux_compatibility_heap_free(void *address);
 void         *linux_compatibility_block_allocate(unsigned long page_count);
 unsigned long linux_compatibility_block_pages(const void *address);
 void          linux_compatibility_block_free(void *address);
-void         *linux_compatibility_pages_allocate(unsigned long page_count);
+/* Page-API frames (struct page owned by the Linux refcount): a block below address_limit, NULL when none is free; free returns the block length, 0 for other memory. */
+void         *linux_compatibility_frames_allocate(unsigned long page_count, unsigned long long address_limit);
+unsigned long linux_compatibility_frames_free(void *address);
+/* Block, frame and DMA allocations also map the vmemmap pages that cover them; the array reserves its virtual range at boot. */
+unsigned long linux_compatibility_vmemmap_base(void);
+unsigned long linux_compatibility_vmemmap_backing_pages(void);
+/* Pages currently owned by the Linux page API (boot self-test leak check). */
+unsigned long linux_compatibility_frame_pages(void);
 void          linux_compatibility_pages_free(void *address, unsigned long page_count);
 /* Zeroed coherent DMA pages whose last byte lies at or below address_limit (the device mask); NULL when none are free. */
 void         *linux_compatibility_dma_pages_allocate(unsigned long page_count, unsigned long long address_limit);
