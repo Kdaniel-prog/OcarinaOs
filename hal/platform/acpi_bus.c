@@ -111,15 +111,28 @@ static uint32_t hid_instance_next(const char *hid) {
     return 0;
 }
 
+/* Thermal zones have no _HID: Linux names their bus device LNXTHERM. */
+static int hid_of(uacpi_namespace_node *node, uacpi_id_string **evaluated, const char **hid) {
+    uacpi_object_type type;
+    if (uacpi_namespace_node_type(node, &type) == UACPI_STATUS_OK && type == UACPI_OBJECT_THERMAL_ZONE) {
+        *hid = "LNXTHERM";
+        return 1;
+    }
+    if (uacpi_eval_hid(node, evaluated) != UACPI_STATUS_OK) return 0;
+    *hid = (*evaluated)->value;
+    return 1;
+}
+
 static device_t *acpi_device_add(uacpi_namespace_node *node, device_t *parent) {
-    uacpi_id_string *hid = NULL;
-    if (uacpi_eval_hid(node, &hid) != UACPI_STATUS_OK) return NULL;
+    uacpi_id_string *evaluated = NULL;
+    const char *hid;
+    if (!hid_of(node, &evaluated, &hid)) return NULL;
     acpi_device_t *device = kmalloc(sizeof(acpi_device_t));
     if (device) {
         memset(device, 0, sizeof(acpi_device_t));
         device->node = node;
         text_t hid_text = TEXT_INITIALIZER(device->hid);
-        text_append(&hid_text, hid->value);
+        text_append(&hid_text, hid);
         text_t name = TEXT_INITIALIZER(device->device.name);
         text_append(&name, device->hid);
         text_append(&name, ":");
@@ -132,9 +145,11 @@ static device_t *acpi_device_add(uacpi_namespace_node *node, device_t *parent) {
         *bucket = device;
         device_add(&device->device);
     }
-    uacpi_free_id_string(hid);
+    if (evaluated) uacpi_free_id_string(evaluated);
     return device ? &device->device : NULL;
 }
+
+uacpi_namespace_node *acpi_bus_node(const device_t *device) { return acpi_device_of(device)->node; }
 
 device_t *acpi_bus_device(uacpi_namespace_node *node) {
     for (acpi_device_t *device = node_buckets[((uintptr_t)node >> 4) % NODE_BUCKETS]; device; device = device->node_next)
@@ -166,5 +181,5 @@ void acpi_bus_initialize(void) {
     system_root.bus = &acpi_bus_type;
     device_add(&system_root);
     acpi_walk_t walk = { { &system_root }, 0 };
-    uacpi_namespace_for_each_child(uacpi_namespace_root(), descend, ascend, UACPI_OBJECT_DEVICE_BIT, UACPI_MAX_DEPTH_ANY, &walk);
+    uacpi_namespace_for_each_child(uacpi_namespace_root(), descend, ascend, UACPI_OBJECT_DEVICE_BIT | UACPI_OBJECT_THERMAL_ZONE_BIT, UACPI_MAX_DEPTH_ANY, &walk);
 }

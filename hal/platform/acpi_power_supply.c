@@ -239,7 +239,47 @@ static int fixed_text_show(void *object, text_t *text) {
 
 static const sysfs_attribute_t type_attribute = { "type", SYSFS_READ_ONLY, fixed_text_show, NULL };
 
-static const device_class_t power_supply_class = { .name = "power_supply" };
+static void environment_add(text_t *environment, const char *key, const char *value) {
+    text_append(environment, "POWER_SUPPLY_");
+    text_append(environment, key);
+    text_append(environment, "=");
+    text_append(environment, value);
+    text_append(environment, "\n");
+}
+
+static void environment_add_number(text_t *environment, const char *key, int64_t value) {
+    text_append(environment, "POWER_SUPPLY_");
+    text_append(environment, key);
+    text_append(environment, "=");
+    text_append_signed_decimal(environment, value);
+    text_append(environment, "\n");
+}
+
+static int device_is_adapter(const device_t *device) {
+    return (const uint8_t *)device >= (const uint8_t *)adapters && (const uint8_t *)device < (const uint8_t *)(adapters + ADAPTER_MAXIMUM);
+}
+
+/* The variables UPower reads from a power_supply uevent (Linux power_supply_uevent). */
+static void power_supply_uevent(const device_t *device, text_t *environment) {
+    environment_add(environment, "NAME", device->name);
+    if (device_is_adapter(device)) {
+        environment_add(environment, "TYPE", "Mains");
+        environment_add_number(environment, "ONLINE", __atomic_load_n(&((const acpi_adapter_t *)device)->online, __ATOMIC_ACQUIRE));
+        return;
+    }
+    acpi_battery_t *battery = (acpi_battery_t *)device;
+    environment_add(environment, "TYPE", "Battery");
+    sleep_lock_acquire(&battery->lock);
+    environment_add(environment, "STATUS", battery_status_text(battery));
+    environment_add_number(environment, "PRESENT", battery->present);
+    environment_add(environment, "TECHNOLOGY", battery_technology_text(battery));
+    int64_t percent = battery_capacity_percent(battery);
+    if (percent >= 0) environment_add_number(environment, "CAPACITY", percent);
+    environment_add(environment, "CAPACITY_LEVEL", battery_level_text(battery));
+    sleep_lock_release(&battery->lock);
+}
+
+static const device_class_t power_supply_class = { .name = "power_supply", .uevent = power_supply_uevent };
 
 /* A class device below the ACPI device of the node, as Linux power_supply_register does. */
 static int power_supply_register(device_t *device, uacpi_namespace_node *node, const char *name) {
@@ -322,6 +362,7 @@ static void battery_log(acpi_battery_t *battery) {
     if (percent == battery->logged_percent && state == battery->logged_state) return;
     battery->logged_percent = percent;
     battery->logged_state = state;
+    if (battery->attributes_created) device_uevent_send(&battery->device, DEVICE_ACTION_CHANGE);
     serial_puts("[ACPI] battery ");
     serial_puts(battery->name);
     if (!battery->present) { serial_puts(": absent\n"); return; }
@@ -380,9 +421,9 @@ static uacpi_status battery_notify(uacpi_handle context, uacpi_namespace_node *n
     return UACPI_STATUS_OK;
 }
 
-static uacpi_iteration_decision battery_found(void *user, uacpi_namespace_node *node, uacpi_u32 depth) {
-    (void)user; (void)depth;
-    if (battery_count == BATTERY_MAXIMUM) return UACPI_ITERATION_DECISION_BREAK;
+static int battery_probe(device_t *model_device) {
+    if (battery_count == BATTERY_MAXIMUM) return -ENOSPC;
+    uacpi_namespace_node *node = acpi_bus_node(model_device);
     acpi_battery_t *battery = &batteries[battery_count++];
     battery->node = node;
     battery->lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
@@ -392,8 +433,9 @@ static uacpi_iteration_decision battery_found(void *user, uacpi_namespace_node *
     device_name(node, battery->name);
     timer_event_initialize(&battery->recheck_timer, battery_recheck_expired);
     uacpi_install_notify_handler(node, battery_notify, battery);
+    model_device->driver_data = battery;
     battery_update(battery);
-    return UACPI_ITERATION_DECISION_CONTINUE;
+    return 0;
 }
 
 static int adapter_online_show(void *object, text_t *text) {
@@ -408,6 +450,7 @@ static void adapter_update(acpi_adapter_t *adapter) {
     uint64_t online;
     if (uacpi_eval_simple_integer(adapter->node, "_PSR", &online) != UACPI_STATUS_OK) return;
     __atomic_store_n(&adapter->online, online != 0, __ATOMIC_RELEASE);
+    if (adapter->device.registered) device_uevent_send(&adapter->device, DEVICE_ACTION_CHANGE);
     serial_puts(online ? "[ACPI] AC adapter online\n" : "[ACPI] AC adapter offline\n");
     cpu_frequency_power_source_changed(!online);
 }
@@ -421,22 +464,28 @@ static uacpi_status adapter_notify(uacpi_handle context, uacpi_namespace_node *n
     return UACPI_STATUS_OK;
 }
 
-static uacpi_iteration_decision adapter_found(void *user, uacpi_namespace_node *node, uacpi_u32 depth) {
-    (void)user; (void)depth;
-    if (adapter_count == ADAPTER_MAXIMUM) return UACPI_ITERATION_DECISION_BREAK;
+static int adapter_probe(device_t *model_device) {
+    if (adapter_count == ADAPTER_MAXIMUM) return -ENOSPC;
+    uacpi_namespace_node *node = acpi_bus_node(model_device);
     acpi_adapter_t *adapter = &adapters[adapter_count];
     adapter->node = node;
     device_name(node, adapter->name);
-    if (!power_supply_register(&adapter->device, node, adapter->name)) return UACPI_ITERATION_DECISION_CONTINUE;
+    if (!power_supply_register(&adapter->device, node, adapter->name)) return -ENOMEM;
     adapter_count++;
     sysfs_attribute_add(adapter->device.sysfs_directory, &type_attribute, "Mains", &adapter->device.bindings);
     sysfs_attribute_add(adapter->device.sysfs_directory, &online_attribute, adapter, &adapter->device.bindings);
     uacpi_install_notify_handler(node, adapter_notify, adapter);
+    model_device->driver_data = adapter;
     adapter_update(adapter);
-    return UACPI_ITERATION_DECISION_CONTINUE;
+    return 0;
 }
 
+static const char *const battery_identifiers[] = { "PNP0C0A", NULL };
+static const char *const adapter_identifiers[] = { "ACPI0003", NULL };
+static device_driver_t battery_driver = { .name = "battery", .bus = &acpi_bus_type, .identifiers = battery_identifiers, .probe = battery_probe };
+static device_driver_t adapter_driver = { .name = "ac", .bus = &acpi_bus_type, .identifiers = adapter_identifiers, .probe = adapter_probe };
+
 void acpi_power_supply_initialize(void) {
-    uacpi_find_devices("ACPI0003", adapter_found, NULL);
-    uacpi_find_devices("PNP0C0A", battery_found, NULL);
+    driver_register(&adapter_driver);
+    driver_register(&battery_driver);
 }

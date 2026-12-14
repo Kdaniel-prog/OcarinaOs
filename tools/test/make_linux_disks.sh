@@ -132,7 +132,7 @@ chmod +x "$wifi_root/ocarina-autostart"
 power_root="$directory/power-root"
 mkdir -p "$power_root/bin"
 cp "$disk_root/bin/busybox" "$power_root/bin/busybox"
-for applet in sh cat echo sleep dd ping; do ln -s busybox "$power_root/bin/$applet"; done
+for applet in sh cat echo sleep dd ping ls; do ln -s busybox "$power_root/bin/$applet"; done
 truncate -s 16M "$directory/power-nvme.img"
 cat >"$power_root/ocarina-autostart" <<'EOF'
 #!/mnt/sda/bin/sh
@@ -146,6 +146,8 @@ sleep 2
 ping -c 1 -W 3 -I eth0 10.0.2.2 >/dev/null 2>&1 && echo OCARINA-DEVICE-POWER-E1000E-OK
 ping -c 1 -W 3 -I eth1 10.0.2.2 >/dev/null 2>&1 && echo OCARINA-DEVICE-POWER-RTL8139-OK
 echo "OCARINA-POWER-SUPPLY BAT0 capacity=$(cat $supply/BAT0/capacity) status=$(cat $supply/BAT0/status) energy_now=$(cat $supply/BAT0/energy_now) AC online=$(cat $supply/AC/online)"
+echo OCARINA-ACPI-DRIVERS battery=$(ls /sys/bus/acpi/drivers/battery) ac=$(ls /sys/bus/acpi/drivers/ac)
+echo OCARINA-POWER-SUPPLY-UEVENT $(cat $supply/BAT0/uevent)
 echo "OCARINA-CPUIDLE state1=$(cat /sys/devices/system/cpu/cpu0/cpuidle/state1/name)"
 exec sleep 600
 EOF
