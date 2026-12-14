@@ -241,7 +241,7 @@ static void *bluetooth_probe(usb_device_t *device, const usb_interface_t *interf
     bluetooth->device = device;
     bluetooth->event_endpoint = endpoint->endpoint_address;
     bluetooth->event_packet_size = endpoint->max_packet_size & 0x7FF;
-    bluetooth->event_dma = xhci_dma_allocate(1, &bluetooth->event_dma_physical);
+    bluetooth->event_dma = xhci_dma_allocate(device->controller, 1, &bluetooth->event_dma_physical);
     if (!bluetooth->event_dma) { kfree(bluetooth); return NULL; }
     if (usb_endpoint_open(device, endpoint) != 0 || event_submit(bluetooth) != 0) {
         bluetooth_disconnect(bluetooth);

@@ -27,6 +27,7 @@
 #define ENOTTY          25
 #define ENOSPC          28
 #define ESPIPE          29
+#define EROFS           30
 #define EPIPE           32
 #define EDOM            33
 #define ERANGE          34
@@ -35,6 +36,7 @@
 #define ENOLCK          37
 #define ENOSYS          38
 #define ELOOP           40
+#define ETIME           62
 #define ENONET          64
 #define EPROTO          71
 #define EOVERFLOW       75
@@ -65,6 +67,7 @@
 #define EALREADY       114
 #define EINPROGRESS    115
 #define EOWNERDEAD     130
+#define ECANCELED      125
 #define ERESTARTSYS    512   /* kernel internal: restart if the handler has SA_RESTART */
 #define ERESTARTNOINTR 513   /* kernel internal: always restart after the handler */
 
@@ -114,6 +117,7 @@
 struct flock { int16_t l_type; int16_t l_whence; int64_t l_start; int64_t l_len; int32_t l_pid; };
 #define FD_CLOEXEC     1
 #define AT_FDCWD            (-100)
+#define AT_EACCESS          0x200
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR        0x200
 #define AT_EMPTY_PATH       0x1000
@@ -227,6 +231,7 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define SIGBUS     7
 #define SIGFPE     8
 #define SIGKILL    9
+#define SIGTERM   15
 #define SIGSEGV   11
 #define SIGPIPE   13
 #define SIGCHLD   17
@@ -375,10 +380,13 @@ struct clone_args {
 #define FUTEX_WAITV_MAX     128
 struct futex_waitv { uint64_t value; uint64_t address; uint32_t flags; uint32_t reserved; };
 struct rlimit { uint64_t rlim_cur; uint64_t rlim_max; };
-#define RLIM_INFINITY (~0ULL)
-#define RLIMIT_STACK  3
-#define RLIMIT_NOFILE 7
-#define RLIMIT_COUNT  16   /* RLIM_NLIMITS */
+#define RLIM_INFINITY  (~0ULL)
+#define RLIMIT_DATA    2
+#define RLIMIT_STACK   3
+#define RLIMIT_NOFILE  7
+#define RLIMIT_MEMLOCK 8
+#define RLIMIT_AS      9
+#define RLIM_NLIMITS   16
 struct rusage { struct timeval ru_utime, ru_stime; int64_t ru_other[14]; };
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
 struct sysinfo {
@@ -402,10 +410,16 @@ struct sysinfo {
 #define MAP_FIXED           0x10
 #define MAP_ANONYMOUS       0x20
 #define MAP_GROWSDOWN       0x0100
+#define MAP_NORESERVE       0x4000
 #define MAP_FIXED_NOREPLACE 0x100000
 #define MREMAP_MAYMOVE 1
 #define MREMAP_FIXED   2
 #define MADV_DONTNEED  4
+#define MADV_FREE      8
+#define MLOCK_ONFAULT  1
+#define MCL_CURRENT    1
+#define MCL_FUTURE     2
+#define MCL_ONFAULT    4
 #define CLOSE_RANGE_UNSHARE 2
 #define CLOSE_RANGE_CLOEXEC 4
 #define MS_ASYNC       1
@@ -432,7 +446,9 @@ struct termios { uint32_t c_iflag, c_oflag, c_cflag, c_lflag; uint8_t c_line; ui
 #define AF_UNSPEC  0
 #define AF_UNIX    1
 #define AF_INET    2
+#define AF_INET6   10
 #define AF_NETLINK 16
+#define AF_PACKET  17
 #define SOCK_STREAM    1
 #define SOCK_DGRAM     2
 #define SOCK_RAW       3
@@ -441,6 +457,7 @@ struct termios { uint32_t c_iflag, c_oflag, c_cflag, c_lflag; uint8_t c_line; ui
 #define SOCK_CLOEXEC   O_CLOEXEC
 #define SOL_SOCKET 1
 #define SCM_RIGHTS 1
+#define SCM_CREDENTIALS 2
 #define SO_DEBUG       1
 #define SO_REUSEADDR   2
 #define SO_TYPE        3
@@ -496,8 +513,46 @@ struct msghdr {
 struct mmsghdr { struct msghdr msg_hdr; uint32_t msg_len; uint32_t __pad; };
 struct cmsghdr { uint64_t cmsg_len; int32_t cmsg_level; int32_t cmsg_type; };
 #define CMSG_ALIGN(length) (((length) + 7) & ~7ULL)
+#define CMSG_LEN(length)   (sizeof(struct cmsghdr) + (length))
+#define CMSG_SPACE(length) (sizeof(struct cmsghdr) + CMSG_ALIGN(length))
+
+struct ucred {
+    int32_t  pid;
+    uint32_t uid;
+    uint32_t gid;
+};
 struct sockaddr_un { uint16_t sun_family; char sun_path[108]; };
 struct sockaddr_in { uint16_t sin_family; uint16_t sin_port; uint32_t sin_addr; uint8_t sin_zero[8]; };
+struct sockaddr_in6 { uint16_t sin6_family; uint16_t sin6_port; uint32_t sin6_flowinfo; uint8_t sin6_addr[16]; uint32_t sin6_scope_id; };
+
+/* TCP_INFO (include/uapi/linux/tcp.h, Linux 6.18). */
+#define TCPI_OPT_TIMESTAMPS 1
+#define TCPI_OPT_SACK       2
+#define TCPI_OPT_WSCALE     4
+struct tcp_info {
+    uint8_t  tcpi_state, tcpi_ca_state, tcpi_retransmits, tcpi_probes, tcpi_backoff, tcpi_options;
+    uint8_t  tcpi_snd_wscale : 4, tcpi_rcv_wscale : 4;
+    uint8_t  tcpi_delivery_rate_app_limited : 1, tcpi_fastopen_client_fail : 2;
+    uint32_t tcpi_rto, tcpi_ato, tcpi_snd_mss, tcpi_rcv_mss;
+    uint32_t tcpi_unacked, tcpi_sacked, tcpi_lost, tcpi_retrans, tcpi_fackets;
+    uint32_t tcpi_last_data_sent, tcpi_last_ack_sent, tcpi_last_data_recv, tcpi_last_ack_recv;
+    uint32_t tcpi_pmtu, tcpi_rcv_ssthresh, tcpi_rtt, tcpi_rttvar, tcpi_snd_ssthresh, tcpi_snd_cwnd, tcpi_advmss, tcpi_reordering;
+    uint32_t tcpi_rcv_rtt, tcpi_rcv_space;
+    uint32_t tcpi_total_retrans;
+    uint64_t tcpi_pacing_rate, tcpi_max_pacing_rate, tcpi_bytes_acked, tcpi_bytes_received;
+    uint32_t tcpi_segs_out, tcpi_segs_in;
+    uint32_t tcpi_notsent_bytes, tcpi_min_rtt, tcpi_data_segs_in, tcpi_data_segs_out;
+    uint64_t tcpi_delivery_rate, tcpi_busy_time, tcpi_rwnd_limited, tcpi_sndbuf_limited;
+    uint32_t tcpi_delivered, tcpi_delivered_ce;
+    uint64_t tcpi_bytes_sent, tcpi_bytes_retrans;
+    uint32_t tcpi_dsack_dups, tcpi_reord_seen, tcpi_rcv_ooopack, tcpi_snd_wnd, tcpi_rcv_wnd, tcpi_rehash;
+    uint16_t tcpi_total_rto, tcpi_total_rto_recoveries;
+    uint32_t tcpi_total_rto_time, tcpi_received_ce;
+    uint32_t tcpi_delivered_e1_bytes, tcpi_delivered_e0_bytes, tcpi_delivered_ce_bytes;
+    uint32_t tcpi_received_e1_bytes, tcpi_received_e0_bytes, tcpi_received_ce_bytes;
+    uint16_t tcpi_accecn_fail_mode, tcpi_accecn_opt_seen;
+};
+#define SIN6_LEN_RFC2133 24   /* the old sockaddr_in6 without sin6_scope_id, still accepted */
 
 /* ── event file descriptors ── */
 #define EFD_SEMAPHORE      1

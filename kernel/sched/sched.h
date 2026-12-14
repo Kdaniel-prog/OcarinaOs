@@ -36,6 +36,8 @@ void      sched_set_thread_finished_hook(void (*hook)(void));
 
 uint32_t sched_current_cpu(void);
 uint64_t sched_online_cpu_mask(void);
+/* Threads running or ready on every online CPU, idle threads not counted (memory pressure "full"). */
+uint32_t sched_busy_threads(void);
 /* Returns 0, or -1 when the mask names no online CPU; a running thread moves at its next reschedule. */
 int      sched_set_affinity(thread_t *thread, uint64_t mask);
 void     sched_set_nice(thread_t *thread, int nice);
@@ -91,6 +93,11 @@ void sched_set_group(thread_t *thread, sched_group_t *group);
 /* The current thread stalls on memory or I/O until the matching end (pressure files; the memory agent's PSI hook). */
 void sched_pressure_stall_begin(pressure_resource_t resource);
 void sched_pressure_stall_end(pressure_resource_t resource);
+
+/* Asks cpu to run the scheduler soon (an IPI unless it is the caller); safe from any context. */
+void     sched_request_reschedule(uint32_t cpu);
+/* Frequency governor input (Linux cpufreq_update_util): runs on cpu at every scheduler event, interrupts off, run queue locked. */
+void     sched_set_utilization_hook(void (*hook)(uint32_t cpu, uint32_t utilization, uint64_t now));
 
 /* Called by the timer interrupt; returns the next scheduler deadline for this CPU (0 = none, the CPU is idle). */
 uint64_t sched_timer_tick(uint64_t now);

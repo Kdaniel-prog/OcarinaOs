@@ -33,6 +33,7 @@
 #define PAGE_SIZE                   4096
 #define ANONYMOUS_PAGES             16
 #define MEMFD_PAGES                 4
+#define RESERVATION_BYTES           (1UL << 40)
 #define MESSAGE_BYTES               64
 #define DUMB_WIDTH                  64
 #define DUMB_HEIGHT                 64
@@ -176,6 +177,8 @@ static void exercise_mappings(void) {
     check(anonymous != MAP_FAILED, "anonymous mmap");
     if (anonymous != MAP_FAILED) {
         for (int page = 0; page < ANONYMOUS_PAGES; page++) anonymous[page * PAGE_SIZE] = (char)page;
+        check(mlock(anonymous, PAGE_SIZE) == 0 && munlock(anonymous, PAGE_SIZE) == 0, "mlock");
+        check(madvise(anonymous, ANONYMOUS_PAGES * PAGE_SIZE, MADV_FREE) == 0, "MADV_FREE");
         check(munmap(anonymous, ANONYMOUS_PAGES * PAGE_SIZE) == 0, "munmap");
     }
     int file = open(self_path, O_RDONLY | O_CLOEXEC);
@@ -191,6 +194,25 @@ static void exercise_mappings(void) {
         check(munmap(shared, MEMFD_PAGES * PAGE_SIZE) == 0, "memfd munmap");
     }
     if (memory_file >= 0) close(memory_file);
+}
+
+/* A Wine-style 1 TiB PROT_NONE reservation: pages committed inside it, discarded, moved by mremap, inherited by fork. */
+static void exercise_reservation(void) {
+    char *reservation = mmap(NULL, RESERVATION_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    check(reservation != MAP_FAILED, "1 TiB PROT_NONE reservation");
+    if (reservation == MAP_FAILED) return;
+    char *committed = reservation + RESERVATION_BYTES / 2;
+    size_t length = ANONYMOUS_PAGES * PAGE_SIZE;
+    check(mprotect(committed, length, PROT_READ | PROT_WRITE) == 0, "mprotect inside the reservation");
+    memset(committed, 1, length);
+    check(madvise(committed, PAGE_SIZE, MADV_DONTNEED) == 0 && committed[0] == 0, "MADV_DONTNEED");
+    char *moved = mremap(committed, length, 2 * length, MREMAP_MAYMOVE);
+    check(moved != MAP_FAILED && moved[PAGE_SIZE] == 1, "mremap move");
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    check(child > 0 && waitpid(child, NULL, 0) == child, "fork with a 1 TiB reservation");
+    if (moved != MAP_FAILED) check(munmap(moved, 2 * length) == 0, "munmap of the moved pages");
+    check(munmap(reservation, RESERVATION_BYTES) == 0, "munmap of the reservation");
 }
 
 /* A process that opens the card itself is another DRM client: the parent's fake offset is EACCES for it (Linux drm_gem_mmap). */
@@ -261,6 +283,7 @@ static void exercise(int card) {
     exercise_network();
     exercise_locks();
     exercise_mappings();
+    exercise_reservation();
     exercise_gaming();
     if (card >= 0) {
         exercise_drm(card);

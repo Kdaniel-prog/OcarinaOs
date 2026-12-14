@@ -55,7 +55,7 @@ and `[setup] framebuffer mapped, entering render loop`.
 ## Layout
 | Path | What |
 |------|------|
-| `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test` and `alsa_test`, found by name) |
+| `boot/limine.conf` | Limine config; module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test`, `alsa_test` and `uevent_test`, found by name) |
 | `hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input (PS/2, evdev registry `input/evdev.c`), usb (xHCI, HID parser, mass storage), storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA, virtio-snd, ALSA `/dev/snd`), net (Ethernet drivers, Wi-Fi detection). Support matrix: [docs/hardware.md](docs/hardware.md) |
 | `kernel/core/main.c` | `kmain` init sequence; `stack_protector.c` (canary, stack self-test) |
 | `kernel/mm`, `kernel/sched` | PMM/VMM/heap, guarded kernel stacks, user-memory helpers ([docs/security.md](docs/security.md)); SMP EEVDF scheduler with per-CPU run queues, tickless timers, kernel lock ([docs/scheduler.md](docs/scheduler.md)) |
@@ -64,12 +64,13 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `kernel/macos` | Mach-O loader + BSD/Mach traps |
 | `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs, sysfs (`/sys` device discovery), ext4 (read/write, journal), FAT16/32, exFAT, NTFS (read-only), refcounted vnodes and dentry cache, page cache with `msync` write-back, `/dev` block nodes, disk and partition auto-mount at `/mnt/<device>` ([docs/filesystems.md](docs/filesystems.md)) |
 | `kernel/block` | block device registry, sector I/O and flush shared by every disk driver, MBR/GPT partitions ([docs/drivers/storage.md](docs/drivers/storage.md)) |
-| `kernel/lib` | small shared helpers: CRC32 and CRC32C, sleeping locks, ChaCha20/BLAKE2s random generator (`random.c`), the one `memset` |
+| `kernel/device` | driver model: buses, devices, drivers and classes, power-management ordering, uevents; `/sys` is built from it ([docs/drivers/driver-model.md](docs/drivers/driver-model.md)) |
+| `kernel/lib` | small shared helpers: CRC32 and CRC32C, sleeping locks, ChaCha20/BLAKE2s random generator (`random.c`), the one `memset`, AVL tree (`balanced_tree.c`) and range tree with largest-gap search (`range_tree.c`) |
 | `kernel/drm` | Linux DRM ABI on `/dev/dri/card0` + `renderD128`: KMS, GEM, virtio-gpu ioctls ([docs/drivers/graphics.md](docs/drivers/graphics.md)) |
 | `kernel/linux_compatibility` | Linux driver shim (LinuxKPI-style, built against upstream Linux 6.18 headers, only `kernel_bridge.c` sees kernel headers; runs virtio-rng and the cfg80211/mac80211 Wi-Fi stack); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |
-| `kernel/net` | network stack: `core/` (interfaces incl. `lo`, timers, ARP neighbour cache, IPv4, ICMP, raw, routing, DHCP), `udp/`, `tcp/` (RFC 9293); the AF_INET socket families live in `kernel/linux` ([docs/network-stack.md](docs/network-stack.md), drivers in [docs/drivers/network.md](docs/drivers/network.md)) |
+| `kernel/net` | network stack: `core/` (interfaces incl. `lo`, timers, ARP/NDP neighbour cache, IPv4, IPv6 with SLAAC and DHCPv6, ICMP, raw, routing, DHCP, packet filter with connection tracking), `udp/`, `tcp/` (RFC 9293, SACK, CUBIC); the AF_INET socket families live in `kernel/linux` ([docs/network-stack.md](docs/network-stack.md), drivers in [docs/drivers/network.md](docs/drivers/network.md)) |
 | `kernel/wayland` | in-kernel Wayland server: migration leftover, move it to the userspace compositor (U1) and then delete it |
-| `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `alsa_test/` (ALSA smoke test), `libc/syscall.h` |
+| `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `alsa_test/` (ALSA smoke test), `uevent_test/` (USB hot-unplug uevent), `libc/syscall.h` |
 | `tools/` | host tools (bakefont, limine binaries), `test/smoke_test.sh` |
 
 GUI architecture: the kernel only exposes devices (`/dev/fb0`, evdev, shm, AF_UNIX). All drawing happens in userspace

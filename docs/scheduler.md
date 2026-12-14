@@ -52,7 +52,7 @@ Each CPU has its own run queue. The policy is EEVDF, as in Linux 6.6+:
 
 Everything above works on scheduling entities (`sched_entity_t`): a thread, or a CPU group on one CPU. Each queue
 (`sched_queue_t`, Linux `cfs_rq`) keeps its runnable entities, the running one included, in an AVL tree
-(`kernel/sched/balanced_tree.c`) ordered by virtual deadline. Every node also stores the smallest `vruntime` in its
+(`kernel/lib/balanced_tree.c`) ordered by virtual deadline. Every node also stores the smallest `vruntime` in its
 subtree, so the search for the earliest eligible deadline skips subtrees with no eligible entity.
 
 | Operation | Cost |
@@ -84,6 +84,16 @@ process's group (kernel threads at none).
   threads of the group stop at their next tick. A thread can overrun by one housekeeping tick (10 ms) per period, and
   it is throttled only on its way back to user mode, never inside the kernel.
 
+### Utilization and the frequency governor (`kernel/sched/utilization.c`)
+Each run queue tracks how busy its CPU is, like Linux PELT: time is cut into 1024 µs periods, each period weighs
+`y = 0.5^(1/32)` of the next one, so the average (0..1024) halves after 32 ms of idle and reaches 1024 under constant load.
+`utilization_update` closes the unfinished period and all whole periods since the last event in O(1): whole half-lives
+are shifts, the rest is a 32-entry table of `y^n`. The scheduler updates it at every `schedule()` (accounting the span
+before the switch as busy or idle) and at the busy CPU's 10 ms housekeeping tick, then calls the hook installed with
+`sched_set_utilization_hook` (Linux `cpufreq_update_util`) on that CPU, with the run queue locked and interrupts off.
+The cpufreq governor ([drivers/platform.md](drivers/platform.md#cpu-frequency-and-thermal)) is that hook, so frequency
+changes happen only on scheduler events: an idle CPU has no tick and makes no decision. `sched_request_reschedule(cpu)`
+lets other code ask a CPU for one scheduler event (cpufreq uses it for per-CPU setup and new limits).
 ### Pressure (PSI, `kernel/sched/pressure_group.c`)
 Every `sched_group_t` has a `pressure_group_t`. Each thread has `pressure_flags` (runnable, running, memory stall,
 I/O stall); a change updates the task counts of its group and every ancestor (the root group is the system).
@@ -135,15 +145,17 @@ r12-r15, saves the stack pointer, loads CR3 only if it changes, and pops the sam
 thread resumes with its own interrupt flag; new threads start with interrupts off and enable them in `sched_thread_start`. At boot,
 `sched_self_test()` switches between two threads with different interrupt flags and prints
 `[SCHED] self-test: interrupt flag kept per thread across context switches`. The old virtio-gpu workaround for the
-leaked flag is gone. virtio-gpu commands now sleep on the queue interrupt, so the driver keeps one command in flight
-with its own sleep lock (see below).
+leaked flag is gone. virtio-gpu commands now sleep on the queue interrupt, with up to 16 commands in flight (see below).
 
 ## TLB shootdown (`hal/cpu/tlb.c`)
-`tlb_shootdown_page(pagemap, address)` flushes the page locally if the page map is active, then sends vector 0xF2 to
-every other online CPU that is not idle and spins until each has run `invlpg` (only if its CR3 matches). Idle CPUs run
+`tlb_shootdown_range(pagemap, start, end)` flushes the range locally if the page map is active, then sends vector 0xF2 to
+every other online CPU that is not idle and spins until each has flushed (only if its CR3 matches): `invlpg` per page up
+to 33 pages, a CR3 reload above that (Linux `tlb_single_page_flush_ceiling`). Idle CPUs run
 the kernel page map, so they need no IPI. `tlb_shootdown_kernel()` is for kernel-half changes that every page map
 shares: every other online CPU, idle ones included, reloads CR3 (kernel stacks are mapped without the global bit). It
-runs once per 32 freed kernel stacks. `address_space.c` calls it for `munmap`, `mprotect` and the PTE updates of
+runs once per 32 freed kernel stacks; `tlb_shootdown_kernel_range` does the same for one range (`iounmap`).
+`address_space.c` batches its PTE changes and calls `tlb_shootdown_range` once per batch for `munmap`, `mprotect`,
+`madvise`, `msync`, `mremap` and exit, and once per page for
 the page-fault handler. The spin is bounded by one IPI round trip. A dying process and `execve` switch to another page
 map before the old one is freed.
 
@@ -174,9 +186,37 @@ The interrupt runs the expired events (callbacks outside the lock), then program
 An idle CPU programs only its next timer event and halts. Sleeps (`nanosleep`, `clock_nanosleep`, `linux_sleep_until`)
 arm the thread's own `sleep_timer`, so they wake within the timer interrupt latency instead of the next 10 ms tick.
 
-**ARAT**: `CPUID.06H:EAX[2]` says whether the LAPIC timer keeps running in deep C-states. The kernel only uses `hlt`
-(C1), where the LAPIC timer always runs. Without ARAT, deeper C-states would need the HPET as a broadcast timer; the
-boot line reports which case applies.
+**ARAT**: `CPUID.06H:EAX[2]` says whether the LAPIC timer keeps running in deep C-states. Without ARAT the timer
+stops from C2 on (Linux `lapic_timer_check_state`), so the idle driver drops those states; an HPET broadcast timer
+would bring them back (not done yet). The boot line reports which case applies.
+
+### Idle states (`hal/cpu/cpu_idle.c`, `hal/platform/acpi_processor.c`)
+Like Linux `acpi_idle`, the states come from ACPI:
+- At boot every processor object (`Processor` or `ACPI0007`) gets the OS capabilities through `_OSC` (processor UUID
+  `4077A616-...`), else `_PDC`: Linux's `arch_acpi_set_proc_cap_bits` (SMP C-states, FFH C1 and C2/C3 when MWAIT
+  exists, EST and HWP bits for PWR-5), so the firmware hands out its MWAIT states.
+- `_CST` of the first processor lists the states. A Fixed Hardware register with the Intel native class
+  (bit width 1, bit offset 2) is MWAIT with the hint in the address, kept only if CPUID leaf 5 lists that sub-state.
+  A C1 of another kind is `hlt`. A C2 in system I/O is entered by reading the port, then the PM timer (Linux
+  `acpi_idle_do_entry`); I/O C3 needs bus-master arbitration control (pre-2008 chipsets) and is skipped. Without
+  `_CST`, or without a C1 in it, C1 is `hlt` ("ACPI HLT"). States without ARAT stop at C1 (above).
+- MWAIT monitors the CPU's `reschedule_requested` word, so a wake-up store ends the wait without an interrupt. With
+  the interrupt break-event extension (`CPUID.05H:ECX[1]`) MWAIT waits with interrupts off, as Linux does.
+
+**Governor**: `sched_idle()` passes the deadline `timer_program_current_cpu()` just set. The predicted idle time is
+the time to that event, cut to twice the CPU's moving average of recent idle periods (1/8 weight for the newest, the
+menu governor's correction for device interrupts that end idle early). The deepest state whose target residency
+(2 x exit latency, Linux's `latency_factor`) fits is entered; the scan is over at most 8 states.
+
+**Statistics** in Linux's layout: `/sys/devices/system/cpu/cpuN/cpuidle/stateK/{name,desc,latency,residency,usage,time}`
+(time in microseconds, usage and time read live) and `/sys/devices/system/cpu/cpuidle/{current_driver,current_governor_ro}`
+(`acpi_idle`, `menu`). QEMU has no `_CST` and TCG no MWAIT, so it shows `C1 (ACPI HLT)`; the step-18 test SSDT adds an I/O C2. Not done
+yet: Intel per-model tables (`intel_idle`, for firmware without `_CST`), `_LPI`, HPET broadcast, package C-state
+residency counters.
+
+### CPU frequency
+One implementation: the schedutil governor, the HWP, CPPC and `_PSS` drivers, the energy preference that follows the AC adapter
+and the thermal limits are in [drivers/platform.md](drivers/platform.md#cpu-frequency-and-thermal) (`hal/platform/cpu_frequency*.c`).
 
 ### Measured (QEMU q35, 4 CPUs, TCG)
 - Before: a 100 Hz periodic LAPIC tick on the bootstrap CPU, always on; APs were never used.
@@ -222,13 +262,15 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
 - `timerfd`, `poll`, `epoll_wait`, `futex` timeouts still round to 10 ms ticks; only sleeps use the timer queues.
 - No periodic balancing between busy CPUs, no NUMA or SMT awareness, no `SCHED_FIFO`/`SCHED_RR`. Group entity
   weights on other CPUs are refreshed only by their own enqueues, dequeues and ticks.
+- Utilization is not frequency-invariant (no APERF/MPERF scaling) and is per CPU, not per task: a thread that migrates
+  does not carry its history, so the new CPU ramps up over a few tens of milliseconds.
 - Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
   buffers have their own sleeping locks (`kernel/lib/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
-  volume lock, never the other way round). The dentry cache relies on the kernel lock and restarts its scans after anything that may sleep; the page cache uses a spinlock. virtio-gpu commands sleep on MSI-X
-  too; the command page has a sleep lock (`command_lock` in `hal/display/virtio_gpu.c`, innermost, taken by DRM
-  ioctls and never held across another lock). DRM takes its own sleep locks outside it (per-file `context_lock`,
-  device `mode_lock`) and reference-counts GEM objects across every sleep ([drivers/graphics.md](drivers/graphics.md)).
+  volume lock, never the other way round). The dentry cache relies on the kernel lock and restarts its scans after anything that may sleep; the page cache uses a spinlock. virtio-gpu commands sleep on the
+  queue interrupt too; each has its own command slot, so they need no lock of their own (the kernel lock guards the
+  free slots and the ring). DRM takes its own sleep locks (per-file `context_lock`, device `mode_lock`) and
+  reference-counts GEM objects across every sleep ([drivers/graphics.md](drivers/graphics.md))..
   Each ALSA card has a sleep lock (`sound_card_t.lock`, taken by its ioctls, poll, open, close and service pass,
   dropped while a PCM call waits for a period), and each HDA controller one for its verbs (innermost, taken inside the
   card lock) ([drivers/audio.md](drivers/audio.md)).

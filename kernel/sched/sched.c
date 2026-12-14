@@ -2,6 +2,7 @@
 #include "sched.h"
 #include "kernel_lock.h"
 #include "timer.h"
+#include "utilization.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
 #include "cpu/per_cpu.h"
@@ -9,6 +10,7 @@
 #include "cpu/idt.h"
 #include "cpu/local_apic.h"
 #include "cpu/msr.h"
+#include "cpu/cpu_idle.h"
 #include "../../kernel/mm/vmm.h"
 #include "../mm/heap.h"
 #include <stddef.h>
@@ -42,6 +44,7 @@ typedef struct {
     uint64_t        next_tick;           // housekeeping tick while busy
     uint64_t        slice_end;           // monotonic time at which current's slice runs out
     volatile uint32_t in_idle_loop;      // this CPU has reached sched_idle
+    utilization_t   utilization;         // busy share of this CPU, input of the frequency governor
 } run_queue_t;
 
 static run_queue_t run_queues[SMP_MAXIMUM_CPUS];
@@ -52,6 +55,7 @@ static thread_t *finished_threads;                    // dead threads that have 
 static void (*thread_finished_hook)(void);
 static int  (*user_return_pending)(thread_t *thread);
 static void (*user_return_work)(trap_frame_t *frame);
+static void (*utilization_hook)(uint32_t cpu, uint32_t utilization, uint64_t now);
 
 extern void thread_entry_trampoline(void);
 
@@ -365,6 +369,17 @@ static uint64_t allowed_cpus(const thread_t *thread) {
     return allowed ? allowed : scheduler_cpu_mask;
 }
 
+static uint32_t cpu_load(uint32_t cpu) {
+    return run_queues[cpu].root.thread_count;
+}
+
+uint32_t sched_busy_threads(void) {
+    uint32_t busy = 0;
+    for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++)
+        if (scheduler_cpu_mask & (1ULL << cpu)) busy += cpu_load(cpu);
+    return busy;
+}
+
 /* Prefer the last CPU when it is idle, then any idle allowed CPU, then the allowed CPU with the fewest runnable threads. */
 static uint32_t select_cpu(const thread_t *thread, uint32_t previous_cpu) {
     uint64_t allowed = allowed_cpus(thread);
@@ -373,7 +388,7 @@ static uint32_t select_cpu(const thread_t *thread, uint32_t previous_cpu) {
     for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++) {
         if (!(allowed & (1ULL << cpu))) continue;
         if (cpu_available(cpu)) return cpu;
-        uint32_t load = run_queues[cpu].root.thread_count;
+        uint32_t load = cpu_load(cpu);
         if (best == NO_CPU || load < best_load || (load == best_load && cpu == previous_cpu)) { best = cpu; best_load = load; }
     }
     return best;
@@ -384,6 +399,19 @@ static void request_reschedule(uint32_t cpu_index) {
     if (cpu == per_cpu_current()) { cpu->reschedule_requested = 1; return; }
     if (__atomic_exchange_n(&cpu->reschedule_requested, 1, __ATOMIC_SEQ_CST)) return;
     local_apic_send_ipi(cpu->local_apic_id, IDT_VECTOR_RESCHEDULE);
+}
+
+void sched_request_reschedule(uint32_t cpu) { request_reschedule(cpu); }
+
+/* Scheduler event on queue's CPU (queue lock held): account the last span and tell the frequency governor. */
+static void utilization_event(run_queue_t *queue, uint32_t cpu, uint64_t now, int busy) {
+    utilization_update(&queue->utilization, now, busy);
+    void (*hook)(uint32_t, uint32_t, uint64_t) = __atomic_load_n(&utilization_hook, __ATOMIC_ACQUIRE);
+    if (hook) hook(cpu, queue->utilization.average, now);
+}
+
+void sched_set_utilization_hook(void (*hook)(uint32_t cpu, uint32_t utilization, uint64_t now)) {
+    __atomic_store_n(&utilization_hook, hook, __ATOMIC_RELEASE);
 }
 
 /* Linux find_matching_se: climbs both entities until they sit in the same queue. */
@@ -569,6 +597,7 @@ static void schedule(void) {
     cpu->reschedule_requested = 0;
     uint64_t now = system_timer_nanoseconds();
     system_timer_update_ticks(now);
+    utilization_event(queue, cpu->index, now, previous != queue->idle_thread);
     if (previous != queue->idle_thread) put_previous(queue, previous, cpu->index, now);
     thread_t *next = pick_next(queue);
     if (!next) next = queue->idle_thread;
@@ -832,6 +861,7 @@ uint64_t sched_timer_tick(uint64_t now) {
         cpu->reschedule_requested = 1;
     if (busy && queue->current->entity.queued) group_weights_refresh(queue->current->entity.queue);
     if (busy && queue->current->throttle_deadline) cpu->reschedule_requested = 1;
+    if (busy) utilization_event(queue, cpu->index, now, 1);
     uint64_t deadline = scheduler_deadline(queue, now);
     spinlock_release(&queue->lock);
     // An idle CPU runs its own woken threads; only a busy one asks an idle CPU to steal.
@@ -1010,8 +1040,8 @@ void sched_idle(void) {
         }
         // No periodic tick while idle: only the earliest timer event may wake this CPU.
         cpu->idle = 1;
-        timer_program_current_cpu(0);
-        if (!cpu->reschedule_requested && !queue->root.thread_count) __asm__ volatile("sti; hlt; cli");
+        uint64_t next_event = timer_program_current_cpu(0);
+        if (!cpu->reschedule_requested && !queue->root.thread_count) cpu_idle_enter(next_event);
         cpu->idle = 0;
         system_timer_update_ticks(system_timer_nanoseconds());
     }

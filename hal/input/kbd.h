@@ -23,7 +23,7 @@ int kbd_key_held(uint8_t scancode); /* 1 if the scancode is currently pressed */
 #define KBD_SC_RIGHT      0x4D   /* extended — not tracked */
 
 /* F2 → firmware setup callback.
- * Set this to firmware_enter_setup (or any function) and it fires
+ * The boot flow sets it to its firmware-setup request and it fires
  * from the keyboard IRQ whenever F2 is pressed — works from boot,
  * splash screen, desktop, or shell. */
 extern void (*kbd_f2_callback)(void);

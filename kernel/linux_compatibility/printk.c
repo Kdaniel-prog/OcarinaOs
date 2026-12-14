@@ -5,6 +5,7 @@
 #include <linux/kobject.h>
 #include <linux/string.h>
 #include <linux/mm.h>
+#include <linux/sched.h>
 #include "kernel_bridge.h"
 
 #define LOG_LINE_SIZE 512
@@ -52,11 +53,7 @@ void panic(const char *format, ...)
     va_start(arguments, format);
     vscnprintf(line, sizeof(line), format, arguments);
     va_end(arguments);
-    linux_compatibility_serial_write(LOG_PREFIX "PANIC: ");
-    linux_compatibility_serial_write(line);
-    linux_compatibility_serial_write("\n");
-    for (;;)
-        __asm__ __volatile__("cli; hlt");
+    linux_compatibility_panic(line);
 }
 
 void warn_slowpath_fmt(const char *file, const int line, unsigned taint, const char *format, ...)
@@ -69,6 +66,12 @@ void warn_slowpath_fmt(const char *file, const int line, unsigned taint, const c
     va_start(arguments, format);
     vprintk(format, arguments);
     va_end(arguments);
+}
+
+/* There is no unwinder: the report names the task and the call site. */
+void dump_stack(void)
+{
+    printk(KERN_EMERG "dump_stack called from %lx by %s\n", (unsigned long)__builtin_return_address(0), current->comm);
 }
 
 void linux_compatibility_bug(const char *file, int line)

@@ -19,6 +19,16 @@ typedef struct elf_image {
 /* Maps the PT_LOAD segments of file; ET_DYN images are placed at dynamic_base. Returns 0 or a negative errno. */
 int elf_load(address_space_t *space, vnode_t *file, uint64_t dynamic_base, elf_image_t *out);
 
+/* What the startup stack carries: arguments, environment and the auxiliary vector values. */
+typedef struct elf_stack_request {
+    const char *const *argv;
+    const char *const *envp;
+    const elf_image_t *main_image;
+    uint64_t           interpreter_base;
+    const char        *executable_path;
+    uint32_t           uid, euid, gid, egid;
+    int                secure;             /* AT_SECURE: the exec changed IDs or raised capabilities */
+} elf_stack_request_t;
+
 /* Builds the startup stack at USER_STACK_TOP and returns the initial RSP, or a negative errno. */
-int64_t elf_build_stack(address_space_t *space, const char *const *argv, const char *const *envp,
-                        const elf_image_t *main_image, uint64_t interpreter_base, const char *executable_path);
+int64_t elf_build_stack(address_space_t *space, const elf_stack_request_t *stack_request);

@@ -1,6 +1,6 @@
 #include "task.h"
 #include "../../kernel/mm/heap.h"
-#include "../../kernel/sched/balanced_tree.h"
+#include "../../kernel/lib/balanced_tree.h"
 #include <stddef.h>
 
 extern volatile uint64_t tick_count;
@@ -37,7 +37,7 @@ static int deadline_from_user_timespec(uint64_t timeout_address, uint64_t *deadl
 }
 
 /* Applies a temporary signal mask for ppoll/pselect/epoll_pwait; the original is restored after the handler. */
-static int apply_temporary_mask(uint64_t mask_address, uint64_t mask_size) {
+int signal_mask_apply_temporary(uint64_t mask_address, uint64_t mask_size) {
     if (!mask_address) return 0;
     if (mask_size != sizeof(uint64_t)) return -EINVAL;
     uint64_t mask;
@@ -50,7 +50,7 @@ static int apply_temporary_mask(uint64_t mask_address, uint64_t mask_size) {
 }
 
 /* Keeps the temporary mask only when a signal is about to be delivered. */
-static void finish_temporary_mask(int64_t result) {
+void signal_mask_finish_temporary(int64_t result) {
     linux_thread_t *self = linux_current_thread();
     if (!self->restore_saved_mask || result == -EINTR) return;
     self->blocked_signals    = self->saved_blocked_signals;
@@ -117,10 +117,10 @@ static int64_t sys_ppoll(uint64_t descriptors, uint64_t count, uint64_t timeout_
     uint64_t deadline;
     int result = deadline_from_user_timespec(timeout_address, &deadline);
     if (result < 0) return result;
-    result = apply_temporary_mask(mask, mask_size);
+    result = signal_mask_apply_temporary(mask, mask_size);
     if (result < 0) return result;
     int64_t ready = poll_with_deadline(descriptors, count, deadline);
-    finish_temporary_mask(ready);
+    signal_mask_finish_temporary(ready);
     return ready;
 }
 
@@ -201,11 +201,11 @@ static int64_t sys_pselect6(int64_t count, uint64_t read_set, uint64_t write_set
     uint64_t deadline;
     int result = deadline_from_user_timespec(timeout_address, &deadline);
     if (result < 0) return result;
-    result = apply_temporary_mask(mask_pair[0], mask_pair[1]);
+    result = signal_mask_apply_temporary(mask_pair[0], mask_pair[1]);
     if (result < 0) return result;
     const uint64_t set_addresses[3] = { read_set, write_set, except_set };
     int64_t ready = do_select((int)count, set_addresses, deadline);
-    finish_temporary_mask(ready);
+    signal_mask_finish_temporary(ready);
     return ready;
 }
 
@@ -506,10 +506,10 @@ static int64_t sys_epoll_wait(int64_t epoll_fd, uint64_t events, int64_t maximum
 
 static int64_t sys_epoll_pwait(int64_t epoll_fd, uint64_t events, int64_t maximum, int64_t timeout,
                                uint64_t mask, uint64_t mask_size) {
-    int result = apply_temporary_mask(mask, mask_size);
+    int result = signal_mask_apply_temporary(mask, mask_size);
     if (result < 0) return result;
     int64_t ready = epoll_wait_until(epoll_fd, events, maximum, epoll_deadline(timeout));
-    finish_temporary_mask(ready);
+    signal_mask_finish_temporary(ready);
     return ready;
 }
 
@@ -518,10 +518,10 @@ static int64_t sys_epoll_pwait2(int64_t epoll_fd, uint64_t events, int64_t maxim
     uint64_t deadline;
     int result = deadline_from_user_timespec(timeout_address, &deadline);
     if (result < 0) return result;
-    result = apply_temporary_mask(mask, mask_size);
+    result = signal_mask_apply_temporary(mask, mask_size);
     if (result < 0) return result;
     int64_t ready = epoll_wait_until(epoll_fd, events, maximum, deadline);
-    finish_temporary_mask(ready);
+    signal_mask_finish_temporary(ready);
     return ready;
 }
 

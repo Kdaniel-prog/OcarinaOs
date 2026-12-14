@@ -115,5 +115,7 @@ void poll_set_finish(poll_set_t *set);
 int  file_poll(open_file_t *file);
 /* Blocks until poll reports one of events (or an error/hangup); -EAGAIN for O_NONBLOCK, -ERESTARTSYS on a signal. */
 int          file_wait_ready(open_file_t *file, int events);
-/* O_NONBLOCK on the file, or MSG_DONTWAIT on the current call (Linux passes it per call, not in f_flags). */
+/* pread/pwrite work on it: a VFS file that is not a FIFO or socket. */
+int          open_file_seekable(const open_file_t *file);
+/* O_NONBLOCK on the file, or a call that must not sleep (call_nonblocking: io_uring tries before it waits). */
 int          file_nonblocking(const open_file_t *file);

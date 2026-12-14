@@ -22,13 +22,26 @@ void          linux_compatibility_heap_free(void *address);
 void         *linux_compatibility_block_allocate(unsigned long page_count);
 unsigned long linux_compatibility_block_pages(const void *address);
 void          linux_compatibility_block_free(void *address);
-void         *linux_compatibility_pages_allocate(unsigned long page_count);
+/* Page-API frames (struct page owned by the Linux refcount): a block below address_limit, NULL when none is free; free returns the block length, 0 for other memory. */
+void         *linux_compatibility_frames_allocate(unsigned long page_count, unsigned long long address_limit);
+unsigned long linux_compatibility_frames_free(void *address);
+/* Block, frame and DMA allocations also map the vmemmap pages that cover them; the array reserves its virtual range at boot. */
+unsigned long linux_compatibility_vmemmap_base(void);
+unsigned long linux_compatibility_vmemmap_backing_pages(void);
+/* Pages currently owned by the Linux page API (boot self-test leak check). */
+unsigned long linux_compatibility_frame_pages(void);
 void          linux_compatibility_pages_free(void *address, unsigned long page_count);
+/* Zeroed coherent DMA pages whose last byte lies at or below address_limit (the device mask); NULL when none are free. */
+void         *linux_compatibility_dma_pages_allocate(unsigned long page_count, unsigned long long address_limit);
 unsigned long linux_compatibility_direct_map_offset(void);
 unsigned long linux_compatibility_kernel_physical_base(void);
-void         *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size);
+/* Uncached, or write-combining when write_combining != 0; NULL when the window or memory is exhausted. */
+void         *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size, int write_combining);
+void          linux_compatibility_unmap_mmio(volatile void *address);
 
 void          linux_compatibility_serial_write(const char *text);
+/* Linux panic() and BUG(): the OcarinaOs kernel panic with registers and a call trace. */
+void          linux_compatibility_panic(const char *reason) __attribute__((noreturn));
 void          linux_compatibility_delay_microseconds(unsigned long microseconds);
 unsigned long linux_compatibility_monotonic_nanoseconds(void);
 void          linux_compatibility_random_bytes(void *buffer, unsigned long length);
@@ -45,6 +58,8 @@ void          linux_compatibility_thread_set_task(void *task);
 void          linux_compatibility_thread_block(unsigned long wake_tick);
 void          linux_compatibility_thread_wake(void *thread);
 void          linux_compatibility_thread_yield(void);
+/* Nice value -20..19 of a thread (EEVDF weight; there are no real-time classes). */
+void          linux_compatibility_thread_set_nice(void *thread, int nice);
 
 int           linux_compatibility_pci_device_count(void);
 void          linux_compatibility_pci_location(int index, linux_compatibility_pci_location_t *location);

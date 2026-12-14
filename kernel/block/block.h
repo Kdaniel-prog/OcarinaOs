@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "sched/sched.h"
+#include "device/device.h"
 
 #define BLOCK_DEVICE_NAME_LENGTH 16
 
@@ -15,6 +16,8 @@ typedef int (*block_transfer_function_t)(block_device_t *device, uint64_t first_
                                          uint32_t sector_count, uint64_t buffer_physical_address);
 /* Makes every completed write durable (drains the device's volatile write cache). */
 typedef int (*block_flush_function_t)(block_device_t *device);
+/* Power-off: puts the device in a safe state (NVMe CC.SHN); no command follows. */
+typedef void (*block_shutdown_function_t)(block_device_t *device);
 
 struct block_device {
     char                      name[BLOCK_DEVICE_NAME_LENGTH];
@@ -25,13 +28,19 @@ struct block_device {
     block_transfer_function_t read;
     block_transfer_function_t write;
     block_flush_function_t    flush;                          /* NULL = no volatile write cache */
+    block_shutdown_function_t shutdown;                       /* NULL = nothing to do at power-off */
     void                     *driver_data;
     block_device_t           *parent;                         /* whole disk of a partition, NULL for a disk */
     uint64_t                  parent_first_sector;            /* partition start on the parent disk */
     uint32_t                  partition_number;               /* 1-based, 0 for a whole disk */
     uint32_t                  partition_count;                /* partitions registered on this disk */
     int                       mounted;                        /* a filesystem uses it, so no partition rescan */
+    device_t                  device;                         /* /sys/class/block/<name>, below the probing device */
 };
+
+/* block_sysfs.c: the block class device of a registered disk or partition, and its removal before the slot is freed. */
+void block_device_model_add(block_device_t *device);
+void block_device_model_remove(block_device_t *device);
 
 /* Copies the description into the registry, self-tests sector 0 and scans partitions; NULL unless the sector size is 512, 1024, 2048 or 4096. */
 block_device_t *block_device_register(const block_device_t *description);
@@ -50,6 +59,8 @@ void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const ch
 int block_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, void *buffer);
 int block_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, const void *buffer);
 int block_flush(block_device_t *device);
+/* Power-off and reboot: flushes and shuts down every disk, then refuses all further I/O. */
+void block_shutdown_all(void);
 
 /* Drivers' submit-and-wait: sleeps until condition(context), at most 5 s; polled re-checks every tick (no interrupt). 0 = timed out. */
 int block_command_wait(wait_queue_t *queue, int (*condition)(void *context), void *context, int polled);

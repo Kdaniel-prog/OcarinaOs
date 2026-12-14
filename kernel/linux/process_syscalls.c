@@ -21,6 +21,10 @@
 #define RUSAGE_THREAD   1
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
+#define PR_OCARINA_SET_NO_NETWORK 0x4F430001   // OcarinaOs: "OC" prefix, as Yama's PR_SET_PTRACER uses "Ya"
+#define PR_OCARINA_GET_NO_NETWORK 0x4F430002
+#define PR_SET_CHILD_SUBREAPER 36
+#define PR_GET_CHILD_SUBREAPER 37
 #define COMMAND_NAME_LENGTH 16
 #define MSR_FS_BASE 0xC0000100
 
@@ -77,6 +81,7 @@ static int64_t do_clone(const clone_request_t *request) {
     if ((flags & CLONE_THREAD) && (!(flags & CLONE_SIGHAND) || !(flags & CLONE_VM))) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
     linux_process_t *parent = linux_current_process();
+    if ((flags & CLONE_PARENT) && parent == linux_init_process()) return -EINVAL;   /* init has no parent to share */
     linux_thread_t *self = linux_current_thread();
     // A thread that exit_group or execve has killed must not add threads they would miss (Linux copy_process).
     if (self->killed || parent->group_exiting) return -EINTR;
@@ -95,7 +100,7 @@ static int64_t do_clone(const clone_request_t *request) {
     trap_frame_t frame = *linux_current_frame();
     frame.rax = 0;
     if (stack) frame.rsp = stack;
-    linux_thread_t *child = linux_thread_create(target, &frame);
+    linux_thread_t *child = linux_thread_create(target, &frame, self->credentials);
     if (!child) {
         cgroup_task_uncharge(target);
         if (target != parent) linux_process_release(target);
@@ -105,6 +110,7 @@ static int64_t do_clone(const clone_request_t *request) {
     __asm__ volatile ("fxsave (%0)" :: "r"(thread->fpu_state) : "memory");
     thread->fs_base = (flags & CLONE_SETTLS) ? tls : sched_current()->fs_base;
     child->blocked_signals = self->blocked_signals;
+    child->no_new_privileges = self->no_new_privileges;
     child->alternate_stack = (flags & CLONE_VM) && !(flags & CLONE_VFORK) ? (stack_t){ .ss_flags = SS_DISABLE }
                                                                          : self->alternate_stack;
     int32_t tid = (int32_t)thread->tid;
@@ -277,7 +283,7 @@ static int64_t wait_for_child(int64_t pid, uint64_t options, linux_process_t **f
     }
 }
 
-static int64_t sys_wait4(int64_t pid, uint64_t status_address, uint64_t options, uint64_t usage_address) {
+static int64_t sys_wait4(int32_t pid, uint64_t status_address, uint64_t options, uint64_t usage_address) {
     if (options & ~(uint64_t)(WNOHANG | WUNTRACED | __WALL | __WCLONE)) return -EINVAL;
     linux_process_t *child;
     int64_t result = wait_for_child(pid, options, &child);
@@ -290,7 +296,7 @@ static int64_t sys_wait4(int64_t pid, uint64_t status_address, uint64_t options,
     return child_pid;
 }
 
-static int64_t sys_waitid(uint64_t id_type, int64_t id, uint64_t information_address, uint64_t options) {
+static int64_t sys_waitid(uint32_t id_type, int32_t id, uint64_t information_address, uint64_t options) {
     if (!(options & WEXITED)) return -EINVAL;
     int64_t pid = id_type == P_ALL ? -1 : id_type == P_PID ? id : id_type == P_PGID ? -id : 0;
     if (id_type > P_PGID) return -EINVAL;
@@ -304,7 +310,7 @@ static int64_t sys_waitid(uint64_t id_type, int64_t id, uint64_t information_add
         information.si_signo = SIGCHLD;
         information.si_code  = (status & 0x7F) ? CLD_KILLED : CLD_EXITED;
         information.fields.child.si_pid    = linux_pid(child);
-        information.fields.child.si_uid    = child->uid;
+        information.fields.child.si_uid    = child->exit_uid;
         information.fields.child.si_status = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF);
         if (!(options & WNOWAIT)) linux_process_release(child);
     }
@@ -319,30 +325,6 @@ static int64_t sys_getppid(void) {
     linux_process_t *parent = linux_current_process()->parent;
     return parent ? linux_pid(parent) : 0;
 }
-static int64_t sys_getuid(void)  { return linux_current_process()->uid; }
-static int64_t sys_getgid(void)  { return linux_current_process()->gid; }
-static int64_t sys_setuid(uint64_t uid) { linux_current_process()->uid = (uint32_t)uid; return 0; }
-static int64_t sys_setgid(uint64_t gid) { linux_current_process()->gid = (uint32_t)gid; return 0; }
-
-/* Stores real, effective and saved id in that order and stops at the first fault, like Linux. */
-static int64_t store_three_ids(uint32_t id, uint64_t real, uint64_t effective, uint64_t saved) {
-    int result = put_user(id, real);
-    if (result == 0) result = put_user(id, effective);
-    if (result == 0) result = put_user(id, saved);
-    return result;
-}
-
-static int64_t sys_getresuid(uint64_t real, uint64_t effective, uint64_t saved) {
-    return store_three_ids(linux_current_process()->uid, real, effective, saved);
-}
-
-static int64_t sys_getresgid(uint64_t real, uint64_t effective, uint64_t saved) {
-    return store_three_ids(linux_current_process()->gid, real, effective, saved);
-}
-
-static int64_t sys_getgroups(uint64_t size) { (void)size; return 0; }
-static int64_t sys_accept_identity_change(void) { return 0; }
-
 static int64_t sys_set_tid_address(uint64_t address) {
     linux_current_thread()->clear_child_tid = address;
     return (int64_t)sched_current()->tid;
@@ -371,16 +353,33 @@ static int64_t sys_arch_prctl(uint64_t code, uint64_t address) {
 
 /* ── Process groups and sessions ─────────────────────────────────────── */
 
-static int64_t sys_setpgid(int64_t pid, int64_t group) {
-    linux_process_t *self = linux_current_process();
-    linux_process_t *target = pid ? linux_process_find((int32_t)pid) : self;
-    if (!target || (target != self && target->parent != self)) return -ESRCH;
-    if (group < 0) return -EINVAL;
-    target->process_group = group ? (int32_t)group : linux_pid(target);
+static int group_in_session(int32_t group, int32_t session) {
+    for (linux_process_t *process = linux_process_table(); process; process = process->next_in_table)
+        if (!process->zombie && process->process_group == group && process->session == session) return 1;
     return 0;
 }
 
-static int64_t sys_getpgid(int64_t pid) {
+/* Linux setpgid: the caller or a child that has not called execve, in the caller's session, never a session leader. */
+static int64_t sys_setpgid(int32_t pid, int32_t group) {
+    linux_process_t *self = linux_current_process();
+    if (!pid) pid = linux_pid(self);
+    if (!group) group = pid;
+    if (group < 0) return -EINVAL;
+    linux_process_t *target = linux_process_find(pid);
+    if (!target) return -ESRCH;
+    if (target->parent == self) {
+        if (target->session != self->session) return -EPERM;
+        if (target->executed) return -EACCES;
+    } else if (target != self) {
+        return -ESRCH;
+    }
+    if (target->session == linux_pid(target)) return -EPERM;
+    if (group != pid && !group_in_session(group, self->session)) return -EPERM;
+    target->process_group = group;
+    return 0;
+}
+
+static int64_t sys_getpgid(int32_t pid) {
     linux_process_t *target = pid ? linux_process_find((int32_t)pid) : linux_current_process();
     return target ? target->process_group : -ESRCH;
 }
@@ -394,7 +393,7 @@ static int64_t sys_setsid(void) {
     return self->session;
 }
 
-static int64_t sys_getsid(int64_t pid) {
+static int64_t sys_getsid(int32_t pid) {
     linux_process_t *target = pid ? linux_process_find((int32_t)pid) : linux_current_process();
     return target ? target->session : -ESRCH;
 }
@@ -408,8 +407,12 @@ static int64_t sys_umask(uint64_t mask) {
     return previous;
 }
 
-static int64_t sys_prctl(uint64_t option, uint64_t argument) {
+/* Five arguments: read from the trap frame and passed on as one struct. */
+static int64_t sys_prctl(void) {
+    const trap_frame_t *frame = linux_current_frame();
+    prctl_arguments_t arguments = { frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8 };
     linux_process_t *self = linux_current_process();
+    uint64_t option = arguments.option, argument = arguments.argument2;
     if (option == PR_SET_NAME) {
         char name[COMMAND_NAME_LENGTH] = { 0 };   /* zero padding, like Linux set_task_comm */
         if (copy_string_from_user(name, argument, COMMAND_NAME_LENGTH - 1) < 0) return -EFAULT;
@@ -417,7 +420,15 @@ static int64_t sys_prctl(uint64_t option, uint64_t argument) {
         return 0;
     }
     if (option == PR_GET_NAME) return copy_to_user(argument, self->command_name, COMMAND_NAME_LENGTH);
-    return -EINVAL;
+    if (option == PR_SET_CHILD_SUBREAPER) { self->child_subreaper = argument != 0; return 0; }
+    if (option == PR_GET_CHILD_SUBREAPER) return put_user((int32_t)self->child_subreaper, argument);
+    if (option == PR_OCARINA_SET_NO_NETWORK) {   // like PR_SET_NO_NEW_PRIVS: the only value is 1, and it cannot be undone
+        if (argument != 1) return -EINVAL;
+        self->no_network = 1;
+        return 0;
+    }
+    if (option == PR_OCARINA_GET_NO_NETWORK) return self->no_network;
+    return linux_credentials_prctl(&arguments);
 }
 
 static int64_t sys_getrusage(int64_t who, uint64_t usage_address) {
@@ -435,24 +446,10 @@ void linux_register_process_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 61,  sys_wait4);
     SYSCALL(table, 95,  sys_umask);
     SYSCALL(table, 98,  sys_getrusage);
-    SYSCALL(table, 102, sys_getuid);
-    SYSCALL(table, 104, sys_getgid);
-    SYSCALL(table, 105, sys_setuid);
-    SYSCALL(table, 106, sys_setgid);
-    SYSCALL(table, 107, sys_getuid);    /* geteuid */
-    SYSCALL(table, 108, sys_getgid);    /* getegid */
     SYSCALL(table, 109, sys_setpgid);
     SYSCALL(table, 110, sys_getppid);
     SYSCALL(table, 111, sys_getpgrp);
     SYSCALL(table, 112, sys_setsid);
-    SYSCALL(table, 113, sys_accept_identity_change);   /* setreuid */
-    SYSCALL(table, 114, sys_accept_identity_change);   /* setregid */
-    SYSCALL(table, 115, sys_getgroups);
-    SYSCALL(table, 116, sys_accept_identity_change);   /* setgroups */
-    SYSCALL(table, 117, sys_accept_identity_change);   /* setresuid */
-    SYSCALL(table, 118, sys_getresuid);
-    SYSCALL(table, 119, sys_accept_identity_change);   /* setresgid */
-    SYSCALL(table, 120, sys_getresgid);
     SYSCALL(table, 121, sys_getpgid);
     SYSCALL(table, 124, sys_getsid);
     SYSCALL(table, 135, sys_personality);

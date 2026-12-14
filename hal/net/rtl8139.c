@@ -9,6 +9,7 @@
 #define RTL8139_DEVICE_ID        0x8139
 
 #define RTL8139_ID0              0x00
+#define RTL8139_MULTICAST_HASH   0x08     /* MAR0-7: all ones accepts every multicast group */
 #define RTL8139_TRANSMIT_STATUS0 0x10
 #define RTL8139_TRANSMIT_ADDRESS0 0x20
 #define RTL8139_RECEIVE_BUFFER_START 0x30
@@ -19,6 +20,9 @@
 #define RTL8139_TRANSMIT_CONFIG  0x40
 #define RTL8139_RECEIVE_CONFIG   0x44
 #define RTL8139_CONFIG1          0x52
+#define RTL8139_CONFIG_LOCK      0x50     /* Cfg9346: the ID registers are writable only while unlocked */
+#define RTL8139_CONFIG_UNLOCK    0xC0
+#define RTL8139_CONFIG_LOCKED    0x00
 #define RTL8139_MEDIA_STATUS     0x58
 #define RTL8139_BASIC_MODE_CONTROL 0x62
 
@@ -79,6 +83,8 @@ static int rtl8139_hardware_start(rtl8139_device_t *device) {
     rtl8139_write16(device, RTL8139_INTERRUPT_STATUS, 0xFFFF);
     rtl8139_write16(device, RTL8139_INTERRUPT_MASK, device->interrupt_mask);
     rtl8139_write8(device, RTL8139_COMMAND, RTL8139_COMMAND_RECEIVE_ENABLE | RTL8139_COMMAND_TRANSMIT_ENABLE);
+    rtl8139_write32(device, RTL8139_MULTICAST_HASH, 0xFFFFFFFFu);
+    rtl8139_write32(device, RTL8139_MULTICAST_HASH + 4, 0xFFFFFFFFu);
     rtl8139_write32(device, RTL8139_RECEIVE_CONFIG, RTL8139_RECEIVE_ACCEPT_PHYSICAL | RTL8139_RECEIVE_ACCEPT_MULTICAST |
                     RTL8139_RECEIVE_ACCEPT_BROADCAST | RTL8139_RECEIVE_WRAP | RTL8139_RECEIVE_DMA_UNLIMITED);
     rtl8139_write32(device, RTL8139_TRANSMIT_CONFIG, RTL8139_TRANSMIT_DMA_2048);
@@ -136,8 +142,19 @@ static void rtl8139_read_link(network_interface_t *interface, network_link_t *li
     link->full_duplex = (rtl8139_read16(device, RTL8139_BASIC_MODE_CONTROL) & RTL8139_BASIC_MODE_FULL_DUPLEX) != 0;
 }
 
+/* Linux rtl8139_set_mac_address: IDR0-5 are written as two double words between unlocking and locking Cfg9346. */
+static int rtl8139_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    rtl8139_device_t *device = interface->driver_context;
+    network_mac_registers_t registers = network_mac_registers(mac_address);
+    rtl8139_write8(device, RTL8139_CONFIG_LOCK, RTL8139_CONFIG_UNLOCK);
+    rtl8139_write32(device, RTL8139_ID0, registers.low);
+    rtl8139_write32(device, RTL8139_ID0 + 4, registers.high);
+    rtl8139_write8(device, RTL8139_CONFIG_LOCK, RTL8139_CONFIG_LOCKED);
+    return 0;
+}
+
 static const network_driver_operations_t rtl8139_operations = {
-    .send = rtl8139_send, .poll = rtl8139_poll, .read_link = rtl8139_read_link,
+    .send = rtl8139_send, .poll = rtl8139_poll, .read_link = rtl8139_read_link, .set_mac_address = rtl8139_set_mac_address,
 };
 
 static void rtl8139_release(rtl8139_device_t *device) {
@@ -156,7 +173,7 @@ static void rtl8139_attach(const pci_device_t *pci_device) {
     device->pci_device = pci_device;
     device->io_base = (uint16_t)bar.address;
     device->interrupt_mask = 0;
-    if (!network_dma_allocate(RTL8139_MEMORY_SIZE, NETWORK_DMA_BELOW_4_GIGABYTES, &device->memory)) {
+    if (!network_dma_allocate(RTL8139_MEMORY_SIZE, DMA_LIMIT_32_BIT, &device->memory)) {
         network_driver_report_failure("rtl8139", "out of DMA memory below 4 GB");
         kfree(device);
         return;
@@ -177,7 +194,12 @@ static void rtl8139_attach(const pci_device_t *pci_device) {
     interface->interrupt_driven = interrupt_driven;
 }
 
-void rtl8139_probe(void) {
-    static const uint16_t device_ids[] = { RTL8139_DEVICE_ID };
-    network_probe_devices(PCI_VENDOR_REALTEK, device_ids, sizeof(device_ids) / sizeof(device_ids[0]), rtl8139_attach);
+static int rtl8139_probe(device_t *device) {
+    rtl8139_attach(pci_device_of(device));
+    return 0;
 }
+
+static const pci_device_id_t rtl8139_identifiers[] = { PCI_DEVICE_ENTRY(PCI_VENDOR_REALTEK, RTL8139_DEVICE_ID), PCI_TABLE_END };
+static device_driver_t rtl8139_driver = { .name = "8139too", .bus = &pci_bus_type, .identifiers = rtl8139_identifiers, .probe = rtl8139_probe };
+
+void rtl8139_driver_register(void) { driver_register(&rtl8139_driver); }

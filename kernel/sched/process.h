@@ -1,9 +1,13 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
-#include "../../kernel/mm/vmm.h"
-#include "balanced_tree.h"
+#include "mm/vmm.h"
+#include "../lib/balanced_tree.h"
 #include "timer.h"
+
+/* Kernel stack: 16 KiB, the bottom 512 bytes hold the thread's FXSAVE area. */
+#define KERNEL_STACK_PAGES 4
+#define KERNEL_STACK_SIZE  (KERNEL_STACK_PAGES * 4096ULL)
 
 // ── Personality ───────────────────────────────────────────────────────────────
 
@@ -97,7 +101,6 @@ typedef struct process {
     thread_t       *threads;         // thread list (linked by process_next)
     struct process *next;
     struct process *identifier_next; // process-ID hash chain (process.c)
-    uint64_t        capabilities;    // granted capability bitmask (cap_t)
 
     union {
         struct linux_process *linux; // kernel/linux/task.h
@@ -110,6 +113,8 @@ typedef struct process {
 // ── API ───────────────────────────────────────────────────────────────────────
 
 process_t *process_create(personality_t personality);
+/* The process with PID 1 (/sbin/init); called once at boot. */
+process_t *process_create_init(personality_t personality);
 /* The one process teardown for every personality: release hook, user pages and page tables, PCB. No thread is left. */
 void       process_release(process_t *process);
 /* Personality state that process_release frees first (the NT handle table). */

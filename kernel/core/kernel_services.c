@@ -8,16 +8,17 @@
 #include "../../kernel/mm/heap.h"
 #include "platform/serial.h"
 #include "audio/sound_card.h"
-#include "platform/acpi_interpreter.h"
+#include "platform/thermal.h"
 
 static volatile uint32_t pending_services = 0;
 static wait_queue_t services_wait_queue = WAIT_QUEUE_INITIALIZER;
 
-void kernel_thread_start(void (*entry)(void)) {
+thread_t *kernel_thread_start(void (*entry)(void)) {
     process_t *process = process_create(PERSONALITY_KERNEL);
-    if (!process) return;
+    if (!process) return NULL;
     thread_t *thread = thread_create(process, entry);
     if (thread) sched_add_thread(thread);
+    return thread;
 }
 
 void kernel_services_request(uint32_t services) {
@@ -60,7 +61,7 @@ static void kernel_services_thread(void) {
         wait_queue_wait(&services_wait_queue, services_pending, NULL);
         uint32_t services = __atomic_exchange_n(&pending_services, 0, __ATOMIC_SEQ_CST);
         if (services & KERNEL_SERVICE_REAP) release_finished_threads();
-        if (services & KERNEL_SERVICE_ACPI) acpi_interpreter_run_work();
+        if (services & KERNEL_SERVICE_THERMAL) thermal_poll();
         if (services & KERNEL_SERVICE_SOUND) sound_service();
         if (services & KERNEL_SERVICE_IO_NOTIFY) linux_wait_run_deferred();
         wayland_tick();

@@ -1,4 +1,4 @@
-/* kernel/net/udp/udp.c — UDP: port hash table, demultiplexing, checksums, receive queues (see docs/drivers/network.md, "UDP"). */
+/* kernel/net/udp/udp.c — UDP over IPv4 and IPv6: port hash table, demultiplexing, checksums, receive queues (see docs/network-stack.md, "UDP"). */
 #include "udp.h"
 #include "linux/linux_uapi.h"
 #include "../../kernel/mm/heap.h"
@@ -31,12 +31,18 @@ static void hash_remove(udp_socket_t *socket) {
     if (*link) *link = socket->next;
 }
 
-udp_socket_t *udp_socket_create(void) {
+udp_socket_t *udp_socket_create(int ipv6) {
     udp_socket_t *socket = kmalloc(sizeof(udp_socket_t));
     if (!socket) return NULL;
     memory_set(socket, 0, sizeof(udp_socket_t));
+    socket->ipv6 = ipv6;
+    if (!ipv6) socket->local_address = socket->remote_address = ip6_from_ip4(IP4_ANY);
     socket->receive_buffer_limit = UDP_DEFAULT_RECEIVE_BUFFER;
     return socket;
+}
+
+static int versions_of(const udp_socket_t *socket, const ip6_t *local) {
+    return ip_socket_versions(local, socket->ipv6, socket->v6only);
 }
 
 void udp_socket_destroy(udp_socket_t *socket) {
@@ -46,10 +52,10 @@ void udp_socket_destroy(udp_socket_t *socket) {
 }
 
 /* Linux rules: two sockets may share a port when their addresses differ, or when both set SO_REUSEADDR or SO_REUSEPORT. */
-static int port_conflicts(const udp_socket_t *socket, ip4_t address, uint16_t port) {
+static int port_conflicts(const udp_socket_t *socket, const ip6_t *address, uint16_t port) {
     for (udp_socket_t *other = *bucket_of(port); other; other = other->next) {
         if (other == socket || other->local_port != port) continue;
-        if (other->local_address && address && other->local_address != address) continue;
+        if (!ip_bind_overlaps(&other->local_address, versions_of(other, &other->local_address), address, versions_of(socket, address))) continue;
         if (other->bound_interface_index && socket->bound_interface_index &&
             other->bound_interface_index != socket->bound_interface_index) continue;
         if ((other->options & socket->options & UDP_OPTION_REUSE_ADDRESS)) continue;
@@ -59,9 +65,9 @@ static int port_conflicts(const udp_socket_t *socket, ip4_t address, uint16_t po
     return 0;
 }
 
-int udp_socket_bind(udp_socket_t *socket, ip4_t address, uint16_t port) {
+int udp_socket_bind(udp_socket_t *socket, const ip6_t *address, uint16_t port) {
     if (socket->local_port) return -EINVAL;
-    if (address && address != IP4_BROADCAST && !ipv4_address_is_local(address)) return -EADDRNOTAVAIL;
+    if (!ip6_is_any(address) && !ip_address_is_broadcast(address) && !ip_address_is_local(address)) return -EADDRNOTAVAIL;
     if (!port) {
         uint32_t range = EPHEMERAL_PORT_LAST - EPHEMERAL_PORT_FIRST + 1;
         uint32_t start = network_random() % range;
@@ -73,64 +79,92 @@ int udp_socket_bind(udp_socket_t *socket, ip4_t address, uint16_t port) {
     } else if (port_conflicts(socket, address, port)) {
         return -EADDRINUSE;
     }
-    socket->local_address = address;
+    socket->local_address = *address;
     socket->local_port = port;
     hash_insert(socket);
     return 0;
 }
 
-int udp_socket_connect(udp_socket_t *socket, ip4_t address, uint16_t port) {
-    socket->remote_address = address;
-    socket->remote_port = port;
+/* The wildcard of the socket's own kind: :: for IPv6 sockets, the mapped 0.0.0.0 for IPv4 ones. */
+static ip6_t wildcard_of(const udp_socket_t *socket) { return socket->ipv6 ? ip6_unspecified() : ip6_from_ip4(IP4_ANY); }
+
+/* An IPv6 socket reaches mapped IPv4 peers only when dual-stack and not bound to an IPv6 address (Linux udpv6_sendmsg). */
+static int reaches(const udp_socket_t *socket, const ip6_t *destination) {
+    return (versions_of(socket, &socket->local_address) & ip_version_of(destination)) != 0;
+}
+
+int udp_socket_connect(udp_socket_t *socket, const ip6_t *address, uint16_t port) {
     socket->pending_error = 0;
-    if (!port) return 0;
+    if (!port) {
+        socket->remote_address = wildcard_of(socket);
+        socket->remote_port = 0;
+        return 0;
+    }
+    if (!reaches(socket, address)) return -ENETUNREACH;
     if (!socket->local_port) {
-        int result = udp_socket_bind(socket, IP4_ANY, 0);
+        ip6_t wildcard = wildcard_of(socket);
+        int result = udp_socket_bind(socket, &wildcard, 0);
         if (result < 0) return result;
     }
-    if (!socket->local_address && address != IP4_BROADCAST) {
+    if (ip6_is_any(&socket->local_address) && !ip_address_is_broadcast(address)) {
         // Linux fixes the source address at connect time.
-        ip4_t source;
-        int result = ipv4_route_source(address, network_interface_find(socket->bound_interface_index), &source, NULL);
+        ip6_t source;
+        int result = ip_route_source(address, network_interface_find(socket->bound_interface_index), &source, NULL);
         if (result < 0) return result;
         socket->local_address = source;
     }
+    socket->remote_address = *address;
+    socket->remote_port = port;
     return 0;
 }
 
-int udp_socket_send(udp_socket_t *socket, network_packet_t *packet, const ipv4_send_options_t *options) {
-    ip4_t destination = packet->destination_address;
-    uint16_t port = packet->destination_port;
-    if (!port) {
-        if (!socket->remote_port) { network_packet_free(packet); return -EDESTADDRREQ; }
-        destination = socket->remote_address;
-        port = socket->remote_port;
-    }
-    if (packet->length > UDP_MAXIMUM_PAYLOAD) { network_packet_free(packet); return -EMSGSIZE; }
-    if (!socket->local_port) {
-        int result = udp_socket_bind(socket, IP4_ANY, 0);
-        if (result < 0) { network_packet_free(packet); return result; }
-    }
-    ipv4_send_options_t send_options = options ? *options : (ipv4_send_options_t){ 0 };
-    if (!send_options.interface && socket->bound_interface_index)
-        send_options.interface = network_interface_find(socket->bound_interface_index);
-    ip4_t source = socket->local_address == IP4_BROADCAST ? IP4_ANY : socket->local_address;
-    if (!source) {
-        int result = ipv4_route_source(destination, send_options.interface, &source, NULL);
-        if (result < 0) { network_packet_free(packet); return result; }
-    }
-    if (ipv4_address_is_broadcast(destination) && !(socket->options & UDP_OPTION_BROADCAST)) {
-        network_packet_free(packet);
-        return -EACCES;
-    }
+/* Writes the UDP header; RFC 768 and RFC 8200 8.1: a computed zero checksum is sent as all ones. */
+static void push_header(network_packet_t *packet, const ip_flow_t *flow, uint16_t source_port, uint16_t destination_port) {
     udp_header_t *header = (udp_header_t *)network_packet_push(packet, UDP_HEADER_LENGTH);
-    header->source_port = htons(socket->local_port);
-    header->destination_port = htons(port);
+    header->source_port = htons(source_port);
+    header->destination_port = htons(destination_port);
     header->length = htons((uint16_t)packet->length);
     header->checksum = 0;
-    uint16_t checksum = transport_checksum(&(ipv4_flow_t){ source, destination, IP_PROTOCOL_UDP }, packet->data, packet->length);
-    header->checksum = checksum ? checksum : 0xFFFF;   // RFC 768: a computed zero is sent as all ones
-    return ipv4_send(packet, &(ipv4_flow_t){ source, destination, IP_PROTOCOL_UDP }, &send_options);
+    uint16_t checksum = transport_checksum(flow, packet->data, packet->length);
+    header->checksum = checksum ? checksum : 0xFFFF;
+}
+
+static int dropped(network_packet_t *packet, int error) {
+    network_packet_free(packet);
+    return error;
+}
+
+/* Consumes the packet in every case. */
+static int send_checked(udp_socket_t *socket, network_packet_t *packet, const ip6_t *destination, ip_send_options_t *options) {
+    if (packet->length > UDP_MAXIMUM_PAYLOAD) return dropped(packet, -EMSGSIZE);
+    if (!reaches(socket, destination)) return dropped(packet, -ENETUNREACH);
+    if (!socket->local_port) {
+        ip6_t wildcard = wildcard_of(socket);
+        int result = udp_socket_bind(socket, &wildcard, 0);
+        if (result < 0) return dropped(packet, result);
+    }
+    if (!options->interface && socket->bound_interface_index) options->interface = network_interface_find(socket->bound_interface_index);
+    ip6_t source = ip_address_is_broadcast(&socket->local_address) ? wildcard_of(socket) : socket->local_address;
+    if (ip6_is_any(&source)) {
+        int result = ip_route_source(destination, options->interface, &source, NULL);
+        if (result < 0) return dropped(packet, result);
+    }
+    if (ip6_is_v4_mapped(destination) && ipv4_address_is_broadcast(ip6_to_ip4(destination)) && !(socket->options & UDP_OPTION_BROADCAST))
+        return dropped(packet, -EACCES);
+    ip_flow_t flow = { source, *destination, IP_PROTOCOL_UDP };
+    push_header(packet, &flow, socket->local_port, packet->destination_port);
+    return ip_send(packet, &flow, options);
+}
+
+int udp_socket_send(udp_socket_t *socket, network_packet_t *packet, const ip_send_options_t *options) {
+    ip6_t destination = packet->destination_address;
+    if (!packet->destination_port) {
+        if (!socket->remote_port) { network_packet_free(packet); return -EDESTADDRREQ; }
+        destination = socket->remote_address;
+        packet->destination_port = socket->remote_port;
+    }
+    ip_send_options_t send_options = options ? *options : (ip_send_options_t){ 0 };
+    return send_checked(socket, packet, &destination, &send_options);
 }
 
 network_packet_t *udp_socket_take(udp_socket_t *socket) {
@@ -139,16 +173,18 @@ network_packet_t *udp_socket_take(udp_socket_t *socket) {
     return packet;
 }
 
-static int match_score(const udp_socket_t *socket, const ipv4_receive_information_t *information, uint16_t source_port) {
+static int match_score(const udp_socket_t *socket, const ip_receive_information_t *information, uint16_t source_port) {
     int score = 1;
-    if (socket->local_address) {
-        if (socket->local_address != information->destination) return 0;
+    if (!(versions_of(socket, &socket->local_address) & ip_version_of(&information->destination))) return 0;
+    if (!ip6_is_any(&socket->local_address)) {
+        if (!ip6_equal(&socket->local_address, &information->destination)) return 0;
         score += 4;
     }
     if (socket->remote_port) {
-        if (socket->remote_address != information->source || socket->remote_port != source_port) return 0;
+        if (!ip6_equal(&socket->remote_address, &information->source) || socket->remote_port != source_port) return 0;
         score += 8;
     }
+    if (socket->ipv6 == (information->ipv6 != NULL)) score += 2;   // Linux prefers the socket of the datagram's own family
     if (socket->bound_interface_index) {
         if (socket->bound_interface_index != information->interface->index) return 0;
         score += 4;
@@ -157,7 +193,7 @@ static int match_score(const udp_socket_t *socket, const ipv4_receive_informatio
 }
 
 /* Queues one datagram (header and payload, length bytes) on the socket. */
-static void enqueue(udp_socket_t *socket, const ipv4_receive_information_t *information, const uint8_t *segment, uint32_t length) {
+static void enqueue(udp_socket_t *socket, const ip_receive_information_t *information, const uint8_t *segment, uint32_t length) {
     const udp_header_t *header = (const udp_header_t *)segment;
     uint16_t source_port = ntohs(header->source_port), destination_port = ntohs(header->destination_port);
     const uint8_t *payload = segment + UDP_HEADER_LENGTH;
@@ -184,14 +220,20 @@ static void enqueue(udp_socket_t *socket, const ipv4_receive_information_t *info
     network_socket_wakeup(socket->wait_queue);
 }
 
-void udp_receive(const ipv4_receive_information_t *information, const uint8_t *segment, uint32_t length) {
-    if (length < UDP_HEADER_LENGTH) { ipv4_drops.bad_transport++; return; }
+/* RFC 768 lets IPv4 senders omit the checksum; RFC 8200 8.1 makes it mandatory for IPv6. */
+static int checksum_valid(const ip_receive_information_t *information, const udp_header_t *header, uint32_t udp_length) {
+    if (!header->checksum) return information->ipv4 != NULL;
+    if (information->interface->hardware_type == ARPHRD_LOOPBACK) return 1;
+    ip_flow_t flow = { information->source, information->destination, IP_PROTOCOL_UDP };
+    return transport_checksum(&flow, header, udp_length) == 0;
+}
+
+void udp_receive(const ip_receive_information_t *information, const uint8_t *segment, uint32_t length) {
+    if (length < UDP_HEADER_LENGTH) { ip_count_bad_transport(information); return; }
     const udp_header_t *header = (const udp_header_t *)segment;
     uint32_t udp_length = ntohs(header->length);
-    if (udp_length < UDP_HEADER_LENGTH || udp_length > length) { ipv4_drops.bad_transport++; return; }
-    if (header->checksum && information->interface->hardware_type != ARPHRD_LOOPBACK &&
-        transport_checksum(&(ipv4_flow_t){ information->source, information->destination, IP_PROTOCOL_UDP }, segment, udp_length) != 0) {
-        ipv4_drops.bad_transport++;
+    if (udp_length < UDP_HEADER_LENGTH || udp_length > length || !checksum_valid(information, header, udp_length)) {
+        ip_count_bad_transport(information);
         return;
     }
     uint16_t source_port = ntohs(header->source_port), destination_port = ntohs(header->destination_port);
@@ -210,13 +252,15 @@ void udp_receive(const ipv4_receive_information_t *information, const uint8_t *s
         }
     }
     if (best) enqueue(best, information, segment, udp_length);
-    else if (!delivered && !information->broadcast) icmp_send_error(information, ICMP_DESTINATION_UNREACHABLE, ICMP_PORT_UNREACHABLE, 0);
+    else if (!delivered) ip_send_port_unreachable(information);
 }
 
 void udp_icmp_error(const icmp_transport_error_t *error) {
     for (udp_socket_t *socket = *bucket_of(error->source_port); socket; socket = socket->next) {
         if (socket->local_port != error->source_port) continue;
-        if (socket->remote_port && (socket->remote_address != error->destination || socket->remote_port != error->destination_port)) continue;
+        if (socket->remote_port && (!ip6_equal(&socket->remote_address, &error->destination) || socket->remote_port != error->destination_port))
+            continue;
+        if (!ip6_is_any(&socket->local_address) && !ip6_equal(&socket->local_address, &error->source)) continue;
         if (!socket->remote_port && !(socket->options & UDP_OPTION_RECEIVE_ERRORS)) continue;
         socket->pending_error = error->error;
         network_socket_wakeup(socket->wait_queue);

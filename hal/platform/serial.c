@@ -1,5 +1,6 @@
 #include "serial.h"
 #include "display/fb.h"   /* mirror output to framebuffer */
+#include "core/kernel_log.h"
 
 #define COM1 0x3F8
 
@@ -27,6 +28,20 @@ void serial_putc(char c) {
     while ((inb(COM1 + 5) & 0x20) == 0);
     outb(COM1, (uint8_t)c);
     fb_putc(c);   /* also render to screen if framebuffer is active */
+    kernel_log_append(c);
+}
+
+/* Panic path: polled, takes no lock, and does not mirror to the framebuffer (the panic console draws there itself); the text still reaches the kernel log for pstore. */
+void serial_panic_write(const char *text) {
+    for (; *text; text++) {
+        if (*text == '\n') {
+            while ((inb(COM1 + 5) & 0x20) == 0);
+            outb(COM1, '\r');
+        }
+        while ((inb(COM1 + 5) & 0x20) == 0);
+        outb(COM1, (uint8_t)*text);
+        kernel_log_append(*text);
+    }
 }
 
 void serial_puts(const char *s) {

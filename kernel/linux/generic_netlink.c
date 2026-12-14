@@ -9,7 +9,6 @@
 #define GENL_START_ALLOC         19
 #define GENL_MAX_ID              1023
 #define GENL_NAMSIZ              16
-#define GENL_HEADER_LENGTH       4
 #define GENL_CMD_CAP_DO          0x02
 #define GENL_CMD_CAP_DUMP        0x04
 #define GENL_CMD_CAP_HASPOL      0x08
@@ -34,7 +33,6 @@
 #define FAMILY_LIMIT             64
 #define NAME_BUCKETS             16
 
-struct genlmsghdr { uint8_t command; uint8_t version; uint16_t reserved; };
 
 static generic_netlink_family_t *families[FAMILY_LIMIT];   /* sorted by id, as Linux's idr walks them */
 static int family_count;

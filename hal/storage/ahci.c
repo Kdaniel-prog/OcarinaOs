@@ -16,6 +16,7 @@
 #define AHCI_PCI_INTERFACE_AHCI       0x01
 #define AHCI_ABAR_INDEX               5
 
+#define AHCI_HBA_CAPABILITIES         0x00
 #define AHCI_HBA_GLOBAL_CONTROL       0x04
 #define AHCI_HBA_INTERRUPT_STATUS     0x08
 #define AHCI_HBA_PORTS_IMPLEMENTED    0x0C
@@ -25,6 +26,7 @@
 #define AHCI_GLOBAL_CONTROL_RESET     (1u << 0)
 #define AHCI_GLOBAL_CONTROL_INTERRUPT_ENABLE (1u << 1)
 #define AHCI_GLOBAL_CONTROL_ENABLE    (1u << 31)
+#define AHCI_CAPABILITIES_64_BIT      (1u << 31)    /* CAP.S64A: 64-bit DMA addresses */
 #define AHCI_CAPABILITIES_2_HANDOFF   (1u << 0)
 #define AHCI_HANDOFF_BIOS_OWNED       (1u << 0)
 #define AHCI_HANDOFF_OS_OWNED         (1u << 1)
@@ -67,6 +69,7 @@
 #define AHCI_FIS_OFFSET               1024
 #define AHCI_COMMAND_TABLE_OFFSET     2048
 #define AHCI_IDENTIFY_OFFSET          3072
+#define AHCI_PORT_MEMORY_BYTES        4096          /* the one DMA page of a port */
 #define AHCI_FIS_TYPE_HOST_TO_DEVICE  0x27
 #define AHCI_FIS_COMMAND_BIT          0x80
 #define AHCI_FIS_DEVICE_LBA           0x40
@@ -106,6 +109,7 @@ typedef struct {
 
 typedef struct {
     volatile uint8_t    *abar;
+    uint64_t             dma_limit;            /* DMA_LIMIT_64_BIT with CAP.S64A, else DMA_LIMIT_32_BIT */
     pci_interrupt_mode_t interrupt_mode;
     wait_queue_t         completion_wait_queue;
 } ahci_controller_t;
@@ -315,7 +319,11 @@ static void ahci_probe_port(ahci_controller_t *controller, int port_number) {
     ahci_port_t *port = &ahci_ports[ahci_ports_used];
     port->controller = controller;
     port->registers = registers;
-    if (!port->memory.virtual_address && !dma_allocate(1, &port->memory)) return;
+    if (port->memory.virtual_address && port->memory.physical_address + AHCI_PORT_MEMORY_BYTES - 1 > controller->dma_limit) {
+        dma_free(port->memory.physical_address, 1);   /* left by a failed probe of a 64-bit controller */
+        port->memory = (dma_buffer_t){ 0 };
+    }
+    if (!port->memory.virtual_address && !dma_allocate(1, controller->dma_limit, &port->memory)) return;
     if (!ahci_port_attach_memory(port)) return;
     if (ahci_read(registers, AHCI_PORT_SIGNATURE) != AHCI_SIGNATURE_ATA) {
         ahci_write(registers, AHCI_PORT_INTERRUPT_ENABLE, 0);
@@ -349,7 +357,9 @@ static void ahci_initialize_controller(const pci_device_t *device) {
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     ahci_controller_t *controller = &ahci_controllers[ahci_controllers_used];
     volatile uint8_t *abar = (volatile uint8_t *)vmm_map_mmio(abar_location.address, abar_location.size);
-    *controller = (ahci_controller_t){ .abar = abar };
+    if (!abar) return;
+    uint64_t dma_limit = (ahci_read(abar, AHCI_HBA_CAPABILITIES) & AHCI_CAPABILITIES_64_BIT) ? DMA_LIMIT_64_BIT : DMA_LIMIT_32_BIT;
+    *controller = (ahci_controller_t){ .abar = abar, .dma_limit = dma_limit };
     if (!ahci_reset_controller(abar)) {
         serial_puts("[AHCI] HBA reset timed out\n");
         return;
@@ -364,8 +374,14 @@ static void ahci_initialize_controller(const pci_device_t *device) {
         if (ports_implemented & (1u << port_number)) ahci_probe_port(controller, port_number);
 }
 
-void ahci_initialize(void) {
-    for (const pci_device_t *device = pci_find_next_by_class(AHCI_PCI_CLASS_STORAGE, AHCI_PCI_SUBCLASS_SATA, NULL); device;
-         device = pci_find_next_by_class(AHCI_PCI_CLASS_STORAGE, AHCI_PCI_SUBCLASS_SATA, device))
-        if (device->programming_interface == AHCI_PCI_INTERFACE_AHCI) ahci_initialize_controller(device);
+static int ahci_probe(device_t *device) {
+    ahci_initialize_controller(pci_device_of(device));
+    return 0;
 }
+
+static const pci_device_id_t ahci_identifiers[] = {
+    PCI_CLASS_INTERFACE_ENTRY(AHCI_PCI_CLASS_STORAGE, AHCI_PCI_SUBCLASS_SATA, AHCI_PCI_INTERFACE_AHCI), PCI_TABLE_END,
+};
+static device_driver_t ahci_driver = { .name = "ahci", .bus = &pci_bus_type, .identifiers = ahci_identifiers, .probe = ahci_probe };
+
+void ahci_initialize(void) { driver_register(&ahci_driver); }

@@ -1,0 +1,96 @@
+/* kernel/linux/out_of_memory.c — the OOM killer: kills the process with the highest oom_score (see docs/memory.md). */
+#include "out_of_memory.h"
+#include "task.h"
+#include "../../kernel/mm/pmm.h"
+#include "../../kernel/mm/reclaim.h"
+#include "../../kernel/mm/pressure.h"
+#include "../../kernel/mm/swap.h"
+#include "platform/serial.h"
+#include "platform/system_timer.h"
+#include "sched/sched.h"
+
+#define OOM_SCORE_SCALE     1000
+#define VICTIM_WAIT_TICKS   100      /* 1 s: a victim that cannot exit by then is given up and another one chosen */
+#define KILOBYTES_PER_PAGE  4
+#define BYTES_PER_KILOBYTE  1024
+
+static int32_t      victim_pid;
+
+static uint64_t total_pages(void) { return pmm_total_pages() + swap_total_pages(); }
+static wait_queue_t victim_wait = WAIT_QUEUE_INITIALIZER;
+
+/* Linux oom_badness: resident, swapped and page-table pages, moved by oom_score_adj per mille of RAM + swap; 0 = never. */
+static uint64_t badness(linux_process_t *process, address_space_usage_t *usage) {
+    if (!process->address_space || process->zombie || process->oom_score_adjust == OOM_SCORE_ADJUST_MINIMUM) return 0;
+    address_space_usage(process->address_space, usage);
+    int64_t points = (int64_t)(usage->resident_pages + usage->swapped_pages + usage->page_table_pages) +
+                     process->oom_score_adjust * (int64_t)total_pages() / OOM_SCORE_ADJUST_MAXIMUM;
+    return points > 0 ? (uint64_t)points : 1;
+}
+
+int64_t linux_out_of_memory_score(linux_process_t *process) {
+    address_space_usage_t usage;
+    uint64_t points = badness(process, &usage);
+    return points ? (int64_t)(OOM_SCORE_SCALE + points * OOM_SCORE_SCALE / total_pages()) : 0;
+}
+
+static void victim_report(linux_process_t *victim, const address_space_usage_t *usage) {
+    serial_puts("[OOM] Out of memory: killed process ");
+    serial_put_decimal((uint64_t)linux_pid(victim));
+    serial_puts(" (");
+    serial_puts(victim->command_name);
+    serial_puts("), total-vm ");
+    serial_put_decimal(victim->address_space->total_bytes / BYTES_PER_KILOBYTE);
+    serial_puts(" kB, rss ");
+    serial_put_decimal(usage->resident_pages * KILOBYTES_PER_PAGE);
+    serial_puts(" kB, swap ");
+    serial_put_decimal(usage->swapped_pages * KILOBYTES_PER_PAGE);
+    serial_puts(" kB\n");
+}
+
+/* The process with the highest badness gets SIGKILL; its memory comes back when its address space is released. */
+static int victim_choose(void) {
+    linux_process_t *victim = NULL;
+    address_space_usage_t usage, victim_usage = { 0 };
+    uint64_t highest = 0;
+    for (linux_process_t *process = linux_process_table(); process; process = process->next_in_table) {
+        uint64_t points = badness(process, &usage);
+        if (points <= highest) continue;
+        highest = points;
+        victim = process;
+        victim_usage = usage;
+    }
+    if (!victim) return 0;
+    victim_report(victim, &victim_usage);
+    victim_pid = linux_pid(victim);
+    signal_information_t information = { .code = SI_KERNEL };
+    signal_send_process(victim, SIGKILL, &information);
+    return 1;
+}
+
+static int victim_gone(void *context) {
+    (void)context;
+    return victim_pid == 0;
+}
+
+/* An allocation failed after reclaim: 1 when a victim's memory was (or may have been) freed, so the caller retries. */
+static int linux_out_of_memory(void) {
+    if (!victim_pid && !victim_choose()) return 0;
+    linux_process_t *current = linux_current_process();
+    if (current && linux_pid(current) == victim_pid) return 0;   /* the victim fails and dies on its way out */
+    pressure_stall_begin();
+    int freed = wait_queue_wait_timeout(&victim_wait, victim_gone, NULL, tick_count + VICTIM_WAIT_TICKS);
+    pressure_stall_end();
+    if (!freed) victim_pid = 0;
+    return 1;
+}
+
+void linux_out_of_memory_address_space_released(linux_process_t *process) {
+    if (!victim_pid || linux_pid(process) != victim_pid) return;
+    victim_pid = 0;
+    wait_queue_wake_all(&victim_wait);
+}
+
+void linux_out_of_memory_initialize(void) {
+    reclaim_set_out_of_memory_handler(linux_out_of_memory);
+}

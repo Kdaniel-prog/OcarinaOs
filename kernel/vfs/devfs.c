@@ -3,7 +3,6 @@
 #include "serial.h"
 #include "../clipboard/clipboard.h"
 #include "fb.h"
-#include "virtio_gpu.h"
 #include "drm/drm.h"
 #include "mm/vmm.h"
 #include "mm/pmm.h"
@@ -13,6 +12,7 @@
 #include "sched/sched.h"
 #include "linux/wait.h"
 #include "linux/ntsync.h"
+#include "device/device.h"
 #include <stdint.h>
 
 #define POLLIN  0x001
@@ -36,7 +36,7 @@ static vnode_ops_t null_ops = {
 };
 
 /* ── /dev/random, /dev/urandom (Linux 5.18+: both read the same generator, /dev/random waits until it is seeded) ── */
-#define RANDOM_DEVICE_MAJOR        1
+#define MEMORY_DEVICE_MAJOR        1
 #define RANDOM_DEVICE_MINOR        8
 #define URANDOM_DEVICE_MINOR       9
 
@@ -66,9 +66,25 @@ static int64_t random_write(vnode_t *vnode, const void *buffer, uint64_t offset,
 static vnode_ops_t random_operations  = { .read = random_read,  .write = random_write };
 static vnode_ops_t urandom_operations = { .read = urandom_read, .write = random_write };
 
-static void random_device_create(vnode_t *directory, const char *name, vnode_ops_t *operations, uint32_t minor) {
+/* Linux mem devices (drivers/char/mem.c): major 1, /sys/devices/virtual/mem/<name>. */
+#define NULL_DEVICE_MINOR          3
+#define ZERO_DEVICE_MINOR          5
+#define MEMORY_DEVICE_COUNT        4
+
+static const device_class_t memory_class = { .name = "mem" };
+static device_t memory_devices[MEMORY_DEVICE_COUNT];
+static uint32_t memory_devices_created;
+
+static void memory_device_create(vnode_t *directory, const char *name, vnode_ops_t *operations, uint32_t minor) {
     vnode_t *node = ramfs_create_node(directory, name, VFS_TYPE_CHR, operations, NULL);
-    if (node) node->represented_device = vfs_device_encode(RANDOM_DEVICE_MAJOR, minor);
+    if (!node || memory_devices_created == MEMORY_DEVICE_COUNT) return;
+    node->represented_device = vfs_device_encode(MEMORY_DEVICE_MAJOR, minor);
+    device_t *device = &memory_devices[memory_devices_created++];
+    text_t device_name = TEXT_INITIALIZER(device->name);
+    text_append(&device_name, name);
+    device->class = &memory_class;
+    device->device_number = node->represented_device;
+    device_add(device);
 }
 
 /* ── /dev/zero ───────────────────────────────────────────────────── */
@@ -306,6 +322,8 @@ static vnode_ops_t event1_ops = { .read = event1_read, .write = null_write, .pol
 
 #define SHM_NAME_MAX  64
 #define SHM_PAGE_SIZE 4096
+#define SHM_DIRECTORY_MODE 01777
+#define SHM_MEMORY_SHARE   2   /* at most 1/2 of RAM in all objects together, the tmpfs default */
 
 typedef struct {
     char     name[SHM_NAME_MAX];
@@ -314,6 +332,7 @@ typedef struct {
 } shm_obj_t;
 
 static vnode_t   *g_shm_dir = (void*)0;
+static uint64_t   shm_pages_in_use;
 
 static uint64_t shm_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) {
     shm_obj_t *obj = (shm_obj_t *)vn->private;
@@ -327,6 +346,7 @@ static void shm_release(vnode_t *vn) {
     if (!vnode_release_finish(vn) || vn->link_count) return;
     shm_obj_t *object = vn->private;
     pmm_free_contiguous((void *)object->phys_base, object->size / SHM_PAGE_SIZE);
+    shm_pages_in_use -= object->size / SHM_PAGE_SIZE;
     kfree(object);
     kfree(vn);
 }
@@ -341,8 +361,9 @@ static vnode_ops_t shm_ops = {
 vnode_t *devfs_shm_create(const char *name, uint64_t size) {
     if (!name || !size || !g_shm_dir) return (void*)0;
 
-    shm_obj_t *object = kmalloc(sizeof(shm_obj_t));
     uint64_t page_count = (size + SHM_PAGE_SIZE - 1) / SHM_PAGE_SIZE;
+    if (page_count > pmm_total_pages() / SHM_MEMORY_SHARE - shm_pages_in_use) return (void*)0;
+    shm_obj_t *object = kmalloc(sizeof(shm_obj_t));
     void *physical = object ? pmm_alloc_contiguous(page_count) : (void*)0;
     if (!physical) { kfree(object); serial_puts("[SHM] out of memory\n"); return (void*)0; }
 
@@ -357,6 +378,7 @@ vnode_t *devfs_shm_create(const char *name, uint64_t size) {
 
     vnode_t *vnode = ramfs_create_node(g_shm_dir, object->name, VFS_TYPE_CHR, &shm_ops, object);
     if (!vnode) { pmm_free_contiguous(physical, page_count); kfree(object); return (void*)0; }
+    shm_pages_in_use += page_count;
     return vnode;
 }
 
@@ -364,29 +386,30 @@ vnode_t *devfs_shm_create(const char *name, uint64_t size) {
 
 void devfs_init(vnode_t *dev_dir) {
     clipboard_init();
-    ramfs_create_node(dev_dir, "null",      VFS_TYPE_CHR, &null_ops,      NULL);
-    ramfs_create_node(dev_dir, "zero",      VFS_TYPE_CHR, &zero_ops,      NULL);
-    random_device_create(dev_dir, "random", &random_operations, RANDOM_DEVICE_MINOR);
-    random_device_create(dev_dir, "urandom", &urandom_operations, URANDOM_DEVICE_MINOR);
+    memory_device_create(dev_dir, "null", &null_ops, NULL_DEVICE_MINOR);
+    memory_device_create(dev_dir, "zero", &zero_ops, ZERO_DEVICE_MINOR);
+    memory_device_create(dev_dir, "random", &random_operations, RANDOM_DEVICE_MINOR);
+    memory_device_create(dev_dir, "urandom", &urandom_operations, URANDOM_DEVICE_MINOR);
     ramfs_create_node(dev_dir, "serial",    VFS_TYPE_CHR, &serial_ops,    NULL);
     ramfs_create_node(dev_dir, "clipboard", VFS_TYPE_CHR, &clipboard_ops, NULL);
-    ramfs_create_node(dev_dir, "fb0",       VFS_TYPE_CHR, &fb0_ops,       NULL);
+    ramfs_set_access(ramfs_create_node(dev_dir, "fb0", VFS_TYPE_CHR, &fb0_ops, NULL), DEVICE_GROUP_MODE, DEVICE_GROUP_VIDEO);
 
     /* /dev/input/event0 (keyboard) and event1 (mouse) */
     vnode_t *input_dir = ramfs_mkdir(dev_dir, "input");
     if (input_dir) {
-        ramfs_create_node(input_dir, "event0", VFS_TYPE_CHR, &event0_ops, NULL);
-        ramfs_create_node(input_dir, "event1", VFS_TYPE_CHR, &event1_ops, NULL);
+        ramfs_set_access(ramfs_create_node(input_dir, "event0", VFS_TYPE_CHR, &event0_ops, NULL), DEVICE_GROUP_MODE,
+                         DEVICE_GROUP_INPUT);
+        ramfs_set_access(ramfs_create_node(input_dir, "event1", VFS_TYPE_CHR, &event1_ops, NULL), DEVICE_GROUP_MODE,
+                         DEVICE_GROUP_INPUT);
     }
 
     ntsync_create_device_node(dev_dir);
 
     /* /dev/shm — shared memory objects (Phase M3) */
-    g_shm_dir = ramfs_mkdir(dev_dir, "shm");
+    g_shm_dir = ramfs_set_access(ramfs_mkdir(dev_dir, "shm"), SHM_DIRECTORY_MODE, 0);
 
     /* /dev/dri/card0 + renderD128 — DRM/KMS (see docs/drivers/graphics.md) */
-    vnode_t *dri_directory = virtio_gpu_active() ? ramfs_mkdir(dev_dir, "dri") : NULL;
-    if (dri_directory) drm_create_device_nodes(dri_directory);
+    drm_create_device_nodes(dev_dir);
 
     serial_puts("[VFS] devfs: /dev/{null,zero,serial,clipboard,fb0,input/event{0,1},ntsync,shm} registered.\n");
 }
