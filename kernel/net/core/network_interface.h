@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "net.h"
+#include "device/device.h"
 
 #define NETWORK_INTERFACE_MAXIMUM      32       /* lo + 31 devices */
 #define NETWORK_INTERFACE_NAME_LENGTH  16
@@ -83,7 +84,11 @@ struct network_interface {
     network_packet_queue_t             transmit_backlog;   /* frames the full driver ring refused, sent first */
     struct dhcp_client                *dhcp;          /* allocated when DHCP first runs on the interface */
     struct ipv6_interface             *ipv6;          /* IPv6 addresses and autoconfiguration, allocated when the interface first runs */
+    device_t                           device;        /* /sys/class/net/<name> */
 };
+
+/* network_device.c: the net class device, below the device whose probe registers the interface (virtual for lo). */
+void network_interface_device_add(network_interface_t *interface);
 
 typedef void (*network_receive_handler_t)(network_interface_t *interface, const uint8_t *frame, uint32_t length);
 

@@ -130,6 +130,7 @@ void block_device_files_create(void) {
         vnode_t *node = ramfs_create_node(device_directory, device->name, VFS_TYPE_BLK, &block_device_file_ops, device);
         if (!node) continue;
         node->permissions = BLOCK_FILE_PERMISSIONS;
+        node->represented_device = device->device.device_number;
         node->size = device->sector_count * device->sector_size;
     }
     vnode_release(device_directory);

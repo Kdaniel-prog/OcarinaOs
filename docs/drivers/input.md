@@ -33,6 +33,10 @@ evdev_unregister(device);                            /* hot-unplug */
   `POLLERR | POLLHUP` from poll. The memory is freed when the last descriptor closes.
 - Registration logs the axes and the key count, for example
   `[evdev] /dev/input/event2: USB HID 0627:0001 abs 0=0..32767, 1=0..32767, 3 keys`.
+- The node is `13:64+N`. sysfs follows Linux: `<USB interface>/input/inputN` (class `input`: `name`, `phys`, `uniq`,
+  `properties`, `id/{bustype,vendor,product,version}`, `capabilities/{ev,key,rel,abs}` as `input_print_bitmap`
+  prints them, uevent `PRODUCT`, `NAME`, `PROP`, `EV`, `KEY`, `REL`, `ABS`) with the child `eventN` (`dev`,
+  `DEVNAME=input/eventN`), which udev's `input_id` builtin and libinput read.
 
 ## HID report descriptor parser (`hal/usb/hid_report.c`)
 `hid_report_parse()` walks the items of a report descriptor: the global state (usage page, logical range, report

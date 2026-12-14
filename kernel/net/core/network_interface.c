@@ -63,6 +63,7 @@ static void loopback_initialize(void) {
     interfaces_registered = 1;
     network_interface_set_address(loopback, &(network_address_request_t){ IP4_LOOPBACK, 8, IFA_F_PERMANENT, 0, 0 });
     loopback->ipv4.scope = RT_SCOPE_HOST;
+    network_interface_device_add(loopback);
 }
 
 network_interface_t *network_interface_loopback(void) {
@@ -101,6 +102,7 @@ network_interface_t *network_interface_add(const network_interface_description_t
     serial_puts("[NET] "); serial_puts(interface->name); serial_puts(" ("); serial_puts(interface->driver_name);
     serial_puts(") MAC="); serial_put_mac_address(interface->mac_address);
     serial_put_link(&interface->link);
+    network_interface_device_add(interface);
     return interface;
 }
 
@@ -132,6 +134,7 @@ void network_interface_unregister(network_interface_t *interface) {
     resolver_interface_removed(interface);
     network_packet_queue_free_all(&interface->transmit_backlog);
     network_interface_changed(interface, NETWORK_CHANGE_REMOVED);
+    device_remove(&interface->device);
     for (; position + 1 < interfaces_registered; position++) interfaces[position] = interfaces[position + 1];
     interfaces_registered--;
     kfree(interface);

@@ -12,6 +12,7 @@
 #include "sched/sched.h"
 #include "linux/wait.h"
 #include "linux/ntsync.h"
+#include "device/device.h"
 #include <stdint.h>
 
 #define POLLIN  0x001
@@ -35,7 +36,7 @@ static vnode_ops_t null_ops = {
 };
 
 /* ── /dev/random, /dev/urandom (Linux 5.18+: both read the same generator, /dev/random waits until it is seeded) ── */
-#define RANDOM_DEVICE_MAJOR        1
+#define MEMORY_DEVICE_MAJOR        1
 #define RANDOM_DEVICE_MINOR        8
 #define URANDOM_DEVICE_MINOR       9
 
@@ -65,9 +66,25 @@ static int64_t random_write(vnode_t *vnode, const void *buffer, uint64_t offset,
 static vnode_ops_t random_operations  = { .read = random_read,  .write = random_write };
 static vnode_ops_t urandom_operations = { .read = urandom_read, .write = random_write };
 
-static void random_device_create(vnode_t *directory, const char *name, vnode_ops_t *operations, uint32_t minor) {
+/* Linux mem devices (drivers/char/mem.c): major 1, /sys/devices/virtual/mem/<name>. */
+#define NULL_DEVICE_MINOR          3
+#define ZERO_DEVICE_MINOR          5
+#define MEMORY_DEVICE_COUNT        4
+
+static const device_class_t memory_class = { .name = "mem" };
+static device_t memory_devices[MEMORY_DEVICE_COUNT];
+static uint32_t memory_devices_created;
+
+static void memory_device_create(vnode_t *directory, const char *name, vnode_ops_t *operations, uint32_t minor) {
     vnode_t *node = ramfs_create_node(directory, name, VFS_TYPE_CHR, operations, NULL);
-    if (node) node->represented_device = vfs_device_encode(RANDOM_DEVICE_MAJOR, minor);
+    if (!node || memory_devices_created == MEMORY_DEVICE_COUNT) return;
+    node->represented_device = vfs_device_encode(MEMORY_DEVICE_MAJOR, minor);
+    device_t *device = &memory_devices[memory_devices_created++];
+    text_t device_name = TEXT_INITIALIZER(device->name);
+    text_append(&device_name, name);
+    device->class = &memory_class;
+    device->device_number = node->represented_device;
+    device_add(device);
 }
 
 /* ── /dev/zero ───────────────────────────────────────────────────── */
@@ -369,10 +386,10 @@ vnode_t *devfs_shm_create(const char *name, uint64_t size) {
 
 void devfs_init(vnode_t *dev_dir) {
     clipboard_init();
-    ramfs_create_node(dev_dir, "null",      VFS_TYPE_CHR, &null_ops,      NULL);
-    ramfs_create_node(dev_dir, "zero",      VFS_TYPE_CHR, &zero_ops,      NULL);
-    random_device_create(dev_dir, "random", &random_operations, RANDOM_DEVICE_MINOR);
-    random_device_create(dev_dir, "urandom", &urandom_operations, URANDOM_DEVICE_MINOR);
+    memory_device_create(dev_dir, "null", &null_ops, NULL_DEVICE_MINOR);
+    memory_device_create(dev_dir, "zero", &zero_ops, ZERO_DEVICE_MINOR);
+    memory_device_create(dev_dir, "random", &random_operations, RANDOM_DEVICE_MINOR);
+    memory_device_create(dev_dir, "urandom", &urandom_operations, URANDOM_DEVICE_MINOR);
     ramfs_create_node(dev_dir, "serial",    VFS_TYPE_CHR, &serial_ops,    NULL);
     ramfs_create_node(dev_dir, "clipboard", VFS_TYPE_CHR, &clipboard_ops, NULL);
     ramfs_set_access(ramfs_create_node(dev_dir, "fb0", VFS_TYPE_CHR, &fb0_ops, NULL), DEVICE_GROUP_MODE, DEVICE_GROUP_VIDEO);

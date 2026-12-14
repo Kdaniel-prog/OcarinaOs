@@ -45,6 +45,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/display/gfx.c \
             hal/display/bga.c \
             hal/bus/pci.c \
+            hal/bus/pci_bus.c \
             hal/bus/virtio.c \
             hal/display/virtio_gpu.c \
             kernel/drm/drm.c \
@@ -57,6 +58,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/input/mouse.c \
             hal/usb/xhci.c \
             hal/usb/usb.c \
+            hal/usb/usb_bus.c \
             hal/usb/usb_hid.c \
             hal/usb/usb_hub.c \
             hal/usb/usb_storage.c \
@@ -67,6 +69,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/platform/acpi.c \
             hal/platform/acpi_interpreter.c \
             hal/platform/acpi_pci_routing.c \
+            hal/platform/acpi_bus.c \
             hal/platform/io_apic.c \
             hal/platform/system_timer.c \
             hal/platform/hpet.c \
@@ -95,16 +98,21 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/storage/virtio_block.c \
             kernel/block/block.c \
             kernel/block/partition.c \
+            kernel/block/block_sysfs.c \
             kernel/lib/crc32.c \
             kernel/lib/id_table.c \
             kernel/lib/range_allocator.c \
             kernel/lib/chacha20.c \
             kernel/lib/blake2s.c \
             kernel/lib/random.c \
+            kernel/lib/text.c \
+            kernel/device/device.c \
+            kernel/device/power.c \
+            kernel/device/uevent.c \
+            kernel/device/cpu.c \
             kernel/lib/memory.c \
             kernel/lib/balanced_tree.c \
             kernel/lib/range_tree.c \
-            kernel/lib/text.c \
             kernel/lib/unicode.c \
             kernel/lib/format.c \
             kernel/mm/dma.c \
@@ -186,6 +194,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/boot/boot_flow.c \
             kernel/net/core/net.c \
             kernel/net/core/network_interface.c \
+            kernel/net/core/network_device.c \
             kernel/net/core/network_random.c \
             kernel/net/core/network_timer.c \
             kernel/net/core/packet.c \
@@ -314,14 +323,18 @@ INIT_OBJS := userspace/init/start.o \
              userspace/init/init.o
 INIT_ELF  := userspace/init/init
 
-USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS))
+UEVENT_TEST_OBJS := userspace/uevent_test/start.o \
+                    userspace/uevent_test/uevent_test.o
+UEVENT_TEST_ELF  := userspace/uevent_test/uevent_test
+
+USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS) $(UEVENT_TEST_OBJS))
 DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
 
 .PHONY: all clean iso iso-test iso-crash-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
-userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF) $(ALSA_TEST_ELF) $(INIT_ELF)
+userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF) $(ALSA_TEST_ELF) $(INIT_ELF) $(UEVENT_TEST_ELF)
 
 $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
@@ -416,6 +429,15 @@ userspace/init/start.o: userspace/init/start.asm
 	@echo "[ASM] $<"
 
 userspace/init/init.o: userspace/init/init.c
+$(UEVENT_TEST_ELF): $(UEVENT_TEST_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(UEVENT_TEST_OBJS) -o $@
+	@echo "[LD] $@"
+
+userspace/uevent_test/start.o: userspace/uevent_test/start.asm
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+userspace/uevent_test/uevent_test.o: userspace/uevent_test/uevent_test.c
 	$(CC) $(UCFLAGS) -c $< -o $@
 	@echo "[CC] $<"
 
@@ -495,6 +517,7 @@ iso: $(KERNEL) userspace
 	cp $(ALSA_TEST_ELF)    iso/userspace/alsa_test
 	cp $(INIT_ELF)         iso/userspace/init
 	rm -rf iso/services && cp -r boot/services iso/services
+	cp $(UEVENT_TEST_ELF)  iso/userspace/uevent_test
 	@echo "[LIBS] Copying glibc libraries..."
 	@for lib in $(GLIBC_LIBS); do \
 		if [ -f "$(GLIBC_SRC)/$$lib" ]; then \
@@ -651,7 +674,7 @@ clean:
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
 	      $(TERM_OBJS) $(TERM_ELF) \
-	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) \
+	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) $(UEVENT_TEST_OBJS) $(UEVENT_TEST_ELF) \
 	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY)
 	rm -f $(C_SRCS:.c=.ubsan.o) $(C_SRCS:.c=.ubsan.d) $(UACPI_SOURCES:.c=.ubsan.o) $(UACPI_SOURCES:.c=.ubsan.d) \

@@ -174,6 +174,11 @@ int netlink_socket_dump_start(int protocol, uint32_t port_id, const netlink_dump
     return 0;
 }
 
+void netlink_kobject_uevent_broadcast(const void *message, uint32_t length) {
+    netlink_origin_t origin = { 0, NETLINK_KOBJECT_UEVENT_GROUP, 0 };
+    broadcast(NETLINK_KOBJECT_UEVENT, message, length, &origin);
+}
+
 /* ── Message building ────────────────────────────────────────────────── */
 
 void *netlink_message_start(netlink_message_t *message, const struct nlmsghdr *header, uint32_t family_length) {

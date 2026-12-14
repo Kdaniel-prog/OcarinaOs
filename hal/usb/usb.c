@@ -1,10 +1,6 @@
 /* hal/usb/usb.c — USB core: enumeration, configuration, class driver dispatch, hotplug (see docs/drivers/usb.md). */
 #include "usb.h"
-#include "usb_hid.h"
-#include "usb_hub.h"
-#include "usb_storage.h"
 #include "hid_report.h"
-#include "net/bluetooth.h"
 #include "platform/serial.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/sched/process.h"
@@ -19,14 +15,6 @@
 #define USB_SUPER_SPEED_PACKET_SIZE     512
 #define USB_HIGH_SPEED_PACKET_SIZE      64
 #define USB_FULL_SPEED_PACKET_SIZE      8
-
-static const usb_class_driver_t *const class_drivers[] = {
-    &usb_hub_driver,
-    &usb_hid_driver,
-    &usb_storage_driver,
-    &bluetooth_usb_driver,
-};
-#define CLASS_DRIVER_COUNT (sizeof(class_drivers) / sizeof(class_drivers[0]))
 
 static usb_device_t *devices[USB_MAXIMUM_DEVICES];
 
@@ -152,26 +140,11 @@ static int configuration_select(usb_device_t *device) {
     if (descriptor_read(device, USB_DESCRIPTOR_CONFIGURATION, sizeof(usb_configuration_descriptor_t)) < 0) return -1;
     const usb_configuration_descriptor_t *configuration = (const usb_configuration_descriptor_t *)device->control_buffer;
     uint16_t total_length = configuration->total_length;
-    uint8_t configuration_value = configuration->configuration_value;
+    device->configuration_value = configuration->configuration_value;
     if (total_length > USB_CONTROL_BUFFER_SIZE) total_length = USB_CONTROL_BUFFER_SIZE;
     if (descriptor_read(device, USB_DESCRIPTOR_CONFIGURATION, total_length) < 0) return -1;
     interfaces_parse(device, total_length);
-    return usb_control_transfer(device, USB_REQUEST_RECIPIENT_DEVICE, USB_REQUEST_SET_CONFIGURATION, configuration_value, 0, 0);
-}
-
-static void drivers_bind(usb_device_t *device) {
-    for (int interface_index = 0; interface_index < device->interface_count; interface_index++) {
-        const usb_interface_t *interface = &device->interfaces[interface_index];
-        for (unsigned driver_index = 0; driver_index < CLASS_DRIVER_COUNT; driver_index++) {
-            const usb_class_driver_t *driver = class_drivers[driver_index];
-            if (driver->interface_class != interface->descriptor.interface_class) continue;
-            void *driver_data = driver->probe(device, interface);
-            if (!driver_data) continue;
-            device->drivers[interface_index] = driver;
-            device->driver_data[interface_index] = driver_data;
-            break;
-        }
-    }
+    return usb_control_transfer(device, USB_REQUEST_RECIPIENT_DEVICE, USB_REQUEST_SET_CONFIGURATION, device->configuration_value, 0, 0);
 }
 
 static void device_log(const usb_device_t *device) {
@@ -229,7 +202,7 @@ usb_device_t *usb_device_attach(xhci_controller_t *controller, usb_device_t *par
     }
     devices[free_index] = device;
     device_log(device);
-    drivers_bind(device);
+    usb_bus_device_add(device);
     return device;
 }
 
@@ -241,8 +214,7 @@ void usb_device_detach(usb_device_t *device) {
         if (devices[index] == device) devices[index] = NULL;
     xhci_device_destroy(device->controller, device->slot_id);
     device->slot_id = 0;
-    for (int interface_index = 0; interface_index < device->interface_count; interface_index++)
-        if (device->drivers[interface_index]) device->drivers[interface_index]->disconnect(device->driver_data[interface_index]);
+    usb_bus_device_remove(device);
     serial_puts("[USB] device removed from port ");
     serial_put_decimal(device->port);
     serial_puts("\n");
@@ -268,14 +240,14 @@ static void usb_service(void) {
         int port;
         while ((port = xhci_next_port_change(controller)) != 0) root_port_changed(controller, (uint8_t)port);
     }
-    for (unsigned driver_index = 0; driver_index < CLASS_DRIVER_COUNT; driver_index++)
-        if (class_drivers[driver_index]->poll) class_drivers[driver_index]->poll();
+    usb_bus_poll_drivers();
 }
 
 /* Enumeration waits for slow devices, so controller start and hotplug run on their own thread. */
 static void usb_thread(void) {
     serial_puts(hid_report_self_test() ? "[USB] HID report parser self-test: joystick mapped like Linux\n"
                                        : "[USB] HID report parser self-test FAILED\n");
+    usb_bus_initialize();
     if (!xhci_initialize()) thread_exit();
     for (;;) {
         usb_service();

@@ -7,8 +7,6 @@
 #include "linux/linux_uapi.h"
 #include <stddef.h>
 
-#define VIRTIO_NET_TRANSITIONAL_DEVICE_ID  0x1000
-#define VIRTIO_NET_MODERN_DEVICE_ID        0x1041
 #define VIRTIO_NET_FEATURE_MAC             (1u << 5)
 #define VIRTIO_NET_FEATURE_STATUS          (1u << 16)
 #define VIRTIO_NET_FEATURE_CONTROL_QUEUE   (1u << 17)
@@ -215,7 +213,14 @@ static void virtio_net_attach(const pci_device_t *pci_device) {
     interface->interrupt_driven = 1;
 }
 
-void virtio_net_probe(void) {
-    static const uint16_t device_ids[] = { VIRTIO_NET_TRANSITIONAL_DEVICE_ID, VIRTIO_NET_MODERN_DEVICE_ID };
-    network_probe_devices(VIRTIO_PCI_VENDOR, device_ids, sizeof(device_ids) / sizeof(device_ids[0]), virtio_net_attach);
+static int virtio_net_probe(device_t *device) {
+    virtio_net_attach(virtio_pci_device_of(device));
+    return 0;
 }
+
+static const virtio_device_id_t virtio_net_identifiers[] = { VIRTIO_ID_NET, 0 };
+static device_driver_t virtio_net_driver = {
+    .name = "virtio_net", .bus = &virtio_bus_type, .identifiers = virtio_net_identifiers, .probe = virtio_net_probe,
+};
+
+void virtio_net_driver_register(void) { driver_register(&virtio_net_driver); }

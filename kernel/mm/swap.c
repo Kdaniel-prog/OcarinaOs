@@ -534,22 +534,22 @@ uint64_t swap_free_pages(void) {
 }
 
 static void swaps_column(text_t *text, int64_t value) {
-    text_character(text, '\t');
-    text_decimal(text, value, 0);
-    text_character(text, '\t');
+    text_append_character(text, '\t');
+    text_append_signed_decimal(text, value);
+    text_append_character(text, '\t');
 }
 
 uint64_t swap_format_areas(text_t *text) {
-    text_left(text, "Filename", SWAPS_NAME_WIDTH);
-    text_string(text, "Type\t\tSize\t\tUsed\t\tPriority\n");
+    text_append_left_aligned(text, "Filename", SWAPS_NAME_WIDTH);
+    text_append(text, "Type\t\tSize\t\tUsed\t\tPriority\n");
     for (uint32_t index = 0; index < active_count; index++) {
         const swap_area_t *area = by_priority[index];
-        text_left(text, area->name, SWAPS_NAME_WIDTH);
-        text_left(text, area->description.backend->type, SWAPS_COLUMN_WIDTH / 2);
+        text_append_left_aligned(text, area->name, SWAPS_NAME_WIDTH);
+        text_append_left_aligned(text, area->description.backend->type, SWAPS_COLUMN_WIDTH / 2);
         swaps_column(text, (int64_t)(area->usable_slots * KILOBYTES_PER_PAGE));
         swaps_column(text, (int64_t)(swap_area_used_slots(area) * KILOBYTES_PER_PAGE));
-        text_decimal(text, area->description.priority, 0);
-        text_character(text, '\n');
+        text_append_signed_decimal(text, area->description.priority);
+        text_append_character(text, '\n');
     }
-    return text_finish(text);
+    return text->length;
 }

@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define VIRTIO_GPU_PCI_DEVICE_ID 0x1050
+#define ENODEV 19
 
 /* Shared memory capability (virtio 1.2 section 4.1.4.7), which the common transport does not map */
 #define VIRTIO_PCI_CAP_SHARED_MEMORY_CFG    8
@@ -161,7 +161,7 @@ static int device_active;
 static int device_failed;
 static int queue_ready;
 static uint32_t negotiated_features;
-static const pci_device_t *gpu_device;
+static device_t *gpu_virtio_device;
 static virtio_device_t transport;
 static virtqueue_t control_queue;
 static uint64_t host_visible_physical;
@@ -480,13 +480,9 @@ static int transport_start(const pci_device_t *device) {
     return 1;
 }
 
-int virtio_gpu_init(void) {
-    if (!fb_get_base()) { serial_puts("[VGPU] No firmware framebuffer to attach.\n"); return 0; }
-    const pci_device_t *device = pci_find_next_by_ids(VIRTIO_PCI_VENDOR, VIRTIO_GPU_PCI_DEVICE_ID, NULL);
-    if (!device) { serial_puts("[VGPU] Not found.\n"); return 0; }
+static int virtio_gpu_start(const pci_device_t *device) {
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     if (!transport_start(device)) return 0;
-    gpu_device = device;
 
     if (feature_negotiated(VIRTIO_GPU_F_VIRGL)) capsets_query();
     display_query();
@@ -509,11 +505,30 @@ int virtio_gpu_init(void) {
     return 1;
 }
 
+/* One display device: a second virtio-gpu stays unbound until DRM supports several GPUs (GFX-5). */
+static int virtio_gpu_probe(device_t *device) {
+    if (gpu_virtio_device) return -ENODEV;
+    if (!virtio_gpu_start(virtio_pci_device_of(device))) return -ENODEV;
+    gpu_virtio_device = device;
+    return 0;
+}
+
+static const virtio_device_id_t virtio_gpu_identifiers[] = { VIRTIO_ID_GPU, 0 };
+static device_driver_t virtio_gpu_driver = {
+    .name = "virtio_gpu", .bus = &virtio_bus_type, .identifiers = virtio_gpu_identifiers, .probe = virtio_gpu_probe,
+};
+
+void virtio_gpu_init(void) {
+    if (!fb_get_base()) { serial_puts("[VGPU] No firmware framebuffer to attach.\n"); return; }
+    driver_register(&virtio_gpu_driver);
+    if (!gpu_virtio_device) serial_puts("[VGPU] Not found.\n");
+}
+
 int virtio_gpu_active(void) { return device_active && !device_failed; }
 int virtio_gpu_has_virgl(void) { return feature_negotiated(VIRTIO_GPU_F_VIRGL); }
 int virtio_gpu_has_context_init(void) { return feature_negotiated(VIRTIO_GPU_F_CONTEXT_INIT); }
 int virtio_gpu_has_resource_blob(void) { return feature_negotiated(VIRTIO_GPU_F_RESOURCE_BLOB); }
-const pci_device_t *virtio_gpu_pci_device(void) { return gpu_device; }
+device_t *virtio_gpu_device(void) { return gpu_virtio_device; }
 
 int virtio_gpu_host_visible_region(uint64_t *physical_address, uint64_t *size) {
     *physical_address = host_visible_physical;

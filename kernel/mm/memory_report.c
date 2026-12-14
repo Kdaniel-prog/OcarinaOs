@@ -31,9 +31,9 @@ static const char *const tag_names[MEMORY_TAG_COUNT] = {
 };
 
 static void meminfo_line(text_t *text, const char *key, uint64_t kilobytes) {
-    text_left(text, key, MEMINFO_KEY_WIDTH);
-    text_decimal(text, (int64_t)kilobytes, MEMINFO_VALUE_WIDTH);
-    text_string(text, " kB\n");
+    text_append_left_aligned(text, key, MEMINFO_KEY_WIDTH);
+    text_append_decimal_padded(text, (uint64_t)kilobytes, MEMINFO_VALUE_WIDTH);
+    text_append(text, " kB\n");
 }
 
 static uint64_t heap_used_bytes(void) {
@@ -43,7 +43,7 @@ static uint64_t heap_used_bytes(void) {
 }
 
 uint64_t memory_report_meminfo(char *buffer, uint64_t capacity) {
-    text_t text = { buffer, capacity, 0 };
+    text_t text = { buffer, 0, (uint32_t)capacity, 0 };
     uint64_t free_kilobytes = pmm_free_pages() * KILOBYTES_PER_PAGE;
     uint64_t cached_kilobytes = page_cache_pages() * KILOBYTES_PER_PAGE;
     uint64_t slab_kilobytes = heap_capacity_bytes() / BYTES_PER_KILOBYTE;
@@ -63,23 +63,23 @@ uint64_t memory_report_meminfo(char *buffer, uint64_t capacity) {
     meminfo_line(&text, "SwapFree:",     swap_free_pages() * KILOBYTES_PER_PAGE);
     meminfo_line(&text, "CommitLimit:",  commit_limit_pages() * KILOBYTES_PER_PAGE);
     meminfo_line(&text, "Committed_AS:", commit_committed_pages() * KILOBYTES_PER_PAGE);
-    return text_finish(&text);
+    return text.length;
 }
 
 static void tag_line(text_t *text, const char *name, uint64_t pages, uint64_t heap_bytes) {
-    text_left(text, name, TAG_NAME_WIDTH);
-    text_decimal(text, (int64_t)pages, TAG_COLUMN_WIDTH);
-    text_decimal(text, (int64_t)heap_bytes, TAG_COLUMN_WIDTH);
-    text_character(text, '\n');
+    text_append_left_aligned(text, name, TAG_NAME_WIDTH);
+    text_append_decimal_padded(text, (uint64_t)pages, TAG_COLUMN_WIDTH);
+    text_append_decimal_padded(text, (uint64_t)heap_bytes, TAG_COLUMN_WIDTH);
+    text_append_character(text, '\n');
 }
 
 uint64_t memory_report_tags(char *buffer, uint64_t capacity) {
-    text_t text = { buffer, capacity, 0 };
-    text_left(&text, "tag", TAG_NAME_WIDTH);
-    text_left(&text, "", TAG_COLUMN_WIDTH - sizeof("pages") + 1);
-    text_string(&text, "pages");
-    text_left(&text, "", TAG_COLUMN_WIDTH - sizeof("heap_bytes") + 1);
-    text_string(&text, "heap_bytes\n");
+    text_t text = { buffer, 0, (uint32_t)capacity, 0 };
+    text_append_left_aligned(&text, "tag", TAG_NAME_WIDTH);
+    text_append_left_aligned(&text, "", TAG_COLUMN_WIDTH - sizeof("pages") + 1);
+    text_append(&text, "pages");
+    text_append_left_aligned(&text, "", TAG_COLUMN_WIDTH - sizeof("heap_bytes") + 1);
+    text_append(&text, "heap_bytes\n");
     uint64_t total_pages = 0;
     for (int tag = 0; tag < MEMORY_TAG_COUNT; tag++) {
         uint64_t pages = pmm_tag_pages((memory_tag_t)tag);
@@ -87,7 +87,7 @@ uint64_t memory_report_tags(char *buffer, uint64_t capacity) {
         tag_line(&text, tag_names[tag], pages, heap_tag_bytes((memory_tag_t)tag));
     }
     tag_line(&text, "total", total_pages, heap_used_bytes());
-    return text_finish(&text);
+    return text.length;
 }
 
 void memory_report_log(void) {

@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "sched/sched.h"
+#include "device/device.h"
 
 #define BLOCK_DEVICE_NAME_LENGTH 16
 
@@ -31,7 +32,12 @@ struct block_device {
     uint32_t                  partition_number;               /* 1-based, 0 for a whole disk */
     uint32_t                  partition_count;                /* partitions registered on this disk */
     int                       mounted;                        /* a filesystem uses it, so no partition rescan */
+    device_t                  device;                         /* /sys/class/block/<name>, below the probing device */
 };
+
+/* block_sysfs.c: the block class device of a registered disk or partition, and its removal before the slot is freed. */
+void block_device_model_add(block_device_t *device);
+void block_device_model_remove(block_device_t *device);
 
 /* Copies the description into the registry, self-tests sector 0 and scans partitions; NULL unless the sector size is 512, 1024, 2048 or 4096. */
 block_device_t *block_device_register(const block_device_t *description);

@@ -4,11 +4,13 @@
 #include "platform/serial.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
-#include "../../kernel/mm/dma.h"
+#include "mm/dma.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/sched/sched.h"
 #include "platform/system_timer.h"
 #include <stddef.h>
+
+#define ENODEV 19
 
 extern volatile uint64_t tick_count;
 
@@ -175,6 +177,7 @@ typedef struct {
 } xhci_slot_t;
 
 struct xhci_controller {
+    device_t *device;
     volatile uint8_t *capability_registers;
     volatile uint8_t *operational_registers;
     volatile uint8_t *interrupter_registers;
@@ -644,18 +647,30 @@ static int controller_start(xhci_controller_t *controller, const pci_device_t *d
     return 0;
 }
 
+static int xhci_probe(device_t *device) {
+    if (controllers_ready >= XHCI_MAXIMUM_CONTROLLERS) return -ENODEV;
+    xhci_controller_t *controller = &controllers[controllers_ready];
+    memory_zero(controller, sizeof(*controller));
+    if (controller_start(controller, pci_device_of(device)) != 0) return -ENODEV;
+    controller->device = device;
+    controllers_ready++;
+    return 0;
+}
+
+static const pci_device_id_t xhci_identifiers[] = {
+    PCI_CLASS_INTERFACE_ENTRY(XHCI_PCI_CLASS_SERIAL_BUS, XHCI_PCI_SUBCLASS_USB, XHCI_PCI_INTERFACE_XHCI), PCI_TABLE_END,
+};
+static device_driver_t xhci_driver = { .name = "xhci_hcd", .bus = &pci_bus_type, .identifiers = xhci_identifiers, .probe = xhci_probe };
+
 int xhci_initialize(void) {
-    const pci_device_t *device = NULL;
-    while ((device = pci_find_next_by_class(XHCI_PCI_CLASS_SERIAL_BUS, XHCI_PCI_SUBCLASS_USB, device))) {
-        if (device->programming_interface != XHCI_PCI_INTERFACE_XHCI || controllers_ready >= XHCI_MAXIMUM_CONTROLLERS) continue;
-        xhci_controller_t *controller = &controllers[controllers_ready];
-        memory_zero(controller, sizeof(*controller));
-        if (controller_start(controller, device) == 0) controllers_ready++;
-    }
+    driver_register(&xhci_driver);
     return controllers_ready;
 }
 
 int xhci_controller_count(void) { return controllers_ready; }
+
+device_t *xhci_controller_device(const xhci_controller_t *controller) { return controller->device; }
+int xhci_controller_number(const xhci_controller_t *controller) { return (int)(controller - controllers) + 1; }
 
 xhci_controller_t *xhci_controller_at(int index) {
     return (index >= 0 && index < controllers_ready) ? &controllers[index] : NULL;

@@ -719,8 +719,10 @@ int sound_pcm_create(sound_card_t *card, int direction, void *directory) {
     pcm->direction = direction;
     const char name[] = { 'p', 'c', 'm', 'C', (char)('0' + card->index), 'D', '0', direction == SOUND_DIRECTION_PLAYBACK ? 'p' : 'c', 0 };
     sound_bytes_copy(pcm->node_name, name, sizeof(name));
-    vnode_t *node = ramfs_create_node(directory, pcm->node_name, VFS_TYPE_CHR, &pcm_operations, pcm);
-    if (!ramfs_set_access(node, DEVICE_GROUP_MODE, DEVICE_GROUP_AUDIO)) {
+    uint32_t minor = (uint32_t)card->index * SOUND_MINORS_PER_CARD +
+                     (direction == SOUND_DIRECTION_PLAYBACK ? SOUND_MINOR_PLAYBACK : SOUND_MINOR_CAPTURE);
+    if (sound_node_create(&(sound_node_t){ directory, pcm->node_name, &pcm_operations, pcm, &card->pcm_devices[direction],
+                                           &card->device, minor }) != 0) {
         kfree(pcm);
         return -1;
     }

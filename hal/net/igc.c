@@ -278,10 +278,21 @@ static void igc_attach(const pci_device_t *pci_device) {
     interface->interrupt_driven = interrupt_driven;
 }
 
-void igc_probe(void) {
-    static const uint16_t device_ids[] = {
-        0x15F2, 0x15F3, 0x15F8, 0x0D9F, 0x3100, 0x3101, 0x5502,   /* I225-LM, -V, -I, -IT, -K, -K2, -LMvP */
-        0x125B, 0x125C, 0x125D, 0x3102, 0x5503,                   /* I226-LM, -V, -IT, -K, -LMvP */
-    };
-    network_probe_devices(PCI_VENDOR_INTEL, device_ids, sizeof(device_ids) / sizeof(device_ids[0]), igc_attach);
+#define IGC_DEVICE(device_id) PCI_DEVICE_ENTRY(PCI_VENDOR_INTEL, device_id)
+static const pci_device_id_t igc_identifiers[] = {
+    /* I225-LM, -V, -I, -IT, -K, -K2, -LMvP */
+    IGC_DEVICE(0x15F2), IGC_DEVICE(0x15F3), IGC_DEVICE(0x15F8), IGC_DEVICE(0x0D9F), IGC_DEVICE(0x3100), IGC_DEVICE(0x3101),
+    IGC_DEVICE(0x5502),
+    /* I226-LM, -V, -IT, -K, -LMvP */
+    IGC_DEVICE(0x125B), IGC_DEVICE(0x125C), IGC_DEVICE(0x125D), IGC_DEVICE(0x3102), IGC_DEVICE(0x5503),
+    PCI_TABLE_END,
+};
+
+static int igc_probe(device_t *device) {
+    igc_attach(pci_device_of(device));
+    return 0;
 }
+
+static device_driver_t igc_driver = { .name = "igc", .bus = &pci_bus_type, .identifiers = igc_identifiers, .probe = igc_probe };
+
+void igc_driver_register(void) { driver_register(&igc_driver); }

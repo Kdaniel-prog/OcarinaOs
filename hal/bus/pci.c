@@ -212,6 +212,7 @@ void pci_initialize(void) {
     serial_puts("[PCI] Enumerated ");
     serial_put_decimal((uint64_t)pci_devices_found);
     serial_puts(" functions.\n");
+    pci_bus_add_devices();
 }
 
 int pci_device_count(void) { return pci_devices_found; }
@@ -230,11 +231,6 @@ const pci_device_t *pci_find_next_by_class(uint8_t class_code, uint8_t subclass,
     return NULL;
 }
 
-const pci_device_t *pci_find_next_by_ids(uint16_t vendor_id, uint16_t device_id, const pci_device_t *previous) {
-    for (int index = pci_index_after(previous); index < pci_devices_found; index++)
-        if (pci_devices[index].vendor_id == vendor_id && pci_devices[index].device_id == device_id) return &pci_devices[index];
-    return NULL;
-}
 
 void pci_enable(const pci_device_t *device, uint16_t command_bits) {
     uint16_t command = pci_configuration_read16(device, PCI_OFFSET_COMMAND);
@@ -345,6 +341,10 @@ static volatile uint32_t *pci_msix_table(const pci_device_t *device, uint8_t cap
         msix_tables[device_index] = (volatile uint32_t *)vmm_map_mmio(table_address, (uint64_t)table_size * MSIX_TABLE_ENTRY_SIZE);
     }
     return msix_tables[device_index];
+}
+
+volatile uint32_t *pci_msix_table_mapped(const pci_device_t *device) {
+    return msix_tables[device - pci_devices];
 }
 
 int pci_enable_msix(const pci_device_t *device, uint16_t entry_index, uint8_t vector) {

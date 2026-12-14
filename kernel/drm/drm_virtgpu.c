@@ -455,13 +455,6 @@ static int64_t virtgpu_resource_create_blob(drm_file_t *file, void *data) {
 
 static int virtgpu_probe(void) { return virtio_gpu_active(); }
 
-/* Linux layout: PCI function -> virtio0, the parent of drm/card0. */
-static int virtgpu_sysfs_device_add(sysfs_device_t *device) {
-    sysfs_device_t pci_function;
-    return sysfs_pci_device_add(virtio_gpu_pci_device(), "virtio-pci", &pci_function) &&
-           sysfs_child_device_add(&pci_function, "virtio0", "virtio", virtgpu_driver.name, device);
-}
-
 static void virtgpu_display(drm_display_t *display) {
     virtio_gpu_display_t preferred;
     virtio_gpu_display(&preferred);
@@ -512,7 +505,7 @@ const drm_driver_t virtgpu_driver = {
     .ioctl_count = sizeof(virtgpu_ioctls) / sizeof(virtgpu_ioctls[0]),
     .firmware_resource_id = VIRTIO_GPU_FIRMWARE_RESOURCE_ID,
     .probe = virtgpu_probe,
-    .sysfs_device_add = virtgpu_sysfs_device_add,
+    .device = virtio_gpu_device,
     .display = virtgpu_display,
     .file_open = virtgpu_file_open,
     .file_release = virtgpu_file_release,

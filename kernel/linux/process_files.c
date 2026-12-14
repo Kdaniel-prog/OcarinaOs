@@ -21,7 +21,7 @@ typedef uint64_t (*text_generator_t)(text_t *text);
 
 static int64_t generated_read(text_generator_t generate, void *buffer, uint64_t offset, uint64_t length) {
     char content[GENERATED_FILE_CAPACITY];
-    text_t text = { content, sizeof(content), 0 };
+    text_t text = TEXT_INITIALIZER(content);
     uint64_t total = generate(&text);
     if (offset >= total) return 0;
     if (length > total - offset) length = total - offset;
@@ -30,10 +30,10 @@ static int64_t generated_read(text_generator_t generate, void *buffer, uint64_t 
 }
 
 static void status_line(text_t *text, const char *key, uint64_t kilobytes) {
-    text_string(text, key);
-    text_character(text, '\t');
-    text_decimal(text, (int64_t)kilobytes, STATUS_VALUE_WIDTH);
-    text_string(text, " kB\n");
+    text_append(text, key);
+    text_append_character(text, '\t');
+    text_append_decimal_padded(text, (uint64_t)kilobytes, STATUS_VALUE_WIDTH);
+    text_append(text, " kB\n");
 }
 
 /* /proc/self/status: the lines ps, top and glibc users read; memory sizes come from the region counters and a page walk. */
@@ -42,20 +42,20 @@ static uint64_t status_text(text_t *text) {
     address_space_t *space = process->address_space;
     address_space_usage_t usage = { 0 };
     if (space) address_space_usage(space, &usage);
-    text_string(text, "Name:\t");
-    text_string(text, process->command_name);
-    text_string(text, "\nState:\tR (running)\nPid:\t");
-    text_decimal(text, linux_pid(process), 0);
-    text_string(text, "\nPPid:\t");
-    text_decimal(text, process->parent ? linux_pid(process->parent) : 0, 0);
-    text_character(text, '\n');
+    text_append(text, "Name:\t");
+    text_append(text, process->command_name);
+    text_append(text, "\nState:\tR (running)\nPid:\t");
+    text_append_signed_decimal(text, linux_pid(process));
+    text_append(text, "\nPPid:\t");
+    text_append_signed_decimal(text, process->parent ? linux_pid(process->parent) : 0);
+    text_append_character(text, '\n');
     status_line(text, "VmSize:", space ? space->total_bytes / BYTES_PER_KILOBYTE : 0);
     status_line(text, "VmLck:", space ? space->locked_bytes / BYTES_PER_KILOBYTE : 0);
     status_line(text, "VmRSS:", usage.resident_pages * KILOBYTES_PER_PAGE);
     status_line(text, "VmData:", space ? space->data_bytes / BYTES_PER_KILOBYTE : 0);
     status_line(text, "VmPTE:", usage.page_table_pages * KILOBYTES_PER_PAGE);
     status_line(text, "VmSwap:", usage.swapped_pages * KILOBYTES_PER_PAGE);
-    return text_finish(text);
+    return text->length;
 }
 
 static int64_t status_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
@@ -75,10 +75,10 @@ typedef struct {
 static int64_t setting_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
     const setting_t *setting = vnode->private;
     char content[SETTING_TEXT_MAXIMUM];
-    text_t text = { content, sizeof(content), 0 };
-    text_decimal(&text, *setting->value, 0);
-    text_character(&text, '\n');
-    uint64_t total = text_finish(&text);
+    text_t text = TEXT_INITIALIZER(content);
+    text_append_signed_decimal(&text, *setting->value);
+    text_append_character(&text, '\n');
+    uint64_t total = text.length;
     if (offset >= total) return 0;
     if (length > total - offset) length = total - offset;
     memory_copy(buffer, content + offset, length);
@@ -115,9 +115,9 @@ static vnode_ops_t setting_operations = { .read = setting_read, .write = setting
 /* ── /proc/self/oom_score and oom_score_adj ── */
 
 static uint64_t oom_score_text(text_t *text) {
-    text_decimal(text, linux_out_of_memory_score(linux_current_process()), 0);
-    text_character(text, '\n');
-    return text_finish(text);
+    text_append_signed_decimal(text, linux_out_of_memory_score(linux_current_process()));
+    text_append_character(text, '\n');
+    return text->length;
 }
 
 static int64_t oom_score_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
@@ -126,9 +126,9 @@ static int64_t oom_score_read(vnode_t *vnode, void *buffer, uint64_t offset, uin
 }
 
 static uint64_t oom_score_adjust_text(text_t *text) {
-    text_decimal(text, linux_current_process()->oom_score_adjust, 0);
-    text_character(text, '\n');
-    return text_finish(text);
+    text_append_signed_decimal(text, linux_current_process()->oom_score_adjust);
+    text_append_character(text, '\n');
+    return text->length;
 }
 
 static int64_t oom_score_adjust_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {

@@ -1,6 +1,6 @@
 /* hal/usb/xhci.h — xHCI USB host controller driver: rings, slots, ports, transfers (see docs/drivers/usb.md). */
 #pragma once
-#include "../../kernel/mm/dma.h"
+#include "mm/dma.h"
 #include <stdint.h>
 
 /* Port speed IDs as reported in PORTSC (default protocol speed IDs). */
@@ -28,6 +28,10 @@ typedef struct {
 } xhci_device_location_t;
 
 int  xhci_initialize(void);
+/* The controller's PCI device and its USB bus number (1 for the first controller). */
+struct device;
+struct device *xhci_controller_device(const xhci_controller_t *controller);
+int  xhci_controller_number(const xhci_controller_t *controller);
 int  xhci_controller_count(void);
 xhci_controller_t *xhci_controller_at(int index);
 void xhci_process_all_events(void);

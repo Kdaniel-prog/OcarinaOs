@@ -217,6 +217,7 @@ block_device_t *block_partition_register(block_device_t *disk, uint32_t number, 
     block_partition_name(description.name, disk->name, number);
     block_device_t *partition = block_device_insert(&description);
     if (!partition) return NULL;
+    block_device_model_add(partition);
     disk->partition_count++;
     block_log_prefix(partition);
     serial_puts(partition->name);
@@ -226,6 +227,13 @@ block_device_t *block_partition_register(block_device_t *disk, uint32_t number, 
     serial_put_decimal(sector_count);
     serial_puts(" sectors\n");
     return partition;
+}
+
+/* Removes the partitions from the driver model before the bounce lock: probes take the hot-plug lock first, then this one. */
+static void block_partition_devices_remove(block_device_t *disk) {
+    for (int device_index = 0; device_index < block_devices_registered; device_index++)
+        if (block_devices[device_index].name[0] && block_devices[device_index].parent == disk)
+            block_device_model_remove(&block_devices[device_index]);
 }
 
 /* Zeroes the slots of the disk's partitions; the caller holds the bounce lock, so no transfer is in flight. */
@@ -240,6 +248,7 @@ int block_partitions_rescan(block_device_t *disk) {
     for (int device_index = 0; device_index < block_devices_registered; device_index++)
         if (block_devices[device_index].name[0] && block_devices[device_index].parent == disk && block_devices[device_index].mounted)
             return -1;
+    block_partition_devices_remove(disk);
     sleep_lock_acquire(&block_bounce_lock);
     block_partitions_remove_locked(disk);
     sleep_lock_release(&block_bounce_lock);
@@ -269,12 +278,15 @@ block_device_t *block_device_register(const block_device_t *description) {
     serial_puts(" sectors of ");
     serial_put_decimal(device->sector_size);
     serial_puts(" bytes\n");
+    block_device_model_add(device);
     block_self_test(device);
     block_partitions_scan(device);
     return device;
 }
 
 void block_device_unregister(block_device_t *device) {
+    block_partition_devices_remove(device);
+    block_device_model_remove(device);
     sleep_lock_acquire(&block_bounce_lock);
     block_log_prefix(device);
     serial_puts(device->name);

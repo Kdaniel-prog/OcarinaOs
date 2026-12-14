@@ -64,8 +64,8 @@ Every Ethernet interface starts DHCP at boot; in QEMU's user network the lease l
 and `make test` checks it for e1000, virtio-net, RTL8139 and e1000e (see [../testing.md](../testing.md)).
 
 ## Shared driver helpers (`hal/net/network_driver.c`)
-`network_drivers_probe_all()` is the probe list (called from `kmain`). Helpers: `network_probe_devices()` (exact
-vendor/device ID match on the shared PCI driver), `network_map_registers()` (first memory BAR through `vmm_map_mmio`),
+`network_drivers_probe_all()` registers the drivers with the driver model (called from `kmain`); each has a PCI ID
+table (virtio-net matches virtio ID 1 on the virtio bus) and its interface appears in `/sys/class/net`
 `network_dma_allocate()` (`dma_allocate` from `kernel/mm/dma` with the device's address limit: `DMA_LIMIT_32_BIT` for RTL8139 and r8169),
 `network_wait_for_bits()` (bounded register poll on `POLL_UNTIL` from `hal/cpu/poll.h`) and
 `network_copy_frame()` (copy + zero-pad to 60 bytes). Doorbell ordering uses `dma_memory_barrier()`. Each driver uses 32 receive and 32 transmit buffers of 2 KB

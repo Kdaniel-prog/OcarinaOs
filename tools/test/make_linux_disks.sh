@@ -35,6 +35,8 @@ linux_abi_test
 gaming_abi_test
 io_uring_test
 linux_network_test
+echo devices >/sys/power/pm_test && echo mem >/sys/power/state && busybox dd if=/dev/sda of=/dev/null bs=512 count=1 2>/dev/null \
+    && ping -c 1 -q 10.0.2.2 >/dev/null && echo OCARINA-DEVICE-POWER-CYCLE-OK
 ping -c 1 -q 10.0.2.2 >/dev/null && echo OCARINA-BUSYBOX-PING-OK
 ip route add 192.0.2.0/24 via 10.0.2.2 && ip route del 192.0.2.0/24 && echo OCARINA-BUSYBOX-IP-ROUTE-OK
 cat /mnt/sda/link-to-message

@@ -86,3 +86,5 @@ typedef struct { int domain, type, protocol; uint32_t status_flags; } socket_req
 int inet_socket_create(const socket_request_t *request, open_file_t **file);
 int netlink_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
 int packet_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
+/* Kernel uevent (kernel/device/uevent.c) to every NETLINK_KOBJECT_UEVENT socket in group 1. */
+void netlink_kobject_uevent_broadcast(const void *message, uint32_t length);

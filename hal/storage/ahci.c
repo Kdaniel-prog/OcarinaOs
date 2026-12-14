@@ -374,8 +374,14 @@ static void ahci_initialize_controller(const pci_device_t *device) {
         if (ports_implemented & (1u << port_number)) ahci_probe_port(controller, port_number);
 }
 
-void ahci_initialize(void) {
-    for (const pci_device_t *device = pci_find_next_by_class(AHCI_PCI_CLASS_STORAGE, AHCI_PCI_SUBCLASS_SATA, NULL); device;
-         device = pci_find_next_by_class(AHCI_PCI_CLASS_STORAGE, AHCI_PCI_SUBCLASS_SATA, device))
-        if (device->programming_interface == AHCI_PCI_INTERFACE_AHCI) ahci_initialize_controller(device);
+static int ahci_probe(device_t *device) {
+    ahci_initialize_controller(pci_device_of(device));
+    return 0;
 }
+
+static const pci_device_id_t ahci_identifiers[] = {
+    PCI_CLASS_INTERFACE_ENTRY(AHCI_PCI_CLASS_STORAGE, AHCI_PCI_SUBCLASS_SATA, AHCI_PCI_INTERFACE_AHCI), PCI_TABLE_END,
+};
+static device_driver_t ahci_driver = { .name = "ahci", .bus = &pci_bus_type, .identifiers = ahci_identifiers, .probe = ahci_probe };
+
+void ahci_initialize(void) { driver_register(&ahci_driver); }

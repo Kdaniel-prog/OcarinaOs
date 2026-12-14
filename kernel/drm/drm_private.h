@@ -6,7 +6,7 @@
 #include "lib/sleep_lock.h"
 #include "drm_uapi.h"
 #include "mm/page_runs.h"
-#include "vfs/sysfs.h"
+#include "device/device.h"
 #include "linux/linux_uapi.h"
 #include "linux/wait.h"
 
@@ -106,7 +106,7 @@ typedef struct {
     uint32_t ioctl_count;
     uint32_t firmware_resource_id;             /* resource that shows the boot framebuffer */
     int      (*probe)(void);
-    int      (*sysfs_device_add)(sysfs_device_t *device);    /* the parent of drm/card0 in /sys */
+    device_t *(*device)(void);   /* the driver's device, the parent of drm/card0 in /sys */
     void     (*display)(drm_display_t *display);
     int64_t  (*file_open)(drm_file_t *file);
     void     (*file_release)(drm_file_t *file);

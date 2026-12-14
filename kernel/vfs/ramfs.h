@@ -14,6 +14,8 @@ vnode_t  *ramfs_create_file(vnode_t *parent_dir, const char *name,
 /* Child of a ramfs directory named name, borrowed; NULL when there is none. */
 vnode_t  *ramfs_child(vnode_t *parent_dir, const char *name);
 int       ramfs_create_symlink(vnode_t *parent_dir, const char *name, const char *target);
+/* Kernel-side unlink of name and, for a directory, of everything below it (sysfs and devfs hot-unplug). */
+int       ramfs_remove(vnode_t *parent_dir, const char *name);
 
 /* Node with caller-provided operations (devfs, procfs); their release frees it once unlinked and unreferenced. */
 vnode_t  *ramfs_create_node(vnode_t *parent_dir, const char *name,

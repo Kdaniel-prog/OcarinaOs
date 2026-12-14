@@ -21,6 +21,7 @@
 /userspace/drm_test/drm_test
 /userspace/alsa_test/alsa_test
 /userspace/init/init
+/userspace/uevent_test/uevent_test
 
 # Logs
 *.log

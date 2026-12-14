@@ -431,8 +431,14 @@ static void nvme_initialize_controller(const pci_device_t *device) {
         nvme_register_namespace(controller, namespace_id, maximum_transfer_bytes);
 }
 
-void nvme_initialize(void) {
-    for (const pci_device_t *device = pci_find_next_by_class(NVME_PCI_CLASS_STORAGE, NVME_PCI_SUBCLASS_NVM, NULL); device;
-         device = pci_find_next_by_class(NVME_PCI_CLASS_STORAGE, NVME_PCI_SUBCLASS_NVM, device))
-        if (device->programming_interface == NVME_PCI_INTERFACE_NVME) nvme_initialize_controller(device);
+static int nvme_probe(device_t *device) {
+    nvme_initialize_controller(pci_device_of(device));
+    return 0;
 }
+
+static const pci_device_id_t nvme_identifiers[] = {
+    PCI_CLASS_INTERFACE_ENTRY(NVME_PCI_CLASS_STORAGE, NVME_PCI_SUBCLASS_NVM, NVME_PCI_INTERFACE_NVME), PCI_TABLE_END,
+};
+static device_driver_t nvme_driver = { .name = "nvme", .bus = &pci_bus_type, .identifiers = nvme_identifiers, .probe = nvme_probe };
+
+void nvme_initialize(void) { driver_register(&nvme_driver); }

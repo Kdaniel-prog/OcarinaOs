@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "cpu/idt.h"
+#include "device/device.h"
 
 #define PCI_COMMAND_IO_SPACE      0x0001
 #define PCI_COMMAND_MEMORY_SPACE  0x0002
@@ -24,7 +25,31 @@ typedef struct pci_device {
     uint8_t  interrupt_line;
     uint8_t  interrupt_pin;
     const struct pci_device *parent_bridge;   /* the PCI-to-PCI bridge in front of this bus, NULL on a root bus */
+    device_t *driver_model_device;            /* its device in the driver model (pci_bus.c) */
 } pci_device_t;
+
+/* Driver ID table entry (Linux pci_device_id subset): PCI_ANY_ID matches any ID, class_value is masked by class_mask. */
+#define PCI_ANY_ID 0xFFFFFFFFu
+typedef struct {
+    uint32_t  vendor_id;
+    uint32_t  device_id;
+    uint32_t  class_value;    /* class << 16 | subclass << 8 | programming interface */
+    uint32_t  class_mask;
+    uintptr_t driver_data;
+} pci_device_id_t;
+
+/* A table ends with PCI_TABLE_END. */
+#define PCI_DEVICE_ENTRY(vendor, device)          { (vendor), (device), 0, 0, 0 }
+#define PCI_DEVICE_ENTRY_DATA(vendor, device, data) { (vendor), (device), 0, 0, (data) }
+#define PCI_CLASS_ENTRY(class_code, subclass)     { PCI_ANY_ID, PCI_ANY_ID, (uint32_t)(class_code) << 16 | (uint32_t)(subclass) << 8, 0xFFFF00u, 0 }
+#define PCI_CLASS_INTERFACE_ENTRY(class_code, subclass, interface) \
+    { PCI_ANY_ID, PCI_ANY_ID, (uint32_t)(class_code) << 16 | (uint32_t)(subclass) << 8 | (interface), 0xFFFFFFu, 0 }
+#define PCI_TABLE_END                             { 0, 0, 0, 0, 0 }
+
+extern bus_type_t pci_bus_type;
+
+static inline const pci_device_t *pci_device_of(const device_t *device) { return device->bus_data; }
+static inline const pci_device_id_t *pci_match_of(const device_t *device) { return device->match; }
 
 typedef struct {
     uint64_t address;      /* physical address (memory BAR) or port number (I/O BAR) */
@@ -33,13 +58,13 @@ typedef struct {
     int      is_64_bit;
 } pci_bar_t;
 
+/* Enumerates the functions and adds them to the driver model; needs /sys mounted. */
 void pci_initialize(void);
 int  pci_device_count(void);
 const pci_device_t *pci_device_at(int index);
 
 /* Iterators: pass NULL to get the first match, then the previous result to get the next one. */
 const pci_device_t *pci_find_next_by_class(uint8_t class_code, uint8_t subclass, const pci_device_t *previous);
-const pci_device_t *pci_find_next_by_ids(uint16_t vendor_id, uint16_t device_id, const pci_device_t *previous);
 
 uint32_t pci_configuration_read32(const pci_device_t *device, uint16_t offset);
 uint16_t pci_configuration_read16(const pci_device_t *device, uint16_t offset);
@@ -71,3 +96,7 @@ pci_interrupt_mode_t pci_attach_interrupt(const pci_device_t *device, interrupt_
 pci_interrupt_mode_t pci_attach_interrupt_without_msix(const pci_device_t *device, interrupt_handler_t handler, void *context);
 /* Undoes pci_attach_interrupt on a driver's error or removal path. */
 void pci_detach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context);
+
+/* Between pci.c and pci_bus.c */
+void pci_bus_add_devices(void);
+volatile uint32_t *pci_msix_table_mapped(const pci_device_t *device);   /* NULL when no driver mapped the MSI-X table */

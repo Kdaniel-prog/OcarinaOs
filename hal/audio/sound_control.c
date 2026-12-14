@@ -9,7 +9,7 @@
 #define CONTROL_TLV_WORDS     4          /* type, length, minimum, step */
 #define CONTROL_NO_DEVICE     (-1)
 
-static int text_equal(const uint8_t *first, const char *second) {
+static int control_name_equal(const uint8_t *first, const char *second) {
     while (*first && *first == (uint8_t)*second) { first++; second++; }
     return *first == (uint8_t)*second;
 }
@@ -26,7 +26,7 @@ static int element_find(const sound_card_t *card, const struct snd_ctl_elem_id *
     if (id->numid) return id->numid <= (uint32_t)card->control_count ? (int)id->numid - 1 : -1;
     if (id->iface != SNDRV_CTL_ELEM_IFACE_MIXER || id->index != 0) return -1;
     for (int index = 0; index < card->control_count; index++)
-        if (text_equal(id->name, card->controls[index].name)) return index;
+        if (control_name_equal(id->name, card->controls[index].name)) return index;
     return -1;
 }
 
@@ -167,6 +167,6 @@ int sound_control_create(sound_card_t *card, void *directory) {
     const char name[] = { 'c', 'o', 'n', 't', 'r', 'o', 'l', 'C', (char)('0' + card->index), 0 };
     for (int index = 0; index < card->control_count && card->operations->control_apply; index++)
         card->operations->control_apply(card, &card->controls[index]);
-    vnode_t *node = ramfs_create_node(directory, name, VFS_TYPE_CHR, &control_operations, card);
-    return ramfs_set_access(node, DEVICE_GROUP_MODE, DEVICE_GROUP_AUDIO) ? 0 : -1;
+    return sound_node_create(&(sound_node_t){ directory, name, &control_operations, card, &card->control_device, &card->device,
+                                              (uint32_t)card->index * SOUND_MINORS_PER_CARD });
 }

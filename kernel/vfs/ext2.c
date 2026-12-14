@@ -1,5 +1,6 @@
 /* kernel/vfs/ext2.c — ext2/ext3 read-only and ext4 read/write with an ordered-mode jbd2 journal; see docs/filesystems.md. */
 #include "ext2.h"
+#include "../lib/text.h"
 #include "lib/crc32.h"
 #include "lib/byte_order.h"
 #include "lib/memory.h"
@@ -3741,37 +3742,18 @@ static vnode_ops_t ext2_ops = {
 /* ── /proc/fs/jbd2/<device>-<journal inode>/info ─────────────────────── */
 
 #define JOURNAL_INFO_CAPACITY        128
-#define DECIMAL_DIGITS_MAXIMUM       20
-
-typedef struct text {
-    char    *characters;
-    uint32_t length;
-    uint32_t capacity;
-} text_t;
-
-static void text_string(text_t *text, const char *string) {
-    while (*string && text->length < text->capacity) text->characters[text->length++] = *string++;
-}
-
-static void text_decimal(text_t *text, uint64_t value) {
-    char digits[DECIMAL_DIGITS_MAXIMUM + 1];
-    uint32_t count = DECIMAL_DIGITS_MAXIMUM;
-    digits[count] = '\0';
-    do { digits[--count] = (char)('0' + value % 10); value /= 10; } while (value);
-    text_string(text, digits + count);
-}
 
 /* The first line of the Linux file: how many transactions committed, how many sync asked for, their maximum size. */
 static int64_t journal_info_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
     const ext2_filesystem_t *filesystem = vnode->private;
     char characters[JOURNAL_INFO_CAPACITY];
-    text_t text = { characters, 0, sizeof(characters) };
-    text_decimal(&text, filesystem->commits);
-    text_string(&text, " transactions (");
-    text_decimal(&text, filesystem->commits_requested);
-    text_string(&text, " requested), each up to ");
-    text_decimal(&text, filesystem->transaction_limit);
-    text_string(&text, " blocks\n");
+    text_t text = TEXT_INITIALIZER(characters);
+    text_append_decimal(&text, filesystem->commits);
+    text_append(&text, " transactions (");
+    text_append_decimal(&text, filesystem->commits_requested);
+    text_append(&text, " requested), each up to ");
+    text_append_decimal(&text, filesystem->transaction_limit);
+    text_append(&text, " blocks\n");
     if (offset >= text.length) return 0;
     if (length > text.length - offset) length = text.length - offset;
     memory_copy(buffer, characters + offset, length);
@@ -3782,12 +3764,11 @@ static vnode_ops_t journal_info_ops = { .read = journal_info_read };
 
 static void journal_info_register(ext2_filesystem_t *filesystem) {
     char directory[VFS_NAME_MAX + 1];
-    text_t text = { directory, 0, sizeof(directory) - 1 };
-    text_string(&text, "fs/jbd2/");
-    text_string(&text, filesystem->device->name);
-    text_string(&text, "-");
-    text_decimal(&text, filesystem->journal->vnode.inode_number);
-    directory[text.length] = '\0';
+    text_t text = TEXT_INITIALIZER(directory);
+    text_append(&text, "fs/jbd2/");
+    text_append(&text, filesystem->device->name);
+    text_append(&text, "-");
+    text_append_decimal(&text, filesystem->journal->vnode.inode_number);
     procfs_create_file(directory, "info", &journal_info_ops, filesystem);
 }
 

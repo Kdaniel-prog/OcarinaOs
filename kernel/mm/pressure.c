@@ -131,10 +131,10 @@ void pressure_stall_end(void) {
 /* "avg10=1.23": percent with two decimals, from FIXED_ONE fixed point. */
 static void average_append(text_t *text, const char *name, uint64_t average) {
     uint64_t hundredths = (average * PERCENT + FIXED_ONE / 2) / FIXED_ONE;
-    text_string(text, name);
-    text_decimal(text, (int64_t)(hundredths / PERCENT), 0);
-    text_string(text, hundredths % PERCENT < 10 ? ".0" : ".");
-    text_decimal(text, (int64_t)(hundredths % PERCENT), 0);
+    text_append(text, name);
+    text_append_signed_decimal(text, (int64_t)(hundredths / PERCENT));
+    text_append(text, hundredths % PERCENT < 10 ? ".0" : ".");
+    text_append_signed_decimal(text, (int64_t)(hundredths % PERCENT));
 }
 
 uint64_t pressure_format(text_t *text) {
@@ -144,13 +144,13 @@ uint64_t pressure_format(text_t *text) {
     pressure_state_t snapshot[PRESSURE_KIND_COUNT] = { states[PRESSURE_SOME], states[PRESSURE_FULL] };
     spinlock_release_restore(&pressure_lock, flags);
     for (int kind = 0; kind < PRESSURE_KIND_COUNT; kind++) {
-        text_string(text, kind_names[kind]);
+        text_append(text, kind_names[kind]);
         for (int index = 0; index < AVERAGE_COUNT; index++) average_append(text, average_names[index], snapshot[kind].average[index]);
-        text_string(text, " total=");
-        text_decimal(text, (int64_t)(state_total(&snapshot[kind], now) / NANOSECONDS_PER_MICROSECOND), 0);
-        text_character(text, '\n');
+        text_append(text, " total=");
+        text_append_signed_decimal(text, (int64_t)(state_total(&snapshot[kind], now) / NANOSECONDS_PER_MICROSECOND));
+        text_append_character(text, '\n');
     }
-    return text_finish(text);
+    return text->length;
 }
 
 static int number_parse(const char **cursor, const char *end, uint64_t *value) {

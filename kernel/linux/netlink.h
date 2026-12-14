@@ -5,6 +5,7 @@
 /* Linux values (linux/netlink.h). */
 #define NETLINK_ROUTE           0
 #define NETLINK_KOBJECT_UEVENT  15
+#define NETLINK_KOBJECT_UEVENT_GROUP 1   /* Linux sends kernel uevents to group 1 only */
 #define NETLINK_GENERIC         16
 #define NLMSG_ERROR             2
 #define NLMSG_DONE              3

@@ -1,4 +1,6 @@
 #include "bus/pci.h"
+#include "bus/virtio.h"
+#include "platform/acpi_bus.h"
 #include <stdint.h>
 #include <stddef.h>
 #include "platform/serial.h"
@@ -255,8 +257,20 @@ void __attribute__((no_stack_protector)) kmain(void) {
     boot_splash_init();
     boot_splash_step(5, "Initializing display...");
 
+    /* ── VFS and /sys first: every device enumerated from here on appears in the driver model ── */
+    ramfs_init();
+    vfs_init();
+    vfs_mount("/", ramfs_root());
+    vnode_t *sys_dir  = ramfs_mkdir(ramfs_root(), "sys");  sysfs_initialize(sys_dir);
+    pstore_initialize(sys_dir);
+    device_power_initialize();
+    device_uevent_initialize();
+    cpu_devices_initialize();
+
     pci_initialize();
+    virtio_bus_initialize();
     acpi_interpreter_initialize();   /* before any driver: INTx routing needs the _PRT tables */
+    acpi_bus_initialize();
     virtio_gpu_init();   /* no-op if no virtio-gpu device */
     boot_splash_step(10, "Detecting graphics adapter...");
 
@@ -276,14 +290,8 @@ void __attribute__((no_stack_protector)) kmain(void) {
     nt_syscall_init();
     boot_splash_step(40, "Windows PE personality...");
 
-    /* ── VFS ────────────────────────────────────────────────────────── */
-    ramfs_init();
-    vfs_init();
-    vfs_mount("/", ramfs_root());
     boot_splash_step(46, "Mounting virtual filesystem...");
 
-    vnode_t *sys_dir  = ramfs_mkdir(ramfs_root(), "sys");  sysfs_initialize(sys_dir);   /* before devfs: DRM adds its devices */
-    pstore_initialize(sys_dir);
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);
     linux_process_files_initialize(proc_dir);

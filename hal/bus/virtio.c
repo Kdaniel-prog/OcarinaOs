@@ -2,6 +2,9 @@
 #include "virtio.h"
 #include "cpu/poll.h"
 #include "mm/vmm.h"
+#include "mm/heap.h"
+#include "lib/memory.h"
+#include "platform/serial.h"
 #include <stddef.h>
 
 #define VIRTIO_CAPABILITY_TYPE_OFFSET     3
@@ -202,4 +205,100 @@ int virtio_transport_queue_next_used(virtqueue_t *queue, uint32_t *descriptor_in
     *length = element->length;
     queue->last_used_index++;
     return 1;
+}
+
+/* ── The virtio bus (Linux drivers/virtio/virtio.c and virtio_pci_common.c) ── */
+
+#define ENOMEM                        12
+#define VIRTIO_PCI_TRANSITIONAL_NET   0x1000
+#define VIRTIO_PCI_TRANSITIONAL_BLOCK 0x1001
+#define VIRTIO_PCI_MODERN_DEVICE_BASE 0x1040   /* modern PCI device ID = 0x1040 + virtio device ID */
+#define PCI_OFFSET_SUBSYSTEM_VENDOR   0x2C
+#define PCI_OFFSET_SUBSYSTEM_ID       0x2E
+#define VIRTIO_ID_HEX_DIGITS          8
+#define VIRTIO_ATTRIBUTE_HEX_DIGITS   4
+
+typedef struct {
+    device_t device;
+    uint32_t device_id;
+    uint32_t vendor_id;
+} virtio_bus_device_t;
+
+static uint32_t next_virtio_index;
+
+static const void *virtio_match(const device_t *device, const device_driver_t *driver) {
+    const virtio_bus_device_t *virtio = (const virtio_bus_device_t *)device;
+    for (const virtio_device_id_t *entry = driver->identifiers; *entry; entry++)
+        if (*entry == virtio->device_id) return entry;
+    return NULL;
+}
+
+static void modalias(const device_t *device, text_t *text) {
+    const virtio_bus_device_t *virtio = (const virtio_bus_device_t *)device;
+    text_append(text, "virtio:d");
+    text_append_hex(text, virtio->device_id, VIRTIO_ID_HEX_DIGITS, 1);
+    text_append(text, "v");
+    text_append_hex(text, virtio->vendor_id, VIRTIO_ID_HEX_DIGITS, 1);
+}
+
+static void virtio_uevent(const device_t *device, text_t *environment) {
+    text_append(environment, "MODALIAS=");
+    modalias(device, environment);
+    text_append(environment, "\n");
+}
+
+static int hex_attribute(text_t *text, uint32_t value) {
+    text_append(text, "0x");
+    text_append_hex(text, value, VIRTIO_ATTRIBUTE_HEX_DIGITS, 0);
+    text_append(text, "\n");
+    return 0;
+}
+
+static int device_show(void *object, text_t *text) { return hex_attribute(text, ((virtio_bus_device_t *)object)->device_id); }
+static int vendor_show(void *object, text_t *text) { return hex_attribute(text, ((virtio_bus_device_t *)object)->vendor_id); }
+static int modalias_show(void *object, text_t *text) { modalias(object, text); text_append(text, "\n"); return 0; }
+
+static const device_attribute_t device_attribute = { "device", SYSFS_READ_ONLY, device_show, NULL };
+static const device_attribute_t vendor_attribute = { "vendor", SYSFS_READ_ONLY, vendor_show, NULL };
+static const device_attribute_t modalias_attribute = { "modalias", SYSFS_READ_ONLY, modalias_show, NULL };
+static const device_attribute_t *const virtio_attributes[] = { &device_attribute, &vendor_attribute, &modalias_attribute, NULL };
+
+bus_type_t virtio_bus_type = { .name = "virtio", .match = virtio_match, .uevent = virtio_uevent, .device_attributes = virtio_attributes };
+
+/* Transitional devices carry the virtio ID in the subsystem ID, modern ones in the PCI device ID. */
+static int virtio_pci_probe(device_t *pci_function) {
+    const pci_device_t *pci = pci_device_of(pci_function);
+    virtio_bus_device_t *virtio = kmalloc(sizeof(virtio_bus_device_t));
+    if (!virtio) return -ENOMEM;
+    memset(virtio, 0, sizeof(virtio_bus_device_t));
+    virtio->device_id = pci->device_id >= VIRTIO_PCI_MODERN_DEVICE_BASE ? pci->device_id - VIRTIO_PCI_MODERN_DEVICE_BASE
+                                                                        : pci_configuration_read16(pci, PCI_OFFSET_SUBSYSTEM_ID);
+    virtio->vendor_id = pci_configuration_read16(pci, PCI_OFFSET_SUBSYSTEM_VENDOR);
+    text_t name = TEXT_INITIALIZER(virtio->device.name);
+    text_append(&name, "virtio");
+    text_append_decimal(&name, next_virtio_index++);
+    virtio->device.parent = pci_function;
+    virtio->device.bus = &virtio_bus_type;
+    pci_function->driver_data = virtio;
+    device_add(&virtio->device);
+    return 0;
+}
+
+/* Only the device types OcarinaOs drives itself; the rest (virtio-rng) stays free for the Linux driver shim. */
+static const pci_device_id_t virtio_pci_identifiers[] = {
+    PCI_DEVICE_ENTRY(VIRTIO_PCI_VENDOR, VIRTIO_PCI_TRANSITIONAL_NET),
+    PCI_DEVICE_ENTRY(VIRTIO_PCI_VENDOR, VIRTIO_PCI_MODERN_DEVICE_BASE + VIRTIO_ID_NET),
+    PCI_DEVICE_ENTRY(VIRTIO_PCI_VENDOR, VIRTIO_PCI_TRANSITIONAL_BLOCK),
+    PCI_DEVICE_ENTRY(VIRTIO_PCI_VENDOR, VIRTIO_PCI_MODERN_DEVICE_BASE + VIRTIO_ID_BLOCK),
+    PCI_DEVICE_ENTRY(VIRTIO_PCI_VENDOR, VIRTIO_PCI_MODERN_DEVICE_BASE + VIRTIO_ID_GPU),
+    PCI_DEVICE_ENTRY(VIRTIO_PCI_VENDOR, VIRTIO_PCI_MODERN_DEVICE_BASE + VIRTIO_ID_SOUND),
+    PCI_TABLE_END,
+};
+
+static device_driver_t virtio_pci_driver = {
+    .name = "virtio-pci", .bus = &pci_bus_type, .identifiers = virtio_pci_identifiers, .probe = virtio_pci_probe,
+};
+
+void virtio_bus_initialize(void) {
+    if (!bus_register(&virtio_bus_type) || !driver_register(&virtio_pci_driver)) serial_puts("[virtio] bus registration failed\n");
 }

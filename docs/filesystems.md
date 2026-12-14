@@ -100,18 +100,18 @@ every filesystem ([linux-abi.md](linux-abi.md#file-locks)). An open file holds a
 identity stable; no filesystem needs a lock operation.
 
 ### sysfs
-`/sys` is a ramfs directory filled by `sysfs.c` with Linux paths and attribute formats, so libdrm's
-`drmGetDevices2` finds the GPU without udev ([drivers/graphics.md](drivers/graphics.md#device-discovery-libdrm-mesa)).
-Files are read-only text written once when a device registers; links are ramfs symlinks.
-- `sysfs_pci_device_add`: `/sys/devices/pci0000:00/<domain:bus:slot.function>/` with `vendor`, `device`,
-  `subsystem_vendor`, `subsystem_device`, `revision`, `class` and a `uevent` with Linux `pci_uevent` keys (`DRIVER`,
-  `PCI_CLASS`, `PCI_ID`, `PCI_SUBSYS_ID`, `PCI_SLOT_NAME`, `MODALIAS`), plus `driver` and `subsystem` links and the
-  `/sys/bus/pci/devices/<slot>` entry.
-- `sysfs_child_device_add`: a child device on another bus (`virtio0` on `virtio`).
-- `sysfs_character_device_add`: `<device>/<class>/<name>` with `dev` (`major:minor`) and `uevent` (`MAJOR`, `MINOR`,
-  `DEVNAME`), linked from `/sys/class/<class>/<name>` and `/sys/dev/char/<major>:<minor>`.
+`/sys` is a ramfs directory with Linux paths and formats, built by the driver model
+([drivers/driver-model.md](drivers/driver-model.md)) through `sysfs.c`:
+- `sysfs_attribute_add`: an attribute file whose `show` runs at read time into a one-page buffer (Linux sysfs
+  semantics) and whose `store` parses a write; `open(O_TRUNC)` is accepted. A removed object's open files read `ENODEV`
+  (`sysfs_bindings_detach`).
+- `sysfs_link_add`: a symlink written relative to its directory, as Linux writes them (`../../../bus/pci/drivers/e1000`).
+- `sysfs_directory`, `sysfs_remove`: paths below `/sys`, recursive removal on hot-unplug (`ramfs_remove`).
 
-Only the virtio-gpu registers today. Other devices, `/sys/block`, CPU topology and uevent broadcasts are COMPAT-2.
+Contents: `/sys/devices` (PCI tree, `virtual/`, `LNXSYSTM:00`, `system/cpu`), `/sys/bus/{pci,virtio,usb,acpi,cpu}/{devices,drivers}`,
+`/sys/class/{drm,net,block,sound,mem,input}`, `/sys/block`, `/sys/dev/{char,block}`, `/sys/power`, `/sys/kernel/uevent_seqnum`.
+Every device directory has a `uevent` file (read: its variables; write: a synthetic event). PCI functions have
+`vendor`, `device`, `subsystem_vendor`, `subsystem_device`, `revision`, `class`, `config` and `resource`.
 `/sys/fs/cgroup` is a separate mount: the cgroup2 filesystem of `kernel/linux/cgroup_filesystem.c`
 ([linux-abi.md](linux-abi.md#cgroup-v2)).
 
