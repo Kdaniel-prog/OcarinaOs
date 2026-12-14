@@ -25,6 +25,8 @@ static int64_t file_map(address_space_t *space, region_request_t request, uint64
     vnode_t *vn = request.vnode;
     uint64_t offset = request.file_offset;
     if (vn->ops && vn->ops->mmap_phys) {
+        if (map_type == MAP_PRIVATE && (request.protection & PROT_WRITE)) return -EINVAL;   /* device memory has no private copy */
+        if (map_type == MAP_PRIVATE) request.write_denied = 1;
         uint64_t mappable_size = 0;
         uint64_t physical = vn->ops->mmap_phys(vn, offset, &mappable_size);
         if (!physical) return -EINVAL;
@@ -204,7 +206,7 @@ static int swap_name(uint64_t user_path, char *name, block_device_t **device) {
 }
 
 static int64_t sys_swapon(uint64_t path, uint64_t flags) {
-    if (linux_current_process()->uid != 0) return -EPERM;
+    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
     if (flags & ~(uint64_t)(SWAP_FLAG_PREFER | SWAP_FLAG_PRIORITY_MASK | SWAP_FLAG_DISCARD_ALL)) return -EINVAL;
     char name[VFS_PATH_MAX];
     block_device_t *device = NULL;
@@ -217,7 +219,7 @@ static int64_t sys_swapon(uint64_t path, uint64_t flags) {
 
 /* Linux try_to_unuse: every page of the area comes back into memory before the area goes. */
 static int64_t sys_swapoff(uint64_t path) {
-    if (linux_current_process()->uid != 0) return -EPERM;
+    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
     char name[VFS_PATH_MAX];
     block_device_t *device = NULL;
     int result = swap_name(path, name, &device);

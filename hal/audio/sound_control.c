@@ -167,5 +167,6 @@ int sound_control_create(sound_card_t *card, void *directory) {
     const char name[] = { 'c', 'o', 'n', 't', 'r', 'o', 'l', 'C', (char)('0' + card->index), 0 };
     for (int index = 0; index < card->control_count && card->operations->control_apply; index++)
         card->operations->control_apply(card, &card->controls[index]);
-    return ramfs_create_node(directory, name, VFS_TYPE_CHR, &control_operations, card) ? 0 : -1;
+    vnode_t *node = ramfs_create_node(directory, name, VFS_TYPE_CHR, &control_operations, card);
+    return ramfs_set_access(node, DEVICE_GROUP_MODE, DEVICE_GROUP_AUDIO) ? 0 : -1;
 }

@@ -13,6 +13,7 @@
 #define SOCKET_SMALL_VECTOR_COUNT 8               /* Linux UIO_FASTIOV: shorter iovec arrays stay on the stack */
 #define UIO_MAXIOV               1024
 #define SCM_MAX_FD               253
+#define OVERFLOW_ID              65534   /* Linux overflowuid and overflowgid */
 #define MAX_RW_COUNT             0x7FFFF000ULL    /* Linux caps one transfer at INT_MAX rounded down to a page */
 
 /* ── AF_UNIX stream sockets ──────────────────────────────────────────── */
@@ -83,7 +84,19 @@ static int64_t unix_send(open_file_t *file, const void *buffer, uint64_t count, 
 }
 
 static int64_t unix_read(open_file_t *file, void *buffer, uint64_t count)         { return unix_receive(file, buffer, count, 0); }
-static int64_t unix_write(open_file_t *file, const void *buffer, uint64_t count)  { return unix_send(file, buffer, count, 0); }
+/* The caller as SO_PEERCRED (effective IDs) or as the default SCM_CREDENTIALS (real IDs) report it. */
+static struct ucred current_ucred(int effective) {
+    const credentials_t *credentials = current_credentials();
+    return (struct ucred){ .pid = linux_pid(linux_current_process()),
+                           .uid = effective ? credentials->euid : credentials->uid,
+                           .gid = effective ? credentials->egid : credentials->gid };
+}
+
+static int64_t unix_write(open_file_t *file, const void *buffer, uint64_t count) {
+    unix_sock_t *peer = ((unix_sock_t *)file->private_data)->peer;
+    if (peer) peer->sender_credentials = current_ucred(0);
+    return unix_send(file, buffer, count, 0);
+}
 
 static int64_t unix_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
     if (request != FIONREAD) return -ENOTTY;
@@ -277,6 +290,11 @@ static int install_socket(open_file_t *file, uint64_t type) {
     return fd_install(linux_current_process()->files, file, 0, (type & SOCK_CLOEXEC) != 0);
 }
 
+static void peer_credentials_set(unix_sock_t *socket, struct ucred credentials) {
+    socket->peer_credentials = credentials;
+    socket->has_peer_credentials = 1;
+}
+
 static int unix_socket_create(int type, uint32_t status_flags, open_file_t **file) {
     if (type != SOCK_STREAM) return -EPROTONOSUPPORT;
     unix_sock_t *socket = unix_sock_alloc();
@@ -320,6 +338,8 @@ static int64_t sys_socketpair(uint64_t domain, uint64_t type, uint64_t protocol,
     first->state = second->state = SOCK_ST_CONNECTED;
     first->peer = second;
     second->peer = first;
+    peer_credentials_set(first, current_ucred(1));
+    peer_credentials_set(second, current_ucred(1));
     fd_table_t *files = linux_current_process()->files;
     int first_fd = install_socket(first_file, type);
     if (first_fd < 0) { open_file_release(second_file); return first_fd; }
@@ -414,6 +434,7 @@ static int64_t sys_listen(int64_t fd, int64_t backlog) {
     unix_sock_t *socket = file->private_data;
     if (!socket->path[0] || (socket->state != SOCK_ST_UNBOUND && socket->state != SOCK_ST_LISTENING)) return -EINVAL;
     socket->state = SOCK_ST_LISTENING;
+    peer_credentials_set(socket, current_ucred(1));
     return 0;
 }
 
@@ -433,6 +454,8 @@ static int64_t unix_connect(open_file_t *file, const socket_address_t *address) 
     server->state = client->state = SOCK_ST_CONNECTED;
     server->peer  = client;
     client->peer  = server;
+    peer_credentials_set(server, current_ucred(1));
+    peer_credentials_set(client, listener->peer_credentials);
     string_copy(server->path, path, UNIX_PATH_MAX);
     listener->accept_q[listener->aq_tail] = server;
     listener->aq_tail = next;
@@ -556,14 +579,32 @@ static int64_t unix_receive_chunk(open_file_t *file, void *buffer, uint64_t leng
     return result;
 }
 
-/* SCM_RIGHTS files collected from one message; each holds a reference until it is queued or dropped. */
+/* SCM_RIGHTS files collected from one message (each holds a reference until it is queued or dropped) and SCM_CREDENTIALS. */
 typedef struct {
     open_file_t *files[UNIX_PASSED_FILES_MAX];
     uint64_t     count;
+    struct ucred credentials;
+    int          has_credentials;
 } socket_rights_t;
 
 static void rights_release(socket_rights_t *rights) {
     while (rights->count) open_file_release(rights->files[--rights->count]);
+}
+
+/* Linux scm_check_creds: only your own process, and IDs you could switch to, unless capable. */
+static int credentials_claim_permitted(const struct ucred *claim) {
+    const credentials_t *own = current_credentials();
+    if (claim->pid != linux_pid(linux_current_process()) && !capable(CAP_SYS_ADMIN)) return -EPERM;
+    if (claim->uid != own->uid && claim->uid != own->euid && claim->uid != own->suid && !capable(CAP_SETUID)) return -EPERM;
+    if (claim->gid != own->gid && claim->gid != own->egid && claim->gid != own->sgid && !capable(CAP_SETGID)) return -EPERM;
+    return 0;
+}
+
+static int credentials_collect(const uint8_t *message, const struct cmsghdr *header, socket_rights_t *rights) {
+    if (header->cmsg_len != CMSG_LEN(sizeof(struct ucred))) return -EINVAL;
+    memory_copy(&rights->credentials, message + sizeof(struct cmsghdr), sizeof(struct ucred));
+    rights->has_credentials = 1;
+    return credentials_claim_permitted(&rights->credentials);
 }
 
 /* Parses the kernel copy of the control data (Linux __scm_send): -EINVAL for a bad header, -EBADF for a bad fd. */
@@ -573,6 +614,10 @@ static int rights_collect(const uint8_t *control, uint64_t length, socket_rights
         struct cmsghdr header;
         memory_copy(&header, control + offset, sizeof(header));
         if (header.cmsg_len < sizeof(struct cmsghdr) || header.cmsg_len > length - offset) return -EINVAL;
+        if (header.cmsg_level == SOL_SOCKET && header.cmsg_type == SCM_CREDENTIALS) {
+            int result = credentials_collect(control + offset, &header, rights);
+            if (result < 0) return result;
+        }
         if (header.cmsg_level == SOL_SOCKET && header.cmsg_type == SCM_RIGHTS) {
             uint64_t count = (header.cmsg_len - sizeof(struct cmsghdr)) / sizeof(int32_t);
             if (count > SCM_MAX_FD) return -EINVAL;
@@ -593,8 +638,9 @@ static int rights_collect(const uint8_t *control, uint64_t length, socket_rights
 
 /* Queues the files on the peer; mappable ones also go to the in-kernel Wayland server queue. */
 static int rights_commit(unix_sock_t *socket, socket_rights_t *rights) {
-    if (!rights->count) return 0;
     unix_sock_t *peer = socket->peer;
+    if (peer) peer->sender_credentials = rights->has_credentials ? rights->credentials : current_ucred(0);
+    if (!rights->count) return 0;
     if (!peer) return -ENOTCONN;
     if (peer->passed_count + rights->count > UNIX_PASSED_FILES_MAX) return -ETOOMANYREFS;
     for (uint64_t index = 0; index < rights->count; index++) {
@@ -757,6 +803,29 @@ static void receive_rights(unix_sock_t *socket, struct msghdr *message, uint64_t
     message->msg_controllen = used < capacity ? used : capacity;
 }
 
+/* SO_PASSCRED: SCM_CREDENTIALS of the sender comes first, as Linux scm_recv puts it; returns the control bytes used. */
+static uint64_t receive_credentials(const unix_sock_t *socket, struct msghdr *message) {
+    uint64_t capacity = message->msg_control ? message->msg_controllen : 0;
+    if (capacity < CMSG_LEN(sizeof(struct ucred))) { message->msg_flags |= MSG_CTRUNC; return 0; }
+    struct {
+        struct cmsghdr header;
+        struct ucred   credentials;
+    } control = { { CMSG_LEN(sizeof(struct ucred)), SOL_SOCKET, SCM_CREDENTIALS }, socket->sender_credentials };
+    if (copy_to_user(message->msg_control, &control, sizeof(control)) < 0) { message->msg_flags |= MSG_CTRUNC; return 0; }
+    uint64_t used = CMSG_SPACE(sizeof(struct ucred));
+    return used < capacity ? used : capacity;
+}
+
+static void receive_control(unix_sock_t *socket, struct msghdr *header, uint64_t flags) {
+    header->msg_flags = 0;
+    uint64_t used = socket->pass_credentials ? receive_credentials(socket, header) : 0;
+    struct msghdr rest = *header;
+    if (used) { rest.msg_control += used; rest.msg_controllen -= used; }
+    receive_rights(socket, &rest, flags);
+    header->msg_flags |= rest.msg_flags;
+    header->msg_controllen = used + rest.msg_controllen;
+}
+
 static int64_t receive_message(message_call_t *call) {
     socket_message_t message;
     int64_t received = receive_payload(call, &message);
@@ -766,8 +835,7 @@ static int64_t receive_message(message_call_t *call) {
         header->msg_flags = message.flags;
         header->msg_controllen = message.control_length;
     } else {
-        header->msg_flags = 0;
-        receive_rights(call->file->private_data, header, call->flags);
+        receive_control(call->file->private_data, header, call->flags);
     }
     if (header->msg_name &&
         socket_address_to_user(&message.address, header->msg_name, call->user_header + offsetof(struct msghdr, msg_namelen)) < 0)
@@ -942,21 +1010,37 @@ static int64_t family_set_option(open_file_t *file, const socket_option_t *optio
     return socket->family->set_option ? socket->family->set_option(file, option) : -ENOPROTOOPT;
 }
 
+/* SO_PASSCRED takes effect; other AF_UNIX options are accepted and have no effect yet. */
+static int64_t unix_set_option(unix_sock_t *socket, const socket_option_t *option) {
+    if (option->level != SOL_SOCKET || option->name != SO_PASSCRED) return 0;
+    int enabled = 0;
+    int64_t result = socket_option_integer(option, &enabled);
+    if (result == 0) socket->pass_credentials = enabled != 0;
+    return result;
+}
+
 static int64_t sys_setsockopt(int64_t fd, uint64_t level, uint64_t name, uint64_t value_address, uint64_t length) {
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
     if ((int32_t)length < 0) return -EINVAL;
-    if (!is_family_socket(file)) return 0;   // AF_UNIX options are accepted and have no effect yet
     socket_option_t option = { .level = (int)level, .name = (int)name };
     option.length = (uint32_t)length < sizeof(option.value) ? (uint32_t)length : sizeof(option.value);
     if (copy_from_user(option.value, value_address, option.length) < 0) return -EFAULT;
-    return family_set_option(file, &option);
+    return is_family_socket(file) ? family_set_option(file, &option) : unix_set_option(file->private_data, &option);
 }
 
-/* AF_UNIX reports its type and domain, other options read as 0; a short buffer gets a truncated value, as on Linux. */
-static int64_t unix_get_option(socket_option_t *option) {
+/* AF_UNIX reports its type, domain and credentials, other options read as 0; a short buffer gets a truncated value. */
+static int64_t unix_get_option(const unix_sock_t *socket, socket_option_t *option) {
     int32_t value = 0;
+    if (option->level == SOL_SOCKET && option->name == SO_PEERCRED) {
+        struct ucred credentials = socket->has_peer_credentials ? socket->peer_credentials
+                                 : (struct ucred){ .pid = 0, .uid = OVERFLOW_ID, .gid = OVERFLOW_ID };
+        if (option->length > sizeof(credentials)) option->length = sizeof(credentials);
+        memory_copy(option->value, &credentials, option->length);
+        return 0;
+    }
+    if (option->level == SOL_SOCKET && option->name == SO_PASSCRED) value = socket->pass_credentials;
     if (option->level == SOL_SOCKET && option->name == SO_TYPE) value = SOCK_STREAM;
     if (option->level == SOL_SOCKET && option->name == SO_DOMAIN) value = AF_UNIX;
     if (option->length > sizeof(value)) option->length = sizeof(value);
@@ -990,7 +1074,7 @@ static int64_t sys_getsockopt(int64_t fd, uint64_t level, uint64_t name, uint64_
     if (capacity < 0) return -EINVAL;
     socket_option_t option = { .level = (int)level, .name = (int)name };
     option.length = (uint32_t)capacity < sizeof(option.value) ? (uint32_t)capacity : sizeof(option.value);
-    int64_t result = is_family_socket(file) ? family_get_option(file, &option) : unix_get_option(&option);
+    int64_t result = is_family_socket(file) ? family_get_option(file, &option) : unix_get_option(file->private_data, &option);
     if (result < 0) return result;
     if (copy_to_user(value_address, option.value, option.length) < 0) return -EFAULT;
     return put_user((int32_t)option.length, length_address);

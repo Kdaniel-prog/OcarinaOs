@@ -1,7 +1,11 @@
 #include "task.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/vfs/devfs.h"
+#include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/lib/random.h"
+#include "platform/firmware.h"
+#include "platform/acpi.h"
+#include "platform/serial.h"
 #include <stddef.h>
 
 extern volatile uint64_t tick_count;
@@ -81,21 +85,30 @@ void linux_resource_limits_default(struct rlimit *limits) {
     limits[RLIMIT_MEMLOCK] = (struct rlimit){ DEFAULT_LOCKED_MEMORY_LIMIT, DEFAULT_LOCKED_MEMORY_LIMIT };
 }
 
-/* Linux do_prlimit checks: soft <= hard, NOFILE hard <= nr_open, a higher hard limit needs CAP_SYS_RESOURCE (uid 0 here). */
+/* Linux do_prlimit checks: soft <= hard, NOFILE hard <= nr_open, a higher hard limit needs CAP_SYS_RESOURCE. */
 static int64_t resource_limit_check(const linux_process_t *process, uint64_t resource, const struct rlimit *requested) {
     if (requested->rlim_cur > requested->rlim_max) return -EINVAL;
     if (resource == RLIMIT_NOFILE && requested->rlim_max > FD_TABLE_OPEN_MAXIMUM) return -EPERM;
-    if (requested->rlim_max > process->resource_limits[resource].rlim_max && linux_current_process()->uid != 0) return -EPERM;
+    if (requested->rlim_max > process->resource_limits[resource].rlim_max && !credentials_capable(current_credentials(), CAP_SYS_RESOURCE)) return -EPERM;
     return 0;
 }
 
-/* Linux order: copy the new limit (EFAULT), find the process (ESRCH), check it (EINVAL, EPERM), store the old one. */
+/* Linux check_prlimit_permission: all six real, effective and saved IDs match the caller's real ones, or CAP_SYS_RESOURCE. */
+static int prlimit_permitted(linux_process_t *target) {
+    const credentials_t *caller = current_credentials(), *owner = linux_process_credentials(target);
+    if (target == linux_current_process() || !owner) return 1;
+    int same_ids = caller->uid == owner->uid && caller->uid == owner->euid && caller->uid == owner->suid &&
+                   caller->gid == owner->gid && caller->gid == owner->egid && caller->gid == owner->sgid;
+    return same_ids || credentials_capable(caller, CAP_SYS_RESOURCE);
+}
+
+/* Linux order: copy the new limit (EFAULT), find the process (ESRCH), permission (EPERM), check it (EINVAL), store the old one. */
 static int64_t sys_prlimit64(int64_t pid, uint64_t resource, uint64_t new_limit, uint64_t old_limit) {
     struct rlimit requested;
     if (new_limit && copy_from_user(&requested, new_limit, sizeof(requested)) < 0) return -EFAULT;
     linux_process_t *process = pid ? linux_process_find((int32_t)pid) : linux_current_process();
     if (!process) return -ESRCH;
-    if (process->uid != linux_current_process()->uid && linux_current_process()->uid != 0) return -EPERM;
+    if (!prlimit_permitted(process)) return -EPERM;
     if (resource >= RLIM_NLIMITS) return -EINVAL;
     struct rlimit previous = process->resource_limits[resource];
     if (new_limit) {
@@ -110,6 +123,8 @@ static int64_t sys_prlimit64(int64_t pid, uint64_t resource, uint64_t new_limit,
 static int64_t sys_getrlimit(uint64_t resource, uint64_t limit) { return sys_prlimit64(0, resource, 0, limit); }
 static int64_t sys_setrlimit(uint64_t resource, uint64_t limit) { return sys_prlimit64(0, resource, limit, 0); }
 
+#define SHM_OBJECT_MODE 0600   /* like a memfd: other users get the buffer only by descriptor passing */
+
 /* OcarinaOs extension 400: shm_create(name, size) creates /dev/shm/<name> and returns an open descriptor. */
 static int64_t sys_shm_create(uint64_t name_address, uint64_t size) {
     if (!size) return -EINVAL;
@@ -119,6 +134,8 @@ static int64_t sys_shm_create(uint64_t name_address, uint64_t size) {
     if (copied < 0) return copied;
     vnode_t *vn = devfs_shm_create(name, size);
     if (!vn) return -ENOMEM;
+    vn->uid = current_credentials()->fsuid;
+    ramfs_set_access(vn, SHM_OBJECT_MODE, current_credentials()->fsgid);
     char path[sizeof("/dev/shm/") + SHM_NAME_MAX];
     string_copy(path, "/dev/shm/", sizeof(path));
     string_copy(path + sizeof("/dev/shm/") - 1, name, SHM_NAME_MAX);

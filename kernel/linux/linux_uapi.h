@@ -117,6 +117,7 @@
 struct flock { int16_t l_type; int16_t l_whence; int64_t l_start; int64_t l_len; int32_t l_pid; };
 #define FD_CLOEXEC     1
 #define AT_FDCWD            (-100)
+#define AT_EACCESS          0x200
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR        0x200
 #define AT_EMPTY_PATH       0x1000
@@ -455,6 +456,7 @@ struct termios { uint32_t c_iflag, c_oflag, c_cflag, c_lflag; uint8_t c_line; ui
 #define SOCK_CLOEXEC   O_CLOEXEC
 #define SOL_SOCKET 1
 #define SCM_RIGHTS 1
+#define SCM_CREDENTIALS 2
 #define SO_DEBUG       1
 #define SO_REUSEADDR   2
 #define SO_TYPE        3
@@ -510,6 +512,14 @@ struct msghdr {
 struct mmsghdr { struct msghdr msg_hdr; uint32_t msg_len; uint32_t __pad; };
 struct cmsghdr { uint64_t cmsg_len; int32_t cmsg_level; int32_t cmsg_type; };
 #define CMSG_ALIGN(length) (((length) + 7) & ~7ULL)
+#define CMSG_LEN(length)   (sizeof(struct cmsghdr) + (length))
+#define CMSG_SPACE(length) (sizeof(struct cmsghdr) + CMSG_ALIGN(length))
+
+struct ucred {
+    int32_t  pid;
+    uint32_t uid;
+    uint32_t gid;
+};
 struct sockaddr_un { uint16_t sun_family; char sun_path[108]; };
 struct sockaddr_in { uint16_t sin_family; uint16_t sin_port; uint32_t sin_addr; uint8_t sin_zero[8]; };
 struct sockaddr_in6 { uint16_t sin6_family; uint16_t sin6_port; uint32_t sin6_flowinfo; uint8_t sin6_addr[16]; uint32_t sin6_scope_id; };

@@ -69,7 +69,7 @@ static int64_t interface_configuration(uint64_t argument) {
 
 /* SIOCSIF*: root only, as Linux requires CAP_NET_ADMIN. */
 static int64_t interface_request_set(network_interface_t *interface, uint64_t request_number, const struct interface_request *request) {
-    if (linux_current_process()->uid != 0) return -EPERM;
+    if (!capable(CAP_NET_ADMIN)) return -EPERM;
     switch (request_number) {
     case SIOCSIFFLAGS:
         return network_interface_set_up(interface, (request->flags & IFF_UP) != 0);

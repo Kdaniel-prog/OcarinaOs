@@ -138,7 +138,7 @@
 
 #define UPCASE_ENTRIES                 65536
 #define DIRECTORY_PERMISSIONS          0555
-#define FILE_PERMISSIONS               0444
+#define FILE_PERMISSIONS               0555
 
 typedef struct ntfs_run {
     uint64_t vcn;

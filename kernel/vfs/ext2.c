@@ -872,6 +872,7 @@ static void node_load_inode(ext2_node_t *node, const uint8_t *inode) {
     uint16_t mode = little_endian_read16(inode, INODE_MODE);
     vnode->type              = mode & VFS_TYPE_MASK;
     vnode->permissions       = mode & 07777;
+    vnode->flags |= VNODE_FLAG_MODE_SET;
     vnode->link_count        = little_endian_read16(inode, INODE_LINKS);
     vnode->size              = little_endian_read32(inode, INODE_SIZE_LOW) | (uint64_t)little_endian_read32(inode, INODE_SIZE_HIGH) << 32;
     vnode->uid               = little_endian_read16(inode, INODE_UID) | (uint32_t)little_endian_read16(inode, INODE_UID_HIGH) << 16;
@@ -3706,6 +3707,18 @@ static int64_t ext2_readlink(vnode_t *vnode, char *buffer, uint64_t size) {
     return result;
 }
 
+static int ext2_set_attributes(vnode_t *vnode, const vfs_attributes_t *attributes) {
+    ext2_filesystem_t *filesystem = operation_begin(vnode);
+    int result = VFS_ERROR_READ_ONLY;
+    if (!filesystem->read_only) {
+        vnode->permissions = (uint16_t)(attributes->permissions & VFS_PERMISSION_BITS);
+        vnode->uid = attributes->uid;
+        vnode->gid = attributes->gid;
+        result = inode_store(node_of(vnode));
+    }
+    return (int)operation_end(filesystem, result);
+}
+
 /* Commits the running transaction now, marks the journal clean and drains the device cache. */
 static int ext2_sync(vnode_t *vnode) {
     ext2_filesystem_t *filesystem = operation_begin(vnode);
@@ -3721,6 +3734,7 @@ static vnode_ops_t ext2_ops = {
     .release = ext2_release, .read = ext2_read, .write = ext2_write, .lookup = ext2_lookup,
     .readdir = ext2_readdir, .create = ext2_create, .unlink = ext2_unlink, .rename = ext2_rename,
     .symlink = ext2_symlink, .readlink = ext2_readlink, .truncate = ext2_truncate, .sync = ext2_sync,
+    .set_attributes = ext2_set_attributes,
     .page = page_cache_shared_page, .read_page = page_cache_read_page,
 };
 

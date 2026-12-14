@@ -38,6 +38,7 @@ bios_checks=(
     "[DHCP] eth0 (e1000): IP=10.0.2.15/24 gateway 10.0.2.2|e1000: DHCP lease"
     "[DHCP] eth0 (e1000): INIT-REBOOT, requesting 10.0.2.15|DHCP: link bounce (QMP set_link) re-requests the lease"
     "[DHCP] eth0 (e1000): confirmed, IP=10.0.2.15/24|DHCP: lease confirmed after INIT-REBOOT"
+    "[init] started compositor|init (PID 1) starts the compositor service"
     "[comp] listening on|compositor started"
     "[setup] framebuffer mapped|setup wizard rendering"
 )
@@ -165,6 +166,11 @@ abi_checks=(
     "OCARINA-FAT32-READ-OK|FAT32: read a long-name file"
     "OCARINA-FAT-WRITE-OK|FAT32: write and read back"
     "OCARINA-BUSYBOX-OK|busybox sh runs"
+    "OCARINA-ABI-INIT-OK|init: orphans reparented to PID 1 and to a subreaper, PID 1 survives SIGKILL, /tmp 1777, reboot magic"
+    "[init] restarted compositor|init restarts a killed compositor within 2 s"
+    "OCARINA-ABI-CREDENTIALS-OK|credentials: setuid(1000) cannot regain root or signal root, saved IDs, KEEPCAPS, capget/capset, no_new_privs, bounding set, set-user-ID exec and AT_SECURE"
+    "OCARINA-ABI-PERMISSIONS-OK|permissions: file modes on ramfs and ext4, sticky /tmp, chmod/chown rules, access with real IDs, device node groups, read-only mappings, SO_PEERCRED and SCM_CREDENTIALS"
+    "reboot: Power down|init: SIGTERM stops every process, syncs and powers off"
 )
 pressure_checks=(
     "OCARINA-RECLAIM-RESIDENT-OK|reclaim: reading a file twice the RAM through mmap keeps a program's 32 MiB resident (256 MiB guest)"
@@ -416,7 +422,8 @@ venus_probe_process=$!
 
 echo "== 1. Build"
 make clean >/dev/null 2>&1
-if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_directory/build.log" 2>&1; then
+if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_directory/build.log" 2>&1 &&
+   make iso-test >>"$work_directory/build.log" 2>&1; then
     report PASS "kernel + userspace + ISO build"
 else
     report FAIL "kernel + userspace + ISO build"
@@ -477,24 +484,24 @@ if wait "$memory_disk_process"; then memory_disk_ready=1; fi
 echo "OCARINA-LEAK-TEST-" >"$work_directory/leak.expected"   # stops on OK or FAIL
 if [ "$memory_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/leak.log" "$LEAK_TIMEOUT_SECONDS" "$work_directory/leak.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M -nic none -vga virtio \
+        -machine pc -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 512M -nic none -vga virtio \
         -drive file="$work_directory/memory.img",if=ide,index=0,format=raw &
     echo "OCARINA-PRESSURE-TEST-DONE" >"$work_directory/pressure.expected"
     boot_until "$work_directory/pressure.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/pressure.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 256M -nic none \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina-test.iso -m 256M -nic none \
         -drive file="$work_directory/pressure.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/swap.img",if=ide,index=1,format=raw &
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
 if [ "$disks_ready" -eq 1 ]; then
     boot_until_panic_screen "$work_directory/panic.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/panic.ppm" -- \
-        -machine pc -smp 2 -cdrom ocarina.iso -m 512M -nic none \
+        -machine pc -smp 2 -cdrom ocarina-test.iso -m 512M -nic none \
         -drive file="$work_directory/panic.img",if=ide,index=0,format=raw &
     for image in ext4 fat32; do cp --sparse=always "$work_directory/$image.img" "$work_directory/ubsan-$image.img"; done
 fi
 if [ "$disks_ready" -eq 1 ]; then
     boot_until "$work_directory/abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina-test.iso -m 512M \
         -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
@@ -504,11 +511,11 @@ if wait "$scheduler_disk_process"; then scheduler_disk_ready=1; fi
 write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]}"
 if [ "$scheduler_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
-        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 512M \
         -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
     write_expected_lines "$work_directory/drm_stress.expected" "${drm_stress_checks[@]}"
     boot_until "$work_directory/drm_stress.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/drm_stress.expected" -- \
-        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 2G -vga none -device virtio-vga,max_hostmem=4G \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 2G -vga none -device virtio-vga,max_hostmem=4G \
         -drive file="$work_directory/drm_stress.img",if=none,id=drm_stress0,format=raw -device ide-hd,drive=drm_stress0,bus=ide.0 &
 fi
 filesystem_disks_ready=0
@@ -519,7 +526,7 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
 fi
 if [ "$filesystem_disks_ready" -eq 1 ]; then
     boot_until "$work_directory/filesystem.log" "$FILESYSTEM_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
-        -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina.iso -m 512M -nic none \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina-test.iso -m 512M -nic none \
         -drive file="$work_directory/filesystem-sda.img",if=none,id=filesystem0,format=raw -device ide-hd,drive=filesystem0,bus=ide.0 \
         -drive file="$work_directory/filesystem-sdb.img",if=none,id=filesystem4,format=raw -device ide-hd,drive=filesystem4,bus=ide.1 \
         -drive file="$work_directory/filesystem-nvme.img",if=none,id=filesystem1,format=raw -device nvme,serial=ocarinafs,drive=filesystem1 \
@@ -630,7 +637,7 @@ else
 fi
 if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 SDL_VIDEODRIVER=offscreen boot_until "$work_directory/mesa.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/mesa.expected" -- \
-        -machine q35 -bios "$FIRMWARE" -cdrom ocarina.iso -m 2G -vga none -device "$mesa_gpu_device" -display sdl,gl=on \
+        -machine q35 -bios "$FIRMWARE" -cdrom ocarina-test.iso -m 2G -vga none -device "$mesa_gpu_device" -display sdl,gl=on \
         -drive file="$work_directory/mesa.img",if=none,id=mesa0,format=raw -device ide-hd,drive=mesa0,bus=ide.0 &
 fi
 ubsan_boots_started=0

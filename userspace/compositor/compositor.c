@@ -182,7 +182,9 @@ static void handle_create_window(int client_fd, msg_create_window_t *msg) {
 
     uint32_t shm_size = (uint32_t)(w * h * 4);
 
-    /* Create the SHM object */
+    char shm_path[sizeof("/dev/shm/") + sizeof(shm_name)] = "/dev/shm/";
+    str_copy(shm_path + sizeof("/dev/shm/") - 1, shm_name);
+    sys_unlink(shm_path);   /* an object left by a previous instance that init restarted */
     int64_t shm_fd = sys_shm_create(shm_name, shm_size);
     if (shm_fd < 0) {
         serial_log("[comp] sys_shm_create failed\n");
@@ -351,6 +353,7 @@ void compositor_main(void) {
     addr.sun_family = AF_UNIX;
     str_copy(addr.sun_path, SOCK_PATH);
 
+    sys_unlink(SOCK_PATH);   /* a socket left by a previous instance that init restarted */
     if (sys_bind(g_server_fd, &addr, sizeof(addr)) < 0) {
         serial_log("[comp] bind() failed\n"); sys_exit(1);
     }

@@ -305,6 +305,8 @@ static vnode_ops_t event1_ops = { .read = event1_read, .write = null_write, .pol
 
 #define SHM_NAME_MAX  64
 #define SHM_PAGE_SIZE 4096
+#define SHM_DIRECTORY_MODE 01777
+#define SHM_MEMORY_SHARE   2   /* at most 1/2 of RAM in all objects together, the tmpfs default */
 
 typedef struct {
     char     name[SHM_NAME_MAX];
@@ -313,6 +315,7 @@ typedef struct {
 } shm_obj_t;
 
 static vnode_t   *g_shm_dir = (void*)0;
+static uint64_t   shm_pages_in_use;
 
 static uint64_t shm_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) {
     shm_obj_t *obj = (shm_obj_t *)vn->private;
@@ -326,6 +329,7 @@ static void shm_release(vnode_t *vn) {
     if (!vnode_release_finish(vn) || vn->link_count) return;
     shm_obj_t *object = vn->private;
     pmm_free_contiguous((void *)object->phys_base, object->size / SHM_PAGE_SIZE);
+    shm_pages_in_use -= object->size / SHM_PAGE_SIZE;
     kfree(object);
     kfree(vn);
 }
@@ -340,8 +344,9 @@ static vnode_ops_t shm_ops = {
 vnode_t *devfs_shm_create(const char *name, uint64_t size) {
     if (!name || !size || !g_shm_dir) return (void*)0;
 
-    shm_obj_t *object = kmalloc(sizeof(shm_obj_t));
     uint64_t page_count = (size + SHM_PAGE_SIZE - 1) / SHM_PAGE_SIZE;
+    if (page_count > pmm_total_pages() / SHM_MEMORY_SHARE - shm_pages_in_use) return (void*)0;
+    shm_obj_t *object = kmalloc(sizeof(shm_obj_t));
     void *physical = object ? pmm_alloc_contiguous(page_count) : (void*)0;
     if (!physical) { kfree(object); serial_puts("[SHM] out of memory\n"); return (void*)0; }
 
@@ -356,6 +361,7 @@ vnode_t *devfs_shm_create(const char *name, uint64_t size) {
 
     vnode_t *vnode = ramfs_create_node(g_shm_dir, object->name, VFS_TYPE_CHR, &shm_ops, object);
     if (!vnode) { pmm_free_contiguous(physical, page_count); kfree(object); return (void*)0; }
+    shm_pages_in_use += page_count;
     return vnode;
 }
 
@@ -369,19 +375,21 @@ void devfs_init(vnode_t *dev_dir) {
     random_device_create(dev_dir, "urandom", &urandom_operations, URANDOM_DEVICE_MINOR);
     ramfs_create_node(dev_dir, "serial",    VFS_TYPE_CHR, &serial_ops,    NULL);
     ramfs_create_node(dev_dir, "clipboard", VFS_TYPE_CHR, &clipboard_ops, NULL);
-    ramfs_create_node(dev_dir, "fb0",       VFS_TYPE_CHR, &fb0_ops,       NULL);
+    ramfs_set_access(ramfs_create_node(dev_dir, "fb0", VFS_TYPE_CHR, &fb0_ops, NULL), DEVICE_GROUP_MODE, DEVICE_GROUP_VIDEO);
 
     /* /dev/input/event0 (keyboard) and event1 (mouse) */
     vnode_t *input_dir = ramfs_mkdir(dev_dir, "input");
     if (input_dir) {
-        ramfs_create_node(input_dir, "event0", VFS_TYPE_CHR, &event0_ops, NULL);
-        ramfs_create_node(input_dir, "event1", VFS_TYPE_CHR, &event1_ops, NULL);
+        ramfs_set_access(ramfs_create_node(input_dir, "event0", VFS_TYPE_CHR, &event0_ops, NULL), DEVICE_GROUP_MODE,
+                         DEVICE_GROUP_INPUT);
+        ramfs_set_access(ramfs_create_node(input_dir, "event1", VFS_TYPE_CHR, &event1_ops, NULL), DEVICE_GROUP_MODE,
+                         DEVICE_GROUP_INPUT);
     }
 
     ntsync_create_device_node(dev_dir);
 
     /* /dev/shm — shared memory objects (Phase M3) */
-    g_shm_dir = ramfs_mkdir(dev_dir, "shm");
+    g_shm_dir = ramfs_set_access(ramfs_mkdir(dev_dir, "shm"), SHM_DIRECTORY_MODE, 0);
 
     /* /dev/dri/card0 + renderD128 — DRM/KMS (see docs/drivers/graphics.md) */
     drm_create_device_nodes(dev_dir);

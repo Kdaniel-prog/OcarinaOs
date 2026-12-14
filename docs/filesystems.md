@@ -131,8 +131,9 @@ The block nodes support `read`, `write` and the Linux ioctls `BLKGETSIZE64`, `BL
 `BLKFLSBUF` (flushes the device cache) and `BLKRRPART` (rescan; `EBUSY` while a partition of the disk is mounted).
 These are what `sgdisk`, `sfdisk`, `mkfs.*` and the installer (INST-1) need.
 
-If `/mnt/sda/ocarina-autostart` exists, `kmain` starts it as a Linux program after the built-in demos. It can be an
-ELF file or a `#!` script. `make test` steps 6, 9, 10 and 12 use this to run their test programs (see [testing.md](testing.md)).
+The test-only ISO (`make iso-test`) gives init an `autostart` service that runs `/mnt/sda/ocarina-autostart`, an ELF file
+or a `#!` script. `make test` steps 6, 9, 10, 12 and 13 use it to run their test programs (see [init.md](init.md) and
+[testing.md](testing.md)); the release ISO runs nothing from a disk.
 
 ## Durability and corrupt disks
 - **Flush:** every disk driver implements `block_device_t.flush` (ATA `FLUSH CACHE`, AHCI `FLUSH CACHE EXT`, NVMe
@@ -219,7 +220,7 @@ Layouts follow the kernel's "ext4 Data Structures and Algorithms" documentation 
   the flag is cleared and both bitmap checksums are written. A fresh volume fills to the last block and inode.
 - Full blocks are written straight from the caller's buffer, a whole mapped run per request; a partial block in a run
   allocated by the same write is zero-filled, never read. Writes go in 128 KiB pieces, one operation each.
-- New files get uid and gid 0 and `chmod`/`chown` reach the disk only with the next inode write (FS-2 adds `setattr`).
+- New nodes get the creator's fsuid and fsgid (or a set-group-ID parent's group) and `chmod`/`chown` write the inode at once through `set_attributes`; FAT, exFAT and NTFS files are root's with mode `0755` (`0555` read-only). See [security.md](security.md#file-permissions-sec-9).
 
 ## FAT16, FAT32 (read and write)
 Layouts follow Microsoft's FAT specification (fatgen103). The FAT type comes from the cluster count, as the spec

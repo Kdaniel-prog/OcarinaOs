@@ -9,6 +9,7 @@
 #define DEFAULT_UMASK 022
 
 static linux_process_t *process_table;   /* doubly linked: O(1) unlink when a process is reaped */
+static linux_process_t *init_process;
 
 /* ── Small helpers shared by the Linux personality ───────────────────── */
 
@@ -41,6 +42,34 @@ trap_frame_t *linux_current_frame(void) {
 int32_t linux_pid(const linux_process_t *process) { return (int32_t)process->process->pid; }
 
 linux_process_t *linux_process_table(void) { return process_table; }
+
+linux_process_t *linux_init_process(void) { return init_process; }
+
+const credentials_t *linux_process_credentials(linux_process_t *process) {
+    const credentials_t *any = NULL;
+    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
+        if (thread->state == THREAD_DEAD) continue;
+        if (thread->tid == process->process->pid) return thread->linux_thread->credentials;
+        if (!any) any = thread->linux_thread->credentials;
+    }
+    return any;
+}
+
+int linux_may_signal(linux_process_t *target) {
+    const credentials_t *sender = current_credentials();
+    const credentials_t *receiver = linux_process_credentials(target);
+    if (!receiver) return 1;
+    return sender->euid == receiver->suid || sender->euid == receiver->uid ||
+           sender->uid == receiver->suid || sender->uid == receiver->uid || credentials_capable(sender, CAP_KILL);
+}
+
+void linux_credentials_commit(credentials_t *credentials) {
+    linux_thread_t *thread = linux_current_thread();
+    credentials_t *old = thread->credentials;
+    thread->credentials = credentials;
+    credentials_put(old);
+    linux_process_apply_memory_limits(thread->process);   /* root is not bound by RLIMIT_MEMLOCK */
+}
 
 linux_process_t *linux_process_find(int32_t pid) {
     process_t *process = pid > 0 ? process_find_by_id((uint64_t)pid) : NULL;
@@ -81,19 +110,25 @@ int linux_resolve_path(int dirfd, uint64_t user_path, char *out) {
 
 /* ── Creation ────────────────────────────────────────────────────────── */
 
+/* No credentials yet (the kernel-started init before its first thread) means root. */
+static int process_may_lock_memory(linux_process_t *process) {
+    const credentials_t *credentials = linux_process_credentials(process);
+    return !credentials || credentials_capable(credentials, CAP_IPC_LOCK);
+}
+
 void linux_process_apply_memory_limits(linux_process_t *process) {
     if (!process->address_space) return;
     address_space_limits_t limits = {
         .stack = process->resource_limits[RLIMIT_STACK].rlim_cur,
         .data = process->resource_limits[RLIMIT_DATA].rlim_cur,
         .total = process->resource_limits[RLIMIT_AS].rlim_cur,
-        .locked = process->uid == 0 ? RLIM_INFINITY : process->resource_limits[RLIMIT_MEMLOCK].rlim_cur,   /* CAP_IPC_LOCK */
+        .locked = process_may_lock_memory(process) ? RLIM_INFINITY : process->resource_limits[RLIMIT_MEMLOCK].rlim_cur,
     };
     process->address_space->limits = limits;
 }
 
 linux_process_t *linux_process_create(linux_process_t *parent) {
-    process_t *process = process_create(PERSONALITY_LINUX);
+    process_t *process = parent ? process_create(PERSONALITY_LINUX) : process_create_init(PERSONALITY_LINUX);
     if (!process) return NULL;
     linux_process_t *linux = kmalloc(sizeof(linux_process_t));
     if (!linux) { process_release(process); return NULL; }
@@ -110,8 +145,6 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         linux->umask          = parent->umask;
         linux->execution_domain = parent->execution_domain;
         linux->no_network     = parent->no_network;
-        linux->uid            = parent->uid;
-        linux->gid            = parent->gid;
         memory_copy(linux->resource_limits, parent->resource_limits, sizeof(linux->resource_limits));
         linux->oom_score_adjust = parent->oom_score_adjust;
         memory_copy(linux->command_name, parent->command_name, sizeof(linux->command_name));
@@ -138,7 +171,7 @@ static void linux_thread_start(void) {
     __builtin_unreachable();
 }
 
-linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t *frame) {
+linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t *frame, credentials_t *credentials) {
     linux_thread_t *linux = kmalloc(sizeof(linux_thread_t));
     if (!linux) return NULL;
     thread_t *thread = thread_create(process->process, linux_thread_start);
@@ -147,6 +180,7 @@ linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t
     linux->thread  = thread;
     linux->process = process;
     linux->alternate_stack.ss_flags = SS_DISABLE;
+    linux->credentials = credentials_get(credentials);
     thread->linux_thread = linux;
     cgroup_thread_attach(process, thread);
 
@@ -206,6 +240,7 @@ void linux_process_release(linux_process_t *process) {
 void linux_thread_release(thread_t *thread) {
     linux_process_t *process = thread->linux_thread->process;
     signal_pending_clear(&thread->linux_thread->pending, process);
+    credentials_put(thread->linux_thread->credentials);
     kfree(thread->linux_thread);
     thread_destroy(thread);
     if (!process->process->threads) release_address_space(process);
@@ -234,7 +269,7 @@ static void notify_parent(linux_process_t *process) {
         signal_information_t information = {
             .code       = (status & 0x7F) ? CLD_KILLED : CLD_EXITED,
             .sender_pid = linux_pid(process),
-            .sender_uid = process->uid,
+            .sender_uid = process->exit_uid,
             .status     = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF),
         };
         signal_send_process(parent, process->exit_signal, &information);
@@ -242,17 +277,41 @@ static void notify_parent(linux_process_t *process) {
     linux_wait_queue_wake_all(&parent->child_events);
 }
 
-/* The address space stays until the reaper frees the last thread: a CPU may still run on it until then. */
-static void process_finish(linux_process_t *process, int32_t wait_status) {
-    if (process->files) { fd_table_release(process->files); process->files = NULL; }
+/* Linux find_new_reaper: the closest living subreaper ancestor, else init. */
+static linux_process_t *new_reaper(linux_process_t *process) {
+    for (linux_process_t *ancestor = process->parent; ancestor; ancestor = ancestor->parent)
+        if (ancestor->child_subreaper && !ancestor->zombie && ancestor->live_threads > 0) return ancestor;
+    return init_process;
+}
+
+/* Linux reparent_leader: the new parent waits for the child, and an orphan that already exited is reported to it. */
+static void reparent_children(linux_process_t *process) {
+    linux_process_t *reaper = new_reaper(process);
     for (linux_process_t *child = process->first_child; child; ) {
         linux_process_t *following = child->next_sibling;
-        child->parent = NULL;
-        child->next_sibling = NULL;
-        if (child->zombie) linux_process_release(child);
+        child->parent       = reaper;
+        child->next_sibling = reaper->first_child;
+        reaper->first_child = child;
+        child->exit_signal  = SIGCHLD;
+        if (child->zombie) notify_parent(child);
         child = following;
     }
     process->first_child = NULL;
+}
+
+static void __attribute__((noreturn)) init_exited(int32_t wait_status) {
+    serial_puts("[init] PID 1 exited with status 0x");
+    serial_put_hex((uint32_t)wait_status, 8);
+    serial_puts(": kernel panic\n");
+    for (;;) __asm__ volatile ("cli; hlt");
+}
+
+/* The address space stays until the reaper frees the last thread: a CPU may still run on it until then. */
+static void process_finish(linux_process_t *process, int32_t wait_status) {
+    if (process == init_process) init_exited(wait_status);
+    process->exit_uid = current_credentials()->uid;
+    if (process->files) { fd_table_release(process->files); process->files = NULL; }
+    reparent_children(process);
     process->wait_status = wait_status;
     process->zombie      = 1;
     cgroup_process_exit(process);
@@ -300,7 +359,9 @@ void linux_group_exit(int32_t wait_status) {
     linux_thread_exit(process->group_exit_status);
 }
 
-int linux_spawn(const char *path, const char *const *argv, const char *const *envp) {
+int linux_start_init(const char *path) {
+    static const char *const environment[] = { "HOME=/", "TERM=linux", NULL };
+    const char *const arguments[] = { path, NULL };
     linux_process_t *process = linux_process_create(NULL);
     if (!process) return -ENOMEM;
     process->files           = fd_table_create();
@@ -314,19 +375,18 @@ int linux_spawn(const char *path, const char *const *argv, const char *const *en
     }
     trap_frame_t frame;
     memory_set(&frame, 0, sizeof(frame));
-    int64_t result = linux_exec(process, path, argv, envp, &frame);
-    if (result < 0) {
-        serial_puts("[EXEC] cannot start ");
-        serial_puts(path);
-        serial_puts(": error ");
-        serial_put_decimal((uint64_t)-result);
-        serial_puts("\n");
+    int64_t result = linux_exec(process, path, arguments, environment, &frame);
+    credentials_t *root = credentials_create_root();
+    if (result >= 0 && cgroup_task_charge(process) < 0) { credentials_put(root); linux_process_release(process); return -EAGAIN; }
+    linux_thread_t *thread = result < 0 || !root ? NULL : linux_thread_create(process, &frame, root);
+    credentials_put(root);
+    if (!thread) {
+        if (result >= 0) cgroup_task_uncharge(process);
         linux_process_release(process);
-        return (int)result;
+        return result < 0 ? (int)result : -ENOMEM;
     }
-    if (cgroup_task_charge(process) < 0) { linux_process_release(process); return -EAGAIN; }
-    linux_thread_t *thread = linux_thread_create(process, &frame);
-    if (!thread) { cgroup_task_uncharge(process); linux_process_release(process); return -ENOMEM; }
+    process->unkillable = 1;
+    init_process = process;
     sched_add_thread(thread->thread);
-    return linux_pid(process);
+    return 0;
 }

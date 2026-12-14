@@ -50,6 +50,7 @@ static inline int64_t syscall6(int64_t nr,
 #define SYS_recvfrom    45
 #define SYS_bind        49
 #define SYS_listen      50
+#define SYS_unlink      87
 #define SYS_sched_yield 24
 #define SYS_shm_create  400   /* OcarinaOs custom */
 
@@ -128,6 +129,9 @@ static inline int64_t sys_send(int fd, const void *buf, uint64_t len) {
 }
 static inline int64_t sys_recv(int fd, void *buf, uint64_t len) {
     return sc3(SYS_recvfrom, fd, buf, len);
+}
+static inline int64_t sys_unlink(const char *path) {
+    return sc1(SYS_unlink, path);
 }
 static inline int64_t sys_shm_create(const char *name, uint64_t size) {
     return sc2(SYS_shm_create, name, size);

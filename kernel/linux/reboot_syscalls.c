@@ -30,7 +30,7 @@
 #define KEXEC_ARCH_DEFAULT          (0u << 16)
 #define KEXEC_ARCH_X86_64           (62u << 16)
 
-static int caller_may_boot(void) { return linux_current_process()->uid == 0; }   /* CAP_SYS_BOOT */
+static int caller_may_boot(void) { return capable(CAP_SYS_BOOT); }
 
 static void __attribute__((noreturn)) machine_halt(void) {
     serial_puts("reboot: System halted\n");

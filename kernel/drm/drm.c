@@ -19,7 +19,8 @@
 #define DRM_IOCTL_BUFFER_SIZE   256
 #define DRM_CURSOR_SIZE         64
 #define NANOSECONDS_PER_MICROSECOND 1000
-#define ROOT_USER_ID            0
+#define DRM_IOCTL_RENDER_ALLOW  1      /* Linux DRM_RENDER_ALLOW */
+#define DRM_IOCTL_MASTER        2      /* Linux DRM_MASTER: only the current master may call it */
 
 drm_device_t drm_device = { .magic_map = ID_TABLE_INITIALIZER(1) };
 
@@ -164,10 +165,10 @@ static int64_t drm_set_client_cap(drm_file_t *file, void *data) {
     }
 }
 
-/* Like Linux drm_master_check_perm: root, or the opener of a file that was master before. */
+/* Like Linux drm_master_check_perm: CAP_SYS_ADMIN, or the opener of a file that was master before. */
 static int64_t master_permission_check(const drm_file_t *file) {
     linux_process_t *process = linux_current_process();
-    if (!process || process->uid == ROOT_USER_ID) return 0;
+    if (!process || capable(CAP_SYS_ADMIN)) return 0;
     return file->was_master && file->opener_process_id == linux_pid(process) ? 0 : -EACCES;
 }
 
@@ -338,6 +339,8 @@ static vnode_ops_t drm_node_operations = {
 
 static void device_node_create(vnode_t *dri_directory, const char *name, uintptr_t node_type, uint32_t minor) {
     vnode_t *node = ramfs_create_node(dri_directory, name, VFS_TYPE_CHR, &drm_node_operations, (void *)node_type);
+    if (node_type == DRM_NODE_RENDER) ramfs_set_access(node, DEVICE_WORLD_MODE, DEVICE_GROUP_RENDER);
+    else ramfs_set_access(node, DEVICE_GROUP_MODE, DEVICE_GROUP_VIDEO);
     if (node) node->represented_device = vfs_device_encode(DRM_MAJOR, minor);
 }
 

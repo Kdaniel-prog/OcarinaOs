@@ -140,6 +140,9 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/memory_syscalls.c \
             kernel/linux/poll_syscalls.c \
             kernel/linux/process_syscalls.c \
+            kernel/linux/credentials.c \
+            kernel/linux/credential_syscalls.c \
+            kernel/linux/file_permissions.c \
             kernel/linux/signal.c \
             kernel/linux/umip.c \
             kernel/linux/socket_syscalls.c \
@@ -176,8 +179,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/vfs/pstore_efi.c \
             kernel/vfs/pstore_ram.c \
             kernel/clipboard/clipboard.c \
-            kernel/security/caps.c \
-            kernel/security/perm.c \
             kernel/macos/macho_loader.c \
             kernel/macos/mach_syscall.c \
             kernel/mm/heap.c \
@@ -309,15 +310,18 @@ DRM_TEST_ELF  := userspace/drm_test/drm_test
 ALSA_TEST_OBJS := userspace/alsa_test/start.o \
                   userspace/alsa_test/alsa_test.o
 ALSA_TEST_ELF  := userspace/alsa_test/alsa_test
+INIT_OBJS := userspace/init/start.o \
+             userspace/init/init.o
+INIT_ELF  := userspace/init/init
 
-USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS))
+USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS))
 DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
 
-.PHONY: all clean iso iso-crash-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
+.PHONY: all clean iso iso-test iso-crash-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
-userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF) $(ALSA_TEST_ELF)
+userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF) $(ALSA_TEST_ELF) $(INIT_ELF)
 
 $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
@@ -403,6 +407,18 @@ userspace/alsa_test/alsa_test.o: userspace/alsa_test/alsa_test.c
 	$(CC) $(UCFLAGS) -Ihal/audio -c $< -o $@
 	@echo "[CC] $<"
 
+$(INIT_ELF): $(INIT_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(INIT_OBJS) -o $@
+	@echo "[LD] $@"
+
+userspace/init/start.o: userspace/init/start.asm
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+userspace/init/init.o: userspace/init/init.c
+	$(CC) $(UCFLAGS) -c $< -o $@
+	@echo "[CC] $<"
+
 # ── Kernel ────────────────────────────────────────────────────────────────────
 
 $(KERNEL): $(OBJS) $(LINUX_COMPATIBILITY_LIBRARY) kernel/linker.ld tools/link_kernel.sh
@@ -477,6 +493,8 @@ iso: $(KERNEL) userspace
 	cp $(TERM_ELF)         iso/userspace/terminal
 	cp $(DRM_TEST_ELF)     iso/userspace/drm_test
 	cp $(ALSA_TEST_ELF)    iso/userspace/alsa_test
+	cp $(INIT_ELF)         iso/userspace/init
+	rm -rf iso/services && cp -r boot/services iso/services
 	@echo "[LIBS] Copying glibc libraries..."
 	@for lib in $(GLIBC_LIBS); do \
 		if [ -f "$(GLIBC_SRC)/$$lib" ]; then \
@@ -492,12 +510,29 @@ iso: $(KERNEL) userspace
 	$(call iso_create,iso,$(ISO))
 	@echo "[ISO] $(ISO) ready."
 
-# ISO with the UBSAN kernel: the staged files of `make iso` plus the sanitized kernel (run make iso first).
+# iso_add_test_service <directory>: the test-only boot entry also runs the disk's ocarina-autostart (docs/testing.md).
+define iso_add_test_service
+	cp tools/test/autostart.service $(1)/services/autostart
+	printf '    module_path: boot():/services/autostart\n    module_cmdline: /etc/ocarina/services/autostart\n' \
+		>>$(1)/boot/limine/limine.conf
+endef
+
+# After make iso: the same tree with the autostart service, booted by the make test steps that bring a test disk.
+TEST_ISO := ocarina-test.iso
+
+iso-test:
+	rm -rf iso-test && cp -r iso iso-test
+	$(call iso_add_test_service,iso-test)
+	$(call iso_create,iso-test,$(TEST_ISO))
+	rm -rf iso-test
+
+# ISO with the UBSAN kernel: the staged files of `make iso` plus the sanitized kernel and the autostart service (run make iso first).
 ubsan-iso:
 	$(MAKE) UBSAN=1 $(UBSAN_ISO)
 
 $(UBSAN_ISO): $(KERNEL)
-	cp -r iso/boot iso/lib iso/userspace $(UBSAN_STAGE)/
+	cp -r iso/boot iso/lib iso/userspace iso/services $(UBSAN_STAGE)/
+	$(call iso_add_test_service,$(UBSAN_STAGE))
 	$(call iso_create,$(UBSAN_STAGE),$@)
 	@echo "[ISO] $@ ready."
 
@@ -519,7 +554,11 @@ iso-%-self-test:
 CRASH_TEST_ISO := ocarina-crash-test.iso
 
 iso-crash-test:
-	$(call iso_with_command_line,iso-crash-test,$(CRASH_TEST_ISO),panic=-1)
+	rm -rf iso-crash-test && cp -r iso iso-crash-test
+	$(call iso_add_test_service,iso-crash-test)
+	sed -i 's|^\( *\)path: boot():/kernel/ocarina.elf|&\n\1cmdline: panic=-1|' iso-crash-test/boot/limine/limine.conf
+	$(call iso_create,iso-crash-test,$(CRASH_TEST_ISO))
+	rm -rf iso-crash-test
 
 # ── Disk image ────────────────────────────────────────────────────────────────
 
@@ -607,12 +646,12 @@ test:
 	bash tools/test/smoke_test.sh
 
 clean:
-	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) \
+	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(TEST_ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) \
 	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
 	      $(TERM_OBJS) $(TERM_ELF) \
-	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) \
+	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) \
 	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY)
 	rm -f $(C_SRCS:.c=.ubsan.o) $(C_SRCS:.c=.ubsan.d) $(UACPI_SOURCES:.c=.ubsan.o) $(UACPI_SOURCES:.c=.ubsan.d) \

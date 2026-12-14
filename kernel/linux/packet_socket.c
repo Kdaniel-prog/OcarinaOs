@@ -194,7 +194,7 @@ static const file_operations_t packet_operations = {
 
 int packet_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file) {
     if (type != SOCK_RAW && type != SOCK_DGRAM) return -ESOCKTNOSUPPORT;
-    if (linux_current_process()->uid != 0) return -EPERM;   // CAP_NET_RAW
+    if (!capable(CAP_NET_RAW)) return -EPERM;
     packet_socket_t *socket = kmalloc(sizeof(packet_socket_t));
     if (!socket) return -ENOMEM;
     memory_set(socket, 0, sizeof(packet_socket_t));

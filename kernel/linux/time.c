@@ -272,7 +272,7 @@ static void set_realtime(int64_t unix_nanoseconds) {
     system_timer_set_realtime_offset(unix_nanoseconds - (int64_t)clock_state.epoch);
 }
 
-static int may_set_time(void) { return linux_current_process()->uid == 0; }   // CAP_SYS_TIME
+static int may_set_time(void) { return capable(CAP_SYS_TIME); }
 
 static int64_t sys_clock_settime(uint64_t clock, uint64_t time_address) {
     struct timespec time;

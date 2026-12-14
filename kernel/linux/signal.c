@@ -72,6 +72,7 @@ static int handler_ignores(linux_process_t *process, int signal) {
 /* Linux sig_ignored: a signal the target blocks is never dropped, since the handler may change before it is unblocked. */
 static int signal_ignored(const linux_thread_t *target, int signal) {
     if ((target->blocked_signals | target->real_blocked_signals) & SIGNAL_BIT(signal)) return 0;
+    if (target->process->unkillable && action_of(target->process, signal)->sa_handler == SIG_DFL) return 1;
     return handler_ignores(target->process, signal);
 }
 
@@ -220,6 +221,7 @@ void signal_force(linux_thread_t *thread, int signal, const signal_information_t
         action->sa_handler = SIG_DFL;
         thread->blocked_signals &= ~SIGNAL_BIT(signal);
     }
+    if (action->sa_handler == SIG_DFL) thread->process->unkillable = 0;
     signal_send_thread(thread, signal, information);
 }
 
@@ -346,7 +348,7 @@ static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int fro
         struct kernel_sigaction *action = action_of(process, signal);
         if (action->sa_handler == SIG_IGN) continue;
         if (action->sa_handler == SIG_DFL) {
-            if (default_ignored(signal)) continue;
+            if (default_ignored(signal) || process->unkillable) continue;
             report_fatal_signal(process, signal);
             linux_group_exit(WAIT_STATUS_SIGNALED(signal) | (default_dumps_core(signal) ? WAIT_STATUS_CORE : 0));
         }
@@ -608,35 +610,65 @@ static int64_t sys_sigaltstack(uint64_t new_stack, uint64_t old_stack) {
 
 static signal_information_t user_signal_information(void) {
     linux_process_t *process = linux_current_process();
-    signal_information_t information = { .code = SI_USER, .sender_pid = linux_pid(process), .sender_uid = process->uid };
+    signal_information_t information = { .code = SI_USER, .sender_pid = linux_pid(process), .sender_uid = current_credentials()->uid };
     return information;
 }
 
-static int64_t sys_kill(int64_t pid, uint64_t signal) {
+/* Linux check_kill_permission: the caller's own thread group, kill_ok_by_cred, or SIGCONT within the session. */
+static int kill_permitted(linux_process_t *target, int signal) {
+    linux_process_t *self = linux_current_process();
+    if (target == self || linux_may_signal(target)) return 1;
+    return signal == SIGCONT && target->session == self->session;
+}
+
+static int64_t send_user_signal(linux_process_t *target, int signal, const signal_information_t *information) {
+    if (!kill_permitted(target, signal)) return -EPERM;
+    return signal ? signal_send_process(target, signal, information) : 0;
+}
+
+/* kill(-1): every process but init and the caller; refusals count as sent, like Linux. */
+static int64_t kill_everyone(int signal, const signal_information_t *information) {
+    linux_process_t *self = linux_current_process();
+    int count = 0;
+    int64_t result = 0;
+    for (linux_process_t *target = linux_process_table(); target; target = target->next_in_table) {
+        if (target->zombie || target == self || target == linux_init_process()) continue;
+        count++;
+        int64_t error = send_user_signal(target, signal, information);
+        if (error != -EPERM) result = error;
+    }
+    return count ? result : -ESRCH;
+}
+
+/* A process group succeeds if one member got the signal, else fails with the last error (Linux __kill_pgrp_info). */
+static int64_t kill_group(int32_t group, int signal, const signal_information_t *information) {
+    int delivered = 0;
+    int64_t result = -ESRCH;
+    for (linux_process_t *target = linux_process_table(); target; target = target->next_in_table) {
+        if (target->zombie || target->process_group != group) continue;
+        result = send_user_signal(target, signal, information);
+        delivered |= result == 0;
+    }
+    return delivered ? 0 : result;
+}
+
+static int64_t sys_kill(int32_t pid, int32_t signal) {
     if (signal && !signal_valid(signal)) return -EINVAL;
     signal_information_t information = user_signal_information();
-    linux_process_t *self = linux_current_process();
     if (pid > 0) {
-        linux_process_t *target = linux_process_find((int32_t)pid);
-        if (!target) return -ESRCH;
-        if (signal) signal_send_process(target, (int)signal, &information);
-        return 0;
+        linux_process_t *target = linux_process_find(pid);
+        return target ? send_user_signal(target, signal, &information) : -ESRCH;
     }
-    int32_t group = pid == 0 ? self->process_group : (int32_t)-pid;
-    int found = 0;
-    for (linux_process_t *target = linux_process_table(); target; target = target->next_in_table) {
-        if (target->zombie) continue;
-        if (pid == -1 ? target == self : target->process_group != group) continue;
-        found = 1;
-        if (signal) signal_send_process(target, (int)signal, &information);
-    }
-    return found ? 0 : -ESRCH;
+    if (pid == INT32_MIN) return -ESRCH;
+    if (pid == -1) return kill_everyone(signal, &information);
+    return kill_group(pid == 0 ? linux_current_process()->process_group : -pid, signal, &information);
 }
 
 static int64_t send_to_thread(int64_t group, int64_t tid, uint64_t signal, const signal_information_t *information) {
     if (tid <= 0 || (signal && !signal_valid(signal))) return -EINVAL;
     linux_thread_t *target = linux_thread_find((int32_t)tid);
     if (!target || (group > 0 && linux_pid(target->process) != group)) return -ESRCH;
+    if (!kill_permitted(target->process, (int)signal)) return -EPERM;
     return signal ? signal_send_thread(target, (int)signal, information) : 0;
 }
 
@@ -646,12 +678,12 @@ static signal_information_t thread_kill_information(void) {
     return information;
 }
 
-static int64_t sys_tkill(int64_t tid, uint64_t signal) {
+static int64_t sys_tkill(int32_t tid, int32_t signal) {
     signal_information_t information = thread_kill_information();
     return send_to_thread(0, tid, signal, &information);
 }
 
-static int64_t sys_tgkill(int64_t group, int64_t tid, uint64_t signal) {
+static int64_t sys_tgkill(int32_t group, int32_t tid, int32_t signal) {
     if (group <= 0) return -EINVAL;
     signal_information_t information = thread_kill_information();
     return send_to_thread(group, tid, signal, &information);
@@ -671,7 +703,7 @@ static int impersonates_kernel(const signal_information_t *information) {
     return information->code >= 0 || information->code == SI_TKILL;
 }
 
-static int64_t sys_rt_sigqueueinfo(int64_t pid, uint64_t signal, uint64_t information_address) {
+static int64_t sys_rt_sigqueueinfo(int32_t pid, int32_t signal, uint64_t information_address) {
     signal_information_t information;
     int result = copy_queued_information(information_address, &information);
     if (result < 0) return result;
@@ -679,10 +711,10 @@ static int64_t sys_rt_sigqueueinfo(int64_t pid, uint64_t signal, uint64_t inform
     linux_process_t *target = linux_process_find((int32_t)pid);
     if (!target) return -ESRCH;
     if (signal && !signal_valid(signal)) return -EINVAL;
-    return signal ? signal_send_process(target, (int)signal, &information) : 0;
+    return send_user_signal(target, signal, &information);
 }
 
-static int64_t sys_rt_tgsigqueueinfo(int64_t group, int64_t tid, uint64_t signal, uint64_t information_address) {
+static int64_t sys_rt_tgsigqueueinfo(int32_t group, int32_t tid, int32_t signal, uint64_t information_address) {
     signal_information_t information;
     int result = copy_queued_information(information_address, &information);
     if (result < 0) return result;

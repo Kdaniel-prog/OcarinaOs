@@ -143,7 +143,7 @@ static int64_t oom_score_adjust_write(vnode_t *vnode, const void *buffer, uint64
     linux_process_t *process = linux_current_process();
     int64_t value;
     if (offset || decimal_parse(buffer, length, &range, &value) < 0) return -EINVAL;
-    if (value < process->oom_score_adjust && process->uid != 0) return -EACCES;
+    if (value < process->oom_score_adjust && !capable(CAP_SYS_RESOURCE)) return -EACCES;
     process->oom_score_adjust = (int16_t)value;
     return (int64_t)length;
 }

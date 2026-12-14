@@ -886,7 +886,7 @@ static exfat_node_t *node_for_set(exfat_node_t *directory, const entry_set_t *se
     *node = (exfat_node_t){0};
     node->vnode = (vnode_t){
         .type              = is_directory ? VFS_TYPE_DIR : VFS_TYPE_REG,
-        .permissions       = is_directory ? 0755 : ((attributes & ATTRIBUTE_READ_ONLY) ? 0444 : 0644),
+        .permissions       = is_directory || !(attributes & ATTRIBUTE_READ_ONLY) ? 0755 : 0555,
         .link_count        = 1,
         .size              = data_length,
         .modification_time = epoch_from_timestamp(little_endian_read32(file_entry, FILE_MODIFIED_TIMESTAMP), file_entry[FILE_MODIFIED_10MS],

@@ -64,6 +64,7 @@ static ramfs_node_t *node_allocate(uint16_t type, uint16_t permissions, vnode_op
     memory_zero(node, sizeof(ramfs_node_t));
     node->vnode.type         = type;
     node->vnode.permissions  = permissions;
+    node->vnode.flags        = VNODE_FLAG_MODE_SET;
     node->vnode.link_count   = 1;
     node->vnode.inode_number = next_inode_number++;
     node->vnode.ops          = ops;
@@ -471,6 +472,14 @@ vnode_t *ramfs_create_node(vnode_t *parent_dir, const char *name, uint16_t type,
     vn->private      = private_data;
     if (entry_add_by_kernel(parent_dir, name, vn) < 0) { kfree(vn); return NULL; }
     return vn;
+}
+
+vnode_t *ramfs_set_access(vnode_t *node, uint16_t permissions, uint32_t gid) {
+    if (!node) return NULL;
+    node->permissions = permissions;
+    node->flags |= VNODE_FLAG_MODE_SET;
+    node->gid = gid;
+    return node;
 }
 
 vnode_t *ramfs_create_bigfile(vnode_t *parent_dir, const char *name, const void *data, uint64_t size) {
