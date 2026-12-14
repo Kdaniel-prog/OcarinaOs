@@ -16,6 +16,8 @@ void acpi_interpreter_initialize(void);
 void acpi_events_initialize(void);
 /* Batteries and AC adapters in /sys/class/power_supply, kept current by Notify and a re-read while discharging. */
 void acpi_power_supply_initialize(void);
+/* Outputs with _BCL and _BCM: /sys/class/backlight and the brightness keys. */
+void acpi_video_initialize(void);
 /* Fills line with the IOAPIC input of the device's INTx pin from the _PRT tables; returns 0 when ACPI does not describe it. */
 int  acpi_pci_interrupt_line(const pci_device_t *device, io_apic_line_t *line);
 

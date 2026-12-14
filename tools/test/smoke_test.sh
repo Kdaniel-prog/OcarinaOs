@@ -340,6 +340,7 @@ power_checks=(
     "OCARINA-POWER-SUPPLY BAT0 capacity=75 status=Discharging energy_now=36000000 AC online=0|/sys/class/power_supply in Linux units"
     "OCARINA-ACPI-DRIVERS battery=PNP0C0A:00 ac=ACPI0003:00|acpi bus: the battery and the AC adapter are bound to their drivers"
     "OCARINA-POWER-SUPPLY-UEVENT POWER_SUPPLY_NAME=BAT0 POWER_SUPPLY_TYPE=Battery POWER_SUPPLY_STATUS=Discharging POWER_SUPPLY_PRESENT=1 POWER_SUPPLY_TECHNOLOGY=Li-ion POWER_SUPPLY_CAPACITY=75|power_supply uevent: the variables UPower reads"
+    "OCARINA-BACKLIGHT max=4 type=firmware before=2 after=3|backlight: _BCL levels, _BQC read and _BCM written through /sys/class/backlight/acpi_video0"
     "OCARINA-CPUIDLE state1=C2|/sys/devices/system/cpu/cpu0/cpuidle lists the C2 state"
     "OCARINA-DEVICE-POWER-AHCI-OK|device suspend/resume cycle on q35: the AHCI controller is reset and its port restarted, a sector read works after"
     "OCARINA-DEVICE-POWER-NVME-OK|device suspend/resume cycle: the NVMe controller shut down and its queues rebuilt, a sector read works after"

@@ -111,14 +111,22 @@ static uint32_t hid_instance_next(const char *hid) {
     return 0;
 }
 
-/* Thermal zones have no _HID: Linux names their bus device LNXTHERM. */
+static int has_method(uacpi_namespace_node *node, const char *name) {
+    uacpi_namespace_node *method;
+    return uacpi_namespace_node_find(node, name, &method) == UACPI_STATUS_OK;
+}
+
+/* Thermal zones have no _HID, and neither do display outputs: Linux names their bus devices LNXTHERM and LNXVIDEO (output with _BCL and _BCM). */
 static int hid_of(uacpi_namespace_node *node, uacpi_id_string **evaluated, const char **hid) {
     uacpi_object_type type;
     if (uacpi_namespace_node_type(node, &type) == UACPI_STATUS_OK && type == UACPI_OBJECT_THERMAL_ZONE) {
         *hid = "LNXTHERM";
         return 1;
     }
-    if (uacpi_eval_hid(node, evaluated) != UACPI_STATUS_OK) return 0;
+    if (uacpi_eval_hid(node, evaluated) != UACPI_STATUS_OK) {
+        *hid = "LNXVIDEO";
+        return has_method(node, "_BCL") && has_method(node, "_BCM");
+    }
     *hid = (*evaluated)->value;
     return 1;
 }
