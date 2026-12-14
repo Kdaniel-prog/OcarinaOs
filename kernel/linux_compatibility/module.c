@@ -44,6 +44,8 @@ static void initcalls_run(void *argument)
            ? "64 workqueues ran their work on 64 worker threads" : "FAILED: 64 workqueues");
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_interrupt_self_test()
            ? "free_irq during an interrupt storm waited for the sleeping handler" : "FAILED: free_irq during an interrupt storm");
+    printk(KERN_INFO "self-test: %s\n", linux_compatibility_page_self_test()
+           ? "page pool, fragments and lazy vmemmap backing" : "FAILED: page pool, fragments or vmemmap backing");
     linux_compatibility_network_initialize();
     int delegated = linux_compatibility_pci_discover();
     printk(KERN_INFO "driver compatibility layer (Linux %d.%d API): %ld initcalls, %d delegated PCI devices\n",

@@ -81,6 +81,14 @@ with 6 GiB, so most buffers really lie above 4 GiB).
   with write-combining 2 MiB pages; an unaligned 4-byte register keeps its page offset; a request larger than the
   window returns NULL; no page table is leaked. It prints `OCARINA-IOREMAP-OK`.
 
+**Linux page array (vmemmap).** When the Linux driver shim is linked, `kmain` reserves a range at `0xFFFFEA0000000000`
+(PML4 entry 468) for an array of Linux `struct page` (56 bytes per physical page), like `kernel_stack_initialize`, so
+every page map shares it. Nothing is mapped up front. `kernel_bridge.c` maps one zero-filled, NX backing page
+(`MEMORY_TAG_LINUX_COMPATIBILITY`) when the shim hands out a physical page that the backing page covers: one 4 KiB
+page for 73 pages (about 292 KiB of RAM), 1.4% of the RAM the shim ever used, and no cost at all without the shim. Frames the
+Linux page API owns are PMM blocks of tag `MEMORY_TAG_LINUX_PAGES` (`pmm_allocate_block_below`, which `pmm_allocate_block`
+now wraps); `pmm_page_tag(physical)` tells the owner. Details: [drivers/linux-driver-compatibility.md](drivers/linux-driver-compatibility.md#pages-vmemmap-and-page-pools).
+
 ## Kernel heap: slab caches
 
 `heap.c` has no arena of its own: it takes pages from the PMM when it needs them and gives empty ones back, so it
@@ -299,7 +307,7 @@ stacks) exact, because every tree change goes through `region_link`, `region_unl
 ## Accounting
 
 Every page and every heap allocation is charged to a **subsystem tag** (`memory_tag_t`): kernel, memory, scheduler,
-linux, windows, macos, filesystem, network, graphics, drivers, linux_compatibility. Callers do not pass the tag:
+linux, windows, macos, filesystem, network, graphics, drivers, linux_compatibility, linux_pages. Callers do not pass the tag:
 `kmalloc(size)`, `pmm_alloc()`, `pmm_alloc_contiguous(n)` and `dma_allocate(n, limit, buffer)` are macros that add
 `MEMORY_TAG`, and the Makefile defines `MEMORY_TAG` for every kernel object from its directory (for example
 `kernel/linux/*.o` → `MEMORY_TAG_LINUX`, `hal/net/*.o` → `MEMORY_TAG_NETWORK`). A file that allocates on behalf of

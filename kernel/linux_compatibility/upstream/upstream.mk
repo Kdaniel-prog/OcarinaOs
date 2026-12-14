@@ -42,7 +42,7 @@ LINUX_UPSTREAM_COMBINED := $(LINUX_UPSTREAM_OUTPUT)/linux.o
 LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/shim/, \
             memory.o string.o format.o printk.o random.o scheduling.o rcu.o timer.o interrupt.o workqueue.o \
             time.o device.o pci.o io.o dma.o firmware.o hw_random.o notifier.o skbuff.o netdevice.o napi.o netlink.o crypto.o \
-            module.o kthread.o seq_file.o)
+            module.o kthread.o seq_file.o page.o page_pool.o)
 
 # Search order of Kbuild's LINUXINCLUDE; the shim's include/ comes first so it can replace single arch headers.
 LINUX_UPSTREAM_INCLUDE_DIRECTORIES := $(LINUX_UPSTREAM_SOURCE)/arch/x86/include \
@@ -63,18 +63,16 @@ LINUX_UPSTREAM_CFLAGS  := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wno-pointer-sign 
             -Wno-dangling-pointer -Wno-stringop-truncation -Wno-array-bounds -Wno-alloc-size-larger-than \
             $(addprefix -I,$(LINUX_UPSTREAM_INCLUDE_DIRECTORIES)) $(LINUX_UPSTREAM_FORCED_INCLUDES)
 
-.PHONY: linux-compatibility-fetch linux-compatibility-iso linux-compatibility-wifi-drivers
+.PHONY: linux-compatibility-fetch linux-compatibility-iso
 
-# Real Wi-Fi drivers; kbuild_objects.sh reads their Kbuild Makefiles. rtw88 and rtw89 are linked into the ISO; iwlwifi
-# and mt76 only compile: page_pool_create, page_pool_alloc_frag and napi_build_skb need a real struct page (ticket 3.6).
-LINUX_LINKED_WIFI_DRIVER_DIRECTORIES   := drivers/net/wireless/realtek/rtw88 drivers/net/wireless/realtek/rtw89
-LINUX_COMPILED_WIFI_DRIVER_DIRECTORIES := drivers/net/wireless/intel/iwlwifi drivers/net/wireless/mediatek/mt76
+# Real Wi-Fi drivers, all linked into the ISO; kbuild_objects.sh reads their Kbuild Makefiles.
+LINUX_LINKED_WIFI_DRIVER_DIRECTORIES := drivers/net/wireless/realtek/rtw88 drivers/net/wireless/realtek/rtw89 \
+                                        drivers/net/wireless/intel/iwlwifi drivers/net/wireless/mediatek/mt76
 LINUX_WIFI_DRIVER_LIST := $(LINUX_UPSTREAM_OUTPUT)/wifi_drivers.mk
-ifneq ($(filter linux-compatibility-iso linux-compatibility-wifi-drivers,$(MAKECMDGOALS)),)
+ifneq ($(filter linux-compatibility-iso,$(MAKECMDGOALS)),)
 -include $(LINUX_WIFI_DRIVER_LIST)
 endif
 LINUX_LINKED_WIFI_DRIVER_OBJECTS   = $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_LINKED_WIFI_DRIVER_SOURCES))
-LINUX_COMPILED_WIFI_DRIVER_OBJECTS = $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_COMPILED_WIFI_DRIVER_SOURCES))
 $(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/intel/%.o: \
     LINUX_EXTRA_CFLAGS = -I$(LINUX_UPSTREAM_SOURCE)/drivers/net/wireless/intel/iwlwifi
 $(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/mediatek/%.o: \
@@ -83,12 +81,8 @@ $(LINUX_UPSTREAM_OUTPUT)/drivers/net/wireless/mediatek/%.o: \
 $(LINUX_WIFI_DRIVER_LIST): $(addprefix $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/, kbuild_objects.sh linux.config) \
                            $(LINUX_UPSTREAM_SOURCE)/.fetched
 	@mkdir -p $(dir $@)
-	{ bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/kbuild_objects.sh $(LINUX_UPSTREAM_SOURCE) $(LINUX_UPSTREAM_CONFIG) \
-		LINUX_LINKED_WIFI_DRIVER_SOURCES $(LINUX_LINKED_WIFI_DRIVER_DIRECTORIES); \
-	  bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/kbuild_objects.sh $(LINUX_UPSTREAM_SOURCE) $(LINUX_UPSTREAM_CONFIG) \
-		LINUX_COMPILED_WIFI_DRIVER_SOURCES $(LINUX_COMPILED_WIFI_DRIVER_DIRECTORIES); } >$@
-
-linux-compatibility-wifi-drivers: $(LINUX_COMPILED_WIFI_DRIVER_OBJECTS)
+	bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/kbuild_objects.sh $(LINUX_UPSTREAM_SOURCE) $(LINUX_UPSTREAM_CONFIG) \
+		LINUX_LINKED_WIFI_DRIVER_SOURCES $(LINUX_LINKED_WIFI_DRIVER_DIRECTORIES) >$@
 
 linux-compatibility-fetch:
 	bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/fetch.sh $(LINUX_UPSTREAM_TAG) $(LINUX_UPSTREAM_SOURCE) \
@@ -122,7 +116,7 @@ $(LINUX_UPSTREAM_OUTPUT)/%.o: $(LINUX_UPSTREAM_SOURCE)/%.c $(LINUX_UPSTREAM_PREP
 	@echo "[CC] $< (Linux $(LINUX_UPSTREAM_TAG))"
 
 -include $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d) $(LINUX_WIRELESS_OBJECTS:.o=.d) \
-         $(LINUX_LINKED_WIFI_DRIVER_OBJECTS:.o=.d) $(LINUX_COMPILED_WIFI_DRIVER_OBJECTS:.o=.d)
+         $(LINUX_LINKED_WIFI_DRIVER_OBJECTS:.o=.d)
 
 # Shim and upstream objects become one relocatable object whose symbols cannot collide with the kernel's.
 $(LINUX_UPSTREAM_COMBINED): $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS) $(LINUX_WIRELESS_OBJECTS) $(LINUX_LINKED_WIFI_DRIVER_OBJECTS) $(OBJS) \

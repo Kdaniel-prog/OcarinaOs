@@ -1,4 +1,4 @@
-/* kernel/linux_compatibility/skbuff.c — sk_buff with linear data only; page fragments are copied in (see docs/drivers/linux-driver-compatibility.md, "Networking"). */
+/* kernel/linux_compatibility/skbuff.c — sk_buff with linear data only (heads may be page fragments or pool pages); received page fragments are copied in (see docs/drivers/linux-driver-compatibility.md, "Networking"). */
 #include <linux/skbuff.h>
 #include <linux/netdevice.h>
 #include <linux/slab.h>
@@ -7,6 +7,7 @@
 #include <linux/jhash.h>
 #include <net/checksum.h>
 #include <net/dst.h>
+#include <net/page_pool/helpers.h>
 
 static void skb_data_reset(struct sk_buff *skb, u8 *data, unsigned int size)
 {
@@ -50,13 +51,56 @@ struct sk_buff *__netdev_alloc_skb(struct net_device *dev, unsigned int length, 
     return skb;
 }
 
+/* A page of a recycling skb goes back to its page pool; any other page just loses this reference. */
+/* The data buffer comes from the caller (a page fragment when frag_size is set, else a kmalloc block). */
+struct sk_buff *__build_skb(void *data, unsigned int frag_size)
+{
+    struct sk_buff *skb = kzalloc(sizeof(*skb), GFP_ATOMIC);
+    if (!skb)
+        return NULL;
+    unsigned int size = (frag_size ?: ksize(data)) - SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
+    refcount_set(&skb->users, 1);
+    skb->truesize = SKB_TRUESIZE(size);
+    skb_data_reset(skb, data, size);
+    return skb;
+}
+
+struct sk_buff *build_skb(void *data, unsigned int frag_size)
+{
+    struct sk_buff *skb = __build_skb(data, frag_size);
+    if (skb && frag_size)
+        skb->head_frag = 1;
+    return skb;
+}
+
+struct sk_buff *napi_build_skb(void *data, unsigned int frag_size)
+{
+    return build_skb(data, frag_size);
+}
+
+static void skb_page_release(const struct sk_buff *skb, struct page *page)
+{
+    if (skb->pp_recycle && page_pool_page_is_pp(page))
+        page_pool_put_full_page(page->pp, page, false);
+    else
+        put_page(page);
+}
+
+static void skb_free_head(const struct sk_buff *skb)
+{
+    if (skb->head_frag)
+        skb_page_release(skb, virt_to_head_page(skb->head));
+    else
+        kfree(skb->head);
+}
+
 static void skb_release_data(struct sk_buff *skb)
 {
     if (skb->cloned && atomic_dec_return(&skb_shinfo(skb)->dataref))
         return;
     if (skb_has_frag_list(skb))
         kfree_skb_list(skb_shinfo(skb)->frag_list);
-    kfree(skb->head);
+    skb_free_head(skb);
 }
 
 static void skb_free(struct sk_buff *skb)
@@ -159,6 +203,8 @@ static void skb_header_copy(struct sk_buff *copy, const struct sk_buff *original
     copy->users = saved.users;
     copy->cloned = 0;
     copy->nohdr = 0;
+    copy->head_frag = 0;
+    copy->pp_recycle = 0;
     if (skb_mac_header_was_set(copy))
         copy->mac_header += headroom_change;
     copy->network_header += headroom_change;
@@ -241,6 +287,8 @@ int pskb_expand_head(struct sk_buff *skb, int new_headroom, int new_tailroom, gf
         skb->transport_header += new_headroom;
     skb->cloned = 0;
     skb->nohdr = 0;
+    skb->head_frag = 0;
+    skb->pp_recycle = 0;
     atomic_set(&new_shared->dataref, 1);
     return 0;
 }
@@ -274,19 +322,16 @@ int skb_ensure_writable(struct sk_buff *skb, unsigned int write_length)
     return pskb_expand_head(skb, 0, 0, GFP_ATOMIC);
 }
 
-/* Linux keeps the page in the frame; here its bytes are copied and the page freed (struct page has no reference count, see memory.c). */
+/* Linux keeps the page in the frame; here its bytes are copied and the page reference dropped. */
 void skb_add_rx_frag_netmem(struct sk_buff *skb, int index, netmem_ref netmem, int offset, int size,
                             unsigned int truesize)
 {
     (void)index;
     (void)truesize;
     struct page *page = netmem_to_page(netmem);
-    if (skb_tailroom(skb) < size && pskb_expand_head(skb, 0, size - skb_tailroom(skb), GFP_ATOMIC)) {
-        __free_page(page);
-        return;
-    }
-    skb_put_data(skb, page_address(page) + offset, size);
-    __free_page(page);
+    if (skb_tailroom(skb) >= size || !pskb_expand_head(skb, 0, size - skb_tailroom(skb), GFP_ATOMIC))
+        skb_put_data(skb, page_address(page) + offset, size);
+    skb_page_release(skb, page);
 }
 
 void skb_queue_head(struct sk_buff_head *list, struct sk_buff *skb)

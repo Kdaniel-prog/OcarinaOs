@@ -195,6 +195,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     pmm_init(limine_memmap_request.response, limine_hhdm_request.response->offset);
     vmm_init(limine_hhdm_request.response->offset);
     kernel_stack_initialize();
+    if (linux_compatibility_initialize) linux_compatibility_vmemmap_reserve();
     cpu_initialize_current(0);
     idt_initialize();
     exception_table_initialize();
