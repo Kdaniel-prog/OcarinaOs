@@ -1,7 +1,7 @@
-/* kernel/net/tcp/tcp.h — TCP (RFC 9293) connections for AF_INET stream sockets (see docs/drivers/network.md, "TCP"). */
+/* kernel/net/tcp/tcp.h — TCP (RFC 9293) connections for AF_INET and AF_INET6 stream sockets (see docs/network-stack.md, "TCP"). */
 #pragma once
 #include "core/net.h"
-#include "core/ipv4.h"
+#include "core/ip.h"
 #include "core/icmp.h"
 
 typedef enum {
@@ -34,6 +34,9 @@ typedef struct {
     int      reuse_address, reuse_port;
     int      bound_interface_index;
     int      linger_abort;     // SO_LINGER with a zero timeout: close sends RST
+    int      ipv6;             // AF_INET6 socket
+    int      v6only;           // IPV6_V6ONLY
+    int      receive_buffer_locked, send_buffer_locked;   // SO_RCVBUF / SO_SNDBUF set: no auto-tuning
 } tcp_settings_t;
 
 /* A new CLOSED connection holding one reference for its owner (the socket). */
@@ -42,8 +45,8 @@ tcp_connection_t *tcp_connection_create(const tcp_settings_t *settings);
 void tcp_connection_release(tcp_connection_t *connection);
 tcp_settings_t *tcp_connection_settings(tcp_connection_t *connection);
 
-int  tcp_bind(tcp_connection_t *connection, ip4_t address, uint16_t port);   // port 0 = ephemeral
-int  tcp_connect(tcp_connection_t *connection, ip4_t address, uint16_t port);
+int  tcp_bind(tcp_connection_t *connection, const ip6_t *address, uint16_t port);   // port 0 = ephemeral; IPv4 mapped
+int  tcp_connect(tcp_connection_t *connection, const ip6_t *address, uint16_t port);
 int  tcp_listen(tcp_connection_t *connection, int backlog);
 /* The next established connection, with a reference for the caller, or NULL. */
 tcp_connection_t *tcp_accept(tcp_connection_t *listener);
@@ -63,16 +66,20 @@ tcp_state_t tcp_state(const tcp_connection_t *connection);
 uint32_t tcp_readable_bytes(const tcp_connection_t *connection);
 int  tcp_receive_finished(const tcp_connection_t *connection);   // FIN received or read shut down: reads return 0
 int  tcp_send_space(const tcp_connection_t *connection);         // bytes the send queue can take now
+uint32_t tcp_send_buffer(const tcp_connection_t *connection);     // send queue limit, auto-tuned unless locked
+uint32_t tcp_receive_buffer(const tcp_connection_t *connection);  // receive queue limit, auto-tuned unless locked
+struct tcp_info;
+void tcp_get_info(const tcp_connection_t *connection, struct tcp_info *info);
 int  tcp_send_shut_down(const tcp_connection_t *connection);
 int  tcp_accept_pending(const tcp_connection_t *connection);
 int  tcp_error(const tcp_connection_t *connection);              // pending positive errno, 0 = none
 int  tcp_take_error(tcp_connection_t *connection);
 int  tcp_was_connected(const tcp_connection_t *connection);      // reached ESTABLISHED at least once
 uint32_t tcp_maximum_segment_size(const tcp_connection_t *connection);
-void tcp_local_address(const tcp_connection_t *connection, ip4_t *address, uint16_t *port);
-void tcp_remote_address(const tcp_connection_t *connection, ip4_t *address, uint16_t *port);
+void tcp_local_address(const tcp_connection_t *connection, ip6_t *address, uint16_t *port);
+void tcp_remote_address(const tcp_connection_t *connection, ip6_t *address, uint16_t *port);
 
-void tcp_receive(const ipv4_receive_information_t *information, const uint8_t *segment, uint32_t length);
+void tcp_receive(const ip_receive_information_t *information, const uint8_t *segment, uint32_t length);
 void tcp_icmp_error(const icmp_transport_error_t *error);
 /* Debug knob: percentage of received segments TCP drops on purpose (tests retransmission). */
 extern uint32_t tcp_debug_drop_percent;

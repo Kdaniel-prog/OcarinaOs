@@ -5,13 +5,16 @@ cd "$(dirname "$0")/../.."
 source tools/test/boot_helpers.sh
 
 WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never raise it
-BOOT_TIMEOUT_SECONDS=480 # upper bound only (a loaded host needs it: step 12 takes 160 s alone); a healthy boot stops after its last expected line
+FILESYSTEM_TIMEOUT_SECONDS=900   # step 12 also times a 1 GiB FAT read, 100000 ext4 creates and a 1 GiB ext4 write
+BOOT_TIMEOUT_SECONDS=480 # upper bound only (a loaded host needs it); a healthy boot stops after its last expected line
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
-ABI_TIMEOUT_SECONDS=360  # step 6 echoes 64 MiB through the host over TCG e1000 (about 2 minutes)
+ABI_TIMEOUT_SECONDS=420  # step 6 echoes 64 MiB through the host over TCG e1000 and times two 256 MiB loopback transfers
 STACK_SELF_TEST_TIMEOUT_SECONDS=60   # the guest halts after its self-test, so QEMU always runs until this timeout
 QMP_TIMEOUT_SECONDS=60   # a QMP session (link bounce) takes seconds; a stuck socket must not hang the run
 FIRMWARE=/usr/share/ovmf/OVMF.fd
-PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED
+PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED; x86-64-v2 for the crc32 instruction
+UEFI_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd              # with a writable variables copy: EFI variables survive the reboot (step 18)
+UEFI_VARIABLES_TEMPLATE=/usr/share/OVMF/OVMF_VARS_4M.fd
 DISK_SETUP_TIMEOUT_SECONDS=900   # package downloads and disk builds; a hung one must not block the run
 acquire_test_slot
 work_directory=$(mktemp -d)
@@ -31,15 +34,18 @@ bios_checks=(
     "OCARINA-FOREIGN-TEARDOWN-OK|NT and Mach exit frees image, stack and handle table"
     "[net] self-test malformed frames dropped (10 of 10)|IPv4/ARP input drops malformed frames"
     "[DHCP] self-test: unicast renewal at T1, renewed, lease expired, released|DHCP renewal, expiry and DHCPRELEASE (scripted server)"
+    "[DHCPv6] self-test: leased with a name server, renewed at T1, released|DHCPv6 lease with option 23, renewal at T1 and Release (scripted server)"
     "[DHCP] eth0 (e1000): IP=10.0.2.15/24 gateway 10.0.2.2|e1000: DHCP lease"
     "[DHCP] eth0 (e1000): INIT-REBOOT, requesting 10.0.2.15|DHCP: link bounce (QMP set_link) re-requests the lease"
     "[DHCP] eth0 (e1000): confirmed, IP=10.0.2.15/24|DHCP: lease confirmed after INIT-REBOOT"
+    "[init] started compositor|init (PID 1) starts the compositor service"
     "[comp] listening on|compositor started"
     "[setup] framebuffer mapped|setup wizard rendering"
 )
 uefi_checks=(
     "[VGPU] VirtIO-GPU ready.|VirtIO-GPU driver"
     "OCARINA-WX-OK|kernel page tables: W^X self-test (UEFI)"
+    "OCARINA-IOREMAP-OK|ioremap: a 2 GiB write-combining BAR mapped and unmapped 100 times with 2 MiB pages, no page table leaked"
     "[comp] listening on|compositor started (UEFI)"
     "[DRM] /dev/dri/card0 and /dev/dri/renderD128 registered|DRM device nodes"
     "[drm-test] page flip event received|KMS: dumb buffer scanout + page flip"
@@ -55,6 +61,7 @@ hardware_checks=(
     "[ACPI] MADT: 4 CPUs|ACPI: MADT lists 4 CPUs"
     "[APIC] IOAPIC routing active|IOAPIC replaces the 8259 PIC"
     "[TIMER] tickless: no periodic tick on idle CPUs|one-shot LAPIC timer, no periodic tick when idle"
+    "[IDLE] states: C1 (ACPI HLT)|idle driver: ACPI C-states, HLT when there is no _CST"
     "[PCI] ECAM configuration access|PCIe ECAM configuration access (MCFG)"
     "[SMP] 4 CPUs online|SMP: all 4 CPUs started"
     "[xHCI] controller ready|xHCI host controller"
@@ -69,6 +76,9 @@ hardware_checks=(
     "(virtio-net): IP=10.0.2.15|virtio-net: DHCP lease"
     "(rtl8139): IP=10.0.2.15|RTL8139: DHCP lease"
     "(e1000e): IP=10.0.2.15|e1000e: DHCP lease"
+    "every buffer within its device's DMA limit|DMA: with 6 GiB of RAM every driver buffer fits its device's DMA limit (AHCI S64A, HDA 64OK, xHCI AC64, RTL8139)"
+    "[CPUFREQ] self-test: schedutil drops to 800 MHz idle, reaches 3200 MHz busy, keeps user and thermal limits|schedutil decisions on a fake driver"
+    "[CPUFREQ] cppc_cpufreq: 4 CPUs, 800-3200 MHz, governor schedutil|cpufreq: ACPI _CPC (test SSDT, SystemIO DesiredPerformance)"
 )
 virgl_checks=(
     "[VGPU] virgl 3D enabled|virgl feature negotiated"
@@ -80,6 +90,7 @@ linux_compatibility_checks=(
     "[linux] driver compatibility layer (Linux 6.18 API)|shim started with built-in Linux drivers"
     "[linux] self-test: 64 workqueues ran their work on 64 worker threads|shim: 64 workqueues, each with its own worker thread"
     "[linux] self-test: free_irq during an interrupt storm waited for the sleeping handler|shim: free_irq waits for a sleeping threaded handler in an interrupt storm"
+    "[linux] self-test: page pool, fragments and lazy vmemmap backing|shim: page pool recycling and destroy, fragment refcounts and lazily backed vmemmap"
     ": bound to driver virtio-pci|Linux virtio-pci probed the device"
     ": bound to driver virtio_rng|Linux virtio-rng probed the virtio device"
     "(1af4:1005) interrupt: INTx|Linux virtio-pci handler runs on the device interrupt (INTx)"
@@ -96,6 +107,17 @@ wifi_checks=(
     "OCARINA-WIFI-LINK-UP-OK|busybox ip link set wlan0 up opens the netdev (dev_open)"
     "Interface wlan0|iw dev lists wlan0 over nl80211 (generic netlink)"
     "Interface wlan1|iw dev lists wlan1 over nl80211 (generic netlink)"
+    "[linux] pci: driver rtw88_8822ce registered|rtw88 (RTL8822CE) is linked and registers its PCI driver"
+    "[linux] pci: driver rtw89_8852ae registered|rtw89 (RTL8852AE) is linked and registers its PCI driver"
+    "[linux] pci: driver iwlwifi registered|iwlwifi (Intel Wi-Fi) is linked and registers its PCI driver"
+    "[linux] pci: driver mt7921e registered|mt76 (MT7921E) is linked and registers its PCI driver"
+    "country DE: DFS-ETSI|iw reg set DE works: cfg80211 loaded regulatory.db through request_firmware"
+    "wlan0: AP-ENABLED|hostapd starts a WPA2-PSK access point on wlan0"
+    "[PTK=CCMP GTK=CCMP]|wpa_supplicant on wlan1: WPA2-PSK 4-way handshake with CCMP"
+    "[DHCP] wlan1 (linux): IP=192.168.77.|the kernel DHCP client on wlan1 leases from udhcpd over the encrypted link (AF_PACKET reply)"
+    "OCARINA-WIFI-wpa2-PING-OK|ping and ARP across the WPA2 link"
+    "[PTK=GCMP GTK=GCMP]|wpa_supplicant on wlan1: WPA3-SAE (PMF) with GCMP"
+    "OCARINA-WIFI-wpa3-PING-OK|ping and ARP across the WPA3 link"
 )
 abi_checks=(
     "OCARINA-ABI-THREADS-OK|Linux ABI: threads, futex, TLS"
@@ -111,6 +133,13 @@ abi_checks=(
     "OCARINA-ABI-DESCRIPTORS-OK|Linux ABI: close during a blocking read, pread/pwrite, close_range, atomic pipe writes"
     "OCARINA-ABI-EPOLL-OK|Linux ABI: epoll loops, edge-triggered wake-ups, epoll set outliving its creator"
     "OCARINA-ABI-PATHS-OK|Linux ABI: dot names, symlinks and .., rename rules, removed open directory"
+    "OCARINA-ABI-EXTEND-ZEROS-OK|Linux ABI: growing a file by ftruncate or pwrite past the end reads zeros (ext4, FAT32, ramfs)"
+    "OCARINA-ABI-FD-LIMIT-OK|Linux ABI: RLIMIT_NOFILE, 100,000 eventfds in a growing descriptor table"
+    "OCARINA-ABI-FUTEX-WAITV-OK|Linux ABI: futex_waitv errors, 64 threads waiting on 8 words each"
+    "OCARINA-ABI-PI-FUTEX-OK|Linux ABI: PI futex lock, trylock, timeout and hand-off, requeue PI, PTHREAD_PRIO_INHERIT and robust owner death"
+    "OCARINA-ABI-NTSYNC-OK|Linux ABI: /dev/ntsync semaphores, mutexes, events, WAIT_ANY/WAIT_ALL and alerts (Linux selftest cases)"
+    "OCARINA-ABI-CGROUP-OK|Linux ABI: cgroup v2 at /sys/fs/cgroup: hierarchy, cpu.weight/cpu.max throttling, pids.max, cgroup.kill, CLONE_INTO_CGROUP"
+    "OCARINA-ABI-IO-URING-OK|Linux ABI: io_uring rings, file/pipe/socket operations, poll, timeouts, CQ overflow"
     "OCARINA-NET-DHCP-OK|network: DHCP writes resolv.conf (name server, search domain) and the default route"
     "OCARINA-NET-IOCTL-OK|network: SIOCGIF* ioctls, if_nametoindex"
     "OCARINA-NET-ICMP-OK|network: raw-socket ping to 127.0.0.1 and the gateway"
@@ -119,14 +148,23 @@ abi_checks=(
     "OCARINA-NET-TCP-OK|network: TCP loopback, 5% loss, half-close, refused connect, 64 MiB host echo"
     "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex frequency and PLL, clock_adjtime"
     "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps, RTM_NEW/DEL ADDR and ROUTE, RTM_NEWLINK, RTM_NEWADDR notifications"
+    "OCARINA-NET-IPV6-OK|network: IPv6 ping ::1 and the slirp router, UDP/TCP over ::1, dual stack and IPV6_V6ONLY, SLAAC fec0::/64 in getifaddrs, rtnetlink IPv6 addresses and routes"
+    "OCARINA-NET-MAC-OK|network: SIOCSIFHWADDR to a random locally administered MAC, IFLA_PERM_ADDRESS, ping through the new MAC, RTM_NEWLINK IFLA_ADDRESS restore"
+    "OCARINA-ABI-FIREWALL-OK|packet filter: default policies, a new inbound connection denied while an established one passes, the no-network tag gives EACCES"
     "OCARINA-BUSYBOX-PING-OK|network: busybox ping 10.0.2.2"
     "OCARINA-BUSYBOX-IP-ROUTE-OK|network: busybox ip route add and del over rtnetlink"
+    "OCARINA-DEVICE-POWER-CYCLE-OK|driver model: device suspend/resume cycle, then a sector read and a ping"
     "OCARINA-ABI-USER-MEMORY-OK|Linux ABI: bad user pointers return EFAULT"
     "OCARINA-ABI-HARDENING-OK|Linux ABI: hostile registers, TLS, clone flags, mmap at 0, bad ELF entry"
     "OCARINA-ABI-RANDOM-OK|Linux ABI: /dev/urandom chi-square, getrandom, AT_RANDOM differs after exec"
     "OCARINA-ABI-ASLR-OK|Linux ABI: five bases differ per exec, ADDR_NO_RANDOMIZE fixes them"
     "OCARINA-ABI-EXIT-OK|Linux ABI: bad clear_child_tid at exit, robust mutex owner death"
     "OCARINA-ABI-IOVEC-OK|Linux ABI: iovec, msghdr and cmsg read once, IOV_MAX and cmsg_len limits"
+    "OCARINA-ABI-MAPPING-OK|Linux ABI: MADV_DONTNEED across regions, split /dev/fb0 mappings, mremap moves pages, mmap hint wrap, protected kernel writes, VM_MAYWRITE"
+    "OCARINA-ABI-STACK-OK|Linux ABI: stack grows to RLIMIT_STACK, overflow SIGSEGV on the alternate stack, guard gap, RLIMIT_AS and RLIMIT_DATA"
+    "OCARINA-ABI-MADVISE-OK|Linux ABI: malloc_trim lowers VmRSS, MADV_FREE keeps data without pressure, mlock in VmLck, RLIMIT_MEMLOCK"
+    "OCARINA-ABI-ADDRESS-SPACE-OK|address space: a 1 TiB reservation adds under 1 ms to fork + exit, mmap among 10000 regions stays O(log n)"
+    "OCARINA-ABI-SYSFS-OK|Linux ABI: device numbers, /sys tree, NETLINK_KOBJECT_UEVENT"
     "OCARINA-ABI-WINE-OK|Linux ABI: GS base, AF_UNIX socket files, SCM_RIGHTS message boundary, CLONE_CLEAR_SIGHAND"
     "[RANDOM] generator seeded with 256 bits of entropy|random generator seeded from RDSEED"
     "[CPU] SMEP SMAP UMIP on|CPU: SMEP, SMAP and UMIP enabled"
@@ -134,9 +172,22 @@ abi_checks=(
     "OCARINA-FAT32-READ-OK|FAT32: read a long-name file"
     "OCARINA-FAT-WRITE-OK|FAT32: write and read back"
     "OCARINA-BUSYBOX-OK|busybox sh runs"
+    "OCARINA-ABI-INIT-OK|init: orphans reparented to PID 1 and to a subreaper, PID 1 survives SIGKILL, /tmp 1777, reboot magic"
+    "[init] restarted compositor|init restarts a killed compositor within 2 s"
+    "OCARINA-ABI-CREDENTIALS-OK|credentials: setuid(1000) cannot regain root or signal root, saved IDs, KEEPCAPS, capget/capset, no_new_privs, bounding set, set-user-ID exec and AT_SECURE"
+    "OCARINA-ABI-PERMISSIONS-OK|permissions: file modes on ramfs and ext4, sticky /tmp, chmod/chown rules, access with real IDs, device node groups, read-only mappings, SO_PEERCRED and SCM_CREDENTIALS"
+    "reboot: Power down|init: SIGTERM stops every process, syncs and powers off"
+    "[POWER] powering off|init: SIGTERM runs the orderly power-off"
+    "[DHCP] eth0 (e1000): released 10.0.2.15|power-off: DHCPRELEASE hands the lease back (RFC 2131 4.4.6)"
+    "[ACPI] entering S5 (power off)|power-off: _PTS(5) and S5 through uACPI"
+)
+pressure_checks=(
+    "OCARINA-RECLAIM-RESIDENT-OK|reclaim: reading a file twice the RAM through mmap keeps a program's 32 MiB resident (256 MiB guest)"
+    "OCARINA-ABI-OOM-OK|out of memory: overcommit modes 0/1/2, the OOM killer ends a runaway allocator with SIGKILL, a PSI trigger fires"
+    "OCARINA-SWAP-OK|swap: zram0 at boot, swapon of a mkswap partition, 384 MiB of data intact in a 256 MiB guest, swapoff brings pages back"
 )
 leak_checks=(
-    "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, TCP and UDP on loopback, mmap, files, file locks, DRM buffers, threads racing on one DRM file"
+    "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, TCP and UDP on loopback, mmap, a 1 TiB reservation with mremap and DONTNEED, files, file locks, DRM buffers, threads racing on one DRM file"
 )
 scheduler_checks=(
     "[SMP] 4 CPUs online|SMP: 4 CPUs schedule threads"
@@ -149,9 +200,18 @@ scheduler_checks=(
     "OCARINA-SCHED-TEARDOWN-OK|fork/exec/exit storm of multithreaded children on 4 CPUs, two execs at once, no leak"
     "OCARINA-SCHED-SHOOTDOWN-OK|mprotect TLB shootdown storm while threads wake each other"
     "OCARINA-SCHED-FUTEX-OK|4 threads on one FUTEX_WAKE_OP word, op encoding, CMP_REQUEUE counts"
+    "[CPUFREQ] acpi-cpufreq: 4 CPUs, 800-3200 MHz, governor schedutil|cpufreq: ACPI _PSS and _PCT (test SSDT)"
+    "[THERMAL] fan FAN0 off|thermal: the fan starts above _AC0, the zone notifies 0x80 once cooled, the fan stops"
+    "OCARINA-SCHED-CPUFREQ-OK|cpufreq sysfs: schedutil reaches 3.2 GHz under load and 800 MHz idle, scaling_max_freq, powersave"
+    "OCARINA-SCHED-THERMAL-OK|/sys/class/thermal: trip points, fan state, passive cooling limits CPU 1 through cpufreq"
+)
+thermal_shutdown_checks=(
+    "critical temperature 110.0 C reached (trip 105.0 C), powering off|thermal: a zone above _CRT powers off in order"
+    "[ACPI] entering S5 (power off)|thermal: S5 after the critical trip"
 )
 drm_stress_checks=(
     "OCARINA-DRM-STRESS-OK|DRM: 4 threads on 4 CPUs race GEM_CLOSE, mmap and buffer churn on one file"
+    "OCARINA-DRM-FRAGMENTED-OK|DRM: a 512 MiB texture allocates, maps and keeps its contents on fragmented memory"
 )
 interrupt_checks=(
     "(1b36:0010) interrupt: MSI-X|NVMe: MSI-X"
@@ -172,7 +232,8 @@ interrupt_checks=(
     "[alsa-test] timer:|ALSA timer: system timer tick read after poll"
     "[alsa-test] all checks passed|ALSA raw-ioctl test (HDA)"
     "[USB-storage] sdb removed|USB hot-unplug: block device unregistered"
-    "[evdev] /dev/input/event2 removed|USB hot-unplug: evdev node removed"
+    "[evdev] /dev/input/event3 removed|USB hot-unplug: evdev node removed (event2 is the ACPI power button)"
+    "[uevent-test] received remove@/devices/pci0000:00/|USB hot-unplug: remove uevent over NETLINK_KOBJECT_UEVENT"
 )
 virtio_sound_checks=(
     "(1af4:1059) interrupt: MSI-X|virtio-snd: MSI-X"
@@ -187,10 +248,15 @@ filesystem_checks=(
     "OCARINA-EXT4-WRITE-OK|ext4: write, append, truncate, mkdir, rename, unlink, htree directory"
     "OCARINA-EXT4-ERRORS-READ-ONLY-OK|ext4: a volume with the error flag is read-only"
     "OCARINA-EXFAT-WRITE-OK|exFAT: write, case-insensitive rename, unlink"
+    "OCARINA-EXFAT-MMAP-READ-OK|exFAT: read() into a not-yet-faulted mapping on the same volume completes"
     "OCARINA-NTFS-READ-OK|NTFS: resident file"
     "OCARINA-NTFS-DIRECTORY-OK|NTFS: index listing, read-only"
     "OCARINA-NTFS-LARGE-FILE-OK|NTFS: non-resident file"
     "OCARINA-FAT-RENAME-UNLINK-OK|FAT: rename over an existing file, unlink while open"
+    "OCARINA-FAT-UNICODE-NAME-OK|FAT: a UTF-8 long name (Café.txt) round-trips as UTF-16"
+    "OCARINA-FAT-LARGE-READ-OK|FAT32: reading a 1 GiB file stays linear in time"
+    "OCARINA-EXT4-MANY-FILES-OK|ext4: creating 100000 files in one directory stays fast (htree)"
+    "OCARINA-EXT4-LARGE-WRITE-OK|ext4: a 1 GiB write takes at most a few dozen journal commits"
     "[FAT] vdb1: FAT too small for the cluster count, rejected|FAT: a FAT too small for the volume is rejected"
     "[ext2] vdb3: using the backup superblock, mounted read-only|ext4: bad primary superblock, backup used read-only"
     "OCARINA-CORRUPTED-VOLUMES-OK|corrupted FAT and ext4 volumes: EIO and read-only, no hang"
@@ -200,6 +266,32 @@ filesystem_checks=(
     "OCARINA-4KN-OK|ext4 on a 4096-byte-sector NVMe namespace (4Kn)"
     "sector size 65536 not supported, rejected|block layer: a device with 65536-byte sectors is rejected"
 )
+panic_checks=(
+    "sysrq: Trigger a crash|/proc/sysrq-trigger accepts 'c'"
+    "[PANIC] Kernel panic - not syncing: Fatal exception #PF Page Fault: kernel NULL pointer dereference|kernel NULL dereference panics"
+    "CPU: |panic names the CPU, process and thread"
+    "RIP: 0008:|panic prints the trap frame"
+    "CR0: |panic prints the control registers"
+    "Call trace:|panic prints a call trace"
+    "] sysrq_trigger_write+0x|call trace resolves function names (embedded symbol table)"
+    "---[ end Kernel panic|panic report complete"
+)
+PANIC_BACKGROUND_COLOR="43 0 0"   # PANIC_BACKGROUND_COLOR in kernel/core/panic.c, as red green blue
+
+# expect_panic_screen <PPM screendump> <test name>: the top-left pixel has the panic colour and text was drawn.
+expect_panic_screen() {
+    if python3 - "$1" "$PANIC_BACKGROUND_COLOR" <<'PYTHON'
+import sys
+data = open(sys.argv[1], "rb").read()
+fields = data.split(maxsplit=4)
+width, height, pixels = int(fields[1]), int(fields[2]), fields[4]
+background = bytes(int(value) for value in sys.argv[2].split())
+white = sum(1 for offset in range(0, width * height * 3, 3) if pixels[offset:offset + 3] == b"\xff\xff\xff")
+sys.exit(0 if fields[0] == b"P6" and pixels[0:3] == background and white > 100 else 1)
+PYTHON
+    then report PASS "$2"; else report FAIL "$2"; fi
+}
+
 mesa_gl_checks=(
     "[VGPU] control queue completes through MSI-X|virtio-gpu: commands sleep until the MSI-X interrupt"
     ", host-visible memory|virtio-gpu: host-visible shared memory region found (hostmem)"
@@ -227,6 +319,30 @@ fault_checks=(
     "[ALSA] card 1: HDA Intel, playback|ALSA: the second HDA controller is card 1"
     "[alsa-test] card 1: mixer and playback|ALSA raw-ioctl test reaches card 1"
     "[alsa-test] all checks passed|ALSA raw-ioctl test on both HDA cards"
+)
+crash_checks=(
+    "Kernel panic - not syncing: Fatal exception #PF Page Fault: kernel NULL pointer dereference|sysrq c panics the kernel; panic=-1 reboots it in the same QEMU"
+    "OCARINA-PSTORE-ERASE-OK|pstore: unlinking the records erases their stored copies"
+    "OCARINA-KEXEC-ERRNO-OK|kexec_load and reboot: Linux errno values for bad segments, flags and magic"
+    "kexec_core: Starting new kernel|reboot(LINUX_REBOOT_CMD_KEXEC) stops the other CPU and enters the loaded image"
+    "OCARINA-KEXEC-OK|kexec: the new image runs without firmware (it writes to the serial port)"
+)
+crash_bios_checks=("OCARINA-PSTORE-READ-OK dmesg-ramoops-|BIOS: the panic log survives the warm reboot in ramoops, read from /sys/fs/pstore" "${crash_checks[@]}")
+crash_uefi_checks=("OCARINA-PSTORE-READ-OK dmesg-efi_pstore-|UEFI: the panic log survives the reboot in EFI variables, read from /sys/fs/pstore" "${crash_checks[@]}")
+
+# Step 20: a test SSDT adds a battery, AC, lid and C2; once a script printed them from /sys, QMP system_powerdown raises the
+# ACPI fixed power button, nobody reads it, so the kernel powers off.
+power_checks=(
+    "[ACPI] events enabled, power button on /dev/input|ACPI: GPEs finalized, fixed power button is an evdev device"
+    "[ACPI] AC adapter offline|AC adapter: _PSR read"
+    "[ACPI] battery BAT0: 75%, Discharging|battery: _BIX and _BST read"
+    "[ACPI] lid open|lid: _LID reported as SW_LID"
+    "[IDLE] states: C1 (ACPI HLT), C2 (ACPI IOPORT 0x614)|idle driver: _CST from the SSDT, I/O C2 with ARAT"
+    "OCARINA-POWER-SUPPLY BAT0 capacity=75 status=Discharging energy_now=36000000 AC online=0|/sys/class/power_supply in Linux units"
+    "OCARINA-CPUIDLE state1=C2|/sys/devices/system/cpu/cpu0/cpuidle lists the C2 state"
+    "[ACPI] power button pressed|ACPI: QMP system_powerdown raises the power button event"
+    "[POWER] no program reads the power button: shutting down|power button: kernel fallback when no program reads the key"
+    "[ACPI] entering S5 (power off)|power button: SIGTERM, SIGKILL, sync, then ACPI S5"
 )
 VENUS_DEVICE="virtio-vga-gl,blob=true,hostmem=1G,venus=true"
 
@@ -293,6 +409,7 @@ check_filesystem_images() {  # check_filesystem_images <directory>
     name="host e2fsck: whole-disk ext4 (sda)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sda.img"
     name="host e2fsck: lazy mkfs.ext4 volume after fill and delete (sdb)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-sdb.img"
     name="host e2fsck: ext4 written on a 4Kn disk (nvme1n1)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-4kn.img"
+    name="host e2fsck: ext4 with a 100000-entry htree and a 1 GiB file (vdd)" passes /usr/sbin/e2fsck -fn "$directory/filesystem-vdd.img"
     extract filesystem-nvme.img 2048 32768
     name="host e2fsck: ext4 after journal replay (nvme0n1p1)" passes /usr/sbin/e2fsck -fn "$partition"
     extract filesystem-nvme.img 34816 32768
@@ -304,8 +421,25 @@ check_filesystem_images() {  # check_filesystem_images <directory>
     else
         report FAIL "fsynced FAT file survives a QEMU kill"
     fi
+    if [ "$(LC_ALL=C.UTF-8 MTOOLS_SKIP_CHECK=1 "$(tool mtools)" -c mtype -i "$partition" "::Café.txt" 2>/dev/null)" = "café" ]; then
+        report PASS "host mtools reads the guest's UTF-16 long name Café.txt"
+    else
+        report FAIL "host mtools reads the guest's UTF-16 long name Café.txt"
+    fi
     rm -f "$partition"
     unset LD_LIBRARY_PATH
+}
+
+# FAT32 FAT[1] bit 27 is the clean-shutdown flag (fatgen103); the driver sets it when it syncs, so poweroff must leave it set.
+fat32_clean() {           # fat32_clean <image>
+    python3 - "$1" <<'PYTHON'
+import struct, sys
+with open(sys.argv[1], "rb") as image:
+    boot = image.read(512)
+    sector_size, reserved = struct.unpack_from("<HxH", boot, 11)
+    image.seek(sector_size * reserved + 4)
+    sys.exit(0 if struct.unpack("<I", image.read(4))[0] & 0x08000000 else 1)
+PYTHON
 }
 
 # The step-6 disks (glibc test program, busybox, ext4 + FAT32 images) build while the kernel compiles.
@@ -317,6 +451,10 @@ run_bounded "$work_directory/scheduler_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash 
 scheduler_disk_process=$!
 run_bounded "$work_directory/filesystem_disks" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_filesystem_disks.sh "$work_directory" >"$work_directory/filesystem_disks.log" 2>&1 &
 filesystem_disks_process=$!
+run_bounded "$work_directory/crash_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_crash_disk.sh "$work_directory" >"$work_directory/crash_disk.log" 2>&1 &
+crash_disk_process=$!
+run_bounded "$work_directory/acpi_tables" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_acpi_tables.sh "$work_directory" >"$work_directory/acpi_tables.log" 2>&1 &
+acpi_tables_process=$!
 # The step-13 Mesa disk builds in parallel too, and so does the probe for a host QEMU that can run Venus.
 run_bounded "$work_directory/mesa_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_mesa_disk.sh "$work_directory" >"$work_directory/mesa_disk.log" 2>&1 &
 mesa_disk_process=$!
@@ -334,12 +472,13 @@ venus_probe_process=$!
 
 echo "== 1. Build"
 make clean >/dev/null 2>&1
-if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_directory/build.log" 2>&1; then
+if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_directory/build.log" 2>&1 &&
+   make iso-test >>"$work_directory/build.log" 2>&1; then
     report PASS "kernel + userspace + ISO build"
 else
     report FAIL "kernel + userspace + ISO build"
     grep -E 'error' "$work_directory/build.log" | head -20
-    kill "$disks_process" "$memory_disk_process" "$scheduler_disk_process" "$filesystem_disks_process" "$wine_disk_process" 2>/dev/null
+    kill "$disks_process" "$memory_disk_process" "$scheduler_disk_process" "$filesystem_disks_process" "$acpi_tables_process" "$wine_disk_process" 2>/dev/null
     exit 1
 fi
 warning_count=$(grep 'warning:' "$work_directory/build.log" | grep -vc 'Clock skew')   # drvfs timestamps run slightly ahead of the WSL clock
@@ -354,18 +493,12 @@ make -j"$(nproc)" ubsan-iso >"$work_directory/ubsan_build.log" 2>&1 &   # UBSAN 
 ubsan_build_process=$!
 
 linux_compatibility_available=0
-if [ -f third_party/linux/source/.fetched ]; then
+if [ -f third_party/linux/source/.fetched ] && make linux-compatibility-fetch >/dev/null; then   # widens the checkout when a merge added Linux files
     if make -j"$(nproc)" linux-compatibility-iso >"$work_directory/linux_build.log" 2>&1; then
-        report PASS "Linux 6.18 virtio drivers and Wi-Fi stack build against the shim"
+        report PASS "Linux 6.18 virtio drivers, Wi-Fi stack and Wi-Fi drivers build against the shim"
         linux_compatibility_available=1
-        if make -j"$(nproc)" linux-compatibility-wifi-drivers >"$work_directory/wifi_drivers.log" 2>&1; then
-            report PASS "iwlwifi, rtw88, rtw89 and mt76 build against the shim (not linked yet)"
-        else
-            report FAIL "iwlwifi, rtw88, rtw89 and mt76 build against the shim (not linked yet)"
-            grep -E 'error' "$work_directory/wifi_drivers.log" | head -20
-        fi
     else
-        report FAIL "Linux 6.18 virtio drivers and Wi-Fi stack build against the shim"
+        report FAIL "Linux 6.18 virtio drivers, Wi-Fi stack and Wi-Fi drivers build against the shim"
         grep -E 'error' "$work_directory/linux_build.log" | head -20
     fi
 fi
@@ -373,6 +506,10 @@ stack_self_test_available=0
 if make iso-stack-self-test >"$work_directory/stack_build.log" 2>&1; then stack_self_test_available=1; fi
 faults_self_test_available=0
 if make iso-faults-self-test >"$work_directory/faults_build.log" 2>&1; then faults_self_test_available=1; fi
+crash_test_available=0
+if make iso-crash-test >"$work_directory/crash_build.log" 2>&1; then crash_test_available=1; fi
+uefi_variables_available=0
+if [ -f "$UEFI_CODE" ] && [ -f "$UEFI_VARIABLES_TEMPLATE" ]; then uefi_variables_available=1; fi
 virgl_available=0
 if [ -f "$FIRMWARE" ] && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-vga-gl"'; then virgl_available=1; fi
 
@@ -388,6 +525,7 @@ write_expected_lines "$work_directory/linux.expected" "${linux_compatibility_che
 write_expected_lines "$work_directory/wifi.expected" "${wifi_checks[@]}"
 write_expected_lines "$work_directory/interrupts.expected" "${interrupt_checks[@]}"
 write_expected_lines "$work_directory/virtio_sound.expected" "${virtio_sound_checks[@]}"
+write_expected_lines "$work_directory/power.expected" "${power_checks[@]}"
 virtio_sound_available=0
 if qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-sound-pci"'; then virtio_sound_available=1; fi
 disks_ready=0
@@ -397,30 +535,50 @@ if wait "$memory_disk_process"; then memory_disk_ready=1; fi
 echo "OCARINA-LEAK-TEST-" >"$work_directory/leak.expected"   # stops on OK or FAIL
 if [ "$memory_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/leak.log" "$LEAK_TIMEOUT_SECONDS" "$work_directory/leak.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M -nic none -vga virtio \
+        -machine pc -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 512M -nic none -vga virtio \
         -drive file="$work_directory/memory.img",if=ide,index=0,format=raw &
+    echo "OCARINA-PRESSURE-TEST-DONE" >"$work_directory/pressure.expected"
+    boot_until "$work_directory/pressure.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/pressure.expected" -- \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina-test.iso -m 256M -nic none \
+        -drive file="$work_directory/pressure.img",if=ide,index=0,format=raw \
+        -drive file="$work_directory/swap.img",if=ide,index=1,format=raw &
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
 if [ "$disks_ready" -eq 1 ]; then
+    boot_until_panic_screen "$work_directory/panic.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/panic.ppm" -- \
+        -machine pc -smp 2 -cdrom ocarina-test.iso -m 512M -nic none \
+        -drive file="$work_directory/panic.img",if=ide,index=0,format=raw &
     for image in ext4 fat32; do cp --sparse=always "$work_directory/$image.img" "$work_directory/ubsan-$image.img"; done
 fi
 if [ "$disks_ready" -eq 1 ]; then
     boot_until "$work_directory/abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina.iso -m 512M \
-        -netdev user,id=network0,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina-test.iso -m 512M -vga virtio \
+        -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
+fi
+# The GAP-4 test SSDTs (tools/test/acpi_test_tables.asl): _PSS and thermal zones in step 10, _CPC in step 4, a critical zone in step 18.
+thermal_table=() cppc_table=() critical_table=()
+acpi_tables_ready=0
+if wait "$acpi_tables_process"; then
+    acpi_tables_ready=1
+    thermal_table=(-acpitable file="$work_directory/acpi-thermal.aml")
+    cppc_table=(-acpitable file="$work_directory/acpi-cppc.aml")
+    critical_table=(-acpitable file="$work_directory/acpi-critical.aml")
+    write_expected_lines "$work_directory/thermal_shutdown.expected" "${thermal_shutdown_checks[@]}"
+    boot_until "$work_directory/thermal_shutdown.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/thermal_shutdown.expected" -- \
+        -machine q35 -m 512M -nic none -cdrom ocarina.iso "${critical_table[@]}" &
 fi
 scheduler_disk_ready=0
 if wait "$scheduler_disk_process"; then scheduler_disk_ready=1; fi
 write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]}"
 if [ "$scheduler_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
-        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 512M "${thermal_table[@]}" \
         -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
     write_expected_lines "$work_directory/drm_stress.expected" "${drm_stress_checks[@]}"
     boot_until "$work_directory/drm_stress.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/drm_stress.expected" -- \
-        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina.iso -m 512M -vga virtio \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 2G -vga none -device virtio-vga,max_hostmem=4G \
         -drive file="$work_directory/drm_stress.img",if=none,id=drm_stress0,format=raw -device ide-hd,drive=drm_stress0,bus=ide.0 &
 fi
 filesystem_disks_ready=0
@@ -430,8 +588,8 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
     for image in sda nvme vda vdb; do cp --sparse=always "$work_directory/filesystem-$image.img" "$work_directory/ubsan-filesystem-$image.img"; done
 fi
 if [ "$filesystem_disks_ready" -eq 1 ]; then
-    boot_until "$work_directory/filesystem.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
-        -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina.iso -m 512M -nic none \
+    boot_until "$work_directory/filesystem.log" "$FILESYSTEM_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina-test.iso -m 512M -nic none \
         -drive file="$work_directory/filesystem-sda.img",if=none,id=filesystem0,format=raw -device ide-hd,drive=filesystem0,bus=ide.0 \
         -drive file="$work_directory/filesystem-sdb.img",if=none,id=filesystem4,format=raw -device ide-hd,drive=filesystem4,bus=ide.1 \
         -drive file="$work_directory/filesystem-nvme.img",if=none,id=filesystem1,format=raw -device nvme,serial=ocarinafs,drive=filesystem1 \
@@ -440,13 +598,33 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -drive file="$work_directory/filesystem-64k.img",if=none,id=filesystem6,format=raw \
         -device nvme,serial=ocarina64k,drive=filesystem6,logical_block_size=65536,physical_block_size=65536 \
         -drive file="$work_directory/filesystem-vda.img",if=none,id=filesystem2,format=raw -device virtio-blk-pci,drive=filesystem2 \
-        -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 &
+        -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 \
+        -drive file="$work_directory/filesystem-vdc.img",if=none,id=filesystem7,format=raw -device virtio-blk-pci,drive=filesystem7 \
+        -drive file="$work_directory/filesystem-vdd.img",if=none,id=filesystem8,format=raw -device virtio-blk-pci,drive=filesystem8 &
 fi
 
 # Step 2 bounces the e1000 link over QMP once DHCP has a lease: the client must re-request it (INIT-REBOOT).
 qmp_when_ready "$work_directory/bios.log" "$work_directory/bios-qmp.socket" "[DHCP] eth0 (e1000): IP=" \
     '{"execute": "set_link", "arguments": {"name": "network0", "up": false}}' 2 \
     '{"execute": "set_link", "arguments": {"name": "network0", "up": true}}' &
+# Step 18: each boot panics once through sysrq, reboots, reads and removes the pstore record, then boots a payload with kexec.
+crash_disk_ready=0
+if wait "$crash_disk_process"; then crash_disk_ready=1; fi
+if [ "$crash_disk_ready" -eq 1 ] && [ "$crash_test_available" -eq 1 ]; then
+    write_expected_lines "$work_directory/crash_bios.expected" "${crash_bios_checks[@]}"
+    EXPECT_PANIC=1 boot_until "$work_directory/crash_bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/crash_bios.expected" -- \
+        -machine pc -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina-crash-test.iso -m 512M -nic none \
+        -drive file="$work_directory/crash.img",if=ide,index=0,format=raw &
+fi
+if [ "$crash_disk_ready" -eq 1 ] && [ "$crash_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ]; then
+    cp --sparse=always "$work_directory/crash.img" "$work_directory/crash-uefi.img"
+    cp "$UEFI_VARIABLES_TEMPLATE" "$work_directory/uefi-variables.fd"
+    write_expected_lines "$work_directory/crash_uefi.expected" "${crash_uefi_checks[@]}"
+    EXPECT_PANIC=1 boot_until "$work_directory/crash_uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/crash_uefi.expected" -- \
+        -machine q35 -smp 2 -m 512M -nic none -cdrom ocarina-crash-test.iso \
+        -drive if=pflash,format=raw,readonly=on,file="$UEFI_CODE" -drive if=pflash,format=raw,file="$work_directory/uefi-variables.fd" \
+        -drive file="$work_directory/crash-uefi.img",if=none,id=crash0,format=raw -device ide-hd,drive=crash0,bus=ide.0 &
+fi
 if [ "$stack_self_test_available" -eq 1 ]; then
     run_bounded "$work_directory/stack" "$STACK_SELF_TEST_TIMEOUT_SECONDS" qemu-system-x86_64 -machine pc -cpu "$PROTECTED_CPU" -m 512M -nic none \
         -cdrom ocarina-stack-self-test.iso -display none -no-reboot -serial file:"$work_directory/stack.log" >/dev/null 2>&1 &
@@ -468,7 +646,7 @@ boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/b
 boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/uefi.expected" -- \
     -machine q35 -cpu "$PROTECTED_CPU" -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
 boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/hardware.expected" -- \
-    -machine q35 -smp 4 -m 1G -cdrom ocarina.iso \
+    -machine q35 -smp 4 -m 6G -cdrom ocarina.iso "${cppc_table[@]}" \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
     -drive file="$work_directory/nvme.img",if=none,id=nvme0,format=raw -device nvme,serial=ocarina0,drive=nvme0 \
     -drive file="$work_directory/sata.img",if=none,id=sata0,format=raw -device ide-hd,drive=sata0,bus=ide.0 \
@@ -492,6 +670,13 @@ boot_until "$work_directory/interrupts.log" "$BOOT_TIMEOUT_SECONDS" "$work_direc
     -netdev user,id=network1 -device rtl8139,netdev=network1 \
     -netdev user,id=network2 -device e1000e,netdev=network2 \
     -audiodev none,id=audio0 -device intel-hda -device hda-duplex,audiodev=audio0 &
+if [ "$disks_ready" -eq 1 ] && [ "$acpi_tables_ready" -eq 1 ]; then
+    qmp_when_ready "$work_directory/power.log" "$work_directory/power-qmp.socket" "OCARINA-CPUIDLE" '{"execute": "system_powerdown"}' &
+    boot_until "$work_directory/power.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/power.expected" -- \
+        -machine q35 -cpu "$PROTECTED_CPU,+arat" -m 512M -cdrom ocarina-test.iso -nic none -qmp unix:"$work_directory/power-qmp.socket",server,nowait \
+        -acpitable file="$work_directory/acpi-power.aml" \
+        -drive file="$work_directory/power.img",if=none,id=powerdisk,format=raw -device ide-hd,drive=powerdisk,bus=ide.0 &
+fi
 if [ "$virtio_sound_available" -eq 1 ]; then
     boot_until "$work_directory/virtio_sound.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/virtio_sound.expected" -- \
         -machine q35 -m 512M -cdrom ocarina.iso -audiodev none,id=audio0 -device virtio-sound-pci,audiodev=audio0 &
@@ -505,7 +690,7 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
     boot_until "$work_directory/linux.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux.expected" -- \
         -machine q35 -m 512M -cdrom third_party/linux/build/ocarina-linux-compatibility.iso -device virtio-rng-pci &
     boot_until "$work_directory/wifi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wifi.expected" -- \
-        -machine q35 -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
+        -machine q35 -cpu "$PROTECTED_CPU" -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
         -drive file="$work_directory/wifi.img",if=none,id=wifi0,format=raw -device ide-hd,drive=wifi0,bus=ide.0 &
 fi
 wait "$venus_probe_process"
@@ -522,7 +707,7 @@ else
 fi
 if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 SDL_VIDEODRIVER=offscreen boot_until "$work_directory/mesa.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/mesa.expected" -- \
-        -machine q35 -bios "$FIRMWARE" -cdrom ocarina.iso -m 2G -vga none -device "$mesa_gpu_device" -display sdl,gl=on \
+        -machine q35 -bios "$FIRMWARE" -cdrom ocarina-test.iso -m 2G -vga none -device "$mesa_gpu_device" -display sdl,gl=on \
         -drive file="$work_directory/mesa.img",if=none,id=mesa0,format=raw -device ide-hd,drive=mesa0,bus=ide.0 &
 fi
 wine_disk_ready=0
@@ -537,8 +722,8 @@ ubsan_boots_started=0
 if wait "$ubsan_build_process"; then
     if [ "$disks_ready" -eq 1 ]; then
         boot_until "$work_directory/ubsan_abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-            -machine pc -cdrom ubsan/ocarina-ubsan.iso -m 512M \
-            -netdev user,id=network0,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
+            -machine pc -cdrom ubsan/ocarina-ubsan.iso -m 512M -vga virtio \
+            -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
             -drive file="$work_directory/ubsan-ext4.img",if=ide,index=0,format=raw \
             -drive file="$work_directory/ubsan-fat32.img",if=ide,index=1,format=raw &
     fi
@@ -582,8 +767,14 @@ fi
 echo "== 6. Linux ABI + filesystems (ext4 + FAT32 IDE disks, busybox, glibc ABI test)"
 if [ "$disks_ready" -eq 1 ]; then
     report_checks "$work_directory/abi.log" "${abi_checks[@]}"
-    grep -a 'OCARINA-ABI-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
+    grep -a -E 'OCARINA-(ABI|NET)-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
     expect_no_crash "$work_directory/abi.log" "no CPU exception (Linux ABI)"
+    if fat32_clean "$work_directory/fat32.img"; then report PASS "FAT32 clean flag set after poweroff -f"; else report FAIL "FAT32 clean flag set after poweroff -f"; fi
+    if "$(find "$work_directory/tools" -name fsck.fat -type f | head -1)" -n "$work_directory/fat32.img" >/dev/null 2>&1; then
+        report PASS "host fsck.fat: FAT32 volume clean after poweroff -f"
+    else
+        report FAIL "host fsck.fat: FAT32 volume clean after poweroff -f"
+    fi
 else
     report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
     tail -5 "$work_directory/disks.log"
@@ -602,6 +793,9 @@ if [ "$memory_disk_ready" -eq 1 ]; then
     report_checks "$work_directory/leak.log" "${leak_checks[@]}"
     expect_no_crash "$work_directory/leak.log" "no CPU exception (leak test)"
     grep -qF "OCARINA-LEAK-TEST-OK" "$work_directory/leak.log" || grep -E 'leak-test|LEAK' "$work_directory/leak.log" | tail -8
+    report_checks "$work_directory/pressure.log" "${pressure_checks[@]}"
+    expect_no_crash "$work_directory/pressure.log" "no CPU exception (memory pressure test, 256 MiB)"
+    grep -E '\[pressure\]|\[OOM\]|\[SWAP\]' "$work_directory/pressure.log" | tail -10
 else
     report FAIL "leak test disk image (see tools/test/make_memory_disk.sh)"
     tail -5 "$work_directory/memory_disk.log"
@@ -613,7 +807,7 @@ if [ "$scheduler_disk_ready" -eq 1 ]; then
     grep -ao 'OCARINA-SCHED-[A-Z]*-[A-Z]* .*' "$work_directory/scheduler.log" | sed 's/^/        /'
     expect_no_crash "$work_directory/scheduler.log" "no CPU exception (scheduler)"
     report_checks "$work_directory/drm_stress.log" "${drm_stress_checks[@]}"
-    grep -ao 'OCARINA-DRM-STRESS-[A-Z]* .*' "$work_directory/drm_stress.log" | sed 's/^/        /'
+    grep -ao 'OCARINA-DRM-[A-Z]*-[A-Z]* .*' "$work_directory/drm_stress.log" | sed 's/^/        /'
     expect_no_crash "$work_directory/drm_stress.log" "no CPU exception (DRM stress)"
 else
     report FAIL "scheduler test disk (see tools/test/make_scheduler_disk.sh)"
@@ -636,6 +830,7 @@ echo "== 12. Filesystems (q35: GPT on NVMe, MBR on virtio-blk, ext4 on AHCI; ext
 if [ "$filesystem_disks_ready" -eq 1 ]; then
     report_checks "$work_directory/filesystem.log" "${filesystem_checks[@]}"
     grep -ao 'OCARINA-[A-Z0-9-]*-FAIL.*' "$work_directory/filesystem.log" | sed 's/^/        /'
+    grep -ao '\[filesystem-test\].*' "$work_directory/filesystem.log" | tr -d '\r' | sed 's/^/        /'
     expect_no_crash "$work_directory/filesystem.log" "no CPU exception (filesystems)"
     check_filesystem_images "$work_directory"
 else
@@ -700,7 +895,50 @@ else
     tail -5 "$work_directory/faults_build.log"
 fi
 
-echo "== 18. Windows program through unmodified Wine (wine64 runs a mingw-w64 console hello.exe)"
+echo "== 18. Crash capture and kexec (sysrq panic, /sys/fs/pstore after the reboot, kexec_load + reboot(KEXEC))"
+if [ "$crash_disk_ready" -ne 1 ]; then
+    report FAIL "crash test disk (see tools/test/make_crash_disk.sh)"
+    tail -5 "$work_directory/crash_disk.log"
+elif [ "$crash_test_available" -ne 1 ]; then
+    report FAIL "crash test ISO build (make iso-crash-test)"
+    tail -5 "$work_directory/crash_build.log"
+else
+    report_checks "$work_directory/crash_bios.log" "${crash_bios_checks[@]}"
+    grep -a 'OCARINA-CRASH-TEST-FAIL' "$work_directory/crash_bios.log" | sed 's/^/        /'
+    if [ "$uefi_variables_available" -eq 1 ]; then
+        report_checks "$work_directory/crash_uefi.log" "${crash_uefi_checks[@]}"
+        grep -a 'OCARINA-CRASH-TEST-FAIL' "$work_directory/crash_uefi.log" | sed 's/^/        /'
+    else
+        echo "  SKIP UEFI crash capture: no $UEFI_CODE or $UEFI_VARIABLES_TEMPLATE"
+    fi
+fi
+
+echo "== 19. Kernel panic diagnostics (sysrq crash: registers, call trace, panic screen)"
+if [ "$disks_ready" -eq 1 ]; then
+    report_checks "$work_directory/panic.log" "${panic_checks[@]}"
+    expect_panic_screen "$work_directory/panic.ppm" "panic report drawn on the framebuffer"
+else
+    report FAIL "panic test disk (see tools/test/make_linux_disks.sh)"
+fi
+
+echo "== 20. ACPI power button and power-off (q35: QMP system_powerdown)"
+if [ "$disks_ready" -eq 1 ] && [ "$acpi_tables_ready" -eq 1 ]; then
+    report_checks "$work_directory/power.log" "${power_checks[@]}"
+    expect_no_crash "$work_directory/power.log" "no CPU exception (ACPI events)"
+else
+    report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
+fi
+
+echo "== 21. Thermal shutdown (test SSDT: a zone above _CRT)"
+if [ "$acpi_tables_ready" -eq 1 ]; then
+    report_checks "$work_directory/thermal_shutdown.log" "${thermal_shutdown_checks[@]}"
+    expect_no_crash "$work_directory/thermal_shutdown.log" "no CPU exception (thermal shutdown)"
+else
+    report FAIL "ACPI test tables (see tools/test/make_acpi_tables.sh)"
+    tail -5 "$work_directory/acpi_tables.log"
+fi
+
+echo "== 22. Windows program through unmodified Wine (wine64 runs a mingw-w64 console hello.exe)"
 if [ "$wine_disk_ready" -eq 1 ]; then
     expect_line "$work_directory/wine.log" "OCARINA-WINE-HELLO-OK" "Wine: wineserver starts, ntdll and kernel32 load, hello.exe writes to the console"
     expect_no_crash "$work_directory/wine.log" "no CPU exception (Wine)"

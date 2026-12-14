@@ -2,6 +2,7 @@
 #include "host_kernel.h"
 #include "mm/dma.h"
 #include "mm/heap.h"
+#include "mm/pmm.h"
 #include <stdlib.h>
 
 typedef struct allocation {
@@ -41,3 +42,7 @@ int dma_allocate_tagged(uint64_t page_count, dma_buffer_t *buffer, memory_tag_t 
     buffer->physical_address = (uint64_t)(uintptr_t)buffer->virtual_address;   /* the memory disk reads it back as a pointer */
     return buffer->virtual_address != NULL;
 }
+
+#define HOST_RAM_PAGES (512u * 256u)   /* the 512 MiB the test boots use */
+
+size_t pmm_total_pages(void) { return HOST_RAM_PAGES; }

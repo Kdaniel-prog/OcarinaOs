@@ -201,6 +201,12 @@ int wake_up_process(struct task_struct *task)
     return was_sleeping;
 }
 
+/* EEVDF has no real-time classes: the strongest fair weight is the nearest to SCHED_FIFO. */
+void sched_set_fifo_low(struct task_struct *task)
+{
+    linux_compatibility_thread_set_nice(shim_task_of(task)->kernel_thread, MIN_NICE);
+}
+
 /* Softirqs run in their own threads here, so re-enabling bottom halves has nothing to run. */
 void __local_bh_enable_ip(unsigned long instruction_pointer, unsigned int count)
 {

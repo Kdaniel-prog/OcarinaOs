@@ -6,6 +6,7 @@
 #include <linux/string.h>
 #include <linux/sprintf.h>
 #include <linux/list.h>
+#include <linux/interrupt.h>
 #include <linux/errno.h>
 #include "internal.h"
 
@@ -118,6 +119,14 @@ static void driver_detach(struct device *dev)
     dev->driver = NULL;
 }
 
+static void device_attach_first_driver(struct bus_private *private, struct device *dev)
+{
+    struct driver_private *driver;
+    list_for_each_entry(driver, &private->drivers, bus_entry)
+        if (linux_compatibility_driver_attach(dev, driver->driver))
+            return;
+}
+
 int device_add(struct device *dev)
 {
     if (!dev->p) {
@@ -140,11 +149,8 @@ int device_add(struct device *dev)
     get_device(dev->parent);
     struct bus_private *private = dev->bus ? bus_private_find(dev->bus) : NULL;
     if (private) {
-        struct driver_private *driver;
         list_add_tail(&dev->p->bus_entry, &private->devices);
-        list_for_each_entry(driver, &private->drivers, bus_entry)
-            if (linux_compatibility_driver_attach(dev, driver->driver))
-                break;
+        device_attach_first_driver(private, dev);
     }
     return 0;
 }
@@ -243,6 +249,24 @@ int device_bind_driver(struct device *dev)
 void device_release_driver(struct device *dev)
 {
     driver_detach(dev);
+}
+
+int device_reprobe(struct device *dev)
+{
+    struct bus_private *private = dev->bus ? bus_private_find(dev->bus) : NULL;
+    driver_detach(dev);
+    if (private)
+        device_attach_first_driver(private, dev);
+    return 0;
+}
+
+/* There is no uevent socket or udev here, so the event has no listener and is dropped, as in Linux without one. */
+int kobject_uevent_env(struct kobject *kobj, enum kobject_action action, char *envp_ext[])
+{
+    (void)kobj;
+    (void)action;
+    (void)envp_ext;
+    return 0;
 }
 
 /* Classes only group devices in sysfs, which does not exist here. */
@@ -426,4 +450,77 @@ static void devres_release_all(struct device *dev)
             node->action(node->action_data);
         kfree(node);
     }
+}
+
+char *devm_kasprintf(struct device *dev, gfp_t flags, const char *format, ...)
+{
+    va_list arguments, measure;
+    va_start(arguments, format);
+    va_copy(measure, arguments);
+    int length = vsnprintf(NULL, 0, format, measure);
+    va_end(measure);
+    char *text = devm_kmalloc(dev, length + 1, flags);
+    if (text)
+        vsnprintf(text, length + 1, format, arguments);
+    va_end(arguments);
+    return text;
+}
+
+void *devm_kmemdup(struct device *dev, const void *source, size_t length, gfp_t flags)
+{
+    void *copy = devm_kmalloc(dev, length, flags);
+    if (copy)
+        memcpy(copy, source, length);
+    return copy;
+}
+
+struct devm_irq {
+    unsigned int irq;
+    void        *dev_id;
+};
+
+static void devm_irq_release(void *data)
+{
+    struct devm_irq *request = data;
+    free_irq(request->irq, request->dev_id);
+    kfree(request);
+}
+
+int devm_request_threaded_irq(struct device *dev, unsigned int irq, irq_handler_t handler, irq_handler_t thread_fn,
+                              unsigned long irqflags, const char *devname, void *dev_id)
+{
+    struct devm_irq *request = kmalloc(sizeof(*request), GFP_KERNEL);
+    if (!request)
+        return -ENOMEM;
+    int error = request_threaded_irq(irq, handler, thread_fn, irqflags, devname, dev_id);
+    if (error) {
+        kfree(request);
+        return error;
+    }
+    request->irq = irq;
+    request->dev_id = dev_id;
+    error = __devm_add_action(dev, devm_irq_release, request, devname);
+    if (error)
+        devm_irq_release(request);
+    return error;
+}
+
+void devm_free_irq(struct device *dev, unsigned int irq, void *dev_id)
+{
+    struct devres_node *node, *found = NULL;
+    unsigned long irq_flags;
+    spin_lock_irqsave(&dev->devres_lock, irq_flags);
+    list_for_each_entry(node, &dev->devres_head, entry) {
+        struct devm_irq *request = node->action_data;
+        if (node->action == devm_irq_release && request->irq == irq && request->dev_id == dev_id) {
+            list_del(&node->entry);
+            found = node;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&dev->devres_lock, irq_flags);
+    if (WARN_ON(!found))
+        return;
+    devm_irq_release(found->action_data);
+    kfree(found);
 }

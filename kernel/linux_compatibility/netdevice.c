@@ -6,6 +6,7 @@
 #include <linux/notifier.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/random.h>
 #include <net/net_namespace.h>
 #include <net/netns/generic.h>
 #include <net/gro.h>
@@ -161,6 +162,7 @@ struct net_device *alloc_netdev_mqs(int private_size, const char *name, unsigned
     refcount_set(&dev->dev_refcnt, 1);
     INIT_LIST_HEAD(&dev->dev_list);
     INIT_LIST_HEAD(&dev->unreg_list);
+    INIT_LIST_HEAD(&dev->napi_list);
     __hw_addr_init(&dev->uc);
     __hw_addr_init(&dev->mc);
     __hw_addr_init(&dev->dev_addrs);
@@ -173,6 +175,7 @@ struct net_device *alloc_netdev_mqs(int private_size, const char *name, unsigned
 
 void free_netdev(struct net_device *dev)
 {
+    free_percpu(dev->lstats);   // one union for every statistics type
     kfree(dev->_tx);
     kfree(container_of(dev, struct shim_net_device, device));
 }
@@ -228,6 +231,27 @@ static void netdev_index_release(struct net_device *dev)
     xa_erase(&netdevs_by_index, dev->ifindex);
 }
 
+/* The per-CPU statistics the driver asked for, as register_netdevice allocates them (net/core/dev.c). */
+static int netdev_alloc_statistics(struct net_device *dev)
+{
+    switch (dev->pcpu_stat_type) {
+    case NETDEV_PCPU_STAT_NONE:
+        return 0;
+    case NETDEV_PCPU_STAT_LSTATS:
+        dev->lstats = netdev_alloc_pcpu_stats(struct pcpu_lstats);
+        break;
+    case NETDEV_PCPU_STAT_TSTATS:
+        dev->tstats = netdev_alloc_pcpu_stats(struct pcpu_sw_netstats);
+        break;
+    case NETDEV_PCPU_STAT_DSTATS:
+        dev->dstats = netdev_alloc_pcpu_stats(struct pcpu_dstats);
+        break;
+    default:
+        return -EINVAL;
+    }
+    return dev->lstats ? 0 : -ENOMEM;
+}
+
 int register_netdevice(struct net_device *dev)
 {
     if (strchr(dev->name, '%')) {
@@ -242,7 +266,9 @@ int register_netdevice(struct net_device *dev)
         if (error)
             return error;
     }
-    int error = netdev_index_assign(dev);
+    int error = netdev_alloc_statistics(dev);   // free_netdev frees them, also after a failed registration
+    if (!error)
+        error = netdev_index_assign(dev);
     if (!error) {
         error = notifier_to_errno(call_netdevice_notifiers(NETDEV_POST_INIT, dev));   // cfg80211 sets wdev->netdev here
         if (error)
@@ -494,7 +520,9 @@ int __dev_queue_xmit(struct sk_buff *skb, struct net_device *subordinate)
     }
     if (operations->ndo_select_queue)
         skb_set_queue_mapping(skb, operations->ndo_select_queue(dev, skb, NULL));
+    local_bh_disable();   // drivers transmit in softirq context, as under Linux rcu_read_lock_bh()
     netdev_tx_t result = operations->ndo_start_xmit(skb, dev);
+    local_bh_enable();
     if (result == NETDEV_TX_BUSY) {
         // A device without a qdisc that asks to requeue loses the frame, as in Linux __dev_queue_xmit.
         kfree_skb(skb);
@@ -597,4 +625,43 @@ void netdev_err(const struct net_device *dev, const char *format, ...)
     message.va = &arguments;
     printk(KERN_ERR "net %s: %pV", dev->name, &message);
     va_end(arguments);
+}
+
+/* Suspend and resume of the device behind a netdev, as in net/core/dev.c (no transmit watchdog here). */
+void netif_device_detach(struct net_device *dev)
+{
+    if (test_and_clear_bit(__LINK_STATE_PRESENT, &dev->state) && netif_running(dev))
+        netif_tx_stop_all_queues(dev);
+}
+
+void netif_device_attach(struct net_device *dev)
+{
+    if (!test_and_set_bit(__LINK_STATE_PRESENT, &dev->state) && netif_running(dev))
+        netif_tx_wake_all_queues(dev);
+}
+
+/* Devices have no qdisc here, so waking a queue only lets the stack hand it frames again. */
+void netif_tx_wake_queue(struct netdev_queue *dev_queue)
+{
+    clear_bit(__QUEUE_STATE_DRV_XOFF, &dev_queue->state);
+}
+
+void netif_tx_stop_all_queues(struct net_device *dev)
+{
+    for (unsigned int index = 0; index < dev->num_tx_queues; index++)
+        netif_tx_stop_queue(netdev_get_tx_queue(dev, index));
+}
+
+/* The key is random per boot and shared by every device, as in Linux. */
+u8 netdev_rss_key[NETDEV_RSS_KEY_LEN] __read_mostly;
+
+void netdev_rss_key_fill(void *buffer, size_t length)
+{
+    static bool seeded;
+    BUG_ON(length > sizeof(netdev_rss_key));
+    if (!seeded) {
+        get_random_bytes(netdev_rss_key, sizeof(netdev_rss_key));
+        seeded = true;
+    }
+    memcpy(buffer, netdev_rss_key, length);
 }

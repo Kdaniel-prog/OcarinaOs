@@ -1,11 +1,12 @@
-/* kernel/drm/drm_private.h — state shared by the DRM core, GEM, KMS and virtio-gpu ioctl files (see docs/drivers/graphics.md). */
+/* kernel/drm/drm_private.h — state shared by the DRM core, GEM, KMS and the GPU driver (see docs/drivers/graphics.md). */
 #pragma once
 #include <stdint.h>
 #include "vfs/vfs.h"
 #include "lib/id_table.h"
 #include "lib/sleep_lock.h"
 #include "drm_uapi.h"
-#include "display/virtio_gpu.h"
+#include "mm/page_runs.h"
+#include "device/device.h"
 #include "linux/linux_uapi.h"
 #include "linux/wait.h"
 
@@ -18,8 +19,25 @@
 #define DRM_DIMENSION_MIN     32
 #define DRM_DIMENSION_MAX     8192
 #define MICROSECONDS_PER_SECOND 1000000ULL
+#define DRM_COMMAND_END       0xA0             /* driver ioctls use numbers DRM_COMMAND_BASE..DRM_COMMAND_END-1 */
+#define DRM_IOCTL_RENDER_ALLOW  1              /* Linux DRM_RENDER_ALLOW */
+#define DRM_IOCTL_MASTER        2              /* Linux DRM_MASTER: only the current master may call it */
 
 typedef struct drm_file drm_file_t;
+
+typedef int64_t (*drm_ioctl_handler_t)(drm_file_t *file, void *data);
+typedef struct {
+    uint32_t request;
+    drm_ioctl_handler_t handler;
+    uint32_t flags;
+} drm_ioctl_descriptor_t;
+
+typedef struct { uint32_t x, y, width, height; } drm_rectangle_t;
+
+typedef struct {
+    uint32_t width, height;                            /* preferred mode */
+    uint32_t width_millimeters, height_millimeters;    /* 0 if unknown */
+} drm_display_t;
 
 /* One GEM handle: which file names the object, and with which number (Linux drm_vma_node_allow). */
 typedef struct gem_handle_link {
@@ -35,7 +53,7 @@ typedef struct gem_object {
     uint32_t reference_count;        /* handles, framebuffers, dma-buf files and mappings, running ioctls */
     drm_file_t *owner;               /* creator, charged for the object until it is freed */
     gem_handle_link_t *handles;      /* every file handle that names the object */
-    virtio_gpu_memory_runs_t guest_memory;   /* guest pages in contiguous runs (scatter-gather); empty for host blobs */
+    page_runs_t guest_memory;   /* guest pages in contiguous runs (scatter-gather); empty for host blobs */
     uint64_t host_visible_address;   /* where a mapped host blob sits in the host-visible region */
     uint64_t size;
     uint64_t last_fence_id;
@@ -47,6 +65,15 @@ typedef struct gem_object {
     int      is_3d;
     vnode_t  dma_buf;                /* PRIME export node; its open files and all mappings hold references */
 } gem_object_t;
+
+typedef struct {
+    uint32_t id;
+    drm_file_t *owner;            /* NULL for the firmware framebuffer */
+    gem_object_t *object;         /* NULL for the firmware framebuffer */
+    uint32_t resource_id;
+    uint32_t width, height, pitch, pixel_format;
+    int host_owns_contents;       /* 3D resource: flush only, no guest-to-host copy */
+} drm_framebuffer_t;
 
 /* DRM state of one open file of card0 or renderD128 (Linux struct drm_file + virtio_gpu_fpriv). */
 struct drm_file {
@@ -70,6 +97,37 @@ struct drm_file {
     uint32_t event_count;
     linux_wait_queue_t event_queue;   /* woken when an event is queued */
 };
+
+/* Linux struct drm_driver: everything the DRM core needs from the GPU driver. */
+typedef struct {
+    const char *name, *date, *description;
+    int32_t version_major, version_minor, version_patchlevel;
+    const drm_ioctl_descriptor_t *ioctls;      /* the driver's ioctl number n sits at ioctls[n - DRM_COMMAND_BASE] */
+    uint32_t ioctl_count;
+    uint32_t firmware_resource_id;             /* resource that shows the boot framebuffer */
+    int      (*probe)(void);
+    device_t *(*device)(void);   /* the driver's device, the parent of drm/card0 in /sys */
+    void     (*display)(drm_display_t *display);
+    int64_t  (*file_open)(drm_file_t *file);
+    void     (*file_release)(drm_file_t *file);
+    uint32_t (*resource_id_allocate)(void);
+    int      (*dumb_create)(gem_object_t *object, uint32_t width, uint32_t height);
+    int      (*object_backing_attach)(gem_object_t *object);
+    int64_t  (*object_open)(drm_file_t *file, gem_object_t *object);
+    void     (*object_close)(drm_file_t *file, gem_object_t *object);
+    void     (*object_free)(gem_object_t *object);
+    int      (*scanout_set)(uint32_t resource_id, const drm_rectangle_t *rectangle);    /* resource 0 disables */
+    int      (*framebuffer_flush)(const drm_framebuffer_t *framebuffer, const drm_rectangle_t *rectangle);
+} drm_driver_t;
+
+/* Linux struct drm_device: the one GPU behind card0 and renderD128. */
+typedef struct {
+    const drm_driver_t *driver;
+    drm_file_t *master;           /* Linux dev->master: the one primary-node file allowed to modeset */
+    id_table_t magic_map;         /* Linux master->magic_map: GET_MAGIC tokens waiting for AUTH_MAGIC */
+} drm_device_t;
+
+extern drm_device_t drm_device;
 
 /* drm.c: helpers, files, events */
 void drm_copy(void *destination, const void *source, uint64_t length);
@@ -114,20 +172,5 @@ int64_t drm_mode_rmfb(drm_file_t *file, void *data);
 int64_t drm_mode_page_flip(drm_file_t *file, void *data);
 int64_t drm_mode_dirtyfb(drm_file_t *file, void *data);
 
-/* drm_virtgpu.c: virtio-gpu driver ioctls and object callbacks (Linux virtgpu_ioctl.c, virtgpu_gem.c) */
-int64_t virtgpu_object_open(drm_file_t *file, gem_object_t *object);
-void virtgpu_object_close(drm_file_t *file, gem_object_t *object);
-void virtgpu_object_free(gem_object_t *object);
-int64_t virtgpu_file_open(drm_file_t *file);
-void virtgpu_file_release(drm_file_t *file);
-int64_t virtgpu_map(drm_file_t *file, void *data);
-int64_t virtgpu_execbuffer(drm_file_t *file, void *data);
-int64_t virtgpu_getparam(drm_file_t *file, void *data);
-int64_t virtgpu_resource_create(drm_file_t *file, void *data);
-int64_t virtgpu_resource_info(drm_file_t *file, void *data);
-int64_t virtgpu_transfer_from_host(drm_file_t *file, void *data);
-int64_t virtgpu_transfer_to_host(drm_file_t *file, void *data);
-int64_t virtgpu_wait(drm_file_t *file, void *data);
-int64_t virtgpu_get_caps(drm_file_t *file, void *data);
-int64_t virtgpu_context_init(drm_file_t *file, void *data);
-int64_t virtgpu_resource_create_blob(drm_file_t *file, void *data);
+/* drm_virtgpu.c: the virtio-gpu driver (Linux virtgpu_drv.c, virtgpu_ioctl.c, virtgpu_gem.c) */
+extern const drm_driver_t virtgpu_driver;

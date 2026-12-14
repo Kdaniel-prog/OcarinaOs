@@ -1,0 +1,6 @@
+/* kernel/linux/process_files.h — Linux /proc files about processes and memory policy (see docs/linux-abi.md). */
+#pragma once
+#include "../../kernel/vfs/vfs.h"
+
+/* Adds the files to the /proc tree that procfs_init built. */
+void linux_process_files_initialize(vnode_t *proc_directory);

@@ -1,4 +1,4 @@
-/* Console Windows program for smoke step 18: built with mingw-w64, run by unmodified Wine (docs/testing.md). */
+/* Console Windows program for smoke step 22: built with mingw-w64, run by unmodified Wine (docs/testing.md). */
 #include <stdio.h>
 
 int main(void)

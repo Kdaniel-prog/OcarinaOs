@@ -2,6 +2,10 @@
 #include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/errno.h>
+#include <linux/bitfield.h>
+#include <linux/delay.h>
+#include <linux/io.h>
+#include <linux/mutex.h>
 #include "kernel_bridge.h"
 #include "internal.h"
 
@@ -9,6 +13,10 @@
 #define PCI_BAR_PREFETCHABLE  0x08
 #define PCI_CAPABILITY_LIST_LIMIT 48   /* drivers/pci/pci.h PCI_FIND_CAP_TTL: guards against looped lists */
 #define PCI_IRQ_BASE              32   /* Linux interrupt number of delegated PCI device 0; 0 means none */
+#define PCI_FLR_DELAY_MILLISECONDS   100  /* PCIe 6.0 sec 6.6.2: wait this long after an FLR before the first access */
+#define PCI_FLR_ATTEMPTS             10
+#define PCI_HEADER_DWORDS            16
+#define PCI_D3HOT_DELAY_MILLISECONDS 10   /* PCI PM 1.2 recovery time around D3hot (drivers/pci/pci.h PCI_PM_D3HOT_WAIT) */
 
 /* What the shim keeps next to each delegated struct pci_dev. */
 struct shim_pci_device {
@@ -16,7 +24,13 @@ struct shim_pci_device {
     struct pci_bus bus;
     int            ocarina_index;
     int            claimed_bars;
+    void __iomem  *iomap_table[PCI_STD_NUM_BARS];   /* pcim_iomap_table */
 };
+
+/* The live delegated devices by OcarinaOs PCI index; a slot is empty until the device is created and after it is removed. */
+static struct shim_pci_device **registered_devices;
+static int registered_device_count;
+static DEFINE_MUTEX(rescan_remove_mutex);
 
 static int ocarina_index(const struct pci_dev *pdev)
 {
@@ -27,6 +41,18 @@ static int ocarina_index(const struct pci_dev *pdev)
 static const struct pci_device_id delegated_devices[] = {
     { PCI_DEVICE(PCI_VENDOR_ID_REDHAT_QUMRANET, 0x1005) },  /* virtio-rng, transitional */
     { PCI_DEVICE(PCI_VENDOR_ID_REDHAT_QUMRANET, 0x1044) },  /* virtio-rng, modern */
+    { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0xc822) },          /* rtw88: RTL8822CE */
+    { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0xc82f) },          /* rtw88: RTL8822CE */
+    { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0x8852) },          /* rtw89: RTL8852AE */
+    { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0xa85a) },          /* rtw89: RTL8852AE */
+    { PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7961) },         /* mt76: MT7921E */
+    { PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7922) },         /* mt76: MT7922 */
+    { PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x0608) },         /* mt76: MT7921E variant */
+    { PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x0616) },         /* mt76: MT7922 variant */
+    { PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7920) },         /* mt76: MT7920 */
+    /* iwlwifi: every Intel wireless network controller (class 0x0280); its own ID table picks the chips it supports. */
+    { .vendor = PCI_VENDOR_ID_INTEL, .device = PCI_ANY_ID, .subvendor = PCI_ANY_ID, .subdevice = PCI_ANY_ID,
+      .class = PCI_CLASS_NETWORK_OTHER << 8, .class_mask = 0xffff00 },
     { 0 }
 };
 
@@ -39,7 +65,7 @@ static bool pci_id_matches(const struct pci_device_id *id, const struct pci_dev 
            !((id->class ^ pdev->class) & id->class_mask);
 }
 
-static const struct pci_device_id *pci_device_id_match(const struct pci_device_id *ids, const struct pci_dev *pdev)
+const struct pci_device_id *pci_match_id(const struct pci_device_id *ids, struct pci_dev *pdev)
 {
     for (; ids && (ids->vendor || ids->subvendor || ids->class_mask); ids++)
         if (pci_id_matches(ids, pdev))
@@ -49,7 +75,7 @@ static const struct pci_device_id *pci_device_id_match(const struct pci_device_i
 
 static int pci_bus_match(struct device *dev, const struct device_driver *driver)
 {
-    return pci_device_id_match(to_pci_driver(driver)->id_table, to_pci_dev(dev)) != NULL;
+    return pci_match_id(to_pci_driver(driver)->id_table, to_pci_dev(dev)) != NULL;
 }
 
 static int pci_device_probe(struct device *dev)
@@ -57,7 +83,7 @@ static int pci_device_probe(struct device *dev)
     struct pci_dev *pdev = to_pci_dev(dev);
     struct pci_driver *driver = to_pci_driver(dev->driver);
     pdev->driver = driver;
-    int error = driver->probe(pdev, pci_device_id_match(driver->id_table, pdev));
+    int error = driver->probe(pdev, pci_match_id(driver->id_table, pdev));
     if (error)
         pdev->driver = NULL;
     return error;
@@ -84,6 +110,7 @@ int __pci_register_driver(struct pci_driver *driver, struct module *owner, const
     driver->driver.bus = &pci_bus_type;
     driver->driver.owner = owner;
     driver->driver.mod_name = module_name;
+    pr_info("pci: driver %s registered\n", driver->name);
     return driver_register(&driver->driver);
 }
 
@@ -348,6 +375,10 @@ static void pci_device_create(int index)
     pdev->pm_cap = pci_find_capability(pdev, PCI_CAP_ID_PM);
     pdev->msi_cap = pci_find_capability(pdev, PCI_CAP_ID_MSI);
     pdev->msix_cap = pci_find_capability(pdev, PCI_CAP_ID_MSIX);
+    pdev->pcie_cap = pci_find_capability(pdev, PCI_CAP_ID_EXP);
+    if (pdev->pcie_cap)
+        pci_read_config_word(pdev, pdev->pcie_cap + PCI_EXP_FLAGS, &pdev->pcie_flags_reg);
+    spin_lock_init(&pdev->pcie_cap_lock);
     pdev->dma_mask = DMA_BIT_MASK(32);
     pdev->dev.dma_mask = &pdev->dma_mask;
     pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
@@ -362,27 +393,290 @@ static void pci_device_create(int index)
     printk(KERN_INFO "pci %s: [%04x:%04x] delegated to Linux drivers\n", pci_name(pdev), pdev->vendor, pdev->device);
     if (device_add(&pdev->dev))
         put_device(&pdev->dev);
+    else
+        registered_devices[index] = shim;
+}
+
+/* Creates every delegated device that is not registered yet; returns how many. */
+static int pci_devices_create_missing(void)
+{
+    int created = 0;
+    for (int index = 0; index < registered_device_count; index++) {
+        struct shim_pci_device probe_identity = { .ocarina_index = index };
+        u32 class_revision;
+        if (registered_devices[index])
+            continue;
+        pci_read_config_word(&probe_identity.pci, PCI_VENDOR_ID, &probe_identity.pci.vendor);
+        pci_read_config_word(&probe_identity.pci, PCI_DEVICE_ID, &probe_identity.pci.device);
+        pci_read_config_dword(&probe_identity.pci, PCI_REVISION_ID, &class_revision);
+        probe_identity.pci.class = class_revision >> 8;
+        if (!pci_match_id(delegated_devices, &probe_identity.pci))
+            continue;
+        pci_device_create(index);
+        created += registered_devices[index] != NULL;
+    }
+    return created;
 }
 
 int linux_compatibility_pci_discover(void)
 {
-    int delegated = 0;
     if (bus_register(&pci_bus_type))
         return 0;
-    for (int index = 0; index < linux_compatibility_pci_device_count(); index++) {
-        struct shim_pci_device probe_identity = { .ocarina_index = index };
-        pci_read_config_word(&probe_identity.pci, PCI_VENDOR_ID, &probe_identity.pci.vendor);
-        pci_read_config_word(&probe_identity.pci, PCI_DEVICE_ID, &probe_identity.pci.device);
-        if (!pci_device_id_match(delegated_devices, &probe_identity.pci))
-            continue;
-        pci_device_create(index);
-        delegated++;
-    }
-    return delegated;
+    registered_device_count = linux_compatibility_pci_device_count();
+    registered_devices = kcalloc(registered_device_count, sizeof(*registered_devices), GFP_KERNEL);
+    return registered_devices ? pci_devices_create_missing() : 0;
 }
 
 int linux_compatibility_pci_index_of_irq(unsigned int irq)
 {
     int index = (int)irq - PCI_IRQ_BASE;
     return irq >= PCI_IRQ_BASE && index < linux_compatibility_pci_device_count() ? index : -1;
+}
+
+/* Capability version 2 implements every register; version 1 ends after the link registers (endpoints have no others). */
+static bool pcie_register_implemented(struct pci_dev *pdev, int position)
+{
+    return pci_is_pcie(pdev) && ((pcie_caps_reg(pdev) & PCI_EXP_FLAGS_VERS) > 1 || position < PCI_EXP_SLTCAP);
+}
+
+int pcie_capability_read_word(struct pci_dev *pdev, int position, u16 *value)
+{
+    *value = 0;
+    if (position & 1)
+        return PCIBIOS_BAD_REGISTER_NUMBER;
+    if (!pcie_register_implemented(pdev, position))
+        return 0;   // unimplemented registers read as zero, as drivers/pci/access.c reports them
+    return pci_read_config_word(pdev, pci_pcie_cap(pdev) + position, value);
+}
+
+int pcie_capability_clear_and_set_word_unlocked(struct pci_dev *pdev, int position, u16 clear, u16 set)
+{
+    u16 value;
+    int error = pcie_capability_read_word(pdev, position, &value);
+    if (error || !pcie_register_implemented(pdev, position))
+        return error;
+    return pci_write_config_word(pdev, pci_pcie_cap(pdev) + position, (value & ~clear) | set);
+}
+
+int pcie_capability_clear_and_set_word_locked(struct pci_dev *pdev, int position, u16 clear, u16 set)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&pdev->pcie_cap_lock, flags);
+    int error = pcie_capability_clear_and_set_word_unlocked(pdev, position, clear, set);
+    spin_unlock_irqrestore(&pdev->pcie_cap_lock, flags);
+    return error;
+}
+
+/* D0 to D3hot through the PM capability; D3cold needs ACPI power resources and is treated as D3hot. */
+int pci_set_power_state(struct pci_dev *pdev, pci_power_t state)
+{
+    u16 control;
+    if (state > PCI_D3hot)
+        state = PCI_D3hot;
+    if (!pdev->pm_cap)
+        return state == PCI_D0 ? 0 : -EIO;
+    if (pdev->current_state == state)
+        return 0;
+    pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &control);
+    control = (control & ~PCI_PM_CTRL_STATE_MASK) | (__force u16)state;
+    pci_write_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, control);
+    if (state == PCI_D3hot || pdev->current_state == PCI_D3hot)
+        msleep(PCI_D3HOT_DELAY_MILLISECONDS);
+    pdev->current_state = state;
+    return 0;
+}
+
+bool pci_pme_capable(struct pci_dev *pdev, pci_power_t state)
+{
+    u16 capabilities;
+    if (!pdev->pm_cap)
+        return false;
+    pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_PMC, &capabilities);
+    return FIELD_GET(PCI_PM_CAP_PME_MASK, capabilities) & BIT((__force int)state);
+}
+
+int pci_enable_wake(struct pci_dev *pdev, pci_power_t state, bool enable)
+{
+    u16 control;
+    if (!pdev->pm_cap)
+        return enable ? -EINVAL : 0;
+    if (enable && !pci_pme_capable(pdev, state))
+        return -EINVAL;
+    pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &control);
+    control = enable ? control | PCI_PM_CTRL_PME_ENABLE : control & ~PCI_PM_CTRL_PME_ENABLE;
+    pci_write_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, control | PCI_PM_CTRL_PME_STATUS);   // the status bit is write-1-to-clear
+    return 0;
+}
+
+static struct shim_pci_device *shim_of(struct pci_dev *pdev)
+{
+    return container_of(pdev, struct shim_pci_device, pci);
+}
+
+struct pci_dev *pci_dev_get(struct pci_dev *pdev)
+{
+    if (pdev)
+        get_device(&pdev->dev);
+    return pdev;
+}
+
+void pci_dev_put(struct pci_dev *pdev)
+{
+    if (pdev)
+        put_device(&pdev->dev);
+}
+
+/* The next registered device after 'from' (or the first) that passes the test; drops the reference on 'from'. */
+static struct pci_dev *pci_device_find_after(struct pci_dev *from, bool (*matches)(const struct pci_dev *pdev, const void *key),
+                                             const void *key)
+{
+    for (int index = from ? shim_of(from)->ocarina_index + 1 : 0; index < registered_device_count; index++) {
+        struct shim_pci_device *shim = registered_devices[index];
+        if (!shim || !matches(&shim->pci, key))
+            continue;
+        pci_dev_put(from);
+        return pci_dev_get(&shim->pci);
+    }
+    pci_dev_put(from);
+    return NULL;
+}
+
+struct pci_id_key {
+    unsigned int vendor;
+    unsigned int device;
+};
+
+static bool pci_id_key_matches(const struct pci_dev *pdev, const void *key)
+{
+    const struct pci_id_key *id = key;
+    return (id->vendor == (u32)PCI_ANY_ID || id->vendor == pdev->vendor) && (id->device == (u32)PCI_ANY_ID || id->device == pdev->device);
+}
+
+/* Only devices delegated to Linux drivers are visible; the other PCI devices belong to native drivers. */
+struct pci_dev *pci_get_device(unsigned int vendor, unsigned int device, struct pci_dev *from)
+{
+    struct pci_id_key key = { .vendor = vendor, .device = device };
+    return pci_device_find_after(from, pci_id_key_matches, &key);
+}
+
+static bool pci_slot_matches(const struct pci_dev *pdev, const void *key)
+{
+    const struct pci_dev *slot = key;
+    return pdev->bus->number == slot->bus->number && pdev->devfn == slot->devfn;
+}
+
+struct pci_dev *pci_get_slot(struct pci_bus *bus, unsigned int devfn)
+{
+    struct pci_dev slot = { .bus = bus, .devfn = devfn };
+    return pci_device_find_after(NULL, pci_slot_matches, &slot);
+}
+
+void pci_lock_rescan_remove(void)
+{
+    mutex_lock(&rescan_remove_mutex);
+}
+
+void pci_unlock_rescan_remove(void)
+{
+    mutex_unlock(&rescan_remove_mutex);
+}
+
+void pci_stop_and_remove_bus_device(struct pci_dev *pdev)
+{
+    registered_devices[shim_of(pdev)->ocarina_index] = NULL;
+    device_release_driver(&pdev->dev);
+    device_del(&pdev->dev);
+    put_device(&pdev->dev);
+}
+
+/* There are no bridges, so the highest bus number behind a bus is its own. */
+unsigned int pci_rescan_bus(struct pci_bus *bus)
+{
+    pci_devices_create_missing();
+    return bus->number;
+}
+
+/* A BAR the device lost (runtime PM) gets its address back from the resource read at discovery. */
+int pci_assign_resource(struct pci_dev *pdev, int bar)
+{
+    struct resource *resource = &pdev->resource[bar];
+    u32 low;
+    int offset = PCI_BASE_ADDRESS_0 + bar * 4;
+    if (!resource->flags)
+        return -EINVAL;
+    pci_read_config_dword(pdev, offset, &low);
+    u32 type_bits = low & (resource->flags & IORESOURCE_IO ? ~PCI_BASE_ADDRESS_IO_MASK : ~PCI_BASE_ADDRESS_MEM_MASK);
+    pci_write_config_dword(pdev, offset, lower_32_bits(resource->start) | type_bits);
+    if (resource->flags & IORESOURCE_MEM_64)
+        pci_write_config_dword(pdev, offset + 4, upper_32_bits(resource->start));
+    return 0;
+}
+
+/* Function level reset through the PCIe capability; the header registers are restored afterwards. */
+int pci_reset_function(struct pci_dev *pdev)
+{
+    u32 saved[PCI_HEADER_DWORDS];
+    u32 capabilities;
+    if (!pci_is_pcie(pdev))
+        return -ENOTTY;
+    pci_read_config_dword(pdev, pdev->pcie_cap + PCI_EXP_DEVCAP, &capabilities);
+    if (!(capabilities & PCI_EXP_DEVCAP_FLR))
+        return -ENOTTY;
+    for (int dword = 1; dword < PCI_HEADER_DWORDS; dword++)
+        pci_read_config_dword(pdev, dword * 4, &saved[dword]);
+    pcie_capability_clear_and_set_word_locked(pdev, PCI_EXP_DEVCTL, 0, PCI_EXP_DEVCTL_BCR_FLR);
+    for (int attempt = 0; attempt < PCI_FLR_ATTEMPTS; attempt++) {
+        msleep(PCI_FLR_DELAY_MILLISECONDS);
+        if (pci_device_is_present(pdev)) {
+            for (int dword = PCI_HEADER_DWORDS - 1; dword > 0; dword--)   // the command register (dword 1) goes last
+                pci_write_config_dword(pdev, dword * 4, saved[dword]);
+            return 0;
+        }
+    }
+    return -ENOTTY;
+}
+
+static void pcim_regions_release(void *data)
+{
+    pci_release_regions(data);
+}
+
+int pcim_request_all_regions(struct pci_dev *pdev, const char *name)
+{
+    int error = pci_request_regions(pdev, name);
+    return error ? error : devm_add_action_or_reset(&pdev->dev, pcim_regions_release, pdev);
+}
+
+static void pcim_iomap_release(void *data)
+{
+    void __iomem **slot = data;
+    iounmap(*slot);
+    *slot = NULL;
+}
+
+void __iomem *pcim_iomap(struct pci_dev *pdev, int bar, unsigned long maximum_length)
+{
+    void __iomem **slot = &shim_of(pdev)->iomap_table[bar];
+    if (WARN_ON(*slot))
+        return NULL;
+    *slot = pci_iomap(pdev, bar, maximum_length);
+    if (*slot && devm_add_action_or_reset(&pdev->dev, pcim_iomap_release, slot))
+        return NULL;
+    return *slot;
+}
+
+void __iomem *const *pcim_iomap_table(struct pci_dev *pdev)
+{
+    return shim_of(pdev)->iomap_table;
+}
+
+int pcim_iomap_regions(struct pci_dev *pdev, int mask, const char *name)
+{
+    int error = pci_request_selected_regions(pdev, mask, name);
+    if (!error)
+        error = devm_add_action_or_reset(&pdev->dev, pcim_regions_release, pdev);
+    for (int bar = 0; !error && bar < PCI_STD_NUM_BARS; bar++)
+        if ((mask & BIT(bar)) && !pcim_iomap(pdev, bar, 0))
+            error = -ENOMEM;
+    return error;
 }

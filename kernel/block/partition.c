@@ -1,6 +1,8 @@
 /* kernel/block/partition.c — MBR (with extended partitions) and GPT (CRC-checked, backup header fallback) scanning. */
 #include "partition.h"
+#include "lib/byte_order.h"
 #include "lib/crc32.h"
+#include "lib/memory.h"
 #include "mm/heap.h"
 #include "platform/serial.h"
 #include <stddef.h>
@@ -49,19 +51,6 @@
 #define GPT_ENTRY_LAST_SECTOR       40
 #define GPT_ENTRIES_MAXIMUM_BYTES   (1024u * 1024u)
 
-static uint32_t read32(const uint8_t *data, uint32_t offset) {
-    return (uint32_t)data[offset] | (uint32_t)data[offset + 1] << 8 | (uint32_t)data[offset + 2] << 16 |
-           (uint32_t)data[offset + 3] << 24;
-}
-static uint64_t read64(const uint8_t *data, uint32_t offset) {
-    return read32(data, offset) | (uint64_t)read32(data, offset + 4) << 32;
-}
-
-static int bytes_equal(const uint8_t *data, const char *text, int length) {
-    for (int index = 0; index < length; index++) if (data[index] != (uint8_t)text[index]) return 0;
-    return 1;
-}
-
 static void log_disk(const block_device_t *disk, const char *message) {
     serial_puts("[part] ");
     serial_puts(disk->name);
@@ -73,17 +62,17 @@ static void log_disk(const block_device_t *disk, const char *message) {
 /* Validates the header at sector header_sector and returns its entry array (caller frees), or NULL. */
 static uint8_t *gpt_read_entries(block_device_t *disk, uint64_t header_sector, uint8_t *header,
                                  uint32_t *entry_count, uint32_t *entry_size) {
-    if (block_read(disk, header_sector, 1, header) < 0 || !bytes_equal(header, GPT_SIGNATURE, GPT_SIGNATURE_LENGTH))
+    if (block_read(disk, header_sector, 1, header) < 0 || !memory_equal(header, GPT_SIGNATURE, GPT_SIGNATURE_LENGTH))
         return NULL;
-    uint32_t header_size = read32(header, GPT_HEADER_SIZE);
+    uint32_t header_size = little_endian_read32(header, GPT_HEADER_SIZE);
     if (header_size < GPT_HEADER_MINIMUM_SIZE || header_size > disk->sector_size) return NULL;
-    uint32_t stored_crc = read32(header, GPT_HEADER_CRC);
+    uint32_t stored_crc = little_endian_read32(header, GPT_HEADER_CRC);
     for (int byte = 0; byte < 4; byte++) header[GPT_HEADER_CRC + byte] = 0;
-    if (crc32_of(header, header_size) != stored_crc || read64(header, GPT_HEADER_MY_SECTOR) != header_sector) return NULL;
+    if (crc32_of(header, header_size) != stored_crc || little_endian_read64(header, GPT_HEADER_MY_SECTOR) != header_sector) return NULL;
 
-    *entry_count = read32(header, GPT_HEADER_ENTRY_COUNT);
-    *entry_size = read32(header, GPT_HEADER_ENTRY_SIZE);
-    uint64_t entries_sector = read64(header, GPT_HEADER_ENTRIES_SECTOR);
+    *entry_count = little_endian_read32(header, GPT_HEADER_ENTRY_COUNT);
+    *entry_size = little_endian_read32(header, GPT_HEADER_ENTRY_SIZE);
+    uint64_t entries_sector = little_endian_read64(header, GPT_HEADER_ENTRIES_SECTOR);
     if (*entry_size < GPT_ENTRY_MINIMUM_SIZE || *entry_size % 8 || *entry_count == 0) return NULL;
     uint64_t entries_bytes = (uint64_t)*entry_count * *entry_size;
     if (entries_bytes > GPT_ENTRIES_MAXIMUM_BYTES) return NULL;
@@ -92,7 +81,7 @@ static uint8_t *gpt_read_entries(block_device_t *disk, uint64_t header_sector, u
     uint8_t *entries = kmalloc((uint64_t)entries_sectors * disk->sector_size);
     if (!entries) return NULL;
     if (block_read(disk, entries_sector, entries_sectors, entries) < 0 ||
-        crc32_of(entries, entries_bytes) != read32(header, GPT_HEADER_ENTRIES_CRC)) {
+        crc32_of(entries, entries_bytes) != little_endian_read32(header, GPT_HEADER_ENTRIES_CRC)) {
         kfree(entries);
         return NULL;
     }
@@ -115,11 +104,11 @@ static int gpt_scan(block_device_t *disk) {
     }
     int registered = 0;
     if (entries) {
-        uint64_t first_usable = read64(header, GPT_HEADER_FIRST_USABLE), last_usable = read64(header, GPT_HEADER_LAST_USABLE);
+        uint64_t first_usable = little_endian_read64(header, GPT_HEADER_FIRST_USABLE), last_usable = little_endian_read64(header, GPT_HEADER_LAST_USABLE);
         for (uint32_t index = 0; index < entry_count; index++) {
             const uint8_t *entry = entries + (uint64_t)index * entry_size;
             if (!gpt_entry_used(entry)) continue;
-            uint64_t first = read64(entry, GPT_ENTRY_FIRST_SECTOR), last = read64(entry, GPT_ENTRY_LAST_SECTOR);
+            uint64_t first = little_endian_read64(entry, GPT_ENTRY_FIRST_SECTOR), last = little_endian_read64(entry, GPT_ENTRY_LAST_SECTOR);
             if (first > last || first < first_usable || last > last_usable || last >= disk->sector_count) continue;
             if (block_partition_register(disk, index + 1, first, last - first + 1)) registered++;
         }
@@ -141,8 +130,8 @@ static int mbr_signature_present(const uint8_t *sector) {
 
 /* A whole-disk FAT, exFAT or NTFS volume is not a partition table even though it carries the signature. */
 static int looks_like_filesystem(const uint8_t *sector) {
-    return bytes_equal(sector + BOOT_SECTOR_OEM_OFFSET, "NTFS    ", 8) || bytes_equal(sector + BOOT_SECTOR_OEM_OFFSET, "EXFAT   ", 8) ||
-           bytes_equal(sector + FAT16_TYPE_OFFSET, "FAT1", 4) || bytes_equal(sector + FAT32_TYPE_OFFSET, "FAT32   ", 8);
+    return memory_equal(sector + BOOT_SECTOR_OEM_OFFSET, "NTFS    ", 8) || memory_equal(sector + BOOT_SECTOR_OEM_OFFSET, "EXFAT   ", 8) ||
+           memory_equal(sector + FAT16_TYPE_OFFSET, "FAT1", 4) || memory_equal(sector + FAT32_TYPE_OFFSET, "FAT32   ", 8);
 }
 
 static int mbr_scan_logical(block_device_t *disk, uint64_t extended_first, uint64_t extended_count, uint8_t *sector) {
@@ -152,12 +141,12 @@ static int mbr_scan_logical(block_device_t *disk, uint64_t extended_first, uint6
         if (block_read(disk, table_sector, 1, sector) < 0 || !mbr_signature_present(sector)) break;
         const uint8_t *logical = sector + MBR_TABLE_OFFSET;
         const uint8_t *next = logical + MBR_ENTRY_SIZE;
-        uint64_t first = table_sector + read32(logical, MBR_ENTRY_FIRST_SECTOR);
-        uint64_t count = read32(logical, MBR_ENTRY_SECTOR_COUNT);
+        uint64_t first = table_sector + little_endian_read32(logical, MBR_ENTRY_FIRST_SECTOR);
+        uint64_t count = little_endian_read32(logical, MBR_ENTRY_SECTOR_COUNT);
         if (logical[MBR_ENTRY_TYPE] != MBR_TYPE_EMPTY && count && first + count <= extended_first + extended_count &&
             block_partition_register(disk, number, first, count))
             registered++;
-        uint64_t next_offset = read32(next, MBR_ENTRY_FIRST_SECTOR);
+        uint64_t next_offset = little_endian_read32(next, MBR_ENTRY_FIRST_SECTOR);
         if (!mbr_is_extended(next[MBR_ENTRY_TYPE]) || !next_offset || next_offset >= extended_count) break;
         if (extended_first + next_offset <= table_sector) break;   /* chains only move forward, so a loop is impossible */
         table_sector = extended_first + next_offset;
@@ -180,8 +169,8 @@ int block_partitions_scan(block_device_t *disk) {
         const uint8_t *entry = sector + MBR_TABLE_OFFSET + index * MBR_ENTRY_SIZE;
         if (entry[MBR_ENTRY_STATUS] != 0 && entry[MBR_ENTRY_STATUS] != MBR_STATUS_ACTIVE) { kfree(sector); return 0; }
         types[index] = entry[MBR_ENTRY_TYPE];
-        first_sectors[index] = read32(entry, MBR_ENTRY_FIRST_SECTOR);
-        sector_counts[index] = read32(entry, MBR_ENTRY_SECTOR_COUNT);
+        first_sectors[index] = little_endian_read32(entry, MBR_ENTRY_FIRST_SECTOR);
+        sector_counts[index] = little_endian_read32(entry, MBR_ENTRY_SECTOR_COUNT);
     }
     for (int index = 0; index < MBR_PRIMARY_ENTRIES; index++)
         if (types[index] == MBR_TYPE_GPT_PROTECTIVE) {

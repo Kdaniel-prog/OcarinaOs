@@ -1,6 +1,7 @@
 /* kernel/block/block.c — block device registry, bounce-buffered sector I/O and the boot disk self-test. */
 #include "block.h"
 #include "partition.h"
+#include "lib/memory.h"
 #include "lib/sleep_lock.h"
 #include "mm/dma.h"
 #include "mm/heap.h"
@@ -24,12 +25,6 @@ static block_device_t block_devices[BLOCK_DEVICE_MAXIMUM];
 static int block_devices_registered = 0;
 static dma_buffer_t block_bounce_buffer;
 static sleep_lock_t block_bounce_lock = SLEEP_LOCK_INITIALIZER;   /* drivers sleep mid-transfer */
-
-static void block_copy_bytes(void *destination, const void *source, uint64_t length) {
-    uint8_t *destination_bytes = (uint8_t *)destination;
-    const uint8_t *source_bytes = (const uint8_t *)source;
-    for (uint64_t byte_index = 0; byte_index < length; byte_index++) destination_bytes[byte_index] = source_bytes[byte_index];
-}
 
 static int block_names_equal(const char *first, const char *second) {
     while (*first && *first == *second) { first++; second++; }
@@ -76,19 +71,20 @@ int block_command_wait(wait_queue_t *queue, int (*condition)(void *context), voi
 
 static int block_transfer_locked(block_device_t *device, block_transfer_function_t transfer, uint64_t first_sector,
                                  uint32_t sector_count, uint8_t *position, int is_write) {
-    if (!block_bounce_buffer.virtual_address && !dma_allocate(BLOCK_BOUNCE_PAGES, &block_bounce_buffer)) return -1;
+    /* One buffer serves every disk driver, and some controllers (AHCI without S64A) reach only 32 bits. */
+    if (!block_bounce_buffer.virtual_address && !dma_allocate(BLOCK_BOUNCE_PAGES, DMA_LIMIT_32_BIT, &block_bounce_buffer)) return -1;
     uint32_t chunk_limit = BLOCK_BOUNCE_BYTES / device->sector_size;
     if (device->maximum_sectors_per_transfer && device->maximum_sectors_per_transfer < chunk_limit)
         chunk_limit = device->maximum_sectors_per_transfer;
     while (sector_count) {
         uint32_t chunk = sector_count < chunk_limit ? sector_count : chunk_limit;
         uint64_t chunk_bytes = (uint64_t)chunk * device->sector_size;
-        if (is_write) block_copy_bytes(block_bounce_buffer.virtual_address, position, chunk_bytes);
+        if (is_write) memory_copy(block_bounce_buffer.virtual_address, position, chunk_bytes);
         int result = transfer(device, first_sector, chunk, block_bounce_buffer.physical_address);
         // A stuck device may still write the bounce buffer, so it is abandoned (never reused) and the next transfer gets a new one.
         if (result == BLOCK_TRANSFER_DEVICE_STUCK) block_bounce_buffer = (dma_buffer_t){ 0 };
         if (result != 0) return -1;
-        if (!is_write) block_copy_bytes(position, block_bounce_buffer.virtual_address, chunk_bytes);
+        if (!is_write) memory_copy(position, block_bounce_buffer.virtual_address, chunk_bytes);
         position += chunk_bytes;
         first_sector += chunk;
         sector_count -= chunk;
@@ -123,6 +119,17 @@ int block_flush(block_device_t *device) {
     int result = device && device->flush ? device->flush(device) : 0;
     sleep_lock_release(&block_bounce_lock);
     return result;
+}
+
+/* Takes the I/O lock for good, so no transfer can reach a disk after its shutdown (Linux device_shutdown). */
+void block_shutdown_all(void) {
+    sleep_lock_acquire(&block_bounce_lock);
+    for (int index = 0; index < block_devices_registered; index++) {
+        block_device_t *device = &block_devices[index];
+        if (!device->name[0] || device->parent) continue;
+        if (device->flush) device->flush(device);
+        if (device->shutdown) device->shutdown(device);
+    }
 }
 
 static void block_log_prefix(const block_device_t *device) {
@@ -221,6 +228,7 @@ block_device_t *block_partition_register(block_device_t *disk, uint32_t number, 
     block_partition_name(description.name, disk->name, number);
     block_device_t *partition = block_device_insert(&description);
     if (!partition) return NULL;
+    block_device_model_add(partition);
     disk->partition_count++;
     block_log_prefix(partition);
     serial_puts(partition->name);
@@ -230,6 +238,13 @@ block_device_t *block_partition_register(block_device_t *disk, uint32_t number, 
     serial_put_decimal(sector_count);
     serial_puts(" sectors\n");
     return partition;
+}
+
+/* Removes the partitions from the driver model before the bounce lock: probes take the hot-plug lock first, then this one. */
+static void block_partition_devices_remove(block_device_t *disk) {
+    for (int device_index = 0; device_index < block_devices_registered; device_index++)
+        if (block_devices[device_index].name[0] && block_devices[device_index].parent == disk)
+            block_device_model_remove(&block_devices[device_index]);
 }
 
 /* Zeroes the slots of the disk's partitions; the caller holds the bounce lock, so no transfer is in flight. */
@@ -244,6 +259,7 @@ int block_partitions_rescan(block_device_t *disk) {
     for (int device_index = 0; device_index < block_devices_registered; device_index++)
         if (block_devices[device_index].name[0] && block_devices[device_index].parent == disk && block_devices[device_index].mounted)
             return -1;
+    block_partition_devices_remove(disk);
     sleep_lock_acquire(&block_bounce_lock);
     block_partitions_remove_locked(disk);
     sleep_lock_release(&block_bounce_lock);
@@ -273,12 +289,15 @@ block_device_t *block_device_register(const block_device_t *description) {
     serial_puts(" sectors of ");
     serial_put_decimal(device->sector_size);
     serial_puts(" bytes\n");
+    block_device_model_add(device);
     block_self_test(device);
     block_partitions_scan(device);
     return device;
 }
 
 void block_device_unregister(block_device_t *device) {
+    block_partition_devices_remove(device);
+    block_device_model_remove(device);
     sleep_lock_acquire(&block_bounce_lock);
     block_log_prefix(device);
     serial_puts(device->name);

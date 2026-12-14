@@ -8,6 +8,7 @@
 #include "platform/limine_requests.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
+#include "cpu/poll.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include <stddef.h>
@@ -86,4 +87,37 @@ void smp_initialize(void (*idle)(void)) {
     serial_puts("[SMP] ");
     serial_put_decimal(online_cpu_count());
     serial_puts(" CPUs online, threads run on all of them\n");
+}
+
+#define STOP_WAIT_MICROSECONDS 100000   /* how long a stopping CPU gets to answer the NMI */
+#define STOP_POLL_MICROSECONDS 100
+
+static volatile uint32_t stop_requested;
+static volatile uint32_t stopped_count;
+
+int smp_stop_requested(void) {
+    return __atomic_load_n(&stop_requested, __ATOMIC_ACQUIRE);
+}
+
+void smp_stopped_cpu_halt(void) {
+    __atomic_add_fetch(&stopped_count, 1, __ATOMIC_RELEASE);
+    for (;;) __asm__ volatile("cli; hlt");   /* NMIs stay blocked: this handler never returns with IRET */
+}
+
+/* The machine is going down: the bounded wait polls the clock, like Linux's smp_send_stop. */
+void smp_stop_other_cpus(void) {
+    per_cpu_t *self = per_cpu_current();
+    uint64_t others = per_cpu_online_mask & ~(1ULL << self->index);
+    if (!others || __atomic_exchange_n(&stop_requested, 1, __ATOMIC_ACQ_REL)) return;
+    uint32_t target_count = 0;
+    for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++) {
+        if (!(others & (1ULL << cpu))) continue;
+        local_apic_send_nmi(per_cpu_blocks[cpu].local_apic_id);
+        target_count++;
+    }
+    for (uint32_t waited = 0; waited < STOP_WAIT_MICROSECONDS; waited += STOP_POLL_MICROSECONDS) {
+        if (__atomic_load_n(&stopped_count, __ATOMIC_ACQUIRE) >= target_count) break;
+        system_timer_delay_microseconds(STOP_POLL_MICROSECONDS);
+    }
+    __atomic_and_fetch(&per_cpu_online_mask, 1ULL << self->index, __ATOMIC_SEQ_CST);
 }

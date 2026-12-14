@@ -1,4 +1,4 @@
-/* Filesystem smoke test (glibc -static, autostart of make test step 12): partitions, ext4 write + journal + fill, exFAT, NTFS, 4Kn. */
+/* Filesystem smoke test (glibc -static, autostart of make test step 12): partitions, ext4 write + journal + fill, exFAT, NTFS, FAT, 4Kn. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -26,6 +28,24 @@
 #define SPARSE_CHUNK_BYTES    4096
 #define EXT4_1K_MAXIMUM_BYTES (4294967295ULL * 1024)  /* Linux ext4_max_size for 1 KiB blocks with huge_file */
 #define SECTOR_4KN_TEXT       "OCARINA-4KN-OK\n"
+#define MAPPED_FILE_BYTES     (64 * 1024)
+#define UNICODE_NAME          "Caf\xc3\xa9.txt"
+#define UNICODE_TEXT          "caf\xc3\xa9\n"
+#define FAT_LARGE_PATH        "/mnt/vdc/large.bin"
+#define FAT_LARGE_BYTES       (1ULL << 30)
+#define FAT_LARGE_END         "OCARINA-FAT-END\n"
+#define FAT_READ_CHUNK_BYTES  (1024 * 1024)
+#define FAT_SAMPLE_BYTES      (128ULL << 20)
+#define LINEAR_FACTOR         4                      /* the last sample may take this many times the first one */
+#define LINEAR_SLACK_MS       1000
+#define MANY_FILES_PATH       "/mnt/vdd/many"
+#define MANY_FILES            100000
+#define MANY_FILES_SAMPLE     10000                  /* creates timed at the start and at the end */
+#define EXT4_LARGE_PATH       "/mnt/vdd/large.bin"
+#define EXT4_LARGE_BYTES      (1ULL << 30)
+#define EXT4_WRITE_CHUNK_BYTES (1024 * 1024)
+#define EXT4_COMMIT_LIMIT     48                     /* "a few dozen" journal commits for the whole 1 GiB */
+#define JOURNAL_INFO_PATH     "/proc/fs/jbd2/vdd-8/info"
 
 static void report(const char *name, int passed, const char *detail) {
     if (passed) printf("OCARINA-%s-OK\n", name);
@@ -252,6 +272,40 @@ static void test_ntfs(void) {
     free(expected);
 }
 
+/* read() into a not-yet-faulted mapping of another file on the same exFAT volume: the fault re-enters the filesystem. */
+static void test_exfat_read_into_mapping(void) {
+    static const char *const mapped_path = "/mnt/nvme0n1p2/mapped.bin";
+    unsigned char *expected = malloc(MAPPED_FILE_BYTES);
+    int passed = expected != NULL && read_file("/mnt/nvme0n1p2/Saved Games/SLOT-1.sav", expected, MAPPED_FILE_BYTES) == MAPPED_FILE_BYTES;
+    int descriptor = open(mapped_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    passed &= descriptor >= 0 && ftruncate(descriptor, MAPPED_FILE_BYTES) == 0;
+    unsigned char *mapping = passed ? mmap(NULL, MAPPED_FILE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE, descriptor, 0) : MAP_FAILED;
+    passed &= mapping != MAP_FAILED;
+    int source = open("/mnt/nvme0n1p2/Saved Games/SLOT-1.sav", O_RDONLY);
+    passed &= source >= 0 && mapping != MAP_FAILED && read(source, mapping, MAPPED_FILE_BYTES) == MAPPED_FILE_BYTES &&
+              memcmp(mapping, expected, MAPPED_FILE_BYTES) == 0;
+    if (source >= 0) close(source);
+    if (mapping != MAP_FAILED) munmap(mapping, MAPPED_FILE_BYTES);
+    if (descriptor >= 0) close(descriptor);
+    passed &= unlink(mapped_path) == 0;
+    free(expected);
+    report("EXFAT-MMAP-READ", passed, "read() into a mapping of a file on the same exFAT volume");
+}
+
+/* A UTF-8 name is stored as UTF-16 long-name entries: found again by name, listed once, and refused a second time. */
+static void test_fat_unicode_name(void) {
+    int passed = write_file("/mnt/vda1/" UNICODE_NAME, UNICODE_TEXT, sizeof(UNICODE_TEXT) - 1) &&
+                 file_equals("/mnt/vda1/" UNICODE_NAME, UNICODE_TEXT, sizeof(UNICODE_TEXT) - 1);
+    int duplicate = open("/mnt/vda1/" UNICODE_NAME, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    passed &= duplicate < 0 && errno == EEXIST;
+    if (duplicate >= 0) close(duplicate);
+    int listed = 0;
+    DIR *directory = opendir("/mnt/vda1");
+    for (struct dirent *entry; directory && (entry = readdir(directory));) if (strcmp(entry->d_name, UNICODE_NAME) == 0) listed++;
+    if (directory) closedir(directory);
+    report("FAT-UNICODE-NAME", passed && listed == 1, "a non-ASCII long name did not round-trip");
+}
+
 static void test_fat_rename(void) {
     int passed = write_file("/mnt/vda1/save.tmp", "version 2\n", 10) && write_file("/mnt/vda1/save.dat", "version 1\n", 10) &&
                  rename("/mnt/vda1/save.tmp", "/mnt/vda1/save.dat") == 0 && file_equals("/mnt/vda1/save.dat", "version 2\n", 10) &&
@@ -273,9 +327,9 @@ static void test_fat_rename(void) {
 
 /* ── Corrupted volumes (FS-1): rejected or read-only, never a hang ───── */
 
-/* mkdir reaches the filesystem without a lookup of the new name, which a corrupted directory would fail with EIO first. */
+/* Like Linux's may_create, mkdir looks the new name up first, which a corrupted directory fails with EIO. */
 static int refuses_writes(const char *path) {
-    return mkdir(path, 0755) < 0 && errno == EROFS;
+    return mkdir(path, 0755) < 0 && (errno == EROFS || errno == EIO);
 }
 
 /* Reads until the end; returns 1 when the last read failed with EIO. */
@@ -311,17 +365,100 @@ static int write_ntfs_pattern(const char *path) {
     return failed;
 }
 
+static long long monotonic_milliseconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* Reads a 1 GiB FAT32 file: the last 128 MiB may not take much longer than the first, so no read walks the chain from its start. */
+static void test_fat_large_read(void) {
+    static unsigned char buffer[FAT_READ_CHUNK_BYTES];
+    int descriptor = open(FAT_LARGE_PATH, O_RDONLY);
+    unsigned long long total = 0;
+    long long started = monotonic_milliseconds(), first_sample_ms = -1, last_sample_start = -1;
+    ssize_t count = descriptor >= 0 ? 1 : -1;
+    while (count > 0 && (count = read(descriptor, buffer, sizeof(buffer))) > 0) {
+        total += (unsigned long long)count;
+        if (first_sample_ms < 0 && total >= FAT_SAMPLE_BYTES) first_sample_ms = monotonic_milliseconds() - started;
+        if (last_sample_start < 0 && total >= FAT_LARGE_BYTES - FAT_SAMPLE_BYTES) last_sample_start = monotonic_milliseconds();
+    }
+    long long last_sample_ms = last_sample_start < 0 ? -1 : monotonic_milliseconds() - last_sample_start;
+    char tail[sizeof(FAT_LARGE_END) - 1];
+    int passed = count == 0 && total == FAT_LARGE_BYTES && first_sample_ms >= 0 && last_sample_ms >= 0 &&
+                 pread(descriptor, tail, sizeof(tail), (off_t)(FAT_LARGE_BYTES - sizeof(tail))) == (ssize_t)sizeof(tail) &&
+                 memcmp(tail, FAT_LARGE_END, sizeof(tail)) == 0;
+    if (descriptor >= 0) close(descriptor);
+    printf("[filesystem-test] FAT 1 GiB read: first 128 MiB %lld ms, last 128 MiB %lld ms\n", first_sample_ms, last_sample_ms);
+    passed &= last_sample_ms <= first_sample_ms * LINEAR_FACTOR + LINEAR_SLACK_MS;
+    report("FAT-LARGE-READ", passed, "the 1 GiB file was not read back, or its end read much slower than its start");
+}
+
+/* ── ext4 speed: a 100000-entry htree directory and the commits of a 1 GiB write ── */
+
+static void test_ext4_many_files(void) {
+    char path[LINE_MAXIMUM];
+    int passed = mkdir(MANY_FILES_PATH, 0755) == 0;
+    long long sample_start = monotonic_milliseconds(), first_sample_ms = -1;
+    for (int number = 0; number < MANY_FILES && passed; number++) {
+        if (number == MANY_FILES - MANY_FILES_SAMPLE) sample_start = monotonic_milliseconds();
+        snprintf(path, sizeof(path), MANY_FILES_PATH "/file-%06d", number);
+        int descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        passed = descriptor >= 0 && close(descriptor) == 0;
+        if (number + 1 == MANY_FILES_SAMPLE) first_sample_ms = monotonic_milliseconds() - sample_start;
+    }
+    long long last_sample_ms = monotonic_milliseconds() - sample_start;
+    snprintf(path, sizeof(path), MANY_FILES_PATH "/file-%06d", MANY_FILES / 2);
+    passed &= access(path, F_OK) == 0;
+    snprintf(path, sizeof(path), MANY_FILES_PATH "/file-%06d", MANY_FILES);
+    passed &= access(path, F_OK) != 0 && errno == ENOENT;
+    printf("[filesystem-test] ext4 100000 files: first 10000 %lld ms, last 10000 %lld ms\n", first_sample_ms, last_sample_ms);
+    passed &= first_sample_ms >= 0 && last_sample_ms <= first_sample_ms * LINEAR_FACTOR + LINEAR_SLACK_MS;
+    report("EXT4-MANY-FILES", passed, "creating 100000 files in one directory failed or slowed down as it grew");
+}
+
+static long journal_commits(void) {
+    char text[LINE_MAXIMUM] = {0};
+    return read_file(JOURNAL_INFO_PATH, text, sizeof(text) - 1) > 0 ? strtol(text, NULL, 10) : -1;
+}
+
+static void test_ext4_large_write(void) {
+    static unsigned char chunk[EXT4_WRITE_CHUNK_BYTES], tail[EXT4_WRITE_CHUNK_BYTES];
+    long before = journal_commits();
+    int descriptor = open(EXT4_LARGE_PATH, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    unsigned long long total = 0;
+    fill_pattern(chunk, sizeof(chunk), 17);
+    while (descriptor >= 0 && total < EXT4_LARGE_BYTES && write(descriptor, chunk, sizeof(chunk)) == (ssize_t)sizeof(chunk))
+        total += sizeof(chunk);
+    int passed = descriptor >= 0 && total == EXT4_LARGE_BYTES && fsync(descriptor) == 0 &&
+                 pread(descriptor, tail, sizeof(tail), (off_t)(EXT4_LARGE_BYTES - sizeof(tail))) == (ssize_t)sizeof(tail) &&
+                 memcmp(tail, chunk, sizeof(tail)) == 0;
+    if (descriptor >= 0) close(descriptor);
+    long commits = journal_commits() - before;
+    printf("[filesystem-test] ext4 1 GiB write: %llu bytes, %ld journal commits\n", total, commits);
+    passed &= before >= 0 && commits <= EXT4_COMMIT_LIMIT;
+    report("EXT4-LARGE-WRITE", passed, "the 1 GiB file was not written back, or it took more than a few dozen journal commits");
+}
+
+/* Runs one test and logs its duration, so speed regressions show up in the step-12 log. */
+static void timed(const char *name, void (*test)(void)) {
+    long long started = monotonic_milliseconds();
+    test();
+    printf("[filesystem-test] %s took %lld ms\n", name, monotonic_milliseconds() - started);
+    fflush(stdout);
+}
+
 int main(int argument_count, char **arguments) {
     if (argument_count == 3 && strcmp(arguments[1], "--write-pattern") == 0) return write_ntfs_pattern(arguments[2]);
-    test_partitions();
-    test_ext4();
-    test_ext4_fill();
-    test_ext4_file_size();
-    test_4kn();
-    test_exfat();
-    test_ntfs();
-    test_fat_rename();
-    test_corrupted_volumes();
+    static const struct { const char *name; void (*test)(void); } tests[] = {
+        { "partitions", test_partitions }, { "ext4", test_ext4 }, { "ext4 fill", test_ext4_fill },
+        { "ext4 file size", test_ext4_file_size }, { "4Kn", test_4kn }, { "exFAT", test_exfat },
+        { "exFAT mapping", test_exfat_read_into_mapping }, { "NTFS", test_ntfs }, { "FAT rename", test_fat_rename },
+        { "FAT Unicode name", test_fat_unicode_name }, { "FAT 1 GiB read", test_fat_large_read },
+        { "ext4 100000 files", test_ext4_many_files }, { "ext4 1 GiB write", test_ext4_large_write },
+        { "corrupted volumes", test_corrupted_volumes },
+    };
+    for (size_t index = 0; index < sizeof(tests) / sizeof(tests[0]); index++) timed(tests[index].name, tests[index].test);
     sync();
     /* Only fsync protects this file: make test kills QEMU right after DONE and finds it on the host. */
     write_file("/mnt/vda1/durable.txt", DURABLE_TEXT, sizeof(DURABLE_TEXT) - 1);

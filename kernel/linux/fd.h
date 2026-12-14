@@ -4,7 +4,8 @@
 #include "wait.h"
 /* Open file descriptions (shared by dup/fork) and per-process descriptor tables. */
 
-#define FD_MAX 256
+#define FD_TABLE_INITIAL_CAPACITY 64        /* one bitmap word; the table doubles on demand */
+#define FD_TABLE_OPEN_MAXIMUM     1048576   /* Linux fs.nr_open default: no RLIMIT_NOFILE above it */
 
 struct open_file;
 struct epoll_interest;
@@ -32,10 +33,14 @@ typedef struct open_file {
     struct epoll_interest   *epoll_interests; /* epoll interests watching this file, removed at its last release */
 } open_file_t;
 
+/* Growable like Linux fdtable: slots plus bitmaps in one block, see docs/linux-abi.md ("Descriptor table"). */
 typedef struct fd_table {
-    int          reference_count;
-    open_file_t *files[FD_MAX];
-    uint8_t      close_on_exec[FD_MAX];
+    int           reference_count;
+    uint32_t      capacity;             /* descriptor slots, a power of two >= FD_TABLE_INITIAL_CAPACITY */
+    open_file_t **files;
+    uint64_t     *open_bits;            /* bit n: descriptor n is in use */
+    uint64_t     *close_on_exec_bits;
+    uint64_t     *full_words;           /* bit n: open_bits[n] has no free descriptor (Linux full_fds_bits) */
 } fd_table_t;
 
 open_file_t *open_file_create(const file_operations_t *operations, uint32_t status_flags, uint32_t type);
@@ -66,6 +71,12 @@ open_file_t *fd_get_reference(fd_table_t *table, int fd);
 /* Descriptor table of the calling Linux process, NULL from kernel threads and other personalities. */
 fd_table_t  *fd_table_current(void);
 int          fd_close(fd_table_t *table, int fd);
+/* The lowest open descriptor >= fd, or -1: walks the bitmap a word at a time. */
+int          fd_next_open(const fd_table_t *table, int fd);
+int          fd_close_on_exec_get(const fd_table_t *table, int fd);
+void         fd_close_on_exec_set(fd_table_t *table, int fd, int close_on_exec);
+/* RLIMIT_NOFILE soft limit of the calling process: descriptors must stay below it (Linux rlimit(RLIMIT_NOFILE)). */
+uint64_t     fd_open_limit(void);
 #define POLL_SET_INLINE_ENTRIES 4
 #define POLL_CHUNK_ENTRIES      32
 
@@ -104,5 +115,7 @@ void poll_set_finish(poll_set_t *set);
 int  file_poll(open_file_t *file);
 /* Blocks until poll reports one of events (or an error/hangup); -EAGAIN for O_NONBLOCK, -ERESTARTSYS on a signal. */
 int          file_wait_ready(open_file_t *file, int events);
-/* O_NONBLOCK on the file, or MSG_DONTWAIT on the current call (Linux passes it per call, not in f_flags). */
+/* pread/pwrite work on it: a VFS file that is not a FIFO or socket. */
+int          open_file_seekable(const open_file_t *file);
+/* O_NONBLOCK on the file, or a call that must not sleep (call_nonblocking: io_uring tries before it waits). */
 int          file_nonblocking(const open_file_t *file);

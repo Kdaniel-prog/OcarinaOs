@@ -4,19 +4,27 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/heap.h"
 #include "elf_loader.h"
+#include "cgroup.h"
 #include <stddef.h>
 
 #define CLONE_ARGUMENTS_SIZE_VERSION_0 64
+#define CLONE_ARGUMENTS_SIZE_VERSION_2 88
+#define MAX_PID_NS_LEVEL               32
+#define LEGACY_CLONE_FLAGS             0xFFFFFFFFULL   /* clone(2) takes the lower 32 bits only */
 #define CLONE_ARGUMENTS_SIZE_MAXIMUM   4096   /* PAGE_SIZE: larger sizes fail with E2BIG */
 #define CLONE_SUPPORTED_FLAGS (CSIGNAL | CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_PTRACE | CLONE_VFORK | \
                                CLONE_PARENT | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | \
                                CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_UNTRACED | CLONE_CHILD_SETTID | CLONE_IO | \
-                               CLONE_CLEAR_SIGHAND)
+                               CLONE_INTO_CGROUP | CLONE_CLEAR_SIGHAND)
 #define RUSAGE_SELF     0
 #define RUSAGE_CHILDREN (-1)
 #define RUSAGE_THREAD   1
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
+#define PR_OCARINA_SET_NO_NETWORK 0x4F430001   // OcarinaOs: "OC" prefix, as Yama's PR_SET_PTRACER uses "Ya"
+#define PR_OCARINA_GET_NO_NETWORK 0x4F430002
+#define PR_SET_CHILD_SUBREAPER 36
+#define PR_GET_CHILD_SUBREAPER 37
 #define COMMAND_NAME_LENGTH 16
 
 static void write_fs_base(uint64_t value) {
@@ -52,28 +60,56 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
     return 0;
 }
 
-static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
-    if (flags & ~CLONE_SUPPORTED_FLAGS) return -EINVAL;   /* namespaces, pidfd, cgroups: a Linux built without them */
+/* Linux kernel_clone_args: what clone, clone3, fork and vfork ask for. */
+typedef struct clone_request {
+    uint64_t flags;         /* with the exit signal in CSIGNAL */
+    uint64_t stack, parent_tid, child_tid, tls;
+    int      cgroup;        /* CLONE_INTO_CGROUP: descriptor of the cgroup directory */
+} clone_request_t;
+
+/* The new process starts in the caller's cgroup, or in the one CLONE_INTO_CGROUP names. */
+static linux_process_t *child_process_create(linux_process_t *parent, const clone_request_t *request, int64_t *error) {
+    uint64_t flags = request->flags;
+    linux_process_t *target = linux_process_create((flags & CLONE_PARENT) && parent->parent ? parent->parent : parent);
+    if (!target) { *error = -ENOMEM; return NULL; }
+    cgroup_process_create(target, parent);
+    *error = (flags & CLONE_INTO_CGROUP) ? cgroup_process_clone_into(target, request->cgroup, 0) : 0;
+    if (*error == 0 && setup_child_process(parent, target, flags) < 0) *error = -ENOMEM;
+    if (*error == 0) return target;
+    linux_process_release(target);
+    return NULL;
+}
+
+static int64_t do_clone(const clone_request_t *request) {
+    uint64_t flags = request->flags, stack = request->stack, tls = request->tls;
+    if (flags & ~CLONE_SUPPORTED_FLAGS) return -EINVAL;   /* namespaces and pidfds: a Linux built without them */
     if ((flags & CLONE_SETTLS) && tls >= USER_SPACE_END) return -EPERM;
     if ((flags & CLONE_THREAD) && (!(flags & CLONE_SIGHAND) || !(flags & CLONE_VM))) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && (flags & CLONE_CLEAR_SIGHAND)) return -EINVAL;
     linux_process_t *parent = linux_current_process();
+    if ((flags & CLONE_PARENT) && parent == linux_init_process()) return -EINVAL;   /* init has no parent to share */
     linux_thread_t *self = linux_current_thread();
     // A thread that exit_group or execve has killed must not add threads they would miss (Linux copy_process).
     if (self->killed || parent->group_exiting) return -EINTR;
     linux_process_t *target = parent;
-    if (!(flags & CLONE_THREAD)) {
-        target = linux_process_create((flags & CLONE_PARENT) && parent->parent ? parent->parent : parent);
-        if (!target) return -ENOMEM;
-        if (setup_child_process(parent, target, flags) < 0) { linux_process_release(target); return -ENOMEM; }
+    int64_t error = 0;
+    if ((flags & (CLONE_THREAD | CLONE_INTO_CGROUP)) == (CLONE_THREAD | CLONE_INTO_CGROUP))
+        error = cgroup_process_clone_into(parent, request->cgroup, 1);
+    else if (!(flags & CLONE_THREAD) && !(target = child_process_create(parent, request, &error)))
+        return error;
+    if (error < 0) return error;
+    if ((error = cgroup_task_charge(target)) < 0) {
+        if (target != parent) linux_process_release(target);
+        return error;
     }
 
     trap_frame_t frame = *linux_current_frame();
     frame.rax = 0;
     if (stack) frame.rsp = stack;
-    linux_thread_t *child = linux_thread_create(target, &frame);
+    linux_thread_t *child = linux_thread_create(target, &frame, self->credentials);
     if (!child) {
+        cgroup_task_uncharge(target);
         if (target != parent) linux_process_release(target);
         return -ENOMEM;
     }
@@ -82,13 +118,14 @@ static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uin
     thread->fs_base = (flags & CLONE_SETTLS) ? tls : sched_current()->fs_base;
     thread->gs_base = sched_current()->gs_base;
     child->blocked_signals = self->blocked_signals;
+    child->no_new_privileges = self->no_new_privileges;
     child->alternate_stack = (flags & CLONE_VM) && !(flags & CLONE_VFORK) ? (stack_t){ .ss_flags = SS_DISABLE }
                                                                          : self->alternate_stack;
     int32_t tid = (int32_t)thread->tid;
-    if (flags & CLONE_CHILD_CLEARTID) child->clear_child_tid = child_tid;
-    if (flags & CLONE_PARENT_SETTID) put_user(tid, parent_tid);   /* Linux ignores a fault here too */
-    if ((flags & CLONE_CHILD_SETTID) && user_range_valid(child_tid, sizeof(int32_t)))
-        address_space_write(target->address_space, child_tid, &tid, sizeof(tid));
+    if (flags & CLONE_CHILD_CLEARTID) child->clear_child_tid = request->child_tid;
+    if (flags & CLONE_PARENT_SETTID) put_user(tid, request->parent_tid);   /* Linux ignores a fault here too */
+    if ((flags & CLONE_CHILD_SETTID) && user_range_valid(request->child_tid, sizeof(int32_t)))
+        address_space_write(target->address_space, request->child_tid, &tid, sizeof(tid));
 
     sched_add_thread(thread);
     while ((flags & CLONE_VFORK) && !target->vfork_done)
@@ -98,7 +135,8 @@ static int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uin
 
 /* Legacy clone takes the low 32 flag bits only (Linux lower_32_bits): CLONE_CLEAR_SIGHAND is clone3-only. */
 static int64_t sys_clone(uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
-    return do_clone((uint32_t)flags, stack, parent_tid, child_tid, tls);
+    clone_request_t request = { .flags = flags & LEGACY_CLONE_FLAGS, .stack = stack, .parent_tid = parent_tid, .child_tid = child_tid, .tls = tls };
+    return do_clone(&request);
 }
 
 /* Bytes past the kernel's struct clone_args must be zero (Linux copy_struct_from_user). */
@@ -126,13 +164,25 @@ static int64_t sys_clone3(uint64_t arguments_address, uint64_t size) {
     }
     if ((arguments.exit_signal & ~(uint64_t)CSIGNAL) || arguments.exit_signal > LINUX_SIGNAL_COUNT) return -EINVAL;
     if (arguments.flags & (CLONE_DETACHED | CSIGNAL)) return -EINVAL;   /* clone3 takes the signal in exit_signal */
-    uint64_t stack = arguments.stack ? arguments.stack + arguments.stack_size : 0;
-    return do_clone(arguments.flags | arguments.exit_signal, stack,
-                    arguments.parent_tid, arguments.child_tid, arguments.tls);
+    if ((arguments.flags & CLONE_INTO_CGROUP) && (arguments.cgroup > INT32_MAX || size < CLONE_ARGUMENTS_SIZE_VERSION_2)) return -EINVAL;
+    if (arguments.set_tid_size > MAX_PID_NS_LEVEL || !arguments.set_tid != !arguments.set_tid_size) return -EINVAL;
+    if (arguments.set_tid_size) return -EPERM;   /* choosing pids needs CAP_CHECKPOINT_RESTORE, which nobody has here */
+    clone_request_t request = {
+        .flags = arguments.flags | arguments.exit_signal, .stack = arguments.stack ? arguments.stack + arguments.stack_size : 0,
+        .parent_tid = arguments.parent_tid, .child_tid = arguments.child_tid, .tls = arguments.tls, .cgroup = (int)arguments.cgroup,
+    };
+    return do_clone(&request);
 }
 
-static int64_t sys_fork(void)  { return do_clone(SIGCHLD, 0, 0, 0, 0); }
-static int64_t sys_vfork(void) { return do_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0); }
+static int64_t sys_fork(void) {
+    clone_request_t request = { .flags = SIGCHLD };
+    return do_clone(&request);
+}
+
+static int64_t sys_vfork(void) {
+    clone_request_t request = { .flags = CLONE_VM | CLONE_VFORK | SIGCHLD };
+    return do_clone(&request);
+}
 
 /* argv and envp copied into the kernel before exec discards the old image: strings back to back, then the arrays. */
 typedef struct exec_arguments {
@@ -242,7 +292,7 @@ static int64_t wait_for_child(int64_t pid, uint64_t options, linux_process_t **f
     }
 }
 
-static int64_t sys_wait4(int64_t pid, uint64_t status_address, uint64_t options, uint64_t usage_address) {
+static int64_t sys_wait4(int32_t pid, uint64_t status_address, uint64_t options, uint64_t usage_address) {
     if (options & ~(uint64_t)(WNOHANG | WUNTRACED | __WALL | __WCLONE)) return -EINVAL;
     linux_process_t *child;
     int64_t result = wait_for_child(pid, options, &child);
@@ -255,7 +305,7 @@ static int64_t sys_wait4(int64_t pid, uint64_t status_address, uint64_t options,
     return child_pid;
 }
 
-static int64_t sys_waitid(uint64_t id_type, int64_t id, uint64_t information_address, uint64_t options) {
+static int64_t sys_waitid(uint32_t id_type, int32_t id, uint64_t information_address, uint64_t options) {
     if (!(options & WEXITED)) return -EINVAL;
     int64_t pid = id_type == P_ALL ? -1 : id_type == P_PID ? id : id_type == P_PGID ? -id : 0;
     if (id_type > P_PGID) return -EINVAL;
@@ -269,7 +319,7 @@ static int64_t sys_waitid(uint64_t id_type, int64_t id, uint64_t information_add
         information.si_signo = SIGCHLD;
         information.si_code  = (status & 0x7F) ? CLD_KILLED : CLD_EXITED;
         information.fields.child.si_pid    = linux_pid(child);
-        information.fields.child.si_uid    = child->uid;
+        information.fields.child.si_uid    = child->exit_uid;
         information.fields.child.si_status = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF);
         if (!(options & WNOWAIT)) linux_process_release(child);
     }
@@ -284,30 +334,6 @@ static int64_t sys_getppid(void) {
     linux_process_t *parent = linux_current_process()->parent;
     return parent ? linux_pid(parent) : 0;
 }
-static int64_t sys_getuid(void)  { return linux_current_process()->uid; }
-static int64_t sys_getgid(void)  { return linux_current_process()->gid; }
-static int64_t sys_setuid(uint64_t uid) { linux_current_process()->uid = (uint32_t)uid; return 0; }
-static int64_t sys_setgid(uint64_t gid) { linux_current_process()->gid = (uint32_t)gid; return 0; }
-
-/* Stores real, effective and saved id in that order and stops at the first fault, like Linux. */
-static int64_t store_three_ids(uint32_t id, uint64_t real, uint64_t effective, uint64_t saved) {
-    int result = put_user(id, real);
-    if (result == 0) result = put_user(id, effective);
-    if (result == 0) result = put_user(id, saved);
-    return result;
-}
-
-static int64_t sys_getresuid(uint64_t real, uint64_t effective, uint64_t saved) {
-    return store_three_ids(linux_current_process()->uid, real, effective, saved);
-}
-
-static int64_t sys_getresgid(uint64_t real, uint64_t effective, uint64_t saved) {
-    return store_three_ids(linux_current_process()->gid, real, effective, saved);
-}
-
-static int64_t sys_getgroups(uint64_t size) { (void)size; return 0; }
-static int64_t sys_accept_identity_change(void) { return 0; }
-
 static int64_t sys_set_tid_address(uint64_t address) {
     linux_current_thread()->clear_child_tid = address;
     return (int64_t)sched_current()->tid;
@@ -342,16 +368,33 @@ static int64_t sys_arch_prctl(uint64_t code, uint64_t address) {
 
 /* ── Process groups and sessions ─────────────────────────────────────── */
 
-static int64_t sys_setpgid(int64_t pid, int64_t group) {
-    linux_process_t *self = linux_current_process();
-    linux_process_t *target = pid ? linux_process_find((int32_t)pid) : self;
-    if (!target || (target != self && target->parent != self)) return -ESRCH;
-    if (group < 0) return -EINVAL;
-    target->process_group = group ? (int32_t)group : linux_pid(target);
+static int group_in_session(int32_t group, int32_t session) {
+    for (linux_process_t *process = linux_process_table(); process; process = process->next_in_table)
+        if (!process->zombie && process->process_group == group && process->session == session) return 1;
     return 0;
 }
 
-static int64_t sys_getpgid(int64_t pid) {
+/* Linux setpgid: the caller or a child that has not called execve, in the caller's session, never a session leader. */
+static int64_t sys_setpgid(int32_t pid, int32_t group) {
+    linux_process_t *self = linux_current_process();
+    if (!pid) pid = linux_pid(self);
+    if (!group) group = pid;
+    if (group < 0) return -EINVAL;
+    linux_process_t *target = linux_process_find(pid);
+    if (!target) return -ESRCH;
+    if (target->parent == self) {
+        if (target->session != self->session) return -EPERM;
+        if (target->executed) return -EACCES;
+    } else if (target != self) {
+        return -ESRCH;
+    }
+    if (target->session == linux_pid(target)) return -EPERM;
+    if (group != pid && !group_in_session(group, self->session)) return -EPERM;
+    target->process_group = group;
+    return 0;
+}
+
+static int64_t sys_getpgid(int32_t pid) {
     linux_process_t *target = pid ? linux_process_find((int32_t)pid) : linux_current_process();
     return target ? target->process_group : -ESRCH;
 }
@@ -365,7 +408,7 @@ static int64_t sys_setsid(void) {
     return self->session;
 }
 
-static int64_t sys_getsid(int64_t pid) {
+static int64_t sys_getsid(int32_t pid) {
     linux_process_t *target = pid ? linux_process_find((int32_t)pid) : linux_current_process();
     return target ? target->session : -ESRCH;
 }
@@ -379,8 +422,12 @@ static int64_t sys_umask(uint64_t mask) {
     return previous;
 }
 
-static int64_t sys_prctl(uint64_t option, uint64_t argument) {
+/* Five arguments: read from the trap frame and passed on as one struct. */
+static int64_t sys_prctl(void) {
+    const trap_frame_t *frame = linux_current_frame();
+    prctl_arguments_t arguments = { frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8 };
     linux_process_t *self = linux_current_process();
+    uint64_t option = arguments.option, argument = arguments.argument2;
     if (option == PR_SET_NAME) {
         char name[COMMAND_NAME_LENGTH] = { 0 };   /* zero padding, like Linux set_task_comm */
         if (copy_string_from_user(name, argument, COMMAND_NAME_LENGTH - 1) < 0) return -EFAULT;
@@ -388,7 +435,15 @@ static int64_t sys_prctl(uint64_t option, uint64_t argument) {
         return 0;
     }
     if (option == PR_GET_NAME) return copy_to_user(argument, self->command_name, COMMAND_NAME_LENGTH);
-    return -EINVAL;
+    if (option == PR_SET_CHILD_SUBREAPER) { self->child_subreaper = argument != 0; return 0; }
+    if (option == PR_GET_CHILD_SUBREAPER) return put_user((int32_t)self->child_subreaper, argument);
+    if (option == PR_OCARINA_SET_NO_NETWORK) {   // like PR_SET_NO_NEW_PRIVS: the only value is 1, and it cannot be undone
+        if (argument != 1) return -EINVAL;
+        self->no_network = 1;
+        return 0;
+    }
+    if (option == PR_OCARINA_GET_NO_NETWORK) return self->no_network;
+    return linux_credentials_prctl(&arguments);
 }
 
 static int64_t sys_getrusage(int64_t who, uint64_t usage_address) {
@@ -406,24 +461,10 @@ void linux_register_process_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 61,  sys_wait4);
     SYSCALL(table, 95,  sys_umask);
     SYSCALL(table, 98,  sys_getrusage);
-    SYSCALL(table, 102, sys_getuid);
-    SYSCALL(table, 104, sys_getgid);
-    SYSCALL(table, 105, sys_setuid);
-    SYSCALL(table, 106, sys_setgid);
-    SYSCALL(table, 107, sys_getuid);    /* geteuid */
-    SYSCALL(table, 108, sys_getgid);    /* getegid */
     SYSCALL(table, 109, sys_setpgid);
     SYSCALL(table, 110, sys_getppid);
     SYSCALL(table, 111, sys_getpgrp);
     SYSCALL(table, 112, sys_setsid);
-    SYSCALL(table, 113, sys_accept_identity_change);   /* setreuid */
-    SYSCALL(table, 114, sys_accept_identity_change);   /* setregid */
-    SYSCALL(table, 115, sys_getgroups);
-    SYSCALL(table, 116, sys_accept_identity_change);   /* setgroups */
-    SYSCALL(table, 117, sys_accept_identity_change);   /* setresuid */
-    SYSCALL(table, 118, sys_getresuid);
-    SYSCALL(table, 119, sys_accept_identity_change);   /* setresgid */
-    SYSCALL(table, 120, sys_getresgid);
     SYSCALL(table, 121, sys_getpgid);
     SYSCALL(table, 124, sys_getsid);
     SYSCALL(table, 135, sys_personality);

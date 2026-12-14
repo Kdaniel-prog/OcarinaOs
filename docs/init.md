@@ -1,0 +1,65 @@
+# Init (PID 1) and services
+
+The kernel starts exactly one Linux program: `/sbin/init`, or the path given by `init=` on the kernel command line
+(like Linux). It starts after the boot splash, as PID 1 (`process_create_init` reserves the ID). If it cannot be
+started, or if it ever exits, the kernel prints `[init] ...: kernel panic` and halts, as Linux does.
+The NT and Mach demo modules (`wintest`, `mactest`) are the one exception: `execve` has no PE or Mach-O loader, so
+`kmain` still starts them itself.
+
+Source: `userspace/init/` (freestanding, no libc, about 10 KiB). Boot module order is in `boot/limine.conf`: a module
+whose command line starts with `/` is installed at that absolute path in the ramfs (`/sbin/init`,
+`/etc/ocarina/services/<name>`).
+
+## What init does
+1. Blocks `SIGCHLD` and `SIGTERM` and handles both with `rt_sigtimedwait`, so it sleeps in the kernel when idle
+   (no polling, no timer when no restart is pending).
+2. Creates `/run/ocarina` and makes `/tmp` mode `1777`.
+3. Reads every file in `/etc/ocarina/services/` (at most 16) and starts them in name order, but never before the
+   services named in their `after=` line have started. A dependency cycle never starts.
+4. Each service runs in its own session (`setsid`) with an empty signal mask and the environment
+   `XDG_RUNTIME_DIR=/tmp HOME=/ PATH=/usr/bin:/bin`. Its PID is written to `/run/ocarina/<name>.pid` and removed when
+   it exits. Serial log lines: `[init] started <name> (pid N)`, `[init] <name> exited with status N` or
+   `... killed by signal N`, `[init] restarted <name> (pid N)`.
+5. Reaps every child, including orphans the kernel reparented to it.
+6. Restarts a service by its policy. The first restart waits 250 ms, each further one twice as long, up to 16 s;
+   a run of 10 s or more resets the delay. So a killed compositor is back within about 250 ms.
+7. On `SIGTERM`: `kill(-1, SIGTERM)`, up to 5 s for the processes to exit, `kill(-1, SIGKILL)`, up to 5 s more,
+   `sync()`, then `reboot(LINUX_REBOOT_CMD_POWER_OFF)` (`[init] powering off`, then the kernel's `reboot: Power down`).
+
+## Service files
+One file per service in `boot/services/`, installed as `/etc/ocarina/services/<name>`. Lines are `key=value`;
+`#` starts a comment line.
+
+| Key | Meaning |
+|-----|---------|
+| `command=` | Absolute path and up to 7 arguments, separated by spaces (required) |
+| `after=` | Up to 4 service names that must have started first |
+| `restart=` | `never` (default), `on-failure` (exit status not 0, or killed by a signal), `always` |
+
+Shipped services: `hello`, `drm_test`, `alsa_test` (run once), `compositor` (`restart=always`) and `setup`
+(`after=compositor`, `restart=on-failure`).
+
+The test-only boot entry (`make iso-test` builds `ocarina-test.iso`; the UBSAN ISO does the same) adds
+`tools/test/autostart.service`, which runs `/mnt/sda/ocarina-autostart` from the test disk. The release ISO has no
+autostart: a disk cannot run code at boot.
+
+## Kernel side
+- **Reparenting** (`kernel/linux/task.c`, Linux `find_new_reaper`/`reparent_leader`): when a process exits, its
+  children go to the closest living ancestor that set `PR_SET_CHILD_SUBREAPER`, else to init. Their exit signal
+  becomes `SIGCHLD`, and a child that is already a zombie is reported to the new parent at once (or freed, if the
+  new parent ignores `SIGCHLD`). An orphan's `getppid()` is 1.
+- **PID 1 protection** (Linux `SIGNAL_UNKILLABLE`): a signal whose action is `SIG_DFL` is dropped when sent to init,
+  `SIGKILL` and `SIGSTOP` included; a blocked one stays pending and is skipped at delivery. A CPU fault in init still
+  kills it (and panics). `kill(-1, sig)` skips init and the caller. `clone(CLONE_PARENT)` from init fails with
+  `-EINVAL`.
+- `prctl(PR_SET_CHILD_SUBREAPER / PR_GET_CHILD_SUBREAPER)`; the flag is not inherited by `fork` and survives `execve`.
+- `reboot(2)`: magic numbers checked like Linux (`-EINVAL`), `-EPERM` without `CAP_SYS_BOOT`; `RESTART` resets through
+  ACPI, `POWER_OFF` uses the EFI runtime or ACPI S5, `HALT` stops the CPU. `CAD_ON`/`CAD_OFF` succeed but change
+  nothing (Ctrl+Alt+Del is not routed to init).
+
+## Tests
+`make test` step 2 greps `[init] started compositor`. Step 6 runs `tools/test/process_security_test.c`
+(`OCARINA-ABI-INIT-OK`: `/tmp` is `1777`, `kill(1, SIGKILL)` from root leaves init alive, an orphan sees
+`getppid() == 1`, a subreaper adopts and reaps its orphaned grandchild, `reboot` with a bad magic fails with `EINVAL`,
+and the compositor killed with `SIGKILL` gets a new PID within 2 s, `[init] restarted compositor`). The step's last
+command sends `SIGTERM` to init, which must end with `reboot: Power down`.

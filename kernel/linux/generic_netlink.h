@@ -2,6 +2,9 @@
 #pragma once
 #include "netlink.h"
 
+#define GENL_HEADER_LENGTH 4
+struct genlmsghdr { uint8_t command; uint8_t version; uint16_t reserved; };
+
 /* One command as nlctrl lists it: Linux GENL_* operation flags plus GENL_CMD_CAP_DO, _DUMP and _HASPOL. */
 typedef struct {
     uint32_t command;

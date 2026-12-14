@@ -10,8 +10,3 @@ extern struct limine_efi_system_table_request limine_efi_st_request;
 extern struct limine_rsdp_request             limine_rsdp_request;
 extern struct limine_smp_request              limine_smp_request;
 extern struct limine_kernel_file_request      limine_kernel_file_request;
-
-#define KERNEL_COMMAND_LINE_FAULTS_SELF_TEST "ocarina.self_test=faults"   /* drivers inject one recoverable fault each */
-
-/* The self-test ISOs set the whole command line to one word, such as "ocarina.self_test=stack". */
-int kernel_command_line_equals(const char *expected);
