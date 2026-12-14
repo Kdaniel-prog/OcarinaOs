@@ -2,6 +2,7 @@
 #pragma once
 #include "io_apic.h"
 #include "bus/pci.h"
+#include "cpu/cpu_idle.h"
 
 typedef struct acpi_work {
     struct acpi_work *next;
@@ -28,3 +29,5 @@ int  acpi_power_off_prepare(void);
 void acpi_power_off(void);
 /* Writes the FADT reset register (I/O, memory or PCI configuration space); returns when there is none or it failed. */
 void acpi_reset(void);
+/* Declares the OS capabilities (_OSC, else _PDC) on every processor, then reads _CST of the first one; returns the state count. */
+int  acpi_processor_idle_states(cpu_idle_state_t *states, int capacity);

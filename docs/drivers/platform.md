@@ -230,10 +230,11 @@ wait_queue_wake_all(&keyboard_wait_queue);                             /* thread
 block can't be lost. If the idle context (kmain) calls it, it sleeps in `hlt` instead. `kbd_getc` is the first user.
 
 ## Idle
-Every CPU ends in `sched_idle()`. If a thread is ready, or another CPU's queue has one it may steal, it switches to it.
-Otherwise it programs only its next timer event (no periodic tick) and does `sti; hlt`. The `sti` shadow means a
-wake-up interrupt can't arrive between the check and the `hlt`. With the GUI disabled, an idle system takes no timer
-or device interrupts at all ([../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
+Every CPU ends in `sched_idle()`. A ready thread, or one the CPU's queue can steal, is switched to. Otherwise the CPU
+programs only its next timer event (no periodic tick) and enters the idle state the governor picks, with interrupts
+off until the state itself enables them (`sti; hlt`, MWAIT or an I/O C-state), so a wake-up interrupt can't slip in
+between the check and the wait. States, governor and `/sys` statistics: [../scheduler.md](../scheduler.md#idle-states-halcpucpu_idlec-halplatformacpi_processorc).
+With the GUI off an idle system takes no timer or device interrupts at all ([../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
 
 ## Tests
 `make test` step 4 (q35, `-smp 4`) checks `[ACPI] MADT: 4 CPUs`, `[APIC] IOAPIC routing active`,
