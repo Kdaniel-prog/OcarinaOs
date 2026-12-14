@@ -38,6 +38,7 @@
 #include "../../kernel/vfs/procfs.h"
 #include "../../kernel/linux/process_files.h"
 #include "../../kernel/linux/memory_reclaim.h"
+#include "../../kernel/linux/out_of_memory.h"
 #include "../../kernel/mm/reclaim.h"
 #include "../../kernel/vfs/sysfs.h"
 #include "../../kernel/vfs/disk_mount.h"
@@ -57,10 +58,16 @@
 #define AUTOSTART_PATH "/mnt/sda/ocarina-autostart"   /* Linux program or script run at boot when present */
 
 /* Starts a Linux program (Limine modules live in /boot, see below) with the default environment. */
-static void linux_start(const char *path) {
+static int linux_start(const char *path) {
     static const char *const environment[] = { "XDG_RUNTIME_DIR=/tmp", "HOME=/", "PATH=/usr/bin:/bin", (void*)0 };
     const char *const arguments[] = { path, (void*)0 };
-    linux_spawn(path, arguments, environment);
+    return linux_spawn(path, arguments, environment);
+}
+
+/* The desktop is never chosen by the OOM killer (like OOMScoreAdjust=-1000 for systemd services). */
+static void out_of_memory_protect(int pid) {
+    linux_process_t *process = pid > 0 ? linux_process_find(pid) : (void*)0;
+    if (process) process->oom_score_adjust = OOM_SCORE_ADJUST_MINIMUM;
 }
 
 /* ── NT and Mach processes: image, stack and one thread ─────────────────── */
@@ -125,8 +132,8 @@ static struct limine_file *get_module(uint64_t idx) {
 /* ── Post-splash launcher (called by boot_flow after the countdown) ─────── */
 static void post_splash_launch(void) {
     serial_puts("[OcarinaOs] Starting compositor.\n");
-    linux_start("/boot/compositor");
-    linux_start("/boot/setup");
+    out_of_memory_protect(linux_start("/boot/compositor"));
+    out_of_memory_protect(linux_start("/boot/setup"));
 }
 
 
@@ -319,6 +326,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     kernel_services_start();
     reclaim_initialize();
     linux_memory_reclaim_initialize();
+    linux_out_of_memory_initialize();
     usb_initialize();
 
     sched_idle();

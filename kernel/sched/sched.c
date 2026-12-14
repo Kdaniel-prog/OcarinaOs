@@ -217,6 +217,17 @@ static uint64_t allowed_cpus(const thread_t *thread) {
     return allowed ? allowed : scheduler_cpu_mask;
 }
 
+static uint32_t cpu_load(uint32_t cpu) {
+    return run_queues[cpu].ready_count + (run_queues[cpu].current != run_queues[cpu].idle_thread);
+}
+
+uint32_t sched_busy_threads(void) {
+    uint32_t busy = 0;
+    for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++)
+        if (scheduler_cpu_mask & (1ULL << cpu)) busy += cpu_load(cpu);
+    return busy;
+}
+
 /* Prefer the last CPU when it is idle, then any idle allowed CPU, then the allowed CPU with the fewest ready threads. */
 static uint32_t select_cpu(const thread_t *thread, uint32_t previous_cpu) {
     uint64_t allowed = allowed_cpus(thread);
@@ -225,7 +236,7 @@ static uint32_t select_cpu(const thread_t *thread, uint32_t previous_cpu) {
     for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++) {
         if (!(allowed & (1ULL << cpu))) continue;
         if (cpu_available(cpu)) return cpu;
-        uint32_t load = run_queues[cpu].ready_count + (run_queues[cpu].current != run_queues[cpu].idle_thread);
+        uint32_t load = cpu_load(cpu);
         if (best == NO_CPU || load < best_load || (load == best_load && cpu == previous_cpu)) { best = cpu; best_load = load; }
     }
     return best;

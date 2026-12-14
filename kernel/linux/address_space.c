@@ -5,6 +5,7 @@
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/vfs/page_cache.h"
 #include "../../kernel/mm/reclaim.h"
+#include "../../kernel/mm/overcommit.h"
 #include "cpu/tlb.h"
 #include <stddef.h>
 
@@ -154,6 +155,15 @@ static void region_account(address_space_t *space, const memory_region_t *region
     space->total_bytes += add ? length : 0 - length;
     if (region_is_data(region)) space->data_bytes += add ? length : 0 - length;
     if (region->locked) space->locked_bytes += add ? length : 0 - length;
+    if (!region->committed) return;
+    space->committed_bytes += add ? length : 0 - length;
+    commit_add(add ? (int64_t)(length / USER_PAGE_SIZE) : -(int64_t)(length / USER_PAGE_SIZE));
+}
+
+/* Linux accountable_mapping: private writable memory may need its own pages later, so it is promised up front. */
+static int region_commits(const memory_region_t *region) {
+    return (region->kind == REGION_ANONYMOUS || region->kind == REGION_FILE_PRIVATE) &&
+           (region->protection & PROT_WRITE) && !region->no_reserve;
 }
 
 static void region_link(address_space_t *space, memory_region_t *region) {
@@ -176,9 +186,10 @@ static int within_limit(uint64_t used, uint64_t added, uint64_t limit) {
     return limit == RLIM_INFINITY || (added <= limit && used <= limit - added);
 }
 
-/* RLIMIT_AS and RLIMIT_DATA for added bytes of a mapping with these rights (Linux may_expand_vm). */
+/* RLIMIT_AS, RLIMIT_DATA and the commit limit for added bytes of a mapping like shape (Linux may_expand_vm). */
 static int limits_allow(const address_space_t *space, const memory_region_t *shape, uint64_t added) {
     if (!within_limit(space->total_bytes, added, space->limits.total)) return 0;
+    if (shape->committed && !commit_allowed(added / USER_PAGE_SIZE)) return 0;
     return !region_is_data(shape) || within_limit(space->data_bytes, added, space->limits.data);
 }
 
@@ -231,7 +242,8 @@ static void removed_free(memory_region_t *removed) {
 static int regions_mergeable(const memory_region_t *lower, const memory_region_t *upper) {
     if (lower->range.end != upper->range.start || lower->kind != upper->kind || lower->vnode != upper->vnode ||
         lower->protection != upper->protection || lower->grows_down != upper->grows_down ||
-        lower->write_denied != upper->write_denied || lower->locked != upper->locked)
+        lower->write_denied != upper->write_denied || lower->locked != upper->locked ||
+        lower->committed != upper->committed || lower->no_reserve != upper->no_reserve)
         return 0;
     uint64_t length = lower->range.end - lower->range.start;
     if (lower->kind == REGION_ANONYMOUS) return 1;
@@ -635,6 +647,8 @@ static memory_region_t *region_from_request(const region_request_t *request, uin
         .write_denied    = request->write_denied != 0,
     };
     if (region->grows_down) region->range.guard_below = USER_STACK_GUARD_GAP;
+    region->no_reserve = request->no_reserve && overcommit_memory != OVERCOMMIT_NEVER;
+    region->committed = (uint8_t)region_commits(region);
     if (region->vnode) vnode_retain(region->vnode);
     return region;
 }
@@ -643,7 +657,9 @@ int64_t address_space_map(address_space_t *space, const region_request_t *reques
     uint64_t length = page_up(request->length);
     if (!length) return -EINVAL;
     uint64_t start = page_down(request->address);
-    memory_region_t shape = { .protection = request->protection, .kind = request->kind, .grows_down = request->grows_down != 0 };
+    memory_region_t shape = { .protection = request->protection, .kind = request->kind, .grows_down = request->grows_down != 0,
+                              .no_reserve = request->no_reserve && overcommit_memory != OVERCOMMIT_NEVER };
+    shape.committed = (uint8_t)region_commits(&shape);
     if (request->fixed) {
         if (start != request->address) return -EINVAL;
         if (!range_is_user(start, length)) return -ENOMEM;
@@ -672,16 +688,18 @@ int64_t address_space_map(address_space_t *space, const region_request_t *reques
 
 /* mprotect needs [start, end) fully mapped, PROT_WRITE only where the mapping may become writable, and RLIMIT_DATA room. */
 static int protection_allowed(address_space_t *space, uint64_t start, uint64_t end, uint32_t protection) {
-    uint64_t covered = start, new_data = 0;
+    uint64_t covered = start, new_data = 0, new_commit = 0;
     for (memory_region_t *region = region_first_ending_above(space, start); covered < end; region = region_next(region)) {
         if (!region || region->range.start > covered) return -ENOMEM;
         if ((protection & PROT_WRITE) && region->write_denied) return -EACCES;
         memory_region_t changed = *region;
         changed.protection = protection;
-        if (region_is_data(&changed) && !region_is_data(region))
-            new_data += minimum(end, region->range.end) - maximum(start, region->range.start);
+        uint64_t overlap = minimum(end, region->range.end) - maximum(start, region->range.start);
+        if (region_is_data(&changed) && !region_is_data(region)) new_data += overlap;
+        if (region_commits(&changed) && !region->committed) new_commit += overlap;
         covered = region->range.end;
     }
+    if (new_commit && !commit_allowed(new_commit / USER_PAGE_SIZE)) return -ENOMEM;
     return within_limit(space->data_bytes, new_data, space->limits.data) ? 0 : -ENOMEM;
 }
 
@@ -703,6 +721,7 @@ int address_space_protect(address_space_t *space, uint64_t start, uint64_t lengt
         if (region->range.end > end && region_split(space, region, end) < 0) { result = -ENOMEM; break; }
         region_account(space, region, 0);
         region->protection = protection;
+        region->committed |= (uint8_t)region_commits(region);   /* Linux keeps the charge when write access goes away */
         region_account(space, region, 1);
         region_walk_t context = { .gather = &gather, .region = region };
         region_walk(&context, region->range.start, region->range.end, protect_visit);
@@ -979,7 +998,8 @@ address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_
     copy->layout    = source->layout;
     copy->limits    = source->limits;
     for (memory_region_t *region = region_of(source->regions.first); region; region = region_next(region)) {
-        memory_region_t *duplicate = region_duplicate(region);
+        int commit_refused = region->committed && !commit_allowed(region_length(region) / USER_PAGE_SIZE);
+        memory_region_t *duplicate = commit_refused ? NULL : region_duplicate(region);   /* Linux dup_mmap charges the child */
         if (!duplicate) {
             flush_all(source);
             address_space_release(copy);
@@ -1008,5 +1028,6 @@ void address_space_release(address_space_t *space) {
         region = next;
     }
     vmm_release_user_pagemap(space->pagemap);
+    commit_add(-(int64_t)(space->committed_bytes / USER_PAGE_SIZE));
     kfree(space);
 }

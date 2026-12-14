@@ -431,6 +431,10 @@ static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
                                          (frame->error_code & PAGE_FAULT_INSTRUCTION) != 0)
             : SEGV_MAPERR;
         if (result == 0) return 1;
+        if (signal_fatal_pending(thread)) {   /* the OOM killer's victim: die by SIGKILL, not by the failed fault */
+            linux_return_to_user(frame);
+            return 1;
+        }
         signal = SIGSEGV;
         information.code = result;
         information.address = fault_address;

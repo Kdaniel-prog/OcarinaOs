@@ -5,6 +5,7 @@
 #include "sched/sched.h"
 #include "platform/serial.h"
 #include "../core/kernel_services.h"
+#include "pressure.h"
 
 #define KILOBYTES_PER_PAGE             4
 #define MINIMUM_FREE_KILOBYTES_LOWEST  128        /* Linux min_free_kbytes bounds */
@@ -17,6 +18,7 @@
 #define SWAPPINESS_TOTAL               200
 #define RECLAIM_FAILURES_MAXIMUM       16         /* Linux MAX_RECLAIM_RETRIES for kswapd */
 #define DIRECT_RECLAIM_ATTEMPTS        4
+#define OUT_OF_MEMORY_ATTEMPTS         4          /* victims killed for one allocation before it fails */
 
 int64_t reclaim_swappiness = 60;
 
@@ -25,6 +27,7 @@ static wait_queue_t reclaim_wait = WAIT_QUEUE_INITIALIZER;
 static volatile int reclaim_requested;
 static volatile int reclaim_failures;           /* futile passes in a row; the thread gives up until direct reclaim works */
 static void       (*address_space_scanner)(reclaim_scan_t *scan);
+static int        (*out_of_memory_handler)(void);
 
 static uint64_t square_root(uint64_t value) {
     uint64_t root = value, next = (value + 1) / 2;
@@ -48,6 +51,8 @@ static void watermarks_compute(void) {
 }
 
 void reclaim_set_scanner(void (*scanner)(reclaim_scan_t *scan)) { address_space_scanner = scanner; }
+
+void reclaim_set_out_of_memory_handler(int (*handler)(void)) { out_of_memory_handler = handler; }
 
 /* Cold pages of user page tables: lazily freed and (with swap) anonymous pages are freed, file pages unmapped. */
 static uint64_t address_space_reclaim(uint64_t target, int swap) {
@@ -88,8 +93,11 @@ static void reclaim_wake(void) {
     wait_queue_wake_all(&reclaim_wait);
 }
 
+/* The allocating thread reclaims itself; that time counts as a memory stall (PSI). */
 static uint64_t direct_reclaim(void) {
+    pressure_stall_begin();
     uint64_t freed = reclaim_batch();
+    pressure_stall_end();
     if (freed) reclaim_failures = 0;
     return freed;
 }
@@ -100,6 +108,8 @@ void *page_allocate_reclaiming(memory_tag_t tag) {
     if (free_pages < watermark_minimum) direct_reclaim();
     void *page = pmm_allocate_page(tag);
     for (int attempt = 0; !page && attempt < DIRECT_RECLAIM_ATTEMPTS && direct_reclaim(); attempt++)
+        page = pmm_allocate_page(tag);
+    for (int attempt = 0; !page && attempt < OUT_OF_MEMORY_ATTEMPTS && out_of_memory_handler && out_of_memory_handler(); attempt++)
         page = pmm_allocate_page(tag);
     return page;
 }

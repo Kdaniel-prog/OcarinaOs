@@ -5,6 +5,7 @@
 #include "vfs/page_cache.h"
 #include "platform/serial.h"
 #include "lib/text.h"
+#include "overcommit.h"
 
 #define KILOBYTES_PER_PAGE   4
 #define BYTES_PER_KILOBYTE   1024
@@ -58,6 +59,8 @@ uint64_t memory_report_meminfo(char *buffer, uint64_t capacity) {
     meminfo_line(&text, "SUnreclaim:",   slab_kilobytes);
     meminfo_line(&text, "SwapTotal:",    0);
     meminfo_line(&text, "SwapFree:",     0);
+    meminfo_line(&text, "CommitLimit:",  commit_limit_pages() * KILOBYTES_PER_PAGE);
+    meminfo_line(&text, "Committed_AS:", commit_committed_pages() * KILOBYTES_PER_PAGE);
     return text_finish(&text);
 }
 

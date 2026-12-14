@@ -167,6 +167,34 @@ current), a metadata buffer cache, readahead and a writeback thread.
   ticket; it plugs in at `page_allocate_reclaiming` (charge the page, reclaim from the group when over `memory.high`)
   and in the scanner (scan only the group's address spaces).
 
+## Out of memory
+
+MEM-4, like Linux:
+- **Overcommit** (`kernel/mm/overcommit.c`): private writable mappings (anonymous or private file, not
+  `MAP_NORESERVE`) are *committed*: the region's `committed` flag (Linux `VM_ACCOUNT`) adds its size to the
+  space's `committed_bytes` and to `Committed_AS` through the same accounting wrappers as `total_bytes`, so map,
+  unmap, split, `mremap`, stack growth, fork (each mapping charged for the child) and exit keep it exact.
+  `mprotect` charges a mapping when it becomes writable and keeps the charge when write access goes away.
+  `/proc/sys/vm/overcommit_memory` picks the policy: 0 (default, heuristic) refuses only one request larger than RAM
+  plus swap, 1 allows everything, 2 keeps `Committed_AS` under `CommitLimit` = swap + RAM × `overcommit_ratio` %
+  (`/proc/sys/vm/overcommit_ratio`, default 50) and ignores `MAP_NORESERVE`. Both values are in `/proc/meminfo`.
+- **OOM killer** (`kernel/linux/out_of_memory.c`): when an allocation still fails after direct reclaim,
+  `page_allocate_reclaiming` calls the handler (up to 4 times). It picks the process with the highest badness
+  (resident + swapped + page-table pages, plus `oom_score_adj` per mille of RAM; -1000 is never chosen), sends it
+  SIGKILL, logs `[OOM] Out of memory: killed process <pid> (<name>) …` and waits (at most 1 s, on a wait queue)
+  until the victim's address space is released, then the allocation retries. The victim's own failing fault does not
+  wait: it returns to user mode and dies by the pending SIGKILL. `/proc/self/oom_score` (0..2000) and
+  `/proc/self/oom_score_adj` (-1000..1000; lowering it needs root, Linux `CAP_SYS_RESOURCE`) are per process and
+  inherited by fork. The kernel starts the compositor and the setup wizard with -1000, so an app launcher must
+  give the apps it starts 0 again. The desktop notification that names the killed app is MEM-8.
+- **Pressure stall information** (`kernel/mm/pressure.c`): direct reclaim and waiting for an OOM victim are memory
+  stalls. *some* is time with at least one stalled thread, *full* time in which no other thread was running or ready
+  (sampled when a stall starts or ends). `/proc/pressure/memory` shows `avg10`, `avg60`, `avg300` (Linux decay
+  factors, 2 s periods computed lazily at the next stall or read, so an idle system does no PSI work) and `total`
+  in µs. Writing `some|full <threshold µs> <window µs>` (window 500 ms to 10 s) to an open file makes it a trigger:
+  `poll` reports `POLLPRI` once the stall grew by the threshold within one window, at most once per window. Triggers
+  are checked when a stall ends, not by a timer; at most 32 exist at once.
+
 ## User address spaces: region tree and range operations
 
 A process's regions (`memory_region_t`, Linux's VMAs) live in a **range tree** (`kernel/lib/range_tree.c`): an AVL
@@ -300,13 +328,9 @@ first touch, never at `mmap` time.
 - **Watermarks and the reclaim thread:** done, see [Reclaim](#reclaim).
 - **Reclaim order:** clean page-cache pages → dirty file pages after writeback → anonymous pages to zram → anonymous
   pages to disk swap, balanced by `vm.swappiness`; see [Reclaim](#reclaim).
-- **Overcommit:** Linux heuristic mode (`vm.overcommit_memory=0`), with commit accounting in `/proc/meminfo`
-  (`Committed_AS`, `CommitLimit`) so modes 1 and 2 work too.
-- **OOM killer:** when reclaim fails, kill the process with the highest `oom_score` (RSS + swap + page tables, scaled
-  by `oom_score_adj`). The compositor, the session and system services run with `oom_score_adj=-1000`. The user gets
-  a notification naming the app that was closed.
-- **Pressure information:** `/proc/pressure/memory` (PSI) wakes a userspace low-memory service before the OOM killer
-  is needed (like systemd-oomd). Apps can register PSI triggers.
+- **Overcommit, OOM killer, pressure information:** done, see [Out of memory](#out-of-memory). Planned on top: a
+  userspace low-memory service woken by PSI triggers before the OOM killer is needed (like systemd-oomd), and the
+  notification naming the closed app (MEM-8).
 - **Limits per app and per user:** cgroup v2 memory controller (`memory.max`, `memory.high`, `memory.swap.max`), used by
   the Business edition (ENT) and by the game layer to keep background apps small while a game runs.
 - **Huge pages:** transparent huge pages in `madvise` mode, so games and Wine get 2 MiB pages (fewer TLB misses)

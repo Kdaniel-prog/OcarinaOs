@@ -138,6 +138,7 @@ abi_checks=(
 )
 pressure_checks=(
     "OCARINA-RECLAIM-RESIDENT-OK|reclaim: reading a file twice the RAM through mmap keeps a program's 32 MiB resident (256 MiB guest)"
+    "OCARINA-ABI-OOM-OK|out of memory: overcommit modes 0/1/2, the OOM killer ends a runaway allocator with SIGKILL, a PSI trigger fires"
 )
 leak_checks=(
     "OCARINA-LEAK-TEST-OK|no leak after 200 rounds of fork/exec, threads, pipes, sockets, TCP and UDP on loopback, mmap, a 1 TiB reservation with mremap and DONTNEED, files, file locks, DRM buffers, threads racing on one DRM file"

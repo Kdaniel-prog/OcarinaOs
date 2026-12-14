@@ -1,4 +1,5 @@
 #include "task.h"
+#include "out_of_memory.h"
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/mm/heap.h"
@@ -132,6 +133,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         linux->uid            = parent->uid;
         linux->gid            = parent->gid;
         memory_copy(linux->resource_limits, parent->resource_limits, sizeof(linux->resource_limits));
+        linux->oom_score_adjust = parent->oom_score_adjust;
         memory_copy(linux->command_name, parent->command_name, sizeof(linux->command_name));
         string_copy(linux->current_directory, parent->current_directory, VFS_PATH_MAX);
         string_copy(linux->executable_path, parent->executable_path, VFS_PATH_MAX);
@@ -198,6 +200,7 @@ static void release_address_space(linux_process_t *process) {
     address_space_release(process->address_space);
     process->address_space = NULL;
     process->process->pagemap = kernel_pagemap;
+    linux_out_of_memory_address_space_released(process);
 }
 
 static void process_put(linux_process_t *process) {

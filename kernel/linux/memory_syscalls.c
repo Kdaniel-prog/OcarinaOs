@@ -49,6 +49,7 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
         .fixed      = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0,
         .no_replace = (flags & MAP_FIXED_NOREPLACE) != 0,
         .grows_down = (flags & MAP_GROWSDOWN) != 0,
+        .no_reserve = (flags & MAP_NORESERVE) != 0,
     };
     if (flags & MAP_ANONYMOUS) {
         if (map_type != MAP_PRIVATE) {

@@ -37,6 +37,8 @@ typedef struct memory_region {
     uint8_t               grows_down;
     uint8_t               write_denied;   /* shared mapping of a file opened without write access (Linux !VM_MAYWRITE) */
     uint8_t               locked;         /* mlock: resident, never reclaimed (Linux VM_LOCKED) */
+    uint8_t               no_reserve;     /* MAP_NORESERVE outside vm.overcommit_memory=2 (Linux VM_NORESERVE) */
+    uint8_t               committed;      /* charged to Committed_AS (Linux VM_ACCOUNT) */
 } memory_region_t;
 
 /* Per-exec layout; random like Linux unless the process has ADDR_NO_RANDOMIZE (see docs/linux-abi.md, "Memory"). */
@@ -66,6 +68,7 @@ typedef struct address_space {
     uint64_t               total_bytes;   /* Linux total_vm */
     uint64_t               data_bytes;    /* Linux data_vm */
     uint64_t               locked_bytes;  /* Linux locked_vm */
+    uint64_t               committed_bytes;   /* this space's part of Committed_AS */
     uint8_t                lock_future;   /* mlockall(MCL_FUTURE): new mappings are locked */
     uint64_t               reclaim_cursor;   /* the page-table clock of reclaim resumes here */
 } address_space_t;
@@ -88,6 +91,7 @@ typedef struct region_request {
     int           no_replace;     /* with fixed: fail with -EEXIST instead */
     int           grows_down;
     int           write_denied;   /* mprotect may not add PROT_WRITE */
+    int           no_reserve;     /* MAP_NORESERVE */
     vnode_t      *vnode;
     uint64_t      file_offset;
     uint64_t      file_bytes;

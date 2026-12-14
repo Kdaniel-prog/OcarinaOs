@@ -72,6 +72,7 @@ typedef struct linux_process {
     uint32_t                execution_domain;   /* Linux personality(2) value, kept across fork and exec */
     uint32_t                uid, gid;
     struct rlimit           resource_limits[RLIM_NLIMITS];   /* inherited by fork, kept across execve */
+    int16_t                 oom_score_adjust;   /* /proc/<pid>/oom_score_adj, inherited by fork */
     char                    command_name[16];
     char                    current_directory[VFS_PATH_MAX];
     char                    executable_path[VFS_PATH_MAX];

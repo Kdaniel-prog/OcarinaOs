@@ -103,7 +103,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/lib/range_tree.c \
             kernel/lib/text.c \
             kernel/mm/dma.c \
-            kernel/mm/reclaim.c \
+            kernel/mm/reclaim.c kernel/mm/overcommit.c kernel/mm/pressure.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
             kernel/mm/kernel_stack.c \
@@ -115,7 +115,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/elf_loader.c \
             kernel/linux/fd.c \
             kernel/linux/process_files.c \
-            kernel/linux/memory_reclaim.c \
+            kernel/linux/memory_reclaim.c kernel/linux/out_of_memory.c \
             kernel/linux/file_lock.c \
             kernel/linux/pipe.c \
             kernel/linux/syscall.c \
