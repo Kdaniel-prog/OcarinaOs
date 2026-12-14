@@ -70,7 +70,12 @@ reused. So a driver never returns from a timeout while the device can still touc
 - **AHCI:** stops the port's command list (`PxCMD.ST` cleared, wait for `CR` to clear), resets the link with a
   COMRESET (`PxSCTL.DET`), and starts the port again. A device error (`TFES`) gets the same recovery.
 - **NVMe:** completions are matched by command identifier, and stale ones from an earlier command are skipped. On a
-  timeout the controller is reset (`CC.EN = 0` ends every outstanding command) and the I/O queues are created again.
+  timeout the controller is reset (`CC.EN = 0` ends every outstanding command), the I/O queues are created again
+  (`[NVMe] controller reset done, queues rebuilt`), and the command is retried once, like Linux `nvme_retry_req`
+  does for commands a reset cancelled. If the reset fails, the controller is disabled and later commands fail at once.
+  `make test` step 17 boots with `ocarina.self_test=faults`: the driver writes the first I/O command to the queue
+  without ringing the doorbell, so the controller never sees it, the command times out after 5 s, and the retried
+  read after the reset must return the disk's signature.
 - **virtio-blk:** the device is reset (status 0, which stops all queue access) and the disk goes offline.
 - **ATA PIO:** after the soft reset at boot the driver sleeps until the drive leaves BSY (up to 31 s, the ATA limit),
   because QEMU finishes the reset later and drops an IDENTIFY sent before. Data transfers poll with a 1 s limit. `FLUSH CACHE` sleeps a tick between status checks for up to

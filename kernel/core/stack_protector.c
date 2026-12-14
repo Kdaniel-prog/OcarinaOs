@@ -65,15 +65,8 @@ static void self_test_thread_main(void) {
     thread_exit();
 }
 
-static int command_line_equals(const char *text, const char *expected) {
-    for (; *text && *text == *expected; text++, expected++) {}
-    return *text == *expected;
-}
-
 void stack_self_test_start(void) {
-    struct limine_kernel_file_response *response = limine_kernel_file_request.response;
-    const char *command_line = response && response->kernel_file ? response->kernel_file->cmdline : NULL;
-    if (!command_line || !command_line_equals(command_line, SELF_TEST_COMMAND_LINE)) return;
+    if (!kernel_command_line_equals(SELF_TEST_COMMAND_LINE)) return;
     process_t *process = process_create(PERSONALITY_KERNEL);
     thread_t *thread = process ? thread_create(process, self_test_thread_main) : NULL;
     if (thread) sched_add_thread(thread);

@@ -7,6 +7,7 @@
 #include "display/virtio_gpu.h"
 #include "platform/limine_requests.h"
 #include "platform/acpi.h"
+#include "platform/acpi_interpreter.h"
 #include "cpu/idt.h"
 #include "cpu/exception_table.h"
 #include "cpu/local_apic.h"
@@ -172,6 +173,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     boot_splash_step(5, "Initializing display...");
 
     pci_initialize();
+    acpi_interpreter_initialize();   /* before any driver: INTx routing needs the _PRT tables */
     virtio_gpu_init();   /* no-op if no virtio-gpu device */
     boot_splash_step(10, "Detecting graphics adapter...");
 
