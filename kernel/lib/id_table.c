@@ -80,57 +80,66 @@ int id_table_allocate(id_table_t *table, void *entry, uint32_t *id) {
     return 1;
 }
 
+/* The inner nodes above a leaf: nodes[level] for level 1..depth-1. */
+typedef struct {
+    id_table_node_t *nodes[LEVELS_MAX];
+    uint32_t depth;
+} node_path_t;
+
 /* The leaf holding index, or NULL when no id of that leaf is in use. */
-static id_table_node_t *leaf_find(const id_table_t *table, uint64_t index, id_table_node_t **path) {
+static id_table_node_t *leaf_find(const id_table_t *table, uint64_t index, node_path_t *path) {
+    path->depth = 0;
     if (!table->root || index >= capacity_of(table->levels)) return NULL;
     id_table_node_t *node = table->root;
     for (uint32_t level = table->levels - 1; level > 0 && node; level--) {
-        path[level] = node;
+        path->nodes[level] = node;
         node = node->slots[slot_of(index, level)];
     }
+    if (node) path->depth = table->levels;
     return node;
 }
 
 void *id_table_find(const id_table_t *table, uint32_t id) {
-    id_table_node_t *path[LEVELS_MAX];
-    id_table_node_t *leaf = id >= table->first_id ? leaf_find(table, id - table->first_id, path) : NULL;
+    node_path_t path;
+    id_table_node_t *leaf = id >= table->first_id ? leaf_find(table, id - table->first_id, &path) : NULL;
     return leaf ? leaf->slots[slot_of(id - table->first_id, 0)] : NULL;
 }
 
 void id_table_replace(id_table_t *table, uint32_t id, void *entry) {
-    id_table_node_t *path[LEVELS_MAX];
-    id_table_node_t *leaf = id >= table->first_id ? leaf_find(table, id - table->first_id, path) : NULL;
+    node_path_t path;
+    id_table_node_t *leaf = id >= table->first_id ? leaf_find(table, id - table->first_id, &path) : NULL;
     uint32_t slot = slot_of(id - table->first_id, 0);
     if (leaf && (leaf->used & slot_bit(slot))) leaf->slots[slot] = entry;
 }
 
 /* Clears the "full" marks above the freed slot and frees nodes that became empty (never the root). */
-static void path_release(id_table_t *table, id_table_node_t **path, id_table_node_t *leaf, uint64_t index) {
+static void path_release(const node_path_t *path, id_table_node_t *leaf, uint64_t index) {
     id_table_node_t *child = leaf;
-    for (uint32_t level = 1; level < table->levels; level++) {
+    for (uint32_t level = 1; level < path->depth; level++) {
+        id_table_node_t *parent = path->nodes[level];
         uint32_t slot = slot_of(index, level);
-        path[level]->full &= ~slot_bit(slot);
+        parent->full &= ~slot_bit(slot);
         if (child->used == 0) {
             kfree(child);
-            path[level]->slots[slot] = NULL;
-            path[level]->used &= ~slot_bit(slot);
+            parent->slots[slot] = NULL;
+            parent->used &= ~slot_bit(slot);
         }
-        child = path[level];
+        child = parent;
     }
 }
 
 void *id_table_remove(id_table_t *table, uint32_t id) {
     if (id < table->first_id) return NULL;
     uint64_t index = id - table->first_id;
-    id_table_node_t *path[LEVELS_MAX] = { NULL };   /* leaf_find fills the levels it walks */
-    id_table_node_t *leaf = leaf_find(table, index, path);
+    node_path_t path;
+    id_table_node_t *leaf = leaf_find(table, index, &path);
     uint32_t slot = slot_of(index, 0);
     if (!leaf || !(leaf->used & slot_bit(slot))) return NULL;
     void *entry = leaf->slots[slot];
     leaf->slots[slot] = NULL;
     leaf->used &= ~slot_bit(slot);
     leaf->full &= ~slot_bit(slot);
-    path_release(table, path, leaf, index);
+    path_release(&path, leaf, index);
     if (--table->count == 0) {
         tree_free(table->root, table->levels - 1);
         table->root = NULL;
@@ -139,13 +148,13 @@ void *id_table_remove(id_table_t *table, uint32_t id) {
     return entry;
 }
 
-/* Search state of id_table_next: the first index wanted, and the index of the entry found. */
+/* Index the search starts at, and the index of the entry it found. */
 typedef struct {
     uint64_t start;
     uint64_t found;
 } next_search_t;
 
-/* Depth-first search for the first non-NULL entry at an index >= search->start below node, whose first index is base. */
+/* Depth-first search for the first non-NULL entry at an index >= start below node, whose first index is base. */
 static void *node_next(const id_table_node_t *node, uint32_t level, uint64_t base, next_search_t *search) {
     uint32_t shift = SLOT_BITS * level;
     uint32_t first_slot = search->start > base ? (uint32_t)((search->start - base) >> shift) : 0;
@@ -164,7 +173,7 @@ static void *node_next(const id_table_node_t *node, uint32_t level, uint64_t bas
 }
 
 void *id_table_next(const id_table_t *table, uint32_t *id) {
-    next_search_t search = { .start = *id > table->first_id ? *id - table->first_id : 0 };
+    next_search_t search = { *id > table->first_id ? *id - table->first_id : 0, 0 };
     if (!table->root || search.start >= capacity_of(table->levels)) return NULL;
     void *entry = node_next(table->root, table->levels - 1, 0, &search);
     if (entry) *id = (uint32_t)search.found + table->first_id;

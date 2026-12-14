@@ -10,6 +10,7 @@ Kernel memory lives in `kernel/mm/`. User address spaces (regions, page faults, 
 | `vmm.c/h` | Page tables, HHDM helpers, page-table range walker, the MMIO window (`ioremap`/`iounmap`), firmware-table mappings, the W^X self-test ([security.md](security.md#kernel-page-tables-sec-3)) |
 | `kernel_stack.c/h` | 16 KiB kernel stacks (threads and IST) in their own range at `0xFFFFFE0000000000` (PML4 entry 508), each above 16 KiB of unmapped guard pages; next-fit slot bitmap, freed slots reused after one batched `tlb_shootdown_kernel` per 32 ([security.md](security.md#kernel-stacks-sec-7)) |
 | `dma.c/h` | Zeroed, physically contiguous DMA buffers under a device address limit, and the DMA self-test |
+| `page_runs.c/h` | Scatter-gather page runs for big device buffers (like a Linux `sg_table`): runs of up to 2 MiB that halve when memory is fragmented, kept in page-sized chunks (up to 64 runs in a small heap array instead, so a small buffer costs bytes, not a page), binary search by page; used for GEM objects and execbuffer staging ([drivers/graphics.md](drivers/graphics.md)) |
 | `memory_tag.h` | Subsystem tags used for accounting |
 | `memory_report.c/h` | `/proc/meminfo`, `/proc/memory_tags` and the `[MEM]` boot log |
 

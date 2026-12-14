@@ -8,43 +8,62 @@ Mesa (virgl Gallium driver, venus Vulkan driver)   compositor / KMS clients
         │ DRM_IOCTL_VIRTGPU_*                            │ DRM_IOCTL_MODE_*
         ▼                                                ▼
 /dev/dri/renderD128 ─────────── kernel/drm ─────────── /dev/dri/card0
-   drm.c         core: nodes, one drm_file per open file, ioctl dispatch, events
+   drm.c         core: drm_device, nodes, one drm_file per open file, ioctl dispatch, events
    drm_gem.c     GEM objects (reference counted), per-file handles, mmap offsets, PRIME
-   drm_mode.c    KMS: one CRTC/encoder/connector on scanout 0, dumb buffers, framebuffers
-   drm_virtgpu.c virtio-gpu driver ioctls
+   drm_mode.c    KMS: one CRTC/encoder/connector on the first scanout, dumb buffers, framebuffers
+   drm_virtgpu.c the virtio-gpu DRM driver: drm_driver_t table, driver ioctls, object callbacks
         │
-hal/display/virtio_gpu.c   PCI transport, control queue, 2D + virgl 3D commands
+hal/display/virtio_gpu.c   control queue on hal/bus/virtio.c, 2D + virgl 3D commands
 ```
 
 ## VirtIO-GPU driver (`hal/display/virtio_gpu.c`)
-- **Transport:** modern virtio-pci (vendor capabilities: common, notify, device config, and the shared-memory
-  capability with id `VIRTIO_GPU_SHM_ID_HOST_VISIBLE`) with a legacy I/O-port fallback. The legacy queue uses the
-  device's queue size and the legacy ring layout. Only the control queue is set up.
+- **Transport:** the shared modern virtio-pci transport `hal/bus/virtio.c` (common, notify, ISR and device-config
+  regions, split queues, MSI-X or INTx), like virtio-blk, virtio-net and virtio-snd. The driver itself only reads the
+  shared-memory capability with id `VIRTIO_GPU_SHM_ID_HOST_VISIBLE`. There is no legacy transport. Only the control
+  queue is set up (at most 64 entries).
 - **Host-visible memory:** with `hostmem=` QEMU exposes a BAR window. The driver records its physical range but does
   not map it in the kernel; only userspace maps blobs placed in it (`[VGPU] ... host-visible memory` at boot).
-- **Features:** `VIRTIO_F_VERSION_1` (modern only), `VIRTIO_GPU_F_VIRGL`, `F_EDID`, `F_RESOURCE_BLOB` and
-  `F_CONTEXT_INIT` when the device offers them.
+- **Features:** `VIRTIO_F_VERSION_1` and `VIRTIO_RING_F_INDIRECT_DESC` are required (QEMU offers both by default);
+  `VIRTIO_GPU_F_VIRGL`, `F_EDID`, `F_RESOURCE_BLOB` and `F_CONTEXT_INIT` are used when the device offers them.
 - **Boot:** queries capsets (virgl only), the display info of scanout 0 and the EDID physical size. Then it creates
   resource 1, backs it with the firmware (GOP) framebuffer and scans it out. The resource is `pitch / 4` pixels wide,
   so host strides match the guest pitch.
-- **Commands:** `RESOURCE_CREATE_2D/3D`, `RESOURCE_ATTACH_BACKING` (one entry per run, the entry table in its own descriptor as in Linux), `RESOURCE_UNREF`,
+- **Commands:** `RESOURCE_CREATE_2D/3D`, `RESOURCE_ATTACH_BACKING` (one entry per run; the entry table follows the command in single pages of 256 entries, one descriptor each, as in Linux), `RESOURCE_UNREF`,
   `SET_SCANOUT`, `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`, `GET_CAPSET_INFO`, `GET_CAPSET`, `GET_EDID`,
   `CTX_CREATE/DESTROY`, `CTX_ATTACH/DETACH_RESOURCE`, `TRANSFER_TO_HOST_3D`, `TRANSFER_FROM_HOST_3D`, `SUBMIT_3D`,
   `RESOURCE_CREATE_BLOB` (guest memory entries like attach), `RESOURCE_MAP_BLOB`, `RESOURCE_UNMAP_BLOB`.
-- **Completion:** the control queue gets MSI-X table entry 0 through `pci_attach_interrupt`. A command sleeps on a
-  wait queue until the interrupt reports a used-ring entry (`[VGPU] control queue completes through MSI-X`). One
-  command is in flight at a time: the kernel lock is dropped while a command sleeps ([../scheduler.md](../scheduler.md)),
-  so the shared command page has its own sleep lock (`command_lock`). Only the legacy transport and devices without
-  MSI-X still poll the used ring with a bounded loop; there a timeout disables the device.
+- **Commands in flight:** up to 16 at once (fewer if the queue is smaller), one per command slot. A slot owns ring
+  descriptor *i* and one page, allocated on first use: a 64-entry indirect descriptor table, the command (up to
+  512 bytes) and the response. Every command is a single `VIRTQUEUE_DESCRIPTOR_INDIRECT` descriptor pointing at the
+  slot's table; a chain longer than 64 entries gets its own table (at most 1024 entries, QEMU's `VIRTQUEUE_MAX_SIZE`).
+  Data that may exceed a page travels in single pages, one descriptor each: memory-entry tables, capset responses and
+  `SUBMIT_3D` command streams (one descriptor per staging run). So no command needs more than a few contiguous pages.
+  A thread without a free slot sleeps on the slot wait queue.
+- **Completion:** only by interrupt (MSI-X entry 0, or INTx checked through the ISR), never by polling. The interrupt
+  handler only wakes the completion wait queue; the woken threads drain the used ring in process context and mark
+  each finished slot, whoever submitted it (`[VGPU] control queue completes through MSI-X, 16 commands in flight`).
+  The kernel lock, dropped while a command sleeps ([../scheduler.md](../scheduler.md)), guards the free list and the
+  ring. A command not answered within 30 s marks the device failed; its slot and pages are never reused, because the
+  device may still write them.
 - **Fences:** 3D transfers and `SUBMIT_3D` carry `VIRTIO_GPU_FLAG_FENCE` and a rising fence id. The device answers a
-  fenced command only after the fence has signalled, so these calls return with the work done. The CPU now sleeps
-  instead of spinning, but the guest still never overlaps CPU work with GPU work. Asynchronous fences per ring are
-  ticket GFX-3.
+  fenced command only after the fence has signalled, so these calls return with the work done. A fence is pending
+  exactly while the slot that carries it is in flight (`virtio_gpu_fence_signalled`, at most 16 slots to check), so
+  `VIRTGPU_WAIT` reports a buffer busy while another thread's transfer or submission using it runs. Asynchronous
+  fences per ring are ticket GFX-3.
 
 The cursor queue is not used. A DRM cursor (`DRM_IOCTL_MODE_CURSOR` or a cursor plane) will bring it back.
 
-## DRM device nodes (`kernel/drm`)
-`devfs_init` creates `/dev/dri/card0` (primary) and `/dev/dri/renderD128` (render) when the VirtIO-GPU driver is active.
+## DRM device and driver (`kernel/drm`)
+Like Linux, the core works on a `drm_device_t` (the driver, the current master and the `GET_MAGIC` token map) and
+reaches the GPU only through the driver's `drm_driver_t` table (`kernel/drm/drm_private.h`, Linux `struct drm_driver`):
+name, date, description and version for `VERSION`; the driver ioctls, indexed by `number - DRM_COMMAND_BASE`;
+`probe`; the `/sys` parent device; the preferred display; file open and release; resource ids; dumb-buffer creation;
+object backing, open, close and free; scanout and framebuffer flush; the boot framebuffer's resource. Core ioctls sit
+in a table indexed by number too, so the lookup is O(1). `drm_virtgpu.c` provides the only driver, `virtgpu_driver`.
+
+## DRM device nodes
+`devfs_init` calls `drm_create_device_nodes`, which probes the drivers; when one finds its device, it creates
+`/dev/dri/card0` (primary) and `/dev/dri/renderD128` (render).
 Both share one vnode op table. Its `open` operation (called once per open file description, not for `O_PATH`) gives
 the open file its own `drm_file` and DRM file operations, like Linux `drm_open`; their release frees the `drm_file`
 state and then calls `vnode_file_release`. Page-flip events wake the file's own wait queue, which `poll` registers. Render nodes reject
@@ -66,15 +85,15 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 | `PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE` | 🟡 | dma-buf fd is a mappable vnode. Exported objects are pinned (see limits) |
 | `MODE_GETRESOURCES`, `GETCONNECTOR`, `GETENCODER`, `GETCRTC` | ✅ | CRTC 1, encoder 2, connector 3 (`VIRTUAL`); framebuffer ids start at 16 |
 | `MODE_SETCRTC` | ✅ | any mode that fits the framebuffer; `fb_id = -1` keeps the current one; mode-less call disables |
-| `MODE_CREATE_DUMB`, `MAP_DUMB`, `DESTROY_DUMB` | ✅ | 32 bpp only (like virtio-gpu), 2D resource `B8G8R8X8` |
+| `MODE_CREATE_DUMB`, `MAP_DUMB`, `DESTROY_DUMB` | ✅ | 32 bpp only (like virtio-gpu), 2D resource `B8G8R8X8`; like Linux, only the pitch and object size limit the dimensions |
 | `MODE_ADDFB`, `ADDFB2`, `RMFB` | ✅ | `XRGB8888`, `ARGB8888`, offset 0, no modifiers |
 | `MODE_PAGE_FLIP` | ✅ | completes immediately; `DRM_MODE_PAGE_FLIP_EVENT` queues a `drm_event_vblank` read from the fd |
 | `MODE_DIRTYFB` | ✅ | transfers the damaged clips to the host and flushes them (needed for front-buffer rendering) |
 | `VIRTGPU_GETPARAM` | ✅ | `3D_FEATURES`, `CAPSET_QUERY_FIX`, `RESOURCE_BLOB`, `HOST_VISIBLE`, `CONTEXT_INIT`, `SUPPORTED_CAPSET_IDs`; `CROSS_DEVICE` reports 0 |
 | `VIRTGPU_GET_CAPS` | ✅ | fetched from the host on every call |
 | `VIRTGPU_RESOURCE_CREATE`, `RESOURCE_INFO`, `MAP` | ✅ | 3D resource with virgl, otherwise 2D with Linux's 2D restrictions |
-| `VIRTGPU_EXECBUFFER` | 🟡 | `FENCE_FD_OUT` returns an always-signalled fence fd (`SYNC_IOC_MERGE` of two gives another one); `FENCE_FD_IN` accepts only those; `RING_IDX` checked against `NUM_RINGS`; each submission is copied to its own contiguous pages (up to 1 MiB); no syncobjs |
-| `VIRTGPU_WAIT` | ✅ | never busy, because submission is synchronous |
+| `VIRTGPU_EXECBUFFER` | 🟡 | `FENCE_FD_OUT` returns an always-signalled fence fd (`SYNC_IOC_MERGE` of two gives another one); `FENCE_FD_IN` accepts only those; `RING_IDX` checked against `NUM_RINGS`; each submission (up to 1 MiB) is staged in its own scatter-gather page runs, so no contiguous block is needed; no syncobjs |
+| `VIRTGPU_WAIT` | ✅ | `EBUSY` while a transfer or submission that uses the buffer is still in flight on another thread |
 | `VIRTGPU_TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST` | ✅ | fenced 3D transfers; 2D transfer without virgl, like Linux |
 | `VIRTGPU_CONTEXT_INIT` | 🟡 | capset id, ring count accepted; ring polling and debug name ignored. Venus contexts (capset 4) run in step 13 |
 | `VIRTGPU_RESOURCE_CREATE_BLOB` | 🟡 | `BLOB_MEM_GUEST`, `HOST3D`, `HOST3D_GUEST`; flags `USE_MAPPABLE`, `USE_SHAREABLE` (`USE_CROSS_DEVICE` → `-EINVAL`); the optional command stream is submitted first, as in Linux. Venus (`HOST3D`) runs in step 13 |
@@ -89,8 +108,9 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
   context's resources, so no detach commands are sent) and the boot framebuffer comes back if the CRTC was left
   disabled (Linux fbdev restore). The small struct itself stays until the objects it created are gone, because they
   are charged to it.
-- **GEM objects** are zeroed guest pages in scatter-gather runs of up to 2 MiB (halved when memory is fragmented)
-  plus one host resource; `mmap` maps them page by page, only `MAP_SHARED` and never past the object's size (`EINVAL`), with a reference count:
+- **GEM objects** are zeroed guest pages in scatter-gather runs of up to 2 MiB (halved when memory is fragmented,
+  `kernel/mm/page_runs.c`, like a Linux `sg_table`: the runs live in page-sized chunks and a binary search finds the run
+  of a page) plus one host resource; `mmap` maps them page by page, only `MAP_SHARED` and never past the object's size (`EINVAL`), with a reference count:
   every handle, framebuffer, dma-buf file, mapping and running ioctl holds one. Host blobs (`BLOB_MEM_HOST3D`) have no
   guest pages; a mappable one gets a range in the host-visible region from `kernel/lib/range_allocator.c` (holes in an
   augmented AVL tree, lowest fit in O(log n), like `drm_mm`), and `RESOURCE_MAP_BLOB` places it there before the
@@ -109,9 +129,10 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
   `PRIME_FD_TO_HANDLE` gives the importing file its own handle (the same one again if it already holds the object).
   There is no flink (`GEM_OPEN`), so there are no global names.
 - **Limits per file:** at most 65536 objects created and 65536 handles held, guest memory up to half of RAM, objects
-  of 1 byte to 4 GiB - 4 KiB (virtio memory entries carry 32-bit lengths). `EXECBUFFER` takes at most 65536 handles,
+  of 1 byte to 4 GiB - 4 KiB (virtio memory entries carry 32-bit lengths). QEMU accepts at most 16384 memory entries
+  per resource, which a 512 MiB object meets even when built only from 64 KiB holes. `EXECBUFFER` takes at most 65536 handles,
   `CONTEXT_INIT` at most 4 parameters and `SETCRTC` at most 1 connector (`-EINVAL`, as Linux).
-- **Sleeping commands:** virtio-gpu commands sleep on MSI-X and drop the kernel lock ([../scheduler.md](../scheduler.md)),
+- **Sleeping commands:** virtio-gpu commands sleep on the queue interrupt and drop the kernel lock ([../scheduler.md](../scheduler.md)),
   so every "look up, sleep, use" goes through a reference, and tables change before a command sleeps:
   - a new handle is reserved empty while the context attach sleeps (Linux `drm_gem_handle_create_tail`), so nobody
     can close or use a half-made handle;
@@ -120,8 +141,8 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
     release sleep, so `mmap` can never bring it back;
   - the per-file `context_lock` (sleep lock) serialises virgl context creation and `CONTEXT_INIT`;
   - the device `mode_lock` (sleep lock) covers the CRTC and framebuffers in `SETCRTC`, `PAGE_FLIP`, `DIRTYFB`, `RMFB`
-    and the release of a file, like Linux's modeset locks. Lock order: `mode_lock` or `context_lock`, then the
-    virtio-gpu `command_lock`.
+    and the release of a file, like Linux's modeset locks. Several commands may be in flight under them, from
+    different files and threads.
 - **Events:** `read` blocks for a page-flip event unless `O_NONBLOCK`; a buffer too small for one event reads 0, as in
   Linux. A full event queue (8 events) fails `PAGE_FLIP` with `ENOMEM` instead of losing the event. Timestamps use
   `CLOCK_MONOTONIC`.
@@ -174,15 +195,17 @@ also requires `tools/test/mesa_vulkan_test.c` to find `Virtio-GPU Venus` and rea
 `tools/test/drm_thread_stress.h` races 4 threads on one DRM file: two `GEM_CLOSE` the same handle (exactly one
 succeeds, the other gets `EINVAL`) while two `mmap` it (success, `EINVAL` or `EACCES`), and each creates, maps,
 exports and destroys its own buffers. Step 10 runs it for 100 rounds on 4 CPUs in its own boot
-(`tools/test/drm_stress_test.c`, `-vga virtio`); step 9 runs it on 1 CPU, where a forked child that opens `card0`
-itself also gets `EACCES` for the parent's offset and memory must return to its baseline afterwards.
+(`tools/test/drm_stress_test.c`, 2 GiB, `virtio-vga,max_hostmem=4G`). The same boot then fragments memory: it fills
+all but 96 MiB of free RAM with 64 KiB dumb buffers from several `card0` files (one 16-page buddy block each), frees
+every other one, creates one 8192x16384 (512 MiB) dumb buffer, writes its first, middle and last page through one
+mapping and reads them back through a second one (`OCARINA-DRM-FRAGMENTED-OK`). Step 9 runs the thread stress on
+4 CPUs too, where a forked child that opens `card0` itself also gets `EACCES` for the parent's offset and memory must
+return to its baseline afterwards.
 
-Untested: the legacy transport, `RING_IDX`, `TRANSFER_FROM_HOST`, EDID sizes.
+Untested: `RING_IDX`, `TRANSFER_FROM_HOST`, EDID sizes, INTx completion.
 
 ## Limits
 - One seat: no logind-style seat switching or master revocation on VT switch (GFX-1).
-- No per-command timeout or device reset once commands sleep on the interrupt (GFX-3).
+- A command that times out (30 s) disables the device; there is no device reset (GFX-3).
 - One scanout, no hardware cursor, no gamma, no vblank counter beyond page-flip events.
-- Execbuffer command streams are still copied to contiguous pages (up to 1 MiB).
-- The DRM core still calls virtio-gpu directly; a `drm_device` with a driver operations table is open (REV-23).
 - `/sys` holds only the GPU's entries; the rest of COMPAT-2 (other devices, uevents) is open.

@@ -3,7 +3,6 @@
 #include "serial.h"
 #include "../clipboard/clipboard.h"
 #include "fb.h"
-#include "virtio_gpu.h"
 #include "drm/drm.h"
 #include "mm/vmm.h"
 #include "mm/pmm.h"
@@ -385,8 +384,7 @@ void devfs_init(vnode_t *dev_dir) {
     g_shm_dir = ramfs_mkdir(dev_dir, "shm");
 
     /* /dev/dri/card0 + renderD128 — DRM/KMS (see docs/drivers/graphics.md) */
-    vnode_t *dri_directory = virtio_gpu_active() ? ramfs_mkdir(dev_dir, "dri") : NULL;
-    if (dri_directory) drm_create_device_nodes(dri_directory);
+    drm_create_device_nodes(dev_dir);
 
     serial_puts("[VFS] devfs: /dev/{null,zero,serial,clipboard,fb0,input/event{0,1},ntsync,shm} registered.\n");
 }
