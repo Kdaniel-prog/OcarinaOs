@@ -63,6 +63,11 @@ void sched_group_set_bandwidth(sched_group_t *group, uint64_t quota_nanoseconds,
 /* Moves thread into group (or recomputes its weight after the group's weight changed), keeping its lag. */
 void sched_set_group(thread_t *thread, sched_group_t *group);
 
+/* Asks cpu to run the scheduler soon (an IPI unless it is the caller); safe from any context. */
+void     sched_request_reschedule(uint32_t cpu);
+/* Frequency governor input (Linux cpufreq_update_util): runs on cpu at every scheduler event, interrupts off, run queue locked. */
+void     sched_set_utilization_hook(void (*hook)(uint32_t cpu, uint32_t utilization, uint64_t now));
+
 /* Called by the timer interrupt; returns the next scheduler deadline for this CPU (0 = none, the CPU is idle). */
 uint64_t sched_timer_tick(uint64_t now);
 /* Personality work on the way back to user mode after an interrupt: pending() is a cheap racy check, work() runs under the kernel lock. */

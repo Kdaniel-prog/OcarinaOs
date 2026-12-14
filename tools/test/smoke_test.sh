@@ -62,7 +62,6 @@ hardware_checks=(
     "[APIC] IOAPIC routing active|IOAPIC replaces the 8259 PIC"
     "[TIMER] tickless: no periodic tick on idle CPUs|one-shot LAPIC timer, no periodic tick when idle"
     "[IDLE] states: C1 (ACPI HLT)|idle driver: ACPI C-states, HLT when there is no _CST"
-    "[CPUFREQ] no HWP/CPPC|CPU frequency: without HWP or CPPC the firmware keeps the clock"
     "[PCI] ECAM configuration access|PCIe ECAM configuration access (MCFG)"
     "[SMP] 4 CPUs online|SMP: all 4 CPUs started"
     "[xHCI] controller ready|xHCI host controller"
@@ -78,6 +77,8 @@ hardware_checks=(
     "(rtl8139): IP=10.0.2.15|RTL8139: DHCP lease"
     "(e1000e): IP=10.0.2.15|e1000e: DHCP lease"
     "every buffer within its device's DMA limit|DMA: with 6 GiB of RAM every driver buffer fits its device's DMA limit (AHCI S64A, HDA 64OK, xHCI AC64, RTL8139)"
+    "[CPUFREQ] self-test: schedutil drops to 800 MHz idle, reaches 3200 MHz busy, keeps user and thermal limits|schedutil decisions on a fake driver"
+    "[CPUFREQ] cppc_cpufreq: 4 CPUs, 800-3200 MHz, governor schedutil|cpufreq: ACPI _CPC (test SSDT, SystemIO DesiredPerformance)"
 )
 virgl_checks=(
     "[VGPU] virgl 3D enabled|virgl feature negotiated"
@@ -198,6 +199,14 @@ scheduler_checks=(
     "OCARINA-SCHED-TEARDOWN-OK|fork/exec/exit storm of multithreaded children on 4 CPUs, two execs at once, no leak"
     "OCARINA-SCHED-SHOOTDOWN-OK|mprotect TLB shootdown storm while threads wake each other"
     "OCARINA-SCHED-FUTEX-OK|4 threads on one FUTEX_WAKE_OP word, op encoding, CMP_REQUEUE counts"
+    "[CPUFREQ] acpi-cpufreq: 4 CPUs, 800-3200 MHz, governor schedutil|cpufreq: ACPI _PSS and _PCT (test SSDT)"
+    "[THERMAL] fan FAN0 off|thermal: the fan starts above _AC0, the zone notifies 0x80 once cooled, the fan stops"
+    "OCARINA-SCHED-CPUFREQ-OK|cpufreq sysfs: schedutil reaches 3.2 GHz under load and 800 MHz idle, scaling_max_freq, powersave"
+    "OCARINA-SCHED-THERMAL-OK|/sys/class/thermal: trip points, fan state, passive cooling limits CPU 1 through cpufreq"
+)
+thermal_shutdown_checks=(
+    "critical temperature 110.0 C reached (trip 105.0 C), powering off|thermal: a zone above _CRT powers off in order"
+    "[ACPI] entering S5 (power off)|thermal: S5 after the critical trip"
 )
 drm_stress_checks=(
     "OCARINA-DRM-STRESS-OK|DRM: 4 threads on 4 CPUs race GEM_CLOSE, mmap and buffer churn on one file"
@@ -443,6 +452,8 @@ run_bounded "$work_directory/filesystem_disks" "$DISK_SETUP_TIMEOUT_SECONDS" bas
 filesystem_disks_process=$!
 run_bounded "$work_directory/crash_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_crash_disk.sh "$work_directory" >"$work_directory/crash_disk.log" 2>&1 &
 crash_disk_process=$!
+run_bounded "$work_directory/acpi_tables" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_acpi_tables.sh "$work_directory" >"$work_directory/acpi_tables.log" 2>&1 &
+acpi_tables_process=$!
 # The step-13 Mesa disk builds in parallel too, and so does the probe for a host QEMU that can run Venus.
 run_bounded "$work_directory/mesa_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_mesa_disk.sh "$work_directory" >"$work_directory/mesa_disk.log" 2>&1 &
 mesa_disk_process=$!
@@ -463,7 +474,7 @@ if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_dire
 else
     report FAIL "kernel + userspace + ISO build"
     grep -E 'error' "$work_directory/build.log" | head -20
-    kill "$disks_process" "$memory_disk_process" "$scheduler_disk_process" "$filesystem_disks_process" 2>/dev/null
+    kill "$disks_process" "$memory_disk_process" "$scheduler_disk_process" "$filesystem_disks_process" "$acpi_tables_process" 2>/dev/null
     exit 1
 fi
 warning_count=$(grep 'warning:' "$work_directory/build.log" | grep -vc 'Clock skew')   # drvfs timestamps run slightly ahead of the WSL clock
@@ -542,12 +553,24 @@ if [ "$disks_ready" -eq 1 ]; then
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
 fi
+# The GAP-4 test SSDTs (tools/test/acpi_test_tables.asl): _PSS and thermal zones in step 10, _CPC in step 4, a critical zone in step 18.
+thermal_table=() cppc_table=() critical_table=()
+acpi_tables_ready=0
+if wait "$acpi_tables_process"; then
+    acpi_tables_ready=1
+    thermal_table=(-acpitable file="$work_directory/acpi-thermal.aml")
+    cppc_table=(-acpitable file="$work_directory/acpi-cppc.aml")
+    critical_table=(-acpitable file="$work_directory/acpi-critical.aml")
+    write_expected_lines "$work_directory/thermal_shutdown.expected" "${thermal_shutdown_checks[@]}"
+    boot_until "$work_directory/thermal_shutdown.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/thermal_shutdown.expected" -- \
+        -machine q35 -m 512M -nic none -cdrom ocarina.iso "${critical_table[@]}" &
+fi
 scheduler_disk_ready=0
 if wait "$scheduler_disk_process"; then scheduler_disk_ready=1; fi
 write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]}"
 if [ "$scheduler_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
-        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 512M \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 512M "${thermal_table[@]}" \
         -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
     write_expected_lines "$work_directory/drm_stress.expected" "${drm_stress_checks[@]}"
     boot_until "$work_directory/drm_stress.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/drm_stress.expected" -- \
@@ -619,7 +642,7 @@ boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/b
 boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/uefi.expected" -- \
     -machine q35 -cpu "$PROTECTED_CPU" -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
 boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/hardware.expected" -- \
-    -machine q35 -smp 4 -m 6G -cdrom ocarina.iso \
+    -machine q35 -smp 4 -m 6G -cdrom ocarina.iso "${cppc_table[@]}" \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
     -drive file="$work_directory/nvme.img",if=none,id=nvme0,format=raw -device nvme,serial=ocarina0,drive=nvme0 \
     -drive file="$work_directory/sata.img",if=none,id=sata0,format=raw -device ide-hd,drive=sata0,bus=ide.0 \
@@ -643,11 +666,11 @@ boot_until "$work_directory/interrupts.log" "$BOOT_TIMEOUT_SECONDS" "$work_direc
     -netdev user,id=network1 -device rtl8139,netdev=network1 \
     -netdev user,id=network2 -device e1000e,netdev=network2 \
     -audiodev none,id=audio0 -device intel-hda -device hda-duplex,audiodev=audio0 &
-if [ "$disks_ready" -eq 1 ]; then
+if [ "$disks_ready" -eq 1 ] && [ "$acpi_tables_ready" -eq 1 ]; then
     qmp_when_ready "$work_directory/power.log" "$work_directory/power-qmp.socket" "OCARINA-CPUIDLE" '{"execute": "system_powerdown"}' &
     boot_until "$work_directory/power.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/power.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU,+arat" -m 512M -cdrom ocarina-test.iso -nic none -qmp unix:"$work_directory/power-qmp.socket",server,nowait \
-        -acpitable file="$work_directory/acpi_test_table.aml" \
+        -acpitable file="$work_directory/acpi-power.aml" \
         -drive file="$work_directory/power.img",if=none,id=powerdisk,format=raw -device ide-hd,drive=powerdisk,bus=ide.0 &
 fi
 if [ "$virtio_sound_available" -eq 1 ]; then
@@ -887,11 +910,20 @@ else
 fi
 
 echo "== 20. ACPI power button and power-off (q35: QMP system_powerdown)"
-if [ "$disks_ready" -eq 1 ]; then
+if [ "$disks_ready" -eq 1 ] && [ "$acpi_tables_ready" -eq 1 ]; then
     report_checks "$work_directory/power.log" "${power_checks[@]}"
     expect_no_crash "$work_directory/power.log" "no CPU exception (ACPI events)"
 else
     report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
+fi
+
+echo "== 21. Thermal shutdown (test SSDT: a zone above _CRT)"
+if [ "$acpi_tables_ready" -eq 1 ]; then
+    report_checks "$work_directory/thermal_shutdown.log" "${thermal_shutdown_checks[@]}"
+    expect_no_crash "$work_directory/thermal_shutdown.log" "no CPU exception (thermal shutdown)"
+else
+    report FAIL "ACPI test tables (see tools/test/make_acpi_tables.sh)"
+    tail -5 "$work_directory/acpi_tables.log"
 fi
 
 echo

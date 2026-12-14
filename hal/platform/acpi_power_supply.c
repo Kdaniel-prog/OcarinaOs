@@ -3,7 +3,7 @@
 #include "acpi_interpreter.h"
 #include "serial.h"
 #include "system_timer.h"
-#include "cpu/cpu_frequency.h"
+#include "cpu_frequency.h"
 #include "../../kernel/core/system_power.h"
 #include "../../kernel/linux/linux_uapi.h"
 #include "../../kernel/lib/sleep_lock.h"

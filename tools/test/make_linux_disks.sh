@@ -8,10 +8,10 @@ tools_root="$directory/tools"
 disk_root="$directory/ext4-root"
 mkdir -p "$package_cache" "$tools_root" "$disk_root/bin"
 
-# iw, hostapd, wpa_supplicant, iasl (acpica-tools) and their libraries are unmodified Ubuntu packages; glibc comes from the ISO. Fetched here, never committed.
+# iw, hostapd, wpa_supplicantand their libraries are unmodified Ubuntu packages; glibc comes from the ISO. Fetched here, never committed.
 for package in busybox-static dosfstools mtools iw libnl-3-200 libnl-genl-3-200 libnl-route-3-200 \
                hostapd wpasupplicant libssl3t64 libpcsclite1 libdbus-1-3 libsystemd0 libcap2 libgcrypt20 liblz4-1 \
-               liblzma5 libzstd1 libgpg-error0 acpica-tools; do
+               liblzma5 libzstd1 libgpg-error0; do
     if ! ls "$package_cache/${package}_"*.deb >/dev/null 2>&1; then
         (cd "$package_cache" && apt-get download "$package" >/dev/null)
     fi
@@ -128,8 +128,7 @@ EOF
 chmod +x "$wifi_root/ocarina-autostart"
 /usr/sbin/mkfs.ext4 -q -F -d "$wifi_root" "$directory/wifi.img" 64M >/dev/null
 
-# Step 20: the test SSDT gives q35 a battery, an AC adapter, a lid and a C2 state; the script reads them from /sys.
-"$(find "$tools_root" -name iasl -type f | head -1)" -p "$directory/acpi_test_table" tools/test/acpi_test_table.asl >/dev/null
+# Step 20: the test SSDT (tools/test/make_acpi_tables.sh) gives q35 a battery, an AC adapter, a lid and a C2 state; the script reads them from /sys.
 power_root="$directory/power-root"
 mkdir -p "$power_root/bin"
 cp "$disk_root/bin/busybox" "$power_root/bin/busybox"

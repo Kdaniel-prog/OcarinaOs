@@ -70,3 +70,37 @@ void text_append_left_aligned(text_t *text, const char *string, uint32_t width) 
     text_append(text, string);
     for (; written < width; written++) text_append_character(text, ' ');
 }
+
+int text_append_decimal_line(text_t *text, uint64_t value) {
+    text_append_decimal(text, value);
+    text_append_character(text, '\n');
+    return 0;
+}
+
+int text_append_line(text_t *text, const char *string) {
+    text_append(text, string);
+    text_append_character(text, '\n');
+    return 0;
+}
+
+int text_parse_decimal(const char *text, uint64_t length, uint64_t *value) {
+    if (length && text[length - 1] == '\n') length--;
+    if (!length || length > 20) return 0;
+    uint64_t result = 0;
+    for (uint64_t index = 0; index < length; index++) {
+        if (text[index] < '0' || text[index] > '9') return 0;
+        uint64_t digit = (uint64_t)(text[index] - '0');
+        if (result > (UINT64_MAX - digit) / 10) return 0;
+        result = result * 10 + digit;
+    }
+    *value = result;
+    return 1;
+}
+
+int text_matches_line(const char *text, uint64_t length, const char *line) {
+    if (length && text[length - 1] == '\n') length--;
+    uint64_t index = 0;
+    for (; index < length && line[index]; index++)
+        if (text[index] != line[index]) return 0;
+    return index == length && !line[index];
+}

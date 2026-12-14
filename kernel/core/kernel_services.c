@@ -8,6 +8,7 @@
 #include "../../kernel/mm/heap.h"
 #include "platform/serial.h"
 #include "audio/sound_card.h"
+#include "platform/thermal.h"
 
 static volatile uint32_t pending_services = 0;
 static wait_queue_t services_wait_queue = WAIT_QUEUE_INITIALIZER;
@@ -60,6 +61,7 @@ static void kernel_services_thread(void) {
         wait_queue_wait(&services_wait_queue, services_pending, NULL);
         uint32_t services = __atomic_exchange_n(&pending_services, 0, __ATOMIC_SEQ_CST);
         if (services & KERNEL_SERVICE_REAP) release_finished_threads();
+        if (services & KERNEL_SERVICE_THERMAL) thermal_poll();
         if (services & KERNEL_SERVICE_SOUND) sound_service();
         if (services & KERNEL_SERVICE_IO_NOTIFY) linux_wait_run_deferred();
         wayland_tick();

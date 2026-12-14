@@ -11,7 +11,8 @@
 #include "platform/acpi.h"
 #include "platform/acpi_interpreter.h"
 #include "cpu/cpu_idle.h"
-#include "cpu/cpu_frequency.h"
+#include "platform/cpu_frequency.h"
+#include "platform/thermal.h"
 #include "cpu/idt.h"
 #include "cpu/exception_table.h"
 #include "cpu/local_apic.h"
@@ -274,9 +275,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     acpi_interpreter_initialize();   /* before any driver: INTx routing needs the _PRT tables */
     acpi_bus_initialize();
     cpu_idle_initialize();           /* C-states come from _CST */
-    cpu_frequency_initialize();
     cpu_idle_sysfs_initialize();
-    cpu_frequency_sysfs_initialize();
     virtio_gpu_init();   /* no-op if no virtio-gpu device */
     boot_splash_step(10, "Detecting graphics adapter...");
 
@@ -347,6 +346,9 @@ void __attribute__((no_stack_protector)) kmain(void) {
     virtio_block_initialize();
     sound_initialize();
     disk_mount_all();
+    cpu_frequency_initialize();   /* after /sys exists and the CPUs are up */
+    cpu_frequency_self_test();
+    thermal_initialize();         /* after cpufreq: passive cooling clamps it; after the mounts: _CRT flushes them */
     boot_splash_step(80, "Storage and audio...");
 
     /* ── Networking ─────────────────────────────────────────────────── */

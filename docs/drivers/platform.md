@@ -16,7 +16,9 @@ Scheduling on all CPUs, the kernel lock, tickless timers and the lock order are 
 5. `smp_initialize(sched_idle)`: starts the application processors (APs), which enter the scheduler.
 6. `pci_initialize()` picks ECAM or port I/O. `acpi_interpreter_initialize()` loads the AML namespace (below), so the
    `_PRT` tables are ready before any driver asks for an INTx line. Drivers then register their interrupts.
-7. `kmain` ends in `sched_idle()`.
+7. After the disks are mounted, `cpu_frequency_initialize()`, its self-test and `thermal_initialize()` run
+   ([below](#cpu-frequency-and-thermal)): they need the namespace, every CPU online and `/sys`.
+8. `kmain` ends in `sched_idle()`.
 
 ## ACPI (`hal/platform/acpi.c`)
 The RSDP comes from the Limine RSDP request. The parser uses the XSDT when the RSDP revision is 2 or higher, otherwise
@@ -226,6 +228,7 @@ Interrupt handlers cannot take the kernel lock, so they cannot wake Linux poll a
 otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` wakes the wait queues that interrupt handlers and timer callbacks deferred
 (`linux_wait_queue_wake_deferred`: evdev, devfs input, the ALSA timer, timerfd), `KERNEL_SERVICE_SOUND` runs
 `sound_service()` (PCM pointers, then each stream's queue),
+`KERNEL_SERVICE_THERMAL` re-reads the thermal zones whose `_TZP` or passive sampling period ran out,
 and `KERNEL_SERVICE_WAYLAND` runs one pass of the in-kernel Wayland leftover. Nothing in it
 polls on a timer.
 
@@ -262,10 +265,76 @@ off until the state itself enables them (`sti; hlt`, MWAIT or an I/O C-state), s
 between the check and the wait. States, governor and `/sys` statistics: [../scheduler.md](../scheduler.md#idle-states-halcpucpu_idlec-halplatformacpi_processorc).
 With the GUI off an idle system takes no timer or device interrupts at all ([../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
 
+## CPU frequency and thermal
+GAP-4. The code is in `hal/platform/cpu_frequency.c` (policies, governor, sysfs), `cpu_frequency_drivers.c` (backends),
+`thermal.c` (ACPI thermal zones), `acpi_processor.c` (processor objects to CPU indexes) and `hal/cpu/thermal_throttle.c`.
+
+**Drivers**, probed in this order; the first that works drives every CPU, and its name is Linux's `scaling_driver`:
+| Driver | Hardware | How it sets a frequency |
+|--------|----------|-------------------------|
+| `intel_cpufreq` | Intel HWP (CPUID.06H:EAX bit 7) | `IA32_PM_ENABLE` = 1 on each CPU; `IA32_HWP_REQUEST` min = lowest, max = policy maximum, desired = governor choice, EPP by the power source (Intel SDM vol. 3 section 15.4). One HWP level = 100 MHz, as intel_pstate assumes on non-hybrid cores |
+| `amd-pstate` | AMD CPPC MSRs (CPUID 0x80000008 EBX bit 27) and a `_CPC` | `MSR_AMD_CPPC_ENABLE` = 1, levels from `MSR_AMD_CPPC_CAP1`, nominal frequency from `_CPC`; `MSR_AMD_CPPC_REQ` max/min/desired |
+| `cppc_cpufreq` | ACPI `_CPC` revision 2/3 (ACPI 6.5 section 8.4.6) | DesiredPerformance register; registers in SystemMemory, SystemIO or functional fixed hardware (an MSR read-modify-write); the optional Enable register is set. Needs Highest, Nominal, Lowest Performance and Nominal Frequency |
+| `acpi-cpufreq` | ACPI `_PSS` + `_PCT` (section 8.4.7) | `_PSS` Control value to the `_PCT` control register; functional fixed hardware means `IA32_PERF_CTL` bits 15:0 (Intel) or `MSR_AMD_PERF_CTL` (AMD). `_PPC` caps the maximum, again on `Notify(processor, 0x80)` |
+
+The HWP and CPPC drivers write the energy performance preference with every request: `balance_performance` (0x80) on AC, `balance_power` (Intel 0xC0, AMD 0xBF) on battery. The AC adapter driver calls `cpu_frequency_power_source_changed()`; `energy_performance_preference` in the policy directory shows the current one.
+
+With none of them (QEMU without a test table), the log says `[CPUFREQ] no HWP, CPPC or _PSS` and nothing runs.
+Capabilities are read on the bootstrap CPU and assumed equal on every core (hybrid CPUs are GAP-5). Every CPU has its
+own policy: `_PSD` coordination domains are not read, which is right for HW_ALL (hardware picks the domain maximum)
+but not for SW_ALL. `_CPC` registers in PCC (the mailbox) are not supported, so those platforms fall back to `_PSS`.
+
+**Governor.** schedutil without frequency invariance, as Linux `get_next_freq`: `target = 1.25 x current x
+utilization / 1024`, then the lowest supported frequency at or above it (`CPUFREQ_RELATION_L`) inside the limits.
+It runs in the scheduler's utilization hook ([../scheduler.md](../scheduler.md#utilization-and-the-frequency-governor)),
+on the CPU it decides for, at most once per rate limit (1000 transition latencies, at most 2 ms; 1 ms without a
+latency), sooner when a limit changed. There is no governor timer: an idle CPU sleeps with whatever it had, and its
+first event after waking sees the decayed utilization and picks the lowest P-state. The MSR or port write happens
+right there (Linux fast switch). `performance` and `powersave` are also available. The first scheduler event on each
+CPU runs the driver's per-CPU setup and the thermal interrupt setup; `cpu_frequency_initialize` sends every CPU a
+reschedule IPI so it happens at boot. Limits: `scaling_min_freq`/`scaling_max_freq` as written, `_PPC`, and the
+passive cooling step; `scaling_max_freq` shows the effective maximum.
+
+**sysfs**, Linux layout: `/sys/devices/system/cpu/cpufreq/policy<N>/` with `affected_cpus`, `related_cpus`,
+`cpuinfo_min_freq`, `cpuinfo_max_freq`, `cpuinfo_transition_latency`, `scaling_driver`, `scaling_governor` (writable),
+`scaling_available_governors`, `scaling_cur_freq`, `scaling_min_freq` and `scaling_max_freq` (writable), plus
+`scaling_available_frequencies` for `acpi-cpufreq`; `/sys/devices/system/cpu/cpu<N>/cpufreq` links to the policy.
+
+**Thermal zones.** Every ACPI `ThermalZone` becomes `thermal_zone<N>` (`/sys/devices/virtual/thermal/`, linked from
+`/sys/class/thermal/`) with `type` (`acpitz`), `temp` (millidegrees, `_TMP` read again on every read, 273.2 K = 0 C as
+in Linux), `mode`, `policy`, `available_policies` and `trip_point_<K>_type`/`_temp` in Linux's order: critical, hot,
+passive, active 0..9. On boot, on `Notify(zone, 0x80)` and on each poll the zone re-reads `_TMP` and then:
+- at or above `_CRT`: log, `vfs_sync_all()`, `acpi_power_off()` (Linux `orderly_poweroff`);
+- at or above `_HOT`: log only (no suspend yet, GAP-3);
+- passive (`_PSV`, `_PSL`, `_TC1`, `_TC2`, `_TSP`): trend = `_TC1 x (Tn - Tn-1) + _TC2 x (Tn - Tpsv)` (ACPI 6.5
+  section 11.1.5); above `_PSV` with a positive trend, each CPU in `_PSL` loses one cpufreq step per `_TSP`, and below
+  `_PSV` it gets one back. A step is one `_PSS` state, or a tenth of the range for HWP and CPPC;
+- active (`_ACx`/`_ALx`): a fan (PNP0C0B) runs while any zone is at or above an active trip that lists it; on means
+  the `_PR0` power resources `_ON` and `_PS0`, off means `_PS3` and `_OFF`. Fans are `cooling_device<N>` with `type`
+  (`Fan`), `max_state` (1) and `cur_state`.
+`Notify(zone, 0x81)` and `0x82` re-read the trip points and device lists. A zone is polled only when its `_TZP` asks
+for it or while passive cooling is engaged (every `_TSP`), through one timer event that wakes the services thread;
+otherwise thermal costs nothing while idle. The sysfs trip files are created once; trips that appear later through
+0x81 are used but not listed.
+
+**Throttle events.** On CPUs with the thermal monitor (CPUID.01H:EDX bits 9, 22 and 29), each CPU programs its LVT
+thermal entry and the high and low threshold interrupts of `IA32_THERM_INTERRUPT`, and sets TM1, unless firmware
+routes the entry to SMI (as Linux `therm_throt.c`). The interrupt logs `[THERMAL] CPU<n>: core temperature above
+threshold, cpu clock throttled` and `normal` on each PROCHOT change and counts the events in
+`/sys/devices/system/cpu/cpu<N>/thermal_throttle/core_throttle_count`. Package-level events and HWP interrupts are not used.
+
+**Needs real hardware (🟡).** QEMU has no HWP, CPPC MSRs, thermal monitor or `IA32_PERF_CTL`. Check on a bare-metal
+Intel laptop: `[CPUFREQ] intel_cpufreq` at boot, `scaling_cur_freq` near `cpuinfo_min_freq` when idle and at the top
+under `stress`, `IA32_HWP_REQUEST` (rdmsr 0x774) following it; on AMD Zen 2+: `[CPUFREQ] amd-pstate`; on an older
+machine without either: `acpi-cpufreq` with the firmware `_PSS`; and a real `thermal_zone0/temp` that rises under load.
+The throttle interrupt needs a CPU that reaches PROCHOT.
+
 ## Tests
 `make test` step 4 (q35, `-smp 4`) checks `[ACPI] MADT: 4 CPUs`, `[APIC] IOAPIC routing active`,
 `[TIMER] tickless: no periodic tick on idle CPUs`, `[PCI] ECAM configuration access` and `[SMP] 4 CPUs online`.
-Step 10 tests the scheduler, SMP and timers ([../testing.md](../testing.md)). Step 17 adds a second HDA controller
+Step 10 tests the scheduler, SMP and timers ([../testing.md](../testing.md)), and with a test SSDT also cpufreq
+through `_PSS` and the thermal zones; step 4 loads a `_CPC` table and step 18 a zone above `_CRT`
+([../testing.md](../testing.md#acpi-test-tables)). Every boot runs the schedutil self-test against a fake driver. Step 17 adds a second HDA controller
 with MSI turned off on q35 and checks that its INTx line comes from `_PRT` and that it plays. Steps 2 and 3 cover the
 same code paths on `pc` (port I/O PCI, one CPU) and UEFI. These were checked by hand and are not in the suite: PS/2
 keyboard and mouse IRQs through the IOAPIC (keys and mouse moves sent from the QEMU monitor), busybox `reboot -f` on

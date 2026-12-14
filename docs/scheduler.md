@@ -75,6 +75,17 @@ process's group (kernel threads at none).
   threads of the group stop at their next tick. A thread can overrun by one housekeeping tick (10 ms) per period, and
   it is throttled only on its way back to user mode, never inside the kernel.
 
+### Utilization and the frequency governor (`kernel/sched/utilization.c`)
+Each run queue tracks how busy its CPU is, like Linux PELT: time is cut into 1024 µs periods, each period weighs
+`y = 0.5^(1/32)` of the next one, so the average (0..1024) halves after 32 ms of idle and reaches 1024 under constant load.
+`utilization_update` closes the unfinished period and all whole periods since the last event in O(1): whole half-lives
+are shifts, the rest is a 32-entry table of `y^n`. The scheduler updates it at every `schedule()` (accounting the span
+before the switch as busy or idle) and at the busy CPU's 10 ms housekeeping tick, then calls the hook installed with
+`sched_set_utilization_hook` (Linux `cpufreq_update_util`) on that CPU, with the run queue locked and interrupts off.
+The cpufreq governor ([drivers/platform.md](drivers/platform.md#cpu-frequency-and-thermal)) is that hook, so frequency
+changes happen only on scheduler events: an idle CPU has no tick and makes no decision. `sched_request_reschedule(cpu)`
+lets other code ask a CPU for one scheduler event (cpufreq uses it for per-CPU setup and new limits).
+
 ### CPU choice and load balancing
 - A woken thread goes back to its previous CPU if that CPU is idle, otherwise to any idle CPU it may use, otherwise to
   the allowed CPU with the fewest runnable threads. A remote CPU gets a reschedule IPI (vector 0xF1).
@@ -185,26 +196,9 @@ menu governor's correction for device interrupts that end idle early). The deepe
 yet: Intel per-model tables (`intel_idle`, for firmware without `_CST`), `_LPI`, HPET broadcast, package C-state
 residency counters.
 
-### CPU frequency (`hal/cpu/cpu_frequency.c`)
-Like Linux `intel_pstate` and `amd-pstate-epp` in active mode, the hardware picks the clock and the kernel only sets
-limits and an energy preference, so there is no governor tick:
-- **Intel HWP** (`CPUID.06H:EAX[7]`): `IA32_PM_ENABLE` on every CPU, then `IA32_HWP_REQUEST` with minimum = the
-  maximum efficiency ratio (`MSR_PLATFORM_INFO`, Linux's minimum P-state), maximum = the highest performance from
-  `IA32_HWP_CAPABILITIES` (turbo included), desired 0 (autonomous) and the energy preference when `CPUID.06H:EAX[10]`.
-- **AMD CPPC** (`CPUID.80000008H:EBX[27]`): `MSR_AMD_CPPC_ENABLE`, then `MSR_AMD_CPPC_REQ` with the lowest and highest
-  performance from `MSR_AMD_CPPC_CAP1` and the energy preference.
-- **Energy preference** follows the power source like power-profiles-daemon's balanced profile:
-  `balance_performance` (0x80) on AC, `balance_power` (Intel 0xC0, AMD 0xBF) on battery. The AC adapter driver calls
-  `cpu_frequency_power_source_changed()`; the MSRs are per CPU, so the calling thread visits each CPU by affinity.
-- **sysfs**: `/sys/devices/system/cpu/cpufreq/policyN/` with `scaling_driver`, `scaling_governor` (`powersave`),
-  `scaling_available_governors`, `affected_cpus`, `related_cpus`, `energy_performance_preference` and
-  `energy_performance_available_preferences`, plus `cpuinfo_min_freq`, `cpuinfo_max_freq`, `scaling_min_freq`,
-  `scaling_max_freq` and `base_frequency` in kHz (ratio x 100 MHz) on non-hybrid Intel CPUs; `cpuN/cpufreq` links to
-  its policy.
-- Without HWP or CPPC (QEMU, older CPUs) the boot logs `[CPUFREQ] no HWP/CPPC` and the firmware keeps the clock.
-- Not done yet: the `_PSS`/`_PCT` fallback (acpi-cpufreq needs a utilization governor such as schedutil), shared-memory
-  CPPC through `_CPC` (Zen 2 without the MSRs), hybrid Intel frequency scaling, `scaling_cur_freq` (APERF/MPERF),
-  writable policy files for power-profiles-daemon, thermal limits (GAP-4).
+### CPU frequency
+One implementation: the schedutil governor, the HWP, CPPC and `_PSS` drivers, the energy preference that follows the AC adapter
+and the thermal limits are in [drivers/platform.md](drivers/platform.md#cpu-frequency-and-thermal) (`hal/platform/cpu_frequency*.c`).
 
 ### Measured (QEMU q35, 4 CPUs, TCG)
 - Before: a 100 Hz periodic LAPIC tick on the bootstrap CPU, always on; APs were never used.
@@ -250,6 +244,8 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
 - `timerfd`, `poll`, `epoll_wait`, `futex` timeouts still round to 10 ms ticks; only sleeps use the timer queues.
 - No periodic balancing between busy CPUs, no NUMA or SMT awareness, no `SCHED_FIFO`/`SCHED_RR`; CPU groups
   only scale thread weights instead of scheduling groups as entities (CGROUP-1).
+- Utilization is not frequency-invariant (no APERF/MPERF scaling) and is per CPU, not per task: a thread that migrates
+  does not carry its history, so the new CPU ramps up over a few tens of milliseconds.
 - Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
   buffers have their own sleeping locks (`kernel/lib/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a

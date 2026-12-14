@@ -6,6 +6,7 @@
 #define KERNEL_SERVICE_WAYLAND    (1u << 1)   /* a Unix socket or input changed: let the in-kernel Wayland server look */
 #define KERNEL_SERVICE_SOUND      (1u << 2)   /* a sound card interrupt: update PCM pointers, then wake pollers */
 #define KERNEL_SERVICE_REAP       (1u << 3)   /* free threads that exited and have left every CPU */
+#define KERNEL_SERVICE_THERMAL    (1u << 4)   /* a thermal zone's _TZP or passive sampling period ran out */
 
 struct thread;
 
