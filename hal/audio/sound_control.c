@@ -2,6 +2,7 @@
 #include "sound_card.h"
 #include "alsa_uapi.h"
 #include "../../kernel/vfs/ramfs.h"
+#include "../../kernel/mm/heap.h"
 #include "../../kernel/linux/linux_uapi.h"
 #include <stddef.h>
 
@@ -71,14 +72,12 @@ static int64_t control_element_info(const sound_card_t *card, uint64_t argument)
     return copy_to_user(argument, &info, sizeof(info));
 }
 
-static int64_t control_element_value(sound_card_t *card, uint64_t argument, int write) {
-    static struct snd_ctl_elem_value value;    /* 1224 bytes; ioctls run under the kernel lock */
-    if (copy_from_user(&value, argument, sizeof(value))) return -EFAULT;
-    int index = element_find(card, &value.id);
+static int64_t control_element_transfer(sound_card_t *card, struct snd_ctl_elem_value *value, int write) {
+    int index = element_find(card, &value->id);
     if (index < 0) return -ENOENT;
     sound_control_t *control = &card->controls[index];
     if (write) {
-        int64_t requested = value.value.integer[0];
+        int64_t requested = value->value.integer[0];
         int32_t maximum = control->is_switch ? 1 : control->maximum;
         if (requested < 0 || requested > maximum) return -EINVAL;
         if (control->value != (int32_t)requested) {
@@ -86,10 +85,20 @@ static int64_t control_element_value(sound_card_t *card, uint64_t argument, int 
             if (card->operations->control_apply) card->operations->control_apply(card, control);
         }
     }
-    element_id_fill(card, index, &value.id);
-    sound_bytes_zero(&value.value, sizeof(value.value));
-    value.value.integer[0] = control->value;
-    return copy_to_user(argument, &value, sizeof(value));
+    element_id_fill(card, index, &value->id);
+    sound_bytes_zero(&value->value, sizeof(value->value));
+    value->value.integer[0] = control->value;
+    return 0;
+}
+
+/* The 1224-byte request lives on the heap: too big for a kernel stack, and a static copy would be shared by every card. */
+static int64_t control_element_value(sound_card_t *card, uint64_t argument, int write) {
+    struct snd_ctl_elem_value *value = kmalloc(sizeof(*value));
+    if (!value) return -ENOMEM;
+    int64_t result = copy_from_user(value, argument, sizeof(*value)) ? -EFAULT : control_element_transfer(card, value, write);
+    if (result == 0) result = copy_to_user(argument, value, sizeof(*value));
+    kfree(value);
+    return result;
 }
 
 static int64_t control_tlv_read(const sound_card_t *card, uint64_t argument) {
@@ -108,8 +117,7 @@ static int64_t write_integer(uint64_t argument, int32_t value) {
     return copy_to_user(argument, &value, sizeof(value));
 }
 
-static int64_t control_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
-    sound_card_t *card = vnode->private;
+static int64_t control_ioctl_locked(sound_card_t *card, uint64_t request, uint64_t argument) {
     int32_t device;
     switch ((uint32_t)request) {
     case SNDRV_CTL_IOCTL_PVERSION:         return write_integer(argument, SNDRV_CTL_VERSION);
@@ -130,6 +138,15 @@ static int64_t control_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument
     case SNDRV_CTL_IOCTL_POWER_STATE:      return write_integer(argument, SNDRV_CTL_POWER_D0);
     default:                               return -ENOTTY;
     }
+}
+
+/* Element writes sleep on codec verbs, so the card lock keeps them apart from the card's PCM ioctls. */
+static int64_t control_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
+    sound_card_t *card = vnode->private;
+    sleep_lock_acquire(&card->lock);
+    int64_t result = control_ioctl_locked(card, request, argument);
+    sleep_lock_release(&card->lock);
+    return result;
 }
 
 /* No element ever changes behind the application's back yet, so there are no events to read. */
