@@ -204,6 +204,9 @@ scheduler_checks=(
     "OCARINA-SCHED-CPUFREQ-OK|cpufreq sysfs: schedutil reaches 3.2 GHz under load and 800 MHz idle, scaling_max_freq, powersave"
     "OCARINA-SCHED-THERMAL-OK|/sys/class/thermal: trip points, fan state, passive cooling limits CPU 1 through cpufreq"
 )
+abi_skippable_checks=(
+    "OCARINA-ABI-CGROUP-IO-THROTTLE-|Linux ABI: cgroup io.max riops=2 spaces disk reads by sleeping"
+)
 thermal_shutdown_checks=(
     "critical temperature 110.0 C reached (trip 105.0 C), powering off|thermal: a zone above _CRT powers off in order"
     "[ACPI] entering S5 (power off)|thermal: S5 after the critical trip"
@@ -539,7 +542,7 @@ if [ "$memory_disk_ready" -eq 1 ]; then
         -drive file="$work_directory/pressure.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/swap.img",if=ide,index=1,format=raw &
 fi
-write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
+write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}" "${abi_skippable_checks[@]}"
 if [ "$disks_ready" -eq 1 ]; then
     boot_until_panic_screen "$work_directory/panic.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/panic.ppm" -- \
         -machine pc -smp 2 -cdrom ocarina-test.iso -m 512M -nic none \
@@ -755,6 +758,7 @@ fi
 echo "== 6. Linux ABI + filesystems (ext4 + FAT32 IDE disks, busybox, glibc ABI test)"
 if [ "$disks_ready" -eq 1 ]; then
     report_checks "$work_directory/abi.log" "${abi_checks[@]}"
+    report_skippable_checks "$work_directory/abi.log" "${abi_skippable_checks[@]}"
     grep -a -E 'OCARINA-(ABI|NET)-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
     expect_no_crash "$work_directory/abi.log" "no CPU exception (Linux ABI)"
     if fat32_clean "$work_directory/fat32.img"; then report PASS "FAT32 clean flag set after poweroff -f"; else report FAIL "FAT32 clean flag set after poweroff -f"; fi

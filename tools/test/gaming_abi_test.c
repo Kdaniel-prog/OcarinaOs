@@ -74,6 +74,11 @@ static void report(const char *area, int passed) {
     fflush(stdout);
 }
 
+static void skip(const char *area, const char *reason) {
+    printf("OCARINA-ABI-%s-SKIP: %s\n", area, reason);
+    fflush(stdout);
+}
+
 static int failed(const char *what) {
     snprintf(detail, sizeof(detail), "%s (errno %d)", what, errno);
     return 0;
@@ -1080,10 +1085,12 @@ static void cgroup_io_throttle_child(const char *path, const char *numbers) {
 
 static void cgroup_io_throttle_cases(void) {
     char path[300], numbers[32];
-    if (!io_disk_find(path, numbers)) return;
+    if (!io_disk_find(path, numbers)) { skip("CGROUP-IO-THROTTLE", "no disk in the root io.stat"); return; }
     pid_t child = fork();
     if (child == 0) cgroup_io_throttle_child(path, numbers);
-    EXPECT(child_exit_code(child) == 0);
+    int passed = child_exit_code(child) == 0 || failed("io.max riops=2 did not space the reads");
+    EXPECT(passed);
+    report("CGROUP-IO-THROTTLE", passed);
 }
 
 /* A cgroup namespace shows paths from its own root and "/.." for cgroups above it. */
