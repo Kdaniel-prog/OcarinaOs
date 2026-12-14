@@ -47,6 +47,16 @@
 #define REFUSED_PORT           9
 #define NETLINK_BUFFER         8192
 #define NETLINK_WAIT_MS        15000
+#define NETLINK_PAYLOAD        128
+#define ETH0_INDEX             2
+#define ETH0_PREFIX_LENGTH     24
+#define DHCP_ROUTE_METRIC      100
+#define TEST_NETWORK           "192.0.2.0"   /* RFC 5737 TEST-NET-1 */
+#define DISCIPLINE_PPM         500
+#define DISCIPLINE_WAIT_NS     500000000L
+#define DISCIPLINE_GAIN_MINIMUM_NS 150000      /* 500 ppm of 500 ms is 250 us */
+#define DISCIPLINE_GAIN_MAXIMUM_NS 350000
+#define PLL_OFFSET_US          1000
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-NET-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -457,9 +467,45 @@ static const char *clock_adjust_failure(void) {
     return NULL;
 }
 
+/* How far CLOCK_REALTIME is ahead of CLOCK_MONOTONIC, in nanoseconds. */
+static long long realtime_lead(void) {
+    struct timespec real, monotonic;
+    clock_gettime(CLOCK_REALTIME, &real);
+    clock_gettime(CLOCK_MONOTONIC, &monotonic);
+    return (real.tv_sec - monotonic.tv_sec) * 1000000000LL + real.tv_nsec - monotonic.tv_nsec;
+}
+
+/* A 1000 us offset under STA_PLL is slewed off as phase >> (SHIFT_PLL + constant) per second, so it shrinks but stays. */
+static const char *clock_phase_lock_failure(void) {
+    struct timex lock = { .modes = ADJ_STATUS | ADJ_OFFSET, .status = STA_PLL, .offset = PLL_OFFSET_US }, read_back = { .modes = 0 };
+    if (adjtimex(&lock) < 0) return "ADJ_STATUS STA_PLL with ADJ_OFFSET";
+    sleep(1);
+    adjtimex(&read_back);
+    struct timex clear = { .modes = ADJ_OFFSET, .offset = 0 }, unlock = { .modes = ADJ_STATUS | ADJ_FREQUENCY, .status = 0, .freq = 0 };
+    adjtimex(&clear);
+    adjtimex(&unlock);
+    if (!(read_back.status & STA_PLL)) return "STA_PLL does not read back";
+    return read_back.offset > 0 && read_back.offset < PLL_OFFSET_US ? NULL : "the STA_PLL offset did not decay after 1 s";
+}
+
+/* ADJ_FREQUENCY makes CLOCK_REALTIME run faster than CLOCK_MONOTONIC by that many parts per million. */
+static const char *clock_discipline_failure(void) {
+    struct timex fast = { .modes = ADJ_FREQUENCY, .freq = DISCIPLINE_PPM << 16 }, normal = { .modes = ADJ_FREQUENCY, .freq = 0 };
+    long long before = realtime_lead();
+    if (adjtimex(&fast) < 0) return "ADJ_FREQUENCY";
+    struct timespec wait = { 0, DISCIPLINE_WAIT_NS };
+    nanosleep(&wait, NULL);
+    long long gained = realtime_lead() - before;
+    adjtimex(&normal);
+    if (fast.freq != DISCIPLINE_PPM << 16) return "ADJ_FREQUENCY does not read back";
+    if (gained < DISCIPLINE_GAIN_MINIMUM_NS || gained > DISCIPLINE_GAIN_MAXIMUM_NS) return "500 ppm did not gain about 250 us in 500 ms";
+    return clock_phase_lock_failure();
+}
+
 static void test_clock(void) {
     const char *failure = clock_step_failure();
     if (!failure) failure = clock_adjust_failure();
+    if (!failure) failure = clock_discipline_failure();
     report("CLOCK", failure == NULL, failure);
 }
 
@@ -494,6 +540,116 @@ static int set_interface_up(int socket_descriptor, const char *name, int up) {
     return ioctl(socket_descriptor, SIOCSIFFLAGS, &request);
 }
 
+/* ── rtnetlink requests: RTM_NEWADDR/DELADDR, RTM_NEWROUTE/DELROUTE, RTM_NEWLINK ── */
+
+typedef struct {
+    struct nlmsghdr header;
+    char            payload[NETLINK_PAYLOAD];
+} netlink_request_t;
+
+static void *request_begin(netlink_request_t *request, uint16_t type, uint16_t flags, size_t body_length) {
+    memset(request, 0, sizeof(*request));
+    request->header.nlmsg_len = NLMSG_LENGTH(body_length);
+    request->header.nlmsg_type = type;
+    request->header.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | flags;
+    return NLMSG_DATA(&request->header);
+}
+
+static void attribute_add(netlink_request_t *request, uint16_t type, const void *data, size_t length) {
+    struct rtattr *attribute = (struct rtattr *)((char *)&request->header + NLMSG_ALIGN(request->header.nlmsg_len));
+    attribute->rta_type = type;
+    attribute->rta_len = RTA_LENGTH(length);
+    memcpy(RTA_DATA(attribute), data, length);
+    request->header.nlmsg_len = NLMSG_ALIGN(request->header.nlmsg_len) + RTA_ALIGN(attribute->rta_len);
+}
+
+/* Sends the request and returns the error of its NLMSG_ERROR acknowledgement: 0 or a negative errno. */
+static int netlink_acknowledged(int netlink, netlink_request_t *request) {
+    static char buffer[NETLINK_BUFFER];
+    static uint32_t sequence;
+    request->header.nlmsg_seq = ++sequence;
+    if (send(netlink, request, request->header.nlmsg_len, 0) < 0) return -errno;
+    for (;;) {
+        ssize_t length = recv(netlink, buffer, sizeof(buffer), 0);
+        if (length <= 0) return -EIO;
+        for (struct nlmsghdr *header = (struct nlmsghdr *)buffer; NLMSG_OK(header, length); header = NLMSG_NEXT(header, length))
+            if (header->nlmsg_type == NLMSG_ERROR && header->nlmsg_seq == sequence) return ((struct nlmsgerr *)NLMSG_DATA(header))->error;
+    }
+}
+
+static int address_request(int netlink, uint16_t type, uint16_t flags, const char *address_text) {
+    netlink_request_t request;
+    struct ifaddrmsg *message = request_begin(&request, type, flags, sizeof(*message));
+    *message = (struct ifaddrmsg){ .ifa_family = AF_INET, .ifa_prefixlen = ETH0_PREFIX_LENGTH, .ifa_index = ETH0_INDEX };
+    struct in_addr address = { inet_addr(address_text) };
+    attribute_add(&request, IFA_LOCAL, &address, sizeof(address));
+    attribute_add(&request, IFA_ADDRESS, &address, sizeof(address));
+    return netlink_acknowledged(netlink, &request);
+}
+
+typedef struct {
+    uint16_t    type;
+    uint16_t    flags;
+    const char *destination;
+    uint8_t     prefix_length;
+} route_change_t;
+
+/* A route on eth0 through the QEMU gateway with the DHCP metric. */
+static int route_request(int netlink, const route_change_t *change) {
+    netlink_request_t request;
+    struct rtmsg *message = request_begin(&request, change->type, change->flags, sizeof(*message));
+    *message = (struct rtmsg){ .rtm_family = AF_INET, .rtm_dst_len = change->prefix_length, .rtm_table = RT_TABLE_MAIN,
+                               .rtm_protocol = RTPROT_BOOT, .rtm_scope = RT_SCOPE_UNIVERSE, .rtm_type = RTN_UNICAST };
+    struct in_addr destination = { inet_addr(change->destination) }, gateway = { inet_addr("10.0.2.2") };
+    uint32_t interface_index = ETH0_INDEX, metric = DHCP_ROUTE_METRIC;
+    if (change->prefix_length) attribute_add(&request, RTA_DST, &destination, sizeof(destination));
+    attribute_add(&request, RTA_GATEWAY, &gateway, sizeof(gateway));
+    attribute_add(&request, RTA_OIF, &interface_index, sizeof(interface_index));
+    attribute_add(&request, RTA_PRIORITY, &metric, sizeof(metric));
+    return netlink_acknowledged(netlink, &request);
+}
+
+static int link_request(int netlink, int up) {
+    netlink_request_t request;
+    struct ifinfomsg *message = request_begin(&request, RTM_NEWLINK, 0, sizeof(*message));
+    *message = (struct ifinfomsg){ .ifi_family = AF_UNSPEC, .ifi_index = ETH0_INDEX, .ifi_flags = up ? IFF_UP : 0, .ifi_change = IFF_UP };
+    return netlink_acknowledged(netlink, &request);
+}
+
+/* Removing eth0's address drops its routes as in Linux, so the default route is put back by RTM_NEWROUTE. */
+static const char *netlink_address_failure(int netlink) {
+    if (address_request(netlink, RTM_DELADDR, 0, "10.0.2.15") != 0) return "RTM_DELADDR eth0 10.0.2.15";
+    if (address_request(netlink, RTM_DELADDR, 0, "10.0.2.15") != -EADDRNOTAVAIL) return "a second RTM_DELADDR is not EADDRNOTAVAIL";
+    if (address_request(netlink, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, "10.0.2.15") != 0) return "RTM_NEWADDR eth0 10.0.2.15";
+    if (address_request(netlink, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, "10.0.2.15") != -EEXIST) return "a second RTM_NEWADDR is not EEXIST";
+    if (address_request(netlink, RTM_NEWADDR, NLM_F_CREATE, "10.0.2.99") != -EBUSY) return "a second IPv4 address is not EBUSY";
+    route_change_t default_route = { RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, "0.0.0.0", 0 };
+    if (route_request(netlink, &default_route) != 0 || !default_route_present()) return "RTM_NEWROUTE default via 10.0.2.2";
+    default_route.flags = NLM_F_CREATE | NLM_F_EXCL;
+    return route_request(netlink, &default_route) == -EEXIST ? NULL : "an existing route with NLM_F_EXCL is not EEXIST";
+}
+
+static const char *netlink_route_failure(int netlink) {
+    route_change_t test_route = { RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, TEST_NETWORK, 24 };
+    if (route_request(netlink, &test_route) != 0) return "RTM_NEWROUTE 192.0.2.0/24";
+    char text[FILE_TEXT_LIMIT * 4];
+    int listed = read_text("/proc/net/route", text, sizeof(text)) > 0 && strstr(text, "eth0\t000200C0\t0202000A") != NULL;
+    test_route.type = RTM_DELROUTE;
+    test_route.flags = 0;
+    if (route_request(netlink, &test_route) != 0) return "RTM_DELROUTE 192.0.2.0/24";
+    if (!listed) return "/proc/net/route lacks the RTM_NEWROUTE route";
+    return route_request(netlink, &test_route) == -ESRCH ? NULL : "a second RTM_DELROUTE is not ESRCH";
+}
+
+static const char *netlink_request_failure(void) {
+    int netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (netlink < 0) return "AF_NETLINK socket";
+    const char *failure = netlink_address_failure(netlink);
+    if (!failure) failure = netlink_route_failure(netlink);
+    close(netlink);
+    return failure;
+}
+
 /* Reads notifications until an RTM_NEWADDR for the interface index arrives or the wait ends. */
 static int address_notification_seen(int netlink, int index) {
     static char buffer[NETLINK_BUFFER];
@@ -509,22 +665,30 @@ static int address_notification_seen(int netlink, int index) {
     return 0;
 }
 
-/* Taking eth0 down and up restarts DHCP, which announces the address again on RTMGRP_IPV4_IFADDR. */
+static int interface_is_up(int socket_descriptor, const char *name) {
+    struct ifreq request;
+    return interface_ioctl(socket_descriptor, SIOCGIFFLAGS, name, &request) == 0 && (request.ifr_flags & IFF_UP);
+}
+
+/* Taking eth0 down (RTM_NEWLINK) and up (SIOCSIFFLAGS) restarts DHCP, which announces the address on RTMGRP_IPV4_IFADDR. */
 static const char *netlink_notification_failure(void) {
     int netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     struct sockaddr_nl local = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR };
     if (netlink < 0 || bind(netlink, (struct sockaddr *)&local, sizeof(local)) != 0) return "AF_NETLINK socket or bind";
     int control = socket(AF_INET, SOCK_DGRAM, 0);
-    int flapped = set_interface_up(control, "eth0", 0) == 0 && set_interface_up(control, "eth0", 1) == 0;
-    int seen = flapped && address_notification_seen(netlink, 2);
+    int down = link_request(netlink, 0) == 0 && !interface_is_up(control, "eth0");
+    int up = down && set_interface_up(control, "eth0", 1) == 0;
+    int seen = up && address_notification_seen(netlink, ETH0_INDEX);
     close(control);
     close(netlink);
-    if (!flapped) return "SIOCSIFFLAGS down and up on eth0";
+    if (!down) return "RTM_NEWLINK did not take eth0 down";
+    if (!up) return "SIOCSIFFLAGS up on eth0";
     return seen ? NULL : "no RTM_NEWADDR for eth0 after it came back up";
 }
 
 static void test_netlink(void) {
     const char *failure = netlink_dump_failure();
+    if (!failure) failure = netlink_request_failure();
     if (!failure) failure = netlink_notification_failure();
     report("NETLINK", failure == NULL, failure);
 }
