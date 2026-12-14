@@ -87,7 +87,7 @@ boot_until() {
     : >"$log"
     [[ " $* " == *" -display "* ]] || set -- "$@" -display none   # headless unless the caller picked a display (virgl needs sdl,gl=on)
     local stop_pattern=$CRASH_PATTERN
-    if [ -n "${EXPECT_PANIC-}" ]; then stop_pattern='\[EXCEPTION\]|PANIC'; else set -- "$@" -no-reboot; fi
+    if [ -n "${EXPECT_PANIC-}" ]; then stop_pattern='\[EXCEPTION\]'; else set -- "$@" -no-reboot; fi
     qemu-system-x86_64 "$@" -serial file:"$log" >"$log.qemu" 2>&1 &
     local qemu_process=$!
     local deadline=$((SECONDS + timeout_seconds))
