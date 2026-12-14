@@ -322,5 +322,6 @@ static vnode_ops_t timer_operations = {
 };
 
 int sound_timer_create(void *directory) {
-    return ramfs_create_node(directory, "timer", VFS_TYPE_CHR, &timer_operations, NULL) ? 0 : -1;
+    vnode_t *node = ramfs_create_node(directory, "timer", VFS_TYPE_CHR, &timer_operations, NULL);
+    return ramfs_set_access(node, DEVICE_GROUP_MODE, DEVICE_GROUP_AUDIO) ? 0 : -1;
 }

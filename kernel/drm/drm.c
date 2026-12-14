@@ -360,6 +360,8 @@ static vnode_ops_t drm_node_operations = {
 
 static void device_node_create(vnode_t *dri_directory, const char *name, uintptr_t node_type, uint32_t minor) {
     vnode_t *node = ramfs_create_node(dri_directory, name, VFS_TYPE_CHR, &drm_node_operations, (void *)node_type);
+    if (node_type == DRM_NODE_RENDER) ramfs_set_access(node, DEVICE_WORLD_MODE, DEVICE_GROUP_RENDER);
+    else ramfs_set_access(node, DEVICE_GROUP_MODE, DEVICE_GROUP_VIDEO);
     if (node) node->represented_device = vfs_device_encode(DRM_MAJOR, minor);
 }
 

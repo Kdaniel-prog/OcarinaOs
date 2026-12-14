@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "wait.h"
+#include "linux_uapi.h"
 
 #define UNIX_PATH_MAX    108
 #define UNIX_BUF_SZ      4096   /* bumped for Wayland protocol messages */
@@ -51,6 +52,10 @@ typedef struct unix_sock {
     struct open_file *passed_files[UNIX_PASSED_FILES_MAX];
     int               passed_head, passed_count;
     int               has_file;         /* wrapped in an open file (0 = kernel-side endpoint) */
+    struct ucred      peer_credentials; /* SO_PEERCRED: the peer at connect, the owner itself once listening */
+    int               has_peer_credentials;
+    int               pass_credentials; /* SO_PASSCRED */
+    struct ucred      sender_credentials;   /* SCM_CREDENTIALS of the data written last into rx_buf */
     int               write_shutdown;   /* shutdown(SHUT_WR): the peer reads end-of-file */
     linux_wait_queue_t queue;           /* data, room, connections or a state change on this endpoint */
     struct unix_sock *next_socket;      /* list of live sockets searched by unix_sock_find */

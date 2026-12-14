@@ -121,6 +121,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/process_syscalls.c \
             kernel/linux/credentials.c \
             kernel/linux/credential_syscalls.c \
+            kernel/linux/file_permissions.c \
             kernel/linux/signal.c \
             kernel/linux/umip.c \
             kernel/linux/socket_syscalls.c \

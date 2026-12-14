@@ -251,6 +251,7 @@ int64_t address_space_map(address_space_t *space, const region_request_t *reques
     region->start           = start;
     region->end             = start + length;
     region->protection      = request->protection;
+    region->denied_protection = request->denied_protection;
     region->kind            = request->kind;
     region->vnode           = request->vnode;
     region->file_offset     = request->file_offset;
@@ -268,6 +269,7 @@ int address_space_protect(address_space_t *space, uint64_t start, uint64_t lengt
     for (uint64_t address = start; address < end; ) {
         memory_region_t *region = address_space_find(space, address);
         if (!region) return -ENOMEM;
+        if (protection & region->denied_protection) return -EACCES;
         address = region->end;
     }
     for (memory_region_t *region = space->regions; region && region->start < end; region = region->next) {

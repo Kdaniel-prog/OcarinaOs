@@ -27,6 +27,7 @@ typedef enum {
 typedef struct memory_region {
     uint64_t              start, end;
     uint32_t              protection;     /* PROT_* */
+    uint32_t              denied_protection;  /* PROT_* bits mprotect may not add (Linux clears VM_MAYWRITE) */
     region_kind_t         kind;
     vnode_t              *vnode;          /* file kinds; holds a vnode reference */
     uint64_t              file_offset;    /* file offset of start */
@@ -57,6 +58,7 @@ typedef struct region_request {
     uint64_t      address;        /* hint, or the exact address with fixed */
     uint64_t      length;
     uint32_t      protection;
+    uint32_t      denied_protection;
     region_kind_t kind;
     int           fixed;          /* replace whatever is mapped there */
     int           no_replace;     /* with fixed: fail with -EEXIST instead */

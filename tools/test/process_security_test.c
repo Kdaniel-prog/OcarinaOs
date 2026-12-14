@@ -6,8 +6,12 @@
 #include <sched.h>
 #include <sys/auxv.h>
 #include <sys/fsuid.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +35,9 @@
 #define REBOOT_CAD_OFF           0
 #define RESTART_LIMIT_MILLISECONDS 2000
 #define POLL_MILLISECONDS        50
+#define PATH_LENGTH              128
+#define INPUT_GROUP              101
+#define PEER_SOCKET_NAME         "\0ocarina-peer-credentials"
 
 static char failure_detail[128];
 
@@ -298,6 +305,221 @@ static int credential_checks(void) {
     return 1;
 }
 
+/* ── PERMISSIONS: file modes, sticky directories, devices, peer credentials (SEC-9) ── */
+
+static const char *permission_base;
+
+static void base_path(char *path, const char *name) { snprintf(path, PATH_LENGTH, "%s/%s", permission_base, name); }
+
+static int drop_to_test_user(void) {
+    return setgroups(0, NULL) == 0 && setresgid(TEST_USER, TEST_USER, TEST_USER) == 0 &&
+           setresuid(TEST_USER, TEST_USER, TEST_USER) == 0;
+}
+
+static int create_file(const char *path, mode_t mode) {
+    int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (file < 0) return -1;
+    int result = write(file, "data", 4) == 4 && fchmod(file, mode) == 0 ? 0 : -1;
+    close(file);
+    return result;
+}
+
+static int permission_setup(void) {
+    char path[PATH_LENGTH];
+    base_path(path, "permission-test");
+    if (mkdir(path, 0755) != 0 && errno != EEXIST) return -1;
+    base_path(path, "permission-test/secret");
+    if (create_file(path, 0600) != 0) return -1;
+    base_path(path, "permission-test/plain");
+    if (create_file(path, 0644) != 0) return -1;
+    base_path(path, "permission-test/private");
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) return -1;
+    base_path(path, "sticky-test");
+    if ((mkdir(path, 0777) != 0 && errno != EEXIST) || chmod(path, 01777) != 0) return -1;
+    base_path(path, "sticky-test/root-file");
+    return create_file(path, 0644);
+}
+
+static int other_user_file_checks(void) {
+    char path[PATH_LENGTH];
+    base_path(path, "permission-test/secret");
+    if (!fails_with(open(path, O_RDONLY), EACCES) || !fails_with(access(path, R_OK), EACCES)) return 1;
+    if (!fails_with(unlink(path), EACCES)) return 2;
+    if (!fails_with(chmod(path, 0644), EPERM) || !fails_with(chown(path, TEST_USER, TEST_USER), EPERM)) return 3;
+    base_path(path, "permission-test/created");
+    if (!fails_with(open(path, O_WRONLY | O_CREAT, 0644), EACCES) || !fails_with(mkdir(path, 0755), EACCES)) return 4;
+    base_path(path, "permission-test/plain");
+    int file = open(path, O_RDONLY);
+    if (file < 0 || !fails_with(open(path, O_WRONLY), EACCES) || !fails_with(truncate(path, 0), EACCES)) return 5;
+    close(file);
+    if (!fails_with(execl(path, path, (char *)NULL), EACCES) || access(path, R_OK) != 0) return 6;
+    base_path(path, "permission-test/private");
+    if (!fails_with(chdir(path), EACCES)) return 7;
+    base_path(path, "permission-test/private/inside");
+    struct stat status;
+    if (!fails_with(stat(path, &status), EACCES)) return 8;
+    return 0;
+}
+
+static int sticky_directory_checks(void) {
+    char mine[PATH_LENGTH], theirs[PATH_LENGTH];
+    base_path(mine, "sticky-test/mine");
+    base_path(theirs, "sticky-test/root-file");
+    struct stat status;
+    if (create_file(mine, 0600) != 0 || stat(mine, &status) != 0) return 1;
+    if (status.st_uid != TEST_USER || status.st_gid != TEST_USER || (status.st_mode & 07777) != 0600) return 2;
+    if (!fails_with(unlink(theirs), EPERM) || !fails_with(rename(mine, theirs), EPERM)) return 3;
+    if (chmod(mine, 0640) != 0 || chown(mine, -1, TEST_USER) != 0 || !fails_with(chown(mine, 0, -1), EPERM)) return 4;
+    if (!fails_with(chown(mine, -1, 0), EPERM) || stat(mine, &status) != 0 || (status.st_mode & 07777) != 0640) return 5;
+    return unlink(mine) == 0 ? 0 : 6;
+}
+
+static int unprivileged_permission_checks(void) {
+    if (!drop_to_test_user()) return 20;
+    int status = other_user_file_checks();
+    if (status) return status;
+    status = sticky_directory_checks();
+    return status ? 10 + status : 0;
+}
+
+/* access() checks the real user ID; root needs an execute bit to run a file. */
+static int real_id_checks(void) {
+    char path[PATH_LENGTH];
+    base_path(path, "permission-test/plain");
+    if (!fails_with(execl(path, path, (char *)NULL), EACCES)) return 1;
+    base_path(path, "permission-test/secret");
+    if (setresuid(TEST_USER, 0, 0) != 0) return 2;
+    int file = open(path, O_RDONLY);
+    if (file < 0 || !fails_with(access(path, R_OK), EACCES) || faccessat(AT_FDCWD, path, R_OK, AT_EACCESS) != 0) return 3;
+    close(file);
+    return 0;
+}
+
+static int device_checks(void) {
+    struct stat status;
+    if (stat("/dev/input/event0", &status) != 0 || (status.st_mode & 07777) != 0660 || status.st_gid != INPUT_GROUP) return 1;
+    if (!drop_to_test_user()) return 2;
+    if (!fails_with(open("/dev/input/event0", O_RDONLY), EACCES)) return 3;
+    int null_device = open("/dev/null", O_WRONLY);
+    if (null_device < 0) return 4;
+    close(null_device);
+    return 0;
+}
+
+static int mapping_checks(void) {
+    int framebuffer = open("/dev/fb0", O_RDWR);
+    if (framebuffer >= 0) {
+        int refused = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, framebuffer, 0) == MAP_FAILED && errno == EINVAL;
+        close(framebuffer);
+        if (!refused) return failed("writable MAP_PRIVATE of /dev/fb0");
+    }
+    char path[PATH_LENGTH];
+    base_path(path, "permission-test/plain");
+    int file = open(path, O_RDONLY);
+    void *mapping = file >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_SHARED, file, 0) : MAP_FAILED;
+    int refused = mapping != MAP_FAILED && fails_with(mprotect(mapping, 4096, PROT_READ | PROT_WRITE), EACCES);
+    if (mapping != MAP_FAILED) munmap(mapping, 4096);
+    close(file);
+    return refused ? 1 : failed("mprotect(PROT_WRITE) of a read-only shared mapping");
+}
+
+static int credentials_are(const struct ucred *credentials, pid_t pid, uid_t uid, gid_t gid) {
+    return credentials->pid == pid && credentials->uid == uid && credentials->gid == gid;
+}
+
+static int peer_credentials(int socket_fd, struct ucred *credentials) {
+    socklen_t length = sizeof(*credentials);
+    return getsockopt(socket_fd, SOL_SOCKET, SO_PEERCRED, credentials, &length) == 0 && length == sizeof(*credentials);
+}
+
+static ssize_t send_credentials(int socket_fd, const struct ucred *credentials) {
+    union { struct cmsghdr header; char buffer[CMSG_SPACE(sizeof(struct ucred))]; } control = { 0 };
+    struct iovec vector = { .iov_base = "x", .iov_len = 1 };
+    struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1, .msg_control = control.buffer,
+                              .msg_controllen = sizeof(control.buffer) };
+    control.header.cmsg_len = CMSG_LEN(sizeof(struct ucred));
+    control.header.cmsg_level = SOL_SOCKET;
+    control.header.cmsg_type = SCM_CREDENTIALS;
+    memcpy(CMSG_DATA(&control.header), credentials, sizeof(*credentials));
+    return sendmsg(socket_fd, &message, 0);
+}
+
+static int received_credentials(int socket_fd, struct ucred *credentials) {
+    union { struct cmsghdr header; char buffer[CMSG_SPACE(sizeof(struct ucred))]; } control;
+    char byte;
+    struct iovec vector = { .iov_base = &byte, .iov_len = 1 };
+    struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1, .msg_control = control.buffer,
+                              .msg_controllen = sizeof(control.buffer) };
+    if (recvmsg(socket_fd, &message, 0) != 1) return 0;
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    if (!header || header->cmsg_type != SCM_CREDENTIALS || header->cmsg_len != CMSG_LEN(sizeof(*credentials))) return 0;
+    memcpy(credentials, CMSG_DATA(header), sizeof(*credentials));
+    return 1;
+}
+
+static int pass_credentials_child(void) {
+    if (!drop_to_test_user()) return 1;
+    int pair[2], enabled = 1;
+    struct ucred credentials;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0 || !peer_credentials(pair[0], &credentials)) return 2;
+    if (!credentials_are(&credentials, getpid(), TEST_USER, TEST_USER)) return 3;
+    if (setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) != 0) return 4;
+    struct ucred forged = { .pid = getpid(), .uid = 0, .gid = 0 };
+    if (!fails_with(send_credentials(pair[0], &forged), EPERM)) return 5;
+    if (write(pair[0], "x", 1) != 1 || !received_credentials(pair[1], &credentials)) return 6;
+    return credentials_are(&credentials, getpid(), TEST_USER, TEST_USER) ? 0 : 7;
+}
+
+static int connect_peer_child(void) {
+    if (!drop_to_test_user()) return 1;
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    memcpy(address.sun_path, PEER_SOCKET_NAME, sizeof(PEER_SOCKET_NAME) - 1);
+    socklen_t length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + sizeof(PEER_SOCKET_NAME) - 1);
+    struct ucred credentials;
+    if (client < 0 || connect(client, (struct sockaddr *)&address, length) != 0) return 2;
+    if (!peer_credentials(client, &credentials) || !credentials_are(&credentials, getppid(), 0, 0)) return 3;
+    char byte;
+    return read(client, &byte, 1) == 0 ? 0 : 4;   /* stays connected until the parent checked its side */
+}
+
+static int socket_credential_checks(void) {
+    int status = run_child(pass_credentials_child);
+    if (status) { errno = status; return failed("SO_PASSCRED and SCM_CREDENTIALS"); }
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    memcpy(address.sun_path, PEER_SOCKET_NAME, sizeof(PEER_SOCKET_NAME) - 1);
+    socklen_t length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + sizeof(PEER_SOCKET_NAME) - 1);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, length) != 0 || listen(listener, 1) != 0)
+        return failed("listening socket");
+    pid_t child = fork();
+    if (child == 0) _exit(connect_peer_child());
+    int server = accept(listener, NULL, NULL);
+    struct ucred credentials;
+    int peer_ok = server >= 0 && peer_credentials(server, &credentials) && credentials_are(&credentials, child, TEST_USER, TEST_USER);
+    close(server);
+    close(listener);
+    status = child_status(child);
+    if (!peer_ok || status) { errno = status; return failed("SO_PEERCRED after connect"); }
+    return 1;
+}
+
+static int file_permission_checks(const char *base) {
+    permission_base = base;
+    int status;
+    if (permission_setup() != 0) return failed(base);
+    if ((status = run_child(unprivileged_permission_checks)) != 0) { errno = status; return failed(base); }
+    if ((status = run_child(real_id_checks)) != 0) { errno = status; return failed("access with real IDs"); }
+    return 1;
+}
+
+static int permission_checks(void) {
+    int status;
+    if (!file_permission_checks("/tmp") || !file_permission_checks("/mnt/sda")) return 0;
+    if ((status = run_child(device_checks)) != 0) { errno = status; return failed("device node modes"); }
+    return mapping_checks() && socket_credential_checks();
+}
+
 int main(int argc, char **argv) {
     test_program = argv[0];
     if (argc > 1 && strcmp(argv[1], "root-exec-child") == 0) return root_exec_child();
@@ -305,5 +527,6 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "no-new-privileges-child") == 0) return no_new_privileges_child();
     report("INIT", init_checks());
     report("CREDENTIALS", credential_checks());
+    report("PERMISSIONS", permission_checks());
     return 0;
 }

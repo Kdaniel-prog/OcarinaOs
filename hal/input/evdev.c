@@ -305,7 +305,8 @@ int evdev_register(evdev_device_t *device) {
     if (number > EVDEV_LAST_NUMBER || vfs_lookup("/dev/input", &input_directory) != 0) { kfree(device); return -1; }
     char name[12];
     node_name(name, number);
-    device->vnode = ramfs_create_node(input_directory, name, VFS_TYPE_CHR, &evdev_operations, device);
+    device->vnode = ramfs_set_access(ramfs_create_node(input_directory, name, VFS_TYPE_CHR, &evdev_operations, device),
+                                     DEVICE_GROUP_MODE, DEVICE_GROUP_INPUT);
     vnode_release(input_directory);
     if (!device->vnode) { kfree(device); return -1; }
     device->number = number;

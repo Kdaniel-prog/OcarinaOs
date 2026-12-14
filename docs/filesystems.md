@@ -193,7 +193,7 @@ Layouts follow the kernel's "ext4 Data Structures and Algorithms" documentation 
   the flag is cleared and both bitmap checksums are written. A fresh volume fills to the last block and inode.
 - I/O runs in batches of up to 64 blocks; caller memory is copied through a 128 KiB kernel buffer outside the volume
   lock, so a page fault in user memory cannot deadlock against the bounce-buffer lock. There is no metadata cache.
-- New files get uid and gid 0 and `chmod`/`chown` reach the disk only with the next inode write (FS-2 adds `setattr`).
+- New nodes get the creator's fsuid and fsgid (or a set-group-ID parent's group) and `chmod`/`chown` write the inode at once through `set_attributes`; FAT, exFAT and NTFS files are root's with mode `0755` (`0555` read-only). See [security.md](security.md#file-permissions-sec-9).
 
 ## FAT16, FAT32 (read and write)
 Layouts follow Microsoft's FAT specification (fatgen103). The FAT type comes from the cluster count, as the spec

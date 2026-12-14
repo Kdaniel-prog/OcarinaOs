@@ -143,7 +143,7 @@
 #define UNICODE_MAXIMUM                0x10FFFF
 #define VNODE_CACHE_BUCKETS            64
 #define DIRECTORY_PERMISSIONS          0555
-#define FILE_PERMISSIONS               0444
+#define FILE_PERMISSIONS               0555
 
 typedef struct ntfs_run {
     uint64_t vcn;

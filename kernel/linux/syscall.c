@@ -1,5 +1,6 @@
 #include "syscall.h"
 #include "task.h"
+#include "file_permissions.h"
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/windows/nt_syscall.h"
@@ -27,6 +28,7 @@ void syscall_handle(trap_frame_t *frame) {
 
 /* The syscall MSRs are set per CPU by cpu_initialize_current (hal/cpu/cpu.c). */
 void linux_syscall_init(void) {
+    linux_file_permissions_initialize();
     linux_register_file_syscalls(syscall_table);
     linux_register_process_syscalls(syscall_table);
     linux_register_signal_syscalls(syscall_table);

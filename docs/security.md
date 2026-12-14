@@ -1,7 +1,7 @@
 # Kernel security hardening
 
 This page describes how the kernel protects itself from user programs: safe access to user memory, CPU protection bits,
-users and capabilities, and the related tests. Tickets: SEC-1 to SEC-8 in [backlog.md](backlog.md).
+users and capabilities, file permissions, and the related tests. Tickets: SEC-1 to SEC-9 in [backlog.md](backlog.md).
 
 ## User memory (SEC-2)
 Kernel code never dereferences a user pointer. Every read or write of user memory goes through the helpers in
@@ -234,6 +234,42 @@ their creator's credentials.
   `CAP_NET_ADMIN`, DRM master without having been master before `CAP_SYS_ADMIN`.
 - No user namespaces yet (SEC-12): every ID is a global kernel ID.
 
+## File permissions (SEC-9)
+The VFS asks a policy hook (`vfs_access_control_t` in `kernel/vfs/vfs.h`); the Linux personality installs
+`kernel/linux/file_permissions.c`. Kernel threads have no Linux thread and pass every check.
+- **Checks (Linux `generic_permission`):** the owner, group or other bits by fsuid, fsgid and the supplementary groups;
+  then `CAP_DAC_READ_SEARCH` (read files, read and search directories) and `CAP_DAC_OVERRIDE` (everything, but a file
+  must have at least one execute bit to run). The path walk needs search (`x`) on every directory; `open` the access
+  mode (plus write for `O_TRUNC`; a file the call created is not checked again); `execve` and the ELF interpreter `x`
+  on a regular file; create, `mkdir`, `symlink` write and search on the parent after the `EEXIST` check; `unlink`,
+  `rmdir` and `rename` delete permission on each directory involved plus the sticky rule (owner of the file or the
+  directory, or `CAP_FOWNER`, else `EPERM`); moving a directory to another parent needs write on it; `chdir`/`fchdir`
+  search; `truncate` write; `utimensat` owner, `CAP_FOWNER` or write.
+- **Owner of new nodes (Linux `inode_init_owner`):** fsuid, and fsgid or the group of a set-group-ID parent (new
+  directories inherit the bit; a group-executable set-group-ID file loses it outside the group without `CAP_FSETID`).
+- **chmod/chown:** `chmod` needs the owner or `CAP_FOWNER` and drops set-group-ID outside the file's group without
+  `CAP_FSETID`; `chown` needs `CAP_CHOWN`, except that the owner may set the group to one of its groups; on a
+  non-directory it clears set-user-ID, and set-group-ID when group-executable or outside the group.
+- **access/faccessat:** without `AT_EACCESS` the walk and the check run with the real IDs as filesystem IDs and, for
+  non-root, no capabilities (Linux `access_override_creds`: the thread's credentials are swapped for the call).
+- **Filesystems:** ramfs and ext4 keep mode and owner (`set_attributes` writes the ext4 inode); a node whose mode is 0
+  carries `VNODE_FLAG_MODE_SET`. FAT, exFAT and NTFS have no owners: everything is root's, files `0755` (`0555`
+  read-only or on NTFS), and `chmod`/`chown` give `EPERM`, like the Linux drivers with default mount options.
+  AF_UNIX socket paths live in a kernel namespace, not in the filesystem, so `bind`/`connect` have no file checks.
+- **Device nodes:** fixed group IDs (`kernel/vfs/ramfs.h`): `audio` 29 and `video` 44 as in Debian, `input` 101,
+  `render` 102. `/dev/input/event*` `0660 root:input`, `/dev/fb0` and `/dev/dri/card0` `0660 root:video`,
+  `/dev/dri/renderD128` `0666 root:render`, `/dev/snd/*` `0660 root:audio`; `/dev/null`, `zero`, `random`, `urandom`
+  stay `0666`. `/dev/shm` is `01777`; its objects belong to their creator with mode `0600`, and all of them together
+  are bounded to half of RAM (the tmpfs default); charging them to their owner belongs to PROC-3.
+- **Mappings:** device memory (framebuffer, `/dev/shm`) cannot be mapped `MAP_PRIVATE` writable (`EINVAL`), and a
+  private device mapping or a shared mapping of a file opened without write access refuses a later
+  `mprotect(PROT_WRITE)` with `EACCES` (Linux clears `VM_MAYWRITE`; `denied_protection` on the region).
+- **Peer credentials:** `SO_PEERCRED` returns the peer's pid, euid and egid from `connect`/`socketpair` (a listening
+  socket reports its owner, an unconnected one pid 0 and the overflow ID 65534). `SO_PASSCRED` makes `recvmsg` put
+  `SCM_CREDENTIALS` first: the sender's explicit, checked credentials (own pid or `CAP_SYS_ADMIN`, a real, effective
+  or saved ID or `CAP_SETUID`/`CAP_SETGID`, else `EPERM`) or its pid, real uid and real gid. A stream socket keeps the
+  credentials of its last write, where Linux keeps them per message.
+
 ## Tests
 - `OCARINA-ABI-CREDENTIALS-OK` (`tools/test/process_security_test.c`, step 6): forked children drop to uid 1000 and
   check that `setuid(0)`, `setreuid(-1, 0)`, `setresuid(0, -1, -1)`, `setgid(0)` and `setgroups` fail with `EPERM`,
@@ -243,6 +279,13 @@ their creator's credentials.
   permitted, `capset` raises `CAP_KILL` from it and cannot add new bits; `capget` version probing, `no_new_privs`,
   `PR_CAPBSET_DROP` (a root exec then lacks the dropped capability), and a set-user-ID root copy of the test run by
   uid 1000 (euid 0, saved 0, `AT_SECURE` 1, `AT_UID`/`AT_EUID`), which `no_new_privs` disables.
+- `OCARINA-ABI-PERMISSIONS-OK` (same program, step 6): on `/tmp` (ramfs) and `/mnt/sda` (ext4) uid 1000 cannot read,
+  delete, `chmod` or `chown` a root `0600` file, create in a root `0755` directory, write or truncate a `0644` file,
+  run it, or enter a `0700` directory; in a sticky directory it creates a file it owns, cannot delete or replace
+  root's file, and may `chmod` and `chgrp` its own; root cannot run a file without `x`; with real uid 1000 and euid 0
+  `access` fails where `open` and `AT_EACCESS` succeed; `/dev/input/event0` is `0660 root:input` and closed to uid
+  1000; a writable `MAP_PRIVATE` of `/dev/fb0` and `mprotect(PROT_WRITE)` on a read-only shared mapping fail;
+  `SO_PEERCRED` after `socketpair` and `connect`, `SO_PASSCRED` and a forged `SCM_CREDENTIALS` (`EPERM`).
 - `OCARINA-ABI-USER-MEMORY-OK` (`tools/test/linux_abi_test.c`, step 6): `read`, `uname`, `rt_sigprocmask`,
   `clock_gettime`, `write`, `sendmsg` (bad header and bad payload) and `execve` (bad path, and a bad argv string in a
   forked child that must survive) with unmapped, read-only, `PROT_NONE`, kernel, non-canonical and last-canonical-page

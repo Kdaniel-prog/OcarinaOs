@@ -19,6 +19,15 @@ int       ramfs_create_symlink(vnode_t *parent_dir, const char *name, const char
 vnode_t  *ramfs_create_node(vnode_t *parent_dir, const char *name,
                               uint16_t type, vnode_ops_t *ops, void *private_data);
 
+/* Fixed group IDs of device nodes, the same in every OcarinaOs install (docs/security.md, "Device nodes"). */
+#define DEVICE_GROUP_AUDIO   29
+#define DEVICE_GROUP_VIDEO   44
+#define DEVICE_GROUP_INPUT   101
+#define DEVICE_GROUP_RENDER  102
+#define DEVICE_GROUP_MODE    0660
+#define DEVICE_WORLD_MODE    0666
+/* Sets a kernel-created node's mode bits and group (owner root); returns node, NULL stays NULL. */
+vnode_t  *ramfs_set_access(vnode_t *node, uint16_t permissions, uint32_t gid);
 /* Read-only file backed by an external buffer that stays alive (Limine modules); not copied. */
 vnode_t  *ramfs_create_bigfile(vnode_t *parent_dir, const char *name,
                                const void *data, uint64_t size);

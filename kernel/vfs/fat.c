@@ -457,7 +457,7 @@ static vnode_t *node_for_entry(fat_node_t *directory, const directory_entry_t *e
     *node = (fat_node_t){0};
     node->vnode = (vnode_t){
         .type         = is_directory ? VFS_TYPE_DIR : VFS_TYPE_REG,
-        .permissions  = (entry->raw[ENTRY_ATTRIBUTES] & ATTRIBUTE_READ_ONLY) ? 0555 : (is_directory ? 0755 : 0644),
+        .permissions  = (entry->raw[ENTRY_ATTRIBUTES] & ATTRIBUTE_READ_ONLY) ? 0555 : 0755,
         .link_count   = 1,
         .size         = is_directory ? 0 : read32(entry->raw, ENTRY_FILE_SIZE),
         .flags        = is_directory ? VNODE_FLAG_CASE_INSENSITIVE : 0,

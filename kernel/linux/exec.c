@@ -137,7 +137,8 @@ static vnode_t *executable_resolve(exec_request_t *request, int *error) {
         int64_t length = file->type != VFS_TYPE_REG ? 0 : vfs_read(file, line, 0, sizeof(line) - 1);
         int is_script = length >= 2 && line[0] == '#' && line[1] == '!';
         if (file->type != VFS_TYPE_REG) result = file->type == VFS_TYPE_DIR ? -EISDIR : -EACCES;
-        else if (length < 2) result = -ENOEXEC;
+        if (result == 0) result = vfs_permission(file, VFS_MAY_EXEC);
+        if (result == 0 && length < 2) result = -ENOEXEC;
         if (result == 0 && !is_script) return file;
         vnode_release(file);
         *error = result;
@@ -166,6 +167,8 @@ static int image_load(address_space_t *space, vnode_t *file, exec_image_t *image
         vnode_t *interpreter = NULL;
         result = vfs_lookup(image->main.interpreter, &interpreter);
         if (result < 0) return result;
+        result = interpreter->type == VFS_TYPE_REG ? vfs_permission(interpreter, VFS_MAY_EXEC) : -EACCES;
+        if (result < 0) { vnode_release(interpreter); return result; }
         elf_image_t interpreter_image;
         result = elf_load(space, interpreter, space->layout.mmap_top, &interpreter_image);
         vnode_release(interpreter);

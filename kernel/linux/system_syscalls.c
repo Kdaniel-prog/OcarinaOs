@@ -1,6 +1,7 @@
 #include "task.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/vfs/devfs.h"
+#include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/lib/random.h"
 #include "platform/firmware.h"
 #include "platform/acpi.h"
@@ -147,6 +148,8 @@ static int64_t sys_reboot(uint64_t magic, uint64_t second_magic, uint64_t comman
     }
 }
 
+#define SHM_OBJECT_MODE 0600   /* like a memfd: other users get the buffer only by descriptor passing */
+
 /* OcarinaOs extension 400: shm_create(name, size) creates /dev/shm/<name> and returns an open descriptor. */
 static int64_t sys_shm_create(uint64_t name_address, uint64_t size) {
     if (!size) return -EINVAL;
@@ -156,6 +159,8 @@ static int64_t sys_shm_create(uint64_t name_address, uint64_t size) {
     if (copied < 0) return copied;
     vnode_t *vn = devfs_shm_create(name, size);
     if (!vn) return -ENOMEM;
+    vn->uid = current_credentials()->fsuid;
+    ramfs_set_access(vn, SHM_OBJECT_MODE, current_credentials()->fsgid);
     char path[sizeof("/dev/shm/") + SHM_NAME_MAX];
     string_copy(path, "/dev/shm/", sizeof(path));
     string_copy(path + sizeof("/dev/shm/") - 1, name, SHM_NAME_MAX);

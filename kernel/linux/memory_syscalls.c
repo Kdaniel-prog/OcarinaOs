@@ -18,6 +18,8 @@ static int64_t file_map(address_space_t *space, region_request_t request, uint64
     vnode_t *vn = request.vnode;
     uint64_t offset = request.file_offset;
     if (vn->ops && vn->ops->mmap_phys) {
+        if (map_type == MAP_PRIVATE && (request.protection & PROT_WRITE)) return -EINVAL;   /* device memory has no private copy */
+        if (map_type == MAP_PRIVATE) request.denied_protection = PROT_WRITE;
         uint64_t mappable_size = 0;
         uint64_t physical = vn->ops->mmap_phys(vn, offset, &mappable_size);
         if (!physical) return -EINVAL;
@@ -86,6 +88,7 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
     if ((file->status_flags & O_ACCMODE) == O_WRONLY) return -EACCES;
     if (map_type != MAP_PRIVATE && (protection & PROT_WRITE) && (file->status_flags & O_ACCMODE) != O_RDWR)
         return -EACCES;
+    if (map_type != MAP_PRIVATE && (file->status_flags & O_ACCMODE) != O_RDWR) request.denied_protection = PROT_WRITE;
     /* GEM objects and dma-bufs have no private copy: Linux drm_gem_shmem_mmap refuses copy-on-write mappings. */
     int device_memory = vn->ops && (vn->ops->mmap_redirect || (vn->ops->page && !vn->ops->read));
     if (device_memory && map_type == MAP_PRIVATE) return -EINVAL;
