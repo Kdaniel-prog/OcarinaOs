@@ -9,6 +9,7 @@
 
 #define PTE_COPY_ON_WRITE   (1ULL << 10)   /* available bit: private page shared read-only, a write copies it */
 #define PTE_SOFTWARE_BITS   (VMM_OWNED_PAGE | PTE_COPY_ON_WRITE)
+#define UNMAP_BATCH_PAGES   32
 
 static slab_cache_t region_cache = SLAB_CACHE(memory_region_t);
 
@@ -134,16 +135,37 @@ static void dirty_bit_transfer(const memory_region_t *region, uint64_t *pte, uin
     page_cache_mark_dirty(region->vnode, (region->file_offset + address - region->start) / USER_PAGE_SIZE);
 }
 
+/* Cleared PTEs whose pages are freed only after the TLB flush, like Linux mmu_gather: another CPU may still use them. */
+typedef struct {
+    const address_space_t *space;
+    uint64_t addresses[UNMAP_BATCH_PAGES];
+    uint64_t owned_pages[UNMAP_BATCH_PAGES];   /* 0: the page is not the mapping's own */
+    uint32_t count;
+} unmap_batch_t;
+
+/* Up to the batch size one shootdown per page, a full batch one flush of the whole address space (Linux's ceiling is 33). */
+static void unmap_batch_flush(unmap_batch_t *batch) {
+    if (batch->count == UNMAP_BATCH_PAGES) flush_all(batch->space);
+    else for (uint32_t index = 0; index < batch->count; index++) flush_page(batch->space, batch->addresses[index]);
+    for (uint32_t index = 0; index < batch->count; index++)
+        if (batch->owned_pages[index]) pmm_free((void *)batch->owned_pages[index]);
+    batch->count = 0;
+}
+
 static void unmap_region(address_space_t *space, const memory_region_t *region) {
     int writes_back = region_writes_back(region);
+    unmap_batch_t batch = { .space = space };
     for (uint64_t address = region->start; address < region->end; address += USER_PAGE_SIZE) {
         uint64_t *pte = vmm_get_pte(space->pagemap, address, 0);
         if (!pte || !(*pte & VMM_PRESENT)) continue;
         if (writes_back) dirty_bit_transfer(region, pte, address);
-        if (*pte & VMM_OWNED_PAGE) pmm_free((void *)(*pte & VMM_ADDRESS_MASK));
+        batch.addresses[batch.count] = address;
+        batch.owned_pages[batch.count] = (*pte & VMM_OWNED_PAGE) ? *pte & VMM_ADDRESS_MASK : 0;
+        batch.count++;
         *pte = 0;
-        flush_page(space, address);
+        if (batch.count == UNMAP_BATCH_PAGES) unmap_batch_flush(&batch);
     }
+    unmap_batch_flush(&batch);
 }
 
 int address_space_unmap(address_space_t *space, uint64_t start, uint64_t length) {
@@ -334,16 +356,18 @@ static int map_region_page(address_space_t *space, memory_region_t *region, uint
 /* Gives the space its own copy of a copy-on-write page, or just makes it writable when no one else holds it. */
 static int copy_on_write_break(address_space_t *space, uint64_t *pte, uint64_t page_address, uint32_t protection) {
     uint64_t physical = *pte & VMM_ADDRESS_MASK;
+    uint64_t released = 0;   /* the shared page's reference goes only after the flush, like unmap */
     if (!(*pte & VMM_OWNED_PAGE) || pmm_page_references(physical) > 1) {
         uint64_t copy;
         void *page = new_page(&copy);
         if (!page) return -ENOMEM;
         memory_copy(page, phys_to_virt(physical), USER_PAGE_SIZE);
-        if (*pte & VMM_OWNED_PAGE) pmm_free((void *)physical);
+        if (*pte & VMM_OWNED_PAGE) released = physical;
         physical = copy;
     }
     *pte = physical | VMM_OWNED_PAGE | protection_to_pte_flags(protection);
     flush_page(space, page_address);
+    if (released) pmm_free((void *)released);
     return 0;
 }
 

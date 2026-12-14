@@ -109,7 +109,10 @@ every other online CPU that is not idle and spins until each has run `invlpg` (o
 the kernel page map, so they need no IPI. `tlb_shootdown_kernel()` is for kernel-half changes that every page map
 shares: every other online CPU, idle ones included, reloads CR3 (kernel stacks are mapped without the global bit). It
 runs once per 32 freed kernel stacks. `address_space.c` calls it for `munmap`, `mprotect` and the PTE updates of
-the page-fault handler. The spin is bounded by one IPI round trip. A dying process and `execve` switch to another page
+the page-fault handler. Like Linux's `mmu_gather`, a page leaves a mapping in this order: clear the PTE, shoot down, then
+free the page. `munmap` gathers up to 32 pages per batch (one shootdown per page, a full batch one whole-space flush),
+and a copy-on-write break drops the old page only after its flush, so another CPU never touches a page that is already
+reused. The spin is bounded by one IPI round trip. A dying process and `execve` switch to another page
 map before the old one is freed.
 
 ## Tickless time

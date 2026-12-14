@@ -15,11 +15,13 @@ typedef struct {
 
 #define PAGE_RUNS_PER_CHUNK (PAGE_RUNS_PAGE_SIZE / sizeof(page_run_t))
 
-/* Runs in buffer order, stored in page-sized chunks, so describing a big buffer needs no large contiguous block. */
+/* Runs in buffer order, stored in page-sized chunks, so describing a big buffer needs no large contiguous block.
+   A buffer with few runs keeps them in a small heap array (first_chunk_capacity < PAGE_RUNS_PER_CHUNK) instead of a page. */
 typedef struct {
     page_run_t **chunks;
     uint32_t run_count;
     uint32_t chunk_capacity;
+    uint32_t first_chunk_capacity;
 } page_runs_t;
 
 static inline page_run_t *page_runs_entry(const page_runs_t *runs, uint32_t index) {

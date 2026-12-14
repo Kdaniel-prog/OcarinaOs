@@ -448,7 +448,7 @@ static int firmware_scanout_setup(void) {
     virtio_gpu_rectangle_t visible = { 0, 0, width, height };
     page_run_t framebuffer_run = { virt_to_phys(fb_get_base()), page_count_for_bytes((uint64_t)pitch * height), 0 };
     page_run_t *framebuffer_chunk = &framebuffer_run;
-    page_runs_t framebuffer_memory = { &framebuffer_chunk, 1, 1 };
+    page_runs_t framebuffer_memory = { &framebuffer_chunk, 1, 1, 1 };
     return virtio_gpu_resource_create_2d(VIRTIO_GPU_FIRMWARE_RESOURCE_ID, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, pitch / 4, height) &&
            virtio_gpu_resource_attach_backing(VIRTIO_GPU_FIRMWARE_RESOURCE_ID, &framebuffer_memory) &&
            virtio_gpu_set_scanout(0, VIRTIO_GPU_FIRMWARE_RESOURCE_ID, &visible) &&

@@ -12,7 +12,10 @@ void page_runs_free(page_runs_t *runs) {
         pmm_free_contiguous((void *)run->physical_address, run->page_count);
     }
     uint32_t chunk_count = (uint32_t)((runs->run_count + PAGE_RUNS_PER_CHUNK - 1) / PAGE_RUNS_PER_CHUNK);
-    for (uint32_t index = 0; index < chunk_count; index++) pmm_free((void *)virt_to_phys(runs->chunks[index]));
+    for (uint32_t index = 0; index < chunk_count; index++) {
+        if (index == 0 && runs->first_chunk_capacity < PAGE_RUNS_PER_CHUNK) kfree(runs->chunks[0]);
+        else pmm_free((void *)virt_to_phys(runs->chunks[index]));
+    }
     kfree(runs->chunks);
     *runs = (page_runs_t){ 0 };
 }
@@ -29,9 +32,31 @@ static int chunks_grow(page_runs_t *runs) {
     return 1;
 }
 
+/* The first chunk doubles on the slab heap (a 64 KiB buffer costs 24 bytes, not a page) until it would fill a page. */
+static int first_chunk_grow(page_runs_t *runs, memory_tag_t tag) {
+    uint32_t capacity = runs->first_chunk_capacity ? runs->first_chunk_capacity * 2 : 1;
+    page_run_t *chunk;
+    if (capacity * 2 > PAGE_RUNS_PER_CHUNK) {
+        capacity = PAGE_RUNS_PER_CHUNK;
+        void *page = pmm_allocate_page(tag);
+        chunk = page ? phys_to_virt((uint64_t)page) : NULL;
+    } else {
+        chunk = kmalloc((uint64_t)capacity * sizeof(page_run_t));
+    }
+    if (!chunk) return 0;
+    for (uint32_t index = 0; index < runs->run_count; index++) chunk[index] = runs->chunks[0][index];
+    if (runs->first_chunk_capacity) kfree(runs->chunks[0]);
+    runs->chunks[0] = chunk;
+    runs->first_chunk_capacity = capacity;
+    return 1;
+}
+
 static int run_append(page_runs_t *runs, const page_run_t *run, memory_tag_t tag) {
     uint32_t chunk_index = (uint32_t)(runs->run_count / PAGE_RUNS_PER_CHUNK);
-    if (runs->run_count % PAGE_RUNS_PER_CHUNK == 0) {
+    if (chunk_index == 0 && runs->run_count == runs->first_chunk_capacity) {
+        if (!runs->chunk_capacity && !chunks_grow(runs)) return 0;
+        if (!first_chunk_grow(runs, tag)) return 0;
+    } else if (chunk_index > 0 && runs->run_count % PAGE_RUNS_PER_CHUNK == 0) {
         if (chunk_index == runs->chunk_capacity && !chunks_grow(runs)) return 0;
         void *page = pmm_allocate_page(tag);
         if (!page) return 0;

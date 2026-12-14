@@ -9,6 +9,7 @@
 #define FRAGMENTS_PER_FILE       8192                      /* 512 MiB, inside the per-file memory limit */
 #define FRAGMENT_FILES_MAX       8
 #define FRAGMENT_HEADROOM_BYTES  (96ULL << 20)             /* left free for the kernel; far below 512 MiB */
+#define FRAGMENT_CHECK_INTERVAL  256
 #define TEXTURE_WIDTH            8192
 #define TEXTURE_HEIGHT           16384                     /* 8192x16384x4 = 512 MiB */
 #define TEXTURE_BYTES            ((uint64_t)TEXTURE_WIDTH * TEXTURE_HEIGHT * 4)
@@ -29,20 +30,28 @@ static void dumb_destroy(int card, uint32_t handle) {
     ioctl(card, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
 }
 
-/* Fills free memory with 64 KiB buffers, then frees every other one: the free memory is mostly 16-page holes. */
-static uint64_t memory_fragment(fragments_t *fragments) {
+static uint64_t free_bytes(void) {
     struct sysinfo information;
     sysinfo(&information);
-    uint64_t free_bytes = (uint64_t)information.freeram * information.mem_unit;
-    uint64_t total = free_bytes > FRAGMENT_HEADROOM_BYTES ? (free_bytes - FRAGMENT_HEADROOM_BYTES) / (FRAGMENT_SIDE * FRAGMENT_SIDE * 4) : 0;
+    return (uint64_t)information.freeram * information.mem_unit;
+}
+
+/* Kernel bookkeeping per buffer also uses memory, so the fill stops on measured free RAM, checked every batch. */
+static int memory_left(uint64_t created) {
+    return created % FRAGMENT_CHECK_INTERVAL || free_bytes() > FRAGMENT_HEADROOM_BYTES;
+}
+
+/* Fills free memory with 64 KiB buffers, then frees every other one: the free memory is mostly 16-page holes. */
+static uint64_t memory_fragment(fragments_t *fragments) {
     uint64_t created = 0;
-    for (int file = 0; file < FRAGMENT_FILES_MAX && created < total; file++) {
+    int full = 0;
+    for (int file = 0; file < FRAGMENT_FILES_MAX && !full; file++) {
         fragments->cards[file] = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
         fragments->handles[file] = malloc(FRAGMENTS_PER_FILE * sizeof(uint32_t));
         if (fragments->cards[file] < 0 || !fragments->handles[file]) break;
         struct drm_mode_create_dumb create;
-        while (fragments->counts[file] < FRAGMENTS_PER_FILE && created < total &&
-               dumb_create(fragments->cards[file], FRAGMENT_SIDE, FRAGMENT_SIDE, &create) == 0) {
+        while (fragments->counts[file] < FRAGMENTS_PER_FILE && !(full = !memory_left(created))) {
+            if (dumb_create(fragments->cards[file], FRAGMENT_SIDE, FRAGMENT_SIDE, &create) != 0) { full = 1; break; }
             fragments->handles[file][fragments->counts[file]++] = create.handle;
             created++;
         }
