@@ -13,6 +13,7 @@
 #define HDA_PCI_SUBCLASS_AUDIO            0x03
 
 #define HDA_GLOBAL_CAPABILITIES           0x00
+#define HDA_GLOBAL_CAPABILITIES_64_BIT    (1u << 0)    /* GCAP.64OK: 64-bit DMA addresses */
 #define HDA_GLOBAL_CONTROL                0x08
 #define HDA_STATE_CHANGE_STATUS           0x0E
 #define HDA_INTERRUPT_CONTROL             0x20
@@ -222,11 +223,13 @@ typedef struct {
 
 struct hda_controller {
     volatile uint8_t    *registers;
+    uint64_t             dma_limit;       /* DMA_LIMIT_64_BIT with GCAP.64OK, else DMA_LIMIT_32_BIT */
     dma_buffer_t         ring_page;       /* CORB at offset 0, RIRB at HDA_RIRB_PAGE_OFFSET */
     uint16_t             corb_entries, rirb_entries;
     uint16_t             corb_write_pointer, rirb_read_pointer;
     uint8_t              input_streams, output_streams;
     pci_interrupt_mode_t interrupt_mode;
+    device_t            *device;          /* the PCI function in the driver model, parent of its sound cards */
     wait_queue_t         verb_wait_queue;
     sleep_lock_t         lock;            /* verbs and INTCTL updates: the codec cards of one controller share it */
     int                  codec_count;
@@ -323,7 +326,7 @@ static int hda_rings_stopped(const hda_controller_t *controller) {
 }
 
 static int hda_setup_rings(hda_controller_t *controller) {
-    if (!dma_allocate(1, &controller->ring_page)) return 0;
+    if (!dma_allocate(1, controller->dma_limit, &controller->ring_page)) return 0;
     hda_write8(controller, HDA_CORB_CONTROL, 0);
     hda_write8(controller, HDA_RIRB_CONTROL, 0);
     if (!POLL_UNTIL(hda_rings_stopped(controller), HDA_RING_TIMEOUT_MICROSECONDS)) return 0;
@@ -498,11 +501,13 @@ static void hda_setup_streams(hda_codec_t *codec, uint8_t slot) {
 static void hda_path_enable(const hda_codec_t *codec, const hda_path_t *path) {
     for (uint8_t position = 0; position < path->node_count; position++) {
         const hda_widget_t *widget = hda_widget(codec, path->nodes[position]);
+        if (!widget) continue;
         hda_set(codec, widget->node, HDA_VERB_SET_POWER_STATE, HDA_POWER_STATE_D0);
         if (position + 1 < path->node_count && widget->connection_count > 1 && widget->type != HDA_WIDGET_MIXER)
             hda_set(codec, widget->node, HDA_VERB_SET_CONNECTION_SELECT, path->connection_index[position]);
     }
     const hda_widget_t *pin = hda_widget(codec, path->pin_node);
+    if (!pin) return;
     uint8_t control = HDA_PIN_CONTROL_INPUT;
     if (path->is_output) control = HDA_PIN_CONTROL_OUTPUT | (path->default_device == HDA_DEVICE_HEADPHONE ? HDA_PIN_CONTROL_HEADPHONE : 0);
     hda_set(codec, pin->node, HDA_VERB_SET_PIN_CONTROL, control);
@@ -571,7 +576,7 @@ static int hda_stream_prepare(sound_card_t *card, int direction, const sound_str
     hda_stream_t *stream = &codec->streams[direction];
     uint32_t periods = setup->buffer_bytes / setup->period_bytes;
     if (!stream->path || periods > SOUND_PERIODS_MAXIMUM) return -1;
-    if (!stream->descriptor_list.virtual_address && !dma_allocate(1, &stream->descriptor_list)) return -1;
+    if (!stream->descriptor_list.virtual_address && !dma_allocate(1, codec->controller->dma_limit, &stream->descriptor_list)) return -1;
     if (!hda_stream_reset(stream)) return -1;
     hda_bdl_entry_t *entries = (hda_bdl_entry_t *)stream->descriptor_list.virtual_address;
     for (uint32_t entry = 0; entry < periods; entry++) {
@@ -711,7 +716,7 @@ static const hda_path_t *hda_preferred_path(const hda_codec_t *codec, int is_out
 /* Boot self-test: runs the stream on silence until LPIB advances (2 s at most, checked once per tick). */
 static void hda_stream_self_test(hda_codec_t *codec, int direction) {
     dma_buffer_t buffer;
-    if (!dma_allocate(HDA_SELF_TEST_PERIODS, &buffer)) return;
+    if (!dma_allocate(HDA_SELF_TEST_PERIODS, codec->controller->dma_limit, &buffer)) return;
     hda_zero(buffer.virtual_address, HDA_SELF_TEST_PERIODS * HDA_SELF_TEST_PERIOD_BYTES);
     sound_stream_setup_t setup = { 48000, buffer.physical_address, HDA_SELF_TEST_PERIODS * HDA_SELF_TEST_PERIOD_BYTES,
                                    HDA_SELF_TEST_PERIOD_BYTES };
@@ -753,7 +758,9 @@ static void hda_card_register(hda_codec_t *codec) {
     card->operations = &hda_card_operations;
     card->driver_data = codec;
     card->rates = SOUND_RATE_44100 | SOUND_RATE_48000;
+    card->dma_limit = codec->controller->dma_limit;
     card->can_pause = 1;
+    card->parent = codec->controller->device;
     for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++) {
         const hda_path_t *path = codec->streams[direction].path;
         if (!path) continue;
@@ -818,8 +825,15 @@ static hda_controller_t *hda_controller_start(const pci_device_t *device, const 
     hda_zero(controller, sizeof(*controller));
     controller->verb_wait_queue = (wait_queue_t)WAIT_QUEUE_INITIALIZER;
     controller->lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
+    controller->device = device->driver_model_device;
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     controller->registers = (volatile uint8_t *)vmm_map_mmio(bar->address, bar->size);
+    if (!controller->registers) {
+        kfree(controller);
+        return NULL;
+    }
+    controller->dma_limit = (hda_read16(controller, HDA_GLOBAL_CAPABILITIES) & HDA_GLOBAL_CAPABILITIES_64_BIT)
+        ? DMA_LIMIT_64_BIT : DMA_LIMIT_32_BIT;
     if (hda_reset_controller(controller) && hda_setup_rings(controller)) return controller;
     serial_puts("[HDA] controller reset failed\n");
     if (controller->ring_page.virtual_address) dma_free(controller->ring_page.physical_address, 1);
@@ -853,10 +867,16 @@ static void hda_register_cards(int digital_only) {
 }
 
 /* Every controller and codec first, then analog cards before HDMI-only ones, so card 0 is the jack even beside a GPU. */
+static int hda_probe(device_t *device) {
+    hda_controller_probe(pci_device_of(device));
+    return 0;
+}
+
+static const pci_device_id_t hda_identifiers[] = { PCI_CLASS_ENTRY(HDA_PCI_CLASS_MULTIMEDIA, HDA_PCI_SUBCLASS_AUDIO), PCI_TABLE_END };
+static device_driver_t hda_driver = { .name = "snd_hda_intel", .bus = &pci_bus_type, .identifiers = hda_identifiers, .probe = hda_probe };
+
 void hda_initialize(void) {
-    for (const pci_device_t *device = pci_find_next_by_class(HDA_PCI_CLASS_MULTIMEDIA, HDA_PCI_SUBCLASS_AUDIO, NULL); device;
-         device = pci_find_next_by_class(HDA_PCI_CLASS_MULTIMEDIA, HDA_PCI_SUBCLASS_AUDIO, device))
-        hda_controller_probe(device);
+    driver_register(&hda_driver);
     hda_register_cards(0);
     hda_register_cards(1);
 }

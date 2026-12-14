@@ -1,5 +1,6 @@
 #include "ramfs.h"
 #include "dentry.h"
+#include "lib/memory.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "mm/heap.h"
@@ -53,19 +54,8 @@ static char *string_duplicate(const char *text) {
     while (text[length]) length++;
     char *copy = kmalloc(length + 1);
     if (!copy) return NULL;
-    for (uint64_t index = 0; index <= length; index++) copy[index] = text[index];
+    memory_copy(copy, text, length + 1);
     return copy;
-}
-
-static void memory_zero(void *destination, uint64_t length) {
-    uint8_t *bytes = destination;
-    for (uint64_t index = 0; index < length; index++) bytes[index] = 0;
-}
-
-static void memory_copy(void *destination, const void *source, uint64_t length) {
-    uint8_t *to = destination;
-    const uint8_t *from = source;
-    for (uint64_t index = 0; index < length; index++) to[index] = from[index];
 }
 
 static ramfs_node_t *node_allocate(uint16_t type, uint16_t permissions, vnode_ops_t *ops) {
@@ -74,6 +64,7 @@ static ramfs_node_t *node_allocate(uint16_t type, uint16_t permissions, vnode_op
     memory_zero(node, sizeof(ramfs_node_t));
     node->vnode.type         = type;
     node->vnode.permissions  = permissions;
+    node->vnode.flags        = VNODE_FLAG_MODE_SET;
     node->vnode.link_count   = 1;
     node->vnode.inode_number = next_inode_number++;
     node->vnode.ops          = ops;
@@ -462,6 +453,19 @@ int ramfs_create_symlink(vnode_t *parent_dir, const char *name, const char *targ
     return result;
 }
 
+int ramfs_remove(vnode_t *parent_dir, const char *name) {
+    ramfs_entry_t *entry = entry_find(parent_dir->private, name);
+    if (!entry) return VFS_ERROR_NOT_FOUND;
+    vnode_t *child = entry->vnode;
+    if (child->ops == &directory_ops)
+        while (((ramfs_node_t *)child->private)->content.directory.first)
+            ramfs_remove(child, ((ramfs_node_t *)child->private)->content.directory.first->name);
+    dentry_generation_advance();
+    dentry_invalidate_child(parent_dir, name);
+    entry_remove(parent_dir, entry, 1);
+    return 0;
+}
+
 vnode_t *ramfs_child(vnode_t *parent_dir, const char *name) {
     ramfs_entry_t *entry = entry_find(parent_dir->private, name);
     return entry ? entry->vnode : NULL;
@@ -481,6 +485,14 @@ vnode_t *ramfs_create_node(vnode_t *parent_dir, const char *name, uint16_t type,
     vn->private      = private_data;
     if (entry_add_by_kernel(parent_dir, name, vn) < 0) { kfree(vn); return NULL; }
     return vn;
+}
+
+vnode_t *ramfs_set_access(vnode_t *node, uint16_t permissions, uint32_t gid) {
+    if (!node) return NULL;
+    node->permissions = permissions;
+    node->flags |= VNODE_FLAG_MODE_SET;
+    node->gid = gid;
+    return node;
 }
 
 vnode_t *ramfs_create_bigfile(vnode_t *parent_dir, const char *name, const void *data, uint64_t size) {

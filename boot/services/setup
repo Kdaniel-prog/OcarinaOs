@@ -1,0 +1,4 @@
+command=/boot/setup
+after=compositor
+restart=on-failure
+oom_protect=yes

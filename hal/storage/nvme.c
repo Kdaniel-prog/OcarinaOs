@@ -5,7 +5,7 @@
 #include "cpu/poll.h"
 #include "mm/dma.h"
 #include "mm/vmm.h"
-#include "platform/limine_requests.h"
+#include "core/command_line.h"
 #include "platform/serial.h"
 #include "sched/sched.h"
 #include <stddef.h>
@@ -33,6 +33,11 @@
 #define NVME_CONFIGURATION_COMPLETION_SIZE   (4u << 20)    /* 2^4 = 16-byte completion entries */
 #define NVME_STATUS_READY                    (1u << 0)
 #define NVME_STATUS_FATAL                    (1u << 1)
+#define NVME_CONFIGURATION_SHUTDOWN_MASK     (3u << 14)
+#define NVME_CONFIGURATION_SHUTDOWN_NORMAL   (1u << 14)
+#define NVME_STATUS_SHUTDOWN_MASK            (3u << 2)
+#define NVME_STATUS_SHUTDOWN_COMPLETE        (2u << 2)
+#define NVME_SHUTDOWN_TIMEOUT_MILLISECONDS   5000u        /* Linux nvme shutdown_timeout */
 
 #define NVME_ADMIN_CREATE_SUBMISSION_QUEUE   0x01
 #define NVME_ADMIN_CREATE_COMPLETION_QUEUE   0x05
@@ -109,6 +114,7 @@ typedef struct {
     int                  index;
     int                  volatile_write_cache;   /* Identify Controller VWC: Flush is needed for durability */
     int                  failed;                 /* the reset failed: every later command fails at once */
+    int                  shut_down;              /* CC.SHN done at power-off: no command reaches it again */
     int                  drop_next_io_command;   /* fault self-test: the next I/O command never reaches the controller */
 } nvme_controller_t;
 
@@ -139,8 +145,8 @@ static void nvme_page_zero(void *page) {
 /* A reset reuses the queue pages, emptied so that no stale completion carries the expected phase bit. */
 static int nvme_queue_create(nvme_controller_t *controller, nvme_queue_t *queue, uint16_t queue_id, uint32_t doorbell_stride) {
     // nvme_release_controller frees whatever was allocated when this fails halfway.
-    if ((!queue->submission.physical_address && !dma_allocate(1, &queue->submission)) ||
-        (!queue->completion.physical_address && !dma_allocate(1, &queue->completion))) return 0;
+    if ((!queue->submission.physical_address && !dma_allocate(1, DMA_LIMIT_64_BIT, &queue->submission)) ||
+        (!queue->completion.physical_address && !dma_allocate(1, DMA_LIMIT_64_BIT, &queue->completion))) return 0;
     nvme_page_zero(queue->submission.virtual_address);
     nvme_page_zero(queue->completion.virtual_address);
     volatile uint8_t *doorbells = controller->registers + NVME_REGISTER_DOORBELLS;
@@ -268,6 +274,19 @@ static int nvme_flush(block_device_t *device) {
     return nvme_execute_io(namespace_entry->controller, &command);
 }
 
+/* NVMe 2.0 section 3.6.2: a normal shutdown lets the drive save its mapping tables; namespaces share the controller. */
+static void nvme_shutdown(block_device_t *device) {
+    nvme_controller_t *controller = ((nvme_namespace_t *)device->driver_data)->controller;
+    if (controller->shut_down || controller->failed) return;
+    controller->shut_down = 1;
+    uint32_t configuration = nvme_read32(controller, NVME_REGISTER_CONFIGURATION) & ~NVME_CONFIGURATION_SHUTDOWN_MASK;
+    nvme_write32(controller, NVME_REGISTER_CONFIGURATION, configuration | NVME_CONFIGURATION_SHUTDOWN_NORMAL);
+    // The specification gives no interrupt for shutdown completion, so the status register is re-read once per tick.
+    if (!SLEEP_UNTIL((nvme_read32(controller, NVME_REGISTER_STATUS) & NVME_STATUS_SHUTDOWN_MASK) == NVME_STATUS_SHUTDOWN_COMPLETE,
+                     NVME_SHUTDOWN_TIMEOUT_MILLISECONDS))
+        serial_puts("[NVMe] shutdown did not complete in 5 s\n");
+}
+
 static int nvme_create_io_queues(nvme_controller_t *controller) {
     nvme_submission_entry_t command = {0};
     uint32_t size_and_id = ((uint32_t)(NVME_QUEUE_ENTRIES - 1) << 16) | NVME_IO_QUEUE_ID;
@@ -364,6 +383,7 @@ static void nvme_register_namespace(nvme_controller_t *controller, uint32_t name
         .read = nvme_read_sectors,
         .write = nvme_write_sectors,
         .flush = controller->volatile_write_cache ? nvme_flush : NULL,
+        .shutdown = nvme_shutdown,
         .driver_data = namespace_entry,
     };
     int length = 0;
@@ -402,8 +422,9 @@ static void nvme_initialize_controller(const pci_device_t *device) {
     nvme_controller_t *controller = &nvme_controllers[nvme_controllers_used];
     *controller = (nvme_controller_t){ .pci_device = device, .index = nvme_controllers_used++ };
     controller->registers = (volatile uint8_t *)vmm_map_mmio(bar.address, bar.size);
+    if (!controller->registers) { nvme_controllers_used--; return; }
     controller->interrupt_mode = pci_attach_interrupt(device, nvme_interrupt, controller);
-    if (!dma_allocate(1, &controller->identify_page) || !dma_allocate(1, &controller->prp_list_page)) {
+    if (!dma_allocate(1, DMA_LIMIT_64_BIT, &controller->identify_page) || !dma_allocate(1, DMA_LIMIT_64_BIT, &controller->prp_list_page)) {
         nvme_release_controller(controller);
         return;
     }
@@ -418,7 +439,7 @@ static void nvme_initialize_controller(const pci_device_t *device) {
         return;
     }
     nvme_log_model(controller);
-    controller->drop_next_io_command = controller->index == 0 && kernel_command_line_equals(KERNEL_COMMAND_LINE_FAULTS_SELF_TEST);
+    controller->drop_next_io_command = controller->index == 0 && command_line_has("ocarina.self_test", "faults");
     const uint8_t *identify = (const uint8_t *)controller->identify_page.virtual_address;
     uint32_t transfer_size_shift = identify[NVME_CONTROLLER_TRANSFER_SIZE_OFFSET];
     uint32_t namespace_count = *(const uint32_t *)(identify + NVME_CONTROLLER_NAMESPACES_OFFSET);
@@ -430,8 +451,14 @@ static void nvme_initialize_controller(const pci_device_t *device) {
         nvme_register_namespace(controller, namespace_id, maximum_transfer_bytes);
 }
 
-void nvme_initialize(void) {
-    for (const pci_device_t *device = pci_find_next_by_class(NVME_PCI_CLASS_STORAGE, NVME_PCI_SUBCLASS_NVM, NULL); device;
-         device = pci_find_next_by_class(NVME_PCI_CLASS_STORAGE, NVME_PCI_SUBCLASS_NVM, device))
-        if (device->programming_interface == NVME_PCI_INTERFACE_NVME) nvme_initialize_controller(device);
+static int nvme_probe(device_t *device) {
+    nvme_initialize_controller(pci_device_of(device));
+    return 0;
 }
+
+static const pci_device_id_t nvme_identifiers[] = {
+    PCI_CLASS_INTERFACE_ENTRY(NVME_PCI_CLASS_STORAGE, NVME_PCI_SUBCLASS_NVM, NVME_PCI_INTERFACE_NVME), PCI_TABLE_END,
+};
+static device_driver_t nvme_driver = { .name = "nvme", .bus = &pci_bus_type, .identifiers = nvme_identifiers, .probe = nvme_probe };
+
+void nvme_initialize(void) { driver_register(&nvme_driver); }

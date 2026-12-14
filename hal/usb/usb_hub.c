@@ -180,7 +180,7 @@ static void *hub_probe(usb_device_t *device, const usb_interface_t *interface) {
     hub->endpoint_address = endpoint->endpoint_address;
     hub->status_length = endpoint->max_packet_size & 0x7FF;
     hub->is_super_speed = device->location.speed == XHCI_SPEED_SUPER;
-    hub->status_buffer = xhci_dma_allocate(1, &hub->status_physical);
+    hub->status_buffer = xhci_dma_allocate(device->controller, 1, &hub->status_physical);
     uint8_t power_on_delay_ticks = 1;
     if (!hub->status_buffer || hub_describe(hub, interface, &power_on_delay_ticks) != 0
         || usb_endpoint_open(device, endpoint) != 0 || status_submit(hub) != 0) {

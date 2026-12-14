@@ -14,24 +14,31 @@ static int64_t sys_sched_yield(void) {
 }
 
 /* pid 0 is the calling thread; other IDs name a thread, as in Linux. */
-static thread_t *target_thread(int64_t pid) {
+static thread_t *target_thread(int32_t pid) {
     if (pid < 0) return NULL;
     if (pid == 0) return sched_current();
     linux_thread_t *thread = linux_thread_find((int32_t)pid);
     return thread ? thread->thread : NULL;
 }
 
-static int64_t sys_sched_setaffinity(int64_t pid, uint64_t size, uint64_t mask_address) {
+/* Linux check_same_owner: the caller's effective UID is the target's real or effective UID, else CAP_SYS_NICE. */
+static int same_owner_or_nice_capable(const thread_t *thread) {
+    const credentials_t *caller = current_credentials(), *owner = thread->linux_thread->credentials;
+    return caller->euid == owner->euid || caller->euid == owner->uid || credentials_capable(caller, CAP_SYS_NICE);
+}
+
+static int64_t sys_sched_setaffinity(int32_t pid, uint64_t size, uint64_t mask_address) {
     if (size < sizeof(uint8_t)) return -EINVAL;
     uint64_t length = size < CPU_MASK_BYTES ? size : CPU_MASK_BYTES;
     uint64_t mask = 0;
     if (copy_from_user(&mask, mask_address, length) < 0) return -EFAULT;
     thread_t *thread = target_thread(pid);
     if (!thread) return -ESRCH;
+    if (!same_owner_or_nice_capable(thread)) return -EPERM;
     return sched_set_affinity(thread, mask) < 0 ? -EINVAL : 0;
 }
 
-static int64_t sys_sched_getaffinity(int64_t pid, uint64_t size, uint64_t mask_address) {
+static int64_t sys_sched_getaffinity(int32_t pid, uint64_t size, uint64_t mask_address) {
     if (size < CPU_MASK_BYTES || (size & (sizeof(uint64_t) - 1))) return -EINVAL;
     thread_t *thread = target_thread(pid);
     if (!thread) return -ESRCH;
@@ -46,18 +53,24 @@ static int64_t sys_getcpu(uint64_t cpu_address, uint64_t node_address) {
     return failed ? -EFAULT : 0;
 }
 
-static int64_t sys_getpriority(int64_t which, int64_t who) {
+static int64_t sys_getpriority(int32_t which, int32_t who) {
     if (which != PRIO_PROCESS) return -EINVAL;
     thread_t *thread = target_thread(who);
     if (!thread) return -ESRCH;
     return NICE_TO_PRIORITY - thread->nice;
 }
 
-static int64_t sys_setpriority(int64_t which, int64_t who, int64_t nice) {
+/* Linux set_one_prio: another user's thread needs CAP_SYS_NICE (EPERM), a lower nice value too (EACCES, RLIMIT_NICE is 0). */
+static int64_t sys_setpriority(int32_t which, int32_t who, int32_t nice) {
     if (which != PRIO_PROCESS) return -EINVAL;
     thread_t *thread = target_thread(who);
     if (!thread) return -ESRCH;
-    sched_set_nice(thread, (int)nice);
+    if (nice < SCHED_NICE_MINIMUM) nice = SCHED_NICE_MINIMUM;
+    if (nice > SCHED_NICE_MAXIMUM) nice = SCHED_NICE_MAXIMUM;
+    const credentials_t *caller = current_credentials(), *owner = thread->linux_thread->credentials;
+    if (owner->uid != caller->euid && owner->euid != caller->euid && !credentials_capable(caller, CAP_SYS_NICE)) return -EPERM;
+    if (nice < thread->nice && !credentials_capable(caller, CAP_SYS_NICE)) return -EACCES;
+    sched_set_nice(thread, nice);
     return 0;
 }
 

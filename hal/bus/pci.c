@@ -86,6 +86,7 @@ static volatile uint32_t *pci_ecam_register(uint8_t bus, uint8_t device, uint8_t
     if (!ecam_bus_windows[bus]) {
         uint64_t bus_physical_address = ecam_physical_address + ((uint64_t)(bus - ecam_start_bus) << ECAM_BUS_SHIFT);
         ecam_bus_windows[bus] = (volatile uint8_t *)vmm_map_mmio(bus_physical_address, ECAM_BUS_WINDOW_SIZE);
+        if (!ecam_bus_windows[bus]) return NULL;   /* the caller falls back to port I/O */
     }
     uint32_t function_offset = ((uint32_t)device << ECAM_DEVICE_SHIFT) | ((uint32_t)function << ECAM_FUNCTION_SHIFT);
     return (volatile uint32_t *)(ecam_bus_windows[bus] + function_offset + (offset & 0xFFC));
@@ -211,6 +212,7 @@ void pci_initialize(void) {
     serial_puts("[PCI] Enumerated ");
     serial_put_decimal((uint64_t)pci_devices_found);
     serial_puts(" functions.\n");
+    pci_bus_add_devices();
 }
 
 int pci_device_count(void) { return pci_devices_found; }
@@ -229,15 +231,18 @@ const pci_device_t *pci_find_next_by_class(uint8_t class_code, uint8_t subclass,
     return NULL;
 }
 
-const pci_device_t *pci_find_next_by_ids(uint16_t vendor_id, uint16_t device_id, const pci_device_t *previous) {
-    for (int index = pci_index_after(previous); index < pci_devices_found; index++)
-        if (pci_devices[index].vendor_id == vendor_id && pci_devices[index].device_id == device_id) return &pci_devices[index];
-    return NULL;
-}
 
 void pci_enable(const pci_device_t *device, uint16_t command_bits) {
     uint16_t command = pci_configuration_read16(device, PCI_OFFSET_COMMAND);
     pci_configuration_write16(device, PCI_OFFSET_COMMAND, (uint16_t)(command | command_bits));
+}
+
+void pci_disable_bus_mastering_all(void) {
+    for (int index = 0; index < pci_device_count(); index++) {
+        const pci_device_t *device = pci_device_at(index);
+        uint16_t command = pci_configuration_read16(device, PCI_OFFSET_COMMAND);
+        pci_configuration_write16(device, PCI_OFFSET_COMMAND, (uint16_t)(command & ~PCI_COMMAND_BUS_MASTER));
+    }
 }
 
 /* Size probe writes all ones to the BAR; done once per driver init, before the device is enabled. */
@@ -336,6 +341,10 @@ static volatile uint32_t *pci_msix_table(const pci_device_t *device, uint8_t cap
         msix_tables[device_index] = (volatile uint32_t *)vmm_map_mmio(table_address, (uint64_t)table_size * MSIX_TABLE_ENTRY_SIZE);
     }
     return msix_tables[device_index];
+}
+
+volatile uint32_t *pci_msix_table_mapped(const pci_device_t *device) {
+    return msix_tables[device - pci_devices];
 }
 
 int pci_enable_msix(const pci_device_t *device, uint16_t entry_index, uint8_t vector) {

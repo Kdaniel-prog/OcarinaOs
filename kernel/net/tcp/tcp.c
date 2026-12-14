@@ -1,7 +1,8 @@
-/* kernel/net/tcp/tcp.c — TCP per RFC 9293 with RFC 6298 RTO, RFC 5681 congestion control, RFC 5961 checks, RFC 6528 ISNs (see docs/drivers/network.md, "TCP"). */
+/* kernel/net/tcp/tcp.c — TCP per RFC 9293: RFC 7323 scaling and timestamps, RFC 2018/6675 SACK, CUBIC, RFC 6298 RTO, RFC 5961, RFC 6528 (see docs/network-stack.md, "TCP"). */
 #include "tcp.h"
+#include "tcp_cubic.h"
+#include "tcp_ranges.h"
 #include "core/network_timer.h"
-#include "core/route.h"
 #include "linux/linux_uapi.h"
 #include "platform/system_timer.h"
 #include "../../kernel/mm/heap.h"
@@ -15,6 +16,19 @@
 #define TCP_OPTION_END           0
 #define TCP_OPTION_NOP           1
 #define TCP_OPTION_MSS           2
+#define TCP_OPTION_WINDOW_SCALE  3
+#define TCP_OPTION_SACK_PERMITTED 4
+#define TCP_OPTION_SACK          5
+#define TCP_OPTION_TIMESTAMP     8
+#define TCP_TIMESTAMP_SPACE      12   // NOP, NOP, kind, length, TSval, TSecr
+#define TCP_OPTION_SPACE         40
+#define TCP_SACK_BLOCKS_MAXIMUM  4
+#define TCP_MAXIMUM_WINDOW_SHIFT 14
+#define TCP_DUPLICATE_THRESHOLD  3
+#define TCP_INITIAL_WINDOW_SEGMENTS 10
+#define TCP_RECEIVE_BUFFER_MAXIMUM 6291456   // Linux tcp_rmem[2]
+#define TCP_SEND_BUFFER_MAXIMUM  4194304     // Linux tcp_wmem[2]
+#define TCP_PAWS_IDLE_LIMIT      (24ULL * 24 * 3600 * 1000)   // RFC 7323 5.5: 24 days
 #define TCP_DEFAULT_PEER_MSS     536
 #define TCP_MAXIMUM_WINDOW       65535
 #define TCP_MAXIMUM_MSS          (IPV4_MAXIMUM_LENGTH - IPV4_HEADER_LENGTH - TCP_HEADER_LENGTH)
@@ -40,17 +54,26 @@ typedef struct __attribute__((packed)) {
     uint16_t window, checksum, urgent;
 } tcp_header_t;
 
-/* A byte queue that grows on demand up to limit and frees its memory when it empties. */
+/* A byte queue that grows on demand up to limit and frees its memory when it empties; out-of-order data waits past length. */
 typedef struct {
     uint8_t *data;
     uint32_t capacity, start, length, limit;
+    uint32_t extent;   // bytes from start that hold data, out-of-order data included
 } tcp_ring_t;
+
+/* TCP_INFO counters (RFC 4898 names in Linux struct tcp_info). */
+typedef struct {
+    uint64_t bytes_sent, bytes_retransmitted, bytes_acknowledged, bytes_received;
+    uint32_t segments_out, segments_in, data_segments_out, data_segments_in;
+    uint32_t total_retransmits, timeouts;
+    uint64_t last_data_sent, last_data_received, last_ack_received;
+} tcp_statistics_t;
 
 struct tcp_connection {
     int                     reference_count;
     tcp_state_t             state;
     tcp_settings_t          settings;
-    ip4_t                   local_address, remote_address;
+    ip6_t                   local_address, remote_address;   // IPv4 mapped
     uint16_t                local_port, remote_port;
     struct tcp_connection  *hash_next, *bind_next;
     int                     hashed, bound;
@@ -63,10 +86,15 @@ struct tcp_connection {
     uint32_t                fin_sequence;
     uint16_t                send_mss, peer_mss;
     /* Receive sequence space. */
-    uint32_t                initial_receive_sequence, receive_next, advertised_window;
+    uint32_t                initial_receive_sequence, receive_next;
+    /* RFC 7323 window scaling and timestamps, RFC 2018 SACK; negotiated on the SYN. */
+    int                     window_scaling, timestamps, selective_acknowledgments;
+    uint8_t                 send_window_shift, receive_window_shift;
+    uint32_t                timestamp_offset, timestamp_recent, last_acknowledgment_sent;
     tcp_ring_t              receive_queue;
-    network_packet_t       *out_of_order;              // sorted by packet->sequence, no overlaps
-    uint32_t                out_of_order_bytes;
+    uint32_t                receive_window_edge;       // RCV.NXT + RCV.WND as last advertised: never moves left
+    tcp_range_set_t        *received_ranges;           // out-of-order data held in the receive ring
+    uint32_t                recent_range_start;        // RFC 2018 4: the range of the latest segment is reported first
     int                     out_of_order_fin;
     uint32_t                out_of_order_fin_sequence;
     int                     fin_received, read_shut_down;
@@ -78,7 +106,15 @@ struct tcp_connection {
     uint32_t                retries;
     uint32_t                congestion_window, slow_start_threshold;
     uint32_t                duplicate_acks, recovery_point;
-    int                     in_recovery;
+    int                     in_recovery, congestion_limited;
+    tcp_cubic_t             cubic;
+    /* RFC 6675 scoreboard; ends are exclusive (HighRxt + 1, RescueRxt + 1). */
+    tcp_range_set_t        *sacked_ranges;
+    uint32_t                high_retransmitted, rescue_end;
+    /* Receive buffer auto-tuning (Linux tcp_rcv_space_adjust). */
+    uint32_t                receive_rtt, receive_rtt_sequence, receive_space, receive_space_copied;
+    uint64_t                receive_rtt_start, receive_space_start;
+    tcp_statistics_t        statistics;
     network_timer_t         retransmit_timer, persist_timer, keepalive_timer, state_timer;
     uint32_t                persist_backoff, keepalive_probes_sent;
     uint64_t                last_received;
@@ -113,14 +149,19 @@ static int receives_data(tcp_state_t state) {
 
 static uint32_t ring_space(const tcp_ring_t *ring) { return ring->limit > ring->length ? ring->limit - ring->length : 0; }
 
-static int ring_reserve(tcp_ring_t *ring, uint32_t extra) {
-    uint32_t needed = ring->length + extra;
+/* Makes room for needed bytes from start; every byte of the old ring moves, out-of-order data included. */
+static int ring_reserve(tcp_ring_t *ring, uint32_t needed) {
     if (needed <= ring->capacity) return 0;
     uint32_t capacity = ring->capacity ? ring->capacity : TCP_RING_MINIMUM;
     while (capacity < needed) capacity *= 2;
+    if (capacity > ring->limit && needed <= ring->limit) capacity = ring->limit;
     uint8_t *data = kmalloc(capacity);
     if (!data) return -1;
-    for (uint32_t index = 0; index < ring->length; index++) data[index] = ring->data[(ring->start + index) % ring->capacity];
+    uint32_t first_piece = ring->capacity - ring->start;
+    if (ring->capacity) {
+        memory_copy(data, ring->data + ring->start, first_piece);
+        memory_copy(data + first_piece, ring->data, ring->start);
+    }
     kfree(ring->data);
     ring->data = data;
     ring->capacity = capacity;
@@ -128,7 +169,6 @@ static int ring_reserve(tcp_ring_t *ring, uint32_t extra) {
     return 0;
 }
 
-/* Copies between the ring (at logical offset) and a caller buffer, in at most two contiguous pieces. */
 /* Copies length bytes between the ring (at logical offset) and the buffer, in at most two contiguous pieces. */
 static uint64_t ring_transfer(tcp_ring_t *ring, uint32_t offset, uint32_t length, const tcp_buffer_t *buffer) {
     uint64_t done = 0;
@@ -153,7 +193,7 @@ static uint64_t copy_to_kernel(void *context, uint64_t offset, void *kernel_memo
 }
 
 static int ring_append(tcp_ring_t *ring, const uint8_t *data, uint32_t length) {
-    if (ring_reserve(ring, length) < 0) return -1;
+    if (ring_reserve(ring, ring->length + length) < 0) return -1;
     uint32_t offset = ring->length;
     ring->length += length;
     ring_transfer(ring, offset, length, &(tcp_buffer_t){ copy_from_kernel, (void *)data, 0, length });
@@ -163,8 +203,9 @@ static int ring_append(tcp_ring_t *ring, const uint8_t *data, uint32_t length) {
 static void ring_consume(tcp_ring_t *ring, uint32_t length) {
     if (length > ring->length) length = ring->length;
     ring->length -= length;
-    ring->start = ring->length ? (ring->start + length) % ring->capacity : 0;
-    if (!ring->length) {
+    ring->extent = ring->extent > length ? ring->extent - length : 0;
+    ring->start = ring->length || ring->extent ? (ring->start + length) % ring->capacity : 0;
+    if (!ring->length && !ring->extent) {
         // An idle connection keeps no buffer memory.
         kfree(ring->data);
         ring->data = NULL;
@@ -175,18 +216,25 @@ static void ring_consume(tcp_ring_t *ring, uint32_t length) {
 static void ring_free(tcp_ring_t *ring) {
     kfree(ring->data);
     ring->data = NULL;
-    ring->capacity = ring->length = ring->start = 0;
+    ring->capacity = ring->length = ring->start = ring->extent = 0;
 }
 
 /* ── Tables ──────────────────────────────────────────────────────────── */
 
-static uint32_t connection_bucket(ip4_t local, uint16_t local_port, ip4_t remote, uint16_t remote_port) {
-    uint32_t tuple[3] = { local, remote, ((uint32_t)local_port << 16) | remote_port };
-    return (uint32_t)network_keyed_hash(tuple, sizeof(tuple)) % TCP_CONNECTION_BUCKETS;
+/* The 4-tuple as hashed for the table and for RFC 6528 initial sequence numbers. */
+typedef struct { ip6_t local, remote; uint32_t ports; } tcp_tuple_t;
+
+static uint64_t tuple_hash(const ip6_t *local, uint16_t local_port, const ip6_t *remote, uint16_t remote_port) {
+    tcp_tuple_t tuple = { *local, *remote, ((uint32_t)local_port << 16) | remote_port };
+    return network_keyed_hash(&tuple, sizeof(tuple));
+}
+
+static uint32_t connection_bucket(const ip6_t *local, uint16_t local_port, const ip6_t *remote, uint16_t remote_port) {
+    return (uint32_t)tuple_hash(local, local_port, remote, remote_port) % TCP_CONNECTION_BUCKETS;
 }
 
 static void hash_insert(tcp_connection_t *connection) {
-    uint32_t bucket = connection_bucket(connection->local_address, connection->local_port, connection->remote_address,
+    uint32_t bucket = connection_bucket(&connection->local_address, connection->local_port, &connection->remote_address,
                                         connection->remote_port);
     connection->hash_next = connection_buckets[bucket];
     connection_buckets[bucket] = connection;
@@ -195,7 +243,7 @@ static void hash_insert(tcp_connection_t *connection) {
 
 static void hash_remove(tcp_connection_t *connection) {
     if (!connection->hashed) return;
-    uint32_t bucket = connection_bucket(connection->local_address, connection->local_port, connection->remote_address,
+    uint32_t bucket = connection_bucket(&connection->local_address, connection->local_port, &connection->remote_address,
                                         connection->remote_port);
     tcp_connection_t **link = &connection_buckets[bucket];
     while (*link != connection) link = &(*link)->hash_next;
@@ -203,11 +251,11 @@ static void hash_remove(tcp_connection_t *connection) {
     connection->hashed = 0;
 }
 
-static tcp_connection_t *hash_find(ip4_t local, uint16_t local_port, ip4_t remote, uint16_t remote_port) {
+static tcp_connection_t *hash_find(const ip6_t *local, uint16_t local_port, const ip6_t *remote, uint16_t remote_port) {
     for (tcp_connection_t *connection = connection_buckets[connection_bucket(local, local_port, remote, remote_port)]; connection;
          connection = connection->hash_next)
         if (connection->local_port == local_port && connection->remote_port == remote_port &&
-            connection->local_address == local && connection->remote_address == remote) return connection;
+            ip6_equal(&connection->local_address, local) && ip6_equal(&connection->remote_address, remote)) return connection;
     return NULL;
 }
 
@@ -227,10 +275,18 @@ static void bind_remove(tcp_connection_t *connection) {
 }
 
 /* Linux bind rules: overlapping addresses conflict unless both set SO_REUSEPORT, or both SO_REUSEADDR and the other is not listening. */
-static int port_conflicts(const tcp_connection_t *connection, ip4_t address, uint16_t port) {
+static int versions_of(const tcp_connection_t *connection, const ip6_t *local) {
+    return ip_socket_versions(local, connection->settings.ipv6, connection->settings.v6only);
+}
+
+static int addresses_overlap(const tcp_connection_t *connection, const ip6_t *address, const tcp_connection_t *other) {
+    return ip_bind_overlaps(&other->local_address, versions_of(other, &other->local_address), address, versions_of(connection, address));
+}
+
+static int port_conflicts(const tcp_connection_t *connection, const ip6_t *address, uint16_t port) {
     for (tcp_connection_t *other = bind_buckets[port % TCP_BIND_BUCKETS]; other; other = other->bind_next) {
         if (other == connection || other->local_port != port) continue;
-        if (other->local_address && address && other->local_address != address) continue;
+        if (!addresses_overlap(connection, address, other)) continue;
         if (other->settings.reuse_port && connection->settings.reuse_port) continue;
         if (other->settings.reuse_address && connection->settings.reuse_address && other->state != TCP_LISTEN) continue;
         return 1;
@@ -238,15 +294,23 @@ static int port_conflicts(const tcp_connection_t *connection, ip4_t address, uin
     return 0;
 }
 
-static tcp_connection_t *listener_find(ip4_t address, uint16_t port, int interface_index) {
-    tcp_connection_t *wildcard = NULL;
+/* The exact listener first, then a wildcard one of the datagram's own family, then a dual-stack one (Linux compute_score). */
+static tcp_connection_t *listener_find(const ip_receive_information_t *information, uint16_t port) {
+    tcp_connection_t *best = NULL;
+    int best_score = 0, version = ip_version_of(&information->destination);
     for (tcp_connection_t *connection = bind_buckets[port % TCP_BIND_BUCKETS]; connection; connection = connection->bind_next) {
         if (connection->state != TCP_LISTEN || connection->local_port != port) continue;
-        if (connection->settings.bound_interface_index && connection->settings.bound_interface_index != interface_index) continue;
-        if (connection->local_address == address) return connection;
-        if (!connection->local_address) wildcard = connection;
+        int bound = connection->settings.bound_interface_index;
+        if (bound && bound != information->interface->index) continue;
+        if (!(versions_of(connection, &connection->local_address) & version)) continue;
+        int score = 1 + (connection->settings.ipv6 == (information->ipv6 != NULL));
+        if (!ip6_is_any(&connection->local_address)) {
+            if (!ip6_equal(&connection->local_address, &information->destination)) continue;
+            score += 4;
+        }
+        if (score > best_score) { best = connection; best_score = score; }
     }
-    return wildcard;
+    return best;
 }
 
 /* ── Lifetime ────────────────────────────────────────────────────────── */
@@ -280,11 +344,8 @@ static void connection_put(tcp_connection_t *connection) {
     if (--connection->reference_count) return;
     ring_free(&connection->send_queue);
     ring_free(&connection->receive_queue);
-    while (connection->out_of_order) {
-        network_packet_t *packet = connection->out_of_order;
-        connection->out_of_order = packet->next;
-        network_packet_free(packet);
-    }
+    tcp_range_clear(&connection->received_ranges);
+    tcp_range_clear(&connection->sacked_ranges);
     kfree(connection);
 }
 
@@ -335,13 +396,19 @@ static void tcp_done(tcp_connection_t *connection) {
     hash_remove(connection);
     bind_remove(connection);
     ring_free(&connection->send_queue);
+    tcp_range_clear(&connection->sacked_ranges);
     connection_wakeup(connection);
     connection_put(connection);
 }
 
+static void receive_queue_free(tcp_connection_t *connection) {
+    ring_free(&connection->receive_queue);
+    tcp_range_clear(&connection->received_ranges);
+}
+
 static void connection_fail(tcp_connection_t *connection, int error) {
     connection->error = error;
-    ring_free(&connection->receive_queue);
+    receive_queue_free(connection);
     tcp_done(connection);
 }
 
@@ -349,14 +416,40 @@ static void connection_fail(tcp_connection_t *connection, int error) {
 
 static uint32_t receive_window(const tcp_connection_t *connection) {
     uint32_t space = connection->read_shut_down ? TCP_MAXIMUM_WINDOW : ring_space(&connection->receive_queue);
-    return minimum(space, TCP_MAXIMUM_WINDOW);
+    return minimum(space, (uint32_t)TCP_MAXIMUM_WINDOW << connection->receive_window_shift);
+}
+
+/* RCV.WND: what the last ACK offered beyond RCV.NXT. */
+static uint32_t advertised_window(const tcp_connection_t *connection) {
+    return sequence_less(connection->receive_next, connection->receive_window_edge) ? connection->receive_window_edge - connection->receive_next : 0;
+}
+
+/* RFC 7323 2.3: the scaled window is rounded, but the right edge never moves left (Linux tcp_select_window). */
+static uint32_t window_to_announce(const tcp_connection_t *connection) {
+    uint32_t shift = connection->receive_window_shift, unit = 1u << shift;
+    uint32_t window = receive_window(connection) >> shift << shift;
+    uint32_t offered = (advertised_window(connection) + unit - 1) >> shift << shift;
+    return maximum(window, minimum(offered, (uint32_t)TCP_MAXIMUM_WINDOW << shift));
+}
+
+/* RFC 7323 2.3: the shift that lets the largest receive buffer be offered (Linux tcp_select_initial_window). */
+static uint8_t own_window_shift(const tcp_connection_t *connection) {
+    uint32_t space = connection->settings.receive_buffer_locked ? connection->settings.receive_buffer
+                                                                : maximum(connection->settings.receive_buffer, TCP_RECEIVE_BUFFER_MAXIMUM);
+    uint8_t shift = 0;
+    while (shift < TCP_MAXIMUM_WINDOW_SHIFT && ((uint32_t)TCP_MAXIMUM_WINDOW << shift) < space) shift++;
+    return shift;
+}
+
+static uint32_t timestamp_now(const tcp_connection_t *connection) {
+    return (uint32_t)network_milliseconds() + connection->timestamp_offset;
 }
 
 static uint16_t own_mss(const tcp_connection_t *connection) {
-    ip4_t source;
+    ip6_t source;
     uint32_t mtu = ETHERNET_MTU;
-    ipv4_route_source(connection->remote_address, network_interface_find(connection->settings.bound_interface_index), &source, &mtu);
-    uint32_t mss = minimum(mtu - IPV4_HEADER_LENGTH - TCP_HEADER_LENGTH, TCP_MAXIMUM_MSS);
+    ip_route_source(&connection->remote_address, network_interface_find(connection->settings.bound_interface_index), &source, &mtu);
+    uint32_t mss = minimum(mtu - ip_header_length(&connection->remote_address) - TCP_HEADER_LENGTH, TCP_MAXIMUM_MSS);
     if (connection->settings.user_mss && connection->settings.user_mss < mss) mss = connection->settings.user_mss;
     return (uint16_t)mss;
 }
@@ -366,9 +459,9 @@ static void update_send_mss(tcp_connection_t *connection) {
     connection->send_mss = (uint16_t)maximum(mss, 64);
 }
 
-static ipv4_send_options_t send_options(const tcp_connection_t *connection) {
-    ipv4_send_options_t options = {
-        .time_to_live = connection->settings.time_to_live, .type_of_service = connection->settings.type_of_service,
+static ip_send_options_t send_options(const tcp_connection_t *connection) {
+    ip_send_options_t options = {
+        .hop_limit = connection->settings.time_to_live, .traffic_class = connection->settings.type_of_service,
         .dont_fragment = 1, .interface = network_interface_find(connection->settings.bound_interface_index),
     };
     return options;
@@ -382,37 +475,130 @@ typedef struct {
     uint32_t length;
 } tcp_segment_t;
 
+static void put_be32(uint8_t *bytes, uint32_t value) {
+    bytes[0] = (uint8_t)(value >> 24); bytes[1] = (uint8_t)(value >> 16); bytes[2] = (uint8_t)(value >> 8); bytes[3] = (uint8_t)value;
+}
+
+static uint32_t get_be32(const uint8_t *bytes) {
+    return (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 | (uint32_t)bytes[2] << 8 | bytes[3];
+}
+
+/* RFC 7323 3.2: TSval from our clock, TSecr = TS.Recent. */
+static uint32_t put_timestamp(const tcp_connection_t *connection, uint8_t *options) {
+    options[0] = TCP_OPTION_TIMESTAMP;
+    options[1] = 10;
+    put_be32(options + 2, timestamp_now(connection));
+    put_be32(options + 6, connection->timestamp_recent);
+    return 10;
+}
+
+/* SYN options in Linux order (MSS, SACK permitted, timestamps, window scale); an active open offers them all. */
+static uint32_t syn_options(const tcp_connection_t *connection, uint8_t *options) {
+    int offer = connection->state == TCP_SYN_SENT;
+    int sack = offer || connection->selective_acknowledgments, stamps = offer || connection->timestamps;
+    uint16_t mss = own_mss(connection);
+    uint32_t length = 0;
+    options[length++] = TCP_OPTION_MSS; options[length++] = 4; options[length++] = (uint8_t)(mss >> 8); options[length++] = (uint8_t)mss;
+    if (sack != stamps) { options[length++] = TCP_OPTION_NOP; options[length++] = TCP_OPTION_NOP; }
+    if (sack) { options[length++] = TCP_OPTION_SACK_PERMITTED; options[length++] = 2; }
+    if (stamps) length += put_timestamp(connection, options + length);
+    if (offer || connection->window_scaling) {
+        options[length++] = TCP_OPTION_NOP; options[length++] = TCP_OPTION_WINDOW_SCALE; options[length++] = 3;
+        options[length++] = connection->receive_window_shift;
+    }
+    return length;
+}
+
+static uint32_t sack_block_count(const tcp_connection_t *connection) {
+    if (!connection->selective_acknowledgments) return 0;
+    uint32_t space = TCP_OPTION_SPACE - (connection->timestamps ? TCP_TIMESTAMP_SPACE : 0);
+    return minimum(tcp_range_count(connection->received_ranges), (space - 4) / 8);
+}
+
+static uint32_t put_sack_block(uint8_t *options, const tcp_range_t *range) {
+    put_be32(options, range->start);
+    put_be32(options + 4, range->end);
+    return 8;
+}
+
+/* RFC 2018 4: the block of the latest segment first, then the others from the highest down. */
+static uint32_t put_sack_blocks(const tcp_connection_t *connection, uint8_t *options) {
+    uint32_t count = sack_block_count(connection), length = 4, written = 0;
+    if (!count) return 0;
+    const tcp_range_set_t *set = connection->received_ranges;
+    const tcp_range_t *recent = tcp_range_find(set, connection->recent_range_start);
+    options[0] = TCP_OPTION_NOP; options[1] = TCP_OPTION_NOP; options[2] = TCP_OPTION_SACK; options[3] = (uint8_t)(2 + 8 * count);
+    if (recent) { length += put_sack_block(options + length, recent); written++; }
+    for (uint32_t index = set->count; index > 0 && written < count; index--) {
+        if (&set->ranges[index - 1] == recent) continue;
+        length += put_sack_block(options + length, &set->ranges[index - 1]);
+        written++;
+    }
+    return length;
+}
+
+static uint32_t segment_options(const tcp_connection_t *connection, uint8_t flags, uint8_t *options) {
+    if (flags & TCP_FLAG_SYN) return syn_options(connection, options);
+    if (flags & TCP_FLAG_RST) return 0;
+    uint32_t length = 0;
+    if (connection->timestamps) {
+        options[0] = TCP_OPTION_NOP; options[1] = TCP_OPTION_NOP;
+        length = 2 + put_timestamp(connection, options + 2);
+    }
+    return length + put_sack_blocks(connection, options + length);
+}
+
+/* Payload bytes per segment: the MSS less the options every data segment carries (RFC 6691). */
+static uint32_t segment_size(const tcp_connection_t *connection) {
+    uint32_t blocks = sack_block_count(connection);
+    return connection->send_mss - (connection->timestamps ? TCP_TIMESTAMP_SPACE : 0) - (blocks ? 4 + 8 * blocks : 0);
+}
+
+static void count_sent(tcp_connection_t *connection, const tcp_segment_t *segment) {
+    tcp_statistics_t *statistics = &connection->statistics;
+    statistics->segments_out++;
+    if (!segment->length) return;
+    statistics->data_segments_out++;
+    statistics->bytes_sent += segment->length;
+    statistics->last_data_sent = network_milliseconds();
+    if (sequence_less(segment->sequence, connection->send_maximum)) {
+        statistics->bytes_retransmitted += segment->length;
+        statistics->total_retransmits++;
+    }
+}
+
 static void send_segment(tcp_connection_t *connection, const tcp_segment_t *segment) {
-    uint32_t sequence = segment->sequence, queue_offset = segment->queue_offset, length = segment->length;
-    uint8_t flags = segment->flags;
-    int with_mss = (flags & TCP_FLAG_SYN) != 0;
-    uint32_t header_length = TCP_HEADER_LENGTH + (with_mss ? 4 : 0);
+    uint8_t options[TCP_OPTION_SPACE], flags = segment->flags;
+    uint32_t option_length = segment_options(connection, flags, options);
+    uint32_t sequence = segment->sequence, length = segment->length, header_length = TCP_HEADER_LENGTH + option_length;
     network_packet_t *packet = network_packet_allocate(NETWORK_PACKET_HEADROOM, header_length + length);
     if (!packet) return;
     tcp_header_t *header = (tcp_header_t *)packet->data;
-    uint32_t window = receive_window(connection);
+    int syn = (flags & TCP_FLAG_SYN) != 0;
+    uint32_t window = syn ? minimum(receive_window(connection), TCP_MAXIMUM_WINDOW) : window_to_announce(connection);
     header->source_port = htons(connection->local_port);
     header->destination_port = htons(connection->remote_port);
     header->sequence = htonl(sequence);
     header->acknowledgment = (flags & TCP_FLAG_ACK) ? htonl(connection->receive_next) : 0;
     header->data_offset = (uint8_t)((header_length / 4) << 4);
     header->flags = flags;
-    header->window = htons((uint16_t)window);
+    header->window = htons((uint16_t)(syn ? window : window >> connection->receive_window_shift));
     header->checksum = 0;
     header->urgent = 0;
-    if (with_mss) {
-        uint16_t mss = own_mss(connection);
-        uint8_t *option = packet->data + TCP_HEADER_LENGTH;
-        option[0] = TCP_OPTION_MSS; option[1] = 4; option[2] = (uint8_t)(mss >> 8); option[3] = (uint8_t)mss;
-    }
-    if (length) ring_transfer(&connection->send_queue, queue_offset, length,
+    memory_copy(packet->data + TCP_HEADER_LENGTH, options, option_length);
+    if (length) ring_transfer(&connection->send_queue, segment->queue_offset, length,
                               &(tcp_buffer_t){ copy_to_kernel, packet->data + header_length, 0, length });
-    header->checksum = transport_checksum(&(ipv4_flow_t){ connection->local_address, connection->remote_address, IP_PROTOCOL_TCP }, packet->data, packet->length);
-    if (flags & TCP_FLAG_ACK) connection->advertised_window = window;
-    uint32_t end = sequence + length + ((flags & TCP_FLAG_SYN) ? 1 : 0) + ((flags & TCP_FLAG_FIN) ? 1 : 0);
+    ip_flow_t flow = { connection->local_address, connection->remote_address, IP_PROTOCOL_TCP };
+    header->checksum = transport_checksum(&flow, packet->data, packet->length);
+    if (flags & TCP_FLAG_ACK) {
+        connection->receive_window_edge = connection->receive_next + window;
+        connection->last_acknowledgment_sent = connection->receive_next;
+    }
+    count_sent(connection, segment);
+    uint32_t end = sequence + length + (syn ? 1 : 0) + ((flags & TCP_FLAG_FIN) ? 1 : 0);
     if (sequence_less(connection->send_maximum, end)) connection->send_maximum = end;
-    ipv4_send_options_t options = send_options(connection);
-    ipv4_send(packet, &(ipv4_flow_t){ connection->local_address, connection->remote_address, IP_PROTOCOL_TCP }, &options);
+    ip_send_options_t options_for_ip = send_options(connection);
+    ip_send(packet, &flow, &options_for_ip);
 }
 
 static void send_ack(tcp_connection_t *connection) {
@@ -425,7 +611,7 @@ static void send_syn(tcp_connection_t *connection) {
 }
 
 /* RST for a segment no connection wants (RFC 9293 3.10.7.1). */
-static void send_reset_reply(const ipv4_receive_information_t *information, const tcp_header_t *header, uint32_t segment_length) {
+static void send_reset_reply(const ip_receive_information_t *information, const tcp_header_t *header, uint32_t segment_length) {
     if (header->flags & TCP_FLAG_RST || information->broadcast) return;
     network_packet_t *packet = network_packet_allocate(NETWORK_PACKET_HEADROOM, TCP_HEADER_LENGTH);
     if (!packet) return;
@@ -441,8 +627,9 @@ static void send_reset_reply(const ipv4_receive_information_t *information, cons
         reply->acknowledgment = htonl(ntohl(header->sequence) + segment_length);
         reply->flags = TCP_FLAG_RST | TCP_FLAG_ACK;
     }
-    reply->checksum = transport_checksum(&(ipv4_flow_t){ information->destination, information->source, IP_PROTOCOL_TCP }, reply, TCP_HEADER_LENGTH);
-    ipv4_send(packet, &(ipv4_flow_t){ information->destination, information->source, IP_PROTOCOL_TCP }, NULL);
+    ip_flow_t flow = { information->destination, information->source, IP_PROTOCOL_TCP };
+    reply->checksum = transport_checksum(&flow, reply, TCP_HEADER_LENGTH);
+    ip_send(packet, &flow, NULL);
 }
 
 static void send_reset(tcp_connection_t *connection) {
@@ -458,31 +645,50 @@ static int may_send_data(tcp_state_t state) {
            state == TCP_LAST_ACK;
 }
 
+static void start_rtt_measurement(tcp_connection_t *connection) {
+    if (connection->rtt_measuring) return;
+    connection->rtt_measuring = 1;
+    connection->rtt_sequence = connection->send_next;
+    connection->rtt_start = network_milliseconds();
+}
+
+/* After a timeout SND.NXT walks back over sent data: SACKed ranges are skipped, and a segment stops before the next one. */
+static uint32_t skip_sacked(tcp_connection_t *connection, uint32_t data_end, uint32_t length) {
+    if (!sequence_less(connection->send_next, connection->send_maximum)) return length;
+    const tcp_range_t *range = tcp_range_after(connection->sacked_ranges, connection->send_next);
+    if (!range) return length;
+    if (sequence_less_equal(range->start, connection->send_next)) {
+        connection->send_next = range->end;
+        if (connection->fin_requested && sequence_less(data_end, range->end)) connection->fin_sent = 1;
+        return 0;
+    }
+    return minimum(length, range->start - connection->send_next);
+}
+
 /* Sends queued data the windows allow (Nagle unless TCP_NODELAY), then a FIN once the queue is out. */
 static void tcp_output(tcp_connection_t *connection) {
     if (!may_send_data(connection->state)) return;
-    uint32_t data_end = connection->send_base + connection->send_queue.length;
+    uint32_t data_end = connection->send_base + connection->send_queue.length, size = segment_size(connection);
     for (;;) {
-        uint32_t offset = connection->send_next - connection->send_base;
         uint32_t unsent = sequence_less(connection->send_next, data_end) ? data_end - connection->send_next : 0;
         uint32_t in_flight = connection->send_next - connection->send_unacknowledged;
         uint32_t window = minimum(connection->send_window, connection->congestion_window);
         uint32_t usable = window > in_flight ? window - in_flight : 0;
-        uint32_t length = minimum(minimum(unsent, usable), connection->send_mss);
+        uint32_t length = skip_sacked(connection, data_end, minimum(minimum(unsent, usable), size));
+        if (!length && unsent && usable && sequence_less(connection->send_next, data_end)) continue;
         if (!length) break;
         int last_piece = length == unsent;
-        if (length < connection->send_mss && in_flight && (!connection->settings.no_delay || connection->settings.cork) &&
+        if (length < size && in_flight && (!connection->settings.no_delay || connection->settings.cork) &&
             !(last_piece && connection->fin_requested)) break;
-        if (length < connection->send_mss && connection->settings.cork && !connection->fin_requested) break;
-        send_segment(connection, &(tcp_segment_t){ connection->send_next, TCP_FLAG_ACK | (last_piece ? TCP_FLAG_PSH : 0), offset, length });
-        if (!connection->rtt_measuring) {
-            connection->rtt_measuring = 1;
-            connection->rtt_sequence = connection->send_next;
-            connection->rtt_start = network_milliseconds();
-        }
+        if (length < size && connection->settings.cork && !connection->fin_requested) break;
+        send_segment(connection, &(tcp_segment_t){ connection->send_next, TCP_FLAG_ACK | (last_piece ? TCP_FLAG_PSH : 0),
+                                                   connection->send_next - connection->send_base, length });
+        start_rtt_measurement(connection);
         connection->send_next += length;
         if (!connection->retransmit_timer.armed) arm_retransmit(connection);
     }
+    // RFC 7661: cwnd only grows while at least half of it is in use.
+    connection->congestion_limited = 2ull * (connection->send_next - connection->send_unacknowledged) >= connection->congestion_window;
     if (connection->fin_requested && !connection->fin_sent && connection->send_next == data_end) {
         connection->fin_sequence = connection->send_next;
         send_segment(connection, &(tcp_segment_t){ connection->send_next, TCP_FLAG_FIN | TCP_FLAG_ACK, 0, 0 });
@@ -502,6 +708,23 @@ static void tcp_output(tcp_connection_t *connection) {
 }
 
 /* ── Timers ──────────────────────────────────────────────────────────── */
+
+/* Timeout: one segment, beta ssthresh once (RFC 5681 3.1, RFC 9438 4.8), scoreboard dropped (RFC 2018 8), go-back-N (RFC 6675 5.1). */
+static void timeout_recovery(tcp_connection_t *connection) {
+    connection->statistics.timeouts++;
+    if (connection->retries == 1) {
+        uint32_t in_flight = connection->send_maximum - connection->send_unacknowledged;
+        connection->slow_start_threshold = tcp_cubic_reduce(&connection->cubic, connection->congestion_window, in_flight, connection->send_mss);
+        tcp_cubic_timeout(&connection->cubic);
+    }
+    connection->congestion_window = connection->send_mss;
+    connection->in_recovery = 0;
+    connection->duplicate_acks = 0;
+    connection->recovery_point = connection->send_maximum;
+    connection->high_retransmitted = connection->send_unacknowledged;
+    tcp_range_clear(&connection->sacked_ranges);
+    connection->send_next = connection->send_unacknowledged;
+}
 
 static void connection_timer_expired_retransmit(network_timer_t *timer) {
     tcp_connection_t *connection = NETWORK_CONTAINER(timer, tcp_connection_t, retransmit_timer);
@@ -524,13 +747,7 @@ static void connection_timer_expired_retransmit(network_timer_t *timer) {
         connection_fail(connection, connection->soft_error ? connection->soft_error : ETIMEDOUT);
         return;
     }
-    // RFC 5681 3.1: after a timeout restart from one segment and resend everything from SND.UNA (go-back-N).
-    uint32_t in_flight = connection->send_maximum - connection->send_unacknowledged;
-    connection->slow_start_threshold = maximum(in_flight / 2, 2u * connection->send_mss);
-    connection->congestion_window = connection->send_mss;
-    connection->in_recovery = 0;
-    connection->duplicate_acks = 0;
-    connection->send_next = connection->send_unacknowledged;
+    timeout_recovery(connection);
     if (connection->fin_sent && sequence_less_equal(connection->send_next, connection->fin_sequence)) connection->fin_sent = 0;
     // A zero window is probed by the persist timer (with SND.UNA - 1, as Linux): pushing SND.NXT into a closed
     // window would put every later ACK outside the peer's window, and the peer would ignore them.
@@ -589,14 +806,13 @@ static void enter_time_wait(tcp_connection_t *connection) {
 
 static uint32_t initial_sequence_number(const tcp_connection_t *connection) {
     // RFC 6528: a 4-microsecond clock plus a keyed hash of the connection's addresses.
-    uint32_t tuple[3] = { connection->local_address, connection->remote_address,
-                          ((uint32_t)connection->local_port << 16) | connection->remote_port };
-    return (uint32_t)(system_timer_nanoseconds() / 4000) + (uint32_t)network_keyed_hash(tuple, sizeof(tuple));
+    return (uint32_t)(system_timer_nanoseconds() / 4000) +
+           (uint32_t)tuple_hash(&connection->local_address, connection->local_port, &connection->remote_address, connection->remote_port);
 }
 
-int tcp_bind(tcp_connection_t *connection, ip4_t address, uint16_t port) {
+int tcp_bind(tcp_connection_t *connection, const ip6_t *address, uint16_t port) {
     if (connection->bound || connection->state != TCP_CLOSED) return -EINVAL;
-    if (address && !ipv4_address_is_local(address)) return -EADDRNOTAVAIL;
+    if (!ip6_is_any(address) && !ip_address_is_local(address)) return -EADDRNOTAVAIL;
     if (!port) {
         uint32_t range = EPHEMERAL_PORT_LAST - EPHEMERAL_PORT_FIRST + 1, start = network_random() % range;
         for (uint32_t attempt = 0; attempt < range && !port; attempt++) {
@@ -607,19 +823,24 @@ int tcp_bind(tcp_connection_t *connection, ip4_t address, uint16_t port) {
     } else if (port_conflicts(connection, address, port)) {
         return -EADDRINUSE;
     }
-    connection->local_address = address;
+    connection->local_address = *address;
     connection->local_port = port;
     bind_insert(connection);
     return 0;
 }
 
+/* The wildcard of the socket's own kind: :: for IPv6 sockets, the mapped 0.0.0.0 for IPv4 ones. */
+static ip6_t wildcard_of(const tcp_connection_t *connection) {
+    return connection->settings.ipv6 ? ip6_unspecified() : ip6_from_ip4(IP4_ANY);
+}
+
 /* RFC 6056 style: an ephemeral port whose 4-tuple is unused (a bound socket may share it only when the tuple differs). */
-static int pick_connect_port(tcp_connection_t *connection, ip4_t remote, uint16_t remote_port) {
+static int pick_connect_port(tcp_connection_t *connection, const ip6_t *remote, uint16_t remote_port) {
     uint32_t range = EPHEMERAL_PORT_LAST - EPHEMERAL_PORT_FIRST + 1, start = network_random() % range;
     for (uint32_t attempt = 0; attempt < range; attempt++) {
         uint16_t candidate = (uint16_t)(EPHEMERAL_PORT_FIRST + (start + attempt) % range);
-        if (port_conflicts(connection, connection->local_address, candidate)) continue;
-        if (hash_find(connection->local_address, candidate, remote, remote_port)) continue;
+        if (port_conflicts(connection, &connection->local_address, candidate)) continue;
+        if (hash_find(&connection->local_address, candidate, remote, remote_port)) continue;
         connection->local_port = candidate;
         bind_insert(connection);
         return 0;
@@ -629,35 +850,48 @@ static int pick_connect_port(tcp_connection_t *connection, ip4_t remote, uint16_
 
 static void start_connection(tcp_connection_t *connection) {
     update_send_mss(connection);
-    connection->congestion_window = 10u * connection->send_mss;   // RFC 6928 initial window, recomputed once the peer MSS is known
+    connection->congestion_window = TCP_INITIAL_WINDOW_SEGMENTS * connection->send_mss;   // RFC 6928 initial window, recomputed once the peer MSS is known
     connection->slow_start_threshold = UINT32_MAX;
     connection->initial_send_sequence = initial_sequence_number(connection);
     connection->send_unacknowledged = connection->initial_send_sequence;
     connection->send_next = connection->initial_send_sequence + 1;
     connection->send_base = connection->initial_send_sequence + 1;
     connection->send_maximum = connection->initial_send_sequence;
+    connection->recovery_point = connection->high_retransmitted = connection->rescue_end = connection->initial_send_sequence;
+    connection->receive_window_shift = own_window_shift(connection);
+    connection->timestamp_offset = network_random();
     connection->last_received = network_milliseconds();
 }
 
-int tcp_connect(tcp_connection_t *connection, ip4_t address, uint16_t port) {
+/* Linux connects a wildcard to the local host; an IPv6-only socket cannot reach mapped IPv4 peers (tcp_v6_connect). */
+static int connect_destination(const tcp_connection_t *connection, const ip6_t *requested, ip6_t *destination) {
+    *destination = *requested;
+    if (ip6_is_any(requested)) *destination = ip6_is_v4_mapped(requested) ? ip6_from_ip4(IP4_LOOPBACK) : ip6_loopback();
+    if (!(versions_of(connection, &connection->local_address) & ip_version_of(destination))) return -ENETUNREACH;
+    if (ip_address_is_broadcast(destination)) return -ENETUNREACH;
+    return 0;
+}
+
+int tcp_connect(tcp_connection_t *connection, const ip6_t *requested, uint16_t port) {
     if (connection->state == TCP_SYN_SENT || connection->state == TCP_SYN_RECEIVED) return -EALREADY;
     if (connection->state != TCP_CLOSED) return -EISCONN;
     if (connection->was_connected || connection->error) return -EISCONN;
     if (!port) return -ECONNREFUSED;
-    if (address == IP4_ANY) address = IP4_LOOPBACK;   // Linux connects INADDR_ANY to the local host
-    if (ipv4_address_is_broadcast(address) || ip4_is_multicast(address)) return -ENETUNREACH;
-    ip4_t source = connection->local_address;
-    if (!source) {
-        int result = ipv4_route_source(address, network_interface_find(connection->settings.bound_interface_index), &source, NULL);
+    ip6_t address;
+    int result = connect_destination(connection, requested, &address);
+    if (result < 0) return result;
+    ip6_t source = connection->local_address;
+    if (ip6_is_any(&source)) {
+        result = ip_route_source(&address, network_interface_find(connection->settings.bound_interface_index), &source, NULL);
         if (result < 0) return result;
-        if (!source) return -EADDRNOTAVAIL;
+        if (ip6_is_any(&source)) return -EADDRNOTAVAIL;
     }
-    if (connection->bound && hash_find(source, connection->local_port, address, port)) return -EADDRNOTAVAIL;
+    if (connection->bound && hash_find(&source, connection->local_port, &address, port)) return -EADDRNOTAVAIL;
     int was_bound = connection->bound;
-    ip4_t bound_address = connection->local_address;
+    ip6_t bound_address = connection->local_address;
     connection->local_address = source;
     if (!was_bound) {
-        int result = pick_connect_port(connection, address, port);
+        result = pick_connect_port(connection, &address, port);
         if (result < 0) { connection->local_address = bound_address; return result; }
     }
     connection->remote_address = address;
@@ -679,12 +913,13 @@ int tcp_listen(tcp_connection_t *connection, int backlog) {
     if (connection->state == TCP_LISTEN) { connection->backlog = backlog; return 0; }
     if (connection->state != TCP_CLOSED || connection->was_connected) return -EINVAL;
     if (!connection->bound) {
-        int result = tcp_bind(connection, IP4_ANY, 0);
+        ip6_t wildcard = wildcard_of(connection);
+        int result = tcp_bind(connection, &wildcard, 0);
         if (result < 0) return result;
     }
     for (tcp_connection_t *other = bind_buckets[connection->local_port % TCP_BIND_BUCKETS]; other; other = other->bind_next)
         if (other != connection && other->state == TCP_LISTEN && other->local_port == connection->local_port &&
-            (!other->local_address || !connection->local_address || other->local_address == connection->local_address) &&
+            addresses_overlap(connection, &connection->local_address, other) &&
             !(other->settings.reuse_port && connection->settings.reuse_port)) return -EADDRINUSE;
     connection->state = TCP_LISTEN;
     connection->backlog = backlog < 1 ? 1 : backlog;
@@ -712,7 +947,7 @@ int64_t tcp_send(tcp_connection_t *connection, const tcp_buffer_t *buffer) {
     uint32_t space = ring_space(&connection->send_queue);
     uint32_t taken = (uint32_t)minimum(clamp_length(buffer->length), space);
     if (!taken) return 0;
-    if (ring_reserve(&connection->send_queue, taken) < 0) return -ENOBUFS;
+    if (ring_reserve(&connection->send_queue, connection->send_queue.length + taken) < 0) return -ENOBUFS;
     uint32_t start = connection->send_queue.length;
     connection->send_queue.length += taken;
     uint64_t copied = ring_transfer(&connection->send_queue, start, taken, buffer);
@@ -724,6 +959,25 @@ int64_t tcp_send(tcp_connection_t *connection, const tcp_buffer_t *buffer) {
     return (int64_t)copied;
 }
 
+/* Receive buffer auto-tuning: once per receiver RTT, grow the buffer to twice what the reader took (Linux tcp_rcv_space_adjust). */
+static void receive_space_adjust(tcp_connection_t *connection, uint32_t copied) {
+    uint64_t now = network_milliseconds();
+    connection->receive_space_copied += copied;
+    if (!connection->receive_rtt || now - connection->receive_space_start < connection->receive_rtt) return;
+    uint32_t taken = connection->receive_space_copied, space = maximum(connection->receive_space, 1);
+    if (taken > space) {
+        if (!connection->settings.receive_buffer_locked) {
+            uint64_t window = 2ull * taken + 16ull * connection->send_mss;
+            window += 2 * (window * (taken - space) / space);
+            uint32_t limit = (uint32_t)minimum(clamp_length(window), TCP_RECEIVE_BUFFER_MAXIMUM);
+            if (limit > connection->receive_queue.limit) connection->receive_queue.limit = limit;
+        }
+        connection->receive_space = taken;
+    }
+    connection->receive_space_copied = 0;
+    connection->receive_space_start = now;
+}
+
 uint64_t tcp_receive_data(tcp_connection_t *connection, const tcp_buffer_t *buffer, int peek) {
     tcp_ring_t *queue = &connection->receive_queue;
     uint32_t wanted = (uint32_t)minimum(clamp_length(buffer->length), queue->length);
@@ -732,11 +986,12 @@ uint64_t tcp_receive_data(tcp_connection_t *connection, const tcp_buffer_t *buff
     if (peek) return copied;
     uint32_t before = receive_window(connection);
     ring_consume(queue, (uint32_t)copied);
-    uint32_t after = receive_window(connection);
+    receive_space_adjust(connection, (uint32_t)copied);
+    uint32_t after = receive_window(connection), offered = advertised_window(connection);
     // RFC 9293 3.8.6.2.2: announce the opened window once it grew by an MSS or half the buffer.
     uint32_t threshold = minimum(connection->send_mss, queue->limit / 2);
-    if (connection->hashed && receives_data(connection->state) && after > connection->advertised_window &&
-        after - connection->advertised_window >= threshold && after > before) send_ack(connection);
+    if (connection->hashed && receives_data(connection->state) && after > offered && after - offered >= threshold && after > before)
+        send_ack(connection);
     return copied;
 }
 
@@ -795,7 +1050,7 @@ void tcp_close(tcp_connection_t *connection) {
     if (connection->receive_queue.length || connection->settings.linger_abort) {
         // RFC 2525 2.17: closing with unread data (or SO_LINGER 0) resets the connection, as Linux does.
         send_reset(connection);
-        ring_free(&connection->receive_queue);
+        receive_queue_free(connection);
         tcp_done(connection);
         return;
     }
@@ -806,9 +1061,13 @@ void tcp_close(tcp_connection_t *connection) {
     if (connection->state == TCP_FIN_WAIT_2) network_timer_arm_in(&connection->state_timer, TCP_FIN_TIMEOUT);
 }
 
+/* A buffer the application sized stays at that size; otherwise auto-tuning may have grown it past the setting. */
+static uint32_t buffer_limit(uint32_t current, uint32_t setting, int locked) { return locked ? setting : maximum(current, setting); }
+
 void tcp_settings_changed(tcp_connection_t *connection) {
-    connection->send_queue.limit = connection->settings.send_buffer;
-    connection->receive_queue.limit = connection->settings.receive_buffer;
+    const tcp_settings_t *settings = &connection->settings;
+    connection->send_queue.limit = buffer_limit(connection->send_queue.limit, settings->send_buffer, settings->send_buffer_locked);
+    connection->receive_queue.limit = buffer_limit(connection->receive_queue.limit, settings->receive_buffer, settings->receive_buffer_locked);
     if (connection->state == TCP_ESTABLISHED) {
         arm_keepalive(connection);
         update_send_mss(connection);
@@ -820,6 +1079,8 @@ tcp_state_t tcp_state(const tcp_connection_t *connection) { return connection->s
 uint32_t tcp_readable_bytes(const tcp_connection_t *connection) { return connection->receive_queue.length; }
 int tcp_receive_finished(const tcp_connection_t *connection) { return connection->fin_received || connection->read_shut_down; }
 int tcp_send_space(const tcp_connection_t *connection) { return (int)ring_space(&connection->send_queue); }
+uint32_t tcp_send_buffer(const tcp_connection_t *connection) { return connection->send_queue.limit; }
+uint32_t tcp_receive_buffer(const tcp_connection_t *connection) { return connection->receive_queue.limit; }
 int tcp_send_shut_down(const tcp_connection_t *connection) { return connection->fin_requested; }
 int tcp_accept_pending(const tcp_connection_t *connection) { return connection->accept_head != NULL; }
 int tcp_error(const tcp_connection_t *connection) { return connection->error; }
@@ -828,18 +1089,75 @@ uint32_t tcp_maximum_segment_size(const tcp_connection_t *connection) {
     return connection->was_connected ? connection->send_mss : (connection->settings.user_mss ? connection->settings.user_mss : 536);
 }
 
+/* Linux TCP_* state numbers (include/net/tcp_states.h) by tcp_state_t. */
+static const uint8_t linux_states[] = {
+    [TCP_CLOSED] = 7, [TCP_LISTEN] = 10, [TCP_SYN_SENT] = 2, [TCP_SYN_RECEIVED] = 3, [TCP_ESTABLISHED] = 1, [TCP_FIN_WAIT_1] = 4,
+    [TCP_FIN_WAIT_2] = 5, [TCP_CLOSE_WAIT] = 8, [TCP_CLOSING] = 11, [TCP_LAST_ACK] = 9, [TCP_TIME_WAIT] = 6,
+};
+
+static uint32_t milliseconds_since(uint64_t moment) { return moment ? (uint32_t)(network_milliseconds() - moment) : 0; }
+static uint32_t segments_of(uint32_t bytes, uint32_t mss) { return (bytes + mss - 1) / mss; }
+
+static void fill_info_windows(const tcp_connection_t *connection, struct tcp_info *info) {
+    uint32_t mss = connection->send_mss;
+    info->tcpi_snd_mss = mss;
+    info->tcpi_rcv_mss = connection->peer_mss;
+    info->tcpi_advmss = own_mss(connection);
+    info->tcpi_pmtu = mss + TCP_HEADER_LENGTH + ip_header_length(&connection->remote_address);
+    info->tcpi_unacked = segments_of(connection->send_maximum - connection->send_unacknowledged, mss);
+    info->tcpi_sacked = segments_of(tcp_range_covered(connection->sacked_ranges, connection->send_unacknowledged, connection->send_maximum), mss);
+    info->tcpi_snd_cwnd = segments_of(connection->congestion_window, mss);
+    info->tcpi_snd_ssthresh = connection->slow_start_threshold == UINT32_MAX ? 0x7FFFFFFF : segments_of(connection->slow_start_threshold, mss);
+    info->tcpi_reordering = TCP_DUPLICATE_THRESHOLD;
+    info->tcpi_rcv_space = connection->receive_space;
+    info->tcpi_rcv_ssthresh = receive_window(connection);
+    info->tcpi_snd_wnd = connection->send_window;
+    info->tcpi_rcv_wnd = advertised_window(connection);
+    info->tcpi_notsent_bytes = connection->send_base + connection->send_queue.length - connection->send_next;
+    info->tcpi_snd_wscale = connection->send_window_shift;
+    info->tcpi_rcv_wscale = connection->receive_window_shift;
+}
+
+void tcp_get_info(const tcp_connection_t *connection, struct tcp_info *info) {
+    const tcp_statistics_t *statistics = &connection->statistics;
+    memory_set(info, 0, sizeof(*info));
+    info->tcpi_state = linux_states[connection->state];
+    info->tcpi_ca_state = connection->in_recovery ? 3 : connection->retries ? 4 : 0;   // TCP_CA_Recovery, TCP_CA_Loss, TCP_CA_Open
+    info->tcpi_retransmits = info->tcpi_backoff = (uint8_t)minimum(connection->retries, 255);
+    info->tcpi_options = (connection->timestamps ? TCPI_OPT_TIMESTAMPS : 0) | (connection->selective_acknowledgments ? TCPI_OPT_SACK : 0) |
+                         (connection->window_scaling ? TCPI_OPT_WSCALE : 0);
+    info->tcpi_rto = connection->retransmission_timeout * 1000;
+    info->tcpi_rtt = connection->smoothed_rtt * 1000;
+    info->tcpi_rttvar = connection->rtt_variance * 1000;
+    info->tcpi_rcv_rtt = connection->receive_rtt * 1000;
+    info->tcpi_last_data_sent = milliseconds_since(statistics->last_data_sent);
+    info->tcpi_last_data_recv = milliseconds_since(statistics->last_data_received);
+    info->tcpi_last_ack_recv = milliseconds_since(statistics->last_ack_received);
+    info->tcpi_total_retrans = statistics->total_retransmits;
+    info->tcpi_bytes_sent = statistics->bytes_sent;
+    info->tcpi_bytes_retrans = statistics->bytes_retransmitted;
+    info->tcpi_bytes_acked = statistics->bytes_acknowledged;
+    info->tcpi_bytes_received = statistics->bytes_received;
+    info->tcpi_segs_out = statistics->segments_out;
+    info->tcpi_segs_in = statistics->segments_in;
+    info->tcpi_data_segs_out = statistics->data_segments_out;
+    info->tcpi_data_segs_in = statistics->data_segments_in;
+    info->tcpi_total_rto = (uint16_t)minimum(statistics->timeouts, UINT16_MAX);
+    fill_info_windows(connection, info);
+}
+
 int tcp_take_error(tcp_connection_t *connection) {
     int error = connection->error;
     connection->error = 0;
     return error;
 }
 
-void tcp_local_address(const tcp_connection_t *connection, ip4_t *address, uint16_t *port) {
+void tcp_local_address(const tcp_connection_t *connection, ip6_t *address, uint16_t *port) {
     *address = connection->local_address;
     *port = connection->local_port;
 }
 
-void tcp_remote_address(const tcp_connection_t *connection, ip4_t *address, uint16_t *port) {
+void tcp_remote_address(const tcp_connection_t *connection, ip6_t *address, uint16_t *port) {
     *address = connection->remote_address;
     *port = connection->remote_port;
 }
@@ -850,28 +1168,73 @@ typedef struct {
     uint32_t sequence, acknowledgment, length;   // length counts SYN and FIN
     uint32_t data_length;
     const uint8_t *data;
-    uint16_t window;
+    uint32_t window;                             // scaled once the connection is known (never on a SYN)
     uint8_t  flags;
     uint16_t mss;                                // 0 = no MSS option
+    int      window_shift;                       // -1 = no window scale option
+    int      sack_permitted, has_timestamp;
+    uint32_t timestamp_value, timestamp_echo;
+    uint32_t sack_count;
+    tcp_range_t sack[TCP_SACK_BLOCKS_MAXIMUM];
 } segment_t;
+
+static void parse_option(segment_t *segment, const uint8_t *option, uint8_t length) {
+    switch (option[0]) {
+    case TCP_OPTION_MSS:
+        if (length == 4) segment->mss = (uint16_t)(option[2] << 8 | option[3]);
+        break;
+    case TCP_OPTION_WINDOW_SCALE:
+        if (length == 3) segment->window_shift = minimum(option[2], TCP_MAXIMUM_WINDOW_SHIFT);   // RFC 7323 2.3
+        break;
+    case TCP_OPTION_SACK_PERMITTED:
+        if (length == 2) segment->sack_permitted = 1;
+        break;
+    case TCP_OPTION_TIMESTAMP:
+        if (length != 10) break;
+        segment->has_timestamp = 1;
+        segment->timestamp_value = get_be32(option + 2);
+        segment->timestamp_echo = get_be32(option + 6);
+        break;
+    case TCP_OPTION_SACK:
+        if (length < 10 || (length - 2) % 8) break;
+        for (uint32_t index = 0; index < (uint32_t)(length - 2) / 8 && index < TCP_SACK_BLOCKS_MAXIMUM; index++)
+            segment->sack[segment->sack_count++] = (tcp_range_t){ get_be32(option + 2 + 8 * index), get_be32(option + 6 + 8 * index) };
+        break;
+    default:
+        break;
+    }
+}
 
 static void parse_options(segment_t *segment, const uint8_t *options, uint32_t length) {
     uint32_t offset = 0;
+    segment->window_shift = -1;
     while (offset < length) {
         uint8_t kind = options[offset];
         if (kind == TCP_OPTION_END) return;
         if (kind == TCP_OPTION_NOP) { offset++; continue; }
         if (offset + 1 >= length || options[offset + 1] < 2 || offset + options[offset + 1] > length) return;
-        if (kind == TCP_OPTION_MSS && options[offset + 1] == 4)
-            segment->mss = (uint16_t)(options[offset + 2] << 8 | options[offset + 3]);
+        parse_option(segment, options + offset, options[offset + 1]);
         offset += options[offset + 1];
     }
 }
 
-static void sample_rtt(tcp_connection_t *connection, uint32_t acknowledgment) {
-    if (!connection->rtt_measuring || sequence_less_equal(acknowledgment, connection->rtt_sequence)) return;
+/* RFC 7323 2.2, 3.2 and RFC 2018 2: an option is used only when both SYNs carried it. */
+static void negotiate_options(tcp_connection_t *connection, const segment_t *segment) {
+    connection->timestamps = segment->has_timestamp;
+    connection->timestamp_recent = segment->timestamp_value;
+    connection->selective_acknowledgments = segment->sack_permitted;
+    connection->window_scaling = segment->window_shift >= 0;
+    connection->send_window_shift = connection->window_scaling ? (uint8_t)segment->window_shift : 0;
+    if (!connection->window_scaling) connection->receive_window_shift = 0;
+    connection->receive_window_edge = connection->receive_next;
+}
+
+static void sample_rtt(tcp_connection_t *connection, const segment_t *segment) {
+    if (!connection->rtt_measuring || sequence_less_equal(segment->acknowledgment, connection->rtt_sequence)) return;
     connection->rtt_measuring = 0;
-    uint32_t sample = (uint32_t)(network_milliseconds() - connection->rtt_start);
+    // RFC 7323 4.1: with timestamps the echoed TSval times the acknowledged segment.
+    uint32_t sample = connection->timestamps && segment->timestamp_echo ? timestamp_now(connection) - segment->timestamp_echo
+                                                                         : (uint32_t)(network_milliseconds() - connection->rtt_start);
     if (!sample) sample = 1;
     if (!connection->smoothed_rtt) {
         connection->smoothed_rtt = sample;
@@ -894,13 +1257,15 @@ static void become_established(tcp_connection_t *connection, const segment_t *se
     connection->send_window_acknowledgment = segment->acknowledgment;
     connection->retries = 0;
     connection->retransmission_timeout = connection->smoothed_rtt ? connection->retransmission_timeout : TCP_RTO_INITIAL;
-    connection->congestion_window = minimum(10u * connection->send_mss, maximum(2u * connection->send_mss, 14600));
+    connection->congestion_window = minimum(TCP_INITIAL_WINDOW_SEGMENTS * connection->send_mss, maximum(2u * connection->send_mss, 14600));
+    connection->receive_space = minimum(receive_window(connection), TCP_INITIAL_WINDOW_SEGMENTS * connection->send_mss);
+    connection->receive_space_start = network_milliseconds();
     network_timer_cancel(&connection->retransmit_timer);
     arm_keepalive(connection);
     connection_wakeup(connection);
 }
 
-static void listen_receive(tcp_connection_t *listener, const ipv4_receive_information_t *information, const tcp_header_t *header,
+static void listen_receive(tcp_connection_t *listener, const ip_receive_information_t *information, const tcp_header_t *header,
                            const segment_t *segment) {
     if (segment->flags & TCP_FLAG_RST) return;
     if (segment->flags & TCP_FLAG_ACK) { send_reset_reply(information, header, segment->length); return; }
@@ -916,6 +1281,7 @@ static void listen_receive(tcp_connection_t *listener, const ipv4_receive_inform
     start_connection(child);
     child->initial_receive_sequence = segment->sequence;
     child->receive_next = segment->sequence + 1;
+    negotiate_options(child, segment);
     child->send_window = segment->window;
     child->send_window_sequence = segment->sequence;
     child->state = TCP_SYN_RECEIVED;
@@ -931,7 +1297,7 @@ static void listen_receive(tcp_connection_t *listener, const ipv4_receive_inform
     arm_retransmit(child);
 }
 
-static void syn_sent_receive(tcp_connection_t *connection, const ipv4_receive_information_t *information, const tcp_header_t *header,
+static void syn_sent_receive(tcp_connection_t *connection, const ip_receive_information_t *information, const tcp_header_t *header,
                              const segment_t *segment) {
     int has_ack = (segment->flags & TCP_FLAG_ACK) != 0;
     if (has_ack && (sequence_less_equal(segment->acknowledgment, connection->initial_send_sequence) ||
@@ -946,11 +1312,12 @@ static void syn_sent_receive(tcp_connection_t *connection, const ipv4_receive_in
     if (!(segment->flags & TCP_FLAG_SYN)) return;
     connection->initial_receive_sequence = segment->sequence;
     connection->receive_next = segment->sequence + 1;
+    negotiate_options(connection, segment);
     if (segment->mss) connection->peer_mss = segment->mss;
     update_send_mss(connection);
     if (has_ack) {
         connection->send_unacknowledged = segment->acknowledgment;
-        sample_rtt(connection, segment->acknowledgment);
+        sample_rtt(connection, segment);
         become_established(connection, segment);
         send_ack(connection);
         tcp_output(connection);
@@ -962,7 +1329,7 @@ static void syn_sent_receive(tcp_connection_t *connection, const ipv4_receive_in
 }
 
 static int segment_acceptable(const tcp_connection_t *connection, const segment_t *segment) {
-    uint32_t window = connection->advertised_window ? connection->advertised_window : receive_window(connection);
+    uint32_t window = advertised_window(connection) ? advertised_window(connection) : receive_window(connection);
     uint32_t next = connection->receive_next;
     if (!segment->length) {
         if (!window) return segment->sequence == next;
@@ -985,7 +1352,7 @@ static void trim_segment(tcp_connection_t *connection, segment_t *segment) {
         segment->sequence += data_trim;
         segment->length -= data_trim;
     }
-    uint32_t window = maximum(connection->advertised_window, receive_window(connection));
+    uint32_t window = maximum(advertised_window(connection), receive_window(connection));
     uint32_t right_edge = connection->receive_next + window;
     if (sequence_less(right_edge, segment->sequence + segment->data_length)) {
         uint32_t keep = sequence_less(segment->sequence, right_edge) ? right_edge - segment->sequence : 0;
@@ -1017,36 +1384,50 @@ static void process_fin(tcp_connection_t *connection) {
     connection_wakeup(connection);
 }
 
-/* Moves out-of-order data that now continues the stream into the receive queue. */
+/* Out-of-order data already sits in the ring: a range that now continues the stream just extends it. */
 static void drain_out_of_order(tcp_connection_t *connection) {
-    while (connection->out_of_order && sequence_less_equal(connection->out_of_order->sequence, connection->receive_next)) {
-        network_packet_t *packet = connection->out_of_order;
-        connection->out_of_order = packet->next;
-        connection->out_of_order_bytes -= packet->length;
-        uint32_t skip = connection->receive_next - packet->sequence;
-        if (skip < packet->length && ring_append(&connection->receive_queue, packet->data + skip, packet->length - skip) == 0)
-            connection->receive_next += packet->length - skip;
-        network_packet_free(packet);
+    tcp_range_remove_below(&connection->received_ranges, connection->receive_next);
+    const tcp_range_set_t *set = connection->received_ranges;
+    if (set && set->ranges[0].start == connection->receive_next) {
+        connection->receive_queue.length += set->ranges[0].end - connection->receive_next;
+        connection->receive_next = set->ranges[0].end;
+        tcp_range_remove_below(&connection->received_ranges, connection->receive_next);
     }
     if (connection->out_of_order_fin && connection->out_of_order_fin_sequence == connection->receive_next) process_fin(connection);
 }
 
+/* Data past a hole goes straight to its place in the ring; the range set remembers what arrived (and feeds SACK). */
 static void store_out_of_order(tcp_connection_t *connection, const segment_t *segment) {
-    if (connection->out_of_order_bytes + segment->data_length > connection->receive_queue.limit) return;
-    network_packet_t **link = &connection->out_of_order;
-    while (*link && sequence_less((*link)->sequence + (*link)->length, segment->sequence + 1)) link = &(*link)->next;
-    uint32_t start = segment->sequence, end = segment->sequence + segment->data_length;
-    if (*link && sequence_less_equal((*link)->sequence, start) && sequence_less_equal(end, (*link)->sequence + (*link)->length))
-        return;   // already held
-    if (*link && sequence_less((*link)->sequence, end)) end = (*link)->sequence;   // keep only the part before the next block
-    if (!sequence_less(start, end)) return;
-    network_packet_t *packet = network_packet_allocate(0, end - start);
-    if (!packet) return;
-    memory_copy(packet->data, segment->data, end - start);
-    packet->sequence = start;
-    packet->next = *link;
-    *link = packet;
-    connection->out_of_order_bytes += packet->length;
+    tcp_ring_t *ring = &connection->receive_queue;
+    uint32_t offset = ring->length + (segment->sequence - connection->receive_next), end = offset + segment->data_length;
+    if (ring_reserve(ring, end) < 0) return;
+    const tcp_range_t *range = tcp_range_insert(&connection->received_ranges, segment->sequence, segment->sequence + segment->data_length);
+    if (!range) return;
+    connection->recent_range_start = range->start;
+    ring_transfer(ring, offset, segment->data_length, &(tcp_buffer_t){ copy_from_kernel, (void *)segment->data, 0, segment->data_length });
+    ring->extent = maximum(ring->extent, end);
+}
+
+/* The receiver's RTT for auto-tuning: the time to receive one advertised window (Linux tcp_rcv_rtt_measure). */
+static void measure_receive_rtt(tcp_connection_t *connection) {
+    uint64_t now = network_milliseconds();
+    if (connection->receive_rtt_start) {
+        if (sequence_less(connection->receive_next, connection->receive_rtt_sequence)) return;
+        uint32_t sample = maximum((uint32_t)(now - connection->receive_rtt_start), 1);
+        connection->receive_rtt = connection->receive_rtt ? minimum(connection->receive_rtt, sample) : sample;
+    }
+    connection->receive_rtt_sequence = connection->receive_next + advertised_window(connection);
+    connection->receive_rtt_start = now;
+}
+
+static void receive_in_order(tcp_connection_t *connection, const segment_t *segment) {
+    uint32_t before = connection->receive_next;
+    if (ring_append(&connection->receive_queue, segment->data, segment->data_length) < 0) return;
+    connection->receive_next += segment->data_length;
+    drain_out_of_order(connection);
+    connection->statistics.bytes_received += connection->receive_next - before;
+    measure_receive_rtt(connection);
+    connection_wakeup(connection);
 }
 
 static void process_data(tcp_connection_t *connection, const segment_t *segment) {
@@ -1057,13 +1438,12 @@ static void process_data(tcp_connection_t *connection, const segment_t *segment)
             connection_fail(connection, ECONNRESET);
             return;
         }
+        connection->statistics.data_segments_in++;
+        connection->statistics.last_data_received = network_milliseconds();
         if (connection->read_shut_down && segment->sequence == connection->receive_next) {
             connection->receive_next += segment->data_length;   // shut down for reading: acknowledged and discarded
         } else if (segment->sequence == connection->receive_next) {
-            if (ring_append(&connection->receive_queue, segment->data, segment->data_length) < 0) return;
-            connection->receive_next += segment->data_length;
-            drain_out_of_order(connection);
-            connection_wakeup(connection);
+            receive_in_order(connection, segment);
         } else {
             store_out_of_order(connection, segment);
         }
@@ -1077,80 +1457,255 @@ static void process_data(tcp_connection_t *connection, const segment_t *segment)
     if (segment->data_length || (segment->flags & TCP_FLAG_FIN)) send_ack(connection);
 }
 
-static void congestion_on_new_ack(tcp_connection_t *connection, uint32_t acknowledged) {
-    uint32_t mss = connection->send_mss;
-    if (connection->in_recovery) {
-        if (sequence_less_equal(connection->recovery_point, connection->send_unacknowledged)) {
-            connection->in_recovery = 0;
-            connection->congestion_window = connection->slow_start_threshold;
-        } else {
-            // RFC 6582 partial acknowledgment: resend the next hole and deflate the window.
-            send_segment(connection, &(tcp_segment_t){ connection->send_unacknowledged, TCP_FLAG_ACK, 0, minimum(mss, connection->send_queue.length) });
-            connection->congestion_window = connection->congestion_window > acknowledged ? connection->congestion_window - acknowledged + mss : mss;
-        }
-    } else if (connection->congestion_window < connection->slow_start_threshold) {
-        connection->congestion_window += minimum(acknowledged, mss);
-    } else {
-        connection->congestion_window += maximum(1, mss * mss / connection->congestion_window);
-    }
-    connection->duplicate_acks = 0;
+/* Linux tcp_sndbuf_expand: the send buffer follows cwnd so that a full window can stay queued. */
+static void expand_send_buffer(tcp_connection_t *connection) {
+    if (connection->settings.send_buffer_locked) return;
+    uint64_t wanted = 2ull * maximum(connection->congestion_window, TCP_INITIAL_WINDOW_SEGMENTS * connection->send_mss);
+    uint32_t limit = (uint32_t)minimum(clamp_length(wanted), TCP_SEND_BUFFER_MAXIMUM);
+    if (limit > connection->send_queue.limit) connection->send_queue.limit = limit;
 }
 
-static void congestion_on_duplicate_ack(tcp_connection_t *connection) {
-    uint32_t mss = connection->send_mss;
-    connection->duplicate_acks++;
-    if (connection->duplicate_acks == 3 && !connection->in_recovery) {
-        // RFC 5681 3.2 fast retransmit and fast recovery.
-        uint32_t in_flight = connection->send_next - connection->send_unacknowledged;
-        connection->slow_start_threshold = maximum(in_flight / 2, 2 * mss);
-        connection->congestion_window = connection->slow_start_threshold + 3 * mss;
-        connection->recovery_point = connection->send_next;
-        connection->in_recovery = 1;
-        connection->rtt_measuring = 0;
-        send_segment(connection, &(tcp_segment_t){ connection->send_unacknowledged, TCP_FLAG_ACK, 0, minimum(mss, connection->send_queue.length) });
-    } else if (connection->in_recovery) {
-        connection->congestion_window += mss;
-        tcp_output(connection);
+/* RFC 5681 slow start, then CUBIC; neither grows a window the sender does not use (RFC 7661). */
+static void grow_congestion_window(tcp_connection_t *connection, uint32_t acknowledged) {
+    if (!connection->congestion_limited) { tcp_cubic_restart(&connection->cubic); return; }
+    if (connection->congestion_window < connection->slow_start_threshold) {
+        connection->congestion_window += minimum(acknowledged, connection->send_mss);
+        return;
     }
+    tcp_cubic_state_t state = { connection->congestion_window, connection->send_mss, connection->smoothed_rtt, network_milliseconds() };
+    connection->congestion_window = tcp_cubic_avoid(&connection->cubic, &state, acknowledged);
+}
+
+/* RFC 9438 4.6: ssthresh = beta * flight size on entering loss recovery; recovery lasts until everything sent is acknowledged. */
+static void enter_congestion_recovery(tcp_connection_t *connection) {
+    uint32_t in_flight = connection->send_maximum - connection->send_unacknowledged;
+    connection->slow_start_threshold = tcp_cubic_reduce(&connection->cubic, connection->congestion_window, in_flight, connection->send_mss);
+    connection->recovery_point = connection->send_maximum;
+    connection->in_recovery = 1;
+    connection->rtt_measuring = 0;
+}
+
+/* Resends from sequence: the FIN alone at its place, else up to length data bytes; returns the sequence space sent. */
+static uint32_t retransmit(tcp_connection_t *connection, uint32_t sequence, uint32_t length) {
+    uint32_t data_end = connection->send_base + connection->send_queue.length;
+    if (!sequence_less(sequence, data_end)) {
+        if (!connection->fin_sent) return 0;
+        send_segment(connection, &(tcp_segment_t){ connection->fin_sequence, TCP_FLAG_FIN | TCP_FLAG_ACK, 0, 0 });
+        return 1;
+    }
+    length = minimum(length, data_end - sequence);
+    uint8_t flags = TCP_FLAG_ACK | (sequence + length == data_end ? TCP_FLAG_PSH : 0);
+    send_segment(connection, &(tcp_segment_t){ sequence, flags, sequence - connection->send_base, length });
+    return length;
+}
+
+/* ── NewReno for peers without SACK (RFC 5681 3.2, RFC 6582) ── */
+
+static void newreno_on_new_ack(tcp_connection_t *connection, uint32_t acknowledged) {
+    uint32_t mss = connection->send_mss;
+    connection->duplicate_acks = 0;
+    if (!connection->in_recovery) { grow_congestion_window(connection, acknowledged); return; }
+    if (sequence_less_equal(connection->recovery_point, connection->send_unacknowledged)) {
+        connection->in_recovery = 0;
+        connection->congestion_window = connection->slow_start_threshold;
+        return;
+    }
+    // RFC 6582 partial acknowledgment: resend the next hole and deflate the window.
+    retransmit(connection, connection->send_unacknowledged, segment_size(connection));
+    connection->congestion_window = connection->congestion_window > acknowledged ? connection->congestion_window - acknowledged + mss : mss;
+}
+
+static void newreno_on_duplicate_ack(tcp_connection_t *connection) {
+    connection->duplicate_acks++;
+    if (connection->in_recovery) {
+        connection->congestion_window += connection->send_mss;
+        tcp_output(connection);
+        return;
+    }
+    if (connection->duplicate_acks != TCP_DUPLICATE_THRESHOLD) return;
+    if (sequence_less(connection->send_unacknowledged, connection->recovery_point)) return;   // RFC 6582 3.2 step 2
+    enter_congestion_recovery(connection);
+    connection->congestion_window = connection->slow_start_threshold + TCP_DUPLICATE_THRESHOLD * connection->send_mss;
+    retransmit(connection, connection->send_unacknowledged, segment_size(connection));
+}
+
+/* ── SACK loss recovery (RFC 6675) ── */
+
+/* Update(): returns whether the ACK SACKed bytes not SACKed before (an RFC 6675 duplicate acknowledgment). */
+static int update_scoreboard(tcp_connection_t *connection, const segment_t *segment) {
+    uint32_t unacknowledged = connection->send_unacknowledged;
+    int newly_sacked = 0;
+    tcp_range_remove_below(&connection->sacked_ranges, unacknowledged);
+    for (uint32_t index = 0; index < segment->sack_count; index++) {
+        uint32_t start = segment->sack[index].start, end = segment->sack[index].end;
+        if (!sequence_less(start, end) || !sequence_less(unacknowledged, end) || sequence_less(connection->send_maximum, end)) continue;
+        if (sequence_less(start, unacknowledged)) start = unacknowledged;
+        uint32_t known = tcp_range_covered(connection->sacked_ranges, start, end);
+        if (tcp_range_insert(&connection->sacked_ranges, start, end) && known < end - start) newly_sacked = 1;
+    }
+    return newly_sacked;
+}
+
+static uint32_t highest_sacked(const tcp_connection_t *connection) {
+    uint32_t count = tcp_range_count(connection->sacked_ranges);
+    return count ? connection->sacked_ranges->ranges[count - 1].end : connection->send_unacknowledged;
+}
+
+/* IsLost(): unSACKed bytes below the result have DupThresh ranges or more than (DupThresh - 1) * SMSS SACKed bytes above them. */
+static uint32_t lost_boundary(const tcp_connection_t *connection) {
+    const tcp_range_set_t *set = connection->sacked_ranges;
+    uint32_t count = tcp_range_count(set), sacked = 0, limit = (TCP_DUPLICATE_THRESHOLD - 1) * segment_size(connection);
+    for (uint32_t above = 1; above <= count; above++) {
+        const tcp_range_t *range = &set->ranges[count - above];
+        sacked += range->end - range->start;
+        if (above >= TCP_DUPLICATE_THRESHOLD || sacked > limit) return range->start;
+    }
+    return connection->send_unacknowledged;
+}
+
+/* SetPipe(): unSACKed bytes not lost, plus unSACKed bytes retransmitted (below HighRxt). */
+static uint32_t pipe_size(const tcp_connection_t *connection) {
+    uint32_t unacknowledged = connection->send_unacknowledged, high = connection->send_maximum, lost = lost_boundary(connection);
+    uint32_t retransmitted = sequence_less(unacknowledged, connection->high_retransmitted) ? connection->high_retransmitted : unacknowledged;
+    return (high - lost) - tcp_range_covered(connection->sacked_ranges, lost, high) +
+           (retransmitted - unacknowledged) - tcp_range_covered(connection->sacked_ranges, unacknowledged, retransmitted);
+}
+
+/* NextSeg() rules 1 and 3 start at the first unSACKed byte above HighRxt. */
+static uint32_t hole_start(const tcp_connection_t *connection) {
+    uint32_t unacknowledged = connection->send_unacknowledged;
+    uint32_t candidate = sequence_less(unacknowledged, connection->high_retransmitted) ? connection->high_retransmitted : unacknowledged;
+    const tcp_range_t *range = tcp_range_find(connection->sacked_ranges, candidate);
+    return range ? range->end : candidate;
+}
+
+static uint32_t retransmit_hole(tcp_connection_t *connection, uint32_t start) {
+    const tcp_range_t *next = tcp_range_after(connection->sacked_ranges, start);
+    uint32_t end = next ? next->start : connection->send_maximum;
+    uint32_t sent = retransmit(connection, start, minimum(end - start, segment_size(connection)));
+    connection->high_retransmitted = start + sent;
+    return sent;
+}
+
+/* NextSeg() rule 2: one segment of new data the receive window allows. */
+static uint32_t send_new_data(tcp_connection_t *connection) {
+    uint32_t next = connection->send_next, data_end = connection->send_base + connection->send_queue.length;
+    uint32_t window_end = connection->send_unacknowledged + connection->send_window;
+    if (!sequence_less(next, data_end) || !sequence_less(next, window_end)) return 0;
+    uint32_t length = minimum(minimum(data_end - next, window_end - next), segment_size(connection));
+    uint8_t flags = TCP_FLAG_ACK | (next + length == data_end ? TCP_FLAG_PSH : 0);
+    send_segment(connection, &(tcp_segment_t){ next, flags, next - connection->send_base, length });
+    start_rtt_measurement(connection);
+    connection->send_next += length;
+    return length;
+}
+
+/* NextSeg() rule 4: once per recovery, the segment holding the highest unSACKed byte; HighRxt stays. */
+static uint32_t rescue_retransmit(tcp_connection_t *connection) {
+    uint32_t unacknowledged = connection->send_unacknowledged, top = connection->send_maximum, size = segment_size(connection);
+    if (sequence_less(unacknowledged, connection->rescue_end)) return 0;
+    const tcp_range_t *last = tcp_range_find(connection->sacked_ranges, top - 1);
+    if (last) top = last->start;
+    if (!sequence_less(unacknowledged, top)) return 0;
+    uint32_t start = top - unacknowledged > size ? top - size : unacknowledged;
+    if (connection->fin_sent && top - 1 == connection->fin_sequence) start = connection->fin_sequence;
+    connection->rescue_end = connection->recovery_point;
+    return retransmit(connection, start, top - start);
+}
+
+static uint32_t send_next_segment(tcp_connection_t *connection) {
+    uint32_t start = hole_start(connection), sacked_end = highest_sacked(connection);
+    if (sequence_less(start, lost_boundary(connection)) && sequence_less(start, sacked_end)) return retransmit_hole(connection, start);
+    uint32_t sent = send_new_data(connection);
+    if (sent) return sent;
+    if (sequence_less(start, sacked_end)) return retransmit_hole(connection, start);
+    return rescue_retransmit(connection);
+}
+
+/* Step (C): send while cwnd - pipe >= 1 SMSS. */
+static void sack_transmit(tcp_connection_t *connection) {
+    uint32_t pipe = pipe_size(connection);
+    while (pipe + segment_size(connection) <= connection->congestion_window) {
+        uint32_t sent = send_next_segment(connection);
+        if (!sent) break;
+        pipe += sent;
+    }
+    if (!connection->retransmit_timer.armed) arm_retransmit(connection);
+}
+
+/* Step 4: cwnd = ssthresh, resend the segment at HighACK + 1, then fill the pipe. */
+static void enter_sack_recovery(tcp_connection_t *connection) {
+    enter_congestion_recovery(connection);
+    connection->congestion_window = connection->slow_start_threshold;
+    connection->high_retransmitted = connection->send_unacknowledged;
+    retransmit_hole(connection, connection->send_unacknowledged);
+    connection->rescue_end = connection->high_retransmitted;
+    sack_transmit(connection);
+}
+
+static void sack_on_ack(tcp_connection_t *connection, uint32_t acknowledged, int newly_sacked) {
+    if (acknowledged) connection->duplicate_acks = 0;
+    if (connection->in_recovery) {
+        if (sequence_less(connection->send_unacknowledged, connection->recovery_point)) sack_transmit(connection);   // (B), (C)
+        else connection->in_recovery = 0;   // (A)
+        return;
+    }
+    if (acknowledged) grow_congestion_window(connection, acknowledged);
+    if (!newly_sacked) return;
+    connection->duplicate_acks++;
+    if (sequence_less(connection->send_unacknowledged, connection->recovery_point)) return;   // RFC 6675 5.1: after a timeout
+    if (connection->duplicate_acks >= TCP_DUPLICATE_THRESHOLD || sequence_less(connection->send_unacknowledged, lost_boundary(connection)))
+        enter_sack_recovery(connection);
+}
+
+/* A cumulative acknowledgment: data leaves the send queue; returns the bytes newly acknowledged. */
+static uint32_t acknowledge_data(tcp_connection_t *connection, const segment_t *segment) {
+    uint32_t acknowledgment = segment->acknowledgment, acknowledged = acknowledgment - connection->send_unacknowledged;
+    // Only data bytes leave the send queue: not the SYN before send_base, not the FIN after the data.
+    uint32_t data_end = connection->fin_sent && sequence_less(connection->fin_sequence, acknowledgment) ? connection->fin_sequence : acknowledgment;
+    uint32_t consumed = sequence_less(connection->send_base, data_end) ? data_end - connection->send_base : 0;
+    consumed = minimum(consumed, connection->send_queue.length);
+    ring_consume(&connection->send_queue, consumed);
+    connection->send_base += consumed;
+    connection->statistics.bytes_acknowledged += consumed;
+    connection->send_unacknowledged = acknowledgment;
+    if (sequence_less(connection->send_next, acknowledgment)) connection->send_next = acknowledgment;
+    sample_rtt(connection, segment);
+    connection->retries = 0;
+    if (connection->send_unacknowledged == connection->send_maximum) network_timer_cancel(&connection->retransmit_timer);
+    else arm_retransmit(connection);
+    connection_wakeup(connection);
+    return acknowledged;
+}
+
+static void update_send_window(tcp_connection_t *connection, const segment_t *segment) {
+    if (!sequence_less(connection->send_window_sequence, segment->sequence) &&
+        !(connection->send_window_sequence == segment->sequence &&
+          sequence_less_equal(connection->send_window_acknowledgment, segment->acknowledgment))) return;
+    int opened = !connection->send_window && segment->window;
+    connection->send_window = segment->window;
+    connection->maximum_send_window = maximum(connection->maximum_send_window, segment->window);
+    connection->send_window_sequence = segment->sequence;
+    connection->send_window_acknowledgment = segment->acknowledgment;
+    if (opened) network_timer_cancel(&connection->persist_timer);
 }
 
 /* Returns 0 when the segment must be dropped. */
 static int process_ack(tcp_connection_t *connection, const segment_t *segment) {
-    uint32_t acknowledgment = segment->acknowledgment;
+    uint32_t acknowledgment = segment->acknowledgment, acknowledged = 0;
     if (sequence_less(connection->send_maximum, acknowledgment)) { send_ack(connection); return 0; }
     uint32_t window_floor = connection->send_unacknowledged - maximum(connection->maximum_send_window, TCP_MAXIMUM_WINDOW);
     if (sequence_less(acknowledgment, window_floor)) { send_ack(connection); return 0; }   // RFC 5961 5.2
-    if (sequence_less(connection->send_unacknowledged, acknowledgment)) {
-        uint32_t acknowledged = acknowledgment - connection->send_unacknowledged;
-        // Only data bytes leave the send queue: not the SYN before send_base, not the FIN after the data.
-        uint32_t data_end = connection->fin_sent && sequence_less(connection->fin_sequence, acknowledgment) ? connection->fin_sequence
-                                                                                                           : acknowledgment;
-        uint32_t consumed = sequence_less(connection->send_base, data_end) ? data_end - connection->send_base : 0;
-        consumed = minimum(consumed, connection->send_queue.length);
-        ring_consume(&connection->send_queue, consumed);
-        connection->send_base += consumed;
-        connection->send_unacknowledged = acknowledgment;
-        if (sequence_less(connection->send_next, acknowledgment)) connection->send_next = acknowledgment;
-        sample_rtt(connection, acknowledgment);
-        connection->retries = 0;
-        congestion_on_new_ack(connection, acknowledged);
-        if (connection->send_unacknowledged == connection->send_maximum) network_timer_cancel(&connection->retransmit_timer);
-        else arm_retransmit(connection);
-        connection_wakeup(connection);
-    } else if (acknowledgment == connection->send_unacknowledged && !segment->data_length && !(segment->flags & (TCP_FLAG_SYN | TCP_FLAG_FIN)) &&
-               segment->window == connection->send_window && connection->send_maximum != connection->send_unacknowledged) {
-        congestion_on_duplicate_ack(connection);
-    }
-    if (sequence_less(connection->send_window_sequence, segment->sequence) ||
-        (connection->send_window_sequence == segment->sequence &&
-         sequence_less_equal(connection->send_window_acknowledgment, acknowledgment))) {
-        int opened = !connection->send_window && segment->window;
-        connection->send_window = segment->window;
-        connection->maximum_send_window = maximum(connection->maximum_send_window, segment->window);
-        connection->send_window_sequence = segment->sequence;
-        connection->send_window_acknowledgment = acknowledgment;
-        if (opened) network_timer_cancel(&connection->persist_timer);
-    }
+    connection->statistics.last_ack_received = network_milliseconds();
+    int duplicate = acknowledgment == connection->send_unacknowledged && !segment->data_length &&
+                    !(segment->flags & (TCP_FLAG_SYN | TCP_FLAG_FIN)) && segment->window == connection->send_window &&
+                    connection->send_maximum != connection->send_unacknowledged;
+    if (sequence_less(connection->send_unacknowledged, acknowledgment)) acknowledged = acknowledge_data(connection, segment);
+    update_send_window(connection, segment);
+    if (connection->selective_acknowledgments) sack_on_ack(connection, acknowledged, update_scoreboard(connection, segment));
+    else if (acknowledged) newreno_on_new_ack(connection, acknowledged);
+    else if (duplicate) newreno_on_duplicate_ack(connection);
+    if (acknowledged) expand_send_buffer(connection);
     int fin_acknowledged = connection->fin_sent && sequence_less(connection->fin_sequence, connection->send_unacknowledged);
     switch (connection->state) {
     case TCP_FIN_WAIT_1:
@@ -1171,11 +1726,31 @@ static int process_ack(tcp_connection_t *connection, const segment_t *segment) {
     return 1;
 }
 
-static void connection_receive(tcp_connection_t *connection, const ipv4_receive_information_t *information,
+/* RFC 7323 5.3 PAWS, and 3.2: once negotiated, a non-RST segment without timestamps is dropped. */
+static int timestamps_acceptable(tcp_connection_t *connection, const segment_t *segment, uint64_t idle) {
+    if (!connection->timestamps || (segment->flags & TCP_FLAG_RST)) return 1;
+    if (!segment->has_timestamp) return 0;
+    if (!sequence_less(segment->timestamp_value, connection->timestamp_recent)) return 1;
+    if (idle > TCP_PAWS_IDLE_LIMIT) { connection->timestamp_recent = segment->timestamp_value; return 1; }
+    send_ack(connection);
+    return 0;
+}
+
+/* RFC 7323 4.3: TS.Recent follows segments that cover Last.ACK.sent. */
+static void update_timestamp_recent(tcp_connection_t *connection, const segment_t *segment) {
+    if (connection->timestamps && segment->has_timestamp && !sequence_less(segment->timestamp_value, connection->timestamp_recent) &&
+        sequence_less_equal(segment->sequence, connection->last_acknowledgment_sent))
+        connection->timestamp_recent = segment->timestamp_value;
+}
+
+static void connection_receive(tcp_connection_t *connection, const ip_receive_information_t *information,
                                const tcp_header_t *header, segment_t *segment) {
-    connection->last_received = network_milliseconds();
+    uint64_t now = network_milliseconds(), idle = now - connection->last_received;
+    connection->last_received = now;
     connection->keepalive_probes_sent = 0;
+    connection->statistics.segments_in++;
     if (connection->state == TCP_SYN_SENT) { syn_sent_receive(connection, information, header, segment); return; }
+    if (!(segment->flags & TCP_FLAG_SYN)) segment->window <<= connection->send_window_shift;   // RFC 7323 2.2: never on a SYN
     if (connection->state == TCP_TIME_WAIT) {
         // A retransmitted FIN means our last ACK was lost: acknowledge again and restart 2 MSL.
         if ((segment->flags & TCP_FLAG_FIN) && !(segment->flags & TCP_FLAG_RST)) {
@@ -1186,10 +1761,12 @@ static void connection_receive(tcp_connection_t *connection, const ipv4_receive_
         }
         return;
     }
+    if (!timestamps_acceptable(connection, segment, idle)) return;
     if (!segment_acceptable(connection, segment)) {
         if (!(segment->flags & TCP_FLAG_RST)) send_ack(connection);
         return;
     }
+    update_timestamp_recent(connection, segment);
     if (segment->flags & TCP_FLAG_RST) {
         if (segment->sequence != connection->receive_next) { send_ack(connection); return; }   // RFC 5961 3.2 challenge ACK
         if (connection->state == TCP_SYN_RECEIVED && connection->parent) { tcp_done(connection); return; }
@@ -1207,7 +1784,7 @@ static void connection_receive(tcp_connection_t *connection, const ipv4_receive_
             send_reset_reply(information, header, segment->length);
             return;
         }
-        sample_rtt(connection, segment->acknowledgment);
+        sample_rtt(connection, segment);
         become_established(connection, segment);
         tcp_connection_t *parent = connection->parent;
         if (parent) {
@@ -1226,17 +1803,17 @@ static void connection_receive(tcp_connection_t *connection, const ipv4_receive_
     tcp_output(connection);
 }
 
-void tcp_receive(const ipv4_receive_information_t *information, const uint8_t *bytes, uint32_t length) {
-    if (length < TCP_HEADER_LENGTH) { ipv4_drops.bad_transport++; return; }
+void tcp_receive(const ip_receive_information_t *information, const uint8_t *bytes, uint32_t length) {
+    if (length < TCP_HEADER_LENGTH) { ip_count_bad_transport(information); return; }
     const tcp_header_t *header = (const tcp_header_t *)bytes;
     uint32_t header_length = (uint32_t)(header->data_offset >> 4) * 4;
-    if (header_length < TCP_HEADER_LENGTH || header_length > length) { ipv4_drops.bad_transport++; return; }
-    if (information->interface->hardware_type != ARPHRD_LOOPBACK &&
-        transport_checksum(&(ipv4_flow_t){ information->source, information->destination, IP_PROTOCOL_TCP }, bytes, length) != 0) {
-        ipv4_drops.bad_transport++;
+    if (header_length < TCP_HEADER_LENGTH || header_length > length) { ip_count_bad_transport(information); return; }
+    ip_flow_t flow = { information->source, information->destination, IP_PROTOCOL_TCP };
+    if (information->interface->hardware_type != ARPHRD_LOOPBACK && transport_checksum(&flow, bytes, length) != 0) {
+        ip_count_bad_transport(information);
         return;
     }
-    if (information->broadcast || ip4_is_multicast(information->destination)) return;
+    if (information->broadcast) return;
     if (tcp_debug_drop_percent && network_random() % 100 < tcp_debug_drop_percent) return;
     segment_t segment = {
         .sequence = ntohl(header->sequence), .acknowledgment = ntohl(header->acknowledgment), .flags = header->flags,
@@ -1245,20 +1822,20 @@ void tcp_receive(const ipv4_receive_information_t *information, const uint8_t *b
     segment.length = segment.data_length + ((segment.flags & TCP_FLAG_SYN) ? 1 : 0) + ((segment.flags & TCP_FLAG_FIN) ? 1 : 0);
     parse_options(&segment, bytes + TCP_HEADER_LENGTH, header_length - TCP_HEADER_LENGTH);
     uint16_t local_port = ntohs(header->destination_port), remote_port = ntohs(header->source_port);
-    tcp_connection_t *connection = hash_find(information->destination, local_port, information->source, remote_port);
+    tcp_connection_t *connection = hash_find(&information->destination, local_port, &information->source, remote_port);
     if (connection) {
         connection->reference_count++;   // the connection may close while its segment is processed
         connection_receive(connection, information, header, &segment);
         connection_put(connection);
         return;
     }
-    tcp_connection_t *listener = listener_find(information->destination, local_port, information->interface->index);
+    tcp_connection_t *listener = listener_find(information, local_port);
     if (listener) listen_receive(listener, information, header, &segment);
     else send_reset_reply(information, header, segment.length);
 }
 
 void tcp_icmp_error(const icmp_transport_error_t *error) {
-    tcp_connection_t *connection = hash_find(error->source, error->source_port, error->destination, error->destination_port);
+    tcp_connection_t *connection = hash_find(&error->source, error->source_port, &error->destination, error->destination_port);
     if (!connection) return;
     if (error->path_mtu) {
         uint32_t old_mss = connection->send_mss;

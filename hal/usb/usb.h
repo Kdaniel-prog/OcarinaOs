@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "xhci.h"
+#include "device/device.h"
 
 #define USB_DESCRIPTOR_DEVICE          1
 #define USB_DESCRIPTOR_CONFIGURATION   2
@@ -87,6 +88,8 @@ typedef struct {
     uint8_t endpoint_count;
     usb_endpoint_descriptor_t endpoints[USB_MAXIMUM_INTERFACE_ENDPOINTS];
     uint16_t hid_report_descriptor_length;     /* from the HID class descriptor, 0 if none */
+    device_t device;                           /* <bus>-<ports>:<configuration>.<interface> on the usb bus */
+    struct usb_device *usb_device;
 } usb_interface_t;
 
 struct usb_class_driver;
@@ -103,9 +106,9 @@ typedef struct usb_device {
     uint8_t *control_buffer;            /* USB_CONTROL_BUFFER_SIZE bytes of DMA memory for control transfers */
     uint64_t control_buffer_physical;
     uint8_t  interface_count;
+    uint8_t  configuration_value;
     usb_interface_t interfaces[USB_MAXIMUM_INTERFACES];
-    const struct usb_class_driver *drivers[USB_MAXIMUM_INTERFACES];
-    void *driver_data[USB_MAXIMUM_INTERFACES];
+    device_t device;                    /* <bus>-<port>[.<port>...] on the usb bus */
 } usb_device_t;
 
 /* probe returns the driver's per-interface state, or NULL when it does not take the interface. */
@@ -118,6 +121,12 @@ typedef struct usb_class_driver {
 
 /* Starts the USB thread: controller start, enumeration, hotplug and class-driver deferred work, all interrupt driven. */
 void usb_initialize(void);
+
+/* Between usb.c and usb_bus.c: the usb bus, class drivers bound to interfaces through it (Linux drivers/usb/core). */
+void usb_bus_initialize(void);
+void usb_bus_device_add(usb_device_t *device);
+void usb_bus_device_remove(usb_device_t *device);
+void usb_bus_poll_drivers(void);
 
 usb_device_t *usb_device_attach(xhci_controller_t *controller, usb_device_t *parent, uint8_t port, uint8_t speed);
 void usb_device_detach(usb_device_t *device);

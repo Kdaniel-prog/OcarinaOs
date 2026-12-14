@@ -42,6 +42,7 @@
 #define IGC_RAH_ADDRESS_VALID         (1u << 31)
 
 #define IGC_RCTL_ENABLE               (1u << 1)
+#define IGC_RCTL_MULTICAST_PROMISCUOUS (1u << 4)    /* every multicast frame: IPv6 neighbour discovery and MLD */
 #define IGC_RCTL_BROADCAST_ACCEPT     (1u << 15)
 #define IGC_RCTL_STRIP_CRC            (1u << 26)
 #define IGC_TCTL_ENABLE               (1u << 1)
@@ -148,8 +149,17 @@ static void igc_read_link(network_interface_t *interface, network_link_t *link) 
     else link->speed_megabits_per_second = (status & IGC_STATUS_SPEED_100) ? 100 : 10;
 }
 
+/* Receive address 0 is the station address (Linux igc_rar_set: low half first, Address Valid last). */
+static int igc_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    igc_device_t *device = interface->driver_context;
+    network_mac_registers_t registers = network_mac_registers(mac_address);
+    igc_write(device, IGC_RAL0, registers.low);
+    igc_write(device, IGC_RAH0, registers.high | IGC_RAH_ADDRESS_VALID);
+    return 0;
+}
+
 static const network_driver_operations_t igc_operations = {
-    .send = igc_send, .poll = igc_poll, .read_link = igc_read_link,
+    .send = igc_send, .poll = igc_poll, .read_link = igc_read_link, .set_mac_address = igc_set_mac_address,
 };
 
 static void igc_disable_interrupts(igc_device_t *device) {
@@ -185,7 +195,7 @@ static int igc_reset(igc_device_t *device) {
 static int igc_setup_rings(igc_device_t *device) {
     uint32_t buffers_size = IGC_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
     dma_buffer_t memory;
-    if (!network_dma_allocate(IGC_MEMORY_SIZE, NETWORK_DMA_ANY_ADDRESS, &memory)) return 0;
+    if (!network_dma_allocate(IGC_MEMORY_SIZE, DMA_LIMIT_64_BIT, &memory)) return 0;
     device->memory = memory;
     uint32_t transmit_descriptors_offset = IGC_DESCRIPTOR_AREA_SIZE / 2;
     uint64_t transmit_buffers_physical = memory.physical_address + IGC_DESCRIPTOR_AREA_SIZE + buffers_size;
@@ -229,7 +239,7 @@ static void igc_start(igc_device_t *device) {
     dma_memory_barrier();
     igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_TAIL, IGC_DESCRIPTOR_COUNT - 1);
     igc_write(device, IGC_TCTL, IGC_TCTL_ENABLE | IGC_TCTL_PAD_SHORT_PACKETS | IGC_TCTL_COLLISION_THRESHOLD | IGC_TCTL_RETRANSMIT_LATE_COLLISION);
-    igc_write(device, IGC_RCTL, IGC_RCTL_ENABLE | IGC_RCTL_BROADCAST_ACCEPT | IGC_RCTL_STRIP_CRC);
+    igc_write(device, IGC_RCTL, IGC_RCTL_ENABLE | IGC_RCTL_MULTICAST_PROMISCUOUS | IGC_RCTL_BROADCAST_ACCEPT | IGC_RCTL_STRIP_CRC);
 }
 
 static void igc_release(igc_device_t *device) {
@@ -268,10 +278,21 @@ static void igc_attach(const pci_device_t *pci_device) {
     interface->interrupt_driven = interrupt_driven;
 }
 
-void igc_probe(void) {
-    static const uint16_t device_ids[] = {
-        0x15F2, 0x15F3, 0x15F8, 0x0D9F, 0x3100, 0x3101, 0x5502,   /* I225-LM, -V, -I, -IT, -K, -K2, -LMvP */
-        0x125B, 0x125C, 0x125D, 0x3102, 0x5503,                   /* I226-LM, -V, -IT, -K, -LMvP */
-    };
-    network_probe_devices(PCI_VENDOR_INTEL, device_ids, sizeof(device_ids) / sizeof(device_ids[0]), igc_attach);
+#define IGC_DEVICE(device_id) PCI_DEVICE_ENTRY(PCI_VENDOR_INTEL, device_id)
+static const pci_device_id_t igc_identifiers[] = {
+    /* I225-LM, -V, -I, -IT, -K, -K2, -LMvP */
+    IGC_DEVICE(0x15F2), IGC_DEVICE(0x15F3), IGC_DEVICE(0x15F8), IGC_DEVICE(0x0D9F), IGC_DEVICE(0x3100), IGC_DEVICE(0x3101),
+    IGC_DEVICE(0x5502),
+    /* I226-LM, -V, -IT, -K, -LMvP */
+    IGC_DEVICE(0x125B), IGC_DEVICE(0x125C), IGC_DEVICE(0x125D), IGC_DEVICE(0x3102), IGC_DEVICE(0x5503),
+    PCI_TABLE_END,
+};
+
+static int igc_probe(device_t *device) {
+    igc_attach(pci_device_of(device));
+    return 0;
 }
+
+static device_driver_t igc_driver = { .name = "igc", .bus = &pci_bus_type, .identifiers = igc_identifiers, .probe = igc_probe };
+
+void igc_driver_register(void) { driver_register(&igc_driver); }

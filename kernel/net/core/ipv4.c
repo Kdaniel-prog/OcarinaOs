@@ -4,7 +4,9 @@
 #include "raw.h"
 #include "route.h"
 #include "neighbour.h"
-#include "network_timer.h"
+#include "reassembly.h"
+#include "firewall.h"
+#include "ip.h"
 #include "udp/udp.h"
 #include "tcp/tcp.h"
 #include "linux/linux_uapi.h"
@@ -13,31 +15,9 @@
 #define FRAGMENT_MORE              0x2000
 #define FRAGMENT_DONT              0x4000
 #define FRAGMENT_OFFSET_MASK       0x1FFF
-#define FRAGMENT_TIMEOUT           30000
-#define FRAGMENT_QUEUES_MAXIMUM    64
-#define FRAGMENT_MEMORY_MAXIMUM    (256 * 1024)
-#define FRAGMENT_SAVED_HEADER      (60 + 8)
 
 ipv4_drop_counters_t ipv4_drops;
 static uint16_t next_identification;
-
-typedef struct fragment_queue {
-    struct fragment_queue *next;
-    ip4_t             source, destination;
-    uint16_t          identification;
-    uint8_t           protocol;
-    int               interface_index;
-    network_packet_t *fragments;          /* sorted by offset; packet->sequence = byte offset */
-    uint32_t          total_length;       /* payload bytes, known once the last fragment arrived */
-    uint32_t          received_bytes;
-    uint32_t          first_header_length;
-    uint8_t           first_header[FRAGMENT_SAVED_HEADER];   /* header + 8 bytes of the first fragment, for ICMP */
-    network_timer_t   timer;
-} fragment_queue_t;
-
-static fragment_queue_t *fragment_queues;
-static int fragment_queue_count;
-static uint32_t fragment_memory;
 
 int ipv4_address_is_local(ip4_t address) {
     return ip4_is_loopback(address) || network_interface_find_by_address(address) != NULL;
@@ -52,121 +32,47 @@ int ipv4_address_is_broadcast(ip4_t address) {
     return 0;
 }
 
+/* The transport view of the datagram: addresses mapped into IPv6. */
+static ip_receive_information_t transport_information(const ipv4_receive_information_t *information) {
+    return (ip_receive_information_t){
+        .interface = information->interface, .source = ip6_from_ip4(information->source),
+        .destination = ip6_from_ip4(information->destination), .protocol = information->protocol,
+        .broadcast = information->broadcast || ip4_is_multicast(information->destination), .ipv4 = information,
+    };
+}
+
+static int filter_received(firewall_hook_t hook, const ipv4_receive_information_t *information, const uint8_t *payload, uint32_t length) {
+    firewall_packet_t packet = { information->interface, ip6_from_ip4(information->source), ip6_from_ip4(information->destination),
+                                 information->protocol, payload, length };
+    return firewall_filter(hook, &packet) == FIREWALL_ACCEPT;
+}
+
 static void deliver(const ipv4_receive_information_t *information, const uint8_t *payload, uint32_t length) {
+    if (!filter_received(FIREWALL_LOCAL_IN, information, payload, length)) return;
+    ip_receive_information_t transport = transport_information(information);
     switch (information->protocol) {
-    case IP_PROTOCOL_ICMP: raw_receive(information, payload, length); icmp_receive(information, payload, length); break;
-    case IP_PROTOCOL_UDP:  udp_receive(information, payload, length); break;
-    case IP_PROTOCOL_TCP:  tcp_receive(information, payload, length); break;
+    case IP_PROTOCOL_ICMP: raw_receive(&transport, payload, length); icmp_receive(information, payload, length); break;
+    case IP_PROTOCOL_UDP:  udp_receive(&transport, payload, length); break;
+    case IP_PROTOCOL_TCP:  tcp_receive(&transport, payload, length); break;
     default:
-        if (!raw_receive(information, payload, length) && !information->broadcast)
+        if (!raw_receive(&transport, payload, length) && !information->broadcast)
             icmp_send_error(information, ICMP_DESTINATION_UNREACHABLE, ICMP_PROTOCOL_UNREACHABLE, 0);
     }
 }
 
-static void fragment_queue_free(fragment_queue_t *queue) {
-    fragment_queue_t **link = &fragment_queues;
-    while (*link != queue) link = &(*link)->next;
-    *link = queue->next;
-    network_timer_cancel(&queue->timer);
-    while (queue->fragments) {
-        network_packet_t *fragment = queue->fragments;
-        queue->fragments = fragment->next;
-        fragment_memory -= fragment->length;
-        network_packet_free(fragment);
-    }
-    fragment_queue_count--;
-    kfree(queue);
+/* RFC 792: time exceeded (fragment reassembly) when the first fragment had arrived. */
+static void reassembly_timed_out(network_interface_t *interface, const uint8_t *first_fragment, uint32_t length) {
+    const ipv4_header_t *header = (const ipv4_header_t *)first_fragment;
+    uint32_t header_length = (uint32_t)(header->version_and_length & 0xF) * 4;
+    ipv4_receive_information_t information = {
+        .interface = interface, .source = header->source, .destination = header->destination,
+        .protocol = header->protocol, .header = first_fragment, .header_length = header_length,
+        .datagram_length = length < header_length + 8 ? length : header_length + 8,
+    };
+    icmp_send_error(&information, ICMP_TIME_EXCEEDED, ICMP_FRAGMENT_REASSEMBLY_TIME_EXCEEDED, 0);
 }
 
-static void fragment_timer_expired(network_timer_t *timer) {
-    fragment_queue_t *queue = NETWORK_CONTAINER(timer, fragment_queue_t, timer);
-    ipv4_drops.reassembly_failed++;
-    network_interface_t *interface = network_interface_find(queue->interface_index);
-    if (queue->first_header_length && interface) {
-        // RFC 792: time exceeded (fragment reassembly) when the first fragment had arrived.
-        const ipv4_header_t *header = (const ipv4_header_t *)queue->first_header;
-        ipv4_receive_information_t information = {
-            .interface = interface, .source = header->source, .destination = header->destination,
-            .protocol = header->protocol, .header = queue->first_header,
-            .header_length = (uint32_t)(header->version_and_length & 0xF) * 4, .datagram_length = queue->first_header_length,
-        };
-        icmp_send_error(&information, ICMP_TIME_EXCEEDED, ICMP_FRAGMENT_REASSEMBLY_TIME_EXCEEDED, 0);
-    }
-    fragment_queue_free(queue);
-}
-
-static fragment_queue_t *fragment_queue_find(const ipv4_header_t *header, network_interface_t *interface) {
-    for (fragment_queue_t *queue = fragment_queues; queue; queue = queue->next)
-        if (queue->source == header->source && queue->destination == header->destination &&
-            queue->identification == header->identification && queue->protocol == header->protocol) return queue;
-    if (fragment_queue_count >= FRAGMENT_QUEUES_MAXIMUM) return NULL;
-    fragment_queue_t *queue = kmalloc(sizeof(fragment_queue_t));
-    if (!queue) return NULL;
-    memory_set(queue, 0, sizeof(fragment_queue_t));
-    queue->source = header->source;
-    queue->destination = header->destination;
-    queue->identification = header->identification;
-    queue->protocol = header->protocol;
-    queue->interface_index = interface->index;
-    network_timer_initialize(&queue->timer, fragment_timer_expired);
-    network_timer_arm_in(&queue->timer, FRAGMENT_TIMEOUT);
-    queue->next = fragment_queues;
-    fragment_queues = queue;
-    fragment_queue_count++;
-    return queue;
-}
-
-/* One received fragment: its IPv4 header and its payload at byte offset in the datagram. */
-typedef struct {
-    const uint8_t *header;
-    uint32_t       header_length;
-    const uint8_t *payload;
-    uint32_t       length;
-    uint32_t       offset;
-    int            more;
-} fragment_t;
-
-/* Returns the reassembled payload when the datagram is complete (the caller frees it), NULL otherwise. */
-static network_packet_t *fragment_insert(fragment_queue_t *queue, const fragment_t *incoming) {
-    const uint8_t *header = incoming->header, *payload = incoming->payload;
-    uint32_t header_length = incoming->header_length, length = incoming->length, offset = incoming->offset;
-    int more = incoming->more;
-    if (!more) {
-        if (queue->total_length && queue->total_length != offset + length) return NULL;
-        queue->total_length = offset + length;
-    }
-    network_packet_t **link = &queue->fragments;
-    while (*link && (*link)->sequence < offset) link = &(*link)->next;
-    network_packet_t *previous = NULL;
-    for (network_packet_t *fragment = queue->fragments; fragment && fragment != *link; fragment = fragment->next) previous = fragment;
-    if (*link && (*link)->sequence == offset && (*link)->length == length) return NULL;   // exact duplicate
-    int overlaps = (*link && offset + length > (*link)->sequence) || (previous && previous->sequence + previous->length > offset) ||
-                   (queue->total_length && offset + length > queue->total_length);
-    if (overlaps || fragment_memory + length > FRAGMENT_MEMORY_MAXIMUM) {
-        // Overlapping fragments are an attack pattern; Linux drops the whole queue too.
-        ipv4_drops.reassembly_failed++;
-        fragment_queue_free(queue);
-        return NULL;
-    }
-    network_packet_t *fragment = network_packet_allocate(0, length);
-    if (!fragment) return NULL;
-    memory_copy(fragment->data, payload, length);
-    fragment->sequence = offset;
-    fragment->next = *link;
-    *link = fragment;
-    fragment_memory += length;
-    queue->received_bytes += length;
-    if (offset == 0) {
-        queue->first_header_length = header_length + (length < 8 ? length : 8);
-        memory_copy(queue->first_header, header, header_length);
-        memory_copy(queue->first_header + header_length, payload, queue->first_header_length - header_length);
-    }
-    if (!queue->total_length || queue->received_bytes != queue->total_length) return NULL;
-    network_packet_t *whole = network_packet_allocate(0, queue->total_length);
-    if (whole) for (network_packet_t *part = queue->fragments; part; part = part->next)
-        memory_copy(whole->data + part->sequence, part->data, part->length);
-    return whole;
-}
+static const reassembly_version_t ipv4_reassembly = { reassembly_timed_out, &ipv4_drops.reassembly_failed };
 
 static int destination_accepted(network_interface_t *interface, ip4_t destination, uint8_t protocol, int *broadcast) {
     *broadcast = 0;
@@ -197,30 +103,40 @@ void ipv4_receive(network_interface_t *interface, const uint8_t *datagram, uint3
         .interface = interface, .source = header->source, .destination = header->destination, .protocol = header->protocol,
         .header = datagram, .header_length = header_length, .datagram_length = total_length,
     };
-    if (!destination_accepted(interface, header->destination, header->protocol, &information.broadcast)) {
-        ipv4_drops.not_for_us++; return;
-    }
     const uint8_t *payload = datagram + header_length;
     uint32_t payload_length = total_length - header_length;
     uint16_t fragment = ntohs(header->fragment);
+    const uint8_t *transport = fragment & FRAGMENT_OFFSET_MASK ? NULL : payload;
+    if (!filter_received(FIREWALL_INGRESS, &information, transport, payload_length)) return;
+    if (!destination_accepted(interface, header->destination, header->protocol, &information.broadcast)) {
+        filter_received(FIREWALL_FORWARD, &information, transport, payload_length);   // a host does not route: the chain only counts
+        ipv4_drops.not_for_us++; return;
+    }
     if (!(fragment & (FRAGMENT_MORE | FRAGMENT_OFFSET_MASK))) { deliver(&information, payload, payload_length); return; }
     uint32_t offset = (uint32_t)(fragment & FRAGMENT_OFFSET_MASK) * 8;
     int more = (fragment & FRAGMENT_MORE) != 0;
     if ((more && (payload_length == 0 || payload_length % 8)) || offset + payload_length > IPV4_MAXIMUM_LENGTH - header_length) {
         ipv4_drops.reassembly_failed++; return;
     }
-    fragment_queue_t *queue = fragment_queue_find(header, interface);
+    reassembly_key_t key = { ip6_from_ip4(header->source), ip6_from_ip4(header->destination), header->identification, header->protocol };
+    reassembly_queue_t *queue = reassembly_queue_find(&key, interface, &ipv4_reassembly);
     if (!queue) { ipv4_drops.reassembly_failed++; return; }
-    fragment_t incoming = { datagram, header_length, payload, payload_length, offset, more };
-    network_packet_t *whole = fragment_insert(queue, &incoming);
+    reassembly_fragment_t incoming = { datagram, header_length, payload, payload_length, offset, more };
+    network_packet_t *whole = reassembly_insert(queue, &incoming);
     if (!whole) return;
     uint8_t first_header[60];
-    memory_copy(first_header, queue->first_header, header_length);
-    fragment_queue_free(queue);
+    uint32_t saved_length;
+    memory_copy(first_header, reassembly_first_fragment(queue, &saved_length), header_length);
+    reassembly_queue_free(queue);
     information.header = first_header;
     information.datagram_length = header_length + whole->length;
     deliver(&information, whole->data, whole->length);
     network_packet_free(whole);
+}
+
+static uint32_t path_mtu(ip4_t destination, const network_interface_t *interface) {
+    ip6_t mapped = ip6_from_ip4(destination);
+    return route_path_mtu(&mapped, interface);
 }
 
 int ipv4_route_source(ip4_t destination, network_interface_t *interface, ip4_t *source, uint32_t *mtu) {
@@ -233,7 +149,7 @@ int ipv4_route_source(ip4_t destination, network_interface_t *interface, ip4_t *
         if (result < 0) return result;
     }
     *source = route.source;
-    if (mtu) *mtu = route_path_mtu(destination, route.interface);
+    if (mtu) *mtu = path_mtu(destination, route.interface);
     return 0;
 }
 
@@ -246,7 +162,13 @@ static void push_header(network_packet_t *packet, const ipv4_header_t *template,
     header->checksum = internet_checksum(header, IPV4_HEADER_LENGTH);
 }
 
-int ipv4_send(network_packet_t *packet, const ipv4_flow_t *flow, const ipv4_send_options_t *options) {
+static int filter_sent(network_interface_t *interface, const ipv4_header_t *template, const network_packet_t *packet) {
+    firewall_packet_t filtered = { interface, ip6_from_ip4(template->source), ip6_from_ip4(template->destination), template->protocol,
+                                   packet->data, packet->length };
+    return firewall_filter(FIREWALL_LOCAL_OUT, &filtered) == FIREWALL_ACCEPT;
+}
+
+int ipv4_send(network_packet_t *packet, const ipv4_flow_t *flow, const ip_send_options_t *options) {
     ip4_t destination = flow->destination;
     route_result_t route;
     if (options && options->interface) {
@@ -263,16 +185,17 @@ int ipv4_send(network_packet_t *packet, const ipv4_flow_t *flow, const ipv4_send
     }
     if (!network_interface_is_running(route.interface)) { network_packet_free(packet); return -ENETDOWN; }
     ipv4_header_t template = {
-        .version_and_length = 0x45, .type_of_service = options ? options->type_of_service : 0,
+        .version_and_length = 0x45, .type_of_service = options ? options->traffic_class : 0,
         .identification = htons(next_identification++),
-        .time_to_live = options && options->time_to_live ? options->time_to_live : IPV4_DEFAULT_TTL,
+        .time_to_live = options && options->hop_limit ? options->hop_limit : IPV4_DEFAULT_TTL,
         .protocol = flow->protocol, .source = flow->source ? flow->source : route.source, .destination = destination,
     };
-    uint32_t mtu = route_path_mtu(destination, route.interface);
+    if (!filter_sent(route.interface, &template, packet)) { network_packet_free(packet); return -EPERM; }   // NF_DROP on output
+    uint32_t mtu = path_mtu(destination, route.interface);
     int dont_fragment = options && options->dont_fragment;
     if (packet->length + IPV4_HEADER_LENGTH <= mtu) {
         push_header(packet, &template, dont_fragment ? FRAGMENT_DONT : 0);
-        neighbour_output(route.interface, route.next_hop, packet);
+        neighbour_output_ipv4(route.interface, route.next_hop, packet);
         return 0;
     }
     if (dont_fragment || packet->length + IPV4_HEADER_LENGTH > IPV4_MAXIMUM_LENGTH) { network_packet_free(packet); return -EMSGSIZE; }
@@ -284,7 +207,7 @@ int ipv4_send(network_packet_t *packet, const ipv4_flow_t *flow, const ipv4_send
         memory_copy(fragment->data, packet->data + offset, piece);
         uint16_t flags = (uint16_t)((offset / 8) | (offset + piece < packet->length ? FRAGMENT_MORE : 0));
         push_header(fragment, &template, flags);
-        neighbour_output(route.interface, route.next_hop, fragment);
+        neighbour_output_ipv4(route.interface, route.next_hop, fragment);
     }
     network_packet_free(packet);
     return 0;

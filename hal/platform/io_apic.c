@@ -75,8 +75,10 @@ void io_apic_initialize(void) {
     legacy_pic_disable();
     const acpi_platform_t *platform = acpi_platform();
     for (int index = 0; index < platform->io_apic_count; index++) {
+        volatile uint32_t *registers = vmm_map_mmio(platform->io_apics[index].physical_address, IO_APIC_MAPPING_SIZE);
+        if (!registers) continue;
         io_apic_t *io_apic = &io_apics[io_apic_count++];
-        io_apic->registers = (volatile uint32_t *)vmm_map_mmio(platform->io_apics[index].physical_address, IO_APIC_MAPPING_SIZE);
+        io_apic->registers = registers;
         io_apic->global_interrupt_base = platform->io_apics[index].global_interrupt_base;
         io_apic->input_count = ((io_apic_read(io_apic, IO_APIC_VERSION) >> IO_APIC_MAXIMUM_ENTRY_SHIFT) & 0xFF) + 1;
         for (uint32_t input = 0; input < io_apic->input_count; input++)

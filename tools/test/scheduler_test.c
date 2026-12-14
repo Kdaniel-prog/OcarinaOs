@@ -55,6 +55,12 @@
 #define REQUEUE_ATTEMPTS         3
 #define SIGN_EXTENDED_MINUS_ONE  0xFFF
 #define SHIFT_PAST_31            35
+#define CPUFREQ_POLICY           "/sys/devices/system/cpu/cpufreq/policy"
+#define FREQUENCY_TEXT_CAPACITY  128
+#define LOAD_NANOSECONDS         300000000L
+#define IDLE_NANOSECONDS         400000000L
+#define PASSIVE_WAIT_STEPS       30
+#define PASSIVE_STEP_NANOSECONDS 500000000L
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-SCHED-%s-%s %s\n", area, passed ? "OK" : "FAIL", detail);
@@ -494,8 +500,82 @@ static void test_futex(void) {
     report("FUTEX", wake_op_counter == (uint32_t)(WORKER_COUNT * FUTEX_ROUNDS) && encoding && comparison && requeue, detail);
 }
 
+/* ── cpufreq and thermal sysfs with the THERMAL test SSDT (tools/test/acpi_test_tables.asl) ── */
+
+static int file_equals(const char *path, const char *expected) {
+    char text[FREQUENCY_TEXT_CAPACITY];
+    read_text(path, text, sizeof(text));
+    return strcmp(text, expected) == 0;
+}
+
+static int write_text(const char *path, const char *text) {
+    int file = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (file < 0) return 0;
+    int written = write(file, text, strlen(text)) == (ssize_t)strlen(text);
+    close(file);
+    return written;
+}
+
+static void sleep_nanoseconds(long nanoseconds) {
+    struct timespec duration = { nanoseconds / NANOSECONDS_PER_SECOND, nanoseconds % NANOSECONDS_PER_SECOND };
+    nanosleep(&duration, NULL);
+}
+
+/* Runs CPU 0 busy, then reads its frequency while the load is still on. */
+static int frequency_under_load(const char *expected) {
+    long end = clock_nanoseconds(CLOCK_MONOTONIC) + LOAD_NANOSECONDS;
+    while (clock_nanoseconds(CLOCK_MONOTONIC) < end) busy_work();
+    return file_equals(CPUFREQ_POLICY "0/scaling_cur_freq", expected);
+}
+
+static void test_cpu_frequency(void) {
+    cpu_set_t first_cpu, all_cpus;
+    CPU_ZERO(&first_cpu);
+    CPU_SET(0, &first_cpu);
+    sched_getaffinity(0, sizeof(all_cpus), &all_cpus);
+    sched_setaffinity(0, sizeof(first_cpu), &first_cpu);
+    int layout = file_equals(CPUFREQ_POLICY "0/scaling_driver", "acpi-cpufreq\n") &&
+                 file_equals(CPUFREQ_POLICY "0/scaling_governor", "schedutil\n") &&
+                 file_equals(CPUFREQ_POLICY "0/cpuinfo_max_freq", "3200000\n") &&
+                 file_equals(CPUFREQ_POLICY "0/scaling_available_frequencies", "3200000 2400000 1600000 800000 \n") &&
+                 file_equals("/sys/devices/system/cpu/cpu3/cpufreq/affected_cpus", "3\n");
+    int busy = frequency_under_load("3200000\n");
+    sleep_nanoseconds(IDLE_NANOSECONDS);
+    int idle = file_equals(CPUFREQ_POLICY "0/scaling_cur_freq", "800000\n");
+    int limited = write_text(CPUFREQ_POLICY "0/scaling_max_freq", "1600000\n") && frequency_under_load("1600000\n");
+    int restored = write_text(CPUFREQ_POLICY "0/scaling_max_freq", "3200000") && write_text(CPUFREQ_POLICY "0/scaling_governor", "powersave") &&
+                   frequency_under_load("800000\n") && write_text(CPUFREQ_POLICY "0/scaling_governor", "schedutil\n");
+    sched_setaffinity(0, sizeof(all_cpus), &all_cpus);
+    char detail[160];
+    snprintf(detail, sizeof(detail), "sysfs layout %s, busy 3.2 GHz %s, idle 800 MHz %s, scaling_max_freq %s, powersave %s",
+             layout ? "ok" : "wrong", busy ? "ok" : "no", idle ? "ok" : "no", limited ? "ok" : "ignored", restored ? "ok" : "no");
+    report("CPUFREQ", layout && busy && idle && limited && restored, detail);
+}
+
+static void test_thermal(void) {
+    int zone = file_equals("/sys/class/thermal/thermal_zone0/type", "acpitz\n") &&
+               file_equals("/sys/class/thermal/thermal_zone0/trip_point_0_type", "critical\n") &&
+               file_equals("/sys/class/thermal/thermal_zone0/trip_point_0_temp", "105000\n") &&
+               file_equals("/sys/class/thermal/thermal_zone0/trip_point_1_type", "active\n") &&
+               file_equals("/sys/class/thermal/thermal_zone0/trip_point_1_temp", "50000\n");
+    int fan = file_equals("/sys/class/thermal/cooling_device0/type", "Fan\n") &&
+              file_equals("/sys/class/thermal/cooling_device0/cur_state", "0\n") &&
+              file_equals("/sys/class/thermal/thermal_zone0/temp", "40000\n");
+    int passive = 0;
+    for (int step = 0; step < PASSIVE_WAIT_STEPS && !passive; step++) {
+        passive = file_equals(CPUFREQ_POLICY "1/scaling_max_freq", "800000\n");
+        if (!passive) sleep_nanoseconds(PASSIVE_STEP_NANOSECONDS);
+    }
+    char detail[160];
+    snprintf(detail, sizeof(detail), "zone and trip points %s, fan cooled the zone to 40 C and stopped %s, passive zone limits CPU 1 to 800 MHz %s",
+             zone ? "ok" : "wrong", fan ? "ok" : "no", passive ? "ok" : "no");
+    report("THERMAL", zone && fan && passive, detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
+    test_cpu_frequency();
+    test_thermal();
     test_parallel();
     test_affinity();
     test_nice();

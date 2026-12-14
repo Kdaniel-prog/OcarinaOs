@@ -351,6 +351,13 @@ void tasklet_setup(struct tasklet_struct *tasklet, void (*callback)(struct taskl
     tasklet->use_callback = true;
 }
 
+void tasklet_init(struct tasklet_struct *tasklet, void (*function)(unsigned long data), unsigned long data)
+{
+    memset(tasklet, 0, sizeof(*tasklet));
+    tasklet->func = function;
+    tasklet->data = data;
+}
+
 /* tasklet_schedule() set TASKLET_STATE_SCHED, so a tasklet is queued at most once. */
 void __tasklet_schedule(struct tasklet_struct *tasklet)
 {

@@ -4,6 +4,8 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
 #include "../../kernel/mm/user_memory.h"
+#include "../../kernel/sched/timer.h"
+#include "../../kernel/lib/balanced_tree.h"
 #include "platform/system_timer.h"
 #include <stddef.h>
 

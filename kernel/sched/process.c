@@ -10,7 +10,8 @@
 #include <stddef.h>
 
 /* PIDs and TIDs share one counter: the first thread of a process gets tid == pid, as Linux requires. */
-static uint64_t next_task_id = 1;
+#define INIT_PROCESS_ID 1   /* reserved for /sbin/init (process_create_init) */
+static uint64_t next_task_id = INIT_PROCESS_ID + 1;
 static slab_cache_t thread_cache = SLAB_CACHE(thread_t);
 
 #define FPU_CONTROL_WORD_DEFAULT  0x037F   /* x87 FCW after FNINIT */
@@ -34,7 +35,7 @@ static uint64_t allocate_task_id(void) {
     return __atomic_fetch_add(&next_task_id, 1, __ATOMIC_RELAXED);
 }
 
-process_t *process_create(personality_t personality) {
+static process_t *process_create_with_identifier(personality_t personality, uint64_t pid) {
     process_t *process = kmalloc(sizeof(process_t));
     if (!process) {
         serial_puts("[PROC] OOM allocating PCB\n");
@@ -48,12 +49,20 @@ process_t *process_create(personality_t personality) {
         kfree(process);
         return NULL;
     }
-    process->pid = allocate_task_id();
+    process->pid = pid;
     uint64_t flags = spinlock_acquire_save(&identifier_lock);
     process->identifier_next = process_buckets[identifier_bucket(process->pid)];
     process_buckets[identifier_bucket(process->pid)] = process;
     spinlock_release_restore(&identifier_lock, flags);
     return process;
+}
+
+process_t *process_create(personality_t personality) {
+    return process_create_with_identifier(personality, allocate_task_id());
+}
+
+process_t *process_create_init(personality_t personality) {
+    return process_create_with_identifier(personality, INIT_PROCESS_ID);
 }
 
 void process_set_release_hook(personality_t personality, void (*hook)(process_t *process)) {

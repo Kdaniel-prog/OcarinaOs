@@ -1,25 +1,38 @@
-/* kernel/vfs/sysfs.h — /sys: the Linux device tree subset that device discovery (libdrm, Mesa) reads. See docs/filesystems.md. */
+/* kernel/vfs/sysfs.h — /sys: directories, attribute files and links with Linux paths and formats (see docs/filesystems.md, sysfs). */
 #pragma once
 #include "vfs.h"
-#include "bus/pci.h"
+#include "lib/text.h"
 
-#define SYSFS_PATH_MAX 128
+#define SYSFS_PATH_MAX       256
+#define SYSFS_READ_ONLY      0444
+#define SYSFS_READ_WRITE     0644
+#define SYSFS_WRITE_ONLY     0200
 
-/* A device directory and its absolute path, used to point symlinks at it. */
-typedef struct {
-    vnode_t *directory;
-    char     path[SYSFS_PATH_MAX];
-} sysfs_device_t;
+/* One attribute file; show appends the value to text, store parses a write (NULL = read-only). Both return 0 or -errno. */
+typedef struct sysfs_attribute {
+    const char *name;
+    uint16_t    permissions;
+    int       (*show)(void *object, text_t *text);
+    int       (*store)(void *object, const char *buffer, uint64_t length);
+} sysfs_attribute_t;
 
-void sysfs_initialize(vnode_t *sys_directory);
+typedef struct sysfs_binding sysfs_binding_t;
 
-/* /sys/devices/pci0000:00/<domain:bus:slot.function>: vendor, device, subsystem_*, revision, class, uevent, links. */
-int sysfs_pci_device_add(const pci_device_t *device, const char *driver_name, sysfs_device_t *added);
-
-/* <parent>/<name> on bus /sys/bus/<bus_name>, bound to driver_name (like virtio0 under its PCI function). */
-int sysfs_child_device_add(const sysfs_device_t *parent, const char *name, const char *bus_name, const char *driver_name,
-                           sysfs_device_t *added);
-
-/* <device>/<class>/<name> with dev and uevent, plus the /sys/dev/char/<major>:<minor> and /sys/class/<class>/<name> links. */
-int sysfs_character_device_add(const sysfs_device_t *device, const char *class_name, const char *name,
-                               const char *device_node_name, uint32_t major, uint32_t minor);
+void     sysfs_initialize(vnode_t *sys_directory);
+/* Directory at path below /sys ("bus/pci/devices"), created with its parents when missing; borrowed. */
+vnode_t *sysfs_directory(const char *path);
+/* Child directory of parent, created when missing; borrowed. */
+vnode_t *sysfs_directory_child(vnode_t *parent, const char *name);
+/* New child directory of parent; NULL when the name exists. */
+vnode_t *sysfs_directory_create(vnode_t *parent, const char *name);
+/* Attribute file of object in directory; the binding goes on *bindings so sysfs_bindings_detach can cut it off. */
+int      sysfs_attribute_add(vnode_t *directory, const sysfs_attribute_t *attribute, void *object, sysfs_binding_t **bindings);
+/* Open attribute files of a removed object read as ENODEV from now on. */
+void     sysfs_bindings_detach(sysfs_binding_t **bindings);
+/* Symlink directory/name pointing at the absolute target, written relative to directory_path as Linux does. */
+int      sysfs_link_add(vnode_t *directory, const char *directory_path, const char *name, const char *target);
+/* Removes parent/name and everything below it. */
+void     sysfs_remove(vnode_t *parent, const char *name);
+/* Fixed-content attribute files: the value and a newline, copied once. */
+int      sysfs_text_file_add(vnode_t *directory, const char *name, const char *value);
+int      sysfs_number_file_add(vnode_t *directory, const char *name, uint64_t value);

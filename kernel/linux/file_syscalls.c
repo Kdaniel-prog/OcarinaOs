@@ -1,15 +1,13 @@
 #include "task.h"
 #include "pipe.h"
 #include "file_lock.h"
+#include "file_permissions.h"
 #include "../../kernel/vfs/dentry.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
-#define DEFAULT_DIRECTORY_PERMISSIONS 0755
-#define DEFAULT_FILE_PERMISSIONS      0644
-#define DEFAULT_DEVICE_PERMISSIONS    0666
-#define DEFAULT_LINK_PERMISSIONS      0777
 #define ANONYMOUS_FILE_PERMISSIONS    0600
+#define ACCESS_MODE_MASK              7     /* R_OK | W_OK | X_OK, the same bits as VFS_MAY_* */
 #define BLOCK_SIZE                    4096
 #define STAT_BLOCK_SIZE               512
 #define IOV_MAX                       1024
@@ -238,17 +236,25 @@ static int64_t sys_lseek(int64_t fd, int64_t offset, uint64_t whence) {
 
 /* ── open / close ────────────────────────────────────────────────────── */
 
+/* Linux build_open_flags: the access mode, plus write for O_TRUNC; a file the call created is not checked. */
+static int open_access_mask(uint32_t access, uint64_t flags) {
+    int mask = access == O_RDONLY ? VFS_MAY_READ : access == O_WRONLY ? VFS_MAY_WRITE : VFS_MAY_READ | VFS_MAY_WRITE;
+    return flags & O_TRUNC ? mask | VFS_MAY_WRITE : mask;
+}
+
 static int64_t sys_openat(int64_t dirfd, uint64_t path_address, uint64_t flags, uint64_t mode) {
     char path[VFS_PATH_MAX];
     int result = linux_resolve_path((int)dirfd, path_address, path);
     if (result < 0) return result;
     linux_process_t *process = linux_current_process();
     dentry_t *dentry = NULL;
+    int created = 0;
     result = vfs_lookup_dentry(path, !(flags & O_NOFOLLOW), &dentry);
     if (result == 0 && (flags & O_CREAT) && (flags & O_EXCL)) result = -EEXIST;
     else if (result == -ENOENT && (flags & O_CREAT)) {
         result = vfs_create(path, VFS_TYPE_REG | ((uint32_t)mode & 07777 & ~process->umask), &dentry);
-        if (result == 0) flags &= ~(uint64_t)O_TRUNC;
+        created = result == 0;
+        if (created) flags &= ~(uint64_t)O_TRUNC;
     }
     if (result < 0) { if (result == -EEXIST) dentry_release(dentry); return result; }
     vnode_t *vn = dentry->vnode;
@@ -256,7 +262,8 @@ static int64_t sys_openat(int64_t dirfd, uint64_t path_address, uint64_t flags, 
     if (vn->type == VFS_TYPE_LNK && !(flags & O_PATH)) result = -ELOOP;
     else if ((flags & O_DIRECTORY) && vn->type != VFS_TYPE_DIR) result = -ENOTDIR;
     else if (vn->type == VFS_TYPE_DIR && access != O_RDONLY) result = -EISDIR;
-    else if ((flags & O_TRUNC) && vn->type == VFS_TYPE_REG && access != O_RDONLY) result = vfs_truncate(vn, 0);
+    else if (!(flags & O_PATH) && !created) result = vfs_permission(vn, open_access_mask(access, flags));
+    if (result == 0 && (flags & O_TRUNC) && vn->type == VFS_TYPE_REG && access != O_RDONLY) result = vfs_truncate(vn, 0);
     open_file_t *file = NULL;
     uint32_t status = (uint32_t)flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_PATH | O_DIRECTORY);
     if (result == 0) result = open_file_from_dentry(dentry, status, &file);
@@ -287,10 +294,10 @@ static int64_t sys_close_range(uint64_t first, uint64_t last, uint64_t flags) {
     if (first > last || (flags & ~(uint64_t)(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC))) return -EINVAL;
     if ((flags & CLOSE_RANGE_UNSHARE) && files_unshare() < 0) return -ENOMEM;
     fd_table_t *table = current_files();
-    for (uint64_t fd = first; fd <= last && fd < FD_MAX; fd++) {
-        if (!table->files[fd]) continue;
-        if (flags & CLOSE_RANGE_CLOEXEC) table->close_on_exec[fd] = 1;
-        else fd_close(table, (int)fd);
+    if (first > INT32_MAX) return 0;
+    for (int fd = fd_next_open(table, (int)first); fd >= 0 && (uint64_t)fd <= last; fd = fd_next_open(table, fd + 1)) {
+        if (flags & CLOSE_RANGE_CLOEXEC) fd_close_on_exec_set(table, fd, 1);
+        else fd_close(table, fd);
     }
     return 0;
 }
@@ -325,11 +332,11 @@ static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
     switch (command) {
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
-        if (argument >= FD_MAX) return -EINVAL;
+        if (argument >= fd_open_limit()) return -EINVAL;
         open_file_retain(file);
         return fd_install(table, file, (int)argument, command == F_DUPFD_CLOEXEC);
-    case F_GETFD: return table->close_on_exec[fd] ? FD_CLOEXEC : 0;
-    case F_SETFD: table->close_on_exec[fd] = (argument & FD_CLOEXEC) != 0; return 0;
+    case F_GETFD: return fd_close_on_exec_get(table, (int)fd) ? FD_CLOEXEC : 0;
+    case F_SETFD: fd_close_on_exec_set(table, (int)fd, (argument & FD_CLOEXEC) != 0); return 0;
     case F_GETFL: return file->status_flags;
     case F_SETFL:
         file->status_flags = (file->status_flags & ~(uint32_t)(O_APPEND | O_NONBLOCK)) |
@@ -348,8 +355,8 @@ static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
     open_file_t *file = fd_get(table, (int)fd);
     if (!file) return -EBADF;
     switch (request) {
-    case FIOCLEX:  table->close_on_exec[fd] = 1; return 0;
-    case FIONCLEX: table->close_on_exec[fd] = 0; return 0;
+    case FIOCLEX:  fd_close_on_exec_set(table, (int)fd, 1); return 0;
+    case FIONCLEX: fd_close_on_exec_set(table, (int)fd, 0); return 0;
     case FIONBIO: {
         int32_t nonblocking;
         if (get_user(nonblocking, argument) < 0) return -EFAULT;
@@ -389,23 +396,13 @@ static int64_t sys_pipe(uint64_t fds_address) { return sys_pipe2(fds_address, 0)
 
 /* ── stat family ─────────────────────────────────────────────────────── */
 
-static uint32_t default_permissions(uint32_t type) {
-    switch (type) {
-    case VFS_TYPE_DIR: return DEFAULT_DIRECTORY_PERMISSIONS;
-    case VFS_TYPE_LNK: return DEFAULT_LINK_PERMISSIONS;
-    case VFS_TYPE_CHR: return DEFAULT_DEVICE_PERMISSIONS;
-    case VFS_TYPE_REG: return DEFAULT_FILE_PERMISSIONS;
-    default:           return ANONYMOUS_FILE_PERMISSIONS;
-    }
-}
-
 static void fill_stat_from_vnode(struct stat *status, const vnode_t *vn) {
     memory_set(status, 0, sizeof(*status));
     status->st_dev     = vfs_device_number(vn);
     status->st_rdev    = vn->represented_device;
     status->st_ino     = vn->inode_number ? vn->inode_number : (uint64_t)vn;
     status->st_nlink   = vn->link_count;   /* 0 for unlinked and anonymous files, as on Linux */
-    status->st_mode    = vn->type | (vn->permissions ? vn->permissions : default_permissions(vn->type));
+    status->st_mode    = vfs_vnode_mode(vn);
     status->st_uid     = vn->uid;
     status->st_gid     = vn->gid;
     status->st_size    = (int64_t)vn->size;
@@ -491,12 +488,19 @@ static int64_t sys_statx(int64_t dirfd, uint64_t path, uint64_t flags, uint64_t 
     return copy_to_user(statx_address, extended, sizeof(*extended));
 }
 
+/* Without AT_EACCESS the walk and the check use the real IDs, as Linux do_faccessat does. */
 static int64_t sys_faccessat2(int64_t dirfd, uint64_t path, uint64_t mode, uint64_t flags) {
-    (void)mode;
-    vnode_t *vn;
+    if (mode & ~(uint64_t)ACCESS_MODE_MASK) return -EINVAL;
+    if (flags & ~(uint64_t)(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
+    credentials_t *saved = NULL;
+    int result = flags & AT_EACCESS ? 0 : linux_access_credentials_begin(&saved);
+    if (result < 0) return result;
+    vnode_t *vn = NULL;
     open_file_t *file;
-    int result = lookup_at(dirfd, path, flags, &vn, &file);
-    if (result == 0) vnode_release(vn);
+    result = lookup_at(dirfd, path, flags, &vn, &file);
+    if (result == 0 && vn && mode) result = vfs_permission(vn, (int)mode);
+    if (vn) vnode_release(vn);
+    if (saved) linux_access_credentials_end(saved);
     return result;
 }
 
@@ -564,7 +568,8 @@ static int change_directory(const char *path) {
     int result = vfs_lookup_dentry(path, 1, &dentry);
     if (result < 0) return result;
     if (dentry->vnode->type != VFS_TYPE_DIR) result = -ENOTDIR;
-    else result = dentry_path(dentry, linux_current_process()->current_directory, VFS_PATH_MAX);
+    else result = vfs_permission(dentry->vnode, VFS_MAY_EXEC);
+    if (result == 0) result = dentry_path(dentry, linux_current_process()->current_directory, VFS_PATH_MAX);
     dentry_release(dentry);
     return result;
 }
@@ -725,7 +730,8 @@ static int64_t sys_truncate(uint64_t path_address, int64_t length) {
     vnode_t *vn;
     result = vfs_lookup(path, &vn);
     if (result < 0) return result;
-    result = vn->type == VFS_TYPE_DIR ? -EISDIR : length < 0 ? -EINVAL : vfs_truncate(vn, (uint64_t)length);
+    result = vn->type == VFS_TYPE_DIR ? -EISDIR : length < 0 ? -EINVAL : vfs_permission(vn, VFS_MAY_WRITE);
+    if (result == 0) result = vfs_truncate(vn, (uint64_t)length);
     vnode_release(vn);
     return result;
 }
@@ -735,17 +741,16 @@ static int64_t sys_fchmodat(int64_t dirfd, uint64_t path, uint64_t mode) {
     open_file_t *file;
     int result = lookup_at(dirfd, path, RESOLVE_FLAGS_EMPTY, &vn, &file);
     if (result < 0) return result;
-    vn->permissions = (uint16_t)(mode & 07777);
+    result = linux_change_mode(vn, (uint32_t)mode);
     vnode_release(vn);
-    return 0;
+    return result;
 }
 
 static int64_t sys_chmod(uint64_t path, uint64_t mode) { return sys_fchmodat(AT_FDCWD, path, mode); }
 static int64_t sys_fchmod(int64_t fd, uint64_t mode) {
     open_file_t *file = current_file(fd);
     if (!file) return -EBADF;
-    if (file->vnode) file->vnode->permissions = (uint16_t)(mode & 07777);
-    return 0;
+    return file->vnode ? linux_change_mode(file->vnode, (uint32_t)mode) : 0;
 }
 
 static int64_t sys_fchownat(int64_t dirfd, uint64_t path, uint64_t owner, uint64_t group, uint64_t flags) {
@@ -754,10 +759,15 @@ static int64_t sys_fchownat(int64_t dirfd, uint64_t path, uint64_t owner, uint64
     int result = lookup_at(dirfd, path, flags, &vn, &file);
     if (result < 0) return result;
     if (!vn) return 0;
-    if ((uint32_t)owner != (uint32_t)-1) vn->uid = (uint32_t)owner;
-    if ((uint32_t)group != (uint32_t)-1) vn->gid = (uint32_t)group;
+    result = linux_change_owner(vn, (uint32_t)owner, (uint32_t)group);
     vnode_release(vn);
-    return 0;
+    return result;
+}
+
+static int64_t sys_fchown(int64_t fd, uint64_t owner, uint64_t group) {
+    open_file_t *file = current_file(fd);
+    if (!file) return -EBADF;
+    return file->vnode ? linux_change_owner(file->vnode, (uint32_t)owner, (uint32_t)group) : 0;
 }
 
 static int64_t sys_chown(uint64_t path, uint64_t owner, uint64_t group) {
@@ -780,14 +790,13 @@ static int64_t sys_utimensat(int64_t dirfd, uint64_t path, uint64_t times, uint6
         int result = lookup_at(dirfd, path, flags, &vn, &file);
         if (result < 0) return result;
     }
-    if (vn) vn->modification_time = linux_realtime_seconds();
+    int result = !vn || linux_owner_or_capable(vn) ? 0 : vfs_permission(vn, VFS_MAY_WRITE);
+    if (vn && result == 0) vn->modification_time = linux_realtime_seconds();
     vnode_release(vn);
-    return 0;
+    return result;
 }
 
 static int64_t sys_flock(int64_t fd, uint64_t operation) { return file_lock_flock(current_files(), (int)fd, (int)operation); }
-/* fchown: ownership is not enforced. */
-static int64_t sys_validate_descriptor(int64_t fd) { return current_file(fd) ? 0 : -EBADF; }
 /* fsync, fdatasync and syncfs commit the file's whole filesystem and flush the device cache. */
 int64_t open_file_sync(open_file_t *file) {
     if (!file->vnode) return 0;
@@ -840,7 +849,7 @@ void linux_register_file_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 90,  sys_chmod);
     SYSCALL(table, 91,  sys_fchmod);
     SYSCALL(table, 92,  sys_chown);
-    SYSCALL(table, 93,  sys_validate_descriptor);   /* fchown */
+    SYSCALL(table, 93,  sys_fchown);
     SYSCALL(table, 94,  sys_lchown);
     SYSCALL(table, 162, sys_sync);
     SYSCALL(table, 306, sys_fsync);                 /* syncfs */

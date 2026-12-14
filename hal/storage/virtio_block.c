@@ -7,8 +7,6 @@
 #include "../../kernel/sched/sched.h"
 #include <stddef.h>
 
-#define VIRTIO_BLOCK_DEVICE_TRANSITIONAL  0x1001
-#define VIRTIO_BLOCK_DEVICE_MODERN        0x1042
 #define VIRTIO_BLOCK_FEATURE_READ_ONLY    (1u << 5)
 #define VIRTIO_BLOCK_FEATURE_FLUSH        (1u << 9)
 
@@ -109,7 +107,7 @@ static int virtio_block_flush(block_device_t *device) {
 static int virtio_block_setup(const pci_device_t *pci_device, virtio_block_device_t *device, int64_t *features) {
     *features = virtio_transport_negotiate(&device->transport, VIRTIO_BLOCK_FEATURE_READ_ONLY | VIRTIO_BLOCK_FEATURE_FLUSH);
     if (*features < 0 || !virtio_transport_attach_interrupt(pci_device, &device->transport, virtio_block_interrupt, device)) return 0;
-    if (!dma_allocate(1, &device->request_page)) return 0;
+    if (!dma_allocate(1, DMA_LIMIT_64_BIT, &device->request_page)) return 0;
     if (virtio_transport_setup_queue(&device->transport, 0, VIRTQUEUE_ENTRIES, &device->queue)) return 1;
     dma_free(device->request_page.physical_address, 1);
     return 0;
@@ -146,10 +144,14 @@ static void virtio_block_initialize_device(const pci_device_t *pci_device) {
     block_device_register(&description);
 }
 
-void virtio_block_initialize(void) {
-    static const uint16_t device_ids[] = { VIRTIO_BLOCK_DEVICE_MODERN, VIRTIO_BLOCK_DEVICE_TRANSITIONAL };
-    for (unsigned id_index = 0; id_index < sizeof(device_ids) / sizeof(device_ids[0]); id_index++)
-        for (const pci_device_t *device = pci_find_next_by_ids(VIRTIO_PCI_VENDOR, device_ids[id_index], NULL); device;
-             device = pci_find_next_by_ids(VIRTIO_PCI_VENDOR, device_ids[id_index], device))
-            virtio_block_initialize_device(device);
+static int virtio_block_probe(device_t *device) {
+    virtio_block_initialize_device(virtio_pci_device_of(device));
+    return 0;
 }
+
+static const virtio_device_id_t virtio_block_identifiers[] = { VIRTIO_ID_BLOCK, 0 };
+static device_driver_t virtio_block_driver = {
+    .name = "virtio_blk", .bus = &virtio_bus_type, .identifiers = virtio_block_identifiers, .probe = virtio_block_probe,
+};
+
+void virtio_block_initialize(void) { driver_register(&virtio_block_driver); }

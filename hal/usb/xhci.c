@@ -4,11 +4,13 @@
 #include "platform/serial.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/vmm.h"
-#include "../../kernel/mm/dma.h"
+#include "mm/dma.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/sched/sched.h"
 #include "platform/system_timer.h"
 #include <stddef.h>
+
+#define ENODEV 19
 
 extern volatile uint64_t tick_count;
 
@@ -35,6 +37,7 @@ extern volatile uint64_t tick_count;
 #define XHCI_CAPABILITY_HCCPARAMS1   0x10
 #define XHCI_CAPABILITY_DOORBELL     0x14
 #define XHCI_CAPABILITY_RUNTIME      0x18
+#define XHCI_HCCPARAMS1_ADDRESS_64   (1u << 0)   /* AC64: 64-bit DMA addresses */
 #define XHCI_HCCPARAMS1_CONTEXT_64   (1u << 2)
 #define XHCI_HCCPARAMS1_PORT_POWER   (1u << 3)
 
@@ -174,6 +177,7 @@ typedef struct {
 } xhci_slot_t;
 
 struct xhci_controller {
+    device_t *device;
     volatile uint8_t *capability_registers;
     volatile uint8_t *operational_registers;
     volatile uint8_t *interrupter_registers;
@@ -181,6 +185,7 @@ struct xhci_controller {
     uint8_t  slot_count;
     uint8_t  port_count;
     uint32_t context_size;
+    uint64_t dma_limit;                 /* DMA_LIMIT_64_BIT with HCCPARAMS1.AC64, else DMA_LIMIT_32_BIT */
     uint64_t *device_context_base_array;
     xhci_ring_t command_ring;
     volatile xhci_trb_t *event_ring;
@@ -234,9 +239,9 @@ static void memory_zero(void *destination, size_t length) {
     while (length--) *bytes++ = 0;
 }
 
-void *xhci_dma_allocate(uint64_t page_count, uint64_t *physical_out) {
+void *xhci_dma_allocate(const xhci_controller_t *controller, uint64_t page_count, uint64_t *physical_out) {
     dma_buffer_t buffer;
-    if (!dma_allocate(page_count, &buffer)) return NULL;
+    if (!dma_allocate(page_count, controller->dma_limit, &buffer)) return NULL;
     *physical_out = buffer.physical_address;
     return buffer.virtual_address;
 }
@@ -269,8 +274,8 @@ static xhci_slot_t *slot_lookup(xhci_controller_t *controller, uint8_t slot_id) 
 
 /* ── Rings ────────────────────────────────────────────────────────────────── */
 
-static int ring_create(xhci_ring_t *ring) {
-    ring->trbs = xhci_dma_allocate(1, &ring->physical_address);
+static int ring_create(const xhci_controller_t *controller, xhci_ring_t *ring) {
+    ring->trbs = xhci_dma_allocate(controller, 1, &ring->physical_address);
     if (!ring->trbs) return -1;
     ring->enqueue_index = 0;
     ring->cycle_state = TRB_CYCLE;
@@ -531,11 +536,11 @@ static int scratchpad_create(xhci_controller_t *controller) {
     uint32_t count = scratchpad_count(controller);
     if (count == 0) return 0;
     uint64_t array_physical;
-    uint64_t *array = xhci_dma_allocate(scratchpad_array_pages(count), &array_physical);
+    uint64_t *array = xhci_dma_allocate(controller, scratchpad_array_pages(count), &array_physical);
     if (!array) return -1;
     for (uint32_t index = 0; index < count; index++) {
         uint64_t buffer_physical;
-        if (!xhci_dma_allocate(1, &buffer_physical)) {
+        if (!xhci_dma_allocate(controller, 1, &buffer_physical)) {
             scratchpad_free(array_physical, index, count);
             return -1;
         }
@@ -547,12 +552,12 @@ static int scratchpad_create(xhci_controller_t *controller) {
 
 static int rings_create(xhci_controller_t *controller) {
     uint64_t base_array_physical = 0, segment_table_physical = 0;
-    controller->device_context_base_array = xhci_dma_allocate(1, &base_array_physical);
-    xhci_event_ring_segment_t *segment_table = xhci_dma_allocate(1, &segment_table_physical);
-    controller->event_ring = xhci_dma_allocate(1, &controller->event_ring_physical);
+    controller->device_context_base_array = xhci_dma_allocate(controller, 1, &base_array_physical);
+    xhci_event_ring_segment_t *segment_table = xhci_dma_allocate(controller, 1, &segment_table_physical);
+    controller->event_ring = xhci_dma_allocate(controller, 1, &controller->event_ring_physical);
     int ready = controller->device_context_base_array && segment_table && controller->event_ring;
     int scratchpad_ready = ready && scratchpad_create(controller) == 0;
-    if (!scratchpad_ready || ring_create(&controller->command_ring) != 0) {
+    if (!scratchpad_ready || ring_create(controller, &controller->command_ring) != 0) {
         uint32_t count = scratchpad_count(controller);
         if (scratchpad_ready && count) scratchpad_free(controller->device_context_base_array[0], count, count);
         if (controller->device_context_base_array) dma_free(base_array_physical, 1);
@@ -603,6 +608,7 @@ static int controller_start(xhci_controller_t *controller, const pci_device_t *d
     if (!pci_read_bar(device, 0, &bar) || bar.is_io_space) return -1;
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     volatile uint8_t *base = (volatile uint8_t *)vmm_map_mmio(bar.address, bar.size);
+    if (!base) return -1;
     controller->capability_registers = base;
     controller->operational_registers = base + (register_read32(base, XHCI_CAPABILITY_LENGTH) & 0xFF);
     controller->interrupter_registers = base + (register_read32(base, XHCI_CAPABILITY_RUNTIME) & ~0x1Fu) + XHCI_RUNTIME_INTERRUPTER0;
@@ -612,7 +618,9 @@ static int controller_start(xhci_controller_t *controller, const pci_device_t *d
     uint8_t slot_limit = (uint8_t)structural;
     controller->slot_count = slot_limit < XHCI_MAXIMUM_SLOTS ? slot_limit : XHCI_MAXIMUM_SLOTS;
     controller->port_count = (uint8_t)(structural >> 24);
-    controller->context_size = (register_read32(base, XHCI_CAPABILITY_HCCPARAMS1) & XHCI_HCCPARAMS1_CONTEXT_64) ? 64 : 32;
+    uint32_t capability_parameters = register_read32(base, XHCI_CAPABILITY_HCCPARAMS1);
+    controller->context_size = (capability_parameters & XHCI_HCCPARAMS1_CONTEXT_64) ? 64 : 32;
+    controller->dma_limit = (capability_parameters & XHCI_HCCPARAMS1_ADDRESS_64) ? DMA_LIMIT_64_BIT : DMA_LIMIT_32_BIT;
 
     take_ownership_from_firmware(controller);
     if (controller_reset(controller) != 0) { serial_puts("[xHCI] reset failed\n"); return -1; }
@@ -639,18 +647,30 @@ static int controller_start(xhci_controller_t *controller, const pci_device_t *d
     return 0;
 }
 
+static int xhci_probe(device_t *device) {
+    if (controllers_ready >= XHCI_MAXIMUM_CONTROLLERS) return -ENODEV;
+    xhci_controller_t *controller = &controllers[controllers_ready];
+    memory_zero(controller, sizeof(*controller));
+    if (controller_start(controller, pci_device_of(device)) != 0) return -ENODEV;
+    controller->device = device;
+    controllers_ready++;
+    return 0;
+}
+
+static const pci_device_id_t xhci_identifiers[] = {
+    PCI_CLASS_INTERFACE_ENTRY(XHCI_PCI_CLASS_SERIAL_BUS, XHCI_PCI_SUBCLASS_USB, XHCI_PCI_INTERFACE_XHCI), PCI_TABLE_END,
+};
+static device_driver_t xhci_driver = { .name = "xhci_hcd", .bus = &pci_bus_type, .identifiers = xhci_identifiers, .probe = xhci_probe };
+
 int xhci_initialize(void) {
-    const pci_device_t *device = NULL;
-    while ((device = pci_find_next_by_class(XHCI_PCI_CLASS_SERIAL_BUS, XHCI_PCI_SUBCLASS_USB, device))) {
-        if (device->programming_interface != XHCI_PCI_INTERFACE_XHCI || controllers_ready >= XHCI_MAXIMUM_CONTROLLERS) continue;
-        xhci_controller_t *controller = &controllers[controllers_ready];
-        memory_zero(controller, sizeof(*controller));
-        if (controller_start(controller, device) == 0) controllers_ready++;
-    }
+    driver_register(&xhci_driver);
     return controllers_ready;
 }
 
 int xhci_controller_count(void) { return controllers_ready; }
+
+device_t *xhci_controller_device(const xhci_controller_t *controller) { return controller->device; }
+int xhci_controller_number(const xhci_controller_t *controller) { return (int)(controller - controllers) + 1; }
 
 xhci_controller_t *xhci_controller_at(int index) {
     return (index >= 0 && index < controllers_ready) ? &controllers[index] : NULL;
@@ -741,9 +761,9 @@ uint8_t xhci_device_create(xhci_controller_t *controller, const xhci_device_loca
     controller->slots[slot_id] = slot;
     slot->speed = location->speed;
     slot->highest_endpoint_index = 1;
-    slot->device_context = xhci_dma_allocate(1, &slot->device_context_physical);
-    slot->input_context = xhci_dma_allocate(1, &slot->input_context_physical);
-    if (!slot->device_context || !slot->input_context || ring_create(&slot->endpoints[1].ring) != 0) {
+    slot->device_context = xhci_dma_allocate(controller, 1, &slot->device_context_physical);
+    slot->input_context = xhci_dma_allocate(controller, 1, &slot->input_context_physical);
+    if (!slot->device_context || !slot->input_context || ring_create(controller, &slot->endpoints[1].ring) != 0) {
         xhci_device_destroy(controller, slot_id);
         return 0;
     }
@@ -816,7 +836,7 @@ int xhci_endpoint_configure(xhci_controller_t *controller, uint8_t slot_id, uint
     uint8_t endpoint_index = endpoint_index_of(endpoint_address);
     if (!slot || endpoint_index < 2) return -1;
     xhci_endpoint_t *endpoint = &slot->endpoints[endpoint_index];
-    if (!endpoint->ring.trbs && ring_create(&endpoint->ring) != 0) return -1;
+    if (!endpoint->ring.trbs && ring_create(controller, &endpoint->ring) != 0) return -1;
     if (endpoint_index > slot->highest_endpoint_index) slot->highest_endpoint_index = endpoint_index;
 
     uint8_t transfer_type = attributes & 0x3;

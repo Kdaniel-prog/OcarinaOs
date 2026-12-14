@@ -14,11 +14,13 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "drm_thread_stress.h"
+#include "ntsync_uapi.h"
 
 #define ITERATIONS                  200
 #define WARM_UP_ITERATIONS          2
@@ -31,6 +33,7 @@
 #define PAGE_SIZE                   4096
 #define ANONYMOUS_PAGES             16
 #define MEMFD_PAGES                 4
+#define RESERVATION_BYTES           (1UL << 40)
 #define MESSAGE_BYTES               64
 #define DUMB_WIDTH                  64
 #define DUMB_HEIGHT                 64
@@ -38,6 +41,8 @@
 #define EXEC_CHILD_STATUS           3
 #define TEXT_CAPACITY               4096
 #define STRESS_ROUNDS               2
+#define GROWN_DESCRIPTOR            1000   /* below the default soft RLIMIT_NOFILE, past the 64 slots of a new table */
+#define LEAK_TEST_CGROUP            "/sys/fs/cgroup/leak-test"
 
 typedef struct {
     long available_kilobytes;
@@ -172,6 +177,8 @@ static void exercise_mappings(void) {
     check(anonymous != MAP_FAILED, "anonymous mmap");
     if (anonymous != MAP_FAILED) {
         for (int page = 0; page < ANONYMOUS_PAGES; page++) anonymous[page * PAGE_SIZE] = (char)page;
+        check(mlock(anonymous, PAGE_SIZE) == 0 && munlock(anonymous, PAGE_SIZE) == 0, "mlock");
+        check(madvise(anonymous, ANONYMOUS_PAGES * PAGE_SIZE, MADV_FREE) == 0, "MADV_FREE");
         check(munmap(anonymous, ANONYMOUS_PAGES * PAGE_SIZE) == 0, "munmap");
     }
     int file = open(self_path, O_RDONLY | O_CLOEXEC);
@@ -187,6 +194,25 @@ static void exercise_mappings(void) {
         check(munmap(shared, MEMFD_PAGES * PAGE_SIZE) == 0, "memfd munmap");
     }
     if (memory_file >= 0) close(memory_file);
+}
+
+/* A Wine-style 1 TiB PROT_NONE reservation: pages committed inside it, discarded, moved by mremap, inherited by fork. */
+static void exercise_reservation(void) {
+    char *reservation = mmap(NULL, RESERVATION_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    check(reservation != MAP_FAILED, "1 TiB PROT_NONE reservation");
+    if (reservation == MAP_FAILED) return;
+    char *committed = reservation + RESERVATION_BYTES / 2;
+    size_t length = ANONYMOUS_PAGES * PAGE_SIZE;
+    check(mprotect(committed, length, PROT_READ | PROT_WRITE) == 0, "mprotect inside the reservation");
+    memset(committed, 1, length);
+    check(madvise(committed, PAGE_SIZE, MADV_DONTNEED) == 0 && committed[0] == 0, "MADV_DONTNEED");
+    char *moved = mremap(committed, length, 2 * length, MREMAP_MAYMOVE);
+    check(moved != MAP_FAILED && moved[PAGE_SIZE] == 1, "mremap move");
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    check(child > 0 && waitpid(child, NULL, 0) == child, "fork with a 1 TiB reservation");
+    if (moved != MAP_FAILED) check(munmap(moved, 2 * length) == 0, "munmap of the moved pages");
+    check(munmap(reservation, RESERVATION_BYTES) == 0, "munmap of the reservation");
 }
 
 /* A process that opens the card itself is another DRM client: the parent's fake offset is EACCES for it (Linux drm_gem_mmap). */
@@ -226,12 +252,39 @@ static void exercise_drm(int card) {
     check(ioctl(card, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy) == 0, "DRM DESTROY_DUMB");
 }
 
+/* COMPAT-4 and cgroup objects: a grown descriptor table in a child, ntsync objects and a wait, a cgroup made and removed. */
+static void exercise_gaming(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        int file = open(self_path, O_RDONLY | O_CLOEXEC);
+        _exit(file >= 0 && dup2(file, GROWN_DESCRIPTOR) == GROWN_DESCRIPTOR ? 0 : 1);
+    }
+    int status = 0;
+    check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "descriptor table grown in a child");
+    int device = open("/dev/ntsync", O_RDONLY | O_CLOEXEC);
+    struct ntsync_sem_args semaphore_arguments = { .count = 1, .max = 1 };
+    struct ntsync_event_args event_arguments = { .manual = 1 };
+    int objects[2] = { device >= 0 ? ioctl(device, NTSYNC_IOC_CREATE_SEM, &semaphore_arguments) : -1,
+                       device >= 0 ? ioctl(device, NTSYNC_IOC_CREATE_EVENT, &event_arguments) : -1 };
+    struct ntsync_wait_args wait = { .objs = (uintptr_t)objects, .count = 2, .owner = 1 };
+    check(objects[0] >= 0 && objects[1] >= 0 && ioctl(device, NTSYNC_IOC_WAIT_ANY, &wait) == 0 && wait.index == 0,
+          "ntsync semaphore, event and WAIT_ANY");
+    for (int index = 0; index < 2; index++) if (objects[index] >= 0) close(objects[index]);
+    if (device >= 0) close(device);
+    char text[TEXT_CAPACITY];
+    check(mkdir(LEAK_TEST_CGROUP, 0755) == 0 && read_text(LEAK_TEST_CGROUP "/cgroup.events", text, sizeof(text)) > 0 &&
+          rmdir(LEAK_TEST_CGROUP) == 0, "cgroup mkdir, read, rmdir");
+}
+
 static void exercise(int card) {
     exercise_processes();
     exercise_descriptors();
     exercise_network();
     exercise_locks();
     exercise_mappings();
+    exercise_reservation();
+    exercise_gaming();
     if (card >= 0) {
         exercise_drm(card);
         check(drm_thread_stress(card, STRESS_ROUNDS) == 0, "DRM thread stress");

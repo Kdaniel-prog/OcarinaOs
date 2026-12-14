@@ -12,6 +12,7 @@ uint32_t local_apic_bootstrap_id(void);   /* destination of IOAPIC and MSI inter
 void     local_apic_end_of_interrupt(void);
 
 void     local_apic_send_ipi(uint32_t destination_apic_id, uint8_t vector);
+void     local_apic_send_nmi(uint32_t destination_apic_id);   /* reaches a CPU even with interrupts off (panic, kexec) */
 
 /* Calibration: count down from the maximum (divide by 16, interrupt masked) and read how far it got. */
 void     local_apic_timer_start_counting(void);
@@ -21,3 +22,7 @@ uint32_t local_apic_timer_elapsed_counts(void);
 void     local_apic_timer_set_one_shot(uint8_t vector, int tsc_deadline_mode);
 void     local_apic_timer_arm_counts(uint32_t counts);
 void     local_apic_timer_arm_tsc_deadline(uint64_t tsc_value);
+
+/* The calling CPU's LVT thermal sensor entry (Intel SDM vol. 3 section 11.5.1): firmware's setting, then the throttle interrupt. */
+uint32_t local_apic_thermal_entry(void);
+void     local_apic_set_thermal_entry(uint32_t entry);

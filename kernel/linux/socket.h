@@ -1,10 +1,10 @@
-/* kernel/linux/socket.h — socket families (AF_INET, AF_NETLINK) behind the socket syscalls (see docs/linux-abi.md, "Sockets"). */
+/* kernel/linux/socket.h — socket families (AF_INET, AF_INET6, AF_NETLINK, AF_PACKET) behind the socket syscalls (see docs/linux-abi.md, "Sockets"). */
 #pragma once
 #include <stdint.h>
 #include "task.h"
 
 #define SOCKET_ADDRESS_MAXIMUM 128   /* sizeof(struct sockaddr_storage) */
-#define SOCKET_OPTION_MAXIMUM  256   /* longest option value the families take */
+#define SOCKET_OPTION_MAXIMUM  320   /* longest option value the families take (struct tcp_info) */
 #define TRANSMIT_QUEUE_LENGTH  1000  /* Linux default txqueuelen, reported for every interface */
 
 /* A socket address in kernel memory and its length in bytes. */
@@ -12,6 +12,7 @@ typedef struct socket_address {
     union {
         uint16_t           family;
         struct sockaddr_in inet;
+        struct sockaddr_in6 inet6;
         struct sockaddr_un local;
         uint8_t            bytes[SOCKET_ADDRESS_MAXIMUM];
     };
@@ -80,7 +81,9 @@ int64_t  socket_wait(open_file_t *file, int (*ready)(open_file_t *file), int fla
 int64_t  network_interface_ioctl(uint64_t request, uint64_t argument);
 
 /* Family constructors: 0 and *file, or a negative errno. */
-int inet_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
+/* What socket(2) asked for. */
+typedef struct { int domain, type, protocol; uint32_t status_flags; } socket_request_t;
+int inet_socket_create(const socket_request_t *request, open_file_t **file);
 int netlink_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
 
 /* socket_syscalls.c: the socket calls on an open file, for io_uring (fixed files have no descriptor); -ENOTSOCK otherwise. */
@@ -100,3 +103,6 @@ int64_t socket_connect(open_file_t *file, uint64_t user_address, uint64_t length
 int64_t socket_accept(open_file_t *file, const socket_accept_t *request, open_file_t **accepted);
 int64_t socket_send(const socket_transfer_t *transfer);
 int64_t socket_receive(const socket_transfer_t *transfer);
+int packet_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file);
+/* Kernel uevent (kernel/device/uevent.c) to every NETLINK_KOBJECT_UEVENT socket in group 1. */
+void netlink_kobject_uevent_broadcast(const void *message, uint32_t length);

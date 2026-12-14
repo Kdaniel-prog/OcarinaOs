@@ -28,6 +28,7 @@ int hpet_initialize(void) {
     uint64_t physical_address = acpi_platform()->hpet_physical_address;
     if (!physical_address) return 0;
     hpet_registers = (volatile uint64_t *)vmm_map_mmio(physical_address, HPET_REGISTER_WINDOW);
+    if (!hpet_registers) return 0;
     uint64_t capabilities = hpet_read(HPET_REGISTER_CAPABILITIES);
     counter_period_femtoseconds = capabilities >> HPET_PERIOD_SHIFT;
     if (!(capabilities & HPET_CAPABILITY_64_BIT_COUNTER) || !counter_period_femtoseconds ||

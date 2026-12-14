@@ -5,6 +5,7 @@
 /* Linux values (linux/netlink.h). */
 #define NETLINK_ROUTE           0
 #define NETLINK_KOBJECT_UEVENT  15
+#define NETLINK_KOBJECT_UEVENT_GROUP 1   /* Linux sends kernel uevents to group 1 only */
 #define NETLINK_GENERIC         16
 #define NLMSG_ERROR             2
 #define NLMSG_DONE              3
@@ -49,6 +50,13 @@ void     netlink_nest_end(netlink_message_t *message, uint32_t start);
 void     netlink_message_finish(netlink_message_t *message);
 /* The first attribute of the given type after a family header of family_length bytes, NULL if absent or malformed. */
 const struct nlattr *netlink_attribute_find(const struct nlmsghdr *request, uint32_t family_length, uint16_t type);
+/* A request and the size of its family header, for reading attributes. */
+typedef struct {
+    const struct nlmsghdr *header;
+    uint32_t               family_length;
+} netlink_request_view_t;
+/* 1 and the value copied, 0 when the attribute is absent, -EINVAL when it is shorter than length. */
+int netlink_attribute_copy(const netlink_request_view_t *view, uint16_t type, void *value, uint32_t length);
 
 /* Queues one datagram for the socket bound to port_id: 0, -ECONNREFUSED (no such socket) or -EAGAIN (its buffer is full). */
 int netlink_socket_unicast(int protocol, uint32_t port_id, const void *data, uint32_t length);

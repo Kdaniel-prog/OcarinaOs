@@ -49,6 +49,6 @@ void route_remove_by_protocol(network_interface_t *interface, uint8_t protocol);
 int  route_count(void);
 const route_t *route_at(int position);
 
-/* RFC 1191 path MTU: the smallest of the interface MTU and a learned value (expires after 10 minutes). */
-uint32_t route_path_mtu(ip4_t destination, const network_interface_t *interface);
-void     route_learn_path_mtu(ip4_t destination, uint32_t mtu);
+/* RFC 1191 and RFC 8201 path MTU of either IP version: the smallest of the interface MTU and a learned value (expires after 10 minutes). */
+uint32_t route_path_mtu(const ip6_t *destination, const network_interface_t *interface);
+void     route_learn_path_mtu(const ip6_t *destination, uint32_t mtu);

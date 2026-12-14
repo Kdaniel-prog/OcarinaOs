@@ -21,12 +21,12 @@ typedef struct __attribute__((packed)) {
     uint16_t sequence;       /* echo; next-hop MTU for fragmentation needed */
 } icmp_header_t;
 
-/* An error that ICMP reports to a transport protocol about one of its datagrams. */
+/* An error that ICMP or ICMPv6 reports to a transport protocol about one of its datagrams. */
 typedef struct {
     int      error;          /* positive errno */
     int      fatal;          /* hard error: aborts a connection being opened */
-    uint32_t path_mtu;       /* fragmentation needed: the new MTU, else 0 */
-    ip4_t    source, destination;
+    uint32_t path_mtu;       /* fragmentation needed or packet too big: the new MTU, else 0 */
+    ip6_t    source, destination;   /* IPv4 addresses mapped */
     uint16_t source_port, destination_port;
 } icmp_transport_error_t;
 
