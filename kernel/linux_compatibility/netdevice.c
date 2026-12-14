@@ -6,6 +6,7 @@
 #include <linux/notifier.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/random.h>
 #include <net/net_namespace.h>
 #include <net/netns/generic.h>
 #include <net/gro.h>
@@ -649,4 +650,18 @@ void netif_tx_stop_all_queues(struct net_device *dev)
 {
     for (unsigned int index = 0; index < dev->num_tx_queues; index++)
         netif_tx_stop_queue(netdev_get_tx_queue(dev, index));
+}
+
+/* The key is random per boot and shared by every device, as in Linux. */
+u8 netdev_rss_key[NETDEV_RSS_KEY_LEN] __read_mostly;
+
+void netdev_rss_key_fill(void *buffer, size_t length)
+{
+    static bool seeded;
+    BUG_ON(length > sizeof(netdev_rss_key));
+    if (!seeded) {
+        get_random_bytes(netdev_rss_key, sizeof(netdev_rss_key));
+        seeded = true;
+    }
+    memcpy(buffer, netdev_rss_key, length);
 }

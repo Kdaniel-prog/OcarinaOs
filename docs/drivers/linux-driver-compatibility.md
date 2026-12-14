@@ -367,13 +367,26 @@ framebuffer.
     `detach`, upstream `lib/sort.c` and `lib/bcd.c`. Neither driver reference-counts pages: received frames are
     copied into new skbs.
   - `iwlwifi` + `iwlmvm` (Intel 7000 to AX210) and `mt76` (MT7921E) still only compile
-    (`make linux-compatibility-wifi-drivers`, smoke build step). **Blocker:** their receive paths need a real
-    `struct page` with a reference count. iwlwifi splits pages between receive buffers with `get_page`/`put_page`,
-    mt76 recycles pages through `page_pool` (it selects `CONFIG_PAGE_POOL`), and skb page fragments are released with
-    `put_page`. The shim's `struct page *` is only a handle (see the mapping table). Next step: a lazily populated
-    `vmemmap` for the pages the shim allocates (stage 2.2 "real `struct page` array", shared with the GPU drivers),
-    then page pools and skb fragments on it, then their other missing symbols (`kthread_*`, `dma_pool_*`, `pcim_*`,
-    `pci_get_device`, `seq_file`, about 50 in total on 2026-12-14).
+    (`make linux-compatibility-wifi-drivers`, smoke build step). Done 2026-12-14 (part a): every symbol they need
+    except three is in the shim. The shim gained `kthread.c` (`kthread_create_on_node`, `kthread_stop`, `kthread_park`,
+    `kthread_unpark`, `kthread_parkme`, `kthread_should_*`; the thread is created asleep and starts at `wake_up_process`;
+    `kthread_stop` needs the thread alive, as in Linux without `get_task_struct`), `sched_set_fifo_low` (EEVDF has no
+    real-time class, so the thread gets nice -20), `seq_file.c` (`seq_printf`, `seq_putc`, `seq_write`, `simple_attr_open`;
+    no debugfs exists, so only the output helpers are real), `dma_pool_*` and `dmam_*` (O(1) blocks with a free list
+    inside each block, coherent pages from `dma_alloc_attrs`, boundary honoured), `dma_map_sg_attrs`, PCI hot remove
+    and rescan (`pci_stop_and_remove_bus_device`, `pci_rescan_bus`, `device_reprobe`; devices are kept by OcarinaOs PCI
+    index, so `pci_get_device`/`pci_get_slot` only see devices delegated to Linux drivers), `pci_reset_function` (PCIe
+    FLR with the config header restored), `pci_assign_resource` (rewrites a BAR from the resource read at discovery),
+    `pcim_iomap*` (a rescan maps a BAR again and the MMIO window has no unmap, so each reprobe leaks one mapping),
+    `pci_pme_capable`, `kobject_uevent_env` (there is no uevent listener, the event is dropped as in Linux without one),
+    `dump_stack` (names the task and the call site; there is no unwinder), `firmware_request_nowarn`, `devm_kasprintf`,
+    `kvmemdup`, `ns_to_timespec64`, `ktime_get_coarse_with_offset`, `netdev_rss_key_fill`, `napi_consume_skb`,
+    `__skb_pad`, `tasklet_init`, and upstream `lib/bsearch.c`, `lib/hexdump.c`, `lib/iomap_copy.c`.
+    **Still missing for part b (they need a real `struct page` with a reference count):** `page_pool_create`,
+    `page_pool_alloc_frag` (mt76 recycles receive pages) and `napi_build_skb` (its head is a page-pool or page-frag
+    buffer, freed with `page_frag_free`). Next step: a lazily populated `vmemmap` for the pages the shim allocates
+    (stage 2.2 "real `struct page` array", shared with the GPU drivers), then page pools, `get_page`/`put_page`
+    and skb fragments on it; after that link both drivers and add their PCI IDs to `delegated_devices[]`.
   - Every driver needs its firmware (ticket 1.4); iwlwifi also needs MSI-X with several vectors (ticket 1.3).
 
 ### Real-hardware test procedure (ticket 3.6)

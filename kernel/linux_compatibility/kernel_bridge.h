@@ -45,6 +45,8 @@ void          linux_compatibility_thread_set_task(void *task);
 void          linux_compatibility_thread_block(unsigned long wake_tick);
 void          linux_compatibility_thread_wake(void *thread);
 void          linux_compatibility_thread_yield(void);
+/* Nice value -20..19 of a thread (EEVDF weight; there are no real-time classes). */
+void          linux_compatibility_thread_set_nice(void *thread, int nice);
 
 int           linux_compatibility_pci_device_count(void);
 void          linux_compatibility_pci_location(int index, linux_compatibility_pci_location_t *location);

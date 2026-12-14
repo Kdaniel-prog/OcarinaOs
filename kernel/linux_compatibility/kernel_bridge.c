@@ -128,6 +128,10 @@ void linux_compatibility_thread_yield(void) {
     sched_yield();
 }
 
+void linux_compatibility_thread_set_nice(void *thread, int nice) {
+    sched_set_nice(thread, nice);
+}
+
 int linux_compatibility_pci_device_count(void) {
     return pci_device_count();
 }

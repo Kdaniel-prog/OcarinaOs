@@ -245,6 +245,26 @@ int pskb_expand_head(struct sk_buff *skb, int new_headroom, int new_tailroom, gf
     return 0;
 }
 
+/* Linear data only, so Linux's skb_linearize step is not needed. */
+int __skb_pad(struct sk_buff *skb, int pad, bool free_on_error)
+{
+    int missing = max(pad - (int)skb_tailroom(skb), 0);
+    int error = skb_cloned(skb) || missing ? pskb_expand_head(skb, 0, missing, GFP_ATOMIC) : 0;
+    if (!error) {
+        memset(skb->data + skb->len, 0, pad);
+        return 0;
+    }
+    if (free_on_error)
+        kfree_skb(skb);
+    return error;
+}
+
+void napi_consume_skb(struct sk_buff *skb, int budget)
+{
+    (void)budget;
+    sk_skb_reason_drop(NULL, skb, SKB_CONSUMED);
+}
+
 int skb_ensure_writable(struct sk_buff *skb, unsigned int write_length)
 {
     if (write_length > skb->len)

@@ -386,9 +386,9 @@ if [ -f third_party/linux/source/.fetched ] && make linux-compatibility-fetch >/
         report PASS "Linux 6.18 virtio drivers and Wi-Fi stack build against the shim"
         linux_compatibility_available=1
         if make -j"$(nproc)" linux-compatibility-wifi-drivers >"$work_directory/wifi_drivers.log" 2>&1; then
-            report PASS "iwlwifi and mt76 build against the shim (not linked: they need a real struct page)"
+            report PASS "iwlwifi and mt76 build against the shim (not linked: page_pool_create, page_pool_alloc_frag and napi_build_skb need a real struct page)"
         else
-            report FAIL "iwlwifi and mt76 build against the shim (not linked: they need a real struct page)"
+            report FAIL "iwlwifi and mt76 build against the shim (not linked: page_pool_create, page_pool_alloc_frag and napi_build_skb need a real struct page)"
             grep -E 'error' "$work_directory/wifi_drivers.log" | head -20
         fi
     else

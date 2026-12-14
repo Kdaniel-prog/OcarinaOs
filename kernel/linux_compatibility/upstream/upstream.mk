@@ -14,7 +14,7 @@ LINUX_UPSTREAM_SPARSE_PATHS := /COPYING /Makefile /include/ /arch/x86/include/ \
                                /lib/iomap.c /drivers/pci/iomap.c /drivers/pci/pci.h /lib/idr.c /lib/xarray.c /lib/radix-tree.[ch] \
                                /lib/scatterlist.c /lib/refcount.c /lib/find_bit.c /lib/bitmap.c /lib/hweight.c \
                                /lib/nlattr.c /lib/rhashtable.c /lib/rbtree.c /lib/timerqueue.c /lib/ctype.c /lib/ratelimit.c /lib/math/gcd.c \
-                               /lib/sort.c /lib/bcd.c /lib/crypto/aes.c /lib/crypto/aesgcm.c /lib/crypto/gf128mul.c /lib/crypto/arc4.c /lib/crypto/utils.c /lib/crypto/memneq.c \
+                               /lib/sort.c /lib/bsearch.c /lib/hexdump.c /lib/iomap_copy.c /lib/bcd.c /lib/crypto/aes.c /lib/crypto/aesgcm.c /lib/crypto/gf128mul.c /lib/crypto/arc4.c /lib/crypto/utils.c /lib/crypto/memneq.c \
                                /lib/crc/crc32-main.c /lib/crc/gen_crc32table.c \
                                /drivers/virtio/ /drivers/char/hw_random/virtio-rng.c \
                                /net/wireless/ /net/mac80211/ /drivers/net/wireless/virtual/mac80211_hwsim.[ch] \
@@ -23,7 +23,7 @@ LINUX_UPSTREAM_SPARSE_PATHS := /COPYING /Makefile /include/ /arch/x86/include/ \
 LINUX_UPSTREAM_SOURCES := lib/iomap.c drivers/pci/iomap.c lib/idr.c lib/xarray.c lib/radix-tree.c \
                           lib/scatterlist.c lib/refcount.c lib/find_bit.c lib/bitmap.c lib/hweight.c \
                           lib/nlattr.c lib/rhashtable.c lib/rbtree.c lib/timerqueue.c lib/ctype.c lib/ratelimit.c lib/math/gcd.c \
-                          lib/sort.c lib/bcd.c lib/crypto/aes.c lib/crypto/aesgcm.c lib/crypto/gf128mul.c lib/crypto/arc4.c lib/crypto/utils.c lib/crypto/memneq.c lib/crc/crc32-main.c \
+                          lib/sort.c lib/bsearch.c lib/hexdump.c lib/iomap_copy.c lib/bcd.c lib/crypto/aes.c lib/crypto/aesgcm.c lib/crypto/gf128mul.c lib/crypto/arc4.c lib/crypto/utils.c lib/crypto/memneq.c lib/crc/crc32-main.c \
                           drivers/virtio/virtio.c drivers/virtio/virtio_anchor.c drivers/virtio/virtio_ring.c \
                           drivers/virtio/virtio_pci_common.c drivers/virtio/virtio_pci_modern.c \
                           drivers/virtio/virtio_pci_modern_dev.c drivers/char/hw_random/virtio-rng.c
@@ -42,7 +42,7 @@ LINUX_UPSTREAM_COMBINED := $(LINUX_UPSTREAM_OUTPUT)/linux.o
 LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/shim/, \
             memory.o string.o format.o printk.o random.o scheduling.o rcu.o timer.o interrupt.o workqueue.o \
             time.o device.o pci.o io.o dma.o firmware.o hw_random.o notifier.o skbuff.o netdevice.o napi.o netlink.o crypto.o \
-            module.o)
+            module.o kthread.o seq_file.o)
 
 # Search order of Kbuild's LINUXINCLUDE; the shim's include/ comes first so it can replace single arch headers.
 LINUX_UPSTREAM_INCLUDE_DIRECTORIES := $(LINUX_UPSTREAM_SOURCE)/arch/x86/include \
@@ -66,7 +66,7 @@ LINUX_UPSTREAM_CFLAGS  := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wno-pointer-sign 
 .PHONY: linux-compatibility-fetch linux-compatibility-iso linux-compatibility-wifi-drivers
 
 # Real Wi-Fi drivers; kbuild_objects.sh reads their Kbuild Makefiles. rtw88 and rtw89 are linked into the ISO; iwlwifi
-# and mt76 only compile, because they need a real struct page (ticket 3.6).
+# and mt76 only compile: page_pool_create, page_pool_alloc_frag and napi_build_skb need a real struct page (ticket 3.6).
 LINUX_LINKED_WIFI_DRIVER_DIRECTORIES   := drivers/net/wireless/realtek/rtw88 drivers/net/wireless/realtek/rtw89
 LINUX_COMPILED_WIFI_DRIVER_DIRECTORIES := drivers/net/wireless/intel/iwlwifi drivers/net/wireless/mediatek/mt76
 LINUX_WIFI_DRIVER_LIST := $(LINUX_UPSTREAM_OUTPUT)/wifi_drivers.mk

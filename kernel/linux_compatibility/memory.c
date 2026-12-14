@@ -101,6 +101,14 @@ void *__kvmalloc_node_noprof(size_t size, unsigned long align, gfp_t flags, int 
     return __kmalloc_noprof(size, flags);
 }
 
+void *kvmemdup(const void *source, size_t length, gfp_t flags)
+{
+    void *copy = kvmalloc(length, flags);
+    if (copy)
+        memcpy(copy, source, length);
+    return copy;
+}
+
 void kfree(const void *pointer)
 {
     if (ZERO_OR_NULL_PTR(pointer))
