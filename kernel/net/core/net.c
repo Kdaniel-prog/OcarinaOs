@@ -19,8 +19,13 @@ static wait_queue_t network_wait_queue = WAIT_QUEUE_INITIALIZER;
 static volatile uint32_t network_work_pending;
 static uint64_t frames_malformed;
 
+static network_frame_tap_t frame_tap;
+
+void network_set_frame_tap(network_frame_tap_t tap) { frame_tap = tap; }
+
 static void receive_frame(network_interface_t *interface, const uint8_t *frame, uint32_t length) {
     if (length < ETHERNET_HEADER_LENGTH) { frames_malformed++; interface->statistics.receive_errors++; return; }
+    if (frame_tap) frame_tap(interface, frame, length);
     uint16_t type = ntohs(((const ethernet_header_t *)frame)->type);
     if (type == ETHERNET_TYPE_ARP) {
         if (length < ETHERNET_HEADER_LENGTH + 28) { frames_malformed++; interface->statistics.receive_errors++; return; }

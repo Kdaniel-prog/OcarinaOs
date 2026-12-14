@@ -161,3 +161,6 @@ void network_interface_changed(network_interface_t *interface, network_change_t 
 /* One extra listener for every change (the netlink sockets); NULL removes it. */
 typedef void (*network_change_observer_t)(network_interface_t *interface, network_change_t change);
 void network_interface_set_change_observer(network_change_observer_t observer);
+/* Network thread: sees every received Ethernet frame before the protocols (the AF_PACKET sockets); set once. */
+typedef void (*network_frame_tap_t)(network_interface_t *interface, const uint8_t *frame, uint32_t length);
+void network_set_frame_tap(network_frame_tap_t tap);

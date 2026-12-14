@@ -297,6 +297,7 @@ static int64_t sys_socket(uint64_t domain, uint64_t type, uint64_t protocol) {
     case AF_INET:
     case AF_INET6: result = inet_socket_create(&(socket_request_t){ (int)domain, kind, (int)protocol, status }, &file); break;
     case AF_NETLINK: result = netlink_socket_create(kind, (int)protocol, status, &file); break;
+    case AF_PACKET:  result = packet_socket_create(kind, (int)protocol, status, &file); break;
     default:      return -EAFNOSUPPORT;
     }
     if (result < 0) return result;
@@ -305,7 +306,7 @@ static int64_t sys_socket(uint64_t domain, uint64_t type, uint64_t protocol) {
 
 static int64_t sys_socketpair(uint64_t domain, uint64_t type, uint64_t protocol, uint64_t pair_address) {
     (void)protocol;
-    if (domain != AF_UNIX) return domain == AF_INET || domain == AF_INET6 || domain == AF_NETLINK ? -EOPNOTSUPP : -EAFNOSUPPORT;
+    if (domain != AF_UNIX) return domain == AF_INET || domain == AF_INET6 || domain == AF_NETLINK || domain == AF_PACKET ? -EOPNOTSUPP : -EAFNOSUPPORT;
     if ((type & SOCK_TYPE_MASK) != SOCK_STREAM) return -EPROTONOSUPPORT;
     unix_sock_t *first = unix_sock_alloc();
     unix_sock_t *second = unix_sock_alloc();

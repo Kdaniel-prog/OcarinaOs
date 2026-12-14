@@ -22,6 +22,8 @@ void linux_compatibility_hrtimers_run(void);
 unsigned long linux_compatibility_hrtimers_next_tick(void);
 bool linux_compatibility_tasklets_pending(void);
 void linux_compatibility_tasklets_run(void);
+bool linux_compatibility_napi_pending(void);
+void linux_compatibility_napi_run(void);
 void linux_compatibility_network_initialize(void);
 int  linux_compatibility_pci_index_of_irq(unsigned int irq);
 bool linux_compatibility_workqueues_initialize(void);
