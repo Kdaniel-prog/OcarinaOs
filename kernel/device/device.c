@@ -204,8 +204,13 @@ static int device_bind(device_t *device, device_driver_t *driver, const void *ma
     int result = driver->probe(device);
     probing = outer;
     if (result < 0) {
+        if (result != -ENODEV) {
+            serial_puts("[device] "); serial_puts(device->name); serial_puts(": driver "); serial_puts(driver->name);
+            serial_puts(" failed to attach (-"); serial_put_decimal((uint64_t)-result); serial_puts(")\n");
+        }
         device->driver = NULL;
         device->match = NULL;
+        device->driver_data = NULL;
         return 0;
     }
     if (!driver_links_add(device)) serial_puts("[device] driver links not created\n");
@@ -318,6 +323,20 @@ static void device_resume(device_t *device) {
         serial_puts("\n");
     }
     device->suspended = 0;
+}
+
+void device_shutdown_all(void) {
+    hotplug_lock();
+    uint32_t stopped = 0;
+    for (device_t *device = power_last; device; device = device->power_previous) {
+        if (!device->driver) continue;
+        if (device->driver->shutdown) { device->driver->shutdown(device); stopped++; }
+        if (device->bus && device->bus->shutdown) device->bus->shutdown(device);
+    }
+    hotplug_unlock();
+    serial_puts("[device] shutdown hooks ran for ");
+    serial_put_decimal(stopped);
+    serial_puts(" devices\n");
 }
 
 int device_power_debug_cycle(void) {

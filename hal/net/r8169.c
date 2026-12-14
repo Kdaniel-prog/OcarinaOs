@@ -3,6 +3,7 @@
 #include "core/net.h"
 #include "network_interface.h"
 #include "../../kernel/mm/heap.h"
+#include "lib/memory.h"
 #include <stddef.h>
 
 #define R8169_MAC_ADDRESS0           0x00
@@ -80,6 +81,8 @@ typedef struct {
     uint8_t          *transmit_buffers;
     uint16_t          receive_next;
     uint16_t          transmit_next;
+    uint8_t           mac_address[MAC_ADDRESS_LENGTH];
+    uint8_t           interrupt_driven;
 } r8169_device_t;
 
 static uint32_t r8169_ring_end(uint16_t index) { return index == R8169_DESCRIPTOR_COUNT - 1 ? R8169_DESCRIPTOR_RING_END : 0; }
@@ -135,15 +138,20 @@ static void r8169_read_link(network_interface_t *interface, network_link_t *link
 }
 
 /* Linux __rtl8169_set_mac_address: MAC4 then MAC0, each flushed by a read, while Cfg9346 is unlocked. */
-static int r8169_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
-    r8169_device_t *device = interface->driver_context;
-    network_mac_registers_t registers = network_mac_registers(mac_address);
+static void r8169_write_station_address(r8169_device_t *device) {
+    network_mac_registers_t registers = network_mac_registers(device->mac_address);
     mmio_write8(device->registers, R8169_CONFIG_LOCK, R8169_CONFIG_UNLOCK);
     mmio_write32(device->registers, R8169_MAC_ADDRESS0 + 4, registers.high);
     (void)mmio_read8(device->registers, R8169_CONFIG_LOCK);
     mmio_write32(device->registers, R8169_MAC_ADDRESS0, registers.low);
     (void)mmio_read8(device->registers, R8169_CONFIG_LOCK);
     mmio_write8(device->registers, R8169_CONFIG_LOCK, R8169_CONFIG_LOCKED);
+}
+
+static int r8169_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    r8169_device_t *device = interface->driver_context;
+    memory_copy(device->mac_address, mac_address, MAC_ADDRESS_LENGTH);
+    r8169_write_station_address(device);
     return 0;
 }
 
@@ -194,17 +202,21 @@ static void r8169_write_ring_address(r8169_device_t *device, uint32_t offset, ui
     mmio_write32(device->registers, offset, (uint32_t)physical_address);
 }
 
-static int r8169_setup_rings(r8169_device_t *device) {
-    uint32_t buffers_size = R8169_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
+static int r8169_allocate_rings(r8169_device_t *device) {
     dma_buffer_t memory;
     if (!network_dma_allocate(R8169_MEMORY_SIZE, DMA_LIMIT_32_BIT, &memory)) return 0;
     device->memory = memory;
-    uint32_t transmit_descriptors_offset = R8169_DESCRIPTOR_AREA_SIZE / 2;
     device->receive_descriptors = (volatile r8169_descriptor_t *)memory.virtual_address;
-    device->transmit_descriptors = (volatile r8169_descriptor_t *)((uint8_t *)memory.virtual_address + transmit_descriptors_offset);
+    device->transmit_descriptors = (volatile r8169_descriptor_t *)((uint8_t *)memory.virtual_address + R8169_DESCRIPTOR_AREA_SIZE / 2);
     device->receive_buffers = (uint8_t *)memory.virtual_address + R8169_DESCRIPTOR_AREA_SIZE;
-    device->transmit_buffers = device->receive_buffers + buffers_size;
-    uint64_t receive_buffers_physical = memory.physical_address + R8169_DESCRIPTOR_AREA_SIZE;
+    device->transmit_buffers = device->receive_buffers + R8169_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
+    return 1;
+}
+
+/* Gives every descriptor its buffer and tells the NIC where the rings are; also the resume path. */
+static void r8169_program_rings(r8169_device_t *device) {
+    uint32_t buffers_size = R8169_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
+    uint64_t receive_buffers_physical = device->memory.physical_address + R8169_DESCRIPTOR_AREA_SIZE;
     for (uint16_t index = 0; index < R8169_DESCRIPTOR_COUNT; index++) {
         device->receive_descriptors[index].buffer_address = receive_buffers_physical + (uint64_t)index * NETWORK_BUFFER_SIZE;
         device->transmit_descriptors[index].buffer_address = receive_buffers_physical + buffers_size + (uint64_t)index * NETWORK_BUFFER_SIZE;
@@ -214,9 +226,8 @@ static int r8169_setup_rings(r8169_device_t *device) {
     device->receive_next = 0;
     device->transmit_next = 0;
     dma_memory_barrier();
-    r8169_write_ring_address(device, R8169_TRANSMIT_DESCRIPTORS, memory.physical_address + transmit_descriptors_offset);
-    r8169_write_ring_address(device, R8169_RECEIVE_DESCRIPTORS, memory.physical_address);
-    return 1;
+    r8169_write_ring_address(device, R8169_TRANSMIT_DESCRIPTORS, device->memory.physical_address + R8169_DESCRIPTOR_AREA_SIZE / 2);
+    r8169_write_ring_address(device, R8169_RECEIVE_DESCRIPTORS, device->memory.physical_address);
 }
 
 static void r8169_start(r8169_device_t *device) {
@@ -231,38 +242,34 @@ static void r8169_start(r8169_device_t *device) {
     mmio_write32(device->registers, R8169_TRANSMIT_CONFIG, transmit_config);
 }
 
-static void r8169_attach(const pci_device_t *pci_device, int is_8125) {
-    const char *driver_name = is_8125 ? "r8125" : "r8168";
-    r8169_device_t *device = kmalloc(sizeof(r8169_device_t));
-    if (!device) { network_driver_report_failure(driver_name, "out of memory"); return; }
-    device->pci_device = pci_device;
-    device->is_8125 = is_8125;
-    device->registers = network_map_registers(pci_device);
-    if (!device->registers) { network_driver_report_failure(driver_name, "no register BAR"); kfree(device); return; }
-    pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
-    if (!r8169_reset(device)) { network_driver_report_failure(driver_name, "reset timed out"); kfree(device); return; }
-
+static void r8169_bring_up(r8169_device_t *device) {
     mmio_write8(device->registers, R8169_CONFIG_LOCK, R8169_CONFIG_UNLOCK);
     mmio_write16(device->registers, R8169_RECEIVE_MAXIMUM_SIZE, NETWORK_BUFFER_SIZE);
-    int rings_ready = r8169_setup_rings(device);
-    if (rings_ready) r8169_start(device);
+    r8169_program_rings(device);
+    r8169_start(device);
     mmio_write8(device->registers, R8169_CONFIG_LOCK, R8169_CONFIG_LOCKED);
-    if (!rings_ready) { network_driver_report_failure(driver_name, "out of DMA memory below 4 GB"); kfree(device); return; }
+    if (device->interrupt_driven) r8169_enable_interrupts(device);
+}
 
-    uint8_t mac_address[MAC_ADDRESS_LENGTH];
+static void r8169_release(r8169_device_t *device) {
+    r8169_reset(device);
+    pci_detach_interrupt(device->pci_device, r8169_interrupt, device);
+    if (device->memory.physical_address) network_dma_free(&device->memory, R8169_MEMORY_SIZE);
+    kfree(device);
+}
+
+static int r8169_attach(device_t *model_device, r8169_device_t *device, const char *driver_name) {
+    if (!r8169_reset(device)) { network_driver_report_failure(driver_name, "reset timed out"); return -ETIMEDOUT; }
+    if (!r8169_allocate_rings(device)) { network_driver_report_failure(driver_name, "out of DMA memory below 4 GB"); return -ENOMEM; }
     for (int byte_index = 0; byte_index < MAC_ADDRESS_LENGTH; byte_index++)
-        mac_address[byte_index] = mmio_read8(device->registers, (uint32_t)(R8169_MAC_ADDRESS0 + byte_index));
-    int interrupt_driven = pci_attach_interrupt(pci_device, r8169_interrupt, device) != PCI_INTERRUPT_NONE;
-    if (interrupt_driven) r8169_enable_interrupts(device);
-    network_interface_t *interface = network_interface_register(driver_name, mac_address, &r8169_operations, device);
-    if (!interface) {
-        r8169_reset(device);
-        pci_detach_interrupt(pci_device, r8169_interrupt, device);
-        network_dma_free(&device->memory, R8169_MEMORY_SIZE);
-        kfree(device);
-        return;
-    }
-    interface->interrupt_driven = interrupt_driven;
+        device->mac_address[byte_index] = mmio_read8(device->registers, (uint32_t)(R8169_MAC_ADDRESS0 + byte_index));
+    device->interrupt_driven = pci_attach_interrupt(device->pci_device, r8169_interrupt, device) != PCI_INTERRUPT_NONE;
+    r8169_bring_up(device);
+    network_interface_t *interface = network_interface_register(driver_name, device->mac_address, &r8169_operations, device);
+    if (!interface) return -ENOMEM;
+    interface->interrupt_driven = device->interrupt_driven;
+    model_device->driver_data = device;
+    return 0;
 }
 
 /* driver_data: 1 for the RTL8125 family. */
@@ -275,10 +282,41 @@ static const pci_device_id_t r8169_identifiers[] = {
 };
 
 static int r8169_probe(device_t *device) {
-    r8169_attach(pci_device_of(device), (int)pci_match_of(device)->driver_data);
+    const pci_device_t *pci_device = pci_device_of(device);
+    int is_8125 = (int)pci_match_of(device)->driver_data;
+    const char *driver_name = is_8125 ? "r8125" : "r8168";
+    r8169_device_t *state = kmalloc(sizeof(r8169_device_t));
+    if (!state) { network_driver_report_failure(driver_name, "out of memory"); return -ENOMEM; }
+    memory_zero(state, sizeof(r8169_device_t));
+    state->pci_device = pci_device;
+    state->is_8125 = is_8125;
+    state->registers = network_map_registers(pci_device);
+    if (!state->registers) { network_driver_report_failure(driver_name, "no register BAR"); kfree(state); return -ENODEV; }
+    pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
+    int result = r8169_attach(device, state, driver_name);
+    if (result < 0) r8169_release(state);
+    return result;
+}
+
+/* A software reset stops both DMA engines and masks the interrupts; the descriptor memory stays allocated. */
+static int r8169_suspend(device_t *device) {
+    return r8169_reset(device->driver_data) ? 0 : -ETIMEDOUT;
+}
+
+static int r8169_resume(device_t *device) {
+    r8169_device_t *state = device->driver_data;
+    if (!r8169_reset(state)) return -ETIMEDOUT;
+    r8169_write_station_address(state);
+    r8169_bring_up(state);
     return 0;
 }
 
-static device_driver_t r8169_driver = { .name = "r8169", .bus = &pci_bus_type, .identifiers = r8169_identifiers, .probe = r8169_probe };
+static void r8169_shutdown(device_t *device) { r8169_reset(device->driver_data); }
+
+static const device_power_operations_t r8169_power = { .suspend = r8169_suspend, .resume = r8169_resume };
+
+static device_driver_t r8169_driver = {
+    .name = "r8169", .bus = &pci_bus_type, .identifiers = r8169_identifiers, .probe = r8169_probe, .shutdown = r8169_shutdown, .power = &r8169_power,
+};
 
 void r8169_driver_register(void) { driver_register(&r8169_driver); }

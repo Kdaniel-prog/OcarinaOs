@@ -3,6 +3,7 @@
 #include "block/block.h"
 #include "bus/virtio.h"
 #include "mm/dma.h"
+#include "../../kernel/linux/linux_uapi.h"
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include <stddef.h>
@@ -113,19 +114,19 @@ static int virtio_block_setup(const pci_device_t *pci_device, virtio_block_devic
     return 0;
 }
 
-static void virtio_block_initialize_device(const pci_device_t *pci_device) {
-    if (virtio_block_devices_used >= VIRTIO_BLOCK_DEVICE_MAXIMUM) return;
+static int virtio_block_initialize_device(const pci_device_t *pci_device) {
+    if (virtio_block_devices_used >= VIRTIO_BLOCK_DEVICE_MAXIMUM) return -ENOSPC;
     virtio_block_device_t *device = &virtio_block_devices[virtio_block_devices_used];
     if (!virtio_transport_map_regions(pci_device, &device->transport)) {
         serial_puts("[virtio-blk] no modern virtio-pci capabilities\n");
-        return;
+        return -ENODEV;
     }
     pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     int64_t features;
     if (!virtio_block_setup(pci_device, device, &features)) {
         virtio_transport_release(pci_device, &device->transport);
         serial_puts("[virtio-blk] device setup failed\n");
-        return;
+        return -EIO;
     }
     virtio_transport_set_driver_ok(&device->transport);
     virtio_block_devices_used++;
@@ -142,11 +143,11 @@ static void virtio_block_initialize_device(const pci_device_t *pci_device) {
     };
     block_device_name_with_letter(description.name, "vd");
     block_device_register(&description);
+    return 0;
 }
 
 static int virtio_block_probe(device_t *device) {
-    virtio_block_initialize_device(virtio_pci_device_of(device));
-    return 0;
+    return virtio_block_initialize_device(virtio_pci_device_of(device));
 }
 
 static const virtio_device_id_t virtio_block_identifiers[] = { VIRTIO_ID_BLOCK, 0 };

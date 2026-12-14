@@ -101,24 +101,45 @@ static int e1000e_reset(e1000_device_t *device, int chipset_integrated) {
     return 1;
 }
 
-static void e1000e_attach(const pci_device_t *pci_device, int chipset_integrated) {
-    e1000_device_t *device = kmalloc(sizeof(e1000_device_t));
-    if (!device) { network_driver_report_failure("e1000e", "out of memory"); return; }
-    device->pci_device = pci_device;
-    device->registers = network_map_registers(pci_device);
-    if (!device->registers) { network_driver_report_failure("e1000e", "no register BAR"); kfree(device); return; }
-    pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
-    if (!e1000e_reset(device, chipset_integrated)) { kfree(device); return; }
+/* Reset, tell the firmware the driver owns the NIC, and bring the link up. */
+static int e1000e_bring_up(e1000_device_t *device, int chipset_integrated) {
+    if (!e1000e_reset(device, chipset_integrated)) return 0;
     e1000_write(device, E1000_CTRL_EXT, e1000_read(device, E1000_CTRL_EXT) | E1000E_CTRL_EXT_DRIVER_LOADED);
     e1000_set_link_up(device);
-    if (!e1000_start(device, "e1000e")) kfree(device);
+    return 1;
 }
 
 static int e1000e_probe(device_t *device) {
-    e1000e_attach(pci_device_of(device), (int)pci_match_of(device)->driver_data);
+    const pci_device_t *pci_device = pci_device_of(device);
+    e1000_device_t *state = kmalloc(sizeof(e1000_device_t));
+    if (!state) { network_driver_report_failure("e1000e", "out of memory"); return -ENOMEM; }
+    state->pci_device = pci_device;
+    state->registers = network_map_registers(pci_device);
+    if (!state->registers) { network_driver_report_failure("e1000e", "no register BAR"); kfree(state); return -ENODEV; }
+    pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
+    if (!e1000e_bring_up(state, (int)pci_match_of(device)->driver_data)) { kfree(state); return -ETIMEDOUT; }
+    if (!e1000_start(state, "e1000e")) { kfree(state); return -EIO; }
+    device->driver_data = state;
     return 0;
 }
 
-static device_driver_t e1000e_driver = { .name = "e1000e", .bus = &pci_bus_type, .identifiers = e1000e_identifiers, .probe = e1000e_probe };
+static int e1000e_suspend(device_t *device) {
+    e1000_quiesce(device->driver_data);
+    return 0;
+}
+
+static int e1000e_resume(device_t *device) {
+    if (!e1000e_bring_up(device->driver_data, (int)pci_match_of(device)->driver_data)) return -ETIMEDOUT;
+    e1000_restore(device->driver_data);
+    return 0;
+}
+
+static void e1000e_shutdown(device_t *device) { e1000_quiesce(device->driver_data); }
+
+static const device_power_operations_t e1000e_power = { .suspend = e1000e_suspend, .resume = e1000e_resume };
+
+static device_driver_t e1000e_driver = {
+    .name = "e1000e", .bus = &pci_bus_type, .identifiers = e1000e_identifiers, .probe = e1000e_probe, .shutdown = e1000e_shutdown, .power = &e1000e_power,
+};
 
 void e1000e_driver_register(void) { driver_register(&e1000e_driver); }

@@ -121,6 +121,17 @@ int block_flush(block_device_t *device) {
     return result;
 }
 
+/* Holds the I/O lock until block_io_resume, so no transfer reaches a disk while its device is suspended; the disks' caches are flushed first. */
+void block_io_suspend(void) {
+    sleep_lock_acquire(&block_bounce_lock);
+    for (int index = 0; index < block_devices_registered; index++) {
+        block_device_t *device = &block_devices[index];
+        if (device->name[0] && !device->parent && device->flush) device->flush(device);
+    }
+}
+
+void block_io_resume(void) { sleep_lock_release(&block_bounce_lock); }
+
 /* Takes the I/O lock for good, so no transfer can reach a disk after its shutdown (Linux device_shutdown). */
 void block_shutdown_all(void) {
     sleep_lock_acquire(&block_bounce_lock);

@@ -61,6 +61,9 @@ int block_write(block_device_t *device, uint64_t first_sector, uint32_t sector_c
 int block_flush(block_device_t *device);
 /* Power-off and reboot: flushes and shuts down every disk, then refuses all further I/O. */
 void block_shutdown_all(void);
+/* Flush every disk and block further transfers until block_io_resume (system suspend). */
+void block_io_suspend(void);
+void block_io_resume(void);
 
 /* Drivers' submit-and-wait: sleeps until condition(context), at most 5 s; polled re-checks every tick (no interrupt). 0 = timed out. */
 int block_command_wait(wait_queue_t *queue, int (*condition)(void *context), void *context, int polled);

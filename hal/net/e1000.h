@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "network_driver.h"
+#include "core/net.h"
 
 #define E1000_CTRL           0x0000
 #define E1000_STATUS         0x0008
@@ -38,6 +39,9 @@ typedef struct {
     uint8_t *transmit_buffers;
     uint16_t receive_next;
     uint16_t transmit_next;
+    uint64_t memory_physical;   /* descriptor rings and buffers in one DMA block */
+    uint8_t  mac_address[MAC_ADDRESS_LENGTH];   /* the station address in receive address 0 */
+    uint8_t  uses_msix;
 } e1000_device_t;
 
 static inline uint32_t e1000_read(e1000_device_t *device, uint32_t offset) { return mmio_read32(device->registers, offset); }
@@ -47,3 +51,7 @@ void e1000_disable_interrupts(e1000_device_t *device);
 void e1000_set_link_up(e1000_device_t *device);
 /* Sets up the rings and the interrupt, then registers the interface; returns 0 (everything released) on failure. */
 int  e1000_start(e1000_device_t *device, const char *driver_name);
+/* Stops receive, transmit and interrupts (suspend and shutdown). */
+void e1000_quiesce(e1000_device_t *device);
+/* After a chip-specific reset: programs the station address, rings and interrupts again (resume). */
+void e1000_restore(e1000_device_t *device);
