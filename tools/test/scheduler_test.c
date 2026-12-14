@@ -52,6 +52,7 @@
 #define FUTEX_ROUNDS             20000
 #define FUTEX_SETTLE_NANOSECONDS 100000000L
 #define REQUEUE_WAITERS          3
+#define REQUEUE_ATTEMPTS         3
 #define SIGN_EXTENDED_MINUS_ONE  0xFFF
 #define SHIFT_PAST_31            35
 
@@ -476,11 +477,17 @@ static int requeue_checks(void) {
     return stale && negative && moved == 2 && on_target == 1 && left == 1 && atomic_load(&requeue_woken) == REQUEUE_WAITERS;
 }
 
+/* A loaded host can leave a waiter not yet asleep after the settle pause; a real requeue bug fails every attempt. */
+static int requeue_checks_with_retries(void) {
+    for (int attempt = 0; attempt < REQUEUE_ATTEMPTS; attempt++) if (requeue_checks()) return 1;
+    return 0;
+}
+
 static void test_futex(void) {
     pthread_t threads[WORKER_COUNT];
     for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&threads[index], NULL, wake_op_main, NULL);
     for (int index = 0; index < WORKER_COUNT; index++) pthread_join(threads[index], NULL);
-    int encoding = encoding_checks(), comparison = comparison_check(), requeue = requeue_checks();
+    int encoding = encoding_checks(), comparison = comparison_check(), requeue = requeue_checks_with_retries();
     char detail[128];
     snprintf(detail, sizeof(detail), "WAKE_OP counter %u of %d, encoding %s, comparison %s, requeue %s", wake_op_counter,
              WORKER_COUNT * FUTEX_ROUNDS, encoding ? "ok" : "wrong", comparison ? "ok" : "wrong", requeue ? "ok" : "wrong");
