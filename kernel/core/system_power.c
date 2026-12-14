@@ -4,6 +4,7 @@
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/vfs/vfs.h"
 #include "../../kernel/block/block.h"
+#include "../../kernel/device/device.h"
 #include "../../kernel/linux/task.h"
 #include "../../kernel/net/core/net.h"
 #include "platform/acpi_interpreter.h"
@@ -92,6 +93,7 @@ void system_power_down(system_power_action_t action) {
     network_shutdown();
     if (vfs_sync_all() < 0) serial_puts("[POWER] a filesystem failed to sync\n");
     block_shutdown_all();
+    device_shutdown_all();
     if (action == SYSTEM_POWER_OFF && !acpi_power_off_prepare()) serial_puts("[POWER] no ACPI S5\n");
     smp_stop_other_cpus();
     __asm__ volatile("cli");

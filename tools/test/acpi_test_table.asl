@@ -42,6 +42,15 @@ DefinitionBlock ("", "SSDT", 2, "OCARIN", "POWERTST", 1)
             Method (_PSR, 0, NotSerialized) { Return (0) }
         }
 
+        Device (GFX0)
+        {
+            Name (_ADR, 0x00020000)
+            Name (BRIT, 60)
+            Method (_BCL, 0, NotSerialized) { Return (Package () { 80, 40, 20, 40, 60, 80, 100 }) }
+            Method (_BCM, 1, NotSerialized) { Store (Arg0, BRIT) }
+            Method (_BQC, 0, NotSerialized) { Return (BRIT) }
+        }
+
         Device (LID0)
         {
             Name (_HID, EisaId ("PNP0C0D"))

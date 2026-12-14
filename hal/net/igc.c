@@ -3,6 +3,7 @@
 #include "core/net.h"
 #include "network_interface.h"
 #include "../../kernel/mm/heap.h"
+#include "lib/memory.h"
 #include <stddef.h>
 
 #define IGC_CTRL                   0x00000
@@ -96,6 +97,8 @@ typedef struct {
     uint64_t  receive_buffers_physical;
     uint16_t  receive_next;
     uint16_t  transmit_next;
+    uint8_t   mac_address[MAC_ADDRESS_LENGTH];
+    uint8_t   interrupt_driven;
 } igc_device_t;
 
 static uint32_t igc_read(igc_device_t *device, uint32_t offset) { return mmio_read32(device->registers, offset); }
@@ -150,11 +153,16 @@ static void igc_read_link(network_interface_t *interface, network_link_t *link) 
 }
 
 /* Receive address 0 is the station address (Linux igc_rar_set: low half first, Address Valid last). */
-static int igc_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
-    igc_device_t *device = interface->driver_context;
-    network_mac_registers_t registers = network_mac_registers(mac_address);
+static void igc_write_station_address(igc_device_t *device) {
+    network_mac_registers_t registers = network_mac_registers(device->mac_address);
     igc_write(device, IGC_RAL0, registers.low);
     igc_write(device, IGC_RAH0, registers.high | IGC_RAH_ADDRESS_VALID);
+}
+
+static int igc_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    igc_device_t *device = interface->driver_context;
+    memory_copy(device->mac_address, mac_address, MAC_ADDRESS_LENGTH);
+    igc_write_station_address(device);
     return 0;
 }
 
@@ -192,18 +200,24 @@ static int igc_reset(igc_device_t *device) {
     return 1;
 }
 
-static int igc_setup_rings(igc_device_t *device) {
+static int igc_allocate_rings(igc_device_t *device) {
     uint32_t buffers_size = IGC_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
     dma_buffer_t memory;
     if (!network_dma_allocate(IGC_MEMORY_SIZE, DMA_LIMIT_64_BIT, &memory)) return 0;
     device->memory = memory;
     uint32_t transmit_descriptors_offset = IGC_DESCRIPTOR_AREA_SIZE / 2;
-    uint64_t transmit_buffers_physical = memory.physical_address + IGC_DESCRIPTOR_AREA_SIZE + buffers_size;
     device->receive_descriptors = (volatile igc_receive_descriptor_t *)memory.virtual_address;
     device->transmit_descriptors = (volatile igc_transmit_descriptor_t *)((uint8_t *)memory.virtual_address + transmit_descriptors_offset);
     device->receive_buffers = (uint8_t *)memory.virtual_address + IGC_DESCRIPTOR_AREA_SIZE;
     device->transmit_buffers = device->receive_buffers + buffers_size;
     device->receive_buffers_physical = memory.physical_address + IGC_DESCRIPTOR_AREA_SIZE;
+    return 1;
+}
+
+/* Hands every descriptor to the hardware again and programs both queues; also the resume path. */
+static int igc_program_rings(igc_device_t *device) {
+    uint64_t memory_physical = device->memory.physical_address;
+    uint64_t transmit_buffers_physical = device->receive_buffers_physical + (uint64_t)IGC_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE;
     for (uint16_t index = 0; index < IGC_DESCRIPTOR_COUNT; index++) {
         igc_give_receive_descriptor(device, index);
         device->transmit_descriptors[index].buffer_address = transmit_buffers_physical + (uint64_t)index * NETWORK_BUFFER_SIZE;
@@ -213,15 +227,15 @@ static int igc_setup_rings(igc_device_t *device) {
     device->transmit_next = 0;
 
     igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_CONTROL, 0);
-    igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_BASE_LOW, (uint32_t)memory.physical_address);
-    igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_BASE_HIGH, (uint32_t)(memory.physical_address >> 32));
+    igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_BASE_LOW, (uint32_t)memory_physical);
+    igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_BASE_HIGH, (uint32_t)(memory_physical >> 32));
     igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_LENGTH, IGC_DESCRIPTOR_COUNT * sizeof(igc_receive_descriptor_t));
     igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_RECEIVE_SPLIT_CONTROL, IGC_SPLIT_ADVANCED_ONE_BUFFER | IGC_SPLIT_BUFFER_SIZE_2048);
     igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_HEAD, 0);
     igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_TAIL, 0);
     igc_write(device, IGC_RECEIVE_QUEUE0 + IGC_QUEUE_CONTROL, IGC_QUEUE_ENABLE | IGC_RECEIVE_THRESHOLDS);
 
-    uint64_t transmit_descriptors_physical = memory.physical_address + transmit_descriptors_offset;
+    uint64_t transmit_descriptors_physical = memory_physical + IGC_DESCRIPTOR_AREA_SIZE / 2;
     igc_write(device, IGC_TRANSMIT_QUEUE0 + IGC_QUEUE_CONTROL, 0);
     igc_write(device, IGC_TRANSMIT_QUEUE0 + IGC_QUEUE_BASE_LOW, (uint32_t)transmit_descriptors_physical);
     igc_write(device, IGC_TRANSMIT_QUEUE0 + IGC_QUEUE_BASE_HIGH, (uint32_t)(transmit_descriptors_physical >> 32));
@@ -249,33 +263,32 @@ static void igc_release(igc_device_t *device) {
     kfree(device);
 }
 
-static void igc_attach(const pci_device_t *pci_device) {
-    igc_device_t *device = kmalloc(sizeof(igc_device_t));
-    if (!device) { network_driver_report_failure("igc", "out of memory"); return; }
-    device->pci_device = pci_device;
-    device->memory.physical_address = 0;
-    device->registers = network_map_registers(pci_device);
-    if (!device->registers) { network_driver_report_failure("igc", "no register BAR"); kfree(device); return; }
-    pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
-    if (!igc_reset(device)) { network_driver_report_failure("igc", "NVM auto-read did not complete after reset"); kfree(device); return; }
-
-    uint32_t address_low = igc_read(device, IGC_RAL0);
-    uint32_t address_high = igc_read(device, IGC_RAH0);
-    if (!(address_high & IGC_RAH_ADDRESS_VALID)) { network_driver_report_failure("igc", "no valid MAC address"); kfree(device); return; }
-    uint8_t mac_address[MAC_ADDRESS_LENGTH];
-    for (int byte_index = 0; byte_index < 4; byte_index++) mac_address[byte_index] = (uint8_t)(address_low >> (8 * byte_index));
-    mac_address[4] = (uint8_t)address_high;
-    mac_address[5] = (uint8_t)(address_high >> 8);
-
+/* Tells the firmware the driver owns the NIC, brings the link up and starts both queues. */
+static int igc_bring_up(igc_device_t *device) {
     igc_write(device, IGC_CTRL_EXT, igc_read(device, IGC_CTRL_EXT) | IGC_CTRL_EXT_DRIVER_LOADED);
     igc_write(device, IGC_CTRL, igc_read(device, IGC_CTRL) | IGC_CTRL_SET_LINK_UP);
-    if (!igc_setup_rings(device)) { network_driver_report_failure("igc", "queue setup failed"); igc_release(device); return; }
+    if (!igc_program_rings(device)) return 0;
     igc_start(device);
-    int interrupt_driven = pci_attach_interrupt_without_msix(pci_device, igc_interrupt, device) != PCI_INTERRUPT_NONE;
-    if (interrupt_driven) igc_write(device, IGC_IMS, IGC_INTERRUPTS_ENABLED);
-    network_interface_t *interface = network_interface_register("igc", mac_address, &igc_operations, device);
-    if (!interface) { igc_release(device); return; }
-    interface->interrupt_driven = interrupt_driven;
+    if (device->interrupt_driven) igc_write(device, IGC_IMS, IGC_INTERRUPTS_ENABLED);
+    return 1;
+}
+
+static int igc_attach(device_t *model_device, igc_device_t *device) {
+    if (!igc_reset(device)) { network_driver_report_failure("igc", "NVM auto-read did not complete after reset"); return -ETIMEDOUT; }
+    uint32_t address_low = igc_read(device, IGC_RAL0);
+    uint32_t address_high = igc_read(device, IGC_RAH0);
+    if (!(address_high & IGC_RAH_ADDRESS_VALID)) { network_driver_report_failure("igc", "no valid MAC address"); return -ENODEV; }
+    for (int byte_index = 0; byte_index < 4; byte_index++) device->mac_address[byte_index] = (uint8_t)(address_low >> (8 * byte_index));
+    device->mac_address[4] = (uint8_t)address_high;
+    device->mac_address[5] = (uint8_t)(address_high >> 8);
+    if (!igc_allocate_rings(device)) { network_driver_report_failure("igc", "queue setup failed"); return -ENOMEM; }
+    device->interrupt_driven = pci_attach_interrupt_without_msix(device->pci_device, igc_interrupt, device) != PCI_INTERRUPT_NONE;
+    if (!igc_bring_up(device)) { network_driver_report_failure("igc", "queue setup failed"); return -EIO; }
+    network_interface_t *interface = network_interface_register("igc", device->mac_address, &igc_operations, device);
+    if (!interface) return -ENOMEM;
+    interface->interrupt_driven = device->interrupt_driven;
+    model_device->driver_data = device;
+    return 0;
 }
 
 #define IGC_DEVICE(device_id) PCI_DEVICE_ENTRY(PCI_VENDOR_INTEL, device_id)
@@ -289,10 +302,37 @@ static const pci_device_id_t igc_identifiers[] = {
 };
 
 static int igc_probe(device_t *device) {
-    igc_attach(pci_device_of(device));
-    return 0;
+    const pci_device_t *pci_device = pci_device_of(device);
+    igc_device_t *state = kmalloc(sizeof(igc_device_t));
+    if (!state) { network_driver_report_failure("igc", "out of memory"); return -ENOMEM; }
+    memory_zero(state, sizeof(igc_device_t));
+    state->pci_device = pci_device;
+    state->registers = network_map_registers(pci_device);
+    if (!state->registers) { network_driver_report_failure("igc", "no register BAR"); kfree(state); return -ENODEV; }
+    pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
+    int result = igc_attach(device, state);
+    if (result < 0) igc_release(state);
+    return result;
 }
 
-static device_driver_t igc_driver = { .name = "igc", .bus = &pci_bus_type, .identifiers = igc_identifiers, .probe = igc_probe };
+/* A reset stops both queues and the interrupts; the descriptor memory stays allocated. */
+static int igc_suspend(device_t *device) {
+    return igc_reset(device->driver_data) ? 0 : -ETIMEDOUT;
+}
+
+static int igc_resume(device_t *device) {
+    igc_device_t *state = device->driver_data;
+    if (!igc_reset(state)) return -ETIMEDOUT;
+    igc_write_station_address(state);
+    return igc_bring_up(state) ? 0 : -EIO;
+}
+
+static void igc_shutdown(device_t *device) { igc_reset(device->driver_data); }
+
+static const device_power_operations_t igc_power = { .suspend = igc_suspend, .resume = igc_resume };
+
+static device_driver_t igc_driver = {
+    .name = "igc", .bus = &pci_bus_type, .identifiers = igc_identifiers, .probe = igc_probe, .shutdown = igc_shutdown, .power = &igc_power,
+};
 
 void igc_driver_register(void) { driver_register(&igc_driver); }

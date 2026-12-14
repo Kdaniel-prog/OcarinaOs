@@ -84,7 +84,19 @@ Follows Linux `drivers/acpi/battery.c` and `ac.c`, with the same `/sys/class/pow
   object name without trailing `_` (`BAT0`, `AC`), linked from `/sys/class/power_supply/`.
 - **Critical battery**: when a discharging battery reaches its design low level or `_BST` flags it critical, the
   kernel runs the orderly power-off (`[POWER] battery critically low: shutting down`); Linux leaves this to UPower.
-- Not done yet: change events for userspace (uevents, COMPAT-2), charge thresholds, `_BMC`/`_BMD` calibration.
+- **Binding and uevents**: the `battery` and `ac` drivers on the acpi bus bind the `PNP0C0A` and `ACPI0003` devices
+  ([driver-model.md](driver-model.md#acpi-devices)). Each class device sends the `POWER_SUPPLY_*` variables UPower reads
+  and a `change` uevent when a battery's percent or state or the AC state changes (the change events were only
+  reviewed, QEMU's test SSDT is static; the variables are checked in step 20).
+- Not done yet: charge thresholds, `_BMC`/`_BMD` calibration.
+
+### Backlight (`hal/platform/acpi_video.c`)
+A display output (a device with `_BCL` and `_BCM`, bus name `LNXVIDEO`) gets `/sys/class/backlight/acpi_video<N>`:
+`brightness` is an index into the sorted `_BCL` levels (after the two AC and battery defaults, like Linux's
+`acpi_video`), `max_brightness` the last index, `actual_brightness` the index of the `_BQC` level, `type` is `firmware`.
+Writing calls `_BCM`. Notify 0x86 and 0x87 send `KEY_BRIGHTNESSUP` and `KEY_BRIGHTNESSDOWN` from a "Video Bus" evdev device;
+user space sets the brightness. The driver writes the last level again on resume. Not done: native GPU backlights
+(PWM, DPCD) belong to the GPU drivers (H7-2), the output switch keys (0x80-0x85) and `_DOS`.
 
 ### Embedded controller (`hal/platform/acpi_embedded_controller.c`)
 The controller comes from the ECDT (boot-time description, ACPI 6.5 section 5.2.16) or else the first `PNP0C09` device
@@ -129,6 +141,8 @@ that and calls `sync()` first.
 4. `block_shutdown_all()`: flushes every disk, calls its `shutdown` hook (NVMe: normal shutdown through `CC.SHN`,
    waiting up to 5 s for `CSTS.SHST`; the status is re-read once per tick because NVMe gives no interrupt for it), then
    keeps the block I/O lock so nothing reaches a disk again (Linux `device_shutdown`).
+   `device_shutdown_all()` then runs the driver `shutdown` hooks (NICs, AHCI, xHCI, HDA, NVMe) and clears PCI bus mastering
+   ([driver-model.md](driver-model.md#shutdown)).
 5. Power-off only: `uacpi_prepare_for_sleep_state(S5)` runs `_PTS(5)` and reads `\_S5` through the interpreter.
 6. `smp_stop_other_cpus()`: an IPI halts the other CPUs, which leave the online mask (Linux `stop_other_cpus`).
 7. The machine, in Linux's x86 order. Power-off: ACPI S5 (`uacpi_enter_sleep_state`, `[ACPI] entering S5 (power

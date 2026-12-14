@@ -189,33 +189,33 @@ static void virtio_net_release(virtio_net_device_t *device) {
     kfree(device);
 }
 
-static void virtio_net_attach(const pci_device_t *pci_device) {
+static int virtio_net_attach(const pci_device_t *pci_device) {
     virtio_net_device_t *device = kmalloc(sizeof(virtio_net_device_t));
-    if (!device) { network_driver_report_failure("virtio-net", "out of memory"); return; }
+    if (!device) { network_driver_report_failure("virtio-net", "out of memory"); return -ENOMEM; }
     for (size_t offset = 0; offset < sizeof(virtio_net_device_t); offset++) ((uint8_t *)device)[offset] = 0;
     device->pci_device = pci_device;
     if (!virtio_transport_map_regions(pci_device, &device->transport)) {
         network_driver_report_failure("virtio-net", "no modern virtio-pci capabilities");
         kfree(device);
-        return;
+        return -ENODEV;
     }
     pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     if (!virtio_net_setup(device)) {
         network_driver_report_failure("virtio-net", "device setup failed");
         virtio_net_release(device);
-        return;
+        return -EIO;
     }
     uint8_t mac_address[MAC_ADDRESS_LENGTH];
     for (int byte_index = 0; byte_index < MAC_ADDRESS_LENGTH; byte_index++)
         mac_address[byte_index] = mmio_read8(device->transport.device_configuration, (uint32_t)byte_index);
     network_interface_t *interface = network_interface_register("virtio-net", mac_address, &virtio_net_operations, device);
-    if (!interface) { virtio_net_release(device); return; }
+    if (!interface) { virtio_net_release(device); return -ENOMEM; }
     interface->interrupt_driven = 1;
+    return 0;
 }
 
 static int virtio_net_probe(device_t *device) {
-    virtio_net_attach(virtio_pci_device_of(device));
-    return 0;
+    return virtio_net_attach(virtio_pci_device_of(device));
 }
 
 static const virtio_device_id_t virtio_net_identifiers[] = { VIRTIO_ID_NET, 0 };

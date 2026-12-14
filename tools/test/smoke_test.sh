@@ -343,8 +343,17 @@ power_checks=(
     "[ACPI] lid open|lid: _LID reported as SW_LID"
     "[IDLE] states: C1 (ACPI HLT), C2 (ACPI IOPORT 0x614)|idle driver: _CST from the SSDT, I/O C2 with ARAT"
     "OCARINA-POWER-SUPPLY BAT0 capacity=75 status=Discharging energy_now=36000000 AC online=0|/sys/class/power_supply in Linux units"
+    "OCARINA-ACPI-DRIVERS battery=PNP0C0A:00 ac=ACPI0003:00|acpi bus: the battery and the AC adapter are bound to their drivers"
+    "OCARINA-POWER-SUPPLY-UEVENT POWER_SUPPLY_NAME=BAT0 POWER_SUPPLY_TYPE=Battery POWER_SUPPLY_STATUS=Discharging POWER_SUPPLY_PRESENT=1 POWER_SUPPLY_TECHNOLOGY=Li-ion POWER_SUPPLY_CAPACITY=75|power_supply uevent: the variables UPower reads"
+    "OCARINA-BACKLIGHT max=4 type=firmware before=2 after=3|backlight: _BCL levels, _BQC read and _BCM written through /sys/class/backlight/acpi_video0"
     "OCARINA-CPUIDLE state1=C2|/sys/devices/system/cpu/cpu0/cpuidle lists the C2 state"
+    "OCARINA-DEVICE-POWER-AHCI-OK|device suspend/resume cycle on q35: the AHCI controller is reset and its port restarted, a sector read works after"
+    "OCARINA-DEVICE-POWER-NVME-OK|device suspend/resume cycle: the NVMe controller shut down and its queues rebuilt, a sector read works after"
+    "OCARINA-DEVICE-POWER-E1000E-OK|device suspend/resume cycle: the e1000e NIC reset and its rings programmed again, a ping works after"
+    "OCARINA-DEVICE-POWER-RTL8139-OK|device suspend/resume cycle: the RTL8139 NIC restarted, a ping works after"
+    "entered D3hot|device suspend/resume cycle: a PCI function with a driver resume enters D3hot (QEMU honours the power state)"
     "[ACPI] power button pressed|ACPI: QMP system_powerdown raises the power button event"
+    "[device] shutdown hooks ran for|power-off: every bound driver with a shutdown hook is stopped before ACPI S5"
     "[POWER] no program reads the power button: shutting down|power button: kernel fallback when no program reads the key"
     "[ACPI] entering S5 (power off)|power button: SIGTERM, SIGKILL, sync, then ACPI S5"
 )
@@ -678,7 +687,8 @@ if [ "$disks_ready" -eq 1 ] && [ "$acpi_tables_ready" -eq 1 ]; then
     qmp_when_ready "$work_directory/power.log" "$work_directory/power-qmp.socket" "OCARINA-CPUIDLE" '{"execute": "system_powerdown"}' &
     boot_until "$work_directory/power.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/power.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU,+arat" -m 512M -cdrom ocarina-test.iso -nic none -qmp unix:"$work_directory/power-qmp.socket",server,nowait \
-        -acpitable file="$work_directory/acpi-power.aml" \
+        -acpitable file="$work_directory/acpi-power.aml" -nic user,model=e1000e -nic user,model=rtl8139 \
+        -drive file="$work_directory/power-nvme.img",if=none,id=powernvme,format=raw -device nvme,serial=ocarinapower,drive=powernvme \
         -drive file="$work_directory/power.img",if=none,id=powerdisk,format=raw -device ide-hd,drive=powerdisk,bus=ide.0 &
 fi
 if [ "$virtio_sound_available" -eq 1 ]; then

@@ -4,6 +4,7 @@
 #include "block/block.h"
 #include "bus/pci.h"
 #include "cpu/poll.h"
+#include "linux/linux_uapi.h"
 #include "mm/dma.h"
 #include "mm/vmm.h"
 #include "platform/serial.h"
@@ -344,13 +345,30 @@ static void ahci_port_register_disk(ahci_port_t *port, int port_number) {
     block_device_register(&description);
 }
 
+static int ahci_port_link_up(volatile uint8_t *registers) {
+    ahci_write(registers, AHCI_PORT_COMMAND, ahci_read(registers, AHCI_PORT_COMMAND) | AHCI_PORT_COMMAND_SPIN_UP | AHCI_PORT_COMMAND_POWER_ON);
+    return SLEEP_UNTIL((ahci_read(registers, AHCI_PORT_SATA_STATUS) & AHCI_SATA_STATUS_DETECTION_MASK) == AHCI_SATA_DEVICE_PRESENT,
+                       AHCI_LINK_TIMEOUT_MILLISECONDS);
+}
+
+/* Points the port at its memory and starts the command engine once an ATA device answers with its signature. */
+static int ahci_port_engine_start(ahci_port_t *port) {
+    volatile uint8_t *registers = port->registers;
+    if (!ahci_port_attach_memory(port)) return 0;
+    if (ahci_read(registers, AHCI_PORT_SIGNATURE) != AHCI_SIGNATURE_ATA) {
+        ahci_write(registers, AHCI_PORT_INTERRUPT_ENABLE, 0);
+        ahci_port_stop(registers);
+        return 0;
+    }
+    ahci_write(registers, AHCI_PORT_COMMAND, ahci_read(registers, AHCI_PORT_COMMAND) | AHCI_PORT_COMMAND_START);
+    return 1;
+}
+
 static void ahci_probe_port(ahci_controller_t *controller, int port_number) {
     volatile uint8_t *abar = controller->abar;
     if (ahci_ports_used >= AHCI_DISK_MAXIMUM) return;
     volatile uint8_t *registers = abar + AHCI_PORT_REGISTERS_BASE + port_number * AHCI_PORT_REGISTERS_SIZE;
-    ahci_write(registers, AHCI_PORT_COMMAND, ahci_read(registers, AHCI_PORT_COMMAND) | AHCI_PORT_COMMAND_SPIN_UP | AHCI_PORT_COMMAND_POWER_ON);
-    if (!SLEEP_UNTIL((ahci_read(registers, AHCI_PORT_SATA_STATUS) & AHCI_SATA_STATUS_DETECTION_MASK) == AHCI_SATA_DEVICE_PRESENT,
-                     AHCI_LINK_TIMEOUT_MILLISECONDS)) return;
+    if (!ahci_port_link_up(registers)) return;
 
     ahci_port_t *port = &ahci_ports[ahci_ports_used];
     port->controller = controller;
@@ -360,13 +378,7 @@ static void ahci_probe_port(ahci_controller_t *controller, int port_number) {
         port->memory = (dma_buffer_t){ 0 };
     }
     if (!port->memory.virtual_address && !dma_allocate(1, controller->dma_limit, &port->memory)) return;
-    if (!ahci_port_attach_memory(port)) return;
-    if (ahci_read(registers, AHCI_PORT_SIGNATURE) != AHCI_SIGNATURE_ATA) {
-        ahci_write(registers, AHCI_PORT_INTERRUPT_ENABLE, 0);
-        ahci_port_stop(registers);
-        return;
-    }
-    ahci_write(registers, AHCI_PORT_COMMAND, ahci_read(registers, AHCI_PORT_COMMAND) | AHCI_PORT_COMMAND_START);
+    if (!ahci_port_engine_start(port)) return;
     ahci_ports_used++;
     ahci_port_register_disk(port, port_number);
 }
@@ -386,19 +398,20 @@ static int ahci_reset_controller(volatile uint8_t *abar) {
     return 1;
 }
 
-static void ahci_initialize_controller(const pci_device_t *device) {
+static int ahci_initialize_controller(device_t *model_device) {
+    const pci_device_t *device = pci_device_of(model_device);
     pci_bar_t abar_location;
-    if (ahci_controllers_used >= AHCI_CONTROLLER_MAXIMUM) return;
-    if (!pci_read_bar(device, AHCI_ABAR_INDEX, &abar_location) || abar_location.is_io_space) return;
+    if (ahci_controllers_used >= AHCI_CONTROLLER_MAXIMUM) return -ENOSPC;
+    if (!pci_read_bar(device, AHCI_ABAR_INDEX, &abar_location) || abar_location.is_io_space) return -ENODEV;
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     ahci_controller_t *controller = &ahci_controllers[ahci_controllers_used];
     volatile uint8_t *abar = (volatile uint8_t *)vmm_map_mmio(abar_location.address, abar_location.size);
-    if (!abar) return;
+    if (!abar) return -ENOMEM;
     uint64_t dma_limit = (ahci_read(abar, AHCI_HBA_CAPABILITIES) & AHCI_CAPABILITIES_64_BIT) ? DMA_LIMIT_64_BIT : DMA_LIMIT_32_BIT;
     *controller = (ahci_controller_t){ .abar = abar, .dma_limit = dma_limit };
     if (!ahci_reset_controller(abar)) {
         serial_puts("[AHCI] HBA reset timed out\n");
-        return;
+        return -ETIMEDOUT;
     }
     ahci_controllers_used++;
     controller->interrupt_mode = pci_attach_interrupt(device, ahci_interrupt, controller);
@@ -408,16 +421,43 @@ static void ahci_initialize_controller(const pci_device_t *device) {
     serial_puts("\n");
     for (int port_number = 0; port_number < AHCI_PORT_MAXIMUM; port_number++)
         if (ports_implemented & (1u << port_number)) ahci_probe_port(controller, port_number);
-}
-
-static int ahci_probe(device_t *device) {
-    ahci_initialize_controller(pci_device_of(device));
+    model_device->driver_data = controller;
     return 0;
 }
+
+/* Stops every command engine and masks the controller's interrupts (suspend and shutdown). */
+static void ahci_quiesce(device_t *device) {
+    ahci_controller_t *controller = device->driver_data;
+    for (int index = 0; index < ahci_ports_used; index++)
+        if (ahci_ports[index].controller == controller && !ahci_port_stop(ahci_ports[index].registers))
+            serial_puts("[AHCI] a port did not stop\n");
+    ahci_write(controller->abar, AHCI_HBA_GLOBAL_CONTROL, AHCI_GLOBAL_CONTROL_ENABLE);
+}
+
+static int ahci_suspend(device_t *device) {
+    ahci_quiesce(device);
+    return 0;
+}
+
+/* The controller lost its state in D3: reset it, then bring every known port back to its disk. */
+static int ahci_resume(device_t *device) {
+    ahci_controller_t *controller = device->driver_data;
+    if (!ahci_reset_controller(controller->abar)) return -ETIMEDOUT;
+    int result = 0;
+    for (int index = 0; index < ahci_ports_used; index++) {
+        ahci_port_t *port = &ahci_ports[index];
+        if (port->controller == controller && !(ahci_port_link_up(port->registers) && ahci_port_engine_start(port))) result = -EIO;
+    }
+    return result;
+}
+
+static const device_power_operations_t ahci_power = { .suspend = ahci_suspend, .resume = ahci_resume };
 
 static const pci_device_id_t ahci_identifiers[] = {
     PCI_CLASS_INTERFACE_ENTRY(AHCI_PCI_CLASS_STORAGE, AHCI_PCI_SUBCLASS_SATA, AHCI_PCI_INTERFACE_AHCI), PCI_TABLE_END,
 };
-static device_driver_t ahci_driver = { .name = "ahci", .bus = &pci_bus_type, .identifiers = ahci_identifiers, .probe = ahci_probe };
+static device_driver_t ahci_driver = {
+    .name = "ahci", .bus = &pci_bus_type, .identifiers = ahci_identifiers, .probe = ahci_initialize_controller, .shutdown = ahci_quiesce, .power = &ahci_power,
+};
 
 void ahci_initialize(void) { driver_register(&ahci_driver); }

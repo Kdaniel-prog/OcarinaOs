@@ -8,6 +8,7 @@
 #include "core/command_line.h"
 #include "platform/serial.h"
 #include "sched/sched.h"
+#include "linux/linux_uapi.h"
 #include <stddef.h>
 
 #define NVME_PCI_CLASS_STORAGE         0x01
@@ -301,8 +302,7 @@ static int nvme_flush(block_device_t *device) {
 }
 
 /* NVMe 2.0 section 3.6.2: a normal shutdown lets the drive save its mapping tables; namespaces share the controller. */
-static void nvme_shutdown(block_device_t *device) {
-    nvme_controller_t *controller = ((nvme_namespace_t *)device->driver_data)->controller;
+static void nvme_shut_down_controller(nvme_controller_t *controller) {
     if (controller->shut_down || controller->failed) return;
     controller->shut_down = 1;
     uint32_t configuration = nvme_read32(controller, NVME_REGISTER_CONFIGURATION) & ~NVME_CONFIGURATION_SHUTDOWN_MASK;
@@ -311,6 +311,10 @@ static void nvme_shutdown(block_device_t *device) {
     if (!SLEEP_UNTIL((nvme_read32(controller, NVME_REGISTER_STATUS) & NVME_STATUS_SHUTDOWN_MASK) == NVME_STATUS_SHUTDOWN_COMPLETE,
                      NVME_SHUTDOWN_TIMEOUT_MILLISECONDS))
         serial_puts("[NVMe] shutdown did not complete in 5 s\n");
+}
+
+static void nvme_shutdown(block_device_t *device) {
+    nvme_shut_down_controller(((nvme_namespace_t *)device->driver_data)->controller);
 }
 
 static int nvme_create_io_queues(nvme_controller_t *controller) {
@@ -442,29 +446,30 @@ static void nvme_release_controller(nvme_controller_t *controller) {
     nvme_controllers_used--;
 }
 
-static void nvme_initialize_controller(const pci_device_t *device) {
-    if (nvme_controllers_used >= NVME_CONTROLLER_MAXIMUM) return;
+static int nvme_initialize_controller(device_t *model_device) {
+    const pci_device_t *device = pci_device_of(model_device);
+    if (nvme_controllers_used >= NVME_CONTROLLER_MAXIMUM) return -ENOSPC;
     pci_bar_t bar;
-    if (!pci_read_bar(device, 0, &bar) || bar.is_io_space) return;
+    if (!pci_read_bar(device, 0, &bar) || bar.is_io_space) return -ENODEV;
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
     nvme_controller_t *controller = &nvme_controllers[nvme_controllers_used];
     *controller = (nvme_controller_t){ .pci_device = device, .index = nvme_controllers_used++ };
     controller->registers = (volatile uint8_t *)vmm_map_mmio(bar.address, bar.size);
-    if (!controller->registers) { nvme_controllers_used--; return; }
+    if (!controller->registers) { nvme_controllers_used--; return -ENOMEM; }
     controller->interrupt_mode = pci_attach_interrupt(device, nvme_interrupt, controller);
     if (!dma_allocate(1, DMA_LIMIT_64_BIT, &controller->identify_page) || !dma_allocate(1, DMA_LIMIT_64_BIT, &controller->prp_list_page)) {
         nvme_release_controller(controller);
-        return;
+        return -ENOMEM;
     }
     if (!nvme_reset(controller)) {
         serial_puts("[NVMe] controller reset failed\n");
         nvme_release_controller(controller);
-        return;
+        return -EIO;
     }
     if (nvme_identify(controller, NVME_IDENTIFY_CONTROLLER, 0) != 0 || !nvme_create_io_queues(controller)) {
         serial_puts("[NVMe] admin command failed\n");
         nvme_release_controller(controller);
-        return;
+        return -EIO;
     }
     nvme_log_model(controller);
     controller->drop_next_io_command = controller->index == 0 && command_line_has("ocarina.self_test", "faults");
@@ -478,16 +483,32 @@ static void nvme_initialize_controller(const pci_device_t *device) {
         maximum_transfer_bytes = NVME_PAGE_SIZE << transfer_size_shift;
     for (uint32_t namespace_id = 1; namespace_id <= namespace_count && namespace_id <= NVME_NAMESPACE_MAXIMUM; namespace_id++)
         nvme_register_namespace(controller, namespace_id, maximum_transfer_bytes);
-}
-
-static int nvme_probe(device_t *device) {
-    nvme_initialize_controller(pci_device_of(device));
+    model_device->driver_data = controller;
     return 0;
 }
+
+static int nvme_suspend(device_t *device) {
+    nvme_shut_down_controller(device->driver_data);
+    return 0;
+}
+
+/* The shutdown disabled the controller: bring the admin and I/O queues back as after a command timeout. */
+static int nvme_resume(device_t *device) {
+    nvme_controller_t *controller = device->driver_data;
+    if (controller->failed) return -EIO;
+    controller->shut_down = 0;
+    return nvme_reset(controller) && nvme_create_io_queues(controller) ? 0 : -EIO;
+}
+
+static void nvme_driver_shutdown(device_t *device) { nvme_shut_down_controller(device->driver_data); }
+
+static const device_power_operations_t nvme_power = { .suspend = nvme_suspend, .resume = nvme_resume };
 
 static const pci_device_id_t nvme_identifiers[] = {
     PCI_CLASS_INTERFACE_ENTRY(NVME_PCI_CLASS_STORAGE, NVME_PCI_SUBCLASS_NVM, NVME_PCI_INTERFACE_NVME), PCI_TABLE_END,
 };
-static device_driver_t nvme_driver = { .name = "nvme", .bus = &pci_bus_type, .identifiers = nvme_identifiers, .probe = nvme_probe };
+static device_driver_t nvme_driver = {
+    .name = "nvme", .bus = &pci_bus_type, .identifiers = nvme_identifiers, .probe = nvme_initialize_controller, .shutdown = nvme_driver_shutdown, .power = &nvme_power,
+};
 
 void nvme_initialize(void) { driver_register(&nvme_driver); }

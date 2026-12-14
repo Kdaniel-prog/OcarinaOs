@@ -1,5 +1,6 @@
 /* hal/audio/hda.c — Intel HDA: every controller and codec, one card per codec (analog first), controller reset, interrupt-driven CORB/RIRB verbs, widget graph walk, period-interrupt BDL streams (see docs/drivers/audio.md). */
 #include "hda.h"
+#include "../../kernel/linux/linux_uapi.h"
 #include "sound_card.h"
 #include "bus/pci.h"
 #include "cpu/poll.h"
@@ -841,11 +842,14 @@ static hda_controller_t *hda_controller_start(const pci_device_t *device, const 
     return NULL;
 }
 
-static void hda_controller_probe(const pci_device_t *device) {
+static int hda_controller_probe(device_t *model_device) {
+    const pci_device_t *device = pci_device_of(model_device);
     pci_bar_t bar;
-    if (hda_controller_count == HDA_CONTROLLER_MAXIMUM || !pci_read_bar(device, 0, &bar) || bar.is_io_space) return;
+    if (hda_controller_count == HDA_CONTROLLER_MAXIMUM) return -ENOSPC;
+    if (!pci_read_bar(device, 0, &bar) || bar.is_io_space) return -ENODEV;
     hda_controller_t *controller = hda_controller_start(device, &bar);
-    if (!controller) return;
+    if (!controller) return -EIO;
+    model_device->driver_data = controller;
     hda_controllers[hda_controller_count++] = controller;
     uint16_t capabilities = hda_read16(controller, HDA_GLOBAL_CAPABILITIES);
     controller->input_streams = (uint8_t)((capabilities >> HDA_INPUT_STREAMS_SHIFT) & HDA_STREAM_COUNT_MASK);
@@ -856,6 +860,7 @@ static void hda_controller_probe(const pci_device_t *device) {
     uint16_t codecs = hda_read16(controller, HDA_STATE_CHANGE_STATUS) & HDA_CODEC_MASK;
     for (uint8_t address = 0; address < HDA_CODEC_MAXIMUM; address++)
         if (codecs & (1u << address)) hda_codec_probe(controller, address);
+    return 0;
 }
 
 static void hda_register_cards(int digital_only) {
@@ -867,13 +872,19 @@ static void hda_register_cards(int digital_only) {
 }
 
 /* Every controller and codec first, then analog cards before HDMI-only ones, so card 0 is the jack even beside a GPU. */
-static int hda_probe(device_t *device) {
-    hda_controller_probe(pci_device_of(device));
-    return 0;
+/* Linux azx_shutdown: no interrupts, no command or response ring, and the controller in reset stops every stream. */
+static void hda_shutdown(device_t *device) {
+    hda_controller_t *controller = device->driver_data;
+    hda_write32(controller, HDA_INTERRUPT_CONTROL, 0);
+    hda_write8(controller, HDA_CORB_CONTROL, 0);
+    hda_write8(controller, HDA_RIRB_CONTROL, 0);
+    hda_write32(controller, HDA_GLOBAL_CONTROL, hda_read32(controller, HDA_GLOBAL_CONTROL) & ~HDA_GLOBAL_CONTROL_RUNNING);
 }
 
 static const pci_device_id_t hda_identifiers[] = { PCI_CLASS_ENTRY(HDA_PCI_CLASS_MULTIMEDIA, HDA_PCI_SUBCLASS_AUDIO), PCI_TABLE_END };
-static device_driver_t hda_driver = { .name = "snd_hda_intel", .bus = &pci_bus_type, .identifiers = hda_identifiers, .probe = hda_probe };
+static device_driver_t hda_driver = {
+    .name = "snd_hda_intel", .bus = &pci_bus_type, .identifiers = hda_identifiers, .probe = hda_controller_probe, .shutdown = hda_shutdown,
+};
 
 void hda_initialize(void) {
     driver_register(&hda_driver);
