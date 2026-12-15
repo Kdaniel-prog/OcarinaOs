@@ -275,7 +275,7 @@ static int64_t buffers_update(io_uring_ring_t *ring, const resource_update_t *up
     uint32_t done = 0;
     for (; !error && done < update->count; done++) {
         uint32_t slot = update->offset + done;
-        io_uring_fixed_buffer_t *buffer;
+        io_uring_fixed_buffer_t *buffer = NULL;
         uint64_t tag;
         error = buffer_get(table, update->data, done, &buffer);
         if (!error) error = tag_get(update->tags, done, &tag);

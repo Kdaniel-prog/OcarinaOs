@@ -1,5 +1,6 @@
 /* kernel/linux/process_files.c — Linux /proc files about processes and memory policy (see docs/linux-abi.md, "proc"). */
 #include "process_files.h"
+#include "out_of_memory.h"
 #include "process_filesystem.h"
 #include "system_statistics.h"
 #include "task.h"

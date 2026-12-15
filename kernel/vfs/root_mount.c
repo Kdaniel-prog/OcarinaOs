@@ -97,10 +97,9 @@ void root_filesystem_mount(void) {
     if (*prefix || guid_parse(text, guid) < 0) return root_failure("only PARTUUID=<guid> is supported", value);
     block_device_t *device = block_device_find_by_partition_guid(guid);
     if (!device) return root_failure("no partition with that GUID", value);
-    vnode_t *root = disk_mount_probe(device);
-    if (!root) return root_failure("no known filesystem on the partition", value);
-    if (vfs_mount("/", root) < 0) return root_failure("cannot mount it", value);
-    device->mounted = 1;
+    int result = disk_mount_at(device, "/", NULL);
+    if (result == VFS_ERROR_INVALID) return root_failure("no known filesystem on the partition", value);
+    if (result < 0) return root_failure("cannot mount it", value);
     virtual_directories_move();
     serial_puts("[VFS] root on ");
     serial_puts(device->name);

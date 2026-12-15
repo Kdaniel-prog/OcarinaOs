@@ -12,8 +12,6 @@ typedef struct process_view {
 
 /* Replaces the lookup and readdir of /proc, which lists the live processes besides its fixed entries. */
 void process_filesystem_initialize(vnode_t *proc_directory);
-/* A reaped process leaves no cached /proc/<pid> name behind. */
-void process_filesystem_process_reaped(linux_process_t *process);
 
 /* Linux __ptrace_may_access for PTRACE_MODE_READ: the same process, the same IDs, or CAP_SYS_PTRACE. */
 int  process_may_access(linux_process_t *target);

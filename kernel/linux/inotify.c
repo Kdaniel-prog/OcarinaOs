@@ -90,8 +90,8 @@ static void event_append(inotify_instance_t *instance, inotify_header_t header, 
     linux_wait_queue_wake(&instance->waiters, POLLIN);
 }
 
-static void event_queue(inotify_instance_t *instance, int32_t descriptor, uint32_t mask, const char *name, uint32_t cookie) {
-    inotify_header_t header = { .descriptor = descriptor, .mask = mask, .cookie = cookie, .length = name_field_length(name) };
+static void event_queue(inotify_instance_t *instance, inotify_header_t header, const char *name) {
+    header.length = name_field_length(name);
     if (event_repeats(instance, &header, name)) return;
     if (instance->queued_events < INOTIFY_QUEUE_MAXIMUM) { event_append(instance, header, name); return; }
     if (instance->last && instance->last->header.mask == IN_Q_OVERFLOW) return;
@@ -134,12 +134,13 @@ static void watch_remove(inotify_watch_t *watch) {
     inotify_instance_t *instance = watch_instance(watch);
     int32_t descriptor = watch->descriptor;
     watch_destroy(watch);
-    event_queue(instance, descriptor, IN_IGNORED, "", 0);
+    event_queue(instance, (inotify_header_t){ .descriptor = descriptor, .mask = IN_IGNORED }, "");
 }
 
 static void watch_deliver(notify_watch_t *base, uint32_t mask, const char *name, uint32_t cookie) {
     inotify_watch_t *watch = BALANCED_TREE_ENTRY(base, inotify_watch_t, base);
-    event_queue(watch_instance(watch), watch->descriptor, mask, name, cookie);
+    inotify_header_t header = { .descriptor = watch->descriptor, .mask = mask, .cookie = cookie };
+    event_queue(watch_instance(watch), header, name);
     if (watch->one_shot) watch_remove(watch);
 }
 
@@ -255,7 +256,8 @@ static int64_t sys_inotify_add_watch(int64_t descriptor, uint64_t path_address, 
     char path[VFS_PATH_MAX];
     vnode_t *vnode;
     int result = linux_resolve_path(AT_FDCWD, path_address, path);
-    if (result == 0) result = (arguments & IN_DONT_FOLLOW) ? vfs_lookup_no_follow(path, &vnode) : vfs_lookup(path, &vnode);
+    if (result != 0) return result;
+    result = (arguments & IN_DONT_FOLLOW) ? vfs_lookup_no_follow(path, &vnode) : vfs_lookup(path, &vnode);
     if (result < 0) return result;
     if ((arguments & IN_ONLYDIR) && vnode->type != VFS_TYPE_DIR) result = -ENOTDIR;
     else if ((result = vfs_permission(vnode, VFS_MAY_READ)) == 0) {

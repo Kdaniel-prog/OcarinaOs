@@ -1,5 +1,6 @@
 /* kernel/linux/cgroup_io.c - the cgroup v2 io controller: io.stat counts block I/O, io.max throttles by sleeping, io.weight shares a disk by fair queueing; see docs/linux-abi.md ("cgroup v2"). */
 #include "cgroup_internal.h"
+#include "core/panic.h"
 #include "../../kernel/block/block.h"
 #include "../../kernel/vfs/vfs.h"
 #include "../../kernel/lib/balanced_tree.h"
@@ -177,21 +178,27 @@ static int chain_prepare(cgroup_t *leaf, uint32_t disk_number) {
     return 1;
 }
 
-/* A cgroup is active while it has requests or active children; it then counts in its parent's divisor (Linux iocost iocg_activate). */
+/* chain_prepare allocates all entries before admission. They live until the cgroup is released. */
+static cgroup_io_entry_t *active_entry(const cgroup_io_t *io, uint32_t disk_number) {
+    cgroup_io_entry_t *entry = entry_find(io, disk_number);
+    if (!entry) kernel_panic("missing active cgroup I/O entry for disk %u", disk_number);
+    return entry;
+}
+
 static void flow_activate(cgroup_t *leaf, uint32_t disk_number) {
     for (cgroup_t *cgroup = leaf; cgroup->parent; cgroup = cgroup->parent) {
-        cgroup_io_entry_t *entry = entry_find(&cgroup->io, disk_number);
+        cgroup_io_entry_t *entry = active_entry(&cgroup->io, disk_number);
         if (entry->active_references++) return;
         entry->active_weight = entry_weight(cgroup, entry);
-        entry_find(&cgroup->parent->io, disk_number)->child_active_weight_sum += entry->active_weight;
+        active_entry(&cgroup->parent->io, disk_number)->child_active_weight_sum += entry->active_weight;
     }
 }
 
 static void flow_deactivate(cgroup_t *leaf, uint32_t disk_number) {
     for (cgroup_t *cgroup = leaf; cgroup->parent; cgroup = cgroup->parent) {
-        cgroup_io_entry_t *entry = entry_find(&cgroup->io, disk_number);
+        cgroup_io_entry_t *entry = active_entry(&cgroup->io, disk_number);
         if (--entry->active_references) return;
-        entry_find(&cgroup->parent->io, disk_number)->child_active_weight_sum -= entry->active_weight;
+        active_entry(&cgroup->parent->io, disk_number)->child_active_weight_sum -= entry->active_weight;
     }
 }
 
@@ -199,8 +206,8 @@ static void flow_deactivate(cgroup_t *leaf, uint32_t disk_number) {
 static uint64_t hierarchical_weight(cgroup_t *leaf, uint32_t disk_number) {
     uint64_t share = HWEIGHT_ONE;
     for (cgroup_t *cgroup = leaf; cgroup->parent; cgroup = cgroup->parent) {
-        const cgroup_io_entry_t *entry = entry_find(&cgroup->io, disk_number);
-        share = share * entry->active_weight / entry_find(&cgroup->parent->io, disk_number)->child_active_weight_sum;
+        const cgroup_io_entry_t *entry = active_entry(&cgroup->io, disk_number);
+        share = share * entry->active_weight / active_entry(&cgroup->parent->io, disk_number)->child_active_weight_sum;
     }
     return share ? share : 1;
 }
@@ -215,7 +222,7 @@ static void disk_serve(io_disk_t *disk, io_request_t *request) {
 /* Fair queueing tags: a request starts at the later of the disk's virtual time and its cgroup's last finish, and costs bytes divided by the share. */
 static void request_tag(io_request_t *request, const io_disk_t *disk, uint64_t bytes) {
     uint32_t disk_number = disk->disk_number;
-    cgroup_io_entry_t *entry = entry_find(&request->cgroup->io, disk_number);
+    cgroup_io_entry_t *entry = active_entry(&request->cgroup->io, disk_number);
     request->start_tag = entry->virtual_finish > disk->virtual_time ? entry->virtual_finish : disk->virtual_time;
     request->finish_tag = request->start_tag + (bytes + REQUEST_COST_BASE) * HWEIGHT_ONE / hierarchical_weight(request->cgroup, disk_number);
     entry->virtual_finish = request->finish_tag;
@@ -273,9 +280,10 @@ static int served_expected_next(const io_request_t *waiting, uint64_t served_nex
 /* The request in service is done: the waiting request with the smallest start tag takes the disk, unless the cgroup just served is entitled to it. */
 static void weight_finish(uint32_t disk_number) {
     io_disk_t *disk = disk_obtain(disk_number);
+    if (!disk || !disk->in_service) kernel_panic("unexpected I/O completion for disk %u", disk_number);
     cgroup_t *served = disk->service_cgroup;
     flow_deactivate(served, disk_number);
-    uint64_t served_next_start = entry_find(&served->io, disk_number)->virtual_finish;
+    uint64_t served_next_start = active_entry(&served->io, disk_number)->virtual_finish;
     balanced_tree_node_t *first = balanced_tree_first(&disk->waiting);
     io_request_t *next = first ? BALANCED_TREE_ENTRY(first, io_request_t, node) : NULL;
     disk->in_service = 0;

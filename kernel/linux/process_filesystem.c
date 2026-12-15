@@ -49,7 +49,6 @@ typedef struct process_node {
     const process_entry_t *entry;
 } process_node_t;
 
-static vnode_t         *proc_root;
 static const vnode_ops_t *ramfs_directory_operations;
 static vnode_ops_t      root_operations, process_directory_operations, file_operations, link_operations, namespace_link_operations;
 
@@ -519,15 +518,7 @@ static int namespace_link_follow(vnode_t *vnode, dentry_t **target) {
 
 /* ── Setup ──────────────────────────────────────────────────────────── */
 
-void process_filesystem_process_reaped(linux_process_t *process) {
-    char digits[16];
-    text_t text = TEXT_INITIALIZER(digits);
-    text_append_decimal(&text, (uint64_t)linux_pid(process));
-    if (proc_root) dentry_invalidate_child(proc_root, digits);
-}
-
 void process_filesystem_initialize(vnode_t *proc_directory) {
-    proc_root = proc_directory;
     ramfs_directory_operations = proc_directory->ops;
     root_operations = *ramfs_directory_operations;
     root_operations.lookup = root_lookup;

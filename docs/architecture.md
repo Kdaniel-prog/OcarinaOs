@@ -136,6 +136,30 @@ their magic bytes and the execute bit, not by an extension. Windows `.exe` files
 are `.deb` and Flatpak (AppImage runs as a plain ELF). Start menu and desktop shortcuts are freedesktop `.desktop` files.
 Shared libraries are `.so`. File Explorer shows the name and icon from the `.desktop` file and the type "Application".
 
+### Opening a download and granting access (planned)
+
+Keep the system installer in `userspace/installer/`. It formats disks and installs OcarinaOs.
+Opening a downloaded app must never invoke that installer. The proposed app flow has four parts.
+
+1. File Explorer sends the selected file to a userspace app service. Identify the format from the
+   opened file, show the publisher if verified, and use that same file for the approved operation.
+   Downloading alone never starts a program.
+2. The service records an app identity for the current user. Route Linux packages to the package
+   manager and Windows installers to Wine with a private prefix per app. Run the installer without
+   administrator rights. Publish shortcuts and an uninstall entry only after success.
+3. Enforce access in the kernel or the service that owns the resource. Identify the app from the
+   caller's credentials, including Wine helpers and child processes. A prefix is storage, not a
+   security boundary. A direct device open must respect the same decision as a desktop request.
+4. Match the [per-app settings preview](design/settings-privacy-app-mockup.png). Ask on first use,
+   offer one-time access, remember Allow or Never per user, app and resource, and show recent use.
+   Revocation must stop active capture. Reset returns the app to Ask.
+
+Acceptance test for the first GUI release: install a Linux app and a Windows app, launch each from
+Start, allow camera use once in one and deny it in the other. Check the denial from a child process,
+relaunch both, reset permissions and uninstall. A failed install must leave no shortcut or grant.
+Before this test, finish the writable Wine prefix and `cmd` test (WINE-2), then verify window creation
+and input. Track Vulkan and frame times separately for each game and GPU.
+
 ### Chrome bring-up checklist (the Linux ABI test target)
 `clone`/threads, `futex`, `epoll`, `eventfd`, `memfd_create`, `mmap(MAP_SHARED)` on memfd, `/dev/shm`, `socketpair`,
 `sendmsg` with `SCM_RIGHTS` (fd passing), `/proc/self/*`, fontconfig, Wayland compositor, software GL (SwiftShader).

@@ -245,8 +245,7 @@ in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cp
     NVMe, AHCI) shows the ratios.
 - **Namespace creation:** `clone` and `unshare` with `CLONE_NEWCGROUP` (`CAP_SYS_ADMIN`, else `EPERM`); `unshare` with
   any other flag, and `clone` with any other namespace flag, is `EINVAL` as on a Linux built without those namespaces.
-- **Gaps:** `setns` for cgroup namespaces (`ENOSYS`) and `/proc/<pid>/ns/cgroup` (procfs has only `/proc/self`; they
-  come with the nsfs of the `process-namespaces` branch, which is not merged), the mount view of a cgroup namespace
+- **Gaps:** `setns` for cgroup namespaces and `/proc/<pid>/ns/cgroup` (nsfs exposes UTS and IPC), the mount view of a cgroup namespace
   (needs the SEC-12 mount namespaces), PSI triggers on the pressure files (CGROUP-3), threaded cgroups, `io.cost`,
   `io.latency`, `memory.stat` beyond `anon` and `file`, a per-cgroup page-cache LRU (backlog CGROUP-2).
 Test: `OCARINA-ABI-CGROUP-OK` (hierarchy and errors, `cpu.weight`/`cpu.max` with a throttled child, a group with one

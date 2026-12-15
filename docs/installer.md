@@ -9,7 +9,7 @@ There is no installer UI yet (the OOBE disk page waits for the UI phase); the in
 |------|-------|-----------|
 | Partitioning, FAT32 and ext4 creation, tree copy | `userspace/installer/` (freestanding C, no libc) | The kernel only exposes devices ([architecture.md](architecture.md)); the formatters need no kernel internals, only `/dev/<disk>` and the Linux block ioctls |
 | `mount(2)` | `kernel/linux/filesystem_syscalls.c` | The installer fills the new volumes through the existing kernel FAT32 and ext4 drivers, so no second file writer exists |
-| `root=PARTUUID=` | `kernel/vfs/root_mount.c`, `kernel/core/command_line.c` | The kernel must find `/` before init starts |
+| `root=PARTUUID=` | `kernel/vfs/root_mount.c`, `kernel/core/boot_parameters.c` | The kernel must find `/` before init starts |
 | Partition GUIDs | `kernel/block/partition.c` | `block_device_t.partition_guid` holds the GPT unique GUID |
 
 `unmodified sgdisk/mkfs.ext4` (the backlog idea) were not used: they are dynamic programs with many libraries, the ISO ships none
@@ -55,9 +55,9 @@ Progress lines on the serial port: `[installer] GPT written on ...`, `ESP ready`
   `e2fsck -fn` accepts the result, and so does the kernel's ext4 driver, which mounts it read-write.
 
 ## Boot from disk
-`root=PARTUUID=<guid>` on the kernel command line (`command_line_string`). After the disk drivers have run, `root_filesystem_mount()`:
+`root=PARTUUID=<guid>` on the kernel command line (`boot_parameters_string`). After the disk drivers have run, `root_filesystem_mount()`:
 1. finds the partition by its GPT unique GUID (`block_device_find_by_partition_guid`, a scan of the block registry);
-2. probes its filesystem with the same list the `/mnt/<device>` auto-mount uses (`disk_mount_probe`);
+2. probes its filesystem with the same list the `/mnt/<device>` auto-mount uses (`disk_mount_at`);
 3. mounts it as `/` (`vfs_mount("/", ...)`: the new root replaces the old root dentry; the boot ramfs stays alive);
 4. creates `/sys /dev /proc /run /tmp /mnt` on the new root if missing and mounts the boot ramfs directories of the same name
    on them, so `/sys`, `/dev`, `/proc` (and the cgroup mount below `/sys`) survive and `/run`, `/tmp` stay in RAM;
@@ -80,7 +80,7 @@ FAT32 clears FAT[1]'s dirty bit in `sync`. `reboot(2)` power-off and restart cal
 power-off the host sees `Filesystem state: clean` without `needs_recovery` on ext4 and a clean `fsck.fat -n`. Step 23 checks both
 after each boot; step 6 checks FAT32 after `poweroff -f`.
 
-## Test (smoke step 23, `tools/test/install_test.sh`)
+## Test (smoke step 26, `tools/test/install_test.sh`)
 `make iso-install-test` adds `userspace/install_test/` (a service of the live session) to the ISO. Per variant (virtio-blk,
 NVMe, NVMe with 4096-byte sectors; each on its own empty 2 GiB disk, UEFI with OVMF, protected CPU):
 1. Boot with the ISO: the service runs the installer on the disk, writes a file to the new root and powers off.

@@ -2,7 +2,6 @@
 #include "io_uring.h"
 #include "out_of_memory.h"
 #include "cgroup.h"
-#include "process_filesystem.h"
 #include "terminal.h"
 #include "user_counts.h"
 #include "platform/serial.h"
@@ -294,7 +293,6 @@ static void process_put(linux_process_t *process) {
 }
 
 void linux_process_release(linux_process_t *process) {
-    process_filesystem_process_reaped(process);
     terminal_process_released(process);
     namespace_process_exited(process);
     cgroup_process_reap(process);

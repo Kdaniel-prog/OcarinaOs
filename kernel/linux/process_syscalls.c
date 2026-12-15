@@ -89,7 +89,7 @@ static linux_process_t *child_process_create(linux_process_t *parent, const clon
 
 static int64_t do_clone(const clone_request_t *request) {
     uint64_t flags = request->flags, stack = request->stack, tls = request->tls;
-    if (flags & ~CLONE_SUPPORTED_FLAGS) return -EINVAL;   /* namespaces and pidfds: a Linux built without them */
+    if (flags & ~CLONE_SUPPORTED_FLAGS) return -EINVAL;   /* Unsupported clone flags. */
     if ((flags & CLONE_SETTLS) && tls >= USER_SPACE_END) return -EPERM;
     if ((flags & CLONE_THREAD) && (!(flags & CLONE_SIGHAND) || !(flags & CLONE_VM))) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;

@@ -129,7 +129,7 @@ static int lookup_child(dentry_t *parent, const char *name, dentry_t **out) {
         } else {
             child = dentry_allocate(parent, name, vnode);
             if (!child) { vnode_release(vnode); return VFS_ERROR_NO_MEMORY; }
-            if (generation == dentry_generation()) dentry_hash(child);
+            if (!(directory->flags & VNODE_FLAG_UNCACHED_NAMES) && generation == dentry_generation()) dentry_hash(child);
         }
     }
     if (!child->vnode) { dentry_release(child); return VFS_ERROR_NOT_FOUND; }

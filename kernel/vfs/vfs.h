@@ -136,7 +136,7 @@ typedef struct vnode_ops {
 #define VNODE_FLAG_CASE_INSENSITIVE  0x1    /* directory matches names without case: no negative dentries */
 #define VNODE_FLAG_RELEASE_PENDING   0x2    /* release operation running; see vnode_release_finish */
 #define VNODE_FLAG_MODE_SET          0x4    /* permissions hold the real mode bits, even 0 */
-#define VNODE_FLAG_UNCACHED_NAMES    0x8    /* names appear behind the VFS's back (/proc/<pid>): a miss is not cached */
+#define VNODE_FLAG_UNCACHED_NAMES    0x8    /* dynamic entries such as /proc/<pid> bypass both positive and negative caching */
 
 /* In-memory inode: one per filesystem object, freed by its filesystem after the last vnode_release. */
 typedef struct vnode {

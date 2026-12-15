@@ -21,35 +21,27 @@ static const filesystem_kind_t kinds[] = {
     { ntfs_mount, "ntfs", 0x5346544E }, { fat_mount, "vfat", 0x4D44 },
 };
 
-static vnode_t *probe(block_device_t *device, const filesystem_kind_t **kind) {
+int disk_mount_at(block_device_t *device, const char *path, vnode_t *parent) {
     for (uint64_t index = 0; index < sizeof(kinds) / sizeof(kinds[0]); index++) {
         vnode_t *root = kinds[index].probe(device);
-        if (root) { *kind = &kinds[index]; return root; }
+        if (!root) continue;
+        if (parent && !ramfs_mkdir(parent, device->name)) return VFS_ERROR_NO_MEMORY;
+        int result = vfs_mount(path, root);
+        if (result < 0) return result;
+        vfs_mount_describe(root, kinds[index].type, kinds[index].magic);
+        device->mounted = 1;
+        return 0;
     }
-    return NULL;
-}
-
-vnode_t *disk_mount_probe(block_device_t *device) {
-    const filesystem_kind_t *kind;
-    return probe(device, &kind);
+    return VFS_ERROR_INVALID;
 }
 
 static void mount_device(vnode_t *mount_directory, block_device_t *device) {
-    const filesystem_kind_t *kind;
-    vnode_t *root = probe(device, &kind);
-    if (root) {
-        char path[MOUNT_PATH_MAXIMUM] = MOUNT_DIRECTORY;
-        int length = sizeof(MOUNT_DIRECTORY) - 1;
-        for (int character = 0; device->name[character]; character++) path[length++] = device->name[character];
-        path[length] = '\0';
-        if (!ramfs_mkdir(mount_directory, device->name) || vfs_mount(path, root) < 0)
-            serial_puts("[VFS] cannot create the mount point\n");
-        else {
-            vfs_mount_describe(root, kind->type, kind->magic);
-            device->mounted = 1;
-        }
-        return;
-    }
+    char path[MOUNT_PATH_MAXIMUM] = MOUNT_DIRECTORY;
+    int length = sizeof(MOUNT_DIRECTORY) - 1;
+    for (int character = 0; device->name[character]; character++) path[length++] = device->name[character];
+    path[length] = '\0';
+    int result = disk_mount_at(device, path, mount_directory);
+    if (result < 0 && result != VFS_ERROR_INVALID) serial_puts("[VFS] cannot create the mount point\n");
 }
 
 void disk_mount_all(void) {

@@ -162,11 +162,7 @@ static int64_t sys_mount(uint64_t source_address, uint64_t target_address, uint6
     vnode_release(source);
     if (!device) return -ENOTBLK;
     if (device->mounted) return -EBUSY;
-    vnode_t *root = disk_mount_probe(device);
-    if (!root) return -EINVAL;
-    result = vfs_mount(target_path, root);
-    if (result == 0) device->mounted = 1;
-    return result;
+    return disk_mount_at(device, target_path, NULL);
 }
 
 void linux_register_filesystem_syscalls(syscall_fn_t *table) {

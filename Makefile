@@ -663,7 +663,7 @@ iso-crash-test:
 	$(call iso_create,iso-crash-test,$(CRASH_TEST_ISO))
 	rm -rf iso-crash-test
 
-# After make iso: the live session installs onto an empty disk, the installed system boots alone (smoke step 23, docs/installer.md).
+# After make iso: the live session installs onto an empty disk, the installed system boots alone (smoke step 26, docs/installer.md).
 INSTALL_TEST_ISO := ocarina-install-test.iso
 
 iso-install-test: $(INSTALL_TEST_ELF)
