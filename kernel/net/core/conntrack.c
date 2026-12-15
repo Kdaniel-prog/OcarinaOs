@@ -196,7 +196,7 @@ static uint64_t timeout_of(const conntrack_entry_t *entry) {
 
 static conntrack_entry_t *entry_create(const conntrack_tuple_t *tuple) {
     if (entry_count >= CONNTRACK_LIMIT) return NULL;
-    conntrack_entry_t *entry = slab_allocate(&entry_cache);
+    conntrack_entry_t *entry = slab_cache_allocate(&entry_cache, MEMORY_TAG_CONNECTION_TRACKING);
     if (!entry) return NULL;
     memory_set(entry, 0, sizeof(*entry));
     entry->nodes[0].tuple = *tuple;

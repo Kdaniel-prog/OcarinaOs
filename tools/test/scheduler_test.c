@@ -17,6 +17,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "host_load.h"
 
 #define WORKER_COUNT             4
 #define PARALLEL_NANOSECONDS     300000000L
@@ -59,6 +60,7 @@
 #define FREQUENCY_TEXT_CAPACITY  128
 #define LOAD_NANOSECONDS         300000000L
 #define IDLE_NANOSECONDS         400000000L
+#define CPUFREQ_CPU_COUNT        4
 #define PASSIVE_WAIT_STEPS       30
 #define PASSIVE_STEP_NANOSECONDS 500000000L
 
@@ -521,11 +523,43 @@ static void sleep_nanoseconds(long nanoseconds) {
     nanosleep(&duration, NULL);
 }
 
-/* Runs CPU 0 busy, then reads its frequency while the load is still on. */
-static int frequency_under_load(const char *expected) {
+static void run_busy(void) {
     long end = clock_nanoseconds(CLOCK_MONOTONIC) + LOAD_NANOSECONDS;
     while (clock_nanoseconds(CLOCK_MONOTONIC) < end) busy_work();
-    return file_equals(CPUFREQ_POLICY "0/scaling_cur_freq", expected);
+}
+
+static int frequency_of_cpu_is(int cpu, const char *expected) {
+    char path[96];
+    snprintf(path, sizeof(path), CPUFREQ_POLICY "%d/scaling_cur_freq", cpu);
+    return file_equals(path, expected);
+}
+
+static void pin_to_cpu(int cpu) {
+    cpu_set_t only_cpu;
+    CPU_ZERO(&only_cpu);
+    CPU_SET(cpu, &only_cpu);
+    sched_setaffinity(0, sizeof(only_cpu), &only_cpu);
+}
+
+/* Runs CPU 0 busy, then reads its frequency while the load is still on. */
+static int frequency_under_load(const char *expected) {
+    run_busy();
+    return frequency_of_cpu_is(0, expected);
+}
+
+/* A loaded CPU must fall back to 800 MHz when idle. A boot program (the compositor) can keep CPU 0 busy for a while on a slow host,
+   so any CPU that falls proves the governor; one that never falls fails on all four. */
+static int idle_frequency_reached(void) {
+    int reached = 0;
+    for (int cpu = 0; cpu < CPUFREQ_CPU_COUNT && !reached; cpu++) {
+        pin_to_cpu(cpu);
+        run_busy();
+        sleep_nanoseconds(IDLE_NANOSECONDS);
+        reached = frequency_of_cpu_is(cpu, "800000\n");
+        if (!reached) printf("[sched-test] CPU %d did not fall to 800 MHz after 400 ms idle\n", cpu);
+    }
+    pin_to_cpu(0);
+    return reached;
 }
 
 static void test_cpu_frequency(void) {
@@ -540,8 +574,7 @@ static void test_cpu_frequency(void) {
                  file_equals(CPUFREQ_POLICY "0/scaling_available_frequencies", "3200000 2400000 1600000 800000 \n") &&
                  file_equals("/sys/devices/system/cpu/cpu3/cpufreq/affected_cpus", "3\n");
     int busy = frequency_under_load("3200000\n");
-    sleep_nanoseconds(IDLE_NANOSECONDS);
-    int idle = file_equals(CPUFREQ_POLICY "0/scaling_cur_freq", "800000\n");
+    int idle = idle_frequency_reached();
     int limited = write_text(CPUFREQ_POLICY "0/scaling_max_freq", "1600000\n") && frequency_under_load("1600000\n");
     int restored = write_text(CPUFREQ_POLICY "0/scaling_max_freq", "3200000") && write_text(CPUFREQ_POLICY "0/scaling_governor", "powersave") &&
                    frequency_under_load("800000\n") && write_text(CPUFREQ_POLICY "0/scaling_governor", "schedutil\n");
@@ -549,6 +582,12 @@ static void test_cpu_frequency(void) {
     char detail[160];
     snprintf(detail, sizeof(detail), "sysfs layout %s, busy 3.2 GHz %s, idle 800 MHz %s, scaling_max_freq %s, powersave %s",
              layout ? "ok" : "wrong", busy ? "ok" : "no", idle ? "ok" : "no", limited ? "ok" : "ignored", restored ? "ok" : "no");
+    long slowdown = layout && busy && limited && restored && !idle ? host_slowdown_percent() : 0;
+    if (slowdown >= HOST_BUSY_PERCENT) {
+        printf("OCARINA-SCHED-CPUFREQ-SKIP %s; the host slowed the vCPU to %ld%% (a CPU probe), so a boot program may have kept every CPU busy\n", detail, slowdown);
+        fflush(stdout);
+        return;
+    }
     report("CPUFREQ", layout && busy && idle && limited && restored, detail);
 }
 

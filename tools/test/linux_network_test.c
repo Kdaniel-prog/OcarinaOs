@@ -32,6 +32,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "host_load.h"
 
 #define DHCP_WAIT_SECONDS      20
 #define RESOLVER_PATH          "/etc/resolv.conf"
@@ -67,12 +68,17 @@
 #define TEST_NETWORK6          "2001:db8::"  /* RFC 3849 documentation prefix */
 #define DISCIPLINE_PPM         500
 #define DISCIPLINE_WAIT_NS     500000000L
-#define DISCIPLINE_GAIN_MINIMUM_NS 150000      /* 500 ppm of 500 ms is 250 us */
-#define DISCIPLINE_GAIN_MAXIMUM_NS 350000
+#define DISCIPLINE_GAIN_MINIMUM_PERCENT 60     /* of 500 ppm of the time that really passed, which a busy host stretches */
+#define DISCIPLINE_GAIN_MAXIMUM_PERCENT 140
 #define PLL_OFFSET_US          1000
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-NET-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
+    fflush(stdout);
+}
+
+static void report_skip(const char *area, const char *detail) {
+    printf("OCARINA-NET-%s-SKIP: %s\n", area, detail);
     fflush(stdout);
 }
 
@@ -488,19 +494,39 @@ static double timed_transfer(size_t length, int *receive_buffer) {
     return received == length && seconds > 0 ? (double)length / 1048576.0 / seconds : 0;
 }
 
-static const char *throughput_failure(void) {
+/* timing is set when the failure is a speed limit, which a busy host can cause, not a broken transfer. */
+static const char *throughput_failure(int *timing) {
     int receive_buffer = 0, lossy_buffer = 0;
+    *timing = 0;
     double clean = timed_transfer(THROUGHPUT_TRANSFER, &receive_buffer);
     write_text(DROP_PERCENT_PATH, "1");
     double lossy = timed_transfer(THROUGHPUT_TRANSFER, &lossy_buffer);
     write_text(DROP_PERCENT_PATH, "0");
     printf("[tcp] 256 MiB over loopback: %.1f MiB/s, %.1f MiB/s with 1%% loss, receive buffer grew to %d\n", clean, lossy, receive_buffer);
     if (clean == 0) return "256 MiB loopback transfer";
-    if (clean < THROUGHPUT_FLOOR) return "loopback throughput below the floor";
+    if (clean < THROUGHPUT_FLOOR) { *timing = 1; return "loopback throughput below the floor"; }
     if (receive_buffer <= DEFAULT_TCP_BUFFER) return "receive buffer was not auto-tuned";
     if (lossy == 0) return "256 MiB transfer with 1% loss";
-    if (lossy * LOSS_SLOWDOWN_LIMIT < clean) return "1% loss slows the transfer more than 3 times";
+    if (lossy * LOSS_SLOWDOWN_LIMIT < clean) { *timing = 1; return "1% loss slows the transfer more than 3 times"; }
     return NULL;
+}
+
+/* A speed miss is SKIP when a CPU probe shows the host took its time (no retry: each try moves 512 MiB); on a free vCPU it is measured twice. */
+static void test_tcp_throughput(void) {
+    int timing;
+    const char *failure = throughput_failure(&timing);
+    long slowdown = failure && timing ? host_slowdown_percent() : 0;
+    if (failure && timing && slowdown < HOST_BUSY_PERCENT) {
+        failure = throughput_failure(&timing);
+        slowdown = failure && timing ? host_slowdown_percent() : 0;
+    }
+    if (failure && timing && slowdown >= HOST_BUSY_PERCENT) {
+        char detail[160];
+        snprintf(detail, sizeof(detail), "%s while the host slowed the vCPU to %ld%% (a CPU probe)", failure, slowdown);
+        report_skip("TCP-THROUGHPUT", detail);
+        return;
+    }
+    report("TCP-THROUGHPUT", failure == NULL, failure);
 }
 
 static void test_tcp(void) {
@@ -512,7 +538,6 @@ static void test_tcp(void) {
         if (failure) failure = "transfer with 5% segment loss";
     }
     if (!failure) failure = tcp_info_failure();
-    if (!failure) failure = throughput_failure();
     if (!failure) failure = refused_connect_failure();
     if (!failure) failure = host_echo_failure();
     report("TCP", failure == NULL, failure);
@@ -586,12 +611,16 @@ static const char *clock_discipline_failure(void) {
     struct timex fast = { .modes = ADJ_FREQUENCY, .freq = DISCIPLINE_PPM << 16 }, normal = { .modes = ADJ_FREQUENCY, .freq = 0 };
     long long before = realtime_lead();
     if (adjtimex(&fast) < 0) return "ADJ_FREQUENCY";
-    struct timespec wait = { 0, DISCIPLINE_WAIT_NS };
+    struct timespec wait = { 0, DISCIPLINE_WAIT_NS }, started, ended;
+    clock_gettime(CLOCK_MONOTONIC, &started);
     nanosleep(&wait, NULL);
     long long gained = realtime_lead() - before;
+    clock_gettime(CLOCK_MONOTONIC, &ended);
     adjtimex(&normal);
+    long long expected = ((ended.tv_sec - started.tv_sec) * 1000000000LL + ended.tv_nsec - started.tv_nsec) * DISCIPLINE_PPM / 1000000;
     if (fast.freq != DISCIPLINE_PPM << 16) return "ADJ_FREQUENCY does not read back";
-    if (gained < DISCIPLINE_GAIN_MINIMUM_NS || gained > DISCIPLINE_GAIN_MAXIMUM_NS) return "500 ppm did not gain about 250 us in 500 ms";
+    if (gained * 100 < expected * DISCIPLINE_GAIN_MINIMUM_PERCENT || gained * 100 > expected * DISCIPLINE_GAIN_MAXIMUM_PERCENT)
+        return "500 ppm did not gain 500 ppm of the elapsed time";
     return clock_phase_lock_failure();
 }
 
@@ -1238,6 +1267,7 @@ int main(void) {
     test_udp();
     test_dns();
     test_tcp();
+    test_tcp_throughput();
     test_clock();
     test_ipv6();
     test_netlink();

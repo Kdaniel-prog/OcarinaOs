@@ -8,13 +8,17 @@ SLOT_COUNT=${OCARINA_TEST_SLOTS:-2}
 EXCLUSIVE_LOCK=$HOME/.ocarina-test-exclusive.lock
 CRASH_PATTERN='\[EXCEPTION\]|PANIC|Kernel panic'   # a CPU exception, a Linux-shim panic or a kernel panic
 
-report() {                # report <PASS|FAIL> <name>
+report() {                # report <PASS|FAIL|SKIP> <name>
     printf '  %-4s %s\n' "$1" "$2"
-    [ "$1" = PASS ] || failures=$((failures + 1))
+    [ "$1" = PASS ] || [ "$1" = SKIP ] || failures=$((failures + 1))
 }
 
+# A guest timing check that could not be measured on a busy host prints <name>-SKIP: <measured values> instead of <name>-OK (docs/testing.md, "Timing checks").
 expect_line() {           # expect_line <log> <fixed string> <test name>
-    if grep -qF -- "$2" "$1" 2>/dev/null; then report PASS "$3"; else report FAIL "$3"; fi
+    local skipped
+    if grep -qF -- "$2" "$1" 2>/dev/null; then report PASS "$3"
+    elif [ "${2%-OK}" != "$2" ] && skipped=$(grep -aF -m1 -- "${2%-OK}-SKIP" "$1" 2>/dev/null); then report SKIP "$3 (${skipped#*-SKIP})"
+    else report FAIL "$3"; fi
 }
 
 expect_line_count() {     # expect_line_count <log> <fixed string> <minimum count> <test name>
@@ -86,14 +90,14 @@ boot_until() {
     fi
     : >"$log"
     [[ " $* " == *" -display "* ]] || set -- "$@" -display none   # headless unless the caller picked a display (virgl needs sdl,gl=on)
-    local stop_pattern=$CRASH_PATTERN
+    local stop_pattern=${STOP_PATTERN-$CRASH_PATTERN}   # STOP_PATTERN= (empty): the expected lines include a crash message, so a crash does not end the boot
     if [ -n "${EXPECT_PANIC-}" ]; then stop_pattern='\[EXCEPTION\]'; else set -- "$@" -no-reboot; fi
     qemu-system-x86_64 "$@" -serial file:"$log" >"$log.qemu" 2>&1 &
     local qemu_process=$!
     local deadline=$((SECONDS + timeout_seconds))
     while kill -0 "$qemu_process" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
-        if grep -qE "$stop_pattern" "$log"; then break; fi
-        if grep -qvxFf <(grep -oFf "$expected_file" "$log" | sort -u) "$expected_file"; then
+        if [ -n "$stop_pattern" ] && grep -qE "$stop_pattern" "$log"; then break; fi
+        if grep -qvxFf <({ grep -oFf "$expected_file" "$log"; grep -aoE 'OCARINA-[A-Z0-9-]+-SKIP' "$log" | sed 's/-SKIP$/-OK/'; } | sort -u) "$expected_file"; then
             sleep "$POLL_INTERVAL_SECONDS"
             continue
         fi

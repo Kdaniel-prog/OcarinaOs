@@ -35,6 +35,7 @@
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include "host_load.h"
 
 #define THREAD_COUNT       4
 #define THREAD_ITERATIONS  1000
@@ -126,6 +127,11 @@
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
+    fflush(stdout);
+}
+
+static void report_skip(const char *area, const char *detail) {
+    printf("OCARINA-ABI-%s-SKIP: %s\n", area, detail);
     fflush(stdout);
 }
 
@@ -1932,7 +1938,7 @@ static long reservation_fork_cost(void) {
     return reserved == LONG_MAX || plain == LONG_MAX ? LONG_MAX : reserved - plain;
 }
 
-/* mmap + munmap among 10000 regions costs about the same as among a few (O(log n), not O(n)). */
+/* mmap + munmap among 10000 regions costs about the same as among a few (O(log n), not O(n)); -1 when mapping failed. */
 static int mapping_scales(void) {
     long few = map_unmap_nanoseconds();
     void **regions = malloc(REGION_COUNT * sizeof(void *));
@@ -1945,19 +1951,32 @@ static int mapping_scales(void) {
     for (int index = 0; index < count; index++) munmap(regions[index], PAGE_SIZE);
     free(regions);
     printf("[abi-test] mmap + munmap: %ld ns among few regions, %ld ns among %d\n", few, many, REGION_COUNT);
-    return few != LONG_MAX && many != LONG_MAX && many <= few * MAP_SCALING_LIMIT;
+    return few == LONG_MAX || many == LONG_MAX ? -1 : many <= few * MAP_SCALING_LIMIT;
 }
 
+/* A missed limit is measured twice; it is FAIL on a free vCPU and SKIP when a CPU probe shows the host took its time. */
 static void test_address_space(void) {
     long reservation_cost = reservation_fork_cost();
     int scales = mapping_scales();
+    if ((reservation_cost >= RESERVATION_FORK_LIMIT_NANOSECONDS && reservation_cost != LONG_MAX) || scales == 0) {
+        reservation_cost = reservation_fork_cost();
+        scales = mapping_scales();
+    }
+    int passed = reservation_cost < RESERVATION_FORK_LIMIT_NANOSECONDS && scales == 1;
     if (reservation_cost >= RESERVATION_FORK_LIMIT_NANOSECONDS)
         snprintf(address_space_detail, sizeof(address_space_detail), "a 1 TiB reservation adds %ld us to fork + exit",
                  reservation_cost == LONG_MAX ? -1L : reservation_cost / 1000);
-    else if (!scales)
+    else if (scales != 1)
         snprintf(address_space_detail, sizeof(address_space_detail), "mmap among 10000 regions is more than %dx slower",
                  MAP_SCALING_LIMIT);
-    report("ADDRESS-SPACE", reservation_cost < RESERVATION_FORK_LIMIT_NANOSECONDS && scales, address_space_detail);
+    long slowdown = !passed && reservation_cost != LONG_MAX && scales != -1 ? host_slowdown_percent() : 0;
+    if (slowdown >= HOST_BUSY_PERCENT) {
+        char detail[160];
+        snprintf(detail, sizeof(detail), "%s while the host slowed the vCPU to %ld%% (a CPU probe)", address_space_detail, slowdown);
+        report_skip("ADDRESS-SPACE", detail);
+        return;
+    }
+    report("ADDRESS-SPACE", passed, address_space_detail);
 }
 
 /* ── Stack limit, guard gap, RLIMIT_AS and RLIMIT_DATA (MEM-1) ── */

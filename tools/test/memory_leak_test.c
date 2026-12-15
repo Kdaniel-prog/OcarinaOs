@@ -27,6 +27,7 @@
 #define ROUNDS                      3
 #define AVAILABLE_TOLERANCE_KB      64     /* lazily grown caches: ext2 vnodes, page tables of the test itself */
 #define HEAP_TOLERANCE_BYTES        4096
+#define TRACKING_LIMIT_BYTES        (2L << 20)   /* 8192 connection tracking entries expire by timer, up to 120 s: bounded, not leaked */
 #define SETTLE_STEP_NANOSECONDS     100000000L
 #define SETTLE_STABLE_READINGS      3
 #define SETTLE_MAXIMUM_STEPS        100
@@ -46,7 +47,8 @@
 
 typedef struct {
     long available_kilobytes;
-    long heap_bytes;
+    long heap_bytes;               /* the kernel heap without the connection tracking table */
+    long tracking_bytes;
 } memory_reading_t;
 
 static char self_path[PATH_MAX];
@@ -70,7 +72,7 @@ static size_t read_text(const char *path, char *text, size_t capacity) {
 
 static memory_reading_t memory_read(void) {
     char text[TEXT_CAPACITY];
-    memory_reading_t reading = { -1, -1 };
+    memory_reading_t reading = { -1, -1, -1 };
     read_text("/proc/meminfo", text, sizeof(text));
     char *line = strstr(text, "MemAvailable:");
     if (line) reading.available_kilobytes = strtol(line + strlen("MemAvailable:"), NULL, 10);
@@ -78,6 +80,9 @@ static memory_reading_t memory_read(void) {
     line = strstr(text, "\ntotal");
     long pages;
     if (line && sscanf(line + strlen("\ntotal"), "%ld %ld", &pages, &reading.heap_bytes) != 2) reading.heap_bytes = -1;
+    line = strstr(text, "\nconnection_tracking");
+    if (line && sscanf(line + strlen("\nconnection_tracking"), "%ld %ld", &pages, &reading.tracking_bytes) == 2 && reading.heap_bytes >= 0)
+        reading.heap_bytes -= reading.tracking_bytes;
     return reading;
 }
 
@@ -98,6 +103,12 @@ static memory_reading_t memory_read_settled(void) {
         previous = current;
     }
     return previous;
+}
+
+/* Kilobytes of memory the table may have taken since before (its slab pages), rounded up. */
+static long tracking_growth_kilobytes(memory_reading_t before, memory_reading_t after) {
+    long growth = after.tracking_bytes - before.tracking_bytes;
+    return growth > 0 ? (growth + 1023) / 1024 + PAGE_SIZE / 1024 : 0;
 }
 
 static void *thread_body(void *argument) { return argument; }
@@ -305,9 +316,9 @@ int main(int argc, char **argv) {
         memory_reading_t after = memory_read_settled();
         printf("[leak-test] round %d: MemAvailable %ld -> %ld kB, heap %ld -> %ld bytes\n", round,
                before.available_kilobytes, after.available_kilobytes, before.heap_bytes, after.heap_bytes);
-        int readable = before.available_kilobytes >= 0 && before.heap_bytes >= 0;
-        if (readable && !failures && before.available_kilobytes - after.available_kilobytes <= AVAILABLE_TOLERANCE_KB &&
-            after.heap_bytes - before.heap_bytes <= HEAP_TOLERANCE_BYTES) {
+        int readable = before.available_kilobytes >= 0 && before.heap_bytes >= 0 && before.tracking_bytes >= 0;
+        if (readable && !failures && before.available_kilobytes - after.available_kilobytes <= AVAILABLE_TOLERANCE_KB + tracking_growth_kilobytes(before, after) &&
+            after.heap_bytes - before.heap_bytes <= HEAP_TOLERANCE_BYTES && after.tracking_bytes <= TRACKING_LIMIT_BYTES) {
             printf("OCARINA-LEAK-TEST-OK\n");
             return 0;
         }

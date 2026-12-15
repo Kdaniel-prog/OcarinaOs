@@ -28,6 +28,7 @@ static const char *const tag_names[MEMORY_TAG_COUNT] = {
     [MEMORY_TAG_DRIVERS]             = "drivers",
     [MEMORY_TAG_LINUX_COMPATIBILITY] = "linux_compatibility",
     [MEMORY_TAG_LINUX_PAGES]         = "linux_pages",
+    [MEMORY_TAG_CONNECTION_TRACKING] = "connection_tracking",
 };
 
 static void meminfo_line(text_t *text, const char *key, uint64_t kilobytes) {

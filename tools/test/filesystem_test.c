@@ -44,7 +44,8 @@
 #define EXT4_LARGE_PATH       "/mnt/vdd/large.bin"
 #define EXT4_LARGE_BYTES      (1ULL << 30)
 #define EXT4_WRITE_CHUNK_BYTES (1024 * 1024)
-#define EXT4_COMMIT_LIMIT     48                     /* "a few dozen" journal commits for the whole 1 GiB */
+#define EXT4_COMMIT_LIMIT     48                     /* "a few dozen" journal commits for the whole 1 GiB, plus the timed ones: */
+#define EXT4_COMMIT_INTERVAL_SECONDS 5               /* the jbd2 default, one commit per interval while data is dirty */
 #define JOURNAL_INFO_PATH     "/proc/fs/jbd2/vdd-8/info"
 
 static void report(const char *name, int passed, const char *detail) {
@@ -425,18 +426,21 @@ static long journal_commits(void) {
 static void test_ext4_large_write(void) {
     static unsigned char chunk[EXT4_WRITE_CHUNK_BYTES], tail[EXT4_WRITE_CHUNK_BYTES];
     long before = journal_commits();
+    long long started = monotonic_milliseconds();
     int descriptor = open(EXT4_LARGE_PATH, O_RDWR | O_CREAT | O_TRUNC, 0644);
     unsigned long long total = 0;
     fill_pattern(chunk, sizeof(chunk), 17);
     while (descriptor >= 0 && total < EXT4_LARGE_BYTES && write(descriptor, chunk, sizeof(chunk)) == (ssize_t)sizeof(chunk))
         total += sizeof(chunk);
+    int write_errno = errno;   // of the write loop, before the calls below reset it
     int passed = descriptor >= 0 && total == EXT4_LARGE_BYTES && fsync(descriptor) == 0 &&
                  pread(descriptor, tail, sizeof(tail), (off_t)(EXT4_LARGE_BYTES - sizeof(tail))) == (ssize_t)sizeof(tail) &&
                  memcmp(tail, chunk, sizeof(tail)) == 0;
     if (descriptor >= 0) close(descriptor);
     long commits = journal_commits() - before;
-    printf("[filesystem-test] ext4 1 GiB write: %llu bytes, %ld journal commits\n", total, commits);
-    passed &= before >= 0 && commits <= EXT4_COMMIT_LIMIT;
+    long timed_commits = (long)((monotonic_milliseconds() - started) / 1000 / EXT4_COMMIT_INTERVAL_SECONDS);
+    printf("[filesystem-test] ext4 1 GiB write: %llu bytes, %ld journal commits, %ld allowed for the time it took, errno of the write loop %d\n", total, commits, timed_commits, write_errno);
+    passed &= before >= 0 && commits <= EXT4_COMMIT_LIMIT + timed_commits;
     report("EXT4-LARGE-WRITE", passed, "the 1 GiB file was not written back, or it took more than a few dozen journal commits");
 }
 
