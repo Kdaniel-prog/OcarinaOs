@@ -4,6 +4,7 @@
 #include "gdt.h"
 #include "idt.h"
 #include "msr.h"
+#include "machine_check.h"
 #include "platform/serial.h"
 
 #define EFER_SYSCALL_ENABLE    (1ULL << 0)
@@ -83,9 +84,6 @@ static void cpu_syscall_initialize(void) {
 /* Hook for CPU microcode updates (backlog ticket INST-2); there is no microcode loader yet. */
 static void cpu_microcode_update(void) { }
 
-/* Hook for machine-check banks (backlog ticket REL-3); MCA reporting is not set up yet. */
-static void cpu_machine_check_initialize(void) { }
-
 void cpu_initialize_current(uint32_t cpu_index) {
     cpu_microcode_update();
     cpu_enable_features(cpu_index);
@@ -93,5 +91,5 @@ void cpu_initialize_current(uint32_t cpu_index) {
     idt_load();
     per_cpu_install(cpu_index);
     cpu_syscall_initialize();
-    cpu_machine_check_initialize();
+    machine_check_initialize();
 }

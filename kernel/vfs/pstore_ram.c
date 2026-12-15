@@ -1,7 +1,7 @@
 /* kernel/vfs/pstore_ram.c — Linux fs/pstore/ram.c (ramoops): dump zones in RAM that a warm reset keeps (see docs/crash-capture.md). */
 #include "pstore.h"
 #include "pstore_backend.h"
-#include "core/command_line.h"
+#include "core/boot_parameters.h"
 #include "mm/heap.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
@@ -56,9 +56,9 @@ static uint64_t round_down_power_of_two(uint64_t value) {
 }
 
 void pstore_reserve_memory(void) {
-    uint64_t base = (uint64_t)command_line_integer("ramoops.mem_address", (int64_t)DEFAULT_MEMORY_ADDRESS);
-    uint64_t size = (uint64_t)command_line_integer("ramoops.mem_size", (int64_t)DEFAULT_MEMORY_SIZE);
-    uint64_t record = round_down_power_of_two((uint64_t)command_line_integer("ramoops.record_size", MINIMUM_RECORD_SIZE));
+    uint64_t base = (uint64_t)boot_parameters_integer("ramoops.mem_address", (int64_t)DEFAULT_MEMORY_ADDRESS);
+    uint64_t size = (uint64_t)boot_parameters_integer("ramoops.mem_size", (int64_t)DEFAULT_MEMORY_SIZE);
+    uint64_t record = round_down_power_of_two((uint64_t)boot_parameters_integer("ramoops.record_size", MINIMUM_RECORD_SIZE));
     if (record < MINIMUM_RECORD_SIZE || size < record || base + size < base || !region_usable(base, size)) return;
     region_base = base;
     record_size = record;

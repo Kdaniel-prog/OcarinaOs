@@ -2,8 +2,7 @@
 #include <stdint.h>
 
 /* ── Framebuffer text console ─────────────────────────────────────
- * Mirrors all output to a linear 32-bpp framebuffer (Limine).
- * Call fb_init() once; after that serial_putc() writes here too.
+ * Text on a linear 32-bpp framebuffer (Limine): the panic and recovery consoles.
  * ──────────────────────────────────────────────────────────────── */
 
 /* Initialise with Limine framebuffer fields. No-op if bpp != 32. */

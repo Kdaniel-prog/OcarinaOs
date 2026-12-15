@@ -71,6 +71,7 @@ void exception_dispatch(trap_frame_t *frame, uint64_t fault_address) {
     int fatal = frame->vector == EXCEPTION_DOUBLE_FAULT || frame->vector == EXCEPTION_MACHINE_CHECK;
     if (!fatal && exception_hook && exception_hook(frame, fault_address)) return;
     if (!fatal && !TRAP_FRAME_USER_MODE(frame) && exception_table_fixup(frame)) return;
+    if (!fatal && TRAP_FRAME_USER_MODE(frame)) user_fault_terminate(frame, fault_address);
     kernel_panic_exception(frame, fault_address);
 }
 

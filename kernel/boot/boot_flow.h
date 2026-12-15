@@ -10,14 +10,6 @@ void boot_splash_init(void);
  * Safe to call from the main kernel thread (no sched_yield). */
 void boot_splash_step(int pct, const char *label);
 
-/* Called as a kernel thread entry point: runs the BIOS countdown (5 s),
- * then invokes the post-splash callback (compositor + wizard launch). */
-void boot_flow_run(void);
-
-/* Register a callback invoked once at the END of the splash (after countdown).
- * Use this to launch compositor + setup wizard so they start after the splash. */
-void boot_flow_set_post_splash(void (*cb)(void));
-
 /* Exported so the sidebar can reuse the logo renderer. */
 void boot_logo_draw_small(int cx, int cy, int tgt_w, int tgt_h);
 

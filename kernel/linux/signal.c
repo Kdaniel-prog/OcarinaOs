@@ -426,8 +426,7 @@ static int kernel_fault_on_user_memory(linux_process_t *process, const trap_fram
 
 static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
     linux_thread_t *thread = linux_current_thread();
-    // NT and Mach have no signals or exception ports: a user-mode CPU exception ends their process (SEC-4).
-    if (!thread && TRAP_FRAME_USER_MODE(frame)) process_exit_current(PROCESS_EXIT_STATUS_FAULT);
+    // NT and Mach have no signals or exception ports: exception_dispatch ends their process (SEC-4).
     if (!thread) return 0;
     if (!TRAP_FRAME_USER_MODE(frame)) return kernel_fault_on_user_memory(thread->process, frame, fault_address);
     signal_information_t information = { 0 };

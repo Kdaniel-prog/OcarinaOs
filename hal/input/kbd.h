@@ -11,6 +11,9 @@ int  kbd_getc(void);    /* sleeps on a wait queue until a key is available   */
 /* Feeds one scancode set 1 byte (0xE0 prefix allowed) from any keyboard source, PS/2 or USB HID. */
 void keyboard_process_scancode(uint8_t scancode);
 
+/* Recovery console: characters go to sink (interrupt context) instead of the kbd_getc buffer. */
+void keyboard_set_character_sink(void (*sink)(char character));
+
 /* Modifier state */
 int kbd_ctrl_held (void);
 int kbd_shift_held(void);
@@ -21,12 +24,6 @@ int kbd_key_held(uint8_t scancode); /* 1 if the scancode is currently pressed */
 #define KBD_SC_BACKSPACE  0x0E
 #define KBD_SC_LEFT       0x4B   /* extended — not tracked */
 #define KBD_SC_RIGHT      0x4D   /* extended — not tracked */
-
-/* F2 → firmware setup callback.
- * The boot flow sets it to its firmware-setup request and it fires
- * from the keyboard IRQ whenever F2 is pressed — works from boot,
- * splash screen, desktop, or shell. */
-extern void (*kbd_f2_callback)(void);
 
 /* Special key codes returned by kbd_poll / kbd_getc */
 #define KBD_KEY_F1   0xE1

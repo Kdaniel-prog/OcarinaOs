@@ -5,7 +5,6 @@ typedef enum {
     SYSTEM_POWER_OFF,
     SYSTEM_POWER_RESTART,
     SYSTEM_POWER_HALT,
-    SYSTEM_POWER_RESTART_TO_FIRMWARE_SETUP,
 } system_power_action_t;
 
 /* Thread context: syncs filesystems, shuts the disks down, stops the other CPUs, then acts on the machine; never returns. */

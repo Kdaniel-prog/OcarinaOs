@@ -310,6 +310,8 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
     int is_current = process == linux_current_process();
     int result = vfs_path_join(process->current_directory, path, plan.request->path);
     if (result < 0) return exec_fail(&plan, result);
+    /* busybox runs its applets by executing itself through this magic link */
+    if (string_equal(plan.request->path, "/proc/self/exe")) string_copy(plan.request->path, process->executable_path, VFS_PATH_MAX);
     vnode_t *file = executable_resolve(plan.request, &result);
     if (!file) return exec_fail(&plan, result);
     if (is_current)

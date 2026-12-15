@@ -71,21 +71,9 @@ typedef struct {
     EFI_RUNTIME_SERVICES*RuntimeServices;         /* +88  ← what we need      */
 } EFI_SYSTEM_TABLE;
 
-/* EFI Global Variable GUID {8BE4DF61-93CA-11D2-AA0D-00E098032B8C} */
-static firmware_guid_t efi_global_var_guid = {
-    0x8BE4DF61u, 0x93CAu, 0x11D2u,
-    { 0xAAu, 0x0Du, 0x00u, 0xE0u, 0x98u, 0x03u, 0x2Bu, 0x8Cu }
-};
-
-/* L"OsIndications" in UCS-2 */
-static CHAR16 os_indications_name[] = {
-    'O','s','I','n','d','i','c','a','t','i','o','n','s', 0
-};
-
 #define EFI_RESET_COLD      0
 #define EFI_RESET_SHUTDOWN  2
 
-#define EFI_OS_INDICATIONS_BOOT_TO_FW_UI         0x0000000000000004ULL
 
 /* ── Helpers ─────────────────────────────────────────────────────────────── */
 
@@ -203,17 +191,6 @@ int firmware_variable_next_name(uint16_t *name, uint64_t name_capacity, firmware
     EFI_STATUS status = runtime_services_table->GetNextVariableName(&size, name, guid);
     runtime_call_leave(&call);
     return status_to_error(status);
-}
-
-int firmware_request_setup(void) {
-    EFI_RUNTIME_SERVICES *runtime_services = get_runtime_services();
-    if (!runtime_services || !runtime_services->SetVariable) return 0;
-    uint64_t flags = EFI_OS_INDICATIONS_BOOT_TO_FW_UI;
-    EFI_STATUS status = runtime_services->SetVariable(os_indications_name, &efi_global_var_guid,
-        FIRMWARE_VARIABLE_NON_VOLATILE | FIRMWARE_VARIABLE_BOOTSERVICE_ACCESS | FIRMWARE_VARIABLE_RUNTIME_ACCESS, sizeof(flags), &flags);
-    if (status != EFI_SUCCESS) return 0;
-    serial_puts("[FW] OsIndications set: the firmware opens its setup screen on the next boot\n");
-    return 1;
 }
 
 void firmware_reset(int power_off) {

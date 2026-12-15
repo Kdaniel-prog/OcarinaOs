@@ -7,6 +7,7 @@
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/heap.h"
 #include "platform/serial.h"
+#include "log.h"
 #include "audio/sound_card.h"
 #include "platform/thermal.h"
 
@@ -64,6 +65,7 @@ static void kernel_services_thread(void) {
         if (services & KERNEL_SERVICE_THERMAL) thermal_poll();
         if (services & KERNEL_SERVICE_SOUND) sound_service();
         if (services & KERNEL_SERVICE_IO_NOTIFY) linux_wait_run_deferred();
+        if (services & KERNEL_SERVICE_LOG_SCREEN) log_screen_flush();
         wayland_tick();
     }
 }

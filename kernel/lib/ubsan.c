@@ -1,6 +1,7 @@
 /* kernel/lib/ubsan.c — runtime of GCC -fsanitize=undefined: one "[UBSAN] <kind> at <file>:<line>" line per site, then execution continues (docs/testing.md). */
 #include <stdint.h>
 #include "serial.h"
+#include "core/panic.h"
 
 #define REPORTED_BIT 0x80000000u   /* set in the site's column once it is printed, like Linux lib/ubsan.c */
 
@@ -62,5 +63,5 @@ void __ubsan_handle_type_mismatch_v1(struct type_mismatch_data *data, uintptr_t 
 void __ubsan_handle_builtin_unreachable(struct ubsan_data *data);
 void __ubsan_handle_builtin_unreachable(struct ubsan_data *data) {
     report(&data->location, "unreachable code reached");
-    for (;;) __asm__ volatile ("cli; hlt");
+    kernel_panic("UBSAN: unreachable code reached");
 }

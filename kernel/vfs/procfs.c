@@ -4,6 +4,7 @@
 #include "lib/memory.h"
 #include "serial.h"
 #include "mm/memory_report.h"
+#include "core/panic.h"
 #include "tcp/tcp.h"
 #include "route.h"
 #include "network_procfs.h"

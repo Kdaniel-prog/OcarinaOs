@@ -24,6 +24,8 @@ Review and update this folder after every task.
 | [crash-capture.md](crash-capture.md) | Kernel panic path, pstore (`efi_pstore`, `ramoops`, `/sys/fs/pstore`), `/proc/sysrq-trigger`, `kexec_load` and `reboot(2)`, what is left |
 | [logging.md](logging.md) | Kernel panics (registers, call trace, symbol table, panic screen), fatal user faults, NMI, sysrq |
 | [testing.md](testing.md) | `make test` smoke tests: what they check, rules; `make analyze` static analysis, the UBSAN kernel, fuzzing |
+| [boot.md](boot.md) | Limine boot entries (normal, safe mode, recovery), kernel command line parameters, testing one entry |
+| [logging.md](logging.md) | Kernel log ring, serial and screen consoles, `/dev/kmsg` and `syslog(2)`, the system console, kernel panics and fatal faults |
 | [drivers/platform.md](drivers/platform.md) | ACPI, LAPIC/IOAPIC, interrupt vectors, MSI/MSI-X/INTx API for drivers, kernel services thread, ECAM, SMP bring-up, spinlocks, wait queues, idle |
 | [scheduler.md](scheduler.md) | EEVDF scheduler on all CPUs, kernel lock, TLB shootdown, tickless timers and clock, lock order, CPU offline design |
 | [roadmap.md](roadmap.md) | Goal, strategy for running Windows/Linux games, phase plan |

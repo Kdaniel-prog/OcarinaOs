@@ -1,6 +1,7 @@
 /* hal/platform/acpi_power.c — ACPI power-off (_PTS, S5) and the FADT reset register through uACPI (see docs/drivers/platform.md). */
 #include "acpi_interpreter.h"
 #include "serial.h"
+#include "core/log.h"
 #include <uacpi/sleep.h>
 
 static int power_off_prepared;
@@ -13,6 +14,7 @@ int acpi_power_off_prepare(void) {
 void acpi_power_off(void) {
     if (!power_off_prepared) return;
     serial_puts("[ACPI] entering S5 (power off)\n");
+    log_panic_flush();
     uacpi_status status = uacpi_enter_sleep_state(UACPI_SLEEP_STATE_S5);
     serial_puts("[ACPI] S5 failed: ");
     serial_puts(uacpi_status_to_string(status));

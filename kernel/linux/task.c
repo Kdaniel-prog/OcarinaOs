@@ -19,6 +19,11 @@ uint64_t string_length(const char *text) {
     return length;
 }
 
+int string_equal(const char *left, const char *right) {
+    while (*left && *left == *right) { left++; right++; }
+    return *left == *right;
+}
+
 void string_copy(char *destination, const char *source, uint64_t capacity) {
     uint64_t index = 0;
     while (source[index] && index + 1 < capacity) { destination[index] = source[index]; index++; }

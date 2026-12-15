@@ -18,9 +18,6 @@
 #define SCANCODE_RELEASE_BIT   0x80
 #define EV_KEY                 1
 
-/* ── F2 global callback ──────────────────────────────────────────────────── */
-void (*kbd_f2_callback)(void) = (void*)0;
-
 /* ── Key state ───────────────────────────────────────────────────────────── */
 static volatile int shift_held              = 0;
 static volatile int control_held            = 0;
@@ -38,7 +35,14 @@ static wait_queue_t keyboard_wait_queue = WAIT_QUEUE_INITIALIZER;
 /* The PS/2 interrupt (bootstrap CPU) and USB HID (any CPU) both feed the scancode path. */
 static spinlock_t keyboard_lock = SPINLOCK_INITIALIZER;
 
+static void (*character_sink)(char character);   /* recovery console: characters bypass the buffer */
+
+void keyboard_set_character_sink(void (*sink)(char character)) {
+    character_sink = sink;
+}
+
 static void character_buffer_push(uint8_t character) {
+    if (character_sink) { character_sink((char)character); return; }
     uint8_t next = (character_tail + 1) % CHARACTER_BUFFER_SIZE;
     if (next != character_head) {
         character_buffer[character_tail] = character;
@@ -47,13 +51,20 @@ static void character_buffer_push(uint8_t character) {
     }
 }
 
+/* Arrows: the scancode for the in-kernel Wayland server, the VT100 sequence (ESC [ A-D) for the console. */
+static void push_arrow(uint8_t key) {
+    if (!character_sink) { character_buffer_push(key); return; }
+    character_sink(0x1B);
+    character_sink('[');
+    character_sink(key == 0x48 ? 'A' : key == 0x50 ? 'B' : key == 0x4D ? 'C' : 'D');
+}
+
 /* Keys behind the 0xE0 prefix: right modifiers, arrows, Windows key, DEL. */
 static void keyboard_process_extended_key(uint8_t key, int released) {
     if (key == 0x38) { altgr_held = !released; return; }
     if (key == 0x1D) { control_held = !released; return; }
     if (released) return;
-    if (key == 0x53 && kbd_f2_callback) { kbd_f2_callback(); return; }
-    if (key == 0x48 || key == 0x50 || key == 0x4B || key == 0x4D) { character_buffer_push(key); return; }
+    if (key == 0x48 || key == 0x50 || key == 0x4B || key == 0x4D) { push_arrow(key); return; }
     if (key == 0x5B || key == 0x5C) character_buffer_push(KBD_KEY_WIN);
 }
 
@@ -86,9 +97,8 @@ static void keyboard_handle_scancode(uint8_t scancode) {
 
     if (key == 0x0E) { character_buffer_push(0x08); return; }
 
-    /* F1–F10 (0x3B–0x44) become codes 0xE1–0xEA; F2 opens firmware setup. */
+    /* F1–F10 (0x3B–0x44) become codes 0xE1–0xEA. */
     if (key >= 0x3B && key <= 0x44) {
-        if (key == 0x3C && kbd_f2_callback) { kbd_f2_callback(); return; }
         character_buffer_push((uint8_t)(KBD_KEY_F1 + (key - 0x3B)));
         return;
     }

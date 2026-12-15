@@ -46,3 +46,5 @@ typedef struct {
 /* Parse the tables once at boot; returns 0 if no usable RSDP/MADT was found. */
 int acpi_initialize(void);
 const acpi_platform_t *acpi_platform(void);
+/* The mapped table with this 4-character signature, checksum verified, or NULL; for drivers that run before the AML interpreter. */
+const void *acpi_static_table_find(const char *signature);

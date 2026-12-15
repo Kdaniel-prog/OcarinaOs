@@ -226,6 +226,7 @@ void linux_register_filesystem_syscalls(syscall_fn_t *table);
 void linux_register_system_syscalls(syscall_fn_t *table);
 void linux_register_reboot_syscalls(syscall_fn_t *table);
 void linux_register_scheduler_syscalls(syscall_fn_t *table);
+void linux_register_log_syscalls(syscall_fn_t *table);
 void linux_register_io_uring_syscalls(syscall_fn_t *table);
 void linux_register_credential_syscalls(syscall_fn_t *table);
 
@@ -236,6 +237,7 @@ int64_t linux_credentials_prctl(const prctl_arguments_t *arguments);
 /* User memory goes through copy_from_user/copy_to_user (kernel/mm/user_memory.h, see docs/security.md). */
 uint64_t string_length(const char *text);
 void string_copy(char *destination, const char *source, uint64_t capacity);
+int  string_equal(const char *left, const char *right);
 /* Copies a user path into a VFS_PATH_MAX buffer: 0, -EFAULT, -ENAMETOOLONG or -ENOENT (empty path). */
 int  linux_copy_path_from_user(char *destination, uint64_t user_path);
 /* Absolute path for dirfd + user path (AT_FDCWD = current directory); 0 or a negative errno. */

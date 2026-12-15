@@ -4,7 +4,7 @@
 #include "mm/kernel_stack.h"
 #include "sched/process.h"
 #include "sched/sched.h"
-#include "command_line.h"
+#include "boot_parameters.h"
 #include "panic.h"
 #include "platform/serial.h"
 #include <stdint.h>
@@ -20,14 +20,6 @@ void stack_protector_initialize(void) {
     __stack_chk_guard = random_u64();
 }
 
-static void serial_hex64(uint64_t value) {
-    static const char digits[] = "0123456789ABCDEF";
-    char text[17];
-    for (int digit = 15; digit >= 0; digit--, value >>= 4) text[digit] = digits[value & 0xF];
-    text[16] = '\0';
-    serial_puts(text);
-}
-
 /* Recurses with a 512-byte frame until RSP reaches the guard page; the #DF handler reports it. */
 static __attribute__((noinline)) uint64_t overflow_stack(volatile uint8_t *previous, uint64_t depth) {
     volatile uint8_t frame[RECURSION_FRAME_BYTES];
@@ -38,7 +30,7 @@ static __attribute__((noinline)) uint64_t overflow_stack(volatile uint8_t *previ
 
 void __attribute__((noreturn)) __stack_chk_fail(void) {
     serial_puts("\n[EXCEPTION] stack protector: kernel stack corrupted, return address 0x");
-    serial_hex64((uint64_t)__builtin_return_address(0));
+    serial_put_hex((uint64_t)__builtin_return_address(0), 16);
     serial_puts("\n");
     if (self_test_running) {
         volatile uint8_t start = 0;
@@ -64,7 +56,7 @@ static void self_test_thread_main(void) {
 }
 
 void stack_self_test_start(void) {
-    if (!command_line_has("ocarina.self_test", "stack")) return;
+    if (!boot_parameters_self_test("stack")) return;
     process_t *process = process_create(PERSONALITY_KERNEL);
     thread_t *thread = process ? thread_create(process, self_test_thread_main) : NULL;
     if (thread) sched_add_thread(thread);

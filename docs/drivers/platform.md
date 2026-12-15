@@ -148,7 +148,6 @@ that and calls `sync()` first.
 7. The machine, in Linux's x86 order. Power-off: ACPI S5 (`uacpi_enter_sleep_state`, `[ACPI] entering S5 (power
    off)`), then EFI `ResetSystem(EfiResetShutdown)`, then halt. Restart: the FADT reset register (`uacpi_reboot`: I/O,
    memory or PCI configuration space), the 8042 reset pulse, EFI `ResetSystem(EfiResetCold)`, then a triple fault.
-   Restart to firmware setup (F2 in the boot countdown) first sets `OsIndications` `BOOT_TO_FW_UI`.
 
 Power button: the press goes to its evdev node (`KEY_POWER`) for the desktop to act on. If no open file reads that
 node, the kernel falls back like Linux `orderly_poweroff`: a kernel thread sends SIGTERM to every process, waits 1 s
@@ -160,7 +159,7 @@ the DHCPRELEASE the network stack wants to send before power-off (NET-4 has no h
 ## Interrupt vectors
 | Vector | Use |
 |--------|-----|
-| 0-31 | CPU exceptions: personality hooks first (page faults, signals), then a kernel fault panics ([logging.md](../logging.md)) |
+| 0-31 | CPU exceptions: personality hooks first (page faults, signals), then a fatal user fault ends the thread and a kernel fault panics ([logging.md](../logging.md)) |
 | 2 | NMI: own entry `nmi_entry`; a panic or kexec parks the other CPUs with it ([logging.md](../logging.md#nmi), [crash-capture.md](../crash-capture.md#panic)) |
 | 32-47 | ISA IRQ n on vector 32 + n, through the IOAPIC (PIT 32, keyboard 33, mouse 44) |
 | 48-239 | dynamic: `idt_allocate_vector()` (MSI/MSI-X, PCI INTx lines, the ACPI SCI) |
@@ -240,9 +239,10 @@ deadline, so nothing spins.
 Interrupt handlers cannot take the kernel lock, so they cannot wake Linux poll and read waiters themselves.
 `kernel_services_request(flags)` is interrupt-safe: it ORs the flags into a pending mask and wakes the thread, which
 otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` wakes the wait queues that interrupt handlers and timer callbacks deferred
-(`linux_wait_queue_wake_deferred`: evdev, devfs input, the ALSA timer, timerfd), `KERNEL_SERVICE_SOUND` runs
+(`linux_wait_queue_wake_deferred`: evdev, devfs input, the ALSA timer, timerfd, the kernel log, console input), `KERNEL_SERVICE_SOUND` runs
 `sound_service()` (PCM pointers, then each stream's queue),
 `KERNEL_SERVICE_THERMAL` re-reads the thermal zones whose `_TZP` or passive sampling period ran out,
+`KERNEL_SERVICE_LOG_SCREEN` draws new kernel log records on the recovery screen ([logging.md](../logging.md#consoles)),
 and `KERNEL_SERVICE_WAYLAND` runs one pass of the in-kernel Wayland leftover. Nothing in it
 polls on a timer.
 

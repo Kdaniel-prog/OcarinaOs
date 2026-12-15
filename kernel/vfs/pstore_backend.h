@@ -44,5 +44,6 @@ void pstore_text_append_decimal(pstore_text_t *text, int64_t value);
 const char *pstore_parse_decimal(const char *text, uint64_t *value);
 
 /* Backends: each returns itself when its storage works, after adding the records it holds. */
+const pstore_backend_t *pstore_erst_initialize(void);
 const pstore_backend_t *pstore_efi_initialize(void);
 const pstore_backend_t *pstore_ram_initialize(void);

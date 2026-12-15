@@ -38,7 +38,7 @@ NASMFLAGS := -f elf64
 # ── Kernel sources ────────────────────────────────────────────────────────────
 
 C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_protector.c kernel/core/system_power.c \
-            kernel/core/command_line.c kernel/core/kernel_log.c kernel/core/panic.c kernel/core/kexec.c \
+            kernel/core/boot_parameters.c kernel/core/log.c kernel/core/console.c kernel/core/panic.c kernel/core/kexec.c \
             kernel/core/kernel_symbols.c \
             hal/platform/serial.c \
             hal/display/fb.c \
@@ -90,8 +90,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             hal/cpu/smp.c \
             hal/cpu/tlb.c \
             hal/cpu/idt.c \
+            hal/cpu/nmi.c hal/cpu/machine_check.c \
             hal/cpu/exception_table.c \
-            hal/cpu/nmi.c \
             hal/platform/pit.c \
             hal/cpu/gdt.c \
             hal/net/wifi.c \
@@ -111,6 +111,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/block/partition.c \
             kernel/block/block_sysfs.c \
             kernel/lib/crc32.c \
+            kernel/lib/format.c \
             kernel/lib/id_table.c \
             kernel/lib/range_allocator.c \
             kernel/lib/chacha20.c \
@@ -125,7 +126,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/lib/balanced_tree.c \
             kernel/lib/range_tree.c \
             kernel/lib/unicode.c \
-            kernel/lib/format.c \
             kernel/mm/dma.c \
             kernel/mm/reclaim.c kernel/mm/overcommit.c kernel/mm/pressure.c \
             kernel/mm/swap.c kernel/mm/swap_disk.c kernel/mm/zram.c kernel/lib/lz4.c \
@@ -173,6 +173,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/tcp_socket.c \
             kernel/linux/network_ioctl.c \
             kernel/linux/system_syscalls.c \
+            kernel/linux/kmsg.c \
             kernel/linux/reboot_syscalls.c \
             kernel/linux/task.c \
             kernel/linux/time.c \
@@ -198,7 +199,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/vfs/cluster_cache.c \
             kernel/vfs/page_cache.c \
             kernel/vfs/pstore.c \
-            kernel/vfs/pstore_efi.c \
+            kernel/vfs/pstore_efi.c kernel/vfs/pstore_erst.c \
             kernel/vfs/pstore_ram.c \
             kernel/clipboard/clipboard.c \
             kernel/macos/macho_loader.c \
@@ -344,7 +345,7 @@ UEVENT_TEST_ELF  := userspace/uevent_test/uevent_test
 USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS) $(UEVENT_TEST_OBJS))
 DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
 
-.PHONY: all clean iso iso-test iso-crash-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
+.PHONY: all clean iso iso-test iso-crash-test boot-entry-iso run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
@@ -532,6 +533,7 @@ iso: $(KERNEL) userspace
 	cp $(TERM_ELF)         iso/userspace/terminal
 	cp $(DRM_TEST_ELF)     iso/userspace/drm_test
 	cp $(ALSA_TEST_ELF)    iso/userspace/alsa_test
+	bash tools/fetch_busybox.sh iso/userspace/busybox
 	cp $(INIT_ELF)         iso/userspace/init
 	rm -rf iso/services && cp -r boot/services iso/services
 	cp $(UEVENT_TEST_ELF)  iso/userspace/uevent_test
@@ -550,11 +552,23 @@ iso: $(KERNEL) userspace
 	$(call iso_create,iso,$(ISO))
 	@echo "[ISO] $(ISO) ready."
 
+# boot-entry-iso ENTRY=<n> OUTPUT=<image>: the staged iso/ tree booting Limine entry n without a menu (run make iso first).
+boot-entry-iso:
+	rm -rf $(OUTPUT).tree
+	cp -r iso $(OUTPUT).tree
+	sed -i -e 's/^timeout:.*/timeout: 0/' -e 's/^default_entry:.*/default_entry: $(ENTRY)/' $(OUTPUT).tree/boot/limine/limine.conf
+	$(call iso_create,$(OUTPUT).tree,$(OUTPUT))
+	rm -rf $(OUTPUT).tree
+
+# $(call iso_add_module,<staging tree>,<path in the tree>,<module command line>): one more module of the first (normal) boot entry.
+define iso_add_module
+	sed -i '0,\|module_cmdline: /etc/ocarina/services/uevent_test|s||&\n    module_path: boot():$(2)\n    module_cmdline: $(3)|' $(1)/boot/limine/limine.conf
+endef
+
 # iso_add_test_service <directory>: the test-only boot entry also runs the disk's ocarina-autostart (docs/testing.md).
 define iso_add_test_service
 	cp tools/test/autostart.service $(1)/services/autostart
-	printf '    module_path: boot():/services/autostart\n    module_cmdline: /etc/ocarina/services/autostart\n' \
-		>>$(1)/boot/limine/limine.conf
+	$(call iso_add_module,$(1),/services/autostart,/etc/ocarina/services/autostart)
 endef
 
 # After make iso: the same tree with the autostart service, booted by the make test steps that bring a test disk.
@@ -576,10 +590,15 @@ $(UBSAN_ISO): $(KERNEL)
 	$(call iso_create,$(UBSAN_STAGE),$@)
 	@echo "[ISO] $@ ready."
 
+# $(call iso_set_command_line,<staging tree>,<kernel command line>): the first (normal) boot entry boots with that command line.
+define iso_set_command_line
+	sed -i '0,\|^ *path: boot():/kernel/ocarina.elf|s||&\n    cmdline: $(2)|' $(1)/boot/limine/limine.conf
+endef
+
 # $(call iso_with_command_line,<staging tree>,<iso>,<kernel command line>): the make iso tree booting with that command line.
 define iso_with_command_line
 	rm -rf $(1) && cp -r iso $(1)
-	sed -i 's|^\( *\)path: boot():/kernel/ocarina.elf|&\n\1cmdline: $(3)|' $(1)/boot/limine/limine.conf
+	$(call iso_set_command_line,$(1),$(3))
 	$(call iso_create,$(1),$(2))
 	rm -rf $(1)
 endef
@@ -596,7 +615,7 @@ CRASH_TEST_ISO := ocarina-crash-test.iso
 iso-crash-test:
 	rm -rf iso-crash-test && cp -r iso iso-crash-test
 	$(call iso_add_test_service,iso-crash-test)
-	sed -i 's|^\( *\)path: boot():/kernel/ocarina.elf|&\n\1cmdline: panic=-1|' iso-crash-test/boot/limine/limine.conf
+	$(call iso_set_command_line,iso-crash-test,panic=-1)
 	$(call iso_create,iso-crash-test,$(CRASH_TEST_ISO))
 	rm -rf iso-crash-test
 

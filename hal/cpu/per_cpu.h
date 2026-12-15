@@ -3,8 +3,11 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "smp.h"
+#include "msr.h"
 
 struct thread;
+
+#define KERNEL_SPACE_START 0xFFFF800000000000ULL   /* lowest higher-half address */
 
 /* The first two fields are read by hal/cpu/syscall.asm, the third by per_cpu_current(): keep their offsets. */
 typedef struct per_cpu {
@@ -30,4 +33,10 @@ static inline per_cpu_t *per_cpu_current(void) {
     per_cpu_t *cpu;
     __asm__ volatile("mov %%gs:16, %0" : "=r"(cpu));
     return cpu;
+}
+
+/* Through MSR_GS_BASE: also right in an NMI before swapgs and before the CPU is set up (NULL then). */
+static inline per_cpu_t *per_cpu_from_msr(void) {
+    uint64_t base = msr_read(MSR_GS_BASE);
+    return base >= KERNEL_SPACE_START ? (per_cpu_t *)base : NULL;
 }

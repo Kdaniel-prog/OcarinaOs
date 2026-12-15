@@ -140,8 +140,7 @@ linux-compatibility-iso: iso $(LINUX_UPSTREAM_COMBINED) $(LINUX_REGULATORY_DATAB
 	$(call iso_add_test_service,$(LINUX_UPSTREAM_OUTPUT)/iso)
 	mkdir -p $(LINUX_UPSTREAM_OUTPUT)/iso/lib/firmware
 	cp $(LINUX_REGULATORY_DATABASE) $(LINUX_UPSTREAM_OUTPUT)/iso/lib/firmware/
-	printf '    module_path: boot():/lib/firmware/regulatory.db\n    module_cmdline: firmware:regulatory.db\n' \
-		>>$(LINUX_UPSTREAM_OUTPUT)/iso/boot/limine/limine.conf
+	$(call iso_add_module,$(LINUX_UPSTREAM_OUTPUT)/iso,/lib/firmware/regulatory.db,firmware:regulatory.db)
 	bash tools/link_kernel.sh $(LINUX_UPSTREAM_OUTPUT)/iso/kernel/ocarina.elf $(LDFLAGS) \
 		--defsym=jiffies=tick_count --defsym=jiffies_64=tick_count $(OBJS) $(LINUX_UPSTREAM_COMBINED) $(LINUX_COMPATIBILITY_LIBRARY)
 	$(call iso_create,$(LINUX_UPSTREAM_OUTPUT)/iso,$(LINUX_UPSTREAM_ISO))

@@ -2,6 +2,7 @@
 #include "nt_syscall.h"
 #include "handle.h"
 #include "platform/serial.h"
+#include "core/console.h"
 #include "../../kernel/sched/process.h"
 #include "../../kernel/vfs/dentry.h"
 #include "../../kernel/linux/linux_uapi.h"
@@ -46,7 +47,7 @@ static int64_t sys_NtWriteFile(uint64_t handle, uint64_t buffer, uint64_t length
     for (uint64_t written = 0; written < length; ) {
         uint64_t size = length - written < sizeof(chunk) ? length - written : sizeof(chunk);
         if (copy_from_user(chunk, buffer + written, size) < 0) return STATUS_ACCESS_VIOLATION;
-        for (uint64_t index = 0; index < size; index++) serial_putc(chunk[index]);
+        console_write(chunk, size);
         written += size;
     }
     return STATUS_SUCCESS;

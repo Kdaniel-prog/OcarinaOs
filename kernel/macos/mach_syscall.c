@@ -1,6 +1,6 @@
 /* kernel/macos/mach_syscall.c — BSD calls and Mach traps of the Mach-O test program (see docs/security.md, "NT and Mach personalities"). */
 #include "mach_syscall.h"
-#include "platform/serial.h"
+#include "core/console.h"
 #include "sched/sched.h"
 #include "sched/process.h"
 #include "mm/user_memory.h"
@@ -38,7 +38,7 @@ static int64_t bsd_write(uint64_t descriptor, uint64_t buffer, uint64_t length) 
     for (uint64_t written = 0; written < length; ) {
         uint64_t size = length - written < sizeof(chunk) ? length - written : sizeof(chunk);
         if (copy_from_user(chunk, buffer + written, size) < 0) return written ? (int64_t)written : -BSD_EFAULT;
-        for (uint64_t index = 0; index < size; index++) serial_putc(chunk[index]);
+        console_write(chunk, size);
         written += size;
     }
     return (int64_t)length;

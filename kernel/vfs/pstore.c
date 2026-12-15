@@ -2,7 +2,7 @@
 #include "pstore.h"
 #include "pstore_backend.h"
 #include "ramfs.h"
-#include "core/kernel_log.h"
+#include "core/log.h"
 #include "mm/heap.h"
 #include "platform/serial.h"
 #include "platform/system_timer.h"
@@ -57,8 +57,8 @@ const char *pstore_parse_decimal(const char *text, uint64_t *value) {
 
 void pstore_dump_panic(void) {
     if (!backend || !dump_buffer) return;
-    kernel_log_iterator_t iterator;
-    kernel_log_rewind(&iterator);
+    log_dump_iterator_t iterator;
+    log_dump_rewind(&iterator);
     oops_count++;
     int64_t now = system_timer_realtime_offset() + (int64_t)system_timer_nanoseconds();
     uint64_t total = 0;
@@ -69,7 +69,7 @@ void pstore_dump_panic(void) {
         pstore_text_append(&header, " Part");
         pstore_text_append_decimal(&header, part);
         pstore_text_append(&header, "\n");
-        uint64_t length = kernel_log_read_backward(&iterator, dump_buffer + header.length, backend->buffer_size - header.length);
+        uint64_t length = log_dump_read_backward(&iterator, dump_buffer + header.length, backend->buffer_size - header.length);
         if (!length) break;
         pstore_record_t record = {
             .type = PSTORE_TYPE_DMESG, .part = part, .count = oops_count, .size = header.length + length,
@@ -197,7 +197,8 @@ void pstore_initialize(vnode_t *sys_directory) {
     vnode_t *root = filesystems ? ramfs_create_node(filesystems, "pstore", VFS_TYPE_DIR, &directory_ops, NULL) : NULL;
     if (!root) return;
     root->permissions = PSTORE_ROOT_PERMISSIONS;
-    backend = pstore_efi_initialize();
+    backend = pstore_erst_initialize();
+    if (!backend) backend = pstore_efi_initialize();
     if (!backend) backend = pstore_ram_initialize();
     if (!backend) {
         serial_puts("[pstore] no persistent storage backend: panic logs are not kept\n");

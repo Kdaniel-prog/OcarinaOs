@@ -53,6 +53,8 @@
 #include "../../kernel/macos/macho_loader.h"
 #include "../../kernel/boot/boot_flow.h"
 #include "kernel_services.h"
+#include "console.h"
+#include "boot_parameters.h"
 #include "panic.h"
 #include "../../kernel/wayland/wayland.h"
 #include "core/net.h"
@@ -65,24 +67,7 @@
 #include "../../kernel/linux_compatibility/linux_compatibility.h"
 
 #define INIT_DEFAULT_PATH   "/sbin/init"
-#define INIT_ARGUMENT       "init="
-#define INIT_PATH_MAXIMUM   128
-
-/* The value of init= on the kernel command line (like Linux), else /sbin/init. */
-static void init_path_from_command_line(char *path) {
-    struct limine_kernel_file_response *response = limine_kernel_file_request.response;
-    const char *command_line = response && response->kernel_file ? response->kernel_file->cmdline : NULL;
-    const char *source = INIT_DEFAULT_PATH;
-    for (const char *cursor = command_line; cursor && *cursor; cursor++) {
-        if (cursor != command_line && cursor[-1] != ' ') continue;
-        const char *key = INIT_ARGUMENT, *value = cursor;
-        while (*key && *value == *key) { key++; value++; }
-        if (!*key) { source = value; break; }
-    }
-    size_t length = 0;
-    while (source[length] && source[length] != ' ' && length + 1 < INIT_PATH_MAXIMUM) { path[length] = source[length]; length++; }
-    path[length] = '\0';
-}
+#define RECOVERY_SHELL_PATH "/boot/sh"   /* busybox, a module of the recovery entry only (docs/boot.md) */
 
 /* ── NT and Mach processes: image, stack and one thread ─────────────────── */
 #define FOREIGN_STACK_PAGES        8
@@ -203,23 +188,37 @@ static void boot_modules_install(const module_directories_t *directories) {
     }
 }
 
-/* ── Post-splash launcher (called by boot_flow after the countdown): init starts every Linux program ── */
-static void post_splash_launch(void) {
-    char path[INIT_PATH_MAXIMUM];
-    init_path_from_command_line(path);
-    serial_puts("[OcarinaOs] Starting ");
-    serial_puts(path);
-    serial_puts("\n");
-    int result = linux_start_init(path);
-    if (result == 0) return;
-    kernel_panic("cannot start init: error %d", -result);
+/* The NT and Mach demo modules: execve has no PE or Mach-O loader, so the kernel starts them (docs/init.md). */
+static void foreign_modules_start(void) {
+    struct limine_file *module;
+    /* wintest.exe twice: the boot test checks that handles never cross processes. */
+    if ((module = get_module(1))) {
+        foreign_process_start(&windows_personality, module);
+        foreign_process_start(&windows_personality, module);
+    }
+    if ((module = get_module(2))) foreign_process_start(&macos_personality, module);
 }
 
+/* PID 1 starts every Linux program (docs/init.md); init= replaces it, recovery makes a shell on the screen PID 1 (docs/boot.md). */
+static void userspace_launch(void) {
+    const char *program = boot_parameters.init_path;
+    if (boot_parameters.recovery) {
+        if (!program) program = RECOVERY_SHELL_PATH;
+        console_attach_screen_and_keyboard();
+    } else if (!program) {
+        program = INIT_DEFAULT_PATH;
+        foreign_modules_start();
+    }
+    serial_puts("[OcarinaOs] Starting "); serial_puts(program); serial_puts("\n");
+    int result = linux_start_init(program);
+    if (result < 0) kernel_panic("cannot start init: error %d", -result);
+}
 
 /* ── Kernel entry point ─────────────────────────────────────────────────── */
 void __attribute__((no_stack_protector)) kmain(void) {
     serial_init();
     fb_set_silent(1);
+    boot_parameters_parse();
 
     /* ── Hardware init ──────────────────────────────────────────────── */
     if (!limine_memmap_request.response) kernel_panic("no memory map from the bootloader");
@@ -240,12 +239,14 @@ void __attribute__((no_stack_protector)) kmain(void) {
     if (!acpi_initialize()) kernel_panic("no ACPI MADT, interrupts cannot be routed");
     local_apic_initialize_bootstrap(acpi_platform()->local_apic_physical_address);
     io_apic_initialize();
+    serial_interrupts_enable();
     system_timer_initialize();
     random_initialize();
     stack_protector_initialize();
     tlb_initialize();
     sched_init();
-    smp_initialize(sched_idle);
+    if (boot_parameters.smp_disabled) serial_puts("[SMP] disabled by command line\n");
+    else smp_initialize(sched_idle);
     sched_self_test();
 
     /* ── Framebuffer — use whatever QEMU/Limine negotiated ─────────── */
@@ -276,7 +277,8 @@ void __attribute__((no_stack_protector)) kmain(void) {
     acpi_bus_initialize();
     cpu_idle_initialize();           /* C-states come from _CST */
     cpu_idle_sysfs_initialize();
-    virtio_gpu_init();   /* no-op if no virtio-gpu device */
+    if (boot_parameters.mode_setting_disabled) serial_puts("[GPU] nomodeset: no GPU driver, the firmware framebuffer stays\n");
+    else virtio_gpu_init();   /* no-op if no virtio-gpu device */
     boot_splash_step(10, "Detecting graphics adapter...");
 
     keyboard_initialize();
@@ -360,7 +362,8 @@ void __attribute__((no_stack_protector)) kmain(void) {
     wayland_init();
     boot_splash_step(92, "Wayland compositor server...");
 
-    if (linux_compatibility_initialize) linux_compatibility_initialize();
+    if (boot_parameters.linux_drivers_disabled) serial_puts("[linux] driver compatibility layer disabled by command line\n");
+    else if (linux_compatibility_initialize) linux_compatibility_initialize();
     else serial_puts("[linux] driver compatibility layer: no Linux drivers built in\n");
 
     dma_self_test();
@@ -370,21 +373,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     stack_self_test_start();
     boot_splash_step(100, "Starting userspace...");
 
-    /* ── Launch userspace modules ───────────────────────────────────── */
-    struct limine_file *m;
-
-    /* Linux programs are services of init (docs/init.md); execve has no PE or Mach-O loader, so the kernel starts these. */
-    /* 1: wintest.exe (Windows PE), twice: the boot test checks that handles never cross processes. */
-    if ((m = get_module(1))) {
-        foreign_process_start(&windows_personality, m);
-        foreign_process_start(&windows_personality, m);
-    }
-    /* 2: mactest (Mach-O) */
-    if ((m = get_module(2))) foreign_process_start(&macos_personality, m);
-    boot_flow_set_post_splash(post_splash_launch);
-
-    /* ── Boot splash thread ─────────────────────────────────────────── */
-    kernel_thread_start(boot_flow_run);
+    userspace_launch();
     kernel_services_start();
     reclaim_initialize();
     linux_memory_reclaim_initialize();

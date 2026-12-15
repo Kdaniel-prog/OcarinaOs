@@ -15,6 +15,7 @@ void system_timer_initialize(void);
 void system_timer_initialize_application_processor(void);
 
 uint64_t system_timer_nanoseconds(void);             /* monotonic, starts near 0 at boot */
+int      system_timer_ready(void);                   /* the clock runs (calibration is done) */
 int64_t  system_timer_realtime_offset(void);         /* Unix time in nanoseconds at monotonic 0 */
 void     system_timer_set_realtime_offset(int64_t offset);   /* clock_settime, adjtimex (kernel/linux/time.c) */
 void     system_timer_update_ticks(uint64_t now);    /* advance tick_count to now */

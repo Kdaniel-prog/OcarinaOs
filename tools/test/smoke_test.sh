@@ -28,6 +28,7 @@ bios_checks=(
     "OCARINA-RANDOM-KAT-OK|ChaCha20 (RFC 8439) and BLAKE2s (RFC 7693) known-answer tests"
     "Hello from Linux userspace!|Linux personality (ELF)"
     "Hello from Windows userspace!|Windows personality (PE)"
+    "[fault] Windows process|faulting PE process killed alone (the boot goes on)"
     "Hello from macOS userspace!|macOS personality (Mach-O)"
     "OCARINA-NT-SECURITY-OK|NT: own handle table per process, kernel pointers rejected, unknown service fails"
     "OCARINA-MACH-SECURITY-OK|Mach: kernel pointers rejected, unknown BSD call and Mach trap fail"
@@ -176,6 +177,9 @@ abi_checks=(
     "OCARINA-FAT32-READ-OK|FAT32: read a long-name file"
     "OCARINA-FAT-WRITE-OK|FAT32: write and read back"
     "OCARINA-BUSYBOX-OK|busybox sh runs"
+    "OCARINA-DMESG-OK|busybox dmesg (syslog(2)) shows the timestamped boot log"
+    "OCARINA-KMSG-READ-OK|/dev/kmsg returns the first record in the Linux format"
+    "OCARINA-KMSG-WRITE-OK|a /dev/kmsg write lands in the kernel log with the user facility"
     "OCARINA-ABI-INIT-OK|init: orphans reparented to PID 1 and to a subreaper, PID 1 survives SIGKILL, /tmp 1777, reboot magic"
     "[init] restarted compositor|init restarts a killed compositor within 2 s"
     "OCARINA-ABI-CREDENTIALS-OK|credentials: setuid(1000) cannot regain root or signal root, saved IDs, KEEPCAPS, capget/capset, no_new_privs, bounding set, set-user-ID exec and AT_SECURE"
@@ -280,6 +284,41 @@ panic_checks=(
     "] sysrq_trigger_write+0x|call trace resolves function names (embedded symbol table)"
     "---[ end Kernel panic|panic report complete"
 )
+machine_check_checks=(
+    "[MCE] 10 banks, machine-check exception on|machine-check banks and CR4.MCE enabled at boot"
+    "[PANIC] Kernel panic - not syncing: Fatal exception #MC Machine Check|an injected uncorrected error ends in the panic path"
+    "MCG_STATUS: 0000000000000005|the panic report shows MCG_STATUS"
+    "[MCE] bank 1: status bd00000000000000 address 0000000000001000|the panic report shows the failing bank"
+)
+safe_mode_checks=(
+    "[BOOT] command line: nosmp nomodeset noshim|safe entry passes its command line"
+    "[SMP] disabled by command line|nosmp: application processors stay halted"
+    "[GPU] nomodeset|nomodeset: no GPU driver, firmware framebuffer"
+    "[linux] driver compatibility layer disabled by command line|noshim: Linux driver layer off"
+    "[setup] framebuffer mapped|setup wizard renders on the firmware framebuffer"
+)
+SAFE_MODE_ENTRY=2   # second entry of boot/limine.conf
+RECOVERY_ENTRY=3    # third entry
+recovery_checks=(
+    "[OcarinaOs] Starting /boot/sh|recovery entry starts the busybox shell on the console"
+    "OcarinaOs version 0.5|a command typed on the PS/2 keyboard runs in the recovery shell"
+)
+
+# recovery_keystrokes <text>: one QMP send-key command per character (letters, digits, space, slash, newline).
+recovery_keystrokes() {
+    local text="$1" index character key
+    for ((index = 0; index < ${#text}; index++)); do
+        character="${text:index:1}"
+        case "$character" in
+            " ") key=spc ;;
+            /) key=slash ;;
+            $'\n') key=ret ;;
+            *) key="$character" ;;
+        esac
+        echo "{\"execute\": \"send-key\", \"arguments\": {\"keys\": [{\"type\": \"qcode\", \"data\": \"$key\"}]}}"
+    done
+}
+
 PANIC_BACKGROUND_COLOR="43 0 0"   # PANIC_BACKGROUND_COLOR in kernel/core/panic.c, as red green blue
 
 # expect_panic_screen <PPM screendump> <test name>: the top-left pixel has the panic colour and text was drawn.
@@ -332,6 +371,7 @@ crash_checks=(
     "OCARINA-KEXEC-OK|kexec: the new image runs without firmware (it writes to the serial port)"
 )
 crash_bios_checks=("OCARINA-PSTORE-READ-OK dmesg-ramoops-|BIOS: the panic log survives the warm reboot in ramoops, read from /sys/fs/pstore" "${crash_checks[@]}")
+crash_erst_checks=("OCARINA-PSTORE-READ-OK dmesg-erst-|BIOS with an acpi-erst device: the panic log survives the reboot as CPER records in the ERST, read from /sys/fs/pstore" "${crash_checks[@]}")
 crash_uefi_checks=("OCARINA-PSTORE-READ-OK dmesg-efi_pstore-|UEFI: the panic log survives the reboot in EFI variables, read from /sys/fs/pstore" "${crash_checks[@]}")
 
 # Step 20: a test SSDT adds a battery, AC, lid and C2; once a script printed them from /sys, QMP system_powerdown raises the
@@ -485,8 +525,10 @@ venus_probe_process=$!
 
 echo "== 1. Build"
 make clean >/dev/null 2>&1
-if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_directory/build.log" 2>&1 &&
-   make iso-test >>"$work_directory/build.log" 2>&1; then
+if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_directory/build.log" 2>&1 \
+    && make iso-test >>"$work_directory/build.log" 2>&1 \
+    && make boot-entry-iso ENTRY=$SAFE_MODE_ENTRY OUTPUT="$work_directory/safe.iso" >>"$work_directory/build.log" 2>&1 \
+    && make boot-entry-iso ENTRY=$RECOVERY_ENTRY OUTPUT="$work_directory/recovery.iso" >>"$work_directory/build.log" 2>&1; then
     report PASS "kernel + userspace + ISO build"
 else
     report FAIL "kernel + userspace + ISO build"
@@ -616,6 +658,21 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -drive file="$work_directory/filesystem-vdd.img",if=none,id=filesystem8,format=raw -device virtio-blk-pci,drive=filesystem8 &
 fi
 
+write_expected_lines "$work_directory/safe.expected" "${safe_mode_checks[@]}"
+boot_until "$work_directory/safe.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/safe.expected" -- \
+    -machine q35 -smp 2 -bios "$FIRMWARE" -cdrom "$work_directory/safe.iso" -m 512M -vga virtio -nic none &
+# Step 20: once the recovery shell runs, the keyboard types a command into it over QMP.
+write_expected_lines "$work_directory/recovery.expected" "${recovery_checks[@]}"
+mapfile -t recovery_commands < <(recovery_keystrokes $'cat /proc/version\n')
+qmp_when_ready "$work_directory/recovery.log" "$work_directory/recovery-qmp.socket" "[OcarinaOs] Starting /boot/sh" 2 "${recovery_commands[@]}" &
+boot_until "$work_directory/recovery.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/recovery.expected" -- \
+    -machine pc -cdrom "$work_directory/recovery.iso" -m 512M -nic none -qmp unix:"$work_directory/recovery-qmp.socket",server,nowait &
+# Step 24: QEMU injects an uncorrected machine check (bank 1, address 0x1000) once the system is up.
+write_expected_lines "$work_directory/machine_check.expected" "${machine_check_checks[@]}"
+qmp_when_ready "$work_directory/machine_check.log" "$work_directory/machine_check-qmp.socket" "[OcarinaOs] All subsystems ready." \
+    '{"execute": "human-monitor-command", "arguments": {"command-line": "mce 0 1 0xbd00000000000000 0x5 0x1000 0"}}' &
+EXPECT_PANIC=1 boot_until "$work_directory/machine_check.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/machine_check.expected" -- \
+    -machine pc -smp 2 -cdrom ocarina.iso -m 512M -nic none -qmp unix:"$work_directory/machine_check-qmp.socket",server,nowait &
 # Step 2 bounces the e1000 link over QMP once DHCP has a lease: the client must re-request it (INIT-REBOOT).
 qmp_when_ready "$work_directory/bios.log" "$work_directory/bios-qmp.socket" "[DHCP] eth0 (e1000): IP=" \
     '{"execute": "set_link", "arguments": {"name": "network0", "up": false}}' 2 \
@@ -637,6 +694,15 @@ if [ "$crash_disk_ready" -eq 1 ] && [ "$crash_test_available" -eq 1 ] && [ "$uef
         -machine q35 -smp 2 -m 512M -nic none -cdrom ocarina-crash-test.iso \
         -drive if=pflash,format=raw,readonly=on,file="$UEFI_CODE" -drive if=pflash,format=raw,file="$work_directory/uefi-variables.fd" \
         -drive file="$work_directory/crash-uefi.img",if=none,id=crash0,format=raw -device ide-hd,drive=crash0,bus=ide.0 &
+fi
+if [ "$crash_disk_ready" -eq 1 ] && [ "$crash_test_available" -eq 1 ]; then
+    cp --sparse=always "$work_directory/crash.img" "$work_directory/crash-erst.img"
+    truncate -s 64k "$work_directory/erst.bin"
+    write_expected_lines "$work_directory/crash_erst.expected" "${crash_erst_checks[@]}"
+    EXPECT_PANIC=1 boot_until "$work_directory/crash_erst.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/crash_erst.expected" -- \
+        -machine pc -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina-crash-test.iso -m 512M -nic none \
+        -object memory-backend-file,id=erst0,share=on,mem-path="$work_directory/erst.bin",size=0x10000 -device acpi-erst,memdev=erst0 \
+        -drive file="$work_directory/crash-erst.img",if=ide,index=0,format=raw &
 fi
 if [ "$stack_self_test_available" -eq 1 ]; then
     run_bounded "$work_directory/stack" "$STACK_SELF_TEST_TIMEOUT_SECONDS" qemu-system-x86_64 -machine pc -cpu "$PROTECTED_CPU" -m 512M -nic none \
@@ -919,6 +985,8 @@ elif [ "$crash_test_available" -ne 1 ]; then
 else
     report_checks "$work_directory/crash_bios.log" "${crash_bios_checks[@]}"
     grep -a 'OCARINA-CRASH-TEST-FAIL' "$work_directory/crash_bios.log" | sed 's/^/        /'
+    report_checks "$work_directory/crash_erst.log" "${crash_erst_checks[@]}"
+    grep -a 'OCARINA-CRASH-TEST-FAIL' "$work_directory/crash_erst.log" | sed 's/^/        /'
     if [ "$uefi_variables_available" -eq 1 ]; then
         report_checks "$work_directory/crash_uefi.log" "${crash_uefi_checks[@]}"
         grep -a 'OCARINA-CRASH-TEST-FAIL' "$work_directory/crash_uefi.log" | sed 's/^/        /'
@@ -960,6 +1028,16 @@ else
     report FAIL "Wine test disk (see tools/test/make_wine_disk.sh)"
     tail -5 "$work_directory/wine_disk.log"
 fi
+echo "== 23. Safe mode boot entry (nosmp nomodeset noshim, UEFI, 2 CPUs)"
+report_checks "$work_directory/safe.log" "${safe_mode_checks[@]}"
+expect_no_crash "$work_directory/safe.log" "no CPU exception (safe mode)"
+
+echo "== 24. Recovery boot entry (busybox shell on the framebuffer console, PS/2 keyboard input)"
+report_checks "$work_directory/recovery.log" "${recovery_checks[@]}"
+expect_no_crash "$work_directory/recovery.log" "no CPU exception (recovery)"
+
+echo "== 25. Machine check (QEMU mce injection: banks enabled at boot, an uncorrected error panics with the bank report)"
+report_checks "$work_directory/machine_check.log" "${machine_check_checks[@]}"
 
 echo
 report_stuck_processes "$work_directory"

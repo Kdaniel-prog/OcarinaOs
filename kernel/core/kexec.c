@@ -1,5 +1,6 @@
 /* kernel/core/kexec.c — Linux kexec_core.c and machine_kexec_64.c for one normal image (see docs/crash-capture.md). */
 #include "kexec.h"
+#include "log.h"
 #include "bus/pci.h"
 #include "cpu/smp.h"
 #include "cpu/spinlock.h"
@@ -252,6 +253,7 @@ void kexec_reboot(void) {
     serial_puts("kexec_core: Starting new kernel\n");
     interrupts_save_and_disable();
     smp_stop_other_cpus();
+    log_panic_flush();
     pci_disable_bus_mastering_all();
     uint64_t *pml4 = phys_to_virt(image->page_map);
     const uint64_t *kernel_pml4 = phys_to_virt((uint64_t)kernel_pagemap);

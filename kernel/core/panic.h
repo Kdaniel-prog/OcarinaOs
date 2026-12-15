@@ -8,6 +8,8 @@ void kernel_panic(const char *format, ...) __attribute__((noreturn, format(print
 /* Same for an unhandled CPU exception, with the full trap frame; fault_address is CR2 for page faults. */
 void kernel_panic_exception(const trap_frame_t *frame, uint64_t fault_address) __attribute__((noreturn));
 
+/* A ring-3 fault no personality handled: log it and end the process, the rest of the system keeps running. */
+void user_fault_terminate(const trap_frame_t *frame, uint64_t fault_address) __attribute__((noreturn));
 /* "sysrq-trigger": 'c' dereferences NULL in the kernel, like Linux's crash test (docs/logging.md). */
 void sysrq_handle(char key);
 

@@ -183,8 +183,9 @@ _start:
     check STATUS_INVALID_SYSTEM_SERVICE, 11
 
     write_console passed, passed_length
-    ; the handle stays open: process teardown closes it
-    xor r12d, r12d
+    ; the handle stays open; this user-mode page fault must end only this process (docs/logging.md)
+    xor eax, eax
+    mov dword [rax], 1
 failed:
     mov r10d, CURRENT_PROCESS
     mov edx, r12d

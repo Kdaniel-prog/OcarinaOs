@@ -3,7 +3,7 @@
 #include "../../kernel/vfs/dentry.h"
 #include "task.h"
 #include "../../kernel/sched/sched.h"
-#include "platform/serial.h"
+#include "core/console.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
@@ -33,21 +33,30 @@ void open_file_release(open_file_t *file) {
     kfree(file);
 }
 
-/* ── Console: stdin/stdout/stderr on the serial port ─────────────────── */
+/* ── Console: stdin/stdout/stderr on the system console (kernel/core/console.c) ── */
 
-static int64_t console_read(open_file_t *file, void *buffer, uint64_t count) {
-    (void)file; (void)buffer; (void)count;
-    return 0;
+/* End of file until the recovery console attaches the keyboard; then blocks like a terminal in raw mode. */
+static int64_t console_file_read(open_file_t *file, void *buffer, uint64_t count) {
+    if (!console_input_attached() || count == 0) return 0;
+    while (!console_input_available()) {
+        int result = file_wait_ready(file, POLLIN);
+        if (result) return result;
+    }
+    return (int64_t)console_input_read(buffer, count);
 }
 
-static int64_t console_write(open_file_t *file, const void *buffer, uint64_t count) {
+static int64_t console_file_write(open_file_t *file, const void *buffer, uint64_t count) {
     (void)file;
-    const char *bytes = buffer;
-    for (uint64_t index = 0; index < count; index++) serial_putc(bytes[index]);
+    console_write(buffer, count);
     return (int64_t)count;
 }
 
-static int console_poll(open_file_t *file, poll_table_t *table) { (void)file; (void)table; return POLLIN | POLLOUT; }
+static int console_file_poll(open_file_t *file, poll_table_t *table) {
+    (void)file;
+    if (!console_input_attached()) return POLLIN | POLLOUT;
+    poll_wait(table, &console_input_queue);
+    return POLLOUT | (console_input_available() ? POLLIN : 0);
+}
 
 static int32_t console_foreground_group;
 
@@ -64,8 +73,8 @@ static int64_t console_ioctl(open_file_t *file, uint64_t request, uint64_t argum
     }
     case TIOCSWINSZ:
         return 0;
-    case TIOCGPGRP:
-        return put_user(console_foreground_group, argument);
+    case TIOCGPGRP:   /* no session tracking: until a shell sets one, the asking process group is in the foreground */
+        return put_user(console_foreground_group ? console_foreground_group : linux_current_process()->process_group, argument);
     case TIOCSPGRP: {
         int32_t group;
         if (get_user(group, argument) < 0) return -EFAULT;
@@ -78,7 +87,7 @@ static int64_t console_ioctl(open_file_t *file, uint64_t request, uint64_t argum
 }
 
 static const file_operations_t console_operations = {
-    .read = console_read, .write = console_write, .poll = console_poll, .ioctl = console_ioctl,
+    .read = console_file_read, .write = console_file_write, .poll = console_file_poll, .ioctl = console_ioctl,
 };
 
 /* ── VFS-backed files ────────────────────────────────────────────────── */

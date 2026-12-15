@@ -149,8 +149,8 @@ or a `#!` script. `make test` steps 6, 9, 10, 12 and 13 use it to run their test
   writes them later with its flusher threads; there is no flusher here yet). Dirty pages are never reclaimed before
   they are written. Writes through a mapping that is still live are not seen by `fsync` until `msync` or `munmap`
   (Linux write-protects clean pages to catch them).
-- **Shutdown and reboot:** `vfs_sync_all()` writes back every dirty page and syncs every mount. The firmware-setup
-  reboot (F2 at the boot countdown) calls it; `reboot(2)` and power-off (PWR-2) must call it first too.
+- **Shutdown and reboot:** `vfs_sync_all()` writes back every dirty page and syncs every mount. `reboot(2)` and
+  power-off (PWR-2) call it first.
 - **Volume state:** ext4 sets the journal's needs-recovery flag before its first commit and clears it on sync. FAT sets
   the dirty bit in `FAT[1]` before the first change and clears it on sync after flushing the data and the FAT; exFAT
   does the same with `VolumeDirty`. A volume that was not cleanly unmounted is reported at mount

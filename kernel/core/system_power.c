@@ -1,6 +1,7 @@
 /* kernel/core/system_power.c — orderly power-off, restart and halt, the kernel half of reboot(2) (see docs/drivers/platform.md, "Shutdown and reboot"). */
 #include "system_power.h"
 #include "kernel_services.h"
+#include "log.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/vfs/vfs.h"
 #include "../../kernel/block/block.h"
@@ -24,17 +25,15 @@
 #define KILL_GRACE_TICKS                 10       /* killed threads leave the kernel before the sync */
 
 static const char *const linux_messages[] = {
-    [SYSTEM_POWER_OFF]                       = "reboot: Power down\n",
-    [SYSTEM_POWER_RESTART]                   = "reboot: Restarting system\n",
-    [SYSTEM_POWER_HALT]                      = "reboot: System halted\n",
-    [SYSTEM_POWER_RESTART_TO_FIRMWARE_SETUP] = "reboot: Restarting system\n",
+    [SYSTEM_POWER_OFF]     = "reboot: Power down\n",
+    [SYSTEM_POWER_RESTART] = "reboot: Restarting system\n",
+    [SYSTEM_POWER_HALT]    = "reboot: System halted\n",
 };
 
 static const char *const action_messages[] = {
-    [SYSTEM_POWER_OFF]                       = "[POWER] powering off\n",
-    [SYSTEM_POWER_RESTART]                   = "[POWER] restarting\n",
-    [SYSTEM_POWER_HALT]                      = "[POWER] halting\n",
-    [SYSTEM_POWER_RESTART_TO_FIRMWARE_SETUP] = "[POWER] restarting to firmware setup\n",
+    [SYSTEM_POWER_OFF]     = "[POWER] powering off\n",
+    [SYSTEM_POWER_RESTART] = "[POWER] restarting\n",
+    [SYSTEM_POWER_HALT]    = "[POWER] halting\n",
 };
 
 static uint32_t shutdown_started;
@@ -42,6 +41,7 @@ static uint32_t orderly_power_off_started;
 static const char *orderly_power_off_reason;
 
 __attribute__((noreturn)) static void halt_forever(void) {
+    log_panic_flush();
     for (;;) __asm__ volatile("cli; hlt");
 }
 
@@ -65,11 +65,6 @@ void system_power_reset_machine(void) {
     keyboard_controller_reset();
     firmware_reset(0);
     triple_fault();
-}
-
-static void machine_restart(int firmware_setup) {
-    if (firmware_setup && !firmware_request_setup()) serial_puts("[POWER] no EFI runtime: plain restart\n");
-    system_power_reset_machine();
 }
 
 /* ACPI S5 first as Linux does on x86, EFI ResetSystem only when ACPI cannot power off. */
@@ -97,9 +92,9 @@ void system_power_down(system_power_action_t action) {
     if (action == SYSTEM_POWER_OFF && !acpi_power_off_prepare()) serial_puts("[POWER] no ACPI S5\n");
     smp_stop_other_cpus();
     __asm__ volatile("cli");
+    log_panic_flush();
     if (action == SYSTEM_POWER_OFF) machine_power_off();
-    if (action == SYSTEM_POWER_RESTART || action == SYSTEM_POWER_RESTART_TO_FIRMWARE_SETUP)
-        machine_restart(action == SYSTEM_POWER_RESTART_TO_FIRMWARE_SETUP);
+    if (action == SYSTEM_POWER_RESTART) system_power_reset_machine();
     serial_puts("[POWER] system halted\n");
     halt_forever();
 }
