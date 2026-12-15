@@ -9,7 +9,6 @@
 #include "platform/system_timer.h"
 #include <stddef.h>
 
-#define BLOCK_DEVICE_MAXIMUM        64
 #define BLOCK_BOUNCE_PAGES          16
 #define BLOCK_BOUNCE_BYTES          (BLOCK_BOUNCE_PAGES * 4096u)
 #define BLOCK_SIGNATURE_MAXIMUM     40
@@ -103,7 +102,7 @@ static int block_transfer(block_device_t *device, uint64_t first_sector, uint32_
     const block_device_t *disk = device->parent ? device->parent : device;
     uint32_t disk_number = disk->device.device_number;
     uint64_t bytes = (uint64_t)sector_count * device->sector_size;
-    if (accounting_hooks.throttle) accounting_hooks.throttle(disk_number, is_write, bytes);
+    int holds_disk = accounting_hooks.throttle && accounting_hooks.throttle(disk_number, is_write, bytes);
     sleep_lock_acquire(&block_bounce_lock);
     /* Checked under the lock: an unplugged device's slot is zeroed, so its I/O fails here. */
     block_transfer_function_t transfer = is_write ? device->write : device->read;
@@ -112,6 +111,7 @@ static int block_transfer(block_device_t *device, uint64_t first_sector, uint32_
         result = block_transfer_locked(device, transfer, first_sector, sector_count, (uint8_t *)buffer, is_write);
     sleep_lock_release(&block_bounce_lock);
     if (result == 0 && accounting_hooks.charge) accounting_hooks.charge(disk_number, is_write, bytes);
+    if (holds_disk) accounting_hooks.finish(disk_number);
     return result;
 }
 

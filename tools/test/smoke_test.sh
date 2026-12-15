@@ -212,7 +212,8 @@ scheduler_checks=(
     "OCARINA-SCHED-THERMAL-OK|/sys/class/thermal: trip points, fan state, passive cooling limits CPU 1 through cpufreq"
 )
 abi_skippable_checks=(
-    "OCARINA-ABI-CGROUP-IO-THROTTLE-|Linux ABI: cgroup io.max riops=2 spaces disk reads by sleeping"
+    "OCARINA-ABI-CGROUP-IO-THROTTLE-|Linux ABI: cgroup io.max riops=2 spaces disk reads by sleeping; rbps measured as sector-read throughput without a limit, with one and after removing it"
+    "OCARINA-ABI-CGROUP-IO-WEIGHT-|Linux ABI: cgroup io.weight 100:300 splits sector-read throughput 1:3, equal weights split it 1:1 before and after"
 )
 thermal_shutdown_checks=(
     "critical temperature 110.0 C reached (trip 105.0 C), powering off|thermal: a zone above _CRT powers off in order"
@@ -558,10 +559,13 @@ if [ "$disks_ready" -eq 1 ]; then
         -machine pc -smp 2 -cdrom ocarina-test.iso -m 512M -nic none \
         -drive file="$work_directory/panic.img",if=ide,index=0,format=raw &
     for image in ext4 fat32; do cp --sparse=always "$work_directory/$image.img" "$work_directory/ubsan-$image.img"; done
+    truncate -s 16M "$work_directory/ubsan-io.img"
 fi
+truncate -s 16M "$work_directory/io.img"   # the virtio-blk disk the cgroup io.max and io.weight throughput checks read
 if [ "$disks_ready" -eq 1 ]; then
     boot_until "$work_directory/abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina-test.iso -m 512M -vga virtio \
+        -machine pc -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina-test.iso -m 512M -vga virtio \
+        -drive file="$work_directory/io.img",if=none,id=io0,format=raw -device virtio-blk-pci,drive=io0 \
         -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
@@ -731,7 +735,8 @@ ubsan_boots_started=0
 if wait "$ubsan_build_process"; then
     if [ "$disks_ready" -eq 1 ]; then
         boot_until "$work_directory/ubsan_abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-            -machine pc -cdrom ubsan/ocarina-ubsan.iso -m 512M -vga virtio \
+            -machine pc -smp 2 -cdrom ubsan/ocarina-ubsan.iso -m 512M -vga virtio \
+            -drive file="$work_directory/ubsan-io.img",if=none,id=io0,format=raw -device virtio-blk-pci,drive=io0 \
             -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
             -drive file="$work_directory/ubsan-ext4.img",if=ide,index=0,format=raw \
             -drive file="$work_directory/ubsan-fat32.img",if=ide,index=1,format=raw &

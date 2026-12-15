@@ -60,6 +60,10 @@ typedef struct cgroup_io_entry {
     uint64_t maximum[4];                   /* io.max: read and write bytes per second, read and write operations per second */
     uint64_t next_free[4];                 /* io.max: monotonic nanoseconds when the next request fits each limit */
     uint64_t bytes_read, bytes_written, operations_read, operations_written;
+    uint32_t active_weight;                /* io.weight: the weight counted in the parent's child_active_weight_sum while active */
+    uint32_t active_references;            /* io.weight: own queued or running requests plus active children; 0 = inactive */
+    uint64_t child_active_weight_sum;      /* io.weight: the weights of the active children, the divisor of their shares */
+    uint64_t virtual_finish;               /* io.weight: fair-queueing finish tag of this cgroup's latest request */
 } cgroup_io_entry_t;
 
 typedef struct cgroup_io {
@@ -152,7 +156,7 @@ int       cgroup_parse_limit(const char *string, uint64_t *value);
 extern const cgroup_controller_t cgroup_cpu_controller;
 extern const cgroup_controller_t cgroup_pids_controller;
 extern const cgroup_controller_t cgroup_io_controller;
-/* Frees the io settings and counters of cgroup. */
+/* Frees the io settings and counters of cgroup (it is being freed). */
 void      cgroup_io_release(cgroup_t *cgroup);
 /* Starts counting block I/O per cgroup. */
 void      cgroup_io_initialize(void);

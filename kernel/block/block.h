@@ -5,6 +5,7 @@
 #include "device/device.h"
 
 #define BLOCK_DEVICE_NAME_LENGTH 16
+#define BLOCK_DEVICE_MAXIMUM     64   /* disks and partitions together */
 
 typedef struct block_device block_device_t;
 
@@ -59,10 +60,14 @@ block_device_t *block_device_at(int index);
 /* Writes prefix plus the first free letter ("sda", "sdb", ...) into name. */
 void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const char *prefix);
 
-/* The cgroup io controller: throttle runs (and may sleep) before a transfer, charge after each successful one; both get the device number of the whole disk. */
+/* The cgroup io controller; every hook gets the device number of the whole disk. */
 typedef struct {
-    void (*throttle)(uint32_t disk_number, int is_write, uint64_t bytes);
+    /* Runs (and may sleep) before a transfer; 1 when the request now holds the disk, so finish must follow. */
+    int  (*throttle)(uint32_t disk_number, int is_write, uint64_t bytes);
+    /* After each successful transfer. */
     void (*charge)(uint32_t disk_number, int is_write, uint64_t bytes);
+    /* After every transfer of a request throttle returned 1 for, successful or not: the next queued request may start. */
+    void (*finish)(uint32_t disk_number);
 } block_accounting_hooks_t;
 void block_set_accounting_hooks(const block_accounting_hooks_t *hooks);
 

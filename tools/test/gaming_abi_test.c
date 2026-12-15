@@ -1086,14 +1086,120 @@ static void cgroup_io_throttle_child(const char *path, const char *numbers) {
     _exit(ready && descriptor >= 0 && elapsed_milliseconds >= 1400 && elapsed_milliseconds < 5000 ? 0 : 1);
 }
 
+/* ── io.max and io.weight measured as throughput of real sector reads from the disk ── */
+
+#define IO_MEASURE_NANOSECONDS    1500000000L
+#define IO_SECTOR_BYTES           512
+#define IO_REGION_BYTES           (4 << 20)
+#define IO_LIMIT_BYTES_PER_SECOND 40960
+#define IO_GROUP_MAXIMUM          2
+#define CGROUP_IO_LIMITED         CGROUP_ROOT "/ocarina-io-limited"
+#define CGROUP_IO_LIGHT           CGROUP_ROOT "/ocarina-io-light"
+#define CGROUP_IO_HEAVY           CGROUP_ROOT "/ocarina-io-heavy"
+
+/* Joins group, then reads sectors of disk_path one by one (never cached) for the measuring time and reports the bytes. */
+static void io_reader_child(const char *group, const char *disk_path, int report_pipe, int start_pipe) {
+    char path[300], go;
+    snprintf(path, sizeof(path), "%s/cgroup.procs", group);
+    int descriptor = open(disk_path, O_RDONLY | O_CLOEXEC);
+    int ready = descriptor >= 0 && text_write(path, "0") == 0 && read(start_pipe, &go, 1) == 1;
+    uint64_t bytes = 0, offset = (uint64_t)getpid() % 64 * IO_REGION_BYTES / 64;
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    char sector[IO_SECTOR_BYTES];
+    do {
+        offset = (offset + IO_SECTOR_BYTES) % IO_REGION_BYTES;
+        if (ready && pread(descriptor, sector, sizeof(sector), (off_t)offset) == (ssize_t)sizeof(sector)) bytes += sizeof(sector);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    } while (ready && (now.tv_sec - start.tv_sec) * NANOSECONDS_PER_SECOND + (now.tv_nsec - start.tv_nsec) < IO_MEASURE_NANOSECONDS);
+    _exit(write(report_pipe, &bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes) ? 0 : 1);
+}
+
+/* One reader per group, started together; bytes[index] is what the reader of groups[index] read. */
+static int io_measure(const char *const *groups, int group_count, const char *disk_path, uint64_t *bytes) {
+    int reports[IO_GROUP_MAXIMUM][2], starts[IO_GROUP_MAXIMUM][2];
+    pid_t readers[IO_GROUP_MAXIMUM];
+    int measured = 1;
+    for (int index = 0; index < group_count; index++) {
+        measured &= pipe2(reports[index], O_CLOEXEC) == 0 && pipe2(starts[index], O_CLOEXEC) == 0;
+        readers[index] = measured ? fork() : -1;
+        if (readers[index] == 0) io_reader_child(groups[index], disk_path, reports[index][1], starts[index][0]);
+    }
+    for (int index = 0; index < group_count; index++) measured &= readers[index] > 0 && write(starts[index][1], "g", 1) == 1;
+    for (int index = 0; index < group_count; index++) {
+        measured &= read(reports[index][0], &bytes[index], sizeof(bytes[index])) == (ssize_t)sizeof(bytes[index]);
+        measured &= child_exit_code(readers[index]) == 0;
+    }
+    return measured;
+}
+
+static int io_limit_throughput_cases(const char *disk_path, const char *numbers) {
+    const char *groups[] = { CGROUP_IO_LIMITED };
+    char limit[96];
+    uint64_t unlimited, limited, restored;
+    int passed = mkdir(CGROUP_IO_LIMITED, 0755) == 0 && io_measure(groups, 1, disk_path, &unlimited);
+    snprintf(limit, sizeof(limit), "%s rbps=%d", numbers, IO_LIMIT_BYTES_PER_SECOND);
+    passed &= text_write(CGROUP_IO_LIMITED "/io.max", limit) == 0 && io_measure(groups, 1, disk_path, &limited);
+    snprintf(limit, sizeof(limit), "%s rbps=max", numbers);
+    passed &= text_write(CGROUP_IO_LIMITED "/io.max", limit) == 0 && io_measure(groups, 1, disk_path, &restored);
+    const uint64_t expected = (uint64_t)IO_LIMIT_BYTES_PER_SECOND * IO_MEASURE_NANOSECONDS / NANOSECONDS_PER_SECOND;
+    printf("io.max throughput: unlimited %llu, limited %llu (limit allows %llu), after removal %llu bytes\n",
+           (unsigned long long)unlimited, (unsigned long long)limited, (unsigned long long)expected, (unsigned long long)restored);
+    passed &= limited >= expected / 2 && limited <= expected * 3 / 2 && unlimited >= limited * 4 && restored >= limited * 4;
+    if (!passed) failed("io.max: read throughput without a limit, with rbps and after removing it");
+    return rmdir(CGROUP_IO_LIMITED) == 0 && passed;
+}
+
+static int io_weight_set(const char *group, const char *weight) {
+    char path[300];
+    snprintf(path, sizeof(path), "%s/io.weight", group);
+    return text_write(path, weight) == 0;
+}
+
+/* Two readers share the disk in proportion to io.weight; with equal weights again they share it equally. */
+static int io_weight_throughput_cases(const char *disk_path) {
+    const char *groups[] = { CGROUP_IO_LIGHT, CGROUP_IO_HEAVY };
+    uint64_t equal[2], weighted[2], reset[2];
+    int passed = mkdir(CGROUP_IO_LIGHT, 0755) == 0 && mkdir(CGROUP_IO_HEAVY, 0755) == 0;
+    passed &= io_measure(groups, 2, disk_path, equal);
+    passed &= io_weight_set(CGROUP_IO_LIGHT, "100") && io_weight_set(CGROUP_IO_HEAVY, "300") && io_measure(groups, 2, disk_path, weighted);
+    passed &= io_weight_set(CGROUP_IO_LIGHT, "default") && io_weight_set(CGROUP_IO_HEAVY, "default") && io_measure(groups, 2, disk_path, reset);
+    printf("io.weight throughput (light, heavy): equal %llu %llu, 100:300 %llu %llu, default again %llu %llu bytes\n",
+           (unsigned long long)equal[0], (unsigned long long)equal[1], (unsigned long long)weighted[0], (unsigned long long)weighted[1],
+           (unsigned long long)reset[0], (unsigned long long)reset[1]);
+    passed &= weighted[0] > 0 && weighted[1] >= weighted[0] * 2 && weighted[1] <= weighted[0] * 9 / 2;
+    passed &= equal[0] > 0 && equal[1] >= equal[0] * 2 / 3 && equal[1] <= equal[0] * 3 / 2;
+    passed &= reset[0] > 0 && reset[1] >= reset[0] * 2 / 3 && reset[1] <= reset[0] * 3 / 2;
+    if (!passed) failed("io.weight: heavy to light read ratio 3:1 for weights 300:100, 1:1 for equal ones");
+    return rmdir(CGROUP_IO_LIGHT) == 0 && rmdir(CGROUP_IO_HEAVY) == 0 && passed;
+}
+
+/* io.weight needs a disk whose driver sleeps on interrupts, so requests overlap: the test boot adds a virtio-blk disk, /dev/vda. */
+static int io_queueing_disk_find(char *path, char *numbers) {
+    struct stat information;
+    snprintf(path, 300, "/dev/vda");
+    if (stat(path, &information) != 0 || !S_ISBLK(information.st_mode)) return 0;
+    snprintf(numbers, 32, "%u:%u", major(information.st_rdev), minor(information.st_rdev));
+    return 1;
+}
+
 static void cgroup_io_throttle_cases(void) {
-    char path[300], numbers[32];
-    if (!io_disk_find(path, numbers)) { skip("CGROUP-IO-THROTTLE", "no disk in the root io.stat"); return; }
+    char path[300], numbers[32], queueing_path[300], queueing_numbers[32];
+    if (!io_queueing_disk_find(queueing_path, queueing_numbers)) skip("CGROUP-IO-WEIGHT", "no virtio-blk disk /dev/vda");
+    if (!io_disk_find(path, numbers)) {
+        skip("CGROUP-IO-THROTTLE", "no disk in the root io.stat");
+        return;
+    }
     pid_t child = fork();
     if (child == 0) cgroup_io_throttle_child(path, numbers);
     int passed = child_exit_code(child) == 0 || failed("io.max riops=2 did not space the reads");
+    passed = passed && io_limit_throughput_cases(path, numbers);
     EXPECT(passed);
     report("CGROUP-IO-THROTTLE", passed);
+    if (!io_queueing_disk_find(queueing_path, queueing_numbers)) return;
+    int weight_passed = io_weight_throughput_cases(queueing_path);
+    EXPECT(weight_passed);
+    report("CGROUP-IO-WEIGHT", weight_passed);
 }
 
 /* A cgroup namespace shows paths from its own root and "/.." for cgroups above it. */
@@ -1563,9 +1669,7 @@ static int cgroup_events_inotify(void) {
 }
 
 static void test_cgroup_inotify(void) {
-    int passed = cgroup_events_inotify();
-    if (!passed) failed("cgroup.events watch");
-    report("CGROUP-INOTIFY", passed);
+    report("CGROUP-INOTIFY", cgroup_events_inotify());
 }
 
 int main(void) {

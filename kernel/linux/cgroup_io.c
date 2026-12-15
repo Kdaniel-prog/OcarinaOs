@@ -1,7 +1,8 @@
-/* kernel/linux/cgroup_io.c - the cgroup v2 io controller: io.stat counts block I/O, io.max throttles by sleeping, io.weight is kept but not enforced; see docs/linux-abi.md ("cgroup v2"). */
+/* kernel/linux/cgroup_io.c - the cgroup v2 io controller: io.stat counts block I/O, io.max throttles by sleeping, io.weight shares a disk by fair queueing; see docs/linux-abi.md ("cgroup v2"). */
 #include "cgroup_internal.h"
 #include "../../kernel/block/block.h"
 #include "../../kernel/vfs/vfs.h"
+#include "../../kernel/lib/balanced_tree.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/sched/sched.h"
 #include "../../hal/platform/system_timer.h"
@@ -11,6 +12,9 @@
 #define IO_WEIGHT_MAXIMUM   10000
 #define IO_ENTRY_FIRST_SIZE 4
 #define LIMIT_COUNT         4
+#define HWEIGHT_ONE         (1u << 16)   /* a share of the whole disk, fixed point */
+#define REQUEST_COST_BASE   4096         /* bytes a request costs besides its data: the command and seek overhead */
+#define IDLE_NANOSECONDS    2000000      /* how long a disk waits for the cgroup that is entitled to the next request (Linux BFQ slice_idle) */
 
 static const char *const limit_keys[LIMIT_COUNT] = { "rbps", "wbps", "riops", "wiops" };
 
@@ -99,9 +103,7 @@ static uint64_t slot_reserve(cgroup_t *cgroup, uint32_t disk_number, int is_writ
 }
 
 /* Every cgroup from the caller's up to the root with io enabled limits the request; the latest slot wins. */
-static void io_throttle(uint32_t disk_number, int is_write, uint64_t bytes) {
-    linux_process_t *process = linux_current_process();
-    if (!process) return;
+static void rate_limit_wait(linux_process_t *process, uint32_t disk_number, int is_write, uint64_t bytes) {
     uint64_t slot = 0;
     for (cgroup_t *cgroup = process->cgroup; cgroup; cgroup = cgroup->parent) {
         if (!(cgroup->controllers & (1u << CGROUP_CONTROLLER_IO))) continue;
@@ -111,8 +113,195 @@ static void io_throttle(uint32_t disk_number, int is_write, uint64_t bytes) {
     while (system_timer_nanoseconds() < slot) sched_block_current(slot);
 }
 
+/* ── io.weight: start-time fair queueing between the cgroups that have requests for a disk ── */
+
+/* One request waiting for its disk, on the waiting thread's stack. */
+typedef struct io_request {
+    balanced_tree_node_t node;
+    uint64_t             start_tag, finish_tag, sequence;
+    thread_t            *thread;
+    cgroup_t            *cgroup;     /* the cgroup that competes for the request, referenced */
+    int                  admitted;
+} io_request_t;
+
+/* The state of one disk: the request being served and the queue of the others, smallest start tag first. */
+typedef struct io_disk {
+    uint32_t        disk_number;
+    int             in_service;
+    uint64_t        virtual_time;    /* the start tag of the request in service, the finish tag of the last one when idle */
+    uint64_t        service_finish;
+    uint64_t        next_sequence;
+    cgroup_t       *service_cgroup;
+    cgroup_t       *reserved_cgroup;   /* the disk idles for this cgroup's next request until reserved_until; compared, never dereferenced */
+    uint64_t        reserved_until;
+    balanced_tree_t waiting;
+} io_disk_t;
+
+static io_disk_t *io_disks[BLOCK_DEVICE_MAXIMUM];   /* by registration order of the first request; blocks never leave the table */
+
+static int request_less(const balanced_tree_node_t *first, const balanced_tree_node_t *second) {
+    const io_request_t *left = BALANCED_TREE_ENTRY(first, io_request_t, node), *right = BALANCED_TREE_ENTRY(second, io_request_t, node);
+    return left->start_tag != right->start_tag ? left->start_tag < right->start_tag : left->sequence < right->sequence;
+}
+
+static io_disk_t *disk_obtain(uint32_t disk_number) {
+    uint32_t free_slot = BLOCK_DEVICE_MAXIMUM;
+    for (uint32_t index = 0; index < BLOCK_DEVICE_MAXIMUM; index++) {
+        if (!io_disks[index]) { if (free_slot == BLOCK_DEVICE_MAXIMUM) free_slot = index; continue; }
+        if (io_disks[index]->disk_number == disk_number) return io_disks[index];
+    }
+    io_disk_t *disk = free_slot < BLOCK_DEVICE_MAXIMUM ? kmalloc(sizeof(*disk)) : NULL;
+    if (!disk) return NULL;
+    memory_set(disk, 0, sizeof(*disk));
+    disk->disk_number = disk_number;
+    disk->waiting.less = request_less;
+    io_disks[free_slot] = disk;
+    return disk;
+}
+
+static uint32_t entry_weight(const cgroup_t *cgroup, const cgroup_io_entry_t *entry) {
+    return entry->weight ? entry->weight : cgroup->io.default_weight;
+}
+
+/* The cgroup that competes for the caller's requests: the nearest one with io enabled; NULL at the root, which is not weighted. */
+static cgroup_t *weighted_entity(const linux_process_t *process) {
+    for (cgroup_t *cgroup = process->cgroup; cgroup && cgroup->parent; cgroup = cgroup->parent)
+        if (cgroup->controllers & (1u << CGROUP_CONTROLLER_IO)) return cgroup;
+    return NULL;
+}
+
+/* Entries for the whole chain to the root exist before any count changes, so the counts cannot end up half updated. */
+static int chain_prepare(cgroup_t *leaf, uint32_t disk_number) {
+    for (cgroup_t *cgroup = leaf; cgroup; cgroup = cgroup->parent)
+        if (!entry_obtain(&cgroup->io, disk_number)) return 0;
+    return 1;
+}
+
+/* A cgroup is active while it has requests or active children; it then counts in its parent's divisor (Linux iocost iocg_activate). */
+static void flow_activate(cgroup_t *leaf, uint32_t disk_number) {
+    for (cgroup_t *cgroup = leaf; cgroup->parent; cgroup = cgroup->parent) {
+        cgroup_io_entry_t *entry = entry_find(&cgroup->io, disk_number);
+        if (entry->active_references++) return;
+        entry->active_weight = entry_weight(cgroup, entry);
+        entry_find(&cgroup->parent->io, disk_number)->child_active_weight_sum += entry->active_weight;
+    }
+}
+
+static void flow_deactivate(cgroup_t *leaf, uint32_t disk_number) {
+    for (cgroup_t *cgroup = leaf; cgroup->parent; cgroup = cgroup->parent) {
+        cgroup_io_entry_t *entry = entry_find(&cgroup->io, disk_number);
+        if (--entry->active_references) return;
+        entry_find(&cgroup->parent->io, disk_number)->child_active_weight_sum -= entry->active_weight;
+    }
+}
+
+/* The share of the disk the leaf is entitled to now: the product of its fraction among the active siblings on each level. */
+static uint64_t hierarchical_weight(cgroup_t *leaf, uint32_t disk_number) {
+    uint64_t share = HWEIGHT_ONE;
+    for (cgroup_t *cgroup = leaf; cgroup->parent; cgroup = cgroup->parent) {
+        const cgroup_io_entry_t *entry = entry_find(&cgroup->io, disk_number);
+        share = share * entry->active_weight / entry_find(&cgroup->parent->io, disk_number)->child_active_weight_sum;
+    }
+    return share ? share : 1;
+}
+
+static void disk_serve(io_disk_t *disk, io_request_t *request) {
+    disk->in_service = 1;
+    disk->virtual_time = request->start_tag;
+    disk->service_finish = request->finish_tag;
+    disk->service_cgroup = request->cgroup;
+}
+
+/* Fair queueing tags: a request starts at the later of the disk's virtual time and its cgroup's last finish, and costs bytes divided by the share. */
+static void request_tag(io_request_t *request, const io_disk_t *disk, uint64_t bytes) {
+    uint32_t disk_number = disk->disk_number;
+    cgroup_io_entry_t *entry = entry_find(&request->cgroup->io, disk_number);
+    request->start_tag = entry->virtual_finish > disk->virtual_time ? entry->virtual_finish : disk->virtual_time;
+    request->finish_tag = request->start_tag + (bytes + REQUEST_COST_BASE) * HWEIGHT_ONE / hierarchical_weight(request->cgroup, disk_number);
+    entry->virtual_finish = request->finish_tag;
+}
+
+/* The disk is idle for another cgroup's next request, which that cgroup's tags entitle it to go first. */
+static int disk_reserved_against(const io_disk_t *disk, const cgroup_t *cgroup, uint64_t now) {
+    return disk->reserved_cgroup && disk->reserved_cgroup != cgroup && now < disk->reserved_until;
+}
+
+/* The waiting request leaves the queue and takes the disk (the caller holds the request or the queue entry). */
+static void disk_dispatch(io_disk_t *disk, io_request_t *request) {
+    balanced_tree_remove(&disk->waiting, &request->node);
+    disk->reserved_cgroup = NULL;
+    disk_serve(disk, request);
+}
+
+/* Sleeps until the request has the disk: another request finishing hands it over, or a reservation for someone else lapses. */
+static void request_wait(io_disk_t *disk, io_request_t *request) {
+    while (!__atomic_load_n(&request->admitted, __ATOMIC_ACQUIRE)) {
+        uint64_t now = system_timer_nanoseconds();
+        int first = balanced_tree_first(&disk->waiting) == &request->node;
+        if (first && !disk->in_service && !disk_reserved_against(disk, request->cgroup, now)) {
+            disk_dispatch(disk, request);
+            return;
+        }
+        sched_block_current(!disk->in_service && disk->reserved_cgroup ? disk->reserved_until : 0);
+    }
+}
+
+/* 1 when the request holds the disk (a request of the root, or when nothing can be allocated, runs unweighted). */
+static int weight_admit(linux_process_t *process, uint32_t disk_number, uint64_t bytes) {
+    cgroup_t *leaf = weighted_entity(process);
+    io_disk_t *disk = leaf ? disk_obtain(disk_number) : NULL;
+    if (!disk || !chain_prepare(leaf, disk_number)) return 0;
+    io_request_t request = { .thread = sched_current(), .cgroup = leaf, .sequence = disk->next_sequence++ };
+    cgroup_get(leaf);
+    flow_activate(leaf, disk_number);
+    request_tag(&request, disk, bytes);
+    if (!disk->in_service && !disk_reserved_against(disk, leaf, system_timer_nanoseconds())) {
+        disk->reserved_cgroup = NULL;
+        disk_serve(disk, &request);
+        return 1;
+    }
+    balanced_tree_insert(&disk->waiting, &request.node);
+    request_wait(disk, &request);
+    return 1;
+}
+
+/* A request of a cgroup that is entitled to the next one (smaller tag than anything waiting) is expected within IDLE_NANOSECONDS. */
+static int served_expected_next(const io_request_t *waiting, uint64_t served_next_start, const cgroup_t *served) {
+    return waiting->cgroup != served && served_next_start < waiting->start_tag;
+}
+
+/* The request in service is done: the waiting request with the smallest start tag takes the disk, unless the cgroup just served is entitled to it. */
+static void weight_finish(uint32_t disk_number) {
+    io_disk_t *disk = disk_obtain(disk_number);
+    cgroup_t *served = disk->service_cgroup;
+    flow_deactivate(served, disk_number);
+    uint64_t served_next_start = entry_find(&served->io, disk_number)->virtual_finish;
+    balanced_tree_node_t *first = balanced_tree_first(&disk->waiting);
+    io_request_t *next = first ? BALANCED_TREE_ENTRY(first, io_request_t, node) : NULL;
+    disk->in_service = 0;
+    if (!next) {
+        if (disk->service_finish > disk->virtual_time) disk->virtual_time = disk->service_finish;
+    } else if (served_expected_next(next, served_next_start, served)) {
+        disk->reserved_cgroup = served;
+        disk->reserved_until = system_timer_nanoseconds() + IDLE_NANOSECONDS;
+        sched_wake(next->thread);   /* it sleeps again, until the reservation lapses */
+    } else {
+        disk_dispatch(disk, next);
+        __atomic_store_n(&next->admitted, 1, __ATOMIC_RELEASE);
+        sched_wake(next->thread);
+    }
+    cgroup_put(served);
+}
+
+static int io_throttle(uint32_t disk_number, int is_write, uint64_t bytes) {
+    linux_process_t *process = linux_current_process();
+    if (!process) return 0;
+    rate_limit_wait(process, disk_number, is_write, bytes);
+    return weight_admit(process, disk_number, bytes);
+}
+
 void cgroup_io_initialize(void) {
-    static const block_accounting_hooks_t hooks = { .throttle = io_throttle, .charge = io_charge };
+    static const block_accounting_hooks_t hooks = { .throttle = io_throttle, .charge = io_charge, .finish = weight_finish };
     block_set_accounting_hooks(&hooks);
 }
 
@@ -243,6 +432,18 @@ static int maximum_write(cgroup_t *cgroup, char *command) {
 
 static void io_enable(cgroup_t *cgroup) { cgroup->io.default_weight = IO_WEIGHT_DEFAULT; }
 
+/* Settings and counters start over; the entries stay, because requests of the fair queue may still refer to them. */
+static void io_disable(cgroup_t *cgroup) {
+    io_enable(cgroup);
+    for (uint32_t index = 0; index < cgroup->io.entry_count; index++) {
+        cgroup_io_entry_t *entry = &cgroup->io.entries[index];
+        entry->weight = 0;
+        memory_set(entry->next_free, 0, sizeof(entry->next_free));
+        entry->bytes_read = entry->bytes_written = entry->operations_read = entry->operations_written = 0;
+        for (uint32_t limit = 0; limit < LIMIT_COUNT; limit++) entry->maximum[limit] = CGROUP_LIMIT_MAXIMUM;
+    }
+}
+
 static const cgroup_file_t io_files[] = {
     { "io.stat",   0,                       stat_show,    NULL },
     { "io.weight", CGROUP_FILE_NOT_ON_ROOT, weight_show,  weight_write },
@@ -251,5 +452,5 @@ static const cgroup_file_t io_files[] = {
 
 const cgroup_controller_t cgroup_io_controller = {
     .name = "io", .files = io_files, .file_count = sizeof(io_files) / sizeof(io_files[0]),
-    .enable = io_enable, .disable = cgroup_io_release,
+    .enable = io_enable, .disable = io_disable,
 };
