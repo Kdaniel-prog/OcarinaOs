@@ -130,6 +130,7 @@ void acpi_events_initialize(void) {
     if (!acpi_interpreter_ready()) return;
     buttons_initialize();
     acpi_power_supply_initialize();
+    acpi_video_initialize();
     // GPEs with an _Lxx/_Exx method start now; nothing is polled, so idle costs nothing.
     if (uacpi_finalize_gpe_initialization() != UACPI_STATUS_OK) serial_puts("[ACPI] GPE initialization failed\n");
     serial_puts(power_button.input ? "[ACPI] events enabled, power button on /dev/input\n" : "[ACPI] events enabled, no power button\n");

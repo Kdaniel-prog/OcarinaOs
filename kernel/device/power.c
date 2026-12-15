@@ -1,5 +1,7 @@
 /* kernel/device/power.c — /sys/power/pm_test and state: the Linux PM test interface that runs the device suspend/resume cycle. */
 #include "device.h"
+#include "block/block.h"
+#include "vfs/vfs.h"
 #include <stddef.h>
 
 #define EINVAL 22
@@ -50,7 +52,11 @@ static int state_show(void *object, text_t *text) {
 static int state_store(void *object, const char *buffer, uint64_t length) {
     (void)object;
     if (!written_value_is(buffer, length, "mem") || pm_test_level != PM_TEST_DEVICES) return -EINVAL;
-    return device_power_debug_cycle() < 0 ? -ENODEV : 0;
+    vfs_sync_all();
+    block_io_suspend();
+    int result = device_power_debug_cycle();
+    block_io_resume();
+    return result < 0 ? -ENODEV : 0;
 }
 
 static const sysfs_attribute_t pm_test_attribute = { "pm_test", SYSFS_READ_WRITE, pm_test_show, pm_test_store };

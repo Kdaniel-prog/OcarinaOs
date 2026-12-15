@@ -105,6 +105,15 @@ HHDM. Descriptor writes are ordered before the doorbell with `dma_memory_barrier
 device or to `virt_to_phys`: kernel stacks live outside the HHDM ([../security.md](../security.md#kernel-stacks-sec-7)).
 `block_read` and `block_write` accept any kernel buffer, stack included, because they copy through the bounce buffer.
 
+## Power (driver model hooks)
+A system suspend (`/sys/power/state`) syncs the filesystems, then `block_io_suspend()` flushes every disk and holds the
+block I/O lock until `block_io_resume()`, so no transfer reaches a suspended disk. AHCI suspend stops every command
+engine and masks the HBA interrupt; resume resets the HBA, spins the ports up, waits for the link and starts the engines
+again on the kept command-list memory. NVMe suspend is a normal shutdown (`CC.SHN`), resume disables the controller and
+rebuilds the admin and I/O queues as the command-timeout recovery does. `shutdown` hooks of both stop the controller
+once the disks were flushed. ATA PIO and virtio-blk have no `resume` yet. Step 20 reads a sector from an AHCI and an NVMe
+disk after the cycle.
+
 ## ATA PIO (`hal/storage/ata.c`)
 Primary legacy IDE channel (ports 0x1F0/0x3F6), master and slave, 28-bit LBA, 512-byte sectors, at most 255
 sectors per command. `ata_identify_parse` decodes IDENTIFY data (model, LBA28/LBA48 sector count, logical sector

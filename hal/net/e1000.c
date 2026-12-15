@@ -3,6 +3,7 @@
 #include "network_interface.h"
 #include "../../kernel/mm/heap.h"
 #include "core/net.h"
+#include "lib/memory.h"
 #include <stddef.h>
 
 #define E1000_TIPG           0x0410
@@ -87,15 +88,20 @@ static void e1000_interrupt(void *context) {
     network_request_service();
 }
 
-static int e1000_enable_interrupts(e1000_device_t *device) {
-    pci_interrupt_mode_t mode = pci_attach_interrupt(device->pci_device, e1000_interrupt, device);
+static void e1000_unmask_interrupts(e1000_device_t *device) {
     uint32_t causes = E1000_INTERRUPTS_ENABLED;
-    if (mode == PCI_INTERRUPT_MSIX) {
+    if (device->uses_msix) {
         // Only the 82574 has MSI-X; its causes reach a vector only through IVAR.
         e1000_write(device, E1000_IVAR, E1000_IVAR_ALL_CAUSES_ON_VECTOR_0);
         causes |= E1000_INTERRUPT_RECEIVE_QUEUE_0 | E1000_INTERRUPT_TRANSMIT_QUEUE_0 | E1000_INTERRUPT_OTHER;
     }
     e1000_write(device, E1000_IMS, causes);
+}
+
+static int e1000_enable_interrupts(e1000_device_t *device) {
+    pci_interrupt_mode_t mode = pci_attach_interrupt(device->pci_device, e1000_interrupt, device);
+    device->uses_msix = mode == PCI_INTERRUPT_MSIX;
+    e1000_unmask_interrupts(device);
     return mode != PCI_INTERRUPT_NONE;
 }
 
@@ -160,11 +166,16 @@ static void e1000_read_link(network_interface_t *interface, network_link_t *link
 }
 
 /* Receive address 0 is the station address; Linux e1000_rar_set writes the low half first and sets Address Valid last. */
-static int e1000_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
-    e1000_device_t *device = interface->driver_context;
-    network_mac_registers_t registers = network_mac_registers(mac_address);
+static void e1000_write_station_address(e1000_device_t *device) {
+    network_mac_registers_t registers = network_mac_registers(device->mac_address);
     e1000_write(device, E1000_RAL0, registers.low);
     e1000_write(device, E1000_RAH0, registers.high | E1000_RAH_ADDRESS_VALID);
+}
+
+static int e1000_set_mac_address(network_interface_t *interface, const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
+    e1000_device_t *device = interface->driver_context;
+    memory_copy(device->mac_address, mac_address, MAC_ADDRESS_LENGTH);
+    e1000_write_station_address(device);
     return 0;
 }
 
@@ -197,6 +208,29 @@ static void e1000_setup_transmit_ring(e1000_device_t *device, uint64_t descripto
     device->transmit_next = 0;
 }
 
+/* Programs the rings and starts receive and transmit; the descriptor memory is laid out from memory_physical. */
+static void e1000_enable_rings(e1000_device_t *device) {
+    e1000_setup_receive_ring(device, device->memory_physical, device->memory_physical + E1000_DESCRIPTOR_AREA_SIZE);
+    e1000_setup_transmit_ring(device, device->memory_physical + E1000_DESCRIPTOR_AREA_SIZE / 2,
+                              device->memory_physical + E1000_DESCRIPTOR_AREA_SIZE + E1000_RECEIVE_DESCRIPTOR_COUNT * NETWORK_BUFFER_SIZE);
+    for (int entry = 0; entry < E1000_MTA_ENTRIES; entry++) e1000_write(device, E1000_MTA + entry * 4, 0);
+    e1000_write(device, E1000_TIPG, E1000_TIPG_IEEE_COPPER);
+    e1000_write(device, E1000_TCTL, E1000_TCTL_EN | E1000_TCTL_PSP | E1000_TCTL_COLLISION_THRESHOLD | E1000_TCTL_COLLISION_DISTANCE);
+    e1000_write(device, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_MPE | E1000_RCTL_BAM | E1000_RCTL_SECRC);
+}
+
+void e1000_quiesce(e1000_device_t *device) {
+    e1000_disable_interrupts(device);
+    e1000_write(device, E1000_RCTL, 0);
+    e1000_write(device, E1000_TCTL, 0);
+}
+
+void e1000_restore(e1000_device_t *device) {
+    e1000_write_station_address(device);
+    e1000_enable_rings(device);
+    e1000_unmask_interrupts(device);
+}
+
 int e1000_start(e1000_device_t *device, const char *driver_name) {
     uint8_t mac_address[MAC_ADDRESS_LENGTH];
     if (!e1000_read_mac_address(device, mac_address)) { network_driver_report_failure(driver_name, "no valid MAC address"); return 0; }
@@ -209,28 +243,18 @@ int e1000_start(e1000_device_t *device, const char *driver_name) {
         network_driver_report_failure(driver_name, "out of DMA memory");
         return 0;
     }
-    uint64_t receive_descriptors_physical = memory.physical_address;
-    uint64_t transmit_descriptors_physical = memory.physical_address + E1000_DESCRIPTOR_AREA_SIZE / 2;
-    uint64_t receive_buffers_physical = memory.physical_address + E1000_DESCRIPTOR_AREA_SIZE;
-    uint64_t transmit_buffers_physical = receive_buffers_physical + receive_buffers_size;
     device->receive_descriptors = (volatile struct e1000_receive_descriptor *)memory.virtual_address;
     device->transmit_descriptors = (volatile struct e1000_transmit_descriptor *)((uint8_t *)memory.virtual_address + E1000_DESCRIPTOR_AREA_SIZE / 2);
     device->receive_buffers = (uint8_t *)memory.virtual_address + E1000_DESCRIPTOR_AREA_SIZE;
     device->transmit_buffers = device->receive_buffers + receive_buffers_size;
 
-    e1000_setup_receive_ring(device, receive_descriptors_physical, receive_buffers_physical);
-    e1000_setup_transmit_ring(device, transmit_descriptors_physical, transmit_buffers_physical);
-    for (int entry = 0; entry < E1000_MTA_ENTRIES; entry++) e1000_write(device, E1000_MTA + entry * 4, 0);
-
-    e1000_write(device, E1000_TIPG, E1000_TIPG_IEEE_COPPER);
-    e1000_write(device, E1000_TCTL, E1000_TCTL_EN | E1000_TCTL_PSP | E1000_TCTL_COLLISION_THRESHOLD | E1000_TCTL_COLLISION_DISTANCE);
-    e1000_write(device, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_MPE | E1000_RCTL_BAM | E1000_RCTL_SECRC);
+    device->memory_physical = memory.physical_address;
+    memory_copy(device->mac_address, mac_address, MAC_ADDRESS_LENGTH);
+    e1000_enable_rings(device);
     int interrupt_driven = e1000_enable_interrupts(device);
     network_interface_t *interface = network_interface_register(driver_name, mac_address, &e1000_operations, device);
     if (!interface) {
-        e1000_disable_interrupts(device);
-        e1000_write(device, E1000_RCTL, 0);
-        e1000_write(device, E1000_TCTL, 0);
+        e1000_quiesce(device);
         pci_detach_interrupt(device->pci_device, e1000_interrupt, device);
         network_dma_free(&memory, memory_size);
         return 0;
@@ -254,32 +278,49 @@ static const pci_device_id_t e1000_identifiers[] = {
     PCI_TABLE_END,
 };
 
-static void e1000_attach(const pci_device_t *pci_device) {
-    e1000_device_t *device = kmalloc(sizeof(e1000_device_t));
-    if (!device) { network_driver_report_failure("e1000", "out of memory"); return; }
-    device->pci_device = pci_device;
-    device->registers = network_map_registers(pci_device);
-    if (!device->registers) { network_driver_report_failure("e1000", "no register BAR"); kfree(device); return; }
-    pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
-
+static int e1000_reset(e1000_device_t *device) {
     e1000_disable_interrupts(device);
     e1000_write(device, E1000_CTRL, e1000_read(device, E1000_CTRL) | E1000_CTRL_RST);
     poll_delay_microseconds(10);
-    if (!network_wait_for_bits(device->registers, E1000_CTRL, E1000_CTRL_RST, 0, E1000_RESET_TIMEOUT_MICROSECONDS)) {
-        network_driver_report_failure("e1000", "reset timed out");
-        kfree(device);
-        return;
-    }
+    if (!network_wait_for_bits(device->registers, E1000_CTRL, E1000_CTRL_RST, 0, E1000_RESET_TIMEOUT_MICROSECONDS)) return 0;
     e1000_disable_interrupts(device);
-    e1000_set_link_up(device);
-    if (!e1000_start(device, "e1000")) kfree(device);
+    return 1;
 }
 
 static int e1000_probe(device_t *device) {
-    e1000_attach(pci_device_of(device));
+    const pci_device_t *pci_device = pci_device_of(device);
+    e1000_device_t *state = kmalloc(sizeof(e1000_device_t));
+    if (!state) { network_driver_report_failure("e1000", "out of memory"); return -ENOMEM; }
+    state->pci_device = pci_device;
+    state->registers = network_map_registers(pci_device);
+    if (!state->registers) { network_driver_report_failure("e1000", "no register BAR"); kfree(state); return -ENODEV; }
+    pci_enable(pci_device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
+    if (!e1000_reset(state)) { network_driver_report_failure("e1000", "reset timed out"); kfree(state); return -ETIMEDOUT; }
+    e1000_set_link_up(state);
+    if (!e1000_start(state, "e1000")) { kfree(state); return -EIO; }
+    device->driver_data = state;
     return 0;
 }
 
-static device_driver_t e1000_driver = { .name = "e1000", .bus = &pci_bus_type, .identifiers = e1000_identifiers, .probe = e1000_probe };
+static int e1000_suspend(device_t *device) {
+    e1000_quiesce(device->driver_data);
+    return 0;
+}
+
+static int e1000_resume(device_t *device) {
+    e1000_device_t *state = device->driver_data;
+    if (!e1000_reset(state)) return -ETIMEDOUT;
+    e1000_set_link_up(state);
+    e1000_restore(state);
+    return 0;
+}
+
+static void e1000_shutdown(device_t *device) { e1000_quiesce(device->driver_data); }
+
+static const device_power_operations_t e1000_power = { .suspend = e1000_suspend, .resume = e1000_resume };
+
+static device_driver_t e1000_driver = {
+    .name = "e1000", .bus = &pci_bus_type, .identifiers = e1000_identifiers, .probe = e1000_probe, .shutdown = e1000_shutdown, .power = &e1000_power,
+};
 
 void e1000_driver_register(void) { driver_register(&e1000_driver); }

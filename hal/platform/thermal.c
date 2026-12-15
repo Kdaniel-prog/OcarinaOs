@@ -1,6 +1,8 @@
 /* hal/platform/thermal.c — ACPI thermal zones (ACPI 6.5 chapter 11): trip points, fans, passive cooling through cpufreq, Linux /sys/class/thermal. */
 #include "thermal.h"
 #include "acpi.h"
+#include "acpi_bus.h"
+#include "../../kernel/linux/linux_uapi.h"
 #include "acpi_interpreter.h"
 #include "acpi_processor.h"
 #include "cpu_frequency.h"
@@ -400,10 +402,9 @@ static void zone_report(const thermal_zone_t *zone) {
     serial_puts(" active trips\n");
 }
 
-static uacpi_iteration_decision zone_found(void *user, uacpi_namespace_node *node, uacpi_u32 depth) {
-    (void)user;
-    (void)depth;
-    if (zone_count == MAXIMUM_ZONES) return UACPI_ITERATION_DECISION_BREAK;
+static int zone_probe(device_t *model_device) {
+    if (zone_count == MAXIMUM_ZONES) return -ENOSPC;
+    uacpi_namespace_node *node = acpi_bus_node(model_device);
     thermal_zone_t *zone = &zones[zone_count];
     zone->node = node;
     zone->index = zone_count++;
@@ -413,13 +414,17 @@ static uacpi_iteration_decision zone_found(void *user, uacpi_namespace_node *nod
     zone_report(zone);
     zone_sysfs_add(zone);
     uacpi_install_notify_handler(node, zone_notify, zone);
-    return UACPI_ITERATION_DECISION_CONTINUE;
+    model_device->driver_data = zone;
+    return 0;
 }
+
+static const char *const zone_identifiers[] = { "LNXTHERM", NULL };
+static device_driver_t zone_driver = { .name = "thermal", .bus = &acpi_bus_type, .identifiers = zone_identifiers, .probe = zone_probe };
 
 void thermal_initialize(void) {
     if (!acpi_interpreter_ready()) return;
     timer_event_initialize(&poll_timer, poll_timer_expired);
-    uacpi_namespace_for_each_child(uacpi_namespace_root(), zone_found, NULL, UACPI_OBJECT_THERMAL_ZONE_BIT, UACPI_MAX_DEPTH_ANY, NULL);
+    driver_register(&zone_driver);
     if (!zone_count) { serial_puts("[THERMAL] no ACPI thermal zones\n"); return; }
     for (uint32_t fan = 0; fan < fan_count; fan++) fan_sysfs_add(fan);
     for (uint32_t index = 0; index < zone_count; index++) zone_update(&zones[index]);

@@ -285,6 +285,7 @@ static int pci_suspend(device_t *device) {
     uint8_t power = pci_find_capability(pci, PCI_CAPABILITY_POWER, 0);
     int driver_resumes = device->driver && device->driver->power && device->driver->power->resume;
     function->saved.entered_d3_hot = power && driver_resumes && set_power_state(pci, power, PCI_POWER_STATE_D3_HOT);
+    if (function->saved.entered_d3_hot) { serial_puts("[PM] "); serial_puts(device->name); serial_puts(" entered D3hot\n"); }
     return 0;
 }
 
@@ -304,8 +305,11 @@ static int pci_resume(device_t *device) {
 
 static const device_power_operations_t pci_power = { .suspend = pci_suspend, .resume = pci_resume };
 
+/* Like Linux's kexec path: the device must not touch memory after its driver stopped it. */
+static void pci_shutdown(device_t *device) { pci_disable_bus_mastering(pci_device_of(device)); }
+
 bus_type_t pci_bus_type = {
-    .name = "pci", .match = pci_match, .uevent = pci_uevent, .power = &pci_power, .device_attributes = pci_attributes,
+    .name = "pci", .match = pci_match, .uevent = pci_uevent, .power = &pci_power, .shutdown = pci_shutdown, .device_attributes = pci_attributes,
 };
 
 /* ── Devices ─────────────────────────────────────────────────────────── */

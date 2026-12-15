@@ -653,14 +653,22 @@ static int xhci_probe(device_t *device) {
     memory_zero(controller, sizeof(*controller));
     if (controller_start(controller, pci_device_of(device)) != 0) return -ENODEV;
     controller->device = device;
+    device->driver_data = controller;
     controllers_ready++;
     return 0;
+}
+
+/* Linux xhci_shutdown: halt and reset the controller so it stops using the rings. */
+static void xhci_shutdown(device_t *device) {
+    if (controller_reset(device->driver_data) != 0) serial_puts("[xHCI] controller did not stop\n");
 }
 
 static const pci_device_id_t xhci_identifiers[] = {
     PCI_CLASS_INTERFACE_ENTRY(XHCI_PCI_CLASS_SERIAL_BUS, XHCI_PCI_SUBCLASS_USB, XHCI_PCI_INTERFACE_XHCI), PCI_TABLE_END,
 };
-static device_driver_t xhci_driver = { .name = "xhci_hcd", .bus = &pci_bus_type, .identifiers = xhci_identifiers, .probe = xhci_probe };
+static device_driver_t xhci_driver = {
+    .name = "xhci_hcd", .bus = &pci_bus_type, .identifiers = xhci_identifiers, .probe = xhci_probe, .shutdown = xhci_shutdown,
+};
 
 int xhci_initialize(void) {
     driver_register(&xhci_driver);

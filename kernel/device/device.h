@@ -27,6 +27,8 @@ struct bus_type {
     void (*uevent)(const device_t *device, text_t *environment);
     /* Runs after the driver's suspend and before its resume (PCI: configuration space and D-state). */
     const device_power_operations_t *power;
+    /* Runs after the bound driver's shutdown, when the machine powers off or restarts (PCI: bus mastering off). */
+    void (*shutdown)(device_t *device);
     const device_attribute_t *const *device_attributes;   /* NULL-terminated */
     /* Private to device.c */
     device_driver_t *first_driver;
@@ -47,9 +49,11 @@ struct device_driver {
     const char      *name;
     bus_type_t      *bus;
     const void      *identifiers;   /* bus-specific ID table read by bus->match */
-    /* 0 binds the device; -ENODEV lets the next driver try. */
+    /* 0 binds the device; -ENODEV lets the next driver try; any other -errno is logged as an attach failure. */
     int  (*probe)(device_t *device);
     void (*remove)(device_t *device);
+    /* Stops the hardware before power-off, restart or kexec: no DMA, no interrupts afterwards. */
+    void (*shutdown)(device_t *device);
     const device_power_operations_t *power;
     /* Private to device.c */
     device_driver_t *bus_next;
@@ -96,6 +100,9 @@ device_t *device_probing(void);
 
 /* Absolute /sys path of the device directory. */
 void device_sysfs_path(const device_t *device, text_t *path);
+
+/* Shuts every bound device down, children before parents (Linux device_shutdown). */
+void device_shutdown_all(void);
 
 /* Debug suspend/resume of every device (children before parents, then the reverse); 0 or the first error. */
 int  device_power_debug_cycle(void);

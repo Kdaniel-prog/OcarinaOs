@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "bus/pci.h"
+#include "linux/linux_uapi.h"
 #include "cpu/poll.h"
 #include "mm/dma.h"
 

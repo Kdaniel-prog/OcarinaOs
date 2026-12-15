@@ -1,6 +1,7 @@
 /* kernel/linux/reboot_syscalls.c — reboot(2) and kexec_load(2) with Linux's checks and errno values (see docs/crash-capture.md). */
 #include "task.h"
 #include "core/kexec.h"
+#include "device/device.h"
 #include "core/system_power.h"
 #include "platform/serial.h"
 #include "mm/user_memory.h"
@@ -60,6 +61,7 @@ static int64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t command, ui
         return -ENOSYS;   /* a kernel without CONFIG_HIBERNATION */
     case LINUX_REBOOT_CMD_KEXEC:
         if (!kexec_image_loaded()) return -EINVAL;
+        device_shutdown_all();
         kexec_reboot();
     default:
         return -EINVAL;
