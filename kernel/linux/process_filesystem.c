@@ -253,9 +253,8 @@ static int parse_number(const char *name, int32_t *value) {
 }
 
 static void entry_fill(vfs_directory_entry_t *entry, const char *name, uint16_t type, uint64_t inode_number) {
-    uint32_t index = 0;
-    for (; index < VFS_NAME_MAX && name[index]; index++) entry->name[index] = name[index];
-    entry->name[index] = '\0';
+    text_t text = TEXT_INITIALIZER(entry->name);
+    text_append(&text, name);
     entry->type = type;
     entry->inode_number = inode_number;
 }
@@ -435,10 +434,11 @@ static int file_open(vnode_t *vnode, open_file_t *file) {
     return 0;
 }
 
-static int64_t text_copy(const char *content, uint64_t total, void *buffer, uint64_t offset, uint64_t length) {
-    if (offset >= total) return 0;
-    if (length > total - offset) length = total - offset;
-    memory_copy(buffer, content + offset, length);
+static int64_t text_copy(const text_t *text, void *buffer, const uint64_t window[2]) {
+    uint64_t offset = window[0], length = window[1];
+    if (offset >= text->length) return 0;
+    if (length > text->length - offset) length = text->length - offset;
+    memory_copy(buffer, text->buffer + offset, length);
     return (int64_t)length;
 }
 
@@ -453,7 +453,7 @@ static int64_t shown_read(const process_node_t *node, const process_view_t *view
     } else {
         node->entry->show(view, &text);
     }
-    int64_t result = text_copy(content, text.length, buffer, window[0], window[1]);
+    int64_t result = text_copy(&text, buffer, window);
     kfree(content);
     return result;
 }

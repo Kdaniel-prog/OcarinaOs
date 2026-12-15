@@ -66,6 +66,41 @@ static void stat_append_signed(text_t *text, int64_t value) {
     text_append_signed_decimal(text, value);
 }
 
+static void stat_append_signal_fields(const process_view_t *view, text_t *text) {
+    const linux_process_t *process = view->process;
+    const linux_thread_t *signals = view->thread;
+    uint64_t ignored, caught;
+    signal_masks(view->process, &ignored, &caught);
+    stat_append_number(text, signals ? signals->pending.mask | process->shared_pending.mask : 0);
+    stat_append_number(text, signals ? signals->blocked_signals : 0);
+    stat_append_number(text, ignored);
+    stat_append_number(text, caught);
+}
+
+/* The fields from wchan to the exit code. */
+static void stat_append_tail(const process_view_t *view, const address_space_t *space, text_t *text) {
+    const linux_process_t *process = view->process;
+    stat_append_number(text, 0);                                             /* wchan */
+    stat_append_number(text, 0);                                             /* nswap */
+    stat_append_number(text, 0);                                             /* cnswap */
+    stat_append_signed(text, process->exit_signal);
+    stat_append_number(text, view->thread ? view->thread->thread->cpu : 0);
+    stat_append_number(text, 0);                                             /* rt_priority */
+    stat_append_number(text, 0);                                             /* policy */
+    stat_append_number(text, 0);                                             /* delayacct_blkio_ticks */
+    stat_append_number(text, 0);                                             /* guest_time */
+    stat_append_number(text, 0);                                             /* cguest_time */
+    stat_append_number(text, 0);                                             /* start_data */
+    stat_append_number(text, 0);                                             /* end_data */
+    stat_append_number(text, space ? space->brk_start : 0);
+    stat_append_number(text, space ? space->argument_start : 0);
+    stat_append_number(text, space ? space->argument_end : 0);
+    stat_append_number(text, space ? space->environment_start : 0);
+    stat_append_number(text, space ? space->environment_end : 0);
+    stat_append_signed(text, process->zombie ? process->wait_status : 0);
+    text_append_character(text, '\n');
+}
+
 void process_information_stat(const process_view_t *view, text_t *text) {
     linux_process_t *process = view->process;
     address_space_t *space = view_space(view);
@@ -73,9 +108,6 @@ void process_information_stat(const process_view_t *view, text_t *text) {
     accounting_process(process, &own);
     address_space_usage_t usage = { 0 };
     if (space) address_space_usage(space, &usage);
-    uint64_t ignored, caught;
-    signal_masks(process, &ignored, &caught);
-    const linux_thread_t *signals = view->thread;
     int nice = view->thread ? view->thread->thread->nice : 0;
     text_append_signed_decimal(text, linux_pid(process));
     text_append(text, " (");
@@ -109,28 +141,8 @@ void process_information_stat(const process_view_t *view, text_t *text) {
     stat_append_number(text, space ? space->layout.stack_top : 0);           /* startstack */
     stat_append_number(text, 0);                                             /* kstkesp */
     stat_append_number(text, 0);                                             /* kstkeip */
-    stat_append_number(text, signals ? signals->pending.mask | process->shared_pending.mask : 0);
-    stat_append_number(text, signals ? signals->blocked_signals : 0);
-    stat_append_number(text, ignored);
-    stat_append_number(text, caught);
-    stat_append_number(text, 0);                                             /* wchan */
-    stat_append_number(text, 0);                                             /* nswap */
-    stat_append_number(text, 0);                                             /* cnswap */
-    stat_append_signed(text, process->exit_signal);
-    stat_append_number(text, view->thread ? view->thread->thread->cpu : 0);
-    stat_append_number(text, 0);                                             /* rt_priority */
-    stat_append_number(text, 0);                                             /* policy */
-    stat_append_number(text, 0);                                             /* delayacct_blkio_ticks */
-    stat_append_number(text, 0);                                             /* guest_time */
-    stat_append_number(text, 0);                                             /* cguest_time */
-    stat_append_number(text, 0);                                             /* start_data */
-    stat_append_number(text, 0);                                             /* end_data */
-    stat_append_number(text, space ? space->brk_start : 0);
-    stat_append_number(text, space ? space->argument_start : 0);
-    stat_append_number(text, space ? space->argument_end : 0);
-    stat_append_number(text, space ? space->environment_start : 0);
-    stat_append_number(text, space ? space->environment_end : 0);
-    stat_append_signed(text, process->zombie ? process->wait_status : 0);
+    stat_append_signal_fields(view, text);
+    stat_append_tail(view, space, text);
     text_append_character(text, '\n');
 }
 
@@ -180,9 +192,8 @@ static void status_hex_line(text_t *text, const char *key, uint64_t value, int d
     text_append_character(text, '\n');
 }
 
-static void status_identifiers(text_t *text, const char *key, uint32_t first, uint32_t second, uint32_t third, uint32_t fourth) {
+static void status_identifiers(text_t *text, const char *key, const uint32_t values[4]) {
     text_append(text, key);
-    const uint32_t values[] = { first, second, third, fourth };
     for (int index = 0; index < 4; index++) {
         text_append_character(text, index ? '\t' : ':');
         if (!index) text_append_character(text, '\t');
@@ -266,8 +277,8 @@ void process_information_status(const process_view_t *view, text_t *text) {
     status_number_line(text, "PPid", process->parent ? linux_pid(process->parent) : 0);
     status_number_line(text, "TracerPid", 0);
     if (credentials) {
-        status_identifiers(text, "Uid", credentials->uid, credentials->euid, credentials->suid, credentials->fsuid);
-        status_identifiers(text, "Gid", credentials->gid, credentials->egid, credentials->sgid, credentials->fsgid);
+        status_identifiers(text, "Uid", (const uint32_t[4]){ credentials->uid, credentials->euid, credentials->suid, credentials->fsuid });
+        status_identifiers(text, "Gid", (const uint32_t[4]){ credentials->gid, credentials->egid, credentials->sgid, credentials->fsgid });
     }
     status_number_line(text, "FDSize", process->files ? process->files->capacity : 0);
     if (credentials) status_groups(text, credentials);
