@@ -9,7 +9,6 @@ FILESYSTEM_TIMEOUT_SECONDS=900   # step 12 also times a 1 GiB FAT read, 100000 e
 BOOT_TIMEOUT_SECONDS=480 # upper bound only (a loaded host needs it); a healthy boot stops after its last expected line
 LEAK_TIMEOUT_SECONDS=240 # the step-9 leak test runs 3 rounds of 200 iterations
 ABI_TIMEOUT_SECONDS=420  # step 6 echoes 64 MiB through the host over TCG e1000 and times two 256 MiB loopback transfers
-STACK_SELF_TEST_TIMEOUT_SECONDS=60   # the guest halts after its self-test, so QEMU always runs until this timeout
 QMP_TIMEOUT_SECONDS=60   # a QMP session (link bounce) takes seconds; a stuck socket must not hang the run
 FIRMWARE=/usr/share/ovmf/OVMF.fd
 PROTECTED_CPU=qemu64,+smep,+smap,+umip,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt   # catches kernel accesses to user memory outside the copy helpers; seeds from RDSEED; x86-64-v2 for the crc32 instruction
@@ -150,6 +149,7 @@ abi_checks=(
     "OCARINA-NET-UDP-OK|network: UDP loopback, MSG_PEEK/TRUNC, sendmmsg/recvmmsg, ECONNREFUSED"
     "OCARINA-NET-DNS-OK|network: glibc getaddrinfo through a local DNS responder"
     "OCARINA-NET-TCP-OK|network: TCP loopback, 5% loss, half-close, refused connect, 64 MiB host echo"
+    "OCARINA-NET-TCP-THROUGHPUT-OK|network: 256 MiB over loopback reaches 10 MiB/s with an auto-tuned buffer, 1% loss costs under 3x"
     "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex frequency and PLL, clock_adjtime"
     "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps, RTM_NEW/DEL ADDR and ROUTE, RTM_NEWLINK, RTM_NEWADDR notifications"
     "OCARINA-NET-IPV6-OK|network: IPv6 ping ::1 and the slirp router, UDP/TCP over ::1, dual stack and IPV6_V6ONLY, SLAAC fec0::/64 in getifaddrs, rtnetlink IPv6 addresses and routes"
@@ -639,8 +639,9 @@ if [ "$crash_disk_ready" -eq 1 ] && [ "$crash_test_available" -eq 1 ] && [ "$uef
         -drive file="$work_directory/crash-uefi.img",if=none,id=crash0,format=raw -device ide-hd,drive=crash0,bus=ide.0 &
 fi
 if [ "$stack_self_test_available" -eq 1 ]; then
-    run_bounded "$work_directory/stack" "$STACK_SELF_TEST_TIMEOUT_SECONDS" qemu-system-x86_64 -machine pc -cpu "$PROTECTED_CPU" -m 512M -nic none \
-        -cdrom ocarina-stack-self-test.iso -display none -no-reboot -serial file:"$work_directory/stack.log" >/dev/null 2>&1 &
+    write_expected_lines "$work_directory/stack.expected" "${stack_checks[@]}"
+    STOP_PATTERN= boot_until "$work_directory/stack.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/stack.expected" -- \
+        -machine pc -cpu "$PROTECTED_CPU" -m 512M -nic none -cdrom ocarina-stack-self-test.iso &
 fi
 # Step 17: injected faults on NVMe and USB storage, and a second HDA controller without MSI, so its INTx comes from ACPI _PRT.
 if [ "$faults_self_test_available" -eq 1 ]; then
