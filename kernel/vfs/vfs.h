@@ -108,6 +108,8 @@ typedef struct vnode_ops {
     int      (*rename)(struct vnode *old_dir, const char *old_name, struct vnode *new_dir, const char *new_name);
     int      (*symlink)(struct vnode *dir, const char *name, const char *target);
     int64_t  (*readlink)(struct vnode *vn, char *buffer, uint64_t size);
+    /* Magic link (a namespace file in /proc/<pid>/ns): the dentry it opens, with a reference, instead of a path to resolve. */
+    int      (*follow)(struct vnode *link, struct dentry **target);
     int      (*truncate)(struct vnode *vn, uint64_t size);
     /* Page backing page_index for MAP_SHARED, with a reference for the caller (0 = out of memory). */
     uint64_t (*page)(struct vnode *vn, uint64_t page_index);

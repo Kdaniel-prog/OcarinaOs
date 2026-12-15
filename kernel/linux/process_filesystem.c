@@ -2,6 +2,7 @@
 #include "process_filesystem.h"
 #include "cgroup.h"
 #include "fd.h"
+#include "namespace.h"
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/vfs/dentry.h"
 
@@ -17,10 +18,11 @@
 #define INODE_PROCESS_SHIFT    12
 #define INODE_BASE             (1ULL << 40)
 #define INODE_DESCRIPTOR_BASE  2048
+#define INODE_NAMESPACE_BASE   1024
 #define DECIMAL_DIGITS_MAXIMUM 10
 #define FD_INFO_CAPACITY       128
 
-typedef enum { DIRECTORY_NONE, DIRECTORY_DESCRIPTORS, DIRECTORY_DESCRIPTOR_INFORMATION, DIRECTORY_THREADS } directory_kind_t;
+typedef enum { DIRECTORY_NONE, DIRECTORY_DESCRIPTORS, DIRECTORY_DESCRIPTOR_INFORMATION, DIRECTORY_THREADS, DIRECTORY_NAMESPACES } directory_kind_t;
 
 #define ENTRY_ACCESS_CHECKED 0x1   /* opening or following it needs ptrace read access to the process */
 #define ENTRY_PER_THREAD     0x2   /* also present in /proc/<pid>/task/<tid> */
@@ -37,7 +39,7 @@ typedef struct process_entry {
     int64_t (*link)(const process_view_t *view, char *buffer, uint64_t size);
 } process_entry_t;
 
-typedef enum { NODE_PROCESS, NODE_ENTRY, NODE_DESCRIPTOR_LINK, NODE_DESCRIPTOR_INFORMATION, NODE_SELF, NODE_THREAD_SELF } node_kind_t;
+typedef enum { NODE_PROCESS, NODE_ENTRY, NODE_DESCRIPTOR_LINK, NODE_DESCRIPTOR_INFORMATION, NODE_SELF, NODE_THREAD_SELF, NODE_NAMESPACE_LINK } node_kind_t;
 
 typedef struct process_node {
     vnode_t                vnode;
@@ -49,7 +51,7 @@ typedef struct process_node {
 
 static vnode_t         *proc_root;
 static const vnode_ops_t *ramfs_directory_operations;
-static vnode_ops_t      root_operations, process_directory_operations, file_operations, link_operations;
+static vnode_ops_t      root_operations, process_directory_operations, file_operations, link_operations, namespace_link_operations;
 
 /* ── Access and views ───────────────────────────────────────────────── */
 
@@ -103,7 +105,8 @@ static vnode_t *node_create(const vnode_t *parent, const process_node_t *prototy
         node->vnode.ops = &process_directory_operations;
         node->vnode.flags |= VNODE_FLAG_UNCACHED_NAMES;
     } else {
-        node->vnode.ops = node->vnode.type == VFS_TYPE_LNK ? &link_operations : &file_operations;
+        node->vnode.ops = node->kind == NODE_NAMESPACE_LINK ? &namespace_link_operations
+                        : node->vnode.type == VFS_TYPE_LNK ? &link_operations : &file_operations;
     }
     vnode_retain(&node->vnode);
     return &node->vnode;
@@ -128,6 +131,13 @@ static vnode_t *descriptor_node_create(const vnode_t *parent, const process_node
     prototype.vnode.type = kind == NODE_DESCRIPTOR_LINK ? VFS_TYPE_LNK : VFS_TYPE_REG;
     prototype.vnode.permissions = kind == NODE_DESCRIPTOR_LINK ? LINK_PERMISSIONS : 0400;
     return node_create(parent, &prototype, INODE_DESCRIPTOR_BASE + (uint64_t)descriptor % INODE_DESCRIPTOR_BASE);
+}
+
+static vnode_t *namespace_node_create(const vnode_t *parent, const process_node_t *owner, int kind) {
+    process_node_t prototype = { .kind = NODE_NAMESPACE_LINK, .pid = owner->pid, .tid = owner->tid, .descriptor = kind };
+    prototype.vnode.type = VFS_TYPE_LNK;
+    prototype.vnode.permissions = LINK_PERMISSIONS;
+    return node_create(parent, &prototype, INODE_NAMESPACE_BASE + (uint64_t)kind);
 }
 
 static vnode_t *self_create(const vnode_t *parent, node_kind_t kind) {
@@ -160,6 +170,8 @@ static int64_t link_root(const process_view_t *view, char *buffer, uint64_t size
 
 /* Files with a name show their path; the others show what they are, as Linux does ("pipe:[id]"). */
 static int64_t descriptor_link(const open_file_t *file, char *buffer, uint64_t size) {
+    int64_t namespace_length = namespace_file_link(file, buffer, size);
+    if (namespace_length >= 0) return namespace_length;
     if (file->dentry || file->anonymous_name) {
         char *path = kmalloc(VFS_PATH_MAX);
         if (!path) return -ENOMEM;
@@ -210,6 +222,7 @@ static const process_entry_t entries[] = {
     { "root",          VFS_TYPE_LNK, LINK_PERMISSIONS, ENTRY_ACCESS_CHECKED, 0, .link = link_root },
     { "fd",            VFS_TYPE_DIR, PRIVATE_DIRECTORY_PERMISSIONS, ENTRY_ACCESS_CHECKED | ENTRY_PER_THREAD, .directory = DIRECTORY_DESCRIPTORS },
     { "fdinfo",        VFS_TYPE_DIR, PRIVATE_DIRECTORY_PERMISSIONS, ENTRY_ACCESS_CHECKED | ENTRY_PER_THREAD, .directory = DIRECTORY_DESCRIPTOR_INFORMATION },
+    { "ns",            VFS_TYPE_DIR, DIRECTORY_PERMISSIONS, ENTRY_PER_THREAD, .directory = DIRECTORY_NAMESPACES },
     { "task",          VFS_TYPE_DIR, DIRECTORY_PERMISSIONS, 0, .directory = DIRECTORY_THREADS },
 };
 #define ENTRY_COUNT (sizeof(entries) / sizeof(entries[0]))
@@ -321,10 +334,21 @@ static int threads_lookup(vnode_t *directory, const process_node_t *node, const 
     return *out ? 0 : -ENOMEM;
 }
 
+static int namespaces_lookup(vnode_t *directory, const process_node_t *node, const char *name, vnode_t **out) {
+    process_view_t view;
+    int result = view_resolve(node, &view);
+    int kind = namespace_kind_find(name);
+    if (result < 0) return result;
+    if (kind < 0 || view.process->zombie) return VFS_ERROR_NOT_FOUND;
+    *out = namespace_node_create(directory, node, kind);
+    return *out ? 0 : -ENOMEM;
+}
+
 static int process_directory_lookup(vnode_t *directory, const char *name, vnode_t **out) {
     const process_node_t *node = directory->private;
     if (node->kind == NODE_ENTRY) {
         if (node->entry->directory == DIRECTORY_THREADS) return threads_lookup(directory, node, name, out);
+        if (node->entry->directory == DIRECTORY_NAMESPACES) return namespaces_lookup(directory, node, name, out);
         return descriptors_lookup(directory, node, name, out);
     }
     uint64_t index;
@@ -374,11 +398,23 @@ static int threads_readdir(vnode_t *directory, const process_node_t *node, uint6
     return 1;
 }
 
+static int namespaces_readdir(vnode_t *directory, const process_node_t *node, uint64_t *cursor, vfs_directory_entry_t *entry) {
+    process_view_t view;
+    int result = view_resolve(node, &view);
+    uint64_t kind = *cursor - FIRST_ENTRY_CURSOR;
+    if (result < 0) return result;
+    if (kind >= NAMESPACE_KIND_COUNT || view.process->zombie) return 0;
+    entry_fill(entry, namespace_kind_name((int)kind), VFS_TYPE_LNK, directory->inode_number + kind + 1);
+    (*cursor)++;
+    return 1;
+}
+
 static int process_directory_readdir(vnode_t *directory, uint64_t *cursor, vfs_directory_entry_t *entry) {
     if (dot_entries(directory, cursor, entry)) return 1;
     const process_node_t *node = directory->private;
     if (node->kind == NODE_PROCESS) return process_entries_readdir(directory, node, cursor, entry);
     if (node->entry->directory == DIRECTORY_THREADS) return threads_readdir(directory, node, cursor, entry);
+    if (node->entry->directory == DIRECTORY_NAMESPACES) return namespaces_readdir(directory, node, cursor, entry);
     return descriptors_readdir(directory, node, cursor, entry);
 }
 
@@ -466,9 +502,19 @@ static int64_t link_read(vnode_t *vnode, char *buffer, uint64_t size) {
     int result = view_resolve(node, &view);
     if (result < 0) return result;
     if (!process_may_access(view.process)) return -EACCES;
+    if (node->kind == NODE_NAMESPACE_LINK) return namespace_link(view.process, node->descriptor, buffer, size);
     if (node->kind == NODE_ENTRY) return node->entry->link(&view, buffer, size);
     open_file_t *file = view.process->files ? fd_get(view.process->files, node->descriptor) : NULL;
     return file ? descriptor_link(file, buffer, size) : -ENOENT;
+}
+
+static int namespace_link_follow(vnode_t *vnode, dentry_t **target) {
+    const process_node_t *node = vnode->private;
+    process_view_t view;
+    int result = view_resolve(node, &view);
+    if (result < 0) return result;
+    if (!process_may_access(view.process)) return -EACCES;
+    return namespace_follow(view.process, node->descriptor, target);
 }
 
 /* ── Setup ──────────────────────────────────────────────────────────── */
@@ -491,4 +537,5 @@ void process_filesystem_initialize(vnode_t *proc_directory) {
     process_directory_operations = (vnode_ops_t){ .release = node_release, .lookup = process_directory_lookup, .readdir = process_directory_readdir };
     file_operations = (vnode_ops_t){ .release = node_release, .open = file_open, .read = file_read, .write = file_write, .truncate = file_truncate };
     link_operations = (vnode_ops_t){ .release = node_release, .readlink = link_read };
+    namespace_link_operations = (vnode_ops_t){ .release = node_release, .readlink = link_read, .follow = namespace_link_follow };
 }

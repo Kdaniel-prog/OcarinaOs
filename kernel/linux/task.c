@@ -174,6 +174,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
     } else {
         linux->process_group  = linux_pid(linux);
         linux->session        = linux_pid(linux);
+        namespace_process_initial(linux);
         linux->umask          = DEFAULT_UMASK;
         linux_resource_limits_default(linux->resource_limits);
         string_copy(linux->current_directory, "/", VFS_PATH_MAX);
@@ -258,6 +259,7 @@ static void process_put(linux_process_t *process) {
 void linux_process_release(linux_process_t *process) {
     process_filesystem_process_reaped(process);
     terminal_process_released(process);
+    namespace_process_exited(process);
     cgroup_process_reap(process);
     unlink_child(process);
     table_unlink(process);
@@ -348,6 +350,7 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
     process->zombie      = 1;
     signal_process_exited(process, first_orphan, orphan_count);
     terminal_process_exited(process);
+    namespace_process_exited(process);
     cgroup_process_exit(process);
     linux_release_vfork_parent(process);
     notify_parent(process);

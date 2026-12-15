@@ -7,6 +7,7 @@
 #include "address_space.h"
 #include "credentials.h"
 #include "accounting.h"
+#include "namespace.h"
 #include "cpu/trap_frame.h"
 #include "../../kernel/sched/process.h"
 /* Linux processes (thread groups) and threads. See docs/linux-abi.md. */
@@ -69,6 +70,7 @@ typedef struct linux_process {
     int                     stop_unreported;   /* the parent's WUNTRACED wait has not collected the stop yet */
     int                     continue_unreported;   /* the same for WCONTINUED */
     linux_wait_queue_t      stop_waiters;
+    namespace_t            *namespaces[NAMESPACE_KIND_COUNT];   /* one reference each; NULL once the process is a zombie */
     struct terminal        *terminal;          /* controlling terminal, referenced; inherited by fork, dropped by setsid */
     int                     exec_in_progress;  /* a thread is in execve and waits for the others to be freed */
     int                     child_subreaper;   /* PR_SET_CHILD_SUBREAPER: orphaned descendants are reparented here */
@@ -206,6 +208,8 @@ void             signal_send_group(int32_t group, int signal);
 int              signal_group_orphaned(int32_t group, int32_t session);
 /* Some live process of the session is in the group (the terminal foreground group and setpgid must stay inside the session). */
 int              linux_process_group_in_session(int32_t group, int32_t session);
+/* CLOSE_RANGE_UNSHARE and unshare(CLONE_FILES): a descriptor table shared with another process becomes a private copy. */
+int              linux_files_unshare(void);
 /* The thread blocks or ignores signal: a background read or write is then not stopped (POSIX tty_check_change). */
 int              signal_blocked_or_ignored(const linux_thread_t *thread, int signal);
 /* A process became a zombie: its stop ends, and its group and its children's groups may have become orphaned
@@ -259,6 +263,8 @@ void linux_register_reboot_syscalls(syscall_fn_t *table);
 void linux_register_scheduler_syscalls(syscall_fn_t *table);
 void linux_register_io_uring_syscalls(syscall_fn_t *table);
 void linux_register_credential_syscalls(syscall_fn_t *table);
+void linux_register_namespace_syscalls(syscall_fn_t *table);
+void uts_namespace_register_syscalls(syscall_fn_t *table);
 
 /* prctl takes five arguments; the credential options live in credential_syscalls.c (-EINVAL for unknown options). */
 typedef struct prctl_arguments { uint64_t option, argument2, argument3, argument4, argument5; } prctl_arguments_t;

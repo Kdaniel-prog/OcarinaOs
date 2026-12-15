@@ -274,7 +274,7 @@ static int64_t sys_creat(uint64_t path, uint64_t mode) {
 static int64_t sys_close(int64_t fd) { return fd_close(current_files(), (int)fd); }
 
 /* CLOSE_RANGE_UNSHARE: a descriptor table shared with another process (CLONE_FILES) becomes a private copy. */
-static int files_unshare(void) {
+int linux_files_unshare(void) {
     linux_process_t *process = linux_current_process();
     if (process->files->reference_count <= 1) return 0;
     fd_table_t *copy = fd_table_copy(process->files);
@@ -286,7 +286,7 @@ static int files_unshare(void) {
 
 static int64_t sys_close_range(uint64_t first, uint64_t last, uint64_t flags) {
     if (first > last || (flags & ~(uint64_t)(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC))) return -EINVAL;
-    if ((flags & CLOSE_RANGE_UNSHARE) && files_unshare() < 0) return -ENOMEM;
+    if ((flags & CLOSE_RANGE_UNSHARE) && linux_files_unshare() < 0) return -ENOMEM;
     fd_table_t *table = current_files();
     if (first > INT32_MAX) return 0;
     for (int fd = fd_next_open(table, (int)first); fd >= 0 && (uint64_t)fd <= last; fd = fd_next_open(table, fd + 1)) {

@@ -20,24 +20,6 @@ extern volatile uint64_t tick_count;
 #define RANDOM_CHUNK_BYTES 256
 #define MAXIMUM_TRANSFER_BYTES 0x7FFFF000ULL   /* Linux MAX_RW_COUNT */
 
-static const char *const system_name = "Linux";
-static const char *const node_name   = "ocarina";
-static const char *const release     = "6.1.0-ocarina";
-static const char *const version     = "#1 SMP OcarinaOs";
-static const char *const machine     = "x86_64";
-
-static int64_t sys_uname(uint64_t address) {
-    struct utsname names;
-    memory_set(&names, 0, sizeof(names));
-    string_copy(names.sysname,  system_name, sizeof(names.sysname));
-    string_copy(names.nodename, node_name,   sizeof(names.nodename));
-    string_copy(names.release,  release,     sizeof(names.release));
-    string_copy(names.version,  version,     sizeof(names.version));
-    string_copy(names.machine,  machine,     sizeof(names.machine));
-    string_copy(names.domainname, "(none)",  sizeof(names.domainname));
-    return copy_to_user(address, &names, sizeof(names));
-}
-
 static int64_t sys_sysinfo(uint64_t address) {
     struct sysinfo information;
     memory_set(&information, 0, sizeof(information));
@@ -143,7 +125,6 @@ static int64_t sys_shm_create(uint64_t name_address, uint64_t size) {
 }
 
 void linux_register_system_syscalls(syscall_fn_t *table) {
-    SYSCALL(table, 63,  sys_uname);
     SYSCALL(table, 97,  sys_getrlimit);
     SYSCALL(table, 99,  sys_sysinfo);
     SYSCALL(table, 160, sys_setrlimit);

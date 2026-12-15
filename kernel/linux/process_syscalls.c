@@ -16,7 +16,7 @@
 #define CLONE_SUPPORTED_FLAGS (CSIGNAL | CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_PTRACE | CLONE_VFORK | \
                                CLONE_PARENT | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | \
                                CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_UNTRACED | CLONE_CHILD_SETTID | CLONE_IO | \
-                               CLONE_INTO_CGROUP)
+                               CLONE_INTO_CGROUP | NAMESPACE_CLONE_FLAGS)
 #define RUSAGE_SELF     0
 #define RUSAGE_CHILDREN (-1)
 #define RUSAGE_THREAD   1
@@ -55,6 +55,7 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
     else child->signal_handlers = signal_handlers_copy(parent->signal_handlers);
     if (!child->files || !child->signal_handlers) return -ENOMEM;
     child->exit_signal = (int)(flags & CSIGNAL);
+    namespace_process_forked(child, parent);
     return 0;
 }
 
@@ -73,6 +74,7 @@ static linux_process_t *child_process_create(linux_process_t *parent, const clon
     cgroup_process_create(target, parent);
     *error = (flags & CLONE_INTO_CGROUP) ? cgroup_process_clone_into(target, request->cgroup, 0) : 0;
     if (*error == 0 && setup_child_process(parent, target, flags) < 0) *error = -ENOMEM;
+    if (*error == 0 && (flags & NAMESPACE_CLONE_FLAGS)) *error = namespace_unshare(target, flags);
     if (*error == 0) return target;
     linux_process_release(target);
     return NULL;
@@ -84,6 +86,8 @@ static int64_t do_clone(const clone_request_t *request) {
     if ((flags & CLONE_SETTLS) && tls >= USER_SPACE_END) return -EPERM;
     if ((flags & CLONE_THREAD) && (!(flags & CLONE_SIGHAND) || !(flags & CLONE_VM))) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
+    if ((flags & NAMESPACE_CLONE_FLAGS) && (flags & CLONE_THREAD)) return -EINVAL;   /* namespaces belong to the whole process here */
+    if ((flags & NAMESPACE_CLONE_FLAGS) && !capable(CAP_SYS_ADMIN)) return -EPERM;
     linux_process_t *parent = linux_current_process();
     if ((flags & CLONE_PARENT) && parent == linux_init_process()) return -EINVAL;   /* init has no parent to share */
     linux_thread_t *self = linux_current_thread();
