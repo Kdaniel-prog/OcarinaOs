@@ -79,6 +79,7 @@ LINES
     expect_line "$directory/live.log" "OCARINA-INSTALL-FIRST-BOOT-FILE-OK" "$variant live: a file written to the new root and fsynced"
     expect_line "$directory/live.log" "[ACPI] entering S5 (power off)" "$variant live: power-off after the install"
     expect_no_crash "$directory/live.log" "$variant live: no CPU exception"
+    ! grep -qF "[installer] FAILED" "$directory/live.log" && report PASS "$variant live: the boot-time installer service stayed idle without ocarina.install=" || report FAIL "$variant live: the boot-time installer service stayed idle without ocarina.install="
     disk_checks "$variant" "$sector_size" live
     root_file_is "$directory/root.img" /install-first-boot.txt "$FIRST_FILE_TEXT" && report PASS "$variant live: the first-boot file is on the ext4 volume (host debugfs)" || report FAIL "$variant live: the first-boot file is on the ext4 volume (host debugfs)"
 
@@ -102,8 +103,33 @@ LINES
     rm -f "$directory/disk.img" "$directory/esp.img" "$directory/root.img"
 }
 
+# run_command_line_variant: the release ISO's boot entry says ocarina.install=/dev/vda, so the installer service installs and powers off alone.
+run_command_line_variant() {
+    local variant=command-line directory="$work_directory/install-command-line"
+    mkdir -p "$directory"
+    truncate -s "$DISK_BYTES" "$directory/disk.img"
+    cp "$uefi_variables_template" "$directory/variables.fd"
+    local common=(-machine q35 -cpu "$cpu" -smp 2 -m 1G -nic none
+        -drive if=pflash,format=raw,readonly=on,file="$uefi_code" -drive if=pflash,format=raw,file="$directory/variables.fd"
+        -drive file="$directory/disk.img",if=none,id=target0,format=raw -device virtio-blk-pci,drive=target0)
+    printf '[installer] installed: boot with root=PARTUUID=\n[ACPI] entering S5 (power off)\n' >"$directory/live.expected"
+    boot_until "$directory/live.log" "$INSTALL_TIMEOUT_SECONDS" "$directory/live.expected" -- "${common[@]}" -cdrom ocarina-install-command-line.iso
+    expect_line "$directory/live.log" "[installer] installed: boot with root=PARTUUID=" "$variant live: the installer service read ocarina.install= from /proc/cmdline and installed"
+    expect_line "$directory/live.log" "[ACPI] entering S5 (power off)" "$variant live: the service powered off after the install"
+    expect_no_crash "$directory/live.log" "$variant live: no CPU exception"
+    disk_checks "$variant" 512 live
+    local partuuid
+    partuuid=$(grep -ao 'installed: boot with root=PARTUUID=[0-9a-f-]*' "$directory/live.log" | head -1 | sed 's/.*PARTUUID=//')
+    printf '[init] started compositor\n' >"$directory/installed.expected"
+    boot_until "$directory/installed.log" "$INSTALL_TIMEOUT_SECONDS" "$directory/installed.expected" -- "${common[@]}"
+    if [ -n "$partuuid" ] && grep -qF "(PARTUUID=$partuuid)" "$directory/installed.log"; then report PASS "$variant installed: boots from the disk alone with the installer's PARTUUID"; else report FAIL "$variant installed: boots from the disk alone with the installer's PARTUUID"; fi
+    expect_line "$directory/installed.log" "[init] started compositor" "$variant installed: init and its services run from the disk"
+    rm -f "$directory/disk.img" "$directory/esp.img" "$directory/root.img"
+}
+
 run_variant virtio-blk 512 -device virtio-blk-pci,drive=target0 >"$work_directory/install-virtio-blk.report" 2>&1 &
 run_variant nvme 512 -device nvme,serial=install0,drive=target0 >"$work_directory/install-nvme.report" 2>&1 &
 run_variant nvme-4kn 4096 -device nvme,serial=install1,drive=target0,logical_block_size=4096,physical_block_size=4096 >"$work_directory/install-nvme-4kn.report" 2>&1 &
+run_command_line_variant >"$work_directory/install-command-line.report" 2>&1 &
 wait
-cat "$work_directory/install-virtio-blk.report" "$work_directory/install-nvme.report" "$work_directory/install-nvme-4kn.report"
+cat "$work_directory/install-virtio-blk.report" "$work_directory/install-nvme.report" "$work_directory/install-nvme-4kn.report" "$work_directory/install-command-line.report"

@@ -1,0 +1,1 @@
+command=/sbin/ocarina-install --from-command-line --power-off

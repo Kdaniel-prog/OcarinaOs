@@ -352,7 +352,7 @@ INSTALL_TEST_ELF  := userspace/install_test/install_test
 USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(INSTALL_TEST_OBJS) $(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS) $(UEVENT_TEST_OBJS) $(INSTALLER_OBJS))
 DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
 
-.PHONY: all clean iso iso-test iso-crash-test iso-install-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
+.PHONY: all clean iso iso-test iso-crash-test iso-install-test iso-install-command-line run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
@@ -645,6 +645,12 @@ iso-install-test: $(INSTALL_TEST_ELF)
 		>>iso-install-test/boot/limine/limine.conf
 	$(call iso_create,iso-install-test,$(INSTALL_TEST_ISO))
 	rm -rf iso-install-test
+
+# After make iso: the release ISO whose boot entry asks for the install (ocarina.install=), the unattended path of docs/installer.md.
+INSTALL_COMMAND_LINE_ISO := ocarina-install-command-line.iso
+
+iso-install-command-line:
+	$(call iso_with_command_line,$@,$(INSTALL_COMMAND_LINE_ISO),ocarina.install=/dev/vda ocarina.install.erase=yes)
 
 # ── Disk image ────────────────────────────────────────────────────────────────
 

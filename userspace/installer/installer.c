@@ -1,4 +1,4 @@
-/* userspace/installer/installer.c — ocarina-install <disk> [--erase] [--power-off]: GPT, FAT32 ESP with Limine, ext4 root (docs/installer.md). */
+/* userspace/installer/installer.c — ocarina-install <disk> | --from-command-line [--erase] [--power-off]: GPT, FAT32 ESP with Limine, ext4 root (docs/installer.md). */
 #include "block_file.h"
 #include "ext4.h"
 #include "fat32.h"
@@ -8,8 +8,13 @@
 #include "tree.h"
 
 #define PATH_CAPACITY        64
+#define COMMAND_LINE_CAPACITY 1024
+#define COMMAND_LINE_FILE    "/proc/cmdline"
+#define KEY_DISK             "ocarina.install="
+#define KEY_ERASE            "ocarina.install.erase=yes"
 #define CONFIG_CAPACITY      512
 #define ESP_MOUNT_POINT      "/mnt/target-esp"
+#define INSTALLER_SERVICE    "/etc/ocarina/services/installer"
 #define ROOT_MOUNT_POINT     "/mnt/target"
 #define LIMINE_SOURCE        "/boot/limine-bootx64.efi"
 #define KERNEL_SOURCE        "/boot/ocarina.elf"
@@ -22,7 +27,8 @@
 #define ROOT_LABEL           "ocarina"
 
 typedef struct {
-    const char *disk;
+    char        disk[PATH_CAPACITY];
+    int         requested;
     int         erase;
     int         power_off;
 } installer_options_t;
@@ -30,7 +36,7 @@ typedef struct {
 /* Directories that hold only run-time state: the new root gets them empty and the kernel mounts its own over them. */
 static const char *const virtual_directories[] = { "dev", "proc", "sys", "run", "mnt", "tmp" };
 static const char *const root_skipped[] = {
-    "/dev", "/proc", "/sys", "/run", "/mnt", "/tmp", KERNEL_SOURCE, LIMINE_SOURCE,
+    "/dev", "/proc", "/sys", "/run", "/mnt", "/tmp", KERNEL_SOURCE, LIMINE_SOURCE, INSTALLER_SERVICE,
 };
 
 static void failure(const char *step) {
@@ -40,15 +46,48 @@ static void failure(const char *step) {
     log_line_emit(&line);
 }
 
+static int disk_set(installer_options_t *options, const char *disk) {
+    options->disk[0] = '\0';
+    options->requested = 1;
+    return text_append(options->disk, PATH_CAPACITY, disk);
+}
+
+/* Reads the boot entry's words: ocarina.install=/dev/<disk> picks the disk, ocarina.install.erase=yes allows an overwrite. */
+static int command_line_parse(installer_options_t *options) {
+    char text[COMMAND_LINE_CAPACITY];
+    int64_t descriptor = system_open(COMMAND_LINE_FILE, OPEN_READ_ONLY, 0);
+    if (descriptor < 0) return -1;
+    int64_t length = system_read((int)descriptor, text, sizeof(text) - 1);
+    system_close((int)descriptor);
+    if (length < 0) return -1;
+    text[length] = '\0';
+    for (char *word = text; *word;) {
+        char *end = word;
+        while (*end && *end != ' ' && *end != '\n') end++;
+        char separator = *end;
+        *end = '\0';
+        if (text_starts_with(word, KEY_DISK) && disk_set(options, word + text_length(KEY_DISK)) < 0) return -1;
+        if (text_equal(word, KEY_ERASE)) options->erase = 1;
+        if (!separator) break;
+        word = end + 1;
+    }
+    return 0;
+}
+
 static int options_parse(int argc, char **argv, installer_options_t *options) {
     *options = (installer_options_t){0};
+    int from_command_line = 0;
+    int erase_flag = 0;
     for (int index = 1; index < argc; index++) {
-        if (text_equal(argv[index], "--erase")) options->erase = 1;
+        if (text_equal(argv[index], "--erase")) erase_flag = 1;
         else if (text_equal(argv[index], "--power-off")) options->power_off = 1;
-        else if (text_starts_with(argv[index], "/dev/") && !options->disk) options->disk = argv[index];
+        else if (text_equal(argv[index], "--from-command-line")) from_command_line = 1;
+        else if (text_starts_with(argv[index], "/dev/") && !options->requested) { if (disk_set(options, argv[index]) < 0) return -1; }
         else return -1;
     }
-    return options->disk ? 0 : -1;
+    if (from_command_line && command_line_parse(options) < 0) return -1;
+    if (erase_flag) options->erase = 1;
+    return options->requested || from_command_line ? 0 : -1;
 }
 
 /* /dev/vda gets /dev/vda1, /dev/nvme0n1 gets /dev/nvme0n1p1. */
@@ -179,9 +218,10 @@ int installer_main(int argc, char **argv);
 int installer_main(int argc, char **argv) {
     installer_options_t options;
     if (options_parse(argc, argv, &options) < 0) {
-        log_message("usage: ocarina-install /dev/<disk> [--erase] [--power-off]");
+        log_message("usage: ocarina-install /dev/<disk> | --from-command-line [--erase] [--power-off]");
         return EXIT_FAILURE_STATUS;
     }
+    if (!options.requested) return 0;
     if (install(&options) < 0) return EXIT_FAILURE_STATUS;
     if (options.power_off) system_kill(INIT_PROCESS, SIGNAL_TERMINATE);
     return 0;

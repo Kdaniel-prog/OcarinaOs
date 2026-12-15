@@ -129,7 +129,8 @@ sector is treated as a whole-disk volume, not as an MBR.
 
 The block nodes support `read`, `write` and the Linux ioctls `BLKGETSIZE64`, `BLKGETSIZE`, `BLKSSZGET`, `BLKPBSZGET`,
 `BLKFLSBUF` (flushes the device cache) and `BLKRRPART` (rescan; `EBUSY` while a partition of the disk is mounted).
-These are what `sgdisk`, `sfdisk`, `mkfs.*` and the installer (INST-1) need.
+These are what `sgdisk`, `sfdisk`, `mkfs.*` and the installer need. `mount(2)` mounts such a node, and `root=PARTUUID=<guid>`
+on the kernel command line makes a partition `/` ([installer.md](installer.md)).
 
 The test-only ISO (`make iso-test`) gives init an `autostart` service that runs `/mnt/sda/ocarina-autostart`, an ELF file
 or a `#!` script. `make test` steps 6, 9, 10, 12 and 13 use it to run their test programs (see [init.md](init.md) and
@@ -276,7 +277,7 @@ a dual-boot disk.
 ## Missing
 | Item | Plan |
 |------|------|
-| Persistent root | `/` is ramfs; INST-1 installs to a GPT disk with an ext4 root |
+| Persistent root | done for `root=PARTUUID=` ([installer.md](installer.md)); `/` stays ramfs when the command line has no `root=`; no `umount`, no `pivot_root` (SEC-12) |
 | NTFS write, compressed files | not planned before the game layer needs them |
 | Flush at shutdown | PWR-2 adds `reboot(2)` and power-off; they must call `vfs_sync_all()` first |
 | Writeback flusher | a kernel thread that writes dirty mapped pages on a timer (the ext4 journal already commits on one) |

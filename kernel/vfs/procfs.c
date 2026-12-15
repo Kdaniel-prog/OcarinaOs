@@ -8,6 +8,7 @@
 #include "route.h"
 #include "network_procfs.h"
 #include "core/panic.h"
+#include "core/command_line.h"
 
 #define GENERATED_FILE_CAPACITY 1024
 
@@ -32,6 +33,23 @@ static int64_t version_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) 
 }
 
 static vnode_ops_t version_ops = { .read = version_read };
+
+/* ── /proc/cmdline: the kernel command line and a newline, as on Linux ── */
+
+static int64_t cmdline_read(vnode_t *vn, void *buf, uint64_t off, uint64_t len) {
+    (void)vn;
+    const char *text = command_line_text();
+    uint64_t total = 0;
+    while (text && text[total]) total++;
+    total++;   /* the newline stands where the NUL is */
+    if (off >= total) return 0;
+    if (len > total - off) len = total - off;
+    uint8_t *dst = (uint8_t *)buf;
+    for (uint64_t i = 0; i < len; i++) dst[i] = off + i + 1 == total ? '\n' : (uint8_t)text[off + i];
+    return (int64_t)len;
+}
+
+static vnode_ops_t cmdline_ops = { .read = cmdline_read };
 
 /* ── /proc/meminfo and /proc/memory_tags, generated on every read ───── */
 
@@ -194,6 +212,7 @@ vnode_t *procfs_create_file(const char *directory, const char *name, vnode_ops_t
 void procfs_init(vnode_t *proc_dir) {
     proc_root = proc_dir;
     ramfs_create_node(proc_dir, "version", VFS_TYPE_REG, &version_ops, NULL);
+    ramfs_create_node(proc_dir, "cmdline", VFS_TYPE_REG, &cmdline_ops, NULL);
     ramfs_create_node(proc_dir, "meminfo", VFS_TYPE_REG, &meminfo_ops, NULL);
     ramfs_create_node(proc_dir, "memory_tags", VFS_TYPE_REG, &memory_tags_ops, NULL);
     vnode_t *sysrq_trigger = ramfs_create_node(proc_dir, "sysrq-trigger", VFS_TYPE_REG, &sysrq_trigger_ops, NULL);
@@ -209,5 +228,5 @@ void procfs_init(vnode_t *proc_dir) {
     /* /proc/self sub-directory */
     ramfs_mkdir(proc_dir, "self");   /* the Linux personality adds its files (kernel/linux/process_files.c) */
 
-    serial_puts("[VFS] procfs: /proc/version /proc/meminfo /proc/memory_tags /proc/sysrq-trigger /proc/self/status registered.\n");
+    serial_puts("[VFS] procfs: /proc/version /proc/cmdline /proc/meminfo /proc/memory_tags /proc/sysrq-trigger /proc/self/status registered.\n");
 }

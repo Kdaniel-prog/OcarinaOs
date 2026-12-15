@@ -3,7 +3,7 @@
 #include "platform/limine_requests.h"
 #include <stddef.h>
 
-static const char *command_line_text(void) {
+const char *command_line_text(void) {
     struct limine_kernel_file_response *response = limine_kernel_file_request.response;
     return response && response->kernel_file ? response->kernel_file->cmdline : NULL;
 }

@@ -522,7 +522,7 @@ if make iso-faults-self-test >"$work_directory/faults_build.log" 2>&1; then faul
 crash_test_available=0
 if make iso-crash-test >"$work_directory/crash_build.log" 2>&1; then crash_test_available=1; fi
 install_test_available=0
-if make iso-install-test >"$work_directory/install_build.log" 2>&1; then install_test_available=1; fi
+if make iso-install-test iso-install-command-line >"$work_directory/install_build.log" 2>&1; then install_test_available=1; fi
 uefi_variables_available=0
 if [ -f "$UEFI_CODE" ] && [ -f "$UEFI_VARIABLES_TEMPLATE" ]; then uefi_variables_available=1; fi
 virgl_available=0

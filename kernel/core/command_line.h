@@ -8,3 +8,5 @@ int command_line_has(const char *key, const char *value);
 int64_t command_line_integer(const char *key, int64_t default_value);
 /* Copies the word after key= into buffer (NUL-terminated); -1 when key is absent or the value does not fit. */
 int command_line_string(const char *key, char *buffer, uint64_t capacity);
+/* The whole command line, or NULL when the bootloader gave none. */
+const char *command_line_text(void);
