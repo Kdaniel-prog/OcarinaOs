@@ -7,6 +7,8 @@
 #define BLOCK_DEVICE_NAME_LENGTH 16
 #define BLOCK_DEVICE_MAXIMUM     64   /* disks and partitions together */
 
+#define BLOCK_GUID_SIZE          16
+
 typedef struct block_device block_device_t;
 
 /* A driver returns this when a command timed out and could not be aborted, so the device may still use the buffer. */
@@ -38,6 +40,7 @@ struct block_device {
     block_device_t           *parent;                         /* whole disk of a partition, NULL for a disk */
     uint64_t                  parent_first_sector;            /* partition start on the parent disk */
     uint32_t                  partition_number;               /* 1-based, 0 for a whole disk */
+    uint8_t                   partition_guid[BLOCK_GUID_SIZE];  /* GPT unique partition GUID as stored on disk, zero without one */
     uint32_t                  partition_count;                /* partitions registered on this disk */
     int                       mounted;                        /* a filesystem uses it, so no partition rescan */
     device_t                  device;                         /* /sys/class/block/<name>, below the probing device */
@@ -52,6 +55,8 @@ block_device_t *block_device_register(const block_device_t *description);
 /* Hot-unplug: waits for the transfer in flight, then frees the slots of the disk and its partitions; later I/O through old pointers fails. */
 void block_device_unregister(block_device_t *device);
 block_device_t *block_device_find(const char *name);
+/* The GPT partition with this unique GUID (bytes as stored on disk), or NULL. */
+block_device_t *block_device_find_by_partition_guid(const uint8_t guid[BLOCK_GUID_SIZE]);
 
 /* Registered devices in registration order: index 0 .. block_device_count() - 1 (NULL for a freed slot). */
 int             block_device_count(void);

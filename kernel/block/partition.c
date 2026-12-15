@@ -47,6 +47,7 @@
 #define GPT_HEADER_MINIMUM_SIZE     92
 #define GPT_ENTRY_MINIMUM_SIZE      128
 #define GPT_ENTRY_TYPE_GUID_LENGTH  16
+#define GPT_ENTRY_UNIQUE_GUID       16
 #define GPT_ENTRY_FIRST_SECTOR      32
 #define GPT_ENTRY_LAST_SECTOR       40
 #define GPT_ENTRIES_MAXIMUM_BYTES   (1024u * 1024u)
@@ -110,7 +111,10 @@ static int gpt_scan(block_device_t *disk) {
             if (!gpt_entry_used(entry)) continue;
             uint64_t first = little_endian_read64(entry, GPT_ENTRY_FIRST_SECTOR), last = little_endian_read64(entry, GPT_ENTRY_LAST_SECTOR);
             if (first > last || first < first_usable || last > last_usable || last >= disk->sector_count) continue;
-            if (block_partition_register(disk, index + 1, first, last - first + 1)) registered++;
+            block_device_t *partition = block_partition_register(disk, index + 1, first, last - first + 1);
+            if (!partition) continue;
+            memory_copy(partition->partition_guid, entry + GPT_ENTRY_UNIQUE_GUID, BLOCK_GUID_SIZE);
+            registered++;
         }
         kfree(entries);
     }

@@ -37,3 +37,8 @@
 /.tmp/
 /ubsan/
 __pycache__/
+/ocarina-install-test.iso
+/ocarina-install-command-line.iso
+/iso-install-command-line/
+/userspace/installer/installer
+/userspace/install_test/install_test

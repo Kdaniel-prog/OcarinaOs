@@ -50,6 +50,7 @@
 #include "../../kernel/vfs/sysfs.h"
 #include "../../kernel/vfs/pstore.h"
 #include "../../kernel/vfs/disk_mount.h"
+#include "../../kernel/vfs/root_mount.h"
 #include "../../kernel/macos/macho_loader.h"
 #include "../../kernel/boot/boot_flow.h"
 #include "kernel_services.h"
@@ -68,6 +69,7 @@
 
 #define INIT_DEFAULT_PATH   "/sbin/init"
 #define RECOVERY_SHELL_PATH "/boot/sh"   /* busybox, a module of the recovery entry only (docs/boot.md) */
+#define KERNEL_IMAGE_NAME   "ocarina.elf"
 
 /* ── NT and Mach processes: image, stack and one thread ─────────────────── */
 #define FOREIGN_STACK_PAGES        8
@@ -188,6 +190,13 @@ static void boot_modules_install(const module_directories_t *directories) {
     }
 }
 
+/* The kernel file Limine loaded is /boot/ocarina.elf, so the installer can copy it to a new disk without a second copy in RAM. */
+static void boot_kernel_image_install(vnode_t *boot_directory) {
+    struct limine_kernel_file_response *response = limine_kernel_file_request.response;
+    if (!boot_directory || !response || !response->kernel_file) return;
+    ramfs_create_bigfile(boot_directory, KERNEL_IMAGE_NAME, response->kernel_file->address, response->kernel_file->size);
+}
+
 /* The NT and Mach demo modules: execve has no PE or Mach-O loader, so the kernel starts them (docs/init.md). */
 static void foreign_modules_start(void) {
     struct limine_file *module;
@@ -305,6 +314,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     linux_process_files_initialize(proc_dir);
     cgroup_initialize();   /* after /sys and /proc: mounts /sys/fs/cgroup, adds /proc/self/cgroup */
     ramfs_mkdir(ramfs_root(), "run");   /* init creates /run/ocarina */
+    ramfs_mkdir(ramfs_root(), "mnt");   /* volumes mount at /mnt/<device> */
     boot_splash_step(52, "Device and proc filesystems...");
 
     /* ── Standard filesystem layout ─────────────────────────────── */
@@ -339,6 +349,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
         .firmware = lib_dir ? ramfs_mkdir(lib_dir, "firmware") : NULL,
     };
     boot_modules_install(&module_directories);
+    boot_kernel_image_install(boot_dir);
     boot_splash_step(66, "Loading shared libraries...");
 
     /* Storage and audio drivers sleep on their completion interrupts (see docs/drivers/storage.md). */
@@ -347,6 +358,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     nvme_initialize();
     virtio_block_initialize();
     sound_initialize();
+    root_filesystem_mount();   /* the disk drivers have run, nothing uses the files yet */
     disk_mount_all();
     cpu_frequency_initialize();   /* after /sys exists and the CPUs are up */
     cpu_frequency_self_test();

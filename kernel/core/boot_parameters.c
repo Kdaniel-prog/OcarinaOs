@@ -53,6 +53,20 @@ static const char *value_find(const char *key) {
     return NULL;
 }
 
+const char *boot_parameters_text(void) { return command_line; }
+
+int boot_parameters_string(const char *key, char *buffer, uint64_t capacity) {
+    const char *text = value_find(key);
+    if (!text || !capacity) return -1;
+    uint64_t length = 0;
+    for (; !word_end(text[length]); length++) {
+        if (length + 1 >= capacity) return -1;
+        buffer[length] = text[length];
+    }
+    buffer[length] = '\0';
+    return 0;
+}
+
 int boot_parameters_has(const char *key, const char *value) {
     const char *text = value_find(key);
     if (!text) return 0;

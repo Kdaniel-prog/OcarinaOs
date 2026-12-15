@@ -37,7 +37,7 @@ One file per service in `boot/services/`, installed as `/etc/ocarina/services/<n
 | `restart=` | `never` (default), `on-failure` (exit status not 0, or killed by a signal), `always` |
 
 Shipped services: `hello`, `drm_test`, `alsa_test` (run once), `compositor` (`restart=always`) and `setup`
-(`after=compositor`, `restart=on-failure`).
+(`after=compositor`, `restart=on-failure`); `installer` (idle unless the boot entry has `ocarina.install=`, [installer.md](installer.md)).
 
 The test-only boot entry (`make iso-test` builds `ocarina-test.iso`; the UBSAN ISO does the same) adds
 `tools/test/autostart.service`, which runs `/mnt/sda/ocarina-autostart` from the test disk. The release ISO has no

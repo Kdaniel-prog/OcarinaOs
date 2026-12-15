@@ -20,3 +20,5 @@ int boot_parameters_has(const char *key, const char *value);
 int64_t boot_parameters_integer(const char *key, int64_t default_value);
 /* 1 if the command line asked for the named self-test (ocarina.self_test=NAME), such as "stack" or "faults" (docs/testing.md). */
 int boot_parameters_self_test(const char *name);
+const char *boot_parameters_text(void);
+int boot_parameters_string(const char *key, char *buffer, uint64_t capacity);

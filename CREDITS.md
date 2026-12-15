@@ -7,7 +7,7 @@ the row when they leave. The *About* page in Settings will show this list (phase
 ## Shipped in the OS image
 | Component | Used for | Author | License |
 |-----------|----------|--------|---------|
-| [Limine](https://github.com/limine-bootloader/limine) | Bootloader (BIOS + UEFI), `limine.h` boot protocol header | Mintsuki and contributors | BSD-2-Clause |
+| [Limine](https://github.com/limine-bootloader/limine) | Bootloader (BIOS + UEFI), `limine.h` boot protocol header, `BOOTX64.EFI` (also copied by the installer to the disk's ESP) | Mintsuki and contributors | BSD-2-Clause |
 | [GNU C Library](https://www.gnu.org/software/libc/) | `libc.so.6`, `ld-linux-x86-64.so.2` boot modules for Linux programs (taken from the Ubuntu packages at build time) | Free Software Foundation and contributors | LGPL-2.1-or-later |
 | [BusyBox](https://busybox.net) 1.36.1 (`busybox` from Ubuntu's `busybox-static` package, fetched by `tools/fetch_busybox.sh`) | Recovery shell, a module of the recovery boot entry only; source: the Ubuntu source package `busybox` | Erik Andersen, Rob Landley, Denys Vlasenko and contributors | GPL-2.0-only |
 | Linux ALSA and evdev user-space ABI (`<sound/asound.h>`, `<linux/input.h>` layouts and ioctl numbers), rewritten in `hal/audio/alsa_uapi.h` and `hal/input/evdev.c` | Binary compatibility with alsa-lib, PipeWire, SDL and libevdev | Linus Torvalds and the Linux contributors | GPL-2.0 WITH Linux-syscall-note |

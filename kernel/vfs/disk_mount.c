@@ -21,10 +21,23 @@ static const filesystem_kind_t kinds[] = {
     { ntfs_mount, "ntfs", 0x5346544E }, { fat_mount, "vfat", 0x4D44 },
 };
 
-static void mount_device(vnode_t *mount_directory, block_device_t *device) {
+static vnode_t *probe(block_device_t *device, const filesystem_kind_t **kind) {
     for (uint64_t index = 0; index < sizeof(kinds) / sizeof(kinds[0]); index++) {
         vnode_t *root = kinds[index].probe(device);
-        if (!root) continue;
+        if (root) { *kind = &kinds[index]; return root; }
+    }
+    return NULL;
+}
+
+vnode_t *disk_mount_probe(block_device_t *device) {
+    const filesystem_kind_t *kind;
+    return probe(device, &kind);
+}
+
+static void mount_device(vnode_t *mount_directory, block_device_t *device) {
+    const filesystem_kind_t *kind;
+    vnode_t *root = probe(device, &kind);
+    if (root) {
         char path[MOUNT_PATH_MAXIMUM] = MOUNT_DIRECTORY;
         int length = sizeof(MOUNT_DIRECTORY) - 1;
         for (int character = 0; device->name[character]; character++) path[length++] = device->name[character];
@@ -32,7 +45,7 @@ static void mount_device(vnode_t *mount_directory, block_device_t *device) {
         if (!ramfs_mkdir(mount_directory, device->name) || vfs_mount(path, root) < 0)
             serial_puts("[VFS] cannot create the mount point\n");
         else {
-            vfs_mount_describe(root, kinds[index].type, kinds[index].magic);
+            vfs_mount_describe(root, kind->type, kind->magic);
             device->mounted = 1;
         }
         return;
@@ -41,10 +54,11 @@ static void mount_device(vnode_t *mount_directory, block_device_t *device) {
 
 void disk_mount_all(void) {
     block_device_files_create();
-    vnode_t *mount_directory = ramfs_mkdir(ramfs_root(), "mnt");
-    if (!mount_directory) return;
+    vnode_t *mount_directory;
+    if (vfs_lookup("/mnt", &mount_directory) < 0) return;
     for (int index = 0; index < block_device_count(); index++) {
         block_device_t *device = block_device_at(index);
-        if (device && !device->partition_count) mount_device(mount_directory, device);
+        if (device && !device->partition_count && !device->mounted) mount_device(mount_directory, device);
     }
+    vnode_release(mount_directory);
 }

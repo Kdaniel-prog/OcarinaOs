@@ -62,7 +62,7 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `kernel/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX, AF_INET socket families (`inet_socket.c`, `tcp_socket.c`), interface ioctls ([docs/linux-abi.md](docs/linux-abi.md)) |
 | `kernel/windows` | PE64 loader + NT syscalls, handles |
 | `kernel/macos` | Mach-O loader + BSD/Mach traps |
-| `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs, sysfs (`/sys` device discovery), ext4 (read/write, journal), FAT16/32, exFAT, NTFS (read-only), refcounted vnodes and dentry cache, page cache with `msync` write-back, `/dev` block nodes, disk and partition auto-mount at `/mnt/<device>` ([docs/filesystems.md](docs/filesystems.md)) |
+| `kernel/vfs` | VFS, ramfs, devfs (`/dev/fb0`, `/dev/input/event*`, `/dev/shm`), procfs, sysfs (`/sys` device discovery), ext4 (read/write, journal), FAT16/32, exFAT, NTFS (read-only), refcounted vnodes and dentry cache, page cache with `msync` write-back, `/dev` block nodes, disk and partition auto-mount at `/mnt/<device>`, `root=PARTUUID=` root switch (`root_mount.c`), `mount(2)` ([docs/filesystems.md](docs/filesystems.md), [docs/installer.md](docs/installer.md)) |
 | `kernel/block` | block device registry, sector I/O and flush shared by every disk driver, MBR/GPT partitions ([docs/drivers/storage.md](docs/drivers/storage.md)) |
 | `kernel/device` | driver model: buses, devices, drivers and classes, power-management ordering, uevents; `/sys` is built from it ([docs/drivers/driver-model.md](docs/drivers/driver-model.md)) |
 | `kernel/lib` | small shared helpers: CRC32 and CRC32C, sleeping locks, ChaCha20/BLAKE2s random generator (`random.c`), the one `memset`, AVL tree (`balanced_tree.c`) and range tree with largest-gap search (`range_tree.c`) |
@@ -70,7 +70,7 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `kernel/linux_compatibility` | Linux driver shim (LinuxKPI-style, built against upstream Linux 6.18 headers, only `kernel_bridge.c` sees kernel headers; runs virtio-rng and the cfg80211/mac80211 Wi-Fi stack); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |
 | `kernel/net` | network stack: `core/` (interfaces incl. `lo`, timers, ARP/NDP neighbour cache, IPv4, IPv6 with SLAAC and DHCPv6, ICMP, raw, routing, DHCP, packet filter with connection tracking), `udp/`, `tcp/` (RFC 9293, SACK, CUBIC); the AF_INET socket families live in `kernel/linux` ([docs/network-stack.md](docs/network-stack.md), drivers in [docs/drivers/network.md](docs/drivers/network.md)) |
 | `kernel/wayland` | in-kernel Wayland server: migration leftover, move it to the userspace compositor (U1) and then delete it |
-| `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `alsa_test/` (ALSA smoke test), `uevent_test/` (USB hot-unplug uevent), `libc/syscall.h` |
+| `userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `alsa_test/` (ALSA smoke test), `uevent_test/` (USB hot-unplug uevent), `installer/` (`ocarina-install`: GPT, FAT32, ext4 formatters, [docs/installer.md](docs/installer.md)), `install_test/` (step 23 service), `libc/syscall.h` |
 | `tools/` | host tools (bakefont, limine binaries), `test/smoke_test.sh` |
 
 GUI architecture: the kernel only exposes devices (`/dev/fb0`, evdev, shm, AF_UNIX). All drawing happens in userspace
