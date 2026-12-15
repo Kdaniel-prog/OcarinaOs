@@ -197,7 +197,7 @@ MEM-4, like Linux:
   wait: it returns to user mode and dies by the pending SIGKILL. `/proc/self/oom_score` (0..2000) and
   `/proc/self/oom_score_adj` (-1000..1000; lowering it needs root, Linux `CAP_SYS_RESOURCE`) are per process and
   inherited by fork. The kernel starts the compositor and the setup wizard with -1000, so an app launcher must
-  give the apps it starts 0 again. `/proc/vmstat` counts the victims (`oom_kill`, as Linux); the desktop notification that names the killed app and the cgroup `memory.events` counter are MEM-8 (they need the compositor and a memory controller).
+  give the apps it starts 0 again. `/proc/vmstat` counts the victims (`oom_kill`, as Linux) and `memory.events` counts them per cgroup ([Memory cgroups](#memory-cgroups)); the desktop notification that names the killed app is MEM-8 (it needs the compositor).
 - **Pressure stall information** (`kernel/mm/pressure.c`): direct reclaim and waiting for an OOM victim are memory
   stalls. *some* is time with at least one stalled thread, *full* time in which no other thread was running or ready
   (sampled when a stall starts or ends). `/proc/pressure/memory` shows `avg10`, `avg60`, `avg300` (Linux decay
@@ -205,6 +205,41 @@ MEM-4, like Linux:
   in µs. Writing `some|full <threshold µs> <window µs>` (window 500 ms to 10 s) to an open file makes it a trigger:
   `poll` reports `POLLPRI` once the stall grew by the threshold within one window, at most once per window. Triggers
   are checked when a stall ends, not by a timer; at most 32 exist at once.
+
+## Memory cgroups
+
+The cgroup v2 memory controller (`kernel/linux/cgroup_memory.c`, files in [linux-abi.md](linux-abi.md#cgroup-v2)) charges
+every user and page-cache page to the cgroup of the process that allocated it.
+- **Charging:** `page_allocate_reclaiming` first asks the owner hook (`kernel/mm/page_owner.c`) to charge the calling
+  process's cgroup; the PMM records the owner id (4 bytes per frame, `page_frame_t.owner`) and `pmm_free` hands the
+  charge back after the PMM lock is dropped. The owner id maps to the cgroup through an `id_table`, so freeing a page
+  in any context needs no cgroup pointer. Kernel memory (heap, page tables, slabs) and the root cgroup are not charged;
+  tag `MEMORY_TAG_FILESYSTEM` counts as `file`, everything else as `anon` in `memory.stat`. Counters are atomics and
+  include the descendants; a cgroup that is removed while pages are still charged stays "dying" (its parent keeps counting
+  them) and is freed by the kernel services thread (`KERNEL_SERVICE_CGROUP`) when the last one is gone.
+- **`memory.max`:** the charge walks from the cgroup up and stops at the first level over its limit. Then the charging
+  thread reclaims inside that cgroup (`reclaim_group`, passes of 32 pages over the cgroup's own pages only) and, when
+  nothing is freed, counts `oom` and runs the OOM killer for the cgroup (`linux_out_of_memory_group`): the victim is the
+  highest badness among the processes in that subtree, `memory.oom.group` takes the whole group with it, and
+  `oom_kill` is counted in the victim's cgroup and every ancestor. If even that fails the allocation fails
+  (`ENOMEM`/`SIGSEGV` as at the system limit). Writing a lower `memory.max` reclaims down to it first and kills only
+  what stays above it, like Linux.
+- **`memory.high`:** charges above it never fail. Every 64 of them reclaim the overage, and what reclaim cannot remove
+  puts the process to sleep for (overage per mille)² of a second, at most 2 s (Linux `mem_cgroup_handle_over_high`),
+  counted as a memory stall (PSI); `high` is counted in `memory.events`.
+- **`memory.min` / `memory.low`:** each cgroup's protection is `min(usage, setting)`, scaled down by sibling proportion
+  when the siblings together claim more than the parent keeps (Linux `effective_protection`, summed per parent in
+  `children_min`/`children_low`). Reclaim for a scope skips protected pages in two passes: first both settings are
+  honoured, and only when that frees nothing and skipped pages, `memory.low` is breached (counted as `low`);
+  `memory.min` is never breached. Pages above the protection of a protected cgroup are taken in proportion to the
+  overage. Without any protection set a global counter makes the check a no-op.
+- **Scoped reclaim:** `reclaim_scope_t` carries the cgroup being reclaimed for and the pass. The address-space scanner
+  skips processes outside the cgroup's subtree and the page cache and PTE walks skip pages the owner hook refuses.
+  The page cache has no per-cgroup LRU: a scoped scan walks the whole inactive list (gap, see backlog CGROUP-2).
+- **Swap:** every swap slot records its owner (per-cluster owner array next to the use counts); `memory.swap.max`
+  refuses a swap-out with `fail`/`max` counted in `memory.swap.events`, `memory.swap.current` follows the slots.
+- **Events:** `memory.events` (`low high max oom oom_kill`) is hierarchical, notifies pollers and inotify like
+  `cgroup.events`; `/proc/vmstat oom_kill` counts every victim.
 
 ## Swap
 

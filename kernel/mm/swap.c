@@ -33,6 +33,7 @@ typedef enum { CACHE_CLEAN, CACHE_DIRTY, CACHE_WRITING } cache_state_t;
 
 typedef struct {
     uint32_t *counts;                      /* references per slot, allocated while the cluster has used slots */
+    uint32_t *owners;                      /* memory cgroup charged for each slot (page_owner.h), allocated with counts */
     uint8_t  *backend_slots;               /* backend state per slot, allocated with counts */
     uint32_t  used;
     uint32_t  next, previous;              /* free or partial list */
@@ -68,6 +69,7 @@ typedef struct cache_entry {
     uint8_t             free_after_write;  /* the last reference went during the write */
 } cache_entry_t;
 
+static swap_owner_hooks_t owner_hooks;
 static swap_area_t   *areas[SWAP_AREA_MAXIMUM];
 static swap_area_t   *by_priority[SWAP_AREA_MAXIMUM];   /* active areas, highest priority first */
 static uint32_t       active_count;
@@ -121,8 +123,10 @@ static void cluster_list_remove(swap_area_t *area, uint32_t index) {
 
 static void cluster_state_free(swap_cluster_t *cluster) {
     kfree(cluster->counts);
+    kfree(cluster->owners);
     kfree(cluster->backend_slots);
     cluster->counts = NULL;
+    cluster->owners = NULL;
     cluster->backend_slots = NULL;
 }
 
@@ -131,12 +135,14 @@ static int cluster_state_allocate(swap_area_t *area, swap_cluster_t *cluster) {
     if (cluster->counts) return 1;
     uint32_t backend_bytes = area->description.backend->slot_bytes * CLUSTER_SLOTS;
     cluster->counts = kmalloc(CLUSTER_SLOTS * sizeof(uint32_t));
+    cluster->owners = kmalloc(CLUSTER_SLOTS * sizeof(uint32_t));
     cluster->backend_slots = backend_bytes ? kmalloc(backend_bytes) : NULL;
-    if (!cluster->counts || (backend_bytes && !cluster->backend_slots)) {
+    if (!cluster->counts || !cluster->owners || (backend_bytes && !cluster->backend_slots)) {
         cluster_state_free(cluster);
         return 0;
     }
     memset(cluster->counts, 0, CLUSTER_SLOTS * sizeof(uint32_t));
+    memset(cluster->owners, 0, CLUSTER_SLOTS * sizeof(uint32_t));
     if (backend_bytes) memset(cluster->backend_slots, 0, backend_bytes);
     return 1;
 }
@@ -208,6 +214,9 @@ static void slot_release(swap_area_t *area, uint64_t slot) {
     uint32_t index = (uint32_t)(slot / CLUSTER_SLOTS);
     swap_cluster_t *cluster = &area->clusters[index];
     if (area->description.backend->release) area->description.backend->release(area, slot);
+    uint32_t *owner = &cluster->owners[slot % CLUSTER_SLOTS];
+    if (*owner && owner_hooks.release) owner_hooks.release(*owner);
+    *owner = 0;
     cluster->counts[slot % CLUSTER_SLOTS] = 0;
     cluster->used--;
     area->used_slots--;
@@ -409,6 +418,21 @@ int swap_space_available(void) {
     for (uint32_t index = 0; index < active_count; index++)
         if (by_priority[index]->used_slots < by_priority[index]->usable_slots) return 1;
     return 0;
+}
+
+void swap_set_owner_hooks(const swap_owner_hooks_t *hooks) { owner_hooks = *hooks; }
+
+int swap_owner_reserve(uint32_t owner) { return !owner || !owner_hooks.reserve || owner_hooks.reserve(owner); }
+
+void swap_owner_release(uint32_t owner) {
+    if (owner && owner_hooks.release) owner_hooks.release(owner);
+}
+
+void swap_slot_owner_set(swap_entry_t entry, uint32_t owner) {
+    swap_area_t *area = entry_area(entry);
+    uint64_t slot = SWAP_ENTRY_SLOT(entry);
+    if (area && slot < area->description.slot_count && area->clusters[slot / CLUSTER_SLOTS].owners)
+        area->clusters[slot / CLUSTER_SLOTS].owners[slot % CLUSTER_SLOTS] = owner;
 }
 
 void swap_duplicate(swap_entry_t entry) {

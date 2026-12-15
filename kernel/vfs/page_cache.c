@@ -5,6 +5,7 @@
 #include "mm/heap.h"
 #include "cpu/spinlock.h"
 #include "mm/reclaim.h"
+#include "mm/page_owner.h"
 
 #define PAGE_SIZE              4096ULL
 #define TREE_SHIFT             6         /* 64 slots per radix tree node, as in Linux's xarray */
@@ -394,30 +395,43 @@ static void lists_balance(uint64_t limit) {
         lru_move(lru_lists[LIST_ACTIVE].oldest, LIST_INACTIVE);
 }
 
-/* Frees up to page_count inactive pages, oldest first, looking at a bounded number: a page a mapping still references
-   goes back to the active list, a dirty one to the inactive head until it is written back. */
-uint64_t page_cache_reclaim(uint64_t page_count) {
-    cached_page_t *victims = NULL;
-    uint64_t freed = 0;
+/* What one reclaim call has taken so far, to free once the cache lock is dropped. */
+typedef struct reclaim_pass {
+    reclaim_scope_t *scope;
+    cached_page_t   *victims;
+    uint64_t         wanted, freed;
+} reclaim_pass_t;
+
+/* Takes pages of list from the oldest, looking at limit of them; see docs/memory.md ("Memory cgroups"). */
+static void list_reclaim(reclaim_pass_t *pass, int list, uint64_t limit) {
+    cached_page_t *entry = lru_lists[list].oldest, *next;
+    for (uint64_t scanned = 0; entry && pass->freed < pass->wanted && scanned < limit; scanned++, entry = next) {
+        next = entry->newer;
+        if (!page_owner_reclaimable(entry->physical, pass->scope)) continue;
+        if (pmm_page_references(entry->physical) > 1) { if (list == LIST_INACTIVE) lru_move(entry, LIST_ACTIVE); continue; }
+        if (entry->dirty) { if (list == LIST_INACTIVE) lru_move(entry, LIST_INACTIVE); continue; }
+        entry_remove(entry);
+        entry->victim_next = pass->victims;
+        pass->victims = entry;
+        pass->freed++;
+    }
+}
+
+/* Frees up to page_count pages of scope: the inactive list, and for a cgroup's limit the active one too (docs/memory.md, "Memory cgroups"). */
+uint64_t page_cache_reclaim(uint64_t page_count, reclaim_scope_t *scope) {
+    reclaim_pass_t pass = { .scope = scope, .wanted = page_count };
+    int scoped = scope && scope->group;
     uint64_t flags = spinlock_acquire_save(&cache_lock);
     lists_balance(page_count * RECLAIM_SCAN_FACTOR);
-    for (uint64_t scanned = 0; freed < page_count && scanned < page_count * RECLAIM_SCAN_FACTOR; scanned++) {
-        cached_page_t *entry = lru_lists[LIST_INACTIVE].oldest;
-        if (!entry) break;
-        if (pmm_page_references(entry->physical) > 1) { lru_move(entry, LIST_ACTIVE); continue; }
-        if (entry->dirty) { lru_move(entry, LIST_INACTIVE); continue; }
-        entry_remove(entry);
-        entry->victim_next = victims;
-        victims = entry;
-        freed++;
-    }
+    list_reclaim(&pass, LIST_INACTIVE, scoped ? lru_lists[LIST_INACTIVE].count : page_count * RECLAIM_SCAN_FACTOR);
+    if (scoped) list_reclaim(&pass, LIST_ACTIVE, lru_lists[LIST_ACTIVE].count);
     spinlock_release_restore(&cache_lock, flags);
-    while (victims) {
-        cached_page_t *next = victims->victim_next;
-        entry_free(victims);
-        victims = next;
+    while (pass.victims) {
+        cached_page_t *next = pass.victims->victim_next;
+        entry_free(pass.victims);
+        pass.victims = next;
     }
-    return freed;
+    return pass.freed;
 }
 
 uint64_t page_cache_pages(void) { return __atomic_load_n(&cached_count, __ATOMIC_RELAXED); }

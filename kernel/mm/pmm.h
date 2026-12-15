@@ -19,6 +19,9 @@ void   pmm_free(void *page);
 int    pmm_page_reference(uint64_t physical);
 /* References held on the page; 0 for free pages and memory the PMM does not manage. */
 uint32_t pmm_page_references(uint64_t physical);
+/* The memory cgroup an allocated page is charged to (page_owner.h): PAGE_OWNER_NONE for free pages and memory the PMM does not manage. */
+uint32_t pmm_page_owner(uint64_t physical);
+void     pmm_page_owner_set(uint64_t physical, uint32_t owner);
 /* Tag an allocated page is charged to, or MEMORY_TAG_COUNT for free pages and memory the PMM does not manage. */
 memory_tag_t pmm_page_tag(uint64_t physical);
 

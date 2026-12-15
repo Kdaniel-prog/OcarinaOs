@@ -5,6 +5,7 @@
 #include "../../kernel/mm/heap.h"
 #include "../../kernel/vfs/page_cache.h"
 #include "../../kernel/mm/reclaim.h"
+#include "../../kernel/mm/page_owner.h"
 #include "../../kernel/mm/overcommit.h"
 #include "../../kernel/mm/swap.h"
 #include "cpu/tlb.h"
@@ -545,16 +546,21 @@ static int page_swappable(const memory_region_t *region, uint64_t entry) {
 
 /* The swap cache holds the page from now on, so a fault before the write finds it there (Linux add_to_swap). */
 static void page_swap_out(reclaim_walk_t *context, uint64_t *pte, uint64_t address) {
+    uint64_t physical = *pte & VMM_ADDRESS_MASK;
+    uint32_t owner = pmm_page_owner(physical);
+    if (!swap_owner_reserve(owner)) return;   /* the page's cgroup is at memory.swap.max */
     swap_entry_t swap = swap_allocate();
     if (!swap) {
+        swap_owner_release(owner);
         context->scan->swap = 0;
         return;
     }
-    uint64_t physical = *pte & VMM_ADDRESS_MASK;
     if (!swap_cache_add(swap, physical)) {
+        swap_owner_release(owner);
         swap_free(swap);
         return;
     }
+    swap_slot_owner_set(swap, owner);
     __atomic_store_n(pte, swap_entry_to_pte(swap), __ATOMIC_RELEASE);
     gather_address(context->gather, address);
     gather_page(context->gather, physical);
@@ -571,6 +577,7 @@ static void reclaim_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t addre
     if (++scan->scanned >= scan->budget || scan->freed + scan->unmapped + 1 >= scan->target ||
         context->swapped_count + 1 >= SWAP_OUT_BATCH)
         walk->stopped = 1;
+    if (!page_owner_reclaimable(entry & VMM_ADDRESS_MASK, scan->scope)) return;
     if (entry & VMM_ACCESSED) {   /* x86 needs no TLB flush to clear the accessed bit (Linux ptep_clear_flush_young) */
         __atomic_fetch_and(pte, ~VMM_ACCESSED, __ATOMIC_ACQ_REL);
         return;

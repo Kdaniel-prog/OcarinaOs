@@ -364,8 +364,10 @@ static int cpu_available(uint32_t cpu) {
     return queue->in_idle_loop && queue->current == queue->idle_thread && !queue->root.thread_count;
 }
 
+uint64_t sched_thread_cpus(const thread_t *thread) { return thread->affinity_mask & thread->cpuset_mask & scheduler_cpu_mask; }
+
 static uint64_t allowed_cpus(const thread_t *thread) {
-    uint64_t allowed = thread->affinity_mask & scheduler_cpu_mask;
+    uint64_t allowed = sched_thread_cpus(thread);
     return allowed ? allowed : scheduler_cpu_mask;
 }
 
@@ -453,7 +455,7 @@ static thread_t *find_movable(const balanced_tree_node_t *node, uint64_t cpu_bit
     if (found) return found;
     const sched_entity_t *entity = entity_of(node);
     if (entity->owned) found = find_movable(entity->owned->ready.root, cpu_bit);
-    else if (!thread_of(entity)->on_cpu && (thread_of(entity)->affinity_mask & cpu_bit)) found = thread_of(entity);
+    else if (!thread_of(entity)->on_cpu && (allowed_cpus(thread_of(entity)) & cpu_bit)) found = thread_of(entity);
     return found ? found : find_movable(node->right, cpu_bit);
 }
 
@@ -539,7 +541,7 @@ static void put_previous(run_queue_t *queue, thread_t *previous, uint32_t cpu, u
         return;
     }
     previous->state = THREAD_READY;
-    if (previous->affinity_mask & (1ULL << cpu)) return;
+    if (allowed_cpus(previous) & (1ULL << cpu)) return;
     thread_dequeue(previous);
     previous->migrate_after_switch = 1;
 }
@@ -641,6 +643,7 @@ void sched_initialize_thread(thread_t *thread) {
     thread->entity = (sched_entity_t){ .weight = sched_nice_weight(thread->nice) };
     thread->pressure_flags = 0;
     thread->affinity_mask = inherit ? parent->affinity_mask : ALL_CPUS;
+    thread->cpuset_mask = inherit ? parent->cpuset_mask : ALL_CPUS;
     thread->cpu = parent ? parent->cpu : 0;
     timer_event_initialize(&thread->sleep_timer, sleep_timer_expired);
 }
@@ -729,23 +732,31 @@ static run_queue_t *lock_thread_run_queue(const thread_t *thread) {
     }
 }
 
-int sched_set_affinity(thread_t *thread, uint64_t mask) {
-    if (!(mask & scheduler_cpu_mask)) return -1;
+/* One of the masks changed: a thread now on a CPU it may not use leaves it (a running one at its next reschedule). */
+static void cpus_changed(thread_t *thread, uint64_t *mask, uint64_t value) {
     uint64_t flags = interrupts_save_and_disable();
     run_queue_t *queue = lock_thread_run_queue(thread);
-    thread->affinity_mask = mask;
+    *mask = value;
     uint64_t cpu_bit = 1ULL << thread->cpu;
-    int move = thread->entity.queued && queue->current != thread && !(mask & cpu_bit);
+    int allowed = (allowed_cpus(thread) & cpu_bit) != 0;
+    int move = thread->entity.queued && queue->current != thread && !allowed;
     if (move) {
         thread_dequeue(thread);
-    } else if (queue->current == thread && !(mask & cpu_bit)) {
+    } else if (queue->current == thread && !allowed) {
         request_reschedule(thread->cpu);
     }
     spinlock_release(&queue->lock);
     if (move) place_thread(thread);
     interrupts_restore(flags);
+}
+
+int sched_set_affinity(thread_t *thread, uint64_t mask) {
+    if (!(mask & thread->cpuset_mask & scheduler_cpu_mask)) return -1;
+    cpus_changed(thread, &thread->affinity_mask, mask);
     return 0;
 }
+
+void sched_set_cpuset(thread_t *thread, uint64_t mask) { cpus_changed(thread, &thread->cpuset_mask, mask); }
 
 static int nice_clamp(int nice) {
     if (nice < SCHED_NICE_MINIMUM) return SCHED_NICE_MINIMUM;

@@ -1,6 +1,7 @@
 /* kernel/linux/memory_reclaim.c — reclaim scanning over Linux address spaces, one process after another. */
 #include "memory_reclaim.h"
 #include "task.h"
+#include "cgroup.h"
 #include "../../kernel/mm/reclaim.h"
 
 static int32_t scan_cursor;   /* pid of the next process to scan; it may have exited meanwhile */
@@ -11,7 +12,8 @@ static void linux_address_spaces_scan(reclaim_scan_t *scan) {
     if (!first) first = linux_process_table();
     linux_process_t *process = first;
     while (process && scan->scanned < scan->budget && scan->freed + scan->unmapped < scan->target) {
-        if (process->address_space && !process->zombie) address_space_reclaim(process->address_space, scan);
+        int in_scope = !scan->scope || !scan->scope->group || cgroup_process_within(process, scan->scope->group);
+        if (in_scope && process->address_space && !process->zombie) address_space_reclaim(process->address_space, scan);
         process = process->next_in_table ? process->next_in_table : linux_process_table();
         if (process == first) break;
     }

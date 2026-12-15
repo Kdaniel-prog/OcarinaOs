@@ -1,0 +1,16 @@
+/* kernel/mm/page_owner.c — the hooks that charge pages to memory cgroups; see docs/memory.md ("Memory cgroups"). */
+#include "page_owner.h"
+#include "pmm.h"
+#include "reclaim.h"
+
+static page_owner_hooks_t hooks;
+
+void page_owner_set_hooks(const page_owner_hooks_t *new_hooks) { hooks = *new_hooks; }
+
+uint32_t page_owner_charge(memory_tag_t tag) { return hooks.charge ? hooks.charge(tag) : PAGE_OWNER_NONE; }
+
+void page_owner_uncharge(uint32_t owner, memory_tag_t tag) { hooks.uncharge(owner, tag); }
+
+int page_owner_reclaimable(uint64_t physical, reclaim_scope_t *scope) {
+    return !scope || !hooks.reclaimable || hooks.reclaimable(pmm_page_owner(physical), scope);
+}

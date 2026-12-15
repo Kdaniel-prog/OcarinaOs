@@ -141,6 +141,18 @@ abi_checks=(
     "OCARINA-ABI-FUTEX-WAITV-OK|Linux ABI: futex_waitv errors, 64 threads waiting on 8 words each"
     "OCARINA-ABI-PI-FUTEX-OK|Linux ABI: PI futex lock, trylock, timeout and hand-off, requeue PI, PTHREAD_PRIO_INHERIT and robust owner death"
     "OCARINA-ABI-NTSYNC-OK|Linux ABI: /dev/ntsync semaphores, mutexes, events, WAIT_ANY/WAIT_ALL and alerts (Linux selftest cases)"
+    "OCARINA-ABI-INOTIFY-OK|Linux ABI: inotify on ramfs, ext4 and FAT: directory and file events, rename cookies, ONESHOT, MASK_ADD, MASK_CREATE, FIONREAD, queue overflow"
+    "OCARINA-ABI-CGROUP-INOTIFY-OK|Linux ABI: inotify IN_MODIFY on cgroup.events when it changes, DELETE_SELF when the cgroup is removed"
+    "OCARINA-ABI-CGROUP-MEMORY-OK|Linux ABI: cgroup memory controller files and defaults, memory.current and memory.stat for anonymous and mapped file pages, freed on exit"
+    "OCARINA-ABI-CGROUP-MEMORY-MAXIMUM-OK|Linux ABI: memory.max kills the member that cannot be reclaimed (events max, oom, oom_kill, inotify on memory.events) and reclaims mapped file pages without a kill"
+    "OCARINA-ABI-CGROUP-MEMORY-HIGH-OK|Linux ABI: memory.high throttles unreclaimable pages and counts high without a kill"
+    "OCARINA-ABI-CGROUP-MEMORY-PROTECTION-OK|Linux ABI: memory.min and memory.low keep a cgroup's pages while its sibling is reclaimed under the parent's memory.max"
+    "OCARINA-ABI-CGROUP-MEMORY-OOM-GROUP-OK|Linux ABI: memory.oom.group kills every process of the group"
+    "OCARINA-ABI-CGROUP-MEMORY-REMOVE-OK|Linux ABI: the memory test cgroups are removed and the controller switched off"
+    "OCARINA-ABI-CGROUP-CPUSET-OK|Linux ABI: cgroup cpuset files, defaults and errors (cpuset.cpus, cpuset.mems, the effective values, cpuset.cpus.partition)"
+    "OCARINA-ABI-CGROUP-CPUSET-PLACEMENT-OK|Linux ABI: a cgroup member runs only on cpuset.cpus.effective, sched_setaffinity cannot leave it, a running thread follows a new cpuset.cpus"
+    "OCARINA-ABI-CGROUP-CPUSET-PARTITION-OK|Linux ABI: a cpuset partition root takes its CPU from the root cgroup and gives it back, refusals of invalid partitions"
+    "OCARINA-ABI-CGROUP-CPUSET-REMOVE-OK|Linux ABI: the cpuset test cgroup is removed and the controller switched off"
     "OCARINA-ABI-CGROUP-OK|Linux ABI: cgroup v2 at /sys/fs/cgroup: hierarchy, cpu.weight/cpu.max throttling, pids.max, cgroup.kill, CLONE_INTO_CGROUP"
     "OCARINA-ABI-FILESYSTEM-OK|Linux ABI: statfs and fstatfs on ext4, FAT32 and ramfs, sendfile, copy_file_range, fallocate, posix_fadvise"
     "OCARINA-ABI-IO-URING-OK|Linux ABI: io_uring rings, file/pipe/socket operations, poll, timeouts, CQ overflow"
@@ -212,6 +224,11 @@ scheduler_checks=(
     "[THERMAL] fan FAN0 off|thermal: the fan starts above _AC0, the zone notifies 0x80 once cooled, the fan stops"
     "OCARINA-SCHED-CPUFREQ-OK|cpufreq sysfs: schedutil reaches 3.2 GHz under load and 800 MHz idle, scaling_max_freq, powersave"
     "OCARINA-SCHED-THERMAL-OK|/sys/class/thermal: trip points, fan state, passive cooling limits CPU 1 through cpufreq"
+)
+abi_skippable_checks=(
+    "OCARINA-ABI-CGROUP-GROUP-FAIRNESS-|Linux ABI: cgroup cpu groups share one CPU by group, not by thread (one spinner against eight; needs a single CPU)"
+    "OCARINA-ABI-CGROUP-IO-THROTTLE-|Linux ABI: cgroup io.max riops=2 spaces disk reads by sleeping; rbps measured as sector-read throughput without a limit, with one and after removing it"
+    "OCARINA-ABI-CGROUP-IO-WEIGHT-|Linux ABI: cgroup io.weight 100:300 splits sector-read throughput 1:3, equal weights split it 1:1 before and after"
 )
 thermal_shutdown_checks=(
     "critical temperature 110.0 C reached (trip 105.0 C), powering off|thermal: a zone above _CRT powers off in order"
@@ -598,16 +615,19 @@ if [ "$memory_disk_ready" -eq 1 ]; then
         -drive file="$work_directory/pressure.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/swap.img",if=ide,index=1,format=raw &
 fi
-write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}"
+write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}" "${abi_skippable_checks[@]}"
 if [ "$disks_ready" -eq 1 ]; then
     boot_until_panic_screen "$work_directory/panic.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/panic.ppm" -- \
         -machine pc -smp 2 -cdrom ocarina-test.iso -m 512M -nic none \
         -drive file="$work_directory/panic.img",if=ide,index=0,format=raw &
     for image in ext4 fat32; do cp --sparse=always "$work_directory/$image.img" "$work_directory/ubsan-$image.img"; done
+    truncate -s 16M "$work_directory/ubsan-io.img"
 fi
+truncate -s 16M "$work_directory/io.img"   # the virtio-blk disk the cgroup io.max and io.weight throughput checks read
 if [ "$disks_ready" -eq 1 ]; then
     boot_until "$work_directory/abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina-test.iso -m 512M -vga virtio \
+        -machine pc -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina-test.iso -m 512M -vga virtio \
+        -drive file="$work_directory/io.img",if=none,id=io0,format=raw -device virtio-blk-pci,drive=io0 \
         -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
         -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
         -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
@@ -803,7 +823,8 @@ ubsan_boots_started=0
 if wait "$ubsan_build_process"; then
     if [ "$disks_ready" -eq 1 ]; then
         boot_until "$work_directory/ubsan_abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-            -machine pc -cdrom ubsan/ocarina-ubsan.iso -m 512M -vga virtio \
+            -machine pc -smp 2 -cdrom ubsan/ocarina-ubsan.iso -m 512M -vga virtio \
+            -drive file="$work_directory/ubsan-io.img",if=none,id=io0,format=raw -device virtio-blk-pci,drive=io0 \
             -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
             -drive file="$work_directory/ubsan-ext4.img",if=ide,index=0,format=raw \
             -drive file="$work_directory/ubsan-fat32.img",if=ide,index=1,format=raw &
@@ -848,6 +869,7 @@ fi
 echo "== 6. Linux ABI + filesystems (ext4 + FAT32 IDE disks, busybox, glibc ABI test)"
 if [ "$disks_ready" -eq 1 ]; then
     report_checks "$work_directory/abi.log" "${abi_checks[@]}"
+    report_skippable_checks "$work_directory/abi.log" "${abi_skippable_checks[@]}"
     grep -a -E 'OCARINA-(ABI|NET)-.*FAIL' "$work_directory/abi.log" | sed 's/^/    /'   # names the check that failed
     expect_no_crash "$work_directory/abi.log" "no CPU exception (Linux ABI)"
     if fat32_clean "$work_directory/fat32.img"; then report PASS "FAT32 clean flag set after poweroff -f"; else report FAIL "FAT32 clean flag set after poweroff -f"; fi

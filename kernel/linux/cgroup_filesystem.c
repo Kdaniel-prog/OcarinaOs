@@ -15,6 +15,7 @@
 #define READDIR_FIRST_CHILD    0x100000000ULL          /* then file positions, then child ids from here */
 #define MOUNT_PATH             "/sys/fs/cgroup"
 #define NO_CONTROLLER          CGROUP_CONTROLLER_COUNT
+#define CGROUP2_SUPER_MAGIC    0x63677270u
 
 /* An open name of an interface file; created by lookup, freed with its last reference. */
 typedef struct cgroup_file_node {
@@ -62,15 +63,17 @@ void cgroup_text_append_limit(cgroup_text_t *text, uint64_t value) {
     else cgroup_text_append_decimal(text, value);
 }
 
-void cgroup_text_append_path(cgroup_text_t *text, const cgroup_t *cgroup) {
-    if (!cgroup->parent) { cgroup_text_append(text, "/"); return; }
-    const cgroup_t **chain = kmalloc(cgroup->depth * sizeof(cgroup_t *));
+void cgroup_text_append_path(cgroup_text_t *text, const cgroup_t *cgroup, const cgroup_t *base) {
+    const cgroup_t *ancestor = cgroup_common_ancestor(cgroup, base ? base : cgroup_root());
+    uint32_t up = (base ? base->depth : 0) - ancestor->depth, count = cgroup->depth - ancestor->depth;
+    if (!up && !count) { cgroup_text_append(text, "/"); return; }
+    for (uint32_t level = 0; level < up; level++) cgroup_text_append(text, "/..");
+    const cgroup_t **chain = kmalloc((count + 1) * sizeof(cgroup_t *));
     if (!chain) { text->failed = 1; return; }
-    uint32_t count = 0;
-    for (const cgroup_t *level = cgroup; level->parent; level = level->parent) chain[count++] = level;
-    while (count) {
+    for (uint32_t index = count; index > 0; cgroup = cgroup->parent) chain[--index] = cgroup;
+    for (uint32_t index = 0; index < count; index++) {
         cgroup_text_append(text, "/");
-        cgroup_text_append(text, chain[--count]->name_node.name);
+        cgroup_text_append(text, chain[index]->name_node.name);
     }
     kfree(chain);
 }
@@ -169,11 +172,19 @@ void cgroup_directory_initialize(cgroup_t *cgroup) {
 }
 
 static int file_node_create(vnode_t *directory, const cgroup_file_t *file, vnode_t **out) {
+    cgroup_t *cgroup = directory->private;
+    int notifies = (file->flags & CGROUP_FILE_NOTIFIES) != 0;
+    if (notifies && cgroup->notify_vnode[cgroup_file_slot(file)]) {   /* one live vnode per notifying file keeps inotify watches on it */
+        vnode_retain(cgroup->notify_vnode[cgroup_file_slot(file)]);
+        *out = cgroup->notify_vnode[cgroup_file_slot(file)];
+        return 0;
+    }
     cgroup_file_node_t *node = kmalloc(sizeof(cgroup_file_node_t));
     if (!node) return VFS_ERROR_NO_MEMORY;
     memory_set(node, 0, sizeof(cgroup_file_node_t));
     node->vnode.type         = VFS_TYPE_REG;
     node->vnode.permissions  = file_permissions(file);
+    if (file->flags & CGROUP_FILE_DELEGATED) { node->vnode.uid = directory->uid; node->vnode.gid = directory->gid; }
     node->vnode.link_count   = 1;
     node->vnode.inode_number = next_inode_number++;
     node->vnode.ops          = &file_operations;
@@ -182,6 +193,7 @@ static int file_node_create(vnode_t *directory, const cgroup_file_t *file, vnode
     node->cgroup = directory->private;
     node->file   = file;
     cgroup_get(node->cgroup);
+    if (notifies) cgroup->notify_vnode[cgroup_file_slot(file)] = &node->vnode;
     vnode_retain(&node->vnode);
     *out = &node->vnode;
     return 0;
@@ -254,13 +266,32 @@ static int directory_unlink(vnode_t *directory, const char *name, int remove_dir
     return cgroup_remove(cgroup, name);
 }
 
+/* Linux cgroup_rename through kernfs: only a cgroup moves, and not to another parent. */
+static int directory_rename(vnode_t *old_directory, const char *old_name, vnode_t *new_directory, const char *new_name) {
+    cgroup_t *parent = old_directory->private, *cgroup = cgroup_child_find(parent, old_name);
+    if (!cgroup) return file_named(parent, old_name) ? -ENOTDIR : VFS_ERROR_NOT_FOUND;
+    if (new_directory != old_directory) return -EIO;
+    return cgroup_rename(cgroup, new_name);
+}
+
+/* chown and chmod of a cgroup directory move the delegation files with it: their cached names are dropped. */
+static int directory_set_attributes(vnode_t *vnode, const vfs_attributes_t *attributes) {
+    vnode->permissions = (uint16_t)(attributes->permissions & VFS_PERMISSION_BITS);
+    vnode->flags |= VNODE_FLAG_MODE_SET;
+    vnode->uid = attributes->uid;
+    vnode->gid = attributes->gid;
+    for (uint32_t index = 0; index < cgroup_core_file_count; index++)
+        if (cgroup_core_files[index].flags & CGROUP_FILE_DELEGATED) dentry_invalidate_child(vnode, cgroup_core_files[index].name);
+    return 0;
+}
+
 static void directory_release(vnode_t *vnode) {
     if (vnode_release_finish(vnode)) cgroup_directory_released(vnode->private);
 }
 
 static vnode_ops_t directory_operations = {
     .release = directory_release, .lookup = directory_lookup, .readdir = directory_readdir,
-    .create = directory_create, .unlink = directory_unlink,
+    .create = directory_create, .unlink = directory_unlink, .rename = directory_rename, .set_attributes = directory_set_attributes,
 };
 
 cgroup_t *cgroup_from_descriptor(int descriptor) {
@@ -271,12 +302,20 @@ cgroup_t *cgroup_from_descriptor(int descriptor) {
 
 /* ── Interface file I/O ──────────────────────────────────────────────── */
 
-/* kernfs_fop_open: write access needs a write handler, read access a show handler. */
+static const file_operations_t notifying_operations;
+
+/* kernfs_fop_open: write access needs a write handler, read access a show handler; a notifying file remembers what it saw. */
 static int file_open(vnode_t *vnode, open_file_t *file) {
-    const cgroup_file_t *interface = ((cgroup_file_node_t *)vnode->private)->file;
+    const cgroup_file_node_t *node = vnode->private;
     uint32_t access = file->status_flags & O_ACCMODE;
-    if (access != O_RDONLY && !interface->write) return -EACCES;
-    if (access != O_WRONLY && !interface->show) return -EACCES;
+    if (access != O_RDONLY && !node->file->write) return -EACCES;
+    if (access != O_WRONLY && !node->file->show) return -EACCES;
+    if (!(node->file->flags & CGROUP_FILE_NOTIFIES)) return 0;
+    uint64_t *seen = kmalloc(sizeof(*seen));
+    if (!seen) return -ENOMEM;
+    *seen = node->cgroup->notify_generation[cgroup_file_slot(node->file)];
+    file->private_data = seen;
+    file->operations = &notifying_operations;
     return 0;
 }
 
@@ -329,19 +368,53 @@ static int file_truncate(vnode_t *vnode, uint64_t size) { (void)vnode; (void)siz
 static void file_release(vnode_t *vnode) {
     if (!vnode_release_finish(vnode)) return;
     cgroup_file_node_t *node = vnode->private;
+    cgroup_notify_slot_t slot = cgroup_file_slot(node->file);
+    if (node->cgroup->notify_vnode[slot] == vnode) node->cgroup->notify_vnode[slot] = NULL;
     cgroup_put(node->cgroup);
     kfree(node);
 }
 
+/* A delegation file already has the directory's owner; asking for the same ownership succeeds, anything else is EPERM. */
+static int file_set_attributes(vnode_t *vnode, const vfs_attributes_t *attributes) {
+    const cgroup_file_node_t *node = vnode->private;
+    int unchanged = attributes->uid == vnode->uid && attributes->gid == vnode->gid && attributes->permissions == vnode->permissions;
+    return (node->file->flags & CGROUP_FILE_DELEGATED) && unchanged ? 0 : -EPERM;
+}
+
 static vnode_ops_t file_operations = {
     .open = file_open, .release = file_release, .read = file_read, .write = file_write, .truncate = file_truncate,
+    .set_attributes = file_set_attributes,
 };
+
+/* kernfs notify: a change since the file last read from offset 0 makes it POLLPRI | POLLERR; the wake-up comes from the cgroup. */
+static int64_t notifying_read(open_file_t *file, void *buffer, uint64_t count) {
+    const cgroup_file_node_t *node = file->vnode->private;
+    if (file->position == 0) *(uint64_t *)file->private_data = node->cgroup->notify_generation[cgroup_file_slot(node->file)];
+    int64_t result = vfs_read(file->vnode, buffer, file->position, count);
+    if (result > 0) file->position += (uint64_t)result;
+    return result;
+}
+
+static int notifying_poll(open_file_t *file, poll_table_t *table) {
+    const cgroup_file_node_t *node = file->vnode->private;
+    poll_wait(table, &node->cgroup->event_waiters);
+    int changed = *(uint64_t *)file->private_data != node->cgroup->notify_generation[cgroup_file_slot(node->file)];
+    return POLLIN | (changed ? POLLPRI | POLLERR : 0);
+}
+
+static void notifying_release(open_file_t *file) {
+    kfree(file->private_data);
+    vnode_file_release(file);
+}
+
+static const file_operations_t notifying_operations = { .read = notifying_read, .poll = notifying_poll, .release = notifying_release };
 
 /* ── /proc/self/cgroup and the mount ─────────────────────────────────── */
 
 static void self_cgroup_show(cgroup_t *cgroup, cgroup_text_t *text) {
     cgroup_text_append(text, "0::");
-    cgroup_text_append_path(text, cgroup);
+    linux_process_t *process = linux_current_process();
+    cgroup_text_append_path(text, cgroup, process ? cgroup_namespace_root(process) : NULL);
     cgroup_text_append(text, "\n");
 }
 
@@ -363,8 +436,9 @@ void cgroup_filesystem_initialize(cgroup_t *root) {
         serial_puts("[cgroup] cannot mount cgroup2 at " MOUNT_PATH "\n");
         return;
     }
+    vfs_mount_describe(&root->directory, "cgroup2", CGROUP2_SUPER_MAGIC);
     vnode_t *proc_directory = ramfs_child(ramfs_root(), "proc");
     vnode_t *self_directory = proc_directory ? ramfs_child(proc_directory, "self") : NULL;
     if (self_directory) ramfs_create_node(self_directory, "cgroup", VFS_TYPE_REG, &self_cgroup_operations, NULL);
-    serial_puts("[cgroup] cgroup2 mounted at " MOUNT_PATH " (controllers: cpu pids)\n");
+    serial_puts("[cgroup] cgroup2 mounted at " MOUNT_PATH "\n");
 }

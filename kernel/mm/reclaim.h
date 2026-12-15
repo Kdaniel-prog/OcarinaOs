@@ -3,6 +3,17 @@
 #include <stdint.h>
 #include "memory_tag.h"
 
+/* Whose pages a reclaim pass may take: one cgroup's subtree (group) or the whole system (NULL), keeping protected cgroups' pages. */
+#define RECLAIM_PROTECT_LOW 0    /* pages of a cgroup within memory.low or memory.min stay */
+#define RECLAIM_PROTECT_MIN 1    /* only pages within memory.min stay */
+typedef struct reclaim_scope {
+    void    *group;              /* the cgroup reclaim works for, NULL = the system */
+    int      protection;         /* RECLAIM_PROTECT_* */
+    int      protection_skipped; /* a page was left because of memory.low or memory.min: another pass may take it */
+    uint32_t cached_owner;       /* the memory cgroup hook's last answer, valid for one pass */
+    int      cached_result;
+} reclaim_scope_t;
+
 /* One pass over user page tables: frees or unmaps up to target pages that were not used since the last pass. */
 typedef struct reclaim_scan {
     uint64_t target;
@@ -11,12 +22,15 @@ typedef struct reclaim_scan {
     uint64_t scanned;
     uint64_t budget;             /* present PTEs to look at before giving up */
     int      swap;               /* anonymous pages may go to swap */
+    reclaim_scope_t *scope;      /* NULL = every page */
 } reclaim_scan_t;
 
 /* Computes the watermarks and starts the reclaim thread (after the scheduler is up). */
 void     reclaim_initialize(void);
 /* The Linux personality scans its address spaces (a CPU clock over the page tables, no reverse map). */
 void     reclaim_set_scanner(void (*scanner)(reclaim_scan_t *scan));
+/* Direct reclaim for a cgroup limit: frees up to target pages charged inside group's subtree; returns the number freed. */
+uint64_t reclaim_group(void *group, uint64_t target);
 /* Every user and page-cache page comes from here: wakes the reclaim thread below low, reclaims itself below min. */
 void    *page_allocate_reclaiming(memory_tag_t tag);
 /* Free memory is below the low watermark: optional allocations (readahead) wait. */

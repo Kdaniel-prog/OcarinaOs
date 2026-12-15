@@ -78,6 +78,7 @@ typedef struct linux_process {
     uint32_t                execution_domain;   /* Linux personality(2) value, kept across fork and exec */
     int                     no_network;         /* PR_OCARINA_SET_NO_NETWORK: inherited, kept across exec, never cleared */
     struct cgroup          *cgroup;            /* referenced for the process's lifetime (cgroup.c) */
+    struct cgroup          *cgroup_namespace;  /* root of the cgroup namespace, referenced; NULL = the real root */
     struct linux_process   *cgroup_previous;   /* the cgroup's member list, from creation until the process is a zombie */
     struct linux_process   *cgroup_next;
     uint32_t                cgroup_tasks;      /* threads charged to the cgroup (pids.current) and not yet freed */
@@ -229,6 +230,8 @@ void linux_register_scheduler_syscalls(syscall_fn_t *table);
 void linux_register_log_syscalls(syscall_fn_t *table);
 void linux_register_io_uring_syscalls(syscall_fn_t *table);
 void linux_register_credential_syscalls(syscall_fn_t *table);
+void linux_register_cgroup_syscalls(syscall_fn_t *table);
+void linux_register_inotify_syscalls(syscall_fn_t *table);
 
 /* prctl takes five arguments; the credential options live in credential_syscalls.c (-EINVAL for unknown options). */
 typedef struct prctl_arguments { uint64_t option, argument2, argument3, argument4, argument5; } prctl_arguments_t;

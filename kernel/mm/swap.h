@@ -75,6 +75,18 @@ int      swap_space_available(void);
 void     swap_duplicate(swap_entry_t entry);
 void     swap_free(swap_entry_t entry);
 
+/* ── Memory cgroups: a swap slot is charged to the cgroup of the page it holds ── */
+typedef struct swap_owner_hooks {
+    int  (*reserve)(uint32_t owner);   /* a slot for a page of owner: 1 granted and charged, 0 refused (memory.swap.max) */
+    void (*release)(uint32_t owner);   /* the slot charged to owner is free again */
+} swap_owner_hooks_t;
+void swap_set_owner_hooks(const swap_owner_hooks_t *hooks);
+/* Asks for a slot for a page of owner (PAGE_OWNER_NONE always passes); swap_owner_release gives an unused grant back. */
+int  swap_owner_reserve(uint32_t owner);
+void swap_owner_release(uint32_t owner);
+/* Records that the slot of entry holds a page of owner, so freeing the slot releases the charge. */
+void swap_slot_owner_set(swap_entry_t entry, uint32_t owner);
+
 /* ── Swap-out and swap-in ── */
 /* Step 1 of swap-out, before the PTE changes: the swap cache keeps physical (one reference) until it is written. */
 int      swap_cache_add(swap_entry_t entry, uint64_t physical);

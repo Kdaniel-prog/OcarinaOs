@@ -8,6 +8,7 @@
 #define KERNEL_SERVICE_REAP       (1u << 3)   /* free threads that exited and have left every CPU */
 #define KERNEL_SERVICE_THERMAL    (1u << 4)   /* a thermal zone's _TZP or passive sampling period ran out */
 #define KERNEL_SERVICE_LOG_SCREEN (1u << 5)   /* new kernel log records for the recovery screen */
+#define KERNEL_SERVICE_CGROUP     (1u << 6)   /* the last page of a removed memory cgroup was freed: let it go */
 
 struct thread;
 

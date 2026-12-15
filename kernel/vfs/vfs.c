@@ -1,4 +1,5 @@
 #include "dentry.h"
+#include "notify.h"
 #include "serial.h"
 #include "mm/heap.h"
 #include "page_cache.h"
@@ -7,6 +8,7 @@
 
 #define SYMLINK_FOLLOW_MAX      40
 #define ROOT_DEVICE_NUMBER      1
+#define RAMFS_MAGIC             0x858458f6u
 #define DEFAULT_DIRECTORY_PERMISSIONS 0755
 #define DEFAULT_FILE_PERMISSIONS      0644
 #define DEFAULT_DEVICE_PERMISSIONS    0666
@@ -80,7 +82,7 @@ static int attributes_settable(const vnode_t *vnode) {
     return (vnode->ops && vnode->ops->set_attributes) || !vnode->mount;
 }
 
-int vfs_set_attributes(vnode_t *vnode, const vfs_attributes_t *attributes) {
+static int attributes_apply(vnode_t *vnode, const vfs_attributes_t *attributes) {
     if (vnode->ops && vnode->ops->set_attributes) return vnode->ops->set_attributes(vnode, attributes);
     if (!attributes_settable(vnode)) return VFS_ERROR_NOT_PERMITTED;
     vnode->permissions = (uint16_t)(attributes->permissions & VFS_PERMISSION_BITS);
@@ -88,6 +90,12 @@ int vfs_set_attributes(vnode_t *vnode, const vfs_attributes_t *attributes) {
     vnode->uid = attributes->uid;
     vnode->gid = attributes->gid;
     return 0;
+}
+
+int vfs_set_attributes(vnode_t *vnode, const vfs_attributes_t *attributes) {
+    int result = attributes_apply(vnode, attributes);
+    if (result == 0) vfs_notify_vnode(vnode, VFS_NOTIFY_ATTRIB);
+    return result;
 }
 
 /* Linux inode_init_owner: the caller's fsuid, the fsgid or the group of a set-group-ID directory. */
@@ -263,6 +271,8 @@ int vfs_mount(const char *path, vnode_t *root) {
     mount->covered       = covered;
     mount->root          = root_entry;
     mount->device_number = ROOT_DEVICE_NUMBER + (uint32_t)mount_count;
+    mount->filesystem_type  = "ramfs";
+    mount->filesystem_magic = RAMFS_MAGIC;
     mount_count++;
     root->mount = mount;
     if (!covered) root_dentry = root_entry;
@@ -271,6 +281,11 @@ int vfs_mount(const char *path, vnode_t *root) {
     serial_puts(path);
     serial_puts("\n");
     return 0;
+}
+
+void vfs_mount_describe(vnode_t *root, const char *type, uint32_t magic) {
+    root->mount->filesystem_type  = type;
+    root->mount->filesystem_magic = magic;
 }
 
 int vfs_mount_count(void) { return mount_count; }
@@ -387,6 +402,7 @@ int vfs_create(const char *path, uint32_t mode, dentry_t **out) {
         else dentry_hash(child);
     }
     if (result == 0) result = owner_apply(child->vnode, &owner);
+    if (result == 0) vfs_notify_entry(parent, VFS_NOTIFY_CREATE | vfs_notify_type_flag(child->vnode), name, 0);
     if (result == 0 && out) { *out = child; child = NULL; }
     dentry_release(child);
     dentry_release(directory);
@@ -401,17 +417,27 @@ int vfs_unlink(const char *path, int remove_directory) {
     vnode_t *parent = directory->vnode;
     if (!parent->ops || !parent->ops->unlink) result = VFS_ERROR_READ_ONLY;
     else if ((result = lookup_child(directory, name, &child)) == 0) {
+        uint32_t link_count_before = child->vnode->link_count;
         result = may_delete(parent, child->vnode);
         if (result == 0) result = mount_covering(child->vnode) ? VFS_ERROR_BUSY : parent->ops->unlink(parent, name, remove_directory);
         if (result == 0) {
             dentry_generation_advance();
             if (remove_directory) dentry_prune_children(child);
             dentry_drop_aliases_in(directory, child->vnode);
+            vfs_notify_entry(parent, VFS_NOTIFY_DELETE | vfs_notify_type_flag(child->vnode), name, 0);
+            vfs_notify_unlinked(child->vnode, link_count_before);
         }
         dentry_release(child);
     }
     dentry_release(directory);
     return result;
+}
+
+/* names[0] left old_directory and names[1] appeared in new_directory: the two events share a cookie. */
+static void rename_notify(const vnode_t *moved, vnode_t *old_directory, vnode_t *new_directory, const char *const names[2]) {
+    uint32_t cookie = vfs_notify_cookie(), type = vfs_notify_type_flag(moved);
+    vfs_notify_entry(old_directory, VFS_NOTIFY_MOVED_FROM | type, names[0], cookie);
+    vfs_notify_entry(new_directory, VFS_NOTIFY_MOVED_TO | type, names[1], cookie);
 }
 
 int vfs_rename(const char *old_path, const char *new_path) {
@@ -429,6 +455,7 @@ int vfs_rename(const char *old_path, const char *new_path) {
         if (result == 0) result = rename_permitted(old_directory, source, new_directory, target);
         if (result == 0) result = rename_directory_permitted(old_directory, source, new_directory);
         if (result == 0 && (mount_covering(source->vnode) || (target && mount_covering(target->vnode)))) result = VFS_ERROR_BUSY;
+        uint32_t target_link_count = target ? target->vnode->link_count : 0;
         if (result == 0) result = old_directory->vnode->ops->rename(old_directory->vnode, old_name, new_directory->vnode, new_name);
         if (result == 0) {
             dentry_generation_advance();
@@ -439,6 +466,9 @@ int vfs_rename(const char *old_path, const char *new_path) {
             drop_cached_child(new_directory, new_name);
             dentry_drop_aliases_in(old_directory, source->vnode);
             dentry_move(source, new_directory, new_name);
+            rename_notify(source->vnode, old_directory->vnode, new_directory->vnode, (const char *const[2]){ old_name, new_name });
+            if (target && target->vnode != source->vnode) vfs_notify_unlinked(target->vnode, target_link_count);
+            vfs_notify_self(source->vnode, VFS_NOTIFY_MOVE_SELF);
         }
     }
     dentry_release(target);
@@ -460,6 +490,7 @@ int vfs_symlink(const char *target, const char *path) {
     if (result == 0) {
         drop_cached_child(directory, name);
         if (lookup_child(directory, name, &link) == 0) result = owner_apply(link->vnode, &owner);
+        if (result == 0) vfs_notify_entry(parent, VFS_NOTIFY_CREATE, name, 0);
     }
     dentry_release(link);
     dentry_release(directory);
@@ -479,6 +510,7 @@ int vfs_truncate(vnode_t *vnode, uint64_t size) {
     int result = vnode->ops->truncate(vnode, size);
     if (result == 0 && size < old_size && vnode->ops->read_page == page_cache_read_page)
         page_cache_invalidate(vnode, size, old_size - size);
+    if (result == 0) vfs_notify_vnode(vnode, VFS_NOTIFY_MODIFY);
     return result;
 }
 

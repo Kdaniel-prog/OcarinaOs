@@ -1,4 +1,5 @@
 #include "task.h"
+#include "filesystem_information.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
@@ -12,12 +13,12 @@ static int64_t statfs_reply(vnode_t *vnode, uint64_t buffer_address) {
     int result = vfs_statistics(vnode, &statistics);
     if (result < 0 && result != VFS_ERROR_NOT_SUPPORTED) return result;
     struct statfs reply = {
-        .f_type = statistics.magic, .f_bsize = statistics.block_size, .f_blocks = statistics.blocks,
+        .f_type = statistics.magic ? statistics.magic : (vnode->mount ? vnode->mount->filesystem_magic : 0), .f_bsize = statistics.block_size, .f_blocks = statistics.blocks,
         .f_bfree = statistics.free_blocks, .f_bavail = statistics.available_blocks,
         .f_files = statistics.files, .f_ffree = statistics.free_files,
         .f_fsid = { (int32_t)vfs_device_number(vnode), 0 },
         .f_namelen = statistics.name_length_max, .f_frsize = statistics.block_size,
-        .f_flags = statistics.read_only ? ST_RDONLY : 0,
+        .f_flags = (statistics.read_only ? ST_RDONLY : 0) | linux_mount_flags(vnode->mount),
     };
     return copy_to_user(buffer_address, &reply, sizeof(reply));
 }

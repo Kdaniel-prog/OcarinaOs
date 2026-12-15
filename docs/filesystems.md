@@ -64,6 +64,17 @@ when it is linked, and each directory keeps its entries in cookie order. The `ge
 the last entry returned (plus 2, after `.` and `..`), so unlinking or creating names during a directory scan never
 skips or repeats a surviving entry, as on Linux.
 
+### Change notification (`kernel/vfs/notify.c`)
+inotify (`kernel/linux/inotify.c`) rests on a generic watch layer in the VFS, in the style of Linux fsnotify. A watch is
+attached to a vnode (`vfs_notify_watch_attach`); the vnodes with watches live in an AVL tree keyed by address, so an
+operation on a vnode nobody watches costs one tree lookup (and none while no watch exists). `vfs_create`, `vfs_unlink`,
+`vfs_rename`, `vfs_symlink`, `vfs_truncate` and `vfs_set_attributes` raise `CREATE`, `DELETE`, `MOVED_FROM`/`MOVED_TO` (one
+cookie per rename), `MODIFY`, `ATTRIB`, `DELETE_SELF`, `MOVE_SELF` on the directory and the object, and the descriptor layer
+raises `OPEN`, `ACCESS`, `MODIFY`, `CLOSE_WRITE` and `CLOSE_NOWRITE` (`fd.c`, `pread`/`pwrite`). Watches belong to a
+listener (`notify_watch_operations_t`), so a second consumer such as fanotify needs no change in the filesystems; they work
+on ramfs, ext4, FAT, exFAT and the cgroup2 filesystem alike. A removed vnode raises `DELETE_SELF` then `IGNORED` for its
+watches. The listener side (queue merge, overflow, limits) is in [linux-abi.md](linux-abi.md#inotify).
+
 ### Dentry cache
 Dentries live in a 512-bucket hash table keyed by (parent dentry, name), so repeated path walks skip the filesystem's
 directory scan (a hash lookup in ramfs, disk reads in ext4 or FAT). They come from a slab cache; names up to 31 bytes

@@ -127,7 +127,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/lib/range_tree.c \
             kernel/lib/unicode.c \
             kernel/mm/dma.c \
-            kernel/mm/reclaim.c kernel/mm/overcommit.c kernel/mm/pressure.c \
+            kernel/mm/reclaim.c kernel/mm/page_owner.c kernel/mm/overcommit.c kernel/mm/pressure.c \
             kernel/mm/swap.c kernel/mm/swap_disk.c kernel/mm/zram.c kernel/lib/lz4.c \
             kernel/mm/pmm.c \
             kernel/mm/vmm.c \
@@ -149,15 +149,20 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/syscall.c \
             kernel/linux/address_space.c \
             kernel/linux/event_syscalls.c \
+            kernel/linux/inotify.c \
             kernel/linux/filesystem_syscalls.c \
             kernel/linux/exec.c \
             kernel/linux/file_syscalls.c \
             kernel/linux/futex.c \
             kernel/linux/futex_priority_inheritance.c \
             kernel/linux/ntsync.c \
+            kernel/linux/filesystem_information.c \
             kernel/linux/cgroup.c \
             kernel/linux/cgroup_filesystem.c \
             kernel/linux/cgroup_controllers.c \
+            kernel/linux/cgroup_io.c \
+            kernel/linux/cgroup_memory.c \
+            kernel/linux/cgroup_cpuset.c \
             kernel/linux/io_uring.c \
             kernel/linux/memory_syscalls.c \
             kernel/linux/poll_syscalls.c \
@@ -185,6 +190,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/windows/nt_syscall.c \
             kernel/vfs/vfs.c \
             kernel/vfs/dentry.c \
+            kernel/vfs/notify.c \
             kernel/vfs/ramfs.c \
             kernel/vfs/devfs.c \
             kernel/vfs/procfs.c \

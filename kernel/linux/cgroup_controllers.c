@@ -1,5 +1,6 @@
 /* kernel/linux/cgroup_controllers.c — the cgroup v2 cpu and pids controllers; see docs/linux-abi.md ("cgroup v2") and docs/scheduler.md. */
 #include "cgroup_internal.h"
+#include "platform/system_timer.h"
 
 #define NICE_0_WEIGHT                1024     /* Linux scale_load_down(NICE_0_LOAD): cpu.weight 100 */
 #define CPU_WEIGHT_DEFAULT           100
@@ -107,6 +108,41 @@ void cgroup_cpu_stat_show(cgroup_t *cgroup, cgroup_text_t *text) {
     stat_line(text, "nr_bursts", 0);
     stat_line(text, "burst_usec", 0);
 }
+
+/* ── Pressure (PSI) files ───────────────────────────────────────────── */
+
+/* Linux LOAD_INT and LOAD_FRAC: a fixed-point percentage with two decimals. */
+static void percent_append(cgroup_text_t *text, uint64_t fixed) {
+    uint64_t fraction = ((fixed & (PRESSURE_FIXED_ONE - 1)) * 100) / PRESSURE_FIXED_ONE;
+    cgroup_text_append_decimal(text, fixed / PRESSURE_FIXED_ONE);
+    cgroup_text_append(text, fraction < 10 ? ".0" : ".");
+    cgroup_text_append_decimal(text, fraction);
+}
+
+/* Linux psi_show; CPU "full" is undefined for the whole system, so the root shows zeros there. */
+static void pressure_show(cgroup_t *cgroup, cgroup_text_t *text, pressure_resource_t resource) {
+    static const char *const kinds[PRESSURE_KIND_COUNT] = { "some", "full" };
+    static const char *const windows[PRESSURE_AVERAGE_COUNT] = { " avg10=", " avg60=", " avg300=" };
+    pressure_reading_t reading;
+    pressure_group_read(&cgroup->cpu.pressure, resource, system_timer_nanoseconds(), &reading);
+    for (uint32_t kind = 0; kind < PRESSURE_KIND_COUNT; kind++) {
+        int undefined = !cgroup->parent && resource == PRESSURE_CPU && kind == PRESSURE_FULL;
+        cgroup_text_append(text, kinds[kind]);
+        for (uint32_t window = 0; window < PRESSURE_AVERAGE_COUNT; window++) {
+            cgroup_text_append(text, windows[window]);
+            percent_append(text, undefined ? 0 : reading.average[kind][window]);
+        }
+        cgroup_text_append(text, " total=");
+        cgroup_text_append_decimal(text, undefined ? 0 : reading.total_microseconds[kind]);
+        cgroup_text_append(text, "\n");
+    }
+}
+
+void cgroup_io_pressure_show(cgroup_t *cgroup, cgroup_text_t *text) { pressure_show(cgroup, text, PRESSURE_IO); }
+
+void cgroup_memory_pressure_show(cgroup_t *cgroup, cgroup_text_t *text) { pressure_show(cgroup, text, PRESSURE_MEMORY); }
+
+void cgroup_cpu_pressure_show(cgroup_t *cgroup, cgroup_text_t *text) { pressure_show(cgroup, text, PRESSURE_CPU); }
 
 static void cpu_defaults(cgroup_t *cgroup) {
     weight_set(cgroup, NICE_0_WEIGHT);

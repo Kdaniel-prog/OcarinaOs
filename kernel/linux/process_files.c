@@ -9,6 +9,7 @@
 #include "../../kernel/mm/swap.h"
 #include "out_of_memory.h"
 #include "fd.h"
+#include "filesystem_information.h"
 
 #define GENERATED_FILE_CAPACITY 1024
 #define KILOBYTES_PER_PAGE      4
@@ -241,6 +242,7 @@ void linux_process_files_initialize(vnode_t *proc_directory) {
     vnode_t *pressure_directory = ramfs_mkdir(proc_directory, "pressure");
     if (pressure_directory) ramfs_create_node(pressure_directory, "memory", VFS_TYPE_REG, &pressure_node_operations, NULL);
     pressure_set_trigger_notify(pressure_notify);
+    linux_filesystem_information_initialize(proc_directory);
     vnode_t *system_directory = ramfs_child(proc_directory, "sys");
     vnode_t *vm_directory = system_directory ? ramfs_mkdir(system_directory, "vm") : NULL;
     if (!vm_directory) return;

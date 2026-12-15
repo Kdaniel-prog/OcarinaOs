@@ -3,6 +3,7 @@
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/sched/process.h"
 #include "../../kernel/linux/task.h"
+#include "../../kernel/linux/cgroup.h"
 #include "../../kernel/wayland/wayland.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/heap.h"
@@ -63,6 +64,7 @@ static void kernel_services_thread(void) {
         uint32_t services = __atomic_exchange_n(&pending_services, 0, __ATOMIC_SEQ_CST);
         if (services & KERNEL_SERVICE_REAP) release_finished_threads();
         if (services & KERNEL_SERVICE_THERMAL) thermal_poll();
+        if (services & KERNEL_SERVICE_CGROUP) cgroup_memory_dying_release();
         if (services & KERNEL_SERVICE_SOUND) sound_service();
         if (services & KERNEL_SERVICE_IO_NOTIFY) linux_wait_run_deferred();
         if (services & KERNEL_SERVICE_LOG_SCREEN) log_screen_flush();

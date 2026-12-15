@@ -41,7 +41,7 @@ static int64_t sys_sched_getaffinity(int32_t pid, uint64_t size, uint64_t mask_a
     if (size < CPU_MASK_BYTES || (size & (sizeof(uint64_t) - 1))) return -EINVAL;
     thread_t *thread = target_thread(pid);
     if (!thread) return -ESRCH;
-    uint64_t mask = thread->affinity_mask & sched_online_cpu_mask();
+    uint64_t mask = sched_thread_cpus(thread);
     return copy_to_user(mask_address, &mask, CPU_MASK_BYTES) < 0 ? -EFAULT : CPU_MASK_BYTES;
 }
 

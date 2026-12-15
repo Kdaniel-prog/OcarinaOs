@@ -15,11 +15,15 @@
 
 typedef vnode_t *(*filesystem_probe_t)(block_device_t *device);
 
-static const filesystem_probe_t probes[] = { ext2_mount, exfat_mount, ntfs_mount, fat_mount };
+typedef struct { filesystem_probe_t probe; const char *type; uint32_t magic; } filesystem_kind_t;
+static const filesystem_kind_t kinds[] = {
+    { ext2_mount, "ext4", 0xEF53 }, { exfat_mount, "exfat", 0x2011BAB0 },
+    { ntfs_mount, "ntfs", 0x5346544E }, { fat_mount, "vfat", 0x4D44 },
+};
 
 static void mount_device(vnode_t *mount_directory, block_device_t *device) {
-    for (uint64_t index = 0; index < sizeof(probes) / sizeof(probes[0]); index++) {
-        vnode_t *root = probes[index](device);
+    for (uint64_t index = 0; index < sizeof(kinds) / sizeof(kinds[0]); index++) {
+        vnode_t *root = kinds[index].probe(device);
         if (!root) continue;
         char path[MOUNT_PATH_MAXIMUM] = MOUNT_DIRECTORY;
         int length = sizeof(MOUNT_DIRECTORY) - 1;
@@ -27,8 +31,10 @@ static void mount_device(vnode_t *mount_directory, block_device_t *device) {
         path[length] = '\0';
         if (!ramfs_mkdir(mount_directory, device->name) || vfs_mount(path, root) < 0)
             serial_puts("[VFS] cannot create the mount point\n");
-        else
+        else {
+            vfs_mount_describe(root, kinds[index].type, kinds[index].magic);
             device->mounted = 1;
+        }
         return;
     }
 }

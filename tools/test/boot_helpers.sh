@@ -21,6 +21,18 @@ expect_line() {           # expect_line <log> <fixed string> <test name>
     else report FAIL "$3"; fi
 }
 
+# A check whose program prints <prefix>OK, <prefix>FAIL or <prefix>SKIP (no hardware for it): <fixed prefix>|<test name>.
+report_skippable_checks() {  # report_skippable_checks <log> <checks...>
+    local log="$1" check prefix
+    shift
+    for check in "$@"; do
+        prefix="${check%%|*}"
+        if grep -qF -- "${prefix}OK" "$log" 2>/dev/null; then report PASS "${check#*|}"
+        elif grep -qF -- "${prefix}SKIP" "$log" 2>/dev/null; then report SKIP "${check#*|} ($(grep -aF -- "${prefix}SKIP" "$log" | head -1 | sed 's/.*SKIP: //; s/\r$//'))"
+        else report FAIL "${check#*|}"; fi
+    done
+}
+
 expect_line_count() {     # expect_line_count <log> <fixed string> <minimum count> <test name>
     if [ "$(grep -cF -- "$2" "$1" 2>/dev/null)" -ge "$3" ]; then report PASS "$4"; else report FAIL "$4"; fi
 }

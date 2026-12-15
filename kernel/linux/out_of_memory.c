@@ -1,6 +1,7 @@
 /* kernel/linux/out_of_memory.c — the OOM killer: kills the process with the highest oom_score (see docs/memory.md). */
 #include "out_of_memory.h"
 #include "task.h"
+#include "cgroup.h"
 #include "../../kernel/mm/pmm.h"
 #include "../../kernel/mm/reclaim.h"
 #include "../../kernel/mm/pressure.h"
@@ -49,12 +50,26 @@ static void victim_report(linux_process_t *victim, const address_space_usage_t *
     serial_puts(" kB\n");
 }
 
-/* The process with the highest badness gets SIGKILL; its memory comes back when its address space is released. */
-static int victim_choose(void) {
+static void victim_kill(linux_process_t *victim) {
+    kill_count++;
+    cgroup_memory_oom_kill_event(victim);
+    signal_information_t information = { .code = SI_KERNEL };
+    signal_send_process(victim, SIGKILL, &information);
+}
+
+/* memory.oom.group: the victim dies with every other process of its group (the one the limit applies to, or below it). */
+static void group_kill(struct cgroup *group, linux_process_t *victim) {
+    for (linux_process_t *process = linux_process_table(); process; process = process->next_in_table)
+        if (process != victim && !process->zombie && process->address_space && cgroup_process_within(process, group)) victim_kill(process);
+}
+
+/* The process with the highest badness (inside group, or anywhere for NULL) gets SIGKILL; its memory comes back when its address space is released. */
+static int victim_choose(struct cgroup *group) {
     linux_process_t *victim = NULL;
     address_space_usage_t usage, victim_usage = { 0 };
     uint64_t highest = 0;
     for (linux_process_t *process = linux_process_table(); process; process = process->next_in_table) {
+        if (group && !cgroup_process_within(process, group)) continue;
         uint64_t points = badness(process, &usage);
         if (points <= highest) continue;
         highest = points;
@@ -64,9 +79,9 @@ static int victim_choose(void) {
     if (!victim) return 0;
     victim_report(victim, &victim_usage);
     victim_pid = linux_pid(victim);
-    kill_count++;
-    signal_information_t information = { .code = SI_KERNEL };
-    signal_send_process(victim, SIGKILL, &information);
+    victim_kill(victim);
+    struct cgroup *kill_group = cgroup_memory_oom_group(victim, group);
+    if (kill_group) group_kill(kill_group, victim);
     return 1;
 }
 
@@ -75,9 +90,9 @@ static int victim_gone(void *context) {
     return victim_pid == 0;
 }
 
-/* An allocation failed after reclaim: 1 when a victim's memory was (or may have been) freed, so the caller retries. */
-static int linux_out_of_memory(void) {
-    if (!victim_pid && !victim_choose()) return 0;
+/* An allocation failed after reclaim (in group, for a memory cgroup): 1 when a victim's memory was (or may have been) freed, so the caller retries. */
+static int out_of_memory_in(struct cgroup *group) {
+    if (!victim_pid && !victim_choose(group)) return 0;
     linux_process_t *current = linux_current_process();
     if (current && linux_pid(current) == victim_pid) return 0;   /* the victim fails and dies on its way out */
     pressure_stall_begin();
@@ -86,6 +101,10 @@ static int linux_out_of_memory(void) {
     if (!freed) victim_pid = 0;
     return 1;
 }
+
+static int linux_out_of_memory(void) { return out_of_memory_in(NULL); }
+
+int linux_out_of_memory_group(struct cgroup *group) { return out_of_memory_in(group); }
 
 void linux_out_of_memory_address_space_released(linux_process_t *process) {
     if (!victim_pid || linux_pid(process) != victim_pid) return;

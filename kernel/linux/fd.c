@@ -1,6 +1,7 @@
 #include "fd.h"
 #include "file_lock.h"
 #include "../../kernel/vfs/dentry.h"
+#include "../../kernel/vfs/notify.h"
 #include "task.h"
 #include "../../kernel/sched/sched.h"
 #include "core/console.h"
@@ -92,16 +93,22 @@ static const file_operations_t console_operations = {
 
 /* ── VFS-backed files ────────────────────────────────────────────────── */
 
+/* Linux fsnotify for an open file: its dentry names it for the watches of the parent directory. */
+void file_notify(open_file_t *file, uint32_t mask) {
+    if (file->dentry) vfs_notify_dentry(file->dentry, mask);
+    else if (file->vnode) vfs_notify_vnode(file->vnode, mask);
+}
+
 static int64_t vnode_file_read(open_file_t *file, void *buffer, uint64_t count) {
     int64_t result = vfs_read(file->vnode, buffer, file->position, count);
-    if (result > 0) file->position += (uint64_t)result;
+    if (result > 0) { file->position += (uint64_t)result; file_notify(file, VFS_NOTIFY_ACCESS); }
     return result;
 }
 
 static int64_t vnode_file_write(open_file_t *file, const void *buffer, uint64_t count) {
     if (file->status_flags & O_APPEND) file->position = file->vnode->size;
     int64_t result = vfs_write(file->vnode, buffer, file->position, count);
-    if (result > 0) file->position += (uint64_t)result;
+    if (result > 0) { file->position += (uint64_t)result; file_notify(file, VFS_NOTIFY_MODIFY); }
     return result;
 }
 
@@ -118,6 +125,7 @@ static int64_t vnode_file_ioctl(open_file_t *file, uint64_t request, uint64_t ar
 void vnode_file_release(open_file_t *file) {
     vnode_t *vnode = file->vnode;
     if (vnode->ops && vnode->ops->close && !(file->status_flags & O_PATH)) vnode->ops->close(vnode, file);
+    if (!(file->status_flags & O_PATH)) file_notify(file, (file->status_flags & O_ACCMODE) == O_RDONLY ? VFS_NOTIFY_CLOSE_NOWRITE : VFS_NOTIFY_CLOSE_WRITE);
     dentry_release(file->dentry);
     vnode_release(vnode);
 }
@@ -146,6 +154,7 @@ int open_file_from_dentry(dentry_t *dentry, uint32_t status_flags, open_file_t *
     if (result == 0) {
         dentry_retain(dentry);
         (*out)->dentry = dentry;
+        if (!(status_flags & O_PATH)) vfs_notify_dentry(dentry, VFS_NOTIFY_OPEN);
     }
     return result;
 }
