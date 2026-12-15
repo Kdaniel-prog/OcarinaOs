@@ -59,7 +59,13 @@ static int64_t sys_getpriority(int32_t which, int32_t who) {
     return NICE_TO_PRIORITY - thread->nice;
 }
 
-/* Linux set_one_prio: another user's thread needs CAP_SYS_NICE (EPERM), a lower nice value too (EACCES, RLIMIT_NICE is 0). */
+/* Linux can_nice: lowering the nice value to nice needs 20 - nice <= RLIMIT_NICE or CAP_SYS_NICE. */
+static int nice_lowering_allowed(int32_t nice) {
+    uint64_t limit = linux_current_process()->resource_limits[RLIMIT_NICE].rlim_cur;
+    return (limit == RLIM_INFINITY || (uint64_t)(20 - nice) <= limit) || credentials_capable(current_credentials(), CAP_SYS_NICE);
+}
+
+/* Linux set_one_prio: another user's thread needs CAP_SYS_NICE (EPERM), a lower nice value the RLIMIT_NICE room (EACCES). */
 static int64_t sys_setpriority(int32_t which, int32_t who, int32_t nice) {
     if (which != PRIO_PROCESS) return -EINVAL;
     thread_t *thread = target_thread(who);
@@ -68,7 +74,7 @@ static int64_t sys_setpriority(int32_t which, int32_t who, int32_t nice) {
     if (nice > SCHED_NICE_MAXIMUM) nice = SCHED_NICE_MAXIMUM;
     const credentials_t *caller = current_credentials(), *owner = thread->linux_thread->credentials;
     if (owner->uid != caller->euid && owner->euid != caller->euid && !credentials_capable(caller, CAP_SYS_NICE)) return -EPERM;
-    if (nice < thread->nice && !credentials_capable(caller, CAP_SYS_NICE)) return -EACCES;
+    if (nice < thread->nice && !nice_lowering_allowed(nice)) return -EACCES;
     sched_set_nice(thread, nice);
     return 0;
 }
@@ -76,7 +82,8 @@ static int64_t sys_setpriority(int32_t which, int32_t who, int32_t nice) {
 /* Racy on purpose: a signal that arrives just after the check is seen at the next return to user mode. */
 static int user_return_pending(thread_t *thread) {
     linux_thread_t *linux = thread->linux_thread;
-    return linux && (linux->killed || linux->process->group_exiting || signal_deliverable(linux));
+    return linux && (linux->killed || linux->process->group_exiting || signal_deliverable(linux) ||
+                     accounting_cpu_limit_state(linux->process) != CPU_LIMIT_NONE);
 }
 
 void linux_register_scheduler_syscalls(syscall_fn_t *table) {

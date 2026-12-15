@@ -3,6 +3,7 @@
 #include "cgroup.h"
 #include "process_filesystem.h"
 #include "terminal.h"
+#include "user_counts.h"
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include "platform/system_timer.h"
@@ -70,11 +71,40 @@ int linux_may_signal(linux_process_t *target) {
            sender->uid == receiver->suid || sender->uid == receiver->uid || credentials_capable(sender, CAP_KILL);
 }
 
+/* Linux: root and CAP_SYS_RESOURCE or CAP_SYS_ADMIN are not bound by RLIMIT_NPROC. */
+static int threads_unlimited(const credentials_t *credentials) {
+    return credentials->uid == 0 || credentials_capable(credentials, CAP_SYS_RESOURCE) || credentials_capable(credentials, CAP_SYS_ADMIN);
+}
+
+int linux_process_limit_check(const credentials_t *credentials, const linux_process_t *process) {
+    if (threads_unlimited(credentials)) return 0;
+    return user_threads_at_least(credentials->uid, process->resource_limits[RLIMIT_NPROC].rlim_cur) ? -EAGAIN : 0;
+}
+
+/* A setuid moves the thread to the new user's count (Linux set_user) and may leave it over that user's limit. */
+static void thread_charge_move(linux_thread_t *thread) {
+    const credentials_t *credentials = thread->credentials;
+    if (credentials->uid == thread->charged_uid || user_threads_charge(credentials->uid) < 0) return;
+    user_threads_uncharge(thread->charged_uid);
+    thread->charged_uid = credentials->uid;
+    thread->nproc_exceeded = !threads_unlimited(credentials) &&
+        user_threads_at_least(credentials->uid, thread->process->resource_limits[RLIMIT_NPROC].rlim_cur + 1);
+}
+
+int linux_exec_limit_check(void) {
+    linux_thread_t *thread = linux_current_thread();
+    if (!thread->nproc_exceeded) return 0;
+    if (user_threads_at_least(thread->charged_uid, thread->process->resource_limits[RLIMIT_NPROC].rlim_cur + 1)) return -EAGAIN;
+    thread->nproc_exceeded = 0;
+    return 0;
+}
+
 void linux_credentials_commit(credentials_t *credentials) {
     linux_thread_t *thread = linux_current_thread();
     credentials_t *old = thread->credentials;
     thread->credentials = credentials;
     credentials_put(old);
+    thread_charge_move(thread);
     linux_process_apply_memory_limits(thread->process);   /* root is not bound by RLIMIT_MEMLOCK */
 }
 
@@ -197,11 +227,12 @@ static void linux_thread_start(void) {
 }
 
 linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t *frame, credentials_t *credentials) {
+    if (user_threads_charge(credentials->uid) < 0) return NULL;
     linux_thread_t *linux = kmalloc(sizeof(linux_thread_t));
-    if (!linux) return NULL;
-    thread_t *thread = thread_create(process->process, linux_thread_start);
-    if (!thread) { kfree(linux); return NULL; }
+    thread_t *thread = linux ? thread_create(process->process, linux_thread_start) : NULL;
+    if (!thread) { kfree(linux); user_threads_uncharge(credentials->uid); return NULL; }
     memory_set(linux, 0, sizeof(linux_thread_t));
+    linux->charged_uid = credentials->uid;
     linux->thread  = thread;
     linux->process = process;
     linux->alternate_stack.ss_flags = SS_DISABLE;
@@ -247,7 +278,7 @@ static void release_address_space(linux_process_t *process) {
 
 static void process_put(linux_process_t *process) {
     if (--process->reference_count > 0) return;
-    signal_pending_clear(&process->shared_pending, process);
+    signal_pending_clear(&process->shared_pending);
     if (process->files) fd_table_release(process->files);
     release_address_space(process);
     if (process->signal_handlers) signal_handlers_release(process->signal_handlers);
@@ -269,9 +300,10 @@ void linux_process_release(linux_process_t *process) {
 /* No CPU runs the thread or has its page map loaded any more; the last thread takes the address space with it. */
 void linux_thread_release(thread_t *thread) {
     linux_process_t *process = thread->linux_thread->process;
-    signal_pending_clear(&thread->linux_thread->pending, process);
+    signal_pending_clear(&thread->linux_thread->pending);
     accounting_thread_released(process, thread->linux_thread);
     credentials_put(thread->linux_thread->credentials);
+    user_threads_uncharge(thread->linux_thread->charged_uid);
     kfree(thread->linux_thread);
     thread_destroy(thread);
     if (!process->process->threads) release_address_space(process);

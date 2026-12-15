@@ -32,6 +32,14 @@
 #define FILE_CAPACITY            16384
 #define PATH_CAPACITY            128
 #define UNPRIVILEGED_USER        1000
+#define QUEUED_SIGNAL_LIMIT      4
+#define THREAD_LIMIT             3
+#define FILE_SIZE_LIMIT          100
+#define FILE_SIZE_PATH           "/tmp/process-abi-file-size"
+#define CPU_SOFT_LIMIT_SECONDS   1
+#define CPU_HARD_LIMIT_SECONDS   3
+#define NICE_ROOM                20
+#define EXEC_PROBE_OPTION        "--exec-probe"
 
 static char detail[DETAIL_LENGTH];
 
@@ -528,10 +536,193 @@ static int proc_checks(char *program) {
            system_statistics_checks() && busybox_checks();
 }
 
+/* ── Resource limits: NPROC and SIGPENDING per user, FSIZE, CPU and NICE ── */
+
+static const char *test_program;
+
+static void set_limit(int resource, rlim_t soft, rlim_t hard) {
+    struct rlimit limit = { soft, hard };
+    setrlimit(resource, &limit);
+}
+
+static int become_unprivileged(void) {
+    return setresgid(UNPRIVILEGED_USER, UNPRIVILEGED_USER, UNPRIVILEGED_USER) == 0 &&
+           setresuid(UNPRIVILEGED_USER, UNPRIVILEGED_USER, UNPRIVILEGED_USER) == 0;
+}
+
+static int signal_queue_stage(void) {
+    if (!become_unprivileged()) return 1;
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGRTMIN);
+    sigprocmask(SIG_BLOCK, &blocked, NULL);
+    set_limit(RLIMIT_SIGPENDING, QUEUED_SIGNAL_LIMIT, QUEUED_SIGNAL_LIMIT);
+    union sigval value = { .sival_int = 1 };
+    for (int queued = 0; queued < QUEUED_SIGNAL_LIMIT; queued++)
+        if (sigqueue(getpid(), SIGRTMIN, value) != 0) return 2;
+    if (sigqueue(getpid(), SIGRTMIN, value) == 0 || errno != EAGAIN) return 3;
+    siginfo_t information;
+    if (sigwaitinfo(&blocked, &information) != SIGRTMIN) return 4;
+    return sigqueue(getpid(), SIGRTMIN, value) == 0 ? 0 : 5;
+}
+
+static void wait_byte(int descriptor) {
+    char byte;
+    if (read(descriptor, &byte, 1) < 0) _exit(1);
+}
+
+static pid_t start_holder(int release_descriptor, int writer_descriptor) {
+    pid_t holder = fork();
+    if (holder != 0) return holder;
+    close(writer_descriptor);
+    wait_byte(release_descriptor);
+    _exit(0);
+}
+
+static int fork_and_reap(void) {
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    int status;
+    return child > 0 && waitpid(child, &status, 0) == child;
+}
+
+static int thread_limit_stage(void) {
+    if (!become_unprivileged()) return 1;
+    set_limit(RLIMIT_NPROC, THREAD_LIMIT, THREAD_LIMIT);
+    int release[2];
+    if (pipe(release) != 0) return 2;
+    pid_t holders[THREAD_LIMIT - 1];
+    for (int index = 0; index < THREAD_LIMIT - 1; index++)
+        if ((holders[index] = start_holder(release[0], release[1])) < 0) return 3;
+    pid_t refused = fork();
+    if (refused == 0) _exit(0);
+    if (refused > 0 || errno != EAGAIN) return 4;
+    close(release[1]);
+    int status;
+    for (int index = 0; index < THREAD_LIMIT - 1; index++) waitpid(holders[index], &status, 0);
+    return fork_and_reap() ? 0 : 5;
+}
+
+static int root_thread_stage(void) {
+    set_limit(RLIMIT_NPROC, 1, 1);
+    return fork_and_reap() ? 0 : 1;
+}
+
+static int exec_after_setuid_stage(int report_descriptor, int release_descriptor) {
+    set_limit(RLIMIT_NPROC, 1, 1);
+    if (!become_unprivileged()) return 1;
+    execlp(test_program, test_program, EXEC_PROBE_OPTION, (char *)NULL);
+    send_byte(report_descriptor, errno == EAGAIN ? 'a' : 'b');
+    wait_byte(release_descriptor);
+    execlp(test_program, test_program, EXEC_PROBE_OPTION, (char *)NULL);
+    return errno;
+}
+
+/* A setuid into a user already at its limit lets the thread run, but execve fails until the user is below the limit again. */
+static int exec_limit_checks(void) {
+    int holder_release[2], holder_ready[2], report[2], release[2];
+    if (pipe(holder_release) || pipe(holder_ready) || pipe(report) || pipe(release)) return fail("pipe failed (%ld)", errno, 0);
+    pid_t holder = fork();
+    if (holder == 0) {
+        become_unprivileged();
+        send_byte(holder_ready[1], 'r');
+        wait_byte(holder_release[0]);
+        _exit(0);
+    }
+    wait_byte(holder_ready[0]);
+    pid_t child = fork();
+    if (child == 0) _exit(exec_after_setuid_stage(report[1], release[0]));
+    char outcome = 0;
+    if (read(report[0], &outcome, 1) != 1) outcome = 0;
+    int status;
+    kill(holder, SIGKILL);
+    waitpid(holder, &status, 0);
+    send_byte(release[1], 'g');
+    if (outcome != 'a') return fail("execve after setuid over the limit gave %ld, not EAGAIN (%ld)", outcome, 0);
+    waitpid(child, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 1 : fail("execve below the limit again failed: errno %ld (status %ld)", WEXITSTATUS(status), status);
+}
+
+static volatile sig_atomic_t file_size_signals;
+
+static void file_size_handler(int signal) { (void)signal; file_size_signals++; }
+
+static int file_size_stage(void) {
+    signal(SIGXFSZ, file_size_handler);
+    set_limit(RLIMIT_FSIZE, FILE_SIZE_LIMIT, FILE_SIZE_LIMIT);
+    char block[2 * FILE_SIZE_LIMIT];
+    memset(block, 'x', sizeof(block));
+    int descriptor = open(FILE_SIZE_PATH, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (descriptor < 0) return 1;
+    if (write(descriptor, block, sizeof(block)) != FILE_SIZE_LIMIT) return 2;
+    if (write(descriptor, block, 1) != -1 || errno != EFBIG || file_size_signals != 1) return 3;
+    if (pwrite(descriptor, block, 20, FILE_SIZE_LIMIT - 10) != 10) return 4;
+    if (ftruncate(descriptor, 2 * FILE_SIZE_LIMIT) == 0 || errno != EFBIG || file_size_signals != 2) return 5;
+    if (ftruncate(descriptor, FILE_SIZE_LIMIT / 2) != 0) return 6;
+    close(descriptor);
+    unlink(FILE_SIZE_PATH);
+    return 0;
+}
+
+static int nice_stage(void) {
+    set_limit(RLIMIT_NICE, NICE_ROOM, NICE_ROOM);
+    if (!become_unprivileged()) return 1;
+    if (setpriority(PRIO_PROCESS, 0, 10) != 0) return 2;
+    if (setpriority(PRIO_PROCESS, 0, 20 - NICE_ROOM) != 0) return 3;
+    return setpriority(PRIO_PROCESS, 0, 19 - NICE_ROOM) == -1 && errno == EACCES ? 0 : 4;
+}
+
+static int limit_child(int (*stage)(void), const char *name) {
+    pid_t child = fork();
+    if (child == 0) _exit(stage());
+    int status;
+    waitpid(child, &status, 0);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 1;
+    snprintf(detail, sizeof(detail), "RLIMIT %s: check %d failed (status %d)", name, WEXITSTATUS(status), status);
+    return 0;
+}
+
+static int cpu_report_descriptor;
+
+static void cpu_limit_handler(int signal) {
+    (void)signal;
+    send_byte(cpu_report_descriptor, 'x');
+}
+
+/* The soft limit raises SIGXCPU once per CPU second, the hard limit kills (Linux check_process_timers). */
+static int cpu_limit_checks(void) {
+    int report[2];
+    if (pipe(report) != 0) return fail("pipe failed (%ld)", errno, 0);
+    pid_t child = fork();
+    if (child == 0) {
+        cpu_report_descriptor = report[1];
+        signal(SIGXCPU, cpu_limit_handler);
+        set_limit(RLIMIT_CPU, CPU_SOFT_LIMIT_SECONDS, CPU_HARD_LIMIT_SECONDS);
+        burn(2 * CPU_HARD_LIMIT_SECONDS * NANOSECONDS_PER_SECOND);
+        _exit(1);
+    }
+    close(report[1]);
+    int status;
+    waitpid(child, &status, 0);
+    char bytes[8];
+    ssize_t signals = read(report[0], bytes, sizeof(bytes));
+    close(report[0]);
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return fail("the hard CPU limit did not kill the child: status %ld (%ld)", status, 0);
+    return signals == CPU_HARD_LIMIT_SECONDS - CPU_SOFT_LIMIT_SECONDS ? 1 : fail("SIGXCPU raised %ld times, expected %ld", signals, CPU_HARD_LIMIT_SECONDS - CPU_SOFT_LIMIT_SECONDS);
+}
+
+static int resource_limit_checks(void) {
+    return limit_child(signal_queue_stage, "SIGPENDING") && limit_child(thread_limit_stage, "NPROC") &&
+           limit_child(root_thread_stage, "NPROC root") && exec_limit_checks() &&
+           limit_child(file_size_stage, "FSIZE") && limit_child(nice_stage, "NICE") && cpu_limit_checks();
+}
+
 int main(int argc, char **argv) {
-    (void)argc;
+    if (argc > 1 && strcmp(argv[1], EXEC_PROBE_OPTION) == 0) return 0;
+    test_program = argv[0];
     report("ACCOUNTING", accounting_checks());
     report("PROC", proc_checks(argv[0]));
     report("JOBCONTROL", job_control_checks());
+    report("RLIMIT", resource_limit_checks());
     return 0;
 }

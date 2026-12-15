@@ -3,6 +3,7 @@
 #include "cpu/gdt.h"
 #include "cpu/cpu.h"
 #include "umip.h"
+#include "user_counts.h"
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/mm/heap.h"
@@ -25,7 +26,6 @@
 #define RFLAGS_ALIGNMENT_CHECK 0x40000
 #define SYSCALL_INSTRUCTION_LENGTH 2
 #define SYSCALL_NUMBER_NONE  ((uint64_t)-1)   /* frame->vector after rt_sigreturn: never restart (Linux orig_ax = -1) */
-#define SIGNAL_QUEUE_LIMIT   1024             /* queued real-time instances per process (Linux RLIMIT_SIGPENDING is per user) */
 #define SYNCHRONOUS_SIGNALS  (SIGNAL_BIT(SIGSEGV) | SIGNAL_BIT(SIGBUS) | SIGNAL_BIT(SIGILL) | SIGNAL_BIT(SIGTRAP) | \
                               SIGNAL_BIT(SIGFPE) | SIGNAL_BIT(SIGSYS))
 
@@ -89,25 +89,25 @@ static void queue_unlink(signal_pending_t *pending, queued_signal_t *previous, q
 }
 
 /* Frees every queued instance of signal (0 = of every signal). */
-static void queue_discard(signal_pending_t *pending, linux_process_t *process, int signal) {
+static void queue_discard(signal_pending_t *pending, int signal) {
     queued_signal_t *previous = NULL, *entry = pending->queue_head;
     while (entry) {
         queued_signal_t *following = entry->next;
         if (signal && entry->signal != signal) { previous = entry; entry = following; continue; }
         queue_unlink(pending, previous, entry);
+        user_signals_uncharge(entry->charged_uid);
         kfree(entry);
-        process->queued_signal_count--;
         entry = following;
     }
 }
 
-void signal_pending_clear(signal_pending_t *pending, linux_process_t *process) {
-    queue_discard(pending, process, 0);
+void signal_pending_clear(signal_pending_t *pending) {
+    queue_discard(pending, 0);
     pending->mask = 0;
 }
 
-static void pending_discard(signal_pending_t *pending, linux_process_t *process, int signal) {
-    queue_discard(pending, process, signal);
+static void pending_discard(signal_pending_t *pending, int signal) {
+    queue_discard(pending, signal);
     pending->mask &= ~SIGNAL_BIT(signal);
 }
 
@@ -119,23 +119,24 @@ static int pending_add(signal_pending_t *pending, linux_process_t *process, int 
         pending->mask |= bit;
         return 0;
     }
-    int over_limit = process->queued_signal_count >= SIGNAL_QUEUE_LIMIT && information->code <= 0;
-    queued_signal_t *entry = over_limit ? NULL : kmalloc(sizeof(queued_signal_t));
+    const credentials_t *owner = linux_process_credentials(process);
+    int charged = owner ? user_signals_charge(owner->uid, process->resource_limits[RLIMIT_SIGPENDING].rlim_cur, information->code > 0) : -ENOMEM;
+    queued_signal_t *entry = charged < 0 ? NULL : kmalloc(sizeof(queued_signal_t));
     if (!entry) {
+        if (charged == 0) user_signals_uncharge(owner->uid);
         if (information->code != SI_USER) return -EAGAIN;
         pending->mask |= bit;
         return 0;
     }
-    *entry = (queued_signal_t){ .signal = signal, .information = *information };
+    *entry = (queued_signal_t){ .signal = signal, .information = *information, .charged_uid = owner->uid };
     if (pending->queue_tail) pending->queue_tail->next = entry; else pending->queue_head = entry;
     pending->queue_tail = entry;
-    process->queued_signal_count++;
     pending->mask |= bit;
     return 0;
 }
 
 /* Linux collect_signal: the oldest instance; the bit stays set while another instance of the signal waits. */
-static void pending_take(signal_pending_t *pending, linux_process_t *process, int signal, signal_information_t *information) {
+static void pending_take(signal_pending_t *pending, int signal, signal_information_t *information) {
     pending->mask &= ~SIGNAL_BIT(signal);
     if (!real_time(signal)) { *information = pending->information[signal - 1]; return; }
     *information = (signal_information_t){ .code = SI_USER };
@@ -144,8 +145,8 @@ static void pending_take(signal_pending_t *pending, linux_process_t *process, in
     if (!entry) return;
     queue_unlink(pending, previous, entry);
     *information = entry->information;
+    user_signals_uncharge(entry->charged_uid);
     kfree(entry);
-    process->queued_signal_count--;
     for (queued_signal_t *other = pending->queue_head; other; other = other->next)
         if (other->signal == signal) { pending->mask |= SIGNAL_BIT(signal); break; }
 }
@@ -205,9 +206,9 @@ static void report_job_control(linux_process_t *process, int code, int signal) {
 static void discard_everywhere(linux_process_t *process, uint64_t mask) {
     for (int signal = 1; signal <= LINUX_SIGNAL_COUNT; signal++) {
         if (!(mask & SIGNAL_BIT(signal))) continue;
-        pending_discard(&process->shared_pending, process, signal);
+        pending_discard(&process->shared_pending, signal);
         for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
-            if (thread->linux_thread) pending_discard(&thread->linux_thread->pending, process, signal);
+            if (thread->linux_thread) pending_discard(&thread->linux_thread->pending, signal);
     }
 }
 
@@ -288,7 +289,7 @@ static int dequeue_signal(linux_thread_t *thread, uint64_t allowed, signal_infor
     uint64_t candidates = source->mask & allowed;
     if (!candidates) return 0;
     int signal = next_signal(candidates);
-    pending_take(source, thread->process, signal, information);
+    pending_take(source, signal, information);
     return signal;
 }
 
@@ -476,10 +477,25 @@ static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int fro
     }
 }
 
+/* Linux check_process_timers: the hard limit kills, the soft limit raises SIGXCPU and moves itself one second on. */
+static void cpu_limit_enforce(linux_thread_t *thread) {
+    linux_process_t *process = thread->process;
+    int state = accounting_cpu_limit_state(process);
+    if (state == CPU_LIMIT_NONE) return;
+    signal_information_t information = { .code = SI_KERNEL };
+    if (state == CPU_LIMIT_HARD) {
+        signal_send_process(process, SIGKILL, &information);
+        return;
+    }
+    process->resource_limits[RLIMIT_CPU].rlim_cur++;
+    signal_send_process(process, SIGXCPU, &information);
+}
+
 /* Runs on every return to user mode: group exit, signal handlers, syscall restart, register state check. */
 static void return_to_user(trap_frame_t *frame, int from_syscall) {
     linux_thread_t *thread = linux_current_thread();
     if (!thread) return;
+    cpu_limit_enforce(thread);
     for (;;) {
         deliver_signals(thread, frame, from_syscall);
         if (user_register_state_valid(frame)) {
@@ -594,9 +610,9 @@ static int64_t sys_rt_sigaction(uint64_t signal, uint64_t new_action, uint64_t o
         *action = requested;
         action->sa_mask &= ~UNBLOCKABLE_SIGNALS;
         if (handler_ignores(process, (int)signal)) {
-            pending_discard(&process->shared_pending, process, (int)signal);
+            pending_discard(&process->shared_pending, (int)signal);
             for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
-                pending_discard(&thread->linux_thread->pending, process, (int)signal);
+                pending_discard(&thread->linux_thread->pending, (int)signal);
         }
     }
     if (old_action && copy_to_user(old_action, &previous, sizeof(previous)) < 0) return -EFAULT;

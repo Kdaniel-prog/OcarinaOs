@@ -61,6 +61,18 @@ void accounting_process(const linux_process_t *process, accounting_totals_t *tot
     }
 }
 
+static int limit_reached(const struct rlimit *limit, uint64_t seconds) { return limit->rlim_cur != RLIM_INFINITY && seconds >= limit->rlim_cur; }
+
+int accounting_cpu_limit_state(const linux_process_t *process) {
+    const struct rlimit *limit = &process->resource_limits[RLIMIT_CPU];
+    if (limit->rlim_cur == RLIM_INFINITY) return CPU_LIMIT_NONE;
+    accounting_totals_t totals;
+    accounting_process(process, &totals);
+    uint64_t seconds = (totals.user_nanoseconds + totals.system_nanoseconds) / 1000000000ULL;
+    if (limit->rlim_max != RLIM_INFINITY && seconds >= limit->rlim_max) return CPU_LIMIT_HARD;
+    return limit_reached(limit, seconds) ? CPU_LIMIT_SOFT : CPU_LIMIT_NONE;
+}
+
 void accounting_thread_released(linux_process_t *process, linux_thread_t *thread) {
     accounting_totals_t totals;
     accounting_thread(thread, &totals);

@@ -91,6 +91,8 @@ static int64_t do_clone(const clone_request_t *request) {
     linux_process_t *parent = linux_current_process();
     if ((flags & CLONE_PARENT) && parent == linux_init_process()) return -EINVAL;   /* init has no parent to share */
     linux_thread_t *self = linux_current_thread();
+    int64_t limited = linux_process_limit_check(self->credentials, parent);
+    if (limited < 0) return limited;
     // A thread that exit_group or execve has killed must not add threads they would miss (Linux copy_process).
     if (self->killed || parent->group_exiting) return -EINTR;
     linux_process_t *target = parent;
@@ -240,6 +242,8 @@ static int64_t sys_execveat(int64_t dirfd, uint64_t path, uint64_t argv, uint64_
     if (flags & ~(uint64_t)(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) return -EINVAL;
     char resolved[VFS_PATH_MAX];
     int64_t result = linux_resolve_path((int)dirfd, path, resolved);
+    if (result < 0) return result;
+    result = linux_exec_limit_check();
     if (result < 0) return result;
     exec_arguments_t arguments;
     result = exec_arguments_copy(&arguments, argv, envp);

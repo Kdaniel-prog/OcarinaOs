@@ -33,6 +33,7 @@ typedef struct signal_information {
 typedef struct queued_signal {
     int                   signal;
     signal_information_t  information;
+    uint32_t              charged_uid;   /* the user whose RLIMIT_SIGPENDING count includes it */
     struct queued_signal *next;
 } queued_signal_t;
 
@@ -81,7 +82,6 @@ typedef struct linux_process {
     fd_table_t             *files;
     signal_handlers_t      *signal_handlers;
     signal_pending_t        shared_pending;
-    int                     queued_signal_count;   /* real-time instances of the process and its threads */
     linux_wait_queue_t      child_events;      /* wait4 sleepers */
     linux_wait_queue_t      vfork_waiters;
     linux_wait_queue_t      thread_released;   /* the reaper freed one of the threads (execve waits here) */
@@ -130,6 +130,8 @@ typedef struct futex_waiter {
 typedef struct linux_thread {
     thread_t             *thread;
     linux_process_t      *process;
+    uint32_t              charged_uid;             /* the user whose RLIMIT_NPROC count includes this thread */
+    int                   nproc_exceeded;          /* a setuid put the user over the limit: execve fails while it holds (Linux PF_NPROC_EXCEEDED) */
     uint64_t              blocked_signals;
     uint64_t              real_blocked_signals;    /* mask saved by rt_sigtimedwait: never ignored (Linux real_blocked) */
     signal_pending_t      pending;
@@ -199,7 +201,7 @@ int              signal_fatal_pending(linux_thread_t *thread);
 int              signal_send_thread(linux_thread_t *thread, int signal, const signal_information_t *information);
 int              signal_send_process(linux_process_t *process, int signal, const signal_information_t *information);
 /* Frees the queued real-time instances (thread or process teardown). */
-void             signal_pending_clear(signal_pending_t *pending, linux_process_t *process);
+void             signal_pending_clear(signal_pending_t *pending);
 /* Shutdown fallback: sends signal to every live process, as from the kernel (SI_KERNEL). */
 void             signal_send_all_processes(int signal);
 /* Kernel-originated signal to every member of a process group (the terminal driver's SIGINT, SIGHUP, SIGWINCH). */
@@ -210,6 +212,9 @@ int              signal_group_orphaned(int32_t group, int32_t session);
 int              linux_process_group_in_session(int32_t group, int32_t session);
 /* CLOSE_RANGE_UNSHARE and unshare(CLONE_FILES): a descriptor table shared with another process becomes a private copy. */
 int              linux_files_unshare(void);
+/* fork and clone: the caller has reached RLIMIT_NPROC of its real user, or an execve after setuid must wait (-EAGAIN), else 0. */
+int              linux_process_limit_check(const credentials_t *credentials, const linux_process_t *process);
+int              linux_exec_limit_check(void);
 /* The thread blocks or ignores signal: a background read or write is then not stopped (POSIX tty_check_change). */
 int              signal_blocked_or_ignored(const linux_thread_t *thread, int signal);
 /* A process became a zombie: its stop ends, and its group and its children's groups may have become orphaned

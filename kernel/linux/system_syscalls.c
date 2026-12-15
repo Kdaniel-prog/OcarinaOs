@@ -10,6 +10,7 @@ extern volatile uint64_t tick_count;
 #define TICKS_PER_SECOND  100
 #define PAGE_BYTES        4096
 #define DEFAULT_STACK_LIMIT (8ULL * 1024 * 1024)
+#define DEFAULT_QUEUE_LIMIT 32768   /* threads per user and queued signals per user; Linux scales it with RAM, docs/linux-abi.md */
 #define DEFAULT_LOCKED_MEMORY_LIMIT (8ULL * 1024 * 1024)   /* Linux MLOCK_LIMIT since 5.16 */
 #define DEFAULT_OPEN_FILES_SOFT 1024     /* Linux INR_OPEN_CUR: select()-safe */
 #define DEFAULT_OPEN_FILES_HARD 524288   /* systemd's default hard limit, what Proton's esync asks for */
@@ -62,6 +63,10 @@ void linux_resource_limits_default(struct rlimit *limits) {
     limits[RLIMIT_NOFILE] = (struct rlimit){ DEFAULT_OPEN_FILES_SOFT, DEFAULT_OPEN_FILES_HARD };
     limits[RLIMIT_STACK].rlim_cur = DEFAULT_STACK_LIMIT;
     limits[RLIMIT_MEMLOCK] = (struct rlimit){ DEFAULT_LOCKED_MEMORY_LIMIT, DEFAULT_LOCKED_MEMORY_LIMIT };
+    limits[RLIMIT_NPROC] = (struct rlimit){ DEFAULT_QUEUE_LIMIT, DEFAULT_QUEUE_LIMIT };
+    limits[RLIMIT_SIGPENDING] = (struct rlimit){ DEFAULT_QUEUE_LIMIT, DEFAULT_QUEUE_LIMIT };
+    limits[RLIMIT_NICE] = (struct rlimit){ 0, 0 };
+    limits[RLIMIT_RTPRIO] = (struct rlimit){ 0, 0 };
 }
 
 /* Linux do_prlimit checks: soft <= hard, NOFILE hard <= nr_open, a higher hard limit needs CAP_SYS_RESOURCE. */

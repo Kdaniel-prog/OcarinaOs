@@ -64,6 +64,24 @@ static int64_t chunk_write(open_file_t *file, const uint8_t *bounce, uint64_t ch
     return result;
 }
 
+/* RLIMIT_FSIZE: a write that starts at or beyond the limit raises SIGXFSZ and fails; one that crosses it is cut short (Linux generic_write_check_limits). */
+static int fsize_limit_exceeded(void) {
+    signal_information_t information = { .code = SI_KERNEL };
+    signal_send_thread(linux_current_thread(), SIGXFSZ, &information);
+    return -EFBIG;
+}
+
+static uint64_t fsize_limit(void) { return linux_current_process()->resource_limits[RLIMIT_FSIZE].rlim_cur; }
+
+static int64_t write_limit_apply(const open_file_t *file, int64_t offset, uint64_t *count) {
+    uint64_t limit = fsize_limit();
+    if (file->type != VFS_TYPE_REG || limit == RLIM_INFINITY) return 0;
+    uint64_t position = (file->status_flags & O_APPEND) ? file->vnode->size : offset >= 0 ? (uint64_t)offset : file->position;
+    if (position >= limit) return fsize_limit_exceeded();
+    if (*count > limit - position) *count = limit - position;
+    return 0;
+}
+
 /* offset < 0 uses and advances the shared file position; otherwise the position never moves (Linux pread). */
 static int64_t file_read(open_file_t *file, uint64_t user_buffer, uint64_t count, int64_t offset) {
     int allowed = file_read_allowed(file);
@@ -96,6 +114,10 @@ static int64_t file_write(open_file_t *file, uint64_t user_buffer, uint64_t coun
     if (allowed < 0) return allowed;
     if (count > MAX_RW_COUNT) count = MAX_RW_COUNT;
     if (count && !user_range_valid(user_buffer, count)) return -EFAULT;
+    if (count) {
+        int64_t limited = write_limit_apply(file, offset, &count);
+        if (limited < 0) return limited;
+    }
     uint8_t small_buffer[SMALL_TRANSFER_MAX];
     uint64_t capacity;
     uint8_t *bounce = bounce_allocate(count, small_buffer, &capacity);
@@ -678,6 +700,7 @@ static int64_t sys_ftruncate(int64_t fd, int64_t length) {
     if (!file) return -EBADF;
     if (length < 0 || !file->vnode || file->type != VFS_TYPE_REG) return -EINVAL;
     if ((file->status_flags & O_ACCMODE) == O_RDONLY) return -EINVAL;
+    if ((uint64_t)length > fsize_limit()) return fsize_limit_exceeded();
     vnode_t *vnode = file->vnode;
     vnode_retain(vnode);
     int result = vfs_truncate(vnode, (uint64_t)length);
@@ -693,6 +716,7 @@ static int64_t sys_truncate(uint64_t path_address, int64_t length) {
     result = vfs_lookup(path, &vn);
     if (result < 0) return result;
     result = vn->type == VFS_TYPE_DIR ? -EISDIR : length < 0 ? -EINVAL : vfs_permission(vn, VFS_MAY_WRITE);
+    if (result == 0 && (uint64_t)length > fsize_limit()) result = fsize_limit_exceeded();
     if (result == 0) result = vfs_truncate(vn, (uint64_t)length);
     vnode_release(vn);
     return result;

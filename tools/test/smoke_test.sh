@@ -182,6 +182,7 @@ abi_checks=(
     "OCARINA-ABI-TTY-SHELL-OK|busybox sh on a pty: ^C status 130, ^Z, jobs, bg, fg, kill of a background job"
     "OCARINA-ABI-NAMESPACES-OK|namespaces: /proc/<pid>/ns links and nsfs files, UTS and IPC through unshare, clone and setns, sethostname and setdomainname, privilege and ptrace-access checks"
     "OCARINA-ABI-JOBCONTROL-OK|job control: SIGSTOP and SIGTSTP stop every thread, WUNTRACED and WCONTINUED, SIGCHLD CLD_STOPPED and CLD_CONTINUED, SIGKILL of a stopped process, orphaned groups get SIGHUP and SIGCONT"
+    "OCARINA-ABI-RLIMIT-OK|resource limits: per-user NPROC and SIGPENDING (EAGAIN, root exempt, execve after setuid), FSIZE (SIGXFSZ, EFBIG, short write), CPU (SIGXCPU then SIGKILL), NICE"
     "OCARINA-ABI-PERMISSIONS-OK|permissions: file modes on ramfs and ext4, sticky /tmp, chmod/chown rules, access with real IDs, device node groups, read-only mappings, SO_PEERCRED and SCM_CREDENTIALS"
     "reboot: Power down|init: SIGTERM stops every process, syncs and powers off"
     "[POWER] powering off|init: SIGTERM runs the orderly power-off"

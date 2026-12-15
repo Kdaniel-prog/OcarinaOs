@@ -29,6 +29,10 @@ void accounting_user_return(struct linux_thread *thread);
 /* A page fault was resolved for thread; swap_ins is the change of the space's swap-in counter. */
 void accounting_fault(struct linux_thread *thread, uint64_t swap_ins);
 
+/* RLIMIT_CPU of process against the CPU seconds of all its threads; a soft limit is cheap to skip when it is infinite. */
+enum { CPU_LIMIT_NONE, CPU_LIMIT_SOFT, CPU_LIMIT_HARD };
+int accounting_cpu_limit_state(const struct linux_process *process);
+
 /* Totals including the run in progress. */
 void accounting_thread(const struct linux_thread *thread, accounting_totals_t *totals);
 /* Every thread of process, the ones that already exited and the space's counters included. */
