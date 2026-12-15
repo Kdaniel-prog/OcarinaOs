@@ -180,9 +180,35 @@ static int64_t files_update(io_uring_ring_t *ring, const resource_update_t *upda
 
 /* ── Fixed buffers ───────────────────────────────────────────────────── */
 
-const struct iovec *io_uring_fixed_buffer(io_uring_ring_t *ring, uint16_t index) {
+/* A request holds a reference while it transfers, so unregistering cannot unpin pages under it (Linux io_rsrc_node). */
+const io_uring_fixed_buffer_t *io_uring_fixed_buffer_acquire(io_uring_ring_t *ring, uint16_t index) {
     io_uring_buffer_table_t *table = &ring->fixed_buffers;
-    return index < table->count && table->buffers[index].iov_len ? &table->buffers[index] : NULL;
+    io_uring_fixed_buffer_t *buffer = index < table->count ? table->buffers[index] : NULL;
+    if (buffer) __atomic_fetch_add(&buffer->references, 1, __ATOMIC_RELAXED);
+    return buffer;
+}
+
+void io_uring_fixed_buffer_release(const io_uring_fixed_buffer_t *buffer) {
+    io_uring_fixed_buffer_t *mutable_buffer = (io_uring_fixed_buffer_t *)buffer;
+    if (__atomic_fetch_sub(&mutable_buffer->references, 1, __ATOMIC_ACQ_REL) != 1) return;
+    address_space_unpin(buffer->pages, buffer->page_count);
+    kfree(mutable_buffer);
+}
+
+/* A slot leaves the table: its pages stay pinned until the last request using it is done. */
+static void buffer_slot_clear(io_uring_buffer_table_t *table, uint32_t slot) {
+    io_uring_fixed_buffer_t *buffer = table->buffers[slot];
+    if (!buffer) return;
+    table->pinned_pages -= buffer->page_count;
+    table->buffers[slot] = NULL;
+    io_uring_fixed_buffer_release(buffer);
+}
+
+static void buffer_table_free(io_uring_buffer_table_t *table) {
+    for (uint32_t slot = 0; slot < table->count; slot++) buffer_slot_clear(table, slot);
+    kfree(table->buffers);
+    kfree(table->tags);
+    *table = (io_uring_buffer_table_t){ 0 };
 }
 
 /* An empty entry (no address, no length) is a free slot; a real one must lie in user space and stay below 1 GiB. */
@@ -192,15 +218,33 @@ static int buffer_validate(const struct iovec *vector) {
     return 0;
 }
 
-static int buffer_get(uint64_t address, uint32_t index, struct iovec *vector) {
-    if (copy_from_user(vector, address + (uint64_t)index * sizeof(*vector), sizeof(*vector)) < 0) return -EFAULT;
-    return buffer_validate(vector);
+static uint64_t buffer_page_count(const struct iovec *vector) {
+    return ((vector->iov_base & (USER_PAGE_SIZE - 1)) + vector->iov_len + USER_PAGE_SIZE - 1) / USER_PAGE_SIZE;
 }
 
-static void buffer_table_free(io_uring_buffer_table_t *table) {
-    kfree(table->buffers);
-    kfree(table->tags);
-    *table = (io_uring_buffer_table_t){ 0 };
+/* Linux io_sqe_buffer_register: the pages are pinned for as long as the buffer is registered; an empty entry gives NULL. */
+static int buffer_pin(io_uring_buffer_table_t *table, const struct iovec *vector, io_uring_fixed_buffer_t **buffer) {
+    *buffer = NULL;
+    if (!vector->iov_base) return 0;
+    address_space_t *space = linux_current_process()->address_space;
+    uint64_t pages = buffer_page_count(vector);
+    int error = address_space_pin_allowed(space, (table->pinned_pages + pages) * USER_PAGE_SIZE);
+    if (error) return error;
+    io_uring_fixed_buffer_t *pinned = kmalloc(sizeof(*pinned) + pages * sizeof(uint64_t));
+    if (!pinned) return -ENOMEM;
+    *pinned = (io_uring_fixed_buffer_t){ .address = vector->iov_base, .length = vector->iov_len, .page_count = pages, .references = 1 };
+    error = address_space_pin(space, vector->iov_base, pages, pinned->pages);
+    if (error) { kfree(pinned); return error; }
+    table->pinned_pages += pages;
+    *buffer = pinned;
+    return 0;
+}
+
+static int buffer_get(io_uring_buffer_table_t *table, uint64_t address, uint32_t index, io_uring_fixed_buffer_t **buffer) {
+    struct iovec vector;
+    if (copy_from_user(&vector, address + (uint64_t)index * sizeof(vector), sizeof(vector)) < 0) return -EFAULT;
+    int error = buffer_validate(&vector);
+    return error ? error : buffer_pin(table, &vector, buffer);
 }
 
 /* IORING_REGISTER_BUFFERS and BUFFERS2: iovecs_address 0 registers empty slots. */
@@ -208,13 +252,13 @@ static int64_t buffers_register(io_uring_ring_t *ring, uint64_t iovecs_address, 
     io_uring_buffer_table_t *table = &ring->fixed_buffers;
     if (table->count) return -EBUSY;
     if (!count || count > FIXED_BUFFERS_MAXIMUM) return -EINVAL;
-    table->buffers = zeroed_allocate((uint64_t)count * sizeof(struct iovec));
+    table->buffers = zeroed_allocate((uint64_t)count * sizeof(io_uring_fixed_buffer_t *));
     if (!table->buffers) return -ENOMEM;
     table->count = count;
     int error = tags_prepare(&table->tags, count, tags_address);
     for (uint32_t index = 0; !error && index < count; index++) {
         uint64_t tag;
-        error = iovecs_address ? buffer_get(iovecs_address, index, &table->buffers[index]) : 0;
+        error = iovecs_address ? buffer_get(table, iovecs_address, index, &table->buffers[index]) : 0;
         if (!error) error = tag_get(tags_address, index, &tag);
         if (!error && table->tags) table->tags[index] = tag;
     }
@@ -231,13 +275,14 @@ static int64_t buffers_update(io_uring_ring_t *ring, const resource_update_t *up
     uint32_t done = 0;
     for (; !error && done < update->count; done++) {
         uint32_t slot = update->offset + done;
-        struct iovec vector;
+        io_uring_fixed_buffer_t *buffer;
         uint64_t tag;
-        error = buffer_get(update->data, done, &vector);
+        error = buffer_get(table, update->data, done, &buffer);
         if (!error) error = tag_get(update->tags, done, &tag);
-        if (error) break;
+        if (error) { if (buffer) { table->pinned_pages -= buffer->page_count; io_uring_fixed_buffer_release(buffer); } break; }
         tag_post(ring, table->tags, slot);
-        table->buffers[slot] = vector;
+        buffer_slot_clear(table, slot);
+        table->buffers[slot] = buffer;
         if (table->tags) table->tags[slot] = tag;
     }
     return done ? (int64_t)done : error;

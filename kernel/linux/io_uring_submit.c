@@ -25,6 +25,7 @@ static io_uring_request_t *request_allocate(io_uring_ring_t *ring, io_uring_task
     request->task     = task;
     request->sequence = ring->requests_submitted++;
     request->expected = -1;
+    request->worker   = (entry->flags & IOSQE_ASYNC) != 0;
     request->ring_next = ring->requests;
     if (ring->requests) ring->requests->ring_previous = request;
     ring->requests = request;
@@ -217,8 +218,10 @@ void io_uring_request_complete(io_uring_request_t *request, int64_t result) {
     uint32_t flags = request->completion_flags;
     if (request->entry.opcode == IORING_OP_TIMEOUT && result == -ETIME) ring->counted_completions--;   /* fired timeouts do not count */
     request_unlink(request);
+    ring->worker_completion = request->worker;
     if (!skipped || failed) io_uring_completion_post(ring, user_data, (int32_t)result, flags);
     else if (request->entry.opcode == IORING_OP_TIMEOUT && result == -ETIME) ring->counted_completions++;
+    ring->worker_completion = 0;
     ring->requests_finished++;
     if (next && ((failed && !hardlink) || request->task->exiting)) chain_fail(next, skipped && failed);
     else if (next) io_uring_request_ready(next);
@@ -358,7 +361,6 @@ int64_t io_uring_submit(io_uring_ring_t *ring, uint32_t count) {
     uint32_t submitted = 0, mask = ring->submission_entry_count - 1;
     int exhausted = 0;
     chain_t chain = { 0 };
-    ring->submitting = 1;
     while (submitted < count) {
         uint32_t slot  = ring->submission_head & mask;
         uint32_t index = ring->submission_array ? __atomic_load_n(&ring->submission_array[slot], __ATOMIC_RELAXED) : slot;
@@ -370,7 +372,6 @@ int64_t io_uring_submit(io_uring_ring_t *ring, uint32_t count) {
         if (request_submit(ring, &chain, request) && !(ring->setup_flags & IORING_SETUP_SUBMIT_ALL)) break;
     }
     if (chain.head) chain_queue(ring, chain.head);
-    ring->submitting = 0;
     __atomic_store_n(&ring->shared->submission_head, ring->submission_head, __ATOMIC_RELEASE);
     return submitted || !exhausted ? (int64_t)submitted : -EAGAIN;
 }

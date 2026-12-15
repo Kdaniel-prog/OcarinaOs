@@ -17,6 +17,10 @@ void  *pmm_allocate_page(memory_tag_t tag);
 void   pmm_free(void *page);
 /* Adds a reference to an allocated page; returns 0 (and does nothing) for free pages and memory the PMM does not manage. */
 int    pmm_page_reference(uint64_t physical);
+/* A long-term pin (io_uring registered buffers): a reference that keeps fork from sharing the page; 0 when the page is free or has 255 pins. */
+int    pmm_page_pin(uint64_t physical);
+void   pmm_page_unpin(uint64_t physical);
+int    pmm_page_pinned(uint64_t physical);
 /* References held on the page; 0 for free pages and memory the PMM does not manage. */
 uint32_t pmm_page_references(uint64_t physical);
 /* Tag an allocated page is charged to, or MEMORY_TAG_COUNT for free pages and memory the PMM does not manage. */

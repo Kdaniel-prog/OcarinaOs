@@ -76,11 +76,9 @@ static int64_t chunk_write(open_file_t *file, const uint8_t *bounce, uint64_t ch
 }
 
 /* offset < 0 uses and advances the shared file position; otherwise the position never moves (Linux pread). */
-int64_t open_file_read_user(open_file_t *file, uint64_t user_buffer, uint64_t count, int64_t offset) {
+int64_t open_file_read_memory(open_file_t *file, const transfer_memory_t *memory, uint64_t count, int64_t offset) {
     int allowed = file_read_allowed(file);
     if (allowed < 0) return allowed;
-    if (count > MAX_RW_COUNT) count = MAX_RW_COUNT;
-    if (count && !user_range_valid(user_buffer, count)) return -EFAULT;
     uint8_t small_buffer[SMALL_TRANSFER_MAX];
     uint64_t capacity;
     uint8_t *bounce = bounce_allocate(count, small_buffer, &capacity);
@@ -90,7 +88,7 @@ int64_t open_file_read_user(open_file_t *file, uint64_t user_buffer, uint64_t co
         uint64_t chunk = count - (uint64_t)total < capacity ? count - (uint64_t)total : capacity;
         int64_t result = chunk_read(file, bounce, chunk, &offset);
         if (result < 0) { if (!total) total = result; break; }
-        if (copy_to_user(user_buffer + (uint64_t)total, bounce, (uint64_t)result) < 0) {
+        if (memory->copy_out(memory->context, (uint64_t)total, bounce, (uint64_t)result) < 0) {
             if (offset < 0 && file_repeats_transfer(file)) file->position -= (uint64_t)result;   /* undelivered bytes stay unread */
             if (!total) total = -EFAULT;
             break;
@@ -102,11 +100,9 @@ int64_t open_file_read_user(open_file_t *file, uint64_t user_buffer, uint64_t co
     return total;
 }
 
-int64_t open_file_write_user(open_file_t *file, uint64_t user_buffer, uint64_t count, int64_t offset) {
+int64_t open_file_write_memory(open_file_t *file, const transfer_memory_t *memory, uint64_t count, int64_t offset) {
     int allowed = file_write_allowed(file);
     if (allowed < 0) return allowed;
-    if (count > MAX_RW_COUNT) count = MAX_RW_COUNT;
-    if (count && !user_range_valid(user_buffer, count)) return -EFAULT;
     uint8_t small_buffer[SMALL_TRANSFER_MAX];
     uint64_t capacity;
     uint8_t *bounce = bounce_allocate(count, small_buffer, &capacity);
@@ -114,7 +110,7 @@ int64_t open_file_write_user(open_file_t *file, uint64_t user_buffer, uint64_t c
     int64_t total = 0;
     do {
         uint64_t chunk = count - (uint64_t)total < capacity ? count - (uint64_t)total : capacity;
-        if (copy_from_user(bounce, user_buffer + (uint64_t)total, chunk) < 0) { if (!total) total = -EFAULT; break; }
+        if (memory->copy_in(memory->context, (uint64_t)total, bounce, chunk) < 0) { if (!total) total = -EFAULT; break; }
         int64_t result = chunk_write(file, bounce, chunk, &offset);
         if (result < 0) { if (!total) total = result; break; }
         total += result;
@@ -122,6 +118,30 @@ int64_t open_file_write_user(open_file_t *file, uint64_t user_buffer, uint64_t c
     } while ((uint64_t)total < count);
     bounce_free(bounce, small_buffer);
     return total;
+}
+
+static int user_copy_out(const void *context, uint64_t position, const void *source, uint64_t count) {
+    return copy_to_user(*(const uint64_t *)context + position, source, count);
+}
+
+static int user_copy_in(const void *context, uint64_t position, void *destination, uint64_t count) {
+    return copy_from_user(destination, *(const uint64_t *)context + position, count);
+}
+
+int64_t open_file_read_user(open_file_t *file, uint64_t user_buffer, uint64_t count, int64_t offset) {
+    int allowed = file_read_allowed(file);
+    if (allowed < 0) return allowed;
+    if (count > MAX_RW_COUNT) count = MAX_RW_COUNT;
+    if (count && !user_range_valid(user_buffer, count)) return -EFAULT;
+    return open_file_read_memory(file, &(transfer_memory_t){ user_copy_out, user_copy_in, &user_buffer }, count, offset);
+}
+
+int64_t open_file_write_user(open_file_t *file, uint64_t user_buffer, uint64_t count, int64_t offset) {
+    int allowed = file_write_allowed(file);
+    if (allowed < 0) return allowed;
+    if (count > MAX_RW_COUNT) count = MAX_RW_COUNT;
+    if (count && !user_range_valid(user_buffer, count)) return -EFAULT;
+    return open_file_write_memory(file, &(transfer_memory_t){ user_copy_out, user_copy_in, &user_buffer }, count, offset);
 }
 
 /* A file reference is held for the whole call, so a close in another thread cannot free it (Linux fdget). */
@@ -187,16 +207,16 @@ static int64_t vector_transfer(int64_t fd, vector_request_t *request) {
 }
 
 static int64_t sys_readv(int64_t fd, uint64_t vector, uint64_t count) {
-    return vector_transfer(fd, &(vector_request_t){ vector, count, 0, -1 });
+    return vector_transfer(fd, &(vector_request_t){ .vector_address = vector, .count = count, .writing = 0, .offset = -1 });
 }
 static int64_t sys_writev(int64_t fd, uint64_t vector, uint64_t count) {
-    return vector_transfer(fd, &(vector_request_t){ vector, count, 1, -1 });
+    return vector_transfer(fd, &(vector_request_t){ .vector_address = vector, .count = count, .writing = 1, .offset = -1 });
 }
 static int64_t sys_preadv(int64_t fd, uint64_t vector, uint64_t count, int64_t offset) {
-    return offset < 0 ? -EINVAL : vector_transfer(fd, &(vector_request_t){ vector, count, 0, offset });
+    return offset < 0 ? -EINVAL : vector_transfer(fd, &(vector_request_t){ .vector_address = vector, .count = count, .writing = 0, .offset = offset });
 }
 static int64_t sys_pwritev(int64_t fd, uint64_t vector, uint64_t count, int64_t offset) {
-    return offset < 0 ? -EINVAL : vector_transfer(fd, &(vector_request_t){ vector, count, 1, offset });
+    return offset < 0 ? -EINVAL : vector_transfer(fd, &(vector_request_t){ .vector_address = vector, .count = count, .writing = 1, .offset = offset });
 }
 
 static int64_t positional_transfer(int64_t fd, const struct iovec *segment, int64_t offset, int writing) {

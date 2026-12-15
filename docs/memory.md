@@ -35,7 +35,7 @@ long as possible. `pmm_allocate_below(n, highest_address, tag)` serves a device'
 uses every zone, a 32-bit mask only DMA32. No ISA zone (below 16 MiB): no supported device needs one.
 
 Every page has an 8-byte `page_frame_t` in a table placed at boot in the first large usable region (about 0.2% of
-RAM): reference count, accounting tag, free-block order and flags (`FRAME_FREE`, `FRAME_RESERVED` for holes and
+RAM): reference count, accounting tag, free-block order, flags and pin count (`FRAME_FREE`, `FRAME_RESERVED` for holes and
 non-RAM). Physical page 0 is never handed out, because 0 means "out of memory". One range can be kept out before
 `pmm_init` with `pmm_reserve_before_init` (the 64 KiB ramoops region of [crash-capture.md](crash-capture.md)): its pages
 stay `FRAME_RESERVED` and the frame table is placed around it.
@@ -44,7 +44,7 @@ stay `FRAME_RESERVED` and the frame table is placed around it.
 back to the buddy lists when the last reference is gone. `pmm_page_reference(physical)` adds one to an allocated page
 and returns 0 for memory the PMM does not manage (framebuffer, MMIO), so callers can use it on any physical address.
 User mappings of device RAM (GEM buffers, `/dev/shm`) and of shared file pages take such a reference, so the owner may
-free its pages while they are still mapped. `pmm_free` of a page that is already free prints `[PMM] error: …`.
+free its pages while they are still mapped. `pmm_page_pin` / `pmm_page_unpin` add a long-term pin (a reference plus a 1-byte pin count in the frame, at most 255): fork copies a pinned private page for the child instead of sharing it copy-on-write, so the parent keeps the pinned page (io_uring registered buffers, [linux-abi.md](linux-abi.md#io_uring)). `pmm_free` of a page that is already free prints `[PMM] error: …`.
 
 **Locking.** One spinlock (`spinlock_acquire_save`, so interrupt handlers may allocate) guards the lists and counters.
 **No per-CPU page caches yet:** user code runs on every CPU, but kernel code still runs under the one kernel lock

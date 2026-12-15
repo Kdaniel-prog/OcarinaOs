@@ -139,4 +139,9 @@ int     address_space_handle_fault(address_space_t *space, uint64_t address, int
 int     address_space_swap_in_area(address_space_t *space, uint32_t area);
 /* Copies into user memory of a space that need not be active (execve stack, fork child); obeys PROT_WRITE. */
 int     address_space_write(address_space_t *space, uint64_t address, const void *data, uint64_t length);
+/* 0 when pinned_bytes more bytes stay within RLIMIT_MEMLOCK beside the mlocked ones, else -ENOMEM. */
+int     address_space_pin_allowed(address_space_t *space, uint64_t pinned_bytes);
+/* Long-term pins the pages of [address, address + page_count pages): physical[] gets their addresses; 0, -EFAULT or -ENOMEM. */
+int     address_space_pin(address_space_t *space, uint64_t address, uint64_t page_count, uint64_t *physical);
+void    address_space_unpin(const uint64_t *physical, uint64_t page_count);
 memory_region_t *address_space_find(address_space_t *space, uint64_t address);

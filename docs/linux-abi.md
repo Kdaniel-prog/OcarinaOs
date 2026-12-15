@@ -324,33 +324,52 @@ of Linux 6.18 `io_uring.h`; the private structures are in `io_uring_private.h`.
   `IORING_FILE_INDEX_ALLOC`, which returns the slot and uses a bitmap search), `CLOSE` with `file_index` empties a slot.
   A replaced or removed slot with a tag posts a CQE with the tag as `user_data` (`IORING_FEAT_RSRC_TAGS`).
 - **Buffers.** `IORING_REGISTER_BUFFERS`, `BUFFERS2`, `BUFFERS_UPDATE`, `UNREGISTER_BUFFERS` and `READ_FIXED`/`WRITE_FIXED`
-  check the range against the registered buffer; the pages are not pinned (a later `munmap` gives `-EFAULT` at use, where
-  Linux keeps the pages). `PROVIDE_BUFFERS` and `REMOVE_BUFFERS` keep per-group first-in first-out lists (an AVL tree of
+  check the range against the registered buffer. Registering pins the pages (`pmm_page_pin`: a reference plus a pin count
+  in the page frame, `address_space_pin` faults them in for writing first, bytes count against `RLIMIT_MEMLOCK` per ring) and
+  transfers go straight to the pinned pages, so a later `munmap` changes nothing, as on Linux. A fork child gets a copy of a
+  pinned private page, the parent keeps the pinned one (Linux `page_needs_cow_for_dma`). A request holds a counted
+  reference while it transfers, so unregistering cannot unpin pages under it. `PROVIDE_BUFFERS` and `REMOVE_BUFFERS` keep per-group first-in first-out lists (an AVL tree of
   groups); `IOSQE_BUFFER_SELECT` on READ and RECV takes the oldest buffer, reports it in the CQE (`IORING_CQE_F_BUFFER`,
   id in the upper 16 bits) and gives it back when the try fails or would wait; an empty group gives `-ENOBUFS`.
-- **Eventfd.** `IORING_REGISTER_EVENTFD` and `EVENTFD_ASYNC` hold one eventfd that gets a count for every posted CQE
-  (Linux coalesces a batch into one; readers see a nonzero count either way); `IORING_CQ_EVENTFD_DISABLED` in the CQ
+- **Eventfd.** `IORING_REGISTER_EVENTFD` holds one eventfd that gets a count for every posted CQE (Linux coalesces a batch
+  into one; readers see a nonzero count either way). `EVENTFD_ASYNC` signals only for CQEs of requests that complete the way
+  an io-wq worker does: `IOSQE_ASYNC` and operations that block the caller because their file has no wait queue; `IORING_CQ_EVENTFD_DISABLED` in the CQ
   flags mutes it; `UNREGISTER_EVENTFD` releases it.
 - **Completions.** A full CQ ring keeps CQEs on an overflow list (`IORING_FEAT_NODROP`, `IORING_SQ_CQ_OVERFLOW`) that
   `io_uring_enter` flushes in order; beyond 4096 waiting CQEs one is dropped and counted in `cq.overflow`, as when Linux
   cannot allocate one. `io_uring_enter` with `IORING_ENTER_GETEVENTS` sleeps on the ring's wait queue until
   `min_complete` CQEs are ready, a signal (`EINTR`) or the `EXT_ARG` timeout (`ETIME`), with the optional sigmask
   applied like `ppoll`. The ring file polls readable while CQEs or woken requests wait, writable while the SQ has room.
-- **Fork, exec, exit.** Requests belong to the process that submitted them (`io_uring_task`, created at its first
-  submission). A fork child shares the ring file and its memory but not the requests: it never runs the parent's, and
-  its own submissions are its own. When a process exits or execs, its requests complete with `-ECANCELED` (Linux does
-  that on exec; on exit Linux leaves them to the ring, where a request with no task could never run here). Closing
-  the last reference of the ring file ends the remaining requests without CQEs and releases every registered resource.
-  `IORING_SETUP_SINGLE_ISSUER` restricts submitting and registering to the creating thread (`EEXIST`).
-- **Not done (`EINVAL` or `EOPNOTSUPP`, like a kernel that predates them).** SQPOLL, IOPOLL, `SQE128`/`CQE32`,
-  `IORING_ENTER_REGISTERED_RING` and `IORING_REGISTER_RING_FDS`, personalities, restrictions, `R_DISABLED`/`ENABLE_RINGS`,
-  io-wq affinity and workers, ring-based provided buffers (`IORING_REGISTER_PBUF_RING`), `SYNC_CANCEL`, `NO_MMAP`.
-  Opcodes beyond `REMOVE_BUFFERS` (`SENDMSG`/`RECVMSG`, `OPENAT`/`OPENAT2`, `STATX`, `SPLICE`, `TEE`, `SEND_ZC`,
-  `URING_CMD`, `TIMEOUT_REMOVE`, `SHUTDOWN`, `SOCKET`, `MSG_RING`, futex and waitid ops, ...) fail the request with
-  `-EINVAL` and are not marked in the probe, as an older kernel's. `SEND`/`RECV` with a destination address
-  (`sendto` style `addr2`) and `IORING_RECVSEND_FIXED_BUF` are `-EINVAL`; the `READ`/`WRITE` flags `RWF_DSYNC`, `RWF_SYNC`
-  and `RWF_APPEND` are `-EOPNOTSUPP`. A ring cannot wait on its own descriptor (`EBADF`): its requests would keep its
-  file alive.
+- **Fork, exec, exit.** The ring file is created close-on-exec (as on Linux). Requests belong to the process that submitted
+  them (`io_uring_task`, created at its first submission). A fork child shares the ring file and its memory (the CQEs of
+  its submissions reach the parent) but not the requests: it never runs the parent's, and its own are its own. exec closes
+  the ring and cancels the process's requests (`-ECANCELED` CQEs, Linux `io_uring_task_cancel`). When a process exits its
+  requests complete with `-ECANCELED` as well; Linux leaves them to the ring, but a request whose task is gone could never
+  run here. Closing the last reference of the ring file ends the remaining requests without CQEs, drops the files they
+  hold and releases every registered resource. `IORING_SETUP_SINGLE_ISSUER` restricts submitting and registering to the
+  creating thread (`EEXIST`).
+- **What is refused, and the Linux version it follows.** The UAPI structures come from the Linux 6.18 header; behaviour
+  follows Linux 6.6, the newest kernel whose features are implemented (`NO_SQARRAY`, `ASYNC_CANCEL_OP`; `uname` reports
+  6.1). Everything else fails the way a kernel without it does, and `IORING_REGISTER_PROBE` leaves it out:
+  - opcodes: every opcode past `REMOVE_BUFFERS` and the gaps below it (`SENDMSG`, `RECVMSG`, `TIMEOUT_REMOVE`, `SYNC_FILE_RANGE`,
+    `FALLOCATE`, `OPENAT`, `OPENAT2`, `FILES_UPDATE`, `STATX`, `FADVISE`, `MADVISE`, `EPOLL_CTL`, `SPLICE`, `TEE`, `SHUTDOWN`,
+    `RENAMEAT`, `UNLINKAT`, `MKDIRAT`, `SYMLINKAT`, `LINKAT`, `MSG_RING`, `SOCKET`, `URING_CMD`, `SEND_ZC`, `SENDMSG_ZC`,
+    futex and waitid operations) complete with `-EINVAL`, as do unknown opcodes (255);
+  - setup flags: `IOPOLL`, `SQPOLL`, `SQ_AFF`, `ATTACH_WQ`, `R_DISABLED`, `SQE128`, `CQE32`, `REGISTERED_FD_ONLY` and unknown
+    bits give `-EINVAL` (so `SQ_WAKEUP`/`SQ_WAIT` never matter and no kernel thread polls a ring);
+  - register opcodes: personalities, restrictions, `ENABLE_RINGS`, `IORING_REGISTER_RING_FDS` and `IORING_ENTER_REGISTERED_RING`,
+    io-wq affinity and worker counts, ring-based provided buffers (`PBUF_RING`), `SYNC_CANCEL`, `CLOCK`, `CLONE_BUFFERS`, napi,
+    `NO_MMAP` and unknown opcodes give `-EINVAL`;
+  - SQEs: unknown `IOSQE_` bits and a personality are `-EINVAL`; `SEND`/`RECV` with a destination address (`sendto` style `addr2`)
+    and `IORING_RECVSEND_FIXED_BUF` are `-EINVAL`; the `READ`/`WRITE` flags `RWF_DSYNC`, `RWF_SYNC` and `RWF_APPEND` are
+    `-EOPNOTSUPP`; a ring cannot wait on its own descriptor (`-EBADF`), its requests would keep its file alive.
+  - Differences that are not refusals: `IOSQE_ASYNC` runs the request in the submitting process (it only marks the request
+    as a worker completion for `EVENTFD_ASYNC`); there are no io-wq workers, so an operation on a file with no wait queue
+    blocks the submitter.
+  - `OCARINA-ABI-IO-URING-REJECT-OK` checks these on OcarinaOs and the portable subset (unknown opcode, flag, setup flag,
+    register opcode) on Linux; `tools/test/io_uring_test.c` prints one `OCARINA-ABI-IO-URING-<FEATURE>-OK/FAIL/SKIP` marker
+    per feature (links, drain, link timeout, fixed files, fixed buffers, provided buffers, eventfd, multishot, cancel, fork,
+    exec, reject) and also passes on Linux 6.6.
 
 ## File locks
 Code: `kernel/linux/file_lock.c`. `fcntl` record locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`), open-file-description locks

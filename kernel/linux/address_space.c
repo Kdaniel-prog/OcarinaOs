@@ -1071,12 +1071,47 @@ int address_space_write(address_space_t *space, uint64_t address, const void *da
     return 0;
 }
 
+/* Pinned bytes count like mlocked ones against RLIMIT_MEMLOCK (Linux io_account_mem). */
+int address_space_pin_allowed(address_space_t *space, uint64_t pinned_bytes) {
+    return within_limit(space->locked_bytes, pinned_bytes, space->limits.locked) ? 0 : -ENOMEM;
+}
+
+/* Linux pin_user_pages(FOLL_WRITE | FOLL_LONGTERM): the pages are made present and private-writable, then held until pmm_page_unpin. */
+int address_space_pin(address_space_t *space, uint64_t address, uint64_t page_count, uint64_t *physical) {
+    uint64_t first = page_down(address);
+    for (uint64_t index = 0; index < page_count; index++) {
+        uint64_t page_address = first + index * USER_PAGE_SIZE;
+        uint64_t *pte = vmm_get_pte(space->pagemap, page_address, 0);
+        if (!pte || (*pte & (VMM_PRESENT | VMM_WRITABLE)) != (VMM_PRESENT | VMM_WRITABLE)) {
+            if (address_space_handle_fault(space, page_address, 1, 0) != 0) { address_space_unpin(physical, index); return -EFAULT; }
+            pte = vmm_get_pte(space->pagemap, page_address, 0);
+        }
+        physical[index] = *pte & VMM_ADDRESS_MASK;
+        if (!pmm_page_pin(physical[index])) { address_space_unpin(physical, index); return -ENOMEM; }
+    }
+    return 0;
+}
+
+void address_space_unpin(const uint64_t *physical, uint64_t page_count) {
+    for (uint64_t index = 0; index < page_count; index++) pmm_page_unpin(physical[index]);
+}
+
 /* ── fork and teardown ───────────────────────────────────────────────── */
 
 typedef struct {
     const memory_region_t *region;
     pagemap_t             *target;
 } clone_walk_t;
+
+/* A pinned page stays with the parent (the device or ring writes to it): the child gets a copy (Linux page_needs_cow_for_dma). */
+static int pinned_page_copy(const clone_walk_t *clone, uint64_t pte, uint64_t address) {
+    uint64_t copy;
+    void *page = new_page(&copy);
+    if (!page) return 0;
+    memory_copy(page, phys_to_virt(pte & VMM_ADDRESS_MASK), USER_PAGE_SIZE);
+    vmm_map_page(clone->target, address, copy, (pte & ~VMM_ADDRESS_MASK) | VMM_OWNED_PAGE);
+    return 1;
+}
 
 static void clone_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address) {
     clone_walk_t *clone = walk->context;
@@ -1088,9 +1123,10 @@ static void clone_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address
         return;
     }
     uint64_t physical = *pte & VMM_ADDRESS_MASK;
+    int private_region = clone->region->kind == REGION_ANONYMOUS || clone->region->kind == REGION_FILE_PRIVATE;
+    if (private_region && (*pte & VMM_OWNED_PAGE) && pmm_page_pinned(physical) && pinned_page_copy(clone, *pte, address)) return;
     if (*pte & VMM_OWNED_PAGE) pmm_page_reference(physical);
-    if (clone->region->kind == REGION_ANONYMOUS || clone->region->kind == REGION_FILE_PRIVATE)
-        *pte = (*pte | PTE_COPY_ON_WRITE) & ~VMM_WRITABLE;
+    if (private_region) *pte = (*pte | PTE_COPY_ON_WRITE) & ~VMM_WRITABLE;
     vmm_map_page(clone->target, address, physical, *pte & ~VMM_ADDRESS_MASK);
 }
 

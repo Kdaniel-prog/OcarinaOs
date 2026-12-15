@@ -118,6 +118,14 @@ int          file_wait_ready(open_file_t *file, int events);
 /* file_syscalls.c: one read or write between a user buffer and file; offset < 0 uses and advances the file position. */
 int64_t      open_file_read_user(open_file_t *file, uint64_t user_buffer, uint64_t count, int64_t offset);
 int64_t      open_file_write_user(open_file_t *file, uint64_t user_buffer, uint64_t count, int64_t offset);
+/* Where the bytes of a transfer live: user memory, or pinned pages (io_uring registered buffers). Positions count from the start of the buffer. */
+typedef struct transfer_memory {
+    int   (*copy_out)(const void *context, uint64_t position, const void *source, uint64_t count);   /* kernel to memory */
+    int   (*copy_in)(const void *context, uint64_t position, void *destination, uint64_t count);     /* memory to kernel */
+    const void *context;
+} transfer_memory_t;
+int64_t      open_file_read_memory(open_file_t *file, const transfer_memory_t *memory, uint64_t count, int64_t offset);
+int64_t      open_file_write_memory(open_file_t *file, const transfer_memory_t *memory, uint64_t count, int64_t offset);
 typedef struct vector_request {
     uint64_t vector_address;
     uint64_t count;

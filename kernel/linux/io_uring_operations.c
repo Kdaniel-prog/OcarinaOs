@@ -51,18 +51,10 @@ static int64_t file_offset(const io_uring_request_t *request) {
 
 /* ── Buffers: fixed, selected from a group, or the one in the entry ──── */
 
-static int fixed_buffer_resolve(const io_uring_request_t *request, user_buffer_t *buffer) {
-    const struct iovec *registered = io_uring_fixed_buffer(request->ring, request->entry.buf_index);
-    if (!registered || !registered->iov_len || buffer->address < registered->iov_base) return -EFAULT;
-    uint64_t skipped = buffer->address - registered->iov_base;
-    return skipped > registered->iov_len || buffer->length > registered->iov_len - skipped ? -EFAULT : 0;
-}
-
 /* Linux io_buffer_select: a length in the entry only shortens the selected buffer. */
 static int buffer_resolve(io_uring_request_t *request, user_buffer_t *buffer) {
     const struct io_uring_sqe *entry = &request->entry;
     *buffer = (user_buffer_t){ .address = entry->addr, .length = entry->len };
-    if (entry->opcode == IORING_OP_READ_FIXED || entry->opcode == IORING_OP_WRITE_FIXED) return fixed_buffer_resolve(request, buffer);
     if (!(entry->flags & IOSQE_BUFFER_SELECT)) return 0;
     io_uring_provided_buffer_t *selected = io_uring_buffer_select(request->ring, entry->buf_group);
     if (!selected) return -ENOBUFS;
@@ -109,6 +101,74 @@ static int64_t receive_transfer(io_uring_request_t *request, const user_buffer_t
     return socket_receive(&(socket_transfer_t){ request->file, buffer->address, buffer->length, flags });
 }
 
+/* ── Registered buffers: the transfer goes straight to the pinned pages ── */
+
+typedef struct pinned_range {
+    const io_uring_fixed_buffer_t *buffer;
+    uint64_t                       first_byte;   /* offset of the range in the first pinned page */
+} pinned_range_t;
+
+/* The pinned memory at position, at most to the end of its page: the piece length goes to *length. */
+static uint8_t *pinned_piece(const void *context, uint64_t position, uint64_t count, uint64_t *length) {
+    const pinned_range_t *range = context;
+    uint64_t byte = range->first_byte + position;
+    uint64_t in_page = byte % USER_PAGE_SIZE;
+    *length = USER_PAGE_SIZE - in_page < count ? USER_PAGE_SIZE - in_page : count;
+    return (uint8_t *)phys_to_virt(range->buffer->pages[byte / USER_PAGE_SIZE]) + in_page;
+}
+
+static int pinned_copy_out(const void *context, uint64_t position, const void *source, uint64_t count) {
+    for (uint64_t done = 0, length; done < count; done += length) {
+        uint8_t *memory = pinned_piece(context, position + done, count - done, &length);
+        memory_copy(memory, (const uint8_t *)source + done, length);
+    }
+    return 0;
+}
+
+static int pinned_copy_in(const void *context, uint64_t position, void *destination, uint64_t count) {
+    for (uint64_t done = 0, length; done < count; done += length) {
+        const uint8_t *memory = pinned_piece(context, position + done, count - done, &length);
+        memory_copy((uint8_t *)destination + done, memory, length);
+    }
+    return 0;
+}
+
+/* Linux io_import_fixed: the range must lie inside the registered buffer (-EFAULT otherwise, also for an empty slot). */
+static const io_uring_fixed_buffer_t *fixed_buffer_acquire(const io_uring_request_t *request) {
+    const struct io_uring_sqe *entry = &request->entry;
+    const io_uring_fixed_buffer_t *buffer = io_uring_fixed_buffer_acquire(request->ring, entry->buf_index);
+    if (!buffer) return NULL;
+    if (entry->addr >= buffer->address && entry->len <= buffer->length && entry->addr - buffer->address <= buffer->length - entry->len) return buffer;
+    io_uring_fixed_buffer_release(buffer);
+    return NULL;
+}
+
+/* A bad registered buffer fails at issue, before the request waits for its file. */
+static int fixed_buffer_check(const io_uring_request_t *request) {
+    uint8_t opcode = request->entry.opcode;
+    if (opcode != IORING_OP_READ_FIXED && opcode != IORING_OP_WRITE_FIXED) return 0;
+    const io_uring_fixed_buffer_t *buffer = fixed_buffer_acquire(request);
+    if (!buffer) return -EFAULT;
+    io_uring_fixed_buffer_release(buffer);
+    return 0;
+}
+
+static int64_t fixed_transfer(io_uring_request_t *request, int writing) {
+    const struct io_uring_sqe *entry = &request->entry;
+    const io_uring_fixed_buffer_t *buffer = fixed_buffer_acquire(request);
+    if (!buffer) return -EFAULT;
+    pinned_range_t range = { buffer, (buffer->address & (USER_PAGE_SIZE - 1)) + (entry->addr - buffer->address) };
+    transfer_memory_t memory = { pinned_copy_out, pinned_copy_in, &range };
+    request->expected = (int64_t)entry->len;
+    int64_t result = writing ? open_file_write_memory(request->file, &memory, entry->len, file_offset(request))
+                             : open_file_read_memory(request->file, &memory, entry->len, file_offset(request));
+    io_uring_fixed_buffer_release(buffer);
+    return result;
+}
+
+static int64_t read_fixed_attempt(io_uring_request_t *request)  { return fixed_transfer(request, 0); }
+static int64_t write_fixed_attempt(io_uring_request_t *request) { return fixed_transfer(request, 1); }
+
 static int64_t read_attempt(io_uring_request_t *request)  { return buffered_call(request, read_transfer); }
 static int64_t write_attempt(io_uring_request_t *request) { return buffered_call(request, write_transfer); }
 static int64_t receive_attempt(io_uring_request_t *request) { return buffered_call(request, receive_transfer); }
@@ -154,6 +214,7 @@ static int64_t attempt_nonblocking(io_uring_request_t *request) {
 
 /* A file that registered no wait queue cannot wake the request: the call blocks the submitter (Linux io-wq). */
 static int64_t attempt_blocking(io_uring_request_t *request) {
+    request->worker = 1;
     return result_translate(request, io_uring_operations[request->entry.opcode].attempt(request));
 }
 
@@ -207,6 +268,8 @@ static int64_t request_wait(io_uring_request_t *request) {
 /* Linux fast poll: try without sleeping, else wait on the file's queues instead of blocking the caller. */
 static int64_t transfer_issue(io_uring_request_t *request) {
     uint8_t opcode = request->entry.opcode;
+    int error = fixed_buffer_check(request);
+    if (error) return error;
     request->poll_events = io_uring_operations[opcode].poll_events;
     int poll_first = (opcode == IORING_OP_SEND || opcode == IORING_OP_RECV) && (request->entry.ioprio & IORING_RECVSEND_POLL_FIRST);
     if (!poll_first && (opcode == IORING_OP_CONNECT || (file_poll(request->file) & (int)(request->poll_events | ALWAYS_REPORTED)))) {
@@ -290,7 +353,6 @@ static int cancel_prepare(io_uring_request_t *request) {
     if (entry->flags & (IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT)) return -EINVAL;
     if (entry->off || entry->splice_fd_in || (flags & ~CANCEL_FLAGS)) return -EINVAL;
     if ((flags & (IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_OP)) && (flags & IORING_ASYNC_CANCEL_ANY)) return -EINVAL;
-    if (!(flags & IORING_ASYNC_CANCEL_FD) && entry->fd) return -EINVAL;
     return !(flags & IORING_ASYNC_CANCEL_OP) && entry->len ? -EINVAL : 0;
 }
 
@@ -435,9 +497,9 @@ const io_uring_operation_t io_uring_operations[OPERATION_COUNT] = {
                                    .attempt = vector_attempt, .issue = transfer_issue, .retry = transfer_run },
     [IORING_OP_FSYNC]          = { .needs_file = 1, .prepare = fsync_prepare, .issue = fsync_issue },
     [IORING_OP_READ_FIXED]     = { .needs_file = 1, .poll_events = POLLIN, .prepare = read_write_prepare,
-                                   .attempt = read_attempt, .issue = transfer_issue, .retry = transfer_run },
+                                   .attempt = read_fixed_attempt, .issue = transfer_issue, .retry = transfer_run },
     [IORING_OP_WRITE_FIXED]    = { .needs_file = 1, .poll_events = POLLOUT, .prepare = read_write_prepare,
-                                   .attempt = write_attempt, .issue = transfer_issue, .retry = transfer_run },
+                                   .attempt = write_fixed_attempt, .issue = transfer_issue, .retry = transfer_run },
     [IORING_OP_POLL_ADD]       = { .needs_file = 1, .prepare = poll_add_prepare, .issue = poll_add_issue, .retry = poll_add_retry },
     [IORING_OP_POLL_REMOVE]    = { .prepare = poll_remove_prepare, .issue = poll_remove_issue },
     [IORING_OP_TIMEOUT]        = { .prepare = timeout_prepare, .issue = timeout_issue, .retry = timeout_retry },

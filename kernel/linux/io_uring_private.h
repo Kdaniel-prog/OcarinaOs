@@ -73,6 +73,7 @@ typedef struct io_uring_request {
     int32_t                  failure;         /* set before issue: the chain fails with it (Linux REQ_F_FAIL) */
     uint8_t                  issued, ready, cancelable, timer_armed, in_timeout_tree, deferred;
     uint8_t                  drain, connect_in_progress, multishot;
+    uint8_t                  worker;          /* completes the way a Linux io-wq worker does: IOSQE_ASYNC, or a blocking call */
     uint64_t                 sequence;        /* requests submitted before this one, for IOSQE_IO_DRAIN */
     int64_t                  expected;        /* read/write length: less is a short transfer that breaks links */
     struct timespec          timeout_value;   /* timeouts: copied at prepare, armed at issue */
@@ -104,10 +105,19 @@ typedef struct io_uring_file_table {
     uint32_t      allocation_start, allocation_end, allocation_hint;
 } io_uring_file_table_t;
 
+/* A registered buffer: the user range requests are checked against and the physical pages pinned behind it. */
+typedef struct io_uring_fixed_buffer {
+    uint64_t address, length;
+    uint64_t page_count;
+    uint32_t references;                      /* the table's slot and every request transferring through it */
+    uint64_t pages[];
+} io_uring_fixed_buffer_t;
+
 typedef struct io_uring_buffer_table {
-    struct iovec *buffers;
-    uint64_t     *tags;
-    uint32_t      count;
+    io_uring_fixed_buffer_t **buffers;
+    uint64_t                 *tags;
+    uint64_t                  pinned_pages;
+    uint32_t                  count;
 } io_uring_buffer_table_t;
 
 typedef struct io_uring_ring {
@@ -125,8 +135,8 @@ typedef struct io_uring_ring {
     uint64_t                 requests_submitted, requests_finished;
     uint64_t                 counted_completions;   /* CQEs of operations other than timeouts */
     uint8_t                  drain_active, drain_next, drain_disabled;
-    uint8_t                  eventfd_async;   /* IORING_REGISTER_EVENTFD_ASYNC: no signal for CQEs posted while submitting */
-    uint8_t                  submitting;
+    uint8_t                  eventfd_async;   /* IORING_REGISTER_EVENTFD_ASYNC: a signal only for completions of worker requests */
+    uint8_t                  worker_completion;   /* the CQE being posted belongs to a worker request */
     linux_wait_queue_t       waiters;         /* io_uring_enter sleepers and pollers of the ring file */
     io_uring_request_t      *requests;        /* every live request */
     io_uring_request_t      *defer_first, *defer_last;   /* held back by IOSQE_IO_DRAIN */
@@ -182,7 +192,9 @@ int      io_uring_request_failed(const io_uring_request_t *request, int64_t resu
 open_file_t *io_uring_fixed_file(io_uring_ring_t *ring, uint32_t index);
 int64_t  io_uring_fixed_file_install(io_uring_ring_t *ring, open_file_t *file, uint32_t file_index);
 int64_t  io_uring_fixed_file_remove(io_uring_ring_t *ring, uint32_t slot);
-const struct iovec *io_uring_fixed_buffer(io_uring_ring_t *ring, uint16_t index);
+/* A counted reference to the registered buffer in the slot, or NULL. */
+const io_uring_fixed_buffer_t *io_uring_fixed_buffer_acquire(io_uring_ring_t *ring, uint16_t index);
+void     io_uring_fixed_buffer_release(const io_uring_fixed_buffer_t *buffer);
 io_uring_provided_buffer_t *io_uring_buffer_select(io_uring_ring_t *ring, uint16_t group);
 void     io_uring_buffer_recycle(io_uring_ring_t *ring, uint16_t group, io_uring_provided_buffer_t *buffer);
 int64_t  io_uring_buffers_provide(io_uring_ring_t *ring, const struct io_uring_sqe *entry);

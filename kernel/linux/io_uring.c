@@ -129,7 +129,7 @@ void io_uring_completion_post(io_uring_ring_t *ring, uint64_t user_data, int32_t
     if (ring->overflow_first || !completion_write(ring, &completion)) overflow_append(ring, &completion);
     ring->counted_completions++;
     uint32_t completion_flags = __atomic_load_n(&ring->shared->completion_flags, __ATOMIC_RELAXED);
-    int signal = ring->eventfd && !(completion_flags & IORING_CQ_EVENTFD_DISABLED) && !(ring->eventfd_async && ring->submitting);
+    int signal = ring->eventfd && !(completion_flags & IORING_CQ_EVENTFD_DISABLED) && (!ring->eventfd_async || ring->worker_completion);
     if (signal) eventfd_signal(ring->eventfd);
     linux_wait_queue_wake(&ring->waiters, POLLIN);
     io_uring_timeouts_flush(ring);
