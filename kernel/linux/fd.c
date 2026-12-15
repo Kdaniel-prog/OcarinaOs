@@ -126,6 +126,7 @@ static int open_file_attach(vnode_t *vnode, uint32_t status_flags, open_file_t *
         int result = vnode->ops->open(vnode, file);
         if (result < 0) { kfree(file); return result; }
     }
+    file->status_flags &= ~(uint32_t)O_NOCTTY;   /* only the open itself looks at it (Linux do_dentry_open) */
     vnode_retain(vnode);
     file->vnode = vnode;
     *out = file;

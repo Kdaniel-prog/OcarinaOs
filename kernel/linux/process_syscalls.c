@@ -5,6 +5,7 @@
 #include "../../kernel/mm/heap.h"
 #include "elf_loader.h"
 #include "cgroup.h"
+#include "terminal.h"
 #include <stddef.h>
 
 #define CLONE_ARGUMENTS_SIZE_VERSION_0 64
@@ -431,7 +432,7 @@ static int64_t sys_arch_prctl(uint64_t code, uint64_t address) {
 
 /* ── Process groups and sessions ─────────────────────────────────────── */
 
-static int group_in_session(int32_t group, int32_t session) {
+int linux_process_group_in_session(int32_t group, int32_t session) {
     for (linux_process_t *process = linux_process_table(); process; process = process->next_in_table)
         if (!process->zombie && process->process_group == group && process->session == session) return 1;
     return 0;
@@ -452,7 +453,7 @@ static int64_t sys_setpgid(int32_t pid, int32_t group) {
         return -ESRCH;
     }
     if (target->session == linux_pid(target)) return -EPERM;
-    if (group != pid && !group_in_session(group, self->session)) return -EPERM;
+    if (group != pid && !linux_process_group_in_session(group, self->session)) return -EPERM;
     target->process_group = group;
     return 0;
 }
@@ -468,6 +469,7 @@ static int64_t sys_setsid(void) {
     linux_process_t *self = linux_current_process();
     if (self->process_group == linux_pid(self)) return -EPERM;
     self->session = self->process_group = linux_pid(self);
+    terminal_process_session_started(self);
     return self->session;
 }
 

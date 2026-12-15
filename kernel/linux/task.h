@@ -69,6 +69,7 @@ typedef struct linux_process {
     int                     stop_unreported;   /* the parent's WUNTRACED wait has not collected the stop yet */
     int                     continue_unreported;   /* the same for WCONTINUED */
     linux_wait_queue_t      stop_waiters;
+    struct terminal        *terminal;          /* controlling terminal, referenced; inherited by fork, dropped by setsid */
     int                     exec_in_progress;  /* a thread is in execve and waits for the others to be freed */
     int                     child_subreaper;   /* PR_SET_CHILD_SUBREAPER: orphaned descendants are reparented here */
     int                     unkillable;        /* init: signals with the default action are dropped (Linux SIGNAL_UNKILLABLE) */
@@ -199,6 +200,14 @@ int              signal_send_process(linux_process_t *process, int signal, const
 void             signal_pending_clear(signal_pending_t *pending, linux_process_t *process);
 /* Shutdown fallback: sends signal to every live process, as from the kernel (SI_KERNEL). */
 void             signal_send_all_processes(int signal);
+/* Kernel-originated signal to every member of a process group (the terminal driver's SIGINT, SIGHUP, SIGWINCH). */
+void             signal_send_group(int32_t group, int signal);
+/* POSIX orphaned process group: no member has a parent in another group of the same session. */
+int              signal_group_orphaned(int32_t group, int32_t session);
+/* Some live process of the session is in the group (the terminal foreground group and setpgid must stay inside the session). */
+int              linux_process_group_in_session(int32_t group, int32_t session);
+/* The thread blocks or ignores signal: a background read or write is then not stopped (POSIX tty_check_change). */
+int              signal_blocked_or_ignored(const linux_thread_t *thread, int signal);
 /* A process became a zombie: its stop ends, and its group and its children's groups may have become orphaned
    (first_orphan heads the list of orphan_count children just reparented). */
 void             signal_process_exited(linux_process_t *process, linux_process_t *first_orphan, int orphan_count);

@@ -1,6 +1,7 @@
 /* kernel/linux/process_information.c — the text of /proc/<pid>/{stat,statm,status,limits,comm,cmdline,environ,maps,oom_*}; see docs/linux-abi.md ("proc"). */
 #include "process_filesystem.h"
 #include "out_of_memory.h"
+#include "terminal.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/vfs/dentry.h"
 #include "platform/system_timer.h"
@@ -84,8 +85,8 @@ void process_information_stat(const process_view_t *view, text_t *text) {
     stat_append_signed(text, process->parent ? linux_pid(process->parent) : 0);
     stat_append_signed(text, process->process_group);
     stat_append_signed(text, process->session);
-    stat_append_number(text, 0);                                             /* tty_nr */
-    stat_append_signed(text, -1);                                            /* tpgid */
+    stat_append_number(text, terminal_process_device(process));              /* tty_nr */
+    stat_append_signed(text, terminal_process_foreground_group(process));   /* tpgid */
     stat_append_number(text, 0);                                             /* flags */
     stat_append_number(text, own.minor_faults);
     stat_append_number(text, process->children.minor_faults);

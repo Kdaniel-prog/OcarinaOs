@@ -2,6 +2,7 @@
 #include "out_of_memory.h"
 #include "cgroup.h"
 #include "process_filesystem.h"
+#include "terminal.h"
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include "platform/system_timer.h"
@@ -161,6 +162,7 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         parent->first_child   = linux;
         linux->process_group  = parent->process_group;
         linux->session        = parent->session;
+        terminal_process_forked(linux, parent);
         linux->umask          = parent->umask;
         linux->execution_domain = parent->execution_domain;
         linux->no_network     = parent->no_network;
@@ -255,6 +257,7 @@ static void process_put(linux_process_t *process) {
 
 void linux_process_release(linux_process_t *process) {
     process_filesystem_process_reaped(process);
+    terminal_process_released(process);
     cgroup_process_reap(process);
     unlink_child(process);
     table_unlink(process);
@@ -344,6 +347,7 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
     process->wait_status = wait_status;
     process->zombie      = 1;
     signal_process_exited(process, first_orphan, orphan_count);
+    terminal_process_exited(process);
     cgroup_process_exit(process);
     linux_release_vfork_parent(process);
     notify_parent(process);

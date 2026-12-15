@@ -397,7 +397,9 @@ static int pipe_text_arrived(int descriptor, char expected) {
     return poll(&watch, 1, 3000) == 1 && read(descriptor, &received, 1) == 1 && received == expected;
 }
 
-static void hangup_handler(int signal) { (void)signal; }
+static volatile sig_atomic_t hangup_received;
+
+static void hangup_handler(int signal) { (void)signal; hangup_received = 1; }
 
 static void send_byte(int descriptor, char value) {
     if (write(descriptor, &value, 1) != 1) _exit(1);
@@ -418,7 +420,7 @@ static int orphaned_group_checks(void) {
             sigaction(SIGHUP, &action, NULL);
             raise(SIGTSTP);
             send_byte(notify[1], 'C');
-            pause();
+            while (!hangup_received) pause();
             send_byte(notify[1], 'H');
             _exit(0);
         }
@@ -434,8 +436,30 @@ static int orphaned_group_checks(void) {
          : fail("orphaned group: stopped by SIGTSTP %ld, then continued by SIGHUP and SIGCONT (%ld)", ok, 0);
 }
 
+/* A sleeping system call interrupted by a stop restarts after SIGCONT and still ends at a later fatal signal. */
+static int restart_after_stop_checks(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        struct timespec duration = { .tv_sec = 60 };
+        nanosleep(&duration, NULL);
+        _exit(0);
+    }
+    int status;
+    usleep(100000);
+    kill(child, SIGSTOP);
+    if (waitpid(child, &status, WUNTRACED) != child || !WIFSTOPPED(status)) return fail("sleeping child did not stop: status %ld (%ld)", status, 0);
+    kill(child, SIGCONT);
+    if (waitpid(child, &status, WCONTINUED) != child || !WIFCONTINUED(status)) return fail("sleeping child did not continue: status %ld (%ld)", status, 0);
+    usleep(100000);
+    if (waitpid(child, &status, WNOHANG) != 0) return fail("a sleeping system call ended with the stop: status %ld (%ld)", status, 0);
+    kill(child, SIGINT);
+    long start = now_nanoseconds(CLOCK_MONOTONIC);
+    if (waitpid(child, &status, 0) != child || !WIFSIGNALED(status) || WTERMSIG(status) != SIGINT) return fail("SIGINT after a restart: status %ld (%ld)", status, 0);
+    return now_nanoseconds(CLOCK_MONOTONIC) - start < 5 * NANOSECONDS_PER_SECOND ? 1 : fail("SIGINT after a restart took %ld ns (%ld)", now_nanoseconds(CLOCK_MONOTONIC) - start, 0);
+}
+
 static int job_control_checks(void) {
-    return stop_and_continue_checks() && orphaned_group_checks();
+    return stop_and_continue_checks() && orphaned_group_checks() && restart_after_stop_checks();
 }
 
 /* ── /proc/stat, /proc/uptime and busybox ps and top ─────────────────── */

@@ -259,7 +259,7 @@ static int64_t sys_openat(int64_t dirfd, uint64_t path_address, uint64_t flags, 
     else if (!(flags & O_PATH) && !created) result = vfs_permission(vn, open_access_mask(access, flags));
     if (result == 0 && (flags & O_TRUNC) && vn->type == VFS_TYPE_REG && access != O_RDONLY) result = vfs_truncate(vn, 0);
     open_file_t *file = NULL;
-    uint32_t status = (uint32_t)flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_PATH | O_DIRECTORY);
+    uint32_t status = (uint32_t)flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_PATH | O_DIRECTORY | O_NOCTTY);
     if (result == 0) result = open_file_from_dentry(dentry, status, &file);
     dentry_release(dentry);
     if (result < 0) return result;

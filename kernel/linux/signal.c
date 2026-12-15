@@ -668,6 +668,11 @@ static int64_t sys_rt_sigsuspend(uint64_t mask, uint64_t set_size) {
     return -EINTR;
 }
 
+static int64_t sys_pause(void) {
+    while (linux_sleep(0) != WAIT_INTERRUPTED) { }
+    return -EINTR;
+}
+
 /* Linux real_blocked: the waited-for signals are unblocked for the wait, and the old mask keeps them from being ignored. */
 static int64_t end_timed_wait(linux_thread_t *thread, int64_t result) {
     thread->blocked_signals = thread->real_blocked_signals;
@@ -807,6 +812,18 @@ void signal_process_exited(linux_process_t *process, linux_process_t *first_orph
         orphaned_group_hangup(child->process_group, child->session);
 }
 
+void signal_send_group(int32_t group, int signal) {
+    signal_information_t information = { .code = SI_KERNEL };
+    for (linux_process_t *member = linux_process_table(); member; member = member->next_in_table)
+        if (!member->zombie && member->process_group == group) signal_send_process(member, signal, &information);
+}
+
+int signal_group_orphaned(int32_t group, int32_t session) { return group_orphaned(group, session); }
+
+int signal_blocked_or_ignored(const linux_thread_t *thread, int signal) {
+    return (thread->blocked_signals & SIGNAL_BIT(signal)) || action_of(thread->process, signal)->sa_handler == SIG_IGN;
+}
+
 void signal_send_all_processes(int signal) {
     signal_information_t information = { .code = SI_KERNEL };
     for (linux_process_t *target = linux_process_table(); target; target = target->next_in_table)
@@ -876,6 +893,7 @@ void linux_register_signal_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 13,  sys_rt_sigaction);
     SYSCALL(table, 14,  sys_rt_sigprocmask);
     SYSCALL(table, 15,  sys_rt_sigreturn);
+    SYSCALL(table, 34,  sys_pause);
     SYSCALL(table, 62,  sys_kill);
     SYSCALL(table, 127, sys_rt_sigpending);
     SYSCALL(table, 128, sys_rt_sigtimedwait);

@@ -12,6 +12,7 @@
 #include "sched/sched.h"
 #include "linux/wait.h"
 #include "linux/ntsync.h"
+#include "linux/pseudoterminal.h"
 #include "device/device.h"
 #include <stdint.h>
 
@@ -404,6 +405,7 @@ void devfs_init(vnode_t *dev_dir) {
     }
 
     ntsync_create_device_node(dev_dir);
+    pseudoterminal_initialize(dev_dir);
 
     /* /dev/shm — shared memory objects (Phase M3) */
     g_shm_dir = ramfs_set_access(ramfs_mkdir(dev_dir, "shm"), SHM_DIRECTORY_MODE, 0);
