@@ -150,17 +150,17 @@ static int clone_body(void) {
 
 static int visible_body(void) {
     long parent_ipc = inode_of("ipc", getpid());
-    int pipe_descriptors[2];
-    REQUIRE(1, pipe(pipe_descriptors) == 0);
+    int ready_pipe[2], release_pipe[2];
+    REQUIRE(1, pipe(ready_pipe) == 0 && pipe(release_pipe) == 0);
     pid_t child = fork();
     if (child == 0) {
         unshare(CLONE_NEWIPC | CLONE_NEWUTS);
         char ready = 'r';
-        if (write(pipe_descriptors[1], &ready, 1) != 1 || read(pipe_descriptors[0], &ready, 1) != 1) _exit(1);
+        if (write(ready_pipe[1], &ready, 1) != 1 || read(release_pipe[0], &ready, 1) != 1) _exit(1);
         _exit(0);
     }
     char ready;
-    REQUIRE(2, read(pipe_descriptors[0], &ready, 1) == 1);
+    REQUIRE(2, read(ready_pipe[0], &ready, 1) == 1);
     long child_ipc = inode_of("ipc", child), child_uts = inode_of("uts", child);
     REQUIRE(3, child_ipc > 0 && child_ipc != parent_ipc && child_uts > 0 && child_uts != (long)UTS_INITIAL_INODE);
     int descriptor = open("/proc/self/ns/uts", O_RDONLY);
@@ -169,7 +169,7 @@ static int visible_body(void) {
     int foreign = open(name, O_RDONLY);
     REQUIRE(4, foreign >= 0 && descriptor >= 0 && setns(foreign, CLONE_NEWUTS) == 0 && inode_of("uts", getpid()) == child_uts);
     REQUIRE(5, setns(descriptor, 0) == 0 && inode_of("uts", getpid()) == (long)UTS_INITIAL_INODE);
-    REQUIRE(6, write(pipe_descriptors[1], &ready, 1) == 1);
+    REQUIRE(6, write(release_pipe[1], &ready, 1) == 1);
     int status;
     REQUIRE(7, waitpid(child, &status, 0) == child && WEXITSTATUS(status) == 0);
     snprintf(name, sizeof(name), "/proc/%d/ns/uts", child);
