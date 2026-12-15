@@ -231,7 +231,7 @@ their creator's credentials.
   child called `execve`, `EPERM` across sessions, for a session leader, or for a group that does not exist in the
   session). `prlimit64` on another process needs all its real, effective and saved IDs equal to the caller's real ones,
   or `CAP_SYS_RESOURCE`. `sched_setaffinity` and `setpriority` on another user's thread need `CAP_SYS_NICE` (`EPERM`),
-  and lowering a nice value needs it too (`EACCES`, as `RLIMIT_NICE` is 0). `reboot` needs `CAP_SYS_BOOT`,
+  and lowering a nice value needs it too, or room in `RLIMIT_NICE` (`EACCES`). `/proc/<pid>/{environ,maps,exe,cwd,root,fd,fdinfo,ns/*}` need ptrace read access (same IDs, or `CAP_SYS_PTRACE`: `EACCES`). `RLIMIT_NPROC` does not bind uid 0, `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN`. `unshare`, `setns` and `clone` with a namespace flag, `sethostname` and `setdomainname` need `CAP_SYS_ADMIN` (`EPERM`) ([process-management.md](process-management.md)). Pty slaves are `0620` owned by the opener with group `tty` (5). `reboot` needs `CAP_SYS_BOOT`,
   `clock_settime`/`settimeofday`/`adjtimex` `CAP_SYS_TIME`, network interface changes and netlink multicast groups
   `CAP_NET_ADMIN`, DRM master without having been master before `CAP_SYS_ADMIN`.
 - No user namespaces yet (SEC-12): every ID is a global kernel ID.
