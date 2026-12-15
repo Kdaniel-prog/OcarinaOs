@@ -230,7 +230,7 @@ void linux_register_scheduler_syscalls(syscall_fn_t *table);
 void linux_register_io_uring_syscalls(syscall_fn_t *table);
 void linux_register_credential_syscalls(syscall_fn_t *table);
 void linux_register_cgroup_syscalls(syscall_fn_t *table);
-void linux_register_filesystem_information_syscalls(syscall_fn_t *table);
+void linux_register_inotify_syscalls(syscall_fn_t *table);
 
 /* prctl takes five arguments; the credential options live in credential_syscalls.c (-EINVAL for unknown options). */
 typedef struct prctl_arguments { uint64_t option, argument2, argument3, argument4, argument5; } prctl_arguments_t;

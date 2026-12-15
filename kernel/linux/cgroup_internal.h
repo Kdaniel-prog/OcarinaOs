@@ -9,9 +9,14 @@
 #define CGROUP_LIMIT_MAXIMUM   UINT64_MAX   /* written and shown as "max" */
 #define CGROUP_FILE_NOT_ON_ROOT 0x1
 #define CGROUP_FILE_NOTIFIES    0x2   /* open files poll POLLPRI when the content changed since they read it (kernfs notify) */
+#define CGROUP_FILE_SLOT_SHIFT  8     /* the cgroup_notify_slot_t of a notifying file, in the bits above the flags */
+#define CGROUP_FILE_NOTIFY(slot) (CGROUP_FILE_NOTIFIES | ((slot) << CGROUP_FILE_SLOT_SHIFT))
 #define CGROUP_FILE_DELEGATED   0x4   /* owned by the cgroup directory's owner, so a delegatee may write it */
 
 typedef enum { CGROUP_CONTROLLER_CPU, CGROUP_CONTROLLER_IO, CGROUP_CONTROLLER_PIDS, CGROUP_CONTROLLER_COUNT } cgroup_controller_index_t;
+
+/* Files that report changes to pollers and inotify: cgroup.events, and later memory.events. */
+typedef enum { CGROUP_NOTIFY_EVENTS, CGROUP_NOTIFY_COUNT } cgroup_notify_slot_t;
 
 typedef struct cgroup cgroup_t;
 
@@ -35,6 +40,8 @@ typedef struct cgroup_file {
     void      (*show)(cgroup_t *cgroup, cgroup_text_t *text);
     int       (*write)(cgroup_t *cgroup, char *command);
 } cgroup_file_t;
+
+static inline cgroup_notify_slot_t cgroup_file_slot(const cgroup_file_t *file) { return (cgroup_notify_slot_t)(file->flags >> CGROUP_FILE_SLOT_SHIFT); }
 
 /* A controller (Linux cgroup_subsys): its files appear in a cgroup once the parent's cgroup.subtree_control enables it. */
 typedef struct cgroup_controller {
@@ -88,8 +95,9 @@ struct cgroup {
     sched_group_t        cpu;                /* cpu.stat always; cpu.weight and cpu.max with the cpu controller */
     cgroup_pids_t        pids;
     cgroup_io_t          io;
-    linux_wait_queue_t   event_waiters;      /* pollers of cgroup.events */
-    uint64_t             events_generation;  /* counts changes of cgroup.events */
+    linux_wait_queue_t   event_waiters;      /* pollers of the notifying files */
+    uint64_t             notify_generation[CGROUP_NOTIFY_COUNT];   /* counts the changes of each notifying file */
+    vnode_t             *notify_vnode[CGROUP_NOTIFY_COUNT];        /* its live vnode, so inotify watches stay on one object; not referenced */
     linux_wait_queue_t   freeze_waiters;     /* threads parked by cgroup.freeze */
     uint32_t             freezing;           /* cgroup.freeze set here or in an ancestor: threads park at their next return to user mode */
     int                  freeze_requested;   /* cgroup.freeze of this cgroup itself */
@@ -114,8 +122,8 @@ int       cgroup_rename(cgroup_t *cgroup, const char *name);
 const cgroup_t *cgroup_common_ancestor(const cgroup_t *first, const cgroup_t *second);
 /* Delegation: whether the caller may move process into destination (Linux cgroup_procs_write_permission). */
 int       cgroup_migration_permitted(const linux_process_t *process, const cgroup_t *destination);
-/* Wakes the pollers of cgroup.events: its content changed. */
-void      cgroup_events_changed(cgroup_t *cgroup);
+/* The content of a notifying file changed: wakes its pollers and raises IN_MODIFY on its vnode. */
+void      cgroup_notify(cgroup_t *cgroup, cgroup_notify_slot_t slot);
 /* Directory vnode freed: the cgroup goes too once nothing references it. */
 void      cgroup_directory_released(cgroup_t *cgroup);
 

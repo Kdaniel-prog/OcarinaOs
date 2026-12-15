@@ -148,6 +148,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/syscall.c \
             kernel/linux/address_space.c \
             kernel/linux/event_syscalls.c \
+            kernel/linux/inotify.c \
             kernel/linux/filesystem_syscalls.c \
             kernel/linux/exec.c \
             kernel/linux/file_syscalls.c \
@@ -185,6 +186,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/windows/nt_syscall.c \
             kernel/vfs/vfs.c \
             kernel/vfs/dentry.c \
+            kernel/vfs/notify.c \
             kernel/vfs/ramfs.c \
             kernel/vfs/devfs.c \
             kernel/vfs/procfs.c \

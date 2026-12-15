@@ -172,6 +172,13 @@ void cgroup_directory_initialize(cgroup_t *cgroup) {
 }
 
 static int file_node_create(vnode_t *directory, const cgroup_file_t *file, vnode_t **out) {
+    cgroup_t *cgroup = directory->private;
+    int notifies = (file->flags & CGROUP_FILE_NOTIFIES) != 0;
+    if (notifies && cgroup->notify_vnode[cgroup_file_slot(file)]) {   /* one live vnode per notifying file keeps inotify watches on it */
+        vnode_retain(cgroup->notify_vnode[cgroup_file_slot(file)]);
+        *out = cgroup->notify_vnode[cgroup_file_slot(file)];
+        return 0;
+    }
     cgroup_file_node_t *node = kmalloc(sizeof(cgroup_file_node_t));
     if (!node) return VFS_ERROR_NO_MEMORY;
     memory_set(node, 0, sizeof(cgroup_file_node_t));
@@ -186,6 +193,7 @@ static int file_node_create(vnode_t *directory, const cgroup_file_t *file, vnode
     node->cgroup = directory->private;
     node->file   = file;
     cgroup_get(node->cgroup);
+    if (notifies) cgroup->notify_vnode[cgroup_file_slot(file)] = &node->vnode;
     vnode_retain(&node->vnode);
     *out = &node->vnode;
     return 0;
@@ -305,7 +313,7 @@ static int file_open(vnode_t *vnode, open_file_t *file) {
     if (!(node->file->flags & CGROUP_FILE_NOTIFIES)) return 0;
     uint64_t *seen = kmalloc(sizeof(*seen));
     if (!seen) return -ENOMEM;
-    *seen = node->cgroup->events_generation;
+    *seen = node->cgroup->notify_generation[cgroup_file_slot(node->file)];
     file->private_data = seen;
     file->operations = &notifying_operations;
     return 0;
@@ -360,6 +368,8 @@ static int file_truncate(vnode_t *vnode, uint64_t size) { (void)vnode; (void)siz
 static void file_release(vnode_t *vnode) {
     if (!vnode_release_finish(vnode)) return;
     cgroup_file_node_t *node = vnode->private;
+    cgroup_notify_slot_t slot = cgroup_file_slot(node->file);
+    if (node->cgroup->notify_vnode[slot] == vnode) node->cgroup->notify_vnode[slot] = NULL;
     cgroup_put(node->cgroup);
     kfree(node);
 }
@@ -379,7 +389,7 @@ static vnode_ops_t file_operations = {
 /* kernfs notify: a change since the file last read from offset 0 makes it POLLPRI | POLLERR; the wake-up comes from the cgroup. */
 static int64_t notifying_read(open_file_t *file, void *buffer, uint64_t count) {
     const cgroup_file_node_t *node = file->vnode->private;
-    if (file->position == 0) *(uint64_t *)file->private_data = node->cgroup->events_generation;
+    if (file->position == 0) *(uint64_t *)file->private_data = node->cgroup->notify_generation[cgroup_file_slot(node->file)];
     int64_t result = vfs_read(file->vnode, buffer, file->position, count);
     if (result > 0) file->position += (uint64_t)result;
     return result;
@@ -388,7 +398,7 @@ static int64_t notifying_read(open_file_t *file, void *buffer, uint64_t count) {
 static int notifying_poll(open_file_t *file, poll_table_t *table) {
     const cgroup_file_node_t *node = file->vnode->private;
     poll_wait(table, &node->cgroup->event_waiters);
-    int changed = *(uint64_t *)file->private_data != node->cgroup->events_generation;
+    int changed = *(uint64_t *)file->private_data != node->cgroup->notify_generation[cgroup_file_slot(node->file)];
     return POLLIN | (changed ? POLLPRI | POLLERR : 0);
 }
 

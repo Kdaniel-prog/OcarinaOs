@@ -141,6 +141,8 @@ abi_checks=(
     "OCARINA-ABI-FUTEX-WAITV-OK|Linux ABI: futex_waitv errors, 64 threads waiting on 8 words each"
     "OCARINA-ABI-PI-FUTEX-OK|Linux ABI: PI futex lock, trylock, timeout and hand-off, requeue PI, PTHREAD_PRIO_INHERIT and robust owner death"
     "OCARINA-ABI-NTSYNC-OK|Linux ABI: /dev/ntsync semaphores, mutexes, events, WAIT_ANY/WAIT_ALL and alerts (Linux selftest cases)"
+    "OCARINA-ABI-INOTIFY-OK|Linux ABI: inotify on ramfs, ext4 and FAT: directory and file events, rename cookies, ONESHOT, MASK_ADD, MASK_CREATE, FIONREAD, queue overflow"
+    "OCARINA-ABI-CGROUP-INOTIFY-OK|Linux ABI: inotify IN_MODIFY on cgroup.events when it changes, DELETE_SELF when the cgroup is removed"
     "OCARINA-ABI-CGROUP-OK|Linux ABI: cgroup v2 at /sys/fs/cgroup: hierarchy, cpu.weight/cpu.max throttling, pids.max, cgroup.kill, CLONE_INTO_CGROUP"
     "OCARINA-ABI-FILESYSTEM-OK|Linux ABI: statfs and fstatfs on ext4, FAT32 and ramfs, sendfile, copy_file_range, fallocate, posix_fadvise"
     "OCARINA-ABI-IO-URING-OK|Linux ABI: io_uring rings, file/pipe/socket operations, poll, timeouts, CQ overflow"

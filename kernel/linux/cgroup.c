@@ -1,5 +1,6 @@
 /* kernel/linux/cgroup.c — cgroup v2 core: the hierarchy, membership, task charges and the cgroup.* files; see docs/linux-abi.md ("cgroup v2"). */
 #include "cgroup_internal.h"
+#include "../../kernel/vfs/notify.h"
 #include "../../kernel/mm/heap.h"
 #include "credentials.h"
 
@@ -154,15 +155,18 @@ int cgroup_remove(cgroup_t *parent, const char *name) {
         ancestor->descendant_count--;
         ancestor->dying_descendant_count++;
     }
+    for (uint32_t slot = 0; slot < CGROUP_NOTIFY_COUNT; slot++)   /* the interface files go with the cgroup: watchers see DELETE_SELF and IGNORED */
+        if (cgroup->notify_vnode[slot]) vfs_notify_unlinked(cgroup->notify_vnode[slot], 1);
     cgroup_put(cgroup);
     return 0;
 }
 
 /* ── Membership and task charges ─────────────────────────────────────── */
 
-void cgroup_events_changed(cgroup_t *cgroup) {
-    cgroup->events_generation++;
+void cgroup_notify(cgroup_t *cgroup, cgroup_notify_slot_t slot) {
+    cgroup->notify_generation[slot]++;
     linux_wait_queue_wake_deferred(&cgroup->event_waiters, POLLPRI);
+    if (cgroup->notify_vnode[slot]) vfs_notify_vnode(cgroup->notify_vnode[slot], VFS_NOTIFY_MODIFY);
 }
 
 /* cgroup.events "populated" changes where a count leaves or reaches zero. */
@@ -170,7 +174,7 @@ static void populated_adjust(cgroup_t *cgroup, int delta) {
     for (; cgroup; cgroup = cgroup->parent) {
         int was_populated = cgroup->populated_count != 0;
         cgroup->populated_count = (uint32_t)((int)cgroup->populated_count + delta);
-        if (was_populated != (cgroup->populated_count != 0)) cgroup_events_changed(cgroup);
+        if (was_populated != (cgroup->populated_count != 0)) cgroup_notify(cgroup, CGROUP_NOTIFY_EVENTS);
     }
 }
 
@@ -179,7 +183,7 @@ static void frozen_refresh_one(cgroup_t *cgroup) {
     int frozen = cgroup->freezing && cgroup->task_count - cgroup->zombie_task_count == cgroup->parked_count;
     if (frozen == cgroup->frozen) return;
     cgroup->frozen = frozen;
-    cgroup_events_changed(cgroup);
+    cgroup_notify(cgroup, CGROUP_NOTIFY_EVENTS);
 }
 
 static void frozen_refresh(cgroup_t *cgroup) {
@@ -583,7 +587,7 @@ const cgroup_file_t cgroup_core_files[] = {
     { "cgroup.threads",          CGROUP_FILE_DELEGATED,   threads_show,             threads_write },
     { "cgroup.controllers",      0,                       controllers_show,         NULL },
     { "cgroup.subtree_control",  CGROUP_FILE_DELEGATED,   subtree_control_show,     subtree_control_write },
-    { "cgroup.events",           CGROUP_FILE_NOT_ON_ROOT | CGROUP_FILE_NOTIFIES, events_show, NULL },
+    { "cgroup.events",           CGROUP_FILE_NOT_ON_ROOT | CGROUP_FILE_NOTIFY(CGROUP_NOTIFY_EVENTS), events_show, NULL },
     { "cgroup.max.descendants",  0,                       maximum_descendants_show, maximum_descendants_write },
     { "cgroup.max.depth",        0,                       maximum_depth_show,       maximum_depth_write },
     { "cgroup.stat",             0,                       stat_show,                NULL },

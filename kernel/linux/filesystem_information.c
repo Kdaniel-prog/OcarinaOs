@@ -7,65 +7,18 @@
 #include "../../kernel/mm/heap.h"
 
 #define LISTING_CAPACITY        (VFS_MOUNT_MAX * (VFS_PATH_MAX + 256))
-#define NAME_LENGTH_MAXIMUM     255
-#define BLOCK_SIZE              4096
-#define ANONYMOUS_INODE_MAGIC   0x09041934
 #define MOUNT_FLAG_NOSUID       2          /* ST_NOSUID */
 #define MOUNT_FLAG_NODEV        4
 #define MOUNT_FLAG_NOEXEC       8
 #define MOUNT_FLAG_RELATIME     0x1000
 #define MOUNT_IDENTIFIER_FIRST  22         /* Linux numbers the first mounts after the early boot ones */
 
-/* x86_64 struct statfs; the filesystems here keep no free-space counters, so the block fields stay zero. */
-struct statfs {
-    int64_t  f_type, f_bsize, f_blocks, f_bfree, f_bavail, f_files, f_ffree;
-    int32_t  f_fsid[2];
-    int64_t  f_namelen, f_frsize, f_flags, f_spare[4];
-};
-
 /* Pseudo filesystems are nosuid, nodev and noexec like Linux kernfs; the flags show in statfs and in the options. */
 static int pseudo_filesystem(const mount_t *mount) { return text_equal(mount->filesystem_type, "cgroup2"); }
 
-static int64_t mount_flags(const mount_t *mount) {
+int64_t linux_mount_flags(const mount_t *mount) {
+    if (!mount) return 0;
     return pseudo_filesystem(mount) ? MOUNT_FLAG_NOSUID | MOUNT_FLAG_NODEV | MOUNT_FLAG_NOEXEC | MOUNT_FLAG_RELATIME : MOUNT_FLAG_RELATIME;
-}
-
-static void statfs_fill(struct statfs *result, const mount_t *mount) {
-    memory_set(result, 0, sizeof(*result));
-    result->f_type    = mount ? mount->filesystem_magic : ANONYMOUS_INODE_MAGIC;
-    result->f_bsize   = BLOCK_SIZE;
-    result->f_frsize  = BLOCK_SIZE;
-    result->f_namelen = NAME_LENGTH_MAXIMUM;
-    if (mount) {
-        result->f_flags   = mount_flags(mount);
-        result->f_fsid[0] = (int32_t)mount->device_number;
-    }
-}
-
-static int64_t sys_statfs(uint64_t path_address, uint64_t result_address) {
-    char path[VFS_PATH_MAX];
-    int result = linux_resolve_path(AT_FDCWD, path_address, path);
-    if (result < 0) return result;
-    vnode_t *vnode;
-    result = vfs_lookup(path, &vnode);
-    if (result < 0) return result;
-    struct statfs information;
-    statfs_fill(&information, vnode->mount);
-    vnode_release(vnode);
-    return copy_to_user(result_address, &information, sizeof(information));
-}
-
-static int64_t sys_fstatfs(int64_t descriptor, uint64_t result_address) {
-    open_file_t *file = fd_get(linux_current_process()->files, (int)descriptor);
-    if (!file) return -EBADF;
-    struct statfs information;
-    statfs_fill(&information, file->vnode ? file->vnode->mount : NULL);
-    return copy_to_user(result_address, &information, sizeof(information));
-}
-
-void linux_register_filesystem_information_syscalls(syscall_fn_t *table) {
-    SYSCALL(table, 137, sys_statfs);
-    SYSCALL(table, 138, sys_fstatfs);
 }
 
 /* ── /proc/self/mountinfo and /proc/mounts ───────────────────────────── */

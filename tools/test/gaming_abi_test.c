@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -1340,6 +1341,233 @@ static void test_filesystem_calls(void) {
     report("FILESYSTEM", checks_passed);
 }
 
+/* ── inotify: events of a directory and of files, flags, limits, overflow ── */
+
+#define INOTIFY_ALL_EVENTS     0xFFF
+#define INOTIFY_BUFFER_BYTES   65536
+#define INOTIFY_EVENT_CAPACITY 64
+#define INOTIFY_NAME_CAPACITY  32
+#define INOTIFY_QUEUE_LIMIT    16384
+#define INOTIFY_FLOOD_ROUNDS   9000
+#define INOTIFY_PATH_CAPACITY  (PATH_MAX + 64)
+
+typedef struct { int wd; uint32_t mask, cookie; char name[INOTIFY_NAME_CAPACITY]; } seen_event_t;
+
+/* Reads every queued event without blocking; returns how many. */
+static int inotify_drain(int inotify, seen_event_t *events, int capacity) {
+    static char buffer[INOTIFY_BUFFER_BYTES];
+    int count = 0;
+    for (ssize_t length; count < capacity && (length = read(inotify, buffer, sizeof(buffer))) > 0;) {
+        for (ssize_t offset = 0; offset < length && count < capacity; count++) {
+            const struct inotify_event *event = (const struct inotify_event *)(buffer + offset);
+            events[count] = (seen_event_t){ .wd = event->wd, .mask = event->mask, .cookie = event->cookie };
+            snprintf(events[count].name, sizeof(events[count].name), "%s", event->len ? event->name : "");
+            offset += (ssize_t)(sizeof(*event) + event->len);
+        }
+    }
+    return count;
+}
+
+static int event_matches(const seen_event_t *event, int wd, uint32_t mask, const char *name) {
+    return event->wd == wd && event->mask == mask && strcmp(event->name, name) == 0;
+}
+
+typedef struct { uint32_t mask; const char *name; } expected_event_t;
+
+/* The events since the last call are exactly the given (mask, name) pairs in order. */
+static int events_are(int inotify, int wd, const expected_event_t *expected, int expected_count) {
+    seen_event_t events[INOTIFY_EVENT_CAPACITY];
+    int count = inotify_drain(inotify, events, INOTIFY_EVENT_CAPACITY);
+    if (count != expected_count) return 0;
+    for (int index = 0; index < count; index++) if (!event_matches(&events[index], wd, expected[index].mask, expected[index].name)) return 0;
+    return 1;
+}
+
+#define EVENTS_ARE(inotify, wd, ...) \
+    ({ const expected_event_t expected[] = { __VA_ARGS__ }; \
+       events_are((inotify), (wd), expected, (int)(sizeof(expected) / sizeof(expected[0]))); })
+
+static int inotify_arguments_rejected(void) {
+    int inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC), plain = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
+    char byte;
+    int rejected = inotify >= 0 && read(inotify, &byte, 1) == -1 && errno == EAGAIN;
+    rejected &= inotify_init1(0x40000000) == -1 && errno == EINVAL;
+    rejected &= inotify_add_watch(-1, "/tmp", IN_MODIFY) == -1 && errno == EBADF;
+    rejected &= inotify_add_watch(plain, "/tmp", IN_MODIFY) == -1 && errno == EINVAL;
+    rejected &= inotify_add_watch(inotify, "/tmp", 0) == -1 && errno == EINVAL;
+    rejected &= inotify_add_watch(inotify, "/tmp", IN_MODIFY | IN_MASK_ADD | IN_MASK_CREATE) == -1 && errno == EINVAL;
+    rejected &= inotify_add_watch(inotify, "/tmp/ocarina-missing", IN_MODIFY) == -1 && errno == ENOENT;
+    rejected &= inotify_add_watch(inotify, "/proc/self/cgroup", IN_MODIFY | IN_ONLYDIR) == -1 && errno == ENOTDIR;
+    rejected &= inotify_rm_watch(inotify, 12345) == -1 && errno == EINVAL;
+    close(plain);
+    close(inotify);
+    return rejected;
+}
+
+/* One directory watch sees every kind of change to a file and a subdirectory in it. */
+static int inotify_directory_events(const char *directory) {
+    char file[INOTIFY_PATH_CAPACITY], renamed[INOTIFY_PATH_CAPACITY], subdirectory[INOTIFY_PATH_CAPACITY];
+    snprintf(file, sizeof(file), "%s/watched.txt", directory);
+    snprintf(renamed, sizeof(renamed), "%s/renamed.txt", directory);
+    snprintf(subdirectory, sizeof(subdirectory), "%s/subdirectory", directory);
+    int inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int wd = inotify >= 0 ? inotify_add_watch(inotify, directory, INOTIFY_ALL_EVENTS) : -1;
+    int passed = wd > 0;
+    int descriptor = open(file, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    passed &= descriptor >= 0 && EVENTS_ARE(inotify, wd, { IN_CREATE, "watched.txt" }, { IN_OPEN, "watched.txt" });
+    passed &= write(descriptor, "x", 1) == 1 && EVENTS_ARE(inotify, wd, { IN_MODIFY, "watched.txt" });
+    passed &= close(descriptor) == 0 && EVENTS_ARE(inotify, wd, { IN_CLOSE_WRITE, "watched.txt" });
+    descriptor = open(file, O_RDONLY);
+    char byte;
+    passed &= descriptor >= 0 && read(descriptor, &byte, 1) == 1 && close(descriptor) == 0;
+    passed &= EVENTS_ARE(inotify, wd, { IN_OPEN, "watched.txt" }, { IN_ACCESS, "watched.txt" }, { IN_CLOSE_NOWRITE, "watched.txt" });
+    passed &= truncate(file, 0) == 0 && EVENTS_ARE(inotify, wd, { IN_MODIFY, "watched.txt" });
+    passed &= rename(file, renamed) == 0;
+    seen_event_t moves[INOTIFY_EVENT_CAPACITY];
+    int move_count = inotify_drain(inotify, moves, INOTIFY_EVENT_CAPACITY);
+    passed &= move_count == 2 && event_matches(&moves[0], wd, IN_MOVED_FROM, "watched.txt") && event_matches(&moves[1], wd, IN_MOVED_TO, "renamed.txt");
+    passed &= move_count == 2 && moves[0].cookie != 0 && moves[0].cookie == moves[1].cookie;
+    passed &= unlink(renamed) == 0 && EVENTS_ARE(inotify, wd, { IN_DELETE, "renamed.txt" });
+    passed &= mkdir(subdirectory, 0755) == 0 && EVENTS_ARE(inotify, wd, { IN_CREATE | IN_ISDIR, "subdirectory" });
+    passed &= rmdir(subdirectory) == 0 && EVENTS_ARE(inotify, wd, { IN_DELETE | IN_ISDIR, "subdirectory" });
+    close(inotify);
+    return passed;
+}
+
+/* A watch on one file: attribute change, repeated events merge, rename, then deletion ends the watch. */
+static int inotify_file_events(const char *directory) {
+    char file[INOTIFY_PATH_CAPACITY], renamed[INOTIFY_PATH_CAPACITY];
+    snprintf(file, sizeof(file), "%s/single.txt", directory);
+    snprintf(renamed, sizeof(renamed), "%s/moved.txt", directory);
+    int descriptor = open(file, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int wd = inotify_add_watch(inotify, file, IN_MODIFY | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF);
+    int passed = descriptor >= 0 && wd > 0;
+    passed &= write(descriptor, "a", 1) == 1 && write(descriptor, "b", 1) == 1 && EVENTS_ARE(inotify, wd, { IN_MODIFY, "" });   /* merged */
+    if (chmod(file, 0600) == 0) passed &= EVENTS_ARE(inotify, wd, { IN_ATTRIB, "" });
+    passed &= rename(file, renamed) == 0 && EVENTS_ARE(inotify, wd, { IN_MOVE_SELF, "" });
+    passed &= unlink(renamed) == 0 && EVENTS_ARE(inotify, wd, { IN_DELETE_SELF, "" }, { IN_IGNORED, "" });
+    passed &= inotify_rm_watch(inotify, wd) == -1 && errno == EINVAL;
+    close(descriptor);
+    close(inotify);
+    return passed;
+}
+
+/* IN_ONESHOT, IN_MASK_ADD, IN_MASK_CREATE, rm_watch, a short buffer, FIONREAD and poll. */
+static int inotify_flag_cases(const char *directory) {
+    char file[INOTIFY_PATH_CAPACITY];
+    snprintf(file, sizeof(file), "%s/flags.txt", directory);
+    int descriptor = open(file, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int once = inotify_add_watch(inotify, file, IN_MODIFY | IN_ONESHOT);
+    int passed = descriptor >= 0 && once > 0;
+    passed &= write(descriptor, "a", 1) == 1 && pwrite(descriptor, "b", 1, 1) == 1;
+    passed &= EVENTS_ARE(inotify, once, { IN_MODIFY, "" }, { IN_IGNORED, "" });
+    int watch = inotify_add_watch(inotify, file, IN_ACCESS);
+    passed &= watch > 0 && inotify_add_watch(inotify, file, IN_MODIFY | IN_MASK_CREATE) == -1 && errno == EEXIST;
+    passed &= inotify_add_watch(inotify, file, IN_MODIFY | IN_MASK_ADD) == watch;
+    char byte;
+    passed &= pwrite(descriptor, "c", 1, 0) == 1 && pread(descriptor, &byte, 1, 0) == 1;
+    passed &= EVENTS_ARE(inotify, watch, { IN_MODIFY, "" }, { IN_ACCESS, "" });
+    passed &= inotify_add_watch(inotify, file, IN_MODIFY) == watch && pread(descriptor, &byte, 1, 0) == 1;   /* replaced mask: no IN_ACCESS */
+    passed &= pwrite(descriptor, "d", 1, 0) == 1;
+    struct pollfd poller = { .fd = inotify, .events = POLLIN };
+    int queued_bytes = 0;
+    passed &= poll(&poller, 1, 0) == 1 && ioctl(inotify, FIONREAD, &queued_bytes) == 0 && queued_bytes == (int)sizeof(struct inotify_event);
+    char small[sizeof(struct inotify_event) - 1];
+    passed &= read(inotify, small, sizeof(small)) == -1 && errno == EINVAL;
+    passed &= EVENTS_ARE(inotify, watch, { IN_MODIFY, "" });
+    passed &= inotify_rm_watch(inotify, watch) == 0 && EVENTS_ARE(inotify, watch, { IN_IGNORED, "" });
+    close(descriptor);
+    close(inotify);
+    unlink(file);
+    return passed;
+}
+
+/* More events than the queue holds end in one IN_Q_OVERFLOW with watch descriptor -1. */
+static int inotify_overflow(const char *directory) {
+    char file[INOTIFY_PATH_CAPACITY];
+    snprintf(file, sizeof(file), "%s/flood.txt", directory);
+    int descriptor = open(file, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int wd = inotify_add_watch(inotify, file, IN_MODIFY | IN_ACCESS);
+    int passed = descriptor >= 0 && wd > 0;
+    char byte = 'f';
+    for (int round = 0; passed && round < INOTIFY_FLOOD_ROUNDS; round++) passed = pwrite(descriptor, &byte, 1, 0) == 1 && pread(descriptor, &byte, 1, 0) == 1;
+    static seen_event_t flood[INOTIFY_QUEUE_LIMIT + 8];
+    int count = inotify_drain(inotify, flood, INOTIFY_QUEUE_LIMIT + 8);
+    passed &= count == INOTIFY_QUEUE_LIMIT + 1 && flood[count - 1].mask == IN_Q_OVERFLOW && flood[count - 1].wd == -1;
+    close(descriptor);
+    close(inotify);
+    unlink(file);
+    return passed;
+}
+
+static int inotify_volume_cases(const char *volume) {
+    char directory[INOTIFY_PATH_CAPACITY];
+    snprintf(directory, sizeof(directory), "%s/ocarina-inotify", volume);
+    if (mkdir(directory, 0755) != 0 && errno != EEXIST) return failed("mkdir of the inotify test directory");
+    int passed = inotify_directory_events(directory) && inotify_file_events(directory) && inotify_flag_cases(directory);
+    if (!passed) failed(volume);
+    rmdir(directory);
+    return passed;
+}
+
+static void test_inotify(void) {
+    int passed = inotify_arguments_rejected();
+    if (!passed) failed("argument errors");
+    for (unsigned index = 0; passed && index < sizeof(volumes) / sizeof(volumes[0]); index++) passed = inotify_volume_cases(volumes[index].directory);
+    if (passed && !(passed = inotify_overflow("/tmp"))) failed("queue overflow");
+    report("INOTIFY", passed);
+}
+
+/* ── inotify on cgroup.events: IN_MODIFY when it changes, DELETE_SELF with the cgroup ── */
+
+#define CGROUP_WATCHED CGROUP_ROOT "/ocarina-inotify"
+
+static int event_present(const seen_event_t *events, int count, int wd, uint32_t mask, const char *name) {
+    for (int index = 0; index < count; index++) if (event_matches(&events[index], wd, mask, name)) return 1;
+    return 0;
+}
+
+static int inotify_wait_readable(int inotify) {
+    struct pollfd poller = { .fd = inotify, .events = POLLIN };
+    return poll(&poller, 1, EVENT_WAIT_MILLISECONDS) == 1;
+}
+
+static int cgroup_events_inotify(void) {
+    int inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (mkdir(CGROUP_WATCHED, 0755) != 0 || inotify < 0) return failed("mkdir of the watched cgroup");
+    int file_wd = inotify_add_watch(inotify, CGROUP_WATCHED "/cgroup.events", IN_MODIFY | IN_DELETE_SELF);
+    int directory_wd = inotify_add_watch(inotify, CGROUP_WATCHED, IN_MODIFY);
+    if (file_wd <= 0 || directory_wd <= 0) return failed("watches on cgroup.events and its cgroup");
+    pid_t child = fork();
+    if (child == 0) { pause(); _exit(0); }
+    char text[16];
+    snprintf(text, sizeof(text), "%d", (int)child);
+    seen_event_t events[INOTIFY_EVENT_CAPACITY];
+    if (child < 0 || text_write(CGROUP_WATCHED "/cgroup.procs", text) != 0) return failed("moving a process into the watched cgroup");
+    int count = inotify_wait_readable(inotify) ? inotify_drain(inotify, events, INOTIFY_EVENT_CAPACITY) : 0;
+    if (!event_present(events, count, file_wd, IN_MODIFY, "")) return failed("IN_MODIFY of cgroup.events after populated 1");
+    if (!event_present(events, count, directory_wd, IN_MODIFY, "cgroup.events")) return failed("IN_MODIFY named cgroup.events on the cgroup directory");
+    if (!event_present(events, count, directory_wd, IN_MODIFY, "cgroup.procs")) return failed("IN_MODIFY named cgroup.procs after the write");
+    int status = 0;
+    if (kill(child, SIGKILL) != 0 || waitpid(child, &status, 0) != child || !WIFSIGNALED(status)) return failed("ending the member process");
+    count = inotify_wait_readable(inotify) ? inotify_drain(inotify, events, INOTIFY_EVENT_CAPACITY) : 0;
+    if (!event_present(events, count, file_wd, IN_MODIFY, "")) return failed("IN_MODIFY of cgroup.events after populated 0");
+    if (rmdir(CGROUP_WATCHED) != 0) return failed("rmdir of the watched cgroup");
+    count = inotify_drain(inotify, events, INOTIFY_EVENT_CAPACITY);
+    if (!event_present(events, count, file_wd, IN_DELETE_SELF, "") || !event_present(events, count, file_wd, IN_IGNORED, "")) return failed("DELETE_SELF and IGNORED of cgroup.events with its cgroup");
+    close(inotify);
+    return 1;
+}
+
+static void test_cgroup_inotify(void) {
+    int passed = cgroup_events_inotify();
+    if (!passed) failed("cgroup.events watch");
+    report("CGROUP-INOTIFY", passed);
+}
+
 int main(void) {
     test_descriptor_limits();
     test_futex_waitv();
@@ -1347,5 +1575,7 @@ int main(void) {
     test_ntsync();
     test_cgroup();
     test_filesystem_calls();
+    test_inotify();
+    test_cgroup_inotify();
     return 0;
 }
