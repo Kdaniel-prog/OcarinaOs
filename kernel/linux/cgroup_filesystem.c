@@ -440,5 +440,5 @@ void cgroup_filesystem_initialize(cgroup_t *root) {
     vnode_t *proc_directory = ramfs_child(ramfs_root(), "proc");
     vnode_t *self_directory = proc_directory ? ramfs_child(proc_directory, "self") : NULL;
     if (self_directory) ramfs_create_node(self_directory, "cgroup", VFS_TYPE_REG, &self_cgroup_operations, NULL);
-    serial_puts("[cgroup] cgroup2 mounted at " MOUNT_PATH " (controllers: cpu io pids)\n");
+    serial_puts("[cgroup] cgroup2 mounted at " MOUNT_PATH "\n");
 }

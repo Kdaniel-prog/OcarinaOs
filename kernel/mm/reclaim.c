@@ -7,6 +7,7 @@
 #include "../core/kernel_services.h"
 #include "pressure.h"
 #include "swap.h"
+#include "page_owner.h"
 
 #define KILOBYTES_PER_PAGE             4
 #define MINIMUM_FREE_KILOBYTES_LOWEST  128        /* Linux min_free_kbytes bounds */
@@ -16,6 +17,8 @@
 #define RECLAIM_BATCH                  32         /* Linux SWAP_CLUSTER_MAX */
 #define CACHE_TRIM_BATCHES             4          /* this many batches of inactive file pages: reclaim only those */
 #define SCAN_BUDGET_FACTOR             16         /* present PTEs looked at per page wanted */
+#define GROUP_SCAN_FACTOR              16         /* a cgroup's pages are a small part of every address space: look further */
+#define GROUP_EMPTY_PASSES             8          /* reclaim_group gives up after this many passes that free nothing */
 #define SWAPPINESS_TOTAL               200
 #define RECLAIM_FAILURES_MAXIMUM       16         /* Linux MAX_RECLAIM_RETRIES for kswapd */
 #define DIRECT_RECLAIM_ATTEMPTS        4
@@ -58,20 +61,43 @@ void reclaim_set_out_of_memory_handler(int (*handler)(void)) { out_of_memory_han
 int reclaim_memory_low(void) { return pmm_free_pages() < watermark_low; }
 
 /* Cold pages of user page tables: lazily freed and (with swap) anonymous pages are freed, file pages unmapped. */
-static uint64_t address_space_reclaim(uint64_t target, int swap) {
+static uint64_t address_space_reclaim(uint64_t target, int swap, reclaim_scope_t *scope) {
     if (!address_space_scanner || !target) return 0;
-    reclaim_scan_t scan = { .target = target, .budget = target * SCAN_BUDGET_FACTOR, .swap = swap };
+    uint64_t budget = target * SCAN_BUDGET_FACTOR * (scope && scope->group ? GROUP_SCAN_FACTOR : 1);
+    reclaim_scan_t scan = { .target = target, .budget = budget, .swap = swap, .scope = scope };
     address_space_scanner(&scan);
-    return scan.freed + page_cache_reclaim(scan.unmapped);
+    return scan.freed + page_cache_reclaim(scan.unmapped, scope);
 }
 
 /* Linux get_scan_count: file and anonymous pages in the ratio (200 - swappiness) : swappiness, but a large inactive
    file list is trimmed alone (cache_trim_mode), so one big file read does not push running programs out. */
-static uint64_t reclaim_batch(void) {
+static uint64_t reclaim_batch_in(reclaim_scope_t *scope) {
     uint64_t anonymous_target = RECLAIM_BATCH * (uint64_t)reclaim_swappiness / SWAPPINESS_TOTAL;
     if (page_cache_inactive_pages() >= RECLAIM_BATCH * CACHE_TRIM_BATCHES) anonymous_target = 0;
-    uint64_t freed = page_cache_reclaim(RECLAIM_BATCH - anonymous_target);
-    return freed + address_space_reclaim(RECLAIM_BATCH - freed, swap_space_available());
+    uint64_t freed = page_cache_reclaim(RECLAIM_BATCH - anonymous_target, scope);
+    return freed + address_space_reclaim(RECLAIM_BATCH - freed, swap_space_available(), scope);
+}
+
+/* Pages of cgroups within memory.low stay first; when that frees nothing, only memory.min protects (Linux: low is best effort). */
+static uint64_t reclaim_batch_for(void *group) {
+    reclaim_scope_t scope = { .group = group, .protection = RECLAIM_PROTECT_LOW };
+    uint64_t freed = reclaim_batch_in(&scope);
+    if (freed || !scope.protection_skipped) return freed;
+    scope = (reclaim_scope_t){ .group = group, .protection = RECLAIM_PROTECT_MIN };
+    return reclaim_batch_in(&scope);
+}
+
+static uint64_t reclaim_batch(void) { return reclaim_batch_for(NULL); }
+
+/* Pages used since the last pass only lose their accessed bit, so the first passes of a cgroup of busy pages may free nothing. */
+uint64_t reclaim_group(void *group, uint64_t target) {
+    uint64_t freed = 0;
+    for (uint32_t empty_passes = 0; freed < target && empty_passes < GROUP_EMPTY_PASSES; ) {
+        uint64_t batch = reclaim_batch_for(group);
+        freed += batch;
+        empty_passes = batch ? 0 : empty_passes + 1;
+    }
+    return freed;
 }
 
 static int reclaim_needed(void *context) {
@@ -105,7 +131,7 @@ static uint64_t direct_reclaim(void) {
     return freed;
 }
 
-void *page_allocate_reclaiming(memory_tag_t tag) {
+static void *page_allocate_system(memory_tag_t tag) {
     uint64_t free_pages = pmm_free_pages();
     if (free_pages < watermark_low) reclaim_wake();
     if (free_pages < watermark_minimum) direct_reclaim();
@@ -114,6 +140,16 @@ void *page_allocate_reclaiming(memory_tag_t tag) {
         page = pmm_allocate_page(tag);
     for (int attempt = 0; !page && attempt < OUT_OF_MEMORY_ATTEMPTS && out_of_memory_handler && out_of_memory_handler(); attempt++)
         page = pmm_allocate_page(tag);
+    return page;
+}
+
+/* The page is charged to the calling process's memory cgroup first, which may reclaim, throttle or kill inside that cgroup. */
+void *page_allocate_reclaiming(memory_tag_t tag) {
+    uint32_t owner = page_owner_charge(tag);
+    if (owner == PAGE_OWNER_REFUSED) return NULL;
+    void *page = page_allocate_system(tag);
+    if (!page && owner != PAGE_OWNER_NONE) page_owner_uncharge(owner, tag);
+    else if (owner != PAGE_OWNER_NONE) pmm_page_owner_set((uint64_t)(uintptr_t)page, owner);
     return page;
 }
 

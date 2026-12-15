@@ -13,10 +13,10 @@
 #define CGROUP_FILE_NOTIFY(slot) (CGROUP_FILE_NOTIFIES | ((slot) << CGROUP_FILE_SLOT_SHIFT))
 #define CGROUP_FILE_DELEGATED   0x4   /* owned by the cgroup directory's owner, so a delegatee may write it */
 
-typedef enum { CGROUP_CONTROLLER_CPU, CGROUP_CONTROLLER_IO, CGROUP_CONTROLLER_PIDS, CGROUP_CONTROLLER_COUNT } cgroup_controller_index_t;
+typedef enum { CGROUP_CONTROLLER_CPUSET, CGROUP_CONTROLLER_CPU, CGROUP_CONTROLLER_IO, CGROUP_CONTROLLER_MEMORY, CGROUP_CONTROLLER_PIDS, CGROUP_CONTROLLER_COUNT } cgroup_controller_index_t;
 
-/* Files that report changes to pollers and inotify: cgroup.events, and later memory.events. */
-typedef enum { CGROUP_NOTIFY_EVENTS, CGROUP_NOTIFY_COUNT } cgroup_notify_slot_t;
+/* Files that report changes to pollers and inotify. */
+typedef enum { CGROUP_NOTIFY_EVENTS, CGROUP_NOTIFY_MEMORY_EVENTS, CGROUP_NOTIFY_COUNT } cgroup_notify_slot_t;
 
 typedef struct cgroup cgroup_t;
 
@@ -72,6 +72,41 @@ typedef struct cgroup_io {
     cgroup_io_entry_t *entries;
 } cgroup_io_t;
 
+/* memory.events lines. */
+typedef enum { MEMORY_EVENT_LOW, MEMORY_EVENT_HIGH, MEMORY_EVENT_MAXIMUM, MEMORY_EVENT_OOM, MEMORY_EVENT_OOM_KILL, MEMORY_EVENT_COUNT } cgroup_memory_event_t;
+
+/* memory controller, in pages. Counters are atomic and include the descendants; they run for every cgroup but the root, limits only while the controller is enabled. */
+typedef struct cgroup_memory {
+    uint32_t  owner;                         /* the id recorded in the frames charged to this cgroup (kernel/mm/page_owner.h) */
+    uint64_t  usage, peak, anonymous, file;  /* memory.current, memory.peak, memory.stat anon and file */
+    uint64_t  swap_usage;                    /* memory.swap.current */
+    uint64_t  own_charges;                   /* pages and swap slots charged to this cgroup itself: a removed cgroup stays until they are gone */
+    uint64_t  maximum, high, low, minimum, swap_maximum;   /* memory.max, .high, .low, .min, .swap.max; CGROUP_LIMIT_MAXIMUM = max */
+    uint64_t  protected_low, protected_minimum;            /* min(usage, setting) as counted in the parent's children sums */
+    uint64_t  children_low, children_minimum;              /* sums over the children, the divisor when the parent affords less */
+    uint64_t  events[MEMORY_EVENT_COUNT];
+    uint64_t  swap_events_maximum, swap_events_failed;     /* memory.swap.events */
+    uint64_t  reclaim_credit;                /* memory.min and memory.low: pages above the protection that reclaim may take, in proportion */
+    uint32_t  high_charges;                  /* charges above memory.high since the last reclaim and throttle */
+    int       oom_group;                     /* memory.oom.group */
+    int       dying;                         /* rmdir done while pages were still charged */
+    cgroup_t *dying_next;
+} cgroup_memory_t;
+
+/* cpuset.cpus.partition: member shares its parent's CPUs; root and isolated own theirs, taken from the parent. */
+typedef enum { CPUSET_MEMBER, CPUSET_ROOT, CPUSET_ISOLATED } cgroup_cpuset_partition_t;
+
+/* cpuset controller: bit n of each mask = CPU n. */
+typedef struct cgroup_cpuset {
+    uint64_t    requested_cpus;       /* cpuset.cpus; 0 = whatever the parent has */
+    uint64_t    available_cpus;       /* what the parent hands this cgroup: its requested CPUs among the parent's, or all of the parent's */
+    uint64_t    effective_cpus;       /* cpuset.cpus.effective: available minus what child partitions took; the CPUs its threads run on */
+    uint32_t    partition;            /* cpuset.cpus.partition as written */
+    int         partition_valid;      /* the partition holds its CPUs */
+    const char *invalid_reason;       /* why a requested partition does not hold */
+    int         memory_node_set;      /* cpuset.mems names node 0 (the only node) */
+} cgroup_cpuset_t;
+
 typedef struct cgroup_pids {
     uint64_t maximum;          /* pids.max */
     uint64_t peak;             /* pids.peak */
@@ -99,6 +134,8 @@ struct cgroup {
     sched_group_t        cpu;                /* cpu.stat always; cpu.weight and cpu.max with the cpu controller */
     cgroup_pids_t        pids;
     cgroup_io_t          io;
+    cgroup_cpuset_t      cpuset;
+    cgroup_memory_t      memory;
     linux_wait_queue_t   event_waiters;      /* pollers of the notifying files */
     uint64_t             notify_generation[CGROUP_NOTIFY_COUNT];   /* counts the changes of each notifying file */
     vnode_t             *notify_vnode[CGROUP_NOTIFY_COUNT];        /* its live vnode, so inotify watches stay on one object; not referenced */
@@ -156,8 +193,24 @@ int       cgroup_parse_limit(const char *string, uint64_t *value);
 extern const cgroup_controller_t cgroup_cpu_controller;
 extern const cgroup_controller_t cgroup_pids_controller;
 extern const cgroup_controller_t cgroup_io_controller;
+extern const cgroup_controller_t cgroup_cpuset_controller;
+extern const cgroup_controller_t cgroup_memory_controller;
 /* Frees the io settings and counters of cgroup (it is being freed). */
 void      cgroup_io_release(cgroup_t *cgroup);
+/* cpuset controller (cgroup_cpuset.c): a new cgroup starts with its parent's CPUs. */
+void      cgroup_cpuset_inherit(cgroup_t *cgroup);
+/* The root cgroup's CPUs are every CPU. */
+void      cgroup_cpuset_initialize(cgroup_t *root);
+/* The threads of process run on the CPUs of its cgroup. */
+void      cgroup_cpuset_apply_process(const linux_process_t *process);
+/* Memory controller (cgroup_memory.c): the owner id of a new cgroup; -ENOMEM when the table is full. */
+int       cgroup_memory_attach(cgroup_t *cgroup);
+/* The cgroup is freed: gives its owner id back. */
+void      cgroup_memory_release(cgroup_t *cgroup);
+/* rmdir: while pages or swap slots are still charged to cgroup it stays, dying, until they are gone. */
+void      cgroup_memory_removed(cgroup_t *cgroup);
+/* Registers the page and swap charging hooks. */
+void      cgroup_memory_initialize(void);
 /* Starts counting block I/O per cgroup. */
 void      cgroup_io_initialize(void);
 void      cgroup_cpu_stat_show(cgroup_t *cgroup, cgroup_text_t *text);

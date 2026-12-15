@@ -3,6 +3,7 @@
 #include "platform/serial.h"
 #include "core/panic.h"
 #include "cpu/spinlock.h"
+#include "page_owner.h"
 
 #define PAGE_SIZE      4096ULL
 #define ORDER_COUNT    19          /* blocks of 1 page up to 2^18 pages (1 GiB) */
@@ -17,6 +18,7 @@ typedef enum { ZONE_DMA32, ZONE_NORMAL, ZONE_COUNT } zone_t;
 
 typedef struct {
     uint32_t reference_count;      /* 0 = free or reserved */
+    uint32_t owner;                /* memory cgroup the page is charged to (page_owner.h), 0 = none */
     uint8_t  tag;                  /* memory_tag_t charged while allocated */
     uint8_t  order;                /* order of the free block this page heads */
     uint8_t  flags;
@@ -101,6 +103,7 @@ static int64_t block_allocate(int order, zone_t highest_zone) {
 static void pages_take(uint64_t first, uint64_t count, memory_tag_t tag) {
     for (uint64_t page = first; page < first + count; page++) {
         frames[page].reference_count = 1;
+        frames[page].owner = PAGE_OWNER_NONE;
         frames[page].tag = (uint8_t)tag;
         frames[page].flags = 0;
     }
@@ -296,6 +299,16 @@ uint32_t pmm_page_references(uint64_t physical) {
     return page < frame_count ? __atomic_load_n(&frames[page].reference_count, __ATOMIC_RELAXED) : 0;
 }
 
+void pmm_page_owner_set(uint64_t physical, uint32_t owner) {
+    uint64_t page = physical / PAGE_SIZE;
+    if (page < frame_count) frames[page].owner = owner;
+}
+
+uint32_t pmm_page_owner(uint64_t physical) {
+    uint64_t page = physical / PAGE_SIZE;
+    return page < frame_count && frames[page].reference_count ? frames[page].owner : PAGE_OWNER_NONE;
+}
+
 memory_tag_t pmm_page_tag(uint64_t physical) {
     uint64_t page = physical / PAGE_SIZE;
     return page < frame_count && frames[page].reference_count ? (memory_tag_t)frames[page].tag : MEMORY_TAG_COUNT;
@@ -313,13 +326,18 @@ void pmm_free(void *page_address) {
         serial_puts("\n");
         return;
     }
+    uint32_t owner = PAGE_OWNER_NONE;
+    memory_tag_t tag = (memory_tag_t)frame->tag;
     if (--frame->reference_count == 0) {
+        owner = frame->owner;
+        frame->owner = PAGE_OWNER_NONE;
         frame->flags = 0;
         tag_pages[frame->tag]--;
         free_pages++;
         block_free(page, 0);
     }
     spinlock_release_restore(&pmm_lock, flags);
+    if (owner != PAGE_OWNER_NONE) page_owner_uncharge(owner, tag);
 }
 
 void pmm_free_contiguous(void *base, uint64_t page_count) {

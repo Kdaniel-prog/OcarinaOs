@@ -6,7 +6,7 @@
 
 #define ALL_CONTROLLERS ((1u << CGROUP_CONTROLLER_COUNT) - 1)
 
-const cgroup_controller_t *const cgroup_controllers[CGROUP_CONTROLLER_COUNT] = { &cgroup_cpu_controller, &cgroup_io_controller, &cgroup_pids_controller };
+const cgroup_controller_t *const cgroup_controllers[CGROUP_CONTROLLER_COUNT] = { &cgroup_cpuset_controller, &cgroup_cpu_controller, &cgroup_io_controller, &cgroup_memory_controller, &cgroup_pids_controller };
 
 static cgroup_t root_cgroup;
 
@@ -53,6 +53,7 @@ static void cgroup_free(cgroup_t *cgroup) {
     for (cgroup_t *ancestor = parent; ancestor; ancestor = ancestor->parent) ancestor->dying_descendant_count--;
     sched_group_destroy(&cgroup->cpu);
     cgroup_io_release(cgroup);
+    cgroup_memory_release(cgroup);
     linux_wait_queue_destroy(&cgroup->event_waiters);
     kfree(cgroup->name_node.name);
     kfree(cgroup);
@@ -73,8 +74,10 @@ static void hierarchy_initialize(cgroup_t *cgroup, cgroup_t *parent) {
     cgroup->depth = parent ? parent->depth + 1 : 0;
     cgroup->maximum_depth = cgroup->maximum_descendants = CGROUP_LIMIT_MAXIMUM;
     cgroup->controllers = parent ? parent->subtree_control : ALL_CONTROLLERS;
+    if (parent) cgroup_cpuset_inherit(cgroup);
     cgroup->reference_count = 1;
     cgroup->pids.maximum = CGROUP_LIMIT_MAXIMUM;
+    cgroup->memory.maximum = cgroup->memory.high = cgroup->memory.swap_maximum = CGROUP_LIMIT_MAXIMUM;
     cgroup_directory_initialize(cgroup);
 }
 
@@ -109,7 +112,9 @@ int cgroup_make(cgroup_t *parent, const char *name, cgroup_t **made) {
     char *copy = name_duplicate(name);
     if (!cgroup || !copy) { kfree(cgroup); kfree(copy); return -ENOMEM; }
     memory_set(cgroup, 0, sizeof(cgroup_t));
-    if (sched_group_initialize(&cgroup->cpu, &parent->cpu) < 0 || !id_table_allocate(&parent->children_by_id, cgroup, &cgroup->child_id)) {
+    if (sched_group_initialize(&cgroup->cpu, &parent->cpu) < 0) { sched_group_destroy(&cgroup->cpu); kfree(cgroup); kfree(copy); return -ENOMEM; }
+    if (cgroup_memory_attach(cgroup) < 0 || !id_table_allocate(&parent->children_by_id, cgroup, &cgroup->child_id)) {
+        cgroup_memory_release(cgroup);
         sched_group_destroy(&cgroup->cpu);
         kfree(cgroup);
         kfree(copy);
@@ -157,7 +162,14 @@ int cgroup_remove(cgroup_t *parent, const char *name) {
     }
     for (uint32_t slot = 0; slot < CGROUP_NOTIFY_COUNT; slot++)   /* the interface files go with the cgroup: watchers see DELETE_SELF and IGNORED */
         if (cgroup->notify_vnode[slot]) vfs_notify_unlinked(cgroup->notify_vnode[slot], 1);
+    cgroup_memory_removed(cgroup);
     cgroup_put(cgroup);
+    return 0;
+}
+
+int cgroup_process_within(const linux_process_t *process, const cgroup_t *group) {
+    for (const cgroup_t *level = process->cgroup; level; level = level->parent)
+        if (level == group) return 1;
     return 0;
 }
 
@@ -248,6 +260,7 @@ static void process_migrate(linux_process_t *process, cgroup_t *destination) {
     tasks_adjust(destination, process->cgroup_tasks);
     for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
         if (thread->state != THREAD_DEAD) sched_set_group(thread, &destination->cpu);
+    cgroup_cpuset_apply_process(process);
     if (source->parked_count) linux_wait_queue_wake_all(&source->freeze_waiters);   /* parked threads re-check their new cgroup */
     cgroup_put(source);
 }
@@ -312,6 +325,7 @@ void cgroup_task_uncharge(linux_process_t *process) {
 
 void cgroup_thread_attach(linux_process_t *process, thread_t *thread) {
     sched_set_group(thread, &process->cgroup->cpu);
+    sched_set_cpuset(thread, process->cgroup->cpuset.effective_cpus);
 }
 
 /* ── cgroup.freeze ───────────────────────────────────────────────────── */
@@ -604,6 +618,8 @@ void cgroup_initialize(void) {
     sched_group_initialize(&root_cgroup.cpu, NULL);
     hierarchy_initialize(&root_cgroup, NULL);
     cgroup_io_release(&root_cgroup);
+    cgroup_cpuset_initialize(&root_cgroup);
     cgroup_io_initialize();
+    cgroup_memory_initialize();
     cgroup_filesystem_initialize(&root_cgroup);
 }

@@ -79,7 +79,8 @@ typedef struct thread {
     volatile uint32_t wakeup_pending;     // a wake-up arrived; the next block returns at once
     uint32_t        migrate_after_switch; // runnable but not allowed on the CPU it ran on
     int32_t         nice;
-    uint64_t        affinity_mask;        // bit n = may run on CPU n
+    uint64_t        affinity_mask;        // bit n = may run on CPU n, as set by sched_setaffinity
+    uint64_t        cpuset_mask;          // the CPUs the thread's cpuset allows; it runs where both masks agree
     sched_entity_t  entity;               // queued while runnable (READY or RUNNING)
     uint32_t        pressure_flags;       // PRESSURE_TASK_* states counted in its groups (pressure.c)
     uint64_t        execution_start;      // monotonic time the current run started

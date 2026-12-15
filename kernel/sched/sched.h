@@ -40,6 +40,10 @@ uint64_t sched_online_cpu_mask(void);
 uint32_t sched_busy_threads(void);
 /* Returns 0, or -1 when the mask names no online CPU; a running thread moves at its next reschedule. */
 int      sched_set_affinity(thread_t *thread, uint64_t mask);
+/* cpuset.cpus.effective of the thread's cgroup: the thread runs on those CPUs and its affinity mask ones; the mask itself stays what the thread asked for. */
+void     sched_set_cpuset(thread_t *thread, uint64_t mask);
+/* The CPUs the thread may run on now: affinity and cpuset, online ones only. */
+uint64_t sched_thread_cpus(const thread_t *thread);
 void     sched_set_nice(thread_t *thread, int nice);
 /* Linux sched_prio_to_weight for nice (clamped to -20..19). */
 uint32_t sched_nice_weight(int nice);
