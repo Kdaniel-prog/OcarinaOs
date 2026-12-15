@@ -432,13 +432,14 @@ static void test_ext4_large_write(void) {
     fill_pattern(chunk, sizeof(chunk), 17);
     while (descriptor >= 0 && total < EXT4_LARGE_BYTES && write(descriptor, chunk, sizeof(chunk)) == (ssize_t)sizeof(chunk))
         total += sizeof(chunk);
+    int write_errno = errno;   // of the write loop, before the calls below reset it
     int passed = descriptor >= 0 && total == EXT4_LARGE_BYTES && fsync(descriptor) == 0 &&
                  pread(descriptor, tail, sizeof(tail), (off_t)(EXT4_LARGE_BYTES - sizeof(tail))) == (ssize_t)sizeof(tail) &&
                  memcmp(tail, chunk, sizeof(tail)) == 0;
     if (descriptor >= 0) close(descriptor);
     long commits = journal_commits() - before;
     long timed_commits = (long)((monotonic_milliseconds() - started) / 1000 / EXT4_COMMIT_INTERVAL_SECONDS);
-    printf("[filesystem-test] ext4 1 GiB write: %llu bytes, %ld journal commits, %ld allowed for the time it took\n", total, commits, timed_commits);
+    printf("[filesystem-test] ext4 1 GiB write: %llu bytes, %ld journal commits, %ld allowed for the time it took, errno of the write loop %d\n", total, commits, timed_commits, write_errno);
     passed &= before >= 0 && commits <= EXT4_COMMIT_LIMIT + timed_commits;
     report("EXT4-LARGE-WRITE", passed, "the 1 GiB file was not written back, or it took more than a few dozen journal commits");
 }

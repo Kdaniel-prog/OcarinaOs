@@ -511,12 +511,15 @@ static const char *throughput_failure(int *timing) {
     return NULL;
 }
 
-/* A speed miss is measured twice; it is FAIL on a free vCPU and SKIP when a CPU probe shows the host took its time. */
+/* A speed miss is SKIP when a CPU probe shows the host took its time (no retry: each try moves 512 MiB); on a free vCPU it is measured twice. */
 static void test_tcp_throughput(void) {
     int timing;
     const char *failure = throughput_failure(&timing);
-    if (failure && timing) failure = throughput_failure(&timing);
     long slowdown = failure && timing ? host_slowdown_percent() : 0;
+    if (failure && timing && slowdown < HOST_BUSY_PERCENT) {
+        failure = throughput_failure(&timing);
+        slowdown = failure && timing ? host_slowdown_percent() : 0;
+    }
     if (failure && timing && slowdown >= HOST_BUSY_PERCENT) {
         char detail[160];
         snprintf(detail, sizeof(detail), "%s while the host slowed the vCPU to %ld%% (a CPU probe)", failure, slowdown);
