@@ -1,5 +1,6 @@
 /* userspace/install_test/install_test.c — the installer smoke test (docs/testing.md step 23): installs from the live ISO, then checks the installed system. */
 #include "syscall.h"
+#include <stddef.h>
 
 #define SYSTEM_FORK            57
 #define SYSTEM_EXECVE          59
@@ -62,20 +63,20 @@ static const char *disk_find(void) {
         sys_close((int)descriptor);
         return disks[index];
     }
-    return 0;
+    return NULL;
 }
 
 static int installer_run(const char *disk) {
     int64_t child = sc0(SYSTEM_FORK);
     if (child < 0) return -1;
     if (child == 0) {
-        const char *arguments[] = { INSTALLER_PATH, disk, 0 };
-        const char *environment[] = { 0 };
+        const char *arguments[] = { INSTALLER_PATH, disk, NULL };
+        const char *environment[] = { NULL };
         sc3(SYSTEM_EXECVE, INSTALLER_PATH, arguments, environment);
         sys_exit(127);
     }
     int status = -1;
-    if (sc4(SYSTEM_WAIT4, child, &status, 0, 0) != child) return -1;
+    if (sc4(SYSTEM_WAIT4, child, &status, 0, NULL) != child) return -1;
     return status;
 }
 

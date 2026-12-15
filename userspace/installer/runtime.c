@@ -25,14 +25,6 @@ NO_LOOP_PATTERNS void *memset(void *destination, int value, uint64_t length) {
     return destination;
 }
 
-NO_LOOP_PATTERNS void *memmove(void *destination, const void *source, uint64_t length) {
-    uint8_t *to = destination;
-    const uint8_t *from = source;
-    if (to < from) return memcpy(destination, source, length);
-    for (uint64_t index = length; index > 0; index--) to[index - 1] = from[index - 1];
-    return destination;
-}
-
 NO_LOOP_PATTERNS int memcmp(const void *left, const void *right, uint64_t length) {
     const uint8_t *first = left, *second = right;
     for (uint64_t index = 0; index < length; index++)

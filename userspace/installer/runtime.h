@@ -1,5 +1,6 @@
 /* userspace/installer/runtime.h — memory and text helpers and log lines for the freestanding installer. */
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 #define GUID_SIZE            16
@@ -7,7 +8,6 @@
 
 void *memcpy(void *destination, const void *source, uint64_t length);
 void *memset(void *destination, int value, uint64_t length);
-void *memmove(void *destination, const void *source, uint64_t length);
 int memcmp(const void *left, const void *right, uint64_t length);
 
 uint64_t text_length(const char *text);

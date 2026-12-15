@@ -66,7 +66,9 @@ static void inode_build(const ext4_layout_t *layout, const inode_spec_t *spec, u
     store_little_endian16(inode + INODE_MODE, spec->mode);
     store_little_endian32(inode + INODE_SIZE_LOW, (uint32_t)spec->size);
     store_little_endian32(inode + INODE_SIZE_HIGH, (uint32_t)(spec->size >> 32));
-    for (int offset = INODE_ACCESS_TIME; offset <= INODE_MODIFICATION_TIME; offset += 4) store_little_endian32(inode + offset, layout->now);
+    store_little_endian32(inode + INODE_ACCESS_TIME, layout->now);
+    store_little_endian32(inode + INODE_CHANGE_TIME, layout->now);
+    store_little_endian32(inode + INODE_MODIFICATION_TIME, layout->now);
     store_little_endian32(inode + INODE_CREATION_TIME, layout->now);
     store_little_endian16(inode + INODE_LINKS, spec->links);
     store_little_endian32(inode + INODE_BLOCKS_LOW, spec->block_count * SECTORS_PER_BLOCK);
@@ -161,7 +163,7 @@ int ext4_files_write(const ext4_layout_t *layout, uint8_t journal_backup[EXT4_JO
     inode_spec_t root = { MODE_DIRECTORY | 0755, 3, EXT4_BLOCK_BYTES, layout->root_block, 1 };
     inode_spec_t lost_found = { MODE_DIRECTORY | 0700, 2, (uint64_t)EXT4_LOST_FOUND_BLOCKS * EXT4_BLOCK_BYTES, layout->lost_found_block, EXT4_LOST_FOUND_BLOCKS };
     inode_spec_t journal = { MODE_REGULAR | 0600, 1, (uint64_t)layout->journal_blocks * EXT4_BLOCK_BYTES, layout->journal_block, layout->journal_blocks };
-    if (inode_write(layout, EXT4_ROOT_INODE, &root, 0) < 0 || inode_write(layout, EXT4_LOST_FOUND_INODE, &lost_found, 0) < 0) return -1;
+    if (inode_write(layout, EXT4_ROOT_INODE, &root, NULL) < 0 || inode_write(layout, EXT4_LOST_FOUND_INODE, &lost_found, NULL) < 0) return -1;
     if (inode_write(layout, EXT4_JOURNAL_INODE, &journal, journal_backup) < 0) return -1;
     if (root_directory_write(layout) < 0 || lost_found_write(layout) < 0) return -1;
     return journal_superblock_write(layout);

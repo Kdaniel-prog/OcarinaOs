@@ -70,5 +70,5 @@ int block_file_zero(const block_file_t *file, uint64_t offset, uint64_t length) 
 int block_file_flush(const block_file_t *file) { return system_fsync(file->descriptor) < 0 ? -1 : 0; }
 
 int block_file_reread_partitions(const block_file_t *file) {
-    return system_ioctl(file->descriptor, IOCTL_REREAD_PARTITIONS, 0) < 0 ? -1 : 0;
+    return system_ioctl(file->descriptor, IOCTL_REREAD_PARTITIONS, NULL) < 0 ? -1 : 0;
 }
