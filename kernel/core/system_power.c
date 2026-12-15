@@ -1,6 +1,7 @@
 /* kernel/core/system_power.c — orderly power-off, restart and halt, the kernel half of reboot(2) (see docs/drivers/platform.md, "Shutdown and reboot"). */
 #include "system_power.h"
 #include "kernel_services.h"
+#include "log.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/vfs/vfs.h"
 #include "../../kernel/block/block.h"
@@ -39,6 +40,7 @@ static uint32_t orderly_power_off_started;
 static const char *orderly_power_off_reason;
 
 __attribute__((noreturn)) static void halt_forever(void) {
+    log_panic_flush();
     for (;;) __asm__ volatile("cli; hlt");
 }
 
@@ -88,6 +90,7 @@ void system_power_down(system_power_action_t action) {
     if (action == SYSTEM_POWER_OFF && !acpi_power_off_prepare()) serial_puts("[POWER] no ACPI S5\n");
     smp_stop_other_cpus();
     __asm__ volatile("cli");
+    log_panic_flush();
     if (action == SYSTEM_POWER_OFF) machine_power_off();
     if (action == SYSTEM_POWER_RESTART) system_power_reset_machine();
     serial_puts("[POWER] system halted\n");

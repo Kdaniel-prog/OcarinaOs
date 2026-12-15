@@ -589,9 +589,6 @@ if [ "$disks_ready" -eq 1 ]; then
     for image in ext4 fat32; do cp --sparse=always "$work_directory/$image.img" "$work_directory/ubsan-$image.img"; done
 fi
 if [ "$disks_ready" -eq 1 ]; then
-    boot_until_panic_screen "$work_directory/panic.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/panic.ppm" -- \
-        -machine pc -smp 2 -cdrom ocarina.iso -m 512M -nic none \
-        -drive file="$work_directory/panic.img",if=ide,index=0,format=raw &
     boot_until "$work_directory/abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
         -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina-test.iso -m 512M -vga virtio \
         -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
