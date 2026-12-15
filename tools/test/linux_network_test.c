@@ -585,12 +585,25 @@ static const char *clock_adjust_failure(void) {
     return NULL;
 }
 
-/* How far CLOCK_REALTIME is ahead of CLOCK_MONOTONIC, in nanoseconds. */
-static long long realtime_lead(void) {
-    struct timespec real, monotonic;
-    clock_gettime(CLOCK_REALTIME, &real);
-    clock_gettime(CLOCK_MONOTONIC, &monotonic);
-    return (real.tv_sec - monotonic.tv_sec) * 1000000000LL + real.tv_nsec - monotonic.tv_nsec;
+static long long clock_read_nanoseconds(clockid_t clock) {
+    struct timespec value;
+    clock_gettime(clock, &value);
+    return value.tv_sec * 1000000000LL + value.tv_nsec;
+}
+
+/* Bracket the realtime read and use the shortest sample to avoid measuring a preemption between clock reads. */
+static long long realtime_lead(long long *sample_time) {
+    long long best_span = -1, lead = 0;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        long long start = clock_read_nanoseconds(CLOCK_MONOTONIC);
+        long long real = clock_read_nanoseconds(CLOCK_REALTIME);
+        long long span = clock_read_nanoseconds(CLOCK_MONOTONIC) - start;
+        if (best_span >= 0 && span >= best_span) continue;
+        best_span = span;
+        *sample_time = start + span / 2;
+        lead = real - *sample_time;
+    }
+    return lead;
 }
 
 /* A 1000 us offset under STA_PLL is slewed off as phase >> (SHIFT_PLL + constant) per second, so it shrinks but stays. */
@@ -609,15 +622,14 @@ static const char *clock_phase_lock_failure(void) {
 /* ADJ_FREQUENCY makes CLOCK_REALTIME run faster than CLOCK_MONOTONIC by that many parts per million. */
 static const char *clock_discipline_failure(void) {
     struct timex fast = { .modes = ADJ_FREQUENCY, .freq = DISCIPLINE_PPM << 16 }, normal = { .modes = ADJ_FREQUENCY, .freq = 0 };
-    long long before = realtime_lead();
     if (adjtimex(&fast) < 0) return "ADJ_FREQUENCY";
-    struct timespec wait = { 0, DISCIPLINE_WAIT_NS }, started, ended;
-    clock_gettime(CLOCK_MONOTONIC, &started);
+    long long started, ended;
+    long long before = realtime_lead(&started);
+    struct timespec wait = { 0, DISCIPLINE_WAIT_NS };
     nanosleep(&wait, NULL);
-    long long gained = realtime_lead() - before;
-    clock_gettime(CLOCK_MONOTONIC, &ended);
+    long long gained = realtime_lead(&ended) - before;
     adjtimex(&normal);
-    long long expected = ((ended.tv_sec - started.tv_sec) * 1000000000LL + ended.tv_nsec - started.tv_nsec) * DISCIPLINE_PPM / 1000000;
+    long long expected = (ended - started) * DISCIPLINE_PPM / 1000000;
     if (fast.freq != DISCIPLINE_PPM << 16) return "ADJ_FREQUENCY does not read back";
     if (gained * 100 < expected * DISCIPLINE_GAIN_MINIMUM_PERCENT || gained * 100 > expected * DISCIPLINE_GAIN_MAXIMUM_PERCENT)
         return "500 ppm did not gain 500 ppm of the elapsed time";

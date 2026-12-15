@@ -307,7 +307,6 @@ void linux_thread_release(thread_t *thread) {
     signal_pending_clear(&thread->linux_thread->pending);
     accounting_thread_released(process, thread->linux_thread);
     credentials_put(thread->linux_thread->credentials);
-    user_threads_uncharge(thread->linux_thread->charged_uid);
     kfree(thread->linux_thread);
     thread_destroy(thread);
     if (!process->process->threads) release_address_space(process);
@@ -409,6 +408,7 @@ void linux_thread_exit(int32_t wait_status) {
     linux_thread_t *self = linux_current_thread();
     linux_process_t *process = self->process;
     linux_thread_release_user_memory(self);
+    user_threads_uncharge(self->charged_uid);
     if (--process->live_threads == 0)
         process_finish(process, process->group_exiting ? process->group_exit_status : wait_status);
     else
