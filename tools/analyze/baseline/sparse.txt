@@ -1,23 +1,23 @@
-hal/cpu/idt.c|symbol 'exception_dispatch' was not declared. Should it be static?
-hal/cpu/idt.c|symbol 'interrupt_dispatch' was not declared. Should it be static?
-hal/cpu/msr.h|cast truncates bits from constant value (10000800000000 becomes 0)
-hal/display/fb.c|no newline at end of file
-hal/input/kbd.c|cast truncates bits from constant value (ffffff7f becomes 7f)
-hal/input/kbd.h|no newline at end of file
-hal/input/kbd_layout.c|no newline at end of file
-hal/input/mouse.h|no newline at end of file
-hal/platform/io_apic.c|Using plain integer as NULL pointer
-hal/platform/rtc.c|cast truncates bits from constant value (ffffff7f becomes 7f)
-include/assets/images/logo_data.h|symbol 'logo_h' was not declared. Should it be static?
-include/assets/images/logo_data.h|symbol 'logo_pixels' was not declared. Should it be static?
-include/assets/images/logo_data.h|symbol 'logo_w' was not declared. Should it be static?
-include/assets/images/title_text.h|symbol 'title_text_h' was not declared. Should it be static?
-include/assets/images/title_text.h|symbol 'title_text_pixels' was not declared. Should it be static?
-include/assets/images/title_text.h|symbol 'title_text_w' was not declared. Should it be static?
+kernel/hal/cpu/idt.c|symbol 'exception_dispatch' was not declared. Should it be static?
+kernel/hal/cpu/idt.c|symbol 'interrupt_dispatch' was not declared. Should it be static?
+kernel/hal/cpu/msr.h|cast truncates bits from constant value (10000800000000 becomes 0)
+kernel/hal/display/fb.c|no newline at end of file
+kernel/hal/input/kbd.c|cast truncates bits from constant value (ffffff7f becomes 7f)
+kernel/hal/input/kbd.h|no newline at end of file
+kernel/hal/input/kbd_layout.c|no newline at end of file
+kernel/hal/input/mouse.h|no newline at end of file
+kernel/hal/platform/io_apic.c|Using plain integer as NULL pointer
+kernel/hal/platform/rtc.c|cast truncates bits from constant value (ffffff7f becomes 7f)
+kernel/include/assets/images/logo_data.h|symbol 'logo_h' was not declared. Should it be static?
+kernel/include/assets/images/logo_data.h|symbol 'logo_pixels' was not declared. Should it be static?
+kernel/include/assets/images/logo_data.h|symbol 'logo_w' was not declared. Should it be static?
+kernel/include/assets/images/title_text.h|symbol 'title_text_h' was not declared. Should it be static?
+kernel/include/assets/images/title_text.h|symbol 'title_text_pixels' was not declared. Should it be static?
+kernel/include/assets/images/title_text.h|symbol 'title_text_w' was not declared. Should it be static?
 kernel/core/stack_protector.c|symbol '__stack_chk_fail' was not declared. Should it be static?
 kernel/core/stack_protector.c|symbol '__stack_chk_guard' was not declared. Should it be static?
 kernel/lib/balanced_tree.h|redefinition of struct balanced_tree_node
-kernel/linux/umip.c|cast truncates bits from constant value (80050033 becomes 33)
+kernel/compatibility/linux/umip.c|cast truncates bits from constant value (80050033 becomes 33)
 kernel/sched/sched.c|symbol 'sched_thread_start' was not declared. Should it be static?
 kernel/sched/sched.c|symbol 'sched_user_interrupt_return' was not declared. Should it be static?
 kernel/sched/sched.c|symbol 'scheduler_return_to_user' was not declared. Should it be static?
@@ -25,14 +25,14 @@ kernel/vfs/vfs.h|multiple definitions for function 'vfs_device_encode'
 kernel/vfs/vfs.h|multiple definitions for function 'vfs_device_major'
 kernel/vfs/vfs.h|multiple definitions for function 'vfs_device_minor'
 kernel/vfs/vfs.h|redefinition of struct vfs_directory_entry
-userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
-userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
-userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
-userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
-userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
-userspace/alsa_test/alsa_test.c|symbol 'alsa_test_main' was not declared. Should it be static?
-userspace/compositor/compositor.c|symbol 'compositor_main' was not declared. Should it be static?
-userspace/drm_test/drm_test.c|symbol 'drm_test_main' was not declared. Should it be static?
-userspace/setup/setup_wizard_main.c|Using plain integer as NULL pointer
-userspace/setup/setup_wizard_main.c|symbol 'setup_main' was not declared. Should it be static?
-userspace/terminal/terminal.c|symbol 'terminal_main' was not declared. Should it be static?
+distribution/userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
+distribution/userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
+distribution/userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
+distribution/userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
+distribution/userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
+distribution/userspace/alsa_test/alsa_test.c|symbol 'alsa_test_main' was not declared. Should it be static?
+distribution/userspace/compositor/compositor.c|symbol 'compositor_main' was not declared. Should it be static?
+distribution/userspace/drm_test/drm_test.c|symbol 'drm_test_main' was not declared. Should it be static?
+distribution/userspace/setup/setup_wizard_main.c|Using plain integer as NULL pointer
+distribution/userspace/setup/setup_wizard_main.c|symbol 'setup_main' was not declared. Should it be static?
+distribution/userspace/terminal/terminal.c|symbol 'terminal_main' was not declared. Should it be static?

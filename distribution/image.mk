@@ -1,0 +1,133 @@
+# ── ISO ───────────────────────────────────────────────────────────────────────
+
+# glibc libraries to bundle (copied from WSL2 host at ISO build time)
+GLIBC_SRC := /lib/x86_64-linux-gnu
+GLIBC_LIBS := ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 libz.so.1
+
+# iso_create <directory>,<image>: bootable BIOS + UEFI ISO from a staged directory tree.
+define iso_create
+	xorriso -as mkisofs \
+		-b boot/limine/limine-bios-cd.bin \
+		-no-emul-boot -boot-load-size 4 -boot-info-table \
+		--efi-boot boot/limine/limine-uefi-cd.bin \
+		-efi-boot-part --efi-boot-image --protective-msdos-label \
+		$(1) -o $(2)
+	$(LIMINE_DIR)/limine bios-install $(2)
+endef
+
+iso: $(KERNEL) userspace
+	@mkdir -p iso/boot/limine iso/userspace iso/lib/x86_64-linux-gnu
+	cp distribution/boot/limine.conf iso/boot/limine/
+	cp $(USER_HELLO_ELF)   iso/userspace/hello
+	cp $(USER_WINTEST_PE)  iso/userspace/wintest.exe
+	cp $(USER_MACTEST_BIN) iso/userspace/mactest
+	cp $(COMP_ELF)         iso/userspace/compositor
+	cp $(SETUP_ELF)        iso/userspace/setup
+	cp $(TERM_ELF)         iso/userspace/terminal
+	cp $(DRM_TEST_ELF)     iso/userspace/drm_test
+	cp $(ALSA_TEST_ELF)    iso/userspace/alsa_test
+	bash tools/fetch_busybox.sh iso/userspace/busybox
+	cp $(INIT_ELF)         iso/userspace/init
+	rm -rf iso/services && cp -r distribution/boot/services iso/services
+	cp $(UEVENT_TEST_ELF)  iso/userspace/uevent_test
+	cp $(INSTALLER_ELF)    iso/userspace/installer
+	cp $(LIMINE_DIR)/BOOTX64.EFI iso/boot/limine/
+	@echo "[LIBS] Copying glibc libraries..."
+	@for lib in $(GLIBC_LIBS); do \
+		if [ -f "$(GLIBC_SRC)/$$lib" ]; then \
+			cp -L "$(GLIBC_SRC)/$$lib" "iso/lib/x86_64-linux-gnu/$$lib"; \
+			echo "  [LIBS] $$lib"; \
+		else \
+			echo "  [WARN] missing: $(GLIBC_SRC)/$$lib (skip)"; \
+		fi; \
+	done
+	cp $(LIMINE_DIR)/limine-bios.sys    iso/boot/limine/
+	cp $(LIMINE_DIR)/limine-bios-cd.bin iso/boot/limine/
+	cp $(LIMINE_DIR)/limine-uefi-cd.bin iso/boot/limine/
+	$(call iso_create,iso,$(ISO))
+	@echo "[ISO] $(ISO) ready."
+
+# boot-entry-iso ENTRY=<n> OUTPUT=<image>: the staged iso/ tree booting Limine entry n without a menu (run make iso first).
+boot-entry-iso:
+	rm -rf $(OUTPUT).tree
+	cp -r iso $(OUTPUT).tree
+	sed -i -e 's/^timeout:.*/timeout: 0/' -e 's/^default_entry:.*/default_entry: $(ENTRY)/' $(OUTPUT).tree/boot/limine/limine.conf
+	$(call iso_create,$(OUTPUT).tree,$(OUTPUT))
+	rm -rf $(OUTPUT).tree
+
+# $(call iso_add_module,<staging tree>,<path in the tree>,<module command line>): one more module of the first (normal) boot entry.
+define iso_add_module
+	sed -i '0,\|module_cmdline: /etc/ocarina/services/uevent_test|s||&\n    module_path: boot():$(2)\n    module_cmdline: $(3)|' $(1)/boot/limine/limine.conf
+endef
+
+# iso_add_test_service <directory>: the test-only boot entry also runs the disk's ocarina-autostart (docs/testing.md).
+define iso_add_test_service
+	cp tools/test/autostart.service $(1)/services/autostart
+	$(call iso_add_module,$(1),/services/autostart,/etc/ocarina/services/autostart)
+endef
+
+# After make iso: the same tree with the autostart service, booted by the make test steps that bring a test disk.
+TEST_ISO := ocarina-test.iso
+
+iso-test:
+	rm -rf iso-test && cp -r iso iso-test
+	$(call iso_add_test_service,iso-test)
+	$(call iso_create,iso-test,$(TEST_ISO))
+	rm -rf iso-test
+
+# ISO with the UBSAN kernel: the staged files of `make iso` plus the sanitized kernel and the autostart service (run make iso first).
+ubsan-iso:
+	$(MAKE) UBSAN=1 $(UBSAN_ISO)
+
+$(UBSAN_ISO): $(KERNEL)
+	cp -r iso/boot iso/lib iso/userspace iso/services $(UBSAN_STAGE)/
+	$(call iso_add_test_service,$(UBSAN_STAGE))
+	$(call iso_create,$(UBSAN_STAGE),$@)
+	@echo "[ISO] $@ ready."
+
+# $(call iso_set_command_line,<staging tree>,<kernel command line>): the first (normal) boot entry boots with that command line.
+define iso_set_command_line
+	sed -i '0,\|^ *path: boot():/kernel/ocarina.elf|s||&\n    cmdline: $(2)|' $(1)/boot/limine/limine.conf
+endef
+
+# $(call iso_with_command_line,<staging tree>,<iso>,<kernel command line>): the make iso tree booting with that command line.
+define iso_with_command_line
+	rm -rf $(1) && cp -r iso $(1)
+	$(call iso_set_command_line,$(1),$(3))
+	$(call iso_create,$(1),$(2))
+	rm -rf $(1)
+endef
+
+# After make iso: the same tree with the kernel command line ocarina.self_test=<name> (docs/testing.md steps 15 and 17).
+SELF_TEST_ISOS := ocarina-stack-self-test.iso ocarina-faults-self-test.iso
+
+iso-%-self-test:
+	$(call iso_with_command_line,$@,ocarina-$*-self-test.iso,ocarina.self_test=$*)
+
+# After make iso: panic=-1 reboots right after a panic (smoke step 18, docs/crash-capture.md).
+CRASH_TEST_ISO := ocarina-crash-test.iso
+
+iso-crash-test:
+	rm -rf iso-crash-test && cp -r iso iso-crash-test
+	$(call iso_add_test_service,iso-crash-test)
+	$(call iso_set_command_line,iso-crash-test,panic=-1)
+	$(call iso_create,iso-crash-test,$(CRASH_TEST_ISO))
+	rm -rf iso-crash-test
+
+# After make iso: the live session installs onto an empty disk, the installed system boots alone (smoke step 26, docs/installer.md).
+INSTALL_TEST_ISO := ocarina-install-test.iso
+
+iso-install-test: $(INSTALL_TEST_ELF)
+	rm -rf iso-install-test && cp -r iso iso-install-test
+	cp $(INSTALL_TEST_ELF) iso-install-test/userspace/install_test
+	cp tools/test/install-test.service iso-install-test/services/install-test
+	$(call iso_add_module,iso-install-test,/userspace/install_test,/boot/install_test)
+	$(call iso_add_module,iso-install-test,/services/install-test,/etc/ocarina/services/install-test)
+	$(call iso_create,iso-install-test,$(INSTALL_TEST_ISO))
+	rm -rf iso-install-test
+
+# After make iso: the release ISO whose boot entry asks for the install (ocarina.install=), the unattended path of docs/installer.md.
+INSTALL_COMMAND_LINE_ISO := ocarina-install-command-line.iso
+
+iso-install-command-line:
+	$(call iso_with_command_line,$@,$(INSTALL_COMMAND_LINE_ISO),ocarina.install=/dev/vda ocarina.install.erase=yes)

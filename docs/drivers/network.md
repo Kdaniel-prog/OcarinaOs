@@ -8,7 +8,7 @@ kernel/net/...                        protocol stack: see ../network-stack.md
         │  network_interface_transmit / poll / receive handler
 kernel/net/core/network_interface.c   interface table: lo + drivers, name, MAC, link, IPv4 address, statistics
         │  network_driver_operations_t { send, poll, read_link }
-hal/net/<driver>.c                    one file per NIC family, all on hal/bus/pci + network_driver.c helpers
+kernel/hal/net/<driver>.c                    one file per NIC family, all on kernel/hal/bus/pci + network_driver.c helpers
 ```
 
 ### Interface layer (`kernel/net/core/network_interface.h`)
@@ -72,11 +72,11 @@ and programs the same descriptor memory again. Frames sent while suspended are l
 through the PCI bus-master clear. QEMU runs e1000, e1000e and RTL8139 through the cycle (step 20); igc and r8169 are
 compiled and reviewed only (QEMU 11.1 has no `igc` or RTL8168 model here), so they stay NOT VERIFIED.
 
-## Shared driver helpers (`hal/net/network_driver.c`)
+## Shared driver helpers (`kernel/hal/net/network_driver.c`)
 `network_drivers_probe_all()` registers the drivers with the driver model (called from `kmain`); each has a PCI ID
 table (virtio-net matches virtio ID 1 on the virtio bus) and its interface appears in `/sys/class/net`
 `network_dma_allocate()` (`dma_allocate` from `kernel/mm/dma` with the device's address limit: `DMA_LIMIT_32_BIT` for RTL8139 and r8169),
-`network_wait_for_bits()` (bounded register poll on `POLL_UNTIL` from `hal/cpu/poll.h`) and
+`network_wait_for_bits()` (bounded register poll on `POLL_UNTIL` from `kernel/hal/cpu/poll.h`) and
 `network_copy_frame()` (copy + zero-pad to 60 bytes). Doorbell ordering uses `dma_memory_barrier()`. Each driver uses 32 receive and 32 transmit buffers of 2 KB
 (RTL8139: an 8 KB receive ring and 4 transmit buffers): 130 to 145 KB of DMA memory per NIC, allocated only when the NIC
 is present.
@@ -119,7 +119,7 @@ Intel Management Engine (ME/AMT). What the driver does and what it does not do y
   `MANC`, so firmware keeps its defaults.
 
 ### virtio-net
-Uses the shared modern virtio-pci transport `hal/bus/virtio.c` (also used by virtio-blk): the vendor capability walk
+Uses the shared modern virtio-pci transport `kernel/hal/bus/virtio.c` (also used by virtio-blk): the vendor capability walk
 maps the common, notify and device-config regions, `virtio_transport_negotiate` does the status handshake, `virtio_transport_setup_queue`
 builds a split virtqueue. The receive queue interrupts (MSI-X or INTx). The transmit queue is reclaimed on each send
 with its interrupts suppressed; only when the ring is full does the driver allow its interrupt

@@ -14,9 +14,9 @@ through the firmware. Both follow the Linux code they are named after: `fs/pstor
 | `kernel/vfs/pstore_efi.c` | `efi_pstore` backend: one UEFI variable per dump part |
 | `kernel/vfs/pstore_erst.c` | `erst` backend: the ACPI Error Record Serialization Table, one CPER record per dump part |
 | `kernel/vfs/pstore_ram.c` | `ramoops` backend: dump zones in RAM that a warm reset keeps |
-| `hal/platform/firmware.c` | UEFI variable services: `GetVariable`, `GetNextVariableName`, `SetVariable` |
+| `kernel/hal/platform/firmware.c` | UEFI variable services: `GetVariable`, `GetNextVariableName`, `SetVariable` |
 | `kernel/core/kexec.c`, `kexec_relocate.asm` | the loaded image, its identity page map and the copy-and-jump code |
-| `kernel/linux/reboot_syscalls.c` | `reboot(2)` and `kexec_load(2)` |
+| `kernel/compatibility/linux/reboot_syscalls.c` | `reboot(2)` and `kexec_load(2)` |
 | `kernel/vfs/procfs.c` | `/proc/sysrq-trigger` (key `c` only) |
 
 ## Panic

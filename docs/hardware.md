@@ -11,8 +11,8 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ writt
 | Platform | SMP (multiple cores) | ✅ | threads run on every CPU: per-CPU EEVDF run queues, reschedule and TLB shootdown IPIs, affinity (q35 `-smp 4`, `make test` step 10). Kernel code is serialized by one kernel lock. See [scheduler.md](scheduler.md) |
 | Platform | CPU frequency scaling, thermal zones, fans | 🟡 | schedutil on scheduler events (no governor timer) over `intel_cpufreq` (HWP), `amd-pstate` (CPPC MSRs), `cppc_cpufreq` (`_CPC`) or `acpi-cpufreq` (`_PSS`); ACPI thermal zones with critical power-off, passive cooling through cpufreq and fans; Linux `cpufreq/policy*` and `/sys/class/thermal`. QEMU tests `_PSS`, `_CPC`, the zones and the governor with test SSDTs (`make test` steps 4, 10, 18); HWP, AMD CPPC, PERF_CTL and the thermal interrupt need a bare-metal check ([drivers/platform.md](drivers/platform.md#cpu-frequency-and-thermal)) |
 | Platform | HPET, CMOS RTC | ✅ | the HPET main counter is the clock source when the TSC is not invariant; the CMOS RTC sets `CLOCK_REALTIME` at boot. No RTC writes, alarms or HPET timers (comparators) yet |
-| Bus | PCI configuration space | ✅ | shared driver `hal/bus/pci`: enumeration through bridges, BARs, capabilities, PCIe ECAM (MCFG) with port I/O fallback, MSI/MSI-X |
-| Bus | virtio-pci (modern, virtio 1.x) | ✅ | shared transport `hal/bus/virtio` used by virtio-blk, virtio-net and virtio-snd; MSI-X or INTx |
+| Bus | PCI configuration space | ✅ | shared driver `kernel/hal/bus/pci`: enumeration through bridges, BARs, capabilities, PCIe ECAM (MCFG) with port I/O fallback, MSI/MSI-X |
+| Bus | virtio-pci (modern, virtio 1.x) | ✅ | shared transport `kernel/hal/bus/virtio` used by virtio-blk, virtio-net and virtio-snd; MSI-X or INTx |
 | Display | Firmware framebuffer (Limine GOP/VBE) | ✅ | |
 | Display | Bochs BGA (QEMU `-vga std`) | ✅ | |
 | Display | VirtIO-GPU 2D (QEMU `-vga virtio`) | ✅ | modern + legacy transport, firmware framebuffer scanout. UEFI needs `virtio-vga`. Bare `virtio-gpu-pci` gives OVMF no framebuffer ([drivers/graphics.md](drivers/graphics.md)) |

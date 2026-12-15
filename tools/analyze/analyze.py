@@ -32,7 +32,7 @@ def location(match):
 
 
 def compile_command(arguments, source):
-    flags = shlex.split(arguments.user_flags if source.startswith("userspace/") else arguments.kernel_flags)
+    flags = shlex.split(arguments.user_flags if source.startswith("distribution/userspace/") else arguments.kernel_flags)
     return flags + [source, "-c", "-o", "/dev/null"]
 
 
@@ -126,8 +126,10 @@ def main():
     parser.add_argument("--only", choices=CHECKS, action="append", help="run only this check (repeatable)")
     arguments = parser.parse_args()
 
-    user_sources = sorted(os.path.join(root, name) for root, _, names in os.walk("userspace") for name in names if name.endswith(".c"))
+    user_sources = sorted(os.path.join(root, name) for root, _, names in os.walk("distribution/userspace") for name in names if name.endswith(".c"))
     user_sources = [source.replace(os.sep, "/") for source in user_sources]
+    if not user_sources:
+        parser.error("no C sources found in distribution/userspace")
     sources = list(arguments.kernel_sources) + user_sources
     new_total = 0
     for check in arguments.only or CHECKS:

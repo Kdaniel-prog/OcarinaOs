@@ -2,7 +2,7 @@
  * kernel/boot/boot_flow.c — OcarinaOs boot splash
  *
  * Splash: logo + gradient progress bar + title text while kmain initializes.
- * All drawing uses hal/display only; the userspace compositor takes over.
+ * All drawing uses kernel/hal/display only; the userspace compositor takes over.
  */
 
 #include "boot_flow.h"

@@ -1,8 +1,0 @@
-/* kernel/linux/filesystem_information.h — the mount flags of statfs, /proc/self/mountinfo and /proc/mounts; see docs/linux-abi.md ("statfs and mounts"). */
-#pragma once
-#include "../../kernel/vfs/vfs.h"
-
-/* The ST_* flags statfs reports for mount (0 without one): nosuid, nodev and noexec on cgroup2, relatime. */
-int64_t linux_mount_flags(const mount_t *mount);
-/* Adds mountinfo to /proc/self and mounts to /proc. */
-void linux_filesystem_information_initialize(vnode_t *proc_directory);

@@ -2,12 +2,12 @@
 
 This page covers how threads are scheduled on all CPUs, how the kernel serializes its own code, how time is kept
 without a periodic tick, and the lock order. Code: `kernel/sched/` (scheduler, kernel lock, timer queues, balanced
-tree), `hal/cpu/` (per-CPU setup, SMP bring-up, LAPIC, TLB shootdown), `hal/platform/` (clock, PIT, HPET, CMOS RTC).
+tree), `kernel/hal/cpu/` (per-CPU setup, SMP bring-up, LAPIC, TLB shootdown), `kernel/hal/platform/` (clock, PIT, HPET, CMOS RTC).
 
 ## Per-CPU state
-Every CPU has a `per_cpu_t` (`hal/cpu/per_cpu.h`) in `per_cpu_blocks[]`, reached through `MSR_GS_BASE` (kernel) and
+Every CPU has a `per_cpu_t` (`kernel/hal/cpu/per_cpu.h`) in `per_cpu_blocks[]`, reached through `MSR_GS_BASE` (kernel) and
 `swapgs` on every ring-3 entry and exit. It holds the syscall stack slots, the current thread, the reschedule flag, the
-idle flag and the active page map. `cpu_initialize_current(index)` (`hal/cpu/cpu.c`) does the same setup on the
+idle flag and the active page map. `cpu_initialize_current(index)` (`kernel/hal/cpu/cpu.c`) does the same setup on the
 bootstrap CPU and on every application processor (AP): EFER.SCE/NXE, CR4.OSFXSR, its own GDT + TSS, the IDT, GS base,
 the syscall MSRs. It also has two empty hooks, one for a microcode update (backlog INST-2) and one for the
 machine-check banks (REL-3). `gdt_set_tss_rsp0(cpu, stack)` updates only that CPU's TSS. Each TSS also gets three
@@ -15,14 +15,14 @@ interrupt stacks (IST 1-3, guarded kernel stacks) for #DF, NMI and #MC, see [sec
 are set by `local_apic_initialize_application_processor()` and the LAPIC timer by
 `system_timer_initialize_application_processor()`.
 
-APs are started by Limine (`hal/cpu/smp.c`). Each AP runs the per-CPU setup, sets its bit in `per_cpu_online_mask`,
+APs are started by Limine (`kernel/hal/cpu/smp.c`). Each AP runs the per-CPU setup, sets its bit in `per_cpu_online_mask`,
 sends the bootstrap CPU a reschedule IPI and enters `sched_idle()`. The bootstrap CPU waits in `hlt` (woken by those
 IPIs or a 1 s one-shot timer) and prints `[SMP] N CPUs online, threads run on all of them`.
 
 ## Kernel lock
 User code runs on all CPUs at once. Kernel code still runs under one **kernel lock** (`kernel/sched/kernel_lock.c`), the
 first step that the Linux, Windows and macOS personalities need, because their tables (fd tables, pipes, sockets, VFS,
-address spaces, `kernel/linux/wait.c`) have no locks of their own (the PMM, the heap's slab caches and the page cache
+address spaces, `kernel/compatibility/linux/wait.c`) have no locks of their own (the PMM, the heap's slab caches and the page cache
 have spinlocks).
 - Taken at syscall entry (`syscall.asm`), at a CPU exception from ring 3 (`irq.asm`), when a new thread starts
   (`sched_thread_start`) and when an interrupt from ring 3 has a signal to deliver (`sched_user_interrupt_return`).
@@ -112,7 +112,7 @@ and 300 s averages are updated lazily on read in 2 s periods (Linux `calc_avgs`,
 - `sched_setaffinity` / `sched_getaffinity` use a real 64-CPU mask (`thread->affinity_mask`). A running thread that
   loses its CPU migrates at its next switch (`migrate_after_switch`).
 
-- **cpuset** (cgroup v2 controller, `kernel/linux/cgroup_cpuset.c`): a thread has two masks, `affinity_mask` (what
+- **cpuset** (cgroup v2 controller, `kernel/compatibility/linux/cgroup_cpuset.c`): a thread has two masks, `affinity_mask` (what
   `sched_setaffinity` set) and `cpuset_mask` (`cpuset.cpus.effective` of its cgroup, set by `sched_set_cpuset` when the thread
   starts, its process migrates or the effective CPUs change). It may run where both agree (`sched_thread_cpus`);
   `sched_getaffinity` reports that, and `sched_setaffinity` is `EINVAL` when the mask names no CPU of the cpuset. The
@@ -159,7 +159,7 @@ thread resumes with its own interrupt flag; new threads start with interrupts of
 `[SCHED] self-test: interrupt flag kept per thread across context switches`. The old virtio-gpu workaround for the
 leaked flag is gone. virtio-gpu commands now sleep on the queue interrupt, with up to 16 commands in flight (see below).
 
-## TLB shootdown (`hal/cpu/tlb.c`)
+## TLB shootdown (`kernel/hal/cpu/tlb.c`)
 `tlb_shootdown_range(pagemap, start, end)` flushes the range locally if the page map is active, then sends vector 0xF2 to
 every other online CPU that is not idle and spins until each has flushed (only if its CR3 matches): `invlpg` per page up
 to 33 pages, a CR3 reload above that (Linux `tlb_single_page_flush_ceiling`). Idle CPUs run
@@ -172,12 +172,12 @@ the page-fault handler. The spin is bounded by one IPI round trip. A dying proce
 map before the old one is freed.
 
 ## Tickless time
-### Clock source (`hal/platform/system_timer.c`)
+### Clock source (`kernel/hal/platform/system_timer.c`)
 `system_timer_nanoseconds()` is the monotonic clock. At boot the PIT runs at 100 Hz for 10 ticks (100 ms) while the
 kernel reads the TSC, the HPET and the LAPIC timer at each edge, then the PIT is masked for good.
 - Clock source: the TSC if it is invariant (CPUID 0x80000007 EDX bit 8), otherwise the 64-bit HPET main counter
-  (`hal/platform/hpet.c`), otherwise the TSC anyway. Counts convert to nanoseconds with a 32.32 fixed-point factor.
-- `CLOCK_REALTIME` = monotonic + an offset read once from the CMOS RTC (`hal/platform/rtc.c`, BCD and 12-hour formats,
+  (`kernel/hal/platform/hpet.c`), otherwise the TSC anyway. Counts convert to nanoseconds with a 32.32 fixed-point factor.
+- `CLOCK_REALTIME` = monotonic + an offset read once from the CMOS RTC (`kernel/hal/platform/rtc.c`, BCD and 12-hour formats,
   read twice until two reads match).
 - `tick_count` (10 ms units) is derived from the clock for older code (`linux_sleep`, poll and futex timeouts).
 - `system_timer_resynchronize()` re-reads the clock base and the RTC offset. Boot uses it; resume from suspend
@@ -202,7 +202,7 @@ arm the thread's own `sleep_timer`, so they wake within the timer interrupt late
 stops from C2 on (Linux `lapic_timer_check_state`), so the idle driver drops those states; an HPET broadcast timer
 would bring them back (not done yet). The boot line reports which case applies.
 
-### Idle states (`hal/cpu/cpu_idle.c`, `hal/platform/acpi_processor.c`)
+### Idle states (`kernel/hal/cpu/cpu_idle.c`, `kernel/hal/platform/acpi_processor.c`)
 Like Linux `acpi_idle`, the states come from ACPI:
 - At boot every processor object (`Processor` or `ACPI0007`) gets the OS capabilities through `_OSC` (processor UUID
   `4077A616-...`), else `_PDC`: Linux's `arch_acpi_set_proc_cap_bits` (SMP C-states, FFH C1 and C2/C3 when MWAIT
@@ -228,7 +228,7 @@ residency counters.
 
 ### CPU frequency
 One implementation: the schedutil governor, the HWP, CPPC and `_PSS` drivers, the energy preference that follows the AC adapter
-and the thermal limits are in [drivers/platform.md](drivers/platform.md#cpu-frequency-and-thermal) (`hal/platform/cpu_frequency*.c`).
+and the thermal limits are in [drivers/platform.md](drivers/platform.md#cpu-frequency-and-thermal) (`kernel/hal/platform/cpu_frequency*.c`).
 
 ### Measured (QEMU q35, 4 CPUs, TCG)
 - Before: a 100 Hz periodic LAPIC tick on the bootstrap CPU, always on; APs were never used.
@@ -269,7 +269,7 @@ Not implemented yet. The plan:
 For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then the APs come back online.
 
 ## Known risks and gaps
-- Linux blocking (`kernel/linux/wait.c`) is still separate from `wait_queue_t`; it is protected by the kernel lock,
+- Linux blocking (`kernel/compatibility/linux/wait.c`) is still separate from `wait_queue_t`; it is protected by the kernel lock,
   and the merge (docs/linux-abi.md) is part of the Linux ABI track.
 - `timerfd`, `poll`, `epoll_wait`, `futex` timeouts still round to 10 ms ticks; only sleeps use the timer queues.
 - No periodic balancing between busy CPUs, no NUMA or SMT awareness, no `SCHED_FIFO`/`SCHED_RR`. Group entity

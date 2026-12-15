@@ -6,7 +6,7 @@ started, or if it ever exits, the kernel prints `[init] ...: kernel panic` and h
 The NT and Mach demo modules (`wintest`, `mactest`) are the one exception: `execve` has no PE or Mach-O loader, so
 `kmain` still starts them itself.
 
-Source: `userspace/init/` (freestanding, no libc, about 10 KiB). Boot module order is in `boot/limine.conf`: a module
+Source: `distribution/userspace/init/` (freestanding, no libc, about 10 KiB). Boot module order is in `distribution/boot/limine.conf`: a module
 whose command line starts with `/` is installed at that absolute path in the ramfs (`/sbin/init`,
 `/etc/ocarina/services/<name>`).
 
@@ -27,7 +27,7 @@ whose command line starts with `/` is installed at that absolute path in the ram
    `sync()`, then `reboot(LINUX_REBOOT_CMD_POWER_OFF)` (`[init] powering off`, then the kernel's `reboot: Power down`).
 
 ## Service files
-One file per service in `boot/services/`, installed as `/etc/ocarina/services/<name>`. Lines are `key=value`;
+One file per service in `distribution/boot/services/`, installed as `/etc/ocarina/services/<name>`. Lines are `key=value`;
 `#` starts a comment line.
 
 | Key | Meaning |
@@ -44,7 +44,7 @@ The test-only boot entry (`make iso-test` builds `ocarina-test.iso`; the UBSAN I
 autostart: a disk cannot run code at boot.
 
 ## Kernel side
-- **Reparenting** (`kernel/linux/task.c`, Linux `find_new_reaper`/`reparent_leader`): when a process exits, its
+- **Reparenting** (`kernel/compatibility/linux/task.c`, Linux `find_new_reaper`/`reparent_leader`): when a process exits, its
   children go to the closest living ancestor that set `PR_SET_CHILD_SUBREAPER`, else to init. Their exit signal
   becomes `SIGCHLD`, and a child that is already a zombie is reported to the new parent at once (or freed, if the
   new parent ignores `SIGCHLD`). An orphan's `getppid()` is 1.

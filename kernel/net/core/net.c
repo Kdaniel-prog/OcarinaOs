@@ -13,7 +13,7 @@
 #include "platform/system_timer.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/core/kernel_services.h"
-#include "../../kernel/linux/wait.h"
+#include "linux/wait.h"
 
 static wait_queue_t network_wait_queue = WAIT_QUEUE_INITIALIZER;
 static volatile uint32_t network_work_pending;

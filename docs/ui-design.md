@@ -108,7 +108,7 @@ No shell part is done until every input on it works. Each component's doc row or
 - Respect "reduce motion" and keep notifications on screen until dismissed when the setting asks for it.
 
 ## Setup wizard (owner, 2026-12-12: redesign from scratch)
-The current `userspace/setup/` wizard is unusable. It is **not** a base for the new one: the new wizard is designed from
+The current `distribution/userspace/setup/` wizard is unusable. It is **not** a base for the new one: the new wizard is designed from
 the mockups below and replaces it; the old code is deleted when the new one lands (roadmap U6).
 Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) · [text size and voice](design/setup-accessibility-mockup.png) ·
 [keyboard](design/setup-keyboard-mockup.png) · [**time zone**](design/setup-timezone-mockup.png) · [date and time](design/setup-datetime-mockup.png) ·

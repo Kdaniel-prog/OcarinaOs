@@ -23,7 +23,7 @@ Every correct Linux syscall or Wayland message unlocks thousands of existing pro
 └────────────────────────────────┬───────────────────────────────────────┬──────────────────────────────┘
                      Linux syscall ABI (primary)                NT syscall ABI      Mach/BSD ABI (low priority)
 ┌────────────────────────────────┴───────────────── Kernel ──────────────┴──────────────────────────────┐
-│  Personalities: linux/ (ELF, syscalls, signals, /proc, /sys)   windows/ (PE, NT calls)   macos/       │
+│  Compatibility: linux/ (ELF, syscalls, signals, /proc, /sys)   windows/ (PE, NT calls)   macos/       │
 │  Core: scheduler (SMP, wait queues) · memory (demand paging, page cache, shared libs) · VFS           │
 │        (ext4, FAT32/exFAT, NTFS read, ramfs, devfs, procfs, sysfs) · IPC (AF_UNIX, pipes, shm, futex) │
 │  Network: virtio-net/e1000 → Ethernet/ARP → IPv4/IPv6 → TCP/UDP → DHCP/DNS → Linux socket ABI         │
@@ -39,8 +39,8 @@ Like Linux, the kernel and the systems built on it are separate products:
 
 | Name | What | Contents |
 |------|------|----------|
-| **Ocarina** | The kernel | `kernel/`, `hal/`, the Linux driver compatibility layer, the Linux/NT/Mach ABIs |
-| **OcarinaOs Desktop** | First distribution | Wayland compositor, Windows 11-style shell, setup wizard, Game Layer, package manager |
+| **Ocarina** | The kernel | `kernel/`, `kernel/hal/`, the Linux driver compatibility layer, the Linux/NT/Mach ABIs |
+| **OcarinaOs Desktop** | First distribution (`distribution/`) | Wayland compositor, Windows 11-style shell, setup wizard, Game Layer, package manager |
 | **OcarinaOs Server** | Headless distribution for AI and other servers | No compositor; SSH, containers (namespaces, cgroup v2), GPU compute (CUDA through the NVIDIA open modules, ROCm through `amdgpu`), remote management (ENT) |
 | Later | Tablet, phone, game edition | Game edition: a gamescope session with Steam Big Picture, like SteamOS's Game Mode |
 
@@ -50,15 +50,30 @@ Rules:
   hardware early, with Linux's GPU and Wi-Fi drivers, and switch to the Ocarina kernel once it passes the hardware tests.
 - **Anyone may build a distribution on Ocarina** (GPL-2.0). Milestone proving the ABI is complete: an unmodified Debian
   userspace with systemd boots on the Ocarina kernel ([roadmap.md](roadmap.md#kernel-and-distributions-owner-2026-12-13)).
-- One repository, split at the top level into kernel, distributions, tools and docs (ticket REPO-1, done after the open
-  branches are merged).
+- Keep the kernel and distribution in separate source trees. Host tools, tests, documentation
+  and external dependencies stay at the repository root. Generated ISO paths are unchanged.
+
+### Compatibility boundaries
+
+| Responsibility | Location | Execution model |
+|---|---|---|
+| CPU, graphics, storage and input | `kernel/hal/` | Drivers expose device interfaces to the VFS. |
+| Imported Linux drivers | `kernel/linux_compatibility/` | The driver bridge adapts Linux kernel interfaces. |
+| Linux apps | `kernel/compatibility/linux/` | ELF loading and system calls use the shared scheduler, virtual memory, IPC and VFS. |
+| Windows apps | `distribution/userspace/` | Wine runs on the Linux ABI. Proton and the graphics stack belong here. The native PE tests in `kernel/compatibility/windows/` exercise a small NT subset. |
+| macOS apps, later | `kernel/compatibility/macos/` | Keep Mach-O and Darwin experiments isolated. Evaluate Darling in userspace after Linux and Windows. |
+| Desktop and app policy | `distribution/userspace/` | The compositor, shell, store and settings communicate through userspace services. The kernel enforces resource access. |
+
+The default image runs the compositor and setup wizard. Wine currently comes from the test disk.
+The store, per-app permission prompts, Proton and Darling are planned components.
+
 
 ## Layer rules (where code goes)
 | Rule | Why |
 |------|-----|
 | The kernel does no drawing and has no GUI. It exposes devices only. | Crash isolation and low kernel footprint |
 | GUI, shell and apps are userspace processes. | Same as every modern OS |
-| The compositor speaks the **real Wayland protocol**. The old custom `userspace/compositor/proto.h` protocol and the in-kernel `kernel/wayland/` server are migration leftovers: move the Wayland server into the userspace compositor, then delete both. | Chrome (Ozone/Wayland), Firefox, GTK, Qt, SDL2 and Wine's `winewayland.drv` all work with no porting |
+| The compositor speaks the **real Wayland protocol**. The old custom `distribution/userspace/compositor/proto.h` protocol and the in-kernel `kernel/wayland/` server are migration leftovers: move the Wayland server into the userspace compositor, then delete both. | Chrome (Ozone/Wayland), Firefox, GTK, Qt, SDL2 and Wine's `winewayland.drv` all work with no porting |
 | Device interfaces copy Linux (DRM ioctls, evdev structs, ALSA). | Mesa, libinput and SDL run unmodified |
 | Networking is in the kernel up to sockets. TLS and HTTP live in userspace libraries. | Same split as Linux. Browsers bring their own TLS |
 | Windows games go through Wine/Proton on the Linux ABI, not through a native Win32 rewrite. | ReactOS shows that a native rewrite takes decades |
@@ -107,7 +122,7 @@ Once Steam for Linux runs, Steam brings its own Proton for Steam games automatic
 **ReactOS (checked 2026-12-12):** its user-mode DLLs are almost all Wine code, so it does not run Windows programs
 better than Wine. What it does give us:
 - its own `ntdll`, `kernel32`, `user32`, `gdi32` and NT kernel. These are GPL-2.0, the same as our kernel, so they are
-  a legal reference, and a code source with credit, for the small native NT personality (`kernel/windows/`);
+  a legal reference, and a code source with credit, for the small native NT personality (`kernel/compatibility/windows/`);
 - its API tests (`modules/rostests`), which document undocumented NT behaviour.
 
 It does not change the plan: Windows apps go through the Game Layer, and Windows kernel drivers are not a goal
@@ -116,7 +131,7 @@ only kept safe: per-process handle tables of `open_file_t`, unknown services fai
 helpers, and every personality shares one process teardown ([security.md](security.md#nt-and-mach-personalities-sec-4)).
 
 ### Networking
-NIC drivers (`hal/net/`) register with the network interface layer (`kernel/net/core/network_interface`); the stack
+NIC drivers (`kernel/hal/net/`) register with the network interface layer (`kernel/net/core/network_interface`); the stack
 (ARP, IPv4, DHCP, TCP, `AF_INET` stream sockets) sends and receives only through it and binds to the first interface
 with link up. Details and the driver list: [drivers/network.md](drivers/network.md).
 NIC interrupts wake the network thread (`kernel/net/core/net.c`), which sleeps until the next interrupt or stack
@@ -138,7 +153,7 @@ Shared libraries are `.so`. File Explorer shows the name and icon from the `.des
 
 ### Opening a download and granting access (planned)
 
-Keep the system installer in `userspace/installer/`. It formats disks and installs OcarinaOs.
+Keep the system installer in `distribution/userspace/installer/`. It formats disks and installs OcarinaOs.
 Opening a downloaded app must never invoke that installer. The proposed app flow has four parts.
 
 1. File Explorer sends the selected file to a userspace app service. Identify the format from the

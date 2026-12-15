@@ -1,6 +1,6 @@
 # Boot: Limine entries and the kernel command line
 
-Code: `boot/limine.conf` (entries), `kernel/core/boot_parameters.c` (parser), `kmain` in `kernel/core/main.c` (what
+Code: `distribution/boot/limine.conf` (entries), `kernel/core/boot_parameters.c` (parser), `kmain` in `kernel/core/main.c` (what
 each parameter changes), `kernel/boot/boot_flow.c` (the boot splash drawn while drivers start).
 
 ## Boot entries

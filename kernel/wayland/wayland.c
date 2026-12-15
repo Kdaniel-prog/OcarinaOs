@@ -10,13 +10,13 @@
  *   File descriptors: out-of-band via SCM_RIGHTS (stored in unix_sock pending_fds)
  */
 #include "wayland.h"
-#include "../linux/unix_socket.h"
-#include "../../hal/platform/serial.h"
-#include "../../hal/display/fb.h"
-#include "../../hal/display/gfx.h"
-#include "../../hal/input/kbd.h"
-#include "../../hal/input/mouse.h"
-#include "../../kernel/mm/heap.h"
+#include "../compatibility/linux/unix_socket.h"
+#include "../hal/platform/serial.h"
+#include "../hal/display/fb.h"
+#include "../hal/display/gfx.h"
+#include "../hal/input/kbd.h"
+#include "../hal/input/mouse.h"
+#include "../mm/heap.h"
 #include <stdint.h>
 #include <stddef.h>
 

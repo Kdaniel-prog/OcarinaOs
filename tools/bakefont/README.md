@@ -14,16 +14,16 @@ embed the pre-rasterised glyph coverage values as static C arrays.
 
 | Output header | Content |
 |---|---|
-| `include/assets/font_ui16.h` | 16 px body text (Inter Regular or similar) |
-| `include/assets/font_ui32.h` | 32 px heading text |
-| `include/assets/icons20.h`   | 20 px icon glyphs from an icon font (Phosphor, Material) |
+| `kernel/include/assets/font_ui16.h` | 16 px body text (Inter Regular or similar) |
+| `kernel/include/assets/font_ui32.h` | 32 px heading text |
+| `kernel/include/assets/icons20.h`   | 20 px icon glyphs from an icon font (Phosphor, Material) |
 
 Each header contains:
 - `uint8_t atlas_pixels[ATLAS_H][ATLAS_W]` — 8-bit alpha coverage per pixel
 - `struct glyph_info glyphs[N_GLYPHS]`    — x/y/w/h/advance per codepoint
 - `int atlas_w, atlas_h`                  — atlas dimensions
 
-The kernel renderer (`hal/font_atlas.c`) blits from these arrays onto the
+The kernel renderer (`kernel/hal/display/font_atlas.c`) blits from these arrays onto the
 framebuffer or canvas using integer alpha blending.
 
 ## Setup
@@ -53,9 +53,9 @@ gcc -O2 -o bakefont bakefont.c -lm
 ### 3. Run the baker
 
 ```sh
-./bakefont inter_regular.ttf  16 "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_\`abcdefghijklmnopqrstuvwxyz{|}~" ../../include/assets/font_ui16.h
-./bakefont inter_regular.ttf  32 "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz0123456789.,!?" ../../include/assets/font_ui32.h
-./bakefont phosphor.ttf       20 "\ue000\ue001\ue002\ue003\ue004\ue005\ue006\ue007\ue008\ue009\ue00a\ue00b\ue00c\ue00d\ue00e\ue00f" ../../include/assets/icons20.h
+./bakefont inter_regular.ttf  16 "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_\`abcdefghijklmnopqrstuvwxyz{|}~" ../../kernel/include/assets/font_ui16.h
+./bakefont inter_regular.ttf  32 "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz0123456789.,!?" ../../kernel/include/assets/font_ui32.h
+./bakefont phosphor.ttf       20 "\ue000\ue001\ue002\ue003\ue004\ue005\ue006\ue007\ue008\ue009\ue00a\ue00b\ue00c\ue00d\ue00e\ue00f" ../../kernel/include/assets/icons20.h
 ```
 
 ### 4. Rebuild the kernel

@@ -5,15 +5,15 @@ Renders "OCARINA OS" and "LOADING" with the Ubuntu font, applies a neon-cyan
 glow, and exports ARGB pixel arrays as C header files.
 
 Usage:  python3 tools/gen_text_headers.py
-Output: include/assets/title_text.h
-        include/assets/loading_text.h
+Output: kernel/include/assets/title_text.h
+        kernel/include/assets/loading_text.h
 """
 
 import os, sys
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 FONT_PATH    = "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf"
-OUT_DIR      = "/mnt/b/codes/OcarinaOs/include/assets"
+OUT_DIR      = "/mnt/b/codes/OcarinaOs/kernel/include/assets"
 
 # Neon palette (matches boot_flow.c)
 COL_TEXT     = (205, 233, 247)   # COL_TEXT   — pale blue-white for title

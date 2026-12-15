@@ -19,21 +19,21 @@ Kernel code never dereferences a user pointer. Every read or write of user memor
 
 The NT and Mach personalities use the same helpers (see [NT and Mach personalities](#nt-and-mach-personalities-sec-4)).
 Linux syscall helpers built on top: `linux_copy_path_from_user` (`-EFAULT`, `-ENAMETOOLONG`, `-ENOENT` for an empty
-path) and `linux_resolve_path(dirfd, user_path, out)` in `kernel/linux/task.c`.
+path) and `linux_resolve_path(dirfd, user_path, out)` in `kernel/compatibility/linux/task.c`.
 
 ### How a fault becomes `-EFAULT`
 1. `kernel/mm/user_memory.c` rejects ranges that wrap or reach `USER_SPACE_END` (`0x7FFFFFFFF000`, Linux's
    `TASK_SIZE_MAX`: the last canonical page is never user memory, so kernel and non-canonical addresses never reach the
    copy).
-2. The copy itself runs in `hal/cpu/user_copy.asm` (`rep movsb`, `rep stosb`, a byte loop for strings). Each
+2. The copy itself runs in `kernel/hal/cpu/user_copy.asm` (`rep movsb`, `rep stosb`, a byte loop for strings). Each
    instruction that may touch user memory has an entry in the `.exception_table` section: (faulting instruction,
    fixup address).
-3. A page fault in kernel mode first goes to the Linux exception hook (`kernel/linux/signal.c`). For an address below
+3. A page fault in kernel mode first goes to the Linux exception hook (`kernel/compatibility/linux/signal.c`). For an address below
    `USER_SPACE_END` it runs the normal demand-paging and copy-on-write handler, so a helper can touch pages that are not
    mapped yet. The hook refuses instruction fetches (SMEP) and, with SMAP on, any access while `RFLAGS.AC` is clear,
    which means outside a helper.
-4. If the hook cannot resolve the fault, `exception_dispatch` (`hal/cpu/idt.c`) looks the faulting RIP up in the
-   exception table (`hal/cpu/exception_table.c`) and resumes at the fixup, which returns the bytes not copied. The
+4. If the hook cannot resolve the fault, `exception_dispatch` (`kernel/hal/cpu/idt.c`) looks the faulting RIP up in the
+   exception table (`kernel/hal/cpu/exception_table.c`) and resumes at the fixup, which returns the bytes not copied. The
    C wrapper turns that into `-EFAULT`. A kernel fault with no table entry is a kernel bug and panics.
 
 The table is sorted once at boot (insertion sort, four entries today) and searched with a binary search, so the lookup
@@ -83,7 +83,7 @@ The NT personality only runs small PE tools (Windows games use Wine on the Linux
 - **Every pointer goes through the helpers.** `NtWriteFile`, `NtReadFile` and BSD `write` check the whole range with
   `user_range_valid` first, so a kernel address fails before any byte moves: `STATUS_ACCESS_VIOLATION`, or `EFAULT`
   for BSD. `NtCreateFile` closes the new handle again when it cannot store it.
-- **Per-process handle tables** (`kernel/windows/handle.c`): a growable array with a free list, O(1) insert, lookup and
+- **Per-process handle tables** (`kernel/compatibility/windows/handle.c`): a growable array with a free list, O(1) insert, lookup and
   close, amortized O(1) growth by doubling. Handle values are `(slot + 1) * 4`, as in NT; the table is allocated on
   the first open and capped at 4096 handles. An entry holds an `open_file_t`, the same open file description as Linux,
   and `NtCreateFile` opens regular files only (devices and pipes block on Linux wait queues).
@@ -104,7 +104,7 @@ The NT personality only runs small PE tools (Windows games use Wine on the Linux
   kernel half of its page map.
 
 ## Kernel page tables (SEC-3)
-- **Limine base revision 3** (`hal/platform/limine_requests.c`; `kmain` stops if the bootloader does not honour it):
+- **Limine base revision 3** (`kernel/hal/platform/limine_requests.c`; `kmain` stops if the bootloader does not honour it):
   no lower-half identity map, and the HHDM covers only usable RAM, bootloader-reclaimable memory, the kernel and
   modules, and framebuffers. Firmware tables are mapped on demand with `vmm_map_firmware_memory` (read-only, NX); ACPI
   uses it for the RSDP (a physical address in revision 3) and every table.
@@ -174,14 +174,14 @@ brk start, with Linux's entropy. The table and the `ADDR_NO_RANDOMIZE` opt-out a
   the one `memset` (`rep stosb`) shared by the kernel and the Linux shim.
 
 ## CPU protection bits
-`cpu_enable_features` (`hal/cpu/cpu.c`) sets, on every CPU, whatever CPUID leaf 7 reports:
+`cpu_enable_features` (`kernel/hal/cpu/cpu.c`) sets, on every CPU, whatever CPUID leaf 7 reports:
 - **SMEP** (CR4 bit 20): the kernel faults instead of executing a user page.
 - **SMAP** (CR4 bit 21): the kernel faults on any user page unless `RFLAGS.AC` is set. Only the helpers in
   `user_copy.asm` set it (`stac` ... `clac`). Interrupt and exception entries run `clac`, and `SYSCALL` clears AC through
   `MSR_FMASK`, so no handler inherits an open window from user mode or from an interrupted helper. On CPUs without
   SMAP, `stac`/`clac` would raise `#UD`, so they run only when `user_access_smap_enabled` is set.
 - **UMIP** (CR4 bit 11): `sgdt`, `sidt`, `sldt`, `smsw` and `str` fault in user mode, so user programs cannot read
-  kernel table addresses. Like Linux 5.4+ (`arch/x86/kernel/umip.c`), `kernel/linux/umip.c` emulates `sgdt`, `sidt`
+  kernel table addresses. Like Linux 5.4+ (`arch/x86/kernel/umip.c`), `kernel/compatibility/linux/umip.c` emulates `sgdt`, `sidt`
   and `smsw` for the faulting process: the table bases read `0xFFFFFFFFFFFE0000` (GDT) and `0xFFFFFFFFFFFF0000`
   (IDT) with limit 0, and `smsw` reads `0x80050033`. 64-bit Windows games under Wine execute these instructions and
   would crash otherwise. `sldt` and `str` are not emulated and raise SIGSEGV, as on Linux. The decoder handles
@@ -193,7 +193,7 @@ The bootstrap CPU prints what it enabled, for example `[CPU] SMEP SMAP UMIP on`,
 `[CPU] no SMEP, SMAP or UMIP on this CPU`.
 
 ## Credentials (SEC-8)
-`kernel/linux/credentials.c` follows Linux `struct cred`: real, effective, saved and filesystem UID and GID, the
+`kernel/compatibility/linux/credentials.c` follows Linux `struct cred`: real, effective, saved and filesystem UID and GID, the
 supplementary groups (sorted with heap sort, searched with binary search, shared by reference count), the five
 capability sets (inheritable, permitted, effective, bounding, ambient; capabilities 0 to 40 like Linux 6.x) and the
 securebits. Credentials belong to a thread (`linux_thread_t.credentials`, Linux `task->cred`), are shared with
@@ -202,7 +202,7 @@ reference counts, and never change once installed: a change copies them, edits t
 threads with its `SIGSETXID` broadcast, as on Linux. init starts as root with every capability, and children inherit
 their creator's credentials.
 
-- **IDs** (`kernel/linux/credential_syscalls.c`, Linux `kernel/sys.c`): `setuid`, `setgid`, `setreuid`, `setregid`,
+- **IDs** (`kernel/compatibility/linux/credential_syscalls.c`, Linux `kernel/sys.c`): `setuid`, `setgid`, `setreuid`, `setregid`,
   `setresuid`, `setresgid`, `setfsuid`, `setfsgid`, `setgroups`/`getgroups` with Linux's rules: without `CAP_SETUID`
   (`CAP_SETGID`) a process may only pick one of its current real, effective or saved IDs; `-1` keeps an ID;
   `setuid(-1)` is `EINVAL`; `setfsuid` returns the old value either way; `setgroups` needs `CAP_SETGID` (`EPERM`) and at
@@ -238,7 +238,7 @@ their creator's credentials.
 
 ## File permissions (SEC-9)
 The VFS asks a policy hook (`vfs_access_control_t` in `kernel/vfs/vfs.h`); the Linux personality installs
-`kernel/linux/file_permissions.c`. Kernel threads have no Linux thread and pass every check.
+`kernel/compatibility/linux/file_permissions.c`. Kernel threads have no Linux thread and pass every check.
 - **Checks (Linux `generic_permission`):** the owner, group or other bits by fsuid, fsgid and the supplementary groups;
   then `CAP_DAC_READ_SEARCH` (read files, read and search directories) and `CAP_DAC_OVERRIDE` (everything, but a file
   must have at least one execute bit to run). The path walk needs search (`x`) on every directory; `open` the access

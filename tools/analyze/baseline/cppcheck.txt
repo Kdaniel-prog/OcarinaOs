@@ -1,11 +1,11 @@
-hal/audio/hda.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
-hal/cpu/exception_table.c|comparePointers|Subtracting pointers that point to different objects
-hal/cpu/exception_table.c|comparePointers|Subtracting pointers that point to different objects
-hal/display/virtio_gpu.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
-hal/input/evdev.c|arrayIndexThenCheck|Array index 'index' is used before limits check.
+kernel/hal/audio/hda.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
+kernel/hal/cpu/exception_table.c|comparePointers|Subtracting pointers that point to different objects
+kernel/hal/cpu/exception_table.c|comparePointers|Subtracting pointers that point to different objects
+kernel/hal/display/virtio_gpu.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
+kernel/hal/input/evdev.c|arrayIndexThenCheck|Array index 'index' is used before limits check.
 kernel/block/block.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
 kernel/block/block.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
-kernel/linux/poll_syscalls.c|legacyUninitvar|Uninitialized variable: set_storage[kind]
+kernel/compatibility/linux/poll_syscalls.c|legacyUninitvar|Uninitialized variable: set_storage[kind]
 kernel/vfs/ramfs.c|arrayIndexThenCheck|Array index 'index' is used before limits check.
 kernel/vfs/vfs.c|arrayIndexThenCheck|Array index 'index' is used before limits check.
 kernel/wayland/wayland.c|arrayIndexOutOfBoundsCond|Either the condition 'i<108-1' is redundant or the array 'path[15]' is accessed at index 106, which is out of bounds.

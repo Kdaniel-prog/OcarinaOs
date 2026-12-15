@@ -16,8 +16,8 @@
 #include "../sched/process.h"
 #include "../vfs/vfs.h"
 #include "../net/core/network_interface.h"
-#include "../linux/generic_netlink.h"
-#include "../linux/linux_uapi.h"
+#include "../compatibility/linux/generic_netlink.h"
+#include "../compatibility/linux/linux_uapi.h"
 
 #define PAGE_BYTES            4096ULL
 #define PCI_OFFSET_COMMAND_REGISTER   0x04

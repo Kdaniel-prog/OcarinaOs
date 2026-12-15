@@ -13,11 +13,11 @@ Mesa (virgl Gallium driver, venus Vulkan driver)   compositor / KMS clients
    drm_mode.c    KMS: one CRTC/encoder/connector on the first scanout, dumb buffers, framebuffers
    drm_virtgpu.c the virtio-gpu DRM driver: drm_driver_t table, driver ioctls, object callbacks
         │
-hal/display/virtio_gpu.c   control queue on hal/bus/virtio.c, 2D + virgl 3D commands
+kernel/hal/display/virtio_gpu.c   control queue on kernel/hal/bus/virtio.c, 2D + virgl 3D commands
 ```
 
-## VirtIO-GPU driver (`hal/display/virtio_gpu.c`)
-- **Transport:** the shared modern virtio-pci transport `hal/bus/virtio.c` (common, notify, ISR and device-config
+## VirtIO-GPU driver (`kernel/hal/display/virtio_gpu.c`)
+- **Transport:** the shared modern virtio-pci transport `kernel/hal/bus/virtio.c` (common, notify, ISR and device-config
   regions, split queues, MSI-X or INTx), like virtio-blk, virtio-net and virtio-snd. The driver itself only reads the
   shared-memory capability with id `VIRTIO_GPU_SHM_ID_HOST_VISIBLE`. There is no legacy transport. Only the control
   queue is set up (at most 64 entries).
@@ -173,7 +173,7 @@ libdrm finds the GPU without udev: `drmGetNodeTypeFromFd` checks `st_rdev`, and 
   DXVK/VKD3D games.
 
 ## Testing
-`make test` steps 3 and 5 ([../testing.md](../testing.md)) run `userspace/drm_test` (started at boot from the `drm_test`
+`make test` steps 3 and 5 ([../testing.md](../testing.md)) run `distribution/userspace/drm_test` (started at boot from the `drm_test`
 Limine module, found by name so the fixed module indices stay untouched):
 - On `-vga virtio`: `VERSION`, `GETRESOURCES`, `GETCONNECTOR`, `GETENCODER`, `GETCRTC`, two dumb buffers mapped and
   drawn, `ADDFB`, `SETCRTC`, `DIRTYFB`, `PAGE_FLIP` with an event read back through `poll` + `read`, restore of the

@@ -1,6 +1,6 @@
 # Input: evdev nodes and the HID report parser
 
-Code: `hal/input/` (PS/2 keyboard and mouse, `evdev.c`), `hal/usb/usb_hid.c`, `hal/usb/hid_report.c`.
+Code: `kernel/hal/input/` (PS/2 keyboard and mouse, `evdev.c`), `kernel/hal/usb/usb_hid.c`, `kernel/hal/usb/hid_report.c`.
 Status matrix: [../hardware.md](../hardware.md).
 
 ## Two paths today
@@ -12,7 +12,7 @@ Status matrix: [../hardware.md](../hardware.md).
   and sleep buttons (`KEY_POWER`, `KEY_SLEEP`) and the lid switch (`EV_SW` `SW_LID`) register first, so on QEMU the power button is `event2`
   ([platform.md](platform.md#buttons-halplatformacpi_eventsc)).
 
-## evdev nodes (`hal/input/evdev.c`)
+## evdev nodes (`kernel/hal/input/evdev.c`)
 A driver builds a device and then registers it:
 
 ```c
@@ -40,7 +40,7 @@ evdev_unregister(device);                            /* hot-unplug */
   prints them, uevent `PRODUCT`, `NAME`, `PROP`, `EV`, `KEY`, `REL`, `ABS`) with the child `eventN` (`dev`,
   `DEVNAME=input/eventN`), which udev's `input_id` builtin and libinput read.
 
-## HID report descriptor parser (`hal/usb/hid_report.c`)
+## HID report descriptor parser (`kernel/hal/usb/hid_report.c`)
 `hid_report_parse()` walks the items of a report descriptor: the global state (usage page, logical range, report
 size, count and ID, push and pop), the local state (usages and usage ranges), application collections and Input
 items. Every non-constant Input item becomes a `hid_field_t` with its bit offset per report ID. Output and Feature

@@ -11,7 +11,7 @@
 #include "cpu/local_apic.h"
 #include "cpu/msr.h"
 #include "cpu/cpu_idle.h"
-#include "../../kernel/mm/vmm.h"
+#include "../mm/vmm.h"
 #include "../mm/heap.h"
 #include <stddef.h>
 

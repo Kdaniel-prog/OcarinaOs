@@ -35,7 +35,7 @@ Limits to be honest about:
 
 | # | Phase | Key work | Unlocks |
 |---|-------|----------|---------|
-| G0 | Hygiene | CLAUDE.md, docs/, skills, `.gitignore`, dead code removed, `make test`, shared PCI driver (`hal/bus/pci`) + port I/O (`hal/cpu/port_io.h`); warnings at 0; remaining: abbreviated names | Clean base |
+| G0 | Hygiene | CLAUDE.md, docs/, skills, `.gitignore`, dead code removed, `make test`, shared PCI driver (`kernel/hal/bus/pci`) + port I/O (`kernel/hal/cpu/port_io.h`); warnings at 0; remaining: abbreviated names | Clean base |
 | H1 | Platform | ACPI (RSDP, MADT, FADT, MCFG, HPET), Local APIC + IOAPIC instead of the 8259 PIC, LAPIC timer, MSI/MSI-X, PCIe ECAM, SMP (threads on all cores, [scheduler.md](scheduler.md)), spinlocks, wait queues, `hlt` idle, tickless timers ([drivers/platform.md](drivers/platform.md)) | Multicore, modern interrupts, low idle CPU |
 | H2 | USB + Bluetooth | xHCI, USB core (enumeration, hubs), HID keyboard/mouse/gamepad, USB mass storage, Bluetooth HCI over USB | Input on modern PCs |
 | H3 | Storage + audio | Block layer, AHCI, NVMe, virtio-blk; Intel HDA codec + DMA playback/recording | Real disks, sound |

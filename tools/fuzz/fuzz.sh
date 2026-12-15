@@ -25,7 +25,7 @@ build() {  # build <target>
     arguments=$(target_arguments "$1")
     mkdir -p "$output"
     eval clang -std=gnu11 -Ulinux -g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
-        -DHEAP_DEBUG=0 -DMEMORY_TAG=MEMORY_TAG_FILESYSTEM -Ikernel -Ihal -Ihal/cpu -Ihal/platform -Iinclude -Itools/fuzz \
+        -DHEAP_DEBUG=0 -DMEMORY_TAG=MEMORY_TAG_FILESYSTEM -Ikernel -Ikernel/compatibility -Ikernel/hal -Ikernel/hal/cpu -Ikernel/hal/platform -Ikernel/include -Itools/fuzz \
         "${arguments%|*}" $common_sources -o "$output/$1"
 }
 

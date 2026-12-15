@@ -11,7 +11,7 @@ The VFS follows Linux's split into three reference-counted objects ([architectur
 |--------|------------|------|
 | `vnode_t` + `vnode_ops_t` (`vfs.h`) | inode | One per file: type (`VFS_TYPE_REG/DIR/LNK/CHR/BLK/FIFO/SOCK`), size, mode, owner, link count, and the operations `open`, `close`, `release`, `read`, `write`, `lookup`, `readdir`, `create`, `unlink`, `rename`, `symlink`, `readlink`, `truncate`, `sync`, `page`, `read_page`, `ioctl`, `mmap_phys`, `mmap_redirect`. A missing operation means "not supported". |
 | `dentry_t` (`dentry.c`) | dentry | A name in a directory: parent dentry, name, vnode (or none: a negative entry). Holds a reference on its parent and its vnode. Doubles as the name cache. |
-| `open_file_t` (`kernel/linux/fd.h`) | `struct file` | One open file description: vnode, dentry, offset, flags. Shared by `dup`, `fork` and `SCM_RIGHTS`; reference counted by the descriptors that point at it. |
+| `open_file_t` (`kernel/compatibility/linux/fd.h`) | `struct file` | One open file description: vnode, dentry, offset, flags. Shared by `dup`, `fork` and `SCM_RIGHTS`; reference counted by the descriptors that point at it. |
 
 - **Vnode lifetime:** `vnode_retain` / `vnode_release`. Every `lookup`, `create` and `mmap_redirect` result carries a
   reference for the caller, and dentries, open files, memory regions, the cwd walk and mount points hold their own.
@@ -65,7 +65,7 @@ the last entry returned (plus 2, after `.` and `..`), so unlinking or creating n
 skips or repeats a surviving entry, as on Linux.
 
 ### Change notification (`kernel/vfs/notify.c`)
-inotify (`kernel/linux/inotify.c`) rests on a generic watch layer in the VFS, in the style of Linux fsnotify. A watch is
+inotify (`kernel/compatibility/linux/inotify.c`) rests on a generic watch layer in the VFS, in the style of Linux fsnotify. A watch is
 attached to a vnode (`vfs_notify_watch_attach`); the vnodes with watches live in an AVL tree keyed by address, so an
 operation on a vnode nobody watches costs one tree lookup (and none while no watch exists). `vfs_create`, `vfs_unlink`,
 `vfs_rename`, `vfs_symlink`, `vfs_truncate` and `vfs_set_attributes` raise `CREATE`, `DELETE`, `MOVED_FROM`/`MOVED_TO` (one
@@ -123,7 +123,7 @@ Contents: `/sys/devices` (PCI tree, `virtual/`, `LNXSYSTM:00`, `system/cpu`), `/
 `/sys/class/{drm,net,block,sound,mem,input}`, `/sys/block`, `/sys/dev/{char,block}`, `/sys/power`, `/sys/kernel/uevent_seqnum`.
 Every device directory has a `uevent` file (read: its variables; write: a synthetic event). PCI functions have
 `vendor`, `device`, `subsystem_vendor`, `subsystem_device`, `revision`, `class`, `config` and `resource`.
-`/sys/fs/cgroup` is a separate mount: the cgroup2 filesystem of `kernel/linux/cgroup_filesystem.c`
+`/sys/fs/cgroup` is a separate mount: the cgroup2 filesystem of `kernel/compatibility/linux/cgroup_filesystem.c`
 ([linux-abi.md](linux-abi.md#cgroup-v2)).
 
 ## Block devices and partitions

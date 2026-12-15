@@ -1,4 +1,4 @@
-/* kernel/mm/user_memory.c — range checks in front of the fault-tolerant copies in hal/cpu/user_copy.asm. */
+/* kernel/mm/user_memory.c — range checks in front of the fault-tolerant copies in kernel/hal/cpu/user_copy.asm. */
 #include "user_memory.h"
 #include "cpu/gdt.h"
 #include "cpu/trap_frame.h"

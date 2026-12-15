@@ -15,9 +15,9 @@ The same idea as WSL1 and FreeBSD's Linux compatibility layer.
 | Area | State |
 |------|-------|
 | Boot | Limine (BIOS + UEFI), x86_64 higher-half kernel |
-| Kernel core | PMM/VMM, heap, round-robin scheduler, VFS (ramfs, devfs, procfs, ext2/3/4 read-only, FAT16/32 read-write) |
-| Linux personality | ELF64 static + dynamic, ~190 syscalls: threads, futex, fork/exec, signals, epoll/eventfd/timerfd, mmap, AF_UNIX with SCM_RIGHTS, AF_INET; runs static glibc programs and busybox ([docs/linux-abi.md](docs/linux-abi.md)) |
-| Windows personality | PE64 loader, basic NT syscalls |
+| Kernel core | PMM/VMM, heap, EEVDF scheduler, VFS (ramfs, devfs, procfs, ext4 read-write, FAT16/32 read-write) |
+| Linux personality | ELF64 static + dynamic, syscalls including threads, futex, fork/exec, signals, epoll/eventfd/timerfd, mmap, AF_UNIX with SCM_RIGHTS, AF_INET; runs static glibc programs and busybox ([docs/linux-abi.md](docs/linux-abi.md)) |
+| Windows personality | PE64 loader, basic NT syscalls. Wine runs a console hello.exe through the Linux ABI |
 | macOS personality | Mach-O loader, BSD/Mach traps (test level, low priority) |
 | Network | Network interface layer; e1000, e1000e, virtio-net, RTL8139 (tested), RTL8111/8168/8125 + I225/I226 (untested); ARP, IPv4, DHCP, TCP (hardware matrix: [docs/hardware.md](docs/hardware.md)) |
 | Display | BGA / VirtIO-GPU 2D framebuffer, DRM/KMS `/dev/dri` + virgl 3D (QEMU), userspace compositor, OOBE setup wizard |
@@ -54,11 +54,23 @@ Linux driver compatibility layer. Bundled third-party parts keep their own compa
 stb_truetype (MIT / public domain).
 
 ## Layout
+
+```text
+kernel/
+  core/ mm/ sched/ vfs/ ipc/ net/ security/   Kernel services
+  hal/ include/                               Hardware drivers and boot assets
+  compatibility/linux/                        ELF and Linux system calls
+  compatibility/windows/                      Small native PE and NT tests
+  compatibility/macos/                        Experimental Mach-O and Darwin support
+  linux_compatibility/                        Bridge for upstream Linux drivers
+distribution/
+  boot/                                       Limine entries and service definitions
+  userspace/                                  Init, installer, compositor, setup, terminal and tests
+  sources.mk userspace.mk image.mk            Program builds and ISO assembly
+tools/                                        Host tools, analysis and QEMU tests
+third_party/                                  External dependencies
+docs/                                         Architecture, roadmap and design previews
 ```
-boot/        Limine config
-hal/         hardware: cpu, display, input, storage, net, audio
-kernel/      core, mm, sched, vfs, ipc, net, linux/, windows/, macos/ personalities
-userspace/   compositor, setup wizard, terminal, freestanding libc headers
-tools/       host tools (font baker, Limine binaries)
-docs/        detailed documentation
-```
+
+Run `make`, `make iso`, `make test` and `make analyze` from the repository root.
+See [architecture](docs/architecture.md) for the application launch and permission model.

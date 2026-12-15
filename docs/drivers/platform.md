@@ -1,8 +1,8 @@
 # Platform: ACPI, APIC, MSI, SMP, wait queues (phase H1)
 
 This page explains how OcarinaOs finds the hardware platform, routes interrupts and starts the other CPUs.
-It also covers how drivers get interrupts and how they block. The code lives in `hal/platform/` (ACPI, IOAPIC, system
-timer), `hal/cpu/` (LAPIC, IDT, SMP, spinlocks), `hal/bus/pci.c` (ECAM, MSI) and `kernel/sched/sched.c` (wait queues, idle).
+It also covers how drivers get interrupts and how they block. The code lives in `kernel/hal/platform/` (ACPI, IOAPIC, system
+timer), `kernel/hal/cpu/` (LAPIC, IDT, SMP, spinlocks), `kernel/hal/bus/pci.c` (ECAM, MSI) and `kernel/sched/sched.c` (wait queues, idle).
 Scheduling on all CPUs, the kernel lock, tickless timers and the lock order are in [../scheduler.md](../scheduler.md).
 
 ## Boot order (`kmain`)
@@ -20,17 +20,17 @@ Scheduling on all CPUs, the kernel lock, tickless timers and the lock order are 
    ([below](#cpu-frequency-and-thermal)): they need the namespace, every CPU online and `/sys`.
 8. `kmain` ends in `sched_idle()`.
 
-## ACPI (`hal/platform/acpi.c`)
+## ACPI (`kernel/hal/platform/acpi.c`)
 The RSDP comes from the Limine RSDP request. The parser uses the XSDT when the RSDP revision is 2 or higher, otherwise
 the RSDT, and it checks every checksum. `acpi_platform()` returns what it found:
 - **MADT**: LAPIC address (with the 64-bit override entry), enabled CPUs (xAPIC and x2APIC entries), IOAPICs, and
   interrupt source overrides (ISA IRQ → GSI, polarity, trigger).
-- **MCFG**: ECAM regions. **HPET**: base address; `hal/platform/hpet.c` runs its main counter, the clock source when
+- **MCFG**: ECAM regions. **HPET**: base address; `kernel/hal/platform/hpet.c` runs its main counter, the clock source when
   the TSC is not invariant.
 
 The FADT (power management registers, reset register, button flags) is read by uACPI, not by this parser.
 
-### AML interpreter (uACPI, `hal/platform/acpi_interpreter.c`)
+### AML interpreter (uACPI, `kernel/hal/platform/acpi_interpreter.c`)
 [uACPI](https://github.com/uACPI/uACPI) 7.0.0 (MIT) is vendored unchanged in `third_party/uacpi/` and built with the
 kernel flags (`UACPI_SOURCES` in the Makefile; `make analyze` skips it). `acpi_interpreter.c` implements its host
 functions on kernel primitives:
@@ -55,7 +55,7 @@ embedded controller, `uacpi_set_interrupt_model(IOAPIC)` (runs `\_PIC(1)`), then
 objects on q35 and 349 on `pc`. Nothing polls, so the interpreter costs no CPU while idle. If it fails, the kernel logs
 `[ACPI] AML interpreter unavailable (...), PCI INTx uses the firmware interrupt lines` and keeps going.
 
-### Buttons and lid (`hal/platform/acpi_events.c`)
+### Buttons and lid (`kernel/hal/platform/acpi_events.c`)
 Like Linux `drivers/acpi/button.c`, each button is an evdev device (`BUS_HOST`, product 1 for power, 3 for sleep)
 that reports `KEY_POWER` or `KEY_SLEEP` press and release. A fixed button (the FADT `PWR_BUTTON`/`SLP_BUTTON` flag is
 clear) comes through a uACPI fixed-event handler: the SCI handler only queues the press, the ACPI thread emits it.
@@ -67,7 +67,7 @@ The lid (`PNP0C0D`) is a "Lid Switch" evdev device (product 5) with the `EV_SW` 
 Linux it evaluates `_LID` at boot and on every `Notify(0x80)` and reports the state, so a missed close and open pair
 still ends right; `EVIOCGSW` returns the current state. What a closed lid does (suspend, PWR-6) is the desktop's choice.
 
-### Batteries and AC adapters (`hal/platform/acpi_power_supply.c`)
+### Batteries and AC adapters (`kernel/hal/platform/acpi_power_supply.c`)
 Follows Linux `drivers/acpi/battery.c` and `ac.c`, with the same `/sys/class/power_supply` ABI that UPower reads:
 - **AC adapter** (`ACPI0003`): `_PSR` at boot and on `Notify(0x80)`; `type` = `Mains`, `online`. An AC event also
   re-reads every battery, because the charge state changes with it.
@@ -90,7 +90,7 @@ Follows Linux `drivers/acpi/battery.c` and `ac.c`, with the same `/sys/class/pow
   reviewed, QEMU's test SSDT is static; the variables are checked in step 20).
 - Not done yet: charge thresholds, `_BMC`/`_BMD` calibration.
 
-### Backlight (`hal/platform/acpi_video.c`)
+### Backlight (`kernel/hal/platform/acpi_video.c`)
 A display output (a device with `_BCL` and `_BCM`, bus name `LNXVIDEO`) gets `/sys/class/backlight/acpi_video<N>`:
 `brightness` is an index into the sorted `_BCL` levels (after the two AC and battery defaults, like Linux's
 `acpi_video`), `max_brightness` the last index, `actual_brightness` the index of the `_BQC` level, `type` is `firmware`.
@@ -98,7 +98,7 @@ Writing calls `_BCM`. Notify 0x86 and 0x87 send `KEY_BRIGHTNESSUP` and `KEY_BRIG
 user space sets the brightness. The driver writes the last level again on resume. Not done: native GPU backlights
 (PWM, DPCD) belong to the GPU drivers (H7-2), the output switch keys (0x80-0x85) and `_DOS`.
 
-### Embedded controller (`hal/platform/acpi_embedded_controller.c`)
+### Embedded controller (`kernel/hal/platform/acpi_embedded_controller.c`)
 The controller comes from the ECDT (boot-time description, ACPI 6.5 section 5.2.16) or else the first `PNP0C09` device
 with two I/O ports in `_CRS` (data, then command/status) and an integer `_GPE`, as in Linux `drivers/acpi/ec.c`. It
 gets the EC address space handler before namespace initialization, so `_REG` and `_INI` can already use it.
@@ -111,7 +111,7 @@ gets the EC address space handler before namespace initialization, so `_REG` and
   query take the ACPI global lock, which the firmware also uses.
 - QEMU has no embedded controller; this path needs a real laptop (PWR-7 battery and lid events go through it).
 
-### INTx routing from `_PRT` (`hal/platform/acpi_pci_routing.c`)
+### INTx routing from `_PRT` (`kernel/hal/platform/acpi_pci_routing.c`)
 `acpi_pci_interrupt_line(device, &line)` follows Linux `acpi_pci_irq_lookup`. It finds the namespace node of the
 device's bus (host bridges by `PNP0A03`/`PNP0A08` and `_BBN`, bridges by `_ADR = device << 16 | function`) and looks up
 the slot and pin in that bus's `_PRT`. Without an entry it moves up to the parent bridge and swizzles the pin
@@ -126,7 +126,7 @@ and cascade never, serial/parallel/RTC rarely, mouse/FPU/IDE seldom, 9-11 prefer
 the SCI) and written with `_SRS`, then `_CRS` is read again: `[ACPI] interrupt link enabled through _SRS on IRQ n`.
 SeaBIOS and OVMF enable every link on QEMU, so this path runs on real machines only.
 
-## Shutdown and reboot (`kernel/core/system_power.c`, `hal/platform/acpi_power.c`)
+## Shutdown and reboot (`kernel/core/system_power.c`, `kernel/hal/platform/acpi_power.c`)
 `reboot(2)` (syscall 169) follows Linux `kernel/reboot.c`: `EPERM` unless uid 0 (CAP_SYS_BOOT), `EINVAL` for a wrong
 magic pair (`0xfee1dead` and one of the four dates), then the command: `RESTART`, `RESTART2` (the string must be
 readable), `HALT`, `POWER_OFF`; `CAD_ON`/`CAD_OFF` return 0, `SW_SUSPEND` is `ENOSYS` (no hibernation yet, GAP-3),
@@ -168,7 +168,7 @@ the DHCPRELEASE the network stack wants to send before power-off (NET-4 has no h
 | 0xF2 | TLB shootdown IPI |
 | 0xFF | LAPIC spurious (no EOI) |
 
-Every device vector enters `interrupt_common` (`hal/cpu/irq.asm`). The stub does `swapgs` when it interrupted ring 3,
+Every device vector enters `interrupt_common` (`kernel/hal/cpu/irq.asm`). The stub does `swapgs` when it interrupted ring 3,
 saves a full `trap_frame_t` and calls `interrupt_dispatch(frame)`. That function runs the registered handler and
 then sends the LAPIC EOI. A handler has the type `void handler(void *context)`. It runs with interrupts disabled on the
 interrupted thread's kernel stack (16 KiB, with a guard page below), so it must be short, must not block and must not allocate. To hand work to a
@@ -185,7 +185,7 @@ timer (divide by 16) at each edge, then masks the PIT for good. The clock source
 one-shot LAPIC timer (TSC-deadline mode when available), the per-CPU timer queues, the CMOS RTC and ARAT are described
 in [../scheduler.md](../scheduler.md#tickless-time).
 
-## PCI configuration access (`hal/bus/pci.c`)
+## PCI configuration access (`kernel/hal/bus/pci.c`)
 If the MCFG has a segment-0 region, configuration space goes through ECAM. Each bus's 1 MiB window is mapped with
 `vmm_map_mmio` on first use. Without an MCFG (QEMU `pc`), ports 0xCF8/0xCFC are the fallback. Offsets are 16-bit, so
 extended configuration space (0x100-0xFFF) can be read through ECAM. Port I/O returns all ones above 0xFF.
@@ -226,7 +226,7 @@ MADT overrides) second, and logs which one it used:
 `[PCI] 00:04.0 (8086:293e) interrupt: INTx vector 51 GSI 20 (ACPI _PRT, level, active high)`. Each GSI in use has one
 entry in `intx_lines[16]` (an `io_apic_line_t` with trigger and polarity, one vector, up to 4 sharers). The handler is
 installed before the line is unmasked; the last sharer to leave masks the line and frees the vector. The line is shared
-and level-triggered, so every handler checks and acknowledges its own device. `virtio_transport_attach_interrupt` (`hal/bus/virtio.c`) accepts
+and level-triggered, so every handler checks and acknowledges its own device. `virtio_transport_attach_interrupt` (`kernel/hal/bus/virtio.c`) accepts
 MSI-X (every queue on table entry 0, no config-change vector) or INTx (it reads the ISR register), but not plain MSI, which
 virtio does not define.
 
@@ -246,7 +246,7 @@ otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` wakes the wait queu
 and `KERNEL_SERVICE_WAYLAND` runs one pass of the in-kernel Wayland leftover. Nothing in it
 polls on a timer.
 
-## SMP (`hal/cpu/smp.c`)
+## SMP (`kernel/hal/cpu/smp.c`)
 Limine starts the APs, and they wait for a `goto_address`. For each AP, `smp_initialize` allocates a 16 KiB stack,
 then writes `goto_address = smp_application_processor_entry`. The AP switches to its stack (`smp_entry.asm`), loads
 `kernel_pagemap`, runs `cpu_initialize_current(index)` (its own GDT, TSS and `per_cpu_t` from `per_cpu_blocks[]`),
@@ -255,7 +255,7 @@ enables its LAPIC and one-shot timer, sets its bit in `per_cpu_online_mask`, sen
 `[SMP] N CPUs online, threads run on all of them`. Threads run on every CPU; see [../scheduler.md](../scheduler.md).
 
 ## Spinlocks, wait queues
-`hal/cpu/spinlock.h` has `spinlock_acquire/release` and the interrupt-safe `spinlock_acquire_save` and
+`kernel/hal/cpu/spinlock.h` has `spinlock_acquire/release` and the interrupt-safe `spinlock_acquire_save` and
 `spinlock_release_restore`. Use the `_save` form for any lock that an interrupt handler also takes.
 
 Each CPU has its own run queue lock, each wait queue has its own lock, and every thread saves its own RFLAGS across
@@ -280,8 +280,8 @@ between the check and the wait. States, governor and `/sys` statistics: [../sche
 With the GUI off an idle system takes no timer or device interrupts at all ([../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
 
 ## CPU frequency and thermal
-GAP-4. The code is in `hal/platform/cpu_frequency.c` (policies, governor, sysfs), `cpu_frequency_drivers.c` (backends),
-`thermal.c` (ACPI thermal zones), `acpi_processor.c` (processor objects to CPU indexes) and `hal/cpu/thermal_throttle.c`.
+GAP-4. The code is in `kernel/hal/platform/cpu_frequency.c` (policies, governor, sysfs), `cpu_frequency_drivers.c` (backends),
+`thermal.c` (ACPI thermal zones), `acpi_processor.c` (processor objects to CPU indexes) and `kernel/hal/cpu/thermal_throttle.c`.
 
 **Drivers**, probed in this order; the first that works drives every CPU, and its name is Linux's `scaling_driver`:
 | Driver | Hardware | How it sets a frequency |

@@ -336,7 +336,7 @@ safe_mode_checks=(
     "[linux] driver compatibility layer disabled by command line|noshim: Linux driver layer off"
     "[setup] framebuffer mapped|setup wizard renders on the firmware framebuffer"
 )
-SAFE_MODE_ENTRY=2   # second entry of boot/limine.conf
+SAFE_MODE_ENTRY=2   # second entry of distribution/boot/limine.conf
 RECOVERY_ENTRY=3    # third entry
 recovery_checks=(
     "[OcarinaOs] Starting /boot/sh|recovery entry starts the busybox shell on the console"

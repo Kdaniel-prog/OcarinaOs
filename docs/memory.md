@@ -1,7 +1,7 @@
 # Memory management
 
 Kernel memory lives in `kernel/mm/`. User address spaces (regions, page faults, `fork`) live in
-`kernel/linux/address_space.c` and are described in [linux-abi.md](linux-abi.md#memory).
+`kernel/compatibility/linux/address_space.c` and are described in [linux-abi.md](linux-abi.md#memory).
 
 | File | What |
 |------|------|
@@ -118,7 +118,7 @@ grows with demand (up to free RAM) and costs nothing it does not use. Slab pages
 
 ## User memory: copy-on-write and the page cache
 
-User address spaces live in `kernel/linux/address_space.c`; pages are mapped on the first fault (demand paging). Two
+User address spaces live in `kernel/compatibility/linux/address_space.c`; pages are mapped on the first fault (demand paging). Two
 software bits in each PTE say what the mapping owns: `VMM_OWNED_PAGE` (the PTE holds one PMM reference, dropped on
 unmap) and `PTE_COPY_ON_WRITE` (the page is shared read-only; a write gets a private copy). The PE and Mach-O loaders
 map their pages owned too, so `vmm_release_user_pagemap` frees the user half of any personality's page map.
@@ -165,7 +165,7 @@ current), a metadata buffer cache, readahead and a writeback thread.
   still uses goes back to the active list, a dirty one waits for write-back. A file read once never displaces pages in
   use.
 - **Mapped and anonymous pages: a clock over the page tables.** There is no reverse map. The Linux personality's
-  scanner (`kernel/linux/memory_reclaim.c`) walks the address spaces one after another from a cursor
+  scanner (`kernel/compatibility/linux/memory_reclaim.c`) walks the address spaces one after another from a cursor
   (`address_space_reclaim`); the CPU's accessed bit is the second chance: set means used since the last pass (cleared,
   no TLB flush needed on x86), clear means cold. These two generations are the active/inactive split for anonymous
   pages, as in MGLRU's page-table walk. Cold `MADV_FREE` pages that are still clean are freed; cold mapped file pages
@@ -189,7 +189,7 @@ MEM-4, like Linux:
   `/proc/sys/vm/overcommit_memory` picks the policy: 0 (default, heuristic) refuses only one request larger than RAM
   plus swap, 1 allows everything, 2 keeps `Committed_AS` under `CommitLimit` = swap + RAM × `overcommit_ratio` %
   (`/proc/sys/vm/overcommit_ratio`, default 50) and ignores `MAP_NORESERVE`. Both values are in `/proc/meminfo`.
-- **OOM killer** (`kernel/linux/out_of_memory.c`): when an allocation still fails after direct reclaim,
+- **OOM killer** (`kernel/compatibility/linux/out_of_memory.c`): when an allocation still fails after direct reclaim,
   `page_allocate_reclaiming` calls the handler (up to 4 times). It picks the process with the highest badness
   (resident + swapped + page-table pages, plus `oom_score_adj` per mille of RAM; -1000 is never chosen), sends it
   SIGKILL, logs `[OOM] Out of memory: killed process <pid> (<name>) …` and waits (at most 1 s, on a wait queue)
@@ -208,7 +208,7 @@ MEM-4, like Linux:
 
 ## Memory cgroups
 
-The cgroup v2 memory controller (`kernel/linux/cgroup_memory.c`, files in [linux-abi.md](linux-abi.md#cgroup-v2)) charges
+The cgroup v2 memory controller (`kernel/compatibility/linux/cgroup_memory.c`, files in [linux-abi.md](linux-abi.md#cgroup-v2)) charges
 every user and page-cache page to the cgroup of the process that allocated it.
 - **Charging:** `page_allocate_reclaiming` first asks the owner hook (`kernel/mm/page_owner.c`) to charge the calling
   process's cgroup; the PMM records the owner id (4 bytes per frame, `page_frame_t.owner`) and `pmm_free` hands the
@@ -338,7 +338,7 @@ stacks) exact, because every tree change goes through `region_link`, `region_unl
   write for private writable mappings so copy-on-write is resolved; `MLOCK_ONFAULT` and `MCL_ONFAULT` skip that.
   `mlockall(MCL_FUTURE)` locks new mappings (without faulting them in). Locked pages are never reclaimed. fork does
   not inherit locks. `/proc/self/status` shows `VmSize`, `VmLck`, `VmRSS` (a page-table walk), `VmData`, `VmPTE` and
-  `VmSwap` (`kernel/linux/process_files.c`).
+  `VmSwap` (`kernel/compatibility/linux/process_files.c`).
 
 ## Accounting
 
@@ -346,7 +346,7 @@ Every page and every heap allocation is charged to a **subsystem tag** (`memory_
 linux, windows, macos, filesystem, network, graphics, drivers, linux_compatibility, linux_pages, connection_tracking (the conntrack table: up to 8192 entries that expire by timer, up to 120 s, so the leak test checks its bound instead of counting it). Callers do not pass the tag:
 `kmalloc(size)`, `pmm_alloc()`, `pmm_alloc_contiguous(n)` and `dma_allocate(n, limit, buffer)` are macros that add
 `MEMORY_TAG`, and the Makefile defines `MEMORY_TAG` for every kernel object from its directory (for example
-`kernel/linux/*.o` → `MEMORY_TAG_LINUX`, `hal/net/*.o` → `MEMORY_TAG_NETWORK`). A file that allocates on behalf of
+`kernel/compatibility/linux/*.o` → `MEMORY_TAG_LINUX`, `kernel/hal/net/*.o` → `MEMORY_TAG_NETWORK`). A file that allocates on behalf of
 another subsystem can call `heap_allocate(size, tag)` or `pmm_allocate_page(tag)` directly. The PMM stores the tag of
 each page in its page frame entry, the heap stores it in the slab's per-slot tag byte (large allocations are PMM pages with the caller's tag), so a
 free decrements the right counter.

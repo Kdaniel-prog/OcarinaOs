@@ -5,19 +5,19 @@ Roadmap track E1 (tickets NET-1 to NET-5 and NET-7 in [backlog.md](backlog.md)).
 
 ## Layers
 ```
-kernel/linux/socket_syscalls.c   socket(), bind(), sendmsg(), ... generic dispatch to a socket family
-kernel/linux/inet_socket.c       AF_INET and AF_INET6 datagram families (UDP, raw), shared SOL_SOCKET/SOL_IP/SOL_IPV6 options
-kernel/linux/tcp_socket.c        AF_INET and AF_INET6 stream families (TCP options, poll, blocking rules)
-kernel/linux/network_ioctl.c     SIOCGIF* / SIOCSIF* interface ioctls
-kernel/linux/netlink_socket.c    AF_NETLINK: rtnetlink requests, dumps and notifications, uevent and generic sockets
-kernel/linux/rtnetlink_ipv6.c    rtnetlink IPv6 address and route messages and requests
-kernel/linux/generic_netlink.c   NETLINK_GENERIC family registry and the nlctrl controller
+kernel/compatibility/linux/socket_syscalls.c   socket(), bind(), sendmsg(), ... generic dispatch to a socket family
+kernel/compatibility/linux/inet_socket.c       AF_INET and AF_INET6 datagram families (UDP, raw), shared SOL_SOCKET/SOL_IP/SOL_IPV6 options
+kernel/compatibility/linux/tcp_socket.c        AF_INET and AF_INET6 stream families (TCP options, poll, blocking rules)
+kernel/compatibility/linux/network_ioctl.c     SIOCGIF* / SIOCSIF* interface ioctls
+kernel/compatibility/linux/netlink_socket.c    AF_NETLINK: rtnetlink requests, dumps and notifications, uevent and generic sockets
+kernel/compatibility/linux/rtnetlink_ipv6.c    rtnetlink IPv6 address and route messages and requests
+kernel/compatibility/linux/generic_netlink.c   NETLINK_GENERIC family registry and the nlctrl controller
 kernel/net/tcp/tcp.c             TCP (RFC 9293) state machine, timers, options, SACK recovery
 kernel/net/tcp/tcp_cubic.c       CUBIC congestion avoidance (RFC 9438)
 kernel/net/tcp/tcp_ranges.c      sequence range sets: out-of-order data and the SACK scoreboard
 kernel/net/core/firewall.c       packet filter chains at ingress, local in, forward and local out
 kernel/net/core/conntrack.c      connection tracking (5-tuple hash, TCP progress, Linux timeouts)
-kernel/linux/firewall_netlink.c  ocarina_fw generic netlink family: rules and policies
+kernel/compatibility/linux/firewall_netlink.c  ocarina_fw generic netlink family: rules and policies
 kernel/net/udp/udp.c             UDP port table, datagram queues
 kernel/net/core/ip.c             the IP layer as transports see it: either version, IPv4 addresses mapped
 kernel/net/core/raw.c            raw IPv4 and IPv6 sockets (ping, ping6)
@@ -248,7 +248,7 @@ The default rules make the host deny inbound traffic and allow replies. Input, w
 
 Forward has policy drop. Ingress and output have policy accept.
 
-The rule API is the `ocarina_fw` generic netlink family (`kernel/linux/firewall_netlink.c`, registered when the first
+The rule API is the `ocarina_fw` generic netlink family (`kernel/compatibility/linux/firewall_netlink.c`, registered when the first
 `NETLINK_GENERIC` socket opens). Its commands:
 - `GET`: a dump, flow-controlled like every netlink dump. Each chain sends one `SET_POLICY` message, then a `NEW_RULE`
   message per rule with its handle and counters.

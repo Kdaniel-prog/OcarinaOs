@@ -1,4 +1,4 @@
-hal/audio/sound_pcm.c||-Wanalyzer-use-of-uninitialized-value|use of uninitialized value '((pcm_range_t *)constraints)[2].minimum' [CWE-457]
+kernel/hal/audio/sound_pcm.c||-Wanalyzer-use-of-uninitialized-value|use of uninitialized value '((pcm_range_t *)constraints)[2].minimum' [CWE-457]
 kernel/core/stack_protector.c|overflow_stack|-Wanalyzer-use-of-uninitialized-value|use of uninitialized value 'frame[511]' [CWE-457]
-kernel/linux/task.c|linux_group_exit|-Wanalyzer-null-dereference|dereference of NULL '0' [CWE-476]
-kernel/linux/task.c|linux_thread_exit|-Wanalyzer-null-dereference|dereference of NULL '0' [CWE-476]
+kernel/compatibility/linux/task.c|linux_group_exit|-Wanalyzer-null-dereference|dereference of NULL '0' [CWE-476]
+kernel/compatibility/linux/task.c|linux_thread_exit|-Wanalyzer-null-dereference|dereference of NULL '0' [CWE-476]

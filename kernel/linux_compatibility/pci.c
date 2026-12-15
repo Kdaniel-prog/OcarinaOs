@@ -1,4 +1,4 @@
-/* kernel/linux_compatibility/pci.c — Linux PCI bus over hal/bus/pci: delegated devices, driver matching, config space, BARs, IRQ vectors. */
+/* kernel/linux_compatibility/pci.c — Linux PCI bus over kernel/hal/bus/pci: delegated devices, driver matching, config space, BARs, IRQ vectors. */
 #include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/errno.h>

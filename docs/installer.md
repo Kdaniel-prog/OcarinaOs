@@ -7,8 +7,8 @@ There is no installer UI yet (the OOBE disk page waits for the UI phase); the in
 ## Design
 | Part | Where | Why there |
 |------|-------|-----------|
-| Partitioning, FAT32 and ext4 creation, tree copy | `userspace/installer/` (freestanding C, no libc) | The kernel only exposes devices ([architecture.md](architecture.md)); the formatters need no kernel internals, only `/dev/<disk>` and the Linux block ioctls |
-| `mount(2)` | `kernel/linux/filesystem_syscalls.c` | The installer fills the new volumes through the existing kernel FAT32 and ext4 drivers, so no second file writer exists |
+| Partitioning, FAT32 and ext4 creation, tree copy | `distribution/userspace/installer/` (freestanding C, no libc) | The kernel only exposes devices ([architecture.md](architecture.md)); the formatters need no kernel internals, only `/dev/<disk>` and the Linux block ioctls |
+| `mount(2)` | `kernel/compatibility/linux/filesystem_syscalls.c` | The installer fills the new volumes through the existing kernel FAT32 and ext4 drivers, so no second file writer exists |
 | `root=PARTUUID=` | `kernel/vfs/root_mount.c`, `kernel/core/boot_parameters.c` | The kernel must find `/` before init starts |
 | Partition GUIDs | `kernel/block/partition.c` | `block_device_t.partition_guid` holds the GPT unique GUID |
 
@@ -81,7 +81,7 @@ power-off the host sees `Filesystem state: clean` without `needs_recovery` on ex
 after each boot; step 6 checks FAT32 after `poweroff -f`.
 
 ## Test (smoke step 26, `tools/test/install_test.sh`)
-`make iso-install-test` adds `userspace/install_test/` (a service of the live session) to the ISO. Per variant (virtio-blk,
+`make iso-install-test` adds `distribution/userspace/install_test/` (a service of the live session) to the ISO. Per variant (virtio-blk,
 NVMe, NVMe with 4096-byte sectors; each on its own empty 2 GiB disk, UEFI with OVMF, protected CPU):
 1. Boot with the ISO: the service runs the installer on the disk, writes a file to the new root and powers off.
 2. The host checks `sgdisk -v` and the partition types (512-byte disks), `fsck.fat -n` on the ESP, `e2fsck -fn` and

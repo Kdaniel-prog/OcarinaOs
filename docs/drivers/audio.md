@@ -1,10 +1,10 @@
 # Audio: ALSA `/dev/snd`, Intel HDA, virtio-snd
 
-Phase H8. Code: `hal/audio/`. Status matrix: [../hardware.md](../hardware.md).
+Phase H8. Code: `kernel/hal/audio/`. Status matrix: [../hardware.md](../hardware.md).
 
 | File | Role |
 |------|------|
-| `alsa_uapi.h` | Linux `<sound/asound.h>` structures and ioctl numbers for x86_64, with `_Static_assert` sizes; shared with `userspace/alsa_test` |
+| `alsa_uapi.h` | Linux `<sound/asound.h>` structures and ioctl numbers for x86_64, with `_Static_assert` sizes; shared with `distribution/userspace/alsa_test` |
 | `sound_card.c/h` | card registry, `/dev/snd` directory, the driver interface (`sound_card_operations_t`), the service hook |
 | `sound_pcm.c` | `/dev/snd/pcmC<n>D0p` and `pcmC<n>D0c`: the PCM ioctl ABI, mmap, poll, hardware pointer |
 | `sound_control.c` | `/dev/snd/controlC<n>`: card info, mixer elements, dB TLV |
@@ -111,7 +111,7 @@ a sleep lock, its codecs) and `hda_codec_t` (address, widgets, paths, two stream
    then the same for `capture DMA`).
 
 ## virtio-snd (`virtio_sound.c`)
-Device 1AF4:1059 on the shared modern transport (`hal/bus/virtio.c`), with MSI-X or INTx. It uses the control queue
+Device 1AF4:1059 on the shared modern transport (`kernel/hal/bus/virtio.c`), with MSI-X or INTx. It uses the control queue
 (0), the transmit queue (2) and the receive queue (3). The event queue (1, jack and period notifications) is not used.
 
 - `PCM_INFO` picks the first output and the first input stream that support S16 stereo at 44.1 or 48 kHz.
@@ -125,7 +125,7 @@ Device 1AF4:1059 on the shared modern transport (`hal/bus/virtio.c`), with MSI-X
   position and counts one period per completed period-sized message.
 
 ## Proof (`make test` steps 11 and 17)
-`userspace/alsa_test` (module `alsa_test`, started after `drm_test`) uses raw ioctls only. For every card
+`distribution/userspace/alsa_test` (module `alsa_test`, started after `drm_test`) uses raw ioctls only. For every card
 (`controlC0`, `controlC1`, ... until one is missing) it logs `[alsa-test] card N: mixer and playback`, then:
 
 - control: lists the elements, then writes `Master Playback Volume` and reads it back, and reads its dB TLV;
