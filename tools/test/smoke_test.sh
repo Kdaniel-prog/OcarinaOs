@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OcarinaOs smoke tests: clean parallel build, then every QEMU boot in parallel, each stopping as soon as its lines appear (docs/testing.md).
+# OcarinaOs smoke tests: clean parallel build, then small batches of QEMU boots, each stopping as soon as its lines appear (docs/testing.md).
 set -u
 cd "$(dirname "$0")/../.."
 source tools/test/boot_helpers.sh
@@ -628,35 +628,22 @@ disks_ready=0
 if wait "$disks_process"; then disks_ready=1; fi
 memory_disk_ready=0
 if wait "$memory_disk_process"; then memory_disk_ready=1; fi
-echo "OCARINA-LEAK-TEST-" >"$work_directory/leak.expected"   # stops on OK or FAIL
-if [ "$memory_disk_ready" -eq 1 ]; then
-    boot_until "$work_directory/leak.log" "$LEAK_TIMEOUT_SECONDS" "$work_directory/leak.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 512M -nic none -vga virtio \
-        -drive file="$work_directory/memory.img",if=ide,index=0,format=raw &
-    echo "OCARINA-PRESSURE-TEST-DONE" >"$work_directory/pressure.expected"
-    boot_until "$work_directory/pressure.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/pressure.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina-test.iso -m 256M -nic none \
-        -drive file="$work_directory/pressure.img",if=ide,index=0,format=raw \
-        -drive file="$work_directory/swap.img",if=ide,index=1,format=raw &
-fi
-write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}" "${abi_skippable_checks[@]}"
-if [ "$disks_ready" -eq 1 ]; then
-    boot_until_panic_screen "$work_directory/panic.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/panic.ppm" -- \
-        -machine pc -smp 2 -cdrom ocarina-test.iso -m 512M -nic none \
-        -drive file="$work_directory/panic.img",if=ide,index=0,format=raw &
-    for image in ext4 fat32; do cp --sparse=always "$work_directory/$image.img" "$work_directory/ubsan-$image.img"; done
-    truncate -s 16M "$work_directory/ubsan-io.img"
-fi
-truncate -s 16M "$work_directory/io.img"   # the virtio-blk disk the cgroup io.max and io.weight throughput checks read
-if [ "$disks_ready" -eq 1 ]; then
-    boot_until "$work_directory/abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
-        -machine pc -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina-test.iso -m 512M -vga virtio \
-        -drive file="$work_directory/io.img",if=none,id=io0,format=raw -device virtio-blk-pci,drive=io0 \
-        -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
-        -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
-        -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
-fi
-# The GAP-4 test SSDTs (tools/test/acpi_test_tables.asl): _PSS and thermal zones in step 10, _CPC in step 4, a critical zone in step 18.
+scheduler_disk_ready=0
+if wait "$scheduler_disk_process"; then scheduler_disk_ready=1; fi
+filesystem_disks_ready=0
+if wait "$filesystem_disks_process"; then filesystem_disks_ready=1; fi
+crash_disk_ready=0
+if wait "$crash_disk_process"; then crash_disk_ready=1; fi
+wait "$venus_probe_process"
+probe_status=$?
+if [ "$probe_status" -eq 124 ] || [ "$probe_status" -eq 137 ]; then venus_available=1; fi   # still running when timeout stopped it: QEMU accepted the device
+mesa_disk_ready=0
+if wait "$mesa_disk_process"; then mesa_disk_ready=1; fi
+wine_disk_ready=0
+if wait "$wine_disk_process"; then wine_disk_ready=1; fi
+ubsan_ready=0
+if wait "$ubsan_build_process"; then ubsan_ready=1; fi
+# The GAP-4 test SSDTs (tools/test/acpi_test_tables.asl): _PSS and thermal zones in step 10, _CPC in step 4, a critical zone in step 21.
 thermal_table=() cppc_table=() critical_table=()
 acpi_tables_ready=0
 if wait "$acpi_tables_process"; then
@@ -664,24 +651,31 @@ if wait "$acpi_tables_process"; then
     thermal_table=(-acpitable file="$work_directory/acpi-thermal.aml")
     cppc_table=(-acpitable file="$work_directory/acpi-cppc.aml")
     critical_table=(-acpitable file="$work_directory/acpi-critical.aml")
-    write_expected_lines "$work_directory/thermal_shutdown.expected" "${thermal_shutdown_checks[@]}"
-    boot_until "$work_directory/thermal_shutdown.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/thermal_shutdown.expected" -- \
-        -machine q35 -m 512M -nic none -cdrom ocarina.iso "${critical_table[@]}" &
 fi
-scheduler_disk_ready=0
-if wait "$scheduler_disk_process"; then scheduler_disk_ready=1; fi
+
+# Keep timing measurements away from the burst of short boots. Each background shell owns its lock.
 write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]}"
 if [ "$scheduler_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 512M "${thermal_table[@]}" \
         -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
-    write_expected_lines "$work_directory/drm_stress.expected" "${drm_stress_checks[@]}"
-    boot_until "$work_directory/drm_stress.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/drm_stress.expected" -- \
-        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 2G -vga none -device virtio-vga,max_hostmem=4G \
-        -drive file="$work_directory/drm_stress.img",if=none,id=drm_stress0,format=raw -device ide-hd,drive=drm_stress0,bus=ide.0 &
+    wait "$!"
 fi
-filesystem_disks_ready=0
-if wait "$filesystem_disks_process"; then filesystem_disks_ready=1; fi
+write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}" "${abi_skippable_checks[@]}"
+if [ "$disks_ready" -eq 1 ]; then
+    for image in ext4 fat32; do cp --sparse=always "$work_directory/$image.img" "$work_directory/ubsan-$image.img"; done
+    truncate -s 16M "$work_directory/ubsan-io.img"
+fi
+truncate -s 16M "$work_directory/io.img"   # the virtio-blk disk the cgroup io.max and io.weight throughput checks read
+if [ "$disks_ready" -eq 1 ]; then
+    EXCLUSIVE=1 boot_until "$work_directory/abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
+        -machine pc -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina-test.iso -m 512M -vga virtio \
+        -drive file="$work_directory/io.img",if=none,id=io0,format=raw -device virtio-blk-pci,drive=io0 \
+        -netdev user,id=network0,ipv4=on,ipv6=on,domainname=ocarina.test,guestfwd=tcp:10.0.2.100:7-cmd:cat -device e1000,netdev=network0 \
+        -drive file="$work_directory/ext4.img",if=ide,index=0,format=raw \
+        -drive file="$work_directory/fat32.img",if=ide,index=1,format=raw &
+    wait "$!"
+fi
 echo "OCARINA-FILESYSTEM-TEST-DONE" >"$work_directory/filesystem.expected"
 if [ "$filesystem_disks_ready" -eq 1 ]; then
     for image in sda nvme vda vdb; do cp --sparse=always "$work_directory/filesystem-$image.img" "$work_directory/ubsan-filesystem-$image.img"; done
@@ -702,28 +696,53 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -drive file="$work_directory/filesystem-vdd.img",if=none,id=filesystem8,format=raw -device virtio-blk-pci,drive=filesystem8 &
 fi
 
+echo "OCARINA-LEAK-TEST-" >"$work_directory/leak.expected"   # stops on OK or FAIL
+if [ "$memory_disk_ready" -eq 1 ]; then
+    boot_until "$work_directory/leak.log" "$LEAK_TIMEOUT_SECONDS" "$work_directory/leak.expected" -- \
+        -machine pc -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 512M -nic none -vga virtio \
+        -drive file="$work_directory/memory.img",if=ide,index=0,format=raw &
+    echo "OCARINA-PRESSURE-TEST-DONE" >"$work_directory/pressure.expected"
+    boot_until "$work_directory/pressure.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/pressure.expected" -- \
+        -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina-test.iso -m 256M -nic none \
+        -drive file="$work_directory/pressure.img",if=ide,index=0,format=raw \
+        -drive file="$work_directory/swap.img",if=ide,index=1,format=raw &
+fi
+if [ "$scheduler_disk_ready" -eq 1 ]; then
+    write_expected_lines "$work_directory/drm_stress.expected" "${drm_stress_checks[@]}"
+    boot_until "$work_directory/drm_stress.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/drm_stress.expected" -- \
+        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 2G -vga none -device virtio-vga,max_hostmem=4G \
+        -drive file="$work_directory/drm_stress.img",if=none,id=drm_stress0,format=raw -device ide-hd,drive=drm_stress0,bus=ide.0 &
+fi
+wait
+
+if [ "$disks_ready" -eq 1 ]; then
+    boot_until_panic_screen "$work_directory/panic.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/panic.ppm" -- \
+        -machine pc -smp 2 -cdrom ocarina-test.iso -m 512M -nic none \
+        -drive file="$work_directory/panic.img",if=ide,index=0,format=raw &
+fi
+if [ "$acpi_tables_ready" -eq 1 ]; then
+    write_expected_lines "$work_directory/thermal_shutdown.expected" "${thermal_shutdown_checks[@]}"
+    boot_until "$work_directory/thermal_shutdown.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/thermal_shutdown.expected" -- \
+        -machine q35 -m 512M -nic none -cdrom ocarina.iso "${critical_table[@]}" &
+fi
 write_expected_lines "$work_directory/safe.expected" "${safe_mode_checks[@]}"
 boot_until "$work_directory/safe.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/safe.expected" -- \
     -machine q35 -smp 2 -bios "$FIRMWARE" -cdrom "$work_directory/safe.iso" -m 512M -vga virtio -nic none &
-# Step 20: once the recovery shell runs, the keyboard types a command into it over QMP.
+# Step 24: once the recovery shell runs, the keyboard types a command into it over QMP.
 write_expected_lines "$work_directory/recovery.expected" "${recovery_checks[@]}"
 mapfile -t recovery_commands < <(recovery_keystrokes $'cat /proc/version\n')
 qmp_when_ready "$work_directory/recovery.log" "$work_directory/recovery-qmp.socket" "[OcarinaOs] Starting /boot/sh" 2 "${recovery_commands[@]}" &
 boot_until "$work_directory/recovery.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/recovery.expected" -- \
     -machine pc -cdrom "$work_directory/recovery.iso" -m 512M -nic none -qmp unix:"$work_directory/recovery-qmp.socket",server,nowait &
-# Step 24: QEMU injects an uncorrected machine check (bank 1, address 0x1000) once the system is up.
+# Step 25: QEMU injects an uncorrected machine check (bank 1, address 0x1000) once the system is up.
 write_expected_lines "$work_directory/machine_check.expected" "${machine_check_checks[@]}"
 qmp_when_ready "$work_directory/machine_check.log" "$work_directory/machine_check-qmp.socket" "[OcarinaOs] All subsystems ready." \
     '{"execute": "human-monitor-command", "arguments": {"command-line": "mce 0 1 0xbd00000000000000 0x5 0x1000 0"}}' &
 EXPECT_PANIC=1 boot_until "$work_directory/machine_check.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/machine_check.expected" -- \
     -machine pc -smp 2 -cdrom ocarina.iso -m 512M -nic none -qmp unix:"$work_directory/machine_check-qmp.socket",server,nowait &
-# Step 2 bounces the e1000 link over QMP once DHCP has a lease: the client must re-request it (INIT-REBOOT).
-qmp_when_ready "$work_directory/bios.log" "$work_directory/bios-qmp.socket" "[DHCP] eth0 (e1000): IP=" \
-    '{"execute": "set_link", "arguments": {"name": "network0", "up": false}}' 2 \
-    '{"execute": "set_link", "arguments": {"name": "network0", "up": true}}' &
+wait
+
 # Step 18: each boot panics once through sysrq, reboots, reads and removes the pstore record, then boots a payload with kexec.
-crash_disk_ready=0
-if wait "$crash_disk_process"; then crash_disk_ready=1; fi
 if [ "$crash_disk_ready" -eq 1 ] && [ "$crash_test_available" -eq 1 ]; then
     write_expected_lines "$work_directory/crash_bios.expected" "${crash_bios_checks[@]}"
     EXPECT_PANIC=1 boot_until "$work_directory/crash_bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/crash_bios.expected" -- \
@@ -764,6 +783,12 @@ if [ "$faults_self_test_available" -eq 1 ]; then
         -audiodev none,id=audio0 -device intel-hda,id=hda0 -device hda-duplex,audiodev=audio0,bus=hda0.0 \
         -device ich9-intel-hda,msi=off,id=hda1 -device hda-output,audiodev=audio0,bus=hda1.0 &
 fi
+wait
+
+# Step 2 bounces the e1000 link over QMP once DHCP has a lease: the client must re-request it (INIT-REBOOT).
+qmp_when_ready "$work_directory/bios.log" "$work_directory/bios-qmp.socket" "[DHCP] eth0 (e1000): IP=" \
+    '{"execute": "set_link", "arguments": {"name": "network0", "up": false}}' 2 \
+    '{"execute": "set_link", "arguments": {"name": "network0", "up": true}}' &
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
     -machine pc -cdrom ocarina.iso -m 512M -qmp unix:"$work_directory/bios-qmp.socket",server,nowait \
     -netdev user,id=network0 -device e1000,netdev=network0 &
@@ -779,6 +804,8 @@ boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directo
     -netdev user,id=network1 -device rtl8139,netdev=network1 \
     -netdev user,id=network2 -device e1000e,netdev=network2 \
     -audiodev none,id=audio0 -device intel-hda -device hda-duplex,audiodev=audio0 &
+wait
+
 # Step 11: every interrupt-driven driver at once; the USB disk and tablet are unplugged over QMP after the ALSA test.
 for disk in nvme sata virtio; do truncate -s 64M "$work_directory/interrupts_$disk.img"; done
 qmp_when_ready "$work_directory/interrupts.log" "$work_directory/qmp.socket" "[alsa-test] all checks passed" \
@@ -806,6 +833,8 @@ if [ "$virtio_sound_available" -eq 1 ]; then
     boot_until "$work_directory/virtio_sound.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/virtio_sound.expected" -- \
         -machine q35 -m 512M -cdrom ocarina.iso -audiodev none,id=audio0 -device virtio-sound-pci,audiodev=audio0 &
 fi
+wait
+
 if [ "$virgl_available" -eq 1 ]; then
     # virgl renders with host OpenGL; SDL's offscreen driver provides it headless (WSLg or a desktop session).
     EXCLUSIVE=1 SDL_VIDEODRIVER=offscreen boot_until "$work_directory/virgl.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/virgl.expected" -- \
@@ -818,11 +847,6 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
         -machine q35 -cpu "$PROTECTED_CPU" -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
         -drive file="$work_directory/wifi.img",if=none,id=wifi0,format=raw -device ide-hd,drive=wifi0,bus=ide.0 &
 fi
-wait "$venus_probe_process"
-probe_status=$?
-if [ "$probe_status" -eq 124 ] || [ "$probe_status" -eq 137 ]; then venus_available=1; fi   # still running when timeout stopped it: QEMU accepted the device
-mesa_disk_ready=0
-if wait "$mesa_disk_process"; then mesa_disk_ready=1; fi
 if [ "$venus_available" -eq 1 ]; then
     mesa_gpu_device=$VENUS_DEVICE
     write_expected_lines "$work_directory/mesa.expected" "${mesa_gl_checks[@]}" "${mesa_venus_checks[@]}"
@@ -835,16 +859,16 @@ if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ]; then
         -machine q35 -bios "$FIRMWARE" -cdrom ocarina-test.iso -m 2G -vga none -device "$mesa_gpu_device" -display sdl,gl=on \
         -drive file="$work_directory/mesa.img",if=none,id=mesa0,format=raw -device ide-hd,drive=mesa0,bus=ide.0 &
 fi
-wine_disk_ready=0
-if wait "$wine_disk_process"; then wine_disk_ready=1; fi
 echo "OCARINA-WINE-HELLO-OK" >"$work_directory/wine.expected"
 if [ "$wine_disk_ready" -eq 1 ]; then
     boot_until "$work_directory/wine.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wine.expected" -- \
         -machine pc -cpu "$PROTECTED_CPU" -cdrom ocarina-test.iso -m 1G -nic none \
         -drive file="$work_directory/wine.img",if=ide,index=0,format=raw &
 fi
+wait
+
 ubsan_boots_started=0
-if wait "$ubsan_build_process"; then
+if [ "$ubsan_ready" -eq 1 ]; then
     if [ "$disks_ready" -eq 1 ]; then
         boot_until "$work_directory/ubsan_abi.log" "$ABI_TIMEOUT_SECONDS" "$work_directory/abi.expected" -- \
             -machine pc -smp 2 -cdrom ubsan/ocarina-ubsan.iso -m 512M -vga virtio \
