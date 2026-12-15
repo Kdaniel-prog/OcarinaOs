@@ -295,7 +295,7 @@ static int send_receive_prepare(io_uring_request_t *request) {
     const struct io_uring_sqe *entry = &request->entry;
     int receiving = entry->opcode == IORING_OP_RECV;
     uint32_t allowed = IORING_RECVSEND_POLL_FIRST | (receiving ? IORING_RECV_MULTISHOT : 0);
-    if (entry->buf_index || entry->addr2 || entry->file_index || (entry->ioprio & ~allowed)) return -EINVAL;
+    if (entry->addr2 || entry->file_index || (entry->ioprio & ~allowed)) return -EINVAL;
     if (!(entry->ioprio & IORING_RECV_MULTISHOT)) return 0;
     request->multishot = 1;
     if (!(entry->flags & IOSQE_BUFFER_SELECT) || entry->len || (entry->msg_flags & MSG_WAITALL) || (entry->flags & IOSQE_CQE_SKIP_SUCCESS)) return -EINVAL;
@@ -353,7 +353,7 @@ static int cancel_prepare(io_uring_request_t *request) {
     if (entry->flags & (IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT)) return -EINVAL;
     if (entry->off || entry->splice_fd_in || (flags & ~CANCEL_FLAGS)) return -EINVAL;
     if ((flags & (IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_OP)) && (flags & IORING_ASYNC_CANCEL_ANY)) return -EINVAL;
-    return !(flags & IORING_ASYNC_CANCEL_OP) && entry->len ? -EINVAL : 0;
+    return 0;
 }
 
 static int64_t cancel_issue(io_uring_request_t *request) { return io_uring_cancel(request->ring, request); }

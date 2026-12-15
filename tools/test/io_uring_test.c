@@ -34,7 +34,7 @@
 #define PROBE_OPERATIONS      64
 #define INVALID_OPCODE        255
 #define LOOPBACK_PORT         47011
-#define DETAIL_LENGTH         160
+#define DETAIL_LENGTH         240
 #define UNIX_SOCKET_PATH      "/tmp/io-uring-test.sock"
 #define DATA_FILE_PATH        "/tmp/io-uring-test.dat"
 #define MULTISHOT_SOCKET_PATH "/tmp/io-uring-multishot.sock"
@@ -72,8 +72,11 @@ typedef struct ring {
 static char detail[DETAIL_LENGTH] = "";
 static char self_path[PATH_MAX];
 
+/* The first failure names the cause, the callers that give up add their step ("cause < step"). */
 static int fail(const char *what, long value) {
-    if (!detail[0]) snprintf(detail, sizeof(detail), "%s (%ld, errno %d)", what, value, errno);
+    size_t used = strlen(detail);
+    if (!used) snprintf(detail, sizeof(detail), "%s (%ld, errno %d)", what, value, errno);
+    else snprintf(detail + used, sizeof(detail) - used, " < %s", what);
     return 0;
 }
 
