@@ -35,7 +35,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `inet_socket.c/h`, `tcp_socket.c`, `network_ioctl.c`, `rtnetlink_ipv6.c` | AF_INET and AF_INET6 families (UDP and raw, TCP) over `kernel/net`, `SIOCGIF*`/`SIOCSIF*` ioctls ([network-stack.md](network-stack.md)) |
 | `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create |
 | `reboot_syscalls.c` | reboot (restart, halt, power off, `LINUX_REBOOT_CMD_KEXEC`) and kexec_load with Linux's checks and errno values ([crash-capture.md](crash-capture.md)) |
-| `io_uring.c`, `io_uring_uapi.h` | io_uring_setup/enter/register, the shared rings and the operations (see [io_uring](#io_uring)) |
+| `io_uring.c`, `io_uring_submit.c`, `io_uring_operations.c`, `io_uring_resources.c`, `io_uring_uapi.h` | io_uring_setup/enter/register, the shared rings, submission with links, the operations, fixed files and buffers (see [io_uring](#io_uring)) |
 | `time.c`, `system_syscalls.c` | clocks, nanosleep, clock setting and NTP adjustment; uname, sysinfo, per-process rlimits, getrandom (ChaCha20 generator, [security.md](security.md#random-numbers-sec-5)) |
 | `umip.c` | SGDT/SIDT/SMSW emulation under UMIP, like Linux |
 | `scheduler_syscalls.c` | sched_yield, affinity, getcpu, nice; the signal check for interrupt returns ([scheduler.md](scheduler.md)) |
@@ -56,7 +56,7 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | Files | read, write, pread64, pwrite64, readv, writev, preadv, pwritev, open, openat, creat, close, close_range (`CLOSE_RANGE_CLOEXEC`, `CLOSE_RANGE_UNSHARE`), lseek, stat, fstat, lstat, newfstatat, statx, access, faccessat, faccessat2, getdents64, truncate, ftruncate, mkdir(at), rmdir, unlink(at), rename(at/at2), symlink(at), readlink(at), chdir, fchdir, getcwd, utimensat, statfs, fstatfs, sendfile, copy_file_range, fallocate, fadvise64, readahead, sync_file_range, sync, syncfs, fsync, fdatasync, ioctl (TCGETS, TIOCGWINSZ, FIONBIO, FIOCLEX, FIONCLEX, FIONREAD), chmod/fchmod/fchmodat, chown/lchown/fchownat | done; `pread`/`pwrite`/`preadv`/`pwritev` never move the shared file offset (`pwrite` appends on `O_APPEND` files, as on Linux); paths keep `..` until the walk has resolved the symlinks before it, and the cwd is stored as the canonical name of its dentry; a last component of `.` or `..` gives the Linux errors (`rmdir`: EINVAL/ENOTEMPTY, `unlink`: EISDIR, create: EEXIST, rename: EBUSY); `rename` refuses a directory into its own subtree (EINVAL) and mismatched types (ENOTDIR/EISDIR); `stat`/`statx` report `st_rdev` for device nodes (DRM 226:0 and 226:128); modes and owners are kept in memory only, nothing checks them; the sync calls write the filesystem back and flush the disk cache ([filesystems.md](filesystems.md#durability-and-corrupt-disks)) |
 | Descriptors | dup, dup2, dup3, fcntl (F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_GETLK, F_SETLK, F_SETLKW, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW), flock, pipe, pipe2 | done; locks see [File locks](#file-locks) |
 | Events | poll, ppoll, select, pselect6, epoll_create(1), epoll_ctl, epoll_wait, epoll_pwait, epoll_pwait2, eventfd, eventfd2 (EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC), timerfd_create/settime/gettime (TFD_TIMER_ABSTIME), memfd_create | done; an epoll interest belongs to the open file and goes away with its last release (Linux `eventpoll_release`); nesting loops and more than 4 levels give `ELOOP`; EPOLLET reports a ready file again only after new I/O (a global I/O sequence, so an unrelated event can repeat an edge); EPOLLONESHOT. All waiters still share one I/O wait queue (REV-6) |
-| io_uring | io_uring_setup, io_uring_enter (GETEVENTS, EXT_ARG), io_uring_register (PROBE); ops NOP, READ, WRITE, READV, WRITEV, FSYNC, POLL_ADD, POLL_REMOVE, TIMEOUT, ACCEPT, CONNECT, CLOSE, SEND, RECV | done ([io_uring](#io_uring)); no SQPOLL, IOPOLL, links, fixed files or buffers, multishot |
+| io_uring | io_uring_setup, io_uring_enter (GETEVENTS, EXT_ARG), io_uring_register (files, buffers, eventfd, probe); 20 ops incl. linked SQEs, fixed files and buffers, provided buffers, multishot accept/poll/recv, cancel, link timeouts | done ([io_uring](#io_uring)); no SQPOLL, IOPOLL, ring-based buffers, `uring_cmd`, zero-copy send (those fail like an older kernel) |
 | Sockets | socket, socketpair, bind, listen, accept, accept4, connect, sendto, recvfrom, sendmsg, recvmsg, sendmmsg, recvmmsg (MSG_WAITFORONE), shutdown, getsockname, getpeername, setsockopt, getsockopt | AF_UNIX stream done; AF_INET and AF_INET6 `SOCK_STREAM` (TCP), `SOCK_DGRAM` (UDP), `SOCK_RAW` done ([Sockets](#sockets)); AF_NETLINK `NETLINK_ROUTE` and `NETLINK_GENERIC` (`nlctrl`, `nl80211` from the Linux driver shim) done, uevent sockets without a producer (COMPAT-2) ([Sockets](#sockets)) |
 | Kernel log | syslog (actions 0-10), `/dev/kmsg` read, write and poll | done; no `lseek` on `/dev/kmsg` ([logging.md](logging.md#devkmsg-and-syslog2)) |
 | Time | clock_gettime (MONOTONIC, REALTIME, BOOTTIME, *_RAW, *_COARSE, PROCESS/THREAD_CPUTIME_ID), clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time, clock_settime, settimeofday, adjtimex, clock_adjtime | done; nanosecond clocks, sleeps wake within about 0.3 ms; no vDSO. Setting the clock needs uid 0 (`EPERM` otherwise). adjtimex keeps the NTP fields (status, frequency, errors, time constant, TAI): `ADJ_SETOFFSET` and `clock_settime` step the clock, `ADJ_FREQUENCY` changes its rate (at most 500 ppm), `ADJ_TICK` the second length, `ADJ_OFFSET_SINGLESHOT` slews at 500 ppm. `ADJ_OFFSET` with `STA_PLL` runs Linux's NTP discipline (`kernel/time/ntp.c`): the offset becomes a phase that decays by `phase >> (SHIFT_PLL + time_constant)` each second, the PLL adds `offset * interval` to the frequency, and the FLL (`STA_FLL`, or intervals over 2048 s) adds `offset / interval` (`STA_MODE`); `ADJ_TIMECONST` adds 4 unless `STA_NANO`, and `maxerror` grows 500 µs a second until `STA_UNSYNC`. Corrections are computed in closed form from the last adjtimex call (`kernel/linux/time.c`), so reading the clock costs no per-tick work and loses no precision. A step clears the NTP state as Linux `ntp_clear` does. The CMOS clock is not written back |
@@ -375,7 +375,10 @@ interrupted. `wait.c` needs no lock of its own today because every caller holds 
 mask.
 
 ## io_uring
-Code: `kernel/linux/io_uring.c` (Linux `io_uring/`), structures and flags from the UAPI `io_uring.h` in `io_uring_uapi.h`.
+Code (Linux `io_uring/`): `io_uring.c` (rings, completions, task work, the three syscalls), `io_uring_submit.c` (submission,
+links, drain, completion, cancel), `io_uring_operations.c` (the operations), `io_uring_resources.c` (fixed files and
+buffers, provided buffers, eventfd, probe, `io_uring_register`). `io_uring_uapi.h` holds the UAPI structures and flags
+of Linux 6.18 `io_uring.h`; the private structures are in `io_uring_private.h`.
 - **Rings.** `io_uring_setup` rounds the SQ size up to a power of two (at most 32768, `IORING_SETUP_CLAMP` clamps), the
   CQ is twice that unless `IORING_SETUP_CQSIZE`. The SQ and CQ rings share one block of physically contiguous pages
   (`IORING_FEAT_SINGLE_MMAP`: `IORING_OFF_SQ_RING` and `IORING_OFF_CQ_RING` map the same memory, laid out like Linux
@@ -383,34 +386,95 @@ Code: `kernel/linux/io_uring.c` (Linux `io_uring/`), structures and flags from t
   sit behind one vnode whose `mmap_redirect` and `page` hooks serve the mappings, so the memory lives until the ring
   file and the last mapping are gone. `IORING_SETUP_NO_SQARRAY`, `SUBMIT_ALL`, `COOP_TASKRUN`, `TASKRUN_FLAG`,
   `SINGLE_ISSUER` and `DEFER_TASKRUN` are accepted; SQPOLL, IOPOLL and the other flags give `EINVAL`, so the kernel never
-  polls a ring.
+  polls a ring. Features: `SINGLE_MMAP`, `NODROP`, `SUBMIT_STABLE`, `RW_CUR_POS`, `FAST_POLL`, `POLL_32BITS`, `EXT_ARG`,
+  `RSRC_TAGS`, `CQE_SKIP`, `LINKED_FILE`.
 - **Submission.** `io_uring_enter` copies each SQE once. Field checks follow the Linux `*_prep` functions; a bad SQE
   posts its error CQE and ends the batch unless `IORING_SETUP_SUBMIT_ALL`, a bad descriptor fails only its request.
-  I/O operations run the same code as the syscalls (`linux_syscall_invoke`: read/pread64, readv/preadv, sendto,
-  recvfrom, accept4, connect, fsync); an offset of -1 or a pipe or socket uses the file position
-  (`IORING_FEAT_RW_CUR_POS`), send adds `MSG_NOSIGNAL`. The request holds a reference on its file.
+  Operations call the file and socket code the syscalls use (`open_file_read_user`, `open_file_vector_transfer`,
+  `socket_accept`, `socket_send`, ...), so a fixed file needs no descriptor. An offset of -1 or a pipe or socket uses
+  the file position (`IORING_FEAT_RW_CUR_POS`), send adds `MSG_NOSIGNAL`. The file is looked up when the request starts,
+  not at submission (`IORING_FEAT_LINKED_FILE`), and the request holds a reference on it.
+- **Links and drain.** `IOSQE_IO_LINK` chains start one after the other; the first error, short read or write, or
+  `-ETIME` breaks the rest, which complete with `-ECANCELED`. `IOSQE_IO_HARDLINK` continues after a failure. An
+  `IORING_OP_LINK_TIMEOUT` after a linked request arms a timer when that request starts waiting: at the deadline the
+  request completes with `-ECANCELED` and the timeout with `-ETIME`; if the request finished first the timeout
+  completes with `-ECANCELED`. `IOSQE_IO_DRAIN` holds a request back until everything submitted before it finished.
+  `IOSQE_CQE_SKIP_SUCCESS` hides successes. A request that fails to prepare fails its chain as Linux `io_submit_fail_init`.
 - **Waiting without polling** (Linux fast poll). An operation whose file is ready runs once with `call_nonblocking`.
   When it would block (`-EAGAIN`, or a connect in progress) the request hooks an entry onto every wait queue the file's
-  `poll` registers, like epoll. The hook's wake-up puts the request on the ring's ready list in O(1), sets
-  `IORING_SQ_TASKRUN` and wakes `io_uring_enter` sleepers; the request runs again in the next `io_uring_enter` of the
-  ring's process, as with `IORING_SETUP_DEFER_TASKRUN` (liburing enters the kernel when it sees `IORING_SQ_TASKRUN`).
-  A file that registers no queue (a regular file, a device without `poll`) runs the operation blocking. `RWF_NOWAIT` and
-  `MSG_DONTWAIT` complete with `-EAGAIN` instead of waiting. A request whose descriptor was closed or replaced before
-  its retry completes with `-EBADF`.
-- **Poll and timeouts.** `POLL_ADD` is one-shot and completes with the ready mask; pending polls sit in an AVL tree by
-  `user_data`, so `POLL_REMOVE` is O(log n) (`-ECANCELED` for the poll, `-ENOENT` when none matches). `TIMEOUT` arms a
-  kernel timer whose interrupt-context expiry goes through `linux_wait_queue_wake_deferred` to the request's hook and
-  completes with `-ETIME`; with `off` > 0 it completes with 0 once that many other CQEs were posted (an AVL tree by
-  target, so each CQE checks only the smallest). Timeouts round to the 10 ms tick.
+  `poll` registers, like epoll. The hook's wake-up puts the request on its process's ready list in O(1), sets
+  `IORING_SQ_TASKRUN` and wakes `io_uring_enter` sleepers; the request runs again as task work: in the next
+  `io_uring_enter` of the process or on its next return to user mode (`io_uring_task_run`). A file that registers no
+  queue (a regular file, a device without `poll`) runs the operation blocking. `RWF_NOWAIT` and `MSG_DONTWAIT` complete
+  with `-EAGAIN` instead of waiting.
+- **Operations.** NOP, READV, WRITEV, READ, WRITE, READ_FIXED, WRITE_FIXED, FSYNC, POLL_ADD, POLL_REMOVE, TIMEOUT,
+  LINK_TIMEOUT, ACCEPT, CONNECT, SEND, RECV, CLOSE, ASYNC_CANCEL, PROVIDE_BUFFERS, REMOVE_BUFFERS.
+  `IORING_REGISTER_PROBE` lists them (`last_op` is `REMOVE_BUFFERS`).
+- **Multishot.** `IORING_ACCEPT_MULTISHOT`, `IORING_POLL_ADD_MULTI` and `IORING_RECV_MULTISHOT` (with
+  `IOSQE_BUFFER_SELECT`, `len` 0) post a CQE per event with `IORING_CQE_F_MORE` and stay armed; a multishot request
+  yields after 32 successes in a row and goes on at its next turn. An error, or end of file for recv, ends it with a CQE
+  without `F_MORE`. `IOSQE_CQE_SKIP_SUCCESS` with multishot is `EINVAL`. `POLL_REMOVE` updates events and `user_data`
+  (`IORING_POLL_UPDATE_EVENTS`, `IORING_POLL_UPDATE_USER_DATA`).
+- **Poll and timeouts.** `POLL_ADD` completes with the ready mask. Armed requests sit in an AVL tree by `user_data`, so
+  `POLL_REMOVE` and cancel by `user_data` are O(log n). `TIMEOUT` arms a kernel timer whose interrupt-context expiry goes
+  through `linux_wait_queue_wake_deferred` to the request's hook and completes with `-ETIME` (`IORING_TIMEOUT_ETIME_SUCCESS`
+  keeps a link alive); with `off` > 0 it completes with 0 once that many other CQEs were posted (an AVL tree by target,
+  so each CQE checks only the smallest). Timeouts round to the 10 ms tick.
+- **Cancel.** `IORING_OP_ASYNC_CANCEL` by `user_data` (default), `IORING_ASYNC_CANCEL_FD` (with `FD_FIXED`), `OP`, `ANY`
+  and `ALL`: the canceled request completes with `-ECANCELED`, the cancel with 0 (the number canceled with `ALL` or
+  `ANY`) or `-ENOENT`. By `user_data` it is O(log n), the other keys scan the ring's requests.
+- **Fixed files.** `IORING_REGISTER_FILES`, `FILES2` (sparse, tags), `FILES_UPDATE`, `FILES_UPDATE2`,
+  `UNREGISTER_FILES`, `FILE_ALLOC_RANGE`; `IOSQE_FIXED_FILE` indexes the table in O(1). The table keeps its own file
+  references (closing the descriptor does not matter). `ACCEPT` with `file_index` installs a direct descriptor (also
+  `IORING_FILE_INDEX_ALLOC`, which returns the slot and uses a bitmap search), `CLOSE` with `file_index` empties a slot.
+  A replaced or removed slot with a tag posts a CQE with the tag as `user_data` (`IORING_FEAT_RSRC_TAGS`).
+- **Buffers.** `IORING_REGISTER_BUFFERS`, `BUFFERS2`, `BUFFERS_UPDATE`, `UNREGISTER_BUFFERS` and `READ_FIXED`/`WRITE_FIXED`
+  check the range against the registered buffer. Registering pins the pages (`pmm_page_pin`: a reference plus a pin count
+  in the page frame, `address_space_pin` faults them in for writing first, bytes count against `RLIMIT_MEMLOCK` per ring) and
+  transfers go straight to the pinned pages, so a later `munmap` changes nothing, as on Linux. A fork child gets a copy of a
+  pinned private page, the parent keeps the pinned one (Linux `page_needs_cow_for_dma`). A request holds a counted
+  reference while it transfers, so unregistering cannot unpin pages under it. `PROVIDE_BUFFERS` and `REMOVE_BUFFERS` keep per-group first-in first-out lists (an AVL tree of
+  groups); `IOSQE_BUFFER_SELECT` on READ and RECV takes the oldest buffer, reports it in the CQE (`IORING_CQE_F_BUFFER`,
+  id in the upper 16 bits) and gives it back when the try fails or would wait; an empty group gives `-ENOBUFS`.
+- **Eventfd.** `IORING_REGISTER_EVENTFD` holds one eventfd that gets a count for every posted CQE (Linux coalesces a batch
+  into one; readers see a nonzero count either way). `EVENTFD_ASYNC` signals only for CQEs of requests that complete the way
+  an io-wq worker does: `IOSQE_ASYNC` and operations that block the caller because their file has no wait queue; `IORING_CQ_EVENTFD_DISABLED` in the CQ
+  flags mutes it; `UNREGISTER_EVENTFD` releases it.
 - **Completions.** A full CQ ring keeps CQEs on an overflow list (`IORING_FEAT_NODROP`, `IORING_SQ_CQ_OVERFLOW`) that
   `io_uring_enter` flushes in order; beyond 4096 waiting CQEs one is dropped and counted in `cq.overflow`, as when Linux
   cannot allocate one. `io_uring_enter` with `IORING_ENTER_GETEVENTS` sleeps on the ring's wait queue until
   `min_complete` CQEs are ready, a signal (`EINTR`) or the `EXT_ARG` timeout (`ETIME`), with the optional sigmask
   applied like `ppoll`. The ring file polls readable while CQEs or woken requests wait, writable while the SQ has room.
-- **Limits.** Only the process that created a ring may enter it (`EEXIST` otherwise, like `IORING_SETUP_SINGLE_ISSUER`;
-  Linux also lets a forked child use it). No linked requests, drain, fixed files or buffers, buffer selection,
-  multishot, cancel or eventfd registration; `IORING_REGISTER_PROBE` is the only register opcode. A ring cannot wait on
-  its own descriptor (`EBADF`): its requests would keep its file alive.
+- **Fork, exec, exit.** The ring file is created close-on-exec (as on Linux). Requests belong to the process that submitted
+  them (`io_uring_task`, created at its first submission). A fork child shares the ring file and its memory (the CQEs of
+  its submissions reach the parent) but not the requests: it never runs the parent's, and its own are its own. exec closes
+  the ring and cancels the process's requests (`-ECANCELED` CQEs, Linux `io_uring_task_cancel`). When a process exits its
+  requests complete with `-ECANCELED` as well; Linux leaves them to the ring, but a request whose task is gone could never
+  run here. Closing the last reference of the ring file ends the remaining requests without CQEs, drops the files they
+  hold and releases every registered resource. `IORING_SETUP_SINGLE_ISSUER` restricts submitting and registering to the
+  creating thread (`EEXIST`).
+- **What is refused, and the Linux version it follows.** The UAPI structures come from the Linux 6.18 header; behaviour
+  follows Linux 6.6, the newest kernel whose features are implemented (`NO_SQARRAY`, `ASYNC_CANCEL_OP`; `uname` reports
+  6.1). Everything else fails the way a kernel without it does, and `IORING_REGISTER_PROBE` leaves it out:
+  - opcodes: every opcode past `REMOVE_BUFFERS` and the gaps below it (`SENDMSG`, `RECVMSG`, `TIMEOUT_REMOVE`, `SYNC_FILE_RANGE`,
+    `FALLOCATE`, `OPENAT`, `OPENAT2`, `FILES_UPDATE`, `STATX`, `FADVISE`, `MADVISE`, `EPOLL_CTL`, `SPLICE`, `TEE`, `SHUTDOWN`,
+    `RENAMEAT`, `UNLINKAT`, `MKDIRAT`, `SYMLINKAT`, `LINKAT`, `MSG_RING`, `SOCKET`, `URING_CMD`, `SEND_ZC`, `SENDMSG_ZC`,
+    futex and waitid operations) complete with `-EINVAL`, as do unknown opcodes (255);
+  - setup flags: `IOPOLL`, `SQPOLL`, `SQ_AFF`, `ATTACH_WQ`, `R_DISABLED`, `SQE128`, `CQE32`, `REGISTERED_FD_ONLY` and unknown
+    bits give `-EINVAL` (so `SQ_WAKEUP`/`SQ_WAIT` never matter and no kernel thread polls a ring);
+  - register opcodes: personalities, restrictions, `ENABLE_RINGS`, `IORING_REGISTER_RING_FDS` and `IORING_ENTER_REGISTERED_RING`,
+    io-wq affinity and worker counts, ring-based provided buffers (`PBUF_RING`), `SYNC_CANCEL`, `CLOCK`, `CLONE_BUFFERS`, napi,
+    `NO_MMAP` and unknown opcodes give `-EINVAL`;
+  - SQEs: unknown `IOSQE_` bits and a personality are `-EINVAL`; `SEND`/`RECV` with a destination address (`sendto` style `addr2`)
+    and `IORING_RECVSEND_FIXED_BUF` are `-EINVAL`; the `READ`/`WRITE` flags `RWF_DSYNC`, `RWF_SYNC` and `RWF_APPEND` are
+    `-EOPNOTSUPP`; a ring cannot wait on its own descriptor (`-EBADF`), its requests would keep its file alive.
+  - Differences that are not refusals: `IOSQE_ASYNC` runs the request in the submitting process (it only marks the request
+    as a worker completion for `EVENTFD_ASYNC`); there are no io-wq workers, so an operation on a file with no wait queue
+    blocks the submitter.
+  - `OCARINA-ABI-IO-URING-REJECT-OK` checks these on OcarinaOs and the portable subset (unknown opcode, flag, setup flag,
+    register opcode) on Linux; `tools/test/io_uring_test.c` prints one `OCARINA-ABI-IO-URING-<FEATURE>-OK/FAIL/SKIP` marker
+    per feature (links, drain, link timeout, fixed files, fixed buffers, provided buffers, eventfd, multishot, cancel, fork,
+    exec, reject) and also passes on Linux 6.6.
 
 ## File locks
 Code: `kernel/linux/file_lock.c`. `fcntl` record locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`), open-file-description locks

@@ -117,6 +117,31 @@ void poll_set_finish(poll_set_t *set);
 int  file_poll(open_file_t *file);
 /* Blocks until poll reports one of events (or an error/hangup); -EAGAIN for O_NONBLOCK, -ERESTARTSYS on a signal. */
 int          file_wait_ready(open_file_t *file, int events);
+/* file_syscalls.c: one read or write between a user buffer and file; offset < 0 uses and advances the file position. */
+int64_t      open_file_read_user(open_file_t *file, uint64_t user_buffer, uint64_t count, int64_t offset);
+int64_t      open_file_write_user(open_file_t *file, uint64_t user_buffer, uint64_t count, int64_t offset);
+/* Where the bytes of a transfer live: user memory, or pinned pages (io_uring registered buffers). Positions count from the start of the buffer. */
+typedef struct transfer_memory {
+    int   (*copy_out)(const void *context, uint64_t position, const void *source, uint64_t count);   /* kernel to memory */
+    int   (*copy_in)(const void *context, uint64_t position, void *destination, uint64_t count);     /* memory to kernel */
+    const void *context;
+} transfer_memory_t;
+int64_t      open_file_read_memory(open_file_t *file, const transfer_memory_t *memory, uint64_t count, int64_t offset);
+int64_t      open_file_write_memory(open_file_t *file, const transfer_memory_t *memory, uint64_t count, int64_t offset);
+typedef struct vector_request {
+    uint64_t vector_address;
+    uint64_t count;
+    int      writing;
+    int64_t  offset;              /* -1: use and advance the file position */
+    uint64_t requested;           /* set by the transfer: the bytes the iovecs ask for */
+} vector_request_t;
+/* readv/writev/preadv/pwritev on an open file. */
+int64_t      open_file_vector_transfer(open_file_t *file, vector_request_t *request);
+/* fsync: commits the file's filesystem and flushes the device cache (0 for files without a vnode). */
+int64_t      open_file_sync(open_file_t *file);
+/* event_syscalls.c: io_uring's registered eventfd. */
+int          open_file_is_eventfd(const open_file_t *file);
+void         eventfd_signal(open_file_t *file);
 /* pread/pwrite work on it: a VFS file that is not a FIFO or socket. */
 int          open_file_seekable(const open_file_t *file);
 /* O_NONBLOCK on the file, or a call that must not sleep (call_nonblocking: io_uring tries before it waits). */

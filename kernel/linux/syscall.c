@@ -27,10 +27,6 @@ void syscall_handle(trap_frame_t *frame) {
     linux_return_from_syscall(frame);
 }
 
-int64_t linux_syscall_invoke(uint64_t number, const uint64_t arguments[6]) {
-    return syscall_table[number](arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]);
-}
-
 /* The syscall MSRs are set per CPU by cpu_initialize_current (hal/cpu/cpu.c). */
 void linux_syscall_init(void) {
     linux_file_permissions_initialize();

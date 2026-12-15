@@ -1,5 +1,6 @@
 /* kernel/linux/scheduler_syscalls.c — sched_yield, CPU affinity, getcpu, nice; interrupt-time signal hooks (see docs/scheduler.md). */
 #include "task.h"
+#include "io_uring.h"
 #include "../../kernel/sched/sched.h"
 #include <stddef.h>
 
@@ -83,7 +84,8 @@ static int64_t sys_setpriority(int32_t which, int32_t who, int32_t nice) {
 static int user_return_pending(thread_t *thread) {
     linux_thread_t *linux = thread->linux_thread;
     return linux && (linux->killed || linux->process->group_exiting || signal_deliverable(linux) ||
-                     accounting_cpu_limit_state(linux->process) != CPU_LIMIT_NONE);
+                     accounting_cpu_limit_state(linux->process) != CPU_LIMIT_NONE ||
+                     io_uring_task_work_pending(linux->process));
 }
 
 void linux_register_scheduler_syscalls(syscall_fn_t *table) {

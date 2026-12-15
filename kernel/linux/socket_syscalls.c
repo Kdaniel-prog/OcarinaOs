@@ -323,10 +323,12 @@ int64_t socket_file_write(open_file_t *file, const void *buffer, uint64_t count)
 
 /* ── Syscalls ────────────────────────────────────────────────────────── */
 
+static int is_socket(const open_file_t *file) { return file->operations == &unix_operations || is_family_socket(file); }
+
 static open_file_t *socket_file(int64_t fd, int64_t *error) {
     open_file_t *file = fd_get(linux_current_process()->files, (int)fd);
     if (!file) { *error = -EBADF; return NULL; }
-    if (file->operations != &unix_operations && !is_family_socket(file)) { *error = -ENOTSOCK; return NULL; }
+    if (!is_socket(file)) { *error = -ENOTSOCK; return NULL; }
     return file;
 }
 
@@ -539,10 +541,8 @@ static int64_t unix_connect(open_file_t *file, const socket_address_t *address) 
     return 0;
 }
 
-static int64_t sys_connect(int64_t fd, uint64_t user_address, uint64_t length) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    if (!file) return error;
+int64_t socket_connect(open_file_t *file, uint64_t user_address, uint64_t length) {
+    if (!is_socket(file)) return -ENOTSOCK;
     socket_address_t address;
     int result = socket_address_from_user(&address, user_address, length);
     if (result < 0) return result;
@@ -550,6 +550,12 @@ static int64_t sys_connect(int64_t fd, uint64_t user_address, uint64_t length) {
     if (!family_of(file)->connect) return -EOPNOTSUPP;
     if (network_denied(file)) return -EACCES;
     return deliver_looped_back_frames(family_of(file)->connect(file, &address));
+}
+
+static int64_t sys_connect(int64_t fd, uint64_t user_address, uint64_t length) {
+    int64_t error = 0;
+    open_file_t *file = socket_file(fd, &error);
+    return file ? socket_connect(file, user_address, length) : error;
 }
 
 static int64_t unix_accept(open_file_t *file, uint32_t status_flags, open_file_t **accepted, socket_address_t *peer) {
@@ -567,24 +573,28 @@ static int64_t unix_accept(open_file_t *file, uint32_t status_flags, open_file_t
 }
 
 /* Like Linux, a fault writing the peer address drops the new connection and returns -EFAULT. */
+int64_t socket_accept(open_file_t *file, const socket_accept_t *request, open_file_t **accepted) {
+    if (!is_socket(file)) return -ENOTSOCK;
+    socket_address_t peer = { .length = 0 };
+    uint32_t status = (uint32_t)request->flags & O_NONBLOCK;
+    int64_t result;
+    if (!is_family_socket(file)) result = unix_accept(file, status, accepted, &peer);
+    else if (family_of(file)->accept) result = family_of(file)->accept(file, status, accepted, &peer);
+    else result = -EOPNOTSUPP;
+    if (result < 0 || !request->user_address) return result;
+    result = socket_address_to_user(&peer, request->user_address, request->user_length_address);
+    if (result < 0) open_file_release(*accepted);
+    return result;
+}
+
 static int64_t sys_accept4(int64_t fd, uint64_t user_address, uint64_t user_length_address, uint64_t flags) {
     if (flags & ~(uint64_t)(SOCK_CLOEXEC | SOCK_NONBLOCK)) return -EINVAL;
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
     open_file_t *accepted;
-    socket_address_t peer = { .length = 0 };
-    uint32_t status = (uint32_t)flags & O_NONBLOCK;
-    int64_t result;
-    if (!is_family_socket(file)) result = unix_accept(file, status, &accepted, &peer);
-    else if (family_of(file)->accept) result = family_of(file)->accept(file, status, &accepted, &peer);
-    else result = -EOPNOTSUPP;
-    if (result < 0) return result;
-    if (user_address) {
-        result = socket_address_to_user(&peer, user_address, user_length_address);
-        if (result < 0) { open_file_release(accepted); return result; }
-    }
-    return install_socket(accepted, flags);
+    int64_t result = socket_accept(file, &(socket_accept_t){ user_address, user_length_address, flags }, &accepted);
+    return result < 0 ? result : install_socket(accepted, flags);
 }
 
 static int64_t sys_accept(int64_t fd, uint64_t address, uint64_t length_address) {
@@ -900,15 +910,40 @@ static int64_t receive_message(message_call_t *call) {
 
 /* ── send / receive syscalls ─────────────────────────────────────────── */
 
+/* A send or receive of one user buffer: the vector lives in the caller's frame. */
+static int single_buffer_call(message_call_t *call, struct iovec *vector, const socket_transfer_t *transfer) {
+    uint64_t length = transfer->length > MAX_RW_COUNT ? MAX_RW_COUNT : transfer->length;
+    if (length && !user_range_valid(transfer->buffer, length)) return -EFAULT;
+    *vector = (struct iovec){ .iov_base = transfer->buffer, .iov_len = length };
+    *call = (message_call_t){ .file = transfer->file, .cursor = { .vectors = vector, .count = 1 }, .total = length,
+                              .flags = transfer->flags };
+    return is_socket(transfer->file) ? 0 : -ENOTSOCK;
+}
+
+int64_t socket_send(const socket_transfer_t *transfer) {
+    struct iovec vector;
+    message_call_t call;
+    int result = single_buffer_call(&call, &vector, transfer);
+    return result < 0 ? result : send_message(&call);
+}
+
+int64_t socket_receive(const socket_transfer_t *transfer) {
+    struct iovec vector;
+    message_call_t call;
+    socket_message_t message;
+    int result = single_buffer_call(&call, &vector, transfer);
+    return result < 0 ? result : receive_payload(&call, &message);
+}
+
 static int64_t sys_sendto(int64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t user_address,
                           uint64_t address_length) {
-    if (length > MAX_RW_COUNT) length = MAX_RW_COUNT;
-    if (length && !user_range_valid(buffer, length)) return -EFAULT;
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
-    struct iovec vector = { .iov_base = buffer, .iov_len = length };
-    message_call_t call = { .file = file, .cursor = { .vectors = &vector, .count = 1 }, .total = length, .flags = flags };
+    struct iovec vector;
+    message_call_t call;
+    int result = single_buffer_call(&call, &vector, &(socket_transfer_t){ file, buffer, length, flags });
+    if (result < 0) return result;
     if (user_address) {
         if ((uint32_t)address_length > SOCKET_ADDRESS_MAXIMUM) return -EINVAL;
         call.header.msg_name = user_address;
@@ -919,17 +954,17 @@ static int64_t sys_sendto(int64_t fd, uint64_t buffer, uint64_t length, uint64_t
 
 static int64_t sys_recvfrom(int64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t user_address,
                             uint64_t user_length_address) {
-    if (length > MAX_RW_COUNT) length = MAX_RW_COUNT;
-    if (length && !user_range_valid(buffer, length)) return -EFAULT;
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
-    struct iovec vector = { .iov_base = buffer, .iov_len = length };
-    message_call_t call = { .file = file, .cursor = { .vectors = &vector, .count = 1 }, .total = length, .flags = flags };
+    struct iovec vector;
+    message_call_t call;
     socket_message_t message;
+    int result = single_buffer_call(&call, &vector, &(socket_transfer_t){ file, buffer, length, flags });
+    if (result < 0) return result;
     int64_t received = receive_payload(&call, &message);
     if (received >= 0 && user_address) {
-        int result = socket_address_to_user(&message.address, user_address, user_length_address);
+        result = socket_address_to_user(&message.address, user_address, user_length_address);
         if (result < 0) return result;
     }
     return received;

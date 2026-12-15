@@ -1,5 +1,6 @@
 #include "task.h"
 #include "cgroup.h"
+#include "io_uring.h"
 #include "cpu/idt.h"
 #include "cpu/gdt.h"
 #include "cpu/cpu.h"
@@ -497,6 +498,7 @@ static void return_to_user(trap_frame_t *frame, int from_syscall) {
     linux_thread_t *thread = linux_current_thread();
     if (!thread) return;
     cpu_limit_enforce(thread);
+    io_uring_task_run(thread->process);
     for (;;) {
         cgroup_freeze_park(thread);
         deliver_signals(thread, frame, from_syscall);

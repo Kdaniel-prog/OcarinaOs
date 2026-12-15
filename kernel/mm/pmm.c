@@ -22,6 +22,7 @@ typedef struct {
     uint8_t  tag;                  /* memory_tag_t charged while allocated */
     uint8_t  order;                /* order of the free block this page heads */
     uint8_t  flags;
+    uint8_t  pin_count;            /* long-term pins, each also a reference (pmm_page_pin) */
 } page_frame_t;
 
 /* Free blocks are linked through their own first page (HHDM address). */
@@ -292,6 +293,28 @@ int pmm_page_reference(uint64_t physical) {
     if (frame) frame->reference_count++;
     spinlock_release_restore(&pmm_lock, flags);
     return frame != NULL;
+}
+
+int pmm_page_pin(uint64_t physical) {
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    page_frame_t *frame = allocated_frame(physical);
+    int pinned = frame && frame->pin_count < UINT8_MAX;
+    if (pinned) { frame->pin_count++; frame->reference_count++; }
+    spinlock_release_restore(&pmm_lock, flags);
+    return pinned;
+}
+
+void pmm_page_unpin(uint64_t physical) {
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    page_frame_t *frame = allocated_frame(physical);
+    if (frame && frame->pin_count) frame->pin_count--;
+    spinlock_release_restore(&pmm_lock, flags);
+    pmm_free((void *)(uintptr_t)physical);
+}
+
+int pmm_page_pinned(uint64_t physical) {
+    uint64_t page = physical / PAGE_SIZE;
+    return page < frame_count && __atomic_load_n(&frames[page].pin_count, __ATOMIC_RELAXED) != 0;
 }
 
 uint32_t pmm_page_references(uint64_t physical) {

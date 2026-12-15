@@ -165,6 +165,9 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/linux/cgroup_memory.c \
             kernel/linux/cgroup_cpuset.c \
             kernel/linux/io_uring.c \
+            kernel/linux/io_uring_operations.c \
+            kernel/linux/io_uring_resources.c \
+            kernel/linux/io_uring_submit.c \
             kernel/linux/memory_syscalls.c \
             kernel/linux/poll_syscalls.c \
             kernel/linux/process_syscalls.c \

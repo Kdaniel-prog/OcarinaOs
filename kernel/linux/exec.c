@@ -1,4 +1,5 @@
 #include "task.h"
+#include "io_uring.h"
 #include "cpu/msr.h"
 #include "elf_loader.h"
 #include "cpu/gdt.h"
@@ -276,6 +277,7 @@ static void exec_install(linux_process_t *process, exec_plan_t *plan, trap_frame
         linux_thread_release_user_memory(linux_current_thread());
         linux_credentials_commit(plan->credentials.credentials);
     }
+    io_uring_task_cancel(process);
     process->execution_domain = plan->execution_domain;
     plan->space->brk_start = plan->space->brk_end = plan->image.main.image_end + plan->space->layout.brk_gap;
     if (process->files) fd_table_close_on_exec(process->files);
