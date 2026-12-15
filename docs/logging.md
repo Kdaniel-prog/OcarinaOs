@@ -66,6 +66,7 @@ MADT, no page-table memory, the MMIO window, the page frame table, heap corrupti
    nothing keeps drawing or logging (the same stop `kexec` uses).
 3. `log_panic_flush()` sends what the serial transmit ring holds and every console record not shown yet, polled and
    without the log lock, so the messages before the crash reach the serial port.
+   Power-off (before ACPI S5), the final halt and `kexec` call it too, so their last lines are not lost with the CPU.
 4. The panic console takes over: polled serial output that takes no lock (`serial_panic_write`), and the framebuffer
    text console forced on (`fb_console_takeover`: hooks dropped, screen cleared to dark red `0x2B0000`, white text).
    Laptops have no serial port, so the screen is the main output on real hardware. Every report line also goes into
