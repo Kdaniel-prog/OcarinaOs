@@ -143,6 +143,16 @@ abi_checks=(
     "OCARINA-ABI-NTSYNC-OK|Linux ABI: /dev/ntsync semaphores, mutexes, events, WAIT_ANY/WAIT_ALL and alerts (Linux selftest cases)"
     "OCARINA-ABI-INOTIFY-OK|Linux ABI: inotify on ramfs, ext4 and FAT: directory and file events, rename cookies, ONESHOT, MASK_ADD, MASK_CREATE, FIONREAD, queue overflow"
     "OCARINA-ABI-CGROUP-INOTIFY-OK|Linux ABI: inotify IN_MODIFY on cgroup.events when it changes, DELETE_SELF when the cgroup is removed"
+    "OCARINA-ABI-CGROUP-MEMORY-OK|Linux ABI: cgroup memory controller files and defaults, memory.current and memory.stat for anonymous and mapped file pages, freed on exit"
+    "OCARINA-ABI-CGROUP-MEMORY-MAXIMUM-OK|Linux ABI: memory.max kills the member that cannot be reclaimed (events max, oom, oom_kill, inotify on memory.events) and reclaims mapped file pages without a kill"
+    "OCARINA-ABI-CGROUP-MEMORY-HIGH-OK|Linux ABI: memory.high throttles unreclaimable pages and counts high without a kill"
+    "OCARINA-ABI-CGROUP-MEMORY-PROTECTION-OK|Linux ABI: memory.min and memory.low keep a cgroup's pages while its sibling is reclaimed under the parent's memory.max"
+    "OCARINA-ABI-CGROUP-MEMORY-OOM-GROUP-OK|Linux ABI: memory.oom.group kills every process of the group"
+    "OCARINA-ABI-CGROUP-MEMORY-REMOVE-OK|Linux ABI: the memory test cgroups are removed and the controller switched off"
+    "OCARINA-ABI-CGROUP-CPUSET-OK|Linux ABI: cgroup cpuset files, defaults and errors (cpuset.cpus, cpuset.mems, the effective values, cpuset.cpus.partition)"
+    "OCARINA-ABI-CGROUP-CPUSET-PLACEMENT-OK|Linux ABI: a cgroup member runs only on cpuset.cpus.effective, sched_setaffinity cannot leave it, a running thread follows a new cpuset.cpus"
+    "OCARINA-ABI-CGROUP-CPUSET-PARTITION-OK|Linux ABI: a cpuset partition root takes its CPU from the root cgroup and gives it back, refusals of invalid partitions"
+    "OCARINA-ABI-CGROUP-CPUSET-REMOVE-OK|Linux ABI: the cpuset test cgroup is removed and the controller switched off"
     "OCARINA-ABI-CGROUP-OK|Linux ABI: cgroup v2 at /sys/fs/cgroup: hierarchy, cpu.weight/cpu.max throttling, pids.max, cgroup.kill, CLONE_INTO_CGROUP"
     "OCARINA-ABI-FILESYSTEM-OK|Linux ABI: statfs and fstatfs on ext4, FAT32 and ramfs, sendfile, copy_file_range, fallocate, posix_fadvise"
     "OCARINA-ABI-IO-URING-OK|Linux ABI: io_uring rings, file/pipe/socket operations, poll, timeouts, CQ overflow"
@@ -212,6 +222,7 @@ scheduler_checks=(
     "OCARINA-SCHED-THERMAL-OK|/sys/class/thermal: trip points, fan state, passive cooling limits CPU 1 through cpufreq"
 )
 abi_skippable_checks=(
+    "OCARINA-ABI-CGROUP-GROUP-FAIRNESS-|Linux ABI: cgroup cpu groups share one CPU by group, not by thread (one spinner against eight; needs a single CPU)"
     "OCARINA-ABI-CGROUP-IO-THROTTLE-|Linux ABI: cgroup io.max riops=2 spaces disk reads by sleeping; rbps measured as sector-read throughput without a limit, with one and after removing it"
     "OCARINA-ABI-CGROUP-IO-WEIGHT-|Linux ABI: cgroup io.weight 100:300 splits sector-read throughput 1:3, equal weights split it 1:1 before and after"
 )

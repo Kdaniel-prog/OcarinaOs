@@ -112,6 +112,18 @@ and 300 s averages are updated lazily on read in 2 s periods (Linux `calc_avgs`,
 - `sched_setaffinity` / `sched_getaffinity` use a real 64-CPU mask (`thread->affinity_mask`). A running thread that
   loses its CPU migrates at its next switch (`migrate_after_switch`).
 
+- **cpuset** (cgroup v2 controller, `kernel/linux/cgroup_cpuset.c`): a thread has two masks, `affinity_mask` (what
+  `sched_setaffinity` set) and `cpuset_mask` (`cpuset.cpus.effective` of its cgroup, set by `sched_set_cpuset` when the thread
+  starts, its process migrates or the effective CPUs change). It may run where both agree (`sched_thread_cpus`);
+  `sched_getaffinity` reports that, and `sched_setaffinity` is `EINVAL` when the mask names no CPU of the cpuset. The
+  effective CPUs of a cgroup are its `cpuset.cpus` among the CPUs its parent keeps, or all of the parent's when empty
+  or disjoint. A partition root (`cpuset.cpus.partition` `root` or `isolated`) takes its `cpuset.cpus` out of the parent
+  (the real root included, which always keeps one CPU) and its siblings; a partition that cannot hold shows
+  `root invalid (<reason>)` and acts as a member. Every change recomputes the subtree top-down (`subtree_recompute`) and
+  moves threads off CPUs they lost like any affinity change. `isolated` is the same as `root` here: load balancing only
+  looks at the allowed masks. `cpuset.mems` accepts only node 0. CPUs are not taken offline by cgroups; a CPU that comes
+  online after boot is in the root cgroup's mask but not in already narrowed ones.
+
 There is no periodic rebalancing between busy CPUs yet; wake-up placement and idle stealing cover the common cases.
 
 ### Wake-up protocol

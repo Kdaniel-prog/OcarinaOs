@@ -18,7 +18,8 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `address_space.c/h`, `memory_syscalls.c` | Memory regions, demand paging, copy-on-write fork. mmap/munmap/mprotect/mremap/brk/madvise/msync. |
 | `signal.c` | sigaction, masks, pending `siginfo`, delivery with an `rt_sigframe` (`ucontext` + FXSAVE area), sigreturn, sigaltstack, kill/tkill/tgkill, default actions |
 | `futex.c` | FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/CMP_REQUEUE/WAIT_BITSET/WAKE_BITSET (private and shared) on 256 hashed buckets, `futex_waitv`, robust list cleanup (`FUTEX_OWNER_DIED`) at exit and exec; `futex.h` holds the internals shared with `futex_priority_inheritance.c` (LOCK_PI/LOCK_PI2/TRYLOCK_PI/UNLOCK_PI/WAIT_REQUEUE_PI/CMP_REQUEUE_PI) |
-| `cgroup.c/h`, `cgroup_filesystem.c`, `cgroup_controllers.c`, `cgroup_io.c`, `cgroup_internal.h` | cgroup v2: the hierarchy and membership, the cgroup2 filesystem at `/sys/fs/cgroup` and `/proc/self/cgroup`, freezing, delegation, cgroup namespaces, the cpu, io and pids controllers ([cgroup v2](#cgroup-v2)) |
+| `cgroup.c/h`, `cgroup_filesystem.c`, `cgroup_controllers.c`, `cgroup_io.c`, `cgroup_memory.c`, `cgroup_cpuset.c`, `cgroup_internal.h` | cgroup v2: the hierarchy and membership, the cgroup2 filesystem at `/sys/fs/cgroup` and `/proc/self/cgroup`, freezing, delegation, cgroup namespaces, the cpuset, cpu, io, memory and pids controllers ([cgroup v2](#cgroup-v2)) |
+| `inotify.c` (with `kernel/vfs/notify.c`) | `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch` ([inotify](#inotify)) |
 | `filesystem_information.c/h` | `statfs`, `fstatfs`, `/proc/self/mountinfo` and `/proc/mounts` ([statfs and mounts](#statfs-and-mounts)) |
 | `ntsync.c/h` | `/dev/ntsync` (char 10:125), Wine's NT synchronization objects ([ntsync](#ntsync)) |
 | `fd.c/h` | Open file descriptions (`open_file_t`, Linux `struct file`: vnode and dentry references, offset, flags; shared by `dup`, `fork` and `SCM_RIGHTS`), growable fd tables with `FD_CLOEXEC` ([Descriptor table](#descriptor-table)), `fd_get_reference` for syscalls that sleep, `file_wait_ready` |
@@ -168,8 +169,10 @@ in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cp
 - **Change notification:** `cgroup.events` keeps a change counter per cgroup and each open file remembers the counter it
   last read from offset 0. `poll` returns `POLLPRI | POLLERR` once the counter moved, and the change wakes the
   pollers through a wait queue (`linux_wait_queue_wake_deferred`, so it works under spinlocks). `populated` changes where
-  the count of live processes below leaves or reaches zero, `frozen` as below. inotify does not exist yet (the systemd
-  that uses it for `cgroup.events` needs the INOTIFY ticket; `poll` is what runc and the cgroup docs name too).
+  the count of live processes below leaves or reaches zero, `frozen` as below. `memory.events` notifies the same way.
+  The change also raises `IN_MODIFY` on the file's vnode and on its directory ([inotify](#inotify)), which is what systemd
+  watches; every notifying file keeps one live vnode per cgroup so a watch survives the file being opened again, and
+  `rmdir` of the cgroup gives the watchers `IN_DELETE_SELF` and `IN_IGNORED`.
 - **Freezing:** `cgroup.freeze` (`0`/`1`, `ERANGE` otherwise) freezes the cgroup and everything below it, also cgroups
   made later. Every return to user mode parks the thread of a frozen cgroup on a wait queue (`cgroup_freeze_park`, from
   the same return path that delivers signals); sleeping threads are woken and running ones interrupted, so each reaches
@@ -204,22 +207,42 @@ in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cp
   - **pids:** every thread is charged to its process's cgroup and all ancestors (`pids.current`, `pids.peak`); `fork`
     and `clone` fail with `EAGAIN` where `pids.max` is reached, counted in `pids.events`. A thread stops counting when
     it exits; a process's last thread counts until the zombie is reaped, as in Linux.
+  - **cpuset:** `cpuset.cpus` (`0-1,3`; empty = the parent's CPUs; `EINVAL` for an offline CPU or a bad list),
+    `cpuset.cpus.effective` (also in the root), `cpuset.mems` (empty or node 0, `EINVAL` otherwise),
+    `cpuset.mems.effective` (`0`), and `cpuset.cpus.partition`: `member`, `root` or `isolated`, shown as
+    `root invalid (reason)` when it no longer holds. A partition needs a parent that is the root or a valid partition, its
+    own CPUs among the parent's, no overlap with its siblings, and a CPU left for the parent's own processes; the write is
+    `EINVAL` otherwise. The scheduler runs a thread only where `cpuset.cpus.effective` and its `sched_setaffinity` mask agree
+    ([scheduler.md](scheduler.md#cpu-choice-and-load-balancing)).
+  - **memory:** `memory.current`, `memory.peak`, `memory.min`, `memory.low`, `memory.high`, `memory.max`, `memory.reclaim`,
+    `memory.events` (`low high max oom oom_kill`), `memory.stat` (`anon`, `file`), `memory.oom.group`, `memory.swap.current`,
+    `memory.swap.max`, `memory.swap.events`, in bytes (`K`, `M`, `G` suffixes, `max`, rounded down to pages). How pages are
+    charged, reclaimed, throttled and killed is in [memory.md](memory.md#memory-cgroups).
   - **io:** `io.stat` counts, per whole disk (`MAJOR:MINOR`), the bytes and operations that reached the block layer
     (`rbytes`, `wbytes`, `rios`, `wios`; `dbytes` and `dios` stay 0) for the cgroup and everything below it. The block
     layer reports each completed transfer to a hook; the I/O is charged to the cgroup of the calling process, and to the
     root for kernel threads (page-cache write-back is not attributed to the writer). `io.weight` (`default N`, a bare
     `N`, or `MAJOR:MINOR N`, 1..10000) and `io.max` (`MAJOR:MINOR rbps= wbps= riops= wiops=`, `max` or a number) accept
-    and show only values for existing disks (`ENODEV` otherwise). `io.max` is enforced: before each transfer the block
-    layer asks the controller for a slot. Every limit (`rbps`, `wbps`, `riops`, `wiops`) of the caller's cgroup and each
+    and show only values for existing disks (`ENODEV` otherwise). Both are enforced: before each transfer the block
+    layer asks the controller for a slot (`io.max`) and then for the disk (`io.weight`). Every limit (`rbps`, `wbps`, `riops`, `wiops`) of the caller's cgroup and each
     ancestor admits a request every cost/rate seconds on a virtual-time schedule (the first request goes at once), and
-    the caller sleeps in `sched_block_current` until the latest slot, so nothing spins. `io.weight` is **not enforced**:
-    there is no request queue to share by weight, so it is bookkeeping that systemd can read back (`IOWeight=`).
+    the caller sleeps in `sched_block_current` until the latest slot, so nothing spins.
+    `io.weight` is proportional sharing by start-time fair queueing, one queue per disk: a request gets a start tag
+    from its cgroup's virtual finish time and a cost of its bytes plus 4096 (the seek and command overhead) divided by the
+    cgroup's *hierarchical weight share* (its weight over the sum of the weights of the active siblings, multiplied down the
+    tree, like Linux iocost's `hweight`); the request with the lowest start tag is dispatched next, requests wait in an
+    AVL tree and sleep until admitted, and the finishing request admits the next. A cgroup is active while it has queued or
+    running requests (its weight counts in the parent's sum only then). When the next request in order belongs to a
+    cgroup that has nothing queued right now, the disk idles for up to 2 ms for it (BFQ's `slice_idle`, a timer, no
+    polling) so a synchronous reader keeps its share. Block transfers on disks that cannot overlap requests (the ATA PIO
+    path holds the CPU for the whole transfer) gain nothing from queueing; only a disk whose requests really overlap (virtio-blk,
+    NVMe, AHCI) shows the ratios.
 - **Namespace creation:** `clone` and `unshare` with `CLONE_NEWCGROUP` (`CAP_SYS_ADMIN`, else `EPERM`); `unshare` with
   any other flag, and `clone` with any other namespace flag, is `EINVAL` as on a Linux built without those namespaces.
-- **Gaps:** no inotify on `cgroup.events` (the inotify syscalls do not exist: `ENOSYS`; poll only), `io.weight` not
-  enforced, `setns` (`ENOSYS`) and `/proc/<pid>/ns/cgroup` (procfs has only `/proc/self`), the mount view of a cgroup
-  namespace (needs the SEC-12 mount namespaces), PSI triggers on the pressure files (CGROUP-3), no memory, cpuset or
-  threaded cgroups (backlog CGROUP-2).
+- **Gaps:** `setns` for cgroup namespaces (`ENOSYS`) and `/proc/<pid>/ns/cgroup` (procfs has only `/proc/self`; they
+  come with the nsfs of the `process-namespaces` branch, which is not merged), the mount view of a cgroup namespace
+  (needs the SEC-12 mount namespaces), PSI triggers on the pressure files (CGROUP-3), threaded cgroups, `io.cost`,
+  `io.latency`, `memory.stat` beyond `anon` and `file`, a per-cgroup page-cache LRU (backlog CGROUP-2).
 Test: `OCARINA-ABI-CGROUP-OK` (hierarchy and errors, `cpu.weight`/`cpu.max` with a throttled child, a group with one
 spinner and a group with eight sharing CPU 0 about 1:1 by `cpu.stat`, `pids.max` refusing a
 fork, `cgroup.kill`, `CLONE_INTO_CGROUP`, `statfs` and `mountinfo`, `POLLPRI` on `cgroup.events` for `populated` and
@@ -228,6 +251,26 @@ and the root `io.stat` after the mount probe, a uid 1000 delegatee that makes an
 everywhere else, `rename`, `unshare` and `clone` with `CLONE_NEWCGROUP`, `io.max riops=2` stretching four disk reads to over 1.4 s (when a disk is present), and the sequence systemd runs for a service: mount check,
 controllers, unit cgroup with limits, join, events, leave, remove); the leak test makes and removes a cgroup every
 iteration.
+Further markers: `OCARINA-ABI-CGROUP-IO-THROTTLE-OK` and `-IO-WEIGHT-OK` read 512-byte sectors from a virtio-blk disk
+(`/dev/vda`, 16 MiB) for 1.5 s and compare the bytes read: unlimited, with `io.max rbps=20480` (within half to 1.5 times
+what the limit allows, and at least three times less than unlimited), after removing it; and two readers in cgroups of
+`io.weight` 100 and 100 (1:1, within 2:3 to 3:2), 100 and 300 (heavy gets between 2 and 4.5 times the light one), and equal
+again (they `SKIP` when the disk is missing); `-MEMORY-OK`, `-MEMORY-MAXIMUM-OK`, `-MEMORY-HIGH-OK`,
+`-MEMORY-PROTECTION-OK` (`memory.min` and `memory.low`), `-MEMORY-OOM-GROUP-OK`, `-MEMORY-REMOVE-OK`;
+`-CPUSET-OK`, `-CPUSET-PLACEMENT-OK` and `-CPUSET-PARTITION-OK` (need two CPUs, `SKIP` with one), `-CPUSET-REMOVE-OK`.
+
+## inotify
+`inotify_init1` (`IN_NONBLOCK`, `IN_CLOEXEC`), `inotify_add_watch` and `inotify_rm_watch` (`kernel/linux/inotify.c`) on top of the
+VFS watch layer ([filesystems.md](filesystems.md#change-notification-kernelvfsnotifyc)). Reads return Linux
+`struct inotify_event` records (`wd`, `mask`, `cookie`, `len`, NUL-padded name to 4 bytes) and `EINVAL` for a buffer smaller
+than one; an identical event at the end of the queue is merged; the queue overflows at 16384 events with one
+`IN_Q_OVERFLOW` (`wd` -1); `FIONREAD` reports the bytes ready; `poll`/`select`/`epoll` report `POLLIN`. Watches take
+`IN_ONLYDIR`, `IN_DONT_FOLLOW`, `IN_MASK_ADD`, `IN_MASK_CREATE` (`EEXIST`) and `IN_ONESHOT`; descriptors count up and wrap
+(adding a vnode the same instance already watches changes the mask and returns the same descriptor); `IN_IGNORED` follows
+`inotify_rm_watch`, `IN_ONESHOT` and a deleted object. Limits: 8192 watches per instance (`ENOSPC`), 1024 instances
+(`EMFILE`). Watches are kept in an AVL tree by descriptor. No fanotify.
+Test: `OCARINA-ABI-INOTIFY-OK` (argument errors, directory and file events with names and rename cookies, the flags,
+`FIONREAD`, overflow, on `/tmp` (ramfs), `/mnt/sda` (ext4) and `/mnt/sdb` (FAT)) and `OCARINA-ABI-CGROUP-INOTIFY-OK`.
 
 ## statfs and mounts
 `statfs` and `fstatfs` (`filesystem_information.c`) report the filesystem of the mount a vnode belongs to: `f_type` is the
