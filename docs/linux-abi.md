@@ -282,7 +282,7 @@ Test: `OCARINA-ABI-INOTIFY-OK` (argument errors, directory and file events with 
 mount's magic (`vfs_mount_describe` names a mount: ext4 `0xEF53`, exFAT, NTFS, vfat, cgroup2 `0x63677270`, ramfs
 `0x858458f6` by default; a descriptor without a vnode such as a pipe reports the anonymous-inode magic), `f_namelen` is
 255 and `f_flags` carries `ST_NOSUID | ST_NODEV | ST_NOEXEC` for cgroup2. The filesystems keep no free-space counters,
-so `f_blocks`, `f_bfree`, `f_bavail`, `f_files` and `f_ffree` are 0 (`df` shows 0 sizes). `/proc/self/mountinfo` and
+so `f_blocks`, `f_bfree`, `f_bavail`, `f_files` and `f_ffree` are 0 (`df` shows 0 sizes). `/proc/<pid>/mountinfo` (including `/proc/self/mountinfo`) and
 `/proc/mounts` list the mount table in Linux format (`22 22 0:N / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2
 cgroup2 rw`); the source of a disk mount is `none`, as the mount table does not remember the device yet.
 
@@ -540,15 +540,14 @@ Not implemented here, and owned by other tickets: processes and namespaces, io_u
 
 - **Sockets:** `AF_UNIX` only has `SOCK_STREAM`; `SOCK_DGRAM` (syslog, `/dev/log`) and `SOCK_SEQPACKET` (Chromium zygote and
   Steam's CEF helpers, systemd) give `EPROTONOSUPPORT`, as do `socketpair` of those types.
-- **`/proc`:** no `/proc/<pid>/maps`, `smaps`, `stat`, `cmdline`, `environ`, `mem`, `task/`, no `/proc/self/mountinfo`;
-  Wine, Steam, pressure-vessel and Chromium read them. There is no pty (`/dev/ptmx`, `/dev/pts`) for terminals in the Steam runtime.
+- **`/proc`** still lacks per-process `smaps` and `mem`. The process directories expose `mountinfo` through a
+  shared mount table until mount namespaces are available. See [process management](process-management.md).
 - **Files:** `link`/`linkat` (hard links), `mknod`/`mknodat` (FIFOs, which Wine and Steam create), `utimes`/`futimesat`/`utime`,
-  the xattr family (188-199, Wine's DOS attributes fall back to none), `openat2`, `inotify_*` (253-255, 294: Wine's
-  directory notifications, Steam, Chromium), `signalfd`/`signalfd4`, `splice`/`tee`/`vmsplice`, `mincore`, `fadvise` has no
+  the xattr family (188-199, Wine's DOS attributes fall back to none), `openat2`, `signalfd`/`signalfd4`, `splice`/`tee`/`vmsplice`, `mincore`, `fadvise` has no
   effect, `fallocate` reserves no space, flock and OFD locks exist, no `fanotify`, no `name_to_handle_at`.
-- **Mounts (needed by bubblewrap/pressure-vessel, owner: process/namespaces):** `mount`, `umount2`, `pivot_root`, `chroot`,
-  the new mount API (428-433), `unshare`, `setns`, user namespaces, `clone` namespace flags, `seccomp` (317), `prctl(PR_SET_NO_NEW_PRIVS)`
-  exists, `capset` exists.
+- **Mounts (needed by bubblewrap/pressure-vessel, owner: process/namespaces):** Mounting a block device works. Missing features include `umount2`, `pivot_root`, `chroot`,
+  the new mount API (428-433), mount and user namespaces and `seccomp` (317). UTS and IPC support `unshare` and `setns`.
+  `prctl(PR_SET_NO_NEW_PRIVS)` and `capset` exist.
 - **Processes:** `pidfd_open` (434), `pidfd_send_signal` (424), `pidfd_getfd` (438), `ptrace` (101, Wine's debugger and crash
   handlers), `process_vm_readv`/`writev` (310/311), `kcmp`, `prctl` `PR_SET_PDEATHSIG`/`PR_SET_PTRACER` unchecked, `rseq` (334, glibc
   tolerates `ENOSYS`), `membarrier` (324, Wine falls back to `mprotect`), `userfaultfd`, `perf_event_open`, `bpf`.

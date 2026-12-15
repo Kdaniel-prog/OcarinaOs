@@ -1,5 +1,6 @@
 /* kernel/compatibility/linux/process_filesystem.c — /proc/<pid>, /proc/self and /proc/thread-self on top of the boot ramfs /proc; see docs/linux-abi.md ("proc"). */
 #include "process_filesystem.h"
+#include "filesystem_information.h"
 #include "cgroup.h"
 #include "fd.h"
 #include "namespace.h"
@@ -203,6 +204,11 @@ static int64_t cgroup_entry_read(const process_view_t *view, void *buffer, uint6
     return cgroup_process_read(view->process, buffer, offset, length);
 }
 
+static int64_t mountinfo_entry_read(const process_view_t *view, void *buffer, uint64_t offset, uint64_t length) {
+    (void)view;   /* All processes currently share the same mount table. */
+    return linux_mountinfo_read(buffer, offset, length);
+}
+
 static const process_entry_t entries[] = {
     { "stat",          VFS_TYPE_REG, 0444, ENTRY_PER_THREAD, 0, .show = process_information_stat },
     { "statm",         VFS_TYPE_REG, 0444, ENTRY_PER_THREAD, 0, .show = process_information_statm },
@@ -216,6 +222,7 @@ static const process_entry_t entries[] = {
     { "oom_score_adj", VFS_TYPE_REG, 0644, 0, 0, .show = process_information_oom_score_adjust,
       .write = process_information_oom_score_adjust_write },
     { "cgroup",        VFS_TYPE_REG, 0444, 0, 0, .read = cgroup_entry_read },
+    { "mountinfo",     VFS_TYPE_REG, 0444, ENTRY_PER_THREAD, 0, .read = mountinfo_entry_read },
     { "exe",           VFS_TYPE_LNK, LINK_PERMISSIONS, ENTRY_ACCESS_CHECKED, 0, .link = link_executable },
     { "cwd",           VFS_TYPE_LNK, LINK_PERMISSIONS, ENTRY_ACCESS_CHECKED, 0, .link = link_current_directory },
     { "root",          VFS_TYPE_LNK, LINK_PERMISSIONS, ENTRY_ACCESS_CHECKED, 0, .link = link_root },

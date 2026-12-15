@@ -82,8 +82,7 @@ static int64_t listing_read(void (*line)(text_t *, const mount_t *), void *buffe
     return result;
 }
 
-static int64_t mountinfo_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
-    (void)vnode;
+int64_t linux_mountinfo_read(void *buffer, uint64_t offset, uint64_t length) {
     return listing_read(mountinfo_line, buffer, offset, length);
 }
 
@@ -92,11 +91,8 @@ static int64_t mounts_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64
     return listing_read(mounts_line, buffer, offset, length);
 }
 
-static vnode_ops_t mountinfo_operations = { .read = mountinfo_read };
 static vnode_ops_t mounts_operations    = { .read = mounts_read };
 
 void linux_filesystem_information_initialize(vnode_t *proc_directory) {
-    vnode_t *self_directory = ramfs_child(proc_directory, "self");
-    if (self_directory) ramfs_create_node(self_directory, "mountinfo", VFS_TYPE_REG, &mountinfo_operations, NULL);
     ramfs_create_node(proc_directory, "mounts", VFS_TYPE_REG, &mounts_operations, NULL);
 }
