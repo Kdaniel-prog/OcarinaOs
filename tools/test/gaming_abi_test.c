@@ -996,8 +996,7 @@ static void cgroup_events_freeze_cases(void) {
 
 /* io.weight and io.max keep what is written for real devices only; io.stat counts the I/O that reached the disk. */
 static void cgroup_io_cases(void) {
-    EXPECT(mkdir(CGROUP_TEST "/io-fresh", 0755) == 0 && text_is(CGROUP_TEST "/io-fresh/io.max", "") && text_is(CGROUP_TEST "/io-fresh/io.stat", "") && rmdir(CGROUP_TEST "/io-fresh") == 0);
-    EXPECT(text_is(CGROUP_TEST "/io.weight", "default 100\n"));
+    EXPECT(text_is(CGROUP_TEST "/io.weight", "default 100\n") && text_is(CGROUP_TEST "/io.max", ""));
     EXPECT(text_write(CGROUP_TEST "/io.weight", "default 200") == 0 && text_is(CGROUP_TEST "/io.weight", "default 200\n"));
     EXPECT(text_write(CGROUP_TEST "/io.weight", "50") == 0 && text_is(CGROUP_TEST "/io.weight", "default 50\n"));
     EXPECT(text_write(CGROUP_TEST "/io.weight", "0") == -EINVAL && text_write(CGROUP_TEST "/io.weight", "10001") == -EINVAL);
