@@ -17,10 +17,17 @@ typedef vnode_t *(*filesystem_probe_t)(block_device_t *device);
 
 static const filesystem_probe_t probes[] = { ext2_mount, exfat_mount, ntfs_mount, fat_mount };
 
-static void mount_device(vnode_t *mount_directory, block_device_t *device) {
+vnode_t *disk_mount_probe(block_device_t *device) {
     for (uint64_t index = 0; index < sizeof(probes) / sizeof(probes[0]); index++) {
         vnode_t *root = probes[index](device);
-        if (!root) continue;
+        if (root) return root;
+    }
+    return NULL;
+}
+
+static void mount_device(vnode_t *mount_directory, block_device_t *device) {
+    vnode_t *root = disk_mount_probe(device);
+    if (root) {
         char path[MOUNT_PATH_MAXIMUM] = MOUNT_DIRECTORY;
         int length = sizeof(MOUNT_DIRECTORY) - 1;
         for (int character = 0; device->name[character]; character++) path[length++] = device->name[character];
@@ -29,16 +36,16 @@ static void mount_device(vnode_t *mount_directory, block_device_t *device) {
             serial_puts("[VFS] cannot create the mount point\n");
         else
             device->mounted = 1;
-        return;
     }
 }
 
 void disk_mount_all(void) {
     block_device_files_create();
-    vnode_t *mount_directory = ramfs_mkdir(ramfs_root(), "mnt");
-    if (!mount_directory) return;
+    vnode_t *mount_directory;
+    if (vfs_lookup("/mnt", &mount_directory) < 0) return;
     for (int index = 0; index < block_device_count(); index++) {
         block_device_t *device = block_device_at(index);
-        if (device && !device->partition_count) mount_device(mount_directory, device);
+        if (device && !device->partition_count && !device->mounted) mount_device(mount_directory, device);
     }
+    vnode_release(mount_directory);
 }

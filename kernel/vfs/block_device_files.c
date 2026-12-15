@@ -136,6 +136,10 @@ static vnode_ops_t block_device_file_ops = {
     .sync = block_device_file_sync,
 };
 
+block_device_t *block_device_file_device(const vnode_t *vnode) {
+    return vnode->ops == &block_device_file_ops ? vnode->private : NULL;
+}
+
 void block_device_files_create(void) {
     vnode_t *device_directory;
     if (vfs_lookup(DEVICE_DIRECTORY, &device_directory) < 0) return;

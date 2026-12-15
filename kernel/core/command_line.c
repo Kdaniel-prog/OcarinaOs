@@ -30,6 +30,18 @@ int command_line_has(const char *key, const char *value) {
     return !*value && word_end(*text);
 }
 
+int command_line_string(const char *key, char *buffer, uint64_t capacity) {
+    const char *text = value_find(key);
+    if (!text || !capacity) return -1;
+    uint64_t length = 0;
+    for (; !word_end(text[length]); length++) {
+        if (length + 1 >= capacity) return -1;
+        buffer[length] = text[length];
+    }
+    buffer[length] = '\0';
+    return 0;
+}
+
 static int digit_value(char character, int base) {
     int digit = character >= '0' && character <= '9' ? character - '0' :
                 character >= 'a' && character <= 'f' ? character - 'a' + 10 :

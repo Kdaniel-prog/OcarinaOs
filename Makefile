@@ -189,6 +189,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/vfs/procfs.c \
             kernel/vfs/sysfs.c \
             kernel/vfs/disk_mount.c \
+            kernel/vfs/root_mount.c \
             kernel/vfs/block_device_files.c \
             kernel/vfs/ext2.c \
             kernel/vfs/fat.c \
@@ -341,14 +342,18 @@ UEVENT_TEST_OBJS := userspace/uevent_test/start.o \
                     userspace/uevent_test/uevent_test.o
 UEVENT_TEST_ELF  := userspace/uevent_test/uevent_test
 
-USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS) $(UEVENT_TEST_OBJS))
+INSTALLER_SOURCES := installer block_file checksum ext4 ext4_files ext4_metadata fat32 gpt runtime tree
+INSTALLER_OBJS := userspace/installer/start.o $(addprefix userspace/installer/,$(addsuffix .o,$(INSTALLER_SOURCES)))
+INSTALLER_ELF  := userspace/installer/installer
+
+USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS) $(UEVENT_TEST_OBJS) $(INSTALLER_OBJS))
 DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
 
 .PHONY: all clean iso iso-test iso-crash-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
-userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF) $(ALSA_TEST_ELF) $(INIT_ELF) $(UEVENT_TEST_ELF)
+userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF) $(ALSA_TEST_ELF) $(INIT_ELF) $(UEVENT_TEST_ELF) $(INSTALLER_ELF)
 
 $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
@@ -446,6 +451,18 @@ userspace/init/init.o: userspace/init/init.c
 	$(CC) $(UCFLAGS) -c $< -o $@
 	@echo "[CC] $<"
 
+$(INSTALLER_ELF): $(INSTALLER_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(INSTALLER_OBJS) -o $@
+	@echo "[LD] $@"
+
+userspace/installer/start.o: userspace/installer/start.asm
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+userspace/installer/%.o: userspace/installer/%.c
+	$(CC) $(UCFLAGS) -Iuserspace/installer -c $< -o $@
+	@echo "[CC] $<"
+
 $(UEVENT_TEST_ELF): $(UEVENT_TEST_OBJS)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $(UEVENT_TEST_OBJS) -o $@
 	@echo "[LD] $@"
@@ -535,6 +552,8 @@ iso: $(KERNEL) userspace
 	cp $(INIT_ELF)         iso/userspace/init
 	rm -rf iso/services && cp -r boot/services iso/services
 	cp $(UEVENT_TEST_ELF)  iso/userspace/uevent_test
+	cp $(INSTALLER_ELF)    iso/userspace/installer
+	cp $(LIMINE_DIR)/BOOTX64.EFI iso/boot/limine/
 	@echo "[LIBS] Copying glibc libraries..."
 	@for lib in $(GLIBC_LIBS); do \
 		if [ -f "$(GLIBC_SRC)/$$lib" ]; then \
@@ -691,7 +710,7 @@ clean:
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
 	      $(TERM_OBJS) $(TERM_ELF) \
-	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) $(UEVENT_TEST_OBJS) $(UEVENT_TEST_ELF) \
+	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) $(UEVENT_TEST_OBJS) $(UEVENT_TEST_ELF) $(INSTALLER_OBJS) $(INSTALLER_ELF) \
 	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY)
 	rm -f $(C_SRCS:.c=.ubsan.o) $(C_SRCS:.c=.ubsan.d) $(UACPI_SOURCES:.c=.ubsan.o) $(UACPI_SOURCES:.c=.ubsan.d) \

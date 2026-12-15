@@ -51,6 +51,14 @@ block_device_t *block_device_find(const char *name) {
     return NULL;
 }
 
+block_device_t *block_device_find_by_partition_guid(const uint8_t guid[BLOCK_GUID_SIZE]) {
+    for (int device_index = 0; device_index < block_devices_registered; device_index++) {
+        block_device_t *device = &block_devices[device_index];
+        if (device->name[0] && device->parent && memory_equal(device->partition_guid, guid, BLOCK_GUID_SIZE)) return device;
+    }
+    return NULL;
+}
+
 void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const char *prefix) {
     int length = 0;
     while (prefix[length] && length < BLOCK_DEVICE_NAME_LENGTH - 2) { name[length] = prefix[length]; length++; }

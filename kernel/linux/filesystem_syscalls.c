@@ -1,4 +1,7 @@
 #include "task.h"
+#include "credentials.h"
+#include "../../kernel/vfs/block_device_files.h"
+#include "../../kernel/vfs/disk_mount.h"
 #include "../../kernel/mm/heap.h"
 #include <stddef.h>
 
@@ -140,7 +143,32 @@ static int64_t sys_sync_file_range(int64_t fd, int64_t offset, int64_t length, u
     return result;
 }
 
+#define ENOTBLK 15
+
+/* mount(2) for a block device node: the filesystem type is probed, flags and data are not supported yet (docs/installer.md). */
+static int64_t sys_mount(uint64_t source_address, uint64_t target_address, uint64_t type_address, uint64_t flags) {
+    (void)type_address;
+    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
+    if (flags) return -EINVAL;
+    char source_path[VFS_PATH_MAX], target_path[VFS_PATH_MAX];
+    int result = linux_resolve_path(AT_FDCWD, source_address, source_path);
+    if (result == 0) result = linux_resolve_path(AT_FDCWD, target_address, target_path);
+    if (result < 0) return result;
+    vnode_t *source;
+    if ((result = vfs_lookup(source_path, &source)) < 0) return result;
+    block_device_t *device = block_device_file_device(source);
+    vnode_release(source);
+    if (!device) return -ENOTBLK;
+    if (device->mounted) return -EBUSY;
+    vnode_t *root = disk_mount_probe(device);
+    if (!root) return -EINVAL;
+    result = vfs_mount(target_path, root);
+    if (result == 0) device->mounted = 1;
+    return result;
+}
+
 void linux_register_filesystem_syscalls(syscall_fn_t *table) {
+    SYSCALL(table, 165, sys_mount);
     SYSCALL(table, 137, sys_statfs);
     SYSCALL(table, 138, sys_fstatfs);
     SYSCALL(table, 187, sys_readahead);

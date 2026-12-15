@@ -5,3 +5,6 @@
 
 /* Creates /dev/<name> for every registered block device that has no node yet. */
 void block_device_files_create(void);
+
+/* The block device behind a /dev node, or NULL when the vnode is not one. */
+block_device_t *block_device_file_device(const vnode_t *vnode);
