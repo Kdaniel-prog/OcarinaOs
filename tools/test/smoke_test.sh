@@ -521,6 +521,8 @@ faults_self_test_available=0
 if make iso-faults-self-test >"$work_directory/faults_build.log" 2>&1; then faults_self_test_available=1; fi
 crash_test_available=0
 if make iso-crash-test >"$work_directory/crash_build.log" 2>&1; then crash_test_available=1; fi
+install_test_available=0
+if make iso-install-test >"$work_directory/install_build.log" 2>&1; then install_test_available=1; fi
 uefi_variables_available=0
 if [ -f "$UEFI_CODE" ] && [ -f "$UEFI_VARIABLES_TEMPLATE" ]; then uefi_variables_available=1; fi
 virgl_available=0
@@ -755,6 +757,9 @@ if wait "$ubsan_build_process"; then
     fi
     ubsan_boots_started=1
 fi
+if [ "$install_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ]; then
+    bash tools/test/install_test.sh "$work_directory" "$UEFI_CODE" "$UEFI_VARIABLES_TEMPLATE" "$PROTECTED_CPU" >"$work_directory/install.report" 2>&1 &
+fi
 wait
 
 echo "== 2. BIOS boot (e1000 network)"
@@ -959,6 +964,17 @@ if [ "$wine_disk_ready" -eq 1 ]; then
 else
     report FAIL "Wine test disk (see tools/test/make_wine_disk.sh)"
     tail -5 "$work_directory/wine_disk.log"
+fi
+
+echo "== 23. Installer (GPT, FAT32 ESP with Limine, ext4 root; boot from the disk alone with root=PARTUUID=; virtio-blk and NVMe)"
+if [ "$install_test_available" -ne 1 ]; then
+    report FAIL "installer test ISO build (make iso-install-test)"
+    tail -5 "$work_directory/install_build.log"
+elif [ "$uefi_variables_available" -ne 1 ]; then
+    echo "  SKIP installer: no $UEFI_CODE or $UEFI_VARIABLES_TEMPLATE"
+else
+    cat "$work_directory/install.report"
+    failures=$((failures + $(grep -c '^  FAIL' "$work_directory/install.report")))
 fi
 
 echo

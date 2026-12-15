@@ -45,7 +45,6 @@ int tree_file_copy(const char *source, const char *destination) {
     if (from < 0) { failure_log("open", source); return -1; }
     int64_t to = system_open(destination, OPEN_WRITE_ONLY | OPEN_CREATE | OPEN_TRUNCATE, FILE_PERMISSION_MASK & (int)status.mode);
     int result = to < 0 ? -1 : data_copy((int)from, (int)to);
-    if (result == 0) result = system_fchmod((int)to, FILE_PERMISSION_MASK & (int)status.mode) < 0 ? -1 : 0;
     if (to >= 0) system_close((int)to);
     system_close((int)from);
     if (result < 0) failure_log("copy to", destination);
@@ -106,7 +105,9 @@ static int entry_copy(const char *source, const char *destination, tree_copy_t *
     case FILE_TYPE_SYMLINK:   return symlink_copy(source, destination);
     case FILE_TYPE_REGULAR:
         options->files_copied++;
-        return tree_file_copy(source, destination);
+        if (tree_file_copy(source, destination) < 0) return -1;
+        if (system_chmod(destination, FILE_PERMISSION_MASK & (int)status.mode) < 0) { failure_log("set the mode of", destination); return -1; }
+        return 0;
     default:
         return 0;
     }

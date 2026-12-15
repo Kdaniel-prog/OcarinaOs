@@ -8,7 +8,7 @@ typedef struct {
     uint32_t           files_copied;
 } tree_copy_t;
 
-/* Copies one regular file (data and mode); 0 or -1. */
+/* Copies the data of one regular file, created with its mode (a filesystem without modes, like FAT, ignores it); 0 or -1. */
 int tree_file_copy(const char *source, const char *destination);
 /* Copies everything below source into the existing directory destination, skipping options->skipped; 0 or -1. */
 int tree_copy(const char *source, const char *destination, tree_copy_t *options);

@@ -346,10 +346,13 @@ INSTALLER_SOURCES := installer block_file checksum ext4 ext4_files ext4_metadata
 INSTALLER_OBJS := userspace/installer/start.o $(addprefix userspace/installer/,$(addsuffix .o,$(INSTALLER_SOURCES)))
 INSTALLER_ELF  := userspace/installer/installer
 
-USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS) $(UEVENT_TEST_OBJS) $(INSTALLER_OBJS))
+INSTALL_TEST_OBJS := userspace/install_test/start.o userspace/install_test/install_test.o
+INSTALL_TEST_ELF  := userspace/install_test/install_test
+
+USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(INSTALL_TEST_OBJS) $(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS) $(UEVENT_TEST_OBJS) $(INSTALLER_OBJS))
 DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)
 
-.PHONY: all clean iso iso-test iso-crash-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
+.PHONY: all clean iso iso-test iso-crash-test iso-install-test run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
@@ -461,6 +464,18 @@ userspace/installer/start.o: userspace/installer/start.asm
 
 userspace/installer/%.o: userspace/installer/%.c
 	$(CC) $(UCFLAGS) -Iuserspace/installer -c $< -o $@
+	@echo "[CC] $<"
+
+$(INSTALL_TEST_ELF): $(INSTALL_TEST_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(INSTALL_TEST_OBJS) -o $@
+	@echo "[LD] $@"
+
+userspace/install_test/start.o: userspace/install_test/start.asm
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+userspace/install_test/install_test.o: userspace/install_test/install_test.c
+	$(CC) $(UCFLAGS) -c $< -o $@
 	@echo "[CC] $<"
 
 $(UEVENT_TEST_ELF): $(UEVENT_TEST_OBJS)
@@ -619,6 +634,18 @@ iso-crash-test:
 	$(call iso_create,iso-crash-test,$(CRASH_TEST_ISO))
 	rm -rf iso-crash-test
 
+# After make iso: the live session installs onto an empty disk, the installed system boots alone (smoke step 23, docs/installer.md).
+INSTALL_TEST_ISO := ocarina-install-test.iso
+
+iso-install-test: $(INSTALL_TEST_ELF)
+	rm -rf iso-install-test && cp -r iso iso-install-test
+	cp $(INSTALL_TEST_ELF) iso-install-test/userspace/install_test
+	cp tools/test/install-test.service iso-install-test/services/install-test
+	printf '    module_path: boot():/userspace/install_test\n    module_cmdline: /boot/install_test\n    module_path: boot():/services/install-test\n    module_cmdline: /etc/ocarina/services/install-test\n' \
+		>>iso-install-test/boot/limine/limine.conf
+	$(call iso_create,iso-install-test,$(INSTALL_TEST_ISO))
+	rm -rf iso-install-test
+
 # ── Disk image ────────────────────────────────────────────────────────────────
 
 DISK_IMG := disk.img
@@ -705,8 +732,8 @@ test:
 	bash tools/test/smoke_test.sh
 
 clean:
-	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(TEST_ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) \
-	      $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
+	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(TEST_ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) $(INSTALL_TEST_ISO) \
+	      $(INSTALL_TEST_OBJS) $(INSTALL_TEST_ELF) $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) userspace/setup/setup.o \
 	      $(TERM_OBJS) $(TERM_ELF) \
