@@ -40,16 +40,18 @@ and a USB stick for the installer. A BIOS-only PC cannot boot the result yet (no
 1. Write `ocarina.iso` to the USB stick (`dd if=ocarina.iso of=/dev/sdX bs=4M conv=fsync` on Linux, or Rufus in DD mode on Windows)
    and boot the PC from it (firmware boot menu, UEFI entry of the stick). With a serial console or the framebuffer log,
    check that `[NVMe]`, `[AHCI]` or `[USB]` lists the target disk (for example `nvme0n1`).
-2. Open a shell (`terminal` service or the serial console) and run `/sbin/ocarina-install /dev/nvme0n1` (use your disk; a disk that
-   already has partitions needs `--erase`, and the installer refuses a disk with a mounted partition). Do **not** pick the USB stick.
+2. In the Limine menu press `e` on `OcarinaOs`, append ` ocarina.install=/dev/nvme0n1` to the `cmdline:` line (use your disk; add
+   ` ocarina.install.erase=yes` if it already has partitions, the installer refuses a disk with a mounted partition) and press F10 to
+   boot. The installer service starts, installs and powers the PC off. Do **not** pick the USB stick.
 3. Expected log: `[installer] GPT written on ...`, `ESP ready`, `root ready: ext4 with N files copied`, `installed: boot with root=PARTUUID=<guid>`.
-   Run `sync` and `poweroff`, then remove the USB stick.
+   The PC powers off by itself afterwards; then remove the USB stick.
 4. On another Linux machine (disk attached) or in a Linux live session: `sgdisk -v /dev/sdX`, `fsck.fat -n /dev/sdX1`,
    `e2fsck -fn /dev/sdX2` must be clean; the ESP holds `EFI/BOOT/BOOTX64.EFI`, `boot/ocarina.elf` and `boot/limine/limine.conf`.
 5. Boot the PC from the internal disk (firmware boot menu, "UEFI OS" or the disk's removable-media entry): the Limine menu shows
    `OcarinaOs`, the log shows `[VFS] root on <device> (PARTUUID=...)` and init starts its services without the stick.
-6. Create a file in the running system, `poweroff`, and check it from the Linux machine with `debugfs` or by mounting the ext4
-   partition. Expected: the file is there and `dumpe2fs -h` says `Filesystem state: clean` without `needs_recovery`.
+6. Press the power button once (orderly power-off: init, `sync`, ACPI S5), then check the disk from the Linux machine: `dumpe2fs -h`
+   says `Filesystem state: clean` without `needs_recovery`, `debugfs -R "ls /etc/ocarina/services"` lists the services and
+   `e2fsck -fn` is clean. (A file written by the running system needs a shell in the installed system, which does not exist yet.)
 7. Repeat on a disk with 4096-byte sectors if you have one (some enterprise NVMe) and on a SATA SSD (AHCI). Firmware that only
    lists boot entries from NVRAM (not the removable-media path) needs a manual entry until BOOT-3 writes one through efivarfs.
 

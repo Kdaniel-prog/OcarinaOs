@@ -18,6 +18,12 @@ of them, and the formatters are small. The host's `sgdisk`, `fsck.fat` and `e2fs
 ## `ocarina-install`
 `/sbin/ocarina-install /dev/<disk> [--erase] [--power-off]` (the live ISO has it as a boot module).
 
+**Unattended start.** The ISO also ships the init service `installer` (`/sbin/ocarina-install --from-command-line --power-off`).
+It reads `/proc/cmdline`: with `ocarina.install=/dev/<disk>` on the boot entry's kernel command line it installs onto that disk
+(`ocarina.install.erase=yes` allows overwriting a disk that already has partitions) and powers off; without the word it exits at
+once and does nothing. This is how a real PC installs without a keyboard shell: edit the Limine entry (`e`) and append the word.
+The service file is not copied to the installed system.
+
 1. Refuses a disk with a mounted partition (`BLKRRPART` answers `EBUSY` before anything is written) and a disk that already has
    an MBR signature or GPT unless `--erase` is given. The disk must hold 1 GiB (ESP and at least 256 MiB root) and have 512 or
    4096-byte sectors.
@@ -83,6 +89,10 @@ NVMe, NVMe with 4096-byte sectors; each on its own empty 2 GiB disk, UEFI with O
 3. Boot again without the ISO: the kernel logs `[VFS] root on <device> (PARTUUID=<the installer's GUID>)`, init starts its services
    from the disk, the service finds the first file (`OCARINA-INSTALL-PERSISTENT-FILE-OK`), writes a second one and powers off.
 4. The host repeats the checks and reads the second file.
+
+A fourth variant, `command-line` (`make iso-install-command-line`), boots the release ISO with `ocarina.install=/dev/vda
+ocarina.install.erase=yes` on the entry: the installer service installs and powers off alone; the host checks the disk and a boot
+without the ISO mounts the root by PARTUUID. The three other variants prove the service stays idle without the word.
 
 Real hardware (USB stick, BIOS machines) is in [hardware-test-checklist.md](hardware-test-checklist.md#install-to-disk-inst-1).
 
