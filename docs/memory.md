@@ -308,7 +308,7 @@ stacks) exact, because every tree change goes through `region_link`, `region_unl
 ## Accounting
 
 Every page and every heap allocation is charged to a **subsystem tag** (`memory_tag_t`): kernel, memory, scheduler,
-linux, windows, macos, filesystem, network, graphics, drivers, linux_compatibility, linux_pages. Callers do not pass the tag:
+linux, windows, macos, filesystem, network, graphics, drivers, linux_compatibility, linux_pages, connection_tracking (the conntrack table: up to 8192 entries that expire by timer, up to 120 s, so the leak test checks its bound instead of counting it). Callers do not pass the tag:
 `kmalloc(size)`, `pmm_alloc()`, `pmm_alloc_contiguous(n)` and `dma_allocate(n, limit, buffer)` are macros that add
 `MEMORY_TAG`, and the Makefile defines `MEMORY_TAG` for every kernel object from its directory (for example
 `kernel/linux/*.o` → `MEMORY_TAG_LINUX`, `hal/net/*.o` → `MEMORY_TAG_NETWORK`). A file that allocates on behalf of
