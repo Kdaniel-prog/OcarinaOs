@@ -90,6 +90,7 @@
 #define O_EXCL         0x00000080
 #define O_TRUNC        0x00000200
 #define O_APPEND       0x00000400
+#define O_NOCTTY       0x00000100
 #define O_NONBLOCK     0x00000800
 #define O_DIRECTORY    0x00010000
 #define O_NOFOLLOW     0x00020000
@@ -237,6 +238,8 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define EPOLLEXCLUSIVE (1U << 28)
 
 /* ── signals (asm/signal.h, asm-generic/siginfo.h) ── */
+#define SIGHUP     1
+#define SIGINT     2
 #define SIGQUIT    3
 #define SIGILL     4
 #define SIGTRAP    5
@@ -265,6 +268,7 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define SIG_BLOCK   0
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
+#define SA_NOCLDSTOP 0x00000001
 #define SA_NOCLDWAIT 0x00000002
 #define SA_ONSTACK   0x08000000
 #define SA_RESTART   0x10000000
@@ -281,6 +285,8 @@ struct epoll_event { uint32_t events; uint64_t data; } __attribute__((packed));
 #define SEGV_ACCERR 2
 #define CLD_EXITED  1
 #define CLD_KILLED  2
+#define CLD_STOPPED   5
+#define CLD_CONTINUED 6
 #define ILL_ILLOPN  2
 #define FPE_INTDIV  1
 
@@ -345,6 +351,8 @@ struct ucontext {
 #define CLONE_CHILD_CLEARTID 0x00200000
 #define CLONE_DETACHED       0x00400000
 #define CLONE_UNTRACED       0x00800000
+#define CLONE_NEWUTS         0x04000000ULL
+#define CLONE_NEWIPC         0x08000000ULL
 #define CLONE_CHILD_SETTID   0x01000000
 #define CLONE_IO             0x80000000ULL
 #define CLONE_NEWCGROUP      0x02000000ULL
@@ -358,8 +366,10 @@ struct clone_args {
 };
 #define WNOHANG    0x00000001
 #define WUNTRACED  0x00000002
+#define WCONTINUED 0x00000008
 #define WEXITED    0x00000004
 #define WNOWAIT    0x01000000
+#define __WNOTHREAD 0x20000000
 #define __WALL     0x40000000
 #define __WCLONE   0x80000000
 #define P_ALL  0
@@ -398,13 +408,30 @@ struct clone_args {
 struct futex_waitv { uint64_t value; uint64_t address; uint32_t flags; uint32_t reserved; };
 struct rlimit { uint64_t rlim_cur; uint64_t rlim_max; };
 #define RLIM_INFINITY  (~0ULL)
+#define RLIMIT_CPU     0
+#define RLIMIT_FSIZE   1
 #define RLIMIT_DATA    2
 #define RLIMIT_STACK   3
+#define RLIMIT_CORE    4
+#define RLIMIT_RSS     5
+#define RLIMIT_NPROC   6
 #define RLIMIT_NOFILE  7
 #define RLIMIT_MEMLOCK 8
 #define RLIMIT_AS      9
+#define RLIMIT_LOCKS   10
+#define RLIMIT_SIGPENDING 11
+#define RLIMIT_MSGQUEUE 12
+#define RLIMIT_NICE    13
+#define RLIMIT_RTPRIO  14
+#define RLIMIT_RTTIME  15
 #define RLIM_NLIMITS   16
-struct rusage { struct timeval ru_utime, ru_stime; int64_t ru_other[14]; };
+struct rusage {
+    struct timeval ru_utime, ru_stime;
+    int64_t ru_maxrss, ru_ixrss, ru_idrss, ru_isrss, ru_minflt, ru_majflt, ru_nswap;
+    int64_t ru_inblock, ru_oublock, ru_msgsnd, ru_msgrcv, ru_nsignals, ru_nvcsw, ru_nivcsw;
+};
+struct tms { int64_t tms_utime, tms_stime, tms_cutime, tms_cstime; };
+#define USER_HZ 100   /* clock ticks per second of times(2) and /proc */
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
 struct sysinfo {
     int64_t  uptime;
@@ -448,16 +475,68 @@ struct sysinfo {
 #define TCSETS     0x5402
 #define TCSETSW    0x5403
 #define TCSETSF    0x5404
+#define TCSBRK     0x5409
+#define TCFLSH     0x540B
+#define TIOCSCTTY  0x540E
 #define TIOCGPGRP  0x540F
 #define TIOCSPGRP  0x5410
+#define TIOCOUTQ   0x5411
 #define TIOCGWINSZ 0x5413
 #define TIOCSWINSZ 0x5414
 #define FIONREAD   0x541B
+#define TIOCINQ    FIONREAD
+#define TIOCNOTTY  0x5422
+#define TIOCGSID   0x5429
+#define TIOCGPTN   0x80045430
+#define TIOCSPTLCK 0x40045431
+#define TIOCGPTLCK 0x80045439
+#define TIOCGPTPEER 0x5441
+#define TCIFLUSH   0
+#define TCOFLUSH   1
+#define TCIOFLUSH  2
 #define FIONBIO    0x5421
 #define FIONCLEX   0x5450
 #define FIOCLEX    0x5451
 struct winsize { uint16_t ws_row, ws_col, ws_xpixel, ws_ypixel; };
 struct termios { uint32_t c_iflag, c_oflag, c_cflag, c_lflag; uint8_t c_line; uint8_t c_cc[19]; };
+#define ISTRIP 0000040
+#define INLCR  0000100
+#define IGNCR  0000200
+#define ICRNL  0000400
+#define IXON   0002000
+#define OPOST  0000001
+#define ONLCR  0000004
+#define B38400 0000017
+#define CS8    0000060
+#define CREAD  0000200
+#define HUPCL  0002000
+#define ISIG   0000001
+#define ICANON 0000002
+#define ECHO   0000010
+#define ECHOE  0000020
+#define ECHOK  0000040
+#define ECHONL 0000100
+#define NOFLSH 0000200
+#define TOSTOP 0000400
+#define ECHOCTL 0001000
+#define ECHOKE 0004000
+#define IEXTEN 0100000
+#define VINTR  0
+#define VQUIT  1
+#define VERASE 2
+#define VKILL  3
+#define VEOF   4
+#define VTIME  5
+#define VMIN   6
+#define VSTART 8
+#define VSTOP  9
+#define VSUSP  10
+#define VEOL   11
+#define VREASE 12
+#define VDISCARD 13
+#define VWERASE 14
+#define VLNEXT 15
+#define VEOL2  16
 
 /* ── sockets ── */
 #define AF_UNSPEC  0

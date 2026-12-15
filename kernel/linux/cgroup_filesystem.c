@@ -1,4 +1,4 @@
-/* kernel/linux/cgroup_filesystem.c — the cgroup2 filesystem at /sys/fs/cgroup and /proc/self/cgroup; see docs/linux-abi.md ("cgroup v2"). */
+/* kernel/linux/cgroup_filesystem.c — the cgroup2 filesystem at /sys/fs/cgroup and /proc/<pid>/cgroup; see docs/linux-abi.md ("cgroup v2"). */
 #include "cgroup_internal.h"
 #include "../../kernel/vfs/ramfs.h"
 #include "../../kernel/vfs/dentry.h"
@@ -409,7 +409,7 @@ static void notifying_release(open_file_t *file) {
 
 static const file_operations_t notifying_operations = { .read = notifying_read, .poll = notifying_poll, .release = notifying_release };
 
-/* ── /proc/self/cgroup and the mount ─────────────────────────────────── */
+/* ── /proc/<pid>/cgroup and the mount ─────────────────────────────────── */
 
 static void self_cgroup_show(cgroup_t *cgroup, cgroup_text_t *text) {
     cgroup_text_append(text, "0::");
@@ -419,14 +419,10 @@ static void self_cgroup_show(cgroup_t *cgroup, cgroup_text_t *text) {
 }
 
 /* The unified hierarchy's line only ("0::/path"), as on a cgroup2-only Linux. */
-static int64_t self_cgroup_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
-    (void)vnode;
-    linux_process_t *process = linux_current_process();
+int64_t cgroup_process_read(struct linux_process *process, void *buffer, uint64_t offset, uint64_t length) {
     const uint64_t range[2] = { offset, length };
-    return generated_read(self_cgroup_show, process ? process->cgroup : cgroup_root(), buffer, range);
+    return generated_read(self_cgroup_show, process->cgroup ? process->cgroup : cgroup_root(), buffer, range);
 }
-
-static vnode_ops_t self_cgroup_operations = { .read = self_cgroup_read };
 
 void cgroup_filesystem_initialize(cgroup_t *root) {
     vnode_t *system_directory = ramfs_child(ramfs_root(), "sys");
@@ -437,8 +433,5 @@ void cgroup_filesystem_initialize(cgroup_t *root) {
         return;
     }
     vfs_mount_describe(&root->directory, "cgroup2", CGROUP2_SUPER_MAGIC);
-    vnode_t *proc_directory = ramfs_child(ramfs_root(), "proc");
-    vnode_t *self_directory = proc_directory ? ramfs_child(proc_directory, "self") : NULL;
-    if (self_directory) ramfs_create_node(self_directory, "cgroup", VFS_TYPE_REG, &self_cgroup_operations, NULL);
     serial_puts("[cgroup] cgroup2 mounted at " MOUNT_PATH "\n");
 }

@@ -10,6 +10,7 @@ extern volatile uint64_t tick_count;
 #define TICKS_PER_SECOND  100
 #define PAGE_BYTES        4096
 #define DEFAULT_STACK_LIMIT (8ULL * 1024 * 1024)
+#define DEFAULT_QUEUE_LIMIT 32768   /* threads per user and queued signals per user; Linux scales it with RAM, docs/linux-abi.md */
 #define DEFAULT_LOCKED_MEMORY_LIMIT (8ULL * 1024 * 1024)   /* Linux MLOCK_LIMIT since 5.16 */
 #define DEFAULT_OPEN_FILES_SOFT 1024     /* Linux INR_OPEN_CUR: select()-safe */
 #define DEFAULT_OPEN_FILES_HARD 524288   /* systemd's default hard limit, what Proton's esync asks for */
@@ -19,24 +20,6 @@ extern volatile uint64_t tick_count;
 #define SHM_NAME_MAX      64
 #define RANDOM_CHUNK_BYTES 256
 #define MAXIMUM_TRANSFER_BYTES 0x7FFFF000ULL   /* Linux MAX_RW_COUNT */
-
-static const char *const system_name = "Linux";
-static const char *const node_name   = "ocarina";
-static const char *const release     = "6.1.0-ocarina";
-static const char *const version     = "#1 SMP OcarinaOs";
-static const char *const machine     = "x86_64";
-
-static int64_t sys_uname(uint64_t address) {
-    struct utsname names;
-    memory_set(&names, 0, sizeof(names));
-    string_copy(names.sysname,  system_name, sizeof(names.sysname));
-    string_copy(names.nodename, node_name,   sizeof(names.nodename));
-    string_copy(names.release,  release,     sizeof(names.release));
-    string_copy(names.version,  version,     sizeof(names.version));
-    string_copy(names.machine,  machine,     sizeof(names.machine));
-    string_copy(names.domainname, "(none)",  sizeof(names.domainname));
-    return copy_to_user(address, &names, sizeof(names));
-}
 
 static int64_t sys_sysinfo(uint64_t address) {
     struct sysinfo information;
@@ -80,6 +63,10 @@ void linux_resource_limits_default(struct rlimit *limits) {
     limits[RLIMIT_NOFILE] = (struct rlimit){ DEFAULT_OPEN_FILES_SOFT, DEFAULT_OPEN_FILES_HARD };
     limits[RLIMIT_STACK].rlim_cur = DEFAULT_STACK_LIMIT;
     limits[RLIMIT_MEMLOCK] = (struct rlimit){ DEFAULT_LOCKED_MEMORY_LIMIT, DEFAULT_LOCKED_MEMORY_LIMIT };
+    limits[RLIMIT_NPROC] = (struct rlimit){ DEFAULT_QUEUE_LIMIT, DEFAULT_QUEUE_LIMIT };
+    limits[RLIMIT_SIGPENDING] = (struct rlimit){ DEFAULT_QUEUE_LIMIT, DEFAULT_QUEUE_LIMIT };
+    limits[RLIMIT_NICE] = (struct rlimit){ 0, 0 };
+    limits[RLIMIT_RTPRIO] = (struct rlimit){ 0, 0 };
 }
 
 /* Linux do_prlimit checks: soft <= hard, NOFILE hard <= nr_open, a higher hard limit needs CAP_SYS_RESOURCE. */
@@ -143,7 +130,6 @@ static int64_t sys_shm_create(uint64_t name_address, uint64_t size) {
 }
 
 void linux_register_system_syscalls(syscall_fn_t *table) {
-    SYSCALL(table, 63,  sys_uname);
     SYSCALL(table, 97,  sys_getrlimit);
     SYSCALL(table, 99,  sys_sysinfo);
     SYSCALL(table, 160, sys_setrlimit);

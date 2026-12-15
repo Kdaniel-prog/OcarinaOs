@@ -19,6 +19,7 @@ Review and update this folder after every task.
 | [memory.md](memory.md) | Physical allocator, kernel heap, accounting tags, `/proc/meminfo`, heap debugging, leak test |
 | [security.md](security.md) | Kernel hardening: user-memory copy helpers and exception table, register-state checks, SMEP/SMAP/UMIP, their tests |
 | [init.md](init.md) | `/sbin/init` (PID 1): service files, restart policy, shutdown; reparenting, subreapers, PID 1 protection, `reboot(2)` |
+| [process-management.md](process-management.md) | Accounting, `/proc/<pid>`, job control, pseudoterminals and sessions, namespaces (UTS, IPC, `setns`, nsfs), resource limits |
 | [linux-abi.md](linux-abi.md) | Linux personality: syscall coverage, threads, signals, memory, blocking primitive, known gaps |
 | [filesystems.md](filesystems.md) | VFS (vnodes, dentry cache, open files), ramfs/devfs/procfs, ext4 (read-write, journal), FAT16/32 and exFAT (read-write), NTFS (read-only), partitions and disk mounting, durability, test autostart |
 | [crash-capture.md](crash-capture.md) | Kernel panic path, pstore (`efi_pstore`, `ramoops`, `/sys/fs/pstore`), `/proc/sysrq-trigger`, `kexec_load` and `reboot(2)`, what is left |

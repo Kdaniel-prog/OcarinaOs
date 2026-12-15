@@ -7,8 +7,11 @@ struct linux_thread;
 struct cgroup;
 struct thread;
 
-/* Builds the root cgroup and mounts it at /sys/fs/cgroup; adds /proc/self/cgroup. */
+/* Builds the root cgroup and mounts it at /sys/fs/cgroup. */
 void cgroup_initialize(void);
+
+/* The text of /proc/<pid>/cgroup read at offset: the unified hierarchy line "0::/path". */
+int64_t cgroup_process_read(struct linux_process *process, void *buffer, uint64_t offset, uint64_t length);
 
 /* A new process joins its parent's cgroup (the root for boot processes). */
 void cgroup_process_create(struct linux_process *process, struct linux_process *parent);

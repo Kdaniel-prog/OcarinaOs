@@ -122,7 +122,7 @@ static int lookup_child(dentry_t *parent, const char *name, dentry_t **out) {
         uint32_t generation = dentry_generation();
         vnode_t *vnode = NULL;
         int result = directory->ops->lookup(directory, name, &vnode);
-        if (result < 0 && (result != VFS_ERROR_NOT_FOUND || (directory->flags & VNODE_FLAG_CASE_INSENSITIVE))) return result;
+        if (result < 0 && (result != VFS_ERROR_NOT_FOUND || (directory->flags & (VNODE_FLAG_CASE_INSENSITIVE | VNODE_FLAG_UNCACHED_NAMES)))) return result;
         child = dentry_cache_find(parent, name);
         if (child) {
             vnode_release(vnode);
@@ -207,6 +207,16 @@ static int walk(const char *path, int follow_final, dentry_t **out, char *last_n
         if (result < 0) break;
         child = cross_mounts(child);
 
+        if (child->vnode->type == VFS_TYPE_LNK && (!is_last || follow_final) && child->vnode->ops && child->vnode->ops->follow) {
+            dentry_t *target_dentry = NULL;
+            result = ++links_followed > SYMLINK_FOLLOW_MAX ? VFS_ERROR_LOOP : child->vnode->ops->follow(child->vnode, &target_dentry);
+            dentry_release(child);
+            if (result == 0 && !is_last) { dentry_release(target_dentry); result = VFS_ERROR_NOT_DIRECTORY; }
+            if (result < 0) break;
+            dentry_release(current);
+            current = target_dentry;
+            continue;
+        }
         if (child->vnode->type == VFS_TYPE_LNK && (!is_last || follow_final)) {
             int64_t target_length = ++links_followed > SYMLINK_FOLLOW_MAX ? VFS_ERROR_LOOP
                                                                            : vfs_readlink(child->vnode, target, VFS_PATH_MAX - 1);

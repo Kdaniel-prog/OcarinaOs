@@ -18,6 +18,7 @@ void syscall_handle(trap_frame_t *frame) {
         if (!user_register_state_valid(frame)) process_exit_current(PROCESS_EXIT_STATUS_FAULT);
         return;
     }
+    accounting_kernel_enter(linux_current_thread());
     uint64_t number = frame->vector;
     int64_t result = -ENOSYS;
     if (number < SYSCALL_MAX && syscall_table[number])
@@ -49,8 +50,8 @@ void linux_syscall_init(void) {
     linux_register_log_syscalls(syscall_table);
     linux_register_io_uring_syscalls(syscall_table);
     linux_register_credential_syscalls(syscall_table);
-    linux_register_cgroup_syscalls(syscall_table);
     linux_register_inotify_syscalls(syscall_table);
+    linux_register_namespace_syscalls(syscall_table);
     linux_signal_initialize();
 
     serial_puts("[SYSCALL] Linux syscall interface initialized.\n");

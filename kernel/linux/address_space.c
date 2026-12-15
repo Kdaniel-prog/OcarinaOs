@@ -15,6 +15,7 @@
 #define PTE_LAZY_FREE       (1ULL << 52)   /* ignored bit: MADV_FREE, reclaim may drop the page while it stays clean */
 #define PTE_SOFTWARE_BITS   (VMM_OWNED_PAGE | PTE_COPY_ON_WRITE)
 #define PAGE_TABLE_SPAN     (VMM_ENTRIES_PER_TABLE * USER_PAGE_SIZE)
+#define HIGH_WATER_SAMPLE_BYTES (1ULL << 20)   /* releases of this size or more record the peak resident set first */
 #define GATHER_PAGE_BATCH   32             /* pages freed per TLB shootdown; 256 bytes of stack */
 
 static slab_cache_t region_cache = SLAB_CACHE(memory_region_t);
@@ -136,6 +137,10 @@ void address_space_choose_layout(address_space_t *space, int randomize) {
     layout->stack_top       -= (random_u64() & LAYOUT_STACK_RANDOM_MASK) * USER_PAGE_SIZE;
     layout->stack_gap        = (random_u64() % LAYOUT_STACK_GAP_LIMIT) & ~15ULL;
     layout->brk_gap          = (random_u64() & LAYOUT_BRK_RANDOM_MASK) * USER_PAGE_SIZE;
+}
+
+memory_region_t *address_space_next_region(address_space_t *space, uint64_t address) {
+    return region_first_ending_above(space, address);
 }
 
 memory_region_t *address_space_find(address_space_t *space, uint64_t address) {
@@ -336,10 +341,16 @@ static void region_walk(region_walk_t *context, uint64_t start, uint64_t end,
 static uint64_t maximum(uint64_t first, uint64_t second) { return first > second ? first : second; }
 static uint64_t minimum(uint64_t first, uint64_t second) { return first < second ? first : second; }
 
+/* A page-table walk per munmap would cost more than small releases are worth: only large ones are sampled. */
+static void sample_high_water(address_space_t *space, uint64_t length) {
+    if (length >= HIGH_WATER_SAMPLE_BYTES) address_space_note_high_water(space);
+}
+
 int address_space_unmap(address_space_t *space, uint64_t start, uint64_t length) {
     if (start & (USER_PAGE_SIZE - 1)) return -EINVAL;
     uint64_t end = page_up(start + length);
     if (end <= start || end > USER_SPACE_END) return -EINVAL;
+    sample_high_water(space, end - start);
     tlb_gather_t gather;
     gather_begin(&gather, space);
     memory_region_t *removed = NULL;
@@ -364,6 +375,7 @@ int address_space_unmap(address_space_t *space, uint64_t start, uint64_t length)
 }
 
 int address_space_discard(address_space_t *space, uint64_t start, uint64_t end) {
+    sample_high_water(space, end - start);
     tlb_gather_t gather;
     gather_begin(&gather, space);
     int result = 0;
@@ -390,6 +402,7 @@ static void lazy_free_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t add
 
 /* Linux madvise_free: private anonymous, unlocked mappings only (EINVAL), holes give ENOMEM. */
 int address_space_lazy_free(address_space_t *space, uint64_t start, uint64_t end) {
+    sample_high_water(space, end - start);
     uint64_t covered = start;
     for (memory_region_t *region = region_first_ending_above(space, start); region && region->range.start < end;
          region = region_next(region)) {
@@ -493,6 +506,12 @@ void address_space_usage(address_space_t *space, address_space_usage_t *usage) {
     usage_walk_t context = { .usage = usage, .last_table = 0 };
     vmm_walk_range(&(page_table_walk_t){ .pagemap = space->pagemap, .start = 0, .end = USER_SPACE_END,
                                          .visit = usage_visit, .context = &context, .non_present = 1 });
+}
+
+void address_space_note_high_water(address_space_t *space) {
+    address_space_usage_t usage;
+    address_space_usage(space, &usage);
+    if (usage.resident_pages > space->resident_high_water) space->resident_high_water = usage.resident_pages;
 }
 
 /* ── Reclaim: a clock over the page tables; the accessed bit gives every page a second chance ── */
@@ -1002,6 +1021,7 @@ static int swap_fault(address_space_t *space, const memory_region_t *region, uin
     if (!physical) return pte && *pte != swapped ? 0 : SEGV_MAPERR;   /* another thread swapped it in meanwhile */
     uint64_t entry = physical | pte_with_protection(VMM_OWNED_PAGE | VMM_DIRTY, region->protection);
     uint64_t expected = swapped;
+    space->swap_in_count++;
     if (!pte || !__atomic_compare_exchange_n(pte, &expected, entry, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         pmm_free((void *)physical);
         return 0;
@@ -1076,6 +1096,21 @@ int address_space_write(address_space_t *space, uint64_t address, const void *da
         source += chunk; address += chunk; length -= chunk;
     }
     return 0;
+}
+
+uint64_t address_space_read(address_space_t *space, uint64_t address, void *buffer, uint64_t length) {
+    uint8_t *destination = buffer;
+    uint64_t done = 0;
+    while (done < length && address + done < USER_SPACE_END) {
+        uint64_t current = address + done;
+        uint64_t *pte = vmm_get_pte(space->pagemap, page_down(current), 0);
+        if (!pte || !(*pte & VMM_PRESENT)) break;
+        uint64_t in_page = current - page_down(current);
+        uint64_t chunk = minimum(USER_PAGE_SIZE - in_page, length - done);
+        memory_copy(destination + done, (const uint8_t *)phys_to_virt(*pte & VMM_ADDRESS_MASK) + in_page, chunk);
+        done += chunk;
+    }
+    return done;
 }
 
 /* ── fork and teardown ───────────────────────────────────────────────── */

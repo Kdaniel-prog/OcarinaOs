@@ -12,7 +12,6 @@
 #define BLOCK_SIZE                    4096
 #define STAT_BLOCK_SIZE               512
 #define IOV_MAX                       1024
-#define DECIMAL_DIGITS_MAX            20
 #define RESOLVE_FLAGS_EMPTY           0
 #define TRANSFER_CHUNK_MAX            (64 * 1024)   /* bounds the kernel copy of one read or write; larger requests loop */
 #define SMALL_TRANSFER_MAX            256           /* tiny transfers (eventfd, single bytes) use the stack, not the heap */
@@ -22,11 +21,6 @@ static fd_table_t *current_files(void) { return linux_current_process()->files; 
 static open_file_t *current_file(int64_t fd) { return fd_get(current_files(), (int)fd); }
 /* For calls that can sleep: the description stays alive if another thread closes fd meanwhile. */
 static open_file_t *current_file_reference(int64_t fd) { return fd_get_reference(current_files(), (int)fd); }
-
-static int string_starts_with(const char *text, const char *prefix) {
-    while (*prefix) if (*text++ != *prefix++) return 0;
-    return 1;
-}
 
 /* ── read / write ────────────────────────────────────────────────────── */
 
@@ -71,6 +65,24 @@ static int64_t chunk_write(open_file_t *file, const uint8_t *bounce, uint64_t ch
     return result;
 }
 
+/* RLIMIT_FSIZE: a write that starts at or beyond the limit raises SIGXFSZ and fails; one that crosses it is cut short (Linux generic_write_check_limits). */
+static int fsize_limit_exceeded(void) {
+    signal_information_t information = { .code = SI_KERNEL };
+    signal_send_thread(linux_current_thread(), SIGXFSZ, &information);
+    return -EFBIG;
+}
+
+static uint64_t fsize_limit(void) { return linux_current_process()->resource_limits[RLIMIT_FSIZE].rlim_cur; }
+
+static int64_t write_limit_apply(const open_file_t *file, int64_t offset, uint64_t *count) {
+    uint64_t limit = fsize_limit();
+    if (file->type != VFS_TYPE_REG || limit == RLIM_INFINITY) return 0;
+    uint64_t position = (file->status_flags & O_APPEND) ? file->vnode->size : offset >= 0 ? (uint64_t)offset : file->position;
+    if (position >= limit) return fsize_limit_exceeded();
+    if (*count > limit - position) *count = limit - position;
+    return 0;
+}
+
 /* offset < 0 uses and advances the shared file position; otherwise the position never moves (Linux pread). */
 static int64_t file_read(open_file_t *file, uint64_t user_buffer, uint64_t count, int64_t offset) {
     int allowed = file_read_allowed(file);
@@ -103,6 +115,10 @@ static int64_t file_write(open_file_t *file, uint64_t user_buffer, uint64_t coun
     if (allowed < 0) return allowed;
     if (count > MAX_RW_COUNT) count = MAX_RW_COUNT;
     if (count && !user_range_valid(user_buffer, count)) return -EFAULT;
+    if (count) {
+        int64_t limited = write_limit_apply(file, offset, &count);
+        if (limited < 0) return limited;
+    }
     uint8_t small_buffer[SMALL_TRANSFER_MAX];
     uint64_t capacity;
     uint8_t *bounce = bounce_allocate(count, small_buffer, &capacity);
@@ -266,7 +282,7 @@ static int64_t sys_openat(int64_t dirfd, uint64_t path_address, uint64_t flags, 
     else if (!(flags & O_PATH) && !created) result = vfs_permission(vn, open_access_mask(access, flags));
     if (result == 0 && (flags & O_TRUNC) && vn->type == VFS_TYPE_REG && access != O_RDONLY) result = vfs_truncate(vn, 0);
     open_file_t *file = NULL;
-    uint32_t status = (uint32_t)flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_PATH | O_DIRECTORY);
+    uint32_t status = (uint32_t)flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_PATH | O_DIRECTORY | O_NOCTTY);
     if (result == 0) result = open_file_from_dentry(dentry, status, &file);
     dentry_release(dentry);
     if (result < 0) return result;
@@ -281,7 +297,7 @@ static int64_t sys_creat(uint64_t path, uint64_t mode) {
 static int64_t sys_close(int64_t fd) { return fd_close(current_files(), (int)fd); }
 
 /* CLOSE_RANGE_UNSHARE: a descriptor table shared with another process (CLONE_FILES) becomes a private copy. */
-static int files_unshare(void) {
+int linux_files_unshare(void) {
     linux_process_t *process = linux_current_process();
     if (process->files->reference_count <= 1) return 0;
     fd_table_t *copy = fd_table_copy(process->files);
@@ -293,7 +309,7 @@ static int files_unshare(void) {
 
 static int64_t sys_close_range(uint64_t first, uint64_t last, uint64_t flags) {
     if (first > last || (flags & ~(uint64_t)(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC))) return -EINVAL;
-    if ((flags & CLOSE_RANGE_UNSHARE) && files_unshare() < 0) return -ENOMEM;
+    if ((flags & CLOSE_RANGE_UNSHARE) && linux_files_unshare() < 0) return -ENOMEM;
     fd_table_t *table = current_files();
     if (first > INT32_MAX) return 0;
     for (int fd = fd_next_open(table, (int)first); fd >= 0 && (uint64_t)fd <= last; fd = fd_next_open(table, fd + 1)) {
@@ -755,7 +771,7 @@ static int64_t sys_symlinkat(uint64_t target_address, int64_t dirfd, uint64_t pa
 
 static int64_t sys_symlink(uint64_t target, uint64_t path) { return sys_symlinkat(target, AT_FDCWD, path); }
 
-/* ── readlink, including the /proc/self links ────────────────────────── */
+/* ── readlink ────────────────────────────────────────────────────────── */
 
 static int64_t copy_link_text(const char *text, uint64_t buffer, uint64_t size) {
     uint64_t length = string_length(text);
@@ -764,43 +780,11 @@ static int64_t copy_link_text(const char *text, uint64_t buffer, uint64_t size) 
     return (int64_t)length;
 }
 
-static int parse_decimal(const char *text, int64_t *value) {
-    int64_t result = 0;
-    int digits = 0;
-    for (; *text >= '0' && *text <= '9' && digits < DECIMAL_DIGITS_MAX; text++, digits++)
-        result = result * 10 + (*text - '0');
-    if (!digits || *text) return -1;
-    *value = result;
-    return 0;
-}
-
-static int64_t process_self_link(const char *path, uint64_t buffer, uint64_t size) {
-    linux_process_t *process = linux_current_process();
-    if (string_equal(path, "/proc/self/exe")) return copy_link_text(process->executable_path, buffer, size);
-    if (string_equal(path, "/proc/self/cwd")) return copy_link_text(process->current_directory, buffer, size);
-    int64_t fd;
-    if (string_starts_with(path, "/proc/self/fd/") && parse_decimal(path + 14, &fd) == 0) {
-        open_file_t *file = current_file(fd);
-        if (!file) return -ENOENT;
-        if (!file->dentry && !file->anonymous_name)
-            return copy_link_text(file->type == VFS_TYPE_SOCK ? "socket:[0]" :
-                                  file->type == VFS_TYPE_FIFO ? "pipe:[0]" : "anon_inode:[file]", buffer, size);
-        char *text = kmalloc(VFS_PATH_MAX);
-        if (!text) return -ENOMEM;
-        int64_t result = open_file_path(file, text, VFS_PATH_MAX);
-        if (result == 0) result = copy_link_text(text, buffer, size);
-        kfree(text);
-        return result;
-    }
-    return -ENOENT;
-}
-
 static int64_t sys_readlinkat(int64_t dirfd, uint64_t path_address, uint64_t buffer, uint64_t size) {
     if ((int64_t)size <= 0) return -EINVAL;
     char path[VFS_PATH_MAX];
     int result = linux_resolve_path((int)dirfd, path_address, path);
     if (result < 0) return result;
-    if (string_starts_with(path, "/proc/self/")) return process_self_link(path, buffer, size);
     vnode_t *vn;
     result = vfs_lookup_no_follow(path, &vn);
     if (result < 0) return result;
@@ -826,6 +810,7 @@ static int64_t sys_ftruncate(int64_t fd, int64_t length) {
     if (!file) return -EBADF;
     if (length < 0 || !file->vnode || file->type != VFS_TYPE_REG) return -EINVAL;
     if ((file->status_flags & O_ACCMODE) == O_RDONLY) return -EINVAL;
+    if ((uint64_t)length > fsize_limit()) return fsize_limit_exceeded();
     vnode_t *vnode = file->vnode;
     vnode_retain(vnode);
     int result = vfs_truncate(vnode, (uint64_t)length);
@@ -841,6 +826,7 @@ static int64_t sys_truncate(uint64_t path_address, int64_t length) {
     result = vfs_lookup(path, &vn);
     if (result < 0) return result;
     result = vn->type == VFS_TYPE_DIR ? -EISDIR : length < 0 ? -EINVAL : vfs_permission(vn, VFS_MAY_WRITE);
+    if (result == 0 && (uint64_t)length > fsize_limit()) result = fsize_limit_exceeded();
     if (result == 0) result = vfs_truncate(vn, (uint64_t)length);
     vnode_release(vn);
     return result;

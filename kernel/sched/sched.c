@@ -45,6 +45,9 @@ typedef struct {
     uint64_t        slice_end;           // monotonic time at which current's slice runs out
     volatile uint32_t in_idle_loop;      // this CPU has reached sched_idle
     utilization_t   utilization;         // busy share of this CPU, input of the frequency governor
+    uint64_t        busy_nanoseconds;    // time threads ran here (idle excluded), /proc/stat
+    uint64_t        user_nanoseconds;    // the part of it spent in user mode, charged at kernel entry (sched_charge_user_time)
+    uint64_t        context_switches;    // switches between different threads, idle included
 } run_queue_t;
 
 static run_queue_t run_queues[SMP_MAXIMUM_CPUS];
@@ -313,6 +316,7 @@ static int account_current(run_queue_t *queue, uint64_t now) {
     uint64_t delta = now - current->execution_start;
     current->execution_start = now;
     current->runtime_nanoseconds += delta;
+    queue->busy_nanoseconds += delta;
     if (current->group) group_charge(current, delta, now);
     if (!current->entity.queued) return 0;
     int expired = 0;
@@ -503,6 +507,17 @@ uint64_t sched_thread_runtime(const thread_t *thread) {
     return runtime;
 }
 
+void sched_charge_user_time(uint64_t nanoseconds) {
+    __atomic_fetch_add(&current_run_queue()->user_nanoseconds, nanoseconds, __ATOMIC_RELAXED);
+}
+
+void sched_cpu_statistics(uint32_t cpu, sched_cpu_statistics_t *statistics) {
+    const run_queue_t *queue = &run_queues[cpu];
+    statistics->busy_nanoseconds = __atomic_load_n(&queue->busy_nanoseconds, __ATOMIC_RELAXED);
+    statistics->user_nanoseconds = __atomic_load_n(&queue->user_nanoseconds, __ATOMIC_RELAXED);
+    statistics->context_switches = __atomic_load_n(&queue->context_switches, __ATOMIC_RELAXED);
+}
+
 thread_t *sched_take_finished_threads(void) {
     return __atomic_exchange_n(&finished_threads, NULL, __ATOMIC_ACQUIRE);
 }
@@ -563,6 +578,9 @@ static void finish_switch(run_queue_t *queue) {
 }
 
 static void switch_to(run_queue_t *queue, per_cpu_t *cpu, thread_t *previous, thread_t *next, uint64_t now) {
+    if (previous->state == THREAD_READY) previous->involuntary_switches++;
+    else previous->voluntary_switches++;
+    queue->context_switches++;
     queue->previous = previous;
     queue->current = next;
     cpu->current_thread = next;

@@ -4,6 +4,7 @@
 #include "cpu/gdt.h"
 #include "cpu/cpu.h"
 #include "umip.h"
+#include "user_counts.h"
 #include "platform/serial.h"
 #include "../../kernel/sched/sched.h"
 #include "../../kernel/mm/heap.h"
@@ -26,7 +27,6 @@
 #define RFLAGS_ALIGNMENT_CHECK 0x40000
 #define SYSCALL_INSTRUCTION_LENGTH 2
 #define SYSCALL_NUMBER_NONE  ((uint64_t)-1)   /* frame->vector after rt_sigreturn: never restart (Linux orig_ax = -1) */
-#define SIGNAL_QUEUE_LIMIT   1024             /* queued real-time instances per process (Linux RLIMIT_SIGPENDING is per user) */
 #define SYNCHRONOUS_SIGNALS  (SIGNAL_BIT(SIGSEGV) | SIGNAL_BIT(SIGBUS) | SIGNAL_BIT(SIGILL) | SIGNAL_BIT(SIGTRAP) | \
                               SIGNAL_BIT(SIGFPE) | SIGNAL_BIT(SIGSYS))
 
@@ -51,9 +51,14 @@ typedef struct rt_signal_frame {
 static int signal_valid(uint64_t signal) { return signal >= 1 && signal <= LINUX_SIGNAL_COUNT; }
 
 static int default_ignored(int signal) {
-    return signal == SIGCHLD || signal == SIGURG || signal == SIGWINCH || signal == SIGCONT ||
-           signal == SIGSTOP || signal == SIGTSTP || signal == SIGTTIN || signal == SIGTTOU;
+    return signal == SIGCHLD || signal == SIGURG || signal == SIGWINCH || signal == SIGCONT;
 }
+
+#define STOP_SIGNALS (SIGNAL_BIT(SIGSTOP) | SIGNAL_BIT(SIGTSTP) | SIGNAL_BIT(SIGTTIN) | SIGNAL_BIT(SIGTTOU))
+
+static int stop_signal(int signal) { return (STOP_SIGNALS & SIGNAL_BIT(signal)) != 0; }
+
+static unsigned stopped_process_count;   /* processes in a group stop: orphaned-group checks are skipped while it is 0 */
 
 static int default_dumps_core(int signal) {
     return signal == SIGQUIT || signal == SIGILL || signal == SIGTRAP || signal == SIGABRT ||
@@ -85,25 +90,25 @@ static void queue_unlink(signal_pending_t *pending, queued_signal_t *previous, q
 }
 
 /* Frees every queued instance of signal (0 = of every signal). */
-static void queue_discard(signal_pending_t *pending, linux_process_t *process, int signal) {
+static void queue_discard(signal_pending_t *pending, int signal) {
     queued_signal_t *previous = NULL, *entry = pending->queue_head;
     while (entry) {
         queued_signal_t *following = entry->next;
         if (signal && entry->signal != signal) { previous = entry; entry = following; continue; }
         queue_unlink(pending, previous, entry);
+        user_signals_uncharge(entry->charged_uid);
         kfree(entry);
-        process->queued_signal_count--;
         entry = following;
     }
 }
 
-void signal_pending_clear(signal_pending_t *pending, linux_process_t *process) {
-    queue_discard(pending, process, 0);
+void signal_pending_clear(signal_pending_t *pending) {
+    queue_discard(pending, 0);
     pending->mask = 0;
 }
 
-static void pending_discard(signal_pending_t *pending, linux_process_t *process, int signal) {
-    queue_discard(pending, process, signal);
+static void pending_discard(signal_pending_t *pending, int signal) {
+    queue_discard(pending, signal);
     pending->mask &= ~SIGNAL_BIT(signal);
 }
 
@@ -115,23 +120,24 @@ static int pending_add(signal_pending_t *pending, linux_process_t *process, int 
         pending->mask |= bit;
         return 0;
     }
-    int over_limit = process->queued_signal_count >= SIGNAL_QUEUE_LIMIT && information->code <= 0;
-    queued_signal_t *entry = over_limit ? NULL : kmalloc(sizeof(queued_signal_t));
+    const credentials_t *owner = linux_process_credentials(process);
+    int charged = owner ? user_signals_charge(owner->uid, process->resource_limits[RLIMIT_SIGPENDING].rlim_cur, information->code > 0) : -ENOMEM;
+    queued_signal_t *entry = charged < 0 ? NULL : kmalloc(sizeof(queued_signal_t));
     if (!entry) {
+        if (charged == 0) user_signals_uncharge(owner->uid);
         if (information->code != SI_USER) return -EAGAIN;
         pending->mask |= bit;
         return 0;
     }
-    *entry = (queued_signal_t){ .signal = signal, .information = *information };
+    *entry = (queued_signal_t){ .signal = signal, .information = *information, .charged_uid = owner->uid };
     if (pending->queue_tail) pending->queue_tail->next = entry; else pending->queue_head = entry;
     pending->queue_tail = entry;
-    process->queued_signal_count++;
     pending->mask |= bit;
     return 0;
 }
 
 /* Linux collect_signal: the oldest instance; the bit stays set while another instance of the signal waits. */
-static void pending_take(signal_pending_t *pending, linux_process_t *process, int signal, signal_information_t *information) {
+static void pending_take(signal_pending_t *pending, int signal, signal_information_t *information) {
     pending->mask &= ~SIGNAL_BIT(signal);
     if (!real_time(signal)) { *information = pending->information[signal - 1]; return; }
     *information = (signal_information_t){ .code = SI_USER };
@@ -140,8 +146,8 @@ static void pending_take(signal_pending_t *pending, linux_process_t *process, in
     if (!entry) return;
     queue_unlink(pending, previous, entry);
     *information = entry->information;
+    user_signals_uncharge(entry->charged_uid);
     kfree(entry);
-    process->queued_signal_count--;
     for (queued_signal_t *other = pending->queue_head; other; other = other->next)
         if (other->signal == signal) { pending->mask |= SIGNAL_BIT(signal); break; }
 }
@@ -172,7 +178,7 @@ void signal_reset_on_exec(linux_process_t *process) {
 
 int signal_deliverable(linux_thread_t *thread) {
     uint64_t pending = thread->pending.mask | thread->process->shared_pending.mask;
-    return (pending & ~(thread->blocked_signals & ~UNBLOCKABLE_SIGNALS)) != 0 || cgroup_freeze_pending(thread);
+    return thread->process->stopped || (pending & ~(thread->blocked_signals & ~UNBLOCKABLE_SIGNALS)) != 0 || cgroup_freeze_pending(thread);
 }
 
 int signal_fatal_pending(linux_thread_t *thread) {
@@ -184,7 +190,52 @@ static void wake_for_signal(linux_thread_t *thread) {
     if (thread->sleeping && signal_deliverable(thread)) sched_wake(thread->thread);
 }
 
+/* Tells the parent that process stopped or continued, unless it set SA_NOCLDSTOP; the waiting parent is woken either way. */
+static void report_job_control(linux_process_t *process, int code, int signal) {
+    linux_process_t *parent = process->parent;
+    if (!parent) return;
+    struct kernel_sigaction *action = action_of(parent, SIGCHLD);
+    if (!(action->sa_flags & SA_NOCLDSTOP) && action->sa_handler != SIG_IGN) {
+        const credentials_t *credentials = linux_process_credentials(process);
+        signal_information_t information = { .code = code, .sender_pid = linux_pid(process), .status = signal,
+                                             .sender_uid = credentials ? credentials->uid : 0 };
+        signal_send_process(parent, SIGCHLD, &information);
+    }
+    linux_wait_queue_wake_all(&parent->child_events);
+}
+
+static void discard_everywhere(linux_process_t *process, uint64_t mask) {
+    for (int signal = 1; signal <= LINUX_SIGNAL_COUNT; signal++) {
+        if (!(mask & SIGNAL_BIT(signal))) continue;
+        pending_discard(&process->shared_pending, signal);
+        for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
+            if (thread->linux_thread) pending_discard(&thread->linux_thread->pending, signal);
+    }
+}
+
+/* SIGCONT resumes a group stop at once, even when blocked or ignored (Linux prepare_signal). */
+static void resume_group(linux_process_t *process) {
+    if (!process->stopped) return;
+    process->stopped = 0;
+    stopped_process_count--;
+    process->stop_unreported = 0;
+    process->continue_unreported = 1;
+    linux_wait_queue_wake_all(&process->stop_waiters);
+    report_job_control(process, CLD_CONTINUED, SIGCONT);
+}
+
+/* A stop signal cancels a pending SIGCONT and the other way round (POSIX 2.4.3). */
+static void prepare_signal(linux_process_t *process, int signal) {
+    if (stop_signal(signal)) {
+        discard_everywhere(process, SIGNAL_BIT(SIGCONT));
+    } else if (signal == SIGCONT) {
+        discard_everywhere(process, STOP_SIGNALS);
+        resume_group(process);
+    }
+}
+
 int signal_send_thread(linux_thread_t *thread, int signal, const signal_information_t *information) {
+    prepare_signal(thread->process, signal);
     if (signal_ignored(thread, signal)) return 0;
     int result = pending_add(&thread->pending, thread->process, signal, information);
     if (result == 0) wake_for_signal(thread);
@@ -203,6 +254,7 @@ static linux_thread_t *leader_of(linux_process_t *process) {
 }
 
 int signal_send_process(linux_process_t *process, int signal, const signal_information_t *information) {
+    prepare_signal(process, signal);
     linux_thread_t *leader = leader_of(process);
     if (!leader || signal_ignored(leader, signal)) return 0;
     int result = pending_add(&process->shared_pending, process, signal, information);
@@ -238,7 +290,7 @@ static int dequeue_signal(linux_thread_t *thread, uint64_t allowed, signal_infor
     uint64_t candidates = source->mask & allowed;
     if (!candidates) return 0;
     int signal = next_signal(candidates);
-    pending_take(source, thread->process, signal, information);
+    pending_take(source, signal, information);
     return signal;
 }
 
@@ -337,10 +389,55 @@ static void report_fatal_signal(linux_process_t *process, int signal) {
 #define RESTART_NONE            0
 #define RESTART_WITH_SA_RESTART 1   /* -ERESTARTSYS */
 #define RESTART_ALWAYS          2   /* -ERESTARTNOINTR: restarted even without SA_RESTART */
+#define RESTART_AFTER_STOP      3   /* -EINTR: restarted only when the thread waited in a group stop meanwhile */
+
+/* POSIX: no member has a parent in another process group of the same session. */
+static int group_orphaned(int32_t group, int32_t session) {
+    for (linux_process_t *member = linux_process_table(); member; member = member->next_in_table) {
+        if (member->zombie || member->process_group != group) continue;
+        const linux_process_t *parent = member->parent;
+        if (parent && parent->process_group != group && parent->session == session) return 0;
+    }
+    return 1;
+}
+
+/* Default action of a stop signal: the whole process stops, and every thread waits for SIGCONT or a fatal signal. */
+static void group_stop(linux_process_t *process, int signal) {
+    if (process->stopped) return;
+    process->stopped = 1;
+    process->stop_signal = signal;
+    process->stop_unreported = 1;
+    process->continue_unreported = 0;
+    stopped_process_count++;
+    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
+        if (thread->state != THREAD_DEAD && thread->linux_thread->sleeping) sched_wake(thread);
+    report_job_control(process, CLD_STOPPED, signal);
+}
+
+/* Returns 1 when the thread had to wait. */
+static int wait_while_group_stopped(linux_thread_t *thread) {
+    linux_process_t *process = thread->process;
+    int waited = 0;
+    while (process->stopped && !signal_fatal_pending(thread)) {
+        linux_wait_queue_sleep_killable(&process->stop_waiters);
+        waited = 1;
+    }
+    return waited;
+}
+
+/* The group is in a stop-able state and the signal may stop it: TSTP, TTIN and TTOU never stop an orphaned group. */
+static void default_stop(linux_process_t *process, int signal) {
+    if (process->unkillable) return;
+    if (signal != SIGSTOP && group_orphaned(process->process_group, process->session)) return;
+    group_stop(process, signal);
+}
 
 static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int from_syscall) {
     linux_process_t *process = thread->process;
+    int stopped_here = 0;
     for (;;) {
+        if (thread->killed || process->group_exiting) linux_thread_exit(process->group_exit_status);
+        stopped_here |= wait_while_group_stopped(thread);
         if (thread->killed || process->group_exiting) linux_thread_exit(process->group_exit_status);
         signal_information_t information;
         uint64_t allowed = ~(thread->blocked_signals & ~UNBLOCKABLE_SIGNALS);
@@ -349,10 +446,12 @@ static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int fro
         struct kernel_sigaction *action = action_of(process, signal);
         if (action->sa_handler == SIG_IGN) continue;
         if (action->sa_handler == SIG_DFL) {
+            if (stop_signal(signal)) { default_stop(process, signal); continue; }
             if (default_ignored(signal) || process->unkillable) continue;
             report_fatal_signal(process, signal);
             linux_group_exit(WAIT_STATUS_SIGNALED(signal) | (default_dumps_core(signal) ? WAIT_STATUS_CORE : 0));
         }
+        if (from_syscall == RESTART_AFTER_STOP) from_syscall = RESTART_NONE;
         if (from_syscall) {
             if ((action->sa_flags & SA_RESTART) || from_syscall == RESTART_ALWAYS) restart_syscall(frame);
             else frame->rax = (uint64_t)-EINTR;
@@ -371,6 +470,7 @@ static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int fro
         thread->blocked_signals &= ~UNBLOCKABLE_SIGNALS;
         break;
     }
+    if (from_syscall == RESTART_AFTER_STOP) from_syscall = stopped_here ? RESTART_ALWAYS : RESTART_NONE;
     if (from_syscall) restart_syscall(frame);
     if (thread->restore_saved_mask) {
         thread->blocked_signals = thread->saved_blocked_signals;
@@ -378,14 +478,32 @@ static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int fro
     }
 }
 
+/* Linux check_process_timers: the hard limit kills, the soft limit raises SIGXCPU and moves itself one second on. */
+static void cpu_limit_enforce(linux_thread_t *thread) {
+    linux_process_t *process = thread->process;
+    int state = accounting_cpu_limit_state(process);
+    if (state == CPU_LIMIT_NONE) return;
+    signal_information_t information = { .code = SI_KERNEL };
+    if (state == CPU_LIMIT_HARD) {
+        signal_send_process(process, SIGKILL, &information);
+        return;
+    }
+    process->resource_limits[RLIMIT_CPU].rlim_cur++;
+    signal_send_process(process, SIGXCPU, &information);
+}
+
 /* Runs on every return to user mode: group exit, signal handlers, syscall restart, register state check. */
 static void return_to_user(trap_frame_t *frame, int from_syscall) {
     linux_thread_t *thread = linux_current_thread();
     if (!thread) return;
+    cpu_limit_enforce(thread);
     for (;;) {
         cgroup_freeze_park(thread);
         deliver_signals(thread, frame, from_syscall);
-        if (user_register_state_valid(frame)) return;
+        if (user_register_state_valid(frame)) {
+            accounting_user_return(thread);
+            return;
+        }
         from_syscall = RESTART_NONE;
         signal_information_t information = { .code = SI_KERNEL };
         signal_force(thread, SIGSEGV, &information);
@@ -398,6 +516,7 @@ void linux_return_from_syscall(trap_frame_t *frame) {
     int restart = RESTART_NONE;
     if (frame->vector != SYSCALL_NUMBER_NONE && frame->rax == (uint64_t)-ERESTARTSYS) restart = RESTART_WITH_SA_RESTART;
     if (frame->vector != SYSCALL_NUMBER_NONE && frame->rax == (uint64_t)-ERESTARTNOINTR) restart = RESTART_ALWAYS;
+    if (frame->vector != SYSCALL_NUMBER_NONE && frame->rax == (uint64_t)-EINTR) restart = RESTART_AFTER_STOP;
     return_to_user(frame, restart);
 }
 
@@ -418,29 +537,37 @@ static int exception_signal(uint64_t vector, int32_t *code) {
 
 /* A kernel-mode page fault on user memory: demand paging or copy-on-write for the user-copy helpers.
    Anything else returns 0, so exception_dispatch takes the helper's fixup (-EFAULT) or halts on a kernel bug. */
-static int kernel_fault_on_user_memory(linux_process_t *process, const trap_frame_t *frame, uint64_t address) {
+static int kernel_fault_on_user_memory(linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
+    linux_process_t *process = thread->process;
     if (frame->vector != EXCEPTION_PAGE_FAULT || address >= USER_SPACE_END || !process->address_space) return 0;
     if (frame->error_code & PAGE_FAULT_INSTRUCTION) return 0;                            /* SMEP */
     if (user_access_smap_enabled && !(frame->rflags & RFLAGS_ALIGNMENT_CHECK)) return 0;   /* SMAP: outside the helpers */
-    return address_space_handle_fault(process->address_space, address,
-                                      (frame->error_code & PAGE_FAULT_WRITE) != 0, 0) == 0;
+    uint64_t swap_ins = process->address_space->swap_in_count;
+    if (address_space_handle_fault(process->address_space, address, (frame->error_code & PAGE_FAULT_WRITE) != 0, 0)) return 0;
+    accounting_fault(thread, process->address_space->swap_in_count - swap_ins);
+    return 1;
 }
 
-static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
+static int handle_exception(trap_frame_t *frame, uint64_t fault_address) {
     linux_thread_t *thread = linux_current_thread();
     // NT and Mach have no signals or exception ports: exception_dispatch ends their process (SEC-4).
     if (!thread) return 0;
-    if (!TRAP_FRAME_USER_MODE(frame)) return kernel_fault_on_user_memory(thread->process, frame, fault_address);
+    if (!TRAP_FRAME_USER_MODE(frame)) return kernel_fault_on_user_memory(thread, frame, fault_address);
     signal_information_t information = { 0 };
     int signal;
     if (frame->vector == EXCEPTION_PAGE_FAULT) {
         linux_process_t *process = thread->process;
+        uint64_t swap_ins = process->address_space ? process->address_space->swap_in_count : 0;
         int result = process->address_space && fault_address < USER_SPACE_END
             ? address_space_handle_fault(process->address_space, fault_address,
                                          (frame->error_code & PAGE_FAULT_WRITE) != 0,
                                          (frame->error_code & PAGE_FAULT_INSTRUCTION) != 0)
             : SEGV_MAPERR;
-        if (result == 0) return 1;
+        if (result == 0) {
+            accounting_fault(thread, process->address_space->swap_in_count - swap_ins);
+            accounting_user_return(thread);
+            return 1;
+        }
         if (signal_fatal_pending(thread)) {   /* the OOM killer's victim: die by SIGKILL, not by the failed fault */
             linux_return_to_user(frame);
             return 1;
@@ -462,6 +589,13 @@ static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
     return 1;
 }
 
+/* A user-mode exception is kernel time of its thread from here to the return. */
+static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
+    linux_thread_t *thread = linux_current_thread();
+    if (thread && TRAP_FRAME_USER_MODE(frame)) accounting_kernel_enter(thread);
+    return handle_exception(frame, fault_address);
+}
+
 void linux_signal_initialize(void) { idt_set_exception_hook(linux_exception_hook); }
 
 /* ── Syscalls ────────────────────────────────────────────────────────── */
@@ -477,9 +611,9 @@ static int64_t sys_rt_sigaction(uint64_t signal, uint64_t new_action, uint64_t o
         *action = requested;
         action->sa_mask &= ~UNBLOCKABLE_SIGNALS;
         if (handler_ignores(process, (int)signal)) {
-            pending_discard(&process->shared_pending, process, (int)signal);
+            pending_discard(&process->shared_pending, (int)signal);
             for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
-                pending_discard(&thread->linux_thread->pending, process, (int)signal);
+                pending_discard(&thread->linux_thread->pending, (int)signal);
         }
     }
     if (old_action && copy_to_user(old_action, &previous, sizeof(previous)) < 0) return -EFAULT;
@@ -547,6 +681,11 @@ static int64_t sys_rt_sigsuspend(uint64_t mask, uint64_t set_size) {
     thread->saved_blocked_signals = thread->blocked_signals;
     thread->restore_saved_mask    = 1;
     thread->blocked_signals       = requested & ~UNBLOCKABLE_SIGNALS;
+    while (linux_sleep(0) != WAIT_INTERRUPTED) { }
+    return -EINTR;
+}
+
+static int64_t sys_pause(void) {
     while (linux_sleep(0) != WAIT_INTERRUPTED) { }
     return -EINTR;
 }
@@ -665,6 +804,43 @@ static int64_t sys_kill(int32_t pid, int32_t signal) {
     return kill_group(pid == 0 ? linux_current_process()->process_group : -pid, signal, &information);
 }
 
+/* The group has stopped members and became orphaned: POSIX sends its members SIGHUP, then SIGCONT. */
+static void orphaned_group_hangup(int32_t group, int32_t session) {
+    if (!stopped_process_count || !group_orphaned(group, session)) return;
+    int has_stopped_member = 0;
+    for (linux_process_t *member = linux_process_table(); member; member = member->next_in_table)
+        has_stopped_member |= !member->zombie && member->process_group == group && member->stopped;
+    if (!has_stopped_member) return;
+    signal_information_t information = { .code = SI_KERNEL };
+    for (linux_process_t *member = linux_process_table(); member; member = member->next_in_table) {
+        if (member->zombie || member->process_group != group) continue;
+        signal_send_process(member, SIGHUP, &information);
+        signal_send_process(member, SIGCONT, &information);
+    }
+}
+
+void signal_process_exited(linux_process_t *process, linux_process_t *first_orphan, int orphan_count) {
+    if (process->stopped) {
+        process->stopped = 0;
+        stopped_process_count--;
+    }
+    orphaned_group_hangup(process->process_group, process->session);
+    for (linux_process_t *child = first_orphan; orphan_count > 0 && child; child = child->next_sibling, orphan_count--)
+        orphaned_group_hangup(child->process_group, child->session);
+}
+
+void signal_send_group(int32_t group, int signal) {
+    signal_information_t information = { .code = SI_KERNEL };
+    for (linux_process_t *member = linux_process_table(); member; member = member->next_in_table)
+        if (!member->zombie && member->process_group == group) signal_send_process(member, signal, &information);
+}
+
+int signal_group_orphaned(int32_t group, int32_t session) { return group_orphaned(group, session); }
+
+int signal_blocked_or_ignored(const linux_thread_t *thread, int signal) {
+    return (thread->blocked_signals & SIGNAL_BIT(signal)) || action_of(thread->process, signal)->sa_handler == SIG_IGN;
+}
+
 void signal_send_all_processes(int signal) {
     signal_information_t information = { .code = SI_KERNEL };
     for (linux_process_t *target = linux_process_table(); target; target = target->next_in_table)
@@ -734,6 +910,7 @@ void linux_register_signal_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 13,  sys_rt_sigaction);
     SYSCALL(table, 14,  sys_rt_sigprocmask);
     SYSCALL(table, 15,  sys_rt_sigreturn);
+    SYSCALL(table, 34,  sys_pause);
     SYSCALL(table, 62,  sys_kill);
     SYSCALL(table, 127, sys_rt_sigpending);
     SYSCALL(table, 128, sys_rt_sigtimedwait);

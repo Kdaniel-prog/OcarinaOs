@@ -398,14 +398,6 @@ int cgroup_namespace_unshare(linux_process_t *process) {
     return 0;
 }
 
-/* Only cgroup namespaces exist; the other namespace kinds are SEC-12. */
-static int64_t sys_unshare(uint64_t flags) {
-    if (flags & ~CLONE_NEWCGROUP) return -EINVAL;
-    return flags ? cgroup_namespace_unshare(linux_current_process()) : 0;
-}
-
-void linux_register_cgroup_syscalls(syscall_fn_t *table) { SYSCALL(table, 272, sys_unshare); }
-
 /* ── cgroup.procs and cgroup.threads ─────────────────────────────────── */
 
 static void procs_show(cgroup_t *cgroup, cgroup_text_t *text) {

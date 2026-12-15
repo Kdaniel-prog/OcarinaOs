@@ -180,17 +180,20 @@ int64_t elf_build_stack(address_space_t *space, const elf_stack_request_t *stack
     if (address_space_write(space, cursor, platform, sizeof(platform)) < 0) return -EFAULT;
     cursor += sizeof(platform);
     uint64_t argument_strings = cursor;
+    space->argument_start = cursor;
     for (int index = 0; index < argument_count; index++) {
         uint64_t length = string_length(argv[index]) + 1;
         if (address_space_write(space, cursor, argv[index], length) < 0) return -EFAULT;
         cursor += length;
     }
     uint64_t environment_strings = cursor;
+    space->argument_end = space->environment_start = cursor;
     for (int index = 0; index < environment_count; index++) {
         uint64_t length = string_length(envp[index]) + 1;
         if (address_space_write(space, cursor, envp[index], length) < 0) return -EFAULT;
         cursor += length;
     }
+    space->environment_end = cursor;
 
     uint64_t random_address = (strings_start - RANDOM_BYTES) & ~15ULL;
     uint8_t random[RANDOM_BYTES];

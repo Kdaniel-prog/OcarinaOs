@@ -118,6 +118,8 @@ typedef struct vnode_ops {
     int      (*rename)(struct vnode *old_dir, const char *old_name, struct vnode *new_dir, const char *new_name);
     int      (*symlink)(struct vnode *dir, const char *name, const char *target);
     int64_t  (*readlink)(struct vnode *vn, char *buffer, uint64_t size);
+    /* Magic link (a namespace file in /proc/<pid>/ns): the dentry it opens, with a reference, instead of a path to resolve. */
+    int      (*follow)(struct vnode *link, struct dentry **target);
     int      (*truncate)(struct vnode *vn, uint64_t size);
     /* Page backing page_index for MAP_SHARED, with a reference for the caller (0 = out of memory). */
     uint64_t (*page)(struct vnode *vn, uint64_t page_index);
@@ -134,6 +136,7 @@ typedef struct vnode_ops {
 #define VNODE_FLAG_CASE_INSENSITIVE  0x1    /* directory matches names without case: no negative dentries */
 #define VNODE_FLAG_RELEASE_PENDING   0x2    /* release operation running; see vnode_release_finish */
 #define VNODE_FLAG_MODE_SET          0x4    /* permissions hold the real mode bits, even 0 */
+#define VNODE_FLAG_UNCACHED_NAMES    0x8    /* names appear behind the VFS's back (/proc/<pid>): a miss is not cached */
 
 /* In-memory inode: one per filesystem object, freed by its filesystem after the last vnode_release. */
 typedef struct vnode {

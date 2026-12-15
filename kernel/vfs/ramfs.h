@@ -26,6 +26,7 @@ vnode_t  *ramfs_create_node(vnode_t *parent_dir, const char *name,
 /* Fixed group IDs of device nodes, the same in every OcarinaOs install (docs/security.md, "Device nodes"). */
 #define DEVICE_GROUP_AUDIO   29
 #define DEVICE_GROUP_VIDEO   44
+#define DEVICE_GROUP_TTY     5
 #define DEVICE_GROUP_INPUT   101
 #define DEVICE_GROUP_RENDER  102
 #define DEVICE_GROUP_MODE    0660

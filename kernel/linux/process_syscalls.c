@@ -5,6 +5,7 @@
 #include "../../kernel/mm/heap.h"
 #include "elf_loader.h"
 #include "cgroup.h"
+#include "terminal.h"
 #include <stddef.h>
 
 #define CLONE_ARGUMENTS_SIZE_VERSION_0 64
@@ -15,10 +16,13 @@
 #define CLONE_SUPPORTED_FLAGS (CSIGNAL | CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_PTRACE | CLONE_VFORK | \
                                CLONE_PARENT | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | \
                                CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_UNTRACED | CLONE_CHILD_SETTID | CLONE_IO | \
-                               CLONE_INTO_CGROUP | CLONE_NEWCGROUP | CLONE_CLEAR_SIGHAND)
+                               CLONE_INTO_CGROUP | CLONE_NEWCGROUP | NAMESPACE_CLONE_FLAGS | CLONE_CLEAR_SIGHAND)
 #define RUSAGE_SELF     0
 #define RUSAGE_CHILDREN (-1)
 #define RUSAGE_THREAD   1
+#define NANOSECONDS_PER_SECOND      1000000000ULL
+#define NANOSECONDS_PER_MICROSECOND 1000ULL
+#define KILOBYTES_PER_PAGE          4
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
 #define PR_OCARINA_SET_NO_NETWORK 0x4F430001   // OcarinaOs: "OC" prefix, as Yama's PR_SET_PTRACER uses "Ya"
@@ -57,6 +61,7 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
     if (!child->files || !child->signal_handlers) return -ENOMEM;
     if (flags & CLONE_CLEAR_SIGHAND) signal_reset_on_exec(child);
     child->exit_signal = (int)(flags & CSIGNAL);
+    namespace_process_forked(child, parent);
     return 0;
 }
 
@@ -76,6 +81,7 @@ static linux_process_t *child_process_create(linux_process_t *parent, const clon
     *error = (flags & CLONE_INTO_CGROUP) ? cgroup_process_clone_into(target, request->cgroup, 0) : 0;
     if (*error == 0 && (flags & CLONE_NEWCGROUP)) *error = cgroup_namespace_unshare(target);
     if (*error == 0 && setup_child_process(parent, target, flags) < 0) *error = -ENOMEM;
+    if (*error == 0 && (flags & NAMESPACE_CLONE_FLAGS)) *error = namespace_unshare(target, flags);
     if (*error == 0) return target;
     linux_process_release(target);
     return NULL;
@@ -88,9 +94,13 @@ static int64_t do_clone(const clone_request_t *request) {
     if ((flags & CLONE_THREAD) && (!(flags & CLONE_SIGHAND) || !(flags & CLONE_VM))) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && (flags & CLONE_CLEAR_SIGHAND)) return -EINVAL;
+    if ((flags & NAMESPACE_CLONE_FLAGS) && (flags & CLONE_THREAD)) return -EINVAL;   /* namespaces belong to the whole process here */
+    if ((flags & NAMESPACE_CLONE_FLAGS) && !capable(CAP_SYS_ADMIN)) return -EPERM;
     linux_process_t *parent = linux_current_process();
     if ((flags & CLONE_PARENT) && parent == linux_init_process()) return -EINVAL;   /* init has no parent to share */
     linux_thread_t *self = linux_current_thread();
+    int64_t limited = linux_process_limit_check(self->credentials, parent);
+    if (limited < 0) return limited;
     // A thread that exit_group or execve has killed must not add threads they would miss (Linux copy_process).
     if (self->killed || parent->group_exiting) return -EINTR;
     linux_process_t *target = parent;
@@ -243,6 +253,8 @@ static int64_t sys_execveat(int64_t dirfd, uint64_t path, uint64_t argv, uint64_
     char resolved[VFS_PATH_MAX];
     int64_t result = linux_resolve_path((int)dirfd, path, resolved);
     if (result < 0) return result;
+    result = linux_exec_limit_check();
+    if (result < 0) return result;
     exec_arguments_t arguments;
     result = exec_arguments_copy(&arguments, argv, envp);
     if (result == 0) {
@@ -270,59 +282,134 @@ static int child_matches(const linux_process_t *self, const linux_process_t *chi
     return 1;
 }
 
-/* Finds a matching zombie child; returns it, NULL when only live children match, or sets *no_children. */
-static linux_process_t *find_zombie_child(linux_process_t *self, int64_t pid, int *no_children) {
-    *no_children = 1;
-    for (linux_process_t *child = self->first_child; child; child = child->next_sibling) {
-        if (!child_matches(self, child, pid)) continue;
-        *no_children = 0;
-        if (child->zombie) return child;
-    }
-    return NULL;
+typedef enum { WAIT_EVENT_NONE, WAIT_EVENT_EXITED, WAIT_EVENT_STOPPED, WAIT_EVENT_CONTINUED } wait_event_t;
+
+typedef struct child_report {
+    linux_process_t *child;
+    wait_event_t     event;
+} child_report_t;
+
+/* What a wait with options can collect from child: its exit, an unreported stop (WUNTRACED) or continue (WCONTINUED). */
+static wait_event_t child_event(const linux_process_t *child, uint64_t options) {
+    if (child->zombie) return options & WEXITED ? WAIT_EVENT_EXITED : WAIT_EVENT_NONE;
+    if (child->stop_unreported && (options & WUNTRACED)) return WAIT_EVENT_STOPPED;
+    if (child->continue_unreported && (options & WCONTINUED)) return WAIT_EVENT_CONTINUED;
+    return WAIT_EVENT_NONE;
 }
 
-static int64_t wait_for_child(int64_t pid, uint64_t options, linux_process_t **found) {
+/* The first matching child with something to collect; -ECHILD when none matches, 1 when some match but none is ready. */
+static int find_child_event(linux_process_t *self, int64_t pid, uint64_t options, child_report_t *report) {
+    int matched = 0;
+    for (linux_process_t *child = self->first_child; child; child = child->next_sibling) {
+        if (!child_matches(self, child, pid)) continue;
+        matched = 1;
+        wait_event_t event = child_event(child, options);
+        if (event != WAIT_EVENT_NONE) { *report = (child_report_t){ child, event }; return 0; }
+    }
+    return matched ? 1 : -ECHILD;
+}
+
+/* The wait(2) status word of a stop is signal << 8 | 0x7f, of a continue 0xffff. */
+static int32_t report_status(const child_report_t *report) {
+    if (report->event == WAIT_EVENT_STOPPED) return (report->child->stop_signal << 8) | WAIT_STATUS_STOPPED_MARK;
+    return report->event == WAIT_EVENT_CONTINUED ? WAIT_STATUS_CONTINUED : report->child->wait_status;
+}
+
+/* ── Resource usage ──────────────────────────────────────────────────── */
+
+static struct timeval timeval_from_nanoseconds(uint64_t nanoseconds) {
+    return (struct timeval){ .tv_sec = (int64_t)(nanoseconds / NANOSECONDS_PER_SECOND),
+                             .tv_usec = (int64_t)(nanoseconds % NANOSECONDS_PER_SECOND / NANOSECONDS_PER_MICROSECOND) };
+}
+
+static void rusage_fill(struct rusage *usage, const accounting_totals_t *totals, uint64_t peak_resident_pages) {
+    memory_set(usage, 0, sizeof(*usage));
+    usage->ru_utime  = timeval_from_nanoseconds(totals->user_nanoseconds);
+    usage->ru_stime  = timeval_from_nanoseconds(totals->system_nanoseconds);
+    usage->ru_maxrss = (int64_t)(peak_resident_pages * KILOBYTES_PER_PAGE);
+    usage->ru_minflt = (int64_t)totals->minor_faults;
+    usage->ru_majflt = (int64_t)totals->major_faults;
+    usage->ru_nvcsw  = (int64_t)totals->voluntary_switches;
+    usage->ru_nivcsw = (int64_t)totals->involuntary_switches;
+}
+
+/* What wait4 reports for a reaped child: its own totals and those of its reaped children. */
+static void child_rusage(linux_process_t *child, struct rusage *usage) {
+    accounting_totals_t totals;
+    accounting_process(child, &totals);
+    accounting_totals_add(&totals, &child->children);
+    uint64_t peak = accounting_peak_resident_pages(child);
+    rusage_fill(usage, &totals, peak > child->children_peak_resident_pages ? peak : child->children_peak_resident_pages);
+}
+
+static int64_t wait_for_child(int64_t pid, uint64_t options, child_report_t *report) {
     linux_process_t *self = linux_current_process();
     for (;;) {
-        int no_children;
-        linux_process_t *child = find_zombie_child(self, pid, &no_children);
-        if (child) { *found = child; return 0; }
-        if (no_children) return -ECHILD;
-        if (options & WNOHANG) { *found = NULL; return 0; }
+        int found = find_child_event(self, pid, options, report);
+        if (found <= 0) return found;
+        if (options & WNOHANG) { *report = (child_report_t){ NULL, WAIT_EVENT_NONE }; return 0; }
         if (linux_wait_queue_sleep(&self->child_events, 0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
     }
 }
 
+/* The event is consumed: a zombie is reaped, a stop or continue is not reported again. */
+static void report_consume(const child_report_t *report) {
+    if (report->event == WAIT_EVENT_STOPPED) {
+        report->child->stop_unreported = 0;
+    } else if (report->event == WAIT_EVENT_CONTINUED) {
+        report->child->continue_unreported = 0;
+    } else {
+        accounting_child_reaped(linux_current_process(), report->child);
+        linux_process_release(report->child);
+    }
+}
+
 static int64_t sys_wait4(int32_t pid, uint64_t status_address, uint64_t options, uint64_t usage_address) {
-    if (options & ~(uint64_t)(WNOHANG | WUNTRACED | __WALL | __WCLONE)) return -EINVAL;
-    linux_process_t *child;
-    int64_t result = wait_for_child(pid, options, &child);
-    if (result < 0 || !child) return result;
-    int32_t child_pid = linux_pid(child), status = child->wait_status;
-    linux_process_release(child);
+    if (options & ~(uint64_t)(WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE)) return -EINVAL;
+    child_report_t report;
+    int64_t result = wait_for_child(pid, options | WEXITED, &report);
+    if (result < 0 || !report.child) return result;
+    int32_t child_pid = linux_pid(report.child), status = report_status(&report);
+    struct rusage usage;
+    child_rusage(report.child, &usage);
+    report_consume(&report);
     /* As in Linux, the child is reaped even when the status or usage cannot be stored. */
     if (status_address && put_user(status, status_address) < 0) return -EFAULT;
-    if (usage_address && clear_user(usage_address, sizeof(struct rusage)) < 0) return -EFAULT;
+    if (usage_address && copy_to_user(usage_address, &usage, sizeof(usage)) < 0) return -EFAULT;
     return child_pid;
 }
 
+static void waitid_information(siginfo_t *information, const child_report_t *report) {
+    int32_t status = report_status(report);
+    information->si_signo = SIGCHLD;
+    information->fields.child.si_pid = linux_pid(report->child);
+    const credentials_t *credentials = report->event == WAIT_EVENT_EXITED ? NULL : linux_process_credentials(report->child);
+    information->fields.child.si_uid = credentials ? credentials->uid : report->child->exit_uid;
+    if (report->event == WAIT_EVENT_STOPPED) {
+        information->si_code = CLD_STOPPED;
+        information->fields.child.si_status = report->child->stop_signal;
+    } else if (report->event == WAIT_EVENT_CONTINUED) {
+        information->si_code = CLD_CONTINUED;
+        information->fields.child.si_status = SIGCONT;
+    } else {
+        information->si_code = (status & 0x7F) ? CLD_KILLED : CLD_EXITED;
+        information->fields.child.si_status = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF);
+    }
+}
+
 static int64_t sys_waitid(uint32_t id_type, int32_t id, uint64_t information_address, uint64_t options) {
-    if (!(options & WEXITED)) return -EINVAL;
+    if (!(options & (WEXITED | WUNTRACED | WCONTINUED)) || (options & ~(uint64_t)(WNOHANG | WEXITED | WUNTRACED | WCONTINUED | WNOWAIT | __WNOTHREAD | __WALL | __WCLONE)))
+        return -EINVAL;
     int64_t pid = id_type == P_ALL ? -1 : id_type == P_PID ? id : id_type == P_PGID ? -id : 0;
     if (id_type > P_PGID) return -EINVAL;
-    linux_process_t *child;
-    int64_t result = wait_for_child(pid, options, &child);
+    child_report_t report;
+    int64_t result = wait_for_child(pid, options, &report);
     if (result < 0) return result;
     siginfo_t information;
     memory_set(&information, 0, sizeof(information));
-    if (child) {
-        int32_t status = child->wait_status;
-        information.si_signo = SIGCHLD;
-        information.si_code  = (status & 0x7F) ? CLD_KILLED : CLD_EXITED;
-        information.fields.child.si_pid    = linux_pid(child);
-        information.fields.child.si_uid    = child->exit_uid;
-        information.fields.child.si_status = (status & 0x7F) ? (status & 0x7F) : ((status >> 8) & 0xFF);
-        if (!(options & WNOWAIT)) linux_process_release(child);
+    if (report.child) {
+        waitid_information(&information, &report);
+        if (!(options & WNOWAIT)) report_consume(&report);
     }
     return information_address ? copy_to_user(information_address, &information, sizeof(information)) : 0;
 }
@@ -369,7 +456,7 @@ static int64_t sys_arch_prctl(uint64_t code, uint64_t address) {
 
 /* ── Process groups and sessions ─────────────────────────────────────── */
 
-static int group_in_session(int32_t group, int32_t session) {
+int linux_process_group_in_session(int32_t group, int32_t session) {
     for (linux_process_t *process = linux_process_table(); process; process = process->next_in_table)
         if (!process->zombie && process->process_group == group && process->session == session) return 1;
     return 0;
@@ -390,7 +477,7 @@ static int64_t sys_setpgid(int32_t pid, int32_t group) {
         return -ESRCH;
     }
     if (target->session == linux_pid(target)) return -EPERM;
-    if (group != pid && !group_in_session(group, self->session)) return -EPERM;
+    if (group != pid && !linux_process_group_in_session(group, self->session)) return -EPERM;
     target->process_group = group;
     return 0;
 }
@@ -406,6 +493,7 @@ static int64_t sys_setsid(void) {
     linux_process_t *self = linux_current_process();
     if (self->process_group == linux_pid(self)) return -EPERM;
     self->session = self->process_group = linux_pid(self);
+    terminal_process_session_started(self);
     return self->session;
 }
 
@@ -449,7 +537,37 @@ static int64_t sys_prctl(void) {
 
 static int64_t sys_getrusage(int64_t who, uint64_t usage_address) {
     if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD) return -EINVAL;
-    return clear_user(usage_address, sizeof(struct rusage));
+    linux_thread_t *thread = linux_current_thread();
+    linux_process_t *process = thread->process;
+    accounting_totals_t totals;
+    uint64_t peak_resident_pages;
+    if (who == RUSAGE_THREAD) {
+        accounting_thread(thread, &totals);
+        peak_resident_pages = accounting_peak_resident_pages(process);
+    } else if (who == RUSAGE_CHILDREN) {
+        totals = process->children;
+        peak_resident_pages = process->children_peak_resident_pages;
+    } else {
+        accounting_process(process, &totals);
+        peak_resident_pages = accounting_peak_resident_pages(process);
+    }
+    struct rusage usage;
+    rusage_fill(&usage, &totals, peak_resident_pages);
+    return copy_to_user(usage_address, &usage, sizeof(usage));
+}
+
+static int64_t sys_times(uint64_t times_address) {
+    linux_process_t *process = linux_current_process();
+    accounting_totals_t own;
+    accounting_process(process, &own);
+    struct tms times = {
+        .tms_utime  = (int64_t)accounting_clock_ticks(own.user_nanoseconds),
+        .tms_stime  = (int64_t)accounting_clock_ticks(own.system_nanoseconds),
+        .tms_cutime = (int64_t)accounting_clock_ticks(process->children.user_nanoseconds),
+        .tms_cstime = (int64_t)accounting_clock_ticks(process->children.system_nanoseconds),
+    };
+    if (times_address && copy_to_user(times_address, &times, sizeof(times)) < 0) return -EFAULT;
+    return (int64_t)accounting_clock_ticks(linux_monotonic_nanoseconds());
 }
 
 void linux_register_process_syscalls(syscall_fn_t *table) {
@@ -462,6 +580,7 @@ void linux_register_process_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 61,  sys_wait4);
     SYSCALL(table, 95,  sys_umask);
     SYSCALL(table, 98,  sys_getrusage);
+    SYSCALL(table, 100, sys_times);
     SYSCALL(table, 109, sys_setpgid);
     SYSCALL(table, 110, sys_getppid);
     SYSCALL(table, 111, sys_getpgrp);
