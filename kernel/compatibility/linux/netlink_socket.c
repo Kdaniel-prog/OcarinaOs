@@ -896,4 +896,3 @@ int netlink_socket_create(int type, int protocol, uint32_t status_flags, open_fi
     if (!*file) { kfree(socket); return -ENOMEM; }
     return 0;
 }
-

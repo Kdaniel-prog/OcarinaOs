@@ -15,7 +15,7 @@
 #define LIMIT_COUNT         4
 #define HWEIGHT_ONE         (1u << 16)   /* a share of the whole disk, fixed point */
 #define REQUEST_COST_BASE   4096         /* bytes a request costs besides its data: the command and seek overhead */
-#define IDLE_NANOSECONDS    2000000      /* how long a disk waits for the cgroup that is entitled to the next request (Linux BFQ slice_idle) */
+#define IDLE_NANOSECONDS    8000000      /* how long a disk waits for the cgroup that is entitled to the next request (Linux BFQ slice_idle) */
 
 static const char *const limit_keys[LIMIT_COUNT] = { "rbps", "wbps", "riops", "wiops" };
 

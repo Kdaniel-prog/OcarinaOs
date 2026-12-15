@@ -239,7 +239,7 @@ in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cp
     tree, like Linux iocost's `hweight`); the request with the lowest start tag is dispatched next, requests wait in an
     AVL tree and sleep until admitted, and the finishing request admits the next. A cgroup is active while it has queued or
     running requests (its weight counts in the parent's sum only then). When the next request in order belongs to a
-    cgroup that has nothing queued right now, the disk idles for up to 2 ms for it (BFQ's `slice_idle`, a timer, no
+    cgroup that has nothing queued right now, the disk idles for up to 8 ms for it (BFQ's `slice_idle`, a timer, no
     polling) so a synchronous reader keeps its share. Block transfers on disks that cannot overlap requests (the ATA PIO
     path holds the CPU for the whole transfer) gain nothing from queueing; only a disk whose requests really overlap (virtio-blk,
     NVMe, AHCI) shows the ratios.
