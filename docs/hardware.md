@@ -1,6 +1,10 @@
 # Hardware support
 
-Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ written but untested (no emulator, needs real hardware) · 🟡 detected only (no data path) · ❌ missing.
+Reviewed 2026-12-15. ✅ tested on the indicated path · ⚠️ implemented but awaiting physical tests · 🟡 partial support · ❌ missing.
+
+QEMU tests cover the emulated devices and interfaces listed below. A successful virtual GPU test
+does not establish native acceleration on the host's card. For physical devices, record the exact
+model, PCI or USB ID, firmware and result in the [hardware checklist](hardware-test-checklist.md).
 
 ## Matrix
 | Class | Device | Status | Notes |
@@ -19,7 +23,7 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ writt
 | Display | DRM/KMS `/dev/dri/card0` + `renderD128` | ✅ | Linux DRM ABI: dumb buffers, SETCRTC, ADDFB/ADDFB2, PAGE_FLIP events, DIRTYFB, PRIME, virtgpu ioctls. No atomic, planes or cursor yet |
 | Display | VirtIO-GPU 3D: virgl (OpenGL) | ✅ | unmodified Mesa renders OpenGL ES through virgl (step 13); up to 16 commands in flight, completed by interrupt; fences still synchronous |
 | Display | VirtIO-GPU 3D: Venus (Vulkan) | ✅ | Mesa's Venus ICD renders and reads back a Vulkan triangle in step 13; host needs QEMU 9.2+ with `venus=true` and virglrenderer 1.0+ built with Venus and its render server (`virgl_render_server`) |
-| Display | AMD Radeon, NVIDIA GeForce, Intel graphics | ❌ | see "GPU drivers" below |
+| Display | AMD Radeon, NVIDIA GeForce, Intel graphics | ❌ | Native accelerated drivers are missing. The firmware framebuffer can still display pixels. See "GPU drivers" below. |
 | Network | Network interface layer (`kernel/net/core/network_interface`) | ✅ | drivers register send/poll/link callbacks; the stack binds to the first interface with link. Details: [drivers/network.md](drivers/network.md) |
 | Network | Intel e1000 (8254x, QEMU default) | ✅ | DHCP lease verified in tests |
 | Network | Intel e1000e (82574L, QEMU `e1000e`) | ✅ | ARP round trip verified in tests |
@@ -42,9 +46,13 @@ Status as of 2026-12-12. ✅ works and is covered by `make test` · ⚠️ writt
 | USB | Mass storage (Bulk-Only + SCSI) | ✅ | block device `sdX` with READ(10)/WRITE(10), unregistered on hot-unplug (`make test` step 11), Bulk-Only reset recovery (step 17). No UAS, one LUN, 2 TB limit |
 | Audio | Intel HDA | ✅ | every controller and codec (one card per codec, analog cards before HDMI-only ones), CORB/RIRB, widget graph walk, BDL playback + capture DMA, period interrupts over MSI or INTx, mixer controls. ALSA `/dev/snd` (controlC<n>, pcmC<n>D0p/c, timer); two controllers play in `make test` step 17. HDMI audio setup (ELD, infoframes) is missing ([drivers/audio.md](drivers/audio.md)) |
 | Audio | virtio-snd | ✅ | PCM playback + capture through the same ALSA nodes, MSI-X; `make test` step 11 ([drivers/audio.md](drivers/audio.md)) |
+| Audio | Analog microphone on an HDA codec | 🟡 | QEMU checks capture DMA position on silence. Verify input routing, signal and gain on a real codec. Automatic jack switching is open (PERIPH-3). |
+| Audio | USB microphones, headsets and DACs | ❌ | USB Audio Class 1/2 is pending (PERIPH-3). |
+| Video | USB webcams | ❌ | USB Video Class and V4L2 capture through `/dev/video*` are pending (PERIPH-2). |
+| Printing | USB and network printers | ❌ | USB printer class, IPP-over-USB and userspace printing through CUPS are pending (PERIPH-1). |
 
 ## Priority order for real hardware
-1. Shared PCI/PCIe driver + APIC/IOAPIC + MSI-X + ACPI. Every other driver depends on these. Done in phase H1, except running threads on all cores.
+1. Verify PCI/PCIe, APIC/IOAPIC, MSI-X, ACPI and multicore scheduling on the target machine.
 2. xHCI + USB HID, so keyboard and mouse work on modern PCs.
 3. NVMe + AHCI, so the system can install to a real disk.
 4. RTL8111/8125 + Intel I219/I225, which cover most onboard Ethernet: drivers written, verify them on real hardware.
