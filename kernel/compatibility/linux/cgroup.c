@@ -9,6 +9,13 @@
 const cgroup_controller_t *const cgroup_controllers[CGROUP_CONTROLLER_COUNT] = { &cgroup_cpuset_controller, &cgroup_cpu_controller, &cgroup_io_controller, &cgroup_memory_controller, &cgroup_pids_controller };
 
 static cgroup_t root_cgroup;
+static linux_thread_t *power_freezer_owner;
+static wait_queue_t power_freezer_waiters = WAIT_QUEUE_INITIALIZER;
+
+static int power_freezer_ready(void *unused) {
+    (void)unused;
+    return root_cgroup.task_count - root_cgroup.zombie_task_count == (uint64_t)root_cgroup.parked_count + 1;
+}
 
 cgroup_t *cgroup_root(void) { return &root_cgroup; }
 
@@ -200,6 +207,7 @@ static void frozen_refresh_one(cgroup_t *cgroup) {
 
 static void frozen_refresh(cgroup_t *cgroup) {
     for (; cgroup; cgroup = cgroup->parent) frozen_refresh_one(cgroup);
+    if (power_freezer_owner && power_freezer_ready(NULL)) wait_queue_wake_all(&power_freezer_waiters);
 }
 
 static void tasks_adjust(cgroup_t *cgroup, int64_t delta) {
@@ -330,11 +338,14 @@ void cgroup_thread_attach(linux_process_t *process, thread_t *thread) {
 
 /* ── cgroup.freeze ───────────────────────────────────────────────────── */
 
-int cgroup_freeze_pending(const linux_thread_t *thread) { return thread->process->cgroup->freezing != 0; }
+int cgroup_freeze_pending(const linux_thread_t *thread) {
+    linux_thread_t *owner = __atomic_load_n(&power_freezer_owner, __ATOMIC_ACQUIRE);
+    return thread->process->cgroup->freezing || (owner && owner != thread);
+}
 
 void cgroup_freeze_park(linux_thread_t *thread) {
     linux_process_t *process = thread->process;
-    while (process->cgroup->freezing && !signal_fatal_pending(thread)) {
+    while (cgroup_freeze_pending(thread) && !signal_fatal_pending(thread)) {
         cgroup_t *cgroup = process->cgroup;
         cgroup_get(cgroup);
         parked_adjust(cgroup, 1);
@@ -352,6 +363,24 @@ static void freeze_kick(const cgroup_t *cgroup) {
             if (thread->linux_thread->sleeping) sched_wake(thread);
             else if (thread->on_cpu) sched_request_reschedule(thread->cpu);
         }
+}
+
+/* PM uses the same return-to-user barrier without changing any cgroup.freeze request. */
+int cgroup_power_freeze(uint64_t deadline_tick) {
+    linux_thread_t *owner = linux_current_thread();
+    if (!owner || power_freezer_owner) return -EBUSY;
+    __atomic_store_n(&power_freezer_owner, owner, __ATOMIC_RELEASE);
+    for (cgroup_t *group = &root_cgroup; group; group = cgroup_descendant_next(group, &root_cgroup))
+        freeze_kick(group);
+    if (wait_queue_wait_timeout(&power_freezer_waiters, power_freezer_ready, NULL, deadline_tick)) return 0;
+    cgroup_power_thaw();
+    return -EBUSY;
+}
+
+void cgroup_power_thaw(void) {
+    __atomic_store_n(&power_freezer_owner, NULL, __ATOMIC_RELEASE);
+    for (cgroup_t *group = &root_cgroup; group; group = cgroup_descendant_next(group, &root_cgroup))
+        linux_wait_queue_wake_all(&group->freeze_waiters);
 }
 
 /* delta +1 freezes the subtree (a frozen ancestor counts too), -1 thaws it; the walk is pre-order over the subtree only. */

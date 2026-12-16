@@ -21,6 +21,10 @@ int  cgroup_process_clone_into(struct linux_process *process, int descriptor, in
 void cgroup_process_exit(struct linux_process *process);
 /* The zombie is reaped (or a failed fork drops it): its last thread stops counting against pids.max. */
 void cgroup_process_reap(struct linux_process *process);
+/* Park all other Linux tasks or roll back on timeout. A successful caller must thaw. */
+int cgroup_power_freeze(uint64_t deadline_tick);
+void cgroup_power_thaw(void);
+
 /* A thread of a process in a frozen cgroup parks here on every return to user mode until the cgroup thaws or the process dies. */
 void cgroup_freeze_park(struct linux_thread *thread);
 /* The thread's cgroup is frozen: its blocking calls end early, so it reaches cgroup_freeze_park. */

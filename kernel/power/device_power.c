@@ -2,15 +2,20 @@
 #include "device/device.h"
 #include "block/block.h"
 #include "vfs/vfs.h"
+#include "linux/cgroup.h"
+#include "platform/system_timer.h"
 #include <stddef.h>
 
 #define EINVAL 22
+#define EBUSY 16
+#define FREEZER_TIMEOUT_TICKS (5 * SYSTEM_TIMER_TICKS_PER_SECOND)
 
-/* Linux pm_test levels (kernel/power/main.c) in their order; only "devices" is implemented here. */
+/* Linux pm_test levels (kernel/power/main.c) in their order; "freezer" and "devices" are implemented here. */
 typedef enum { PM_TEST_NONE, PM_TEST_CORE, PM_TEST_PROCESSORS, PM_TEST_PLATFORM, PM_TEST_DEVICES, PM_TEST_FREEZER, PM_TEST_COUNT } pm_test_level_t;
 
 static const char *const pm_test_names[PM_TEST_COUNT] = { "none", "core", "processors", "platform", "devices", "freezer" };
 static pm_test_level_t pm_test_level;
+static int test_running;
 static int power_object;   /* the attributes' object: /sys/power is never removed */
 
 /* A written value without its trailing newline equals name. */
@@ -36,25 +41,44 @@ static int pm_test_show(void *object, text_t *text) {
 
 static int pm_test_store(void *object, const char *buffer, uint64_t length) {
     (void)object;
+    if (test_running) return -EBUSY;
     for (int level = 0; level < PM_TEST_COUNT; level++)
         if (written_value_is(buffer, length, pm_test_names[level])) { pm_test_level = (pm_test_level_t)level; return 0; }
     return -EINVAL;
 }
 
-/* No sleep state is implemented yet (PWR-6); "mem" with pm_test "devices" runs the device cycle and returns. */
+/* Diagnostic levels only. No platform sleep is advertised outside pm_test. */
+static int test_supported(void) {
+    return pm_test_level == PM_TEST_DEVICES || pm_test_level == PM_TEST_FREEZER;
+}
+
 static int state_show(void *object, text_t *text) {
     (void)object;
-    text_append(text, pm_test_level == PM_TEST_DEVICES ? "mem\n" : "\n");
+    text_append(text, test_supported() ? "mem\n" : "\n");
     return 0;
 }
 
-static int state_store(void *object, const char *buffer, uint64_t length) {
-    (void)object;
-    if (!written_value_is(buffer, length, "mem") || pm_test_level != PM_TEST_DEVICES) return -EINVAL;
+static int device_test(void) {
     vfs_sync_all();
     block_io_suspend();
     int result = device_power_debug_cycle();
     block_io_resume();
+    return result;
+}
+
+static int freezer_test(void) {
+    int result = cgroup_power_freeze(tick_count + FREEZER_TIMEOUT_TICKS);
+    if (!result) cgroup_power_thaw();
+    return result;
+}
+
+static int state_store(void *object, const char *buffer, uint64_t length) {
+    (void)object;
+    if (!written_value_is(buffer, length, "mem") || !test_supported()) return -EINVAL;
+    if (test_running) return -EBUSY;
+    test_running = 1;
+    int result = pm_test_level == PM_TEST_FREEZER ? freezer_test() : device_test();
+    test_running = 0;
     return result;
 }
 
