@@ -55,7 +55,7 @@ LINUX_WIRELESS_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_WI
 LINUX_UPSTREAM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_UPSTREAM_SOURCES))
 LINUX_UPSTREAM_OBJECTS += $(LINUX_UPSTREAM_OUTPUT)/gpuvm.o $(LINUX_UPSTREAM_OUTPUT)/ttm_buffers.o
 LINUX_UPSTREAM_COMBINED := $(LINUX_UPSTREAM_OUTPUT)/linux.o
-LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/shim/, \
+LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/driver_compatibility/, \
             memory.o string.o format.o printk.o random.o scheduling.o rcu.o timer.o interrupt.o workqueue.o \
             time.o device.o pci.o io.o dma.o firmware.o hw_random.o notifier.o skbuff.o netdevice.o napi.o netlink.o crypto.o \
             graphics.o graphics_address.o graphics_memory.o graphics_backing.o module.o kthread.o seq_file.o page.o page_pool.o)
@@ -136,7 +136,7 @@ $(LINUX_UPSTREAM_PREPARED): $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/prepare.sh
 		$(LINUX_COMPATIBILITY_DIRECTORY)/include $(CC)
 	@echo "[GEN] Linux $(LINUX_UPSTREAM_TAG) generated headers"
 
-$(LINUX_SHIM_OBJECTS): $(LINUX_UPSTREAM_OUTPUT)/shim/%.o: $(LINUX_COMPATIBILITY_DIRECTORY)/%.c $(LINUX_UPSTREAM_PREPARED)
+$(LINUX_SHIM_OBJECTS): $(LINUX_UPSTREAM_OUTPUT)/driver_compatibility/%.o: $(LINUX_COMPATIBILITY_DIRECTORY)/%.c $(LINUX_UPSTREAM_PREPARED)
 	@mkdir -p $(dir $@)
 	$(CC) $(LINUX_SHIM_CFLAGS) -DKBUILD_MODNAME='"linux_compatibility"' -D__KBUILD_MODNAME=kmod_linux_compatibility \
 		-DKBUILD_MODFILE='"linux_compatibility"' \
