@@ -131,3 +131,19 @@ INSTALL_COMMAND_LINE_ISO := ocarina-install-command-line.iso
 
 iso-install-command-line:
 	$(call iso_with_command_line,$@,$(INSTALL_COMMAND_LINE_ISO),ocarina.install=/dev/vda ocarina.install.erase=yes)
+
+.PHONY: graphics-iso test-graphics
+graphics-iso: GRAPHICS_IMAGE := ocarina-graphics.iso
+test-graphics: GRAPHICS_IMAGE := ocarina-graphics-test.iso
+test-graphics: GRAPHICS_OPTIONS := --test
+graphics-iso test-graphics: iso
+	@set -e; stage=$$(mktemp -d); trap 'rm -rf "$$stage"' EXIT; \
+	cp -r iso/. "$$stage/"; \
+	bash distribution/graphics/stage.sh "$$stage" $(GRAPHICS_OPTIONS); \
+	$(MAKE) --no-print-directory graphics-image GRAPHICS_STAGE="$$stage" GRAPHICS_IMAGE="$(GRAPHICS_IMAGE)"
+	$(if $(GRAPHICS_OPTIONS),bash tools/test/graphics_test.sh $(GRAPHICS_IMAGE))
+
+.PHONY: graphics-image
+graphics-image:
+	@test -n "$(GRAPHICS_STAGE)" && test -n "$(GRAPHICS_IMAGE)"
+	$(call iso_create,$(GRAPHICS_STAGE),$(GRAPHICS_IMAGE))

@@ -180,6 +180,7 @@ test:
 
 clean:
 	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(TEST_ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) $(INSTALL_TEST_ISO) \
+	      $(INSTALL_COMMAND_LINE_ISO) ocarina-graphics.iso ocarina-graphics-test.iso \
 	      $(INSTALL_TEST_OBJS) $(INSTALL_TEST_ELF) $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) distribution/userspace/setup/setup.o \

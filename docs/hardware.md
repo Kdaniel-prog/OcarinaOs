@@ -23,6 +23,8 @@ model, PCI or USB ID, firmware and result in the [hardware checklist](hardware-t
 | Display | DRM/KMS `/dev/dri/card0` + `renderD128` | ✅ | Linux DRM ABI: dumb buffers, SETCRTC, ADDFB/ADDFB2, PAGE_FLIP events, DIRTYFB, PRIME, virtgpu ioctls. No atomic, planes or cursor yet |
 | Display | VirtIO-GPU 3D: virgl (OpenGL) | ✅ | unmodified Mesa renders OpenGL ES through virgl (step 13); up to 16 commands in flight, completed by interrupt; fences still synchronous |
 | Display | VirtIO-GPU 3D: Venus (Vulkan) | ✅ | Mesa's Venus ICD renders and reads back a Vulkan triangle in step 13; host needs QEMU 9.2+ with `venus=true` and virglrenderer 1.0+ built with Venus and its render server (`virgl_render_server`) |
+| Display | Firmware DRM/KMS | ✅ | QEMU standard VGA, fixed XRGB8888 boot mode, dumb buffers, dirty rectangles, page flips and console restore. No render node. |
+| Display | Mesa software rendering | ✅ | Optional live graphics ISO, llvmpipe GLES and Lavapipe Vulkan. Run `make test-graphics`. |
 | Display | AMD Radeon, NVIDIA GeForce, Intel graphics | ❌ | Native accelerated drivers are missing. The firmware framebuffer can still display pixels. See "GPU drivers" below. |
 | Network | Network interface layer (`kernel/net/core/network_interface`) | ✅ | drivers register send/poll/link callbacks; the stack binds to the first interface with link. Details: [drivers/network.md](drivers/network.md) |
 | Network | Intel e1000 (8254x, QEMU default) | ✅ | DHCP lease verified in tests |
@@ -76,8 +78,8 @@ OcarinaOs follows the same plan (phase H7; stage 1 works: the shim runs Linux's 
 ### Plan for real GPUs (owner, 2026-12-13)
 No GPU driver means no games on real PCs: the biggest risk of the project. It is removed step by step
 (tickets GPU-0..GPU-5 in [backlog.md](backlog.md#kernel-distributions-and-real-gpus-owner-2026-12-13)):
-1. **Fallback that works now:** the desktop runs on the UEFI framebuffer with Mesa's software renderers (llvmpipe for
-   OpenGL, lavapipe for Vulkan, so DXVK works too, slowly). And OcarinaOs Desktop runs on the Linux kernel (roadmap D1).
+1. **Firmware fallback (GPU-5).** The desktop uses the boot framebuffer. The optional live image includes
+   software GLES and Vulkan for applications. Offscreen triangle readback is verified. DXVK remains unverified.
 2. **Hardware lab first (GPU-0):** WSL2 cannot pass a GPU through. A Linux PC with an IOMMU and a cheap AMD card boots
    OcarinaOs in QEMU with VFIO passthrough, so real-GPU tests run automatically; bare-metal USB boots log over the network.
 3. **Upstream DRM core in the shim, tested in QEMU (GPU-1):** run Linux's DRM core, TTM, dma-buf, dma-fence and
@@ -89,4 +91,4 @@ No GPU driver means no games on real PCs: the biggest risk of the project. It is
 6. **NVIDIA (GPU-4):** the NVIDIA open kernel modules (Turing and newer, MIT/GPL); userspace either NVIDIA's own
    (a plain Linux program on our ABI) or Mesa NVK.
 
-Until then, 3D runs in QEMU through VirtIO-GPU, which uses the host's GPU.
+VirtIO-GPU can use either a physical GPU or software rendering on the host.

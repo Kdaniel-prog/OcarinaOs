@@ -88,7 +88,7 @@ int64_t gem_object_create(drm_file_t *owner, uint64_t size, int with_guest_memor
     owner->object_count++;
     owner->memory_bytes += guest_bytes;
     owner->reference_count++;
-    object->resource_id = drm_device.driver->resource_id_allocate();
+    object->resource_id = drm_device.driver->resource_id_allocate ? drm_device.driver->resource_id_allocate() : object->id;
     *created = object;
     return 0;
 }
@@ -99,7 +99,7 @@ void gem_object_reference(gem_object_t *object) { object->reference_count++; }
 void gem_object_release(gem_object_t *object) {
     if (--object->reference_count) return;
     id_table_remove(&objects, object->id);
-    drm_device.driver->object_free(object);
+    if (drm_device.driver->object_free) drm_device.driver->object_free(object);
     owner_uncharge(object);
     page_runs_free(&object->guest_memory);
     kfree(object);
@@ -110,7 +110,7 @@ uint64_t gem_object_map_offset(const gem_object_t *object) { return (uint64_t)ob
 /* Finishes creation: attaches guest pages to the new host resource, hands the object to a handle, drops the creation reference. */
 int64_t gem_object_publish(drm_file_t *file, gem_object_t *object, uint32_t *handle) {
     int64_t result = -EIO;
-    if (object->host_resource_created && drm_device.driver->object_backing_attach(object))
+    if (drm_device.driver->display_only || (object->host_resource_created && drm_device.driver->object_backing_attach(object)))
         result = drm_handle_create(file, object, handle);
     gem_object_release(object);
     return result;
@@ -151,7 +151,7 @@ int64_t drm_handle_create(drm_file_t *file, gem_object_t *object, uint32_t *hand
     gem_handle_link_t *link = kmalloc(sizeof(gem_handle_link_t));
     if (!link || !id_table_allocate(&file->handles, NULL, &link->handle)) { kfree(link); return -ENOMEM; }
     gem_object_reference(object);
-    int64_t result = drm_device.driver->object_open(file, object);
+    int64_t result = drm_device.driver->object_open ? drm_device.driver->object_open(file, object) : 0;
     if (result) {
         id_table_remove(&file->handles, link->handle);
         kfree(link);
@@ -171,7 +171,7 @@ int64_t drm_handle_close(drm_file_t *file, uint32_t handle) {
     gem_object_t *object = id_table_remove(&file->handles, handle);
     if (!object) return -EINVAL;
     handle_link_remove(object, file, handle);
-    drm_device.driver->object_close(file, object);
+    if (drm_device.driver->object_close) drm_device.driver->object_close(file, object);
     gem_object_release(object);
     return 0;
 }

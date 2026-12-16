@@ -427,7 +427,8 @@ int64_t drm_mode_create_dumb(drm_file_t *file, void *data) {
     if (result) return result;
     object->pitch = pitch;
     uint64_t size = object->size;
-    object->host_resource_created = drm_device.driver->dumb_create(object, dumb->width, dumb->height);
+    if (drm_device.driver->dumb_create)
+        object->host_resource_created = drm_device.driver->dumb_create(object, dumb->width, dumb->height);
     result = gem_object_publish(file, object, &dumb->handle);
     if (result) return result;
     dumb->pitch = pitch;

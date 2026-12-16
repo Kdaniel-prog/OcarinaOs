@@ -163,7 +163,7 @@ Plan: [architecture.md](architecture.md#kernel-and-distributions-owner-2026-12-1
 | GPU-2 | AMD `amdgpu` | amdgpu + display core through the shim, firmware loading from `/lib/firmware`, MMU notifiers, runtime PM; Mesa RADV | vkcube and a DXVK triangle on the lab card | `make test-hardware` greps | GPU-0, GPU-1 | XL |
 | GPU-3 | Intel `i915`/`xe` | Through the shim, GuC/HuC firmware; Mesa ANV/iris | vkcube on a bare-metal Intel laptop | Hardware log check | GPU-1 | XL |
 | GPU-4 | NVIDIA open kernel modules | Build `open-gpu-kernel-modules` against the shim (`nvidia`, `nvidia-modeset`, `nvidia-drm`, `nvidia-uvm`); NVIDIA userspace or Mesa NVK | vkcube; CUDA sample for the Server edition | Hardware log check | GPU-1 | XL |
-| GPU-5 | Software rendering fallback | Mesa llvmpipe and lavapipe in the image; the desktop picks them when no GPU driver binds | Desktop and a DXVK triangle run with no GPU driver | Smoke boot with `-vga std` | H6 | S |
+| GPU-5 | Software rendering fallback (partial) | Firmware KMS, Mesa llvmpipe and Lavapipe in the optional live image. Desktop integration and DXVK remain open. | Desktop and a DXVK triangle run with no GPU driver | Smoke boot with `-vga std` | H6 | S |
 
 ## Publication and press (owner, 2026-12-13)
 The repository (GitHub, private today) goes public under GPL-2.0-only. Business revenue comes from services, not closed

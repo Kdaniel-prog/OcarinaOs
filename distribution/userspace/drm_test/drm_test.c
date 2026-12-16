@@ -72,6 +72,7 @@ static int version_check(int card) {
     serial_log(name);
     log_number(" version ", (uint32_t)version.version_major, ".");
     log_number("", (uint32_t)version.version_minor, "\n");
+    if (str_eq(name, "simpledrm")) return 2;
     return str_eq(name, "virtio_gpu") ? 1 : fail("driver name");
 }
 
@@ -380,7 +381,17 @@ void drm_test_main(void) {
         serial_log("[drm-test] no /dev/dri/card0, skipped\n");
         return;
     }
-    int passed = version_check(card) && modeset_test(card) && isolation_check(card) && large_buffer_check(card) &&
+    int driver = version_check(card);
+    if (driver == 2) {
+        int marker = (int)sys_open("/boot/graphics_runtime", 0);
+        if (marker >= 0) {
+            sys_close(marker);
+            if (modeset_test(card)) serial_log("[drm-test] firmware KMS passed\n");
+        }
+        sys_close(card);
+        return;
+    }
+    int passed = driver && modeset_test(card) && isolation_check(card) && large_buffer_check(card) &&
                  many_objects_check();
     sys_close(card);
     if (passed && render_test()) serial_log("[drm-test] all checks passed\n");

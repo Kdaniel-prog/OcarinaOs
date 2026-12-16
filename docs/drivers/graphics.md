@@ -1,7 +1,31 @@
-# Graphics: VirtIO-GPU and the DRM ABI
+# Graphics on the OcarinaOs kernel
 
-Status 2026-12-13 (phase H6). QEMU only: `-vga virtio` for 2D/KMS, `-device virtio-vga-gl` for virgl 3D. Unmodified
-Ubuntu Mesa renders OpenGL ES through virgl; Venus (Vulkan) is implemented but blocked on the host (see below).
+## Firmware display and optional Mesa live image
+
+`make graphics-iso` builds `ocarina-graphics.iso`. Use the normal boot entry with at least 2 GiB of RAM.
+This live image mounts the Mesa runtime as boot modules. Safe mode, recovery and the standard installer
+keep the minimal runtime. The package builder uses Ubuntu x86-64 packages cached by apt.
+
+VirtIO-GPU has first priority. Without it, `kernel/drm/drm_firmware.c` uses the 32-bit boot framebuffer
+as one fixed-mode DRM card. A KMS client can allocate GEM dumb buffers, map them, set the CRTC and
+flip pages. DIRTYFB copies only visible damaged rows across scatter-gather runs. Closing the active
+framebuffer restores the saved console. Flips are CPU copies without vblank synchronization.
+No render node is advertised for this driver. The PCI inventory includes secondary laptop GPUs,
+but firmware scanout has no reliable PCI parent. It cannot switch GPUs or drive additional monitors.
+The existing /dev/fb0 read header stays compatible with the compositor. Linux FBIOGET_FSCREENINFO
+and FBIOGET_VSCREENINFO return pitch, size and XRGB layout without disclosing physical addresses.
+
+`make test-graphics` boots standard VGA without an auxiliary disk. The guest checks KMS, Linux fbdev,
+the Vulkan driver entry points and GLES/Vulkan triangle readback. The image includes Mesa RADV
+(radeon), NVK (nouveau), Intel ANV and HasVK, Venus and Lavapipe. A loadable userspace driver
+still needs its matching kernel interface and firmware for hardware rendering. AMD, NVIDIA and
+Intel native acceleration remain open. NVK uses the nouveau interface and will not work with the
+NVIDIA proprietary kernel ABI alone.
+
+## VirtIO-GPU and the DRM ABI
+
+QEMU uses `-vga virtio` for 2D and `-device virtio-vga-gl` for 3D. Step 13 exercises virgl
+and, on supported hosts, Venus.
 
 ```
 Mesa (virgl Gallium driver, venus Vulkan driver)   compositor / KMS clients

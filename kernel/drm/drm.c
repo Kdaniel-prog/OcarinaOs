@@ -25,7 +25,7 @@
 drm_device_t drm_device = { .magic_map = ID_TABLE_INITIALIZER(1) };
 
 /* GPU drivers in probe order; the first whose device is present drives card0. */
-static const drm_driver_t *const drivers[] = { &virtgpu_driver };
+static const drm_driver_t *const drivers[] = { &virtgpu_driver, &firmware_driver };
 
 /* ── Small helpers ──────────────────────────────────────────────────────── */
 
@@ -76,7 +76,7 @@ static drm_file_t *drm_file_create(int render_node) {
     file->opener_process_id = process ? linux_pid(process) : 0;
     file->handles = (id_table_t)ID_TABLE_INITIALIZER(1);
     file->context_lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
-    if (drm_device.driver->file_open(file)) { kfree(file); return NULL; }
+    if (drm_device.driver->file_open && drm_device.driver->file_open(file)) { kfree(file); return NULL; }
     return file;
 }
 
@@ -93,7 +93,7 @@ static void drm_file_deactivate(drm_file_t *file) {
     if (file->magic) id_table_remove(&drm_device.magic_map, file->magic);
     drm_mode_file_release(file);
     drm_handles_release(file);
-    drm_device.driver->file_release(file);
+    if (drm_device.driver->file_release) drm_device.driver->file_release(file);
     drm_file_put(file);
 }
 
@@ -351,7 +351,7 @@ static device_t card_device, render_device;
 static int class_device_add(device_t *device, const char *name, uint32_t minor) {
     text_t text = TEXT_INITIALIZER(device->name);
     text_append(&text, name);
-    device->parent = drm_device.driver->device();
+    device->parent = drm_device.driver->device ? drm_device.driver->device() : NULL;
     device->class = &drm_class;
     device->type_name = "drm_minor";
     device->device_number = vfs_device_encode(DRM_MAJOR, minor);
@@ -365,6 +365,12 @@ void drm_create_device_nodes(vnode_t *dev_directory) {
     if (!dri_directory) return;
     drm_mode_initialize();
     device_node_create(dri_directory, "card0", DRM_NODE_PRIMARY, DRM_PRIMARY_MINOR);
+    if (drm_device.driver->display_only) {
+        if (!class_device_add(&card_device, "card0", DRM_PRIMARY_MINOR))
+            serial_puts("[DRM] could not register card0 in sysfs\n");
+        serial_puts("[DRM] firmware scanout on card0 (display only)\n");
+        return;
+    }
     device_node_create(dri_directory, "renderD128", DRM_NODE_RENDER, DRM_RENDER_MINOR);
     if (!class_device_add(&card_device, "card0", DRM_PRIMARY_MINOR) ||
         !class_device_add(&render_device, "renderD128", DRM_RENDER_MINOR))

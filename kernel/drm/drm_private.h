@@ -105,6 +105,7 @@ typedef struct {
     const drm_ioctl_descriptor_t *ioctls;      /* the driver's ioctl number n sits at ioctls[n - DRM_COMMAND_BASE] */
     uint32_t ioctl_count;
     uint32_t firmware_resource_id;             /* resource that shows the boot framebuffer */
+    int      display_only;
     int      (*probe)(void);
     device_t *(*device)(void);   /* the driver's device, the parent of drm/card0 in /sys */
     void     (*display)(drm_display_t *display);
@@ -173,4 +174,4 @@ int64_t drm_mode_page_flip(drm_file_t *file, void *data);
 int64_t drm_mode_dirtyfb(drm_file_t *file, void *data);
 
 /* drm_virtgpu.c: the virtio-gpu driver (Linux virtgpu_drv.c, virtgpu_ioctl.c, virtgpu_gem.c) */
-extern const drm_driver_t virtgpu_driver;
+extern const drm_driver_t firmware_driver, virtgpu_driver;

@@ -14,6 +14,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/drm/drm.c \
             kernel/drm/drm_gem.c \
             kernel/drm/drm_mode.c \
+            kernel/drm/drm_firmware.c \
             kernel/drm/drm_virtgpu.c \
             kernel/hal/display/font_atlas.c \
             kernel/hal/input/kbd.c \

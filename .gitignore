@@ -44,3 +44,5 @@ __pycache__/
 /distribution/userspace/install_test/install_test
 
 /iso-install-test/
+/ocarina-graphics.iso
+/ocarina-graphics-test.iso

@@ -2,5 +2,5 @@
 #pragma once
 #include "vfs/vfs.h"
 
-/* Probes the GPU drivers; when one finds its device, creates /dev/dri with card0 and renderD128. */
+/* Probes the GPU drivers; when one finds its device, creates card0 and, for render drivers, renderD128. */
 void drm_create_device_nodes(vnode_t *dev_directory);

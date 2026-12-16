@@ -3,6 +3,8 @@
 #include "serial.h"
 #include "../clipboard/clipboard.h"
 #include "fb.h"
+#include "linux/linux_uapi.h"
+#include "mm/user_memory.h"
 #include "drm/drm.h"
 #include "mm/vmm.h"
 #include "mm/pmm.h"
@@ -18,8 +20,6 @@
 #include "device/device.h"
 #include <stdint.h>
 
-#define POLLIN  0x001
-#define POLLOUT 0x004
 
 /* ── /dev/null ───────────────────────────────────────────────────── */
 
@@ -214,7 +214,59 @@ static int fb0_poll(vnode_t *vn, int events, poll_table_t *table) {
     return r;
 }
 
+/* Linux x86-64 fbdev queries. Keep physical and MMIO addresses private. */
+#define FBIOGET_VSCREENINFO 0x4600
+#define FBIOGET_FSCREENINFO 0x4602
+#define FB_VISUAL_TRUECOLOR 2
+
+typedef struct {
+    char id[16];
+    uint64_t memory_start;
+    uint32_t memory_length, type, type_auxiliary, visual;
+    uint16_t pan_x, pan_y, wrap_y, padding;
+    uint32_t line_length;
+    uint64_t mmio_start;
+    uint32_t mmio_length, acceleration;
+    uint16_t capabilities, reserved[3];
+} framebuffer_fixed_t;
+
+typedef struct { uint32_t offset, length, most_significant_bit_right; } framebuffer_channel_t;
+
+typedef struct {
+    uint32_t width, height, virtual_width, virtual_height, x_offset, y_offset, bits_per_pixel, grayscale;
+    framebuffer_channel_t red, green, blue, transparency;
+    uint32_t nonstandard, activate, height_mm, width_mm, acceleration_flags;
+    uint32_t timing[8], video_mode, rotation, colorspace, reserved[4];
+} framebuffer_variable_t;
+
+_Static_assert(sizeof(framebuffer_fixed_t) == 80, "Linux fb_fix_screeninfo");
+_Static_assert(sizeof(framebuffer_variable_t) == 160, "Linux fb_var_screeninfo");
+
+static int64_t fb0_ioctl(vnode_t *node, uint64_t request, uint64_t argument) {
+    (void)node;
+    if (!fb_get_base()) return -ENODEV;
+    if (request == FBIOGET_FSCREENINFO) {
+        if (!fb_get_pitch() || fb_get_height() > UINT32_MAX / fb_get_pitch()) return -EOVERFLOW;
+        framebuffer_fixed_t fixed = {
+            .id = "OcarinaOS", .memory_length = fb_get_height() * fb_get_pitch(),
+            .visual = FB_VISUAL_TRUECOLOR, .line_length = fb_get_pitch(),
+        };
+        return copy_to_user(argument, &fixed, sizeof(fixed));
+    }
+    if (request == FBIOGET_VSCREENINFO) {
+        framebuffer_variable_t variable = {
+            .width = fb_get_width(), .height = fb_get_height(),
+            .virtual_width = fb_get_width(), .virtual_height = fb_get_height(),
+            .bits_per_pixel = 32, .height_mm = UINT32_MAX, .width_mm = UINT32_MAX,
+            .red = {16, 8, 0}, .green = {8, 8, 0}, .blue = {0, 8, 0},
+        };
+        return copy_to_user(argument, &variable, sizeof(variable));
+    }
+    return -ENOTTY;
+}
+
 static vnode_ops_t fb0_ops = {
+    .ioctl     = fb0_ioctl,
     .read      = fb0_read,
     .write     = fb0_write,
     .mmap_phys = fb0_mmap_phys,
