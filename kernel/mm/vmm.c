@@ -276,6 +276,55 @@ static void mmio_release(range_node_t *node) {
     kfree(node);
 }
 
+/* Shared kernel VA for scattered RAM. Cache attributes must agree with the direct map. */
+void *vmm_map_page_array(const uint64_t *physical, uint32_t count) {
+    if (!physical || !count) return NULL;
+    range_gap_request_t request = {
+        .length = (uint64_t)count * VMM_PAGE_SIZE, .alignment = VMM_PAGE_SIZE,
+        .lowest = MMIO_WINDOW_BASE, .highest = MMIO_WINDOW_END,
+    };
+    range_node_t *node = kmalloc(sizeof(*node));
+    if (!node) return NULL;
+    uint64_t flags = spinlock_acquire_save(&mmio_lock);
+    uint64_t start = range_tree_find_gap(&mmio_ranges, &request);
+    uint32_t index = 0;
+    if (start) {
+        *node = (range_node_t){ .start = start, .end = start + request.length };
+        range_tree_insert(&mmio_ranges, node);
+        for (; index < count; index++) {
+            if (!physical[index] || (physical[index] & ~VMM_ADDRESS_MASK)) break;
+            uint64_t address = start + (uint64_t)index * VMM_PAGE_SIZE;
+            uint64_t *directory = mmio_child_table(mmio_directory_pointers, pdpt_idx(address));
+            if (!directory || (directory[pd_idx(address)] & VMM_HUGE)) break;
+            uint64_t *table = mmio_child_table(directory, pd_idx(address));
+            if (!table) break;
+            table[pt_idx(address)] = physical[index] | VMM_PRESENT | VMM_WRITABLE | VMM_NX;
+        }
+    }
+    spinlock_release_restore(&mmio_lock, flags);
+    if (!start) { kfree(node); return NULL; }
+    if (index != count) { mmio_release(node); return NULL; }
+    return (void *)start;
+}
+
+/* Device mappings always use PWT. Only write-back RAM aliases can be converted back to pages. */
+uint64_t vmm_page_array_physical(const void *address) {
+    uint64_t target = (uint64_t)address;
+    if (target < MMIO_WINDOW_BASE || target >= MMIO_WINDOW_END) return 0;
+    uint64_t flags = spinlock_acquire_save(&mmio_lock);
+    uint64_t *directory = mmio_directory(target);
+    uint64_t entry = directory ? directory[pd_idx(target)] : 0;
+    uint64_t physical = 0;
+    if ((entry & (VMM_PRESENT | VMM_HUGE)) == VMM_PRESENT) {
+        uint64_t *table = phys_to_virt(entry & VMM_ADDRESS_MASK);
+        uint64_t leaf = table[pt_idx(target)];
+        if ((leaf & (VMM_PRESENT | VMM_WRITE_THROUGH | VMM_CACHE_DISABLE | VMM_PAT_SMALL)) == VMM_PRESENT)
+            physical = leaf & VMM_ADDRESS_MASK;
+    }
+    spinlock_release_restore(&mmio_lock, flags);
+    return physical;
+}
+
 static void *mmio_map(uint64_t physical, uint64_t size, int write_combining) {
     uint64_t physical_base = physical & ~(VMM_PAGE_SIZE - 1);
     uint64_t physical_end = (physical + size + VMM_PAGE_SIZE - 1) & ~(VMM_PAGE_SIZE - 1);

@@ -131,6 +131,16 @@ unsigned long linux_compatibility_kernel_physical_base(void) {
     return entry ? (*entry & VMM_ADDRESS_MASK) : 0;
 }
 
+void *linux_compatibility_map_frames(const unsigned long *frames, unsigned int count) {
+    for (unsigned int index = 0; index < count; index++)
+        if (pmm_page_tag(frames[index]) != MEMORY_TAG_LINUX_PAGES) return NULL;
+    return vmm_map_page_array(frames, count);
+}
+
+unsigned long linux_compatibility_mapped_frame(const void *address) {
+    return vmm_page_array_physical(address);
+}
+
 void *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size, int write_combining) {
     return write_combining ? vmm_map_mmio_write_combining(physical_address, size) : vmm_map_mmio(physical_address, size);
 }

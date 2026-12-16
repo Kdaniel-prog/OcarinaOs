@@ -36,6 +36,8 @@ void         *linux_compatibility_dma_pages_allocate(unsigned long page_count, u
 unsigned long linux_compatibility_direct_map_offset(void);
 unsigned long linux_compatibility_kernel_physical_base(void);
 /* Uncached, or write-combining when write_combining != 0; NULL when the window or memory is exhausted. */
+void         *linux_compatibility_map_frames(const unsigned long *frames, unsigned int count);
+unsigned long linux_compatibility_mapped_frame(const void *address);
 void         *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size, int write_combining);
 void          linux_compatibility_unmap_mmio(volatile void *address);
 

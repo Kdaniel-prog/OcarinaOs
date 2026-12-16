@@ -1,5 +1,6 @@
 /* kernel/linux_compatibility/page.c — page allocation, struct page lifetime and page fragments (see docs/drivers/linux-driver-compatibility.md, "Pages, vmemmap and page pools"). */
 #include <linux/gfp.h>
+#include <linux/vmalloc.h>
 #include <linux/mm.h>
 #include <linux/page_ref.h>
 #include <linux/page_frag_cache.h>
@@ -202,10 +203,32 @@ static bool skb_head_self_test(void)
     return built && released;
 }
 
+static bool scattered_mapping_test(void)
+{
+    struct page *first = alloc_page(GFP_KERNEL);
+    struct page *second = alloc_page(GFP_KERNEL);
+    struct page *pages[] = { second, first, second };
+    unsigned char *view = vmap(pages, ARRAY_SIZE(pages), VM_MAP, PAGE_KERNEL);
+    bool passed = false;
+    if (view) {
+        view[PAGE_SIZE - 1] = 0x31;
+        view[PAGE_SIZE] = 0x72;
+        passed = is_vmalloc_addr(view) && vmalloc_to_page(view + PAGE_SIZE + 1) == first &&
+                 view[3 * PAGE_SIZE - 1] == 0x31 && *(unsigned char *)page_address(first) == 0x72;
+        vunmap(view);
+        passed = passed && !is_vmalloc_addr(view);
+    }
+    if (first)
+        __free_page(first);
+    if (second)
+        __free_page(second);
+    return passed;
+}
+
 bool linux_compatibility_page_self_test(void)
 {
     unsigned long pages_before = linux_compatibility_frame_pages();
-    bool passed = vmemmap_self_test() && fragment_self_test() && skb_head_self_test() &&
+    bool passed = scattered_mapping_test() && vmemmap_self_test() && fragment_self_test() && skb_head_self_test() &&
                   linux_compatibility_page_pool_self_test();
     return passed && linux_compatibility_frame_pages() == pages_before;
 }

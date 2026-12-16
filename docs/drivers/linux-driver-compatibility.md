@@ -33,6 +33,11 @@ The linker selects private GEM and GPUVM entry points explicitly. A driver suppl
 object. File-backed GEM and the default GPUVM reservation object require Linux file release support.
 GPUVM tracks addresses in software. Each hardware backend still has to program its page tables.
 
+The page test maps two allocated pages in reverse order with a repeated page. It verifies aliasing,
+reverse translation and teardown. Scattered RAM mappings are supervisor-only and non-executable.
+Device BAR mappings keep their own cache policy. The bridge rejects a conflicting cache mode
+for RAM pages and only accepts frames belonging to the Linux page allocator.
+
 The graphics memory test uses a 16-page logical TTM aperture. It checks system resource accounting,
 bounded placements, exhaustion and reuse of a released interval. The shim rejects eviction with
 `-EBUSY` while a manager owns live resources. The I/O bridge supports write-combining mappings
@@ -163,7 +168,8 @@ modules would require their own compatible userspace. Keep these paths distinct.
 | Linux API | OcarinaOs primitive | Notes |
 |-----------|--------------------|-------|
 | `kmalloc`, `kzalloc`, `krealloc`, `kmem_cache_*` (the 6.18 `*_noprof` entry points) | kernel slab heap (`heap_allocate`, tag `MEMORY_TAG_LINUX_COMPATIBILITY`) up to 2000 bytes with a 16-byte size header; larger requests are PMM blocks (`pmm_allocate_block`) | Memory is physically contiguous and DMA-capable, as in Linux, and shows up in the per-subsystem accounting ([memory.md](../memory.md)). `page_offset_base` and `phys_base` are set from the kernel's HHDM and load address, so `__pa`/`__va` work. |
-| `vmalloc`, `vzalloc`, `kvmalloc` | same as `kmalloc` | Physically contiguous. A real vmap comes when a driver needs huge buffers. |
+| `vmalloc`, `vzalloc`, `kvmalloc` | same as `kmalloc` | Physically contiguous. |
+| `vmap`, `vunmap`, `vmalloc_to_page` | `vmm_map_page_array` and the shared kernel mapping window | Borrowed Linux pages, write-back `PAGE_KERNEL`, flags 0 or `VM_MAP`. The caller retains the pages through unmap and TLB shootdown. |
 | `alloc_pages`, `__free_pages`, `page_address`, `struct page`, `get_page`/`put_page`, `page_pool_*`, `page_frag_*` | `pmm_allocate_block_below` (tag `MEMORY_TAG_LINUX_PAGES`) plus the vmemmap mapping in `kernel_bridge.c` | Real `struct page` objects in a lazily backed `vmemmap`; the Linux `_refcount` owns the frame ("Pages, vmemmap and page pools" below). |
 | `dma_alloc_coherent`, `dma_set_mask_and_coherent` | `dma_allocate` under the device's `coherent_dma_mask` (PMM DMA32 zone for 32-bit masks), zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
 | `ioremap`, `ioremap_wc`, `iounmap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio`, `vmm_map_mmio_write_combining`, `vmm_unmap_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). Uncached or write-combining (PAT), 2 MiB pages where aligned, NULL when the window is full ([memory.md](../memory.md#dma-buffers-and-device-memory)). |
@@ -401,7 +407,7 @@ framebuffer.
   - `drivers/gpu/drm/ttm`.
 - [ ] 2.2 **Shim API for that infrastructure:**
   - Locking and data structures: `ww_mutex`, `rbtree` + interval tree, `rhashtable`, real `struct page` array.
-  - Memory: `vmap`/`vunmap`, PAT write-combining for pages and user mappings (`set_memory_wc`/`uc`, `pgprot_writecombine`),
+  - Memory: PAT write-combining for pages and user mappings (`set_memory_wc`/`uc`, `pgprot_writecombine`),
     `dma_map_sg`/`sg_table`, `shmem_file_setup` for GEM.
   - Threads and time: `kthread_*`, `hrtimer` on the LAPIC timer, `pm_runtime` stubs.
   - Interfaces: `debugfs` stubs, `i2c_adapter` for DDC, backlight and hwmon registration.

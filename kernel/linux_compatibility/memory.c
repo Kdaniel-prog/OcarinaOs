@@ -168,22 +168,48 @@ void *kvrealloc_node_align_noprof(const void *pointer, size_t size, unsigned lon
     return krealloc_node_align_noprof(pointer, size, align, flags, node);
 }
 
-/* vmalloc memory is physically contiguous here, so nothing is a vmalloc address. */
+pteval_t __default_kernel_pte_mask = ~0ULL;
+
+/* vmap borrows the caller's pages. Reject ownership transfer and incompatible cache modes. */
+void *vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_t protection)
+{
+    if (!pages || !count || (flags & ~VM_MAP) || pgprot_val(protection) != pgprot_val(PAGE_KERNEL))
+        return NULL;
+    unsigned long *frames = kmalloc_array(count, sizeof(*frames), GFP_KERNEL);
+    if (!frames)
+        return NULL;
+    void *mapping = NULL;
+    for (unsigned int index = 0; index < count; index++) {
+        if (!pages[index])
+            goto out;
+        frames[index] = page_to_phys(pages[index]);
+    }
+    mapping = linux_compatibility_map_frames(frames, count);
+out:
+    kfree(frames);
+    return mapping;
+}
+
+void vunmap(const void *address)
+{
+    if (address && linux_compatibility_mapped_frame(address))
+        linux_compatibility_unmap_mmio((volatile void *)address);
+}
+
 bool is_vmalloc_addr(const void *address)
 {
-    (void)address;
-    return false;
+    return linux_compatibility_mapped_frame(address) != 0;
 }
 
 struct page *vmalloc_to_page(const void *address)
 {
-    return virt_to_page(address);
+    unsigned long frame = linux_compatibility_mapped_frame(address);
+    return frame ? pfn_to_page(frame >> PAGE_SHIFT) : virt_to_page(address);
 }
 
 int is_vmalloc_or_module_addr(const void *address)
 {
-    (void)address;
-    return 0;
+    return is_vmalloc_addr(address);
 }
 
 /* Linux code in the shim never touches user memory, so scatterlist's user-iterator paths cannot run. */
