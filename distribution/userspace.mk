@@ -1,4 +1,4 @@
-userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF) $(ALSA_TEST_ELF) $(INIT_ELF) $(UEVENT_TEST_ELF) $(INSTALLER_ELF)
+userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF) $(ALSA_TEST_ELF) $(INIT_ELF) $(SPLASH_ELF) $(UEVENT_TEST_ELF) $(INSTALLER_ELF)
 
 $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
@@ -93,6 +93,18 @@ distribution/services/init/start.o: distribution/services/init/start.asm
 	@echo "[ASM] $<"
 
 distribution/services/init/init.o: distribution/services/init/init.c
+	$(CC) $(UCFLAGS) -c $< -o $@
+	@echo "[CC] $<"
+
+$(SPLASH_ELF): $(SPLASH_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(SPLASH_OBJS) -o $@
+	@echo "[LD] $@"
+
+distribution/desktop/splash/start.o: distribution/desktop/splash/start.asm
+	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "[ASM] $<"
+
+distribution/desktop/splash/splash.o: distribution/desktop/splash/splash.c
 	$(CC) $(UCFLAGS) -c $< -o $@
 	@echo "[CC] $<"
 

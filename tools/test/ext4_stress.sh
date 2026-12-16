@@ -5,7 +5,7 @@ source tools/test/boot_helpers.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 gcc -std=c11 -O2 -Wall -Wextra -Werror -DMEMORY_TAG=0 -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -Ikernel -Ikernel/hal -Ikernel/compatibility -Ikernel/include -Ikernel/hal/platform -Ikernel/block \
+    -Ikernel -Ikernel/hal -Ikernel/compatibility -Ikernel/hal/platform -Ikernel/block \
     tools/test/block_timeout_test.c kernel/block/block.c -o "$work/block-timeout"
 "$work/block-timeout"
 report PASS "delayed timer, missed device interrupt and stuck device"

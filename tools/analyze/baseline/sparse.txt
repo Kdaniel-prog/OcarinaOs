@@ -8,12 +8,6 @@ kernel/drivers/input/kbd_layout.c|no newline at end of file
 kernel/drivers/input/mouse.h|no newline at end of file
 kernel/hal/platform/io_apic.c|Using plain integer as NULL pointer
 kernel/hal/platform/rtc.c|cast truncates bits from constant value (ffffff7f becomes 7f)
-kernel/include/assets/images/logo_data.h|symbol 'logo_h' was not declared. Should it be static?
-kernel/include/assets/images/logo_data.h|symbol 'logo_pixels' was not declared. Should it be static?
-kernel/include/assets/images/logo_data.h|symbol 'logo_w' was not declared. Should it be static?
-kernel/include/assets/images/title_text.h|symbol 'title_text_h' was not declared. Should it be static?
-kernel/include/assets/images/title_text.h|symbol 'title_text_pixels' was not declared. Should it be static?
-kernel/include/assets/images/title_text.h|symbol 'title_text_w' was not declared. Should it be static?
 kernel/core/stack_protector.c|symbol '__stack_chk_fail' was not declared. Should it be static?
 kernel/core/stack_protector.c|symbol '__stack_chk_guard' was not declared. Should it be static?
 kernel/lib/balanced_tree.h|redefinition of struct balanced_tree_node

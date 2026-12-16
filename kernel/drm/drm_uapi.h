@@ -55,6 +55,32 @@ struct drm_event_vblank {
     uint32_t sequence;
     uint32_t crtc_id;
 };
+#define DRM_EVENT_VBLANK 1
+#define DRM_VBLANK_RELATIVE 1U
+#define DRM_VBLANK_EVENT 0x04000000U
+#define DRM_VBLANK_NEXTONMISS 0x10000000U
+union drm_wait_vblank {
+    struct { uint32_t type, sequence; uint64_t signal; } request;
+    struct { uint32_t type, sequence; int64_t tval_sec, tval_usec; } reply;
+};
+#define DRM_MODE_CURSOR_BO 1U
+#define DRM_MODE_CURSOR_MOVE 2U
+struct drm_mode_cursor {
+    uint32_t flags, crtc_id;
+    int32_t x, y;
+    uint32_t width, height, handle;
+};
+struct drm_mode_cursor2 {
+    uint32_t flags, crtc_id;
+    int32_t x, y;
+    uint32_t width, height, handle;
+    int32_t hot_x, hot_y;
+};
+#define DRM_IOCTL_WAIT_VBLANK DRM_IOWR(0x3a, union drm_wait_vblank)
+struct drm_mode_closefb { uint32_t fb_id, pad; };
+#define DRM_IOCTL_MODE_CLOSEFB DRM_IOWR(0xd0, struct drm_mode_closefb)
+#define DRM_IOCTL_MODE_CURSOR DRM_IOWR(0xa3, struct drm_mode_cursor)
+#define DRM_IOCTL_MODE_CURSOR2 DRM_IOWR(0xbb, struct drm_mode_cursor2)
 #define DRM_EVENT_FLIP_COMPLETE 0x02
 
 #define DRM_CAP_DUMB_BUFFER           0x1

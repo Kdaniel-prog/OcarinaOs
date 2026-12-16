@@ -1,1 +1,2 @@
 command=/boot/alsa_test
+description=Checking the sound card

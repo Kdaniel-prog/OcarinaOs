@@ -26,7 +26,7 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra $(DEPENDENCY_FLAGS) \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel -fno-omit-frame-pointer \
            -Ikernel -Ikernel/compatibility -Ikernel/hal -Ikernel/hal/bus -Ikernel/hal/cpu -Ikernel/drivers/gpu -Ikernel/drivers/input -Ikernel/drivers/audio -Ikernel/drivers/network -Ikernel/drivers/storage -Ikernel/hal/platform \
-           -Ikernel/include -Ikernel/net -Ikernel/net/core -Ikernel/wayland \
+           -Ikernel/net -Ikernel/net/core -Ikernel/wayland \
            -Ithird_party/uacpi/include -DUACPI_USE_BUILTIN_STRING
 
 LD      := x86_64-linux-gnu-ld
@@ -196,7 +196,7 @@ clean:
 	      $(COMP_OBJS) $(COMP_ELF) \
 	      $(SETUP_OBJS) $(SETUP_ELF) distribution/desktop/setup/setup.o \
 	      $(TERM_OBJS) $(TERM_ELF) \
-	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) $(UEVENT_TEST_OBJS) $(UEVENT_TEST_ELF) $(INSTALLER_OBJS) $(INSTALLER_ELF) \
+	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) $(SPLASH_OBJS) $(SPLASH_ELF) $(UEVENT_TEST_OBJS) $(UEVENT_TEST_ELF) $(INSTALLER_OBJS) $(INSTALLER_ELF) \
 	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY)
 	rm -f $(C_SRCS:.c=.ubsan.o) $(C_SRCS:.c=.ubsan.d) $(UACPI_SOURCES:.c=.ubsan.o) $(UACPI_SOURCES:.c=.ubsan.d) \

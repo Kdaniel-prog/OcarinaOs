@@ -164,7 +164,10 @@ static int control_interrupt_seen;
 static uint32_t negotiated_features;
 static device_t *gpu_virtio_device;
 static virtio_device_t transport;
-static virtqueue_t control_queue;
+static virtqueue_t control_queue, cursor_queue;
+static int cursor_ready;
+static void *cursor_page;
+static virtio_gpu_display_t outputs[VIRTIO_GPU_MAX_SCANOUTS];
 static uint64_t host_visible_physical;
 static uint64_t host_visible_size;
 
@@ -425,6 +428,13 @@ static void display_query(void) {
     command_slot_t *slot = command_slot(command);
     if (command_send(slot, sizeof(virtio_gpu_ctrl_hdr_t), sizeof(virtio_gpu_resp_display_info_t), VIRTIO_GPU_RESP_OK_DISPLAY_INFO)) {
         virtio_gpu_resp_display_info_t *response = (virtio_gpu_resp_display_info_t *)command_response(slot);
+        for (unsigned i = 0; i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
+            outputs[i] = (virtio_gpu_display_t){0};
+            if (response->pmodes[i].enabled) {
+                outputs[i].width = response->pmodes[i].r.width;
+                outputs[i].height = response->pmodes[i].r.height;
+            }
+        }
         if (response->pmodes[0].enabled && response->pmodes[0].r.width && response->pmodes[0].r.height) {
             display_info.width = response->pmodes[0].r.width;
             display_info.height = response->pmodes[0].r.height;
@@ -477,6 +487,7 @@ static int transport_start(const pci_device_t *device) {
     }
     slot_count = control_queue.size < COMMAND_SLOT_MAX ? control_queue.size : COMMAND_SLOT_MAX;
     for (uint32_t index = slot_count; index > 0; index--) slot_release(&command_slots[index - 1]);
+    cursor_ready = virtio_transport_setup_queue(&transport, 1, 16, &cursor_queue);
     virtio_transport_set_driver_ok(&transport);
     queue_ready = 1;
     return 1;
@@ -821,4 +832,53 @@ int virtio_gpu_resource_unmap_blob(uint32_t resource_id) {
     virtio_gpu_resource_command_t *command = command_begin(VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, sizeof(*command));
     command->resource_id = resource_id;
     return command_finish(command, sizeof(*command));
+}
+
+/* Called under the DRM modeset lock. Device config events are acknowledged before reprobing. */
+uint32_t virtio_gpu_outputs(virtio_gpu_display_t *displays, int refresh) {
+    if (!transport.device_configuration) return 0;
+    if (refresh) {
+        if (!(device_configuration_read32(0) & 1U)) return 0;
+        *(volatile uint32_t *)(transport.device_configuration + 4) = 1U;
+        display_query();
+    }
+    uint32_t count = device_configuration_read32(8);
+    if (count > VIRTIO_GPU_MAX_SCANOUTS) count = VIRTIO_GPU_MAX_SCANOUTS;
+    for (unsigned i = 0; i < count; i++) displays[i] = outputs[i];
+    return count;
+}
+
+static int cursor_completed(void *unused) {
+    (void)unused;
+    return virtio_transport_queue_has_used(&cursor_queue);
+}
+
+/* Queue 1 consumes a single read-only command. Never recycle its DMA page after a timeout. */
+int virtio_gpu_cursor(uint32_t output, uint32_t resource, uint32_t x, uint32_t y, uint32_t hot_x, uint32_t hot_y, int move) {
+    if (!cursor_ready || device_failed) return 0;
+    if (!cursor_page) cursor_page = pmm_alloc();
+    if (!cursor_page) return 0;
+    struct cursor_command {
+        virtio_gpu_ctrl_hdr_t header;
+        uint32_t scanout, x, y, padding;
+        uint32_t resource, hot_x, hot_y, reserved;
+    } *command = phys_to_virt((uint64_t)cursor_page);
+    *command = (struct cursor_command){
+        .header.type = move ? 0x301 : 0x300, .scanout = output, .x = x, .y = y,
+        .resource = resource, .hot_x = hot_x, .hot_y = hot_y
+    };
+    volatile virtqueue_descriptor_t *descriptor = &cursor_queue.descriptors[0];
+    descriptor->address = (uint64_t)cursor_page;
+    descriptor->length = sizeof(*command);
+    descriptor->flags = 0;
+    virtio_transport_queue_make_available(&cursor_queue, 0);
+    virtio_transport_queue_notify(&cursor_queue);
+    uint32_t index, length;
+    if (!wait_queue_wait_timeout(&completion_wait_queue, cursor_completed, NULL,
+                                 tick_count + SYSTEM_TIMER_TICKS_PER_SECOND) ||
+        !virtio_transport_queue_next_used(&cursor_queue, &index, &length) || index) {
+        cursor_ready = 0;
+        return 0;
+    }
+    return 1;
 }

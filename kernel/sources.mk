@@ -5,7 +5,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/core/kernel_symbols.c \
             kernel/hal/platform/serial.c \
             kernel/drivers/gpu/fb.c \
-            kernel/drivers/gpu/gfx.c \
+            kernel/drivers/gpu/software_cursor.c \
             kernel/drivers/gpu/bga.c \
             kernel/hal/bus/pci.c \
             kernel/hal/bus/pci_bus.c \
@@ -19,7 +19,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/drm/drm_mode.c \
             kernel/drm/drm_firmware.c \
             kernel/drm/drm_virtgpu.c \
-            kernel/drivers/gpu/font_atlas.c \
             kernel/drivers/input/kbd.c \
             kernel/drivers/input/kbd_layout.c \
             kernel/drivers/input/mouse.c \
@@ -119,6 +118,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/compatibility/linux/syscall.c \
             kernel/compatibility/linux/address_space.c \
             kernel/compatibility/linux/event_syscalls.c \
+            kernel/compatibility/linux/signalfd.c \
             kernel/compatibility/linux/inotify.c \
             kernel/compatibility/linux/filesystem_syscalls.c \
             kernel/compatibility/linux/exec.c \
@@ -186,7 +186,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/compatibility/macos/mach_syscall.c \
             kernel/mm/heap.c \
             kernel/mm/memory_report.c \
-            kernel/boot/boot_flow.c \
             kernel/net/core/net.c \
             kernel/net/core/network_interface.c \
             kernel/net/core/network_device.c \

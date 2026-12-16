@@ -6,7 +6,6 @@
 #include <stddef.h>
 #include "platform/serial.h"
 #include "drivers/gpu/fb.h"
-#include "drivers/gpu/gfx.h"
 #include "drivers/gpu/virtio/virtio_gpu.h"
 #include "drivers/gpu/gpu_identification.h"
 #include "drivers/gpu/gpu_self_test.h"
@@ -55,7 +54,6 @@
 #include "../vfs/disk_mount.h"
 #include "../vfs/root_mount.h"
 #include "../compatibility/macos/macho_loader.h"
-#include "../boot/boot_flow.h"
 #include "kernel_services.h"
 #include "console.h"
 #include "boot_parameters.h"
@@ -269,10 +267,6 @@ void __attribute__((no_stack_protector)) kmain(void) {
         serial_puts("[FB] native resolution accepted.\n");
     }
 
-    /* ── Boot splash: draw static frame now that FB is ready ────────── */
-    boot_splash_init();
-    boot_splash_step(5, "Initializing display...");
-
     /* ── VFS and /sys first: every device enumerated from here on appears in the driver model ── */
     ramfs_init();
     vfs_init();
@@ -292,25 +286,16 @@ void __attribute__((no_stack_protector)) kmain(void) {
     if (boot_parameters.mode_setting_disabled) serial_puts("[GPU] nomodeset: no GPU driver, the firmware framebuffer stays\n");
     else virtio_gpu_init();   /* no-op if no virtio-gpu device */
     gpu_identification_log_all();
-    boot_splash_step(10, "Detecting graphics adapter...");
 
     keyboard_initialize();
-    boot_splash_step(16, "Keyboard controller...");
 
     mouse_initialize();
     mouse_irq_enable();
-    boot_splash_step(22, "Mouse controller...");
-
-    boot_splash_step(28, "Process scheduler...");
 
     /* ── Syscall dispatch ───────────────────────────────────────────── */
     linux_syscall_init();
-    boot_splash_step(34, "Linux ELF personality...");
 
     nt_syscall_init();
-    boot_splash_step(40, "Windows PE personality...");
-
-    boot_splash_step(46, "Mounting virtual filesystem...");
 
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
     acpi_events_initialize();   /* the buttons are evdev nodes */
@@ -321,7 +306,6 @@ void __attribute__((no_stack_protector)) kmain(void) {
     cgroup_initialize();   /* after /sys and /proc: mounts /sys/fs/cgroup, adds /proc/self/cgroup */
     ramfs_mkdir(ramfs_root(), "run");   /* init creates /run/ocarina */
     ramfs_mkdir(ramfs_root(), "mnt");   /* volumes mount at /mnt/<device> */
-    boot_splash_step(52, "Device and proc filesystems...");
 
     /* ── Standard filesystem layout ─────────────────────────────── */
     vnode_t *lib_dir   = ramfs_mkdir(ramfs_root(), "lib");
@@ -348,7 +332,6 @@ void __attribute__((no_stack_protector)) kmain(void) {
         ramfs_create_file(etc_dir, "ld.so.conf",
             "/lib/x86_64-linux-gnu\n/lib64\n/usr/lib/x86_64-linux-gnu\n", 55);
     }
-    boot_splash_step(58, "File system layout...");
 
     module_directories_t module_directories = {
         .boot = boot_dir, .library = lib_gnu, .loader = lib64_dir,
@@ -356,7 +339,6 @@ void __attribute__((no_stack_protector)) kmain(void) {
     };
     boot_modules_install(&module_directories);
     boot_kernel_image_install(boot_dir);
-    boot_splash_step(66, "Loading shared libraries...");
 
     /* Storage and audio drivers sleep on their completion interrupts (see docs/drivers/storage.md). */
     ata_initialize();
@@ -369,16 +351,13 @@ void __attribute__((no_stack_protector)) kmain(void) {
     cpu_frequency_initialize();   /* after /sys exists and the CPUs are up */
     cpu_frequency_self_test();
     thermal_initialize();         /* after cpufreq: passive cooling clamps it; after the mounts: _CRT flushes them */
-    boot_splash_step(80, "Storage and audio...");
 
     /* ── Networking ─────────────────────────────────────────────────── */
     network_drivers_probe_all();
     net_init();
-    boot_splash_step(84, "Network stack...");
 
     /* ── Wayland compositor server ───────────────────────────────────── */
     wayland_init();
-    boot_splash_step(92, "Wayland compositor server...");
 
     if (boot_parameters.linux_drivers_disabled) serial_puts("[linux] driver compatibility layer disabled by command line\n");
     else if (linux_compatibility_initialize) linux_compatibility_initialize();
@@ -390,7 +369,6 @@ void __attribute__((no_stack_protector)) kmain(void) {
     serial_puts("[OcarinaOs] All subsystems ready.\n");
     stack_self_test_start();
     gpu_self_test_start();
-    boot_splash_step(100, "Starting userspace...");
 
     userspace_launch();
     kernel_services_start();

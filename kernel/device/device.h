@@ -115,6 +115,7 @@ typedef enum {
 /* The device's uevent variables, one "KEY=value\n" per line (the uevent file and the netlink message). */
 void device_uevent_environment(const device_t *device, text_t *environment);
 /* uevent.c: broadcasts a uevent; the uevent file's store; /sys/kernel/uevent_seqnum. */
+void device_uevent_send_extra(const device_t *device, device_action_t action, const char *extra);
 void device_uevent_send(const device_t *device, device_action_t action);
 int  device_uevent_store(void *object, const char *buffer, uint64_t length);
 void device_uevent_initialize(void);

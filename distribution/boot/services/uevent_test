@@ -1,1 +1,2 @@
 command=/boot/uevent_test
+description=Checking USB devices

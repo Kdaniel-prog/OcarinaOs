@@ -17,8 +17,11 @@
 #define STABLE_RUN_TIME          (10 * NANOSECONDS_PER_SECOND)   /* a run this long resets the restart delay */
 #define SHUTDOWN_GRACE_TIME      (5 * NANOSECONDS_PER_SECOND)
 #define EXECUTE_FAILED_STATUS    127
+#define SPLASH_HANDOFF_TIME      (2 * NANOSECONDS_PER_SECOND)   /* a splash still running then is killed */
+#define PROGRESS_LINE_LENGTH     128
 
 #define SYS_rt_sigprocmask  14
+#define SYS_dup2            33
 #define SYS_fork            57
 #define SYS_execve          59
 #define SYS_wait4           61
@@ -32,11 +35,13 @@
 #define SYS_getdents64      217
 #define SYS_clock_gettime   228
 #define SYS_openat          257
+#define SYS_pipe2           293
 
 #define AT_FDCWD            (-100)
 #define OPEN_READ_ONLY      0
 #define OPEN_WRITE_CREATE_TRUNCATE 01101   /* O_WRONLY | O_CREAT | O_TRUNC */
 #define OPEN_DIRECTORY      0200000
+#define OPEN_CLOSE_ON_EXECUTE 02000000
 #define ERROR_CHILD         10   /* ECHILD */
 #define SIGNAL_KILL         9
 #define SIGNAL_TERMINATE    15
@@ -59,6 +64,9 @@ typedef struct service {
     int              dependency_count;
     restart_policy_t restart;
     int              out_of_memory_protected;   /* the OOM killer never picks it (OOMScoreAdjust=-1000) */
+    int              draws_progress; /* progress=yes: the boot splash, reads progress lines on its standard input */
+    int              takes_display;  /* display=yes: starts only once the splash has left the screen */
+    const char      *description;    /* shown on the splash when the service starts */
     int32_t          pid;            /* 0 while not running */
     int              started;        /* ran at least once: services listing it in after= may start */
     uint64_t         started_at;
@@ -68,9 +76,17 @@ typedef struct service {
 
 typedef struct { int64_t seconds; int64_t nanoseconds; } time_value_t;
 
+typedef struct {
+    service_t *splash;             /* the progress=yes service while it runs, else NULL */
+    int        pipe_read, pipe_write;
+    int        started_count;
+    uint64_t   handoff_deadline;   /* 0 = none */
+} boot_progress_t;
+
 static service_t services[SERVICE_LIMIT];
 static int service_count;
 static int shutting_down;
+static boot_progress_t boot_progress = { NULL, -1, -1, 0, 0 };
 static char *const service_environment[] = { "XDG_RUNTIME_DIR=/tmp", "HOME=/", "PATH=/usr/bin:/bin", NULL };
 
 /* ── Small helpers ─────────────────────────────────────────────────────── */
@@ -131,6 +147,12 @@ static void service_parse_line(service_t *service, char *line) {
         service->dependency_count = split_words(line + 6, service->dependency_names, DEPENDENCY_LIMIT);
     } else if (str_eq(line, "oom_protect=yes")) {
         service->out_of_memory_protected = 1;
+    } else if (str_eq(line, "progress=yes")) {
+        service->draws_progress = 1;
+    } else if (str_eq(line, "display=yes")) {
+        service->takes_display = 1;
+    } else if (text_starts_with(line, "description=")) {
+        service->description = line + 12;
     } else if (text_starts_with(line, "restart=")) {
         const char *policy = line + 8;
         service->restart = str_eq(policy, "always") ? RESTART_ALWAYS :
@@ -247,12 +269,71 @@ static void out_of_memory_protect_self(void) {
 
 static void child_execute(const service_t *service) {
     if (service->out_of_memory_protected) out_of_memory_protect_self();
+    if (service->draws_progress) sc2(SYS_dup2, boot_progress.pipe_read, 0);
     uint64_t empty_mask = 0;
     sc4(SYS_rt_sigprocmask, SIGNAL_MASK_SET, &empty_mask, 0, sizeof(empty_mask));
     sc0(SYS_setsid);
     sc3(SYS_execve, service->arguments[0], service->arguments, service_environment);
     log_text("[init] cannot execute "); log_text(service->arguments[0]); log_text("\n");
     sys_exit(EXECUTE_FAILED_STATUS);
+}
+
+/* ── Boot progress on the splash ───────────────────────────────────────── */
+
+static void boot_progress_send(uint32_t percent, const char *text) {
+    char line[PROGRESS_LINE_LENGTH];
+    *u32_to_dec(line, percent) = '\0';
+    text_append(line, " ", sizeof(line));
+    text_append(line, text ? text : "", sizeof(line) - 1);
+    text_append(line, "\n", sizeof(line));
+    sys_write(boot_progress.pipe_write, line, str_len(line));
+}
+
+/* Each started service moves the bar; 100 % is left for boot_progress_finish. */
+static void boot_progress_report(const service_t *service) {
+    if (boot_progress.pipe_write < 0 || service->draws_progress) return;
+    boot_progress.started_count++;
+    boot_progress_send((uint32_t)(boot_progress.started_count * 100 / service_count), service->description);
+}
+
+static void service_start(service_t *service, uint64_t now);
+
+/* The splash starts before every other service, with the read end of the progress pipe as its standard input. */
+static void boot_progress_start(uint64_t now) {
+    service_t *splash = NULL;
+    for (int index = 0; index < service_count && !splash; index++) if (services[index].draws_progress) splash = &services[index];
+    int descriptors[2];
+    if (!splash || sc2(SYS_pipe2, descriptors, OPEN_CLOSE_ON_EXECUTE) < 0) return;
+    boot_progress.pipe_read = descriptors[0];
+    boot_progress.pipe_write = descriptors[1];
+    service_start(splash, now);
+    sys_close(boot_progress.pipe_read);
+    if (splash->pid > 0) { boot_progress.splash = splash; return; }
+    sys_close(boot_progress.pipe_write);
+    boot_progress.pipe_write = -1;
+}
+
+/* Every service that can start without the screen has started: 100 %, then the splash exits at end of file. */
+static void boot_progress_finish(uint64_t now) {
+    if (boot_progress.pipe_write < 0) return;
+    const char *text = NULL;
+    for (int index = 0; index < service_count && !text; index++) if (services[index].takes_display) text = services[index].description;
+    boot_progress_send(100, text);
+    sys_close(boot_progress.pipe_write);
+    boot_progress.pipe_write = -1;
+    if (boot_progress.splash) boot_progress.handoff_deadline = now + SPLASH_HANDOFF_TIME;
+}
+
+static void boot_progress_enforce_handoff(uint64_t now) {
+    if (!boot_progress.handoff_deadline || now < boot_progress.handoff_deadline) return;
+    boot_progress.handoff_deadline = 0;
+    if (!boot_progress.splash) return;
+    log_text("[init] the splash did not exit in time, killed\n");
+    sc2(SYS_kill, boot_progress.splash->pid, SIGNAL_KILL);
+}
+
+static int display_held(const service_t *service) {
+    return service->takes_display && boot_progress.splash;
 }
 
 static void service_start(service_t *service, uint64_t now) {
@@ -266,6 +347,7 @@ static void service_start(service_t *service, uint64_t now) {
     service->started_at = now;
     service->restart_at = 0;
     pid_file_write(service);
+    boot_progress_report(service);
 }
 
 static int dependencies_started(const service_t *service) {
@@ -282,7 +364,7 @@ static void services_start_ready(uint64_t now) {
         progress = 0;
         for (int index = 0; index < service_count; index++) {
             service_t *service = &services[index];
-            if (service->started || !dependencies_started(service)) continue;
+            if (service->started || display_held(service) || !dependencies_started(service)) continue;
             service_start(service, now);
             progress |= service->started;
         }
@@ -298,6 +380,11 @@ static void service_exited(service_t *service, int status, uint64_t now) {
     if (status & 0x7F) { log_text(" killed by signal "); log_number(status & 0x7F); }
     else { log_text(" exited with status "); log_number((status >> 8) & 0xFF); }
     log_text("\n");
+    if (service == boot_progress.splash) {
+        boot_progress.splash = NULL;
+        boot_progress.handoff_deadline = 0;
+        return;
+    }
     int failed = status != 0;
     if (shutting_down || service->restart == RESTART_NEVER || (service->restart == RESTART_ON_FAILURE && !failed)) return;
     if (now - service->started_at >= STABLE_RUN_TIME) service->restart_delay = RESTART_DELAY_FIRST;
@@ -325,8 +412,8 @@ static void services_restart_due(uint64_t now) {
     }
 }
 
-static uint64_t next_restart_time(void) {
-    uint64_t earliest = 0;
+static uint64_t next_wake_time(void) {
+    uint64_t earliest = boot_progress.handoff_deadline;
     for (int index = 0; index < service_count; index++) {
         uint64_t when = services[index].restart_at;
         if (when && (!earliest || when < earliest)) earliest = when;
@@ -377,12 +464,16 @@ void init_main(void) {
     sc4(SYS_rt_sigprocmask, SIGNAL_MASK_SET, &handled, 0, sizeof(handled));
     runtime_directories_create();
     services_load();
-    services_start_ready(monotonic_nanoseconds());
+    uint64_t now = monotonic_nanoseconds();
+    boot_progress_start(now);
+    services_start_ready(now);
+    boot_progress_finish(now);
     for (;;) {
-        int signal = signal_wait(handled, next_restart_time());
+        int signal = signal_wait(handled, next_wake_time());
         if (signal == SIGNAL_TERMINATE) system_shutdown();
-        uint64_t now = monotonic_nanoseconds();
+        now = monotonic_nanoseconds();
         children_reap(now);
+        boot_progress_enforce_handoff(now);
         services_restart_due(now);
         services_start_ready(now);
     }

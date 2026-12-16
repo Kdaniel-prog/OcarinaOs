@@ -36,8 +36,6 @@ kernel/drivers/usb/xhci.c|xhci_transfer_wait|parameters
 kernel/block/block.c|block_transfer_locked|parameters
 kernel/block/block.c|block_transfer|parameters
 kernel/block/partition.c|gpt_read_entries|parameters
-kernel/boot/boot_flow.c|draw_image_argb|parameters
-kernel/boot/boot_flow.c|draw_str|parameters
 kernel/core/main.c|kmain|lines
 kernel/drm/drm_virtgpu.c|commands_submit|parameters
 kernel/lib/blake2s.c|mix|parameters

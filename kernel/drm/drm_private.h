@@ -68,7 +68,7 @@ typedef struct gem_object {
 
 typedef struct {
     uint32_t id;
-    drm_file_t *owner;            /* NULL for the firmware framebuffer */
+    drm_file_t *owner;            /* NULL for firmware or after CLOSEFB */
     gem_object_t *object;         /* NULL for the firmware framebuffer */
     uint32_t resource_id;
     uint32_t width, height, pitch, pixel_format;
@@ -97,6 +97,7 @@ struct drm_file {
     struct drm_event_vblank events[DRM_EVENT_QUEUE_SIZE];
     uint32_t event_head;
     uint32_t event_count;
+    uint32_t reserved_events;
     linux_wait_queue_t event_queue;   /* woken when an event is queued */
 };
 
@@ -119,6 +120,9 @@ typedef struct {
     int64_t  (*object_open)(drm_file_t *file, gem_object_t *object);
     void     (*object_close)(drm_file_t *file, gem_object_t *object);
     void     (*object_free)(gem_object_t *object);
+    int      (*cursor)(uint32_t output, gem_object_t *image, const struct drm_mode_cursor2 *request);
+    uint32_t (*outputs)(drm_display_t *displays, int refresh);
+    int      (*output_set)(uint32_t output, uint32_t resource_id, const drm_rectangle_t *rectangle);
     int      (*scanout_set)(uint32_t resource_id, const drm_rectangle_t *rectangle);    /* resource 0 disables */
     int      (*framebuffer_flush)(const drm_framebuffer_t *framebuffer, const drm_rectangle_t *rectangle);
 } drm_driver_t;
@@ -171,6 +175,10 @@ int64_t drm_mode_atomic(drm_file_t *file, void *data);
 int64_t drm_mode_createpropblob(drm_file_t *file, void *data);
 int64_t drm_mode_destroypropblob(drm_file_t *file, void *data);
 int64_t drm_mode_getfb2(drm_file_t *file, void *data);
+void drm_hotplug_notify(void);
+void drm_file_deactivate(drm_file_t *file);
+int64_t drm_wait_vblank(drm_file_t *file, void *data);
+int64_t drm_mode_cursor(drm_file_t *file, void *data);
 void drm_mode_initialize(void);
 void drm_mode_file_release(drm_file_t *file);
 int64_t drm_mode_create_dumb(drm_file_t *file, void *data);
@@ -183,6 +191,7 @@ int64_t drm_mode_getencoder(drm_file_t *file, void *data);
 int64_t drm_mode_getconnector(drm_file_t *file, void *data);
 int64_t drm_mode_addfb(drm_file_t *file, void *data);
 int64_t drm_mode_addfb2(drm_file_t *file, void *data);
+int64_t drm_mode_closefb(drm_file_t *file, void *data);
 int64_t drm_mode_rmfb(drm_file_t *file, void *data);
 int64_t drm_mode_page_flip(drm_file_t *file, void *data);
 int64_t drm_mode_dirtyfb(drm_file_t *file, void *data);

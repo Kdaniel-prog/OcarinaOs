@@ -93,7 +93,8 @@ LINES
     boot_until "$directory/installed.log" "$INSTALL_TIMEOUT_SECONDS" "$directory/installed.expected" -- "${common[@]}" "$@"
     expect_line "$directory/installed.log" "[VFS] root on " "$variant installed: the kernel mounted the root partition as /"
     if [ -n "$partuuid" ] && grep -qF "(PARTUUID=$partuuid)" "$directory/installed.log"; then report PASS "$variant installed: root=PARTUUID= from the installer's boot entry picked the partition"; else report FAIL "$variant installed: root=PARTUUID= from the installer's boot entry picked the partition"; fi
-    expect_line "$directory/installed.log" "[init] started compositor" "$variant installed: init and its services run from the disk"
+    # the install-test service powers off before the splash hands the display to the compositor
+    expect_line "$directory/installed.log" "[init] started splash" "$variant installed: init and its services run from the disk"
     expect_line "$directory/installed.log" "OCARINA-INSTALL-PERSISTENT-FILE-OK" "$variant installed: the file written in the live session survived the reboot"
     expect_line "$directory/installed.log" "OCARINA-INSTALL-SECOND-BOOT-FILE-OK" "$variant installed: the installed system writes its root"
     expect_line "$directory/installed.log" "[ACPI] entering S5 (power off)" "$variant installed: power-off"

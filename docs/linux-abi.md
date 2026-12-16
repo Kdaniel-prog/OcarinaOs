@@ -33,7 +33,8 @@ script) and a FAT32 disk. `tools/test/linux_abi_test.c` is built with glibc `-st
 | `out_of_memory.c` | the OOM killer: badness, SIGKILL to the victim, the wait for its address space ([memory.md](memory.md#out-of-memory)) |
 | `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c`, `socket.h` | 16 KiB pipes (writes up to `PIPE_BUF` = 4096 bytes are atomic; the write end polls writable with 4096 bytes free, as on Linux); AF_UNIX stream sockets with `SCM_RIGHTS` (files tied to their message) and filesystem-bound names; generic socket syscalls that dispatch to a socket family ([Sockets](#sockets)) |
 | `inet_socket.c/h`, `tcp_socket.c`, `network_ioctl.c`, `rtnetlink_ipv6.c` | AF_INET and AF_INET6 families (UDP and raw, TCP) over `kernel/net`, `SIOCGIF*`/`SIOCSIF*` ioctls ([network-stack.md](network-stack.md)) |
-| `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create |
+| `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create and memfd seals ([memfd seals](#memfd-seals)) |
+| `signalfd.c/h` | signalfd/signalfd4 ([signalfd](#signalfd)) |
 | `reboot_syscalls.c` | reboot (restart, halt, power off, `LINUX_REBOOT_CMD_KEXEC`) and kexec_load with Linux's checks and errno values ([crash-capture.md](crash-capture.md)) |
 | `io_uring.c`, `io_uring_submit.c`, `io_uring_operations.c`, `io_uring_resources.c`, `io_uring_uapi.h` | io_uring_setup/enter/register, the shared rings, submission with links, the operations, fixed files and buffers (see [io_uring](#io_uring)) |
 | `time.c`, `system_syscalls.c` | clocks, nanosleep, clock setting and NTP adjustment; uname, sysinfo, per-process rlimits, getrandom (ChaCha20 generator, [security.md](security.md#random-numbers-sec-5)) |
@@ -349,7 +350,7 @@ timeouts still count in 10 ms ticks.
   timer. A write to one pipe wakes only that pipe's readers. Interrupt handlers and timer callbacks cannot take the
   kernel lock, so they call `linux_wait_queue_wake_deferred`: the queue goes on a spinlock-protected list that the
   services thread drains (`KERNEL_SERVICE_IO_NOTIFY`); an object whose queue may be on that list calls
-  `linux_wait_queue_destroy` before it is freed. There is no signalfd yet.
+  `linux_wait_queue_destroy` before it is freed.
 - **Poll tables** (Linux `poll_table`). `poll(file, table)` reports the ready mask and calls `poll_wait(table, queue)`
   for every queue it depends on. `poll`, `select` and blocking I/O use a `poll_set_t`: the first pass adds an entry
   (holding a file reference) on each registered queue, later passes only re-check, and the thread sleeps until an
@@ -526,11 +527,32 @@ names keep the name list. `unlink` removes the name only. Files passed with `SCM
 never arrive with an earlier or later request (wineserver relies on this); `read` and a receive without room for the
 control message close them (`MSG_CTRUNC`), `MSG_PEEK` installs new descriptors and leaves them queued.
 
+## signalfd
+`signalfd4` (289) and `signalfd` (282) follow Linux `fs/signalfd.c`. The mask must be 8 bytes; SIGKILL and SIGSTOP are
+dropped from it; fd `-1` makes a new file, a signalfd's fd gets the new mask, any other fd gives `EINVAL`. A read takes
+128-byte `struct signalfd_siginfo` records from the reading thread's pending set and then the process's shared set
+(`signal_dequeue`, the same code signal delivery uses), waits only for the first record and gives `EINVAL` below 128 bytes.
+Like Linux, readiness belongs to the process that reads or polls: each signalfd sits on the list of the last process that
+did (`linux_process_t.signalfds`), and `signal_send_thread`/`signal_send_process` wake only that process's signalfds whose
+mask holds the signal (`signalfd_notify`). The list is emptied when the process is freed. Checked by `OCARINA-ABI-SIGNALFD`.
+
+## memfd seals
+`fcntl` `F_ADD_SEALS` (1033) and `F_GET_SEALS` (1034) work on memfds (`VNODE_FLAG_SEALABLE`, seals in `vnode_t.seals`),
+as in Linux `mm/memfd.c`. A memfd starts with mode 0777 and `F_SEAL_SEAL` unless `MFD_ALLOW_SEALING` is given;
+`MFD_NOEXEC_SEAL` gives mode 0666 and `F_SEAL_EXEC`; `MFD_EXEC` with it is `EINVAL`. Adding seals needs a writable file
+(`EPERM`) and no `F_SEAL_SEAL`; `F_SEAL_EXEC` on a file with execute bits adds the write and size seals. The VFS enforces them:
+`vfs_write` refuses writes under `F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE` and past the end under `F_SEAL_GROW`, `vfs_truncate`
+refuses shrinking and growing, `vfs_set_attributes` refuses changing execute bits under `F_SEAL_EXEC`, all with `EPERM`.
+Shared file regions that may become writable count in `vnode_t.writable_mappings` (Linux `i_mmap_writable`, kept by
+`region_vnode_take`/`region_vnode_drop` in `address_space.c`), so `F_SEAL_WRITE` gives `EBUSY` while one exists. Under a write
+seal a writable shared `mmap` is `EPERM` and a read-only one cannot be made writable by `mprotect` (`EACCES`), as since
+Linux 6.7. Checked by `OCARINA-ABI-MEMFD-SEALS`.
+
 ## Known gaps
 - Sleeps use nanosecond deadlines, but poll/epoll/futex/timerfd timeouts round to 10 ms ticks. `CLOCK_REALTIME` starts
   from the CMOS clock. There is no vDSO, so `clock_gettime` is a syscall and takes the kernel lock.
 - Kernel-side AF_UNIX peers (the in-kernel Wayland server) are re-polled every tick.
-- No FIFOs (`mknod`, `mkfifo`), no hard links, no `signalfd`, no ptrace, only cgroup, UTS and IPC namespaces ([process-management.md](process-management.md#namespaces-namespacec-uts_namespacec-ipc_namespacec)), no `/proc/loadavg`.
+- No FIFOs (`mknod`, `mkfifo`), no hard links, no ptrace, only cgroup, UTS and IPC namespaces ([process-management.md](process-management.md#namespaces-namespacec-uts_namespacec-ipc_namespacec)), no `/proc/loadavg`.
 - Threads run on all CPUs, but kernel code runs under one kernel lock, so syscalls are serialized
   ([scheduler.md](scheduler.md)).
 
@@ -543,7 +565,7 @@ Not implemented here, and owned by other tickets: processes and namespaces, io_u
 - **`/proc`** still lacks per-process `smaps` and `mem`. The process directories expose `mountinfo` through a
   shared mount table until mount namespaces are available. See [process management](process-management.md).
 - **Files:** `link`/`linkat` (hard links), `mknod`/`mknodat` (FIFOs, which Wine and Steam create), `utimes`/`futimesat`/`utime`,
-  the xattr family (188-199, Wine's DOS attributes fall back to none), `openat2`, `signalfd`/`signalfd4`, `splice`/`tee`/`vmsplice`, `mincore`, `fadvise` has no
+  the xattr family (188-199, Wine's DOS attributes fall back to none), `openat2`, `splice`/`tee`/`vmsplice`, `mincore`, `fadvise` has no
   effect, `fallocate` reserves no space, flock and OFD locks exist, no `fanotify`, no `name_to_handle_at`.
 - **Mounts (needed by bubblewrap/pressure-vessel, owner: process/namespaces):** Mounting a block device works. Missing features include `umount2`, `pivot_root`, `chroot`,
   the new mount API (428-433), mount and user namespaces and `seccomp` (317). UTS and IPC support `unshare` and `setns`.
@@ -554,5 +576,5 @@ Not implemented here, and owned by other tickets: processes and namespaces, io_u
 - **Time and IPC:** `setitimer`/`getitimer`/`alarm`/`pause` (36-38, 34), POSIX timers (`timer_create` family 222-226), System V
   shared memory, semaphores and queues (29-31, 64-71; X11 MIT-SHM), `mbind`/`set_mempolicy`/`get_mempolicy` (237-239),
   `ioprio_*`, `sched_setattr`/`sched_getattr` (314/315), POSIX AIO (`io_setup` 206-210).
-- **Present and tested for games:** clone3, futex_waitv, PI futexes, `/dev/ntsync`, io_uring, cgroup v2, memfd, eventfd, timerfd,
+- **Present and tested for games:** clone3, futex_waitv, PI futexes, `/dev/ntsync`, io_uring, cgroup v2, memfd with seals, eventfd, timerfd, signalfd,
   epoll, SCM_RIGHTS and SCM_CREDENTIALS, `statx`, `statfs`, `sendfile`, `copy_file_range`, `fallocate`, `close_range`, 100,000+ descriptors.

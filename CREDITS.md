@@ -13,7 +13,7 @@ the row when they leave. The *About* page in Settings will show this list (phase
 | Linux ALSA and evdev user-space ABI (`<sound/asound.h>`, `<linux/input.h>` layouts and ioctl numbers), rewritten in `kernel/drivers/audio/alsa_uapi.h` and `kernel/drivers/input/evdev.c` | Binary compatibility with alsa-lib, PipeWire, SDL and libevdev | Linus Torvalds and the Linux contributors | GPL-2.0 WITH Linux-syscall-note |
 | Linux APEI ERST (`drivers/acpi/apei/erst.c`, `erst-pstore.c`, `apei-base.c`) and CPER record layout (`include/linux/cper.h`), rewritten in `kernel/vfs/pstore_erst.c` | ERST instruction interpreter and pstore record format, so a Linux kernel reads our crash records | Huang Ying, Intel Corp. and the Linux contributors | GPL-2.0-only |
 | [uACPI](https://github.com/uACPI/uACPI) 7.0.0 (vendored unchanged in `third_party/uacpi/`) | AML interpreter: ACPI namespace, PCI `_PRT` interrupt routing | Daniil Tatianin and the uACPI contributors | MIT |
-| UI font atlases `kernel/include/assets/fonts/font14.h`, `font22.h` | Kernel and early UI text | **Unknown source font; verify or re-bake from Inter before release** | to be checked |
+| [Inter](https://rsms.me/inter/) 4.1 Medium, its ASCII glyphs rasterized into `distribution/desktop/splash/splash_assets.h` by `tools/make_splash_assets.py` | Boot splash text | Rasmus Andersson | SIL OFL 1.1 |
 
 ## Fetched at build time, never committed
 | Component | Used for | Author | License |
@@ -23,7 +23,6 @@ the row when they leave. The *About* page in Settings will show this list (phase
 ## Build tools and tests only (not shipped)
 | Component | Used for | Author | License |
 |-----------|----------|--------|---------|
-| [stb_truetype](https://github.com/nothings/stb) | `tools/bakefont` glyph rasterizer | Sean Barrett | Public domain / MIT |
 | [BusyBox](https://busybox.net), [dosfstools](https://github.com/dosfstools/dosfstools), [mtools](https://www.gnu.org/software/mtools/) | Test disks in `make test` (Ubuntu packages) | their authors | GPL-2.0 / GPL-3.0 / GPL-3.0 |
 | [iw](https://wireless.docs.kernel.org/en/latest/en/users/documentation/iw.html), [libnl](https://github.com/thom311/libnl) | Step-14 Wi-Fi test disk in `make test` (Ubuntu packages) | Johannes Berg and contributors; Thomas Graf and contributors | ISC / LGPL-2.1 |
 | [hostapd and wpa_supplicant](https://w1.fi), [OpenSSL](https://www.openssl.org), with their Ubuntu runtime dependencies (D-Bus, systemd, pcsc-lite, libcap, libgcrypt, lz4, xz, zstd) | Step-14 Wi-Fi association test disk in `make test` (Ubuntu packages) | Jouni Malinen and contributors; the OpenSSL Project; their authors | BSD-3-Clause / Apache-2.0 / various free licenses |

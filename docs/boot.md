@@ -1,7 +1,7 @@
 # Boot: Limine entries and the kernel command line
 
 Code: `distribution/boot/limine.conf` (entries), `kernel/core/boot_parameters.c` (parser), `kmain` in `kernel/core/main.c` (what
-each parameter changes), `kernel/boot/boot_flow.c` (the boot splash drawn while drivers start).
+each parameter changes), `distribution/desktop/splash/` (the boot splash).
 
 ## Boot entries
 Limine shows a menu for 3 seconds, then boots the first entry.
@@ -17,6 +17,22 @@ The recovery entry loads only the kernel and busybox (module `sh`, so it is `/bo
 busybox in the other boots. `make iso` takes the static busybox from Ubuntu's `busybox-static` package
 (`tools/fetch_busybox.sh`, cached in `~/.cache/ocarina-os/packages`). The kernel starts userspace as soon as the drivers
 are up: there is no countdown, no kernel-drawn menu and no boot thread left running.
+
+## Boot splash
+The kernel draws nothing on the screen. The splash is a userspace service (`distribution/boot/services/splash`,
+`progress=yes`) that init starts before every other service ([init.md](init.md#boot-splash)). It maps `/dev/fb0`
+through the Linux fbdev ioctls (`FBIOGET_VSCREENINFO`, `FBIOGET_FSCREENINFO`), then draws the official logo tile, a
+blue-to-purple progress bar and the current step in 32 px Inter; screens 2000 px high or more get everything twice as
+large. It logs `[splash] logo and progress bar drawn`. Init sends it one line per started service
+(`<percent> <description>`) on its standard input; when everything that does not need the screen has started, init
+sends `100` and closes the pipe, the splash logs `[splash] boot progress finished` and exits, and only then does the
+compositor (`display=yes`) start. A splash still running 2 s later is killed. The splash covers the userspace part of
+the boot only: until init starts, the screen shows what the bootloader left there.
+
+The program has no libc (about 150 KiB). Its pictures are in the generated `splash_assets.h`:
+`python tools/make_splash_assets.py Inter-Medium.ttf` (Pillow; the TTF from the [Inter release](https://github.com/rsms/inter/releases))
+crops the tile and its glow from `docs/design/ocarina-logo-source.png`, fades the edge into the background colour,
+scales it to 320 px with a 256-colour palette, and rasterizes the printable ASCII glyphs of Inter Medium at 32 px.
 
 ## Recovery
 `recovery` starts no test programs and no desktop. The kernel attaches the system console to the screen and the
@@ -41,10 +57,10 @@ Linux does with unknown parameters.
 | `loglevel=N` | Only kernel messages with a level below N reach the consoles (the default shows all); the kernel log keeps every message ([logging.md](logging.md#consoles)) |
 | `root=DEVICE` | Logged only (`[BOOT] root=...`): the root file system stays the ramfs until the installer (INST-1) |
 | `recovery` | A shell on the screen instead of the desktop (see Recovery above) |
-| `ocarina.self_test=NAME` | Test boots only: `stack` corrupts a stack canary and overflows a kernel stack, `faults` makes NVMe and USB storage fail one command each ([testing.md](testing.md)) |
+| `ocarina.self_test=NAME` | Test boots only: `stack` corrupts a stack canary and overflows a kernel stack, `faults` makes NVMe and USB storage fail one command each ([testing.md](testing.md)), `gpu` runs the GPU checks on every display adapter ([drivers/gpu-testing.md](drivers/gpu-testing.md)) |
 
 ## Testing an entry
 `make boot-entry-iso ENTRY=<n> OUTPUT=<image>` builds an ISO from the staged `iso/` tree whose `limine.conf` boots
 entry n with no menu (`timeout: 0`, `default_entry: n`); run `make iso` first. Steps 19 and 20 of `make test` boot the safe
 mode and the recovery entry this way (see [testing.md](testing.md)). `make iso-<name>-self-test` builds the ISO whose
-first entry has the command line `ocarina.self_test=<name>`.
+first entry has the command line `ocarina.self_test=<name>`; `make iso-gpu-self-test` adds it to the recovery entry too, so the GPU results show on the screen of a PC without a serial port.

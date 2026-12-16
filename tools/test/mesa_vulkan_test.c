@@ -74,9 +74,20 @@ static int instance_and_device_create(renderer_t *renderer) {
         printf("[vulkan-test] no Vulkan device (result %d)\n", result);
         return 1;
     }
+    /* Prefer a real display adapter when a software ICD is also installed. */
     renderer->physical_device = physical_devices[0];
+    for (uint32_t index = 0; index < physical_device_count; index++) {
+        VkPhysicalDeviceProperties candidate;
+        vkGetPhysicalDeviceProperties(physical_devices[index], &candidate);
+        if (candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+            candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+            renderer->physical_device = physical_devices[index];
+            break;
+        }
+    }
     VkPhysicalDeviceProperties properties;
     vkGetPhysicalDeviceProperties(renderer->physical_device, &properties);
+    printf("[vulkan-test] selected %04x:%04x type=%u\n", properties.vendorID, properties.deviceID, properties.deviceType);
     printf("[vulkan-test] device: %s (Vulkan %u.%u)\n", properties.deviceName,
            VK_API_VERSION_MAJOR(properties.apiVersion), VK_API_VERSION_MINOR(properties.apiVersion));
 

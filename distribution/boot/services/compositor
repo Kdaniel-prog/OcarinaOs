@@ -1,3 +1,5 @@
 command=/boot/compositor
 restart=always
 oom_protect=yes
+description=Starting the desktop
+display=yes

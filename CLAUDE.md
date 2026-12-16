@@ -9,7 +9,7 @@ It must stay **light on RAM and CPU, the way Linux is**.
 Architecture: [docs/architecture.md](docs/architecture.md) (load the **`os-architecture` skill** before designing anything). UI: [docs/ui-design.md](docs/ui-design.md). Phases: [docs/roadmap.md](docs/roadmap.md). Open tickets: [docs/backlog.md](docs/backlog.md). Language choice: [docs/research/language-choice.md](docs/research/language-choice.md).
 
 ## Hard rules (owner, 2026-12-12)
-**Order: hardware first. No UI work until roadmap phases H1–H7 are done.**
+**Order (owner, 2026-12-16): UI work runs now, next to the hardware phases H1–H7.** First a new userspace Wayland compositor and the setup wizard drawn like `docs/design/setup-*-mockup.png`, then the desktop shell like `docs/design/desktop-mockup.png`. The old compositor and setup are deleted once the new ones boot.
 Load the **`clean-code` skill** before writing or reviewing code, and run its finish checklist before closing a task.
 0. **No abbreviated names.** Use `buffer`, not `buf`. Use `keyboard_initialize`, not `init_kbd`. The only exceptions are
    hardware/spec acronyms (GDT, IRQ, PCI…) and external ABI names (`sys_mmap`, `NtCreateFile`). See the skill for the full list.
@@ -55,8 +55,8 @@ and `[setup] framebuffer mapped, entering render loop`.
 ## Layout
 | Path | What |
 |------|------|
-| `distribution/boot/limine.conf` | Limine config: normal, safe mode and recovery entries ([docs/boot.md](docs/boot.md)); module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test`, `alsa_test` and `uevent_test`, found by name) |
-| `kernel/hal/` | cpu (GDT/IDT/syscall asm), display (fb, gfx, bga, virtio_gpu, fonts), input (PS/2, evdev registry `input/evdev.c`), usb (xHCI, HID parser, mass storage), storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA, virtio-snd, ALSA `/dev/snd`), net (Ethernet drivers, Wi-Fi detection). Support matrix: [docs/hardware.md](docs/hardware.md) |
+| `distribution/boot/limine.conf` | Limine config: normal, safe mode and recovery entries ([docs/boot.md](docs/boot.md)); module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test`, `alsa_test`, `uevent_test` and `splash`, found by name) |
+| `kernel/hal/` | cpu (GDT/IDT/syscall asm), display (fb, bga, virtio_gpu, software cursor, GPU identification and self-test), input (PS/2, evdev registry `input/evdev.c`), usb (xHCI, HID parser, mass storage), storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA, virtio-snd, ALSA `/dev/snd`), net (Ethernet drivers, Wi-Fi detection). Support matrix: [docs/hardware.md](docs/hardware.md) |
 | `kernel/core/main.c` | `kmain` init sequence; `boot_parameters.c` (kernel command line), `log.c` (kernel log ring, [docs/logging.md](docs/logging.md)), `console.c` (system console), `panic.c` (`kernel_panic`), `stack_protector.c` (canary, stack self-test) |
 | `kernel/mm`, `kernel/sched` | PMM/VMM/heap, guarded kernel stacks, user-memory helpers ([docs/security.md](docs/security.md)); SMP EEVDF scheduler with per-CPU run queues, tickless timers, kernel lock ([docs/scheduler.md](docs/scheduler.md)) |
 | `kernel/compatibility/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX, AF_INET socket families (`inet_socket.c`, `tcp_socket.c`), interface ioctls ([docs/linux-abi.md](docs/linux-abi.md)) |
@@ -70,8 +70,8 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `kernel/driver_compatibility/linux` | Linux driver shim (LinuxKPI-style, built against upstream Linux 6.18 headers, only `kernel_bridge.c` sees kernel headers; runs virtio-rng and the cfg80211/mac80211 Wi-Fi stack); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |
 | `kernel/net` | network stack: `core/` (interfaces incl. `lo`, timers, ARP/NDP neighbour cache, IPv4, IPv6 with SLAAC and DHCPv6, ICMP, raw, routing, DHCP, packet filter with connection tracking), `udp/`, `tcp/` (RFC 9293, SACK, CUBIC); the AF_INET socket families live in `kernel/compatibility/linux` ([docs/network-stack.md](docs/network-stack.md), drivers in [docs/drivers/network.md](docs/drivers/network.md)) |
 | `kernel/wayland` | in-kernel Wayland server: migration leftover, move it to the userspace compositor (U1) and then delete it |
-| `distribution/userspace/` | user programs: `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `alsa_test/` (ALSA smoke test), `uevent_test/` (USB hot-unplug uevent), `installer/` (`ocarina-install`: GPT, FAT32, ext4 formatters, [docs/installer.md](docs/installer.md)), `install_test/` (step 26 service), `libc/syscall.h` |
-| `tools/` | host tools (bakefont, limine binaries), `test/smoke_test.sh` |
+| `distribution/userspace/` | user programs: `splash/` (boot splash, [docs/boot.md](docs/boot.md#boot-splash)), `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `alsa_test/` (ALSA smoke test), `uevent_test/` (USB hot-unplug uevent), `installer/` (`ocarina-install`: GPT, FAT32, ext4 formatters, [docs/installer.md](docs/installer.md)), `install_test/` (step 26 service), `libc/syscall.h` |
+| `tools/` | host tools (limine binaries, `make_splash_assets.py`), `test/smoke_test.sh`, `gpu/` (QEMU GPU profiles, VFIO binding; `make test-gpu`, [docs/drivers/gpu-testing.md](docs/drivers/gpu-testing.md)) |
 
 GUI architecture: the kernel only exposes devices (`/dev/fb0`, evdev, shm, AF_UNIX). All drawing happens in userspace
 (compositor + client apps over `/run/ocarina/compositor.sock`). Never add new GUI code to the kernel.

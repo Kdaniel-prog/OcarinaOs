@@ -34,7 +34,7 @@ Mesa (virgl Gallium driver, venus Vulkan driver)   compositor / KMS clients
 /dev/dri/renderD128 ─────────── kernel/drm ─────────── /dev/dri/card0
    drm.c         core: drm_device, nodes, one drm_file per open file, ioctl dispatch, events
    drm_gem.c     GEM objects (reference counted), per-file handles, mmap offsets, PRIME
-   drm_mode.c    KMS: one CRTC/encoder/connector on the first scanout, dumb buffers, framebuffers
+   drm_mode.c    KMS: per-output CRTCs, encoders, connectors and planes, dumb buffers, framebuffers
    drm_virtgpu.c the virtio-gpu DRM driver: drm_driver_t table, driver ioctls, object callbacks
         │
 kernel/drivers/gpu/virtio/virtio_gpu.c   control queue on kernel/hal/bus/virtio.c, 2D + virgl 3D commands
@@ -49,7 +49,7 @@ kernel/drivers/gpu/virtio/virtio_gpu.c   control queue on kernel/hal/bus/virtio.
   not map it in the kernel; only userspace maps blobs placed in it (`[VGPU] ... host-visible memory` at boot).
 - **Features:** `VIRTIO_F_VERSION_1` and `VIRTIO_RING_F_INDIRECT_DESC` are required (QEMU offers both by default);
   `VIRTIO_GPU_F_VIRGL`, `F_EDID`, `F_RESOURCE_BLOB` and `F_CONTEXT_INIT` are used when the device offers them.
-- **Boot:** queries capsets (virgl only), the display info of scanout 0 and the EDID physical size. Then it creates
+- **Boot:** queries capsets (virgl only), all scanouts and the first EDID physical size. Then it creates
   resource 1, backs it with the firmware (GOP) framebuffer and scans it out. The resource is `pitch / 4` pixels wide,
   so host strides match the guest pitch.
 - **Commands:** `RESOURCE_CREATE_2D/3D`, `RESOURCE_ATTACH_BACKING` (one entry per run; the entry table follows the command in single pages of 256 entries, one descriptor each, as in Linux), `RESOURCE_UNREF`,
@@ -75,7 +75,9 @@ kernel/drivers/gpu/virtio/virtio_gpu.c   control queue on kernel/hal/bus/virtio.
   `VIRTGPU_WAIT` reports a buffer busy while another thread's transfer or submission using it runs. Asynchronous
   fences per ring are ticket GFX-3.
 
-The cursor queue is not used. A DRM cursor (`DRM_IOCTL_MODE_CURSOR` or a cursor plane) will bring it back.
+The second virtqueue carries UPDATE_CURSOR and MOVE_CURSOR. A 64×64 ARGB image is uploaded
+through a temporary 2D resource before the cursor queue consumes the update. The DMA command
+page stays allocated if the device times out. The firmware backend has no cursor queue.
 
 ## DRM device and driver (`kernel/drm`)
 Like Linux, the core works on a `drm_device_t` (the driver, the current master and the `GET_MAGIC` token map) and
@@ -107,7 +109,7 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 | `MODE_CREATE_LEASE`, `LIST_LESSEES`, `GET_LEASE`, `REVOKE_LEASE` | ❌ | `-EOPNOTSUPP` (master-only ones `-EACCES` for others) |
 | `GEM_CLOSE` | ✅ | |
 | `PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE` | 🟡 | dma-buf fd is a mappable vnode. Exported objects are pinned (see limits) |
-| `MODE_GETRESOURCES`, `GETCONNECTOR`, `GETENCODER`, `GETCRTC` | ✅ | CRTC 1, encoder 2, connector 3 (`VIRTUAL`); framebuffer ids start at 16 |
+| `MODE_GETRESOURCES`, `GETCONNECTOR`, `GETENCODER`, `GETCRTC` | ✅ | up to 16 VirtIO outputs, one fixed firmware output. Framebuffer IDs start at 16 |
 | `MODE_SETCRTC` | ✅ | any mode that fits the framebuffer; `fb_id = -1` keeps the current one; mode-less call disables |
 | `MODE_CREATE_DUMB`, `MAP_DUMB`, `DESTROY_DUMB` | ✅ | 32 bpp only (like virtio-gpu), 2D resource `B8G8R8X8`; like Linux, only the pitch and object size limit the dimensions |
 | `MODE_ADDFB`, `ADDFB2`, `RMFB` | ✅ | `XRGB8888`, `ARGB8888`, offset 0, no modifiers |
@@ -121,11 +123,14 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 | `VIRTGPU_TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST` | ✅ | fenced 3D transfers; 2D transfer without virgl, like Linux |
 | `VIRTGPU_CONTEXT_INIT` | 🟡 | capset id, ring count accepted; ring polling and debug name ignored. Venus contexts (capset 4) run in step 13 |
 | `VIRTGPU_RESOURCE_CREATE_BLOB` | 🟡 | `BLOB_MEM_GUEST`, `HOST3D`, `HOST3D_GUEST`; flags `USE_MAPPABLE`, `USE_SHAREABLE` (`USE_CROSS_DEVICE` → `-EINVAL`); the optional command stream is submitted first, as in Linux. Venus (`HOST3D`) runs in step 13 |
-| `MODE_GETPLANERESOURCES`, `GETPLANE`, `SETPLANE` | 🟡 | one full-screen primary plane, XRGB8888 and ARGB8888, integer source offsets, no scaling |
+| `MODE_GETPLANERESOURCES`, `GETPLANE`, `SETPLANE` | 🟡 | a full-screen primary and a software XRGB overlay per head. Integer source offsets, no scaling |
 | `MODE_GETFB`, `GETFB2` | ✅ | the master receives a fresh handle for GEM-backed buffers. Other clients and the boot buffer return metadata only |
 | `MODE_GETPROPERTY`, `OBJ_GETPROPERTIES`, mode blob creation, lookup and destruction | 🟡 | type, plane geometry, FB_ID, CRTC_ID, ACTIVE and MODE_ID. Up to 64 user mode blobs across clients |
-| `MODE_ATOMIC` | 🟡 | blocking single-output commits, TEST_ONLY, ALLOW_MODESET and flip events. NONBLOCK returns EOPNOTSUPP |
-| `CURSOR`, `WAIT_VBLANK`, syncobj ioctls | ❌ | missing |
+| `MODE_ATOMIC` | 🟡 | one output per transaction. TEST_ONLY, ALLOW_MODESET, NONBLOCK and flip events. Overlay updates use SETPLANE |
+| `MODE_CURSOR`, `MODE_CURSOR2` | 🟡 | VirtIO cursor queue only. Negative coordinates clamp to zero |
+| `WAIT_VBLANK` | 🟡 | software 60 Hz clock, relative and absolute waits, per-output events, NEXTONMISS |
+| `MODE_CLOSEFB` | 🟡 | relinquish ownership while retaining scanout until the last plane detaches. Pending commits can return EBUSY |
+| syncobj ioctls | ❌ | missing |
 
 ### Objects, files and locking
 Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
@@ -175,7 +180,7 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
   Linux. A full event queue (8 events) fails `PAGE_FLIP` with `ENOMEM` instead of losing the event. Timestamps use
   `CLOCK_MONOTONIC`.
 - **virgl contexts** are created lazily, as in Linux: on the first handle, transfer or submission, or by `CONTEXT_INIT`.
-  Every new handle is attached to the file's context with `CTX_ATTACH_RESOURCE`.
+  The first handle for a resource attaches it to the file's context. The last close detaches it.
 
 ## Device discovery (libdrm, Mesa)
 libdrm finds the GPU without udev: `drmGetNodeTypeFromFd` checks `st_rdev`, and `drmGetDevices2` walks `/sys`.
@@ -239,7 +244,7 @@ GPU test profiles, synthetic devices, VFIO passthrough of real cards and the AMD
 ## Limits
 - One seat: no logind-style seat switching or master revocation on VT switch (GFX-1).
 - A command that times out (30 s) disables the device; there is no device reset (GFX-3).
-- One scanout, no hardware cursor, no gamma, no vblank counter beyond page-flip events.
+- No physical retrace interrupt, gamma control, cross-output atomic transaction or hardware overlay.
 - `/sys` holds only the GPU's entries; the rest of COMPAT-2 (other devices, uevents) is open.
 
 ## Atomic KMS regression test
@@ -253,4 +258,21 @@ disables and restores the entire output, destroys the user blob and restores the
 Only advertised timings are accepted on the atomic path. The current mode is reported via a
 permanent timing blob, so deleting a user blob cannot invalidate scanout. Validation happens
 before programming the driver. On a flush failure the kernel attempts to restore the previous
-scanout. Completion events reflect synchronous driver completion, not a physical vblank.
+scanout. Blocking commits program the driver immediately. One nonblocking commit can be
+pending across the device. It holds references to the submitter and framebuffer owner, reserves
+event space and copies the mode before returning. The worker programs the display on a software
+frame boundary. A competing modeset may return EBUSY. Completion releases the reservation.
+An asynchronous backend error is logged and a completion event still releases the client.
+The clock uses monotonic time and scheduler ticks. It cannot guarantee tear-free output.
+
+Each output has a primary and a legacy overlay. The latter uses a private, memory-accounted
+shadow buffer for guest-backed frames. It copies an opaque rectangle without changing either
+client buffer. Disable the overlay before changing dimensions or switching to a host-only buffer.
+
+For a live connection test run `bash tools/test/drm_kms.sh --hotplug` with QEMU's D-Bus display,
+`dbus-run-session` and `gdbus`. The test uses an isolated bus and asks QEMU to connect an 800×600
+second head, displays a framebuffer there, disconnects it and checks the CRTC. After a connector
+query the worker checks VirtIO configuration events every 250 ms and sends a card change event
+with HOTPLUG=1. The default test enumerates two virtual connectors without requiring D-Bus.
+Both tests also exercise cursor transport on VirtIO, software vblank, nonblocking flips,
+overlay bounds and CLOSEFB retirement. They do not measure physical display timing.

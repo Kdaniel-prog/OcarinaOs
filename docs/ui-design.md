@@ -32,7 +32,7 @@ The toolkit is written in Rust (`tiny-skia` for 2D drawing, `fontdue` for glyph 
 ## Logo
 Official OcarinaOs logo: [design/ocarina-logo-source.png](design/ocarina-logo-source.png). It shows a glowing blue-purple
 ocarina on a rounded dark tile, 1672x941 with a dark background. It is used for the Start button on the taskbar, the boot
-splash and the setup wizard. In phase U1, crop it to the square tile and export the sizes the shell needs
+splash (done: `distribution/desktop/splash/`, [boot.md](boot.md#boot-splash)) and the setup wizard. In phase U1, crop it to the square tile and export the sizes the shell needs
 (16, 20, 24, 32, 48, 256 px, RGBA). The source stays here.
 
 ## Assets (open licenses)

@@ -75,7 +75,7 @@ The store, per-app permission prompts, Proton and Darling are planned components
 |------|-----|
 | The kernel does no drawing and has no GUI. It exposes devices only. | Crash isolation and low kernel footprint |
 | GUI, shell and apps are userspace processes. | Same as every modern OS |
-| The compositor speaks the **real Wayland protocol**. The old custom `distribution/desktop/compositor/proto.h` protocol and the in-kernel `kernel/wayland/` server are migration leftovers: move the Wayland server into the userspace compositor, then delete both. | Chrome (Ozone/Wayland), Firefox, GTK, Qt, SDL2 and Wine's `winewayland.drv` all work with no porting |
+| The compositor speaks the **real Wayland protocol**. The old custom `distribution/desktop/compositor/proto.h` protocol and the in-kernel `kernel/wayland/` server are migration leftovers: a new userspace compositor on upstream libwayland-server replaces them, then both are deleted ([compositor.md](compositor.md)). | Chrome (Ozone/Wayland), Firefox, GTK, Qt, SDL2 and Wine's `winewayland.drv` all work with no porting |
 | Device interfaces copy Linux (DRM ioctls, evdev structs, ALSA). | Mesa, libinput and SDL run unmodified |
 | Networking is in the kernel up to sockets. TLS and HTTP live in userspace libraries. | Same split as Linux. Browsers bring their own TLS |
 | Windows games go through Wine/Proton on the Linux ABI, not through a native Win32 rewrite. | ReactOS shows that a native rewrite takes decades |

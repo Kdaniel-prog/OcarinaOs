@@ -17,7 +17,7 @@ static const char *subsystem_of(const device_t *device) {
 }
 
 /* "ACTION@DEVPATH" then NUL-separated KEY=value pairs: ACTION, DEVPATH, SUBSYSTEM, the device's uevent lines, SEQNUM. */
-static uint32_t message_build(const device_t *device, device_action_t action, char *buffer) {
+static uint32_t message_build(const device_t *device, device_action_t action, char *buffer, const char *extra) {
     text_t text = { buffer, 0, UEVENT_BUFFER_SIZE, 0 };
     char path[SYSFS_PATH_MAX];
     text_t path_text = TEXT_INITIALIZER(path);
@@ -34,6 +34,10 @@ static uint32_t message_build(const device_t *device, device_action_t action, ch
     text_append(&text, subsystem_of(device));
     text_append(&text, "\n");
     device_uevent_environment(device, &text);
+    if (extra) {
+        text_append(&text, extra);
+        text_append(&text, "\n");
+    }
     text_append(&text, "SEQNUM=");
     text_append_decimal(&text, ++uevent_sequence_number);
     text_append(&text, "\n");
@@ -45,10 +49,14 @@ static uint32_t message_build(const device_t *device, device_action_t action, ch
 
 /* Devices without a bus or class send nothing, as Linux's dev_uevent_filter decides. */
 void device_uevent_send(const device_t *device, device_action_t action) {
+    device_uevent_send_extra(device, action, NULL);
+}
+
+void device_uevent_send_extra(const device_t *device, device_action_t action, const char *extra) {
     if (!subsystem_of(device)) return;
     char *buffer = kmalloc(UEVENT_BUFFER_SIZE);
     if (!buffer) return;
-    uint32_t length = message_build(device, action, buffer);
+    uint32_t length = message_build(device, action, buffer, extra);
     if (length) netlink_kobject_uevent_broadcast(buffer, length);
     kfree(buffer);
 }

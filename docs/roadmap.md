@@ -31,7 +31,7 @@ Limits to be honest about:
   VirtIO-GPU with Venus (Vulkan) / virgl, so games use the host GPU.
 
 ## Phases
-**Rule (owner, 2026-12-12): no UI work until the hardware phases H1–H7 are done.**
+**Rule (owner, 2026-12-16, replaces the 2026-12-12 hardware-first rule): UI work runs in parallel with H1–H7.** Order: a new Wayland compositor and the setup wizard (U1), then the desktop shell; both drawn like the mockups in `docs/design/`.
 
 | # | Phase | Key work | Unlocks |
 |---|-------|----------|---------|
@@ -80,7 +80,7 @@ headless boot check until its own phase. Order:
 3. The other kernel work: backlog wave E rows E1–E3 (users and processes, device discovery, ACPI and laptops) and GAP-1..GAP-8.
 4. INST-1 installer with a persistent root on disk (UEFI install and boot from disk done, [installer.md](installer.md); BIOS, swap, dual boot and the UI page remain).
 5. Real GPUs last (owner, 2026-12-13): GPU-5 fallback, GPU-0 lab, GPU-1 upstream DRM core, GPU-2 `amdgpu`, then GPU-3 and GPU-4.
-6. UI phases after H1–H7: U1 shell, U2 apps, U3 Steam and Linux games, U4 Windows games.
+6. UI phases, started 2026-12-16 next to the hardware work: U1 Wayland compositor, setup wizard and shell, U2 apps, U3 Steam and Linux games, U4 Windows games.
 
 ## Kernel and distributions (owner, 2026-12-13)
 See [architecture.md](architecture.md#kernel-and-distributions-owner-2026-12-13). Steps, after the review freeze:

@@ -82,6 +82,10 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
     if ((file->status_flags & O_ACCMODE) == O_WRONLY) return -EACCES;
     request.write_denied = map_type != MAP_PRIVATE && (file->status_flags & O_ACCMODE) != O_RDWR;
     if (request.write_denied && (protection & PROT_WRITE)) return -EACCES;
+    if (map_type != MAP_PRIVATE && (vn->seals & (VNODE_SEAL_WRITE | VNODE_SEAL_FUTURE_WRITE))) {
+        if (protection & PROT_WRITE) return -EPERM;
+        request.write_denied = 1;   /* Linux clears VM_MAYWRITE: mprotect cannot add PROT_WRITE later */
+    }
     /* GEM objects and dma-bufs have no private copy: Linux drm_gem_shmem_mmap refuses copy-on-write mappings. */
     int device_memory = vn->ops && (vn->ops->mmap_redirect || (vn->ops->page && !vn->ops->read));
     if (device_memory && map_type == MAP_PRIVATE) return -EINVAL;

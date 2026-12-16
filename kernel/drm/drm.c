@@ -87,7 +87,7 @@ void drm_file_put(drm_file_t *file) {
 }
 
 /* Last close: like Linux drm_file_free, framebuffers, handles and the context go; objects others hold stay alive. */
-static void drm_file_deactivate(drm_file_t *file) {
+void drm_file_deactivate(drm_file_t *file) {
     if (--file->active_count) return;
     if (drm_device.master == file) drm_device.master = NULL;
     if (file->magic) id_table_remove(&drm_device.magic_map, file->magic);
@@ -97,7 +97,7 @@ static void drm_file_deactivate(drm_file_t *file) {
     drm_file_put(file);
 }
 
-int drm_event_space_available(const drm_file_t *file) { return file->event_count < DRM_EVENT_QUEUE_SIZE; }
+int drm_event_space_available(const drm_file_t *file) { return file->event_count + file->reserved_events < DRM_EVENT_QUEUE_SIZE; }
 
 /* Callers check drm_event_space_available first (Linux drm_event_reserve_init fails the request with ENOMEM). */
 void drm_event_queue(drm_file_t *file, const struct drm_event_vblank *event) {
@@ -230,6 +230,10 @@ static const drm_ioctl_descriptor_t core_ioctls[] = {
     [DRM_IOCTL_NR(DRM_IOCTL_DROP_MASTER)]        = { DRM_IOCTL_DROP_MASTER,        drm_drop_master,        0 },
     [DRM_IOCTL_NR(DRM_IOCTL_PRIME_HANDLE_TO_FD)] = { DRM_IOCTL_PRIME_HANDLE_TO_FD, drm_prime_handle_to_fd, DRM_IOCTL_RENDER_ALLOW },
     [DRM_IOCTL_NR(DRM_IOCTL_PRIME_FD_TO_HANDLE)] = { DRM_IOCTL_PRIME_FD_TO_HANDLE, drm_prime_fd_to_handle, DRM_IOCTL_RENDER_ALLOW },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_CLOSEFB)] = { DRM_IOCTL_MODE_CLOSEFB, drm_mode_closefb, 0 },
+    [DRM_IOCTL_NR(DRM_IOCTL_WAIT_VBLANK)] = { DRM_IOCTL_WAIT_VBLANK, drm_wait_vblank, 0 },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_CURSOR)] = { DRM_IOCTL_MODE_CURSOR, drm_mode_cursor, DRM_IOCTL_MASTER },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_CURSOR2)] = { DRM_IOCTL_MODE_CURSOR2, drm_mode_cursor, DRM_IOCTL_MASTER },
     [DRM_IOCTL_NR(DRM_IOCTL_MODE_GETPROPERTY)] = { DRM_IOCTL_MODE_GETPROPERTY, drm_mode_getproperty, 0 },
     [DRM_IOCTL_NR(DRM_IOCTL_MODE_GETPROPBLOB)] = { DRM_IOCTL_MODE_GETPROPBLOB, drm_mode_getpropblob, 0 },
     [DRM_IOCTL_NR(DRM_IOCTL_MODE_GETFB)] = { DRM_IOCTL_MODE_GETFB, drm_mode_getfb, 0 },
@@ -362,6 +366,10 @@ static void device_node_create(vnode_t *dri_directory, const char *name, uintptr
 
 static const device_class_t drm_class = { .name = "drm", .node_directory = "dri" };
 static device_t card_device, render_device;
+
+void drm_hotplug_notify(void) {
+    device_uevent_send_extra(&card_device, DEVICE_ACTION_CHANGE, "HOTPLUG=1");
+}
 
 /* Linux layout: the driver's device (PCI function -> virtio0 for virtio-gpu) -> drm/{card0,renderD128}; libdrm walks it. */
 static int class_device_add(device_t *device, const char *name, uint32_t minor) {

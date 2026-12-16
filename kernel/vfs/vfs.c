@@ -93,6 +93,7 @@ static int attributes_apply(vnode_t *vnode, const vfs_attributes_t *attributes) 
 }
 
 int vfs_set_attributes(vnode_t *vnode, const vfs_attributes_t *attributes) {
+    if ((vnode->seals & VNODE_SEAL_EXEC) && ((attributes->permissions ^ vnode->permissions) & 0111)) return VFS_ERROR_NOT_PERMITTED;
     int result = attributes_apply(vnode, attributes);
     if (result == 0) vfs_notify_vnode(vnode, VFS_NOTIFY_ATTRIB);
     return result;
@@ -316,6 +317,8 @@ int64_t vfs_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
 int64_t vfs_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
     if (vnode->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
     if (!vnode->ops || !vnode->ops->write) return VFS_ERROR_BAD_FILE;
+    if (vnode->seals & (VNODE_SEAL_WRITE | VNODE_SEAL_FUTURE_WRITE)) return VFS_ERROR_NOT_PERMITTED;
+    if ((vnode->seals & VNODE_SEAL_GROW) && offset + length > vnode->size) return VFS_ERROR_NOT_PERMITTED;
     int64_t written = vnode->ops->write(vnode, buffer, offset, length);
     if (written > 0 && vnode->ops->read_page == page_cache_read_page) page_cache_write_through(vnode, offset, buffer, (uint64_t)written);
     return written;
@@ -517,6 +520,8 @@ int vfs_truncate(vnode_t *vnode, uint64_t size) {
     if (vnode->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
     if (!vnode->ops || !vnode->ops->truncate) return VFS_ERROR_INVALID;
     uint64_t old_size = vnode->size;
+    if ((size < old_size && (vnode->seals & VNODE_SEAL_SHRINK)) || (size > old_size && (vnode->seals & VNODE_SEAL_GROW)))
+        return VFS_ERROR_NOT_PERMITTED;
     int result = vnode->ops->truncate(vnode, size);
     if (result == 0 && size < old_size && vnode->ops->read_page == page_cache_read_page)
         page_cache_invalidate(vnode, size, old_size - size);

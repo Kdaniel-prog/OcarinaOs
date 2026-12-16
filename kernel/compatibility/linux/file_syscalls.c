@@ -377,6 +377,8 @@ static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
     case F_GETLK: case F_SETLK: case F_SETLKW:
     case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW:
         return file_lock_fcntl(table, (int)fd, (int)command, argument);
+    case F_ADD_SEALS: return memfd_add_seals(file, (uint32_t)argument);
+    case F_GET_SEALS: return memfd_get_seals(file);
     default:
         return -EINVAL;
     }

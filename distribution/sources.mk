@@ -51,6 +51,9 @@ ALSA_TEST_ELF  := distribution/userspace/alsa_test/alsa_test
 INIT_OBJS := distribution/services/init/start.o \
              distribution/services/init/init.o
 INIT_ELF  := distribution/services/init/init
+SPLASH_OBJS := distribution/desktop/splash/start.o \
+               distribution/desktop/splash/splash.o
+SPLASH_ELF  := distribution/desktop/splash/splash
 
 UEVENT_TEST_OBJS := distribution/userspace/uevent_test/start.o \
                     distribution/userspace/uevent_test/uevent_test.o
@@ -63,5 +66,5 @@ INSTALLER_ELF  := distribution/installer/installer
 INSTALL_TEST_OBJS := distribution/userspace/install_test/start.o distribution/userspace/install_test/install_test.o
 INSTALL_TEST_ELF  := distribution/userspace/install_test/install_test
 
-USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(INSTALL_TEST_OBJS) $(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS) $(UEVENT_TEST_OBJS) $(INSTALLER_OBJS))
+USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(INSTALL_TEST_OBJS) $(COMP_OBJS) $(SETUP_OBJS) $(TERM_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS) $(SPLASH_OBJS) $(UEVENT_TEST_OBJS) $(INSTALLER_OBJS))
 DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)

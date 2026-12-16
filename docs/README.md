@@ -7,10 +7,10 @@ Review and update this folder after every task.
 |-----|----------|
 | [architecture.md](architecture.md) | Layers, layer rules, Game Layer (Wine/Proton), networking, package manager |
 | [ui-design.md](ui-design.md) | Windows 11-style design system: tokens, fonts, icons, shell components |
+| [compositor.md](compositor.md) | U1 plan: new userspace Wayland compositor, UI toolkit, setup wizard and shell replacing the old desktop |
 | [design/](design/) | UI mockups (PNG), their HTML/CSS/JS source, Fluent UI System Icons (MIT) and one CC0 icon, listed in `icons/SOURCES.md`, the official logo source |
 | [claude-hardware-tasks.md](claude-hardware-tasks.md) | 40 hardware tasks, ownership and acceptance tests |
 | [drivers/sleep.md](drivers/sleep.md) | Linux task freezer, test instructions and remaining sleep requirements |
-| [drivers/gpu-testing.md](drivers/gpu-testing.md) | GPU test suite: QEMU profiles, synthetic devices, VFIO passthrough (RX 9070 steps), bare-metal test, AMD/NVIDIA/Intel compatibility matrix |
 | [drivers/i2c.md](drivers/i2c.md) | Laptop I2C controller and HID descriptor tests |
 | [hardware.md](hardware.md) | Hardware support matrix, driver priorities, GPU (AMD/NVIDIA/Intel) plan |
 | [drivers/storage.md](drivers/storage.md) | Block layer, ATA PIO, AHCI, NVMe, virtio-blk: design, interrupts, hot-unplug, limits |
@@ -19,10 +19,11 @@ Review and update this folder after every task.
 | [drivers/input.md](drivers/input.md) | evdev nodes per device, HID report descriptor parser and its Linux-style mapping |
 | [drivers/network.md](drivers/network.md) | Network interface layer, Ethernet drivers (e1000, e1000e, virtio-net, RTL8139, r8169, igc), what is untested |
 | [drivers/graphics.md](drivers/graphics.md) | VirtIO-GPU 2D/virgl 3D, `/dev/dri` DRM ABI coverage, Mesa plan, limits |
+| [drivers/gpu-testing.md](drivers/gpu-testing.md) | GPU test suite: QEMU profiles, synthetic devices, VFIO passthrough (RX 9070 steps), bare-metal test, AMD/NVIDIA/Intel compatibility matrix |
 | [drivers/linux-driver-compatibility.md](drivers/linux-driver-compatibility.md) | Linux driver compatibility layer (H7): shim architecture, API mapping, virtio-rng proof, DRM/Wi-Fi stage tickets, licensing |
 | [memory.md](memory.md) | Physical allocator, kernel heap, accounting tags, `/proc/meminfo`, heap debugging, leak test |
 | [security.md](security.md) | Kernel hardening: user-memory copy helpers and exception table, register-state checks, SMEP/SMAP/UMIP, their tests |
-| [init.md](init.md) | `/sbin/init` (PID 1): service files, restart policy, shutdown; reparenting, subreapers, PID 1 protection, `reboot(2)` |
+| [init.md](init.md) | `/sbin/init` (PID 1): service files, restart policy, boot splash progress, shutdown; reparenting, subreapers, PID 1 protection, `reboot(2)` |
 | [process-management.md](process-management.md) | Accounting, `/proc/<pid>`, job control, pseudoterminals and sessions, namespaces (UTS, IPC, `setns`, nsfs), resource limits |
 | [linux-abi.md](linux-abi.md) | Linux personality: syscall coverage, threads, signals, memory, blocking primitive, known gaps |
 | [filesystems.md](filesystems.md) | VFS (vnodes, dentry cache, open files), ramfs/devfs/procfs, ext4 (read-write, journal), FAT16/32 and exFAT (read-write), NTFS (read-only), partitions and disk mounting, durability, test autostart |
@@ -30,11 +31,12 @@ Review and update this folder after every task.
 | [crash-capture.md](crash-capture.md) | Kernel panic path, pstore (`efi_pstore`, `ramoops`, `/sys/fs/pstore`), `/proc/sysrq-trigger`, `kexec_load` and `reboot(2)`, what is left |
 | [logging.md](logging.md) | Kernel panics (registers, call trace, symbol table, panic screen), fatal user faults, NMI, sysrq |
 | [testing.md](testing.md) | `make test` smoke tests: what they check, rules; `make analyze` static analysis, the UBSAN kernel, fuzzing |
-| [boot.md](boot.md) | Limine boot entries (normal, safe mode, recovery), kernel command line parameters, testing one entry |
+| [boot.md](boot.md) | Limine boot entries (normal, safe mode, recovery), the userspace boot splash, kernel command line parameters, testing one entry |
 | [logging.md](logging.md) | Kernel log ring, serial and screen consoles, `/dev/kmsg` and `syslog(2)`, the system console, kernel panics and fatal faults |
 | [drivers/platform.md](drivers/platform.md) | ACPI, LAPIC/IOAPIC, interrupt vectors, MSI/MSI-X/INTx API for drivers, kernel services thread, ECAM, SMP bring-up, spinlocks, wait queues, idle |
 | [scheduler.md](scheduler.md) | EEVDF scheduler on all CPUs, kernel lock, TLB shootdown, tickless timers and clock, lock order, CPU offline design |
 | [roadmap.md](roadmap.md) | Goal, strategy for running Windows/Linux games, phase plan |
 | [backlog.md](backlog.md) | What is still missing, as agent-sized tickets in waves (leaks, performance, hardware), quality bar, AI datacenter edition idea |
 | [research/language-choice.md](research/language-choice.md) | C vs Rust vs Zig vs C++ for the kernel and userspace |
+| [research/hardware-audit-2026-12-16.md](research/hardware-audit-2026-12-16.md) | Hardware and architecture audit: hardware checklist, sleep gaps, folder layout and the proposed HW-01..HW-12 order |
 | [review/2026-12-13-code-review.md](review/2026-12-13-code-review.md) | Code review of the kernel at `9b3b39e`: bugs ranked by severity, algorithms, clean code, architecture, proposed REV tickets |

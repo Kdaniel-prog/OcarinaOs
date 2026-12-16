@@ -1,6 +1,6 @@
 /* kernel/drivers/input/mouse.c — PS/2 mouse driver (IRQ12) plus the shared motion path (USB HID feeds it too). */
 #include "mouse.h"
-#include "drivers/gpu/gfx.h"
+#include "drivers/gpu/software_cursor.h"
 #include "drivers/gpu/fb.h"
 #include "cpu/idt.h"
 #include "cpu/port_io.h"
@@ -89,7 +89,7 @@ static void mouse_handle_motion(int32_t delta_x, int32_t delta_y, uint8_t new_bu
     buttons  = new_buttons & 0x07;
     cursor_x = clamp_to_range(cursor_x + delta_x, screen_width);
     cursor_y = clamp_to_range(cursor_y + delta_y, screen_height);
-    gfx_cursor_move((int)cursor_x, (int)cursor_y);
+    software_cursor_move((int)cursor_x, (int)cursor_y);
 
     uint8_t pressed = (uint8_t)(buttons & ~previous_buttons);
     if (pressed) {
@@ -171,7 +171,7 @@ void mouse_initialize(void) {
 
     cursor_x = (int32_t)fb_get_width()  / 2;
     cursor_y = (int32_t)fb_get_height() / 2;
-    gfx_cursor_init((int)cursor_x, (int)cursor_y);
+    software_cursor_initialize((int)cursor_x, (int)cursor_y);
 
     serial_puts("[Mouse] PS/2 mouse initialized.\n");
 }

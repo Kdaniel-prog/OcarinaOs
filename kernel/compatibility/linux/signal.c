@@ -1,4 +1,5 @@
 #include "task.h"
+#include "signalfd.h"
 #include "cgroup.h"
 #include "io_uring.h"
 #include "cpu/idt.h"
@@ -239,8 +240,10 @@ int signal_send_thread(linux_thread_t *thread, int signal, const signal_informat
     prepare_signal(thread->process, signal);
     if (signal_ignored(thread, signal)) return 0;
     int result = pending_add(&thread->pending, thread->process, signal, information);
-    if (result == 0) wake_for_signal(thread);
-    return result;
+    if (result < 0) return result;
+    wake_for_signal(thread);
+    signalfd_notify(thread->process, signal);
+    return 0;
 }
 
 /* The thread group leader (tid == pid) while it lives, else any live thread: Linux checks the leader's mask for kill(). */
@@ -260,6 +263,7 @@ int signal_send_process(linux_process_t *process, int signal, const signal_infor
     if (!leader || signal_ignored(leader, signal)) return 0;
     int result = pending_add(&process->shared_pending, process, signal, information);
     if (result < 0) return result;
+    signalfd_notify(process, signal);
     for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
         linux_thread_t *linux = thread->linux_thread;
         if (thread->state == THREAD_DEAD || (linux->blocked_signals & SIGNAL_BIT(signal))) continue;
@@ -285,7 +289,7 @@ static int next_signal(uint64_t candidates) {
     return __builtin_ctzll(candidates) + 1;
 }
 
-static int dequeue_signal(linux_thread_t *thread, uint64_t allowed, signal_information_t *information) {
+int signal_dequeue(linux_thread_t *thread, uint64_t allowed, signal_information_t *information) {
     uint64_t own = thread->pending.mask & allowed;
     signal_pending_t *source = own ? &thread->pending : &thread->process->shared_pending;
     uint64_t candidates = source->mask & allowed;
@@ -442,7 +446,7 @@ static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int fro
         if (thread->killed || process->group_exiting) linux_thread_exit(process->group_exit_status);
         signal_information_t information;
         uint64_t allowed = ~(thread->blocked_signals & ~UNBLOCKABLE_SIGNALS);
-        int signal = dequeue_signal(thread, allowed, &information);
+        int signal = signal_dequeue(thread, allowed, &information);
         if (!signal) break;
         struct kernel_sigaction *action = action_of(process, signal);
         if (action->sa_handler == SIG_IGN) continue;
@@ -702,7 +706,7 @@ static int64_t end_timed_wait(linux_thread_t *thread, int64_t result) {
 static int64_t wait_for_signal(linux_thread_t *thread, uint64_t set, uint64_t deadline_tick, uint64_t information_address) {
     for (;;) {
         signal_information_t information;
-        int signal = dequeue_signal(thread, set, &information);
+        int signal = signal_dequeue(thread, set, &information);
         if (!signal) {
             int result = linux_sleep(deadline_tick);
             if (result == WAIT_TIMED_OUT) return -EAGAIN;

@@ -83,6 +83,7 @@ typedef struct linux_process {
     struct io_uring_task   *io_uring_task;     /* io_uring requests it submitted; NULL until the first */
     signal_handlers_t      *signal_handlers;
     signal_pending_t        shared_pending;
+    struct signalfd        *signalfds;         /* the signalfds this process last read or polled (signalfd.c) */
     linux_wait_queue_t      child_events;      /* wait4 sleepers */
     linux_wait_queue_t      vfork_waiters;
     linux_wait_queue_t      thread_released;   /* the reaper freed one of the threads (execve waits here) */
@@ -204,6 +205,8 @@ int              signal_send_thread(linux_thread_t *thread, int signal, const si
 int              signal_send_process(linux_process_t *process, int signal, const signal_information_t *information);
 /* Frees the queued real-time instances (thread or process teardown). */
 void             signal_pending_clear(signal_pending_t *pending);
+/* Takes the next pending signal in allowed: the thread's own first, then the process's; 0 when none. */
+int              signal_dequeue(linux_thread_t *thread, uint64_t allowed, signal_information_t *information);
 /* Shutdown fallback: sends signal to every live process, as from the kernel (SI_KERNEL). */
 void             signal_send_all_processes(int signal);
 /* Kernel-originated signal to every member of a process group (the terminal driver's SIGINT, SIGHUP, SIGWINCH). */
@@ -265,6 +268,9 @@ void linux_register_time_syscalls(syscall_fn_t *table);
 void linux_register_poll_syscalls(syscall_fn_t *table);
 void linux_register_socket_syscalls(syscall_fn_t *table);
 void linux_register_event_syscalls(syscall_fn_t *table);
+/* fcntl F_ADD_SEALS and F_GET_SEALS on a memfd (event_syscalls.c). */
+int64_t memfd_add_seals(open_file_t *file, uint32_t seals);
+int64_t memfd_get_seals(open_file_t *file);
 void linux_register_filesystem_syscalls(syscall_fn_t *table);
 void linux_register_system_syscalls(syscall_fn_t *table);
 void linux_register_reboot_syscalls(syscall_fn_t *table);

@@ -1,7 +1,7 @@
 # Init (PID 1) and services
 
 The kernel starts exactly one Linux program: `/sbin/init`, or the path given by `init=` on the kernel command line
-(like Linux). It starts after the boot splash, as PID 1 (`process_create_init` reserves the ID). If it cannot be
+(like Linux). It starts once the drivers are up, as PID 1 (`process_create_init` reserves the ID). If it cannot be
 started, or if it ever exits, the kernel prints `[init] ...: kernel panic` and halts, as Linux does.
 The NT and Mach demo modules (`wintest`, `mactest`) are the one exception: `execve` has no PE or Mach-O loader, so
 `kmain` still starts them itself.
@@ -35,9 +35,24 @@ One file per service in `distribution/boot/services/`, installed as `/etc/ocarin
 | `command=` | Absolute path and up to 7 arguments, separated by spaces (required) |
 | `after=` | Up to 4 service names that must have started first |
 | `restart=` | `never` (default), `on-failure` (exit status not 0, or killed by a signal), `always` |
+| `oom_protect=yes` | The OOM killer never picks it (`oom_score_adj` -1000) |
+| `description=` | Text the splash shows when the service starts, for example `Starting the desktop` |
+| `progress=yes` | The boot splash: started first, reads the progress lines (see below); never restarted |
+| `display=yes` | Takes over the screen: starts only after the splash has exited |
 
-Shipped services: `hello`, `drm_test`, `alsa_test` (run once), `compositor` (`restart=always`) and `setup`
-(`after=compositor`, `restart=on-failure`); `installer` (idle unless the boot entry has `ocarina.install=`, [installer.md](installer.md)).
+Shipped services: `splash` (`progress=yes`), `hello`, `drm_test`, `alsa_test`, `uevent_test` (run once), `compositor`
+(`restart=always`, `display=yes`) and `setup` (`after=compositor`, `restart=on-failure`); `installer` (idle unless the
+boot entry has `ocarina.install=`, [installer.md](installer.md)).
+
+## Boot splash
+Init opens a pipe (`O_CLOEXEC`) and starts the `progress=yes` service first, with the read end as its standard input.
+Every other service that starts writes one line, `<percent> <description>`: the percent is the number of started
+services over all services, so it stays below 100. Services without `description=` move the bar and keep the text.
+Once everything that can start without the screen has started, init writes `100` with the first `display=yes`
+service's description and closes the pipe; the splash exits at end of file. `display=yes` services, and the services
+that list them in `after=`, wait until the splash has been reaped. If it is still running 2 s after the pipe closed,
+init logs `[init] the splash did not exit in time, killed` and kills it. A boot without a splash service, or one whose
+splash fails to start, starts the display services at once. What the splash draws: [boot.md](boot.md#boot-splash).
 
 The test-only boot entry (`make iso-test` builds `ocarina-test.iso`; the UBSAN ISO does the same) adds
 `tools/test/autostart.service`, which runs `/mnt/sda/ocarina-autostart` from the test disk. The release ISO has no

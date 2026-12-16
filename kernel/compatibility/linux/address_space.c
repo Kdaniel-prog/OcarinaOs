@@ -200,11 +200,24 @@ static int limits_allow(const address_space_t *space, const memory_region_t *sha
     return !region_is_data(shape) || within_limit(space->data_bytes, added, space->limits.data);
 }
 
+/* A shared file region that may write counts in vnode->writable_mappings, which F_SEAL_WRITE needs at 0 (Linux i_mmap_writable). */
+static void region_vnode_take(memory_region_t *region) {
+    if (!region->vnode) return;
+    vnode_retain(region->vnode);
+    if (region->kind == REGION_FILE_SHARED && !region->write_denied) region->vnode->writable_mappings++;
+}
+
+static void region_vnode_drop(memory_region_t *region) {
+    if (!region->vnode) return;
+    if (region->kind == REGION_FILE_SHARED && !region->write_denied) region->vnode->writable_mappings--;
+    vnode_release(region->vnode);
+}
+
 static memory_region_t *region_duplicate(const memory_region_t *source) {
     memory_region_t *copy = slab_allocate(&region_cache);
     if (!copy) return NULL;
     *copy = *source;
-    if (copy->vnode) vnode_retain(copy->vnode);
+    region_vnode_take(copy);
     return copy;
 }
 
@@ -227,7 +240,7 @@ static int region_split(address_space_t *space, memory_region_t *region, uint64_
 }
 
 static void region_free(memory_region_t *region) {
-    vnode_release(region->vnode);
+    region_vnode_drop(region);
     kfree(region);
 }
 
@@ -722,7 +735,7 @@ static memory_region_t *region_from_request(const region_request_t *request, uin
     if (region->grows_down) region->range.guard_below = USER_STACK_GUARD_GAP;
     region->no_reserve = request->no_reserve && overcommit_memory != OVERCOMMIT_NEVER;
     region->committed = (uint8_t)region_commits(region);
-    if (region->vnode) vnode_retain(region->vnode);
+    region_vnode_take(region);
     return region;
 }
 

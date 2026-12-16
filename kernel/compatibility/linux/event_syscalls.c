@@ -12,6 +12,10 @@ extern volatile uint64_t tick_count;
 #define TFD_CLOEXEC           O_CLOEXEC
 #define TFD_NONBLOCK          O_NONBLOCK
 #define MFD_ALLOW_SEALING     2
+#define MFD_NOEXEC_SEAL       8
+#define MFD_EXEC              0x10
+#define MEMFD_PERMISSIONS     0777   /* like Linux; MFD_NOEXEC_SEAL drops the execute bits */
+#define EXECUTE_BITS          0111
 #define MEMFD_NAME_MAX        249
 #define MEMFD_PREFIX          "/memfd:"
 #define NANOSECONDS_PER_TICK  10000000LL
@@ -216,7 +220,8 @@ static int64_t sys_timerfd_gettime(int64_t fd, uint64_t value_address) {
 /* ── memfd_create ────────────────────────────────────────────────────── */
 
 static int64_t sys_memfd_create(uint64_t name_address, uint64_t flags) {
-    if (flags & ~(uint64_t)(MFD_CLOEXEC | MFD_ALLOW_SEALING)) return -EINVAL;
+    if (flags & ~(uint64_t)(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC)) return -EINVAL;
+    if ((flags & MFD_NOEXEC_SEAL) && (flags & MFD_EXEC)) return -EINVAL;
     char name[MEMFD_NAME_MAX + 1];
     int64_t length = copy_string_from_user(name, name_address, sizeof(name));
     if (length < 0) return -EFAULT;
@@ -226,11 +231,32 @@ static int64_t sys_memfd_create(uint64_t name_address, uint64_t flags) {
     string_copy(path + sizeof(MEMFD_PREFIX) - 1, name, sizeof(path) - sizeof(MEMFD_PREFIX) + 1);
     vnode_t *vn = ramfs_create_anonymous_file();
     if (!vn) return -ENOMEM;
+    vn->flags |= VNODE_FLAG_SEALABLE;
+    vn->permissions = (flags & MFD_NOEXEC_SEAL) ? MEMFD_PERMISSIONS & ~EXECUTE_BITS : MEMFD_PERMISSIONS;
+    vn->seals = (flags & MFD_NOEXEC_SEAL) ? VNODE_SEAL_EXEC : (flags & MFD_ALLOW_SEALING) ? 0 : VNODE_SEAL_SEAL;
     open_file_t *file;
     int result = open_file_from_vnode(vn, path, O_RDWR, &file);
     vnode_release(vn);
     if (result < 0) return result;
     return fd_install(linux_current_process()->files, file, 0, (flags & MFD_CLOEXEC) != 0);
+}
+
+/* Linux memfd_add_seals: on a file open for writing, before F_SEAL_SEAL; F_SEAL_WRITE needs no writable shared mapping. */
+int64_t memfd_add_seals(open_file_t *file, uint32_t seals) {
+    vnode_t *vnode = file->vnode;
+    if (!vnode || !(vnode->flags & VNODE_FLAG_SEALABLE) || (seals & ~(uint32_t)VNODE_SEALS_ALL)) return -EINVAL;
+    if ((file->status_flags & O_ACCMODE) == O_RDONLY) return -EPERM;
+    if (vnode->seals & VNODE_SEAL_SEAL) return -EPERM;
+    if ((seals & VNODE_SEAL_EXEC) && (vnode->permissions & EXECUTE_BITS))
+        seals |= VNODE_SEAL_SHRINK | VNODE_SEAL_GROW | VNODE_SEAL_WRITE | VNODE_SEAL_FUTURE_WRITE;
+    if ((seals & VNODE_SEAL_WRITE) && !(vnode->seals & VNODE_SEAL_WRITE) && vnode->writable_mappings) return -EBUSY;
+    vnode->seals |= (uint8_t)seals;
+    return 0;
+}
+
+int64_t memfd_get_seals(open_file_t *file) {
+    vnode_t *vnode = file->vnode;
+    return vnode && (vnode->flags & VNODE_FLAG_SEALABLE) ? vnode->seals : -EINVAL;
 }
 
 void linux_register_event_syscalls(syscall_fn_t *table) {

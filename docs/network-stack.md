@@ -120,10 +120,9 @@ Boot log: `[DHCP] eth0 (e1000): IP=10.0.2.15/24 gateway 10.0.2.2 lease 86400 s`;
 `INIT-REBOOT, requesting 10.0.2.15` and `confirmed, IP=...`.
 
 `network_shutdown()` (`net.c`) sends a DHCPRELEASE for every bound lease (RFC 2131 table 5: unicast to the server,
-`ciaddr` set, options 53, 61 and 54 only) and flushes the transmit queues. The only reboot path today,
-`reboot_to_firmware_setup` in `kernel/boot/boot_flow.c`, calls it after `vfs_sync_all`. Left for PWR-2: a `reboot(2)`
-syscall and the ACPI poweroff and reboot sequence must call `network_shutdown()` too, and should wait for the driver
-ring to drain; a server whose MAC is not in the ARP cache gets no release, since the reset does not wait for ARP.
+`ciaddr` set, options 53, 61 and 54 only) and flushes the transmit queues. `system_power_down`
+(`kernel/power/system_power.c`), which `reboot(2)` and the ACPI power button reach, calls it before `vfs_sync_all`. It
+does not wait for the driver ring to drain; a server whose MAC is not in the ARP cache gets no release, since the reset does not wait for ARP.
 
 The boot self-test runs the client against a scripted server on a private interface (4 s lease, T1 2 s, T2 3 s),
 then leases again and releases. It prints `[DHCP] self-test: unicast renewal at T1, renewed, lease expired, released`.

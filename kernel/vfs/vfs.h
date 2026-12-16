@@ -137,6 +137,16 @@ typedef struct vnode_ops {
 #define VNODE_FLAG_RELEASE_PENDING   0x2    /* release operation running; see vnode_release_finish */
 #define VNODE_FLAG_MODE_SET          0x4    /* permissions hold the real mode bits, even 0 */
 #define VNODE_FLAG_UNCACHED_NAMES    0x8    /* dynamic entries such as /proc/<pid> bypass both positive and negative caching */
+#define VNODE_FLAG_SEALABLE          0x10   /* a memfd: fcntl F_ADD_SEALS and F_GET_SEALS work on it */
+
+/* File seals, the values of Linux F_SEAL_* (memfd_create(2)); vfs_write, vfs_truncate and mmap enforce them. */
+#define VNODE_SEAL_SEAL          0x01   /* no more seals */
+#define VNODE_SEAL_SHRINK        0x02
+#define VNODE_SEAL_GROW          0x04
+#define VNODE_SEAL_WRITE         0x08   /* added only while no shared mapping may write */
+#define VNODE_SEAL_FUTURE_WRITE  0x10   /* existing writable mappings keep writing, nothing new may */
+#define VNODE_SEAL_EXEC          0x20   /* the execute bits never change */
+#define VNODE_SEALS_ALL          0x3F
 
 /* In-memory inode: one per filesystem object, freed by its filesystem after the last vnode_release. */
 typedef struct vnode {
@@ -144,6 +154,7 @@ typedef struct vnode {
     uint16_t        flags;          /* VNODE_FLAG_* */
     uint16_t        type;           /* VFS_TYPE_* */
     uint16_t        permissions;    /* rwx bits (07777), 0 without VNODE_FLAG_MODE_SET = filesystem default */
+    uint8_t         seals;          /* VNODE_SEAL_* */
     uint32_t        link_count;
     uint64_t        size;           /* bytes (0 for devices) */
     uint64_t        inode_number;
@@ -157,6 +168,7 @@ typedef struct vnode {
     void           *page_tree;      /* page_cache.c: radix tree of this vnode's cached pages */
     struct cached_page *dirty_pages;    /* page_cache.c: this vnode's pages a mapping wrote */
     uint8_t         page_tree_height;   /* 0: page_tree is the page at index 0 itself */
+    uint32_t        writable_mappings;  /* shared mappings that may write (Linux i_mmap_writable) */
 } vnode_t;
 
 typedef struct mount {

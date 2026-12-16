@@ -27,6 +27,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
@@ -124,6 +125,16 @@
 #define EXTEND_FILE_BYTES        (64 * 1024)
 #define EXTEND_KEPT_BYTES        10
 #define EXTEND_WRITE_AT          40000
+#define SIGNALFD_VALUE           77
+#define SIGNALFD_WAIT_MILLISECONDS 1000
+#define SEAL_FILE_BYTES          16
+#ifndef F_SEAL_EXEC
+#define F_SEAL_EXEC              0x0020   /* Linux 6.3 uapi, newer than this glibc */
+#endif
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL          0x0008U
+#define MFD_EXEC                 0x0010U
+#endif
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-ABI-%s-%s%s%s\n", area, passed ? "OK" : "FAIL", passed ? "" : ": ", passed ? "" : detail);
@@ -990,6 +1001,8 @@ static pid_t watch_batch(int epoll, int hold_read, int hold_write) {
     return holder;
 }
 
+static const char epoll_scaling_missed[] = "epoll_wait scans every watched file";   /* a timing failure */
+
 /* 1000 watched files with one ready: epoll_wait must cost about what it costs with one watched file. */
 static const char *check_epoll_scaling(void) {
     int hold[2], many = epoll_create1(0), one = epoll_create1(0), ready_file = eventfd(1, 0);
@@ -1008,7 +1021,7 @@ static const char *check_epoll_scaling(void) {
     close(one);
     if (batches < EPOLL_WATCHED_FILES / EPOLL_WATCH_BATCH) return "watching 1000 files";
     if (many_seconds < 0 || one_seconds < 0) return "epoll_wait missed the ready file";
-    return many_seconds <= EPOLL_SCALING_LIMIT * one_seconds ? NULL : "epoll_wait scans every watched file";
+    return many_seconds <= EPOLL_SCALING_LIMIT * one_seconds ? NULL : epoll_scaling_missed;
 }
 
 /* The grandchild uses an epoll set whose creator (its parent) has exited and freed its descriptor table. */
@@ -1050,6 +1063,14 @@ static void test_epoll(void) {
     if (!failure) failure = check_epoll_oneshot();
     if (!failure) failure = check_epoll_exclusive();
     if (!failure) failure = check_epoll_scaling();
+    if (failure == epoll_scaling_missed) failure = check_epoll_scaling();   /* a timing check: a miss is measured again */
+    long slowdown = failure == epoll_scaling_missed ? host_slowdown_percent() : 0;
+    if (slowdown >= HOST_BUSY_PERCENT) {
+        char detail[128];
+        snprintf(detail, sizeof(detail), "%s while the host slowed the vCPU to %ld%% (a CPU probe)", failure, slowdown);
+        report_skip("EPOLL", detail);
+        return;
+    }
     report("EPOLL", !failure, failure);
 }
 
@@ -2243,6 +2264,173 @@ static void test_sysfs(void) {
     report("SYSFS", sysfs_checks(), sysfs_detail);
 }
 
+/* ── signalfd: read, poll and epoll readiness, blocking read, mask update ─ */
+
+static int signalfd_mask(int fd, int first, int second, int flags) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, first);
+    if (second) sigaddset(&mask, second);
+    return signalfd(fd, &mask, flags);
+}
+
+static const char *check_signalfd_nonblocking(int fd) {
+    struct signalfd_siginfo record[2];
+    if (read(fd, record, sizeof(record)) != -1 || errno != EAGAIN) return "empty non-blocking read is not EAGAIN";
+    if (read(fd, record, sizeof(record[0]) / 2) != -1 || errno != EINVAL) return "short read is not EINVAL";
+    int poller = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event event = { .events = EPOLLIN };
+    if (poller < 0 || epoll_ctl(poller, EPOLL_CTL_ADD, fd, &event) != 0) return "epoll_ctl";
+    if (epoll_wait(poller, &event, 1, 0) != 0) return "epoll reports a signalfd with no signal";
+    if (sigqueue(getpid(), SIGUSR1, (union sigval){ .sival_int = SIGNALFD_VALUE }) != 0) return "sigqueue";
+    int woken = epoll_wait(poller, &event, 1, SIGNALFD_WAIT_MILLISECONDS);
+    struct pollfd single = { .fd = fd, .events = POLLIN };
+    int polled = poll(&single, 1, 0);
+    close(poller);
+    if (woken != 1 || polled != 1) return "epoll or poll misses a pending signal";
+    ssize_t length = read(fd, record, sizeof(record));
+    if (length != sizeof(record[0])) return "read does not return exactly one record";
+    if (record[0].ssi_signo != SIGUSR1 || record[0].ssi_int != SIGNALFD_VALUE || record[0].ssi_pid != (uint32_t)getpid() ||
+        record[0].ssi_code != SI_QUEUE)
+        return "record fields";
+    return NULL;
+}
+
+static const char *check_signalfd_blocking(int fd) {
+    if (signalfd_mask(fd, SIGUSR1, SIGUSR2, 0) != fd) return "mask update";
+    if (fcntl(fd, F_SETFL, 0) != 0) return "fcntl";
+    pid_t child = fork();
+    if (child == 0) {
+        sleep_nanoseconds(SIGNAL_DELAY_NANOSECONDS);
+        kill(getppid(), SIGUSR2);
+        _exit(0);
+    }
+    struct signalfd_siginfo record;
+    ssize_t length = read(fd, &record, sizeof(record));
+    if (child_exit_code(child) != 0) return "child";
+    if (length != sizeof(record) || record.ssi_signo != SIGUSR2 || record.ssi_pid != (uint32_t)child)
+        return "blocking read does not wake for a signal from another process";
+    return NULL;
+}
+
+static const char *check_signalfd_errors(void) {
+    int killer = signalfd_mask(-1, SIGKILL, SIGUSR1, SFD_CLOEXEC);
+    if (killer < 0) return "SIGKILL in the mask is not ignored";
+    close(killer);
+    if (syscall(SYS_signalfd4, -1, &(sigset_t){ 0 }, 4, 0) != -1 || errno != EINVAL) return "mask size 4 is not EINVAL";
+    if (syscall(SYS_signalfd4, -1, &(sigset_t){ 0 }, 8, 0x1) != -1 || errno != EINVAL) return "bad flags are not EINVAL";
+    int pipe_ends[2];
+    if (pipe(pipe_ends) != 0) return "pipe";
+    int result = signalfd(pipe_ends[0], &(sigset_t){ 0 }, 0);
+    close(pipe_ends[0]);
+    close(pipe_ends[1]);
+    return result == -1 && errno == EINVAL ? NULL : "a pipe is updated as a signalfd";
+}
+
+static void test_signalfd(void) {
+    sigset_t blocked, previous;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR1);
+    sigaddset(&blocked, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &blocked, &previous);
+    int fd = signalfd_mask(-1, SIGUSR1, 0, SFD_NONBLOCK | SFD_CLOEXEC);
+    const char *failure = fd < 0 ? "signalfd" : check_signalfd_nonblocking(fd);
+    if (!failure) failure = check_signalfd_blocking(fd);
+    if (!failure) failure = check_signalfd_errors();
+    if (fd >= 0) close(fd);
+    sigprocmask(SIG_SETMASK, &previous, NULL);
+    report("SIGNALFD", failure == NULL, failure);
+}
+
+/* ── memfd seals: F_ADD_SEALS, F_GET_SEALS and what each seal refuses ──── */
+
+static int add_seals_fails(int fd, int seals, int error) {
+    return fcntl(fd, F_ADD_SEALS, seals) == -1 && errno == error;
+}
+
+static const char *check_seal_defaults(void) {
+    int unsealable = memfd_create("seals", MFD_CLOEXEC);
+    int defaults = fcntl(unsealable, F_GET_SEALS);
+    int refused = add_seals_fails(unsealable, F_SEAL_GROW, EPERM);
+    close(unsealable);
+    if (defaults != F_SEAL_SEAL || !refused) return "a memfd without MFD_ALLOW_SEALING is not sealed with F_SEAL_SEAL";
+    int pipe_ends[2];
+    if (pipe(pipe_ends) != 0) return "pipe";
+    int pipe_seals = fcntl(pipe_ends[0], F_GET_SEALS);
+    close(pipe_ends[0]);
+    close(pipe_ends[1]);
+    if (pipe_seals != -1 || errno != EINVAL) return "F_GET_SEALS on a pipe is not EINVAL";
+    if (memfd_create("seals", MFD_NOEXEC_SEAL | MFD_EXEC) != -1 || errno != EINVAL) return "MFD_NOEXEC_SEAL with MFD_EXEC";
+    return NULL;
+}
+
+static const char *check_write_seal(int fd) {
+    char *view = mmap(NULL, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (view == MAP_FAILED) return "mmap";
+    munmap(view, PAGE_SIZE);
+    if (!add_seals_fails(fd, F_SEAL_WRITE, EBUSY)) return "F_SEAL_WRITE with a writable shared mapping is not EBUSY";
+    munmap(view + PAGE_SIZE, PAGE_SIZE);
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) != 0) return "F_SEAL_WRITE after munmap";
+    if (pwrite(fd, "x", 1, 0) != -1 || errno != EPERM) return "write under F_SEAL_WRITE is not EPERM";
+    if (mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) != MAP_FAILED || errno != EPERM)
+        return "writable shared mmap under F_SEAL_WRITE is not EPERM";
+    char *reader = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_SHARED, fd, 0);   /* allowed since Linux 6.7 */
+    if (reader == MAP_FAILED) return "read-only shared mmap";
+    int protect_refused = mprotect(reader, PAGE_SIZE, PROT_READ | PROT_WRITE) == -1 && errno == EACCES;
+    munmap(reader, PAGE_SIZE);
+    if (!protect_refused) return "mprotect(PROT_WRITE) under F_SEAL_WRITE is not EACCES";
+    char *private_view = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (private_view == MAP_FAILED) return "private mapping under F_SEAL_WRITE";
+    private_view[0] = 1;
+    munmap(private_view, PAGE_SIZE);
+    return NULL;
+}
+
+static const char *check_size_seals(int fd) {
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) != 0) return "F_SEAL_SHRINK | F_SEAL_GROW";
+    if (ftruncate(fd, PAGE_SIZE) != -1 || errno != EPERM) return "shrinking under F_SEAL_SHRINK is not EPERM";
+    if (ftruncate(fd, 3 * PAGE_SIZE) != -1 || errno != EPERM) return "growing under F_SEAL_GROW is not EPERM";
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL) != 0 || !add_seals_fails(fd, F_SEAL_EXEC, EPERM)) return "F_SEAL_SEAL";
+    if (fcntl(fd, F_GET_SEALS) != (F_SEAL_SEAL | F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW)) return "F_GET_SEALS";
+    return NULL;
+}
+
+static const char *check_grow_seal(void) {
+    int fd = memfd_create("grow", MFD_ALLOW_SEALING);
+    int inside = ftruncate(fd, SEAL_FILE_BYTES) == 0 && fcntl(fd, F_ADD_SEALS, F_SEAL_GROW) == 0 &&
+                 pwrite(fd, "abc", 3, SEAL_FILE_BYTES - 3) == 3;
+    int past_end = pwrite(fd, "abc", 3, SEAL_FILE_BYTES - 2) == -1 && errno == EPERM;
+    close(fd);
+    return inside && past_end ? NULL : "F_SEAL_GROW refuses only writes past the end";
+}
+
+static const char *check_exec_seal(void) {
+    int fd = memfd_create("noexec", MFD_NOEXEC_SEAL);
+    struct stat status;
+    int sealed = fd >= 0 && fstat(fd, &status) == 0 && (status.st_mode & 07777) == 0666 &&
+                 fcntl(fd, F_GET_SEALS) == F_SEAL_EXEC && fchmod(fd, 0755) == -1 && errno == EPERM &&
+                 fchmod(fd, 0600) == 0;
+    close(fd);
+    if (!sealed) return "MFD_NOEXEC_SEAL: mode 0666, F_SEAL_EXEC, chmod +x is EPERM";
+    fd = memfd_create("exec", MFD_ALLOW_SEALING);
+    int implied = fstat(fd, &status) == 0 && (status.st_mode & 0777) == 0777 && fcntl(fd, F_ADD_SEALS, F_SEAL_EXEC) == 0 &&
+                  fcntl(fd, F_GET_SEALS) == (F_SEAL_EXEC | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE);
+    close(fd);
+    return implied ? NULL : "F_SEAL_EXEC on an executable memfd does not imply the write and size seals";
+}
+
+static void test_memfd_seals(void) {
+    const char *failure = check_seal_defaults();
+    int fd = memfd_create("seals", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+    if (!failure && (fd < 0 || fcntl(fd, F_GET_SEALS) != 0 || ftruncate(fd, 2 * PAGE_SIZE) != 0)) failure = "MFD_ALLOW_SEALING";
+    if (!failure) failure = check_write_seal(fd);
+    if (!failure) failure = check_size_seals(fd);
+    if (!failure) failure = check_grow_seal();
+    if (!failure) failure = check_exec_seal();
+    if (fd >= 0) close(fd);
+    report("MEMFD-SEALS", failure == NULL, failure);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     if (argc > 1 && strcmp(argv[1], "at-random-child") == 0)
@@ -2252,7 +2440,9 @@ int main(int argc, char **argv) {
     test_signals();
     test_signals_semantics();
     test_events();
+    test_signalfd();
     test_memory();
+    test_memfd_seals();
     test_copy_on_write();
     test_time();
     test_locks();

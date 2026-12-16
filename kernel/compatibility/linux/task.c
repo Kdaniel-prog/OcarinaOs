@@ -2,6 +2,7 @@
 #include "io_uring.h"
 #include "out_of_memory.h"
 #include "cgroup.h"
+#include "signalfd.h"
 #include "terminal.h"
 #include "user_counts.h"
 #include "platform/serial.h"
@@ -285,6 +286,7 @@ static void process_put(linux_process_t *process) {
     if (--process->reference_count > 0) return;
     signal_pending_clear(&process->shared_pending);
     if (process->files) fd_table_release(process->files);
+    signalfd_process_released(process);
     release_address_space(process);
     if (process->signal_handlers) signal_handlers_release(process->signal_handlers);
     cgroup_process_release(process);

@@ -28,6 +28,7 @@ iso: $(KERNEL) userspace
 	cp $(ALSA_TEST_ELF)    iso/userspace/alsa_test
 	bash tools/fetch_busybox.sh iso/userspace/busybox
 	cp $(INIT_ELF)         iso/userspace/init
+	cp $(SPLASH_ELF)       iso/userspace/splash
 	rm -rf iso/services && cp -r distribution/boot/services iso/services
 	cp $(UEVENT_TEST_ELF)  iso/userspace/uevent_test
 	cp $(INSTALLER_ELF)    iso/userspace/installer
@@ -140,16 +141,18 @@ INSTALL_COMMAND_LINE_ISO := ocarina-install-command-line.iso
 iso-install-command-line:
 	$(call iso_with_command_line,$@,$(INSTALL_COMMAND_LINE_ISO),ocarina.install=/dev/vda ocarina.install.erase=yes)
 
-.PHONY: graphics-iso test-graphics
+.PHONY: graphics-iso test-graphics graphics-test-iso
 graphics-iso: GRAPHICS_IMAGE := ocarina-graphics.iso
-test-graphics: GRAPHICS_IMAGE := ocarina-graphics-test.iso
-test-graphics: GRAPHICS_OPTIONS := --test
-graphics-iso test-graphics: iso
+graphics-test-iso: GRAPHICS_IMAGE := ocarina-graphics-test.iso
+graphics-test-iso: GRAPHICS_OPTIONS := --test
+graphics-iso graphics-test-iso: iso
 	@set -e; stage=$$(mktemp -d); trap 'rm -rf "$$stage"' EXIT; \
 	cp -r iso/. "$$stage/"; \
 	bash distribution/graphics/stage.sh "$$stage" $(GRAPHICS_OPTIONS); \
 	$(MAKE) --no-print-directory graphics-image GRAPHICS_STAGE="$$stage" GRAPHICS_IMAGE="$(GRAPHICS_IMAGE)"
-	$(if $(GRAPHICS_OPTIONS),bash tools/test/graphics_test.sh $(GRAPHICS_IMAGE))
+
+test-graphics: graphics-test-iso
+	bash tools/test/graphics_test.sh ocarina-graphics-test.iso
 
 .PHONY: graphics-image
 graphics-image:

@@ -470,6 +470,39 @@ static int virtgpu_object_backing_attach(gem_object_t *object) {
     return object->blob_mem || virtio_gpu_resource_attach_backing(object->resource_id, &object->guest_memory);
 }
 
+static uint32_t virtgpu_outputs(drm_display_t *displays, int refresh) {
+    virtio_gpu_display_t info[16];
+    uint32_t count = virtio_gpu_outputs(info, refresh);
+    for (unsigned i = 0; i < count; i++)
+        displays[i] = (drm_display_t){ info[i].width, info[i].height, info[i].width_millimeters, info[i].height_millimeters };
+    return count;
+}
+
+static int virtgpu_cursor(uint32_t output, gem_object_t *image, const struct drm_mode_cursor2 *request) {
+    int move = !(request->flags & DRM_MODE_CURSOR_BO);
+    uint32_t resource = 0;
+    if (image && !move) {
+        resource = virtio_gpu_resource_id_allocate();
+        virtio_gpu_rectangle_t area = { 0, 0, 64, 64 };
+        if (!virtio_gpu_resource_create_2d(resource, 1 /* B8G8R8A8 */, 64, 64)) return 0;
+        if (!virtio_gpu_resource_attach_backing(resource, &image->guest_memory) ||
+            !virtio_gpu_transfer_to_host_2d(resource, &area, 0)) {
+            virtio_gpu_resource_unref(resource);
+            return 0;
+        }
+    }
+    int success = virtio_gpu_cursor(output, resource, request->x < 0 ? 0 : (uint32_t)request->x,
+                                    request->y < 0 ? 0 : (uint32_t)request->y,
+                                    (uint32_t)request->hot_x, (uint32_t)request->hot_y, move);
+    if (resource) virtio_gpu_resource_unref(resource);
+    return success;
+}
+
+static int virtgpu_output_set(uint32_t output, uint32_t resource, const drm_rectangle_t *rectangle) {
+    virtio_gpu_rectangle_t visible = { rectangle->x, rectangle->y, rectangle->width, rectangle->height };
+    return virtio_gpu_set_scanout(output, resource, &visible);
+}
+
 static int virtgpu_scanout_set(uint32_t resource_id, const drm_rectangle_t *rectangle) {
     virtio_gpu_rectangle_t visible = { rectangle->x, rectangle->y, rectangle->width, rectangle->height };
     return virtio_gpu_set_scanout(VIRTGPU_SCANOUT_ID, resource_id, &visible);
@@ -515,6 +548,9 @@ const drm_driver_t virtgpu_driver = {
     .object_open = virtgpu_object_open,
     .object_close = virtgpu_object_close,
     .object_free = virtgpu_object_free,
+    .cursor = virtgpu_cursor,
+    .outputs = virtgpu_outputs,
+    .output_set = virtgpu_output_set,
     .scanout_set = virtgpu_scanout_set,
     .framebuffer_flush = virtgpu_framebuffer_flush,
 };

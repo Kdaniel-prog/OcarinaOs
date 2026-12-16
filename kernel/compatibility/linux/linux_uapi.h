@@ -110,6 +110,8 @@
 #define F_OFD_SETLK    37
 #define F_OFD_SETLKW   38
 #define F_DUPFD_CLOEXEC 1030
+#define F_ADD_SEALS    1033
+#define F_GET_SEALS    1034
 #define F_RDLCK        0
 #define F_WRLCK        1
 #define F_UNLCK        2

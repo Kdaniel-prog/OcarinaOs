@@ -58,6 +58,8 @@ int  virtio_gpu_has_resource_blob(void);
 /* Host-visible shared memory region (VIRTIO_GPU_SHM_ID_HOST_VISIBLE): physical base and size; 0 when absent. */
 int  virtio_gpu_host_visible_region(uint64_t *physical_address, uint64_t *size);
 device_t *virtio_gpu_device(void);   /* its virtioN device, NULL when none */
+uint32_t virtio_gpu_outputs(virtio_gpu_display_t *displays, int refresh);
+int virtio_gpu_cursor(uint32_t output, uint32_t resource, uint32_t x, uint32_t y, uint32_t hot_x, uint32_t hot_y, int move);
 void virtio_gpu_display(virtio_gpu_display_t *display);
 int  virtio_gpu_capset_count(void);
 int  virtio_gpu_capset_info(int index, virtio_gpu_capset_t *capset);
