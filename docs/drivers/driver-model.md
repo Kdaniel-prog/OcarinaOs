@@ -67,6 +67,19 @@ the other way round. The PCI bus saves the 64-byte header, MSI and the MSI-X tab
 when its driver has `resume`** (others keep power and state; the log shows `[PM] <function> entered D3hot`), and
 restores in Linux `pci_restore_state` order (header from the top down, command last, after waiting 10 ms out of D3hot).
 
+The device cycle in `kernel/power/device_cycle.c` returns the first failure to the caller. A bus
+suspend error rolls back the driver. A bus resume error skips that device's driver callback.
+Recovery continues for other suspended devices. This exercises callbacks while the CPU stays awake.
+
+Run the host ordering and rollback checks from the repository root:
+
+```sh
+mkdir -p build
+cc -Wall -Wextra -Werror -Ikernel -Ikernel/hal -Ikernel/compatibility \
+  tools/test/device_cycle.c kernel/power/device_cycle.c -o build/device_cycle
+build/device_cycle
+```
+
 Drivers with `suspend` and `resume` (the controller loses its state, so resume programs everything again from the
 memory the driver kept): e1000, e1000e (shared core `e1000_quiesce`/`e1000_restore`), igc, r8169, RTL8139 (the NICs reset,
 program their rings and station address, unmask interrupts), AHCI (ports stopped, HBA reset, links brought up and

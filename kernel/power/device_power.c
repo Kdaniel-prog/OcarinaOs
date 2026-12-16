@@ -5,7 +5,6 @@
 #include <stddef.h>
 
 #define EINVAL 22
-#define ENODEV 19
 
 /* Linux pm_test levels (kernel/power/main.c) in their order; only "devices" is implemented here. */
 typedef enum { PM_TEST_NONE, PM_TEST_CORE, PM_TEST_PROCESSORS, PM_TEST_PLATFORM, PM_TEST_DEVICES, PM_TEST_FREEZER, PM_TEST_COUNT } pm_test_level_t;
@@ -56,7 +55,7 @@ static int state_store(void *object, const char *buffer, uint64_t length) {
     block_io_suspend();
     int result = device_power_debug_cycle();
     block_io_resume();
-    return result < 0 ? -ENODEV : 0;
+    return result;
 }
 
 static const sysfs_attribute_t pm_test_attribute = { "pm_test", SYSFS_READ_WRITE, pm_test_show, pm_test_store };

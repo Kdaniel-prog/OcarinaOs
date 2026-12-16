@@ -83,7 +83,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/lib/random.c \
             kernel/lib/text.c \
             kernel/device/device.c \
-            kernel/power/device_power.c \
+            kernel/power/device_cycle.c kernel/power/device_power.c \
             kernel/device/uevent.c \
             kernel/device/cpu.c \
             kernel/lib/memory.c \

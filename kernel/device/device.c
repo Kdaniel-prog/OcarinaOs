@@ -1,5 +1,6 @@
 /* kernel/device/device.c — device tree, bus and driver registration, binding, hot-plug and power order (see docs/drivers/driver-model.md). */
 #include "device.h"
+#include "power/device_cycle.h"
 #include "sched/sched.h"
 #include "platform/serial.h"
 #include <stddef.h>
@@ -301,30 +302,6 @@ void device_remove(device_t *device) {
 
 /* ── Power ───────────────────────────────────────────────────────────── */
 
-static int device_suspend(device_t *device) {
-    const device_power_operations_t *driver_power = device->driver ? device->driver->power : NULL;
-    int result = driver_power && driver_power->suspend ? driver_power->suspend(device) : 0;
-    if (result < 0) return result;
-    if (device->bus && device->bus->power && (result = device->bus->power->suspend(device)) < 0) {
-        if (driver_power && driver_power->resume) driver_power->resume(device);
-        return result;
-    }
-    device->suspended = 1;
-    return 0;
-}
-
-static void device_resume(device_t *device) {
-    if (!device->suspended) return;
-    const device_power_operations_t *driver_power = device->driver ? device->driver->power : NULL;
-    if (device->bus && device->bus->power) device->bus->power->resume(device);
-    if (driver_power && driver_power->resume && driver_power->resume(device) < 0) {
-        serial_puts("[PM] resume failed: ");
-        serial_puts(device->name);
-        serial_puts("\n");
-    }
-    device->suspended = 0;
-}
-
 void device_shutdown_all(void) {
     hotplug_lock();
     uint32_t stopped = 0;
@@ -341,14 +318,7 @@ void device_shutdown_all(void) {
 
 int device_power_debug_cycle(void) {
     hotplug_lock();
-    int result = 0;
-    for (device_t *device = power_last; device && result == 0; device = device->power_previous) {
-        result = device_suspend(device);
-        if (result < 0) { serial_puts("[PM] suspend failed: "); serial_puts(device->name); serial_puts("\n"); }
-    }
-    if (result == 0) serial_puts("[PM] devices suspended\n");
-    for (device_t *device = power_first; device; device = device->power_next) device_resume(device);
-    serial_puts("[PM] devices resumed\n");
+    int result = device_power_cycle(power_first, power_last);
     hotplug_unlock();
     return result;
 }
