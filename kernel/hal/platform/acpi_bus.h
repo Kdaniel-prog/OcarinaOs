@@ -11,5 +11,7 @@ extern bus_type_t acpi_bus_type;
 void acpi_bus_initialize(void);
 /* The namespace node of a device on the acpi bus (what a driver's probe works on). */
 uacpi_namespace_node *acpi_bus_node(const device_t *device);
+/* Appends "acpi:<HID>:<CID>:...:", the MODALIAS of the device and of the I2C client it describes. */
+void acpi_bus_modalias(const device_t *device, text_t *text);
 /* The device added for a namespace node with a _HID, NULL for any other node. */
 device_t *acpi_bus_device(uacpi_namespace_node *node);

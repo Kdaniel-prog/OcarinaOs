@@ -84,6 +84,8 @@ static uacpi_namespace_node *bus_node(const pci_device_t *device) {
     return device->parent_bridge ? device_node(device->parent_bridge) : root_bridge_node(device->bus);
 }
 
+void *acpi_pci_device_node(const pci_device_t *device) { return device_node(device); }
+
 static uacpi_iteration_decision link_resource_match(void *user, uacpi_resource *resource) {
     link_search_t *search = user;
     int is_irq = resource->type == UACPI_RESOURCE_TYPE_IRQ, is_extended = resource->type == UACPI_RESOURCE_TYPE_EXTENDED_IRQ;
