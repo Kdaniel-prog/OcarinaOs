@@ -468,31 +468,6 @@ check_ubsan() {           # check_ubsan <logs...>
     if [ -z "$unknown" ]; then report PASS "no new UBSAN site ($(wc -l <"$found") known sites hit, see tools/test/ubsan_known.txt)"; else report FAIL "new UBSAN sites"; printf '        %s\n' "$unknown"; fi
 }
 
-# qmp_when_ready <log> <QMP socket> <ready line> <command>...: once the line is logged, sends each QMP command
-# (JSON text); a number instead of a command waits that many seconds.
-qmp_when_ready() {
-    local log="$1" socket="$2" ready="$3"; shift 3
-    local deadline=$((SECONDS + BOOT_TIMEOUT_SECONDS))
-    until grep -qF -- "$ready" "$log" 2>/dev/null; do
-        [ "$SECONDS" -lt "$deadline" ] && ! grep -qE '\[EXCEPTION\]|PANIC' "$log" 2>/dev/null || return 0
-        sleep "$POLL_INTERVAL_SECONDS"
-    done
-    run_bounded "$log.qmp" "$QMP_TIMEOUT_SECONDS" python3 - "$socket" "$@" <<'PYTHON'
-import json, socket, sys, time
-connection = socket.socket(socket.AF_UNIX)
-connection.connect(sys.argv[1])
-stream = connection.makefile("rw")
-stream.readline()
-for command in ['{"execute": "qmp_capabilities"}'] + sys.argv[2:]:
-    if command.isdigit():
-        time.sleep(int(command))
-        continue
-    stream.write(command + "\n")
-    stream.flush()
-    while "event" in json.loads(stream.readline()): pass   # wait for the reply: QEMU drops queued commands on disconnect
-PYTHON
-}
-
 # The guest is killed right after its last fsync; every volume must pass the host's fsck and keep the fsynced file.
 check_filesystem_images() {  # check_filesystem_images <directory>
     local directory="$1" partition="$1/partition.img"
@@ -898,6 +873,7 @@ fi
 if [ "$install_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ]; then
     bash tools/test/install_test.sh "$work_directory" "$UEFI_CODE" "$UEFI_VARIABLES_TEMPLATE" "$PROTECTED_CPU" >"$work_directory/install.report" 2>&1 &
 fi
+bash tools/test/storage_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/storage.report" 2>&1 &
 wait
 
 echo "== 2. BIOS boot (e1000 network)"
@@ -1128,6 +1104,10 @@ else
     cat "$work_directory/install.report"
     failures=$((failures + $(grep -c '^  FAIL' "$work_directory/install.report")))
 fi
+
+echo "== 27. Storage (QEMU: mounted USB disk unplugged and its slot reused)"
+cat "$work_directory/storage.report"
+failures=$((failures + $(grep -c '^  FAIL' "$work_directory/storage.report")))
 
 echo
 report_stuck_processes "$work_directory"

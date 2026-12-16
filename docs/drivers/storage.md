@@ -8,8 +8,9 @@ optional `maximum_sectors_per_transfer`, optional `discard`) and calls `block_de
 
 - rejects a disk whose sector size is not 512, 1024, 2048 or 4096 bytes (`[block] nvme2n1: sector size 65536 not
   supported, rejected`), so no file system or bounce-buffer split ever sees an odd size;
-- keeps up to 64 devices (disks and partitions) in slots that never move, finds them by name (`block_device_find`,
-  which also rejects duplicate names) and lists them with `block_device_count` / `block_device_at`;
+- keeps up to 64 live devices (disks and partitions) in a registry, finds them by name (`block_device_find`,
+  which also rejects duplicate names) and lists them with `block_device_count` / `block_device_at`. Each device is its
+  own reference-counted object (see [Removal and device lifetime](#removal-and-device-lifetime));
 - names disks like Linux: `sda`, `sdb` (ATA, AHCI and USB mass storage), `nvme0n1` (NVMe controller 0, namespace 1),
   `vda` (virtio-blk).
   `block_device_name_with_letter` picks the first free letter;
@@ -34,15 +35,26 @@ optional `maximum_sectors_per_transfer`, optional `discard`) and calls `block_de
   entry), NVMe Flush when Identify Controller reports a volatile write cache (VWC bit 0), virtio-blk
   `VIRTIO_BLK_T_FLUSH` (a two-descriptor chain) when `VIRTIO_BLK_F_FLUSH` is negotiated. `NULL` means no write cache;
 - scans partition tables when a disk registers, see below;
-- publishes block nodes in the boot device directory, including late arrivals. Removal invalidates open
-  block file handles before the slot can be reused. Partition rescans use the same path;
-- `block_device_unregister` (USB hot-unplug) takes that lock, so the request in flight finishes first, then zeroes
-  the slot of the disk and of its partitions. Later I/O on a zeroed slot fails (it has no callbacks), and
-  `block_device_register` reuses free slots.
+- publishes block nodes in the boot device directory, including late arrivals. Partition rescans use the same path;
+- `block_device_unregister` (USB hot-unplug) removes the disk and its partitions, see below.
 
-Not yet: per-device request queues (one bounce buffer serializes every disk), unmounting a file system whose disk was
-unplugged (a reused slot could then be reached through the old mount; the driver model PWR-3 should refcount devices),
-FUA writes.
+Not yet: per-device request queues (one bounce buffer serializes every disk), FUA writes.
+
+### Removal and device lifetime
+A `block_device_t` is allocated by `block_device_register` (or by the partition scan) and freed only after its last
+reference, like a Linux `gendisk` marked dead. The count lives in the embedded driver-model `device_t`
+(`block_device_retain` / `block_device_release`; its `release` frees the device). References are held by the registry
+until removal, by every mount (`disk_mount_at`; there is no unmount yet, so a mount keeps an unplugged disk's few
+hundred bytes until power-off), by a swap area, by each partition on its disk, and for the duration of every
+`block_read`, `block_write`, `block_flush`, `block_discard` and block-node read, write or ioctl (they sleep).
+
+`block_device_unregister` first removes the sysfs and `/dev` entries (open descriptors keep their old node, whose
+private pointer is cleared), then takes the I/O lock, so the request in flight finishes, marks the disk and every
+partition `removed`, clears their driver callbacks and `driver_data`, frees their registry slots and drops the registry
+references. From then on every request through an old pointer (a mount, a swap area, an open descriptor) fails with
+`EIO` before it reaches a driver. The next disk can take the same registry slot, name and device number (`sdb`, 8:16),
+but it is a new object, so an old pointer never names it. A partition rescan (`BLKRRPART`) removes the old partitions
+the same way. `make test` step 27 checks this with a mounted USB disk ([testing.md](../testing.md#storage-step-27)).
 
 ## Partitions (`kernel/block/partition.c`)
 `block_partitions_scan` runs for every whole disk at registration. Each partition becomes its own `block_device_t`

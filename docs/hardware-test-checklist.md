@@ -78,6 +78,14 @@ and a USB stick for the installer. A BIOS-only PC cannot boot the result yet (no
 7. Repeat on a disk with 4096-byte sectors if you have one (some enterprise NVMe) and on a SATA SSD (AHCI). Firmware that only
    lists boot entries from NVRAM (not the removable-media path) needs a manual entry until BOOT-3 writes one through efivarfs.
 
+## Mounted disk removal (H24)
+Hardware: a PC with a USB port and two USB sticks you can erase (any size; one with an ext4 or FAT volume, the other with known
+contents, for example `dd if=/dev/urandom of=stick-b.img bs=1M count=64` written to it and kept on the host).
+1. Boot with stick A plugged in; it is mounted at `/mnt/sdX`. Open a file on it and keep the descriptor (`exec 3< /mnt/sdX/file`).
+2. Pull stick A: the log shows `[USB-storage] sdX removed`. Plug stick B into the same port: it gets the same name and number.
+3. Expected: reads through descriptor 3 and `cat /mnt/sdX/file` fail with `EIO`, `sync` reports no write to stick B, and
+   `cmp` of stick B against `stick-b.img` on another machine finds no difference. Repeat with a USB hub and with a card reader.
+
 ## Not checkable without hardware (summary)
 Intel HWP, AMD CPPC, `intel_idle` tables, real battery and lid behaviour, EC `_Qxx` events, PCI D3hot on igc and r8169 silicon,
 xHCI and virtio resume (not written yet), s2idle and S3 (PWR-6, not written yet), io.weight and io.max on real disks, cpuset

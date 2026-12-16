@@ -151,3 +151,28 @@ PYTHON
     rm -f "$socket"
     return 0
 }
+
+# qmp_when_ready <log> <QMP socket> <ready line> <command>...: once the line is logged, sends each QMP command
+# (JSON text); a number instead of a command waits that many seconds. Uses BOOT_TIMEOUT_SECONDS and QMP_TIMEOUT_SECONDS.
+qmp_when_ready() {
+    local log="$1" socket="$2" ready="$3"; shift 3
+    local deadline=$((SECONDS + BOOT_TIMEOUT_SECONDS))
+    until grep -qF -- "$ready" "$log" 2>/dev/null; do
+        [ "$SECONDS" -lt "$deadline" ] && ! grep -qE '\[EXCEPTION\]|PANIC' "$log" 2>/dev/null || return 0
+        sleep "$POLL_INTERVAL_SECONDS"
+    done
+    run_bounded "$log.qmp" "$QMP_TIMEOUT_SECONDS" python3 - "$socket" "$@" <<'PYTHON'
+import json, socket, sys, time
+connection = socket.socket(socket.AF_UNIX)
+connection.connect(sys.argv[1])
+stream = connection.makefile("rw")
+stream.readline()
+for command in ['{"execute": "qmp_capabilities"}'] + sys.argv[2:]:
+    if command.isdigit():
+        time.sleep(int(command))
+        continue
+    stream.write(command + "\n")
+    stream.flush()
+    while "event" in json.loads(stream.readline()): pass   # wait for the reply: QEMU drops queued commands on disconnect
+PYTHON
+}

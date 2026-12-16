@@ -142,6 +142,9 @@ The block nodes support `read`, `write` and the Linux ioctls `BLKGETSIZE64`, `BL
 `BLKFLSBUF` (flushes the device cache) and `BLKRRPART` (rescan; `EBUSY` while a partition of the disk is mounted).
 These are what `sgdisk`, `sfdisk`, `mkfs.*` and the installer need. `mount(2)` mounts such a node, and `root=PARTUUID=<guid>`
 on the kernel command line makes a partition `/` ([installer.md](installer.md)).
+A mount holds a reference on its block device. When the disk is unplugged the mount stays, but every read and write
+that needs the disk fails with `EIO`; cached pages can still be read. A disk plugged in later is a new device even when it
+gets the same name, so the old mount never reaches it ([drivers/storage.md](drivers/storage.md#removal-and-device-lifetime)).
 
 The test-only ISO (`make iso-test`) gives init an `autostart` service that runs `/mnt/sda/ocarina-autostart`, an ELF file
 or a `#!` script. `make test` steps 6, 9, 10, 12 and 13 use it to run their test programs (see [init.md](init.md) and
