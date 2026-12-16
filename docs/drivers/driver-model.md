@@ -1,7 +1,7 @@
 # Driver model
 
-Code: `kernel/device/device.c` (devices, buses, drivers, binding, power order), `kernel/device/power.c`
-(`/sys/power`), `kernel/device/uevent.c`, `kernel/device/cpu.c`, `kernel/hal/bus/pci_bus.c`, the virtio bus in `kernel/hal/bus/virtio.c`, `kernel/hal/usb/usb_bus.c`,
+Code: `kernel/device/device.c` (devices, buses, drivers, binding, power order), `kernel/power/device_power.c`
+(`/sys/power`), `kernel/device/uevent.c`, `kernel/device/cpu.c`, `kernel/hal/bus/pci_bus.c`, the virtio bus in `kernel/hal/bus/virtio.c`, `kernel/drivers/usb/usb_bus.c`,
 `kernel/hal/platform/acpi_bus.c`. sysfs itself is in [filesystems.md](../filesystems.md#sysfs).
 
 The model follows Linux's `struct device` / `struct bus_type` / `struct device_driver` / `struct class` closely enough

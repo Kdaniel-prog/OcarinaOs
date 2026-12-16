@@ -1,6 +1,6 @@
 /* kernel/drm/drm_virtgpu.c — the virtio-gpu DRM driver: ioctls (Linux virtgpu_drm.h) used by Mesa's virgl and venus drivers, object callbacks, driver table. See docs/drivers/graphics.md */
 #include "drm_private.h"
-#include "display/virtio_gpu.h"
+#include "drivers/gpu/virtio/virtio_gpu.h"
 #include "mm/vmm.h"
 #include "mm/heap.h"
 #include "mm/user_memory.h"

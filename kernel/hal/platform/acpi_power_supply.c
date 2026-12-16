@@ -4,7 +4,7 @@
 #include "serial.h"
 #include "system_timer.h"
 #include "cpu_frequency.h"
-#include "../../core/system_power.h"
+#include "../../power/system_power.h"
 #include "../../compatibility/linux/linux_uapi.h"
 #include "../../lib/sleep_lock.h"
 #include "../../sched/timer.h"

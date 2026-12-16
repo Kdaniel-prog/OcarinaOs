@@ -9,7 +9,7 @@ struct thread;
 
 #define KERNEL_SPACE_START 0xFFFF800000000000ULL   /* lowest higher-half address */
 
-/* The first two fields are read by kernel/hal/cpu/syscall.asm, the third by per_cpu_current(): keep their offsets. */
+/* The first two fields are read by kernel/arch/x86_64/syscall.asm, the third by per_cpu_current(): keep their offsets. */
 typedef struct per_cpu {
     uint64_t           user_rsp;               // +0: user RSP scratch slot on syscall entry
     uint64_t           kernel_rsp;             // +8: kernel RSP loaded on every syscall entry

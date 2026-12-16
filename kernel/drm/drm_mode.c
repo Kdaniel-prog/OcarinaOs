@@ -1,6 +1,6 @@
 /* kernel/drm/drm_mode.c — KMS: one CRTC, encoder and connector on the driver's first scanout, dumb buffers, framebuffers. See docs/drivers/graphics.md */
 #include "drm_private.h"
-#include "display/fb.h"
+#include "drivers/gpu/fb.h"
 #include "mm/heap.h"
 #include "mm/user_memory.h"
 

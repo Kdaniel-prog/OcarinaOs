@@ -3,7 +3,7 @@
 Code: `kernel/core/log.c` (kernel log ring and console sinks), `kernel/hal/platform/serial.c` (COM1), `kernel/core/console.c`
 (system console of user programs), `kernel/compatibility/linux/kmsg.c` (`/dev/kmsg`, `syslog(2)`), `kernel/core/panic.c` (panics,
 fatal user faults, sysrq), `kernel/core/kernel_symbols.c` (function names), `tools/link_kernel.sh` (symbol table),
-`kernel/hal/cpu/nmi.c` and `nmi_entry` in `kernel/hal/cpu/irq.asm` (NMI), `kernel/lib/format.c` (printf-style formatting).
+`kernel/hal/cpu/nmi.c` and `nmi_entry` in `kernel/arch/x86_64/irq.asm` (NMI), `kernel/lib/format.c` (printf-style formatting).
 
 ## Kernel log
 Every kernel message is a record in one 128 KiB ring (`LOG_BUFFER_SIZE`, Linux's default size): sequence number,

@@ -1,33 +1,33 @@
 # ── Kernel sources ────────────────────────────────────────────────────────────
 
-C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_protector.c kernel/core/system_power.c \
+C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_protector.c kernel/power/system_power.c \
             kernel/core/boot_parameters.c kernel/core/log.c kernel/core/console.c kernel/core/panic.c kernel/core/kexec.c \
             kernel/core/kernel_symbols.c \
             kernel/hal/platform/serial.c \
-            kernel/hal/display/fb.c \
-            kernel/hal/display/gfx.c \
-            kernel/hal/display/bga.c \
+            kernel/drivers/gpu/fb.c \
+            kernel/drivers/gpu/gfx.c \
+            kernel/drivers/gpu/bga.c \
             kernel/hal/bus/pci.c \
             kernel/hal/bus/pci_bus.c \
             kernel/hal/bus/virtio.c \
-            kernel/hal/display/virtio_gpu.c \
+            kernel/drivers/gpu/virtio/virtio_gpu.c \
             kernel/drm/drm.c \
             kernel/drm/drm_gem.c \
             kernel/drm/drm_mode.c \
             kernel/drm/drm_firmware.c \
             kernel/drm/drm_virtgpu.c \
-            kernel/hal/display/font_atlas.c \
-            kernel/hal/input/kbd.c \
-            kernel/hal/input/kbd_layout.c \
-            kernel/hal/input/mouse.c \
-            kernel/hal/usb/xhci.c \
-            kernel/hal/usb/usb.c \
-            kernel/hal/usb/usb_bus.c \
-            kernel/hal/usb/usb_hid.c \
-            kernel/hal/usb/usb_hub.c \
-            kernel/hal/usb/usb_storage.c \
-            kernel/hal/usb/hid_report.c \
-            kernel/hal/input/evdev.c \
+            kernel/drivers/gpu/font_atlas.c \
+            kernel/drivers/input/kbd.c \
+            kernel/drivers/input/kbd_layout.c \
+            kernel/drivers/input/mouse.c \
+            kernel/drivers/usb/xhci.c \
+            kernel/drivers/usb/usb.c \
+            kernel/drivers/usb/usb_bus.c \
+            kernel/drivers/usb/usb_hid.c \
+            kernel/drivers/usb/usb_hub.c \
+            kernel/drivers/usb/usb_storage.c \
+            kernel/drivers/usb/hid_report.c \
+            kernel/drivers/input/evdev.c \
             kernel/hal/platform/firmware.c \
             kernel/hal/platform/limine_requests.c \
             kernel/hal/platform/acpi.c \
@@ -58,19 +58,19 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/hal/cpu/exception_table.c \
             kernel/hal/platform/pit.c \
             kernel/hal/cpu/gdt.c \
-            kernel/hal/net/wifi.c \
-            kernel/hal/net/bluetooth.c \
-            kernel/hal/net/network_driver.c \
-            kernel/hal/audio/sound_card.c \
-            kernel/hal/audio/sound_pcm.c \
-            kernel/hal/audio/sound_control.c \
-            kernel/hal/audio/sound_timer.c \
-            kernel/hal/audio/virtio_sound.c \
-            kernel/hal/audio/hda.c \
-            kernel/hal/storage/ata.c \
-            kernel/hal/storage/ahci.c \
-            kernel/hal/storage/nvme.c \
-            kernel/hal/storage/virtio_block.c \
+            kernel/drivers/wifi/wifi.c \
+            kernel/drivers/bluetooth/bluetooth.c \
+            kernel/drivers/network/network_driver.c \
+            kernel/drivers/audio/sound_card.c \
+            kernel/drivers/audio/sound_pcm.c \
+            kernel/drivers/audio/sound_control.c \
+            kernel/drivers/audio/sound_timer.c \
+            kernel/drivers/audio/virtio_sound.c \
+            kernel/drivers/audio/hda.c \
+            kernel/drivers/storage/ata.c \
+            kernel/drivers/storage/ahci.c \
+            kernel/drivers/storage/nvme.c \
+            kernel/drivers/storage/virtio_block.c \
             kernel/block/block.c \
             kernel/block/partition.c \
             kernel/block/block_sysfs.c \
@@ -83,7 +83,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/lib/random.c \
             kernel/lib/text.c \
             kernel/device/device.c \
-            kernel/device/power.c \
+            kernel/power/device_power.c \
             kernel/device/uevent.c \
             kernel/device/cpu.c \
             kernel/lib/memory.c \
@@ -210,12 +210,12 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/net/tcp/tcp.c \
             kernel/net/tcp/tcp_cubic.c \
             kernel/net/tcp/tcp_ranges.c \
-            kernel/hal/net/e1000.c \
-            kernel/hal/net/virtio_net.c \
-            kernel/hal/net/rtl8139.c \
-            kernel/hal/net/e1000e.c \
-            kernel/hal/net/igc.c \
-            kernel/hal/net/r8169.c \
+            kernel/drivers/network/e1000.c \
+            kernel/drivers/network/virtio_net.c \
+            kernel/drivers/network/rtl8139.c \
+            kernel/drivers/network/e1000e.c \
+            kernel/drivers/network/igc.c \
+            kernel/drivers/network/r8169.c \
             kernel/wayland/wayland.c
 
 # uACPI 7.0.0 (MIT, vendored unchanged): the AML interpreter behind kernel/hal/platform/acpi_interpreter.c (docs/drivers/platform.md).
@@ -223,14 +223,14 @@ UACPI_SOURCES := $(wildcard third_party/uacpi/source/*.c)
 
 ASM_SRCS := kernel/sched/context_switch.asm \
             kernel/core/kexec_relocate.asm \
-            kernel/hal/cpu/irq.asm \
-            kernel/hal/cpu/smp_entry.asm \
-            kernel/hal/cpu/syscall.asm \
-            kernel/hal/cpu/user_copy.asm
+            kernel/arch/x86_64/irq.asm \
+            kernel/arch/x86_64/smp_entry.asm \
+            kernel/arch/x86_64/syscall.asm \
+            kernel/arch/x86_64/user_copy.asm
 
 # -- Linux driver compatibility layer (phase H7, see docs/drivers/linux-driver-compatibility.md) --
 
-LINUX_COMPATIBILITY_DIRECTORY := kernel/linux_compatibility
+LINUX_COMPATIBILITY_DIRECTORY := kernel/driver_compatibility/linux
 LINUX_COMPATIBILITY_LIBRARY   := $(LINUX_COMPATIBILITY_DIRECTORY)/linux_compatibility.a
 # The default kernel links only the bridge's archive; nothing pulls it in until the opt-in build adds the shim.
 LINUX_COMPATIBILITY_OBJECTS := $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge.o

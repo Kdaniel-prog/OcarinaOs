@@ -8,7 +8,7 @@ kernel/net/...                        protocol stack: see ../network-stack.md
         │  network_interface_transmit / poll / receive handler
 kernel/net/core/network_interface.c   interface table: lo + drivers, name, MAC, link, IPv4 address, statistics
         │  network_driver_operations_t { send, poll, read_link }
-kernel/hal/net/<driver>.c                    one file per NIC family, all on kernel/hal/bus/pci + network_driver.c helpers
+kernel/drivers/network/<driver>.c                    one file per NIC family, all on kernel/hal/bus/pci + network_driver.c helpers
 ```
 
 ### Interface layer (`kernel/net/core/network_interface.h`)
@@ -72,7 +72,7 @@ and programs the same descriptor memory again. Frames sent while suspended are l
 through the PCI bus-master clear. QEMU runs e1000, e1000e and RTL8139 through the cycle (step 20); igc and r8169 are
 compiled and reviewed only (QEMU 11.1 has no `igc` or RTL8168 model here), so they stay NOT VERIFIED.
 
-## Shared driver helpers (`kernel/hal/net/network_driver.c`)
+## Shared driver helpers (`kernel/drivers/network/network_driver.c`)
 `network_drivers_probe_all()` registers the drivers with the driver model (called from `kmain`); each has a PCI ID
 table (virtio-net matches virtio ID 1 on the virtio bus) and its interface appears in `/sys/class/net`
 `network_dma_allocate()` (`dma_allocate` from `kernel/mm/dma` with the device's address limit: `DMA_LIMIT_32_BIT` for RTL8139 and r8169),

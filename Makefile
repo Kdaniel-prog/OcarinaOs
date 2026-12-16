@@ -25,7 +25,7 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra $(DEPENDENCY_FLAGS) \
            -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel -fno-omit-frame-pointer \
-           -Ikernel -Ikernel/compatibility -Ikernel/hal -Ikernel/hal/bus -Ikernel/hal/cpu -Ikernel/hal/display -Ikernel/hal/input -Ikernel/hal/audio -Ikernel/hal/net -Ikernel/hal/storage -Ikernel/hal/platform \
+           -Ikernel -Ikernel/compatibility -Ikernel/hal -Ikernel/hal/bus -Ikernel/hal/cpu -Ikernel/drivers/gpu -Ikernel/drivers/input -Ikernel/drivers/audio -Ikernel/drivers/network -Ikernel/drivers/storage -Ikernel/hal/platform \
            -Ikernel/include -Ikernel/net -Ikernel/net/core -Ikernel/wayland \
            -Ithird_party/uacpi/include -DUACPI_USE_BUILTIN_STRING
 
@@ -67,12 +67,12 @@ kernel/compatibility/macos/%.o:               MEMORY_TAG := MEMORY_TAG_MACOS
 kernel/vfs/%.o:                 MEMORY_TAG := MEMORY_TAG_FILESYSTEM
 kernel/block/%.o:               MEMORY_TAG := MEMORY_TAG_FILESYSTEM
 kernel/net/%.o:                 MEMORY_TAG := MEMORY_TAG_NETWORK
-kernel/hal/net/%.o:                    MEMORY_TAG := MEMORY_TAG_NETWORK
+kernel/drivers/network/%.o kernel/drivers/bluetooth/%.o kernel/drivers/wifi/%.o:                    MEMORY_TAG := MEMORY_TAG_NETWORK
 kernel/drm/%.o:                 MEMORY_TAG := MEMORY_TAG_GRAPHICS
 kernel/wayland/%.o:             MEMORY_TAG := MEMORY_TAG_GRAPHICS
-kernel/hal/display/%.o:                MEMORY_TAG := MEMORY_TAG_GRAPHICS
-kernel/hal/audio/%.o kernel/hal/bus/%.o kernel/hal/cpu/%.o kernel/hal/input/%.o kernel/hal/platform/%.o kernel/hal/storage/%.o kernel/hal/usb/%.o: MEMORY_TAG := MEMORY_TAG_DRIVERS
-kernel/linux_compatibility/%.o: MEMORY_TAG := MEMORY_TAG_LINUX_COMPATIBILITY
+kernel/drivers/gpu/%.o:                MEMORY_TAG := MEMORY_TAG_GRAPHICS
+kernel/power/%.o kernel/drivers/audio/%.o kernel/hal/bus/%.o kernel/hal/cpu/%.o kernel/drivers/input/%.o kernel/hal/platform/%.o kernel/drivers/storage/%.o kernel/drivers/usb/%.o: MEMORY_TAG := MEMORY_TAG_DRIVERS
+kernel/driver_compatibility/linux/%.o: MEMORY_TAG := MEMORY_TAG_LINUX_COMPATIBILITY
 
 %.o: %.c
 	$(CC) $(CFLAGS) -DMEMORY_TAG=$(MEMORY_TAG) -c $< -o $@
@@ -156,7 +156,7 @@ include $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
 # Static analysis with a 0-new-warnings ratchet (docs/testing.md, "Static analysis"): make analyze, make analyze-update rewrites the baselines.
 ANALYZE_COMMAND = python3 tools/analyze/analyze.py --kernel-sources $(C_SRCS) kernel/lib/ubsan.c \
     --kernel-flags "$(CFLAGS) -DMEMORY_TAG=MEMORY_TAG_KERNEL" \
-    --user-flags "$(UCFLAGS) -Idistribution/userspace/setup -Idistribution/userspace/terminal -Ikernel/drm -Ikernel/hal/audio"
+    --user-flags "$(UCFLAGS) -Idistribution/desktop/setup -Idistribution/applications/terminal -Ikernel/drm -Ikernel/drivers/audio"
 
 analyze:
 	@$(ANALYZE_COMMAND)
@@ -188,7 +188,7 @@ clean:
 	      $(INSTALL_COMMAND_LINE_ISO) ocarina-graphics.iso ocarina-graphics-test.iso \
 	      $(INSTALL_TEST_OBJS) $(INSTALL_TEST_ELF) $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
 	      $(COMP_OBJS) $(COMP_ELF) \
-	      $(SETUP_OBJS) $(SETUP_ELF) distribution/userspace/setup/setup.o \
+	      $(SETUP_OBJS) $(SETUP_ELF) distribution/desktop/setup/setup.o \
 	      $(TERM_OBJS) $(TERM_ELF) \
 	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) $(UEVENT_TEST_OBJS) $(UEVENT_TEST_ELF) $(INSTALLER_OBJS) $(INSTALLER_ELF) \
 	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES)

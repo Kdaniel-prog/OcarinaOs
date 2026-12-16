@@ -15,12 +15,12 @@
 /distribution/userspace/hello
 /distribution/userspace/mactest
 /distribution/userspace/wintest.exe
-/distribution/userspace/compositor/compositor
-/distribution/userspace/setup/setup
-/distribution/userspace/terminal/terminal
+/distribution/desktop/compositor/compositor
+/distribution/desktop/setup/setup
+/distribution/applications/terminal/terminal
 /distribution/userspace/drm_test/drm_test
 /distribution/userspace/alsa_test/alsa_test
-/distribution/userspace/init/init
+/distribution/services/init/init
 /distribution/userspace/uevent_test/uevent_test
 
 # Logs
@@ -40,9 +40,12 @@ __pycache__/
 /ocarina-install-test.iso
 /ocarina-install-command-line.iso
 /iso-install-command-line/
-/distribution/userspace/installer/installer
+/distribution/installer/installer
 /distribution/userspace/install_test/install_test
 
 /iso-install-test/
 /ocarina-graphics.iso
 /ocarina-graphics-test.iso
+
+/build/
+/distribution/desktop/splash/splash

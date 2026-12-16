@@ -346,7 +346,7 @@ Every page and every heap allocation is charged to a **subsystem tag** (`memory_
 linux, windows, macos, filesystem, network, graphics, drivers, linux_compatibility, linux_pages, connection_tracking (the conntrack table: up to 8192 entries that expire by timer, up to 120 s, so the leak test checks its bound instead of counting it). Callers do not pass the tag:
 `kmalloc(size)`, `pmm_alloc()`, `pmm_alloc_contiguous(n)` and `dma_allocate(n, limit, buffer)` are macros that add
 `MEMORY_TAG`, and the Makefile defines `MEMORY_TAG` for every kernel object from its directory (for example
-`kernel/compatibility/linux/*.o` → `MEMORY_TAG_LINUX`, `kernel/hal/net/*.o` → `MEMORY_TAG_NETWORK`). A file that allocates on behalf of
+`kernel/compatibility/linux/*.o` → `MEMORY_TAG_LINUX`, `kernel/drivers/network/*.o` → `MEMORY_TAG_NETWORK`). A file that allocates on behalf of
 another subsystem can call `heap_allocate(size, tag)` or `pmm_allocate_page(tag)` directly. The PMM stores the tag of
 each page in its page frame entry, the heap stores it in the slab's per-slot tag byte (large allocations are PMM pages with the caller's tag), so a
 free decrements the right counter.

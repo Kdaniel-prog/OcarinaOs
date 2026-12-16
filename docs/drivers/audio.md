@@ -1,6 +1,6 @@
 # Audio: ALSA `/dev/snd`, Intel HDA, virtio-snd
 
-Phase H8. Code: `kernel/hal/audio/`. Status matrix: [../hardware.md](../hardware.md).
+Phase H8. Code: `kernel/drivers/audio/`. Status matrix: [../hardware.md](../hardware.md).
 
 | File | Role |
 |------|------|

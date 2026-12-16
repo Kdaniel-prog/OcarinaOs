@@ -9,7 +9,7 @@
 #include "../mm/heap.h"
 #include "platform/serial.h"
 #include "log.h"
-#include "audio/sound_card.h"
+#include "drivers/audio/sound_card.h"
 #include "platform/thermal.h"
 
 static volatile uint32_t pending_services = 0;

@@ -65,7 +65,7 @@ static void report_stack_overflow(const trap_frame_t *frame, uint64_t fault_addr
     kernel_panic("Kernel stack overflow");
 }
 
-// Called from isr_common in kernel/hal/cpu/irq.asm with CR2 read at entry; returns only when the exception was resolved.
+// Called from isr_common in kernel/arch/x86_64/irq.asm with CR2 read at entry; returns only when the exception was resolved.
 void exception_dispatch(trap_frame_t *frame, uint64_t fault_address) {
     report_stack_overflow(frame, fault_address);
     int fatal = frame->vector == EXCEPTION_DOUBLE_FAULT || frame->vector == EXCEPTION_MACHINE_CHECK;

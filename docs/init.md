@@ -6,7 +6,7 @@ started, or if it ever exits, the kernel prints `[init] ...: kernel panic` and h
 The NT and Mach demo modules (`wintest`, `mactest`) are the one exception: `execve` has no PE or Mach-O loader, so
 `kmain` still starts them itself.
 
-Source: `distribution/userspace/init/` (freestanding, no libc, about 10 KiB). Boot module order is in `distribution/boot/limine.conf`: a module
+Source: `distribution/services/init/` (freestanding, no libc, about 10 KiB). Boot module order is in `distribution/boot/limine.conf`: a module
 whose command line starts with `/` is installed at that absolute path in the ramfs (`/sbin/init`,
 `/etc/ocarina/services/<name>`).
 

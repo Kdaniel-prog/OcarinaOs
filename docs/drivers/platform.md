@@ -126,7 +126,7 @@ and cascade never, serial/parallel/RTC rarely, mouse/FPU/IDE seldom, 9-11 prefer
 the SCI) and written with `_SRS`, then `_CRS` is read again: `[ACPI] interrupt link enabled through _SRS on IRQ n`.
 SeaBIOS and OVMF enable every link on QEMU, so this path runs on real machines only.
 
-## Shutdown and reboot (`kernel/core/system_power.c`, `kernel/hal/platform/acpi_power.c`)
+## Shutdown and reboot (`kernel/power/system_power.c`, `kernel/hal/platform/acpi_power.c`)
 `reboot(2)` (syscall 169) follows Linux `kernel/reboot.c`: `EPERM` unless uid 0 (CAP_SYS_BOOT), `EINVAL` for a wrong
 magic pair (`0xfee1dead` and one of the four dates), then the command: `RESTART`, `RESTART2` (the string must be
 readable), `HALT`, `POWER_OFF`; `CAD_ON`/`CAD_OFF` return 0, `SW_SUSPEND` is `ENOSYS` (no hibernation yet, GAP-3),
@@ -168,7 +168,7 @@ the DHCPRELEASE the network stack wants to send before power-off (NET-4 has no h
 | 0xF2 | TLB shootdown IPI |
 | 0xFF | LAPIC spurious (no EOI) |
 
-Every device vector enters `interrupt_common` (`kernel/hal/cpu/irq.asm`). The stub does `swapgs` when it interrupted ring 3,
+Every device vector enters `interrupt_common` (`kernel/arch/x86_64/irq.asm`). The stub does `swapgs` when it interrupted ring 3,
 saves a full `trap_frame_t` and calls `interrupt_dispatch(frame)`. That function runs the registered handler and
 then sends the LAPIC EOI. A handler has the type `void handler(void *context)`. It runs with interrupts disabled on the
 interrupted thread's kernel stack (16 KiB, with a guard page below), so it must be short, must not block and must not allocate. To hand work to a

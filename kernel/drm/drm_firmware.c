@@ -1,7 +1,7 @@
 /* Fixed-mode DRM scanout for firmware XRGB8888 displays. All state changes run under mode_lock. */
 #include "drm_private.h"
 #include "bus/pci.h"
-#include "display/fb.h"
+#include "drivers/gpu/fb.h"
 #include "mm/vmm.h"
 #include "platform/serial.h"
 

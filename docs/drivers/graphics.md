@@ -37,10 +37,10 @@ Mesa (virgl Gallium driver, venus Vulkan driver)   compositor / KMS clients
    drm_mode.c    KMS: one CRTC/encoder/connector on the first scanout, dumb buffers, framebuffers
    drm_virtgpu.c the virtio-gpu DRM driver: drm_driver_t table, driver ioctls, object callbacks
         │
-kernel/hal/display/virtio_gpu.c   control queue on kernel/hal/bus/virtio.c, 2D + virgl 3D commands
+kernel/drivers/gpu/virtio/virtio_gpu.c   control queue on kernel/hal/bus/virtio.c, 2D + virgl 3D commands
 ```
 
-## VirtIO-GPU driver (`kernel/hal/display/virtio_gpu.c`)
+## VirtIO-GPU driver (`kernel/drivers/gpu/virtio/virtio_gpu.c`)
 - **Transport:** the shared modern virtio-pci transport `kernel/hal/bus/virtio.c` (common, notify, ISR and device-config
   regions, split queues, MSI-X or INTx), like virtio-blk, virtio-net and virtio-snd. The driver itself only reads the
   shared-memory capability with id `VIRTIO_GPU_SHM_ID_HOST_VISIBLE`. There is no legacy transport. Only the control

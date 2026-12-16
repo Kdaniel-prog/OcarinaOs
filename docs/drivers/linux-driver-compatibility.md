@@ -4,7 +4,7 @@ OcarinaOs runs **unmodified Linux kernel drivers** through a shim. The shim impl
 OcarinaOs kernel services, in the same way FreeBSD's LinuxKPI does. This is how real GPUs (amdgpu, i915/xe, NVIDIA open
 modules) and Wi-Fi (iwlwifi, rtw88/rtw89, mt76) will work. Writing those drivers from scratch is not realistic.
 
-Status (stage 1, moved to Linux 6.18 on 2026-12-12): the shim lives in `kernel/linux_compatibility/`. It is compiled
+Status (stage 1, moved to Linux 6.18 on 2026-12-12): the shim lives in `kernel/driver_compatibility/linux/`. It is compiled
 against **Linux's own headers**, not re-declared copies. Linux 6.18's virtio core, virtio-pci (modern) and virtio-rng,
 plus the library code they need (`lib/idr.c`, `lib/xarray.c`, `lib/radix-tree.c`, `lib/scatterlist.c`, `lib/bitmap.c`,
 `lib/find_bit.c`, `lib/hweight.c`, `lib/refcount.c`, `lib/iomap.c`, `drivers/pci/iomap.c`), compile unmodified. They probe a
@@ -55,7 +55,7 @@ syncobj handles and GPU-specific backends. Mesa NVK needs nouveau kernel support
 modules would require their own compatible userspace. Keep these paths distinct.
 
 ## Target Linux version
-- **Linux 6.18 LTS**, tag `v6.18` (`LINUX_UPSTREAM_TAG` in `kernel/linux_compatibility/upstream/upstream.mk`).
+- **Linux 6.18 LTS**, tag `v6.18` (`LINUX_UPSTREAM_TAG` in `kernel/driver_compatibility/linux/upstream/upstream.mk`).
 - The shim follows that version's internal API. Linux has no stable in-kernel API, so one tag is pinned and the whole
   shim moves to a new tag in one step.
 - kernel.org maintains 6.18 until at least December 2028 (6.12, the previous target, has the same projected end).
@@ -67,7 +67,7 @@ modules would require their own compatible userspace. Keep these paths distinct.
 - Since 6.18 the shim's `.c` files include the real `include/linux/*.h` from the sparse checkout. The struct layouts
   are then right by construction, and the upstream inline helpers (lists, bitops, atomics, refcounts, `container_of`,
   `wait_event`) are used as they are.
-- Only one header is replaced: `kernel/linux_compatibility/include/asm/bug.h` (searched before the upstream arch
+- Only one header is replaced: `kernel/driver_compatibility/linux/include/asm/bug.h` (searched before the upstream arch
   directory), so `BUG()` calls the shim instead of trapping on `ud2` with a bug table.
 - Upstream library files are built instead of re-implemented when they are self-contained (`lib/xarray.c` replaced the
   shim's own sorted-array xarray and IDA).
@@ -120,11 +120,11 @@ modules would require their own compatible userspace. Keep these paths distinct.
 ```
  upstream Linux driver (.c, unmodified)          third_party/linux/source/drivers/...   (fetched, never committed)
         │  #include <linux/...>
- upstream headers (+ asm/bug.h override)        third_party/linux/source/include/, kernel/linux_compatibility/include/asm/
+ upstream headers (+ asm/bug.h override)        third_party/linux/source/include/, kernel/driver_compatibility/linux/include/asm/
         │  calls
- shim implementation (Linux names)              kernel/linux_compatibility/*.c
+ shim implementation (Linux names)              kernel/driver_compatibility/linux/*.c
         │  calls only linux_compatibility_* (stdint types)
- kernel bridge                                  kernel/linux_compatibility/kernel_bridge.{h,c}
+ kernel bridge                                  kernel/driver_compatibility/linux/kernel_bridge.{h,c}
         │  calls
  OcarinaOs kernel: PMM/VMM, scheduler, shared PCI driver, VFS, serial
 ```
@@ -322,7 +322,7 @@ The `linux-init` thread runs three checks before the initcalls; smoke step 7 exp
 - **No native OcarinaOs driver uses that device.**
 - **The virtio core is reusable.** Later Linux virtio drivers need it: virtio-input, virtio-snd, virtio-crypto.
 - **bochs DRM (`drivers/gpu/drm/tiny/bochs.c`) was rejected for stage 1:**
-  - It drives the same Bochs VBE device as the native `kernel/hal/display/bga.c`, which is the overlap the rules forbid.
+  - It drives the same Bochs VBE device as the native `kernel/drivers/gpu/bga.c`, which is the overlap the rules forbid.
   - It pulls in the DRM core, the KMS atomic helpers, fbdev emulation and the GEM VRAM helpers on TTM. That is the
     stage-2 surface, roughly 100k lines of upstream code, with no way to test the basics separately.
 
@@ -338,7 +338,7 @@ make test                         # smoke steps 7 (virtio-rng) and 14 (Wi-Fi) bo
   - The checkout keeps the whole `include/` and `arch/x86/include/` trees (headers only; about 80 MB on disk) plus
     the `.c` files the build uses. Changing `LINUX_UPSTREAM_SPARSE_PATHS` widens the existing checkout; only a new tag
     clones again.
-  - Patches in `kernel/linux_compatibility/upstream/patches/*.patch` are applied after the checkout. There are none
+  - Patches in `kernel/driver_compatibility/linux/upstream/patches/*.patch` are applied after the checkout. There are none
     today: all upstream files build unmodified.
 - **Smoke step 7:**
   - It runs the test only if `third_party/linux/source/.fetched` exists. Otherwise it prints a `SKIP` line, so

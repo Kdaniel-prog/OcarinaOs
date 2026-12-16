@@ -1,0 +1,260 @@
+/* kernel/drivers/usb/usb.c — USB core: enumeration, configuration, class driver dispatch, hotplug (see docs/drivers/usb.md). */
+#include "usb.h"
+#include "hid_report.h"
+#include "platform/serial.h"
+#include "../../mm/heap.h"
+#include "../../sched/process.h"
+#include "../../core/kernel_services.h"
+
+#define USB_MAXIMUM_DEVICES             32
+#define USB_ROUTE_PORT_LIMIT            15
+#define USB_ROUTE_BITS_PER_TIER         4
+#define USB_DEVICE_DESCRIPTOR_PREFIX    8
+#define USB_HID_DESCRIPTOR_SIZE         9
+#define USB_CONNECT_DEBOUNCE_TICKS      10
+#define USB_SUPER_SPEED_PACKET_SIZE     512
+#define USB_HIGH_SPEED_PACKET_SIZE      64
+#define USB_FULL_SPEED_PACKET_SIZE      8
+
+static usb_device_t *devices[USB_MAXIMUM_DEVICES];
+
+static const char *speed_name(uint8_t speed) {
+    switch (speed) {
+    case XHCI_SPEED_LOW:   return "low";
+    case XHCI_SPEED_FULL:  return "full";
+    case XHCI_SPEED_HIGH:  return "high";
+    case XHCI_SPEED_SUPER: return "super";
+    default:               return "unknown";
+    }
+}
+
+int usb_control_transfer(usb_device_t *device, uint8_t request_type, uint8_t request,
+                         uint16_t value, uint16_t index, uint16_t length) {
+    if (length > USB_CONTROL_BUFFER_SIZE) return -1;
+    return xhci_control_transfer(device->controller, device->slot_id, request_type, request, value, index,
+                                 device->control_buffer_physical, length);
+}
+
+int usb_endpoint_open(usb_device_t *device, const usb_endpoint_descriptor_t *endpoint) {
+    return xhci_endpoint_configure(device->controller, device->slot_id, endpoint->endpoint_address,
+                                   endpoint->attributes, endpoint->max_packet_size, endpoint->interval);
+}
+
+const usb_endpoint_descriptor_t *usb_interface_find_endpoint(const usb_interface_t *interface,
+                                                             uint8_t transfer_type, int direction_in) {
+    for (int index = 0; index < interface->endpoint_count; index++) {
+        const usb_endpoint_descriptor_t *endpoint = &interface->endpoints[index];
+        int is_in = (endpoint->endpoint_address & USB_ENDPOINT_DIRECTION_IN) != 0;
+        if ((endpoint->attributes & USB_TRANSFER_TYPE_MASK) == transfer_type && is_in == !!direction_in) return endpoint;
+    }
+    return NULL;
+}
+
+usb_device_t *usb_device_find_child(xhci_controller_t *controller, const usb_device_t *parent, uint8_t port) {
+    for (int index = 0; index < USB_MAXIMUM_DEVICES; index++) {
+        usb_device_t *device = devices[index];
+        if (device && device->controller == controller && device->parent == parent && device->port == port) return device;
+    }
+    return NULL;
+}
+
+/* ── Enumeration ──────────────────────────────────────────────────────────── */
+
+/* A short descriptor fails: the rest of the buffer would be stale data from an earlier request. */
+static int descriptor_read(usb_device_t *device, uint8_t type, uint16_t length) {
+    int received = usb_control_transfer(device, USB_REQUEST_DIRECTION_IN | USB_REQUEST_RECIPIENT_DEVICE,
+                                        USB_REQUEST_GET_DESCRIPTOR, (uint16_t)(type << 8), 0, length);
+    return received < length ? -1 : received;
+}
+
+static void location_compute(usb_device_t *device, uint8_t speed) {
+    xhci_device_location_t *location = &device->location;
+    const usb_device_t *parent = device->parent;
+    location->speed = speed;
+    if (!parent) {
+        location->root_port = device->port;
+        return;
+    }
+    uint32_t route_port = device->port > USB_ROUTE_PORT_LIMIT ? USB_ROUTE_PORT_LIMIT : device->port;
+    location->root_port = parent->location.root_port;
+    location->route_string = parent->location.route_string | (route_port << (USB_ROUTE_BITS_PER_TIER * parent->depth));
+    device->depth = (uint8_t)(parent->depth + 1);
+    if (speed != XHCI_SPEED_LOW && speed != XHCI_SPEED_FULL) return;
+    /* Low/full-speed devices talk through the nearest high-speed hub's transaction translator. */
+    if (parent->location.speed == XHCI_SPEED_HIGH) {
+        location->transaction_translator_slot = parent->slot_id;
+        location->transaction_translator_port = device->port;
+        location->multiple_transaction_translators = parent->multiple_transaction_translators;
+    } else {
+        location->transaction_translator_slot = parent->location.transaction_translator_slot;
+        location->transaction_translator_port = parent->location.transaction_translator_port;
+        location->multiple_transaction_translators = parent->location.multiple_transaction_translators;
+    }
+}
+
+static uint16_t default_packet_size(uint8_t speed) {
+    if (speed == XHCI_SPEED_SUPER) return USB_SUPER_SPEED_PACKET_SIZE;
+    if (speed == XHCI_SPEED_HIGH) return USB_HIGH_SPEED_PACKET_SIZE;
+    return USB_FULL_SPEED_PACKET_SIZE;
+}
+
+/* Full-speed devices may use 8–64 bytes on endpoint 0; SuperSpeed reports it as a power of two. */
+static int control_packet_size_discover(usb_device_t *device) {
+    if (descriptor_read(device, USB_DESCRIPTOR_DEVICE, USB_DEVICE_DESCRIPTOR_PREFIX) < 0) return -1;
+    uint8_t reported = device->control_buffer[USB_DEVICE_DESCRIPTOR_PREFIX - 1];
+    // Like Linux usb_ep0_reinit: SuperSpeed uses 512 (exponent 9); others need 8, 16, 32 or 64.
+    int super_speed = device->location.speed == XHCI_SPEED_SUPER;
+    uint16_t packet_size = super_speed ? USB_SUPER_SPEED_PACKET_SIZE : reported;
+    if (!super_speed && (reported < USB_FULL_SPEED_PACKET_SIZE || reported > USB_HIGH_SPEED_PACKET_SIZE || (reported & (reported - 1))))
+        return -1;
+    if (packet_size == default_packet_size(device->location.speed)) return 0;
+    return xhci_control_endpoint_update(device->controller, device->slot_id, packet_size);
+}
+
+static void interfaces_parse(usb_device_t *device, uint16_t total_length) {
+    usb_interface_t *current = NULL;
+    uint32_t offset = 0;
+    while (offset + 2 <= total_length) {
+        const uint8_t *descriptor = device->control_buffer + offset;
+        uint8_t length = descriptor[0];
+        if (length < 2 || offset + length > total_length) break;
+        if (descriptor[1] == USB_DESCRIPTOR_INTERFACE && length >= sizeof(usb_interface_descriptor_t)) {
+            const usb_interface_descriptor_t *interface = (const usb_interface_descriptor_t *)descriptor;
+            current = NULL;
+            if (interface->alternate_setting == 0 && device->interface_count < USB_MAXIMUM_INTERFACES) {
+                current = &device->interfaces[device->interface_count++];
+                usb_memory_copy(&current->descriptor, interface, sizeof(*interface));
+            }
+        } else if (descriptor[1] == USB_DESCRIPTOR_ENDPOINT && length >= sizeof(usb_endpoint_descriptor_t)
+                   && current && current->endpoint_count < USB_MAXIMUM_INTERFACE_ENDPOINTS) {
+            usb_memory_copy(&current->endpoints[current->endpoint_count++], descriptor, sizeof(usb_endpoint_descriptor_t));
+        } else if (descriptor[1] == USB_DESCRIPTOR_HID && length >= USB_HID_DESCRIPTOR_SIZE && current) {
+            // bcdHID, country, descriptor count, then (type, length) pairs; the first pair is the report descriptor.
+            if (descriptor[6] == USB_DESCRIPTOR_HID_REPORT) current->hid_report_descriptor_length = (uint16_t)(descriptor[7] | descriptor[8] << 8);
+        }
+        offset += length;
+    }
+}
+
+static int configuration_select(usb_device_t *device) {
+    if (descriptor_read(device, USB_DESCRIPTOR_CONFIGURATION, sizeof(usb_configuration_descriptor_t)) < 0) return -1;
+    const usb_configuration_descriptor_t *configuration = (const usb_configuration_descriptor_t *)device->control_buffer;
+    uint16_t total_length = configuration->total_length;
+    device->configuration_value = configuration->configuration_value;
+    if (total_length > USB_CONTROL_BUFFER_SIZE) total_length = USB_CONTROL_BUFFER_SIZE;
+    if (descriptor_read(device, USB_DESCRIPTOR_CONFIGURATION, total_length) < 0) return -1;
+    interfaces_parse(device, total_length);
+    return usb_control_transfer(device, USB_REQUEST_RECIPIENT_DEVICE, USB_REQUEST_SET_CONFIGURATION, device->configuration_value, 0, 0);
+}
+
+static void device_log(const usb_device_t *device) {
+    serial_puts("[USB] device ");
+    serial_put_hex(device->descriptor.vendor_id, 4);
+    serial_putc(':');
+    serial_put_hex(device->descriptor.product_id, 4);
+    serial_puts(", ");
+    serial_puts(speed_name(device->location.speed));
+    serial_puts(" speed, port ");
+    serial_put_decimal(device->port);
+    serial_puts(", depth ");
+    serial_put_decimal(device->depth);
+    serial_puts(", ");
+    serial_put_decimal(device->interface_count);
+    serial_puts(" interfaces\n");
+}
+
+static void device_free(usb_device_t *device) {
+    if (device->slot_id) xhci_device_destroy(device->controller, device->slot_id);
+    if (device->control_buffer) dma_free(device->control_buffer_physical, 1);
+    kfree(device);
+}
+
+usb_device_t *usb_device_attach(xhci_controller_t *controller, usb_device_t *parent, uint8_t port, uint8_t speed) {
+    int free_index = 0;
+    while (free_index < USB_MAXIMUM_DEVICES && devices[free_index]) free_index++;
+    if (free_index == USB_MAXIMUM_DEVICES) return NULL;
+
+    usb_device_t *device = kmalloc(sizeof(usb_device_t));
+    if (!device) return NULL;
+    uint8_t *bytes = (uint8_t *)device;
+    for (size_t offset = 0; offset < sizeof(*device); offset++) bytes[offset] = 0;
+    device->controller = controller;
+    device->parent = parent;
+    device->port = port;
+    location_compute(device, speed);
+
+    device->control_buffer = xhci_dma_allocate(controller, 1, &device->control_buffer_physical);
+    if (device->control_buffer)
+        device->slot_id = xhci_device_create(controller, &device->location, default_packet_size(speed));
+    if (!device->slot_id || control_packet_size_discover(device) != 0
+        || descriptor_read(device, USB_DESCRIPTOR_DEVICE, sizeof(usb_device_descriptor_t)) < 0) {
+        serial_puts("[USB] enumeration failed on port ");
+        serial_put_decimal(port);
+        serial_puts("\n");
+        device_free(device);
+        return NULL;
+    }
+    usb_memory_copy(&device->descriptor, device->control_buffer, sizeof(usb_device_descriptor_t));
+    if (configuration_select(device) != 0) {
+        serial_puts("[USB] configuration failed\n");
+        device_free(device);
+        return NULL;
+    }
+    devices[free_index] = device;
+    device_log(device);
+    usb_bus_device_add(device);
+    return device;
+}
+
+/* Children go first, then the slot (so no callback can fire any more), then the driver state. */
+void usb_device_detach(usb_device_t *device) {
+    for (int index = 0; index < USB_MAXIMUM_DEVICES; index++)
+        if (devices[index] && devices[index]->parent == device) usb_device_detach(devices[index]);
+    for (int index = 0; index < USB_MAXIMUM_DEVICES; index++)
+        if (devices[index] == device) devices[index] = NULL;
+    xhci_device_destroy(device->controller, device->slot_id);
+    device->slot_id = 0;
+    usb_bus_device_remove(device);
+    serial_puts("[USB] device removed from port ");
+    serial_put_decimal(device->port);
+    serial_puts("\n");
+    device_free(device);
+}
+
+/* ── Root hub hotplug ─────────────────────────────────────────────────────── */
+
+static void root_port_changed(xhci_controller_t *controller, uint8_t port) {
+    usb_device_t *existing = usb_device_find_child(controller, NULL, port);
+    int connected = xhci_port_connected(controller, port);
+    if (existing && !connected) usb_device_detach(existing);
+    if (existing || !connected) return;
+    xhci_sleep_ticks(USB_CONNECT_DEBOUNCE_TICKS);
+    if (!xhci_port_connected(controller, port) || xhci_port_reset(controller, port) != 0) return;
+    usb_device_attach(controller, NULL, port, xhci_port_speed(controller, port));
+}
+
+static void usb_service(void) {
+    xhci_process_all_events();
+    for (int index = 0; index < xhci_controller_count(); index++) {
+        xhci_controller_t *controller = xhci_controller_at(index);
+        int port;
+        while ((port = xhci_next_port_change(controller)) != 0) root_port_changed(controller, (uint8_t)port);
+    }
+    usb_bus_poll_drivers();
+}
+
+/* Enumeration waits for slow devices, so controller start and hotplug run on their own thread. */
+static void usb_thread(void) {
+    serial_puts(hid_report_self_test() ? "[USB] HID report parser self-test: joystick mapped like Linux\n"
+                                       : "[USB] HID report parser self-test FAILED\n");
+    usb_bus_initialize();
+    if (!xhci_initialize()) thread_exit();
+    for (;;) {
+        usb_service();
+        xhci_wait_for_work();
+    }
+}
+
+void usb_initialize(void) {
+    kernel_thread_start(usb_thread);
+}

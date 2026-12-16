@@ -17,7 +17,7 @@ Read these before you design anything:
 2. **No GUI in the kernel.** The kernel exposes devices: DRM/KMS on `/dev/dri/card0`, evdev, shm, sockets. All drawing
    happens in userspace.
 3. **The compositor speaks real Wayland** (xdg-shell, wl_shm, wl_seat, then linux-dmabuf). Don't extend the old custom
-   protocol (`distribution/userspace/compositor/proto.h`) or the in-kernel `kernel/wayland/` server. Migrate them, then delete them.
+   protocol (`distribution/desktop/compositor/proto.h`) or the in-kernel `kernel/wayland/` server. Migrate them, then delete them.
 4. **Windows software runs through the Ocarina Game Layer** (Wine + DXVK + VKD3D-Proton) on the Linux ABI.
    The native NT personality is only for small PE tools. Don't grow a Win32 rewrite.
 5. **Reuse unmodified upstream userspace** (glibc, Mesa, Wine, SDL, Chrome) wherever possible. If a program fails,
@@ -33,9 +33,9 @@ Read these before you design anything:
 | Adding | Location | Also do |
 |--------|----------|---------|
 | Linux syscall | `kernel/compatibility/linux/` | match man page semantics and errno; test with a static test ELF |
-| Driver | `kernel/hal/<bus or class>/` | expose it through a Linux-compatible `/dev` node |
+| Driver | `kernel/drivers/<class>/` | expose it through a Linux-compatible `/dev` node |
 | Filesystem | `kernel/vfs/<name>/` | Rust preferred for new parsers (`docs/research/language-choice.md`) |
-| Shell app / UI component | `distribution/userspace/shell/<app>/` | follow `docs/ui-design.md` tokens, Wayland client |
+| Shell app / UI component | `distribution/desktop/shell/<app>/` | follow `docs/ui-design.md` tokens, Wayland client |
 | Design change | update `docs/architecture.md` or `docs/ui-design.md` **first**, then the code |
 
 Also follow the `clean-code` skill: full names, no dead code, one-line comments, docs review, no garbage.

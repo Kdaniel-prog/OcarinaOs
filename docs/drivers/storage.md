@@ -1,6 +1,6 @@
 # Storage drivers
 
-Phase H3. Code: `kernel/block/`, `kernel/hal/storage/`. Status matrix: [../hardware.md](../hardware.md).
+Phase H3. Code: `kernel/block/`, `kernel/drivers/storage/`. Status matrix: [../hardware.md](../hardware.md).
 
 ## Block device layer (`kernel/block/block.c`)
 Every disk driver fills a `block_device_t` (name, driver name, sector size, sector count, read/write/flush callbacks,
@@ -116,12 +116,12 @@ rebuilds the admin and I/O queues as the command-timeout recovery does. `shutdow
 once the disks were flushed. ATA PIO and virtio-blk have no `resume` yet. Step 20 reads a sector from an AHCI and an NVMe
 disk after the cycle.
 
-## ATA PIO (`kernel/hal/storage/ata.c`)
+## ATA PIO (`kernel/drivers/storage/ata.c`)
 Primary legacy IDE channel (ports 0x1F0/0x3F6), master and slave, 28-bit LBA, 512-byte sectors, at most 255
 sectors per command. `ata_identify_parse` decodes IDENTIFY data (model, LBA28/LBA48 sector count, logical sector
 size) and is shared with AHCI. On q35 there is no legacy IDE channel and the probe finds nothing.
 
-## AHCI (`kernel/hal/storage/ahci.c`)
+## AHCI (`kernel/drivers/storage/ahci.c`)
 1. Finds PCI class 01/06 interface 01, maps ABAR (BAR5), enables memory space and bus mastering.
 2. BIOS/OS handoff when `CAP2.BOH` is set, then HBA reset (`GHC.HR`) and `GHC.AE`.
 3. For each implemented port: spin up and power on, wait for `SSTS.DET = 3`, stop the port, point `PxCLB`/`PxFB`
@@ -132,7 +132,7 @@ size) and is shared with AHCI. On q35 there is no legacy IDE channel and the pro
 
 Not yet: ATAPI (CD-ROM), NCQ, multiple slots, port multipliers, hot plug.
 
-## NVMe (`kernel/hal/storage/nvme.c`)
+## NVMe (`kernel/drivers/storage/nvme.c`)
 1. Finds PCI class 01/08 interface 02, maps BAR0.
 2. Reset: clear `CC.EN`, wait for `CSTS.RDY = 0` (timeout from `CAP.TO`), program `AQA`/`ASQ`/`ACQ` with a 16-entry
    admin queue pair, set `CC` (enable, 64-byte SQ entries, 16-byte CQ entries, 4 KiB pages), wait for `RDY`.
@@ -148,7 +148,7 @@ Completion: the I/O completion queue is created with interrupts enabled on vecto
 of the next completion entry after each wake-up, skips entries whose command identifier is not the one it waits for,
 then advances the CQ head doorbell. On a shared INTx line the handler acts only when a completion is pending.
 
-## virtio-blk (`kernel/hal/storage/virtio_block.c`)
+## virtio-blk (`kernel/drivers/storage/virtio_block.c`)
 Matches 1AF4:1042 (modern) and 1AF4:1001 (transitional, as on QEMU's q35 root bus) and uses only the modern
 transport: walks the vendor-specific capabilities (`pci_find_capability(..., PCI_CAPABILITY_VENDOR, ...)`) and maps
 the common, notify and device configuration regions. Negotiates `VIRTIO_F_VERSION_1` (plus `VIRTIO_BLK_F_RO` when

@@ -12,7 +12,7 @@
 #include "device/device.h"
 #include "vfs/sysfs.h"
 #include "../../core/kernel_services.h"
-#include "../../core/system_power.h"
+#include "../../power/system_power.h"
 #include <uacpi/notify.h>
 #include <uacpi/uacpi.h>
 

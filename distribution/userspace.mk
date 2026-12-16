@@ -20,11 +20,11 @@ $(COMP_ELF): $(COMP_OBJS)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $(COMP_OBJS) -o $@
 	@echo "[LD] $@"
 
-distribution/userspace/compositor/start.o: $(COMP_ASM)
+distribution/desktop/compositor/start.o: $(COMP_ASM)
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
 
-distribution/userspace/compositor/compositor.o: $(COMP_C)
+distribution/desktop/compositor/compositor.o: $(COMP_C)
 	$(CC) $(UCFLAGS) -c $< -o $@
 	@echo "[CC] $<"
 
@@ -32,19 +32,19 @@ $(SETUP_ELF): $(SETUP_OBJS)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $(SETUP_OBJS) -o $@
 	@echo "[LD] $@"
 
-distribution/userspace/setup/start.o: $(SETUP_ASM)
+distribution/desktop/setup/start.o: $(SETUP_ASM)
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
 
 # All setup wizard C files share the same UCFLAGS + include paths
-SETUP_UCFLAGS := $(UCFLAGS) -Idistribution/userspace/setup
+SETUP_UCFLAGS := $(UCFLAGS) -Idistribution/desktop/setup
 
-distribution/userspace/setup/%.o: distribution/userspace/setup/%.c
+distribution/desktop/setup/%.o: distribution/desktop/setup/%.c
 	$(CC) $(SETUP_UCFLAGS) -c $< -o $@
 	@echo "[CC] $<"
 
-distribution/userspace/setup/pages/%.o: distribution/userspace/setup/pages/%.c
-	@mkdir -p distribution/userspace/setup/pages
+distribution/desktop/setup/pages/%.o: distribution/desktop/setup/pages/%.c
+	@mkdir -p distribution/desktop/setup/pages
 	$(CC) $(SETUP_UCFLAGS) -c $< -o $@
 	@echo "[CC] $<"
 
@@ -52,12 +52,12 @@ $(TERM_ELF): $(TERM_OBJS)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $(TERM_OBJS) -o $@
 	@echo "[LD] $@"
 
-distribution/userspace/terminal/start.o: $(TERM_ASM)
+distribution/applications/terminal/start.o: $(TERM_ASM)
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
 
-distribution/userspace/terminal/terminal.o: $(TERM_C)
-	$(CC) $(UCFLAGS) -Idistribution/userspace/terminal -c $< -o $@
+distribution/applications/terminal/terminal.o: $(TERM_C)
+	$(CC) $(UCFLAGS) -Idistribution/applications/terminal -c $< -o $@
 	@echo "[CC] $<"
 
 $(DRM_TEST_ELF): $(DRM_TEST_OBJS)
@@ -81,18 +81,18 @@ distribution/userspace/alsa_test/start.o: distribution/userspace/alsa_test/start
 	@echo "[ASM] $<"
 
 distribution/userspace/alsa_test/alsa_test.o: distribution/userspace/alsa_test/alsa_test.c
-	$(CC) $(UCFLAGS) -Ikernel/hal/audio -c $< -o $@
+	$(CC) $(UCFLAGS) -Ikernel/drivers/audio -c $< -o $@
 	@echo "[CC] $<"
 
 $(INIT_ELF): $(INIT_OBJS)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $(INIT_OBJS) -o $@
 	@echo "[LD] $@"
 
-distribution/userspace/init/start.o: distribution/userspace/init/start.asm
+distribution/services/init/start.o: distribution/services/init/start.asm
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
 
-distribution/userspace/init/init.o: distribution/userspace/init/init.c
+distribution/services/init/init.o: distribution/services/init/init.c
 	$(CC) $(UCFLAGS) -c $< -o $@
 	@echo "[CC] $<"
 
@@ -100,12 +100,12 @@ $(INSTALLER_ELF): $(INSTALLER_OBJS)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $(INSTALLER_OBJS) -o $@
 	@echo "[LD] $@"
 
-distribution/userspace/installer/start.o: distribution/userspace/installer/start.asm
+distribution/installer/start.o: distribution/installer/start.asm
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
 
-distribution/userspace/installer/%.o: distribution/userspace/installer/%.c
-	$(CC) $(UCFLAGS) -Idistribution/userspace/installer -c $< -o $@
+distribution/installer/%.o: distribution/installer/%.c
+	$(CC) $(UCFLAGS) -Idistribution/installer -c $< -o $@
 	@echo "[CC] $<"
 
 $(INSTALL_TEST_ELF): $(INSTALL_TEST_OBJS)

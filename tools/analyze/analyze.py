@@ -32,7 +32,7 @@ def location(match):
 
 
 def compile_command(arguments, source):
-    flags = shlex.split(arguments.user_flags if source.startswith("distribution/userspace/") else arguments.kernel_flags)
+    flags = shlex.split(arguments.user_flags if source.startswith("distribution/") else arguments.kernel_flags)
     return flags + [source, "-c", "-o", "/dev/null"]
 
 

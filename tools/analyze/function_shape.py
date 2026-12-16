@@ -7,7 +7,7 @@ import sys
 MAXIMUM_PARAMETERS = 4
 MAXIMUM_LINES = 60
 EXEMPT_PREFIXES = ("sys_", "Nt", "Zw", "bsd_", "mach_")
-EXEMPT_DIRECTORIES = ("kernel/linux_compatibility/", "third_party/")
+EXEMPT_DIRECTORIES = ("kernel/driver_compatibility/linux/", "third_party/")
 TOKENS = re.compile(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|^[ \t]*#(?:\\\n|[^\n])*', re.DOTALL | re.MULTILINE)
 ATTRIBUTE_SUFFIX = re.compile(r"\s*__attribute__\s*\(\(.*\)\)\s*$", re.DOTALL)
 

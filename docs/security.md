@@ -25,7 +25,7 @@ path) and `linux_resolve_path(dirfd, user_path, out)` in `kernel/compatibility/l
 1. `kernel/mm/user_memory.c` rejects ranges that wrap or reach `USER_SPACE_END` (`0x7FFFFFFFF000`, Linux's
    `TASK_SIZE_MAX`: the last canonical page is never user memory, so kernel and non-canonical addresses never reach the
    copy).
-2. The copy itself runs in `kernel/hal/cpu/user_copy.asm` (`rep movsb`, `rep stosb`, a byte loop for strings). Each
+2. The copy itself runs in `kernel/arch/x86_64/user_copy.asm` (`rep movsb`, `rep stosb`, a byte loop for strings). Each
    instruction that may touch user memory has an entry in the `.exception_table` section: (faulting instruction,
    fixup address).
 3. A page fault in kernel mode first goes to the Linux exception hook (`kernel/compatibility/linux/signal.c`). For an address below

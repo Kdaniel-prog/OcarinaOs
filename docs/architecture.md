@@ -57,12 +57,14 @@ Rules:
 
 | Responsibility | Location | Execution model |
 |---|---|---|
-| CPU, graphics, storage and input | `kernel/hal/` | Drivers expose device interfaces to the VFS. |
-| Imported Linux drivers | `kernel/linux_compatibility/` | The driver bridge adapts Linux kernel interfaces. |
+| CPU entry and hardware interfaces | `kernel/arch/x86_64/`, `kernel/hal/` | Architecture-specific assembly, CPU support, buses and platform firmware. |
+| Device drivers | `kernel/drivers/` | GPU, audio, input, storage, network, wireless and USB devices. |
+| Device lifecycle and power | `kernel/device/`, `kernel/power/` | Driver registration, suspend tests, shutdown and restart. |
+| Imported Linux drivers | `kernel/driver_compatibility/linux/` | The driver bridge adapts Linux kernel interfaces. |
 | Linux apps | `kernel/compatibility/linux/` | ELF loading and system calls use the shared scheduler, virtual memory, IPC and VFS. |
 | Windows apps | `distribution/userspace/` | Wine runs on the Linux ABI. Proton and the graphics stack belong here. The native PE tests in `kernel/compatibility/windows/` exercise a small NT subset. |
 | macOS apps, later | `kernel/compatibility/macos/` | Keep Mach-O and Darwin experiments isolated. Evaluate Darling in userspace after Linux and Windows. |
-| Desktop and app policy | `distribution/userspace/` | The compositor, shell, store and settings communicate through userspace services. The kernel enforces resource access. |
+| Desktop and app policy | `distribution/desktop/`, `distribution/services/`, `distribution/applications/` | The compositor, shell, store and settings communicate through userspace services. The kernel enforces resource access. |
 
 The default image runs the compositor and setup wizard. Wine currently comes from the test disk.
 The store, per-app permission prompts, Proton and Darling are planned components.
@@ -73,7 +75,7 @@ The store, per-app permission prompts, Proton and Darling are planned components
 |------|-----|
 | The kernel does no drawing and has no GUI. It exposes devices only. | Crash isolation and low kernel footprint |
 | GUI, shell and apps are userspace processes. | Same as every modern OS |
-| The compositor speaks the **real Wayland protocol**. The old custom `distribution/userspace/compositor/proto.h` protocol and the in-kernel `kernel/wayland/` server are migration leftovers: move the Wayland server into the userspace compositor, then delete both. | Chrome (Ozone/Wayland), Firefox, GTK, Qt, SDL2 and Wine's `winewayland.drv` all work with no porting |
+| The compositor speaks the **real Wayland protocol**. The old custom `distribution/desktop/compositor/proto.h` protocol and the in-kernel `kernel/wayland/` server are migration leftovers: move the Wayland server into the userspace compositor, then delete both. | Chrome (Ozone/Wayland), Firefox, GTK, Qt, SDL2 and Wine's `winewayland.drv` all work with no porting |
 | Device interfaces copy Linux (DRM ioctls, evdev structs, ALSA). | Mesa, libinput and SDL run unmodified |
 | Networking is in the kernel up to sockets. TLS and HTTP live in userspace libraries. | Same split as Linux. Browsers bring their own TLS |
 | Windows games go through Wine/Proton on the Linux ABI, not through a native Win32 rewrite. | ReactOS shows that a native rewrite takes decades |
@@ -131,7 +133,7 @@ only kept safe: per-process handle tables of `open_file_t`, unknown services fai
 helpers, and every personality shares one process teardown ([security.md](security.md#nt-and-mach-personalities-sec-4)).
 
 ### Networking
-NIC drivers (`kernel/hal/net/`) register with the network interface layer (`kernel/net/core/network_interface`); the stack
+NIC drivers (`kernel/drivers/network/`) register with the network interface layer (`kernel/net/core/network_interface`); the stack
 (ARP, IPv4, DHCP, TCP, `AF_INET` stream sockets) sends and receives only through it and binds to the first interface
 with link up. Details and the driver list: [drivers/network.md](drivers/network.md).
 NIC interrupts wake the network thread (`kernel/net/core/net.c`), which sleeps until the next interrupt or stack
@@ -153,7 +155,7 @@ Shared libraries are `.so`. File Explorer shows the name and icon from the `.des
 
 ### Opening a download and granting access (planned)
 
-Keep the system installer in `distribution/userspace/installer/`. It formats disks and installs OcarinaOs.
+Keep the system installer in `distribution/installer/`. It formats disks and installs OcarinaOs.
 Opening a downloaded app must never invoke that installer. The proposed app flow has four parts.
 
 1. File Explorer sends the selected file to a userspace app service. Identify the format from the

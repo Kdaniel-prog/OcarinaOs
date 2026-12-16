@@ -2,7 +2,7 @@
 #include "acpi_bus.h"
 #include "acpi_interpreter.h"
 #include "serial.h"
-#include "input/evdev.h"
+#include "drivers/input/evdev.h"
 #include "../../compatibility/linux/linux_uapi.h"
 #include "../../vfs/sysfs.h"
 #include <uacpi/notify.h>

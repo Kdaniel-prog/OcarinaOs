@@ -85,7 +85,7 @@ nominal 24 = 2400 MHz) with a SystemIO DesiredPerformance register. **CRITICAL**
 | `gcc-analyzer` | GCC 13 `-fanalyzer` with the kernel (or userspace) compiler flags: leaks, double free, use after free, NULL dereference, uninitialized values | `file\|function\|-Wanalyzer-...\|message` |
 | `cppcheck` | `--enable=warning,performance,portability`, one configuration, suppressions only in `tools/analyze/cppcheck_suppressions.txt` (one reason per entry) | `file\|id\|message` |
 | `sparse` | `cgcc -no-compile` (Sparse 0.6.4 with GCC's predefined macros): address spaces, NULL as `0`, truncating casts, symbols that should be `static` | `file\|message` |
-| `function-shape` | `tools/analyze/function_shape.py`: more than 4 parameters (CLAUDE.md rule 11) or more than 60 lines. Exempt: `sys_*`, `Nt*`, `Zw*`, `bsd_*`, `mach_*` handlers (external ABI), `kernel/linux_compatibility/` and `third_party/` | `file\|function\|parameters` or `\|lines` |
+| `function-shape` | `tools/analyze/function_shape.py`: more than 4 parameters (CLAUDE.md rule 11) or more than 60 lines. Exempt: `sys_*`, `Nt*`, `Zw*`, `bsd_*`, `mach_*` handlers (external ABI), `kernel/driver_compatibility/linux/` and `third_party/` | `file\|function\|parameters` or `\|lines` |
 
 Baseline lines carry no line numbers, so edits elsewhere in a file do not disturb them; a repeated line counts once per occurrence. `python3 tools/analyze/function_shape.py <files>` prints the sizes (`kernel/vfs/ntfs.c stream_load: 6 parameters`).
 

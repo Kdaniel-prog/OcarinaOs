@@ -1,11 +1,11 @@
 kernel/hal/cpu/idt.c|symbol 'exception_dispatch' was not declared. Should it be static?
 kernel/hal/cpu/idt.c|symbol 'interrupt_dispatch' was not declared. Should it be static?
 kernel/hal/cpu/msr.h|cast truncates bits from constant value (10000800000000 becomes 0)
-kernel/hal/display/fb.c|no newline at end of file
-kernel/hal/input/kbd.c|cast truncates bits from constant value (ffffff7f becomes 7f)
-kernel/hal/input/kbd.h|no newline at end of file
-kernel/hal/input/kbd_layout.c|no newline at end of file
-kernel/hal/input/mouse.h|no newline at end of file
+kernel/drivers/gpu/fb.c|no newline at end of file
+kernel/drivers/input/kbd.c|cast truncates bits from constant value (ffffff7f becomes 7f)
+kernel/drivers/input/kbd.h|no newline at end of file
+kernel/drivers/input/kbd_layout.c|no newline at end of file
+kernel/drivers/input/mouse.h|no newline at end of file
 kernel/hal/platform/io_apic.c|Using plain integer as NULL pointer
 kernel/hal/platform/rtc.c|cast truncates bits from constant value (ffffff7f becomes 7f)
 kernel/include/assets/images/logo_data.h|symbol 'logo_h' was not declared. Should it be static?
@@ -31,8 +31,8 @@ distribution/userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
 distribution/userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
 distribution/userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
 distribution/userspace/alsa_test/alsa_test.c|symbol 'alsa_test_main' was not declared. Should it be static?
-distribution/userspace/compositor/compositor.c|symbol 'compositor_main' was not declared. Should it be static?
+distribution/desktop/compositor/compositor.c|symbol 'compositor_main' was not declared. Should it be static?
 distribution/userspace/drm_test/drm_test.c|symbol 'drm_test_main' was not declared. Should it be static?
-distribution/userspace/setup/setup_wizard_main.c|Using plain integer as NULL pointer
-distribution/userspace/setup/setup_wizard_main.c|symbol 'setup_main' was not declared. Should it be static?
-distribution/userspace/terminal/terminal.c|symbol 'terminal_main' was not declared. Should it be static?
+distribution/desktop/setup/setup_wizard_main.c|Using plain integer as NULL pointer
+distribution/desktop/setup/setup_wizard_main.c|symbol 'setup_main' was not declared. Should it be static?
+distribution/applications/terminal/terminal.c|symbol 'terminal_main' was not declared. Should it be static?

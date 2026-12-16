@@ -2,7 +2,7 @@
 #include "task.h"
 #include "core/kexec.h"
 #include "device/device.h"
-#include "core/system_power.h"
+#include "power/system_power.h"
 #include "platform/serial.h"
 #include "mm/user_memory.h"
 #include <stddef.h>

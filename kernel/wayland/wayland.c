@@ -12,10 +12,10 @@
 #include "wayland.h"
 #include "../compatibility/linux/unix_socket.h"
 #include "../hal/platform/serial.h"
-#include "../hal/display/fb.h"
-#include "../hal/display/gfx.h"
-#include "../hal/input/kbd.h"
-#include "../hal/input/mouse.h"
+#include "../drivers/gpu/fb.h"
+#include "../drivers/gpu/gfx.h"
+#include "../drivers/input/kbd.h"
+#include "../drivers/input/mouse.h"
 #include "../mm/heap.h"
 #include <stdint.h>
 #include <stddef.h>
