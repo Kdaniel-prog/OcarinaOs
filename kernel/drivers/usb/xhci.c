@@ -47,7 +47,6 @@ extern volatile uint64_t tick_count;
 #define XHCI_OPERATIONAL_CRCR        0x18
 #define XHCI_CRCR_COMMAND_ABORT      (1u << 2)
 #define XHCI_CRCR_RING_RUNNING       (1u << 3)
-#define XHCI_COMPLETION_DEVICE_GONE  19      /* Context State Error: reported to transfers cut off by a slot teardown */
 #define XHCI_OPERATIONAL_DCBAAP      0x30
 #define XHCI_OPERATIONAL_CONFIG      0x38
 #define XHCI_OPERATIONAL_PORTS       0x400
@@ -95,6 +94,10 @@ extern volatile uint64_t tick_count;
 #define TRB_INTERRUPT_ON_SHORT       (1u << 2)
 #define TRB_INTERRUPT_ON_COMPLETION  (1u << 5)
 #define TRB_IMMEDIATE_DATA           (1u << 6)
+#define TRB_BURST_COUNT_SHIFT        7
+#define TRB_BLOCK_EVENT_INTERRUPT    (1u << 9)
+#define TRB_LAST_BURST_PACKET_SHIFT  16
+#define TRB_START_ISOCHRONOUS_ASAP   (1u << 31)
 #define TRB_DIRECTION_IN             (1u << 16)
 #define TRB_TYPE(type)               ((uint32_t)(type) << 10)
 #define TRB_TYPE_OF(control)         (((control) >> 10) & 0x3F)
@@ -104,7 +107,7 @@ extern volatile uint64_t tick_count;
 #define TRB_SETUP_LENGTH             8
 
 enum {
-    TRB_NORMAL = 1, TRB_SETUP = 2, TRB_DATA = 3, TRB_STATUS = 4, TRB_LINK = 6,
+    TRB_NORMAL = 1, TRB_SETUP = 2, TRB_DATA = 3, TRB_STATUS = 4, TRB_ISOCHRONOUS = 5, TRB_LINK = 6,
     TRB_ENABLE_SLOT = 9, TRB_DISABLE_SLOT = 10, TRB_ADDRESS_DEVICE = 11, TRB_CONFIGURE_ENDPOINT = 12,
     TRB_EVALUATE_CONTEXT = 13, TRB_RESET_ENDPOINT = 14, TRB_STOP_ENDPOINT = 15, TRB_SET_DEQUEUE_POINTER = 16,
     TRB_TRANSFER_EVENT = 32, TRB_COMMAND_COMPLETION = 33, TRB_PORT_STATUS_CHANGE = 34,
@@ -122,12 +125,20 @@ enum { SETUP_NO_DATA = 0, SETUP_DATA_OUT = 2, SETUP_DATA_IN = 3 };
 #define SLOT_CONTEXT_PORT_COUNT_SHIFT 24
 #define SLOT_CONTEXT_TT_PORT_SHIFT   8
 #define SLOT_CONTEXT_THINK_TIME_SHIFT 16
+#define ENDPOINT_CONTEXT_STATE_MASK  0x7u
+#define ENDPOINT_CONTEXT_MULT_SHIFT  8
 #define ENDPOINT_CONTEXT_INTERVAL_SHIFT 16
+#define ENDPOINT_CONTEXT_ESIT_HIGH_SHIFT 24
+#define ENDPOINT_CONTEXT_BURST_SHIFT 8
 #define ENDPOINT_CONTEXT_ERROR_COUNT (3u << 1)
 #define ENDPOINT_CONTEXT_TYPE_SHIFT  3
 #define ENDPOINT_CONTEXT_PACKET_SHIFT 16
 #define ENDPOINT_CONTEXT_ESIT_SHIFT  16
 #define CONTROL_AVERAGE_TRB_LENGTH   8
+#define XHCI_MAXIMUM_INTERVAL_EXPONENT 15
+#define XHCI_FRAME_EXPONENT          3      /* one 1 ms frame is 2^3 microframes of 125 µs */
+
+enum { ENDPOINT_STATE_RUNNING = 1, ENDPOINT_STATE_HALTED = 2 };   /* endpoint context Endpoint State values */
 
 #define ENDPOINT_TYPE_CONTROL        4
 #define ENDPOINT_TYPE_IN_OFFSET      4   /* endpoint type = USB transfer type, plus 4 for IN */
@@ -135,6 +146,7 @@ enum { SETUP_NO_DATA = 0, SETUP_DATA_OUT = 2, SETUP_DATA_IN = 3 };
 #define USB_TRANSFER_TYPE_CONTROL    0
 #define USB_TRANSFER_TYPE_ISOCHRONOUS 1
 #define USB_TRANSFER_TYPE_BULK       2
+#define USB_TRANSFER_TYPE_INTERRUPT  3
 #define USB_ENDPOINT_DIRECTION_IN    0x80
 
 typedef struct {
@@ -164,6 +176,10 @@ typedef struct {
     uint32_t pending_length;
     uint64_t data_stage_trb_physical;
     uint32_t data_stage_residual;
+    xhci_isochronous_handler_t isochronous_handler;
+    void *isochronous_context;
+    uint16_t max_packet_size;
+    uint8_t  max_burst;
 } xhci_endpoint_t;
 
 typedef struct {
@@ -173,6 +189,7 @@ typedef struct {
     uint64_t input_context_physical;
     uint8_t speed;
     uint8_t highest_endpoint_index;
+    uint8_t disabling;                  /* Disable Slot is running: no new TDs */
     xhci_endpoint_t endpoints[XHCI_ENDPOINT_COUNT];
 } xhci_slot_t;
 
@@ -319,6 +336,10 @@ static void handle_transfer_event(xhci_controller_t *controller, uint64_t trb_ph
     if (!slot || endpoint_index >= XHCI_ENDPOINT_COUNT) return;
     xhci_endpoint_t *endpoint = &slot->endpoints[endpoint_index];
     uint8_t completion_code = (uint8_t)(status >> 24);
+    if (endpoint->isochronous_handler) {
+        endpoint->isochronous_handler(endpoint->isochronous_context, trb_physical, completion_code, status & 0xFFFFFF);
+        return;
+    }
     int succeeded = completion_code == XHCI_COMPLETION_SUCCESS || completion_code == XHCI_COMPLETION_SHORT_PACKET;
     /* A success belongs to the TD's last TRB; an error may come from any TRB of the TD. */
     if (endpoint->callback && completion_code == XHCI_COMPLETION_SHORT_PACKET && trb_physical == endpoint->data_stage_trb_physical) {
@@ -440,10 +461,11 @@ static void command_ring_abort(xhci_controller_t *controller) {
     while ((register_read32(operational, XHCI_OPERATIONAL_CRCR) & XHCI_CRCR_RING_RUNNING) && tick_count < deadline) xhci_sleep_ticks(1);
 }
 
-static int command_execute(xhci_controller_t *controller, uint64_t parameter, uint32_t control, uint8_t *slot_id_out) {
+/* Returns the completion code, or 0 when the command never completed (the controller may still act on it). */
+static uint8_t command_run(xhci_controller_t *controller, uint64_t parameter, uint32_t control) {
     uint64_t deadline = tick_count + XHCI_TIMEOUT_COMMAND_TICKS;
     while (controller->command_busy)
-        if (!wait_queue_wait_timeout(&event_wait_queue, command_ring_free, controller, deadline)) return -1;
+        if (!wait_queue_wait_timeout(&event_wait_queue, command_ring_free, controller, deadline)) return 0;
     controller->command_busy = 1;
     controller->command_done = 0;
     controller->command_trb_physical = ring_enqueue(&controller->command_ring, parameter, 0, control);
@@ -454,11 +476,17 @@ static int command_execute(xhci_controller_t *controller, uint64_t parameter, ui
     wait_queue_wake_all(&event_wait_queue);
     if (result != 0) {
         serial_puts("[xHCI] command timed out\n");
-        return -1;
+        return 0;
     }
-    if (controller->command_completion_code != XHCI_COMPLETION_SUCCESS) {
+    return controller->command_completion_code;
+}
+
+static int command_execute(xhci_controller_t *controller, uint64_t parameter, uint32_t control, uint8_t *slot_id_out) {
+    uint8_t completion_code = command_run(controller, parameter, control);
+    if (!completion_code) return -1;
+    if (completion_code != XHCI_COMPLETION_SUCCESS) {
         serial_puts("[xHCI] command failed, completion code ");
-        serial_put_decimal(controller->command_completion_code);
+        serial_put_decimal(completion_code);
         serial_puts("\n");
         return -1;
     }
@@ -741,19 +769,27 @@ static volatile uint32_t *input_slot_context_from_device(xhci_controller_t *cont
     return input_slot;
 }
 
-static void slot_free(xhci_controller_t *controller, uint8_t slot_id) {
+/* A waiter or stream still using the endpoint learns of the unplug now instead of touching freed memory later. */
+static void endpoint_report_gone(xhci_endpoint_t *endpoint, uint8_t completion_code) {
+    xhci_transfer_callback_t callback = endpoint->callback;
+    xhci_isochronous_handler_t handler = endpoint->isochronous_handler;
+    endpoint->callback = NULL;
+    endpoint->isochronous_handler = NULL;
+    if (callback) callback(endpoint->callback_context, completion_code, 0);
+    if (handler) handler(endpoint->isochronous_context, 0, completion_code, 0);
+}
+
+/* After a failed Disable Slot the controller may still read the rings and contexts, so they are never reused. */
+static void slot_free(xhci_controller_t *controller, uint8_t slot_id, int stopped) {
     xhci_slot_t *slot = controller->slots[slot_id];
     if (!slot) return;
+    if (!stopped) serial_puts("[xHCI] slot did not stop, keeping its DMA memory\n");
     for (int index = 0; index < XHCI_ENDPOINT_COUNT; index++) {
-        xhci_endpoint_t *endpoint = &slot->endpoints[index];
-        xhci_transfer_callback_t callback = endpoint->callback;
-        endpoint->callback = NULL;
-        // A waiter still sleeping on this endpoint learns of the unplug now instead of touching freed memory later.
-        if (callback) callback(endpoint->callback_context, XHCI_COMPLETION_DEVICE_GONE, 0);
-        ring_destroy(&endpoint->ring);
+        endpoint_report_gone(&slot->endpoints[index], stopped ? XHCI_COMPLETION_DEVICE_GONE : XHCI_COMPLETION_DEVICE_STUCK);
+        if (stopped) ring_destroy(&slot->endpoints[index].ring);
     }
-    if (slot->device_context) dma_free(slot->device_context_physical, 1);
-    if (slot->input_context) dma_free(slot->input_context_physical, 1);
+    if (stopped && slot->device_context) dma_free(slot->device_context_physical, 1);
+    if (stopped && slot->input_context) dma_free(slot->input_context_physical, 1);
     controller->device_context_base_array[slot_id] = 0;
     controller->slots[slot_id] = NULL;
     kfree(slot);
@@ -800,9 +836,11 @@ uint8_t xhci_device_create(xhci_controller_t *controller, const xhci_device_loca
 }
 
 void xhci_device_destroy(xhci_controller_t *controller, uint8_t slot_id) {
-    if (!slot_lookup(controller, slot_id)) return;
-    command_execute(controller, 0, TRB_TYPE(TRB_DISABLE_SLOT) | TRB_SLOT(slot_id), NULL);
-    slot_free(controller, slot_id);
+    xhci_slot_t *slot = slot_lookup(controller, slot_id);
+    if (!slot) return;
+    slot->disabling = 1;
+    int stopped = command_run(controller, 0, TRB_TYPE(TRB_DISABLE_SLOT) | TRB_SLOT(slot_id)) != 0;   /* any completion: the slot no longer runs */
+    slot_free(controller, slot_id, stopped);
 }
 
 int xhci_control_endpoint_update(xhci_controller_t *controller, uint8_t slot_id, uint16_t max_packet_size) {
@@ -827,43 +865,129 @@ int xhci_device_mark_hub(xhci_controller_t *controller, uint8_t slot_id, uint8_t
     return command_execute(controller, slot->input_context_physical, TRB_TYPE(TRB_CONFIGURE_ENDPOINT) | TRB_SLOT(slot_id), NULL);
 }
 
-/* Converts bInterval to the xHCI exponent: 2^interval × 125 µs. */
+/* Converts bInterval to the xHCI exponent: 2^interval × 125 µs (Linux xhci_get_endpoint_interval). */
 static uint32_t endpoint_interval(uint8_t speed, uint8_t transfer_type, uint8_t interval) {
     if (transfer_type == USB_TRANSFER_TYPE_BULK || transfer_type == USB_TRANSFER_TYPE_CONTROL) return 0;
-    if (speed == XHCI_SPEED_HIGH || speed == XHCI_SPEED_SUPER || transfer_type == USB_TRANSFER_TYPE_ISOCHRONOUS)
-        return interval ? (uint32_t)(interval - 1 < 15 ? interval - 1 : 15) : 0;
+    int microframe_units = speed == XHCI_SPEED_HIGH || speed >= XHCI_SPEED_SUPER;
+    if (microframe_units || transfer_type == USB_TRANSFER_TYPE_ISOCHRONOUS) {
+        uint32_t exponent = (uint32_t)(interval ? interval : 1) - 1;          /* bInterval counts 2^(bInterval-1) units */
+        if (!microframe_units) exponent += XHCI_FRAME_EXPONENT;                    /* full-speed isochronous units are 1 ms frames */
+        return exponent < XHCI_MAXIMUM_INTERVAL_EXPONENT ? exponent : XHCI_MAXIMUM_INTERVAL_EXPONENT;
+    }
     uint32_t microframes = (uint32_t)(interval ? interval : 1) * 8;
     uint32_t exponent = 0;
     while ((2u << exponent) <= microframes) exponent++;
     return exponent < 3 ? 3 : (exponent > 10 ? 10 : exponent);
 }
 
-int xhci_endpoint_configure(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address,
-                            uint8_t attributes, uint16_t max_packet_size, uint8_t interval) {
+static void endpoint_context_fill(volatile uint32_t *context, uint8_t speed, const xhci_endpoint_configuration_t *configuration,
+                                  uint64_t dequeue) {
+    uint8_t transfer_type = configuration->attributes & 0x3;
+    int periodic = transfer_type == USB_TRANSFER_TYPE_ISOCHRONOUS || transfer_type == USB_TRANSFER_TYPE_INTERRUPT;
+    uint32_t endpoint_type = transfer_type + ((configuration->endpoint_address & USB_ENDPOINT_DIRECTION_IN) ? ENDPOINT_TYPE_IN_OFFSET : 0);
+    uint32_t max_packet_size = configuration->max_packet_size & ENDPOINT_PACKET_SIZE_MASK;
+    uint32_t payload = periodic ? configuration->bytes_per_interval : 0;
+    context[0] = (endpoint_interval(speed, transfer_type, configuration->interval) << ENDPOINT_CONTEXT_INTERVAL_SHIFT)
+               | ((uint32_t)configuration->mult << ENDPOINT_CONTEXT_MULT_SHIFT) | ((payload >> 16) << ENDPOINT_CONTEXT_ESIT_HIGH_SHIFT);
+    context[1] = (transfer_type == USB_TRANSFER_TYPE_ISOCHRONOUS ? 0 : ENDPOINT_CONTEXT_ERROR_COUNT) | (endpoint_type << ENDPOINT_CONTEXT_TYPE_SHIFT)
+               | ((uint32_t)configuration->max_burst << ENDPOINT_CONTEXT_BURST_SHIFT) | (max_packet_size << ENDPOINT_CONTEXT_PACKET_SHIFT);
+    context[2] = (uint32_t)dequeue;
+    context[3] = (uint32_t)(dequeue >> 32);
+    context[4] = (periodic ? payload & 0xFFFF : max_packet_size) | ((payload & 0xFFFF) << ENDPOINT_CONTEXT_ESIT_SHIFT);
+}
+
+/* A command sleeps, and an unplug handled meanwhile frees the slot: true when slot_id still names the same slot. */
+static int slot_still_present(xhci_controller_t *controller, uint8_t slot_id, const xhci_slot_t *slot) {
+    return slot_lookup(controller, slot_id) == slot;
+}
+
+int xhci_endpoint_configure(xhci_controller_t *controller, uint8_t slot_id, const xhci_endpoint_configuration_t *configuration) {
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
-    uint8_t endpoint_index = endpoint_index_of(endpoint_address);
+    uint8_t endpoint_index = endpoint_index_of(configuration->endpoint_address);
     if (!slot || endpoint_index < 2) return -1;
     xhci_endpoint_t *endpoint = &slot->endpoints[endpoint_index];
-    if (!endpoint->ring.trbs && ring_create(controller, &endpoint->ring) != 0) return -1;
-    if (endpoint_index > slot->highest_endpoint_index) slot->highest_endpoint_index = endpoint_index;
+    int new_ring = !endpoint->ring.trbs;
+    if (new_ring && ring_create(controller, &endpoint->ring) != 0) return -1;
+    uint8_t highest = endpoint_index > slot->highest_endpoint_index ? endpoint_index : slot->highest_endpoint_index;
+    endpoint->max_packet_size = configuration->max_packet_size & ENDPOINT_PACKET_SIZE_MASK;
+    endpoint->max_burst = configuration->max_burst;
 
-    uint8_t transfer_type = attributes & 0x3;
-    max_packet_size &= ENDPOINT_PACKET_SIZE_MASK;
-    uint32_t endpoint_type = transfer_type + ((endpoint_address & USB_ENDPOINT_DIRECTION_IN) ? ENDPOINT_TYPE_IN_OFFSET : 0);
     input_context_reset(controller, slot, (1u << 0) | (1u << endpoint_index));
     volatile uint32_t *slot_context = input_slot_context_from_device(controller, slot);
-    slot_context[0] = (slot_context[0] & ~SLOT_CONTEXT_ENTRIES_MASK) | ((uint32_t)slot->highest_endpoint_index << SLOT_CONTEXT_ENTRIES_SHIFT);
+    slot_context[0] = (slot_context[0] & ~SLOT_CONTEXT_ENTRIES_MASK) | ((uint32_t)highest << SLOT_CONTEXT_ENTRIES_SHIFT);
+    endpoint_context_fill(input_context_entry(controller, slot, endpoint_index + 1u), slot->speed, configuration,
+                          ring_dequeue_pointer(&endpoint->ring));
+    uint8_t completion_code = command_run(controller, slot->input_context_physical, TRB_TYPE(TRB_CONFIGURE_ENDPOINT) | TRB_SLOT(slot_id));
+    if (!slot_still_present(controller, slot_id, slot)) return -1;
+    if (completion_code == XHCI_COMPLETION_SUCCESS) {
+        slot->highest_endpoint_index = highest;
+        return 0;
+    }
+    serial_puts("[xHCI] Configure Endpoint failed, completion code ");
+    serial_put_decimal(completion_code);
+    serial_puts("\n");
+    if (new_ring && completion_code) ring_destroy(&endpoint->ring);   /* a timed-out command may still point the controller at it */
+    return -1;
+}
 
-    volatile uint32_t *endpoint_context = input_context_entry(controller, slot, endpoint_index + 1u);
-    endpoint_context[0] = endpoint_interval(slot->speed, transfer_type, interval) << ENDPOINT_CONTEXT_INTERVAL_SHIFT;
-    endpoint_context[1] = (transfer_type == USB_TRANSFER_TYPE_ISOCHRONOUS ? 0 : ENDPOINT_CONTEXT_ERROR_COUNT)
-                        | (endpoint_type << ENDPOINT_CONTEXT_TYPE_SHIFT) | ((uint32_t)max_packet_size << ENDPOINT_CONTEXT_PACKET_SHIFT);
-    uint64_t dequeue = ring_dequeue_pointer(&endpoint->ring);
-    endpoint_context[2] = (uint32_t)dequeue;
-    endpoint_context[3] = (uint32_t)(dequeue >> 32);
-    uint32_t periodic_payload = transfer_type == USB_TRANSFER_TYPE_BULK ? 0 : max_packet_size;
-    endpoint_context[4] = max_packet_size | (periodic_payload << ENDPOINT_CONTEXT_ESIT_SHIFT);
-    return command_execute(controller, slot->input_context_physical, TRB_TYPE(TRB_CONFIGURE_ENDPOINT) | TRB_SLOT(slot_id), NULL);
+static xhci_endpoint_t *endpoint_lookup(const xhci_endpoint_reference_t *reference) {
+    xhci_slot_t *slot = slot_lookup(reference->controller, reference->slot_id);
+    uint8_t endpoint_index = endpoint_index_of(reference->endpoint_address);
+    if (!slot || endpoint_index < 2 || !slot->endpoints[endpoint_index].ring.trbs) return NULL;
+    return &slot->endpoints[endpoint_index];
+}
+
+static uint8_t highest_endpoint_without(const xhci_slot_t *slot, uint8_t dropped_index) {
+    for (uint8_t index = XHCI_ENDPOINT_COUNT - 1; index > 1; index--)
+        if (index != dropped_index && slot->endpoints[index].ring.trbs) return index;
+    return 1;
+}
+
+int xhci_endpoint_drop(const xhci_endpoint_reference_t *reference) {
+    xhci_controller_t *controller = reference->controller;
+    xhci_slot_t *slot = slot_lookup(controller, reference->slot_id);
+    uint8_t endpoint_index = endpoint_index_of(reference->endpoint_address);
+    xhci_endpoint_t *endpoint = endpoint_lookup(reference);
+    if (!endpoint || endpoint->callback) return -1;
+    endpoint->isochronous_handler = NULL;
+    uint8_t highest = highest_endpoint_without(slot, endpoint_index);
+    input_context_reset(controller, slot, 1u << 0);
+    input_context_entry(controller, slot, 0)[0] = 1u << endpoint_index;   /* drop context flag */
+    volatile uint32_t *slot_context = input_slot_context_from_device(controller, slot);
+    slot_context[0] = (slot_context[0] & ~SLOT_CONTEXT_ENTRIES_MASK) | ((uint32_t)highest << SLOT_CONTEXT_ENTRIES_SHIFT);
+    uint8_t completion_code = command_run(controller, slot->input_context_physical,
+                                          TRB_TYPE(TRB_CONFIGURE_ENDPOINT) | TRB_SLOT(reference->slot_id));
+    if (!slot_still_present(controller, reference->slot_id, slot)) return 0;   /* the teardown freed everything */
+    if (completion_code != XHCI_COMPLETION_SUCCESS) return -1;                 /* still configured, or unknown: keep the ring */
+    slot->highest_endpoint_index = highest;
+    ring_destroy(&endpoint->ring);
+    return 0;
+}
+
+static uint32_t endpoint_state(xhci_controller_t *controller, const xhci_slot_t *slot, uint8_t endpoint_index) {
+    volatile uint32_t *context = (volatile uint32_t *)(slot->device_context + endpoint_index * controller->context_size);
+    return context[0] & ENDPOINT_CONTEXT_STATE_MASK;
+}
+
+int xhci_endpoint_stop(const xhci_endpoint_reference_t *reference) {
+    xhci_controller_t *controller = reference->controller;
+    uint8_t slot_id = reference->slot_id;
+    xhci_slot_t *slot = slot_lookup(controller, slot_id);
+    uint8_t endpoint_index = endpoint_index_of(reference->endpoint_address);
+    if (!endpoint_lookup(reference)) return -1;
+    uint8_t completion_code = command_run(controller, 0, TRB_TYPE(TRB_STOP_ENDPOINT) | TRB_SLOT(slot_id) | TRB_ENDPOINT(endpoint_index));
+    if (!completion_code) return XHCI_TRANSFER_STUCK;
+    if (!slot_still_present(controller, slot_id, slot)) return -1;
+    if (completion_code != XHCI_COMPLETION_SUCCESS) {
+        /* Context State Error: it had stopped (Halted, Stopped or Error) on its own; a halted one needs a reset first. */
+        uint32_t state = endpoint_state(controller, slot, endpoint_index);
+        if (state == ENDPOINT_STATE_RUNNING) return XHCI_TRANSFER_STUCK;
+        if (state == ENDPOINT_STATE_HALTED &&
+            command_execute(controller, 0, TRB_TYPE(TRB_RESET_ENDPOINT) | TRB_SLOT(slot_id) | TRB_ENDPOINT(endpoint_index), NULL) != 0)
+            return -1;
+        if (!slot_still_present(controller, slot_id, slot)) return -1;
+    }
+    return endpoint_dequeue_skip(controller, slot_id, endpoint_index) == 0 ? 0 : -1;
 }
 
 /* ── Transfers ────────────────────────────────────────────────────────────── */
@@ -885,7 +1009,7 @@ static int completion_wait(xhci_controller_t *controller, uint8_t slot_id, uint8
                            xhci_synchronous_completion_t *completion) {
     int timed_out = xhci_wait_for_flag(&completion->done, XHCI_TIMEOUT_TRANSFER_TICKS) != 0;
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
-    if (!slot) return -1;
+    if (!slot) return completion->completion_code == XHCI_COMPLETION_DEVICE_STUCK ? XHCI_TRANSFER_STUCK : -1;
     if (timed_out) {
         int cancelled = endpoint_cancel(controller, slot_id, endpoint_index) == 0;
         slot->endpoints[endpoint_index].callback = NULL;
@@ -957,4 +1081,41 @@ int xhci_endpoint_recover(xhci_controller_t *controller, uint8_t slot_id, uint8_
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
     if (!slot || endpoint_index >= XHCI_ENDPOINT_COUNT || !slot->endpoints[endpoint_index].ring.trbs) return -1;
     return endpoint_recover(controller, slot_id, endpoint_index);
+}
+
+/* ── Isochronous transfers ────────────────────────────────────────────────── */
+
+int xhci_isochronous_attach(const xhci_endpoint_reference_t *reference, xhci_isochronous_handler_t handler, void *context) {
+    xhci_endpoint_t *endpoint = endpoint_lookup(reference);
+    if (!endpoint || endpoint->callback || endpoint->isochronous_handler) return -1;
+    endpoint->isochronous_handler = handler;
+    endpoint->isochronous_context = context;
+    return 0;
+}
+
+/* xHCI 1.2 section 4.11.2.3: Transfer Burst Count and Transfer Last Burst Packet Count of a one-interval TD. */
+static uint32_t isochronous_burst_fields(uint8_t speed, const xhci_endpoint_t *endpoint, uint32_t length) {
+    uint32_t packet_size = endpoint->max_packet_size ? endpoint->max_packet_size : 1;
+    uint32_t packets = (length + packet_size - 1) / packet_size;
+    if (!packets) packets = 1;                     /* a zero-length TD still moves one packet */
+    uint32_t burst_count = 0, last_burst_packets = packets - 1;
+    if (speed >= XHCI_SPEED_SUPER) {
+        uint32_t burst = endpoint->max_burst + 1u;
+        burst_count = (packets + burst - 1) / burst - 1;
+        last_burst_packets = packets % burst ? packets % burst - 1 : endpoint->max_burst;
+    }
+    return (burst_count << TRB_BURST_COUNT_SHIFT) | (last_burst_packets << TRB_LAST_BURST_PACKET_SHIFT);
+}
+
+uint64_t xhci_isochronous_queue(const xhci_endpoint_reference_t *reference, uint64_t buffer_physical, uint32_t length, int interrupt) {
+    xhci_slot_t *slot = slot_lookup(reference->controller, reference->slot_id);
+    xhci_endpoint_t *endpoint = endpoint_lookup(reference);
+    if (!endpoint || slot->disabling || !endpoint->isochronous_handler) return 0;
+    int direction_in = (reference->endpoint_address & USB_ENDPOINT_DIRECTION_IN) != 0;
+    uint32_t control = TRB_TYPE(TRB_ISOCHRONOUS) | TRB_INTERRUPT_ON_COMPLETION | TRB_START_ISOCHRONOUS_ASAP
+                     | isochronous_burst_fields(slot->speed, endpoint, length)
+                     | (direction_in ? TRB_INTERRUPT_ON_SHORT : 0) | (interrupt ? 0 : TRB_BLOCK_EVENT_INTERRUPT);
+    uint64_t trb_physical = ring_enqueue(&endpoint->ring, buffer_physical, length, control);
+    doorbell_ring(reference->controller, reference->slot_id, endpoint_index_of(reference->endpoint_address));
+    return trb_physical;
 }

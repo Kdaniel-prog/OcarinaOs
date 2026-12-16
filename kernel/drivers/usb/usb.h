@@ -11,12 +11,15 @@
 #define USB_DESCRIPTOR_ENDPOINT        5
 #define USB_DESCRIPTOR_HID             0x21
 #define USB_DESCRIPTOR_HID_REPORT      0x22
+#define USB_DESCRIPTOR_INTERFACE_ASSOCIATION 0x0B
+#define USB_DESCRIPTOR_SUPERSPEED_ENDPOINT_COMPANION 0x30
 
 #define USB_REQUEST_GET_STATUS         0
 #define USB_REQUEST_CLEAR_FEATURE      1
 #define USB_REQUEST_SET_FEATURE        3
 #define USB_REQUEST_GET_DESCRIPTOR     6
 #define USB_REQUEST_SET_CONFIGURATION  9
+#define USB_REQUEST_SET_INTERFACE      11
 
 /* bmRequestType: direction | type | recipient. */
 #define USB_REQUEST_DIRECTION_IN       0x80
@@ -27,6 +30,7 @@
 
 #define USB_ENDPOINT_DIRECTION_IN      0x80
 #define USB_TRANSFER_TYPE_MASK         0x03
+#define USB_TRANSFER_TYPE_ISOCHRONOUS  1
 #define USB_TRANSFER_TYPE_BULK         2
 #define USB_TRANSFER_TYPE_INTERRUPT    3
 
@@ -83,10 +87,25 @@ typedef struct __attribute__((packed)) {
     uint8_t  interval;
 } usb_endpoint_descriptor_t;
 
+/* An endpoint with the bandwidth values of its SuperSpeed companion or high-speed high-bandwidth bits. */
+typedef struct __attribute__((packed)) {
+    usb_endpoint_descriptor_t descriptor;   /* first member: descriptor pointers handed to class drivers lead back here */
+    uint8_t  max_burst;                     /* additional packets per burst (USB 3) or per microframe (USB 2) */
+    uint8_t  mult;                          /* SuperSpeed isochronous: additional bursts per service interval */
+    uint32_t bytes_per_interval;            /* data per service interval of a periodic endpoint */
+} usb_endpoint_t;
+
+/* The descriptors of one alternate setting: its interface descriptor up to the next interface. */
+typedef struct {
+    const uint8_t *start;
+    uint16_t length;
+    uint8_t  speed;                         /* of the device: high speed reads bandwidth from wMaxPacketSize */
+} usb_descriptor_range_t;
+
 typedef struct {
     usb_interface_descriptor_t descriptor;
     uint8_t endpoint_count;
-    usb_endpoint_descriptor_t endpoints[USB_MAXIMUM_INTERFACE_ENDPOINTS];
+    usb_endpoint_t endpoints[USB_MAXIMUM_INTERFACE_ENDPOINTS];
     uint16_t hid_report_descriptor_length;     /* from the HID class descriptor, 0 if none */
     device_t device;                           /* <bus>-<ports>:<configuration>.<interface> on the usb bus */
     struct usb_device *usb_device;
@@ -107,6 +126,8 @@ typedef struct usb_device {
     uint64_t control_buffer_physical;
     uint8_t  interface_count;
     uint8_t  configuration_value;
+    uint8_t *configuration;             /* the whole configuration descriptor, for alternate settings and class descriptors */
+    uint16_t configuration_length;
     usb_interface_t interfaces[USB_MAXIMUM_INTERFACES];
     device_t device;                    /* <bus>-<port>[.<port>...] on the usb bus */
 } usb_device_t;
@@ -135,9 +156,16 @@ usb_device_t *usb_device_find_child(xhci_controller_t *controller, const usb_dev
 /* Data goes through device->control_buffer; returns transferred bytes or -1. */
 int usb_control_transfer(usb_device_t *device, uint8_t request_type, uint8_t request,
                          uint16_t value, uint16_t index, uint16_t length);
+/* The endpoint must come from usb_interface_find_endpoint or be the descriptor of a usb_endpoint_t. */
 int usb_endpoint_open(usb_device_t *device, const usb_endpoint_descriptor_t *endpoint);
 const usb_endpoint_descriptor_t *usb_interface_find_endpoint(const usb_interface_t *interface,
                                                              uint8_t transfer_type, int direction_in);
+/* Alternate settings (alternate 0 is the one parsed into usb_interface_t): 0 on success, -1 when absent. */
+int usb_alternate_setting_find(const usb_device_t *device, uint8_t interface_number, uint8_t alternate,
+                               usb_descriptor_range_t *range);
+int usb_alternate_setting_endpoint(const usb_descriptor_range_t *range, uint8_t transfer_type, int direction_in,
+                                   usb_endpoint_t *endpoint);
+int usb_interface_select_alternate(usb_device_t *device, uint8_t interface_number, uint8_t alternate);
 
 static inline void usb_memory_copy(void *destination, const void *source, size_t length) {
     volatile uint8_t *to = destination;

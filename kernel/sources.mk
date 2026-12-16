@@ -26,6 +26,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/drivers/usb/usb_hid.c \
             kernel/drivers/usb/usb_hub.c \
             kernel/drivers/usb/usb_storage.c \
+            kernel/drivers/usb/usb_stream.c \
+            kernel/drivers/usb/usb_stream_self_test.c \
             kernel/drivers/usb/hid_report.c \
             kernel/drivers/input/evdev.c \
             kernel/hal/platform/firmware.c \
