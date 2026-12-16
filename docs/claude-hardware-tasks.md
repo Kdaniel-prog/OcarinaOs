@@ -12,6 +12,22 @@ belong to the driver owner. Propose shared API changes separately. Do not start 
 
 All shortened driver paths below are relative to `kernel/`.
 
+## Integrated work on local main
+
+This table records the first five workstreams. The other tickets below remain a development queue.
+Use `make iso` before the QEMU checks. Each check identifies its scope.
+
+| Ticket | Integrated and tested | Outstanding |
+|---|---|---|
+| H01 | `bash tools/test/usb_stream.sh` exercises xHCI isochronous OUT, wrap, cancellation, short packets, underrun and unplug. | Validate IN and OUT with physical devices. |
+| H02 | `bash tools/test/i2c_hid.sh --qemu` checks a host adapter and ACPI discovery with a synthetic SSDT. | Read a real laptop descriptor and verify interrupt delivery and timeout recovery. |
+| H03 | `bash tools/test/hardware_routes.sh` checks simulated jack selection plus QEMU HDA playback. | Confirm physical signal, gain and unplug behavior. |
+| H04 | The same script checks QEMU 82574L DHCP recovery after a link bounce. | Test the PCH path on actual I217/I218/I219 hardware. |
+| H24 | Smoke step 28 checks ext4 and raw handles after QEMU USB replacement and compares the replacement image byte for byte. | Removal leaves a disconnected mount. Automatic unmount is separate work. |
+
+GPU diagnostics are [documented separately](drivers/gpu-testing.md). The [power test](drivers/sleep.md)
+now freezes Linux tasks around device suspend and resume. It does not enter firmware sleep.
+
 ## Four independent starting points
 
 | ID | Owner and scope | Acceptance test |

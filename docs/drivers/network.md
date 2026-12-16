@@ -109,7 +109,8 @@ Intel Management Engine (ME/AMT). What the driver does and what it does not do y
 - **No EEPROM.** The MAC address and configuration come from the shared SPI flash. The hardware loads them on reset;
   the driver waits for `STATUS.LAN_INIT_DONE`.
 - **PHY and power handling.** The new e1000e PHY and PCH files include MDIC access,
-  autonegotiation, ULP exit and LANPHYPC handling. QEMU verifies the 82574L DHCP path.
+  autonegotiation, ULP exit and LANPHYPC handling. After `make iso`, run
+  `bash tools/test/hardware_routes.sh` for the QEMU 82574L DHCP path and link recovery.
   Physical PCH validation still needs link negotiation, cable reconnection, firmware
   ownership contention and traffic after suspend for each supported revision.
 - **ME traffic.** On vPro/AMT systems the ME also uses the NIC (manageability filters). The driver does not program

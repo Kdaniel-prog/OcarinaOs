@@ -159,4 +159,5 @@ at 1) were checked by hand and give two cards that both play.
 
 The HDA driver reads initial pin presence, receives unsolicited events and updates the
 active routes and mixer jack controls. QEMU checks mixer access and PCM playback.
+After `make iso`, run `bash tools/test/hardware_routes.sh` for pin-sense injection and QEMU playback.
 Verify insertion, removal, speaker mute and capture gain using a real headset and codec.
