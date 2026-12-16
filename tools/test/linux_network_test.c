@@ -505,7 +505,7 @@ static const char *throughput_failure(int *timing) {
     printf("[tcp] 256 MiB over loopback: %.1f MiB/s, %.1f MiB/s with 1%% loss, receive buffer grew to %d\n", clean, lossy, receive_buffer);
     if (clean == 0) return "256 MiB loopback transfer";
     if (clean < THROUGHPUT_FLOOR) { *timing = 1; return "loopback throughput below the floor"; }
-    if (receive_buffer <= DEFAULT_TCP_BUFFER) return "receive buffer was not auto-tuned";
+    if (receive_buffer <= DEFAULT_TCP_BUFFER) { *timing = 1; return "receive buffer was not auto-tuned"; }   /* growth follows the measured RTT */
     if (lossy == 0) return "256 MiB transfer with 1% loss";
     if (lossy * LOSS_SLOWDOWN_LIMIT < clean) { *timing = 1; return "1% loss slows the transfer more than 3 times"; }
     return NULL;

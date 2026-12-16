@@ -696,7 +696,8 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -drive file="$work_directory/filesystem-vda.img",if=none,id=filesystem2,format=raw -device virtio-blk-pci,drive=filesystem2 \
         -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 \
         -drive file="$work_directory/filesystem-vdc.img",if=none,id=filesystem7,format=raw -device virtio-blk-pci,drive=filesystem7 \
-        -drive file="$work_directory/filesystem-vdd.img",if=none,id=filesystem8,format=raw -device virtio-blk-pci,drive=filesystem8
+        -drive file="$work_directory/filesystem-vdd.img",if=none,id=filesystem8,format=raw -device virtio-blk-pci,drive=filesystem8 &
+    wait "$!"
 fi
 
 echo "OCARINA-LEAK-TEST-" >"$work_directory/leak.expected"   # stops on OK or FAIL
