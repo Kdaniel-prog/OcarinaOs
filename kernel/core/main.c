@@ -310,6 +310,8 @@ void __attribute__((no_stack_protector)) kmain(void) {
 
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
     acpi_events_initialize();   /* the buttons are evdev nodes */
+    i2c_initialize();           /* after the acpi bus: clients come from I2cSerialBus resources */
+    intel_lpss_initialize();
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);
     linux_process_files_initialize(proc_dir);
     cgroup_initialize();   /* after /sys and /proc: mounts /sys/fs/cgroup, adds /proc/self/cgroup */

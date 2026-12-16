@@ -159,6 +159,8 @@ static device_t *acpi_device_add(uacpi_namespace_node *node, device_t *parent) {
 
 uacpi_namespace_node *acpi_bus_node(const device_t *device) { return acpi_device_of(device)->node; }
 
+void acpi_bus_modalias(const device_t *device, text_t *text) { modalias(acpi_device_of(device), text); }
+
 device_t *acpi_bus_device(uacpi_namespace_node *node) {
     for (acpi_device_t *device = node_buckets[((uintptr_t)node >> 4) % NODE_BUCKETS]; device; device = device->node_next)
         if (device->node == node) return &device->device;
