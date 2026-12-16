@@ -22,7 +22,7 @@ Use `make iso` before the QEMU checks. Each check identifies its scope.
 | H01 | `bash tools/test/usb_stream.sh` exercises xHCI isochronous OUT, wrap, cancellation, short packets, underrun and unplug. | Validate IN and OUT with physical devices. |
 | H02 | `bash tools/test/i2c_hid.sh --qemu` checks a host adapter and ACPI discovery with a synthetic SSDT. | Read a real laptop descriptor and verify interrupt delivery and timeout recovery. |
 | H03 | `bash tools/test/hardware_routes.sh` checks simulated jack selection plus QEMU HDA playback. | Confirm physical signal, gain and unplug behavior. |
-| H04 | The same script checks QEMU 82574L DHCP recovery after a link bounce. | Test the PCH path on actual I217/I218/I219 hardware. |
+| H04 | The same script checks QEMU 82574L DHCP recovery after a link bounce. `bash tools/test/pci_resume.sh` pings the gateway before suspend and after each of two device power cycles. | Test the PCH path on actual I217/I218/I219 hardware. |
 | H24 | Smoke step 28 checks ext4 and raw handles after QEMU USB replacement and compares the replacement image byte for byte. | Removal leaves a disconnected mount. Automatic unmount is separate work. |
 
 GPU diagnostics are [documented separately](drivers/gpu-testing.md). The [power test](drivers/sleep.md)
