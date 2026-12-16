@@ -14,19 +14,23 @@ static int control_name_equal(const uint8_t *first, const char *second) {
     return *first == (uint8_t)*second;
 }
 
+static uint32_t control_interface(const sound_control_t *control) {
+    return control->is_jack ? SNDRV_CTL_ELEM_IFACE_CARD : SNDRV_CTL_ELEM_IFACE_MIXER;
+}
+
 static void element_id_fill(const sound_card_t *card, int index, struct snd_ctl_elem_id *id) {
     sound_bytes_zero(id, sizeof(*id));
     id->numid = (uint32_t)index + 1;
-    id->iface = SNDRV_CTL_ELEM_IFACE_MIXER;
+    id->iface = control_interface(&card->controls[index]);
     sound_text_copy(id->name, card->controls[index].name, sizeof(id->name));
 }
 
 /* Linux snd_ctl_find_id: a numid wins, otherwise interface + name + index. */
 static int element_find(const sound_card_t *card, const struct snd_ctl_elem_id *id) {
     if (id->numid) return id->numid <= (uint32_t)card->control_count ? (int)id->numid - 1 : -1;
-    if (id->iface != SNDRV_CTL_ELEM_IFACE_MIXER || id->index != 0) return -1;
+    if (id->index != 0) return -1;
     for (int index = 0; index < card->control_count; index++)
-        if (control_name_equal(id->name, card->controls[index].name)) return index;
+        if (id->iface == control_interface(&card->controls[index]) && control_name_equal(id->name, card->controls[index].name)) return index;
     return -1;
 }
 
@@ -64,7 +68,8 @@ static int64_t control_element_info(const sound_card_t *card, uint64_t argument)
     sound_bytes_zero(&info, sizeof(info));
     element_id_fill(card, index, &info.id);
     info.type = control->is_switch ? SNDRV_CTL_ELEM_TYPE_BOOLEAN : SNDRV_CTL_ELEM_TYPE_INTEGER;
-    info.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_WRITE | (control->is_switch ? 0 : SNDRV_CTL_ELEM_ACCESS_TLV_READ);
+    info.access = control->is_jack ? SNDRV_CTL_ELEM_ACCESS_READ
+                                   : SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_WRITE | (control->is_switch ? 0 : SNDRV_CTL_ELEM_ACCESS_TLV_READ);
     info.count = 1;
     info.owner = -1;
     info.value.integer.max = control->is_switch ? 1 : control->maximum;
@@ -76,6 +81,7 @@ static int64_t control_element_transfer(sound_card_t *card, struct snd_ctl_elem_
     int index = element_find(card, &value->id);
     if (index < 0) return -ENOENT;
     sound_control_t *control = &card->controls[index];
+    if (write && control->is_jack) return -EPERM;
     if (write) {
         int64_t requested = value->value.integer[0];
         int32_t maximum = control->is_switch ? 1 : control->maximum;
@@ -149,13 +155,13 @@ static int64_t control_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument
     return result;
 }
 
-/* No element ever changes behind the application's back yet, so there are no events to read. */
+/* Control events are not queued yet (jack changes included), so there is nothing to read: see docs/drivers/audio.md. */
 static int64_t control_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
     (void)vnode; (void)buffer; (void)offset; (void)length;
     return -EAGAIN;
 }
 
-/* No control events are generated yet, so nothing ever wakes a poller. */
+/* Without an event queue nothing ever wakes a poller. */
 static int control_poll(vnode_t *vnode, int events, struct poll_table *table) {
     (void)vnode; (void)events; (void)table;
     return 0;
