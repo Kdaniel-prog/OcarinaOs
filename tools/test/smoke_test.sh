@@ -91,6 +91,8 @@ virgl_checks=(
 )
 linux_compatibility_checks=(
     "[linux] driver compatibility layer (Linux 6.18 API)|shim started with built-in Linux drivers"
+    "[linux] self-test: GEM lifetime, GPUVM ranges and execution locks|shim: private GEM and GPU virtual address management"
+    "[linux] self-test: TTM system and VRAM placement, exhaustion and reuse|shim: TTM resource placement and reuse"
     "[linux] self-test: DRM range, buddy, DMA reservation and scheduler job|shim: DRM allocators, asynchronous DMA reservation and scheduler dispatch"
     "[linux] self-test: 64 workqueues ran their work on 64 worker threads|shim: 64 workqueues, each with its own worker thread"
     "[linux] self-test: free_irq during an interrupt storm waited for the sleeping handler|shim: free_irq waits for a sleeping threaded handler in an interrupt storm"

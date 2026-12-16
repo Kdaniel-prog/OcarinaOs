@@ -14,7 +14,8 @@ after `make linux-compatibility-fetch`).
 ## GPU driver infrastructure
 
 The optional Linux compatibility ISO links Linux 6.18 drm_mm, drm_buddy, the DRM VMA offset manager,
-DMA fences (including array, chain and unwrap), dma_resv and the DRM scheduler. Run
+DMA fences (including array, chain and unwrap), dma_resv, the DRM scheduler, drm_exec,
+private GEM, GPUVM and the TTM system and range managers. Run
 `make linux-compatibility-fetch` before `make linux-compatibility-iso` after updating the source list.
 The stock kernel still serves /dev/dri through kernel/drm. The Linux driver shim has no DRM file
 table yet, so the linker omits the scheduler helper that looks up a syncobj by userspace handle.
@@ -26,7 +27,19 @@ and dispatching a CPU completion through a DRM scheduler entity. The smoke check
 `DRM range, buddy, DMA reservation and scheduler job`. These checks use ordinary RAM. They do
 not exercise a hardware ring, VRAM, native firmware loading or concurrent reservation contention.
 
-Remaining integration includes DRM device and file lifetimes, TTM memory placement, buffer sharing,
+The graphics address test takes a reference to a private GEM object, locks its reservation through
+drm_exec and checks GPUVM reserved regions, overlap rejection, interval lookup, removal and teardown.
+The linker selects private GEM and GPUVM entry points explicitly. A driver supplies its reservation
+object. File-backed GEM and the default GPUVM reservation object require Linux file release support.
+GPUVM tracks addresses in software. Each hardware backend still has to program its page tables.
+
+The graphics memory test uses a 16-page logical TTM aperture. It checks system resource accounting,
+bounded placements, exhaustion and reuse of a released interval. The shim rejects eviction with
+`-EBUSY` while a manager owns live resources. The I/O bridge supports write-combining mappings
+when requested and dispatches reservation callbacks to the device. No physical VRAM is allocated
+by these tests.
+
+Remaining integration includes DRM device and file lifetimes, TTM page backing and migration, buffer sharing,
 syncobj handles and GPU-specific backends. Mesa NVK needs nouveau kernel support. The NVIDIA open
 modules would require their own compatible userspace. Keep these paths distinct.
 

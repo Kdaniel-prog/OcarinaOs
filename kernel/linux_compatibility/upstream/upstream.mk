@@ -9,11 +9,17 @@ LINUX_UPSTREAM_CONFIG  := $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/linux.config
 LINUX_UPSTREAM_PREPARED := $(LINUX_UPSTREAM_OUTPUT)/include/generated/autoconf.h
 
 LINUX_SCHEDULER_PATH := drivers/gpu/drm/scheduler
-LINUX_GRAPHICS_SOURCES := $(addprefix $(LINUX_SCHEDULER_PATH)/,sched_main.c sched_entity.c sched_fence.c) \
+LINUX_TTM_PATH := drivers/gpu/drm/ttm
+LINUX_GPUVM_SOURCES := drivers/gpu/drm/drm_gem.c drivers/gpu/drm/drm_gpuvm.c
+LINUX_GPUVM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_GPUVM_SOURCES))
+LINUX_GRAPHICS_SOURCES := drivers/gpu/drm/drm_exec.c \
+                          $(addprefix $(LINUX_TTM_PATH)/,ttm_resource.c ttm_range_manager.c ttm_sys_manager.c) \
+                          $(addprefix $(LINUX_SCHEDULER_PATH)/,sched_main.c sched_entity.c sched_fence.c) \
                           drivers/dma-buf/dma-resv.c drivers/dma-buf/dma-fence-unwrap.c \
                           drivers/dma-buf/dma-fence.c drivers/dma-buf/dma-fence-array.c drivers/dma-buf/dma-fence-chain.c \
                           drivers/gpu/drm/drm_mm.c drivers/gpu/drm/drm_buddy.c drivers/gpu/drm/drm_vma_manager.c
-LINUX_UPSTREAM_SPARSE_PATHS := $(addprefix /,$(LINUX_GRAPHICS_SOURCES)) \
+LINUX_UPSTREAM_SPARSE_PATHS := $(addprefix /,$(LINUX_GRAPHICS_SOURCES) $(LINUX_GPUVM_SOURCES)) /drivers/gpu/drm/drm_internal.h \
+                               /$(LINUX_TTM_PATH)/ttm_module.h \
                                /$(LINUX_SCHEDULER_PATH)/sched_internal.h /$(LINUX_SCHEDULER_PATH)/gpu_scheduler_trace.h \
                                /COPYING /Makefile /include/ /arch/x86/include/ \
                                /arch/x86/entry/syscalls/syscall_[36][24].tbl /arch/x86/tools/cpufeaturemasks.awk \
@@ -45,11 +51,12 @@ LINUX_MAC80211_SOURCES := $(addprefix net/mac80211/, main.c status.c driver-ops.
 LINUX_WIRELESS_SOURCES := $(LINUX_CFG80211_SOURCES) $(LINUX_MAC80211_SOURCES) drivers/net/wireless/virtual/mac80211_hwsim.c
 LINUX_WIRELESS_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_WIRELESS_SOURCES))
 LINUX_UPSTREAM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_UPSTREAM_SOURCES))
+LINUX_UPSTREAM_OBJECTS += $(LINUX_UPSTREAM_OUTPUT)/gpuvm.o
 LINUX_UPSTREAM_COMBINED := $(LINUX_UPSTREAM_OUTPUT)/linux.o
 LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/shim/, \
             memory.o string.o format.o printk.o random.o scheduling.o rcu.o timer.o interrupt.o workqueue.o \
             time.o device.o pci.o io.o dma.o firmware.o hw_random.o notifier.o skbuff.o netdevice.o napi.o netlink.o crypto.o \
-            graphics.o module.o kthread.o seq_file.o page.o page_pool.o)
+            graphics.o graphics_address.o graphics_memory.o module.o kthread.o seq_file.o page.o page_pool.o)
 
 # Search order of Kbuild's LINUXINCLUDE; the shim's include/ comes first so it can replace single arch headers.
 LINUX_UPSTREAM_INCLUDE_DIRECTORIES := $(LINUX_UPSTREAM_SOURCE)/arch/x86/include \
@@ -71,6 +78,20 @@ LINUX_UPSTREAM_CFLAGS  := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wno-pointer-sign 
             $(addprefix -I,$(LINUX_UPSTREAM_INCLUDE_DIRECTORIES)) $(LINUX_UPSTREAM_FORCED_INCLUDES)
 
 .PHONY: linux-compatibility-fetch linux-compatibility-iso
+
+# Retain the private GEM and GPUVM APIs without importing the Linux VFS and shmem-backed GEM paths.
+LINUX_GPUVM_API := drm_gem_private_object_init drm_gem_private_object_fini drm_gem_object_free \
+    drm_gem_create_mmap_offset drm_gem_free_mmap_offset drm_gem_object_lookup \
+    $(addprefix drm_gpuvm_,range_valid init put prepare_vm prepare_objects prepare_range exec_lock exec_lock_array \
+        exec_lock_range validate resv_add_fence bo_create bo_put bo_find bo_obtain bo_obtain_prealloc \
+        bo_extobj_add bo_evict interval_empty sm_map sm_unmap sm_map_exec_lock sm_unmap_exec_lock \
+        sm_map_ops_create madvise_ops_create sm_unmap_ops_create prefetch_ops_create bo_unmap_ops_create) \
+    $(addprefix drm_gpuva_,insert remove link unlink find_first find find_prev find_next map remap unmap ops_free)
+$(LINUX_GPUVM_OBJECTS): LINUX_EXTRA_CFLAGS = -ffunction-sections -fdata-sections
+$(LINUX_UPSTREAM_OUTPUT)/gpuvm.o: $(LINUX_GPUVM_OBJECTS) $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
+	$(LD) -r --gc-sections $(addprefix --undefined=,$(LINUX_GPUVM_API)) -o $@.whole $(LINUX_GPUVM_OBJECTS)
+	x86_64-linux-gnu-objcopy --strip-unneeded $@.whole $@
+	rm $@.whole
 
 # Keep the optional syncobj dependency helper separate until the shim owns DRM file handles.
 $(LINUX_UPSTREAM_OUTPUT)/$(LINUX_SCHEDULER_PATH)/sched_main.o: LINUX_EXTRA_CFLAGS = -ffunction-sections
@@ -125,7 +146,7 @@ $(LINUX_UPSTREAM_OUTPUT)/%.o: $(LINUX_UPSTREAM_SOURCE)/%.c $(LINUX_UPSTREAM_PREP
 		-DKBUILD_BASENAME='"$(subst -,_,$(basename $(notdir $<)))"' -DKBUILD_MODFILE='"$(LINUX_MODULE_NAME)"' -c $< -o $@
 	@echo "[CC] $< (Linux $(LINUX_UPSTREAM_TAG))"
 
--include $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d) $(LINUX_WIRELESS_OBJECTS:.o=.d) \
+-include $(LINUX_GPUVM_OBJECTS:.o=.d) $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d) $(LINUX_WIRELESS_OBJECTS:.o=.d) \
          $(LINUX_LINKED_WIFI_DRIVER_OBJECTS:.o=.d)
 
 # Shim and upstream objects become one relocatable object whose symbols cannot collide with the kernel's.

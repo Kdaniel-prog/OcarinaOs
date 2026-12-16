@@ -16,3 +16,17 @@ void iounmap(volatile void __iomem *address)
 {
     linux_compatibility_unmap_mmio(address);
 }
+
+/* Only write-combining mappings are available through this bridge. Do not silently cache a PCI aperture. */
+void *memremap(resource_size_t address, size_t length, unsigned long flags)
+{
+    if (!(flags & MEMREMAP_WC) || !length || address > U64_MAX - (length - 1))
+        return NULL;
+    return linux_compatibility_map_mmio(address, length, 1);
+}
+
+void memunmap(void *address)
+{
+    if (address)
+        linux_compatibility_unmap_mmio(address);
+}
