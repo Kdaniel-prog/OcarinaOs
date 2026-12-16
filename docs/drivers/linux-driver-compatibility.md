@@ -44,7 +44,13 @@ bounded placements, exhaustion and reuse of a released interval. The shim reject
 when requested and dispatches reservation callbacks to the device. No physical VRAM is allocated
 by these tests.
 
-Remaining integration includes DRM device and file lifetimes, TTM page backing and migration, buffer sharing,
+Cached system buffers use zeroed kernel pages and upstream TTM kmap and vmap helpers.
+The boot test checks overlapping CPU mappings, clean repopulation, DMA mask rejection,
+retry and release. DMA addresses use the direct mapping shim. This test exercises neither
+a hardware IOMMU nor device transfers. The default allocator rejects external pages,
+noncached backing and coherent DMA pools. Swap and backup are unsupported.
+
+Remaining integration includes DRM device and file lifetimes, TTM migration, buffer sharing,
 syncobj handles and GPU-specific backends. Mesa NVK needs nouveau kernel support. The NVIDIA open
 modules would require their own compatible userspace. Keep these paths distinct.
 

@@ -5,6 +5,7 @@
 #include <drm/ttm/ttm_range_manager.h>
 #include <linux/slab.h>
 #include "internal.h"
+#include "graphics_backing.h"
 
 void ttm_sys_man_init(struct ttm_device *device);
 
@@ -16,27 +17,6 @@ int ttm_bo_evict_first(struct ttm_device *device, struct ttm_resource_manager *m
     if (manager->bdev != device)
         return -EINVAL;
     return ttm_resource_manager_usage(manager) ? -EBUSY : -ENOENT;
-}
-
-int ttm_mem_io_reserve(struct ttm_device *device, struct ttm_resource *resource)
-{
-    if (resource->bus.addr || resource->bus.offset)
-        return 0;
-    resource->bus.is_iomem = false;
-    if (!device->funcs || !device->funcs->io_mem_reserve)
-        return 0;
-    return device->funcs->io_mem_reserve(device, resource);
-}
-
-void ttm_mem_io_free(struct ttm_device *device, struct ttm_resource *resource)
-{
-    if (!resource || (!resource->bus.addr && !resource->bus.offset))
-        return;
-    if (device->funcs && device->funcs->io_mem_free)
-        device->funcs->io_mem_free(device, resource);
-    resource->bus.addr = NULL;
-    resource->bus.offset = 0;
-    resource->bus.is_iomem = false;
 }
 
 #define TEST_RANGE_PAGES 16
@@ -74,6 +54,9 @@ static bool system_test(struct ttm_buffer_object *object)
     if (ttm_resource_alloc(object, &place, &resource, NULL))
         return false;
     bool valid = resource->mem_type == TTM_PL_SYSTEM && ttm_resource_manager_usage(system) == object->base.size;
+    object->resource = resource;
+    valid = valid && graphics_backing_test(object);
+    object->resource = NULL;
     ttm_resource_free(object, &resource);
     return valid && !ttm_resource_manager_usage(system);
 }
@@ -83,6 +66,8 @@ bool linux_compatibility_graphics_memory_self_test(void)
     struct ttm_device *device = kzalloc(sizeof(*device), GFP_KERNEL);
     if (!device)
         return false;
+    static const struct ttm_device_funcs functions = {0};
+    device->funcs = &functions;
     spin_lock_init(&device->lru_lock);
     INIT_LIST_HEAD(&device->unevictable);
     ttm_sys_man_init(device);

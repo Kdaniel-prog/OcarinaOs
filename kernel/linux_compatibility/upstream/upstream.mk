@@ -10,6 +10,8 @@ LINUX_UPSTREAM_PREPARED := $(LINUX_UPSTREAM_OUTPUT)/include/generated/autoconf.h
 
 LINUX_SCHEDULER_PATH := drivers/gpu/drm/scheduler
 LINUX_TTM_PATH := drivers/gpu/drm/ttm
+LINUX_TTM_BUFFER_SOURCES := $(addprefix $(LINUX_TTM_PATH)/,ttm_tt.c ttm_bo_util.c)
+LINUX_TTM_BUFFER_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_TTM_BUFFER_SOURCES))
 LINUX_GPUVM_SOURCES := drivers/gpu/drm/drm_gem.c drivers/gpu/drm/drm_gpuvm.c
 LINUX_GPUVM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_GPUVM_SOURCES))
 LINUX_GRAPHICS_SOURCES := drivers/gpu/drm/drm_exec.c \
@@ -19,7 +21,7 @@ LINUX_GRAPHICS_SOURCES := drivers/gpu/drm/drm_exec.c \
                           drivers/dma-buf/dma-fence.c drivers/dma-buf/dma-fence-array.c drivers/dma-buf/dma-fence-chain.c \
                           drivers/gpu/drm/drm_mm.c drivers/gpu/drm/drm_buddy.c drivers/gpu/drm/drm_vma_manager.c
 LINUX_UPSTREAM_SPARSE_PATHS := $(addprefix /,$(LINUX_GRAPHICS_SOURCES) $(LINUX_GPUVM_SOURCES)) /drivers/gpu/drm/drm_internal.h \
-                               /$(LINUX_TTM_PATH)/ttm_module.h \
+                               $(addprefix /,$(LINUX_TTM_BUFFER_SOURCES)) /$(LINUX_TTM_PATH)/ttm_bo_internal.h /$(LINUX_TTM_PATH)/ttm_module.h \
                                /$(LINUX_SCHEDULER_PATH)/sched_internal.h /$(LINUX_SCHEDULER_PATH)/gpu_scheduler_trace.h \
                                /COPYING /Makefile /include/ /arch/x86/include/ \
                                /arch/x86/entry/syscalls/syscall_[36][24].tbl /arch/x86/tools/cpufeaturemasks.awk \
@@ -51,12 +53,12 @@ LINUX_MAC80211_SOURCES := $(addprefix net/mac80211/, main.c status.c driver-ops.
 LINUX_WIRELESS_SOURCES := $(LINUX_CFG80211_SOURCES) $(LINUX_MAC80211_SOURCES) drivers/net/wireless/virtual/mac80211_hwsim.c
 LINUX_WIRELESS_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_WIRELESS_SOURCES))
 LINUX_UPSTREAM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_UPSTREAM_SOURCES))
-LINUX_UPSTREAM_OBJECTS += $(LINUX_UPSTREAM_OUTPUT)/gpuvm.o
+LINUX_UPSTREAM_OBJECTS += $(LINUX_UPSTREAM_OUTPUT)/gpuvm.o $(LINUX_UPSTREAM_OUTPUT)/ttm_buffers.o
 LINUX_UPSTREAM_COMBINED := $(LINUX_UPSTREAM_OUTPUT)/linux.o
 LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/shim/, \
             memory.o string.o format.o printk.o random.o scheduling.o rcu.o timer.o interrupt.o workqueue.o \
             time.o device.o pci.o io.o dma.o firmware.o hw_random.o notifier.o skbuff.o netdevice.o napi.o netlink.o crypto.o \
-            graphics.o graphics_address.o graphics_memory.o module.o kthread.o seq_file.o page.o page_pool.o)
+            graphics.o graphics_address.o graphics_memory.o graphics_backing.o module.o kthread.o seq_file.o page.o page_pool.o)
 
 # Search order of Kbuild's LINUXINCLUDE; the shim's include/ comes first so it can replace single arch headers.
 LINUX_UPSTREAM_INCLUDE_DIRECTORIES := $(LINUX_UPSTREAM_SOURCE)/arch/x86/include \
@@ -90,6 +92,15 @@ LINUX_GPUVM_API := drm_gem_private_object_init drm_gem_private_object_fini drm_g
 $(LINUX_GPUVM_OBJECTS): LINUX_EXTRA_CFLAGS = -ffunction-sections -fdata-sections
 $(LINUX_UPSTREAM_OUTPUT)/gpuvm.o: $(LINUX_GPUVM_OBJECTS) $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
 	$(LD) -r --gc-sections $(addprefix --undefined=,$(LINUX_GPUVM_API)) -o $@.whole $(LINUX_GPUVM_OBJECTS)
+	x86_64-linux-gnu-objcopy --strip-unneeded $@.whole $@
+	rm $@.whole
+
+# Use upstream translation-table allocation and CPU buffer mappings without Linux swap or shmem.
+LINUX_TTM_BUFFER_API := ttm_tt_init ttm_sg_tt_init ttm_mem_io_reserve ttm_mem_io_free \
+    ttm_bo_vmap ttm_bo_vunmap ttm_bo_kmap ttm_bo_kunmap ttm_io_prot
+$(LINUX_TTM_BUFFER_OBJECTS): LINUX_EXTRA_CFLAGS = -ffunction-sections -fdata-sections
+$(LINUX_UPSTREAM_OUTPUT)/ttm_buffers.o: $(LINUX_TTM_BUFFER_OBJECTS) $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
+	$(LD) -r --gc-sections $(addprefix --undefined=,$(LINUX_TTM_BUFFER_API)) -o $@.whole $(LINUX_TTM_BUFFER_OBJECTS)
 	x86_64-linux-gnu-objcopy --strip-unneeded $@.whole $@
 	rm $@.whole
 
@@ -146,7 +157,7 @@ $(LINUX_UPSTREAM_OUTPUT)/%.o: $(LINUX_UPSTREAM_SOURCE)/%.c $(LINUX_UPSTREAM_PREP
 		-DKBUILD_BASENAME='"$(subst -,_,$(basename $(notdir $<)))"' -DKBUILD_MODFILE='"$(LINUX_MODULE_NAME)"' -c $< -o $@
 	@echo "[CC] $< (Linux $(LINUX_UPSTREAM_TAG))"
 
--include $(LINUX_GPUVM_OBJECTS:.o=.d) $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d) $(LINUX_WIRELESS_OBJECTS:.o=.d) \
+-include $(LINUX_TTM_BUFFER_OBJECTS:.o=.d) $(LINUX_GPUVM_OBJECTS:.o=.d) $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d) $(LINUX_WIRELESS_OBJECTS:.o=.d) \
          $(LINUX_LINKED_WIFI_DRIVER_OBJECTS:.o=.d)
 
 # Shim and upstream objects become one relocatable object whose symbols cannot collide with the kernel's.
