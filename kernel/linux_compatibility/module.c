@@ -57,6 +57,8 @@ static void initcalls_run(void *argument)
                 printk(KERN_WARNING "initcall %ps returned %d\n", *call, error);
         }
     }
+    printk(KERN_INFO "self-test: %s\n", linux_compatibility_graphics_self_test()
+           ? "DRM range, buddy, DMA reservation and scheduler job" : "FAILED: DRM memory, DMA reservation or scheduler");
 }
 
 void linux_compatibility_initialize(void)

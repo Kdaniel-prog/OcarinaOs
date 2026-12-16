@@ -1,5 +1,6 @@
 /* kernel/linux_compatibility/interrupt.c — request_irq on real PCI interrupts, one thread per interrupt line; tasklets. */
 #include <linux/interrupt.h>
+#include <linux/irq_work.h>
 #include <linux/list.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -377,13 +378,42 @@ void tasklet_kill(struct tasklet_struct *tasklet)
     clear_bit(TASKLET_STATE_SCHED, &tasklet->state);
 }
 
+/* Fence arrays and chains defer signalling to avoid recursion under the producer's spinlock. */
+static LLIST_HEAD(pending_interrupt_work);
+
+bool irq_work_queue(struct irq_work *work)
+{
+    unsigned int flags = atomic_fetch_or(IRQ_WORK_PENDING | IRQ_WORK_BUSY, &work->node.a_flags);
+    if (flags & IRQ_WORK_PENDING)
+        return false;
+    llist_add(&work->node.llist, &pending_interrupt_work);
+    linux_compatibility_event_thread_wake();
+    return true;
+}
+
+static void interrupt_work_run(void)
+{
+    struct llist_node *node = llist_del_all(&pending_interrupt_work);
+    while (node) {
+        struct irq_work *work = llist_entry(node, struct irq_work, node.llist);
+        node = node->next;
+        /* The callback may drop the last reference. RCU keeps the fence alive through the flag update. */
+        rcu_read_lock();
+        int flags = atomic_fetch_andnot(IRQ_WORK_PENDING, &work->node.a_flags) & ~IRQ_WORK_PENDING;
+        work->func(work);
+        atomic_cmpxchg(&work->node.a_flags, flags, flags & ~IRQ_WORK_BUSY);
+        rcu_read_unlock();
+    }
+}
+
 bool linux_compatibility_tasklets_pending(void)
 {
-    return pending_tasklets != NULL;
+    return pending_tasklets != NULL || !llist_empty(&pending_interrupt_work);
 }
 
 void linux_compatibility_tasklets_run(void)
 {
+    interrupt_work_run();
     while (pending_tasklets) {
         struct tasklet_struct *tasklet = pending_tasklets;
         pending_tasklets = tasklet->next;

@@ -11,6 +11,25 @@ plus the library code they need (`lib/idr.c`, `lib/xarray.c`, `lib/radix-tree.c`
 QEMU `virtio-rng-pci` device and read random bytes through a virtqueue. The proof runs in smoke step 7 (`make test`,
 after `make linux-compatibility-fetch`).
 
+## GPU driver infrastructure
+
+The optional Linux compatibility ISO links Linux 6.18 drm_mm, drm_buddy, the DRM VMA offset manager,
+DMA fences (including array, chain and unwrap), dma_resv and the DRM scheduler. Run
+`make linux-compatibility-fetch` before `make linux-compatibility-iso` after updating the source list.
+The stock kernel still serves /dev/dri through kernel/drm. The Linux driver shim has no DRM file
+table yet, so the linker omits the scheduler helper that looks up a syncobj by userspace handle.
+
+The shim runs deferred IRQ work on its event thread, supports state-selective task wakeups and
+implements reservation locking with wait-die and wound-wait contexts. After initcalls, graphics.c
+checks aligned address ranges, allocation and return of buddy blocks, waiting on a DMA reservation
+and dispatching a CPU completion through a DRM scheduler entity. The smoke check looks for
+`DRM range, buddy, DMA reservation and scheduler job`. These checks use ordinary RAM. They do
+not exercise a hardware ring, VRAM, native firmware loading or concurrent reservation contention.
+
+Remaining integration includes DRM device and file lifetimes, TTM memory placement, buffer sharing,
+syncobj handles and GPU-specific backends. Mesa NVK needs nouveau kernel support. The NVIDIA open
+modules would require their own compatible userspace. Keep these paths distinct.
+
 ## Target Linux version
 - **Linux 6.18 LTS**, tag `v6.18` (`LINUX_UPSTREAM_TAG` in `kernel/linux_compatibility/upstream/upstream.mk`).
 - The shim follows that version's internal API. Linux has no stable in-kernel API, so one tag is pinned and the whole

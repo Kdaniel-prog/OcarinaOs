@@ -8,7 +8,14 @@ LINUX_UPSTREAM_ISO     := $(LINUX_UPSTREAM_OUTPUT)/ocarina-linux-compatibility.i
 LINUX_UPSTREAM_CONFIG  := $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/linux.config
 LINUX_UPSTREAM_PREPARED := $(LINUX_UPSTREAM_OUTPUT)/include/generated/autoconf.h
 
-LINUX_UPSTREAM_SPARSE_PATHS := /COPYING /Makefile /include/ /arch/x86/include/ \
+LINUX_SCHEDULER_PATH := drivers/gpu/drm/scheduler
+LINUX_GRAPHICS_SOURCES := $(addprefix $(LINUX_SCHEDULER_PATH)/,sched_main.c sched_entity.c sched_fence.c) \
+                          drivers/dma-buf/dma-resv.c drivers/dma-buf/dma-fence-unwrap.c \
+                          drivers/dma-buf/dma-fence.c drivers/dma-buf/dma-fence-array.c drivers/dma-buf/dma-fence-chain.c \
+                          drivers/gpu/drm/drm_mm.c drivers/gpu/drm/drm_buddy.c drivers/gpu/drm/drm_vma_manager.c
+LINUX_UPSTREAM_SPARSE_PATHS := $(addprefix /,$(LINUX_GRAPHICS_SOURCES)) \
+                               /$(LINUX_SCHEDULER_PATH)/sched_internal.h /$(LINUX_SCHEDULER_PATH)/gpu_scheduler_trace.h \
+                               /COPYING /Makefile /include/ /arch/x86/include/ \
                                /arch/x86/entry/syscalls/syscall_[36][24].tbl /arch/x86/tools/cpufeaturemasks.awk \
                                /scripts/syscallhdr.sh /kernel/bounds.c /kernel/time/timeconst.bc \
                                /lib/iomap.c /drivers/pci/iomap.c /drivers/pci/pci.h /lib/idr.c /lib/xarray.c /lib/radix-tree.[ch] \
@@ -20,7 +27,7 @@ LINUX_UPSTREAM_SPARSE_PATHS := /COPYING /Makefile /include/ /arch/x86/include/ \
                                /net/wireless/ /net/mac80211/ /drivers/net/wireless/virtual/mac80211_hwsim.[ch] \
                                /drivers/net/wireless/intel/iwlwifi/ /drivers/net/wireless/realtek/rtw88/ \
                                /drivers/net/wireless/realtek/rtw89/ /drivers/net/wireless/mediatek/mt76/
-LINUX_UPSTREAM_SOURCES := lib/iomap.c drivers/pci/iomap.c lib/idr.c lib/xarray.c lib/radix-tree.c \
+LINUX_UPSTREAM_SOURCES := $(LINUX_GRAPHICS_SOURCES) lib/iomap.c drivers/pci/iomap.c lib/idr.c lib/xarray.c lib/radix-tree.c \
                           lib/scatterlist.c lib/refcount.c lib/find_bit.c lib/bitmap.c lib/hweight.c \
                           lib/nlattr.c lib/rhashtable.c lib/rbtree.c lib/timerqueue.c lib/ctype.c lib/ratelimit.c lib/math/gcd.c \
                           lib/sort.c lib/bsearch.c lib/hexdump.c lib/iomap_copy.c lib/bcd.c lib/crypto/aes.c lib/crypto/aesgcm.c lib/crypto/gf128mul.c lib/crypto/arc4.c lib/crypto/utils.c lib/crypto/memneq.c lib/crc/crc32-main.c \
@@ -42,7 +49,7 @@ LINUX_UPSTREAM_COMBINED := $(LINUX_UPSTREAM_OUTPUT)/linux.o
 LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/shim/, \
             memory.o string.o format.o printk.o random.o scheduling.o rcu.o timer.o interrupt.o workqueue.o \
             time.o device.o pci.o io.o dma.o firmware.o hw_random.o notifier.o skbuff.o netdevice.o napi.o netlink.o crypto.o \
-            module.o kthread.o seq_file.o page.o page_pool.o)
+            graphics.o module.o kthread.o seq_file.o page.o page_pool.o)
 
 # Search order of Kbuild's LINUXINCLUDE; the shim's include/ comes first so it can replace single arch headers.
 LINUX_UPSTREAM_INCLUDE_DIRECTORIES := $(LINUX_UPSTREAM_SOURCE)/arch/x86/include \
@@ -64,6 +71,9 @@ LINUX_UPSTREAM_CFLAGS  := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wno-pointer-sign 
             $(addprefix -I,$(LINUX_UPSTREAM_INCLUDE_DIRECTORIES)) $(LINUX_UPSTREAM_FORCED_INCLUDES)
 
 .PHONY: linux-compatibility-fetch linux-compatibility-iso
+
+# Keep the optional syncobj dependency helper separate until the shim owns DRM file handles.
+$(LINUX_UPSTREAM_OUTPUT)/$(LINUX_SCHEDULER_PATH)/sched_main.o: LINUX_EXTRA_CFLAGS = -ffunction-sections
 
 # Real Wi-Fi drivers, all linked into the ISO; kbuild_objects.sh reads their Kbuild Makefiles.
 LINUX_LINKED_WIFI_DRIVER_DIRECTORIES := drivers/net/wireless/realtek/rtw88 drivers/net/wireless/realtek/rtw89 \

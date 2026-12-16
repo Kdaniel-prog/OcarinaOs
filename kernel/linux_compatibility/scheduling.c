@@ -5,6 +5,7 @@
 #include <linux/swait.h>
 #include <linux/completion.h>
 #include <linux/mutex.h>
+#include <linux/ww_mutex.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -199,6 +200,18 @@ int wake_up_process(struct task_struct *task)
     WRITE_ONCE(task->__state, TASK_RUNNING);
     linux_compatibility_thread_wake(shim_task_of(task)->kernel_thread);
     return was_sleeping;
+}
+
+int wake_up_state(struct task_struct *task, unsigned int state)
+{
+    unsigned int previous = READ_ONCE(task->__state);
+    while (previous & state) {
+        if (try_cmpxchg(&task->__state, &previous, TASK_RUNNING)) {
+            linux_compatibility_thread_wake(shim_task_of(task)->kernel_thread);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* EEVDF has no real-time classes: the strongest fair weight is the nearest to SCHED_FIFO. */
@@ -491,6 +504,71 @@ void mutex_unlock(struct mutex *lock)
 {
     atomic_long_set(&lock->owner, 0);
     shim_waiters_wake_first(&lock->wait_list);
+}
+
+/* Buffer reservation locks serialize on the same kernel lock as mutex_trylock and shim_wait. */
+int ww_mutex_trylock(struct ww_mutex *lock, struct ww_acquire_ctx *context)
+{
+    if (!mutex_trylock(&lock->base))
+        return 0;
+    lock->ctx = context;
+    if (context)
+        context->acquired++;
+    return 1;
+}
+
+struct reservation_wait {
+    struct ww_mutex *lock;
+    struct ww_acquire_ctx *context;
+    int result;
+};
+
+static bool reservation_take(void *argument)
+{
+    struct reservation_wait *wait = argument;
+    struct ww_acquire_ctx *context = wait->context;
+    struct ww_acquire_ctx *owner = wait->lock->ctx;
+    if (context && context == owner) {
+        wait->result = -EALREADY;
+        return true;
+    }
+    if (ww_mutex_trylock(wait->lock, context))
+        return true;
+    if (!context || !context->acquired)
+        return false;
+    bool younger = owner && (long)(context->stamp - owner->stamp) > 0;
+    if (context->wounded || (context->is_wait_die && younger)) {
+        wait->result = -EDEADLK;
+        return true;
+    }
+    if (!context->is_wait_die && owner && !younger) {
+        owner->wounded = 1;
+        wake_up_process(owner->task);
+    }
+    return false;
+}
+
+int ww_mutex_lock(struct ww_mutex *lock, struct ww_acquire_ctx *context)
+{
+    struct reservation_wait wait = { .lock = lock, .context = context };
+    if (context && !context->acquired)
+        context->wounded = 0;
+    shim_wait(&lock->base.wait_list, reservation_take, &wait, MAX_SCHEDULE_TIMEOUT);
+    return wait.result;
+}
+
+int ww_mutex_lock_interruptible(struct ww_mutex *lock, struct ww_acquire_ctx *context)
+{
+    return ww_mutex_lock(lock, context);
+}
+
+void ww_mutex_unlock(struct ww_mutex *lock)
+{
+    if (lock->ctx)
+        lock->ctx->acquired--;
+    lock->ctx = NULL;
+    atomic_long_set(&lock->base.owner, 0);
+    shim_waiters_wake_all(&lock->base.wait_list);
 }
 
 bool mutex_is_locked(struct mutex *lock)
