@@ -217,6 +217,7 @@ struct snd_pcm_channel_info {
 
 #define SNDRV_CTL_ELEM_TYPE_BOOLEAN 1
 #define SNDRV_CTL_ELEM_TYPE_INTEGER 2
+#define SNDRV_CTL_ELEM_IFACE_CARD   0
 #define SNDRV_CTL_ELEM_IFACE_MIXER  2
 #define SNDRV_CTL_ELEM_ACCESS_READ     (1 << 0)
 #define SNDRV_CTL_ELEM_ACCESS_WRITE    (1 << 1)

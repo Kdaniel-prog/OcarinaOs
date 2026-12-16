@@ -7,7 +7,7 @@
 #include "device/device.h"
 
 #define SOUND_CARD_MAXIMUM          4
-#define SOUND_CONTROL_MAXIMUM       8
+#define SOUND_CONTROL_MAXIMUM       16
 #define SOUND_DIRECTION_PLAYBACK    0
 #define SOUND_DIRECTION_CAPTURE     1
 #define SOUND_DIRECTION_COUNT       2
@@ -28,15 +28,17 @@ typedef struct {
     uint32_t period_bytes;
 } sound_stream_setup_t;
 
-/* Mixer element: an INTEGER volume (with a dB scale) or a BOOLEAN switch for one direction. */
+/* Mixer element: an INTEGER volume (with a dB scale) or a BOOLEAN switch for one direction, or a read-only jack state. */
 typedef struct {
     char    name[44];
     int     is_switch;
+    int     is_jack;            /* read-only BOOLEAN in the CARD interface, like Linux "Headphone Jack" */
     int     direction;
     int32_t maximum;
     int32_t value;
     int32_t decibel_minimum;    /* 0.01 dB at value 0, for the TLV dB scale */
     int32_t decibel_step;       /* 0.01 dB per step */
+    uint32_t private_value;     /* the driver's own number for the element */
 } sound_control_t;
 
 typedef struct {
