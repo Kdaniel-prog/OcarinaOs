@@ -7,6 +7,7 @@ The controller uses FIFO interrupts and bounded waits, and rejects I/O while sus
 Run `bash tools/test/i2c_hid.sh` to check the message and descriptor path on a host
 adapter. The test covers a combined write/read, malformed reply, NACK, timeout and
 successful retry. It does not exercise a physical controller or ACPI firmware.
+After building the ISO, add `--qemu` to test ACPI discovery with a synthetic SSDT.
 
 For a real laptop, run `make iso && make iso-i2c-hid-self-test` and boot the resulting
 `ocarina-i2c-hid-self-test.iso`. On unbound PNP0C50 or ACPI0C50 clients the diagnostic

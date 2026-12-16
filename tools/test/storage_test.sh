@@ -24,15 +24,22 @@ printf '%s\n' "${checks[@]%%|*}" "OCARINA-STORAGE-TEST-DONE" >"$directory/expect
     qmp_when_ready "$log" "$directory/qmp.socket" "[USB-storage] sdb removed" \
         '{"execute": "device_add", "arguments": {"driver": "usb-storage", "bus": "xhci.0", "drive": "storagenew", "id": "storageusbnew"}}'
 } &
+monitor=$!
 boot_until "$log" "$BOOT_TIMEOUT_SECONDS" "$directory/expected" -- \
     -machine q35 -cpu "$cpu" -smp 2 -m 512M -nic none -cdrom ocarina-test.iso -qmp unix:"$directory/qmp.socket",server,nowait \
     -drive file="$directory/storage.img",if=none,id=storage0,format=raw -device ide-hd,drive=storage0,bus=ide.0 \
     -device qemu-xhci,id=xhci \
     -drive file="$directory/storage-old.img",if=none,id=storageold,format=raw -device usb-storage,bus=xhci.0,drive=storageold,id=storageusb \
     -drive file="$directory/storage-new.img",if=none,id=storagenew,format=raw
-wait
+if ! grep -Fq 'OCARINA-STORAGE-TEST-DONE' "$log"; then
+    kill "$monitor" 2>/dev/null || true
+    report FAIL "storage guest did not complete"
+    tail -n 4 "$log.qemu"
+fi
+wait "$monitor" || report FAIL "storage hotplug monitor"
 for check in "${checks[@]}"; do expect_line "$log" "${check%%|*}" "${check#*|}"; done
 if cmp -s "$directory/storage-new.img" "$directory/storage-new.pristine"; then report PASS "H24: host: the disk plugged into the freed slot is byte-identical after the boot"
 else report FAIL "H24: host: the disk plugged into the freed slot is byte-identical after the boot"; fi
 expect_no_crash "$log" "no CPU exception (storage)"
 grep -aE 'OCARINA-STORAGE-[A-Z-]+-FAIL' "$log" | sed 's/^/        /'
+[ "$failures" -eq 0 ]
