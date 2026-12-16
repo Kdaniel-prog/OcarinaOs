@@ -107,11 +107,13 @@ connected ports, then `usb_device_attach()` with the hub as parent. Up to 8 hubs
 
 Interface class 8, subclass 6 (SCSI), protocol 0x50 (Bulk-Only Transport). Probe runs TEST UNIT READY (with
 retries) and READ CAPACITY(10), then registers a block device `sdX` with the block layer (`kernel/block`, see
-[storage.md](storage.md)). The block layer's boot check reads sector 0 and writes back sector 1
-(`[USB-storage] sdb: 131072 sectors`, `sector 0: ...`, `sector 1 write verified`), and the disk auto-mounts like
-any other.
+[storage.md](storage.md)). A last sector of 0xffffffff triggers READ CAPACITY(16). A failed extended
+query or a capacity that overflows the byte count prevents registration. The block layer reads sector 0
+and only runs its write test on explicitly marked test disks. Late registration creates a block node,
+but does not by itself mount the filesystem.
 
-Reads and writes use READ(10) and WRITE(10) through the block layer's DMA bounce buffer, at most 0xFFFF sectors per
+Transfers ending above LBA 0xffffffff use READ(16) or WRITE(16), including requests crossing that
+boundary. Smaller addresses use READ(10) or WRITE(10). The transfer limit is 0xFFFF sectors per
 command (the block layer splits larger requests). Requests are serialized by the block layer. `block_flush` sends
 SYNCHRONIZE CACHE(10); a device without a write cache may reject it, and that counts as success (no REQUEST SENSE yet).
 A command whose status wrapper reports a residue (less data moved than asked) fails, and a stuck transfer is
@@ -128,7 +130,11 @@ signature, which QEMU's `usb-storage` stalls, so the recovery path runs on every
 **Hot-unplug:** disconnect calls `block_device_unregister()`, which waits for the request in flight, clears the slot
 (later I/O on it fails) and lets the slot be reused, then the driver frees its DMA page and state.
 
-Missing: READ CAPACITY(16) and READ(16)/WRITE(16) for disks over 2 TB, more than one LUN, UAS (USB Attached SCSI),
+After `make iso`, run `bash tools/test/usb_large_disk.sh` on a host with sparse file support.
+The QEMU test probes a temporary 3 TiB disk, reads and writes at LBA 2^32, verifies the low sector
+is unchanged, and checks node removal and stale descriptors after a QMP unplug.
+
+Missing: more than one LUN, UAS (USB Attached SCSI),
 a USB port reset when the Bulk-Only reset itself fails, resetting the host side data toggle after `CLEAR_FEATURE` on an
 endpoint that did not stall (Linux `usb_reset_endpoint`; QEMU does not model toggles), and unmounting a file system
 whose disk was pulled (the mount stays, and its I/O fails).

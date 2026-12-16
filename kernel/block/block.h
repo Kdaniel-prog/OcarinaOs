@@ -43,6 +43,7 @@ struct block_device {
     uint8_t                   partition_guid[BLOCK_GUID_SIZE];  /* GPT unique partition GUID as stored on disk, zero without one */
     uint32_t                  partition_count;                /* partitions registered on this disk */
     int                       mounted;                        /* a filesystem uses it, so no partition rescan */
+    struct vnode             *file_node;                      /* held until unplug or partition rescan */
     device_t                  device;                         /* /sys/class/block/<name>, below the probing device */
 };
 

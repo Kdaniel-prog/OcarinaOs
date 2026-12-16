@@ -34,6 +34,8 @@ optional `maximum_sectors_per_transfer`, optional `discard`) and calls `block_de
   entry), NVMe Flush when Identify Controller reports a volatile write cache (VWC bit 0), virtio-blk
   `VIRTIO_BLK_T_FLUSH` (a two-descriptor chain) when `VIRTIO_BLK_F_FLUSH` is negotiated. `NULL` means no write cache;
 - scans partition tables when a disk registers, see below;
+- publishes block nodes in the boot device directory, including late arrivals. Removal invalidates open
+  block file handles before the slot can be reused. Partition rescans use the same path;
 - `block_device_unregister` (USB hot-unplug) takes that lock, so the request in flight finishes first, then zeroes
   the slot of the disk and of its partitions. Later I/O on a zeroed slot fails (it has no callbacks), and
   `block_device_register` reuses free slots.

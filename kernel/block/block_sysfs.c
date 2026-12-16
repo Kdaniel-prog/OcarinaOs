@@ -1,5 +1,6 @@
 /* kernel/block/block_sysfs.c — block class devices: /sys/class/block, /sys/block, device numbers (block/genhd.c, partitions/core.c formats). */
 #include "block.h"
+#include "vfs/block_device_files.h"
 #include "platform/serial.h"
 #include <stddef.h>
 
@@ -76,6 +77,7 @@ void block_device_model_add(block_device_t *device) {
     model->type_name = device->parent ? "partition" : "disk";
     model->attributes = device->parent ? partition_attributes : disk_attributes;
     model->device_number = device_number_for(device);
+    block_device_file_add(device);
     if (!device_add(model)) serial_puts("[block] /sys/class/block entry not created\n");
     if (device->parent) return;
     char path[SYSFS_PATH_MAX];
@@ -85,6 +87,7 @@ void block_device_model_add(block_device_t *device) {
 }
 
 void block_device_model_remove(block_device_t *device) {
+    block_device_file_remove(device);
     if (!device->parent) sysfs_remove(sysfs_directory("block"), device->name);
     device_remove(&device->device);
 }

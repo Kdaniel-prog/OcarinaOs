@@ -1,4 +1,4 @@
-/* kernel/drivers/usb/usb_storage.c — USB mass storage: Bulk-Only Transport with reset recovery, SCSI READ(10)/WRITE(10)/SYNCHRONIZE CACHE(10), registered as a kernel/block disk. */
+/* kernel/drivers/usb/usb_storage.c — USB mass storage: Bulk-Only Transport with reset recovery, SCSI 10- and 16-byte disk commands, registered as a kernel/block disk. */
 #include "usb_storage.h"
 #include "block/block.h"
 #include "core/boot_parameters.h"
@@ -22,6 +22,12 @@
 #define SCSI_READ_10                 0x28
 #define SCSI_WRITE_10                0x2A
 #define SCSI_SYNCHRONIZE_CACHE_10    0x35
+#define SCSI_SERVICE_ACTION_IN_16    0x9E
+#define SCSI_READ_CAPACITY_16        0x10
+#define SCSI_READ_16                 0x88
+#define SCSI_WRITE_16                0x8A
+#define SCSI_COMMAND_LENGTH_16       16
+#define CAPACITY_16_REPLY_LENGTH     32
 #define SCSI_COMMAND_LENGTH_6        6
 #define SCSI_COMMAND_LENGTH_10       10
 #define READ_CAPACITY_LENGTH         8
@@ -180,34 +186,59 @@ static int unit_wait_ready(usb_storage_device_t *storage) {
 
 static int capacity_read(usb_storage_device_t *storage) {
     const uint8_t command[SCSI_COMMAND_LENGTH_10] = { SCSI_READ_CAPACITY_10 };
+    const uint8_t extended[SCSI_COMMAND_LENGTH_16] = {
+        SCSI_SERVICE_ACTION_IN_16, SCSI_READ_CAPACITY_16, [13] = CAPACITY_16_REPLY_LENGTH
+    };
     scsi_request_t request = { .command = command, .command_length = sizeof(command), .data_in = 1,
                                .data_length = READ_CAPACITY_LENGTH, .data_physical = storage->command_page_physical + REPLY_OFFSET };
+    const uint8_t *reply = storage->command_page + REPLY_OFFSET;
     if (scsi_command(storage, &request) != 0) return -1;
-    storage->sector_count = (uint64_t)big_endian_read32(storage->command_page + REPLY_OFFSET) + 1;
-    storage->sector_size = big_endian_read32(storage->command_page + REPLY_OFFSET + 4);
-    return storage->sector_size ? 0 : -1;
+    uint64_t last_sector = big_endian_read32(reply);
+    if (last_sector == UINT32_MAX) {
+        request.command = extended;
+        request.command_length = sizeof(extended);
+        request.data_length = CAPACITY_16_REPLY_LENGTH;
+        if (scsi_command(storage, &request) != 0) return -1;
+        last_sector = ((uint64_t)big_endian_read32(reply) << 32) | big_endian_read32(reply + 4);
+        reply += 4;
+    }
+    storage->sector_size = big_endian_read32(reply + 4);
+    if (!storage->sector_size || last_sector >= UINT64_MAX / storage->sector_size) return -1;
+    storage->sector_count = last_sector + 1;
+    return 0;
 }
 
-/* READ(10)/WRITE(10) limit the device to 2^32 sectors (see docs/drivers/usb.md). */
-static int storage_transfer(block_device_t *block_device, uint64_t first_sector, uint32_t sector_count,
-                            uint64_t buffer_physical_address, int is_write) {
-    usb_storage_device_t *storage = block_device->driver_data;
-    if (!storage || first_sector + sector_count > 0x100000000ull) return -1;
-    uint8_t command[SCSI_COMMAND_LENGTH_10] = { is_write ? SCSI_WRITE_10 : SCSI_READ_10 };
-    big_endian_write32(&command[2], (uint32_t)first_sector);
-    command[7] = (uint8_t)(sector_count >> 8);
-    command[8] = (uint8_t)sector_count;
-    scsi_request_t request = { .command = command, .command_length = sizeof(command), .data_in = (uint8_t)!is_write,
-                               .data_length = sector_count * storage->sector_size, .data_physical = buffer_physical_address };
-    return scsi_command(storage, &request);
+static int storage_transfer(usb_storage_device_t *storage, uint64_t first_sector, uint32_t sector_count,
+                            scsi_request_t *request) {
+    if (!storage || !sector_count || sector_count > STORAGE_MAXIMUM_SECTORS ||
+        first_sector >= storage->sector_count || sector_count > storage->sector_count - first_sector) return -1;
+    uint8_t command[SCSI_COMMAND_LENGTH_16] = { 0 };
+    if (first_sector + sector_count - 1 > UINT32_MAX) {
+        command[0] = request->data_in ? SCSI_READ_16 : SCSI_WRITE_16;
+        big_endian_write32(command + 2, (uint32_t)(first_sector >> 32));
+        big_endian_write32(command + 6, (uint32_t)first_sector);
+        big_endian_write32(command + 10, sector_count);
+        request->command_length = SCSI_COMMAND_LENGTH_16;
+    } else {
+        command[0] = request->data_in ? SCSI_READ_10 : SCSI_WRITE_10;
+        big_endian_write32(command + 2, (uint32_t)first_sector);
+        command[7] = (uint8_t)(sector_count >> 8);
+        command[8] = (uint8_t)sector_count;
+        request->command_length = SCSI_COMMAND_LENGTH_10;
+    }
+    request->command = command;
+    request->data_length = sector_count * storage->sector_size;
+    return scsi_command(storage, request);
 }
 
 static int storage_read(block_device_t *block_device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
-    return storage_transfer(block_device, first_sector, sector_count, buffer_physical_address, 0);
+    scsi_request_t request = { .data_physical = buffer_physical_address, .data_in = 1 };
+    return storage_transfer(block_device->driver_data, first_sector, sector_count, &request);
 }
 
 static int storage_write(block_device_t *block_device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
-    return storage_transfer(block_device, first_sector, sector_count, buffer_physical_address, 1);
+    scsi_request_t request = { .data_physical = buffer_physical_address, .data_in = 0 };
+    return storage_transfer(block_device->driver_data, first_sector, sector_count, &request);
 }
 
 /* Writes the device's volatile cache to the medium; a device without a cache may reject it, which counts as done. */
