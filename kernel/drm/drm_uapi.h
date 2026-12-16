@@ -75,6 +75,7 @@ struct drm_event_vblank {
 #define DRM_PRIME_CAP_EXPORT          0x2
 
 #define DRM_CLIENT_CAP_STEREO_3D            1
+#define DRM_CLIENT_CAP_UNIVERSAL_PLANES     2
 #define DRM_CLIENT_CAP_ATOMIC               3
 #define DRM_CLIENT_CAP_ASPECT_RATIO         4
 
@@ -333,6 +334,61 @@ struct drm_virtgpu_context_init { uint32_t num_params; uint32_t pad; uint64_t ct
 #define DRM_IOCTL_DROP_MASTER          DRM_IO(0x1f)
 #define DRM_IOCTL_PRIME_HANDLE_TO_FD   DRM_IOWR(0x2d, struct drm_prime_handle)
 #define DRM_IOCTL_PRIME_FD_TO_HANDLE   DRM_IOWR(0x2e, struct drm_prime_handle)
+
+/* Single-output KMS. Field order follows Linux drm_mode.h, including src_h before src_w. */
+#define DRM_MODE_OBJECT_CRTC      0xccccccccU
+#define DRM_MODE_OBJECT_CONNECTOR 0xc0c0c0c0U
+#define DRM_MODE_OBJECT_PLANE     0xeeeeeeeeU
+#define DRM_MODE_PROP_RANGE       (1U << 1)
+#define DRM_MODE_PROP_IMMUTABLE   (1U << 2)
+#define DRM_MODE_PROP_ENUM        (1U << 3)
+#define DRM_MODE_PROP_BLOB        (1U << 4)
+#define DRM_MODE_PROP_OBJECT      (1U << 6)
+#define DRM_MODE_PROP_SIGNED_RANGE (2U << 6)
+#define DRM_MODE_PROP_ATOMIC      (1U << 31)
+#define DRM_MODE_ATOMIC_TEST_ONLY 0x0100U
+#define DRM_MODE_ATOMIC_NONBLOCK  0x0200U
+#define DRM_MODE_ATOMIC_ALLOW_MODESET 0x0400U
+struct drm_mode_get_plane_res { uint64_t plane_id_ptr; uint32_t count_planes; };
+struct drm_mode_get_plane {
+    uint32_t plane_id, crtc_id, fb_id, possible_crtcs, gamma_size, count_format_types;
+    uint64_t format_type_ptr;
+};
+struct drm_mode_set_plane {
+    uint32_t plane_id, crtc_id, fb_id, flags;
+    int32_t crtc_x, crtc_y;
+    uint32_t crtc_w, crtc_h, src_x, src_y, src_h, src_w;
+};
+struct drm_mode_obj_get_properties {
+    uint64_t props_ptr, prop_values_ptr;
+    uint32_t count_props, obj_id, obj_type;
+};
+struct drm_mode_get_property {
+    uint64_t values_ptr, enum_blob_ptr;
+    uint32_t prop_id, flags;
+    char name[32];
+    uint32_t count_values, count_enum_blobs;
+};
+struct drm_mode_property_enum { uint64_t value; char name[32]; };
+struct drm_mode_get_blob { uint32_t blob_id, length; uint64_t data; };
+struct drm_mode_create_blob { uint64_t data; uint32_t length, blob_id; };
+struct drm_mode_destroy_blob { uint32_t blob_id; };
+struct drm_mode_atomic {
+    uint32_t flags, count_objs;
+    uint64_t objs_ptr, count_props_ptr, props_ptr, prop_values_ptr, reserved, user_data;
+};
+
+#define DRM_IOCTL_MODE_GETPROPERTY       DRM_IOWR(0xAA, struct drm_mode_get_property)
+#define DRM_IOCTL_MODE_GETPROPBLOB       DRM_IOWR(0xAC, struct drm_mode_get_blob)
+#define DRM_IOCTL_MODE_GETFB             DRM_IOWR(0xAD, struct drm_mode_fb_cmd)
+#define DRM_IOCTL_MODE_GETPLANERESOURCES DRM_IOWR(0xB5, struct drm_mode_get_plane_res)
+#define DRM_IOCTL_MODE_GETPLANE          DRM_IOWR(0xB6, struct drm_mode_get_plane)
+#define DRM_IOCTL_MODE_SETPLANE          DRM_IOWR(0xB7, struct drm_mode_set_plane)
+#define DRM_IOCTL_MODE_OBJ_GETPROPERTIES DRM_IOWR(0xB9, struct drm_mode_obj_get_properties)
+#define DRM_IOCTL_MODE_ATOMIC            DRM_IOWR(0xBC, struct drm_mode_atomic)
+#define DRM_IOCTL_MODE_CREATEPROPBLOB    DRM_IOWR(0xBD, struct drm_mode_create_blob)
+#define DRM_IOCTL_MODE_DESTROYPROPBLOB   DRM_IOWR(0xBE, struct drm_mode_destroy_blob)
+#define DRM_IOCTL_MODE_GETFB2            DRM_IOWR(0xCE, struct drm_mode_fb_cmd2)
 #define DRM_IOCTL_MODE_GETRESOURCES    DRM_IOWR(0xA0, struct drm_mode_card_res)
 #define DRM_IOCTL_MODE_CREATE_LEASE    DRM_IOWR(0xC6, struct drm_mode_create_lease)
 #define DRM_IOCTL_MODE_LIST_LESSEES    DRM_IOWR(0xC7, struct drm_mode_list_lessees)

@@ -101,7 +101,7 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 |-------|--------|-------|
 | `VERSION` | ✅ | `virtio_gpu` 0.1.0, desc `virtio GPU`, like Linux |
 | `GET_CAP` | ✅ | dumb buffers, PRIME import/export, monotonic timestamps, 64×64 cursor size; no async flip, modifiers or syncobj |
-| `SET_CLIENT_CAP` | 🟡 | stereo 3D and aspect ratio accepted. `ATOMIC` → `-EOPNOTSUPP`, `UNIVERSAL_PLANES` → `-EINVAL` until planes exist |
+| `SET_CLIENT_CAP` | 🟡 | stereo 3D, aspect ratio, per-file universal planes and atomic KMS |
 | `SET_MASTER`, `DROP_MASTER` | ✅ | Linux `drm_auth.c` rules: the first `card0` file is master; `SET_MASTER` is `-EBUSY` while another file is master; both need root or a file that was master before, opened by the same process (`-EACCES`); `DROP_MASTER` by a non-master is `-EINVAL`; closing the master's file frees the role. `SETCRTC`, `PAGE_FLIP` and `DIRTYFB` from a non-master return `-EACCES` |
 | `GET_MAGIC`, `AUTH_MAGIC` | ✅ | one token per `card0` file; only the master authenticates it, once (`-EINVAL` after). No ioctl is gated on authentication |
 | `MODE_CREATE_LEASE`, `LIST_LESSEES`, `GET_LEASE`, `REVOKE_LEASE` | ❌ | `-EOPNOTSUPP` (master-only ones `-EACCES` for others) |
@@ -121,7 +121,11 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 | `VIRTGPU_TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST` | ✅ | fenced 3D transfers; 2D transfer without virgl, like Linux |
 | `VIRTGPU_CONTEXT_INIT` | 🟡 | capset id, ring count accepted; ring polling and debug name ignored. Venus contexts (capset 4) run in step 13 |
 | `VIRTGPU_RESOURCE_CREATE_BLOB` | 🟡 | `BLOB_MEM_GUEST`, `HOST3D`, `HOST3D_GUEST`; flags `USE_MAPPABLE`, `USE_SHAREABLE` (`USE_CROSS_DEVICE` → `-EINVAL`); the optional command stream is submitted first, as in Linux. Venus (`HOST3D`) runs in step 13 |
-| `MODE_GETPLANERESOURCES`, `GETPLANE`, `SETPLANE`, `ATOMIC`, `GETPROPERTY`, `OBJ_GETPROPERTIES`, `GETFB`, `CURSOR`, `WAIT_VBLANK`, syncobj ioctls | ❌ | next steps for a real compositor |
+| `MODE_GETPLANERESOURCES`, `GETPLANE`, `SETPLANE` | 🟡 | one full-screen primary plane, XRGB8888 and ARGB8888, integer source offsets, no scaling |
+| `MODE_GETFB`, `GETFB2` | ✅ | the master receives a fresh handle for GEM-backed buffers. Other clients and the boot buffer return metadata only |
+| `MODE_GETPROPERTY`, `OBJ_GETPROPERTIES`, mode blob creation, lookup and destruction | 🟡 | type, plane geometry, FB_ID, CRTC_ID, ACTIVE and MODE_ID. Up to 64 user mode blobs across clients |
+| `MODE_ATOMIC` | 🟡 | blocking single-output commits, TEST_ONLY, ALLOW_MODESET and flip events. NONBLOCK returns EOPNOTSUPP |
+| `CURSOR`, `WAIT_VBLANK`, syncobj ioctls | ❌ | missing |
 
 ### Objects, files and locking
 Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
@@ -237,3 +241,16 @@ GPU test profiles, synthetic devices, VFIO passthrough of real cards and the AMD
 - A command that times out (30 s) disables the device; there is no device reset (GFX-3).
 - One scanout, no hardware cursor, no gamma, no vblank counter beyond page-flip events.
 - `/sys` holds only the GPU's entries; the rest of COMPAT-2 (other devices, uevents) is open.
+
+## Atomic KMS regression test
+
+Run `make iso` followed by `bash tools/test/drm_kms.sh`. The test adds a marker to an isolated
+ISO copy to run the firmware KMS checks without Mesa. It boots standard VGA and VirtIO separately.
+The guest discovers properties by name, checks fresh GETFB handles, tries a test-only flip,
+rejects fractional source coordinates and oversized property counts, commits a flip with an event,
+disables and restores the entire output, destroys the user blob and restores the console.
+
+Only advertised timings are accepted on the atomic path. The current mode is reported via a
+permanent timing blob, so deleting a user blob cannot invalidate scanout. Validation happens
+before programming the driver. On a flush failure the kernel attempts to restore the previous
+scanout. Completion events reflect synchronous driver completion, not a physical vblank.

@@ -147,11 +147,16 @@ int drm_handle_exists(drm_file_t *file, uint32_t handle) { return id_table_find(
 int64_t drm_handle_create(drm_file_t *file, gem_object_t *object, uint32_t *handle) {
     gem_handle_link_t *existing = handle_link_find(object, file);
     if (existing) { *handle = existing->handle; return 0; }
+    return drm_handle_duplicate(file, object, handle);
+}
+
+/* GETFB returns a fresh handle even when this file already owns the object. */
+int64_t drm_handle_duplicate(drm_file_t *file, gem_object_t *object, uint32_t *handle) {
     if (file->handles.count >= DRM_FILE_OBJECT_MAX) return -ENOSPC;
     gem_handle_link_t *link = kmalloc(sizeof(gem_handle_link_t));
     if (!link || !id_table_allocate(&file->handles, NULL, &link->handle)) { kfree(link); return -ENOMEM; }
     gem_object_reference(object);
-    int64_t result = drm_device.driver->object_open ? drm_device.driver->object_open(file, object) : 0;
+    int64_t result = !handle_link_find(object, file) && drm_device.driver->object_open ? drm_device.driver->object_open(file, object) : 0;
     if (result) {
         id_table_remove(&file->handles, link->handle);
         kfree(link);
@@ -171,7 +176,7 @@ int64_t drm_handle_close(drm_file_t *file, uint32_t handle) {
     gem_object_t *object = id_table_remove(&file->handles, handle);
     if (!object) return -EINVAL;
     handle_link_remove(object, file, handle);
-    if (drm_device.driver->object_close) drm_device.driver->object_close(file, object);
+    if (!handle_link_find(object, file) && drm_device.driver->object_close) drm_device.driver->object_close(file, object);
     gem_object_release(object);
     return 0;
 }

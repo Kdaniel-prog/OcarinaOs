@@ -154,13 +154,18 @@ static int64_t drm_get_cap(drm_file_t *file, void *data) {
 
 /* No atomic or universal-plane support yet, so only the two passive client capabilities are accepted. */
 static int64_t drm_set_client_cap(drm_file_t *file, void *data) {
-    (void)file;
     struct drm_set_client_cap *request = data;
     if (request->value > 1) return -EINVAL;
     switch (request->capability) {
     case DRM_CLIENT_CAP_STEREO_3D:
     case DRM_CLIENT_CAP_ASPECT_RATIO:  return 0;
-    case DRM_CLIENT_CAP_ATOMIC:        return -EOPNOTSUPP;
+    case DRM_CLIENT_CAP_ATOMIC:
+        file->atomic_modeset = (int)request->value;
+        file->universal_planes = file->atomic_modeset;
+        return 0;
+    case DRM_CLIENT_CAP_UNIVERSAL_PLANES:
+        file->universal_planes = (int)request->value;
+        return 0;
     default:                           return -EINVAL;
     }
 }
@@ -225,6 +230,17 @@ static const drm_ioctl_descriptor_t core_ioctls[] = {
     [DRM_IOCTL_NR(DRM_IOCTL_DROP_MASTER)]        = { DRM_IOCTL_DROP_MASTER,        drm_drop_master,        0 },
     [DRM_IOCTL_NR(DRM_IOCTL_PRIME_HANDLE_TO_FD)] = { DRM_IOCTL_PRIME_HANDLE_TO_FD, drm_prime_handle_to_fd, DRM_IOCTL_RENDER_ALLOW },
     [DRM_IOCTL_NR(DRM_IOCTL_PRIME_FD_TO_HANDLE)] = { DRM_IOCTL_PRIME_FD_TO_HANDLE, drm_prime_fd_to_handle, DRM_IOCTL_RENDER_ALLOW },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_GETPROPERTY)] = { DRM_IOCTL_MODE_GETPROPERTY, drm_mode_getproperty, 0 },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_GETPROPBLOB)] = { DRM_IOCTL_MODE_GETPROPBLOB, drm_mode_getpropblob, 0 },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_GETFB)] = { DRM_IOCTL_MODE_GETFB, drm_mode_getfb, 0 },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_GETPLANERESOURCES)] = { DRM_IOCTL_MODE_GETPLANERESOURCES, drm_mode_getplaneresources, 0 },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_GETPLANE)] = { DRM_IOCTL_MODE_GETPLANE, drm_mode_getplane, 0 },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_SETPLANE)] = { DRM_IOCTL_MODE_SETPLANE, drm_mode_setplane, DRM_IOCTL_MASTER },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_OBJ_GETPROPERTIES)] = { DRM_IOCTL_MODE_OBJ_GETPROPERTIES, drm_mode_obj_getproperties, 0 },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_ATOMIC)] = { DRM_IOCTL_MODE_ATOMIC, drm_mode_atomic, DRM_IOCTL_MASTER },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_CREATEPROPBLOB)] = { DRM_IOCTL_MODE_CREATEPROPBLOB, drm_mode_createpropblob, 0 },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_DESTROYPROPBLOB)] = { DRM_IOCTL_MODE_DESTROYPROPBLOB, drm_mode_destroypropblob, 0 },
+    [DRM_IOCTL_NR(DRM_IOCTL_MODE_GETFB2)] = { DRM_IOCTL_MODE_GETFB2, drm_mode_getfb2, 0 },
     [DRM_IOCTL_NR(DRM_IOCTL_MODE_GETRESOURCES)]  = { DRM_IOCTL_MODE_GETRESOURCES,  drm_mode_getresources,  0 },
     [DRM_IOCTL_NR(DRM_IOCTL_MODE_CREATE_LEASE)]  = { DRM_IOCTL_MODE_CREATE_LEASE,  drm_lease_unsupported,  DRM_IOCTL_MASTER },
     [DRM_IOCTL_NR(DRM_IOCTL_MODE_LIST_LESSEES)]  = { DRM_IOCTL_MODE_LIST_LESSEES,  drm_lease_unsupported,  DRM_IOCTL_MASTER },

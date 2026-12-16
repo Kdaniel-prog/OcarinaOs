@@ -80,6 +80,8 @@ struct drm_file {
     uint32_t reference_count;        /* 1 while active, plus one per object it created */
     uint32_t active_count;           /* the open file plus each running ioctl; at 0 handles and context go away */
     int      render_node;
+    int      universal_planes;
+    int      atomic_modeset;
     int      was_master;             /* Linux was_master: the opener may take master back without root */
     int32_t  opener_process_id;
     uint32_t magic;                  /* Linux file_priv->magic from GET_MAGIC, 0 = none */
@@ -149,6 +151,7 @@ int64_t gem_object_publish(drm_file_t *file, gem_object_t *object, uint32_t *han
 gem_object_t *gem_object_lookup(drm_file_t *file, uint32_t handle);
 int  drm_handle_exists(drm_file_t *file, uint32_t handle);
 int64_t drm_handle_create(drm_file_t *file, gem_object_t *object, uint32_t *handle);
+int64_t drm_handle_duplicate(drm_file_t *file, gem_object_t *object, uint32_t *handle);
 int64_t drm_handle_close(drm_file_t *file, uint32_t handle);
 void drm_handles_release(drm_file_t *file);
 vnode_t *drm_gem_mmap_redirect(drm_file_t *file, uint64_t *offset, int *error);
@@ -157,6 +160,17 @@ int64_t drm_prime_fd_to_handle(drm_file_t *file, void *data);
 int64_t drm_gem_close(drm_file_t *file, void *data);
 
 /* drm_mode.c: KMS */
+int64_t drm_mode_getproperty(drm_file_t *file, void *data);
+int64_t drm_mode_getpropblob(drm_file_t *file, void *data);
+int64_t drm_mode_getfb(drm_file_t *file, void *data);
+int64_t drm_mode_getplaneresources(drm_file_t *file, void *data);
+int64_t drm_mode_getplane(drm_file_t *file, void *data);
+int64_t drm_mode_setplane(drm_file_t *file, void *data);
+int64_t drm_mode_obj_getproperties(drm_file_t *file, void *data);
+int64_t drm_mode_atomic(drm_file_t *file, void *data);
+int64_t drm_mode_createpropblob(drm_file_t *file, void *data);
+int64_t drm_mode_destroypropblob(drm_file_t *file, void *data);
+int64_t drm_mode_getfb2(drm_file_t *file, void *data);
 void drm_mode_initialize(void);
 void drm_mode_file_release(drm_file_t *file);
 int64_t drm_mode_create_dumb(drm_file_t *file, void *data);

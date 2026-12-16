@@ -9,6 +9,8 @@
 #define DRM_CONNECTOR_ID          3
 #define DRM_CONNECTOR_TYPE_ID     1
 #define DRM_CONNECTOR_COUNT       1
+#define DRM_PLANE_ID              4
+#define DRM_FIRST_MODE_ID         5
 #define DRM_FIRST_FRAMEBUFFER_ID  16
 #define DRM_MODE_MAX              2
 #define DRM_CRTC_MASK             1
@@ -38,6 +40,18 @@ static uint32_t mode_count;
 static uint32_t firmware_mode_index;
 static uint32_t width_millimeters, height_millimeters;
 static uint32_t vblank_sequence;
+
+/* Advertised modes have permanent blob IDs. User blobs have a separate, bounded lifetime. */
+#define MODE_BLOB_LIMIT 64
+#define FIRST_USER_BLOB 0x80000000U
+typedef struct {
+    drm_file_t *owner;
+    struct drm_mode_modeinfo mode;
+} mode_blob_t;
+static mode_blob_t mode_blobs[MODE_BLOB_LIMIT];
+static const uint32_t formats[] = { DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888 };
+
+static int64_t object_properties(drm_file_t *file, struct drm_mode_obj_get_properties *request);
 
 static struct {
     int enabled;
@@ -86,18 +100,28 @@ static int64_t framebuffer_flush(const drm_framebuffer_t *framebuffer, const drm
 static int64_t scanout_set(const drm_framebuffer_t *framebuffer, uint32_t x, uint32_t y, const struct drm_mode_modeinfo *mode) {
     drm_rectangle_t visible = { x, y, mode->hdisplay, mode->vdisplay };
     if (!drm_device.driver->scanout_set(framebuffer->resource_id, &visible)) return -EIO;
+    int64_t result = framebuffer_flush(framebuffer, &visible);
+    if (result) {
+        drm_framebuffer_t *previous = crtc.enabled ? framebuffer_find(crtc.framebuffer_id) : NULL;
+        drm_rectangle_t old = { crtc.x, crtc.y, crtc.mode.hdisplay, crtc.mode.vdisplay };
+        if (previous && drm_device.driver->scanout_set(previous->resource_id, &old))
+            framebuffer_flush(previous, &old);
+        if (!previous) drm_device.driver->scanout_set(0, &(drm_rectangle_t){0});
+        return result;
+    }
     crtc.enabled = 1;
     crtc.framebuffer_id = framebuffer->id;
     crtc.x = x;
     crtc.y = y;
     if (&crtc.mode != mode) drm_copy(&crtc.mode, mode, sizeof(*mode));
-    return framebuffer_flush(framebuffer, &visible);
+    return 0;
 }
 
 static int64_t scanout_disable(void) {
     drm_rectangle_t none = { 0, 0, 0, 0 };
+    if (!drm_device.driver->scanout_set(0, &none)) return -EIO;
     crtc.enabled = 0;
-    return drm_device.driver->scanout_set(0, &none) ? 0 : -EIO;
+    return 0;
 }
 
 static int viewport_fits(const drm_framebuffer_t *framebuffer, uint32_t x, uint32_t y, const struct drm_mode_modeinfo *mode) {
@@ -107,7 +131,10 @@ static int viewport_fits(const drm_framebuffer_t *framebuffer, uint32_t x, uint3
 /* Called with mode_lock held. */
 static void framebuffer_remove(drm_framebuffer_t *framebuffer) {
     id_table_remove(&framebuffers, framebuffer->id);
-    if (crtc.enabled && crtc.framebuffer_id == framebuffer->id) scanout_disable();
+    if (crtc.enabled && crtc.framebuffer_id == framebuffer->id) {
+        scanout_disable();
+        crtc.enabled = 0; /* The framebuffer is being freed even if hardware failed. */
+    }
     gem_object_release(framebuffer->object);
     kfree(framebuffer);
 }
@@ -115,6 +142,8 @@ static void framebuffer_remove(drm_framebuffer_t *framebuffer) {
 /* Like Linux fbdev restore on last close: the boot framebuffer comes back. */
 void drm_mode_file_release(drm_file_t *file) {
     sleep_lock_acquire(&mode_lock);
+    for (unsigned i = 0; i < MODE_BLOB_LIMIT; i++)
+        if (mode_blobs[i].owner == file) mode_blobs[i].owner = NULL;
     uint32_t id = DRM_FIRST_FRAMEBUFFER_ID;
     drm_framebuffer_t *framebuffer;
     while ((framebuffer = id_table_next(&framebuffers, &id))) {
@@ -182,7 +211,6 @@ int64_t drm_mode_getresources(drm_file_t *file, void *data) {
 }
 
 int64_t drm_mode_getconnector(drm_file_t *file, void *data) {
-    (void)file;
     struct drm_mode_get_connector *connector = data;
     if (connector->connector_id != DRM_CONNECTOR_ID) return -ENOENT;
     if (connector->count_modes >= mode_count) {
@@ -191,7 +219,13 @@ int64_t drm_mode_getconnector(drm_file_t *file, void *data) {
     }
     if (id_store(connector->encoders_ptr, connector->count_encoders, 0, DRM_ENCODER_ID)) return -EFAULT;
     connector->count_modes = mode_count;
-    connector->count_props = 0;
+    struct drm_mode_obj_get_properties props = {
+        connector->props_ptr, connector->prop_values_ptr, connector->count_props,
+        DRM_CONNECTOR_ID, DRM_MODE_OBJECT_CONNECTOR
+    };
+    int64_t result = object_properties(file, &props);
+    if (result) return result;
+    connector->count_props = props.count_props;
     connector->count_encoders = 1;
     connector->encoder_id = crtc.enabled ? DRM_ENCODER_ID : 0;
     connector->connector_type = DRM_MODE_CONNECTOR_VIRTUAL;
@@ -218,6 +252,7 @@ int64_t drm_mode_getcrtc(drm_file_t *file, void *data) {
     (void)file;
     struct drm_mode_crtc *request = data;
     if (request->crtc_id != DRM_CRTC_ID) return -ENOENT;
+    sleep_lock_acquire(&mode_lock);
     request->fb_id = crtc.enabled ? crtc.framebuffer_id : 0;
     request->x = crtc.x;
     request->y = crtc.y;
@@ -225,6 +260,7 @@ int64_t drm_mode_getcrtc(drm_file_t *file, void *data) {
     request->mode_valid = (uint32_t)crtc.enabled;
     if (crtc.enabled) drm_copy(&request->mode, &crtc.mode, sizeof(request->mode));
     else drm_zero(&request->mode, sizeof(request->mode));
+    sleep_lock_release(&mode_lock);
     return 0;
 }
 
@@ -447,4 +483,328 @@ int64_t drm_mode_map_dumb(drm_file_t *file, void *data) {
 
 int64_t drm_mode_destroy_dumb(drm_file_t *file, void *data) {
     return drm_handle_close(file, ((struct drm_mode_destroy_dumb *)data)->handle);
+}
+
+/* Primary plane and framebuffer queries. Only the current master can acquire GEM handles. */
+int64_t drm_mode_getfb2(drm_file_t *file, void *data) {
+    struct drm_mode_fb_cmd2 *query = data;
+    sleep_lock_acquire(&mode_lock);
+    drm_framebuffer_t *fb = framebuffer_find(query->fb_id);
+    int64_t result = -ENOENT;
+    if (fb) {
+        *query = (struct drm_mode_fb_cmd2){
+            .fb_id = fb->id, .width = fb->width, .height = fb->height,
+            .pixel_format = fb->pixel_format, .pitches = { fb->pitch }
+        };
+        result = fb->object && drm_device.master == file
+            ? drm_handle_duplicate(file, fb->object, &query->handles[0]) : 0;
+    }
+    sleep_lock_release(&mode_lock);
+    return result;
+}
+
+int64_t drm_mode_getfb(drm_file_t *file, void *data) {
+    struct drm_mode_fb_cmd *query = data;
+    struct drm_mode_fb_cmd2 fb = { .fb_id = query->fb_id };
+    int64_t result = drm_mode_getfb2(file, &fb);
+    if (result) return result;
+    *query = (struct drm_mode_fb_cmd){
+        fb.fb_id, fb.width, fb.height, fb.pitches[0], BITS_PER_PIXEL,
+        fb.pixel_format == DRM_FORMAT_ARGB8888 ? LEGACY_DEPTH_ARGB : LEGACY_DEPTH_XRGB, fb.handles[0]
+    };
+    return 0;
+}
+
+int64_t drm_mode_getplaneresources(drm_file_t *file, void *data) {
+    struct drm_mode_get_plane_res *query = data;
+    if (file->universal_planes && id_store(query->plane_id_ptr, query->count_planes, 0, DRM_PLANE_ID)) return -EFAULT;
+    query->count_planes = file->universal_planes ? 1 : 0;
+    return 0;
+}
+
+int64_t drm_mode_getplane(drm_file_t *file, void *data) {
+    (void)file;
+    struct drm_mode_get_plane *query = data;
+    if (query->plane_id != DRM_PLANE_ID) return -ENOENT;
+    unsigned count = sizeof(formats) / sizeof(formats[0]);
+    if (query->count_format_types >= count && copy_to_user(query->format_type_ptr, formats, sizeof(formats)) < 0)
+        return -EFAULT;
+    query->count_format_types = count;
+    query->possible_crtcs = DRM_CRTC_MASK;
+    query->gamma_size = 0;
+    sleep_lock_acquire(&mode_lock);
+    query->crtc_id = crtc.enabled ? DRM_CRTC_ID : 0;
+    query->fb_id = crtc.enabled ? crtc.framebuffer_id : 0;
+    sleep_lock_release(&mode_lock);
+    return 0;
+}
+
+/* Mode blobs are copied under mode_lock. Commits canonicalize the timing to an advertised mode. */
+static const struct drm_mode_modeinfo *blob_lookup(uint32_t id) {
+    if (id - DRM_FIRST_MODE_ID < mode_count) return &modes[id - DRM_FIRST_MODE_ID];
+    uint32_t slot = id - FIRST_USER_BLOB;
+    if (slot >= MODE_BLOB_LIMIT || !mode_blobs[slot].owner) return NULL;
+    return &mode_blobs[slot].mode;
+}
+
+int64_t drm_mode_createpropblob(drm_file_t *file, void *data) {
+    struct drm_mode_create_blob *request = data;
+    struct drm_mode_modeinfo mode;
+    if (request->length != sizeof(mode)) return -EINVAL;
+    if (copy_from_user(&mode, request->data, sizeof(mode)) < 0) return -EFAULT;
+    sleep_lock_acquire(&mode_lock);
+    int64_t result = -ENOSPC;
+    for (unsigned i = 0; i < MODE_BLOB_LIMIT; i++) {
+        if (mode_blobs[i].owner) continue;
+        mode_blobs[i] = (mode_blob_t){ file, mode };
+        request->blob_id = FIRST_USER_BLOB + i;
+        result = 0;
+        break;
+    }
+    sleep_lock_release(&mode_lock);
+    return result;
+}
+
+int64_t drm_mode_destroypropblob(drm_file_t *file, void *data) {
+    struct drm_mode_destroy_blob *request = data;
+    uint32_t slot = request->blob_id - FIRST_USER_BLOB;
+    if (slot >= MODE_BLOB_LIMIT) return -ENOENT;
+    sleep_lock_acquire(&mode_lock);
+    int64_t result = -ENOENT;
+    if (mode_blobs[slot].owner == file) {
+        mode_blobs[slot].owner = NULL;
+        result = 0;
+    }
+    sleep_lock_release(&mode_lock);
+    return result;
+}
+
+int64_t drm_mode_getpropblob(drm_file_t *file, void *data) {
+    (void)file;
+    struct drm_mode_get_blob *query = data;
+    struct drm_mode_modeinfo mode;
+    sleep_lock_acquire(&mode_lock);
+    const struct drm_mode_modeinfo *blob = blob_lookup(query->blob_id);
+    if (blob) mode = *blob;
+    sleep_lock_release(&mode_lock);
+    if (!blob) return -ENOENT;
+    if (query->length == sizeof(mode) && copy_to_user(query->data, &mode, sizeof(mode)) < 0) return -EFAULT;
+    query->length = sizeof(mode);
+    return 0;
+}
+
+enum property_index {
+    PLANE_TYPE, FB_ID, CRTC_ID, SRC_X, SRC_Y, SRC_W, SRC_H,
+    CRTC_X, CRTC_Y, CRTC_W, CRTC_H, ACTIVE, MODE_ID, PROPERTY_COUNT
+};
+#define PROPERTY_BASE 0x40000000U
+#define FIXED_ONE 65536U
+#define PRIMARY_PLANE 1U
+#define DRM_MODE_OBJECT_FB 0xfbfbfbfbU
+static const struct {
+    char name[32];
+    uint32_t kind, count;
+    uint64_t values[2];
+} properties[PROPERTY_COUNT] = {
+    [PLANE_TYPE] = { "type", DRM_MODE_PROP_ENUM | DRM_MODE_PROP_IMMUTABLE, 1, { PRIMARY_PLANE } },
+    [FB_ID] = { "FB_ID", DRM_MODE_PROP_OBJECT, 1, { DRM_MODE_OBJECT_FB } },
+    [CRTC_ID] = { "CRTC_ID", DRM_MODE_PROP_OBJECT, 1, { DRM_MODE_OBJECT_CRTC } },
+    [SRC_X] = { "SRC_X", DRM_MODE_PROP_RANGE, 2, { 0, UINT32_MAX } },
+    [SRC_Y] = { "SRC_Y", DRM_MODE_PROP_RANGE, 2, { 0, UINT32_MAX } },
+    [SRC_W] = { "SRC_W", DRM_MODE_PROP_RANGE, 2, { 0, UINT32_MAX } },
+    [SRC_H] = { "SRC_H", DRM_MODE_PROP_RANGE, 2, { 0, UINT32_MAX } },
+    [CRTC_X] = { "CRTC_X", DRM_MODE_PROP_SIGNED_RANGE, 2, { (uint64_t)INT32_MIN, INT32_MAX } },
+    [CRTC_Y] = { "CRTC_Y", DRM_MODE_PROP_SIGNED_RANGE, 2, { (uint64_t)INT32_MIN, INT32_MAX } },
+    [CRTC_W] = { "CRTC_W", DRM_MODE_PROP_RANGE, 2, { 0, INT32_MAX } },
+    [CRTC_H] = { "CRTC_H", DRM_MODE_PROP_RANGE, 2, { 0, INT32_MAX } },
+    [ACTIVE] = { "ACTIVE", DRM_MODE_PROP_RANGE, 2, { 0, 1 } },
+    [MODE_ID] = { "MODE_ID", DRM_MODE_PROP_BLOB, 0, { 0 } }
+};
+
+int64_t drm_mode_getproperty(drm_file_t *file, void *data) {
+    (void)file;
+    struct drm_mode_get_property *query = data;
+    unsigned index = query->prop_id - PROPERTY_BASE;
+    if (index >= PROPERTY_COUNT) return -ENOENT;
+    uint32_t count = properties[index].count;
+    query->flags = properties[index].kind | (index == PLANE_TYPE ? 0 : DRM_MODE_PROP_ATOMIC);
+    drm_copy(query->name, properties[index].name, sizeof(query->name));
+    if (count && query->count_values >= count &&
+        copy_to_user(query->values_ptr, properties[index].values, count * sizeof(uint64_t)) < 0) return -EFAULT;
+    query->count_values = count;
+    if (index == PLANE_TYPE && query->count_enum_blobs) {
+        struct drm_mode_property_enum primary = { PRIMARY_PLANE, "Primary" };
+        if (copy_to_user(query->enum_blob_ptr, &primary, sizeof(primary)) < 0) return -EFAULT;
+    }
+    query->count_enum_blobs = index == PLANE_TYPE;
+    return 0;
+}
+
+typedef struct {
+    uint64_t value[PROPERTY_COUNT];
+    uint64_t connector_crtc;
+} kms_state_t;
+
+static uint32_t advertised_mode(const struct drm_mode_modeinfo *mode) {
+    for (unsigned i = 0; i < mode_count; i++) {
+        const struct drm_mode_modeinfo *m = &modes[i];
+        if (mode->clock == m->clock && mode->flags == m->flags &&
+            mode->hdisplay == m->hdisplay && mode->vdisplay == m->vdisplay &&
+            mode->hsync_start == m->hsync_start && mode->hsync_end == m->hsync_end &&
+            mode->vsync_start == m->vsync_start && mode->vsync_end == m->vsync_end &&
+            mode->htotal == m->htotal && mode->vtotal == m->vtotal &&
+            mode->hskew == m->hskew && mode->vscan == m->vscan) return DRM_FIRST_MODE_ID + i;
+    }
+    return 0;
+}
+
+static void state_snapshot(kms_state_t *state) {
+    *state = (kms_state_t){ .value = { [PLANE_TYPE] = PRIMARY_PLANE } };
+    if (!crtc.enabled) return;
+    state->connector_crtc = DRM_CRTC_ID;
+    uint64_t *v = state->value;
+    v[ACTIVE] = 1;
+    v[MODE_ID] = advertised_mode(&crtc.mode);
+    v[FB_ID] = crtc.framebuffer_id;
+    v[CRTC_ID] = DRM_CRTC_ID;
+    v[CRTC_W] = crtc.mode.hdisplay;
+    v[CRTC_H] = crtc.mode.vdisplay;
+    v[SRC_X] = (uint64_t)crtc.x * FIXED_ONE;
+    v[SRC_Y] = (uint64_t)crtc.y * FIXED_ONE;
+    v[SRC_W] = v[CRTC_W] * FIXED_ONE;
+    v[SRC_H] = v[CRTC_H] * FIXED_ONE;
+}
+
+static uint32_t object_type(uint32_t id) {
+    if (id == DRM_CRTC_ID) return DRM_MODE_OBJECT_CRTC;
+    if (id == DRM_CONNECTOR_ID) return DRM_MODE_OBJECT_CONNECTOR;
+    if (id == DRM_PLANE_ID) return DRM_MODE_OBJECT_PLANE;
+    return 0;
+}
+
+static int property_attached(uint32_t id, unsigned index) {
+    if (id == DRM_PLANE_ID) return index <= CRTC_H;
+    if (id == DRM_CRTC_ID) return index == ACTIVE || index == MODE_ID;
+    return id == DRM_CONNECTOR_ID && index == CRTC_ID;
+}
+
+static int64_t object_properties(drm_file_t *file, struct drm_mode_obj_get_properties *request) {
+    if (!object_type(request->obj_id) || (request->obj_type && request->obj_type != object_type(request->obj_id)))
+        return -ENOENT;
+    kms_state_t state;
+    sleep_lock_acquire(&mode_lock);
+    state_snapshot(&state);
+    sleep_lock_release(&mode_lock);
+    uint32_t ids[PROPERTY_COUNT], count = 0;
+    uint64_t values[PROPERTY_COUNT];
+    for (unsigned i = 0; i < PROPERTY_COUNT; i++) {
+        if (!property_attached(request->obj_id, i) || (!file->atomic_modeset && i != PLANE_TYPE)) continue;
+        ids[count] = PROPERTY_BASE + i;
+        values[count++] = request->obj_id == DRM_CONNECTOR_ID ? state.connector_crtc : state.value[i];
+    }
+    if (count && request->count_props >= count &&
+        (copy_to_user(request->props_ptr, ids, count * sizeof(*ids)) < 0 ||
+         copy_to_user(request->prop_values_ptr, values, count * sizeof(*values)) < 0)) return -EFAULT;
+    request->count_props = count;
+    return 0;
+}
+
+int64_t drm_mode_obj_getproperties(drm_file_t *file, void *data) {
+    return object_properties(file, data);
+}
+
+/* No scaling, cropping beyond the buffer, fractional offsets or disconnected active outputs. */
+static int64_t state_commit(drm_file_t *file, kms_state_t *state, uint32_t flags, uint64_t cookie) {
+    uint64_t *v = state->value;
+    int test = (flags & DRM_MODE_ATOMIC_TEST_ONLY) != 0;
+    int event = (flags & DRM_MODE_PAGE_FLIP_EVENT) != 0;
+    if (v[ACTIVE] > 1 || v[MODE_ID] > UINT32_MAX || v[FB_ID] > UINT32_MAX) return -EINVAL;
+    if (!v[ACTIVE]) {
+        if (v[MODE_ID] || v[FB_ID] || v[CRTC_ID] || state->connector_crtc || event) return -EINVAL;
+        if (crtc.enabled && !(flags & DRM_MODE_ATOMIC_ALLOW_MODESET)) return -EINVAL;
+        return test || !crtc.enabled ? 0 : scanout_disable();
+    }
+    if (v[CRTC_ID] != DRM_CRTC_ID || state->connector_crtc != DRM_CRTC_ID || !v[FB_ID]) return -EINVAL;
+    const struct drm_mode_modeinfo *mode = blob_lookup((uint32_t)v[MODE_ID]);
+    if (!mode || !advertised_mode(mode)) return -EINVAL;
+    if ((!crtc.enabled || advertised_mode(mode) != advertised_mode(&crtc.mode)) &&
+        !(flags & DRM_MODE_ATOMIC_ALLOW_MODESET)) return -EINVAL;
+    if (v[CRTC_X] || v[CRTC_Y] || v[CRTC_W] != mode->hdisplay || v[CRTC_H] != mode->vdisplay ||
+        v[SRC_W] != v[CRTC_W] * FIXED_ONE || v[SRC_H] != v[CRTC_H] * FIXED_ONE ||
+        v[SRC_X] > UINT32_MAX || v[SRC_Y] > UINT32_MAX || (v[SRC_X] | v[SRC_Y]) % FIXED_ONE) return -EINVAL;
+    uint32_t x = (uint32_t)(v[SRC_X] / FIXED_ONE), y = (uint32_t)(v[SRC_Y] / FIXED_ONE);
+    drm_framebuffer_t *fb = framebuffer_find((uint32_t)v[FB_ID]);
+    if (!fb) return -ENOENT;
+    if (!viewport_fits(fb, x, y, mode)) return -ENOSPC;
+    if (test) return 0;
+    if (event && !drm_event_space_available(file)) return -ENOMEM;
+    int64_t result = scanout_set(fb, x, y, mode);
+    if (!result && event) flip_event_queue(file, cookie);
+    return result;
+}
+
+int64_t drm_mode_setplane(drm_file_t *file, void *data) {
+    struct drm_mode_set_plane *p = data;
+    if (p->plane_id != DRM_PLANE_ID) return -ENOENT;
+    if (p->flags || !p->fb_id || p->crtc_x || p->crtc_y) return -EINVAL;
+    sleep_lock_acquire(&mode_lock);
+    kms_state_t state;
+    state_snapshot(&state);
+    uint64_t *v = state.value;
+    v[FB_ID] = p->fb_id;
+    v[CRTC_ID] = p->crtc_id;
+    v[CRTC_W] = p->crtc_w;
+    v[CRTC_H] = p->crtc_h;
+    v[SRC_X] = p->src_x;
+    v[SRC_Y] = p->src_y;
+    v[SRC_W] = p->src_w;
+    v[SRC_H] = p->src_h;
+    int64_t result = state_commit(file, &state, 0, 0);
+    sleep_lock_release(&mode_lock);
+    return result;
+}
+
+/* Snapshot the bounded user arrays before taking mode_lock. Never reread a count from userspace. */
+int64_t drm_mode_atomic(drm_file_t *file, void *data) {
+    struct drm_mode_atomic *request = data;
+    uint32_t flags = request->flags;
+    if (!file->atomic_modeset || request->reserved ||
+        (flags & ~(DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET |
+                   DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT)) ||
+        ((flags & DRM_MODE_ATOMIC_TEST_ONLY) && (flags & DRM_MODE_PAGE_FLIP_EVENT))) return -EINVAL;
+    enum { OBJECTS = 3, CHANGES = PROPERTY_COUNT + 1 };
+    uint32_t ids[OBJECTS], counts[OBJECTS], props[CHANGES];
+    uint64_t values[CHANGES];
+    uint32_t n = request->count_objs, total = 0;
+    if (flags & DRM_MODE_ATOMIC_NONBLOCK) return -EOPNOTSUPP;
+    if (n > OBJECTS) return -EINVAL;
+    if (!n) return flags & DRM_MODE_PAGE_FLIP_EVENT ? -EINVAL : 0;
+    if (copy_from_user(ids, request->objs_ptr, n * sizeof(*ids)) < 0 ||
+        copy_from_user(counts, request->count_props_ptr, n * sizeof(*counts)) < 0) return -EFAULT;
+    for (unsigned i = 0; i < n; i++) {
+        if (!object_type(ids[i])) return -ENOENT;
+        for (unsigned j = 0; j < i; j++) if (ids[j] == ids[i]) return -EINVAL;
+        if (counts[i] > CHANGES - total) return -EINVAL;
+        total += counts[i];
+    }
+    if (!total) return flags & DRM_MODE_PAGE_FLIP_EVENT ? -EINVAL : 0;
+    if (copy_from_user(props, request->props_ptr, total * sizeof(*props)) < 0 ||
+        copy_from_user(values, request->prop_values_ptr, total * sizeof(*values)) < 0) return -EFAULT;
+    sleep_lock_acquire(&mode_lock);
+    kms_state_t state;
+    state_snapshot(&state);
+    unsigned offset = 0;
+    int64_t result = -EINVAL;
+    for (unsigned i = 0; i < n; i++) {
+        for (unsigned j = 0; j < counts[i]; j++, offset++) {
+            unsigned index = props[offset] - PROPERTY_BASE;
+            if (index >= PROPERTY_COUNT || index == PLANE_TYPE || !property_attached(ids[i], index)) goto done;
+            if (ids[i] == DRM_CONNECTOR_ID) state.connector_crtc = values[offset];
+            else state.value[index] = values[offset];
+        }
+    }
+    result = state_commit(file, &state, flags, request->user_data);
+done:
+    sleep_lock_release(&mode_lock);
+    return result;
 }
