@@ -22,10 +22,8 @@
 static vnode_ops_t block_device_file_ops;
 static vnode_t *device_directory;
 
-/* Moves length bytes at a byte offset, reading whole sectors and writing back the partial ones. */
-static int64_t block_device_file_transfer(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length, int writing) {
-    block_device_t *device = vn->private;
-    if (!device) return VFS_ERROR_IO;
+/* Moves length bytes at a byte offset, reading whole sectors and writing back the partial ones; the caller holds the device. */
+static int64_t block_device_file_copy(block_device_t *device, void *buffer, uint64_t offset, uint64_t length, int writing) {
     uint64_t sector_size = device->sector_size;
     uint64_t device_bytes = device->sector_count * sector_size;
     if (offset >= device_bytes) return writing ? VFS_ERROR_NO_SPACE : 0;
@@ -35,14 +33,12 @@ static int64_t block_device_file_transfer(vnode_t *vn, void *buffer, uint64_t of
     uint64_t done = 0;
     int64_t result = 0;
     while (done < length) {
-        if (vn->private != device) { result = VFS_ERROR_IO; break; }
         uint64_t position = offset + done;
         uint64_t sector_number = position / sector_size;
         uint64_t in_sector = position % sector_size;
         uint64_t chunk = sector_size - in_sector;
         if (chunk > length - done) chunk = length - done;
         if ((!writing || chunk != sector_size) && block_read(device, sector_number, 1, sector) < 0) { result = VFS_ERROR_IO; break; }
-        if (vn->private != device) { result = VFS_ERROR_IO; break; }
         if (writing) {
             memory_copy(sector + in_sector, (uint8_t *)buffer + done, chunk);
             if (block_write(device, sector_number, 1, sector) < 0) { result = VFS_ERROR_IO; break; }
@@ -53,6 +49,16 @@ static int64_t block_device_file_transfer(vnode_t *vn, void *buffer, uint64_t of
     }
     kfree(sector);
     return done ? (int64_t)done : result;
+}
+
+/* An unplugged device fails every request, so a descriptor opened before the unplug never reaches a disk in the same slot. */
+static int64_t block_device_file_transfer(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length, int writing) {
+    block_device_t *device = vn->private;
+    if (!device) return VFS_ERROR_IO;
+    block_device_retain(device);
+    int64_t result = block_device_file_copy(device, buffer, offset, length, writing);
+    block_device_release(device);
+    return result;
 }
 
 static int64_t block_device_file_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
@@ -73,12 +79,7 @@ static void block_device_file_release(vnode_t *vn) {
 }
 
 static int64_t reread_partitions(block_device_t *disk) {
-    if (disk->parent || disk->mounted) return -ERRNO_BUSY;
-    for (int index = 0; index < block_device_count(); index++) {
-        block_device_t *device = block_device_at(index);
-        if (device && device->parent == disk && device->mounted) return -ERRNO_BUSY;
-    }
-    if (block_partitions_rescan(disk) < 0) return -ERRNO_BUSY;
+    if (disk->parent || disk->mounted || block_partitions_rescan(disk) < 0) return -ERRNO_BUSY;
     return 0;
 }
 
@@ -94,9 +95,7 @@ static int64_t discard_range(block_device_t *device, uint64_t argument) {
     return result < 0 ? VFS_ERROR_IO : 0;
 }
 
-static int64_t block_device_file_ioctl(vnode_t *vn, uint64_t request, uint64_t argument) {
-    block_device_t *device = vn->private;
-    if (!device) return VFS_ERROR_IO;
+static int64_t block_device_request(block_device_t *device, uint64_t request, uint64_t argument) {
     switch (request) {
     case BLOCK_IOCTL_SIZE_IN_BYTES:
         return put_user((uint64_t)(device->sector_count * device->sector_size), argument);
@@ -114,6 +113,16 @@ static int64_t block_device_file_ioctl(vnode_t *vn, uint64_t request, uint64_t a
     default:
         return -ERRNO_NOT_TERMINAL;
     }
+}
+
+/* The user copies may sleep, so the ioctl holds the device across them. */
+static int64_t block_device_file_ioctl(vnode_t *vn, uint64_t request, uint64_t argument) {
+    block_device_t *device = vn->private;
+    if (!device) return VFS_ERROR_IO;
+    block_device_retain(device);
+    int64_t result = block_device_request(device, request, argument);
+    block_device_release(device);
+    return result;
 }
 
 static vnode_ops_t block_device_file_ops = {

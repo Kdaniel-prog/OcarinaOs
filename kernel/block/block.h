@@ -5,7 +5,7 @@
 #include "device/device.h"
 
 #define BLOCK_DEVICE_NAME_LENGTH 16
-#define BLOCK_DEVICE_MAXIMUM     64   /* disks and partitions together */
+#define BLOCK_DEVICE_MAXIMUM     64   /* registry slots: disks and partitions together */
 
 #define BLOCK_GUID_SIZE          16
 
@@ -41,25 +41,30 @@ struct block_device {
     uint64_t                  parent_first_sector;            /* partition start on the parent disk */
     uint32_t                  partition_number;               /* 1-based, 0 for a whole disk */
     uint8_t                   partition_guid[BLOCK_GUID_SIZE];  /* GPT unique partition GUID as stored on disk, zero without one */
-    uint32_t                  partition_count;                /* partitions registered on this disk */
+    block_device_t           *first_partition;                /* the disk's registered partitions, newest first */
+    block_device_t           *next_partition;                 /* the next partition of the same disk */
     int                       mounted;                        /* a filesystem uses it, so no partition rescan */
+    int                       removed;                        /* unplugged or rescanned away: every request fails */
     struct vnode             *file_node;                      /* held until unplug or partition rescan */
-    device_t                  device;                         /* /sys/class/block/<name>, below the probing device */
+    device_t                  device;                         /* /sys/class/block/<name>, below the probing device; holds the reference count */
 };
 
 /* block_sysfs.c: the block class device of a registered disk or partition, and its removal before the slot is freed. */
 void block_device_model_add(block_device_t *device);
 void block_device_model_remove(block_device_t *device);
 
-/* Copies the description into the registry, self-tests sector 0 and scans partitions; NULL unless the sector size is 512, 1024, 2048 or 4096. */
+/* Copies the description into a new device, self-tests sector 0 and scans partitions; NULL unless the sector size is 512, 1024, 2048 or 4096. */
 block_device_t *block_device_register(const block_device_t *description);
-/* Hot-unplug: waits for the transfer in flight, then frees the slots of the disk and its partitions; later I/O through old pointers fails. */
+/* Hot-unplug: waits for the transfer in flight, marks the disk and its partitions removed and frees their registry slots (see docs/drivers/storage.md). */
 void block_device_unregister(block_device_t *device);
+/* A mount, swap area or open request keeps its device alive with a reference; a removed device stays allocated but fails every request. */
+void block_device_retain(block_device_t *device);
+void block_device_release(block_device_t *device);
 block_device_t *block_device_find(const char *name);
 /* The GPT partition with this unique GUID (bytes as stored on disk), or NULL. */
 block_device_t *block_device_find_by_partition_guid(const uint8_t guid[BLOCK_GUID_SIZE]);
 
-/* Registered devices in registration order: index 0 .. block_device_count() - 1 (NULL for a freed slot). */
+/* Registry slots: index 0 .. block_device_count() - 1 (NULL for a free slot). */
 int             block_device_count(void);
 block_device_t *block_device_at(int index);
 

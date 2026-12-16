@@ -66,6 +66,7 @@ static int disk_read(swap_area_t *area, uint64_t slot, void *const *pages, uint3
 static void disk_destroy(swap_area_t *area) {
     swap_disk_t *disk = swap_backend_data(area);
     disk->device->mounted = 0;
+    block_device_release(disk->device);
     kfree(disk->buffer);
     kfree(disk);
 }
@@ -112,6 +113,7 @@ int swap_disk_open(block_device_t *device, const char *name, int32_t priority) {
     if (PAGE_BYTES % device->sector_size) return -EINVAL;
     swap_disk_t *disk = disk_create(device);
     if (!disk) return -ENOMEM;
+    block_device_retain(device);   /* the header read sleeps, and an unplugged disk's slot must never lead the area to a new disk */
     swap_area_description_t description = { .name = name, .backend = &disk_backend, .backend_data = disk, .priority = priority };
     int result = block_read(device, 0, disk->sectors_per_page, disk->buffer) < 0 ? -EIO : 0;
     if (result == 0) result = header_check(disk->buffer, device->sector_count / disk->sectors_per_page, &description);
@@ -121,6 +123,7 @@ int swap_disk_open(block_device_t *device, const char *name, int32_t priority) {
     }
     if (result == 0) result = swap_area_add(&description);
     if (result < 0) {
+        block_device_release(device);
         kfree(disk->buffer);
         kfree(disk);
         return result;
