@@ -11,12 +11,40 @@
 
 #define XHCI_COMPLETION_SUCCESS       1
 #define XHCI_COMPLETION_SHORT_PACKET  13
+#define XHCI_COMPLETION_RING_UNDERRUN 14     /* isochronous OUT ring ran empty */
+#define XHCI_COMPLETION_RING_OVERRUN  15     /* isochronous IN ring ran empty */
+#define XHCI_COMPLETION_DEVICE_GONE   19     /* Context State Error: reported to transfers cut off by a slot teardown */
+#define XHCI_COMPLETION_MISSED_SERVICE 23    /* an isochronous TD missed its service interval */
+#define XHCI_COMPLETION_STOPPED       26
+#define XHCI_COMPLETION_STOPPED_LENGTH_INVALID 27
+#define XHCI_COMPLETION_STOPPED_SHORT_PACKET 28
+#define XHCI_COMPLETION_DEVICE_STUCK  0xFF   /* driver-defined: the slot did not stop, so its DMA memory must never be reused */
 #define XHCI_TRANSFER_STUCK           (-2)   /* a timed-out transfer could not be stopped: the device may still use the buffer */
 
 typedef struct xhci_controller xhci_controller_t;
 
 /* Runs from event processing: it must not wait, only record state or submit the next transfer. */
 typedef void (*xhci_transfer_callback_t)(void *context, uint8_t completion_code, uint32_t transferred_length);
+
+/* Isochronous endpoints report every transfer event here (trb_physical 0 for ring and slot events); same rules as above. */
+typedef void (*xhci_isochronous_handler_t)(void *context, uint64_t trb_physical, uint8_t completion_code, uint32_t residual);
+
+typedef struct {
+    xhci_controller_t *controller;
+    uint8_t slot_id;
+    uint8_t endpoint_address;
+} xhci_endpoint_reference_t;
+
+/* Endpoint descriptor fields plus the SuperSpeed companion values (xHCI 1.2 section 6.2.3). */
+typedef struct {
+    uint8_t  endpoint_address;
+    uint8_t  attributes;
+    uint8_t  interval;                /* bInterval */
+    uint8_t  max_burst;               /* additional packets per burst */
+    uint8_t  mult;                    /* SuperSpeed isochronous: additional bursts per service interval */
+    uint16_t max_packet_size;         /* wMaxPacketSize bits 10:0 */
+    uint32_t bytes_per_interval;      /* Max ESIT Payload: bytes per service interval of a periodic endpoint */
+} xhci_endpoint_configuration_t;
 
 typedef struct {
     uint8_t  root_port;            /* 1-based root hub port the device tree hangs off */
@@ -48,8 +76,16 @@ void    xhci_device_destroy(xhci_controller_t *controller, uint8_t slot_id);
 int     xhci_control_endpoint_update(xhci_controller_t *controller, uint8_t slot_id, uint16_t max_packet_size);
 int     xhci_device_mark_hub(xhci_controller_t *controller, uint8_t slot_id, uint8_t port_count,
                              uint8_t multiple_transaction_translators, uint8_t think_time);
-int     xhci_endpoint_configure(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address,
-                                uint8_t attributes, uint16_t max_packet_size, uint8_t interval);
+int     xhci_endpoint_configure(xhci_controller_t *controller, uint8_t slot_id, const xhci_endpoint_configuration_t *configuration);
+/* Removes the endpoint from the slot (Configure Endpoint with its drop flag) and frees its ring. */
+int     xhci_endpoint_drop(const xhci_endpoint_reference_t *endpoint);
+/* Bounded: 0 when stopped with its ring emptied, -1 when stopped but not reusable, XHCI_TRANSFER_STUCK when it may still run. */
+int     xhci_endpoint_stop(const xhci_endpoint_reference_t *endpoint);
+
+/* Isochronous TDs (docs/drivers/usb.md "Isochronous streams"): one TRB each, scheduled as soon as possible after the last. */
+int      xhci_isochronous_attach(const xhci_endpoint_reference_t *endpoint, xhci_isochronous_handler_t handler, void *context);
+/* Returns the TD's TRB address, which its transfer event reports, or 0. interrupt=0 sets Block Event Interrupt. */
+uint64_t xhci_isochronous_queue(const xhci_endpoint_reference_t *endpoint, uint64_t buffer_physical, uint32_t length, int interrupt);
 
 /* Transfers: buffers are physical DMA addresses. Synchronous calls return transferred bytes or -1. */
 int xhci_control_transfer(xhci_controller_t *controller, uint8_t slot_id, uint8_t request_type, uint8_t request,

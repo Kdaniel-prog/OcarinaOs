@@ -3,6 +3,7 @@
 #include "usb_hid.h"
 #include "usb_hub.h"
 #include "usb_storage.h"
+#include "usb_stream_self_test.h"
 #include "drivers/bluetooth/bluetooth.h"
 #include "platform/serial.h"
 #include <stddef.h>
@@ -107,6 +108,7 @@ static usb_bus_driver_t usb_bus_drivers[] = {
     USB_BUS_DRIVER(usb_hid_driver, "usbhid"),
     USB_BUS_DRIVER(usb_storage_driver, "usb-storage"),
     USB_BUS_DRIVER(bluetooth_usb_driver, "btusb"),
+    USB_BUS_DRIVER(usb_stream_self_test_driver, "usb-stream-self-test"),
 };
 #define USB_BUS_DRIVER_COUNT (sizeof(usb_bus_drivers) / sizeof(usb_bus_drivers[0]))
 
