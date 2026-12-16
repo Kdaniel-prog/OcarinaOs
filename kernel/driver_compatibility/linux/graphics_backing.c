@@ -4,6 +4,7 @@
 #include <drm/ttm/ttm_tt.h>
 #include <linux/dma-mapping.h>
 #include <linux/iosys-map.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include "graphics_backing.h"
@@ -151,6 +152,40 @@ static bool check_aliases(struct ttm_buffer_object *object)
     return valid && iosys_map_is_null(&whole);
 }
 
+static bool check_dma_segments(struct device *device, struct page *page)
+{
+    struct device_dma_parameters parameters = { .max_segment_size = 512 };
+    struct scatterlist segments[2];
+    struct sg_table table = { .sgl = segments, .orig_nents = ARRAY_SIZE(segments) };
+    dma_addr_t base = page_to_phys(page);
+    sg_init_table(segments, ARRAY_SIZE(segments));
+    sg_set_page(&segments[0], page, 128, 0);
+    sg_set_page(&segments[1], page, 512, 256);
+    sg_dma_address(&segments[0]) = DMA_MAPPING_ERROR;
+
+    device->dma_parms = &parameters;
+    device->bus_dma_limit = base + 766;
+    bool valid = dma_map_sgtable(device, &table, DMA_BIDIRECTIONAL, 0) == -EIO &&
+                 !table.nents && sg_dma_address(&segments[0]) == DMA_MAPPING_ERROR;
+    device->bus_dma_limit++;
+    parameters.segment_boundary_mask = 511;
+    valid = valid && !dma_map_sg(device, segments, ARRAY_SIZE(segments), DMA_BIDIRECTIONAL);
+    parameters.segment_boundary_mask = 0;
+    parameters.max_segment_size = 511;
+    valid = valid && dma_map_sgtable(device, &table, DMA_BIDIRECTIONAL, 0) == -EINVAL;
+    parameters.max_segment_size = 512;
+    if (dma_map_sgtable(device, &table, DMA_BIDIRECTIONAL, 0)) {
+        valid = false;
+    } else {
+        valid = valid && table.nents == 2 && sg_dma_address(&segments[0]) == base &&
+                sg_dma_address(&segments[1]) == base + 256 && sg_dma_len(&segments[1]) == 512;
+        dma_unmap_sgtable(device, &table, DMA_BIDIRECTIONAL, 0);
+    }
+    device->dma_parms = NULL;
+    device->bus_dma_limit = 0;
+    return valid && dma_mapping_error(device, dma_map_page(device, page, SIZE_MAX, 2, DMA_TO_DEVICE));
+}
+
 static bool check_dma_pages(struct ttm_buffer_object *object)
 {
     struct ttm_tt table = {0};
@@ -166,6 +201,7 @@ static bool check_dma_pages(struct ttm_buffer_object *object)
         device->pool.dev = dev;
         valid = ttm_tt_populate(device, &table, &context) == -EIO && !ttm_tt_is_populated(&table);
         mask = DMA_BIT_MASK(64);
+        valid = valid && check_dma_segments(dev, object->ttm->pages[0]);
         valid = valid && !ttm_tt_populate(device, &table, &context);
         for (unsigned int i = 0; valid && i < table.num_pages; i++)
             valid = table.pages[i] && table.dma_address[i] == page_to_phys(table.pages[i]);
@@ -190,7 +226,7 @@ bool graphics_backing_test(struct ttm_buffer_object *object)
     object->ttm = &table;
     bool valid = false;
     if (!dma_resv_lock(&reservation, NULL)) {
-        valid = check_dma_pages(object) && check_aliases(object);
+        valid = check_aliases(object) && check_dma_pages(object);
         ttm_tt_unpopulate(object->bdev, &table);
         valid = valid && !ttm_tt_is_populated(&table) && check_aliases(object);
         ttm_tt_unpopulate(object->bdev, &table);

@@ -46,8 +46,10 @@ by these tests.
 
 Cached system buffers use zeroed kernel pages and upstream TTM kmap and vmap helpers.
 The boot test checks overlapping CPU mappings, clean repopulation, DMA mask rejection,
-retry and release. DMA addresses use the direct mapping shim. This test exercises neither
-a hardware IOMMU nor device transfers. The default allocator rejects external pages,
+retry and release. It maps two regions of an actual TTM page through a test device, checks
+the inclusive bus limit and rejects an overflowing offset, oversized segment and boundary
+crossing. It also checks that a failure on the second segment leaves the first untouched.
+These CPU-side checks exercise neither a hardware IOMMU nor device transfers. The default allocator rejects external pages,
 noncached backing and coherent DMA pools. Swap and backup are unsupported.
 
 Remaining integration includes DRM device and file lifetimes, TTM migration, buffer sharing,
@@ -177,7 +179,8 @@ modules would require their own compatible userspace. Keep these paths distinct.
 | `vmalloc`, `vzalloc`, `kvmalloc` | same as `kmalloc` | Physically contiguous. |
 | `vmap`, `vunmap`, `vmalloc_to_page` | `vmm_map_page_array` and the shared kernel mapping window | Borrowed Linux pages, write-back `PAGE_KERNEL`, flags 0 or `VM_MAP`. The caller retains the pages through unmap and TLB shootdown. |
 | `alloc_pages`, `__free_pages`, `page_address`, `struct page`, `get_page`/`put_page`, `page_pool_*`, `page_frag_*` | `pmm_allocate_block_below` (tag `MEMORY_TAG_LINUX_PAGES`) plus the vmemmap mapping in `kernel_bridge.c` | Real `struct page` objects in a lazily backed `vmemmap`; the Linux `_refcount` owns the frame ("Pages, vmemmap and page pools" below). |
-| `dma_alloc_coherent`, `dma_set_mask_and_coherent` | `dma_allocate` under the device's `coherent_dma_mask` (PMM DMA32 zone for 32-bit masks), zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
+| `dma_map_page`, `dma_map_sg`, `dma_map_sgtable` | Direct DMA within the streaming mask and any nonzero bus limit. PCI devices expose `dma_parms`. Scatterlists respect maximum segment size and segment boundaries. | A complete validation pass precedes address publication. One DMA segment per input entry, without splitting or coalescing. No address translation or cache maintenance. |
+| `dma_alloc_coherent`, `dma_set_mask_and_coherent` | `dma_allocate` under the device's `coherent_dma_mask` and any nonzero bus limit (PMM DMA32 zone for 32-bit masks), zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
 | `ioremap`, `ioremap_wc`, `iounmap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio`, `vmm_map_mmio_write_combining`, `vmm_unmap_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). Uncached or write-combining (PAT), 2 MiB pages where aligned, NULL when the window is full ([memory.md](../memory.md#dma-buffers-and-device-memory)). |
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `kernel/hal/bus/pci` | Legacy config space only. Extended capabilities (≥ 0x100) report "absent" until H1 brings ECAM. |
 | `pci_alloc_irq_vectors`, `request_irq` | `pci_attach_interrupt_without_msix` (MSI, else INTx) | `CONFIG_PCI_MSI=n`, so drivers ask for INTx; `pdev->irq` is `32 + device index`. See "Interrupts". |

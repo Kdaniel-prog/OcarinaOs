@@ -381,6 +381,7 @@ static void pci_device_create(int index)
     spin_lock_init(&pdev->pcie_cap_lock);
     pdev->dma_mask = DMA_BIT_MASK(32);
     pdev->dev.dma_mask = &pdev->dma_mask;
+    pdev->dev.dma_parms = &pdev->dma_parms;
     pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
     pdev->dev.bus = &pci_bus_type;
     pdev->dev.release = pci_release_device;

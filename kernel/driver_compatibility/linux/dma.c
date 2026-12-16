@@ -7,12 +7,24 @@
 #include <linux/errno.h>
 #include "kernel_bridge.h"
 
+static u64 dma_address_limit(const struct device *device, u64 mask)
+{
+    if (device && device->bus_dma_limit && device->bus_dma_limit < mask)
+        return device->bus_dma_limit;
+    return mask;
+}
+
 void *dma_alloc_attrs(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t flags, unsigned long attributes)
 {
     (void)flags;
     (void)attributes;
     /* Without a device Linux assumes 32-bit DMA (the ISA default is narrower, but nothing here needs it). */
     u64 mask = dev ? dev->coherent_dma_mask : DMA_BIT_MASK(32);
+    if (!size || size > SIZE_MAX - (PAGE_SIZE - 1))
+        return NULL;
+    mask = dma_address_limit(dev, mask);
+    if (PAGE_ALIGN(size) - 1 > mask)
+        return NULL;
     void *cpu_address = linux_compatibility_dma_pages_allocate(PAGE_ALIGN(size) >> PAGE_SHIFT, mask);
     if (!cpu_address)
         return NULL;
@@ -50,12 +62,14 @@ int dma_set_coherent_mask(struct device *dev, u64 mask)
 dma_addr_t dma_map_page_attrs(struct device *dev, struct page *page, size_t offset, size_t size,
                               enum dma_data_direction direction, unsigned long attributes)
 {
-    (void)direction;
     (void)attributes;
-    dma_addr_t bus_address = page_to_phys(page) + offset;
-    if (dev->dma_mask && bus_address + size - 1 > *dev->dma_mask)
+    if (!dev || !page || !size || !valid_dma_direction(direction))
         return DMA_MAPPING_ERROR;
-    return bus_address;
+    dma_addr_t limit = dma_address_limit(dev, dev->dma_mask ? *dev->dma_mask : DMA_BIT_MASK(32));
+    dma_addr_t base = page_to_phys(page);
+    if (base > limit || offset > limit - base || size - 1 > limit - base - offset)
+        return DMA_MAPPING_ERROR;
+    return base + offset;
 }
 
 void dma_unmap_page_attrs(struct device *dev, dma_addr_t address, size_t size, enum dma_data_direction direction,
@@ -74,20 +88,50 @@ size_t dma_max_mapping_size(struct device *dev)
     return SIZE_MAX;
 }
 
+/* Direct mapping needs no allocation. Validate the entire list before publishing any DMA address. */
+static int map_segments(struct device *device, struct scatterlist *segments, unsigned int count,
+                        enum dma_data_direction direction)
+{
+    if (!device || !count || !valid_dma_direction(direction))
+        return -EINVAL;
+    unsigned int maximum = dma_get_max_seg_size(device);
+    dma_addr_t boundary = dma_get_seg_boundary(device);
+    struct scatterlist *segment;
+    unsigned int index;
+    for_each_sg(segments, segment, count, index) {
+        if (!segment || !sg_page(segment) || !segment->length || segment->length > maximum)
+            return -EINVAL;
+        dma_addr_t address = dma_map_page_attrs(device, sg_page(segment), segment->offset, segment->length,
+                                               direction, 0);
+        if (address == DMA_MAPPING_ERROR || ((address ^ (address + segment->length - 1)) & ~boundary))
+            return -EIO;
+    }
+    for_each_sg(segments, segment, count, index) {
+        sg_dma_address(segment) = page_to_phys(sg_page(segment)) + segment->offset;
+        sg_dma_len(segment) = segment->length;
+    }
+    return 0;
+}
+
 unsigned int dma_map_sg_attrs(struct device *dev, struct scatterlist *sg, int count, enum dma_data_direction direction,
                               unsigned long attributes)
 {
-    struct scatterlist *segment;
-    int index;
-    for_each_sg(sg, segment, count, index) {
-        dma_addr_t bus_address = dma_map_page_attrs(dev, sg_page(segment), segment->offset, segment->length, direction,
-                                                    attributes);
-        if (bus_address == DMA_MAPPING_ERROR)
-            return 0;
-        sg_dma_address(segment) = bus_address;
-        sg_dma_len(segment) = segment->length;
-    }
+    (void)attributes;
+    if (count <= 0 || map_segments(dev, sg, count, direction))
+        return 0;
     return count;
+}
+
+int dma_map_sgtable(struct device *dev, struct sg_table *table, enum dma_data_direction direction,
+                    unsigned long attributes)
+{
+    (void)attributes;
+    if (!table || table->orig_nents > INT_MAX)
+        return -EINVAL;
+    int result = map_segments(dev, table->sgl, table->orig_nents, direction);
+    if (!result)
+        table->nents = table->orig_nents;
+    return result;
 }
 
 void dma_unmap_sg_attrs(struct device *dev, struct scatterlist *sg, int count, enum dma_data_direction direction,
