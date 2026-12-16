@@ -216,6 +216,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/drivers/network/virtio_net.c \
             kernel/drivers/network/rtl8139.c \
             kernel/drivers/network/e1000e.c \
+            kernel/drivers/network/e1000e_phy.c \
+            kernel/drivers/network/e1000e_pch.c \
             kernel/drivers/network/igc.c \
             kernel/drivers/network/r8169.c \
             kernel/wayland/wayland.c
