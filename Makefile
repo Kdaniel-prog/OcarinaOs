@@ -178,6 +178,11 @@ fuzz-smoke:
 test:
 	bash tools/test/smoke_test.sh
 
+.PHONY: test-ext4
+test-ext4: iso
+	$(MAKE) --no-print-directory iso-test
+	bash tools/test/ext4_stress.sh
+
 clean:
 	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(TEST_ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) $(INSTALL_TEST_ISO) \
 	      $(INSTALL_COMMAND_LINE_ISO) ocarina-graphics.iso ocarina-graphics-test.iso \

@@ -19,6 +19,7 @@
 #define BLOCK_SECTOR_SIZE_MINIMUM   512
 #define BLOCK_SECTOR_SIZE_MAXIMUM   4096
 #define BLOCK_COMMAND_TIMEOUT_TICKS (5 * SYSTEM_TIMER_TICKS_PER_SECOND)
+#define BLOCK_INTERRUPT_RECHECK_TICKS (SYSTEM_TIMER_TICKS_PER_SECOND / 10)
 
 /* Slots never move, so filesystems may keep device pointers; a freed slot (empty name) is reused. */
 static block_device_t block_devices[BLOCK_DEVICE_MAXIMUM];
@@ -69,10 +70,15 @@ void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const ch
 }
 
 int block_command_wait(wait_queue_t *queue, int (*condition)(void *context), void *context, int polled) {
-    uint64_t deadline = tick_count + BLOCK_COMMAND_TIMEOUT_TICKS;
+    /* Match wait_queue_wait_timeout's monotonic clock even when the last timer interrupt was delayed. */
+    uint64_t now = system_timer_nanoseconds() / SYSTEM_TIMER_NANOSECONDS_PER_TICK;
+    uint64_t deadline = now + BLOCK_COMMAND_TIMEOUT_TICKS;
+    uint64_t interval = polled ? 1 : BLOCK_INTERRUPT_RECHECK_TICKS;
     while (!condition(context)) {
-        if (tick_count >= deadline) return 0;
-        wait_queue_wait_timeout(queue, condition, context, polled ? tick_count + 1 : deadline);
+        now = system_timer_nanoseconds() / SYSTEM_TIMER_NANOSECONDS_PER_TICK;
+        if (now >= deadline) return condition(context);
+        uint64_t wake = now + interval;
+        wait_queue_wait_timeout(queue, condition, context, wake < deadline ? wake : deadline);
     }
     return 1;
 }

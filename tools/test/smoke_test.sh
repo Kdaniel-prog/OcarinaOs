@@ -682,7 +682,7 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
     for image in sda nvme vda vdb; do cp --sparse=always "$work_directory/filesystem-$image.img" "$work_directory/ubsan-filesystem-$image.img"; done
 fi
 if [ "$filesystem_disks_ready" -eq 1 ]; then
-    boot_until "$work_directory/filesystem.log" "$FILESYSTEM_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
+    EXCLUSIVE=1 boot_until "$work_directory/filesystem.log" "$FILESYSTEM_TIMEOUT_SECONDS" "$work_directory/filesystem.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -cdrom ocarina-test.iso -m 512M -nic none \
         -drive file="$work_directory/filesystem-sda.img",if=none,id=filesystem0,format=raw -device ide-hd,drive=filesystem0,bus=ide.0 \
         -drive file="$work_directory/filesystem-sdb.img",if=none,id=filesystem4,format=raw -device ide-hd,drive=filesystem4,bus=ide.1 \
@@ -694,7 +694,7 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
         -drive file="$work_directory/filesystem-vda.img",if=none,id=filesystem2,format=raw -device virtio-blk-pci,drive=filesystem2 \
         -drive file="$work_directory/filesystem-vdb.img",if=none,id=filesystem3,format=raw -device virtio-blk-pci,drive=filesystem3 \
         -drive file="$work_directory/filesystem-vdc.img",if=none,id=filesystem7,format=raw -device virtio-blk-pci,drive=filesystem7 \
-        -drive file="$work_directory/filesystem-vdd.img",if=none,id=filesystem8,format=raw -device virtio-blk-pci,drive=filesystem8 &
+        -drive file="$work_directory/filesystem-vdd.img",if=none,id=filesystem8,format=raw -device virtio-blk-pci,drive=filesystem8
 fi
 
 echo "OCARINA-LEAK-TEST-" >"$work_directory/leak.expected"   # stops on OK or FAIL
@@ -983,6 +983,7 @@ fi
 
 echo "== 12. Filesystems (q35: GPT on NVMe, MBR on virtio-blk, ext4 on AHCI; ext4 journal, exFAT, NTFS, FAT)"
 if [ "$filesystem_disks_ready" -eq 1 ]; then
+    grep -aE '\[ext2\] vdd:|\[virtio-blk\] request timed out' "$work_directory/filesystem.log" || true
     report_checks "$work_directory/filesystem.log" "${filesystem_checks[@]}"
     grep -ao 'OCARINA-[A-Z0-9-]*-FAIL.*' "$work_directory/filesystem.log" | sed 's/^/        /'
     grep -ao '\[filesystem-test\].*' "$work_directory/filesystem.log" | tr -d '\r' | sed 's/^/        /'

@@ -66,7 +66,9 @@ so the bounce buffer, flush and hot-unplug work unchanged. Names follow Linux: `
 AHCI, NVMe and virtio-blk get their interrupt from `pci_attach_interrupt` or `virtio_transport_attach_interrupt`
 ([platform.md](platform.md#msi-and-msi-x-for-drivers)). Each driver has one place that waits for a completion
 (`ahci_issue`, `nvme_execute`, `virtio_block_request`). It submits the command, then calls the shared
-`block_command_wait`, which sleeps on the controller's wait queue with a 5 s deadline. The interrupt handler acknowledges the device (AHCI `IS`/`PxIS`
+`block_command_wait`, which computes the 5 s deadline from the same monotonic clock as the wait queue.
+A delayed timer interrupt can leave the cached tick counter behind that clock. Interrupt-driven commands
+also check completion every 100 ms in case an interrupt was lost. The final check precedes device recovery. The interrupt handler acknowledges the device (AHCI `IS`/`PxIS`
 collected per port, NVMe masks vector 0 through `INTMS` when it is not on MSI-X, virtio reads nothing on MSI-X and the
 ISR register on INTx) and wakes the queue. Without any interrupt (`PCI_INTERRUPT_NONE`) the waiter re-checks once per
 tick instead.

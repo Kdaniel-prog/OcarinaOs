@@ -1,5 +1,10 @@
 # Testing
 
+For a focused ext4 regression run, `make test-ext4` builds the test ISO and uses disposable disks.
+It checks delayed timer delivery and a lost block interrupt, then creates 100000 files on vdd, writes
+and reads back the tail of a 1 GiB file, checks journal commit counts and runs host e2fsck after sync.
+The full suite keeps this disk workload separate from the concurrent memory and graphics stress guests.
+
 **Run `make test` at the end of every task.** A task is not done until it prints `ALL TESTS PASSED`.
 The script is `tools/test/smoke_test.sh` (helpers in `tools/test/boot_helpers.sh`). The build runs with `make -j`, then the scheduler and Linux ABI boots run separately before the remaining QEMU boots run in small batches. Each guest stops once its last expected line appears. This keeps competing virtual CPUs from distorting the timing tests. It leaves no files behind (it uses `mktemp` + `trap`). Step 6 caches downloaded packages in `~/.cache/ocarina-os`. Runs from several worktrees share the host: see "Parallel runs and stuck processes" below.
 

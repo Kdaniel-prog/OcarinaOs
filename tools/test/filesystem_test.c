@@ -408,11 +408,19 @@ static void test_ext4_many_files(void) {
         passed = descriptor >= 0 && close(descriptor) == 0;
         if (number + 1 == MANY_FILES_SAMPLE) first_sample_ms = monotonic_milliseconds() - sample_start;
     }
+    if (!passed) {
+        report("EXT4-MANY-FILES", 0, "mkdir, create or close failed");
+        return;
+    }
     long long last_sample_ms = monotonic_milliseconds() - sample_start;
     snprintf(path, sizeof(path), MANY_FILES_PATH "/file-%06d", MANY_FILES / 2);
-    passed &= access(path, F_OK) == 0;
+    if (access(path, F_OK)) {
+        report("EXT4-MANY-FILES", 0, "existing file missing in htree");
+        return;
+    }
     snprintf(path, sizeof(path), MANY_FILES_PATH "/file-%06d", MANY_FILES);
-    passed &= access(path, F_OK) != 0 && errno == ENOENT;
+    passed = access(path, F_OK) != 0 && errno == ENOENT;
+    if (passed) errno = 0;
     printf("[filesystem-test] ext4 100000 files: first 10000 %lld ms, last 10000 %lld ms\n", first_sample_ms, last_sample_ms);
     passed &= first_sample_ms >= 0 && last_sample_ms <= first_sample_ms * LINEAR_FACTOR + LINEAR_SLACK_MS;
     report("EXT4-MANY-FILES", passed, "creating 100000 files in one directory failed or slowed down as it grew");
@@ -429,18 +437,32 @@ static void test_ext4_large_write(void) {
     long long started = monotonic_milliseconds();
     int descriptor = open(EXT4_LARGE_PATH, O_RDWR | O_CREAT | O_TRUNC, 0644);
     unsigned long long total = 0;
+    if (descriptor < 0) {
+        report("EXT4-LARGE-WRITE", 0, "open large.bin failed");
+        return;
+    }
     fill_pattern(chunk, sizeof(chunk), 17);
-    while (descriptor >= 0 && total < EXT4_LARGE_BYTES && write(descriptor, chunk, sizeof(chunk)) == (ssize_t)sizeof(chunk))
-        total += sizeof(chunk);
-    int write_errno = errno;   // of the write loop, before the calls below reset it
+    int write_errno = 0;
+    while (total < EXT4_LARGE_BYTES) {
+        size_t length = EXT4_LARGE_BYTES - total < sizeof(chunk) ? EXT4_LARGE_BYTES - total : sizeof(chunk);
+        ssize_t written = write(descriptor, chunk, length);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+            write_errno = written < 0 ? errno : EIO;
+            break;
+        }
+        total += (size_t)written;
+    }
     int passed = descriptor >= 0 && total == EXT4_LARGE_BYTES && fsync(descriptor) == 0 &&
                  pread(descriptor, tail, sizeof(tail), (off_t)(EXT4_LARGE_BYTES - sizeof(tail))) == (ssize_t)sizeof(tail) &&
                  memcmp(tail, chunk, sizeof(tail)) == 0;
     if (descriptor >= 0) close(descriptor);
-    long commits = journal_commits() - before;
+    long after = journal_commits();
+    long commits = after - before;
     long timed_commits = (long)((monotonic_milliseconds() - started) / 1000 / EXT4_COMMIT_INTERVAL_SECONDS);
     printf("[filesystem-test] ext4 1 GiB write: %llu bytes, %ld journal commits, %ld allowed for the time it took, errno of the write loop %d\n", total, commits, timed_commits, write_errno);
-    passed &= before >= 0 && commits <= EXT4_COMMIT_LIMIT + timed_commits;
+    passed &= before >= 0 && after >= before && commits <= EXT4_COMMIT_LIMIT + timed_commits;
+    if (write_errno) errno = write_errno;
     report("EXT4-LARGE-WRITE", passed, "the 1 GiB file was not written back, or it took more than a few dozen journal commits");
 }
 
@@ -454,6 +476,14 @@ static void timed(const char *name, void (*test)(void)) {
 
 int main(int argument_count, char **arguments) {
     if (argument_count == 3 && strcmp(arguments[1], "--write-pattern") == 0) return write_ntfs_pattern(arguments[2]);
+#ifdef EXT4_STRESS_ONLY
+    test_ext4_many_files();
+    test_ext4_large_write();
+    sync();
+    puts("OCARINA-FILESYSTEM-TEST-DONE");
+    fflush(stdout);
+    return 0;
+#endif
     static const struct { const char *name; void (*test)(void); } tests[] = {
         { "partitions", test_partitions }, { "ext4", test_ext4 }, { "ext4 fill", test_ext4_fill },
         { "ext4 file size", test_ext4_file_size }, { "4Kn", test_4kn }, { "exFAT", test_exfat },
