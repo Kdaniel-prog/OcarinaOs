@@ -23,6 +23,8 @@ void network_drivers_probe_all(void);
 volatile uint8_t *network_map_registers(const pci_device_t *device);
 int  network_dma_allocate(uint64_t size, uint64_t address_limit, dma_buffer_t *buffer);
 void network_dma_free(dma_buffer_t *buffer, uint64_t size);
+/* For waits of milliseconds and more: sleeps instead of polling the register. */
+static inline void network_sleep_milliseconds(uint32_t milliseconds) { sched_sleep_until(tick_count + SLEEP_TICKS_FROM_MILLISECONDS(milliseconds)); }
 int  network_wait_for_bits(volatile uint8_t *registers, uint32_t offset, uint32_t mask, uint32_t expected, uint32_t timeout_microseconds);
 uint16_t network_copy_frame(uint8_t *destination, const uint8_t *frame, uint16_t length);
 /* A MAC address as the little-endian register pair every supported NIC uses: bytes 0-3 and bytes 4-5. */

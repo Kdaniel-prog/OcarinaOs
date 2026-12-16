@@ -6,7 +6,6 @@
 #include "lib/memory.h"
 #include <stddef.h>
 
-#define E1000_TIPG           0x0410
 #define E1000_RDBAL          0x2800
 #define E1000_RDBAH          0x2804
 #define E1000_RDLEN          0x2808
@@ -14,7 +13,6 @@
 #define E1000_RDT            0x2818
 #define E1000_TDBAL          0x3800
 #define E1000_TDBAH          0x3804
-#define E1000_TDLEN          0x3808
 #define E1000_TDH            0x3810
 #define E1000_TDT            0x3818
 #define E1000_MTA            0x5200
@@ -41,6 +39,12 @@
 #define E1000_TRANSMIT_COMMAND_RS     0x08
 #define E1000_DESCRIPTOR_DONE         0x01
 #define E1000_RECEIVE_END_OF_PACKET   0x02
+
+#define E1000_RXDCTL                  0x2828
+#define E1000_RXDCTL_THRESHOLDS_MASK  0x00003FFFu
+#define E1000_RXDCTL_FLUSH_THRESHOLDS (0x1Fu | 1u << 8 | 1u << 24)   /* prefetch 31, host 1, unit: descriptors */
+#define E1000_FLUSH_FRAME_LENGTH      512
+#define E1000_FLUSH_SETTLE_MICROSECONDS 250
 
 #define E1000_RECEIVE_DESCRIPTOR_COUNT  32
 #define E1000_TRANSMIT_DESCRIPTOR_COUNT 32
@@ -85,12 +89,18 @@ static void e1000_interrupt(void *context) {
     uint32_t causes = e1000_read(device, E1000_ICR);
     if (!causes) return;
     e1000_write(device, E1000_ICR, causes);
+    if (causes & E1000_INTERRUPT_LINK_CHANGE) __atomic_store_n(&device->link_event_pending, 1, __ATOMIC_RELEASE);
+    network_request_service();
+}
+
+void e1000_request_link_event(e1000_device_t *device) {
+    __atomic_store_n(&device->link_event_pending, 1, __ATOMIC_RELEASE);
     network_request_service();
 }
 
 static void e1000_unmask_interrupts(e1000_device_t *device) {
     uint32_t causes = E1000_INTERRUPTS_ENABLED;
-    if (device->uses_msix) {
+    if (device->interrupt_mode == PCI_INTERRUPT_MSIX) {
         // Only the 82574 has MSI-X; its causes reach a vector only through IVAR.
         e1000_write(device, E1000_IVAR, E1000_IVAR_ALL_CAUSES_ON_VECTOR_0);
         causes |= E1000_INTERRUPT_RECEIVE_QUEUE_0 | E1000_INTERRUPT_TRANSMIT_QUEUE_0 | E1000_INTERRUPT_OTHER;
@@ -99,10 +109,9 @@ static void e1000_unmask_interrupts(e1000_device_t *device) {
 }
 
 static int e1000_enable_interrupts(e1000_device_t *device) {
-    pci_interrupt_mode_t mode = pci_attach_interrupt(device->pci_device, e1000_interrupt, device);
-    device->uses_msix = mode == PCI_INTERRUPT_MSIX;
+    device->interrupt_mode = pci_attach_interrupt(device->pci_device, e1000_interrupt, device);
     e1000_unmask_interrupts(device);
-    return mode != PCI_INTERRUPT_NONE;
+    return device->interrupt_mode != PCI_INTERRUPT_NONE;
 }
 
 void e1000_disable_interrupts(e1000_device_t *device) {
@@ -158,11 +167,17 @@ static int e1000_poll(network_interface_t *interface, int budget) {
     return handled;
 }
 
+uint32_t e1000_link_speed_megabits(uint32_t status) {
+    return e1000_speeds_megabits[(status >> E1000_STATUS_SPEED_SHIFT) & E1000_STATUS_SPEED_MASK];
+}
+
 static void e1000_read_link(network_interface_t *interface, network_link_t *link) {
-    uint32_t status = e1000_read(interface->driver_context, E1000_STATUS);
+    e1000_device_t *device = interface->driver_context;
+    if (device->link_event && __atomic_exchange_n(&device->link_event_pending, 0, __ATOMIC_ACQ_REL)) device->link_event(device);
+    uint32_t status = e1000_read(device, E1000_STATUS);
     link->up = (status & E1000_STATUS_LU) != 0;
     link->full_duplex = (status & E1000_STATUS_FD) != 0;
-    link->speed_megabits_per_second = e1000_speeds_megabits[(status >> E1000_STATUS_SPEED_SHIFT) & E1000_STATUS_SPEED_MASK];
+    link->speed_megabits_per_second = e1000_link_speed_megabits(status);
 }
 
 /* Receive address 0 is the station address; Linux e1000_rar_set writes the low half first and sets Address Valid last. */
@@ -217,6 +232,36 @@ static void e1000_enable_rings(e1000_device_t *device) {
     e1000_write(device, E1000_TIPG, E1000_TIPG_IEEE_COPPER);
     e1000_write(device, E1000_TCTL, E1000_TCTL_EN | E1000_TCTL_PSP | E1000_TCTL_COLLISION_THRESHOLD | E1000_TCTL_COLLISION_DISTANCE);
     e1000_write(device, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_MPE | E1000_RCTL_BAM | E1000_RCTL_SECRC);
+}
+
+/* Linux e1000_flush_tx_ring: one dummy descriptor (it reads the ring memory itself) drains the transmit queue. */
+void e1000_flush_transmit_ring(e1000_device_t *device) {
+    if (!device->transmit_descriptors) return;
+    e1000_write(device, E1000_TCTL, e1000_read(device, E1000_TCTL) | E1000_TCTL_EN);
+    volatile struct e1000_transmit_descriptor *descriptor = &device->transmit_descriptors[device->transmit_next];
+    descriptor->buffer_address = device->memory_physical;
+    descriptor->length = E1000_FLUSH_FRAME_LENGTH;
+    descriptor->checksum_offset = 0;
+    descriptor->command = E1000_TRANSMIT_COMMAND_IFCS;
+    descriptor->status = 0;
+    descriptor->checksum_start = 0;
+    descriptor->special = 0;
+    device->transmit_next = (uint16_t)((device->transmit_next + 1) % E1000_TRANSMIT_DESCRIPTOR_COUNT);
+    dma_memory_barrier();
+    e1000_write(device, E1000_TDT, device->transmit_next);
+    poll_delay_microseconds(E1000_FLUSH_SETTLE_MICROSECONDS);
+}
+
+/* Linux e1000_flush_rx_ring: prefetch threshold 31, host threshold 1 in descriptor units, receive enabled for a moment. */
+void e1000_flush_receive_ring(e1000_device_t *device) {
+    uint32_t receive_control = e1000_read(device, E1000_RCTL) & ~E1000_RCTL_EN;
+    e1000_write(device, E1000_RCTL, receive_control);
+    poll_delay_microseconds(E1000_FLUSH_SETTLE_MICROSECONDS);
+    uint32_t descriptor_control = e1000_read(device, E1000_RXDCTL) & ~E1000_RXDCTL_THRESHOLDS_MASK;
+    e1000_write(device, E1000_RXDCTL, descriptor_control | E1000_RXDCTL_FLUSH_THRESHOLDS);
+    e1000_write(device, E1000_RCTL, receive_control | E1000_RCTL_EN);
+    poll_delay_microseconds(E1000_FLUSH_SETTLE_MICROSECONDS);
+    e1000_write(device, E1000_RCTL, receive_control);
 }
 
 void e1000_quiesce(e1000_device_t *device) {
@@ -291,6 +336,7 @@ static int e1000_probe(device_t *device) {
     const pci_device_t *pci_device = pci_device_of(device);
     e1000_device_t *state = kmalloc(sizeof(e1000_device_t));
     if (!state) { network_driver_report_failure("e1000", "out of memory"); return -ENOMEM; }
+    memory_set(state, 0, sizeof(*state));
     state->pci_device = pci_device;
     state->registers = network_map_registers(pci_device);
     if (!state->registers) { network_driver_report_failure("e1000", "no register BAR"); kfree(state); return -ENODEV; }
