@@ -65,7 +65,14 @@ unmodified udevd: [architecture.md](../architecture.md#devices-driver-model-sys-
 them in registration order, like Linux's `dpm_list`. Per device: the driver's `suspend`, then the bus's; resume runs
 the other way round. The PCI bus saves the 64-byte header, MSI and the MSI-X table, puts the function in **D3hot only
 when its driver has `resume`** (others keep power and state; the log shows `[PM] <function> entered D3hot`), and
-restores in Linux `pci_restore_state` order (header from the top down, command last, after waiting 10 ms out of D3hot).
+checks the PCI identity and the power capability before attempting D0. After the recovery delay it checks
+D0 and the identity again before restoring BARs. Command writes are 16-bit to avoid clearing PCI status.
+For devices returning from D3hot, bus mastering waits until interrupt restoration succeeds. A missing
+MSI-X mapping or changed table length fails resume and the saved table is released on every exit path.
+
+After `make iso`, run `bash tools/test/pci_resume.sh`. Host checks inject device disappearance, missing
+capabilities, a stuck power state and missing MSI-X mappings. QEMU cycles the device tree twice and
+checks NVMe and AHCI data after each cycle. This does not test a firmware sleep state.
 
 The device cycle in `kernel/power/device_cycle.c` returns the first failure to the caller. A bus
 suspend error rolls back the driver. A bus resume error skips that device's driver callback.

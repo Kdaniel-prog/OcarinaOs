@@ -6,7 +6,9 @@
 #include "platform/serial.h"
 #include <stddef.h>
 
+#define EIO 5
 #define ENOMEM 12
+#define ENODEV 19
 
 #define PCI_DOMAIN                  0
 #define PCI_OFFSET_SUBSYSTEM_VENDOR 0x2C
@@ -38,6 +40,7 @@
 
 #define PCI_CAPABILITY_POWER        0x01
 #define PCI_POWER_CONTROL_OFFSET    4
+#define PCI_POWER_PME_STATUS        0x8000   /* Write one to clear. */
 #define PCI_POWER_STATE_MASK        0x3
 #define PCI_POWER_STATE_D0          0
 #define PCI_POWER_STATE_D3_HOT      3
@@ -255,23 +258,28 @@ static int msix_save(const pci_device_t *pci, pci_saved_state_t *saved) {
     return 1;
 }
 
-static void msix_restore(const pci_device_t *pci, pci_saved_state_t *saved) {
+static int msix_restore(const pci_device_t *pci, pci_saved_state_t *saved) {
     uint8_t capability = pci_find_capability(pci, PCI_CAPABILITY_MSIX, 0);
     volatile uint32_t *table = pci_msix_table_mapped(pci);
-    if (!saved->msix_entries || !capability || !table) return;
+    if (!saved->msix_entries) return 0;
+    if (!capability || !table || pci_msix_table_size(pci) != saved->msix_entry_count) return -EIO;
     for (uint32_t index = 0; index < (uint32_t)saved->msix_entry_count * MSIX_ENTRY_DWORDS; index++)
         table[index] = saved->msix_entries[index];
     pci_configuration_write16(pci, (uint16_t)(capability + 2), saved->msix_control);
-    kfree(saved->msix_entries);
-    saved->msix_entries = NULL;
+    return 0;
 }
 
 static int set_power_state(const pci_device_t *pci, uint8_t capability, uint16_t state) {
+    if (capability < PCI_HEADER_DWORDS * 4 || capability + PCI_POWER_CONTROL_OFFSET + 2 > PCI_LEGACY_CONFIGURATION)
+        return 0;
     uint16_t offset = (uint16_t)(capability + PCI_POWER_CONTROL_OFFSET);
     uint16_t control = pci_configuration_read16(pci, offset);
-    pci_configuration_write16(pci, offset, (uint16_t)((control & ~PCI_POWER_STATE_MASK) | state));
+    if (control == UINT16_MAX) return 0;
+    control &= ~(PCI_POWER_STATE_MASK | PCI_POWER_PME_STATUS);
+    pci_configuration_write16(pci, offset, (uint16_t)(control | state));
     if (state == PCI_POWER_STATE_D0) sched_sleep_until(tick_count + SLEEP_TICKS_FROM_MILLISECONDS(PCI_D3_HOT_DELAY_MILLISECONDS));
-    return (pci_configuration_read16(pci, offset) & PCI_POWER_STATE_MASK) == state;
+    control = pci_configuration_read16(pci, offset);
+    return control != UINT16_MAX && (control & PCI_POWER_STATE_MASK) == state;
 }
 
 /* D3hot only for a bound driver that can bring the device back (it has resume); others keep power and state. */
@@ -280,6 +288,7 @@ static int pci_suspend(device_t *device) {
     const pci_device_t *pci = pci_device_of(device);
     for (int index = 0; index < PCI_HEADER_DWORDS; index++)
         function->saved.header[index] = pci_configuration_read32(pci, (uint16_t)(index * 4));
+    if (function->saved.header[0] != ((uint32_t)pci->device_id << 16 | pci->vendor_id)) return -ENODEV;
     msi_save(pci, &function->saved);
     if (!msix_save(pci, &function->saved)) return -ENOMEM;
     uint8_t power = pci_find_capability(pci, PCI_CAPABILITY_POWER, 0);
@@ -289,18 +298,34 @@ static int pci_suspend(device_t *device) {
     return 0;
 }
 
-/* Restores in Linux's order: header dwords from the top down (command last), then MSI, then MSI-X. */
+/* Restore BARs before enabling memory decoding. Never replay the write-one-to-clear PCI status word. */
+static int restore_configuration(const pci_device_t *pci, pci_saved_state_t *saved) {
+    if (pci_configuration_read32(pci, 0) != saved->header[0]) return -ENODEV;
+    if (saved->entered_d3_hot) {
+        uint8_t power = pci_find_capability(pci, PCI_CAPABILITY_POWER, 0);
+        if (!set_power_state(pci, power, PCI_POWER_STATE_D0)) return -EIO;
+        if (pci_configuration_read32(pci, 0) != saved->header[0]) return -ENODEV;
+    }
+    for (int index = PCI_HEADER_DWORDS - 1; index > PCI_OFFSET_COMMAND / 4; index--)
+        if (pci_configuration_read32(pci, (uint16_t)(index * 4)) != saved->header[index])
+            pci_configuration_write32(pci, (uint16_t)(index * 4), saved->header[index]);
+    uint16_t command = (uint16_t)saved->header[PCI_OFFSET_COMMAND / 4];
+    if (saved->entered_d3_hot)
+        pci_configuration_write16(pci, PCI_OFFSET_COMMAND, command & ~PCI_COMMAND_BUS_MASTER);
+    msi_restore(pci, saved);
+    int result = msix_restore(pci, saved);
+    if (!result) pci_configuration_write16(pci, PCI_OFFSET_COMMAND, command);
+    return result;
+}
+
 static int pci_resume(device_t *device) {
     pci_function_t *function = (pci_function_t *)device;
-    const pci_device_t *pci = pci_device_of(device);
-    if (function->saved.entered_d3_hot) set_power_state(pci, pci_find_capability(pci, PCI_CAPABILITY_POWER, 0), PCI_POWER_STATE_D0);
-    for (int index = PCI_HEADER_DWORDS - 1; index >= 1; index--)
-        if (pci_configuration_read32(pci, (uint16_t)(index * 4)) != function->saved.header[index])
-            pci_configuration_write32(pci, (uint16_t)(index * 4), function->saved.header[index]);
-    msi_restore(pci, &function->saved);
-    msix_restore(pci, &function->saved);
-    pci_configuration_write16(pci, PCI_OFFSET_COMMAND, (uint16_t)function->saved.header[PCI_OFFSET_COMMAND / 4]);
-    return 0;
+    pci_saved_state_t *saved = &function->saved;
+    int result = restore_configuration(pci_device_of(device), saved);
+    if (saved->msix_entries) kfree(saved->msix_entries);
+    saved->msix_entries = NULL;
+    saved->entered_d3_hot = 0;
+    return result;
 }
 
 static const device_power_operations_t pci_power = { .suspend = pci_suspend, .resume = pci_resume };
