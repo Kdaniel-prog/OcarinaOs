@@ -96,7 +96,7 @@ $(LINUX_UPSTREAM_OUTPUT)/gpuvm.o: $(LINUX_GPUVM_OBJECTS) $(LINUX_COMPATIBILITY_D
 	rm $@.whole
 
 # Use upstream translation-table allocation and CPU buffer mappings without Linux swap or shmem.
-LINUX_TTM_BUFFER_API := ttm_tt_init ttm_sg_tt_init ttm_mem_io_reserve ttm_mem_io_free \
+LINUX_TTM_BUFFER_API := ttm_tt_create ttm_tt_destroy ttm_tt_init ttm_sg_tt_init ttm_mem_io_reserve ttm_mem_io_free \
     ttm_bo_vmap ttm_bo_vunmap ttm_bo_kmap ttm_bo_kunmap ttm_io_prot
 $(LINUX_TTM_BUFFER_OBJECTS): LINUX_EXTRA_CFLAGS = -ffunction-sections -fdata-sections
 $(LINUX_UPSTREAM_OUTPUT)/ttm_buffers.o: $(LINUX_TTM_BUFFER_OBJECTS) $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk

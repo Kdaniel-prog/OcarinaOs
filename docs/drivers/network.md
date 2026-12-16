@@ -108,13 +108,10 @@ Intel Management Engine (ME/AMT). What the driver does and what it does not do y
   meanwhile, and releases it afterwards. If the ME never grants it the driver gives up.
 - **No EEPROM.** The MAC address and configuration come from the shared SPI flash. The hardware loads them on reset;
   the driver waits for `STATUS.LAN_INIT_DONE`.
-- **Not implemented: ULP and LANPHYPC.** The I218/I219 PHY can be left in Ultra Low Power mode by firmware or another
-  OS, and the PHY interconnect may need the `LANPHYPC` power-cycle toggle (`CTRL` bits 16/17) before it answers.
-  Linux handles this in `e1000_init_phy_workarounds_pchlan` / `e1000_disable_ulp_lpt_lp` (through the ME `H2ME`
-  register when `FWSM.FW_VALID` is set, otherwise through PHY registers). Without it the link can stay down.
-- **Not implemented: PHY setup.** The driver relies on the PHY's power-on autonegotiation. It does no PHY register
-  access over `MDIC`, no K1 or EEE configuration and no SPT/CNP workarounds (`FEXTNVM7`/`FEXTNVM11`, transmit ring flush
-  on reset).
+- **PHY and power handling.** The new e1000e PHY and PCH files include MDIC access,
+  autonegotiation, ULP exit and LANPHYPC handling. QEMU verifies the 82574L DHCP path.
+  Physical PCH validation still needs link negotiation, cable reconnection, firmware
+  ownership contention and traffic after suspend for each supported revision.
 - **ME traffic.** On vPro/AMT systems the ME also uses the NIC (manageability filters). The driver does not program
   `MANC`, so firmware keeps its defaults.
 

@@ -10,6 +10,8 @@ Review and update this folder after every task.
 | [design/](design/) | UI mockups (PNG), their HTML/CSS/JS source, Fluent UI System Icons (MIT) and one CC0 icon, listed in `icons/SOURCES.md`, the official logo source |
 | [claude-hardware-tasks.md](claude-hardware-tasks.md) | 40 hardware tasks, ownership and acceptance tests |
 | [drivers/sleep.md](drivers/sleep.md) | Linux task freezer, test instructions and remaining sleep requirements |
+| [drivers/gpu-testing.md](drivers/gpu-testing.md) | GPU test suite: QEMU profiles, synthetic devices, VFIO passthrough (RX 9070 steps), bare-metal test, AMD/NVIDIA/Intel compatibility matrix |
+| [drivers/i2c.md](drivers/i2c.md) | Laptop I2C controller and HID descriptor tests |
 | [hardware.md](hardware.md) | Hardware support matrix, driver priorities, GPU (AMD/NVIDIA/Intel) plan |
 | [drivers/storage.md](drivers/storage.md) | Block layer, ATA PIO, AHCI, NVMe, virtio-blk: design, interrupts, hot-unplug, limits |
 | [drivers/audio.md](drivers/audio.md) | ALSA `/dev/snd` (PCM, control, timer), Intel HDA, virtio-snd, remaining gaps |

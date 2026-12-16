@@ -178,6 +178,12 @@ fuzz-smoke:
 test:
 	bash tools/test/smoke_test.sh
 
+# GPU suite alone (docs/drivers/gpu-testing.md); GPU_VFIO_DEVICES="0000:0b:00.0 0000:0b:00.1" adds a passed-through card on a Linux host.
+.PHONY: test-gpu
+test-gpu: iso
+	$(MAKE) --no-print-directory iso-gpu-self-test
+	bash tools/test/gpu_test.sh $(if $(GPU_VFIO_DEVICES),--vfio "$(GPU_VFIO_DEVICES)")
+
 .PHONY: test-ext4
 test-ext4: iso
 	$(MAKE) --no-print-directory iso-test

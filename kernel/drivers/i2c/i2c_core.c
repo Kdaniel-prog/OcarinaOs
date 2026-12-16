@@ -1,5 +1,7 @@
 /* kernel/drivers/i2c/i2c_core.c — the i2c bus in the driver model: adapters, ACPI clients and transfer checks (see docs/drivers/i2c.md). */
 #include "i2c_acpi.h"
+#include "i2c_hid.h"
+#include "platform/acpi_interpreter.h"
 #include "mm/heap.h"
 #include "lib/id_table.h"
 #include "lib/text.h"
@@ -52,7 +54,7 @@ static void client_release(device_t *device) { kfree(client_of(device)); }
 
 void i2c_initialize(void) {
     if (!bus_register(&i2c_bus_type)) serial_puts("[I2C] /sys/bus/i2c not created\n");
-    i2c_acpi_scan();
+    if (acpi_interpreter_ready()) i2c_acpi_scan();
 }
 
 static void client_log(const i2c_client_t *client) {
@@ -76,6 +78,7 @@ static void clients_add(i2c_adapter_t *adapter) {
         client->device.release = client_release;
         device_add(&client->device);
         client_log(client);
+        i2c_hid_diagnose(client);
         client = next;
     }
 }
@@ -106,6 +109,7 @@ static int messages_valid(const i2c_message_t *messages, uint32_t count) {
     if (!messages || count == 0 || count > I2C_TRANSFER_MESSAGE_LIMIT) return -EINVAL;
     for (uint32_t index = 0; index < count; index++) {
         const i2c_message_t *message = &messages[index];
+        if (message->flags & ~(I2C_M_RD | I2C_M_TEN)) return -EOPNOTSUPP;
         uint16_t limit = message->flags & I2C_M_TEN ? I2C_TEN_BIT_ADDRESS_LIMIT : I2C_SEVEN_BIT_ADDRESS_LIMIT;
         if (message->address > limit) return -EINVAL;
         if (message->length == 0) return -EOPNOTSUPP;
@@ -115,6 +119,7 @@ static int messages_valid(const i2c_message_t *messages, uint32_t count) {
 }
 
 int i2c_transfer(i2c_adapter_t *adapter, i2c_message_t *messages, uint32_t count) {
+    if (!adapter || !adapter->transfer) return -ENODEV;
     int valid = messages_valid(messages, count);
     if (valid < 0) return valid;
     sleep_lock_acquire(&adapter->lock);

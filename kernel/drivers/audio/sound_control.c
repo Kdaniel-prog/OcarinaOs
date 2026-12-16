@@ -14,7 +14,7 @@ static int control_name_equal(const uint8_t *first, const char *second) {
     return *first == (uint8_t)*second;
 }
 
-static uint32_t control_interface(const sound_control_t *control) {
+static int32_t control_interface(const sound_control_t *control) {
     return control->is_jack ? SNDRV_CTL_ELEM_IFACE_CARD : SNDRV_CTL_ELEM_IFACE_MIXER;
 }
 

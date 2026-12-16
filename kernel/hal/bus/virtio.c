@@ -18,12 +18,10 @@
 #define VIRTIO_CAPABILITY_DEVICE          4
 #define VIRTIO_BAR_COUNT                  6
 
-#define VIRTIO_COMMON_DEVICE_FEATURE_SELECT 0x00
 #define VIRTIO_COMMON_DEVICE_FEATURE        0x04
 #define VIRTIO_COMMON_DRIVER_FEATURE_SELECT 0x08
 #define VIRTIO_COMMON_DRIVER_FEATURE        0x0C
 #define VIRTIO_COMMON_CONFIG_MSIX_VECTOR    0x10
-#define VIRTIO_COMMON_DEVICE_STATUS         0x14
 #define VIRTIO_COMMON_QUEUE_SELECT          0x16
 #define VIRTIO_COMMON_QUEUE_SIZE            0x18
 #define VIRTIO_COMMON_QUEUE_MSIX_VECTOR     0x1A
@@ -33,7 +31,6 @@
 #define VIRTIO_COMMON_QUEUE_DRIVER          0x28
 #define VIRTIO_COMMON_QUEUE_DEVICE          0x30
 
-#define VIRTIO_STATUS_ACKNOWLEDGE         1
 #define VIRTIO_STATUS_DRIVER              2
 #define VIRTIO_STATUS_DRIVER_OK           4
 #define VIRTIO_STATUS_FEATURES_OK         8
@@ -60,6 +57,17 @@ static void common_write64(virtio_device_t *device, uint32_t offset, uint64_t va
 static int virtio_capability_type_known(uint8_t type) {
     return type == VIRTIO_CAPABILITY_COMMON || type == VIRTIO_CAPABILITY_NOTIFY || type == VIRTIO_CAPABILITY_ISR ||
            type == VIRTIO_CAPABILITY_DEVICE;
+}
+
+uint64_t virtio_pci_common_configuration_address(const pci_device_t *pci_device) {
+    for (uint8_t capability = pci_find_capability(pci_device, PCI_CAPABILITY_VENDOR, 0); capability;
+         capability = pci_find_capability(pci_device, PCI_CAPABILITY_VENDOR, capability)) {
+        if (pci_configuration_read8(pci_device, (uint8_t)(capability + VIRTIO_CAPABILITY_TYPE_OFFSET)) != VIRTIO_CAPABILITY_COMMON) continue;
+        uint8_t bar_index = pci_configuration_read8(pci_device, (uint8_t)(capability + VIRTIO_CAPABILITY_BAR_OFFSET));
+        uint64_t bar_address = bar_index < VIRTIO_BAR_COUNT ? pci_bar_address(pci_device, bar_index) : 0;
+        if (bar_address) return bar_address + pci_configuration_read32(pci_device, (uint8_t)(capability + VIRTIO_CAPABILITY_REGION_OFFSET));
+    }
+    return 0;
 }
 
 int virtio_transport_map_regions(const pci_device_t *pci_device, virtio_device_t *device) {

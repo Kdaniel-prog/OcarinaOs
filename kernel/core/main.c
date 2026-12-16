@@ -1,12 +1,15 @@
 #include "bus/pci.h"
 #include "bus/virtio.h"
 #include "platform/acpi_bus.h"
+#include "drivers/i2c/designware.h"
 #include <stdint.h>
 #include <stddef.h>
 #include "platform/serial.h"
 #include "drivers/gpu/fb.h"
 #include "drivers/gpu/gfx.h"
 #include "drivers/gpu/virtio/virtio_gpu.h"
+#include "drivers/gpu/gpu_identification.h"
+#include "drivers/gpu/gpu_self_test.h"
 #include "platform/limine_requests.h"
 #include "platform/acpi.h"
 #include "platform/acpi_interpreter.h"
@@ -288,6 +291,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     cpu_idle_sysfs_initialize();
     if (boot_parameters.mode_setting_disabled) serial_puts("[GPU] nomodeset: no GPU driver, the firmware framebuffer stays\n");
     else virtio_gpu_init();   /* no-op if no virtio-gpu device */
+    gpu_identification_log_all();
     boot_splash_step(10, "Detecting graphics adapter...");
 
     keyboard_initialize();
@@ -385,6 +389,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     vmm_check_kernel_mappings();
     serial_puts("[OcarinaOs] All subsystems ready.\n");
     stack_self_test_start();
+    gpu_self_test_start();
     boot_splash_step(100, "Starting userspace...");
 
     userspace_launch();

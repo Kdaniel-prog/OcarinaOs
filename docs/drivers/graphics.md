@@ -228,6 +228,10 @@ return to its baseline afterwards.
 
 Untested: `RING_IDX`, `TRANSFER_FROM_HOST`, EDID sizes, INTx completion.
 
+GPU test profiles, synthetic devices, VFIO passthrough of real cards and the AMD/NVIDIA/Intel compatibility matrix:
+[gpu-testing.md](gpu-testing.md). Every boot logs one `[GPU]` line per display adapter
+(`kernel/drivers/gpu/gpu_identification.c`).
+
 ## Limits
 - One seat: no logind-style seat switching or master revocation on VT switch (GFX-1).
 - A command that times out (30 s) disables the device; there is no device reset (GFX-3).

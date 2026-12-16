@@ -44,6 +44,8 @@ bounded placements, exhaustion and reuse of a released interval. The shim reject
 when requested and dispatches reservation callbacks to the device. No physical VRAM is allocated
 by these tests.
 
+Upstream ttm_tt_create and ttm_tt_destroy dispatch to the backend under the buffer reservation. The TTM boot test covers repeat creation, unpopulation, final release and creation after destruction.
+
 Cached system buffers use zeroed kernel pages and upstream TTM kmap and vmap helpers.
 The boot test checks overlapping CPU mappings, clean repopulation, DMA mask rejection,
 retry and release. It maps two regions of an actual TTM page through a test device, checks

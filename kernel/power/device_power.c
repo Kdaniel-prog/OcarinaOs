@@ -66,9 +66,12 @@ static int device_test(void) {
     return result;
 }
 
-static int freezer_test(void) {
+/* Freeze at the return-to-user barrier before touching storage or devices. Thaw even on resume failure. */
+static int run_power_test(void) {
     int result = cgroup_power_freeze(tick_count + FREEZER_TIMEOUT_TICKS);
-    if (!result) cgroup_power_thaw();
+    if (result) return result;
+    if (pm_test_level == PM_TEST_DEVICES) result = device_test();
+    cgroup_power_thaw();
     return result;
 }
 
@@ -77,7 +80,7 @@ static int state_store(void *object, const char *buffer, uint64_t length) {
     if (!written_value_is(buffer, length, "mem") || !test_supported()) return -EINVAL;
     if (test_running) return -EBUSY;
     test_running = 1;
-    int result = pm_test_level == PM_TEST_FREEZER ? freezer_test() : device_test();
+    int result = run_power_test();
     test_running = 0;
     return result;
 }

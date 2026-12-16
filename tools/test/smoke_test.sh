@@ -3,6 +3,7 @@
 set -u
 cd "$(dirname "$0")/../.."
 source tools/test/boot_helpers.sh
+source tools/gpu/qemu_gpu.sh   # virgl_checks, VENUS_DEVICE
 
 WARNING_LIMIT=0          # ratchet: lower it whenever warnings are fixed, never raise it
 FILESYSTEM_TIMEOUT_SECONDS=900   # step 12 also times a 1 GiB FAT read, 100000 ext4 creates and a 1 GiB ext4 write
@@ -82,12 +83,6 @@ hardware_checks=(
     "every buffer within its device's DMA limit|DMA: with 6 GiB of RAM every driver buffer fits its device's DMA limit (AHCI S64A, HDA 64OK, xHCI AC64, RTL8139)"
     "[CPUFREQ] self-test: schedutil drops to 800 MHz idle, reaches 3200 MHz busy, keeps user and thermal limits|schedutil decisions on a fake driver"
     "[CPUFREQ] cppc_cpufreq: 4 CPUs, 800-3200 MHz, governor schedutil|cpufreq: ACPI _CPC (test SSDT, SystemIO DesiredPerformance)"
-)
-virgl_checks=(
-    "[VGPU] virgl 3D enabled|virgl feature negotiated"
-    "[DRM] 3D context 1 created|virgl: CTX_CREATE"
-    "[drm-test] virgl fenced execbuffer + transfer passed|virgl: SUBMIT_3D + fence + TRANSFER_TO_HOST_3D"
-    "[comp] listening on|compositor started (virgl)"
 )
 linux_compatibility_checks=(
     "[linux] driver compatibility layer (Linux 6.18 API)|shim started with built-in Linux drivers"
@@ -439,18 +434,6 @@ power_checks=(
     "[POWER] no program reads the power button: shutting down|power button: kernel fallback when no program reads the key"
     "[ACPI] entering S5 (power off)|power button: SIGTERM, SIGKILL, sync, then ACPI S5"
 )
-VENUS_DEVICE="virtio-vga-gl,blob=true,hostmem=1G,venus=true"
-
-write_expected_lines() {  # write_expected_lines <file> <checks...>
-    local file="$1"; shift
-    : >"$file"
-    for check in "$@"; do printf '%s\n' "${check%%|*}" >>"$file"; done
-}
-
-report_checks() {         # report_checks <log> <checks...>
-    local log="$1"; shift
-    for check in "$@"; do expect_line "$log" "${check%%|*}" "${check#*|}"; done
-}
 
 expect_pattern() {        # expect_pattern <log> <extended regular expression> <test name>
     if grep -qE -- "$2" "$1" 2>/dev/null; then report PASS "$3"; else report FAIL "$3"; fi
@@ -576,6 +559,8 @@ if [ -f third_party/linux/source/.fetched ] && make linux-compatibility-fetch >/
 fi
 stack_self_test_available=0
 if make iso-stack-self-test >"$work_directory/stack_build.log" 2>&1; then stack_self_test_available=1; fi
+gpu_self_test_available=0
+if make iso-gpu-self-test >"$work_directory/gpu_build.log" 2>&1; then gpu_self_test_available=1; fi
 faults_self_test_available=0
 if make iso-faults-self-test >"$work_directory/faults_build.log" 2>&1; then faults_self_test_available=1; fi
 crash_test_available=0
@@ -870,6 +855,9 @@ if [ "$ubsan_ready" -eq 1 ]; then
     fi
     ubsan_boots_started=1
 fi
+if [ "$gpu_self_test_available" -eq 1 ]; then
+    OCARINA_TEST_SLOT_HELD=1 bash tools/test/gpu_test.sh --quick >"$work_directory/gpu.report" 2>&1 &
+fi
 if [ "$install_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ]; then
     bash tools/test/install_test.sh "$work_directory" "$UEFI_CODE" "$UEFI_VARIABLES_TEMPLATE" "$PROTECTED_CPU" >"$work_directory/install.report" 2>&1 &
 fi
@@ -1105,7 +1093,15 @@ else
     failures=$((failures + $(grep -c '^  FAIL' "$work_directory/install.report")))
 fi
 
-echo "== 27. Storage (QEMU: mounted USB disk unplugged and its slot reused)"
+echo "== 27. GPU suite (ocarina.self_test=gpu: virtio-gpu, idle virtio-gpu FLR, edu MSI/DMA, ivshmem BAR, VT-d and AMD-Vi present; docs/drivers/gpu-testing.md)"
+if [ "$gpu_self_test_available" -ne 1 ]; then
+    report FAIL "GPU self-test ISO build (make iso-gpu-self-test)"
+    tail -5 "$work_directory/gpu_build.log"
+else
+    cat "$work_directory/gpu.report"
+    failures=$((failures + $(grep -c '^  FAIL' "$work_directory/gpu.report")))
+fi
+echo "== 28. Storage (QEMU: mounted USB disk unplugged and its slot reused)"
 cat "$work_directory/storage.report"
 failures=$((failures + $(grep -c '^  FAIL' "$work_directory/storage.report")))
 

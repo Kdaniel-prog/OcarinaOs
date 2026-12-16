@@ -98,6 +98,16 @@ void ttm_tt_fini(struct ttm_tt *table)
     table->dma_address = NULL;
 }
 
+void ttm_bo_tt_destroy(struct ttm_buffer_object *object)
+{
+    struct ttm_tt *table = object->ttm;
+    if (!table)
+        return;
+    ttm_tt_unpopulate(object->bdev, table);
+    ttm_tt_destroy(object->bdev, table);
+    object->ttm = NULL;
+}
+
 int ttm_bo_populate(struct ttm_buffer_object *object, struct ttm_operation_ctx *context)
 {
     return ttm_tt_populate(object->bdev, object->ttm, context);
@@ -215,26 +225,61 @@ static bool check_dma_pages(struct ttm_buffer_object *object)
     return valid;
 }
 
+static struct ttm_tt *cached_table_create(struct ttm_buffer_object *object, uint32_t flags)
+{
+    struct ttm_tt *table = kzalloc(sizeof(*table), GFP_KERNEL);
+    if (!table)
+        return NULL;
+    if (ttm_tt_init(table, object, flags, ttm_cached, 0)) {
+        kfree(table);
+        return NULL;
+    }
+    return table;
+}
+
+static void cached_table_destroy(struct ttm_device *device, struct ttm_tt *table)
+{
+    (void)device;
+    ttm_tt_fini(table);
+    kfree(table);
+}
+
+static bool check_table_lifetime(struct ttm_buffer_object *object)
+{
+    if (ttm_tt_create(object, true))
+        return false;
+    struct ttm_tt *table = object->ttm;
+    bool valid = (table->page_flags & TTM_TT_FLAG_ZERO_ALLOC) &&
+                 !ttm_tt_create(object, false) && object->ttm == table &&
+                 check_aliases(object) && check_dma_pages(object);
+    ttm_tt_unpopulate(object->bdev, table);
+    valid = valid && !ttm_tt_is_populated(table) && check_aliases(object);
+    ttm_bo_tt_destroy(object);
+    valid = valid && !object->ttm;
+    ttm_bo_tt_destroy(object);
+    valid = valid && !ttm_tt_create(object, true) && check_aliases(object);
+    ttm_bo_tt_destroy(object);
+    return valid && !object->ttm;
+}
+
 bool graphics_backing_test(struct ttm_buffer_object *object)
 {
-    struct ttm_tt table = {0};
+    static const struct ttm_device_funcs backend = {
+        .ttm_tt_create = cached_table_create,
+        .ttm_tt_destroy = cached_table_destroy,
+    };
+    const struct ttm_device_funcs *previous = object->bdev->funcs;
     struct dma_resv reservation;
-    if (ttm_tt_init(&table, object, TTM_TT_FLAG_ZERO_ALLOC, ttm_cached, 0))
-        return false;
     dma_resv_init(&reservation);
     object->base.resv = &reservation;
-    object->ttm = &table;
+    object->bdev->funcs = &backend;
     bool valid = false;
     if (!dma_resv_lock(&reservation, NULL)) {
-        valid = check_aliases(object) && check_dma_pages(object);
-        ttm_tt_unpopulate(object->bdev, &table);
-        valid = valid && !ttm_tt_is_populated(&table) && check_aliases(object);
-        ttm_tt_unpopulate(object->bdev, &table);
+        valid = check_table_lifetime(object);
         dma_resv_unlock(&reservation);
     }
-    object->ttm = NULL;
+    object->bdev->funcs = previous;
     object->base.resv = NULL;
     dma_resv_fini(&reservation);
-    ttm_tt_fini(&table);
     return valid;
 }

@@ -2,7 +2,7 @@
 
 The Linux task freezer is an opt-in diagnostic. Run `make iso` and then
 `bash tools/test/sleep_freezer.sh`. A temporary QEMU guest selects `freezer`
-in `/sys/power/pm_test`, writes `mem` twice, checks its child can be signalled
+in `/sys/power/pm_test`, writes `mem` twice, runs a combined device cycle, checks its child can be signalled
 and reaped, and verifies that `none` rejects a sleep request.
 
 The requesting thread stays runnable. The freezer wakes interruptible Linux
@@ -15,7 +15,7 @@ the PM request and wake the waiters. Independent cgroup freeze requests remain
 in force. The power test level cannot be changed while a cycle runs.
 
 This diagnostic leaves kernel workers, NT and Mach personalities outside the
-barrier. It is separate from the device test. Before actual platform sleep,
+barrier. The devices level also freezes Linux tasks before synchronizing storage. It thaws them after the driver cycle, including on an error. Before actual platform sleep,
 cover all task personalities, quiesce in-flight kernel work, save CPU and
 interrupt state, install the firmware wake path, and restore devices before
 thawing applications. S3, Modern Standby and hibernation remain unavailable.

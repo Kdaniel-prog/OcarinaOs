@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the step-27 storage disks in <directory>: storage.img (ext4, the test as autostart), storage-old.img (ext4 with a
+# Builds the step-28 storage disks in <directory>: storage.img (ext4, the test as autostart), storage-old.img (ext4 with a
 # 4 MiB pattern file, unplugged while mounted) and storage-new.img (8 MiB raw pattern, plugged into the freed slot). See docs/testing.md.
 set -eu
 cd "$(dirname "$0")/../.."

@@ -2,15 +2,35 @@
 # Shared helpers for the smoke tests: PASS/FAIL reporting and QEMU boots that stop as soon as every expected line appears.
 
 failures=0
+passes=0
+skips=0
+hardware_required=0
 POLL_INTERVAL_SECONDS=0.3
 TERMINATE_GRACE_SECONDS=10   # a process that ignores SIGTERM this long is killed with SIGKILL and its step fails
 SLOT_COUNT=${OCARINA_TEST_SLOTS:-2}
 EXCLUSIVE_LOCK=$HOME/.ocarina-test-exclusive.lock
 CRASH_PATTERN='\[EXCEPTION\]|PANIC|Kernel panic'   # a CPU exception, a Linux-shim panic or a kernel panic
 
-report() {                # report <PASS|FAIL|SKIP> <name>
+# HARDWARE: the check needs a physical device QEMU cannot provide (a real GPU); it is neither passed nor failed.
+report() {                # report <PASS|FAIL|SKIP|HARDWARE> <name>
+    case "$1" in
+        PASS) passes=$((passes + 1)) ;;
+        SKIP) skips=$((skips + 1)) ;;
+        HARDWARE) hardware_required=$((hardware_required + 1)); printf '  PHYSICAL HARDWARE REQUIRED %s\n' "$2"; return ;;
+        *) failures=$((failures + 1)) ;;
+    esac
     printf '  %-4s %s\n' "$1" "$2"
-    [ "$1" = PASS ] || [ "$1" = SKIP ] || failures=$((failures + 1))
+}
+
+write_expected_lines() {  # write_expected_lines <file> <checks...>: the "expected line|test name" pairs' lines, for boot_until
+    local file="$1"; shift
+    : >"$file"
+    for check in "$@"; do printf '%s\n' "${check%%|*}" >>"$file"; done
+}
+
+report_checks() {         # report_checks <log> <checks...>
+    local log="$1"; shift
+    for check in "$@"; do expect_line "$log" "${check%%|*}" "${check#*|}"; done
 }
 
 # A guest timing check that could not be measured on a busy host prints <name>-SKIP: <measured values> instead of <name>-OK (docs/testing.md, "Timing checks").

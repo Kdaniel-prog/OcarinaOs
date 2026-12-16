@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# make test step 27 (docs/testing.md): storage hot-unplug and request queues under QEMU, one PASS/FAIL line per check.
+# make test step 28 (docs/testing.md): storage hot-unplug and request queues under QEMU, one PASS/FAIL line per check.
 # Usage: storage_test.sh <work directory> <QEMU CPU model>. Needs ocarina-test.iso.
 set -u
 cd "$(dirname "$0")/../.."

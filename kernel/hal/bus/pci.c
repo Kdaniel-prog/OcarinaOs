@@ -6,7 +6,9 @@
 #include "platform/serial.h"
 #include "platform/io_apic.h"
 #include "platform/acpi_interpreter.h"
+#include "platform/system_timer.h"
 #include "../../mm/vmm.h"
+#include "../../sched/sched.h"
 #include <stddef.h>
 
 #define PCI_CONFIGURATION_ADDRESS_PORT 0xCF8
@@ -34,6 +36,22 @@
 #define PCI_OFFSET_SECONDARY_BUS    0x19
 
 #define PCI_COMMAND_INTERRUPT_DISABLE 0x0400
+#define PCI_COMMAND_DECODE_BITS       (PCI_COMMAND_IO_SPACE | PCI_COMMAND_MEMORY_SPACE)
+#define PCI_BAR_PREFETCHABLE          0x8
+
+#define PCI_EXTENDED_CAPABILITY_START       0x100
+#define PCI_EXTENDED_CAPABILITY_WALK_LIMIT  ((4096 - 0x100) / 8)   /* Linux PCI_FIND_CAP_TTL for extended space */
+#define PCI_EXTENDED_CAPABILITY_NEXT_SHIFT  20
+
+#define PCI_EXPRESS_DEVICE_CAPABILITIES   0x04
+#define PCI_EXPRESS_DEVICE_CONTROL        0x08
+#define PCI_EXPRESS_DEVICE_STATUS         0x0A
+#define PCI_EXPRESS_FLR_CAPABLE           (1u << 28)
+#define PCI_EXPRESS_INITIATE_FLR          0x8000
+#define PCI_EXPRESS_TRANSACTIONS_PENDING  0x0020
+#define PCI_FLR_DELAY_MILLISECONDS        100   /* PCIe 6.0 section 6.6.2: no access for 100 ms after an FLR */
+#define PCI_FLR_ATTEMPTS                  10
+#define PCI_HEADER_DWORDS                 16
 
 #define MSI_ADDRESS_BASE              0xFEE00000u
 #define MSI_ADDRESS_DESTINATION_SHIFT 12
@@ -246,36 +264,94 @@ void pci_disable_bus_mastering_all(void) {
     for (int index = 0; index < pci_device_count(); index++) pci_disable_bus_mastering(pci_device_at(index));
 }
 
-/* Size probe writes all ones to the BAR; done once per driver init, before the device is enabled. */
+/* Writes all ones and reads back the size mask, then restores the register. */
+static uint32_t pci_bar_size_mask(const pci_device_t *device, uint8_t offset, uint32_t original) {
+    pci_configuration_write32(device, offset, PCI_ALL_ONES);
+    uint32_t size_mask = pci_configuration_read32(device, offset);
+    pci_configuration_write32(device, offset, original);
+    return size_mask;
+}
+
+/* Size probe writes all ones to the BAR with decoding off (Linux __pci_read_base), so the probe never claims a stray range. */
 int pci_read_bar(const pci_device_t *device, int bar_index, pci_bar_t *bar) {
     if (bar_index < 0 || bar_index > 5) return 0;
     uint8_t offset = (uint8_t)(PCI_OFFSET_BAR0 + bar_index * 4);
+    uint16_t command = pci_configuration_read16(device, PCI_OFFSET_COMMAND);
+    pci_configuration_write16(device, PCI_OFFSET_COMMAND, (uint16_t)(command & ~PCI_COMMAND_DECODE_BITS));
     uint32_t low = pci_configuration_read32(device, offset);
-    pci_configuration_write32(device, offset, 0xFFFFFFFFu);
-    uint32_t size_mask_low = pci_configuration_read32(device, offset);
-    pci_configuration_write32(device, offset, low);
+    uint32_t size_mask_low = pci_bar_size_mask(device, offset, low);
     bar->is_io_space = (int)(low & 1);
     bar->is_64_bit = 0;
+    bar->is_prefetchable = !bar->is_io_space && (low & PCI_BAR_PREFETCHABLE);
+    uint32_t high = 0, size_mask_high = PCI_ALL_ONES;
+    if (!bar->is_io_space && ((low >> 1) & 3) == 2 && bar_index < 5) {
+        high = pci_configuration_read32(device, (uint8_t)(offset + 4));
+        size_mask_high = pci_bar_size_mask(device, (uint8_t)(offset + 4), high);
+        bar->is_64_bit = 1;
+    }
+    pci_configuration_write16(device, PCI_OFFSET_COMMAND, command);
     if (bar->is_io_space) {
         bar->address = low & ~0x3u;
         bar->size = (uint16_t)(~(size_mask_low & ~0x3u) + 1);
         return bar->address != 0;
     }
-    uint64_t address = low & ~0xFu;
-    uint64_t size_mask = 0xFFFFFFFF00000000ull | (size_mask_low & ~0xFu);
-    if (((low >> 1) & 3) == 2 && bar_index < 5) {
-        uint8_t high_offset = (uint8_t)(offset + 4);
-        uint32_t high = pci_configuration_read32(device, high_offset);
-        pci_configuration_write32(device, high_offset, 0xFFFFFFFFu);
-        uint32_t size_mask_high = pci_configuration_read32(device, high_offset);
-        pci_configuration_write32(device, high_offset, high);
-        address |= (uint64_t)high << 32;
-        size_mask = ((uint64_t)size_mask_high << 32) | (size_mask_low & ~0xFu);
-        bar->is_64_bit = 1;
+    bar->address = (uint64_t)high << 32 | (low & ~0xFu);
+    bar->size = ~((uint64_t)size_mask_high << 32 | (size_mask_low & ~0xFu)) + 1;
+    return bar->address != 0;
+}
+
+uint16_t pci_find_extended_capability(const pci_device_t *device, uint16_t capability_id) {
+    uint16_t offset = PCI_EXTENDED_CAPABILITY_START;
+    for (uint32_t step = 0; step < PCI_EXTENDED_CAPABILITY_WALK_LIMIT && offset >= PCI_EXTENDED_CAPABILITY_START; step++) {
+        uint32_t header = pci_configuration_read32(device, offset);
+        if (header == 0 || header == PCI_ALL_ONES) return 0;
+        if ((header & 0xFFFF) == capability_id) return offset;
+        offset = (uint16_t)((header >> PCI_EXTENDED_CAPABILITY_NEXT_SHIFT) & 0xFFC);
     }
-    bar->address = address;
-    bar->size = ~size_mask + 1;
-    return address != 0;
+    return 0;
+}
+
+/* ── Function level reset (PCIe 6.0 section 6.6.2) ─────────────────────────── */
+
+static int pci_device_responds(const pci_device_t *device) {
+    return pci_configuration_read16(device, PCI_OFFSET_VENDOR_DEVICE) != PCI_VENDOR_NONE;
+}
+
+static void pci_sleep_milliseconds(uint64_t milliseconds) {
+    sched_sleep_until(tick_count + milliseconds * 1000000 / SYSTEM_TIMER_NANOSECONDS_PER_TICK + 1);
+}
+
+/* Linux pci_wait_for_pending_transaction: requests the function still owes must finish before the reset drops them. */
+static void pci_wait_for_pending_transactions(const pci_device_t *device, uint8_t express) {
+    for (int attempt = 0; attempt < PCI_FLR_ATTEMPTS; attempt++) {
+        if (!(pci_configuration_read16(device, (uint16_t)(express + PCI_EXPRESS_DEVICE_STATUS)) & PCI_EXPRESS_TRANSACTIONS_PENDING))
+            return;
+        pci_sleep_milliseconds(PCI_FLR_DELAY_MILLISECONDS);
+    }
+}
+
+static int pci_wait_after_reset(const pci_device_t *device) {
+    for (int attempt = 0; attempt < PCI_FLR_ATTEMPTS; attempt++) {
+        pci_sleep_milliseconds(PCI_FLR_DELAY_MILLISECONDS);
+        if (pci_device_responds(device)) return 1;
+    }
+    return 0;
+}
+
+int pci_function_reset(const pci_device_t *device) {
+    if (!pci_device_responds(device)) return 0;
+    uint8_t express = pci_find_capability(device, PCI_CAPABILITY_EXPRESS, 0);
+    if (!express || !(pci_configuration_read32(device, (uint16_t)(express + PCI_EXPRESS_DEVICE_CAPABILITIES)) & PCI_EXPRESS_FLR_CAPABLE))
+        return 0;
+    uint32_t saved[PCI_HEADER_DWORDS];
+    for (int dword = 1; dword < PCI_HEADER_DWORDS; dword++) saved[dword] = pci_configuration_read32(device, (uint16_t)(dword * 4));
+    pci_wait_for_pending_transactions(device, express);
+    uint16_t control_offset = (uint16_t)(express + PCI_EXPRESS_DEVICE_CONTROL);
+    pci_configuration_write16(device, control_offset, (uint16_t)(pci_configuration_read16(device, control_offset) | PCI_EXPRESS_INITIATE_FLR));
+    if (!pci_wait_after_reset(device)) return 0;
+    // The command register (dword 1) goes last, so decoding starts only once the BARs hold their addresses again.
+    for (int dword = PCI_HEADER_DWORDS - 1; dword > 0; dword--) pci_configuration_write32(device, (uint16_t)(dword * 4), saved[dword]);
+    return 1;
 }
 
 uint8_t pci_find_capability(const pci_device_t *device, uint8_t capability_id, uint8_t start_offset) {
@@ -321,8 +397,7 @@ uint16_t pci_msix_table_size(const pci_device_t *device) {
     return (uint16_t)((pci_configuration_read16(device, (uint16_t)(capability + 2)) & MSIX_CONTROL_TABLE_SIZE_MASK) + 1);
 }
 
-/* Reads the BAR without the size probe, which would disturb a device that is already decoding. */
-static uint64_t pci_bar_physical_address(const pci_device_t *device, int bar_index) {
+uint64_t pci_bar_address(const pci_device_t *device, int bar_index) {
     uint16_t offset = (uint16_t)(PCI_OFFSET_BAR0 + bar_index * 4);
     uint32_t low = pci_configuration_read32(device, offset);
     uint64_t address = low & ~0xFull;
@@ -336,7 +411,7 @@ static volatile uint32_t *pci_msix_table(const pci_device_t *device, uint8_t cap
     if (device_index < 0 || device_index >= pci_devices_found) return NULL;
     if (!msix_tables[device_index]) {
         uint32_t table_location = pci_configuration_read32(device, (uint16_t)(capability + 4));
-        uint64_t bar_address = pci_bar_physical_address(device, (int)(table_location & MSIX_TABLE_BAR_MASK));
+        uint64_t bar_address = pci_bar_address(device, (int)(table_location & MSIX_TABLE_BAR_MASK));
         if (!bar_address) return NULL;
         uint64_t table_address = bar_address + (table_location & ~(uint32_t)MSIX_TABLE_BAR_MASK);
         msix_tables[device_index] = (volatile uint32_t *)vmm_map_mmio(table_address, (uint64_t)table_size * MSIX_TABLE_ENTRY_SIZE);

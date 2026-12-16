@@ -99,10 +99,18 @@ define iso_with_command_line
 endef
 
 # After make iso: the same tree with the kernel command line ocarina.self_test=<name> (docs/testing.md steps 15 and 17).
-SELF_TEST_ISOS := ocarina-stack-self-test.iso ocarina-faults-self-test.iso
+SELF_TEST_ISOS := ocarina-stack-self-test.iso ocarina-faults-self-test.iso ocarina-gpu-self-test.iso
 
 iso-%-self-test:
 	$(call iso_with_command_line,$@,ocarina-$*-self-test.iso,ocarina.self_test=$*)
+
+# The recovery entry runs the GPU test too: on a PC without a serial port its lines show on the screen (docs/drivers/gpu-testing.md).
+iso-gpu-self-test:
+	rm -rf $@ && cp -r iso $@
+	$(call iso_set_command_line,$@,ocarina.self_test=gpu)
+	sed -i 's|^ *cmdline: recovery nomodeset$$|& ocarina.self_test=gpu|' $@/boot/limine/limine.conf
+	$(call iso_create,$@,ocarina-gpu-self-test.iso)
+	rm -rf $@
 
 # After make iso: panic=-1 reboots right after a panic (smoke step 18, docs/crash-capture.md).
 CRASH_TEST_ISO := ocarina-crash-test.iso

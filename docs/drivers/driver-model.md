@@ -94,7 +94,7 @@ engines started again) and NVMe (normal shutdown, then the admin and I/O queues 
 virtio devices, xHCI, HDA and the other drivers have no `resume` yet, so their functions keep D0.
 
 `/sys/power/pm_test` takes Linux's levels (`none core processors platform devices freezer`); with `devices`,
-`echo mem > /sys/power/state` syncs the filesystems, flushes the disks, holds the block I/O lock (so no transfer reaches a
+`echo mem > /sys/power/state` first freezes other Linux tasks, then syncs the filesystems, flushes the disks, holds the block I/O lock (so no transfer reaches a
 suspended disk), runs the device cycle and returns, as Linux's PM test does. Real sleep states are PWR-6.
 Boot tests: step 6 runs the cycle with the e1000, then reads a sector of `/dev/sda` and pings the gateway
 (`OCARINA-DEVICE-POWER-CYCLE-OK`); step 20 runs it on q35 and reads a sector from the AHCI disk and an NVMe disk and pings

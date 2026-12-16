@@ -190,6 +190,13 @@ If the MCFG has a segment-0 region, configuration space goes through ECAM. Each 
 `vmm_map_mmio` on first use. Without an MCFG (QEMU `pc`), ports 0xCF8/0xCFC are the fallback. Offsets are 16-bit, so
 extended configuration space (0x100-0xFFF) can be read through ECAM. Port I/O returns all ones above 0xFF.
 Enumeration walks PCI-to-PCI bridges (secondary bus number) instead of probing all 256 buses.
+- `pci_read_bar` sizes a BAR with memory and I/O decoding off (as Linux `__pci_read_base` does), so the all-ones probe
+  never makes the device claim a stray range; it reports I/O, 64-bit and prefetchable. `pci_bar_address` reads the
+  address alone, for devices that are already decoding (MSI-X tables, the primary display).
+- `pci_find_extended_capability` walks the PCIe extended list from 0x100 (ECAM only), bounded like Linux.
+- `pci_function_reset` does a PCIe function level reset: it waits for pending transactions, sets Initiate FLR, sleeps
+  100 ms per try (up to 10) until the function answers, then restores the 64-byte header with the command register
+  last. It returns 0 when the function has no FLR. Tests: [gpu-testing.md](gpu-testing.md).
 
 ## MSI and MSI-X for drivers
 Messages go to the bootstrap CPU's LAPIC (`0xFEE00000 | apic_id << 12`) and are fixed, edge-triggered and carry the

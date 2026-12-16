@@ -149,8 +149,14 @@ at 1) were checked by hand and give two cards that both play.
 - `O_NONBLOCK` on PCM (`WRITEI`/`READI` always block), non-interleaved access (`WRITEN`/`READN`), `LINK`/`UNLINK`.
 - More formats (S24, S32, float), more than 2 channels, rates other than 44.1/48 kHz, more than one PCM device per
   card.
-- HDA: jack detection (unsolicited responses), HDMI/DisplayPort audio setup (ELD, infoframes, channel mapping: the
+- HDA: physical jack switching validation, HDMI/DisplayPort audio setup (ELD, infoframes, channel mapping: the
   HDMI card registers and its stream runs, but monitors may stay silent), codec-specific fixups (Linux
   `patch_realtek.c` and friends). The analog-first card order has not been checked on a real PC with a discrete GPU yet
   (QEMU has no HDMI codec).
 - virtio-snd: the event queue, channel maps, jacks.
+
+## Analog jack routing
+
+The HDA driver reads initial pin presence, receives unsolicited events and updates the
+active routes and mixer jack controls. QEMU checks mixer access and PCM playback.
+Verify insertion, removal, speaker mute and capture gain using a real headset and codec.

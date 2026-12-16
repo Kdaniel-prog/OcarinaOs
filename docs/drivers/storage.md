@@ -54,7 +54,7 @@ partition `removed`, clears their driver callbacks and `driver_data`, frees thei
 references. From then on every request through an old pointer (a mount, a swap area, an open descriptor) fails with
 `EIO` before it reaches a driver. The next disk can take the same registry slot, name and device number (`sdb`, 8:16),
 but it is a new object, so an old pointer never names it. A partition rescan (`BLKRRPART`) removes the old partitions
-the same way. `make test` step 27 checks this with a mounted USB disk ([testing.md](../testing.md#storage-step-27)).
+the same way. `make test` step 28 checks this with a mounted USB disk ([testing.md](../testing.md#storage-step-27)).
 
 ## Partitions (`kernel/block/partition.c`)
 `block_partitions_scan` runs for every whole disk at registration. Each partition becomes its own `block_device_t`

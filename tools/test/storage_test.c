@@ -1,4 +1,4 @@
-/* Storage smoke test (glibc -static, autostart of make test step 27): mounted disk removal and slot reuse. See docs/testing.md. */
+/* Storage smoke test (glibc -static, autostart of make test step 28): mounted disk removal and slot reuse. See docs/testing.md. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

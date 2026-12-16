@@ -10,7 +10,9 @@
 
 #define PCI_CAPABILITY_MSI        0x05
 #define PCI_CAPABILITY_VENDOR     0x09
+#define PCI_CAPABILITY_EXPRESS    0x10
 #define PCI_CAPABILITY_MSIX       0x11
+#define PCI_EXTENDED_CAPABILITY_RESIZABLE_BAR 0x15
 
 typedef struct pci_device {
     uint8_t  bus;
@@ -56,6 +58,7 @@ typedef struct {
     uint64_t size;
     int      is_io_space;
     int      is_64_bit;
+    int      is_prefetchable;
 } pci_bar_t;
 
 /* Enumerates the functions and adds them to the driver model; needs /sys mounted. */
@@ -78,7 +81,13 @@ void pci_enable(const pci_device_t *device, uint16_t command_bits);
 void pci_disable_bus_mastering(const pci_device_t *device);
 void pci_disable_bus_mastering_all(void);
 int  pci_read_bar(const pci_device_t *device, int bar_index, pci_bar_t *bar);
+/* The BAR's address without the size probe, safe on a device that is decoding; 0 when unassigned. */
+uint64_t pci_bar_address(const pci_device_t *device, int bar_index);
 uint8_t pci_find_capability(const pci_device_t *device, uint8_t capability_id, uint8_t start_offset);
+/* PCIe extended capability (offset 0x100 and up, ECAM only); 0 when absent or the space is not reachable. */
+uint16_t pci_find_extended_capability(const pci_device_t *device, uint16_t capability_id);
+/* PCIe function level reset; sleeps, so call it from a thread. Restores the header, not MSI/MSI-X: attach interrupts again. 1 = done, 0 = no FLR or no answer. */
+int pci_function_reset(const pci_device_t *device);
 
 /* MSI/MSI-X target the bootstrap CPU with a vector from idt_allocate_vector(); both return 0 on success, -1 if unsupported. */
 int      pci_enable_msi(const pci_device_t *device, uint8_t vector);

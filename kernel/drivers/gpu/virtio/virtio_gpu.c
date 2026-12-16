@@ -160,6 +160,7 @@ typedef struct {
 static int device_active;
 static int device_failed;
 static int queue_ready;
+static int control_interrupt_seen;
 static uint32_t negotiated_features;
 static device_t *gpu_virtio_device;
 static virtio_device_t transport;
@@ -215,6 +216,7 @@ static void shared_memory_capabilities_scan(const pci_device_t *device) {
 
 static void control_queue_interrupt(void *context) {
     (void)context;
+    __atomic_store_n(&control_interrupt_seen, 1, __ATOMIC_RELEASE);
     wait_queue_wake_all(&completion_wait_queue);
 }
 
@@ -482,12 +484,20 @@ static int transport_start(const pci_device_t *device) {
 
 static int virtio_gpu_start(const pci_device_t *device) {
     pci_enable(device, PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER);
+    __atomic_store_n(&control_interrupt_seen, 0, __ATOMIC_RELEASE);
     if (!transport_start(device)) return 0;
+    serial_puts("[VGPU] PCI ");
+    serial_put_hex(device->vendor_id, 4);
+    serial_puts(":");
+    serial_put_hex(device->device_id, 4);
+    serial_puts(" BARs mapped, control queue ready\n");
 
     if (feature_negotiated(VIRTIO_GPU_F_VIRGL)) capsets_query();
     display_query();
     if (!firmware_scanout_setup()) { serial_puts("[VGPU] Firmware scanout setup failed.\n"); return 0; }
 
+    if (__atomic_load_n(&control_interrupt_seen, __ATOMIC_ACQUIRE))
+        serial_puts("[VGPU] control interrupt received during initialization\n");
     device_active = 1;
     serial_puts("[VGPU] VirtIO-GPU ready.\n");
     if (feature_negotiated(VIRTIO_GPU_F_VIRGL)) {

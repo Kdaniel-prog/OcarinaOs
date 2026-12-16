@@ -12,6 +12,11 @@
 #define VIRTIO_ID_GPU     16
 #define VIRTIO_ID_SOUND   25
 
+/* Common configuration registers (virtio 1.2 section 4.1.4.3) used outside the transport too. */
+#define VIRTIO_COMMON_DEVICE_FEATURE_SELECT 0x00
+#define VIRTIO_COMMON_DEVICE_STATUS         0x14
+#define VIRTIO_STATUS_ACKNOWLEDGE           1
+
 /* A virtio driver's ID table: virtio device IDs ending with 0. */
 typedef uint32_t virtio_device_id_t;
 
@@ -19,6 +24,8 @@ extern bus_type_t virtio_bus_type;
 
 /* Registers the virtio bus and the virtio-pci driver, which adds a virtioN device below each virtio PCI function. */
 void virtio_bus_initialize(void);
+/* Physical address of the function's common configuration, without mapping it or probing BAR sizes; 0 when absent. */
+uint64_t virtio_pci_common_configuration_address(const pci_device_t *pci_device);
 /* The PCI function behind a virtioN device. */
 static inline const pci_device_t *virtio_pci_device_of(const device_t *device) { return pci_device_of(device->parent); }
 #define VIRTQUEUE_DESCRIPTOR_NEXT   1

@@ -176,3 +176,11 @@ qemu-system-x86_64 -machine q35 -m 1G -cdrom ocarina.iso -serial stdio -monitor 
     -drive file=disk.img,if=none,id=usbdisk,format=raw -device usb-storage,bus=xhci.0,drive=usbdisk
 # then in the monitor: device_del keyboard, device_add usb-kbd,bus=xhci.0, sendkey a, mouse_move 10 10
 ```
+
+## Isochronous streams
+
+The xHCI streaming path queues periodic packets, delivers completions in order and
+cancels outstanding transfers on stop or disconnect. Run `make iso` followed by
+`bash tools/test/usb_stream.sh` for QEMU usb-audio OUT. The test crosses the transfer
+ring twice, checks stop, a short packet and underrun, and unplugs the device under load.
+It does not validate IN streams on real devices, a USB audio class driver or a webcam.

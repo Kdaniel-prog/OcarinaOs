@@ -25,13 +25,13 @@ model, PCI or USB ID, firmware and result in the [hardware checklist](hardware-t
 | Display | VirtIO-GPU 3D: Venus (Vulkan) | ✅ | Mesa's Venus ICD renders and reads back a Vulkan triangle in step 13; host needs QEMU 9.2+ with `venus=true` and virglrenderer 1.0+ built with Venus and its render server (`virgl_render_server`) |
 | Display | Firmware DRM/KMS | ✅ | QEMU standard VGA, fixed XRGB8888 boot mode, dumb buffers, dirty rectangles, page flips and console restore. No render node. |
 | Display | Mesa software rendering | ✅ | Optional live graphics ISO, llvmpipe GLES and Lavapipe Vulkan. Run `make test-graphics`. |
-| Display | AMD Radeon, NVIDIA GeForce, Intel graphics | ❌ | Native accelerated drivers are missing. The firmware framebuffer can still display pixels. See "GPU drivers" below. |
+| Display | AMD Radeon, NVIDIA GeForce, Intel graphics | ❌ | Native accelerated drivers are missing. The firmware framebuffer can still display pixels. The GPU test profiles identify the card and check its configuration space, BARs, MMIO and MSI-X, but have not run on a real card yet ([drivers/gpu-testing.md](drivers/gpu-testing.md#compatibility-matrix)). See "GPU drivers" below. |
 | Network | Network interface layer (`kernel/net/core/network_interface`) | ✅ | drivers register send/poll/link callbacks; the stack binds to the first interface with link. Details: [drivers/network.md](drivers/network.md) |
 | Network | Intel e1000 (8254x, QEMU default) | ✅ | DHCP lease verified in tests |
 | Network | Intel e1000e (82574L, QEMU `e1000e`) | ✅ | ARP round trip verified in tests |
 | Network | virtio-net (modern virtio-pci) | ✅ | ARP round trip verified in tests |
 | Network | Realtek RTL8139 | ✅ | ARP round trip verified in tests |
-| Network | Intel I217/I218/I219 (e1000e, PCH) | ⚠️ | written, untested: no ULP/LANPHYPC handling yet, see [drivers/network.md](drivers/network.md) |
+| Network | Intel I217/I218/I219 (e1000e, PCH) | ⚠️ | PHY, ULP exit and LANPHYPC implemented, physical verification pending, see [drivers/network.md](drivers/network.md) |
 | Network | Realtek RTL8111/8168/8125 (r8169 family) | ⚠️ | written to the Linux r8169 layout, untested (QEMU can't emulate it) |
 | Network | Intel I225/I226 (igc) | ⚠️ | written to the Linux igc layout, untested (QEMU can't emulate it) |
 | Network | Wi-Fi (Intel AX2xx etc.) | 🟡 | default kernel: detection only. Linux-compat ISO: upstream cfg80211 + mac80211 run, `mac80211_hwsim` radios register, `hostapd` and `wpa_supplicant` associate them with WPA2-PSK (CCMP) and WPA3-SAE (GCMP), DHCP and ping cross the link, `regulatory.db` loads (smoke step 14); Realtek `rtw88` (RTL8822CE) and `rtw89` (RTL8852AE) are linked and register their PCI drivers (untested on real cards); Intel `iwlwifi` and MediaTek `mt76` (MT7921E) are linked and register their PCI drivers (linked, untested on real hardware: QEMU has no such device) (H7, [plan](drivers/linux-driver-compatibility.md#stage-3-wi-fi)) |
@@ -41,6 +41,7 @@ model, PCI or USB ID, firmware and result in the [hardware checklist](hardware-t
 | Storage | AHCI (SATA) | ✅ | HBA reset, READ/WRITE DMA EXT, interrupt-driven. No ATAPI, no NCQ |
 | Storage | NVMe | ✅ | admin queues + one I/O queue pair, PRP lists, interrupt-driven; a timed-out command resets the controller and is retried (`make test` step 17). **The norm on real PCs** |
 | Storage | virtio-blk | ✅ | modern virtio-pci transport, one interrupt-driven queue |
+| Input | Intel LPSS / DesignWare I2C | 🟡 | [HID descriptor diagnostic](drivers/i2c.md) and host transfer checks. Physical hardware and input reports pending. |
 | Input | PS/2 keyboard + mouse | ✅ | |
 | Input | USB HID boot keyboard + mouse | ✅ | verified in tests (`usb-kbd`, `usb-mouse`); feeds the PS/2 input path and `/dev/input/event*`. No autorepeat or LEDs yet |
 | Input | USB gamepads, joysticks, tablets, other report-protocol HID | ✅ | HID report descriptor parser, one `/dev/input/eventN` per device with EV_ABS absinfo; `usb-tablet` in `make test` step 11, joystick mapping by a boot self-test. Xbox pads (xpad) are INP-2. See [drivers/input.md](drivers/input.md) |
@@ -48,7 +49,7 @@ model, PCI or USB ID, firmware and result in the [hardware checklist](hardware-t
 | USB | Mass storage (Bulk-Only + SCSI) | ✅ | QEMU tested a 3 TiB disk with READ/WRITE(10/16), late device nodes and hot-unplug (`tools/test/usb_large_disk.sh`). Bulk-Only reset recovery in step 17. One LUN, no UAS. |
 | Audio | Intel HDA | ✅ | every controller and codec (one card per codec, analog cards before HDMI-only ones), CORB/RIRB, widget graph walk, BDL playback + capture DMA, period interrupts over MSI or INTx, mixer controls. ALSA `/dev/snd` (controlC<n>, pcmC<n>D0p/c, timer); two controllers play in `make test` step 17. HDMI audio setup (ELD, infoframes) is missing ([drivers/audio.md](drivers/audio.md)) |
 | Audio | virtio-snd | ✅ | PCM playback + capture through the same ALSA nodes, MSI-X; `make test` step 11 ([drivers/audio.md](drivers/audio.md)) |
-| Audio | Analog microphone on an HDA codec | 🟡 | QEMU checks capture DMA position on silence. Verify input routing, signal and gain on a real codec. Automatic jack switching is open (PERIPH-3). |
+| Audio | Analog microphone on an HDA codec | 🟡 | QEMU checks capture DMA position on silence. Verify input routing, signal and gain on a real codec. Jack routing implemented, physical validation pending. |
 | Audio | USB microphones, headsets and DACs | ❌ | USB Audio Class 1/2 is pending (PERIPH-3). |
 | Video | USB webcams | ❌ | USB Video Class and V4L2 capture through `/dev/video*` are pending (PERIPH-2). |
 | Printing | USB and network printers | ❌ | USB printer class, IPP-over-USB and userspace printing through CUPS are pending (PERIPH-1). |
@@ -82,6 +83,7 @@ No GPU driver means no games on real PCs: the biggest risk of the project. It is
    software GLES and Vulkan for applications. Offscreen triangle readback is verified. DXVK remains unverified.
 2. **Hardware lab first (GPU-0):** WSL2 cannot pass a GPU through. A Linux PC with an IOMMU and a cheap AMD card boots
    OcarinaOs in QEMU with VFIO passthrough, so real-GPU tests run automatically; bare-metal USB boots log over the network.
+   The test ISO, QEMU profiles and passthrough steps (including the RX 9070) are in [drivers/gpu-testing.md](drivers/gpu-testing.md).
 3. **Upstream DRM core in the shim, tested in QEMU (GPU-1):** run Linux's DRM core, TTM, dma-buf, dma-fence and
    drm_sched, plus Linux's own `virtio_gpu` driver, through the compatibility layer. This proves the whole DRM surface
    without real hardware; then each GPU driver only adds its own APIs. One DRM implementation remains afterwards.

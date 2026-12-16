@@ -11,6 +11,9 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/hal/bus/pci_bus.c \
             kernel/hal/bus/virtio.c \
             kernel/drivers/gpu/virtio/virtio_gpu.c \
+            kernel/drivers/gpu/gpu_identification.c \
+            kernel/drivers/gpu/gpu_self_test.c \
+            kernel/drivers/gpu/gpu_synthetic_test.c \
             kernel/drm/drm.c \
             kernel/drm/drm_gem.c \
             kernel/drm/drm_mode.c \
@@ -35,7 +38,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/hal/platform/acpi.c \
             kernel/hal/platform/acpi_interpreter.c \
             kernel/hal/platform/acpi_pci_routing.c \
-            kernel/hal/platform/acpi_bus.c \
+            kernel/hal/platform/acpi_bus.c kernel/drivers/i2c/i2c_core.c kernel/drivers/i2c/i2c_hid.c kernel/drivers/i2c/i2c_acpi.c kernel/drivers/i2c/designware.c kernel/drivers/i2c/intel_lpss.c \
             kernel/hal/platform/acpi_embedded_controller.c \
             kernel/hal/platform/acpi_events.c \
             kernel/hal/platform/acpi_power_supply.c \
@@ -68,7 +71,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/drivers/audio/sound_control.c \
             kernel/drivers/audio/sound_timer.c \
             kernel/drivers/audio/virtio_sound.c \
-            kernel/drivers/audio/hda.c \
+            kernel/drivers/audio/hda.c kernel/drivers/audio/hda_route.c \
             kernel/drivers/storage/ata.c \
             kernel/drivers/storage/ahci.c \
             kernel/drivers/storage/nvme.c \
