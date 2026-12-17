@@ -90,7 +90,7 @@ ubsan-iso:
 	$(MAKE) UBSAN=1 $(UBSAN_ISO)
 
 $(UBSAN_ISO): $(KERNEL)
-	cp -r iso/boot iso/lib iso/userspace iso/services $(UBSAN_STAGE)/
+	find iso -mindepth 1 -maxdepth 1 ! -name kernel -exec cp -r {} $(UBSAN_STAGE)/ \;   # everything but the kernel, which the sanitized build provides
 	$(call iso_add_test_service,$(UBSAN_STAGE))
 	$(call iso_create,$(UBSAN_STAGE),$@)
 	@echo "[ISO] $@ ready."
