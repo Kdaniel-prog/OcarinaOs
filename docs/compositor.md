@@ -81,8 +81,8 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
 checked by sha256 and unpacked into the ignored `third_party/harfbuzz/` and `third_party/inter/` by
 `tools/fetch_release.sh` (cached in `~/.cache/ocarina-os/releases`). The build host needs `libwayland-dev`,
 `wayland-protocols`, `libpixman-1-dev`, `libxkbcommon-dev` and `libfreetype-dev` (Ubuntu 24.04 packages) and `g++`.
-The release ISO carries `/usr/bin/ocarina-compositor`, `/usr/bin/ocarina-setup` (the `setup` service, `after=compositor`,
-restarted while the compositor is not listening yet), the toolkit and its libraries as `lib:` boot modules, the font,
+The release ISO carries `/usr/bin/ocarina-compositor` (it tells init it is ready once its socket listens, `ready=notify` in
+[init.md](init.md)), `/usr/bin/ocarina-setup` (the `setup` service, `after=compositor`), the toolkit and its libraries as `lib:` boot modules, the font,
 the keymap, the icon pack, the logo, and the licence texts of the icons, the font and HarfBuzz in
 `/usr/share/licenses/` (files on the ISO, not modules). `make iso-wayland-test` adds the test client as a service
 (`ocarina-wayland-test.iso`), which `make test` step 29 boots ([testing.md](testing.md)).

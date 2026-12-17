@@ -2,12 +2,23 @@
 #include "compositor.h"
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
+#include <unistd.h>
 
 uint32_t compositor_time_milliseconds(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint32_t)(now.tv_sec * 1000 + now.tv_nsec / 1000000);
+}
+
+/* Tells init that clients can connect now (ready=notify, docs/init.md). */
+static void readiness_notify(void) {
+    const char *descriptor_text = getenv("OCARINA_READY_FD");
+    if (!descriptor_text) return;
+    int descriptor = atoi(descriptor_text);
+    if (write(descriptor, "\n", 1) != 1) fprintf(stderr, "[wayland] cannot tell init that the socket is ready\n");
+    close(descriptor);
 }
 
 static int stop_requested(int signal_number, void *data) {
@@ -33,6 +44,7 @@ int main(void) {
     const char *socket_name = wl_display_add_socket_auto(compositor.display);
     if (!socket_name) { fprintf(stderr, "[wayland] cannot create the socket in $XDG_RUNTIME_DIR\n"); return 1; }
     fprintf(stderr, "[wayland] listening on %s\n", socket_name);
+    readiness_notify();
     wl_display_run(compositor.display);
     wl_display_destroy(compositor.display);   /* removes the socket and its lock file */
     return 0;

@@ -11,11 +11,12 @@ whose command line starts with `/` is installed at that absolute path in the ram
 `/etc/ocarina/services/<name>`).
 
 ## What init does
-1. Blocks `SIGCHLD` and `SIGTERM` and handles both with `rt_sigtimedwait`, so it sleeps in the kernel when idle
-   (no polling, no timer when no restart is pending).
+1. Blocks `SIGCHLD` and `SIGTERM` and reads both from a `signalfd`; one `ppoll` waits for them and for the readiness pipes
+   (below), so it sleeps in the kernel when idle (no polling, no timer when no restart is pending).
 2. Creates `/run/ocarina` and makes `/tmp` mode `1777`.
 3. Reads every file in `/etc/ocarina/services/` (at most 16) and starts them in name order, but never before the
-   services named in their `after=` line have started. A dependency cycle never starts.
+   services named in their `after=` line are ready: a service is ready when it has started, or, with `ready=notify`, when
+   it has written a line to the readiness pipe. A dependency cycle never starts.
 4. Each service runs in its own session (`setsid`) with an empty signal mask and the environment
    `XDG_RUNTIME_DIR=/tmp HOME=/ PATH=/usr/bin:/bin`. Its PID is written to `/run/ocarina/<name>.pid` and removed when
    it exits. Serial log lines: `[init] started <name> (pid N)`, `[init] <name> exited with status N` or
@@ -33,7 +34,8 @@ One file per service in `distribution/boot/services/`, installed as `/etc/ocarin
 | Key | Meaning |
 |-----|---------|
 | `command=` | Absolute path and up to 7 arguments, separated by spaces (required) |
-| `after=` | Up to 4 service names that must have started first |
+| `after=` | Up to 4 service names that must be ready first |
+| `ready=notify` | Ready only once it says so (like s6's `notification-fd` and systemd's `Type=notify`): it gets a pipe as descriptor 3 and `OCARINA_READY_FD=3`, and writes one line there when it serves; init logs `[init] <name> is ready`. Each run gets a new pipe |
 | `restart=` | `never` (default), `on-failure` (exit status not 0, or killed by a signal), `always` |
 | `oom_protect=yes` | The OOM killer never picks it (`oom_score_adj` -1000) |
 | `description=` | Text the splash shows when the service starts, for example `Starting the desktop` |
@@ -41,8 +43,8 @@ One file per service in `distribution/boot/services/`, installed as `/etc/ocarin
 | `display=yes` | Takes over the screen: starts only after the splash has exited |
 
 Shipped services: `splash` (`progress=yes`), `hello`, `drm_test`, `alsa_test`, `uevent_test` (run once), `compositor`
-(`/usr/bin/ocarina-compositor`, `restart=always`, `display=yes`, [compositor.md](compositor.md)), `setup` (`/usr/bin/ocarina-setup`,
-`after=compositor`, `restart=on-failure`: it exits while the compositor's socket is not there yet); `installer` (idle unless the
+(`/usr/bin/ocarina-compositor`, `restart=always`, `display=yes`, `ready=notify` once its Wayland socket listens, [compositor.md](compositor.md)),
+`setup` (`/usr/bin/ocarina-setup`, `after=compositor`, `restart=on-failure`); `installer` (idle unless the
 boot entry has `ocarina.install=`, [installer.md](installer.md)).
 
 ## Boot splash

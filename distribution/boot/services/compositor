@@ -1,5 +1,6 @@
 command=/usr/bin/ocarina-compositor
 restart=always
+ready=notify
 oom_protect=yes
 description=Starting the desktop
 display=yes

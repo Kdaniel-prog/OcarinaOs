@@ -19,8 +19,13 @@
 #define EXECUTE_FAILED_STATUS    127
 #define SPLASH_HANDOFF_TIME      (2 * NANOSECONDS_PER_SECOND)   /* a splash still running then is killed */
 #define PROGRESS_LINE_LENGTH     128
+#define READY_DESCRIPTOR         3      /* ready=notify: the service writes one line here once it serves (s6 notification-fd) */
+#define NO_DESCRIPTOR            (-1)
+#define SIGNAL_INFORMATION_SIZE  128    /* struct signalfd_siginfo */
 
 #define SYS_rt_sigprocmask  14
+#define SYS_ppoll           271
+#define SYS_signalfd4       289
 #define SYS_dup2            33
 #define SYS_fork            57
 #define SYS_execve          59
@@ -48,6 +53,7 @@
 #define SIGNAL_CHILD        17
 #define SIGNAL_MASK_SET     2    /* SIG_SETMASK */
 #define WAIT_NO_HANG        1
+#define POLL_INPUT          0x0001
 #define CLOCK_MONOTONIC     1
 #define REBOOT_MAGIC        0xFEE1DEAD
 #define REBOOT_MAGIC_SECOND 672274793
@@ -68,7 +74,10 @@ typedef struct service {
     int              takes_display;  /* display=yes: starts only once the splash has left the screen */
     const char      *description;    /* shown on the splash when the service starts */
     int32_t          pid;            /* 0 while not running */
-    int              started;        /* ran at least once: services listing it in after= may start */
+    int              started;        /* ran at least once */
+    int              notifies_ready; /* ready=notify: dependants wait for its line on READY_DESCRIPTOR */
+    int              ready;          /* services listing it in after= may start */
+    int              ready_descriptor;   /* init's end of the readiness pipe while waiting, else NO_DESCRIPTOR */
     uint64_t         started_at;
     uint64_t         restart_delay;
     uint64_t         restart_at;     /* 0 = no restart pending */
@@ -88,6 +97,8 @@ static int service_count;
 static int shutting_down;
 static boot_progress_t boot_progress = { NULL, -1, -1, 0, 0 };
 static char *const service_environment[] = { "XDG_RUNTIME_DIR=/tmp", "HOME=/", "PATH=/usr/bin:/bin", NULL };
+static char *const notifying_environment[] = { "XDG_RUNTIME_DIR=/tmp", "HOME=/", "PATH=/usr/bin:/bin", "OCARINA_READY_FD=3", NULL };
+static int signal_descriptor = NO_DESCRIPTOR;
 
 /* ── Small helpers ─────────────────────────────────────────────────────── */
 
@@ -149,6 +160,8 @@ static void service_parse_line(service_t *service, char *line) {
         service->out_of_memory_protected = 1;
     } else if (str_eq(line, "progress=yes")) {
         service->draws_progress = 1;
+    } else if (str_eq(line, "ready=notify")) {
+        service->notifies_ready = 1;
     } else if (str_eq(line, "display=yes")) {
         service->takes_display = 1;
     } else if (text_starts_with(line, "description=")) {
@@ -190,6 +203,7 @@ static void service_load(const char *name) {
     service_parse(service);
     if (!service->arguments[0]) { log_text("[init] "); log_text(name); log_text(": no command=, ignored\n"); return; }
     service->restart_delay = RESTART_DELAY_FIRST;
+    service->ready_descriptor = NO_DESCRIPTOR;
     service_count++;
 }
 
@@ -267,13 +281,14 @@ static void out_of_memory_protect_self(void) {
     sc1(SYS_close, descriptor);
 }
 
-static void child_execute(const service_t *service) {
+static void child_execute(const service_t *service, int ready_write) {
     if (service->out_of_memory_protected) out_of_memory_protect_self();
     if (service->draws_progress) sc2(SYS_dup2, boot_progress.pipe_read, 0);
+    if (ready_write != NO_DESCRIPTOR) sc2(SYS_dup2, ready_write, READY_DESCRIPTOR);   /* dup2 drops close-on-exec */
     uint64_t empty_mask = 0;
     sc4(SYS_rt_sigprocmask, SIGNAL_MASK_SET, &empty_mask, 0, sizeof(empty_mask));
     sc0(SYS_setsid);
-    sc3(SYS_execve, service->arguments[0], service->arguments, service_environment);
+    sc3(SYS_execve, service->arguments[0], service->arguments, ready_write != NO_DESCRIPTOR ? notifying_environment : service_environment);
     log_text("[init] cannot execute "); log_text(service->arguments[0]); log_text("\n");
     sys_exit(EXECUTE_FAILED_STATUS);
 }
@@ -336,9 +351,21 @@ static int display_held(const service_t *service) {
     return service->takes_display && boot_progress.splash;
 }
 
+/* A fresh readiness pipe for each run; returns the write end for the child, or NO_DESCRIPTOR. */
+static int readiness_pipe_open(service_t *service) {
+    int descriptors[2];
+    if (!service->notifies_ready || sc2(SYS_pipe2, descriptors, OPEN_CLOSE_ON_EXECUTE) < 0) return NO_DESCRIPTOR;
+    if (service->ready_descriptor != NO_DESCRIPTOR) sys_close(service->ready_descriptor);
+    service->ready_descriptor = descriptors[0];
+    return descriptors[1];
+}
+
 static void service_start(service_t *service, uint64_t now) {
+    int ready_write = readiness_pipe_open(service);
     int32_t pid = (int32_t)sc0(SYS_fork);
-    if (pid == 0) child_execute(service);
+    if (pid == 0) child_execute(service, ready_write);
+    if (ready_write != NO_DESCRIPTOR) sys_close(ready_write);
+    if (ready_write == NO_DESCRIPTOR) service->ready = 1;   /* no readiness pipe: the start is the readiness */
     if (pid < 0) { service->restart_at = now + service->restart_delay; return; }
     log_text(service->started ? "[init] restarted " : "[init] started ");
     log_text(service->name); log_text(" (pid "); log_number(pid); log_text(")\n");
@@ -350,21 +377,21 @@ static void service_start(service_t *service, uint64_t now) {
     boot_progress_report(service);
 }
 
-static int dependencies_started(const service_t *service) {
+static int dependencies_ready(const service_t *service) {
     for (int index = 0; index < service->dependency_count; index++) {
         service_t *dependency = service_find_by_name(service->dependency_names[index]);
-        if (dependency && !dependency->started) return 0;
+        if (dependency && !dependency->ready) return 0;
     }
     return 1;
 }
 
-/* Starts every service whose after= list has started, until nothing changes; cycles never start. */
+/* Starts every service whose after= list is ready, until nothing changes; cycles never start. */
 static void services_start_ready(uint64_t now) {
     for (int progress = 1; progress; ) {
         progress = 0;
         for (int index = 0; index < service_count; index++) {
             service_t *service = &services[index];
-            if (service->started || display_held(service) || !dependencies_started(service)) continue;
+            if (service->started || display_held(service) || !dependencies_ready(service)) continue;
             service_start(service, now);
             progress |= service->started;
         }
@@ -431,6 +458,40 @@ static int signal_wait(uint64_t mask, uint64_t deadline) {
     return signal > 0 ? (int)signal : 0;
 }
 
+/* A line on a readiness pipe marks the service ready; end of file (it exited first) only closes the pipe. */
+static void readiness_read(service_t *service) {
+    char line[PROGRESS_LINE_LENGTH];
+    int64_t length = sys_read(service->ready_descriptor, line, sizeof(line));
+    if (length > 0 && !service->ready) {
+        service->ready = 1;
+        log_text("[init] "); log_text(service->name); log_text(" is ready\n");
+    }
+    if (length > 0 && length < (int64_t)sizeof(line)) return;
+    sys_close(service->ready_descriptor);
+    service->ready_descriptor = NO_DESCRIPTOR;
+}
+
+typedef struct { int descriptor; int16_t events, returned_events; } poll_entry_t;
+
+/* Sleeps until a handled signal, a readiness line or the deadline (0 = none); returns the signal or 0. */
+static int event_wait(uint64_t deadline) {
+    poll_entry_t entries[SERVICE_LIMIT + 1] = { { signal_descriptor, POLL_INPUT, 0 } };
+    service_t *owners[SERVICE_LIMIT + 1] = { NULL };
+    int count = 1;
+    for (int index = 0; index < service_count; index++) {
+        if (services[index].ready_descriptor == NO_DESCRIPTOR) continue;
+        owners[count] = &services[index];
+        entries[count++] = (poll_entry_t){ services[index].ready_descriptor, POLL_INPUT, 0 };
+    }
+    uint64_t now = monotonic_nanoseconds(), remaining = deadline > now ? deadline - now : 0;
+    time_value_t timeout = { (int64_t)(remaining / NANOSECONDS_PER_SECOND), (int64_t)(remaining % NANOSECONDS_PER_SECOND) };
+    if (sc5(SYS_ppoll, entries, count, deadline ? &timeout : NULL, NULL, 0) <= 0) return 0;
+    for (int index = 1; index < count; index++) if (entries[index].returned_events) readiness_read(owners[index]);
+    uint32_t information[SIGNAL_INFORMATION_SIZE / sizeof(uint32_t)];
+    if (!entries[0].returned_events || sys_read(signal_descriptor, information, sizeof(information)) != SIGNAL_INFORMATION_SIZE) return 0;
+    return (int)information[0];
+}
+
 /* SIGTERM to every process, SIGKILL to what is left after the grace time, then sync and power off. */
 static void __attribute__((noreturn)) system_shutdown(void) {
     log_text("[init] shutting down\n");
@@ -462,6 +523,7 @@ void init_main(void) __attribute__((noreturn));   /* entry from start.asm */
 void init_main(void) {
     uint64_t handled = SIGNAL_BIT(SIGNAL_CHILD) | SIGNAL_BIT(SIGNAL_TERMINATE);
     sc4(SYS_rt_sigprocmask, SIGNAL_MASK_SET, &handled, 0, sizeof(handled));
+    signal_descriptor = (int)sc4(SYS_signalfd4, NO_DESCRIPTOR, &handled, sizeof(handled), OPEN_CLOSE_ON_EXECUTE);
     runtime_directories_create();
     services_load();
     uint64_t now = monotonic_nanoseconds();
@@ -469,7 +531,7 @@ void init_main(void) {
     services_start_ready(now);
     boot_progress_finish(now);
     for (;;) {
-        int signal = signal_wait(handled, next_wake_time());
+        int signal = signal_descriptor >= 0 ? event_wait(next_wake_time()) : signal_wait(handled, next_wake_time());
         if (signal == SIGNAL_TERMINATE) system_shutdown();
         now = monotonic_nanoseconds();
         children_reap(now);
