@@ -1136,11 +1136,14 @@ static int io_measure(const char *const *groups, int group_count, const char *di
         measured &= pipe2(reports[index], O_CLOEXEC) == 0 && pipe2(starts[index], O_CLOEXEC) == 0;
         readers[index] = measured ? fork() : -1;
         if (readers[index] == 0) io_reader_child(groups[index], disk_path, reports[index][1], starts[index][0]);
+        if (measured) { close(reports[index][1]); close(starts[index][0]); }
     }
     for (int index = 0; index < group_count; index++) measured &= readers[index] > 0 && write(starts[index][1], "g", 1) == 1;
     for (int index = 0; index < group_count; index++) {
         measured &= read(reports[index][0], &bytes[index], sizeof(bytes[index])) == (ssize_t)sizeof(bytes[index]);
         measured &= child_exit_code(readers[index]) == 0;
+        close(reports[index][0]);
+        close(starts[index][1]);
     }
     return measured;
 }
@@ -1707,7 +1710,6 @@ static void test_cgroup_inotify(void) {
 #define MEMORY_MEGABYTE          (1L << 20)
 #define MEMORY_SLACK_BYTES       (384L << 10)   /* stack and heap pages a worker touches besides its mapping */
 #define MEMORY_SETTLE_POLLS      200
-#define MEMORY_DESCRIPTOR_LIMIT  64
 #define MEMORY_FILE_COUNT        3
 #define MEMORY_HIGH_THROTTLE_NANOSECONDS 80000000L
 #define MEMORY_HIGH_BYTES        (3L << 19)
@@ -1719,10 +1721,17 @@ typedef struct memory_job { const char *group; const char *file; size_t bytes; }
 
 typedef struct memory_pipes { int report[2], hold[2]; } memory_pipes_t;
 
+/* Closes every descriptor above stderr except the two kept ones, however high the parent's descriptors have grown. */
+static void descriptors_close_except(int first_kept, int second_kept) {
+    int lower = first_kept < second_kept ? first_kept : second_kept, upper = first_kept < second_kept ? second_kept : first_kept;
+    if (lower > STDERR_FILENO + 1) close_range(STDERR_FILENO + 1, lower - 1, 0);
+    if (upper > lower + 1) close_range(lower + 1, upper - 1, 0);
+    close_range(upper + 1, ~0U, 0);
+}
+
 static void memory_worker_child(const memory_job_t *job, const memory_pipes_t *pipes) {
     char path[300], verdict = 'N', ignored;
-    for (int descriptor = STDERR_FILENO + 1; descriptor < MEMORY_DESCRIPTOR_LIMIT; descriptor++)   /* the pipe ends of the parent and of earlier workers: the hold pipe must see EOF when the parent lets go */
-        if (descriptor != pipes->report[1] && descriptor != pipes->hold[0]) close(descriptor);
+    descriptors_close_except(pipes->report[1], pipes->hold[0]);   /* the parent's pipe ends: the hold pipe must see EOF when the parent lets go */
     snprintf(path, sizeof(path), "%s/cgroup.procs", job->group);
     int file = job->file ? open(job->file, O_RDONLY | O_CLOEXEC) : -1;
     int joined = text_write(path, "0") == 0 && (!job->file || file >= 0);

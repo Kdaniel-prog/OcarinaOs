@@ -149,11 +149,19 @@ static int memory_reclaimable(uint32_t owner, reclaim_scope_t *scope) {
 static uint64_t *usage_of(cgroup_t *level, int swap) { return swap ? &level->memory.swap_usage : &level->memory.usage; }
 
 /* Adds one page or swap slot to cgroup and every ancestor but the root; NULL, or the level whose limit it would pass (nothing is charged then). */
+/* An atomic maximum: concurrent charges never lower the peak another CPU has just raised. */
+static void peak_raise(uint64_t *peak, uint64_t usage) {
+    uint64_t seen = load(peak);
+    while (usage > seen && !__atomic_compare_exchange_n(peak, &seen, usage, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
 static cgroup_t *chain_charge(cgroup_t *cgroup, int swap) {
     cgroup_t *level = cgroup;
     for (; level->parent; level = level->parent) {
         uint64_t limit = swap ? level->memory.swap_maximum : level->memory.maximum;
-        if (__atomic_add_fetch(usage_of(level, swap), 1, __ATOMIC_SEQ_CST) > limit) break;
+        uint64_t usage = __atomic_add_fetch(usage_of(level, swap), 1, __ATOMIC_SEQ_CST);
+        if (usage > limit) break;
+        if (!swap) peak_raise(&level->memory.peak, usage);
     }
     if (!level->parent) return NULL;
     for (cgroup_t *undo = cgroup;; undo = undo->parent) {
@@ -177,8 +185,6 @@ static uint64_t *tag_counter(cgroup_t *level, memory_tag_t tag) {
 static void charge_record(cgroup_t *cgroup, memory_tag_t tag) {
     for (cgroup_t *level = cgroup; level->parent; level = level->parent) {
         add(tag_counter(level, tag), 1);
-        uint64_t usage = load(&level->memory.usage);
-        if (usage > load(&level->memory.peak)) __atomic_store_n(&level->memory.peak, usage, __ATOMIC_RELAXED);
         protection_refresh(level);
     }
     add(&cgroup->memory.own_charges, 1);

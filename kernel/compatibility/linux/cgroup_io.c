@@ -16,6 +16,8 @@
 #define HWEIGHT_ONE         (1u << 16)   /* a share of the whole disk, fixed point */
 #define REQUEST_COST_BASE   4096         /* bytes a request costs besides its data: the command and seek overhead */
 #define IDLE_NANOSECONDS    8000000      /* how long a disk waits for the cgroup that is entitled to the next request (Linux BFQ slice_idle) */
+#define LINGER_NANOSECONDS  IDLE_NANOSECONDS   /* a flow stays in the weight sums this long after its last request */
+#define LINGER_SLOTS        16           /* lingering flows per disk; a flow that finds no slot leaves the sums at once */
 
 static const char *const limit_keys[LIMIT_COUNT] = { "rbps", "wbps", "riops", "wiops" };
 
@@ -62,7 +64,10 @@ static cgroup_io_entry_t *entry_obtain(cgroup_io_t *io, uint32_t device) {
     return entry;
 }
 
+static void lingering_forget(cgroup_t *cgroup);
+
 void cgroup_io_release(cgroup_t *cgroup) {
+    lingering_forget(cgroup);
     kfree(cgroup->io.entries);
     cgroup->io = (cgroup_io_t){ .default_weight = IO_WEIGHT_DEFAULT };
 }
@@ -125,6 +130,12 @@ typedef struct io_request {
     int                  admitted;
 } io_request_t;
 
+/* A flow whose last request finished less than LINGER_NANOSECONDS ago; it holds one active reference, not a cgroup reference. */
+typedef struct io_linger {
+    cgroup_t *cgroup;
+    uint64_t  until;
+} io_linger_t;
+
 /* The state of one disk: the request being served and the queue of the others, smallest start tag first. */
 typedef struct io_disk {
     uint32_t        disk_number;
@@ -135,7 +146,9 @@ typedef struct io_disk {
     cgroup_t       *service_cgroup;
     cgroup_t       *reserved_cgroup;   /* the disk idles for this cgroup's next request until reserved_until; compared, never dereferenced */
     uint64_t        reserved_until;
+    uint64_t        reserved_start;    /* the start tag the reserved cgroup's next request will get */
     balanced_tree_t waiting;
+    io_linger_t     lingering[LINGER_SLOTS];
 } io_disk_t;
 
 static io_disk_t *io_disks[BLOCK_DEVICE_MAXIMUM];   /* by registration order of the first request; blocks never leave the table */
@@ -202,6 +215,44 @@ static void flow_deactivate(cgroup_t *leaf, uint32_t disk_number) {
     }
 }
 
+/* Flows whose window has passed leave the weight sums. */
+static void lingering_expire(io_disk_t *disk, uint64_t now) {
+    for (uint32_t slot = 0; slot < LINGER_SLOTS; slot++) {
+        io_linger_t *linger = &disk->lingering[slot];
+        if (!linger->cgroup || now < linger->until) continue;
+        flow_deactivate(linger->cgroup, disk->disk_number);
+        linger->cgroup = NULL;
+    }
+}
+
+/* The finished request's flow stays active for a while, so a synchronous reader keeps its share between requests (Linux iocost keeps a cgroup active for a period). */
+static void flow_linger(io_disk_t *disk, cgroup_t *served, uint64_t now) {
+    io_linger_t *free_slot = NULL;
+    for (uint32_t slot = 0; slot < LINGER_SLOTS; slot++) {
+        io_linger_t *linger = &disk->lingering[slot];
+        if (linger->cgroup == served) {
+            linger->until = now + LINGER_NANOSECONDS;
+            flow_deactivate(served, disk->disk_number);
+            return;
+        }
+        if (!linger->cgroup && !free_slot) free_slot = linger;
+    }
+    if (!free_slot) { flow_deactivate(served, disk->disk_number); return; }
+    *free_slot = (io_linger_t){ served, now + LINGER_NANOSECONDS };
+}
+
+/* A cgroup being freed leaves every disk's lingering flows. */
+static void lingering_forget(cgroup_t *cgroup) {
+    for (uint32_t index = 0; index < BLOCK_DEVICE_MAXIMUM; index++) {
+        io_disk_t *disk = io_disks[index];
+        for (uint32_t slot = 0; disk && slot < LINGER_SLOTS; slot++) {
+            if (disk->lingering[slot].cgroup != cgroup) continue;
+            flow_deactivate(cgroup, disk->disk_number);
+            disk->lingering[slot].cgroup = NULL;
+        }
+    }
+}
+
 /* The share of the disk the leaf is entitled to now: the product of its fraction among the active siblings on each level. */
 static uint64_t hierarchical_weight(cgroup_t *leaf, uint32_t disk_number) {
     uint64_t share = HWEIGHT_ONE;
@@ -228,9 +279,9 @@ static void request_tag(io_request_t *request, const io_disk_t *disk, uint64_t b
     entry->virtual_finish = request->finish_tag;
 }
 
-/* The disk is idle for another cgroup's next request, which that cgroup's tags entitle it to go first. */
-static int disk_reserved_against(const io_disk_t *disk, const cgroup_t *cgroup, uint64_t now) {
-    return disk->reserved_cgroup && disk->reserved_cgroup != cgroup && now < disk->reserved_until;
+/* The disk is idle for another cgroup's next request, which that cgroup's tags entitle it to go before this one. */
+static int disk_reserved_against(const io_disk_t *disk, const io_request_t *request, uint64_t now) {
+    return disk->reserved_cgroup && disk->reserved_cgroup != request->cgroup && now < disk->reserved_until && disk->reserved_start <= request->start_tag;
 }
 
 /* The waiting request leaves the queue and takes the disk (the caller holds the request or the queue entry). */
@@ -245,7 +296,7 @@ static void request_wait(io_disk_t *disk, io_request_t *request) {
     while (!__atomic_load_n(&request->admitted, __ATOMIC_ACQUIRE)) {
         uint64_t now = system_timer_nanoseconds();
         int first = balanced_tree_first(&disk->waiting) == &request->node;
-        if (first && !disk->in_service && !disk_reserved_against(disk, request->cgroup, now)) {
+        if (first && !disk->in_service && !disk_reserved_against(disk, request, now)) {
             disk_dispatch(disk, request);
             return;
         }
@@ -259,10 +310,11 @@ static int weight_admit(linux_process_t *process, uint32_t disk_number, uint64_t
     io_disk_t *disk = leaf ? disk_obtain(disk_number) : NULL;
     if (!disk || !chain_prepare(leaf, disk_number)) return 0;
     io_request_t request = { .thread = sched_current(), .cgroup = leaf, .sequence = disk->next_sequence++ };
+    lingering_expire(disk, system_timer_nanoseconds());
     cgroup_get(leaf);
     flow_activate(leaf, disk_number);
     request_tag(&request, disk, bytes);
-    if (!disk->in_service && !disk_reserved_against(disk, leaf, system_timer_nanoseconds())) {
+    if (!disk->in_service && !disk_reserved_against(disk, &request, system_timer_nanoseconds())) {
         disk->reserved_cgroup = NULL;
         disk_serve(disk, &request);
         return 1;
@@ -272,26 +324,24 @@ static int weight_admit(linux_process_t *process, uint32_t disk_number, uint64_t
     return 1;
 }
 
-/* A request of a cgroup that is entitled to the next one (smaller tag than anything waiting) is expected within IDLE_NANOSECONDS. */
-static int served_expected_next(const io_request_t *waiting, uint64_t served_next_start, const cgroup_t *served) {
-    return waiting->cgroup != served && served_next_start < waiting->start_tag;
-}
-
-/* The request in service is done: the waiting request with the smallest start tag takes the disk, unless the cgroup just served is entitled to it. */
+/* The request in service is done: the waiting request with the smallest start tag takes the disk, unless the cgroup just served is entitled to it.
+   The disk always idles a moment for the served cgroup, so a synchronous reader is not overtaken while it prepares its next request (BFQ slice_idle). */
 static void weight_finish(uint32_t disk_number) {
     io_disk_t *disk = disk_obtain(disk_number);
     if (!disk || !disk->in_service) kernel_panic("unexpected I/O completion for disk %u", disk_number);
     cgroup_t *served = disk->service_cgroup;
-    flow_deactivate(served, disk_number);
-    uint64_t served_next_start = active_entry(&served->io, disk_number)->virtual_finish;
+    uint64_t now = system_timer_nanoseconds();
+    lingering_expire(disk, now);
+    flow_linger(disk, served, now);
     balanced_tree_node_t *first = balanced_tree_first(&disk->waiting);
     io_request_t *next = first ? BALANCED_TREE_ENTRY(first, io_request_t, node) : NULL;
     disk->in_service = 0;
+    disk->reserved_cgroup = served;
+    disk->reserved_until = now + IDLE_NANOSECONDS;
+    disk->reserved_start = active_entry(&served->io, disk_number)->virtual_finish;
     if (!next) {
         if (disk->service_finish > disk->virtual_time) disk->virtual_time = disk->service_finish;
-    } else if (served_expected_next(next, served_next_start, served)) {
-        disk->reserved_cgroup = served;
-        disk->reserved_until = system_timer_nanoseconds() + IDLE_NANOSECONDS;
+    } else if (disk_reserved_against(disk, next, now)) {
         sched_wake(next->thread);   /* it sleeps again, until the reservation lapses */
     } else {
         disk_dispatch(disk, next);
@@ -388,6 +438,17 @@ static int device_parse(char *word, uint32_t *device) {
     return -ENODEV;
 }
 
+/* A new weight counts at once for an active flow (a lingering reader may stay active for a long time). */
+static void active_weights_refresh(cgroup_t *cgroup) {
+    for (uint32_t index = 0; cgroup->parent && index < cgroup->io.entry_count; index++) {
+        cgroup_io_entry_t *entry = &cgroup->io.entries[index];
+        if (!entry->active_references) continue;
+        cgroup_io_entry_t *parent = active_entry(&cgroup->parent->io, entry->device);
+        parent->child_active_weight_sum = parent->child_active_weight_sum - entry->active_weight + entry_weight(cgroup, entry);
+        entry->active_weight = entry_weight(cgroup, entry);
+    }
+}
+
 /* Linux blkg_conf_prep: "default N", a bare N (the default), or "MAJOR:MINOR N" with "default" removing the override. */
 static int weight_write(cgroup_t *cgroup, char *command) {
     char *first = cgroup_word_take(&command), *second = cgroup_word_take(&command);
@@ -401,11 +462,12 @@ static int weight_write(cgroup_t *cgroup, char *command) {
     if (!is_default && (cgroup_parse_decimal(value_text, &weight) < 0 || weight < IO_WEIGHT_MINIMUM || weight > IO_WEIGHT_MAXIMUM)) return -EINVAL;
     if (!per_device) {
         cgroup->io.default_weight = is_default ? IO_WEIGHT_DEFAULT : (uint32_t)weight;
-        return 0;
+    } else {
+        cgroup_io_entry_t *entry = entry_obtain(&cgroup->io, device);
+        if (!entry) return -ENOMEM;
+        entry->weight = (uint32_t)weight;
     }
-    cgroup_io_entry_t *entry = entry_obtain(&cgroup->io, device);
-    if (!entry) return -ENOMEM;
-    entry->weight = (uint32_t)weight;
+    active_weights_refresh(cgroup);
     return 0;
 }
 
@@ -450,6 +512,7 @@ static void io_disable(cgroup_t *cgroup) {
         entry->bytes_read = entry->bytes_written = entry->operations_read = entry->operations_written = 0;
         for (uint32_t limit = 0; limit < LIMIT_COUNT; limit++) entry->maximum[limit] = CGROUP_LIMIT_MAXIMUM;
     }
+    active_weights_refresh(cgroup);
 }
 
 static const cgroup_file_t io_files[] = {
