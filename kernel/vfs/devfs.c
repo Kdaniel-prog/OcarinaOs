@@ -8,7 +8,6 @@
 #include "drm/drm.h"
 #include "mm/vmm.h"
 #include "mm/pmm.h"
-#include "core/kernel_services.h"
 #include "core/console.h"
 #include "mm/heap.h"
 #include "lib/random.h"
@@ -311,7 +310,6 @@ void devfs_kbd_push(uint16_t type, uint16_t code, int32_t value) {
     g_kbd_ring[g_kbd_tail].value     = value;
     g_kbd_tail = next;
     linux_wait_queue_wake_deferred(&keyboard_queue, POLLIN);
-    kernel_services_request(KERNEL_SERVICE_WAYLAND);
 }
 
 void devfs_mouse_push(uint16_t type, uint16_t code, int32_t value) {
@@ -324,7 +322,6 @@ void devfs_mouse_push(uint16_t type, uint16_t code, int32_t value) {
     g_mouse_ring[g_mouse_tail].value     = value;
     g_mouse_tail = next;
     linux_wait_queue_wake_deferred(&mouse_queue, POLLIN);
-    kernel_services_request(KERNEL_SERVICE_WAYLAND);
 }
 
 static int64_t evdev_read(volatile input_event_t *ring,

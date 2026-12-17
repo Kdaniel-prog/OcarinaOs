@@ -1,0 +1,2 @@
+command=/usr/bin/wayland_test
+after=compositor

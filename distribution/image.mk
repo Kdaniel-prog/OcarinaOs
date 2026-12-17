@@ -1,6 +1,6 @@
 # ── ISO ───────────────────────────────────────────────────────────────────────
 
-# glibc libraries to bundle (copied from WSL2 host at ISO build time)
+# glibc libraries to bundle (copied from the WSL2 host at ISO build time); the Wayland ones are in distribution/wayland.mk
 GLIBC_SRC := /lib/x86_64-linux-gnu
 GLIBC_LIBS := ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 libz.so.1
 
@@ -15,15 +15,24 @@ define iso_create
 	$(LIMINE_DIR)/limine bios-install $(2)
 endef
 
-iso: $(KERNEL) userspace
+iso: $(KERNEL) userspace $(WAYLAND_OUTPUTS)
 	@mkdir -p iso/boot/limine iso/userspace iso/lib/x86_64-linux-gnu
 	cp distribution/boot/limine.conf iso/boot/limine/
 	cp $(USER_HELLO_ELF)   iso/userspace/hello
 	cp $(USER_WINTEST_PE)  iso/userspace/wintest.exe
 	cp $(USER_MACTEST_BIN) iso/userspace/mactest
-	cp $(COMP_ELF)         iso/userspace/compositor
-	cp $(SETUP_ELF)        iso/userspace/setup
-	cp $(TERM_ELF)         iso/userspace/terminal
+	mkdir -p iso/usr/bin iso/usr/share/ocarina/keymaps iso/usr/share/fonts/inter
+	cp $(WAYLAND_COMPOSITOR_ELF) iso/usr/bin/ocarina-compositor
+	strip -o iso/usr/bin/ocarina-setup $(SETUP_ELF)
+	strip -o iso/lib/x86_64-linux-gnu/$(TOOLKIT_LIBRARY_NAME) $(TOOLKIT_LIBRARY)
+	cp $(KEYMAP_US)        iso/usr/share/ocarina/keymaps/us.xkb
+	cp $(ICON_PACK)        iso/usr/share/ocarina/icons.pack
+	cp $(LOGO_IMAGE)       iso/usr/share/ocarina/ocarina-logo.image
+	cp $(INTER_FONT)       iso/usr/share/fonts/inter/InterVariable.ttf
+	mkdir -p iso/usr/share/licenses/fluentui-system-icons iso/usr/share/licenses/inter iso/usr/share/licenses/harfbuzz
+	cp docs/design/icons/LICENSE-fluentui-system-icons.txt iso/usr/share/licenses/fluentui-system-icons/LICENSE.txt
+	cp $(INTER_DIRECTORY)/LICENSE.txt iso/usr/share/licenses/inter/LICENSE.txt
+	cp $(HARFBUZZ_DIRECTORY)/COPYING iso/usr/share/licenses/harfbuzz/COPYING
 	cp $(DRM_TEST_ELF)     iso/userspace/drm_test
 	cp $(ALSA_TEST_ELF)    iso/userspace/alsa_test
 	bash tools/fetch_busybox.sh iso/userspace/busybox
@@ -33,8 +42,8 @@ iso: $(KERNEL) userspace
 	cp $(UEVENT_TEST_ELF)  iso/userspace/uevent_test
 	cp $(INSTALLER_ELF)    iso/userspace/installer
 	cp $(LIMINE_DIR)/BOOTX64.EFI iso/boot/limine/
-	@echo "[LIBS] Copying glibc libraries..."
-	@for lib in $(GLIBC_LIBS); do \
+	@echo "[LIBS] Copying glibc and Wayland libraries..."
+	@for lib in $(GLIBC_LIBS) $(WAYLAND_LIBRARIES); do \
 		if [ -f "$(GLIBC_SRC)/$$lib" ]; then \
 			cp -L "$(GLIBC_SRC)/$$lib" "iso/lib/x86_64-linux-gnu/$$lib"; \
 			echo "  [LIBS] $$lib"; \

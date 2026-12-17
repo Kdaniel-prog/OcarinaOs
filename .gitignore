@@ -15,9 +15,6 @@
 /distribution/userspace/hello
 /distribution/userspace/mactest
 /distribution/userspace/wintest.exe
-/distribution/desktop/compositor/compositor
-/distribution/desktop/setup/setup
-/distribution/applications/terminal/terminal
 /distribution/userspace/drm_test/drm_test
 /distribution/userspace/alsa_test/alsa_test
 /distribution/services/init/init
@@ -32,6 +29,8 @@
 
 # Linux sources fetched at build time for the driver compatibility layer (never committed)
 /third_party/linux/
+/third_party/harfbuzz/
+/third_party/inter/
 
 # Temporary files (kept on B:, not on the system drive)
 /.tmp/
@@ -49,3 +48,5 @@ __pycache__/
 
 /build/
 /distribution/desktop/splash/splash
+/ocarina-wayland-test.iso
+/iso-wayland-test/

@@ -13,7 +13,8 @@ static void resource_destroy(struct wl_client *client, struct wl_resource *resou
 
 void window_damage(window_t *window) {
     surface_t *surface = window->surface;
-    if (window->mapped) output_damage_rectangle(surface->compositor, window->x, window->y, surface->width, surface->height);
+    pixman_box32_t box = { window->x, window->y, window->x + surface->width, window->y + surface->height };
+    if (window->mapped) output_damage_rectangle(surface->compositor, &box);
 }
 
 void window_raise(window_t *window) {
@@ -23,26 +24,33 @@ void window_raise(window_t *window) {
 }
 
 /* The topmost mapped window containing (x, y), with the point in its surface coordinates. */
-window_t *window_at(compositor_t *compositor, double x, double y, double *local_x, double *local_y) {
+window_t *window_at(compositor_t *compositor, position_t screen, position_t *local) {
     window_t *window;
     wl_list_for_each(window, &compositor->windows, link) {
         if (!window->mapped) continue;
-        double surface_x = x - window->x, surface_y = y - window->y;
-        if (surface_x < 0 || surface_y < 0 || surface_x >= window->surface->width || surface_y >= window->surface->height) continue;
-        *local_x = surface_x;
-        *local_y = surface_y;
+        position_t surface = { screen.x - window->x, screen.y - window->y };
+        if (surface.x < 0 || surface.y < 0 || surface.x >= window->surface->width || surface.y >= window->surface->height) continue;
+        *local = surface;
         return window;
     }
     return NULL;
 }
 
+static void state_add(struct wl_array *states, uint32_t value) {
+    uint32_t *state = wl_array_add(states, sizeof(*state));
+    if (state) *state = value;
+}
+
 void window_send_configure(window_t *window, int activated) {
     if (!window->toplevel) return;
+    const output_t *output = &window->surface->compositor->output;
+    window->activated = activated;
     struct wl_array states;
     wl_array_init(&states);
-    uint32_t *state = activated ? wl_array_add(&states, sizeof(*state)) : NULL;
-    if (state) *state = XDG_TOPLEVEL_STATE_ACTIVATED;
-    xdg_toplevel_send_configure(window->toplevel, 0, 0, &states);
+    if (activated) state_add(&states, XDG_TOPLEVEL_STATE_ACTIVATED);
+    if (window->fullscreen) state_add(&states, XDG_TOPLEVEL_STATE_FULLSCREEN);
+    int32_t width = window->fullscreen ? (int32_t)output->width : 0, height = window->fullscreen ? (int32_t)output->height : 0;
+    xdg_toplevel_send_configure(window->toplevel, width, height, &states);
     wl_array_release(&states);
     xdg_surface_send_configure(window->xdg_surface, wl_display_next_serial(window->surface->compositor->display));
     window->configured = 1;
@@ -51,6 +59,7 @@ void window_send_configure(window_t *window, int activated) {
 static void window_place(window_t *window) {
     compositor_t *compositor = window->surface->compositor;
     static int cascade;
+    if (window->fullscreen) { window->x = window->y = 0; return; }
     int32_t free_width = (int32_t)compositor->output.width - window->surface->width;
     int32_t free_height = (int32_t)compositor->output.height - window->surface->height;
     window->x = free_width > 0 ? free_width / 2 + cascade : 0;
@@ -122,11 +131,27 @@ static void toplevel_set_size(struct wl_client *client, struct wl_resource *reso
 }
 
 static void toplevel_without_argument(struct wl_client *client, struct wl_resource *resource) {
-    (void)client; (void)resource;   /* maximize, fullscreen and minimize arrive with the shell */
+    (void)client; (void)resource;   /* maximize and minimize arrive with the shell */
+}
+
+/* The single output is the one asked for; the window moves to 0,0 and the configure carries the output size. */
+static void window_set_fullscreen(window_t *window, int fullscreen) {
+    if (!window) return;
+    window_damage(window);
+    window->fullscreen = fullscreen;
+    if (window->mapped) window_place(window);
+    window_damage(window);
+    window_send_configure(window, window->activated);
 }
 
 static void toplevel_set_fullscreen(struct wl_client *client, struct wl_resource *resource, struct wl_resource *output) {
-    (void)client; (void)resource; (void)output;
+    (void)client; (void)output;
+    window_set_fullscreen(wl_resource_get_user_data(resource), 1);
+}
+
+static void toplevel_unset_fullscreen(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    window_set_fullscreen(wl_resource_get_user_data(resource), 0);
 }
 
 static const struct xdg_toplevel_interface toplevel_implementation = {
@@ -134,7 +159,7 @@ static const struct xdg_toplevel_interface toplevel_implementation = {
     .set_app_id = toplevel_set_text, .show_window_menu = toplevel_show_window_menu, .move = toplevel_move,
     .resize = toplevel_resize, .set_max_size = toplevel_set_size, .set_min_size = toplevel_set_size,
     .set_maximized = toplevel_without_argument, .unset_maximized = toplevel_without_argument,
-    .set_fullscreen = toplevel_set_fullscreen, .unset_fullscreen = toplevel_without_argument,
+    .set_fullscreen = toplevel_set_fullscreen, .unset_fullscreen = toplevel_unset_fullscreen,
     .set_minimized = toplevel_without_argument,
 };
 

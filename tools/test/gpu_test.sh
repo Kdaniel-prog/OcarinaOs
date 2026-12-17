@@ -63,7 +63,7 @@ report_required() {
 report_stability() {
     expect_line "$1" "[OcarinaOs] All subsystems ready." "$2: kernel initialization"
     expect_line "$1" "GPU-TEST DONE" "$2: GPU self-test finished"
-    expect_line "$1" "[comp] listening on" "$2: userspace compositor started"
+    expect_line "$1" "[wayland] listening on wayland-0" "$2: userspace compositor started"
     expect_no_crash "$1" "$2: no CPU exception or panic"
 }
 
@@ -78,9 +78,9 @@ report_physical_profiles() {
 }
 
 if [ ! -f "$GPU_TEST_ISO" ]; then report FAIL "$GPU_TEST_ISO missing (make iso-gpu-self-test)"; exit 1; fi
-start_boot synthetic synthetic "$GPU_BOOT_TIMEOUT_SECONDS" "GPU-TEST DONE" "[comp] listening on"
-start_boot iommu-intel iommu-intel "$GPU_BOOT_TIMEOUT_SECONDS" "GPU-TEST DONE" "[comp] listening on"
-start_boot iommu-amd iommu-amd "$GPU_BOOT_TIMEOUT_SECONDS" "GPU-TEST DONE" "[comp] listening on"
+start_boot synthetic synthetic "$GPU_BOOT_TIMEOUT_SECONDS" "GPU-TEST DONE" "[wayland] listening on wayland-0"
+start_boot iommu-intel iommu-intel "$GPU_BOOT_TIMEOUT_SECONDS" "GPU-TEST DONE" "[wayland] listening on wayland-0"
+start_boot iommu-amd iommu-amd "$GPU_BOOT_TIMEOUT_SECONDS" "GPU-TEST DONE" "[wayland] listening on wayland-0"
 virgl_available=0
 if [ "$quick" -eq 0 ] && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-vga-gl"'; then
     virgl_available=1

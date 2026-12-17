@@ -1,4 +1,4 @@
-userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(COMP_ELF) $(SETUP_ELF) $(TERM_ELF) $(DRM_TEST_ELF) $(ALSA_TEST_ELF) $(INIT_ELF) $(SPLASH_ELF) $(UEVENT_TEST_ELF) $(INSTALLER_ELF)
+userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(DRM_TEST_ELF) $(ALSA_TEST_ELF) $(INIT_ELF) $(SPLASH_ELF) $(UEVENT_TEST_ELF) $(INSTALLER_ELF) $(WAYLAND_OUTPUTS)
 
 $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
@@ -15,50 +15,6 @@ $(USER_WINTEST_PE): $(USER_WINTEST_ASM)
 $(USER_MACTEST_BIN): $(USER_MACTEST_ASM)
 	$(NASM) -f bin $< -o $@
 	@echo "[BIN] $@"
-
-$(COMP_ELF): $(COMP_OBJS)
-	x86_64-linux-gnu-ld -static -nostdlib -e _start $(COMP_OBJS) -o $@
-	@echo "[LD] $@"
-
-distribution/desktop/compositor/start.o: $(COMP_ASM)
-	$(NASM) $(NASMFLAGS) $< -o $@
-	@echo "[ASM] $<"
-
-distribution/desktop/compositor/compositor.o: $(COMP_C)
-	$(CC) $(UCFLAGS) -c $< -o $@
-	@echo "[CC] $<"
-
-$(SETUP_ELF): $(SETUP_OBJS)
-	x86_64-linux-gnu-ld -static -nostdlib -e _start $(SETUP_OBJS) -o $@
-	@echo "[LD] $@"
-
-distribution/desktop/setup/start.o: $(SETUP_ASM)
-	$(NASM) $(NASMFLAGS) $< -o $@
-	@echo "[ASM] $<"
-
-# All setup wizard C files share the same UCFLAGS + include paths
-SETUP_UCFLAGS := $(UCFLAGS) -Idistribution/desktop/setup
-
-distribution/desktop/setup/%.o: distribution/desktop/setup/%.c
-	$(CC) $(SETUP_UCFLAGS) -c $< -o $@
-	@echo "[CC] $<"
-
-distribution/desktop/setup/pages/%.o: distribution/desktop/setup/pages/%.c
-	@mkdir -p distribution/desktop/setup/pages
-	$(CC) $(SETUP_UCFLAGS) -c $< -o $@
-	@echo "[CC] $<"
-
-$(TERM_ELF): $(TERM_OBJS)
-	x86_64-linux-gnu-ld -static -nostdlib -e _start $(TERM_OBJS) -o $@
-	@echo "[LD] $@"
-
-distribution/applications/terminal/start.o: $(TERM_ASM)
-	$(NASM) $(NASMFLAGS) $< -o $@
-	@echo "[ASM] $<"
-
-distribution/applications/terminal/terminal.o: $(TERM_C)
-	$(CC) $(UCFLAGS) -Idistribution/applications/terminal -c $< -o $@
-	@echo "[CC] $<"
 
 $(DRM_TEST_ELF): $(DRM_TEST_OBJS)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $(DRM_TEST_OBJS) -o $@

@@ -5,7 +5,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/core/kernel_symbols.c \
             kernel/hal/platform/serial.c \
             kernel/drivers/gpu/fb.c \
-            kernel/drivers/gpu/software_cursor.c \
             kernel/drivers/gpu/bga.c \
             kernel/hal/bus/pci.c \
             kernel/hal/bus/pci_bus.c \
@@ -221,8 +220,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/drivers/network/e1000e_phy.c \
             kernel/drivers/network/e1000e_pch.c \
             kernel/drivers/network/igc.c \
-            kernel/drivers/network/r8169.c \
-            kernel/wayland/wayland.c
+            kernel/drivers/network/r8169.c
 
 # uACPI 7.0.0 (MIT, vendored unchanged): the AML interpreter behind kernel/hal/platform/acpi_interpreter.c (docs/drivers/platform.md).
 UACPI_SOURCES := $(wildcard third_party/uacpi/source/*.c)

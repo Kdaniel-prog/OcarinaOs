@@ -108,8 +108,9 @@ No shell part is done until every input on it works. Each component's doc row or
 - Respect "reduce motion" and keep notifications on screen until dismissed when the setting asks for it.
 
 ## Setup wizard (owner, 2026-12-12: redesign from scratch)
-The current `distribution/desktop/setup/` wizard is unusable. It is **not** a base for the new one: the new wizard is designed from
-the mockups below and replaces it; the old code is deleted when the new one lands (roadmap U6).
+The old wizard was unusable and was deleted on 2026-12-17. The new one (`distribution/desktop/setup_wizard/`, a Wayland client
+on the toolkit, [compositor.md](compositor.md)) is built from the mockups below. Page 1 (welcome and language) is done;
+pages 2–14 are ticket UI-1 in [backlog.md](backlog.md).
 Mockups (Large text): [welcome and language](design/setup-welcome-mockup.png) · [text size and voice](design/setup-accessibility-mockup.png) ·
 [keyboard](design/setup-keyboard-mockup.png) · [**time zone**](design/setup-timezone-mockup.png) · [date and time](design/setup-datetime-mockup.png) ·
 [network](design/setup-network-mockup.png) · [personal or work use](design/setup-edition-mockup.png) · **disk**: [beside Windows (default)](design/setup-disk-mockup.png),

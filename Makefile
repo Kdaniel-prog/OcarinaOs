@@ -26,7 +26,7 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra $(DEPENDENCY_FLAGS) \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel -fno-omit-frame-pointer \
            -Ikernel -Ikernel/compatibility -Ikernel/hal -Ikernel/hal/bus -Ikernel/hal/cpu -Ikernel/drivers/gpu -Ikernel/drivers/input -Ikernel/drivers/audio -Ikernel/drivers/network -Ikernel/drivers/storage -Ikernel/hal/platform \
-           -Ikernel/net -Ikernel/net/core -Ikernel/wayland \
+           -Ikernel/net -Ikernel/net/core \
            -Ithird_party/uacpi/include -DUACPI_USE_BUILTIN_STRING
 
 LD      := x86_64-linux-gnu-ld
@@ -39,10 +39,11 @@ include kernel/sources.mk
 
 include distribution/sources.mk
 
-.PHONY: all clean iso iso-test iso-crash-test boot-entry-iso iso-install-test iso-install-command-line run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
+.PHONY: all clean iso iso-test iso-wayland-test iso-crash-test boot-entry-iso iso-install-test iso-install-command-line run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
+include distribution/wayland.mk
 include distribution/userspace.mk
 
 # ── Kernel ────────────────────────────────────────────────────────────────────
@@ -69,7 +70,6 @@ kernel/block/%.o:               MEMORY_TAG := MEMORY_TAG_FILESYSTEM
 kernel/net/%.o:                 MEMORY_TAG := MEMORY_TAG_NETWORK
 kernel/drivers/network/%.o kernel/drivers/bluetooth/%.o kernel/drivers/wifi/%.o:                    MEMORY_TAG := MEMORY_TAG_NETWORK
 kernel/drm/%.o:                 MEMORY_TAG := MEMORY_TAG_GRAPHICS
-kernel/wayland/%.o:             MEMORY_TAG := MEMORY_TAG_GRAPHICS
 kernel/drivers/gpu/%.o:                MEMORY_TAG := MEMORY_TAG_GRAPHICS
 kernel/power/%.o kernel/drivers/audio/%.o kernel/hal/bus/%.o kernel/hal/cpu/%.o kernel/drivers/input/%.o kernel/hal/platform/%.o kernel/drivers/storage/%.o kernel/drivers/usb/%.o: MEMORY_TAG := MEMORY_TAG_DRIVERS
 kernel/driver_compatibility/linux/%.o: MEMORY_TAG := MEMORY_TAG_LINUX_COMPATIBILITY
@@ -156,12 +156,14 @@ include $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
 # Static analysis with a 0-new-warnings ratchet (docs/testing.md, "Static analysis"): make analyze, make analyze-update rewrites the baselines.
 ANALYZE_COMMAND = python3 tools/analyze/analyze.py --kernel-sources $(C_SRCS) kernel/lib/ubsan.c \
     --kernel-flags "$(CFLAGS) -DMEMORY_TAG=MEMORY_TAG_KERNEL" \
-    --user-flags "$(UCFLAGS) -Idistribution/desktop/setup -Idistribution/applications/terminal -Ikernel/drm -Ikernel/drivers/audio"
+    --user-flags "$(UCFLAGS) -Ikernel/drm -Ikernel/drivers/audio" \
+    --wayland-flags "$(TOOLKIT_CFLAGS) $(shell pkg-config --cflags $(WAYLAND_COMPOSITOR_PACKAGES) $(TOOLKIT_PACKAGES))" \
+    --wayland-sources $(WAYLAND_COMPOSITOR_SOURCES) $(ICON_SOURCE) $(TOOLKIT_SOURCES) $(SETUP_SOURCES) distribution/userspace/wayland_test/wayland_test.c
 
-analyze:
+analyze: $(XDG_SHELL_SERVER_HEADER) $(XDG_SHELL_CLIENT_HEADER) $(HARFBUZZ_SOURCE)
 	@$(ANALYZE_COMMAND)
 
-analyze-update:
+analyze-update: $(XDG_SHELL_SERVER_HEADER) $(XDG_SHELL_CLIENT_HEADER) $(HARFBUZZ_SOURCE)
 	@$(ANALYZE_COMMAND) --update
 
 # Fuzzing of the partition and filesystem parsers with libFuzzer + ASan + UBSan (docs/testing.md, "Fuzzing"): make fuzz-ext4 FUZZ_SECONDS=300.
@@ -191,13 +193,10 @@ test-ext4: iso
 
 clean:
 	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(TEST_ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) $(INSTALL_TEST_ISO) \
-	      $(INSTALL_COMMAND_LINE_ISO) ocarina-graphics.iso ocarina-graphics-test.iso \
+	      $(INSTALL_COMMAND_LINE_ISO) $(WAYLAND_TEST_ISO) ocarina-graphics.iso ocarina-graphics-test.iso \
 	      $(INSTALL_TEST_OBJS) $(INSTALL_TEST_ELF) $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
-	      $(COMP_OBJS) $(COMP_ELF) \
-	      $(SETUP_OBJS) $(SETUP_ELF) distribution/desktop/setup/setup.o \
-	      $(TERM_OBJS) $(TERM_ELF) \
 	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) $(SPLASH_OBJS) $(SPLASH_ELF) $(UEVENT_TEST_OBJS) $(UEVENT_TEST_ELF) $(INSTALLER_OBJS) $(INSTALLER_ELF) \
 	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES)
-	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY)
+	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY) $(WAYLAND_BUILD)
 	rm -f $(C_SRCS:.c=.ubsan.o) $(C_SRCS:.c=.ubsan.d) $(UACPI_SOURCES:.c=.ubsan.o) $(UACPI_SOURCES:.c=.ubsan.d) \
 	      kernel/lib/ubsan.ubsan.o kernel/lib/ubsan.ubsan.d

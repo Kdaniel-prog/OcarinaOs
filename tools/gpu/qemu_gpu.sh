@@ -18,7 +18,7 @@ virgl_checks=(
     "[VGPU] virgl 3D enabled|virgl feature negotiated"
     "[DRM] 3D context 1 created|virgl: CTX_CREATE"
     "[drm-test] virgl fenced execbuffer + transfer passed|virgl: SUBMIT_3D + fence + TRANSFER_TO_HOST_3D"
-    "[comp] listening on|compositor started (virgl)"
+    "[wayland] listening on wayland-0|compositor started (virgl)"
 )
 
 # The emulated devices that stand in for a GPU: an idle second virtio GPU behind a PCIe port (FLR), edu (MSI, DMA) and ivshmem (large BAR).

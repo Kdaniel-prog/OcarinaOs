@@ -42,14 +42,15 @@ bios_checks=(
     "[splash] logo and progress bar drawn|boot splash drawn by userspace from /dev/fb0"
     "[init] splash exited with status 0|splash gets 100 % and end of file from init, then leaves the screen"
     "[init] started compositor|init (PID 1) starts the compositor service"
-    "[comp] listening on|compositor started"
-    "[setup] framebuffer mapped|setup wizard rendering"
+    "[wayland] output|compositor drives /dev/fb0"
+    "[wayland] listening on wayland-0|compositor started"
+    "[setup] page 1: Language|setup wizard: a toolkit window over the compositor shows its first page"
 )
 uefi_checks=(
     "[VGPU] VirtIO-GPU ready.|VirtIO-GPU driver"
     "OCARINA-WX-OK|kernel page tables: W^X self-test (UEFI)"
     "OCARINA-IOREMAP-OK|ioremap: a 2 GiB write-combining BAR mapped and unmapped 100 times with 2 MiB pages, no page table leaked"
-    "[comp] listening on|compositor started (UEFI)"
+    "[wayland] listening on wayland-0|compositor started (UEFI)"
     "[DRM] /dev/dri/card0 and /dev/dri/renderD128 registered|DRM device nodes"
     "[drm-test] page flip event received|KMS: dumb buffer scanout + page flip"
     "[drm-test] KMS test passed, console restored|KMS: CRTC restored"
@@ -325,6 +326,10 @@ panic_checks=(
     "] sysrq_trigger_write+0x|call trace resolves function names (embedded symbol table)"
     "---[ end Kernel panic|panic report complete"
 )
+wayland_checks=(
+    "[wayland-test] window shown, frame callback received, keyboard focus and xkb keymap received|upstream libwayland client: xdg-shell window, frame callback, keyboard focus, xkb keymap"
+    "[init] wayland-test exited with status 0|Wayland test client exits cleanly"
+)
 machine_check_checks=(
     "[MCE] 10 banks, machine-check exception on|machine-check banks and CR4.MCE enabled at boot"
     "[PANIC] Kernel panic - not syncing: Fatal exception #MC Machine Check|an injected uncorrected error ends in the panic path"
@@ -336,7 +341,7 @@ safe_mode_checks=(
     "[SMP] disabled by command line|nosmp: application processors stay halted"
     "[GPU] nomodeset|nomodeset: no GPU driver, firmware framebuffer"
     "[linux] driver compatibility layer disabled by command line|noshim: Linux driver layer off"
-    "[setup] framebuffer mapped|setup wizard renders on the firmware framebuffer"
+    "[wayland] listening on wayland-0|the compositor runs on the firmware framebuffer"
 )
 SAFE_MODE_ENTRY=2   # second entry of distribution/boot/limine.conf
 RECOVERY_ENTRY=3    # third entry
@@ -571,6 +576,8 @@ crash_test_available=0
 if make iso-crash-test >"$work_directory/crash_build.log" 2>&1; then crash_test_available=1; fi
 install_test_available=0
 if make iso-install-test iso-install-command-line >"$work_directory/install_build.log" 2>&1; then install_test_available=1; fi
+wayland_test_available=0
+if make iso-wayland-test >"$work_directory/wayland_build.log" 2>&1; then wayland_test_available=1; fi
 uefi_variables_available=0
 if [ -f "$UEFI_CODE" ] && [ -f "$UEFI_VARIABLES_TEMPLATE" ]; then uefi_variables_available=1; fi
 virgl_available=0
@@ -708,6 +715,12 @@ qmp_when_ready "$work_directory/machine_check.log" "$work_directory/machine_chec
     '{"execute": "human-monitor-command", "arguments": {"command-line": "mce 0 1 0xbd00000000000000 0x5 0x1000 0"}}' &
 EXPECT_PANIC=1 boot_until "$work_directory/machine_check.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/machine_check.expected" -- \
     -machine pc -smp 2 -cdrom ocarina.iso -m 512M -nic none -qmp unix:"$work_directory/machine_check-qmp.socket",server,nowait &
+# Step 29: an upstream libwayland client on the compositor.
+if [ "$wayland_test_available" -eq 1 ]; then
+    write_expected_lines "$work_directory/wayland.expected" "${wayland_checks[@]}"
+    boot_until "$work_directory/wayland.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wayland.expected" -- \
+        -machine pc -cdrom ocarina-wayland-test.iso -m 512M -nic none &
+fi
 wait
 
 # Step 18: each boot panics once through sysrq, reboots, reads and removes the pstore record, then boots a payload with kexec.
@@ -1108,6 +1121,15 @@ fi
 echo "== 28. Storage (QEMU: mounted USB disk unplugged and its slot reused)"
 cat "$work_directory/storage.report"
 failures=$((failures + $(grep -c '^  FAIL' "$work_directory/storage.report")))
+
+echo "== 29. Wayland client (upstream libwayland client on the compositor)"
+if [ "$wayland_test_available" -ne 1 ]; then
+    report FAIL "Wayland test ISO build (make iso-wayland-test)"
+    tail -5 "$work_directory/wayland_build.log"
+else
+    report_checks "$work_directory/wayland.log" "${wayland_checks[@]}"
+    expect_no_crash "$work_directory/wayland.log" "no CPU exception (Wayland)"
+fi
 
 echo
 report_stuck_processes "$work_directory"

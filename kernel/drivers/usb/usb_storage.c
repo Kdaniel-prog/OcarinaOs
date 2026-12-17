@@ -209,26 +209,27 @@ static int capacity_read(usb_storage_device_t *storage) {
 }
 
 static int storage_transfer(usb_storage_device_t *storage, uint64_t first_sector, uint32_t sector_count,
-                            scsi_request_t *request) {
+                            const scsi_request_t *data) {
     if (!storage || !sector_count || sector_count > STORAGE_MAXIMUM_SECTORS ||
         first_sector >= storage->sector_count || sector_count > storage->sector_count - first_sector) return -1;
     uint8_t command[SCSI_COMMAND_LENGTH_16] = { 0 };
+    scsi_request_t request = *data;
+    request.command = command;
+    request.data_length = sector_count * storage->sector_size;
     if (first_sector + sector_count - 1 > UINT32_MAX) {
-        command[0] = request->data_in ? SCSI_READ_16 : SCSI_WRITE_16;
+        command[0] = request.data_in ? SCSI_READ_16 : SCSI_WRITE_16;
         big_endian_write32(command + 2, (uint32_t)(first_sector >> 32));
         big_endian_write32(command + 6, (uint32_t)first_sector);
         big_endian_write32(command + 10, sector_count);
-        request->command_length = SCSI_COMMAND_LENGTH_16;
+        request.command_length = SCSI_COMMAND_LENGTH_16;
     } else {
-        command[0] = request->data_in ? SCSI_READ_10 : SCSI_WRITE_10;
+        command[0] = request.data_in ? SCSI_READ_10 : SCSI_WRITE_10;
         big_endian_write32(command + 2, (uint32_t)first_sector);
         command[7] = (uint8_t)(sector_count >> 8);
         command[8] = (uint8_t)sector_count;
-        request->command_length = SCSI_COMMAND_LENGTH_10;
+        request.command_length = SCSI_COMMAND_LENGTH_10;
     }
-    request->command = command;
-    request->data_length = sector_count * storage->sector_size;
-    return scsi_command(storage, request);
+    return scsi_command(storage, &request);
 }
 
 static int storage_read(block_device_t *block_device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {

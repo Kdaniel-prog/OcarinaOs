@@ -18,17 +18,11 @@
 #define WHEEL_STEP            10.0     /* wl_pointer.axis units per wheel notch, like libinput */
 #define KEY_REPEAT_RATE       25
 #define KEY_REPEAT_DELAY      400
-#define CURSOR_WIDTH          12
-#define CURSOR_HEIGHT         19
-
-/* The arrow until the icon pipeline brings the Fluent cursor (docs/compositor.md): 1 outline, 2 fill. */
-static const uint8_t default_cursor_shape[CURSOR_HEIGHT][CURSOR_WIDTH] = {
-    {1,0,0,0,0,0,0,0,0,0,0,0}, {1,1,0,0,0,0,0,0,0,0,0,0}, {1,2,1,0,0,0,0,0,0,0,0,0}, {1,2,2,1,0,0,0,0,0,0,0,0},
-    {1,2,2,2,1,0,0,0,0,0,0,0}, {1,2,2,2,2,1,0,0,0,0,0,0}, {1,2,2,2,2,2,1,0,0,0,0,0}, {1,2,2,2,2,2,2,1,0,0,0,0},
-    {1,2,2,2,2,2,2,2,1,0,0,0}, {1,2,2,2,2,2,1,1,1,0,0,0}, {1,2,2,1,2,2,1,0,0,0,0,0}, {1,2,1,0,1,2,2,1,0,0,0,0},
-    {1,1,0,0,1,2,2,1,0,0,0,0}, {0,0,0,0,0,1,2,2,1,0,0,0}, {0,0,0,0,0,1,2,2,1,0,0,0}, {0,0,0,0,0,0,1,2,2,1,0,0},
-    {0,0,0,0,0,0,1,2,2,1,0,0}, {0,0,0,0,0,0,0,1,1,0,0,0}, {0,0,0,0,0,0,0,0,0,0,0,0},
-};
+#define CURSOR_SIZE           32       /* the Windows default pointer size */
+#define CURSOR_HOTSPOT_X      8        /* the arrow's tip in ic_fluent_cursor_24 at this size */
+#define CURSOR_HOTSPOT_Y      3
+#define CURSOR_FILL_COLOR     0xFFFFFFFFu
+#define CURSOR_OUTLINE_COLOR  0xFF101010u
 
 typedef struct {
     compositor_t *compositor;
@@ -50,7 +44,7 @@ static int resource_belongs_to(struct wl_resource *resource, surface_t *surface)
 
 static void seat_cursor_rectangle(compositor_t *compositor, pixman_box32_t *box) {
     seat_t *seat = &compositor->seat;
-    int32_t width = CURSOR_WIDTH, height = CURSOR_HEIGHT;
+    int32_t width = CURSOR_SIZE, height = CURSOR_SIZE;
     if (seat->cursor_surface) { width = seat->cursor_surface->width; height = seat->cursor_surface->height; }
     box->x1 = (int32_t)seat->pointer_x - seat->cursor_hotspot_x;
     box->y1 = (int32_t)seat->pointer_y - seat->cursor_hotspot_y;
@@ -61,7 +55,7 @@ static void seat_cursor_rectangle(compositor_t *compositor, pixman_box32_t *box)
 static void seat_damage_cursor(compositor_t *compositor) {
     pixman_box32_t box;
     seat_cursor_rectangle(compositor, &box);
-    output_damage_rectangle(compositor, box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1);
+    output_damage_rectangle(compositor, &box);
 }
 
 void seat_draw_cursor(compositor_t *compositor) {
@@ -71,23 +65,21 @@ void seat_draw_cursor(compositor_t *compositor) {
     seat_cursor_rectangle(compositor, &box);
     if (seat->cursor_surface) { surface_composite(seat->cursor_surface, compositor->output.screen, box.x1, box.y1); return; }
     pixman_image_composite32(PIXMAN_OP_OVER, compositor->default_cursor, NULL, compositor->output.screen, 0, 0, 0, 0,
-                             box.x1, box.y1, CURSOR_WIDTH, CURSOR_HEIGHT);
+                             box.x1, box.y1, CURSOR_SIZE, CURSOR_SIZE);
 }
 
 void seat_cursor_committed(compositor_t *compositor) {
     seat_damage_cursor(compositor);
 }
 
-static pixman_image_t *default_cursor_create(void) {
-    pixman_image_t *image = pixman_image_create_bits(PIXMAN_a8r8g8b8, CURSOR_WIDTH, CURSOR_HEIGHT, NULL, 0);
-    if (!image) return NULL;
-    uint32_t *pixels = pixman_image_get_data(image);
-    int stride = pixman_image_get_stride(image) / 4;
-    for (int row = 0; row < CURSOR_HEIGHT; row++)
-        for (int column = 0; column < CURSOR_WIDTH; column++) {
-            uint8_t shape = default_cursor_shape[row][column];
-            pixels[row * stride + column] = shape == 1 ? 0xFFFFFFFF : shape == 2 ? 0xFF222222 : 0;
-        }
+/* The Fluent arrow: the filled icon in white under the outline icon in black. */
+static pixman_image_t *default_cursor_create(icon_library_t *icons) {
+    pixman_image_t *fill = icon_library_image(icons, &(icon_request_t){ "ic_fluent_cursor_24_filled", CURSOR_SIZE, CURSOR_FILL_COLOR });
+    pixman_image_t *outline = icon_library_image(icons, &(icon_request_t){ "ic_fluent_cursor_24_regular", CURSOR_SIZE, CURSOR_OUTLINE_COLOR });
+    pixman_image_t *image = fill && outline ? pixman_image_create_bits(PIXMAN_a8r8g8b8, CURSOR_SIZE, CURSOR_SIZE, NULL, 0) : NULL;
+    if (!image) { fprintf(stderr, "[wayland] no pointer icon in " ICON_PACK_PATH "\n"); return NULL; }
+    pixman_image_composite32(PIXMAN_OP_SRC, fill, NULL, image, 0, 0, 0, 0, 0, 0, CURSOR_SIZE, CURSOR_SIZE);
+    pixman_image_composite32(PIXMAN_OP_OVER, outline, NULL, image, 0, 0, 0, 0, 0, 0, CURSOR_SIZE, CURSOR_SIZE);
     return image;
 }
 
@@ -106,8 +98,8 @@ static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res
     seat->cursor_surface = surface;
     seat->cursor_hidden = surface == NULL;
     if (surface) surface->is_cursor = 1;
-    seat->cursor_hotspot_x = surface ? hotspot_x : 0;
-    seat->cursor_hotspot_y = surface ? hotspot_y : 0;
+    seat->cursor_hotspot_x = surface ? hotspot_x : CURSOR_HOTSPOT_X;
+    seat->cursor_hotspot_y = surface ? hotspot_y : CURSOR_HOTSPOT_Y;
     seat_damage_cursor(compositor);
 }
 
@@ -125,7 +117,8 @@ static void seat_reset_cursor(compositor_t *compositor) {
     if (seat->cursor_surface) seat->cursor_surface->is_cursor = 0;
     seat->cursor_surface = NULL;
     seat->cursor_hidden = 0;
-    seat->cursor_hotspot_x = seat->cursor_hotspot_y = 0;
+    seat->cursor_hotspot_x = CURSOR_HOTSPOT_X;
+    seat->cursor_hotspot_y = CURSOR_HOTSPOT_Y;
     seat_damage_cursor(compositor);
 }
 
@@ -167,14 +160,14 @@ static void seat_pointer_moved(compositor_t *compositor, double x, double y) {
         window_damage(seat->moving_window);
         return;
     }
-    double local_x = 0, local_y = 0;
-    window_t *window = window_at(compositor, seat->pointer_x, seat->pointer_y, &local_x, &local_y);
-    seat_set_pointer_focus(compositor, window ? window->surface : NULL, local_x, local_y);
+    position_t local = { 0, 0 };
+    window_t *window = window_at(compositor, (position_t){ seat->pointer_x, seat->pointer_y }, &local);
+    seat_set_pointer_focus(compositor, window ? window->surface : NULL, local.x, local.y);
     if (!window) return;
     struct wl_resource *pointer;
     wl_resource_for_each(pointer, &seat->pointers)
         if (resource_belongs_to(pointer, seat->pointer_focus)) {
-            wl_pointer_send_motion(pointer, compositor_time_milliseconds(), wl_fixed_from_double(local_x), wl_fixed_from_double(local_y));
+            wl_pointer_send_motion(pointer, compositor_time_milliseconds(), wl_fixed_from_double(local.x), wl_fixed_from_double(local.y));
             pointer_send_frame(pointer);
         }
 }
@@ -377,10 +370,25 @@ static int input_device_readable(int descriptor, uint32_t mask, void *data) {
     return 0;
 }
 
+#define BITS_PER_LONG (8 * sizeof(unsigned long))
+
+static int bit_set(const unsigned long *bits, unsigned bit) {
+    return (bits[bit / BITS_PER_LONG] >> (bit % BITS_PER_LONG)) & 1;
+}
+
+/* Keyboards and pointers only: the power button and the lid switch stay with the kernel, which acts when nobody reads them. */
+static int input_device_wanted(int descriptor) {
+    unsigned long types[1] = { 0 }, keys[KEY_CNT / BITS_PER_LONG + 1] = { 0 };
+    if (ioctl(descriptor, EVIOCGBIT(0, sizeof(types)), types) < 0) return 1;
+    if (bit_set(types, EV_REL) || bit_set(types, EV_ABS)) return 1;
+    return bit_set(types, EV_KEY) && ioctl(descriptor, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) >= 0 && bit_set(keys, KEY_A);
+}
+
 static void input_device_open(compositor_t *compositor, const char *name) {
     char path[sizeof(INPUT_DIRECTORY) + sizeof(((struct dirent *)0)->d_name)];
     snprintf(path, sizeof(path), INPUT_DIRECTORY "/%s", name);
     int descriptor = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (descriptor >= 0 && !input_device_wanted(descriptor)) { close(descriptor); return; }
     input_device_t *device = descriptor >= 0 ? calloc(1, sizeof(*device)) : NULL;
     if (!device) { if (descriptor >= 0) close(descriptor); return; }
     device->compositor = compositor;
@@ -389,7 +397,7 @@ static void input_device_open(compositor_t *compositor, const char *name) {
     fprintf(stderr, "[wayland] input %s%s\n", path, device->absolute ? " (absolute)" : "");
 }
 
-/* Every /dev/input/event*: events are handled by type, so keyboards, mice and tablets need no sorting. */
+/* Every keyboard and pointer in /dev/input: events are handled by type, so mice and tablets need no sorting. */
 static void input_devices_open(compositor_t *compositor) {
     DIR *directory = opendir(INPUT_DIRECTORY);
     if (!directory) return;
@@ -405,7 +413,10 @@ int seat_initialize(compositor_t *compositor) {
     wl_list_init(&seat->keyboards);
     seat->pointer_x = compositor->output.width / 2.0;
     seat->pointer_y = compositor->output.height / 2.0;
-    compositor->default_cursor = default_cursor_create();
+    seat->cursor_hotspot_x = CURSOR_HOTSPOT_X;
+    seat->cursor_hotspot_y = CURSOR_HOTSPOT_Y;
+    compositor->icons = icon_library_open(ICON_PACK_PATH);
+    compositor->default_cursor = default_cursor_create(compositor->icons);
     if (!compositor->default_cursor || keymap_load(seat) < 0) return -1;
     input_devices_open(compositor);
     return wl_global_create(compositor->display, &wl_seat_interface, SEAT_VERSION, compositor, seat_bind) ? 0 : -1;

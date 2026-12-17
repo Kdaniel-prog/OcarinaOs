@@ -8,6 +8,7 @@ MAXIMUM_PARAMETERS = 4
 MAXIMUM_LINES = 60
 EXEMPT_PREFIXES = ("sys_", "Nt", "Zw", "bsd_", "mach_")
 EXEMPT_DIRECTORIES = ("kernel/driver_compatibility/linux/", "third_party/")
+WAYLAND_TYPES = ("struct wl_", "struct xdg_")
 TOKENS = re.compile(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|^[ \t]*#(?:\\\n|[^\n])*', re.DOTALL | re.MULTILINE)
 ATTRIBUTE_SUFFIX = re.compile(r"\s*__attribute__\s*\(\(.*\)\)\s*$", re.DOTALL)
 
@@ -30,8 +31,15 @@ def split_parameters(text):
     return [parameter for parameter in (item.strip() for item in parameters) if parameter and parameter != "void"]
 
 
+def fixed_by_protocol(parameters):
+    """Wayland request handlers (wl_client first) and client listeners (data, then the proxy) have the protocol's shape."""
+    if parameters and parameters[0].startswith("struct wl_client"):
+        return True
+    return len(parameters) > 1 and parameters[0].startswith("void *") and parameters[1].startswith(WAYLAND_TYPES)
+
+
 def parse_header(header):
-    """Returns (name, parameter count) when the text before a top-level brace is a function head."""
+    """Returns (name, parameter list) when the text before a top-level brace is a function head."""
     header = ATTRIBUTE_SUFFIX.sub("", header.strip())
     if not header.endswith(")") or "=" in re.sub(r"\(.*\)", "", header, flags=re.DOTALL):
         return None
@@ -42,13 +50,13 @@ def parse_header(header):
         if depth == 0:
             name = re.search(r"([A-Za-z_]\w*)\s*$", header[:index])
             if name and name.group(1) not in ("if", "while", "for", "switch", "sizeof"):
-                return name.group(1), len(split_parameters(header[index + 1:-1]))
+                return name.group(1), split_parameters(header[index + 1:-1])
             return None
     return None
 
 
 def functions(text):
-    """Yields (name, parameter count, line count) for every function definition in C source text."""
+    """Yields (name, parameter list, line count) for every function definition in C source text."""
     text = TOKENS.sub(blank_out, text)
     header_start, index = 0, 0
     while index < len(text):
@@ -82,8 +90,8 @@ def violations(sources):
             for name, parameters, lines in functions(stream.read()):
                 if name.startswith(EXEMPT_PREFIXES):
                     continue
-                if parameters > MAXIMUM_PARAMETERS:
-                    yield path, name, "parameters", parameters
+                if len(parameters) > MAXIMUM_PARAMETERS and not fixed_by_protocol(parameters):
+                    yield path, name, "parameters", len(parameters)
                 if lines > MAXIMUM_LINES:
                     yield path, name, "lines", lines
 

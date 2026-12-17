@@ -5,10 +5,15 @@
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
 #include <xkbcommon/xkbcommon.h>
+#include "icon.h"
 
 typedef struct compositor compositor_t;
 typedef struct surface surface_t;
 typedef struct window window_t;
+
+typedef struct {
+    double x, y;
+} position_t;
 
 /* Double-buffered state of a wl_surface: requests change it, wl_surface.commit applies it. */
 typedef struct {
@@ -38,6 +43,8 @@ struct window {
     int32_t             x, y;              /* surface origin on the screen */
     int                 mapped;
     int                 configured;        /* the first configure was sent */
+    int                 activated;         /* the last configure said ACTIVATED */
+    int                 fullscreen;        /* covers the output at 0,0 */
 };
 
 typedef struct {
@@ -74,6 +81,7 @@ struct compositor {
     seat_t                seat;
     struct wl_list        windows;
     struct wl_list        frame_callbacks; /* committed wl_callback resources waiting for a repaint */
+    icon_library_t       *icons;            /* Fluent icons: the pointer */
     pixman_image_t       *default_cursor;
 };
 
@@ -83,7 +91,7 @@ uint32_t compositor_time_milliseconds(void);
 /* output.c */
 int  output_initialize(compositor_t *compositor);
 void output_schedule_repaint(compositor_t *compositor);
-void output_damage_rectangle(compositor_t *compositor, int32_t x, int32_t y, int32_t width, int32_t height);
+void output_damage_rectangle(compositor_t *compositor, const pixman_box32_t *box);
 void output_damage_region(compositor_t *compositor, pixman_region32_t *region);
 void output_damage_whole(compositor_t *compositor);
 
@@ -99,7 +107,7 @@ void      window_surface_destroyed(window_t *window);
 void      window_send_configure(window_t *window, int activated);
 void      window_damage(window_t *window);
 void      window_raise(window_t *window);
-window_t *window_at(compositor_t *compositor, double x, double y, double *local_x, double *local_y);
+window_t *window_at(compositor_t *compositor, position_t screen, position_t *local);
 
 /* seat.c */
 int  seat_initialize(compositor_t *compositor);

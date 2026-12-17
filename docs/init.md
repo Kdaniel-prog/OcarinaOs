@@ -41,7 +41,8 @@ One file per service in `distribution/boot/services/`, installed as `/etc/ocarin
 | `display=yes` | Takes over the screen: starts only after the splash has exited |
 
 Shipped services: `splash` (`progress=yes`), `hello`, `drm_test`, `alsa_test`, `uevent_test` (run once), `compositor`
-(`restart=always`, `display=yes`) and `setup` (`after=compositor`, `restart=on-failure`); `installer` (idle unless the
+(`/usr/bin/ocarina-compositor`, `restart=always`, `display=yes`, [compositor.md](compositor.md)), `setup` (`/usr/bin/ocarina-setup`,
+`after=compositor`, `restart=on-failure`: it exits while the compositor's socket is not there yet); `installer` (idle unless the
 boot entry has `ocarina.install=`, [installer.md](installer.md)).
 
 ## Boot splash

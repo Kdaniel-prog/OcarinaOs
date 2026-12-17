@@ -4,7 +4,6 @@
 #include "../sched/process.h"
 #include "../compatibility/linux/task.h"
 #include "../compatibility/linux/cgroup.h"
-#include "../wayland/wayland.h"
 #include "../mm/pmm.h"
 #include "../mm/heap.h"
 #include "platform/serial.h"
@@ -68,7 +67,6 @@ static void kernel_services_thread(void) {
         if (services & KERNEL_SERVICE_SOUND) sound_service();
         if (services & KERNEL_SERVICE_IO_NOTIFY) linux_wait_run_deferred();
         if (services & KERNEL_SERVICE_LOG_SCREEN) log_screen_flush();
-        wayland_tick();
     }
 }
 

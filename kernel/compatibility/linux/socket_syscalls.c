@@ -2,7 +2,6 @@
 #include "unix_socket.h"
 #include "../../vfs/dentry.h"
 #include "../../mm/heap.h"
-#include "../../mm/vmm.h"
 #include "socket.h"
 #include "network_interface.h"
 #include "platform/system_timer.h"
@@ -44,7 +43,7 @@ static struct ucred current_ucred(int effective) {
                            .gid = effective ? credentials->egid : credentials->gid };
 }
 
-/* Records the sender's credentials and queues the files on the peer at its stream position; mappable ones also go to the Wayland server queue. */
+/* Records the sender's credentials and queues the files on the peer at its stream position. */
 static int rights_commit(unix_sock_t *peer, socket_rights_t *rights, uint64_t message_length) {
     peer->sender_credentials = rights && rights->has_credentials ? rights->credentials : current_ucred(0);
     if (!rights || !rights->count) return 0;
@@ -54,10 +53,6 @@ static int rights_commit(unix_sock_t *peer, socket_rights_t *rights, uint64_t me
         unix_passed_file_t *slot = &peer->passed[(peer->passed_head + peer->passed_count) % UNIX_PASSED_FILES_MAX];
         *slot = (unix_passed_file_t){ passed, peer->queued_total, peer->queued_total + message_length };
         peer->passed_count++;
-        vnode_t *vn = passed->vnode;
-        uint64_t size = 0;
-        uint64_t physical = (vn && vn->ops && vn->ops->mmap_phys) ? vn->ops->mmap_phys(vn, 0, &size) : 0;
-        if (physical) unix_fd_push(peer, phys_to_virt(physical), size);
     }
     rights->count = 0;
     return 0;
@@ -178,7 +173,6 @@ static open_file_t *unix_file_create(unix_sock_t *socket, uint32_t status_flags)
     open_file_t *file = open_file_create(&unix_operations, O_RDWR | status_flags, VFS_TYPE_SOCK);
     if (!file) return NULL;
     file->private_data = socket;
-    socket->has_file = 1;
     return file;
 }
 
@@ -467,7 +461,7 @@ static int unix_create_socket_file(unix_sock_t *socket, const char *path) {
     return 0;
 }
 
-/* connect() target: the listener on the socket file at path, or a listener with an abstract or kernel-side name. */
+/* connect() target: the listener on the socket file at path, or a listener with an abstract name. */
 static int unix_find_listener(const char *path, unix_sock_t **listener) {
     vnode_t *node = NULL;
     int result = path[0] == '@' ? -ENOENT : vfs_lookup(path, &node);

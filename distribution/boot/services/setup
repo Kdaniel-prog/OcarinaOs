@@ -1,4 +1,4 @@
-command=/boot/setup
+command=/usr/bin/ocarina-setup
 after=compositor
 restart=on-failure
-oom_protect=yes
+description=Starting setup

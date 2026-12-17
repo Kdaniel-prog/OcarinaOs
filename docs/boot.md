@@ -8,7 +8,7 @@ Limine shows a menu for 3 seconds, then boots the first entry.
 
 | Entry | Command line | Use |
 |-------|--------------|-----|
-| `OcarinaOs` | (none) | Normal boot: test programs, then the compositor and the setup wizard |
+| `OcarinaOs` | (none) | Normal boot: test programs, then the Wayland compositor (the new setup wizard follows, [compositor.md](compositor.md)) |
 | `OcarinaOs (safe mode)` | `nosmp nomodeset noshim` | One CPU, the firmware framebuffer, no Linux drivers: for a machine where a driver or an application processor hangs the boot |
 | `OcarinaOs (recovery)` | `recovery nomodeset` | A busybox shell on the screen and the serial port, typed into with the keyboard: to repair a system whose desktop does not start |
 

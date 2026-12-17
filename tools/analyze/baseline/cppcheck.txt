@@ -1,13 +1,8 @@
-kernel/drivers/audio/hda.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
-kernel/hal/cpu/exception_table.c|comparePointers|Subtracting pointers that point to different objects
-kernel/hal/cpu/exception_table.c|comparePointers|Subtracting pointers that point to different objects
+kernel/block/block.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
+kernel/block/block.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
 kernel/drivers/gpu/virtio/virtio_gpu.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
 kernel/drivers/input/evdev.c|arrayIndexThenCheck|Array index 'index' is used before limits check.
-kernel/block/block.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
-kernel/block/block.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
-kernel/compatibility/linux/poll_syscalls.c|legacyUninitvar|Uninitialized variable: set_storage[kind]
+kernel/hal/cpu/exception_table.c|comparePointers|Subtracting pointers that point to different objects
+kernel/hal/cpu/exception_table.c|comparePointers|Subtracting pointers that point to different objects
 kernel/vfs/ramfs.c|arrayIndexThenCheck|Array index 'index' is used before limits check.
 kernel/vfs/vfs.c|arrayIndexThenCheck|Array index 'index' is used before limits check.
-kernel/wayland/wayland.c|arrayIndexOutOfBoundsCond|Either the condition 'i<108-1' is redundant or the array 'path[15]' is accessed at index 106, which is out of bounds.
-kernel/wayland/wayland.c|arrayIndexThenCheck|Array index 'i' is used before limits check.
-kernel/wayland/wayland.c|arrayIndexThenCheck|Array index 'j' is used before limits check.

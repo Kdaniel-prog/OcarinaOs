@@ -60,9 +60,10 @@ void output_schedule_repaint(compositor_t *compositor) {
     wl_event_loop_add_idle(compositor->loop, output_repaint, compositor);
 }
 
-void output_damage_rectangle(compositor_t *compositor, int32_t x, int32_t y, int32_t width, int32_t height) {
+void output_damage_rectangle(compositor_t *compositor, const pixman_box32_t *box) {
     output_t *output = &compositor->output;
-    pixman_region32_union_rect(&output->damage, &output->damage, x, y, (uint32_t)width, (uint32_t)height);
+    pixman_region32_union_rect(&output->damage, &output->damage, box->x1, box->y1,
+                               (uint32_t)(box->x2 - box->x1), (uint32_t)(box->y2 - box->y1));
     pixman_region32_intersect_rect(&output->damage, &output->damage, 0, 0, output->width, output->height);
     output_schedule_repaint(compositor);
 }
@@ -75,7 +76,8 @@ void output_damage_region(compositor_t *compositor, pixman_region32_t *region) {
 }
 
 void output_damage_whole(compositor_t *compositor) {
-    output_damage_rectangle(compositor, 0, 0, (int32_t)compositor->output.width, (int32_t)compositor->output.height);
+    pixman_box32_t whole = { 0, 0, (int32_t)compositor->output.width, (int32_t)compositor->output.height };
+    output_damage_rectangle(compositor, &whole);
 }
 
 static void output_bind(struct wl_client *client, void *data, uint32_t version, uint32_t identifier) {

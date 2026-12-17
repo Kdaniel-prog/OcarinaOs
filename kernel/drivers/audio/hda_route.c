@@ -303,7 +303,7 @@ static void hda_control_add(hda_codec_t *codec, const char *name, sound_control_
     sound_card_t *card = &codec->card;
     if (card->control_count == SOUND_CONTROL_MAXIMUM || hda_control_exists(card, name)) return;
     int length = 0;
-    while (name[length] && length < (int)sizeof(description.name) - 1) { description.name[length] = name[length]; length++; }
+    while (length < (int)sizeof(description.name) - 1 && name[length]) { description.name[length] = name[length]; length++; }
     description.name[length] = '\0';
     card->controls[card->control_count++] = description;
 }

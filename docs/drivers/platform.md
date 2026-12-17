@@ -249,9 +249,8 @@ otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` wakes the wait queu
 (`linux_wait_queue_wake_deferred`: evdev, devfs input, the ALSA timer, timerfd, the kernel log, console input), `KERNEL_SERVICE_SOUND` runs
 `sound_service()` (PCM pointers, then each stream's queue),
 `KERNEL_SERVICE_THERMAL` re-reads the thermal zones whose `_TZP` or passive sampling period ran out,
-`KERNEL_SERVICE_LOG_SCREEN` draws new kernel log records on the recovery screen ([logging.md](../logging.md#consoles)),
-and `KERNEL_SERVICE_WAYLAND` runs one pass of the in-kernel Wayland leftover. Nothing in it
-polls on a timer.
+and `KERNEL_SERVICE_LOG_SCREEN` draws new kernel log records on the recovery screen ([logging.md](../logging.md#consoles)).
+Nothing in it polls on a timer.
 
 ## SMP (`kernel/hal/cpu/smp.c`)
 Limine starts the APs, and they wait for a `goto_address`. For each AP, `smp_initialize` allocates a 16 KiB stack,
@@ -271,13 +270,13 @@ under the sleeping kernel lock, which interrupt handlers never take. The lock or
 [../scheduler.md](../scheduler.md#lock-order).
 
 ```c
-static wait_queue_t keyboard_wait_queue = WAIT_QUEUE_INITIALIZER;
+static wait_queue_t buffer_wait_queue = WAIT_QUEUE_INITIALIZER;
 static int buffer_has_data(void *context) { return head != tail; }     /* cheap read: runs under the lock */
-wait_queue_wait(&keyboard_wait_queue, buffer_has_data, NULL);          /* thread context only */
-wait_queue_wake_all(&keyboard_wait_queue);                             /* thread or interrupt context */
+wait_queue_wait(&buffer_wait_queue, buffer_has_data, NULL);          /* thread context only */
+wait_queue_wake_all(&buffer_wait_queue);                             /* thread or interrupt context */
 ```
 `wait_queue_wait` checks the condition and blocks while it holds the lock, so a wake-up between the check and the
-block can't be lost. If the idle context (kmain) calls it, it sleeps in `hlt` instead. `kbd_getc` is the first user.
+block can't be lost. If the idle context (kmain) calls it, it sleeps in `hlt` instead. The kernel services thread is one user.
 
 ## Idle
 Every CPU ends in `sched_idle()`. A ready thread, or one the CPU's queue can steal, is switched to. Otherwise the CPU

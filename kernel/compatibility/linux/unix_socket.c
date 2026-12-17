@@ -3,7 +3,6 @@
 #include "platform/serial.h"
 #include "fd.h"
 #include "linux_uapi.h"
-#include "../../core/kernel_services.h"
 #include "../../mm/heap.h"
 #include "cpu/spinlock.h"
 #include "../../vfs/vfs.h"
@@ -93,7 +92,6 @@ unix_sock_t *unix_sock_find_bound(const struct vnode *vnode) {
 
 void unix_sock_wake(unix_sock_t *socket, int events) {
     linux_wait_queue_wake(&socket->queue, events);
-    if (!socket->has_file) kernel_services_request(KERNEL_SERVICE_WAYLAND);
 }
 
 int unix_rx_push(unix_sock_t *socket, const uint8_t *data, uint32_t length) {

@@ -15,6 +15,8 @@ import function_shape
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 BASELINE_DIRECTORY = os.path.join(DIRECTORY, "baseline")
 CPPCHECK_SUPPRESSIONS = os.path.join(DIRECTORY, "cppcheck_suppressions.txt")
+THIRD_PARTY = "third_party/"
+WAYLAND_LIBRARY = os.path.join(DIRECTORY, "wayland.cfg")   # libwayland list macros: cppcheck runs without system headers
 CHECKS = ("gcc-analyzer", "cppcheck", "sparse", "function-shape")
 
 GCC_FUNCTION = re.compile(r"^(?P<file>[^:\s]+): In function '(?P<function>[^']+)':$")
@@ -32,7 +34,10 @@ def location(match):
 
 
 def compile_command(arguments, source):
-    flags = shlex.split(arguments.user_flags if source.startswith("distribution/") else arguments.kernel_flags)
+    if source in arguments.wayland_sources:
+        flags = shlex.split(arguments.wayland_flags)
+    else:
+        flags = shlex.split(arguments.user_flags if source.startswith("distribution/") else arguments.kernel_flags)
     return flags + [source, "-c", "-o", "/dev/null"]
 
 
@@ -53,7 +58,9 @@ def gcc_analyzer_findings(arguments, source):
 
 
 def sparse_findings(arguments, source):
-    output = run(["cgcc", "-no-compile"] + compile_command(arguments, source), environment={"REAL_CC": "x86_64-linux-gnu-gcc"})
+    # libwayland's wl_resource_for_each macros assign 0 to a pointer.
+    quiet = ["-Wno-non-pointer-null"] if source in arguments.wayland_sources else []
+    output = run(["cgcc", "-no-compile"] + quiet + compile_command(arguments, source), environment={"REAL_CC": "x86_64-linux-gnu-gcc"})
     findings = []
     for line in output.splitlines():
         match = SPARSE_WARNING.match(line)
@@ -63,22 +70,30 @@ def sparse_findings(arguments, source):
     return findings
 
 
-def cppcheck_findings(arguments, sources):
-    include_flags = [flag for flag in shlex.split(arguments.kernel_flags + " " + arguments.user_flags) if flag.startswith("-I")]
+def include_flags(flags):
+    return sorted(set(flag for flag in shlex.split(flags) if flag.startswith("-I")))
+
+
+def cppcheck_run(includes, sources):
     command = ["cppcheck", "-q", "--enable=warning,performance,portability", "--inline-suppr",
                "--suppressions-list=" + CPPCHECK_SUPPRESSIONS, "--max-configs=1", "-D__x86_64__", "-D__GNUC__",
-               "-j", str(os.cpu_count()), "--template={file}|{id}|{message}"] + sorted(set(include_flags)) + sources
-    findings = []
-    for line in run(command).splitlines():
-        if line.count("|") >= 2 and not line.startswith("..."):
-            findings.append(line)
-    return findings
+               "-j", str(os.cpu_count()), "--template={file}|{id}|{message}"] + includes + sources
+    return [line for line in run(command).splitlines()
+            if line.count("|") >= 2 and not line.startswith("...") and not line.startswith(THIRD_PARTY)]
+
+
+def cppcheck_findings(arguments, sources):
+    wayland = [source for source in sources if source in arguments.wayland_sources]
+    others = [source for source in sources if source not in arguments.wayland_sources]
+    return (cppcheck_run(include_flags(arguments.kernel_flags + " " + arguments.user_flags), others) +
+            cppcheck_run(include_flags(arguments.wayland_flags) + ["--library=" + WAYLAND_LIBRARY], wayland))
 
 
 def per_file(function, arguments, sources):
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
         results = executor.map(lambda source: function(arguments, source), sources)
-    unique = {finding for result in results for finding in result}   # a header finding repeats in every includer
+    # A header finding repeats in every includer; vendored code is never edited (clean-code skill).
+    unique = {finding for result in results for finding in result if not finding[0].startswith(THIRD_PARTY)}
     return ["%s|%s" % (path, message) for path, _, message in sorted(unique)]
 
 
@@ -122,6 +137,8 @@ def main():
     parser.add_argument("--kernel-flags", required=True, help="the kernel compiler flags")
     parser.add_argument("--user-flags", required=True, help="the userspace compiler flags")
     parser.add_argument("--kernel-sources", nargs="+", required=True)
+    parser.add_argument("--wayland-flags", required=True, help="the compiler flags of the glibc Wayland programs")
+    parser.add_argument("--wayland-sources", nargs="+", required=True)
     parser.add_argument("--update", action="store_true", help="rewrite the baselines with today's findings")
     parser.add_argument("--only", choices=CHECKS, action="append", help="run only this check (repeatable)")
     arguments = parser.parse_args()
@@ -130,7 +147,7 @@ def main():
     user_sources = [source.replace(os.sep, "/") for source in user_sources]
     if not user_sources:
         parser.error("no C sources found in distribution/userspace")
-    sources = list(arguments.kernel_sources) + user_sources
+    sources = list(arguments.kernel_sources) + sorted(set(user_sources) | set(arguments.wayland_sources))
     new_total = 0
     for check in arguments.only or CHECKS:
         findings = collect(check, arguments, sources)

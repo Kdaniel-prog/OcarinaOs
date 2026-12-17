@@ -1,0 +1,251 @@
+/* distribution/desktop/toolkit/draw.c — rounded boxes with anti-aliased corners, gradients and icons, drawn with pixman. */
+#include "toolkit_private.h"
+#include <math.h>
+
+#define CHANNEL_MAXIMUM     255u
+#define CHANNEL_TO_16_BITS  257u
+#define CORNER_HASH_PRIME   31u
+#define GRADIENT_STOP_LIMIT 8
+#define WALLPAPER_ANGLE     160.0f
+#define DEGREES_PER_HALF_TURN 180.0f
+#define WALLPAPER_GLOW_STOPS 2
+
+typedef struct {
+    float                   x, y, radius_x, radius_y;
+    toolkit_gradient_stop_t stops[WALLPAPER_GLOW_STOPS];
+} wallpaper_glow_t;
+
+static const toolkit_gradient_stop_t wallpaper_base[] = { { 0, 0xFF07111F }, { 0.45f, 0xFF0B1A33 }, { 1, 0xFF120A2A } };
+
+/* Painted bottom first: CSS lists the top layer first. */
+static const wallpaper_glow_t wallpaper_glows[] = {
+    { 0.55f, 0.65f, 0.365f, 0.463f, { { 0, 0x5900C8AA }, { 0.65f, 0x0000C8AA } } },
+    { 0.18f, 0.85f, 0.469f, 0.556f, { { 0, 0x8C8C52FF }, { 0.6f, 0x008C52FF } } },
+    { 0.78f, 0.18f, 0.625f, 0.648f, { { 0, 0x8C4CC2FF }, { 0.6f, 0x004CC2FF } } },
+};
+
+typedef struct {
+    int x0, y0, x1, y1;
+} device_box_t;
+
+typedef struct {
+    pixman_image_t *source, *mask;
+    int             mask_x, mask_y;
+    device_box_t    box;
+} piece_t;
+
+typedef struct {
+    pixman_image_t *source;
+    device_box_t    box;
+    int             radius, stroke;   /* device pixels; stroke 0 fills the shape */
+} rounded_shape_t;
+
+static uint16_t premultiplied_channel(uint32_t channel, uint32_t alpha) {
+    return (uint16_t)(channel * alpha * CHANNEL_TO_16_BITS / CHANNEL_MAXIMUM);
+}
+
+pixman_color_t toolkit_pixman_color(toolkit_color_t color) {
+    uint32_t alpha = color >> 24;
+    return (pixman_color_t){
+        premultiplied_channel((color >> 16) & 0xFF, alpha), premultiplied_channel((color >> 8) & 0xFF, alpha),
+        premultiplied_channel(color & 0xFF, alpha), (uint16_t)(alpha * CHANNEL_TO_16_BITS),
+    };
+}
+
+static pixman_color_t straight_color(toolkit_color_t color) {
+    return (pixman_color_t){
+        (uint16_t)(((color >> 16) & 0xFF) * CHANNEL_TO_16_BITS), (uint16_t)(((color >> 8) & 0xFF) * CHANNEL_TO_16_BITS),
+        (uint16_t)((color & 0xFF) * CHANNEL_TO_16_BITS), (uint16_t)((color >> 24) * CHANNEL_TO_16_BITS),
+    };
+}
+
+static device_box_t device_box(const toolkit_canvas_t *canvas, const toolkit_rectangle_t *area) {
+    float scale = canvas->scale;
+    return (device_box_t){
+        (int)lroundf(area->x * scale), (int)lroundf(area->y * scale),
+        (int)lroundf((area->x + area->width) * scale), (int)lroundf((area->y + area->height) * scale),
+    };
+}
+
+static void paint(toolkit_canvas_t *canvas, const piece_t *piece) {
+    int width = piece->box.x1 - piece->box.x0, height = piece->box.y1 - piece->box.y0;
+    if (width <= 0 || height <= 0) return;
+    pixman_image_composite32(PIXMAN_OP_OVER, piece->source, piece->mask, canvas->image, piece->box.x0, piece->box.y0,
+                             piece->mask_x, piece->mask_y, piece->box.x0, piece->box.y0, width, height);
+}
+
+static float clamped_coverage(float value) {
+    return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
+/* A 2r x 2r circle (or ring) whose quarters are the four corners; coverage from each pixel centre's distance to the arc. */
+static pixman_image_t *corner_mask_build(int radius, int stroke) {
+    int size = 2 * radius;
+    pixman_image_t *mask = pixman_image_create_bits(PIXMAN_a8, size, size, NULL, 0);
+    if (!mask) return NULL;
+    uint8_t *pixels = (uint8_t *)pixman_image_get_data(mask);
+    int stride = pixman_image_get_stride(mask);
+    for (int row = 0; row < size; row++)
+        for (int column = 0; column < size; column++) {
+            float distance = hypotf((float)column + 0.5f - (float)radius, (float)row + 0.5f - (float)radius);
+            float outer = clamped_coverage((float)radius - distance + 0.5f);
+            float inner = stroke ? clamped_coverage((float)(radius - stroke) - distance + 0.5f) : 0;
+            pixels[row * stride + column] = (uint8_t)lroundf((outer - inner) * (float)CHANNEL_MAXIMUM);
+        }
+    return mask;
+}
+
+static pixman_image_t *corner_mask(toolkit_window_t *window, int radius, int stroke) {
+    toolkit_corner_mask_t *slot = &window->corner_masks[((unsigned)radius * CORNER_HASH_PRIME + (unsigned)stroke) % TOOLKIT_CORNER_CACHE_SIZE];
+    if (slot->mask && slot->radius == radius && slot->stroke == stroke) return slot->mask;
+    if (slot->mask) pixman_image_unref(slot->mask);
+    *slot = (toolkit_corner_mask_t){ radius, stroke, corner_mask_build(radius, stroke) };
+    return slot->mask;
+}
+
+static void rounded_corners(toolkit_canvas_t *canvas, const rounded_shape_t *shape) {
+    int radius = shape->radius;
+    const device_box_t *box = &shape->box;
+    pixman_image_t *mask = corner_mask(canvas->window, radius, shape->stroke);
+    if (!mask) return;
+    paint(canvas, &(piece_t){ shape->source, mask, 0, 0, { box->x0, box->y0, box->x0 + radius, box->y0 + radius } });
+    paint(canvas, &(piece_t){ shape->source, mask, radius, 0, { box->x1 - radius, box->y0, box->x1, box->y0 + radius } });
+    paint(canvas, &(piece_t){ shape->source, mask, 0, radius, { box->x0, box->y1 - radius, box->x0 + radius, box->y1 } });
+    paint(canvas, &(piece_t){ shape->source, mask, radius, radius, { box->x1 - radius, box->y1 - radius, box->x1, box->y1 } });
+}
+
+static void rounded_paint(toolkit_canvas_t *canvas, const rounded_shape_t *shape) {
+    const device_box_t *box = &shape->box;
+    int radius = shape->radius, stroke = shape->stroke;
+    if (radius > 0) rounded_corners(canvas, shape);
+    if (stroke == 0) {
+        paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, { box->x0 + radius, box->y0, box->x1 - radius, box->y0 + radius } });
+        paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, { box->x0, box->y0 + radius, box->x1, box->y1 - radius } });
+        paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, { box->x0 + radius, box->y1 - radius, box->x1 - radius, box->y1 } });
+        return;
+    }
+    int edge = radius > stroke ? radius : stroke;
+    paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, { box->x0 + radius, box->y0, box->x1 - radius, box->y0 + stroke } });
+    paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, { box->x0 + radius, box->y1 - stroke, box->x1 - radius, box->y1 } });
+    paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, { box->x0, box->y0 + edge, box->x0 + stroke, box->y1 - edge } });
+    paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, { box->x1 - stroke, box->y0 + edge, box->x1, box->y1 - edge } });
+}
+
+static pixman_image_t *solid_source(toolkit_color_t color) {
+    pixman_color_t pixman_color = toolkit_pixman_color(color);
+    return pixman_image_create_solid_fill(&pixman_color);
+}
+
+static pixman_image_t *radial_source(const toolkit_canvas_t *canvas, const toolkit_gradient_t *gradient, const pixman_gradient_stop_t *stops) {
+    float scale = canvas->scale, width = gradient->area.width * scale, height = gradient->area.height * scale;
+    double centre_x = (gradient->area.x * scale) + gradient->start_x * width, centre_y = (gradient->area.y * scale) + gradient->start_y * height;
+    double radius_x = gradient->radius_x * width, radius_y = gradient->radius_y * height;
+    if (radius_x <= 0 || radius_y <= 0) return NULL;
+    pixman_point_fixed_t centre = { pixman_double_to_fixed(centre_x), pixman_double_to_fixed(centre_y) };
+    pixman_image_t *source = pixman_image_create_radial_gradient(&centre, &centre, 0, pixman_double_to_fixed(radius_x), stops, gradient->stop_count);
+    if (!source) return NULL;
+    double squeeze = radius_x / radius_y;   /* turns the circle into the ellipse */
+    pixman_transform_t transform;
+    pixman_transform_init_identity(&transform);
+    transform.matrix[1][1] = pixman_double_to_fixed(squeeze);
+    transform.matrix[1][2] = pixman_double_to_fixed(centre_y * (1 - squeeze));
+    pixman_image_set_transform(source, &transform);
+    return source;
+}
+
+static pixman_image_t *gradient_source(const toolkit_canvas_t *canvas, const toolkit_gradient_t *gradient) {
+    pixman_gradient_stop_t stops[GRADIENT_STOP_LIMIT];
+    if (gradient->stop_count < 1 || gradient->stop_count > GRADIENT_STOP_LIMIT) return NULL;
+    for (int index = 0; index < gradient->stop_count; index++)
+        stops[index] = (pixman_gradient_stop_t){ pixman_double_to_fixed(gradient->stops[index].offset), straight_color(gradient->stops[index].color) };
+    pixman_image_t *source;
+    if (gradient->radial) source = radial_source(canvas, gradient, stops);
+    else {
+        float scale = canvas->scale, width = gradient->area.width * scale, height = gradient->area.height * scale;
+        float left = gradient->area.x * scale, top = gradient->area.y * scale;
+        pixman_point_fixed_t start = { pixman_double_to_fixed(left + gradient->start_x * width), pixman_double_to_fixed(top + gradient->start_y * height) };
+        pixman_point_fixed_t end = { pixman_double_to_fixed(left + gradient->end_x * width), pixman_double_to_fixed(top + gradient->end_y * height) };
+        source = pixman_image_create_linear_gradient(&start, &end, stops, gradient->stop_count);
+    }
+    if (source) pixman_image_set_repeat(source, PIXMAN_REPEAT_PAD);
+    return source;
+}
+
+static int device_radius(const toolkit_canvas_t *canvas, float radius, const device_box_t *box) {
+    int result = (int)lroundf(radius * canvas->scale);
+    int limit = (box->x1 - box->x0 < box->y1 - box->y0 ? box->x1 - box->x0 : box->y1 - box->y0) / 2;
+    return result < 0 ? 0 : result > limit ? limit : result;
+}
+
+void toolkit_draw_box(toolkit_canvas_t *canvas, const toolkit_box_t *box) {
+    device_box_t area = device_box(canvas, &box->area);
+    int radius = device_radius(canvas, box->radius, &area);
+    pixman_image_t *fill = box->fill_gradient ? gradient_source(canvas, box->fill_gradient) : (box->fill >> 24) ? solid_source(box->fill) : NULL;
+    if (fill) {
+        rounded_paint(canvas, &(rounded_shape_t){ fill, area, radius, 0 });
+        pixman_image_unref(fill);
+    }
+    if (!(box->stroke >> 24)) return;
+    pixman_image_t *stroke = solid_source(box->stroke);
+    if (!stroke) return;
+    int stroke_width = (int)lroundf(box->stroke_width * canvas->scale);
+    rounded_paint(canvas, &(rounded_shape_t){ stroke, area, radius, stroke_width > 0 ? stroke_width : 1 });
+    pixman_image_unref(stroke);
+}
+
+void toolkit_draw_gradient(toolkit_canvas_t *canvas, const toolkit_gradient_t *gradient) {
+    pixman_image_t *source = gradient_source(canvas, gradient);
+    if (!source) return;
+    paint(canvas, &(piece_t){ source, NULL, 0, 0, device_box(canvas, &gradient->area) });
+    pixman_image_unref(source);
+}
+
+void toolkit_draw_icon(toolkit_canvas_t *canvas, const toolkit_icon_t *icon) {
+    if (!canvas->window->icons) return;
+    device_box_t area = device_box(canvas, &icon->area);
+    icon_request_t request = { icon->name, area.x1 - area.x0, icon->color };
+    pixman_image_t *image = icon_library_image(canvas->window->icons, &request);
+    if (!image) return;
+    pixman_image_composite32(PIXMAN_OP_OVER, image, NULL, canvas->image, 0, 0, 0, 0, area.x0, area.y0, request.size, request.size);
+}
+
+/* CSS: the gradient line runs through the centre, long enough that the corners get the end colours. */
+void toolkit_gradient_set_angle(toolkit_gradient_t *gradient, float degrees) {
+    float angle = degrees * (float)M_PI / DEGREES_PER_HALF_TURN, direction_x = sinf(angle), direction_y = -cosf(angle);
+    float width = gradient->area.width, height = gradient->area.height;
+    if (width <= 0 || height <= 0) return;
+    float half_length = (fabsf(width * direction_x) + fabsf(height * direction_y)) / 2;
+    float half_x = half_length * direction_x / width, half_y = half_length * direction_y / height;
+    gradient->start_x = 0.5f - half_x;
+    gradient->start_y = 0.5f - half_y;
+    gradient->end_x = 0.5f + half_x;
+    gradient->end_y = 0.5f + half_y;
+}
+
+static void wallpaper_render(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area) {
+    toolkit_gradient_t base = { .area = *area, .stops = wallpaper_base, .stop_count = sizeof(wallpaper_base) / sizeof(wallpaper_base[0]) };
+    toolkit_gradient_set_angle(&base, WALLPAPER_ANGLE);
+    toolkit_draw_gradient(canvas, &base);
+    for (size_t index = 0; index < sizeof(wallpaper_glows) / sizeof(wallpaper_glows[0]); index++) {
+        const wallpaper_glow_t *glow = &wallpaper_glows[index];
+        toolkit_draw_gradient(canvas, &(toolkit_gradient_t){ *area, 1, glow->x, glow->y, 0, 0, glow->radius_x, glow->radius_y,
+                                                             glow->stops, WALLPAPER_GLOW_STOPS });
+    }
+}
+
+/* Four full-size gradients are slow, so the wallpaper is rendered once per size and copied after that. */
+void toolkit_draw_wallpaper(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area) {
+    toolkit_window_t *window = canvas->window;
+    device_box_t box = device_box(canvas, area);
+    int width = box.x1 - box.x0, height = box.y1 - box.y0;
+    if (width <= 0 || height <= 0) return;
+    pixman_image_t *cache = window->wallpaper;
+    if (!cache || pixman_image_get_width(cache) != width || pixman_image_get_height(cache) != height) {
+        if (cache) pixman_image_unref(cache);
+        cache = window->wallpaper = pixman_image_create_bits(PIXMAN_x8r8g8b8, width, height, NULL, 0);
+        if (!cache) return;
+        toolkit_canvas_t target = { cache, canvas->scale, (float)width / canvas->scale, (float)height / canvas->scale, window };
+        wallpaper_render(&target, &(toolkit_rectangle_t){ 0, 0, target.width, target.height });
+    }
+    pixman_image_composite32(PIXMAN_OP_SRC, cache, NULL, canvas->image, 0, 0, 0, 0, box.x0, box.y0, width, height);
+}

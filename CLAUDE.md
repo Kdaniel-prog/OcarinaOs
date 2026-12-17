@@ -46,17 +46,17 @@ wsl.exe -e bash -c "cd /mnt/b/codes/OcarinaOs && timeout 25 qemu-system-x86_64 -
 make run        # BIOS + BGA, QEMU window
 make run-uefi   # UEFI + virtio-vga (needs ovmf)
 ```
-Toolchain: `x86_64-linux-gnu-gcc`, `x86_64-linux-gnu-ld`, `nasm -f elf64`, `xorriso`, `qemu-system-x86_64` (QEMU 11.1 + virglrenderer 1.3 from source in `/usr/local` on the WSL2 host, for Venus; see docs/testing.md).
+Toolchain: `x86_64-linux-gnu-gcc`, `x86_64-linux-gnu-ld`, `nasm -f elf64`, `xorriso`, host `gcc` with `libwayland-dev`, `wayland-protocols`, `libpixman-1-dev`, `libxkbcommon-dev`, `libfreetype-dev` and `g++` (the compositor and the UI toolkit; HarfBuzz and Inter are fetched by `tools/fetch_release.sh`), `qemu-system-x86_64` (QEMU 11.1 + virglrenderer 1.3 from source in `/usr/local` on the WSL2 host, for Venus; see docs/testing.md).
 Skills: `/build`, `/test`, `/run`, `/status`, plus `clean-code` and `os-architecture` (loaded automatically by context).
 
-A good boot prints `Hello from Linux/Windows/macOS userspace!`, then `[comp] listening on /run/ocarina/compositor.sock`
-and `[setup] framebuffer mapped, entering render loop`.
+A good boot prints `Hello from Linux/Windows/macOS userspace!`, then `[wayland] output <width>x<height> on /dev/fb0`
+and `[wayland] listening on wayland-0`.
 
 ## Layout
 | Path | What |
 |------|------|
-| `distribution/boot/limine.conf` | Limine config: normal, safe mode and recovery entries ([docs/boot.md](docs/boot.md)); module order matters (0 hello, 1 wintest, 2 mactest, 3 compositor, 4 setup, 5 terminal, then `lib:`/`ld:` glibc modules, then `drm_test`, `alsa_test`, `uevent_test` and `splash`, found by name) |
-| `kernel/hal/` | cpu (GDT/IDT/syscall asm), display (fb, bga, virtio_gpu, software cursor, GPU identification and self-test), input (PS/2, evdev registry `input/evdev.c`), usb (xHCI, HID parser, mass storage), storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA, virtio-snd, ALSA `/dev/snd`), net (Ethernet drivers, Wi-Fi detection). Support matrix: [docs/hardware.md](docs/hardware.md) |
+| `distribution/boot/limine.conf` | Limine config: normal, safe mode and recovery entries ([docs/boot.md](docs/boot.md)); module order matters (0 hello, 1 wintest, 2 mactest, then `lib:`/`ld:` glibc, Wayland and toolkit libraries, `/usr/bin/ocarina-compositor`, the keymap, icon pack, logo, font and `/usr/bin/ocarina-setup`, then `drm_test`, `alsa_test`, `uevent_test` and `splash`, found by name) |
+| `kernel/hal/` | cpu (GDT/IDT/syscall asm), display (fb, bga, virtio_gpu, GPU identification and self-test), input (PS/2, evdev registry `input/evdev.c`), usb (xHCI, HID parser, mass storage), storage (ATA PIO, AHCI, NVMe, virtio-blk), audio (HDA, virtio-snd, ALSA `/dev/snd`), net (Ethernet drivers, Wi-Fi detection). Support matrix: [docs/hardware.md](docs/hardware.md) |
 | `kernel/core/main.c` | `kmain` init sequence; `boot_parameters.c` (kernel command line), `log.c` (kernel log ring, [docs/logging.md](docs/logging.md)), `console.c` (system console), `panic.c` (`kernel_panic`), `stack_protector.c` (canary, stack self-test) |
 | `kernel/mm`, `kernel/sched` | PMM/VMM/heap, guarded kernel stacks, user-memory helpers ([docs/security.md](docs/security.md)); SMP EEVDF scheduler with per-CPU run queues, tickless timers, kernel lock ([docs/scheduler.md](docs/scheduler.md)) |
 | `kernel/compatibility/linux` | Linux personality: ELF loader, syscall table (`syscall.c`) and `*_syscalls.c` per area, threads, signals, futex, mmap, fd table, pipes, AF_UNIX, AF_INET socket families (`inet_socket.c`, `tcp_socket.c`), interface ioctls ([docs/linux-abi.md](docs/linux-abi.md)) |
@@ -69,12 +69,12 @@ and `[setup] framebuffer mapped, entering render loop`.
 | `kernel/drm` | Linux DRM ABI on `/dev/dri/card0` + `renderD128`: KMS, GEM, virtio-gpu ioctls ([docs/drivers/graphics.md](docs/drivers/graphics.md)) |
 | `kernel/driver_compatibility/linux` | Linux driver shim (LinuxKPI-style, built against upstream Linux 6.18 headers, only `kernel_bridge.c` sees kernel headers; runs virtio-rng and the cfg80211/mac80211 Wi-Fi stack); upstream Linux code is fetched into ignored `third_party/linux/` ([docs](docs/drivers/linux-driver-compatibility.md)) |
 | `kernel/net` | network stack: `core/` (interfaces incl. `lo`, timers, ARP/NDP neighbour cache, IPv4, IPv6 with SLAAC and DHCPv6, ICMP, raw, routing, DHCP, packet filter with connection tracking), `udp/`, `tcp/` (RFC 9293, SACK, CUBIC); the AF_INET socket families live in `kernel/compatibility/linux` ([docs/network-stack.md](docs/network-stack.md), drivers in [docs/drivers/network.md](docs/drivers/network.md)) |
-| `kernel/wayland` | in-kernel Wayland server: migration leftover, move it to the userspace compositor (U1) and then delete it |
-| `distribution/userspace/` | user programs: `splash/` (boot splash, [docs/boot.md](docs/boot.md#boot-splash)), `compositor/`, `setup/` (OOBE wizard), `terminal/`, `drm_test/` (DRM smoke test), `alsa_test/` (ALSA smoke test), `uevent_test/` (USB hot-unplug uevent), `installer/` (`ocarina-install`: GPT, FAT32, ext4 formatters, [docs/installer.md](docs/installer.md)), `install_test/` (step 26 service), `libc/syscall.h` |
+| `distribution/desktop/` | `splash/` (boot splash, [docs/boot.md](docs/boot.md#boot-splash)); `wayland_compositor/`: the Wayland compositor (libwayland-server, pixman, libxkbcommon); `toolkit/`: the UI library `libocarina-toolkit.so.0` (window, input and focus, shapes, Inter text through FreeType + HarfBuzz, Fluent icons through nanosvg); `setup_wizard/`: `ocarina-setup`. All built by `distribution/wayland.mk` into `build/wayland/` with the test client `distribution/userspace/wayland_test/`; the `compositor` and `setup` services start them; `make iso-wayland-test` adds the test client (`make test` step 29) ([docs/compositor.md](docs/compositor.md)) |
+| `distribution/userspace/` | user programs: `drm_test/` (DRM smoke test), `alsa_test/` (ALSA smoke test), `uevent_test/` (USB hot-unplug uevent), `installer/` (`ocarina-install`: GPT, FAT32, ext4 formatters, [docs/installer.md](docs/installer.md)), `install_test/` (step 26 service), `libc/syscall.h` |
 | `tools/` | host tools (limine binaries, `make_splash_assets.py`), `test/smoke_test.sh`, `gpu/` (QEMU GPU profiles, VFIO binding; `make test-gpu`, [docs/drivers/gpu-testing.md](docs/drivers/gpu-testing.md)) |
 
 GUI architecture: the kernel only exposes devices (`/dev/fb0`, evdev, shm, AF_UNIX). All drawing happens in userspace
-(compositor + client apps over `/run/ocarina/compositor.sock`). Never add new GUI code to the kernel.
+(the Wayland compositor + client apps over `$XDG_RUNTIME_DIR/wayland-0`). Never add new GUI code to the kernel.
 
 ## Known pitfalls
 - User memory only through `kernel/mm/user_memory.h` (`copy_from_user`, `put_user`, …): SMAP faults on any other access ([docs/security.md](docs/security.md)).

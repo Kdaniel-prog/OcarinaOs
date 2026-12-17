@@ -22,8 +22,19 @@
 static vnode_ops_t block_device_file_ops;
 static vnode_t *device_directory;
 
-/* Moves length bytes at a byte offset, reading whole sectors and writing back the partial ones; the caller holds the device. */
-static int64_t block_device_file_copy(block_device_t *device, void *buffer, uint64_t offset, uint64_t length, int writing) {
+/* One read or write of a block device file at a byte offset. */
+typedef struct {
+    void    *buffer;
+    uint64_t offset;
+    uint64_t length;
+    int      writing;
+} block_file_request_t;
+
+/* Moves the bytes, reading whole sectors and writing back the partial ones; the caller holds the device. */
+static int64_t block_device_file_copy(block_device_t *device, const block_file_request_t *request) {
+    uint8_t *buffer = request->buffer;
+    uint64_t offset = request->offset, length = request->length;
+    int writing = request->writing;
     uint64_t sector_size = device->sector_size;
     uint64_t device_bytes = device->sector_count * sector_size;
     if (offset >= device_bytes) return writing ? VFS_ERROR_NO_SPACE : 0;
@@ -40,10 +51,10 @@ static int64_t block_device_file_copy(block_device_t *device, void *buffer, uint
         if (chunk > length - done) chunk = length - done;
         if ((!writing || chunk != sector_size) && block_read(device, sector_number, 1, sector) < 0) { result = VFS_ERROR_IO; break; }
         if (writing) {
-            memory_copy(sector + in_sector, (uint8_t *)buffer + done, chunk);
+            memory_copy(sector + in_sector, buffer + done, chunk);
             if (block_write(device, sector_number, 1, sector) < 0) { result = VFS_ERROR_IO; break; }
         } else {
-            memory_copy((uint8_t *)buffer + done, sector + in_sector, chunk);
+            memory_copy(buffer + done, sector + in_sector, chunk);
         }
         done += chunk;
     }
@@ -52,21 +63,21 @@ static int64_t block_device_file_copy(block_device_t *device, void *buffer, uint
 }
 
 /* An unplugged device fails every request, so a descriptor opened before the unplug never reaches a disk in the same slot. */
-static int64_t block_device_file_transfer(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length, int writing) {
+static int64_t block_device_file_transfer(vnode_t *vn, const block_file_request_t *request) {
     block_device_t *device = vn->private;
     if (!device) return VFS_ERROR_IO;
     block_device_retain(device);
-    int64_t result = block_device_file_copy(device, buffer, offset, length, writing);
+    int64_t result = block_device_file_copy(device, request);
     block_device_release(device);
     return result;
 }
 
 static int64_t block_device_file_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
-    return block_device_file_transfer(vn, buffer, offset, length, 0);
+    return block_device_file_transfer(vn, &(block_file_request_t){ buffer, offset, length, 0 });
 }
 
 static int64_t block_device_file_write(vnode_t *vn, const void *buffer, uint64_t offset, uint64_t length) {
-    return block_device_file_transfer(vn, (void *)buffer, offset, length, 1);
+    return block_device_file_transfer(vn, &(block_file_request_t){ (void *)buffer, offset, length, 1 });
 }
 
 static int block_device_file_sync(vnode_t *vn) {

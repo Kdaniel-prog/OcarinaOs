@@ -58,7 +58,6 @@
 #include "console.h"
 #include "boot_parameters.h"
 #include "panic.h"
-#include "../wayland/wayland.h"
 #include "core/net.h"
 #include "drivers/network/network_driver.h"
 #include "drivers/storage/ata.h"
@@ -355,9 +354,6 @@ void __attribute__((no_stack_protector)) kmain(void) {
     /* ── Networking ─────────────────────────────────────────────────── */
     network_drivers_probe_all();
     net_init();
-
-    /* ── Wayland compositor server ───────────────────────────────────── */
-    wayland_init();
 
     if (boot_parameters.linux_drivers_disabled) serial_puts("[linux] driver compatibility layer disabled by command line\n");
     else if (linux_compatibility_initialize) linux_compatibility_initialize();

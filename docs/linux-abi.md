@@ -551,7 +551,6 @@ Linux 6.7. Checked by `OCARINA-ABI-MEMFD-SEALS`.
 ## Known gaps
 - Sleeps use nanosecond deadlines, but poll/epoll/futex/timerfd timeouts round to 10 ms ticks. `CLOCK_REALTIME` starts
   from the CMOS clock. There is no vDSO, so `clock_gettime` is a syscall and takes the kernel lock.
-- Kernel-side AF_UNIX peers (the in-kernel Wayland server) are re-polled every tick.
 - No FIFOs (`mknod`, `mkfifo`), no hard links, no ptrace, only cgroup, UTS and IPC namespaces ([process-management.md](process-management.md#namespaces-namespacec-uts_namespacec-ipc_namespacec)), no `/proc/loadavg`.
 - Threads run on all CPUs, but kernel code runs under one kernel lock, so syscalls are serialized
   ([scheduler.md](scheduler.md)).

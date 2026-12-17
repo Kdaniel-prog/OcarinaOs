@@ -16,8 +16,8 @@ Read these before you design anything:
    and kernel UAPI headers, never guess.
 2. **No GUI in the kernel.** The kernel exposes devices: DRM/KMS on `/dev/dri/card0`, evdev, shm, sockets. All drawing
    happens in userspace.
-3. **The compositor speaks real Wayland** (xdg-shell, wl_shm, wl_seat, then linux-dmabuf). Don't extend the old custom
-   protocol (`distribution/desktop/compositor/proto.h`) or the in-kernel `kernel/wayland/` server. Migrate them, then delete them.
+3. **The compositor speaks real Wayland** (xdg-shell, wl_shm, wl_seat, then linux-dmabuf): `distribution/desktop/wayland_compositor/`
+   on upstream libwayland-server. Every UI program is an ordinary Wayland client; never invent a private protocol.
 4. **Windows software runs through the Ocarina Game Layer** (Wine + DXVK + VKD3D-Proton) on the Linux ABI.
    The native NT personality is only for small PE tools. Don't grow a Win32 rewrite.
 5. **Reuse unmodified upstream userspace** (glibc, Mesa, Wine, SDL, Chrome) wherever possible. If a program fails,
