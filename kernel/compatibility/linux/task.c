@@ -9,6 +9,7 @@
 #include "../../sched/sched.h"
 #include "platform/system_timer.h"
 #include "../../mm/heap.h"
+#include "../../vfs/dentry.h"
 #include <stddef.h>
 
 #define DEFAULT_UMASK 022
@@ -206,6 +207,8 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         linux->oom_score_adjust = parent->oom_score_adjust;
         memory_copy(linux->command_name, parent->command_name, sizeof(linux->command_name));
         string_copy(linux->current_directory, parent->current_directory, VFS_PATH_MAX);
+        linux->working_directory = parent->working_directory;
+        if (linux->working_directory) dentry_retain(linux->working_directory);
         string_copy(linux->executable_path, parent->executable_path, VFS_PATH_MAX);
     } else {
         linux->process_group  = linux_pid(linux);
@@ -286,6 +289,7 @@ static void process_put(linux_process_t *process) {
     if (--process->reference_count > 0) return;
     signal_pending_clear(&process->shared_pending);
     if (process->files) fd_table_release(process->files);
+    dentry_release(process->working_directory);
     signalfd_process_released(process);
     release_address_space(process);
     if (process->signal_handlers) signal_handlers_release(process->signal_handlers);
@@ -382,6 +386,8 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
     process->exit_uid = current_credentials()->uid;
     io_uring_task_cancel(process);
     if (process->files) { fd_table_release(process->files); process->files = NULL; }
+    dentry_release(process->working_directory);
+    process->working_directory = NULL;
     int orphan_count = reparent_children(process);
     linux_process_t *first_orphan = orphan_count ? new_reaper(process)->first_child : NULL;
     process->wait_status = wait_status;

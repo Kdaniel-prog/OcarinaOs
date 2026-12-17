@@ -201,6 +201,7 @@ static const uint16_t index_name[] = { '$', 'I', '3', '0' };
 #define INDEX_NAME_LENGTH (sizeof(index_name) / sizeof(index_name[0]))
 
 static vnode_ops_t ntfs_ops;
+static int ntfs_unmount(vnode_t *root);
 
 
 static int is_power_of_two(uint64_t value) { return value && !(value & (value - 1)); }
@@ -861,7 +862,7 @@ static int ntfs_statistics(vnode_t *vn, vfs_statistics_t *out) {
 
 static vnode_ops_t ntfs_ops = {
     .statistics = ntfs_statistics, .release = ntfs_release, .read = ntfs_read, .write = ntfs_write, .lookup = ntfs_lookup, .readdir = ntfs_readdir, .truncate = ntfs_truncate,
-    .read_page = page_cache_read_page,
+    .read_page = page_cache_read_page, .unmount = ntfs_unmount,
 };
 
 /* ── Mount ───────────────────────────────────────────────────────────── */
@@ -946,12 +947,27 @@ static void filesystem_destroy(ntfs_filesystem_t *filesystem) {
     for (uint32_t bucket = 0; bucket < filesystem->nodes.bucket_count; bucket++)
         for (node_hash_link_t *link = filesystem->nodes.buckets[bucket], *following; link; link = following) {
             following = link->next;
+            page_cache_invalidate(&node_from_link(link)->vnode, 0, UINT64_MAX);
             node_free(node_from_link(link));
         }
     node_hash_destroy(&filesystem->nodes);
     stream_free(&filesystem->mft);
     kfree(filesystem->upcase);
     kfree(filesystem);
+}
+
+/* Read-only, so nothing to write back; nodes leave the hash at their last release, so only the root may be left. */
+static int ntfs_unmount(vnode_t *root) {
+    ntfs_filesystem_t *filesystem = ((ntfs_node_t *)root->private)->filesystem;
+    sleep_lock_acquire(&filesystem->lock);
+    int busy = root->reference_count > 1 || (root->flags & VNODE_FLAG_RELEASE_PENDING) || filesystem->nodes.count > 1;
+    sleep_lock_release(&filesystem->lock);
+    if (busy) return VFS_ERROR_BUSY;
+    serial_puts("[NTFS] ");
+    serial_puts(filesystem->device->name);
+    serial_puts(": unmounted\n");
+    filesystem_destroy(filesystem);
+    return 0;
 }
 
 vnode_t *ntfs_mount(block_device_t *device) {

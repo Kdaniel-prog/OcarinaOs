@@ -192,7 +192,8 @@ static vnode_ops_t route_ops = { .read = route_read };
 
 static vnode_t *proc_root;
 
-vnode_t *procfs_create_file(const char *directory, const char *name, vnode_ops_t *ops, void *private_data) {
+/* The /proc directory at the slash-separated path; create makes the missing ones. */
+static vnode_t *directory_walk(const char *directory, int create) {
     vnode_t *parent = proc_root;
     char component[VFS_NAME_MAX + 1];
     while (parent && *directory) {
@@ -205,9 +206,19 @@ vnode_t *procfs_create_file(const char *directory, const char *name, vnode_ops_t
         directory += length;
         if (*directory == '/') directory++;
         vnode_t *child = ramfs_child(parent, component);
-        parent = child ? child : ramfs_mkdir(parent, component);
+        parent = child || !create ? child : ramfs_mkdir(parent, component);
     }
+    return parent;
+}
+
+vnode_t *procfs_create_file(const char *directory, const char *name, vnode_ops_t *ops, void *private_data) {
+    vnode_t *parent = directory_walk(directory, 1);
     return parent ? ramfs_create_node(parent, name, VFS_TYPE_REG, ops, private_data) : NULL;
+}
+
+void procfs_remove(const char *directory, const char *name) {
+    vnode_t *parent = directory_walk(directory, 0);
+    if (parent) ramfs_remove(parent, name);
 }
 
 void procfs_init(vnode_t *proc_dir) {

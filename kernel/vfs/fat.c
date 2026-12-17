@@ -1160,10 +1160,32 @@ static int fat_statistics(vnode_t *vn, vfs_statistics_t *out) {
     return result;
 }
 
+static void volume_free(fat_filesystem_t *filesystem, fat_node_t *root) {
+    node_hash_destroy(&filesystem->nodes);
+    kfree(filesystem->sector_buffer);
+    kfree(filesystem->data_sector);
+    kfree(filesystem);
+    kfree(root);
+}
+
+/* Linux fat_put_super; every node holds its parent, so a root only the mount references means no node is in use. */
+static int fat_unmount(vnode_t *root) {
+    fat_filesystem_t *filesystem = ((fat_node_t *)root->private)->filesystem;
+    if (fat_sync(root) < 0) volume_log(filesystem, ": writing back at umount failed\n");
+    sleep_lock_acquire(&filesystem->lock);
+    int busy = root->reference_count > 1 || (root->flags & VNODE_FLAG_RELEASE_PENDING) || filesystem->nodes.count;
+    sleep_lock_release(&filesystem->lock);
+    if (busy) return VFS_ERROR_BUSY;
+    volume_log(filesystem, ": unmounted\n");
+    page_cache_invalidate(root, 0, UINT64_MAX);
+    volume_free(filesystem, root->private);
+    return 0;
+}
+
 static vnode_ops_t fat_ops = {
     .statistics = fat_statistics, .release = fat_release, .read = fat_read, .write = fat_write, .lookup = fat_lookup,
     .readdir = fat_readdir, .create = fat_create, .unlink = fat_unlink, .rename = fat_rename, .truncate = fat_truncate,
-    .sync = fat_sync, .page = page_cache_shared_page, .read_page = page_cache_read_page,
+    .sync = fat_sync, .unmount = fat_unmount, .page = page_cache_shared_page, .read_page = page_cache_read_page,
 };
 
 /* ── Mount ───────────────────────────────────────────────────────────── */
@@ -1244,10 +1266,7 @@ vnode_t *fat_mount(block_device_t *device) {
     if (!problem && node_hash_initialize(&filesystem->nodes) < 0) problem = ": out of memory, rejected\n";
     if (problem) {
         volume_log(filesystem, problem);
-        kfree(filesystem->sector_buffer);
-        kfree(filesystem->data_sector);
-        kfree(filesystem);
-        kfree(root);
+        volume_free(filesystem, root);
         return NULL;
     }
     fsinfo_load(filesystem, fsinfo_sector);

@@ -105,6 +105,7 @@ typedef struct linux_process {
     uint64_t                children_peak_resident_pages;  /* the largest peak among reaped children */
     char                    command_name[16];
     char                    current_directory[VFS_PATH_MAX];
+    struct dentry          *working_directory;  /* referenced, like Linux fs->pwd: umount sees its volume busy; NULL = "/" */
     char                    executable_path[VFS_PATH_MAX];
 } linux_process_t;
 

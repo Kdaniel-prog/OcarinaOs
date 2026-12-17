@@ -47,6 +47,7 @@ struct mount;
 struct dentry;
 struct open_file;
 struct poll_table;
+struct block_device;
 
 /* Device numbers as Linux new_encode_dev packs them: minor bits 0-7, major bits 8-19, upper minor bits 20-31. */
 #define VFS_DEVICE_MINOR_LOW_MASK   0xFFu
@@ -131,6 +132,8 @@ typedef struct vnode_ops {
     int      (*set_attributes)(struct vnode *vnode, const vfs_attributes_t *attributes);
     /* Sizes and free space of the volume vnode lives on; set on every table of a volume filesystem. */
     int      (*statistics)(struct vnode *vnode, vfs_statistics_t *out);
+    /* umount on the mount root: VFS_ERROR_BUSY while another node is in use, else writes back and frees the volume and root. */
+    int      (*unmount)(struct vnode *root);
 } vnode_ops_t;
 
 #define VNODE_FLAG_CASE_INSENSITIVE  0x1    /* directory matches names without case: no negative dentries */
@@ -178,6 +181,8 @@ typedef struct mount {
     uint32_t        device_number;
     const char     *filesystem_type;   /* name in /proc/self/mountinfo, e.g. "ext4" */
     uint32_t        filesystem_magic;  /* f_type of statfs */
+    struct block_device *device;       /* volume source, referenced by disk_mount.c; NULL for ramfs */
+    int             detached;          /* umount in progress: path walks no longer enter it */
 } mount_t;
 
 /* Permission policy of the calling personality (docs/security.md, "File permissions"); without one every check passes. */
@@ -199,8 +204,12 @@ void     vfs_init(void);
 int      vfs_mount(const char *path, vnode_t *root);
 /* Names the filesystem of the mount whose root is root (default: ramfs); type is a static string. */
 void     vfs_mount_describe(vnode_t *root, const char *type, uint32_t magic);
+/* umount(2): the mount at path leaves the namespace; *device gets the volume's device (NULL for none). */
+int      vfs_unmount(const char *path, struct block_device **device);
+/* Mount slots in use or free below the highest one; vfs_mount_at returns NULL for a free slot. */
 int      vfs_mount_count(void);
 const mount_t *vfs_mount_at(int index);
+int      vfs_mount_index(const mount_t *mount);
 
 void     vnode_retain(vnode_t *vnode);
 void     vnode_release(vnode_t *vnode);

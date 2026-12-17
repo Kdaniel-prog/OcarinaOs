@@ -712,9 +712,12 @@ static int change_directory(const char *path) {
     if (result < 0) return result;
     if (dentry->vnode->type != VFS_TYPE_DIR) result = -ENOTDIR;
     else result = vfs_permission(dentry->vnode, VFS_MAY_EXEC);
-    if (result == 0) result = dentry_path(dentry, linux_current_process()->current_directory, VFS_PATH_MAX);
-    dentry_release(dentry);
-    return result;
+    linux_process_t *process = linux_current_process();
+    if (result == 0) result = dentry_path(dentry, process->current_directory, VFS_PATH_MAX);
+    if (result < 0) { dentry_release(dentry); return result; }
+    dentry_release(process->working_directory);
+    process->working_directory = dentry;
+    return 0;
 }
 
 static int64_t sys_chdir(uint64_t path_address) {

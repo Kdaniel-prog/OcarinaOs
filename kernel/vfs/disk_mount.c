@@ -30,6 +30,7 @@ static int disk_mount_probe(block_device_t *device, const char *path, vnode_t *p
         int result = vfs_mount(path, root);
         if (result < 0) return result;
         vfs_mount_describe(root, kinds[index].type, kinds[index].magic);
+        root->mount->device = device;
         device->mounted = 1;
         return 0;
     }
@@ -42,6 +43,15 @@ int disk_mount_at(block_device_t *device, const char *path, vnode_t *parent) {
     int result = disk_mount_probe(device, path, parent);
     if (result < 0) block_device_release(device);
     return result;
+}
+
+int disk_unmount(const char *path) {
+    block_device_t *device = NULL;
+    int result = vfs_unmount(path, &device);
+    if (result < 0 || !device) return result;
+    device->mounted = 0;
+    block_device_release(device);
+    return 0;
 }
 
 static void mount_device(vnode_t *mount_directory, block_device_t *device) {

@@ -38,6 +38,10 @@ void      dentry_drop(dentry_t *dentry);
 void      dentry_drop_aliases_in(dentry_t *parent, vnode_t *vnode);
 /* Drops every unreferenced child of directory, so a removed directory does not stay pinned by negative entries. */
 void      dentry_prune_children(dentry_t *directory);
+/* umount: frees every unreferenced dentry below root, so only dentries in use still pin it. */
+void      dentry_prune_subtree(dentry_t *root);
+/* Drops the root of an unmounted filesystem, whose vnode the filesystem has already freed. */
+void      dentry_release_unmounted_root(dentry_t *root);
 /* rename: gives dentry its new parent and name and hashes it there. */
 int       dentry_move(dentry_t *dentry, dentry_t *new_parent, const char *new_name);
 /* A filesystem added or removed name in directory behind the VFS's back (kernel-created ramfs nodes). */

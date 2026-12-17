@@ -4,6 +4,7 @@
 #include "../../vfs/ramfs.h"
 #include "../../vfs/dentry.h"
 #include "../../lib/text.h"
+#include "../../block/block.h"
 #include "../../mm/heap.h"
 
 #define LISTING_CAPACITY        (VFS_MOUNT_MAX * (VFS_PATH_MAX + 256))
@@ -23,14 +24,17 @@ int64_t linux_mount_flags(const mount_t *mount) {
 
 /* ── /proc/self/mountinfo and /proc/mounts ───────────────────────────── */
 
-static int mount_index_of(const mount_t *mount) {
-    for (int index = 0; index < vfs_mount_count(); index++) if (vfs_mount_at(index) == mount) return index;
-    return 0;
-}
-
 static int parent_index_of(const mount_t *mount) {
     const mount_t *parent = mount->covered && mount->covered->vnode->mount ? mount->covered->vnode->mount : mount;
-    return mount_index_of(parent);
+    return vfs_mount_index(parent);
+}
+
+/* The mount source as Linux shows it: the device node of a volume, the type of a pseudo filesystem, else "none". */
+static void source_append(text_t *text, const mount_t *mount) {
+    if (mount->device) {
+        text_append(text, "/dev/");
+        text_append(text, mount->device->name);
+    } else text_append(text, pseudo_filesystem(mount) ? mount->filesystem_type : "none");
 }
 
 static void options_append(text_t *text, const mount_t *mount) {
@@ -40,7 +44,7 @@ static void options_append(text_t *text, const mount_t *mount) {
 }
 
 static void mountinfo_line(text_t *text, const mount_t *mount) {
-    text_append_decimal(text, MOUNT_IDENTIFIER_FIRST + (uint64_t)mount_index_of(mount));
+    text_append_decimal(text, MOUNT_IDENTIFIER_FIRST + (uint64_t)vfs_mount_index(mount));
     text_append_character(text, ' ');
     text_append_decimal(text, MOUNT_IDENTIFIER_FIRST + (uint64_t)parent_index_of(mount));
     text_append(text, " 0:");
@@ -52,12 +56,12 @@ static void mountinfo_line(text_t *text, const mount_t *mount) {
     text_append(text, " - ");
     text_append(text, mount->filesystem_type);
     text_append_character(text, ' ');
-    text_append(text, pseudo_filesystem(mount) ? mount->filesystem_type : "none");
+    source_append(text, mount);
     text_append(text, " rw\n");
 }
 
 static void mounts_line(text_t *text, const mount_t *mount) {
-    text_append(text, pseudo_filesystem(mount) ? mount->filesystem_type : "none");
+    source_append(text, mount);
     text_append_character(text, ' ');
     text_append(text, mount->path);
     text_append_character(text, ' ');
@@ -71,7 +75,7 @@ static int64_t listing_read(void (*line)(text_t *, const mount_t *), void *buffe
     char *content = kmalloc(LISTING_CAPACITY);
     if (!content) return -ENOMEM;
     text_t text = { content, 0, LISTING_CAPACITY, 0 };
-    for (int index = 0; index < vfs_mount_count(); index++) line(&text, vfs_mount_at(index));
+    for (int index = 0; index < vfs_mount_count(); index++) if (vfs_mount_at(index)) line(&text, vfs_mount_at(index));
     int64_t result = 0;
     if (offset < text.length) {
         if (length > text.length - offset) length = text.length - offset;

@@ -165,8 +165,18 @@ static int64_t sys_mount(uint64_t source_address, uint64_t target_address, uint6
     return disk_mount_at(device, target_path, NULL);
 }
 
+/* umount2(2) without flags: EBUSY while a file, working directory or mapping still uses the volume. */
+static int64_t sys_umount2(uint64_t target_address, uint64_t flags) {
+    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
+    if (flags) return -EINVAL;
+    char target_path[VFS_PATH_MAX];
+    int result = linux_resolve_path(AT_FDCWD, target_address, target_path);
+    return result < 0 ? result : disk_unmount(target_path);
+}
+
 void linux_register_filesystem_syscalls(syscall_fn_t *table) {
     SYSCALL(table, 165, sys_mount);
+    SYSCALL(table, 166, sys_umount2);
     SYSCALL(table, 137, sys_statfs);
     SYSCALL(table, 138, sys_fstatfs);
     SYSCALL(table, 187, sys_readahead);

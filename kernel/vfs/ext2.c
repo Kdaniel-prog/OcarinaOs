@@ -335,6 +335,7 @@ typedef struct ext2_filesystem {
     uint32_t            commits_requested;      /* by sync and fsync */
     struct ext2_filesystem *commit_next;        /* writable volumes the commit thread serves */
     struct ext2_node   *journal;
+    vnode_t            *journal_info;           /* /proc/fs/jbd2/<device>-<inode>/info */
     uint8_t            *journal_superblock;     /* journal block 0 */
     uint32_t            journal_features;
     uint32_t            journal_first;
@@ -389,6 +390,7 @@ typedef struct revoke_table {
 enum { JOURNAL_PASS_SCAN, JOURNAL_PASS_REVOKE, JOURNAL_PASS_REPLAY };
 
 static vnode_ops_t ext2_ops;
+static int ext2_unmount(vnode_t *root);
 static const uint8_t zero_padding[JOURNAL_TAIL_SIZE];
 
 static int is_dot_name(const char *name) {
@@ -3532,6 +3534,7 @@ static void transaction_abort(ext2_filesystem_t *filesystem) {
 
 static wait_queue_t commit_queue = WAIT_QUEUE_INITIALIZER;
 static ext2_filesystem_t *commit_filesystems;
+static sleep_lock_t commit_list_lock = SLEEP_LOCK_INITIALIZER;   /* held across a commit pass, so umount never frees a volume in use */
 static int commit_thread_started;
 
 static uint64_t commit_earliest_deadline(void) {
@@ -3554,6 +3557,7 @@ static void commit_thread(void) {
     for (;;) {
         wait_queue_wait(&commit_queue, commit_pending, NULL);
         sched_sleep_until(commit_earliest_deadline());
+        sleep_lock_acquire(&commit_list_lock);
         for (ext2_filesystem_t *filesystem = __atomic_load_n(&commit_filesystems, __ATOMIC_ACQUIRE); filesystem;
              filesystem = filesystem->commit_next) {
             uint64_t deadline = __atomic_load_n(&filesystem->commit_deadline, __ATOMIC_RELAXED);
@@ -3562,6 +3566,7 @@ static void commit_thread(void) {
             if (filesystem->commit_deadline && filesystem->commit_deadline <= tick_count) transaction_commit(filesystem);
             sleep_lock_release(&filesystem->lock);
         }
+        sleep_lock_release(&commit_list_lock);
     }
 }
 
@@ -3569,6 +3574,13 @@ static void commit_schedule(ext2_filesystem_t *filesystem) {
     __atomic_store_n(&filesystem->commit_deadline, tick_count + COMMIT_INTERVAL_TICKS, __ATOMIC_RELAXED);
     if (!__atomic_exchange_n(&commit_thread_started, 1, __ATOMIC_ACQ_REL)) kernel_thread_start(commit_thread);
     wait_queue_wake_all(&commit_queue);
+}
+
+/* The caller holds commit_list_lock, and readers never sleep while they walk, so unlinking needs no atomics. */
+static void commit_unregister(ext2_filesystem_t *filesystem) {
+    ext2_filesystem_t **link = &commit_filesystems;
+    while (*link && *link != filesystem) link = &(*link)->commit_next;
+    if (*link) *link = filesystem->commit_next;
 }
 
 static void commit_register(ext2_filesystem_t *filesystem) {
@@ -3759,7 +3771,7 @@ static vnode_ops_t ext2_ops = {
     .statistics = ext2_statistics, .release = ext2_release, .read = ext2_read, .write = ext2_write, .lookup = ext2_lookup,
     .readdir = ext2_readdir, .create = ext2_create, .unlink = ext2_unlink, .rename = ext2_rename,
     .symlink = ext2_symlink, .readlink = ext2_readlink, .truncate = ext2_truncate, .sync = ext2_sync,
-    .set_attributes = ext2_set_attributes,
+    .set_attributes = ext2_set_attributes, .unmount = ext2_unmount,
     .page = page_cache_shared_page, .read_page = page_cache_read_page,
 };
 
@@ -3770,6 +3782,7 @@ static vnode_ops_t ext2_ops = {
 /* The first line of the Linux file: how many transactions committed, how many sync asked for, their maximum size. */
 static int64_t journal_info_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
     const ext2_filesystem_t *filesystem = vnode->private;
+    if (!filesystem) return 0;
     char characters[JOURNAL_INFO_CAPACITY];
     text_t text = TEXT_INITIALIZER(characters);
     text_append_decimal(&text, filesystem->commits);
@@ -3784,16 +3797,36 @@ static int64_t journal_info_read(vnode_t *vnode, void *buffer, uint64_t offset, 
     return (int64_t)length;
 }
 
-static vnode_ops_t journal_info_ops = { .read = journal_info_read };
+/* An open descriptor may outlive the volume; the node goes once it is unlinked and unreferenced. */
+static void journal_info_release(vnode_t *vnode) {
+    if (vnode_release_finish(vnode) && !vnode->link_count) kfree(vnode);
+}
+
+static vnode_ops_t journal_info_ops = { .read = journal_info_read, .release = journal_info_release };
+
+#define JOURNAL_INFO_PARENT "fs/jbd2"
+
+static void journal_info_name(const ext2_filesystem_t *filesystem, text_t *text) {
+    text_append(text, filesystem->device->name);
+    text_append(text, "-");
+    text_append_decimal(text, filesystem->journal->vnode.inode_number);
+}
 
 static void journal_info_register(ext2_filesystem_t *filesystem) {
     char directory[VFS_NAME_MAX + 1];
     text_t text = TEXT_INITIALIZER(directory);
-    text_append(&text, "fs/jbd2/");
-    text_append(&text, filesystem->device->name);
-    text_append(&text, "-");
-    text_append_decimal(&text, filesystem->journal->vnode.inode_number);
-    procfs_create_file(directory, "info", &journal_info_ops, filesystem);
+    text_append(&text, JOURNAL_INFO_PARENT "/");
+    journal_info_name(filesystem, &text);
+    filesystem->journal_info = procfs_create_file(directory, "info", &journal_info_ops, filesystem);
+}
+
+static void journal_info_unregister(ext2_filesystem_t *filesystem) {
+    if (!filesystem->journal_info) return;
+    filesystem->journal_info->private = NULL;
+    char name[VFS_NAME_MAX + 1];
+    text_t text = TEXT_INITIALIZER(name);
+    journal_info_name(filesystem, &text);
+    procfs_remove(JOURNAL_INFO_PARENT, name);
 }
 
 /* ── Mount ───────────────────────────────────────────────────────────── */
@@ -3867,6 +3900,7 @@ static void filesystem_destroy(ext2_filesystem_t *filesystem) {
     for (uint32_t bucket = 0; bucket < nodes->bucket_count; bucket++)
         for (node_hash_link_t *link = nodes->buckets[bucket], *following; link; link = following) {
             following = link->next;
+            page_cache_invalidate(&node_from_link(link)->vnode, 0, UINT64_MAX);
             kfree(node_from_link(link));
         }
     node_hash_destroy(nodes);
@@ -3878,6 +3912,37 @@ static void filesystem_destroy(ext2_filesystem_t *filesystem) {
     kfree(filesystem->journal_superblock);
     kfree(filesystem->scratch);
     kfree(filesystem);
+}
+
+/* Only the mount's root and the filesystem's journal may hold references, and no release may be waiting for the lock. */
+static int volume_in_use(const ext2_filesystem_t *filesystem, const vnode_t *root) {
+    const node_hash_t *nodes = &filesystem->nodes;
+    for (uint32_t bucket = 0; bucket < nodes->bucket_count; bucket++)
+        for (node_hash_link_t *link = nodes->buckets[bucket]; link; link = link->next) {
+            const vnode_t *vnode = &node_from_link(link)->vnode;
+            uint32_t kept = vnode == root || (filesystem->journal && vnode == &filesystem->journal->vnode);
+            if (vnode->reference_count > kept || (vnode->flags & VNODE_FLAG_RELEASE_PENDING)) return 1;
+        }
+    return 0;
+}
+
+/* Linux ext4 put_super: commit and empty the journal, flush the disk, leave the commit thread, free the volume; a broken disk still lets go. */
+static int ext2_unmount(vnode_t *root) {
+    ext2_filesystem_t *filesystem = node_of(root)->filesystem;
+    sleep_lock_acquire(&commit_list_lock);
+    if (ext2_sync(root) < 0) log_device(filesystem->device, "writing back at umount failed");
+    sleep_lock_acquire(&filesystem->lock);
+    int result = volume_in_use(filesystem, root) ? VFS_ERROR_BUSY : 0;
+    if (result == 0) commit_unregister(filesystem);
+    sleep_lock_release(&filesystem->lock);
+    sleep_lock_release(&commit_list_lock);
+    if (result < 0) return result;
+    journal_info_unregister(filesystem);
+    serial_puts("[ext2] unmounted ");
+    serial_puts(filesystem->device->name);
+    serial_puts("\n");
+    filesystem_destroy(filesystem);
+    return 0;
 }
 
 /* Linux ext4_max_size: 32-bit logical block numbers, and without huge_file a 32-bit i_blocks in 512-byte units. */

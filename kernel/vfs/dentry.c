@@ -174,6 +174,37 @@ void dentry_prune_children(dentry_t *directory) {
         }
 }
 
+static int descends_from(const dentry_t *dentry, const dentry_t *ancestor) {
+    for (const dentry_t *parent = dentry->parent; parent; parent = parent->parent) if (parent == ancestor) return 1;
+    return 0;
+}
+
+/* Each pass unlinks its victims first and frees them after, as freeing may sleep; parents left unused go in the next pass. */
+void dentry_prune_subtree(dentry_t *root) {
+    for (;;) {
+        dentry_t *victims = NULL;
+        for (dentry_t *dentry = unused_oldest, *newer; dentry; dentry = newer) {
+            newer = dentry->unused_newer;
+            if (!descends_from(dentry, root)) continue;
+            unused_unlink(dentry);
+            hash_unlink(dentry);
+            dentry->hash_next = victims;
+            victims = dentry;
+        }
+        if (!victims) return;
+        while (victims) {
+            dentry_t *next = victims->hash_next;
+            dentry_free(victims);
+            victims = next;
+        }
+    }
+}
+
+void dentry_release_unmounted_root(dentry_t *root) {
+    root->vnode = NULL;
+    dentry_release(root);
+}
+
 int dentry_move(dentry_t *dentry, dentry_t *new_parent, const char *new_name) {
     int was_hashed = dentry->flags & DENTRY_HASHED;
     if (was_hashed) hash_unlink(dentry);

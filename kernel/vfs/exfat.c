@@ -223,6 +223,7 @@ typedef struct transfer {
 } transfer_t;
 
 static vnode_ops_t exfat_ops;
+static int exfat_unmount(vnode_t *root);
 
 
 static uint32_t checksum32_add(uint32_t checksum, uint8_t byte) {
@@ -1323,7 +1324,8 @@ static int exfat_statistics(vnode_t *vn, vfs_statistics_t *out) {
 static vnode_ops_t exfat_ops = {
     .statistics = exfat_statistics, .release = exfat_release, .read = exfat_read, .write = exfat_write, .lookup = exfat_lookup,
     .readdir = exfat_readdir, .create = exfat_create, .unlink = exfat_unlink, .rename = exfat_rename,
-    .truncate = exfat_truncate, .sync = exfat_sync, .page = page_cache_shared_page, .read_page = page_cache_read_page,
+    .truncate = exfat_truncate, .sync = exfat_sync, .unmount = exfat_unmount, .page = page_cache_shared_page,
+    .read_page = page_cache_read_page,
 };
 
 /* ── Mount ───────────────────────────────────────────────────────────── */
@@ -1519,6 +1521,21 @@ static void mount_log(const block_device_t *device, const char *message) {
     serial_puts("[exFAT] ");
     serial_puts(device->name);
     serial_puts(message);
+}
+
+/* Linux exfat_put_super; every node holds its parent, so a root only the mount references means no node is in use. */
+static int exfat_unmount(vnode_t *root) {
+    exfat_filesystem_t *filesystem = ((exfat_node_t *)root->private)->filesystem;
+    if (exfat_sync(root) < 0) mount_log(filesystem->device, ": writing back at umount failed\n");
+    sleep_lock_acquire(&filesystem->lock);
+    int busy = root->reference_count > 1 || (root->flags & VNODE_FLAG_RELEASE_PENDING) || filesystem->nodes.count;
+    sleep_lock_release(&filesystem->lock);
+    if (busy) return VFS_ERROR_BUSY;
+    mount_log(filesystem->device, ": unmounted\n");
+    page_cache_invalidate(root, 0, UINT64_MAX);
+    kfree(root->private);
+    filesystem_destroy(filesystem);
+    return 0;
 }
 
 vnode_t *exfat_mount(block_device_t *device) {

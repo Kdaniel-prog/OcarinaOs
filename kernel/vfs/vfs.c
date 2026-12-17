@@ -138,9 +138,12 @@ static int lookup_child(dentry_t *parent, const char *name, dentry_t **out) {
     return 0;
 }
 
+static int mount_live(const mount_t *mount) { return mount->root && !mount->detached; }
+
 static const mount_t *mount_covering(const vnode_t *vnode) {
     for (int index = 0; index < mount_count; index++)
-        if (mount_table[index].covered && mount_table[index].covered->vnode == vnode) return &mount_table[index];
+        if (mount_live(&mount_table[index]) && mount_table[index].covered && mount_table[index].covered->vnode == vnode)
+            return &mount_table[index];
     return NULL;
 }
 
@@ -265,8 +268,15 @@ static int lookup_vnode(const char *path, int follow_final, vnode_t **out) {
 int vfs_lookup(const char *path, vnode_t **out)           { return lookup_vnode(path, 1, out); }
 int vfs_lookup_no_follow(const char *path, vnode_t **out) { return lookup_vnode(path, 0, out); }
 
+/* An unmounted slot is reused, so the table and st_dev numbers stay small. */
+static int mount_slot_free(void) {
+    for (int index = 0; index < mount_count; index++) if (!mount_table[index].root) return index;
+    return mount_count < VFS_MOUNT_MAX ? mount_count : -1;
+}
+
 int vfs_mount(const char *path, vnode_t *root) {
-    if (mount_count >= VFS_MOUNT_MAX) return VFS_ERROR_NO_SPACE;
+    int slot = mount_slot_free();
+    if (slot < 0) return VFS_ERROR_NO_SPACE;
     dentry_t *covered = NULL;
     if (!(path[0] == '/' && path[1] == '\0')) {
         int result = walk(path, 1, &covered, NULL);
@@ -277,14 +287,11 @@ int vfs_mount(const char *path, vnode_t *root) {
     dentry_t *root_entry = dentry_allocate(covered ? covered->parent : NULL, covered ? covered->name : "/", root);
     if (!root_entry) { vnode_release(root); dentry_release(covered); return VFS_ERROR_NO_MEMORY; }
     root_entry->flags |= DENTRY_MOUNT_ROOT;
-    mount_t *mount = &mount_table[mount_count];
+    mount_t *mount = &mount_table[slot];
+    *mount = (mount_t){ .covered = covered, .root = root_entry, .device_number = ROOT_DEVICE_NUMBER + (uint32_t)slot,
+                        .filesystem_type = "ramfs", .filesystem_magic = RAMFS_MAGIC };
     string_copy(mount->path, path, VFS_PATH_MAX);
-    mount->covered       = covered;
-    mount->root          = root_entry;
-    mount->device_number = ROOT_DEVICE_NUMBER + (uint32_t)mount_count;
-    mount->filesystem_type  = "ramfs";
-    mount->filesystem_magic = RAMFS_MAGIC;
-    mount_count++;
+    if (slot == mount_count) mount_count++;
     root->mount = mount;
     if (!covered) root_dentry = root_entry;
 
@@ -299,8 +306,48 @@ void vfs_mount_describe(vnode_t *root, const char *type, uint32_t magic) {
     root->mount->filesystem_magic = magic;
 }
 
+static int mount_has_submounts(const mount_t *mount) {
+    for (int index = 0; index < mount_count; index++) {
+        const mount_t *other = &mount_table[index];
+        if (other != mount && other->root && other->covered && other->covered->vnode->mount == mount) return 1;
+    }
+    return 0;
+}
+
+/* Hidden from path walks while the filesystem checks its nodes and writes back, which may sleep. */
+static int mount_remove(mount_t *mount, struct block_device **device) {
+    vnode_t *root = mount->root->vnode;
+    mount->detached = 1;
+    int result = root->ops->unmount(root);
+    mount->detached = 0;
+    if (result < 0) return result;
+    *device = mount->device;
+    dentry_release_unmounted_root(mount->root);
+    dentry_release(mount->covered);
+    serial_puts("[VFS] Unmounted ");
+    serial_puts(mount->path);
+    serial_puts("\n");
+    *mount = (mount_t){0};
+    while (mount_count && !mount_table[mount_count - 1].root) mount_count--;
+    return 0;
+}
+
+int vfs_unmount(const char *path, struct block_device **device) {
+    dentry_t *dentry;
+    int result = walk(path, 1, &dentry, NULL);
+    if (result < 0) return result;
+    mount_t *mount = dentry->vnode ? dentry->vnode->mount : NULL;
+    dentry_release(dentry);
+    const vnode_ops_t *operations = mount && mount->root == dentry ? dentry->vnode->ops : NULL;
+    if (!operations || !operations->unmount || !mount->covered) return VFS_ERROR_INVALID;
+    dentry_prune_subtree(mount->root);
+    if (mount->root->reference_count != 1 || mount_has_submounts(mount)) return VFS_ERROR_BUSY;
+    return mount_remove(mount, device);
+}
+
 int vfs_mount_count(void) { return mount_count; }
-const mount_t *vfs_mount_at(int index) { return &mount_table[index]; }
+const mount_t *vfs_mount_at(int index) { return mount_live(&mount_table[index]) ? &mount_table[index] : NULL; }
+int vfs_mount_index(const mount_t *mount) { return (int)(mount - mount_table); }
 
 uint32_t vfs_device_number(const vnode_t *vn) {
     return vn->mount ? vn->mount->device_number : ROOT_DEVICE_NUMBER;
@@ -544,6 +591,7 @@ int vfs_sync(vnode_t *vn) {
 int vfs_sync_all(void) {
     int result = page_cache_write_back(NULL);
     for (int index = 0; index < mount_count; index++) {
+        if (!mount_live(&mount_table[index])) continue;
         int mount_result = vfs_sync(mount_table[index].root->vnode);
         if (mount_result < 0) result = mount_result;
     }
