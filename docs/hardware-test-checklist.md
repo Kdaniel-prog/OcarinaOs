@@ -3,6 +3,20 @@
 Manual checks that QEMU cannot do. One section per feature: hardware, steps, expected result. A feature is only ✅ in
 [backlog.md](backlog.md) when its QEMU check passed in `make test`; the sections here are the real-hardware half.
 
+## The lab PC
+The owner's test machine (2026-12-17), so each check below names what it covers there:
+
+| Part | Chip | Driver and status |
+|------|------|-------------------|
+| CPU | Intel Core i5-12400F (Alder Lake, 6 P-cores, no E-cores, no integrated graphics) | SMP, APIC, ACPI: never run on hardware |
+| Board | ASUS PRIME B760M-A WIFI D4 (Intel B760 PCH) | xHCI, AHCI, HDA on the PCH |
+| GPU | AMD Radeon RX 6500 (Navi 24, `1002:743F`) | firmware framebuffer (UEFI GOP) only; `amdgpu` is GPU-2 ([drivers/gpu-testing.md](drivers/gpu-testing.md#the-lab-pc-backlog-gpu-0)) |
+| Disk | 500 GB SATA hard disk | AHCI; the installer's target |
+| Ethernet | Realtek RTL8125BG 2.5 GbE | `r8169.c` knows the 8125 registers but not the 8125B PHY setup or its `rtl_nic/rtl8125b-2.fw` PHY firmware, which Linux loads: expect no link until that is added |
+| Wi-Fi | Intel Wi-Fi 6 AX201 (CNVi, PCH function `8086:7A70`) | `iwlwifi` through the Linux driver shim, Linux-compat ISO only; needs `iwlwifi-so-a0-hr-b0-*.ucode` |
+| Bluetooth | AX201's USB part (Intel `8087:0026`) | HCI basics; Intel firmware download missing |
+| Audio | Realtek codec on the PCH HDA controller (ALC897 by a review; ASUS says only "Realtek 7.1") | HDA; analog routing never checked on a real codec |
+
 ## Driver power cycle (PWR-3, PWR-6 groundwork)
 Hardware: a PC with an Intel NIC (e1000e or I225/I226), a Realtek NIC (RTL8111/8125) if available, and a SATA or NVMe disk.
 1. Boot, log in over the serial port or a shell.
@@ -64,7 +78,7 @@ and a USB stick for the installer. A BIOS-only PC cannot boot the result yet (no
    and boot the PC from it (firmware boot menu, UEFI entry of the stick). With a serial console or the framebuffer log,
    check that `[NVMe]`, `[AHCI]` or `[USB]` lists the target disk (for example `nvme0n1`).
 2. In the Limine menu press `e` on `OcarinaOs`, append ` ocarina.install=/dev/nvme0n1` to the `cmdline:` line (use your disk; add
-   ` ocarina.install.erase=yes` if it already has partitions, the installer refuses a disk with a mounted partition) and press F10 to
+   ` ocarina.install.erase=yes` if it already has partitions or a volume; without it the installer refuses the disk, with it the installer unmounts the disk's volumes first) and press F10 to
    boot. The installer service starts, installs and powers the PC off. Do **not** pick the USB stick.
 3. Expected log: `[installer] GPT written on ...`, `ESP ready`, `root ready: ext4 with N files copied`, `installed: boot with root=PARTUUID=<guid>`.
    The PC powers off by itself afterwards; then remove the USB stick.
