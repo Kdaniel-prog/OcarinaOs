@@ -1258,7 +1258,8 @@ static void become_established(tcp_connection_t *connection, const segment_t *se
     connection->retries = 0;
     connection->retransmission_timeout = connection->smoothed_rtt ? connection->retransmission_timeout : TCP_RTO_INITIAL;
     connection->congestion_window = minimum(TCP_INITIAL_WINDOW_SEGMENTS * connection->send_mss, maximum(2u * connection->send_mss, 14600));
-    connection->receive_space = minimum(receive_window(connection), TCP_INITIAL_WINDOW_SEGMENTS * connection->send_mss);
+    /* Linux starts from the window it advertises, half the buffer (tcp_adv_win_scale 1): a reader taking a whole window per RTT then grows it. */
+    connection->receive_space = minimum(receive_window(connection) / 2, TCP_INITIAL_WINDOW_SEGMENTS * connection->send_mss);
     connection->receive_space_start = network_milliseconds();
     network_timer_cancel(&connection->retransmit_timer);
     arm_keepalive(connection);
