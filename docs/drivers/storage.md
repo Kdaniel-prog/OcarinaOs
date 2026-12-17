@@ -80,7 +80,7 @@ so the bounce buffer, flush and hot-unplug work unchanged. Names follow Linux: `
 AHCI, NVMe and virtio-blk get their interrupt from `pci_attach_interrupt` or `virtio_transport_attach_interrupt`
 ([platform.md](platform.md#msi-and-msi-x-for-drivers)). Each driver has one place that waits for a completion
 (`ahci_issue`, `nvme_execute`, `virtio_block_request`). It submits the command, then calls the shared
-`block_command_wait`, which computes the 5 s deadline from the same monotonic clock as the wait queue.
+`block_command_wait`, which computes the 30 s deadline (Linux blk-mq's default `rq_timeout`; a cache flush after a large write needs seconds on a busy host, and 5 s once took a virtio-blk disk offline in the middle of a 1 GiB ext4 write) from the same monotonic clock as the wait queue.
 A delayed timer interrupt can leave the cached tick counter behind that clock. Interrupt-driven commands
 also check completion every 100 ms in case an interrupt was lost. The final check precedes device recovery. The interrupt handler acknowledges the device (AHCI `IS`/`PxIS`
 collected per port, NVMe masks vector 0 through `INTMS` when it is not on MSI-X, virtio reads nothing on MSI-X and the
@@ -98,7 +98,7 @@ reused. So a driver never returns from a timeout while the device can still touc
   (`[NVMe] controller reset done, queues rebuilt`), and the command is retried once, like Linux `nvme_retry_req`
   does for commands a reset cancelled. If the reset fails, the controller is disabled and later commands fail at once.
   `make test` step 17 boots with `ocarina.self_test=faults`: the driver writes the first I/O command to the queue
-  without ringing the doorbell, so the controller never sees it, the command times out after 5 s, and the retried
+  without ringing the doorbell, so the controller never sees it, the command times out after 30 s, and the retried
   read after the reset must return the disk's signature.
 - **virtio-blk:** the device is reset (status 0, which stops all queue access) and the disk goes offline.
 - **ATA PIO:** after the soft reset at boot the driver sleeps until the drive leaves BSY (up to 31 s, the ATA limit),

@@ -36,6 +36,6 @@ int main(void) {
     if (!block_command_wait(0, finished, 0, 1) || now != ready_at) return 2;
     ready_at = UINT64_MAX;
     uint64_t start = now;
-    if (block_command_wait(0, finished, 0, 0) || now != start + 5 * SYSTEM_TIMER_TICKS_PER_SECOND) return 3;
+    if (block_command_wait(0, finished, 0, 0) || now != start + BLOCK_COMMAND_TIMEOUT_TICKS) return 3;
     return 0;
 }

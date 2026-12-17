@@ -18,7 +18,6 @@
 #define BLOCK_DISCARD_TEST_BYTES    65536u    /* written, discarded and read back zero, from byte 64 KiB on */
 #define BLOCK_SECTOR_SIZE_MINIMUM   512
 #define BLOCK_SECTOR_SIZE_MAXIMUM   4096
-#define BLOCK_COMMAND_TIMEOUT_TICKS (5 * SYSTEM_TIMER_TICKS_PER_SECOND)
 #define BLOCK_INTERRUPT_RECHECK_TICKS (SYSTEM_TIMER_TICKS_PER_SECOND / 10)
 
 /* Live devices only: a removed device leaves its slot at once, and its memory goes with the last reference. */

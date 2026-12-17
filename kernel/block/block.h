@@ -95,7 +95,9 @@ void block_shutdown_all(void);
 void block_io_suspend(void);
 void block_io_resume(void);
 
-/* Drivers' submit-and-wait: sleeps until condition(context), at most 5 s; polled re-checks every tick (no interrupt). 0 = timed out. */
+#define BLOCK_COMMAND_TIMEOUT_TICKS (30 * SYSTEM_TIMER_TICKS_PER_SECOND)   /* Linux blk-mq rq_timeout: a cache flush after a large write needs seconds */
+
+/* Drivers' submit-and-wait: sleeps until condition(context), at most 30 s; polled re-checks every tick (no interrupt). 0 = timed out. */
 int block_command_wait(wait_queue_t *queue, int (*condition)(void *context), void *context, int polled);
 
 /* Reads the MBR or GPT of a whole disk and registers one device per partition; returns the partition count. */
