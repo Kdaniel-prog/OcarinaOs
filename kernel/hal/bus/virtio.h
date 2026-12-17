@@ -41,6 +41,9 @@ typedef struct {
     pci_interrupt_mode_t interrupt_mode;
     interrupt_handler_t  interrupt_handler;
     void                *interrupt_context;
+    interrupt_handler_t  configuration_handler;   /* device configuration changed, NULL = not watched */
+    void                *configuration_context;
+    int16_t              configuration_vector;    /* its own MSI-X vector + 1, 0 = none */
 } virtio_device_t;
 
 typedef struct {
@@ -88,6 +91,9 @@ int64_t virtio_transport_negotiate(virtio_device_t *device, uint32_t wanted_feat
 /* Call after negotiation and before the queues: MSI-X entry 0 serves every queue, INTx is checked through the ISR. */
 int  virtio_transport_attach_interrupt(const pci_device_t *pci_device, virtio_device_t *device,
                                        interrupt_handler_t handler, void *context);
+/* After virtio_transport_attach_interrupt: configuration changes call handler, through MSI-X entry 1 or the INTx ISR bit. */
+int  virtio_transport_attach_configuration_interrupt(const pci_device_t *pci_device, virtio_device_t *device,
+                                                     interrupt_handler_t handler, void *context);
 /* Sets up queue_index with at most maximum_size entries; every used buffer raises the attached interrupt. */
 int  virtio_transport_setup_queue(virtio_device_t *device, uint16_t queue_index, uint16_t maximum_size, virtqueue_t *queue);
 void virtio_transport_set_driver_ok(virtio_device_t *device);

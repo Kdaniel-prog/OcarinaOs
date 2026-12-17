@@ -58,6 +58,7 @@ for backend in std virtio; do
     fi
     grep -Fq '[drm-test] CLOSEFB lifetime passed' "$log"
     grep -Fq '[drm-test] overlay passed' "$log"
+    grep -Fq '[drm-test] atomic overlay and framebuffer lifetime passed' "$log"
     grep -Fq '[drm-test] software vblank and async flip passed' "$log"
     if [ "$backend" = virtio ]; then
         if ((hotplug)); then
@@ -67,7 +68,9 @@ for backend in std virtio; do
             echo 'PASS VirtIO hotplug and secondary scanout'
         fi
         grep -Fq '[drm-test] cursor queue passed' "$log"
+        grep -Fq '[drm-test] cursor plane passed' "$log"
         grep -Fq '[drm-test] multiple outputs passed' "$log"
+        grep -Fq '[drm-test] cross-output atomic commit passed' "$log"
     fi
     echo "PASS $backend legacy and atomic KMS"
 done

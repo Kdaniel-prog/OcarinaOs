@@ -10,6 +10,7 @@
 #define VIRTIO_GPU_CHAIN_MAX 1024           /* descriptors per command, QEMU's VIRTQUEUE_MAX_SIZE */
 
 /* Pixel formats (virtio spec 5.7.6.8) */
+#define VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM 1
 #define VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM 2
 
 typedef struct { uint32_t x, y, width, height; } virtio_gpu_rectangle_t;
@@ -59,7 +60,14 @@ int  virtio_gpu_has_resource_blob(void);
 int  virtio_gpu_host_visible_region(uint64_t *physical_address, uint64_t *size);
 device_t *virtio_gpu_device(void);   /* its virtioN device, NULL when none */
 uint32_t virtio_gpu_outputs(virtio_gpu_display_t *displays, int refresh);
-int virtio_gpu_cursor(uint32_t output, uint32_t resource, uint32_t x, uint32_t y, uint32_t hot_x, uint32_t hot_y, int move);
+/* handler runs in interrupt context when the host reports a display change; virtio_gpu_outputs(.., 1) reads it. */
+void virtio_gpu_display_change_handler_set(void (*handler)(void));
+typedef struct {
+    uint32_t output, resource;        /* resource 0 hides the cursor */
+    uint32_t x, y, hot_x, hot_y;      /* positions are two's complement: the cursor may leave the screen */
+    int move;                         /* MOVE_CURSOR: position only */
+} virtio_gpu_cursor_t;
+int virtio_gpu_cursor(const virtio_gpu_cursor_t *cursor);
 void virtio_gpu_display(virtio_gpu_display_t *display);
 int  virtio_gpu_capset_count(void);
 int  virtio_gpu_capset_info(int index, virtio_gpu_capset_t *capset);

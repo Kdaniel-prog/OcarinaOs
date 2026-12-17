@@ -1,5 +1,6 @@
 /* kernel/hal/bus/virtio.c — modern virtio-pci transport (virtio 1.x) and split virtqueues, shared by the virtio drivers. */
 #include "virtio.h"
+#include "cpu/idt.h"
 #include "cpu/poll.h"
 #include "mm/vmm.h"
 #include "mm/heap.h"
@@ -38,6 +39,8 @@
 #define VIRTIO_FEATURE_VERSION_1          (1u << 0)   /* feature bit 32 = bit 0 of feature word 1 */
 #define VIRTIO_MSIX_NO_VECTOR             0xFFFF
 #define VIRTIO_MSIX_QUEUE_VECTOR          0
+#define VIRTIO_MSIX_CONFIGURATION_VECTOR  1
+#define VIRTIO_ISR_CONFIGURATION          2
 #define VIRTQUEUE_USED_ALIGNMENT          4
 #define VIRTIO_PAGE_SIZE                  4096
 #define VIRTIO_RESET_TIMEOUT_MICROSECONDS 1000000
@@ -122,7 +125,12 @@ int virtio_transport_reset(virtio_device_t *device) {
 /* On a shared INTx line the ISR read both tells whether this device interrupted and deasserts the line. */
 static void virtio_transport_interrupt(void *context) {
     virtio_device_t *device = context;
-    if (device->interrupt_mode == PCI_INTERRUPT_LEGACY && !*device->isr_status) return;
+    if (device->interrupt_mode == PCI_INTERRUPT_LEGACY) {
+        uint8_t cause = *device->isr_status;
+        if (!cause) return;
+        if ((cause & VIRTIO_ISR_CONFIGURATION) && device->configuration_handler)
+            device->configuration_handler(device->configuration_context);
+    }
     device->interrupt_handler(device->interrupt_context);
 }
 
@@ -135,10 +143,34 @@ int virtio_transport_attach_interrupt(const pci_device_t *pci_device, virtio_dev
     return device->interrupt_mode == PCI_INTERRUPT_MSIX || device->interrupt_mode == PCI_INTERRUPT_LEGACY;
 }
 
+/* Like Linux virtio_pci: configuration changes get their own MSI-X vector, so queue interrupts never read the ISR. */
+int virtio_transport_attach_configuration_interrupt(const pci_device_t *pci_device, virtio_device_t *device,
+                                                    interrupt_handler_t handler, void *context) {
+    device->configuration_handler = handler;
+    device->configuration_context = context;
+    if (device->interrupt_mode == PCI_INTERRUPT_LEGACY) return 1;
+    if (device->interrupt_mode != PCI_INTERRUPT_MSIX || pci_msix_table_size(pci_device) <= VIRTIO_MSIX_CONFIGURATION_VECTOR)
+        return 0;
+    int vector = idt_allocate_vector(handler, context);
+    if (vector < 0) return 0;
+    if (pci_enable_msix(pci_device, VIRTIO_MSIX_CONFIGURATION_VECTOR, (uint8_t)vector) == 0) {
+        common_write16(device, VIRTIO_COMMON_CONFIG_MSIX_VECTOR, VIRTIO_MSIX_CONFIGURATION_VECTOR);
+        if (common_read16(device, VIRTIO_COMMON_CONFIG_MSIX_VECTOR) == VIRTIO_MSIX_CONFIGURATION_VECTOR) {
+            device->configuration_vector = (int16_t)(vector + 1);
+            return 1;
+        }
+    }
+    idt_register_handler((uint8_t)vector, NULL, NULL);
+    return 0;
+}
+
 void virtio_transport_release(const pci_device_t *pci_device, virtio_device_t *device) {
     virtio_transport_set_failed(device);
     if (device->interrupt_handler) pci_detach_interrupt(pci_device, virtio_transport_interrupt, device);
+    if (device->configuration_vector) idt_register_handler((uint8_t)(device->configuration_vector - 1), NULL, NULL);
     device->interrupt_handler = NULL;
+    device->configuration_handler = NULL;
+    device->configuration_vector = 0;
 }
 
 /* One DMA block: descriptor table, available ring, then the used ring at the next 4-byte boundary. */

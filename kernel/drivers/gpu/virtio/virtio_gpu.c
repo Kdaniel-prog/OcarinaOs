@@ -35,7 +35,11 @@
                          (1u << VIRTIO_GPU_F_CONTEXT_INIT) | (1u << VIRTIO_RING_F_INDIRECT_DESC))
 
 /* Device configuration */
+#define CONFIG_EVENTS_READ                  0
+#define CONFIG_EVENTS_CLEAR                 4
+#define CONFIG_NUM_SCANOUTS                 8
 #define CONFIG_NUM_CAPSETS                  12
+#define VIRTIO_GPU_EVENT_DISPLAY            1U
 
 /* Control queue: every command is one indirect descriptor, so slot i owns ring descriptor i (see graphics.md) */
 #define CONTROL_QUEUE_INDEX                 0
@@ -50,6 +54,8 @@
 
 /* Control queue commands and responses (virtio spec 5.7.6.7) */
 #define VIRTIO_GPU_CMD_GET_DISPLAY_INFO         0x0100
+#define VIRTIO_GPU_CMD_UPDATE_CURSOR            0x0300
+#define VIRTIO_GPU_CMD_MOVE_CURSOR              0x0301
 #define VIRTIO_GPU_CMD_RESOURCE_CREATE_2D       0x0101
 #define VIRTIO_GPU_CMD_RESOURCE_UNREF           0x0102
 #define VIRTIO_GPU_CMD_SET_SCANOUT              0x0103
@@ -216,6 +222,15 @@ static void shared_memory_capabilities_scan(const pci_device_t *device) {
 }
 
 /* ── Command slots: several commands in flight, each completed by the queue interrupt ── */
+
+static void (*display_change_handler)(void);
+
+void virtio_gpu_display_change_handler_set(void (*handler)(void)) { display_change_handler = handler; }
+
+static void configuration_interrupt(void *context) {
+    (void)context;
+    if (display_change_handler) display_change_handler();
+}
 
 static void control_queue_interrupt(void *context) {
     (void)context;
@@ -485,6 +500,8 @@ static int transport_start(const pci_device_t *device) {
         serial_puts("[VGPU] Control queue setup failed.\n");
         return 0;
     }
+    if (!virtio_transport_attach_configuration_interrupt(device, &transport, configuration_interrupt, NULL))
+        serial_puts("[VGPU] No display change interrupt: connector changes are not reported.\n");
     slot_count = control_queue.size < COMMAND_SLOT_MAX ? control_queue.size : COMMAND_SLOT_MAX;
     for (uint32_t index = slot_count; index > 0; index--) slot_release(&command_slots[index - 1]);
     cursor_ready = virtio_transport_setup_queue(&transport, 1, 16, &cursor_queue);
@@ -838,11 +855,11 @@ int virtio_gpu_resource_unmap_blob(uint32_t resource_id) {
 uint32_t virtio_gpu_outputs(virtio_gpu_display_t *displays, int refresh) {
     if (!transport.device_configuration) return 0;
     if (refresh) {
-        if (!(device_configuration_read32(0) & 1U)) return 0;
-        *(volatile uint32_t *)(transport.device_configuration + 4) = 1U;
+        if (!(device_configuration_read32(CONFIG_EVENTS_READ) & VIRTIO_GPU_EVENT_DISPLAY)) return 0;
+        *(volatile uint32_t *)(transport.device_configuration + CONFIG_EVENTS_CLEAR) = VIRTIO_GPU_EVENT_DISPLAY;
         display_query();
     }
-    uint32_t count = device_configuration_read32(8);
+    uint32_t count = device_configuration_read32(CONFIG_NUM_SCANOUTS);
     if (count > VIRTIO_GPU_MAX_SCANOUTS) count = VIRTIO_GPU_MAX_SCANOUTS;
     for (unsigned i = 0; i < count; i++) displays[i] = outputs[i];
     return count;
@@ -854,7 +871,7 @@ static int cursor_completed(void *unused) {
 }
 
 /* Queue 1 consumes a single read-only command. Never recycle its DMA page after a timeout. */
-int virtio_gpu_cursor(uint32_t output, uint32_t resource, uint32_t x, uint32_t y, uint32_t hot_x, uint32_t hot_y, int move) {
+int virtio_gpu_cursor(const virtio_gpu_cursor_t *cursor) {
     if (!cursor_ready || device_failed) return 0;
     if (!cursor_page) cursor_page = pmm_alloc();
     if (!cursor_page) return 0;
@@ -864,8 +881,9 @@ int virtio_gpu_cursor(uint32_t output, uint32_t resource, uint32_t x, uint32_t y
         uint32_t resource, hot_x, hot_y, reserved;
     } *command = phys_to_virt((uint64_t)cursor_page);
     *command = (struct cursor_command){
-        .header.type = move ? 0x301 : 0x300, .scanout = output, .x = x, .y = y,
-        .resource = resource, .hot_x = hot_x, .hot_y = hot_y
+        .header.type = cursor->move ? VIRTIO_GPU_CMD_MOVE_CURSOR : VIRTIO_GPU_CMD_UPDATE_CURSOR,
+        .scanout = cursor->output, .x = cursor->x, .y = cursor->y,
+        .resource = cursor->resource, .hot_x = cursor->hot_x, .hot_y = cursor->hot_y
     };
     volatile virtqueue_descriptor_t *descriptor = &cursor_queue.descriptors[0];
     descriptor->address = (uint64_t)cursor_page;

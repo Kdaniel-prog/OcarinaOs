@@ -18,7 +18,9 @@
 #define DRM_BYTES_PER_PIXEL   4
 #define DRM_DIMENSION_MIN     32
 #define DRM_DIMENSION_MAX     8192
-#define MICROSECONDS_PER_SECOND 1000000ULL
+#define DRM_CURSOR_SIZE       64               /* the one cursor size; virtio-gpu cursor resources are 64x64 */
+#define NANOSECONDS_PER_MICROSECOND 1000ULL
+#define NANOSECONDS_PER_SECOND 1000000000ULL
 #define DRM_COMMAND_END       0xA0             /* driver ioctls use numbers DRM_COMMAND_BASE..DRM_COMMAND_END-1 */
 #define DRM_IOCTL_RENDER_ALLOW  1              /* Linux DRM_RENDER_ALLOW */
 #define DRM_IOCTL_MASTER        2              /* Linux DRM_MASTER: only the current master may call it */
@@ -68,7 +70,8 @@ typedef struct gem_object {
 
 typedef struct {
     uint32_t id;
-    drm_file_t *owner;            /* NULL for firmware or after CLOSEFB */
+    uint32_t reference_count;     /* the owner's ID until RMFB/CLOSEFB, each plane showing it, each queued commit */
+    drm_file_t *owner;            /* NULL for firmware or after RMFB/CLOSEFB */
     gem_object_t *object;         /* NULL for the firmware framebuffer */
     uint32_t resource_id;
     uint32_t width, height, pitch, pixel_format;
@@ -82,6 +85,7 @@ struct drm_file {
     int      render_node;
     int      universal_planes;
     int      atomic_modeset;
+    int      cursor_plane_hotspot;   /* Linux supports_virtualized_cursor_plane */
     int      was_master;             /* Linux was_master: the opener may take master back without root */
     int32_t  opener_process_id;
     uint32_t magic;                  /* Linux file_priv->magic from GET_MAGIC, 0 = none */
@@ -139,11 +143,10 @@ extern drm_device_t drm_device;
 /* drm.c: helpers, files, events */
 void drm_copy(void *destination, const void *source, uint64_t length);
 void drm_zero(void *destination, uint64_t length);
-uint64_t drm_monotonic_microseconds(void);
 int64_t drm_file_descriptor_install(vnode_t *vnode, uint32_t flags);
 vnode_t *drm_file_descriptor_vnode(int32_t file_descriptor);
 void drm_file_put(drm_file_t *file);
-int  drm_event_space_available(const drm_file_t *file);
+int  drm_event_space_available(const drm_file_t *file, uint32_t count);   /* room for count more events */
 void drm_event_queue(drm_file_t *file, const struct drm_event_vblank *event);
 
 /* drm_gem.c: buffer objects, handles, mmap offsets, PRIME */
@@ -176,6 +179,8 @@ int64_t drm_mode_createpropblob(drm_file_t *file, void *data);
 int64_t drm_mode_destroypropblob(drm_file_t *file, void *data);
 int64_t drm_mode_getfb2(drm_file_t *file, void *data);
 void drm_hotplug_notify(void);
+/* Interrupt context: the driver reports a display change; the display worker reprobes the outputs. */
+void drm_mode_outputs_changed(void);
 void drm_file_deactivate(drm_file_t *file);
 int64_t drm_wait_vblank(drm_file_t *file, void *data);
 int64_t drm_mode_cursor(drm_file_t *file, void *data);

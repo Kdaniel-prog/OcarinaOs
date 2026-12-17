@@ -8,7 +8,6 @@
 #include "linux/fd.h"
 #include "linux/task.h"
 #include "platform/serial.h"
-#include "platform/system_timer.h"
 #include <stddef.h>
 
 #define DRM_NODE_PRIMARY        0
@@ -17,8 +16,6 @@
 #define DRM_PRIMARY_MINOR       0
 #define DRM_RENDER_MINOR        128
 #define DRM_IOCTL_BUFFER_SIZE   256
-#define DRM_CURSOR_SIZE         64
-#define NANOSECONDS_PER_MICROSECOND 1000
 #define DRM_IOCTL_RENDER_ALLOW  1      /* Linux DRM_RENDER_ALLOW */
 #define DRM_IOCTL_MASTER        2      /* Linux DRM_MASTER: only the current master may call it */
 
@@ -37,9 +34,6 @@ void drm_copy(void *destination, const void *source, uint64_t length) {
 void drm_zero(void *destination, uint64_t length) {
     __asm__ volatile("rep stosb" : "+D"(destination), "+c"(length) : "a"(0) : "memory");
 }
-
-/* CLOCK_MONOTONIC, the clock DRM_CAP_TIMESTAMP_MONOTONIC promises for event timestamps. */
-uint64_t drm_monotonic_microseconds(void) { return system_timer_nanoseconds() / NANOSECONDS_PER_MICROSECOND; }
 
 /* ── File descriptors for PRIME buffers and fences ──────────────────────── */
 
@@ -97,7 +91,9 @@ void drm_file_deactivate(drm_file_t *file) {
     drm_file_put(file);
 }
 
-int drm_event_space_available(const drm_file_t *file) { return file->event_count + file->reserved_events < DRM_EVENT_QUEUE_SIZE; }
+int drm_event_space_available(const drm_file_t *file, uint32_t count) {
+    return file->event_count + file->reserved_events + count <= DRM_EVENT_QUEUE_SIZE;
+}
 
 /* Callers check drm_event_space_available first (Linux drm_event_reserve_init fails the request with ENOMEM). */
 void drm_event_queue(drm_file_t *file, const struct drm_event_vblank *event) {
@@ -152,7 +148,7 @@ static int64_t drm_get_cap(drm_file_t *file, void *data) {
     }
 }
 
-/* No atomic or universal-plane support yet, so only the two passive client capabilities are accepted. */
+/* Like Linux drm_setclientcap; the cursor hotspot capability needs an atomic client. */
 static int64_t drm_set_client_cap(drm_file_t *file, void *data) {
     struct drm_set_client_cap *request = data;
     if (request->value > 1) return -EINVAL;
@@ -165,6 +161,10 @@ static int64_t drm_set_client_cap(drm_file_t *file, void *data) {
         return 0;
     case DRM_CLIENT_CAP_UNIVERSAL_PLANES:
         file->universal_planes = (int)request->value;
+        return 0;
+    case DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT:
+        if (!file->atomic_modeset) return -EINVAL;
+        file->cursor_plane_hotspot = (int)request->value;
         return 0;
     default:                           return -EINVAL;
     }

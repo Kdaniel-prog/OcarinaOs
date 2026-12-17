@@ -59,6 +59,9 @@ struct drm_event_vblank {
 #define DRM_VBLANK_RELATIVE 1U
 #define DRM_VBLANK_EVENT 0x04000000U
 #define DRM_VBLANK_NEXTONMISS 0x10000000U
+#define DRM_VBLANK_SECONDARY 0x20000000U
+#define DRM_VBLANK_HIGH_CRTC_MASK 0x0000003eU
+#define DRM_VBLANK_HIGH_CRTC_SHIFT 1
 union drm_wait_vblank {
     struct { uint32_t type, sequence; uint64_t signal; } request;
     struct { uint32_t type, sequence; int64_t tval_sec, tval_usec; } reply;
@@ -104,6 +107,7 @@ struct drm_mode_closefb { uint32_t fb_id, pad; };
 #define DRM_CLIENT_CAP_UNIVERSAL_PLANES     2
 #define DRM_CLIENT_CAP_ATOMIC               3
 #define DRM_CLIENT_CAP_ASPECT_RATIO         4
+#define DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT 6
 
 #define DRM_CLOEXEC  02000000
 #define DRM_RDWR     02

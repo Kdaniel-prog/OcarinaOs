@@ -9,7 +9,8 @@ keep the minimal runtime. The package builder uses Ubuntu x86-64 packages cached
 VirtIO-GPU has first priority. Without it, `kernel/drm/drm_firmware.c` uses the 32-bit boot framebuffer
 as one fixed-mode DRM card. A KMS client can allocate GEM dumb buffers, map them, set the CRTC and
 flip pages. DIRTYFB copies only visible damaged rows across scatter-gather runs. Closing the active
-framebuffer restores the saved console. Flips are CPU copies without vblank synchronization.
+framebuffer restores the saved console. Legacy flips are immediate CPU copies; nonblocking atomic commits wait
+for the next software frame (see [Display timing](#display-timing-and-hotplug)).
 No render node is advertised for this driver. The PCI inventory includes secondary laptop GPUs,
 but firmware scanout has no reliable PCI parent. It cannot switch GPUs or drive additional monitors.
 The existing /dev/fb0 read header stays compatible with the compositor. Linux FBIOGET_FSCREENINFO
@@ -76,8 +77,13 @@ kernel/drivers/gpu/virtio/virtio_gpu.c   control queue on kernel/hal/bus/virtio.
   fences per ring are ticket GFX-3.
 
 The second virtqueue carries UPDATE_CURSOR and MOVE_CURSOR. A 64×64 ARGB image is uploaded
-through a temporary 2D resource before the cursor queue consumes the update. The DMA command
+through a temporary 2D resource before the cursor queue consumes the update. Positions go to the
+host as signed values, so the cursor can leave the screen at the left and top edges. The DMA command
 page stays allocated if the device times out. The firmware backend has no cursor queue.
+
+Display changes arrive as virtio configuration interrupts: the transport gives them MSI-X entry 1
+(INTx: the ISR configuration bit), like Linux `virtio_pci`, so queue interrupts never read the ISR.
+The handler only wakes the DRM display worker, which reads `events_read` and reprobes the outputs.
 
 ## DRM device and driver (`kernel/drm`)
 Like Linux, the core works on a `drm_device_t` (the driver, the current master and the `GET_MAGIC` token map) and
@@ -103,12 +109,12 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 |-------|--------|-------|
 | `VERSION` | ✅ | `virtio_gpu` 0.1.0, desc `virtio GPU`, like Linux |
 | `GET_CAP` | ✅ | dumb buffers, PRIME import/export, monotonic timestamps, 64×64 cursor size; no async flip, modifiers or syncobj |
-| `SET_CLIENT_CAP` | 🟡 | stereo 3D, aspect ratio, per-file universal planes and atomic KMS |
+| `SET_CLIENT_CAP` | 🟡 | stereo 3D, aspect ratio, per-file universal planes, atomic KMS and `CURSOR_PLANE_HOTSPOT` (atomic clients only, like Linux) |
 | `SET_MASTER`, `DROP_MASTER` | ✅ | Linux `drm_auth.c` rules: the first `card0` file is master; `SET_MASTER` is `-EBUSY` while another file is master; both need root or a file that was master before, opened by the same process (`-EACCES`); `DROP_MASTER` by a non-master is `-EINVAL`; closing the master's file frees the role. `SETCRTC`, `PAGE_FLIP` and `DIRTYFB` from a non-master return `-EACCES` |
 | `GET_MAGIC`, `AUTH_MAGIC` | ✅ | one token per `card0` file; only the master authenticates it, once (`-EINVAL` after). No ioctl is gated on authentication |
 | `MODE_CREATE_LEASE`, `LIST_LESSEES`, `GET_LEASE`, `REVOKE_LEASE` | ❌ | `-EOPNOTSUPP` (master-only ones `-EACCES` for others) |
 | `GEM_CLOSE` | ✅ | |
-| `PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE` | 🟡 | dma-buf fd is a mappable vnode. Exported objects are pinned (see limits) |
+| `PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE` | 🟡 | dma-buf fd is a mappable vnode; it holds one GEM reference while any fd or mapping of it exists, like a Linux dma-buf file |
 | `MODE_GETRESOURCES`, `GETCONNECTOR`, `GETENCODER`, `GETCRTC` | ✅ | up to 16 VirtIO outputs, one fixed firmware output. Framebuffer IDs start at 16 |
 | `MODE_SETCRTC` | ✅ | any mode that fits the framebuffer; `fb_id = -1` keeps the current one; mode-less call disables |
 | `MODE_CREATE_DUMB`, `MAP_DUMB`, `DESTROY_DUMB` | ✅ | 32 bpp only (like virtio-gpu), 2D resource `B8G8R8X8`; like Linux, only the pitch and object size limit the dimensions |
@@ -123,13 +129,13 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 | `VIRTGPU_TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST` | ✅ | fenced 3D transfers; 2D transfer without virgl, like Linux |
 | `VIRTGPU_CONTEXT_INIT` | 🟡 | capset id, ring count accepted; ring polling and debug name ignored. Venus contexts (capset 4) run in step 13 |
 | `VIRTGPU_RESOURCE_CREATE_BLOB` | 🟡 | `BLOB_MEM_GUEST`, `HOST3D`, `HOST3D_GUEST`; flags `USE_MAPPABLE`, `USE_SHAREABLE` (`USE_CROSS_DEVICE` → `-EINVAL`); the optional command stream is submitted first, as in Linux. Venus (`HOST3D`) runs in step 13 |
-| `MODE_GETPLANERESOURCES`, `GETPLANE`, `SETPLANE` | 🟡 | a full-screen primary and a software XRGB overlay per head. Integer source offsets, no scaling |
+| `MODE_GETPLANERESOURCES`, `GETPLANE`, `SETPLANE` | 🟡 | per head a full-screen primary, a software XRGB overlay and, on VirtIO, a 64×64 ARGB cursor plane. As in Linux 6.8, atomic clients see the cursor plane only after `CURSOR_PLANE_HOTSPOT`. Integer source offsets, no scaling |
 | `MODE_GETFB`, `GETFB2` | ✅ | the master receives a fresh handle for GEM-backed buffers. Other clients and the boot buffer return metadata only |
-| `MODE_GETPROPERTY`, `OBJ_GETPROPERTIES`, mode blob creation, lookup and destruction | 🟡 | type, plane geometry, FB_ID, CRTC_ID, ACTIVE and MODE_ID. Up to 64 user mode blobs across clients |
-| `MODE_ATOMIC` | 🟡 | one output per transaction. TEST_ONLY, ALLOW_MODESET, NONBLOCK and flip events. Overlay updates use SETPLANE |
-| `MODE_CURSOR`, `MODE_CURSOR2` | 🟡 | VirtIO cursor queue only. Negative coordinates clamp to zero |
-| `WAIT_VBLANK` | 🟡 | software 60 Hz clock, relative and absolute waits, per-output events, NEXTONMISS |
-| `MODE_CLOSEFB` | 🟡 | relinquish ownership while retaining scanout until the last plane detaches. Pending commits can return EBUSY |
+| `MODE_GETPROPERTY`, `OBJ_GETPROPERTIES`, mode blob creation, lookup and destruction | 🟡 | type, plane geometry, FB_ID, CRTC_ID, HOTSPOT_X/Y (cursor plane), ACTIVE and MODE_ID. Up to 64 user mode blobs across clients |
+| `MODE_ATOMIC` | 🟡 | any number of outputs per transaction, all or nothing: connector, CRTC, primary, overlay and cursor plane. TEST_ONLY, ALLOW_MODESET, NONBLOCK (applied at each output's next frame start, one commit in flight per CRTC) and one flip event per CRTC |
+| `MODE_CURSOR`, `MODE_CURSOR2` | 🟡 | VirtIO cursor queue only |
+| `WAIT_VBLANK` | 🟡 | software frame clock per output from the mode timing, relative and absolute waits, per-output events, NEXTONMISS; no `CRTC_GET_SEQUENCE`/`CRTC_QUEUE_SEQUENCE` |
+| `MODE_CLOSEFB` | ✅ | gives up the ID; planes and queued commits keep showing the framebuffer until they switch away, like Linux |
 | syncobj ioctls | ❌ | missing |
 
 ### Objects, files and locking
@@ -244,7 +250,7 @@ GPU test profiles, synthetic devices, VFIO passthrough of real cards and the AMD
 ## Limits
 - One seat: no logind-style seat switching or master revocation on VT switch (GFX-1).
 - A command that times out (30 s) disables the device; there is no device reset (GFX-3).
-- No physical retrace interrupt, gamma control, cross-output atomic transaction or hardware overlay.
+- No physical retrace interrupt, gamma control or hardware overlay.
 - `/sys` holds only the GPU's entries; the rest of COMPAT-2 (other devices, uevents) is open.
 
 ## Atomic KMS regression test
@@ -258,21 +264,51 @@ disables and restores the entire output, destroys the user blob and restores the
 Only advertised timings are accepted on the atomic path. The current mode is reported via a
 permanent timing blob, so deleting a user blob cannot invalidate scanout. Validation happens
 before programming the driver. On a flush failure the kernel attempts to restore the previous
-scanout. Blocking commits program the driver immediately. One nonblocking commit can be
-pending across the device. It holds references to the submitter and framebuffer owner, reserves
-event space and copies the mode before returning. The worker programs the display on a software
-frame boundary. A competing modeset may return EBUSY. Completion releases the reservation.
-An asynchronous backend error is logged and a completion event still releases the client.
-The clock uses monotonic time and scheduler ticks. It cannot guarantee tear-free output.
+scanout. A commit that leaves the primary plane and CRTC unchanged (a cursor move) does not touch
+the scanout. A cursor commit uploads the image only for a new framebuffer or hotspot, like Linux
+virtio-gpu, and otherwise only moves it.
 
-Each output has a primary and a legacy overlay. The latter uses a private, memory-accounted
-shadow buffer for guest-backed frames. It copies an opaque rectangle without changing either
-client buffer. Disable the overlay before changing dimensions or switching to a host-only buffer.
+A transaction may touch several outputs. Every output is planned and checked against its current
+state before any is programmed, so an invalid output fails the whole commit. A blocking commit
+programs the outputs one by one; if the device refuses one, the outputs already changed are set back
+to their previous state (best effort). Each CRTC has at most one nonblocking commit in flight; another
+commit on the same CRTC returns EBUSY, as in Linux, while other CRTCs stay free. A queued commit pins
+its submitter, holds references on the framebuffers it will show, reserves one event per CRTC and
+copies the mode. An asynchronous backend error is logged and a completion event still releases the client.
+
+### Framebuffer lifetime
+Like Linux `drm_framebuffer`, a framebuffer is reference counted: its owner holds one reference until
+RMFB, CLOSEFB or the owner's close, and every plane that shows it (primary, overlay, cursor) and every
+queued commit holds one more. The ID stays valid until the last reference goes; then the framebuffer
+leaves the ID table and drops its GEM object. RMFB first switches off the planes that show the
+framebuffer and turns queued commits that would show it into disables. CLOSEFB only gives up the
+owner's reference, so the planes keep showing it. The boot framebuffer is never freed.
+
+Each output has a primary and a software overlay plane, set through SETPLANE or atomic properties.
+The overlay uses a private, memory-accounted shadow buffer for guest-backed frames. It copies an
+opaque XRGB8888 rectangle without changing either client buffer. A commit that keeps the overlay may
+not change the output's size or switch the primary to a host-only buffer (EBUSY); disabling the
+overlay in the same commit is fine, because a commit disables the overlay first and sets it last.
 
 For a live connection test run `bash tools/test/drm_kms.sh --hotplug` with QEMU's D-Bus display,
 `dbus-run-session` and `gdbus`. The test uses an isolated bus and asks QEMU to connect an 800×600
-second head, displays a framebuffer there, disconnects it and checks the CRTC. After a connector
-query the worker checks VirtIO configuration events every 250 ms and sends a card change event
-with HOTPLUG=1. The default test enumerates two virtual connectors without requiring D-Bus.
-Both tests also exercise cursor transport on VirtIO, software vblank, nonblocking flips,
-overlay bounds and CLOSEFB retirement. They do not measure physical display timing.
+second head, displays a framebuffer there, disconnects it and checks the CRTC.
+The default test enumerates two virtual connectors without requiring D-Bus.
+Both tests also exercise the legacy cursor and the atomic cursor plane on VirtIO (show, move, scaled
+image rejected, RMFB switches it off), the atomic overlay, a CLOSEFB framebuffer that lives exactly as
+long as its plane, an all-or-nothing commit over two outputs, vblank timestamps, nonblocking flips and
+overlay bounds. They do not measure physical display timing.
+
+## Display timing and hotplug
+Neither backend has a retrace interrupt, so each output runs a software frame clock: frame `n` starts at
+`n × period` on the monotonic clock, with the period from the mode timing (`htotal × vtotal / clock`, Linux
+`drm_calc_timestamping_constants`). Sequences wrap at 32 bits and events carry the start time of their frame, as
+Linux vblank timestamps do. The clock cannot guarantee tear-free output.
+
+One display worker thread (started on first use) sleeps on a wait queue and does no periodic work. Two things wake it:
+- a one-shot `timer_event_t` armed for the earliest frame a pending commit or `WAIT_VBLANK` event waits for (a scan of
+  the 32 event slots, a small fixed bound); with nothing pending the timer is cancelled,
+- the driver's display-change interrupt (`drm_mode_outputs_changed`). The worker then reprobes the outputs, disables
+  CRTCs whose connector went away and sends a card change uevent with `HOTPLUG=1`.
+
+A blocking `WAIT_VBLANK` sleeps once until the target frame starts (at most 3 s, then `EBUSY`, like Linux).

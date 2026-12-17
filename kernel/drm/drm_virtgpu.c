@@ -453,7 +453,11 @@ static int64_t virtgpu_resource_create_blob(drm_file_t *file, void *data) {
 
 #define VIRTGPU_SCANOUT_ID 0
 
-static int virtgpu_probe(void) { return virtio_gpu_active(); }
+static int virtgpu_probe(void) {
+    if (!virtio_gpu_active()) return 0;
+    virtio_gpu_display_change_handler_set(drm_mode_outputs_changed);
+    return 1;
+}
 
 static void virtgpu_display(drm_display_t *display) {
     virtio_gpu_display_t preferred;
@@ -483,17 +487,18 @@ static int virtgpu_cursor(uint32_t output, gem_object_t *image, const struct drm
     uint32_t resource = 0;
     if (image && !move) {
         resource = virtio_gpu_resource_id_allocate();
-        virtio_gpu_rectangle_t area = { 0, 0, 64, 64 };
-        if (!virtio_gpu_resource_create_2d(resource, 1 /* B8G8R8A8 */, 64, 64)) return 0;
+        virtio_gpu_rectangle_t area = { 0, 0, DRM_CURSOR_SIZE, DRM_CURSOR_SIZE };
+        if (!virtio_gpu_resource_create_2d(resource, VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, DRM_CURSOR_SIZE, DRM_CURSOR_SIZE)) return 0;
         if (!virtio_gpu_resource_attach_backing(resource, &image->guest_memory) ||
             !virtio_gpu_transfer_to_host_2d(resource, &area, 0)) {
             virtio_gpu_resource_unref(resource);
             return 0;
         }
     }
-    int success = virtio_gpu_cursor(output, resource, request->x < 0 ? 0 : (uint32_t)request->x,
-                                    request->y < 0 ? 0 : (uint32_t)request->y,
-                                    (uint32_t)request->hot_x, (uint32_t)request->hot_y, move);
+    virtio_gpu_cursor_t cursor = {
+        output, resource, (uint32_t)request->x, (uint32_t)request->y, (uint32_t)request->hot_x, (uint32_t)request->hot_y, move
+    };
+    int success = virtio_gpu_cursor(&cursor);
     if (resource) virtio_gpu_resource_unref(resource);
     return success;
 }

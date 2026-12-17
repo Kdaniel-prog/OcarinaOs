@@ -30,6 +30,17 @@
 #define EBUSY                     16
 #define EINVAL                    22
 #define EOPNOTSUPP                95
+#define CURSOR_SIDE               64
+#define OVERLAY_PLANE_TYPE        0       /* Linux DRM_PLANE_TYPE_OVERLAY, PRIMARY and CURSOR */
+#define PRIMARY_PLANE_TYPE        1
+#define CURSOR_PLANE_TYPE         2
+#define OVERLAY_SIDE              64
+#define PLANE_LIST_SIZE           48      /* three planes for each of up to 16 outputs */
+#define MICROSECONDS_PER_SECOND   1000000
+#define FRAME_MICROSECONDS_MINIMUM 16000  /* every advertised mode refreshes at 60 Hz: 16.67 ms */
+#define FRAME_MICROSECONDS_MAXIMUM 17400
+#define TIMED_FRAMES              3
+#define ARGB_DEPTH                32      /* legacy ADDFB depth 32 means ARGB8888 */
 
 typedef struct {
     uint32_t handle;
@@ -132,21 +143,127 @@ static int page_flip_check(int card, uint32_t crtc_id, uint32_t framebuffer_id) 
     return 1;
 }
 
-static uint32_t property_id(int card, uint32_t object, uint32_t type, const char *name) {
+typedef struct {
+    uint32_t id;
+    uint64_t value;
+} property_t;
+
+static property_t property_find(int card, uint32_t object, const char *name) {
     uint32_t ids[16];
     uint64_t values[16];
-    struct drm_mode_obj_get_properties query = { (uint64_t)ids, (uint64_t)values, 16, object, type };
-    if (drm_ioctl(card, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &query) || query.count_props > 16) return 0;
-    for (unsigned i = 0; i < query.count_props; i++) {
-        struct drm_mode_get_property property = { .prop_id = ids[i] };
-        if (drm_ioctl(card, DRM_IOCTL_MODE_GETPROPERTY, &property)) return 0;
-        if (str_eq(property.name, name)) return ids[i];
+    property_t found = { 0, 0 };
+    struct drm_mode_obj_get_properties query = { (uint64_t)ids, (uint64_t)values, 16, object, 0 };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &query) || query.count_props > 16) return found;
+    for (unsigned index = 0; index < query.count_props; index++) {
+        struct drm_mode_get_property property = { .prop_id = ids[index] };
+        if (drm_ioctl(card, DRM_IOCTL_MODE_GETPROPERTY, &property)) return found;
+        if (!str_eq(property.name, name)) continue;
+        found.id = ids[index];
+        found.value = values[index];
     }
-    return 0;
+    return found;
 }
 
-static int atomic_check(int card, uint32_t crtc_id, uint32_t connector, struct drm_mode_modeinfo *mode,
-                        dumb_buffer_t *front, dumb_buffer_t *back) {
+typedef struct {
+    int card;
+    uint32_t crtc_id, connector_id;
+    const struct drm_mode_modeinfo *mode;
+    const dumb_buffer_t *front, *back;
+} kms_setup_t;
+
+/* GETFB and GETFB2 give the master a fresh handle to the buffer behind a framebuffer. */
+static int getfb_check(int card, const dumb_buffer_t *front, const struct drm_mode_modeinfo *mode) {
+    struct drm_mode_fb_cmd2 fb = { .fb_id = front->framebuffer_id };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETFB2, &fb) || !fb.handles[0] || fb.handles[0] == front->handle ||
+        fb.width != mode->hdisplay || fb.height != mode->vdisplay) return fail("GETFB2 handle");
+    struct drm_gem_close close = { fb.handles[0], 0 };
+    if (drm_ioctl(card, DRM_IOCTL_GEM_CLOSE, &close)) return fail("GETFB2 close");
+    struct drm_mode_fb_cmd legacy = { .fb_id = front->framebuffer_id };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETFB, &legacy) || !legacy.handle || legacy.handle == front->handle ||
+        legacy.pitch != fb.pitches[0] || legacy.depth != COLOR_DEPTH) return fail("GETFB");
+    close.handle = legacy.handle;
+    if (drm_ioctl(card, DRM_IOCTL_GEM_CLOSE, &close)) return fail("GETFB close");
+    return 1;
+}
+
+static int legacy_overlay_check(const kms_setup_t *setup, uint32_t overlay_id) {
+    int card = setup->card;
+    const struct drm_mode_modeinfo *mode = setup->mode;
+    const dumb_buffer_t *front = setup->front;
+    uint32_t crtc_id = setup->crtc_id, formats[2];
+    struct drm_mode_get_plane plane = { .count_format_types = 2, .format_type_ptr = (uint64_t)formats };
+    struct drm_mode_set_plane overlay = {
+        .plane_id = overlay_id, .crtc_id = crtc_id, .fb_id = setup->back->framebuffer_id,
+        .crtc_w = 32, .crtc_h = 32, .crtc_x = 20, .crtc_y = 20, .src_w = 32U << 16, .src_h = 32U << 16
+    };
+    uint32_t original = front->pixels[20 * mode->hdisplay + 20];
+    if (drm_ioctl(card, DRM_IOCTL_MODE_SETPLANE, &overlay)) return fail("overlay enable");
+    plane.plane_id = overlay_id;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || plane.fb_id != setup->back->framebuffer_id ||
+        plane.count_format_types != 1) return fail("overlay query");
+    overlay.crtc_x = mode->hdisplay;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_SETPLANE, &overlay) != -EINVAL) return fail("overlay overflow");
+    overlay.fb_id = 0;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_SETPLANE, &overlay) || front->pixels[20 * mode->hdisplay + 20] != original) return fail("overlay disable");
+    serial_log("[drm-test] overlay passed\n");
+    return 1;
+}
+
+/* Detaches the complete pipeline, then restores it with one atomic modeset. */
+static int pipeline_cycle_check(const kms_setup_t *setup, struct drm_mode_atomic *request, uint32_t plane_id, uint32_t blob_id) {
+    int card = setup->card;
+    uint32_t crtc_id = setup->crtc_id;
+    const struct drm_mode_modeinfo *mode = setup->mode;
+    const dumb_buffer_t *back = setup->back;
+    uint32_t formats[2];
+    struct drm_mode_get_plane plane = { .plane_id = plane_id, .count_format_types = 2, .format_type_ptr = (uint64_t)formats };
+    struct drm_mode_modeinfo copy;
+    struct drm_mode_get_blob readback = { blob_id, sizeof(copy), (uint64_t)&copy };
+    uint32_t path_props[] = {
+        property_find(card, plane_id, "FB_ID").id, property_find(card, plane_id, "CRTC_ID").id,
+        property_find(card, plane_id, "SRC_W").id,
+        property_find(card, plane_id, "SRC_H").id,
+        property_find(card, plane_id, "CRTC_W").id,
+        property_find(card, plane_id, "CRTC_H").id,
+        property_find(card, crtc_id, "MODE_ID").id, property_find(card, crtc_id, "ACTIVE").id,
+        property_find(card, setup->connector_id, "CRTC_ID").id
+    };
+    uint64_t off[9] = {0};
+    uint64_t on[] = { back->framebuffer_id, crtc_id, (uint64_t)mode->hdisplay << 16,
+        (uint64_t)mode->vdisplay << 16, mode->hdisplay, mode->vdisplay, blob_id, 1, crtc_id };
+    ((uint32_t *)request->count_props_ptr)[0] = 6;
+    request->props_ptr = (uint64_t)path_props;
+    request->prop_values_ptr = (uint64_t)off;
+    request->flags = 0;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_ATOMIC, request) != -EINVAL) return fail("missing modeset flag");
+    request->flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_ATOMIC, request) ||
+        drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || plane.fb_id || plane.crtc_id) return fail("atomic disable");
+    request->prop_values_ptr = (uint64_t)on;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_ATOMIC, request)) return fail("atomic enable");
+    struct drm_mode_destroy_blob destroy = { blob_id };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_DESTROYPROPBLOB, &destroy) ||
+        drm_ioctl(card, DRM_IOCTL_MODE_GETPROPBLOB, &readback) != -ENOENT ||
+        drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || plane.fb_id != back->framebuffer_id) return fail("atomic lifetime");
+    return 1;
+}
+
+/* SETPLANE on the primary plane puts the front buffer back. */
+static int primary_setplane_check(const kms_setup_t *setup, uint32_t plane_id) {
+    const struct drm_mode_modeinfo *mode = setup->mode;
+    struct drm_mode_set_plane restore = {
+        .plane_id = plane_id, .crtc_id = setup->crtc_id, .fb_id = setup->front->framebuffer_id,
+        .crtc_w = mode->hdisplay, .crtc_h = mode->vdisplay,
+        .src_w = (uint32_t)mode->hdisplay << 16, .src_h = (uint32_t)mode->vdisplay << 16
+    };
+    return drm_ioctl(setup->card, DRM_IOCTL_MODE_SETPLANE, &restore) ? fail("SETPLANE") : 1;
+}
+
+static int atomic_check(const kms_setup_t *setup) {
+    int card = setup->card;
+    uint32_t crtc_id = setup->crtc_id, connector = setup->connector_id;
+    const struct drm_mode_modeinfo *mode = setup->mode;
+    const dumb_buffer_t *front = setup->front, *back = setup->back;
     uint32_t plane_id = 0, overlay_id = 0, formats[2];
     struct drm_mode_get_plane_res planes = { (uint64_t)&overlay_id, 1 };
     if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANERESOURCES, &planes) || !planes.count_planes || !overlay_id) return fail("legacy planes");
@@ -159,16 +276,7 @@ static int atomic_check(int card, uint32_t crtc_id, uint32_t connector, struct d
     struct drm_mode_get_plane plane = { .plane_id = plane_id, .count_format_types = 2, .format_type_ptr = (uint64_t)formats };
     if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || plane.fb_id != front->framebuffer_id ||
         plane.count_format_types != 2 || formats[0] != DRM_FORMAT_XRGB8888) return fail("GETPLANE");
-    struct drm_mode_fb_cmd2 fb = { .fb_id = front->framebuffer_id };
-    if (drm_ioctl(card, DRM_IOCTL_MODE_GETFB2, &fb) || !fb.handles[0] || fb.handles[0] == front->handle ||
-        fb.width != mode->hdisplay || fb.height != mode->vdisplay) return fail("GETFB2 handle");
-    struct drm_gem_close close = { fb.handles[0], 0 };
-    if (drm_ioctl(card, DRM_IOCTL_GEM_CLOSE, &close)) return fail("GETFB2 close");
-    struct drm_mode_fb_cmd legacy = { .fb_id = front->framebuffer_id };
-    if (drm_ioctl(card, DRM_IOCTL_MODE_GETFB, &legacy) || !legacy.handle || legacy.handle == front->handle ||
-        legacy.pitch != fb.pitches[0] || legacy.depth != COLOR_DEPTH) return fail("GETFB");
-    close.handle = legacy.handle;
-    if (drm_ioctl(card, DRM_IOCTL_GEM_CLOSE, &close)) return fail("GETFB close");
+    if (!getfb_check(card, front, mode)) return 0;
     struct drm_mode_create_blob blob = { (uint64_t)mode, sizeof(*mode), 0 };
     if (drm_ioctl(card, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob)) return fail("CREATEPROPBLOB");
     struct drm_mode_modeinfo copy;
@@ -176,11 +284,11 @@ static int atomic_check(int card, uint32_t crtc_id, uint32_t connector, struct d
     if (drm_ioctl(card, DRM_IOCTL_MODE_GETPROPBLOB, &readback) || copy.clock != mode->clock) return fail("GETPROPBLOB");
     uint32_t ids[] = { plane_id, crtc_id, connector }, counts[] = { 2, 2, 1 };
     uint32_t props[] = {
-        property_id(card, plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID"),
-        property_id(card, plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X"),
-        property_id(card, crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID"),
-        property_id(card, crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE"),
-        property_id(card, connector, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID")
+        property_find(card, plane_id, "FB_ID").id,
+        property_find(card, plane_id, "SRC_X").id,
+        property_find(card, crtc_id, "MODE_ID").id,
+        property_find(card, crtc_id, "ACTIVE").id,
+        property_find(card, connector, "CRTC_ID").id
     };
     uint64_t values[] = { back->framebuffer_id, 0, blob.blob_id, 1, crtc_id };
     struct drm_mode_atomic request = {
@@ -202,63 +310,182 @@ static int atomic_check(int card, uint32_t crtc_id, uint32_t connector, struct d
     if (sys_poll(&poll_entry, 1, POLL_TIMEOUT_MILLISECONDS) != 1 || sys_read(card, &event, sizeof(event)) != sizeof(event) ||
         event.user_data != FLIP_USER_DATA || event.crtc_id != crtc_id || event.base.type != DRM_EVENT_FLIP_COMPLETE)
         return fail("atomic event");
-    /* Detach the complete pipeline, then restore it with one atomic modeset. */
-    uint32_t path_props[] = {
-        props[0], property_id(card, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID"),
-        property_id(card, plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W"),
-        property_id(card, plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H"),
-        property_id(card, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W"),
-        property_id(card, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H"),
-        props[2], props[3], props[4]
-    };
-    uint64_t off[9] = {0};
-    uint64_t on[] = { back->framebuffer_id, crtc_id, (uint64_t)mode->hdisplay << 16,
-        (uint64_t)mode->vdisplay << 16, mode->hdisplay, mode->vdisplay, blob.blob_id, 1, crtc_id };
-    counts[0] = 6;
-    request.props_ptr = (uint64_t)path_props;
-    request.prop_values_ptr = (uint64_t)off;
-    request.flags = 0;
-    if (drm_ioctl(card, DRM_IOCTL_MODE_ATOMIC, &request) != -EINVAL) return fail("missing modeset flag");
-    request.flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
-    if (drm_ioctl(card, DRM_IOCTL_MODE_ATOMIC, &request) ||
-        drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || plane.fb_id || plane.crtc_id) return fail("atomic disable");
-    request.prop_values_ptr = (uint64_t)on;
-    if (drm_ioctl(card, DRM_IOCTL_MODE_ATOMIC, &request)) return fail("atomic enable");
-    struct drm_mode_destroy_blob destroy = { blob.blob_id };
-    if (drm_ioctl(card, DRM_IOCTL_MODE_DESTROYPROPBLOB, &destroy) ||
-        drm_ioctl(card, DRM_IOCTL_MODE_GETPROPBLOB, &readback) != -ENOENT ||
-        drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || plane.fb_id != back->framebuffer_id) return fail("atomic lifetime");
-    struct drm_mode_set_plane restore = {
-        .plane_id = plane_id, .crtc_id = crtc_id, .fb_id = front->framebuffer_id,
-        .crtc_w = mode->hdisplay, .crtc_h = mode->vdisplay,
-        .src_w = (uint32_t)mode->hdisplay << 16, .src_h = (uint32_t)mode->vdisplay << 16
-    };
-    if (drm_ioctl(card, DRM_IOCTL_MODE_SETPLANE, &restore)) return fail("SETPLANE");
-    struct drm_mode_set_plane overlay = {
-        .plane_id = overlay_id, .crtc_id = crtc_id, .fb_id = back->framebuffer_id,
-        .crtc_w = 32, .crtc_h = 32, .crtc_x = 20, .crtc_y = 20, .src_w = 32U << 16, .src_h = 32U << 16
-    };
-    uint32_t original = front->pixels[20 * mode->hdisplay + 20];
-    if (drm_ioctl(card, DRM_IOCTL_MODE_SETPLANE, &overlay)) return fail("overlay enable");
-    plane.plane_id = overlay_id;
-    if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || plane.fb_id != back->framebuffer_id ||
-        plane.count_format_types != 1) return fail("overlay query");
-    overlay.crtc_x = mode->hdisplay;
-    if (drm_ioctl(card, DRM_IOCTL_MODE_SETPLANE, &overlay) != -EINVAL) return fail("overlay overflow");
-    overlay.fb_id = 0;
-    if (drm_ioctl(card, DRM_IOCTL_MODE_SETPLANE, &overlay) || front->pixels[20 * mode->hdisplay + 20] != original) return fail("overlay disable");
-    serial_log("[drm-test] overlay passed\n");
+    if (!pipeline_cycle_check(setup, &request, plane_id, blob.blob_id)) return 0;
+    if (!primary_setplane_check(setup, plane_id) || !legacy_overlay_check(setup, overlay_id)) return 0;
     serial_log("[drm-test] atomic KMS passed\n");
     return 1;
 }
 
-static int timing_and_cursor(int card, uint32_t crtc_id, int virtio) {
+static int64_t reply_microseconds(const union drm_wait_vblank *wait) {
+    return wait->reply.tval_sec * MICROSECONDS_PER_SECOND + wait->reply.tval_usec;
+}
+
+/* Linux 6.8: an atomic client sees the virtualized cursor plane only after it promises to set the hotspot. */
+static uint32_t cursor_plane_find(int card) {
+    uint32_t planes[PLANE_LIST_SIZE];
+    struct drm_mode_get_plane_res resources = { (uint64_t)planes, PLANE_LIST_SIZE };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANERESOURCES, &resources)) return 0;
+    uint32_t without_cursor = resources.count_planes;
+    struct drm_set_client_cap cap = { DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1 };
+    resources.count_planes = PLANE_LIST_SIZE;
+    if (drm_ioctl(card, DRM_IOCTL_SET_CLIENT_CAP, &cap) || drm_ioctl(card, DRM_IOCTL_MODE_GETPLANERESOURCES, &resources) ||
+        resources.count_planes != without_cursor + without_cursor / 2 || resources.count_planes > PLANE_LIST_SIZE) return 0;
+    uint32_t cursor = planes[without_cursor];
+    return property_find(card, cursor, "type").value == CURSOR_PLANE_TYPE ? cursor : 0;
+}
+
+static int64_t cursor_commit(int card, uint32_t cursor, const uint32_t *props, const uint64_t *values) {
+    uint32_t count = 0;
+    while (props[count]) count++;
+    struct drm_mode_atomic request = {
+        DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, 1, (uint64_t)&cursor, (uint64_t)&count,
+        (uint64_t)props, (uint64_t)values, 0, FLIP_USER_DATA
+    };
+    int64_t result = drm_ioctl(card, DRM_IOCTL_MODE_ATOMIC, &request);
+    if (result) return result;
+    pollfd_t poll_entry = { card, POLLIN, 0 };
+    struct drm_event_vblank event;
+    if (sys_poll(&poll_entry, 1, POLL_TIMEOUT_MILLISECONDS) != 1 || sys_read(card, &event, sizeof(event)) != sizeof(event) ||
+        event.base.type != DRM_EVENT_FLIP_COMPLETE || event.user_data != FLIP_USER_DATA) return -EBUSY;
+    return 0;
+}
+
+/* Shows, moves and replaces a 64x64 ARGB cursor through atomic commits; RMFB switches the plane off. */
+static int cursor_plane_check(int card, uint32_t crtc_id) {
+    uint32_t cursor = cursor_plane_find(card);
+    if (!cursor) return fail("cursor plane");
+    struct drm_mode_modeinfo size = { .hdisplay = CURSOR_SIDE, .vdisplay = CURSOR_SIDE };
+    dumb_buffer_t image;
+    if (!dumb_buffer_create(card, &size, 0xff3080c0U, &image)) return 0;
+    struct drm_mode_fb_cmd argb = {
+        0, CURSOR_SIDE, CURSOR_SIDE, CURSOR_SIDE * BYTES_PER_PIXEL, BYTES_PER_PIXEL * 8, ARGB_DEPTH, image.handle
+    };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_ADDFB, &argb)) return fail("cursor framebuffer");
+    const char *names[] = { "FB_ID", "CRTC_ID", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H", "SRC_W", "SRC_H", "HOTSPOT_X", "HOTSPOT_Y" };
+    enum { NAME_COUNT = sizeof(names) / sizeof(names[0]) };
+    uint32_t props[NAME_COUNT + 1] = { 0 };
+    for (unsigned index = 0; index < NAME_COUNT; index++) props[index] = property_find(card, cursor, names[index]).id;
+    uint64_t values[] = { argb.fb_id, crtc_id, (uint64_t)-8, 40, CURSOR_SIDE, CURSOR_SIDE,
+                          (uint64_t)CURSOR_SIDE << 16, (uint64_t)CURSOR_SIDE << 16, 8, 8 };
+    values[4] = CURSOR_SIDE / 2;
+    if (cursor_commit(card, cursor, props, values) != -EINVAL) return fail("scaled cursor accepted");
+    values[4] = CURSOR_SIDE;
+    if (cursor_commit(card, cursor, props, values)) return fail("cursor plane show");
+    struct drm_mode_get_plane plane = { .plane_id = cursor };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || plane.fb_id != argb.fb_id || plane.crtc_id != crtc_id ||
+        (int64_t)property_find(card, cursor, "CRTC_X").value != -8) return fail("cursor plane state");
+    uint32_t move[] = { props[2], props[3], 0 };
+    uint64_t position[] = { 100, 120 };
+    if (cursor_commit(card, cursor, move, position) || property_find(card, cursor, "CRTC_Y").value != 120)
+        return fail("cursor plane move");
+    plane.count_format_types = 0;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_RMFB, &argb.fb_id) ||
+        drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || plane.fb_id || plane.crtc_id) return fail("cursor plane RMFB");
+    dumb_buffer_destroy(card, &image);
+    serial_log("[drm-test] cursor plane passed\n");
+    return 1;
+}
+
+/* Timestamps are frame starts: frames apart by n are n periods apart. */
+static int vblank_timing_check(int card) {
     union drm_wait_vblank wait = { .request = { DRM_VBLANK_RELATIVE, 0, 0 } };
     if (drm_ioctl(card, DRM_IOCTL_WAIT_VBLANK, &wait)) return fail("vblank query");
     uint32_t start = wait.reply.sequence;
+    int64_t started = reply_microseconds(&wait);
     wait.request.sequence = 1;
     if (drm_ioctl(card, DRM_IOCTL_WAIT_VBLANK, &wait) || (int32_t)(wait.reply.sequence - start) < 1)
         return fail("relative vblank");
+    wait.request.sequence = TIMED_FRAMES;
+    if (drm_ioctl(card, DRM_IOCTL_WAIT_VBLANK, &wait)) return fail("relative vblank");
+    int64_t frames = (int32_t)(wait.reply.sequence - start), elapsed = reply_microseconds(&wait) - started;
+    if (frames < TIMED_FRAMES || elapsed < frames * FRAME_MICROSECONDS_MINIMUM || elapsed > frames * FRAME_MICROSECONDS_MAXIMUM)
+        return fail("vblank timestamps");
+    return 1;
+}
+
+/* The first plane of a type that can show on the first CRTC. */
+static uint32_t plane_of_type(int card, uint64_t type) {
+    uint32_t planes[PLANE_LIST_SIZE];
+    struct drm_mode_get_plane_res resources = { (uint64_t)planes, PLANE_LIST_SIZE };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANERESOURCES, &resources) || resources.count_planes > PLANE_LIST_SIZE) return 0;
+    for (unsigned index = 0; index < resources.count_planes; index++) {
+        struct drm_mode_get_plane plane = { .plane_id = planes[index] };
+        if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || !(plane.possible_crtcs & 1)) continue;
+        if (property_find(card, planes[index], "type").value == type) return planes[index];
+    }
+    return 0;
+}
+
+static int64_t plane_commit(int card, uint32_t plane, const uint32_t *props, const uint64_t *values) {
+    uint32_t count = 0;
+    while (props[count]) count++;
+    struct drm_mode_atomic request = { 0, 1, (uint64_t)&plane, (uint64_t)&count, (uint64_t)props, (uint64_t)values, 0, 0 };
+    return drm_ioctl(card, DRM_IOCTL_MODE_ATOMIC, &request);
+}
+
+static uint32_t plane_framebuffer(int card, uint32_t plane_id) {
+    struct drm_mode_get_plane plane = { .plane_id = plane_id };
+    return drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) ? 0 : plane.fb_id;
+}
+
+/* The overlay is an atomic plane, and after CLOSEFB its framebuffer lives exactly as long as the plane shows it. */
+static int overlay_lifetime_check(int card, uint32_t crtc_id) {
+    uint32_t overlay = plane_of_type(card, OVERLAY_PLANE_TYPE);
+    if (!overlay) return fail("overlay plane");
+    struct drm_mode_modeinfo size = { .hdisplay = OVERLAY_SIDE, .vdisplay = OVERLAY_SIDE };
+    dumb_buffer_t image;
+    if (!dumb_buffer_create(card, &size, 0x00406080U, &image)) return 0;
+    const char *names[] = { "FB_ID", "CRTC_ID", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H", "SRC_W", "SRC_H" };
+    enum { NAME_COUNT = sizeof(names) / sizeof(names[0]) };
+    uint32_t props[NAME_COUNT + 1] = { 0 };
+    for (unsigned index = 0; index < NAME_COUNT; index++) props[index] = property_find(card, overlay, names[index]).id;
+    uint64_t values[] = { image.framebuffer_id, crtc_id, 16, 16, OVERLAY_SIDE, OVERLAY_SIDE,
+                          (uint64_t)OVERLAY_SIDE << 16, (uint64_t)OVERLAY_SIDE << 16 };
+    if (plane_commit(card, overlay, props, values) || plane_framebuffer(card, overlay) != image.framebuffer_id)
+        return fail("atomic overlay");
+    struct drm_mode_closefb closefb = { .fb_id = image.framebuffer_id };
+    struct drm_mode_fb_cmd2 query = { .fb_id = image.framebuffer_id };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_CLOSEFB, &closefb) || drm_ioctl(card, DRM_IOCTL_MODE_GETFB2, &query) ||
+        !query.handles[0]) return fail("CLOSEFB of a shown overlay");
+    struct drm_gem_close release = { query.handles[0], 0 };
+    drm_ioctl(card, DRM_IOCTL_GEM_CLOSE, &release);
+    props[2] = 0;
+    values[0] = values[1] = 0;
+    if (plane_commit(card, overlay, props, values) || plane_framebuffer(card, overlay) ||
+        drm_ioctl(card, DRM_IOCTL_MODE_GETFB2, &query) != -ENOENT) return fail("overlay framebuffer outlived its plane");
+    dumb_buffer_destroy(card, &image);
+    serial_log("[drm-test] atomic overlay and framebuffer lifetime passed\n");
+    return 1;
+}
+
+/* A commit over two outputs is all or nothing: a bad second output leaves the first one as it was. */
+static int cross_output_check(int card, uint32_t framebuffer_id) {
+    uint32_t crtcs[2], connectors[2], encoders[2];
+    struct drm_mode_card_res resources = {
+        .crtc_id_ptr = (uint64_t)crtcs, .connector_id_ptr = (uint64_t)connectors, .encoder_id_ptr = (uint64_t)encoders,
+        .count_crtcs = 2, .count_connectors = 2, .count_encoders = 2
+    };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETRESOURCES, &resources)) return fail("resources for a cross-output commit");
+    if (resources.count_crtcs < 2) return 1;
+    uint32_t primary = plane_of_type(card, PRIMARY_PLANE_TYPE), shown = plane_framebuffer(card, primary);
+    uint32_t ids[] = { primary, crtcs[1] }, counts[] = { 1, 1 };
+    uint32_t props[] = { property_find(card, primary, "FB_ID").id, property_find(card, crtcs[1], "ACTIVE").id };
+    uint64_t values[] = { framebuffer_id, 1 };
+    struct drm_mode_atomic request = {
+        DRM_MODE_ATOMIC_ALLOW_MODESET, 2, (uint64_t)ids, (uint64_t)counts, (uint64_t)props, (uint64_t)values, 0, 0
+    };
+    if (!primary || drm_ioctl(card, DRM_IOCTL_MODE_ATOMIC, &request) != -EINVAL || plane_framebuffer(card, primary) != shown)
+        return fail("cross-output commit is not all or nothing");
+    values[1] = 0;
+    request.flags = DRM_MODE_ATOMIC_TEST_ONLY;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_ATOMIC, &request)) return fail("cross-output test commit");
+    serial_log("[drm-test] cross-output atomic commit passed\n");
+    return 1;
+}
+
+static int timing_and_cursor(int card, uint32_t crtc_id, int virtio) {
+    if (!vblank_timing_check(card)) return 0;
+    union drm_wait_vblank wait;
     wait.request.type = DRM_VBLANK_EVENT | DRM_VBLANK_RELATIVE;
     wait.request.sequence = 1;
     wait.request.signal = FLIP_USER_DATA;
@@ -282,7 +509,7 @@ static int timing_and_cursor(int card, uint32_t crtc_id, int virtio) {
     if (drm_ioctl(card, DRM_IOCTL_MODE_CURSOR2, &cursor)) return fail("cursor hide");
     dumb_buffer_destroy(card, &image);
     serial_log("[drm-test] cursor queue passed\n");
-    return 1;
+    return cursor_plane_check(card, crtc_id);
 }
 
 static int second_output_check(int card, uint32_t connector, uint32_t crtc_id) {
@@ -290,6 +517,7 @@ static int second_output_check(int card, uint32_t connector, uint32_t crtc_id) {
     if (marker < 0) return 1;
     sys_close(marker);
     struct drm_mode_modeinfo modes[MODE_LIST_SIZE];
+    mem_set(modes, 0, sizeof(modes));
     dumb_buffer_t image;
     for (unsigned phase = 0; phase < 2; phase++) {
         serial_log(phase ? "[drm-test] request second output 0 0\n" : "[drm-test] request second output 800 600\n");
@@ -319,6 +547,28 @@ static int second_output_check(int card, uint32_t connector, uint32_t crtc_id) {
     return 1;
 }
 
+/* Every head has its own connector, encoder and CRTC; the second one can be hot-plugged. */
+static int multiple_outputs_check(int card, uint32_t crtc_id) {
+    uint32_t crtcs[16], connectors[16], encoders[16];
+    struct drm_mode_card_res all = {
+        .crtc_id_ptr = (uint64_t)crtcs, .connector_id_ptr = (uint64_t)connectors,
+        .encoder_id_ptr = (uint64_t)encoders, .count_crtcs = 16, .count_encoders = 16, .count_connectors = 16
+    };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETRESOURCES, &all) || all.count_crtcs > 16 ||
+        all.count_crtcs != all.count_connectors || all.count_crtcs != all.count_encoders) return fail("output counts");
+    for (unsigned head = 1; head < all.count_crtcs; head++) {
+        struct drm_mode_get_connector second = { .connector_id = connectors[head] };
+        struct drm_mode_get_encoder encoder = { .encoder_id = encoders[head] };
+        struct drm_mode_crtc other = { .crtc_id = crtcs[head] };
+        if (drm_ioctl(card, DRM_IOCTL_MODE_GETCONNECTOR, &second) ||
+            drm_ioctl(card, DRM_IOCTL_MODE_GETENCODER, &encoder) || encoder.possible_crtcs != (1U << head) ||
+            drm_ioctl(card, DRM_IOCTL_MODE_GETCRTC, &other) || other.crtc_id == crtc_id) return fail("second head");
+    }
+    if (!second_output_check(card, connectors[1], crtcs[1])) return 0;
+    serial_log("[drm-test] multiple outputs passed\n");
+    return 1;
+}
+
 static int modeset_test(int card, int virtio) {
     uint32_t crtc_id = 0, connector_id = 0, encoder_id = 0;
     struct drm_mode_card_res resources;
@@ -332,25 +582,7 @@ static int modeset_test(int card, int virtio) {
     log_number(" connectors=", resources.count_connectors, "");
     log_number(" encoders=", resources.count_encoders, "\n");
 
-    if (resources.count_crtcs > 1) {
-        uint32_t crtcs[16], connectors[16], encoders[16];
-        struct drm_mode_card_res all = {
-            .crtc_id_ptr = (uint64_t)crtcs, .connector_id_ptr = (uint64_t)connectors,
-            .encoder_id_ptr = (uint64_t)encoders, .count_crtcs = 16, .count_encoders = 16, .count_connectors = 16
-        };
-        if (drm_ioctl(card, DRM_IOCTL_MODE_GETRESOURCES, &all) || all.count_crtcs > 16 ||
-            all.count_crtcs != all.count_connectors || all.count_crtcs != all.count_encoders) return fail("output counts");
-        for (unsigned i = 1; i < all.count_crtcs; i++) {
-            struct drm_mode_get_connector second = { .connector_id = connectors[i] };
-            struct drm_mode_get_encoder encoder = { .encoder_id = encoders[i] };
-            struct drm_mode_crtc other = { .crtc_id = crtcs[i] };
-            if (drm_ioctl(card, DRM_IOCTL_MODE_GETCONNECTOR, &second) ||
-                drm_ioctl(card, DRM_IOCTL_MODE_GETENCODER, &encoder) || encoder.possible_crtcs != (1U << i) ||
-                drm_ioctl(card, DRM_IOCTL_MODE_GETCRTC, &other) || other.crtc_id == crtc_id) return fail("second head");
-        }
-        if (!second_output_check(card, connectors[1], crtcs[1])) return 0;
-        serial_log("[drm-test] multiple outputs passed\n");
-    }
+    if (resources.count_crtcs > 1 && !multiple_outputs_check(card, crtc_id)) return 0;
     struct drm_mode_modeinfo modes[MODE_LIST_SIZE];
     struct drm_mode_get_connector connector;
     mem_set(&connector, 0, sizeof(connector));
@@ -376,7 +608,9 @@ static int modeset_test(int card, int virtio) {
     if (drm_ioctl(card, DRM_IOCTL_MODE_DIRTYFB, &dirty)) return fail("MODE_DIRTYFB");
     log_number("[drm-test] dumb buffer ", modes[0].hdisplay, "x");
     log_number("", modes[0].vdisplay, " scanned out\n");
-    if (!atomic_check(card, crtc_id, connector_id, &modes[0], &front, &back)) return 0;
+    kms_setup_t setup = { card, crtc_id, connector_id, &modes[0], &front, &back };
+    if (!atomic_check(&setup)) return 0;
+    if (!overlay_lifetime_check(card, crtc_id) || !cross_output_check(card, back.framebuffer_id)) return 0;
     if (!timing_and_cursor(card, crtc_id, virtio)) return 0;
     if (!page_flip_check(card, crtc_id, back.framebuffer_id)) return 0;
 
