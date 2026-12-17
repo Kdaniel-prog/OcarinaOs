@@ -114,6 +114,7 @@ typedef struct {
     nvme_queue_t         admin_queue;
     nvme_queue_t         io_queue;
     dma_buffer_t         identify_page;
+    char                 model[BLOCK_MODEL_LENGTH];
     dma_buffer_t         prp_list_page;
     pci_interrupt_mode_t interrupt_mode;
     wait_queue_t         completion_wait_queue;
@@ -369,17 +370,14 @@ static int nvme_recover(nvme_controller_t *controller) {
     return (nvme_read32(controller, NVME_REGISTER_STATUS) & NVME_STATUS_READY) ? BLOCK_TRANSFER_DEVICE_STUCK : -1;
 }
 
-static void nvme_log_model(nvme_controller_t *controller) {
+/* Keeps the model number (MN) of Identify Controller for every namespace's /sys/block/<disk>/model. */
+static void nvme_model_store(nvme_controller_t *controller) {
     const char *identify = (const char *)controller->identify_page.virtual_address;
-    char model[NVME_CONTROLLER_MODEL_LENGTH + 1];
-    int length = NVME_CONTROLLER_MODEL_LENGTH;
-    for (int index = 0; index < length; index++) model[index] = identify[NVME_CONTROLLER_MODEL_OFFSET + index];
-    while (length > 0 && model[length - 1] == ' ') length--;
-    model[length] = '\0';
+    block_model_append(controller->model, identify + NVME_CONTROLLER_MODEL_OFFSET, NVME_CONTROLLER_MODEL_LENGTH);
     serial_puts("[NVMe] controller ");
     serial_put_decimal((uint64_t)controller->index);
     serial_puts(": ");
-    serial_puts(model);
+    serial_puts(controller->model);
     serial_puts("\n");
 }
 
@@ -424,6 +422,7 @@ static void nvme_register_namespace(nvme_controller_t *controller, uint32_t name
     nvme_append_decimal(description.name, &length, (uint32_t)controller->index);
     description.name[length++] = 'n';
     nvme_append_decimal(description.name, &length, namespace_id);
+    block_model_append(description.model, controller->model, BLOCK_MODEL_LENGTH);
     block_device_register(&description);
 }
 
@@ -471,7 +470,7 @@ static int nvme_initialize_controller(device_t *model_device) {
         nvme_release_controller(controller);
         return -EIO;
     }
-    nvme_log_model(controller);
+    nvme_model_store(controller);
     controller->drop_next_io_command = controller->index == 0 && boot_parameters_self_test("faults");
     const uint8_t *identify = (const uint8_t *)controller->identify_page.virtual_address;
     uint32_t transfer_size_shift = identify[NVME_CONTROLLER_TRANSFER_SIZE_OFFSET];

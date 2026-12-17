@@ -14,6 +14,9 @@ optional `maximum_sectors_per_transfer`, optional `discard`) and calls `block_de
 - names disks like Linux: `sda`, `sdb` (ATA, AHCI and USB mass storage), `nvme0n1` (NVMe controller 0, namespace 1),
   `vda` (virtio-blk).
   `block_device_name_with_letter` picks the first free letter;
+- keeps the product name the drive reports (`block_model_append`: ATA IDENTIFY, NVMe Identify Controller MN, SCSI INQUIRY
+  vendor and product) and the removable-medium bit of USB disks; registration logs both
+  (`[block] sdb: 131072 sectors of 512 bytes, QEMU QEMU HARDDISK, removable`) and `/sys/block/<disk>/{model,removable}` show them;
 - `block_read` / `block_write` take any kernel buffer. They check the range, split the request into chunks and copy
   through one 64 KiB DMA bounce buffer, so driver callbacks always get a physically contiguous, page-aligned buffer;
 - runs a self-test at registration: reads sector 0 and prints its leading printable text

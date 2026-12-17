@@ -18,6 +18,14 @@
 #define COMMAND_TRANSPORT_ERROR      (-2)          /* the device lost Bulk-Only sync: reset recovery needed */
 #define BULK_ONLY_MASS_STORAGE_RESET 0xFF
 #define SCSI_TEST_UNIT_READY         0x00
+#define SCSI_INQUIRY                 0x12
+#define INQUIRY_REPLY_LENGTH         36
+#define INQUIRY_REMOVABLE_BYTE       1
+#define INQUIRY_REMOVABLE_BIT        0x80
+#define INQUIRY_VENDOR_OFFSET        8
+#define INQUIRY_VENDOR_LENGTH        8
+#define INQUIRY_PRODUCT_OFFSET       16
+#define INQUIRY_PRODUCT_LENGTH       16
 #define SCSI_READ_CAPACITY_10        0x25
 #define SCSI_READ_10                 0x28
 #define SCSI_WRITE_10                0x2A
@@ -208,6 +216,18 @@ static int capacity_read(usb_storage_device_t *storage) {
     return 0;
 }
 
+/* Standard INQUIRY: vendor and product name the model, RMB fills removable; a device that refuses it still works. */
+static void inquiry_read(usb_storage_device_t *storage, block_device_t *description) {
+    const uint8_t command[SCSI_COMMAND_LENGTH_6] = { SCSI_INQUIRY, [4] = INQUIRY_REPLY_LENGTH };
+    scsi_request_t request = { .command = command, .command_length = sizeof(command), .data_in = 1,
+                               .data_length = INQUIRY_REPLY_LENGTH, .data_physical = storage->command_page_physical + REPLY_OFFSET };
+    const uint8_t *reply = storage->command_page + REPLY_OFFSET;
+    if (scsi_command(storage, &request) != 0) return;
+    description->removable = (reply[INQUIRY_REMOVABLE_BYTE] & INQUIRY_REMOVABLE_BIT) != 0;
+    block_model_append(description->model, (const char *)reply + INQUIRY_VENDOR_OFFSET, INQUIRY_VENDOR_LENGTH);
+    block_model_append(description->model, (const char *)reply + INQUIRY_PRODUCT_OFFSET, INQUIRY_PRODUCT_LENGTH);
+}
+
 static int storage_transfer(usb_storage_device_t *storage, uint64_t first_sector, uint32_t sector_count,
                             const scsi_request_t *data) {
     if (!storage || !sector_count || sector_count > STORAGE_MAXIMUM_SECTORS ||
@@ -298,6 +318,7 @@ static void *storage_probe(usb_device_t *device, const usb_interface_t *interfac
         .driver_data = storage,
     };
     block_device_name_with_letter(description.name, "sd");
+    inquiry_read(storage, &description);
     storage->block_device = block_device_register(&description);
     if (!storage->block_device) {
         serial_puts("[USB] mass storage: block device not registered\n");

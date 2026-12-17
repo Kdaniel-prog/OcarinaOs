@@ -8,6 +8,7 @@
 #define BLOCK_DEVICE_MAXIMUM     64   /* registry slots: disks and partitions together */
 
 #define BLOCK_GUID_SIZE          16
+#define BLOCK_MODEL_LENGTH       48
 
 typedef struct block_device block_device_t;
 
@@ -43,6 +44,8 @@ struct block_device {
     uint8_t                   partition_guid[BLOCK_GUID_SIZE];  /* GPT unique partition GUID as stored on disk, zero without one */
     block_device_t           *first_partition;                /* the disk's registered partitions, newest first */
     block_device_t           *next_partition;                 /* the next partition of the same disk */
+    char                      model[BLOCK_MODEL_LENGTH];      /* product name the disk reports, "" when unknown */
+    int                       removable;                      /* removable medium (SCSI RMB bit): USB sticks, card readers */
     int                       mounted;                        /* a filesystem uses it, so no partition rescan */
     int                       removed;                        /* unplugged or rescanned away: every request fails */
     struct vnode             *file_node;                      /* held until unplug or partition rescan */
@@ -53,6 +56,8 @@ struct block_device {
 void block_device_model_add(block_device_t *device);
 void block_device_model_remove(block_device_t *device);
 
+/* Appends text (length bytes at most, trailing spaces dropped) to a model name, a space between parts. */
+void block_model_append(char model[BLOCK_MODEL_LENGTH], const char *text, uint32_t length);
 /* Copies the description into a new device, self-tests sector 0 and scans partitions; NULL unless the sector size is 512, 1024, 2048 or 4096. */
 block_device_t *block_device_register(const block_device_t *description);
 /* Hot-unplug: waits for the transfer in flight, marks the disk and its partitions removed and frees their registry slots (see docs/drivers/storage.md). */

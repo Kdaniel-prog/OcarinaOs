@@ -123,6 +123,10 @@ Contents: `/sys/devices` (PCI tree, `virtual/`, `LNXSYSTM:00`, `system/cpu`), `/
 `/sys/class/{drm,net,block,sound,mem,input}`, `/sys/block`, `/sys/dev/{char,block}`, `/sys/power`, `/sys/kernel/uevent_seqnum`.
 Every device directory has a `uevent` file (read: its variables; write: a synthetic event). PCI functions have
 `vendor`, `device`, `subsystem_vendor`, `subsystem_device`, `revision`, `class`, `config` and `resource`.
+Disks in `/sys/block/<disk>` have `size`, `ro`, `removable` (the SCSI RMB bit of a USB disk, else 0) and `model` (ATA IDENTIFY,
+NVMe Identify Controller MN, SCSI INQUIRY vendor and product; empty for virtio-blk). Linux keeps `model` in the `device`
+directory instead; ours points at the PCI function or USB interface, so the disk carries it. Partitions have `size`, `ro`,
+`partition` and `start`.
 `/sys/fs/cgroup` is a separate mount: the cgroup2 filesystem of `kernel/compatibility/linux/cgroup_filesystem.c`
 ([linux-abi.md](linux-abi.md#cgroup-v2)).
 
@@ -291,7 +295,7 @@ a dual-boot disk.
 ## Missing
 | Item | Plan |
 |------|------|
-| Persistent root | done for `root=PARTUUID=` ([installer.md](installer.md)); `/` stays ramfs when the command line has no `root=`; no `umount`, no `pivot_root` (SEC-12) |
+| Persistent root | done for `root=PARTUUID=` ([installer.md](installer.md)); `/` stays ramfs when the command line has no `root=`; `umount2` works for disk volumes ([installer.md](installer.md#umount22)), no `pivot_root` (SEC-12) |
 | NTFS write, compressed files | not planned before the game layer needs them |
 | Flush at shutdown | PWR-2 adds `reboot(2)` and power-off; they must call `vfs_sync_all()` first |
 | Writeback flusher | a kernel thread that writes dirty mapped pages on a timer (the ext4 journal already commits on one) |

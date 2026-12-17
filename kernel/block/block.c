@@ -387,6 +387,16 @@ static int block_sector_size_valid(uint32_t sector_size) {
     return sector_size >= BLOCK_SECTOR_SIZE_MINIMUM && sector_size <= BLOCK_SECTOR_SIZE_MAXIMUM && !(sector_size & (sector_size - 1));
 }
 
+void block_model_append(char model[BLOCK_MODEL_LENGTH], const char *text, uint32_t length) {
+    uint32_t used = 0;
+    while (model[used]) used++;
+    while (length && (text[length - 1] == ' ' || !text[length - 1])) length--;
+    if (!length) return;
+    if (used && used < BLOCK_MODEL_LENGTH - 1) model[used++] = ' ';
+    for (uint32_t index = 0; index < length && text[index] && used < BLOCK_MODEL_LENGTH - 1; index++) model[used++] = text[index];
+    model[used] = '\0';
+}
+
 block_device_t *block_device_register(const block_device_t *description) {
     if (!block_sector_size_valid(description->sector_size)) {
         serial_puts("[block] ");
@@ -404,7 +414,10 @@ block_device_t *block_device_register(const block_device_t *description) {
     serial_put_decimal(device->sector_count);
     serial_puts(" sectors of ");
     serial_put_decimal(device->sector_size);
-    serial_puts(" bytes\n");
+    serial_puts(" bytes");
+    if (device->model[0]) serial_puts(", ");
+    serial_puts(device->model);
+    serial_puts(device->removable ? ", removable\n" : "\n");
     block_device_model_add(device);
     block_self_test(device);
     block_partitions_scan(device);

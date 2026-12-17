@@ -274,6 +274,7 @@ interrupt_checks=(
     "(8086:2668) interrupt: MSI|HD Audio: MSI"
     "[USB] HID report parser self-test: joystick mapped like Linux|HID report parser maps a joystick like Linux"
     "[USB-storage] sector 0: OCARINA-TEST-DISK-usb|USB mass storage: read through the block layer"
+    "bytes, QEMU QEMU HARDDISK, removable|USB mass storage: INQUIRY names the model and sets the removable bit"
     "[USB-storage] sector 1 write verified|USB mass storage: write through the block layer"
     "USB HID 0627:0001 abs 0=0..32767, 1=0..32767|usb-tablet: own evdev node with EV_ABS ranges"
     "[ALSA] card 0: HDA Intel, playback, capture|ALSA: HDA card with playback and capture"
@@ -794,7 +795,7 @@ qmp_when_ready "$work_directory/interrupts.log" "$work_directory/qmp.socket" "[a
 boot_until "$work_directory/interrupts.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/interrupts.expected" -- \
     -machine q35 -cpu "$PROTECTED_CPU" -smp 2 -m 1G -cdrom ocarina.iso -qmp unix:"$work_directory/qmp.socket",server,nowait \
     -device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0,id=usbtablet \
-    -drive file="$work_directory/usb.img",if=none,id=usbdrive,format=raw -device usb-storage,bus=xhci.0,drive=usbdrive,id=usbdisk \
+    -drive file="$work_directory/usb.img",if=none,id=usbdrive,format=raw -device usb-storage,bus=xhci.0,drive=usbdrive,id=usbdisk,removable=on \
     -drive file="$work_directory/interrupts_nvme.img",if=none,id=nvme0,format=raw -device nvme,serial=ocarina1,drive=nvme0 \
     -drive file="$work_directory/interrupts_sata.img",if=none,id=sata0,format=raw -device ide-hd,drive=sata0,bus=ide.0 \
     -drive file="$work_directory/interrupts_virtio.img",if=none,id=virtio0,format=raw -device virtio-blk-pci,drive=virtio0 \

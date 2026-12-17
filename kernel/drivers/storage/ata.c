@@ -189,6 +189,7 @@ void ata_initialize(void) {
             .driver_data = drive,
         };
         block_device_name_with_letter(description.name, "sd");
+        block_model_append(description.model, identity.model, ATA_MODEL_LENGTH);
         block_device_register(&description);
     }
 }

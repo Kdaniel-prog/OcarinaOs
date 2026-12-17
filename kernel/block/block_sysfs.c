@@ -31,7 +31,13 @@ static int size_show(void *object, text_t *text) {
 }
 
 static int read_only_show(void *object, text_t *text) { return decimal_line(text, block_device_of(object)->write == NULL); }
-static int removable_show(void *object, text_t *text) { (void)object; return decimal_line(text, 0); }
+static int removable_show(void *object, text_t *text) { return decimal_line(text, block_device_of(object)->removable); }
+
+static int model_show(void *object, text_t *text) {
+    text_append(text, block_device_of(object)->model);
+    text_append(text, "\n");
+    return 0;
+}
 static int partition_show(void *object, text_t *text) { return decimal_line(text, block_device_of(object)->partition_number); }
 
 static int start_show(void *object, text_t *text) {
@@ -50,9 +56,12 @@ static void block_uevent(const device_t *device, text_t *environment) {
 static const device_attribute_t size_attribute = { "size", SYSFS_READ_ONLY, size_show, NULL };
 static const device_attribute_t read_only_attribute = { "ro", SYSFS_READ_ONLY, read_only_show, NULL };
 static const device_attribute_t removable_attribute = { "removable", SYSFS_READ_ONLY, removable_show, NULL };
+static const device_attribute_t model_attribute = { "model", SYSFS_READ_ONLY, model_show, NULL };
 static const device_attribute_t partition_attribute = { "partition", SYSFS_READ_ONLY, partition_show, NULL };
 static const device_attribute_t start_attribute = { "start", SYSFS_READ_ONLY, start_show, NULL };
-static const device_attribute_t *const disk_attributes[] = { &size_attribute, &read_only_attribute, &removable_attribute, NULL };
+static const device_attribute_t *const disk_attributes[] = {
+    &size_attribute, &read_only_attribute, &removable_attribute, &model_attribute, NULL,
+};
 static const device_attribute_t *const partition_attributes[] = {
     &size_attribute, &read_only_attribute, &partition_attribute, &start_attribute, NULL,
 };

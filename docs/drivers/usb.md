@@ -107,7 +107,8 @@ connected ports, then `usb_device_attach()` with the hub as parent. Up to 8 hubs
 ## Mass storage
 
 Interface class 8, subclass 6 (SCSI), protocol 0x50 (Bulk-Only Transport). Probe runs TEST UNIT READY (with
-retries) and READ CAPACITY(10), then registers a block device `sdX` with the block layer (`kernel/block`, see
+retries), READ CAPACITY(10) and a standard INQUIRY (vendor and product become the disk's model, RMB its `removable` flag;
+a device that refuses INQUIRY still registers), then registers a block device `sdX` with the block layer (`kernel/block`, see
 [storage.md](storage.md)). A last sector of 0xffffffff triggers READ CAPACITY(16). A failed extended
 query or a capacity that overflows the byte count prevents registration. The block layer reads sector 0
 and only runs its write test on explicitly marked test disks. Late registration creates a block node,

@@ -342,6 +342,7 @@ static void ahci_port_register_disk(ahci_port_t *port, int port_number) {
         .driver_data = port,
     };
     block_device_name_with_letter(description.name, "sd");
+    block_model_append(description.model, identity.model, ATA_MODEL_LENGTH);
     block_device_register(&description);
 }
 

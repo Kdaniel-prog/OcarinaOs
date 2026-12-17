@@ -2256,6 +2256,10 @@ static int sysfs_checks(void) {
         return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/devices/system/cpu"), 0;
     if (!sysfs_read("/sys/block/sda/size", text, sizeof(text)) || atoll(text) <= 0)
         return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/block/sda/size"), 0;
+    if (!sysfs_read("/sys/block/sda/model", text, sizeof(text)) || strcmp(text, "QEMU HARDDISK\n") != 0)
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/block/sda/model is %s", text), 0;
+    if (!sysfs_read("/sys/block/sda/removable", text, sizeof(text)) || strcmp(text, "0\n") != 0)
+        return snprintf(sysfs_detail, sizeof(sysfs_detail), "/sys/block/sda/removable"), 0;
     if (!uevent_round_trip()) return snprintf(sysfs_detail, sizeof(sysfs_detail), "uevent after writing change"), 0;
     return 1;
 }
