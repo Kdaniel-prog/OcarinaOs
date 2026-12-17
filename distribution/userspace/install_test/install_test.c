@@ -7,8 +7,14 @@
 #define SYSTEM_WAIT4           61
 #define SYSTEM_KILL            62
 #define SYSTEM_FSYNC           74
+#define SYSTEM_CHDIR           80
 #define SYSTEM_STATFS          137
 #define SYSTEM_SYNC            162
+#define SYSTEM_UMOUNT2         166
+#define ERROR_BUSY             16
+#define DEVICE_PREFIX_LENGTH   5           /* "/dev/" */
+#define MOUNT_DIRECTORY        "/mnt/"
+#define PATH_CAPACITY          64
 #define OPEN_WRITE_CREATE_TRUNCATE 01101   /* O_WRONLY | O_CREAT | O_TRUNC */
 #define EXT4_MAGIC             0xEF53
 #define SIGNAL_TERMINATE       15
@@ -66,11 +72,11 @@ static const char *disk_find(void) {
     return NULL;
 }
 
-static int installer_run(const char *disk) {
+static int installer_run(const char *disk, int erase) {
     int64_t child = sc0(SYSTEM_FORK);
     if (child < 0) return -1;
     if (child == 0) {
-        const char *arguments[] = { INSTALLER_PATH, disk, NULL };
+        const char *arguments[] = { INSTALLER_PATH, disk, erase ? "--erase" : NULL, NULL };
         const char *environment[] = { NULL };
         sc3(SYSTEM_EXECVE, INSTALLER_PATH, arguments, environment);
         sys_exit(127);
@@ -80,11 +86,25 @@ static int installer_run(const char *disk) {
     return status;
 }
 
+/* A disk that already holds an auto-mounted ext4 volume: umount refuses while it is a working directory, the installer without --erase. */
+static int existing_volume_check(const char *disk) {
+    char mount_point[PATH_CAPACITY] = MOUNT_DIRECTORY;
+    str_copy(mount_point + sizeof(MOUNT_DIRECTORY) - 1, disk + DEVICE_PREFIX_LENGTH);
+    if (statfs_type(mount_point) != EXT4_MAGIC) return 0;
+    sc1(SYSTEM_CHDIR, mount_point);
+    int64_t busy = sc2(SYSTEM_UMOUNT2, mount_point, 0);
+    sc1(SYSTEM_CHDIR, "/");
+    serial_log(busy == -ERROR_BUSY ? "OCARINA-INSTALL-UMOUNT-BUSY-OK\n" : "OCARINA-INSTALL-UMOUNT-BUSY-FAIL\n");
+    serial_log(installer_run(disk, 0) != 0 ? "OCARINA-INSTALL-REFUSES-DATA-OK\n" : "OCARINA-INSTALL-REFUSES-DATA-FAIL\n");
+    return 1;
+}
+
 static void live_session(void) {
     serial_log("[install-test] live session: running the installer\n");
     const char *disk = disk_find();
     if (!disk) { serial_log("[install-test] FAIL: no target disk\n"); return; }
-    if (installer_run(disk) != 0) { serial_log("[install-test] FAIL: the installer did not finish\n"); return; }
+    int erase = existing_volume_check(disk);
+    if (installer_run(disk, erase) != 0) { serial_log("[install-test] FAIL: the installer did not finish\n"); return; }
     serial_log("OCARINA-INSTALL-INSTALLER-OK\n");
     if (file_write(FIRST_BOOT_PATH, FIRST_BOOT_TEXT) < 0) { serial_log("[install-test] FAIL: cannot write to the new root\n"); return; }
     serial_log("OCARINA-INSTALL-FIRST-BOOT-FILE-OK\n");

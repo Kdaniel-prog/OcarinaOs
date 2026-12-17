@@ -10,6 +10,8 @@ INSTALL_TIMEOUT_SECONDS=600
 DISK_BYTES=2G
 FIRST_FILE_TEXT="written during the installation session"
 SECOND_FILE_TEXT="written by the installed system"
+PREFORMATTED_VARIANT=nvme          # its disk starts as one whole-disk ext4 volume, which the kernel auto-mounts
+REFUSAL_TEXT="the disk holds data, pass --erase to replace it"
 
 tools_directory="$work_directory/install-tools"
 if extract_packages "$tools_directory" dosfstools >/dev/null 2>&1; then
@@ -56,12 +58,22 @@ root_file_is() {          # root_file_is <image> <path> <text>
     [ "$(debugfs -R "cat $2" "$1" 2>/dev/null)" = "$3" ]
 }
 
+# preformatted_checks <log>: the old volume blocks umount while in use, stops the installer without --erase, then is unmounted.
+preformatted_checks() {
+    expect_line "$1" "OCARINA-INSTALL-UMOUNT-BUSY-OK" "$PREFORMATTED_VARIANT live: umount2 says EBUSY while the volume is a working directory"
+    expect_line "$1" "[installer] FAILED: $REFUSAL_TEXT" "$PREFORMATTED_VARIANT live: the installer refuses a disk with a mounted volume without --erase"
+    expect_line "$1" "OCARINA-INSTALL-REFUSES-DATA-OK" "$PREFORMATTED_VARIANT live: the refusing installer exits non-zero"
+    expect_line "$1" "[installer] unmounted /mnt/nvme0n1" "$PREFORMATTED_VARIANT live: with --erase the installer unmounts the old volume"
+    expect_line "$1" "[ext2] unmounted nvme0n1" "$PREFORMATTED_VARIANT live: ext4 wrote back and freed the volume at umount"
+}
+
 # run_variant <name> <sector size> <qemu device arguments...>: two boots on one fresh disk.
 run_variant() {
     local variant="$1" sector_size="$2" directory="$work_directory/install-$1"
     shift 2
     mkdir -p "$directory"
     truncate -s "$DISK_BYTES" "$directory/disk.img"
+    [ "$variant" = "$PREFORMATTED_VARIANT" ] && mkfs.ext4 -q -F "$directory/disk.img"
     cp "$uefi_variables_template" "$directory/variables.fd"
     local common=(-machine q35 -cpu "$cpu" -smp 2 -m 1G -nic none
         -drive if=pflash,format=raw,readonly=on,file="$uefi_code" -drive if=pflash,format=raw,file="$directory/variables.fd"
@@ -79,7 +91,8 @@ LINES
     expect_line "$directory/live.log" "OCARINA-INSTALL-FIRST-BOOT-FILE-OK" "$variant live: a file written to the new root and fsynced"
     expect_line "$directory/live.log" "[ACPI] entering S5 (power off)" "$variant live: power-off after the install"
     expect_no_crash "$directory/live.log" "$variant live: no CPU exception"
-    ! grep -qF "[installer] FAILED" "$directory/live.log" && report PASS "$variant live: the boot-time installer service stayed idle without ocarina.install=" || report FAIL "$variant live: the boot-time installer service stayed idle without ocarina.install="
+    [ "$variant" = "$PREFORMATTED_VARIANT" ] && preformatted_checks "$directory/live.log"
+    ! grep -aF "[installer] FAILED" "$directory/live.log" | grep -qvF "$REFUSAL_TEXT" && report PASS "$variant live: the boot-time installer service stayed idle without ocarina.install=" || report FAIL "$variant live: the boot-time installer service stayed idle without ocarina.install="
     disk_checks "$variant" "$sector_size" live
     root_file_is "$directory/root.img" /install-first-boot.txt "$FIRST_FILE_TEXT" && report PASS "$variant live: the first-boot file is on the ext4 volume (host debugfs)" || report FAIL "$variant live: the first-boot file is on the ext4 volume (host debugfs)"
 

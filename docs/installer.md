@@ -41,6 +41,11 @@ The service file is not copied to the installed system.
    its boot modules, the installed root holds exactly what the ISO booted.
 5. `sync`, then with `--power-off` it sends `SIGTERM` to init (the orderly power-off of [init.md](init.md)).
 
+Before it writes, the installer reads `/proc/mounts`: a mounted volume of the target disk (the whole disk or one of its
+partitions, `distribution/installer/volumes.c`) counts as data like a partition table does, so `--erase` is needed, and with it
+the installer unmounts each one (`[installer] unmounted /mnt/<device>`) before `BLKRRPART`. A volume still in use stops it with
+`[installer] FAILED: a volume of the disk is in use`.
+
 Progress lines on the serial port: `[installer] GPT written on ...`, `ESP ready`, `root ready: ext4 with N files copied`,
 `installed: boot with root=PARTUUID=...`, or `[installer] FAILED: <step>`.
 
@@ -71,8 +76,28 @@ module lines, so the installed system holds no copy of the programs in RAM.
 ## `mount(2)`
 `mount(source, target, fstype, 0, NULL)` for a block device node: needs `CAP_SYS_ADMIN`, flags must be 0 (`EINVAL`), `fstype` and
 `data` are ignored and the filesystem is probed (`ext2/3/4`, exFAT, NTFS, FAT), `ENOTBLK` for other sources, `EBUSY` when the
-device is mounted, `EINVAL` when no filesystem is found. There is no `umount` yet: volumes stay mounted until the orderly
-power-off syncs them (SEC-12 owns mount namespaces and unmounting).
+device is mounted, `EINVAL` when no filesystem is found.
+
+## `umount2(2)`
+`umount2(target, 0)` needs `CAP_SYS_ADMIN`; other flags (`MNT_FORCE`, `MNT_DETACH`, `MNT_EXPIRE`, `UMOUNT_NOFOLLOW`) give `EINVAL`.
+`vfs_unmount` (`kernel/vfs/vfs.c`, Linux `do_umount`):
+1. `EINVAL` unless target is the root of a mount above another directory (not `/`) whose filesystem has an `unmount` operation
+   (ext4, FAT, exFAT, NTFS; ramfs and cgroup2 have none).
+2. Frees the unreferenced cached dentries below the mount root (`dentry_prune_subtree`, a pass over the unused list per
+   directory level). A dentry still referenced (an open file, a working directory) pins the root: `EBUSY`, as is a mount on top
+   of a directory inside it.
+3. Hides the mount from path walks and calls the filesystem's `unmount`. It writes everything back like `sync` (the ext4 journal is
+   committed and emptied, FAT and exFAT clear their dirty bits, the disk cache is flushed); a write error is logged but does not
+   stop the umount, so a failing disk can still be replaced. Then it checks its node table: any node in use besides the root
+   (and ext4's journal), a mapped file for example, gives `EBUSY` and the mount comes back. ext4 also takes the volume off the
+   commit thread's list under `commit_list_lock`, which the thread holds across a commit pass, and removes
+   `/proc/fs/jbd2/<device>-<inode>/`.
+4. On success the filesystem has freed its nodes and volume; the VFS drops the mount's dentries and frees the table slot, which
+   the next mount reuses. `disk_unmount` clears the device's `mounted` flag and drops the mount's device reference, so
+   `BLKRRPART` works again. The kernel logs `[VFS] Unmounted <path>`.
+
+`/proc/mounts` and `/proc/self/mountinfo` name a volume's source `/dev/<device>`, which is how the installer finds the mounts of its
+target disk.
 
 ## Dirty and clean state (REL-1)
 The kernel's ext4 driver sets the journal's recover flag while it writes and clears it, with the journal empty, in `sync`;
@@ -90,6 +115,11 @@ NVMe, NVMe with 4096-byte sectors; each on its own empty 2 GiB disk, UEFI with O
    from the disk, the service finds the first file (`OCARINA-INSTALL-PERSISTENT-FILE-OK`), writes a second one and powers off.
 4. The host repeats the checks and reads the second file.
 
+The NVMe variant's disk starts as one whole-disk ext4 volume (host `mkfs.ext4`), which the kernel mounts at `/mnt/nvme0n1`.
+Before installing, the service makes it its working directory and checks that `umount2` says `EBUSY`, runs the installer without
+`--erase` and checks that it refuses, then installs with `--erase`; the log must show the installer unmounting the volume and
+`[ext2] unmounted nvme0n1`.
+
 A fourth variant, `command-line` (`make iso-install-command-line`), boots the release ISO with `ocarina.install=/dev/vda
 ocarina.install.erase=yes` on the entry: the installer service installs and powers off alone; the host checks the disk and a boot
 without the ISO mounts the root by PARTUUID. The three other variants prove the service stays idle without the word.
@@ -99,5 +129,4 @@ Real hardware (USB stick, BIOS machines) is in [hardware-test-checklist.md](hard
 ## What is left (INST-1 remainder)
 BIOS boot (`limine bios-install`, a BIOS boot partition), a swap partition, a boot entry through efivarfs (BOOT-3; today the
 removable-media path is used), installing beside an existing OS (NTFS and ext4 shrinking, reusing its ESP, a Limine entry for it),
-the OOBE disk page, `/etc/fstab`-style mounting of the ESP at `/boot/efi`, `umount`, and an `unmount`-based installer so the target
-volumes are released before power-off.
+the OOBE disk page, `/etc/fstab`-style mounting of the ESP at `/boot/efi`, and unmounting the target volumes before power-off.

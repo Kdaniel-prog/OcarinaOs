@@ -17,6 +17,7 @@
 #define SYSTEM_READLINK        89
 #define SYSTEM_SYNC            162
 #define SYSTEM_MOUNT           165
+#define SYSTEM_UMOUNT2         166
 #define SYSTEM_GETDENTS        217
 #define SYSTEM_CLOCK_GETTIME   228
 #define SYSTEM_GETRANDOM       318
@@ -71,6 +72,7 @@ static inline int64_t system_readlink(const char *path, char *buffer, uint64_t c
 static inline int64_t system_lstat(const char *path, file_status_t *status) { return sc2(SYSTEM_LSTAT, path, status); }
 static inline int64_t system_getdents(int descriptor, void *buffer, uint64_t capacity) { return sc3(SYSTEM_GETDENTS, descriptor, buffer, capacity); }
 static inline int64_t system_mount(const char *source, const char *target, const char *type) { return sc5(SYSTEM_MOUNT, source, target, type, 0, 0); }
+static inline int64_t system_umount(const char *target) { return sc2(SYSTEM_UMOUNT2, target, 0); }
 static inline int64_t system_getrandom(void *buffer, uint64_t length) { return sc3(SYSTEM_GETRANDOM, buffer, length, 0); }
 static inline int64_t system_kill(int process, int signal) { return sc2(SYSTEM_KILL, process, signal); }
 static inline void system_sync(void) { sc0(SYSTEM_SYNC); }

@@ -6,6 +6,7 @@
 #include "runtime.h"
 #include "system.h"
 #include "tree.h"
+#include "volumes.h"
 
 #define PATH_CAPACITY        64
 #define COMMAND_LINE_CAPACITY 1024
@@ -109,10 +110,13 @@ static int mount_volume(const char *node, const char *mount_point) {
     return system_mount(node, mount_point, "auto") < 0 ? -1 : 0;
 }
 
-/* The disk must be empty or --erase given, and no partition may be mounted (BLKRRPART refuses then); nothing is written yet. */
+/* The disk must be empty or --erase given; its mounted volumes are unmounted, as BLKRRPART refuses them; nothing is written yet. */
 static int disk_prepare(const block_file_t *disk, const installer_options_t *options) {
+    int mounted = volumes_mounted(options->disk);
+    if (mounted < 0) { failure("cannot read /proc/mounts"); return -1; }
+    if ((mounted || gpt_disk_in_use(disk)) && !options->erase) { failure("the disk holds data, pass --erase to replace it"); return -1; }
+    if (volumes_unmount(options->disk) < 0) { failure("a volume of the disk is in use"); return -1; }
     if (block_file_reread_partitions(disk) < 0) { failure("a partition of the disk is in use"); return -1; }
-    if (gpt_disk_in_use(disk) && !options->erase) { failure("the disk holds data, pass --erase to replace it"); return -1; }
     return 0;
 }
 

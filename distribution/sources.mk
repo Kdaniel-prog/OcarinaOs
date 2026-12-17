@@ -33,7 +33,7 @@ UEVENT_TEST_OBJS := distribution/userspace/uevent_test/start.o \
                     distribution/userspace/uevent_test/uevent_test.o
 UEVENT_TEST_ELF  := distribution/userspace/uevent_test/uevent_test
 
-INSTALLER_SOURCES := installer block_file checksum ext4 ext4_files ext4_metadata fat32 gpt runtime tree
+INSTALLER_SOURCES := installer block_file checksum ext4 ext4_files ext4_metadata fat32 gpt runtime tree volumes
 INSTALLER_OBJS := distribution/installer/start.o $(addprefix distribution/installer/,$(addsuffix .o,$(INSTALLER_SOURCES)))
 INSTALLER_ELF  := distribution/installer/installer
 
