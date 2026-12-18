@@ -544,7 +544,9 @@ Code: `kernel/compatibility/linux/file/access/file_lock.c`. `fcntl` record locks
 and calls the socket's `socket_family_operations_t` (`socket.h`): bind, connect, listen, accept, send, receive,
 shutdown, name, set_option, get_option. Family sockets are files whose `read` is `socket_file_read`. Blocking follows
 Linux: `SO_RCVTIMEO`/`SO_SNDTIMEO` give `EAGAIN` on timeout, a signal gives `EINTR` with a timeout and `ERESTARTSYS`
-without (`sock_intr_errno`), and a blocking connect that times out returns `EINPROGRESS`.
+without (`sock_intr_errno`), and a blocking connect that times out returns `EINPROGRESS`. Calls that can sleep
+(`connect`, `accept`, the send and receive calls) hold a reference to the socket file, so a `close` from another thread
+cannot free it under them.
 
 **AF_UNIX locking.** The two ends of a connection share a `unix_connection_t`: a sleeping mutex that guards both
 rings, the peer pointers, the passed files, `shutdown` and the change to disconnected, so `sendto`, `recvfrom`,

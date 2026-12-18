@@ -44,6 +44,8 @@ static const uint16_t lock_free_syscalls[] = {
     273, /* set_robust_list */
     281, /* epoll_pwait */
     292, /* dup3 */
+    299, /* recvmmsg */
+    307, /* sendmmsg */
     309, /* getcpu */
     441, /* epoll_pwait2 */
     449, /* futex_waitv */

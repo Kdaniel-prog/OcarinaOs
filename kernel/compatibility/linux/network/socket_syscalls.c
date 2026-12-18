@@ -618,10 +618,14 @@ int64_t socket_connect(open_file_t *file, uint64_t user_address, uint64_t length
     return deliver_looped_back_frames(family_of(file)->connect(file, &address));
 }
 
+/* connect and accept may sleep: the reference keeps the socket alive if another thread closes fd. */
 static int64_t sys_connect(int64_t fd, uint64_t user_address, uint64_t length) {
     int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    return file ? socket_connect(file, user_address, length) : error;
+    open_file_t *file = socket_file_reference(fd, &error);
+    if (!file) return error;
+    int64_t result = socket_connect(file, user_address, length);
+    open_file_release(file);
+    return result;
 }
 
 static int64_t unix_accept(open_file_t *file, uint32_t status_flags, open_file_t **accepted, socket_address_t *peer) {
@@ -656,10 +660,11 @@ int64_t socket_accept(open_file_t *file, const socket_accept_t *request, open_fi
 static int64_t sys_accept4(int64_t fd, uint64_t user_address, uint64_t user_length_address, uint64_t flags) {
     if (flags & ~(uint64_t)(SOCK_CLOEXEC | SOCK_NONBLOCK)) return -EINVAL;
     int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
+    open_file_t *file = socket_file_reference(fd, &error);
     if (!file) return error;
     open_file_t *accepted;
     int64_t result = socket_accept(file, &(socket_accept_t){ user_address, user_length_address, flags }, &accepted);
+    open_file_release(file);
     return result < 0 ? result : install_socket(accepted, flags);
 }
 
@@ -1121,10 +1126,7 @@ typedef struct {
 } message_batch_t;
 
 /* One message_transfer per entry; an error after the first message ends the batch quietly, as on Linux. */
-static int64_t message_batch_transfer(int64_t fd, message_batch_t *batch, int sending) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    if (!file) return error;
+static int64_t message_batch_run(open_file_t *file, message_batch_t *batch, int sending) {
     if (batch->count > UIO_MAXIOV) batch->count = UIO_MAXIOV;
     uint64_t done = 0;
     while (done < batch->count) {
@@ -1138,6 +1140,15 @@ static int64_t message_batch_transfer(int64_t fd, message_batch_t *batch, int se
         if (batch->deadline && system_timer_nanoseconds() >= batch->deadline) break;
     }
     return (int64_t)done;
+}
+
+static int64_t message_batch_transfer(int64_t fd, message_batch_t *batch, int sending) {
+    int64_t error = 0;
+    open_file_t *file = socket_file_reference(fd, &error);
+    if (!file) return error;
+    int64_t result = message_batch_run(file, batch, sending);
+    open_file_release(file);
+    return result;
 }
 
 static int64_t sys_sendmmsg(int64_t fd, uint64_t messages, uint64_t count, uint64_t flags) {
