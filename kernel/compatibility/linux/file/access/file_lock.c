@@ -37,6 +37,7 @@ typedef struct posix_waiter {
 } posix_waiter_t;
 
 static lock_context_t *lock_table[LOCK_TABLE_BUCKETS];
+static int             lock_contexts_live;
 static posix_waiter_t *posix_waiters;
 
 /* Pipes and sockets have no vnode: the object both ends share stands in for the inode. */
@@ -65,6 +66,7 @@ static lock_context_t *context_find_or_create(const void *inode) {
     lock_context_t **bucket = bucket_of(inode);
     context->next = *bucket;
     *bucket = context;
+    __atomic_add_fetch(&lock_contexts_live, 1, __ATOMIC_SEQ_CST);
     return context;
 }
 
@@ -73,6 +75,7 @@ static void context_release_if_unused(lock_context_t *context) {
     lock_context_t **link = bucket_of(context->inode);
     while (*link != context) link = &(*link)->next;
     *link = context->next;
+    __atomic_sub_fetch(&lock_contexts_live, 1, __ATOMIC_SEQ_CST);
     kfree(context);
 }
 
@@ -367,6 +370,8 @@ int64_t file_lock_flock(fd_table_t *table, int fd, int operation) {
 }
 
 /* ── Release on close and exit ───────────────────────────────────────── */
+
+int file_lock_in_use(void) { return __atomic_load_n(&lock_contexts_live, __ATOMIC_SEQ_CST) != 0; }
 
 void file_lock_release_process_locks(open_file_t *file, fd_table_t *table) {
     lock_context_t *context = context_find(inode_of(file));

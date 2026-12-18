@@ -285,10 +285,19 @@ static void release_address_space(linux_process_t *process) {
     linux_out_of_memory_address_space_released(process);
 }
 
+/* Lock-free calls take the table under files_lock, so it leaves the process there before its release. */
+static void process_files_release(linux_process_t *process) {
+    uint64_t flags = spinlock_acquire_save(&process->files_lock);
+    fd_table_t *files = process->files;
+    process->files = NULL;
+    spinlock_release_restore(&process->files_lock, flags);
+    if (files) fd_table_release(files);
+}
+
 static void process_put(linux_process_t *process) {
     if (--process->reference_count > 0) return;
     signal_pending_clear(&process->shared_pending);
-    if (process->files) fd_table_release(process->files);
+    process_files_release(process);
     dentry_release(process->working_directory);
     signalfd_process_released(process);
     release_address_space(process);
@@ -385,7 +394,7 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
     if (process == init_process) init_exited(wait_status);
     process->exit_uid = current_credentials()->uid;
     io_uring_task_cancel(process);
-    if (process->files) { fd_table_release(process->files); process->files = NULL; }
+    process_files_release(process);
     dentry_release(process->working_directory);
     process->working_directory = NULL;
     int orphan_count = reparent_children(process);

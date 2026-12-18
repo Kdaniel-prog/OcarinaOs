@@ -17,12 +17,15 @@ static uint8_t syscall_lock_free[SYSCALL_MAX];
 static const uint16_t lock_free_syscalls[] = {
     0,   /* read */
     1,   /* write */
+    3,   /* close */
     7,   /* poll */
     17,  /* pread64 */
     18,  /* pwrite64 */
     19,  /* readv */
     20,  /* writev */
     24,  /* sched_yield */
+    32,  /* dup */
+    33,  /* dup2 */
     35,  /* nanosleep */
     39,  /* getpid */
     44,  /* sendto */
@@ -40,6 +43,7 @@ static const uint16_t lock_free_syscalls[] = {
     271, /* ppoll */
     273, /* set_robust_list */
     281, /* epoll_pwait */
+    292, /* dup3 */
     309, /* getcpu */
     441, /* epoll_pwait2 */
     449, /* futex_waitv */

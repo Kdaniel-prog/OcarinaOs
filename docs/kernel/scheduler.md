@@ -66,6 +66,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `futex`, `futex_waitv`, `set_robust_list` | a spinlock per hash bucket; a shared word's key reads the region tree under the address-space lock (shared). The priority-inheritance commands take the kernel lock (linux-abi.md, "Futexes") |
 | `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64` | the descriptor lookup ("Files without the kernel lock"); then the file's own lock, or the kernel lock for a file whose operations are not `lock_free` |
 | `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set under the kernel lock |
+| `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
 | `sendto`, `recvfrom`, `sendmsg`, `recvmsg` | the same lookup; an AF_UNIX connection's mutex (linux-abi.md, "Sockets"). Other socket families take the kernel lock |
 
 Rules for a lock-free call:
@@ -85,11 +86,15 @@ Rules for a lock-free call:
   waker does not hold the kernel lock: the whole queue is woken again there. A sleeper whose waker may run without the
   kernel lock queues itself before it checks its condition (`linux_wait_queue_sleep_unless`, or a poll set).
 - **Descriptor lookups**: `fd_get_call_reference` reads `process->files` under `files_lock` (so `close_range`'s unshare
-  cannot free the table under it) and the slot under the table's spinlock, and takes a reference. Calls that change
-  the table still hold the kernel lock as well, so code under the kernel lock may keep using `fd_get` without a
-  reference.
-- **Open files**: the reference count is atomic; the last release takes the kernel lock for the teardown (record locks,
-  epoll interests, driver `release`).
+  cannot free the table under it) and the slot under the table's spinlock, and takes a reference.
+- **Descriptor tables**: every slot and bitmap change runs under the table's spinlock; growing swaps the block while
+  also holding the kernel lock, so code under the kernel lock still reads the table with `fd_get` and no reference.
+  `close` and `dup` reference the table itself (`fd_table_current_reference`); `close` takes the kernel lock for POSIX
+  record locks only while any lock exists (a fence pairs with `F_SETLK`'s check that the descriptor is still open).
+- **Open files and tables**: the reference counts are atomic, and the last reference is dropped only under the kernel
+  lock (Linux `refcount_dec_and_lock`). Code under the kernel lock that finds a file in a table may therefore still
+  retain it: no other CPU can free it meanwhile. The teardown (record locks, epoll interests, driver `release`) runs
+  under the kernel lock.
 - **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
   sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, AF_UNIX sockets (a mutex per connection).
   Every other file takes the kernel lock in the lookup, until its stage converts it.
@@ -106,8 +111,8 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    calls that change the region tree still take the kernel lock too, until stage 5 makes the fd table safe.
 5. Files: a lock per fd table; pipes, eventfd, epoll, timerfd and sockets get a lock each. 🟡 Done: wait-queue
    locks, the descriptor lookup, pipes, eventfd, timerfd, epoll, AF_UNIX sockets ("Files without the kernel lock");
-   step 10 checks that 4 threads make at least 2.5 times the round trips of one for each. Left: AF_INET sockets,
-   `close` and `dup`, `sendmmsg` and `recvmmsg`.
+   `close` and `dup`; step 10 checks that 4 threads make at least 2.5 times the round trips of one for each (1.5 for
+   `dup` and `close`, which share one table lock as on Linux). Left: AF_INET sockets, `sendmmsg` and `recvmmsg`.
 6. The VFS and the file systems: dentry cache, vnodes, mounts and the page cache.
 7. Device files: DRM, ALSA and evdev ioctls.
 8. Processes and signals: fork, exec, exit, wait and signal delivery; then the kernel lock is deleted.

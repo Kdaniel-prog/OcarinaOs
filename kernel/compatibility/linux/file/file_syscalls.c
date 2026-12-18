@@ -309,12 +309,18 @@ static int64_t sys_creat(uint64_t path, uint64_t mode) {
     return sys_openat(AT_FDCWD, path, O_CREAT | O_WRONLY | O_TRUNC, mode);
 }
 
-static int64_t sys_close(int64_t fd) { return fd_close(current_files(), (int)fd); }
+/* close and dup run without the kernel lock: the table is referenced, a closed file's teardown takes the lock. */
+static int64_t sys_close(int64_t fd) {
+    fd_table_t *table = fd_table_current_reference();
+    int64_t result = fd_close(table, (int)fd);
+    if (table) fd_table_release(table);
+    return result;
+}
 
 /* CLOSE_RANGE_UNSHARE: a descriptor table shared with another process (CLONE_FILES) becomes a private copy. */
 int linux_files_unshare(void) {
     linux_process_t *process = linux_current_process();
-    if (process->files->reference_count <= 1) return 0;
+    if (__atomic_load_n(&process->files->reference_count, __ATOMIC_ACQUIRE) <= 1) return 0;
     fd_table_t *copy = fd_table_copy(process->files);
     if (!copy) return -ENOMEM;
     fd_table_t *shared = process->files;
@@ -340,24 +346,30 @@ static int64_t sys_close_range(uint64_t first, uint64_t last, uint64_t flags) {
 /* ── dup / fcntl / ioctl ─────────────────────────────────────────────── */
 
 static int64_t sys_dup(int64_t fd) {
-    open_file_t *file = current_file(fd);
-    if (!file) return -EBADF;
-    open_file_retain(file);
-    return fd_install(current_files(), file, 0, 0);
+    fd_table_t *table = fd_table_current_reference();
+    open_file_t *file = fd_get_reference(table, (int)fd);
+    int64_t result = file ? fd_install(table, file, 0, 0) : -EBADF;
+    if (table) fd_table_release(table);
+    return result;
 }
 
 static int64_t sys_dup3(int64_t old_fd, int64_t new_fd, uint64_t flags) {
     if (flags & ~(uint64_t)O_CLOEXEC) return -EINVAL;
     if (old_fd == new_fd) return -EINVAL;
-    open_file_t *file = current_file(old_fd);
-    if (!file) return -EBADF;
-    return fd_install_at(current_files(), (int)new_fd, file, (flags & O_CLOEXEC) != 0);
+    fd_table_t *table = fd_table_current_reference();
+    open_file_t *file = fd_get_reference(table, (int)old_fd);
+    int64_t result = file ? fd_install_at(table, (int)new_fd, file, (flags & O_CLOEXEC) != 0) : -EBADF;
+    if (file) open_file_release(file);
+    if (table) fd_table_release(table);
+    return result;
 }
 
 static int64_t sys_dup2(int64_t old_fd, int64_t new_fd) {
-    if (!current_file(old_fd)) return -EBADF;
-    if (old_fd == new_fd) return new_fd;
-    return sys_dup3(old_fd, new_fd, 0);
+    if (old_fd != new_fd) return sys_dup3(old_fd, new_fd, 0);
+    open_file_t *file = fd_get_current_reference((int)old_fd);
+    if (!file) return -EBADF;
+    open_file_release(file);
+    return new_fd;
 }
 
 static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {

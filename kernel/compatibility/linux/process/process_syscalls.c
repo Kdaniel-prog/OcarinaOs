@@ -54,7 +54,7 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
         if (!child->address_space) return -ENOMEM;
     }
     child->process->pagemap = child->address_space->pagemap;
-    if (flags & CLONE_FILES) { child->files = parent->files; child->files->reference_count++; }
+    if (flags & CLONE_FILES) { child->files = parent->files; fd_table_retain(child->files); }
     else child->files = fd_table_copy(parent->files);
     if (flags & CLONE_SIGHAND) { child->signal_handlers = parent->signal_handlers; child->signal_handlers->reference_count++; }
     else child->signal_handlers = signal_handlers_copy(parent->signal_handlers);

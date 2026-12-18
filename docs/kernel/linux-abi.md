@@ -148,8 +148,9 @@ Descriptors must stay below the `RLIMIT_NOFILE` soft limit: `open`/`dup`/`eventf
 table size, as on Linux. The defaults are 1024 (soft, safe for `select`) and 524288 (hard, systemd's default, which
 Proton's esync checks for); the hard limit can go up to `nr_open` = 1048576 (`EPERM` above it, and raising it needs
 uid 0). Test: `OCARINA-ABI-FD-LIMIT-OK` (100,000 eventfds, a high `dup2`, `fork` of the grown table).
-A spinlock per table lets `read`, `write`, `poll` and `epoll_wait` look descriptors up without the kernel lock; a grown
-block is swapped in under it and the old one freed afterwards ([scheduler.md](scheduler.md#files-without-the-kernel-lock)).
+A spinlock per table guards every slot and bitmap change, so `close`, `dup`, `dup2` and `dup3` run without the kernel
+lock and lookups take a reference under it; growing the table swaps the block under the kernel lock as well
+([scheduler.md](scheduler.md#files-without-the-kernel-lock)).
 
 ## ntsync
 `/dev/ntsync` implements the Linux 6.14 UAPI (`include/uapi/linux/ntsync.h`) that Wine 10 and Proton use for NT

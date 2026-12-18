@@ -9,5 +9,7 @@ int64_t file_lock_fcntl(fd_table_t *table, int fd, int command, uint64_t argumen
 int64_t file_lock_flock(fd_table_t *table, int fd, int operation);
 /* A descriptor of table that refers to file is being closed: drops table's POSIX locks on that inode. */
 void    file_lock_release_process_locks(open_file_t *file, fd_table_t *table);
+/* Whether any inode has a lock context: lets close skip the kernel lock when no locks exist. */
+int     file_lock_in_use(void);
 /* The last reference to file is going away: drops its OFD and flock locks. */
 void    file_lock_release_description_locks(open_file_t *file);

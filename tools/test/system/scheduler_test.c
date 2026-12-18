@@ -73,6 +73,7 @@
 #define VDSO_MINIMUM_SPEEDUP     3
 #define REALTIME_AGREEMENT       1000000L   /* nanoseconds between the vDSO's and the system call's CLOCK_REALTIME */
 #define SCALING_MINIMUM_PERCENT  250
+#define DUP_SCALING_MINIMUM_PERCENT 150   /* one lock per descriptor table: Linux itself makes about 200 */
 #define SCALING_BATCH            4096
 
 static void report(const char *area, int passed, const char *detail) {
@@ -190,22 +191,22 @@ static long syscall_scaling_percent(system_call_t call) {
 }
 
 /* name is the check (SYSCALL-SCALING), call_name what the detail line counts. */
-static void scaling_check(const char *name, const char *call_name, system_call_t call) {
+static void scaling_check(const char *name, const char *call_name, system_call_t call, long minimum_percent) {
     long percent = syscall_scaling_percent(call);
-    if (percent < SCALING_MINIMUM_PERCENT) {
+    if (percent < minimum_percent) {
         long again = syscall_scaling_percent(call);
         if (again > percent) percent = again;
     }
     char detail[128];
-    snprintf(detail, sizeof(detail), "%d threads make %ld%% of one thread's %s calls (needs %d%%)",
-             WORKER_COUNT, percent, call_name, SCALING_MINIMUM_PERCENT);
-    long slowdown = percent < SCALING_MINIMUM_PERCENT ? host_slowdown_percent() : 0;
+    snprintf(detail, sizeof(detail), "%d threads make %ld%% of one thread's %s calls (needs %ld%%)",
+             WORKER_COUNT, percent, call_name, minimum_percent);
+    long slowdown = percent < minimum_percent ? host_slowdown_percent() : 0;
     if (slowdown >= HOST_BUSY_PERCENT) {
         printf("OCARINA-SCHED-%s-SKIP %s; the host slowed the vCPU to %ld%% (a CPU probe)\n", name, detail, slowdown);
         fflush(stdout);
         return;
     }
-    report(name, percent >= SCALING_MINIMUM_PERCENT, detail);
+    report(name, percent >= minimum_percent, detail);
 }
 
 /* Each thread's own file, made on its first call; word holds descriptor + 1 (two 16-bit halves for a pipe). */
@@ -229,6 +230,11 @@ static void call_unix_round_trip(uint32_t *word) {
     if (send((int)(*word >> 16) - 1, &byte, 1, 0) == 1) (void)!recv((int)(*word & 0xFFFF) - 1, &byte, 1, 0);
 }
 
+static void call_dup_close(uint32_t *word) {
+    if (!*word) *word = (uint32_t)eventfd(0, 0) + 1;
+    close(dup((int)*word - 1));
+}
+
 /* A level-triggered epoll on an eventfd that stays readable: every epoll_wait reports it. */
 static void call_epoll_wait_ready(uint32_t *word) {
     if (!*word) {
@@ -242,12 +248,13 @@ static void call_epoll_wait_ready(uint32_t *word) {
 }
 
 static void test_syscall_scaling(void) {
-    scaling_check("SYSCALL-SCALING", "gettid", call_gettid);
-    scaling_check("FUTEX-SCALING", "futex wake", call_futex_wake);
-    scaling_check("EVENTFD-SCALING", "eventfd write and read", call_eventfd_round_trip);
-    scaling_check("PIPE-SCALING", "pipe write and read", call_pipe_round_trip);
-    scaling_check("EPOLL-SCALING", "epoll_wait", call_epoll_wait_ready);
-    scaling_check("UNIX-SCALING", "AF_UNIX send and recv", call_unix_round_trip);
+    scaling_check("SYSCALL-SCALING", "gettid", call_gettid, SCALING_MINIMUM_PERCENT);
+    scaling_check("FUTEX-SCALING", "futex wake", call_futex_wake, SCALING_MINIMUM_PERCENT);
+    scaling_check("EVENTFD-SCALING", "eventfd write and read", call_eventfd_round_trip, SCALING_MINIMUM_PERCENT);
+    scaling_check("PIPE-SCALING", "pipe write and read", call_pipe_round_trip, SCALING_MINIMUM_PERCENT);
+    scaling_check("EPOLL-SCALING", "epoll_wait", call_epoll_wait_ready, SCALING_MINIMUM_PERCENT);
+    scaling_check("UNIX-SCALING", "AF_UNIX send and recv", call_unix_round_trip, SCALING_MINIMUM_PERCENT);
+    scaling_check("DUP-SCALING", "dup and close", call_dup_close, DUP_SCALING_MINIMUM_PERCENT);
 }
 
 /* ── Page faults run on every CPU at once: no kernel lock on anonymous memory ── */
@@ -1088,15 +1095,48 @@ static int unix_rights_pass(void) {
     return counted;
 }
 
+#define DUP_ROUNDS     5000
+#define DESCRIPTOR_SPAN 1024
+
+static atomic_int descriptor_owned[DESCRIPTOR_SPAN];
+static atomic_int descriptors_shared;
+
+/* Every dup must return a descriptor no other thread holds; dup2 to 127, 255, 511 and 1023 grows the table meanwhile. */
+static void *dup_close_worker(void *argument) {
+    int index = (int)(intptr_t)argument;
+    for (int round = 0; round < DUP_ROUNDS; round++) {
+        int fd = dup(0);
+        if (fd < 0 || fd >= DESCRIPTOR_SPAN) continue;
+        if (atomic_exchange(&descriptor_owned[fd], 1)) atomic_fetch_add(&descriptors_shared, 1);
+        if (round % 1000 == index) dup2(0, (128 << index) - 1);
+        atomic_store(&descriptor_owned[fd], 0);
+        close(fd);
+    }
+    return NULL;
+}
+
+static int descriptors_unique(void) {
+    int baseline = dup(0);
+    close(baseline);
+    pthread_t workers[WORKER_COUNT];
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&workers[index], NULL, dup_close_worker, (void *)(intptr_t)index);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(workers[index], NULL);
+    for (int index = 0; index < WORKER_COUNT; index++) close((128 << index) - 1);
+    int after = dup(0);
+    close(after);
+    return atomic_load(&descriptors_shared) == 0 && after == baseline;
+}
+
 static void test_file_races(void) {
     int pipe_intact = pipe_messages_intact(), close_survived = close_races_survived(), epoll_woken = epoll_waiters_woken();
     int stream_intact = unix_stream_intact(), hangup = unix_hangup_wakes_receiver(), rights = unix_rights_pass();
-    char detail[256];
+    int unique = descriptors_unique();
+    char detail[320];
     snprintf(detail, sizeof(detail), "pipe messages from %d writers intact %s, reads racing close and dup2 %s, epoll_wait waiters woken %s, "
-             "AF_UNIX stream intact %s, hangup wakes a receiver %s, SCM_RIGHTS %s", WORKER_COUNT, pipe_intact ? "yes" : "no",
-             close_survived ? "ok" : "wrong", epoll_woken ? "yes" : "no", stream_intact ? "yes" : "no", hangup ? "yes" : "no",
-             rights ? "ok" : "wrong");
-    report("FILE-RACES", pipe_intact && close_survived && epoll_woken && stream_intact && hangup && rights, detail);
+             "AF_UNIX stream intact %s, hangup wakes a receiver %s, SCM_RIGHTS %s, concurrent dup gives unique descriptors %s",
+             WORKER_COUNT, pipe_intact ? "yes" : "no", close_survived ? "ok" : "wrong", epoll_woken ? "yes" : "no",
+             stream_intact ? "yes" : "no", hangup ? "yes" : "no", rights ? "ok" : "wrong", unique ? "yes" : "no");
+    report("FILE-RACES", pipe_intact && close_survived && epoll_woken && stream_intact && hangup && rights && unique, detail);
 }
 
 int main(int argc, char **argv) {
