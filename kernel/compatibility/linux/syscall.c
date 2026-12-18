@@ -24,12 +24,18 @@ static const uint16_t lock_free_syscalls[] = {
     6,   /* lstat */
     7,   /* poll */
     8,   /* lseek */
+    9,   /* mmap */
+    10,  /* mprotect */
+    11,  /* munmap */
+    12,  /* brk */
     17,  /* pread64 */
     18,  /* pwrite64 */
     19,  /* readv */
     20,  /* writev */
     21,  /* access */
     24,  /* sched_yield */
+    25,  /* mremap */
+    28,  /* madvise */
     32,  /* dup */
     33,  /* dup2 */
     35,  /* nanosleep */

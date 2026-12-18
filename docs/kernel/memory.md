@@ -269,6 +269,12 @@ MEM-5, the Linux design and on-disk format (`kernel/mm/reclaim/swap/swap.c`, `zr
   encrypted with ChaCha20 under a key made at boot from the kernel random generator; the nonce is a write counter
   stored per slot, so no keystream is reused (no authentication, like dm-crypt plain mode). Discard (TRIM) of freed
   slots is MEM-10 (the block layer part is done, see [drivers/storage.md](../drivers/storage.md); `SWAP_FLAG_DISCARD` is not); swap files are MEM-6. Only root may call `swapon`/`swapoff`; `SWAP_FLAG_PREFER` sets the priority.
+- **Swap lock:** one sleeping lock (`swap_lock`) covers the areas, the slot clusters and counts and the swap cache.
+  zram never sleeps, so its compression runs under the lock (one compression buffer serves everyone); a disk read or
+  write drops the lock across the block I/O. A read keeps a reference on each slot it reads (readahead included),
+  so the cluster and its per-slot nonce stay while it sleeps; a page under a write stays in the cache, because
+  `swap_free` then only marks it. The lock comes after the address-space lock: unmap, `MADV_DONTNEED`, `mremap` and
+  fork call into swap with the space held.
 - **swapoff** stops allocation from the area, swaps its pages back in process by process (holding each address
   space across the sleeps) and frees the area once no entry and no write in flight refers to it (up to 4 passes,
   else `EBUSY` and the area is active again).
@@ -337,11 +343,21 @@ Rules under the shared lock:
   never reclaims or throttles. Below the low watermark, over `memory.high` or at `memory.max` the fault goes to the
   locked path. A user page fault enables interrupts first, because a TLB shootdown waits for the other CPUs.
 - **With the kernel lock** (`address_space_handle_fault`): file pages, swap entries, low memory, and a fault below
-  every region, which may grow a stack and so takes the lock exclusively. Swap and the page cache still rely on the
-  kernel lock.
-- Region lookups outside `address_space.c` hold the kernel lock (procfs, `madvise` checks) or the space shared (futex
-  keys); every change to the tree holds both. Page-table walks that only count (`address_space_usage` for the OOM score)
-  take no lock: they read PTEs once and tables are never freed while the space lives.
+  every region, which may grow a stack and so takes the lock exclusively. Reclaim and parts of the page cache still
+  rely on the kernel lock.
+- **The memory calls** `mmap`, `munmap`, `mprotect`, `brk`, `mremap` and `madvise` run without the kernel lock: the
+  exclusive space lock is enough (scheduler.md, stage 4b). A file mapping takes its descriptor with
+  `fd_get_call_reference`, so a driver's `mmap_phys` or `mmap_redirect` still runs under the kernel lock. Swap slots
+  they free go through the swap lock. `mlock`, `mlockall` and `msync` keep the kernel lock, because populating faults
+  pages in on the locked path.
+- **Writable shared mappings and seals:** `vnode->writable_mappings` is atomic, as Linux `i_mmap_writable` is.
+  `address_space_map` claims one count before it takes the space lock (`vnode_writable_mapping_claim` fails with
+  `EPERM` once the count is negative). Region copies from splits and fork add to a count that is already positive.
+  `F_SEAL_WRITE` sets the count from 0 to -1 (`vnode_writable_mappings_deny`), else `EBUSY`, so a seal and a writable
+  mapping never exist together.
+- Region lookups outside `address_space.c` hold the space shared (`/proc/<pid>/maps`, futex keys, the `msync` write
+  back loop). Every change to the tree holds it exclusively. Page-table walks that only count (`address_space_usage`
+  for the OOM score) take no lock: they read PTEs once and tables are never freed while the space lives.
 
 ## Limits
 

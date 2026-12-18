@@ -110,8 +110,11 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    waiter's bucket pointer clears last, so it cannot exit while `sched_wake` still uses it (Linux `wake_q`).
 4. ✅ Memory: a sleeping reader-writer lock per address space (docs/kernel/memory.md, "Address-space lock"). Anonymous,
    copy-on-write and device-memory page faults run without the kernel lock on every CPU at once; step 10 checks that 4
-   threads fault at least twice the pages per second of one (`OCARINA-SCHED-FAULT-SCALING`). `mmap` and the other
-   calls that change the region tree still take the kernel lock too, until stage 5 makes the fd table safe.
+   threads fault at least twice the pages per second of one (`OCARINA-SCHED-FAULT-SCALING`).
+   4b. ✅ `mmap`, `munmap`, `mprotect`, `brk`, `mremap` and `madvise` hold only the exclusive space lock. Swap has its
+   own lock, and writable shared mappings are counted atomically against `F_SEAL_WRITE` (memory.md, "Swap" and
+   "Address-space lock"). `OCARINA-SCHED-MEMORY-RACES` runs 4 threads through those calls with their data checked
+   while `/proc/self/maps` is read, and races `F_SEAL_WRITE` against shared mappings.
 5. ✅ Files: a lock per fd table; pipes, eventfd, epoll, timerfd and sockets get a lock each: wait-queue locks, the
    descriptor lookup, pipes, eventfd, timerfd, epoll, AF_UNIX sockets ("Files without the kernel lock"), `close` and
    `dup`; step 10 checks that 4 threads make at least 2.5 times the round trips of one for each (1.5 for `dup` and
@@ -125,8 +128,16 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    while another flips the cwd, and two readers sharing one file position.
    6b. The disk filesystems (ext4, FAT, exFAT, NTFS) `lock_free` under their volume locks, once the block layer and
    the storage drivers take their own locks (ticket VFS-LOCK).
-7. Device files: DRM, ALSA and evdev ioctls.
-8. Processes and signals: fork, exec, exit, wait and signal delivery; then the kernel lock is deleted.
+7. Device files: DRM and fbdev, ALSA, evdev, USB, block device files, Bluetooth sockets and netlink (the Wi-Fi shim).
+   Each driver gets its own lock and its files become `lock_free`.
+8. Memory reclaim: the reclaim thread and direct reclaim under their own lock, the rest of the page cache, the locked
+   fault path (file pages, swap-in, low memory), `mlock` and `msync`, the OOM killer.
+9. Signals: a lock per process for actions, masks and pending sets (`sigaction`, `sigprocmask`, `kill`), delivery
+   on the way back to user mode, temporary masks in `poll` and `epoll_pwait`, `CLOCK_PROCESS_CPUTIME_ID`.
+10. Processes: fork and clone, execve, exit and wait, the process table, credentials and rlimits, futex priority
+    inheritance, then the remaining small calls (`uname`, `prctl`, …).
+11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path.
+    Then the kernel lock is deleted.
 
 ## EEVDF scheduling (`kernel/sched/sched.c`)
 Each CPU has its own run queue. The policy is EEVDF, as in Linux 6.6+:
@@ -344,8 +355,8 @@ Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
    Then an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
-   `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks** and last the **block bounce-buffer
-   lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
+   `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the **swap
+   lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one.
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash).
 3. **Wait queue lock** (`wait_queue_t.lock`).

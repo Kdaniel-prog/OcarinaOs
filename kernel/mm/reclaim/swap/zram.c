@@ -25,7 +25,7 @@ static void bytes_copy(uint8_t *destination, const uint8_t *source, uint32_t len
     for (uint32_t index = 0; index < length; index++) destination[index] = source[index];
 }
 
-/* Runs under the kernel lock and never sleeps, so one compression buffer serves every caller. */
+/* Runs under the swap lock and never sleeps, so one compression buffer serves every caller. */
 static int zram_write(swap_area_t *area, uint64_t slot, const void *page) {
     zram_slot_t *state = swap_backend_slot(area, slot);
     lz4_stream_t stream = { page, PAGE_BYTES, compression_buffer, STORED_MAXIMUM };

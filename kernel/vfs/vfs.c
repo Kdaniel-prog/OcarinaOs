@@ -72,6 +72,21 @@ void vnode_release(vnode_t *vnode) {
     vfs_operation_end(kernel);
 }
 
+int vnode_writable_mapping_claim(vnode_t *vnode) {
+    int32_t count = __atomic_load_n(&vnode->writable_mappings, __ATOMIC_RELAXED);
+    do {
+        if (count < 0) return 0;
+    } while (!__atomic_compare_exchange_n(&vnode->writable_mappings, &count, count + 1, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    return 1;
+}
+
+void vnode_writable_mapping_release(vnode_t *vnode) { __atomic_sub_fetch(&vnode->writable_mappings, 1, __ATOMIC_RELEASE); }
+
+int vnode_writable_mappings_deny(vnode_t *vnode) {
+    int32_t none = 0;
+    return __atomic_compare_exchange_n(&vnode->writable_mappings, &none, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
 int vnode_release_finish(vnode_t *vnode) {
     vnode->flags &= (uint16_t)~VNODE_FLAG_RELEASE_PENDING;
     return __atomic_load_n(&vnode->reference_count, __ATOMIC_ACQUIRE) == 0;

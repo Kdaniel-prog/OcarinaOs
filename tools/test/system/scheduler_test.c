@@ -1376,6 +1376,130 @@ static void test_vfs_races(void) {
     report("VFS-RACES", namespace_intact && records && !atomic_load(&vfs_failures), detail);
 }
 
+/* ── mmap, mprotect, mremap, madvise and munmap run without the kernel lock: each space has its own lock ── */
+
+#define MEMORY_ROUNDS       200
+#define MEMORY_PAGES        16
+#define MEMORY_SEAL_ROUNDS  2000
+#define MAPS_CAPACITY       16384
+
+static atomic_int memory_failures;
+static atomic_int memory_workers_done;
+static const char *memory_first_failure = "none";
+static int memory_first_errno;
+
+static void memory_fail(const char *step) {
+    if (atomic_fetch_add(&memory_failures, 1) == 0) { memory_first_failure = step; memory_first_errno = errno; }
+}
+
+static int pages_hold(const uint8_t *pages, size_t length, uint8_t seed) {
+    for (size_t index = 0; index < length; index += 64)
+        if (pages[index] != (uint8_t)(seed + index / 64)) return 0;
+    return 1;
+}
+
+static int pages_zero(const uint8_t *pages, size_t length) {
+    for (size_t index = 0; index < length; index += 64)
+        if (pages[index]) return 0;
+    return 1;
+}
+
+/* One round: fill, make read-only, grow with mremap (the data moves along), drop with madvise, unmap. */
+static const char *memory_round_trip(uint8_t seed) {
+    size_t length = MEMORY_PAGES * PAGE_BYTES;
+    uint8_t *pages = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) return "mmap";
+    for (size_t index = 0; index < length; index += 64) pages[index] = (uint8_t)(seed + index / 64);
+    if (mprotect(pages, length, PROT_READ) < 0) return "mprotect";
+    if (!pages_hold(pages, length, seed)) return "data after mprotect";
+    uint8_t *grown = mremap(pages, length, 2 * length, MREMAP_MAYMOVE);
+    if (grown == MAP_FAILED) return "mremap";
+    if (!pages_hold(grown, length, seed)) return "data after mremap";
+    if (madvise(grown, 2 * length, MADV_DONTNEED) < 0) return "madvise";
+    if (!pages_zero(grown, 2 * length)) return "zeros after madvise";
+    return munmap(grown, 2 * length) < 0 ? "munmap" : NULL;
+}
+
+static void *memory_worker(void *argument) {
+    int seed = (int)(intptr_t)argument;
+    for (int round = 0; round < MEMORY_ROUNDS; round++) {
+        const char *failed = memory_round_trip((uint8_t)(seed * MEMORY_ROUNDS + round));
+        if (failed) { memory_fail(failed); break; }
+    }
+    atomic_fetch_add(&memory_workers_done, 1);
+    return NULL;
+}
+
+/* /proc/self/maps walks the regions while the workers change them. */
+static void *memory_maps_reader(void *argument) {
+    (void)argument;
+    static char text[MAPS_CAPACITY];
+    while (atomic_load(&memory_workers_done) < WORKER_COUNT) {
+        int fd = open("/proc/self/maps", O_RDONLY);
+        if (fd < 0) { memory_fail("open maps"); break; }
+        ssize_t length = read(fd, text, sizeof(text));
+        close(fd);
+        if (length <= 0 || !memchr(text, '\n', (size_t)length)) { memory_fail("read maps"); break; }
+    }
+    return NULL;
+}
+
+static int memory_seal_fd = -1;
+static atomic_int memory_sealed;
+
+/* A writable shared mapping and F_SEAL_WRITE never exist together (Linux mapping_map_writable). */
+static void *memory_seal_mapper(void *argument) {
+    (void)argument;
+    for (int round = 0; round < MEMORY_SEAL_ROUNDS && !atomic_load(&memory_sealed); round++) {
+        void *page = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, memory_seal_fd, 0);
+        if (page == MAP_FAILED) {
+            if (errno != EPERM) memory_fail("shared mmap");
+            continue;
+        }
+        if (fcntl(memory_seal_fd, F_GET_SEALS) & F_SEAL_WRITE) memory_fail("seal next to a writable mapping");
+        munmap(page, PAGE_BYTES);
+    }
+    return NULL;
+}
+
+static void *memory_sealer(void *argument) {
+    (void)argument;
+    for (int round = 0; round < MEMORY_SEAL_ROUNDS; round++) {
+        if (fcntl(memory_seal_fd, F_ADD_SEALS, F_SEAL_WRITE) == 0) { atomic_store(&memory_sealed, 1); break; }
+        if (errno != EBUSY) { memory_fail("add seal"); break; }
+    }
+    return NULL;
+}
+
+static int memory_seal_race_intact(void) {
+    memory_seal_fd = memfd_create("seal-race", MFD_ALLOW_SEALING);
+    if (memory_seal_fd < 0 || ftruncate(memory_seal_fd, PAGE_BYTES) < 0) return 0;
+    pthread_t mapper, sealer;
+    pthread_create(&mapper, NULL, memory_seal_mapper, NULL);
+    pthread_create(&sealer, NULL, memory_sealer, NULL);
+    pthread_join(mapper, NULL);
+    pthread_join(sealer, NULL);
+    int refused = !atomic_load(&memory_sealed) ||
+                  mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, memory_seal_fd, 0) == MAP_FAILED;
+    close(memory_seal_fd);
+    return refused;
+}
+
+static void test_memory_races(void) {
+    pthread_t workers[WORKER_COUNT], reader;
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&workers[index], NULL, memory_worker, (void *)(intptr_t)index);
+    pthread_create(&reader, NULL, memory_maps_reader, NULL);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(workers[index], NULL);
+    pthread_join(reader, NULL);
+    int mappings_intact = !atomic_load(&memory_failures);
+    int seals = memory_seal_race_intact();
+    char detail[256];
+    snprintf(detail, sizeof(detail), "%d threads mmap, mprotect, mremap, madvise and munmap with their data intact %s "
+             "(/proc/self/maps read meanwhile), F_SEAL_WRITE never next to a writable mapping %s, first failure %s (errno %d)",
+             WORKER_COUNT, mappings_intact ? "yes" : "no", seals ? "yes" : "no", memory_first_failure, memory_first_errno);
+    report("MEMORY-RACES", mappings_intact && seals && !atomic_load(&memory_failures), detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_cpu_frequency();
@@ -1387,6 +1511,7 @@ int main(int argc, char **argv) {
     test_file_races();
     test_inet_races();
     test_vfs_races();
+    test_memory_races();
     test_affinity();
     test_nice();
     test_sleep();

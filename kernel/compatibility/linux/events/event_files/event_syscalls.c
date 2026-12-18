@@ -310,7 +310,7 @@ static int64_t seals_add(open_file_t *file, uint32_t seals) {
     if (vnode->seals & VNODE_SEAL_SEAL) return -EPERM;
     if ((seals & VNODE_SEAL_EXEC) && (vnode->permissions & EXECUTE_BITS))
         seals |= VNODE_SEAL_SHRINK | VNODE_SEAL_GROW | VNODE_SEAL_WRITE | VNODE_SEAL_FUTURE_WRITE;
-    if ((seals & VNODE_SEAL_WRITE) && !(vnode->seals & VNODE_SEAL_WRITE) && vnode->writable_mappings) return -EBUSY;
+    if ((seals & VNODE_SEAL_WRITE) && !(vnode->seals & VNODE_SEAL_WRITE) && !vnode_writable_mappings_deny(vnode)) return -EBUSY;
     vnode->seals |= (uint8_t)seals;
     return 0;
 }
