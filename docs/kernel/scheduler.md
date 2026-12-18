@@ -73,6 +73,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `arch_prctl`, `set_tid_address`, `getpgrp`, `umask`, `getrandom` | none: the calling thread's own credentials, FS and GS base and clear-tid address; `umask` is an atomic exchange; the random generator has its pool lock |
 | `pipe`, `pipe2`, `eventfd`, `eventfd2`, `epoll_create`, `epoll_create1` | the new file is installed with `fd_install_current`, which holds the descriptor table by a reference (`OCARINA-SCHED-CREATE-SCALING`) |
 | `rt_sigprocmask`, `rt_sigpending`, `sigaltstack`, `rt_sigreturn`, `rt_sigsuspend`, `pause` | none: only the thread writes its own mask and alternate stack; senders read the mask atomically. A process-wide signal the thread starts to block while it is pending is handed to another thread under the process lock (Linux `retarget_shared_pending`) |
+| `uname`, `sethostname`, `setdomainname`, `setns` | the process lock for the namespace pointers and the UTS names; `setns` holds its nsfs file by a reference (process-management.md, "Namespaces") |
 | `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigaction`, `rt_sigtimedwait`, `signalfd`, `signalfd4` | the process lock ("Process lock"): the target lookup and the send share one hold of it; user copies run before or after it. signalfd files are `lock_free` |
 
 Rules for a lock-free call:
@@ -117,7 +118,8 @@ Linux has `tasklist_lock` and a `siglock` per process. It guards:
   unlocks;
 - signal state: pending sets and queues, handler tables, group stop and job-control flags, signalfd lists;
 - each thread's credentials pointer: `linux_thread_credentials_swap` replaces it under the lock, and the caller drops
-  the old reference afterwards.
+  the old reference afterwards;
+- each process's namespace pointers and the UTS host and domain names.
 
 Rules:
 - Nothing under it copies user memory or takes the address-space, network, VFS or volume locks. `kmalloc` never
@@ -177,7 +179,8 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    back to user mode, which still takes the kernel lock around the process lock.
 10. Processes: fork and clone, execve, exit and wait, credentials and rlimits, futex priority inheritance, then the
     remaining small calls (`uname`, `prctl`, …). Done first: the calls that only read the caller's own thread, and
-    descriptor-creating calls (table above). The process table, the tree, the thread lists and the credentials
+    descriptor-creating calls (table above), then `uname`, `sethostname`, `setdomainname` and `setns`
+    (`OCARINA-SCHED-UTS-RACES`). The process table, the tree, the thread lists and the credentials
     pointers already change under the process lock, so these calls can leave the kernel lock one by one.
 11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path.
     Then the kernel lock is deleted.

@@ -256,6 +256,7 @@ scheduler_checks=(
     "OCARINA-SCHED-VFS-RACES-OK|path calls and ramfs files under the VFS lock: 4 threads create, rename, link and remove files while the cwd flips, two readers of one descriptor get each record once"
     "OCARINA-SCHED-MEMORY-RACES-OK|memory calls under the address-space lock: 4 threads mmap, mprotect, mremap, madvise and munmap with their data intact while /proc/self/maps is read, F_SEAL_WRITE never next to a writable mapping"
     "OCARINA-SCHED-SIGNAL-RACES-OK|kill, tgkill, sigqueue and sigaction under the process lock: 4 threads send 8000 real-time signals that are all handled while SIGUSR2 flips between ignored and handled, children stopped, continued and killed from another thread are reaped, ignored SIGCHLD reaps at once"
+    "OCARINA-SCHED-UTS-RACES-OK|uname and sethostname under the process lock: 3 threads never see a torn host name while one thread changes it in its own UTS namespace"
     "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"

@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -1646,6 +1647,51 @@ static void test_signal_races(void) {
     report("SIGNAL-RACES", sent == handled && stops_reaped == STOP_CONTINUE_CHILDREN && autoreaped && !atomic_load(&signal_send_failures), detail);
 }
 
+/* ── uname, sethostname and setns run without the kernel lock: the process lock covers namespace pointers and names ── */
+
+#define UTS_ROUNDS 5000
+
+static atomic_int uts_writer_done;
+static atomic_int uts_torn_reads;
+
+/* Every name a reader sees is one of the two the writer sets, never a mix of both. */
+static void *uts_reader(void *argument) {
+    (void)argument;
+    while (!atomic_load(&uts_writer_done)) {
+        struct utsname names;
+        if (uname(&names) < 0 || (strcmp(names.nodename, "ocarina-first") && strcmp(names.nodename, "ocarina-second-name")))
+            atomic_fetch_add(&uts_torn_reads, 1);
+    }
+    return NULL;
+}
+
+static void *uts_writer(void *argument) {
+    (void)argument;
+    for (int round = 0; round < UTS_ROUNDS; round++) {
+        const char *name = round % 2 ? "ocarina-second-name" : "ocarina-first";
+        if (sethostname(name, strlen(name)) < 0) atomic_fetch_add(&uts_torn_reads, 1);
+    }
+    atomic_store(&uts_writer_done, 1);
+    return NULL;
+}
+
+/* The test process gets its own UTS namespace first, so the system's host name stays as it was. */
+static void test_uts_races(void) {
+    if (unshare(CLONE_NEWUTS) < 0 || sethostname("ocarina-first", strlen("ocarina-first")) < 0) {
+        report("UTS-RACES", errno == EPERM, "no CAP_SYS_ADMIN: skipped");
+        return;
+    }
+    pthread_t readers[WORKER_COUNT - 1], writer;
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_create(&readers[index], NULL, uts_reader, NULL);
+    pthread_create(&writer, NULL, uts_writer, NULL);
+    pthread_join(writer, NULL);
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_join(readers[index], NULL);
+    char detail[160];
+    snprintf(detail, sizeof(detail), "%d threads read uname while one sets the host name %d times in its own UTS namespace, "
+             "%d torn or failed", WORKER_COUNT - 1, UTS_ROUNDS, atomic_load(&uts_torn_reads));
+    report("UTS-RACES", !atomic_load(&uts_torn_reads), detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_cpu_frequency();
@@ -1659,6 +1705,7 @@ int main(int argc, char **argv) {
     test_vfs_races();
     test_memory_races();
     test_signal_races();
+    test_uts_races();
     test_affinity();
     test_nice();
     test_sleep();

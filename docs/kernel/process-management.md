@@ -86,6 +86,9 @@ Linux personality, `kernel/compatibility/linux`. Tickets: PROC-2, PROC-3, PROC-5
   the process's UTS namespace.
 - IPC: the kind exists (own inode, `unshare`, `setns`) but owns no resources until SysV IPC and POSIX message queues
   exist (COMPAT-3).
+- Locking: reference counts are atomic; a process's `namespaces[]` pointers and the UTS names change under the process
+  lock and old namespaces are released after it, so `uname`, `sethostname`, `setdomainname` and `setns` run without
+  the kernel lock ([scheduler.md](scheduler.md#process-lock), `OCARINA-SCHED-UTS-RACES`).
 - Deviation from Linux: namespaces belong to the whole process, not to a thread. `clone` with a namespace flag and
   `CLONE_THREAD` gives `EINVAL`.
 - Blocked (SEC-12 stays 🟡): PID namespaces need `struct pid` and the PID allocator of PROC-6; mount namespaces need a

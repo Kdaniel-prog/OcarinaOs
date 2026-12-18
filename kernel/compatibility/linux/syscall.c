@@ -50,6 +50,7 @@ static const uint16_t lock_free_syscalls[] = {
     46,  /* sendmsg */
     47,  /* recvmsg */
     62,  /* kill */
+    63,  /* uname */
     79,  /* getcwd */
     85,  /* creat */
     89,  /* readlink */
@@ -69,6 +70,8 @@ static const uint16_t lock_free_syscalls[] = {
     130, /* rt_sigsuspend */
     131, /* sigaltstack */
     158, /* arch_prctl */
+    170, /* sethostname */
+    171, /* setdomainname */
     186, /* gettid */
     200, /* tkill */
     201, /* time */
@@ -97,6 +100,7 @@ static const uint16_t lock_free_syscalls[] = {
     297, /* rt_tgsigqueueinfo */
     299, /* recvmmsg */
     307, /* sendmmsg */
+    308, /* setns */
     309, /* getcpu */
     318, /* getrandom */
     332, /* statx */
