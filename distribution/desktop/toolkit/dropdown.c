@@ -30,6 +30,7 @@ static void dropdown_open(toolkit_window_t *window, const toolkit_dropdown_t *dr
     state->highlighted = *dropdown->selected;
     state->reveal = 1;
     state->scroll = 0;
+    state->row_height = 0;
 }
 
 static void chevron_draw(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area) {
@@ -45,8 +46,13 @@ int toolkit_dropdown(toolkit_canvas_t *canvas, const toolkit_dropdown_t *dropdow
     uint32_t region = toolkit_region(canvas, &(toolkit_region_t){ *area, TOOLKIT_REGION_FOCUSABLE, NULL, 0 });
     if ((region & TOOLKIT_ACTIVATED) && state->owner != index) dropdown_open(window, dropdown, index);
     int open = state->owner == index, changed = state->changed == index;
-    if (open) *state = (toolkit_dropdown_state_t){ index, 1, state->changed, state->highlighted, state->reveal, state->scroll, *area,
-                                                   dropdown->options, dropdown->count, dropdown->selected };
+    if (open) {
+        state->owner_drawn = 1;
+        state->anchor = *area;
+        state->options = dropdown->options;
+        state->count = dropdown->count;
+        state->selected = dropdown->selected;
+    }
     if (changed) state->changed = TOOLKIT_NO_REGION;
     toolkit_color_t fill = (region & TOOLKIT_PRESSED) ? TOOLKIT_COLOR_CONTROL_PRESSED : (region & TOOLKIT_HOVERED) ? TOOLKIT_COLOR_CONTROL_HOVER : TOOLKIT_COLOR_CARD_HOVER;
     toolkit_draw_box(canvas, &(toolkit_box_t){ *area, CONTROL_RADIUS, fill, NULL, open ? TOOLKIT_COLOR_ACCENT : TOOLKIT_COLOR_STROKE_CONTROL, 1 });
@@ -127,6 +133,15 @@ static toolkit_rectangle_t list_area(toolkit_canvas_t *canvas, const toolkit_dro
     return (toolkit_rectangle_t){ anchor->x, y > 0 ? y : 0, anchor->width, height };
 }
 
+/* Only the options inside the list are drawn: the first is found from the scroll offset, not by a scan. */
+static void options_draw(toolkit_canvas_t *canvas, const toolkit_rectangle_t *rows, float row) {
+    toolkit_dropdown_state_t *state = &canvas->window->dropdown;
+    float step = row + OPTION_GAP;
+    int first = (int)(state->scroll / step), last = (int)((state->scroll + rows->height) / step);
+    for (int option = first; option <= last && option < state->count && state->owner != TOOLKIT_NO_REGION; option++)
+        option_draw(canvas, option, &(toolkit_rectangle_t){ rows->x, rows->y + option * step - state->scroll, rows->width, row });
+}
+
 /* After the page: a transparent region over the window closes the list on an outside click, then the options on top. */
 void toolkit_dropdown_list_draw(toolkit_canvas_t *canvas) {
     toolkit_window_t *window = canvas->window;
@@ -136,17 +151,15 @@ void toolkit_dropdown_list_draw(toolkit_canvas_t *canvas) {
     state->owner_drawn = 0;
     uint32_t outside = toolkit_region(canvas, &(toolkit_region_t){ { 0, 0, toolkit_canvas_width(canvas), toolkit_canvas_height(canvas) }, 0, NULL, 0 });
     if (outside & TOOLKIT_ACTIVATED) { toolkit_dropdown_close(window); return; }
-    float row = option_height(canvas, state);
+    if (state->row_height <= 0) state->row_height = option_height(canvas, state);
+    float row = state->row_height;
     toolkit_rectangle_t list = list_area(canvas, state, row);
     toolkit_draw_box(canvas, &(toolkit_box_t){ list, LIST_RADIUS, LIST_FILL, NULL, TOOLKIT_COLOR_STROKE_CONTROL, 1 });
     toolkit_rectangle_t rows = { list.x + LIST_PADDING, list.y + LIST_PADDING, list.width - 2 * LIST_PADDING, list.height - 2 * LIST_PADDING };
     toolkit_region(canvas, &(toolkit_region_t){ rows, 0, &state->scroll, 0 });
     scroll_settle(state, row, rows.height);
     toolkit_canvas_clip(canvas, &rows);
-    for (int option = 0; option < state->count && state->owner != TOOLKIT_NO_REGION; option++) {
-        toolkit_rectangle_t area = { rows.x, rows.y + option * (row + OPTION_GAP) - state->scroll, rows.width, row };
-        if (area.y + area.height > rows.y && area.y < rows.y + rows.height) option_draw(canvas, option, &area);
-    }
+    options_draw(canvas, &rows, row);
     toolkit_canvas_clip(canvas, NULL);
 }
 

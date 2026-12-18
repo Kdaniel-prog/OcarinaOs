@@ -78,6 +78,7 @@ typedef struct {
     int                     highlighted;     /* the option the arrow keys are on */
     int                     reveal;          /* scroll the highlighted option into view on the next frame */
     float                   scroll;
+    float                   row_height;      /* measured once per opening, 0: not yet */
     toolkit_rectangle_t     anchor;
     const toolkit_option_t *options;
     int                     count;
