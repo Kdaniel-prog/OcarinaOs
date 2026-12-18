@@ -138,9 +138,9 @@ that and calls `sync()` first.
 2. `network_shutdown()`: a DHCPRELEASE for every bound lease (RFC 2131 4.4.6), then the NIC transmit queues
    drain.
 3. `vfs_sync_all()`: dirty pages, every filesystem's sync (journal commit, FAT clean flag) and the disk cache flushes.
-4. `block_shutdown_all()`: flushes every disk, calls its `shutdown` hook (NVMe: normal shutdown through `CC.SHN`,
+4. `block_shutdown_all()`: stops and drains every disk's request queue, flushes the disk, calls its `shutdown` hook (NVMe: normal shutdown through `CC.SHN`,
    waiting up to 5 s for `CSTS.SHST`; the status is re-read once per tick because NVMe gives no interrupt for it), then
-   keeps the block I/O lock so nothing reaches a disk again (Linux `device_shutdown`).
+   leaves the queues stopped so nothing reaches a disk again (Linux `device_shutdown`).
    `device_shutdown_all()` then runs the driver `shutdown` hooks (NICs, AHCI, xHCI, HDA, NVMe) and clears PCI bus mastering
    ([driver-model.md](driver-model.md#shutdown)).
 5. Power-off only: `uacpi_prepare_for_sleep_state(S5)` runs `_PTS(5)` and reads `\_S5` through the interpreter.

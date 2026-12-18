@@ -116,7 +116,8 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    `close` and `dup`; step 10 checks that 4 threads make at least 2.5 times the round trips of one for each (1.5 for
    `dup` and `close`, which share one table lock as on Linux). Left: AF_INET sockets, which need the network stack's own lock first.
 6. The VFS and the file systems: dentry cache, vnodes, mounts and the page cache.
-7. Device files: DRM, ALSA and evdev ioctls.
+7. Device files: DRM, ALSA and evdev ioctls; block device files, whose request queues already run without the
+   kernel lock, once the cgroup io controller has a lock of its own (its throttle hooks read the cgroup tree under the kernel lock).
 8. Processes and signals: fork, exec, exit, wait and signal delivery; then the kernel lock is deleted.
 
 ## EEVDF scheduling (`kernel/sched/sched.c`)
@@ -334,10 +335,12 @@ and the thermal limits are in [drivers/platform.md](../drivers/platform.md#cpu-f
 Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
    Then an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
-   reclaim, which only try-locks the others), then the filesystem **volume locks** and last the **block bounce-buffer
-   lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
+   reclaim, which only try-locks the others), then the filesystem **volume locks** and last the storage drivers' sleeping locks (AHCI
+   port error lock, NVMe admin and recovery locks, the ATA channel lock, then the block registry lock; all sleeping, thread context only). The block
+   request queues take no lock of their own beyond atomics and wait queues ([storage.md](../drivers/storage.md#request-queues-h25)). Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one.
-2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash).
+2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash, the
+   AHCI port lock and NVMe queue locks, which interrupt handlers take with interrupts off).
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
 5. **Timer queue lock** (per CPU).

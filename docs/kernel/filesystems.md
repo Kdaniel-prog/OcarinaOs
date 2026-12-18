@@ -132,7 +132,7 @@ directory instead; ours points at the PCI function or USB interface, so the disk
 
 ## Block devices and partitions
 `disk_mount_all()` (`disk_mount.c`) runs once after the storage drivers start. It first creates `/dev/<name>` block
-nodes (`block_device_files.c`) for every disk and partition (`/dev/sda`, `/dev/sda1`, `/dev/nvme0n1p2`, `/dev/vda5`),
+nodes (`kernel/vfs/block_device/block_device_files.c`) for every disk and partition (`/dev/sda`, `/dev/sda1`, `/dev/nvme0n1p2`, `/dev/vda5`),
 then probes every device without partitions: ext2/3/4, exFAT, NTFS, then FAT, and mounts the first match at
 `/mnt/<device name>` (for example `[ext2] ext4 volume on nvme0n1p1`, `[exFAT] exFAT volume on nvme0n1p2`).
 

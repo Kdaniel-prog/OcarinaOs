@@ -23,6 +23,11 @@ Use `make iso` before the QEMU checks. Each check identifies its scope.
 | H03 | `bash tools/test/hardware/hardware_routes.sh` checks simulated jack selection plus QEMU HDA playback. | Confirm physical signal, gain and unplug behavior. |
 | H04 | The same script checks QEMU 82574L DHCP recovery after a link bounce. `bash tools/test/hardware/pci_resume.sh` pings the gateway before suspend and after each of two device power cycles. | Test the PCH path on actual I217/I218/I219 hardware. |
 | H24 | Smoke step 28 checks ext4 and raw handles after QEMU USB replacement and compares the replacement image byte for byte. | Removal leaves a disconnected mount. Automatic unmount is separate work. |
+| H25 | Smoke step 30 runs 16 threads per disk on an NCQ SATA, a non-NCQ SATA and an NVMe disk at once (16 NCQ commands in flight) and checks the images on the host; step 31 kills QEMU during write, flush, commit and finds every committed record; steps 6 and 20 drain the queues through device suspend and resume cycles. | Block device files still take the kernel lock (cgroup io needs its own lock first); NVMe overlaps only 2-3 requests from 16 readers in QEMU (backlog BLK-1). |
+| H26 | Step 30: 32 NCQ slots, out-of-order completion, an injected read error (log page 10h, COMRESET, retries), a dropped command recovered after `io_timeout`, `libata.force=noncq` and `queue_depth` fallback. | QEMU has no log page 10h: read it from a real SATA disk. |
+| H27 | Step 32: sysfs delete removes a mounted disk, old handles get EIO, a SCSI host scan brings it back with new nodes. | QEMU cannot hot-plug AHCI: unplug a disk on a hot-plug port of a real board (PhyRdy and COMINIT interrupts). |
+| H28 | Step 30: four queue pairs, each used and interrupted on its own CPU, every queue wraps, a dropped command resets the controller and the retried read returns the right data. | None in QEMU. |
+| H29 | Step 33: SG_IO and `HDIO_DRIVE_CMD` SMART (status, data, thresholds) and `NVME_IOCTL_ADMIN_CMD` Identify and health log against QEMU's known temperature; a critical warning set over QMP shows; state changes are refused. | None in QEMU. |
 
 GPU diagnostics are [documented separately](drivers/gpu-testing.md). The [power test](drivers/sleep.md)
 now freezes Linux tasks around device suspend and resume. It does not enter firmware sleep.
