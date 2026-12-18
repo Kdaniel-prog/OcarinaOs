@@ -51,7 +51,7 @@ model, PCI or USB ID, firmware and result in the [hardware checklist](hardware-t
 | Audio | virtio-snd | ✅ | PCM playback + capture through the same ALSA nodes, MSI-X; `make test` step 11 ([drivers/audio.md](drivers/audio.md)) |
 | Audio | Analog microphone on an HDA codec | 🟡 | QEMU checks capture DMA position on silence. Verify input routing, signal and gain on a real codec. Jack routing implemented, physical validation pending. |
 | Audio | USB microphones, headsets and DACs | 🟡 | USB Audio Class 1 and 2 playback and capture, feedback, mixer, hot-unplug; checked in QEMU (`usb-audio`, usbredir test devices), not yet on a real headset or DAC ([drivers/audio.md](drivers/audio.md#usb-audio-usb-ticket-h05)). |
-| Video | USB webcams | ❌ | USB Video Class and V4L2 capture through `/dev/video*` are pending (PERIPH-2). |
+| Video | USB webcams | 🟡 | USB Video Class 1.0-1.5 (YUYV, UYVY, NV12, MJPEG; isochronous and bulk) on V4L2 `/dev/video*` with MMAP buffers, dma-buf export and processing-unit controls, checked in QEMU with usbredir test cameras (smoke step 31); real cameras are untested ([drivers/camera.md](drivers/camera.md)). |
 | Printing | USB and network printers | ❌ | USB printer class, IPP-over-USB and userspace printing through CUPS are pending (PERIPH-1). |
 
 ## Priority order for real hardware

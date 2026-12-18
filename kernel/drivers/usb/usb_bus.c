@@ -6,6 +6,7 @@
 #include "drivers/usb/stream/usb_stream_self_test.h"
 #include "drivers/bluetooth/bluetooth.h"
 #include "drivers/audio/usb/usb_audio_driver.h"
+#include "drivers/camera/uvc/uvc_driver.h"
 #include "hal/platform/serial.h"
 #include <stddef.h>
 
@@ -111,6 +112,7 @@ static usb_bus_driver_t usb_bus_drivers[] = {
     USB_BUS_DRIVER(bluetooth_usb_driver, "btusb"),
     USB_BUS_DRIVER(usb_stream_self_test_driver, "usb-stream-self-test"),
     USB_BUS_DRIVER(usb_audio_driver, "snd-usb-audio"),
+    USB_BUS_DRIVER(uvc_driver, "uvcvideo"),
 };
 #define USB_BUS_DRIVER_COUNT (sizeof(usb_bus_drivers) / sizeof(usb_bus_drivers[0]))
 

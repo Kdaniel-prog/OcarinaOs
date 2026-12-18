@@ -113,7 +113,22 @@ implicit feedback and quirks.
 4. Pull each device during playback and during recording: the program gets `ENODEV`, the log shows
    `[ALSA] card N disconnected` and, after it exits, `freed`; plug it back in and it works again with the same index.
 
+## USB webcams (H06) — PHYSICAL HARDWARE REQUIRED
+Hardware: two USB webcams, one high-speed isochronous (most laptop-style UVC 1.0/1.1 cameras) and one with MJPEG at
+1280x720 or more, ideally one UVC 1.5 camera, and a USB hub. QEMU covers both transfer kinds, YUYV and MJPEG through
+usbredir test cameras; real cameras add bandwidth limits, their own descriptor quirks and real controls.
+1. Plug the camera in: the log shows `[V4L2] videoN: <product> (uvcvideo, usb-<path>)`. Run `v4l2_test /dev/videoN`
+   (`tools/test/hardware/usb/v4l2_test.c`, built with `gcc -static`): QUERYCAP and STREAM pass and the controls list.
+2. Stream 640x480 YUYV and 1280x720 MJPEG for 10 minutes each (`v4l2-ctl -d /dev/videoN --set-fmt-video=...
+   --stream-mmap --stream-count=18000`): the frame rate holds and no frame has `V4L2_BUF_FLAG_ERROR`. Save a JPEG
+   frame (`--stream-to=frame.jpg --stream-count=1`) and check that it shows the scene.
+3. Change brightness, contrast and the automatic white balance with `v4l2-ctl -c` while streaming: the picture follows.
+4. Stream from both cameras at once on one hub: both keep their frame rate, or the second `STREAMON` fails cleanly
+   when the bus has no bandwidth left.
+5. Pull each camera while it streams: the program's `DQBUF` fails with `EIO` or `ENODEV`, the log shows
+   `[V4L2] videoN disconnected` and, after it exits, `freed`; plug it back in and it streams again.
+
 ## Not checkable without hardware (summary)
 Intel HWP, AMD CPPC, `intel_idle` tables, real battery and lid behaviour, EC `_Qxx` events, PCI D3hot on igc and r8169 silicon,
 xHCI and virtio resume (not written yet), s2idle and S3 (PWR-6, not written yet), io.weight and io.max on real disks, cpuset
-partitions and memory cgroups under real pressure (CGROUP-2), USB audio clock drift and real headsets (H05).
+partitions and memory cgroups under real pressure (CGROUP-2), USB audio clock drift and real headsets (H05), real webcams and their controls (H06).

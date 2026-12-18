@@ -74,6 +74,9 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/drivers/audio/hda/hda.c kernel/drivers/audio/hda/hda_route.c \
             kernel/drivers/audio/usb/usb_audio.c kernel/drivers/audio/usb/usb_audio_descriptors.c \
             kernel/drivers/audio/usb/usb_audio_mixer.c kernel/drivers/audio/usb/usb_audio_stream.c \
+            kernel/drivers/camera/uvc/uvc.c kernel/drivers/camera/uvc/uvc_descriptors.c \
+            kernel/drivers/camera/uvc/uvc_format.c kernel/drivers/camera/uvc/uvc_stream.c \
+            kernel/drivers/camera/video4linux/video_device.c kernel/drivers/camera/video4linux/video_queue.c \
             kernel/drivers/storage/ata/ata.c \
             kernel/drivers/storage/ahci/ahci.c \
             kernel/drivers/storage/nvme/nvme.c \

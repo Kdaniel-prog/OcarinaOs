@@ -70,7 +70,7 @@ kernel/net/%.o:                 MEMORY_TAG := MEMORY_TAG_NETWORK
 kernel/drivers/network/%.o kernel/drivers/bluetooth/%.o kernel/drivers/wifi/%.o:                    MEMORY_TAG := MEMORY_TAG_NETWORK
 kernel/drm/%.o:                 MEMORY_TAG := MEMORY_TAG_GRAPHICS
 kernel/drivers/gpu/%.o:                MEMORY_TAG := MEMORY_TAG_GRAPHICS
-kernel/power/%.o kernel/drivers/audio/%.o kernel/hal/bus/%.o kernel/hal/cpu/%.o kernel/drivers/input/%.o kernel/hal/platform/%.o kernel/drivers/storage/%.o kernel/drivers/usb/%.o: MEMORY_TAG := MEMORY_TAG_DRIVERS
+kernel/power/%.o kernel/drivers/audio/%.o kernel/hal/bus/%.o kernel/hal/cpu/%.o kernel/drivers/input/%.o kernel/hal/platform/%.o kernel/drivers/storage/%.o kernel/drivers/usb/%.o kernel/drivers/camera/%.o: MEMORY_TAG := MEMORY_TAG_DRIVERS
 kernel/driver_compatibility/linux/%.o: MEMORY_TAG := MEMORY_TAG_LINUX_COMPATIBILITY
 
 %.o: %.c

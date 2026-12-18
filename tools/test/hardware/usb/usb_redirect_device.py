@@ -361,7 +361,7 @@ PROCESSING_CONTROLS = ((0, 2, -64, 64, 1, 0), (1, 3, 0, 95, 1, 32), (3, 7, 0, 10
 
 @functools.lru_cache(maxsize=None)
 def base_frame(width, height):
-    """YUYV test frame 0: byte x of row y is (x + y) mod 256; frame n adds n to every byte (checked by tools/test/v4l2_test.c)."""
+    """YUYV test frame 0: byte x of row y is (x + y) mod 256; frame n adds n to every byte (checked by tools/test/hardware/usb/v4l2_test.c)."""
     return b"".join(bytes((x + y) & 0xFF for x in range(width * 2)) for y in range(height))
 
 
@@ -383,7 +383,10 @@ class UvcCamera(Personality):
         self.identifier = 0
         self.frames_sent = 0
         self.formats_streamed = set()
-        self.name = "BULK" if bulk else "ISOCHRONOUS"
+        self.bulk_pending = b""                          # the rest of a bulk payload; None: a zero-length transfer ends it
+        self.bulk_payload_length = 0
+        self.name = "INVALID" if invalid else ("BULK" if bulk else "ISOCHRONOUS")
+        self.product = f"UvcCamera {self.name.capitalize()}"
 
     def packet_sizes(self):
         return (512, 1024, 1024 | (2 << 11))
@@ -528,7 +531,19 @@ class UvcCamera(Personality):
         return payload
 
     def bulk_in(self, address, length):
-        return self.payload(length)
+        """Like a real camera, one payload spans transfers until a short one (a zero-length one if need be) or BULK_PAYLOAD bytes."""
+        if self.bulk_pending is None:
+            self.bulk_pending = b""
+            return b""
+        if not self.bulk_pending:
+            self.bulk_pending = self.payload(BULK_PAYLOAD) or b""
+            self.bulk_payload_length = len(self.bulk_pending)
+        if not self.bulk_pending:
+            return None
+        data, self.bulk_pending = self.bulk_pending[:length], self.bulk_pending[length:]
+        if not self.bulk_pending and len(data) == length and self.bulk_payload_length < BULK_PAYLOAD:
+            self.bulk_pending = None
+        return data
 
     def finish(self):
         formats = " ".join({1: "YUYV", 2: "MJPEG"}[index] for index in sorted(self.formats_streamed))
@@ -553,7 +568,7 @@ class Redirector:
         self.personality = personality
         self.device = device_descriptor(device_class, vendor, product, 0x0100)
         self.configuration = personality.descriptors()
-        self.strings = {1: "OcarinaOs tests", 2: type(personality).__name__, 3: "0001"}
+        self.strings = {1: "OcarinaOs tests", 2: getattr(personality, "product", type(personality).__name__), 3: "0001"}
         self.wide_identifiers = False
         self.buffer = b""
         self.streams = {}                 # isochronous IN endpoints QEMU started: address -> next due time

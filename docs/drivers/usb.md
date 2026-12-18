@@ -1,8 +1,8 @@
 # USB and Bluetooth (phase H2)
 
 USB is how keyboards and mice reach modern PCs, many of which have no PS/2 port.
-The stack is an xHCI host controller driver, a small USB core, and class drivers for HID, hubs, mass storage and
-Bluetooth.
+The stack is an xHCI host controller driver, a small USB core, and class drivers for HID, hubs, mass storage,
+Bluetooth, audio ([audio.md](audio.md)) and video ([camera.md](camera.md)).
 
 | File | Role |
 |------|------|
@@ -43,7 +43,9 @@ Endpoint 0 of each device takes one request at a time under the device's `contro
 before the xHCI lock); `usb_control_transfer` uses the shared control buffer under it, and
 `usb_control_transfer_buffer` the caller's own DMA buffer, so class drivers may send class requests from several
 threads (an ALSA ioctl and the USB thread). Lock order: a class driver's own lock (ALSA card lock, V4L2 device lock),
-then the device's control lock, then the xHCI lock. Callbacks never take a class driver's sleeping lock.
+then the device's control lock, then the xHCI lock. Callbacks never take a class driver's sleeping lock. A class driver
+that keeps an asynchronous transfer in flight ends it with `xhci_transfer_cancel` (UVC bulk cameras); its callback may
+still run once with a stop code meanwhile, and `XHCI_TRANSFER_STUCK` means the buffer must never be reused.
 
 ## xHCI driver
 
@@ -203,5 +205,6 @@ cancels outstanding transfers on stop or disconnect. Run `make iso` followed by
 `bash tools/test/hardware/usb_stream.sh` for QEMU usb-audio OUT. The test crosses the transfer
 ring twice, checks stop, a short packet and underrun, and unplugs the device under load.
 USB audio (`kernel/drivers/audio/usb/`, [audio.md](audio.md#usb-audio-usb-ticket-h05)) streams OUT, IN and feedback
-endpoints on it, and smoke step 30 checks IN streams through a usbredir device. `usb_stream_close` drops the endpoint
+endpoints on it, and smoke step 30 checks IN streams through a usbredir device; UVC cameras
+([camera.md](camera.md)) stream video IN on it (smoke step 31). `usb_stream_close` drops the endpoint
 under the xHCI lock, which also detaches its event handler, so no callback runs after the stream is freed.

@@ -17,7 +17,7 @@ that `/sys` reads the same as on Linux, which is what libdrm, libinput, udev and
   logged as `[device] <name>: driver <driver> failed to attach (-N)` and the next driver tries), `remove`, `shutdown`,
   `power` (`suspend`/`resume`, the Linux `dev_pm_ops` subset in use). The state a driver needs later (suspend, resume,
   shutdown) goes in `device->driver_data`.
-- **`device_class_t`**: `drm`, `net`, `block`, `sound`, `mem`, `input`. A class device gets `/sys/class/<class>/<name>`,
+- **`device_class_t`**: `drm`, `net`, `block`, `sound`, `mem`, `input`, `video4linux`. A class device gets `/sys/class/<class>/<name>`,
   `subsystem` and `device` links, and with a device number `dev` plus `/sys/dev/{char,block}/M:m`. The class's
   `node_directory` (`dri`, `snd`, `input`) prefixes DEVNAME, as Linux's class `devnode` does.
 
