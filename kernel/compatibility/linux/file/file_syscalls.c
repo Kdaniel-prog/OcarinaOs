@@ -5,6 +5,7 @@
 #include "vfs/cache/dentry.h"
 #include "vfs/notify.h"
 #include "mm/heap/heap.h"
+#include "sched/kernel_lock.h"
 #include <stddef.h>
 
 #define ANONYMOUS_FILE_PERMISSIONS    0600
@@ -399,28 +400,31 @@ static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
     }
 }
 
-static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
-    fd_table_t *table = current_files();
-    open_file_t *file = fd_get(table, (int)fd);
-    if (!file) return -EBADF;
+/* Called with the kernel lock held: the requests every descriptor answers, as fcntl does. */
+static int64_t descriptor_ioctl(open_file_t *file, int64_t fd, uint64_t request, uint64_t argument) {
     switch (request) {
-    case FIOCLEX:  fd_close_on_exec_set(table, (int)fd, 1); return 0;
-    case FIONCLEX: fd_close_on_exec_set(table, (int)fd, 0); return 0;
-    case FIONBIO: {
+    case FIOCLEX:  fd_close_on_exec_set(current_files(), (int)fd, 1); return 0;
+    case FIONCLEX: fd_close_on_exec_set(current_files(), (int)fd, 0); return 0;
+    default: {
         int32_t nonblocking;
         if (get_user(nonblocking, argument) < 0) return -EFAULT;
         if (nonblocking) file->status_flags |= O_NONBLOCK;
         else file->status_flags &= ~(uint32_t)O_NONBLOCK;
         return 0;
     }
-    default: {
-        if (!file->operations->ioctl) return -ENOTTY;
-        open_file_retain(file);
-        int64_t result = file->operations->ioctl(file, request, argument);
-        open_file_release(file);
-        return result;
     }
-    }
+}
+
+/* Runs without the kernel lock for files whose ioctl takes its own locks (docs/kernel/scheduler.md, KLOCK-1). */
+static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
+    open_file_t *file = fd_get_current_reference((int)fd);
+    if (!file) return -EBADF;
+    int descriptor_request = request == FIOCLEX || request == FIONCLEX || request == FIONBIO;
+    if (descriptor_request || !file->operations->ioctl_lock_free) kernel_lock_acquire();
+    int64_t result = descriptor_request ? descriptor_ioctl(file, fd, request, argument)
+                   : file->operations->ioctl ? file->operations->ioctl(file, request, argument) : -ENOTTY;
+    open_file_release(file);
+    return result;
 }
 
 static int64_t sys_pipe2(uint64_t fds_address, uint64_t flags) {
