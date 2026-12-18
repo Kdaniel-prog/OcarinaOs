@@ -131,7 +131,7 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    6b. The disk filesystems (ext4, FAT, exFAT, NTFS) `lock_free` under their volume locks, once the block layer and
    the storage drivers take their own locks (ticket VFS-LOCK).
 7. Device files: DRM and fbdev, ALSA, evdev, USB, block device files, Bluetooth sockets and netlink (the Wi-Fi shim).
-   Each driver gets its own lock and its files become `lock_free`.
+   Each driver gets its own lock and its files become `lock_free`. Done: evdev.
 8. Memory reclaim: the reclaim thread and direct reclaim under their own lock, the rest of the page cache, the locked
    fault path (file pages, swap-in, low memory), `mlock` and `msync`, the OOM killer.
 9. Signals: a lock per process for actions, masks and pending sets (`sigaction`, `kill`), delivery on the way back

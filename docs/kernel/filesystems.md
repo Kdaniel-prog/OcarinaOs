@@ -91,7 +91,10 @@ copy it under the lock) and the ramfs. A filesystem chooses the lock of its oper
   helpers for kernel code (`ramfs_mkdir`, `ramfs_create_node`, `ramfs_remove`, ...) take it themselves, and an open
   ramfs file gets the `lock_free` file operations, so its reads, writes and `lseek` move the shared position under the
   VFS lock (Linux `f_pos_lock`), without the kernel lock.
-- Every other table (ext4, FAT, exFAT, NTFS, procfs, sysfs, cgroup2, device nodes) still runs under the kernel lock.
+- A driver's table may be `lock_free` too once the driver locks its own state: evdev (`/dev/input/event*`, a
+  spinlock per device that its interrupt handlers share). Its `open`, `read`, `poll` and `release` then run under
+  the VFS lock, its `ioctl` under no lock at all, so the ioctl copies to user memory freely.
+- Every other table (ext4, FAT, exFAT, NTFS, procfs, sysfs, cgroup2, other device nodes) still runs under the kernel lock.
   Their namespace operations (`lookup`, `create`, `unlink`, `rename`, `symlink`, `readdir`, `follow`, `readlink`) are
   called inside a path walk, so they hold the VFS lock as well; their content operations (`read`, `write`, `open`,
   `ioctl`, `poll`, `page`) hold only the kernel lock.
