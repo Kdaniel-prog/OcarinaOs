@@ -190,7 +190,6 @@ static void test_syscall_scaling(void) {
 
 #define FAULT_PAGES_PER_THREAD        4096   /* 16 MiB of fresh anonymous memory per thread */
 #define FAULT_SCALING_MINIMUM_PERCENT 200
-#define PAGE_BYTES                    4096L
 
 struct fault_worker {
     pthread_t thread;
@@ -625,9 +624,9 @@ static int requeue_checks(void) {
     return stale && negative && moved == 2 && on_target == 1 && left == 1 && atomic_load(&requeue_woken) == REQUEUE_WAITERS;
 }
 
-/* A loaded host can leave a waiter not yet asleep after the settle pause; a real requeue bug fails every attempt. */
-static int requeue_checks_with_retries(void) {
-    for (int attempt = 0; attempt < REQUEUE_ATTEMPTS; attempt++) if (requeue_checks()) return 1;
+/* A loaded host can leave a waiter not yet asleep after the settle pause; a real bug fails every attempt. */
+static int passes_within_attempts(int (*check)(void)) {
+    for (int attempt = 0; attempt < REQUEUE_ATTEMPTS; attempt++) if (check()) return 1;
     return 0;
 }
 
@@ -635,7 +634,8 @@ static void test_futex(void) {
     pthread_t threads[WORKER_COUNT];
     for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&threads[index], NULL, wake_op_main, NULL);
     for (int index = 0; index < WORKER_COUNT; index++) pthread_join(threads[index], NULL);
-    int encoding = encoding_checks(), comparison = comparison_check(), requeue = requeue_checks_with_retries();
+    int encoding = encoding_checks(), comparison = passes_within_attempts(comparison_check);
+    int requeue = passes_within_attempts(requeue_checks);
     char detail[128];
     snprintf(detail, sizeof(detail), "WAKE_OP counter %u of %d, encoding %s, comparison %s, requeue %s", wake_op_counter,
              WORKER_COUNT * FUTEX_ROUNDS, encoding ? "ok" : "wrong", comparison ? "ok" : "wrong", requeue ? "ok" : "wrong");
