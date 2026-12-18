@@ -249,6 +249,17 @@ fd_table_t *fd_table_current_reference(void) {
     return table;
 }
 
+int fd_install_current(open_file_t *file, int close_on_exec) {
+    fd_table_t *table = fd_table_current_reference();
+    if (!table) {   /* the process is exiting */
+        open_file_release(file);
+        return -EBADF;
+    }
+    int fd = fd_install(table, file, 0, close_on_exec);
+    fd_table_release(table);
+    return fd;
+}
+
 void fd_table_retain(fd_table_t *table) { __atomic_add_fetch(&table->reference_count, 1, __ATOMIC_RELAXED); }
 
 uint64_t fd_open_limit(void) {

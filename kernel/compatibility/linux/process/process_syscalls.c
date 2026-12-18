@@ -504,11 +504,9 @@ static int64_t sys_getsid(int32_t pid) {
 
 /* ── Misc process state ──────────────────────────────────────────────── */
 
+/* Atomic: threads of one process may call it at once without the kernel lock. */
 static int64_t sys_umask(uint64_t mask) {
-    linux_process_t *self = linux_current_process();
-    uint32_t previous = self->umask;
-    self->umask = (uint32_t)mask & 0777;
-    return previous;
+    return __atomic_exchange_n(&linux_current_process()->umask, (uint32_t)mask & 0777, __ATOMIC_RELAXED);
 }
 
 /* Five arguments: read from the trap frame and passed on as one struct. */

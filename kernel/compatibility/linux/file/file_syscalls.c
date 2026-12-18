@@ -435,22 +435,34 @@ static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
     }
 }
 
-static int64_t sys_pipe2(uint64_t fds_address, uint64_t flags) {
-    if (flags & ~(uint64_t)(O_CLOEXEC | O_NONBLOCK)) return -EINVAL;
-    open_file_t *read_end, *write_end;
-    if (pipe_create(&read_end, &write_end) < 0) return -ENOMEM;
-    read_end->status_flags  |= (uint32_t)flags & O_NONBLOCK;
-    write_end->status_flags |= (uint32_t)flags & O_NONBLOCK;
-    int close_on_exec = (flags & O_CLOEXEC) != 0;
-    int read_fd = fd_install(current_files(), read_end, 0, close_on_exec);
-    if (read_fd < 0) { open_file_release(write_end); return read_fd; }
-    int write_fd = fd_install(current_files(), write_end, 0, close_on_exec);
-    if (write_fd < 0) { fd_close(current_files(), read_fd); return write_fd; }
+/* Both ends go into table; Linux reports EFAULT and leaves no descriptors behind. */
+static int64_t pipe_install(fd_table_t *table, open_file_t *ends[2], uint64_t fds_address, int close_on_exec) {
+    int read_fd = fd_install(table, ends[0], 0, close_on_exec);
+    if (read_fd < 0) { open_file_release(ends[1]); return read_fd; }
+    int write_fd = fd_install(table, ends[1], 0, close_on_exec);
+    if (write_fd < 0) { fd_close(table, read_fd); return write_fd; }
     int32_t descriptors[2] = { read_fd, write_fd };
     if (copy_to_user(fds_address, descriptors, sizeof(descriptors)) == 0) return 0;
-    fd_close(current_files(), read_fd);   /* Linux reports EFAULT and leaves no descriptors behind */
-    fd_close(current_files(), write_fd);
+    fd_close(table, read_fd);
+    fd_close(table, write_fd);
     return -EFAULT;
+}
+
+static int64_t sys_pipe2(uint64_t fds_address, uint64_t flags) {
+    if (flags & ~(uint64_t)(O_CLOEXEC | O_NONBLOCK)) return -EINVAL;
+    open_file_t *ends[2];
+    if (pipe_create(&ends[0], &ends[1]) < 0) return -ENOMEM;
+    ends[0]->status_flags |= (uint32_t)flags & O_NONBLOCK;
+    ends[1]->status_flags |= (uint32_t)flags & O_NONBLOCK;
+    fd_table_t *table = fd_table_current_reference();   /* calls without the kernel lock hold the table */
+    if (!table) {
+        open_file_release(ends[0]);
+        open_file_release(ends[1]);
+        return -EBADF;
+    }
+    int64_t result = pipe_install(table, ends, fds_address, (flags & O_CLOEXEC) != 0);
+    fd_table_release(table);
+    return result;
 }
 
 static int64_t sys_pipe(uint64_t fds_address) { return sys_pipe2(fds_address, 0); }

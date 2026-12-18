@@ -70,6 +70,8 @@ read is an emulated device access that takes QEMU's own global lock.
 | `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex, or the network stack's lock for AF_INET, AF_INET6 and AF_PACKET (network-stack.md, "Locking"). Netlink sockets take the kernel lock |
 | `open`, `openat`, `creat`, `stat`, `lstat`, `fstat`, `newfstatat`, `statx`, `access`, `faccessat`, `faccessat2`, `readlink`, `readlinkat`, `getcwd`, `lseek` | the VFS lock for the path walk, the cwd and ramfs nodes (filesystems.md, "Locking"); the operations of other filesystems and drivers (`open`, `stat` of an ext4 or procfs node) take the kernel lock for themselves. Permission checks read the calling thread's own credentials, which only that thread replaces |
 | `mmap`, `munmap`, `mprotect`, `brk`, `mremap`, `madvise` | the address-space lock, exclusive (memory.md, "Address-space lock"); swap slots go through the swap lock; a driver's mmap operation takes the kernel lock in the descriptor lookup |
+| `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `arch_prctl`, `set_tid_address`, `getpgrp`, `umask`, `getrandom` | none: the calling thread's own credentials, FS and GS base and clear-tid address; `umask` is an atomic exchange; the random generator has its pool lock |
+| `pipe`, `pipe2`, `eventfd`, `eventfd2`, `epoll_create`, `epoll_create1` | the new file is installed with `fd_install_current`, which holds the descriptor table by a reference (`OCARINA-SCHED-CREATE-SCALING`) |
 | `rt_sigprocmask`, `rt_sigpending`, `sigaltstack` | none: only the thread writes its own mask and alternate stack; senders read the mask atomically. A process-wide signal the thread starts to block while it is pending is handed to another thread under the kernel lock (Linux `retarget_shared_pending`) |
 
 Rules for a lock-free call:
@@ -138,7 +140,8 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    to user mode, temporary masks in `ppoll` and `epoll_pwait`, `CLOCK_PROCESS_CPUTIME_ID`. Done first:
    `rt_sigprocmask`, `rt_sigpending` and `sigaltstack` without the kernel lock (`OCARINA-SCHED-SIGMASK-SCALING`).
 10. Processes: fork and clone, execve, exit and wait, the process table, credentials and rlimits, futex priority
-    inheritance, then the remaining small calls (`uname`, `prctl`, …).
+    inheritance, then the remaining small calls (`uname`, `prctl`, …). Done first: the calls that only read the
+    caller's own thread, and descriptor-creating calls (table above).
 11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path.
     Then the kernel lock is deleted.
 

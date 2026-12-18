@@ -238,6 +238,12 @@ static void call_dup_close(uint32_t *word) {
     close(dup((int)*word - 1));
 }
 
+/* Wine's esync makes an eventfd per synchronization object. */
+static void call_eventfd_create_close(uint32_t *word) {
+    (void)word;
+    close(eventfd(0, EFD_CLOEXEC));
+}
+
 /* Block and unblock SIGUSR2 the way Wine brackets its calls into the wineserver. */
 static void call_signal_mask_round_trip(uint32_t *word) {
     (void)word;
@@ -267,6 +273,7 @@ static void test_syscall_scaling(void) {
     scaling_check("UNIX-SCALING", "AF_UNIX send and recv", call_unix_round_trip, SCALING_MINIMUM_PERCENT);
     scaling_check("DUP-SCALING", "dup and close", call_dup_close, DUP_SCALING_MINIMUM_PERCENT);
     scaling_check("SIGMASK-SCALING", "rt_sigprocmask", call_signal_mask_round_trip, SCALING_MINIMUM_PERCENT);
+    scaling_check("CREATE-SCALING", "eventfd and close", call_eventfd_create_close, DUP_SCALING_MINIMUM_PERCENT);
 }
 
 /* ── Page faults run on every CPU at once: no kernel lock on anonymous memory ── */

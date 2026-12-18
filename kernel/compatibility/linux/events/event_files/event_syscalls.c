@@ -126,7 +126,7 @@ static int64_t sys_eventfd2(uint64_t initial, uint64_t flags) {
     event->counter   = (uint32_t)initial;
     event->semaphore = (flags & EFD_SEMAPHORE) != 0;
     file->private_data = event;
-    return fd_install(linux_current_process()->files, file, 0, (flags & EFD_CLOEXEC) != 0);
+    return fd_install_current(file, (flags & EFD_CLOEXEC) != 0);
 }
 
 static int64_t sys_eventfd(uint64_t initial) { return sys_eventfd2(initial, 0); }

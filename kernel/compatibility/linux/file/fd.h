@@ -66,6 +66,8 @@ void         fd_table_release(fd_table_t *table);
 void         fd_table_retain(fd_table_t *table);
 /* The calling process's table with a reference, for calls without the kernel lock; NULL after exit. */
 fd_table_t  *fd_table_current_reference(void);
+/* fd_install at the lowest free descriptor of the calling process's table, held with a reference meanwhile. */
+int          fd_install_current(open_file_t *file, int close_on_exec);
 /* poll_syscalls.c: drops every epoll interest on a file that is being freed (Linux eventpoll_release). */
 void         epoll_forget_file(open_file_t *file);
 void         fd_table_close_on_exec(fd_table_t *table);

@@ -401,7 +401,7 @@ static int64_t sys_epoll_create1(uint64_t flags) {
     if (!instance || !file) { kfree(instance); kfree(file); return -ENOMEM; }
     *instance = (epoll_instance_t){ .interests = { .less = interest_less }, .mutex = SLEEP_LOCK_INITIALIZER, .reference_count = 1 };
     file->private_data = instance;
-    return fd_install(linux_current_process()->files, file, 0, (flags & EPOLL_CLOEXEC) != 0);
+    return fd_install_current(file, (flags & EPOLL_CLOEXEC) != 0);
 }
 
 static int64_t sys_epoll_create(int64_t size) { return size <= 0 ? -EINVAL : sys_epoll_create1(0); }
