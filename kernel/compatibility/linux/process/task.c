@@ -436,7 +436,7 @@ void linux_group_exit(int32_t wait_status) {
         linux_thread_t *other = thread->linux_thread;
         if (other == self || thread->state == THREAD_DEAD) continue;
         other->killed = 1;
-        if (other->sleeping) sched_wake(thread);
+        linux_thread_kick(thread);
     }
     linux_thread_exit(process->group_exit_status);
 }

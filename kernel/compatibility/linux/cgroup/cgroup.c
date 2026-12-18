@@ -358,11 +358,8 @@ void cgroup_freeze_park(linux_thread_t *thread) {
 /* Sleeping threads end their call early and running ones are interrupted, so every thread reaches its park. */
 static void freeze_kick(const cgroup_t *cgroup) {
     for (const linux_process_t *process = cgroup->processes; process; process = process->cgroup_next)
-        for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
-            if (thread->state == THREAD_DEAD || !thread->linux_thread) continue;
-            if (thread->linux_thread->sleeping) sched_wake(thread);
-            else if (thread->on_cpu) sched_request_reschedule(thread->cpu);
-        }
+        for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
+            if (thread->state != THREAD_DEAD && thread->linux_thread) linux_thread_kick(thread);
 }
 
 /* PM uses the same return-to-user barrier without changing any cgroup.freeze request. */

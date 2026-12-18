@@ -104,7 +104,7 @@ static void kill_other_threads(linux_process_t *process, thread_t *self) {
     for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
         if (thread == self || thread->state == THREAD_DEAD) continue;
         thread->linux_thread->killed = 1;
-        if (thread->linux_thread->sleeping) sched_wake(thread);
+        linux_thread_kick(thread);
     }
 }
 

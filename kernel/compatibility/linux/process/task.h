@@ -199,6 +199,9 @@ int64_t          linux_exec(linux_process_t *process, const char *path, const ch
 
 /* Signals (signal.c) */
 int              signal_deliverable(linux_thread_t *thread);
+/* Linux signal_wake_up: a sleeping thread wakes, one running on another CPU gets an interrupt, so both reach their
+   user-return work (signals, stops, kills) now and not at some later tick. */
+void             linux_thread_kick(thread_t *thread);
 /* The thread is going to die: killed by exit_group or execve, or SIGKILL is pending (Linux fatal_signal_pending). */
 int              signal_fatal_pending(linux_thread_t *thread);
 /* 0, or -EAGAIN when a sigqueue-style real-time signal finds the queue full. */
