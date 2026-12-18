@@ -8,6 +8,7 @@
 #include "compatibility/linux/process/credentials/user_counts.h"
 #include "hal/platform/serial.h"
 #include "sched/sched.h"
+#include "sched/kernel_lock.h"
 #include "vfs/vfs_lock.h"
 #include "hal/platform/time/system_timer.h"
 #include "mm/heap/heap.h"
@@ -255,7 +256,21 @@ static void linux_thread_start(void) {
     __builtin_unreachable();
 }
 
-linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t *frame, credentials_t *credentials) {
+/* Under the process lock: a thread that exit_group or execve has killed must not add threads they would miss (Linux copy_process). */
+static int thread_creation_refused(const linux_process_t *process, const linux_thread_t *creator) {
+    return creator && creator->process == process && (process->group_exiting || creator->killed);
+}
+
+/* A thread that was never attached: thread_destroy finds it in no list. */
+static void thread_discard(linux_thread_t *linux) {
+    credentials_put(linux->credentials);
+    user_threads_uncharge(linux->charged_uid);
+    thread_destroy(linux->thread);
+    kfree(linux);
+}
+
+linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t *frame, credentials_t *credentials,
+                                    const linux_thread_t *creator) {
     if (user_threads_charge(credentials->uid) < 0) return NULL;
     linux_thread_t *linux = kmalloc(sizeof(linux_thread_t));
     thread_t *thread = linux ? thread_allocate(process->process, linux_thread_start) : NULL;
@@ -266,6 +281,7 @@ linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t
     linux->process = process;
     linux->alternate_stack.ss_flags = SS_DISABLE;
     linux->credentials = credentials_get(credentials);
+    if (creator) linux->blocked_signals = creator->blocked_signals;   /* senders see the mask from the first moment */
     thread->linux_thread = linux;
 
     /* Kernel stack: the user trap frame at the top, the scheduler's start frame right below it. */
@@ -273,10 +289,14 @@ linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t
     *saved = *frame;
     sched_prepare_thread_context(thread, (uint8_t *)saved, linux_thread_start);
     process_lock_acquire();
-    thread_attach(thread);
-    process->live_threads++;
-    process->reference_count++;
+    int refused = thread_creation_refused(process, creator);
+    if (!refused) {
+        thread_attach(thread);
+        process->live_threads++;
+        process->reference_count++;
+    }
     process_lock_release();
+    if (refused) { thread_discard(linux); return NULL; }
     cgroup_thread_attach(process, thread);
     return linux;
 }
@@ -317,8 +337,14 @@ static void process_files_release(linux_process_t *process) {
     if (files) fd_table_release(files);
 }
 
+void linux_process_hold(linux_process_t *process) {
+    process_lock_acquire();
+    process->reference_count++;
+    process_lock_release();
+}
+
 /* The last reference unpublishes the process; process_lock_release destroys it after unlocking. */
-static void process_put(linux_process_t *process) {
+void linux_process_put(linux_process_t *process) {
     process_lock_acquire();
     if (--process->reference_count == 0) {
         process_unpublish(process->process);
@@ -347,7 +373,7 @@ void linux_process_release(linux_process_t *process) {
     unlink_child(process);
     table_unlink(process);
     process_lock_release();
-    process_put(process);
+    linux_process_put(process);
 }
 
 /* No CPU runs the thread or has its page map loaded any more; the last thread takes the address space with it. */
@@ -363,7 +389,7 @@ void linux_thread_release(thread_t *thread) {
     process_lock_release();
     if (last) release_address_space(process);
     linux_wait_queue_wake_all(&process->thread_released);
-    process_put(process);
+    linux_process_put(process);
 }
 
 void linux_release_vfork_parent(linux_process_t *process) {
@@ -475,7 +501,11 @@ void linux_thread_release_user_memory(linux_thread_t *thread) {
     uint64_t clear_child_tid = thread->clear_child_tid;
     thread->clear_child_tid = 0;
     if (process->address_space) futex_release_robust_list(thread, (int32_t)thread->thread->tid);
-    futex_release_pi_states(thread);
+    if (thread->pi_states) {
+        kernel_lock_acquire();   /* the priority-inheritance state still lives under the kernel lock */
+        futex_release_pi_states(thread);
+        kernel_lock_release();
+    }
     if (!process->address_space) return;
     if (!clear_child_tid || (process->live_threads <= 1 && process->address_space->reference_count <= 1)) return;
     if (put_user((int32_t)0, clear_child_tid) == 0) futex_wake_address(clear_child_tid, 1);
@@ -489,10 +519,12 @@ void linux_thread_exit(int32_t wait_status) {
     process_lock_acquire();
     int last = --process->live_threads == 0;
     process_lock_release();
-    if (last)
+    if (last) {
+        kernel_lock_acquire();   /* terminal, io_uring and file teardown; the dead thread's switch drops it */
         process_finish(process, process->group_exiting ? process->group_exit_status : wait_status);
-    else
+    } else {
         cgroup_task_uncharge(process);   /* the last thread counts until the zombie is reaped, as in Linux */
+    }
     thread_exit();
     __builtin_unreachable();
 }
@@ -535,7 +567,7 @@ int linux_start_init(const char *path) {
     int64_t result = linux_exec(process, path, arguments, environment, &frame);
     credentials_t *root = credentials_create_root();
     if (result >= 0 && cgroup_task_charge(process) < 0) { credentials_put(root); linux_process_release(process); return -EAGAIN; }
-    linux_thread_t *thread = result < 0 || !root ? NULL : linux_thread_create(process, &frame, root);
+    linux_thread_t *thread = result < 0 || !root ? NULL : linux_thread_create(process, &frame, root, NULL);
     credentials_put(root);
     if (!thread) {
         if (result >= 0) cgroup_task_uncharge(process);

@@ -173,6 +173,7 @@ threads, alerts, closing objects during a wait).
 The unified hierarchy (Linux `Documentation/admin-guide/cgroup-v2.rst`) is mounted at `/sys/fs/cgroup`, and
 `/proc/self/cgroup` reads `0::/path`, as on a cgroup2-only Linux. The interface follows what systemd needs (the list
 in the illumos-joyent cgroup2 emulation for systemd) and what runtimes read (`cpu.max`, `cpu.weight`, `pids.max`).
+The core runs under its own cgroup lock, not the kernel lock (scheduler.md, ["Cgroup lock"](scheduler.md#cgroup-lock)).
 - **Tree:** a `cgroup_t` per directory. Children are found by name in an AVL tree and listed in readdir order from an
   `id_table` (the readdir cursor is the child id, so a listing survives a concurrent `mkdir` or `rmdir`). Interface files
   get a vnode on lookup that holds a cgroup reference. A cgroup lives while it is linked, has children, processes, or

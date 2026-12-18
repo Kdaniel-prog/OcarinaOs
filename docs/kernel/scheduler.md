@@ -75,6 +75,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `rt_sigprocmask`, `rt_sigpending`, `sigaltstack`, `rt_sigreturn`, `rt_sigsuspend`, `pause` | none: only the thread writes its own mask and alternate stack; senders read the mask atomically. A process-wide signal the thread starts to block while it is pending is handed to another thread under the process lock (Linux `retarget_shared_pending`) |
 | `uname`, `sethostname`, `setdomainname`, `setns` | the process lock for the namespace pointers and the UTS names; `setns` holds its nsfs file by a reference (process-management.md, "Namespaces") |
 | `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigaction`, `rt_sigtimedwait`, `signalfd`, `signalfd4` | the process lock ("Process lock"): the target lookup and the send share one hold of it; user copies run before or after it. signalfd files are `lock_free` |
+| `clone`, `clone3` with `CLONE_THREAD`, `exit` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) takes the kernel lock for the copy; the last thread's `exit` takes it for the process teardown, and a thread holding priority-inheritance futexes takes it to hand them on |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
@@ -141,6 +142,25 @@ Rules:
 One lock serialises every signal sender. Splitting it into a per-process signal lock and a table lock, as Linux does,
 is ticket PROCESS-LOCK.
 
+### Cgroup lock
+`cgroup_lock_acquire` (`kernel/compatibility/linux/cgroup/cgroup.c`) is one recursive sleeping mutex, like Linux's
+`cgroup_mutex` and `css_set_lock` in one. It guards the cgroup tree, each cgroup's member list, task, populated, parked
+and frozen counts, the cgroup reference counts, `process->cgroup` and the cgroup namespace pointer, and the freezer.
+- It ranks after the VFS and volume locks and before the process lock: cgroupfs path operations arrive with the VFS lock
+  held, and under the cgroup lock only the process lock (thread lists, credentials) and spinlocks are taken.
+- An inotify event on a cgroup file (`cgroup.events`, `memory.events`) is queued with a reference to its vnode and sent
+  by the outermost `cgroup_lock_release`, because inotify takes the VFS lock. Pollers are woken at once.
+- A migration (`cgroup.procs`, `CLONE_INTO_CGROUP`) takes the process's address-space lock first, then the cgroup lock:
+  page faults charge `process->cgroup` under the address-space lock alone. The process is held by a reference
+  (`linux_process_hold`), not by the kernel lock.
+- cgroupfs writes run under the VFS lock and the cgroup lock, except files marked `CGROUP_FILE_LOCKS_ITSELF`:
+  `cgroup.procs` (the migration above) and the `memory.*` limits, whose reclaim takes address-space locks; those keep
+  the kernel lock of the cgroupfs operation.
+- A new thread copies its creator's signal mask before it is attached, and the attach is refused under the process lock
+  when `exit_group` or `execve` is killing the creator's threads (Linux `copy_process`).
+`OCARINA-SCHED-CGROUP-RACES` starts and joins threads from 2 threads while a third moves the process between two
+cgroups; the pids counts must settle at 0 and both cgroups must be removable.
+
 ### Removing the kernel lock (KLOCK-1)
 Each stage moves a group of calls to their own locks, keeps `make test` green and extends the scaling check:
 1. ✅ Dispatch per call, lock-free time and identity calls, `clock_lock`, the step-10 scaling check.
@@ -180,8 +200,9 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
 10. Processes: fork and clone, execve, exit and wait, credentials and rlimits, futex priority inheritance, then the
     remaining small calls (`uname`, `prctl`, …). Done first: the calls that only read the caller's own thread, and
     descriptor-creating calls (table above), then `uname`, `sethostname`, `setdomainname` and `setns`
-    (`OCARINA-SCHED-UTS-RACES`). The process table, the tree, the thread lists and the credentials
-    pointers already change under the process lock, so these calls can leave the kernel lock one by one.
+    (`OCARINA-SCHED-UTS-RACES`), then `clone(CLONE_THREAD)` and the exit of a thread that is not the last under the
+    cgroup lock (`OCARINA-SCHED-CGROUP-RACES`). Left: fork, execve, the last thread's exit, wait4, credentials,
+    rlimits and `prctl`; terminal and io_uring teardown still need the kernel lock.
 11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path.
     Then the kernel lock is deleted.
     11a. ✅ NT and Mach calls run without the kernel lock. They have no shared state of their own (per-process handle
@@ -407,7 +428,7 @@ Take locks in this order; never the reverse.
    Then an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
    `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the
-   **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
+   **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one. NT and Mach calls add no
    lock: they take the VFS lock, or the kernel lock first for a file that is not `lock_free` (kernel-hardening.md,
    "Locking").

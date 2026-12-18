@@ -164,6 +164,9 @@ trap_frame_t    *linux_current_frame(void);
 linux_process_t *linux_process_find(int32_t pid);
 /* The same including zombies, which /proc still lists until their parent reaps them. */
 linux_process_t *linux_process_find_any(int32_t pid);
+/* A reference that keeps the process struct past its reap; take it under the process lock while the pointer is valid. */
+void             linux_process_hold(linux_process_t *process);
+void             linux_process_put(linux_process_t *process);
 /* The process with the smallest PID above pid, zombies included; NULL at the end (readdir of /proc). */
 linux_process_t *linux_process_after(int32_t pid);
 linux_thread_t  *linux_thread_find(int32_t tid);
@@ -188,8 +191,9 @@ linux_process_t *linux_process_create(linux_process_t *parent);
 void             linux_process_publish(linux_process_t *process);
 /* Frees a process nobody can find any more; process_lock_release calls it outside the lock. */
 void             linux_process_destroy(linux_process_t *process);
-/* The thread takes its own reference to credentials. */
-linux_thread_t  *linux_thread_create(linux_process_t *process, const trap_frame_t *frame, credentials_t *credentials);
+/* Takes a credentials reference and the creator's signal mask; NULL also when the creator's process exits or execs. */
+linux_thread_t  *linux_thread_create(linux_process_t *process, const trap_frame_t *frame, credentials_t *credentials,
+                                     const linux_thread_t *creator);
 /* Installs credentials (a new reference) in the calling thread and drops the old ones (Linux commit_creds). */
 void             linux_credentials_commit(credentials_t *credentials);
 /* Drops the reaped reference (wait4, a failed fork); the memory goes once the last thread is freed too. */

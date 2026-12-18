@@ -2,6 +2,7 @@
 #include "process_lock.h"
 #include "hal/cpu/msr.h"
 #include "sched/sched.h"
+#include "sched/kernel_lock.h"
 #include "mm/physical/pmm.h"
 #include "mm/heap/heap.h"
 #include "compatibility/linux/loader/elf_loader.h"
@@ -105,6 +106,7 @@ static int64_t do_clone(const clone_request_t *request) {
     if ((flags & CLONE_SIGHAND) && (flags & CLONE_CLEAR_SIGHAND)) return -EINVAL;
     if ((flags & NAMESPACE_CLONE_FLAGS) && (flags & CLONE_THREAD)) return -EINVAL;   /* namespaces belong to the whole process here */
     if ((flags & NAMESPACE_CLONE_FLAGS) && !capable(CAP_SYS_ADMIN)) return -EPERM;
+    if (!(flags & CLONE_THREAD)) kernel_lock_acquire();   /* a new process copies state still under the kernel lock */
     linux_process_t *parent = linux_current_process();
     if ((flags & CLONE_PARENT) && parent == linux_init_process()) return -EINVAL;   /* init has no parent to share */
     linux_thread_t *self = linux_current_thread();
@@ -127,17 +129,16 @@ static int64_t do_clone(const clone_request_t *request) {
     trap_frame_t frame = *linux_current_frame();
     frame.rax = 0;
     if (stack) frame.rsp = stack;
-    linux_thread_t *child = linux_thread_create(target, &frame, self->credentials);
+    linux_thread_t *child = linux_thread_create(target, &frame, self->credentials, self);
     if (!child) {
         cgroup_task_uncharge(target);
         if (target != parent) linux_process_release(target);
-        return -ENOMEM;
+        return self->killed || parent->group_exiting ? -EINTR : -ENOMEM;
     }
     thread_t *thread = child->thread;
     __asm__ volatile ("fxsave (%0)" :: "r"(thread->fpu_state) : "memory");
     thread->fs_base = (flags & CLONE_SETTLS) ? tls : sched_current()->fs_base;
     thread->gs_base = sched_current()->gs_base;
-    child->blocked_signals = self->blocked_signals;
     child->no_new_privileges = self->no_new_privileges;
     child->alternate_stack = (flags & CLONE_VM) && !(flags & CLONE_VFORK) ? (stack_t){ .ss_flags = SS_DISABLE }
                                                                          : self->alternate_stack;

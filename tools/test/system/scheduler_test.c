@@ -1692,6 +1692,95 @@ static void test_uts_races(void) {
     report("UTS-RACES", !atomic_load(&uts_torn_reads), detail);
 }
 
+/* ── clone(CLONE_THREAD) and thread exit run without the kernel lock: the cgroup lock covers membership and task counts ── */
+
+#define CGROUP_RACE_ROOT        "/sys/fs/cgroup"
+#define CGROUP_RACE_FIRST       CGROUP_RACE_ROOT "/ocarina-race-first"
+#define CGROUP_RACE_SECOND      CGROUP_RACE_ROOT "/ocarina-race-second"
+#define CGROUP_RACE_SPAWNS      300
+#define CGROUP_RACE_MOVES       1000
+
+static atomic_int cgroup_race_done;
+static atomic_int cgroup_race_failures;
+
+static void *cgroup_race_idle(void *argument) { return argument; }
+
+/* Threads start and end while the process moves, so every clone and exit charges whichever cgroup holds it then. */
+static void *cgroup_race_spawner(void *argument) {
+    (void)argument;
+    for (int round = 0; round < CGROUP_RACE_SPAWNS; round++) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, cgroup_race_idle, NULL) != 0) { atomic_fetch_add(&cgroup_race_failures, 1); continue; }
+        pthread_join(thread, NULL);
+    }
+    return NULL;
+}
+
+static void *cgroup_race_mover(void *argument) {
+    char pid[16];
+    snprintf(pid, sizeof(pid), "%d", (int)getpid());
+    for (int round = 0; round < CGROUP_RACE_MOVES && !atomic_load(&cgroup_race_done); round++)
+        if (!write_text(round % 2 ? CGROUP_RACE_SECOND "/cgroup.procs" : CGROUP_RACE_FIRST "/cgroup.procs", pid))
+            atomic_fetch_add(&cgroup_race_failures, 1);
+    return argument;
+}
+
+static void *cgroup_race_reader(void *argument) {
+    char text[4096];
+    while (!atomic_load(&cgroup_race_done)) {
+        read_text(CGROUP_RACE_FIRST "/cgroup.threads", text, sizeof(text));
+        read_text(CGROUP_RACE_SECOND "/pids.current", text, sizeof(text));
+        read_text("/proc/self/cgroup", text, sizeof(text));
+    }
+    return argument;
+}
+
+/* After the race both cgroups must count no task and hold no process, or the rmdir fails. */
+static int cgroup_race_settled(const char *home) {
+    char procs[PATH_MAX], pid[16], current[32];
+    snprintf(procs, sizeof(procs), "%s%s/cgroup.procs", CGROUP_RACE_ROOT, home);
+    snprintf(pid, sizeof(pid), "%d", (int)getpid());
+    if (!write_text(procs, pid)) return 0;
+    int counted = 0;
+    if (read_text(CGROUP_RACE_FIRST "/pids.current", current, sizeof(current))) counted |= atoi(current);
+    if (read_text(CGROUP_RACE_SECOND "/pids.current", current, sizeof(current))) counted |= atoi(current);
+    int removed = rmdir(CGROUP_RACE_FIRST) == 0;
+    removed &= rmdir(CGROUP_RACE_SECOND) == 0;
+    return !counted && removed;
+}
+
+static void test_cgroup_races(void) {
+    char home[PATH_MAX];
+    if (!read_text("/proc/self/cgroup", home, sizeof(home)) || strncmp(home, "0::", 3)) {
+        report("CGROUP-RACES", 1, "no cgroup2 hierarchy: skipped");
+        return;
+    }
+    home[strcspn(home, "\n")] = '\0';
+    memmove(home, home + 3, strlen(home + 3) + 1);
+    if (strcmp(home, "/") == 0) home[0] = '\0';
+    write_text(CGROUP_RACE_ROOT "/cgroup.subtree_control", "+pids");
+    if (mkdir(CGROUP_RACE_FIRST, 0755) < 0 || mkdir(CGROUP_RACE_SECOND, 0755) < 0) {
+        int reason = errno;
+        rmdir(CGROUP_RACE_FIRST);
+        report("CGROUP-RACES", reason == EACCES || reason == EPERM || reason == EROFS, "cgroup directories not writable: skipped");
+        return;
+    }
+    pthread_t spawners[WORKER_COUNT - 2], mover, reader;
+    pthread_create(&reader, NULL, cgroup_race_reader, NULL);
+    pthread_create(&mover, NULL, cgroup_race_mover, NULL);
+    for (int index = 0; index < WORKER_COUNT - 2; index++) pthread_create(&spawners[index], NULL, cgroup_race_spawner, NULL);
+    for (int index = 0; index < WORKER_COUNT - 2; index++) pthread_join(spawners[index], NULL);
+    atomic_store(&cgroup_race_done, 1);
+    pthread_join(mover, NULL);
+    pthread_join(reader, NULL);
+    int settled = cgroup_race_settled(home);
+    char detail[200];
+    snprintf(detail, sizeof(detail), "%d threads each start and join %d threads while the process moves between two cgroups "
+             "up to %d times; %d failures, counts settled and both removed: %s", WORKER_COUNT - 2, CGROUP_RACE_SPAWNS,
+             CGROUP_RACE_MOVES, atomic_load(&cgroup_race_failures), settled ? "yes" : "no");
+    report("CGROUP-RACES", !atomic_load(&cgroup_race_failures) && settled, detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_cpu_frequency();
@@ -1706,6 +1795,7 @@ int main(int argc, char **argv) {
     test_memory_races();
     test_signal_races();
     test_uts_races();
+    test_cgroup_races();
     test_affinity();
     test_nice();
     test_sleep();

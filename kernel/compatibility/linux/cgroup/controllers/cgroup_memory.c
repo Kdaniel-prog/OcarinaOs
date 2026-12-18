@@ -482,16 +482,16 @@ static void memory_disable(cgroup_t *cgroup) {
 static const cgroup_file_t memory_files[] = {
     { "memory.current",      CGROUP_FILE_NOT_ON_ROOT,                                  current_show,      NULL },
     { "memory.peak",         CGROUP_FILE_NOT_ON_ROOT,                                  peak_show,         NULL },
-    { "memory.min",          CGROUP_FILE_NOT_ON_ROOT,                                  minimum_show,      minimum_write },
-    { "memory.low",          CGROUP_FILE_NOT_ON_ROOT,                                  low_show,          low_write },
-    { "memory.high",         CGROUP_FILE_NOT_ON_ROOT,                                  high_show,         high_write },
-    { "memory.max",          CGROUP_FILE_NOT_ON_ROOT,                                  maximum_show,      maximum_write },
-    { "memory.reclaim",      CGROUP_FILE_NOT_ON_ROOT,                                  NULL,              reclaim_write },
+    { "memory.min",          CGROUP_FILE_NOT_ON_ROOT | CGROUP_FILE_LOCKS_ITSELF,       minimum_show,      minimum_write },
+    { "memory.low",          CGROUP_FILE_NOT_ON_ROOT | CGROUP_FILE_LOCKS_ITSELF,       low_show,          low_write },
+    { "memory.high",         CGROUP_FILE_NOT_ON_ROOT | CGROUP_FILE_LOCKS_ITSELF,       high_show,         high_write },
+    { "memory.max",          CGROUP_FILE_NOT_ON_ROOT | CGROUP_FILE_LOCKS_ITSELF,       maximum_show,      maximum_write },
+    { "memory.reclaim",      CGROUP_FILE_NOT_ON_ROOT | CGROUP_FILE_LOCKS_ITSELF,       NULL,              reclaim_write },
     { "memory.events",       CGROUP_FILE_NOT_ON_ROOT | CGROUP_FILE_NOTIFY(CGROUP_NOTIFY_MEMORY_EVENTS), events_show, NULL },
     { "memory.stat",         CGROUP_FILE_NOT_ON_ROOT,                                  stat_show,         NULL },
-    { "memory.oom.group",    CGROUP_FILE_NOT_ON_ROOT,                                  oom_group_show,    oom_group_write },
+    { "memory.oom.group",    CGROUP_FILE_NOT_ON_ROOT | CGROUP_FILE_LOCKS_ITSELF,       oom_group_show,    oom_group_write },
     { "memory.swap.current", CGROUP_FILE_NOT_ON_ROOT,                                  swap_current_show, NULL },
-    { "memory.swap.max",     CGROUP_FILE_NOT_ON_ROOT,                                  swap_maximum_show, swap_maximum_write },
+    { "memory.swap.max",     CGROUP_FILE_NOT_ON_ROOT | CGROUP_FILE_LOCKS_ITSELF,       swap_maximum_show, swap_maximum_write },
     { "memory.swap.events",  CGROUP_FILE_NOT_ON_ROOT,                                  swap_events_show,  NULL },
 };
 

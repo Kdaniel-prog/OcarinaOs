@@ -49,6 +49,8 @@ static const uint16_t lock_free_syscalls[] = {
     45,  /* recvfrom */
     46,  /* sendmsg */
     47,  /* recvmsg */
+    56,  /* clone */
+    60,  /* exit */
     62,  /* kill */
     63,  /* uname */
     79,  /* getcwd */
@@ -104,6 +106,7 @@ static const uint16_t lock_free_syscalls[] = {
     309, /* getcpu */
     318, /* getrandom */
     332, /* statx */
+    435, /* clone3 */
     439, /* faccessat2 */
     441, /* epoll_pwait2 */
     449, /* futex_waitv */
