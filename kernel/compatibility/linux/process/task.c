@@ -278,6 +278,7 @@ linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t
     if (!thread) { kfree(linux); user_threads_uncharge(credentials->uid); return NULL; }
     memory_set(linux, 0, sizeof(linux_thread_t));
     linux->charged_uid = credentials->uid;
+    thread->starts_without_kernel_lock = 1;
     linux->thread  = thread;
     linux->process = process;
     linux->alternate_stack.ss_flags = SS_DISABLE;

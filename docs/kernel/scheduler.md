@@ -24,10 +24,10 @@ User code runs on all CPUs at once. Kernel code still runs under one **kernel lo
 first step that the Linux, Windows and macOS personalities need, because their tables (fd tables, pipes, sockets, VFS,
 address spaces, `kernel/compatibility/linux/process/wait.c`) have no locks of their own (the PMM, the heap's slab caches and the page cache
 have spinlocks).
-- Taken by `syscall_handle` for every Linux system call that is not lock-free (below; NT and Mach calls never take it), at a CPU exception from ring 3 other
-  than a page fault (`irq.asm`), by a page fault the address-space lock cannot resolve alone (docs/kernel/memory.md,
-  "Address-space lock"), when a new thread starts (`sched_thread_start`) and when an interrupt from ring 3 has a
-  signal to deliver (`sched_user_interrupt_return`).
+- Taken by `syscall_handle` for every Linux system call that is not lock-free (below; NT and Mach calls never take it),
+  by a page fault the address-space lock cannot resolve alone (docs/kernel/memory.md, "Address-space lock"), by
+  io_uring task work on the way to user mode, and when a kernel thread starts (`sched_thread_start`; user threads,
+  NT and Mach threads set `starts_without_kernel_lock`).
 - Dropped at every return to ring 3 (`trap_return` → `scheduler_return_to_user`, `linux_enter_userspace`).
 - It is a sleeping lock with FIFO hand-off: a waiter blocks, and the releaser makes the first waiter the owner before
   it wakes it. `schedule()` drops it across a context switch and takes it back afterwards with the same depth.
@@ -211,7 +211,7 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
     cgroup lock (`OCARINA-SCHED-CGROUP-RACES`). Left: fork, execve, the last thread's exit, wait4, credentials,
     rlimits and `prctl`; terminal and io_uring teardown still need the kernel lock.
 11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path
-    (done: user-mode exceptions enter without the kernel lock).
+    (done: user-mode exceptions enter without the kernel lock, and user, NT and Mach threads start without it).
     Then the kernel lock is deleted.
     11a. ✅ NT and Mach calls run without the kernel lock. They have no shared state of their own (per-process handle
     tables, no named objects or ports yet); files go through the VFS lock, and a read from a file that is not
