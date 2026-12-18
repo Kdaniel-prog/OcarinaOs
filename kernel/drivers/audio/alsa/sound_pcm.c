@@ -400,7 +400,7 @@ static const sound_stream_capabilities_t *pcm_capabilities(const sound_pcm_t *pc
 static int64_t pcm_hw_refine(sound_pcm_t *pcm, uint64_t argument) {
     struct snd_pcm_hw_params params;
     if (copy_from_user(&params, argument, sizeof(params))) return -EFAULT;
-    pcm_constraints_t constraints;
+    pcm_constraints_t constraints = { 0 };
     constraints_read(&constraints, &params);
     if (constraints_refine(pcm_capabilities(pcm), &constraints) != 0) return -EINVAL;
     constraints_write(&constraints, &params, pcm->card);
@@ -451,7 +451,7 @@ static int64_t pcm_hw_params(sound_pcm_t *pcm, uint64_t argument) {
     if (pcm_running(pcm) || pcm->state == SNDRV_PCM_STATE_PAUSED) return -EBADFD;
     struct snd_pcm_hw_params params;
     if (copy_from_user(&params, argument, sizeof(params))) return -EFAULT;
-    pcm_constraints_t choice;
+    pcm_constraints_t choice = { 0 };
     constraints_read(&choice, &params);
     if (constraints_choose(pcm_capabilities(pcm), &choice) != 0 || pcm_geometry_set(pcm, &choice) != 0) return -EINVAL;
     if (!pcm->buffer.virtual_address && !dma_allocate(PCM_BUFFER_PAGES, pcm->card->dma_limit, &pcm->buffer)) return -ENOMEM;
