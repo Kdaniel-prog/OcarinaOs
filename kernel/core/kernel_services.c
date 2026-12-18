@@ -14,13 +14,19 @@
 static volatile uint32_t pending_services = 0;
 static wait_queue_t services_wait_queue = WAIT_QUEUE_INITIALIZER;
 
-thread_t *kernel_thread_start(void (*entry)(void)) {
+static thread_t *thread_start(void (*entry)(void), int lock_free) {
     process_t *process = process_create(PERSONALITY_KERNEL);
     if (!process) return NULL;
     thread_t *thread = thread_create(process, entry);
-    if (thread) sched_add_thread(thread);
+    if (!thread) return NULL;
+    thread->starts_without_kernel_lock = (uint8_t)lock_free;
+    sched_add_thread(thread);
     return thread;
 }
+
+thread_t *kernel_thread_start(void (*entry)(void)) { return thread_start(entry, 0); }
+
+thread_t *kernel_thread_start_lock_free(void (*entry)(void)) { return thread_start(entry, 1); }
 
 void kernel_services_request(uint32_t services) {
     __atomic_or_fetch(&pending_services, services, __ATOMIC_SEQ_CST);

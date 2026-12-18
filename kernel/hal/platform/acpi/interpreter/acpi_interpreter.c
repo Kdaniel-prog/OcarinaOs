@@ -351,7 +351,7 @@ static void enable_linux_host_interfaces(void) {
 }
 
 static void start_work_thread(void) {
-    thread_t *thread = kernel_thread_start(acpi_work_thread);
+    thread_t *thread = kernel_thread_start_lock_free(acpi_work_thread);
     if (thread) sched_set_affinity(thread, ACPI_BOOTSTRAP_CPU_MASK);
 }
 

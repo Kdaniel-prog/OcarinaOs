@@ -113,5 +113,5 @@ static void orderly_power_off_thread(void) {
 void system_power_orderly_off(const char *reason) {
     if (__atomic_exchange_n(&orderly_power_off_started, 1, __ATOMIC_ACQ_REL)) return;
     orderly_power_off_reason = reason;
-    kernel_thread_start(orderly_power_off_thread);
+    kernel_thread_start_lock_free(orderly_power_off_thread);
 }
