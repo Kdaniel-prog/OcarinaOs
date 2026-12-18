@@ -348,7 +348,8 @@ static int drm_node_open(vnode_t *vnode, open_file_t *open_file) {
     return 0;
 }
 
-static vnode_t *drm_node_mmap_redirect(open_file_t *open_file, uint64_t *offset, int *error) {
+static vnode_t *drm_node_mmap_redirect(open_file_t *open_file, uint64_t *offset, uint64_t length, int *error) {
+    (void)length;
     return drm_gem_mmap_redirect(open_file->private_data, offset, error);
 }
 

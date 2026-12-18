@@ -91,7 +91,7 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
     if (device_memory && map_type == MAP_PRIVATE) return -EINVAL;
     if (vn->ops && vn->ops->mmap_redirect) {
         int error = -EINVAL;
-        if (!(vn = vn->ops->mmap_redirect(file, &offset, &error))) return error;
+        if (!(vn = vn->ops->mmap_redirect(file, &offset, length, &error))) return error;
     } else {
         vnode_retain(vn);
     }

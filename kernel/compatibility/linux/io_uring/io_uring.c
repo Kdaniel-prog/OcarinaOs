@@ -54,7 +54,8 @@ static uint64_t ring_memory_page(vnode_t *vnode, uint64_t page_index) {
 }
 
 /* IORING_OFF_SQ_RING and IORING_OFF_CQ_RING map the shared rings (IORING_FEAT_SINGLE_MMAP), IORING_OFF_SQES the entries. */
-static vnode_t *ring_mmap_redirect(open_file_t *file, uint64_t *offset, int *error) {
+static vnode_t *ring_mmap_redirect(open_file_t *file, uint64_t *offset, uint64_t length, int *error) {
+    (void)length;
     io_uring_ring_t *ring = file->private_data;
     switch (*offset & IORING_OFF_MMAP_MASK) {
     case IORING_OFF_SQ_RING:
