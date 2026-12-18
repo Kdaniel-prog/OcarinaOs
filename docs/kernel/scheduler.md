@@ -52,7 +52,9 @@ wake-up permit (`wakeup_pending`), so the block returns at once.
 The calls in `lock_free_syscalls[]` (`kernel/compatibility/linux/syscall.c`) run on every CPU at once, each with the
 locking listed here. Step 10 checks it: 4 threads must make at least 2.5 times the `gettid` calls of one thread
 (`OCARINA-SCHED-SYSCALL-SCALING`; under the kernel lock they make about the same number), and the same for futex
-wakes on a private word (`OCARINA-SCHED-FUTEX-SCALING`). It counts `gettid`, not `clock_gettime`, because an HPET
+wakes on a private word (`OCARINA-SCHED-FUTEX-SCALING`), eventfd and pipe write-read pairs and `epoll_wait` calls on
+each thread's own files (`EVENTFD-`, `PIPE-` and `EPOLL-SCALING`); `OCARINA-SCHED-FILE-RACES` checks that pipe writes
+stay whole, reads race `close` and `dup2` safely and blocked `epoll_wait` callers wake. It counts `gettid`, not `clock_gettime`, because an HPET
 read is an emulated device access that takes QEMU's own global lock.
 
 | Calls | Their own locking |
@@ -62,6 +64,8 @@ read is an emulated device access that takes QEMU's own global lock.
 | `sched_yield` | the run queue locks |
 | `nanosleep`, `clock_nanosleep` | none: the sleep publishes `sleeping` first ("Kicking a thread") |
 | `futex`, `futex_waitv`, `set_robust_list` | a spinlock per hash bucket; a shared word's key reads the region tree under the address-space lock (shared). The priority-inheritance commands take the kernel lock (linux-abi.md, "Futexes") |
+| `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64` | the descriptor lookup ("Files without the kernel lock"); then the file's own lock, or the kernel lock for a file whose operations are not `lock_free` |
+| `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set under the kernel lock |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
@@ -74,6 +78,21 @@ Rules for a lock-free call:
 - **Restarts:** a lock-free call that returns `-EINTR`, `-ERESTARTSYS` or `-ERESTARTNOINTR` always takes the normal
   return path, which restarts it or delivers the signal.
 
+### Files without the kernel lock
+- **Wait queues** (`linux_wait_queue_t`) have a spinlock taken with interrupts off; wake functions run under it, so
+  they never sleep. An entry marked `needs_kernel_lock` (io_uring's poll hooks) is left to the services thread when the
+  waker does not hold the kernel lock: the whole queue is woken again there. A sleeper whose waker may run without the
+  kernel lock queues itself before it checks its condition (`linux_wait_queue_sleep_unless`, or a poll set).
+- **Descriptor lookups**: `fd_get_call_reference` reads `process->files` under `files_lock` (so `close_range`'s unshare
+  cannot free the table under it) and the slot under the table's spinlock, and takes a reference. Calls that change
+  the table still hold the kernel lock as well, so code under the kernel lock may keep using `fd_get` without a
+  reference.
+- **Open files**: the reference count is atomic; the last release takes the kernel lock for the teardown (record locks,
+  epoll interests, driver `release`).
+- **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
+  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll. Every other file takes the kernel lock in the
+  lookup, until its stage converts it.
+
 ### Removing the kernel lock (KLOCK-1)
 Each stage moves a group of calls to their own locks, keeps `make test` green and extends the scaling check:
 1. ✅ Dispatch per call, lock-free time and identity calls, `clock_lock`, the step-10 scaling check.
@@ -84,7 +103,9 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    copy-on-write and device-memory page faults run without the kernel lock on every CPU at once; step 10 checks that 4
    threads fault at least twice the pages per second of one (`OCARINA-SCHED-FAULT-SCALING`). `mmap` and the other
    calls that change the region tree still take the kernel lock too, until stage 5 makes the fd table safe.
-5. Files: a lock per fd table; pipes, eventfd, epoll, timerfd and sockets get a lock each.
+5. Files: a lock per fd table; pipes, eventfd, epoll, timerfd and sockets get a lock each. 🟡 Done: wait-queue
+   locks, the descriptor lookup, pipes, eventfd, timerfd, epoll ("Files without the kernel lock"). Left: AF_UNIX and
+   AF_INET sockets (`sendmsg`, `recvmsg`), `close` and `dup`.
 6. The VFS and the file systems: dentry cache, vnodes, mounts and the page cache.
 7. Device files: DRM, ALSA and evdev ioctls.
 8. Processes and signals: fork, exec, exit, wait and signal delivery; then the kernel lock is deleted.

@@ -148,6 +148,8 @@ Descriptors must stay below the `RLIMIT_NOFILE` soft limit: `open`/`dup`/`eventf
 table size, as on Linux. The defaults are 1024 (soft, safe for `select`) and 524288 (hard, systemd's default, which
 Proton's esync checks for); the hard limit can go up to `nr_open` = 1048576 (`EPERM` above it, and raising it needs
 uid 0). Test: `OCARINA-ABI-FD-LIMIT-OK` (100,000 eventfds, a high `dup2`, `fork` of the grown table).
+A spinlock per table lets `read`, `write`, `poll` and `epoll_wait` look descriptors up without the kernel lock; a grown
+block is swapped in under it and the old one freed afterwards ([scheduler.md](scheduler.md#files-without-the-kernel-lock)).
 
 ## ntsync
 `/dev/ntsync` implements the Linux 6.14 UAPI (`include/uapi/linux/ntsync.h`) that Wine 10 and Proton use for NT
@@ -377,6 +379,7 @@ timeouts still count in 10 ms ticks.
   events)` runs every non-exclusive entry and stops at the first exclusive one that woke (Linux wake-one). A thread
   sleeping on one queue uses the entry embedded in `linux_thread_t`; `linux_wait_queue_sleep` returns `WAIT_WOKEN`,
   `WAIT_INTERRUPTED` (a signal is pending) or `WAIT_TIMED_OUT`. Futexes, `wait4` and vfork use their own queues.
+  Each queue has a spinlock, and wake callbacks run under it ([scheduler.md](scheduler.md#files-without-the-kernel-lock)).
 - **Per-object queues.** Every pollable object owns its queues and wakes them with the events that changed: pipes
   (readers and writers), AF_UNIX endpoints, AF_INET sockets (woken by a TCP notify hook in the network thread),
   eventfd, timerfd (a kernel timer event), epoll instances, evdev devices, DRM clients, ALSA PCM streams and the ALSA
@@ -399,11 +402,16 @@ timeouts still count in 10 ms ticks.
   to the tail, edge-triggered ones wait for the next callback, `EPOLLONESHOT` ones are disabled until
   `EPOLL_CTL_MOD`, and `EPOLLEXCLUSIVE` hooks are exclusive entries (only allowed with `EPOLL_CTL_ADD`, not on epoll
   files, `EINVAL` for `MOD`). An epoll file is readable when an interest on its ready list is ready; nesting is
-  limited to 4 levels and loops give `ELOOP`.
+  limited to 4 levels and loops give `ELOOP`. Locking (Linux `ep->mtx` and `ep->lock`): a sleeping mutex per instance
+  serializes `epoll_ctl`, scans and polls of the epoll file; a spinlock guards the ready list and the flags the
+  callback reads. A watched file's last release takes the mutex of each instance that watches it, holding a reference
+  on the instance so it outlives the wait, and looks the interest up again once the mutex is held.
+- **Pipes** keep their 16 KiB ring under a sleeping mutex; `poll` reads the count without it. A write of at most
+  `PIPE_BUF` (4096) bytes goes in whole or waits for room, so it never interleaves with another writer's.
 
 **Unifying with platform wait queues.** The platform `wait_queue_t` (`kernel/sched/sched.h`, see
 [drivers/platform.md](../drivers/platform.md)) checks a condition under its own spinlock and cannot time out or be
-interrupted. `wait.c` needs no lock of its own today because every caller holds the kernel lock. When it gains a deadline and a "signal pending" check, `linux_wait_queue_t` can become a thin wrapper:
+interrupted. When it gains a deadline and a "signal pending" check, `linux_wait_queue_t` can become a thin wrapper:
 `linux_wait_queue_sleep` would call `wait_queue_wait` with a condition that reads `entry->woken` or the pending signal
 mask.
 
