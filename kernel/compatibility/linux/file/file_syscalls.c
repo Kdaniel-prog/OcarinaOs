@@ -186,6 +186,50 @@ static int64_t vector_import(uint64_t vector_address, uint64_t count, struct iov
     return 0;
 }
 
+/* The iovecs of one readv or writev as transfer memory, so a whole_vectors file sees them as one buffer. */
+typedef struct {
+    const struct iovec *vector;
+    uint64_t            count;
+} vector_memory_t;
+
+typedef struct {
+    void    *kernel;
+    uint64_t count;
+    int      to_user;   /* the direction */
+} vector_copy_t;
+
+/* Walks to the segment holding position, then copies segment by segment. */
+static int vector_memory_copy(const vector_memory_t *memory, uint64_t position, vector_copy_t copy) {
+    uint8_t *bytes = copy.kernel;
+    uint64_t count = copy.count;
+    for (uint64_t index = 0; index < memory->count && count; index++) {
+        uint64_t length = memory->vector[index].iov_len;
+        if (position >= length) { position -= length; continue; }
+        uint64_t chunk = length - position < count ? length - position : count;
+        uint64_t user = memory->vector[index].iov_base + position;
+        if ((copy.to_user ? copy_to_user(user, bytes, chunk) : copy_from_user(bytes, user, chunk)) < 0) return -EFAULT;
+        bytes += chunk;
+        count -= chunk;
+        position = 0;
+    }
+    return count ? -EFAULT : 0;
+}
+
+static int vector_copy_out(const void *context, uint64_t position, const void *source, uint64_t count) {
+    return vector_memory_copy(context, position, (vector_copy_t){ (void *)source, count, 1 });
+}
+
+static int vector_copy_in(const void *context, uint64_t position, void *destination, uint64_t count) {
+    return vector_memory_copy(context, position, (vector_copy_t){ destination, count, 0 });
+}
+
+static int64_t vector_transfer_whole(open_file_t *file, vector_request_t *request, const struct iovec *vector) {
+    vector_memory_t vectors = { vector, request->count };
+    transfer_memory_t memory = { vector_copy_out, vector_copy_in, &vectors };
+    return request->writing ? open_file_write_memory(file, &memory, request->requested, request->offset)
+                            : open_file_read_memory(file, &memory, request->requested, request->offset);
+}
+
 int64_t open_file_vector_transfer(open_file_t *file, vector_request_t *request) {
     int allowed = request->writing ? file_write_allowed(file) : file_read_allowed(file);
     if (allowed < 0) return allowed;
@@ -197,6 +241,11 @@ int64_t open_file_vector_transfer(open_file_t *file, vector_request_t *request) 
     int64_t total = vector_import(request->vector_address, request->count, vector);
     request->requested = 0;
     for (uint64_t index = 0; total >= 0 && index < request->count; index++) request->requested += vector[index].iov_len;
+    if (total >= 0 && file->operations && file->operations->whole_vectors) {
+        total = vector_transfer_whole(file, request, vector);
+        kfree(vector);
+        return total;
+    }
     for (uint64_t index = 0; total >= 0 && index < request->count; index++) {
         if (!vector[index].iov_len) continue;
         int64_t offset = request->offset < 0 ? -1 : request->offset + total;

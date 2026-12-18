@@ -18,6 +18,7 @@ typedef struct file_operations {
     int64_t  (*ioctl)(struct open_file *file, uint64_t request, uint64_t argument);
     void     (*release)(struct open_file *file);
     int        lock_free;   /* read, write and poll take their own locks, not the kernel lock (docs/kernel/scheduler.md, KLOCK-1) */
+    int        whole_vectors;   /* readv and writev make one read or write of all the iovecs, as Linux read_iter/write_iter */
 } file_operations_t;
 
 typedef struct open_file {

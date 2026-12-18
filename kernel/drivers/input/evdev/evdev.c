@@ -209,13 +209,12 @@ static void evdev_release(vnode_t *vnode) {
     if (vnode_release_finish(vnode) && vnode->link_count == 0) evdev_free(vnode->private);
 }
 
-/* Never blocks: readers poll() first, as libevdev and the compositor do. */
+/* Never blocks (readers poll first); after unplug the queued key releases are read before -ENODEV (docs/drivers/input.md). */
 static int64_t evdev_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
     (void)offset;
     evdev_device_t *device = vnode->private;
-    if (device->gone) return -ENODEV;
     if (length < sizeof(input_event_t)) return -EINVAL;
-    if (device->ring_head == device->ring_tail) return -EAGAIN;
+    if (device->ring_head == device->ring_tail) return device->gone ? -ENODEV : -EAGAIN;
     uint64_t copied = 0;
     while (device->ring_head != device->ring_tail && copied + sizeof(input_event_t) <= length) {
         bytes_copy((uint8_t *)buffer + copied, &device->ring[device->ring_head], sizeof(input_event_t));
@@ -228,8 +227,8 @@ static int64_t evdev_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_
 static int evdev_poll(vnode_t *vnode, int events, poll_table_t *table) {
     evdev_device_t *device = vnode->private;
     poll_wait(table, &device->queue);
-    if (device->gone) return POLLERR | POLLHUP;
-    return (events & POLLIN) && device->ring_head != device->ring_tail ? POLLIN : 0;
+    int readable = (events & POLLIN) && device->ring_head != device->ring_tail ? POLLIN : 0;
+    return device->gone ? readable | POLLERR | POLLHUP : readable;
 }
 
 /* Copies a bitmap or string reply, truncated to the caller's buffer; returns the bytes copied. */
