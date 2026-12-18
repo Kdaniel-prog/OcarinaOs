@@ -77,7 +77,7 @@ typedef enum { MEMORY_EVENT_LOW, MEMORY_EVENT_HIGH, MEMORY_EVENT_MAXIMUM, MEMORY
 
 /* memory controller, in pages. Counters are atomic and include the descendants; they run for every cgroup but the root, limits only while the controller is enabled. */
 typedef struct cgroup_memory {
-    uint32_t  owner;                         /* the id recorded in the frames charged to this cgroup (kernel/mm/page_owner.h) */
+    uint32_t  owner;                         /* the id recorded in the frames charged to this cgroup (kernel/mm/physical/page_owner.h) */
     uint64_t  usage, peak, anonymous, file;  /* memory.current, memory.peak, memory.stat anon and file */
     uint64_t  swap_usage;                    /* memory.swap.current */
     uint64_t  own_charges;                   /* pages and swap slots charged to this cgroup itself: a removed cgroup stays until they are gone */

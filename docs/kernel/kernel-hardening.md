@@ -5,7 +5,7 @@ users and capabilities, file permissions, and the related tests. Tickets: SEC-1 
 
 ## User memory (SEC-2)
 Kernel code never dereferences a user pointer. Every read or write of user memory goes through the helpers in
-`kernel/mm/user_memory.h`:
+`kernel/mm/virtual/user_memory.h`:
 
 | Function | Returns |
 |----------|---------|
@@ -22,7 +22,7 @@ Linux syscall helpers built on top: `linux_copy_path_from_user` (`-EFAULT`, `-EN
 path) and `linux_resolve_path(dirfd, user_path, out)` in `kernel/compatibility/linux/process/task.c`.
 
 ### How a fault becomes `-EFAULT`
-1. `kernel/mm/user_memory.c` rejects ranges that wrap or reach `USER_SPACE_END` (`0x7FFFFFFFF000`, Linux's
+1. `kernel/mm/virtual/user_memory.c` rejects ranges that wrap or reach `USER_SPACE_END` (`0x7FFFFFFFF000`, Linux's
    `TASK_SIZE_MAX`: the last canonical page is never user memory, so kernel and non-canonical addresses never reach the
    copy).
 2. The copy itself runs in `kernel/arch/x86_64/user_copy.asm` (`rep movsb`, `rep stosb`, a byte loop for strings). Each
@@ -104,7 +104,7 @@ The NT personality only runs small PE tools (Windows games use Wine on the Linux
   kernel half of its page map.
 
 ## Kernel page tables (SEC-3)
-- **Limine base revision 3** (`kernel/hal/platform/limine_requests.c`; `kmain` stops if the bootloader does not honour it):
+- **Limine base revision 3** (`kernel/hal/platform/limine/limine_requests.c`; `kmain` stops if the bootloader does not honour it):
   no lower-half identity map, and the HHDM covers only usable RAM, bootloader-reclaimable memory, the kernel and
   modules, and framebuffers. Firmware tables are mapped on demand with `vmm_map_firmware_memory` (read-only, NX); ACPI
   uses it for the RSDP (a physical address in revision 3) and every table.
@@ -122,13 +122,13 @@ The NT personality only runs small PE tools (Windows games use Wine on the Linux
 
 ## Random numbers (SEC-5)
 `kernel/lib/crypto/random.c` follows the design of Linux `drivers/char/random.c` (5.17+):
-- **Input pool**: a BLAKE2s-256 hash (`kernel/lib/crypto/blake2s.c`, RFC 7693) that absorbs every input with a credited
+- **Input pool**: a BLAKE2s-256 hash (`kernel/lib/crypto/primitives/blake2s.c`, RFC 7693) that absorbs every input with a credited
   number of entropy bits. Sources: RDSEED (or RDRAND) at boot and at every reseed, 256 bits credited when the CPU
   gives four 64-bit words; every device interrupt (`interrupt_dispatch` mixes the cycle counter and vector into a
   per-CPU fast pool with one SipHash round and credits 1 bit per 64 interrupts); hardware RNGs (virtio-rng through
   the Linux driver shim, full credit like Linux hwrng quality 1000); timer jitter while a reader waits; writes to
   `/dev/random` or `/dev/urandom` (no credit).
-- **Generator**: a ChaCha20 key (`kernel/lib/crypto/chacha20.c`, RFC 8439). Once 256 bits are credited the key is derived
+- **Generator**: a ChaCha20 key (`kernel/lib/crypto/primitives/chacha20.c`, RFC 8439). Once 256 bits are credited the key is derived
   as BLAKE2s(old key, pool digest) and the generator counts as seeded (`[RANDOM] generator seeded with 256 bits of
   entropy`); after that it reseeds at most once a minute when used. Every request takes one ChaCha20 block: the first
   32 bytes replace the key (fast key erasure, so earlier output cannot be recovered from a later key), the other 32
@@ -148,7 +148,7 @@ brk start, with Linux's entropy. The table and the `ADDR_NO_RANDOMIZE` opt-out a
 [linux-abi.md](linux-abi.md#memory). Static non-PIE programs keep their code at the link address, as on Linux.
 
 ## Kernel stacks (SEC-7)
-- **Guard pages**: every thread's 16 KiB kernel stack comes from `kernel/mm/kernel_stack.c`, a range of its own at
+- **Guard pages**: every thread's 16 KiB kernel stack comes from `kernel/mm/virtual/kernel_stack.c`, a range of its own at
   `0xFFFFFE0000000000` (PML4 entry 508, reserved before the first page map copies the kernel half). Each 32 KiB slot is
   16 KiB of unmapped guard pages below 16 KiB of stack, built from single pages (no contiguous allocation). The FXSAVE
   area moved from the bottom of the stack into `thread_t`. Stack addresses are not in the HHDM, so `virt_to_phys` on a
@@ -163,7 +163,7 @@ brk start, with Linux's entropy. The table and the `ADDR_NO_RANDOMIZE` opt-out a
   personality hook and panic ([crash-capture.md](crash-capture.md#panic)); an NMI sent to stop the CPUs for a panic
   or kexec parks its CPU instead.
 - **Stack protector**: the kernel and the Linux shim build with `-fstack-protector-strong
-  -mstack-protector-guard=global`. `kernel/core/stack_protector.c` seeds `__stack_chk_guard` from the random generator
+  -mstack-protector-guard=global`. `kernel/core/panic/stack_protector.c` seeds `__stack_chk_guard` from the random generator
   in `kmain` (marked `no_stack_protector`, it is the only function live at that moment) before any other thread
   exists; `__stack_chk_fail` prints `[EXCEPTION] stack protector: kernel stack corrupted, return address …` and panics.
   The ticket asked for a per-CPU canary; one global value is used because threads migrate between CPUs in the middle
@@ -193,7 +193,7 @@ The bootstrap CPU prints what it enabled, for example `[CPU] SMEP SMAP UMIP on`,
 `[CPU] no SMEP, SMAP or UMIP on this CPU`.
 
 ## Credentials (SEC-8)
-`kernel/compatibility/linux/process/credentials.c` follows Linux `struct cred`: real, effective, saved and filesystem UID and GID, the
+`kernel/compatibility/linux/process/credentials/credentials.c` follows Linux `struct cred`: real, effective, saved and filesystem UID and GID, the
 supplementary groups (sorted with heap sort, searched with binary search, shared by reference count), the five
 capability sets (inheritable, permitted, effective, bounding, ambient; capabilities 0 to 40 like Linux 6.x) and the
 securebits. Credentials belong to a thread (`linux_thread_t.credentials`, Linux `task->cred`), are shared with
@@ -202,7 +202,7 @@ reference counts, and never change once installed: a change copies them, edits t
 threads with its `SIGSETXID` broadcast, as on Linux. init starts as root with every capability, and children inherit
 their creator's credentials.
 
-- **IDs** (`kernel/compatibility/linux/process/credential_syscalls.c`, Linux `kernel/sys.c`): `setuid`, `setgid`, `setreuid`, `setregid`,
+- **IDs** (`kernel/compatibility/linux/process/credentials/credential_syscalls.c`, Linux `kernel/sys.c`): `setuid`, `setgid`, `setreuid`, `setregid`,
   `setresuid`, `setresgid`, `setfsuid`, `setfsgid`, `setgroups`/`getgroups` with Linux's rules: without `CAP_SETUID`
   (`CAP_SETGID`) a process may only pick one of its current real, effective or saved IDs; `-1` keeps an ID;
   `setuid(-1)` is `EINVAL`; `setfsuid` returns the old value either way; `setgroups` needs `CAP_SETGID` (`EPERM`) and at
@@ -238,7 +238,7 @@ their creator's credentials.
 
 ## File permissions (SEC-9)
 The VFS asks a policy hook (`vfs_access_control_t` in `kernel/vfs/vfs.h`); the Linux personality installs
-`kernel/compatibility/linux/file/file_permissions.c`. Kernel threads have no Linux thread and pass every check.
+`kernel/compatibility/linux/file/access/file_permissions.c`. Kernel threads have no Linux thread and pass every check.
 - **Checks (Linux `generic_permission`):** the owner, group or other bits by fsuid, fsgid and the supplementary groups;
   then `CAP_DAC_READ_SEARCH` (read files, read and search directories) and `CAP_DAC_OVERRIDE` (everything, but a file
   must have at least one execute bit to run). The path walk needs search (`x`) on every directory; `open` the access
@@ -258,7 +258,7 @@ The VFS asks a policy hook (`vfs_access_control_t` in `kernel/vfs/vfs.h`); the L
   carries `VNODE_FLAG_MODE_SET`. FAT, exFAT and NTFS have no owners: everything is root's, files `0755` (`0555`
   read-only or on NTFS), and `chmod`/`chown` give `EPERM`, like the Linux drivers with default mount options.
   AF_UNIX socket paths live in a kernel namespace, not in the filesystem, so `bind`/`connect` have no file checks.
-- **Device nodes:** fixed group IDs (`kernel/vfs/pseudo_filesystems/ramfs.h`): `audio` 29 and `video` 44 as in Debian, `input` 101,
+- **Device nodes:** fixed group IDs (`kernel/vfs/pseudo_filesystems/ramfs/ramfs.h`): `audio` 29 and `video` 44 as in Debian, `input` 101,
   `render` 102. `/dev/input/event*` `0660 root:input`, `/dev/fb0` and `/dev/dri/card0` `0660 root:video`,
   `/dev/dri/renderD128` `0666 root:render`, `/dev/snd/*` `0660 root:audio`; `/dev/null`, `zero`, `random`, `urandom`
   stay `0666`. `/dev/shm` is `01777`; its objects belong to their creator with mode `0600`, and all of them together

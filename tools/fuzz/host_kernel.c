@@ -2,9 +2,12 @@
 #include "core/kernel_services.h"
 #include "compatibility/linux/process/task.h"
 #include "sched/sched.h"
-#include "vfs/page_cache.h"
-#include "vfs/pseudo_filesystems/procfs.h"
+#include "vfs/cache/page_cache.h"
+#include "vfs/pseudo_filesystems/procfs/procfs.h"
 #include "hal/platform/serial.h"
+#include "hal/platform/time/system_timer.h"
+#include "block/block.h"
+#include "device/device.h"
 
 void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context) {
     (void)queue;
@@ -65,7 +68,7 @@ int vnode_release_finish(vnode_t *vnode) {
 }
 
 /* No threads on the host: ext4 commits only when the fuzzed mount itself commits. */
-void kernel_thread_start(void (*entry)(void)) { (void)entry; }
+struct thread *kernel_thread_start(void (*entry)(void)) { (void)entry; return NULL; }
 
 void sched_sleep_until(uint64_t deadline_tick) { (void)deadline_tick; }
 
@@ -76,3 +79,15 @@ vnode_t *procfs_create_file(const char *directory, const char *name, vnode_ops_t
     (void)private_data;
     return NULL;
 }
+
+uint64_t system_timer_nanoseconds(void) { return 0; }
+
+void block_device_model_add(block_device_t *device) { (void)device; }
+
+void block_device_model_remove(block_device_t *device) { (void)device; }
+
+void device_retain(device_t *device) { (void)device; }
+
+void device_release(device_t *device) { (void)device; }
+
+void procfs_remove(const char *directory, const char *name) { (void)directory; (void)name; }

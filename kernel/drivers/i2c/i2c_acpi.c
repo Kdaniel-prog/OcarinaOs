@@ -1,6 +1,6 @@
 /* kernel/drivers/i2c/i2c_acpi.c — ACPI I2cSerialBus connections grouped by controller, like Linux drivers/i2c/i2c-core-acpi.c (see docs/drivers/i2c.md). */
 #include "i2c_acpi.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include "lib/memory.h"
 #include "lib/text/text.h"
 #include "hal/platform/serial.h"

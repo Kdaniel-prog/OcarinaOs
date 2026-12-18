@@ -2,7 +2,7 @@
 #include "lib/crypto/random.h"
 #include "elf.h"
 #include "compatibility/linux/process/task.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include <stddef.h>
 
 #define PROGRAM_HEADER_LIMIT   64

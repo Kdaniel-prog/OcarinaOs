@@ -65,7 +65,7 @@ the last entry returned (plus 2, after `.` and `..`), so unlinking or creating n
 skips or repeats a surviving entry, as on Linux.
 
 ### Change notification (`kernel/vfs/notify.c`)
-inotify (`kernel/compatibility/linux/file/inotify.c`) rests on a generic watch layer in the VFS, in the style of Linux fsnotify. A watch is
+inotify (`kernel/compatibility/linux/file/inotify/inotify.c`) rests on a generic watch layer in the VFS, in the style of Linux fsnotify. A watch is
 attached to a vnode (`vfs_notify_watch_attach`); the vnodes with watches live in an AVL tree keyed by address, so an
 operation on a vnode nobody watches costs one tree lookup (and none while no watch exists). `vfs_create`, `vfs_unlink`,
 `vfs_rename`, `vfs_symlink`, `vfs_truncate` and `vfs_set_attributes` raise `CREATE`, `DELETE`, `MOVED_FROM`/`MOVED_TO` (one

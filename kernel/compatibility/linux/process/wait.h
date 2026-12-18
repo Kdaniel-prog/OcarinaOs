@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "hal/cpu/spinlock.h"
 /* Wait queues and poll tables for the Linux personality; see docs/kernel/linux-abi.md ("Blocking"). */
 
 struct thread;
@@ -15,11 +16,14 @@ typedef struct linux_wait_entry {
     linux_wake_function_t    wake;
     int                      woken;
     int                      exclusive;  /* EPOLLEXCLUSIVE: only the first exclusive entry that wakes is woken */
+    int                      needs_kernel_lock;   /* wake runs under the kernel lock: a waker without it defers the queue */
     struct linux_wait_entry *next;
     struct linux_wait_entry *previous;
 } linux_wait_entry_t;
 
+/* lock (interrupts off) guards the entries; wake functions run under it, so they must not sleep. */
 typedef struct linux_wait_queue {
+    spinlock_t               lock;
     linux_wait_entry_t      *head;            /* non-exclusive entries first, exclusive ones at the tail */
     linux_wait_entry_t      *tail;
     struct linux_wait_queue *deferred_next;   /* on the list the services thread wakes */
@@ -36,6 +40,8 @@ int  linux_sleep_until(uint64_t deadline);
 /* The same with a tick_count deadline (10 ms units). */
 int  linux_sleep(uint64_t deadline_tick);
 int  linux_wait_queue_sleep(linux_wait_queue_t *queue, uint64_t deadline_tick);
+/* Queues the caller first, then sleeps unless ready(context): a wake-up between the check and the sleep is not lost. */
+int  linux_wait_queue_sleep_unless(linux_wait_queue_t *queue, uint64_t deadline_tick, int (*ready)(void *context), void *context);
 /* One sleep that only a wake-up or a fatal signal ends (Linux TASK_KILLABLE: vfork, execve); WAIT_INTERRUPTED once a kill is pending. */
 int  linux_wait_queue_sleep_killable(linux_wait_queue_t *queue);
 

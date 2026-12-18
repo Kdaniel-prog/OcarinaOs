@@ -1,13 +1,13 @@
 /* kernel/mm/reclaim/reclaim.c — watermarks, a reclaim thread that sleeps on a wait queue, direct reclaim (see docs/kernel/memory.md). */
 #include "reclaim.h"
-#include "mm/pmm.h"
-#include "vfs/page_cache.h"
+#include "mm/physical/pmm.h"
+#include "vfs/cache/page_cache.h"
 #include "sched/sched.h"
 #include "hal/platform/serial.h"
 #include "core/kernel_services.h"
 #include "pressure.h"
-#include "swap.h"
-#include "mm/page_owner.h"
+#include "mm/reclaim/swap/swap.h"
+#include "mm/physical/page_owner.h"
 
 #define KILOBYTES_PER_PAGE             4
 #define MINIMUM_FREE_KILOBYTES_LOWEST  128        /* Linux min_free_kbytes bounds */

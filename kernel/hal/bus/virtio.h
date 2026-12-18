@@ -2,7 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "pci.h"
-#include "mm/dma.h"
+#include "mm/physical/dma.h"
 
 #define VIRTIO_PCI_VENDOR           0x1AF4
 

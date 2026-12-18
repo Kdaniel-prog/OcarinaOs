@@ -1,7 +1,7 @@
 /* kernel/net/ipv6/ipv6_route.c — IPv6 routes with lazy expiry; local addresses route through lo (see docs/kernel/network-stack.md, "IPv6"). */
 #include "ipv6_route.h"
 #include "ipv6.h"
-#include "addrconf.h"
+#include "net/ipv6/addrconf/addrconf.h"
 #include "compatibility/linux/linux_uapi.h"
 
 static ipv6_route_t routes[IPV6_ROUTE_MAXIMUM];

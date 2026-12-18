@@ -2,9 +2,9 @@
 #include "block.h"
 #include "partition.h"
 #include "lib/memory.h"
-#include "lib/sleep_lock.h"
-#include "mm/dma.h"
-#include "mm/heap.h"
+#include "lib/locks/sleep_lock.h"
+#include "mm/physical/dma.h"
+#include "mm/heap/heap.h"
 #include "hal/platform/serial.h"
 #include "hal/platform/time/system_timer.h"
 #include <stddef.h>

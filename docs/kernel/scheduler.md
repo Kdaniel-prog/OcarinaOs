@@ -5,7 +5,7 @@ without a periodic tick, and the lock order. Code: `kernel/sched/` (scheduler, k
 tree), `kernel/hal/cpu/` (per-CPU setup, SMP bring-up, LAPIC, TLB shootdown), `kernel/hal/platform/` (clock, PIT, HPET, CMOS RTC).
 
 ## Per-CPU state
-Every CPU has a `per_cpu_t` (`kernel/hal/cpu/per_cpu.h`) in `per_cpu_blocks[]`, reached through `MSR_GS_BASE` (kernel) and
+Every CPU has a `per_cpu_t` (`kernel/hal/cpu/smp/per_cpu.h`) in `per_cpu_blocks[]`, reached through `MSR_GS_BASE` (kernel) and
 `swapgs` on every ring-3 entry and exit. It holds the syscall stack slots, the current thread, the reschedule flag, the
 idle flag and the active page map. `cpu_initialize_current(index)` (`kernel/hal/cpu/cpu.c`) does the same setup on the
 bootstrap CPU and on every application processor (AP): EFER.SCE/NXE, CR4.OSFXSR, its own GDT + TSS, the IDT, GS base,
@@ -15,7 +15,7 @@ interrupt stacks (IST 1-3, guarded kernel stacks) for #DF, NMI and #MC, see [ker
 are set by `local_apic_initialize_application_processor()` and the LAPIC timer by
 `system_timer_initialize_application_processor()`.
 
-APs are started by Limine (`kernel/hal/cpu/smp.c`). Each AP runs the per-CPU setup, sets its bit in `per_cpu_online_mask`,
+APs are started by Limine (`kernel/hal/cpu/smp/smp.c`). Each AP runs the per-CPU setup, sets its bit in `per_cpu_online_mask`,
 sends the bootstrap CPU a reschedule IPI and enters `sched_idle()`. The bootstrap CPU waits in `hlt` (woken by those
 IPIs or a 1 s one-shot timer) and prints `[SMP] N CPUs online, threads run on all of them`.
 
@@ -52,7 +52,9 @@ wake-up permit (`wakeup_pending`), so the block returns at once.
 The calls in `lock_free_syscalls[]` (`kernel/compatibility/linux/syscall.c`) run on every CPU at once, each with the
 locking listed here. Step 10 checks it: 4 threads must make at least 2.5 times the `gettid` calls of one thread
 (`OCARINA-SCHED-SYSCALL-SCALING`; under the kernel lock they make about the same number), and the same for futex
-wakes on a private word (`OCARINA-SCHED-FUTEX-SCALING`). It counts `gettid`, not `clock_gettime`, because an HPET
+wakes on a private word (`OCARINA-SCHED-FUTEX-SCALING`), eventfd and pipe write-read pairs and `epoll_wait` calls on
+each thread's own files (`EVENTFD-`, `PIPE-` and `EPOLL-SCALING`); `OCARINA-SCHED-FILE-RACES` checks that pipe writes
+stay whole, reads race `close` and `dup2` safely and blocked `epoll_wait` callers wake. It counts `gettid`, not `clock_gettime`, because an HPET
 read is an emulated device access that takes QEMU's own global lock.
 
 | Calls | Their own locking |
@@ -62,6 +64,10 @@ read is an emulated device access that takes QEMU's own global lock.
 | `sched_yield` | the run queue locks |
 | `nanosleep`, `clock_nanosleep` | none: the sleep publishes `sleeping` first ("Kicking a thread") |
 | `futex`, `futex_waitv`, `set_robust_list` | a spinlock per hash bucket; a shared word's key reads the region tree under the address-space lock (shared). The priority-inheritance commands take the kernel lock (linux-abi.md, "Futexes") |
+| `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64` | the descriptor lookup ("Files without the kernel lock"); then the file's own lock, or the kernel lock for a file whose operations are not `lock_free` |
+| `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set under the kernel lock |
+| `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
+| `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex (linux-abi.md, "Sockets"). Other socket families take the kernel lock |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
@@ -74,6 +80,27 @@ Rules for a lock-free call:
 - **Restarts:** a lock-free call that returns `-EINTR`, `-ERESTARTSYS` or `-ERESTARTNOINTR` always takes the normal
   return path, which restarts it or delivers the signal.
 
+### Files without the kernel lock
+- **Wait queues** (`linux_wait_queue_t`) have a spinlock taken with interrupts off; wake functions run under it, so
+  they never sleep. An entry marked `needs_kernel_lock` (io_uring's poll hooks) is left to the services thread when the
+  waker does not hold the kernel lock: the whole queue is woken again there. A sleeper whose waker may run without the
+  kernel lock queues itself before it checks its condition (`linux_wait_queue_sleep_unless`, or a poll set).
+- **Descriptor lookups**: `fd_get_call_reference` reads `process->files` under `files_lock` (so `close_range`'s unshare
+  cannot free the table under it) and the slot under the table's spinlock, and takes a reference.
+- **Descriptor tables**: every slot and bitmap change runs under the table's spinlock; growing swaps the block while
+  also holding the kernel lock, so code under the kernel lock still reads the table with `fd_get` and no reference.
+  `close` and `dup` reference the table itself (`fd_table_current_reference`); `close` takes the kernel lock for POSIX
+  record locks only in a table that ever held one (`posix_locks_used`, set before the first lock like Linux's per-inode
+  `i_flctx` test; a fence pairs with `F_SETLK`'s check that the descriptor is still open), so a compositor's `flock`
+  on its socket lock file does not slow every other process's `close`.
+- **Open files and tables**: the reference counts are atomic, and the last reference is dropped only under the kernel
+  lock (Linux `refcount_dec_and_lock`). Code under the kernel lock that finds a file in a table may therefore still
+  retain it: no other CPU can free it meanwhile. The teardown (record locks, epoll interests, driver `release`) runs
+  under the kernel lock.
+- **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
+  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, AF_UNIX sockets (a mutex per connection).
+  Every other file takes the kernel lock in the lookup, until its stage converts it.
+
 ### Removing the kernel lock (KLOCK-1)
 Each stage moves a group of calls to their own locks, keeps `make test` green and extends the scaling check:
 1. ✅ Dispatch per call, lock-free time and identity calls, `clock_lock`, the step-10 scaling check.
@@ -84,7 +111,10 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    copy-on-write and device-memory page faults run without the kernel lock on every CPU at once; step 10 checks that 4
    threads fault at least twice the pages per second of one (`OCARINA-SCHED-FAULT-SCALING`). `mmap` and the other
    calls that change the region tree still take the kernel lock too, until stage 5 makes the fd table safe.
-5. Files: a lock per fd table; pipes, eventfd, epoll, timerfd and sockets get a lock each.
+5. Files: a lock per fd table; pipes, eventfd, epoll, timerfd and sockets get a lock each. 🟡 Done: wait-queue
+   locks, the descriptor lookup, pipes, eventfd, timerfd, epoll, AF_UNIX sockets ("Files without the kernel lock");
+   `close` and `dup`; step 10 checks that 4 threads make at least 2.5 times the round trips of one for each (1.5 for
+   `dup` and `close`, which share one table lock as on Linux). Left: AF_INET sockets, which need the network stack's own lock first.
 6. The VFS and the file systems: dentry cache, vnodes, mounts and the page cache.
 7. Device files: DRM, ALSA and evdev ioctls.
 8. Processes and signals: fork, exec, exit, wait and signal delivery; then the kernel lock is deleted.
@@ -166,7 +196,7 @@ and 300 s averages are updated lazily on read in 2 s periods (Linux `calc_avgs`,
 - `sched_setaffinity` / `sched_getaffinity` use a real 64-CPU mask (`thread->affinity_mask`). A running thread that
   loses its CPU migrates at its next switch (`migrate_after_switch`).
 
-- **cpuset** (cgroup v2 controller, `kernel/compatibility/linux/cgroup/cgroup_cpuset.c`): a thread has two masks, `affinity_mask` (what
+- **cpuset** (cgroup v2 controller, `kernel/compatibility/linux/cgroup/controllers/cgroup_cpuset.c`): a thread has two masks, `affinity_mask` (what
   `sched_setaffinity` set) and `cpuset_mask` (`cpuset.cpus.effective` of its cgroup, set by `sched_set_cpuset` when the thread
   starts, its process migrates or the effective CPUs change). It may run where both agree (`sched_thread_cpus`);
   `sched_getaffinity` reports that, and `sched_setaffinity` is `EINVAL` when the mask names no CPU of the cpuset. The
@@ -213,7 +243,7 @@ thread resumes with its own interrupt flag; new threads start with interrupts of
 `[SCHED] self-test: interrupt flag kept per thread across context switches`. The old virtio-gpu workaround for the
 leaked flag is gone. virtio-gpu commands now sleep on the queue interrupt, with up to 16 commands in flight (see below).
 
-## TLB shootdown (`kernel/hal/cpu/tlb.c`)
+## TLB shootdown (`kernel/hal/cpu/smp/tlb.c`)
 `tlb_shootdown_range(pagemap, start, end)` flushes the range locally if the page map is active, then sends vector 0xF2 to
 every other online CPU that is not idle and spins until each has flushed (only if its CR3 matches): `invlpg` per page up
 to 33 pages, a CR3 reload above that (Linux `tlb_single_page_flush_ceiling`). Idle CPUs run
@@ -260,7 +290,7 @@ arm the thread's own `sleep_timer`, so they wake within the timer interrupt late
 stops from C2 on (Linux `lapic_timer_check_state`), so the idle driver drops those states; an HPET broadcast timer
 would bring them back (not done yet). The boot line reports which case applies.
 
-### Idle states (`kernel/hal/cpu/cpu_idle.c`, `kernel/hal/platform/acpi/acpi_processor.c`)
+### Idle states (`kernel/hal/cpu/power/cpu_idle.c`, `kernel/hal/platform/acpi/devices/acpi_processor.c`)
 Like Linux `acpi_idle`, the states come from ACPI:
 - At boot every processor object (`Processor` or `ACPI0007`) gets the OS capabilities through `_OSC` (processor UUID
   `4077A616-...`), else `_PDC`: Linux's `arch_acpi_set_proc_cap_bits` (SMP C-states, FFH C1 and C2/C3 when MWAIT
@@ -303,7 +333,7 @@ and the thermal limits are in [drivers/platform.md](../drivers/platform.md#cpu-f
 ## Lock order
 Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
-   Then an **address-space lock** (sleeping reader-writer, `kernel/lib/read_write_lock.h`; one space at a time, except
+   Then an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the filesystem **volume locks** and last the **block bounce-buffer
    lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one.
@@ -338,7 +368,7 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
 - Utilization is not frequency-invariant (no APERF/MPERF scaling) and is per CPU, not per task: a thread that migrates
   does not carry its history, so the new CPU ramps up over a few tens of milliseconds.
 - Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
-  buffers have their own sleeping locks (`kernel/lib/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
+  buffers have their own sleeping locks (`kernel/lib/locks/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
   volume lock, never the other way round). The dentry cache relies on the kernel lock and restarts its scans after anything that may sleep; the page cache uses a spinlock. virtio-gpu commands sleep on the
   queue interrupt too; each has its own command slot, so they need no lock of their own (the kernel lock guards the

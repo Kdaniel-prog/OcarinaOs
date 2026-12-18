@@ -6,34 +6,35 @@ Roadmap track E1 (tickets NET-1 to NET-5 and NET-7 in [backlog.md](../backlog.md
 ## Layers
 ```
 kernel/compatibility/linux/network/socket_syscalls.c   socket(), bind(), sendmsg(), ... generic dispatch to a socket family
-kernel/compatibility/linux/network/inet_socket.c       AF_INET and AF_INET6 datagram families (UDP, raw), shared SOL_SOCKET/SOL_IP/SOL_IPV6 options
-kernel/compatibility/linux/network/tcp_socket.c        AF_INET and AF_INET6 stream families (TCP options, poll, blocking rules)
+kernel/compatibility/linux/network/inet/inet_socket.c       AF_INET and AF_INET6 datagram families (UDP, raw), shared SOL_SOCKET/SOL_IP/SOL_IPV6 options
+kernel/compatibility/linux/network/inet/tcp_socket.c        AF_INET and AF_INET6 stream families (TCP options, poll, blocking rules)
 kernel/compatibility/linux/network/network_ioctl.c     SIOCGIF* / SIOCSIF* interface ioctls
-kernel/compatibility/linux/network/netlink_socket.c    AF_NETLINK: rtnetlink requests, dumps and notifications, uevent and generic sockets
-kernel/compatibility/linux/network/rtnetlink_ipv6.c    rtnetlink IPv6 address and route messages and requests
-kernel/compatibility/linux/network/generic_netlink.c   NETLINK_GENERIC family registry and the nlctrl controller
+kernel/compatibility/linux/network/netlink/netlink_socket.c    AF_NETLINK: rtnetlink requests, dumps and notifications, uevent and generic sockets
+kernel/compatibility/linux/network/netlink/rtnetlink_ipv6.c    rtnetlink IPv6 address and route messages and requests
+kernel/compatibility/linux/network/netlink/generic_netlink.c   NETLINK_GENERIC family registry and the nlctrl controller
 kernel/net/tcp/tcp.c             TCP (RFC 9293) state machine, timers, options, SACK recovery
-kernel/net/tcp/tcp_cubic.c       CUBIC congestion avoidance (RFC 9438)
+kernel/net/tcp/congestion/tcp_cubic.c       CUBIC congestion avoidance (RFC 9438)
 kernel/net/tcp/tcp_ranges.c      sequence range sets: out-of-order data and the SACK scoreboard
+kernel/net/tcp/recovery/tcp_rack.c   RACK-TLP time-based loss detection and tail loss probes (RFC 8985)
 kernel/net/filter/firewall.c       packet filter chains at ingress, local in, forward and local out
-kernel/net/filter/conntrack.c      connection tracking (5-tuple hash, TCP progress, Linux timeouts)
-kernel/compatibility/linux/network/firewall_netlink.c  ocarina_fw generic netlink family: rules and policies
+kernel/net/filter/conntrack/conntrack.c      connection tracking (5-tuple hash, TCP progress, Linux timeouts)
+kernel/compatibility/linux/network/netlink/firewall_netlink.c  ocarina_fw generic netlink family: rules and policies
 kernel/net/udp/udp.c             UDP port table, datagram queues
 kernel/net/ip/ip.c             the IP layer as transports see it: either version, IPv4 addresses mapped
 kernel/net/ip/raw.c            raw IPv4 and IPv6 sockets (ping, ping6)
-kernel/net/ipv4/icmp.c           echo, errors, error demultiplexing to UDP/TCP
-kernel/net/ipv6/icmpv6.c         ICMPv6 (RFC 4443): echo, rate-limited errors, Packet Too Big
+kernel/net/ipv4/icmp/icmp.c           echo, errors, error demultiplexing to UDP/TCP
+kernel/net/ipv6/icmpv6/icmpv6.c         ICMPv6 (RFC 4443): echo, rate-limited errors, Packet Too Big
 kernel/net/ipv4/ipv4.c           validation, routing, fragmentation
 kernel/net/ipv6/ipv6.c           extension-header walk, fragmentation, source selection hook
 kernel/net/ip/reassembly.c     fragment queues shared by IPv4 and IPv6
 kernel/net/ip/route.c          IPv4 routing table, path MTU cache of both versions
 kernel/net/ipv6/ipv6_route.c     IPv6 routing table
-kernel/net/core/neighbour.c      ARP, NDP resolution and the neighbour cache of both versions
-kernel/net/ipv6/ndp.c            neighbour discovery (RFC 4861) and the MLDv2 minimum
-kernel/net/ipv6/addrconf.c       IPv6 addresses: SLAAC, RFC 7217 and RFC 8981 identifiers, DAD, RFC 6724 source selection
-kernel/net/ipv4/dhcp.c           DHCP client per interface
-kernel/net/ipv6/dhcpv6.c         DHCPv6 client per interface (RFC 8415)
-kernel/net/core/resolver.c       /etc/resolv.conf from DHCP, DHCPv6 and router advertisements
+kernel/net/core/neighbour/neighbour.c      ARP, NDP resolution and the neighbour cache of both versions
+kernel/net/ipv6/icmpv6/ndp.c            neighbour discovery (RFC 4861) and the MLDv2 minimum
+kernel/net/ipv6/addrconf/addrconf.c       IPv6 addresses: SLAAC, RFC 7217 and RFC 8981 identifiers, DAD, RFC 6724 source selection
+kernel/net/ipv4/dhcp/dhcp.c           DHCP client per interface
+kernel/net/ipv6/dhcpv6/dhcpv6.c         DHCPv6 client per interface (RFC 8415)
+kernel/net/dns/resolver.c       /etc/resolv.conf from DHCP, DHCPv6 and router advertisements
 kernel/net/core/network_procfs.c /proc/net/if_inet6, /proc/net/ipv6_route, IPv6 sysctls
 kernel/net/core/net.c            Ethernet input, network thread, link changes
 kernel/net/core/network_interface.c  interfaces (lo + drivers), ifindexes, deferred frame queue
@@ -91,14 +92,31 @@ ones with `IP_RECVERR` (glibc's resolver sets it). There is no error queue: `MSG
 - SACK (RFC 2018): out-of-order data is written straight into the receive ring at its offset, and a binary-searched set
   of up to 64 sequence ranges (`tcp_ranges.c`, allocated only while there is a hole) records what arrived. ACKs carry
   the block of the latest segment first, then the others from the highest down (3 blocks with timestamps, else 4).
-- Loss recovery is RFC 6675 with the same range set as the scoreboard: IsLost, SetPipe and all four NextSeg rules
-  (including the rescue retransmission). Fast recovery waits until everything sent before a timeout is acknowledged
-  (RFC 6675 5.1), and a timeout drops the scoreboard (RFC 2018 8). Peers without SACK get NewReno (RFC 6582).
+- Loss recovery is RFC 6675 with the same range set as the scoreboard: IsLost, SetPipe and NextSeg rules 1 to 3.
+  Fast recovery waits until everything sent before a timeout is acknowledged (RFC 6675 5.1), and a timeout drops the
+  scoreboard (RFC 2018 8). Peers without SACK get NewReno (RFC 6582).
+- Loss detection with SACK is also RACK-TLP (RFC 8985, `recovery/tcp_rack.c`), as Linux has it by default. Duplicate
+  ACK counting cannot see a loss when fewer than three segments follow it: a small window, the end of a burst, or
+  loopback's 64 KiB segments. Before RACK-TLP, 1% loss cost about one 200 ms RTO per lost segment there.
+  - RACK keeps one record per segment in flight, in a ring in sequence order (binary searched when a SACK arrives) that
+    is also linked in send-time order, like Linux's `tsorted_sent_queue`. The ring is allocated lazily and freed when
+    nothing is in flight.
+  - A segment counts as lost once a segment sent after it was delivered and RACK.rtt plus the reordering window
+    (min RTT / 4, 0 in recovery without seen reordering) has passed. A reordering timer covers the wait.
+  - Lost first transmissions raise the IsLost boundary. A retransmission found lost again is resent first, which plain
+    RFC 6675 cannot do (it needs an RTO).
+  - TLP: about two smoothed RTTs after the last send, with no ACK, a probe goes out: new data if the peer's window
+    takes it, else the highest segment again. Its SACK lets RACK find the lost tail. An ACK past a resent probe
+    lowers ssthresh, like Linux `tcp_process_tlp_ack`.
+  - RFC 6675's speculative rescue retransmission (rule 4) is gone, as in Linux: TLP covers its case.
+  - The receiver does not send DSACK (RFC 2883), so the reordering window does not adapt.
+  - Step 6 checks that a 256 MiB loopback transfer with 1% loss needs at most 4 RTOs and runs at least half the
+    clean speed. It measured 0 RTOs and about the clean speed; before RACK-TLP it took 32 to 39 RTOs.
 - Congestion avoidance is CUBIC (RFC 9438, `tcp_cubic.c`): C = 0.4, beta = 0.7, fast convergence, the Reno-friendly
   W_est region, and K = 0 after a timeout. It uses integer bytes and milliseconds (the kernel has no FPU) and an integer
   cube root. cwnd only grows while at least half of it is in use (RFC 7661).
 - Buffer auto-tuning as Linux: the receive buffer grows once per receiver RTT to about twice what the reader took,
-  up to 6 MiB (`tcp_rcv_space_adjust`; the receiver RTT is the time to receive one window; it grows when the reader took more than the last measure, which starts at half the first window as Linux's `tcp_adv_win_scale` 1 does, so a reader keeping up with a full window grows it from the first RTT). The send buffer follows
+  up to 6 MiB (`tcp_rcv_space_adjust`; the receiver RTT is the time to receive one whole window as the last ACK announced it, Linux's `rcv_wnd`, in microseconds, so a nearly full buffer cannot shrink a sample to nothing; it grows when the reader took more than the last measure, which starts at half the first window as Linux's `tcp_adv_win_scale` 1 does, so a reader keeping up with a full window grows it from the first RTT). The send buffer follows
   2 cwnd up to 4 MiB (`tcp_sndbuf_expand`). `SO_RCVBUF`/`SO_SNDBUF` lock a buffer, and getsockopt reports the tuned size.
 - `TCP_INFO` returns the Linux 6.18 `struct tcp_info`: state, CA state, options, window scales, RTO, RTT and variance,
   MSS values, cwnd, ssthresh, windows, SACKed segments, retransmission and byte or segment counters.
@@ -247,7 +265,7 @@ The default rules make the host deny inbound traffic and allow replies. Input, w
 
 Forward has policy drop. Ingress and output have policy accept.
 
-The rule API is the `ocarina_fw` generic netlink family (`kernel/compatibility/linux/network/firewall_netlink.c`, registered when the first
+The rule API is the `ocarina_fw` generic netlink family (`kernel/compatibility/linux/network/netlink/firewall_netlink.c`, registered when the first
 `NETLINK_GENERIC` socket opens). Its commands:
 - `GET`: a dump, flow-controlled like every netlink dump. Each chain sends one `SET_POLICY` message, then a `NEW_RULE`
   message per rule with its handle and counters.

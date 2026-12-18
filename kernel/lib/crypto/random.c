@@ -1,8 +1,8 @@
 /* kernel/lib/crypto/random.c — CSPRNG modelled on Linux drivers/char/random.c, see docs/kernel/kernel-hardening.md. */
 #include "random.h"
-#include "chacha20.h"
-#include "blake2s.h"
-#include "hal/cpu/per_cpu.h"
+#include "lib/crypto/primitives/chacha20.h"
+#include "lib/crypto/primitives/blake2s.h"
+#include "hal/cpu/smp/per_cpu.h"
 #include "hal/cpu/spinlock.h"
 #include "hal/platform/serial.h"
 #include "hal/platform/time/system_timer.h"

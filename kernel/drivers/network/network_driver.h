@@ -4,7 +4,7 @@
 #include "hal/bus/pci.h"
 #include "compatibility/linux/linux_uapi.h"
 #include "hal/cpu/poll.h"
-#include "mm/dma.h"
+#include "mm/physical/dma.h"
 
 #define NETWORK_BUFFER_SIZE  2048
 #define PCI_VENDOR_INTEL     0x8086

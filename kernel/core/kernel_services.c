@@ -4,11 +4,11 @@
 #include "sched/process.h"
 #include "compatibility/linux/process/task.h"
 #include "compatibility/linux/cgroup/cgroup.h"
-#include "mm/pmm.h"
-#include "mm/heap.h"
+#include "mm/physical/pmm.h"
+#include "mm/heap/heap.h"
 #include "hal/platform/serial.h"
-#include "log.h"
-#include "drivers/audio/sound_card.h"
+#include "core/log/log.h"
+#include "drivers/audio/alsa/sound_card.h"
 #include "hal/platform/cpu_power/thermal.h"
 
 static volatile uint32_t pending_services = 0;

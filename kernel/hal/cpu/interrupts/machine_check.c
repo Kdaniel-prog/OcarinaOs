@@ -1,8 +1,8 @@
 /* kernel/hal/cpu/interrupts/machine_check.c — Machine Check Architecture setup and register access (see docs/kernel/logging.md#machine-check). */
 #include "machine_check.h"
 #include "hal/cpu/msr.h"
-#include "hal/cpu/per_cpu.h"
-#include "core/log.h"
+#include "hal/cpu/smp/per_cpu.h"
+#include "core/log/log.h"
 
 #define MSR_MCG_CAP            0x179
 #define MSR_MCG_STATUS         0x17A

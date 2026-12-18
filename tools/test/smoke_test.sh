@@ -180,7 +180,7 @@ abi_checks=(
     "OCARINA-NET-UDP-OK|network: UDP loopback, MSG_PEEK/TRUNC, sendmmsg/recvmmsg, ECONNREFUSED"
     "OCARINA-NET-DNS-OK|network: glibc getaddrinfo through a local DNS responder"
     "OCARINA-NET-TCP-OK|network: TCP loopback, 5% loss, half-close, refused connect, 64 MiB host echo"
-    "OCARINA-NET-TCP-THROUGHPUT-OK|network: 256 MiB over loopback reaches 10 MiB/s with an auto-tuned buffer, 1% loss costs under 3x"
+    "OCARINA-NET-TCP-THROUGHPUT-OK|network: 256 MiB over loopback reaches 10 MiB/s with an auto-tuned buffer, 1% loss costs under 2x and needs at most 4 retransmission timeouts (RACK-TLP)"
     "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex frequency and PLL, clock_adjtime"
     "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps, RTM_NEW/DEL ADDR and ROUTE, RTM_NEWLINK, RTM_NEWADDR notifications"
     "OCARINA-NET-IPV6-OK|network: IPv6 ping ::1 and the slirp router, UDP/TCP over ::1, dual stack and IPV6_V6ONLY, SLAAC fec0::/64 in getifaddrs, rtnetlink IPv6 addresses and routes"
@@ -244,6 +244,12 @@ scheduler_checks=(
     "OCARINA-SCHED-VDSO-OK|vDSO: clock_gettime and getcpu in user mode agree with the system calls, monotonic on 4 CPUs"
     "OCARINA-SCHED-FUTEX-SCALING-OK|futex without the kernel lock: 4 threads make at least 2.5 times the futex wakes of one"
     "OCARINA-SCHED-FAULT-SCALING-OK|page faults without the kernel lock: 4 threads fault at least 2 times the pages per second of one"
+    "OCARINA-SCHED-EVENTFD-SCALING-OK|eventfd without the kernel lock: 4 threads make at least 2.5 times the write and read pairs of one"
+    "OCARINA-SCHED-PIPE-SCALING-OK|pipes without the kernel lock: 4 threads make at least 2.5 times the write and read pairs of one"
+    "OCARINA-SCHED-EPOLL-SCALING-OK|epoll_wait without the kernel lock: 4 threads make at least 2.5 times the calls of one"
+    "OCARINA-SCHED-UNIX-SCALING-OK|AF_UNIX without the kernel lock: 4 threads make at least 2.5 times the send and recv pairs of one"
+    "OCARINA-SCHED-DUP-SCALING-OK|dup and close without the kernel lock: 4 threads make at least 1.5 times the pairs of one (Linux: 2)"
+    "OCARINA-SCHED-FILE-RACES-OK|lock-free files: pipe writes of at most PIPE_BUF stay whole, reads race close safely, epoll_wait wakes, AF_UNIX streams, hangups and SCM_RIGHTS work, concurrent dup never shares a descriptor"
     "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"
@@ -372,7 +378,7 @@ recovery_keystrokes() {
     done
 }
 
-PANIC_BACKGROUND_COLOR="43 0 0"   # PANIC_BACKGROUND_COLOR in kernel/core/panic.c, as red green blue
+PANIC_BACKGROUND_COLOR="43 0 0"   # PANIC_BACKGROUND_COLOR in kernel/core/panic/panic.c, as red green blue
 
 # expect_panic_screen <PPM screendump> <test name>: the top-left pixel has the panic colour and text was drawn.
 expect_panic_screen() {

@@ -1,7 +1,7 @@
 /* kernel/compatibility/linux/io_uring/io_uring_resources.c — fixed files and buffers, provided buffers, eventfd, probe and io_uring_register (Linux io_uring/rsrc.c, kbuf.c, register.c). */
 #include "io_uring_private.h"
-#include "mm/heap.h"
-#include "mm/user_memory.h"
+#include "mm/heap/heap.h"
+#include "mm/virtual/user_memory.h"
 
 #define FIXED_FILES_MAXIMUM       (1U << 20)   /* IORING_MAX_FIXED_FILES */
 #define FIXED_BUFFERS_MAXIMUM     (1U << 14)   /* IORING_MAX_REG_BUFFERS */

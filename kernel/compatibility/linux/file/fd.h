@@ -17,6 +17,7 @@ typedef struct file_operations {
     int      (*poll)(struct open_file *file, poll_table_t *table);
     int64_t  (*ioctl)(struct open_file *file, uint64_t request, uint64_t argument);
     void     (*release)(struct open_file *file);
+    int        lock_free;   /* read, write and poll take their own locks, not the kernel lock (docs/kernel/scheduler.md, KLOCK-1) */
 } file_operations_t;
 
 typedef struct open_file {
@@ -35,7 +36,9 @@ typedef struct open_file {
 
 /* Growable like Linux fdtable: slots plus bitmaps in one block, see docs/kernel/linux-abi.md ("Descriptor table"). */
 typedef struct fd_table {
-    int           reference_count;
+    spinlock_t    lock;                 /* every slot and bitmap change; growing also holds the kernel lock */
+    int           reference_count;      /* atomic; the last one is dropped under the kernel lock */
+    int           posix_locks_used;     /* set before this table's first POSIX record lock; close then takes the kernel lock */
     uint32_t      capacity;             /* descriptor slots, a power of two >= FD_TABLE_INITIAL_CAPACITY */
     open_file_t **files;
     uint64_t     *open_bits;            /* bit n: descriptor n is in use */
@@ -60,6 +63,9 @@ int          open_file_path(const open_file_t *file, char *buffer, uint64_t size
 fd_table_t  *fd_table_create(void);              /* descriptors 0, 1 and 2 on the console */
 fd_table_t  *fd_table_copy(fd_table_t *source);
 void         fd_table_release(fd_table_t *table);
+void         fd_table_retain(fd_table_t *table);
+/* The calling process's table with a reference, for calls without the kernel lock; NULL after exit. */
+fd_table_t  *fd_table_current_reference(void);
 /* poll_syscalls.c: drops every epoll interest on a file that is being freed (Linux eventpoll_release). */
 void         epoll_forget_file(open_file_t *file);
 void         fd_table_close_on_exec(fd_table_t *table);
@@ -70,6 +76,10 @@ int          fd_install_at(fd_table_t *table, int fd, open_file_t *file, int clo
 open_file_t *fd_get(fd_table_t *table, int fd);
 /* fd_get plus a reference, for calls that may sleep while another thread closes fd (Linux fdget). */
 open_file_t *fd_get_reference(fd_table_t *table, int fd);
+/* The caller's fd with a reference; also takes the kernel lock (until return) for a file that is not lock-free. */
+open_file_t *fd_get_call_reference(int fd);
+/* The lookup alone, without taking the kernel lock (SCM_RIGHTS only queues the file). */
+open_file_t *fd_get_current_reference(int fd);
 /* Descriptor table of the calling Linux process, NULL from kernel threads and other personalities. */
 fd_table_t  *fd_table_current(void);
 int          fd_close(fd_table_t *table, int fd);

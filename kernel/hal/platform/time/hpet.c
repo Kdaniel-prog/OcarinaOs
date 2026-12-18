@@ -2,7 +2,7 @@
 #include "hpet.h"
 #include "hal/platform/acpi/acpi.h"
 #include "hal/platform/serial.h"
-#include "mm/vmm.h"
+#include "mm/virtual/vmm.h"
 
 #define HPET_REGISTER_WINDOW            0x400
 #define HPET_REGISTER_CAPABILITIES      0x000

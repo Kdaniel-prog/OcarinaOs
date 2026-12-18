@@ -7,17 +7,17 @@ through the firmware. Both follow the Linux code they are named after: `fs/pstor
 
 | File | Contents |
 |------|----------|
-| `kernel/core/panic.c` | `kernel_panic(format, ...)`: the one panic path (registers, call trace, panic screen: [logging.md](logging.md)) |
-| `kernel/core/log.c` | the kernel log ring ([logging.md](logging.md)); `log_dump_read_backward` hands the newest whole records to pstore |
+| `kernel/core/panic/panic.c` | `kernel_panic(format, ...)`: the one panic path (registers, call trace, panic screen: [logging.md](logging.md)) |
+| `kernel/core/log/log.c` | the kernel log ring ([logging.md](logging.md)); `log_dump_read_backward` hands the newest whole records to pstore |
 | `kernel/core/boot_parameters.c` | the kernel command line (`panic=`, `ramoops.*`, `ocarina.self_test=`, [boot.md](boot.md)) |
 | `kernel/vfs/pstore/pstore.c` | the panic dump (Linux `pstore_dump`) and the `/sys/fs/pstore` directory |
-| `kernel/vfs/pstore/pstore_efi.c` | `efi_pstore` backend: one UEFI variable per dump part |
-| `kernel/vfs/pstore/pstore_erst.c` | `erst` backend: the ACPI Error Record Serialization Table, one CPER record per dump part |
-| `kernel/vfs/pstore/pstore_ram.c` | `ramoops` backend: dump zones in RAM that a warm reset keeps |
+| `kernel/vfs/pstore/backends/pstore_efi.c` | `efi_pstore` backend: one UEFI variable per dump part |
+| `kernel/vfs/pstore/backends/pstore_erst.c` | `erst` backend: the ACPI Error Record Serialization Table, one CPER record per dump part |
+| `kernel/vfs/pstore/backends/pstore_ram.c` | `ramoops` backend: dump zones in RAM that a warm reset keeps |
 | `kernel/hal/platform/firmware.c` | UEFI variable services: `GetVariable`, `GetNextVariableName`, `SetVariable` |
-| `kernel/core/kexec.c`, `kexec_relocate.asm` | the loaded image, its identity page map and the copy-and-jump code |
-| `kernel/compatibility/linux/system/reboot_syscalls.c` | `reboot(2)` and `kexec_load(2)` |
-| `kernel/vfs/pseudo_filesystems/procfs.c` | `/proc/sysrq-trigger` (key `c` only) |
+| `kernel/core/kexec/kexec.c`, `kexec_relocate.asm` | the loaded image, its identity page map and the copy-and-jump code |
+| `kernel/compatibility/linux/system/reboot/reboot_syscalls.c` | `reboot(2)` and `kexec_load(2)` |
+| `kernel/vfs/pseudo_filesystems/procfs/procfs.c` | `/proc/sysrq-trigger` (key `c` only) |
 
 ## Panic
 

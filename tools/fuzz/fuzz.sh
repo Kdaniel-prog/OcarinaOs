@@ -7,15 +7,15 @@ seconds=${2:-30}
 output=.tmp/fuzz
 crashes_saved=tools/fuzz/crashes
 targets="partition ext4 fat exfat ntfs"
-common_sources="tools/fuzz/memory_disk.c tools/fuzz/host_kernel.c tools/fuzz/host_memory.c kernel/block/block.c kernel/block/partition.c kernel/lib/crc32.c kernel/lib/text/unicode.c kernel/vfs/node_hash.c kernel/vfs/disk_filesystems/cluster_cache.c"
+common_sources="tools/fuzz/memory_disk.c tools/fuzz/host_kernel.c tools/fuzz/host_memory.c kernel/block/block.c kernel/block/partition.c kernel/lib/checksum/crc32.c kernel/lib/text/unicode.c kernel/lib/text/text.c kernel/vfs/cache/node_hash.c kernel/vfs/disk_filesystems/fat/cluster_cache.c"
 
 target_arguments() {  # target_arguments <target>: the harness, the filesystem under test and the longest input
     case "$1" in
         partition) echo "tools/fuzz/fuzz_partition.c|262144" ;;
-        ext4)  echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/ext2.c -DMOUNT_FUNCTION=ext2_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/ext2.h\"'|1048576" ;;
-        fat)   echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/fat.c -DMOUNT_FUNCTION=fat_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/fat.h\"'|1048576" ;;
-        exfat) echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/exfat.c -DMOUNT_FUNCTION=exfat_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/exfat.h\"'|1048576" ;;
-        ntfs)  echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/ntfs.c -DMOUNT_FUNCTION=ntfs_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/ntfs.h\"'|1048576" ;;
+        ext4)  echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/ext4/ext2.c -DMOUNT_FUNCTION=ext2_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/ext4/ext2.h\"'|1048576" ;;
+        fat)   echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/fat/fat.c -DMOUNT_FUNCTION=fat_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/fat/fat.h\"'|1048576" ;;
+        exfat) echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/exfat/exfat.c -DMOUNT_FUNCTION=exfat_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/exfat/exfat.h\"'|1048576" ;;
+        ntfs)  echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/ntfs/ntfs.c -DMOUNT_FUNCTION=ntfs_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/ntfs/ntfs.h\"'|1048576" ;;
         *) echo "unknown target $1" >&2; exit 2 ;;
     esac
 }

@@ -1,61 +1,61 @@
 # ── Kernel sources ────────────────────────────────────────────────────────────
 
-C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_protector.c kernel/power/system_power.c \
-            kernel/core/boot_parameters.c kernel/core/log.c kernel/core/console.c kernel/core/panic.c kernel/core/kexec.c \
-            kernel/core/kernel_symbols.c \
+C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/stack_protector.c kernel/power/system_power.c \
+            kernel/core/boot_parameters.c kernel/core/log/log.c kernel/core/log/console.c kernel/core/panic/panic.c kernel/core/kexec/kexec.c \
+            kernel/core/panic/kernel_symbols.c \
             kernel/hal/platform/serial.c \
-            kernel/drivers/gpu/fb.c \
-            kernel/drivers/gpu/bga.c \
+            kernel/drivers/gpu/framebuffer/fb.c \
+            kernel/drivers/gpu/bga/bga.c \
             kernel/hal/bus/pci.c \
             kernel/hal/bus/pci_bus.c \
             kernel/hal/bus/virtio.c \
             kernel/drivers/gpu/virtio/virtio_gpu.c \
             kernel/drivers/gpu/gpu_identification.c \
-            kernel/drivers/gpu/gpu_self_test.c \
-            kernel/drivers/gpu/gpu_synthetic_test.c \
+            kernel/drivers/gpu/self_test/gpu_self_test.c \
+            kernel/drivers/gpu/self_test/gpu_synthetic_test.c \
             kernel/drm/drm.c \
-            kernel/drm/drm_gem.c \
-            kernel/drm/drm_mode.c \
-            kernel/drm/drm_firmware.c \
-            kernel/drm/drm_virtgpu.c \
-            kernel/drivers/input/kbd.c \
-            kernel/drivers/input/kbd_layout.c \
-            kernel/drivers/input/mouse.c \
-            kernel/drivers/usb/xhci.c \
+            kernel/drm/gem/drm_gem.c \
+            kernel/drm/mode_setting/drm_mode.c \
+            kernel/drm/mode_setting/drm_firmware.c \
+            kernel/drm/virtio/drm_virtgpu.c \
+            kernel/drivers/input/ps2/kbd.c \
+            kernel/drivers/input/ps2/kbd_layout.c \
+            kernel/drivers/input/ps2/mouse.c \
+            kernel/drivers/usb/host/xhci.c \
             kernel/drivers/usb/usb.c \
             kernel/drivers/usb/usb_bus.c \
-            kernel/drivers/usb/usb_hid.c \
+            kernel/drivers/usb/hid/usb_hid.c \
             kernel/drivers/usb/usb_hub.c \
-            kernel/drivers/usb/usb_storage.c \
-            kernel/drivers/usb/usb_stream.c \
-            kernel/drivers/usb/usb_stream_self_test.c \
-            kernel/drivers/usb/hid_report.c \
-            kernel/drivers/input/evdev.c \
+            kernel/drivers/usb/storage/usb_storage.c \
+            kernel/drivers/usb/stream/usb_stream.c \
+            kernel/drivers/usb/stream/usb_stream_self_test.c \
+            kernel/drivers/usb/hid/hid_report.c \
+            kernel/drivers/input/evdev/evdev.c \
             kernel/hal/platform/firmware.c \
-            kernel/hal/platform/limine_requests.c \
+            kernel/hal/platform/limine/limine_requests.c \
             kernel/hal/platform/acpi/acpi.c \
-            kernel/hal/platform/acpi/acpi_interpreter.c \
+            kernel/hal/platform/acpi/interpreter/acpi_interpreter.c \
             kernel/hal/platform/acpi/acpi_pci_routing.c \
-            kernel/hal/platform/acpi/acpi_bus.c kernel/drivers/i2c/i2c_core.c kernel/drivers/i2c/i2c_hid.c kernel/drivers/i2c/i2c_acpi.c kernel/drivers/i2c/designware.c kernel/drivers/i2c/intel_lpss.c \
-            kernel/hal/platform/acpi/acpi_embedded_controller.c \
+            kernel/hal/platform/acpi/acpi_bus.c kernel/drivers/i2c/i2c_core.c kernel/drivers/i2c/hid/i2c_hid.c kernel/drivers/i2c/i2c_acpi.c kernel/drivers/i2c/controllers/designware.c kernel/drivers/i2c/controllers/intel_lpss.c \
+            kernel/hal/platform/acpi/devices/acpi_embedded_controller.c \
             kernel/hal/platform/acpi/acpi_events.c \
-            kernel/hal/platform/acpi/acpi_power_supply.c \
-            kernel/hal/platform/acpi/acpi_video.c \
+            kernel/hal/platform/acpi/devices/acpi_power_supply.c \
+            kernel/hal/platform/acpi/devices/acpi_video.c \
             kernel/hal/platform/acpi/acpi_power.c \
-            kernel/hal/platform/acpi/acpi_processor.c \
-            kernel/hal/cpu/cpu_idle.c \
+            kernel/hal/platform/acpi/devices/acpi_processor.c \
+            kernel/hal/cpu/power/cpu_idle.c \
             kernel/hal/platform/cpu_power/cpu_frequency.c \
             kernel/hal/platform/cpu_power/cpu_frequency_drivers.c \
             kernel/hal/platform/cpu_power/thermal.c \
-            kernel/hal/cpu/thermal_throttle.c \
+            kernel/hal/cpu/power/thermal_throttle.c \
             kernel/hal/platform/io_apic.c \
             kernel/hal/platform/time/system_timer.c \
             kernel/hal/platform/time/hpet.c \
             kernel/hal/platform/time/rtc.c \
             kernel/hal/cpu/cpu.c \
             kernel/hal/cpu/interrupts/local_apic.c \
-            kernel/hal/cpu/smp.c \
-            kernel/hal/cpu/tlb.c \
+            kernel/hal/cpu/smp/smp.c \
+            kernel/hal/cpu/smp/tlb.c \
             kernel/hal/cpu/interrupts/idt.c \
             kernel/hal/cpu/interrupts/nmi.c kernel/hal/cpu/interrupts/machine_check.c \
             kernel/hal/cpu/interrupts/exception_table.c \
@@ -64,25 +64,25 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/drivers/wifi/wifi.c \
             kernel/drivers/bluetooth/bluetooth.c \
             kernel/drivers/network/network_driver.c \
-            kernel/drivers/audio/sound_card.c \
-            kernel/drivers/audio/sound_pcm.c \
-            kernel/drivers/audio/sound_control.c \
-            kernel/drivers/audio/sound_timer.c \
-            kernel/drivers/audio/virtio_sound.c \
-            kernel/drivers/audio/hda.c kernel/drivers/audio/hda_route.c \
-            kernel/drivers/storage/ata.c \
-            kernel/drivers/storage/ahci.c \
-            kernel/drivers/storage/nvme.c \
-            kernel/drivers/storage/virtio_block.c \
+            kernel/drivers/audio/alsa/sound_card.c \
+            kernel/drivers/audio/alsa/sound_pcm.c \
+            kernel/drivers/audio/alsa/sound_control.c \
+            kernel/drivers/audio/alsa/sound_timer.c \
+            kernel/drivers/audio/virtio/virtio_sound.c \
+            kernel/drivers/audio/hda/hda.c kernel/drivers/audio/hda/hda_route.c \
+            kernel/drivers/storage/ata/ata.c \
+            kernel/drivers/storage/ahci/ahci.c \
+            kernel/drivers/storage/nvme/nvme.c \
+            kernel/drivers/storage/virtio/virtio_block.c \
             kernel/block/block.c \
             kernel/block/partition.c \
             kernel/block/block_sysfs.c \
-            kernel/lib/crc32.c \
+            kernel/lib/checksum/crc32.c \
             kernel/lib/text/format.c \
             kernel/lib/data_structures/id_table.c \
             kernel/lib/data_structures/range_allocator.c \
-            kernel/lib/crypto/chacha20.c \
-            kernel/lib/crypto/blake2s.c \
+            kernel/lib/crypto/primitives/chacha20.c \
+            kernel/lib/crypto/primitives/blake2s.c \
             kernel/lib/crypto/random.c \
             kernel/lib/text/text.c \
             kernel/device/device.c \
@@ -93,14 +93,14 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/lib/data_structures/balanced_tree.c \
             kernel/lib/data_structures/range_tree.c \
             kernel/lib/text/unicode.c \
-            kernel/mm/dma.c \
-            kernel/mm/reclaim/reclaim.c kernel/mm/page_owner.c kernel/mm/reclaim/overcommit.c kernel/mm/reclaim/pressure.c \
-            kernel/mm/reclaim/swap.c kernel/mm/reclaim/swap_disk.c kernel/mm/reclaim/zram.c kernel/lib/lz4.c \
-            kernel/mm/pmm.c \
-            kernel/mm/vmm.c \
-            kernel/mm/kernel_stack.c \
-            kernel/mm/user_memory.c \
-            kernel/mm/page_runs.c \
+            kernel/mm/physical/dma.c \
+            kernel/mm/reclaim/reclaim.c kernel/mm/physical/page_owner.c kernel/mm/reclaim/overcommit.c kernel/mm/reclaim/pressure.c \
+            kernel/mm/reclaim/swap/swap.c kernel/mm/reclaim/swap/swap_disk.c kernel/mm/reclaim/swap/zram.c kernel/lib/compression/lz4.c \
+            kernel/mm/physical/pmm.c \
+            kernel/mm/virtual/vmm.c \
+            kernel/mm/virtual/kernel_stack.c \
+            kernel/mm/virtual/user_memory.c \
+            kernel/mm/physical/page_runs.c \
             kernel/sched/sched.c \
             kernel/sched/pressure_group.c \
             kernel/sched/process.c \
@@ -109,125 +109,126 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/sched/kernel_lock.c \
             kernel/compatibility/linux/loader/elf_loader.c \
             kernel/compatibility/linux/file/fd.c \
-            kernel/compatibility/linux/process/process_files.c kernel/compatibility/linux/process/process_filesystem.c kernel/compatibility/linux/process/process_information.c kernel/compatibility/linux/process/accounting.c kernel/compatibility/linux/system/system_statistics.c kernel/compatibility/linux/terminal/terminal.c kernel/compatibility/linux/terminal/pseudoterminal.c \
-            kernel/compatibility/linux/namespace/namespace.c kernel/compatibility/linux/namespace/uts_namespace.c kernel/compatibility/linux/namespace/ipc_namespace.c kernel/compatibility/linux/process/user_counts.c \
-            kernel/compatibility/linux/memory/memory_reclaim.c kernel/compatibility/linux/memory/out_of_memory.c \
-            kernel/compatibility/linux/file/file_lock.c \
-            kernel/compatibility/linux/file/pipe.c \
+            kernel/compatibility/linux/process/proc/process_files.c kernel/compatibility/linux/process/proc/process_filesystem.c kernel/compatibility/linux/process/proc/process_information.c kernel/compatibility/linux/process/accounting/accounting.c kernel/compatibility/linux/system/system_statistics.c kernel/compatibility/linux/terminal/terminal.c kernel/compatibility/linux/terminal/pseudoterminal/pseudoterminal.c \
+            kernel/compatibility/linux/namespace/namespace.c kernel/compatibility/linux/namespace/uts/uts_namespace.c kernel/compatibility/linux/namespace/ipc/ipc_namespace.c kernel/compatibility/linux/process/credentials/user_counts.c \
+            kernel/compatibility/linux/memory/reclaim/memory_reclaim.c kernel/compatibility/linux/memory/reclaim/out_of_memory.c \
+            kernel/compatibility/linux/file/access/file_lock.c \
+            kernel/compatibility/linux/file/pipe/pipe.c \
             kernel/compatibility/linux/syscall.c \
             kernel/compatibility/linux/memory/address_space.c \
-            kernel/compatibility/linux/events/event_syscalls.c \
-            kernel/compatibility/linux/signal/signalfd.c \
-            kernel/compatibility/linux/file/inotify.c \
-            kernel/compatibility/linux/file/filesystem_syscalls.c \
+            kernel/compatibility/linux/events/event_files/event_syscalls.c \
+            kernel/compatibility/linux/signal/signalfd/signalfd.c \
+            kernel/compatibility/linux/file/inotify/inotify.c \
+            kernel/compatibility/linux/file/filesystem/filesystem_syscalls.c \
             kernel/compatibility/linux/loader/exec.c \
             kernel/compatibility/linux/file/file_syscalls.c \
-            kernel/compatibility/linux/synchronization/futex.c \
-            kernel/compatibility/linux/synchronization/futex_priority_inheritance.c \
-            kernel/compatibility/linux/synchronization/ntsync.c \
-            kernel/compatibility/linux/file/filesystem_information.c \
+            kernel/compatibility/linux/synchronization/futex/futex.c \
+            kernel/compatibility/linux/synchronization/futex/futex_priority_inheritance.c \
+            kernel/compatibility/linux/synchronization/ntsync/ntsync.c \
+            kernel/compatibility/linux/file/filesystem/filesystem_information.c \
             kernel/compatibility/linux/cgroup/cgroup.c \
             kernel/compatibility/linux/cgroup/cgroup_filesystem.c \
-            kernel/compatibility/linux/cgroup/cgroup_controllers.c \
-            kernel/compatibility/linux/cgroup/cgroup_io.c \
-            kernel/compatibility/linux/cgroup/cgroup_memory.c \
-            kernel/compatibility/linux/cgroup/cgroup_cpuset.c \
+            kernel/compatibility/linux/cgroup/controllers/cgroup_controllers.c \
+            kernel/compatibility/linux/cgroup/controllers/cgroup_io.c \
+            kernel/compatibility/linux/cgroup/controllers/cgroup_memory.c \
+            kernel/compatibility/linux/cgroup/controllers/cgroup_cpuset.c \
             kernel/compatibility/linux/io_uring/io_uring.c \
             kernel/compatibility/linux/io_uring/io_uring_operations.c \
             kernel/compatibility/linux/io_uring/io_uring_resources.c \
             kernel/compatibility/linux/io_uring/io_uring_submit.c \
             kernel/compatibility/linux/memory/memory_syscalls.c \
-            kernel/compatibility/linux/events/poll_syscalls.c \
+            kernel/compatibility/linux/events/poll/poll_syscalls.c \
             kernel/compatibility/linux/process/process_syscalls.c \
-            kernel/compatibility/linux/process/credentials.c \
-            kernel/compatibility/linux/process/credential_syscalls.c \
-            kernel/compatibility/linux/file/file_permissions.c \
+            kernel/compatibility/linux/process/credentials/credentials.c \
+            kernel/compatibility/linux/process/credentials/credential_syscalls.c \
+            kernel/compatibility/linux/file/access/file_permissions.c \
             kernel/compatibility/linux/signal/signal.c \
             kernel/compatibility/linux/system/umip.c \
             kernel/compatibility/linux/network/socket_syscalls.c \
-            kernel/compatibility/linux/network/inet_socket.c \
-            kernel/compatibility/linux/network/netlink_socket.c kernel/compatibility/linux/network/rtnetlink_ipv6.c kernel/compatibility/linux/network/generic_netlink.c kernel/compatibility/linux/network/firewall_netlink.c kernel/compatibility/linux/network/packet_socket.c \
-            kernel/compatibility/linux/network/tcp_socket.c \
+            kernel/compatibility/linux/network/inet/inet_socket.c \
+            kernel/compatibility/linux/network/netlink/netlink_socket.c kernel/compatibility/linux/network/netlink/rtnetlink_ipv6.c kernel/compatibility/linux/network/netlink/generic_netlink.c kernel/compatibility/linux/network/netlink/firewall_netlink.c kernel/compatibility/linux/network/packet/packet_socket.c \
+            kernel/compatibility/linux/network/inet/tcp_socket.c \
             kernel/compatibility/linux/network/network_ioctl.c \
             kernel/compatibility/linux/system/system_syscalls.c \
-            kernel/compatibility/linux/system/kmsg.c \
-            kernel/compatibility/linux/system/reboot_syscalls.c \
+            kernel/compatibility/linux/system/log/kmsg.c \
+            kernel/compatibility/linux/system/reboot/reboot_syscalls.c \
             kernel/compatibility/linux/process/task.c \
-            kernel/compatibility/linux/system/time.c \
+            kernel/compatibility/linux/system/time/time.c \
             kernel/compatibility/linux/vdso/vdso.c \
             kernel/compatibility/linux/process/scheduler_syscalls.c \
             kernel/compatibility/linux/process/wait.c \
-            kernel/compatibility/linux/network/unix_socket.c \
-            kernel/compatibility/windows/pe_loader.c \
+            kernel/compatibility/linux/network/unix/unix_socket.c \
+            kernel/compatibility/windows/loader/pe_loader.c \
             kernel/compatibility/windows/handle.c \
             kernel/compatibility/windows/nt_syscall.c \
             kernel/vfs/vfs.c \
-            kernel/vfs/dentry.c \
+            kernel/vfs/cache/dentry.c \
             kernel/vfs/notify.c \
-            kernel/vfs/pseudo_filesystems/ramfs.c \
-            kernel/vfs/pseudo_filesystems/devfs.c \
-            kernel/vfs/pseudo_filesystems/procfs.c \
-            kernel/vfs/pseudo_filesystems/sysfs.c \
-            kernel/vfs/disk_mount.c \
-            kernel/vfs/root_mount.c \
+            kernel/vfs/pseudo_filesystems/ramfs/ramfs.c \
+            kernel/vfs/pseudo_filesystems/devfs/devfs.c \
+            kernel/vfs/pseudo_filesystems/procfs/procfs.c \
+            kernel/vfs/pseudo_filesystems/sysfs/sysfs.c \
+            kernel/vfs/mount/disk_mount.c \
+            kernel/vfs/mount/root_mount.c \
             kernel/vfs/block_device_files.c \
-            kernel/vfs/disk_filesystems/ext2.c \
-            kernel/vfs/disk_filesystems/fat.c \
-            kernel/vfs/disk_filesystems/exfat.c \
-            kernel/vfs/disk_filesystems/ntfs.c \
-            kernel/vfs/node_hash.c \
-            kernel/vfs/disk_filesystems/cluster_cache.c \
-            kernel/vfs/page_cache.c \
+            kernel/vfs/disk_filesystems/ext4/ext2.c \
+            kernel/vfs/disk_filesystems/fat/fat.c \
+            kernel/vfs/disk_filesystems/exfat/exfat.c \
+            kernel/vfs/disk_filesystems/ntfs/ntfs.c \
+            kernel/vfs/cache/node_hash.c \
+            kernel/vfs/disk_filesystems/fat/cluster_cache.c \
+            kernel/vfs/cache/page_cache.c \
             kernel/vfs/pstore/pstore.c \
-            kernel/vfs/pstore/pstore_efi.c kernel/vfs/pstore/pstore_erst.c \
-            kernel/vfs/pstore/pstore_ram.c \
+            kernel/vfs/pstore/backends/pstore_efi.c kernel/vfs/pstore/backends/pstore_erst.c \
+            kernel/vfs/pstore/backends/pstore_ram.c \
             kernel/clipboard/clipboard.c \
-            kernel/compatibility/macos/macho_loader.c \
+            kernel/compatibility/macos/loader/macho_loader.c \
             kernel/compatibility/macos/mach_syscall.c \
-            kernel/mm/heap.c \
-            kernel/mm/memory_report.c \
+            kernel/mm/heap/heap.c \
+            kernel/mm/heap/memory_report.c \
             kernel/net/core/net.c \
             kernel/net/core/network_interface.c \
             kernel/net/core/network_device.c \
             kernel/net/core/network_random.c \
             kernel/net/core/network_timer.c \
             kernel/net/core/packet.c \
-            kernel/net/core/neighbour.c \
+            kernel/net/core/neighbour/neighbour.c \
             kernel/net/ipv4/ipv4.c \
-            kernel/net/ipv4/icmp.c \
+            kernel/net/ipv4/icmp/icmp.c \
             kernel/net/ip/raw.c \
             kernel/net/ip/route.c \
-            kernel/net/ipv4/dhcp.c \
+            kernel/net/ipv4/dhcp/dhcp.c \
             kernel/net/ip/reassembly.c \
             kernel/net/ip/ip.c \
             kernel/net/ipv6/ipv6.c \
-            kernel/net/ipv6/icmpv6.c \
-            kernel/net/ipv6/ndp.c \
-            kernel/net/ipv6/addrconf.c \
+            kernel/net/ipv6/icmpv6/icmpv6.c \
+            kernel/net/ipv6/icmpv6/ndp.c \
+            kernel/net/ipv6/addrconf/addrconf.c \
             kernel/net/ipv6/ipv6_route.c \
-            kernel/net/core/resolver.c \
-            kernel/net/ipv6/dhcpv6.c \
+            kernel/net/dns/resolver.c \
+            kernel/net/ipv6/dhcpv6/dhcpv6.c \
             kernel/net/core/network_procfs.c \
-            kernel/net/filter/conntrack.c \
+            kernel/net/filter/conntrack/conntrack.c \
             kernel/net/filter/firewall.c \
             kernel/net/udp/udp.c \
             kernel/net/tcp/tcp.c \
-            kernel/net/tcp/tcp_cubic.c \
+            kernel/net/tcp/congestion/tcp_cubic.c \
             kernel/net/tcp/tcp_ranges.c \
-            kernel/drivers/network/e1000.c \
-            kernel/drivers/network/virtio_net.c \
-            kernel/drivers/network/rtl8139.c \
-            kernel/drivers/network/e1000e.c \
-            kernel/drivers/network/e1000e_phy.c \
-            kernel/drivers/network/e1000e_pch.c \
-            kernel/drivers/network/igc.c \
-            kernel/drivers/network/r8169.c
+            kernel/net/tcp/recovery/tcp_rack.c \
+            kernel/drivers/network/intel/e1000/e1000.c \
+            kernel/drivers/network/virtio/virtio_net.c \
+            kernel/drivers/network/realtek/rtl8139/rtl8139.c \
+            kernel/drivers/network/intel/e1000e/e1000e.c \
+            kernel/drivers/network/intel/e1000e/e1000e_phy.c \
+            kernel/drivers/network/intel/e1000e/e1000e_pch.c \
+            kernel/drivers/network/intel/igc/igc.c \
+            kernel/drivers/network/realtek/r8169/r8169.c
 
-# uACPI 7.0.0 (MIT, vendored unchanged): the AML interpreter behind kernel/hal/platform/acpi/acpi_interpreter.c (docs/drivers/platform.md).
+# uACPI 7.0.0 (MIT, vendored unchanged): the AML interpreter behind kernel/hal/platform/acpi/interpreter/acpi_interpreter.c (docs/drivers/platform.md).
 UACPI_SOURCES := $(wildcard third_party/uacpi/source/*.c)
 
 ASM_SRCS := kernel/sched/context_switch.asm \
-            kernel/core/kexec_relocate.asm \
+            kernel/core/kexec/kexec_relocate.asm \
             kernel/arch/x86_64/irq.asm \
             kernel/arch/x86_64/smp_entry.asm \
             kernel/arch/x86_64/syscall.asm \

@@ -1,9 +1,9 @@
 /* kernel/compatibility/macos/mach_syscall.c — BSD calls and Mach traps of the Mach-O test program (see docs/kernel/kernel-hardening.md, "NT and Mach personalities"). */
 #include "mach_syscall.h"
-#include "core/console.h"
+#include "core/log/console.h"
 #include "sched/sched.h"
 #include "sched/process.h"
-#include "mm/user_memory.h"
+#include "mm/virtual/user_memory.h"
 #include <stdint.h>
 #include <stddef.h>
 

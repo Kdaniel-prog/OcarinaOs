@@ -48,6 +48,12 @@ void kernel_lock_acquire(void) {
 
 int kernel_lock_held(void) { return sched_current()->kernel_lock_depth != 0; }
 
+void kernel_lock_release(void) {
+    thread_t *self = sched_current();
+    if (--self->kernel_lock_depth) return;
+    give_ownership();
+}
+
 void kernel_lock_release_all(void) {
     thread_t *self = sched_current();
     if (!self->kernel_lock_depth) return;

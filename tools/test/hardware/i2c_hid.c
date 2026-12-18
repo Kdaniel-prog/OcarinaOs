@@ -1,6 +1,6 @@
 /* Exercise the real message validation and descriptor parser with a single-threaded host adapter. */
 #include <assert.h>
-#include "drivers/i2c/i2c_hid.h"
+#include "drivers/i2c/hid/i2c_hid.h"
 #include "compatibility/linux/linux_uapi.h"
 
 static int transfer_result;

@@ -1,7 +1,7 @@
 /* kernel/hal/platform/serial.c — COM1 16550 UART: interrupt-driven transmit ring and receive, polled panic output (see docs/kernel/logging.md). */
 #include "serial.h"
 #include "io_apic.h"
-#include "core/log.h"
+#include "core/log/log.h"
 #include "hal/cpu/interrupts/idt.h"
 #include "hal/cpu/port_io.h"
 #include "hal/cpu/spinlock.h"

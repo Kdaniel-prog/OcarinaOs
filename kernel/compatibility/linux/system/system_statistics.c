@@ -2,9 +2,9 @@
 #include "system_statistics.h"
 #include "compatibility/linux/process/task.h"
 #include "lib/text/text.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include "sched/sched.h"
-#include "vfs/pseudo_filesystems/ramfs.h"
+#include "vfs/pseudo_filesystems/ramfs/ramfs.h"
 #include "hal/platform/time/system_timer.h"
 
 #define TEXT_CAPACITY           8192

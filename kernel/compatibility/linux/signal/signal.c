@@ -1,16 +1,16 @@
 #include "compatibility/linux/process/task.h"
-#include "signalfd.h"
+#include "compatibility/linux/signal/signalfd/signalfd.h"
 #include "compatibility/linux/cgroup/cgroup.h"
 #include "compatibility/linux/io_uring/io_uring.h"
 #include "hal/cpu/interrupts/idt.h"
 #include "hal/cpu/gdt.h"
 #include "hal/cpu/cpu.h"
 #include "compatibility/linux/system/umip.h"
-#include "compatibility/linux/process/user_counts.h"
+#include "compatibility/linux/process/credentials/user_counts.h"
 #include "hal/platform/serial.h"
 #include "sched/sched.h"
 #include "sched/kernel_lock.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include <stddef.h>
 
 /* Signal delivery follows arch/x86/kernel/signal.c: see docs/kernel/linux-abi.md ("Signals"). */

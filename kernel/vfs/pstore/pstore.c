@@ -1,9 +1,9 @@
 /* kernel/vfs/pstore/pstore.c — Linux fs/pstore: the panic dump (platform.c) and the /sys/fs/pstore directory (inode.c); docs/kernel/crash-capture.md. */
 #include "pstore.h"
 #include "pstore_backend.h"
-#include "vfs/pseudo_filesystems/ramfs.h"
-#include "core/log.h"
-#include "mm/heap.h"
+#include "vfs/pseudo_filesystems/ramfs/ramfs.h"
+#include "core/log/log.h"
+#include "mm/heap/heap.h"
 #include "hal/platform/serial.h"
 #include "hal/platform/time/system_timer.h"
 #include <stddef.h>

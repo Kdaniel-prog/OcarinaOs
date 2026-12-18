@@ -1,8 +1,8 @@
 /* tools/fuzz/host_memory.c — kernel heap and DMA memory on the host; the heap frees everything between inputs (docs/testing.md, "Fuzzing"). */
 #include "host_kernel.h"
-#include "mm/dma.h"
-#include "mm/heap.h"
-#include "mm/pmm.h"
+#include "mm/physical/dma.h"
+#include "mm/heap/heap.h"
+#include "mm/physical/pmm.h"
 #include <stdlib.h>
 
 typedef struct allocation {
@@ -36,7 +36,8 @@ void host_heap_release_all(void) {
     while (live_allocations) kfree(live_allocations->payload);
 }
 
-int dma_allocate_tagged(uint64_t page_count, dma_buffer_t *buffer, memory_tag_t tag) {
+int dma_allocate_tagged(uint64_t page_count, uint64_t address_limit, dma_buffer_t *buffer, memory_tag_t tag) {
+    (void)address_limit;
     (void)tag;
     buffer->virtual_address = calloc(page_count, 4096);
     buffer->physical_address = (uint64_t)(uintptr_t)buffer->virtual_address;   /* the memory disk reads it back as a pointer */

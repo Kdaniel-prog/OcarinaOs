@@ -1,8 +1,8 @@
 /* kernel/hal/platform/acpi/acpi.c — ACPI static tables read before the AML interpreter runs: MADT, MCFG, HPET (see docs/drivers/platform.md). */
 #include "acpi.h"
-#include "hal/platform/limine_requests.h"
+#include "hal/platform/limine/limine_requests.h"
 #include "hal/platform/serial.h"
-#include "mm/vmm.h"
+#include "mm/virtual/vmm.h"
 #include <stddef.h>
 
 #define ACPI_SIGNATURE_LENGTH       4

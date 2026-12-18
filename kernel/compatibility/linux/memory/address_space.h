@@ -1,11 +1,11 @@
 #pragma once
 #include <stdint.h>
-#include "mm/vmm.h"
+#include "mm/virtual/vmm.h"
 #include "vfs/vfs.h"
-#include "mm/user_memory.h"
+#include "mm/virtual/user_memory.h"
 #include "lib/data_structures/range_tree.h"
 #include "mm/reclaim/reclaim.h"
-#include "lib/read_write_lock.h"
+#include "lib/locks/read_write_lock.h"
 /* Per-process user address space: memory regions + demand paging. See docs/kernel/linux-abi.md ("Memory") and
    docs/kernel/memory.md ("Address-space lock"). */
 

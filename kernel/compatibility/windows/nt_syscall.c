@@ -2,12 +2,12 @@
 #include "nt_syscall.h"
 #include "handle.h"
 #include "hal/platform/serial.h"
-#include "core/console.h"
+#include "core/log/console.h"
 #include "sched/process.h"
-#include "vfs/dentry.h"
+#include "vfs/cache/dentry.h"
 #include "compatibility/linux/linux_uapi.h"
-#include "mm/heap.h"
-#include "mm/user_memory.h"
+#include "mm/heap/heap.h"
+#include "mm/virtual/user_memory.h"
 #include <stdint.h>
 #include <stddef.h>
 

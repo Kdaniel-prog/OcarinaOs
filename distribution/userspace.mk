@@ -37,7 +37,7 @@ distribution/userspace/alsa_test/start.o: distribution/userspace/alsa_test/start
 	@echo "[ASM] $<"
 
 distribution/userspace/alsa_test/alsa_test.o: distribution/userspace/alsa_test/alsa_test.c
-	$(CC) $(UCFLAGS) -Ikernel/drivers/audio -c $< -o $@
+	$(CC) $(UCFLAGS) -Ikernel/drivers/audio/alsa -c $< -o $@
 	@echo "[CC] $<"
 
 $(INIT_ELF): $(INIT_OBJS)

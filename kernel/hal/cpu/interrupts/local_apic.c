@@ -2,10 +2,10 @@
 #include "local_apic.h"
 #include "hal/cpu/msr.h"
 #include "idt.h"
-#include "hal/cpu/per_cpu.h"
+#include "hal/cpu/smp/per_cpu.h"
 #include "hal/cpu/spinlock.h"
 #include "hal/platform/serial.h"
-#include "mm/vmm.h"
+#include "mm/virtual/vmm.h"
 
 #define LOCAL_APIC_REGISTER_WINDOW     0x1000
 #define LOCAL_APIC_REGISTER_ID         0x020

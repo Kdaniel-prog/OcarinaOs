@@ -1,9 +1,9 @@
 /* kernel/block/partition.c — MBR (with extended partitions) and GPT (CRC-checked, backup header fallback) scanning. */
 #include "partition.h"
 #include "lib/byte_order.h"
-#include "lib/crc32.h"
+#include "lib/checksum/crc32.h"
 #include "lib/memory.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include "hal/platform/serial.h"
 #include <stddef.h>
 

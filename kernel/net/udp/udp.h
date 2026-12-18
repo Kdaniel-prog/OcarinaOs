@@ -2,7 +2,7 @@
 #pragma once
 #include "net/core/net.h"
 #include "net/ip/ip.h"
-#include "net/ipv4/icmp.h"
+#include "net/ipv4/icmp/icmp.h"
 
 #define UDP_HEADER_LENGTH        8
 #define UDP_MAXIMUM_PAYLOAD      (IPV4_MAXIMUM_LENGTH - IPV4_HEADER_LENGTH - UDP_HEADER_LENGTH)

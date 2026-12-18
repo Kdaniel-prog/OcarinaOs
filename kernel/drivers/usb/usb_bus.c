@@ -1,9 +1,9 @@
 /* kernel/drivers/usb/usb_bus.c — the usb bus in the driver model: devices, interfaces, sysfs attributes, uevents, class driver binding. */
 #include "usb.h"
-#include "usb_hid.h"
+#include "drivers/usb/hid/usb_hid.h"
 #include "usb_hub.h"
-#include "usb_storage.h"
-#include "usb_stream_self_test.h"
+#include "drivers/usb/storage/usb_storage.h"
+#include "drivers/usb/stream/usb_stream_self_test.h"
 #include "drivers/bluetooth/bluetooth.h"
 #include "hal/platform/serial.h"
 #include <stddef.h>

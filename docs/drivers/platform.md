@@ -30,7 +30,7 @@ the RSDT, and it checks every checksum. `acpi_platform()` returns what it found:
 
 The FADT (power management registers, reset register, button flags) is read by uACPI, not by this parser.
 
-### AML interpreter (uACPI, `kernel/hal/platform/acpi/acpi_interpreter.c`)
+### AML interpreter (uACPI, `kernel/hal/platform/acpi/interpreter/acpi_interpreter.c`)
 [uACPI](https://github.com/uACPI/uACPI) 7.0.0 (MIT) is vendored unchanged in `third_party/uacpi/` and built with the
 kernel flags (`UACPI_SOURCES` in the Makefile; `make analyze` skips it). `acpi_interpreter.c` implements its host
 functions on kernel primitives:
@@ -67,7 +67,7 @@ The lid (`PNP0C0D`) is a "Lid Switch" evdev device (product 5) with the `EV_SW` 
 Linux it evaluates `_LID` at boot and on every `Notify(0x80)` and reports the state, so a missed close and open pair
 still ends right; `EVIOCGSW` returns the current state. What a closed lid does (suspend, PWR-6) is the desktop's choice.
 
-### Batteries and AC adapters (`kernel/hal/platform/acpi/acpi_power_supply.c`)
+### Batteries and AC adapters (`kernel/hal/platform/acpi/devices/acpi_power_supply.c`)
 Follows Linux `drivers/acpi/battery.c` and `ac.c`, with the same `/sys/class/power_supply` ABI that UPower reads:
 - **AC adapter** (`ACPI0003`): `_PSR` at boot and on `Notify(0x80)`; `type` = `Mains`, `online`. An AC event also
   re-reads every battery, because the charge state changes with it.
@@ -90,7 +90,7 @@ Follows Linux `drivers/acpi/battery.c` and `ac.c`, with the same `/sys/class/pow
   reviewed, QEMU's test SSDT is static; the variables are checked in step 20).
 - Not done yet: charge thresholds, `_BMC`/`_BMD` calibration.
 
-### Backlight (`kernel/hal/platform/acpi/acpi_video.c`)
+### Backlight (`kernel/hal/platform/acpi/devices/acpi_video.c`)
 A display output (a device with `_BCL` and `_BCM`, bus name `LNXVIDEO`) gets `/sys/class/backlight/acpi_video<N>`:
 `brightness` is an index into the sorted `_BCL` levels (after the two AC and battery defaults, like Linux's
 `acpi_video`), `max_brightness` the last index, `actual_brightness` the index of the `_BQC` level, `type` is `firmware`.
@@ -98,7 +98,7 @@ Writing calls `_BCM`. Notify 0x86 and 0x87 send `KEY_BRIGHTNESSUP` and `KEY_BRIG
 user space sets the brightness. The driver writes the last level again on resume. Not done: native GPU backlights
 (PWM, DPCD) belong to the GPU drivers (H7-2), the output switch keys (0x80-0x85) and `_DOS`.
 
-### Embedded controller (`kernel/hal/platform/acpi/acpi_embedded_controller.c`)
+### Embedded controller (`kernel/hal/platform/acpi/devices/acpi_embedded_controller.c`)
 The controller comes from the ECDT (boot-time description, ACPI 6.5 section 5.2.16) or else the first `PNP0C09` device
 with two I/O ports in `_CRS` (data, then command/status) and an integer `_GPE`, as in Linux `drivers/acpi/ec.c`. It
 gets the EC address space handler before namespace initialization, so `_REG` and `_INI` can already use it.
@@ -252,7 +252,7 @@ otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` wakes the wait queu
 and `KERNEL_SERVICE_LOG_SCREEN` draws new kernel log records on the recovery screen ([logging.md](../kernel/logging.md#consoles)).
 Nothing in it polls on a timer.
 
-## SMP (`kernel/hal/cpu/smp.c`)
+## SMP (`kernel/hal/cpu/smp/smp.c`)
 Limine starts the APs, and they wait for a `goto_address`. For each AP, `smp_initialize` allocates a 16 KiB stack,
 then writes `goto_address = smp_application_processor_entry`. The AP switches to its stack (`smp_entry.asm`), loads
 `kernel_pagemap`, runs `cpu_initialize_current(index)` (its own GDT, TSS and `per_cpu_t` from `per_cpu_blocks[]`),
@@ -287,7 +287,7 @@ With the GUI off an idle system takes no timer or device interrupts at all ([../
 
 ## CPU frequency and thermal
 GAP-4. The code is in `kernel/hal/platform/cpu_power/cpu_frequency.c` (policies, governor, sysfs), `cpu_frequency_drivers.c` (backends),
-`thermal.c` (ACPI thermal zones), `acpi_processor.c` (processor objects to CPU indexes) and `kernel/hal/cpu/thermal_throttle.c`.
+`thermal.c` (ACPI thermal zones), `acpi_processor.c` (processor objects to CPU indexes) and `kernel/hal/cpu/power/thermal_throttle.c`.
 
 **Drivers**, probed in this order; the first that works drives every CPU, and its name is Linux's `scaling_driver`:
 | Driver | Hardware | How it sets a frequency |

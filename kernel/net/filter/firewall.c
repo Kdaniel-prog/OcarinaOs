@@ -1,9 +1,9 @@
 /* kernel/net/filter/firewall.c — packet filter chains evaluated in order, first match wins, with ct state from conntrack (see docs/kernel/network-stack.md, "Packet filter"). */
 #include "firewall.h"
-#include "net/ipv4/icmp.h"
-#include "net/ipv6/icmpv6.h"
+#include "net/ipv4/icmp/icmp.h"
+#include "net/ipv6/icmpv6/icmpv6.h"
 #include "compatibility/linux/linux_uapi.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 
 #define LOOPBACK_INDEX   1
 #define DHCP_SERVER_PORT 67

@@ -1,7 +1,7 @@
 /* kernel/mm/reclaim/overcommit.c — commit accounting like Linux: heuristic, always and never modes. */
 #include "overcommit.h"
-#include "mm/pmm.h"
-#include "swap.h"
+#include "mm/physical/pmm.h"
+#include "mm/reclaim/swap/swap.h"
 
 #define PERCENT 100
 

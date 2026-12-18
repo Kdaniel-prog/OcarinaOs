@@ -1,6 +1,6 @@
 /* kernel/hal/platform/acpi/acpi_bus.h — the acpi bus: one device per ACPI namespace device with a _HID (see docs/drivers/driver-model.md). */
 #pragma once
-#include "acpi_interpreter.h"
+#include "hal/platform/acpi/interpreter/acpi_interpreter.h"
 #include "device/device.h"
 #include <uacpi/namespace.h>
 

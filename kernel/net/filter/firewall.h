@@ -1,6 +1,6 @@
 /* kernel/net/filter/firewall.h — stateful packet filter: one rule chain per hook (see docs/kernel/network-stack.md, "Packet filter"). */
 #pragma once
-#include "conntrack.h"
+#include "net/filter/conntrack/conntrack.h"
 
 typedef enum { FIREWALL_INGRESS, FIREWALL_LOCAL_IN, FIREWALL_FORWARD, FIREWALL_LOCAL_OUT, FIREWALL_HOOK_COUNT } firewall_hook_t;
 

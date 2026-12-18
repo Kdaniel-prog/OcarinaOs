@@ -2,7 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "hal/bus/pci.h"
-#include "mm/page_runs.h"
+#include "mm/physical/page_runs.h"
 
 #define VIRTIO_GPU_FIRMWARE_RESOURCE_ID 1   /* resource backed by the firmware (GOP) framebuffer */
 #define VIRTIO_GPU_FIRST_FREE_RESOURCE_ID 16

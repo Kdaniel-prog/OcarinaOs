@@ -16,7 +16,8 @@ extract_packages "$tools_root" busybox-static dosfstools mtools iw libnl-3-200 l
 cp "$(find "$tools_root" -name busybox -type f | head -1)" "$disk_root/bin/busybox"
 for applet in sh ls cat echo ping ip kill; do ln -s busybox "$disk_root/bin/$applet"; done
 gcc -static -O2 -Itools/test -pthread -o "$disk_root/bin/linux_abi_test" tools/test/linux_abi/linux_abi_test.c
-gcc -static -O2 -Itools/test -pthread -o "$disk_root/bin/linux_network_test" tools/test/linux_abi/linux_network_test.c
+gcc -static -O2 -Itools/test -pthread -o "$disk_root/bin/linux_network_test" tools/test/linux_abi/linux_network_test.c \
+    tools/test/linux_abi/tcp_timeouts.c
 gcc -static -O2 -Itools/test -pthread -o "$disk_root/bin/gaming_abi_test" tools/test/linux_abi/gaming_abi_test.c
 gcc -static -O2 -Itools/test -pthread -o "$disk_root/bin/io_uring_test" tools/test/linux_abi/io_uring_test.c
 gcc -static -O2 -Itools/test -o "$disk_root/bin/process_security_test" tools/test/linux_abi/process_security_test.c

@@ -6,8 +6,8 @@
 #include "hal/cpu/spinlock.h"
 #include "hal/platform/time/system_timer.h"
 #include "lib/memory.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
+#include "mm/physical/pmm.h"
+#include "mm/virtual/vmm.h"
 
 #define CPUID_EXTENDED_FEATURES 0x80000001
 #define CPUID_EDX_RDTSCP        (1u << 27)

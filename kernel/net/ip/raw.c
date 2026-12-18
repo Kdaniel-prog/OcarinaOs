@@ -1,7 +1,7 @@
 /* kernel/net/ip/raw.c — raw sockets: every matching socket gets a copy of each datagram of its protocol (see docs/kernel/network-stack.md, "IPv4, ARP and ICMP"). */
 #include "raw.h"
 #include "compatibility/linux/linux_uapi.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 
 #define RAW_DEFAULT_RECEIVE_BUFFER  212992
 #define ICMPV6_CHECKSUM_OFFSET      2

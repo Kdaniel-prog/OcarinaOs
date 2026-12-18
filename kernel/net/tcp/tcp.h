@@ -2,7 +2,7 @@
 #pragma once
 #include "net/core/net.h"
 #include "net/ip/ip.h"
-#include "net/ipv4/icmp.h"
+#include "net/ipv4/icmp/icmp.h"
 
 typedef enum {
     TCP_CLOSED, TCP_LISTEN, TCP_SYN_SENT, TCP_SYN_RECEIVED, TCP_ESTABLISHED, TCP_FIN_WAIT_1, TCP_FIN_WAIT_2,

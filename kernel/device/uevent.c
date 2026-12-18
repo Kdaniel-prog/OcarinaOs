@@ -1,7 +1,7 @@
 /* kernel/device/uevent.c — kernel uevents over NETLINK_KOBJECT_UEVENT, as Linux kobject_uevent_env builds them (see docs/drivers/driver-model.md). */
 #include "device.h"
 #include "compatibility/linux/network/socket.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include <stddef.h>
 
 #define UEVENT_BUFFER_SIZE 2048   /* Linux UEVENT_BUFFER_SIZE */

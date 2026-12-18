@@ -1,12 +1,12 @@
 /* kernel/hal/platform/cpu_power/cpu_frequency.c — cpufreq core: schedutil on scheduler events only (no polling), limits, Linux sysfs (see docs/drivers/platform.md). */
 #include "cpu_frequency.h"
 #include "hal/platform/serial.h"
-#include "hal/cpu/per_cpu.h"
-#include "hal/cpu/thermal_throttle.h"
+#include "hal/cpu/smp/per_cpu.h"
+#include "hal/cpu/power/thermal_throttle.h"
 #include "sched/sched.h"
 #include "sched/utilization.h"
 #include "device/device.h"
-#include "vfs/pseudo_filesystems/sysfs.h"
+#include "vfs/pseudo_filesystems/sysfs/sysfs.h"
 
 #define RATE_LIMIT_DEFAULT_NANOSECONDS  1000000ULL   /* drivers without a transition latency */
 #define RATE_LIMIT_MAXIMUM_NANOSECONDS  2000000ULL

@@ -13,7 +13,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/auxv.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -70,6 +73,7 @@
 #define VDSO_MINIMUM_SPEEDUP     3
 #define REALTIME_AGREEMENT       1000000L   /* nanoseconds between the vDSO's and the system call's CLOCK_REALTIME */
 #define SCALING_MINIMUM_PERCENT  250
+#define DUP_SCALING_MINIMUM_PERCENT 150   /* one lock per descriptor table: Linux itself makes about 200 */
 #define SCALING_BATCH            4096
 
 static void report(const char *area, int passed, const char *detail) {
@@ -187,27 +191,70 @@ static long syscall_scaling_percent(system_call_t call) {
 }
 
 /* name is the check (SYSCALL-SCALING), call_name what the detail line counts. */
-static void scaling_check(const char *name, const char *call_name, system_call_t call) {
+static void scaling_check(const char *name, const char *call_name, system_call_t call, long minimum_percent) {
     long percent = syscall_scaling_percent(call);
-    if (percent < SCALING_MINIMUM_PERCENT) {
+    if (percent < minimum_percent) {
         long again = syscall_scaling_percent(call);
         if (again > percent) percent = again;
     }
     char detail[128];
-    snprintf(detail, sizeof(detail), "%d threads make %ld%% of one thread's %s calls (needs %d%%)",
-             WORKER_COUNT, percent, call_name, SCALING_MINIMUM_PERCENT);
-    long slowdown = percent < SCALING_MINIMUM_PERCENT ? host_slowdown_percent() : 0;
+    snprintf(detail, sizeof(detail), "%d threads make %ld%% of one thread's %s calls (needs %ld%%)",
+             WORKER_COUNT, percent, call_name, minimum_percent);
+    long slowdown = percent < minimum_percent ? host_slowdown_percent() : 0;
     if (slowdown >= HOST_BUSY_PERCENT) {
         printf("OCARINA-SCHED-%s-SKIP %s; the host slowed the vCPU to %ld%% (a CPU probe)\n", name, detail, slowdown);
         fflush(stdout);
         return;
     }
-    report(name, percent >= SCALING_MINIMUM_PERCENT, detail);
+    report(name, percent >= minimum_percent, detail);
+}
+
+/* Each thread's own file, made on its first call; word holds descriptor + 1 (two 16-bit halves for a pipe). */
+static void call_eventfd_round_trip(uint32_t *word) {
+    if (!*word) *word = (uint32_t)eventfd(0, 0) + 1;
+    uint64_t value = 1;
+    if (write((int)*word - 1, &value, sizeof(value)) == sizeof(value)) (void)!read((int)*word - 1, &value, sizeof(value));
+}
+
+static void call_pipe_round_trip(uint32_t *word) {
+    int ends[2];
+    if (!*word && pipe(ends) == 0) *word = (uint32_t)(ends[0] + 1) | (uint32_t)(ends[1] + 1) << 16;
+    char byte = 0;
+    if (write((int)(*word >> 16) - 1, &byte, 1) == 1) (void)!read((int)(*word & 0xFFFF) - 1, &byte, 1);
+}
+
+static void call_unix_round_trip(uint32_t *word) {
+    int ends[2];
+    if (!*word && socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0) *word = (uint32_t)(ends[0] + 1) | (uint32_t)(ends[1] + 1) << 16;
+    char byte = 0;
+    if (send((int)(*word >> 16) - 1, &byte, 1, 0) == 1) (void)!recv((int)(*word & 0xFFFF) - 1, &byte, 1, 0);
+}
+
+static void call_dup_close(uint32_t *word) {
+    if (!*word) *word = (uint32_t)eventfd(0, 0) + 1;
+    close(dup((int)*word - 1));
+}
+
+/* A level-triggered epoll on an eventfd that stays readable: every epoll_wait reports it. */
+static void call_epoll_wait_ready(uint32_t *word) {
+    if (!*word) {
+        int event_fd = eventfd(1, 0), epoll_fd = epoll_create1(0);
+        struct epoll_event interest = { .events = EPOLLIN };
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, event_fd, &interest);
+        *word = (uint32_t)epoll_fd + 1;
+    }
+    struct epoll_event ready;
+    epoll_wait((int)*word - 1, &ready, 1, 0);
 }
 
 static void test_syscall_scaling(void) {
-    scaling_check("SYSCALL-SCALING", "gettid", call_gettid);
-    scaling_check("FUTEX-SCALING", "futex wake", call_futex_wake);
+    scaling_check("SYSCALL-SCALING", "gettid", call_gettid, SCALING_MINIMUM_PERCENT);
+    scaling_check("FUTEX-SCALING", "futex wake", call_futex_wake, SCALING_MINIMUM_PERCENT);
+    scaling_check("EVENTFD-SCALING", "eventfd write and read", call_eventfd_round_trip, SCALING_MINIMUM_PERCENT);
+    scaling_check("PIPE-SCALING", "pipe write and read", call_pipe_round_trip, SCALING_MINIMUM_PERCENT);
+    scaling_check("EPOLL-SCALING", "epoll_wait", call_epoll_wait_ready, SCALING_MINIMUM_PERCENT);
+    scaling_check("UNIX-SCALING", "AF_UNIX send and recv", call_unix_round_trip, SCALING_MINIMUM_PERCENT);
+    scaling_check("DUP-SCALING", "dup and close", call_dup_close, DUP_SCALING_MINIMUM_PERCENT);
 }
 
 /* ── Page faults run on every CPU at once: no kernel lock on anonymous memory ── */
@@ -857,6 +904,241 @@ static void test_thermal(void) {
     report("THERMAL", zone && fan && passive, detail);
 }
 
+/* ── Files without the kernel lock stay correct under races ──────────── */
+
+#define PIPE_MESSAGE_BYTES   64
+#define PIPE_MESSAGES        2000
+#define CLOSE_RACE_ROUNDS    20000
+#define EPOLL_WAKE_ROUNDS    2000
+
+static int stress_pipe[2];
+
+/* Each message is the writer's index and sequence number repeated: a split or mixed message shows up as a mismatch. */
+static void *pipe_message_writer(void *argument) {
+    uint8_t writer = (uint8_t)(uintptr_t)argument, message[PIPE_MESSAGE_BYTES];
+    for (int sequence = 0; sequence < PIPE_MESSAGES; sequence++) {
+        for (int index = 0; index < PIPE_MESSAGE_BYTES; index += 2) { message[index] = writer; message[index + 1] = (uint8_t)sequence; }
+        if (write(stress_pipe[1], message, sizeof(message)) != sizeof(message)) return NULL;
+    }
+    return NULL;
+}
+
+static int pipe_messages_intact(void) {
+    if (pipe(stress_pipe) < 0) return 0;
+    pthread_t writers[WORKER_COUNT];
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&writers[index], NULL, pipe_message_writer, (void *)(uintptr_t)index);
+    int next_sequence[WORKER_COUNT] = { 0 }, intact = 1;
+    for (int received = 0; received < WORKER_COUNT * PIPE_MESSAGES && intact; received++) {
+        uint8_t message[PIPE_MESSAGE_BYTES];
+        if (read(stress_pipe[0], message, sizeof(message)) != sizeof(message) || message[0] >= WORKER_COUNT) { intact = 0; break; }
+        for (int index = 0; index < PIPE_MESSAGE_BYTES; index += 2)
+            if (message[index] != message[0] || message[index + 1] != (uint8_t)next_sequence[message[0]]) intact = 0;
+        next_sequence[message[0]]++;
+    }
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(writers[index], NULL);
+    close(stress_pipe[0]);
+    close(stress_pipe[1]);
+    return intact;
+}
+
+static atomic_int close_race_done;
+static atomic_int close_race_bad_results;
+static int close_race_fd;
+
+/* Reads race with the descriptor being closed and replaced: only EBADF, EAGAIN or a full value are allowed. */
+static void *close_race_reader(void *argument) {
+    (void)argument;
+    while (!atomic_load(&close_race_done)) {
+        uint64_t value;
+        ssize_t result = read(close_race_fd, &value, sizeof(value));
+        if (result != sizeof(value) && !(result < 0 && (errno == EBADF || errno == EAGAIN))) atomic_fetch_add(&close_race_bad_results, 1);
+    }
+    return NULL;
+}
+
+static int close_races_survived(void) {
+    close_race_fd = eventfd(1, EFD_NONBLOCK);
+    atomic_store(&close_race_done, 0);
+    atomic_store(&close_race_bad_results, 0);
+    pthread_t reader;
+    pthread_create(&reader, NULL, close_race_reader, NULL);
+    for (int round = 0; round < CLOSE_RACE_ROUNDS; round++) {
+        int replacement = eventfd(1, EFD_NONBLOCK);
+        dup2(replacement, close_race_fd);
+        close(replacement);
+        if (round % 2) close(close_race_fd);
+    }
+    atomic_store(&close_race_done, 1);
+    pthread_join(reader, NULL);
+    close(close_race_fd);
+    return atomic_load(&close_race_bad_results) == 0;
+}
+
+#define EPOLL_WAIT_MILLISECONDS 100
+
+static int epoll_wake_fd, epoll_wait_fd;
+static atomic_int epoll_wakes_seen;
+static atomic_int epoll_writes_done;
+
+/* Blocks in epoll_wait on a level-triggered eventfd, drains it and waits again until the writer is done. */
+static void *epoll_blocking_waiter(void *argument) {
+    (void)argument;
+    struct epoll_event ready;
+    while (!atomic_load(&epoll_writes_done)) {
+        if (epoll_wait(epoll_wait_fd, &ready, 1, EPOLL_WAIT_MILLISECONDS) == 1) atomic_fetch_add(&epoll_wakes_seen, 1);
+        uint64_t value;
+        (void)!read(epoll_wake_fd, &value, sizeof(value));
+    }
+    return NULL;
+}
+
+static int epoll_waiters_woken(void) {
+    epoll_wake_fd = eventfd(0, EFD_NONBLOCK);
+    epoll_wait_fd = epoll_create1(0);
+    struct epoll_event interest = { .events = EPOLLIN };
+    epoll_ctl(epoll_wait_fd, EPOLL_CTL_ADD, epoll_wake_fd, &interest);
+    atomic_store(&epoll_wakes_seen, 0);
+    atomic_store(&epoll_writes_done, 0);
+    pthread_t waiters[WORKER_COUNT];
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&waiters[index], NULL, epoll_blocking_waiter, NULL);
+    for (int round = 0; round < EPOLL_WAKE_ROUNDS; round++) {
+        uint64_t value = 1;
+        (void)!write(epoll_wake_fd, &value, sizeof(value));
+        sched_yield();
+    }
+    atomic_store(&epoll_writes_done, 1);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(waiters[index], NULL);
+    close(epoll_wait_fd);
+    close(epoll_wake_fd);
+    return atomic_load(&epoll_wakes_seen) > 0;
+}
+
+#define UNIX_STREAM_BYTES (256 * 1024)
+#define UNIX_PIECE_MAXIMUM 3000
+
+static int unix_stream_ends[2];
+
+/* Pieces of changing sizes, so sends and receives split the counting pattern at different places. */
+static void *unix_stream_writer(void *argument) {
+    (void)argument;
+    uint8_t piece[UNIX_PIECE_MAXIMUM];
+    for (int sent = 0, size = 1; sent < UNIX_STREAM_BYTES; size = size % UNIX_PIECE_MAXIMUM + 7) {
+        int length = size < UNIX_STREAM_BYTES - sent ? size : UNIX_STREAM_BYTES - sent;
+        for (int index = 0; index < length; index++) piece[index] = (uint8_t)(sent + index);
+        ssize_t written = send(unix_stream_ends[0], piece, (size_t)length, 0);
+        if (written <= 0) return NULL;
+        sent += (int)written;
+    }
+    return NULL;
+}
+
+static int unix_stream_intact(void) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, unix_stream_ends) < 0) return 0;
+    pthread_t writer;
+    pthread_create(&writer, NULL, unix_stream_writer, NULL);
+    uint8_t piece[UNIX_PIECE_MAXIMUM];
+    int received = 0, intact = 1;
+    for (int size = 5; received < UNIX_STREAM_BYTES && intact; size = size % UNIX_PIECE_MAXIMUM + 11) {
+        ssize_t length = recv(unix_stream_ends[1], piece, (size_t)size, 0);
+        if (length <= 0) { intact = 0; break; }
+        for (ssize_t index = 0; index < length; index++) if (piece[index] != (uint8_t)(received + index)) intact = 0;
+        received += (int)length;
+    }
+    pthread_join(writer, NULL);
+    close(unix_stream_ends[0]);
+    close(unix_stream_ends[1]);
+    return intact;
+}
+
+static void *unix_blocked_receiver(void *argument) {
+    char byte;
+    *(ssize_t *)argument = recv(unix_stream_ends[1], &byte, 1, 0);
+    return NULL;
+}
+
+/* A receive blocked on an empty socket ends with end of file when the other end closes. */
+static int unix_hangup_wakes_receiver(void) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, unix_stream_ends) < 0) return 0;
+    ssize_t result = -2;
+    pthread_t receiver;
+    pthread_create(&receiver, NULL, unix_blocked_receiver, &result);
+    usleep(20000);
+    close(unix_stream_ends[0]);
+    pthread_join(receiver, NULL);
+    close(unix_stream_ends[1]);
+    return result == 0;
+}
+
+/* SCM_RIGHTS on the lock-free path: an eventfd crosses the socket and its counter is read on the other side. */
+static int unix_rights_pass(void) {
+    int ends[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends) < 0) return 0;
+    int passed = eventfd(7, 0);
+    char byte = 'x', control[CMSG_SPACE(sizeof(int))] = { 0 };
+    struct iovec vector = { &byte, 1 };
+    struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control) };
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    *header = (struct cmsghdr){ .cmsg_len = CMSG_LEN(sizeof(int)), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS };
+    memcpy(CMSG_DATA(header), &passed, sizeof(int));
+    int sent = sendmsg(ends[0], &message, 0) == 1;
+    close(passed);
+    memset(control, 0, sizeof(control));
+    message.msg_controllen = sizeof(control);
+    int received_fd = -1;
+    if (sent && recvmsg(ends[1], &message, 0) == 1 && (header = CMSG_FIRSTHDR(&message)) && header->cmsg_type == SCM_RIGHTS)
+        memcpy(&received_fd, CMSG_DATA(header), sizeof(int));
+    uint64_t value = 0;
+    int counted = received_fd >= 0 && read(received_fd, &value, sizeof(value)) == sizeof(value) && value == 7;
+    if (received_fd >= 0) close(received_fd);
+    close(ends[0]);
+    close(ends[1]);
+    return counted;
+}
+
+#define DUP_ROUNDS     5000
+#define DESCRIPTOR_SPAN 1024
+
+static atomic_int descriptor_owned[DESCRIPTOR_SPAN];
+static atomic_int descriptors_shared;
+
+/* Every dup must return a descriptor no other thread holds; dup2 to 127, 255, 511 and 1023 grows the table meanwhile. */
+static void *dup_close_worker(void *argument) {
+    int index = (int)(intptr_t)argument;
+    for (int round = 0; round < DUP_ROUNDS; round++) {
+        int fd = dup(0);
+        if (fd < 0 || fd >= DESCRIPTOR_SPAN) continue;
+        if (atomic_exchange(&descriptor_owned[fd], 1)) atomic_fetch_add(&descriptors_shared, 1);
+        if (round % 1000 == index) dup2(0, (128 << index) - 1);
+        atomic_store(&descriptor_owned[fd], 0);
+        close(fd);
+    }
+    return NULL;
+}
+
+static int descriptors_unique(void) {
+    int baseline = dup(0);
+    close(baseline);
+    pthread_t workers[WORKER_COUNT];
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&workers[index], NULL, dup_close_worker, (void *)(intptr_t)index);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(workers[index], NULL);
+    for (int index = 0; index < WORKER_COUNT; index++) close((128 << index) - 1);
+    int after = dup(0);
+    close(after);
+    return atomic_load(&descriptors_shared) == 0 && after == baseline;
+}
+
+static void test_file_races(void) {
+    int pipe_intact = pipe_messages_intact(), close_survived = close_races_survived(), epoll_woken = epoll_waiters_woken();
+    int stream_intact = unix_stream_intact(), hangup = unix_hangup_wakes_receiver(), rights = unix_rights_pass();
+    int unique = descriptors_unique();
+    char detail[320];
+    snprintf(detail, sizeof(detail), "pipe messages from %d writers intact %s, reads racing close and dup2 %s, epoll_wait waiters woken %s, "
+             "AF_UNIX stream intact %s, hangup wakes a receiver %s, SCM_RIGHTS %s, concurrent dup gives unique descriptors %s",
+             WORKER_COUNT, pipe_intact ? "yes" : "no", close_survived ? "ok" : "wrong", epoll_woken ? "yes" : "no",
+             stream_intact ? "yes" : "no", hangup ? "yes" : "no", rights ? "ok" : "wrong", unique ? "yes" : "no");
+    report("FILE-RACES", pipe_intact && close_survived && epoll_woken && stream_intact && hangup && rights && unique, detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_cpu_frequency();
@@ -865,6 +1147,7 @@ int main(int argc, char **argv) {
     test_syscall_scaling();
     test_fault_scaling();
     test_vdso();
+    test_file_races();
     test_affinity();
     test_nice();
     test_sleep();

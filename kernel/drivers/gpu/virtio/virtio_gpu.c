@@ -1,12 +1,12 @@
 /* kernel/drivers/gpu/virtio/virtio_gpu.c — VirtIO-GPU driver: control queue with several commands in flight, 2D and virgl 3D commands. See docs/drivers/graphics.md */
 #include "virtio_gpu.h"
-#include "drivers/gpu/fb.h"
+#include "drivers/gpu/framebuffer/fb.h"
 #include "hal/platform/serial.h"
 #include "hal/platform/time/system_timer.h"
 #include "hal/bus/pci.h"
 #include "hal/bus/virtio.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
+#include "mm/physical/pmm.h"
+#include "mm/virtual/vmm.h"
 #include "sched/sched.h"
 #include <stdint.h>
 #include <stddef.h>

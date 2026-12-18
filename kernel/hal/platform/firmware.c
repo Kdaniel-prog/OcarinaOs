@@ -1,8 +1,8 @@
 #include "firmware.h"
 #include "serial.h"
-#include "limine_requests.h"
+#include "hal/platform/limine/limine_requests.h"
 #include "hal/cpu/spinlock.h"
-#include "mm/vmm.h"
+#include "mm/virtual/vmm.h"
 #include "compatibility/linux/linux_uapi.h"
 #include <stdint.h>
 

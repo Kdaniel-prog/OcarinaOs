@@ -1,11 +1,12 @@
-/* kernel/net/tcp/tcp.c — TCP per RFC 9293: RFC 7323 scaling and timestamps, RFC 2018/6675 SACK, CUBIC, RFC 6298 RTO, RFC 5961, RFC 6528 (see docs/kernel/network-stack.md, "TCP"). */
+/* kernel/net/tcp/tcp.c — TCP per RFC 9293: RFC 7323 scaling and timestamps, RFC 2018/6675 SACK, RFC 8985 RACK-TLP, CUBIC, RFC 6298 RTO, RFC 5961, RFC 6528 (see docs/kernel/network-stack.md, "TCP"). */
 #include "tcp.h"
-#include "tcp_cubic.h"
+#include "net/tcp/congestion/tcp_cubic.h"
 #include "tcp_ranges.h"
+#include "net/tcp/recovery/tcp_rack.h"
 #include "net/core/network_timer.h"
 #include "compatibility/linux/linux_uapi.h"
 #include "hal/platform/time/system_timer.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 
 #define TCP_FLAG_FIN  0x01
 #define TCP_FLAG_SYN  0x02
@@ -35,6 +36,8 @@
 #define TCP_RTO_INITIAL          1000
 #define TCP_RTO_MINIMUM          200
 #define TCP_RTO_MAXIMUM          120000
+#define TCP_LOSS_PROBE_MINIMUM   10       // Linux TCP_TIMEOUT_MIN for the probe timeout
+#define TCP_DELAYED_ACK_MAXIMUM  200      // Linux TCP_DELACK_MAX: a peer may hold the ACK of a lone segment this long
 #define TCP_SYN_RETRIES          6
 #define TCP_SYN_ACK_RETRIES      5
 #define TCP_DATA_RETRIES         15
@@ -108,11 +111,18 @@ struct tcp_connection {
     uint32_t                duplicate_acks, recovery_point;
     int                     in_recovery, congestion_limited;
     tcp_cubic_t             cubic;
-    /* RFC 6675 scoreboard; ends are exclusive (HighRxt + 1, RescueRxt + 1). */
+    /* RFC 6675 scoreboard; the end is exclusive (HighRxt + 1). */
     tcp_range_set_t        *sacked_ranges;
-    uint32_t                high_retransmitted, rescue_end;
-    /* Receive buffer auto-tuning (Linux tcp_rcv_space_adjust). */
+    uint32_t                high_retransmitted;
+    /* RFC 8985 RACK-TLP: time-based loss detection, a reordering timer and tail loss probes share loss_timer. */
+    tcp_rack_t              rack;
+    network_timer_t         loss_timer;
+    int                     loss_timer_probe;                       // the armed loss_timer is a probe timeout, not a reordering wait
+    int                     probe_outstanding, probe_retransmitted;
+    uint32_t                probe_end;                              // TLP.end_seq
+    /* Receive buffer auto-tuning (Linux tcp_rcv_space_adjust); times in microseconds. */
     uint32_t                receive_rtt, receive_rtt_sequence, receive_space, receive_space_copied;
+    uint32_t                receive_window_announced;   /* window size in the last ACK (Linux rcv_wnd) */
     uint64_t                receive_rtt_start, receive_space_start;
     tcp_statistics_t        statistics;
     network_timer_t         retransmit_timer, persist_timer, keepalive_timer, state_timer;
@@ -319,6 +329,7 @@ static void connection_timer_expired_retransmit(network_timer_t *timer);
 static void connection_timer_expired_persist(network_timer_t *timer);
 static void connection_timer_expired_keepalive(network_timer_t *timer);
 static void connection_timer_expired_state(network_timer_t *timer);
+static void connection_timer_expired_loss(network_timer_t *timer);
 
 static tcp_connection_t *connection_allocate(const tcp_settings_t *settings) {
     tcp_connection_t *connection = slab_allocate(&connection_cache);
@@ -335,6 +346,7 @@ static tcp_connection_t *connection_allocate(const tcp_settings_t *settings) {
     network_timer_initialize(&connection->persist_timer, connection_timer_expired_persist);
     network_timer_initialize(&connection->keepalive_timer, connection_timer_expired_keepalive);
     network_timer_initialize(&connection->state_timer, connection_timer_expired_state);
+    network_timer_initialize(&connection->loss_timer, connection_timer_expired_loss);
     return connection;
 }
 
@@ -346,6 +358,7 @@ static void connection_put(tcp_connection_t *connection) {
     ring_free(&connection->receive_queue);
     tcp_range_clear(&connection->received_ranges);
     tcp_range_clear(&connection->sacked_ranges);
+    tcp_rack_free(&connection->rack);
     kfree(connection);
 }
 
@@ -357,6 +370,7 @@ static void cancel_timers(tcp_connection_t *connection) {
     network_timer_cancel(&connection->persist_timer);
     network_timer_cancel(&connection->keepalive_timer);
     network_timer_cancel(&connection->state_timer);
+    network_timer_cancel(&connection->loss_timer);
 }
 
 static void accept_queue_remove(tcp_connection_t *listener, tcp_connection_t *child) {
@@ -397,6 +411,7 @@ static void tcp_done(tcp_connection_t *connection) {
     bind_remove(connection);
     ring_free(&connection->send_queue);
     tcp_range_clear(&connection->sacked_ranges);
+    tcp_rack_free(&connection->rack);
     connection_wakeup(connection);
     connection_put(connection);
 }
@@ -413,6 +428,8 @@ static void connection_fail(tcp_connection_t *connection, int error) {
 }
 
 /* ── Output ──────────────────────────────────────────────────────────── */
+
+static uint64_t clock_microseconds(void) { return system_timer_nanoseconds() / 1000; }
 
 static uint32_t receive_window(const tcp_connection_t *connection) {
     uint32_t space = connection->read_shut_down ? TCP_MAXIMUM_WINDOW : ring_space(&connection->receive_queue);
@@ -592,10 +609,12 @@ static void send_segment(tcp_connection_t *connection, const tcp_segment_t *segm
     header->checksum = transport_checksum(&flow, packet->data, packet->length);
     if (flags & TCP_FLAG_ACK) {
         connection->receive_window_edge = connection->receive_next + window;
+        connection->receive_window_announced = window;
         connection->last_acknowledgment_sent = connection->receive_next;
     }
     count_sent(connection, segment);
     uint32_t end = sequence + length + (syn ? 1 : 0) + ((flags & TCP_FLAG_FIN) ? 1 : 0);
+    if (connection->selective_acknowledgments && !syn && end != sequence) tcp_rack_transmitted(&connection->rack, sequence, end, clock_microseconds());
     if (sequence_less(connection->send_maximum, end)) connection->send_maximum = end;
     ip_send_options_t options_for_ip = send_options(connection);
     ip_send(packet, &flow, &options_for_ip);
@@ -652,6 +671,23 @@ static void start_rtt_measurement(tcp_connection_t *connection) {
     connection->rtt_start = network_milliseconds();
 }
 
+/* RFC 8985 7.2: two smoothed RTTs after the last send a probe asks the peer to SACK a silent tail; the RTO stays armed behind it. */
+static void schedule_loss_probe(tcp_connection_t *connection) {
+    if (connection->loss_timer.armed && !connection->loss_timer_probe) return;   // a reordering wait decides first
+    uint32_t in_flight = connection->send_next - connection->send_unacknowledged;
+    uint32_t timeout = connection->smoothed_rtt ? 2 * connection->smoothed_rtt : TCP_RTO_INITIAL;
+    if (in_flight <= connection->send_mss) timeout = maximum(timeout, connection->smoothed_rtt * 3 / 2 + TCP_DELAYED_ACK_MAXIMUM);
+    timeout = maximum(timeout, TCP_LOSS_PROBE_MINIMUM);
+    int eligible = connection->selective_acknowledgments && in_flight && !connection->in_recovery && !connection->probe_outstanding &&
+                   !sequence_less(connection->send_unacknowledged, connection->recovery_point) && timeout < connection->retransmission_timeout;
+    if (!eligible) {
+        if (connection->loss_timer_probe) network_timer_cancel(&connection->loss_timer);
+        return;
+    }
+    connection->loss_timer_probe = 1;
+    network_timer_arm_in(&connection->loss_timer, timeout);
+}
+
 /* After a timeout SND.NXT walks back over sent data: SACKed ranges are skipped, and a segment stops before the next one. */
 static uint32_t skip_sacked(tcp_connection_t *connection, uint32_t data_end, uint32_t length) {
     if (!sequence_less(connection->send_next, connection->send_maximum)) return length;
@@ -705,6 +741,7 @@ static void tcp_output(tcp_connection_t *connection) {
         connection->persist_backoff = connection->retransmission_timeout;
         network_timer_arm_in(&connection->persist_timer, connection->persist_backoff);
     }
+    schedule_loss_probe(connection);
 }
 
 /* ── Timers ──────────────────────────────────────────────────────────── */
@@ -724,6 +761,8 @@ static void timeout_recovery(tcp_connection_t *connection) {
     connection->high_retransmitted = connection->send_unacknowledged;
     tcp_range_clear(&connection->sacked_ranges);
     connection->send_next = connection->send_unacknowledged;
+    connection->probe_outstanding = 0;
+    network_timer_cancel(&connection->loss_timer);
 }
 
 static void connection_timer_expired_retransmit(network_timer_t *timer) {
@@ -857,7 +896,7 @@ static void start_connection(tcp_connection_t *connection) {
     connection->send_next = connection->initial_send_sequence + 1;
     connection->send_base = connection->initial_send_sequence + 1;
     connection->send_maximum = connection->initial_send_sequence;
-    connection->recovery_point = connection->high_retransmitted = connection->rescue_end = connection->initial_send_sequence;
+    connection->recovery_point = connection->high_retransmitted = connection->initial_send_sequence;
     connection->receive_window_shift = own_window_shift(connection);
     connection->timestamp_offset = network_random();
     connection->last_received = network_milliseconds();
@@ -961,7 +1000,7 @@ int64_t tcp_send(tcp_connection_t *connection, const tcp_buffer_t *buffer) {
 
 /* Receive buffer auto-tuning: once per receiver RTT, grow the buffer to twice what the reader took (Linux tcp_rcv_space_adjust). */
 static void receive_space_adjust(tcp_connection_t *connection, uint32_t copied) {
-    uint64_t now = network_milliseconds();
+    uint64_t now = clock_microseconds();
     connection->receive_space_copied += copied;
     if (!connection->receive_rtt || now - connection->receive_space_start < connection->receive_rtt) return;
     uint32_t taken = connection->receive_space_copied, space = maximum(connection->receive_space, 1);
@@ -1129,7 +1168,7 @@ void tcp_get_info(const tcp_connection_t *connection, struct tcp_info *info) {
     info->tcpi_rto = connection->retransmission_timeout * 1000;
     info->tcpi_rtt = connection->smoothed_rtt * 1000;
     info->tcpi_rttvar = connection->rtt_variance * 1000;
-    info->tcpi_rcv_rtt = connection->receive_rtt * 1000;
+    info->tcpi_rcv_rtt = connection->receive_rtt;
     info->tcpi_last_data_sent = milliseconds_since(statistics->last_data_sent);
     info->tcpi_last_data_recv = milliseconds_since(statistics->last_data_received);
     info->tcpi_last_ack_recv = milliseconds_since(statistics->last_ack_received);
@@ -1260,7 +1299,7 @@ static void become_established(tcp_connection_t *connection, const segment_t *se
     connection->congestion_window = minimum(TCP_INITIAL_WINDOW_SEGMENTS * connection->send_mss, maximum(2u * connection->send_mss, 14600));
     /* Linux starts from the window it advertises, half the buffer (tcp_adv_win_scale 1): a reader taking a whole window per RTT then grows it. */
     connection->receive_space = minimum(receive_window(connection) / 2, TCP_INITIAL_WINDOW_SEGMENTS * connection->send_mss);
-    connection->receive_space_start = network_milliseconds();
+    connection->receive_space_start = clock_microseconds();
     network_timer_cancel(&connection->retransmit_timer);
     arm_keepalive(connection);
     connection_wakeup(connection);
@@ -1409,15 +1448,15 @@ static void store_out_of_order(tcp_connection_t *connection, const segment_t *se
     ring->extent = maximum(ring->extent, end);
 }
 
-/* The receiver's RTT for auto-tuning: the time to receive one advertised window (Linux tcp_rcv_rtt_measure). */
+/* The receiver's RTT for auto-tuning: the time to receive one whole announced window (Linux tcp_rcv_rtt_measure). */
 static void measure_receive_rtt(tcp_connection_t *connection) {
-    uint64_t now = network_milliseconds();
+    uint64_t now = clock_microseconds();
     if (connection->receive_rtt_start) {
         if (sequence_less(connection->receive_next, connection->receive_rtt_sequence)) return;
         uint32_t sample = maximum((uint32_t)(now - connection->receive_rtt_start), 1);
         connection->receive_rtt = connection->receive_rtt ? minimum(connection->receive_rtt, sample) : sample;
     }
-    connection->receive_rtt_sequence = connection->receive_next + advertised_window(connection);
+    connection->receive_rtt_sequence = connection->receive_next + connection->receive_window_announced;
     connection->receive_rtt_start = now;
 }
 
@@ -1478,9 +1517,13 @@ static void grow_congestion_window(tcp_connection_t *connection, uint32_t acknow
 }
 
 /* RFC 9438 4.6: ssthresh = beta * flight size on entering loss recovery; recovery lasts until everything sent is acknowledged. */
-static void enter_congestion_recovery(tcp_connection_t *connection) {
+static void reduce_slow_start_threshold(tcp_connection_t *connection) {
     uint32_t in_flight = connection->send_maximum - connection->send_unacknowledged;
     connection->slow_start_threshold = tcp_cubic_reduce(&connection->cubic, connection->congestion_window, in_flight, connection->send_mss);
+}
+
+static void enter_congestion_recovery(tcp_connection_t *connection) {
+    reduce_slow_start_threshold(connection);
     connection->recovery_point = connection->send_maximum;
     connection->in_recovery = 1;
     connection->rtt_measuring = 0;
@@ -1553,7 +1596,7 @@ static uint32_t highest_sacked(const tcp_connection_t *connection) {
 }
 
 /* IsLost(): unSACKed bytes below the result have DupThresh ranges or more than (DupThresh - 1) * SMSS SACKed bytes above them. */
-static uint32_t lost_boundary(const tcp_connection_t *connection) {
+static uint32_t duplicate_threshold_boundary(const tcp_connection_t *connection) {
     const tcp_range_set_t *set = connection->sacked_ranges;
     uint32_t count = tcp_range_count(set), sacked = 0, limit = (TCP_DUPLICATE_THRESHOLD - 1) * segment_size(connection);
     for (uint32_t above = 1; above <= count; above++) {
@@ -1562,6 +1605,13 @@ static uint32_t lost_boundary(const tcp_connection_t *connection) {
         if (above >= TCP_DUPLICATE_THRESHOLD || sacked > limit) return range->start;
     }
     return connection->send_unacknowledged;
+}
+
+/* Bytes below the result that are not SACKed are lost: by IsLost(), or because RACK timed out their first transmission. */
+static uint32_t lost_boundary(const tcp_connection_t *connection) {
+    uint32_t boundary = duplicate_threshold_boundary(connection), rack_lost = connection->rack.lost_end;
+    if (rack_lost && sequence_less(boundary, rack_lost) && sequence_less_equal(rack_lost, connection->send_maximum)) return rack_lost;
+    return boundary;
 }
 
 /* SetPipe(): unSACKed bytes not lost, plus unSACKed bytes retransmitted (below HighRxt). */
@@ -1601,26 +1651,23 @@ static uint32_t send_new_data(tcp_connection_t *connection) {
     return length;
 }
 
-/* NextSeg() rule 4: once per recovery, the segment holding the highest unSACKed byte; HighRxt stays. */
-static uint32_t rescue_retransmit(tcp_connection_t *connection) {
-    uint32_t unacknowledged = connection->send_unacknowledged, top = connection->send_maximum, size = segment_size(connection);
-    if (sequence_less(unacknowledged, connection->rescue_end)) return 0;
-    const tcp_range_t *last = tcp_range_find(connection->sacked_ranges, top - 1);
-    if (last) top = last->start;
-    if (!sequence_less(unacknowledged, top)) return 0;
-    uint32_t start = top - unacknowledged > size ? top - size : unacknowledged;
-    if (connection->fin_sent && top - 1 == connection->fin_sequence) start = connection->fin_sequence;
-    connection->rescue_end = connection->recovery_point;
-    return retransmit(connection, start, top - start);
+/* A retransmission RACK found lost again goes first: HighRxt has already passed it (RFC 8985 6.2). */
+static uint32_t resend_lost_retransmission(tcp_connection_t *connection) {
+    tcp_range_t lost;
+    if (!tcp_rack_lost_retransmission(&connection->rack, &lost) || !sequence_less(connection->send_unacknowledged, lost.end)) return 0;
+    uint32_t start = sequence_less(lost.start, connection->send_unacknowledged) ? connection->send_unacknowledged : lost.start;
+    return retransmit(connection, start, minimum(lost.end - start, segment_size(connection)));
 }
 
 static uint32_t send_next_segment(tcp_connection_t *connection) {
+    uint32_t resent = resend_lost_retransmission(connection);
+    if (resent) return resent;
     uint32_t start = hole_start(connection), sacked_end = highest_sacked(connection);
     if (sequence_less(start, lost_boundary(connection)) && sequence_less(start, sacked_end)) return retransmit_hole(connection, start);
     uint32_t sent = send_new_data(connection);
     if (sent) return sent;
     if (sequence_less(start, sacked_end)) return retransmit_hole(connection, start);
-    return rescue_retransmit(connection);
+    return 0;
 }
 
 /* Step (C): send while cwnd - pipe >= 1 SMSS. */
@@ -1640,7 +1687,6 @@ static void enter_sack_recovery(tcp_connection_t *connection) {
     connection->congestion_window = connection->slow_start_threshold;
     connection->high_retransmitted = connection->send_unacknowledged;
     retransmit_hole(connection, connection->send_unacknowledged);
-    connection->rescue_end = connection->high_retransmitted;
     sack_transmit(connection);
 }
 
@@ -1652,11 +1698,71 @@ static void sack_on_ack(tcp_connection_t *connection, uint32_t acknowledged, int
         return;
     }
     if (acknowledged) grow_congestion_window(connection, acknowledged);
-    if (!newly_sacked) return;
-    connection->duplicate_acks++;
+    if (newly_sacked) connection->duplicate_acks++;
     if (sequence_less(connection->send_unacknowledged, connection->recovery_point)) return;   // RFC 6675 5.1: after a timeout
     if (connection->duplicate_acks >= TCP_DUPLICATE_THRESHOLD || sequence_less(connection->send_unacknowledged, lost_boundary(connection)))
         enter_sack_recovery(connection);
+}
+
+/* ── RACK-TLP (RFC 8985) ── */
+
+/* A reordering wait is rounded up to the network timer's milliseconds. */
+static void rack_detect_losses(tcp_connection_t *connection, uint64_t now) {
+    uint32_t window = tcp_rack_reorder_window(&connection->rack, connection->in_recovery, connection->smoothed_rtt * 1000);
+    uint32_t wait = tcp_rack_detect_losses(&connection->rack, now, window);
+    if (wait) {
+        connection->loss_timer_probe = 0;
+        network_timer_arm_in(&connection->loss_timer, (wait + 999) / 1000);
+    } else if (connection->loss_timer.armed && !connection->loss_timer_probe) {
+        network_timer_cancel(&connection->loss_timer);
+    }
+}
+
+/* RFC 8985 6.2: the ACK's deliveries move RACK forward, then segments sent long enough before the newest delivered one are lost. */
+static void rack_on_ack(tcp_connection_t *connection, const segment_t *segment) {
+    uint64_t now = clock_microseconds();
+    tcp_rack_acknowledged(&connection->rack, connection->send_unacknowledged, now);
+    for (uint32_t index = 0; index < segment->sack_count; index++)
+        tcp_rack_sacked(&connection->rack, segment->sack[index].start, segment->sack[index].end, now);
+    rack_detect_losses(connection, now);
+}
+
+/* RFC 8985 7.4 as Linux tcp_process_tlp_ack: an ACK past a resent probe means the original was lost; a pure duplicate means both arrived. */
+static void loss_probe_acknowledged(tcp_connection_t *connection, const segment_t *segment, int progress) {
+    if (!connection->probe_outstanding || sequence_less(segment->acknowledgment, connection->probe_end)) return;
+    if (connection->probe_retransmitted && sequence_less(connection->probe_end, segment->acknowledgment)) {
+        reduce_slow_start_threshold(connection);
+        connection->congestion_window = connection->slow_start_threshold;
+    } else if (connection->probe_retransmitted && (progress || segment->data_length)) {
+        return;
+    }
+    connection->probe_outstanding = 0;
+}
+
+/* RFC 8985 7.3: new data if the peer's window takes it, else the highest segment again; its SACK lets RACK find the lost tail. */
+static void send_loss_probe(tcp_connection_t *connection) {
+    uint32_t sent = send_new_data(connection);
+    connection->probe_retransmitted = !sent;
+    tcp_range_t last;
+    if (!sent && tcp_rack_last_transmission(&connection->rack, &last))
+        sent = retransmit(connection, last.start, minimum(last.end - last.start, segment_size(connection)));
+    if (!sent) return;
+    connection->probe_outstanding = 1;
+    connection->probe_end = connection->send_next;
+    arm_retransmit(connection);
+}
+
+static void connection_timer_expired_loss(network_timer_t *timer) {
+    tcp_connection_t *connection = NETWORK_CONTAINER(timer, tcp_connection_t, loss_timer);
+    if (!may_send_data(connection->state) || connection->send_next == connection->send_unacknowledged) return;
+    if (connection->loss_timer_probe) {
+        if (!connection->in_recovery && !connection->probe_outstanding) send_loss_probe(connection);
+        return;
+    }
+    rack_detect_losses(connection, clock_microseconds());
+    if (connection->in_recovery) sack_transmit(connection);
+    else if (!sequence_less(connection->send_unacknowledged, connection->recovery_point) &&
+             sequence_less(connection->send_unacknowledged, lost_boundary(connection))) enter_sack_recovery(connection);
 }
 
 /* A cumulative acknowledgment: data leaves the send queue; returns the bytes newly acknowledged. */
@@ -1703,8 +1809,12 @@ static int process_ack(tcp_connection_t *connection, const segment_t *segment) {
                     connection->send_maximum != connection->send_unacknowledged;
     if (sequence_less(connection->send_unacknowledged, acknowledgment)) acknowledged = acknowledge_data(connection, segment);
     update_send_window(connection, segment);
-    if (connection->selective_acknowledgments) sack_on_ack(connection, acknowledged, update_scoreboard(connection, segment));
-    else if (acknowledged) newreno_on_new_ack(connection, acknowledged);
+    if (connection->selective_acknowledgments) {
+        int newly_sacked = update_scoreboard(connection, segment);
+        rack_on_ack(connection, segment);
+        loss_probe_acknowledged(connection, segment, acknowledged || newly_sacked);
+        sack_on_ack(connection, acknowledged, newly_sacked);
+    } else if (acknowledged) newreno_on_new_ack(connection, acknowledged);
     else if (duplicate) newreno_on_duplicate_ack(connection);
     if (acknowledged) expand_send_buffer(connection);
     int fin_acknowledged = connection->fin_sent && sequence_less(connection->fin_sequence, connection->send_unacknowledged);

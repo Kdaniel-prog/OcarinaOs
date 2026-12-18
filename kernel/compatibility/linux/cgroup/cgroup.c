@@ -1,8 +1,8 @@
 /* kernel/compatibility/linux/cgroup/cgroup.c — cgroup v2 core: the hierarchy, membership, task charges and the cgroup.* files; see docs/kernel/linux-abi.md ("cgroup v2"). */
 #include "cgroup_internal.h"
 #include "vfs/notify.h"
-#include "mm/heap.h"
-#include "compatibility/linux/process/credentials.h"
+#include "mm/heap/heap.h"
+#include "compatibility/linux/process/credentials/credentials.h"
 
 #define ALL_CONTROLLERS ((1u << CGROUP_CONTROLLER_COUNT) - 1)
 

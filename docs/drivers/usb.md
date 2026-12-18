@@ -6,12 +6,12 @@ Bluetooth.
 
 | File | Role |
 |------|------|
-| `kernel/drivers/usb/xhci.c/h` | xHCI host controller: rings, slots, root ports, transfers |
+| `kernel/drivers/usb/host/xhci.c/h` | xHCI host controller: rings, slots, root ports, transfers |
 | `kernel/drivers/usb/usb.c/h` | USB core: enumeration, configuration, class driver dispatch, hotplug, the USB thread |
-| `kernel/drivers/usb/usb_hid.c/h` | HID: boot protocol keyboards and mice, report protocol devices (gamepads, tablets) |
-| `kernel/drivers/usb/hid_report.c/h` | HID report descriptor parser and evdev mapping ([input.md](input.md)) |
+| `kernel/drivers/usb/hid/usb_hid.c/h` | HID: boot protocol keyboards and mice, report protocol devices (gamepads, tablets) |
+| `kernel/drivers/usb/hid/hid_report.c/h` | HID report descriptor parser and evdev mapping ([input.md](input.md)) |
 | `kernel/drivers/usb/usb_hub.c/h` | USB 2 and USB 3 hubs |
-| `kernel/drivers/usb/usb_storage.c/h` | Mass storage: Bulk-Only Transport + SCSI, read and write, on `kernel/block` |
+| `kernel/drivers/usb/storage/usb_storage.c/h` | Mass storage: Bulk-Only Transport + SCSI, read and write, on `kernel/block` |
 | `kernel/drivers/bluetooth/bluetooth.c/h` | Bluetooth HCI over USB behind the `bt_*` API |
 
 ## Interrupts and the USB thread
@@ -77,10 +77,10 @@ Boot keyboards and mice (interface subclass 1, protocol 1 or 2) keep the boot pr
 `SET_IDLE(0)`, then the interrupt IN endpoint is polled by the controller.
 
 - **Keyboard:** each 8-byte report lists the keys held. The driver turns differences into scancode set 1
-  bytes (0xE0 prefix for extended keys) and feeds `keyboard_process_scancode()` in `kernel/drivers/input/kbd.c`, the same path
+  bytes (0xE0 prefix for extended keys) and feeds `keyboard_process_scancode()` in `kernel/drivers/input/ps2/kbd.c`, the same path
   as PS/2. The recovery console and `/dev/input/event0` therefore see USB keys with no extra code; extended keys reach
   evdev as their Linux key codes (`KEY_UP`, `KEY_DELETE`, ...).
-- **Mouse:** buttons and relative X/Y go to `mouse_process_motion()` in `kernel/drivers/input/mouse.c`, the same path as PS/2
+- **Mouse:** buttons and relative X/Y go to `mouse_process_motion()` in `kernel/drivers/input/ps2/mouse.c`, the same path as PS/2
   (cursor, callbacks, `/dev/input/event1`).
 - The PS/2 IRQ handlers share these paths, so USB input runs with interrupts disabled for the call.
 

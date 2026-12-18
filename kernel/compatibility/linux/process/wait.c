@@ -2,6 +2,7 @@
 #include "task.h"
 #include "sched/sched.h"
 #include "core/kernel_services.h"
+#include "sched/kernel_lock.h"
 #include "hal/platform/time/system_timer.h"
 #include "hal/cpu/spinlock.h"
 #include <stddef.h>
@@ -29,7 +30,7 @@ int linux_sleep(uint64_t deadline_tick) {
     return linux_sleep_until(deadline_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK);
 }
 
-void linux_wait_queue_add(linux_wait_queue_t *queue, linux_wait_entry_t *entry) {
+static void entry_link(linux_wait_queue_t *queue, linux_wait_entry_t *entry) {
     if (entry->exclusive) {
         entry->next     = NULL;
         entry->previous = queue->tail;
@@ -45,7 +46,13 @@ void linux_wait_queue_add(linux_wait_queue_t *queue, linux_wait_entry_t *entry) 
     queue->head = entry;
 }
 
-void linux_wait_queue_remove(linux_wait_queue_t *queue, linux_wait_entry_t *entry) {
+void linux_wait_queue_add(linux_wait_queue_t *queue, linux_wait_entry_t *entry) {
+    uint64_t flags = spinlock_acquire_save(&queue->lock);
+    entry_link(queue, entry);
+    spinlock_release_restore(&queue->lock, flags);
+}
+
+static void entry_unlink(linux_wait_queue_t *queue, linux_wait_entry_t *entry) {
     if (entry->previous) entry->previous->next = entry->next;
     else queue->head = entry->next;
     if (entry->next) entry->next->previous = entry->previous;
@@ -53,18 +60,30 @@ void linux_wait_queue_remove(linux_wait_queue_t *queue, linux_wait_entry_t *entr
     entry->next = entry->previous = NULL;
 }
 
+void linux_wait_queue_remove(linux_wait_queue_t *queue, linux_wait_entry_t *entry) {
+    uint64_t flags = spinlock_acquire_save(&queue->lock);
+    entry_unlink(queue, entry);
+    spinlock_release_restore(&queue->lock, flags);
+}
+
 static int thread_wake(linux_wait_entry_t *entry) {
-    entry->woken = 1;
+    __atomic_store_n(&entry->woken, 1, __ATOMIC_RELEASE);
     sched_wake(entry->thread);
     return 1;
 }
 
+/* Entries that need the kernel lock are left to the services thread when the waker does not hold it. */
 void linux_wait_queue_wake(linux_wait_queue_t *queue, int events) {
+    int locked = kernel_lock_held(), deferred = 0;
+    uint64_t flags = spinlock_acquire_save(&queue->lock);
     for (linux_wait_entry_t *entry = queue->head, *next; entry; entry = next) {
         next = entry->next;
+        if (entry->needs_kernel_lock && !locked) { deferred = 1; continue; }
         int woke = entry->wake ? entry->wake(entry, events) : thread_wake(entry);
-        if (woke && entry->exclusive) return;
+        if (woke && entry->exclusive) break;
     }
+    spinlock_release_restore(&queue->lock, flags);
+    if (deferred) linux_wait_queue_wake_deferred(queue, events);
 }
 
 void linux_wait_queue_wake_all(linux_wait_queue_t *queue) { linux_wait_queue_wake(queue, LINUX_WAKE_ALL); }
@@ -80,6 +99,13 @@ static linux_wait_entry_t *queue_current_thread(linux_wait_queue_t *queue) {
 int linux_wait_queue_sleep(linux_wait_queue_t *queue, uint64_t deadline_tick) {
     linux_wait_entry_t *entry = queue_current_thread(queue);
     int result = linux_sleep(deadline_tick);
+    linux_wait_queue_remove(queue, entry);
+    return entry->woken ? WAIT_WOKEN : result;
+}
+
+int linux_wait_queue_sleep_unless(linux_wait_queue_t *queue, uint64_t deadline_tick, int (*ready)(void *context), void *context) {
+    linux_wait_entry_t *entry = queue_current_thread(queue);
+    int result = ready(context) ? WAIT_WOKEN : linux_sleep(deadline_tick);
     linux_wait_queue_remove(queue, entry);
     return entry->woken ? WAIT_WOKEN : result;
 }

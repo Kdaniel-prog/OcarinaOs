@@ -83,8 +83,8 @@ The USB worker owns core changes. After H01, publish the stream interface before
 
 | ID | Task | Acceptance test |
 |---|---|---|
-| H31 | Realtek RTL8111/8168/8125, `drivers/network/r8169.c` | Validate each supported revision independently, including interrupts, cable reconnect and sustained bidirectional traffic. |
-| H32 | Intel I225/I226, `drivers/network/igc.c` | Check link negotiation, packet integrity, interrupt recovery and device resume at supported speeds. |
+| H31 | Realtek RTL8111/8168/8125, `drivers/network/realtek/r8169/r8169.c` | Validate each supported revision independently, including interrupts, cable reconnect and sustained bidirectional traffic. |
+| H32 | Intel I225/I226, `drivers/network/intel/igc/igc.c` | Check link negotiation, packet integrity, interrupt recovery and device resume at supported speeds. |
 | H33 | Wi-Fi hardware validation, `drivers/wifi/` and dedicated tests | Record firmware and IDs for Intel, Realtek and MediaTek separately. Scan, associate, DHCP, transfer and reconnect. Report driver bridge gaps to Codex. |
 | H34 | Bluetooth transport, `drivers/bluetooth/` | Power, reset, scan and remove a USB adapter. Verify firmware loading and bounded retries. |
 | H35 | Bluetooth pairing after H34 | Implement L2CAP and pairing support with explicit consent. Verify reconnect, rejection and removal of stored bonds. |

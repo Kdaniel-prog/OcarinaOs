@@ -5,8 +5,8 @@
 #include "elf_loader.h"
 #include "hal/cpu/gdt.h"
 #include "sched/sched.h"
-#include "mm/heap.h"
-#include "mm/pmm.h"
+#include "mm/heap/heap.h"
+#include "mm/physical/pmm.h"
 #include <stddef.h>
 
 #define SHEBANG_LINE_MAX       256

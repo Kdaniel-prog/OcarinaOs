@@ -1,16 +1,16 @@
 /* kernel/net/ipv4/ipv4.c — IPv4 (RFC 791, RFC 1122): validation, local delivery, reassembly (RFC 815), routing and fragmentation (see docs/drivers/network.md, "IPv4"). */
 #include "ipv4.h"
-#include "icmp.h"
+#include "net/ipv4/icmp/icmp.h"
 #include "net/ip/raw.h"
 #include "net/ip/route.h"
-#include "net/core/neighbour.h"
+#include "net/core/neighbour/neighbour.h"
 #include "net/ip/reassembly.h"
 #include "net/filter/firewall.h"
 #include "net/ip/ip.h"
 #include "net/udp/udp.h"
 #include "net/tcp/tcp.h"
 #include "compatibility/linux/linux_uapi.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 
 #define FRAGMENT_MORE              0x2000
 #define FRAGMENT_DONT              0x4000

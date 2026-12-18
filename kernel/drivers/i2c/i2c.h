@@ -2,7 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "device/device.h"
-#include "lib/sleep_lock.h"
+#include "lib/locks/sleep_lock.h"
 
 /* struct i2c_msg flags (include/uapi/linux/i2c.h). */
 #define I2C_M_RD   0x0001

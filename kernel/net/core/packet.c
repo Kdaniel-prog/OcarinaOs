@@ -1,6 +1,6 @@
 /* kernel/net/core/packet.c — packet buffers, packet queues and Internet checksums (see docs/drivers/network.md). */
 #include "net.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 
 network_packet_t *network_packet_allocate(uint32_t headroom, uint32_t length) {
     network_packet_t *packet = kmalloc(sizeof(network_packet_t) + headroom + length);

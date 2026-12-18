@@ -1,8 +1,8 @@
 # Diagnostics: kernel log, console, panics and fatal faults
 
-Code: `kernel/core/log.c` (kernel log ring and console sinks), `kernel/hal/platform/serial.c` (COM1), `kernel/core/console.c`
-(system console of user programs), `kernel/compatibility/linux/system/kmsg.c` (`/dev/kmsg`, `syslog(2)`), `kernel/core/panic.c` (panics,
-fatal user faults, sysrq), `kernel/core/kernel_symbols.c` (function names), `tools/link_kernel.sh` (symbol table),
+Code: `kernel/core/log/log.c` (kernel log ring and console sinks), `kernel/hal/platform/serial.c` (COM1), `kernel/core/log/console.c`
+(system console of user programs), `kernel/compatibility/linux/system/log/kmsg.c` (`/dev/kmsg`, `syslog(2)`), `kernel/core/panic/panic.c` (panics,
+fatal user faults, sysrq), `kernel/core/panic/kernel_symbols.c` (function names), `tools/link_kernel.sh` (symbol table),
 `kernel/hal/cpu/interrupts/nmi.c` and `nmi_entry` in `kernel/arch/x86_64/irq.asm` (NMI), `kernel/lib/text/format.c` (printf-style formatting).
 
 ## Kernel log

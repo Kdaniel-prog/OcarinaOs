@@ -1,7 +1,7 @@
 #include "syscall.h"
 #include "compatibility/linux/process/task.h"
-#include "compatibility/linux/signal/signalfd.h"
-#include "compatibility/linux/file/file_permissions.h"
+#include "compatibility/linux/signal/signalfd/signalfd.h"
+#include "compatibility/linux/file/access/file_permissions.h"
 #include "compatibility/linux/vdso/vdso.h"
 #include "hal/platform/serial.h"
 #include "sched/sched.h"
@@ -15,9 +15,23 @@ static uint8_t syscall_lock_free[SYSCALL_MAX];
 
 /* Calls that run without the kernel lock; each one's own locking is listed in docs/kernel/scheduler.md ("Lock-free system calls"). */
 static const uint16_t lock_free_syscalls[] = {
+    0,   /* read */
+    1,   /* write */
+    3,   /* close */
+    7,   /* poll */
+    17,  /* pread64 */
+    18,  /* pwrite64 */
+    19,  /* readv */
+    20,  /* writev */
     24,  /* sched_yield */
+    32,  /* dup */
+    33,  /* dup2 */
     35,  /* nanosleep */
     39,  /* getpid */
+    44,  /* sendto */
+    45,  /* recvfrom */
+    46,  /* sendmsg */
+    47,  /* recvmsg */
     96,  /* gettimeofday */
     186, /* gettid */
     201, /* time */
@@ -25,8 +39,15 @@ static const uint16_t lock_free_syscalls[] = {
     228, /* clock_gettime */
     229, /* clock_getres */
     230, /* clock_nanosleep */
+    232, /* epoll_wait */
+    271, /* ppoll */
     273, /* set_robust_list */
+    281, /* epoll_pwait */
+    292, /* dup3 */
+    299, /* recvmmsg */
+    307, /* sendmmsg */
     309, /* getcpu */
+    441, /* epoll_pwait2 */
     449, /* futex_waitv */
 };
 
