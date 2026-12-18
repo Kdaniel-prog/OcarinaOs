@@ -1,6 +1,6 @@
 # Security
 
-OcarinaOs is experimental. Do not use it on a machine that holds data you care about.
+OcarinaOs is in development. Do not use it yet on a machine that holds data you care about.
 
 ## Reporting a problem
 

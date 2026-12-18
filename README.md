@@ -10,7 +10,7 @@ Linux programs run on it directly, Windows programs through Wine.**
 [![License: GPL v2](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
 ![x86-64](https://img.shields.io/badge/arch-x86--64-informational)
 ![BIOS and UEFI](https://img.shields.io/badge/boot-BIOS%20%7C%20UEFI-informational)
-![Experimental](https://img.shields.io/badge/status-experimental-orange)
+![In development](https://img.shields.io/badge/status-in%20development-yellow)
 
 <img src="docs/images/setup-welcome.jpg" width="880" alt="The OcarinaOs setup wizard">
 
