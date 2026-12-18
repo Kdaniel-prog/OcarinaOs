@@ -1,4 +1,4 @@
-/* kernel/hal/platform/time/hpet.h — HPET main counter: calibration reference and fallback clock source (see docs/scheduler.md). */
+/* kernel/hal/platform/time/hpet.h — HPET main counter: calibration reference and fallback clock source (see docs/kernel/scheduler.md). */
 #pragma once
 #include <stdint.h>
 

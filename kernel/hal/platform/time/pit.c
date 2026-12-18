@@ -1,4 +1,4 @@
-/* kernel/hal/platform/time/pit.c — 8254 PIT channel 0: reference interrupt for timer calibration at boot (see docs/scheduler.md). */
+/* kernel/hal/platform/time/pit.c — 8254 PIT channel 0: reference interrupt for timer calibration at boot (see docs/kernel/scheduler.md). */
 #include "pit.h"
 #include "hal/cpu/port_io.h"
 

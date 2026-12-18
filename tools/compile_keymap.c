@@ -1,4 +1,4 @@
-/* tools/compile_keymap.c — host tool: writes the full xkb keymap of a layout, so the ISO needs no xkb data (docs/compositor.md). */
+/* tools/compile_keymap.c — host tool: writes the full xkb keymap of a layout, so the ISO needs no xkb data (docs/desktop/compositor.md). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <xkbcommon/xkbcommon.h>

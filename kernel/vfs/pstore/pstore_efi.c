@@ -1,4 +1,4 @@
-/* kernel/vfs/pstore/pstore_efi.c — Linux drivers/firmware/efi/efi-pstore.c: one UEFI variable per dump part (see docs/crash-capture.md). */
+/* kernel/vfs/pstore/pstore_efi.c — Linux drivers/firmware/efi/efi-pstore.c: one UEFI variable per dump part (see docs/kernel/crash-capture.md). */
 #include "pstore_backend.h"
 #include "hal/platform/firmware.h"
 #include "mm/heap.h"

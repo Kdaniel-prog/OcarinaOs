@@ -1,4 +1,4 @@
-/* distribution/desktop/setup_wizard/navigation.c — the page table, Back and Next, and the toolkit's draw and key handlers (docs/setup-wizard.md). */
+/* distribution/desktop/setup_wizard/navigation.c — the page table, Back and Next, and the toolkit's draw and key handlers (docs/desktop/setup-wizard.md). */
 #include "setup_wizard.h"
 #include <stdio.h>
 #include <xkbcommon/xkbcommon-keysyms.h>

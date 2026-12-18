@@ -73,7 +73,7 @@ typedef struct thread {
     uint64_t        user_rip;
     uint64_t        user_rsp;
 
-    // Scheduling state, see docs/scheduler.md (owned by kernel/sched/sched.c).
+    // Scheduling state, see docs/kernel/scheduler.md (owned by kernel/sched/sched.c).
     volatile uint32_t cpu;                // run queue the thread belongs to
     volatile uint32_t on_cpu;             // running or still being switched away from
     volatile uint32_t wakeup_pending;     // a wake-up arrived; the next block returns at once

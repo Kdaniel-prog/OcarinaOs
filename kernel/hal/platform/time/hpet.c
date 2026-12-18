@@ -1,4 +1,4 @@
-/* kernel/hal/platform/time/hpet.c — HPET main counter (IA-PC HPET specification 1.0a); see docs/scheduler.md. */
+/* kernel/hal/platform/time/hpet.c — HPET main counter (IA-PC HPET specification 1.0a); see docs/kernel/scheduler.md. */
 #include "hpet.h"
 #include "hal/platform/acpi/acpi.h"
 #include "hal/platform/serial.h"

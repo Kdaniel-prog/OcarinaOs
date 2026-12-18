@@ -1,4 +1,4 @@
-/* distribution/desktop/wayland_compositor/main.c — the Ocarina Wayland compositor: start-up and event loop (docs/compositor.md). */
+/* distribution/desktop/wayland_compositor/main.c — the Ocarina Wayland compositor: start-up and event loop (docs/desktop/compositor.md). */
 #include "compositor.h"
 #include <signal.h>
 #include <stdio.h>
@@ -12,7 +12,7 @@ uint32_t compositor_time_milliseconds(void) {
     return (uint32_t)(now.tv_sec * 1000 + now.tv_nsec / 1000000);
 }
 
-/* Tells init that clients can connect now (ready=notify, docs/init.md). */
+/* Tells init that clients can connect now (ready=notify, docs/kernel/init.md). */
 static void readiness_notify(void) {
     const char *descriptor_text = getenv("OCARINA_READY_FD");
     if (!descriptor_text) return;

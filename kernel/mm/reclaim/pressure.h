@@ -1,4 +1,4 @@
-/* kernel/mm/reclaim/pressure.h — memory pressure stall information, /proc/pressure/memory (see docs/memory.md, "Pressure"). */
+/* kernel/mm/reclaim/pressure.h — memory pressure stall information, /proc/pressure/memory (see docs/kernel/memory.md, "Pressure"). */
 #pragma once
 #include <stdint.h>
 #include "lib/text/text.h"

@@ -1,4 +1,4 @@
-/* kernel/core/boot_parameters.c — parses the kernel command line of the Limine boot entry (see docs/boot.md). */
+/* kernel/core/boot_parameters.c — parses the kernel command line of the Limine boot entry (see docs/kernel/boot.md). */
 #include "boot_parameters.h"
 #include "hal/platform/limine_requests.h"
 #include "hal/platform/serial.h"

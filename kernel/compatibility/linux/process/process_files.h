@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/process/process_files.h — Linux /proc files about processes and memory policy (see docs/linux-abi.md). */
+/* kernel/compatibility/linux/process/process_files.h — Linux /proc files about processes and memory policy (see docs/kernel/linux-abi.md). */
 #pragma once
 #include "vfs/vfs.h"
 

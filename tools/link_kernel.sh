@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: link_kernel.sh <output ELF> <ld arguments...>: links twice, the second time with the function-symbol table for backtraces (docs/logging.md).
+# Usage: link_kernel.sh <output ELF> <ld arguments...>: links twice, the second time with the function-symbol table for backtraces (docs/kernel/logging.md).
 set -eu
 output=$1
 shift

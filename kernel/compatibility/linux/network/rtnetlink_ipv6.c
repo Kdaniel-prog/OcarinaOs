@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/rtnetlink_ipv6.c — NETLINK_ROUTE for IPv6: address and route messages and requests (see docs/linux-abi.md, "Netlink"). */
+/* kernel/compatibility/linux/network/rtnetlink_ipv6.c — NETLINK_ROUTE for IPv6: address and route messages and requests (see docs/kernel/linux-abi.md, "Netlink"). */
 #include "rtnetlink.h"
 #include "compatibility/linux/linux_uapi.h"
 

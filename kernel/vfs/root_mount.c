@@ -1,4 +1,4 @@
-/* kernel/vfs/root_mount.c — switches "/" from the boot ramfs to the partition named by root=PARTUUID= (see docs/installer.md). */
+/* kernel/vfs/root_mount.c — switches "/" from the boot ramfs to the partition named by root=PARTUUID= (see docs/desktop/installer.md). */
 #include "root_mount.h"
 #include "disk_mount.h"
 #include "dentry.h"

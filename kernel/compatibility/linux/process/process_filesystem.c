@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/process/process_filesystem.c — /proc/<pid>, /proc/self and /proc/thread-self on top of the boot ramfs /proc; see docs/linux-abi.md ("proc"). */
+/* kernel/compatibility/linux/process/process_filesystem.c — /proc/<pid>, /proc/self and /proc/thread-self on top of the boot ramfs /proc; see docs/kernel/linux-abi.md ("proc"). */
 #include "process_filesystem.h"
 #include "compatibility/linux/file/filesystem_information.h"
 #include "compatibility/linux/cgroup/cgroup.h"

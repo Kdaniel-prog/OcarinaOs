@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/file/filesystem_information.h — the mount flags of statfs, /proc/self/mountinfo and /proc/mounts; see docs/linux-abi.md ("statfs and mounts"). */
+/* kernel/compatibility/linux/file/filesystem_information.h — the mount flags of statfs, /proc/self/mountinfo and /proc/mounts; see docs/kernel/linux-abi.md ("statfs and mounts"). */
 #pragma once
 #include "vfs/vfs.h"
 

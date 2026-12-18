@@ -1,4 +1,4 @@
-/* kernel/net/ipv6/ndp.c — NDP: solicitations, advertisements, router discovery; MLDv2 reports for our groups (see docs/network-stack.md, "IPv6"). */
+/* kernel/net/ipv6/ndp.c — NDP: solicitations, advertisements, router discovery; MLDv2 reports for our groups (see docs/kernel/network-stack.md, "IPv6"). */
 #include "ndp.h"
 #include "icmpv6.h"
 #include "addrconf.h"

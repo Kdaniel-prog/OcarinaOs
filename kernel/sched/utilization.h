@@ -1,4 +1,4 @@
-/* kernel/sched/utilization.h — per-CPU utilization as a PELT-style geometric average, the input of the frequency governor (see docs/scheduler.md). */
+/* kernel/sched/utilization.h — per-CPU utilization as a PELT-style geometric average, the input of the frequency governor (see docs/kernel/scheduler.md). */
 #pragma once
 #include <stdint.h>
 

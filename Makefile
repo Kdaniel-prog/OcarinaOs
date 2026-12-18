@@ -6,7 +6,7 @@ CC      := x86_64-linux-gnu-gcc
 SCREEN_W ?= 1280
 SCREEN_H ?= 720
 
-# Heap debugging (red zones, poison on free, halt on double free): make KERNEL_DEBUG_HEAP=1, see docs/memory.md
+# Heap debugging (red zones, poison on free, halt on double free): make KERNEL_DEBUG_HEAP=1, see docs/kernel/memory.md
 KERNEL_DEBUG_HEAP ?= 0
 
 # Undefined-behaviour sanitizer (kernel/lib/ubsan.c, docs/testing.md "UBSAN"): make ubsan-iso builds ubsan/ocarina-ubsan.iso.
@@ -57,7 +57,7 @@ $(LINUX_COMPATIBILITY_LIBRARY): $(LINUX_COMPATIBILITY_OBJECTS)
 	x86_64-linux-gnu-ar rcs $@ $^
 	@echo "[AR] $@"
 
-# Allocator accounting tag of each kernel object, by subsystem directory (docs/memory.md).
+# Allocator accounting tag of each kernel object, by subsystem directory (docs/kernel/memory.md).
 MEMORY_TAG := MEMORY_TAG_KERNEL
 kernel/mm/%.o:                  MEMORY_TAG := MEMORY_TAG_MEMORY
 kernel/sched/%.o:               MEMORY_TAG := MEMORY_TAG_SCHEDULER
@@ -183,12 +183,12 @@ test:
 .PHONY: test-gpu
 test-gpu: iso
 	$(MAKE) --no-print-directory iso-gpu-self-test
-	bash tools/test/gpu_test.sh $(if $(GPU_VFIO_DEVICES),--vfio "$(GPU_VFIO_DEVICES)")
+	bash tools/test/graphics/gpu_test.sh $(if $(GPU_VFIO_DEVICES),--vfio "$(GPU_VFIO_DEVICES)")
 
 .PHONY: test-ext4
 test-ext4: iso
 	$(MAKE) --no-print-directory iso-test
-	bash tools/test/ext4_stress.sh
+	bash tools/test/storage/ext4_stress.sh
 
 clean:
 	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(TEST_ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) $(INSTALL_TEST_ISO) \

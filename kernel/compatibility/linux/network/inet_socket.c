@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/inet_socket.c — AF_INET and AF_INET6: socket creation, shared options, UDP and raw datagram sockets (see docs/linux-abi.md, "Sockets"). */
+/* kernel/compatibility/linux/network/inet_socket.c — AF_INET and AF_INET6: socket creation, shared options, UDP and raw datagram sockets (see docs/kernel/linux-abi.md, "Sockets"). */
 #include "inet_socket.h"
 #include "net/core/network_interface.h"
 #include "net/ip/raw.h"

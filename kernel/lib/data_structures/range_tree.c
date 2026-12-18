@@ -1,4 +1,4 @@
-/* kernel/lib/data_structures/range_tree.c — address ranges ordered by start; each subtree knows its largest free gap (see docs/memory.md). */
+/* kernel/lib/data_structures/range_tree.c — address ranges ordered by start; each subtree knows its largest free gap (see docs/kernel/memory.md). */
 #include "range_tree.h"
 
 static range_node_t *range_of(const balanced_tree_node_t *node) {

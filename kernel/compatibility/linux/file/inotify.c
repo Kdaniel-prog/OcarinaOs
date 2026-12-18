@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/file/inotify.c — inotify_init1, inotify_add_watch, inotify_rm_watch and the event file; the watches live in kernel/vfs/notify.c (docs/filesystems.md, "Change notification"). */
+/* kernel/compatibility/linux/file/inotify.c — inotify_init1, inotify_add_watch, inotify_rm_watch and the event file; the watches live in kernel/vfs/notify.c (docs/kernel/filesystems.md, "Change notification"). */
 #include "compatibility/linux/process/task.h"
 #include "vfs/notify.h"
 #include "lib/data_structures/balanced_tree.h"

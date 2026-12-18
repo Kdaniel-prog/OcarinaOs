@@ -12,7 +12,7 @@
 #include "mm/heap.h"
 #include <stddef.h>
 
-/* Signal delivery follows arch/x86/kernel/signal.c: see docs/linux-abi.md ("Signals"). */
+/* Signal delivery follows arch/x86/kernel/signal.c: see docs/kernel/linux-abi.md ("Signals"). */
 
 #define SIGNAL_BIT(signal)   (1ULL << ((signal) - 1))
 #define UNBLOCKABLE_SIGNALS  (SIGNAL_BIT(SIGKILL) | SIGNAL_BIT(SIGSTOP))

@@ -2,7 +2,7 @@
 
 Code: `kernel/device/device.c` (devices, buses, drivers, binding, power order), `kernel/power/device_power.c`
 (`/sys/power`), `kernel/device/uevent.c`, `kernel/device/cpu.c`, `kernel/hal/bus/pci_bus.c`, the virtio bus in `kernel/hal/bus/virtio.c`, `kernel/drivers/usb/usb_bus.c`,
-`kernel/hal/platform/acpi/acpi_bus.c`. sysfs itself is in [filesystems.md](../filesystems.md#sysfs).
+`kernel/hal/platform/acpi/acpi_bus.c`. sysfs itself is in [filesystems.md](../kernel/filesystems.md#sysfs).
 
 The model follows Linux's `struct device` / `struct bus_type` / `struct device_driver` / `struct class` closely enough
 that `/sys` reads the same as on Linux, which is what libdrm, libinput, udev and PipeWire walk.
@@ -70,7 +70,7 @@ D0 and the identity again before restoring BARs. Command writes are 16-bit to av
 For devices returning from D3hot, bus mastering waits until interrupt restoration succeeds. A missing
 MSI-X mapping or changed table length fails resume and the saved table is released on every exit path.
 
-After `make iso`, run `bash tools/test/pci_resume.sh`. Host checks inject device disappearance, missing
+After `make iso`, run `bash tools/test/hardware/pci_resume.sh`. Host checks inject device disappearance, missing
 capabilities, a stuck power state and missing MSI-X mappings. QEMU cycles the device tree twice and
 checks NVMe and AHCI data after each cycle. This does not test a firmware sleep state.
 
@@ -82,8 +82,8 @@ Run the host ordering and rollback checks from the repository root:
 
 ```sh
 mkdir -p build
-cc -Wall -Wextra -Werror -Ikernel -Ikernel/hal -Ikernel/compatibility \
-  tools/test/device_cycle.c kernel/power/device_cycle.c -o build/device_cycle
+cc -Wall -Wextra -Werror -Ikernel \
+  tools/test/hardware/device_cycle.c kernel/power/device_cycle.c -o build/device_cycle
 build/device_cycle
 ```
 

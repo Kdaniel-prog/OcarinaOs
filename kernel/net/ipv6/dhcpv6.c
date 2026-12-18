@@ -1,4 +1,4 @@
-/* kernel/net/ipv6/dhcpv6.c — DHCPv6 client (RFC 8415): Solicit, Advertise, Request, Reply, Renew, Rebind, Release, Information-request (see docs/network-stack.md, "DHCPv6"). */
+/* kernel/net/ipv6/dhcpv6.c — DHCPv6 client (RFC 8415): Solicit, Advertise, Request, Reply, Renew, Rebind, Release, Information-request (see docs/kernel/network-stack.md, "DHCPv6"). */
 #include "dhcpv6.h"
 #include "addrconf.h"
 #include "net/core/resolver.h"

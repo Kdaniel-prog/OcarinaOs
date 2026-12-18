@@ -1,4 +1,4 @@
-/* kernel/mm/reclaim/reclaim.c — watermarks, a reclaim thread that sleeps on a wait queue, direct reclaim (see docs/memory.md). */
+/* kernel/mm/reclaim/reclaim.c — watermarks, a reclaim thread that sleeps on a wait queue, direct reclaim (see docs/kernel/memory.md). */
 #include "reclaim.h"
 #include "mm/pmm.h"
 #include "vfs/page_cache.h"

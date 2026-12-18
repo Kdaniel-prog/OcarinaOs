@@ -18,10 +18,10 @@ Use `make iso` before the QEMU checks. Each check identifies its scope.
 
 | Ticket | Integrated and tested | Outstanding |
 |---|---|---|
-| H01 | `bash tools/test/usb_stream.sh` exercises xHCI isochronous OUT, wrap, cancellation, short packets, underrun and unplug. | Validate IN and OUT with physical devices. |
-| H02 | `bash tools/test/i2c_hid.sh --qemu` checks a host adapter and ACPI discovery with a synthetic SSDT. | Read a real laptop descriptor and verify interrupt delivery and timeout recovery. |
-| H03 | `bash tools/test/hardware_routes.sh` checks simulated jack selection plus QEMU HDA playback. | Confirm physical signal, gain and unplug behavior. |
-| H04 | The same script checks QEMU 82574L DHCP recovery after a link bounce. `bash tools/test/pci_resume.sh` pings the gateway before suspend and after each of two device power cycles. | Test the PCH path on actual I217/I218/I219 hardware. |
+| H01 | `bash tools/test/hardware/usb_stream.sh` exercises xHCI isochronous OUT, wrap, cancellation, short packets, underrun and unplug. | Validate IN and OUT with physical devices. |
+| H02 | `bash tools/test/hardware/i2c_hid.sh --qemu` checks a host adapter and ACPI discovery with a synthetic SSDT. | Read a real laptop descriptor and verify interrupt delivery and timeout recovery. |
+| H03 | `bash tools/test/hardware/hardware_routes.sh` checks simulated jack selection plus QEMU HDA playback. | Confirm physical signal, gain and unplug behavior. |
+| H04 | The same script checks QEMU 82574L DHCP recovery after a link bounce. `bash tools/test/hardware/pci_resume.sh` pings the gateway before suspend and after each of two device power cycles. | Test the PCH path on actual I217/I218/I219 hardware. |
 | H24 | Smoke step 28 checks ext4 and raw handles after QEMU USB replacement and compares the replacement image byte for byte. | Removal leaves a disconnected mount. Automatic unmount is separate work. |
 
 GPU diagnostics are [documented separately](drivers/gpu-testing.md). The [power test](drivers/sleep.md)
@@ -46,7 +46,7 @@ The USB worker owns core changes. After H01, publish the stream interface before
 | H06 | USB Video Class and V4L2, `drivers/camera/` | Negotiate a format, stream frames through mmap, stop and unplug. Reject invalid descriptors and frame sizes. |
 | H07 | USB printer transport, `drivers/printer/` | Identify interfaces, send a test page and report offline, paper-out and disconnect errors. Keep CUPS in userspace. |
 | H08 | USB HID boot devices, `drivers/usb/usb_hid*` | Keyboard LED updates, release on detach, wheel and side buttons using the correct report protocol. Test ordinary three-byte mice too. |
-| H09 | USB storage, `drivers/usb/usb_storage*` | Enumerate multiple LUNs, isolate failures per LUN and rerun `tools/test/usb_large_disk.sh`. |
+| H09 | USB storage, `drivers/usb/usb_storage*` | Enumerate multiple LUNs, isolate failures per LUN and rerun `tools/test/hardware/usb_large_disk.sh`. |
 | H10 | USB Attached SCSI after host stream support | Queue concurrent reads on a disposable disk, abort a command and recover after reset without misdirected writes. |
 | H11 | USB hub and controller power callbacks after H01 | Suspend with a keyboard and disk attached, restore rings and endpoints, then enumerate a newly attached device. |
 | H12 | USB-C connector and power reporting, `drivers/typec/` | Detect plug orientation, roles and negotiated power on ACPI UCSI hardware. Verify reconnect and unsupported firmware handling. |

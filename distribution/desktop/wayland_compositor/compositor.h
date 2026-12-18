@@ -1,4 +1,4 @@
-/* distribution/desktop/wayland_compositor/compositor.h — shared state of the Wayland compositor (docs/compositor.md). */
+/* distribution/desktop/wayland_compositor/compositor.h — shared state of the Wayland compositor (docs/desktop/compositor.md). */
 #pragma once
 #include <pixman.h>
 #include <stdint.h>

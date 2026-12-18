@@ -1,4 +1,4 @@
-/* distribution/installer/ext4.h — creates an ext4 volume with a journal, extents and metadata_csum (docs/installer.md). */
+/* distribution/installer/ext4.h — creates an ext4 volume with a journal, extents and metadata_csum (docs/desktop/installer.md). */
 #pragma once
 #include "block_file.h"
 

@@ -1,4 +1,4 @@
-/* kernel/hal/platform/time/rtc.h — CMOS real-time clock: wall-clock time at boot (see docs/scheduler.md). */
+/* kernel/hal/platform/time/rtc.h — CMOS real-time clock: wall-clock time at boot (see docs/kernel/scheduler.md). */
 #pragma once
 #include <stdint.h>
 

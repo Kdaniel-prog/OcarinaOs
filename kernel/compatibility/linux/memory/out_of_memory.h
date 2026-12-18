@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/memory/out_of_memory.h — the OOM killer and oom_score (see docs/memory.md, "Out of memory"). */
+/* kernel/compatibility/linux/memory/out_of_memory.h — the OOM killer and oom_score (see docs/kernel/memory.md, "Out of memory"). */
 #pragma once
 #include <stdint.h>
 

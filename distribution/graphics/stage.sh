@@ -14,8 +14,8 @@ mesa_libraries "$work" "$libraries"
 mesa_manifests "$work" "$root/usr/share" /lib/x86_64-linux-gnu
 
 if [ "${2-}" = --test ]; then
-    bash tools/test/build_mesa_tests.sh "$work" "$root/boot" "$libraries"
-    gcc -O2 -Wall -Wextra -o "$root/boot/graphics_runtime" tools/test/graphics_runtime.c -ldl
+    bash tools/test/graphics/build_mesa_tests.sh "$work" "$root/boot" "$libraries"
+    gcc -O2 -Wall -Wextra -o "$root/boot/graphics_runtime" tools/test/graphics/graphics_runtime.c -ldl
     mkdir -p "$root/etc/ocarina/services"
     for test in graphics_runtime mesa_gles_test mesa_vulkan_test; do
         printf 'command=/boot/%s\n' "$test" >"$root/etc/ocarina/services/$test"

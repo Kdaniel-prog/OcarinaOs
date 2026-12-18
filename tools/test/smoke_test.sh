@@ -45,7 +45,7 @@ bios_checks=(
     "[wayland] output|compositor drives /dev/fb0"
     "[wayland] listening on wayland-0|compositor started"
     "[setup] page 1: Language|setup wizard: a toolkit window over the compositor shows its first page"
-    "[setup] answers saved|setup wizard: leaving a page writes the answers to /etc (docs/setup-wizard.md)"
+    "[setup] answers saved|setup wizard: leaving a page writes the answers to /etc (docs/desktop/setup-wizard.md)"
     "[setup] page 7: Personal or work|setup wizard: Enter on page 1 goes to the next page with a table row"
 )
 uefi_checks=(
@@ -508,23 +508,23 @@ PYTHON
 }
 
 # The step-6 disks (glibc test program, busybox, ext4 + FAT32 images) build while the kernel compiles.
-run_bounded "$work_directory/disks" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_linux_disks.sh "$work_directory" >"$work_directory/disks.log" 2>&1 &
+run_bounded "$work_directory/disks" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/linux_abi/make_linux_disks.sh "$work_directory" >"$work_directory/disks.log" 2>&1 &
 disks_process=$!
-run_bounded "$work_directory/memory_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_memory_disk.sh "$work_directory" >"$work_directory/memory_disk.log" 2>&1 &
+run_bounded "$work_directory/memory_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/memory/make_memory_disk.sh "$work_directory" >"$work_directory/memory_disk.log" 2>&1 &
 memory_disk_process=$!
-run_bounded "$work_directory/scheduler_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_scheduler_disk.sh "$work_directory" >"$work_directory/scheduler_disk.log" 2>&1 &
+run_bounded "$work_directory/scheduler_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/system/make_scheduler_disk.sh "$work_directory" >"$work_directory/scheduler_disk.log" 2>&1 &
 scheduler_disk_process=$!
-run_bounded "$work_directory/filesystem_disks" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_filesystem_disks.sh "$work_directory" >"$work_directory/filesystem_disks.log" 2>&1 &
+run_bounded "$work_directory/filesystem_disks" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/storage/make_filesystem_disks.sh "$work_directory" >"$work_directory/filesystem_disks.log" 2>&1 &
 filesystem_disks_process=$!
-run_bounded "$work_directory/crash_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_crash_disk.sh "$work_directory" >"$work_directory/crash_disk.log" 2>&1 &
+run_bounded "$work_directory/crash_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/system/make_crash_disk.sh "$work_directory" >"$work_directory/crash_disk.log" 2>&1 &
 crash_disk_process=$!
-run_bounded "$work_directory/acpi_tables" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_acpi_tables.sh "$work_directory" >"$work_directory/acpi_tables.log" 2>&1 &
+run_bounded "$work_directory/acpi_tables" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/acpi/make_acpi_tables.sh "$work_directory" >"$work_directory/acpi_tables.log" 2>&1 &
 acpi_tables_process=$!
 # The step-13 Mesa disk builds in parallel too, and so does the probe for a host QEMU that can run Venus.
-run_bounded "$work_directory/mesa_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_mesa_disk.sh "$work_directory" >"$work_directory/mesa_disk.log" 2>&1 &
+run_bounded "$work_directory/mesa_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/graphics/make_mesa_disk.sh "$work_directory" >"$work_directory/mesa_disk.log" 2>&1 &
 mesa_disk_process=$!
 # The step-18 Wine disk (unmodified Ubuntu Wine 9, hello.exe built with mingw-w64) builds in parallel too.
-run_bounded "$work_directory/wine_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/make_wine_disk.sh "$work_directory" >"$work_directory/wine_disk.log" 2>&1 &
+run_bounded "$work_directory/wine_disk" "$DISK_SETUP_TIMEOUT_SECONDS" bash tools/test/wine/make_wine_disk.sh "$work_directory" >"$work_directory/wine_disk.log" 2>&1 &
 wine_disk_process=$!
 venus_available=0
 (   # host OpenGL hangs when two QEMUs open it at once, so the probe shares the GPU boots' exclusive lock
@@ -620,7 +620,7 @@ wine_disk_ready=0
 if wait "$wine_disk_process"; then wine_disk_ready=1; fi
 ubsan_ready=0
 if wait "$ubsan_build_process"; then ubsan_ready=1; fi
-# The GAP-4 test SSDTs (tools/test/acpi_test_tables.asl): _PSS and thermal zones in step 10, _CPC in step 4, a critical zone in step 21.
+# The GAP-4 test SSDTs (tools/test/acpi/acpi_test_tables.asl): _PSS and thermal zones in step 10, _CPC in step 4, a critical zone in step 21.
 thermal_table=() cppc_table=() critical_table=()
 acpi_tables_ready=0
 if wait "$acpi_tables_process"; then
@@ -881,12 +881,12 @@ if [ "$ubsan_ready" -eq 1 ]; then
     ubsan_boots_started=1
 fi
 if [ "$gpu_self_test_available" -eq 1 ]; then
-    OCARINA_TEST_SLOT_HELD=1 bash tools/test/gpu_test.sh --quick >"$work_directory/gpu.report" 2>&1 &
+    OCARINA_TEST_SLOT_HELD=1 bash tools/test/graphics/gpu_test.sh --quick >"$work_directory/gpu.report" 2>&1 &
 fi
 if [ "$install_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ]; then
-    bash tools/test/install_test.sh "$work_directory" "$UEFI_CODE" "$UEFI_VARIABLES_TEMPLATE" "$PROTECTED_CPU" >"$work_directory/install.report" 2>&1 &
+    bash tools/test/system/install_test.sh "$work_directory" "$UEFI_CODE" "$UEFI_VARIABLES_TEMPLATE" "$PROTECTED_CPU" >"$work_directory/install.report" 2>&1 &
 fi
-bash tools/test/storage_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/storage.report" 2>&1 &
+bash tools/test/storage/storage_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/storage.report" 2>&1 &
 wait
 
 echo "== 2. BIOS boot (e1000 network)"
@@ -923,7 +923,7 @@ if [ "$disks_ready" -eq 1 ]; then
         report FAIL "host fsck.fat: FAT32 volume clean after poweroff -f"
     fi
 else
-    report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
+    report FAIL "test disk images (see tools/test/linux_abi/make_linux_disks.sh)"
     tail -5 "$work_directory/disks.log"
 fi
 
@@ -944,7 +944,7 @@ if [ "$memory_disk_ready" -eq 1 ]; then
     expect_no_crash "$work_directory/pressure.log" "no CPU exception (memory pressure test, 256 MiB)"
     grep -E '\[pressure\]|\[OOM\]|\[SWAP\]' "$work_directory/pressure.log" | tail -10
 else
-    report FAIL "leak test disk image (see tools/test/make_memory_disk.sh)"
+    report FAIL "leak test disk image (see tools/test/memory/make_memory_disk.sh)"
     tail -5 "$work_directory/memory_disk.log"
 fi
 
@@ -957,7 +957,7 @@ if [ "$scheduler_disk_ready" -eq 1 ]; then
     grep -ao 'OCARINA-DRM-[A-Z]*-[A-Z]* .*' "$work_directory/drm_stress.log" | sed 's/^/        /'
     expect_no_crash "$work_directory/drm_stress.log" "no CPU exception (DRM stress)"
 else
-    report FAIL "scheduler test disk (see tools/test/make_scheduler_disk.sh)"
+    report FAIL "scheduler test disk (see tools/test/system/make_scheduler_disk.sh)"
     tail -5 "$work_directory/scheduler_disk.log"
 fi
 
@@ -982,7 +982,7 @@ if [ "$filesystem_disks_ready" -eq 1 ]; then
     expect_no_crash "$work_directory/filesystem.log" "no CPU exception (filesystems)"
     check_filesystem_images "$work_directory"
 else
-    report FAIL "filesystem test disks (see tools/test/make_filesystem_disks.sh)"
+    report FAIL "filesystem test disks (see tools/test/storage/make_filesystem_disks.sh)"
     tail -5 "$work_directory/filesystem_disks.log"
 fi
 
@@ -996,7 +996,7 @@ if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ] && grep -qF "[Oc
     fi
     expect_no_crash "$work_directory/mesa.log" "no CPU exception (Mesa)"
 elif [ "$mesa_disk_ready" -ne 1 ]; then
-    report FAIL "Mesa test disk (see tools/test/make_mesa_disk.sh)"
+    report FAIL "Mesa test disk (see tools/test/graphics/make_mesa_disk.sh)"
     tail -5 "$work_directory/mesa_disk.log"
 else
     echo "  SKIP Mesa: no OVMF, no virtio-vga-gl, or QEMU could not start with host OpenGL"
@@ -1045,7 +1045,7 @@ fi
 
 echo "== 18. Crash capture and kexec (sysrq panic, /sys/fs/pstore after the reboot, kexec_load + reboot(KEXEC))"
 if [ "$crash_disk_ready" -ne 1 ]; then
-    report FAIL "crash test disk (see tools/test/make_crash_disk.sh)"
+    report FAIL "crash test disk (see tools/test/system/make_crash_disk.sh)"
     tail -5 "$work_directory/crash_disk.log"
 elif [ "$crash_test_available" -ne 1 ]; then
     report FAIL "crash test ISO build (make iso-crash-test)"
@@ -1068,7 +1068,7 @@ if [ "$disks_ready" -eq 1 ]; then
     report_checks "$work_directory/panic.log" "${panic_checks[@]}"
     expect_panic_screen "$work_directory/panic.ppm" "panic report drawn on the framebuffer"
 else
-    report FAIL "panic test disk (see tools/test/make_linux_disks.sh)"
+    report FAIL "panic test disk (see tools/test/linux_abi/make_linux_disks.sh)"
 fi
 
 echo "== 20. ACPI power button and power-off (q35: QMP system_powerdown)"
@@ -1076,7 +1076,7 @@ if [ "$disks_ready" -eq 1 ] && [ "$acpi_tables_ready" -eq 1 ]; then
     report_checks "$work_directory/power.log" "${power_checks[@]}"
     expect_no_crash "$work_directory/power.log" "no CPU exception (ACPI events)"
 else
-    report FAIL "test disk images (see tools/test/make_linux_disks.sh)"
+    report FAIL "test disk images (see tools/test/linux_abi/make_linux_disks.sh)"
 fi
 
 echo "== 21. Thermal shutdown (test SSDT: a zone above _CRT)"
@@ -1084,7 +1084,7 @@ if [ "$acpi_tables_ready" -eq 1 ]; then
     report_checks "$work_directory/thermal_shutdown.log" "${thermal_shutdown_checks[@]}"
     expect_no_crash "$work_directory/thermal_shutdown.log" "no CPU exception (thermal shutdown)"
 else
-    report FAIL "ACPI test tables (see tools/test/make_acpi_tables.sh)"
+    report FAIL "ACPI test tables (see tools/test/acpi/make_acpi_tables.sh)"
     tail -5 "$work_directory/acpi_tables.log"
 fi
 
@@ -1093,7 +1093,7 @@ if [ "$wine_disk_ready" -eq 1 ]; then
     expect_line "$work_directory/wine.log" "OCARINA-WINE-HELLO-OK" "Wine: wineserver starts, ntdll and kernel32 load, hello.exe writes to the console"
     expect_no_crash "$work_directory/wine.log" "no CPU exception (Wine)"
 else
-    report FAIL "Wine test disk (see tools/test/make_wine_disk.sh)"
+    report FAIL "Wine test disk (see tools/test/wine/make_wine_disk.sh)"
     tail -5 "$work_directory/wine_disk.log"
 fi
 echo "== 23. Safe mode boot entry (nosmp nomodeset noshim, UEFI, 2 CPUs)"

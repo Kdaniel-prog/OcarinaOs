@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/process/process_filesystem.h — /proc/<pid>: one directory per process, files generated on read (see docs/linux-abi.md, "proc"). */
+/* kernel/compatibility/linux/process/process_filesystem.h — /proc/<pid>: one directory per process, files generated on read (see docs/kernel/linux-abi.md, "proc"). */
 #pragma once
 #include "task.h"
 #include "lib/text/text.h"

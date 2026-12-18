@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/cgroup/cgroup_memory.c — the cgroup v2 memory controller: charges pages and swap slots, limits, protection and throttling; see docs/memory.md ("Memory cgroups"). */
+/* kernel/compatibility/linux/cgroup/cgroup_memory.c — the cgroup v2 memory controller: charges pages and swap slots, limits, protection and throttling; see docs/kernel/memory.md ("Memory cgroups"). */
 #include "cgroup_internal.h"
 #include "compatibility/linux/memory/out_of_memory.h"
 #include "core/kernel_services.h"

@@ -1,4 +1,4 @@
-/* OcarinaOs mockup styles: the single source of the design tokens in docs/ui-design.md. */
+/* OcarinaOs mockup styles: the single source of the design tokens in docs/desktop/ui-design.md. */
 :root {
   --surface-mica: rgba(32, 32, 32, 0.86);
   --surface-acrylic: rgba(38, 38, 42, 0.72);
@@ -377,7 +377,7 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .speed-row .slider { margin: 0 4px; }
 .speed-row span { color: var(--text-secondary); font-size: 12.8px; }
 
-/* Settings → Display: monitor arrangement, tiles at their relative physical size (see "Display arrangement" in docs/ui-design.md) */
+/* Settings → Display: monitor arrangement, tiles at their relative physical size (see "Display arrangement" in docs/desktop/ui-design.md) */
 .monitor-stage { position: relative; height: 166px; border-radius: 6px; background: var(--surface-sunken); border: 1px solid var(--stroke-subtle); }
 .monitor-tile { position: absolute; display: flex; align-items: center; justify-content: center; border-radius: 6px; font-size: 40px; font-weight: 600;
   background: rgba(255,255,255,0.1); border: 2px solid rgba(255,255,255,0.18); }
@@ -407,7 +407,7 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .more-button .icon { width: 20px; height: 20px; }
 .more-button.pressed { background: var(--surface-card-hover); }
 
-/* Settings → Privacy: per-app permissions, each answer Allow / Ask / Never (see "Per app, like macOS" in docs/ui-design.md) */
+/* Settings → Privacy: per-app permissions, each answer Allow / Ask / Never (see "Per app, like macOS" in docs/desktop/ui-design.md) */
 .permission-table { width: 100%; border-collapse: separate; border-spacing: 0 2px; }
 .permission-table th { font-weight: 500; font-size: 12.8px; color: var(--text-secondary); padding: 0 4px 6px; text-align: center; }
 .permission-table th:first-child { text-align: left; padding-left: 14px; vertical-align: bottom; }
@@ -785,7 +785,7 @@ img.icon.pointer { position: absolute; z-index: 3; width: 24px; height: 24px; fi
 .option-card .option-footer { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--stroke-subtle); color: var(--text-secondary); font-size: 12.8px; display: flex; align-items: center; gap: 8px; }
 .option-card .option-footer .icon { width: 16px; height: 16px; }
 
-/* Setup → Disk: disk cards, install method cards and partition bars (see "Disk page" in docs/ui-design.md). */
+/* Setup → Disk: disk cards, install method cards and partition bars (see "Disk page" in docs/desktop/ui-design.md). */
 .disk-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
 .disk-card { min-height: 88px; display: flex; align-items: center; gap: 16px; padding: 12px 18px; border-radius: 10px; background: var(--surface-card); border: 1px solid var(--stroke-subtle); }
 .disk-card > .icon { width: 32px; height: 32px; }

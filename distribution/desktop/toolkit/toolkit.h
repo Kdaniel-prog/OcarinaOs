@@ -1,4 +1,4 @@
-/* distribution/desktop/toolkit/toolkit.h — the Ocarina UI toolkit: Wayland window, shapes, text, icons, widgets (docs/compositor.md). */
+/* distribution/desktop/toolkit/toolkit.h — the Ocarina UI toolkit: Wayland window, shapes, text, icons, widgets (docs/desktop/compositor.md). */
 #pragma once
 #include <stdint.h>
 
@@ -135,7 +135,7 @@ void toolkit_draw_image(toolkit_canvas_t *canvas, const toolkit_image_t *image, 
 /* The OcarinaOs wallpaper "Aurora Tide" of docs/design/mockups.css. */
 void toolkit_draw_wallpaper(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area);
 
-/* ── Interaction (immediate mode, see docs/compositor.md#toolkit) ────────── */
+/* ── Interaction (immediate mode, see docs/desktop/compositor.md#toolkit) ────────── */
 
 enum {
     TOOLKIT_REGION_FOCUSABLE  = 1u << 0,   /* Tab reaches it; Enter and Space activate it */
@@ -198,7 +198,7 @@ typedef struct {
 /* Returns 1 when the text changed in this frame. */
 int toolkit_text_field(toolkit_canvas_t *canvas, const toolkit_text_field_t *field);
 
-/* ── Choice controls (choice.c, dropdown.c; docs/compositor.md#controls) ─── */
+/* ── Choice controls (choice.c, dropdown.c; docs/desktop/compositor.md#controls) ─── */
 
 typedef struct {
     toolkit_rectangle_t area;              /* the switch at the right end, "On"/"Off" left of it (78 px together); the whole area takes clicks */

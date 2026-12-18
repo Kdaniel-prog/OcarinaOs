@@ -56,9 +56,12 @@ LINUX_UPSTREAM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_UP
 LINUX_UPSTREAM_OBJECTS += $(LINUX_UPSTREAM_OUTPUT)/gpuvm.o $(LINUX_UPSTREAM_OUTPUT)/ttm_buffers.o
 LINUX_UPSTREAM_COMBINED := $(LINUX_UPSTREAM_OUTPUT)/linux.o
 LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/driver_compatibility/, \
-            memory.o string.o format.o printk.o random.o scheduling.o rcu.o timer.o interrupt.o workqueue.o \
-            time.o device.o pci.o io.o dma.o firmware.o hw_random.o notifier.o skbuff.o netdevice.o napi.o netlink.o crypto.o \
-            graphics.o graphics_address.o graphics_memory.o graphics_backing.o module.o kthread.o seq_file.o page.o page_pool.o)
+            $(addprefix runtime/, string.o format.o printk.o random.o scheduling.o rcu.o timer.o workqueue.o time.o firmware.o \
+                hw_random.o notifier.o crypto.o module.o kthread.o seq_file.o) \
+            $(addprefix memory/, memory.o io.o dma.o page.o page_pool.o) \
+            $(addprefix device/, device.o pci.o interrupt.o) \
+            $(addprefix network/, skbuff.o netdevice.o napi.o netlink.o) \
+            $(addprefix graphics/, graphics.o graphics_address.o graphics_memory.o graphics_backing.o))
 
 # Search order of Kbuild's LINUXINCLUDE; the shim's include/ comes first so it can replace single arch headers.
 LINUX_UPSTREAM_INCLUDE_DIRECTORIES := $(LINUX_UPSTREAM_SOURCE)/arch/x86/include \
@@ -72,7 +75,7 @@ LINUX_UPSTREAM_BASE_CFLAGS := $(LINUX_COMPATIBILITY_BASE_CFLAGS) -fshort-wchar -
             -mno-3dnow -mno-avx -fno-jump-tables -fno-stack-check -I$(LINUX_COMPATIBILITY_DIRECTORY)/include
 # The shim is our code: every warning stops the build. Linux headers are system headers for it.
 LINUX_SHIM_CFLAGS      := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wextra -Werror \
-            $(addprefix -isystem ,$(LINUX_UPSTREAM_INCLUDE_DIRECTORIES)) $(LINUX_UPSTREAM_FORCED_INCLUDES)
+            -iquote kernel $(addprefix -isystem ,$(LINUX_UPSTREAM_INCLUDE_DIRECTORIES)) $(LINUX_UPSTREAM_FORCED_INCLUDES)
 # Upstream warnings stay visible but are not counted by the warning ratchet; the -Wno set is Kbuild's.
 LINUX_UPSTREAM_CFLAGS  := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wno-pointer-sign -Wno-format-security -Wno-trigraphs \
             -Wno-frame-address -Wno-address-of-packed-member -Wno-unused-but-set-variable -Wno-unused-const-variable \

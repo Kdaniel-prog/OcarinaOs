@@ -1,4 +1,4 @@
-/* kernel/vfs/pseudo_filesystems/sysfs.h — /sys: directories, attribute files and links with Linux paths and formats (see docs/filesystems.md, sysfs). */
+/* kernel/vfs/pseudo_filesystems/sysfs.h — /sys: directories, attribute files and links with Linux paths and formats (see docs/kernel/filesystems.md, sysfs). */
 #pragma once
 #include "vfs/vfs.h"
 #include "lib/text/text.h"

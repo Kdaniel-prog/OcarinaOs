@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/network_ioctl.c — SIOCGIF* and SIOCSIF* interface ioctls on any socket (see docs/linux-abi.md, "Sockets"). */
+/* kernel/compatibility/linux/network/network_ioctl.c — SIOCGIF* and SIOCSIF* interface ioctls on any socket (see docs/kernel/linux-abi.md, "Sockets"). */
 #include "socket.h"
 #include "net/core/network_interface.h"
 #include <stddef.h>

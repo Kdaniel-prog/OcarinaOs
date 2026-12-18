@@ -1,11 +1,11 @@
-/* kernel/hal/platform/time/system_timer.h — monotonic clock (invariant TSC or HPET), wall-clock offset and per-CPU one-shot timer (see docs/scheduler.md). */
+/* kernel/hal/platform/time/system_timer.h — monotonic clock (invariant TSC or HPET), wall-clock offset and per-CPU one-shot timer (see docs/kernel/scheduler.md). */
 #pragma once
 #include <stdint.h>
 
 #define SYSTEM_TIMER_NANOSECONDS_PER_TICK 10000000ULL   /* tick_count unit: 10 ms */
 #define SYSTEM_TIMER_TICKS_PER_SECOND     (1000000000ULL / SYSTEM_TIMER_NANOSECONDS_PER_TICK)
 
-/* Monotonic time in SYSTEM_TIMER_NANOSECONDS_PER_TICK units, kept for code that waits on ticks; see docs/scheduler.md. */
+/* Monotonic time in SYSTEM_TIMER_NANOSECONDS_PER_TICK units, kept for code that waits on ticks; see docs/kernel/scheduler.md. */
 extern volatile uint64_t tick_count;
 
 /* Calibrate the TSC and the LAPIC timer against the HPET (or the PIT), pick the clock source, read the CMOS clock.

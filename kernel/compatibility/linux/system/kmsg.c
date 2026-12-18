@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/system/kmsg.c — /dev/kmsg and syslog(2) over the kernel log ring (see docs/logging.md). */
+/* kernel/compatibility/linux/system/kmsg.c — /dev/kmsg and syslog(2) over the kernel log ring (see docs/kernel/logging.md). */
 #include "kmsg.h"
 #include "compatibility/linux/process/task.h"
 #include "core/log.h"

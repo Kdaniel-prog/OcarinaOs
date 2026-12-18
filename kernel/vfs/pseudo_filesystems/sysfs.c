@@ -1,4 +1,4 @@
-/* kernel/vfs/pseudo_filesystems/sysfs.c — /sys as a ramfs tree whose attribute files are generated at read time (see docs/filesystems.md, sysfs). */
+/* kernel/vfs/pseudo_filesystems/sysfs.c — /sys as a ramfs tree whose attribute files are generated at read time (see docs/kernel/filesystems.md, sysfs). */
 #include "sysfs.h"
 #include "ramfs.h"
 #include "mm/heap.h"

@@ -1,4 +1,4 @@
-/* kernel/core/console.h — the system console of user programs: Linux fds 0-2, NT and Mach standard output (see docs/logging.md). */
+/* kernel/core/console.h — the system console of user programs: Linux fds 0-2, NT and Mach standard output (see docs/kernel/logging.md). */
 #pragma once
 #include <stdint.h>
 

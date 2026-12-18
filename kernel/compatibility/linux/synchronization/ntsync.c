@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/synchronization/ntsync.c — /dev/ntsync, the Linux 6.14 NT synchronization device Wine uses; see docs/linux-abi.md ("ntsync"). */
+/* kernel/compatibility/linux/synchronization/ntsync.c — /dev/ntsync, the Linux 6.14 NT synchronization device Wine uses; see docs/kernel/linux-abi.md ("ntsync"). */
 #include "ntsync.h"
 #include "compatibility/linux/process/task.h"
 #include "vfs/pseudo_filesystems/ramfs.h"

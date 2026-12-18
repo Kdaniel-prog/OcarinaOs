@@ -6,33 +6,27 @@ kernel and FreeBSD's Linuxulator runs them on the FreeBSD kernel.
 Guiding principle: **implement interfaces exactly, then reuse existing software unmodified.**
 Every correct Linux syscall or Wayland message unlocks thousands of existing programs with zero porting.
 
-```
-┌───────────────────────────────────────────── User space ─────────────────────────────────────────────┐
-│  Ocarina Shell (Windows 11-style desktop): taskbar · Start · File Explorer · Settings · Store · Task Mgr │
-│  Ocarina UI toolkit (own widgets + design system, see ui-design.md)                                   │
-│                                                                                                       │
-│  Linux apps & games          Windows apps & games              Native Windows tools                   │
-│  (Chrome, Steam, SDL games)  (.exe → Ocarina Game Layer:       (small PE64 programs,                  │
-│        │                      Wine + DXVK + VKD3D-Proton)       NT personality)                       │
-│        ▼                              ▼                                │                              │
-│  Linux runtime: unmodified glibc + Debian-compatible libraries in /usr │                              │
-│  Mesa (Vulkan/OpenGL) · PipeWire/ALSA libs · fontconfig · OpenSSL     │                              │
-│                                                                        │                              │
-│  Ocarina Compositor: real Wayland protocol server (xdg-shell, wl_shm, linux-dmabuf, wl_seat)          │
-│  Ocarina Package Manager: .deb packages (Debian repos) + first-boot essentials (Chrome, Steam)        │
-└────────────────────────────────┬───────────────────────────────────────┬──────────────────────────────┘
-                     Linux syscall ABI (primary)                NT syscall ABI      Mach/BSD ABI (low priority)
-┌────────────────────────────────┴───────────────── Kernel ──────────────┴──────────────────────────────┐
-│  Compatibility: linux/ (ELF, syscalls, signals, /proc, /sys)   windows/ (PE, NT calls)   macos/       │
-│  Core: scheduler (SMP, wait queues) · memory (demand paging, page cache, shared libs) · VFS           │
-│        (ext4, FAT32/exFAT, NTFS read, ramfs, devfs, procfs, sysfs) · IPC (AF_UNIX, pipes, shm, futex) │
-│  Network: virtio-net/e1000 → Ethernet/ARP → IPv4/IPv6 → TCP/UDP → DHCP/DNS → Linux socket ABI         │
-│  Device interfaces (Linux-compatible): /dev/dri/card0 (DRM/KMS) · /dev/input/event* · /dev/snd/*      │
-├───────────────────────────────────────── HAL ────────────────────────────────────────────────────────┤
-│  x86_64 (GDT/IDT/APIC/SMP) · VirtIO (gpu 3D, net, blk, snd) · AHCI/NVMe · xHCI/USB HID · PCI · ACPI   │
-│  Later: Linux GPU driver compatibility shim (like FreeBSD LinuxKPI) for real AMD/Intel GPUs           │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────┘
-```
+Development follows these layers, top to bottom (the diagram is in the [README](../README.md#how-it-fits-together)).
+A layer talks only to the one below it, through that layer's public interface.
+
+| Layer | What it holds | Where |
+|-------|---------------|-------|
+| Applications | Linux ELF, Windows PE, macOS Mach-O programs and games | downloaded or on disk |
+| Compatibility (userspace) | Linux userspace (glibc, musl, SDL); Wine and Proton for Win32/NT; Darling for macOS (long-term goal, MACAPP-1) | `distribution/userspace/`, packages |
+| Graphics userspace | DXVK/VKD3D (DirectX to Vulkan), Mesa (Vulkan, OpenGL), libdrm | packages, `distribution/graphics/` |
+| Desktop | Wayland compositor, shell, setup wizard, UI toolkit | `distribution/desktop/` |
+| Kernel interfaces | Linux system calls (VFS, IPC, futex, epoll, mmap); device files (DRM/KMS, evdev, ALSA, `/sys`) | `kernel/compatibility/linux/`, `kernel/drm/`, `kernel/vfs/` |
+| Kernel core | scheduler, memory, VFS, network stack, block layer, driver model | `kernel/sched/`, `kernel/mm/`, `kernel/vfs/`, `kernel/net/`, `kernel/block/`, `kernel/device/` |
+| Drivers | GPU, USB, NVMe, AHCI, HDA, network, Wi-Fi, Bluetooth; imported Linux drivers through the shim | `kernel/drivers/`, `kernel/driver_compatibility/linux/` |
+| Hardware access | CPU, interrupts, PCI, ACPI, timers | `kernel/arch/x86_64/`, `kernel/hal/` |
+
+Paths that must stay this way:
+- **Windows:** PE, then Wine (Win32 and NT APIs on a Unix layer), then DXVK/VKD3D for DirectX, then Mesa. Wine is not a
+  Windows kernel; it runs on the Linux system calls. The kernel's own NT personality only runs small PE tests.
+- **Graphics:** Mesa, then libdrm, then DRM ioctls on `/dev/dri`. The kernel never draws.
+- **macOS:** Mach-O, then Darling in userspace on the Linux system calls. No new Mach code goes into the kernel.
+- **Every CPU works at once:** system calls must not serialize on one lock; new kernel code takes its own fine-grained
+  lock, never the global kernel lock ([kernel/scheduler.md](kernel/scheduler.md#removing-the-kernel-lock-klock-1)).
 
 ## Kernel and distributions (owner, 2026-12-13)
 Like Linux, the kernel and the systems built on it are separate products:
@@ -63,7 +57,7 @@ Rules:
 | Imported Linux drivers | `kernel/driver_compatibility/linux/` | The driver bridge adapts Linux kernel interfaces. |
 | Linux apps | `kernel/compatibility/linux/` | ELF loading and system calls use the shared scheduler, virtual memory, IPC and VFS. |
 | Windows apps | `distribution/userspace/` | Wine runs on the Linux ABI. Proton and the graphics stack belong here. The native PE tests in `kernel/compatibility/windows/` exercise a small NT subset. |
-| macOS apps, later | `kernel/compatibility/macos/` | Keep Mach-O and Darwin experiments isolated. Evaluate Darling in userspace after Linux and Windows. |
+| macOS apps, later | Darling in userspace (MACAPP-1) | Darling runs on the Linux ABI. The old Mach-O experiment in `kernel/compatibility/macos/` stays isolated and gets no new features. |
 | Desktop and app policy | `distribution/desktop/`, `distribution/services/`, `distribution/applications/` | The compositor, shell, store and settings communicate through userspace services. The kernel enforces resource access. |
 
 The default image runs the compositor and setup wizard. Wine currently comes from the test disk.
@@ -75,7 +69,7 @@ The store, per-app permission prompts, Proton and Darling are planned components
 |------|-----|
 | The kernel does no drawing and has no GUI. It exposes devices only. | Crash isolation and low kernel footprint |
 | GUI, shell and apps are userspace processes. | Same as every modern OS |
-| The compositor speaks the **real Wayland protocol**. It is a userspace program on upstream libwayland-server (`distribution/desktop/wayland_compositor/`); the old private-protocol compositor, its setup and the in-kernel Wayland server were deleted on 2026-12-17 ([compositor.md](compositor.md)). | Chrome (Ozone/Wayland), Firefox, GTK, Qt, SDL2 and Wine's `winewayland.drv` all work with no porting |
+| The compositor speaks the **real Wayland protocol**. It is a userspace program on upstream libwayland-server (`distribution/desktop/wayland_compositor/`); the old private-protocol compositor, its setup and the in-kernel Wayland server were deleted on 2026-12-17 ([compositor.md](desktop/compositor.md)). | Chrome (Ozone/Wayland), Firefox, GTK, Qt, SDL2 and Wine's `winewayland.drv` all work with no porting |
 | Device interfaces copy Linux (DRM ioctls, evdev structs, ALSA). | Mesa, libinput and SDL run unmodified |
 | Networking is in the kernel up to sockets. TLS and HTTP live in userspace libraries. | Same split as Linux. Browsers bring their own TLS |
 | Windows games go through Wine/Proton on the Linux ABI, not through a native Win32 rewrite. | ReactOS shows that a native rewrite takes decades |
@@ -89,7 +83,7 @@ SMEP, SMAP and UMIP are on wherever the CPU has them, and every return to user m
 personalities: Linux raises SIGSEGV, NT and Mach end the process).
 Kernel page tables are W^X with no user bit, user address spaces are randomized per exec, and kernel stacks have guard
 pages, IST stacks for #DF/NMI/#MC and a stack-protector canary seeded from the ChaCha20 random generator.
-Details and rules for new syscalls: [kernel-hardening.md](kernel-hardening.md).
+Details and rules for new syscalls: [kernel-hardening.md](kernel/kernel-hardening.md).
 
 ### Scheduling, SMP and kernel locking
 Threads run on every CPU (per-CPU EEVDF run queues, idle stealing, reschedule and TLB shootdown IPIs). There is no
@@ -98,14 +92,14 @@ runs under one sleeping kernel lock, dropped on every return to user mode; inter
 **Lock order** (outer to inner): kernel lock → driver/subsystem spinlocks (futex buckets: pairs by address) → wait queue
 lock → run queue locks (pairs by address) → timer queue lock → leaf locks. A dead thread is freed only after the CPU
 that ran it has switched away (the reaper frees it; the address space goes with the last thread of a process).
-Details, complexity and limits: [scheduler.md](scheduler.md).
+Details, complexity and limits: [scheduler.md](kernel/scheduler.md).
 
 ### Files: inodes, dentries, open files
 The VFS copies Linux's object model: a reference-counted inode (`vnode_t`) per file, a dentry per name (the dentry
 cache, with negative entries), and an open file description (`open_file_t`) shared by `dup` and `fork`. Every
 personality (Linux, NT, Mach) and every filesystem goes through these objects, so unlink-while-open, rename,
 per-open driver state (DRM, ALSA, evdev) and file locks behave the same everywhere. Details:
-[filesystems.md](filesystems.md#vfs).
+[filesystems.md](kernel/filesystems.md#vfs).
 
 ### Devices: driver model, /sys and uevents (decision, 2026-12-14)
 Drivers bind to devices through one Linux-style driver model (bus, device, driver, class; probe/remove, hot-plug,
@@ -130,7 +124,7 @@ better than Wine. What it does give us:
 It does not change the plan: Windows apps go through the Game Layer, and Windows kernel drivers are not a goal
 (Linux drivers come through the shim). The native NT personality (and the low-priority Mach one) stays small and is
 only kept safe: per-process handle tables of `open_file_t`, unknown services fail, user pointers go through the copy
-helpers, and every personality shares one process teardown ([kernel-hardening.md](kernel-hardening.md#nt-and-mach-personalities-sec-4)).
+helpers, and every personality shares one process teardown ([kernel-hardening.md](kernel/kernel-hardening.md#nt-and-mach-personalities-sec-4)).
 
 ### Networking
 NIC drivers (`kernel/drivers/network/`) register with the network interface layer (`kernel/net/core/network_interface`); the stack

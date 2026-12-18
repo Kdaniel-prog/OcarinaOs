@@ -1,4 +1,4 @@
-/* kernel/mm/reclaim/swap_disk.h — swap partitions in the Linux SWAPSPACE2 format (see docs/memory.md, "Swap"). */
+/* kernel/mm/reclaim/swap_disk.h — swap partitions in the Linux SWAPSPACE2 format (see docs/kernel/memory.md, "Swap"). */
 #pragma once
 #include <stdint.h>
 #include "block/block.h"

@@ -1,4 +1,4 @@
-/* kernel/vfs/dentry.c — dentry cache: hashed (parent, name) entries and an LRU of unused ones (see docs/filesystems.md). */
+/* kernel/vfs/dentry.c — dentry cache: hashed (parent, name) entries and an LRU of unused ones (see docs/kernel/filesystems.md). */
 #include "dentry.h"
 #include "mm/heap.h"
 #include <stddef.h>

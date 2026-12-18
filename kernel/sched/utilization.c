@@ -1,4 +1,4 @@
-/* kernel/sched/utilization.c — PELT-style utilization: 1024 µs periods, each one weighs y = 0.5^(1/32) of the next (see docs/scheduler.md). */
+/* kernel/sched/utilization.c — PELT-style utilization: 1024 µs periods, each one weighs y = 0.5^(1/32) of the next (see docs/kernel/scheduler.md). */
 #include "utilization.h"
 
 #define PERIOD_SHIFT          20                   /* 1 << 20 ns, Linux's 1024 µs PELT period */

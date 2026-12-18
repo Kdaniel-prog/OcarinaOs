@@ -1,4 +1,4 @@
-/* kernel/lib/lz4.h — LZ4 block format compression for zram (see docs/memory.md, "Swap"). */
+/* kernel/lib/lz4.h — LZ4 block format compression for zram (see docs/kernel/memory.md, "Swap"). */
 #pragma once
 #include <stdint.h>
 

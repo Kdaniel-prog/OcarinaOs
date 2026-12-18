@@ -3,7 +3,7 @@
 This page explains how OcarinaOs finds the hardware platform, routes interrupts and starts the other CPUs.
 It also covers how drivers get interrupts and how they block. The code lives in `kernel/hal/platform/` (ACPI, IOAPIC, system
 timer), `kernel/hal/cpu/` (LAPIC, IDT, SMP, spinlocks), `kernel/hal/bus/pci.c` (ECAM, MSI) and `kernel/sched/sched.c` (wait queues, idle).
-Scheduling on all CPUs, the kernel lock, tickless timers and the lock order are in [../scheduler.md](../scheduler.md).
+Scheduling on all CPUs, the kernel lock, tickless timers and the lock order are in [../scheduler.md](../kernel/scheduler.md).
 
 ## Boot order (`kmain`)
 1. `idt_initialize()`: exception gates 0-31 and one stub per device vector 32-255. `cpu_initialize_current(0)`: GDT,
@@ -159,8 +159,8 @@ the DHCPRELEASE the network stack wants to send before power-off (NET-4 has no h
 ## Interrupt vectors
 | Vector | Use |
 |--------|-----|
-| 0-31 | CPU exceptions: personality hooks first (page faults, signals), then a fatal user fault ends the thread and a kernel fault panics ([logging.md](../logging.md)) |
-| 2 | NMI: own entry `nmi_entry`; a panic or kexec parks the other CPUs with it ([logging.md](../logging.md#nmi), [crash-capture.md](../crash-capture.md#panic)) |
+| 0-31 | CPU exceptions: personality hooks first (page faults, signals), then a fatal user fault ends the thread and a kernel fault panics ([logging.md](../kernel/logging.md)) |
+| 2 | NMI: own entry `nmi_entry`; a panic or kexec parks the other CPUs with it ([logging.md](../kernel/logging.md#nmi), [crash-capture.md](../kernel/crash-capture.md#panic)) |
 | 32-47 | ISA IRQ n on vector 32 + n, through the IOAPIC (PIT 32, keyboard 33, mouse 44) |
 | 48-239 | dynamic: `idt_allocate_vector()` (MSI/MSI-X, PCI INTx lines, the ACPI SCI) |
 | 0xF0 | LAPIC timer, one-shot (timer events, slice end) |
@@ -183,7 +183,7 @@ The PIT runs in mode 2 (rate generator) at 100 Hz only during calibration; squar
 period through QEMU's IOAPIC. For 10 PIT ticks the kernel sleeps in `hlt` and reads the TSC, the HPET and the LAPIC
 timer (divide by 16) at each edge, then masks the PIT for good. The clock source (invariant TSC, else HPET), the
 one-shot LAPIC timer (TSC-deadline mode when available), the per-CPU timer queues, the CMOS RTC and ARAT are described
-in [../scheduler.md](../scheduler.md#tickless-time).
+in [../scheduler.md](../kernel/scheduler.md#tickless-time).
 
 ## PCI configuration access (`kernel/hal/bus/pci.c`)
 If the MCFG has a segment-0 region, configuration space goes through ECAM. Each bus's 1 MiB window is mapped with
@@ -249,7 +249,7 @@ otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` wakes the wait queu
 (`linux_wait_queue_wake_deferred`: evdev, devfs input, the ALSA timer, timerfd, the kernel log, console input), `KERNEL_SERVICE_SOUND` runs
 `sound_service()` (PCM pointers, then each stream's queue),
 `KERNEL_SERVICE_THERMAL` re-reads the thermal zones whose `_TZP` or passive sampling period ran out,
-and `KERNEL_SERVICE_LOG_SCREEN` draws new kernel log records on the recovery screen ([logging.md](../logging.md#consoles)).
+and `KERNEL_SERVICE_LOG_SCREEN` draws new kernel log records on the recovery screen ([logging.md](../kernel/logging.md#consoles)).
 Nothing in it polls on a timer.
 
 ## SMP (`kernel/hal/cpu/smp.c`)
@@ -258,7 +258,7 @@ then writes `goto_address = smp_application_processor_entry`. The AP switches to
 `kernel_pagemap`, runs `cpu_initialize_current(index)` (its own GDT, TSS and `per_cpu_t` from `per_cpu_blocks[]`),
 enables its LAPIC and one-shot timer, sets its bit in `per_cpu_online_mask`, sends the BSP a reschedule IPI and enters
 `sched_idle()`. The BSP sleeps in `hlt` until all APs are up (at most one second) and prints
-`[SMP] N CPUs online, threads run on all of them`. Threads run on every CPU; see [../scheduler.md](../scheduler.md).
+`[SMP] N CPUs online, threads run on all of them`. Threads run on every CPU; see [../scheduler.md](../kernel/scheduler.md).
 
 ## Spinlocks, wait queues
 `kernel/hal/cpu/spinlock.h` has `spinlock_acquire/release` and the interrupt-safe `spinlock_acquire_save` and
@@ -267,7 +267,7 @@ enables its LAPIC and one-shot timer, sets its bit in `per_cpu_online_mask`, sen
 Each CPU has its own run queue lock, each wait queue has its own lock, and every thread saves its own RFLAGS across
 `context_switch`, so no thread inherits the interrupt flag of whichever thread switched to it. Kernel code also runs
 under the sleeping kernel lock, which interrupt handlers never take. The lock order is in
-[../scheduler.md](../scheduler.md#lock-order).
+[../scheduler.md](../kernel/scheduler.md#lock-order).
 
 ```c
 static wait_queue_t buffer_wait_queue = WAIT_QUEUE_INITIALIZER;
@@ -282,8 +282,8 @@ block can't be lost. If the idle context (kmain) calls it, it sleeps in `hlt` in
 Every CPU ends in `sched_idle()`. A ready thread, or one the CPU's queue can steal, is switched to. Otherwise the CPU
 programs only its next timer event (no periodic tick) and enters the idle state the governor picks, with interrupts
 off until the state itself enables them (`sti; hlt`, MWAIT or an I/O C-state), so a wake-up interrupt can't slip in
-between the check and the wait. States, governor and `/sys` statistics: [../scheduler.md](../scheduler.md#idle-states-halcpucpu_idlec-halplatformacpi_processorc).
-With the GUI off an idle system takes no timer or device interrupts at all ([../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
+between the check and the wait. States, governor and `/sys` statistics: [../scheduler.md](../kernel/scheduler.md#idle-states-halcpucpu_idlec-halplatformacpi_processorc).
+With the GUI off an idle system takes no timer or device interrupts at all ([../scheduler.md](../kernel/scheduler.md#measured-qemu-q35-4-cpus-tcg)).
 
 ## CPU frequency and thermal
 GAP-4. The code is in `kernel/hal/platform/cpu_power/cpu_frequency.c` (policies, governor, sysfs), `cpu_frequency_drivers.c` (backends),
@@ -306,7 +306,7 @@ but not for SW_ALL. `_CPC` registers in PCC (the mailbox) are not supported, so 
 
 **Governor.** schedutil without frequency invariance, as Linux `get_next_freq`: `target = 1.25 x current x
 utilization / 1024`, then the lowest supported frequency at or above it (`CPUFREQ_RELATION_L`) inside the limits.
-It runs in the scheduler's utilization hook ([../scheduler.md](../scheduler.md#utilization-and-the-frequency-governor)),
+It runs in the scheduler's utilization hook ([../scheduler.md](../kernel/scheduler.md#utilization-and-the-frequency-governor)),
 on the CPU it decides for, at most once per rate limit (1000 transition latencies, at most 2 ms; 1 ms without a
 latency), sooner when a limit changed. There is no governor timer: an idle CPU sleeps with whatever it had, and its
 first event after waking sees the decayed utilization and picks the lowest P-state. The MSR or port write happens
@@ -363,6 +363,6 @@ and a wait-queue wake-up from the keyboard IRQ.
 Step 6 ends with busybox `poweroff -f`: `[POWER] powering off`, `[ACPI] entering S5`, then the host checks that the
 FAT32 image has its clean flag and passes `fsck.fat -n`. Step 18 boots q35 with a QMP socket and sends
 `system_powerdown` once its script ran: nobody reads the power button, so the kernel fallback powers off. Its test
-SSDT (`tools/test/acpi_test_table.asl`, compiled with `iasl`, loaded with `-acpitable`) adds a discharging battery
+SSDT (`tools/test/acpi/acpi_test_table.asl`, compiled with `iasl`, loaded with `-acpitable`) adds a discharging battery
 at 75 %, an offline AC adapter, an open lid and a `_CST` with an I/O C2; the boot checks the kernel lines and the
 script prints `/sys/class/power_supply` and `cpuidle` values.

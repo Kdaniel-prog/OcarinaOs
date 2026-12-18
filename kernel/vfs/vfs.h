@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
-/* Virtual filesystem: vnodes, mounts, path resolution. See docs/filesystems.md. */
+/* Virtual filesystem: vnodes, mounts, path resolution. See docs/kernel/filesystems.md. */
 
 #define VFS_PATH_MAX    1024
 #define VFS_NAME_MAX    255
@@ -91,7 +91,7 @@ typedef struct vfs_statistics {
     uint32_t read_only;
 } vfs_statistics_t;
 
-/* Operations a filesystem or device implements; NULL entries mean "not supported". See docs/filesystems.md. */
+/* Operations a filesystem or device implements; NULL entries mean "not supported". See docs/kernel/filesystems.md. */
 typedef struct vnode_ops {
     /* Called once per new open file description, and when the last descriptor and mapping of it are gone. */
     int     (*open) (struct vnode *vnode, struct open_file *file);
@@ -124,7 +124,7 @@ typedef struct vnode_ops {
     int      (*truncate)(struct vnode *vn, uint64_t size);
     /* Page backing page_index for MAP_SHARED, with a reference for the caller (0 = out of memory). */
     uint64_t (*page)(struct vnode *vn, uint64_t page_index);
-    /* Page shared read-only by private mappings: referenced if PMM-managed, else permanent (docs/memory.md). */
+    /* Page shared read-only by private mappings: referenced if PMM-managed, else permanent (docs/kernel/memory.md). */
     uint64_t (*read_page)(struct vnode *vnode, uint64_t page_index);
     /* Makes everything written to vn's filesystem durable: journal commit plus device cache flush. */
     int      (*sync)(struct vnode *vn);
@@ -185,7 +185,7 @@ typedef struct mount {
     int             detached;          /* umount in progress: path walks no longer enter it */
 } mount_t;
 
-/* Permission policy of the calling personality (docs/kernel-hardening.md, "File permissions"); without one every check passes. */
+/* Permission policy of the calling personality (docs/kernel/kernel-hardening.md, "File permissions"); without one every check passes. */
 typedef struct vfs_access_control {
     int  (*permission)(const vnode_t *vnode, int mask);                      /* 0 or -EACCES */
     int  (*may_delete)(const vnode_t *directory, const vnode_t *victim);     /* write + search, sticky bit */

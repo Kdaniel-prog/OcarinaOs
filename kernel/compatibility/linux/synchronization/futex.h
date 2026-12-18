@@ -1,7 +1,7 @@
 #pragma once
 #include "compatibility/linux/process/task.h"
 #include "hal/cpu/spinlock.h"
-/* Futex internals shared by futex.c and futex_priority_inheritance.c; see docs/linux-abi.md ("Futexes"). */
+/* Futex internals shared by futex.c and futex_priority_inheritance.c; see docs/kernel/linux-abi.md ("Futexes"). */
 
 typedef struct futex_bucket {
     spinlock_t      lock;

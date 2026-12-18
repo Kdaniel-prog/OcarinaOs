@@ -1,4 +1,4 @@
-/* kernel/net/udp/udp.h — UDP (RFC 768) endpoints of both IP versions in a port hash table, for sockets and kernel users (see docs/network-stack.md, "UDP"). */
+/* kernel/net/udp/udp.h — UDP (RFC 768) endpoints of both IP versions in a port hash table, for sockets and kernel users (see docs/kernel/network-stack.md, "UDP"). */
 #pragma once
 #include "net/core/net.h"
 #include "net/ip/ip.h"

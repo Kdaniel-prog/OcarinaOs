@@ -1,4 +1,4 @@
-/* kernel/net/ipv6/ipv6.h — IPv6 (RFC 8200): input with extension headers and reassembly, output with fragmentation (see docs/network-stack.md, "IPv6"). */
+/* kernel/net/ipv6/ipv6.h — IPv6 (RFC 8200): input with extension headers and reassembly, output with fragmentation (see docs/kernel/network-stack.md, "IPv6"). */
 #pragma once
 #include "net/core/net.h"
 #include "net/core/network_interface.h"

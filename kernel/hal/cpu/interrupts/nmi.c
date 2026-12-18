@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/interrupts/nmi.c — NMI dispatcher (see docs/logging.md). */
+/* kernel/hal/cpu/interrupts/nmi.c — NMI dispatcher (see docs/kernel/logging.md). */
 #include "nmi.h"
 #include "hal/cpu/smp.h"
 #include "core/log.h"

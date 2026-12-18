@@ -1,4 +1,4 @@
-/* kernel/vfs/pstore/pstore.h — persistent storage of the panic log, shown in /sys/fs/pstore like Linux pstore (see docs/crash-capture.md). */
+/* kernel/vfs/pstore/pstore.h — persistent storage of the panic log, shown in /sys/fs/pstore like Linux pstore (see docs/kernel/crash-capture.md). */
 #pragma once
 #include "vfs/vfs.h"
 

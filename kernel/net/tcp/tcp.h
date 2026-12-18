@@ -1,4 +1,4 @@
-/* kernel/net/tcp/tcp.h — TCP (RFC 9293) connections for AF_INET and AF_INET6 stream sockets (see docs/network-stack.md, "TCP"). */
+/* kernel/net/tcp/tcp.h — TCP (RFC 9293) connections for AF_INET and AF_INET6 stream sockets (see docs/kernel/network-stack.md, "TCP"). */
 #pragma once
 #include "net/core/net.h"
 #include "net/ip/ip.h"

@@ -1,4 +1,4 @@
-/* kernel/mm/dma.c — DMA buffer allocation on top of the zoned contiguous PMM allocator (see docs/memory.md). */
+/* kernel/mm/dma.c — DMA buffer allocation on top of the zoned contiguous PMM allocator (see docs/kernel/memory.md). */
 #include "dma.h"
 #include "pmm.h"
 #include "vmm.h"

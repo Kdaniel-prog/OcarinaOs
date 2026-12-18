@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-/* Linux credentials: user and group IDs, supplementary groups, capability sets. See docs/kernel-hardening.md ("Credentials"). */
+/* Linux credentials: user and group IDs, supplementary groups, capability sets. See docs/kernel/kernel-hardening.md ("Credentials"). */
 
 #define CAP_CHOWN            0
 #define CAP_DAC_OVERRIDE     1

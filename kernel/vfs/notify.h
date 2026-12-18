@@ -1,4 +1,4 @@
-/* kernel/vfs/notify.h — change notification on vnodes: watches and the events the VFS raises; see docs/filesystems.md ("Change notification"). */
+/* kernel/vfs/notify.h — change notification on vnodes: watches and the events the VFS raises; see docs/kernel/filesystems.md ("Change notification"). */
 #pragma once
 #include "vfs.h"
 

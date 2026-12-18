@@ -1,4 +1,4 @@
-/* kernel/lib/crypto/random.h — kernel random generator: ChaCha20 output keyed from a BLAKE2s entropy pool (see docs/kernel-hardening.md). */
+/* kernel/lib/crypto/random.h — kernel random generator: ChaCha20 output keyed from a BLAKE2s entropy pool (see docs/kernel/kernel-hardening.md). */
 #pragma once
 #include <stdint.h>
 

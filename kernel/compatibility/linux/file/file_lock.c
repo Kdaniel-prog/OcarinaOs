@@ -3,7 +3,7 @@
 #include "mm/heap.h"
 #include <stddef.h>
 
-/* Ownership, wake-up and deadlock detection follow Linux fs/locks.c; see docs/linux-abi.md ("File locks"). */
+/* Ownership, wake-up and deadlock detection follow Linux fs/locks.c; see docs/kernel/linux-abi.md ("File locks"). */
 
 #define LOCK_TABLE_BUCKETS     64
 #define POINTER_ALIGNMENT_BITS 4

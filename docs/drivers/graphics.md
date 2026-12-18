@@ -67,7 +67,7 @@ kernel/drivers/gpu/virtio/virtio_gpu.c   control queue on kernel/hal/bus/virtio.
 - **Completion:** only by interrupt (MSI-X entry 0, or INTx checked through the ISR), never by polling. The interrupt
   handler only wakes the completion wait queue; the woken threads drain the used ring in process context and mark
   each finished slot, whoever submitted it (`[VGPU] control queue completes through MSI-X, 16 commands in flight`).
-  The kernel lock, dropped while a command sleeps ([../scheduler.md](../scheduler.md)), guards the free list and the
+  The kernel lock, dropped while a command sleeps ([../scheduler.md](../kernel/scheduler.md)), guards the free list and the
   ring. A command not answered within 30 s marks the device failed; its slot and pages are never reused, because the
   device may still write them.
 - **Fences:** 3D transfers and `SUBMIT_3D` carry `VIRTIO_GPU_FLAG_FENCE` and a rising fence id. The device answers a
@@ -163,7 +163,7 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
   the new region holds its own. Like Linux's `drm_gem_vm_open`, a mapping keeps the object (and its host-visible
   range) alive until `munmap`. The dma-buf vnode holds one GEM reference while anything references it (open files,
   mappings) and drops it in its `release` operation. Each mapped guest page also gets a page reference, which the
-  unmap drops ([../linux-abi.md](../linux-abi.md)).
+  unmap drops ([../linux-abi.md](../kernel/linux-abi.md)).
 - **Sharing between files** goes only through PRIME: `PRIME_HANDLE_TO_FD` exports the object's dma-buf node, and
   `PRIME_FD_TO_HANDLE` gives the importing file its own handle (the same one again if it already holds the object).
   There is no flink (`GEM_OPEN`), so there are no global names.
@@ -171,7 +171,7 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
   of 1 byte to 4 GiB - 4 KiB (virtio memory entries carry 32-bit lengths). QEMU accepts at most 16384 memory entries
   per resource, which a 512 MiB object meets even when built only from 64 KiB holes. `EXECBUFFER` takes at most 65536 handles,
   `CONTEXT_INIT` at most 4 parameters and `SETCRTC` at most 1 connector (`-EINVAL`, as Linux).
-- **Sleeping commands:** virtio-gpu commands sleep on the queue interrupt and drop the kernel lock ([../scheduler.md](../scheduler.md)),
+- **Sleeping commands:** virtio-gpu commands sleep on the queue interrupt and drop the kernel lock ([../scheduler.md](../kernel/scheduler.md)),
   so every "look up, sleep, use" goes through a reference, and tables change before a command sleeps:
   - a new handle is reserved empty while the context attach sleeps (Linux `drm_gem_handle_create_tail`), so nobody
     can close or use a half-made handle;
@@ -192,7 +192,7 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
 libdrm finds the GPU without udev: `drmGetNodeTypeFromFd` checks `st_rdev`, and `drmGetDevices2` walks `/sys`.
 - `card0` and `renderD128` report `st_rdev` 226:0 and 226:128 (`vnode_t.represented_device`, Linux's
   `new_encode_dev` packing; `stat` and `statx` fill it).
-- `drm_create_device_nodes` adds the Linux layout through `kernel/vfs/pseudo_filesystems/sysfs.c` ([../filesystems.md](../filesystems.md#sysfs)):
+- `drm_create_device_nodes` adds the Linux layout through `kernel/vfs/pseudo_filesystems/sysfs.c` ([../filesystems.md](../kernel/filesystems.md#sysfs)):
   the PCI function `/sys/devices/pci0000:00/0000:BB:DD.F` (`vendor`, `device`, `subsystem_*`, `revision`, `class`,
   `uevent`, `driver` → `virtio-pci`, `subsystem` → `/sys/bus/pci`), its child `virtio0` (bus `virtio`, driver
   `virtio_gpu`) and `virtio0/drm/{card0,renderD128}` with `dev`, `uevent`, `device` and `subsystem`, plus the links
@@ -226,15 +226,15 @@ Limine module, found by name so the fixed module indices stay untouched):
   `-display egl-headless` does not work in WSL2 (no DRM render node on the host).
 `make run-uefi-3d` opens a window with virgl enabled.
 
-Step 13 boots `virtio-vga-gl,hostmem=256M` with a Mesa disk (`tools/test/make_mesa_disk.sh`): MSI-X completion,
+Step 13 boots `virtio-vga-gl,hostmem=256M` with a Mesa disk (`tools/test/graphics/make_mesa_disk.sh`): MSI-X completion,
 the host-visible region, Mesa's virgl driver chosen through `/sys` discovery, and the GLES triangle
-(`tools/test/mesa_gles_test.c`). With a Venus-capable QEMU it boots `blob=true,hostmem=1G,venus=true` instead and
-also requires `tools/test/mesa_vulkan_test.c` to find `Virtio-GPU Venus` and read back its triangle.
+(`tools/test/graphics/mesa_gles_test.c`). With a Venus-capable QEMU it boots `blob=true,hostmem=1G,venus=true` instead and
+also requires `tools/test/graphics/mesa_vulkan_test.c` to find `Virtio-GPU Venus` and read back its triangle.
 
-`tools/test/drm_thread_stress.h` races 4 threads on one DRM file: two `GEM_CLOSE` the same handle (exactly one
+`tools/test/common/drm_thread_stress.h` races 4 threads on one DRM file: two `GEM_CLOSE` the same handle (exactly one
 succeeds, the other gets `EINVAL`) while two `mmap` it (success, `EINVAL` or `EACCES`), and each creates, maps,
 exports and destroys its own buffers. Step 10 runs it for 100 rounds on 4 CPUs in its own boot
-(`tools/test/drm_stress_test.c`, 2 GiB, `virtio-vga,max_hostmem=4G`). The same boot then fragments memory: it fills
+(`tools/test/graphics/drm_stress_test.c`, 2 GiB, `virtio-vga,max_hostmem=4G`). The same boot then fragments memory: it fills
 all but 96 MiB of free RAM with 64 KiB dumb buffers from several `card0` files (one 16-page buddy block each), frees
 every other one, creates one 8192x16384 (512 MiB) dumb buffer, writes its first, middle and last page through one
 mapping and reads them back through a second one (`OCARINA-DRM-FRAGMENTED-OK`). Step 9 runs the thread stress on
@@ -255,7 +255,7 @@ GPU test profiles, synthetic devices, VFIO passthrough of real cards and the AMD
 
 ## Atomic KMS regression test
 
-Run `make iso` followed by `bash tools/test/drm_kms.sh`. The test adds a marker to an isolated
+Run `make iso` followed by `bash tools/test/graphics/drm_kms.sh`. The test adds a marker to an isolated
 ISO copy to run the firmware KMS checks without Mesa. It boots standard VGA and VirtIO separately.
 The guest discovers properties by name, checks fresh GETFB handles, tries a test-only flip,
 rejects fractional source coordinates and oversized property counts, commits a flip with an event,
@@ -290,7 +290,7 @@ opaque XRGB8888 rectangle without changing either client buffer. A commit that k
 not change the output's size or switch the primary to a host-only buffer (EBUSY); disabling the
 overlay in the same commit is fine, because a commit disables the overlay first and sets it last.
 
-For a live connection test run `bash tools/test/drm_kms.sh --hotplug` with QEMU's D-Bus display,
+For a live connection test run `bash tools/test/graphics/drm_kms.sh --hotplug` with QEMU's D-Bus display,
 `dbus-run-session` and `gdbus`. The test uses an isolated bus and asks QEMU to connect an 800×600
 second head, displays a framebuffer there, disconnects it and checks the CRTC.
 The default test enumerates two virtual connectors without requiring D-Bus.

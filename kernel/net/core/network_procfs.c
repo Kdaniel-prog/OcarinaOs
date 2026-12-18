@@ -1,4 +1,4 @@
-/* kernel/net/core/network_procfs.c — IPv6 files in /proc: net/if_inet6, net/ipv6_route and the conf/default sysctls (see docs/network-stack.md, "IPv6"). */
+/* kernel/net/core/network_procfs.c — IPv6 files in /proc: net/if_inet6, net/ipv6_route and the conf/default sysctls (see docs/kernel/network-stack.md, "IPv6"). */
 #include "network_procfs.h"
 #include "net/ipv6/addrconf.h"
 #include "net/ipv6/ipv6_route.h"

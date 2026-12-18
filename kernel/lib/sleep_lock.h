@@ -1,4 +1,4 @@
-/* kernel/lib/sleep_lock.h — mutual exclusion that blocks the waiting thread, FIFO with hand-off (see docs/scheduler.md). */
+/* kernel/lib/sleep_lock.h — mutual exclusion that blocks the waiting thread, FIFO with hand-off (see docs/kernel/scheduler.md). */
 #pragma once
 #include "sched/sched.h"
 

@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/cpu_idle.c — CPU idle states and the governor that picks one from the next timer event (see docs/scheduler.md, "Idle states"). */
+/* kernel/hal/cpu/cpu_idle.c — CPU idle states and the governor that picks one from the next timer event (see docs/kernel/scheduler.md, "Idle states"). */
 #include "cpu_idle.h"
 #include "cpuid.h"
 #include "per_cpu.h"

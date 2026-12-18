@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/netlink_socket.c — AF_NETLINK sockets: NETLINK_ROUTE dumps and notifications, uevent and generic netlink sockets (see docs/linux-abi.md, "Netlink"). */
+/* kernel/compatibility/linux/network/netlink_socket.c — AF_NETLINK sockets: NETLINK_ROUTE dumps and notifications, uevent and generic netlink sockets (see docs/kernel/linux-abi.md, "Netlink"). */
 #include "inet_socket.h"
 #include "rtnetlink.h"
 #include "generic_netlink.h"

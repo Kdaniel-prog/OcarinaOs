@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: fetch_busybox.sh <output>: the static busybox of Ubuntu's busybox-static package, the recovery shell (docs/boot.md).
+# Usage: fetch_busybox.sh <output>: the static busybox of Ubuntu's busybox-static package, the recovery shell (docs/kernel/boot.md).
 set -eu
 output=$1
 package_cache="${XDG_CACHE_HOME:-$HOME/.cache}/ocarina-os/packages"

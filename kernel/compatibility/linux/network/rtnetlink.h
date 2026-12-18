@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/rtnetlink.h — NETLINK_ROUTE values and messages shared by the IPv4 and IPv6 handlers (see docs/linux-abi.md, "Netlink"). */
+/* kernel/compatibility/linux/network/rtnetlink.h — NETLINK_ROUTE values and messages shared by the IPv4 and IPv6 handlers (see docs/kernel/linux-abi.md, "Netlink"). */
 #pragma once
 #include "netlink.h"
 #include "net/core/network_interface.h"

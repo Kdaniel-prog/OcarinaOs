@@ -1,4 +1,4 @@
-/* kernel/net/ipv6/icmpv6.h — ICMPv6 (RFC 4443): echo, errors to and from transports, and the NDP and MLD message types (see docs/network-stack.md, "IPv6"). */
+/* kernel/net/ipv6/icmpv6.h — ICMPv6 (RFC 4443): echo, errors to and from transports, and the NDP and MLD message types (see docs/kernel/network-stack.md, "IPv6"). */
 #pragma once
 #include "ipv6.h"
 

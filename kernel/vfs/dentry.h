@@ -1,4 +1,4 @@
-/* kernel/vfs/dentry.h — directory entry cache: name -> vnode, reference counted, with negative entries (see docs/filesystems.md). */
+/* kernel/vfs/dentry.h — directory entry cache: name -> vnode, reference counted, with negative entries (see docs/kernel/filesystems.md). */
 #pragma once
 #include "vfs.h"
 

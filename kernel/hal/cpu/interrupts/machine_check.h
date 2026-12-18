@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/interrupts/machine_check.h — Machine Check Architecture setup and the #MC report (see docs/logging.md#machine-check). */
+/* kernel/hal/cpu/interrupts/machine_check.h — Machine Check Architecture setup and the #MC report (see docs/kernel/logging.md#machine-check). */
 #pragma once
 #include <stdint.h>
 

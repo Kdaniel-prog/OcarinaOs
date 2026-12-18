@@ -1,4 +1,4 @@
-/* kernel/net/ip/raw.h — raw IPv4 and IPv6 sockets (SOCK_RAW, used by ping and ping6) (see docs/network-stack.md, "IPv4, ARP and ICMP"). */
+/* kernel/net/ip/raw.h — raw IPv4 and IPv6 sockets (SOCK_RAW, used by ping and ping6) (see docs/kernel/network-stack.md, "IPv4, ARP and ICMP"). */
 #pragma once
 #include "ip.h"
 

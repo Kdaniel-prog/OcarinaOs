@@ -1,4 +1,4 @@
-/* kernel/vfs/page_cache.c — page cache for disk file contents: per-file radix trees, active/inactive LRU (see docs/memory.md). */
+/* kernel/vfs/page_cache.c — page cache for disk file contents: per-file radix trees, active/inactive LRU (see docs/kernel/memory.md). */
 #include "page_cache.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
@@ -402,7 +402,7 @@ typedef struct reclaim_pass {
     uint64_t         wanted, freed;
 } reclaim_pass_t;
 
-/* Takes pages of list from the oldest, looking at limit of them; see docs/memory.md ("Memory cgroups"). */
+/* Takes pages of list from the oldest, looking at limit of them; see docs/kernel/memory.md ("Memory cgroups"). */
 static void list_reclaim(reclaim_pass_t *pass, int list, uint64_t limit) {
     cached_page_t *entry = lru_lists[list].oldest, *next;
     for (uint64_t scanned = 0; entry && pass->freed < pass->wanted && scanned < limit; scanned++, entry = next) {
@@ -417,7 +417,7 @@ static void list_reclaim(reclaim_pass_t *pass, int list, uint64_t limit) {
     }
 }
 
-/* Frees up to page_count pages of scope: the inactive list, and for a cgroup's limit the active one too (docs/memory.md, "Memory cgroups"). */
+/* Frees up to page_count pages of scope: the inactive list, and for a cgroup's limit the active one too (docs/kernel/memory.md, "Memory cgroups"). */
 uint64_t page_cache_reclaim(uint64_t page_count, reclaim_scope_t *scope) {
     reclaim_pass_t pass = { .scope = scope, .wanted = page_count };
     int scoped = scope && scope->group;

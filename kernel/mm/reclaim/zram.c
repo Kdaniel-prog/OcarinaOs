@@ -1,4 +1,4 @@
-/* kernel/mm/reclaim/zram.c — compressed swap in RAM, on by default (see docs/memory.md, "Swap"). */
+/* kernel/mm/reclaim/zram.c — compressed swap in RAM, on by default (see docs/kernel/memory.md, "Swap"). */
 #include "zram.h"
 #include "swap.h"
 #include "mm/heap.h"

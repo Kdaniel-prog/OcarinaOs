@@ -1,4 +1,4 @@
-/* kernel/lib/data_structures/balanced_tree.h — intrusive AVL tree with an optional augmentation callback (see docs/scheduler.md, docs/memory.md). */
+/* kernel/lib/data_structures/balanced_tree.h — intrusive AVL tree with an optional augmentation callback (see docs/kernel/scheduler.md, docs/kernel/memory.md). */
 #pragma once
 #include <stdint.h>
 #include <stddef.h>

@@ -11,13 +11,13 @@ Please do not open a public issue for a security bug.
 
 | Area | In short | Details |
 |------|----------|---------|
-| 🧱 **User memory** | the kernel touches user memory only through checked copy helpers; a bad pointer gives `EFAULT`, never a crash | [User memory](docs/kernel-hardening.md#user-memory-sec-2) |
-| 🛡️ **CPU protection** | SMEP, SMAP and UMIP on every CPU; kernel data and MMIO are never executable | [CPU protection bits](docs/kernel-hardening.md#cpu-protection-bits) |
-| 📚 **Kernel stacks** | guard pages and a stack canary in every function that needs one | [Kernel stacks](docs/kernel-hardening.md#kernel-stacks-sec-7) |
-| 🗺️ **Page tables** | no lower-half identity map; firmware memory mapped only on request | [Kernel page tables](docs/kernel-hardening.md#kernel-page-tables-sec-3) |
-| 🎲 **Randomness** | a ChaCha20 / BLAKE2s generator like Linux's; address-space layout randomization on every `execve` | [Random numbers](docs/kernel-hardening.md#random-numbers-sec-5) · [ASLR](docs/kernel-hardening.md#address-space-layout-randomization-sec-6) |
-| 👤 **Users** | Linux-style credentials and capabilities, file permissions checked by the VFS | [Credentials](docs/kernel-hardening.md#credentials-sec-8) · [File permissions](docs/kernel-hardening.md#file-permissions-sec-9) |
-| 🧪 **Testing** | every protection has a QEMU test; fuzzers for the file systems; UBSAN builds | [Tests](docs/kernel-hardening.md#tests) · [Testing](docs/testing.md) |
+| 🧱 **User memory** | the kernel touches user memory only through checked copy helpers; a bad pointer gives `EFAULT`, never a crash | [User memory](docs/kernel/kernel-hardening.md#user-memory-sec-2) |
+| 🛡️ **CPU protection** | SMEP, SMAP and UMIP on every CPU; kernel data and MMIO are never executable | [CPU protection bits](docs/kernel/kernel-hardening.md#cpu-protection-bits) |
+| 📚 **Kernel stacks** | guard pages and a stack canary in every function that needs one | [Kernel stacks](docs/kernel/kernel-hardening.md#kernel-stacks-sec-7) |
+| 🗺️ **Page tables** | no lower-half identity map; firmware memory mapped only on request | [Kernel page tables](docs/kernel/kernel-hardening.md#kernel-page-tables-sec-3) |
+| 🎲 **Randomness** | a ChaCha20 / BLAKE2s generator like Linux's; address-space layout randomization on every `execve` | [Random numbers](docs/kernel/kernel-hardening.md#random-numbers-sec-5) · [ASLR](docs/kernel/kernel-hardening.md#address-space-layout-randomization-sec-6) |
+| 👤 **Users** | Linux-style credentials and capabilities, file permissions checked by the VFS | [Credentials](docs/kernel/kernel-hardening.md#credentials-sec-8) · [File permissions](docs/kernel/kernel-hardening.md#file-permissions-sec-9) |
+| 🧪 **Testing** | every protection has a QEMU test; fuzzers for the file systems; UBSAN builds | [Tests](docs/kernel/kernel-hardening.md#tests) · [Testing](docs/testing.md) |
 
 ## Not there yet
 

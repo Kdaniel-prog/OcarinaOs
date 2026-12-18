@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/process/scheduler_syscalls.c — sched_yield, CPU affinity, getcpu, nice; interrupt-time signal hooks (see docs/scheduler.md). */
+/* kernel/compatibility/linux/process/scheduler_syscalls.c — sched_yield, CPU affinity, getcpu, nice; interrupt-time signal hooks (see docs/kernel/scheduler.md). */
 #include "task.h"
 #include "compatibility/linux/io_uring/io_uring.h"
 #include "sched/sched.h"

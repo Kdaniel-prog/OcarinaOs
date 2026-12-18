@@ -1,4 +1,4 @@
-/* kernel/lib/text/format.h — printf-style formatting for kernel messages (see docs/logging.md). */
+/* kernel/lib/text/format.h — printf-style formatting for kernel messages (see docs/kernel/logging.md). */
 #pragma once
 #include <stdarg.h>
 #include <stdint.h>

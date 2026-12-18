@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/socket.h — socket families (AF_INET, AF_INET6, AF_NETLINK, AF_PACKET) behind the socket syscalls (see docs/linux-abi.md, "Sockets"). */
+/* kernel/compatibility/linux/network/socket.h — socket families (AF_INET, AF_INET6, AF_NETLINK, AF_PACKET) behind the socket syscalls (see docs/kernel/linux-abi.md, "Sockets"). */
 #pragma once
 #include <stdint.h>
 #include "compatibility/linux/process/task.h"

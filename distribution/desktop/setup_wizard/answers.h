@@ -1,4 +1,4 @@
-/* distribution/desktop/setup_wizard/answers.h — every answer of the setup wizard and the files they are saved to (docs/setup-wizard.md#answers). */
+/* distribution/desktop/setup_wizard/answers.h — every answer of the setup wizard and the files they are saved to (docs/desktop/setup-wizard.md#answers). */
 #pragma once
 
 #define SETUP_KEYBOARD_LAYOUT_CAPACITY 32

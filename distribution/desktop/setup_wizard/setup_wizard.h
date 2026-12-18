@@ -1,4 +1,4 @@
-/* distribution/desktop/setup_wizard/setup_wizard.h — the first-boot setup wizard: page table, navigation, frame and shared parts (docs/setup-wizard.md). */
+/* distribution/desktop/setup_wizard/setup_wizard.h — the first-boot setup wizard: page table, navigation, frame and shared parts (docs/desktop/setup-wizard.md). */
 #pragma once
 #include "answers.h"
 #include "toolkit.h"
@@ -37,7 +37,7 @@ typedef struct {
     toolkit_rectangle_t footer;       /* the bar with the note and the Back and Next buttons */
 } setup_layout_t;
 
-/* One row of the page table; every hook but draw may be NULL (docs/setup-wizard.md#adding-a-page). */
+/* One row of the page table; every hook but draw may be NULL (docs/desktop/setup-wizard.md#adding-a-page). */
 typedef struct {
     const char *title, *lead;         /* the heading under "Step N of 14"; NULL: the page draws its own */
     void (*draw)(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout);

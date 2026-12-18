@@ -1,7 +1,7 @@
 # Sleep preparation
 
 The Linux task freezer is an opt-in diagnostic. Run `make iso` and then
-`bash tools/test/sleep_freezer.sh`. A temporary QEMU guest selects `freezer`
+`bash tools/test/hardware/sleep_freezer.sh`. A temporary QEMU guest selects `freezer`
 in `/sys/power/pm_test`, writes `mem` twice, runs a combined device cycle, checks its child can be signalled
 and reaped, and verifies that `none` rejects a sleep request.
 

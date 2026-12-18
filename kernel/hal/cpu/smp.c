@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/smp.c — bring-up of the application processors; see docs/scheduler.md. */
+/* kernel/hal/cpu/smp.c — bring-up of the application processors; see docs/kernel/scheduler.md. */
 #include "smp.h"
 #include "cpu.h"
 #include "hal/cpu/interrupts/idt.h"

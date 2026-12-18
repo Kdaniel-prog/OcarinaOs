@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "compatibility/linux/linux_uapi.h"
-/* Namespaces of a Linux process: kinds, nsfs files, setns and unshare; see docs/linux-abi.md ("Namespaces"). */
+/* Namespaces of a Linux process: kinds, nsfs files, setns and unshare; see docs/kernel/linux-abi.md ("Namespaces"). */
 
 struct linux_process;
 struct open_file;

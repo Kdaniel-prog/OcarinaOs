@@ -1,4 +1,4 @@
-/* kernel/net/core/network_procfs.h — the network stack's own /proc files (see docs/network-stack.md, "IPv6"). */
+/* kernel/net/core/network_procfs.h — the network stack's own /proc files (see docs/kernel/network-stack.md, "IPv6"). */
 #pragma once
 #include "vfs/vfs.h"
 

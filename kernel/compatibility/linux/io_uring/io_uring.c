@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/io_uring/io_uring.c — io_uring rings, completions, task work and syscalls (Linux io_uring/); see docs/linux-abi.md. */
+/* kernel/compatibility/linux/io_uring/io_uring.c — io_uring rings, completions, task work and syscalls (Linux io_uring/); see docs/kernel/linux-abi.md. */
 #include "io_uring_private.h"
 #include "mm/heap.h"
 #include "mm/pmm.h"

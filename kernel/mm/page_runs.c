@@ -1,4 +1,4 @@
-/* kernel/mm/page_runs.c — scatter-gather page runs (like a Linux sg_table) for device buffers; see docs/memory.md. */
+/* kernel/mm/page_runs.c — scatter-gather page runs (like a Linux sg_table) for device buffers; see docs/kernel/memory.md. */
 #include "page_runs.h"
 #include "pmm.h"
 #include "vmm.h"

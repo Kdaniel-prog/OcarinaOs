@@ -1,4 +1,4 @@
-/* kernel/mm/heap.h — kernel heap: slab caches on top of the PMM, per-subsystem accounting (see docs/memory.md). */
+/* kernel/mm/heap.h — kernel heap: slab caches on top of the PMM, per-subsystem accounting (see docs/kernel/memory.md). */
 #pragma once
 #include <stdint.h>
 #include <stddef.h>

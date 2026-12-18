@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/system/kmsg.h — /dev/kmsg and syslog(2) over the kernel log (see docs/logging.md). */
+/* kernel/compatibility/linux/system/kmsg.h — /dev/kmsg and syslog(2) over the kernel log (see docs/kernel/logging.md). */
 #pragma once
 #include "vfs/vfs.h"
 

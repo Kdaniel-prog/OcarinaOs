@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates distribution/desktop/splash/splash_assets.h: the official logo tile and an Inter Medium font (docs/boot.md)."""
+"""Generates distribution/desktop/splash/splash_assets.h: the official logo tile and an Inter Medium font (docs/kernel/boot.md)."""
 import argparse
 from PIL import Image, ImageFont
 

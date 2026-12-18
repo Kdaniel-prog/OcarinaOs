@@ -1,4 +1,4 @@
-/* kernel/net/tcp/tcp_ranges.h — sorted sets of disjoint sequence ranges for SACK (see docs/network-stack.md, "TCP"). */
+/* kernel/net/tcp/tcp_ranges.h — sorted sets of disjoint sequence ranges for SACK (see docs/kernel/network-stack.md, "TCP"). */
 #pragma once
 #include <stdint.h>
 

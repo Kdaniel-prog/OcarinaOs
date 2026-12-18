@@ -1,4 +1,4 @@
-/* distribution/desktop/splash/splash.c — boot splash: logo, progress bar and step text on /dev/fb0, fed by init (docs/boot.md). */
+/* distribution/desktop/splash/splash.c — boot splash: logo, progress bar and step text on /dev/fb0, fed by init (docs/kernel/boot.md). */
 #include "syscall.h"
 #include "splash_assets.h"
 #include <stddef.h>

@@ -101,7 +101,7 @@ support and distribution-level printing services.
 | CPU idle saving, battery detection/percentage, charger detection, critical battery shutdown, lid detection, ACPI brightness, thermal management, fan control, device suspend/resume framework | 🟡 |
 | S3 suspend to RAM, S0ix Modern Standby, S4 hibernate, hybrid sleep, sleep on lid close, wake on lid open, wake by keyboard/mouse, Wake-on-LAN, idle sleep, battery saver, per-device runtime PM, charge limits, docking | 🔴 |
 
-Today [kernel/device/power.c](../../kernel/device/power.c) only runs a development test that suspends and resumes
+Today [kernel/power/device_power.c](../../kernel/power/device_power.c) only runs a development test that suspends and resumes
 devices; the machine never enters a real sleep state. Real sleep needs: freeze applications, flush filesystems, suspend
 GPU/USB/audio/storage/network, save CPU and hardware state, enter a low-power state, wake on an authorised event,
 restore hardware and applications, return to the lock screen with the session intact. Hibernate also needs memory

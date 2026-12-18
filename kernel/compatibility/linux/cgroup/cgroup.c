@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/cgroup/cgroup.c — cgroup v2 core: the hierarchy, membership, task charges and the cgroup.* files; see docs/linux-abi.md ("cgroup v2"). */
+/* kernel/compatibility/linux/cgroup/cgroup.c — cgroup v2 core: the hierarchy, membership, task charges and the cgroup.* files; see docs/kernel/linux-abi.md ("cgroup v2"). */
 #include "cgroup_internal.h"
 #include "vfs/notify.h"
 #include "mm/heap.h"

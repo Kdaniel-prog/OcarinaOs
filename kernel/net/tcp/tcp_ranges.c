@@ -1,4 +1,4 @@
-/* kernel/net/tcp/tcp_ranges.c — sorted sets of disjoint sequence ranges, binary searched (see docs/network-stack.md, "TCP"). */
+/* kernel/net/tcp/tcp_ranges.c — sorted sets of disjoint sequence ranges, binary searched (see docs/kernel/network-stack.md, "TCP"). */
 #include "tcp_ranges.h"
 #include "net/core/net.h"
 #include "mm/heap.h"

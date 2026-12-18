@@ -1,4 +1,4 @@
-/* kernel/net/core/resolver.c — merges name servers and search domains of all interfaces into /etc/resolv.conf (see docs/network-stack.md, "DHCP and name resolution"). */
+/* kernel/net/core/resolver.c — merges name servers and search domains of all interfaces into /etc/resolv.conf (see docs/kernel/network-stack.md, "DHCP and name resolution"). */
 #include "resolver.h"
 #include "net/ip/ip.h"
 #include "network_timer.h"

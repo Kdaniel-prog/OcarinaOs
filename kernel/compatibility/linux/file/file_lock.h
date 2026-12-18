@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "fd.h"
-/* Advisory file locks: flock, POSIX record locks and OFD locks, kept per inode. See docs/linux-abi.md ("File locks"). */
+/* Advisory file locks: flock, POSIX record locks and OFD locks, kept per inode. See docs/kernel/linux-abi.md ("File locks"). */
 
 /* fcntl F_GETLK, F_SETLK, F_SETLKW and F_OFD_*; argument is the caller's struct flock. */
 int64_t file_lock_fcntl(fd_table_t *table, int fd, int command, uint64_t argument);

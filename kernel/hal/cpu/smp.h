@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/smp.h — application processor startup through the Limine MP request (see docs/scheduler.md). */
+/* kernel/hal/cpu/smp.h — application processor startup through the Limine MP request (see docs/kernel/scheduler.md). */
 #pragma once
 #include <stdint.h>
 

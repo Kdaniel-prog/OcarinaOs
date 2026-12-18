@@ -1,4 +1,4 @@
-/* kernel/net/core/neighbour.h — ARP and NDP neighbour cache with pending-packet queues and timer-driven retries (see docs/network-stack.md). */
+/* kernel/net/core/neighbour.h — ARP and NDP neighbour cache with pending-packet queues and timer-driven retries (see docs/kernel/network-stack.md). */
 #pragma once
 #include "net.h"
 #include "network_interface.h"

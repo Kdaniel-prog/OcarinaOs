@@ -1,4 +1,4 @@
-/* kernel/vfs/disk_filesystems/ext2.c — ext2/ext3 read-only and ext4 read/write with an ordered-mode jbd2 journal; see docs/filesystems.md. */
+/* kernel/vfs/disk_filesystems/ext2.c — ext2/ext3 read-only and ext4 read/write with an ordered-mode jbd2 journal; see docs/kernel/filesystems.md. */
 #include "ext2.h"
 #include "lib/text/text.h"
 #include "lib/crc32.h"
@@ -257,7 +257,7 @@ typedef struct cached_block {
     uint8_t              data[];
 } cached_block_t;
 
-/* A metadata block of the running transaction; see docs/filesystems.md, "ext4 transactions". */
+/* A metadata block of the running transaction; see docs/kernel/filesystems.md, "ext4 transactions". */
 typedef struct transaction_block {
     node_hash_link_t          hash_link;          /* key: block number */
     struct transaction_block *next;               /* every block of the transaction */
@@ -2024,7 +2024,7 @@ static void directory_tail_initialize(const ext2_filesystem_t *filesystem, uint8
     tail[DIRECTORY_ENTRY_FILE_TYPE] = DIRECTORY_TAIL_FILE_TYPE;
 }
 
-/* ── htree directory index (Linux fs/ext4/namei.c dx_*); see docs/filesystems.md, "ext4 directories" ── */
+/* ── htree directory index (Linux fs/ext4/namei.c dx_*); see docs/kernel/filesystems.md, "ext4 directories" ── */
 
 #define HTREE_ROOT_INFO              24         /* dx_root_info after the "." and ".." entries */
 #define HTREE_INFO_HASH_VERSION      28
@@ -3622,7 +3622,7 @@ static int64_t locked_write(vnode_t *vnode, const uint8_t *chunk, uint64_t offse
     return operation_end(filesystem, result);
 }
 
-/* buffer is kernel memory: the syscall layer copies user memory outside every filesystem lock (docs/filesystems.md). */
+/* buffer is kernel memory: the syscall layer copies user memory outside every filesystem lock (docs/kernel/filesystems.md). */
 static int64_t ext2_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
     ext2_filesystem_t *filesystem = operation_begin(vnode);
     return operation_end(filesystem, file_read(node_of(vnode), buffer, offset, length));

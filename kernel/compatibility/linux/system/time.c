@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/system/time.c — clock and sleep syscalls on the nanosecond system clock (see docs/scheduler.md). */
+/* kernel/compatibility/linux/system/time.c — clock and sleep syscalls on the nanosecond system clock (see docs/kernel/scheduler.md). */
 #include "compatibility/linux/process/task.h"
 #include "sched/sched.h"
 #include "hal/platform/time/system_timer.h"
@@ -40,7 +40,7 @@
 #define PHASE_LIMIT           16000000                 /* NTP_PHASE_LIMIT in microseconds */
 #define MAXIMUM_TIME_CONSTANT 10
 #define MAX_TAI_OFFSET        100000
-/* Linux kernel/time/ntp.c discipline constants (see docs/linux-abi.md, "Time"). */
+/* Linux kernel/time/ntp.c discipline constants (see docs/kernel/linux-abi.md, "Time"). */
 #define NTP_SCALE_SHIFT       32
 #define SHIFT_PLL             2
 #define SHIFT_FLL             2

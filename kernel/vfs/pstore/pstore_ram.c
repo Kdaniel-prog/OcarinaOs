@@ -1,4 +1,4 @@
-/* kernel/vfs/pstore/pstore_ram.c — Linux fs/pstore/ram.c (ramoops): dump zones in RAM that a warm reset keeps (see docs/crash-capture.md). */
+/* kernel/vfs/pstore/pstore_ram.c — Linux fs/pstore/ram.c (ramoops): dump zones in RAM that a warm reset keeps (see docs/kernel/crash-capture.md). */
 #include "pstore.h"
 #include "pstore_backend.h"
 #include "core/boot_parameters.h"

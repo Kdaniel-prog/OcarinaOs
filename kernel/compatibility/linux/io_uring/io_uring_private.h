@@ -1,5 +1,5 @@
 #pragma once
-/* Shared by kernel/compatibility/linux/io_uring*.c (Linux io_uring/); see docs/linux-abi.md ("io_uring"). */
+/* Shared by kernel/compatibility/linux/io_uring*.c (Linux io_uring/); see docs/kernel/linux-abi.md ("io_uring"). */
 #include "compatibility/linux/process/task.h"
 #include "io_uring.h"
 #include "io_uring_uapi.h"

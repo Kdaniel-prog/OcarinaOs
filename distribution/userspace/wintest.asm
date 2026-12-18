@@ -183,7 +183,7 @@ _start:
     check STATUS_INVALID_SYSTEM_SERVICE, 11
 
     write_console passed, passed_length
-    ; the handle stays open; this user-mode page fault must end only this process (docs/logging.md)
+    ; the handle stays open; this user-mode page fault must end only this process (docs/kernel/logging.md)
     xor eax, eax
     mov dword [rax], 1
 failed:

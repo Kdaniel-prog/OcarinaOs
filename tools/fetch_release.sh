@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: fetch_release.sh <url> <sha256> <directory>: unpacks a release archive into directory, downloaded once into the cache (docs/compositor.md).
+# Usage: fetch_release.sh <url> <sha256> <directory>: unpacks a release archive into directory, downloaded once into the cache (docs/desktop/compositor.md).
 set -eu
 url=$1 checksum=$2 directory=$3
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/ocarina-os/releases"

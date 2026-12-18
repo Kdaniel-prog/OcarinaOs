@@ -1,4 +1,4 @@
-/* kernel/net/ipv6/dhcpv6.h — DHCPv6 client per interface (RFC 8415): stateful IA_NA leases and stateless information (see docs/network-stack.md, "DHCPv6"). */
+/* kernel/net/ipv6/dhcpv6.h — DHCPv6 client per interface (RFC 8415): stateful IA_NA leases and stateless information (see docs/kernel/network-stack.md, "DHCPv6"). */
 #pragma once
 #include "net/core/network_interface.h"
 

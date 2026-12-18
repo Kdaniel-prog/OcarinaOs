@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/cgroup/cgroup_controllers.c — the cgroup v2 cpu and pids controllers; see docs/linux-abi.md ("cgroup v2") and docs/scheduler.md. */
+/* kernel/compatibility/linux/cgroup/cgroup_controllers.c — the cgroup v2 cpu and pids controllers; see docs/kernel/linux-abi.md ("cgroup v2") and docs/kernel/scheduler.md. */
 #include "cgroup_internal.h"
 #include "hal/platform/time/system_timer.h"
 

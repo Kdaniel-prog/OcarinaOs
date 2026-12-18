@@ -1,4 +1,4 @@
-/* kernel/net/ip/ip.h — the IP layer as UDP, TCP and raw sockets see it: either version, IPv4 addresses mapped (see docs/network-stack.md, "Dual stack"). */
+/* kernel/net/ip/ip.h — the IP layer as UDP, TCP and raw sockets see it: either version, IPv4 addresses mapped (see docs/kernel/network-stack.md, "Dual stack"). */
 #pragma once
 #include "net/ipv4/ipv4.h"
 #include "net/ipv6/ipv6.h"

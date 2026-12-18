@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/packet_socket.c — AF_PACKET sockets (SOCK_RAW and SOCK_DGRAM) on Ethernet interfaces, used by DHCP servers and hostapd/wpa_supplicant (see docs/linux-abi.md, "Sockets"). */
+/* kernel/compatibility/linux/network/packet_socket.c — AF_PACKET sockets (SOCK_RAW and SOCK_DGRAM) on Ethernet interfaces, used by DHCP servers and hostapd/wpa_supplicant (see docs/kernel/linux-abi.md, "Sockets"). */
 #include "inet_socket.h"
 #include "net/core/network_interface.h"
 #include "mm/heap.h"

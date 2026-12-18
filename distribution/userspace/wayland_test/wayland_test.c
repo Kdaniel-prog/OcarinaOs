@@ -1,4 +1,4 @@
-/* distribution/userspace/wayland_test/wayland_test.c — boot check: an upstream libwayland-client window on the compositor (docs/compositor.md). */
+/* distribution/userspace/wayland_test/wayland_test.c — boot check: an upstream libwayland-client window on the compositor (docs/desktop/compositor.md). */
 #include "xdg-shell-client-protocol.h"
 #include <fcntl.h>
 #include <stdio.h>

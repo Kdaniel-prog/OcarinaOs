@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/process/process_information.c — the text of /proc/<pid>/{stat,statm,status,limits,comm,cmdline,environ,maps,oom_*}; see docs/linux-abi.md ("proc"). */
+/* kernel/compatibility/linux/process/process_information.c — the text of /proc/<pid>/{stat,statm,status,limits,comm,cmdline,environ,maps,oom_*}; see docs/kernel/linux-abi.md ("proc"). */
 #include "process_filesystem.h"
 #include "compatibility/linux/memory/out_of_memory.h"
 #include "compatibility/linux/terminal/terminal.h"

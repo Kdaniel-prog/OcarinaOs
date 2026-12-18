@@ -1,4 +1,4 @@
-/* kernel/net/tcp/tcp_cubic.h — CUBIC congestion avoidance (RFC 9438) in bytes and milliseconds (see docs/network-stack.md, "TCP"). */
+/* kernel/net/tcp/tcp_cubic.h — CUBIC congestion avoidance (RFC 9438) in bytes and milliseconds (see docs/kernel/network-stack.md, "TCP"). */
 #pragma once
 #include <stdint.h>
 

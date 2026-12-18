@@ -1,4 +1,4 @@
-/* kernel/mm/reclaim/swap.h — swap areas, slots and the swap cache (see docs/memory.md, "Swap"). */
+/* kernel/mm/reclaim/swap.h — swap areas, slots and the swap cache (see docs/kernel/memory.md, "Swap"). */
 #pragma once
 #include <stdint.h>
 #include "lib/text/text.h"

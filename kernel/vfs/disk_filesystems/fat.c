@@ -1,4 +1,4 @@
-/* kernel/vfs/disk_filesystems/fat.c — FAT16/FAT32 with long file names, read and write; see docs/filesystems.md. */
+/* kernel/vfs/disk_filesystems/fat.c — FAT16/FAT32 with long file names, read and write; see docs/kernel/filesystems.md. */
 #include "fat.h"
 #include "lib/byte_order.h"
 #include "lib/memory.h"
@@ -1067,7 +1067,7 @@ static int fat_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *ou
     return result;
 }
 
-/* buffer is kernel memory: the syscall layer copies user memory outside every filesystem lock (docs/filesystems.md). */
+/* buffer is kernel memory: the syscall layer copies user memory outside every filesystem lock (docs/kernel/filesystems.md). */
 static int64_t fat_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
     fat_node_t *node = vn->private;
     sleep_lock_acquire(&node->filesystem->lock);

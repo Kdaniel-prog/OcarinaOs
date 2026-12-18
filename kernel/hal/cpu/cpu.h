@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/cpu.h — per-CPU setup shared by the bootstrap CPU and every application processor (see docs/scheduler.md). */
+/* kernel/hal/cpu/cpu.h — per-CPU setup shared by the bootstrap CPU and every application processor (see docs/kernel/scheduler.md). */
 #pragma once
 #include <stdint.h>
 

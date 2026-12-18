@@ -1,4 +1,4 @@
-/* kernel/core/log.c — the kernel log ring, per-CPU line assembly and the console sinks (see docs/logging.md). */
+/* kernel/core/log.c — the kernel log ring, per-CPU line assembly and the console sinks (see docs/kernel/logging.md). */
 #include "log.h"
 #include "console.h"
 #include "kernel_services.h"

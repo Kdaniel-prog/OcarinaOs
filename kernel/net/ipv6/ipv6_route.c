@@ -1,4 +1,4 @@
-/* kernel/net/ipv6/ipv6_route.c — IPv6 routes with lazy expiry; local addresses route through lo (see docs/network-stack.md, "IPv6"). */
+/* kernel/net/ipv6/ipv6_route.c — IPv6 routes with lazy expiry; local addresses route through lo (see docs/kernel/network-stack.md, "IPv6"). */
 #include "ipv6_route.h"
 #include "ipv6.h"
 #include "addrconf.h"

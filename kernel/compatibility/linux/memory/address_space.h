@@ -5,7 +5,7 @@
 #include "mm/user_memory.h"
 #include "lib/data_structures/range_tree.h"
 #include "mm/reclaim/reclaim.h"
-/* Per-process user address space: memory regions + demand paging. See docs/linux-abi.md ("Memory"). */
+/* Per-process user address space: memory regions + demand paging. See docs/kernel/linux-abi.md ("Memory"). */
 
 #define USER_PAGE_SIZE      4096ULL
 #define USER_STACK_TOP      0x00007FFFFFFFF000ULL
@@ -41,7 +41,7 @@ typedef struct memory_region {
     uint8_t               committed;      /* charged to Committed_AS (Linux VM_ACCOUNT) */
 } memory_region_t;
 
-/* Per-exec layout; random like Linux unless the process has ADDR_NO_RANDOMIZE (see docs/linux-abi.md, "Memory"). */
+/* Per-exec layout; random like Linux unless the process has ADDR_NO_RANDOMIZE (see docs/kernel/linux-abi.md, "Memory"). */
 typedef struct address_space_layout {
     uint64_t executable_base;    /* load address of a PIE (ET_DYN) executable */
     uint64_t mmap_top;           /* top-down mmap search starts below it; the dynamic loader is loaded at it */
@@ -50,7 +50,7 @@ typedef struct address_space_layout {
     uint64_t brk_gap;            /* page-aligned gap between the image end and the heap start, below 1 GiB */
 } address_space_layout_t;
 
-/* Byte limits from the owner's rlimits (RLIM_INFINITY = none); see docs/memory.md ("Limits"). */
+/* Byte limits from the owner's rlimits (RLIM_INFINITY = none); see docs/kernel/memory.md ("Limits"). */
 typedef struct address_space_limits {
     uint64_t stack;              /* RLIMIT_STACK: size of a grows-down region */
     uint64_t data;               /* RLIMIT_DATA: private writable mappings that are not stacks */
@@ -135,7 +135,7 @@ int     address_space_lock_all(address_space_t *space, lock_mode_t mode, int cur
 void    address_space_usage(address_space_t *space, address_space_usage_t *usage);
 /* Records the resident size as peak if it is the largest so far; the release paths call it before dropping 1 MiB or more. */
 void    address_space_note_high_water(address_space_t *space);
-/* One step of the reclaim clock over this space's page tables (see docs/memory.md, "Reclaim"). */
+/* One step of the reclaim clock over this space's page tables (see docs/kernel/memory.md, "Reclaim"). */
 void    address_space_reclaim(address_space_t *space, reclaim_scan_t *scan);
 /* msync of [start, end) (page aligned): 0, -ENOMEM when part of it is unmapped, or a write-back error. */
 int     address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int synchronous);

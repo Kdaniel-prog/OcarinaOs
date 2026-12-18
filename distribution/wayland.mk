@@ -1,4 +1,4 @@
-# ── Wayland stack (docs/compositor.md) ───────────────────────────────────────
+# ── Wayland stack (docs/desktop/compositor.md) ───────────────────────────────────────
 # glibc programs built with the host gcc against the host's libwayland, pixman and libxkbcommon; the ISO carries those libraries.
 
 WAYLAND_BUILD           := build/wayland
@@ -140,13 +140,13 @@ $(KEYMAP_COMPILER): tools/compile_keymap.c
 $(KEYMAP_US): $(KEYMAP_COMPILER)
 	$(KEYMAP_COMPILER) us $@
 
-# After make iso: the release ISO plus the upstream-libwayland test client as a service (make test step 29, docs/compositor.md).
+# After make iso: the release ISO plus the upstream-libwayland test client as a service (make test step 29, docs/desktop/compositor.md).
 WAYLAND_TEST_ISO := ocarina-wayland-test.iso
 
 iso-wayland-test: $(WAYLAND_TEST_ELF)
 	rm -rf iso-wayland-test && cp -r iso iso-wayland-test
 	cp $(WAYLAND_TEST_ELF) iso-wayland-test/usr/bin/wayland_test
-	cp tools/test/wayland-test.service iso-wayland-test/services/wayland-test
+	cp tools/test/services/wayland-test.service iso-wayland-test/services/wayland-test
 	$(call iso_add_module,iso-wayland-test,/usr/bin/wayland_test,/usr/bin/wayland_test)
 	$(call iso_add_module,iso-wayland-test,/services/wayland-test,/etc/ocarina/services/wayland-test)
 	$(call iso_create,iso-wayland-test,$(WAYLAND_TEST_ISO))

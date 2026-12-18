@@ -1,4 +1,4 @@
-/* kernel/mm/page_owner.h — which memory cgroup a user or page-cache page is charged to; see docs/memory.md ("Memory cgroups"). */
+/* kernel/mm/page_owner.h — which memory cgroup a user or page-cache page is charged to; see docs/kernel/memory.md ("Memory cgroups"). */
 #pragma once
 #include <stdint.h>
 #include "memory_tag.h"

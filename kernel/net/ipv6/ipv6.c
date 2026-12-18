@@ -1,4 +1,4 @@
-/* kernel/net/ipv6/ipv6.c — IPv6 (RFC 8200): validation, extension headers, reassembly, routing and fragmentation (see docs/network-stack.md, "IPv6"). */
+/* kernel/net/ipv6/ipv6.c — IPv6 (RFC 8200): validation, extension headers, reassembly, routing and fragmentation (see docs/kernel/network-stack.md, "IPv6"). */
 #include "ipv6.h"
 #include "net/ip/ip.h"
 #include "icmpv6.h"

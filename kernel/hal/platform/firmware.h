@@ -5,7 +5,7 @@
 /* EFI ResetSystem with shutdown or a cold reset; returns only without EFI runtime services. */
 void firmware_reset(int power_off);
 
-/* ── UEFI variable services (efi_pstore, see docs/crash-capture.md) ── */
+/* ── UEFI variable services (efi_pstore, see docs/kernel/crash-capture.md) ── */
 
 typedef struct {
     uint32_t data1;

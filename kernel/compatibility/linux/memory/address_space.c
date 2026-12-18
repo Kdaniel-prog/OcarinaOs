@@ -23,7 +23,7 @@ static slab_cache_t region_cache = SLAB_CACHE(memory_region_t);
 static uint64_t page_down(uint64_t value) { return value & ~(USER_PAGE_SIZE - 1); }
 static uint64_t page_up(uint64_t value)   { return (value + USER_PAGE_SIZE - 1) & ~(USER_PAGE_SIZE - 1); }
 
-/* Other CPUs may run threads of this address space (docs/scheduler.md, "TLB shootdown"). */
+/* Other CPUs may run threads of this address space (docs/kernel/scheduler.md, "TLB shootdown"). */
 static void flush_page(const address_space_t *space, uint64_t address) {
     tlb_shootdown_range((uint64_t)space->pagemap, address, address + USER_PAGE_SIZE);
 }
@@ -288,7 +288,7 @@ static void regions_merge(address_space_t *space, uint64_t start, uint64_t end) 
     }
 }
 
-/* Shared mappings of disk files: their written pages go back to the file (docs/filesystems.md#durability). */
+/* Shared mappings of disk files: their written pages go back to the file (docs/kernel/filesystems.md#durability). */
 static int region_writes_back(const memory_region_t *region) {
     return region->kind == REGION_FILE_SHARED && region->vnode->ops->page == page_cache_shared_page;
 }
@@ -950,7 +950,7 @@ int64_t address_space_remap(address_space_t *space, const remap_request_t *reque
 
 /* ── Demand paging ───────────────────────────────────────────────────── */
 
-/* Page behind page_address and its PTE software bits; see docs/memory.md ("User memory"). */
+/* Page behind page_address and its PTE software bits; see docs/kernel/memory.md ("User memory"). */
 static int region_fill_page(memory_region_t *region, uint64_t page_address, int write, uint64_t *physical_out,
                             uint64_t *software_bits) {
     uint64_t offset = page_address - region->range.start;

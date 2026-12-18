@@ -4,7 +4,7 @@ The ACPI scan groups I2cSerialBus resources by controller. Intel LPSS registers
 DesignWare adapters through PCI or ACPI. Each adapter serializes combined transfers.
 The controller uses FIFO interrupts and bounded waits, and rejects I/O while suspended.
 
-Run `bash tools/test/i2c_hid.sh` to check the message and descriptor path on a host
+Run `bash tools/test/hardware/i2c_hid.sh` to check the message and descriptor path on a host
 adapter. The test covers a combined write/read, malformed reply, NACK, timeout and
 successful retry. It does not exercise a physical controller or ACPI firmware.
 After building the ISO, add `--qemu` to test ACPI discovery with a synthetic SSDT.

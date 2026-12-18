@@ -1,4 +1,4 @@
-/* kernel/net/ip/raw.c — raw sockets: every matching socket gets a copy of each datagram of its protocol (see docs/network-stack.md, "IPv4, ARP and ICMP"). */
+/* kernel/net/ip/raw.c — raw sockets: every matching socket gets a copy of each datagram of its protocol (see docs/kernel/network-stack.md, "IPv4, ARP and ICMP"). */
 #include "raw.h"
 #include "compatibility/linux/linux_uapi.h"
 #include "mm/heap.h"

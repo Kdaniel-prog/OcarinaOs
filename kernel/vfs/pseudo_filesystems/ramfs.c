@@ -17,7 +17,7 @@
 #define PAGES_PER_ENTRY_BUCKET        64
 #define READDIR_FIRST_ENTRY           2         /* cursors 0 and 1 are "." and ".." */
 
-/* Entries are hashed by (directory, name) and by (directory, cookie); see docs/filesystems.md (ramfs). */
+/* Entries are hashed by (directory, name) and by (directory, cookie); see docs/kernel/filesystems.md (ramfs). */
 typedef struct ramfs_entry {
     char               *name;
     vnode_t            *vnode;

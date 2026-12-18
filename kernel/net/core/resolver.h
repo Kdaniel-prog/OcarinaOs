@@ -1,4 +1,4 @@
-/* kernel/net/core/resolver.h — /etc/resolv.conf from every source of name servers: DHCP, router advertisements (RFC 8106), DHCPv6 (see docs/network-stack.md, "DHCP and name resolution"). */
+/* kernel/net/core/resolver.h — /etc/resolv.conf from every source of name servers: DHCP, router advertisements (RFC 8106), DHCPv6 (see docs/kernel/network-stack.md, "DHCP and name resolution"). */
 #pragma once
 #include "net.h"
 #include "network_interface.h"

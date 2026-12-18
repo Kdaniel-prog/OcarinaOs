@@ -1,4 +1,4 @@
-/* kernel/vfs/disk_filesystems/cluster_cache.c — cluster run cache shared by FAT and exFAT; see docs/filesystems.md. */
+/* kernel/vfs/disk_filesystems/cluster_cache.c — cluster run cache shared by FAT and exFAT; see docs/kernel/filesystems.md. */
 #include "cluster_cache.h"
 #include <stddef.h>
 

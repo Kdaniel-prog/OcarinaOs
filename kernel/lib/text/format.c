@@ -1,4 +1,4 @@
-/* kernel/lib/text/format.c — printf-style formatting for kernel messages (see docs/logging.md). */
+/* kernel/lib/text/format.c — printf-style formatting for kernel messages (see docs/kernel/logging.md). */
 #include "format.h"
 
 #define DIGIT_BUFFER_SIZE 24   /* 2^64 has 20 decimal digits */

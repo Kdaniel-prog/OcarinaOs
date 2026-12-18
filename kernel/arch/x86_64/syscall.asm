@@ -41,7 +41,7 @@ syscall_entry:
     push r14
     push r15
     sti                             ; syscalls run with interrupts on
-    call kernel_lock_acquire        ; kernel code runs under the kernel lock (docs/scheduler.md)
+    call kernel_lock_acquire        ; kernel code runs under the kernel lock (docs/kernel/scheduler.md)
     mov rdi, rsp
     call syscall_handle             ; void syscall_handle(trap_frame_t *frame)
     ; fall through

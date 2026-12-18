@@ -165,7 +165,7 @@ void vmm_release_user_pagemap(pagemap_t *pagemap) {
     release_user_table((uint64_t)pagemap, 4);
 }
 
-// ── MMIO window: ioremap and iounmap (see docs/memory.md, "Device memory") ──
+// ── MMIO window: ioremap and iounmap (see docs/kernel/memory.md, "Device memory") ──
 
 #define GIGABYTE                 0x40000000ULL
 #define MMIO_UNCACHED            (VMM_CACHE_DISABLE | VMM_WRITE_THROUGH)   /* PAT entry 3: UC */

@@ -1,4 +1,4 @@
-/* distribution/desktop/toolkit/icon.h — Fluent icons from icons.pack, rasterized by nanosvg and cached (docs/compositor.md). */
+/* distribution/desktop/toolkit/icon.h — Fluent icons from icons.pack, rasterized by nanosvg and cached (docs/desktop/compositor.md). */
 #pragma once
 #include <pixman.h>
 #include <stdint.h>

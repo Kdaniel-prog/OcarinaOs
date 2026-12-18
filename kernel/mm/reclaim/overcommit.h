@@ -1,4 +1,4 @@
-/* kernel/mm/reclaim/overcommit.h — commit accounting and vm.overcommit_memory (see docs/memory.md, "Overcommit"). */
+/* kernel/mm/reclaim/overcommit.h — commit accounting and vm.overcommit_memory (see docs/kernel/memory.md, "Overcommit"). */
 #pragma once
 #include <stdint.h>
 

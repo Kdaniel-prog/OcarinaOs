@@ -93,7 +93,7 @@ static void output_bind(struct wl_client *client, void *data, uint32_t version, 
     if (version >= WL_OUTPUT_DONE_SINCE_VERSION) wl_output_send_done(resource);
 }
 
-/* Maps /dev/fb0 through the Linux fbdev ioctls; DRM/KMS output comes later (docs/compositor.md). */
+/* Maps /dev/fb0 through the Linux fbdev ioctls; DRM/KMS output comes later (docs/desktop/compositor.md). */
 static int output_map_framebuffer(output_t *output) {
     int descriptor = open("/dev/fb0", O_RDWR | O_CLOEXEC);
     if (descriptor < 0) { perror("[wayland] /dev/fb0"); return -1; }

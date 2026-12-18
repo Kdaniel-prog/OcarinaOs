@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Seed corpora for the fuzz targets (docs/testing.md, "Fuzzing"): the images of tools/test/make_filesystem_disks.sh, cut to
+# Seed corpora for the fuzz targets (docs/testing.md, "Fuzzing"): the images of tools/test/storage/make_filesystem_disks.sh, cut to
 # their first 1 MiB (the metadata), plus small partition tables made with the same tools. Usage: make_seeds.sh <seed directory>
 set -eu
 cd "$(dirname "$0")/../.."
@@ -8,7 +8,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$seeds"/{partition,ext4,fat,exfat,ntfs}
 
-bash tools/test/make_filesystem_disks.sh "$work" >"$work/disks.log" 2>&1 || { tail -5 "$work/disks.log"; exit 1; }
+bash tools/test/storage/make_filesystem_disks.sh "$work" >"$work/disks.log" 2>&1 || { tail -5 "$work/disks.log"; exit 1; }
 head_of() {  # head_of <image> <first sector> <sector count> <seed file>: the first 1 MiB of one partition (or disk)
     dd if="$1" of="$4" bs=512 skip="$2" count="$3" status=none
     truncate -s "$(( $(stat -c %s "$4") < 1048576 ? $(stat -c %s "$4") : 1048576 ))" "$4"

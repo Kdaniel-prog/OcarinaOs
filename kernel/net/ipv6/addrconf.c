@@ -1,4 +1,4 @@
-/* kernel/net/ipv6/addrconf.c — IPv6 address autoconfiguration, DAD, lifetimes and source selection on one timer per interface (see docs/network-stack.md, "IPv6"). */
+/* kernel/net/ipv6/addrconf.c — IPv6 address autoconfiguration, DAD, lifetimes and source selection on one timer per interface (see docs/kernel/network-stack.md, "IPv6"). */
 #include "addrconf.h"
 #include "ndp.h"
 #include "ipv6.h"

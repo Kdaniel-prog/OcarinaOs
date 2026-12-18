@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/firewall_netlink.c — the "ocarina_fw" generic netlink family: packet filter rules and policies (see docs/network-stack.md, "Packet filter"). */
+/* kernel/compatibility/linux/network/firewall_netlink.c — the "ocarina_fw" generic netlink family: packet filter rules and policies (see docs/kernel/network-stack.md, "Packet filter"). */
 #include "firewall_netlink.h"
 #include "generic_netlink.h"
 #include "compatibility/linux/linux_uapi.h"

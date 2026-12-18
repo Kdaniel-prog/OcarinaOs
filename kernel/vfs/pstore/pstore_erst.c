@@ -1,4 +1,4 @@
-/* kernel/vfs/pstore/pstore_erst.c — Linux drivers/acpi/apei/erst.c: ACPI Error Record Serialization Table backend of pstore (see docs/crash-capture.md). */
+/* kernel/vfs/pstore/pstore_erst.c — Linux drivers/acpi/apei/erst.c: ACPI Error Record Serialization Table backend of pstore (see docs/kernel/crash-capture.md). */
 #include "pstore_backend.h"
 #include "hal/platform/acpi/acpi.h"
 #include "hal/platform/firmware.h"

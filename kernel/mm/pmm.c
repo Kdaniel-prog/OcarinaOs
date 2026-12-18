@@ -1,4 +1,4 @@
-/* kernel/mm/pmm.c — binary buddy allocator for physical pages, with reference counts and accounting tags (see docs/memory.md). */
+/* kernel/mm/pmm.c — binary buddy allocator for physical pages, with reference counts and accounting tags (see docs/kernel/memory.md). */
 #include "pmm.h"
 #include "hal/platform/serial.h"
 #include "core/panic.h"
@@ -13,7 +13,7 @@
 #define FRAME_BLOCK_TAIL 0x08      /* later page of that run */
 #define DMA32_PAGE_LIMIT (0x100000000ULL / PAGE_SIZE)   /* first page above the 32-bit DMA zone */
 
-/* Memory zones (Linux ZONE_DMA32 and ZONE_NORMAL); see docs/memory.md. */
+/* Memory zones (Linux ZONE_DMA32 and ZONE_NORMAL); see docs/kernel/memory.md. */
 typedef enum { ZONE_DMA32, ZONE_NORMAL, ZONE_COUNT } zone_t;
 
 typedef struct {

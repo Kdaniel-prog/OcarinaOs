@@ -1,4 +1,4 @@
-/* kernel/hal/platform/serial.h — COM1 serial port and the kernel message helpers that feed the kernel log (see docs/logging.md). */
+/* kernel/hal/platform/serial.h — COM1 serial port and the kernel message helpers that feed the kernel log (see docs/kernel/logging.md). */
 #pragma once
 #include <stdint.h>
 

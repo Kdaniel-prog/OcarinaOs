@@ -1,4 +1,4 @@
-/* kernel/mm/dma.h — zeroed, physically contiguous memory that devices can reach by DMA (see docs/memory.md). */
+/* kernel/mm/dma.h — zeroed, physically contiguous memory that devices can reach by DMA (see docs/kernel/memory.md). */
 #pragma once
 #ifndef KERNEL_MM_DMA_H   /* also when reached through two include paths (sparse) */
 #define KERNEL_MM_DMA_H

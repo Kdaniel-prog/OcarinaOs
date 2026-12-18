@@ -1,4 +1,4 @@
-/* distribution/services/init/init.c — PID 1: starts and supervises the services in /etc/ocarina/services (docs/init.md). */
+/* distribution/services/init/init.c — PID 1: starts and supervises the services in /etc/ocarina/services (docs/kernel/init.md). */
 #include "syscall.h"
 #include <stddef.h>
 

@@ -1,4 +1,4 @@
-/* kernel/lib/data_structures/range_tree.h — disjoint address ranges in an AVL tree with the largest gap per subtree (see docs/memory.md). */
+/* kernel/lib/data_structures/range_tree.h — disjoint address ranges in an AVL tree with the largest gap per subtree (see docs/kernel/memory.md). */
 #pragma once
 #include "balanced_tree.h"
 

@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/cpu_idle.h — CPU idle states (HLT, MWAIT, ACPI I/O C-states) and the idle governor (see docs/scheduler.md, "Idle states"). */
+/* kernel/hal/cpu/cpu_idle.h — CPU idle states (HLT, MWAIT, ACPI I/O C-states) and the idle governor (see docs/kernel/scheduler.md, "Idle states"). */
 #pragma once
 #include <stdint.h>
 

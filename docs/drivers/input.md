@@ -5,7 +5,7 @@ Status matrix: [../hardware.md](../hardware.md).
 
 ## Two paths today
 - **Keyboard and pointer (`/dev/input/event0`, `event1`)**: PS/2 and USB boot-protocol keyboards and mice feed
-  `keyboard_process_scancode()` and `mouse_process_motion()`, and devfs serves both nodes ([../filesystems.md](../filesystems.md)).
+  `keyboard_process_scancode()` and `mouse_process_motion()`, and devfs serves both nodes ([../filesystems.md](../kernel/filesystems.md)).
   INP-1 replaces this with one real evdev node per device.
 - **Every other HID device (`/dev/input/event2` to `event31`)**: gamepads, joysticks, wheels, tablets, pens. Each
   device gets its own node from `evdev.c`, with the capabilities that its report descriptor declares. The ACPI power

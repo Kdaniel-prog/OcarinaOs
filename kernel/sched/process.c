@@ -1,4 +1,4 @@
-/* kernel/sched/process.c — process and thread lifecycle, hashed PID/TID lookup (see docs/scheduler.md). */
+/* kernel/sched/process.c — process and thread lifecycle, hashed PID/TID lookup (see docs/kernel/scheduler.md). */
 #include "process.h"
 #include "sched.h"
 #include "mm/vmm.h"
@@ -164,7 +164,7 @@ void thread_release_finished(thread_t *thread) {
     if (!process->threads) process_release(process);
 }
 
-/* The CPU that switches away from the dead thread hands it to the reaper (docs/scheduler.md, "Thread teardown"). */
+/* The CPU that switches away from the dead thread hands it to the reaper (docs/kernel/scheduler.md, "Thread teardown"). */
 void thread_exit(void) {
     sched_current()->state = THREAD_DEAD;
     sched_yield();

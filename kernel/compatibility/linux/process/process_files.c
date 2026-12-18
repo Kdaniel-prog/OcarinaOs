@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/process/process_files.c — Linux /proc files about processes and memory policy (see docs/linux-abi.md, "proc"). */
+/* kernel/compatibility/linux/process/process_files.c — Linux /proc files about processes and memory policy (see docs/kernel/linux-abi.md, "proc"). */
 #include "process_files.h"
 #include "compatibility/linux/memory/out_of_memory.h"
 #include "process_filesystem.h"

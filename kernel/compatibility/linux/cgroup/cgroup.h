@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/cgroup/cgroup.h — cgroup v2 hooks for process creation and teardown; see docs/linux-abi.md ("cgroup v2"). */
+/* kernel/compatibility/linux/cgroup/cgroup.h — cgroup v2 hooks for process creation and teardown; see docs/kernel/linux-abi.md ("cgroup v2"). */
 #pragma once
 #include <stdint.h>
 

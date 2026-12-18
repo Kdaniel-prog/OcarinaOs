@@ -1,4 +1,4 @@
-/* kernel/net/ip/reassembly.c — fragment queues with a 30 s timeout and a memory limit; overlaps drop the datagram (see docs/network-stack.md). */
+/* kernel/net/ip/reassembly.c — fragment queues with a 30 s timeout and a memory limit; overlaps drop the datagram (see docs/kernel/network-stack.md). */
 #include "reassembly.h"
 #include "net/core/network_timer.h"
 #include "mm/heap.h"

@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/system/reboot_syscalls.c — reboot(2) and kexec_load(2) with Linux's checks and errno values (see docs/crash-capture.md). */
+/* kernel/compatibility/linux/system/reboot_syscalls.c — reboot(2) and kexec_load(2) with Linux's checks and errno values (see docs/kernel/crash-capture.md). */
 #include "compatibility/linux/process/task.h"
 #include "core/kexec.h"
 #include "device/device.h"

@@ -68,7 +68,7 @@
 #include "driver_compatibility/linux/linux_compatibility.h"
 
 #define INIT_DEFAULT_PATH   "/sbin/init"
-#define RECOVERY_SHELL_PATH "/boot/sh"   /* busybox, a module of the recovery entry only (docs/boot.md) */
+#define RECOVERY_SHELL_PATH "/boot/sh"   /* busybox, a module of the recovery entry only (docs/kernel/boot.md) */
 #define KERNEL_IMAGE_NAME   "ocarina.elf"
 
 /* ── NT and Mach processes: image, stack and one thread ─────────────────── */
@@ -129,7 +129,7 @@ static struct limine_file *get_module(uint64_t idx) {
     return limine_module_request.response->modules[idx];
 }
 
-/* Where each Limine module goes, chosen by its command-line prefix (see docs/filesystems.md). */
+/* Where each Limine module goes, chosen by its command-line prefix (see docs/kernel/filesystems.md). */
 typedef struct {
     vnode_t *boot;       /* "<name>" -> /boot/<name> */
     vnode_t *library;    /* "lib:<name>" and "ld:<name>" -> /lib/x86_64-linux-gnu/<name> */
@@ -197,7 +197,7 @@ static void boot_kernel_image_install(vnode_t *boot_directory) {
     ramfs_create_bigfile(boot_directory, KERNEL_IMAGE_NAME, response->kernel_file->address, response->kernel_file->size);
 }
 
-/* The NT and Mach demo modules: execve has no PE or Mach-O loader, so the kernel starts them (docs/init.md). */
+/* The NT and Mach demo modules: execve has no PE or Mach-O loader, so the kernel starts them (docs/kernel/init.md). */
 static void foreign_modules_start(void) {
     struct limine_file *module;
     /* wintest.exe twice: the boot test checks that handles never cross processes. */
@@ -208,7 +208,7 @@ static void foreign_modules_start(void) {
     if ((module = get_module(2))) foreign_process_start(&macos_personality, module);
 }
 
-/* PID 1 starts every Linux program (docs/init.md); init= replaces it, recovery makes a shell on the screen PID 1 (docs/boot.md). */
+/* PID 1 starts every Linux program (docs/kernel/init.md); init= replaces it, recovery makes a shell on the screen PID 1 (docs/kernel/boot.md). */
 static void userspace_launch(void) {
     const char *program = boot_parameters.init_path;
     if (boot_parameters.recovery) {

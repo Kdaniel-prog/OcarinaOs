@@ -1,4 +1,4 @@
-/* kernel/compatibility/macos/mach_syscall.c — BSD calls and Mach traps of the Mach-O test program (see docs/kernel-hardening.md, "NT and Mach personalities"). */
+/* kernel/compatibility/macos/mach_syscall.c — BSD calls and Mach traps of the Mach-O test program (see docs/kernel/kernel-hardening.md, "NT and Mach personalities"). */
 #include "mach_syscall.h"
 #include "core/console.h"
 #include "sched/sched.h"
@@ -107,7 +107,7 @@ static void bsd_return(trap_frame_t *frame, int64_t result) {
     frame->rflags &= ~(uint64_t)RFLAGS_CARRY;
 }
 
-/* Unknown traps return kern_invalid's KERN_INVALID_ARGUMENT; unknown BSD calls ENOSYS (docs/kernel-hardening.md). */
+/* Unknown traps return kern_invalid's KERN_INVALID_ARGUMENT; unknown BSD calls ENOSYS (docs/kernel/kernel-hardening.md). */
 void mach_dispatch(trap_frame_t *frame) {
     if ((int64_t)frame->vector < 0) {
         uint64_t trap = 0 - frame->vector;

@@ -72,7 +72,7 @@ endef
 
 # iso_add_test_service <directory>: the test-only boot entry also runs the disk's ocarina-autostart (docs/testing.md).
 define iso_add_test_service
-	cp tools/test/autostart.service $(1)/services/autostart
+	cp tools/test/services/autostart.service $(1)/services/autostart
 	$(call iso_add_module,$(1),/services/autostart,/etc/ocarina/services/autostart)
 endef
 
@@ -122,7 +122,7 @@ iso-gpu-self-test:
 	$(call iso_create,$@,ocarina-gpu-self-test.iso)
 	rm -rf $@
 
-# After make iso: panic=-1 reboots right after a panic (smoke step 18, docs/crash-capture.md).
+# After make iso: panic=-1 reboots right after a panic (smoke step 18, docs/kernel/crash-capture.md).
 CRASH_TEST_ISO := ocarina-crash-test.iso
 
 iso-crash-test:
@@ -132,19 +132,19 @@ iso-crash-test:
 	$(call iso_create,iso-crash-test,$(CRASH_TEST_ISO))
 	rm -rf iso-crash-test
 
-# After make iso: the live session installs onto an empty disk, the installed system boots alone (smoke step 26, docs/installer.md).
+# After make iso: the live session installs onto an empty disk, the installed system boots alone (smoke step 26, docs/desktop/installer.md).
 INSTALL_TEST_ISO := ocarina-install-test.iso
 
 iso-install-test: $(INSTALL_TEST_ELF)
 	rm -rf iso-install-test && cp -r iso iso-install-test
 	cp $(INSTALL_TEST_ELF) iso-install-test/userspace/install_test
-	cp tools/test/install-test.service iso-install-test/services/install-test
+	cp tools/test/services/install-test.service iso-install-test/services/install-test
 	$(call iso_add_module,iso-install-test,/userspace/install_test,/boot/install_test)
 	$(call iso_add_module,iso-install-test,/services/install-test,/etc/ocarina/services/install-test)
 	$(call iso_create,iso-install-test,$(INSTALL_TEST_ISO))
 	rm -rf iso-install-test
 
-# After make iso: the release ISO whose boot entry asks for the install (ocarina.install=), the unattended path of docs/installer.md.
+# After make iso: the release ISO whose boot entry asks for the install (ocarina.install=), the unattended path of docs/desktop/installer.md.
 INSTALL_COMMAND_LINE_ISO := ocarina-install-command-line.iso
 
 iso-install-command-line:
@@ -161,7 +161,7 @@ graphics-iso graphics-test-iso: iso
 	$(MAKE) --no-print-directory graphics-image GRAPHICS_STAGE="$$stage" GRAPHICS_IMAGE="$(GRAPHICS_IMAGE)"
 
 test-graphics: graphics-test-iso
-	bash tools/test/graphics_test.sh ocarina-graphics-test.iso
+	bash tools/test/graphics/graphics_test.sh ocarina-graphics-test.iso
 
 .PHONY: graphics-image
 graphics-image:

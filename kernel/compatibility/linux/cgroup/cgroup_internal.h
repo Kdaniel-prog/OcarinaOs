@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/cgroup/cgroup_internal.h — cgroup v2 internals shared by the core, its filesystem and the controllers; see docs/linux-abi.md ("cgroup v2"). */
+/* kernel/compatibility/linux/cgroup/cgroup_internal.h — cgroup v2 internals shared by the core, its filesystem and the controllers; see docs/kernel/linux-abi.md ("cgroup v2"). */
 #pragma once
 #include "cgroup.h"
 #include "compatibility/linux/process/task.h"

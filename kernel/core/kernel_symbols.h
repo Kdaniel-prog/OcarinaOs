@@ -1,4 +1,4 @@
-/* kernel/core/kernel_symbols.h — function names for backtraces, from the table tools/link_kernel.sh embeds (docs/logging.md). */
+/* kernel/core/kernel_symbols.h — function names for backtraces, from the table tools/link_kernel.sh embeds (docs/kernel/logging.md). */
 #pragma once
 #include <stdint.h>
 

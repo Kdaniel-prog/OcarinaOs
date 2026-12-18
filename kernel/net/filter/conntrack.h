@@ -1,4 +1,4 @@
-/* kernel/net/filter/conntrack.h — connection tracking for the packet filter (see docs/network-stack.md, "Packet filter"). */
+/* kernel/net/filter/conntrack.h — connection tracking for the packet filter (see docs/kernel/network-stack.md, "Packet filter"). */
 #pragma once
 #include "net/core/net.h"
 

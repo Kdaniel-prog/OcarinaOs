@@ -1,5 +1,5 @@
 #pragma once
-/* /dev/ptmx, /dev/pts and /dev/tty; see docs/linux-abi.md ("Terminals"). */
+/* /dev/ptmx, /dev/pts and /dev/tty; see docs/kernel/linux-abi.md ("Terminals"). */
 
 struct vnode;
 

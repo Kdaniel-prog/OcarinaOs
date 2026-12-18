@@ -1,4 +1,4 @@
-/* kernel/mm/page_owner.c — the hooks that charge pages to memory cgroups; see docs/memory.md ("Memory cgroups"). */
+/* kernel/mm/page_owner.c — the hooks that charge pages to memory cgroups; see docs/kernel/memory.md ("Memory cgroups"). */
 #include "page_owner.h"
 #include "pmm.h"
 #include "mm/reclaim/reclaim.h"

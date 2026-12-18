@@ -90,7 +90,7 @@ modules would require their own compatible userspace. Keep these paths distinct.
 - Linux code assumes `CONFIG_SMP=n`: per-CPU data is a plain variable, spinlocks compile to nothing and `current` is
   the per-CPU `current_task`.
 - That holds on the SMP kernel because Linux code runs only in kernel threads, and kernel code runs under the
-  **kernel lock** and is not preemptible ([scheduler.md](../scheduler.md)). A Linux thread gives the lock up only when
+  **kernel lock** and is not preemptible ([scheduler.md](../kernel/scheduler.md)). A Linux thread gives the lock up only when
   it blocks or yields, and sets `current_task` again when it runs.
 - Every kernel thread that runs Linux code has a `task_struct`: shim threads get theirs when they start, and a kernel
   thread that calls in (the network thread transmitting on a Wi-Fi netdev) gets one on its first call, and a user
@@ -126,12 +126,16 @@ modules would require their own compatible userspace. Keep these paths distinct.
         │  #include <linux/...>
  upstream headers (+ asm/bug.h override)        third_party/linux/source/include/, kernel/driver_compatibility/linux/include/asm/
         │  calls
- shim implementation (Linux names)              kernel/driver_compatibility/linux/*.c
+ shim implementation (Linux names)              kernel/driver_compatibility/linux/{runtime,memory,device,network,graphics}/
         │  calls only linux_compatibility_* (stdint types)
  kernel bridge                                  kernel/driver_compatibility/linux/kernel_bridge.{h,c}
         │  calls
  OcarinaOs kernel: PMM/VMM, scheduler, shared PCI driver, VFS, serial
 ```
+- Shim folders: `runtime/` (modules, threads, workqueues, timers, RCU, printk, strings, firmware, crypto), `memory/`
+  (allocators, pages, page pools, DMA, MMIO), `device/` (device core, PCI, interrupts), `network/` (`sk_buff`,
+  net devices, NAPI, netlink), `graphics/` (DRM support). They include `driver_compatibility/linux/internal.h` by its
+  path from `kernel/` (`-iquote kernel`).
 - **The bridge is the only shim file that includes OcarinaOs headers.** The kernel has its own `kmalloc(size)`,
   `kfree`, `virt_to_phys`, `phys_to_virt` and `pci_find_capability` with different signatures. Keeping the two header
   worlds apart, and renaming clashes in `linux.o`, means neither side has to rename anything.
@@ -177,13 +181,13 @@ modules would require their own compatible userspace. Keep these paths distinct.
 ## How the shim maps onto OcarinaOs
 | Linux API | OcarinaOs primitive | Notes |
 |-----------|--------------------|-------|
-| `kmalloc`, `kzalloc`, `krealloc`, `kmem_cache_*` (the 6.18 `*_noprof` entry points) | kernel slab heap (`heap_allocate`, tag `MEMORY_TAG_LINUX_COMPATIBILITY`) up to 2000 bytes with a 16-byte size header; larger requests are PMM blocks (`pmm_allocate_block`) | Memory is physically contiguous and DMA-capable, as in Linux, and shows up in the per-subsystem accounting ([memory.md](../memory.md)). `page_offset_base` and `phys_base` are set from the kernel's HHDM and load address, so `__pa`/`__va` work. |
+| `kmalloc`, `kzalloc`, `krealloc`, `kmem_cache_*` (the 6.18 `*_noprof` entry points) | kernel slab heap (`heap_allocate`, tag `MEMORY_TAG_LINUX_COMPATIBILITY`) up to 2000 bytes with a 16-byte size header; larger requests are PMM blocks (`pmm_allocate_block`) | Memory is physically contiguous and DMA-capable, as in Linux, and shows up in the per-subsystem accounting ([memory.md](../kernel/memory.md)). `page_offset_base` and `phys_base` are set from the kernel's HHDM and load address, so `__pa`/`__va` work. |
 | `vmalloc`, `vzalloc`, `kvmalloc` | same as `kmalloc` | Physically contiguous. |
 | `vmap`, `vunmap`, `vmalloc_to_page` | `vmm_map_page_array` and the shared kernel mapping window | Borrowed Linux pages, write-back `PAGE_KERNEL`, flags 0 or `VM_MAP`. The caller retains the pages through unmap and TLB shootdown. |
 | `alloc_pages`, `__free_pages`, `page_address`, `struct page`, `get_page`/`put_page`, `page_pool_*`, `page_frag_*` | `pmm_allocate_block_below` (tag `MEMORY_TAG_LINUX_PAGES`) plus the vmemmap mapping in `kernel_bridge.c` | Real `struct page` objects in a lazily backed `vmemmap`; the Linux `_refcount` owns the frame ("Pages, vmemmap and page pools" below). |
 | `dma_map_page`, `dma_map_sg`, `dma_map_sgtable` | Direct DMA within the streaming mask and any nonzero bus limit. PCI devices expose `dma_parms`. Scatterlists respect maximum segment size and segment boundaries. | A complete validation pass precedes address publication. One DMA segment per input entry, without splitting or coalescing. No address translation or cache maintenance. |
 | `dma_alloc_coherent`, `dma_set_mask_and_coherent` | `dma_allocate` under the device's `coherent_dma_mask` and any nonzero bus limit (PMM DMA32 zone for 32-bit masks), zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
-| `ioremap`, `ioremap_wc`, `iounmap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio`, `vmm_map_mmio_write_combining`, `vmm_unmap_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). Uncached or write-combining (PAT), 2 MiB pages where aligned, NULL when the window is full ([memory.md](../memory.md#dma-buffers-and-device-memory)). |
+| `ioremap`, `ioremap_wc`, `iounmap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio`, `vmm_map_mmio_write_combining`, `vmm_unmap_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). Uncached or write-combining (PAT), 2 MiB pages where aligned, NULL when the window is full ([memory.md](../kernel/memory.md#dma-buffers-and-device-memory)). |
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `kernel/hal/bus/pci` | Legacy config space only. Extended capabilities (≥ 0x100) report "absent" until H1 brings ECAM. |
 | `pci_alloc_irq_vectors`, `request_irq` | `pci_attach_interrupt_without_msix` (MSI, else INTx) | `CONFIG_PCI_MSI=n`, so drivers ask for INTx; `pdev->irq` is `32 + device index`. See "Interrupts". |
 | `task_struct`, `kthread`-style tasks, `current`, `schedule`, `wake_up_process` | `process_create(PERSONALITY_KERNEL)` + `thread_create` (every kernel stack is 16 KiB with a guard page below, as Linux drivers expect; never DMA from a stack buffer) | A per-thread table in the bridge maps the scheduler thread to its `task_struct`. |
@@ -204,7 +208,7 @@ modules would require their own compatible userspace. Keep these paths distinct.
 | `workqueue_struct`, `queue_work`, `delayed_work` | one worker thread per queue, started lazily | Ordered and unbound queues share the same model. A queue whose worker cannot start hands its work to `system_wq`; `destroy_workqueue` lets the worker finish and exit. |
 | `xarray`, `idr`, `ida`, scatterlists, bitmaps | upstream `lib/` files | Built unmodified. |
 | `request_firmware` | VFS `vfs_lookup("/lib/firmware/<name>")` | See "Firmware". |
-| `printk`, `dev_*`, `pr_*`, `netdev_*` | The kernel log ([logging.md](../logging.md#kernel-log)), prefix `[linux] ` | `%pV`, `%pM` and `%p` are supported. `KERN_*` levels become the record level (none: warning), `KERN_CONT` continues the line. `sscanf` knows `%d %u %x %n`. |
+| `printk`, `dev_*`, `pr_*`, `netdev_*` | The kernel log ([logging.md](../kernel/logging.md#kernel-log)), prefix `[linux] ` | `%pV`, `%pM` and `%p` are supported. `KERN_*` levels become the record level (none: warning), `KERN_CONT` continues the line. `sscanf` knows `%d %u %x %n`. |
 | device model, devres, `kobject`, classes, `device_create`, faux devices, platform drivers | own lists | sysfs attributes are accepted and ignored until there is a `/sys`. Platform drivers are never matched (their one user, `mac80211_hwsim`, binds its devices itself). |
 | module parameters | compiled-in defaults | Nothing parses a Linux command line. |
 
@@ -310,7 +314,7 @@ The `linux-init` thread runs three checks before the initcalls; smoke step 7 exp
   packs it from the Ubuntu `wireless-regdb` package, fetched at build time. Unsigned use is allowed
   (`CONFIG_CFG80211_REQUIRE_SIGNED_REGDB=n`); `iw reg set DE` checks it in smoke step 14.
 - **Generic netlink to userspace.** `nl80211` (id 19) and `MAC80211_HWSIM` (id 20) are reached from `NETLINK_GENERIC`
-  sockets (`kernel/compatibility/linux/network/netlink_socket.c`, [linux-abi.md](../linux-abi.md#sockets)); `iw dev` lists `wlan0` and
+  sockets (`kernel/compatibility/linux/network/netlink_socket.c`, [linux-abi.md](../kernel/linux-abi.md#sockets)); `iw dev` lists `wlan0` and
   `wlan1` in smoke step 14. A user thread that calls into the shim (a netlink request, `SIOCSIFFLAGS`, a transmit) gets
   a temporary `task_struct` for the call (`linux_compatibility_call_enter`/`_leave`); one spare is kept, so it costs no
   allocation per call.

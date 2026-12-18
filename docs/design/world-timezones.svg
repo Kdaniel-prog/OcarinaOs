@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 395">
-<!-- Natural Earth (public domain): ne_50m_admin_0_countries, ne_10m_time_zones, ne_110m_populated_places_simple. Open as world-timezones.svg#cet to select Central European Time. See docs/ui-design.md#setup-wizard -->
+<!-- Natural Earth (public domain): ne_50m_admin_0_countries, ne_10m_time_zones, ne_110m_populated_places_simple. Open as world-timezones.svg#cet to select Central European Time. See docs/desktop/ui-design.md#setup-wizard -->
 <style>.sea{fill:#132131}.land path{fill:#4a5869;stroke:#24303d;stroke-width:.4;stroke-linejoin:round}
 .zones path{stroke:#a9c1d8;stroke-opacity:.14;stroke-width:.5;fill:#fff;fill-opacity:0}
 .zones .odd{fill-opacity:.03}.zones .half{fill-opacity:.06}

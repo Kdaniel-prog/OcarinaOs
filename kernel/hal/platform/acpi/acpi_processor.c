@@ -1,4 +1,4 @@
-/* kernel/hal/platform/acpi/acpi_processor.c — ACPI processor objects: OS capabilities (_OSC/_PDC), C-states from _CST, and the processor UID to CPU index mapping (see docs/scheduler.md, "Idle states"). */
+/* kernel/hal/platform/acpi/acpi_processor.c — ACPI processor objects: OS capabilities (_OSC/_PDC), C-states from _CST, and the processor UID to CPU index mapping (see docs/kernel/scheduler.md, "Idle states"). */
 #include "acpi_processor.h"
 #include "acpi_interpreter.h"
 #include "hal/cpu/per_cpu.h"

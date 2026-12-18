@@ -1,4 +1,4 @@
-/* kernel/core/panic.c — kernel panics and fatal user faults (see docs/logging.md). */
+/* kernel/core/panic.c — kernel panics and fatal user faults (see docs/kernel/logging.md). */
 #include "panic.h"
 #include "kernel_symbols.h"
 #include "boot_parameters.h"

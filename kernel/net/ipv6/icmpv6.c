@@ -1,4 +1,4 @@
-/* kernel/net/ipv6/icmpv6.c — ICMPv6 (RFC 4443): echo, rate-limited errors, errors to transports, path MTU (RFC 8201) (see docs/network-stack.md, "IPv6"). */
+/* kernel/net/ipv6/icmpv6.c — ICMPv6 (RFC 4443): echo, rate-limited errors, errors to transports, path MTU (RFC 8201) (see docs/kernel/network-stack.md, "IPv6"). */
 #include "icmpv6.h"
 #include "ndp.h"
 #include "net/ip/route.h"

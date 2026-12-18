@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/per_cpu.h — one data block per CPU, reached through GS in kernel mode (see docs/scheduler.md). */
+/* kernel/hal/cpu/per_cpu.h — one data block per CPU, reached through GS in kernel mode (see docs/kernel/scheduler.md). */
 #pragma once
 #include <stdint.h>
 #include <stddef.h>

@@ -132,7 +132,7 @@ signature, which QEMU's `usb-storage` stalls, so the recovery path runs on every
 **Hot-unplug:** disconnect calls `block_device_unregister()`, which waits for the request in flight, clears the slot
 (later I/O on it fails) and lets the slot be reused, then the driver frees its DMA page and state.
 
-After `make iso`, run `bash tools/test/usb_large_disk.sh` on a host with sparse file support.
+After `make iso`, run `bash tools/test/hardware/usb_large_disk.sh` on a host with sparse file support.
 The QEMU test probes a temporary 3 TiB disk, reads and writes at LBA 2^32, verifies the low sector
 is unchanged, and checks node removal and stale descriptors after a QMP unplug.
 
@@ -183,6 +183,6 @@ qemu-system-x86_64 -machine q35 -m 1G -cdrom ocarina.iso -serial stdio -monitor 
 
 The xHCI streaming path queues periodic packets, delivers completions in order and
 cancels outstanding transfers on stop or disconnect. Run `make iso` followed by
-`bash tools/test/usb_stream.sh` for QEMU usb-audio OUT. The test crosses the transfer
+`bash tools/test/hardware/usb_stream.sh` for QEMU usb-audio OUT. The test crosses the transfer
 ring twice, checks stop, a short packet and underrun, and unplugs the device under load.
 It does not validate IN streams on real devices, a USB audio class driver or a webcam.

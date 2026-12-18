@@ -1,4 +1,4 @@
-/* kernel/mm/memory_report.h — memory counters as /proc text and serial log lines (see docs/memory.md). */
+/* kernel/mm/memory_report.h — memory counters as /proc text and serial log lines (see docs/kernel/memory.md). */
 #pragma once
 #include <stdint.h>
 

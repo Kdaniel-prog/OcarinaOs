@@ -1,4 +1,4 @@
-/* kernel/sched/kernel_lock.h — the kernel lock: held by every thread while it runs kernel code (see docs/scheduler.md). */
+/* kernel/sched/kernel_lock.h — the kernel lock: held by every thread while it runs kernel code (see docs/kernel/scheduler.md). */
 #pragma once
 #include <stdint.h>
 #include "process.h"

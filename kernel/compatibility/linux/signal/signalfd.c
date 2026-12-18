@@ -36,7 +36,7 @@ typedef struct {
 
 _Static_assert(sizeof(signalfd_siginfo_t) == 128, "Linux struct signalfd_siginfo");
 
-/* Sits on the list of the last process that read or polled it; see docs/linux-abi.md#signalfd. */
+/* Sits on the list of the last process that read or polled it; see docs/kernel/linux-abi.md#signalfd. */
 typedef struct signalfd {
     uint64_t            mask;
     linux_wait_queue_t  queue;

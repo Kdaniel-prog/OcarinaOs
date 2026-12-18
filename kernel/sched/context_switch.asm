@@ -1,4 +1,4 @@
-; kernel/sched/context_switch.asm — thread switch; stack layout and the per-thread RFLAGS rule: docs/scheduler.md.
+; kernel/sched/context_switch.asm — thread switch; stack layout and the per-thread RFLAGS rule: docs/kernel/scheduler.md.
 
 bits 64
 section .text

@@ -1,4 +1,4 @@
-/* kernel/sched/sched.c — per-CPU EEVDF run queues, wake-ups, work stealing, wait queues and idle; see docs/scheduler.md. */
+/* kernel/sched/sched.c — per-CPU EEVDF run queues, wake-ups, work stealing, wait queues and idle; see docs/kernel/scheduler.md. */
 #include "sched.h"
 #include "kernel_lock.h"
 #include "timer.h"

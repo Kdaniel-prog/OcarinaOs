@@ -1,4 +1,4 @@
-/* kernel/mm/kernel_stack.h — kernel stacks in their own virtual range, each below unmapped guard pages (see docs/memory.md). */
+/* kernel/mm/kernel_stack.h — kernel stacks in their own virtual range, each below unmapped guard pages (see docs/kernel/memory.md). */
 #pragma once
 #include <stdint.h>
 

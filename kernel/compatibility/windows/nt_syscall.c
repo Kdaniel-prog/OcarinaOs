@@ -1,4 +1,4 @@
-/* kernel/compatibility/windows/nt_syscall.c — the NT services of small PE tools (see docs/kernel-hardening.md, "NT and Mach personalities"). */
+/* kernel/compatibility/windows/nt_syscall.c — the NT services of small PE tools (see docs/kernel/kernel-hardening.md, "NT and Mach personalities"). */
 #include "nt_syscall.h"
 #include "handle.h"
 #include "hal/platform/serial.h"

@@ -1,4 +1,4 @@
-/* kernel/hal/platform/time/system_timer.c — clock source, calibration and per-CPU one-shot timer events; see docs/scheduler.md. */
+/* kernel/hal/platform/time/system_timer.c — clock source, calibration and per-CPU one-shot timer events; see docs/kernel/scheduler.md. */
 #include "hal/cpu/cpuid.h"
 #include "system_timer.h"
 #include "pit.h"

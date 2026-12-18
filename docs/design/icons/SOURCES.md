@@ -3,7 +3,7 @@
 Every icon in this folder is a ready-made icon, copied unchanged. Most come from Microsoft's Fluent UI System Icons
 (MIT, full text in [LICENSE-fluentui-system-icons.txt](LICENSE-fluentui-system-icons.txt)), pinned at commit `e4d15ea`.
 Fluent has no colour plain folder, so `folder.svg` comes from the CC0 set cc0-fluent-icons.
-The mockup CSS turns the dark Fluent glyphs (`_regular`, `_filled`) light with a filter. See [docs/ui-design.md](../../ui-design.md#assets-open-licenses).
+The mockup CSS turns the dark Fluent glyphs (`_regular`, `_filled`) light with a filter. See [docs/desktop/ui-design.md](../../desktop/ui-design.md#assets-open-licenses).
 
 | File | Source | Author | Licence |
 |------|--------|--------|---------|

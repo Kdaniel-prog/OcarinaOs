@@ -1,4 +1,4 @@
-/* kernel/mm/memory_report.c — /proc/meminfo (Linux format), /proc/memory_tags and the boot memory log (see docs/memory.md). */
+/* kernel/mm/memory_report.c — /proc/meminfo (Linux format), /proc/memory_tags and the boot memory log (see docs/kernel/memory.md). */
 #include "memory_report.h"
 #include "pmm.h"
 #include "heap.h"

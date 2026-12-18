@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/cgroup/cgroup_filesystem.c — the cgroup2 filesystem at /sys/fs/cgroup and /proc/<pid>/cgroup; see docs/linux-abi.md ("cgroup v2"). */
+/* kernel/compatibility/linux/cgroup/cgroup_filesystem.c — the cgroup2 filesystem at /sys/fs/cgroup and /proc/<pid>/cgroup; see docs/kernel/linux-abi.md ("cgroup v2"). */
 #include "cgroup_internal.h"
 #include "vfs/pseudo_filesystems/ramfs.h"
 #include "vfs/dentry.h"

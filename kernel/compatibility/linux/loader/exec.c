@@ -187,7 +187,7 @@ typedef struct exec_credentials {
     int            clear_personality;   /* PER_CLEAR_ON_SETID */
 } exec_credentials_t;
 
-/* Linux bprm_fill_uid and cap_bprm_creds_from_file for a file without capabilities (docs/kernel-hardening.md, "Credentials"). */
+/* Linux bprm_fill_uid and cap_bprm_creds_from_file for a file without capabilities (docs/kernel/kernel-hardening.md, "Credentials"). */
 static int exec_credentials_compute(const credentials_t *old, const vnode_t *file, int no_new_privileges, exec_credentials_t *out) {
     credentials_t *new_credentials = credentials_copy(old);
     if (!new_credentials) return -ENOMEM;

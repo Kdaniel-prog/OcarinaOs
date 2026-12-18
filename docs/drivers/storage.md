@@ -76,8 +76,8 @@ so the bounce buffer, flush and hot-unplug work unchanged. Names follow Linux: `
 - `block_partitions_rescan` (the `BLKRRPART` ioctl on `/dev/<disk>`) drops the disk's partitions and scans again; it
   fails with `EBUSY` while one of them is mounted (`block_device_t.mounted`).
 - `/dev/<name>` nodes for disks and partitions are created by `kernel/vfs/block_device_files.c`
-  ([../filesystems.md](../filesystems.md#block-devices-and-partitions)). File data is cached above this layer by the page cache
-([../memory.md](../memory.md#user-memory-copy-on-write-and-the-page-cache)).
+  ([../filesystems.md](../kernel/filesystems.md#block-devices-and-partitions)). File data is cached above this layer by the page cache
+([../memory.md](../kernel/memory.md#user-memory-copy-on-write-and-the-page-cache)).
 
 ## Interrupts (S7)
 AHCI, NVMe and virtio-blk get their interrupt from `pci_attach_interrupt` or `virtio_transport_attach_interrupt`
@@ -121,7 +121,7 @@ for short register handshakes and for code that runs before the scheduler.
 DMA memory comes from `dma_allocate` (`kernel/mm/dma.c`): zeroed, physically contiguous pages below the controller's
 address limit (AHCI reads `CAP.S64A`; the shared bounce buffer stays below 4 GiB for every driver), reached through the
 HHDM. Descriptor writes are ordered before the doorbell with `dma_memory_barrier`. Never hand a stack buffer to a
-device or to `virt_to_phys`: kernel stacks live outside the HHDM ([../kernel-hardening.md](../kernel-hardening.md#kernel-stacks-sec-7)).
+device or to `virt_to_phys`: kernel stacks live outside the HHDM ([../kernel-hardening.md](../kernel/kernel-hardening.md#kernel-stacks-sec-7)).
 `block_read` and `block_write` accept any kernel buffer, stack included, because they copy through the bounce buffer.
 
 ## Power (driver model hooks)

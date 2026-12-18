@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/inet_socket.h — AF_INET and AF_INET6 socket state shared by the UDP, raw and TCP families (see docs/linux-abi.md, "Sockets"). */
+/* kernel/compatibility/linux/network/inet_socket.h — AF_INET and AF_INET6 socket state shared by the UDP, raw and TCP families (see docs/kernel/linux-abi.md, "Sockets"). */
 #pragma once
 #include "socket.h"
 #include "net/core/net.h"

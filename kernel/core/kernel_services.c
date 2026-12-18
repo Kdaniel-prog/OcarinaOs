@@ -39,7 +39,7 @@ static void report_foreign_teardown(void) {
     if (!left) serial_puts("OCARINA-FOREIGN-TEARDOWN-OK\n");
 }
 
-/* The reaper: runs under the kernel lock, after each thread's last switch away (docs/scheduler.md, "Thread teardown"). */
+/* The reaper: runs under the kernel lock, after each thread's last switch away (docs/kernel/scheduler.md, "Thread teardown"). */
 static void release_finished_threads(void) {
     thread_t *thread = sched_take_finished_threads();
     while (thread) {

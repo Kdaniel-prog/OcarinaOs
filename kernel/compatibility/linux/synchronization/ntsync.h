@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/synchronization/ntsync.h — the /dev/ntsync misc device (Linux drivers/misc/ntsync.c ABI); see docs/linux-abi.md ("ntsync"). */
+/* kernel/compatibility/linux/synchronization/ntsync.h — the /dev/ntsync misc device (Linux drivers/misc/ntsync.c ABI); see docs/kernel/linux-abi.md ("ntsync"). */
 #pragma once
 #include "vfs/vfs.h"
 

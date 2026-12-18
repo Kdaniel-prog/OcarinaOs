@@ -1,4 +1,4 @@
-/* kernel/sched/timer.h — per-CPU timer queues on the one-shot LAPIC timer (see docs/scheduler.md). */
+/* kernel/sched/timer.h — per-CPU timer queues on the one-shot LAPIC timer (see docs/kernel/scheduler.md). */
 #pragma once
 #include <stdint.h>
 #include "lib/data_structures/balanced_tree.h"

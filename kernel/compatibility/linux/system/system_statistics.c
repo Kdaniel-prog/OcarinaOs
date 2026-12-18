@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/system/system_statistics.c — /proc/stat and /proc/uptime: CPU time per CPU, switches, boot time, process counts; see docs/linux-abi.md ("proc"). */
+/* kernel/compatibility/linux/system/system_statistics.c — /proc/stat and /proc/uptime: CPU time per CPU, switches, boot time, process counts; see docs/kernel/linux-abi.md ("proc"). */
 #include "system_statistics.h"
 #include "compatibility/linux/process/task.h"
 #include "lib/text/text.h"

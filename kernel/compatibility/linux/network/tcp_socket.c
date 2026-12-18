@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/tcp_socket.c — AF_INET and AF_INET6 SOCK_STREAM sockets on kernel/net/tcp (see docs/linux-abi.md, "Sockets"). */
+/* kernel/compatibility/linux/network/tcp_socket.c — AF_INET and AF_INET6 SOCK_STREAM sockets on kernel/net/tcp (see docs/kernel/linux-abi.md, "Sockets"). */
 #include "inet_socket.h"
 #include "net/tcp/tcp.h"
 #include "mm/heap.h"

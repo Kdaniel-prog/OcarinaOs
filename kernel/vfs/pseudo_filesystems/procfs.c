@@ -110,7 +110,7 @@ static int truncate_ignored(vnode_t *vnode, uint64_t size) { (void)vnode; (void)
 
 static vnode_ops_t drop_percent_ops = { .read = drop_percent_read, .write = drop_percent_write, .truncate = truncate_ignored };
 
-/* ── /proc/sysrq-trigger: the crash key of Linux's magic SysRq, used by the crash-capture test (docs/crash-capture.md) ── */
+/* ── /proc/sysrq-trigger: the crash key of Linux's magic SysRq, used by the crash-capture test (docs/kernel/crash-capture.md) ── */
 
 #define SYSRQ_TRIGGER_PERMISSIONS 0200
 

@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/interrupts/nmi.h — NMI dispatcher (see docs/logging.md). */
+/* kernel/hal/cpu/interrupts/nmi.h — NMI dispatcher (see docs/kernel/logging.md). */
 #pragma once
 #include "hal/cpu/trap_frame.h"
 

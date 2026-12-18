@@ -1,4 +1,4 @@
-/* kernel/core/boot_parameters.h — kernel command line of the Limine boot entry (see docs/boot.md). */
+/* kernel/core/boot_parameters.h — kernel command line of the Limine boot entry (see docs/kernel/boot.md). */
 #pragma once
 #include <stdint.h>
 

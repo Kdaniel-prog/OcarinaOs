@@ -83,7 +83,7 @@ static int64_t range_zero(vnode_t *vnode, uint64_t start, uint64_t end) {
     return result < 0 ? result : 0;
 }
 
-/* Space is not reserved: growing the size is what callers rely on, and a hole reads back as zeros (docs/filesystems.md). */
+/* Space is not reserved: growing the size is what callers rely on, and a hole reads back as zeros (docs/kernel/filesystems.md). */
 static int64_t sys_fallocate(int64_t fd, uint64_t mode, int64_t offset, int64_t length) {
     int64_t error;
     open_file_t *file = regular_file_reference(fd, 1, &error);
@@ -111,7 +111,7 @@ static int64_t sys_fallocate(int64_t fd, uint64_t mode, int64_t offset, int64_t 
     return result;
 }
 
-/* Advice about caching has no effect here: the page cache is not tuned per file (docs/memory.md). */
+/* Advice about caching has no effect here: the page cache is not tuned per file (docs/kernel/memory.md). */
 static int64_t sys_fadvise64(int64_t fd, int64_t offset, int64_t length, uint64_t advice) {
     open_file_t *file = fd_get_reference(linux_current_process()->files, (int)fd);
     if (!file) return -EBADF;
@@ -147,7 +147,7 @@ static int64_t sys_sync_file_range(int64_t fd, int64_t offset, int64_t length, u
 
 #define ENOTBLK 15
 
-/* mount(2) for a block device node: the filesystem type is probed, flags and data are not supported yet (docs/installer.md). */
+/* mount(2) for a block device node: the filesystem type is probed, flags and data are not supported yet (docs/desktop/installer.md). */
 static int64_t sys_mount(uint64_t source_address, uint64_t target_address, uint64_t type_address, uint64_t flags) {
     (void)type_address;
     if (!capable(CAP_SYS_ADMIN)) return -EPERM;

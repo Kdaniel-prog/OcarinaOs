@@ -1,4 +1,4 @@
-/* kernel/net/tcp/tcp_cubic.c — CUBIC (RFC 9438): C = 0.4, beta = 0.7, fast convergence (see docs/network-stack.md, "TCP"). */
+/* kernel/net/tcp/tcp_cubic.c — CUBIC (RFC 9438): C = 0.4, beta = 0.7, fast convergence (see docs/kernel/network-stack.md, "TCP"). */
 #include "tcp_cubic.h"
 
 #define CUBIC_PERIOD_LIMIT 30000   // |t - K| in milliseconds is clamped so that the cube cannot overflow

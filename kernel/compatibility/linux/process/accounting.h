@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/process/accounting.h — per-thread and per-process CPU time, faults and switches for getrusage, times and /proc (see docs/linux-abi.md, "Accounting"). */
+/* kernel/compatibility/linux/process/accounting.h — per-thread and per-process CPU time, faults and switches for getrusage, times and /proc (see docs/kernel/linux-abi.md, "Accounting"). */
 #pragma once
 #include <stdint.h>
 

@@ -1,4 +1,4 @@
-/* UTS namespaces: the host and domain name uname, sethostname and setdomainname use; see docs/linux-abi.md ("Namespaces"). */
+/* UTS namespaces: the host and domain name uname, sethostname and setdomainname use; see docs/kernel/linux-abi.md ("Namespaces"). */
 #include "namespace.h"
 #include "compatibility/linux/process/task.h"
 #include "mm/heap.h"

@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/file/filesystem_information.c — statfs, fstatfs, /proc/self/mountinfo and /proc/mounts; see docs/linux-abi.md ("statfs and mounts"). */
+/* kernel/compatibility/linux/file/filesystem_information.c — statfs, fstatfs, /proc/self/mountinfo and /proc/mounts; see docs/kernel/linux-abi.md ("statfs and mounts"). */
 #include "filesystem_information.h"
 #include "compatibility/linux/process/task.h"
 #include "vfs/pseudo_filesystems/ramfs.h"

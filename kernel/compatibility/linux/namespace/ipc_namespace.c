@@ -1,4 +1,4 @@
-/* IPC namespaces: the scope of SysV and POSIX message objects, which do not exist yet; see docs/linux-abi.md ("Namespaces"). */
+/* IPC namespaces: the scope of SysV and POSIX message objects, which do not exist yet; see docs/kernel/linux-abi.md ("Namespaces"). */
 #include "namespace.h"
 #include "compatibility/linux/process/task.h"
 #include "mm/heap.h"

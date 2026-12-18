@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/memory/out_of_memory.c — the OOM killer: kills the process with the highest oom_score (see docs/memory.md). */
+/* kernel/compatibility/linux/memory/out_of_memory.c — the OOM killer: kills the process with the highest oom_score (see docs/kernel/memory.md). */
 #include "out_of_memory.h"
 #include "compatibility/linux/process/task.h"
 #include "compatibility/linux/cgroup/cgroup.h"

@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include "compatibility/linux/linux_uapi.h"
 #include "compatibility/linux/process/wait.h"
-/* Terminals with a line discipline, sessions and job control; see docs/linux-abi.md ("Terminals"). */
+/* Terminals with a line discipline, sessions and job control; see docs/kernel/linux-abi.md ("Terminals"). */
 
 struct linux_process;
 

@@ -1,4 +1,4 @@
-/* kernel/net/ip/reassembly.h — fragment reassembly shared by IPv4 (RFC 815) and IPv6 (RFC 8200 4.5) (see docs/network-stack.md, "IPv4, ARP and ICMP"). */
+/* kernel/net/ip/reassembly.h — fragment reassembly shared by IPv4 (RFC 815) and IPv6 (RFC 8200 4.5) (see docs/kernel/network-stack.md, "IPv4, ARP and ICMP"). */
 #pragma once
 #include "net/core/net.h"
 #include "net/core/network_interface.h"

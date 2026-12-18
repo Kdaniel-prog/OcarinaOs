@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/generic_netlink.h — NETLINK_GENERIC family registry and the nlctrl controller (see docs/linux-abi.md, "Netlink"). */
+/* kernel/compatibility/linux/network/generic_netlink.h — NETLINK_GENERIC family registry and the nlctrl controller (see docs/kernel/linux-abi.md, "Netlink"). */
 #pragma once
 #include "netlink.h"
 

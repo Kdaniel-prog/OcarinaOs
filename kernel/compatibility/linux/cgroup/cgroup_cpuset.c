@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/cgroup/cgroup_cpuset.c — the cgroup v2 cpuset controller: cpuset.cpus, cpuset.mems, their effective values and partitions; see docs/scheduler.md ("cpuset"). */
+/* kernel/compatibility/linux/cgroup/cgroup_cpuset.c — the cgroup v2 cpuset controller: cpuset.cpus, cpuset.mems, their effective values and partitions; see docs/kernel/scheduler.md ("cpuset"). */
 #include "cgroup_internal.h"
 
 #define ALL_CPUS         UINT64_MAX

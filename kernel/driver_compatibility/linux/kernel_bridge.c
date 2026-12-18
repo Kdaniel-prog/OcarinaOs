@@ -32,7 +32,7 @@ void linux_compatibility_heap_free(void *address) {
     kfree(address);
 }
 
-/* Linux's vmemmap: one 64-byte struct page per physical page, mapped one backing page at a time (see docs/memory.md). */
+/* Linux's vmemmap: one 64-byte struct page per physical page, mapped one backing page at a time (see docs/kernel/memory.md). */
 #define VMEMMAP_BASE            0xFFFFEA0000000000ULL
 #define VMEMMAP_STRUCT_BYTES    56ULL   /* sizeof(struct page); page.c checks it at build time */
 
@@ -206,7 +206,7 @@ void *linux_compatibility_thread_task(void) { return sched_current()->linux_comp
 
 void linux_compatibility_thread_set_task(void *task) { sched_current()->linux_compatibility_task = task; }
 
-/* Callers re-check their condition: the scheduler may return early, and a wake before the block is kept (docs/scheduler.md). */
+/* Callers re-check their condition: the scheduler may return early, and a wake before the block is kept (docs/kernel/scheduler.md). */
 void linux_compatibility_thread_block(unsigned long wake_tick) {
     sched_block_current(wake_tick ? wake_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK : 0);
 }

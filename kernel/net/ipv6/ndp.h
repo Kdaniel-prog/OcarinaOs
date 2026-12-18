@@ -1,4 +1,4 @@
-/* kernel/net/ipv6/ndp.h — Neighbor Discovery (RFC 4861) messages, duplicate address probes (RFC 4862) and the MLDv2 minimum (RFC 3810) (see docs/network-stack.md, "IPv6"). */
+/* kernel/net/ipv6/ndp.h — Neighbor Discovery (RFC 4861) messages, duplicate address probes (RFC 4862) and the MLDv2 minimum (RFC 3810) (see docs/kernel/network-stack.md, "IPv6"). */
 #pragma once
 #include "ipv6.h"
 

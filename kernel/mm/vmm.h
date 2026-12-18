@@ -33,7 +33,7 @@
 #define KERNEL_BASE   0xFFFFFFFF80000000ULL   /* kernel -2 GB               */
 #define HHDM_BASE     0xFFFF800000000000ULL   /* Higher Half Direct Map base */
 
-/* Device memory window (ioremap): PML4 entry 507, 512 GiB, used by nothing else; see docs/memory.md. */
+/* Device memory window (ioremap): PML4 entry 507, 512 GiB, used by nothing else; see docs/kernel/memory.md. */
 #define MMIO_WINDOW_BASE 0xFFFFFD8000000000ULL
 #define MMIO_WINDOW_END  0xFFFFFE0000000000ULL
 

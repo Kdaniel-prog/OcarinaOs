@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/netlink.h — netlink wire format, message building and delivery shared by the AF_NETLINK sockets and generic netlink (see docs/linux-abi.md, "Netlink"). */
+/* kernel/compatibility/linux/network/netlink.h — netlink wire format, message building and delivery shared by the AF_NETLINK sockets and generic netlink (see docs/kernel/linux-abi.md, "Netlink"). */
 #pragma once
 #include <stdint.h>
 

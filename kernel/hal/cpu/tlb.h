@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/tlb.h — TLB shootdown across CPUs (see docs/scheduler.md). */
+/* kernel/hal/cpu/tlb.h — TLB shootdown across CPUs (see docs/kernel/scheduler.md). */
 #pragma once
 #include <stdint.h>
 

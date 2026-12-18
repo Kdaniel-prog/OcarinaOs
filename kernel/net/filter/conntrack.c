@@ -1,4 +1,4 @@
-/* kernel/net/filter/conntrack.c — connection tracking: a keyed 5-tuple hash with one node per direction, Linux timeouts (see docs/network-stack.md, "Packet filter"). */
+/* kernel/net/filter/conntrack.c — connection tracking: a keyed 5-tuple hash with one node per direction, Linux timeouts (see docs/kernel/network-stack.md, "Packet filter"). */
 #include "conntrack.h"
 #include "net/ipv4/icmp.h"
 #include "net/ipv6/icmpv6.h"

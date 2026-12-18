@@ -178,7 +178,7 @@ isr_common:
     jmp trap_return
 
 ; ── NMI (vector 2) ────────────────────────────────────────────────────────────
-; It may hit between swapgs and a stack switch, so it trusts MSR_GS_BASE, not CS, and never reschedules (docs/logging.md).
+; It may hit between swapgs and a stack switch, so it trusts MSR_GS_BASE, not CS, and never reschedules (docs/kernel/logging.md).
 MSR_GS_BASE equ 0xC0000101
 extern nmi_dispatch             ; void nmi_dispatch(trap_frame_t *frame)
 

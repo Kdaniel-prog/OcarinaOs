@@ -1,4 +1,4 @@
-/* kernel/net/filter/firewall.c — packet filter chains evaluated in order, first match wins, with ct state from conntrack (see docs/network-stack.md, "Packet filter"). */
+/* kernel/net/filter/firewall.c — packet filter chains evaluated in order, first match wins, with ct state from conntrack (see docs/kernel/network-stack.md, "Packet filter"). */
 #include "firewall.h"
 #include "net/ipv4/icmp.h"
 #include "net/ipv6/icmpv6.h"

@@ -1,4 +1,4 @@
-/* distribution/installer/installer.c — ocarina-install <disk> | --from-command-line [--erase] [--power-off]: GPT, FAT32 ESP with Limine, ext4 root (docs/installer.md). */
+/* distribution/installer/installer.c — ocarina-install <disk> | --from-command-line [--erase] [--power-off]: GPT, FAT32 ESP with Limine, ext4 root (docs/desktop/installer.md). */
 #include "block_file.h"
 #include "ext4.h"
 #include "fat32.h"

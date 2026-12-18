@@ -1,4 +1,4 @@
-/* kernel/mm/memory_tag.h — subsystem tags for allocator accounting; the Makefile sets MEMORY_TAG per directory (see docs/memory.md). */
+/* kernel/mm/memory_tag.h — subsystem tags for allocator accounting; the Makefile sets MEMORY_TAG per directory (see docs/kernel/memory.md). */
 #pragma once
 
 typedef enum {

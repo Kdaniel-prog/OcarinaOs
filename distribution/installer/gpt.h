@@ -1,4 +1,4 @@
-/* distribution/installer/gpt.h — the installer's two-partition GPT layout (UEFI 2.10 section 5.3), see docs/installer.md. */
+/* distribution/installer/gpt.h — the installer's two-partition GPT layout (UEFI 2.10 section 5.3), see docs/desktop/installer.md. */
 #pragma once
 #include "block_file.h"
 #include "runtime.h"

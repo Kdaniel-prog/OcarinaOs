@@ -1,4 +1,4 @@
-/* distribution/desktop/toolkit/dropdown.c — dropdowns: the closed control on the page, the open list drawn over it after the page (docs/compositor.md#controls). */
+/* distribution/desktop/toolkit/dropdown.c — dropdowns: the closed control on the page, the open list drawn over it after the page (docs/desktop/compositor.md#controls). */
 #include "toolkit_private.h"
 #include <xkbcommon/xkbcommon-keysyms.h>
 

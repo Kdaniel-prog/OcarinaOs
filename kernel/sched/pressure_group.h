@@ -1,4 +1,4 @@
-/* kernel/sched/pressure_group.h — pressure stall information (Linux PSI) of one CPU group; see docs/scheduler.md ("Pressure"). */
+/* kernel/sched/pressure_group.h — pressure stall information (Linux PSI) of one CPU group; see docs/kernel/scheduler.md ("Pressure"). */
 #pragma once
 #include <stdint.h>
 #include "hal/cpu/spinlock.h"

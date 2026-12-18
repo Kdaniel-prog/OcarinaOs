@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-/* Per-user counts behind RLIMIT_NPROC and RLIMIT_SIGPENDING (Linux ucounts); see docs/linux-abi.md ("Resource limits"). */
+/* Per-user counts behind RLIMIT_NPROC and RLIMIT_SIGPENDING (Linux ucounts); see docs/kernel/linux-abi.md ("Resource limits"). */
 
 /* One more thread of user uid; -ENOMEM only. */
 int  user_threads_charge(uint32_t uid);

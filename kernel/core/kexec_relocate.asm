@@ -1,4 +1,4 @@
-; kernel/core/kexec_relocate.asm — Linux relocate_kernel_64.S: runs from the kexec control page on the identity map (docs/crash-capture.md).
+; kernel/core/kexec_relocate.asm — Linux relocate_kernel_64.S: runs from the kexec control page on the identity map (docs/kernel/crash-capture.md).
 bits 64
 default rel
 

@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/tlb.c — TLB shootdown: an IPI to every busy CPU, each one compares its CR3; see docs/scheduler.md. */
+/* kernel/hal/cpu/tlb.c — TLB shootdown: an IPI to every busy CPU, each one compares its CR3; see docs/kernel/scheduler.md. */
 #include "tlb.h"
 #include "hal/cpu/interrupts/idt.h"
 #include "hal/cpu/interrupts/local_apic.h"

@@ -1,4 +1,4 @@
-/* kernel/core/kexec.c — Linux kexec_core.c and machine_kexec_64.c for one normal image (see docs/crash-capture.md). */
+/* kernel/core/kexec.c — Linux kexec_core.c and machine_kexec_64.c for one normal image (see docs/kernel/crash-capture.md). */
 #include "kexec.h"
 #include "log.h"
 #include "hal/bus/pci.h"

@@ -1,4 +1,4 @@
-/* kernel/sched/kernel_lock.c — sleeping kernel lock with FIFO hand-off; see docs/scheduler.md ("Kernel lock"). */
+/* kernel/sched/kernel_lock.c — sleeping kernel lock with FIFO hand-off; see docs/kernel/scheduler.md ("Kernel lock"). */
 #include "kernel_lock.h"
 #include "sched.h"
 #include <stddef.h>

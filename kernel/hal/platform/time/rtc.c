@@ -1,4 +1,4 @@
-/* kernel/hal/platform/time/rtc.c — CMOS real-time clock (MC146818-compatible); see docs/scheduler.md. */
+/* kernel/hal/platform/time/rtc.c — CMOS real-time clock (MC146818-compatible); see docs/kernel/scheduler.md. */
 #include "rtc.h"
 #include "hal/cpu/port_io.h"
 

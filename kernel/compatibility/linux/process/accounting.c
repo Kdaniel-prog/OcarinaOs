@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/process/accounting.c — CPU time, faults and switches per thread and process; see docs/linux-abi.md ("Accounting"). */
+/* kernel/compatibility/linux/process/accounting.c — CPU time, faults and switches per thread and process; see docs/kernel/linux-abi.md ("Accounting"). */
 #include "accounting.h"
 #include "task.h"
 #include "sched/sched.h"

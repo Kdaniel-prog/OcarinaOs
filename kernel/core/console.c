@@ -1,4 +1,4 @@
-/* kernel/core/console.c — the system console: serial plus the recovery screen, input from the keyboard and serial (docs/logging.md). */
+/* kernel/core/console.c — the system console: serial plus the recovery screen, input from the keyboard and serial (docs/kernel/logging.md). */
 #include "console.h"
 #include "log.h"
 #include "hal/platform/serial.h"

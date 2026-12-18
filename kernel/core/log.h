@@ -1,4 +1,4 @@
-/* kernel/core/log.h — the kernel log: one ring of records for the consoles, /dev/kmsg and syslog(2) (see docs/logging.md). */
+/* kernel/core/log.h — the kernel log: one ring of records for the consoles, /dev/kmsg and syslog(2) (see docs/kernel/logging.md). */
 #pragma once
 #include <stdint.h>
 

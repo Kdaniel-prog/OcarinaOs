@@ -51,11 +51,11 @@ network thread (`kernel/net/core/net.c`).
 
 The network thread polls every interface with a budget of `NETWORK_INTERFACE_POLL_BUDGET` frames, processes deferred
 frames, runs the stack timers, then sleeps until the next interrupt or the earliest timer
-([../network-stack.md](../network-stack.md#network-thread-and-timers)). When the budget runs out it yields and polls
+([../network-stack.md](../kernel/network-stack.md#network-thread-and-timers)). When the budget runs out it yields and polls
 again. An interface without an interrupt makes the thread wake once per tick. Socket syscalls never poll: every UDP,
 raw and TCP object points to its socket's wait queue, and the stack wakes only that queue when the socket becomes
 readable, writable or fails (`network_socket_wakeup`). With nothing to do, the network costs no wakeups (see
-[../scheduler.md](../scheduler.md#measured-qemu-q35-4-cpus-tcg)).
+[../scheduler.md](../kernel/scheduler.md#measured-qemu-q35-4-cpus-tcg)).
 r8169 and igc have no QEMU model, so their interrupt paths are untested.
 
 ### Boot checks
@@ -110,7 +110,7 @@ Intel Management Engine (ME/AMT). What the driver does and what it does not do y
   the driver waits for `STATUS.LAN_INIT_DONE`.
 - **PHY and power handling.** The new e1000e PHY and PCH files include MDIC access,
   autonegotiation, ULP exit and LANPHYPC handling. After `make iso`, run
-  `bash tools/test/hardware_routes.sh` for the QEMU 82574L DHCP path and link recovery.
+  `bash tools/test/hardware/hardware_routes.sh` for the QEMU 82574L DHCP path and link recovery.
   Physical PCH validation still needs link negotiation, cable reconnection, firmware
   ownership contention and traffic after suspend for each supported revision.
 - **ME traffic.** On vPro/AMT systems the ME also uses the NIC (manageability filters). The driver does not program
@@ -156,6 +156,6 @@ driver compatibility layer (phase H7): the Linux-compat ISO runs upstream cfg802
   It reports link up only when the netdev is running and associated (carrier on). `iw` reaches nl80211 over generic
   netlink. Unmodified `hostapd` and `wpa_supplicant` associate two `mac80211_hwsim` radios with WPA2-PSK (CCMP) and
   WPA3-SAE (GCMP, management frame protection); EAPOL frames go over nl80211 (control port), the l2_packet and DHCP
-  server sockets are AF_PACKET sockets ([linux-abi.md](../linux-abi.md#sockets)). The kernel DHCP client leases over
+  server sockets are AF_PACKET sockets ([linux-abi.md](../kernel/linux-abi.md#sockets)). The kernel DHCP client leases over
   the encrypted link (smoke step 14).
 - Real drivers (`iwlwifi`, `rtw88`/`rtw89`, `mt76`) are ticket 3.6.

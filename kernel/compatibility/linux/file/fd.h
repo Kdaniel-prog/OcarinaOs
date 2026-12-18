@@ -33,7 +33,7 @@ typedef struct open_file {
     struct epoll_interest   *epoll_interests; /* epoll interests watching this file, removed at its last release */
 } open_file_t;
 
-/* Growable like Linux fdtable: slots plus bitmaps in one block, see docs/linux-abi.md ("Descriptor table"). */
+/* Growable like Linux fdtable: slots plus bitmaps in one block, see docs/kernel/linux-abi.md ("Descriptor table"). */
 typedef struct fd_table {
     int           reference_count;
     uint32_t      capacity;             /* descriptor slots, a power of two >= FD_TABLE_INITIAL_CAPACITY */

@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/interrupts/exception_table.c — sorted table of (faulting instruction, fixup) pairs, see docs/kernel-hardening.md. */
+/* kernel/hal/cpu/interrupts/exception_table.c — sorted table of (faulting instruction, fixup) pairs, see docs/kernel/kernel-hardening.md. */
 #include "exception_table.h"
 #include <stdint.h>
 

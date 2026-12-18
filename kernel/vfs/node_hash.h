@@ -1,4 +1,4 @@
-/* kernel/vfs/node_hash.h — resizable hash of a filesystem's in-memory nodes by inode number (see docs/filesystems.md). */
+/* kernel/vfs/node_hash.h — resizable hash of a filesystem's in-memory nodes by inode number (see docs/kernel/filesystems.md). */
 #pragma once
 #include <stdint.h>
 

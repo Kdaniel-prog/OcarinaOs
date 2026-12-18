@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/interrupts/machine_check.c — Machine Check Architecture setup and register access (see docs/logging.md#machine-check). */
+/* kernel/hal/cpu/interrupts/machine_check.c — Machine Check Architecture setup and register access (see docs/kernel/logging.md#machine-check). */
 #include "machine_check.h"
 #include "hal/cpu/msr.h"
 #include "hal/cpu/per_cpu.h"

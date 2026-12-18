@@ -1,4 +1,4 @@
-/* distribution/installer/volumes.c — the mounted volumes of the target disk, read from /proc/mounts (docs/installer.md). */
+/* distribution/installer/volumes.c — the mounted volumes of the target disk, read from /proc/mounts (docs/desktop/installer.md). */
 #include "volumes.h"
 #include "runtime.h"
 #include "system.h"

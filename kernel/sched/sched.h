@@ -1,4 +1,4 @@
-/* kernel/sched/sched.h — SMP EEVDF scheduler, blocking and wait queues (see docs/scheduler.md). */
+/* kernel/sched/sched.h — SMP EEVDF scheduler, blocking and wait queues (see docs/kernel/scheduler.md). */
 #pragma once
 #include "process.h"
 #include "hal/cpu/spinlock.h"
@@ -39,7 +39,7 @@ typedef struct sched_cpu_statistics {
 void      sched_cpu_statistics(uint32_t cpu, sched_cpu_statistics_t *statistics);
 /* Takes the list of dead threads that have left every CPU (linked by finished_next); the caller frees them. */
 thread_t *sched_take_finished_threads(void);
-/* Called (interrupts off, no lock held) each time a thread joins that list; see docs/scheduler.md ("Thread teardown"). */
+/* Called (interrupts off, no lock held) each time a thread joins that list; see docs/kernel/scheduler.md ("Thread teardown"). */
 void      sched_set_thread_finished_hook(void (*hook)(void));
 
 uint32_t sched_current_cpu(void);
@@ -75,7 +75,7 @@ typedef struct {
     sched_queue_t  queue;
 } sched_group_cpu_t;
 
-/* CPU group of a cgroup: hierarchical EEVDF entities, cpu.max bandwidth and pressure (see docs/scheduler.md, "CPU groups"). */
+/* CPU group of a cgroup: hierarchical EEVDF entities, cpu.max bandwidth and pressure (see docs/kernel/scheduler.md, "CPU groups"). */
 typedef struct sched_group {
     struct sched_group *parent;               // NULL for the root group, whose threads use the CPUs' root queues
     sched_group_cpu_t  *cpus;                 // per CPU, cpu_count entries; NULL for the root group
@@ -119,7 +119,7 @@ void     sched_set_user_return_hooks(int (*pending)(thread_t *thread), void (*wo
 // Assembly context switch (context_switch.asm): saves RFLAGS and callee-saved registers on the old stack.
 extern void context_switch(uint64_t *old_stack_pointer, uint64_t new_stack_pointer, uint64_t new_cr3);
 
-// Wait queues: block until condition(context) is true; drivers wake waiters from interrupt handlers (docs/scheduler.md).
+// Wait queues: block until condition(context) is true; drivers wake waiters from interrupt handlers (docs/kernel/scheduler.md).
 typedef struct wait_queue_entry {
     thread_t                *thread;
     int                    (*condition)(void *context);

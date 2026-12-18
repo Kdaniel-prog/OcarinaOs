@@ -1,4 +1,4 @@
-/* AF_UNIX stream sockets: heap-allocated endpoints, path namespace, SCM_RIGHTS queues (see docs/linux-abi.md). */
+/* AF_UNIX stream sockets: heap-allocated endpoints, path namespace, SCM_RIGHTS queues (see docs/kernel/linux-abi.md). */
 #pragma once
 #include <stdint.h>
 #include "compatibility/linux/process/wait.h"

@@ -1,4 +1,4 @@
-/* kernel/net/ipv6/ipv6_route.h — the IPv6 routing table: connected prefixes, routers from advertisements, static routes (see docs/network-stack.md, "IPv6"). */
+/* kernel/net/ipv6/ipv6_route.h — the IPv6 routing table: connected prefixes, routers from advertisements, static routes (see docs/kernel/network-stack.md, "IPv6"). */
 #pragma once
 #include "net/core/net.h"
 #include "net/core/network_interface.h"

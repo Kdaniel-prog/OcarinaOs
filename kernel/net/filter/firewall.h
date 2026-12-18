@@ -1,4 +1,4 @@
-/* kernel/net/filter/firewall.h — stateful packet filter: one rule chain per hook (see docs/network-stack.md, "Packet filter"). */
+/* kernel/net/filter/firewall.h — stateful packet filter: one rule chain per hook (see docs/kernel/network-stack.md, "Packet filter"). */
 #pragma once
 #include "conntrack.h"
 

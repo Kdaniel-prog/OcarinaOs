@@ -1,11 +1,11 @@
-/* kernel/mm/pmm.h — physical page allocator with per-subsystem accounting (see docs/memory.md). */
+/* kernel/mm/pmm.h — physical page allocator with per-subsystem accounting (see docs/kernel/memory.md). */
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
 #include "memory_tag.h"
 #include "hal/platform/limine_requests.h"
 
-/* Before pmm_init: one physical range the allocator must never hand out (pstore's ramoops region, docs/crash-capture.md). */
+/* Before pmm_init: one physical range the allocator must never hand out (pstore's ramoops region, docs/kernel/crash-capture.md). */
 void   pmm_reserve_before_init(uint64_t base, uint64_t length);
 /* Builds the allocator from the Limine memory map; its metadata lives in the HHDM so every pagemap sees it. */
 void   pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset);

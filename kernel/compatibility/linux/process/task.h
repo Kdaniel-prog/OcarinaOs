@@ -10,7 +10,7 @@
 #include "compatibility/linux/namespace/namespace.h"
 #include "hal/cpu/trap_frame.h"
 #include "sched/process.h"
-/* Linux processes (thread groups) and threads. See docs/linux-abi.md. */
+/* Linux processes (thread groups) and threads. See docs/kernel/linux-abi.md. */
 
 typedef int64_t (*syscall_fn_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 #define SYSCALL_MAX 512
@@ -37,7 +37,7 @@ typedef struct queued_signal {
     struct queued_signal *next;
 } queued_signal_t;
 
-/* One instance per standard signal, every instance of a real-time signal in FIFO order (docs/linux-abi.md, "Signals"). */
+/* One instance per standard signal, every instance of a real-time signal in FIFO order (docs/kernel/linux-abi.md, "Signals"). */
 typedef struct signal_pending {
     uint64_t              mask;
     signal_information_t  information[LINUX_SIGNAL_COUNT];
@@ -109,7 +109,7 @@ typedef struct linux_process {
     char                    executable_path[VFS_PATH_MAX];
 } linux_process_t;
 
-/* Private memory: (address space, virtual address); shared memory: (NULL, physical address). See docs/linux-abi.md. */
+/* Private memory: (address space, virtual address); shared memory: (NULL, physical address). See docs/kernel/linux-abi.md. */
 typedef struct futex_key {
     const void *space;
     uint64_t    address;
@@ -185,12 +185,12 @@ linux_thread_t  *linux_thread_create(linux_process_t *process, const trap_frame_
 void             linux_credentials_commit(credentials_t *credentials);
 /* Drops the reaped reference (wait4, a failed fork); the memory goes once the last thread is freed too. */
 void             linux_process_release(linux_process_t *process);
-/* The reaper's part of thread exit, after the thread's last switch away (docs/linux-abi.md, "Threads and processes"). */
+/* The reaper's part of thread exit, after the thread's last switch away (docs/kernel/linux-abi.md, "Threads and processes"). */
 void             linux_thread_release(thread_t *thread);
 void             linux_thread_exit(int32_t wait_status) __attribute__((noreturn));
 void             linux_group_exit(int32_t wait_status) __attribute__((noreturn));
 void             linux_release_vfork_parent(linux_process_t *process);
-/* Starts the init program as PID 1 (docs/init.md); returns 0 or a negative errno. */
+/* Starts the init program as PID 1 (docs/kernel/init.md); returns 0 or a negative errno. */
 int              linux_start_init(const char *path);
 
 /* execve (exec.c): replaces the image of process and points frame at the new entry. */
@@ -287,7 +287,7 @@ void uts_namespace_register_syscalls(syscall_fn_t *table);
 typedef struct prctl_arguments { uint64_t option, argument2, argument3, argument4, argument5; } prctl_arguments_t;
 int64_t linux_credentials_prctl(const prctl_arguments_t *arguments);
 
-/* User memory goes through copy_from_user/copy_to_user (kernel/mm/user_memory.h, see docs/kernel-hardening.md). */
+/* User memory goes through copy_from_user/copy_to_user (kernel/mm/user_memory.h, see docs/kernel/kernel-hardening.md). */
 uint64_t string_length(const char *text);
 void string_copy(char *destination, const char *source, uint64_t capacity);
 int  string_equal(const char *left, const char *right);

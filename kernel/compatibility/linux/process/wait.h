@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-/* Wait queues and poll tables for the Linux personality; see docs/linux-abi.md ("Blocking"). */
+/* Wait queues and poll tables for the Linux personality; see docs/kernel/linux-abi.md ("Blocking"). */
 
 struct thread;
 struct linux_wait_entry;

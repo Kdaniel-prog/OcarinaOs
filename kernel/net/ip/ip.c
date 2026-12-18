@@ -1,4 +1,4 @@
-/* kernel/net/ip/ip.c — dual-stack dispatch: transports hand mapped IPv4 or IPv6 addresses to the right IP version (see docs/network-stack.md, "Dual stack"). */
+/* kernel/net/ip/ip.c — dual-stack dispatch: transports hand mapped IPv4 or IPv6 addresses to the right IP version (see docs/kernel/network-stack.md, "Dual stack"). */
 #include "ip.h"
 #include "net/ipv4/icmp.h"
 #include "net/ipv6/icmpv6.h"

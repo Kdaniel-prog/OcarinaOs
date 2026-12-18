@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/cgroup/cgroup_io.c - the cgroup v2 io controller: io.stat counts block I/O, io.max throttles by sleeping, io.weight shares a disk by fair queueing; see docs/linux-abi.md ("cgroup v2"). */
+/* kernel/compatibility/linux/cgroup/cgroup_io.c - the cgroup v2 io controller: io.stat counts block I/O, io.max throttles by sleeping, io.weight shares a disk by fair queueing; see docs/kernel/linux-abi.md ("cgroup v2"). */
 #include "cgroup_internal.h"
 #include "core/panic.h"
 #include "block/block.h"

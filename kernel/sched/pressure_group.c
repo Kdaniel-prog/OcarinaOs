@@ -1,4 +1,4 @@
-/* kernel/sched/pressure_group.c — PSI states, totals and lazily updated averages; see docs/scheduler.md ("Pressure"). */
+/* kernel/sched/pressure_group.c — PSI states, totals and lazily updated averages; see docs/kernel/scheduler.md ("Pressure"). */
 #include "pressure_group.h"
 
 #define PERIOD_NANOSECONDS        2000000000ULL     /* Linux PSI_FREQ */

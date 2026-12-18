@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/synchronization/futex_priority_inheritance.c — PI futexes with owner hand-off; see docs/linux-abi.md ("Priority-inheritance futexes"). */
+/* kernel/compatibility/linux/synchronization/futex_priority_inheritance.c — PI futexes with owner hand-off; see docs/kernel/linux-abi.md ("Priority-inheritance futexes"). */
 #include "futex.h"
 #include "sched/sched.h"
 #include "mm/heap.h"

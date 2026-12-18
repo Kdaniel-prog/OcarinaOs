@@ -1,4 +1,4 @@
-/* kernel/net/tcp/tcp.c — TCP per RFC 9293: RFC 7323 scaling and timestamps, RFC 2018/6675 SACK, CUBIC, RFC 6298 RTO, RFC 5961, RFC 6528 (see docs/network-stack.md, "TCP"). */
+/* kernel/net/tcp/tcp.c — TCP per RFC 9293: RFC 7323 scaling and timestamps, RFC 2018/6675 SACK, CUBIC, RFC 6298 RTO, RFC 5961, RFC 6528 (see docs/kernel/network-stack.md, "TCP"). */
 #include "tcp.h"
 #include "tcp_cubic.h"
 #include "tcp_ranges.h"

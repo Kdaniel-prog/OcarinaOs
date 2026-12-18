@@ -1,4 +1,4 @@
-/* distribution/desktop/setup_wizard/answers.c — the wizard's answers and the key=value files the installed system reads (docs/setup-wizard.md#answers). */
+/* distribution/desktop/setup_wizard/answers.c — the wizard's answers and the key=value files the installed system reads (docs/desktop/setup-wizard.md#answers). */
 #include "setup_wizard.h"
 #include <errno.h>
 #include <fcntl.h>

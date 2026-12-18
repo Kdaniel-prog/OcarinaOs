@@ -1,4 +1,4 @@
-; kernel/arch/x86_64/user_copy.asm — the only kernel code that touches user memory (see docs/kernel-hardening.md).
+; kernel/arch/x86_64/user_copy.asm — the only kernel code that touches user memory (see docs/kernel/kernel-hardening.md).
 ; A fault on a marked instruction jumps to its fixup through the exception table (exception_table.c).
 bits 64
 default rel

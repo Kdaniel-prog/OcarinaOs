@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the OcarinaOs logo tile as a toolkit image: "OCIM", width, height, premultiplied ARGB pixels (docs/compositor.md)."""
+"""Writes the OcarinaOs logo tile as a toolkit image: "OCIM", width, height, premultiplied ARGB pixels (docs/desktop/compositor.md)."""
 import argparse
 import struct
 from PIL import Image, ImageDraw

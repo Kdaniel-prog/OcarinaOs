@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/memory/memory_reclaim.h — reclaim scanning over Linux address spaces (see docs/memory.md, "Reclaim"). */
+/* kernel/compatibility/linux/memory/memory_reclaim.h — reclaim scanning over Linux address spaces (see docs/kernel/memory.md, "Reclaim"). */
 #pragma once
 #include <stdint.h>
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Packs the Fluent SVG icons that the given sources name into one file the toolkit searches by name (docs/compositor.md)."""
+"""Packs the Fluent SVG icons that the given sources name into one file the toolkit searches by name (docs/desktop/compositor.md)."""
 
 import argparse
 import os

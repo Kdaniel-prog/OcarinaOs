@@ -3,7 +3,7 @@
 Code: `kernel/drivers/gpu/gpu_identification.c` (adapters, vendor profiles, device-ID table, `[GPU]` boot lines),
 `kernel/drivers/gpu/gpu_self_test.c` (the per-adapter checks), `kernel/drivers/gpu/gpu_synthetic_test.c` (QEMU `edu`
 and `ivshmem`), `tools/gpu/qemu_gpu.sh` (QEMU machines), `tools/gpu/vfio_bind.sh` (host binding),
-`tools/test/gpu_test.sh` (the suite). Driver side: [graphics.md](graphics.md); PCI helpers: [platform.md](platform.md#pci-configuration-access-kernelhalbuspcic).
+`tools/test/graphics/gpu_test.sh` (the suite). Driver side: [graphics.md](graphics.md); PCI helpers: [platform.md](platform.md#pci-configuration-access-kernelhalbuspcic).
 
 **Rule:** a result from QEMU, a VirtIO GPU or a synthetic device never counts as support for a real AMD, NVIDIA or
 Intel GPU. Real cards are only "verified" after a test on that card, through VFIO passthrough or a bare-metal boot.
@@ -11,7 +11,7 @@ Intel GPU. Real cards are only "verified" after a test on that card, through VFI
 ## Running it
 | Command | What it does |
 |---------|--------------|
-| `make test-gpu` | builds `ocarina-gpu-self-test.iso` and runs `tools/test/gpu_test.sh`: synthetic, Intel IOMMU, AMD IOMMU and virgl boots, then the physical profiles |
+| `make test-gpu` | builds `ocarina-gpu-self-test.iso` and runs `tools/test/graphics/gpu_test.sh`: synthetic, Intel IOMMU, AMD IOMMU and virgl boots, then the physical profiles |
 | `make test-gpu GPU_VFIO_DEVICES="0000:0b:00.0 0000:0b:00.1"` | adds a boot with a real card passed through (Linux host only, see below) |
 | `make test` step 27 | the same suite with `--quick` (no virgl boot: step 5 covers it) |
 | `tools/gpu/qemu_gpu.sh <profile> [iso]` | boots one profile with serial output on the terminal |
@@ -152,6 +152,6 @@ Rows turn ✅ only with a saved log from a run on that card (VFIO or bare metal)
 ## Limits
 - The physical checks only read and program configuration space, BARs and the MSI tables; without a native driver a
   real card is never reset, given commands or asked for its VRAM size.
-- The Linux driver layer keeps its own FLR (`pci_reset_function` in `kernel/driver_compatibility/linux/pci.c`): it sleeps
+- The Linux driver layer keeps its own FLR (`pci_reset_function` in `kernel/driver_compatibility/linux/device/pci.c`): it sleeps
   with `msleep`, which drops the shim's kernel lock, while `pci_function_reset` sleeps in the native scheduler.
 - No IOMMU driver (GAP-1): the IOMMU profiles show that DMA works with an IOMMU present, not that it is confined.

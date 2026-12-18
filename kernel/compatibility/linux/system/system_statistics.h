@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/system/system_statistics.h — /proc/stat and /proc/uptime (see docs/linux-abi.md, "proc"). */
+/* kernel/compatibility/linux/system/system_statistics.h — /proc/stat and /proc/uptime (see docs/kernel/linux-abi.md, "proc"). */
 #pragma once
 #include "vfs/vfs.h"
 

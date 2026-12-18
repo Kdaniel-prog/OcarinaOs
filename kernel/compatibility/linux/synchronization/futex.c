@@ -3,7 +3,7 @@
 #include "mm/heap.h"
 #include <stddef.h>
 
-/* Waiters hang in hashed buckets keyed like Linux futex_hash; private words by (address space, address). See docs/linux-abi.md. */
+/* Waiters hang in hashed buckets keyed like Linux futex_hash; private words by (address space, address). See docs/kernel/linux-abi.md. */
 
 #define FUTEX_COMMAND_MASK     0x7F
 #define FUTEX_BUCKET_BITS      8
@@ -300,7 +300,7 @@ static int64_t sys_futex(uint64_t address, uint64_t operation, uint64_t value,
     }
 }
 
-/* ── futex_waitv (Linux 5.16): one thread waits on up to 128 words; see docs/linux-abi.md ("futex_waitv"). ── */
+/* ── futex_waitv (Linux 5.16): one thread waits on up to 128 words; see docs/kernel/linux-abi.md ("futex_waitv"). ── */
 
 /* Linux futex_parse_waitv: only 32-bit words; NUMA and MPOL hints are accepted (one node). */
 static int waitv_parse(futex_waiter_t *waiters, uint32_t *expected, uint64_t user_vector, uint32_t count) {

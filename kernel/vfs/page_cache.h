@@ -1,4 +1,4 @@
-/* kernel/vfs/page_cache.h — page cache for disk file contents, shared by private mappings (see docs/memory.md). */
+/* kernel/vfs/page_cache.h — page cache for disk file contents, shared by private mappings (see docs/kernel/memory.md). */
 #pragma once
 #include <stdint.h>
 #include "vfs.h"
@@ -7,7 +7,7 @@ struct reclaim_scope;
 
 /* vnode_ops.read_page for disk filesystems: the cached page with a reference for the caller, 0 when out of memory. */
 uint64_t page_cache_read_page(vnode_t *vnode, uint64_t page_index);
-/* vnode_ops.page: the same page for MAP_SHARED; msync and munmap write it back (docs/filesystems.md#durability). */
+/* vnode_ops.page: the same page for MAP_SHARED; msync and munmap write it back (docs/kernel/filesystems.md#durability). */
 uint64_t page_cache_shared_page(vnode_t *vnode, uint64_t page_index);
 /* vfs_write copies what it wrote into cached pages, so mappings and later reads see it. */
 void     page_cache_write_through(vnode_t *vnode, uint64_t offset, const void *buffer, uint64_t length);

@@ -1,4 +1,4 @@
-/* kernel/net/ipv6/addrconf.h — IPv6 addresses per interface: SLAAC (RFC 4862) with RFC 7217 stable and RFC 8981 temporary addresses, DAD, source selection (RFC 6724) (see docs/network-stack.md, "IPv6"). */
+/* kernel/net/ipv6/addrconf.h — IPv6 addresses per interface: SLAAC (RFC 4862) with RFC 7217 stable and RFC 8981 temporary addresses, DAD, source selection (RFC 6724) (see docs/kernel/network-stack.md, "IPv6"). */
 #pragma once
 #include "net/core/net.h"
 #include "net/core/network_interface.h"

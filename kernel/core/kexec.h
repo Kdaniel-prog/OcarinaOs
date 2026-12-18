@@ -1,4 +1,4 @@
-/* kernel/core/kexec.h — load a new kernel image and jump into it without firmware, Linux kexec_load (see docs/crash-capture.md). */
+/* kernel/core/kexec.h — load a new kernel image and jump into it without firmware, Linux kexec_load (see docs/kernel/crash-capture.md). */
 #pragma once
 #include <stdint.h>
 

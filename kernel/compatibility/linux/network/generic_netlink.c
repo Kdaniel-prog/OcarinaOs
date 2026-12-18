@@ -1,4 +1,4 @@
-/* kernel/compatibility/linux/network/generic_netlink.c — NETLINK_GENERIC: family registry, request dispatch and the nlctrl controller (see docs/linux-abi.md, "Netlink"). */
+/* kernel/compatibility/linux/network/generic_netlink.c — NETLINK_GENERIC: family registry, request dispatch and the nlctrl controller (see docs/kernel/linux-abi.md, "Netlink"). */
 #include "generic_netlink.h"
 #include "compatibility/linux/process/task.h"
 #include "net/core/net.h"

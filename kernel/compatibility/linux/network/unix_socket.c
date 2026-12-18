@@ -1,4 +1,4 @@
-/* AF_UNIX sockets (heap-allocated) and path namespace; see docs/linux-abi.md. */
+/* AF_UNIX sockets (heap-allocated) and path namespace; see docs/kernel/linux-abi.md. */
 #include "unix_socket.h"
 #include "hal/platform/serial.h"
 #include "compatibility/linux/file/fd.h"
