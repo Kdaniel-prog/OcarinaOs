@@ -80,8 +80,11 @@ the faulting space holds the last reference. `CR0.WP` is set, so a syscall writi
 Private file mappings (ELF segments, shared libraries) map whole file pages read-only and copy-on-write from
 `vnode_ops.read_page`: the boot-module page for glibc in `/lib`, the ramfs page, or the page cache for ext4/FAT, so
 every process shares one copy until it writes (see [memory.md](memory.md#user-memory-copy-on-write-and-the-page-cache)).
+### Futexes
 Futex waiters on private memory are keyed by (address space, virtual address), because copy-on-write moves the page;
-on shared memory by physical address. A key hashes (Fibonacci hashing) to one of 256 buckets, each a FIFO list with its
+on shared memory by physical address. A call with `FUTEX_PRIVATE_FLAG` (`FUTEX2_PRIVATE` in `futex_waitv`) is keyed
+by (address space, address) at once, with no region lookup, like Linux `get_futex_key`; glibc's mutexes and condition
+variables use it. A key hashes (Fibonacci hashing) to one of 256 buckets, each a FIFO list with its
 own spinlock; requeue takes both bucket locks in address order. `FUTEX_WAKE_OP` changes the second word with a
 `lock cmpxchg` loop on user memory and decodes its argument like Linux: 12-bit operand and comparison argument
 sign-extended, an `OPARG_SHIFT` shift above 31 masked to 5 bits, an unknown operation or comparison `-ENOSYS`.
@@ -90,6 +93,16 @@ sign-extended, an `OPARG_SHIFT` shift above 31 masked to 5 bits, an unknown oper
 `FUTEX_WAKE` on any word wakes the thread; it returns the index of a woken word, `EAGAIN` when a word no longer holds
 its value, `ETIMEDOUT` at the absolute `CLOCK_MONOTONIC` or `CLOCK_REALTIME` deadline (nanosecond precision) and
 `ERESTARTSYS` on a signal, like Linux `futex_wait_multiple`.
+**Without the kernel lock.** `futex` and `futex_waitv` run on every CPU at once ([scheduler.md](scheduler.md#lock-free-system-calls)):
+- A waiter joins its bucket before it reads the word (Linux `futex_wait_setup` order). A waker changes the word first
+  and then takes the bucket lock, so it either finds the waiter or ran before it queued, and then the waiter reads the
+  new value and returns `EAGAIN`.
+- `FUTEX_CMP_REQUEUE` compares the word under both bucket locks, with interrupts off so a fault fails instead of
+  sleeping (Linux `futex_get_value_locked`); a fault there is resolved with the locks dropped and the call runs again.
+- A woken waiter's `bucket` pointer is cleared last, after `sched_wake`; `futex_waiter_unqueue` waits on the bucket
+  lock while it is set, so the woken thread cannot return and exit while the waker still uses it (Linux `wake_q`).
+- A wake or requeue that meets a priority-inheritance waiter returns `-EINVAL`, as on Linux. The priority-inheritance
+  commands still take the kernel lock, which guards their `futex_pi_state_t` lists.
 
 **Priority-inheritance futexes** (glibc `PTHREAD_PRIO_INHERIT` mutexes, PipeWire). The word holds the owner's TID,
 `FUTEX_WAITERS` and `FUTEX_OWNER_DIED`, as on Linux. A contended word gets a `futex_pi_state_t` (Linux

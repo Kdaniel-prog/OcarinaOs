@@ -36,22 +36,32 @@ have spinlocks).
 Cost: the calls that take it are serialized, and a contended call sleeps until the lock is handed over. Pure user-mode
 work scales: the step-10 test measures about 3.6 CPUs of work from 4 threads.
 
+### Kicking a thread
 A thread running in user mode notices a signal, stop, kill or freeze only when it enters the kernel. The sender calls
 `linux_thread_kick` (Linux `signal_wake_up`): a sleeping thread is woken, and a thread running on another CPU gets a
 reschedule IPI, whose return path delivers the work. Without it a CPU with no timer tick (tickless) could run a
 stopped process's thread on.
 
+A thread sleeps without the kernel lock in `futex`, `nanosleep` and `clock_nanosleep`, so a sender and a sleeper can
+meet on two CPUs. `linux_sleep_until` stores `sleeping = 1` before it checks for signals, and `linux_thread_kick` puts
+a full fence between the sender's store (the pending signal, the stop) and its read of `sleeping`: either the sleeper
+sees the signal, or the sender sees `sleeping` and wakes it. A wake that comes before the sleeper blocks leaves the
+wake-up permit (`wakeup_pending`), so the block returns at once.
+
 ### Lock-free system calls
 The calls in `lock_free_syscalls[]` (`kernel/compatibility/linux/syscall.c`) run on every CPU at once, each with the
 locking listed here. Step 10 checks it: 4 threads must make at least 2.5 times the `gettid` calls of one thread
-(`OCARINA-SCHED-SYSCALL-SCALING`; under the kernel lock they make about the same number). It counts `gettid`, not
-`clock_gettime`, because an HPET read is an emulated device access that takes QEMU's own global lock.
+(`OCARINA-SCHED-SYSCALL-SCALING`; under the kernel lock they make about the same number), and the same for futex
+wakes on a private word (`OCARINA-SCHED-FUTEX-SCALING`). It counts `gettid`, not `clock_gettime`, because an HPET
+read is an emulated device access that takes QEMU's own global lock.
 
 | Calls | Their own locking |
 |-------|-------------------|
 | `clock_gettime`, `clock_getres`, `gettimeofday`, `time` | `clock_lock` (a leaf spinlock in `system/time.c`) guards the NTP state and the time zone; `adjtimex`, `clock_settime` and `settimeofday` change them under it. `CLOCK_PROCESS_CPUTIME_ID` walks the thread list, so it takes the kernel lock |
 | `getpid`, `gettid`, `getcpu` | read the caller's own process and thread |
 | `sched_yield` | the run queue locks |
+| `nanosleep`, `clock_nanosleep` | none: the sleep publishes `sleeping` first ("Kicking a thread") |
+| `futex`, `futex_waitv`, `set_robust_list` | a spinlock per hash bucket; a shared word's key reads the region tree under the address-space lock (shared). The priority-inheritance commands take the kernel lock (linux-abi.md, "Futexes") |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
@@ -61,13 +71,15 @@ Rules for a lock-free call:
   low-memory fault takes the kernel lock for itself (`kernel_fault_on_user_memory`). With interrupts off and no kernel
   lock the fault fails with `-EFAULT`, like Linux's `pagefault_disable`.
 - **Slow cases:** a call may take the kernel lock for a rare case; the return path drops it.
+- **Restarts:** a lock-free call that returns `-EINTR`, `-ERESTARTSYS` or `-ERESTARTNOINTR` always takes the normal
+  return path, which restarts it or delivers the signal.
 
 ### Removing the kernel lock (KLOCK-1)
 Each stage moves a group of calls to their own locks, keeps `make test` green and extends the scaling check:
 1. ✅ Dispatch per call, lock-free time and identity calls, `clock_lock`, the step-10 scaling check.
 2. A vDSO: `clock_gettime`, `gettimeofday`, `time` and `getcpu` without entering the kernel.
-3. Sleeping without the lock (`nanosleep`, `clock_nanosleep`): the sleeper publishes `sleeping` before it checks for
-   signals, and the sender wakes it after it publishes the signal. Then futex with hashed bucket spinlocks.
+3. ✅ Sleeping without the lock (`nanosleep`, `clock_nanosleep`) and futex with hashed bucket spinlocks; a woken
+   waiter's bucket pointer clears last, so it cannot exit while `sched_wake` still uses it (Linux `wake_q`).
 4. ✅ Memory: a sleeping reader-writer lock per address space (docs/kernel/memory.md, "Address-space lock"). Anonymous,
    copy-on-write and device-memory page faults run without the kernel lock on every CPU at once; step 10 checks that 4
    threads fault at least twice the pages per second of one (`OCARINA-SCHED-FAULT-SCALING`). `mmap` and the other

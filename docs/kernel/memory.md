@@ -339,8 +339,8 @@ Rules under the shared lock:
 - **With the kernel lock** (`address_space_handle_fault`): file pages, swap entries, low memory, and a fault below
   every region, which may grow a stack and so takes the lock exclusively. Swap and the page cache still rely on the
   kernel lock.
-- Region lookups outside `address_space.c` (procfs, `madvise` checks, futex keys) run under the kernel lock, which
-  every change to the tree also holds. Page-table walks that only count (`address_space_usage` for the OOM score)
+- Region lookups outside `address_space.c` hold the kernel lock (procfs, `madvise` checks) or the space shared (futex
+  keys); every change to the tree holds both. Page-table walks that only count (`address_space_usage` for the OOM score)
   take no lock: they read PTEs once and tables are never freed while the space lives.
 
 ## Limits
