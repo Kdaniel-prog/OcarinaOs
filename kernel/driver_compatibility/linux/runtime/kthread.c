@@ -64,7 +64,7 @@ struct task_struct *kthread_create_on_node(int (*function)(void *data), void *da
         return ERR_PTR(-ENOMEM);
     }
     task->worker_private = kthread;
-    WRITE_ONCE(task->__state, TASK_UNINTERRUPTIBLE);   // the kernel lock keeps the new thread from running before this
+    WRITE_ONCE(task->__state, TASK_UNINTERRUPTIBLE);   // the Linux lock keeps the new thread from running before this
     return task;
 }
 

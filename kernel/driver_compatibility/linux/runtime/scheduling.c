@@ -19,7 +19,7 @@
 
 #define RWSEM_WRITER_HOLDS (-1L)
 
-/* Linux's x86 per-CPU "current"; with CONFIG_SMP=n it is a plain variable the kernel lock owner sets. */
+/* Linux's x86 per-CPU "current"; with CONFIG_SMP=n it is a plain variable the Linux lock owner sets. */
 DEFINE_PER_CPU_CACHE_HOT(struct task_struct *, current_task);
 DEFINE_PER_CPU_CACHE_HOT(int, __preempt_count);
 struct cpumask __cpu_possible_mask = { CPU_BITS_CPU0 };
@@ -36,9 +36,9 @@ struct shim_task {
     unsigned long      kernel_buffer_length;
 };
 
-static struct shim_task *spare_task;   /* the kernel lock serializes every use */
+static struct shim_task *spare_task;   /* the Linux lock serializes every use */
 
-/* A sleeper on a mutex, rwsem or completion; the kernel lock makes check-then-sleep atomic. */
+/* A sleeper on a mutex, rwsem or completion; the Linux lock makes check-then-sleep atomic. */
 struct shim_waiter {
     struct list_head    entry;
     struct task_struct *task;
@@ -148,11 +148,14 @@ static struct task_struct *temporary_task_take(void)
 
 struct task_struct *linux_compatibility_call_enter(void)
 {
+    linux_compatibility_lock();
     struct task_struct *task = linux_compatibility_thread_task();
     if (!task)
         task = temporary_task_take();
-    if (!task)
+    if (!task) {
+        linux_compatibility_unlock();
         return NULL;
+    }
     shim_task_of(task)->call_depth++;
     this_cpu_write(current_task, task);
     return task;
@@ -161,15 +164,16 @@ struct task_struct *linux_compatibility_call_enter(void)
 void linux_compatibility_call_leave(struct task_struct *task)
 {
     struct shim_task *shim = shim_task_of(task);
-    if (--shim->call_depth || !shim->temporary)
-        return;
-    this_cpu_write(current_task, NULL);
-    linux_compatibility_thread_set_task(NULL);
-    shim->task.__state = TASK_RUNNING;
-    if (spare_task)
-        temporary_task_free(shim);
-    else
-        spare_task = shim;
+    if (!--shim->call_depth && shim->temporary) {
+        this_cpu_write(current_task, NULL);
+        linux_compatibility_thread_set_task(NULL);
+        shim->task.__state = TASK_RUNNING;
+        if (spare_task)
+            temporary_task_free(shim);
+        else
+            spare_task = shim;
+    }
+    linux_compatibility_unlock();
 }
 
 void linux_compatibility_kernel_buffer_set(void *buffer, unsigned long length)
@@ -210,7 +214,7 @@ struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument)
     return &shim->task;
 }
 
-/* Gives up the kernel lock until woken or until wake_tick (0 = none); "current" is ours again afterwards. */
+/* Gives up the Linux lock until woken or until wake_tick (0 = none); "current" is ours again afterwards. */
 static void task_block(unsigned long wake_tick)
 {
     WARN_ONCE(preempt_count(), "BUG: scheduling while atomic: %s/0x%08x\n", current->comm, preempt_count());
@@ -616,7 +620,7 @@ int atomic_dec_and_mutex_lock(atomic_t *count, struct mutex *lock)
     return 0;
 }
 
-/* Buffer reservation locks serialize on the same kernel lock as mutex_trylock and shim_wait. */
+/* Buffer reservation locks serialize on the same Linux lock as mutex_trylock and shim_wait. */
 int ww_mutex_trylock(struct ww_mutex *lock, struct ww_acquire_ctx *context)
 {
     if (!mutex_trylock(&lock->base))

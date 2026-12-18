@@ -83,7 +83,7 @@ void hrtimer_start_range_ns(struct hrtimer *timer, ktime_t expires, u64 slack, c
     linux_compatibility_event_thread_wake();
 }
 
-/* Callbacks run on the event thread under the kernel lock, so none is mid-flight while the caller runs. */
+/* Callbacks run on the event thread under the Linux lock, so none is mid-flight while the caller runs. */
 int hrtimer_try_to_cancel(struct hrtimer *timer)
 {
     bool was_queued = timer->state & HRTIMER_STATE_ENQUEUED;

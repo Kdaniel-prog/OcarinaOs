@@ -100,29 +100,39 @@ OcarinaOs objects (`kernel_bridge_files.c`):
   only `migrate_disable()` reads it, and Linux code never migrates here.
 - The output goes to `third_party/linux/build/`, ignored by git.
 
-### Threads and the kernel lock
-- Linux code assumes `CONFIG_SMP=n`: per-CPU data is a plain variable, spinlocks compile to nothing and `current` is
-  the per-CPU `current_task`.
-- That holds on the SMP kernel because Linux code runs only in kernel threads, and kernel code runs under the
-  **kernel lock** and is not preemptible ([scheduler.md](../kernel/scheduler.md)). A Linux thread gives the lock up only when
-  it blocks or yields, and sets `current_task` again when it runs.
-- Every kernel thread that runs Linux code has a `task_struct`: shim threads get theirs when they start, and a kernel
-  thread that calls in (the network thread transmitting on a Wi-Fi netdev) gets one on its first call, and a user
-  thread gets a temporary one for the length of the call (`linux_compatibility_call_enter`). The bridge
-  keeps it in `thread_t.linux_compatibility_task`; `linux_compatibility_current_refresh()` sets `current` from it on
-  every entry point and after bridge calls that may sleep (VFS reads for firmware).
+### Threads and the Linux lock
+- Linux code assumes `CONFIG_SMP=n`: per-CPU data (`current`, `__preempt_count`, the radix-tree preload pool) is one
+  plain variable, spinlocks compile to `preempt_disable` and RCU readers only disable preemption.
+- That holds on the SMP kernel because Linux code runs on **one CPU at a time, under the shim's own Linux lock**
+  (`linux_compatibility_lock` in `kernel_bridge.c`), never because of the kernel lock. The Linux lock is a sleeping
+  FIFO lock (`kernel/lib/locks/sleep_lock.h`), recursive per thread:
+  - shim threads take it before their first Linux instruction and keep it while they run;
+  - every other thread takes it in `linux_compatibility_call_enter` (a user thread in a DRM ioctl, the network thread
+    transmitting on a Wi-Fi netdev) and drops it in `linux_compatibility_call_leave`;
+  - it is dropped, at every depth, whenever a Linux thread sleeps or yields (`linux_compatibility_thread_block`,
+    `_yield`, firmware reads from disk) and taken back before Linux code continues, like the kernel lock across
+    `schedule()`.
+- So the shim does not depend on the kernel lock: an entry from a system call that runs without the kernel lock (a
+  `lock_free` file, KLOCK-1) is as safe as one under it. Shim threads still hold the kernel lock as every kernel thread
+  does, because bridge services they call (VFS, `kernel/net`) still need it. Lock order: the kernel lock, then the
+  Linux lock; a thread that holds the Linux lock and waits for the kernel lock cannot deadlock, because a kernel lock
+  owner that waits for the Linux lock sleeps, and sleeping hands the kernel lock on.
+- Interrupt handlers never run Linux code: the bridge's routine only marks the line and wakes its `irq` thread.
+- Every thread that runs Linux code has a `task_struct`: shim threads get theirs when they start, a kernel thread that
+  calls in gets one on its first call, and a user thread gets a temporary one for the length of the call. The bridge
+  keeps it in `thread_t.linux_compatibility_task`; `linux_compatibility_current_refresh()` sets `current` from it after
+  every reacquisition of the Linux lock.
 - Shim threads have no fixed limit; each is a kernel process of its own, which the kernel services thread frees when
   the thread ends. Blocking with a non-zero preempt count (inside a spinlock, RCU read section or with bottom
   halves off) prints `BUG: scheduling while atomic` once.
-- `wake_up_process` always wakes the thread, even when its state already reads `TASK_RUNNING`: on another CPU the
-  sleeper's state store may not be visible yet, and the scheduler's wake permit makes the extra wake harmless. The
-  shim's own sleepers set their state with `linux_compatibility_set_current_state`, which adds the full barrier that
-  `set_current_state` lacks with `CONFIG_SMP=n`.
-- So "check a condition, then sleep" cannot race with a waker, and mutexes, rwsems, completions and wait queues need
-  no extra locking. A wake that arrives before the thread blocks is kept by the scheduler's wake permit.
+- `wake_up_process` always wakes the thread, even when its state already reads `TASK_RUNNING`: the scheduler's wake
+  permit makes the extra wake harmless, and a wake that arrives before the thread blocks is kept. So "check a
+  condition, then sleep" under the Linux lock cannot race with a waker, and mutexes, rwsems, completions, wait queues,
+  `ww_mutex` and SRCU need no lock of their own.
 - Sleeps with a timeout (`schedule_timeout`, `msleep`, the `linux-events` thread waiting for the next `timer_list`)
   block in `sched_block_current` with a nanosecond deadline, which arms a kernel timer event. Nothing polls.
-- When the kernel lock is split per subsystem, the shim needs its own lock with the same rules.
+- Linux code running on several CPUs at once needs `CONFIG_SMP=y`: real per-CPU areas, ticket spinlocks and tree RCU.
+  That is ticket SHIM-SMP in the backlog; until then the Linux lock is the shim's one lock.
 
 ### Symbol isolation
 - The shim and upstream objects are linked into one relocatable `third_party/linux/build/linux.o`
@@ -208,8 +218,8 @@ OcarinaOs objects (`kernel_bridge_files.c`):
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `kernel/hal/bus/pci` | Legacy config space only. Extended capabilities (≥ 0x100) report "absent" until H1 brings ECAM. |
 | `pci_alloc_irq_vectors`, `request_irq` | `pci_attach_interrupt_without_msix` (MSI, else INTx) | `CONFIG_PCI_MSI=n`, so drivers ask for INTx; `pdev->irq` is `32 + device index`. See "Interrupts". |
 | `task_struct`, `kthread`-style tasks, `current`, `schedule`, `wake_up_process` | `process_create(PERSONALITY_KERNEL)` + `thread_create` (every kernel stack is 16 KiB with a guard page below, as Linux drivers expect; never DMA from a stack buffer) | A per-thread table in the bridge maps the scheduler thread to its `task_struct`. |
-| `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler, under the kernel lock | `wait_event` is upstream's macro; the shim implements `prepare_to_wait_event`, `__wake_up` and the sleeping locks. |
-| `spinlock_t`, `rwlock_t` | upstream `CONFIG_SMP=n` versions | They only disable preemption/interrupts; the kernel lock gives the mutual exclusion. |
+| `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler, under the Linux lock | `wait_event` is upstream's macro; the shim implements `prepare_to_wait_event`, `__wake_up` and the sleeping locks. |
+| `spinlock_t`, `rwlock_t` | upstream `CONFIG_SMP=n` versions | They only disable preemption/interrupts; the Linux lock gives the mutual exclusion. |
 | RCU | `CONFIG_TINY_RCU`; `call_rcu` callbacks run on `linux-events` | Readers never sleep and no other Linux code runs while one is inside a read-side section, so `synchronize_rcu()` returns at once. |
 | `jiffies`, `HZ`, `msleep`, `schedule_timeout`, `timer_list` | `tick_count` (10 ms units, derived from the system clock) | A pending timer owns a node in an expiry-ordered `timerqueue` (O(log n) add and delete, O(1) earliest); `linux-events` runs the expired ones and sleeps until the earliest with one kernel timer event (`kernel/sched/timer.c`). Callbacks run on the `linux-events` thread. |
 | `hrtimer`, `ktime_get*` | upstream `lib/timerqueue.c` on `linux-events`; `system_timer_nanoseconds` | Callbacks run at tick resolution (10 ms), enough for beacons (102.4 ms). Boot time = monotonic time; real time adds the CMOS offset. |
@@ -233,7 +243,7 @@ OcarinaOs objects (`kernel_bridge_files.c`):
 - `request_threaded_irq` attaches the device's real interrupt through the bridge with
   `pci_attach_interrupt_without_msix`: MSI if the device has it, else INTx through the IOAPIC.
   MSI-X is never chosen, because the Linux driver (built with `CONFIG_PCI_MSI=n`) does not program its vectors.
-- The handler needs the kernel lock, so it cannot run in interrupt context. The bridge's interrupt routine only marks
+- The handler needs the Linux lock, so it cannot run in interrupt context. The bridge's interrupt routine only marks
   the line pending and wakes the line's own `irq` thread, which runs the handler and the threaded handler. A threaded
   handler that sleeps therefore stalls no timer, tasklet or other interrupt line.
 - `free_irq` and `disable_irq` wait for the handler pass that is running (`synchronize_irq`). `free_irq` first marks
@@ -505,7 +515,7 @@ framebuffer.
 - DMA is identity-mapped. Masks below 32 bits are refused. There is no IOMMU and no bounce buffering.
 - `iounmap` leaves the mapping in place.
 - Each workqueue has one worker. Uevents are accepted and dropped.
-- Linux code runs on one CPU at a time (the kernel lock), even on an SMP machine.
+- Linux code runs on one CPU at a time (the Linux lock; SHIM-SMP lifts it), even on an SMP machine.
 - `unmap_mapping_range` forgets recorded frames, but PTEs already in a process stay until it unmaps them.
   Mappings ask for write-combining but get write-back pages, and `set_pages_array_wc` keeps the direct map write-back:
   fine for virtio-gpu, where the host reads guest RAM, but a real GPU's VRAM aperture and scanout buffers need it (GPU-2).

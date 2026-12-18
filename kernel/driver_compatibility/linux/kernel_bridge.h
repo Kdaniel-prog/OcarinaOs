@@ -57,7 +57,10 @@ void         *linux_compatibility_thread_current(void);
 /* The Linux task the calling thread runs as, NULL for a kernel thread that never entered Linux code. */
 void         *linux_compatibility_thread_task(void);
 void          linux_compatibility_thread_set_task(void *task);
-/* Sleeps until woken or until tick wake_tick (0 = none); the kernel lock is dropped meanwhile, so other Linux code runs. */
+/* The Linux lock: held while Linux code runs, recursive per thread; shim threads hold it from their start. */
+void          linux_compatibility_lock(void);
+void          linux_compatibility_unlock(void);
+/* Sleeps until woken or until tick wake_tick (0 = none); the Linux lock is dropped meanwhile, so other Linux code runs. */
 void          linux_compatibility_thread_block(unsigned long wake_tick);
 void          linux_compatibility_thread_wake(void *thread);
 void          linux_compatibility_thread_yield(void);

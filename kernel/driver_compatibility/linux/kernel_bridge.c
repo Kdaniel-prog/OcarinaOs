@@ -14,6 +14,7 @@
 #include "hal/cpu/spinlock.h"
 #include "sched/sched.h"
 #include "sched/process.h"
+#include "lib/locks/sleep_lock.h"
 #include "vfs/vfs.h"
 #include "net/core/network_interface.h"
 #include "compatibility/linux/network/netlink/generic_netlink.h"
@@ -183,8 +184,47 @@ long linux_compatibility_realtime_offset_nanoseconds(void) {
 #pragma weak linux_compatibility_task_main
 void linux_compatibility_task_main(void *task);
 
+/* Linux code runs on one CPU at a time under this lock, not the kernel lock (docs/drivers/linux-driver-compatibility.md, "Threads and the Linux lock"). */
+static sleep_lock_t linux_lock = SLEEP_LOCK_INITIALIZER;
+static thread_t    *linux_lock_owner;   /* read without the lock only to compare with the caller */
+static uint32_t     linux_lock_depth;
+
+void linux_compatibility_lock(void) {
+    thread_t *self = sched_current();
+    if (__atomic_load_n(&linux_lock_owner, __ATOMIC_RELAXED) == self) {
+        linux_lock_depth++;
+        return;
+    }
+    sleep_lock_acquire(&linux_lock);
+    __atomic_store_n(&linux_lock_owner, self, __ATOMIC_RELAXED);
+    linux_lock_depth = 1;
+}
+
+void linux_compatibility_unlock(void) {
+    if (--linux_lock_depth) return;
+    __atomic_store_n(&linux_lock_owner, (thread_t *)0, __ATOMIC_RELAXED);
+    sleep_lock_release(&linux_lock);
+}
+
+/* Drops every level the caller holds, for a sleep; returns them for linux_lock_restore. */
+static uint32_t linux_lock_drop(void) {
+    if (__atomic_load_n(&linux_lock_owner, __ATOMIC_RELAXED) != sched_current()) return 0;
+    uint32_t depth = linux_lock_depth;
+    linux_lock_depth = 1;
+    linux_compatibility_unlock();
+    return depth;
+}
+
+static void linux_lock_restore(uint32_t depth) {
+    if (!depth) return;
+    linux_compatibility_lock();
+    linux_lock_depth = depth;
+}
+
 static void driver_thread_trampoline(void) {
+    linux_compatibility_lock();
     linux_compatibility_task_main(sched_current()->linux_compatibility_task);
+    linux_compatibility_unlock();
     thread_exit();   // the kernel services thread frees the thread and its process
 }
 
@@ -209,7 +249,9 @@ void linux_compatibility_thread_set_task(void *task) { sched_current()->linux_co
 
 /* Callers re-check their condition: the scheduler may return early, and a wake before the block is kept (docs/kernel/scheduler.md). */
 void linux_compatibility_thread_block(unsigned long wake_tick) {
+    uint32_t depth = linux_lock_drop();
     sched_block_current(wake_tick ? wake_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK : 0);
+    linux_lock_restore(depth);
 }
 
 void linux_compatibility_thread_wake(void *thread) {
@@ -217,7 +259,9 @@ void linux_compatibility_thread_wake(void *thread) {
 }
 
 void linux_compatibility_thread_yield(void) {
+    uint32_t depth = linux_lock_drop();
     sched_yield();
+    linux_lock_restore(depth);
 }
 
 void linux_compatibility_thread_set_nice(void *thread, int nice) {
@@ -270,7 +314,7 @@ static void linux_interrupt_set_intx_disable(int index, int disabled) {
     pci_configuration_write16(device, PCI_OFFSET_COMMAND_REGISTER, command);
 }
 
-/* The Linux handler needs the kernel lock, so it runs later on the shim's event thread; a level-triggered INTx is quieted meanwhile. */
+/* The Linux handler needs the Linux lock, so it runs later on its line's irq thread; a level-triggered INTx is quieted meanwhile. */
 static void linux_interrupt_dispatch(void *slot) {
     linux_interrupt_t *interrupt = slot;
     int index = (int)(interrupt - linux_interrupts);
@@ -323,7 +367,9 @@ long linux_compatibility_firmware_size(const char *path) {
 int linux_compatibility_firmware_read(const char *path, void *buffer, unsigned long size) {
     vnode_t *file;
     if (vfs_lookup(path, &file) != 0) return 0;
+    uint32_t depth = linux_lock_drop();   // a disk read may sleep long; other Linux code runs meanwhile
     int64_t bytes_read = vfs_read(file, buffer, 0, size);
+    linux_lock_restore(depth);
     vnode_release(file);
     return bytes_read == (int64_t)size;
 }
