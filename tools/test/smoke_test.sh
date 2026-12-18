@@ -65,6 +65,7 @@ uefi_checks=(
 hardware_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization (q35)"
     "[ACPI] MADT: 4 CPUs|ACPI: MADT lists 4 CPUs"
+    "OCARINA-NT-RACES-OK|NT: two wintest processes open, read and close one file 2000 times at once, without the kernel lock"
     "[APIC] IOAPIC routing active|IOAPIC replaces the 8259 PIC"
     "[TIMER] tickless: no periodic tick on idle CPUs|one-shot LAPIC timer, no periodic tick when idle"
     "[IDLE] states: C1 (ACPI HLT)|idle driver: ACPI C-states, HLT when there is no _CST"
@@ -919,6 +920,7 @@ expect_no_crash "$work_directory/uefi.log" "no CPU exception (UEFI)"
 
 echo "== 4. Hardware boot (q35, 4 CPUs, USB, NVMe, AHCI, virtio-blk, virtio-net, RTL8139, e1000e, HD Audio)"
 report_checks "$work_directory/hardware.log" "${hardware_checks[@]}"
+expect_line_count "$work_directory/hardware.log" "OCARINA-NT-RACES-OK" 2 "NT: both wintest processes passed the race loop (4 CPUs)"
 expect_no_crash "$work_directory/hardware.log" "no CPU exception (q35)"
 
 echo "== 5. 3D graphics (virgl on virtio-vga-gl)"
