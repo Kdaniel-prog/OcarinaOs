@@ -49,16 +49,24 @@ static inline uint64_t pt_idx(uint64_t virt)    { return (virt >> 12) & 0x1FF; }
 
 // ── Get or create next-level page table ───────────────────────────────────────
 
-/* Page faults of one address space run on several CPUs at once: the first CPU to link a new table wins, the others
-   free theirs. Tables are freed only with the whole page map. */
-static uint64_t *get_or_create(uint64_t *table, uint64_t idx, uint64_t flags) {
+typedef enum { PTE_LOOKUP, PTE_CREATE, PTE_TRY_CREATE } pte_create_t;
+
+/* Faults of one space race here: the first CPU to link a table wins, the others free theirs; NULL without memory. */
+static uint64_t *link_table(uint64_t *table, uint64_t idx, uint64_t flags) {
     uint64_t entry = __atomic_load_n(&table[idx], __ATOMIC_ACQUIRE);
     if (entry & VMM_PRESENT) return phys_to_virt(entry & VMM_ADDRESS_MASK);
-    uint64_t *child = table_allocate_or_panic();
+    uint64_t *child = table_allocate();
+    if (!child) return NULL;
     uint64_t linked = virt_to_phys(child) | VMM_PRESENT | flags;
     if (__atomic_compare_exchange_n(&table[idx], &entry, linked, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return child;
     pmm_free((void *)virt_to_phys(child));
     return phys_to_virt(entry & VMM_ADDRESS_MASK);
+}
+
+static uint64_t *get_or_create(uint64_t *table, uint64_t idx, uint64_t flags) {
+    uint64_t *child = link_table(table, idx, flags);
+    if (child) return child;
+    kernel_panic("out of memory for a page table");
 }
 
 /* Only user-half tables carry the user bit, so no higher-half entry is ever reachable from ring 3. */
@@ -76,20 +84,25 @@ void vmm_map_page(pagemap_t *pml4_phys, uint64_t virt, uint64_t phys, uint64_t f
     pt[pt_idx(virt)] = (phys & VMM_ADDRESS_MASK) | VMM_PRESENT | flags;
 }
 
-uint64_t *vmm_get_pte(pagemap_t *pml4_phys, uint64_t virt, int create) {
+/* Walks to the PTE of virt; a missing table ends the walk, is created, or is tried (NULL without memory). */
+static uint64_t *pte_walk(pagemap_t *pml4_phys, uint64_t virt, pte_create_t create) {
     uint64_t *table = phys_to_virt((uint64_t)pml4_phys);
     uint64_t indices[3] = { pml4_idx(virt), pdpt_idx(virt), pd_idx(virt) };
-    for (int level = 0; level < 3; level++) {
+    for (int level = 0; level < 3 && table; level++) {
         uint64_t entry = __atomic_load_n(&table[indices[level]], __ATOMIC_ACQUIRE);
-        if (!(entry & VMM_PRESENT)) {
-            if (!create) return NULL;
-            table = get_or_create(table, indices[level], table_flags_for(virt));
-        } else {
-            table = phys_to_virt(entry & VMM_ADDRESS_MASK);
-        }
+        if (entry & VMM_PRESENT) table = phys_to_virt(entry & VMM_ADDRESS_MASK);
+        else if (create == PTE_LOOKUP) return NULL;
+        else if (create == PTE_CREATE) table = get_or_create(table, indices[level], table_flags_for(virt));
+        else table = link_table(table, indices[level], table_flags_for(virt));
     }
-    return &table[pt_idx(virt)];
+    return table ? &table[pt_idx(virt)] : NULL;
 }
+
+uint64_t *vmm_get_pte(pagemap_t *pml4_phys, uint64_t virt, int create) {
+    return pte_walk(pml4_phys, virt, create ? PTE_CREATE : PTE_LOOKUP);
+}
+
+uint64_t *vmm_try_create_pte(pagemap_t *pml4_phys, uint64_t virt) { return pte_walk(pml4_phys, virt, PTE_TRY_CREATE); }
 
 void vmm_unmap_page(pagemap_t *pml4_phys, uint64_t virt) {
     uint64_t *pml4 = phys_to_virt((uint64_t)pml4_phys);

@@ -1122,7 +1122,8 @@ static int fault_in_region(address_space_t *space, const page_fault_t *request, 
     if (denied) return denied;
     fault_context_t fault = { .space = space, .region = region, .page_address = page_down(request->address),
                               .write = request->write, .kernel_lock = (uint8_t)kernel_lock };
-    uint64_t *pte = vmm_get_pte(space->pagemap, fault.page_address, 1);
+    uint64_t *pte = vmm_try_create_pte(space->pagemap, fault.page_address);
+    if (!pte) return fault_without_memory(&fault);
     uint64_t entry = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
     if (swap_pte_is_entry(entry)) return kernel_lock ? swap_fault(&fault, entry) : FAULT_NEEDS_KERNEL_LOCK;
     if (entry & VMM_PRESENT) return present_page_fault(&fault, pte, entry);

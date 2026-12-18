@@ -241,6 +241,7 @@ scheduler_checks=(
     "[SCHED] self-test: interrupt flag kept per thread|no interrupt-flag leak across context switches"
     "OCARINA-SCHED-PARALLEL-OK|threads run on several CPUs at once (sched_getcpu)"
     "OCARINA-SCHED-SYSCALL-SCALING-OK|lock-free system calls: 4 threads make at least 2.5 times the gettid calls of one"
+    "OCARINA-SCHED-FAULT-SCALING-OK|page faults without the kernel lock: 4 threads fault at least 2 times the pages per second of one"
     "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"

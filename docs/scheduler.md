@@ -24,8 +24,10 @@ User code runs on all CPUs at once. Kernel code still runs under one **kernel lo
 first step that the Linux, Windows and macOS personalities need, because their tables (fd tables, pipes, sockets, VFS,
 address spaces, `kernel/compatibility/linux/process/wait.c`) have no locks of their own (the PMM, the heap's slab caches and the page cache
 have spinlocks).
-- Taken by `syscall_handle` for every system call that is not lock-free (below), at a CPU exception from ring 3 (`irq.asm`), when a new thread starts
-  (`sched_thread_start`) and when an interrupt from ring 3 has a signal to deliver (`sched_user_interrupt_return`).
+- Taken by `syscall_handle` for every system call that is not lock-free (below), at a CPU exception from ring 3 other
+  than a page fault (`irq.asm`), by a page fault the address-space lock cannot resolve alone (docs/memory.md,
+  "Address-space lock"), when a new thread starts (`sched_thread_start`) and when an interrupt from ring 3 has a
+  signal to deliver (`sched_user_interrupt_return`).
 - Dropped at every return to ring 3 (`trap_return` → `scheduler_return_to_user`, `linux_enter_userspace`).
 - It is a sleeping lock with FIFO hand-off: a waiter blocks, and the releaser makes the first waiter the owner before
   it wakes it. `schedule()` drops it across a context switch and takes it back afterwards with the same depth.
@@ -34,10 +36,16 @@ have spinlocks).
 Cost: the calls that take it are serialized, and a contended call sleeps until the lock is handed over. Pure user-mode
 work scales: the step-10 test measures about 3.6 CPUs of work from 4 threads.
 
+A thread running in user mode notices a signal, stop, kill or freeze only when it enters the kernel. The sender calls
+`linux_thread_kick` (Linux `signal_wake_up`): a sleeping thread is woken, and a thread running on another CPU gets a
+reschedule IPI, whose return path delivers the work. Without it a CPU with no timer tick (tickless) could run a
+stopped process's thread on.
+
 ### Lock-free system calls
 The calls in `lock_free_syscalls[]` (`kernel/compatibility/linux/syscall.c`) run on every CPU at once, each with the
-locking listed here. Step 10 checks it: 4 threads must make at least 2.5 times the `clock_gettime` calls of one thread
-(`OCARINA-SCHED-SYSCALL-SCALING`; under the kernel lock they make about the same number).
+locking listed here. Step 10 checks it: 4 threads must make at least 2.5 times the `gettid` calls of one thread
+(`OCARINA-SCHED-SYSCALL-SCALING`; under the kernel lock they make about the same number). It counts `gettid`, not
+`clock_gettime`, because an HPET read is an emulated device access that takes QEMU's own global lock.
 
 | Calls | Their own locking |
 |-------|-------------------|
@@ -49,8 +57,9 @@ Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
   work, a CPU-time limit or a bad register state waits; only then the call takes the kernel lock and runs the normal
   return path. A signal sent just after that check is delivered at the next kernel entry, as for a thread in user mode.
-- **Faults on user memory:** a lock-free call that faults in `copy_to_user` takes the kernel lock for the fault
-  (`kernel_fault_with_lock`), because demand paging and copy-on-write still run under it.
+- **Faults on user memory:** a fault in `copy_to_user` tries the address-space lock alone first; a file, swap or
+  low-memory fault takes the kernel lock for itself (`kernel_fault_on_user_memory`). With interrupts off and no kernel
+  lock the fault fails with `-EFAULT`, like Linux's `pagefault_disable`.
 - **Slow cases:** a call may take the kernel lock for a rare case; the return path drops it.
 
 ### Removing the kernel lock (KLOCK-1)
@@ -59,7 +68,10 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
 2. A vDSO: `clock_gettime`, `gettimeofday`, `time` and `getcpu` without entering the kernel.
 3. Sleeping without the lock (`nanosleep`, `clock_nanosleep`): the sleeper publishes `sleeping` before it checks for
    signals, and the sender wakes it after it publishes the signal. Then futex with hashed bucket spinlocks.
-4. Memory: a sleeping lock per address space for `mmap`, `munmap`, `mprotect` and page faults.
+4. ✅ Memory: a sleeping reader-writer lock per address space (docs/memory.md, "Address-space lock"). Anonymous,
+   copy-on-write and device-memory page faults run without the kernel lock on every CPU at once; step 10 checks that 4
+   threads fault at least twice the pages per second of one (`OCARINA-SCHED-FAULT-SCALING`). `mmap` and the other
+   calls that change the region tree still take the kernel lock too, until stage 5 makes the fd table safe.
 5. Files: a lock per fd table; pipes, eventfd, epoll, timerfd and sockets get a lock each.
 6. The VFS and the file systems: dentry cache, vnodes, mounts and the page cache.
 7. Device files: DRM, ALSA and evdev ioctls.
@@ -209,6 +221,10 @@ kernel reads the TSC, the HPET and the LAPIC timer at each edge, then the PIT is
   (`kernel/hal/platform/time/hpet.c`), otherwise the TSC anyway. Counts convert to nanoseconds with a 32.32 fixed-point factor.
 - `CLOCK_REALTIME` = monotonic + an offset read once from the CMOS RTC (`kernel/hal/platform/time/rtc.c`, BCD and 12-hour formats,
   read twice until two reads match).
+- CPU time uses `system_timer_cpu_clock()` (Linux `local_clock`): the TSC in nanoseconds, even when the HPET is the
+  clock source. It is only steady on one CPU, which is all CPU time needs: a run starts and is charged on the same
+  CPU. Every system call charges user and system time, and an HPET read is a slow device access (in QEMU it takes the
+  emulator's global lock), so with the HPET there the lock-free calls would not scale.
 - `tick_count` (10 ms units) is derived from the clock for older code (`linux_sleep`, poll and futex timeouts).
 - `system_timer_resynchronize()` re-reads the clock base and the RTC offset. Boot uses it; resume from suspend
   (PWR-6) must call it before threads run again.
@@ -275,7 +291,10 @@ and the thermal limits are in [drivers/platform.md](drivers/platform.md#cpu-freq
 ## Lock order
 Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
-   Then the filesystem **volume locks** and last the **block bounce-buffer lock** (all sleeping, thread context only).
+   Then an **address-space lock** (sleeping reader-writer, `kernel/lib/read_write_lock.h`; one space at a time, except
+   reclaim, which only try-locks the others), then the filesystem **volume locks** and last the **block bounce-buffer
+   lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
+   that takes only an address-space lock never waits for the kernel lock while it holds one.
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash).
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
