@@ -71,7 +71,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `futex`, `futex_waitv`, `set_robust_list` | a spinlock per hash bucket; a shared word's key reads the region tree under the address-space lock (shared). The priority-inheritance commands take the PI lock (linux-abi.md, "Futexes") |
 | `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64` | the descriptor lookup ("Files without the kernel lock"); then the file's own lock, or the kernel lock for a file whose operations are not `lock_free` |
 | `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set with `signal_mask_set` ("Process lock") |
-| `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
+| `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table takes the kernel lock, and so does a closed file's teardown unless its operations set `release_lock_free` ("Files without the kernel lock") |
 | `close_range` | the table held by a reference, each next descriptor found under its spinlock; `CLOSE_RANGE_UNSHARE` (and `unshare(CLONE_FILES)`) copies the table it holds by a reference and swaps `process->files` under `files_lock` only if no other thread swapped it first |
 | `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex, or the network stack's lock for AF_INET, AF_INET6 and AF_PACKET (network-stack.md, "Locking"). Netlink sockets take the kernel lock |
 | `open`, `openat`, `creat`, `stat`, `lstat`, `fstat`, `newfstatat`, `statx`, `access`, `faccessat`, `faccessat2`, `readlink`, `readlinkat`, `getcwd`, `lseek` | the VFS lock for the path walk, the cwd and ramfs nodes (filesystems.md, "Locking"); the operations of other filesystems and drivers (`open`, `stat` of an ext4 or procfs node) take the kernel lock for themselves. Permission checks read the calling thread's own credentials, which only that thread replaces |
@@ -114,20 +114,27 @@ Rules for a lock-free call:
 ### Files without the kernel lock
 - **Wait queues** (`linux_wait_queue_t`) have a spinlock taken with interrupts off; wake functions run under it, so
   they never sleep. An entry marked `needs_kernel_lock` (io_uring's poll hooks) is left to the services thread when the
-  waker does not hold the kernel lock: the whole queue is woken again there. A sleeper whose waker may run without the
+  waker does not hold the kernel lock; the services thread wakes the other entries without it and those entries in a
+  second pass under it. `linux_wait_queue_destroy` waits until a wake the services thread runs on that queue is over,
+  so a file released on another CPU never frees a queue under it. A sleeper whose waker may run without the
   kernel lock queues itself before it checks its condition (`linux_wait_queue_sleep_unless`, or a poll set).
-- **Descriptor lookups**: `fd_get_call_reference` reads `process->files` under `files_lock` (so `close_range`'s unshare
-  cannot free the table under it) and the slot under the table's spinlock, and takes a reference.
+- **Descriptor lookups**: `fd_get_current_reference` reads `process->files` under `files_lock` (so `close_range`'s unshare
+  cannot free the table under it) and the slot under the table's spinlock, and takes a reference; `fd_get_call_reference`
+  also takes the kernel lock for a file that is not `lock_free`. There is no lookup without a reference: code under the
+  kernel lock holds one too, because a close on another CPU may free a file without the kernel lock.
 - **Descriptor tables**: every slot and bitmap change runs under the table's spinlock; growing swaps the block while
-  also holding the kernel lock, so code under the kernel lock still reads the table with `fd_get` and no reference.
-  `close` and `dup` reference the table itself (`fd_table_current_reference`); `close` takes the kernel lock for POSIX
-  record locks only in a table that ever held one (`posix_locks_used`, set before the first lock like Linux's per-inode
-  `i_flctx` test; a fence pairs with `F_SETLK`'s check that the descriptor is still open), so a compositor's `flock`
-  on its socket lock file does not slow every other process's `close`.
-- **Open files and tables**: the reference counts are atomic, and the last reference is dropped only under the kernel
-  lock (Linux `refcount_dec_and_lock`). Code under the kernel lock that finds a file in a table may therefore still
-  retain it: no other CPU can free it meanwhile. The teardown (record locks, epoll interests, driver `release`) runs
-  under the kernel lock.
+  also holding the kernel lock, so code under the kernel lock may still walk the bitmap (`fd_next_open`).
+  `close` and `dup` reference the table itself (`fd_table_current_reference`); `close` takes the file-lock table lock
+  for POSIX record locks only in a table that ever held one (`posix_locks_used`, set before the first lock like Linux's
+  per-inode `i_flctx` test; a fence pairs with `F_SETLK`'s check that the descriptor is still open), so a compositor's
+  `flock` on its socket lock file does not slow every other process's `close`.
+- **Open files and tables**: the reference counts are atomic. A file whose operations set `release_lock_free` is torn
+  down by whoever drops its last reference, without the kernel lock: eventfd, timerfd, epoll, inotify, pipes, signalfd
+  and files on a `lock_free` filesystem or driver (ramfs, memfd, `/dev/shm`, evdev; the driver's `close` runs under its
+  operation lock). Every other file drops its last reference under the kernel lock (Linux `refcount_dec_and_lock`) and
+  is torn down there. The teardown's record locks (the file-lock table lock) and epoll interests (each instance's mutex
+  and the interest-list spinlock) have their own locks. A descriptor table's last reference is still dropped under the
+  kernel lock.
 - **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
   sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, inotify (the VFS lock), AF_UNIX sockets (a mutex per connection).
   Every other file takes the kernel lock in the lookup, until its stage converts it.
@@ -213,7 +220,8 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    the filesystem probes and the unmount write-back read and write the disk directly, outside any vnode operation.
    6c. ✅ The other file and filesystem calls (table above): referenced descriptor lookups, the getdents64 position lock,
    the file-lock table lock, inotify under the VFS lock, the timerfd settime lock, epoll_ctl's interest-list spinlock
-   and nesting lock, and close_range's unshare under `files_lock` (`OCARINA-SCHED-FILE-CALL-RACES`).
+   and nesting lock, close_range's unshare under `files_lock`, and the last release of the files whose
+   operations set `release_lock_free` ("Files without the kernel lock"; `CREATE-SCALING`) (`OCARINA-SCHED-FILE-CALL-RACES`).
 7. Device files: DRM and fbdev, ALSA, evdev, USB, block device files, Bluetooth sockets and netlink (the Wi-Fi shim).
    Each driver gets its own lock and its files become `lock_free`. Done: evdev.
 8. Memory reclaim: the reclaim thread and direct reclaim under their own lock, the rest of the page cache, the locked

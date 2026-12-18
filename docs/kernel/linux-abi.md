@@ -425,7 +425,8 @@ timeouts still count in 10 ms ticks.
   Adding an epoll file takes the nesting lock (Linux `epnested_mutex`) and checks for loops before it takes the
   instance's mutex; the check takes the mutexes of the nested instances parent first, the order of nested polls.
 - **Pipes** keep their 16 KiB ring under a sleeping mutex; `poll` reads the count without it. A write of at most
-  `PIPE_BUF` (4096) bytes goes in whole or waits for room, so it never interleaves with another writer's.
+  `PIPE_BUF` (4096) bytes goes in whole or waits for room, so it never interleaves with another writer's. The two ends'
+  last releases may run at once without the kernel lock; an atomic count of open ends lets only the second free the pipe.
 
 **Unifying with platform wait queues.** The platform `wait_queue_t` (`kernel/sched/sched.h`, see
 [drivers/platform.md](../drivers/platform.md)) checks a condition under its own spinlock and cannot time out or be
