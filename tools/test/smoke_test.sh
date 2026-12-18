@@ -180,7 +180,7 @@ abi_checks=(
     "OCARINA-NET-UDP-OK|network: UDP loopback, MSG_PEEK/TRUNC, sendmmsg/recvmmsg, ECONNREFUSED"
     "OCARINA-NET-DNS-OK|network: glibc getaddrinfo through a local DNS responder"
     "OCARINA-NET-TCP-OK|network: TCP loopback, 5% loss, half-close, refused connect, 64 MiB host echo"
-    "OCARINA-NET-TCP-THROUGHPUT-OK|network: 256 MiB over loopback reaches 10 MiB/s with an auto-tuned buffer, 1% loss costs under 3x"
+    "OCARINA-NET-TCP-THROUGHPUT-OK|network: 256 MiB over loopback reaches 10 MiB/s with an auto-tuned buffer, 1% loss costs under 2x and needs at most 4 retransmission timeouts (RACK-TLP)"
     "OCARINA-NET-CLOCK-OK|network time: clock_settime, settimeofday, adjtimex frequency and PLL, clock_adjtime"
     "OCARINA-NET-NETLINK-OK|network: AF_NETLINK route dumps, RTM_NEW/DEL ADDR and ROUTE, RTM_NEWLINK, RTM_NEWADDR notifications"
     "OCARINA-NET-IPV6-OK|network: IPv6 ping ::1 and the slirp router, UDP/TCP over ::1, dual stack and IPV6_V6ONLY, SLAAC fec0::/64 in getifaddrs, rtnetlink IPv6 addresses and routes"

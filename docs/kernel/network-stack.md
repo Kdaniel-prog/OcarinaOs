@@ -15,6 +15,7 @@ kernel/compatibility/linux/network/netlink/generic_netlink.c   NETLINK_GENERIC f
 kernel/net/tcp/tcp.c             TCP (RFC 9293) state machine, timers, options, SACK recovery
 kernel/net/tcp/congestion/tcp_cubic.c       CUBIC congestion avoidance (RFC 9438)
 kernel/net/tcp/tcp_ranges.c      sequence range sets: out-of-order data and the SACK scoreboard
+kernel/net/tcp/recovery/tcp_rack.c   RACK-TLP time-based loss detection and tail loss probes (RFC 8985)
 kernel/net/filter/firewall.c       packet filter chains at ingress, local in, forward and local out
 kernel/net/filter/conntrack/conntrack.c      connection tracking (5-tuple hash, TCP progress, Linux timeouts)
 kernel/compatibility/linux/network/netlink/firewall_netlink.c  ocarina_fw generic netlink family: rules and policies
@@ -91,9 +92,26 @@ ones with `IP_RECVERR` (glibc's resolver sets it). There is no error queue: `MSG
 - SACK (RFC 2018): out-of-order data is written straight into the receive ring at its offset, and a binary-searched set
   of up to 64 sequence ranges (`tcp_ranges.c`, allocated only while there is a hole) records what arrived. ACKs carry
   the block of the latest segment first, then the others from the highest down (3 blocks with timestamps, else 4).
-- Loss recovery is RFC 6675 with the same range set as the scoreboard: IsLost, SetPipe and all four NextSeg rules
-  (including the rescue retransmission). Fast recovery waits until everything sent before a timeout is acknowledged
-  (RFC 6675 5.1), and a timeout drops the scoreboard (RFC 2018 8). Peers without SACK get NewReno (RFC 6582).
+- Loss recovery is RFC 6675 with the same range set as the scoreboard: IsLost, SetPipe and NextSeg rules 1 to 3.
+  Fast recovery waits until everything sent before a timeout is acknowledged (RFC 6675 5.1), and a timeout drops the
+  scoreboard (RFC 2018 8). Peers without SACK get NewReno (RFC 6582).
+- Loss detection with SACK is also RACK-TLP (RFC 8985, `recovery/tcp_rack.c`), as Linux has it by default. Duplicate
+  ACK counting cannot see a loss when fewer than three segments follow it: a small window, the end of a burst, or
+  loopback's 64 KiB segments. Before RACK-TLP, 1% loss cost about one 200 ms RTO per lost segment there.
+  - RACK keeps one record per segment in flight, in a ring in sequence order (binary searched when a SACK arrives) that
+    is also linked in send-time order, like Linux's `tsorted_sent_queue`. The ring is allocated lazily and freed when
+    nothing is in flight.
+  - A segment counts as lost once a segment sent after it was delivered and RACK.rtt plus the reordering window
+    (min RTT / 4, 0 in recovery without seen reordering) has passed. A reordering timer covers the wait.
+  - Lost first transmissions raise the IsLost boundary. A retransmission found lost again is resent first, which plain
+    RFC 6675 cannot do (it needs an RTO).
+  - TLP: about two smoothed RTTs after the last send, with no ACK, a probe goes out: new data if the peer's window
+    takes it, else the highest segment again. Its SACK lets RACK find the lost tail. An ACK past a resent probe
+    lowers ssthresh, like Linux `tcp_process_tlp_ack`.
+  - RFC 6675's speculative rescue retransmission (rule 4) is gone, as in Linux: TLP covers its case.
+  - The receiver does not send DSACK (RFC 2883), so the reordering window does not adapt.
+  - Step 6 checks that a 256 MiB loopback transfer with 1% loss needs at most 4 RTOs and runs at least half the
+    clean speed. It measured 0 RTOs and about the clean speed; before RACK-TLP it took 32 to 39 RTOs.
 - Congestion avoidance is CUBIC (RFC 9438, `tcp_cubic.c`): C = 0.4, beta = 0.7, fast convergence, the Reno-friendly
   W_est region, and K = 0 after a timeout. It uses integer bytes and milliseconds (the kernel has no FPU) and an integer
   cube root. cwnd only grows while at least half of it is in use (RFC 7661).

@@ -214,6 +214,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/net/tcp/tcp.c \
             kernel/net/tcp/congestion/tcp_cubic.c \
             kernel/net/tcp/tcp_ranges.c \
+            kernel/net/tcp/recovery/tcp_rack.c \
             kernel/drivers/network/intel/e1000/e1000.c \
             kernel/drivers/network/virtio/virtio_net.c \
             kernel/drivers/network/realtek/rtl8139/rtl8139.c \

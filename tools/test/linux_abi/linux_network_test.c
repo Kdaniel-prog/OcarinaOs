@@ -33,6 +33,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "common/host_load.h"
+#include "tcp_timeouts.h"
 
 #define DHCP_WAIT_SECONDS      20
 #define RESOLVER_PATH          "/etc/resolv.conf"
@@ -54,7 +55,8 @@
 #define THROUGHPUT_TRANSFER    (256u * 1024 * 1024)
 #define THROUGHPUT_CHUNK       65536
 #define THROUGHPUT_FLOOR       10.0     /* MiB/s over loopback: about a third of QEMU without KVM, which runs two boots at once */
-#define LOSS_SLOWDOWN_LIMIT    3.0
+#define LOSS_SLOWDOWN_LIMIT    2.0
+#define LOSS_TIMEOUT_LIMIT     4        /* RACK-TLP repairs 1% loss without the RTO; a lost probe or a lost repeat may still wait for it */
 #define DEFAULT_TCP_BUFFER     131072
 #define LOOPBACK_WINDOW_SHIFT  7        /* Linux: ilog2(tcp_rmem[2] = 6 MiB) - 15 */
 #define REFUSED_PORT           9
@@ -471,11 +473,17 @@ static void *send_stream(void *argument) {
     return NULL;
 }
 
-/* MiB/s of one timed loopback transfer (0 on failure); receive_buffer gets the receiver's SO_RCVBUF at the end. */
-static double timed_transfer(size_t length, int *receive_buffer) {
+typedef struct {
+    double   speed;            /* MiB/s, 0 on failure */
+    int      receive_buffer;   /* the receiver's SO_RCVBUF at the end */
+    unsigned timeouts;         /* the sender's retransmission timeouts */
+} transfer_result_t;
+
+static transfer_result_t timed_transfer(size_t length) {
     static uint8_t buffer[THROUGHPUT_CHUNK];
+    transfer_result_t result = { 0 };
     int client, server;
-    if (connected_pair(&client, &server) != 0) return 0;
+    if (connected_pair(&client, &server) != 0) return result;
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
     stream_t stream = { client, length };
@@ -486,28 +494,31 @@ static double timed_transfer(size_t length, int *receive_buffer) {
     while ((piece = recv(server, buffer, sizeof(buffer), 0)) > 0) received += (size_t)piece;
     pthread_join(thread, NULL);
     clock_gettime(CLOCK_MONOTONIC, &end);
-    socklen_t option_length = sizeof(*receive_buffer);
-    getsockopt(server, SOL_SOCKET, SO_RCVBUF, receive_buffer, &option_length);
+    socklen_t option_length = sizeof(result.receive_buffer);
+    getsockopt(server, SOL_SOCKET, SO_RCVBUF, &result.receive_buffer, &option_length);
+    result.timeouts = tcp_total_timeouts(client);
     close(client);
     close(server);
     double seconds = (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
-    return received == length && seconds > 0 ? (double)length / 1048576.0 / seconds : 0;
+    if (received == length && seconds > 0) result.speed = (double)length / 1048576.0 / seconds;
+    return result;
 }
 
 /* timing is set when the failure is a speed limit, which a busy host can cause, not a broken transfer. */
 static const char *throughput_failure(int *timing) {
-    int receive_buffer = 0, lossy_buffer = 0;
     *timing = 0;
-    double clean = timed_transfer(THROUGHPUT_TRANSFER, &receive_buffer);
+    transfer_result_t clean = timed_transfer(THROUGHPUT_TRANSFER);
     write_text(DROP_PERCENT_PATH, "1");
-    double lossy = timed_transfer(THROUGHPUT_TRANSFER, &lossy_buffer);
+    transfer_result_t lossy = timed_transfer(THROUGHPUT_TRANSFER);
     write_text(DROP_PERCENT_PATH, "0");
-    printf("[tcp] 256 MiB over loopback: %.1f MiB/s, %.1f MiB/s with 1%% loss, receive buffer grew to %d\n", clean, lossy, receive_buffer);
-    if (clean == 0) return "256 MiB loopback transfer";
-    if (clean < THROUGHPUT_FLOOR) { *timing = 1; return "loopback throughput below the floor"; }
-    if (receive_buffer <= DEFAULT_TCP_BUFFER) { *timing = 1; return "receive buffer was not auto-tuned"; }   /* growth follows the measured RTT */
-    if (lossy == 0) return "256 MiB transfer with 1% loss";
-    if (lossy * LOSS_SLOWDOWN_LIMIT < clean) { *timing = 1; return "1% loss slows the transfer more than 3 times"; }
+    printf("[tcp] 256 MiB over loopback: %.1f MiB/s, %.1f MiB/s with 1%% loss and %u retransmission timeouts, receive buffer grew to %d\n",
+           clean.speed, lossy.speed, lossy.timeouts, clean.receive_buffer);
+    if (clean.speed == 0) return "256 MiB loopback transfer";
+    if (clean.speed < THROUGHPUT_FLOOR) { *timing = 1; return "loopback throughput below the floor"; }
+    if (clean.receive_buffer <= DEFAULT_TCP_BUFFER) { *timing = 1; return "receive buffer was not auto-tuned"; }   /* growth follows the measured RTT */
+    if (lossy.speed == 0) return "256 MiB transfer with 1% loss";
+    if (lossy.timeouts > LOSS_TIMEOUT_LIMIT) { *timing = 1; return "1% loss needed retransmission timeouts: RACK-TLP missed losses"; }   /* a stalled vCPU can fire the RTO */
+    if (lossy.speed * LOSS_SLOWDOWN_LIMIT < clean.speed) { *timing = 1; return "1% loss slows the transfer more than 2 times"; }
     return NULL;
 }
 
