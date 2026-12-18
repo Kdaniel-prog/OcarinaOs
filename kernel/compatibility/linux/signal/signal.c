@@ -189,8 +189,10 @@ int signal_fatal_pending(linux_thread_t *thread) {
     return thread->killed || thread->process->group_exiting || (pending & SIGNAL_BIT(SIGKILL));
 }
 
+/* The fence orders the caller's flag or signal before the read of sleeping; linux_sleep_until publishes it first. */
 void linux_thread_kick(thread_t *thread) {
-    if (thread->linux_thread->sleeping) sched_wake(thread);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&thread->linux_thread->sleeping, __ATOMIC_SEQ_CST)) sched_wake(thread);
     else if (thread->on_cpu && thread != sched_current()) sched_request_reschedule(thread->cpu);
 }
 
@@ -587,14 +589,14 @@ static int kernel_fault_on_user_memory(linux_thread_t *thread, const trap_frame_
     int interrupts_on = (frame->rflags & RFLAGS_INTERRUPT_ENABLE) != 0;
     if (interrupts_on) interrupts_restore(RFLAGS_INTERRUPT_ENABLE);
     if (!kernel_fault_allowed(thread, frame, address)) return 0;
+    int take_lock = !kernel_lock_held();
+    if (take_lock && !interrupts_on) return 0;   /* Linux pagefault_disable: futex reads under a bucket lock */
     address_space_t *space = thread->process->address_space;
     page_fault_t fault = page_fault_of(frame, address, !interrupts_on);
     if (address_space_fault_shared(space, &fault)) {
         accounting_fault(thread, 0);
         return 1;
     }
-    int take_lock = !kernel_lock_held();
-    if (take_lock && !interrupts_on) return 0;
     if (take_lock) kernel_lock_acquire();
     uint64_t swap_ins = space->swap_in_count;
     int resolved = address_space_handle_fault(space, &fault) == 0;

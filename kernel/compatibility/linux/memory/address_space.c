@@ -1138,6 +1138,8 @@ static int fault_held(address_space_t *space, uint64_t address, int write) {
 
 void address_space_exclusive_acquire(address_space_t *space) { exclusive_begin(space); }
 void address_space_exclusive_release(address_space_t *space) { exclusive_end(space); }
+void address_space_shared_acquire(address_space_t *space) { shared_acquire(space, 0); }
+void address_space_shared_release(address_space_t *space) { read_write_lock_read_release(&space->lock); }
 
 int address_space_fault_shared(address_space_t *space, const page_fault_t *fault) {
     if (!shared_acquire(space, fault->no_wait)) return 0;

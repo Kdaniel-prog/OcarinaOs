@@ -158,6 +158,9 @@ int     address_space_handle_fault(address_space_t *space, const page_fault_t *f
 /* Keeps page faults out of the space while process state they read changes (a cgroup move); may sleep. */
 void    address_space_exclusive_acquire(address_space_t *space);
 void    address_space_exclusive_release(address_space_t *space);
+/* Keeps the region tree as it is for a lookup without the kernel lock (futex keys); may sleep. */
+void    address_space_shared_acquire(address_space_t *space);
+void    address_space_shared_release(address_space_t *space);
 /* swapoff: brings every page of swap area back into memory; 0 or -ENOMEM. */
 int     address_space_swap_in_area(address_space_t *space, uint32_t area);
 /* Copies the present pages from [address, address + length) of a space that need not be active; returns the bytes read (stops at the first absent page). */
@@ -169,7 +172,7 @@ int     address_space_pin_allowed(address_space_t *space, uint64_t pinned_bytes)
 /* Long-term pins the pages of [address, address + page_count pages): physical[] gets their addresses; 0, -EFAULT or -ENOMEM. */
 int     address_space_pin(address_space_t *space, uint64_t address, uint64_t page_count, uint64_t *physical);
 void    address_space_unpin(const uint64_t *physical, uint64_t page_count);
-/* Region lookups outside this file run under the kernel lock, which every change to the tree also holds. */
+/* Region lookups outside this file hold the kernel lock or the space shared; every change to the tree holds both. */
 memory_region_t *address_space_find(address_space_t *space, uint64_t address);
 /* The first region ending above address (so the next one after a region is next_region(space, region->range.end)); NULL at the end. */
 memory_region_t *address_space_next_region(address_space_t *space, uint64_t address);

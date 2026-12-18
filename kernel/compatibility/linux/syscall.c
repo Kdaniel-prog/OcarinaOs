@@ -15,18 +15,27 @@ static uint8_t syscall_lock_free[SYSCALL_MAX];
 /* Calls that run without the kernel lock; each one's own locking is listed in docs/scheduler.md ("Lock-free system calls"). */
 static const uint16_t lock_free_syscalls[] = {
     24,  /* sched_yield */
+    35,  /* nanosleep */
     39,  /* getpid */
     96,  /* gettimeofday */
     186, /* gettid */
     201, /* time */
+    202, /* futex */
     228, /* clock_gettime */
     229, /* clock_getres */
+    230, /* clock_nanosleep */
+    273, /* set_robust_list */
     309, /* getcpu */
+    449, /* futex_waitv */
 };
 
-/* A lock-free call returns straight to user mode unless signals, a stop, a freeze or io_uring work wait for the thread. */
+static int interrupted_result(int64_t result) {
+    return result == -EINTR || result == -ERESTARTSYS || result == -ERESTARTNOINTR;
+}
+
+/* A lock-free call returns straight to user mode unless signals, a stop, a freeze, io_uring work or a restart wait. */
 static void return_from_lock_free_call(linux_thread_t *thread, trap_frame_t *frame) {
-    if (kernel_lock_held() || linux_return_work_pending(thread, frame)) {
+    if (kernel_lock_held() || interrupted_result((int64_t)frame->rax) || linux_return_work_pending(thread, frame)) {
         kernel_lock_acquire();
         linux_return_from_syscall(frame);
         return;
