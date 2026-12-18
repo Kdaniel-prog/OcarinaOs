@@ -80,14 +80,25 @@ Code: `kernel/block/queue/request_queue.c`, like Linux blk-mq with one tag set p
   its slots; device reference counts are atomic.
 - **cgroup io.** `block_read` / `block_write` call the io controller's `throttle` before and `charge` / `finish` after
   each call, as before, so `io.max` and `io.weight` keep working (step 9, CGROUP-2).
-- **Block device files** (`/dev/sdX`, `/dev/nvmeXnY`) still run read and write under the kernel lock: the cgroup io
-  hooks read the caller's cgroup chain without a lock of their own. The kernel lock is dropped whenever a caller
-  sleeps on a tag or a request, so several readers and writers still keep the disk's queue full. `lock_free` follows
-  once the io controller has its own lock (KLOCK-1 stage 7 in [scheduler.md](../kernel/scheduler.md#removing-the-kernel-lock-klock-1)).
-- **Throughput** (step 30, QEMU TCG with 4 CPUs while the desktop starts, NCQ disk throttled to 16 MiB/s; the figures
-  vary by about a third between runs). Before the queues (one synchronous request at a time): 0.8 MiB/s NCQ SATA,
-  1.1 non-NCQ SATA, 0.6 NVMe, 1.0 on all three at once for reads and writes. With them: 16.4, 16.6 and 25.7 MiB/s
-  alone, 20.6 MiB/s reading and 15.5 writing on all three at once.
+- **Block device files** (`/dev/sdX`, `/dev/nvmeXnY`) are `lock_free` (KLOCK-1): `read`, `write`, `pread64`, `pwrite64`
+  and `poll` never take the kernel lock. A node's device pointer is read and retained under `block_file_lock` (a leaf
+  spinlock), which removal also takes to clear it, so a descriptor of an unplugged disk gets EIO and never a freed
+  device. The position of a shared descriptor races like Linux's for block devices. They send no inotify access and
+  modify events (inotify still needs the kernel lock); open and close events still arrive. The cgroup io hooks take
+  the controller's own lock ([linux-abi.md](../kernel/linux-abi.md), "cgroup v2").
+- **What still takes the kernel lock:** `ioctl` (the system call takes it; the block ioctls do not need it, except
+  `BLKRRPART`, whose partition rescan adds and removes driver-model devices and `/dev` nodes), and disk registration
+  and removal (driver model, sysfs and `/dev` nodes; they run in the drivers' kernel threads, which hold it).
+- **Guarantees for file systems:** `block_read`, `block_write`, `block_flush` and `block_discard` may be called from
+  any thread at once, with or without the kernel lock, but never from an interrupt handler or under a spinlock (they
+  sleep). Each call is complete when it returns; a flush covers every write that returned before it was called; a
+  removed disk fails every call with -1 and its device stays valid while the caller holds a reference.
+- **Throughput** (step 30, QEMU TCG with 4 CPUs while the desktop starts; the figures vary by about a third between
+  runs). Before the queues (one synchronous request at a time): 0.8 MiB/s NCQ SATA, 1.1 non-NCQ SATA, 0.6 NVMe, 1.0
+  on all three at once for reads and writes. With the queues and the kernel lock still on block files: 16.6 MiB/s
+  non-NCQ SATA and 25.7 NVMe alone. With lock-free block files: 51.6 non-NCQ SATA and 34.7 NVMe alone. The NCQ disk
+  runs behind a 4 MiB/s QEMU throttle so that 16 commands queue on a loaded host, and the three-disk phases (12.1 MiB/s
+  reading, 11.7 writing) wait on it.
 
 ### Removal and device lifetime
 A `block_device_t` is allocated by `block_device_register` (or by the partition scan) and freed only after its last

@@ -3,6 +3,8 @@
 #include "block_passthrough.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
 #include "compatibility/linux/process/task.h"
+#include "compatibility/linux/file/fd.h"
+#include "compatibility/linux/linux_uapi.h"
 #include "lib/memory.h"
 #include "mm/heap/heap.h"
 #include <stddef.h>
@@ -22,6 +24,7 @@
 
 static vnode_ops_t block_device_file_ops;
 static vnode_t *device_directory;
+static spinlock_t block_file_lock = SPINLOCK_INITIALIZER;   /* every node's device pointer, which removal clears; a leaf lock */
 
 /* One read or write of a block device file at a byte offset. */
 typedef struct {
@@ -72,11 +75,18 @@ static int64_t block_device_file_copy(block_device_t *device, const block_file_r
     return done ? (int64_t)done : result;
 }
 
-/* An unplugged device fails every request, so a descriptor opened before the unplug never reaches a disk in the same slot. */
+/* The node's device with a reference, or NULL once it was removed: a descriptor opened before an unplug never reaches a disk in the same slot. */
+static block_device_t *block_file_device_get(const vnode_t *node) {
+    uint64_t flags = spinlock_acquire_save(&block_file_lock);
+    block_device_t *device = node->ops == &block_device_file_ops ? node->private : NULL;
+    if (device) block_device_retain(device);
+    spinlock_release_restore(&block_file_lock, flags);
+    return device;
+}
+
 static int64_t block_device_file_transfer(vnode_t *vn, const block_file_request_t *request) {
-    block_device_t *device = vn->private;
+    block_device_t *device = block_file_device_get(vn);
     if (!device) return VFS_ERROR_IO;
-    block_device_retain(device);
     int64_t result = block_device_file_copy(device, request);
     block_device_release(device);
     return result;
@@ -91,7 +101,10 @@ static int64_t block_device_file_write(vnode_t *vn, const void *buffer, uint64_t
 }
 
 static int block_device_file_sync(vnode_t *vn) {
-    return !vn->private || block_flush(vn->private) < 0 ? VFS_ERROR_IO : 0;
+    block_device_t *device = block_file_device_get(vn);
+    int result = !device || block_flush(device) < 0 ? VFS_ERROR_IO : 0;
+    if (device) block_device_release(device);
+    return result;
 }
 
 /* Partition nodes go away on BLKRRPART; the node is freed once nothing references it. */
@@ -138,22 +151,55 @@ static int64_t block_device_request(block_device_t *device, uint64_t request, ui
 
 /* The user copies may sleep, so the ioctl holds the device across them. */
 static int64_t block_device_file_ioctl(vnode_t *vn, uint64_t request, uint64_t argument) {
-    block_device_t *device = vn->private;
+    block_device_t *device = block_file_device_get(vn);
     if (!device) return VFS_ERROR_IO;
-    block_device_retain(device);
     int64_t result = block_device_request(device, request, argument);
     block_device_release(device);
     return result;
 }
 
-static vnode_ops_t block_device_file_ops = {
-    .release = block_device_file_release, .read = block_device_file_read, .write = block_device_file_write, .ioctl = block_device_file_ioctl,
-    .sync = block_device_file_sync,
+/* read and write without the kernel lock (KLOCK-1): no inotify access or modify events, which still need it; the position races like Linux's for block devices. */
+static int64_t block_file_read(open_file_t *file, void *buffer, uint64_t count) {
+    uint64_t position = __atomic_load_n(&file->position, __ATOMIC_RELAXED);
+    int64_t result = vfs_read(file->vnode, buffer, position, count);
+    if (result > 0) __atomic_store_n(&file->position, position + (uint64_t)result, __ATOMIC_RELAXED);
+    return result;
+}
+
+static int64_t block_file_write(open_file_t *file, const void *buffer, uint64_t count) {
+    uint64_t position = (file->status_flags & O_APPEND) ? file->vnode->size : __atomic_load_n(&file->position, __ATOMIC_RELAXED);
+    int64_t result = vfs_write(file->vnode, buffer, position, count);
+    if (result > 0) __atomic_store_n(&file->position, position + (uint64_t)result, __ATOMIC_RELAXED);
+    return result;
+}
+
+static int block_file_poll(open_file_t *file, poll_table_t *table) {
+    (void)file;
+    (void)table;
+    return POLLIN | POLLOUT;
+}
+
+static int64_t block_file_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
+    return block_device_file_ioctl(file->vnode, request, argument);
+}
+
+static const file_operations_t block_file_operations = {
+    .read = block_file_read, .write = block_file_write, .poll = block_file_poll, .ioctl = block_file_ioctl,
+    .release = vnode_file_release, .lock_free = 1,
 };
 
-block_device_t *block_device_file_device(const vnode_t *vnode) {
-    return vnode->ops == &block_device_file_ops ? vnode->private : NULL;
+static int block_device_file_open(vnode_t *vn, open_file_t *file) {
+    (void)vn;
+    file->operations = &block_file_operations;
+    return 0;
 }
+
+static vnode_ops_t block_device_file_ops = {
+    .open = block_device_file_open, .release = block_device_file_release, .read = block_device_file_read, .write = block_device_file_write,
+    .ioctl = block_device_file_ioctl, .sync = block_device_file_sync,
+};
+
+block_device_t *block_device_file_device(const vnode_t *vnode) { return block_file_device_get(vnode); }
 
 void block_device_file_add(block_device_t *device) {
     if (!device_directory || device->file_node || ramfs_child(device_directory, device->name)) return;
@@ -169,8 +215,9 @@ void block_device_file_add(block_device_t *device) {
 void block_device_file_remove(block_device_t *device) {
     vnode_t *node = device->file_node;
     if (!node) return;
-    // Open descriptors must never follow a recycled block device slot.
-    node->private = NULL;
+    uint64_t flags = spinlock_acquire_save(&block_file_lock);
+    node->private = NULL;   /* open descriptors must never follow a recycled block device slot */
+    spinlock_release_restore(&block_file_lock, flags);
     device->file_node = NULL;
     if (ramfs_child(device_directory, device->name) == node) ramfs_remove(device_directory, device->name);
     vnode_release(node);

@@ -98,7 +98,8 @@ Rules for a lock-free call:
   retain it: no other CPU can free it meanwhile. The teardown (record locks, epoll interests, driver `release`) runs
   under the kernel lock.
 - **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
-  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, AF_UNIX sockets (a mutex per connection).
+  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, AF_UNIX sockets (a mutex per connection),
+  block device files (the request queues and drivers).
   Every other file takes the kernel lock in the lookup, until its stage converts it.
 
 ### Removing the kernel lock (KLOCK-1)
@@ -116,8 +117,8 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    `close` and `dup`; step 10 checks that 4 threads make at least 2.5 times the round trips of one for each (1.5 for
    `dup` and `close`, which share one table lock as on Linux). Left: AF_INET sockets, which need the network stack's own lock first.
 6. The VFS and the file systems: dentry cache, vnodes, mounts and the page cache.
-7. Device files: DRM, ALSA and evdev ioctls; block device files, whose request queues already run without the
-   kernel lock, once the cgroup io controller has a lock of its own (its throttle hooks read the cgroup tree under the kernel lock).
+7. Device files: DRM, ALSA and evdev ioctls. 🟡 Done: block device files (`lock_free`; the request queues, the
+   storage drivers and the cgroup io controller lock for themselves, [storage.md](../drivers/storage.md#request-queues-h25)).
 8. Processes and signals: fork, exec, exit, wait and signal delivery; then the kernel lock is deleted.
 
 ## EEVDF scheduling (`kernel/sched/sched.c`)
@@ -336,7 +337,7 @@ Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
    Then an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the filesystem **volume locks** and last the storage drivers' sleeping locks (AHCI
-   port error lock, NVMe admin and recovery locks, the ATA channel lock, then the block registry lock; all sleeping, thread context only). The block
+   port error lock, NVMe admin and recovery locks, the ATA channel lock, the cgroup `io_lock`, then the block registry lock; all sleeping, thread context only). `block_file_lock` is a leaf spinlock. The block
    request queues take no lock of their own beyond atomics and wait queues ([storage.md](../drivers/storage.md#request-queues-h25)). Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one.
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash, the

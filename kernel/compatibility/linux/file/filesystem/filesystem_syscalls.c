@@ -161,8 +161,9 @@ static int64_t sys_mount(uint64_t source_address, uint64_t target_address, uint6
     block_device_t *device = block_device_file_device(source);
     vnode_release(source);
     if (!device) return -ENOTBLK;
-    if (device->mounted) return -EBUSY;
-    return disk_mount_at(device, target_path, NULL);
+    result = device->mounted ? -EBUSY : disk_mount_at(device, target_path, NULL);
+    block_device_release(device);
+    return result;
 }
 
 /* umount2(2) without flags: EBUSY while a file, working directory or mapping still uses the volume. */

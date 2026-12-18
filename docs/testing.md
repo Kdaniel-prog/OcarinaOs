@@ -84,8 +84,8 @@ crash, install) and `wine/`. Test C files include shared headers by their path f
 Steps 30 to 33 run one after another in one background job, each with its own disks (deleted afterwards).
 - **Step 30, H25/H26/H28:** 16 threads read 8 MiB of the host pattern from each disk alone, then 16 threads per disk
   (48 on 4 CPUs, each pinned) read 32 MiB from the NCQ disk, the non-NCQ disk and the NVMe disk at once, then write
-  16 MiB, `fsync` and read it back; the guest prints each phase's throughput. QEMU throttles the NCQ disk to 16 MiB/s,
-  so its queue fills. The serial log must show NCQ with 32 slots and the `libata.force` fallback, 16 NCQ commands in
+  16 MiB, `fsync` and read it back; the guest prints each phase's throughput. QEMU throttles the NCQ disk to 4 MiB/s,
+  so its queue fills even on a loaded host. The serial log must show NCQ with 32 slots and the `libata.force` fallback, 16 NCQ commands in
   flight, overlapping NVMe requests, out-of-order NCQ completion, four NVMe queue pairs each used and interrupted on
   its own CPU, and every queue wrapping. `blkdebug` fails one read in the NCQ disk's error region once: error handling
   must read log page 10h (QEMU has none, so a COMRESET follows) and every command of the queue must read the right

@@ -10,7 +10,7 @@ cpu="$2"
 BOOT_TIMEOUT_SECONDS=480
 log="$directory/block.log"
 error_sector=$((56 * 2048 + 300))   # inside the guest's ERROR_REGION_OFFSET (block_queue_test.c)
-throttle_bytes_per_second=$((16 * 1024 * 1024))   # QEMU holds requests back, so the guest's queues fill up
+throttle_bytes_per_second=$((4 * 1024 * 1024))   # QEMU holds requests back long enough for 16 to queue even on a loaded host
 checks=(
     "[AHCI] port 1: 32 NCQ slots|H26: the SATA disk runs NCQ with 32 slots (CAP.NCS and IDENTIFY word 75)"
     "[AHCI] port 3: NCQ turned off by libata.force|H26: libata.force=4:noncq falls back to one command at a time"

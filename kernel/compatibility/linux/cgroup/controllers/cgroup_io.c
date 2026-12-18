@@ -4,6 +4,7 @@
 #include "block/block.h"
 #include "vfs/vfs.h"
 #include "lib/data_structures/balanced_tree.h"
+#include "lib/locks/sleep_lock.h"
 #include "mm/heap/heap.h"
 #include "sched/sched.h"
 #include "hal/platform/time/system_timer.h"
@@ -20,6 +21,10 @@
 #define LINGER_SLOTS        16           /* lingering flows per disk; a flow that finds no slot leaves the sums at once */
 
 static const char *const limit_keys[LIMIT_COUNT] = { "rbps", "wbps", "riops", "wiops" };
+
+/* Every cgroup's io entries and every disk's fair queue, and process->cgroup loads for I/O; dropped before any sleep (docs/kernel/linux-abi.md, "cgroup v2"). */
+static sleep_lock_t io_lock = SLEEP_LOCK_INITIALIZER;
+static wait_queue_t io_requests_drained = WAIT_QUEUE_INITIALIZER;   /* a cgroup's last weighted request ended */
 
 /* ── Per-device entries, sorted by device number ─────────────────────── */
 
@@ -66,10 +71,20 @@ static cgroup_io_entry_t *entry_obtain(cgroup_io_t *io, uint32_t device) {
 
 static void lingering_forget(cgroup_t *cgroup);
 
+static int io_requests_gone(void *context) { return __atomic_load_n(&((cgroup_t *)context)->io.requests, __ATOMIC_ACQUIRE) == 0; }
+
+/* Waits for the cgroup's weighted requests, which hold no cgroup reference; a request starts only under io_lock from process->cgroup, which no longer names it. */
 void cgroup_io_release(cgroup_t *cgroup) {
+    sleep_lock_acquire(&io_lock);
+    while (!io_requests_gone(cgroup)) {
+        sleep_lock_release(&io_lock);
+        wait_queue_wait(&io_requests_drained, io_requests_gone, cgroup);
+        sleep_lock_acquire(&io_lock);
+    }
     lingering_forget(cgroup);
     kfree(cgroup->io.entries);
     cgroup->io = (cgroup_io_t){ .default_weight = IO_WEIGHT_DEFAULT };
+    sleep_lock_release(&io_lock);
 }
 
 /* ── Accounting: the block layer reports every completed transfer ───── */
@@ -77,6 +92,7 @@ void cgroup_io_release(cgroup_t *cgroup) {
 /* Charged to the cgroup of the calling process (write-back by kernel threads goes to the root) and every ancestor with io enabled. */
 static void io_charge(uint32_t disk_number, int is_write, uint64_t bytes) {
     linux_process_t *process = linux_current_process();
+    sleep_lock_acquire(&io_lock);
     for (cgroup_t *cgroup = process ? process->cgroup : cgroup_root(); cgroup; cgroup = cgroup->parent) {
         if (!(cgroup->controllers & (1u << CGROUP_CONTROLLER_IO))) continue;
         cgroup_io_entry_t *entry = entry_obtain(&cgroup->io, disk_number);
@@ -84,6 +100,7 @@ static void io_charge(uint32_t disk_number, int is_write, uint64_t bytes) {
         if (is_write) { entry->bytes_written += bytes; entry->operations_written++; }
         else { entry->bytes_read += bytes; entry->operations_read++; }
     }
+    sleep_lock_release(&io_lock);
 }
 
 /* ── io.max: each limit admits one request per cost/rate seconds (a virtual-time schedule); the caller sleeps until its slot ── */
@@ -111,11 +128,13 @@ static uint64_t slot_reserve(cgroup_t *cgroup, uint32_t disk_number, int is_writ
 /* Every cgroup from the caller's up to the root with io enabled limits the request; the latest slot wins. */
 static void rate_limit_wait(linux_process_t *process, uint32_t disk_number, int is_write, uint64_t bytes) {
     uint64_t slot = 0;
+    sleep_lock_acquire(&io_lock);
     for (cgroup_t *cgroup = process->cgroup; cgroup; cgroup = cgroup->parent) {
         if (!(cgroup->controllers & (1u << CGROUP_CONTROLLER_IO))) continue;
         uint64_t cgroup_slot = slot_reserve(cgroup, disk_number, is_write, bytes);
         if (cgroup_slot > slot) slot = cgroup_slot;
     }
+    sleep_lock_release(&io_lock);
     while (system_timer_nanoseconds() < slot) sched_block_current(slot);
 }
 
@@ -126,7 +145,7 @@ typedef struct io_request {
     balanced_tree_node_t node;
     uint64_t             start_tag, finish_tag, sequence;
     thread_t            *thread;
-    cgroup_t            *cgroup;     /* the cgroup that competes for the request, referenced */
+    cgroup_t            *cgroup;     /* the cgroup that competes for the request, counted in its io.requests */
     int                  admitted;
 } io_request_t;
 
@@ -291,7 +310,7 @@ static void disk_dispatch(io_disk_t *disk, io_request_t *request) {
     disk_serve(disk, request);
 }
 
-/* Sleeps until the request has the disk: another request finishing hands it over, or a reservation for someone else lapses. */
+/* Sleeps, without io_lock, until the request has the disk: another request finishing hands it over, or a reservation for someone else lapses. */
 static void request_wait(io_disk_t *disk, io_request_t *request) {
     while (!__atomic_load_n(&request->admitted, __ATOMIC_ACQUIRE)) {
         uint64_t now = system_timer_nanoseconds();
@@ -300,33 +319,42 @@ static void request_wait(io_disk_t *disk, io_request_t *request) {
             disk_dispatch(disk, request);
             return;
         }
-        sched_block_current(!disk->in_service && disk->reserved_cgroup ? disk->reserved_until : 0);
+        uint64_t deadline = !disk->in_service && disk->reserved_cgroup ? disk->reserved_until : 0;
+        sleep_lock_release(&io_lock);
+        sched_block_current(deadline);   /* the wake permit covers a hand-over between the release and the block */
+        sleep_lock_acquire(&io_lock);
     }
 }
 
 /* 1 when the request holds the disk (a request of the root, or when nothing can be allocated, runs unweighted). */
 static int weight_admit(linux_process_t *process, uint32_t disk_number, uint64_t bytes) {
+    sleep_lock_acquire(&io_lock);
     cgroup_t *leaf = weighted_entity(process);
     io_disk_t *disk = leaf ? disk_obtain(disk_number) : NULL;
-    if (!disk || !chain_prepare(leaf, disk_number)) return 0;
+    if (!disk || !chain_prepare(leaf, disk_number)) {
+        sleep_lock_release(&io_lock);
+        return 0;
+    }
     io_request_t request = { .thread = sched_current(), .cgroup = leaf, .sequence = disk->next_sequence++ };
     lingering_expire(disk, system_timer_nanoseconds());
-    cgroup_get(leaf);
+    __atomic_add_fetch(&leaf->io.requests, 1, __ATOMIC_RELAXED);
     flow_activate(leaf, disk_number);
     request_tag(&request, disk, bytes);
     if (!disk->in_service && !disk_reserved_against(disk, &request, system_timer_nanoseconds())) {
         disk->reserved_cgroup = NULL;
         disk_serve(disk, &request);
-        return 1;
+    } else {
+        balanced_tree_insert(&disk->waiting, &request.node);
+        request_wait(disk, &request);
     }
-    balanced_tree_insert(&disk->waiting, &request.node);
-    request_wait(disk, &request);
+    sleep_lock_release(&io_lock);
     return 1;
 }
 
 /* The request in service is done: the waiting request with the smallest start tag takes the disk, unless the cgroup just served is entitled to it.
    The disk always idles a moment for the served cgroup, so a synchronous reader is not overtaken while it prepares its next request (BFQ slice_idle). */
 static void weight_finish(uint32_t disk_number) {
+    sleep_lock_acquire(&io_lock);
     io_disk_t *disk = disk_obtain(disk_number);
     if (!disk || !disk->in_service) kernel_panic("unexpected I/O completion for disk %u", disk_number);
     cgroup_t *served = disk->service_cgroup;
@@ -348,7 +376,9 @@ static void weight_finish(uint32_t disk_number) {
         __atomic_store_n(&next->admitted, 1, __ATOMIC_RELEASE);
         sched_wake(next->thread);
     }
-    cgroup_put(served);
+    int drained = __atomic_sub_fetch(&served->io.requests, 1, __ATOMIC_RELEASE) == 0;
+    sleep_lock_release(&io_lock);
+    if (drained) wait_queue_wake_all(&io_requests_drained);
 }
 
 static int io_throttle(uint32_t disk_number, int is_write, uint64_t bytes) {
@@ -384,6 +414,7 @@ static int limits_unset(const cgroup_io_entry_t *entry) {
 }
 
 static void stat_show(cgroup_t *cgroup, cgroup_text_t *text) {
+    sleep_lock_acquire(&io_lock);
     for (uint32_t index = 0; index < cgroup->io.entry_count; index++) {
         const cgroup_io_entry_t *entry = &cgroup->io.entries[index];
         device_append(text, entry->device);
@@ -395,9 +426,11 @@ static void stat_show(cgroup_t *cgroup, cgroup_text_t *text) {
         key_append(text, "dios", 0);
         cgroup_text_append(text, "\n");
     }
+    sleep_lock_release(&io_lock);
 }
 
 static void weight_show(cgroup_t *cgroup, cgroup_text_t *text) {
+    sleep_lock_acquire(&io_lock);
     cgroup_text_append(text, "default ");
     cgroup_text_append_decimal(text, cgroup->io.default_weight);
     cgroup_text_append(text, "\n");
@@ -408,9 +441,11 @@ static void weight_show(cgroup_t *cgroup, cgroup_text_t *text) {
         cgroup_text_append_decimal(text, cgroup->io.entries[index].weight);
         cgroup_text_append(text, "\n");
     }
+    sleep_lock_release(&io_lock);
 }
 
 static void maximum_show(cgroup_t *cgroup, cgroup_text_t *text) {
+    sleep_lock_acquire(&io_lock);
     for (uint32_t index = 0; index < cgroup->io.entry_count; index++) {
         const cgroup_io_entry_t *entry = &cgroup->io.entries[index];
         if (limits_unset(entry)) continue;
@@ -418,6 +453,7 @@ static void maximum_show(cgroup_t *cgroup, cgroup_text_t *text) {
         for (uint32_t limit = 0; limit < LIMIT_COUNT; limit++) key_append(text, limit_keys[limit], entry->maximum[limit]);
         cgroup_text_append(text, "\n");
     }
+    sleep_lock_release(&io_lock);
 }
 
 /* ── Writes ──────────────────────────────────────────────────────────── */
@@ -460,15 +496,13 @@ static int weight_write(cgroup_t *cgroup, char *command) {
     uint64_t weight = 0;
     int is_default = cgroup_name_compare(value_text, "default") == 0;
     if (!is_default && (cgroup_parse_decimal(value_text, &weight) < 0 || weight < IO_WEIGHT_MINIMUM || weight > IO_WEIGHT_MAXIMUM)) return -EINVAL;
-    if (!per_device) {
-        cgroup->io.default_weight = is_default ? IO_WEIGHT_DEFAULT : (uint32_t)weight;
-    } else {
-        cgroup_io_entry_t *entry = entry_obtain(&cgroup->io, device);
-        if (!entry) return -ENOMEM;
-        entry->weight = (uint32_t)weight;
-    }
-    active_weights_refresh(cgroup);
-    return 0;
+    sleep_lock_acquire(&io_lock);
+    cgroup_io_entry_t *entry = per_device ? entry_obtain(&cgroup->io, device) : NULL;
+    if (!per_device) cgroup->io.default_weight = is_default ? IO_WEIGHT_DEFAULT : (uint32_t)weight;
+    else if (entry) entry->weight = (uint32_t)weight;
+    if (!per_device || entry) active_weights_refresh(cgroup);
+    sleep_lock_release(&io_lock);
+    return !per_device || entry ? 0 : -ENOMEM;
 }
 
 static int limit_assign(cgroup_io_entry_t *entry, char *pair) {
@@ -489,22 +523,28 @@ static int maximum_write(cgroup_t *cgroup, char *command) {
     int result = device_parse(cgroup_word_take(&command), &device);
     if (result < 0) return result;
     cgroup_io_entry_t scratch;
+    sleep_lock_acquire(&io_lock);
     cgroup_io_entry_t *existing = entry_find(&cgroup->io, device);
     if (existing) scratch = *existing;
     else for (uint32_t limit = 0; limit < LIMIT_COUNT; limit++) scratch.maximum[limit] = CGROUP_LIMIT_MAXIMUM;
-    for (char *pair = cgroup_word_take(&command); *pair; pair = cgroup_word_take(&command))
-        if ((result = limit_assign(&scratch, pair)) < 0) return result;
-    cgroup_io_entry_t *entry = entry_obtain(&cgroup->io, device);
-    if (!entry) return -ENOMEM;
-    for (uint32_t limit = 0; limit < LIMIT_COUNT; limit++) entry->maximum[limit] = scratch.maximum[limit];
-    return 0;
+    for (char *pair = cgroup_word_take(&command); *pair && result == 0; pair = cgroup_word_take(&command)) result = limit_assign(&scratch, pair);
+    cgroup_io_entry_t *entry = result == 0 ? entry_obtain(&cgroup->io, device) : NULL;
+    if (entry) for (uint32_t limit = 0; limit < LIMIT_COUNT; limit++) entry->maximum[limit] = scratch.maximum[limit];
+    else if (result == 0) result = -ENOMEM;
+    sleep_lock_release(&io_lock);
+    return result;
 }
 
-static void io_enable(cgroup_t *cgroup) { cgroup->io.default_weight = IO_WEIGHT_DEFAULT; }
+static void io_enable(cgroup_t *cgroup) {
+    sleep_lock_acquire(&io_lock);
+    cgroup->io.default_weight = IO_WEIGHT_DEFAULT;
+    sleep_lock_release(&io_lock);
+}
 
 /* Settings and counters start over; the entries stay, because requests of the fair queue may still refer to them. */
 static void io_disable(cgroup_t *cgroup) {
-    io_enable(cgroup);
+    sleep_lock_acquire(&io_lock);
+    cgroup->io.default_weight = IO_WEIGHT_DEFAULT;
     for (uint32_t index = 0; index < cgroup->io.entry_count; index++) {
         cgroup_io_entry_t *entry = &cgroup->io.entries[index];
         entry->weight = 0;
@@ -513,6 +553,7 @@ static void io_disable(cgroup_t *cgroup) {
         for (uint32_t limit = 0; limit < LIMIT_COUNT; limit++) entry->maximum[limit] = CGROUP_LIMIT_MAXIMUM;
     }
     active_weights_refresh(cgroup);
+    sleep_lock_release(&io_lock);
 }
 
 static const cgroup_file_t io_files[] = {
