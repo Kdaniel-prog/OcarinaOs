@@ -571,23 +571,24 @@ static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int fro
 /* Linux check_process_timers: the hard limit kills, the soft limit raises SIGXCPU and moves itself one second on. */
 static void cpu_limit_enforce(linux_thread_t *thread) {
     linux_process_t *process = thread->process;
-    int state = accounting_cpu_limit_state(process);
-    if (state == CPU_LIMIT_NONE) return;
+    if (__atomic_load_n(&process->resource_limits[RLIMIT_CPU].rlim_cur, __ATOMIC_RELAXED) == RLIM_INFINITY) return;
     signal_information_t information = { .code = SI_KERNEL };
-    if (state == CPU_LIMIT_HARD) {
-        signal_send_process(process, SIGKILL, &information);
-        return;
-    }
-    process->resource_limits[RLIMIT_CPU].rlim_cur++;
-    signal_send_process(process, SIGXCPU, &information);
+    process_lock_acquire();   /* threads returning at once move the soft limit on only once */
+    int state = accounting_cpu_limit_state(process);
+    if (state == CPU_LIMIT_SOFT) process->resource_limits[RLIMIT_CPU].rlim_cur++;
+    if (state != CPU_LIMIT_NONE) signal_send_process(process, state == CPU_LIMIT_HARD ? SIGKILL : SIGXCPU, &information);
+    process_lock_release();
 }
 
-/* Runs on every return to user mode: group exit, signal handlers, syscall restart, register state check. */
+/* Runs on every return to user mode without the kernel lock: group exit, signal handlers, syscall restart, register check. */
 static void return_to_user(trap_frame_t *frame, int from_syscall) {
     linux_thread_t *thread = linux_current_thread();
     if (!thread) return;
     cpu_limit_enforce(thread);
-    io_uring_task_run(thread->process);
+    if (io_uring_task_work_pending(thread->process)) {
+        kernel_lock_acquire();   /* io_uring requests still run under the kernel lock; the return to user mode drops it */
+        io_uring_task_run(thread->process);
+    }
     for (;;) {
         cgroup_freeze_park(thread);
         deliver_signals(thread, frame, from_syscall);
@@ -718,14 +719,14 @@ static int handle_exception(trap_frame_t *frame, uint64_t fault_address) {
     return 1;
 }
 
-/* A user-mode exception is kernel time of its thread from here to the return. The entry stub takes the kernel lock
-   for every user-mode exception but a page fault: that one tries the shared path first and takes it here if needed. */
+/* A user-mode exception is kernel time of its thread from here to the return; only a page fault the shared path
+   cannot resolve takes the kernel lock (docs/kernel/scheduler.md, "Removing the kernel lock"). */
 static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
     linux_thread_t *thread = linux_current_thread();
     int user_mode = TRAP_FRAME_USER_MODE(frame);
     if (thread && user_mode) accounting_kernel_enter(thread);
+    if (user_mode) interrupts_restore(RFLAGS_INTERRUPT_ENABLE);   /* user mode runs with interrupts on; TLB shootdowns need them */
     if (user_mode && frame->vector == EXCEPTION_PAGE_FAULT) {
-        interrupts_restore(RFLAGS_INTERRUPT_ENABLE);   /* user mode runs with interrupts on; TLB shootdowns need them */
         if (thread && user_fault_shared(thread, frame, fault_address)) return 1;
         kernel_lock_acquire();
     }

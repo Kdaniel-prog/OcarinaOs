@@ -8,6 +8,7 @@
 #include "drm/drm.h"
 #include "mm/virtual/vmm.h"
 #include "mm/physical/pmm.h"
+#include "lib/memory.h"
 #include "core/log/console.h"
 #include "mm/heap/heap.h"
 #include "lib/crypto/random.h"
@@ -386,7 +387,19 @@ typedef struct {
 } shm_obj_t;
 
 static vnode_t   *g_shm_dir = (void*)0;
-static uint64_t   shm_pages_in_use;
+static uint64_t   shm_pages_in_use;   /* atomic: creation and the last release run without the kernel lock */
+
+/* Takes page_count pages of the shared-memory budget; 0 when that would pass it. */
+static int shm_budget_reserve(uint64_t page_count) {
+    uint64_t budget = pmm_total_pages() / SHM_MEMORY_SHARE;
+    uint64_t used = __atomic_load_n(&shm_pages_in_use, __ATOMIC_RELAXED);
+    do {
+        if (used > budget || page_count > budget - used) return 0;
+    } while (!__atomic_compare_exchange_n(&shm_pages_in_use, &used, used + page_count, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return 1;
+}
+
+static void shm_budget_return(uint64_t page_count) { __atomic_sub_fetch(&shm_pages_in_use, page_count, __ATOMIC_RELAXED); }
 
 static uint64_t shm_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) {
     shm_obj_t *obj = (shm_obj_t *)vn->private;
@@ -396,13 +409,13 @@ static uint64_t shm_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) 
 }
 
 /* unlink /dev/shm/<name>: the pages go with the last open file or mapping. */
-static void shm_release(vnode_t *vn) {
-    if (!vnode_release_finish(vn) || vn->link_count) return;
-    shm_obj_t *object = vn->private;
+static void shm_release(vnode_t *vnode) {
+    if (!vnode_release_finish(vnode) || vnode->link_count) return;
+    shm_obj_t *object = vnode->private;
     pmm_free_contiguous((void *)object->phys_base, object->size / SHM_PAGE_SIZE);
-    shm_pages_in_use -= object->size / SHM_PAGE_SIZE;
+    shm_budget_return(object->size / SHM_PAGE_SIZE);
     kfree(object);
-    kfree(vn);
+    kfree(vnode);
 }
 
 static vnode_ops_t shm_ops = {
@@ -410,19 +423,19 @@ static vnode_ops_t shm_ops = {
     .read      = null_read,
     .write     = null_write,
     .mmap_phys = shm_mmap_phys,
+    .lock_free = 1,
 };
 
 vnode_t *devfs_shm_create(const char *name, uint64_t size) {
     if (!name || !size || !g_shm_dir) return (void*)0;
 
     uint64_t page_count = (size + SHM_PAGE_SIZE - 1) / SHM_PAGE_SIZE;
-    if (page_count > pmm_total_pages() / SHM_MEMORY_SHARE - shm_pages_in_use) return (void*)0;
+    if (!shm_budget_reserve(page_count)) return (void*)0;
     shm_obj_t *object = kmalloc(sizeof(shm_obj_t));
     void *physical = object ? pmm_alloc_contiguous(page_count) : (void*)0;
-    if (!physical) { kfree(object); serial_puts("[SHM] out of memory\n"); return (void*)0; }
+    if (!physical) { kfree(object); shm_budget_return(page_count); serial_puts("[SHM] out of memory\n"); return (void*)0; }
 
-    uint8_t *bytes = (uint8_t *)phys_to_virt((uint64_t)physical);
-    for (uint64_t index = 0; index < page_count * SHM_PAGE_SIZE; index++) bytes[index] = 0;
+    memory_set(phys_to_virt((uint64_t)physical), 0, page_count * SHM_PAGE_SIZE);
     object->phys_base = (uint64_t)physical;
     object->size      = page_count * SHM_PAGE_SIZE;
 
@@ -431,8 +444,7 @@ vnode_t *devfs_shm_create(const char *name, uint64_t size) {
     object->name[length] = '\0';
 
     vnode_t *vnode = ramfs_create_node(g_shm_dir, object->name, VFS_TYPE_CHR, &shm_ops, object);
-    if (!vnode) { pmm_free_contiguous(physical, page_count); kfree(object); return (void*)0; }
-    shm_pages_in_use += page_count;
+    if (!vnode) { pmm_free_contiguous(physical, page_count); kfree(object); shm_budget_return(page_count); return (void*)0; }
     return vnode;
 }
 

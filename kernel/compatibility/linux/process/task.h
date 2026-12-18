@@ -156,6 +156,7 @@ typedef struct linux_thread {
     linux_wait_entry_t    wait_entry;              /* used while sleeping on a linux_wait_queue_t */
     futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT and the PI futex calls */
     struct futex_pi_state *pi_states;              /* contended PI words this thread owns, handed over at exit */
+    int                   pi_states_closed;        /* handed over at exit: no new PI state names it as owner (Linux FUTEX_STATE_DEAD) */
 } linux_thread_t;
 
 linux_thread_t  *linux_current_thread(void);
@@ -262,9 +263,9 @@ void             linux_signal_initialize(void);   /* installs the exception hook
 /* Futex helpers used by thread exit and exec (futex.c) */
 int              futex_wake_address(uint64_t user_address, int count);
 void             futex_release_robust_list(linux_thread_t *thread, int32_t tid);
-/* Hands every contended PI word the thread owns to its first waiter (Linux exit_pi_state_list). */
-void             futex_release_pi_states(linux_thread_t *thread);
-void             linux_thread_release_user_memory(linux_thread_t *thread);
+/* Hands every contended PI word the thread owns to its first waiter (Linux exit_pi_state_list); at exit for good. */
+void             futex_release_pi_states(linux_thread_t *thread, int thread_exits);
+void             linux_thread_release_user_memory(linux_thread_t *thread, int thread_exits);
 
 /* RLIMIT_* defaults of the first process; later ones inherit their parent's (system_syscalls.c). */
 void             linux_resource_limits_default(struct rlimit *limits);

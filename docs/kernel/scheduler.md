@@ -24,10 +24,10 @@ User code runs on all CPUs at once. Kernel code still runs under one **kernel lo
 first step that the Linux, Windows and macOS personalities need, because their tables (fd tables, pipes, sockets, VFS,
 address spaces, `kernel/compatibility/linux/process/wait.c`) have no locks of their own (the PMM, the heap's slab caches and the page cache
 have spinlocks).
-- Taken by `syscall_handle` for every Linux system call that is not lock-free (below; NT and Mach calls never take it), at a CPU exception from ring 3 other
-  than a page fault (`irq.asm`), by a page fault the address-space lock cannot resolve alone (docs/kernel/memory.md,
-  "Address-space lock"), when a new thread starts (`sched_thread_start`) and when an interrupt from ring 3 has a
-  signal to deliver (`sched_user_interrupt_return`).
+- Taken by `syscall_handle` for every Linux system call that is not lock-free (below; NT and Mach calls never take it),
+  by a page fault the address-space lock cannot resolve alone (docs/kernel/memory.md, "Address-space lock"), by
+  io_uring task work on the way to user mode, and when a kernel thread starts (`sched_thread_start`; user threads,
+  NT and Mach threads and those started by `kernel_thread_start_lock_free` set `starts_without_kernel_lock`).
 - Dropped at every return to ring 3 (`trap_return` → `scheduler_return_to_user`, `linux_enter_userspace`).
 - It is a sleeping lock with FIFO hand-off: a waiter blocks, and the releaser makes the first waiter the owner before
   it wakes it. `schedule()` drops it across a context switch and takes it back afterwards with the same depth.
@@ -68,7 +68,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `getpid`, `gettid`, `getcpu` | read the caller's own process and thread |
 | `sched_yield` | the run queue locks |
 | `nanosleep`, `clock_nanosleep` | none: the sleep publishes `sleeping` first ("Kicking a thread") |
-| `futex`, `futex_waitv`, `set_robust_list` | a spinlock per hash bucket; a shared word's key reads the region tree under the address-space lock (shared). The priority-inheritance commands take the kernel lock (linux-abi.md, "Futexes") |
+| `futex`, `futex_waitv`, `set_robust_list` | a spinlock per hash bucket; a shared word's key reads the region tree under the address-space lock (shared). The priority-inheritance commands take the PI lock (linux-abi.md, "Futexes") |
 | `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64` | the descriptor lookup ("Files without the kernel lock"); then the file's own lock, or the kernel lock for a file whose operations are not `lock_free` |
 | `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set with `signal_mask_set` ("Process lock") |
 | `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
@@ -90,12 +90,20 @@ read is an emulated device access that takes QEMU's own global lock.
 | `rt_sigprocmask`, `rt_sigpending`, `sigaltstack`, `rt_sigreturn`, `rt_sigsuspend`, `pause` | none: only the thread writes its own mask and alternate stack; senders read the mask atomically. A process-wide signal the thread starts to block while it is pending is handed to another thread under the process lock (Linux `retarget_shared_pending`) |
 | `uname`, `sethostname`, `setdomainname`, `setns` | the process lock for the namespace pointers and the UTS names; `setns` holds its nsfs file by a reference (process-management.md, "Namespaces") |
 | `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigaction`, `rt_sigtimedwait`, `signalfd`, `signalfd4` | the process lock ("Process lock"): the target lookup and the send share one hold of it; user copies run before or after it. signalfd files are `lock_free` |
-| `clone`, `clone3` with `CLONE_THREAD`, `exit` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) takes the kernel lock for the copy; the last thread's `exit` takes it for the process teardown, and a thread holding priority-inheritance futexes takes it to hand them on |
+| `getpriority`, `setpriority`, `sched_setaffinity`, `sched_getaffinity`, `get_robust_list`, `sysinfo` | the process lock for the target thread lookup, its credentials and the process table; the nice value and CPU mask change under the run queue locks |
+| `adjtimex`, `clock_adjtime`, `clock_settime`, `settimeofday` | `clock_lock` |
+| `syslog` | the syslog lock (a sleeping lock for the syslog readers and line buffers, ranked before the address-space lock); a blocking read waits outside it |
+| `reboot`, `kexec_load` | the shutdown claims itself atomically and each step locks for itself (network lock, VFS lock, block bounce-buffer lock, hot-plug lock); `kexec_load` and `reboot(LINUX_REBOOT_CMD_KEXEC)` share Linux's `kexec_trylock` (`kexec_busy`), so the image cannot change once a kexec reboot has started |
+| `shm_create` | an atomic shared-memory budget; the node goes through the VFS lock and the descriptor through `fd_install_current` |
+| `clone`, `clone3` with `CLONE_THREAD`, `exit` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) takes the kernel lock for the copy; the last thread's `exit` takes it for the process teardown; the PI lock hands on the priority-inheritance futexes an exiting thread holds |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
-  work, a CPU-time limit or a bad register state waits; only then the call takes the kernel lock and runs the normal
-  return path. A signal sent just after that check is delivered at the next kernel entry, as for a thread in user mode.
+  work, a CPU-time limit or a bad register state waits; only then it runs the normal return path, which takes no
+  kernel lock either: delivery, group stops and exits use the process lock, the freezer the cgroup lock, and only
+  io_uring task work still takes the kernel lock. A signal sent just after that check is delivered at the next kernel
+  entry, as for a thread in user mode. User-mode exceptions and interrupt returns run the same path without the
+  kernel lock; only a page fault the shared path cannot resolve takes it (stage 8).
 - **Faults on user memory:** a fault in `copy_to_user` tries the address-space lock alone first; a file, swap or
   low-memory fault takes the kernel lock for itself (`kernel_fault_on_user_memory`). With interrupts off and no kernel
   lock the fault fails with `-EFAULT`, like Linux's `pagefault_disable`.
@@ -210,19 +218,23 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    Each driver gets its own lock and its files become `lock_free`. Done: evdev.
 8. Memory reclaim: the reclaim thread and direct reclaim under their own lock, the rest of the page cache, the locked
    fault path (file pages, swap-in, low memory), `mlock` and `msync`, the OOM killer.
-9. Signals: the process lock ("Process lock"). Done: `rt_sigprocmask`, `rt_sigpending` and `sigaltstack`
+9. ✅ Signals: the process lock ("Process lock"). Done: `rt_sigprocmask`, `rt_sigpending` and `sigaltstack`
    (`OCARINA-SCHED-SIGMASK-SCALING`); then every signal call and signalfd, temporary masks in `ppoll` and
    `epoll_pwait`, and `CLOCK_PROCESS_CPUTIME_ID`. `OCARINA-SCHED-SIGNAL-RACES` sends real-time signals from 4 threads
    with `tgkill` and `sigqueue` while `sigaction` flips the action, stops, continues and kills children from one thread
-   while another collects them with `waitpid`, and checks that ignored SIGCHLD reaps at once. Left: delivery on the way
-   back to user mode, which still takes the kernel lock around the process lock.
-10. Processes: fork and clone, execve, exit and wait, credentials and rlimits, futex priority inheritance, then the
+   while another collects them with `waitpid`, and checks that ignored SIGCHLD reaps at once. Delivery on the way
+   back to user mode, after a call, an exception or an interrupt, runs without the kernel lock too.
+10. Processes: fork and clone, execve, exit and wait, credentials and rlimits, futex priority inheritance (done: the PI lock), then the
     remaining small calls (`uname`, `prctl`, …). Done first: the calls that only read the caller's own thread, and
     descriptor-creating calls (table above), then `uname`, `sethostname`, `setdomainname` and `setns`
     (`OCARINA-SCHED-UTS-RACES`), then `clone(CLONE_THREAD)` and the exit of a thread that is not the last under the
     cgroup lock (`OCARINA-SCHED-CGROUP-RACES`). Left: fork, execve, the last thread's exit, wait4, credentials,
     rlimits and `prctl`; terminal and io_uring teardown still need the kernel lock.
-11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path.
+11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path
+    (done: user-mode exceptions enter without the kernel lock, and user, NT and Mach threads start without it, as do
+    the network, ACPI work, orderly power-off and services threads through `kernel_thread_start_lock_free`). Left: the
+    services thread's reaper and sound work (process teardown, stage 10; the card list, stage 7), reclaim (stage 8)
+    and the driver threads of stage 7.
     Then the kernel lock is deleted.
     11a. ✅ NT and Mach calls run without the kernel lock. They have no shared state of their own (per-process handle
     tables, no named objects or ports yet); files go through the VFS lock, and a read from a file that is not
@@ -446,7 +458,8 @@ Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
    Then an open file's **position lock** (getdents64 copies to user memory under it), the **epoll nesting lock** and
    the **epoll instance mutexes** (an instance before the instances it watches; `epoll_wait` copies out under its
-   mutex), then an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
+   mutex), the **PI lock** (`synchronization/futex/futex_priority_inheritance.c`; it reads and writes PI words under it),
+   the **syslog lock** (`system/log/kmsg.c`; lines are copied to user memory under it), an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
    `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the
    **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). The **file-lock table lock**

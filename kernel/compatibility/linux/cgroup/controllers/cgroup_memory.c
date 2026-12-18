@@ -327,13 +327,16 @@ void cgroup_memory_removed(cgroup_t *cgroup) {
     dying_list = cgroup;
 }
 
+/* The services thread; cgroup_memory_removed adds to the list under the same cgroup lock. */
 void cgroup_memory_dying_release(void) {
+    cgroup_lock_acquire();
     for (cgroup_t **link = &dying_list; *link; ) {
         cgroup_t *cgroup = *link;
         if (__atomic_load_n(&cgroup->memory.own_charges, __ATOMIC_SEQ_CST)) { link = &cgroup->memory.dying_next; continue; }
         *link = cgroup->memory.dying_next;
         cgroup_put(cgroup);
     }
+    cgroup_lock_release();
 }
 
 void cgroup_memory_initialize(void) {

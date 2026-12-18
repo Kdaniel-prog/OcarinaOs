@@ -77,7 +77,9 @@ static const uint16_t lock_free_syscalls[] = {
     94,  /* lchown */
     95,  /* umask */
     96,  /* gettimeofday */
+    99,  /* sysinfo */
     102, /* getuid */
+    103, /* syslog */
     104, /* getgid */
     107, /* geteuid */
     108, /* getegid */
@@ -92,8 +94,13 @@ static const uint16_t lock_free_syscalls[] = {
     131, /* sigaltstack */
     137, /* statfs */
     138, /* fstatfs */
+    140, /* getpriority */
+    141, /* setpriority */
     158, /* arch_prctl */
+    159, /* adjtimex */
     162, /* sync */
+    164, /* settimeofday */
+    169, /* reboot */
     170, /* sethostname */
     171, /* setdomainname */
     186, /* gettid */
@@ -101,16 +108,20 @@ static const uint16_t lock_free_syscalls[] = {
     200, /* tkill */
     201, /* time */
     202, /* futex */
+    203, /* sched_setaffinity */
+    204, /* sched_getaffinity */
     213, /* epoll_create */
     217, /* getdents64 */
     218, /* set_tid_address */
     221, /* fadvise64 */
+    227, /* clock_settime */
     228, /* clock_gettime */
     229, /* clock_getres */
     230, /* clock_nanosleep */
     232, /* epoll_wait */
     233, /* epoll_ctl */
     234, /* tgkill */
+    246, /* kexec_load */
     253, /* inotify_init */
     254, /* inotify_add_watch */
     255, /* inotify_rm_watch */
@@ -127,6 +138,7 @@ static const uint16_t lock_free_syscalls[] = {
     270, /* pselect6 */
     271, /* ppoll */
     273, /* set_robust_list */
+    274, /* get_robust_list */
     277, /* sync_file_range */
     280, /* utimensat */
     281, /* epoll_pwait */
@@ -146,6 +158,7 @@ static const uint16_t lock_free_syscalls[] = {
     296, /* pwritev */
     297, /* rt_tgsigqueueinfo */
     299, /* recvmmsg */
+    305, /* clock_adjtime */
     306, /* syncfs */
     307, /* sendmmsg */
     308, /* setns */
@@ -155,6 +168,7 @@ static const uint16_t lock_free_syscalls[] = {
     319, /* memfd_create */
     326, /* copy_file_range */
     332, /* statx */
+    400, /* shm_create */
     435, /* clone3 */
     436, /* close_range */
     439, /* faccessat2 */
@@ -168,12 +182,8 @@ static int interrupted_result(int64_t result) {
 
 /* A lock-free call returns straight to user mode unless signals, a stop, a freeze, io_uring work or a restart wait. */
 static void return_from_lock_free_call(linux_thread_t *thread, trap_frame_t *frame) {
-    if (kernel_lock_held() || interrupted_result((int64_t)frame->rax) || linux_return_work_pending(thread, frame)) {
-        kernel_lock_acquire();
-        linux_return_from_syscall(frame);
-        return;
-    }
-    accounting_user_return(thread);
+    if (interrupted_result((int64_t)frame->rax) || linux_return_work_pending(thread, frame)) linux_return_from_syscall(frame);
+    else accounting_user_return(thread);
 }
 
 void syscall_handle(trap_frame_t *frame) {

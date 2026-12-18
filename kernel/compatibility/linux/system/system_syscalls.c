@@ -1,4 +1,5 @@
 #include "compatibility/linux/process/task.h"
+#include "compatibility/linux/process/process_lock.h"
 #include "mm/physical/pmm.h"
 #include "vfs/pseudo_filesystems/devfs/devfs.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
@@ -25,7 +26,9 @@ static int64_t sys_sysinfo(uint64_t address) {
     struct sysinfo information;
     memory_set(&information, 0, sizeof(information));
     uint16_t processes = 0;
+    process_lock_acquire();
     for (linux_process_t *process = linux_process_table(); process; process = process->next_in_table) processes++;
+    process_lock_release();
     information.uptime   = (int64_t)(tick_count / TICKS_PER_SECOND);
     information.freeram  = (uint64_t)pmm_free_pages() * PAGE_BYTES;
     information.totalram = (uint64_t)pmm_total_pages() * PAGE_BYTES;
@@ -116,17 +119,17 @@ static int64_t sys_shm_create(uint64_t name_address, uint64_t size) {
     name[SHM_NAME_MAX - 1] = '\0';   /* longer names are cut, as before */
     int64_t copied = copy_string_from_user(name, name_address, SHM_NAME_MAX - 1);
     if (copied < 0) return copied;
-    vnode_t *vn = devfs_shm_create(name, size);
-    if (!vn) return -ENOMEM;
-    vn->uid = current_credentials()->fsuid;
-    ramfs_set_access(vn, SHM_OBJECT_MODE, current_credentials()->fsgid);
+    vnode_t *vnode = devfs_shm_create(name, size);
+    if (!vnode) return -ENOMEM;
+    vnode->uid = current_credentials()->fsuid;
+    ramfs_set_access(vnode, SHM_OBJECT_MODE, current_credentials()->fsgid);
     char path[sizeof("/dev/shm/") + SHM_NAME_MAX];
     string_copy(path, "/dev/shm/", sizeof(path));
     string_copy(path + sizeof("/dev/shm/") - 1, name, SHM_NAME_MAX);
     open_file_t *file;
-    int result = open_file_from_vnode(vn, path, O_RDWR, &file);
+    int result = open_file_from_vnode(vnode, path, O_RDWR, &file);
     if (result < 0) return result;
-    return fd_install(linux_current_process()->files, file, 0, 0);
+    return fd_install_current(file, 0);
 }
 
 void linux_register_system_syscalls(syscall_fn_t *table) {

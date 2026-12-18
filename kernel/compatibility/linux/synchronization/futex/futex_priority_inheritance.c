@@ -2,7 +2,12 @@
 #include "futex.h"
 #include "sched/sched.h"
 #include "mm/heap/heap.h"
+#include "lib/locks/sleep_lock.h"
+#include "compatibility/linux/process/process_lock.h"
 #include <stddef.h>
+
+/* Guards every PI state, the owners' pi_states lists and PI waiters leaving their buckets (docs/kernel/linux-abi.md). */
+static sleep_lock_t priority_inheritance_lock = SLEEP_LOCK_INITIALIZER;
 
 static int32_t current_tid(void) { return (int32_t)sched_current()->tid; }
 
@@ -52,9 +57,11 @@ static void state_release_if_unused(futex_bucket_t *bucket, futex_pi_state_t *st
 
 /* The longest waiter (FIFO; Linux orders by priority, which is equal for all SCHED_OTHER threads). */
 static futex_waiter_t *state_first_waiter(futex_bucket_t *bucket, const futex_pi_state_t *state) {
-    for (futex_waiter_t *waiter = bucket->head; waiter; waiter = waiter->next)
-        if (waiter->pi_state == state) return waiter;
-    return NULL;
+    spinlock_acquire(&bucket->lock);
+    futex_waiter_t *waiter = bucket->head;
+    while (waiter && waiter->pi_state != state) waiter = waiter->next;
+    spinlock_release(&bucket->lock);
+    return waiter;
 }
 
 /* The waiter leaves the bucket owning the word; fix_word: it writes its own TID (owner exit, Linux fixup_pi_owner). */
@@ -130,6 +137,22 @@ typedef struct lock_request {
     uint8_t     requeue;
 } lock_request_t;
 
+/* A thread past its exit hand-over never owns a new state; the PI lock keeps a found owner alive (Linux attach_to_pi_owner). */
+static linux_thread_t *owner_find(int32_t tid) {
+    process_lock_acquire();
+    linux_thread_t *owner = linux_thread_find(tid);
+    if (owner && owner->pi_states_closed) owner = NULL;
+    process_lock_release();
+    return owner;
+}
+
+/* The owner exited: -EAGAIN when its robust-list exit changed the word meanwhile, else -ESRCH (Linux handle_exit_race). */
+static int owner_gone(uint64_t address, uint32_t expected) {
+    uint32_t current;
+    if (get_user(current, address) < 0) return -EFAULT;
+    return current == expected ? -ESRCH : -EAGAIN;
+}
+
 /* The PI state the locker must wait on; NULL with *result 0 = taken without waiting, else an errno. */
 static futex_pi_state_t *lock_attempt(const lock_request_t *request, int *result) {
     uint64_t address = request->address;
@@ -150,18 +173,24 @@ static futex_pi_state_t *lock_attempt(const lock_request_t *request, int *result
         if (changed < 0) { *result = changed; return NULL; }
         if (changed) continue;
         if (state) { *result = 0; return state; }
-        linux_thread_t *owner = linux_thread_find((int32_t)(current & FUTEX_TID_MASK));
-        if (!owner) { *result = -ESRCH; return NULL; }
+        linux_thread_t *owner = owner_find((int32_t)(current & FUTEX_TID_MASK));
+        if (!owner) {
+            *result = owner_gone(address, current | FUTEX_WAITERS);
+            if (*result == -EAGAIN) continue;
+            return NULL;
+        }
         state = state_create(bucket, request->key, owner);
         *result = state ? 0 : -ENOMEM;
         return state;
     }
 }
 
-/* Sleeps until a hand-off (woken), the deadline or a signal; returns the linux_sleep_until result. */
+/* Sleeps without the PI lock until a hand-off, the deadline or a signal; leaves the bucket under the lock again. */
 static int waiter_sleep(futex_waiter_t *waiter, uint64_t deadline) {
+    sleep_lock_release(&priority_inheritance_lock);
     int result = WAIT_WOKEN;
     while (result == WAIT_WOKEN && !waiter->woken) result = linux_sleep_until(deadline);
+    sleep_lock_acquire(&priority_inheritance_lock);
     futex_waiter_unqueue(waiter);
     return result;
 }
@@ -212,7 +241,8 @@ static int64_t unlock(uint64_t address) {
     return 0;
 }
 
-void futex_release_pi_states(linux_thread_t *thread) {
+void futex_release_pi_states(linux_thread_t *thread, int thread_exits) {
+    sleep_lock_acquire(&priority_inheritance_lock);
     while (thread->pi_states) {
         futex_pi_state_t *state = thread->pi_states;
         futex_bucket_t *bucket = futex_bucket_of(state->key);
@@ -222,6 +252,8 @@ void futex_release_pi_states(linux_thread_t *thread) {
         state->waiter_count = 0;
         state_release_if_unused(bucket, state);
     }
+    thread->pi_states_closed = thread_exits;
+    sleep_lock_release(&priority_inheritance_lock);
 }
 
 /* ── WAIT_REQUEUE_PI and CMP_REQUEUE_PI (condition variables over PI mutexes) ── */
@@ -281,6 +313,16 @@ static int requeue_move(futex_bucket_t *bucket, futex_waiter_t *waiter, uint64_t
     return 0;
 }
 
+/* The first waiter on key, which leaves only under the PI lock once checked here; *mismatch: it does not wait for target. */
+static futex_waiter_t *requeue_next(futex_bucket_t *bucket, futex_key_t key, futex_key_t target, int *mismatch) {
+    spinlock_acquire(&bucket->lock);
+    futex_waiter_t *waiter = bucket->head;
+    while (waiter && !futex_key_equal(waiter->key, key)) waiter = waiter->next;
+    *mismatch = waiter && (!waiter->requeue_priority_inheritance || !futex_key_equal(waiter->requeue_target, target));
+    spinlock_release(&bucket->lock);
+    return waiter;
+}
+
 static int64_t compare_requeue(const futex_call_t *call) {
     int requeue_count = (int)(uint32_t)call->timeout_or_count;
     if (call->value != 1 || requeue_count < 0) return -EINVAL;
@@ -293,12 +335,9 @@ static int64_t compare_requeue(const futex_call_t *call) {
     if (get_user(current, call->address) < 0) return -EFAULT;
     if (current != call->third_value) return -EAGAIN;
     futex_bucket_t *bucket = futex_bucket_of(key);
-    int handled = 0, requeued = 0;
-    for (futex_waiter_t *waiter = bucket->head, *following; waiter; waiter = following) {
-        following = waiter->next;
-        if (!futex_key_equal(waiter->key, key)) continue;
-        if (!waiter->requeue_priority_inheritance || !futex_key_equal(waiter->requeue_target, target))
-            return handled ? handled : -EINVAL;
+    int handled = 0, requeued = 0, mismatch;
+    for (futex_waiter_t *waiter; (waiter = requeue_next(bucket, key, target, &mismatch));) {
+        if (mismatch) return handled ? handled : -EINVAL;
         if (!handled && requeue_take_for(bucket, waiter, call->second_address)) { handled++; continue; }
         if (requeued == requeue_count) break;
         result = requeue_move(bucket, waiter, call->second_address);
@@ -320,7 +359,7 @@ static int deadline_of(const futex_call_t *call, uint64_t *deadline) {
     return 0;
 }
 
-int64_t futex_priority_inheritance_command(const futex_call_t *call) {
+static int64_t command_run(const futex_call_t *call) {
     int with_realtime_flag = call->command == FUTEX_LOCK_PI2 || call->command == FUTEX_WAIT_REQUEUE_PI;
     if (call->clock == CLOCK_REALTIME && !with_realtime_flag) return -ENOSYS;
     int result = futex_address_check(call->address);
@@ -339,4 +378,11 @@ int64_t futex_priority_inheritance_command(const futex_call_t *call) {
         return result < 0 ? result : wait_requeue(call, deadline);
     default:                    return compare_requeue(call);
     }
+}
+
+int64_t futex_priority_inheritance_command(const futex_call_t *call) {
+    sleep_lock_acquire(&priority_inheritance_lock);
+    int64_t result = command_run(call);
+    sleep_lock_release(&priority_inheritance_lock);
+    return result;
 }

@@ -59,10 +59,12 @@ static int64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t command, ui
         system_power_down(SYSTEM_POWER_OFF);
     case LINUX_REBOOT_CMD_SW_SUSPEND:
         return -ENOSYS;   /* a kernel without CONFIG_HIBERNATION */
-    case LINUX_REBOOT_CMD_KEXEC:
-        if (!kexec_image_loaded()) return -EINVAL;
+    case LINUX_REBOOT_CMD_KEXEC: {
+        int claimed = kexec_reboot_claim();
+        if (claimed < 0) return claimed;
         device_shutdown_all();
         kexec_reboot();
+    }
     default:
         return -EINVAL;
     }

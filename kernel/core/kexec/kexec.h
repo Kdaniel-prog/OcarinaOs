@@ -14,6 +14,7 @@ typedef struct {
 
 /* Linux do_kexec_load: checks and copies the segments as the image to boot (none: unload); 0 or a negative errno. */
 int  kexec_image_load(uint64_t entry, const kexec_segment_t *segments, uint64_t segment_count);
-int  kexec_image_loaded(void);
-/* reboot(LINUX_REBOOT_CMD_KEXEC) with an image loaded: stops CPUs and DMA, copies the image into place and enters it. */
+/* Before reboot(LINUX_REBOOT_CMD_KEXEC): -EBUSY during a load, -EINVAL with no image, 0 once the image can no longer change. */
+int  kexec_reboot_claim(void);
+/* After kexec_reboot_claim: stops CPUs and DMA, copies the image into place and enters it. */
 void __attribute__((noreturn)) kexec_reboot(void);

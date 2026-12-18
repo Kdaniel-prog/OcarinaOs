@@ -2166,6 +2166,65 @@ static void test_cgroup_races(void) {
     report("CGROUP-RACES", !atomic_load(&cgroup_race_failures) && settled, detail);
 }
 
+/* ── Priority-inheritance futexes under the PI lock: owners exit holding a robust PI mutex while others lock it ── */
+
+#define PI_RACE_OWNERS 300
+
+static pthread_mutex_t pi_race_mutex;
+static atomic_int pi_race_done, pi_race_failures, pi_race_owner_deaths;
+static long pi_race_counter;
+
+/* A mutex whose owner died comes back with EOWNERDEAD once; the new owner makes it consistent. */
+static int pi_race_lock(void) {
+    int result = pthread_mutex_lock(&pi_race_mutex);
+    if (result != EOWNERDEAD) return result;
+    atomic_fetch_add(&pi_race_owner_deaths, 1);
+    return pthread_mutex_consistent(&pi_race_mutex);
+}
+
+static void *pi_race_locker(void *argument) {
+    long *locked = argument;
+    while (!atomic_load(&pi_race_done)) {
+        if (pi_race_lock() != 0) { atomic_fetch_add(&pi_race_failures, 1); return NULL; }
+        pi_race_counter++;
+        (*locked)++;
+        pthread_mutex_unlock(&pi_race_mutex);
+    }
+    return NULL;
+}
+
+/* Exits holding the mutex: the exit hand-over passes it to a waiter, with FUTEX_OWNER_DIED from the robust list. */
+static void *pi_race_dying_owner(void *argument) {
+    if (pi_race_lock() != 0) atomic_fetch_add(&pi_race_failures, 1);
+    return argument;
+}
+
+static void test_pi_races(void) {
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT);
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    pthread_mutex_init(&pi_race_mutex, &attributes);
+    pthread_t lockers[WORKER_COUNT - 1];
+    long locked[WORKER_COUNT - 1] = { 0 };
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_create(&lockers[index], NULL, pi_race_locker, &locked[index]);
+    for (int round = 0; round < PI_RACE_OWNERS; round++) {
+        pthread_t owner;
+        if (pthread_create(&owner, NULL, pi_race_dying_owner, NULL) != 0) { atomic_fetch_add(&pi_race_failures, 1); continue; }
+        pthread_join(owner, NULL);
+    }
+    atomic_store(&pi_race_done, 1);
+    long total = 0;
+    for (int index = 0; index < WORKER_COUNT - 1; index++) { pthread_join(lockers[index], NULL); total += locked[index]; }
+    if (pi_race_lock() != 0 || pthread_mutex_unlock(&pi_race_mutex) != 0) atomic_fetch_add(&pi_race_failures, 1);
+    int deaths = atomic_load(&pi_race_owner_deaths);
+    char detail[200];
+    snprintf(detail, sizeof(detail), "%d owners exit holding a robust PI mutex while %d threads lock it %ld times; "
+             "%d owner deaths seen, %d failures, counter intact: %s", PI_RACE_OWNERS, WORKER_COUNT - 1, total, deaths,
+             atomic_load(&pi_race_failures), pi_race_counter == total ? "yes" : "no");
+    report("PI-RACES", !atomic_load(&pi_race_failures) && deaths == PI_RACE_OWNERS && pi_race_counter == total, detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_cpu_frequency();
@@ -2182,6 +2241,7 @@ int main(int argc, char **argv) {
     test_signal_races();
     test_uts_races();
     test_cgroup_races();
+    test_pi_races();
     test_affinity();
     test_nice();
     test_sleep();
