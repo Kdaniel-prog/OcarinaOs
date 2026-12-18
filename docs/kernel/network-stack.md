@@ -6,6 +6,7 @@ Roadmap track E1 (tickets NET-1 to NET-5 and NET-7 in [backlog.md](../backlog.md
 ## Layers
 ```
 kernel/compatibility/linux/network/socket_syscalls.c   socket(), bind(), sendmsg(), ... generic dispatch to a socket family
+kernel/compatibility/linux/network/socket_family.c     calls into a family, under the network lock for the stack's families
 kernel/compatibility/linux/network/inet/inet_socket.c       AF_INET and AF_INET6 datagram families (UDP, raw), shared SOL_SOCKET/SOL_IP/SOL_IPV6 options
 kernel/compatibility/linux/network/inet/tcp_socket.c        AF_INET and AF_INET6 stream families (TCP options, poll, blocking rules)
 kernel/compatibility/linux/network/network_ioctl.c     SIOCGIF* / SIOCSIF* interface ioctls
@@ -37,10 +38,31 @@ kernel/net/ipv6/dhcpv6/dhcpv6.c         DHCPv6 client per interface (RFC 8415)
 kernel/net/dns/resolver.c       /etc/resolv.conf from DHCP, DHCPv6 and router advertisements
 kernel/net/core/network_procfs.c /proc/net/if_inet6, /proc/net/ipv6_route, IPv6 sysctls
 kernel/net/core/net.c            Ethernet input, network thread, link changes
+kernel/net/core/network_lock.c   the stack's own recursive sleeping lock
 kernel/net/core/network_interface.c  interfaces (lo + drivers), ifindexes, deferred frame queue
 ```
-Every syscall and the network thread hold the kernel lock, so the stack needs no locks of its own. Interrupt handlers
-only call `network_request_service()`.
+
+## Locking
+The stack has its own lock instead of the kernel lock (KLOCK-1 stage 5, [scheduler.md](scheduler.md#removing-the-kernel-lock-klock-1)):
+- `network_lock` (`kernel/net/core/network_lock.c`) is a recursive sleeping mutex with FIFO hand-off. It guards every
+  interface, route, neighbour, timer, socket table, UDP and raw queue and TCP connection. The network thread holds it
+  for one service pass; socket calls hold it for the whole family call (`socket_family.c`), poll and `FIONREAD` for the
+  readiness check, release for the teardown; the interface ioctls, rtnetlink requests, the firewall netlink family and
+  the `/proc/net` files take it around their stack calls.
+- A socket that waits drops it (`socket_wait` releases every level and takes them back), so a blocked `recv` never
+  stalls the stack. Wake-ups go through the socket's wait queue, whose spinlock the waker takes under the network lock.
+- Interrupt handlers never take it: they only call `network_request_service()`. Frames from the Linux driver shim and
+  frames sent to `lo` go into the deferred queue, which has its own irqsave spinlock.
+- Lock order: the network lock before wait-queue spinlocks. Code under the network lock may still take the kernel lock
+  for what has not moved off it yet (the VFS when DHCP writes `/etc/resolv.conf`, netlink broadcasts, `SIGPIPE`). The
+  kernel lock is dropped whenever its holder sleeps, so a thread that holds it and waits for the network lock cannot
+  deadlock with one that holds the network lock and waits for it.
+- A driver's `set_up` runs without the network lock, because the Linux shim reports the result from another thread.
+- `network_lock_assert_held()` in the receive, transmit and timer entry points logs `network lock not held in <function>`;
+  the smoke test counts that line as a crash.
+- One lock for the whole stack is the first step: AF_INET traffic no longer serializes with files, futexes or other
+  system calls, but two sockets still serialize with each other. Per-socket locks and hashed lookup locks, as Linux
+  has, are the next step (backlog NET-LOCK).
 
 ## Network thread and timers
 The thread polls interfaces, processes deferred frames, refreshes links and runs expired timers. Then it sleeps until
@@ -50,7 +72,7 @@ Timers (`network_timer.c`) live in an AVL tree ordered by millisecond deadline; 
 earliest wakes the thread. With nothing pending the stack costs no wakeups (rule 5).
 
 Frames sent to `lo` and frames from the Linux driver shim go through a deferred queue, so a send never recurses into
-the receive path. Socket syscalls drain that queue before they return (`deliver_looped_back_frames`), so a datagram
+the receive path. Socket calls drain that queue before they drop the network lock (`socket_family.c`), so a datagram
 sent to 127.0.0.1 is readable as soon as `sendto` returns, as on Linux.
 
 ## IPv4, ARP and ICMP

@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -1016,7 +1017,7 @@ static int epoll_waiters_woken(void) {
 #define UNIX_STREAM_BYTES (256 * 1024)
 #define UNIX_PIECE_MAXIMUM 3000
 
-static int unix_stream_ends[2];
+static int stream_ends[2];
 
 /* Pieces of changing sizes, so sends and receives split the counting pattern at different places. */
 static void *unix_stream_writer(void *argument) {
@@ -1025,7 +1026,7 @@ static void *unix_stream_writer(void *argument) {
     for (int sent = 0, size = 1; sent < UNIX_STREAM_BYTES; size = size % UNIX_PIECE_MAXIMUM + 7) {
         int length = size < UNIX_STREAM_BYTES - sent ? size : UNIX_STREAM_BYTES - sent;
         for (int index = 0; index < length; index++) piece[index] = (uint8_t)(sent + index);
-        ssize_t written = send(unix_stream_ends[0], piece, (size_t)length, 0);
+        ssize_t written = send(stream_ends[0], piece, (size_t)length, 0);
         if (written <= 0) return NULL;
         sent += (int)written;
     }
@@ -1033,39 +1034,39 @@ static void *unix_stream_writer(void *argument) {
 }
 
 static int unix_stream_intact(void) {
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, unix_stream_ends) < 0) return 0;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, stream_ends) < 0) return 0;
     pthread_t writer;
     pthread_create(&writer, NULL, unix_stream_writer, NULL);
     uint8_t piece[UNIX_PIECE_MAXIMUM];
     int received = 0, intact = 1;
     for (int size = 5; received < UNIX_STREAM_BYTES && intact; size = size % UNIX_PIECE_MAXIMUM + 11) {
-        ssize_t length = recv(unix_stream_ends[1], piece, (size_t)size, 0);
+        ssize_t length = recv(stream_ends[1], piece, (size_t)size, 0);
         if (length <= 0) { intact = 0; break; }
         for (ssize_t index = 0; index < length; index++) if (piece[index] != (uint8_t)(received + index)) intact = 0;
         received += (int)length;
     }
     pthread_join(writer, NULL);
-    close(unix_stream_ends[0]);
-    close(unix_stream_ends[1]);
+    close(stream_ends[0]);
+    close(stream_ends[1]);
     return intact;
 }
 
-static void *unix_blocked_receiver(void *argument) {
+static void *blocked_receiver(void *argument) {
     char byte;
-    *(ssize_t *)argument = recv(unix_stream_ends[1], &byte, 1, 0);
+    *(ssize_t *)argument = recv(stream_ends[1], &byte, 1, 0);
     return NULL;
 }
 
 /* A receive blocked on an empty socket ends with end of file when the other end closes. */
 static int unix_hangup_wakes_receiver(void) {
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, unix_stream_ends) < 0) return 0;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, stream_ends) < 0) return 0;
     ssize_t result = -2;
     pthread_t receiver;
-    pthread_create(&receiver, NULL, unix_blocked_receiver, &result);
+    pthread_create(&receiver, NULL, blocked_receiver, &result);
     usleep(20000);
-    close(unix_stream_ends[0]);
+    close(stream_ends[0]);
     pthread_join(receiver, NULL);
-    close(unix_stream_ends[1]);
+    close(stream_ends[1]);
     return result == 0;
 }
 
@@ -1139,6 +1140,106 @@ static void test_file_races(void) {
     report("FILE-RACES", pipe_intact && close_survived && epoll_woken && stream_intact && hangup && rights && unique, detail);
 }
 
+#define INET_ROUNDS     64
+#define INET_PIECE      4096
+#define INET_DATAGRAMS  64
+
+static int loopback_listener(struct sockaddr_in *address) {
+    socklen_t length = sizeof(*address);
+    *address = (struct sockaddr_in){ .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0 || bind(listener, (struct sockaddr *)address, sizeof(*address)) < 0 || listen(listener, 1) < 0 ||
+        getsockname(listener, (struct sockaddr *)address, &length) < 0) { if (listener >= 0) close(listener); return -1; }
+    return listener;
+}
+
+/* ends[0] is the connecting side, ends[1] the accepted one; 0 on success. */
+static int tcp_loopback_pair(int ends[2]) {
+    struct sockaddr_in address;
+    int listener = loopback_listener(&address);
+    if (listener < 0) return -1;
+    ends[0] = socket(AF_INET, SOCK_STREAM, 0);
+    int connected = ends[0] >= 0 && connect(ends[0], (struct sockaddr *)&address, sizeof(address)) == 0;
+    ends[1] = connected ? accept(listener, NULL, NULL) : -1;
+    close(listener);
+    if (ends[1] >= 0) return 0;
+    if (ends[0] >= 0) close(ends[0]);
+    return -1;
+}
+
+static int receive_exactly(int fd, uint8_t *buffer, int length) {
+    for (int received = 0; received < length; ) {
+        ssize_t got = recv(fd, buffer + received, (size_t)(length - received), 0);
+        if (got <= 0) return 0;
+        received += (int)got;
+    }
+    return 1;
+}
+
+static int tcp_stream_intact(int seed) {
+    int ends[2];
+    if (tcp_loopback_pair(ends) < 0) return 0;
+    uint8_t piece[INET_PIECE], back[INET_PIECE];
+    int intact = 1;
+    for (int round = 0; round < INET_ROUNDS && intact; round++) {
+        for (int index = 0; index < INET_PIECE; index++) piece[index] = (uint8_t)(seed + round + index);
+        intact = send(ends[0], piece, sizeof(piece), 0) == (ssize_t)sizeof(piece) && receive_exactly(ends[1], back, INET_PIECE) &&
+                 !memcmp(piece, back, sizeof(piece));
+    }
+    close(ends[0]);
+    close(ends[1]);
+    return intact;
+}
+
+static int udp_datagrams_intact(int seed) {
+    struct sockaddr_in address = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t length = sizeof(address);
+    int receiver = socket(AF_INET, SOCK_DGRAM, 0), sender = socket(AF_INET, SOCK_DGRAM, 0), intact = receiver >= 0 && sender >= 0;
+    if (intact) intact = bind(receiver, (struct sockaddr *)&address, sizeof(address)) == 0 &&
+                         getsockname(receiver, (struct sockaddr *)&address, &length) == 0;
+    for (int datagram = 0; datagram < INET_DATAGRAMS && intact; datagram++) {
+        int value = seed * INET_DATAGRAMS + datagram, got = -1;
+        intact = sendto(sender, &value, sizeof(value), 0, (struct sockaddr *)&address, sizeof(address)) == sizeof(value) &&
+                 recv(receiver, &got, sizeof(got), 0) == sizeof(got) && got == value;
+    }
+    if (receiver >= 0) close(receiver);
+    if (sender >= 0) close(sender);
+    return intact;
+}
+
+static atomic_int inet_failures;
+
+static void *inet_worker(void *argument) {
+    int seed = (int)(intptr_t)argument;
+    if (!tcp_stream_intact(seed) || !udp_datagrams_intact(seed)) atomic_fetch_add(&inet_failures, 1);
+    return NULL;
+}
+
+/* A TCP receive blocked under the network lock ends with end of file when the peer closes. */
+static int tcp_hangup_wakes_receiver(void) {
+    if (tcp_loopback_pair(stream_ends) < 0) return 0;
+    ssize_t result = -2;
+    pthread_t receiver;
+    pthread_create(&receiver, NULL, blocked_receiver, &result);
+    usleep(20000);
+    close(stream_ends[0]);
+    pthread_join(receiver, NULL);
+    close(stream_ends[1]);
+    return result == 0;
+}
+
+/* AF_INET runs under the network stack's own lock: transfers on every CPU at once stay intact. */
+static void test_inet_races(void) {
+    pthread_t workers[WORKER_COUNT];
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&workers[index], NULL, inet_worker, (void *)(intptr_t)index);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(workers[index], NULL);
+    int hangup = tcp_hangup_wakes_receiver();
+    char detail[160];
+    snprintf(detail, sizeof(detail), "%d threads: loopback TCP streams and UDP datagrams intact %s, hangup wakes a TCP receiver %s",
+             WORKER_COUNT, atomic_load(&inet_failures) ? "no" : "yes", hangup ? "yes" : "no");
+    report("INET-RACES", !atomic_load(&inet_failures) && hangup, detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_cpu_frequency();
@@ -1148,6 +1249,7 @@ int main(int argc, char **argv) {
     test_fault_scaling();
     test_vdso();
     test_file_races();
+    test_inet_races();
     test_affinity();
     test_nice();
     test_sleep();

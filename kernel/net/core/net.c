@@ -2,6 +2,7 @@
 #include "net.h"
 #include "network_interface.h"
 #include "network_timer.h"
+#include "network_lock.h"
 #include "net/core/neighbour/neighbour.h"
 #include "net/ipv4/ipv4.h"
 #include "net/ipv4/dhcp/dhcp.h"
@@ -85,21 +86,31 @@ static uint64_t network_next_deadline(void) {
     return deadline;
 }
 
+/* One pass over the interfaces and timers under the network lock; non-zero when a driver has more frames waiting. */
+static int network_service(void) {
+    int budget_exhausted;
+    network_lock_acquire();
+    network_interface_poll_all(&budget_exhausted);
+    network_interface_flush_transmit_all();
+    network_interface_process_deferred();
+    network_interface_refresh_links();
+    network_timers_run(network_milliseconds());
+    network_lock_release();
+    return budget_exhausted;
+}
+
 static void network_thread(void) {
     for (;;) {
         __atomic_store_n(&network_work_pending, 0, __ATOMIC_RELEASE);
-        int budget_exhausted;
-        network_interface_poll_all(&budget_exhausted);
-        network_interface_flush_transmit_all();
-        network_interface_process_deferred();
-        network_interface_refresh_links();
-        network_timers_run(network_milliseconds());
-        if (budget_exhausted) {
+        if (network_service()) {
             // More frames are waiting: let other threads run, then poll again.
             sched_yield();
             continue;
         }
-        wait_queue_wait_timeout(&network_wait_queue, network_work_is_pending, NULL, network_next_deadline());
+        network_lock_acquire();
+        uint64_t deadline = network_next_deadline();
+        network_lock_release();
+        wait_queue_wait_timeout(&network_wait_queue, network_work_is_pending, NULL, deadline);
     }
 }
 
@@ -188,14 +199,17 @@ static void network_self_test(void) {
 }
 
 void network_shutdown(void) {
+    network_lock_acquire();
     for (int position = 0; position < network_interface_count(); position++) {
         dhcp_interface_release(network_interface_at(position));
         dhcpv6_interface_release(network_interface_at(position));
     }
     network_interface_flush_transmit_all();
+    network_lock_release();
 }
 
 void net_init(void) {
+    network_lock_acquire();
     network_interface_loopback();
     network_interface_set_receive_handler(receive_frame);
     addrconf_initialize();
@@ -207,5 +221,6 @@ void net_init(void) {
         dhcp_interface_changed(network_interface_at(position));
         addrconf_interface_changed(network_interface_at(position));
     }
+    network_lock_release();
     kernel_thread_start(network_thread);
 }

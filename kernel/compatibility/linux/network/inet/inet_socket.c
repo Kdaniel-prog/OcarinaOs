@@ -3,6 +3,7 @@
 #include "net/core/network_interface.h"
 #include "net/ip/raw.h"
 #include "net/udp/udp.h"
+#include "net/core/network_lock.h"
 #include "mm/heap/heap.h"
 
 typedef struct {
@@ -233,8 +234,10 @@ static int datagram_poll(open_file_t *file, poll_table_t *table) {
     datagram_socket_t *socket = file->private_data;
     poll_wait(table, &socket->common.queue);
     int ready = POLLOUT;
+    network_lock_acquire();
     if (receive_queue_of(socket)->head || socket->read_shutdown) ready |= POLLIN;
     if (datagram_pending_error(socket)) ready |= POLLERR;
+    network_lock_release();
     return ready;
 }
 
@@ -461,27 +464,33 @@ static int64_t datagram_ioctl(open_file_t *file, uint64_t request, uint64_t argu
     datagram_socket_t *socket = file->private_data;
     if (request == FIONREAD) {
         // Linux reports the size of the next datagram, not the whole queue.
+        network_lock_acquire();
         network_packet_t *next = receive_queue_of(socket)->head;
-        return put_user(next ? (int32_t)next->length : 0, argument);
+        int32_t length = next ? (int32_t)next->length : 0;
+        network_lock_release();
+        return put_user(length, argument);
     }
     return network_interface_ioctl(request, argument);
 }
 
 static void datagram_release(open_file_t *file) {
     datagram_socket_t *socket = file->private_data;
+    network_lock_acquire();
     if (socket->udp) udp_socket_destroy(socket->udp);
     if (socket->raw) raw_socket_destroy(socket->raw);
+    network_lock_release();
     kfree(socket);
 }
 
 static const socket_family_operations_t datagram_family = {
     .bind = datagram_bind, .connect = datagram_connect, .send = datagram_send, .receive = datagram_receive,
     .shutdown = datagram_shutdown, .name = datagram_name, .set_option = datagram_set_option, .get_option = datagram_get_option,
+    .network_stack = 1,
 };
 
 static const file_operations_t datagram_operations = {
     .read = socket_file_read, .write = socket_file_write, .poll = datagram_poll, .ioctl = datagram_ioctl,
-    .release = datagram_release,
+    .release = datagram_release, .lock_free = 1,
 };
 
 static int datagram_socket_create(const socket_request_t *request, open_file_t **file) {
@@ -508,7 +517,7 @@ static int datagram_socket_create(const socket_request_t *request, open_file_t *
     return 0;
 }
 
-int inet_socket_create(const socket_request_t *request, open_file_t **file) {
+static int socket_create_for_type(const socket_request_t *request, open_file_t **file) {
     int ipv6 = request->domain == AF_INET6;
     socket_request_t resolved = *request;
     switch (request->type) {
@@ -527,4 +536,11 @@ int inet_socket_create(const socket_request_t *request, open_file_t **file) {
     default:
         return -ESOCKTNOSUPPORT;
     }
+}
+
+int inet_socket_create(const socket_request_t *request, open_file_t **file) {
+    network_lock_acquire();
+    int result = socket_create_for_type(request, file);
+    network_lock_release();
+    return result;
 }
