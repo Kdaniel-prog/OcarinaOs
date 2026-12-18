@@ -219,7 +219,7 @@ OcarinaOs objects (`kernel_bridge_files.c`):
 | `dma_alloc_coherent`, `dma_set_mask_and_coherent` | `dma_allocate` under the device's `coherent_dma_mask` and any nonzero bus limit (PMM DMA32 zone for 32-bit masks), zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
 | `ioremap`, `ioremap_wc`, `iounmap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio`, `vmm_map_mmio_write_combining`, `vmm_unmap_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). Uncached or write-combining (PAT), 2 MiB pages where aligned, NULL when the window is full ([memory.md](../kernel/memory.md#dma-buffers-and-device-memory)). |
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `kernel/hal/bus/pci` | Legacy config space only. Extended capabilities (â‰¥ 0x100) report "absent" until H1 brings ECAM. |
-| `pci_alloc_irq_vectors`, `request_irq` | `pci_attach_interrupt_without_msix` (MSI, else INTx) | `CONFIG_PCI_MSI=n`, so drivers ask for INTx; `pdev->irq` is `32 + device index`. See "Interrupts". |
+| `pci_alloc_irq_vectors`, `pci_irq_vector`, `pci_enable_msi`, `pci_enable_msix_range`, `request_irq` | `pci_enable_msix` / `pci_enable_msi` with `idt_allocate_vector` per vector; without vectors `pci_attach_interrupt_without_msix` (MSI, else INTx) | `CONFIG_PCI_MSI=y`. INTx is `32 + device index`, message vector *n* is `4096 + 32 × device index + n`. See "Interrupts". |
 | `task_struct`, `kthread`-style tasks, `current`, `schedule`, `wake_up_process` | `process_create(PERSONALITY_KERNEL)` + `thread_create` (every kernel stack is 16 KiB with a guard page below, as Linux drivers expect; never DMA from a stack buffer) | A per-thread table in the bridge maps the scheduler thread to its `task_struct`. |
 | `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler, under the Linux lock | `wait_event` is upstream's macro; the shim implements `prepare_to_wait_event`, `__wake_up` and the sleeping locks. |
 | `spinlock_t`, `rwlock_t` | upstream `CONFIG_SMP=n` versions | They only disable preemption/interrupts; the Linux lock gives the mutual exclusion. |
@@ -243,9 +243,14 @@ OcarinaOs objects (`kernel_bridge_files.c`):
 | module parameters | compiled-in defaults | Nothing parses a Linux command line. |
 
 ### Interrupts
-- `request_threaded_irq` attaches the device's real interrupt through the bridge with
-  `pci_attach_interrupt_without_msix`: MSI if the device has it, else INTx through the IOAPIC.
-  MSI-X is never chosen, because the Linux driver (built with `CONFIG_PCI_MSI=n`) does not program its vectors.
+- `pci_alloc_irq_vectors` (`device/pci_vectors.c`) tries MSI-X, then one MSI vector, then INTx, as
+  `drivers/pci/msi/api.c` does. Each MSI-X entry gets its own IDT vector (`idt_allocate_vector`) and is programmed
+  with `pci_enable_msix`; at most 32 vectors per device. `pci_irq_vector` returns the vector's Linux interrupt number,
+  and `pci_free_irq_vectors` clears the enable bits (`pci_disable_message_interrupts`), turns INTx back on and
+  returns the IDT vectors. Affinity masks are ignored: Linux code runs on one CPU at a time.
+- `pci_enable_msix_range` accepts entries `0..n-1` in order, which is what every linked driver passes.
+- `request_threaded_irq` on a message vector only installs the line's signal; on the INTx number it attaches the
+  device's interrupt with `pci_attach_interrupt_without_msix`: MSI if the device has it, else INTx through the IOAPIC.
 - The handler needs the Linux lock, so it cannot run in interrupt context. The bridge's interrupt routine only marks
   the line pending and wakes the line's own `irq` thread, which runs the handler and the threaded handler. A threaded
   handler that sleeps therefore stalls no timer, tasklet or other interrupt line.
@@ -255,7 +260,8 @@ OcarinaOs objects (`kernel_bridge_files.c`):
 - A level-triggered INTx would fire again at once, so the bridge sets the device's *Interrupt Disable* command bit
   until the handler has run (the trick VFIO uses for INTx). MSI is edge-triggered and needs no masking.
 - The `irq` threads and `linux-events` block when nothing is pending: no polling, no periodic wakeups.
-- Smoke step 7 checks `(1af4:1005) interrupt: INTx` (virtio has MSI-X only, so it falls back to INTx).
+- Smoke step 7 checks both paths: virtio-rng with `vectors=0` (no MSI-X) on `(1af4:1005) interrupt: INTx`, and
+  Linux virtio-gpu with one MSI-X vector per queue plus config (`virtio-pci 0000:00:01.0: 3 MSI-X vectors`).
 
 ### Pages, vmemmap and page pools
 Linux inlines (`page_to_pfn`, `pfn_to_page`, `page_address`, `page_ref_*`, `compound_head`, the `page->pp` fields) run unchanged on our frames.
@@ -427,8 +433,7 @@ Each ticket lists what it needs, what to build, and how it is checked.
 ### Stage 1b: platform integration (after H1, H3, H5 are merged)
 - [x] 1.3 **Real interrupts.** Done 2026-12-12: `request_irq` attaches MSI or INTx through `pci_attach_interrupt`,
   handlers run on per-line `irq` threads, and the per-tick polling is gone (see "Interrupts").
-  - Still open: MSI-X with several vectors (`CONFIG_PCI_MSI=y`, `pci_alloc_irq_vectors`, `pci_irq_vector`) for
-    iwlwifi's per-queue interrupts.
+  MSI-X with several vectors per device done 2026-12-19 (hw-gpu): `CONFIG_PCI_MSI=y`, `pci_alloc_irq_vectors`.
 - [ ] 1.4 **Firmware files.** Partly done 2026-12-14: Limine modules named `firmware:<name>` appear as `/lib/firmware/<name>`, and `regulatory.db` loads that way (smoke step 14). Open: the `linux-firmware` files of the real drivers (ticket 3.6).
   - Fetch the needed `linux-firmware` files at build time.
   - Interim: pack them as Limine modules under `/lib/firmware`. Final: load from the H5 root filesystem.
@@ -498,7 +503,7 @@ framebuffer.
     `page_frag_*`, `page_pool_*`, `build_skb` and `napi_build_skb`. Intel adapters are delegated by class (0x0280 from
     vendor 8086; iwlwifi's own ID table picks the chip), MT7921E/MT7922/MT7920 by device ID. QEMU has no Intel or MediaTek
     Wi-Fi device, so both are **linked, untested on real hardware**.
-  - Every driver needs its firmware (ticket 1.4); iwlwifi also needs MSI-X with several vectors (ticket 1.3).
+  - Every driver needs its firmware (ticket 1.4); their MSI-X vectors come from `pci_alloc_irq_vectors` (ticket 1.3).
 
 ### Real-hardware test procedure (ticket 3.6)
 1. `make linux-compatibility-fetch && make linux-compatibility-iso`; write
@@ -513,7 +518,7 @@ framebuffer.
 5. Report the PCI ID, the firmware lines and the first error to the backlog (ticket HW).
 
 ## Known limitations
-- Linux drivers get one interrupt per device (MSI or INTx); MSI-X with several vectors is ticket 1.3's open part.
+- MSI-X vectors all target the bootstrap CPU, and multi-message MSI is not offered (drivers get one MSI vector).
 - `vmalloc` is physically contiguous. `struct page` exists for frames the shim hands out (see "Pages, vmemmap and page pools"), not for small `kmalloc` objects. `skb_add_rx_frag` copies the fragment.
 - DMA is identity-mapped. Masks below 32 bits are refused. There is no IOMMU and no bounce buffering.
 - `iounmap` leaves the mapping in place.

@@ -100,12 +100,13 @@ linux_compatibility_checks=(
     "[linux] self-test: page pool, fragments and lazy vmemmap backing|shim: page pool recycling and destroy, fragment refcounts and lazily backed vmemmap"
     ": bound to driver virtio-pci|Linux virtio-pci probed the device"
     ": bound to driver virtio_rng|Linux virtio-rng probed the virtio device"
-    "(1af4:1005) interrupt: INTx|Linux virtio-pci handler runs on the device interrupt (INTx)"
+    "(1af4:1005) interrupt: INTx|Linux virtio-pci handler runs on the device interrupt (INTx, the device has no MSI-X here)"
     "registered, read 16 random bytes|random bytes read through the Linux driver"
 )
 linux_graphics_checks=(
     "[GPU] ocarina.drm=linux|ocarina.drm=linux: kernel/drm and the native virtio-gpu driver step aside"
     ": bound to driver virtio_gpu|Linux virtio_gpu probed the virtio-gpu device"
+    "virtio-pci 0000:00:01.0: 3 MSI-X vectors|Linux virtio-pci: one MSI-X vector per queue plus config (pci_alloc_irq_vectors)"
     "[drm] Initialized virtio_gpu|Linux DRM core registered /dev/dri/card0"
     "[drm-test] driver virtio_gpu|drm_test opens card0 of Linux's DRM"
     "[drm-test] page flip event received|Linux DRM KMS: dumb buffer scanout + page flip"
@@ -854,7 +855,7 @@ if [ "$virgl_available" -eq 1 ]; then
 fi
 if [ "$linux_compatibility_available" -eq 1 ]; then
     boot_until "$work_directory/linux.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux.expected" -- \
-        -machine q35 -m 512M -cdrom third_party/linux/build/ocarina-linux-compatibility.iso -device virtio-rng-pci &
+        -machine q35 -m 512M -cdrom third_party/linux/build/ocarina-linux-compatibility.iso -device virtio-rng-pci,vectors=0 &
     boot_until "$work_directory/wifi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wifi.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU" -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
         -drive file="$work_directory/wifi.img",if=none,id=wifi0,format=raw -device ide-hd,drive=wifi0,bus=ide.0 &

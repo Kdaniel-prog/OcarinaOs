@@ -3,6 +3,9 @@
 #include <linux/types.h>
 #include <linux/device.h>
 #include <linux/sched.h>
+#include "driver_compatibility/linux/kernel_bridge.h"
+
+struct pci_dev;
 
 void linux_compatibility_memory_initialize(void);
 void linux_compatibility_processor_initialize(void);
@@ -26,7 +29,10 @@ void linux_compatibility_tasklets_run(void);
 bool linux_compatibility_napi_pending(void);
 void linux_compatibility_napi_run(void);
 void linux_compatibility_network_initialize(void);
-int  linux_compatibility_pci_index_of_irq(unsigned int irq);
+int  linux_compatibility_pci_device_index(const struct pci_dev *pdev);
+unsigned int linux_compatibility_pci_intx_irq(int index);
+/* Which INTx line or message vector a Linux interrupt number names; false when none. */
+bool linux_compatibility_pci_interrupt_source(unsigned int irq, linux_compatibility_interrupt_source_t *source);
 bool linux_compatibility_workqueues_initialize(void);
 /* Boot self-tests (docs/drivers/linux-driver-compatibility.md, "Self-tests"); true when they pass. */
 bool linux_compatibility_workqueue_self_test(void);

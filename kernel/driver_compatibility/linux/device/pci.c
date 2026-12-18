@@ -1,4 +1,4 @@
-/* kernel/driver_compatibility/linux/device/pci.c — Linux PCI bus over kernel/hal/bus/pci: delegated devices, driver matching, config space, BARs, IRQ vectors. */
+/* kernel/driver_compatibility/linux/device/pci.c — Linux PCI bus over kernel/hal/bus/pci: delegated devices, driver matching, config space, BARs. */
 #include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/errno.h>
@@ -12,7 +12,6 @@
 #define PCI_ALL_STANDARD_BARS ((1 << PCI_STD_NUM_BARS) - 1)
 #define PCI_BAR_PREFETCHABLE  0x08
 #define PCI_CAPABILITY_LIST_LIMIT 48   /* drivers/pci/pci.h PCI_FIND_CAP_TTL: guards against looped lists */
-#define PCI_IRQ_BASE              32   /* Linux interrupt number of delegated PCI device 0; 0 means none */
 #define PCI_FLR_DELAY_MILLISECONDS   100  /* PCIe 6.0 sec 6.6.2: wait this long after an FLR before the first access */
 #define PCI_FLR_ATTEMPTS             10
 #define PCI_HEADER_DWORDS            16
@@ -32,7 +31,7 @@ static struct shim_pci_device **registered_devices;
 static int registered_device_count;
 static DEFINE_MUTEX(rescan_remove_mutex);
 
-static int ocarina_index(const struct pci_dev *pdev)
+int linux_compatibility_pci_device_index(const struct pci_dev *pdev)
 {
     return container_of(pdev, struct shim_pci_device, pci)->ocarina_index;
 }
@@ -131,7 +130,7 @@ int pci_read_config_byte(const struct pci_dev *pdev, int where, u8 *value)
         *value = 0xff;
         return PCIBIOS_BAD_REGISTER_NUMBER;
     }
-    *value = linux_compatibility_pci_read8(ocarina_index(pdev), (u8)where);
+    *value = linux_compatibility_pci_read8(linux_compatibility_pci_device_index(pdev), (u8)where);
     return PCIBIOS_SUCCESSFUL;
 }
 
@@ -141,7 +140,7 @@ int pci_read_config_word(const struct pci_dev *pdev, int where, u16 *value)
         *value = 0xffff;
         return PCIBIOS_BAD_REGISTER_NUMBER;
     }
-    *value = linux_compatibility_pci_read16(ocarina_index(pdev), (u8)where);
+    *value = linux_compatibility_pci_read16(linux_compatibility_pci_device_index(pdev), (u8)where);
     return PCIBIOS_SUCCESSFUL;
 }
 
@@ -151,7 +150,7 @@ int pci_read_config_dword(const struct pci_dev *pdev, int where, u32 *value)
         *value = 0xffffffff;
         return PCIBIOS_BAD_REGISTER_NUMBER;
     }
-    *value = linux_compatibility_pci_read32(ocarina_index(pdev), (u8)where);
+    *value = linux_compatibility_pci_read32(linux_compatibility_pci_device_index(pdev), (u8)where);
     return PCIBIOS_SUCCESSFUL;
 }
 
@@ -159,7 +158,7 @@ int pci_write_config_word(const struct pci_dev *pdev, int where, u16 value)
 {
     if (where < 0 || where > PCI_CFG_SPACE_SIZE - 2 || (where & 1))
         return PCIBIOS_BAD_REGISTER_NUMBER;
-    linux_compatibility_pci_write16(ocarina_index(pdev), (u8)where, value);
+    linux_compatibility_pci_write16(linux_compatibility_pci_device_index(pdev), (u8)where, value);
     return PCIBIOS_SUCCESSFUL;
 }
 
@@ -167,7 +166,7 @@ int pci_write_config_dword(const struct pci_dev *pdev, int where, u32 value)
 {
     if (where < 0 || where > PCI_CFG_SPACE_SIZE - 4 || (where & 3))
         return PCIBIOS_BAD_REGISTER_NUMBER;
-    linux_compatibility_pci_write32(ocarina_index(pdev), (u8)where, value);
+    linux_compatibility_pci_write32(linux_compatibility_pci_device_index(pdev), (u8)where, value);
     return PCIBIOS_SUCCESSFUL;
 }
 
@@ -330,7 +329,7 @@ static void pci_resources_read(struct pci_dev *pdev)
 {
     for (int bar = 0; bar < PCI_STD_NUM_BARS; bar++) {
         linux_compatibility_pci_bar_t decoded;
-        if (!linux_compatibility_pci_bar(ocarina_index(pdev), bar, &decoded) || !decoded.size)
+        if (!linux_compatibility_pci_bar(linux_compatibility_pci_device_index(pdev), bar, &decoded) || !decoded.size)
             continue;
         struct resource *resource = &pdev->resource[bar];
         resource->start = decoded.address;
@@ -377,7 +376,7 @@ static void pci_device_create(int index)
     pci_read_config_word(pdev, PCI_SUBSYSTEM_VENDOR_ID, &pdev->subsystem_vendor);
     pci_read_config_word(pdev, PCI_SUBSYSTEM_ID, &pdev->subsystem_device);
     pci_read_config_byte(pdev, PCI_INTERRUPT_PIN, &pdev->pin);
-    pdev->irq = PCI_IRQ_BASE + index;
+    pdev->irq = linux_compatibility_pci_intx_irq(index);
     pdev->pm_cap = pci_find_capability(pdev, PCI_CAP_ID_PM);
     pdev->msi_cap = pci_find_capability(pdev, PCI_CAP_ID_MSI);
     pdev->msix_cap = pci_find_capability(pdev, PCI_CAP_ID_MSIX);
@@ -433,12 +432,6 @@ int linux_compatibility_pci_discover(void)
     registered_device_count = linux_compatibility_pci_device_count();
     registered_devices = kcalloc(registered_device_count, sizeof(*registered_devices), GFP_KERNEL);
     return registered_devices ? pci_devices_create_missing() : 0;
-}
-
-int linux_compatibility_pci_index_of_irq(unsigned int irq)
-{
-    int index = (int)irq - PCI_IRQ_BASE;
-    return irq >= PCI_IRQ_BASE && index < linux_compatibility_pci_device_count() ? index : -1;
 }
 
 /* Capability version 2 implements every register; version 1 ends after the link registers (endpoints have no others). */

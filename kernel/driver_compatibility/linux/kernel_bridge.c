@@ -322,9 +322,8 @@ static void linux_interrupt_dispatch(void *slot) {
     interrupt->signal(interrupt->context);
 }
 
-/* Linux drivers here see INTx only (CONFIG_PCI_MSI=n), so MSI-X, which needs driver programming, is never chosen. */
-int linux_compatibility_pci_interrupt_attach(int index, void (*signal)(void *context), void *context) {
-    if (index < 0 || index >= LINUX_INTERRUPT_SLOTS) return 0;
+/* A driver that asked for no vectors gets its device interrupt as one MSI when it can, else INTx; MSI-X needs the driver's own vectors. */
+static int linux_intx_attach(int index, void (*signal)(void *context), void *context) {
     linux_interrupt_t *interrupt = &linux_interrupts[index];
     interrupt->signal = signal;
     interrupt->context = context;
@@ -332,14 +331,106 @@ int linux_compatibility_pci_interrupt_attach(int index, void (*signal)(void *con
     return interrupt->mode != PCI_INTERRUPT_NONE;
 }
 
-void linux_compatibility_pci_interrupt_detach(int index) {
-    linux_interrupt_t *interrupt = &linux_interrupts[index];
-    pci_detach_interrupt(pci_device_at(index), linux_interrupt_dispatch, interrupt);
+/* One MSI or MSI-X vector the driver allocated with pci_alloc_irq_vectors; signal is NULL until request_irq. */
+typedef struct {
+    void (*signal)(void *context);
+    void  *context;
+    int    idt_vector;
+} linux_message_vector_t;
+
+typedef struct {
+    linux_message_vector_t *vectors;
+    int                     count;
+} linux_message_vectors_t;
+
+static linux_message_vectors_t linux_message_vectors[LINUX_INTERRUPT_SLOTS];
+
+static void linux_message_vector_dispatch(void *slot) {
+    linux_message_vector_t *vector = slot;
+    void (*signal)(void *context) = __atomic_load_n(&vector->signal, __ATOMIC_ACQUIRE);
+    if (signal) signal(vector->context);
+}
+
+static linux_message_vector_t *linux_message_vector(const linux_compatibility_interrupt_source_t *source) {
+    if (source->device_index < 0 || source->device_index >= LINUX_INTERRUPT_SLOTS || source->vector_number < 0) return NULL;
+    linux_message_vectors_t *table = &linux_message_vectors[source->device_index];
+    return source->vector_number < table->count ? &table->vectors[source->vector_number] : NULL;
+}
+
+int linux_compatibility_pci_interrupt_attach(const linux_compatibility_interrupt_source_t *source,
+                                             void (*signal)(void *context), void *context) {
+    if (source->vector_number == LINUX_COMPATIBILITY_INTX)
+        return source->device_index >= 0 && source->device_index < LINUX_INTERRUPT_SLOTS &&
+               linux_intx_attach(source->device_index, signal, context);
+    linux_message_vector_t *vector = linux_message_vector(source);
+    if (!vector) return 0;
+    vector->context = context;
+    __atomic_store_n(&vector->signal, signal, __ATOMIC_RELEASE);
+    return 1;
+}
+
+void linux_compatibility_pci_interrupt_detach(const linux_compatibility_interrupt_source_t *source) {
+    if (source->vector_number != LINUX_COMPATIBILITY_INTX) {
+        linux_message_vector_t *vector = linux_message_vector(source);
+        if (vector) __atomic_store_n(&vector->signal, NULL, __ATOMIC_RELEASE);
+        return;
+    }
+    linux_interrupt_t *interrupt = &linux_interrupts[source->device_index];
+    pci_detach_interrupt(pci_device_at(source->device_index), linux_interrupt_dispatch, interrupt);
     interrupt->mode = PCI_INTERRUPT_NONE;
 }
 
-void linux_compatibility_pci_interrupt_unmask(int index) {
-    if (linux_interrupts[index].mode == PCI_INTERRUPT_LEGACY) linux_interrupt_set_intx_disable(index, 0);
+/* Message interrupts are edge-triggered, so only INTx is ever masked. */
+void linux_compatibility_pci_interrupt_unmask(const linux_compatibility_interrupt_source_t *source) {
+    if (source->vector_number == LINUX_COMPATIBILITY_INTX && linux_interrupts[source->device_index].mode == PCI_INTERRUPT_LEGACY)
+        linux_interrupt_set_intx_disable(source->device_index, 0);
+}
+
+/* As Linux's pci_free_irq_vectors: messages off, INTx back on, the first allocated IDT vectors returned. */
+static void linux_message_vectors_release(int index, int allocated) {
+    linux_message_vectors_t *table = &linux_message_vectors[index];
+    pci_disable_message_interrupts(pci_device_at(index));
+    linux_interrupt_set_intx_disable(index, 0);
+    for (int number = 0; number < allocated; number++) idt_register_handler((uint8_t)table->vectors[number].idt_vector, NULL, NULL);
+    kfree(table->vectors);
+    *table = (linux_message_vectors_t){ 0 };
+}
+
+int linux_compatibility_pci_message_vectors_enable(int index, int count, int msix) {
+    if (index < 0 || index >= LINUX_INTERRUPT_SLOTS || count < 1 || count > LINUX_COMPATIBILITY_MESSAGE_VECTORS_MAXIMUM) return 0;
+    linux_message_vectors_t *table = &linux_message_vectors[index];
+    if (table->count || (!msix && count != 1)) return 0;
+    table->vectors = heap_allocate(sizeof(linux_message_vector_t) * (unsigned long)count, MEMORY_TAG_LINUX_COMPATIBILITY);
+    if (!table->vectors) return 0;
+    memset(table->vectors, 0, sizeof(linux_message_vector_t) * (unsigned long)count);
+    const pci_device_t *device = pci_device_at(index);
+    for (int number = 0; number < count; number++) {
+        int idt_vector = idt_allocate_vector(linux_message_vector_dispatch, &table->vectors[number]);
+        if (idt_vector < 0) {
+            linux_message_vectors_release(index, number);
+            return 0;
+        }
+        table->vectors[number].idt_vector = idt_vector;
+        if ((msix ? pci_enable_msix(device, (uint16_t)number, (uint8_t)idt_vector) : pci_enable_msi(device, (uint8_t)idt_vector)) != 0) {
+            linux_message_vectors_release(index, number + 1);
+            return 0;
+        }
+    }
+    table->count = count;
+    return 1;
+}
+
+void linux_compatibility_pci_message_vectors_disable(int index) {
+    if (index >= 0 && index < LINUX_INTERRUPT_SLOTS && linux_message_vectors[index].count)
+        linux_message_vectors_release(index, linux_message_vectors[index].count);
+}
+
+int linux_compatibility_pci_message_vector_count(int index) {
+    return index >= 0 && index < LINUX_INTERRUPT_SLOTS ? linux_message_vectors[index].count : 0;
+}
+
+int linux_compatibility_pci_msix_table_size(int index) {
+    return pci_msix_table_size(pci_device_at(index));
 }
 
 int linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pci_bar_t *bar) {

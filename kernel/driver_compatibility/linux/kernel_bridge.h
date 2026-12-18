@@ -77,10 +77,23 @@ void          linux_compatibility_pci_write16(int index, unsigned char offset, u
 int           linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pci_bar_t *bar);
 /* ocarina.drm=linux without nomodeset: GPUs go to Linux's DRM drivers instead of kernel/drm. */
 int           linux_compatibility_graphics_enabled(void);
+/* A Linux interrupt number's origin: a device's INTx line or one of its MSI/MSI-X vectors. */
+#define LINUX_COMPATIBILITY_INTX (-1)
+#define LINUX_COMPATIBILITY_MESSAGE_VECTORS_MAXIMUM 32   /* per device; the IDT has about 190 dynamic vectors for everyone */
+typedef struct {
+    int device_index;
+    int vector_number;   /* LINUX_COMPATIBILITY_INTX, or the vector's number among the device's message vectors */
+} linux_compatibility_interrupt_source_t;
 /* signal(context) runs in interrupt context; INTx stays masked at the device until the shim calls unmask. */
-int           linux_compatibility_pci_interrupt_attach(int index, void (*signal)(void *context), void *context);
-void          linux_compatibility_pci_interrupt_detach(int index);
-void          linux_compatibility_pci_interrupt_unmask(int index);
+int           linux_compatibility_pci_interrupt_attach(const linux_compatibility_interrupt_source_t *source,
+                                                       void (*signal)(void *context), void *context);
+void          linux_compatibility_pci_interrupt_detach(const linux_compatibility_interrupt_source_t *source);
+void          linux_compatibility_pci_interrupt_unmask(const linux_compatibility_interrupt_source_t *source);
+/* MSI-X entries 0..count-1, or one MSI vector when msix is 0; 1 on success, 0 when the device or the IDT cannot. */
+int           linux_compatibility_pci_message_vectors_enable(int index, int count, int msix);
+void          linux_compatibility_pci_message_vectors_disable(int index);
+int           linux_compatibility_pci_message_vector_count(int index);
+int           linux_compatibility_pci_msix_table_size(int index);
 
 long          linux_compatibility_firmware_size(const char *path);
 int           linux_compatibility_firmware_read(const char *path, void *buffer, unsigned long size);

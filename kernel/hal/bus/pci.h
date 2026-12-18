@@ -107,6 +107,8 @@ typedef enum {
 pci_interrupt_mode_t pci_attach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context);
 /* For devices whose MSI-X mode needs per-cause routing the driver does not program (MSI, else INTx). */
 pci_interrupt_mode_t pci_attach_interrupt_without_msix(const pci_device_t *device, interrupt_handler_t handler, void *context);
+/* Clears the MSI and MSI-X enable bits; the vectors stay with whoever allocated them. */
+void pci_disable_message_interrupts(const pci_device_t *device);
 /* Undoes pci_attach_interrupt on a driver's error or removal path. */
 void pci_detach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context);
 

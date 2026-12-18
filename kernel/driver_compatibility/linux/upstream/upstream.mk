@@ -79,7 +79,7 @@ LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/driver_compatibil
             $(addprefix runtime/, string.o format.o printk.o random.o scheduling.o rcu.o timer.o workqueue.o time.o firmware.o \
                 hw_random.o notifier.o crypto.o module.o kthread.o seq_file.o processor.o) \
             $(addprefix memory/, memory.o io.o dma.o page.o page_pool.o mapping.o user_memory.o) \
-            $(addprefix device/, device.o pci.o interrupt.o i2c.o) \
+            $(addprefix device/, device.o pci.o pci_vectors.o interrupt.o i2c.o) \
             $(addprefix filesystem/, file.o shmem.o) \
             $(addprefix network/, skbuff.o netdevice.o napi.o netlink.o) \
             $(addprefix graphics/, graphics.o graphics_address.o graphics_memory.o graphics_backing.o))
