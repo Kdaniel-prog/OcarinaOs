@@ -22,6 +22,10 @@ const struct kernel_param_ops param_ops_bool;
 const struct kernel_param_ops param_ops_int;
 const struct kernel_param_ops param_ops_uint;
 const struct kernel_param_ops param_ops_charp;
+const struct kernel_param_ops param_ops_ulong;
+
+/* init/main.c runs jump_label_init before any initcall; without CONFIG_JUMP_LABEL that only sets this. */
+bool static_key_initialized = true;
 
 struct uts_namespace init_uts_ns = {
     .name = { .sysname = "Linux", .nodename = "ocarina", .release = UTS_RELEASE, .machine = "x86_64" },
@@ -67,6 +71,7 @@ static void initcalls_run(void *argument)
 
 void linux_compatibility_initialize(void)
 {
+    linux_compatibility_processor_initialize();
     linux_compatibility_memory_initialize();
     if (!linux_compatibility_task_start(initcalls_run, NULL, "linux-init"))
         printk(KERN_ERR "driver compatibility layer: cannot start the linux-init thread\n");

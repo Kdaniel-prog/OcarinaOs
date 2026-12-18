@@ -1,7 +1,6 @@
 /* Shared Linux DRM memory allocators and asynchronous DMA completion in the driver kernel. */
 #include <drm/drm_buddy.h>
 #include <drm/drm_mm.h>
-#include <drm/drm_print.h>
 #include <drm/gpu_scheduler.h>
 #include <linux/completion.h>
 #include <linux/dma-fence.h>
@@ -9,31 +8,20 @@
 #include <linux/irq_work.h>
 #include <linux/slab.h>
 #include "driver_compatibility/linux/internal.h"
+#include <video/cmdline.h>
+#include <video/nomodeset.h>
 
-void drm_printf(struct drm_printer *printer, const char *format, ...)
+/* nomodeset keeps every GPU away from Linux (pci.c delegates none), so a Linux driver that runs may modeset. */
+bool video_firmware_drivers_only(void)
 {
-    va_list arguments;
-    va_start(arguments, format);
-    drm_vprintf(printer, format, &arguments);
-    va_end(arguments);
+    return false;
 }
 
-void drm_dev_printk(const struct device *device, const char *level, const char *format, ...)
+/* No video= options: nothing parses a Linux kernel command line. */
+const char *video_get_options(const char *name)
 {
-    va_list arguments;
-    va_start(arguments, format);
-    struct va_format message = { .fmt = format, .va = &arguments };
-    dev_printk(level, device, "%pV", &message);
-    va_end(arguments);
-}
-
-void __drm_err(const char *format, ...)
-{
-    va_list arguments;
-    va_start(arguments, format);
-    struct va_format message = { .fmt = format, .va = &arguments };
-    printk(KERN_ERR "[drm] %pV", &message);
-    va_end(arguments);
+    (void)name;
+    return NULL;
 }
 
 static bool range_test(void)

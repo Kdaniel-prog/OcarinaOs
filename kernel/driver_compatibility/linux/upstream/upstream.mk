@@ -5,6 +5,8 @@ LINUX_UPSTREAM_TAG     := v6.18
 LINUX_UPSTREAM_SOURCE  := third_party/linux/source
 LINUX_UPSTREAM_OUTPUT  := third_party/linux/build
 LINUX_UPSTREAM_ISO     := $(LINUX_UPSTREAM_OUTPUT)/ocarina-linux-compatibility.iso
+# The same ISO booting with ocarina.drm=linux: Linux's DRM and virtio-gpu driver own the GPU (docs/drivers/graphics.md).
+LINUX_GRAPHICS_ISO     := $(LINUX_UPSTREAM_OUTPUT)/ocarina-linux-graphics.iso
 LINUX_UPSTREAM_CONFIG  := $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/linux.config
 LINUX_UPSTREAM_PREPARED := $(LINUX_UPSTREAM_OUTPUT)/include/generated/autoconf.h
 
@@ -12,24 +14,42 @@ LINUX_SCHEDULER_PATH := drivers/gpu/drm/scheduler
 LINUX_TTM_PATH := drivers/gpu/drm/ttm
 LINUX_TTM_BUFFER_SOURCES := $(addprefix $(LINUX_TTM_PATH)/,ttm_tt.c ttm_bo_util.c)
 LINUX_TTM_BUFFER_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_TTM_BUFFER_SOURCES))
-LINUX_GPUVM_SOURCES := drivers/gpu/drm/drm_gem.c drivers/gpu/drm/drm_gpuvm.c
-LINUX_GPUVM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_GPUVM_SOURCES))
-LINUX_GRAPHICS_SOURCES := drivers/gpu/drm/drm_exec.c \
+# The DRM core (drm.o), the KMS helpers (drm_kms_helper.o) and the virtio-gpu driver, as drivers/gpu/drm/Makefile lists them (GPU-1).
+LINUX_DRM_PATH := drivers/gpu/drm
+LINUX_DRM_CORE_SOURCES := $(addprefix $(LINUX_DRM_PATH)/, drm_atomic.c drm_atomic_uapi.c drm_auth.c drm_blend.c \
+                          drm_bridge.c drm_cache.c drm_color_mgmt.c drm_connector.c drm_crtc.c drm_displayid.c drm_drv.c \
+                          drm_dumb_buffers.c drm_edid.c drm_eld.c drm_encoder.c drm_file.c drm_fourcc.c drm_framebuffer.c \
+                          drm_gem.c drm_ioctl.c drm_lease.c drm_managed.c drm_mm.c drm_mode_config.c drm_mode_object.c \
+                          drm_modes.c drm_modeset_lock.c drm_plane.c drm_prime.c drm_print.c drm_property.c drm_rect.c \
+                          drm_syncobj.c drm_sysfs.c drm_trace_points.c drm_vblank.c drm_vblank_work.c drm_vma_manager.c \
+                          drm_writeback.c drm_pci.c)
+LINUX_DRM_KMS_HELPER_SOURCES := $(addprefix $(LINUX_DRM_PATH)/, drm_atomic_helper.c drm_atomic_state_helper.c \
+                          drm_bridge_helper.c drm_crtc_helper.c drm_damage_helper.c drm_flip_work.c drm_format_helper.c \
+                          drm_gem_atomic_helper.c drm_gem_framebuffer_helper.c drm_kms_helper_common.c drm_modeset_helper.c \
+                          drm_plane_helper.c drm_probe_helper.c drm_self_refresh_helper.c drm_simple_kms_helper.c)
+LINUX_VIRTIO_GPU_SOURCES := $(addprefix $(LINUX_DRM_PATH)/virtio/, virtgpu_drv.c virtgpu_kms.c virtgpu_gem.c virtgpu_vram.c \
+                          virtgpu_display.c virtgpu_vq.c virtgpu_fence.c virtgpu_object.c virtgpu_debugfs.c virtgpu_plane.c \
+                          virtgpu_ioctl.c virtgpu_prime.c virtgpu_trace_points.c virtgpu_submit.c)
+LINUX_DRM_SOURCES := $(LINUX_DRM_CORE_SOURCES) $(LINUX_DRM_KMS_HELPER_SOURCES) $(LINUX_VIRTIO_GPU_SOURCES) \
+                     $(LINUX_DRM_PATH)/drm_gem_shmem_helper.c $(LINUX_DRM_PATH)/drm_panel_orientation_quirks.c \
+                     $(LINUX_DRM_PATH)/drm_exec.c $(LINUX_DRM_PATH)/drm_gpuvm.c $(LINUX_DRM_PATH)/drm_buddy.c \
+                     drivers/dma-buf/dma-buf.c drivers/dma-buf/sync_file.c drivers/virtio/virtio_dma_buf.c drivers/video/hdmi.c
+LINUX_GRAPHICS_SOURCES := $(LINUX_DRM_SOURCES) \
                           $(addprefix $(LINUX_TTM_PATH)/,ttm_resource.c ttm_range_manager.c ttm_sys_manager.c) \
                           $(addprefix $(LINUX_SCHEDULER_PATH)/,sched_main.c sched_entity.c sched_fence.c) \
                           drivers/dma-buf/dma-resv.c drivers/dma-buf/dma-fence-unwrap.c \
-                          drivers/dma-buf/dma-fence.c drivers/dma-buf/dma-fence-array.c drivers/dma-buf/dma-fence-chain.c \
-                          drivers/gpu/drm/drm_mm.c drivers/gpu/drm/drm_buddy.c drivers/gpu/drm/drm_vma_manager.c
-LINUX_UPSTREAM_SPARSE_PATHS := $(addprefix /,$(LINUX_GRAPHICS_SOURCES) $(LINUX_GPUVM_SOURCES)) /drivers/gpu/drm/drm_internal.h \
+                          drivers/dma-buf/dma-fence.c drivers/dma-buf/dma-fence-array.c drivers/dma-buf/dma-fence-chain.c
+LINUX_UPSTREAM_SPARSE_PATHS := $(addprefix /,$(LINUX_GRAPHICS_SOURCES)) '/$(LINUX_DRM_PATH)/*.h' /$(LINUX_DRM_PATH)/virtio/ \
                                $(addprefix /,$(LINUX_TTM_BUFFER_SOURCES)) /$(LINUX_TTM_PATH)/ttm_bo_internal.h /$(LINUX_TTM_PATH)/ttm_module.h \
                                /$(LINUX_SCHEDULER_PATH)/sched_internal.h /$(LINUX_SCHEDULER_PATH)/gpu_scheduler_trace.h \
+                               /drivers/dma-buf/dma-buf-sysfs-stats.h /drivers/dma-buf/sync_debug.h \
                                /COPYING /Makefile /include/ /arch/x86/include/ \
                                /arch/x86/entry/syscalls/syscall_[36][24].tbl /arch/x86/tools/cpufeaturemasks.awk \
                                /scripts/syscallhdr.sh /kernel/bounds.c /kernel/time/timeconst.bc \
                                /lib/iomap.c /drivers/pci/iomap.c /drivers/pci/pci.h /lib/idr.c /lib/xarray.c /lib/radix-tree.[ch] \
                                /lib/scatterlist.c /lib/refcount.c /lib/find_bit.c /lib/bitmap.c /lib/hweight.c \
                                /lib/nlattr.c /lib/rhashtable.c /lib/rbtree.c /lib/timerqueue.c /lib/ctype.c /lib/ratelimit.c /lib/math/gcd.c \
-                               /lib/sort.c /lib/bsearch.c /lib/hexdump.c /lib/iomap_copy.c /lib/bcd.c /lib/crypto/aes.c /lib/crypto/aesgcm.c /lib/crypto/gf128mul.c /lib/crypto/arc4.c /lib/crypto/utils.c /lib/crypto/memneq.c \
+                               /lib/sort.c /lib/list_sort.c /lib/bsearch.c /lib/hexdump.c /lib/iomap_copy.c /lib/bcd.c /lib/crypto/aes.c /lib/crypto/aesgcm.c /lib/crypto/gf128mul.c /lib/crypto/arc4.c /lib/crypto/utils.c /lib/crypto/memneq.c \
                                /lib/crc/crc32-main.c /lib/crc/gen_crc32table.c \
                                /drivers/virtio/ /drivers/char/hw_random/virtio-rng.c \
                                /net/wireless/ /net/mac80211/ /drivers/net/wireless/virtual/mac80211_hwsim.[ch] \
@@ -38,7 +58,7 @@ LINUX_UPSTREAM_SPARSE_PATHS := $(addprefix /,$(LINUX_GRAPHICS_SOURCES) $(LINUX_G
 LINUX_UPSTREAM_SOURCES := $(LINUX_GRAPHICS_SOURCES) lib/iomap.c drivers/pci/iomap.c lib/idr.c lib/xarray.c lib/radix-tree.c \
                           lib/scatterlist.c lib/refcount.c lib/find_bit.c lib/bitmap.c lib/hweight.c \
                           lib/nlattr.c lib/rhashtable.c lib/rbtree.c lib/timerqueue.c lib/ctype.c lib/ratelimit.c lib/math/gcd.c \
-                          lib/sort.c lib/bsearch.c lib/hexdump.c lib/iomap_copy.c lib/bcd.c lib/crypto/aes.c lib/crypto/aesgcm.c lib/crypto/gf128mul.c lib/crypto/arc4.c lib/crypto/utils.c lib/crypto/memneq.c lib/crc/crc32-main.c \
+                          lib/sort.c lib/list_sort.c lib/bsearch.c lib/hexdump.c lib/iomap_copy.c lib/bcd.c lib/crypto/aes.c lib/crypto/aesgcm.c lib/crypto/gf128mul.c lib/crypto/arc4.c lib/crypto/utils.c lib/crypto/memneq.c lib/crc/crc32-main.c \
                           drivers/virtio/virtio.c drivers/virtio/virtio_anchor.c drivers/virtio/virtio_ring.c \
                           drivers/virtio/virtio_pci_common.c drivers/virtio/virtio_pci_modern.c \
                           drivers/virtio/virtio_pci_modern_dev.c drivers/char/hw_random/virtio-rng.c
@@ -53,13 +73,14 @@ LINUX_MAC80211_SOURCES := $(addprefix net/mac80211/, main.c status.c driver-ops.
 LINUX_WIRELESS_SOURCES := $(LINUX_CFG80211_SOURCES) $(LINUX_MAC80211_SOURCES) drivers/net/wireless/virtual/mac80211_hwsim.c
 LINUX_WIRELESS_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_WIRELESS_SOURCES))
 LINUX_UPSTREAM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_UPSTREAM_SOURCES))
-LINUX_UPSTREAM_OBJECTS += $(LINUX_UPSTREAM_OUTPUT)/gpuvm.o $(LINUX_UPSTREAM_OUTPUT)/ttm_buffers.o
+LINUX_UPSTREAM_OBJECTS += $(LINUX_UPSTREAM_OUTPUT)/ttm_buffers.o
 LINUX_UPSTREAM_COMBINED := $(LINUX_UPSTREAM_OUTPUT)/linux.o
 LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/driver_compatibility/, \
             $(addprefix runtime/, string.o format.o printk.o random.o scheduling.o rcu.o timer.o workqueue.o time.o firmware.o \
-                hw_random.o notifier.o crypto.o module.o kthread.o seq_file.o) \
-            $(addprefix memory/, memory.o io.o dma.o page.o page_pool.o) \
-            $(addprefix device/, device.o pci.o interrupt.o) \
+                hw_random.o notifier.o crypto.o module.o kthread.o seq_file.o processor.o) \
+            $(addprefix memory/, memory.o io.o dma.o page.o page_pool.o mapping.o user_memory.o) \
+            $(addprefix device/, device.o pci.o interrupt.o i2c.o) \
+            $(addprefix filesystem/, file.o shmem.o) \
             $(addprefix network/, skbuff.o netdevice.o napi.o netlink.o) \
             $(addprefix graphics/, graphics.o graphics_address.o graphics_memory.o graphics_backing.o))
 
@@ -84,20 +105,6 @@ LINUX_UPSTREAM_CFLAGS  := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wno-pointer-sign 
 
 .PHONY: linux-compatibility-fetch linux-compatibility-iso
 
-# Retain the private GEM and GPUVM APIs without importing the Linux VFS and shmem-backed GEM paths.
-LINUX_GPUVM_API := drm_gem_private_object_init drm_gem_private_object_fini drm_gem_object_free \
-    drm_gem_create_mmap_offset drm_gem_free_mmap_offset drm_gem_object_lookup \
-    $(addprefix drm_gpuvm_,range_valid init put prepare_vm prepare_objects prepare_range exec_lock exec_lock_array \
-        exec_lock_range validate resv_add_fence bo_create bo_put bo_find bo_obtain bo_obtain_prealloc \
-        bo_extobj_add bo_evict interval_empty sm_map sm_unmap sm_map_exec_lock sm_unmap_exec_lock \
-        sm_map_ops_create madvise_ops_create sm_unmap_ops_create prefetch_ops_create bo_unmap_ops_create) \
-    $(addprefix drm_gpuva_,insert remove link unlink find_first find find_prev find_next map remap unmap ops_free)
-$(LINUX_GPUVM_OBJECTS): LINUX_EXTRA_CFLAGS = -ffunction-sections -fdata-sections
-$(LINUX_UPSTREAM_OUTPUT)/gpuvm.o: $(LINUX_GPUVM_OBJECTS) $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
-	$(LD) -r --gc-sections $(addprefix --undefined=,$(LINUX_GPUVM_API)) -o $@.whole $(LINUX_GPUVM_OBJECTS)
-	x86_64-linux-gnu-objcopy --strip-unneeded $@.whole $@
-	rm $@.whole
-
 # Use upstream translation-table allocation and CPU buffer mappings without Linux swap or shmem.
 LINUX_TTM_BUFFER_API := ttm_tt_create ttm_tt_destroy ttm_tt_init ttm_sg_tt_init ttm_mem_io_reserve ttm_mem_io_free \
     ttm_bo_vmap ttm_bo_vunmap ttm_bo_kmap ttm_bo_kunmap ttm_io_prot
@@ -106,9 +113,6 @@ $(LINUX_UPSTREAM_OUTPUT)/ttm_buffers.o: $(LINUX_TTM_BUFFER_OBJECTS) $(LINUX_COMP
 	$(LD) -r --gc-sections $(addprefix --undefined=,$(LINUX_TTM_BUFFER_API)) -o $@.whole $(LINUX_TTM_BUFFER_OBJECTS)
 	x86_64-linux-gnu-objcopy --strip-unneeded $@.whole $@
 	rm $@.whole
-
-# Keep the optional syncobj dependency helper separate until the shim owns DRM file handles.
-$(LINUX_UPSTREAM_OUTPUT)/$(LINUX_SCHEDULER_PATH)/sched_main.o: LINUX_EXTRA_CFLAGS = -ffunction-sections
 
 # Real Wi-Fi drivers, all linked into the ISO; kbuild_objects.sh reads their Kbuild Makefiles.
 LINUX_LINKED_WIFI_DRIVER_DIRECTORIES := drivers/net/wireless/realtek/rtw88 drivers/net/wireless/realtek/rtw89 \
@@ -149,6 +153,10 @@ $(LINUX_SHIM_OBJECTS): $(LINUX_UPSTREAM_OUTPUT)/driver_compatibility/%.o: $(LINU
 # Kbuild names a built-in object after its module; files of a multi-file module set LINUX_MODULE_NAME.
 $(LINUX_UPSTREAM_OUTPUT)/%.o: LINUX_MODULE_NAME = $(subst -,_,$(basename $(notdir $<)))
 $(addprefix $(LINUX_UPSTREAM_OUTPUT)/drivers/virtio/, virtio_pci_common.o virtio_pci_modern.o): LINUX_MODULE_NAME = virtio_pci
+$(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_DRM_CORE_SOURCES)): LINUX_MODULE_NAME = drm
+$(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_DRM_KMS_HELPER_SOURCES)): LINUX_MODULE_NAME = drm_kms_helper
+$(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_VIRTIO_GPU_SOURCES)): LINUX_MODULE_NAME = virtio_gpu
+$(LINUX_UPSTREAM_OUTPUT)/$(LINUX_DRM_PATH)/drm_gem_shmem_helper.o: LINUX_MODULE_NAME = drm_shmem_helper
 $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_CFG80211_SOURCES)): LINUX_MODULE_NAME = cfg80211
 $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_MAC80211_SOURCES)): LINUX_MODULE_NAME = mac80211
 $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_MAC80211_SOURCES)): LINUX_EXTRA_CFLAGS = -DDEBUG
@@ -160,7 +168,7 @@ $(LINUX_UPSTREAM_OUTPUT)/%.o: $(LINUX_UPSTREAM_SOURCE)/%.c $(LINUX_UPSTREAM_PREP
 		-DKBUILD_BASENAME='"$(subst -,_,$(basename $(notdir $<)))"' -DKBUILD_MODFILE='"$(LINUX_MODULE_NAME)"' -c $< -o $@
 	@echo "[CC] $< (Linux $(LINUX_UPSTREAM_TAG))"
 
--include $(LINUX_TTM_BUFFER_OBJECTS:.o=.d) $(LINUX_GPUVM_OBJECTS:.o=.d) $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d) $(LINUX_WIRELESS_OBJECTS:.o=.d) \
+-include $(LINUX_TTM_BUFFER_OBJECTS:.o=.d) $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d) $(LINUX_WIRELESS_OBJECTS:.o=.d) \
          $(LINUX_LINKED_WIFI_DRIVER_OBJECTS:.o=.d)
 
 # Shim and upstream objects become one relocatable object whose symbols cannot collide with the kernel's.
@@ -189,4 +197,6 @@ linux-compatibility-iso: iso $(LINUX_UPSTREAM_COMBINED) $(LINUX_REGULATORY_DATAB
 	bash tools/link_kernel.sh $(LINUX_UPSTREAM_OUTPUT)/iso/kernel/ocarina.elf $(LDFLAGS) \
 		--defsym=jiffies=tick_count --defsym=jiffies_64=tick_count $(OBJS) $(LINUX_UPSTREAM_COMBINED) $(LINUX_COMPATIBILITY_LIBRARY)
 	$(call iso_create,$(LINUX_UPSTREAM_OUTPUT)/iso,$(LINUX_UPSTREAM_ISO))
-	@echo "[ISO] $(LINUX_UPSTREAM_ISO) ready."
+	$(call iso_set_command_line,$(LINUX_UPSTREAM_OUTPUT)/iso,ocarina.drm=linux)
+	$(call iso_create,$(LINUX_UPSTREAM_OUTPUT)/iso,$(LINUX_GRAPHICS_ISO))
+	@echo "[ISO] $(LINUX_UPSTREAM_ISO) and $(LINUX_GRAPHICS_ISO) ready."

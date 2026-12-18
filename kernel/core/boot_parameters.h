@@ -7,6 +7,7 @@ typedef struct {
     int         smp_disabled;            /* nosmp: application processors stay halted */
     int         mode_setting_disabled;   /* nomodeset: no GPU driver, the firmware framebuffer stays */
     int         linux_drivers_disabled;  /* noshim: the Linux driver compatibility layer does not start */
+    int         linux_graphics;          /* ocarina.drm=linux: Linux's DRM and GPU drivers own the GPU (docs/drivers/graphics.md) */
     int64_t     panic_reboot_seconds;    /* panic=N: reboot N s after a panic, at once if negative, 0 = halt */
     int         recovery;                /* recovery: a busybox shell on the console instead of the desktop */
 } boot_parameters_t;

@@ -26,12 +26,12 @@ static int firmware_load(struct firmware *firmware, const char *name)
     int error = -ENOENT;
     if (!path)
         return -ENOMEM;
-    long size = linux_compatibility_file_size(path);
+    long size = linux_compatibility_firmware_size(path);
     linux_compatibility_current_refresh();   // the VFS may sleep and let another Linux thread run
     if (size >= 0) {
         void *data = vmalloc(size ? size : 1);
         error = -ENOMEM;
-        bool read = data && linux_compatibility_file_read(path, data, size);
+        bool read = data && linux_compatibility_firmware_read(path, data, size);
         linux_compatibility_current_refresh();
         if (read) {
             firmware->data = data;

@@ -56,6 +56,12 @@ static const struct pci_device_id delegated_devices[] = {
     { 0 }
 };
 
+/* GPUs Linux's DRM drivers take over with ocarina.drm=linux; kernel/drm keeps them otherwise. */
+static const struct pci_device_id delegated_graphics_devices[] = {
+    { PCI_DEVICE(PCI_VENDOR_ID_REDHAT_QUMRANET, 0x1050) },  /* virtio-gpu and virtio-vga */
+    { 0 }
+};
+
 static bool pci_id_matches(const struct pci_device_id *id, const struct pci_dev *pdev)
 {
     return (id->vendor == (u32)PCI_ANY_ID || id->vendor == pdev->vendor) &&
@@ -411,7 +417,8 @@ static int pci_devices_create_missing(void)
         pci_read_config_word(&probe_identity.pci, PCI_DEVICE_ID, &probe_identity.pci.device);
         pci_read_config_dword(&probe_identity.pci, PCI_REVISION_ID, &class_revision);
         probe_identity.pci.class = class_revision >> 8;
-        if (!pci_match_id(delegated_devices, &probe_identity.pci))
+        if (!pci_match_id(delegated_devices, &probe_identity.pci) &&
+            !(linux_compatibility_graphics_enabled() && pci_match_id(delegated_graphics_devices, &probe_identity.pci)))
             continue;
         pci_device_create(index);
         created += registered_devices[index] != NULL;

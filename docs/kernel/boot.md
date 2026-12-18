@@ -53,6 +53,7 @@ Linux does with unknown parameters.
 | `nosmp` | The application processors are not started; prints `[SMP] disabled by command line` |
 | `nomodeset` | The virtio-gpu driver does not start, the firmware framebuffer stays; prints `[GPU] nomodeset: ...` |
 | `noshim` | The Linux driver compatibility layer does not start; prints `[linux] driver compatibility layer disabled by command line` |
+| `ocarina.drm=linux` | GPUs go to Linux's DRM core and drivers through the driver shim instead of `kernel/drm` (only on the Linux compatibility ISO, which also builds `ocarina-linux-graphics.iso` with it set); prints `[GPU] ocarina.drm=linux: ...` ([drivers/graphics.md](../drivers/graphics.md)) |
 | `init=PATH` | Only this program starts (a Linux ELF or script in the ramfs, for example `/boot/hello`); no test programs, no desktop |
 | `panic=N` | After a panic: reboot after N seconds (`N > 0`), at once (`N < 0`), or halt (`0`, the default), like Linux. The wait polls the clock because interrupts stay off; before the clock is calibrated the reboot is immediate |
 | `loglevel=N` | Only kernel messages with a level below N reach the consoles (the default shows all); the kernel log keeps every message ([logging.md](logging.md#consoles)) |

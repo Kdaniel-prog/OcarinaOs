@@ -3,6 +3,9 @@
 #include <linux/list.h>
 #include <linux/slab.h>
 #include "driver_compatibility/linux/internal.h"
+#include <linux/srcu.h>
+#include <linux/mutex.h>
+#include <linux/swait.h>
 
 #define KVFREE_OFFSET_LIMIT 4096   /* kernel/rcu/rcu.h: no function lives in the first page */
 
@@ -57,4 +60,44 @@ void linux_compatibility_rcu_callbacks_run(void)
             head->func(head);
         head = next;
     }
+}
+
+/* Sleepable RCU (CONFIG_TINY_SRCU layout): readers may sleep, so a grace period waits for the reader count of the old index. */
+static DEFINE_MUTEX(srcu_grace_period_lock);
+
+void __srcu_read_unlock(struct srcu_struct *srcu, int index)
+{
+    short nesting = READ_ONCE(srcu->srcu_lock_nesting[index]) - 1;
+    struct swait_queue *waiter;
+    WRITE_ONCE(srcu->srcu_lock_nesting[index], nesting);
+    if (nesting || !READ_ONCE(srcu->srcu_gp_waiting))
+        return;
+    list_for_each_entry(waiter, &srcu->srcu_wq.task_list, task_list)
+        wake_up_process(waiter->task);
+}
+
+/* Grace periods run one at a time, so the index new readers move to has no readers left from an earlier one. */
+/* Grace periods end synchronously in synchronize_srcu, so the work DEFINE_SRCU sets up is never queued. */
+void srcu_drive_gp(struct work_struct *work)
+{
+    (void)work;
+}
+
+void synchronize_srcu(struct srcu_struct *srcu)
+{
+    struct swait_queue waiter = { .task = current };
+    mutex_lock(&srcu_grace_period_lock);
+    int index = ((READ_ONCE(srcu->srcu_idx) + 1) & 0x2) >> 1;
+    WRITE_ONCE(srcu->srcu_idx, srcu->srcu_idx + 2);
+    WRITE_ONCE(srcu->srcu_gp_waiting, 1);
+    while (READ_ONCE(srcu->srcu_lock_nesting[index])) {
+        list_add(&waiter.task_list, &srcu->srcu_wq.task_list);
+        linux_compatibility_set_current_state(TASK_UNINTERRUPTIBLE);
+        if (READ_ONCE(srcu->srcu_lock_nesting[index]))
+            schedule();
+        __set_current_state(TASK_RUNNING);
+        list_del(&waiter.task_list);
+    }
+    WRITE_ONCE(srcu->srcu_gp_waiting, 0);
+    mutex_unlock(&srcu_grace_period_lock);
 }

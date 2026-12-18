@@ -18,6 +18,7 @@
 #include "net/core/network_interface.h"
 #include "compatibility/linux/network/netlink/generic_netlink.h"
 #include "compatibility/linux/linux_uapi.h"
+#include "core/boot_parameters.h"
 
 #define PAGE_BYTES            4096ULL
 #define PCI_OFFSET_COMMAND_REGISTER   0x04
@@ -307,7 +308,11 @@ int linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pc
     return 1;
 }
 
-long linux_compatibility_file_size(const char *path) {
+int linux_compatibility_graphics_enabled(void) {
+    return boot_parameters.linux_graphics && !boot_parameters.mode_setting_disabled;
+}
+
+long linux_compatibility_firmware_size(const char *path) {
     vnode_t *file;
     if (vfs_lookup(path, &file) != 0) return -1;
     int64_t size = file->size;
@@ -315,7 +320,7 @@ long linux_compatibility_file_size(const char *path) {
     return size;
 }
 
-int linux_compatibility_file_read(const char *path, void *buffer, unsigned long size) {
+int linux_compatibility_firmware_read(const char *path, void *buffer, unsigned long size) {
     vnode_t *file;
     if (vfs_lookup(path, &file) != 0) return 0;
     int64_t bytes_read = vfs_read(file, buffer, 0, size);

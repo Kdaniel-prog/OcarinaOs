@@ -13,50 +13,64 @@ after `make linux-compatibility-fetch`).
 
 ## GPU driver infrastructure
 
-The optional Linux compatibility ISO links Linux 6.18 drm_mm, drm_buddy, the DRM VMA offset manager,
-DMA fences (including array, chain and unwrap), dma_resv, the DRM scheduler, drm_exec,
-private GEM, GPUVM and the TTM system and range managers. Run
-`make linux-compatibility-fetch` before `make linux-compatibility-iso` after updating the source list.
-The stock kernel still serves /dev/dri through kernel/drm. The Linux driver shim has no DRM file
-table yet, so the linker omits the scheduler helper that looks up a syncobj by userspace handle.
+The Linux compatibility ISO links Linux 6.18's DRM core (`drm.ko`'s files), the KMS helpers (`drm_kms_helper`),
+GEM shmem, drm_exec, GPUVM, drm_buddy, drm_mm, the VMA offset manager, dma-buf with sync_file, DMA fences (array,
+chain, unwrap), dma_resv, the DRM scheduler, the TTM system and range managers and parts of TTM buffers, and Linux's
+own `virtio_gpu` driver (`drivers/gpu/drm/virtio`), all unmodified (`upstream/upstream.mk`, GPU-1).
 
-The shim runs deferred IRQ work on its event thread, supports state-selective task wakeups and
-implements reservation locking with wait-die and wound-wait contexts. After initcalls, graphics.c
-checks aligned address ranges, allocation and return of buddy blocks, waiting on a DMA reservation
-and dispatching a CPU completion through a DRM scheduler entity. The smoke check looks for
-`DRM range, buddy, DMA reservation and scheduler job`. These checks use ordinary RAM. They do
-not exercise a hardware ring, VRAM, native firmware loading or concurrent reservation contention.
+**`ocarina.drm=linux`** (boot parameter; `make linux-compatibility-iso` also writes `ocarina-linux-graphics.iso`
+with it set) hands the GPU to Linux: `kmain` does not start the native virtio-gpu driver, devfs makes no
+`kernel/drm` nodes, and `pci.c` delegates virtio-gpu (`1af4:1050`) to Linux. Upstream `virtio_pci` and
+`virtio_gpu` probe it, the DRM core registers minor 0 and the shim's devtmpfs makes `/dev/dri/card0` (`root:video`
+0660) and `/dev/dri/renderD128` (`root:render` 0666) for it. Without the parameter `kernel/drm` keeps the GPU
+([graphics.md](graphics.md)). Smoke step 7 boots the graphics ISO under UEFI with `-vga virtio`; `drm_test` opens
+card0 of Linux's DRM and runs its core KMS path there: connector probe, dumb buffer, `mmap`, `SETCRTC`,
+`DIRTYFB`, a page flip with its event, `CLOSEFB` and the restore (`[drm-test] KMS test passed, console restored`).
+The checks of `kernel/drm`'s own overlay planes and cursor timing run only on the native driver.
 
-The graphics address test takes a reference to a private GEM object, locks its reservation through
-drm_exec and checks GPUVM reserved regions, overlap rejection, interval lookup, removal and teardown.
-The linker selects private GEM and GPUVM entry points explicitly. A driver supplies its reservation
-object. File-backed GEM and the default GPUVM reservation object require Linux file release support.
-GPUVM tracks addresses in software. Each hardware backend still has to program its page tables.
+After the initcalls, `graphics/graphics.c` also checks aligned address ranges, buddy blocks, waiting on a DMA
+reservation, a CPU completion through a DRM scheduler entity, private GEM objects under drm_exec, GPUVM reserved
+regions and lookups, and a 16-page logical TTM aperture (system accounting, bounded placements, exhaustion, reuse,
+`-EBUSY` eviction while a manager owns live resources). These checks use ordinary RAM: no hardware ring, no VRAM, no
+native firmware loading.
 
-The page test maps two allocated pages in reverse order with a repeated page. It verifies aliasing,
-reverse translation and teardown. Scattered RAM mappings are supervisor-only and non-executable.
-Device BAR mappings keep their own cache policy. The bridge rejects a conflicting cache mode
-for RAM pages and only accepts frames belonging to the Linux page allocator.
+TTM page mappings: cached system buffers use zeroed kernel pages and upstream TTM kmap and vmap helpers; the default
+allocator rejects external pages, noncached backing and coherent DMA pools. Swap and backup are unsupported.
 
-The graphics memory test uses a 16-page logical TTM aperture. It checks system resource accounting,
-bounded placements, exhaustion and reuse of a released interval. The shim rejects eviction with
-`-EBUSY` while a manager owns live resources. The I/O bridge supports write-combining mappings
-when requested and dispatches reservation callbacks to the device. No physical VRAM is allocated
-by these tests.
+What is still open for GPU-1: Mesa virgl and Venus on Linux's driver (virgl, blob resources, `/sys` nodes of the
+card for libdrm's device discovery, syncobj and fence file descriptors under load), the driver-generic overlay and
+cursor checks in `drm_test`, then the default switch and the deletion of `kernel/drm` ([backlog](../backlog.md)).
 
-Upstream ttm_tt_create and ttm_tt_destroy dispatch to the backend under the buffer reservation. The TTM boot test covers repeat creation, unpopulation, final release and creation after destruction.
-
-Cached system buffers use zeroed kernel pages and upstream TTM kmap and vmap helpers.
-The boot test checks overlapping CPU mappings, clean repopulation, DMA mask rejection,
-retry and release. It maps two regions of an actual TTM page through a test device, checks
-the inclusive bus limit and rejects an overflowing offset, oversized segment and boundary
-crossing. It also checks that a failure on the second segment leaves the first untouched.
-These CPU-side checks exercise neither a hardware IOMMU nor device transfers. The default allocator rejects external pages,
-noncached backing and coherent DMA pools. Swap and backup are unsupported.
-
-Remaining integration includes DRM device and file lifetimes, TTM migration, buffer sharing,
-syncobj handles and GPU-specific backends. Mesa NVK needs nouveau kernel support. The NVIDIA open
-modules would require their own compatible userspace. Keep these paths distinct.
+### Files and device nodes
+Linux DRM is reached through files, so the shim implements the part of the Linux VFS it needs
+(`filesystem/file.c`, `filesystem/shmem.c`, `memory/mapping.c`, `memory/user_memory.c`) and the bridge maps them onto
+OcarinaOs objects (`kernel_bridge_files.c`):
+- **Character devices.** `register_chrdev` regions live in an xarray by major (dynamic majors as in
+  `fs/char_dev.c`). `device_add` of a device with a `devt` creates its node through the bridge, named by the class's
+  or type's `devnode` (`dri/card0`), as devtmpfs does. Opening the node opens a Linux `struct file` with the region's
+  operations (`chrdev_open`), and the bridge wraps it in a vnode.
+- **Pseudo files.** `kern_mount`, `alloc_file_pseudo`, `anon_inode_getfile` (one shared inode) and `dentry_open`
+  build `struct file`s with Linux's own reference counting (`file_ref`); the last `fput` runs the driver's `release`,
+  then the dentry's `d_release` (dma-buf frees its buffer there) and the inode's `evict_inode`.
+- **Descriptors.** `get_unused_fd_flags` reserves a slot in the caller's OcarinaOs table with a placeholder,
+  `fd_install` replaces it with an open file of the Linux file's vnode (made on its first descriptor), and `fget`
+  returns the Linux file behind a descriptor. So dma-buf and sync_file descriptors pass through `SCM_RIGHTS`, `dup`
+  and `close` like any other file.
+- **read, poll, ioctl** go to the file's `file_operations`. A Linux wait queue that `poll` registered on gets a hook
+  entry whose wake function wakes the vnode's OcarinaOs poll queue, so `poll`/`epoll` on a DRM fd sleeps until a
+  vblank or flip event arrives. `read` gives the driver the kernel buffer the VFS passes; `copy_to_user` writes there
+  directly for the length of the call.
+- **mmap.** The vnode's `mmap_redirect` calls the driver's `mmap` with a `vm_area_struct` whose addresses are offsets
+  (the user address differs per process). `vmf_insert_pfn`, `vm_insert_page` and `remap_pfn_range` record frames in an
+  xarray by page index (a whole-area remap is one number); a user page fault asks the area's `fault` handler the first
+  time. Areas of a file are in an interval tree, so `unmap_mapping_range` finds them in O(log n).
+- **shmem.** `shmem_file_setup` makes a file whose pages are allocated zeroed on first use and kept in its xarray
+  page cache, so an untouched GEM object costs no memory.
+- **User memory.** `copy_from_user`, `copy_to_user`, `get_user`/`put_user` (the x86 register conventions of
+  `getuser.S`/`putuser.S`), `strncpy_from_user` and the `memdup_user` family go through `kernel/mm/virtual/user_memory.h`, so
+  SMAP and fault handling are the kernel's.
+- **Identity.** A user thread passing through runs as a temporary task with its process id and a `struct pid`, which
+  DRM keeps per client; `capable()` asks the caller's OcarinaOs credentials.
 
 ## Target Linux version
 - **Linux 6.18 LTS**, tag `v6.18` (`LINUX_UPSTREAM_TAG` in `kernel/driver_compatibility/linux/upstream/upstream.mk`).
@@ -132,9 +146,10 @@ modules would require their own compatible userspace. Keep these paths distinct.
         │  calls
  OcarinaOs kernel: PMM/VMM, scheduler, shared PCI driver, VFS, serial
 ```
-- Shim folders: `runtime/` (modules, threads, workqueues, timers, RCU, printk, strings, firmware, crypto), `memory/`
-  (allocators, pages, page pools, DMA, MMIO), `device/` (device core, PCI, interrupts), `network/` (`sk_buff`,
-  net devices, NAPI, netlink), `graphics/` (DRM support). They include `driver_compatibility/linux/internal.h` by its
+- Shim folders: `runtime/` (modules, threads, kthread workers, workqueues, timers, RCU and SRCU, printk, strings, firmware, crypto, CPU features), `memory/`
+  (allocators, pages, page pools, DMA, MMIO, `mmap` areas, user memory), `device/` (device core, PCI, interrupts, I2C
+  transfers), `filesystem/` (files, inodes, character devices, shmem), `network/` (`sk_buff`, net devices, NAPI,
+  netlink), `graphics/` (DRM support and self-tests). They include `driver_compatibility/linux/internal.h` by its
   path from `kernel/` (`-iquote kernel`).
 - **The bridge is the only shim file that includes OcarinaOs headers.** The kernel has its own `kmalloc(size)`,
   `kfree`, `virt_to_phys`, `phys_to_virt` and `pci_find_capability` with different signatures. Keeping the two header
@@ -166,12 +181,14 @@ modules would require their own compatible userspace. Keep these paths distinct.
   5. builds `struct pci_dev`s for the delegated PCI devices;
   6. runs the initcalls in level order, 0 to 7.
 - On the Linux-compat ISO the initcalls are: cfg80211 (registers nl80211), mac80211, `mac80211_hwsim` (two radios),
-  virtio-pci and virtio-rng.
+  the DRM core (its class and debugfs root), virtio-pci, virtio-rng, `virtio_gpu` and
+  the Wi-Fi PCI drivers.
 - `driver_register` and `device_add` match drivers to devices through the bus `match` and `probe` callbacks, as the
   Linux driver core does. On a match the shim logs `<bus> <device>: bound to driver <name>`.
 
 ### Delegation table
-- Only PCI devices listed in `delegated_devices[]` (`pci.c`) become visible to Linux drivers. Today these are virtio-rng
+- Only PCI devices listed in `delegated_devices[]` (`pci.c`) become visible to Linux drivers, plus virtio-gpu
+  `1af4:1050` (`delegated_graphics_devices[]`) when the kernel boots with `ocarina.drm=linux`. Today these are virtio-rng
   `1af4:1005` and `1af4:1044`, RTL8822CE `10ec:c822`/`10ec:c82f` (rtw88) and RTL8852AE `10ec:8852`/`10ec:a85a` (rtw89).
 - Without the table, upstream `virtio_pci` would claim virtio-net, virtio-blk and virtio-gpu, which have native
   OcarinaOs drivers.
@@ -487,6 +504,10 @@ framebuffer.
 - `vmalloc` is physically contiguous. `struct page` exists for frames the shim hands out (see "Pages, vmemmap and page pools"), not for small `kmalloc` objects. `skb_add_rx_frag` copies the fragment.
 - DMA is identity-mapped. Masks below 32 bits are refused. There is no IOMMU and no bounce buffering.
 - `iounmap` leaves the mapping in place.
-- Each workqueue has one worker. sysfs and uevents are accepted and dropped.
+- Each workqueue has one worker. Uevents are accepted and dropped.
 - Linux code runs on one CPU at a time (the kernel lock), even on an SMP machine.
+- `unmap_mapping_range` forgets recorded frames, but PTEs already in a process stay until it unmaps them.
+  Mappings ask for write-combining but get write-back pages, and `set_pages_array_wc` keeps the direct map write-back:
+  fine for virtio-gpu, where the host reads guest RAM, but a real GPU's VRAM aperture and scanout buffers need it (GPU-2).
+- sysfs attributes and class files are accepted and dropped, so libdrm finds no `/sys/class/drm` entry of Linux's card.
 - Linux module unload is not supported. Drivers are built in, and initcalls run once at boot.

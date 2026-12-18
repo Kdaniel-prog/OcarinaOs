@@ -17,6 +17,7 @@
 #include "compatibility/linux/synchronization/ntsync/ntsync.h"
 #include "compatibility/linux/terminal/pseudoterminal/pseudoterminal.h"
 #include "device/device.h"
+#include "core/boot_parameters.h"
 #include <stdint.h>
 
 
@@ -461,8 +462,8 @@ void devfs_init(vnode_t *dev_dir) {
     /* /dev/shm — shared memory objects (Phase M3) */
     g_shm_dir = ramfs_set_access(ramfs_mkdir(dev_dir, "shm"), SHM_DIRECTORY_MODE, 0);
 
-    /* /dev/dri/card0 + renderD128 — DRM/KMS (see docs/drivers/graphics.md) */
-    drm_create_device_nodes(dev_dir);
+    /* /dev/dri/card0 + renderD128 — DRM/KMS (see docs/drivers/graphics.md); with ocarina.drm=linux Linux's DRM makes them */
+    if (!boot_parameters.linux_graphics) drm_create_device_nodes(dev_dir);
 
     serial_puts("[VFS] devfs: /dev/{null,zero,serial,clipboard,fb0,input/event{0,1},ntsync,shm} registered.\n");
 }

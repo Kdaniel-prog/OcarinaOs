@@ -6,7 +6,7 @@
 #define SYS_ioctl                 16
 #define O_RDWR                    2
 #define NAME_BUFFER_SIZE          32
-#define MODE_LIST_SIZE            4
+#define MODE_LIST_SIZE            64      /* Linux DRM copies the mode list only when all of it fits */
 #define FLIP_USER_DATA            0x0CA21AULL
 #define POLL_TIMEOUT_MILLISECONDS 1000
 #define VIRTIO_GPU_CAPSET_VIRGL   1
@@ -37,6 +37,9 @@
 #define OVERLAY_SIDE              64
 #define PLANE_LIST_SIZE           48      /* three planes for each of up to 16 outputs */
 #define MICROSECONDS_PER_SECOND   1000000
+#define COMMAND_LINE_SIZE         512
+#define CARD_WAIT_STEPS           100     /* 100 x 100 ms for Linux's DRM to register card0 (ocarina.drm=linux) */
+#define CARD_WAIT_MILLISECONDS    100
 #define FRAME_MICROSECONDS_MINIMUM 16000  /* every advertised mode refreshes at 60 Hz: 16.67 ms */
 #define FRAME_MICROSECONDS_MAXIMUM 17400
 #define TIMED_FRAMES              3
@@ -51,6 +54,14 @@ typedef struct {
 
 static int64_t drm_ioctl(int file_descriptor, uint32_t request, void *argument) {
     return sc3(SYS_ioctl, file_descriptor, request, argument);
+}
+
+/* As libdrm's drmModeGetConnector: a first call without a mode list makes the driver probe the output (Linux DRM). */
+static int connector_get(int card, struct drm_mode_get_connector *query) {
+    struct drm_mode_get_connector probe = { .connector_id = query->connector_id };
+    uint32_t capacity = query->count_modes;
+    return drm_ioctl(card, DRM_IOCTL_MODE_GETCONNECTOR, &probe) || drm_ioctl(card, DRM_IOCTL_MODE_GETCONNECTOR, query) ||
+           query->count_modes > capacity;
 }
 
 static void log_number(const char *prefix, uint32_t value, const char *suffix) {
@@ -123,8 +134,8 @@ static int crtc_set(int card, uint32_t crtc_id, uint32_t framebuffer_id, uint32_
     crtc.crtc_id = crtc_id;
     crtc.fb_id = framebuffer_id;
     crtc.set_connectors_ptr = (uint64_t)connector_id;
-    crtc.count_connectors = 1;
-    crtc.mode_valid = 1;
+    crtc.count_connectors = framebuffer_id != 0;   // no framebuffer: the CRTC goes off, without connectors or mode
+    crtc.mode_valid = framebuffer_id != 0;
     const uint8_t *source = (const uint8_t *)mode;
     uint8_t *destination = (uint8_t *)&crtc.mode;
     for (uint64_t index = 0; index < sizeof(*mode); index++) destination[index] = source[index];
@@ -526,7 +537,7 @@ static int second_output_check(int card, uint32_t connector, uint32_t crtc_id) {
             struct drm_mode_get_connector query = {
                 .connector_id = connector, .modes_ptr = (uint64_t)modes, .count_modes = MODE_LIST_SIZE
             };
-            if (drm_ioctl(card, DRM_IOCTL_MODE_GETCONNECTOR, &query)) return fail("hotplug probe");
+            if (connector_get(card, &query)) return fail("hotplug probe");
             if (phase ? (!query.count_modes && query.connection == 2) :
                 (query.count_modes && query.connection == DRM_MODE_CONNECTED && modes[0].hdisplay == 800 && modes[0].vdisplay == 600)) {
                 changed = 1;
@@ -569,7 +580,10 @@ static int multiple_outputs_check(int card, uint32_t crtc_id) {
     return 1;
 }
 
-static int modeset_test(int card, int virtio) {
+/* The KMS driver under test: the firmware framebuffer, kernel/drm's virtio-gpu, or Linux's virtio_gpu (ocarina.drm=linux). */
+typedef enum { DRIVER_FIRMWARE, DRIVER_NATIVE_VIRTIO, DRIVER_LINUX } kms_driver_t;
+
+static int modeset_test(int card, kms_driver_t driver) {
     uint32_t crtc_id = 0, connector_id = 0, encoder_id = 0;
     struct drm_mode_card_res resources;
     mem_set(&resources, 0, sizeof(resources));
@@ -589,7 +603,7 @@ static int modeset_test(int card, int virtio) {
     connector.connector_id = connector_id;
     connector.modes_ptr = (uint64_t)modes;
     connector.count_modes = MODE_LIST_SIZE;
-    if (drm_ioctl(card, DRM_IOCTL_MODE_GETCONNECTOR, &connector) || connector.count_modes == 0)
+    if (connector_get(card, &connector) || connector.count_modes == 0)
         return fail("MODE_GETCONNECTOR");
     struct drm_mode_get_encoder encoder;
     mem_set(&encoder, 0, sizeof(encoder));
@@ -598,7 +612,7 @@ static int modeset_test(int card, int virtio) {
     struct drm_mode_crtc saved;
     mem_set(&saved, 0, sizeof(saved));
     saved.crtc_id = crtc_id;
-    if (drm_ioctl(card, DRM_IOCTL_MODE_GETCRTC, &saved) || !saved.mode_valid) return fail("MODE_GETCRTC");
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETCRTC, &saved) || (saved.fb_id && !saved.mode_valid)) return fail("MODE_GETCRTC");
 
     dumb_buffer_t front, back;
     if (!dumb_buffer_create(card, &modes[0], 0x00203060, &front) || !dumb_buffer_create(card, &modes[0], 0x00602030, &back))
@@ -609,9 +623,9 @@ static int modeset_test(int card, int virtio) {
     log_number("[drm-test] dumb buffer ", modes[0].hdisplay, "x");
     log_number("", modes[0].vdisplay, " scanned out\n");
     kms_setup_t setup = { card, crtc_id, connector_id, &modes[0], &front, &back };
-    if (!atomic_check(&setup)) return 0;
-    if (!overlay_lifetime_check(card, crtc_id) || !cross_output_check(card, back.framebuffer_id)) return 0;
-    if (!timing_and_cursor(card, crtc_id, virtio)) return 0;
+    if (driver != DRIVER_LINUX &&   // overlay planes, plane formats and cursor timing of kernel/drm's own planes
+        (!atomic_check(&setup) || !overlay_lifetime_check(card, crtc_id) || !cross_output_check(card, back.framebuffer_id) ||
+         !timing_and_cursor(card, crtc_id, driver == DRIVER_NATIVE_VIRTIO))) return 0;
     if (!page_flip_check(card, crtc_id, back.framebuffer_id)) return 0;
 
     struct drm_mode_closefb closefb = { .fb_id = back.framebuffer_id };
@@ -826,8 +840,38 @@ static int render_test(void) {
     return passed;
 }
 
-void drm_test_main(void) {
+static int text_contains(const char *text, const char *word) {
+    for (; *text; text++) {
+        const char *left = text, *right = word;
+        while (*right && *left == *right) { left++; right++; }
+        if (!*right) return 1;
+    }
+    return 0;
+}
+
+static int linux_graphics(void) {
+    char command_line[COMMAND_LINE_SIZE];
+    int file = (int)sys_open("/proc/cmdline", 0);
+    int64_t length = file >= 0 ? sys_read(file, command_line, sizeof(command_line) - 1) : -1;
+    if (file >= 0) sys_close(file);
+    if (length < 0) return 0;
+    command_line[length] = '\0';
+    return text_contains(command_line, "ocarina.drm=linux");
+}
+
+/* Linux's DRM registers card0 from its own init thread, which may finish after this program starts. */
+static int card_open(void) {
     int card = (int)sys_open("/dev/dri/card0", O_RDWR);
+    int wait = card < 0 && linux_graphics();
+    for (int step = 0; wait && card < 0 && step < CARD_WAIT_STEPS; step++) {
+        sys_poll(NULL, 0, CARD_WAIT_MILLISECONDS);
+        card = (int)sys_open("/dev/dri/card0", O_RDWR);
+    }
+    return card;
+}
+
+void drm_test_main(void) {
+    int card = card_open();
     if (card < 0) {
         serial_log("[drm-test] no /dev/dri/card0, skipped\n");
         return;
@@ -838,12 +882,17 @@ void drm_test_main(void) {
         if (marker < 0) marker = (int)sys_open("/boot/kms-test", 0);
         if (marker >= 0) {
             sys_close(marker);
-            if (modeset_test(card, 0)) serial_log("[drm-test] firmware KMS passed\n");
+            if (modeset_test(card, DRIVER_FIRMWARE)) serial_log("[drm-test] firmware KMS passed\n");
         }
         sys_close(card);
         return;
     }
-    int passed = driver && modeset_test(card, 1) && isolation_check(card) && large_buffer_check(card) &&
+    if (driver && linux_graphics()) {
+        modeset_test(card, DRIVER_LINUX);
+        sys_close(card);
+        return;
+    }
+    int passed = driver && modeset_test(card, DRIVER_NATIVE_VIRTIO) && isolation_check(card) && large_buffer_check(card) &&
                  many_objects_check();
     sys_close(card);
     if (passed && render_test()) serial_log("[drm-test] all checks passed\n");

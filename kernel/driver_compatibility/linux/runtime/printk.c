@@ -11,6 +11,9 @@
 #define LOG_LINE_SIZE 512
 #define LOG_PREFIX    "[linux] "
 
+int oops_in_progress;   /* the kernel panics instead of oopsing, so Linux code never sees an oops in progress */
+static bool line_open;  /* the last record did not end its line; printk callers never run at the same time */
+
 /* KERN_SOH prefixes give the level (Linux's default is warning) or mark a continuation (KERN_CONT). */
 int vprintk(const char *format, va_list arguments)
 {
@@ -25,9 +28,11 @@ int vprintk(const char *format, va_list arguments)
         else if (text[1] >= '0' && text[1] <= '7')
             level = (unsigned int)(text[1] - '0');
     }
-    if (!continuation)
-        linux_compatibility_log_write(level, LOG_PREFIX);
+    if (!continuation)   // a new record ends an open line, as Linux's printk does
+        linux_compatibility_log_write(level, line_open ? "\n" LOG_PREFIX : LOG_PREFIX);
     linux_compatibility_log_write(level, text);
+    if (*text)
+        line_open = text[strlen(text) - 1] != '\n';
     return length;
 }
 

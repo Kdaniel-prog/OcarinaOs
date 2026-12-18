@@ -35,6 +35,8 @@ static DECLARE_WAIT_QUEUE_HEAD(work_finished);
 static void worker_main(void *argument)
 {
     struct workqueue_struct *queue = argument;
+    current->flags |= PF_WQ_WORKER;
+    current->worker_private = queue;
     for (;;) {
         linux_compatibility_set_current_state(TASK_INTERRUPTIBLE);
         struct work_struct *work = list_first_entry_or_null(&queue->pending, struct work_struct, entry);
@@ -55,6 +57,13 @@ static void worker_main(void *argument)
     __set_current_state(TASK_RUNNING);
     queue->worker = NULL;
     wake_up_all(&work_finished);
+}
+
+struct work_struct *current_work(void)
+{
+    if (!(current->flags & PF_WQ_WORKER))
+        return NULL;
+    return ((struct workqueue_struct *)current->worker_private)->running;
 }
 
 /* A queue whose worker cannot start hands its work to system_wq; false only when not even that is possible. */

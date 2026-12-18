@@ -283,6 +283,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     cpu_idle_initialize();           /* C-states come from _CST */
     cpu_idle_sysfs_initialize();
     if (boot_parameters.mode_setting_disabled) serial_puts("[GPU] nomodeset: no GPU driver, the firmware framebuffer stays\n");
+    else if (boot_parameters.linux_graphics) serial_puts("[GPU] ocarina.drm=linux: the GPU goes to Linux's DRM drivers\n");
     else virtio_gpu_init();   /* no-op if no virtio-gpu device */
     gpu_identification_log_all();
 

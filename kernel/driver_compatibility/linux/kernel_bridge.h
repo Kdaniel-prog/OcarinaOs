@@ -72,13 +72,48 @@ unsigned char linux_compatibility_pci_read8(int index, unsigned char offset);
 void          linux_compatibility_pci_write32(int index, unsigned char offset, unsigned int value);
 void          linux_compatibility_pci_write16(int index, unsigned char offset, unsigned short value);
 int           linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pci_bar_t *bar);
+/* ocarina.drm=linux without nomodeset: GPUs go to Linux's DRM drivers instead of kernel/drm. */
+int           linux_compatibility_graphics_enabled(void);
 /* signal(context) runs in interrupt context; INTx stays masked at the device until the shim calls unmask. */
 int           linux_compatibility_pci_interrupt_attach(int index, void (*signal)(void *context), void *context);
 void          linux_compatibility_pci_interrupt_detach(int index);
 void          linux_compatibility_pci_interrupt_unmask(int index);
 
-long          linux_compatibility_file_size(const char *path);
-int           linux_compatibility_file_read(const char *path, void *buffer, unsigned long size);
+long          linux_compatibility_firmware_size(const char *path);
+int           linux_compatibility_firmware_read(const char *path, void *buffer, unsigned long size);
+
+/* User memory of the calling process: 0, or -EFAULT when any byte is not accessible. */
+int           linux_compatibility_copy_from_user(void *destination, unsigned long user_source, unsigned long length);
+int           linux_compatibility_copy_to_user(unsigned long user_destination, const void *source, unsigned long length);
+/* A NUL-terminated user string: its length, capacity when no NUL fits, or -EFAULT. */
+long          linux_compatibility_copy_string_from_user(char *destination, unsigned long user_source, unsigned long capacity);
+/* The calling process: capable(CAP_*) and its process id, 0 for a kernel thread. */
+int           linux_compatibility_capable(int capability);
+int           linux_compatibility_process_id(void);
+
+/* Descriptors of Linux files (get_unused_fd_flags, fd_install, fget); install consumes one Linux file reference. */
+int           linux_compatibility_descriptor_reserve(int close_on_exec);
+void          linux_compatibility_descriptor_unreserve(int descriptor);
+void          linux_compatibility_descriptor_install(int descriptor, void *linux_file, unsigned int status_flags);
+void         *linux_compatibility_descriptor_file(int descriptor);
+/* A Linux wait queue a file polls on woke: events (EPOLL*) reach the pollers of its descriptors. */
+void          linux_compatibility_poll_wake(void *wrapper, unsigned int events);
+/* devtmpfs: a /dev node ("dri/card0") of a Linux character device; 0 or a negative errno. */
+int           linux_compatibility_device_node_create(const char *name, unsigned int major, unsigned int minor);
+void          linux_compatibility_device_node_remove(const char *name);
+/* Implemented by the shim (file.c, mapping.c), called by the bridge; files are struct file pointers. */
+int           linux_compatibility_character_open(unsigned int major, unsigned int minor, unsigned int flags, void **opened);
+unsigned int  linux_compatibility_file_poll(void *file);
+long          linux_compatibility_file_ioctl(void *file, unsigned int request, unsigned long argument);
+long          linux_compatibility_file_read(void *file, void *buffer, unsigned long length, int nonblocking);
+void          linux_compatibility_file_get(void *file);
+void          linux_compatibility_file_put(void *file);
+/* The slot the bridge keeps its object of the file in. */
+void        **linux_compatibility_file_wrapper(void *file);
+/* The driver's mmap of length bytes at offset; the mapping gives the physical address of each page, 0 when none. */
+int           linux_compatibility_file_mmap(void *file, unsigned long offset, unsigned long length, void **mapping);
+unsigned long linux_compatibility_mapping_page(void *mapping, unsigned long page_index);
+void          linux_compatibility_mapping_close(void *mapping);
 
 /* Ethernet-framed Linux netdevs (Wi-Fi stations) become OcarinaOs network interfaces in kernel/net, named as the netdev. */
 void         *linux_compatibility_network_register(const unsigned char *mac_address, void *netdev, const char *name);

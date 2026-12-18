@@ -240,7 +240,7 @@ ASM_SRCS := kernel/sched/context_switch.asm \
 LINUX_COMPATIBILITY_DIRECTORY := kernel/driver_compatibility/linux
 LINUX_COMPATIBILITY_LIBRARY   := $(LINUX_COMPATIBILITY_DIRECTORY)/linux_compatibility.a
 # The default kernel links only the bridge's archive; nothing pulls it in until the opt-in build adds the shim.
-LINUX_COMPATIBILITY_OBJECTS := $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge.o
+LINUX_COMPATIBILITY_OBJECTS := $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge.o $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge_files.o
 
 # Linux code needs GNU C and Linux's own code-generation flags (the rest is in upstream/upstream.mk).
 LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \

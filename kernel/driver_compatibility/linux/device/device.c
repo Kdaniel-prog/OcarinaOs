@@ -8,7 +8,11 @@
 #include <linux/list.h>
 #include <linux/interrupt.h>
 #include <linux/errno.h>
+#include "driver_compatibility/linux/kernel_bridge.h"
 #include "driver_compatibility/linux/internal.h"
+#include <linux/kdev_t.h>
+#include <linux/component.h>
+#include <linux/fwnode.h>
 
 struct bus_private {
     const struct bus_type *bus;
@@ -127,6 +131,39 @@ static void device_attach_first_driver(struct bus_private *private, struct devic
             return;
 }
 
+/* drivers/base/core.c device_get_devnode: the type's or class's name for the node ("dri/card0"), else the device name. */
+static char *device_node_name(const struct device *dev)
+{
+    umode_t mode = 0;
+    kuid_t user;
+    kgid_t group;
+    char *name = dev->type && dev->type->devnode ? dev->type->devnode(dev, &mode, &user, &group)
+               : dev->class && dev->class->devnode ? dev->class->devnode(dev, &mode)
+               : NULL;
+    if (!name)
+        name = kstrdup(dev_name(dev), GFP_KERNEL);
+    for (char *cursor = name ? strchr(name, '!') : NULL; cursor; cursor = strchr(cursor, '!'))
+        *cursor = '/';
+    return name;
+}
+
+/* devtmpfs: a device with a device number gets its node in /dev. */
+static void device_node_create(struct device *dev)
+{
+    char *name = MAJOR(dev->devt) ? device_node_name(dev) : NULL;
+    if (name && linux_compatibility_device_node_create(name, MAJOR(dev->devt), MINOR(dev->devt)))
+        printk(KERN_WARNING "%s: no /dev/%s node\n", dev_name(dev), name);
+    kfree(name);
+}
+
+static void device_node_remove(struct device *dev)
+{
+    char *name = MAJOR(dev->devt) ? device_node_name(dev) : NULL;
+    if (name)
+        linux_compatibility_device_node_remove(name);
+    kfree(name);
+}
+
 int device_add(struct device *dev)
 {
     if (!dev->p) {
@@ -147,6 +184,7 @@ int device_add(struct device *dev)
     if (!dev->kobj.name)
         return -EINVAL;
     get_device(dev->parent);
+    device_node_create(dev);
     struct bus_private *private = dev->bus ? bus_private_find(dev->bus) : NULL;
     if (private) {
         list_add_tail(&dev->p->bus_entry, &private->devices);
@@ -163,6 +201,7 @@ int device_register(struct device *dev)
 
 void device_del(struct device *dev)
 {
+    device_node_remove(dev);
     driver_detach(dev);
     list_del_init(&dev->p->bus_entry);
     put_device(dev->parent);
@@ -269,7 +308,28 @@ int kobject_uevent_env(struct kobject *kobj, enum kobject_action action, char *e
     return 0;
 }
 
-/* Classes only group devices in sysfs, which does not exist here. */
+/* Classes only group devices in sysfs, which the shim does not have (see "Known limitations"). */
+int class_create_file_ns(const struct class *class, const struct class_attribute *attribute, const void *namespace)
+{
+    (void)class;
+    (void)attribute;
+    (void)namespace;
+    return 0;
+}
+
+void class_remove_file_ns(const struct class *class, const struct class_attribute *attribute, const void *namespace)
+{
+    (void)class;
+    (void)attribute;
+    (void)namespace;
+}
+
+ssize_t show_class_attr_string(const struct class *class, const struct class_attribute *attribute, char *buffer)
+{
+    (void)class;
+    return scnprintf(buffer, PAGE_SIZE, "%s\n", container_of(attribute, struct class_attribute_string, attr)->str);
+}
+
 int class_register(const struct class *class)
 {
     (void)class;
@@ -335,6 +395,31 @@ int __platform_driver_register(struct platform_driver *driver, struct module *ow
 void platform_driver_unregister(struct platform_driver *driver)
 {
     (void)driver;
+}
+
+void platform_device_unregister(struct platform_device *platform)
+{
+    if (!IS_ERR_OR_NULL(platform))
+        device_unregister(&platform->dev);
+}
+
+struct fwnode_handle *__dev_fwnode(struct device *dev)
+{
+    return dev->fwnode;
+}
+
+/* Component masters (an aggregate driver waiting for its parts) do not exist here, so a component only waits. */
+int component_add(struct device *dev, const struct component_ops *operations)
+{
+    (void)dev;
+    (void)operations;
+    return 0;
+}
+
+void component_del(struct device *dev, const struct component_ops *operations)
+{
+    (void)dev;
+    (void)operations;
 }
 
 static void faux_device_release(struct device *dev)
@@ -433,6 +518,15 @@ int devm_remove_action_nowarn(struct device *dev, void (*action)(void *data), vo
     struct devres_node *node = devres_node_take(dev, data, action);
     kfree(node);
     return node ? 0 : -ENOENT;
+}
+
+void devm_release_action(struct device *dev, void (*action)(void *data), void *data)
+{
+    struct devres_node *node = devres_node_take(dev, data, action);
+    if (WARN_ON(!node))
+        return;
+    action(data);
+    kfree(node);
 }
 
 static void devres_release_all(struct device *dev)

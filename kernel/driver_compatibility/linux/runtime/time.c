@@ -178,3 +178,8 @@ unsigned long round_jiffies_relative(unsigned long ticks)
 {
     return round_jiffies(ticks + jiffies) - jiffies;
 }
+
+u64 nsecs_to_jiffies64(u64 nanoseconds)
+{
+    return div_u64(nanoseconds, NSEC_PER_SEC / HZ);
+}
