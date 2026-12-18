@@ -374,6 +374,7 @@ void linux_process_release(linux_process_t *process) {
     process_lock_acquire();
     unlink_child(process);
     table_unlink(process);
+    process_unpublish(process->process);   /* the PID goes at the reap even while threads are still released (Linux __unhash_process) */
     process_lock_release();
     linux_process_put(process);
 }
