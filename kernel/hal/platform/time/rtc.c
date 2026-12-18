@@ -5,6 +5,7 @@
 #include "hal/cpu/interrupts/idt.h"
 #include "hal/cpu/port_io.h"
 #include "hal/cpu/spinlock.h"
+#include "lib/locks/sleep_lock.h"
 #include "device/device.h"
 #include "lib/text/text.h"
 #include "power/sleep/system_sleep.h"
@@ -40,7 +41,8 @@
 #define EBUSY                   16
 
 static spinlock_t cmos_lock = SPINLOCK_INITIALIZER;   /* the index port makes every access two steps */
-static int64_t    alarm_seconds;                      /* armed alarm in Unix seconds, 0 = none */
+static int64_t    alarm_seconds;                      /* armed alarm in Unix seconds, 0 = none; under cmos_lock */
+static sleep_lock_t wakealarm_lock = SLEEP_LOCK_INITIALIZER;   /* one wakealarm write at a time: busy check, alarm and RTC_EN */
 
 typedef struct {
     uint8_t seconds, minutes, hours, day, month, year, status_b;
@@ -136,7 +138,7 @@ static void alarm_program(int64_t seconds) {
 
 static void alarm_set(int64_t seconds) {
     uint64_t flags = spinlock_acquire_save(&cmos_lock);
-    alarm_seconds = seconds;
+    __atomic_store_n(&alarm_seconds, seconds, __ATOMIC_RELEASE);
     alarm_program(seconds);
     spinlock_release_restore(&cmos_lock, flags);
     acpi_rtc_wake_enable(seconds != 0);
@@ -148,7 +150,7 @@ static void rtc_interrupt_handler(void *context) {
     spinlock_acquire(&cmos_lock);
     int fired = (cmos_read(CMOS_STATUS_C) & CMOS_ALARM_INTERRUPT) && alarm_seconds;
     if (fired) {
-        alarm_seconds = 0;
+        __atomic_store_n(&alarm_seconds, 0, __ATOMIC_RELEASE);
         alarm_program(0);
     }
     spinlock_release(&cmos_lock);
@@ -158,7 +160,7 @@ static void rtc_interrupt_handler(void *context) {
 void rtc_resume(void) {
     int64_t now = rtc_read_unix_seconds();
     uint64_t flags = spinlock_acquire_save(&cmos_lock);
-    if (alarm_seconds && alarm_seconds <= now) alarm_seconds = 0;   // it woke the machine; the reset cleared status C
+    if (alarm_seconds && alarm_seconds <= now) __atomic_store_n(&alarm_seconds, 0, __ATOMIC_RELEASE);   // it woke the machine; the reset cleared status C
     alarm_program(alarm_seconds);
     spinlock_release_restore(&cmos_lock, flags);
 }
@@ -174,7 +176,7 @@ static int since_epoch_show(void *object, text_t *text) {
 
 static int wakealarm_show(void *object, text_t *text) {
     (void)object;
-    int64_t seconds = alarm_seconds;
+    int64_t seconds = __atomic_load_n(&alarm_seconds, __ATOMIC_ACQUIRE);
     if (seconds) text_append_decimal_line(text, (uint64_t)seconds);
     return 0;
 }
@@ -185,13 +187,15 @@ static int wakealarm_store(void *object, const char *buffer, uint64_t length) {
     int relative = length && buffer[0] == '+';
     uint64_t value;
     if (!text_parse_decimal(buffer + relative, length - relative, &value)) return -EINVAL;
+    sleep_lock_acquire(&wakealarm_lock);
     int64_t now = rtc_read_unix_seconds();
     int64_t seconds = relative ? now + (int64_t)value : (int64_t)value;
-    if (seconds <= now) { alarm_set(0); return 0; }
-    if (alarm_seconds) return -EBUSY;
-    if (seconds - now >= SECONDS_PER_DAY) return -EINVAL;
-    alarm_set(seconds);
-    return 0;
+    int result = 0;
+    if (seconds > now && __atomic_load_n(&alarm_seconds, __ATOMIC_ACQUIRE)) result = -EBUSY;
+    else if (seconds > now && seconds - now >= SECONDS_PER_DAY) result = -EINVAL;
+    else alarm_set(seconds > now ? seconds : 0);
+    sleep_lock_release(&wakealarm_lock);
+    return result;
 }
 
 static const device_attribute_t name_attribute = { "name", SYSFS_READ_ONLY, name_show, NULL };

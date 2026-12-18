@@ -358,6 +358,9 @@ under `stress`, `IA32_HWP_REQUEST` (rdmsr 0x774) following it; on AMD Zen 2+: `[
 machine without either: `acpi-cpufreq` with the firmware `_PSS`; and a real `thermal_zone0/temp` that rises under load.
 The throttle interrupt needs a CPU that reaches PROCHOT.
 
+Locking of the ACPI and power code (uACPI kernel API, EC, batteries, thermal zones, backlight, cpufreq, RTC alarm),
+without the kernel lock: [sleep.md](sleep.md#locking).
+
 ## Tests
 `make test` step 4 (q35, `-smp 4`) checks `[ACPI] MADT: 4 CPUs`, `[APIC] IOAPIC routing active`,
 `[TIMER] tickless: no periodic tick on idle CPUs`, `[PCI] ECAM configuration access` and `[SMP] 4 CPUs online`.

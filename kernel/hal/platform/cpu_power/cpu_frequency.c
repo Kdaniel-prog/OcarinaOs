@@ -113,10 +113,12 @@ uint32_t cpu_frequency_thermal_adjust(uint32_t cpu, int direction) {
     if (cpu >= SMP_MAXIMUM_CPUS || !policies[cpu].driver) return 0;
     cpu_frequency_policy_t *policy = &policies[cpu];
     uint32_t deepest = policy->step_count ? policy->step_count - 1 : CPU_FREQUENCY_THERMAL_STEPS;
-    if (direction > 0 && policy->thermal_step < deepest) policy->thermal_step++;
-    if (direction < 0 && policy->thermal_step) policy->thermal_step--;
+    uint32_t step = policy->thermal_step;   // thermal.c calls this under its lock: the only writer
+    if (direction > 0 && step < deepest) step++;
+    if (direction < 0 && step) step--;
+    __atomic_store_n(&policy->thermal_step, step, __ATOMIC_RELEASE);
     cpu_frequency_limits_changed(cpu);
-    return policy->thermal_step;
+    return step;
 }
 
 /* ── /sys/devices/system/cpu/cpufreq/policy<N> ─────────────────────────── */
@@ -149,7 +151,7 @@ static int show_available_frequencies(void *object, text_t *text) {
 static int store_limit(cpu_frequency_policy_t *policy, uint32_t *limit, const char *buffer, uint64_t length) {
     uint64_t value;
     if (!text_parse_decimal(buffer, length, &value) || value > UINT32_MAX) return ERROR_INVALID_ARGUMENT;
-    *limit = (uint32_t)value;
+    __atomic_store_n(limit, (uint32_t)value, __ATOMIC_RELEASE);
     cpu_frequency_limits_changed(policy->cpu);
     return 0;
 }
@@ -163,7 +165,7 @@ static int store_maximum(void *object, const char *buffer, uint64_t length) {
 static int store_governor(void *object, const char *buffer, uint64_t length) {
     for (int governor = 0; governor < GOVERNOR_COUNT; governor++) {
         if (!text_matches_line(buffer, length, governor_names[governor])) continue;
-        policy_of(object)->governor = (cpu_frequency_governor_t)governor;
+        __atomic_store_n(&policy_of(object)->governor, (cpu_frequency_governor_t)governor, __ATOMIC_RELEASE);
         cpu_frequency_limits_changed(policy_of(object)->cpu);
         return 0;
     }
