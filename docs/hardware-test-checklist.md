@@ -100,7 +100,20 @@ contents, for example `dd if=/dev/urandom of=stick-b.img bs=1M count=64` written
 3. Expected: reads through descriptor 3 and `cat /mnt/sdX/file` fail with `EIO`, `sync` reports no write to stick B, and
    `cmp` of stick B against `stick-b.img` on another machine finds no difference. Repeat with a USB hub and with a card reader.
 
+## USB headsets, microphones and DACs (H05) — PHYSICAL HARDWARE REQUIRED
+Hardware: a USB headset (UAC1, most cheap ones), a UAC2 DAC or interface with an asynchronous feedback endpoint, and a
+USB hub. QEMU covers UAC1 playback and, through usbredir test devices, UAC2 and capture; real devices add clock drift,
+implicit feedback and quirks.
+1. Plug the headset in: the log shows `[ALSA] card N: <product>, playback, capture, M mixer controls`. Run
+   `usb_audio_test` from `tools/test/hardware/usb/` (built with `gcc -static`) or `speaker-test -D hw:N -c 2` and
+   `arecord -D hw:N -f S16_LE -r 48000 -d 5 test.wav`: the tone is heard, the recording holds your voice.
+2. On the UAC2 DAC play 96 kHz 24-bit audio for 10 minutes (`aplay -D hw:N`): no click or XRUN. Feedback drift is
+   only visible on real hardware.
+3. Change `PCM Playback Volume` and `Switch` with `amixer -c N` and check that the device follows.
+4. Pull each device during playback and during recording: the program gets `ENODEV`, the log shows
+   `[ALSA] card N disconnected` and, after it exits, `freed`; plug it back in and it works again with the same index.
+
 ## Not checkable without hardware (summary)
 Intel HWP, AMD CPPC, `intel_idle` tables, real battery and lid behaviour, EC `_Qxx` events, PCI D3hot on igc and r8169 silicon,
 xHCI and virtio resume (not written yet), s2idle and S3 (PWR-6, not written yet), io.weight and io.max on real disks, cpuset
-partitions and memory cgroups under real pressure (CGROUP-2).
+partitions and memory cgroups under real pressure (CGROUP-2), USB audio clock drift and real headsets (H05).

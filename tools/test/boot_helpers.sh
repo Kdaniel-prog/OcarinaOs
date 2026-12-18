@@ -124,7 +124,7 @@ boot_until() {
     [[ " $* " == *" -display "* ]] || set -- "$@" -display none   # headless unless the caller picked a display (virgl needs sdl,gl=on)
     local stop_pattern=${STOP_PATTERN-$CRASH_PATTERN}   # STOP_PATTERN= (empty): the expected lines include a crash message, so a crash does not end the boot
     if [ -n "${EXPECT_PANIC-}" ]; then stop_pattern='\[EXCEPTION\]'; else set -- "$@" -no-reboot; fi
-    qemu-system-x86_64 "$@" -serial file:"$log" >"$log.qemu" 2>&1 &
+    "${QEMU_BINARY:-qemu-system-x86_64}" "$@" -serial file:"$log" >"$log.qemu" 2>&1 &   # QEMU_BINARY: a build with usb-redir (usb_audio.sh)
     local qemu_process=$!
     local deadline=$((SECONDS + timeout_seconds))
     while kill -0 "$qemu_process" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do

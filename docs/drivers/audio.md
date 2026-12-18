@@ -1,31 +1,37 @@
-# Audio: ALSA `/dev/snd`, Intel HDA, virtio-snd
+# Audio: ALSA `/dev/snd`, Intel HDA, virtio-snd, USB audio
 
 Phase H8. Code: `kernel/drivers/audio/`. Status matrix: [../hardware.md](../hardware.md).
 
-| File | Role |
+| File (in `kernel/drivers/audio/`) | Role |
 |------|------|
-| `alsa_uapi.h` | Linux `<sound/asound.h>` structures and ioctl numbers for x86_64, with `_Static_assert` sizes; shared with `distribution/userspace/alsa_test` |
-| `sound_card.c/h` | card registry, `/dev/snd` directory, the driver interface (`sound_card_operations_t`), the service hook |
-| `sound_pcm.c` | `/dev/snd/pcmC<n>D0p` and `pcmC<n>D0c`: the PCM ioctl ABI, mmap, poll, hardware pointer |
-| `sound_control.c` | `/dev/snd/controlC<n>`: card info, mixer elements, dB TLV |
-| `sound_timer.c` | `/dev/snd/timer`: the ALSA timer interface (system timer and PCM period timers) |
-| `hda.c` | Intel High Definition Audio: every controller and codec, one card per codec |
-| `virtio_sound.c` | virtio-snd (virtio 1.2 section 5.14) |
+| `alsa/alsa_uapi.h` | Linux `<sound/asound.h>` structures and ioctl numbers for x86_64, with `_Static_assert` sizes; shared with `distribution/userspace/alsa_test` |
+| `alsa/sound_card.c/h` | card registry, `/dev/snd` directory, the driver interface (`sound_card_operations_t`), hot-unplug, the service hook |
+| `alsa/sound_format.c` | the sample formats (S16_LE, S24_3LE, S32_LE) and the 13 rates of Linux `SNDRV_PCM_RATE_*` |
+| `alsa/sound_pcm.c` | `/dev/snd/pcmC<n>D0p` and `pcmC<n>D0c`: the PCM ioctl ABI, mmap, poll, hardware pointer |
+| `alsa/sound_control.c` | `/dev/snd/controlC<n>`: card info, mixer elements, dB TLV |
+| `alsa/sound_timer.c` | `/dev/snd/timer`: the ALSA timer interface (system timer and PCM period timers) |
+| `hda/hda.c`, `hda_route.c` | Intel High Definition Audio: every controller and codec, one card per codec |
+| `virtio/virtio_sound.c` | virtio-snd (virtio 1.2 section 5.14) |
+| `usb/usb_audio*.c` | USB Audio Class 1 and 2: one card per Audio Control interface (below) |
 
 `sound_initialize()` (from `kmain`) probes HDA, then virtio-snd. Each card that registers logs, for example,
-`[ALSA] card 0: HDA Intel, playback, capture, 4 mixer controls`. Up to 4 cards (`SOUND_CARD_MAXIMUM`) register.
+`[ALSA] card 0: HDA Intel, playback, capture, 4 mixer controls`. Up to 8 cards (`SOUND_CARD_MAXIMUM`) register; an unplugged card's slot is reused.
 
 ## Driver interface (`sound_card.h`)
-A driver fills a `sound_card_t` (names, rates, `can_pause`, `has_direction[]`, mixer controls) and calls
+A driver fills a `sound_card_t` (names, `capabilities[direction]` with its rates, formats and channel range, `can_pause`,
+`has_direction[]`, mixer controls) and calls
 `sound_card_register()`. The PCM core calls the driver back:
 
-- `stream_prepare(direction, setup)`: rate, buffer physical address, buffer and period size in bytes. The format is
-  always S16_LE stereo.
+- `stream_supported(direction, setup)` (USB audio): `HW_PARAMS` asks whether one rate, format and channel count exists
+  together; the capabilities are only their union.
+- `stream_prepare(direction, setup)`: rate, format, channels, frame size, buffer address, buffer and period size in
+  bytes. HDA and virtio-snd offer only S16_LE stereo.
 - `stream_start`, `stream_stop` (with `can_pause`, a later start resumes at the same position), `stream_close`.
 - `stream_position`: bytes into the buffer that the hardware has played or filled.
 - `stream_application_moved` (virtio-snd): the application pointer moved, so new data can be queued.
 - `service` (virtio-snd): thread-context work after an interrupt.
 - `control_apply`: a mixer element changed.
+- `card_free`: the last reference to an unplugged card is gone (below).
 
 The interrupt handler calls `sound_period_elapsed(card, direction)` per finished period (an atomic increment) and then
 `sound_card_interrupt()`, which asks the kernel services thread ([platform.md](platform.md)) to run
@@ -38,7 +44,19 @@ device), and the kernel lock is dropped while a thread sleeps. So every card has
 poll, open and close, each control ioctl and each `sound_service` pass on that card holds it. `WRITEI`/`READI` and
 `DRAIN` drop it while they wait for a period (the services thread needs it to move the pointer) and check the state
 again afterwards. Stop and pause set the new state before they call the driver, so nothing that runs while the driver
-sleeps sees a stream that claims to be running. Lock order: kernel lock, card lock, then the HDA controller lock.
+sleeps sees a stream that claims to be running. Lock order: card lock, then the HDA controller lock, the USB control lock or the xHCI lock ([usb.md](usb.md#locking)).
+The card table has its own spinlock: `sound_card_get` returns a card with a reference taken under it, and a
+registration lock orders the creation and removal of `/dev/snd` nodes. A PCM waiter counts the wake-ups it may miss
+while it drops the card lock (`wake_sequence`) and sleeps with `linux_wait_queue_sleep_unless`, so no wake-up from
+another CPU is lost. Every PCM, control and timer path therefore runs correctly without the kernel lock; the files
+still take it until KLOCK-1 stage 7 sets `lock_free` on them ([../kernel/scheduler.md](../kernel/scheduler.md)).
+
+**Hot-unplug** (`sound_card_disconnect`, from the driver's thread): under the card lock the card becomes
+`disconnected`, so no driver operation runs afterwards, and every open stream goes to `SNDRV_PCM_STATE_DISCONNECTED`.
+Ioctls then return `-ENODEV`, `WRITEI`/`READI`/`DRAIN` waiters wake with `-ENODEV`, poll reports `POLLERR | POLLHUP`, a
+PCM timer selected on the card stops, and the `/dev/snd` nodes and class devices go. Each node and the driver hold a
+card reference; the last one (after the last open file and mapping) frees the PCM buffers and calls `card_free`. So a
+mapped ring stays valid for a program that has not closed it yet, as on Linux.
 Ioctl buffers are on the stack or, for the 1224-byte `snd_ctl_elem_value`, on the heap; none is static.
 
 ## PCM (`sound_pcm.c`)
@@ -47,11 +65,11 @@ Ioctls (Linux ABI, protocol 2.0.15): `PVERSION`, `INFO`, `USER_PVERSION`, `TSTAM
 `RESET`, `START`, `DROP`, `DRAIN`, `PAUSE`, `RESUME` (returns `-ENOSYS` like a card without suspend), `XRUN`,
 `REWIND`, `FORWARD`, `WRITEI_FRAMES`, `READI_FRAMES`. Unknown ioctls return `-ENOTTY`.
 
-- **Constraints** (`HW_REFINE`): access `MMAP_INTERLEAVED` or `RW_INTERLEAVED`, format S16_LE, 2 channels, 44100 or
-  48000 Hz (as the card offers), periods of 64 frames or more in steps of 32 (128 bytes, the HDA BDL alignment), 2 to
+- **Constraints** (`HW_REFINE`): access `MMAP_INTERLEAVED` or `RW_INTERLEAVED`, the direction's formats, channel range and
+  rates; sample bits, frame bits, bytes, frames and times refine each other (Linux `snd_pcm_hw_rule_*`), periods of 64 frames or more in steps of 32 (128 bytes, the HDA BDL alignment), 2 to
   32 periods, at most 128 KiB per buffer. Ranges are refined to a fixed point like Linux `snd_pcm_hw_refine`.
-- **`HW_PARAMS`** chooses like `snd_pcm_hw_params_choose`: first access, smallest rate and period, then the largest
-  buffer. The 128 KiB DMA buffer is allocated once per stream and never freed, because userspace may have mapped it.
+- **`HW_PARAMS`** chooses like `snd_pcm_hw_params_choose`: first access and format, fewest channels, smallest rate
+  and period, then the largest buffer; the driver's `stream_supported` must accept the combination. The 128 KiB DMA buffer is allocated once per stream and never freed, because userspace may have mapped it.
 - **mmap**: the status page (`SNDRV_PCM_MMAP_OFFSET_STATUS`), the control page (refused for virtio-snd so
   alsa-lib falls back to `SYNC_PTR`, which lets the driver see every application pointer move) and the data buffer.
 - **Hardware pointer**: on each update the driver position is combined with the number of period interrupts seen, so
@@ -124,7 +142,45 @@ Device 1AF4:1059 on the shared modern transport (`kernel/hal/bus/virtio.c`), wit
 - The device interrupt only wakes the services thread. The `service` hook then collects used messages, advances the
   position and counts one period per completed period-sized message.
 
-## Proof (`make test` steps 11 and 17)
+## USB audio (`usb/`, ticket H05)
+`usb_audio_driver` binds every Audio Control interface (class 1, subclass 1) through the usb bus and registers one
+ALSA card per interface, named like Linux `snd-usb-audio`: the product string (or `USB Device 0xVVVV:0xPPPP`), the long
+name `<manufacturer> <product> at usb-<bus path>, <speed> speed`, `/sys/class/sound/cardN` below the USB interface.
+
+- **Descriptors** (`usb_audio_descriptors.c`, untrusted input, bounds-checked against each subtype's minimum length
+  from the UAC 1.0 and 2.0 specifications): the protocol of the AC interface picks the version (0x00 UAC1, 0x20 UAC2).
+  Terminals, mixer, selector, feature, processing, effect and extension units and the UAC2 clock source, selector and
+  multiplier become entities indexed by identifier (a 256-entry table, O(1) lookup). Every alternate setting of an Audio
+  Streaming interface that carries Type I PCM (`AS_GENERAL` + `FORMAT_TYPE`) and links to a terminal of the right kind
+  becomes a stream choice: direction (an OUT data endpoint plays), format (2, 3 and 4-byte subslots are S16_LE,
+  S24_3LE and S32_LE), channels, rates and the asynchronous feedback endpoint.
+- **Rates:** UAC1 lists them in the format descriptor (discrete or a continuous range); UAC2 asks the clock source
+  behind the terminal (through selectors and multipliers) for its `RANGE` at probe. Both map to the Linux rate bits.
+- **Mixer** (`usb_audio_mixer.c`, Linux `parse_audio_unit`): from each output terminal back to its input terminal,
+  each feature unit's volume and mute (the master channel, or all logical channels together) become
+  `<terminal> Playback|Capture Volume|Switch` elements (`PCM`, `Mic`, `Speaker`, `Headphone`, `Line`). Volume ranges
+  come from `GET_MIN/MAX/RES` (UAC1) or `RANGE` (UAC2) in 1/256 dB and give the dB TLV.
+- **Streams** (`usb_audio_stream.c`): `HW_PARAMS` checks with `stream_supported` that one alternate setting has the
+  rate, format and channels together; `PREPARE` opens a `usb_stream_t` on that alternate setting, sets the rate
+  (UAC1 `SET_CUR` on the endpoint when it has the control, UAC2 on a programmable clock source) and queues about one
+  period of packets, interrupting twice per queue. Playback packets carry the frames per interval in 16.16 fixed
+  point (Linux `freqn`), so 44.1 kHz alternates 44 and 45 frames; capture copies each packet into the ring.
+- **Feedback** (asynchronous OUT): the feedback endpoint's value replaces the nominal rate after its format is found
+  (10.14 or 16.16, Linux `snd_usb_handle_sync_urb`), and values far from the nominal rate are ignored.
+- **Position** advances when a packet completes (playback: its frames; capture: the frames received), which drives the
+  period interrupts of the PCM core. Frames past the application pointer go out as silence and lead to the XRUN.
+- **Locking:** the transfer callbacks run under the xHCI lock; they read `running` and write the position with
+  atomics, and only the card lock's holders open, close, start and stop streams. Class requests use the card's own
+  DMA page under the card lock.
+- **Hot-unplug:** the USB core disables the slot first, so every queued packet completes as cancelled and no DMA
+  reaches the ring any more; then `usb_audio_disconnect` calls `sound_card_disconnect`, closes the streams (their DMA
+  memory is kept if the controller never confirmed the stop) and drops its reference.
+
+Missing: UAC3 and BADD devices, implicit feedback (devices that clock playback from their capture endpoint), mixer and
+selector unit controls, switching a clock selector, jack detection through interrupt endpoints, quirk tables, MIDI, and
+more than one PCM device per card (a card takes the first playback and capture terminal pair).
+
+## Proof (`make test` steps 11, 17 and 30)
 `distribution/userspace/alsa_test` (module `alsa_test`, started after `drm_test`) uses raw ioctls only. For every card
 (`controlC0`, `controlC1`, ... until one is missing) it logs `[alsa-test] card N: mixer and playback`, then:
 
@@ -139,6 +195,18 @@ virtio-snd. Step 17 runs it on two HDA controllers, the second one (`ich9-intel-
 ACPI `_PRT` ([../testing.md](../testing.md)). Two codecs on one controller (`hda-duplex` at address 0 and `hda-output`
 at 1) were checked by hand and give two cards that both play.
 
+Step 30 (`tools/test/hardware/usb/usb_audio.sh`, [../testing.md](../testing.md)) boots twice with the guest program
+`usb_audio_test.c`, which uses only Linux ALSA ioctls and runs unchanged on Linux. The first boot has QEMU's
+`usb-audio` (UAC1, `multi=on`): card naming, mixer and dB scale, 2, 6 and 8 channel playback (alternate settings 1 to
+3), a 1 kHz tone the host finds again in QEMU's WAV output, and an unplug during playback (`-ENODEV`, `POLLERR`, the
+nodes go, the card is freed after close). The second boot uses `usb_redirect_device.py`, a host program that speaks
+the usbredir protocol to two `usb-redir` ports: a high-speed UAC2 headset (clock source with 44.1, 48 and 96 kHz, 16
+and 24-bit playback with asynchronous feedback at 1.001 times the rate, mono capture, playback and capture feature
+units) and a full-speed UAC1 microphone (16 and 48 kHz with the endpoint rate control). The device side checks that
+the frames per packet follow its feedback and that the sample ramp arrives unbroken; both devices are unplugged while
+they stream. QEMU 11.1 from source has no usb-redir, so the script uses the distribution's QEMU for that boot and
+reports SKIP without one.
+
 ## Remaining gap
 - `/proc/asound` (cards, devices, pcm info, COMPAT-1). alsa-lib works without it through `/dev/snd`, but `aplay -l`
   and some PipeWire paths read it. `/sys/class/sound` exists: `cardN` below the controller's PCI (or virtio) device
@@ -147,7 +215,7 @@ at 1) were checked by hand and give two cards that both play.
 - Per-open state: one opener per PCM stream and per timer, and control events are never delivered (needed by
   mixers that follow volume changes).
 - `O_NONBLOCK` on PCM (`WRITEI`/`READI` always block), non-interleaved access (`WRITEN`/`READN`), `LINK`/`UNLINK`.
-- More formats (S24, S32, float), more than 2 channels, rates other than 44.1/48 kHz, more than one PCM device per
+- Float formats and big-endian samples, more than one PCM device per
   card.
 - HDA: physical jack switching validation, HDMI/DisplayPort audio setup (ELD, infoframes, channel mapping: the
   HDMI card registers and its stream runs, but monitors may stay silent), codec-specific fixups (Linux

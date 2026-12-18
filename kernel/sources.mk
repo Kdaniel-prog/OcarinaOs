@@ -72,6 +72,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/drivers/audio/alsa/sound_timer.c \
             kernel/drivers/audio/virtio/virtio_sound.c \
             kernel/drivers/audio/hda/hda.c kernel/drivers/audio/hda/hda_route.c \
+            kernel/drivers/audio/usb/usb_audio.c kernel/drivers/audio/usb/usb_audio_descriptors.c \
+            kernel/drivers/audio/usb/usb_audio_mixer.c kernel/drivers/audio/usb/usb_audio_stream.c \
             kernel/drivers/storage/ata/ata.c \
             kernel/drivers/storage/ahci/ahci.c \
             kernel/drivers/storage/nvme/nvme.c \

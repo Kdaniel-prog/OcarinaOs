@@ -50,7 +50,7 @@ model, PCI or USB ID, firmware and result in the [hardware checklist](hardware-t
 | Audio | Intel HDA | ✅ | every controller and codec (one card per codec, analog cards before HDMI-only ones), CORB/RIRB, widget graph walk, BDL playback + capture DMA, period interrupts over MSI or INTx, mixer controls. ALSA `/dev/snd` (controlC<n>, pcmC<n>D0p/c, timer); two controllers play in `make test` step 17. HDMI audio setup (ELD, infoframes) is missing ([drivers/audio.md](drivers/audio.md)) |
 | Audio | virtio-snd | ✅ | PCM playback + capture through the same ALSA nodes, MSI-X; `make test` step 11 ([drivers/audio.md](drivers/audio.md)) |
 | Audio | Analog microphone on an HDA codec | 🟡 | QEMU checks capture DMA position on silence. Verify input routing, signal and gain on a real codec. Jack routing implemented, physical validation pending. |
-| Audio | USB microphones, headsets and DACs | ❌ | USB Audio Class 1/2 is pending (PERIPH-3). |
+| Audio | USB microphones, headsets and DACs | 🟡 | USB Audio Class 1 and 2 playback and capture, feedback, mixer, hot-unplug; checked in QEMU (`usb-audio`, usbredir test devices), not yet on a real headset or DAC ([drivers/audio.md](drivers/audio.md#usb-audio-usb-ticket-h05)). |
 | Video | USB webcams | ❌ | USB Video Class and V4L2 capture through `/dev/video*` are pending (PERIPH-2). |
 | Printing | USB and network printers | ❌ | USB printer class, IPP-over-USB and userspace printing through CUPS are pending (PERIPH-1). |
 

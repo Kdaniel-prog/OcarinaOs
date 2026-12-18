@@ -898,6 +898,7 @@ if [ "$install_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ];
     bash tools/test/system/install_test.sh "$work_directory" "$UEFI_CODE" "$UEFI_VARIABLES_TEMPLATE" "$PROTECTED_CPU" >"$work_directory/install.report" 2>&1 &
 fi
 bash tools/test/storage/storage_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/storage.report" 2>&1 &
+bash tools/test/hardware/usb/usb_audio.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/usb_audio.report" 2>&1 &
 wait
 
 echo "== 2. BIOS boot (e1000 network)"
@@ -1149,6 +1150,10 @@ else
     report_checks "$work_directory/wayland.log" "${wayland_checks[@]}"
     expect_no_crash "$work_directory/wayland.log" "no CPU exception (Wayland)"
 fi
+
+echo "== 30. USB audio (QEMU usb-audio UAC1 multi=on, usb-redir UAC2 headset and UAC1 microphone, unplug while streaming)"
+cat "$work_directory/usb_audio.report"
+failures=$((failures + $(grep -c '^  FAIL' "$work_directory/usb_audio.report")))
 
 echo
 report_stuck_processes "$work_directory"
