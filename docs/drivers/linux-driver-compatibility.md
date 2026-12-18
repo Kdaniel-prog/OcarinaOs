@@ -307,7 +307,8 @@ Linux inlines (`page_to_pfn`, `pfn_to_page`, `page_address`, `page_ref_*`, `comp
   `pgprot_noncached` entry 3, the same entries `vmm_map_mmio_write_combining` and `vmm_map_mmio` use.
 - `set_pages_array_wc` flushes the pages from the CPU caches (`drm_clflush_pages`) and leaves the direct map
   write-back. Nothing writes through the direct-map alias afterwards, so no dirty line can overwrite what the device or a
-  WC mapping wrote; a CPU that reads through both aliases relies on self-snoop, which every x86-64 CPU with PAT has.
+  WC mapping wrote; reads through both aliases rely on the CPU keeping its caches coherent across memory types
+  (self-snoop).
   Changing the direct map itself (splitting its 2 MiB and 1 GiB pages, as Linux's `set_memory_wc` does) is still open.
 
 ### Self-tests
