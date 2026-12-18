@@ -5,7 +5,9 @@
 #include "mm/user_memory.h"
 #include "lib/data_structures/range_tree.h"
 #include "mm/reclaim/reclaim.h"
-/* Per-process user address space: memory regions + demand paging. See docs/linux-abi.md ("Memory"). */
+#include "lib/read_write_lock.h"
+/* Per-process user address space: memory regions + demand paging. See docs/kernel/linux-abi.md ("Memory") and
+   docs/kernel/memory.md ("Address-space lock"). */
 
 #define USER_PAGE_SIZE      4096ULL
 #define USER_STACK_TOP      0x00007FFFFFFFF000ULL
@@ -60,6 +62,7 @@ typedef struct address_space_limits {
 
 typedef struct address_space {
     int                    reference_count;
+    read_write_lock_t      lock;          /* shared: page faults and reclaim; exclusive: changes to the region tree */
     pagemap_t             *pagemap;
     range_tree_t           regions;       /* memory_region_t by address, largest free gap per subtree */
     uint64_t               brk_start, brk_end;
@@ -85,6 +88,13 @@ typedef struct address_space_usage {
 } address_space_usage_t;
 
 typedef enum { LOCK_NONE, LOCK_ON_FAULT, LOCK_POPULATE } lock_mode_t;
+
+typedef struct page_fault {
+    uint64_t address;
+    uint8_t  write;
+    uint8_t  instruction_fetch;
+    uint8_t  no_wait;             /* interrupts are off: take the address-space lock only when it is free */
+} page_fault_t;
 
 typedef struct region_request {
     uint64_t      address;        /* hint, or the exact address with fixed */
@@ -139,8 +149,15 @@ void    address_space_note_high_water(address_space_t *space);
 void    address_space_reclaim(address_space_t *space, reclaim_scan_t *scan);
 /* msync of [start, end) (page aligned): 0, -ENOMEM when part of it is unmapped, or a write-back error. */
 int     address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int synchronous);
-/* Resolves a page fault; returns 0, SEGV_MAPERR (no region) or SEGV_ACCERR (protection). */
-int     address_space_handle_fault(address_space_t *space, uint64_t address, int write, int instruction_fetch);
+/* Resolves anonymous, copy-on-write and device-memory faults without the kernel lock; 1 when done, 0 when the
+   caller must take the kernel lock and call address_space_handle_fault. */
+int     address_space_fault_shared(address_space_t *space, const page_fault_t *fault);
+/* Resolves any page fault; the caller holds the kernel lock. Returns 0, SEGV_MAPERR (no region, no memory, or a
+   no_wait fault that found the lock taken) or SEGV_ACCERR (protection). */
+int     address_space_handle_fault(address_space_t *space, const page_fault_t *fault);
+/* Keeps page faults out of the space while process state they read changes (a cgroup move); may sleep. */
+void    address_space_exclusive_acquire(address_space_t *space);
+void    address_space_exclusive_release(address_space_t *space);
 /* swapoff: brings every page of swap area back into memory; 0 or -ENOMEM. */
 int     address_space_swap_in_area(address_space_t *space, uint32_t area);
 /* Copies the present pages from [address, address + length) of a space that need not be active; returns the bytes read (stops at the first absent page). */
@@ -152,6 +169,7 @@ int     address_space_pin_allowed(address_space_t *space, uint64_t pinned_bytes)
 /* Long-term pins the pages of [address, address + page_count pages): physical[] gets their addresses; 0, -EFAULT or -ENOMEM. */
 int     address_space_pin(address_space_t *space, uint64_t address, uint64_t page_count, uint64_t *physical);
 void    address_space_unpin(const uint64_t *physical, uint64_t page_count);
+/* Region lookups outside this file run under the kernel lock, which every change to the tree also holds. */
 memory_region_t *address_space_find(address_space_t *space, uint64_t address);
 /* The first region ending above address (so the next one after a region is next_region(space, region->range.end)); NULL at the end. */
 memory_region_t *address_space_next_region(address_space_t *space, uint64_t address);

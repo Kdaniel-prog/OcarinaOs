@@ -549,43 +549,65 @@ static int exception_signal(uint64_t vector, int32_t *code) {
     }
 }
 
-/* A kernel-mode page fault on user memory: demand paging or copy-on-write for the user-copy helpers.
-   Anything else returns 0, so exception_dispatch takes the helper's fixup (-EFAULT) or halts on a kernel bug. */
-static int kernel_fault_on_user_memory(linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
-    linux_process_t *process = thread->process;
-    if (frame->vector != EXCEPTION_PAGE_FAULT || address >= USER_SPACE_END || !process->address_space) return 0;
-    if (frame->error_code & PAGE_FAULT_INSTRUCTION) return 0;                            /* SMEP */
-    if (user_access_smap_enabled && !(frame->rflags & RFLAGS_ALIGNMENT_CHECK)) return 0;   /* SMAP: outside the helpers */
-    uint64_t swap_ins = process->address_space->swap_in_count;
-    if (address_space_handle_fault(process->address_space, address, (frame->error_code & PAGE_FAULT_WRITE) != 0, 0)) return 0;
-    accounting_fault(thread, process->address_space->swap_in_count - swap_ins);
-    return 1;
+static page_fault_t page_fault_of(const trap_frame_t *frame, uint64_t address, int no_wait) {
+    return (page_fault_t){ .address = address, .write = (frame->error_code & PAGE_FAULT_WRITE) != 0,
+                           .instruction_fetch = (frame->error_code & PAGE_FAULT_INSTRUCTION) != 0,
+                           .no_wait = (uint8_t)no_wait };
 }
 
-/* A lock-free system call that faults on user memory takes the kernel lock for the fault, as a locked call would hold it. */
-static int kernel_fault_with_lock(linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
-    int take_lock = !kernel_lock_held() && (frame->rflags & RFLAGS_INTERRUPT_ENABLE);
+/* A kernel-mode page fault on user memory: demand paging or copy-on-write for the user-copy helpers. Anything else
+   returns 0, so exception_dispatch takes the helper's fixup (-EFAULT) or halts on a kernel bug. */
+static int kernel_fault_allowed(const linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
+    if (frame->vector != EXCEPTION_PAGE_FAULT || address >= USER_SPACE_END || !thread->process->address_space) return 0;
+    if (frame->error_code & PAGE_FAULT_INSTRUCTION) return 0;                             /* SMEP */
+    return !user_access_smap_enabled || (frame->rflags & RFLAGS_ALIGNMENT_CHECK) != 0;   /* SMAP: only inside the helpers */
+}
+
+/* The shared path first; else the kernel lock, which a lock-free system call does not hold yet. With interrupts off
+   the fault must not sleep, so without the kernel lock it fails like Linux's pagefault_disable (docs/kernel/memory.md). */
+static int kernel_fault_on_user_memory(linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
+    int interrupts_on = (frame->rflags & RFLAGS_INTERRUPT_ENABLE) != 0;
+    if (interrupts_on) interrupts_restore(RFLAGS_INTERRUPT_ENABLE);
+    if (!kernel_fault_allowed(thread, frame, address)) return 0;
+    address_space_t *space = thread->process->address_space;
+    page_fault_t fault = page_fault_of(frame, address, !interrupts_on);
+    if (address_space_fault_shared(space, &fault)) {
+        accounting_fault(thread, 0);
+        return 1;
+    }
+    int take_lock = !kernel_lock_held();
+    if (take_lock && !interrupts_on) return 0;
     if (take_lock) kernel_lock_acquire();
-    int resolved = kernel_fault_on_user_memory(thread, frame, address);
+    uint64_t swap_ins = space->swap_in_count;
+    int resolved = address_space_handle_fault(space, &fault) == 0;
+    if (resolved) accounting_fault(thread, space->swap_in_count - swap_ins);
     if (take_lock) kernel_lock_release_all();
     return resolved;
+}
+
+/* Most user page faults (anonymous memory, copy-on-write) end here, with no kernel lock and other CPUs faulting at once. */
+static int user_fault_shared(linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
+    address_space_t *space = thread->process->address_space;
+    page_fault_t fault = page_fault_of(frame, address, 0);
+    if (!space || address >= USER_SPACE_END || !address_space_fault_shared(space, &fault)) return 0;
+    accounting_fault(thread, 0);
+    accounting_user_return(thread);
+    return 1;
 }
 
 static int handle_exception(trap_frame_t *frame, uint64_t fault_address) {
     linux_thread_t *thread = linux_current_thread();
     // NT and Mach have no signals or exception ports: exception_dispatch ends their process (SEC-4).
     if (!thread) return 0;
-    if (!TRAP_FRAME_USER_MODE(frame)) return kernel_fault_with_lock(thread, frame, fault_address);
+    if (!TRAP_FRAME_USER_MODE(frame)) return kernel_fault_on_user_memory(thread, frame, fault_address);
     signal_information_t information = { 0 };
     int signal;
     if (frame->vector == EXCEPTION_PAGE_FAULT) {
         linux_process_t *process = thread->process;
         uint64_t swap_ins = process->address_space ? process->address_space->swap_in_count : 0;
+        page_fault_t fault = page_fault_of(frame, fault_address, 0);
         int result = process->address_space && fault_address < USER_SPACE_END
-            ? address_space_handle_fault(process->address_space, fault_address,
-                                         (frame->error_code & PAGE_FAULT_WRITE) != 0,
-                                         (frame->error_code & PAGE_FAULT_INSTRUCTION) != 0)
-            : SEGV_MAPERR;
+            ? address_space_handle_fault(process->address_space, &fault) : SEGV_MAPERR;
         if (result == 0) {
             accounting_fault(thread, process->address_space->swap_in_count - swap_ins);
             accounting_user_return(thread);
@@ -612,10 +634,17 @@ static int handle_exception(trap_frame_t *frame, uint64_t fault_address) {
     return 1;
 }
 
-/* A user-mode exception is kernel time of its thread from here to the return. */
+/* A user-mode exception is kernel time of its thread from here to the return. The entry stub takes the kernel lock
+   for every user-mode exception but a page fault: that one tries the shared path first and takes it here if needed. */
 static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
     linux_thread_t *thread = linux_current_thread();
-    if (thread && TRAP_FRAME_USER_MODE(frame)) accounting_kernel_enter(thread);
+    int user_mode = TRAP_FRAME_USER_MODE(frame);
+    if (thread && user_mode) accounting_kernel_enter(thread);
+    if (user_mode && frame->vector == EXCEPTION_PAGE_FAULT) {
+        interrupts_restore(RFLAGS_INTERRUPT_ENABLE);   /* user mode runs with interrupts on; TLB shootdowns need them */
+        if (thread && user_fault_shared(thread, frame, fault_address)) return 1;
+        kernel_lock_acquire();
+    }
     return handle_exception(frame, fault_address);
 }
 

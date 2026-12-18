@@ -250,6 +250,21 @@ static uint32_t memory_charge(memory_tag_t tag) {
     return cgroup->memory.owner;
 }
 
+static int over_high(const cgroup_t *cgroup) {
+    for (const cgroup_t *level = cgroup; level->parent; level = level->parent)
+        if (load(&level->memory.usage) >= level->memory.high) return 1;
+    return 0;
+}
+
+/* Page faults without the kernel lock: the address-space lock keeps process->cgroup in place (process_migrate). */
+static uint32_t memory_charge_without_waiting(memory_tag_t tag) {
+    cgroup_t *cgroup = charge_target();
+    if (!cgroup) return PAGE_OWNER_NONE;
+    if (over_high(cgroup) || chain_charge(cgroup, 0)) return PAGE_OWNER_REFUSED;
+    charge_record(cgroup, tag);
+    return cgroup->memory.owner;
+}
+
 static void memory_uncharge(uint32_t owner, memory_tag_t tag) {
     uint64_t flags = spinlock_acquire_save(&owners_lock);
     cgroup_t *cgroup = id_table_find(&owners, owner);
@@ -322,7 +337,10 @@ void cgroup_memory_dying_release(void) {
 }
 
 void cgroup_memory_initialize(void) {
-    static const page_owner_hooks_t page_hooks = { .charge = memory_charge, .uncharge = memory_uncharge, .reclaimable = memory_reclaimable };
+    static const page_owner_hooks_t page_hooks = {
+        .charge = memory_charge, .charge_without_waiting = memory_charge_without_waiting,
+        .uncharge = memory_uncharge, .reclaimable = memory_reclaimable,
+    };
     static const swap_owner_hooks_t swap_hooks = { .reserve = swap_reserve, .release = swap_release };
     page_owner_set_hooks(&page_hooks);
     swap_set_owner_hooks(&swap_hooks);

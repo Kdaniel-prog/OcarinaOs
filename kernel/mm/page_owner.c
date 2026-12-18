@@ -9,6 +9,10 @@ void page_owner_set_hooks(const page_owner_hooks_t *new_hooks) { hooks = *new_ho
 
 uint32_t page_owner_charge(memory_tag_t tag) { return hooks.charge ? hooks.charge(tag) : PAGE_OWNER_NONE; }
 
+uint32_t page_owner_charge_without_waiting(memory_tag_t tag) {
+    return hooks.charge_without_waiting ? hooks.charge_without_waiting(tag) : PAGE_OWNER_NONE;
+}
+
 void page_owner_uncharge(uint32_t owner, memory_tag_t tag) { hooks.uncharge(owner, tag); }
 
 int page_owner_reclaimable(uint64_t physical, reclaim_scope_t *scope) {

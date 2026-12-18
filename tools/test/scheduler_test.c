@@ -185,6 +185,82 @@ static void test_syscall_scaling(void) {
     report("SYSCALL-SCALING", percent >= SCALING_MINIMUM_PERCENT, detail);
 }
 
+/* ── Page faults run on every CPU at once: no kernel lock on anonymous memory ── */
+
+#define FAULT_PAGES_PER_THREAD        4096   /* 16 MiB of fresh anonymous memory per thread */
+#define FAULT_SCALING_MINIMUM_PERCENT 200
+#define PAGE_BYTES                    4096L
+
+struct fault_worker {
+    pthread_t thread;
+    char     *memory;
+    long      started, finished;
+};
+
+/* Each write is the first touch of its page, so each one is an anonymous page fault. */
+static void touch_pages(char *memory) {
+    for (long page = 0; page < FAULT_PAGES_PER_THREAD; page++) ((volatile char *)memory)[page * PAGE_BYTES] = 1;
+}
+
+static void *fault_worker_run(void *argument) {
+    struct fault_worker *worker = argument;
+    atomic_fetch_add(&counters_ready, 1);
+    while (!atomic_load(&counters_go)) {}
+    worker->started = clock_nanoseconds(CLOCK_MONOTONIC);
+    touch_pages(worker->memory);
+    worker->finished = clock_nanoseconds(CLOCK_MONOTONIC);
+    return NULL;
+}
+
+static char *fresh_memory(void) {
+    char *memory = mmap(NULL, FAULT_PAGES_PER_THREAD * PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return memory == MAP_FAILED ? NULL : memory;
+}
+
+/* Faults per second of WORKER_COUNT threads together, in percent of one thread alone: about 100 under one kernel lock. */
+static long fault_scaling_percent(void) {
+    struct fault_worker workers[WORKER_COUNT] = { 0 };
+    char *alone = fresh_memory();
+    for (int index = 0; index < WORKER_COUNT; index++) workers[index].memory = fresh_memory();
+    long alone_started = clock_nanoseconds(CLOCK_MONOTONIC);
+    if (alone) touch_pages(alone);
+    long alone_nanoseconds = clock_nanoseconds(CLOCK_MONOTONIC) - alone_started;
+    atomic_store(&counters_ready, 0);
+    atomic_store(&counters_go, 0);
+    for (int index = 0; index < WORKER_COUNT; index++)
+        if (workers[index].memory) pthread_create(&workers[index].thread, NULL, fault_worker_run, &workers[index]);
+    while (atomic_load(&counters_ready) < WORKER_COUNT) {}
+    atomic_store(&counters_go, 1);
+    long first_start = LONG_MAX, last_finish = 0;
+    for (int index = 0; index < WORKER_COUNT; index++) {
+        pthread_join(workers[index].thread, NULL);
+        if (workers[index].started < first_start) first_start = workers[index].started;
+        if (workers[index].finished > last_finish) last_finish = workers[index].finished;
+        munmap(workers[index].memory, FAULT_PAGES_PER_THREAD * PAGE_BYTES);
+    }
+    if (alone) munmap(alone, FAULT_PAGES_PER_THREAD * PAGE_BYTES);
+    long together_nanoseconds = last_finish - first_start;
+    return alone && together_nanoseconds > 0 ? WORKER_COUNT * alone_nanoseconds * 100 / together_nanoseconds : 0;
+}
+
+static void test_fault_scaling(void) {
+    long percent = fault_scaling_percent();
+    if (percent < FAULT_SCALING_MINIMUM_PERCENT) {
+        long again = fault_scaling_percent();
+        if (again > percent) percent = again;
+    }
+    char detail[128];
+    snprintf(detail, sizeof(detail), "%d threads fault %ld%% of one thread's pages per second (needs %d%%)",
+             WORKER_COUNT, percent, FAULT_SCALING_MINIMUM_PERCENT);
+    long slowdown = percent < FAULT_SCALING_MINIMUM_PERCENT ? host_slowdown_percent() : 0;
+    if (slowdown >= HOST_BUSY_PERCENT) {
+        printf("OCARINA-SCHED-FAULT-SCALING-SKIP %s; the host slowed the vCPU to %ld%% (a CPU probe)\n", detail, slowdown);
+        fflush(stdout);
+        return;
+    }
+    report("FAULT-SCALING", percent >= FAULT_SCALING_MINIMUM_PERCENT, detail);
+}
+
 /* ── sched_setaffinity pins a thread; sched_getaffinity reports the mask ─ */
 
 static void test_affinity(void) {
@@ -680,6 +756,7 @@ int main(int argc, char **argv) {
     test_thermal();
     test_parallel();
     test_syscall_scaling();
+    test_fault_scaling();
     test_affinity();
     test_nice();
     test_sleep();
