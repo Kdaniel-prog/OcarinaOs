@@ -44,6 +44,15 @@
 #define FRAME_MICROSECONDS_MAXIMUM 17400
 #define TIMED_FRAMES              3
 #define ARGB_DEPTH                32      /* legacy ADDFB depth 32 means ARGB8888 */
+#define SYS_clone                 56
+#define SYS_futex                 202
+#define FUTEX_WAIT                0
+#define FUTEX_WAKE                1
+#define CLONE_THREAD_FLAGS        0x50F00 /* CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM */
+#define RACE_THREADS              4
+#define RACE_ROUNDS               64
+#define RACE_STACK_BYTES          16384
+#define RACE_PATTERN_STRIDE       0x01000000u
 
 typedef struct {
     uint32_t handle;
@@ -840,6 +849,92 @@ static int render_test(void) {
     return passed;
 }
 
+/* ── Race check: threads of one process share the card file (docs/drivers/graphics.md, "Locking") ── */
+
+typedef struct {
+    int card;
+    uint32_t pattern;
+    int passed;
+} race_worker_t;
+
+static race_worker_t race_workers[RACE_THREADS];
+static uint8_t race_stacks[RACE_THREADS][RACE_STACK_BYTES] __attribute__((aligned(16)));
+static int race_running;
+
+/* A thread on its own stack: it runs entry(argument), then exits alone (SYS_exit, not exit_group). */
+static int64_t thread_start(void (*entry)(void *), void *argument, uint8_t *stack_top) {
+    register void (*entry_register)(void *) __asm__("r12") = entry;
+    register void *argument_register __asm__("r13") = argument;
+    register int64_t zero_r10 __asm__("r10") = 0;
+    register int64_t zero_r8 __asm__("r8") = 0;
+    int64_t result = SYS_clone;
+    __asm__ volatile("syscall\n\t"
+                     "test %%rax, %%rax\n\t"
+                     "jnz 1f\n\t"
+                     "xor %%ebp, %%ebp\n\t"
+                     "mov %%r13, %%rdi\n\t"
+                     "call *%%r12\n\t"
+                     "mov $60, %%eax\n\t"
+                     "xor %%edi, %%edi\n\t"
+                     "syscall\n\t"
+                     "1:"
+                     : "+a"(result)
+                     : "D"(CLONE_THREAD_FLAGS), "S"(stack_top), "d"(0), "r"(zero_r10), "r"(zero_r8),
+                       "r"(entry_register), "r"(argument_register)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+
+/* One buffer's life: create, map and fill, PRIME out and back in (same handle), a core ioctl, verify, close. */
+static int race_round(int card, uint32_t pattern) {
+    struct drm_mode_create_dumb create;
+    if (!dumb_create(card, SMALL_DUMB_SIDE, &create)) return 0;
+    struct drm_mode_map_dumb map = { create.handle, 0, 0 };
+    uint32_t *pixels = drm_ioctl(card, DRM_IOCTL_MODE_MAP_DUMB, &map) ? (uint32_t *)-1
+        : (uint32_t *)sys_mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (int64_t)map.offset);
+    int passed = (int64_t)pixels >= 0;
+    uint64_t words = create.size / BYTES_PER_PIXEL;
+    for (uint64_t index = 0; passed && index < words; index++) pixels[index] = pattern + (uint32_t)index;
+    struct drm_prime_handle export = { create.handle, DRM_CLOEXEC | DRM_RDWR, -1 };
+    passed = passed && !drm_ioctl(card, DRM_IOCTL_PRIME_HANDLE_TO_FD, &export);
+    struct drm_prime_handle import = { 0, 0, export.fd };
+    passed = passed && !drm_ioctl(card, DRM_IOCTL_PRIME_FD_TO_HANDLE, &import) && import.handle == create.handle;
+    if (export.fd >= 0) sys_close(export.fd);
+    struct drm_get_cap capability = { DRM_CAP_DUMB_BUFFER, 0 };
+    passed = passed && !drm_ioctl(card, DRM_IOCTL_GET_CAP, &capability) && capability.value == 1;
+    for (uint64_t index = 0; passed && index < words; index++) passed = pixels[index] == pattern + (uint32_t)index;
+    if ((int64_t)pixels >= 0) sys_munmap(pixels, create.size);
+    struct drm_mode_destroy_dumb destroy = { create.handle };
+    return drm_ioctl(card, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy) == 0 && passed;
+}
+
+static void race_worker(void *argument) {
+    race_worker_t *worker = argument;
+    worker->passed = 1;
+    for (uint32_t round = 0; round < RACE_ROUNDS && worker->passed; round++)
+        worker->passed = race_round(worker->card, worker->pattern + round * SMALL_DUMB_SIDE * SMALL_DUMB_SIDE);
+    __atomic_sub_fetch(&race_running, 1, __ATOMIC_RELEASE);
+    sc3(SYS_futex, &race_running, FUTEX_WAKE, 1);
+}
+
+/* KLOCK-1 stage 7: DRM ioctls run without the kernel lock, so threads really meet in the handle and object tables. */
+static int race_check(int card) {
+    __atomic_store_n(&race_running, RACE_THREADS, __ATOMIC_RELEASE);
+    for (int index = 0; index < RACE_THREADS; index++) {
+        race_workers[index] = (race_worker_t){ card, (uint32_t)index * RACE_PATTERN_STRIDE, 0 };
+        if (thread_start(race_worker, &race_workers[index], race_stacks[index] + RACE_STACK_BYTES) < 0) {
+            __atomic_sub_fetch(&race_running, RACE_THREADS - index, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    int running;
+    while ((running = __atomic_load_n(&race_running, __ATOMIC_ACQUIRE)) != 0) sc4(SYS_futex, &race_running, FUTEX_WAIT, running, NULL);
+    for (int index = 0; index < RACE_THREADS; index++)
+        if (!race_workers[index].passed) return fail("4 threads racing GEM create, map, PRIME and close");
+    serial_log("[drm-test] 4 threads raced GEM create, map, PRIME and close on one file, contents intact\n");
+    return 1;
+}
+
 static int text_contains(const char *text, const char *word) {
     for (; *text; text++) {
         const char *left = text, *right = word;
@@ -888,12 +983,12 @@ void drm_test_main(void) {
         return;
     }
     if (driver && linux_graphics()) {
-        modeset_test(card, DRIVER_LINUX);
+        if (modeset_test(card, DRIVER_LINUX)) race_check(card);
         sys_close(card);
         return;
     }
     int passed = driver && modeset_test(card, DRIVER_NATIVE_VIRTIO) && isolation_check(card) && large_buffer_check(card) &&
-                 many_objects_check();
+                 many_objects_check() && race_check(card);
     sys_close(card);
     if (passed && render_test()) serial_log("[drm-test] all checks passed\n");
 }

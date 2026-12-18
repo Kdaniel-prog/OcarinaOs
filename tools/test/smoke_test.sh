@@ -61,6 +61,7 @@ uefi_checks=(
     "[drm-test] the master authenticates a GET_MAGIC token once, leases are refused|DRM: GET_MAGIC and AUTH_MAGIC as in Linux, leases EOPNOTSUPP"
     "[drm-test] 64 MiB buffer in scatter-gather runs mapped and written|DRM: 64 MiB buffer object backed by scatter-gather runs"
     "[drm-test] 10000 buffer objects in one file, released on close|DRM: 10000 buffer objects in one file"
+    "[drm-test] 4 threads raced GEM create, map, PRIME and close on one file, contents intact|DRM without the kernel lock: 4 threads on 4 CPUs share one card0 file"
 )
 hardware_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization (q35)"
@@ -109,6 +110,7 @@ linux_graphics_checks=(
     "[drm-test] driver virtio_gpu|drm_test opens card0 of Linux's DRM"
     "[drm-test] page flip event received|Linux DRM KMS: dumb buffer scanout + page flip"
     "[drm-test] KMS test passed, console restored|Linux DRM KMS: CRTC restored"
+    "[drm-test] 4 threads raced GEM create, map, PRIME and close on one file, contents intact|Linux DRM: 4 threads share one card0 file under the Linux lock"
 )
 wifi_checks=(
     "[linux] genetlink: family nl80211 registered|cfg80211 registers nl80211"
@@ -802,7 +804,7 @@ boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/b
     -machine pc -cdrom ocarina.iso -m 512M -qmp unix:"$work_directory/bios-qmp.socket",server,nowait \
     -netdev user,id=network0 -device e1000,netdev=network0 &
 boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/uefi.expected" -- \
-    -machine q35 -cpu "$PROTECTED_CPU" -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
+    -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
 boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/hardware.expected" -- \
     -machine q35 -smp 4 -m 6G -cdrom ocarina.iso "${cppc_table[@]}" \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
@@ -856,7 +858,7 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
         -machine q35 -cpu "$PROTECTED_CPU" -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
         -drive file="$work_directory/wifi.img",if=none,id=wifi0,format=raw -device ide-hd,drive=wifi0,bus=ide.0 &
     boot_until "$work_directory/linux_graphics.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux_graphics.expected" -- \
-        -machine q35 -bios "$FIRMWARE" -m 512M -vga virtio -cdrom third_party/linux/build/ocarina-linux-graphics.iso &
+        -machine q35 -smp 4 -bios "$FIRMWARE" -m 512M -vga virtio -cdrom third_party/linux/build/ocarina-linux-graphics.iso &
 fi
 if [ "$venus_available" -eq 1 ]; then
     mesa_gpu_device=$VENUS_DEVICE

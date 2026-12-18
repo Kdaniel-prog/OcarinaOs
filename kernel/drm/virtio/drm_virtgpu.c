@@ -17,8 +17,10 @@
 
 /* virgl context ids, one per open file (Linux virtio_gpu_driver_open uses an ida). */
 static id_table_t context_ids = ID_TABLE_INITIALIZER(1);
+static spinlock_t context_id_lock = SPINLOCK_INITIALIZER;
 static range_allocator_t host_visible_ranges;
 static int host_visible_ranges_ready;
+static spinlock_t host_visible_lock = SPINLOCK_INITIALIZER;   /* the two above, like Linux's drm_mm lock */
 
 static vnode_ops_t signalled_fence_operations;
 static vnode_t signalled_fence = { .type = VFS_TYPE_CHR, .ops = &signalled_fence_operations };
@@ -36,8 +38,9 @@ static int64_t signalled_fence_ioctl(vnode_t *vnode, uint64_t request, uint64_t 
     struct sync_merge_data merge;
     if (copy_from_user(&merge, argument, sizeof(merge)) < 0) return -EFAULT;
     if (merge.flags || merge.pad) return -EINVAL;
-    vnode_t *other = drm_file_descriptor_vnode(merge.fd2);
-    if (!other || other->ops != &signalled_fence_operations) return -ENOENT;
+    vnode_t *other;
+    if (drm_file_descriptor_vnode(merge.fd2, &signalled_fence_operations, &other)) return -ENOENT;
+    vnode_release(other);
     int64_t file_descriptor = drm_file_descriptor_install(&signalled_fence, DRM_CLOEXEC);
     if (file_descriptor < 0) return file_descriptor;
     merge.fence = (int32_t)file_descriptor;
@@ -89,20 +92,27 @@ static int host_visible_available(void) {
 /* ── Contexts and object callbacks (Linux virtgpu_kms.c, virtgpu_gem.c) ── */
 
 static int64_t virtgpu_file_open(drm_file_t *file) {
-    return id_table_allocate(&context_ids, file, &file->context_id) ? 0 : -ENOMEM;
+    uint64_t flags = spinlock_acquire_save(&context_id_lock);
+    int allocated = id_table_allocate(&context_ids, file, &file->context_id);
+    spinlock_release_restore(&context_id_lock, flags);
+    return allocated ? 0 : -ENOMEM;
 }
+
+static int context_created(drm_file_t *file) { return __atomic_load_n(&file->context_created, __ATOMIC_ACQUIRE); }
 
 /* Destroying the context drops every resource attached to it on the host. */
 static void virtgpu_file_release(drm_file_t *file) {
-    if (file->context_created) virtio_gpu_context_destroy(file->context_id);
+    if (context_created(file)) virtio_gpu_context_destroy(file->context_id);
+    uint64_t flags = spinlock_acquire_save(&context_id_lock);
     id_table_remove(&context_ids, file->context_id);
+    spinlock_release_restore(&context_id_lock, flags);
 }
 
 /* Called with context_lock held. */
 static int64_t context_create_locked(drm_file_t *file) {
     if (file->context_created) return 0;
     if (!virtio_gpu_context_create(file->context_id, file->context_capset_id, "ocarina")) return -ENOMEM;
-    file->context_created = 1;
+    __atomic_store_n(&file->context_created, 1, __ATOMIC_RELEASE);
     serial_puts("[DRM] 3D context ");
     serial_put_decimal(file->context_id);
     serial_puts(" created\n");
@@ -111,7 +121,7 @@ static int64_t context_create_locked(drm_file_t *file) {
 
 /* Two threads may race to create the context; context_lock lets only one send the command (Linux virtio_gpu_create_context). */
 static int64_t context_ensure(drm_file_t *file) {
-    if (file->context_created) return 0;
+    if (context_created(file)) return 0;
     sleep_lock_acquire(&file->context_lock);
     int64_t result = context_create_locked(file);
     sleep_lock_release(&file->context_lock);
@@ -127,16 +137,22 @@ static int64_t virtgpu_object_open(drm_file_t *file, gem_object_t *object) {
 }
 
 static void virtgpu_object_close(drm_file_t *file, gem_object_t *object) {
-    if (virtio_gpu_has_virgl() && file->context_created)
+    if (virtio_gpu_has_virgl() && context_created(file))
         virtio_gpu_context_detach_resource(file->context_id, object->resource_id);
+}
+
+static void host_visible_range_free(uint64_t start, uint64_t size) {
+    uint64_t flags = spinlock_acquire_save(&host_visible_lock);
+    int freed = range_free(&host_visible_ranges, start, size);
+    spinlock_release_restore(&host_visible_lock, flags);
+    if (!freed) serial_puts("[DRM] host-visible range lost: out of memory\n");
 }
 
 /* The host-visible range is given back only after the host has unmapped it, so no other blob can land there early. */
 static void virtgpu_object_free(gem_object_t *object) {
     if (object->host_visible) {
         virtio_gpu_resource_unmap_blob(object->resource_id);
-        if (!range_free(&host_visible_ranges, object->host_visible_address, object->size))
-            serial_puts("[DRM] host-visible range lost: out of memory\n");
+        host_visible_range_free(object->host_visible_address, object->size);
     }
     if (object->host_resource_created) virtio_gpu_resource_unref(object->resource_id);
 }
@@ -310,7 +326,7 @@ static int64_t virtgpu_wait(drm_file_t *file, void *data) {
     struct drm_virtgpu_3d_wait *wait = data;
     gem_object_t *object = gem_object_lookup(file, wait->handle);
     if (!object) return -ENOENT;
-    int64_t result = virtio_gpu_fence_signalled(object->last_fence_id) ? 0 : -EBUSY;
+    int64_t result = virtio_gpu_fence_signalled(__atomic_load_n(&object->last_fence_id, __ATOMIC_ACQUIRE)) ? 0 : -EBUSY;
     gem_object_release(object);
     return result;
 }
@@ -333,7 +349,7 @@ static void execbuffer_objects_fence(drm_file_t *file, const uint32_t *handles, 
     for (uint32_t index = 0; index < handle_count; index++) {
         gem_object_t *object = gem_object_lookup(file, handles[index]);
         if (!object) continue;
-        object->last_fence_id = fence_id;
+        __atomic_store_n(&object->last_fence_id, fence_id, __ATOMIC_RELEASE);
         gem_object_release(object);
     }
 }
@@ -342,9 +358,10 @@ static int64_t execbuffer_flags_check(drm_file_t *file, const struct drm_virtgpu
     if ((execbuffer->flags & ~(uint32_t)VIRTGPU_EXECBUF_FLAGS) || execbuffer->num_in_syncobjs || execbuffer->num_out_syncobjs)
         return -EINVAL;
     if ((execbuffer->flags & VIRTGPU_EXECBUF_RING_IDX) && execbuffer->ring_idx >= file->ring_count) return -EINVAL;
+    vnode_t *fence;
     if (execbuffer->flags & VIRTGPU_EXECBUF_FENCE_FD_IN) {
-        vnode_t *fence = drm_file_descriptor_vnode(execbuffer->fence_fd);
-        if (!fence || fence->ops != &signalled_fence_operations) return -EINVAL;
+        if (drm_file_descriptor_vnode(execbuffer->fence_fd, &signalled_fence_operations, &fence)) return -EINVAL;
+        vnode_release(fence);
     }
     return 0;
 }
@@ -374,15 +391,21 @@ static int64_t virtgpu_execbuffer(drm_file_t *file, void *data) {
 }
 
 /* Like Linux virtio_gpu_vram_map: a place in the host-visible region from a range allocator (drm_mm), then RESOURCE_MAP_BLOB. */
-static int host_visible_map(gem_object_t *object) {
-    uint64_t region_base, region_size;
-    if (!virtio_gpu_host_visible_region(&region_base, &region_size)) return 0;
+static int host_visible_range_allocate(uint64_t region_base, uint64_t region_size, uint64_t size, uint64_t *start) {
+    uint64_t flags = spinlock_acquire_save(&host_visible_lock);
     if (!host_visible_ranges_ready)
         host_visible_ranges_ready = range_allocator_initialize(&host_visible_ranges, region_base, region_size);
-    uint64_t start;
-    if (!host_visible_ranges_ready || !range_allocate(&host_visible_ranges, object->size, &start)) return 0;
+    int allocated = host_visible_ranges_ready && range_allocate(&host_visible_ranges, size, start);
+    spinlock_release_restore(&host_visible_lock, flags);
+    return allocated;
+}
+
+static int host_visible_map(gem_object_t *object) {
+    uint64_t region_base, region_size, start;
+    if (!virtio_gpu_host_visible_region(&region_base, &region_size) ||
+        !host_visible_range_allocate(region_base, region_size, object->size, &start)) return 0;
     if (!virtio_gpu_resource_map_blob(object->resource_id, start - region_base)) {
-        if (!range_free(&host_visible_ranges, start, object->size)) serial_puts("[DRM] host-visible range lost: out of memory\n");
+        host_visible_range_free(start, object->size);
         return 0;
     }
     object->host_visible_address = start;
