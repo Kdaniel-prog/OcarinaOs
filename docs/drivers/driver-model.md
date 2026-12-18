@@ -61,22 +61,23 @@ synthetic event (`udevadm trigger`). `/sys/kernel/uevent_seqnum` is the last seq
 unmodified udevd: [architecture.md](../architecture.md#devices-driver-model-sys-and-uevents-decision-2026-12-14).
 
 ## Power
-`device_power_debug_cycle()` suspends every device in reverse registration order (children before parents) and resumes
-them in registration order, like Linux's `dpm_list`. Per device: the driver's `suspend`, then the bus's; resume runs
+`device_power_transition(platform)` suspends every device in reverse registration order (children before parents), runs
+`platform` (the sleep state itself, or nothing for `pm_test`), and resumes them in registration order, like Linux's `dpm_list`. Per device: the driver's `suspend`, then the bus's; resume runs
 the other way round. The PCI bus saves the 64-byte header, MSI and the MSI-X table, puts the function in **D3hot only
-when its driver has `resume`** (others keep power and state; the log shows `[PM] <function> entered D3hot`), and
+when its driver has `resume` and did not arm it for wake** (`wakeup_armed`) (others keep power and state; the log shows `[PM] <function> entered D3hot`), and
 checks the PCI identity and the power capability before attempting D0. After the recovery delay it checks
 D0 and the identity again before restoring BARs. Command writes are 16-bit to avoid clearing PCI status.
-For devices returning from D3hot, bus mastering waits until interrupt restoration succeeds. A missing
+Memory decoding comes back before the MSI-X table (it lives in a BAR; after S3 the device lost it), bus mastering only
+once interrupt restoration succeeded. A missing
 MSI-X mapping or changed table length fails resume and the saved table is released on every exit path.
 
 After `make iso`, run `bash tools/test/hardware/pci_resume.sh`. Host checks inject device disappearance, missing
 capabilities, a stuck power state and missing MSI-X mappings. QEMU cycles the device tree twice and
-checks NVMe and AHCI data after each cycle. This does not test a firmware sleep state.
+checks NVMe and AHCI data after each cycle. Real S3 and s2idle are step 30 ([sleep.md](sleep.md)).
 
 The device cycle in `kernel/power/device_cycle.c` returns the first failure to the caller. A bus
 suspend error rolls back the driver. A bus resume error skips that device's driver callback.
-Recovery continues for other suspended devices. This exercises callbacks while the CPU stays awake.
+Recovery continues for other suspended devices; a `platform` error resumes every device.
 
 Run the host ordering and rollback checks from the repository root:
 
@@ -90,12 +91,13 @@ build/device_cycle
 Drivers with `suspend` and `resume` (the controller loses its state, so resume programs everything again from the
 memory the driver kept): e1000, e1000e (shared core `e1000_quiesce`/`e1000_restore`), igc, r8169, RTL8139 (the NICs reset,
 program their rings and station address, unmask interrupts), AHCI (ports stopped, HBA reset, links brought up and
-engines started again) and NVMe (normal shutdown, then the admin and I/O queues rebuilt as after a timeout). The
-virtio devices, xHCI, HDA and the other drivers have no `resume` yet, so their functions keep D0.
+engines started again), NVMe (normal shutdown, then the admin and I/O queues rebuilt as after a timeout), virtio-blk,
+virtio-net and virtio-snd (transport restore), xHCI and the USB class drivers, HDA, and the BGA display
+([sleep.md](sleep.md#driver-resume)). The other drivers have no `resume`, so their functions keep D0.
 
 `/sys/power/pm_test` takes Linux's levels (`none core processors platform devices freezer`); with `devices`,
 `echo mem > /sys/power/state` first freezes other Linux tasks, then syncs the filesystems, flushes the disks, holds the block I/O lock (so no transfer reaches a
-suspended disk), runs the device cycle and returns, as Linux's PM test does. Real sleep states are PWR-6.
+suspended disk), runs the device cycle and returns, as Linux's PM test does. Real sleep states: [sleep.md](sleep.md).
 Boot tests: step 6 runs the cycle with the e1000, then reads a sector of `/dev/sda` and pings the gateway
 (`OCARINA-DEVICE-POWER-CYCLE-OK`); step 20 runs it on q35 and reads a sector from the AHCI disk and an NVMe disk and pings
 through the e1000e and RTL8139 (`OCARINA-DEVICE-POWER-{AHCI,NVME,E1000E,RTL8139}-OK`).
@@ -119,5 +121,4 @@ evdev device and writes the last level again on resume.
 ## Not done yet
 - Runtime PM (no driver idles its device by itself), the shim's `dev_pm_ops` mapping for Linux drivers (the shim has its
   own device model and does not bind `device_t` yet; needs the fetched `third_party/linux` to build).
-- `resume` for virtio (the transport needs a restore-queue call), xHCI, HDA, USB class drivers and the display drivers;
-  a block and network quiesce for a real sleep state (PWR-6).
+- `resume` for virtio-gpu and the DRM display drivers (GPU track).

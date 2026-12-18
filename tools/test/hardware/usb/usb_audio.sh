@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# make test step 30 (docs/testing.md): USB audio under QEMU, one PASS/FAIL line per check.
+# make test step 31 (docs/testing.md): USB audio under QEMU, one PASS/FAIL line per check.
 # Boot 1: QEMU usb-audio (UAC1 playback, multi=on) with a WAV backend the host checks for the guest's 1 kHz tone.
 # Boot 2: two usb-redir devices from tools/test/hardware/usb/usb_redirect_device.py (UAC2 headset with feedback, UAC1 microphone);
 # needs a QEMU built with usb-redir, else SKIP. Both boots unplug the devices while they stream.

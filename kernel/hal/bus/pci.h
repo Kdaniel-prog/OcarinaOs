@@ -88,6 +88,9 @@ uint8_t pci_find_capability(const pci_device_t *device, uint8_t capability_id, u
 uint16_t pci_find_extended_capability(const pci_device_t *device, uint16_t capability_id);
 /* PCIe function level reset; sleeps, so call it from a thread. Restores the header, not MSI/MSI-X: attach interrupts again. 1 = done, 0 = no FLR or no answer. */
 int pci_function_reset(const pci_device_t *device);
+/* System sleep, interrupts off: keeps the Q35/ICH9 chipset registers (ECAM, ACPI PM base) and writes back the ones the firmware's resume left at reset values. */
+void pci_chipset_suspend(void);
+void pci_chipset_resume(void);
 
 /* MSI/MSI-X target the bootstrap CPU with a vector from idt_allocate_vector(); both return 0 on success, -1 if unsupported. */
 int      pci_enable_msi(const pci_device_t *device, uint8_t vector);

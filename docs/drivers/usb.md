@@ -49,7 +49,10 @@ still run once with a stop code meanwhile, and `XHCI_TRANSFER_STUCK` means the b
 
 The device tree (`devices[]`, hubs, ports, class driver binding and `disconnect`) belongs to the USB thread alone:
 enumeration, hub status changes, unplug and the class drivers' `poll` hooks all run there, so it needs no lock of its
-own. Fields a callback shares with the thread are read under the xHCI lock (HID's restart state in `hid_poll`). Files
+own. The one exception is resume from S3: the controller's power callback parks the USB thread first (`thread_pause`)
+and re-enumerates in the sleep thread while it stays parked ("System sleep"). `xhci_controller_suspend` and
+`xhci_controller_resume` take the xHCI lock like every other xHCI call; a reinitialized controller frees each slot
+with `DEVICE_GONE` to its endpoints, so an open isochronous stream ends as on unplug and issues no more commands. Fields a callback shares with the thread are read under the xHCI lock (HID's restart state in `hid_poll`). Files
 on a USB device hold their class driver's references (ALSA card, V4L2 device), so an unplug that races an open file
 only marks it disconnected; the memory goes with the last reference. The evdev event ring has its own irqsave
 spinlock, because HID callbacks and ACPI events fill it from any thread while a reader drains it.
@@ -205,6 +208,19 @@ qemu-system-x86_64 -machine q35 -m 1G -cdrom ocarina.iso -serial stdio -monitor 
 # then in the monitor: device_del keyboard, device_add usb-kbd,bus=xhci.0, sendkey a, mouse_move 10 10
 ```
 
+## System sleep
+Suspend parks the USB thread between jobs (`usb_bus` suspend: the thread finishes its current job, then waits; new hot-plug
+work queues up). For s2idle the controller keeps running with its PCI function in D0 (`wakeup_armed`), so a key press
+wakes the system. For S3 it is halted. Resume checks the controller: if it still runs with the same `DCBAAP` and
+without `CNR` or `HCE`, the thread just goes on. Otherwise (always after S3) it is reset and its command, event and
+scratchpad memory programmed again, every slot is freed, devices behind hubs are detached, and every root-port device
+is reset and checked against its saved device descriptor. A match gets `SET_CONFIGURATION` and each interface driver's
+`reset_resume` (HID: boot protocol, idle rate and the interrupt endpoint; hub: port power and a fresh look at every port;
+mass storage: bulk endpoints and `TEST UNIT READY`), keeping its `/dev` nodes. USB audio and UVC cameras have no `reset_resume` yet: they are
+detached (their ALSA card or `/dev/video` node reports a disconnect) and enumerated again. A mismatch or a failure detaches the
+device and enumerates the port as new, which also finds devices plugged in while asleep. Step 30 checks both
+([sleep.md](sleep.md)).
+
 ## Isochronous streams
 
 The xHCI streaming path queues periodic packets, delivers completions in order and
@@ -212,6 +228,6 @@ cancels outstanding transfers on stop or disconnect. Run `make iso` followed by
 `bash tools/test/hardware/usb_stream.sh` for QEMU usb-audio OUT. The test crosses the transfer
 ring twice, checks stop, a short packet and underrun, and unplugs the device under load.
 USB audio (`kernel/drivers/audio/usb/`, [audio.md](audio.md#usb-audio-usb-ticket-h05)) streams OUT, IN and feedback
-endpoints on it, and smoke step 30 checks IN streams through a usbredir device; UVC cameras
-([camera.md](camera.md)) stream video IN on it (smoke step 31). `usb_stream_close` drops the endpoint
+endpoints on it, and smoke step 31 checks IN streams through a usbredir device; UVC cameras
+([camera.md](camera.md)) stream video IN on it (smoke step 32). `usb_stream_close` drops the endpoint
 under the xHCI lock, which also detaches its event handler, so no callback runs after the stream is freed.

@@ -68,7 +68,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `ioctl` | the same lookup; `FIONBIO` and `F_SETFL` change the status flags atomically, `FIOCLEX` under the table's spinlock; then the file's own lock, or the kernel lock for a file that is not `lock_free` |
 | `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set under the kernel lock |
 | `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
-| `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex (linux-abi.md, "Sockets"). Other socket families take the kernel lock |
+| `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex, or the network stack's lock for AF_INET, AF_INET6 and AF_PACKET (network-stack.md, "Locking"). Netlink sockets take the kernel lock |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
@@ -113,14 +113,16 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    copy-on-write and device-memory page faults run without the kernel lock on every CPU at once; step 10 checks that 4
    threads fault at least twice the pages per second of one (`OCARINA-SCHED-FAULT-SCALING`). `mmap` and the other
    calls that change the region tree still take the kernel lock too, until stage 5 makes the fd table safe.
-5. Files: a lock per fd table; pipes, eventfd, epoll, timerfd and sockets get a lock each. 🟡 Done: wait-queue
-   locks, the descriptor lookup, pipes, eventfd, timerfd, epoll, AF_UNIX sockets ("Files without the kernel lock");
-   `close` and `dup`; step 10 checks that 4 threads make at least 2.5 times the round trips of one for each (1.5 for
-   `dup` and `close`, which share one table lock as on Linux). Left: AF_INET sockets, which need the network stack's own lock first.
+5. ✅ Files: a lock per fd table; pipes, eventfd, epoll, timerfd and sockets get a lock each: wait-queue locks, the
+   descriptor lookup, pipes, eventfd, timerfd, epoll, AF_UNIX sockets ("Files without the kernel lock"), `close` and
+   `dup`; step 10 checks that 4 threads make at least 2.5 times the round trips of one for each (1.5 for `dup` and
+   `close`, which share one table lock as on Linux). The network stack has its own lock (network-stack.md, "Locking"),
+   so AF_INET, AF_INET6 and AF_PACKET sockets are `lock_free`; `OCARINA-SCHED-INET-RACES` checks loopback TCP and UDP
+   from 4 threads. Netlink sockets stay on the kernel lock until stage 7 (they reach the Wi-Fi shim).
 6. The VFS and the file systems: dentry cache, vnodes, mounts and the page cache.
 7. Device files: DRM, ALSA and evdev ioctls. 🟡 Done: ALSA and V4L2 files (read, poll, ioctl; `mmap` without the card
    or video lock, [drivers/audio.md](../drivers/audio.md), [drivers/camera.md](../drivers/camera.md)), the evdev ring's
-   spinlock, the USB core and class drivers ([drivers/usb.md](../drivers/usb.md#locking)); step 30 and 31 race checks.
+   spinlock, the USB core and class drivers ([drivers/usb.md](../drivers/usb.md#locking)); step 31 and 32 race checks.
    Left: DRM and evdev files are not `lock_free` yet; the `mmap` call itself still takes the kernel lock.
 8. Processes and signals: fork, exec, exit, wait and signal delivery; then the kernel lock is deleted.
 
@@ -273,8 +275,9 @@ kernel reads the TSC, the HPET and the LAPIC timer at each edge, then the PIT is
   CPU. Every system call charges user and system time, and an HPET read is a slow device access (in QEMU it takes the
   emulator's global lock), so with the HPET there the lock-free calls would not scale.
 - `tick_count` (10 ms units) is derived from the clock for older code (`linux_sleep`, poll and futex timeouts).
-- `system_timer_resynchronize()` re-reads the clock base and the RTC offset. Boot uses it; resume from suspend
-  (PWR-6) must call it before threads run again.
+- `system_timer_resynchronize()` re-reads the clock base and the RTC offset; boot uses it. S3 uses
+  `system_timer_suspend`/`system_timer_resume`: the monotonic clock continues from where it stopped, the wall clock and
+  `CLOCK_BOOTTIME` move on by the RTC time spent asleep ([drivers/sleep.md](../drivers/sleep.md)).
 
 Boot prints, for example, `[TIMER] TSC 3401 MHz not invariant, clock source HPET, one-shot LAPIC timer in count mode,
 no ARAT`. QEMU without `-cpu host` does not report an invariant TSC, so the HPET is the clock there.
@@ -345,7 +348,7 @@ Take locks in this order; never the reverse.
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash).
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
-5. **Timer queue lock** (per CPU).
+5. **Timer queue lock** (per CPU). Two at once (CPU offline) are taken by address order.
 6. **TLB shootdown lock**, kernel-lock guard (`kernel_lock.c`), the clock lock (`clock_lock` in `system/time.c`), CPU group and pressure locks (`sched_group_t.lock`, `pressure_group_t.lock`, inside the run
    queue lock) and other leaf locks: nothing is taken inside them.
 
@@ -353,16 +356,30 @@ All spinlocks that an interrupt handler takes use `spinlock_acquire_save` (inter
 `sched_wake` may be called from interrupt handlers; `wait_queue_wait`, `sched_block_current` and the kernel lock
 may not.
 
-## CPU offline and online (design for suspend PWR-6 and thermal limits)
-Not implemented yet. The plan:
-1. Clear the CPU's bit in `scheduler_cpu_mask`, so `select_cpu` and stealing skip it.
-2. Send it a reschedule IPI; in its idle loop it moves every ready thread and every armed timer event to online CPUs
-   (timers re-armed on the target with the same deadline), then threads pinned only to it get their affinity widened,
-   as Linux does.
-3. It clears its bit in `per_cpu_online_mask` (TLB shootdowns stop targeting it), masks its LAPIC timer and halts with
-   interrupts off (or enters INIT wait).
-4. Online is the AP start path again: `cpu_initialize_current`, the LAPIC and timer setup, then `sched_idle()`.
-For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then the APs come back online.
+## CPU offline and online
+Used by S3 ([drivers/sleep.md](../drivers/sleep.md)); the bootstrap CPU never goes offline.
+
+**Offline** (`sched_cpu_offline`, `kernel/sched/sched.c`, called in thread context):
+1. The CPU's bit leaves `scheduler_cpu_mask`, so `select_cpu`, stealing and `schedule` stop giving it threads; its
+   bit is set in `offline_requested_mask` and it gets a reschedule IPI. The thread running there is preempted and
+   lands in its own queue.
+2. In its idle loop (interrupts off) the CPU claims the request (atomic fetch-and, so only one side acts), moves every
+   queued thread through `place_thread` (which retries if the CPU it chose left meanwhile) and every timer event to the
+   bootstrap CPU (`timer_migrate_cpu`: both timer queue locks in address order, deadlines unchanged), then sends the
+   bootstrap CPU a reschedule IPI so it reprograms its timer.
+3. `smp_offline_current_cpu` stops its LAPIC timer, leaves `per_cpu_online_mask` under the TLB shootdown lock
+   (`tlb_leave_current_cpu`, interrupts briefly on while it waits for the lock so a shootdown in progress can finish;
+   none targets it afterwards), wakes the waiter and halts with interrupts off. Only INIT gets it out.
+4. The caller waits on a wait queue for the online bit to clear, at most 1 s. If the CPU never claimed the request it
+   stays online and the call returns `EBUSY`; once claimed it always finishes.
+
+**Online** (`smp_cpu_online`): INIT, STARTUP twice through the real-mode trampoline
+(`kernel/hal/cpu/smp/real_mode_trampoline.c`), straight to long mode on the CPU's old stack. The CPU loads the
+bootstrap CPU's saved control state (CR0, CR4, EFER, XCR0, PAT, MTRRs), runs the normal AP start path
+(`cpu_resume_current`, LAPIC and timer, `sched_idle`) and sets its bits again. A thread pinned only to an offline CPU
+waits in no queue on a CPU it may not use: `place_thread` puts it on an online CPU for the time being.
+
+On resume the bootstrap CPU's clock is re-based (`system_timer_resume`) before any AP comes back.
 
 ## Known risks and gaps
 - Linux blocking (`kernel/compatibility/linux/process/wait.c`) is still separate from `wait_queue_t`; it is protected by the kernel lock,

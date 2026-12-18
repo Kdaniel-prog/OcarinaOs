@@ -11,6 +11,9 @@ typedef struct {
 
 /* Mask the 8259 PIC and every IOAPIC input; needs acpi_initialize() and the bootstrap LAPIC. */
 void io_apic_initialize(void);
+/* System sleep: keeps every redirection entry (0 when out of memory); resume masks the 8259 again and writes them back. */
+int  io_apic_suspend(void);
+void io_apic_resume(void);
 /* Fills line from the MADT interrupt source override of ISA IRQ irq; returns 0 (line untouched) without one. */
 int io_apic_override_line(uint8_t irq, io_apic_line_t *line);
 /* ISA IRQ irq after the MADT interrupt source overrides. */

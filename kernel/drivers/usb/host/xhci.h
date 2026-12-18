@@ -1,6 +1,7 @@
 /* kernel/drivers/usb/host/xhci.h — xHCI USB host controller driver: rings, slots, ports, transfers (see docs/drivers/usb.md). */
 #pragma once
 #include "mm/physical/dma.h"
+#include "device/device.h"
 #include <stdint.h>
 
 /* Port speed IDs as reported in PORTSC (default protocol speed IDs). */
@@ -59,13 +60,18 @@ typedef struct {
 void xhci_lock_acquire(void);
 void xhci_lock_release(void);
 
-int  xhci_initialize(void);
+/* power: the USB core's suspend and resume for every controller. */
+int  xhci_initialize(const device_power_operations_t *power);
 /* The controller's PCI device and its USB bus number (1 for the first controller). */
 struct device;
 struct device *xhci_controller_device(const xhci_controller_t *controller);
 int  xhci_controller_number(const xhci_controller_t *controller);
 int  xhci_controller_count(void);
 xhci_controller_t *xhci_controller_at(int index);
+/* Halts the controller for system sleep; 0 or -1. */
+int  xhci_controller_suspend(xhci_controller_t *controller);
+/* 0: running with its state kept; 1: state lost, reinitialized without device slots; -1: failed. */
+int  xhci_controller_resume(xhci_controller_t *controller);
 void xhci_process_all_events(void);
 
 /* Root hub ports (1-based). */
@@ -109,6 +115,8 @@ int xhci_wait_for_flag(volatile int *flag, uint64_t timeout_ticks);
 void xhci_sleep_ticks(uint64_t ticks);
 /* USB thread: sleeps until an xHCI interrupt arrives or some waiter processed events. */
 void xhci_wait_for_work(void);
+/* Ends the USB thread's xhci_wait_for_work, for a pause request. */
+void xhci_work_signal(void);
 
 /* Zeroed, physically contiguous DMA pages for rings and transfer buffers, within the controller's DMA limit (AC64). */
 void *xhci_dma_allocate(const xhci_controller_t *controller, uint64_t page_count, uint64_t *physical_out);

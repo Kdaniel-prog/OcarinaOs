@@ -114,7 +114,17 @@ int64_t virtio_transport_negotiate(virtio_device_t *device, uint32_t wanted_feat
     common_write32(device, VIRTIO_COMMON_DRIVER_FEATURE, VIRTIO_FEATURE_VERSION_1);
     common_write8(device, VIRTIO_COMMON_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK);
     if (!(common_read8(device, VIRTIO_COMMON_DEVICE_STATUS) & VIRTIO_STATUS_FEATURES_OK)) return -1;
+    device->features = accepted_features;
     return accepted_features;
+}
+
+/* Linux virtio_device_restore: the same features as at probe, then the configuration vector again. */
+int virtio_transport_restore(virtio_device_t *device) {
+    uint32_t features = device->features;
+    if (virtio_transport_negotiate(device, features) != features) return 0;
+    uint16_t vector = device->configuration_vector ? VIRTIO_MSIX_CONFIGURATION_VECTOR : VIRTIO_MSIX_NO_VECTOR;
+    common_write16(device, VIRTIO_COMMON_CONFIG_MSIX_VECTOR, vector);
+    return common_read16(device, VIRTIO_COMMON_CONFIG_MSIX_VECTOR) == vector;
 }
 
 int virtio_transport_reset(virtio_device_t *device) {
@@ -173,14 +183,38 @@ void virtio_transport_release(const pci_device_t *pci_device, virtio_device_t *d
     device->configuration_vector = 0;
 }
 
+static int queue_vector_set(virtio_device_t *device) {
+    uint16_t vector = device->interrupt_mode == PCI_INTERRUPT_MSIX ? VIRTIO_MSIX_QUEUE_VECTOR : VIRTIO_MSIX_NO_VECTOR;
+    common_write16(device, VIRTIO_COMMON_QUEUE_MSIX_VECTOR, vector);
+    return common_read16(device, VIRTIO_COMMON_QUEUE_MSIX_VECTOR) == vector;
+}
+
+/* The selected queue's size and ring addresses, then enabled. */
+static void queue_program(virtio_device_t *device, const virtqueue_t *queue) {
+    uint64_t base = (uint64_t)(uintptr_t)queue->descriptors;
+    common_write16(device, VIRTIO_COMMON_QUEUE_SIZE, queue->size);
+    common_write64(device, VIRTIO_COMMON_QUEUE_DESCRIPTOR, queue->memory_physical_address);
+    common_write64(device, VIRTIO_COMMON_QUEUE_DRIVER, queue->memory_physical_address + ((uint64_t)(uintptr_t)queue->available - base));
+    common_write64(device, VIRTIO_COMMON_QUEUE_DEVICE, queue->memory_physical_address + ((uint64_t)(uintptr_t)queue->used - base));
+    common_write16(device, VIRTIO_COMMON_QUEUE_ENABLE, 1);
+}
+
+/* After virtio_transport_restore: the reset device starts at ring index 0, so both rings start empty there too. */
+int virtio_transport_restore_queue(virtio_device_t *device, virtqueue_t *queue) {
+    common_write16(device, VIRTIO_COMMON_QUEUE_SELECT, queue->queue_index);
+    if (common_read16(device, VIRTIO_COMMON_QUEUE_SIZE) < queue->size || !queue_vector_set(device)) return 0;
+    queue->available->index = 0;
+    queue->used->index = 0;
+    queue->last_used_index = 0;
+    queue_program(device, queue);
+    return 1;
+}
+
 /* One DMA block: descriptor table, available ring, then the used ring at the next 4-byte boundary. */
 int virtio_transport_setup_queue(virtio_device_t *device, uint16_t queue_index, uint16_t maximum_size, virtqueue_t *queue) {
     common_write16(device, VIRTIO_COMMON_QUEUE_SELECT, queue_index);
     uint16_t device_size = common_read16(device, VIRTIO_COMMON_QUEUE_SIZE);
-    if (!device_size) return 0;
-    uint16_t vector = device->interrupt_mode == PCI_INTERRUPT_MSIX ? VIRTIO_MSIX_QUEUE_VECTOR : VIRTIO_MSIX_NO_VECTOR;
-    common_write16(device, VIRTIO_COMMON_QUEUE_MSIX_VECTOR, vector);
-    if (common_read16(device, VIRTIO_COMMON_QUEUE_MSIX_VECTOR) != vector) return 0;
+    if (!device_size || !queue_vector_set(device)) return 0;
 
     uint16_t size = device_size < maximum_size ? device_size : maximum_size;
     uint64_t available_offset = (uint64_t)size * sizeof(virtqueue_descriptor_t);
@@ -203,12 +237,7 @@ int virtio_transport_setup_queue(virtio_device_t *device, uint16_t queue_index, 
     queue->available->flags = 0;
     uint16_t notify_offset = common_read16(device, VIRTIO_COMMON_QUEUE_NOTIFY_OFFSET);
     queue->notify_register = (volatile uint16_t *)(device->notify_base + (uint32_t)notify_offset * device->notify_multiplier);
-
-    common_write16(device, VIRTIO_COMMON_QUEUE_SIZE, size);
-    common_write64(device, VIRTIO_COMMON_QUEUE_DESCRIPTOR, memory.physical_address);
-    common_write64(device, VIRTIO_COMMON_QUEUE_DRIVER, memory.physical_address + available_offset);
-    common_write64(device, VIRTIO_COMMON_QUEUE_DEVICE, memory.physical_address + used_offset);
-    common_write16(device, VIRTIO_COMMON_QUEUE_ENABLE, 1);
+    queue_program(device, queue);
     return 1;
 }
 

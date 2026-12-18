@@ -142,6 +142,8 @@ typedef struct usb_class_driver {
     void *(*probe)(usb_device_t *device, const usb_interface_t *interface);
     void  (*disconnect)(void *driver_data);
     void  (*poll)(void);                /* deferred work outside transfer callbacks, may be NULL */
+    /* After system sleep reset the device: reopen endpoints and restart transfers; 0 or -1. NULL re-enumerates the device. */
+    int   (*reset_resume)(void *driver_data, const usb_interface_t *interface);
 } usb_class_driver_t;
 
 /* Starts the USB thread: controller start, enumeration, hotplug and class-driver deferred work, all interrupt driven. */
@@ -152,6 +154,8 @@ void usb_bus_initialize(void);
 void usb_bus_device_add(usb_device_t *device);
 void usb_bus_device_remove(usb_device_t *device);
 void usb_bus_poll_drivers(void);
+/* Calls reset_resume of every bound interface driver; -1 when one fails or has none. */
+int  usb_bus_device_reset_resume(usb_device_t *device);
 
 usb_device_t *usb_device_attach(xhci_controller_t *controller, usb_device_t *parent, uint8_t port, uint8_t speed);
 void usb_device_detach(usb_device_t *device);

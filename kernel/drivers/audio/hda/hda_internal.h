@@ -127,6 +127,8 @@ typedef struct {
     uint16_t          format;             /* SDnFMT of the prepared stream; 0 while no converter is bound */
     uint8_t           capture_converter;  /* the ADC bound to the capture stream, 0 for none */
     uint32_t          buffer_bytes;
+    uint8_t           prepared, running;  /* what a resume sets up and starts again */
+    sound_stream_setup_t setup;           /* the prepared geometry */
 } hda_stream_t;
 
 typedef struct hda_controller hda_controller_t;

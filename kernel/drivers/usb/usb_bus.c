@@ -236,6 +236,19 @@ void usb_bus_device_remove(usb_device_t *device) {
     device_remove(&device->device);
 }
 
+int usb_bus_device_reset_resume(usb_device_t *device) {
+    for (int index = 0; index < device->interface_count; index++) {
+        const device_t *interface = &device->interfaces[index].device;
+        if (interface->driver && !((const usb_class_driver_t *)interface->match)->reset_resume) return -1;
+    }
+    for (int index = 0; index < device->interface_count; index++) {
+        usb_interface_t *interface = &device->interfaces[index];
+        const usb_class_driver_t *class_driver = interface->device.match;
+        if (interface->device.driver && class_driver->reset_resume(interface->device.driver_data, interface) != 0) return -1;
+    }
+    return 0;
+}
+
 void usb_bus_poll_drivers(void) {
     for (unsigned index = 0; index < USB_BUS_DRIVER_COUNT; index++)
         if (usb_bus_drivers[index].class_driver->poll) usb_bus_drivers[index].class_driver->poll();

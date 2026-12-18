@@ -4,6 +4,7 @@
 #include "net/ipv6/ipv6_route.h"
 #include "net/ipv6/ipv6.h"
 #include "net/ip/route.h"
+#include "net/core/network_lock.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
 #include "compatibility/linux/linux_uapi.h"
 #include "mm/heap/heap.h"
@@ -46,7 +47,9 @@ static void put_name(proc_text_t *text, const char *name) {
 static int64_t generated_read(proc_generator_t generate, void *buffer, uint64_t offset, uint64_t length) {
     proc_text_t text = { kmalloc(PROC_TEXT_CAPACITY), 0 };
     if (!text.text) return -ENOMEM;
+    network_lock_acquire();
     generate(&text);
+    network_lock_release();
     int64_t copied = 0;
     if (offset < text.length) {
         copied = (int64_t)(length < text.length - offset ? length : text.length - offset);
@@ -160,7 +163,10 @@ static void stable_secret_generate(proc_text_t *text) {
 static int64_t stable_secret_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
     (void)vnode;
     uint8_t secret[IPV6_STABLE_SECRET_BYTES];
-    if (addrconf_get_stable_secret(secret) < 0) return -EIO;   // Linux: no secret written yet
+    network_lock_acquire();
+    int missing = addrconf_get_stable_secret(secret) < 0;
+    network_lock_release();
+    if (missing) return -EIO;   // Linux: no secret written yet
     return generated_read(stable_secret_generate, buffer, offset, length);
 }
 
@@ -171,7 +177,9 @@ static int64_t stable_secret_write(vnode_t *vnode, const void *buffer, uint64_t 
     while (used && (text[used - 1] == '\n' || text[used - 1] == '\0')) used--;
     ip6_t secret;
     if (address_parse(text, used, &secret) < 0) return -EIO;
+    network_lock_acquire();
     addrconf_set_stable_secret(secret.bytes);
+    network_lock_release();
     return (int64_t)length;
 }
 
@@ -196,7 +204,9 @@ static int64_t use_temporary_write(vnode_t *vnode, const void *buffer, uint64_t 
     uint64_t position = (uint64_t)negative;
     if (position >= length || text[position] < '0' || text[position] > '9') return -EINVAL;
     for (; position < length && text[position] >= '0' && text[position] <= '9' && value < 10; position++) value = value * 10 + text[position] - '0';
+    network_lock_acquire();
     addrconf_set_use_temporary(negative ? 0 : value > 2 ? 2 : value);
+    network_lock_release();
     return (int64_t)length;
 }
 

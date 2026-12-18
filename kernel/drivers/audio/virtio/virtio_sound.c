@@ -10,6 +10,7 @@
 
 #define ENODEV 19
 #define ENOMEM 12
+#define EIO 5
 #define VIRTIO_SOUND_CONTROL_QUEUE      0
 #define VIRTIO_SOUND_TRANSMIT_QUEUE     2
 #define VIRTIO_SOUND_RECEIVE_QUEUE      3
@@ -74,6 +75,7 @@ typedef struct {
     uint64_t buffer_physical;
     uint32_t buffer_bytes;
     uint32_t period_bytes;
+    uint8_t  rate;                     /* VIRTIO_SOUND_RATE_* */
     uint64_t submitted_bytes;          /* since prepare */
     uint64_t completed_bytes;
     uint64_t application_bytes;
@@ -185,20 +187,26 @@ static void stream_release(virtio_sound_device_t *device, int direction) {
 
 static virtio_sound_device_t *device_of(sound_card_t *card) { return card->driver_data; }
 
+/* SET_PARAMS and PREPARE from the stream's geometry: at prepare time and again after a resume. */
+static int stream_configure(virtio_sound_device_t *device, const virtio_sound_stream_t *stream) {
+    virtio_sound_set_params_t params = {
+        VIRTIO_SOUND_PCM_SET_PARAMS, stream->stream_id, stream->buffer_bytes, stream->period_bytes, 0, SOUND_CHANNELS,
+        VIRTIO_SOUND_FORMAT_S16, stream->rate, 0,
+    };
+    if (control_request(device, &params, sizeof(params), sizeof(uint32_t)) != 0) return -1;
+    return stream_command(device, VIRTIO_SOUND_PCM_PREPARE, stream->stream_id);
+}
+
 static int virtio_sound_prepare(sound_card_t *card, int direction, const sound_stream_setup_t *setup) {
     virtio_sound_device_t *device = device_of(card);
     virtio_sound_stream_t *stream = &device->streams[direction];
     stream_release(device, direction);
-    virtio_sound_set_params_t params = {
-        VIRTIO_SOUND_PCM_SET_PARAMS, stream->stream_id, setup->buffer_bytes, setup->period_bytes, 0, SOUND_CHANNELS,
-        VIRTIO_SOUND_FORMAT_S16, setup->rate == 44100 ? VIRTIO_SOUND_RATE_44100 : VIRTIO_SOUND_RATE_48000, 0,
-    };
-    if (control_request(device, &params, sizeof(params), sizeof(uint32_t)) != 0 ||
-        stream_command(device, VIRTIO_SOUND_PCM_PREPARE, stream->stream_id) != 0) return -1;
-    stream->prepared = 1;
     stream->buffer_physical = setup->buffer_physical;
     stream->buffer_bytes = setup->buffer_bytes;
     stream->period_bytes = setup->period_bytes;
+    stream->rate = setup->rate == 44100 ? VIRTIO_SOUND_RATE_44100 : VIRTIO_SOUND_RATE_48000;
+    if (stream_configure(device, stream) != 0) return -1;
+    stream->prepared = 1;
     stream->submitted_bytes = stream->completed_bytes = stream->application_bytes = 0;
     return 0;
 }
@@ -330,12 +338,55 @@ static int virtio_sound_probe(device_t *virtio_device) {
     device->card.parent = virtio_device;
     // Nodes created before a failure keep pointing at the card, so the device stays allocated either way.
     if (sound_card_register(&device->card) != 0) serial_puts("[virtio-snd] /dev/snd registration failed\n");
+    virtio_device->driver_data = device;
     return 0;
 }
+
+/* In-flight messages are sent again after the resume; the card lock is held until then (no PCM call meets the reset device). */
+static int virtio_sound_suspend(device_t *virtio_device) {
+    virtio_sound_device_t *device = virtio_device->driver_data;
+    sleep_lock_acquire(&device->card.lock);
+    for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++) {
+        virtio_sound_stream_t *stream = &device->streams[direction];
+        stream->submitted_bytes = stream->completed_bytes;
+        for (int slot = 0; slot < MESSAGE_SLOTS; slot++) stream->slot_length[slot] = 0;
+    }
+    if (virtio_transport_reset(&device->transport)) return 0;
+    sleep_lock_release(&device->card.lock);   // a failed suspend gets no resume
+    return -EIO;
+}
+
+static int virtio_sound_restore(virtio_sound_device_t *device) {
+    virtio_device_t *transport = &device->transport;
+    if (!virtio_transport_restore(transport) || !virtio_transport_restore_queue(transport, &device->control_queue)) return -EIO;
+    for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++)
+        if (!virtio_transport_restore_queue(transport, &device->queues[direction])) return -EIO;
+    virtio_transport_set_driver_ok(transport);
+    for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++) {
+        virtio_sound_stream_t *stream = &device->streams[direction];
+        if (!stream->prepared) continue;
+        if (stream_configure(device, stream) != 0) return -EIO;
+        if (!stream->running) continue;
+        messages_submit(device, direction);
+        stream_command(device, VIRTIO_SOUND_PCM_START, stream->stream_id);
+    }
+    return 0;
+}
+
+static int virtio_sound_resume(device_t *virtio_device) {
+    virtio_sound_device_t *device = virtio_device->driver_data;
+    int result = virtio_sound_restore(device);
+    sleep_lock_release(&device->card.lock);
+    if (result) serial_puts("[virtio-snd] resume failed\n");
+    return result;
+}
+
+static const device_power_operations_t virtio_sound_power = { .suspend = virtio_sound_suspend, .resume = virtio_sound_resume };
 
 static const virtio_device_id_t virtio_sound_identifiers[] = { VIRTIO_ID_SOUND, 0 };
 static device_driver_t virtio_sound_driver = {
     .name = "virtio_snd", .bus = &virtio_bus_type, .identifiers = virtio_sound_identifiers, .probe = virtio_sound_probe,
+    .power = &virtio_sound_power,
 };
 
 void virtio_sound_initialize(void) { driver_register(&virtio_sound_driver); }

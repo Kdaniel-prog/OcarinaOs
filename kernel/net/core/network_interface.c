@@ -5,6 +5,8 @@
 #include "net/ipv6/addrconf/addrconf.h"
 #include "net/dns/resolver.h"
 #include "net/core/neighbour/neighbour.h"
+#include "net/core/network_lock.h"
+#include "hal/cpu/spinlock.h"
 #include "compatibility/linux/linux_uapi.h"
 #include "hal/platform/serial.h"
 #include "mm/heap/heap.h"
@@ -21,6 +23,7 @@ static int next_index = LOOPBACK_INDEX + 1;   /* Linux hands out ifindexes in in
 static int ethernet_names_used = 0;
 static network_receive_handler_t receive_handler = NULL;
 static network_packet_queue_t deferred_frames;   /* each packet's interface_index says where it arrived */
+static spinlock_t deferred_lock = SPINLOCK_INITIALIZER;   /* a driver hands frames over without the network lock */
 
 static void serial_put_mac_address(const uint8_t mac_address[MAC_ADDRESS_LENGTH]) {
     static const char hexadecimal_digits[] = "0123456789abcdef";
@@ -72,11 +75,14 @@ network_interface_t *network_interface_loopback(void) {
 }
 
 int network_interface_allocate_index(void) {
+    network_lock_acquire();
     network_interface_loopback();
-    return next_index < INT32_MAX ? next_index++ : -1;
+    int index = next_index < INT32_MAX ? next_index++ : -1;
+    network_lock_release();
+    return index;
 }
 
-network_interface_t *network_interface_add(const network_interface_description_t *description) {
+static network_interface_t *interface_add(const network_interface_description_t *description) {
     if (interfaces_registered >= NETWORK_INTERFACE_MAXIMUM) {
         serial_puts("[NET] interface table full, ignoring "); serial_puts(description->driver_name); serial_puts("\n");
         return NULL;
@@ -106,6 +112,13 @@ network_interface_t *network_interface_add(const network_interface_description_t
     return interface;
 }
 
+network_interface_t *network_interface_add(const network_interface_description_t *description) {
+    network_lock_acquire();
+    network_interface_t *interface = interface_add(description);
+    network_lock_release();
+    return interface;
+}
+
 network_interface_t *network_interface_register(const char *driver_name, const uint8_t mac_address[MAC_ADDRESS_LENGTH],
                                                 const network_driver_operations_t *operations, void *driver_context) {
     network_interface_description_t description = { driver_name, NULL, mac_address, operations, driver_context };
@@ -122,7 +135,7 @@ static int position_of(int index) {
     return -1;
 }
 
-void network_interface_unregister(network_interface_t *interface) {
+static void interface_unregister(network_interface_t *interface) {
     int position = position_of(interface->index);
     if (position <= 0) return;   // not registered, or the loopback interface
     serial_puts("[NET] "); serial_puts(interface->name); serial_puts(" removed\n");
@@ -140,13 +153,27 @@ void network_interface_unregister(network_interface_t *interface) {
     kfree(interface);
 }
 
+void network_interface_unregister(network_interface_t *interface) {
+    network_lock_acquire();
+    interface_unregister(interface);
+    network_lock_release();
+}
+
 void network_interface_set_receive_handler(network_receive_handler_t handler) { receive_handler = handler; }
 
 void network_interface_receive(network_interface_t *interface, const uint8_t *frame, uint32_t length) {
+    network_lock_assert_held();
     interface->statistics.receive_packets++;
     interface->statistics.receive_bytes += length;
     if (!(interface->administrative_flags & IFF_UP)) { interface->statistics.receive_dropped++; return; }
     if (receive_handler) receive_handler(interface, frame, length);
+}
+
+static void deferred_append(network_packet_t *packet) {
+    uint64_t flags = spinlock_acquire_save(&deferred_lock);
+    network_packet_queue_append(&deferred_frames, packet);
+    spinlock_release_restore(&deferred_lock, flags);
+    network_request_service();
 }
 
 void network_interface_receive_deferred(network_interface_t *interface, const uint8_t *frame, uint32_t length) {
@@ -154,14 +181,21 @@ void network_interface_receive_deferred(network_interface_t *interface, const ui
     if (!packet) { interface->statistics.receive_dropped++; return; }
     memory_copy(packet->data, frame, length);
     packet->interface_index = interface->index;
-    network_packet_queue_append(&deferred_frames, packet);
-    network_request_service();
+    deferred_append(packet);
+}
+
+static network_packet_t *deferred_take(void) {
+    uint64_t flags = spinlock_acquire_save(&deferred_lock);
+    network_packet_t *packet = network_packet_queue_take(&deferred_frames);
+    spinlock_release_restore(&deferred_lock, flags);
+    return packet;
 }
 
 int network_interface_process_deferred(void) {
+    network_lock_assert_held();
     int processed = 0;
     network_packet_t *packet;
-    while ((packet = network_packet_queue_take(&deferred_frames))) {
+    while ((packet = deferred_take())) {
         network_interface_t *interface = network_interface_find(packet->interface_index);
         if (interface) network_interface_receive(interface, packet->data, packet->length);
         network_packet_free(packet);
@@ -173,6 +207,7 @@ int network_interface_process_deferred(void) {
 static void network_interface_flush_transmit(network_interface_t *interface);
 
 int network_interface_transmit(network_interface_t *interface, network_packet_t *packet) {
+    network_lock_assert_held();
     if (!network_interface_is_running(interface) || packet->length > interface->mtu + ETHERNET_HEADER_LENGTH) {
         interface->statistics.transmit_dropped++;
         network_packet_free(packet);
@@ -183,8 +218,7 @@ int network_interface_transmit(network_interface_t *interface, network_packet_t 
     if (interface->hardware_type == ARPHRD_LOOPBACK) {
         // Looped-back frames go through the deferred queue, so a send never recurses into the receive path.
         packet->interface_index = interface->index;
-        network_packet_queue_append(&deferred_frames, packet);
-        network_request_service();
+        deferred_append(packet);
         return 0;
     }
     // Frames keep their order: a frame waits behind an existing backlog, and a full ring queues it instead of dropping it.
@@ -269,18 +303,26 @@ int network_interface_is_running(const network_interface_t *interface) {
 }
 
 void network_interface_set_administrative_up(network_interface_t *interface, int up) {
+    network_lock_acquire();
     uint32_t flags = up ? interface->administrative_flags | IFF_UP : interface->administrative_flags & ~IFF_UP;
-    if (flags == interface->administrative_flags) return;
-    interface->administrative_flags = flags;
-    serial_puts("[NET] "); serial_puts(interface->name); serial_puts(up ? ": set up\n" : ": set down\n");
-    network_interface_changed(interface, NETWORK_CHANGE_LINK);
+    if (flags != interface->administrative_flags) {
+        interface->administrative_flags = flags;
+        serial_puts("[NET] "); serial_puts(interface->name); serial_puts(up ? ": set up\n" : ": set down\n");
+        network_interface_changed(interface, NETWORK_CHANGE_LINK);
+    }
+    network_lock_release();
 }
 
 int network_interface_set_up(network_interface_t *interface, int up) {
     if (interface->hardware_type == ARPHRD_LOOPBACK && !up) return -EINVAL;
     if (((interface->administrative_flags & IFF_UP) != 0) == (up != 0)) return 0;
-    // A device that opens itself reports the result through network_interface_set_administrative_up.
-    if (interface->operations && interface->operations->set_up) return interface->operations->set_up(interface, up);
+    // A device that opens itself reports the result through network_interface_set_administrative_up, maybe from another thread.
+    if (interface->operations && interface->operations->set_up) {
+        uint32_t depth = network_lock_release_all();
+        int result = interface->operations->set_up(interface, up);
+        network_lock_reacquire(depth);
+        return result;
+    }
     network_interface_set_administrative_up(interface, up);
     return 0;
 }

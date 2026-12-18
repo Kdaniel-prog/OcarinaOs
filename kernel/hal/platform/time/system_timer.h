@@ -25,6 +25,7 @@ int      system_timer_tsc_parameters(system_timer_tsc_t *parameters);
 int      system_timer_ready(void);                   /* the clock runs (calibration is done) */
 int64_t  system_timer_realtime_offset(void);         /* Unix time in nanoseconds at monotonic 0 */
 void     system_timer_set_realtime_offset(int64_t offset);   /* clock_settime, adjtimex (kernel/compatibility/linux/system/time/time.c) */
+uint64_t system_timer_suspended_nanoseconds(void);  /* total time in S3 (RTC seconds): CLOCK_BOOTTIME = monotonic + this */
 void     system_timer_update_ticks(uint64_t now);    /* advance tick_count to now */
 
 /* Fire the calling CPU's timer interrupt at deadline (monotonic nanoseconds); 0 disarms it. */
@@ -33,5 +34,8 @@ void system_timer_set_event(uint64_t deadline);
 /* Busy-waits for a short hardware delay on the clock; before calibration, on port 0x80 writes (about 1 us each). */
 void     system_timer_delay_microseconds(uint32_t microseconds);
 
+/* S3 on the bootstrap CPU: the clock stops, then continues; the wall clock moves on by the RTC time asleep. */
+void system_timer_suspend(void);
+void system_timer_resume(void);
 /* Re-base the clock on the current counter values so monotonic time continues (boot, and resume after suspend). */
 void system_timer_resynchronize(void);

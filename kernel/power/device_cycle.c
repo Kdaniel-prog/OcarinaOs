@@ -45,11 +45,12 @@ static int device_resume(device_t *device) {
     return resume_driver(device);
 }
 
-int device_power_cycle(device_t *first, device_t *last) {
+int device_power_cycle(device_t *first, device_t *last, int (*platform)(void)) {
     int result = 0;
     for (device_t *device = last; device && !result; device = device->power_previous)
         result = device_suspend(device);
     if (!result) serial_puts("[PM] devices suspended\n");
+    if (!result && platform) result = platform();
     for (device_t *device = first; device; device = device->power_next) {
         if (!device->suspended) continue;
         int error = device_resume(device);

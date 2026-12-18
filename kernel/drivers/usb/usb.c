@@ -4,6 +4,9 @@
 #include "hal/platform/serial.h"
 #include "mm/heap/heap.h"
 #include "sched/process.h"
+#include "sched/sched.h"
+#include "hal/platform/time/system_timer.h"
+#include "power/sleep/system_sleep.h"
 #include "core/kernel_services.h"
 
 #define USB_MAXIMUM_DEVICES             32
@@ -19,6 +22,17 @@
 #define USB_LANGUAGE_ENGLISH_US         0x0409
 #define USB_STRING_HEADER_SIZE          2
 #define USB_STRING_LENGTH_MAXIMUM       255
+#define USB_HIGH_BANDWIDTH_SHIFT        11      /* wMaxPacketSize bits 12:11: extra transactions per microframe */
+#define USB_HIGH_BANDWIDTH_MASK         0x3
+#define USB_COMPANION_SIZE              6
+#define USB_COMPANION_MULT_MASK         0x3
+#define USB_PAUSE_TIMEOUT_TICKS         200
+#define EBUSY                           16
+#define EIO                             5
+
+static volatile int pause_requests;              /* suspended controllers: the USB thread stays parked while any exists */
+static volatile int thread_parked;
+static wait_queue_t pause_wait_queue = WAIT_QUEUE_INITIALIZER;
 
 static usb_device_t *devices[USB_MAXIMUM_DEVICES];
 
@@ -295,15 +309,99 @@ static void usb_service(void) {
     usb_bus_poll_drivers();
 }
 
+/* ── System sleep (docs/drivers/usb.md#system-sleep) ─────────────────────── */
+
+static int pause_lifted(void *context) { (void)context; return pause_requests == 0; }
+static int thread_is_parked(void *context) { (void)context; return thread_parked; }
+
+static void thread_park(void) {
+    thread_parked = 1;
+    wait_queue_wake_all(&pause_wait_queue);
+    wait_queue_wait(&pause_wait_queue, pause_lifted, NULL);
+    thread_parked = 0;
+}
+
+/* Parks the USB thread between two jobs, so hotplug and class-driver work never meet a halted controller. */
+static int thread_pause(void) {
+    if (pause_requests++) return 0;
+    xhci_work_signal();
+    if (wait_queue_wait_timeout(&pause_wait_queue, thread_is_parked, NULL, tick_count + USB_PAUSE_TIMEOUT_TICKS)) return 0;
+    pause_requests--;
+    return -EBUSY;
+}
+
+static void thread_resume(void) {
+    if (pause_requests && --pause_requests == 0) wait_queue_wake_all(&pause_wait_queue);
+}
+
+/* Linux usb_reset_and_verify_device: a new slot, the same descriptor, the old configuration, then each interface driver. */
+static int device_reset_resume(usb_device_t *device) {
+    xhci_controller_t *controller = device->controller;
+    if (!xhci_port_connected(controller, device->port) || xhci_port_reset(controller, device->port) != 0
+        || xhci_port_speed(controller, device->port) != device->location.speed) return -1;
+    device->slot_id = xhci_device_create(controller, &device->location, default_packet_size(device->location.speed));
+    if (!device->slot_id || control_packet_size_discover(device) != 0
+        || descriptor_read(device, USB_DESCRIPTOR_DEVICE, sizeof(usb_device_descriptor_t)) < 0) return -1;
+    const uint8_t *now = device->control_buffer, *before = (const uint8_t *)&device->descriptor;
+    for (size_t offset = 0; offset < sizeof(usb_device_descriptor_t); offset++)
+        if (now[offset] != before[offset]) return -1;
+    if (usb_control_transfer(device, USB_REQUEST_RECIPIENT_DEVICE, USB_REQUEST_SET_CONFIGURATION, device->configuration_value, 0, 0) < 0)
+        return -1;
+    return usb_bus_device_reset_resume(device);
+}
+
+/* The controller dropped every slot: hubs re-enumerate their children, root devices are reset and kept when unchanged. */
+static void devices_reset_resume(xhci_controller_t *controller) {
+    for (int index = 0; index < USB_MAXIMUM_DEVICES; index++)
+        if (devices[index] && devices[index]->controller == controller) devices[index]->slot_id = 0;
+    for (int index = 0; index < USB_MAXIMUM_DEVICES; index++)
+        if (devices[index] && devices[index]->controller == controller && devices[index]->depth) usb_device_detach(devices[index]);
+    for (int index = 0; index < USB_MAXIMUM_DEVICES; index++) {
+        usb_device_t *device = devices[index];
+        if (!device || device->controller != controller || device_reset_resume(device) == 0) continue;
+        serial_puts("[USB] device on port ");
+        serial_put_decimal(device->port);
+        serial_puts(" not restored after sleep, enumerating it again\n");
+        usb_device_detach(device);
+    }
+}
+
+/* s2idle keeps the controller running so a key press wakes the system; S3 halts it. */
+static int controller_suspend(device_t *device) {
+    if (system_sleep_target() == SYSTEM_SLEEP_IDLE) {
+        device->wakeup_armed = 1;
+        return 0;
+    }
+    int result = thread_pause();
+    if (result) return result;
+    if (xhci_controller_suspend(device->driver_data) == 0) return 0;
+    thread_resume();
+    return -EIO;
+}
+
+static int controller_resume(device_t *device) {
+    if (device->wakeup_armed) {
+        device->wakeup_armed = 0;
+        return 0;
+    }
+    int state = xhci_controller_resume(device->driver_data);
+    if (state > 0) devices_reset_resume(device->driver_data);
+    thread_resume();
+    return state < 0 ? -EIO : 0;
+}
+
+static const device_power_operations_t controller_power = { .suspend = controller_suspend, .resume = controller_resume };
+
 /* Enumeration waits for slow devices, so controller start and hotplug run on their own thread. */
 static void usb_thread(void) {
     serial_puts(hid_report_self_test() ? "[USB] HID report parser self-test: joystick mapped like Linux\n"
                                        : "[USB] HID report parser self-test FAILED\n");
     usb_bus_initialize();
-    if (!xhci_initialize()) thread_exit();
+    if (!xhci_initialize(&controller_power)) thread_exit();
     for (;;) {
         usb_service();
         xhci_wait_for_work();
+        if (pause_requests) thread_park();
     }
 }
 

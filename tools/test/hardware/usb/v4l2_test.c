@@ -1,4 +1,4 @@
-/* V4L2 webcam test (smoke step 31; on Linux too, `v4l2_test /dev/videoN` for a real camera): see docs/drivers/camera.md. */
+/* V4L2 webcam test (smoke step 32; on Linux too, `v4l2_test /dev/videoN` for a real camera): see docs/drivers/camera.md. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

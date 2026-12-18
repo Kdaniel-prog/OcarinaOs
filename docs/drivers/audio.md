@@ -54,7 +54,7 @@ it (KLOCK-1 stage 7, [../kernel/scheduler.md](../kernel/scheduler.md#files-witho
 takes no card lock, because the mmap caller holds the address-space lock and a card-lock holder may fault on user
 memory: `HW_PARAMS` publishes the ring's physical address before its virtual one (release order) and the mapping
 reads them, `disconnected` and the state with atomic loads. The global PCM timer keeps its fields under its own
-`timer_lock` spinlock and copies to user memory only after releasing it. `make test` step 30 checks capture while
+`timer_lock` spinlock and copies to user memory only after releasing it. `make test` step 31 checks capture while
 three threads call `STATUS`, poll and the volume controls on the same card (`UAC1-RACE`).
 
 **Hot-unplug** (`sound_card_disconnect`, from the driver's thread): under the card lock the card becomes
@@ -147,6 +147,10 @@ Device 1AF4:1059 on the shared modern transport (`kernel/hal/bus/virtio.c`), wit
   pointer (`stream_application_moved`); capture keeps buffers queued up to one buffer ahead.
 - The device interrupt only wakes the services thread. The `service` hook then collects used messages, advances the
   position and counts one period per completed period-sized message.
+- Sleep: `suspend` takes the card lock (no PCM call meets the reset device), drops the messages in flight (their bytes
+  are queued again from the last completed position) and resets the device; `resume` restores the transport and its
+  three queues, sends `SET_PARAMS` and `PREPARE` for a prepared stream and `START` for a running one, then releases the
+  lock. HDA does the same with its controller ([sleep.md](sleep.md#driver-resume)).
 
 ## USB audio (`usb/`, ticket H05)
 `usb_audio_driver` binds every Audio Control interface (class 1, subclass 1) through the usb bus and registers one

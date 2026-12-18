@@ -156,6 +156,17 @@ static int virtio_net_setup_control_queue(virtio_net_device_t *device) {
     return 1;
 }
 
+/* Every receive buffer posted, the transmit ring empty, then DRIVER_OK. */
+static void virtio_net_start_queues(virtio_net_device_t *device) {
+    virtio_transport_queue_suppress_interrupts(&device->transmit_queue);
+    for (uint16_t index = 0; index < device->transmit_queue.size; index++) device->transmit_busy[index] = 0;
+    device->transmit_next = 0;
+    device->control_busy = 0;
+    for (uint16_t index = 0; index < device->receive_queue.size; index++) virtio_transport_queue_make_available(&device->receive_queue, index);
+    virtio_transport_set_driver_ok(&device->transport);
+    virtio_transport_queue_notify(&device->receive_queue);
+}
+
 static int virtio_net_setup(virtio_net_device_t *device) {
     int64_t features = virtio_transport_negotiate(&device->transport, VIRTIO_NET_FEATURE_MAC | VIRTIO_NET_FEATURE_STATUS |
                                                   VIRTIO_NET_FEATURE_CONTROL_QUEUE | VIRTIO_NET_FEATURE_CONTROL_MAC);
@@ -169,10 +180,7 @@ static int virtio_net_setup(virtio_net_device_t *device) {
         !virtio_net_attach_buffers(&device->receive_queue, &device->receive_memory, &device->receive_buffers, VIRTQUEUE_DESCRIPTOR_WRITE) ||
         !virtio_net_attach_buffers(&device->transmit_queue, &device->transmit_memory, &device->transmit_buffers, 0))
         return 0;
-    virtio_transport_queue_suppress_interrupts(&device->transmit_queue);
-    for (uint16_t index = 0; index < device->receive_queue.size; index++) virtio_transport_queue_make_available(&device->receive_queue, index);
-    virtio_transport_set_driver_ok(&device->transport);
-    virtio_transport_queue_notify(&device->receive_queue);
+    virtio_net_start_queues(device);
     return 1;
 }
 
@@ -189,7 +197,7 @@ static void virtio_net_release(virtio_net_device_t *device) {
     kfree(device);
 }
 
-static int virtio_net_attach(const pci_device_t *pci_device) {
+static int virtio_net_attach(device_t *virtio_device, const pci_device_t *pci_device) {
     virtio_net_device_t *device = kmalloc(sizeof(virtio_net_device_t));
     if (!device) { network_driver_report_failure("virtio-net", "out of memory"); return -ENOMEM; }
     for (size_t offset = 0; offset < sizeof(virtio_net_device_t); offset++) ((uint8_t *)device)[offset] = 0;
@@ -211,16 +219,39 @@ static int virtio_net_attach(const pci_device_t *pci_device) {
     network_interface_t *interface = network_interface_register("virtio-net", mac_address, &virtio_net_operations, device);
     if (!interface) { virtio_net_release(device); return -ENOMEM; }
     interface->interrupt_driven = 1;
+    virtio_device->driver_data = device;
     return 0;
 }
 
 static int virtio_net_probe(device_t *device) {
-    return virtio_net_attach(virtio_pci_device_of(device));
+    return virtio_net_attach(device, virtio_pci_device_of(device));
 }
+
+/* A reset device ignores the queues; frames sent meanwhile are lost like on a link that went down. */
+static int virtio_net_suspend(device_t *device) {
+    virtio_net_device_t *network = device->driver_data;
+    return virtio_transport_reset(&network->transport) ? 0 : -EIO;
+}
+
+static int virtio_net_resume(device_t *device) {
+    virtio_net_device_t *network = device->driver_data;
+    virtio_device_t *transport = &network->transport;
+    if (!virtio_transport_restore(transport) ||
+        (network->has_control_queue && !virtio_transport_restore_queue(transport, &network->control_queue)) ||
+        !virtio_transport_restore_queue(transport, &network->receive_queue) ||
+        !virtio_transport_restore_queue(transport, &network->transmit_queue))
+        return -EIO;
+    if (network->has_control_queue) virtio_transport_queue_suppress_interrupts(&network->control_queue);
+    virtio_net_start_queues(network);
+    return 0;
+}
+
+static const device_power_operations_t virtio_net_power = { .suspend = virtio_net_suspend, .resume = virtio_net_resume };
 
 static const virtio_device_id_t virtio_net_identifiers[] = { VIRTIO_ID_NET, 0 };
 static device_driver_t virtio_net_driver = {
     .name = "virtio_net", .bus = &virtio_bus_type, .identifiers = virtio_net_identifiers, .probe = virtio_net_probe,
+    .power = &virtio_net_power,
 };
 
 void virtio_net_driver_register(void) { driver_register(&virtio_net_driver); }

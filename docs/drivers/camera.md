@@ -84,7 +84,7 @@ Ioctls: `QUERYCAP`, `ENUM_FMT`, `G/S/TRY_FMT`, `ENUM_FRAMESIZES`, `ENUM_FRAMEINT
 - Order: video lock, then the xHCI lock, then the queue lock, then a wait queue's lock. The `/dev/video*` file
   operations are `lock_free`: `poll` and `close` run without the kernel lock; `disconnected` and `references` are atomics.
   Sleepers use `linux_wait_queue_sleep_unless`, which rechecks the queue under its lock, so a wake-up from a callback
-  between the check and the sleep is not lost. `make test` step 31 streams while three threads set controls, call
+  between the check and the sleep is not lost. `make test` step 32 streams while three threads set controls, call
   `QUERYBUF`, map buffers and poll the same file (`RACE` on both cameras).
 
 ## Unplug
@@ -101,7 +101,7 @@ Idle cameras cost no CPU: there is no polling, only transfer completions while s
 (128 packet slots) and the bulk buffer exist only between `STREAMON` and `STREAMOFF`; buffers only between `REQBUFS`
 and `REQBUFS 0` or the owner's close. Each camera keeps its descriptor summary and one DMA page for class requests.
 
-## Proof (`make test` step 31)
+## Proof (`make test` step 32)
 QEMU has no webcam, so `tools/test/hardware/usb/usb_redirect_device.py` plays one: it speaks the usbredir protocol
 as the USB host side of `-device usb-redir` and presents a high-speed UVC 1.1 camera with YUYV and MJPEG at 160x120
 and 320x240, 30 and 15 frames per second, four processing-unit controls, and either isochronous alternate settings

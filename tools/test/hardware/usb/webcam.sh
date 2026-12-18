@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# make test step 31: usb-redir UVC cameras through V4L2, unplugged while streaming (docs/drivers/camera.md "Proof").
+# make test step 32: usb-redir UVC cameras through V4L2, unplugged while streaming (docs/drivers/camera.md "Proof").
 # Usage: webcam.sh <work directory> <QEMU CPU model>. Needs ocarina-test.iso and a QEMU with usb-redir, else SKIP.
 set -u
 cd "$(dirname "$0")/../../../.."

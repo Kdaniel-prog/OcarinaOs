@@ -1,6 +1,7 @@
 /* kernel/compatibility/linux/network/packet/packet_socket.c — AF_PACKET sockets (SOCK_RAW and SOCK_DGRAM) on Ethernet interfaces, used by DHCP servers and hostapd/wpa_supplicant (see docs/kernel/linux-abi.md, "Sockets"). */
 #include "compatibility/linux/network/inet/inet_socket.h"
 #include "net/core/network_interface.h"
+#include "net/core/network_lock.h"
 #include "mm/heap/heap.h"
 #include <stddef.h>
 
@@ -31,7 +32,7 @@ typedef struct packet_socket {
     network_packet_queue_t receive_queue;     /* whole frames; SOCK_DGRAM skips the Ethernet header on read */
 } packet_socket_t;
 
-/* Linear list: a system has a handful of packet sockets (Linux keeps them on a list per protocol, too). */
+/* Linear list under the network lock: a system has a handful of packet sockets (Linux keeps a list per protocol, too). */
 static packet_socket_t *packet_sockets;
 
 static uint8_t packet_type(const network_interface_t *interface, const ethernet_header_t *header) {
@@ -46,7 +47,7 @@ static int frame_matches(const packet_socket_t *socket, const network_interface_
     return socket->protocol == htons(ETH_P_ALL) || socket->protocol == type;
 }
 
-/* Network thread: every received Ethernet frame passes here before the protocols see it. */
+/* Every received Ethernet frame passes here, under the network lock, before the protocols see it. */
 static void frame_received(network_interface_t *interface, const uint8_t *frame, uint32_t length) {
     const ethernet_header_t *header = (const ethernet_header_t *)frame;
     for (packet_socket_t *socket = packet_sockets; socket; socket = socket->next) {
@@ -167,7 +168,10 @@ static int64_t packet_get_option(open_file_t *file, socket_option_t *option) {
 static int packet_poll(open_file_t *file, poll_table_t *table) {
     packet_socket_t *socket = file->private_data;
     poll_wait(table, &socket->common.queue);
-    return POLLOUT | POLLWRNORM | (readable(file) ? POLLIN | POLLRDNORM : 0);
+    network_lock_acquire();
+    int mask = POLLOUT | POLLWRNORM | (readable(file) ? POLLIN | POLLRDNORM : 0);
+    network_lock_release();
+    return mask;
 }
 
 static int64_t packet_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
@@ -177,19 +181,22 @@ static int64_t packet_ioctl(open_file_t *file, uint64_t request, uint64_t argume
 
 static void packet_release(open_file_t *file) {
     packet_socket_t *socket = file->private_data;
+    network_lock_acquire();
     for (packet_socket_t **link = &packet_sockets; *link; link = &(*link)->next)
         if (*link == socket) { *link = socket->next; break; }
+    network_lock_release();
     network_packet_queue_free_all(&socket->receive_queue);
     kfree(socket);
 }
 
 static const socket_family_operations_t packet_family = {
     .bind = packet_bind, .send = packet_send, .receive = packet_receive, .name = packet_name,
-    .set_option = packet_set_option, .get_option = packet_get_option,
+    .set_option = packet_set_option, .get_option = packet_get_option, .network_stack = 1,
 };
 
 static const file_operations_t packet_operations = {
     .read = socket_file_read, .write = socket_file_write, .poll = packet_poll, .ioctl = packet_ioctl, .release = packet_release,
+    .lock_free = 1,
 };
 
 int packet_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file) {
@@ -206,8 +213,10 @@ int packet_socket_create(int type, int protocol, uint32_t status_flags, open_fil
     inet_options_initialize(&socket->socket_options, 0, PACKET_BUFFER_DEFAULT, PACKET_BUFFER_DEFAULT);
     *file = socket_file_create(&packet_operations, &socket->common, status_flags);
     if (!*file) { kfree(socket); return -ENOMEM; }
+    network_lock_acquire();
     socket->next = packet_sockets;
     packet_sockets = socket;
     network_set_frame_tap(frame_received);
+    network_lock_release();
     return 0;
 }

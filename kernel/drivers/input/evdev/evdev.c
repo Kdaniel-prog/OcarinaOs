@@ -10,6 +10,7 @@
 #include "compatibility/linux/process/wait.h"
 #include "mm/virtual/user_memory.h"
 #include "device/device.h"
+#include "power/sleep/system_sleep.h"
 #include <stddef.h>
 
 #define EVDEV_FIRST_NUMBER     2
@@ -177,6 +178,7 @@ static int ring_empty(evdev_device_t *device) {
 
 void evdev_emit(evdev_device_t *device, uint16_t type, uint16_t code, int32_t value) {
     if (device->gone) return;
+    if (type == EV_KEY && value) system_sleep_wakeup_event();   // a key or button press ends s2idle
     if (type == EV_KEY && code < EVDEV_KEY_BYTES * 8) {
         if (value) bit_set(device->key_state, code);
         else device->key_state[code / 8] &= (uint8_t)~(1u << (code % 8));

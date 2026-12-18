@@ -51,6 +51,7 @@ typedef struct socket_family_operations {
     int64_t (*name)(open_file_t *file, socket_address_t *address, int peer);
     int64_t (*set_option)(open_file_t *file, const socket_option_t *option);
     int64_t (*get_option)(open_file_t *file, socket_option_t *option);
+    int      network_stack;   /* the state lives in kernel/net: every call runs under the network lock */
 } socket_family_operations_t;
 
 /* First member of every non-Unix socket's private data. */
@@ -61,6 +62,18 @@ typedef struct socket_common {
     uint64_t send_timeout_ticks;      /* SO_SNDTIMEO, 0 = none */
     linux_wait_queue_t queue;         /* woken by the network stack when readiness changes */
 } socket_common_t;
+
+/* Calls into a socket's family (socket_family.c); a missing operation fails with EOPNOTSUPP, or ENOPROTOOPT for options. */
+int64_t socket_family_bind(open_file_t *file, const socket_address_t *address);
+int64_t socket_family_connect(open_file_t *file, const socket_address_t *address);
+int64_t socket_family_listen(open_file_t *file, int backlog);
+int64_t socket_family_accept(open_file_t *file, uint32_t status_flags, open_file_t **accepted, socket_address_t *peer);
+int64_t socket_family_send(open_file_t *file, socket_message_t *message, int flags);
+int64_t socket_family_receive(open_file_t *file, socket_message_t *message, int flags);
+int64_t socket_family_shutdown(open_file_t *file, int how);
+int64_t socket_family_name(open_file_t *file, socket_address_t *address, int peer);
+int64_t socket_family_set_option(open_file_t *file, const socket_option_t *option);
+int64_t socket_family_get_option(open_file_t *file, socket_option_t *option);
 
 /* Shared helpers (socket_syscalls.c). */
 open_file_t *socket_file_create(const file_operations_t *operations, socket_common_t *socket, uint32_t status_flags);
@@ -77,6 +90,8 @@ int64_t  socket_option_integer(const socket_option_t *option, int *result);
 int64_t  socket_option_put_integer(socket_option_t *option, int integer);
 /* Blocks until ready(file) is non-zero: -EAGAIN when nonblocking (or MSG_DONTWAIT) or at SO_RCVTIMEO/SO_SNDTIMEO, -ERESTARTSYS or -EINTR on a signal. */
 int64_t  socket_wait(open_file_t *file, int (*ready)(open_file_t *file), int flags, int sending);
+/* SIGPIPE to the calling thread for a send on a broken connection. */
+void     socket_broken_pipe(void);
 /* SIOCGIF* and SIOCSIF* on any socket (network_ioctl.c); -ENOTTY for other requests. */
 int64_t  network_interface_ioctl(uint64_t request, uint64_t argument);
 

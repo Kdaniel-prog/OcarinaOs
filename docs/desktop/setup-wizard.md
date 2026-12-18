@@ -48,6 +48,10 @@ The read-aloud button (top right of every page with a heading) and Ctrl+Alt+R ca
    call `setup_footer_note(canvas, layout, icon, text)` for the note at the left of the footer.
 2. Add `extern const setup_page_t setup_page_<name>;` to the page rows in `setup_wizard.h` and
    `[SETUP_STEP_<STEP>] = &setup_page_<name>,` to `pages[]` in `navigation.c`. When two branches add lines, keep both.
+   Text never overlaps: measure wrapped text with `toolkit_text_height` / `toolkit_text_with_keys_height` (never one
+   `toolkit_text_line_height` for text with a wrap width), advance by what `toolkit_draw_text` returns, and let rows of
+   chips or words wrap at the available width. When the body is too short, shrink or leave out decoration (the
+   Language page's logo), not text. Check the page in the 1280×800 window of `make run`, where the body is narrow.
 3. Keep the page's view state (search text, scroll offset, the open sub-view) in a `static` struct inside the page file;
    only answers go into `setup_answers_t`.
 4. Answers: add the fields the page sets to `setup_answers_t` (`answers.h`), their default to
