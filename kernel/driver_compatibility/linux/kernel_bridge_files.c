@@ -74,7 +74,8 @@ static void mapping_release(vnode_t *vnode) {
 static uint64_t mapping_page(vnode_t *vnode, uint64_t page_index) {
     linux_mapping_t *mapping = vnode->private;
     uint64_t physical = linux_compatibility_mapping_page(mapping->mapping, page_index);
-    if (physical && pmm_page_tag(physical) != MEMORY_TAG_COUNT && !pmm_page_reference(physical)) return 0;
+    uint64_t frame = physical & VMM_ADDRESS_MASK;   // the low bits are the driver's memory type
+    if (frame && pmm_page_tag(frame) != MEMORY_TAG_COUNT && !pmm_page_reference(frame)) return 0;
     return physical;
 }
 

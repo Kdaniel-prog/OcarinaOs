@@ -299,6 +299,17 @@ Linux inlines (`page_to_pfn`, `pfn_to_page`, `page_address`, `page_ref_*`, `comp
   page pool for a recycled pool page (`pp_recycle`) and to `page_frag_free` otherwise.
   `skb_add_rx_frag` still copies the fragment into the linear part, then drops its page reference the same way.
 
+### Write-combining
+- A Linux driver's memory type reaches the user's page tables. `vmf_insert_pfn` records the area's `vm_page_prot`,
+  `remap_pfn_range` its own protection; `linux_compatibility_mapping_page` returns the physical address with the
+  `_PAGE_CACHE_MASK` bits (PWT, PCD, PAT) in its low bits, and the fault path (`address_space.c`) puts them into the
+  PTE and keeps them through `mprotect`. The PAT is Limine's layout, so `pgprot_writecombine` is entry 5 and
+  `pgprot_noncached` entry 3, the same entries `vmm_map_mmio_write_combining` and `vmm_map_mmio` use.
+- `set_pages_array_wc` flushes the pages from the CPU caches (`drm_clflush_pages`) and leaves the direct map
+  write-back. Nothing writes through the direct-map alias afterwards, so no dirty line can overwrite what the device or a
+  WC mapping wrote; a CPU that reads through both aliases relies on self-snoop, which every x86-64 CPU with PAT has.
+  Changing the direct map itself (splitting its 2 MiB and 1 GiB pages, as Linux's `set_memory_wc` does) is still open.
+
 ### Self-tests
 The `linux-init` thread runs three checks before the initcalls; smoke step 7 expects all three lines:
 - 64 workqueues, each with its own live worker thread, run and flush one work item each, then are destroyed
@@ -458,7 +469,8 @@ framebuffer.
 - [ ] 2.2 **Shim API for that infrastructure:**
   - Locking and data structures: `ww_mutex`, `rbtree` + interval tree, `rhashtable`, real `struct page` array.
   - Memory: PAT write-combining for pages and user mappings (`set_memory_wc`/`uc`, `pgprot_writecombine`),
-    `dma_map_sg`/`sg_table`, `shmem_file_setup` for GEM.
+    `dma_map_sg`/`sg_table`, `shmem_file_setup` for GEM. User mappings honour the driver's memory type and
+    `set_pages_array_wc` flushes caches since 2026-12-19 (see "Write-combining"); the direct-map split is open.
   - Threads and time: `kthread_*`, `hrtimer` on the LAPIC timer, `pm_runtime` stubs.
   - Interfaces: `debugfs` stubs, `i2c_adapter` for DDC, backlight and hwmon registration.
 - [ ] 2.3 **`/dev/dri/card0` and `renderD128`.**
@@ -525,7 +537,6 @@ framebuffer.
 - Each workqueue has one worker. Uevents are accepted and dropped.
 - Linux code runs on one CPU at a time (the Linux lock; SHIM-SMP lifts it), even on an SMP machine.
 - `unmap_mapping_range` forgets recorded frames, but PTEs already in a process stay until it unmaps them.
-  Mappings ask for write-combining but get write-back pages, and `set_pages_array_wc` keeps the direct map write-back:
-  fine for virtio-gpu, where the host reads guest RAM, but a real GPU's VRAM aperture and scanout buffers need it (GPU-2).
+- The direct map stays write-back under write-combined or uncached pages (see "Write-combining").
 - sysfs attributes and class files are accepted and dropped, so libdrm finds no `/sys/class/drm` entry of Linux's card.
 - Linux module unload is not supported. Drivers are built in, and initcalls run once at boot.

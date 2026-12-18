@@ -14,6 +14,7 @@
 #define PTE_COPY_ON_WRITE   (1ULL << 10)   /* available bit: private page shared read-only, a write copies it */
 #define PTE_LAZY_FREE       (1ULL << 52)   /* ignored bit: MADV_FREE, reclaim may drop the page while it stays clean */
 #define PTE_SOFTWARE_BITS   (VMM_OWNED_PAGE | PTE_COPY_ON_WRITE)
+#define PTE_MEMORY_TYPE_BITS (VMM_WRITE_THROUGH | VMM_CACHE_DISABLE | VMM_PAT_SMALL)   /* a device page's PAT entry, kept by mprotect */
 #define PAGE_TABLE_SPAN     (VMM_ENTRIES_PER_TABLE * USER_PAGE_SIZE)
 #define HIGH_WATER_SAMPLE_BYTES (1ULL << 20)   /* releases of this size or more record the peak resident set first */
 #define GATHER_PAGE_BATCH   32             /* pages freed per TLB shootdown; 256 bytes of stack */
@@ -66,7 +67,7 @@ static uint64_t protection_to_pte_flags(uint32_t protection) {
 static uint64_t pte_with_protection(uint64_t pte, uint32_t protection) {
     uint64_t flags = protection_to_pte_flags(protection);
     if (pte & PTE_COPY_ON_WRITE) flags &= ~VMM_WRITABLE;
-    return (pte & (VMM_ADDRESS_MASK | PTE_SOFTWARE_BITS | VMM_DIRTY)) | flags;
+    return (pte & (VMM_ADDRESS_MASK | PTE_SOFTWARE_BITS | PTE_MEMORY_TYPE_BITS | VMM_DIRTY)) | flags;
 }
 
 /* Only a caller holding the kernel lock may reclaim, throttle or wait for the OOM killer. */
@@ -1016,7 +1017,8 @@ static int region_fill_page(const fault_context_t *fault, uint64_t *physical_out
     if (region->kind == REGION_FILE_SHARED && operations && operations->page) {
         uint64_t physical = operations->page(region->vnode, (region->file_offset + offset) / USER_PAGE_SIZE);
         if (!physical) return -ENOMEM;
-        *physical_out = physical;
+        *physical_out = physical & VMM_ADDRESS_MASK;
+        *software_bits |= physical & PTE_MEMORY_TYPE_BITS;
         return 0;
     }
     uint64_t file_position = region->file_offset + offset;

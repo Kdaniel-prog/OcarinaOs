@@ -5,17 +5,19 @@
 #include <linux/slab.h>
 #include <linux/file.h>
 #include <asm/set_memory.h>
+#include <drm/drm_cache.h>
 #include "driver_compatibility/linux/kernel_bridge.h"
 #include "driver_compatibility/linux/internal.h"
 
 /* An area's addresses are offsets from here: the user address differs per process and the driver only needs offsets. */
 #define MAPPING_AREA_START (1UL << 32)
 
-/* One mmap: the area the driver set up and the frames it installed, by page index. */
+/* One mmap: the area the driver set up and the frames it installed, by page index, each with its memory type. */
 struct shim_mapping {
     struct vm_area_struct area;
-    struct xarray         frames;          /* page index -> xa_mk_value(pfn) */
+    struct xarray         frames;          /* page index -> xa_mk_value(physical address | _PAGE_CACHE_MASK bits) */
     unsigned long         linear_frame;    /* remap_pfn_range of the whole area: pfn of page 0, or 0 */
+    unsigned long         linear_memory_type;   /* its _PAGE_CACHE_MASK bits */
 };
 
 static struct mm_struct mapping_memory;    /* vm_mm of every area; drivers only check its locks */
@@ -61,11 +63,10 @@ pgprot_t pgprot_writecombine(pgprot_t protection)
     return __pgprot((pgprot_val(protection) & ~_PAGE_CACHE_MASK) | cachemode2protval(_PAGE_CACHE_MODE_WC));
 }
 
-/* The kernel's direct map stays write-back; drivers that map pages write-combined elsewhere need GPU-2 work (see "Known limitations"). */
+/* The direct map stays write-back; flushing the pages leaves no dirty line to overwrite device writes (see "Write-combining"). */
 int set_pages_array_wc(struct page **pages, int count)
 {
-    (void)pages;
-    (void)count;
+    drm_clflush_pages(pages, count);
     return 0;
 }
 
@@ -84,31 +85,38 @@ void vma_set_file(struct vm_area_struct *area, struct file *file)
     fput(file);
 }
 
-static vm_fault_t frame_record(struct vm_area_struct *area, unsigned long address, unsigned long frame)
+static unsigned long memory_type(pgprot_t protection)
+{
+    return pgprot_val(protection) & _PAGE_CACHE_MASK;
+}
+
+static vm_fault_t frame_record(struct vm_area_struct *area, unsigned long address, unsigned long frame,
+                               pgprot_t protection)
 {
     unsigned long index = (address - area->vm_start) >> PAGE_SHIFT;
+    unsigned long entry = (frame << PAGE_SHIFT) | memory_type(protection);
     if (address < area->vm_start || address >= area->vm_end)
         return VM_FAULT_SIGBUS;
-    return xa_is_err(xa_store(&mapping_of(area)->frames, index, xa_mk_value(frame), GFP_KERNEL)) ? VM_FAULT_OOM
+    return xa_is_err(xa_store(&mapping_of(area)->frames, index, xa_mk_value(entry), GFP_KERNEL)) ? VM_FAULT_OOM
                                                                                                 : VM_FAULT_NOPAGE;
 }
 
 vm_fault_t vmf_insert_pfn(struct vm_area_struct *area, unsigned long address, unsigned long frame)
 {
-    return frame_record(area, address, frame);
+    return frame_record(area, address, frame, area->vm_page_prot);
 }
 
 /* A remap of the whole area is one number; smaller ones are recorded page by page. */
 int remap_pfn_range(struct vm_area_struct *area, unsigned long address, unsigned long frame, unsigned long size,
                     pgprot_t protection)
 {
-    (void)protection;
     if (address == area->vm_start && size == area->vm_end - area->vm_start) {
         mapping_of(area)->linear_frame = frame;
+        mapping_of(area)->linear_memory_type = memory_type(protection);
         return 0;
     }
     for (unsigned long offset = 0; offset < size; offset += PAGE_SIZE)
-        if (frame_record(area, address + offset, frame + offset / PAGE_SIZE) != VM_FAULT_NOPAGE)
+        if (frame_record(area, address + offset, frame + offset / PAGE_SIZE, protection) != VM_FAULT_NOPAGE)
             return -ENOMEM;
     return 0;
 }
@@ -153,7 +161,7 @@ int linux_compatibility_file_mmap(void *opaque, unsigned long offset, unsigned l
     return error;
 }
 
-/* The frame behind a page of the mapping, asking the driver's fault handler the first time. */
+/* The frame behind a page of the mapping with its PTE memory-type bits, asking the driver's fault handler the first time. */
 unsigned long linux_compatibility_mapping_page(void *opaque, unsigned long page_index)
 {
     struct shim_mapping *mapping = opaque;
@@ -161,7 +169,7 @@ unsigned long linux_compatibility_mapping_page(void *opaque, unsigned long page_
     if (page_index >= vma_pages(area))
         return 0;
     if (mapping->linear_frame)
-        return (mapping->linear_frame + page_index) << PAGE_SHIFT;
+        return ((mapping->linear_frame + page_index) << PAGE_SHIFT) | mapping->linear_memory_type;
     void *entry = xa_load(&mapping->frames, page_index);
     if (!entry && area->vm_ops && area->vm_ops->fault) {
         struct task_struct *task = linux_compatibility_call_enter();
@@ -175,7 +183,7 @@ unsigned long linux_compatibility_mapping_page(void *opaque, unsigned long page_
             entry = xa_load(&mapping->frames, page_index);
         linux_compatibility_call_leave(task);
     }
-    return entry ? xa_to_value(entry) << PAGE_SHIFT : 0;
+    return entry ? xa_to_value(entry) : 0;
 }
 
 void linux_compatibility_mapping_close(void *opaque)
