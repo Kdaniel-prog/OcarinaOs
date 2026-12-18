@@ -106,7 +106,7 @@ static int request_hook_wake(linux_wait_entry_t *wait, int events) {
 int io_uring_hook_add(io_uring_request_t *request, linux_wait_queue_t *queue) {
     io_uring_hook_t *hook = kmalloc(sizeof(io_uring_hook_t));
     if (!hook) return -ENOMEM;
-    *hook = (io_uring_hook_t){ .wait = { .wake = request_hook_wake }, .queue = queue, .request = request, .next = request->hooks };
+    *hook = (io_uring_hook_t){ .wait = { .wake = request_hook_wake, .needs_kernel_lock = 1 }, .queue = queue, .request = request, .next = request->hooks };
     request->hooks = hook;
     linux_wait_queue_add(queue, &hook->wait);
     return 0;

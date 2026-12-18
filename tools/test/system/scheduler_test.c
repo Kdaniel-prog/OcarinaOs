@@ -13,6 +13,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/auxv.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -205,9 +207,38 @@ static void scaling_check(const char *name, const char *call_name, system_call_t
     report(name, percent >= SCALING_MINIMUM_PERCENT, detail);
 }
 
+/* Each thread's own file, made on its first call; word holds descriptor + 1 (two 16-bit halves for a pipe). */
+static void call_eventfd_round_trip(uint32_t *word) {
+    if (!*word) *word = (uint32_t)eventfd(0, 0) + 1;
+    uint64_t value = 1;
+    if (write((int)*word - 1, &value, sizeof(value)) == sizeof(value)) (void)!read((int)*word - 1, &value, sizeof(value));
+}
+
+static void call_pipe_round_trip(uint32_t *word) {
+    int ends[2];
+    if (!*word && pipe(ends) == 0) *word = (uint32_t)(ends[0] + 1) | (uint32_t)(ends[1] + 1) << 16;
+    char byte = 0;
+    if (write((int)(*word >> 16) - 1, &byte, 1) == 1) (void)!read((int)(*word & 0xFFFF) - 1, &byte, 1);
+}
+
+/* A level-triggered epoll on an eventfd that stays readable: every epoll_wait reports it. */
+static void call_epoll_wait_ready(uint32_t *word) {
+    if (!*word) {
+        int event_fd = eventfd(1, 0), epoll_fd = epoll_create1(0);
+        struct epoll_event interest = { .events = EPOLLIN };
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, event_fd, &interest);
+        *word = (uint32_t)epoll_fd + 1;
+    }
+    struct epoll_event ready;
+    epoll_wait((int)*word - 1, &ready, 1, 0);
+}
+
 static void test_syscall_scaling(void) {
     scaling_check("SYSCALL-SCALING", "gettid", call_gettid);
     scaling_check("FUTEX-SCALING", "futex wake", call_futex_wake);
+    scaling_check("EVENTFD-SCALING", "eventfd write and read", call_eventfd_round_trip);
+    scaling_check("PIPE-SCALING", "pipe write and read", call_pipe_round_trip);
+    scaling_check("EPOLL-SCALING", "epoll_wait", call_epoll_wait_ready);
 }
 
 /* ── Page faults run on every CPU at once: no kernel lock on anonymous memory ── */
@@ -857,6 +888,123 @@ static void test_thermal(void) {
     report("THERMAL", zone && fan && passive, detail);
 }
 
+/* ── Files without the kernel lock stay correct under races ──────────── */
+
+#define PIPE_MESSAGE_BYTES   64
+#define PIPE_MESSAGES        2000
+#define CLOSE_RACE_ROUNDS    20000
+#define EPOLL_WAKE_ROUNDS    2000
+
+static int stress_pipe[2];
+
+/* Each message is the writer's index and sequence number repeated: a split or mixed message shows up as a mismatch. */
+static void *pipe_message_writer(void *argument) {
+    uint8_t writer = (uint8_t)(uintptr_t)argument, message[PIPE_MESSAGE_BYTES];
+    for (int sequence = 0; sequence < PIPE_MESSAGES; sequence++) {
+        for (int index = 0; index < PIPE_MESSAGE_BYTES; index += 2) { message[index] = writer; message[index + 1] = (uint8_t)sequence; }
+        if (write(stress_pipe[1], message, sizeof(message)) != sizeof(message)) return NULL;
+    }
+    return NULL;
+}
+
+static int pipe_messages_intact(void) {
+    if (pipe(stress_pipe) < 0) return 0;
+    pthread_t writers[WORKER_COUNT];
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&writers[index], NULL, pipe_message_writer, (void *)(uintptr_t)index);
+    int next_sequence[WORKER_COUNT] = { 0 }, intact = 1;
+    for (int received = 0; received < WORKER_COUNT * PIPE_MESSAGES && intact; received++) {
+        uint8_t message[PIPE_MESSAGE_BYTES];
+        if (read(stress_pipe[0], message, sizeof(message)) != sizeof(message) || message[0] >= WORKER_COUNT) { intact = 0; break; }
+        for (int index = 0; index < PIPE_MESSAGE_BYTES; index += 2)
+            if (message[index] != message[0] || message[index + 1] != (uint8_t)next_sequence[message[0]]) intact = 0;
+        next_sequence[message[0]]++;
+    }
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(writers[index], NULL);
+    close(stress_pipe[0]);
+    close(stress_pipe[1]);
+    return intact;
+}
+
+static atomic_int close_race_done;
+static atomic_int close_race_bad_results;
+static int close_race_fd;
+
+/* Reads race with the descriptor being closed and replaced: only EBADF, EAGAIN or a full value are allowed. */
+static void *close_race_reader(void *argument) {
+    (void)argument;
+    while (!atomic_load(&close_race_done)) {
+        uint64_t value;
+        ssize_t result = read(close_race_fd, &value, sizeof(value));
+        if (result != sizeof(value) && !(result < 0 && (errno == EBADF || errno == EAGAIN))) atomic_fetch_add(&close_race_bad_results, 1);
+    }
+    return NULL;
+}
+
+static int close_races_survived(void) {
+    close_race_fd = eventfd(1, EFD_NONBLOCK);
+    atomic_store(&close_race_done, 0);
+    atomic_store(&close_race_bad_results, 0);
+    pthread_t reader;
+    pthread_create(&reader, NULL, close_race_reader, NULL);
+    for (int round = 0; round < CLOSE_RACE_ROUNDS; round++) {
+        int replacement = eventfd(1, EFD_NONBLOCK);
+        dup2(replacement, close_race_fd);
+        close(replacement);
+        if (round % 2) close(close_race_fd);
+    }
+    atomic_store(&close_race_done, 1);
+    pthread_join(reader, NULL);
+    close(close_race_fd);
+    return atomic_load(&close_race_bad_results) == 0;
+}
+
+#define EPOLL_WAIT_MILLISECONDS 100
+
+static int epoll_wake_fd, epoll_wait_fd;
+static atomic_int epoll_wakes_seen;
+static atomic_int epoll_writes_done;
+
+/* Blocks in epoll_wait on a level-triggered eventfd, drains it and waits again until the writer is done. */
+static void *epoll_blocking_waiter(void *argument) {
+    (void)argument;
+    struct epoll_event ready;
+    while (!atomic_load(&epoll_writes_done)) {
+        if (epoll_wait(epoll_wait_fd, &ready, 1, EPOLL_WAIT_MILLISECONDS) == 1) atomic_fetch_add(&epoll_wakes_seen, 1);
+        uint64_t value;
+        (void)!read(epoll_wake_fd, &value, sizeof(value));
+    }
+    return NULL;
+}
+
+static int epoll_waiters_woken(void) {
+    epoll_wake_fd = eventfd(0, EFD_NONBLOCK);
+    epoll_wait_fd = epoll_create1(0);
+    struct epoll_event interest = { .events = EPOLLIN };
+    epoll_ctl(epoll_wait_fd, EPOLL_CTL_ADD, epoll_wake_fd, &interest);
+    atomic_store(&epoll_wakes_seen, 0);
+    atomic_store(&epoll_writes_done, 0);
+    pthread_t waiters[WORKER_COUNT];
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&waiters[index], NULL, epoll_blocking_waiter, NULL);
+    for (int round = 0; round < EPOLL_WAKE_ROUNDS; round++) {
+        uint64_t value = 1;
+        (void)!write(epoll_wake_fd, &value, sizeof(value));
+        sched_yield();
+    }
+    atomic_store(&epoll_writes_done, 1);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(waiters[index], NULL);
+    close(epoll_wait_fd);
+    close(epoll_wake_fd);
+    return atomic_load(&epoll_wakes_seen) > 0;
+}
+
+static void test_file_races(void) {
+    int pipe_intact = pipe_messages_intact(), close_survived = close_races_survived(), epoll_woken = epoll_waiters_woken();
+    char detail[160];
+    snprintf(detail, sizeof(detail), "pipe messages from %d writers intact %s, reads racing close and dup2 %s, epoll_wait waiters woken %s",
+             WORKER_COUNT, pipe_intact ? "yes" : "no", close_survived ? "ok" : "wrong", epoll_woken ? "yes" : "no");
+    report("FILE-RACES", pipe_intact && close_survived && epoll_woken, detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_cpu_frequency();
@@ -865,6 +1013,7 @@ int main(int argc, char **argv) {
     test_syscall_scaling();
     test_fault_scaling();
     test_vdso();
+    test_file_races();
     test_affinity();
     test_nice();
     test_sleep();

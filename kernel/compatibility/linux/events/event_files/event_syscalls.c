@@ -23,7 +23,9 @@ extern volatile uint64_t tick_count;
 
 /* ── eventfd ─────────────────────────────────────────────────────────── */
 
+/* lock guards counter; poll reads it without the lock. */
 typedef struct eventfd {
+    spinlock_t         lock;
     uint64_t           counter;
     int                semaphore;
     linux_wait_queue_t queue;
@@ -32,42 +34,75 @@ typedef struct eventfd {
 static int eventfd_poll(open_file_t *file, poll_table_t *table) {
     eventfd_t *event = file->private_data;
     poll_wait(table, &event->queue);
+    uint64_t counter = __atomic_load_n(&event->counter, __ATOMIC_ACQUIRE);
     int ready = 0;
-    if (event->counter) ready |= POLLIN;
-    if (event->counter < EVENTFD_MAXIMUM) ready |= POLLOUT;
+    if (counter) ready |= POLLIN;
+    if (counter < EVENTFD_MAXIMUM) ready |= POLLOUT;
     return ready;
+}
+
+/* The value a read takes, 0 while the counter is empty (another reader may have emptied it). */
+static uint64_t eventfd_take(eventfd_t *event) {
+    uint64_t flags = spinlock_acquire_save(&event->lock);
+    uint64_t value = event->semaphore && event->counter ? 1 : event->counter;
+    __atomic_store_n(&event->counter, event->counter - value, __ATOMIC_RELEASE);
+    spinlock_release_restore(&event->lock, flags);
+    return value;
 }
 
 static int64_t eventfd_read(open_file_t *file, void *buffer, uint64_t count) {
     eventfd_t *event = file->private_data;
     if (count < sizeof(uint64_t)) return -EINVAL;
-    int result = file_wait_ready(file, POLLIN);
-    if (result < 0) return result;
-    uint64_t value = event->semaphore ? 1 : event->counter;
-    event->counter -= value;
+    uint64_t value;
+    while (!(value = eventfd_take(event))) {
+        int result = file_wait_ready(file, POLLIN);
+        if (result < 0) return result;
+    }
     *(uint64_t *)buffer = value;
     linux_wait_queue_wake(&event->queue, POLLOUT);
     return sizeof(uint64_t);
 }
 
+typedef struct eventfd_addition {
+    eventfd_t *event;
+    uint64_t   value;
+} eventfd_addition_t;
+
+static int eventfd_has_room(void *context) {
+    const eventfd_addition_t *addition = context;
+    return EVENTFD_MAXIMUM - __atomic_load_n(&addition->event->counter, __ATOMIC_ACQUIRE) >= addition->value;
+}
+
+static int eventfd_add(const eventfd_addition_t *addition) {
+    eventfd_t *event = addition->event;
+    uint64_t flags = spinlock_acquire_save(&event->lock);
+    int fits = EVENTFD_MAXIMUM - event->counter >= addition->value;
+    if (fits) __atomic_store_n(&event->counter, event->counter + addition->value, __ATOMIC_RELEASE);
+    spinlock_release_restore(&event->lock, flags);
+    return fits;
+}
+
 static int64_t eventfd_write(open_file_t *file, const void *buffer, uint64_t count) {
     eventfd_t *event = file->private_data;
     if (count < sizeof(uint64_t)) return -EINVAL;
-    uint64_t value = *(const uint64_t *)buffer;
-    if (value > EVENTFD_MAXIMUM) return -EINVAL;
-    while (EVENTFD_MAXIMUM - event->counter < value) {
+    eventfd_addition_t addition = { event, *(const uint64_t *)buffer };
+    if (addition.value > EVENTFD_MAXIMUM) return -EINVAL;
+    while (!eventfd_add(&addition)) {
         if (file_nonblocking(file)) return -EAGAIN;
-        if (linux_wait_queue_sleep(&event->queue, 0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
+        if (linux_wait_queue_sleep_unless(&event->queue, 0, eventfd_has_room, &addition) == WAIT_INTERRUPTED) return -ERESTARTSYS;
     }
-    event->counter += value;
-    if (value) linux_wait_queue_wake(&event->queue, POLLIN);
+    if (addition.value) linux_wait_queue_wake(&event->queue, POLLIN);
     return sizeof(uint64_t);
 }
 
-static void private_data_release(open_file_t *file) { kfree(file->private_data); }
+static void eventfd_release(open_file_t *file) {
+    eventfd_t *event = file->private_data;
+    linux_wait_queue_destroy(&event->queue);
+    kfree(event);
+}
 
 static const file_operations_t eventfd_operations = {
-    .read = eventfd_read, .write = eventfd_write, .poll = eventfd_poll, .release = private_data_release,
+    .read = eventfd_read, .write = eventfd_write, .poll = eventfd_poll, .release = eventfd_release, .lock_free = 1,
 };
 
 int open_file_is_eventfd(const open_file_t *file) { return file->operations == &eventfd_operations; }
@@ -75,7 +110,9 @@ int open_file_is_eventfd(const open_file_t *file) { return file->operations == &
 /* Linux eventfd_signal: adds 1 unless the counter is at its maximum. */
 void eventfd_signal(open_file_t *file) {
     eventfd_t *event = file->private_data;
-    if (event->counter < EVENTFD_MAXIMUM) event->counter++;
+    uint64_t flags = spinlock_acquire_save(&event->lock);
+    if (event->counter < EVENTFD_MAXIMUM) __atomic_store_n(&event->counter, event->counter + 1, __ATOMIC_RELEASE);
+    spinlock_release_restore(&event->lock, flags);
     linux_wait_queue_wake(&event->queue, POLLIN);
 }
 
@@ -95,8 +132,10 @@ static int64_t sys_eventfd(uint64_t initial) { return sys_eventfd2(initial, 0); 
 
 /* ── timerfd (10 ms tick resolution) ─────────────────────────────────── */
 
+/* lock (interrupts off: the expiry runs in an interrupt) guards the expiration fields. */
 typedef struct timerfd {
     timer_event_t      timer;            /* first member: expire() gets the timerfd */
+    spinlock_t         lock;
     int                clock;
     uint64_t           expiration_tick;  /* 0 = disarmed */
     uint64_t           interval_ticks;
@@ -108,9 +147,13 @@ typedef struct timerfd {
 static void timerfd_expire(timer_event_t *event) {
     timerfd_t *timer = (timerfd_t *)event;
     linux_wait_queue_wake_deferred(&timer->queue, POLLIN);
-    if (timer->interval_ticks) timer_event_arm(event, event->deadline + timer->interval_ticks * NANOSECONDS_PER_TICK);
+    uint64_t flags = spinlock_acquire_save(&timer->lock);
+    uint64_t interval_ticks = timer->interval_ticks;
+    spinlock_release_restore(&timer->lock, flags);
+    if (interval_ticks) timer_event_arm(event, event->deadline + interval_ticks * NANOSECONDS_PER_TICK);
 }
 
+/* Called with the lock held. */
 static void timerfd_update(timerfd_t *timer) {
     if (!timer->expiration_tick || tick_count < timer->expiration_tick) return;
     if (!timer->interval_ticks) {
@@ -126,8 +169,11 @@ static void timerfd_update(timerfd_t *timer) {
 static int timerfd_poll(open_file_t *file, poll_table_t *table) {
     timerfd_t *timer = file->private_data;
     poll_wait(table, &timer->queue);
+    uint64_t flags = spinlock_acquire_save(&timer->lock);
     timerfd_update(timer);
-    return timer->expirations ? POLLIN : 0;
+    int ready = timer->expirations ? POLLIN : 0;
+    spinlock_release_restore(&timer->lock, flags);
+    return ready;
 }
 
 static void timerfd_release(open_file_t *file) {
@@ -140,15 +186,23 @@ static void timerfd_release(open_file_t *file) {
 static int64_t timerfd_read(open_file_t *file, void *buffer, uint64_t count) {
     timerfd_t *timer = file->private_data;
     if (count < sizeof(uint64_t)) return -EINVAL;
-    int result = file_wait_ready(file, POLLIN);
-    if (result < 0) return result;
-    *(uint64_t *)buffer = timer->expirations;
-    timer->expirations = 0;
-    return sizeof(uint64_t);
+    for (;;) {
+        int result = file_wait_ready(file, POLLIN);
+        if (result < 0) return result;
+        uint64_t flags = spinlock_acquire_save(&timer->lock);
+        timerfd_update(timer);
+        uint64_t expirations = timer->expirations;
+        timer->expirations = 0;
+        spinlock_release_restore(&timer->lock, flags);
+        if (expirations) {
+            *(uint64_t *)buffer = expirations;
+            return sizeof(uint64_t);
+        }
+    }
 }
 
 static const file_operations_t timerfd_operations = {
-    .read = timerfd_read, .poll = timerfd_poll, .release = timerfd_release,
+    .read = timerfd_read, .poll = timerfd_poll, .release = timerfd_release, .lock_free = 1,
 };
 
 static int64_t sys_timerfd_create(uint64_t clock, uint64_t flags) {
@@ -178,9 +232,12 @@ static void ticks_to_timespec(uint64_t ticks, struct timespec *time) {
 }
 
 static void timerfd_current_value(timerfd_t *timer, struct itimerspec *value) {
+    uint64_t flags = spinlock_acquire_save(&timer->lock);
     timerfd_update(timer);
-    ticks_to_timespec(timer->interval_ticks, &value->it_interval);
-    ticks_to_timespec(timer->expiration_tick ? timer->expiration_tick - tick_count : 0, &value->it_value);
+    uint64_t interval_ticks = timer->interval_ticks, expiration_tick = timer->expiration_tick;
+    spinlock_release_restore(&timer->lock, flags);
+    ticks_to_timespec(interval_ticks, &value->it_interval);
+    ticks_to_timespec(expiration_tick ? expiration_tick - tick_count : 0, &value->it_value);
 }
 
 static int timespec_valid(const struct timespec *time) {
@@ -199,12 +256,15 @@ static int64_t sys_timerfd_settime(int64_t fd, uint64_t flags, uint64_t new_addr
     struct itimerspec old_value;
     timerfd_current_value(timer, &old_value);
     timer_event_cancel(&timer->timer);
-    timer->expirations = 0;
-    timer->interval_ticks = linux_timespec_to_ticks(&value.it_interval);
-    if (!value.it_value.tv_sec && !value.it_value.tv_nsec) timer->expiration_tick = 0;
-    else timer->expiration_tick = linux_deadline_from_timespec(&value.it_value, timer->clock,
-                                                               (flags & TFD_TIMER_ABSTIME) != 0);
-    if (timer->expiration_tick) timer_event_arm(&timer->timer, timer->expiration_tick * NANOSECONDS_PER_TICK);
+    uint64_t expiration_tick = 0;
+    if (value.it_value.tv_sec || value.it_value.tv_nsec)
+        expiration_tick = linux_deadline_from_timespec(&value.it_value, timer->clock, (flags & TFD_TIMER_ABSTIME) != 0);
+    uint64_t lock_flags = spinlock_acquire_save(&timer->lock);
+    timer->expirations     = 0;
+    timer->interval_ticks  = linux_timespec_to_ticks(&value.it_interval);
+    timer->expiration_tick = expiration_tick;
+    spinlock_release_restore(&timer->lock, lock_flags);
+    if (expiration_tick) timer_event_arm(&timer->timer, expiration_tick * NANOSECONDS_PER_TICK);
     return old_address ? copy_to_user(old_address, &old_value, sizeof(old_value)) : 0;
 }
 

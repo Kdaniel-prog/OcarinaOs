@@ -17,6 +17,7 @@ typedef struct file_operations {
     int      (*poll)(struct open_file *file, poll_table_t *table);
     int64_t  (*ioctl)(struct open_file *file, uint64_t request, uint64_t argument);
     void     (*release)(struct open_file *file);
+    int        lock_free;   /* read, write and poll take their own locks, not the kernel lock (docs/kernel/scheduler.md, KLOCK-1) */
 } file_operations_t;
 
 typedef struct open_file {
@@ -35,6 +36,7 @@ typedef struct open_file {
 
 /* Growable like Linux fdtable: slots plus bitmaps in one block, see docs/kernel/linux-abi.md ("Descriptor table"). */
 typedef struct fd_table {
+    spinlock_t    lock;                 /* slot changes against lock-free lookups; changes also hold the kernel lock */
     int           reference_count;
     uint32_t      capacity;             /* descriptor slots, a power of two >= FD_TABLE_INITIAL_CAPACITY */
     open_file_t **files;
@@ -70,6 +72,9 @@ int          fd_install_at(fd_table_t *table, int fd, open_file_t *file, int clo
 open_file_t *fd_get(fd_table_t *table, int fd);
 /* fd_get plus a reference, for calls that may sleep while another thread closes fd (Linux fdget). */
 open_file_t *fd_get_reference(fd_table_t *table, int fd);
+/* fd_get_reference on the calling process's table without the kernel lock; takes the kernel lock (until the call
+   returns) when the file's operations are not lock-free. */
+open_file_t *fd_get_call_reference(int fd);
 /* Descriptor table of the calling Linux process, NULL from kernel threads and other personalities. */
 fd_table_t  *fd_table_current(void);
 int          fd_close(fd_table_t *table, int fd);

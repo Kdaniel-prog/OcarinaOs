@@ -80,6 +80,7 @@ typedef struct linux_process {
     uint32_t                exit_uid;          /* real UID of the last thread, for the parent's SIGCHLD and waitid */
     address_space_t        *address_space;
     fd_table_t             *files;
+    spinlock_t              files_lock;        /* keeps files stable for lock-free descriptor lookups (unshare swaps it) */
     struct io_uring_task   *io_uring_task;     /* io_uring requests it submitted; NULL until the first */
     signal_handlers_t      *signal_handlers;
     signal_pending_t        shared_pending;

@@ -4,6 +4,7 @@
 #include "vfs/notify.h"
 #include "compatibility/linux/process/task.h"
 #include "sched/sched.h"
+#include "sched/kernel_lock.h"
 #include "core/log/console.h"
 #include "mm/heap/heap.h"
 #include <stddef.h>
@@ -23,15 +24,18 @@ open_file_t *open_file_create(const file_operations_t *operations, uint32_t stat
     return file;
 }
 
-void open_file_retain(open_file_t *file) { file->reference_count++; }
+void open_file_retain(open_file_t *file) { __atomic_add_fetch(&file->reference_count, 1, __ATOMIC_RELAXED); }
 
+/* The last release tears the file down under the kernel lock: locks, epoll and most drivers still need it. */
 void open_file_release(open_file_t *file) {
-    if (--file->reference_count > 0) return;
+    if (__atomic_sub_fetch(&file->reference_count, 1, __ATOMIC_ACQ_REL) > 0) return;
+    kernel_lock_acquire();
     file_lock_release_description_locks(file);
     if (file->epoll_interests) epoll_forget_file(file);
     if (file->operations && file->operations->release) file->operations->release(file);
     kfree(file->anonymous_name);
     kfree(file);
+    kernel_lock_release();
 }
 
 /* ── Console: stdin/stdout/stderr on the system console (kernel/core/log/console.c) ── */
@@ -224,30 +228,39 @@ static void slot_mark(fd_table_t *table, int fd, int in_use) {
     else table->full_words[word / BITS_PER_WORD] &= ~full_bit;
 }
 
-static void slot_fill(fd_table_t *table, int fd, open_file_t *file, int close_on_exec) {
+static void slot_set(fd_table_t *table, int fd, open_file_t *file) {
+    uint64_t flags = spinlock_acquire_save(&table->lock);
     table->files[fd] = file;
+    spinlock_release_restore(&table->lock, flags);
+}
+
+static void slot_fill(fd_table_t *table, int fd, open_file_t *file, int close_on_exec) {
+    slot_set(table, fd, file);
     slot_mark(table, fd, 1);
     fd_close_on_exec_set(table, fd, close_on_exec);
 }
 
 static void slot_clear(fd_table_t *table, int fd) {
-    table->files[fd] = NULL;
+    slot_set(table, fd, NULL);
     slot_mark(table, fd, 0);
     fd_close_on_exec_set(table, fd, 0);
 }
 
 /* Moves every open descriptor into a new block of capacity slots (all of them must fit). */
 static int table_resize(fd_table_t *table, uint32_t capacity) {
-    fd_table_t resized;
+    fd_table_t resized = { 0 };
     if (storage_allocate(&resized, capacity) < 0) return -ENOMEM;
     for (int fd = fd_next_open(table, 0); fd >= 0; fd = fd_next_open(table, fd + 1))
         slot_fill(&resized, fd, table->files[fd], fd_close_on_exec_get(table, fd));
-    kfree(table->files);
+    open_file_t **previous = table->files;
+    uint64_t flags = spinlock_acquire_save(&table->lock);
     table->capacity           = resized.capacity;
     table->files              = resized.files;
     table->open_bits          = resized.open_bits;
     table->close_on_exec_bits = resized.close_on_exec_bits;
     table->full_words         = resized.full_words;
+    spinlock_release_restore(&table->lock, flags);
+    kfree(previous);
     return 0;
 }
 
@@ -303,6 +316,7 @@ void fd_close_on_exec_set(fd_table_t *table, int fd, int close_on_exec) {
 static fd_table_t *fd_table_allocate(uint32_t capacity) {
     fd_table_t *table = kmalloc(sizeof(fd_table_t));
     if (!table) return NULL;
+    table->lock            = (spinlock_t)SPINLOCK_INITIALIZER;
     table->reference_count = 1;
     if (storage_allocate(table, capacity) < 0) { kfree(table); return NULL; }
     return table;
@@ -370,8 +384,20 @@ open_file_t *fd_get(fd_table_t *table, int fd) {
 }
 
 open_file_t *fd_get_reference(fd_table_t *table, int fd) {
-    open_file_t *file = fd_get(table, fd);
+    if (!table || fd < 0) return NULL;
+    uint64_t flags = spinlock_acquire_save(&table->lock);
+    open_file_t *file = (uint32_t)fd < table->capacity ? table->files[fd] : NULL;
     if (file) open_file_retain(file);
+    spinlock_release_restore(&table->lock, flags);
+    return file;
+}
+
+open_file_t *fd_get_call_reference(int fd) {
+    linux_process_t *process = linux_current_process();
+    uint64_t flags = spinlock_acquire_save(&process->files_lock);
+    open_file_t *file = fd_get_reference(process->files, fd);
+    spinlock_release_restore(&process->files_lock, flags);
+    if (file && !file->operations->lock_free) kernel_lock_acquire();
     return file;
 }
 
@@ -399,7 +425,7 @@ int file_poll(open_file_t *file) {
 static int poll_entry_wake(linux_wait_entry_t *wait, int events) {
     (void)events;
     poll_entry_t *entry = (poll_entry_t *)wait;
-    entry->set->woken = 1;
+    __atomic_store_n(&entry->set->woken, 1, __ATOMIC_RELEASE);
     sched_wake(wait->thread);
     return 1;
 }
@@ -440,11 +466,12 @@ int poll_set_file(poll_set_t *set, open_file_t *file, int register_queues) {
     return file->operations->poll(file, register_queues ? &set->table : NULL);
 }
 
+static int poll_set_take_wake(poll_set_t *set) { return __atomic_exchange_n(&set->woken, 0, __ATOMIC_ACQ_REL); }
+
 int poll_set_sleep(poll_set_t *set, uint64_t deadline_tick) {
-    if (set->woken) { set->woken = 0; return WAIT_WOKEN; }
+    if (poll_set_take_wake(set)) return WAIT_WOKEN;
     int result = linux_sleep(deadline_tick);
-    if (set->woken) { set->woken = 0; return WAIT_WOKEN; }
-    return result;
+    return poll_set_take_wake(set) ? WAIT_WOKEN : result;
 }
 
 static void poll_entry_finish(poll_entry_t *entry) {

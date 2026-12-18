@@ -19,8 +19,9 @@
 
 static fd_table_t *current_files(void) { return linux_current_process()->files; }
 static open_file_t *current_file(int64_t fd) { return fd_get(current_files(), (int)fd); }
-/* For calls that can sleep: the description stays alive if another thread closes fd meanwhile. */
-static open_file_t *current_file_reference(int64_t fd) { return fd_get_reference(current_files(), (int)fd); }
+/* For calls that can sleep: the description stays alive if another thread closes fd meanwhile; takes the kernel lock
+   for files that are not lock-free. */
+static open_file_t *current_file_reference(int64_t fd) { return fd_get_call_reference((int)fd); }
 
 /* ── read / write ────────────────────────────────────────────────────── */
 
@@ -317,8 +318,11 @@ int linux_files_unshare(void) {
     if (process->files->reference_count <= 1) return 0;
     fd_table_t *copy = fd_table_copy(process->files);
     if (!copy) return -ENOMEM;
-    fd_table_release(process->files);
+    fd_table_t *shared = process->files;
+    uint64_t flags = spinlock_acquire_save(&process->files_lock);
     process->files = copy;
+    spinlock_release_restore(&process->files_lock, flags);
+    fd_table_release(shared);
     return 0;
 }
 

@@ -1,6 +1,8 @@
 #include "compatibility/linux/process/task.h"
 #include "mm/heap/heap.h"
 #include "lib/data_structures/balanced_tree.h"
+#include "lib/locks/sleep_lock.h"
+#include "sched/kernel_lock.h"
 #include <stddef.h>
 
 extern volatile uint64_t tick_count;
@@ -43,9 +45,11 @@ int signal_mask_apply_temporary(uint64_t mask_address, uint64_t mask_size) {
     uint64_t mask;
     if (get_user(mask, mask_address) < 0) return -EFAULT;
     linux_thread_t *self = linux_current_thread();
+    kernel_lock_acquire();   /* signal senders pick a thread by its mask under the kernel lock */
     self->saved_blocked_signals = self->blocked_signals;
     self->restore_saved_mask    = 1;
     self->blocked_signals = mask & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+    kernel_lock_release();
     return 0;
 }
 
@@ -53,14 +57,24 @@ int signal_mask_apply_temporary(uint64_t mask_address, uint64_t mask_size) {
 void signal_mask_finish_temporary(int64_t result) {
     linux_thread_t *self = linux_current_thread();
     if (!self->restore_saved_mask || result == -EINTR) return;
+    kernel_lock_acquire();
     self->blocked_signals    = self->saved_blocked_signals;
     self->restore_saved_mask = 0;
+    kernel_lock_release();
 }
 
 /* ── poll ────────────────────────────────────────────────────────────── */
 
+/* Each descriptor is looked up again on every pass and held only while it is polled (the poll set keeps its own references). */
+static int poll_descriptor(poll_set_t *set, int fd, int register_queues) {
+    open_file_t *file = fd_get_call_reference(fd);
+    if (!file) return POLLNVAL;
+    int mask = poll_set_file(set, file, register_queues);
+    open_file_release(file);
+    return mask;
+}
+
 static int64_t do_poll(struct pollfd *descriptors, uint64_t count, uint64_t deadline) {
-    fd_table_t *table = linux_current_process()->files;
     poll_set_t set;
     poll_set_initialize(&set);
     int64_t result;
@@ -71,8 +85,7 @@ static int64_t do_poll(struct pollfd *descriptors, uint64_t count, uint64_t dead
             struct pollfd *entry = &descriptors[index];
             entry->revents = 0;
             if (entry->fd < 0) continue;
-            open_file_t *file = fd_get(table, entry->fd);
-            int mask = file ? poll_set_file(&set, file, pass == 0) : POLLNVAL;
+            int mask = poll_descriptor(&set, entry->fd, pass == 0);
             if (mask & POLLIN)  mask |= POLLRDNORM;
             if (mask & POLLOUT) mask |= POLLWRNORM;
             entry->revents = (int16_t)(mask & (entry->events | POLL_ALWAYS_REPORTED));
@@ -236,8 +249,12 @@ typedef struct epoll_interest {
     struct epoll_interest  *file_previous;
 } epoll_interest_t;
 
+/* mutex: the tree, hooks and scans; ready_lock: the ready list and the flags wake-ups read (docs/kernel/linux-abi.md, "epoll"). */
 typedef struct epoll_instance {
     balanced_tree_t         interests;
+    sleep_lock_t            mutex;
+    spinlock_t              ready_lock;
+    int                     reference_count; /* the epoll file and each teardown waiting for mutex */
     epoll_interest_t       *ready_first;    /* interests whose file woke since they were last reported */
     epoll_interest_t       *ready_last;
     uint64_t                scan;           /* epoll_wait passes over the ready list */
@@ -271,19 +288,21 @@ static void ready_remove(epoll_interest_t *interest) {
     interest->ready = 0;
 }
 
-/* Puts the interest on the ready list and wakes the instance's waiters (nested epolls see POLLIN). */
-static void interest_mark_ready(epoll_interest_t *interest) {
-    if (interest->ready) return;
-    ready_append(interest);
-    linux_wait_queue_wake(&interest->instance->waiters, POLLIN);
+/* Puts the interest on the ready list if events concern it and wakes the instance's waiters (nested epolls see POLLIN). */
+static int interest_mark_ready(epoll_interest_t *interest, uint32_t events) {
+    epoll_instance_t *instance = interest->instance;
+    uint64_t flags = spinlock_acquire_save(&instance->ready_lock);
+    int wanted = !interest->disabled && (events & (interest->events | POLLERR | POLLHUP));
+    int appended = wanted && !interest->ready;
+    if (appended) ready_append(interest);
+    spinlock_release_restore(&instance->ready_lock, flags);
+    if (appended) linux_wait_queue_wake(&instance->waiters, POLLIN);
+    return wanted != 0;
 }
 
-/* Wake-up callback (Linux ep_poll_callback): O(1), so epoll_wait only visits files that woke. */
+/* Wake-up callback (Linux ep_poll_callback): O(1), so epoll_wait only visits files that woke. Runs under the queue lock. */
 static int epoll_hook_wake(linux_wait_entry_t *wait, int events) {
-    epoll_interest_t *interest = ((epoll_hook_t *)wait)->interest;
-    if (interest->disabled || !((uint32_t)events & (interest->events | POLLERR | POLLHUP))) return 0;
-    interest_mark_ready(interest);
-    return 1;
+    return interest_mark_ready(((epoll_hook_t *)wait)->interest, (uint32_t)events);
 }
 
 typedef struct epoll_registration {
@@ -303,6 +322,7 @@ static void epoll_register_queue(poll_table_t *table, linux_wait_queue_t *queue)
     linux_wait_queue_add(queue, &hook->wait);
 }
 
+/* Under the instance mutex and the kernel lock (the file's interest list). */
 static void interest_destroy(epoll_interest_t *interest) {
     epoll_instance_t *instance = interest->instance;
     while (interest->hooks) {
@@ -311,7 +331,9 @@ static void interest_destroy(epoll_interest_t *interest) {
         linux_wait_queue_remove(hook->queue, &hook->wait);
         kfree(hook);
     }
+    uint64_t flags = spinlock_acquire_save(&instance->ready_lock);
     if (interest->ready) ready_remove(interest);
+    spinlock_release_restore(&instance->ready_lock, flags);
     balanced_tree_remove(&instance->interests, &interest->node);
     if (interest->file_previous) interest->file_previous->file_next = interest->file_next;
     else interest->file->epoll_interests = interest->file_next;
@@ -319,38 +341,65 @@ static void interest_destroy(epoll_interest_t *interest) {
     kfree(interest);
 }
 
+static void instance_release(epoll_instance_t *instance) {
+    if (__atomic_sub_fetch(&instance->reference_count, 1, __ATOMIC_ACQ_REL) > 0) return;
+    linux_wait_queue_destroy(&instance->waiters);
+    kfree(instance);
+}
+
+/* Taking an instance's mutex may sleep and drop the kernel lock, so the interest is looked up again once it is held. */
 void epoll_forget_file(open_file_t *file) {
-    while (file->epoll_interests) interest_destroy(file->epoll_interests);
+    epoll_interest_t *interest;
+    while ((interest = file->epoll_interests)) {
+        epoll_instance_t *instance = interest->instance;
+        __atomic_add_fetch(&instance->reference_count, 1, __ATOMIC_RELAXED);
+        sleep_lock_acquire(&instance->mutex);
+        if (file->epoll_interests == interest) interest_destroy(interest);
+        sleep_lock_release(&instance->mutex);
+        instance_release(instance);
+    }
 }
 
 static uint32_t interest_ready_events(const epoll_interest_t *interest) {
-    return (uint32_t)file_poll(interest->file) & (interest->events | POLLERR | POLLHUP);
+    open_file_t *file = interest->file;
+    int locked = !file->operations->lock_free;
+    if (locked) kernel_lock_acquire();
+    uint32_t events = (uint32_t)file_poll(file) & (interest->events | POLLERR | POLLHUP);
+    if (locked) kernel_lock_release();
+    return events;
 }
 
 /* Readable once a file on the ready list really is ready; only the ready list is visited. */
+/* Under the mutex no interest leaves the ready list; wake-ups only append, so the walk sees each one at most once. */
 static int epoll_file_poll(open_file_t *file, poll_table_t *table) {
     epoll_instance_t *instance = file->private_data;
     poll_wait(table, &instance->waiters);
-    for (epoll_interest_t *interest = instance->ready_first; interest; interest = interest->ready_next)
-        if (!interest->disabled && interest_ready_events(interest)) return POLLIN;
-    return 0;
+    sleep_lock_acquire(&instance->mutex);
+    int ready = 0;
+    for (epoll_interest_t *interest = __atomic_load_n(&instance->ready_first, __ATOMIC_ACQUIRE); interest && !ready;
+         interest = __atomic_load_n(&interest->ready_next, __ATOMIC_ACQUIRE))
+        ready = !interest->disabled && interest_ready_events(interest);
+    sleep_lock_release(&instance->mutex);
+    return ready ? POLLIN : 0;
 }
 
 static void epoll_file_release(open_file_t *file) {
     epoll_instance_t *instance = file->private_data;
+    sleep_lock_acquire(&instance->mutex);
     for (balanced_tree_node_t *node; (node = balanced_tree_first(&instance->interests)); )
         interest_destroy((epoll_interest_t *)node);
-    kfree(instance);
+    sleep_lock_release(&instance->mutex);
+    instance_release(instance);
 }
 
-static const file_operations_t epoll_operations = { .poll = epoll_file_poll, .release = epoll_file_release };
+static const file_operations_t epoll_operations = { .poll = epoll_file_poll, .release = epoll_file_release, .lock_free = 1 };
 
 static int64_t sys_epoll_create1(uint64_t flags) {
     if (flags & ~(uint64_t)EPOLL_CLOEXEC) return -EINVAL;
     epoll_instance_t *instance = kmalloc(sizeof(epoll_instance_t));
     open_file_t *file = open_file_create(&epoll_operations, O_RDWR, 0);
     if (!instance || !file) { kfree(instance); kfree(file); return -ENOMEM; }
-    *instance = (epoll_instance_t){ .interests = { .less = interest_less } };
+    *instance = (epoll_instance_t){ .interests = { .less = interest_less }, .mutex = SLEEP_LOCK_INITIALIZER, .reference_count = 1 };
     file->private_data = instance;
     return fd_install(linux_current_process()->files, file, 0, (flags & EPOLL_CLOEXEC) != 0);
 }
@@ -359,7 +408,7 @@ static int64_t sys_epoll_create(int64_t size) { return size <= 0 ? -EINVAL : sys
 
 /* The epoll file behind fd with a reference (epoll_wait sleeps), or NULL with *error set. */
 static open_file_t *epoll_file_from_fd(int64_t fd, int64_t *error) {
-    open_file_t *file = fd_get_reference(linux_current_process()->files, (int)fd);
+    open_file_t *file = fd_get_call_reference((int)fd);
     if (!file) { *error = -EBADF; return NULL; }
     if (file->operations == &epoll_operations) return file;
     open_file_release(file);
@@ -387,7 +436,8 @@ static int epoll_nesting_too_deep(const epoll_instance_t *target, const epoll_in
 
 /* Polls the file after a change; ready files go on the ready list at once. */
 static void interest_check(epoll_interest_t *interest) {
-    if (!interest->disabled && interest_ready_events(interest)) interest_mark_ready(interest);
+    uint32_t events = interest_ready_events(interest);
+    if (events) interest_mark_ready(interest, events);
 }
 
 static int interest_add(epoll_instance_t *instance, int fd, open_file_t *target, const struct epoll_event *event) {
@@ -410,9 +460,11 @@ static int interest_add(epoll_instance_t *instance, int fd, open_file_t *target,
 
 static int interest_modify(epoll_interest_t *interest, const struct epoll_event *event) {
     if ((interest->events | event->events) & EPOLLEXCLUSIVE) return -EINVAL;
+    uint64_t flags = spinlock_acquire_save(&interest->instance->ready_lock);
     interest->events   = event->events;
     interest->data     = event->data;
     interest->disabled = 0;
+    spinlock_release_restore(&interest->instance->ready_lock, flags);
     interest_check(interest);
     return 0;
 }
@@ -435,13 +487,20 @@ static int64_t epoll_control(epoll_instance_t *instance, uint64_t operation, int
     }
 }
 
+static int64_t epoll_control_locked(epoll_instance_t *instance, uint64_t operation, int fd, const struct epoll_event *event) {
+    sleep_lock_acquire(&instance->mutex);
+    int64_t result = epoll_control(instance, operation, fd, event);
+    sleep_lock_release(&instance->mutex);
+    return result;
+}
+
 static int64_t sys_epoll_ctl(int64_t epoll_fd, uint64_t operation, int64_t fd, uint64_t event_address) {
     struct epoll_event event = { 0 };
     if (operation != EPOLL_CTL_DEL && copy_from_user(&event, event_address, sizeof(event)) < 0) return -EFAULT;
     int64_t error = 0;
     open_file_t *file = epoll_file_from_fd(epoll_fd, &error);
     if (!file) return error;
-    int64_t result = epoll_control(file->private_data, operation, (int)fd, &event);
+    int64_t result = epoll_control_locked(file->private_data, operation, (int)fd, &event);
     open_file_release(file);
     return result;
 }
@@ -452,35 +511,60 @@ typedef struct epoll_wait_request {
     uint64_t deadline;
 } epoll_wait_request_t;
 
-/* One pass over the ready list (Linux ep_send_events): level-triggered interests go back to its tail. */
+/* The first ready interest this scan has not put back yet, taken off the list. */
+static epoll_interest_t *ready_take(epoll_instance_t *instance, uint64_t scan) {
+    uint64_t flags = spinlock_acquire_save(&instance->ready_lock);
+    epoll_interest_t *interest = instance->ready_first;
+    if (interest && interest->requeued_scan == scan) interest = NULL;
+    if (interest) {
+        ready_remove(interest);
+        interest->requeued_scan = scan;   /* a wake-up during this scan queues it for the next one */
+    }
+    spinlock_release_restore(&instance->ready_lock, flags);
+    return interest;
+}
+
+/* After a report: one-shot interests are disabled, level-triggered ones (and undelivered ones) go back to the tail. */
+static void ready_settle(epoll_interest_t *interest, int delivered) {
+    uint64_t flags = spinlock_acquire_save(&interest->instance->ready_lock);
+    if (delivered && (interest->events & EPOLLONESHOT)) interest->disabled = 1;
+    else if ((!delivered || !(interest->events & EPOLLET)) && !interest->ready) ready_append(interest);
+    spinlock_release_restore(&interest->instance->ready_lock, flags);
+}
+
+/* One pass over the ready list (Linux ep_send_events), under the instance mutex. */
 static int64_t epoll_scan(epoll_instance_t *instance, const epoll_wait_request_t *request) {
     int64_t ready = 0;
     uint64_t scan = ++instance->scan;
     epoll_interest_t *interest;
-    while (ready < request->maximum && (interest = instance->ready_first) && interest->requeued_scan != scan) {
-        ready_remove(interest);
-        interest->requeued_scan = scan;   /* a wake-up during this scan queues it for the next one */
+    while (ready < request->maximum && (interest = ready_take(instance, scan))) {
         uint32_t reported = interest->disabled ? 0 : interest_ready_events(interest);
         if (!reported) continue;
         struct epoll_event event = { .events = reported, .data = interest->data };
         if (copy_to_user(request->events_address + (uint64_t)ready * sizeof(event), &event, sizeof(event)) < 0) {
-            if (!interest->ready) ready_append(interest);   /* stays pending, like Linux */
+            ready_settle(interest, 0);   /* stays pending, like Linux */
             return ready ? ready : -EFAULT;
         }
         ready++;
-        if (interest->events & EPOLLONESHOT) interest->disabled = 1;
-        else if (!(interest->events & EPOLLET) && !interest->ready) ready_append(interest);
+        ready_settle(interest, 1);
     }
     return ready;
 }
 
+static int instance_has_ready(void *context) {
+    return __atomic_load_n(&((epoll_instance_t *)context)->ready_first, __ATOMIC_ACQUIRE) != NULL;
+}
+
 static int64_t epoll_collect(epoll_instance_t *instance, const epoll_wait_request_t *request) {
     for (;;) {
+        sleep_lock_acquire(&instance->mutex);
         int64_t ready = epoll_scan(instance, request);
+        sleep_lock_release(&instance->mutex);
         if (ready) return ready;
         if (request->deadline && tick_count >= request->deadline) return 0;
-        if (instance->ready_first) continue;
-        if (linux_wait_queue_sleep(&instance->waiters, request->deadline) == WAIT_INTERRUPTED) return -EINTR;
+        if (instance_has_ready(instance)) continue;
+        if (linux_wait_queue_sleep_unless(&instance->waiters, request->deadline, instance_has_ready, instance) == WAIT_INTERRUPTED)
+            return -EINTR;
     }
 }
 

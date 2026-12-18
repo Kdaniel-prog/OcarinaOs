@@ -15,6 +15,13 @@ static uint8_t syscall_lock_free[SYSCALL_MAX];
 
 /* Calls that run without the kernel lock; each one's own locking is listed in docs/kernel/scheduler.md ("Lock-free system calls"). */
 static const uint16_t lock_free_syscalls[] = {
+    0,   /* read */
+    1,   /* write */
+    7,   /* poll */
+    17,  /* pread64 */
+    18,  /* pwrite64 */
+    19,  /* readv */
+    20,  /* writev */
     24,  /* sched_yield */
     35,  /* nanosleep */
     39,  /* getpid */
@@ -25,8 +32,12 @@ static const uint16_t lock_free_syscalls[] = {
     228, /* clock_gettime */
     229, /* clock_getres */
     230, /* clock_nanosleep */
+    232, /* epoll_wait */
+    271, /* ppoll */
     273, /* set_robust_list */
+    281, /* epoll_pwait */
     309, /* getcpu */
+    441, /* epoll_pwait2 */
     449, /* futex_waitv */
 };
 
