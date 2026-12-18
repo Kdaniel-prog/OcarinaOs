@@ -62,7 +62,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/hal/platform/time/pit.c \
             kernel/hal/cpu/gdt.c \
             kernel/drivers/wifi/wifi.c \
-            kernel/drivers/bluetooth/bluetooth.c \
             kernel/drivers/network/network_driver.c \
             kernel/drivers/audio/alsa/sound_card.c \
             kernel/drivers/audio/alsa/sound_pcm.c \
@@ -147,6 +146,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/compatibility/linux/network/socket_syscalls.c \
             kernel/compatibility/linux/network/inet/inet_socket.c \
             kernel/compatibility/linux/network/netlink/netlink_socket.c kernel/compatibility/linux/network/netlink/rtnetlink_ipv6.c kernel/compatibility/linux/network/netlink/generic_netlink.c kernel/compatibility/linux/network/netlink/firewall_netlink.c kernel/compatibility/linux/network/packet/packet_socket.c \
+            kernel/compatibility/linux/network/driver_socket/driver_socket.c \
             kernel/compatibility/linux/network/inet/tcp_socket.c \
             kernel/compatibility/linux/network/network_ioctl.c \
             kernel/compatibility/linux/system/system_syscalls.c \
@@ -240,7 +240,7 @@ ASM_SRCS := kernel/sched/context_switch.asm \
 LINUX_COMPATIBILITY_DIRECTORY := kernel/driver_compatibility/linux
 LINUX_COMPATIBILITY_LIBRARY   := $(LINUX_COMPATIBILITY_DIRECTORY)/linux_compatibility.a
 # The default kernel links only the bridge's archive; nothing pulls it in until the opt-in build adds the shim.
-LINUX_COMPATIBILITY_OBJECTS := $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge.o
+LINUX_COMPATIBILITY_OBJECTS := $(addprefix $(LINUX_COMPATIBILITY_DIRECTORY)/, kernel_bridge.o device_bridge.o character_device_bridge.o)
 
 # Linux code needs GNU C and Linux's own code-generation flags (the rest is in upstream/upstream.mk).
 LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \

@@ -208,3 +208,20 @@ void kfree_const(const void *pointer)
 {
     kfree(pointer);
 }
+
+void *memscan(void *area, int value, size_t size)
+{
+    unsigned char *byte = area;
+    while (size && *byte != (unsigned char)value) {
+        byte++;
+        size--;
+    }
+    return byte;
+}
+
+void memcpy_and_pad(void *destination, size_t destination_length, const void *source, size_t count, int pad)
+{
+    size_t copied = min(count, destination_length);
+    memcpy(destination, source, copied);
+    memset((char *)destination + copied, pad, destination_length - copied);
+}

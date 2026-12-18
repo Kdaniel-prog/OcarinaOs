@@ -57,10 +57,14 @@ void         *linux_compatibility_thread_current(void);
 /* The Linux task the calling thread runs as, NULL for a kernel thread that never entered Linux code. */
 void         *linux_compatibility_thread_task(void);
 void          linux_compatibility_thread_set_task(void *task);
-/* Sleeps until woken or until tick wake_tick (0 = none); the kernel lock is dropped meanwhile, so other Linux code runs. */
+/* Sleeps until woken or until tick wake_tick (0 = none); callers drop the shim lock first, so other Linux code runs. */
 void          linux_compatibility_thread_block(unsigned long wake_tick);
 void          linux_compatibility_thread_wake(void *thread);
 void          linux_compatibility_thread_yield(void);
+/* The shim lock: held by every thread while it runs Linux code, dropped while it sleeps (docs/drivers/linux-driver-compatibility.md). */
+void          linux_compatibility_lock_acquire(void);
+void          linux_compatibility_lock_release(void);
+int           linux_compatibility_lock_held(void);
 /* Nice value -20..19 of a thread (EEVDF weight; there are no real-time classes). */
 void          linux_compatibility_thread_set_nice(void *thread, int nice);
 

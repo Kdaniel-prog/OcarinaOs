@@ -14,6 +14,7 @@
 #include "hal/cpu/spinlock.h"
 #include "sched/sched.h"
 #include "sched/process.h"
+#include "lib/locks/sleep_lock.h"
 #include "vfs/vfs.h"
 #include "net/core/network_interface.h"
 #include "compatibility/linux/network/netlink/generic_netlink.h"
@@ -219,6 +220,21 @@ void linux_compatibility_thread_yield(void) {
     sched_yield();
 }
 
+static sleep_lock_t linux_lock = SLEEP_LOCK_INITIALIZER;
+static thread_t    *linux_lock_owner;   /* written only by the owner, so a thread reading itself here is exact */
+
+void linux_compatibility_lock_acquire(void) {
+    sleep_lock_acquire(&linux_lock);
+    __atomic_store_n(&linux_lock_owner, sched_current(), __ATOMIC_RELAXED);
+}
+
+void linux_compatibility_lock_release(void) {
+    __atomic_store_n(&linux_lock_owner, NULL, __ATOMIC_RELAXED);
+    sleep_lock_release(&linux_lock);
+}
+
+int linux_compatibility_lock_held(void) { return __atomic_load_n(&linux_lock_owner, __ATOMIC_RELAXED) == sched_current(); }
+
 void linux_compatibility_thread_set_nice(void *thread, int nice) {
     sched_set_nice(thread, nice);
 }
@@ -269,7 +285,7 @@ static void linux_interrupt_set_intx_disable(int index, int disabled) {
     pci_configuration_write16(device, PCI_OFFSET_COMMAND_REGISTER, command);
 }
 
-/* The Linux handler needs the kernel lock, so it runs later on the shim's event thread; a level-triggered INTx is quieted meanwhile. */
+/* The Linux handler needs the shim lock, so it runs later on the shim's event thread; a level-triggered INTx is quieted meanwhile. */
 static void linux_interrupt_dispatch(void *slot) {
     linux_interrupt_t *interrupt = slot;
     int index = (int)(interrupt - linux_interrupts);

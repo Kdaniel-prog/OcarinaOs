@@ -29,6 +29,8 @@ typedef struct socket_message {
     uint64_t            control_capacity;
     uint64_t            control_length;     /* receive: bytes of ancillary data written */
     int32_t             flags;              /* receive: MSG_TRUNC, MSG_CTRUNC for msg_flags */
+    const uint8_t      *send_control;       /* send: kernel copy of the ancillary data, NULL = none */
+    uint64_t            send_control_length;
 } socket_message_t;
 
 /* One setsockopt or getsockopt call with a kernel copy of the value; get_option shrinks length to the bytes written. */

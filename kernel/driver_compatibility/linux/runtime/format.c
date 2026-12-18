@@ -120,18 +120,19 @@ static void output_pointer(struct output *output, const char **format, void *poi
     }
     if (*extension == 'M' && pointer) {
         const u8 *address = pointer;
+        bool reversed = extension[1] == 'R';   // %pMR: Bluetooth addresses are stored little-endian
         struct conversion byte_conversion = { FLAG_ZERO_PAD, 2, -1 };
         for (int index = 0; index < ETH_ALEN; index++) {
             if (index)
                 output_character(output, ':');
-            output_number(output, address[index], false, 16, false, &byte_conversion);
+            output_number(output, address[reversed ? ETH_ALEN - 1 - index : index], false, 16, false, &byte_conversion);
         }
+        *format = extension + reversed;
+        return;
     }
     while ((*extension >= 'a' && *extension <= 'z') || (*extension >= 'A' && *extension <= 'Z'))
         extension++;
     *format = extension - 1;
-    if (extension[-1] == 'M' && pointer)
-        return;
     conversion->flags |= FLAG_ALTERNATE;
     output_number(output, (unsigned long)pointer, false, 16, false, conversion);
 }
@@ -266,6 +267,21 @@ char *kvasprintf(gfp_t flags, const char *format, va_list arguments)
     if (text)
         vsnprintf(text, length + 1, format, arguments);
     return text;
+}
+
+/* A constant format (or a bare "%s") gives back the constant string itself (kfree_const tells them apart). */
+const char *kvasprintf_const(gfp_t flags, const char *format, va_list arguments)
+{
+    if (!strchr(format, '%'))
+        return kstrdup_const(format, flags);
+    if (!strcmp(format, "%s"))
+        return kstrdup_const(va_arg(arguments, const char *), flags);
+    return kvasprintf(flags, format, arguments);
+}
+
+int vsprintf(char *buffer, const char *format, va_list arguments)
+{
+    return vsnprintf(buffer, INT_MAX, format, arguments);
 }
 
 char *kasprintf(gfp_t flags, const char *format, ...)
