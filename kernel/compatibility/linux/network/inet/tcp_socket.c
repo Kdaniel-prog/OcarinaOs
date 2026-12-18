@@ -1,6 +1,7 @@
 /* kernel/compatibility/linux/network/inet/tcp_socket.c — AF_INET and AF_INET6 SOCK_STREAM sockets on kernel/net/tcp (see docs/kernel/linux-abi.md, "Sockets"). */
 #include "inet_socket.h"
 #include "net/tcp/tcp.h"
+#include "net/core/network_lock.h"
 #include "mm/heap/heap.h"
 
 #define TCP_NODELAY        1
@@ -71,10 +72,7 @@ static int ready_accept(open_file_t *file) {
 }
 
 /* The same mask Linux tcp_poll computes. */
-static int tcp_poll(open_file_t *file, poll_table_t *table) {
-    tcp_socket_t *socket = file->private_data;
-    poll_wait(table, &socket->common.queue);
-    tcp_connection_t *connection = socket->connection;
+static int poll_mask(tcp_connection_t *connection) {
     tcp_state_t state = tcp_state(connection);
     if (state == TCP_LISTEN) return tcp_accept_pending(connection) ? POLLIN | POLLRDNORM : 0;
     int mask = 0;
@@ -86,6 +84,15 @@ static int tcp_poll(open_file_t *file, poll_table_t *table) {
     if (tcp_readable_bytes(connection)) mask |= POLLIN | POLLRDNORM;
     if (tcp_send_shut_down(connection) || tcp_send_space(connection) >= (int)(tcp_send_buffer(connection) / 3))
         mask |= POLLOUT | POLLWRNORM;
+    return mask;
+}
+
+static int tcp_poll(open_file_t *file, poll_table_t *table) {
+    tcp_socket_t *socket = file->private_data;
+    poll_wait(table, &socket->common.queue);
+    network_lock_acquire();
+    int mask = poll_mask(socket->connection);
+    network_lock_release();
     return mask;
 }
 
@@ -176,10 +183,7 @@ static int64_t tcp_socket_send(open_file_t *file, socket_message_t *message, int
         int64_t sent = tcp_send(connection, &(tcp_buffer_t){ gather, message, total, length - total });
         if (sent < 0) {
             if (total) return (int64_t)total;
-            if (sent == -EPIPE && !(flags & MSG_NOSIGNAL)) {
-                signal_information_t information = { .code = SI_USER, .sender_pid = linux_pid(linux_current_process()) };
-                signal_send_thread(linux_current_thread(), SIGPIPE, &information);
-            }
+            if (sent == -EPIPE && !(flags & MSG_NOSIGNAL)) socket_broken_pipe();
             return sent;
         }
         total += (uint64_t)sent;
@@ -326,29 +330,34 @@ static int64_t tcp_socket_get_option(open_file_t *file, socket_option_t *option)
 static int64_t tcp_socket_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
     tcp_socket_t *socket = file->private_data;
     if (request == FIONREAD) {
-        if (tcp_state(socket->connection) == TCP_LISTEN) return -EINVAL;
-        return put_user((int32_t)tcp_readable_bytes(socket->connection), argument);
+        network_lock_acquire();
+        int listening = tcp_state(socket->connection) == TCP_LISTEN;
+        int32_t readable = (int32_t)tcp_readable_bytes(socket->connection);
+        network_lock_release();
+        return listening ? -EINVAL : put_user(readable, argument);
     }
     return network_interface_ioctl(request, argument);
 }
 
 static void tcp_socket_release(open_file_t *file) {
     tcp_socket_t *socket = file->private_data;
+    network_lock_acquire();
     tcp_set_wait_queue(socket->connection, NULL);
     tcp_close(socket->connection);
     tcp_connection_release(socket->connection);
+    network_lock_release();
     kfree(socket);
 }
 
 static const socket_family_operations_t tcp_family = {
     .bind = tcp_socket_bind, .connect = tcp_socket_connect, .listen = tcp_socket_listen, .accept = tcp_socket_accept,
     .send = tcp_socket_send, .receive = tcp_socket_receive, .shutdown = tcp_socket_shutdown, .name = tcp_socket_name,
-    .set_option = tcp_socket_set_option, .get_option = tcp_socket_get_option,
+    .set_option = tcp_socket_set_option, .get_option = tcp_socket_get_option, .network_stack = 1,
 };
 
 static const file_operations_t tcp_operations = {
     .read = socket_file_read, .write = socket_file_write, .poll = tcp_poll, .ioctl = tcp_socket_ioctl,
-    .release = tcp_socket_release,
+    .release = tcp_socket_release, .lock_free = 1,
 };
 
 int tcp_socket_create(int ipv6, uint32_t status_flags, open_file_t **file) {

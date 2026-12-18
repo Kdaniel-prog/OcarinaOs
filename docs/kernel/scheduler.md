@@ -67,7 +67,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64` | the descriptor lookup ("Files without the kernel lock"); then the file's own lock, or the kernel lock for a file whose operations are not `lock_free` |
 | `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set under the kernel lock |
 | `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
-| `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex (linux-abi.md, "Sockets"). Other socket families take the kernel lock |
+| `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex, or the network stack's lock for AF_INET, AF_INET6 and AF_PACKET (network-stack.md, "Locking"). Netlink sockets take the kernel lock |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
@@ -111,10 +111,12 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    copy-on-write and device-memory page faults run without the kernel lock on every CPU at once; step 10 checks that 4
    threads fault at least twice the pages per second of one (`OCARINA-SCHED-FAULT-SCALING`). `mmap` and the other
    calls that change the region tree still take the kernel lock too, until stage 5 makes the fd table safe.
-5. Files: a lock per fd table; pipes, eventfd, epoll, timerfd and sockets get a lock each. 🟡 Done: wait-queue
-   locks, the descriptor lookup, pipes, eventfd, timerfd, epoll, AF_UNIX sockets ("Files without the kernel lock");
-   `close` and `dup`; step 10 checks that 4 threads make at least 2.5 times the round trips of one for each (1.5 for
-   `dup` and `close`, which share one table lock as on Linux). Left: AF_INET sockets, which need the network stack's own lock first.
+5. ✅ Files: a lock per fd table; pipes, eventfd, epoll, timerfd and sockets get a lock each: wait-queue locks, the
+   descriptor lookup, pipes, eventfd, timerfd, epoll, AF_UNIX sockets ("Files without the kernel lock"), `close` and
+   `dup`; step 10 checks that 4 threads make at least 2.5 times the round trips of one for each (1.5 for `dup` and
+   `close`, which share one table lock as on Linux). The network stack has its own lock (network-stack.md, "Locking"),
+   so AF_INET, AF_INET6 and AF_PACKET sockets are `lock_free`; `OCARINA-SCHED-INET-RACES` checks loopback TCP and UDP
+   from 4 threads. Netlink sockets stay on the kernel lock until stage 7 (they reach the Wi-Fi shim).
 6. The VFS and the file systems: dentry cache, vnodes, mounts and the page cache.
 7. Device files: DRM, ALSA and evdev ioctls.
 8. Processes and signals: fork, exec, exit, wait and signal delivery; then the kernel lock is deleted.

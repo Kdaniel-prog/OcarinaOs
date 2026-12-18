@@ -1,6 +1,7 @@
 /* kernel/compatibility/linux/network/network_ioctl.c — SIOCGIF* and SIOCSIF* interface ioctls on any socket (see docs/kernel/linux-abi.md, "Sockets"). */
 #include "socket.h"
 #include "net/core/network_interface.h"
+#include "net/core/network_lock.h"
 #include <stddef.h>
 
 /* linux/sockios.h */
@@ -47,25 +48,34 @@ static uint8_t classful_prefix(ip4_t address) {
     return (host >> 31) == 0 ? 8 : (host >> 30) == 2 ? 16 : 24;
 }
 
-static int64_t interface_configuration(uint64_t argument) {
-    struct interface_configuration configuration;
-    if (copy_from_user(&configuration, argument, sizeof(configuration)) < 0) return -EFAULT;
-    int32_t used = 0;
+static int64_t interface_configuration_fill(const struct interface_configuration *configuration, int32_t *used) {
     for (int position = 0; position < network_interface_count(); position++) {
         network_interface_t *interface = network_interface_at(position);
         if (!interface->has_address) continue;
-        if (configuration.buffer) {
-            if (used + (int32_t)sizeof(struct interface_request) > configuration.length) break;
+        if (configuration->buffer) {
+            if (*used + (int32_t)sizeof(struct interface_request) > configuration->length) break;
             struct interface_request request;
             memory_set(&request, 0, sizeof(request));
             memory_copy(request.name, interface->name, NETWORK_INTERFACE_NAME_LENGTH);
             write_address(&request, interface->ipv4.address);
-            if (copy_to_user(configuration.buffer + (uint64_t)used, &request, sizeof(request)) < 0) return -EFAULT;
+            if (copy_to_user(configuration->buffer + (uint64_t)*used, &request, sizeof(request)) < 0) return -EFAULT;
         }
-        used += (int32_t)sizeof(struct interface_request);
+        *used += (int32_t)sizeof(struct interface_request);
     }
+    return 0;
+}
+
+static int64_t interface_configuration(uint64_t argument) {
+    struct interface_configuration configuration;
+    if (copy_from_user(&configuration, argument, sizeof(configuration)) < 0) return -EFAULT;
+    int32_t used = 0;
+    network_lock_acquire();
+    int64_t result = interface_configuration_fill(&configuration, &used);
+    network_lock_release();
+    if (result < 0) return result;
     return put_user(used, argument + offsetof(struct interface_configuration, length));
 }
+
 
 /* SIOCSIF*: root only, as Linux requires CAP_NET_ADMIN. */
 static int64_t interface_request_set(network_interface_t *interface, uint64_t request_number, const struct interface_request *request) {
@@ -138,10 +148,12 @@ int64_t network_interface_ioctl(uint64_t request_number, uint64_t argument) {
     struct interface_request request;
     if (copy_from_user(&request, argument, sizeof(request)) < 0) return -EFAULT;
     request.name[NETWORK_INTERFACE_NAME_LENGTH - 1] = '\0';
+    network_lock_acquire();
     network_interface_t *interface = request_number == SIOCGIFNAME ? network_interface_find(request.integer)
                                                                    : network_interface_find_by_name(request.name);
-    if (!interface) return -ENODEV;
-    if (setting) return interface_request_set(interface, request_number, &request);
-    int64_t result = interface_request_get(interface, request_number, &request);
-    return result < 0 ? result : copy_to_user(argument, &request, sizeof(request));
+    int64_t result = !interface ? -ENODEV : setting ? interface_request_set(interface, request_number, &request)
+                                                    : interface_request_get(interface, request_number, &request);
+    network_lock_release();
+    if (result < 0 || setting) return result;
+    return copy_to_user(argument, &request, sizeof(request));
 }

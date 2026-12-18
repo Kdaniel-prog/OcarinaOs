@@ -9,7 +9,7 @@ POLL_INTERVAL_SECONDS=0.3
 TERMINATE_GRACE_SECONDS=10   # a process that ignores SIGTERM this long is killed with SIGKILL and its step fails
 SLOT_COUNT=${OCARINA_TEST_SLOTS:-2}
 EXCLUSIVE_LOCK=$HOME/.ocarina-test-exclusive.lock
-CRASH_PATTERN='\[EXCEPTION\]|PANIC|Kernel panic'   # a CPU exception, a Linux-shim panic or a kernel panic
+CRASH_PATTERN='\[EXCEPTION\]|PANIC|Kernel panic|network lock not held'   # a CPU exception, a panic, or the network stack entered without its lock
 
 # HARDWARE: the check needs a physical device QEMU cannot provide (a real GPU); it is neither passed nor failed.
 report() {                # report <PASS|FAIL|SKIP|HARDWARE> <name>

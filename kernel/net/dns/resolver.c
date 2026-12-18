@@ -4,6 +4,7 @@
 #include "net/core/network_timer.h"
 #include "vfs/vfs.h"
 #include "vfs/cache/dentry.h"
+#include "sched/kernel_lock.h"
 
 #define RESOLVER_CONFIGURATION    "/etc/resolv.conf"
 #define RESOLVER_ENTRIES_MAXIMUM  16    /* bounded: an interface and source per entry */
@@ -24,7 +25,7 @@ static resolver_entry_t entries[RESOLVER_ENTRIES_MAXIMUM];
 static network_timer_t expiry_timer;
 static int expiry_timer_ready;
 
-void network_write_file_atomically(const char *path, const char *temporary_path, const char *text, uint32_t length) {
+static void write_file_atomically(const char *path, const char *temporary_path, const char *text, uint32_t length) {
     vfs_unlink(temporary_path, 0);
     dentry_t *file;
     if (vfs_create(temporary_path, VFS_TYPE_REG | 0644, &file) < 0) return;
@@ -32,6 +33,13 @@ void network_write_file_atomically(const char *path, const char *temporary_path,
     dentry_release(file);
     if (written) vfs_rename(temporary_path, path);
     else vfs_unlink(temporary_path, 0);
+}
+
+/* The VFS still needs the kernel lock (KLOCK-1 stage 6), and frames may be processed without it. */
+void network_write_file_atomically(const char *path, const char *temporary_path, const char *text, uint32_t length) {
+    kernel_lock_acquire();
+    write_file_atomically(path, temporary_path, text, length);
+    kernel_lock_release();
 }
 
 static uint32_t append_text(char *buffer, uint32_t used, const char *text) {
