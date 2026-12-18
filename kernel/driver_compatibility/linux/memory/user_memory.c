@@ -51,13 +51,7 @@ int linux_compatibility_user_write(unsigned long user_destination, unsigned long
     "mov %rcx, %rdi; mov $" #size ", %esi; mov %rax, %rdx; call linux_compatibility_user_write;" \
     "mov %eax, %ecx; add $8, %rsp; pop %rdx; pop %rax;" USER_ACCESS_RESTORE "ret\n"
 
-asm(".text\n"
-    GET_USER("__get_user_1", 1) GET_USER("__get_user_2", 2) GET_USER("__get_user_4", 4) GET_USER("__get_user_8", 8)
-    GET_USER("__get_user_nocheck_1", 1) GET_USER("__get_user_nocheck_2", 2)
-    GET_USER("__get_user_nocheck_4", 4) GET_USER("__get_user_nocheck_8", 8)
-    PUT_USER("__put_user_1", 1) PUT_USER("__put_user_2", 2) PUT_USER("__put_user_4", 4) PUT_USER("__put_user_8", 8)
-    PUT_USER("__put_user_nocheck_1", 1) PUT_USER("__put_user_nocheck_2", 2)
-    PUT_USER("__put_user_nocheck_4", 4) PUT_USER("__put_user_nocheck_8", 8));
+asm(".text\n" GET_USER("__get_user_4", 4) PUT_USER("__put_user_4", 4) PUT_USER("__put_user_8", 8));   // the sizes linked code uses
 
 long strncpy_from_user(char *destination, const char __user *source, long count)
 {

@@ -98,24 +98,6 @@ vm_fault_t vmf_insert_pfn(struct vm_area_struct *area, unsigned long address, un
     return frame_record(area, address, frame);
 }
 
-/* The protection's cache mode is the driver's wish; user pages are mapped write-back (see "Known limitations"). */
-vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *area, unsigned long address, unsigned long frame, pgprot_t protection)
-{
-    (void)protection;
-    return frame_record(area, address, frame);
-}
-
-vm_fault_t vmf_insert_mixed(struct vm_area_struct *area, unsigned long address, unsigned long frame)
-{
-    return frame_record(area, address, frame);
-}
-
-int vm_insert_page(struct vm_area_struct *area, unsigned long address, struct page *page)
-{
-    vm_fault_t result = frame_record(area, address, page_to_pfn(page));
-    return result == VM_FAULT_NOPAGE ? 0 : result == VM_FAULT_OOM ? -ENOMEM : -EFAULT;
-}
-
 /* A remap of the whole area is one number; smaller ones are recorded page by page. */
 int remap_pfn_range(struct vm_area_struct *area, unsigned long address, unsigned long frame, unsigned long size,
                     pgprot_t protection)
