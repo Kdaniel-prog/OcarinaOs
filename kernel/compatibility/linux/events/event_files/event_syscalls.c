@@ -1,6 +1,7 @@
 #include "compatibility/linux/process/task.h"
 #include "mm/heap/heap.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
+#include "vfs/vfs_lock.h"
 #include "sched/timer.h"
 #include <stddef.h>
 
@@ -302,7 +303,7 @@ static int64_t sys_memfd_create(uint64_t name_address, uint64_t flags) {
 }
 
 /* Linux memfd_add_seals: on a file open for writing, before F_SEAL_SEAL; F_SEAL_WRITE needs no writable shared mapping. */
-int64_t memfd_add_seals(open_file_t *file, uint32_t seals) {
+static int64_t seals_add(open_file_t *file, uint32_t seals) {
     vnode_t *vnode = file->vnode;
     if (!vnode || !(vnode->flags & VNODE_FLAG_SEALABLE) || (seals & ~(uint32_t)VNODE_SEALS_ALL)) return -EINVAL;
     if ((file->status_flags & O_ACCMODE) == O_RDONLY) return -EPERM;
@@ -312,6 +313,14 @@ int64_t memfd_add_seals(open_file_t *file, uint32_t seals) {
     if ((seals & VNODE_SEAL_WRITE) && !(vnode->seals & VNODE_SEAL_WRITE) && vnode->writable_mappings) return -EBUSY;
     vnode->seals |= (uint8_t)seals;
     return 0;
+}
+
+/* Writes to a memfd check its seals under the VFS lock (ramfs), so seals change under it too. */
+int64_t memfd_add_seals(open_file_t *file, uint32_t seals) {
+    vfs_lock_acquire();
+    int64_t result = seals_add(file, seals);
+    vfs_lock_release();
+    return result;
 }
 
 int64_t memfd_get_seals(open_file_t *file) {

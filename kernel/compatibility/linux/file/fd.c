@@ -2,6 +2,7 @@
 #include "compatibility/linux/file/access/file_lock.h"
 #include "vfs/cache/dentry.h"
 #include "vfs/notify.h"
+#include "vfs/vfs_lock.h"
 #include "compatibility/linux/process/task.h"
 #include "sched/sched.h"
 #include "sched/kernel_lock.h"
@@ -126,16 +127,35 @@ static int64_t vnode_file_write(open_file_t *file, const void *buffer, uint64_t 
     return result;
 }
 
+/* Files of a lock_free filesystem: the VFS lock keeps the shared position and the data in step (Linux f_pos_lock). */
+static int64_t locked_vnode_file_read(open_file_t *file, void *buffer, uint64_t count) {
+    vfs_lock_acquire();
+    int64_t result = vnode_file_read(file, buffer, count);
+    vfs_lock_release();
+    return result;
+}
+
+static int64_t locked_vnode_file_write(open_file_t *file, const void *buffer, uint64_t count) {
+    vfs_lock_acquire();
+    int64_t result = vnode_file_write(file, buffer, count);
+    vfs_lock_release();
+    return result;
+}
+
 static int vnode_file_poll(open_file_t *file, poll_table_t *table) {
     vnode_t *vn = file->vnode;
-    if (vn->ops && vn->ops->poll) return vn->ops->poll(vn, POLLIN | POLLOUT, table);
-    return POLLIN | POLLOUT;
+    if (!vn->ops || !vn->ops->poll) return POLLIN | POLLOUT;
+    int kernel = vfs_operation_begin(vn);
+    int result = vn->ops->poll(vn, POLLIN | POLLOUT, table);
+    vfs_operation_end(kernel);
+    return result;
 }
 
 static int64_t vnode_file_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
     vnode_t *vn = file->vnode;
     return (vn->ops && vn->ops->ioctl) ? vn->ops->ioctl(vn, request, argument) : -ENOTTY;
 }
+
 void vnode_file_release(open_file_t *file) {
     vnode_t *vnode = file->vnode;
     if (vnode->ops && vnode->ops->close && !(file->status_flags & O_PATH)) vnode->ops->close(vnode, file);
@@ -149,12 +169,20 @@ static const file_operations_t vnode_file_operations = {
     .ioctl = vnode_file_ioctl, .release = vnode_file_release,
 };
 
+static const file_operations_t lock_free_vnode_file_operations = {
+    .read = locked_vnode_file_read, .write = locked_vnode_file_write, .poll = vnode_file_poll,
+    .ioctl = vnode_file_ioctl, .release = vnode_file_release, .lock_free = 1,
+};
+
 /* New open file description on vnode; the driver's open runs here and its error goes back to the caller. */
 static int open_file_attach(vnode_t *vnode, uint32_t status_flags, open_file_t **out) {
-    open_file_t *file = open_file_create(&vnode_file_operations, status_flags, vnode->type);
+    const file_operations_t *operations = vnode->ops && vnode->ops->lock_free ? &lock_free_vnode_file_operations : &vnode_file_operations;
+    open_file_t *file = open_file_create(operations, status_flags, vnode->type);
     if (!file) return -ENOMEM;
     if (vnode->ops && vnode->ops->open && !(status_flags & O_PATH)) {   /* O_PATH opens never reach the driver */
+        int kernel = vfs_operation_begin(vnode);
         int result = vnode->ops->open(vnode, file);
+        vfs_operation_end(kernel);
         if (result < 0) { kfree(file); return result; }
     }
     file->status_flags &= ~(uint32_t)O_NOCTTY;   /* only the open itself looks at it (Linux do_dentry_open) */

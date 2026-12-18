@@ -4,6 +4,7 @@
 #include "compatibility/linux/file/access/file_permissions.h"
 #include "vfs/cache/dentry.h"
 #include "vfs/notify.h"
+#include "vfs/vfs_lock.h"
 #include "mm/heap/heap.h"
 #include <stddef.h>
 
@@ -249,10 +250,7 @@ static int64_t sys_pwrite64(int64_t fd, uint64_t buffer, uint64_t count, int64_t
     return positional_transfer(fd, &(struct iovec){ .iov_base = buffer, .iov_len = count }, offset, 1);
 }
 
-static int64_t sys_lseek(int64_t fd, int64_t offset, uint64_t whence) {
-    open_file_t *file = current_file(fd);
-    if (!file) return -EBADF;
-    if (!file->vnode) return -ESPIPE;
+static int64_t position_set(open_file_t *file, int64_t offset, uint64_t whence) {
     int64_t base;
     switch (whence) {
     case SEEK_SET: base = 0; break;
@@ -264,6 +262,20 @@ static int64_t sys_lseek(int64_t fd, int64_t offset, uint64_t whence) {
     file->position = (uint64_t)(base + offset);
     if (file->type == VFS_TYPE_DIR && file->position == 0) file->directory_cursor = 0;
     return (int64_t)file->position;
+}
+
+/* A lock-free file's position moves under the VFS lock, as its reads and writes do; other files hold the kernel lock. */
+static int64_t sys_lseek(int64_t fd, int64_t offset, uint64_t whence) {
+    open_file_t *file = current_file_reference(fd);
+    if (!file) return -EBADF;
+    int64_t result = -ESPIPE;
+    if (file->vnode) {
+        vfs_lock_acquire();
+        result = position_set(file, offset, whence);
+        vfs_lock_release();
+    }
+    open_file_release(file);
+    return result;
 }
 
 /* ── open / close ────────────────────────────────────────────────────── */
@@ -555,6 +567,7 @@ static int64_t sys_copy_file_range(int64_t input_fd, uint64_t input_offset, int6
 /* ── stat family ─────────────────────────────────────────────────────── */
 
 static void fill_stat_from_vnode(struct stat *status, const vnode_t *vn) {
+    int kernel = vfs_operation_begin(vn);
     memory_set(status, 0, sizeof(*status));
     status->st_dev     = vfs_device_number(vn);
     status->st_rdev    = vn->represented_device;
@@ -567,6 +580,7 @@ static void fill_stat_from_vnode(struct stat *status, const vnode_t *vn) {
     status->st_blksize = BLOCK_SIZE;
     status->st_blocks  = (int64_t)((vn->size + STAT_BLOCK_SIZE - 1) / STAT_BLOCK_SIZE);
     status->st_atime   = status->st_mtime = status->st_ctime = (uint64_t)vn->modification_time;
+    vfs_operation_end(kernel);
 }
 
 static void fill_stat_from_file(struct stat *status, const open_file_t *file) {
@@ -578,12 +592,12 @@ static void fill_stat_from_file(struct stat *status, const open_file_t *file) {
     status->st_blksize = BLOCK_SIZE;
 }
 
-/* dirfd + path of the *at calls to a referenced vnode (*out may be NULL for AT_EMPTY_PATH on a vnode-less fd). */
+/* dirfd + path of the *at calls to a referenced vnode (*out may be NULL for AT_EMPTY_PATH on a vnode-less fd); *file is referenced too. */
 static int lookup_at(int64_t dirfd, uint64_t path_address, uint64_t flags, vnode_t **out, open_file_t **file) {
     *file = NULL;
     char first_character;
     if ((flags & AT_EMPTY_PATH) && get_user(first_character, path_address) == 0 && first_character == '\0') {
-        *file = current_file(dirfd);
+        *file = current_file_reference(dirfd);
         if (!*file) return -EBADF;
         *out = (*file)->vnode;
         if (*out) vnode_retain(*out);
@@ -604,16 +618,18 @@ static int64_t sys_newfstatat(int64_t dirfd, uint64_t path, uint64_t status_addr
     if (file) fill_stat_from_file(&status, file);
     else fill_stat_from_vnode(&status, vn);
     vnode_release(vn);
+    if (file) open_file_release(file);
     return copy_to_user(status_address, &status, sizeof(status));
 }
 
 static int64_t sys_stat(uint64_t path, uint64_t status)  { return sys_newfstatat(AT_FDCWD, path, status, 0); }
 static int64_t sys_lstat(uint64_t path, uint64_t status) { return sys_newfstatat(AT_FDCWD, path, status, AT_SYMLINK_NOFOLLOW); }
 static int64_t sys_fstat(int64_t fd, uint64_t status_address) {
-    open_file_t *file = current_file(fd);
+    open_file_t *file = current_file_reference(fd);
     if (!file) return -EBADF;
     struct stat status;
     fill_stat_from_file(&status, file);
+    open_file_release(file);
     return copy_to_user(status_address, &status, sizeof(status));
 }
 
@@ -627,6 +643,7 @@ static int64_t sys_statx(int64_t dirfd, uint64_t path, uint64_t flags, uint64_t 
     if (file) fill_stat_from_file(&status, file);
     else fill_stat_from_vnode(&status, vn);
     vnode_release(vn);
+    if (file) open_file_release(file);
     struct statx extended_status;
     struct statx *extended = &extended_status;
     memory_set(extended, 0, sizeof(*extended));
@@ -658,6 +675,7 @@ static int64_t sys_faccessat2(int64_t dirfd, uint64_t path, uint64_t mode, uint6
     result = lookup_at(dirfd, path, flags, &vn, &file);
     if (result == 0 && vn && mode) result = vfs_permission(vn, (int)mode);
     if (vn) vnode_release(vn);
+    if (file) open_file_release(file);
     if (saved) linux_access_credentials_end(saved);
     return result;
 }
@@ -712,8 +730,12 @@ static int64_t sys_getdents64(int64_t fd, uint64_t buffer, uint64_t count) {
     return result < 0 ? result : (int64_t)used;
 }
 
+/* Another thread's chdir changes the name under the VFS lock, so it is copied out under that lock first. */
 static int64_t sys_getcwd(uint64_t buffer, uint64_t size) {
-    const char *directory = linux_current_process()->current_directory;
+    char directory[VFS_PATH_MAX];
+    vfs_lock_acquire();
+    string_copy(directory, linux_current_process()->current_directory, VFS_PATH_MAX);
+    vfs_lock_release();
     uint64_t length = string_length(directory) + 1;
     if (size < length) return -ERANGE;
     if (copy_to_user(buffer, directory, length) < 0) return -EFAULT;
@@ -728,11 +750,15 @@ static int change_directory(const char *path) {
     if (dentry->vnode->type != VFS_TYPE_DIR) result = -ENOTDIR;
     else result = vfs_permission(dentry->vnode, VFS_MAY_EXEC);
     linux_process_t *process = linux_current_process();
+    vfs_lock_acquire();
     if (result == 0) result = dentry_path(dentry, process->current_directory, VFS_PATH_MAX);
-    if (result < 0) { dentry_release(dentry); return result; }
-    dentry_release(process->working_directory);
-    process->working_directory = dentry;
-    return 0;
+    if (result == 0) {
+        dentry_release(process->working_directory);
+        process->working_directory = dentry;
+    }
+    vfs_lock_release();
+    if (result < 0) dentry_release(dentry);
+    return result;
 }
 
 static int64_t sys_chdir(uint64_t path_address) {

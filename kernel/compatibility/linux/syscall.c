@@ -17,12 +17,18 @@ static uint8_t syscall_lock_free[SYSCALL_MAX];
 static const uint16_t lock_free_syscalls[] = {
     0,   /* read */
     1,   /* write */
+    2,   /* open */
     3,   /* close */
+    4,   /* stat */
+    5,   /* fstat */
+    6,   /* lstat */
     7,   /* poll */
+    8,   /* lseek */
     17,  /* pread64 */
     18,  /* pwrite64 */
     19,  /* readv */
     20,  /* writev */
+    21,  /* access */
     24,  /* sched_yield */
     32,  /* dup */
     33,  /* dup2 */
@@ -32,6 +38,9 @@ static const uint16_t lock_free_syscalls[] = {
     45,  /* recvfrom */
     46,  /* sendmsg */
     47,  /* recvmsg */
+    79,  /* getcwd */
+    85,  /* creat */
+    89,  /* readlink */
     96,  /* gettimeofday */
     186, /* gettid */
     201, /* time */
@@ -40,6 +49,10 @@ static const uint16_t lock_free_syscalls[] = {
     229, /* clock_getres */
     230, /* clock_nanosleep */
     232, /* epoll_wait */
+    257, /* openat */
+    262, /* newfstatat */
+    267, /* readlinkat */
+    269, /* faccessat */
     271, /* ppoll */
     273, /* set_robust_list */
     281, /* epoll_pwait */
@@ -47,6 +60,8 @@ static const uint16_t lock_free_syscalls[] = {
     299, /* recvmmsg */
     307, /* sendmmsg */
     309, /* getcpu */
+    332, /* statx */
+    439, /* faccessat2 */
     441, /* epoll_pwait2 */
     449, /* futex_waitv */
 };

@@ -68,6 +68,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set under the kernel lock |
 | `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
 | `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex, or the network stack's lock for AF_INET, AF_INET6 and AF_PACKET (network-stack.md, "Locking"). Netlink sockets take the kernel lock |
+| `open`, `openat`, `creat`, `stat`, `lstat`, `fstat`, `newfstatat`, `statx`, `access`, `faccessat`, `faccessat2`, `readlink`, `readlinkat`, `getcwd`, `lseek` | the VFS lock for the path walk, the cwd and ramfs nodes (filesystems.md, "Locking"); the operations of other filesystems and drivers (`open`, `stat` of an ext4 or procfs node) take the kernel lock for themselves. Permission checks read the calling thread's own credentials, which only that thread replaces |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
@@ -117,7 +118,13 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    `close`, which share one table lock as on Linux). The network stack has its own lock (network-stack.md, "Locking"),
    so AF_INET, AF_INET6 and AF_PACKET sockets are `lock_free`; `OCARINA-SCHED-INET-RACES` checks loopback TCP and UDP
    from 4 threads. Netlink sockets stay on the kernel lock until stage 7 (they reach the Wi-Fi shim).
-6. The VFS and the file systems: dentry cache, vnodes, mounts and the page cache.
+6. ✅ The VFS: a VFS lock for the dentry cache, path walks, mounts, change notification, the cwd and ramfs; every
+   filesystem operation runs under the VFS lock (`lock_free` tables) or the kernel lock (filesystems.md, "Locking").
+   The path calls (`open`, the `stat` family, `access`, `readlink`, `getcwd`, `lseek`) and ramfs reads and writes run
+   without the kernel lock; `OCARINA-SCHED-VFS-RACES` checks 4 threads creating, renaming, linking and removing files
+   while another flips the cwd, and two readers sharing one file position.
+   6b. The disk filesystems (ext4, FAT, exFAT, NTFS) `lock_free` under their volume locks, once the block layer and
+   the storage drivers take their own locks (ticket VFS-LOCK).
 7. Device files: DRM, ALSA and evdev ioctls.
 8. Processes and signals: fork, exec, exit, wait and signal delivery; then the kernel lock is deleted.
 
@@ -336,7 +343,8 @@ and the thermal limits are in [drivers/platform.md](../drivers/platform.md#cpu-f
 Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
    Then an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
-   reclaim, which only try-locks the others), then the filesystem **volume locks** and last the **block bounce-buffer
+   reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
+   `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks** and last the **block bounce-buffer
    lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one.
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash).
@@ -372,7 +380,7 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
 - Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
   buffers have their own sleeping locks (`kernel/lib/locks/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
-  volume lock, never the other way round). The dentry cache relies on the kernel lock and restarts its scans after anything that may sleep; the page cache uses a spinlock. virtio-gpu commands sleep on the
+  volume lock, never the other way round). The dentry cache is guarded by the VFS lock, which stays held across those sleeps; the page cache uses a spinlock. virtio-gpu commands sleep on the
   queue interrupt too; each has its own command slot, so they need no lock of their own (the kernel lock guards the
   free slots and the ring). DRM takes its own sleep locks (per-file `context_lock`, device `mode_lock`) and
   reference-counts GEM objects across every sleep ([drivers/graphics.md](../drivers/graphics.md))..

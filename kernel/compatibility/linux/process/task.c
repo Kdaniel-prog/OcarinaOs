@@ -7,6 +7,7 @@
 #include "compatibility/linux/process/credentials/user_counts.h"
 #include "hal/platform/serial.h"
 #include "sched/sched.h"
+#include "vfs/vfs_lock.h"
 #include "hal/platform/time/system_timer.h"
 #include "mm/heap/heap.h"
 #include "vfs/cache/dentry.h"
@@ -153,15 +154,19 @@ int linux_resolve_path(int dirfd, uint64_t user_path, char *out) {
     int copied = linux_copy_path_from_user(path, user_path);
     if (copied < 0) return copied;
     linux_process_t *process = linux_current_process();
-    if (path[0] == '/' || dirfd == AT_FDCWD) return vfs_path_append(process->current_directory, path, out);
-    open_file_t *directory = fd_get(process->files, dirfd);
+    if (path[0] == '/' || dirfd == AT_FDCWD) {
+        vfs_lock_acquire();
+        int appended = vfs_path_append(process->current_directory, path, out);
+        vfs_lock_release();
+        return appended;
+    }
+    open_file_t *directory = fd_get_current_reference(dirfd);
     if (!directory) return -EBADF;
-    if (!directory->dentry || directory->type != VFS_TYPE_DIR) return -ENOTDIR;
     char *base = kmalloc(VFS_PATH_MAX);
-    if (!base) return -ENOMEM;
-    int result = open_file_path(directory, base, VFS_PATH_MAX);
+    int result = !directory->dentry || directory->type != VFS_TYPE_DIR ? -ENOTDIR : !base ? -ENOMEM : open_file_path(directory, base, VFS_PATH_MAX);
     if (result == 0) result = vfs_path_append(base, path, out);
     kfree(base);
+    open_file_release(directory);
     return result;
 }
 

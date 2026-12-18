@@ -134,6 +134,8 @@ typedef struct vnode_ops {
     int      (*statistics)(struct vnode *vnode, vfs_statistics_t *out);
     /* umount on the mount root: VFS_ERROR_BUSY while another node is in use, else writes back and frees the volume and root. */
     int      (*unmount)(struct vnode *root);
+    /* The operations run under the VFS lock alone; without it they run under the kernel lock (docs/kernel/filesystems.md, "Locking"). */
+    int      lock_free;
 } vnode_ops_t;
 
 #define VNODE_FLAG_CASE_INSENSITIVE  0x1    /* directory matches names without case: no negative dentries */
@@ -210,6 +212,10 @@ int      vfs_unmount(const char *path, struct block_device **device);
 int      vfs_mount_count(void);
 const mount_t *vfs_mount_at(int index);
 int      vfs_mount_index(const mount_t *mount);
+
+/* Brackets a call into vnode's operations with the lock they need; vfs_operation_end gets the begin's result. */
+int      vfs_operation_begin(const vnode_t *vnode);
+void     vfs_operation_end(int kernel_lock_taken);
 
 void     vnode_retain(vnode_t *vnode);
 void     vnode_release(vnode_t *vnode);

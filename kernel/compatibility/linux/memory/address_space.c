@@ -1014,7 +1014,9 @@ static int region_fill_page(const fault_context_t *fault, uint64_t *physical_out
         return 0;
     }
     if (region->kind == REGION_FILE_SHARED && operations && operations->page) {
+        int kernel = vfs_operation_begin(region->vnode);
         uint64_t physical = operations->page(region->vnode, (region->file_offset + offset) / USER_PAGE_SIZE);
+        vfs_operation_end(kernel);
         if (!physical) return -ENOMEM;
         *physical_out = physical;
         return 0;
@@ -1022,7 +1024,9 @@ static int region_fill_page(const fault_context_t *fault, uint64_t *physical_out
     uint64_t file_position = region->file_offset + offset;
     if (region->kind == REGION_FILE_PRIVATE && !fault->write && operations && operations->read_page &&
         offset + USER_PAGE_SIZE <= region->file_bytes && !(file_position & (USER_PAGE_SIZE - 1))) {
+        int kernel = vfs_operation_begin(region->vnode);
         uint64_t physical = operations->read_page(region->vnode, file_position / USER_PAGE_SIZE);
+        vfs_operation_end(kernel);
         if (physical) {
             *physical_out = physical;
             *software_bits = PTE_COPY_ON_WRITE | (pmm_page_references(physical) ? VMM_OWNED_PAGE : 0);

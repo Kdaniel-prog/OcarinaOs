@@ -81,6 +81,28 @@ directory scan (a hash lookup in ramfs, disk reads in ext4 or FAT). They come fr
 are stored inline. A dentry nobody references stays hashed on an LRU list, bounded at 1024 entries; the oldest ones
 are freed first, which also drops their vnodes from the filesystems' node caches.
 
+### Locking
+The **VFS lock** (`kernel/vfs/vfs_lock.c`, a recursive sleeping mutex from `kernel/lib/locks/recursive_lock.c`) replaces
+the kernel lock for the namespace: the dentry cache (every public `dentry_*` call takes it), path walks, the mount
+table, change notification and the inotify queues, each process's cwd (`chdir` writes it, the path resolver and `getcwd`
+copy it under the lock) and the ramfs. A filesystem chooses the lock of its operations with `lock_free` in its
+`vnode_ops_t`, and every call into a table goes through `vfs_operation_begin`/`vfs_operation_end`:
+- `lock_free` tables (ramfs files, directories, symlinks, sockets and boot modules) run under the VFS lock. The ramfs
+  helpers for kernel code (`ramfs_mkdir`, `ramfs_create_node`, `ramfs_remove`, ...) take it themselves, and an open
+  ramfs file gets the `lock_free` file operations, so its reads, writes and `lseek` move the shared position under the
+  VFS lock (Linux `f_pos_lock`), without the kernel lock.
+- Every other table (ext4, FAT, exFAT, NTFS, procfs, sysfs, cgroup2, device nodes) still runs under the kernel lock.
+  Their namespace operations (`lookup`, `create`, `unlink`, `rename`, `symlink`, `readdir`, `follow`, `readlink`) are
+  called inside a path walk, so they hold the VFS lock as well; their content operations (`read`, `write`, `open`,
+  `ioctl`, `poll`, `page`) hold only the kernel lock.
+
+Lock order: address-space lock, network lock, VFS lock, kernel lock (dropped on every sleep, so it may come anywhere),
+then volume locks. So under the VFS lock a filesystem may take the kernel lock and its volume lock, but never an
+address-space lock or the network lock, and nothing copies user memory under it (the syscall layer works in kernel
+buffers). Content operations of procfs (`/proc/<pid>/maps` takes the address-space lock, `/proc/net/route` the network
+lock) are why they stay outside the VFS lock. The lock serializes the namespace on one CPU at a time; a read-mostly
+path walk is ticket VFS-LOCK in [backlog.md](../backlog.md).
+
 ### Filesystem helpers
 - **Node hash** (`node_hash.c`): ext4, FAT, exFAT and NTFS find their in-memory nodes by inode number (or entry
   position) in a chained hash table with Fibonacci hashing. It doubles when it holds more than two nodes per bucket

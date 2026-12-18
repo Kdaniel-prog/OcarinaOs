@@ -1,6 +1,7 @@
 /* kernel/compatibility/linux/file/inotify/inotify.c — inotify_init1, inotify_add_watch, inotify_rm_watch and the event file; the watches live in kernel/vfs/notify.c (docs/kernel/filesystems.md, "Change notification"). */
 #include "compatibility/linux/process/task.h"
 #include "vfs/notify.h"
+#include "vfs/vfs_lock.h"
 #include "lib/data_structures/balanced_tree.h"
 #include "mm/heap/heap.h"
 #include <stddef.h>
@@ -181,10 +182,9 @@ static int watch_update(inotify_watch_t *watch, uint32_t arguments) {
 
 /* ── The instance file ───────────────────────────────────────────────── */
 
-static int64_t inotify_read(open_file_t *file, void *buffer, uint64_t count) {
-    inotify_instance_t *instance = file->private_data;
-    int result = file_wait_ready(file, POLLIN);
-    if (result < 0) return result;
+/* Events whole, as many as fit; 0 when another reader took them first. */
+static int64_t events_take(inotify_instance_t *instance, void *buffer, uint64_t count) {
+    if (!instance->first) return 0;
     if (event_size(instance->first) > count) return -EINVAL;
     uint64_t copied = 0;
     while (instance->first && event_size(instance->first) <= count - copied) {
@@ -194,6 +194,19 @@ static int64_t inotify_read(open_file_t *file, void *buffer, uint64_t count) {
         kfree(event);
     }
     return (int64_t)copied;
+}
+
+/* The queue is filled under the VFS lock, where change notifications are delivered. */
+static int64_t inotify_read(open_file_t *file, void *buffer, uint64_t count) {
+    inotify_instance_t *instance = file->private_data;
+    for (;;) {
+        int result = file_wait_ready(file, POLLIN);
+        if (result < 0) return result;
+        vfs_lock_acquire();
+        int64_t taken = events_take(instance, buffer, count);
+        vfs_lock_release();
+        if (taken) return taken;
+    }
 }
 
 static int inotify_poll(open_file_t *file, poll_table_t *table) {
@@ -212,9 +225,11 @@ static int64_t inotify_ioctl(open_file_t *file, uint64_t request, uint64_t argum
 
 static void inotify_release(open_file_t *file) {
     inotify_instance_t *instance = file->private_data;
+    vfs_lock_acquire();
     for (balanced_tree_node_t *node; (node = balanced_tree_first(&instance->watches));)
         watch_destroy(BALANCED_TREE_ENTRY(node, inotify_watch_t, node));
     while (instance->first) kfree(event_take(instance));
+    vfs_lock_release();
     kfree(instance);
     instance_count--;
 }
@@ -261,8 +276,10 @@ static int64_t sys_inotify_add_watch(int64_t descriptor, uint64_t path_address, 
     if (result < 0) return result;
     if ((arguments & IN_ONLYDIR) && vnode->type != VFS_TYPE_DIR) result = -ENOTDIR;
     else if ((result = vfs_permission(vnode, VFS_MAY_READ)) == 0) {
+        vfs_lock_acquire();
         notify_watch_t *existing = vfs_notify_watch_find(vnode, instance);
         result = existing ? watch_update(BALANCED_TREE_ENTRY(existing, inotify_watch_t, base), arguments) : watch_create(instance, vnode, arguments);
+        vfs_lock_release();
     }
     vnode_release(vnode);
     return result;
@@ -272,10 +289,11 @@ static int64_t sys_inotify_rm_watch(int64_t descriptor, int64_t watch_descriptor
     int error;
     inotify_instance_t *instance = instance_of(descriptor, &error);
     if (!instance) return error;
+    vfs_lock_acquire();
     inotify_watch_t *watch = watch_by_descriptor(instance, (int32_t)watch_descriptor);
-    if (!watch) return -EINVAL;
-    watch_remove(watch);
-    return 0;
+    if (watch) watch_remove(watch);
+    vfs_lock_release();
+    return watch ? 0 : -EINVAL;
 }
 
 void linux_register_inotify_syscalls(syscall_fn_t *table) {

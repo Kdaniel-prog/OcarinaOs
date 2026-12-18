@@ -18,6 +18,7 @@
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1240,6 +1241,141 @@ static void test_inet_races(void) {
     report("INET-RACES", !atomic_load(&inet_failures) && hangup, detail);
 }
 
+#define VFS_ROUNDS        200
+#define VFS_PIECE         512
+#define VFS_RECORDS       1024
+#define VFS_DIRECTORY     "/tmp/vfs-races"
+#define VFS_PATH_LENGTH   96
+#define VFS_NAME_LENGTH   48        /* a worker directory, so its file paths fit VFS_PATH_LENGTH */
+
+static atomic_int vfs_failures;
+static atomic_int vfs_namespace_done;
+static const char *vfs_first_failure = "none";
+static int vfs_first_errno;
+
+/* Counts a failure and keeps the first one's step and errno for the report. */
+static void vfs_fail(const char *step) {
+    if (atomic_fetch_add(&vfs_failures, 1) == 0) { vfs_first_failure = step; vfs_first_errno = errno; }
+}
+
+/* Write a piece, read it back through the same descriptor, and check both stat calls see its size. */
+static const char *vfs_file_round_trip(const char *path, int seed) {
+    uint8_t piece[VFS_PIECE], back[VFS_PIECE];
+    for (int index = 0; index < VFS_PIECE; index++) piece[index] = (uint8_t)(seed + index);
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) return "open";
+    struct stat by_descriptor, by_path;
+    const char *failed = write(fd, piece, sizeof(piece)) != (ssize_t)sizeof(piece) ? "write"
+                       : lseek(fd, 0, SEEK_SET) != 0 ? "lseek"
+                       : read(fd, back, sizeof(back)) != (ssize_t)sizeof(back) || memcmp(piece, back, sizeof(piece)) ? "read"
+                       : fstat(fd, &by_descriptor) != 0 || by_descriptor.st_size != VFS_PIECE ? "fstat"
+                       : stat(path, &by_path) != 0 || by_path.st_ino != by_descriptor.st_ino ? "stat" : NULL;
+    close(fd);
+    return failed;
+}
+
+/* Rename into the shared directory, link to the new name, read the link, then remove both. */
+static const char *vfs_rename_and_link(const char *path, const char *moved, const char *link) {
+    char target[VFS_PATH_LENGTH];
+    struct stat gone;
+    if (rename(path, moved) < 0) return "rename";
+    if (stat(path, &gone) == 0 || errno != ENOENT) return "stat after rename";
+    if (access(moved, R_OK | W_OK) < 0) return "access";
+    if (symlink(moved, link) < 0) return "symlink";
+    ssize_t length = readlink(link, target, sizeof(target) - 1);
+    if (length != (ssize_t)strlen(moved) || memcmp(target, moved, (size_t)length)) return "readlink";
+    if (unlink(link) < 0) return "unlink link";
+    return unlink(moved) < 0 ? "unlink" : NULL;
+}
+
+static void *vfs_namespace_worker(void *argument) {
+    int seed = (int)(intptr_t)argument;
+    char directory[VFS_NAME_LENGTH], path[VFS_PATH_LENGTH], moved[VFS_PATH_LENGTH], link[VFS_PATH_LENGTH];
+    snprintf(directory, sizeof(directory), VFS_DIRECTORY "/worker-%d", seed);
+    if (mkdir(directory, 0755) < 0) { vfs_fail("mkdir"); return NULL; }
+    for (int round = 0; round < VFS_ROUNDS; round++) {
+        snprintf(path, sizeof(path), "%s/file-%d", directory, round);
+        snprintf(moved, sizeof(moved), VFS_DIRECTORY "/shared/moved-%d-%d", seed, round);
+        snprintf(link, sizeof(link), "%s/link-%d", directory, round);
+        const char *failed = vfs_file_round_trip(path, seed + round);
+        if (!failed) failed = vfs_rename_and_link(path, moved, link);
+        if (failed) vfs_fail(failed);
+    }
+    if (rmdir(directory) < 0) vfs_fail("rmdir");
+    atomic_fetch_add(&vfs_namespace_done, 1);
+    return NULL;
+}
+
+/* chdir flips between two directories; getcwd in the other threads must always name one of them whole. */
+static void *vfs_directory_flipper(void *argument) {
+    (void)argument;
+    for (int round = 0; atomic_load(&vfs_namespace_done) < WORKER_COUNT; round++)
+        if (chdir(round & 1 ? VFS_DIRECTORY "/shared" : VFS_DIRECTORY) < 0) { vfs_fail("chdir"); break; }
+    return NULL;
+}
+
+static void *vfs_directory_reader(void *argument) {
+    (void)argument;
+    char name[VFS_PATH_LENGTH];
+    while (atomic_load(&vfs_namespace_done) < WORKER_COUNT)
+        if (!getcwd(name, sizeof(name)) || (strcmp(name, VFS_DIRECTORY) && strcmp(name, VFS_DIRECTORY "/shared"))) { vfs_fail("getcwd"); break; }
+    return NULL;
+}
+
+static int vfs_record_fd = -1;
+static atomic_int vfs_records_seen[VFS_RECORDS];
+
+/* Two threads read 4-byte records through one descriptor: the shared position hands each record out once. */
+static void *vfs_record_reader(void *argument) {
+    (void)argument;
+    uint32_t record;
+    while (read(vfs_record_fd, &record, sizeof(record)) == (ssize_t)sizeof(record))
+        if (record >= VFS_RECORDS || atomic_fetch_add(&vfs_records_seen[record], 1)) vfs_fail("shared position");
+    return NULL;
+}
+
+static int vfs_shared_position_intact(void) {
+    const char *path = VFS_DIRECTORY "/records";
+    vfs_record_fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (vfs_record_fd < 0) return 0;
+    for (uint32_t record = 0; record < VFS_RECORDS; record++)
+        if (write(vfs_record_fd, &record, sizeof(record)) != (ssize_t)sizeof(record)) return 0;
+    lseek(vfs_record_fd, 0, SEEK_SET);
+    pthread_t readers[2];
+    for (int index = 0; index < 2; index++) pthread_create(&readers[index], NULL, vfs_record_reader, NULL);
+    for (int index = 0; index < 2; index++) pthread_join(readers[index], NULL);
+    close(vfs_record_fd);
+    unlink(path);
+    int every = 1;
+    for (int record = 0; record < VFS_RECORDS; record++) every &= atomic_load(&vfs_records_seen[record]) == 1;
+    return every;
+}
+
+/* Path calls and ramfs files run under the VFS lock instead of the kernel lock: the namespace stays consistent. */
+static void test_vfs_races(void) {
+    char original[VFS_PATH_LENGTH];
+    if (!getcwd(original, sizeof(original)) || (mkdir(VFS_DIRECTORY, 0755) < 0 && errno != EEXIST) ||
+        (mkdir(VFS_DIRECTORY "/shared", 0755) < 0 && errno != EEXIST) || chdir(VFS_DIRECTORY) < 0) {
+        report("VFS-RACES", 0, "cannot create " VFS_DIRECTORY);
+        return;
+    }
+    pthread_t workers[WORKER_COUNT], flipper, reader;
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&workers[index], NULL, vfs_namespace_worker, (void *)(intptr_t)index);
+    pthread_create(&flipper, NULL, vfs_directory_flipper, NULL);
+    pthread_create(&reader, NULL, vfs_directory_reader, NULL);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(workers[index], NULL);
+    pthread_join(flipper, NULL);
+    pthread_join(reader, NULL);
+    int namespace_intact = !atomic_load(&vfs_failures);
+    int records = vfs_shared_position_intact();
+    if (chdir(original) < 0 || rmdir(VFS_DIRECTORY "/shared") < 0 || rmdir(VFS_DIRECTORY) < 0) namespace_intact = 0;
+    char detail[256];
+    snprintf(detail, sizeof(detail), "%d threads create, rename, link and remove files intact %s (cwd flips meanwhile), "
+             "two readers of one descriptor get each record once %s, first failure %s (errno %d)", WORKER_COUNT,
+             namespace_intact ? "yes" : "no", records ? "yes" : "no", vfs_first_failure, vfs_first_errno);
+    report("VFS-RACES", namespace_intact && records && !atomic_load(&vfs_failures), detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_cpu_frequency();
@@ -1250,6 +1386,7 @@ int main(int argc, char **argv) {
     test_vdso();
     test_file_races();
     test_inet_races();
+    test_vfs_races();
     test_affinity();
     test_nice();
     test_sleep();

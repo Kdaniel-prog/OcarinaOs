@@ -78,6 +78,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/block/partition.c \
             kernel/block/block_sysfs.c \
             kernel/lib/checksum/crc32.c \
+            kernel/lib/locks/recursive_lock.c \
             kernel/lib/text/format.c \
             kernel/lib/data_structures/id_table.c \
             kernel/lib/data_structures/range_allocator.c \
@@ -163,6 +164,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/compatibility/windows/handle.c \
             kernel/compatibility/windows/nt_syscall.c \
             kernel/vfs/vfs.c \
+            kernel/vfs/vfs_lock.c \
             kernel/vfs/cache/dentry.c \
             kernel/vfs/notify.c \
             kernel/vfs/pseudo_filesystems/ramfs/ramfs.c \
