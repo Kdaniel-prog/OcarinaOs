@@ -6,6 +6,7 @@
 /* One row per page, indexed by its sidebar step; steps without a page yet are skipped by Back and Next. */
 static const setup_page_t *const pages[SETUP_STEP_COUNT] = {
     [SETUP_STEP_LANGUAGE] = &setup_page_language,
+    [SETUP_STEP_EDITION]  = &setup_page_edition,
 };
 
 static const char *const step_names[SETUP_STEP_COUNT] = {

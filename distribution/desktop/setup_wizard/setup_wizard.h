@@ -49,6 +49,7 @@ typedef struct {
 
 /* The page rows, one per page_<name>.c, listed in pages[] in navigation.c. */
 extern const setup_page_t setup_page_language;
+extern const setup_page_t setup_page_edition;
 
 typedef struct {
     const char *native_name, *english_name, *locale;
@@ -74,3 +75,21 @@ void setup_frame_controls_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard,
 void setup_footer_note(toolkit_canvas_t *canvas, const setup_layout_t *layout, const char *icon, const char *text);
 /* Speaks the page's heading; until the voice service exists (UI-4) it goes to the log. */
 void setup_read_aloud(const setup_wizard_t *wizard);
+
+/* parts.c: small pieces several pages draw. */
+typedef enum {
+    SETUP_PILL_ACCENT,                /* "Recommended", "Free · recommended" */
+    SETUP_PILL_BUSINESS,              /* "Business edition" */
+} setup_pill_style_t;
+
+typedef struct {
+    const char        *text;
+    float              x, y;          /* top left */
+    setup_pill_style_t style;
+} setup_pill_t;
+
+/* Returns the pill's width. */
+float setup_pill_draw(toolkit_canvas_t *canvas, const setup_pill_t *pill);
+float setup_pill_height(toolkit_canvas_t *canvas);
+/* A secondary line with a 16 px icon in front ("Change it later in Settings"); returns its height. */
+float setup_hint_draw(toolkit_canvas_t *canvas, const char *icon, const char *text, const toolkit_rectangle_t *area);

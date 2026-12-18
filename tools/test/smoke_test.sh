@@ -45,6 +45,8 @@ bios_checks=(
     "[wayland] output|compositor drives /dev/fb0"
     "[wayland] listening on wayland-0|compositor started"
     "[setup] page 1: Language|setup wizard: a toolkit window over the compositor shows its first page"
+    "[setup] answers saved|setup wizard: leaving a page writes the answers to /etc (docs/setup-wizard.md)"
+    "[setup] page 7: Personal or work|setup wizard: Enter on page 1 goes to the next page with a table row"
 )
 uefi_checks=(
     "[VGPU] VirtIO-GPU ready.|VirtIO-GPU driver"
@@ -768,9 +770,14 @@ fi
 wait
 
 # Step 2 bounces the e1000 link over QMP once DHCP has a lease: the client must re-request it (INIT-REBOOT).
-qmp_when_ready "$work_directory/bios.log" "$work_directory/bios-qmp.socket" "[DHCP] eth0 (e1000): IP=" \
-    '{"execute": "set_link", "arguments": {"name": "network0", "up": false}}' 2 \
-    '{"execute": "set_link", "arguments": {"name": "network0", "up": true}}' &
+# Then Enter on the setup wizard's first page must open the next page (one QMP client at a time, so in turn).
+{
+    qmp_when_ready "$work_directory/bios.log" "$work_directory/bios-qmp.socket" "[DHCP] eth0 (e1000): IP=" \
+        '{"execute": "set_link", "arguments": {"name": "network0", "up": false}}' 2 \
+        '{"execute": "set_link", "arguments": {"name": "network0", "up": true}}'
+    qmp_when_ready "$work_directory/bios.log" "$work_directory/bios-qmp.socket" "[setup] page 1: Language" 3 \
+        '{"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "ret"}]}}'
+} &
 boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/bios.expected" -- \
     -machine pc -cdrom ocarina.iso -m 512M -qmp unix:"$work_directory/bios-qmp.socket",server,nowait \
     -netdev user,id=network0 -device e1000,netdev=network0 &
