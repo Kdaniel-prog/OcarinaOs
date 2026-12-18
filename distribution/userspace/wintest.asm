@@ -91,8 +91,13 @@ opt_end:
 %define CURRENT_PROCESS        0xFFFFFFFF   ; (HANDLE)-1
 %define FIRST_HANDLE           4            ; every process numbers its own handles from 4
 %define KERNEL_POINTER         -0x80000000  ; 0xFFFFFFFF80000000, the kernel image
+%define SECOND_HANDLE          8            ; the race loop's handle, while the first stays open
 %define HANDLE_SLOT            0            ; [rsp]: handle written by NtCreateFile
 %define READ_SLOT              8            ; [rsp + 8]: bytes read by NtReadFile
+%define RACE_HANDLE_SLOT       16           ; [rsp + 16]: the race loop's handle
+%define RACE_OFFSET_SLOT       24           ; [rsp + 24]: the race loop's ByteOffset
+%define RACE_ITERATIONS        2000
+%define RACE_OFFSET_MASK       0x1F8        ; 8-byte reads within the first FILE_ALIGN bytes of .text
 
 ; check <status>, <step>: a different status ends the process with the step number as exit status
 %macro check 2
@@ -112,7 +117,7 @@ opt_end:
 
 code_start:
 _start:
-    sub rsp, 16
+    sub rsp, 32
     write_console hello, hello_length
     check STATUS_SUCCESS, 1
 
@@ -182,6 +187,44 @@ _start:
     syscall
     check STATUS_INVALID_SYSTEM_SERVICE, 11
 
+    ; both wintest processes open, read and close this image at once, without the kernel lock
+    xor ebx, ebx                    ; iteration (the kernel keeps RBX)
+race_loop:
+    lea r10, [rsp + RACE_HANDLE_SLOT]
+    xor edx, edx
+    lea r8, [rel image_path]
+    xor r9d, r9d
+    mov eax, NT_CREATE_FILE
+    syscall
+    check STATUS_SUCCESS, 12
+    mov r12d, 13
+    cmp qword [rsp + RACE_HANDLE_SLOT], SECOND_HANDLE
+    jne failed
+    lea eax, [rbx * 8]
+    and eax, RACE_OFFSET_MASK
+    add eax, FILE_ALIGN             ; .text starts at file offset FILE_ALIGN
+    mov [rsp + RACE_OFFSET_SLOT], rax
+    mov r10, [rsp + RACE_HANDLE_SLOT]
+    lea rdx, [rsp + READ_SLOT]
+    mov r8d, 8
+    lea r9, [rsp + RACE_OFFSET_SLOT]
+    mov eax, NT_READ_FILE
+    syscall
+    check STATUS_SUCCESS, 14
+    mov rax, [rsp + RACE_OFFSET_SLOT]
+    mov rdx, [rsp + READ_SLOT]
+    mov r12d, 15
+    cmp rdx, [rax + IMAGE_BASE]     ; file offset X is mapped at IMAGE_BASE + X
+    jne failed
+    mov r10, [rsp + RACE_HANDLE_SLOT]
+    mov eax, NT_CLOSE
+    syscall
+    check STATUS_SUCCESS, 16
+    inc ebx
+    cmp ebx, RACE_ITERATIONS
+    jb race_loop
+    write_console races_passed, races_passed_length
+
     write_console passed, passed_length
     ; the handle stays open; this user-mode page fault must end only this process (docs/kernel/logging.md)
     xor eax, eax
@@ -199,6 +242,9 @@ hello_length equ ($ - hello)
 passed:
     db "OCARINA-NT-SECURITY-OK", 10
 passed_length equ ($ - passed)
+races_passed:
+    db "OCARINA-NT-RACES-OK", 10
+races_passed_length equ ($ - races_passed)
 image_path:
     db "/boot/wintest", 0
 

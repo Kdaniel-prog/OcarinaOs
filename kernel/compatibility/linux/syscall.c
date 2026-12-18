@@ -122,7 +122,7 @@ static void return_from_lock_free_call(linux_thread_t *thread, trap_frame_t *fra
 void syscall_handle(trap_frame_t *frame) {
     personality_t personality = sched_current()->process->personality;
     if (personality == PERSONALITY_WINDOWS || personality == PERSONALITY_MACOS) {
-        kernel_lock_acquire();
+        // NT and Mach calls take their own locks (docs/kernel/kernel-hardening.md, "Locking").
         if (personality == PERSONALITY_WINDOWS) nt_dispatch(frame);
         else mach_dispatch(frame);
         // NT and Mach have no signals: a register state IRETQ cannot return to ends the process (SEC-1).

@@ -6,7 +6,7 @@
 #include "sched/process.h"
 #include "vfs/cache/dentry.h"
 #include "compatibility/linux/linux_uapi.h"
-#include "mm/heap/heap.h"
+#include "sched/kernel_lock.h"
 #include "mm/virtual/user_memory.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -33,7 +33,6 @@
 
 #define NT_GENERIC_WRITE    0x40000000
 #define NT_COPY_CHUNK_SIZE  256
-#define NT_READ_CHUNK_SIZE  4096
 
 static int console_write_handle(uint64_t handle) {
     return handle == NT_STDOUT_HANDLE || handle == NT_STDERR_HANDLE;
@@ -85,24 +84,14 @@ static int64_t sys_NtCreateFile(uint64_t handle_address, uint64_t desired_access
     return STATUS_ACCESS_VIOLATION;
 }
 
-/* NT processes are single-threaded, so nothing closes the handle while the read sleeps. */
-static int64_t read_to_user(open_file_t *file, uint64_t buffer, uint64_t length, uint8_t *bounce) {
-    uint64_t total = 0;
-    while (total < length) {
-        uint64_t chunk = length - total < NT_READ_CHUNK_SIZE ? length - total : NT_READ_CHUNK_SIZE;
-        int64_t count = file->operations->read(file, bounce, chunk);
-        if (count < 0) return total ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
-        if (copy_to_user(buffer + total, bounce, (uint64_t)count) < 0) {
-            file->position -= (uint64_t)count;   // undelivered bytes stay unread
-            return STATUS_ACCESS_VIOLATION;
-        }
-        total += (uint64_t)count;
-        if ((uint64_t)count < chunk) break;
-    }
-    return total || !length ? STATUS_SUCCESS : STATUS_END_OF_FILE;
+static int64_t read_status(int64_t result, uint64_t length) {
+    if (result == -EFAULT) return STATUS_ACCESS_VIOLATION;
+    if (result == -ENOMEM) return STATUS_NO_MEMORY;
+    if (result < 0) return STATUS_UNSUCCESSFUL;
+    return result || !length ? STATUS_SUCCESS : STATUS_END_OF_FILE;
 }
 
-/* Simplified for wintest: NtReadFile(FileHandle, Buffer, Length, ByteOffset* or NULL for the current position). */
+/* Simplified for wintest: NtReadFile(FileHandle, Buffer, Length, ByteOffset* or NULL); single-threaded, so the handle stays open. */
 static int64_t sys_NtReadFile(uint64_t handle, uint64_t buffer, uint64_t length, uint64_t byte_offset_address) {
     open_file_t *file = handle_lookup(handle);
     if (!file) return STATUS_INVALID_HANDLE;
@@ -112,11 +101,11 @@ static int64_t sys_NtReadFile(uint64_t handle, uint64_t buffer, uint64_t length,
         if (get_user(byte_offset, byte_offset_address) < 0) return STATUS_ACCESS_VIOLATION;
         file->position = byte_offset;
     }
-    uint8_t *bounce = kmalloc(NT_READ_CHUNK_SIZE);
-    if (!bounce) return STATUS_NO_MEMORY;
-    int64_t status = read_to_user(file, buffer, length, bounce);
-    kfree(bounce);
-    return status;
+    int kernel_lock_needed = !file->operations->lock_free;   // a disk filesystem without volume locks yet
+    if (kernel_lock_needed) kernel_lock_acquire();
+    int64_t result = open_file_read_user(file, buffer, length, -1);
+    if (kernel_lock_needed) kernel_lock_release();
+    return read_status(result, length);
 }
 
 static int64_t sys_NtClose(uint64_t handle) {
