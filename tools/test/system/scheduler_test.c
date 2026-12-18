@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -237,6 +238,14 @@ static void call_dup_close(uint32_t *word) {
     close(dup((int)*word - 1));
 }
 
+/* Block and unblock SIGUSR2 the way Wine brackets its calls into the wineserver. */
+static void call_signal_mask_round_trip(uint32_t *word) {
+    (void)word;
+    uint64_t blocked = 1ULL << (SIGUSR2 - 1);
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, &blocked, NULL, sizeof(blocked));
+    syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &blocked, NULL, sizeof(blocked));
+}
+
 /* A level-triggered epoll on an eventfd that stays readable: every epoll_wait reports it. */
 static void call_epoll_wait_ready(uint32_t *word) {
     if (!*word) {
@@ -257,6 +266,7 @@ static void test_syscall_scaling(void) {
     scaling_check("EPOLL-SCALING", "epoll_wait", call_epoll_wait_ready, SCALING_MINIMUM_PERCENT);
     scaling_check("UNIX-SCALING", "AF_UNIX send and recv", call_unix_round_trip, SCALING_MINIMUM_PERCENT);
     scaling_check("DUP-SCALING", "dup and close", call_dup_close, DUP_SCALING_MINIMUM_PERCENT);
+    scaling_check("SIGMASK-SCALING", "rt_sigprocmask", call_signal_mask_round_trip, SCALING_MINIMUM_PERCENT);
 }
 
 /* ── Page faults run on every CPU at once: no kernel lock on anonymous memory ── */

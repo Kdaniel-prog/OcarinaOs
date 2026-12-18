@@ -266,7 +266,8 @@ static linux_thread_t *leader_of(linux_process_t *process) {
 }
 
 static int signal_wanted(const thread_t *thread, int signal) {
-    return thread->state != THREAD_DEAD && !(thread->linux_thread->blocked_signals & SIGNAL_BIT(signal));
+    uint64_t blocked = __atomic_load_n(&thread->linux_thread->blocked_signals, __ATOMIC_RELAXED);   /* rt_sigprocmask runs unlocked */
+    return thread->state != THREAD_DEAD && !(blocked & SIGNAL_BIT(signal));
 }
 
 /* Linux complete_signal: the calling thread takes it on its way out, else a sleeping thread, else a running one. */
@@ -288,6 +289,7 @@ int signal_send_process(linux_process_t *process, int signal, const signal_infor
     int result = pending_add(&process->shared_pending, process, signal, information);
     if (result < 0) return result;
     signalfd_notify(process, signal);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* pairs with shared_pending_retarget: the mask is read after the bit is set */
     thread_t *chosen = signal_receiver(process, signal);
     if (chosen) linux_thread_kick(chosen);
     return 0;
@@ -692,19 +694,39 @@ static int64_t sys_rt_sigaction(uint64_t signal, uint64_t new_action, uint64_t o
     return 0;
 }
 
+/* Linux retarget_shared_pending: a process-wide signal this thread blocks from now on goes to a thread that takes it.
+   Rare, so it takes the kernel lock, which keeps the thread list stable (scheduler.md, stage 9). */
+static void shared_pending_retarget(linux_thread_t *thread, uint64_t newly_blocked) {
+    uint64_t waiting = __atomic_load_n(&thread->process->shared_pending.mask, __ATOMIC_SEQ_CST) & newly_blocked;
+    if (!waiting) return;
+    kernel_lock_acquire();
+    for (; waiting; waiting &= waiting - 1) {
+        thread_t *chosen = signal_receiver(thread->process, __builtin_ctzll(waiting) + 1);
+        if (chosen) linux_thread_kick(chosen);
+    }
+}
+
+static int mask_change(uint64_t how, uint64_t set, uint64_t previous, uint64_t *changed) {
+    switch (how) {
+    case SIG_BLOCK:   *changed = previous | set; break;
+    case SIG_UNBLOCK: *changed = previous & ~set; break;
+    case SIG_SETMASK: *changed = set; break;
+    default: return -EINVAL;
+    }
+    *changed &= ~UNBLOCKABLE_SIGNALS;
+    return 0;
+}
+
+/* Without the kernel lock: only the thread itself writes its mask; senders read it atomically. */
 static int64_t sys_rt_sigprocmask(uint64_t how, uint64_t new_set, uint64_t old_set, uint64_t set_size) {
     if (set_size != sizeof(uint64_t)) return -EINVAL;
     linux_thread_t *thread = linux_current_thread();
-    uint64_t set = 0, previous = thread->blocked_signals;
+    uint64_t set = 0, previous = thread->blocked_signals, changed;
     if (new_set) {
         if (get_user(set, new_set) < 0) return -EFAULT;
-        switch (how) {
-        case SIG_BLOCK:   thread->blocked_signals |= set; break;
-        case SIG_UNBLOCK: thread->blocked_signals &= ~set; break;
-        case SIG_SETMASK: thread->blocked_signals = set; break;
-        default: return -EINVAL;
-        }
-        thread->blocked_signals &= ~UNBLOCKABLE_SIGNALS;
+        if (mask_change(how, set, previous, &changed) < 0) return -EINVAL;
+        __atomic_store_n(&thread->blocked_signals, changed, __ATOMIC_SEQ_CST);
+        shared_pending_retarget(thread, changed & ~previous);
     }
     return old_set ? put_user(previous, old_set) : 0;
 }
@@ -712,8 +734,9 @@ static int64_t sys_rt_sigprocmask(uint64_t how, uint64_t new_set, uint64_t old_s
 static int64_t sys_rt_sigpending(uint64_t set, uint64_t set_size) {
     if (set_size != sizeof(uint64_t)) return -EINVAL;
     linux_thread_t *thread = linux_current_thread();
-    uint64_t pending = (thread->pending.mask | thread->process->shared_pending.mask) & thread->blocked_signals;
-    return put_user(pending, set);
+    uint64_t pending = __atomic_load_n(&thread->pending.mask, __ATOMIC_RELAXED) |
+                       __atomic_load_n(&thread->process->shared_pending.mask, __ATOMIC_RELAXED);
+    return put_user(pending & thread->blocked_signals, set);
 }
 
 static int64_t sys_rt_sigreturn(void) {

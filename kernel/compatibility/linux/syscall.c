@@ -28,6 +28,7 @@ static const uint16_t lock_free_syscalls[] = {
     10,  /* mprotect */
     11,  /* munmap */
     12,  /* brk */
+    14,  /* rt_sigprocmask */
     17,  /* pread64 */
     18,  /* pwrite64 */
     19,  /* readv */
@@ -48,6 +49,8 @@ static const uint16_t lock_free_syscalls[] = {
     85,  /* creat */
     89,  /* readlink */
     96,  /* gettimeofday */
+    127, /* rt_sigpending */
+    131, /* sigaltstack */
     186, /* gettid */
     201, /* time */
     202, /* futex */
