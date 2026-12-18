@@ -213,8 +213,9 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
     rlimits and `prctl`; terminal and io_uring teardown still need the kernel lock.
 11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path
     (done: user-mode exceptions enter without the kernel lock, and user, NT and Mach threads start without it, as do
-    the network, ACPI work and orderly power-off threads through `kernel_thread_start_lock_free`). Left: the services
-    thread (the reaper needs process teardown from stage 10), reclaim (stage 8) and the driver threads of stage 7.
+    the network, ACPI work, orderly power-off and services threads through `kernel_thread_start_lock_free`). Left: the
+    services thread's reaper and sound work (process teardown, stage 10; the card list, stage 7), reclaim (stage 8)
+    and the driver threads of stage 7.
     Then the kernel lock is deleted.
     11a. ✅ NT and Mach calls run without the kernel lock. They have no shared state of their own (per-process handle
     tables, no named objects or ports yet); files go through the VFS lock, and a read from a file that is not
