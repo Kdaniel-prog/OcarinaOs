@@ -898,6 +898,9 @@ if [ "$install_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ];
     bash tools/test/system/install_test.sh "$work_directory" "$UEFI_CODE" "$UEFI_VARIABLES_TEMPLATE" "$PROTECTED_CPU" >"$work_directory/install.report" 2>&1 &
 fi
 bash tools/test/storage/storage_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/storage.report" 2>&1 &
+if [ "$linux_compatibility_available" -eq 1 ]; then
+    bash tools/test/bluetooth/bluetooth_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/bluetooth.report" 2>&1 &
+fi
 wait
 
 echo "== 2. BIOS boot (e1000 network)"
@@ -1148,6 +1151,14 @@ if [ "$wayland_test_available" -ne 1 ]; then
 else
     report_checks "$work_directory/wayland.log" "${wayland_checks[@]}"
     expect_no_crash "$work_directory/wayland.log" "no CPU exception (Wayland)"
+fi
+
+echo "== 30. Bluetooth (Linux net/bluetooth, two BlueZ btvirt controllers on hci_vhci; docs/drivers/bluetooth.md)"
+if [ "$linux_compatibility_available" -eq 1 ]; then
+    cat "$work_directory/bluetooth.report"
+    failures=$((failures + $(grep -c '^  FAIL' "$work_directory/bluetooth.report")))
+else
+    echo "  SKIP Bluetooth (run make linux-compatibility-fetch first)"
 fi
 
 echo
